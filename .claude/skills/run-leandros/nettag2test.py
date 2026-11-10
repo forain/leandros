@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
-CASES = ("tcp_recv", "udp_recv", "udpany_recv", "unbound_recv", "unbound_epollet",
+CASES = ("tcp_recv", "udp_recv", "udpany_recv", "unbound_recv", "udp_burst", "unbound_epollet",
          "icmp_recv", "icmp_unbound", "connect_lo")
 
 
