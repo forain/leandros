@@ -1490,6 +1490,187 @@ static long nl_get_flags(const unsigned char *a) {
     return res;
 }
 
+/* ---- Multi-slot tracking: several RA PIOs and several DHCPv6 IA_NA addresses per NIC, each with
+ * its own lifetime (lane dhcp6slots). */
+static void hex16(const unsigned char *a, char *o) { for (int i = 0; i < 16; i++) sprintf(o + 2 * i, "%02x", a[i]); }
+
+/* A netlink listener on RTNLGRP_IPV6_IFADDR (9) | RTNLGRP_IPV6_ROUTE (11). */
+static int nl_listen(void) {
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (s < 0) return -1;
+    tmo(s, 1);
+    struct sockaddr_nl sa; memset(&sa, 0, sizeof sa);
+    sa.nl_family = AF_NETLINK; sa.nl_groups = (1u << 8) | (1u << 10);
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa)) { close(s); return -1; }
+    return s;
+}
+/* Drain pending events; set *deladdr / *delroute when a RTM_DELADDR for `addr` / RTM_DELROUTE for `pfx`/64 arrived. */
+static void nl_drain(int s, const unsigned char *addr, const unsigned char *pfx, int *deladdr, int *delroute) {
+    char b[8192];
+    ssize_t n;
+    while ((n = recv(s, b, sizeof b, MSG_DONTWAIT)) > 0) {
+        for (struct nlmsghdr *h = (struct nlmsghdr *)b; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == RTM_DELADDR && addr) {
+                struct ifaddrmsg *m = NLMSG_DATA(h);
+                int len = IFA_PAYLOAD(h);
+                for (struct rtattr *ra = IFA_RTA(m); RTA_OK(ra, len); ra = RTA_NEXT(ra, len))
+                    if (ra->rta_type == IFA_ADDRESS && !memcmp(RTA_DATA(ra), addr, 16)) *deladdr = 1;
+            }
+            if (h->nlmsg_type == RTM_DELROUTE && pfx) {
+                struct rtmsg *m = NLMSG_DATA(h);
+                int len = RTM_PAYLOAD(h);
+                if (m->rtm_family != AF_INET6 || m->rtm_dst_len != 64) continue;
+                for (struct rtattr *ra = RTM_RTA(m); RTA_OK(ra, len); ra = RTA_NEXT(ra, len))
+                    if (ra->rta_type == RTA_DST && !memcmp(RTA_DATA(ra), pfx, 16)) *delroute = 1;
+            }
+        }
+    }
+}
+
+/* nl_drain until the wanted events arrived or `secs` passed (the daemon polls for changes). */
+static void nl_wait_del(int s, const unsigned char *addr, const unsigned char *pfx, int *deladdr, int *delroute, int wa, int wr, int secs) {
+    for (int i = 0; i < secs * 10; i++) {
+        nl_drain(s, addr, pfx, deladdr, delroute);
+        if ((!wa || *deladdr) && (!wr || *delroute)) return;
+        usleep(100000);
+    }
+}
+
+/* Is there an on-link /64 route for `pfx` in /proc/net/ipv6_route? */
+static int route6_onlink(const unsigned char *pfx) {
+    char hx[40], want[48];
+    hex16(pfx, hx);
+    snprintf(want, sizeof want, "%s 40 ", hx);
+    FILE *f = fopen("/proc/net/ipv6_route", "r");
+    if (!f) return 0;
+    char b[256]; int found = 0;
+    while (fgets(b, sizeof b, f)) if (!strncmp(b, want, strlen(want))) { found = 1; break; }
+    fclose(f);
+    return found;
+}
+
+/* An RA from the router with one PIO (L and A set) per prefix, valid lifetimes `valid[i]`. */
+static int inject_ra_pio(const unsigned char pf[][16], const unsigned *valid, int n) {
+    struct sockaddr_in6 r = router_ll();
+    unsigned char ra[16 + 32 * 4] = { 134, 0, 0, 0, 64, 0, 0x07, 0x08 };
+    int k = 16;
+    for (int i = 0; i < n && i < 4; i++) {
+        unsigned v = valid[i], p = v / 2;
+        ra[k] = 3; ra[k + 1] = 4; ra[k + 2] = 64; ra[k + 3] = 0xc0;
+        for (int j = 0; j < 4; j++) { ra[k + 4 + j] = v >> (24 - 8 * j); ra[k + 8 + j] = p >> (24 - 8 * j); }
+        memcpy(ra + k + 16, pf[i], 16);
+        k += 32;
+    }
+    return nic_send6(r.sin6_addr.s6_addr, ALLNODES, 58, 255, ra, k, 1);
+}
+
+static int wait_addr(const char *hex, int want, int secs) {
+    for (int i = 0; i < secs * 10; i++) { if ((inet6_flags(hex) >= 0) == want) return 1; usleep(100000); }
+    return 0;
+}
+
+/* An RA with two PIOs: both prefixes on-link and a SLAAC address for each; one expiring with
+ * valid lifetime 0 takes away only its own address and route, with RTM_DELADDR / RTM_DELROUTE. */
+static void test_ra_two_pios(void) {
+    unsigned char pf[2][16] = { { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0xa1 }, { 0x20, 0x01, 0x0d, 0xb8, 0x00, 0xa2 } };
+    unsigned char ll[16], a1[16], a2[16];
+    char h1[40], h2[40];
+    if (!eth0_ll(ll)) { CHECK("ra_two_pio_slaac", 0); return; }
+    memcpy(a1, pf[0], 8); memcpy(a1 + 8, ll + 8, 8); hex16(a1, h1);
+    memcpy(a2, pf[1], 8); memcpy(a2 + 8, ll + 8, 8); hex16(a2, h2);
+    int nl = nl_listen();
+    unsigned v600[2] = { 600, 600 };
+    int r = inject_ra_pio(pf, v600, 2);
+    int ok1 = wait_addr(h1, 1, 10), ok2 = wait_addr(h2, 1, 10);
+    CHECK("ra_two_pio_slaac", r == 0 && ok1 && ok2);
+    usleep(300000);
+    CHECK("ra_two_pio_onlink", route6_onlink(pf[0]) && route6_onlink(pf[1]));
+    long f1 = nl_get_flags(a1), f2 = nl_get_flags(a2);
+    CHECK("ra_two_pio_netlink_addrs", f1 >= 0 && f2 >= 0);
+    int da1 = 0, dr1 = 0, da2 = 0, dr2 = 0;
+    if (nl >= 0) nl_drain(nl, NULL, NULL, &da1, &dr1);
+    unsigned v0[1] = { 0 };
+    r = inject_ra_pio(pf, v0, 1);                 /* prefix 1: valid lifetime 0 */
+    int gone = wait_addr(h1, 0, 10);
+    usleep(500000);
+    CHECK("ra_pio_expire_only_one", r == 0 && gone && inet6_flags(h2) >= 0 && route6_onlink(pf[1]) && !route6_onlink(pf[0]));
+    if (nl >= 0) { nl_wait_del(nl, a1, pf[0], &da1, &dr1, 1, 1, 5); nl_drain(nl, a2, pf[1], &da2, &dr2); }
+    CHECK("ra_pio_expire_deladdr", nl >= 0 && da1);
+    CHECK("ra_pio_expire_delroute", nl >= 0 && dr1);
+    unsigned v0b[1] = { 0 };
+    inject_ra_pio(pf + 1, v0b, 1);
+    wait_addr(h2, 0, 10);
+    /* Independent timed expiry: prefix 1 valid 6 s, prefix 2 valid 600 s. */
+    unsigned vt[2] = { 6, 600 };
+    dr1 = 0; da1 = 0;
+    if (nl >= 0) nl_drain(nl, NULL, NULL, &da1, &dr1);
+    r = inject_ra_pio(pf, vt, 2);
+    int up = wait_addr(h1, 1, 10) && wait_addr(h2, 1, 10);
+    int t1gone = wait_addr(h1, 0, 25);
+    usleep(500000);
+    CHECK("ra_pio_timed_expiry_only_one", r == 0 && up && t1gone && inet6_flags(h2) >= 0 && route6_onlink(pf[1]) && !route6_onlink(pf[0]));
+    if (nl >= 0) nl_wait_del(nl, a1, pf[0], &da1, &dr1, 1, 1, 5);
+    CHECK("ra_pio_timed_expiry_notify", nl >= 0 && da1 && dr1);
+    inject_ra_pio(pf + 1, v0b, 1);
+    wait_addr(h2, 0, 10);
+    if (nl >= 0) close(nl);
+}
+
+/* A Reply with two IA_NA addresses binds both (each /128, in if_inet6, rtnetlink and the dhcp6 detail
+ * line); the one with the short valid lifetime ends alone, with its own RTM_DELADDR. */
+static int d6_addrs_line_has(const char *h1, const char *h2) {
+    FILE *f = fopen("/proc/net/dhcp6", "r");
+    if (!f) return 0;
+    char b[512]; int ok = 0;
+    while (fgets(b, sizeof b, f)) {
+        if (strncmp(b, "# eth0 ", 7)) continue;
+        char *p = strstr(b, "addrs=");
+        if (p && strstr(p, h1) && strstr(p, h2)) ok = 1;
+    }
+    fclose(f);
+    return ok;
+}
+static void test_dhcp6_two_addrs(void) {
+    char m[16] = "", s[16] = "", x[8] = ""; int rep = 0;
+    const unsigned char A1[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0xd6, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x41 };
+    const unsigned char A2[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0xd6, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x42 };
+    char h1[40], h2[40];
+    hex16(A1, h1); hex16(A2, h2);
+    unsigned char ia[12 + 2 * 28 + 4] = { 0, 3, 0, 12 + 2 * 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    unsigned char *q = ia + 16;
+    /* A1: preferred 4 s, valid 8 s; A2: preferred 1800 s, valid 3600 s */
+    q[0] = 0; q[1] = 5; q[2] = 0; q[3] = 24; memcpy(q + 4, A1, 16);
+    q[20] = q[21] = q[22] = 0; q[23] = 4; q[24] = q[25] = q[26] = 0; q[27] = 8; q += 28;
+    q[0] = 0; q[1] = 5; q[2] = 0; q[3] = 24; memcpy(q + 4, A2, 16);
+    q[20] = 0; q[21] = 0; q[22] = 0x07; q[23] = 0x08; q[24] = 0; q[25] = 0; q[26] = 0x0e; q[27] = 0x10;
+    int n = 16 + 56;
+    int nl = nl_listen();
+    int r = inject_ra(0x80, NULL, 0);
+    CHECK("dhcp6_2a_solicit_sent", r == 0 && d6_wait("solicit") && d6_state(m, s, x, &rep) && !strcmp(m, "stateful"));
+    r = d6_send(2, x, ia, n);
+    CHECK("dhcp6_2a_request_sent", r == 0 && d6_wait("request"));
+    char x2[8] = "";
+    d6_state(m, s, x2, &rep);
+    r = d6_send(7, x2, ia, n);
+    int ok = r == 0 && wait_addr(h1, 1, 5) && wait_addr(h2, 1, 5);
+    CHECK("dhcp6_2a_both_bound", ok && inet6_flags(h1) == 0x80 && inet6_flags(h2) == 0x80);
+    char l[256] = ""; unsigned ix = 0, pl1 = 0, pl2 = 0;
+    if_inet6_find("eth0", h1, l, sizeof l); sscanf(l + 33, "%x %x", &ix, &pl1);
+    if_inet6_find("eth0", h2, l, sizeof l); sscanf(l + 33, "%x %x", &ix, &pl2);
+    CHECK("dhcp6_2a_prefix128", pl1 == 0x80 && pl2 == 0x80);
+    CHECK("dhcp6_2a_netlink", nl_get_flags(A1) >= 0 && nl_get_flags(A2) >= 0);
+    CHECK("dhcp6_2a_listed", d6_addrs_line_has(h1, h2));
+    int da1 = 0, dr = 0, da2 = 0;
+    if (nl >= 0) nl_drain(nl, A1, NULL, &da1, &dr);
+    int gone = wait_addr(h1, 0, 20);
+    CHECK("dhcp6_2a_short_one_expires", gone && inet6_flags(h2) == 0x80);
+    if (nl >= 0) { nl_wait_del(nl, A1, NULL, &da1, &dr, 1, 0, 5); nl_drain(nl, A2, NULL, &da2, &dr); }
+    CHECK("dhcp6_2a_expire_deladdr", nl >= 0 && da1 && !da2);
+    if (nl >= 0) close(nl);
+    d6_reset();
+    CHECK("dhcp6_2a_released", inet6_flags(h2) < 0);
+}
+
 /* A peer claims a tentative NIC address: a NA for it, or a NS from `::` probing for it too,
  * makes it DADFAILED (flags 0x40|0x800), in /proc/net/if_inet6 and in rtnetlink. */
 static void test_dad_failed_peer(void) {
@@ -1631,6 +1812,8 @@ int main(int argc, char **argv) {
     test_dhcp6_refresh();
     test_dhcp6_renew();
     test_dhcp6_rapid();
+    test_ra_two_pios();
+    test_dhcp6_two_addrs();
     test_vif_ns_if_inet6();
     printf("ip6test: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;
