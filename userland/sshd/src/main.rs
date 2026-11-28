@@ -75,6 +75,8 @@ pub struct Config {
     pub max_auth_tries: usize,
     /// `PermitUserEnvironment yes`: honor `environment=` options of authorized_keys lines.
     pub permit_user_environment: bool,
+    /// `PermitUserEnvironment <pattern list>`: only these variable names are accepted (None = all).
+    pub permit_user_env_allow: Option<Vec<String>>,
     pub login_grace_secs: u64,
     /// `MaxStartups start:rate:full` — unauthenticated connections: above
     /// `start` new ones are dropped with probability `rate`% rising linearly
@@ -99,6 +101,8 @@ pub struct Config {
     pub streamlocal_bind_mask: u32,
     /// `StreamLocalBindUnlink yes`: remove a stale socket file before binding a remote forward.
     pub streamlocal_bind_unlink: bool,
+    /// `SetEnv NAME=value ...`: variables set in every session, overriding client and user environment.
+    pub set_env: Vec<(String, String)>,
     /// `RevokedKeys file`: plain public-key list or OpenSSH KRL; a listed key (or CA) is refused.
     pub revoked_keys: Option<String>,
     /// `Match` blocks, in file order; applied per connection once the user is known.
@@ -203,6 +207,7 @@ impl Default for Config {
             sftp_server: Some("/usr/lib/ssh/sftp-server".into()),
             max_auth_tries: 6,
             permit_user_environment: false,
+            permit_user_env_allow: None,
             login_grace_secs: 120,
             max_startups: (10, 30, 100),
             allow_tcp_forwarding: TcpFwd::All,
@@ -214,6 +219,7 @@ impl Default for Config {
             allow_streamlocal_forwarding: TcpFwd::All,
             streamlocal_bind_mask: 0o177,
             streamlocal_bind_unlink: false,
+            set_env: Vec::new(),
             revoked_keys: None,
             matches: Vec::new(),
         }
@@ -262,7 +268,23 @@ fn apply_kw(cfg: &mut Config, key: &str, val: &str) -> Result<bool, String> {
                 _ => return Err(err(format!("unsupported Subsystem {val}"))),
             }
         }
-        "permituserenvironment" => cfg.permit_user_environment = yes_no(val, "PermitUserEnvironment")?,
+        "setenv" => {
+            for w in val.split_whitespace() {
+                match w.split_once('=') {
+                    Some((k, v)) if !k.is_empty() => cfg.set_env.push((k.to_string(), v.trim_matches('"').to_string())),
+                    _ => return Err(err(format!("bad SetEnv {w}"))),
+                }
+            }
+        }
+        "permituserenvironment" => match val.to_ascii_lowercase().as_str() {
+            "yes" => { cfg.permit_user_environment = true; cfg.permit_user_env_allow = None }
+            "no" => { cfg.permit_user_environment = false; cfg.permit_user_env_allow = None }
+            _ => {
+                // OpenSSH: any other value is a pattern list of allowed variable names.
+                cfg.permit_user_environment = true;
+                cfg.permit_user_env_allow = Some(val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+            }
+        },
         "maxauthtries" => {
             cfg.max_auth_tries = val.parse().map_err(|_| err(format!("bad MaxAuthTries {val}")))?
         }

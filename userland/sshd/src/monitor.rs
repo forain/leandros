@@ -65,6 +65,8 @@ struct Helper {
     sock: OwnedFd,
     req: u32,
     deadline: Instant,
+    /// Socket file a successful remote unix-forward bind leaves behind.
+    bind: Option<String>,
 }
 
 struct Mon {
@@ -87,6 +89,8 @@ struct Mon {
     logbuf: Vec<u8>,
     sessions: HashMap<u32, Sess>,
     helpers: Vec<Helper>,
+    /// Socket files bound for remote unix forwards, unlinked when the forward ends.
+    unix_binds: Vec<String>,
     started: Instant,
 }
 
@@ -187,6 +191,7 @@ pub fn run(cfg: Config, host_key: PrivateKey) -> ! {
         logbuf: Vec::new(),
         sessions: HashMap::new(),
         helpers: Vec::new(),
+        unix_binds: Vec::new(),
         started: Instant::now(),
     };
     m.main_loop()
@@ -530,6 +535,9 @@ impl Mon {
                 libc::waitpid(h.pid, std::ptr::null_mut(), 0);
             }
         }
+        for p in std::mem::take(&mut self.unix_binds) {
+            self.unlink_socket_as_user(&p);
+        }
         std::process::exit(code)
     }
 
@@ -681,11 +689,17 @@ impl Mon {
             let h = self.helpers.remove(i);
             let res = rpc::recv(h.sock.as_raw_fd());
             let (hpid, hreq) = (h.pid, h.req);
+            let hbind = h.bind.clone();
             drop(h.sock); // lets the helper (waiting for this hang-up) exit
             let mut wst = 0i32;
             unsafe { libc::waitpid(hpid, &mut wst, 0) };
             match res {
                 Ok(Some((Ok(f), fds))) if matches!(f.ty, rpc::FWD_FD | rpc::FWD_LISTEN | rpc::ERR) && fds.len() <= 1 => {
+                    if f.ty == rpc::FWD_LISTEN {
+                        if let Some(p) = hbind {
+                            self.unix_binds.push(p);
+                        }
+                    }
                     self.send_ctl(f.ty, hreq, &f.body, &fds);
                     for fd in fds {
                         unsafe { libc::close(fd) };
@@ -788,6 +802,21 @@ impl Mon {
                     }
                     Ok(false) => self.send_ctl(AUTH_FAIL, f.req, &[], &[]),
                     Err(e) => self.fatal(&e),
+                }
+            }
+            STREAMLOCAL_CANCEL => {
+                if !self.authed {
+                    self.shutdown(1)
+                }
+                let mut r = R(&f.body);
+                if let Ok(p) = r.str() {
+                    let p = String::from_utf8_lossy(p).into_owned();
+                    let home = self.user.as_ref().map(|u| u.home.clone()).unwrap_or_default();
+                    let p = if let Some(rest) = p.strip_prefix("~/") { format!("{home}/{rest}") } else { p };
+                    if let Some(i) = self.unix_binds.iter().position(|b| *b == p) {
+                        let p = self.unix_binds.remove(i);
+                        self.unlink_socket_as_user(&p);
+                    }
                 }
             }
             SESSION_OPEN | SESSION_SIGNAL | SESSION_HANGUP | DIRECT_TCPIP | TCPIP_FORWARD | DIRECT_STREAMLOCAL | STREAMLOCAL_FORWARD if !self.authed => {
@@ -1029,13 +1058,40 @@ impl Mon {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         }
         let mut env = self.base_env(&user, pty.as_ref(), tty_name.as_deref());
+        // OpenSSH order (do_setup_env): client env (AcceptEnv), authorized_keys
+        // environment=, ~/.ssh/environment, then the admin's SetEnv wins over all.
+        for (k, v) in extra_env {
+            env.retain(|(ek, _)| *ek != k);
+            env.push((k, v));
+        }
         if self.cfg.permit_user_environment {
+            let allowed = |k: &str| match &self.cfg.permit_user_env_allow {
+                None => true,
+                Some(pats) => pats.iter().any(|p| accounts::glob(p, k)),
+            };
             for (k, v) in self.key_opts.environment.clone() {
+                if !allowed(&k) {
+                    continue;
+                }
                 env.retain(|(ek, _)| *ek != k);
                 env.push((k, v));
             }
+            let data = self.read_file_as_user(&user, &format!("{}/.ssh/environment", user.home));
+            for line in String::from_utf8_lossy(&data).lines() {
+                let line = line.trim_start();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.is_empty() || !allowed(k) {
+                        continue;
+                    }
+                    env.retain(|(ek, _)| ek != k);
+                    env.push((k.to_string(), v.to_string()));
+                }
+            }
         }
-        for (k, v) in extra_env {
+        for (k, v) in self.cfg.set_env.clone() {
             env.retain(|(ek, _)| *ek != k);
             env.push((k, v));
         }
@@ -1125,6 +1181,86 @@ impl Mon {
 
     /// Unix-socket forwarding (`direct-streamlocal` / `streamlocal-forward`): AllowStreamLocalForwarding
     /// and the key's no-port-forwarding decide; the socket is opened as the user.
+    /// Fork a child that drops to the user and runs `body`; returns its pipe output.
+    fn as_user_child(&self, user: &User, body: impl FnOnce(RawFd)) -> Vec<u8> {
+        let groups = accounts::groups_of(user);
+        let (uid, gid) = (user.uid, user.gid);
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Vec::new();
+        }
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Vec::new();
+        }
+        if pid == 0 {
+            unsafe {
+                libc::close(fds[0]);
+                if uid != 0
+                    && (libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
+                        || libc::setresgid(gid, gid, gid) != 0
+                        || libc::setresuid(uid, uid, uid) != 0
+                        || libc::getuid() != uid
+                        || libc::geteuid() != uid
+                        || libc::setuid(0) == 0)
+                {
+                    libc::_exit(1)
+                }
+            }
+            body(fds[1]);
+            unsafe { libc::_exit(0) }
+        }
+        unsafe { libc::close(fds[1]) };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 || out.len() > 65536 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        unsafe {
+            libc::close(fds[0]);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        out
+    }
+
+    /// Read a regular file with the user's identity (after the privilege drop), like
+    /// OpenSSH reading ~/.ssh/environment; anything else gives no data.
+    fn read_file_as_user(&self, user: &User, path: &str) -> Vec<u8> {
+        let path = path.to_string();
+        self.as_user_child(user, move |w| {
+            use std::io::Read;
+            if let Ok(f) = std::fs::File::open(&path) {
+                if f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    let mut data = Vec::new();
+                    let _ = f.take(65536).read_to_end(&mut data);
+                    unsafe { libc::write(w, data.as_ptr().cast(), data.len()) };
+                }
+            }
+        })
+    }
+
+    /// Remove the socket file a remote unix forward created (as the user, never a non-socket).
+    fn unlink_socket_as_user(&self, path: &str) {
+        let Some(user) = self.user.clone() else { return };
+        let path = path.to_string();
+        self.as_user_child(&user, move |_| {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(md) = std::fs::symlink_metadata(&path) {
+                if md.file_type().is_socket() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        });
+    }
+
     fn forward_unix(&mut self, f: &Frame, listen: bool) -> Result<(), String> {
         let user = self.user.clone().ok_or("not authenticated")?;
         let mut r = R(&f.body);
@@ -1151,6 +1287,7 @@ impl Mon {
         if self.helpers.len() >= MAX_HELPERS {
             return Err("too many pending forwards".into());
         }
+        let path_for_bind = path.clone();
         let (mask, unlink) = (eff.streamlocal_bind_mask, eff.streamlocal_bind_unlink);
         let (a, b) = socketpair().map_err(|e| e.to_string())?;
         let groups = accounts::groups_of(&user);
@@ -1220,7 +1357,7 @@ impl Mon {
         }
         unsafe { libc::close(b) };
         set_nonblock(a);
-        self.helpers.push(Helper { pid, sock: unsafe { OwnedFd::from_raw_fd(a) }, req: f.req, deadline: Instant::now() + HELPER_DEADLINE });
+        self.helpers.push(Helper { pid, sock: unsafe { OwnedFd::from_raw_fd(a) }, req: f.req, deadline: Instant::now() + HELPER_DEADLINE, bind: if listen { Some(path_for_bind) } else { None } });
         Ok(())
     }
 
@@ -1310,7 +1447,7 @@ impl Mon {
         }
         unsafe { libc::close(b) };
         set_nonblock(a);
-        self.helpers.push(Helper { pid, sock: unsafe { OwnedFd::from_raw_fd(a) }, req: f.req, deadline: Instant::now() + HELPER_DEADLINE });
+        self.helpers.push(Helper { pid, sock: unsafe { OwnedFd::from_raw_fd(a) }, req: f.req, deadline: Instant::now() + HELPER_DEADLINE, bind: None });
         Ok(())
     }
 }
