@@ -8993,6 +8993,10 @@ pub fn exit(code: i32) -> ! {
     if pid != tgid { run_exit_teardown(pid); }
     if last { run_exit_teardown(tgid); }
 
+    // `exithold` knob (lane grpkilltest): park here, so that a group kill finds
+    // this thread inside exit() before every step below.
+    if asfree::any_armed() { asfree::exit_hold(pid, tgid); }
+
     // A non-leader thread's children move to its process, and get their
     // PR_SET_PDEATHSIG (the leader's go through `reparent_children`).
     thread_children_on_exit(pid, tgid, last);
@@ -9001,8 +9005,6 @@ pub fn exit(code: i32) -> ! {
     // holds: mark them FUTEX_OWNER_DIED and wake a waiter, before the
     // clear_child_tid wake, as Linux's mm_release does.
     robust::release_current();
-
-    if asfree::any_armed() { asfree::exit_hold(pid, tgid); }
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
