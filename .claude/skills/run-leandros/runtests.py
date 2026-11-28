@@ -58,6 +58,7 @@ Options:
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              udp      /bin/udptest alone
+                             vfs      /bin/vfstest alone (flock, POSIX + OFD byte-range locks, renames, perms)
                              pollnarrow host:pollnarrowtest.py alone
                              listentag host:listentagtest.py alone
                              vfstag   host:vfstagtest.py alone
@@ -411,6 +412,7 @@ SUITES = {
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
     "udp": ["/bin/udptest"],
+    "vfs": ["/bin/vfstest"],
     # Narrow poll parks of blocked /dev/netctl and console readers.
     "pollnarrow": ["host:pollnarrowtest.py"],
     # Narrow poll parks of TCP listeners, and their accept latency.

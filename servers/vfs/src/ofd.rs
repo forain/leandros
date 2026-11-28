@@ -149,6 +149,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     e.mnt = 0; e.mns = 0;
     t.live -= 1;
     drop(t);
+    crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)
 }
