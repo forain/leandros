@@ -1074,6 +1074,12 @@ def sshdcfg(ssh, user, pw, tmp):
     ok = use_krl(krl("k4b", ["sha256: " + ca2bits.strip()])) and ok
     rc, out, err = login()
     step("cfg_krl_sha256_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+    ok = use_krl(krl("k4s", ["sha1: " + ca2bits.strip()]))
+    rc, out, err = login()
+    step("cfg_krl_sha1_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+    ok = use_krl(krl("k3s", ["sha1: " + pub]))
+    rc, out, err = login()
+    step("cfg_krl_sha1_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
     ok = use_krl(krl("k5", ["key: " + cabits.strip()]))
     rc, out, err = cert_run(ssh2, user, uk, sign("kr1"), "id -un")
     step("cfg_krl_ca_key_refuses_cert", ok and rc == 255, f"ok={ok} rc={rc}")
