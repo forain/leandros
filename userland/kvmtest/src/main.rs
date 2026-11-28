@@ -826,6 +826,46 @@ const fn irq_blob() -> [u32; IRQ_HANDLER / 4 + 5] {
 }
 static IRQ_BLOB: [u32; IRQ_HANDLER / 4 + 5] = irq_blob();
 
+/// GICv2 guest at EL1: GICC (guest IPA 0x0801_0000 = the host's GICV frame) PMR=0xff, CTLR=1, then the
+/// same ready / WFI-less irq-window / done protocol as `irq_blob`; the handler reads GICC_IAR (+0xc),
+/// reports the INTID at MMIO+4, writes GICC_EOIR (+0x10) and ERETs.
+const fn irq_blob_v2() -> [u32; IRQ_HANDLER / 4 + 6] {
+    let mut b = [0u32; IRQ_HANDLER / 4 + 6];
+    let main: [u32; 17] = [
+        0xd2a80000, // movz x0, #0x4000, lsl #16
+        0xf2810000, // movk x0, #0x800
+        0xd518c000, // msr vbar_el1, x0
+        0xd5033fdf, // isb
+        0xd2a10023, // movz x3, #0x801, lsl #16   (GICC)
+        0x52801fe0, // movz w0, #0xff
+        0xb9000460, // str w0, [x3, #4]           (GICC_PMR)
+        0x52800020, // movz w0, #1
+        0xb9000060, // str w0, [x3]               (GICC_CTLR)
+        0xd2a12001, // movz x1, #0x900, lsl #16
+        0x52800022, // movz w2, #1
+        0xb9000022, // str w2, [x1]               (ready)
+        0xd50342ff, // msr daifclr, #2
+        0xd5033fdf, // isb
+        0xd503201f, // nop
+        0xb9000822, // str w2, [x1, #8]           (done)
+        0x14000000, // b .
+    ];
+    let h: [u32; 6] = [
+        0xd2a10023, // movz x3, #0x801, lsl #16
+        0xb9400c60, // ldr w0, [x3, #0xc]         (GICC_IAR)
+        0xd2a12001, // movz x1, #0x900, lsl #16
+        0xb9000420, // str w0, [x1, #4]
+        0xb9001060, // str w0, [x3, #0x10]        (GICC_EOIR)
+        0xd69f03e0, // eret
+    ];
+    let mut i = 0;
+    while i < 17 { b[i] = main[i]; i += 1; }
+    let mut j = 0;
+    while j < 6 { b[IRQ_HANDLER / 4 + j] = h[j]; j += 1; }
+    b
+}
+static IRQ_BLOB_V2: [u32; IRQ_HANDLER / 4 + 6] = irq_blob_v2();
+
 unsafe fn dev_attr(dev: c_int, group: u32, attr: u64, val: u64, len: usize) -> bool {
     let mut v = val;
     let a = DevAttr { flags: 0, group, attr, addr: &mut v as *mut u64 as u64 };
@@ -834,19 +874,26 @@ unsafe fn dev_attr(dev: c_int, group: u32, attr: u64, val: u64, len: usize) -> b
 }
 
 /// One guest run. `resample`: level SPI + resamplefd; else an edge SPI with no resamplefd.
-unsafe fn irq_case(n: &[u8], kvm: c_int, resample: bool) -> bool {
-    let Some(c) = setup(n, kvm, &IRQ_BLOB) else { return false; };
+unsafe fn irq_case(n: &[u8], kvm: c_int, resample: bool, v2: bool) -> bool {
+    let Some(c) = setup(n, kvm, if v2 { &IRQ_BLOB_V2 } else { &IRQ_BLOB }) else { return false; };
     let probe = IrqfdArg { fd: 0, gsi: 1, flags: 0, resamplefd: 0, pad: [0; 16] };
     // irqfd needs the in-kernel irqchip
     if ioctl(c.vm, KVM_IRQFD, &probe as *const IrqfdArg) >= 0 || errno() != EINVAL { return fail(n, b"irqfd without a vGIC must be EINVAL", errno() as u64); }
-    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
-    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGICv3 errno", errno() as u64); }
+    let mut cd = CreateDev { ty: if v2 { KVM_DEV_TYPE_ARM_VGIC_V2 } else { KVM_DEV_TYPE_ARM_VGIC_V3 }, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGIC errno", errno() as u64); }
     let g = cd.fd as c_int;
+    if v2 {
+        // QEMU's order: INIT first, then the addresses (CPU = the GICV frame mapped at 0x0801_0000).
+        if !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGICv2 CTRL_INIT errno", errno() as u64); }
+        if !dev_attr(g, 0, 0, 0x0800_0000, 8) || !dev_attr(g, 0, 1, 0x0801_0000, 8) { return fail(n, b"vGICv2 dist/cpu address errno", errno() as u64); }
+        if !dev_attr(g, 1, 0x0, 0x1, 4) { return fail(n, b"GICD_CTLR errno", errno() as u64); }
+    } else {
     if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) { return fail(n, b"vGIC dist/redist address errno", errno() as u64); }
     if !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGIC CTRL_INIT errno", errno() as u64); }
     // GICD_CTLR = ARE|EnableGrp1, IGROUPR1 bit 1 (INTID 33 = group 1), ISENABLER1 bit 1, ICFGR2 bit 3 = edge
     if !dev_attr(g, 1, 0x0, 0x12, 4) { return fail(n, b"GICD_CTLR errno", errno() as u64); }
     if !dev_attr(g, 1, 0x84, 0x2, 4) { return fail(n, b"GICD_IGROUPR1 errno", errno() as u64); }
+    }
     if !resample && !dev_attr(g, 1, 0xc08, 0x8, 4) { return fail(n, b"GICD_ICFGR2 errno", errno() as u64); }
     if !dev_attr(g, 1, 0x104, 0x2, 4) { return fail(n, b"GICD_ISENABLER1 errno", errno() as u64); }
     let e = eventfd(0, EFD_NONBLOCK);
@@ -873,7 +920,7 @@ unsafe fn irq_case(n: &[u8], kvm: c_int, resample: bool) -> bool {
         let (addr, val) = (rd64(c.run, R_MMIO_ADDR), rd64(c.run, R_MMIO_DATA) & 0xffff_ffff);
         if addr == MMIO_GPA + 4 {
             reports += 1;
-            if val != 33 { return fail(n, b"guest IAR1 INTID (eventfd write -> SPI 33)", val); }
+            if val & 0x3ff != 33 { return fail(n, b"guest IAR INTID (eventfd write -> SPI 33)", val); }
             if reports > 3 { return fail(n, b"interrupt storm: SPI 33 delivered more than 3 times", reports); }
         } else if addr == MMIO_GPA + 8 { break; } else { return fail(n, b"unexpected mmio addr", addr); }
     }
@@ -902,9 +949,17 @@ unsafe fn ph_irqfd() -> bool {
     if pvm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
     let (r3, _) = create_dev(pvm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
     close(pvm);
-    if r3 < 0 { close(kvm); return skip(n, b"no GICv3 vGIC on this host"); }
-    if !irq_case(n, kvm, false) { return false; }
-    if !irq_case(n, kvm, true) { return false; }
+    if r3 < 0 {
+        let pvm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+        let (r2, _) = if pvm >= 0 { create_dev(pvm, KVM_DEV_TYPE_ARM_VGIC_V2, KVM_CREATE_DEVICE_TEST) } else { (-1, 0) };
+        if pvm >= 0 { close(pvm); }
+        if r2 < 0 { close(kvm); return skip(n, b"no vGIC (v3 or v2) on this host"); }
+        if !irq_case(n, kvm, false, true) { return false; }
+        if !irq_case(n, kvm, true, true) { return false; }
+        return pass(n, b"GICv2 guest via GICV: edge irqfd -> SPI 33 through GICC_IAR/EOIR (eventfd drained); level irqfd: EOI signalled the resamplefd; deassign ok");
+    }
+    if !irq_case(n, kvm, false, false) { return false; }
+    if !irq_case(n, kvm, true, false) { return false; }
     pass(n, b"edge irqfd: eventfd write -> guest took SPI 33 (eventfd drained); level irqfd: EOI signalled the resamplefd; deassign ok")
 }
 

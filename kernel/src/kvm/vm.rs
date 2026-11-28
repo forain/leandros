@@ -66,16 +66,23 @@ impl Vm {
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
         unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr(), ipa, len); }
-        for pa in pas { mm::vmm::unpin_user_page(pa as usize); }
+        for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
     }
 }
+
+/// A frame of the host's GICV (GICv2 vGIC CPU interface) that stage 2 maps as Device memory: not a pinned page.
+fn is_gicv_pa(pa: u64) -> bool {
+    let b = arch_aarch64::gic::gicv_base() as u64;
+    b != 0 && pa >= b && pa < b + GICV_SIZE
+}
+pub(super) const GICV_SIZE: u64 = 0x1000;
 
 impl Drop for Vm {
     fn drop(&mut self) {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.get_mut().unmap_all(|pa| pas.push(pa));
         unsafe { arch_aarch64::kvm::tlb::tlbi_vmid(self.vttbr.load(Ordering::Relaxed)); }
-        for pa in pas { mm::vmm::unpin_user_page(pa as usize); }
+        for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
         VMIDS.lock().release(self.vmid.get_mut());
         self.drop_ioevents();
         self.drop_irqfds();

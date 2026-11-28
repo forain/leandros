@@ -127,11 +127,19 @@ static GICD_RT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsiz
 static GICC_RT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GICC_BASE_DEFAULT);
 static GICR_RT_BASE: [core::sync::atomic::AtomicUsize; GICR_MAX_RANGES] = [const { core::sync::atomic::AtomicUsize::new(0) }; GICR_MAX_RANGES];
 static GICR_RT_LEN: [core::sync::atomic::AtomicUsize; GICR_MAX_RANGES] = [const { core::sync::atomic::AtomicUsize::new(0) }; GICR_MAX_RANGES];
+static GICH_RT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static GICV_RT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MAINT_RT: AtomicU32 = AtomicU32::new(0);
 static PPI_VIRT_RT: AtomicU32 = AtomicU32::new(27);
 static PPI_PHYS_RT: AtomicU32 = AtomicU32::new(30);
 
 #[inline] pub fn gicd_base() -> usize { GICD_RT.load(RtOrd::Relaxed) }
 #[inline] pub fn gicc_base() -> usize { GICC_RT.load(RtOrd::Relaxed) }
+/// GICv2 virtual interface control frame (GICH) / virtual CPU interface (GICV) physical bases, 0 = unknown.
+#[inline] pub fn gich_base() -> usize { GICH_RT.load(RtOrd::Relaxed) }
+#[inline] pub fn gicv_base() -> usize { GICV_RT.load(RtOrd::Relaxed) }
+/// Maintenance interrupt INTID the platform reported (0 = not reported).
+#[inline] pub fn maint_intid() -> u32 { MAINT_RT.load(RtOrd::Relaxed) }
 #[inline] pub fn ppi_virt_timer() -> u32 { PPI_VIRT_RT.load(RtOrd::Relaxed) }
 #[inline] pub fn ppi_phys_timer() -> u32 { PPI_PHYS_RT.load(RtOrd::Relaxed) }
 
@@ -143,11 +151,18 @@ pub struct PlatformGic<'a> {
     pub gicr: &'a [(usize, usize)],
     pub ppi_virt: u32,
     pub ppi_phys: u32,
+    /// GICv2 virtualization frames and maintenance INTID (0 = not discovered).
+    pub gich: usize,
+    pub gicv: usize,
+    pub maint: u32,
 }
 
 pub fn set_platform(p: &PlatformGic) {
     if p.gicd != 0 { GICD_RT.store(p.gicd, RtOrd::Relaxed); }
     if p.gicc != 0 { GICC_RT.store(p.gicc, RtOrd::Relaxed); }
+    if p.gich != 0 { GICH_RT.store(p.gich, RtOrd::Relaxed); }
+    if p.gicv != 0 { GICV_RT.store(p.gicv, RtOrd::Relaxed); }
+    if p.maint != 0 { MAINT_RT.store(p.maint, RtOrd::Relaxed); }
     if p.ppi_virt != 0 { PPI_VIRT_RT.store(p.ppi_virt, RtOrd::Relaxed); }
     if p.ppi_phys != 0 { PPI_PHYS_RT.store(p.ppi_phys, RtOrd::Relaxed); }
     let mut n = 0;

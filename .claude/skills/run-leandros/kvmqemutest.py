@@ -104,6 +104,14 @@ RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2
          "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14)")
 
 
+# GICv2 case (LEANDROS_GIC=2: the outer LeandrOS runs on a gic-version=2 virtualization=on machine, the Pi 5 shape):
+# unmodified QEMU `-M virt,gic-version=2` with the in-kernel GICv2 vGIC (GICH/GICV, GICV mapped at the CPU interface).
+RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd.gz "
+          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > qv2.log 2>&1; "
+          "echo QEMU_RC=$?; grep -a -c . qv2.log; "
+          "grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GIC\\|arch_timer\\|rror\\|SMP:\\|nitramfs\\|panic' qv2.log | tail -n 30")
+
+
 def drv(*args, timeout=300, env=None):
     p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
@@ -140,7 +148,15 @@ def main():
             rc, out = drv("run", f"echo {b} | base64 -d > /root/kvmqemu-setup.sh; sh /root/kvmqemu-setup.sh 2>&1 | tail -n 14", "1500", "aarch64", timeout=1700, env=env)
             print(out[-1200:])
             check("qemu + Alpine kernel + initramfs staged in the guest", "SETUP_DONE" in out, out[-500:])
-            if "SETUP_DONE" in out:
+            if "SETUP_DONE" in out and os.environ.get("LEANDROS_GIC") == "2":
+                rc, out = drv("run", RUNQV2, "900", "aarch64", timeout=1000, env=env)
+                print(out[-1800:])
+                check("GICv2: QEMU -accel kvm -M virt,gic-version=2 starts", "KVM_" not in out and "Unexpected error" not in out, out[-400:])
+                check("GICv2: nested guest Linux boots", "Linux version" in out or "Booting Linux" in out, "no kernel banner in qv2.log")
+                check("GICv2: nested guest drives a GICv2 (not v3)", "GICv3" not in out and "GIC" in out, "GIC line")
+                check("GICv2: nested guest reaches the initramfs", "NESTED-GUEST: init started on aarch64" in out, "marker missing")
+                check("GICv2: QEMU exits via PSCI SYSTEM_OFF", "QEMU_RC=0" in out, "rc != 0")
+            elif "SETUP_DONE" in out:
                 rc, out = drv("run", RUNQ, "900", "aarch64", timeout=1000, env=env)
                 print(out[-1800:])
                 check("QEMU -accel kvm starts (no KVM ioctl failure)", "KVM_" not in out and "Unexpected error" not in out, out[-400:])

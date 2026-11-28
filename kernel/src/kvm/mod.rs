@@ -109,6 +109,46 @@ pub(crate) fn ipa_max_bits() -> u32 {
 
 pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 { cap::answer(c, ipa_max_bits(), vgic) }
 
+/// GICv2 host: find GICH/GICV/maintenance (ACPI MADT already filled `gic::*_base`; else the DT
+/// GIC node's `reg` entries 3/4 and `interrupts`), map GICH and publish it to the vGIC code.
+/// Leaves the v2 vGIC unoffered (`gich_va() == 0`) when anything is missing.
+fn gicv2_discover() {
+    use arch_aarch64::gic;
+    if gic::is_v3() { return; }
+    if gic::gich_base() == 0 {
+        let mut found: Option<(usize, usize, u32)> = None;
+        unsafe {
+            boot::device_tree::for_each_compatible(&mut |n| {
+                let c = n.compat;
+                let is_gic = c.split(|&b| b == 0).any(|x| x == b"arm,gic-400" || x == b"arm,cortex-a15-gic" || x == b"arm,cortex-a7-gic");
+                if found.is_some() || !is_gic || n.regs_n < 4 { return; }
+                let mut maint = 0u32;
+                if n.interrupts.len() >= 12 {
+                    let w = |i: usize| u32::from_be_bytes([n.interrupts[i], n.interrupts[i + 1], n.interrupts[i + 2], n.interrupts[i + 3]]);
+                    maint = match w(0) { 1 => 16 + w(4), 0 => 32 + w(4), _ => 0 };
+                }
+                found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, maint));
+            });
+        }
+        if let Some((h, v, m)) = found {
+            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: m });
+        } else if cfg!(feature = "rpi5") {
+            // Standard GIC-400 layout when the firmware DT omits the virtualization frames.
+            let d = gic::gicd_base();
+            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 25 });
+        }
+    }
+    let (h, v, m) = (gic::gich_base(), gic::gicv_base(), gic::maint_intid());
+    if h == 0 || v == 0 { return; }
+    if m != 0 && m != gic::PPI_KVM_MAINT {
+        serial_print_str("[KVM] GICv2: unexpected maintenance INTID, v2 vGIC off\n");
+        return;
+    }
+    let Some(va) = mm::kva::ioremap(h as u64, 0x1000, mm::kva::CacheMode::Uncached) else { return };
+    arch_aarch64::kvm::vgic_hw::set_gich_va(va);
+    serial_print_str(&alloc::format!("[KVM] GICv2 vGIC: GICH={:#x} GICV={:#x} maint={}\n", h, v, m));
+}
+
 /// Boot: /dev/kvm exists only on a VHE host (kernel at EL2, E2H=1).
 pub(crate) fn init() {
     if !arch_aarch64::hyp::vhe() { return; }
@@ -117,6 +157,7 @@ pub(crate) fn init() {
     KVM_PORT.store(port, Ordering::Release);
     set_arch_backend(&arch::BACKEND);
     set_vgic_backend(&vgicdev::BACKEND);
+    gicv2_discover();
     set_run_fn(run::run);
     set_kick_fn(kick::kick);
     kick::init();
