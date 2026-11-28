@@ -2992,7 +2992,7 @@ fn a64_platform_init(hhdm: u64) {
         serial_print_str("\n");
 
         let mut ranges = [(0usize, 0usize); 8];
-        let mut gic = arch_aarch64::gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0 };
+        let mut gic = arch_aarch64::gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: 0, gicv: 0, maint: 0 };
         if let Some(m) = p.madt {
             for i in 0..m.gicr_n { ranges[i] = (m.gicr[i].0 as usize, m.gicr[i].1 as usize); }
             if m.gicr_n == 0 && m.gicc_gicr_base != 0 {
@@ -3000,6 +3000,9 @@ fn a64_platform_init(hhdm: u64) {
             }
             gic.gicd = m.gicd_base as usize;
             gic.gicc = m.gicc_base as usize;
+            gic.gich = m.gich_base as usize;
+            gic.gicv = m.gicv_base as usize;
+            gic.maint = m.vgic_maint;
             gic.gicr = &ranges;
             serial_print_str("[ACPI] MADT gicd="); serial_print_hex(m.gicd_base as usize);
             serial_print_str(" ver="); serial_print_hex(m.gic_version as usize);

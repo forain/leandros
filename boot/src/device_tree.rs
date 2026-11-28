@@ -505,7 +505,15 @@ pub unsafe fn for_each_cpu_mpidr_at(dtb: usize, f: &mut dyn FnMut(u64)) -> bool 
 /// One DT node handed to [`for_each_compatible`]: `compat` is the raw NUL-separated
 /// `compatible` property, `reg` the first (address, size) translated through simple-bus
 /// `ranges` of the ancestors (None if the node has no `reg`).
-pub struct DtNode<'a> { pub name: &'a [u8], pub compat: &'a [u8], pub reg: Option<(u64, u64)> }
+pub struct DtNode<'a> {
+    pub name: &'a [u8], pub compat: &'a [u8], pub reg: Option<(u64, u64)>,
+    /// The first `DT_MAX_REGS` `reg` entries, translated like `reg` (`regs_n` valid).
+    pub regs: [(u64, u64); DT_MAX_REGS], pub regs_n: usize,
+    /// Raw big-endian `interrupts` property.
+    pub interrupts: &'a [u8],
+}
+
+pub const DT_MAX_REGS: usize = 5;
 
 const DT_MAX_DEPTH: usize = 16;
 
@@ -514,6 +522,7 @@ struct DtFrame {
     name: *const u8, name_len: usize,
     compat: *const u8, compat_len: usize,
     reg: *const u8, reg_len: usize,
+    intr: *const u8, intr_len: usize,
     ok: bool,
     /// Cells of this node's children (`#address-cells`, `#size-cells`).
     acells: usize, scells: usize,
@@ -552,7 +561,7 @@ pub unsafe fn for_each_compatible_at(dtb: usize, f: &mut dyn FnMut(&DtNode)) -> 
     let end = (dtb + total) as *const u8;
     let strings = (dtb + strings_off) as *const u8;
     let blank = DtFrame { name: core::ptr::null(), name_len: 0, compat: core::ptr::null(), compat_len: 0,
-        reg: core::ptr::null(), reg_len: 0, ok: true, acells: 2, scells: 1, range: None, simple_bus: false };
+        reg: core::ptr::null(), reg_len: 0, intr: core::ptr::null(), intr_len: 0, ok: true, acells: 2, scells: 1, range: None, simple_bus: false };
     let mut st = [blank; DT_MAX_DEPTH];
     let mut depth = 0usize; // number of open nodes
     while ptr < end {
@@ -573,12 +582,16 @@ pub unsafe fn for_each_compatible_at(dtb: usize, f: &mut dyn FnMut(&DtNode)) -> 
                     let n = st[depth];
                     if n.ok && !n.compat.is_null() {
                         let mut reg = None;
+                        let mut regs = [(0u64, 0u64); DT_MAX_REGS];
+                        let mut regs_n = 0;
                         if !n.reg.is_null() && depth >= 1 && depth - 1 < DT_MAX_DEPTH {
                             let par = st[depth - 1];
                             let (ac, sc) = (par.acells, par.scells);
-                            if n.reg_len >= (ac + sc) * 4 {
-                                let mut a = read_cells_raw(n.reg, ac);
-                                let sz = read_cells_raw(n.reg.add(ac * 4), sc);
+                            let ent = (ac + sc) * 4;
+                            while ent != 0 && regs_n < DT_MAX_REGS && n.reg_len >= (regs_n + 1) * ent {
+                                let e = n.reg.add(regs_n * ent);
+                                let mut a = read_cells_raw(e, ac);
+                                let sz = read_cells_raw(e.add(ac * 4), sc);
                                 // Translate through every simple-bus ancestor's single range entry.
                                 let mut d = depth - 1;
                                 loop {
@@ -589,11 +602,14 @@ pub unsafe fn for_each_compatible_at(dtb: usize, f: &mut dyn FnMut(&DtNode)) -> 
                                     if d == 0 || !anc.simple_bus { break; }
                                     d -= 1;
                                 }
-                                reg = Some((a, sz));
+                                regs[regs_n] = (a, sz);
+                                regs_n += 1;
                             }
+                            if regs_n > 0 { reg = Some(regs[0]); }
                         }
+                        let interrupts: &[u8] = if n.intr.is_null() { &[] } else { core::slice::from_raw_parts(n.intr, n.intr_len) };
                         f(&DtNode { name: core::slice::from_raw_parts(n.name, n.name_len),
-                            compat: core::slice::from_raw_parts(n.compat, n.compat_len), reg });
+                            compat: core::slice::from_raw_parts(n.compat, n.compat_len), reg, regs, regs_n, interrupts });
                     }
                 }
                 if depth == 0 { break; }
@@ -610,6 +626,7 @@ pub unsafe fn for_each_compatible_at(dtb: usize, f: &mut dyn FnMut(&DtNode)) -> 
                     match pname {
                         b"compatible" => { fr.compat = data; fr.compat_len = len; }
                         b"reg" => { fr.reg = data; fr.reg_len = len; }
+                        b"interrupts" => { fr.intr = data; fr.intr_len = len; }
                         b"status" => {
                             let v = core::slice::from_raw_parts(data, len.min(4));
                             fr.ok = v.starts_with(b"okay") || v.starts_with(b"ok\0");

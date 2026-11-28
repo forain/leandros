@@ -127,6 +127,24 @@ pub fn next_check_at(phase_ns: u64, now: u64) -> u64 {
     }
 }
 
+/// Like `next_check_at`, for a flip issued at `issued` that is STILL pending at `now`. A flip
+/// latches at the first boundary after its issue; when that boundary's window has passed without
+/// a latch the prediction was off (drift after an idle stretch), and jumping to the next frame's
+/// window would report it a whole frame late. Look every 250 us until it latches instead.
+pub fn next_check_pending_at(phase_ns: u64, now: u64, issued_ns: u64) -> u64 {
+    if phase_ns == 0 { return now + 1_000_000; }
+    let k = issued_ns.saturating_sub(phase_ns).div_ceil(FRAME_NS);
+    let pred = phase_ns + k * FRAME_NS;
+    if now >= pred + boundary_slack(pred - phase_ns) { return now + 250_000; }
+    next_check_at(phase_ns, now)
+}
+
+/// Phase to keep after the takeover flip: none. The takeover latch is observed through
+/// `wait_latch`'s 6 ms + 2 ms sleeps, so its observation time can be ms away from the real
+/// boundary; a phase learned from it would aim the next flips' check windows at the wrong place.
+/// 0 means "unknown": the next flips are watched every 1 ms until a real observation exists.
+pub fn takeover_phase() -> u64 { 0 }
+
 /// The phase to remember when a latch is seen at `now` (observation time). When `now` lies near
 /// a predicted boundary it is adopted (it tracks the real period); when it lies far from every
 /// prediction the observation itself was late (busy worker), so the grid point is kept instead
@@ -207,6 +225,25 @@ pub mod stats {
     pub static FENCE_MAX_NS: AtomicU64 = AtomicU64::new(0);
     pub static FENCE_N: AtomicU64 = AtomicU64::new(0);
     pub static TAKEOVER_NS: AtomicU64 = AtomicU64::new(0);
+    /// Takeover flips (the first flip from the firmware framebuffer), kept out of the lateness stats.
+    pub static TAKEOVERS: AtomicU64 = AtomicU64::new(0);
+    /// Worst bounded lateness: bound (ns), flip sequence number, ktime, and the age of the phase
+    /// (ns since it was learned; 0 when none) when the event was seen.
+    pub static WORST_NS: AtomicU64 = AtomicU64::new(0);
+    pub static WORST_SEQ: AtomicU64 = AtomicU64::new(0);
+    pub static WORST_AT: AtomicU64 = AtomicU64::new(0);
+    pub static WORST_PHASE_AGE: AtomicU64 = AtomicU64::new(0);
+    /// A takeover flip completed: counted apart, it has no vblank phase to be late against.
+    pub fn record_takeover() { TAKEOVERS.fetch_add(1, Relaxed); }
+    /// Remember the worst bounded event (called next to `record_event` with `Some`).
+    pub fn record_worst(bound_ns: u64, seq: u64, at: u64, phase_age: u64) {
+        if bound_ns > WORST_NS.load(Relaxed) {
+            WORST_NS.store(bound_ns, Relaxed);
+            WORST_SEQ.store(seq, Relaxed);
+            WORST_AT.store(at, Relaxed);
+            WORST_PHASE_AGE.store(phase_age, Relaxed);
+        }
+    }
     pub static KSYNC: AtomicU64 = AtomicU64::new(0);
 
     /// Account one flip event. `bound_ns` is `Some(now - last observation that saw it pending)`,
@@ -257,7 +294,8 @@ pub mod stats {
     /// Zero every counter (`LIVE` and `TAKEOVER_NS` describe state, not a count, and stay).
     pub fn reset() {
         for c in [&FLIPS, &WAITS, &TICKS, &BUSY_REFUSED, &EVENTS, &MISSED, &PERIOD_FRAMES, &PERIOD_NS,
-                  &FENCE_NS, &FENCE_MAX_NS, &FENCE_N, &KSYNC] { c.store(0, Relaxed); }
+                  &FENCE_NS, &FENCE_MAX_NS, &FENCE_N, &KSYNC, &TAKEOVERS, &WORST_NS, &WORST_SEQ, &WORST_AT,
+                  &WORST_PHASE_AGE] { c.store(0, Relaxed); }
         for c in LATE.iter().chain(LINE_LATE.iter()) { c.store(0, Relaxed); }
         for c in &LINE { c.store(0, Relaxed); }
         for c in [&LATE_UNBOUNDED, &LINE_SKIPPED, &RING_N] { c.store(0, Relaxed); }
@@ -277,6 +315,9 @@ pub mod stats {
         let _ = writeln!(o, "late_bound {} {} {} {} {} {} {}", g(&LATE[0]), g(&LATE[1]), g(&LATE[2]), g(&LATE[3]),
                          g(&LATE[4]), g(&LATE[5]), g(&LATE[6]));
         let _ = writeln!(o, "late_unbounded {}", g(&LATE_UNBOUNDED));
+        let _ = writeln!(o, "takeover_events {}", g(&TAKEOVERS));
+        let _ = writeln!(o, "late_worst_us {} flip_seq {} at_ms {} phase_age_ms {}", g(&WORST_NS) / 1000, g(&WORST_SEQ),
+                         g(&WORST_AT) / 1_000_000, g(&WORST_PHASE_AGE) / 1_000_000);
         let _ = writeln!(o, "scan_line UNVERIFIED (STATUS[12:0]; bins of 0..vtotal/8, last = line>=vtotal or unknown vtotal)");
         let _ = writeln!(o, "line_bins {} {} {} {} {} {} {} {} {}", g(&LINE[0]), g(&LINE[1]), g(&LINE[2]), g(&LINE[3]),
                          g(&LINE[4]), g(&LINE[5]), g(&LINE[6]), g(&LINE[7]), g(&LINE[8]));
@@ -529,13 +570,18 @@ mod hw {
     /// events waiting for a vblank).
     fn latched(s: &mut State, now: u64) {
         s.pending = false;
+        let phase_age = if s.phase_ns == 0 { 0 } else { now.wrapping_sub(s.phase_ns) };
         s.phase_ns = latched_phase(s.phase_ns, now);
         let st = rd(CH_STATUS);
         let vtotal = vtotal_guess(s.fw.h);
         let period = match stats::period_ns() { 0 => FRAME_NS, p => p };
         stats::record_status(st, now, s.fw.h, vtotal, period);
-        if s.ev != 0 {
-            stats::record_event(if s.seen_pending { Some(now.wrapping_sub(s.last_pending_ns)) } else { None });
+        if s.flips == 1 {
+            stats::record_takeover();
+        } else if s.ev != 0 {
+            let bound = if s.seen_pending { Some(now.wrapping_sub(s.last_pending_ns)) } else { None };
+            stats::record_event(bound);
+            if let Some(b) = bound { stats::record_worst(b, s.flips, now, phase_age); }
         }
         s.seen_pending = false;
         poll(s);
@@ -578,7 +624,7 @@ mod hw {
             } else {
                 s.last_pending_ns = now;
                 s.seen_pending = true;
-                arm(next_check(s, now));
+                arm(next_check_pending_at(s.phase_ns, now, s.issued_ns));
                 return;
             }
         } else if !s.extra.is_empty() {
@@ -677,6 +723,7 @@ mod hw {
             if s.pending {
                 stats::TAKEOVER_NS.store(n.wrapping_sub(s.issued_ns), Ordering::Relaxed);
                 latched(s, n);
+                s.phase_ns = takeover_phase();
             }
         } else {
             let n = s.issued_ns;
@@ -877,6 +924,41 @@ mod tests {
         stats::text(&mut t);
         assert!(t.contains("line_outside_active 1\n"), "{}", t);
         stats::reset();
+    }
+
+    /// The takeover flip is seen through 6 ms + 2 ms sleeps: it must leave no phase behind and
+    /// must be counted apart; a real later flip still lands in the lateness histogram.
+    #[test]
+    fn takeover_is_not_late_and_leaves_no_phase() {
+        let _g = STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        stats::reset();
+        assert_eq!(takeover_phase(), 0);
+        // With no phase the driver looks every 1 ms, so the next flip is seen < 1 ms late.
+        assert_eq!(next_check_at(takeover_phase(), 5_000_000), 6_000_000);
+        stats::record_takeover();
+        stats::record_event(Some(9_000_000)); // a later flip that really was late still counts
+        stats::record_worst(9_000_000, 7, 123_000_000, 40_000_000);
+        stats::record_worst(1_000_000, 8, 1, 1); // not worse: ignored
+        let mut t = String::new();
+        stats::text(&mut t);
+        assert!(t.contains("takeover_events 1\n") && t.contains("events 1\n"), "{}", t);
+        assert!(t.contains("late_bound 0 0 0 0 0 0 1\n"), "{}", t);
+        assert!(t.contains("late_worst_us 9000 flip_seq 7 at_ms 123 phase_age_ms 40\n"), "{}", t);
+        stats::reset();
+    }
+
+    /// Worst Pi event: phase 581 ms old, boundary later than the window. Once the window of the
+    /// first boundary after issue has passed, the flip is watched every 250 us (was: next frame).
+    #[test]
+    fn pending_past_window_is_polled_not_skipped() {
+        let phase = 1_000_000_000u64;
+        let issued = phase + 40 * FRAME_NS + 2_000_000; // 2 ms after a predicted boundary
+        let pred = phase + 41 * FRAME_NS;
+        let end = pred + boundary_slack(pred - phase);
+        assert_eq!(next_check_pending_at(phase, end + 10, issued), end + 10 + 250_000);
+        assert!(next_check_at(phase, end + 10) > end + 10_000_000); // the old behaviour
+        // Before the window closes nothing changes.
+        assert_eq!(next_check_pending_at(phase, pred - 1_000_000, issued), next_check_at(phase, pred - 1_000_000));
     }
 
     #[test]
