@@ -3,7 +3,7 @@
 //! Rules follow Linux `__kvm_set_memory_region` as far as QEMU can observe:
 //! slot id < 32 and address space 0 only, page alignment, size 0 deletes,
 //! overlap with another slot is EEXIST, a live slot may only move (same hva,
-//! size and READONLY) and LOG_DIRTY_PAGES is refused (M1-M3 have no dirty log).
+//! size and READONLY); LOG_DIRTY_PAGES may be toggled on a live slot (`Change::Flags`).
 use crate::abi::*;
 
 pub const EINVAL: i32 = 22;
@@ -21,6 +21,8 @@ pub struct Slot {
 
 impl Slot {
     pub fn readonly(&self) -> bool { self.flags & KVM_MEM_READONLY != 0 }
+    pub fn logging(&self) -> bool { self.flags & KVM_MEM_LOG_DIRTY_PAGES != 0 }
+    pub fn pages(&self) -> u64 { self.size / PAGE }
     pub fn gpa_end(&self) -> u64 { self.gpa + self.size }
 }
 
@@ -30,6 +32,8 @@ pub enum Change {
     Created,
     Deleted(Slot),
     Moved(Slot),
+    /// Only the flags changed (dirty logging toggled); carries the old slot.
+    Flags(Slot),
     Nothing,
 }
 
@@ -54,7 +58,6 @@ impl SlotTable {
         let id = (r.slot & 0xffff) as usize;
         if id >= KVM_NR_MEMSLOTS as usize { return Err(EINVAL); }
         if r.flags & !(KVM_MEM_LOG_DIRTY_PAGES | KVM_MEM_READONLY) != 0 { return Err(EINVAL); }
-        if r.flags & KVM_MEM_LOG_DIRTY_PAGES != 0 { return Err(EINVAL); }
         if r.guest_phys_addr % PAGE != 0 || r.memory_size % PAGE != 0 || r.userspace_addr % PAGE != 0 {
             return Err(EINVAL);
         }
@@ -81,6 +84,10 @@ impl SlotTable {
         if new.gpa != old.gpa {
             self.slots[id] = new;
             return Ok(Change::Moved(old));
+        }
+        if new.flags != old.flags {
+            self.slots[id] = new;
+            return Ok(Change::Flags(old));
         }
         Ok(Change::Nothing)
     }

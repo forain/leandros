@@ -162,3 +162,58 @@ pub static EXC_HANDLER: [u32; 10] = [
     0xb9000c20, // str w0, [x1, #12]
     0x14000000, // b .
 ];
+
+/// dirtylog: loop { mask = [RAM+0x800]; for page i in 1..16 with bit i of mask set: write 0xaa to RAM+i*0x1000; MMIO store "round done" }
+pub static DIRTY: [u32; 51] = [
+    0xd2a80001, // movz x1, #0x4000, lsl #16
+    0xb9480022, // ldr w2, [x1, #0x800]
+    0x52801543, // movz w3, #0xaa
+    0x36080062, // tbz w2, #1, #12
+    0x91400424, // add x4, x1, #1, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36100062, // tbz w2, #2, #12
+    0x91400824, // add x4, x1, #2, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36180062, // tbz w2, #3, #12
+    0x91400c24, // add x4, x1, #3, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36200062, // tbz w2, #4, #12
+    0x91401024, // add x4, x1, #4, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36280062, // tbz w2, #5, #12
+    0x91401424, // add x4, x1, #5, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36300062, // tbz w2, #6, #12
+    0x91401824, // add x4, x1, #6, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36380062, // tbz w2, #7, #12
+    0x91401c24, // add x4, x1, #7, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36400062, // tbz w2, #8, #12
+    0x91402024, // add x4, x1, #8, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36480062, // tbz w2, #9, #12
+    0x91402424, // add x4, x1, #9, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36500062, // tbz w2, #10, #12
+    0x91402824, // add x4, x1, #10, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36580062, // tbz w2, #11, #12
+    0x91402c24, // add x4, x1, #11, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36600062, // tbz w2, #12, #12
+    0x91403024, // add x4, x1, #12, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36680062, // tbz w2, #13, #12
+    0x91403424, // add x4, x1, #13, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36700062, // tbz w2, #14, #12
+    0x91403824, // add x4, x1, #14, lsl #12
+    0xb9000083, // str w3, [x4]
+    0x36780062, // tbz w2, #15, #12
+    0x91403c24, // add x4, x1, #15, lsl #12
+    0xb9000083, // str w3, [x4]
+    0xd2a12005, // movz x5, #0x900, lsl #16
+    0xb90000a3, // str w3, [x5]
+    0x17ffffce, // b #-200
+];

@@ -1073,13 +1073,137 @@ unsafe fn ph_excifetch() -> bool {
     pass(n, b"fetch outside any memslot: prefetch abort (EC 0x21, external abort) injected, no KVM_RUN error")
 }
 
+
+// ---- dirty logging ---------------------------------------------------------------------------
+const KVM_GET_DIRTY_LOG: usize = 0x4010_AE42;
+const KVM_CLEAR_DIRTY_LOG: usize = 0xC018_AEC0;
+const KVM_ENABLE_CAP: usize = 0x4068_AEA3;
+const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: usize = 168;
+const MEM_LOG_DIRTY_PAGES: u32 = 1;
+const ENOENT: c_int = 2;
+
+#[repr(C)]
+struct DirtyLog { slot: u32, pad: u32, bitmap: u64 }
+#[repr(C)]
+struct ClearLog { slot: u32, num: u32, first: u64, bitmap: u64 }
+#[repr(C)]
+struct EnableCap { cap: u32, flags: u32, args: [u64; 4], pad: [u8; 64] }
+
+/// Pages `pg` (1..15) as a bitmask.
+const fn pages(pg: &[u32]) -> u64 {
+    let mut m = 0u64; let mut i = 0;
+    while i < pg.len() { m |= 1u64 << pg[i]; i += 1; }
+    m
+}
+
+/// The guest writes the pages in `mask` (bit i = page i of the 16-page slot) and reports by MMIO.
+unsafe fn dirty_round(n: &[u8], c: &Ctx, mask: u64) -> bool {
+    (c.ram.add(0x800) as *mut u32).write_volatile(mask as u32);
+    if expect_mmio(n, c, b"round", MMIO_GPA, true, 4).is_none() { return false; }
+    for i in 1..16usize {
+        let v = (c.ram.add(i * 0x1000) as *const u32).read_volatile();
+        if (mask >> i) & 1 != 0 && v != 0xaa { return fail(n, b"guest did not write page", i as u64); }
+    }
+    true
+}
+
+unsafe fn dirty_get(c: &Ctx, slot: u32) -> Result<u64, c_int> {
+    let mut bm = [u64::MAX; 2]; // garbage: the kernel must overwrite exactly the 8 bytes of 16 pages
+    let l = DirtyLog { slot, pad: 0, bitmap: bm.as_mut_ptr() as u64 };
+    if ioctl(c.vm, KVM_GET_DIRTY_LOG, &l as *const DirtyLog) != 0 { return Err(errno()); }
+    if bm[1] != u64::MAX { return Err(1000); } // wrote past ALIGN(npages, 64) / 8
+    Ok(bm[0])
+}
+
+unsafe fn want_dirty(n: &[u8], c: &Ctx, what: &[u8], expect: u64) -> bool {
+    match dirty_get(c, 0) {
+        Ok(b) if b == expect => true,
+        Ok(b) => { Line::new().s(b"KVMTEST ").s(n).s(b" FAIL ").s(what).s(b": bitmap=").x(b).s(b" want=").x(expect).flush(); FAIL += 1; false }
+        Err(e) => fail(n, b"GET_DIRTY_LOG errno", e as u64),
+    }
+}
+
+unsafe fn set_log(c: &Ctx, on: bool) -> c_int {
+    let rg = MemRegion { slot: 0, flags: if on { MEM_LOG_DIRTY_PAGES } else { 0 }, gpa: RAM_GPA, size: RAM_SIZE as u64, hva: c.ram as u64 };
+    ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion)
+}
+
+unsafe fn ph_dirtylog_one(n: &[u8], manual: bool) -> bool {
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2) != 1 { return fail(n, b"CAP_MANUAL_DIRTY_LOG_PROTECT2 must be 1", 0); }
+    let Some(c) = setup(n, kvm, &blob::DIRTY) else { return false; };
+    let a = pages(&[1, 3, 4, 9]);
+    let b = pages(&[3, 5, 15]);
+    // no logging yet: no bitmap
+    if let Err(e) = dirty_get(&c, 0) { if e != ENOENT { return fail(n, b"GET_DIRTY_LOG without logging, errno (want ENOENT)", e as u64); } }
+    else { return fail(n, b"GET_DIRTY_LOG without logging succeeded", 0); }
+    if manual {
+        let cap = EnableCap { cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 as u32, flags: 0, args: [1, 0, 0, 0], pad: [0; 64] };
+        if ioctl(c.vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { return fail(n, b"ENABLE_CAP(MANUAL_PROTECT2) errno", errno() as u64); }
+    } else {
+        let cl = ClearLog { slot: 0, num: 16, first: 0, bitmap: 0 };
+        if ioctl(c.vm, KVM_CLEAR_DIRTY_LOG, &cl as *const ClearLog) >= 0 || errno() != EINVAL { return fail(n, b"CLEAR_DIRTY_LOG without manual protect must be EINVAL, errno", errno() as u64); }
+    }
+    // pages 2 and 6 are mapped writable before logging starts: enabling it must write-protect them
+    if !dirty_round(n, &c, pages(&[2, 6])) { return false; }
+    if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    match dirty_get(&c, 9) { Err(e) if e == EINVAL => {} _ => return fail(n, b"GET_DIRTY_LOG(slot 9) must be EINVAL", 0) }
+    if !want_dirty(n, &c, b"fresh log", 0) { return false; }
+    if !dirty_round(n, &c, pages(&[2])) { return false; }
+    if !want_dirty(n, &c, b"write to a page mapped before logging", pages(&[2])) { return false; }
+    if manual {
+        // GET does not reset in manual mode: clear page 2 explicitly
+        if !want_dirty(n, &c, b"GET must not clear in manual mode", pages(&[2])) { return false; }
+        let bm = [pages(&[2])];
+        let cl = ClearLog { slot: 0, num: 16, first: 0, bitmap: bm.as_ptr() as u64 };
+        if ioctl(c.vm, KVM_CLEAR_DIRTY_LOG, &cl as *const ClearLog) != 0 { return fail(n, b"CLEAR_DIRTY_LOG errno", errno() as u64); }
+        if !want_dirty(n, &c, b"after CLEAR of page 2", 0) { return false; }
+        let bad = ClearLog { slot: 0, num: 16, first: 1, bitmap: bm.as_ptr() as u64 };
+        if ioctl(c.vm, KVM_CLEAR_DIRTY_LOG, &bad as *const ClearLog) >= 0 || errno() != EINVAL { return fail(n, b"CLEAR_DIRTY_LOG(first_page=1) must be EINVAL", 0); }
+        // round A, GET twice (idempotent), clear {1,3}, remainder stays
+        if !dirty_round(n, &c, a) { return false; }
+        if !want_dirty(n, &c, b"round A", a) || !want_dirty(n, &c, b"round A again", a) { return false; }
+        let bm = [pages(&[1, 3])];
+        let cl = ClearLog { slot: 0, num: 16, first: 0, bitmap: bm.as_ptr() as u64 };
+        if ioctl(c.vm, KVM_CLEAR_DIRTY_LOG, &cl as *const ClearLog) != 0 { return fail(n, b"CLEAR_DIRTY_LOG(2) errno", errno() as u64); }
+        if !want_dirty(n, &c, b"A minus the cleared pages", pages(&[4, 9])) { return false; }
+        // a cleared page is protected again: writing it re-dirties it
+        if !dirty_round(n, &c, pages(&[1])) { return false; }
+        if !want_dirty(n, &c, b"cleared page written again", pages(&[1, 4, 9])) { return false; }
+    } else {
+        if !dirty_round(n, &c, a) { return false; }
+        if !want_dirty(n, &c, b"round A", a) { return false; }
+        // overlap on page 3: the GET re-protected it, so the write faults again
+        if !dirty_round(n, &c, b) { return false; }
+        if !want_dirty(n, &c, b"round B (only the new set)", b) { return false; }
+        if !dirty_round(n, &c, 0) { return false; }
+        if !want_dirty(n, &c, b"round without writes", 0) { return false; }
+    }
+    // logging off: the bitmap goes away, the guest keeps running
+    if set_log(&c, false) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(no log) errno", errno() as u64); }
+    match dirty_get(&c, 0) { Err(e) if e == ENOENT => {} _ => return fail(n, b"GET_DIRTY_LOG after logging off must be ENOENT", 0) }
+    if !dirty_round(n, &c, pages(&[7])) { return false; }
+    close(c.vm); close(kvm);
+    if manual { pass(n, b"MANUAL_PROTECT2: GET keeps bits, CLEAR resets+protects the chosen pages") }
+    else { pass(n, b"bitmap == written set; round B reports only the new set; enabling logging protects mapped pages") }
+}
+
+unsafe fn ph_dirtylog() -> bool {
+    let a = ph_dirtylog_one(b"dirtylog", false);
+    CUR = b"dirtylog-manual";
+    let b = ph_dirtylog_one(b"dirtylog-manual", true);
+    a && b
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 20] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 21] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
+    (b"dirtylog", ph_dirtylog),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

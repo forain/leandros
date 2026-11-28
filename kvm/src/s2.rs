@@ -279,6 +279,22 @@ impl<A: FrameAlloc> Stage2<A> {
         true
     }
 
+    /// Drop the write permission of every writable leaf in `[ipa, ipa+len)`
+    /// (dirty logging). Returns how many leaves were downgraded; the caller
+    /// must invalidate the TLB when it is non-zero.
+    pub fn write_protect_range(&mut self, ipa: u64, len: u64) -> usize {
+        let mut n = 0;
+        let mut p = ipa & !(PAGE_SIZE - 1);
+        let end = ipa.saturating_add(len);
+        while p < end {
+            if let Some((_, perm)) = self.walk(p) {
+                if perm.write && self.protect(p, Perm { write: false, ..perm }) { n += 1; }
+            }
+            p += PAGE_SIZE;
+        }
+        n
+    }
+
     /// Unmap `[ipa, ipa+len)` (page aligned; clamped to the IPA space),
     /// calling `f(pa)` for every page that was mapped, then freeing table
     /// frames that became empty (never the root). Returns the page count.

@@ -43,16 +43,37 @@ impl Vm {
     /// KVM_SET_USER_MEMORY_REGION. No mapping happens here; stage 2 fills lazily.
     pub(super) fn set_memory_region(&self, r: &KvmUserspaceMemoryRegion) -> isize {
         let change = self.slots.lock().set(r, 1u64 << self.ipa_bits);
+        let id = (r.slot & 0xffff) as usize;
         match change {
             Err(e) => -(e as isize),
-            Ok(Change::Deleted(old)) | Ok(Change::Moved(old)) => { self.unmap_ipa(old.gpa, old.size); 0 }
-            Ok(_) => 0,
+            Ok(Change::Deleted(old)) | Ok(Change::Moved(old)) => {
+                self.unmap_ipa(old.gpa, old.size);
+                let cur = self.slots.lock().get(id);
+                self.sync_dirty_bitmap(id, cur);
+                0
+            }
+            Ok(Change::Flags(old)) => {
+                let cur = self.slots.lock().get(id);
+                self.sync_dirty_bitmap(id, cur);
+                // Logging just turned on: every page must fault on its next write.
+                if let Some(s) = cur { if s.logging() && !old.logging() { self.write_protect(s.gpa, s.size); } }
+                0
+            }
+            Ok(Change::Created) => { let cur = self.slots.lock().get(id); self.sync_dirty_bitmap(id, cur); 0 }
+            Ok(Change::Nothing) => 0,
         }
     }
 
     /// Map the page of `ipa` into stage 2 (called by kvm-run on a stage-2 abort
     /// with the vCPU thread inside the VM's address space). `exec` = instruction abort.
     pub fn fault(&self, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
+        let r = self.fault_inner(ipa, write, exec);
+        // Mapped writable, then marked: GET_DIRTY_LOG protects before it snapshots (dirty.rs).
+        if r.is_ok() && write { self.mark_dirty(ipa); }
+        r
+    }
+
+    fn fault_inner(&self, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
         let page = ipa & !0xfff;
         let (hva, slot) = self.slots.lock().gpa_to_hva(page).ok_or(FaultErr::NoSlot)?;
         if write && slot.readonly() { return Err(FaultErr::ReadOnly); }

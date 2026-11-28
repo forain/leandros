@@ -15,6 +15,8 @@ fn ioctl_numbers_match_linux() {
     assert_eq!(KVM_IOEVENTFD, 0x4040AE79);
     assert_eq!(KVM_IRQFD, 0x4020AE76);
     assert_eq!(KVM_ENABLE_CAP, 0x4068AEA3);
+    assert_eq!(KVM_GET_DIRTY_LOG, 0x4010AE42);
+    assert_eq!(KVM_CLEAR_DIRTY_LOG, 0xC018AEC0);
     assert_eq!(KVM_SET_DEVICE_ATTR, 0x4018AEE1);
     assert_eq!(KVM_GET_DEVICE_ATTR, 0x4018AEE2);
     assert_eq!(KVM_HAS_DEVICE_ATTR, 0x4018AEE3);
@@ -53,6 +55,8 @@ fn caps() {
     assert_eq!(KVM_CAP_ARM_USER_IRQ, 144);
     assert_eq!(KVM_CAP_ARM_VM_IPA_SIZE, 165);
     assert_eq!(answer(KVM_CAP_USER_MEMORY, 40, false), 1);
+    assert_eq!(answer(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, 40, false), 1);
+    assert_eq!(answer(KVM_CAP_ENABLE_CAP_VM, 40, false), 1);
     assert_eq!(answer(KVM_CAP_IOEVENTFD_ANY_LENGTH, 40, false), 1);
     assert_eq!(answer(KVM_CAP_ARM_VM_IPA_SIZE, 40, false), 40);
     assert_eq!(answer(KVM_CAP_NR_VCPUS, 40, false), 8);

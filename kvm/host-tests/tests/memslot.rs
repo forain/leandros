@@ -15,7 +15,6 @@ fn create_delete_and_errors() {
     assert_eq!(t.set(&r(1, 0x8000_0800, 0x1000, 0x1000, 0), LIM), Err(22));
     assert_eq!(t.set(&r(1, 0x8000_0000, 0x1000, 0x1800, 0), LIM), Err(22));
     assert_eq!(t.set(&r(1, 0x8000_0000, 0x1800, 0x1000, 0), LIM), Err(22));
-    assert_eq!(t.set(&r(1, 0x8000_0000, 0x1000, 0x1000, KVM_MEM_LOG_DIRTY_PAGES), LIM), Err(22));
     assert_eq!(t.set(&r(1, 0x8000_0000, 0x1000, 0x1000, 8), LIM), Err(22));
     assert_eq!(t.set(&r(1, LIM, 0x1000, 0x1000, 0), LIM), Err(22)); // beyond IPA space
     assert_eq!(t.set(&r(1, u64::MAX & !0xfff, 0x2000, 0x1000, 0), LIM), Err(22));
@@ -76,4 +75,17 @@ fn ioevent_rules() {
     assert_eq!(IoEvent::from_abi(&a, 7), Err(22));
     a.flags = 0; a.len = 3;
     assert_eq!(IoEvent::from_abi(&a, 7), Err(22));
+}
+
+#[test]
+fn dirty_logging_toggle() {
+    let mut t = SlotTable::new();
+    assert_eq!(t.set(&r(2, 0x8000_0000, 0x4000, 0x1000, KVM_MEM_LOG_DIRTY_PAGES), LIM), Ok(Change::Created));
+    assert!(t.get(2).unwrap().logging());
+    assert_eq!(t.get(2).unwrap().pages(), 4);
+    let on = t.get(2).unwrap();
+    assert_eq!(t.set(&r(2, 0x8000_0000, 0x4000, 0x1000, KVM_MEM_LOG_DIRTY_PAGES), LIM), Ok(Change::Nothing));
+    assert_eq!(t.set(&r(2, 0x8000_0000, 0x4000, 0x1000, 0), LIM), Ok(Change::Flags(on)));
+    assert!(!t.get(2).unwrap().logging());
+    assert_eq!(t.set(&r(2, 0x8000_0000, 0x4000, 0x1000, KVM_MEM_LOG_DIRTY_PAGES), LIM), Ok(Change::Flags(t.get(2).map(|mut s| { s.flags = 0; s }).unwrap())));
 }
