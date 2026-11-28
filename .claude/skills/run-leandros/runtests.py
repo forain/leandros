@@ -32,6 +32,7 @@ Options:
                              nvmeebs  host:nvmeebstest.py alone (Amazon EBS NVMe quirks via nvme.quirks=amzn: by-id links, writable root, 300 s stall cap)
                              stdev    host:stdevtest.py alone (two cloned f2fs mounts: distinct st_dev, cp -a works)
                              vkwl     host:vkwltest.py alone (x86_64 --venus: Vulkan swapchain on a Wayland surface into cosmic-comp, frame callbacks counted)
+                             kvmqemuv2 host:kvmqemutest.py on a gic-version=2 outer machine (GICv2 vGIC, nested -M virt,gic-version=2)
                              kvmqemu  host:kvmqemutest.py alone (aarch64 TCG, CONFIG_KVM=y, network: apk QEMU `-accel kvm` boots an Alpine kernel in the guest)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
@@ -459,6 +460,7 @@ SUITES = {
     "kvmvhe": ["host:kvmvhetest.py"],
     # kvm-plan step 7a: unmodified QEMU -accel kvm inside the guest (aarch64 TCG, CONFIG_KVM=y, network for apk; opt-in, not in regress)
     "kvmqemu": ["host:kvmqemutest.py"],
+    "kvmqemuv2": ["host:kvmqemutest.py"],
     # lane kmodblk: a kexec'd kernel mounts root with VIRTIO_BLK=m (CONFIG_VIRTIO_BLK=m build only).
     "kexecblk": ["host:kexecblktest.py"],
     # lane kexecacpi: x86_64 ACPI tables in Reserved RAM above 2 GiB survive kexec (own boot, 6G + max-ram-below-4g=3G).
@@ -1179,6 +1181,8 @@ def main(argv):
         os.environ["LEANDROS_VIRT"] = "1"  # driver.py: virt,virtualization=on + -cpu cortex-a76
         if "kvmv2" in suites:
             os.environ["LEANDROS_GIC"] = "2"  # GICv2 virt machine (Pi 5 shape)
+    if "kvmqemuv2" in suites:
+        os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "nitrox86" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "deadtimer" in suites and cmdline is None:

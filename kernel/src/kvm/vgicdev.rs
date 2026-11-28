@@ -88,12 +88,31 @@ impl DeviceOps for Dev {
             g.set_nr_vcpus(n);
         }
         if op == AttrOp::Set { g.attr_set(a.group, a.attr, &mut val)?; } else { g.attr_get(a.group, a.attr, &mut val)?; }
+        if op == AttrOp::Set && g.version == Version::V2 && g.ready {
+            if let Some(cpu) = g.cpu_base { map_gicv(&self.vm, cpu)?; }
+        }
         if op == AttrOp::Get && sz != 0 {
             let b = val.to_le_bytes();
             if unsafe { ua::copy_to_user(a.addr as usize, b.as_ptr(), sz) } != 0 { return Err(14); }
         }
         Ok(())
     }
+}
+
+/// GICv2: the guest's GICC at `cpu` is the host's GICV frame (Device memory in stage 2), as Linux
+/// maps `vgic_v2_cpu_base` at KVM_VGIC_V2_ADDR_TYPE_CPU. Idempotent.
+fn map_gicv(vm: &Arc<Vm>, cpu: u64) -> Result<(), i32> {
+    use ::kvm::s2::{Attr, Perm};
+    let v = arch_aarch64::gic::gicv_base() as u64;
+    if v == 0 || cpu & 0xfff != 0 { return Err(22); }
+    let mut s2 = vm.s2.lock();
+    for off in (0..super::vm::GICV_SIZE).step_by(4096) {
+        match s2.map(cpu + off, v + off, Perm { read: true, write: true, exec: false }, Attr::Device) {
+            Ok(()) => {}
+            Err(_) => return Err(16),
+        }
+    }
+    Ok(())
 }
 
 pub struct Backend;

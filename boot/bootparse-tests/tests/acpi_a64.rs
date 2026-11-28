@@ -93,3 +93,21 @@ fn ns16550_register_mapping() {
     assert_eq!(ns_off(NS_LSR, 2), 0x14);
     assert_eq!(ns_off(NS_LSR, 0), 5);
 }
+
+/// GICv2 GICC entry (QEMU virt gic-version=2,virtualization=on): GICC @32, GICV @40, GICH @48, maintenance GSIV @56.
+#[test]
+fn madt_gicv2_virtualization_frames() {
+    let mut t = hdr(b"APIC", 44);
+    let mut e = vec![0u8; 80];
+    e[0] = 0x0B; e[1] = 80;
+    put32(&mut e, 12, 1);
+    put64(&mut e, 32, 0x0801_0000);
+    put64(&mut e, 40, 0x0804_0000);
+    put64(&mut e, 48, 0x0803_0000);
+    put32(&mut e, 56, 25);
+    t.extend(e);
+    let n = t.len() as u32;
+    put32(&mut t, 4, n);
+    let m = parse_madt(&t).unwrap();
+    assert_eq!((m.gicc_base, m.gicv_base, m.gich_base, m.vgic_maint), (0x0801_0000, 0x0804_0000, 0x0803_0000, 25));
+}

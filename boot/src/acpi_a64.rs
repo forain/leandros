@@ -33,6 +33,10 @@ pub struct Madt {
     pub gicc_base: u64,
     /// Per-GICC redistributor base (GICv3 without a GICR structure).
     pub gicc_gicr_base: u64,
+    /// GICv2 virtualization: GICH (@48), GICV (@40) and the VGIC maintenance GSIV (@56) (ACPI 6.x GICC layout; the plan's offsets were off) of the first GICC entry.
+    pub gich_base: u64,
+    pub gicv_base: u64,
+    pub vgic_maint: u32,
     /// GIC ITS bases (type 0x0F).
     pub its: [u64; MAX_ITS],
     pub its_n: usize,
@@ -55,6 +59,9 @@ pub fn parse_madt(t: &[u8]) -> Option<Madt> {
                 if u32_at(e, 12) & 1 != 0 { m.cpus += 1; }
                 if m.gicc_base == 0 { m.gicc_base = u64_at(e, 32); }
                 if m.gicc_gicr_base == 0 { m.gicc_gicr_base = u64_at(e, 60); }
+                if m.gich_base == 0 { m.gich_base = u64_at(e, 48); }
+                if m.gicv_base == 0 { m.gicv_base = u64_at(e, 40); }
+                if m.vgic_maint == 0 { m.vgic_maint = u32_at(e, 56); }
             }
             0x0C if elen >= 24 => {
                 if m.gicd_base == 0 {
