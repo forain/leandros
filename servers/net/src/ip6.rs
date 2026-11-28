@@ -162,7 +162,7 @@ pub(crate) fn proc_if_inet6(out: &mut impl Write) {
             for b in g { let _ = write!(out, "{:02x}", b); }
             let _ = writeln!(out, " {:02x} 40 00 {:02x} {:>8}", nif.id as u32 + 2, 0x80 | dad_flags(nif.id, g), nif.name());
         }
-        if let Some(g) = crate::dhcp6::addr_of(nif.id) {
+        for g in crate::dhcp6::addrs_of(nif.id) {
             for b in g { let _ = write!(out, "{:02x}", b); }
             let _ = writeln!(out, " {:02x} 80 00 80 {:>8}", nif.id as u32 + 2, nif.name());
         }
@@ -319,20 +319,22 @@ const RS_GAP: u64 = 4 * SEC;
 const ONE_SHOT: u64 = u64::MAX;
 /// SLAAC addresses kept per NIC.
 const SLAAC_MAX: usize = 4;
+/// On-link prefixes (PIOs with the L flag) kept per NIC.
+const PFX_MAX: usize = 8;
 
 /// What router advertisements told one netif.
 #[derive(Clone, Copy)]
 struct Slaac {
     /// SLAAC addresses (one per advertised prefix, like Linux) and when their valid lifetimes end.
     addrs: [Option<([u8; 16], u64)>; SLAAC_MAX],
-    /// On-link prefix learned (with L flag): prefix, length, expiry.
-    pfx: Option<([u8; 16], u8, u64)>,
+    /// On-link prefixes learned (with L flag): prefix, length, expiry; each expires on its own.
+    pfx: [Option<([u8; 16], u8, u64)>; PFX_MAX],
     /// Default router (its link-local address) and when its lifetime ends.
     router: Option<([u8; 16], u64)>,
     rs_sent: u8,
     next_rs: u64,
 }
-impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: None, router: None, rs_sent: 0, next_rs: 0 }; }
+impl Slaac { const NONE: Slaac = Slaac { addrs: [None; SLAAC_MAX], pfx: [None; PFX_MAX], router: None, rs_sent: 0, next_rs: 0 }; }
 /// Netifs that received a router advertisement (IF_RA_RCVD).
 /// The MTU a router advertised (RA option 5) per netif, 0 = none. Linux ndisc_router_discovery:
 /// ignored below IPV6_MIN_MTU (1280) or above the device MTU (1500 here), else it becomes the
@@ -556,11 +558,21 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
             if !is_link_local(&pfx) && pref <= valid {
                 if flags & 0x80 != 0 {
                     let mut t = SLAAC.lock();
-                    changed |= t[id].pfx.map_or(true, |p| p.0 != pfx);
-                    t[id].pfx = if valid == 0 { None } else { Some((pfx, 64, life(valid, now))) };
+                    let have = t[id].pfx.iter().position(|x| x.map_or(false, |x| x.0 == pfx));
+                    let mut keep = false;
+                    if valid == 0 {
+                        if let Some(i) = have { t[id].pfx[i] = None; changed = true; }
+                    } else if let Some(i) = have {
+                        t[id].pfx[i] = Some((pfx, 64, life(valid, now)));
+                        keep = true;
+                    } else if let Some(i) = t[id].pfx.iter().position(|x| x.is_none()) {
+                        t[id].pfx[i] = Some((pfx, 64, life(valid, now)));
+                        keep = true;
+                        changed = true;
+                    }
                     drop(t);
                     PREFIXES.lock().retain(|e| !(e.0 == sid && e.1 == pfx));
-                    if valid != 0 { PREFIXES.lock().push((sid, pfx, 64, 256)); }
+                    if keep { PREFIXES.lock().push((sid, pfx, 64, 256)); }
                 }
                 if flags & 0x40 != 0 && autoconf {
                     let mut a = pfx; a[8..].copy_from_slice(&iid);
@@ -655,9 +667,13 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
         ROUTERS.lock().retain(|e| e.0 != iface::sid_of(nif.id));
         iface::notify(nif.id);
     }
-    if st.pfx.map_or(false, |p| p.2 <= now) {
-        SLAAC.lock()[id].pfx = None;
-        PREFIXES.lock().retain(|e| e.0 != iface::sid_of(nif.id));
+    for (i, p) in st.pfx.iter().enumerate() {
+        let Some((pfx, _, e)) = *p else { continue };
+        if e > now { continue; }
+        SLAAC.lock()[id].pfx[i] = None;
+        let sid = iface::sid_of(nif.id);
+        PREFIXES.lock().retain(|x| !(x.0 == sid && x.1 == pfx));
+        iface::notify(nif.id);
     }
     let st = SLAAC.lock()[id];
     if st.router.is_none() && st.addrs.iter().all(|a| a.is_none()) {
@@ -677,7 +693,7 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
         return None;
     }
     let mut next = ONE_SHOT;
-    for e in st.addrs.iter().flatten().map(|a| a.1).chain([st.router.map(|r| r.1), st.pfx.map(|p| p.2)].into_iter().flatten()) { next = next.min(e); }
+    for e in st.addrs.iter().flatten().map(|a| a.1).chain(st.pfx.iter().flatten().map(|p| p.2)).chain(st.router.map(|r| r.1)) { next = next.min(e); }
     if let Some(e) = dns_next(id) { next = next.min(e); }
     if next == ONE_SHOT { None } else { Some(next.saturating_sub(now).max(1_000_000)) }
 }
@@ -749,7 +765,7 @@ pub(crate) fn addrs6() -> Vec<A6> {
         if let Some(a) = ll_cfg(nif.id) { v.push(A6 { index: idx, addr: a, prefix: 64, scope: 253, flags: 0x80 | dad_flags(nif.id, &a) }); }
         let sl = SLAAC.lock()[nif.id as usize].addrs;
         for (g, _) in sl.iter().flatten().copied() { v.push(A6 { index: idx, addr: g, prefix: 64, scope: 0, flags: 0x80 | dad_flags(nif.id, &g) }); }
-        if let Some(g) = crate::dhcp6::addr_of(nif.id) { v.push(A6 { index: idx, addr: g, prefix: 128, scope: 0, flags: 0x80 }); }
+        for g in crate::dhcp6::addrs_of(nif.id) { v.push(A6 { index: idx, addr: g, prefix: 128, scope: 0, flags: 0x80 }); }
     }
     for &(idx, a, p) in STATIC_A.lock().iter() { v.push(A6 { index: idx, addr: a, prefix: p, scope: scope_of(&a), flags: 0x80 | nic_of(idx).map_or(0, |n| dad_flags(n.id, &a)) }); }
     v
