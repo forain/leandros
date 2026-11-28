@@ -45,6 +45,8 @@ pub trait VgicBackend: Sync {
     fn create(&self, vm: &Arc<Vm>, ty: u32) -> Result<Box<dyn DeviceOps>, i32>;
     /// KVM_IRQ_LINE of type SPI/PPI.
     fn irq_line(&self, vm: &Arc<Vm>, ty: u32, vcpu: u32, num: u32, level: bool) -> Result<(), i32>;
+    /// An MSI write through the ITS (KVM_SIGNAL_MSI / MSI irqfd): Err(ENOENT) = unmapped, Err(EBUSY) = ITS disabled.
+    fn msi(&self, _vm: &Arc<Vm>, _devid: u32, _eventid: u32) -> Result<(), i32> { Err(ENOSYS) }
     /// KVM_IRQFD (assign or deassign): `target` is the eventfd slot (referenced by the caller).
     fn irqfd(&self, _vm: &Arc<Vm>, _a: &KvmIrqfd) -> Result<(), i32> { Err(ENOSYS) }
 }

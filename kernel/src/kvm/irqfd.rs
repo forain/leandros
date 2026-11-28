@@ -17,6 +17,17 @@ fn fd_slot(pid: u32, fd: u32) -> Result<usize, isize> {
     }
 }
 
+/// Drive `gsi` through the routing table: an IRQCHIP route is an SPI line, an MSI route a write to the ITS.
+fn fire(vm: &Arc<Vm>, gsi: u32, level: bool) {
+    let dest = vm.routes.lock().resolve(gsi);
+    match dest {
+        ::kvm::irqfd::Dest::Spi(pin) => set_line(vm, pin, level),
+        ::kvm::irqfd::Dest::Msi { devid, eventid } => {
+            if level { if let Some(b) = vgic() { let _ = b.msi(vm, devid, eventid); } }
+        }
+    }
+}
+
 fn set_line(vm: &Arc<Vm>, gsi: u32, level: bool) {
     if let Some(b) = vgic() {
         let _ = b.irq_line(vm, KVM_ARM_IRQ_TYPE_SPI, 0, pure::gsi_to_intid(gsi), level);
@@ -39,7 +50,9 @@ impl Vm {
             match fd_slot(pid, a.resamplefd) { Ok(s) => Some(s), Err(e) => return e }
         } else { None };
         // The intid must exist.
-        if self.vgic.lock().as_ref().map_or(true, |g| pure::gsi_to_intid(a.gsi) >= g.nr_irqs) { return -22; }
+        if a.gsi >= KVM_MAX_IRQ_ROUTES { return -22; }
+        let routed = self.routes.lock().get(a.gsi).is_some();
+        if !routed && self.vgic.lock().as_ref().map_or(true, |g| pure::gsi_to_intid(a.gsi) >= g.nr_irqs) { return -22; }
         let e = Irqfd { slot, gsi: a.gsi, resample };
         if let Err(err) = self.irqfds.lock().assign(e) { return -(err as isize); }
         vfs::eventfd_slot_ref(slot);
@@ -57,7 +70,7 @@ impl Vm {
         for &intid in ints {
             let hits = self.irqfds.lock().resample_for(intid);
             for (gsi, rslot) in hits {
-                set_line(self, gsi, false);
+                fire(self, gsi, false);
                 vfs::eventfd_slot_signal(rslot);
             }
         }
@@ -82,8 +95,8 @@ fn on_eventfd_write(slot: usize) {
         };
         vfs::eventfd_slot_drain(slot);
         for (gsi, resampled) in hits {
-            set_line(&vm, gsi, true);
-            if !resampled { set_line(&vm, gsi, false); }
+            fire(&vm, gsi, true);
+            if !resampled { fire(&vm, gsi, false); }
         }
     }
 }

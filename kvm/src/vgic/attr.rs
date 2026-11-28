@@ -63,7 +63,7 @@ impl Vgic {
             GRP_REDIST_REGS | GRP_LEVEL_INFO => v3,
             GRP_CPU_SYSREGS => v3 && self.sysreg_known(attr & 0xffff),
             GRP_NR_IRQS => true,
-            GRP_CTRL => attr == CTRL_INIT,
+            GRP_CTRL => attr == CTRL_INIT || (v3 && attr == CTRL_SAVE_PENDING_TABLES),
             _ => false,
         };
         if ok { Ok(()) } else { Err(ENXIO) }
@@ -114,7 +114,7 @@ impl Vgic {
                 Ok(())
             }
             GRP_CTRL => {
-                if self.ready || self.inited {
+                if attr == CTRL_SAVE_PENDING_TABLES || self.ready || self.inited {
                     return Ok(());
                 }
                 // Linux: INIT builds the distributor state and does NOT need the base addresses;
