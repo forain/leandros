@@ -1201,7 +1201,7 @@ unsafe fn test_group_kill_exiting_sibling_effects() -> bool {
             let mut cs = -1i32;
             waitpid(r as i32, &mut cs, 0);
             comm_clear = cs == 0;
-            ll_print(b"gkfx reuse_tid_ok=", (r == tid as isize) as i64);
+            ll_print(b"gkfx reuse_tid_ok=", (r == tid as i64) as i64);
         } else {
             ll_print(b"gkfx clone3_set_tid_errno=", -(r as i64));
         }
