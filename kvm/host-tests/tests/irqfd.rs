@@ -37,3 +37,26 @@ fn resample_maps_gsi_to_spi() {
     assert!(t.resample_for(35).is_empty());
     assert!(t.resample_for(33).is_empty());
 }
+
+#[test]
+fn routes_default_irqchip_and_msi() {
+    use kvm::abi::*;
+    use kvm::irqfd::{Dest, Routes};
+    let mut r = Routes::new();
+    assert_eq!(r.resolve(5), Dest::Spi(5));
+    let mut e = [KvmIrqRoutingEntry::default(); 2];
+    e[0] = KvmIrqRoutingEntry { gsi: 9, type_: KVM_IRQ_ROUTING_IRQCHIP, u: [0, 40, 0, 0, 0, 0, 0, 0], ..Default::default() };
+    e[1] = KvmIrqRoutingEntry { gsi: 10, type_: KVM_IRQ_ROUTING_MSI, flags: KVM_MSI_VALID_DEVID, u: [0, 0, 3, 0x18, 0, 0, 0, 0], ..Default::default() };
+    r.set(&e).unwrap();
+    assert_eq!(r.resolve(9), Dest::Spi(40));
+    assert_eq!(r.resolve(10), Dest::Msi { devid: 0x18, eventid: 3 });
+    assert_eq!(r.resolve(11), Dest::Spi(11));
+    e[0].u[0] = 1; // irqchip 1 does not exist
+    assert!(r.set(&e).is_err());
+    assert_eq!(r.resolve(10), Dest::Msi { devid: 0x18, eventid: 3 }); // failed set keeps the old table
+    e[0].u = [0, 1000, 0, 0, 0, 0, 0, 0];
+    assert!(r.set(&e).is_err());
+    e[0].type_ = 7;
+    assert!(r.set(&e).is_err());
+    assert!(r.set(&[]).is_ok() && r.is_empty());
+}

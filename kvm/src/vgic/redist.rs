@@ -7,13 +7,18 @@ pub const RD_STRIDE: u64 = 0x2_0000;
 impl Vgic {
     pub(crate) fn redist_typer(&self, vcpu: usize) -> u64 {
         let last = (vcpu + 1 == self.nr_vcpus) as u64;
-        ((vcpu as u64) << 32) | ((vcpu as u64) << 8) | (last << 4)
+        ((vcpu as u64) << 32) | ((vcpu as u64) << 8) | (last << 4) | self.its.is_some() as u64 // PLPIS
     }
 
     pub(crate) fn redist_rd32(&self, vcpu: usize, rel: u64, ua: bool) -> u32 {
         if rel < 0x1_0000 {
             return match rel {
+                0x0 => self.cpus[vcpu].lpi_en as u32, // CTLR.EnableLPIs
                 0x4 => self.dist_iidr(),
+                0x70 => self.propbaser as u32,
+                0x74 => (self.propbaser >> 32) as u32,
+                0x78 => self.cpus[vcpu].pendbaser as u32,
+                0x7c => (self.cpus[vcpu].pendbaser >> 32) as u32,
                 0x8 => self.redist_typer(vcpu) as u32,
                 0xc => (self.redist_typer(vcpu) >> 32) as u32,
                 0xffe8 => 0x3b,
@@ -35,6 +40,17 @@ impl Vgic {
 
     pub(crate) fn redist_wr32(&mut self, vcpu: usize, rel: u64, val: u32, ua: bool) {
         if rel < 0x1_0000 {
+            if self.its.is_some() {
+                let c = &mut self.cpus[vcpu];
+                match rel {
+                    0x0 => { c.lpi_en = val & 1 != 0; self.kick_one(vcpu); }
+                    0x70 => self.propbaser = (self.propbaser & !0xffff_ffff) | val as u64,
+                    0x74 => self.propbaser = (self.propbaser & 0xffff_ffff) | (val as u64) << 32,
+                    0x78 => c.pendbaser = (c.pendbaser & !0xffff_ffff) | val as u64,
+                    0x7c => c.pendbaser = (c.pendbaser & 0xffff_ffff) | (val as u64) << 32,
+                    _ => {}
+                }
+            }
             return;
         }
         let off = rel - 0x1_0000;

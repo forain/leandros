@@ -10,15 +10,16 @@ pub struct Device {
 pub(super) fn create(vm: &Arc<Vm>, pid: u32, arg: usize) -> isize {
     let mut cd = match rd::<KvmCreateDevice>(arg) { Ok(c) => c, Err(e) => return e };
     let Some(b) = vgic() else { return -19 }; // ENODEV: no in-kernel irqchip yet
-    if !matches!(cd.type_, KVM_DEV_TYPE_ARM_VGIC_V2 | KVM_DEV_TYPE_ARM_VGIC_V3) || !b.supports(cd.type_) { return -19; }
+    if !matches!(cd.type_, KVM_DEV_TYPE_ARM_VGIC_V2 | KVM_DEV_TYPE_ARM_VGIC_V3 | KVM_DEV_TYPE_ARM_VGIC_ITS) || !b.supports(cd.type_) { return -19; }
     if cd.flags & !KVM_CREATE_DEVICE_TEST != 0 { return -22; }
     if cd.flags & KVM_CREATE_DEVICE_TEST != 0 { return 0; }
-    if vm.has_vgic() { return -17; } // EEXIST: one irqchip per VM
+    let its = cd.type_ == KVM_DEV_TYPE_ARM_VGIC_ITS;
+    if vm.has_vgic() != its { return if its { -19 } else { -17 }; } // EEXIST: one irqchip per VM; an ITS needs the GICv3 first
     let ops = match b.create(vm, cd.type_) { Ok(o) => o, Err(e) => return -(e as isize) };
     let id = next_serial();
     let fd = install(pid, K_DEV, id, Obj::Dev(Arc::new(Device { vm: vm.clone(), ty: cd.type_, ops: Mutex::new(ops) })));
     if fd < 0 { return fd; }
-    vm.vgic_dev.store(obj_id(K_DEV, id), Ordering::Release);
+    if !its { vm.vgic_dev.store(obj_id(K_DEV, id), Ordering::Release); }
     cd.fd = fd as u32;
     wr(arg, &cd)
 }

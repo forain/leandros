@@ -60,7 +60,13 @@ fn caps() {
     assert_eq!(answer(KVM_CAP_NR_MEMSLOTS, 40, false), 32);
     assert_eq!(answer(KVM_CAP_IRQFD, 40, false), 0);
     assert_eq!(answer(KVM_CAP_IRQFD, 40, true), 1);
-    for c in [KVM_CAP_SYNC_MMU, KVM_CAP_IRQ_ROUTING, KVM_CAP_ARM_SVE, KVM_CAP_ARM_PMU_V3, KVM_CAP_ARM_MTE,
+    // MSI routing (ITS): all three need the in-kernel irqchip.
+    assert_eq!((KVM_CAP_IRQ_ROUTING, KVM_CAP_SIGNAL_MSI, KVM_CAP_MSI_DEVID), (25, 77, 131));
+    assert_eq!(answer(KVM_CAP_IRQ_ROUTING, 40, true), 4096);
+    assert_eq!(answer(KVM_CAP_IRQ_ROUTING, 40, false), 0);
+    assert_eq!(answer(KVM_CAP_SIGNAL_MSI, 40, true), 1);
+    assert_eq!(answer(KVM_CAP_MSI_DEVID, 40, false), 0);
+    for c in [KVM_CAP_SYNC_MMU, KVM_CAP_ARM_SVE, KVM_CAP_ARM_PMU_V3, KVM_CAP_ARM_MTE,
               KVM_CAP_VCPU_EVENTS, KVM_CAP_DIRTY_LOG_RING, KVM_CAP_COALESCED_MMIO, KVM_CAP_GUEST_MEMFD,
               KVM_CAP_USER_MEMORY2, KVM_CAP_ARM_NISV_TO_USER, KVM_CAP_STEAL_TIME, KVM_CAP_ARM_EL1_32BIT, 9999] {
         assert_eq!(answer(c, 40, true), 0, "cap {c}");

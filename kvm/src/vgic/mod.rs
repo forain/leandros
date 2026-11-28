@@ -1,11 +1,13 @@
 //! Pure vGIC state machine (GICv2 and GICv3 emulation, list-register flush/fold).
 //! No hardware access: the EL2 half sits behind `lr::VgicHw`.
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 pub use crate::abi::vgic::*; // the UAPI constants stay reachable as kvm::vgic::GRP_* (this module shadows abi::vgic)
 pub mod abi_shim;
 pub mod attr;
 pub mod dist;
+pub mod its;
 pub mod lr;
 pub mod redist;
 pub mod v2dist;
@@ -78,6 +80,9 @@ pub struct Cpu {
     pub sgi_src: [u8; 16],
     pub lr_owner: Vec<Option<LrOwner>>,
     pub iface: CpuIface,
+    /// GICR_CTLR.EnableLPIs and GICR_PENDBASER.
+    pub lpi_en: bool,
+    pub pendbaser: u64,
 }
 
 impl Cpu {
@@ -94,6 +99,8 @@ impl Cpu {
             sgi_src: [0; 16],
             lr_owner: Vec::new(),
             iface: CpuIface { ctlr: 0, pmr: 0, bpr0: 0, bpr1: 0, ap0r: [0; 4], ap1r: [0; 4], igrpen0: 0, igrpen1: 0 },
+            lpi_en: false,
+            pendbaser: 0,
         }
     }
 }
@@ -116,6 +123,11 @@ pub struct Vgic {
     pub inited: bool,
     kicks: KickMask,
     resample: Vec<u32>,
+    /// The ITS (KVM_DEV_TYPE_ARM_VGIC_ITS) once created, and the LPIs it maps.
+    pub its: Option<its::Its>,
+    pub lpis: BTreeMap<u32, its::Lpi>,
+    pub propbaser: u64,
+    scratch: Irq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +157,10 @@ impl Vgic {
             inited: false,
             kicks: 0,
             resample: Vec::new(),
+            its: None,
+            lpis: BTreeMap::new(),
+            propbaser: 0,
+            scratch: Irq::new(),
         };
         g.set_nr_irqs(32 + ((nr_spis + 31) & !31));
         g
@@ -176,14 +192,19 @@ impl Vgic {
     }
 
     pub(crate) fn irq(&self, vcpu: usize, intid: u32) -> &Irq {
-        if intid < NR_PRIV {
+        if intid >= its::LPI_BASE {
+            self.lpis.get(&intid).map_or(&self.scratch, |l| &l.irq)
+        } else if intid < NR_PRIV {
             &self.cpus[vcpu].priv_irqs[intid as usize]
         } else {
             &self.spis[(intid - NR_PRIV) as usize]
         }
     }
     pub(crate) fn irq_mut(&mut self, vcpu: usize, intid: u32) -> &mut Irq {
-        if intid < NR_PRIV {
+        if intid >= its::LPI_BASE {
+            if !self.lpis.contains_key(&intid) { self.scratch = Irq::new(); return &mut self.scratch; }
+            &mut self.lpis.get_mut(&intid).unwrap().irq
+        } else if intid < NR_PRIV {
             &mut self.cpus[vcpu].priv_irqs[intid as usize]
         } else {
             &mut self.spis[(intid - NR_PRIV) as usize]
@@ -210,6 +231,9 @@ impl Vgic {
     }
 
     fn belongs(&self, vcpu: usize, intid: u32) -> bool {
+        if intid >= its::LPI_BASE {
+            return self.lpis.get(&intid).map_or(false, |l| l.vcpu == vcpu) && self.cpus[vcpu].lpi_en;
+        }
         intid < NR_PRIV || self.target_vcpu(intid) == Some(vcpu)
     }
 
@@ -232,6 +256,7 @@ impl Vgic {
             return false;
         }
         (0..self.nr_irqs).any(|id| self.belongs(vcpu, id) && self.deliverable(vcpu, id))
+            || self.lpis.iter().any(|(&id, l)| l.vcpu == vcpu && self.belongs(vcpu, id) && self.deliverable(vcpu, id))
     }
 
     pub(crate) fn kick_one(&mut self, vcpu: usize) {
@@ -359,7 +384,8 @@ impl Vgic {
         }
         let mut cands: Vec<Cand> = Vec::new();
         if self.dist_enabled {
-            for intid in 0..self.nr_irqs {
+            let lpi_ids: Vec<u32> = self.lpis.iter().filter(|(_, l)| l.vcpu == vcpu).map(|(k, _)| *k).collect();
+            for intid in (0..self.nr_irqs).chain(lpi_ids) {
                 if !self.belongs(vcpu, intid) {
                     continue;
                 }

@@ -63,6 +63,8 @@ pub mod ioctl {
     pub const KVM_SET_USER_MEMORY_REGION: usize = iow(0x46, size_of::<KvmUserspaceMemoryRegion>());
     pub const KVM_IRQ_LINE: usize = iow(0x61, size_of::<KvmIrqLevel>());
     pub const KVM_IRQFD: usize = iow(0x76, size_of::<KvmIrqfd>());
+    pub const KVM_SET_GSI_ROUTING: usize = iow(0x6a, 8);
+    pub const KVM_SIGNAL_MSI: usize = iow(0xa5, size_of::<KvmMsi>());
     pub const KVM_IOEVENTFD: usize = iow(0x79, size_of::<KvmIoeventfd>());
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
@@ -196,7 +198,8 @@ pub mod vgic {
     pub const CTRL_INIT: u64 = 0;
     pub const CTRL_ITS_SAVE_TABLES: u64 = 1;
     pub const CTRL_ITS_RESTORE_TABLES: u64 = 2;
-    pub const CTRL_ITS_RESET: u64 = 3;
+    pub const CTRL_SAVE_PENDING_TABLES: u64 = 3;
+    pub const CTRL_ITS_RESET: u64 = 4;
     // GRP_ADDR attr values
     pub const V2_ADDR_TYPE_DIST: u64 = 0;
     pub const V2_ADDR_TYPE_CPU: u64 = 1;
@@ -246,6 +249,41 @@ pub struct KvmIrqfd {
     pub resamplefd: u32,
     pub pad: [u8; 16],
 }
+/// struct kvm_msi (KVM_SIGNAL_MSI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmMsi {
+    pub address_lo: u32,
+    pub address_hi: u32,
+    pub data: u32,
+    pub flags: u32,
+    pub devid: u32,
+    pub pad: [u8; 12],
+}
+pub const KVM_MSI_VALID_DEVID: u32 = 1;
+pub const KVM_MAX_IRQ_ROUTES: u32 = 4096;
+pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
+pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
+
+/// struct kvm_irq_routing_entry: gsi, type, flags, pad, then a 32-byte union
+/// (irqchip {irqchip, pin} / msi {address_lo, address_hi, data, devid}).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmIrqRoutingEntry {
+    pub gsi: u32,
+    pub type_: u32,
+    pub flags: u32,
+    pub pad: u32,
+    pub u: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmIrqRoutingHdr {
+    pub nr: u32,
+    pub flags: u32,
+}
+
 pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
 pub const KVM_IRQFD_FLAG_RESAMPLE: u32 = 1 << 1;
 
@@ -388,6 +426,8 @@ pub mod cap {
     pub const KVM_CAP_IRQ_ROUTING: u32 = 25;
     pub const KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: u32 = 30;
     pub const KVM_CAP_IRQFD: u32 = 32;
+    pub const KVM_CAP_SIGNAL_MSI: u32 = 77;
+    pub const KVM_CAP_MSI_DEVID: u32 = 131;
     pub const KVM_CAP_IOEVENTFD: u32 = 36;
     pub const KVM_CAP_INTERNAL_ERROR_DATA: u32 = 40;
     pub const KVM_CAP_VCPU_EVENTS: u32 = 41;
@@ -430,7 +470,8 @@ pub mod cap {
             | KVM_CAP_ARM_USER_IRQ
             | KVM_CAP_READONLY_MEM
             | KVM_CAP_MP_STATE => 1,
-            KVM_CAP_IRQCHIP | KVM_CAP_IRQFD => vgic as i32,
+            KVM_CAP_IRQCHIP | KVM_CAP_IRQFD | KVM_CAP_SIGNAL_MSI | KVM_CAP_MSI_DEVID => vgic as i32,
+            KVM_CAP_IRQ_ROUTING => if vgic { super::KVM_MAX_IRQ_ROUTES as i32 } else { 0 },
             KVM_CAP_NR_VCPUS | KVM_CAP_MAX_VCPUS => super::KVM_MAX_VCPUS as i32,
             KVM_CAP_NR_MEMSLOTS => super::KVM_NR_MEMSLOTS as i32,
             KVM_CAP_ARM_VM_IPA_SIZE => ipa_max as i32,
@@ -653,6 +694,8 @@ const _: () = {
     assert!(size_of::<KvmVcpuInit>() == 32);
     assert!(size_of::<KvmIrqLevel>() == 8);
     assert!(size_of::<KvmCreateDevice>() == 12);
+    assert!(size_of::<KvmMsi>() == 32);
+    assert!(size_of::<KvmIrqRoutingEntry>() == 48);
     assert!(size_of::<KvmDeviceAttr>() == 24);
     assert!(size_of::<KvmIoeventfd>() == 64);
     assert!(offset_of!(KvmIoeventfd, len) == 16);

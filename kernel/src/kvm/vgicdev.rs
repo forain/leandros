@@ -9,6 +9,56 @@ const ENODEV: i32 = 19;
 
 pub struct Dev { vm: Arc<Vm> }
 
+/// Guest memory as the ITS sees it (command queue, LPI property table): the memslot's host mapping,
+/// read from the calling vCPU/VMM thread, which runs in the VMM's address space.
+pub(super) struct VmMem<'a>(pub &'a Vm);
+impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
+    fn read(&mut self, mut gpa: u64, buf: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (4096 - (gpa as usize & 0xfff)).min(buf.len() - done);
+            let Some((hva, _)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
+            if unsafe { ua::copy_from_user(buf[done..].as_mut_ptr(), hva as usize, n) } != 0 { return false; }
+            gpa += n as u64;
+            done += n;
+        }
+        true
+    }
+}
+
+/// KVM_DEV_TYPE_ARM_VGIC_ITS: its state lives in the vGIC (`Vgic::its`).
+pub struct ItsDev { vm: Arc<Vm> }
+
+impl DeviceOps for ItsDev {
+    fn attr(&mut self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32> {
+        if op == AttrOp::Has { return Vgic::its_attr_has(a.group, a.attr); }
+        let sz = match a.group {
+            GRP_CTRL => 0,
+            GRP_ADDR => 8,
+            _ if matches!(a.attr, 0x8 | 0x80 | 0x88 | 0x90 | 0x100..=0x138) => 8,
+            _ => 4,
+        };
+        let mut val = 0u64;
+        if op == AttrOp::Set && sz != 0 {
+            let mut b = [0u8; 8];
+            if unsafe { ua::copy_from_user(b.as_mut_ptr(), a.addr as usize, sz) } != 0 { return Err(14); }
+            val = u64::from_le_bytes(b);
+        }
+        let kicks = {
+            let mut guard = self.vm.vgic.lock();
+            let g = guard.as_mut().ok_or(ENODEV)?;
+            g.its_attr_access(a.group, a.attr, &mut val, op == AttrOp::Set, &mut VmMem(&self.vm))?;
+            g.take_kicks()
+        };
+        kick::kick_mask(&self.vm, kicks);
+        if op == AttrOp::Get && sz != 0 {
+            let b = val.to_le_bytes();
+            if unsafe { ua::copy_to_user(a.addr as usize, b.as_ptr(), sz) } != 0 { return Err(14); }
+        }
+        Ok(())
+    }
+}
+
 /// Bytes the user buffer behind a device attribute holds.
 fn val_size(group: u32, attr: u64) -> usize {
     match group {
@@ -51,12 +101,21 @@ impl VgicBackend for Backend {
     fn supports(&self, ty: u32) -> bool {
         match ty {
             KVM_DEV_TYPE_ARM_VGIC_V3 => arch_aarch64::gic::is_v3(),
+            KVM_DEV_TYPE_ARM_VGIC_ITS => arch_aarch64::gic::is_v3(),
             KVM_DEV_TYPE_ARM_VGIC_V2 => !arch_aarch64::gic::is_v3() && arch_aarch64::kvm::vgic_hw::gich_va() != 0,
             _ => false,
         }
     }
 
     fn create(&self, vm: &Arc<Vm>, ty: u32) -> Result<Box<dyn DeviceOps>, i32> {
+        if ty == KVM_DEV_TYPE_ARM_VGIC_ITS {
+            let mut guard = vm.vgic.lock();
+            let g = guard.as_mut().ok_or(ENODEV)?;
+            if g.version != Version::V3 { return Err(ENODEV); }
+            if g.has_its() { return Err(17); }
+            g.its = Some(::kvm::vgic::its::Its::new());
+            return Ok(Box::new(ItsDev { vm: vm.clone() }));
+        }
         let ver = if ty == KVM_DEV_TYPE_ARM_VGIC_V3 { Version::V3 } else { Version::V2 };
         let mut g = vm.vgic.lock();
         if g.is_some() { return Err(17); }
@@ -69,6 +128,14 @@ impl VgicBackend for Backend {
         let kicks = {
             let mut g = vm.vgic.lock();
             g.as_mut().ok_or(6)?.irq_line(irq, level as u32)?
+        };
+        kick::kick_mask(vm, kicks);
+        Ok(())
+    }
+    fn msi(&self, vm: &Arc<Vm>, devid: u32, eventid: u32) -> Result<(), i32> {
+        let kicks = {
+            let mut g = vm.vgic.lock();
+            g.as_mut().ok_or(6)?.its_msi(devid, eventid)?
         };
         kick::kick_mask(vm, kicks);
         Ok(())

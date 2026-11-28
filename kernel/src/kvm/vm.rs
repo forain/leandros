@@ -44,6 +44,8 @@ pub struct Vm {
     pub vcpus: Mutex<[Option<Weak<Vcpu>>; KVM_MAX_VCPUS as usize]>,
     pub ioevents: Mutex<Vec<IoEvent>>,
     pub irqfds: Mutex<::kvm::irqfd::IrqfdTable>,
+    /// KVM_SET_GSI_ROUTING table (empty = default GSI n -> SPI n).
+    pub routes: Mutex<::kvm::irqfd::Routes>,
     /// Object id of the in-kernel irqchip device (0 = none).
     pub vgic_dev: AtomicU32,
     /// The in-kernel vGIC state machine (created by KVM_CREATE_DEVICE; `vgicdev.rs`).
@@ -104,7 +106,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
         slots: Mutex::new(SlotTable::new()), s2: Mutex::new(s2), vmid: Mutex::new(slot),
         vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
-        ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
+        ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
     NVMS.fetch_add(1, Ordering::AcqRel);
     { let mut v = VMS.lock(); v.retain(|w| w.strong_count() > 0); v.push(Arc::downgrade(&vm)); }
@@ -129,9 +131,33 @@ pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
         KVM_CREATE_DEVICE => device::create(vm, pid, arg),
         KVM_IOEVENTFD => match rd::<KvmIoeventfd>(arg) { Ok(a) => vm.ioeventfd(pid, &a), Err(e) => e },
         KVM_IRQFD => match rd::<KvmIrqfd>(arg) { Ok(a) => vm.irqfd(pid, &a), Err(e) => e },
+        KVM_SIGNAL_MSI => match rd::<KvmMsi>(arg) { Ok(m) => signal_msi(vm, &m), Err(e) => e },
+        KVM_SET_GSI_ROUTING => set_gsi_routing(vm, arg),
         KVM_ENABLE_CAP => -22,
         _ => -25, // ENOTTY
     }
+}
+
+/// KVM_SIGNAL_MSI: 1 = delivered, 0 = dropped (no such mapping / ITS off), as on Linux.
+fn signal_msi(vm: &Arc<Vm>, m: &KvmMsi) -> isize {
+    if m.flags & !KVM_MSI_VALID_DEVID != 0 || m.flags & KVM_MSI_VALID_DEVID == 0 { return -22; }
+    match (vm.has_vgic(), vgic()) {
+        (true, Some(b)) => match b.msi(vm, m.devid, m.data) {
+            Ok(()) => 1,
+            Err(2) | Err(16) => 0,
+            Err(e) => -(e as isize),
+        },
+        _ => -6,
+    }
+}
+
+fn set_gsi_routing(vm: &Arc<Vm>, arg: usize) -> isize {
+    let hdr = match rd::<KvmIrqRoutingHdr>(arg) { Ok(h) => h, Err(e) => return e };
+    if hdr.flags != 0 || hdr.nr > KVM_MAX_IRQ_ROUTES || !vm.has_vgic() { return -22; }
+    let mut ents = alloc::vec![KvmIrqRoutingEntry::default(); hdr.nr as usize];
+    let n = ents.len() * core::mem::size_of::<KvmIrqRoutingEntry>();
+    if n != 0 && unsafe { ua::copy_from_user(ents.as_mut_ptr() as *mut u8, arg + 8, n) } != 0 { return -14; }
+    match vm.routes.lock().set(&ents) { Ok(()) => 0, Err(e) => -(e as isize) }
 }
 
 fn irq_line(vm: &Arc<Vm>, l: &KvmIrqLevel) -> isize {

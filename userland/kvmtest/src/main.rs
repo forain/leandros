@@ -65,6 +65,7 @@ const KVM_RUN: usize = 0xAE80;
 const KVM_CREATE_DEVICE: usize = 0xC00C_AEE0;
 const KVM_CREATE_DEVICE_TEST: u32 = 1;
 const KVM_DEV_TYPE_ARM_VGIC_V2: u32 = 5;
+const KVM_DEV_TYPE_ARM_VGIC_ITS: u32 = 8;
 const KVM_DEV_TYPE_ARM_VGIC_V3: u32 = 7;
 const ENODEV: c_int = 19;
 
@@ -288,10 +289,10 @@ unsafe fn ph_caps() -> bool {
     let kvm = open_kvm();
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
     // [R] = QEMU hard-requires it; the rest are advertised by the plan (section 2)
-    let nonzero: [(usize, &[u8]); 17] = [
+    let nonzero: [(usize, &[u8]); 20] = [
         (3, b"USER_MEMORY"), (21, b"DESTROY_MEMORY_REGION_WORKS"), (30, b"JOIN_MEMORY_REGIONS_WORKS"),
         (40, b"INTERNAL_ERROR_DATA"), (36, b"IOEVENTFD"), (122, b"IOEVENTFD_ANY_LENGTH"), (89, b"DEVICE_CTRL"),
-        (165, b"ARM_VM_IPA_SIZE"), (9, b"NR_VCPUS"), (66, b"MAX_VCPUS"), (10, b"NR_MEMSLOTS"),
+        (25, b"IRQ_ROUTING"), (77, b"SIGNAL_MSI"), (131, b"MSI_DEVID"), (165, b"ARM_VM_IPA_SIZE"), (9, b"NR_VCPUS"), (66, b"MAX_VCPUS"), (10, b"NR_MEMSLOTS"),
         (136, b"IMMEDIATE_EXIT"), (70, b"ONE_REG"), (87, b"ARM_PSCI"), (102, b"ARM_PSCI_0_2"), (144, b"ARM_USER_IRQ"), (81, b"READONLY_MEM"),
     ];
     let mut ok = true;
@@ -299,13 +300,15 @@ unsafe fn ph_caps() -> bool {
         let v = ioctl(kvm, KVM_CHECK_EXTENSION, *id);
         if v <= 0 { Line::new().s(b"KVMTEST caps FAIL ").s(nm).s(b" (").d(*id as u64).s(b") = ").d(v as u64).flush(); FAIL += 1; ok = false; }
     }
+    let routes = ioctl(kvm, KVM_CHECK_EXTENSION, 25usize);
+    if routes != 4096 { ok = fail(n, b"IRQ_ROUTING (gsi count 4096)", routes as u64) && ok; }
     let ipa = ioctl(kvm, KVM_CHECK_EXTENSION, 165usize);
     if !(32..=48).contains(&ipa) { ok = fail(n, b"ARM_VM_IPA_SIZE out of range", ipa as u64) && ok; }
     let slots = ioctl(kvm, KVM_CHECK_EXTENSION, 10usize);
     if slots != 32 { ok = fail(n, b"NR_MEMSLOTS (plan: 32)", slots as u64) && ok; }
-    // reported as 0 on purpose: no sync-mmu (RAM discard stays off), no irq routing, no SVE/PMU/MTE/...
-    let zero: [(usize, &[u8]); 8] = [
-        (16, b"SYNC_MMU"), (25, b"IRQ_ROUTING"), (15, b"COALESCED_MMIO"), (126, b"ARM_PMU_V3"),
+    // reported as 0 on purpose: no sync-mmu (RAM discard stays off), no SVE/PMU/MTE/... (irq routing + MSI are on since the ITS)
+    let zero: [(usize, &[u8]); 7] = [
+        (16, b"SYNC_MMU"), (15, b"COALESCED_MMIO"), (126, b"ARM_PMU_V3"),
         (170, b"ARM_SVE"), (205, b"ARM_MTE"), (231, b"USER_MEMORY2"), (234, b"GUEST_MEMFD"),
     ];
     for (id, nm) in zero.iter() {
@@ -905,12 +908,79 @@ unsafe fn ph_irqfd() -> bool {
     pass(n, b"edge irqfd: eventfd write -> guest took SPI 33 (eventfd drained); level irqfd: EOI signalled the resamplefd; deassign ok")
 }
 
+
+// ---- ITS: device, registers, MSI routing, KVM_SIGNAL_MSI (no guest run) --------------------------
+const KVM_GET_DEVICE_ATTR: usize = 0x4018_AEE2;
+const KVM_SET_GSI_ROUTING: usize = 0x4008_AE6A;
+const KVM_SIGNAL_MSI: usize = 0x4020_AEA5;
+
+unsafe fn dev_get(dev: c_int, group: u32, attr: u64) -> Option<u64> {
+    let mut v = 0u64;
+    let a = DevAttr { flags: 0, group, attr, addr: &mut v as *mut u64 as u64 };
+    if ioctl(dev, KVM_GET_DEVICE_ATTR, &a as *const DevAttr) == 0 { Some(v) } else { None }
+}
+
+#[repr(C)]
+struct RouteBuf { nr: u32, flags: u32, e: [[u32; 12]; 2] }
+#[repr(C)]
+struct MsiArg { lo: u32, hi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
+
+unsafe fn ph_its() -> bool {
+    let n = b"its";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let (r3, _) = create_dev(vm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
+    if r3 < 0 { close(vm); close(kvm); return skip(n, b"no GICv3 vGIC on this host"); }
+    let (rt, e) = create_dev(vm, KVM_DEV_TYPE_ARM_VGIC_ITS, KVM_CREATE_DEVICE_TEST);
+    if rt < 0 { return fail(n, b"ITS test create errno", e as u64); }
+    let (r, e) = create_dev(vm, KVM_DEV_TYPE_ARM_VGIC_ITS, 0);
+    if r >= 0 || e != 19 { return fail(n, b"ITS before the GICv3 must be ENODEV", e as u64); }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
+    if ioctl(vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGICv3 errno", errno() as u64); }
+    let g = cd.fd as c_int;
+    if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) || !dev_attr(g, 4, 0, 0, 0) {
+        return fail(n, b"vGICv3 setup errno", errno() as u64);
+    }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_ITS, fd: 0, flags: 0 };
+    if ioctl(vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create ITS errno", errno() as u64); }
+    let its = cd.fd as c_int;
+    let (r, e) = create_dev(vm, KVM_DEV_TYPE_ARM_VGIC_ITS, 0);
+    if r >= 0 || e != 17 { return fail(n, b"a second ITS must be EEXIST", e as u64); }
+    if !dev_attr(its, 0, 4, 0x0808_0000, 8) { return fail(n, b"ITS address errno", errno() as u64); }
+    if dev_attr(its, 0, 4, 0x0808_0000, 8) { return fail(n, b"ITS address twice must fail", 0); }
+    if !dev_attr(its, 4, 0, 0, 0) { return fail(n, b"ITS CTRL_INIT errno", errno() as u64); }
+    match dev_get(its, 8, 0x8) { Some(t) if t & 1 == 1 => {} Some(t) => return fail(n, b"GITS_TYPER.PLPIS clear", t), None => return fail(n, b"GITS_TYPER errno", errno() as u64) }
+    match dev_get(its, 8, 0x4) { Some(v) if v & 0xfff == 0x43b => {} Some(v) => return fail(n, b"GITS_IIDR implementer", v), None => return fail(n, b"GITS_IIDR errno", errno() as u64) }
+    match dev_get(its, 8, 0x100) { Some(b) if b >> 56 & 7 == 1 => {} Some(b) => return fail(n, b"GITS_BASER0 type != device", b), None => return fail(n, b"GITS_BASER0 errno", errno() as u64) }
+    if !dev_attr(its, 8, 0x80, 0x4000_0000 | 1 << 63, 8) { return fail(n, b"GITS_CBASER set errno", errno() as u64); }
+    match dev_get(its, 8, 0x80) { Some(v) if v == 0x4000_0000 | 1 << 63 => {} Some(v) => return fail(n, b"GITS_CBASER readback", v), None => return fail(n, b"GITS_CBASER errno", errno() as u64) }
+    if !dev_attr(its, 4, 4, 0, 0) { return fail(n, b"ITS_CTRL_RESET errno", errno() as u64); }
+    if ioctl(its, 0x4018_AEE3usize, &DevAttr { flags: 0, group: 8, attr: 0x84, addr: 0 } as *const DevAttr) == 0 { return fail(n, b"HAS_ATTR on a non-register must fail", 0); }
+    // Routing: one IRQCHIP entry (gsi 5 -> pin 40) and one MSI entry (gsi 6, devid 0x10, event 3).
+    let mut rb = RouteBuf { nr: 2, flags: 0, e: [[0; 12]; 2] };
+    rb.e[0][0] = 5; rb.e[0][1] = 1; rb.e[0][4] = 0; rb.e[0][5] = 40;
+    rb.e[1][0] = 6; rb.e[1][1] = 2; rb.e[1][2] = 1; rb.e[1][4] = 0x0808_0000 + 0x10040; rb.e[1][6] = 3; rb.e[1][7] = 0x10;
+    if ioctl(vm, KVM_SET_GSI_ROUTING, &rb as *const RouteBuf) != 0 { return fail(n, b"SET_GSI_ROUTING errno", errno() as u64); }
+    rb.e[0][1] = 9;
+    if ioctl(vm, KVM_SET_GSI_ROUTING, &rb as *const RouteBuf) == 0 || errno() != EINVAL { return fail(n, b"bad route type must be EINVAL", errno() as u64); }
+    // KVM_SIGNAL_MSI: devid is mandatory; an unmapped (devid, event) is dropped (0).
+    let mut m = MsiArg { lo: 0x0808_0000 + 0x10040, hi: 0, data: 3, flags: 0, devid: 0x10, pad: [0; 12] };
+    if ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg) >= 0 || errno() != EINVAL { return fail(n, b"MSI without VALID_DEVID must be EINVAL", errno() as u64); }
+    m.flags = 1;
+    let r = ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg);
+    if r != 0 { return fail(n, b"MSI to an unmapped event must return 0", r as u64); }
+    close(its); close(g); close(vm); close(kvm);
+    pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (unmapped event dropped)")
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 17] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 18] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
-    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd),
+    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

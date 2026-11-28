@@ -1,0 +1,196 @@
+use kvm::vgic::abi_shim::*;
+use kvm::vgic::its::*;
+use kvm::vgic::lr::*;
+use kvm::vgic::*;
+
+const DIST: u64 = 0x0800_0000;
+const REDIST: u64 = 0x080a_0000;
+const ITS: u64 = 0x0808_0000;
+const QUEUE: u64 = 0x4000_0000;
+const PROP: u64 = 0x4001_0000;
+
+struct Mem { base: u64, bytes: Vec<u8> }
+impl GuestMem for Mem {
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
+        let o = match gpa.checked_sub(self.base) { Some(o) => o as usize, None => return false };
+        if o + buf.len() > self.bytes.len() { return false; }
+        buf.copy_from_slice(&self.bytes[o..o + buf.len()]);
+        true
+    }
+}
+fn mem() -> Mem { Mem { base: QUEUE, bytes: vec![0; 0x2_0000] } }
+
+fn gic(vcpus: usize) -> Vgic {
+    let mut g = Vgic::new(Version::V3, 96, vcpus);
+    g.its = Some(Its::new());
+    g.attr_set(GRP_ADDR, V3_ADDR_DIST, &mut { DIST }).unwrap();
+    g.attr_set(GRP_ADDR, V3_ADDR_REDIST, &mut { REDIST }).unwrap();
+    g.attr_set(GRP_CTRL, CTRL_INIT, &mut 0).unwrap();
+    let mut m = mem();
+    g.its_attr_access(GRP_ADDR, 4, &mut { ITS }, true, &mut m).unwrap();
+    g
+}
+fn w(g: &mut Vgic, m: &mut Mem, gpa: u64, len: usize, v: u64) {
+    let mut v = v;
+    assert!(g.mmio_mem(0, gpa, len, true, &mut v, m), "write {gpa:#x}");
+}
+fn r(g: &mut Vgic, gpa: u64, len: usize) -> u64 {
+    let mut v = 0;
+    assert!(g.mmio_mem(0, gpa, len, false, &mut v, &mut NoMem), "read {gpa:#x}");
+    v
+}
+fn put(m: &mut Mem, slot: usize, c: [u64; 4]) {
+    for (i, q) in c.iter().enumerate() { let o = (QUEUE - m.base) as usize + slot * 32 + i * 8; m.bytes[o..o + 8].copy_from_slice(&q.to_le_bytes()); }
+}
+
+/// Bring the ITS up (queue 4 KiB at QUEUE, property table at PROP, LPIs on) and run `cmds`.
+fn run(g: &mut Vgic, m: &mut Mem, cmds: &[[u64; 4]]) {
+    w(g, m, DIST, 4, 2);
+    w(g, m, REDIST + 0x70, 8, PROP | 15);
+    for v in 0..g.nr_vcpus as u64 { w(g, m, REDIST + v * 0x2_0000, 4, 1); }
+    w(g, m, ITS + 0x80, 8, QUEUE | 1u64 << 63); // size 0 => one page
+    w(g, m, ITS, 4, 1);
+    let first = r(g, ITS + 0x90, 8) as usize / 32;
+    for (i, c) in cmds.iter().enumerate() { put(m, first + i, *c); }
+    w(g, m, ITS + 0x88, 8, ((first + cmds.len()) * 32) as u64);
+}
+fn cmd(op: u64, dev: u64, d1: u64, d2: u64) -> [u64; 4] { [op | dev << 32, d1, d2, 0] }
+fn setup(g: &mut Vgic, m: &mut Mem, eid: u64, intid: u64, vcpu: u64) {
+    m.bytes[(PROP - QUEUE) as usize + (intid - 8192) as usize] = 0xa1; // prio 0xa0, enabled
+    run(g, m, &[
+        cmd(0x08, 5, 7, 1 << 63 | 0x1000),                 // MAPD dev 5, 8 events
+        cmd(0x09, 0, 0, 1 << 63 | vcpu << 16 | 3),          // MAPC icid 3 -> vcpu
+        cmd(0x0a, 5, eid | intid << 32, 3),                 // MAPTI
+        cmd(0x05, 0, 0, 0),                                 // SYNC
+    ]);
+}
+
+#[test]
+fn identification_and_lpi_bits() {
+    let mut g = gic(2);
+    assert_eq!(r(&mut g, DIST + 4, 4) as u32 >> 17 & 1, 1); // GICD_TYPER.LPIS
+    assert_eq!(r(&mut g, DIST + 4, 4) as u32 >> 19 & 0x1f, 15);
+    assert_eq!(r(&mut g, REDIST + 8, 8) & 1, 1); // GICR_TYPER.PLPIS
+    assert_eq!(r(&mut g, ITS + 8, 8) & 1, 1);
+    assert_eq!(r(&mut g, ITS, 4) >> 31, 1); // quiescent
+    assert_eq!(r(&mut g, ITS + 0x100, 8) >> 56 & 7, 1); // BASER0 = devices
+    assert_eq!(r(&mut g, ITS + 0x108, 8) >> 56 & 7, 4); // BASER1 = collections
+    assert_eq!(r(&mut g, ITS + 0xffe8, 4), 0x3b);
+}
+
+#[test]
+fn no_its_keeps_old_typer() {
+    let mut g = Vgic::new(Version::V3, 96, 1);
+    g.attr_set(GRP_ADDR, V3_ADDR_DIST, &mut { DIST }).unwrap();
+    g.attr_set(GRP_ADDR, V3_ADDR_REDIST, &mut { REDIST }).unwrap();
+    g.attr_set(GRP_CTRL, CTRL_INIT, &mut 0).unwrap();
+    assert_eq!(r(&mut g, DIST + 4, 4) as u32 >> 17 & 1, 0);
+    assert_eq!(r(&mut g, REDIST + 8, 8) & 1, 0);
+}
+
+#[test]
+fn mapti_msi_delivers_through_lr() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 2, 8200, 1);
+    assert_eq!(r(&mut g, ITS + 0x90, 8), 4 * 32); // all four commands consumed
+    assert!(!g.pending(1));
+    let kicks = g.its_msi(5, 2).unwrap();
+    assert_eq!(kicks, 1 << 1);
+    assert!(g.pending(1) && !g.pending(0));
+    let mut lrs = [0u64; 4];
+    g.flush(1, &mut lrs, &V3Codec);
+    let e = V3Codec.decode(lrs[0]);
+    assert_eq!((e.intid, e.prio, e.pending, e.group1), (8200, 0xa0, true, true));
+    // The guest takes it: LR retires, nothing pending afterwards.
+    g.fold(1, &[0; 4], 0xf, &V3Codec);
+    assert!(!g.pending(1));
+}
+
+#[test]
+fn unlisted_pending_lpi_is_relatched() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 9000, 0);
+    g.its_msi(5, 0).unwrap();
+    let mut lrs = [0u64; 2];
+    g.flush(0, &mut lrs, &V3Codec);
+    assert!(!g.pending(0)); // in an LR now
+    g.fold(0, &lrs, 0x2, &V3Codec); // vCPU left before taking it
+    assert!(g.pending(0));
+}
+
+#[test]
+fn disabled_lpi_and_inv() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 1, 8300, 0);
+    m.bytes[(PROP - QUEUE) as usize + (8300 - 8192)] = 0xa0; // clear the enable bit
+    run_more(&mut g, &mut m, &[cmd(0x0c, 5, 1, 0)]); // INV
+    g.its_msi(5, 1).unwrap();
+    assert!(!g.pending(0)); // pending but disabled
+    m.bytes[(PROP - QUEUE) as usize + (8300 - 8192)] = 0xa1;
+    run_more(&mut g, &mut m, &[[0x0d, 0, 3, 0]]); // INVALL icid 3
+    assert!(g.pending(0));
+}
+
+fn run_more(g: &mut Vgic, m: &mut Mem, cmds: &[[u64; 4]]) {
+    let at = r(g, ITS + 0x90, 8) as usize / 32;
+    for (i, c) in cmds.iter().enumerate() { put(m, at + i, *c); }
+    w(g, m, ITS + 0x88, 8, ((at + cmds.len()) * 32) as u64);
+}
+
+#[test]
+fn movi_clear_int_discard() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 8192, 0);
+    run_more(&mut g, &mut m, &[
+        cmd(0x09, 0, 0, 1 << 63 | 1 << 16 | 4), // MAPC icid 4 -> vcpu 1
+        cmd(0x03, 5, 0, 0),                      // INT
+    ]);
+    assert!(g.pending(0));
+    run_more(&mut g, &mut m, &[cmd(0x04, 5, 0, 0)]); // CLEAR
+    assert!(!g.pending(0));
+    run_more(&mut g, &mut m, &[cmd(0x03, 5, 0, 0), cmd(0x01, 5, 0, 4)]); // INT, MOVI -> icid 4 (vcpu 1)
+    assert!(g.pending(1) && !g.pending(0));
+    run_more(&mut g, &mut m, &[[0x0e, 0, 1 << 16, 0 << 16]]); // MOVALL vcpu1 -> vcpu0
+    assert!(g.pending(0) && !g.pending(1));
+    run_more(&mut g, &mut m, &[cmd(0x0f, 5, 0, 0)]); // DISCARD
+    assert!(!g.pending(0));
+    assert!(g.its_msi(5, 0).is_err());
+}
+
+#[test]
+fn bad_mappings_are_ignored_and_reset_clears() {
+    let mut g = gic(1);
+    let mut m = mem();
+    run(&mut g, &mut m, &[
+        cmd(0x0a, 9, 0 | 8200 << 32, 3), // MAPTI on an unmapped device
+        cmd(0x08, 9, 1, 1 << 63),        // MAPD ok
+        cmd(0x0a, 9, 0 | 8200 << 32, 3), // MAPTI: collection 3 unmapped
+        cmd(0x09, 0, 0, 1 << 63 | 5 << 16 | 3), // MAPC to a vCPU that does not exist
+        cmd(0x0a, 9, 7 | 8200 << 32, 3), // event id 7 >= 4 events
+    ]);
+    assert!(g.its_msi(9, 0).is_err() && g.its_msi(9, 7).is_err());
+    setup(&mut g, &mut m, 0, 8200, 0);
+    assert!(g.its_msi(5, 0).is_ok());
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut NoMem).unwrap();
+    assert!(g.its_msi(5, 0).is_err() && !g.pending(0));
+}
+
+#[test]
+fn attrs() {
+    let mut g = gic(1);
+    assert!(Vgic::its_attr_has(GRP_ITS_REGS, 0x80).is_ok());
+    assert!(Vgic::its_attr_has(GRP_ITS_REGS, 0x84).is_err());
+    assert!(Vgic::its_attr_has(GRP_ADDR, V3_ADDR_DIST).is_err());
+    let mut v = 0;
+    g.its_attr_access(GRP_ADDR, 4, &mut v, false, &mut NoMem).unwrap();
+    assert_eq!(v, ITS);
+    assert!(g.its_attr_access(GRP_ADDR, 4, &mut { ITS + 0x20000 }, true, &mut NoMem).is_err()); // already set
+    // A saved CBASER/CWRITER pair restores through the register attribute.
+    g.its_attr_access(GRP_ITS_REGS, 0x80, &mut { QUEUE | 1 << 63 }, true, &mut NoMem).unwrap();
+    g.its_attr_access(GRP_ITS_REGS, 0x80, &mut v, false, &mut NoMem).unwrap();
+    assert_eq!(v, QUEUE | 1 << 63);
+}

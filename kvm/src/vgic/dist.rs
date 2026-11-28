@@ -157,6 +157,7 @@ impl Vgic {
     pub(crate) fn dist_typer(&self) -> u32 {
         let lines = (self.nr_irqs / 32 - 1) & 0x1f;
         match self.version {
+            Version::V3 if self.its.is_some() => lines | (15 << 19) | (1 << 17), // IDbits 16, LPIS
             Version::V3 => lines | (9 << 19), // IDbits 10
             Version::V2 => lines | (((self.nr_vcpus as u32 - 1) & 7) << 5),
         }
@@ -279,9 +280,15 @@ impl Vgic {
 
     /// Top-level MMIO. `vcpu` is the faulting vCPU. Returns false if gpa is not ours.
     pub fn mmio(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64) -> bool {
+        self.mmio_mem(vcpu, gpa, len, write, val, &mut super::its::NoMem)
+    }
+
+    /// `mmio` with guest memory (ITS command queue, LPI property table).
+    pub fn mmio_mem(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64, mem: &mut dyn super::its::GuestMem) -> bool {
         if !matches!(len, 1 | 2 | 4 | 8) || vcpu >= self.nr_vcpus {
             return false;
         }
+        if self.its_mmio(gpa, len, write, val, mem) { return true; }
         if let Some(b) = self.dist_base {
             let size = if self.version == Version::V3 { 0x1_0000 } else { 0x1000 };
             if gpa >= b && gpa < b + size {

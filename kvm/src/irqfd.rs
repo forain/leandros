@@ -70,3 +70,55 @@ impl IrqfdTable {
     /// Take every registration (VM teardown).
     pub fn take_all(&mut self) -> Vec<Irqfd> { core::mem::take(&mut self.list) }
 }
+
+/// Where a GSI goes (KVM_SET_GSI_ROUTING).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    /// IRQCHIP route: the vGIC SPI `pin + 32`.
+    Spi(u32),
+    /// MSI route: (device id, event id) into the ITS.
+    Msi { devid: u32, eventid: u32 },
+}
+
+/// The VM's GSI routing table. A GSI with no entry keeps the arm64 default (SPI n + 32).
+#[derive(Default)]
+pub struct Routes { list: Vec<(u32, Dest)> }
+
+impl Routes {
+    pub fn new() -> Self { Routes { list: Vec::new() } }
+    pub fn len(&self) -> usize { self.list.len() }
+    pub fn is_empty(&self) -> bool { self.list.is_empty() }
+
+    /// Replace the table with `entries` (validated: IRQCHIP is irqchip 0, pin < 988, MSI only
+    /// with a device id; Linux needs KVM_MSI_VALID_DEVID on an ITS machine).
+    pub fn set(&mut self, entries: &[KvmIrqRoutingEntry]) -> Result<(), i32> {
+        if entries.len() as u32 > KVM_MAX_IRQ_ROUTES { return Err(EINVAL); }
+        let mut list = Vec::with_capacity(entries.len());
+        for e in entries {
+            if e.gsi >= KVM_MAX_IRQ_ROUTES { return Err(EINVAL); }
+            let d = match e.type_ {
+                KVM_IRQ_ROUTING_IRQCHIP => {
+                    if e.u[0] != 0 || e.u[1] >= 988 { return Err(EINVAL); }
+                    Dest::Spi(e.u[1])
+                }
+                KVM_IRQ_ROUTING_MSI => {
+                    if e.flags & !KVM_MSI_VALID_DEVID != 0 { return Err(EINVAL); }
+                    Dest::Msi { devid: if e.flags & KVM_MSI_VALID_DEVID != 0 { e.u[3] } else { 0 }, eventid: e.u[2] }
+                }
+                _ => return Err(EINVAL),
+            };
+            list.push((e.gsi, d));
+        }
+        self.list = list;
+        Ok(())
+    }
+
+    /// The explicit route of `gsi`, if any.
+    pub fn get(&self, gsi: u32) -> Option<Dest> { self.list.iter().find(|x| x.0 == gsi).map(|x| x.1) }
+
+    /// Resolve `gsi`: its route, or the default SPI mapping.
+    pub fn resolve(&self, gsi: u32) -> Dest {
+        // Several entries may share a GSI; the first one is used.
+        self.list.iter().find(|x| x.0 == gsi).map_or(Dest::Spi(gsi), |x| x.1)
+    }
+}

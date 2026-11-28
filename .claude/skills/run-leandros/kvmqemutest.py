@@ -10,6 +10,8 @@ a plain arm64 Image), a tiny busybox initramfs that prints a marker and powers o
 
 PASS = the nested guest's Linux boot log reaches the initramfs marker line and QEMU exits through
 PSCI SYSTEM_OFF. Opt-in (not in the default regress); SKIPs when the accelerator is not TCG.
+A second run then boots the default machine (`-M virt,gic-version=3`, ITS on) with `-smp 2`, a virtio-blk
+disk and virtio-net (slirp): the guest must see two CPUs, read and write a disk sector and ping the gateway.
 Usage: LEANDROS_RUN_ID=<lane> python3 kvmqemutest.py
 """
 import base64, os, shutil, subprocess, sys, tempfile, time
@@ -25,15 +27,23 @@ SETUP = r'''
 set -e
 mkdir -p /root/n; cd /root/n
 apk update >/dev/null 2>&1 || true
-apk add qemu-system-aarch64 busybox-static tar cpio gzip 2>&1 | tail -n 1
+apk add qemu-system-aarch64 busybox-static tar cpio gzip findutils 2>&1 | tail -n 1
 apk fetch --stdout linux-virt > lv.apk 2>/dev/null
 tar -xzf lv.apk boot/vmlinuz-virt
+tar -xzf lv.apk --wildcards 'lib/modules/*/kernel/drivers/virtio/*' 'lib/modules/*/kernel/drivers/block/virtio_blk*' \
+    'lib/modules/*/kernel/drivers/net/virtio_net*' 'lib/modules/*/kernel/drivers/net/net_failover*' \
+    'lib/modules/*/kernel/net/core/failover*' 'lib/modules/*/kernel/net/packet/*' 'lib/modules/*/modules.*' 2>/dev/null || true
 f=boot/vmlinuz-virt
 off=$(od -An -tu4 -j8 -N4 $f | tr -d ' '); sz=$(od -An -tu4 -j12 -N4 $f | tr -d ' ')
 tail -c +$((off+1)) $f | head -c $sz | gunzip > Image
-rm -rf rf; mkdir -p rf/bin rf/proc rf/sys rf/dev
-cp /bin/busybox.static rf/bin/busybox
-for a in sh mount echo uname cat poweroff sleep; do ln -sf busybox rf/bin/$a; done
+APPLETS="sh mount echo uname cat poweroff sleep"
+APPLETS2="$APPLETS grep dd head sync modprobe insmod ip ifconfig route ping udhcpc true ls"
+mk() { # $1 = dir, $2 = applets
+  rm -rf $1; mkdir -p $1/bin $1/proc $1/sys $1/dev
+  cp /bin/busybox.static $1/bin/busybox
+  for a in $2; do ln -sf busybox $1/bin/$a; done
+}
+mk rf "$APPLETS"
 cat > rf/init <<'EOT'
 #!/bin/busybox sh
 /bin/busybox mount -t proc proc /proc
@@ -41,14 +51,57 @@ echo "NESTED-GUEST: init started on $(uname -m) kernel $(uname -r)"
 /bin/busybox poweroff -f
 EOT
 chmod +x rf/init
-(cd rf && printf "init\nbin\nproc\nsys\ndev\nbin/busybox\nbin/sh\nbin/mount\nbin/echo\nbin/uname\nbin/cat\nbin/poweroff\nbin/sleep\n" | cpio -o -H newc 2>/dev/null | gzip > ../initrd.gz)
-ls -la Image initrd.gz
+(cd rf && find . | cpio -o -H newc 2>/dev/null | gzip > ../initrd.gz)
+# second guest: default machine (ITS), -smp 2, virtio-blk + virtio-net
+mk rf2 "$APPLETS2"
+ls -d lib/modules/* >/dev/null 2>&1 && { mkdir -p rf2/lib; cp -a lib/modules rf2/lib/; }
+cat > rf2/init <<'EOT'
+#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
+echo "NESTED-GUEST: init started on $($B uname -m) kernel $($B uname -r)"
+echo "NESTED-CPUS: $($B grep -c ^processor /proc/cpuinfo)"
+for m in virtio_pci virtio_blk virtio_net af_packet; do $B modprobe $m 2>&1 | $B head -n 2; done
+$B sleep 2
+if [ -b /dev/vda ]; then
+  echo "NESTED-BLK: $($B dd if=/dev/vda bs=512 skip=7 count=1 2>/dev/null | $B head -c 14)"
+  printf 'guest-wrote-ok' | $B dd of=/dev/vda bs=512 seek=9 conv=notrunc 2>/dev/null; $B sync
+else
+  echo "NESTED-BLK: no /dev/vda"
+fi
+$B ip link set lo up; $B ip link set eth0 up 2>&1
+echo "NESTED-LINK: $($B cat /sys/class/net/eth0/operstate 2>&1)"
+$B udhcpc -i eth0 -n -q -s /bin/true 2>&1 | $B head -n 4 | while read l; do echo "NESTED-DHCP: $l"; done
+$B ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; $B route add default gw 10.0.2.2
+if $B ping -c 2 -W 3 10.0.2.2 >/dev/null 2>&1; then echo "NESTED-PING: ok"; else echo "NESTED-PING: failed"; fi
+$B grep -i 'msi\|its' /proc/interrupts | $B head -n 6 | while read l; do echo "NESTED-IRQ: $l"; done
+$B poweroff -f
+EOT
+chmod +x rf2/init
+(cd rf2 && find . | cpio -o -H newc 2>/dev/null | gzip > ../initrd2.gz)
+dd if=/dev/zero of=disk.img bs=512 count=64 2>/dev/null
+printf 'KVMITS-BLOCK-1' | dd of=disk.img bs=512 seek=7 conv=notrunc 2>/dev/null
+ls -la Image initrd.gz initrd2.gz disk.img
+gzip -t initrd.gz && echo INITRD1_GZ_OK; gzip -dc initrd.gz | cpio -t 2>&1 | head -n 4
 echo SETUP_DONE
 '''
 
-RUNQ = ("cd /root/n; timeout 600 qemu-system-aarch64 -accel kvm -M virt,gic-version=3,its=off -cpu host -m 256 -smp 1 "
-        "-nographic -no-reboot -kernel Image -initrd initrd.gz -append 'console=ttyAMA0 rdinit=/init ignore_loglevel' > q.log 2>&1; "
-        "echo QEMU_RC=$?; grep -a -c . q.log; grep -a 'Booting Linux\\|Linux version\\|NESTED-GUEST\\|GICv3\\|arch_timer\\|rror\\|nable' q.log | tail -n 14")
+COMMON = "timeout 600 qemu-system-aarch64 -accel kvm -cpu host -m 256 -nographic -no-reboot -kernel Image "
+GREP = ("grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GICv3\\|ITS\\|arch_timer\\|rror\\|nable\\|SMP:\\|CPU1\\|nitramfs\\|nitrd\\|panic' q.log | tail -n 30")
+
+# Case 1: no ITS, one CPU, no devices.
+RUNQ = ("cd /root/n; " + COMMON + "-M virt,gic-version=3,its=off -smp 1 -initrd initrd.gz "
+        "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q.log 2>&1; "
+        "echo QEMU_RC=$?; grep -a -c . q.log; " + GREP)
+
+# Case 2: the default machine (ITS on), -smp 2, virtio-blk + virtio-net over PCI (MSI-X through the ITS).
+RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2.gz "
+         "-drive file=disk.img,if=none,format=raw,id=d0,file.locking=off -device virtio-blk-pci,drive=d0 "
+         "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 "
+         "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q2.log 2>&1; "
+         "echo QEMU_RC=$?; grep -a -c . q2.log; head -n 4 q2.log | cut -c1-200; "
+         "grep -a 'Booting Linux\\|NESTED-\\|GICv3\\|ITS\\|SMP:\\|CPU1\\|virtio\\|rror\\|nitramfs\\|panic' q2.log | tail -n 40; "
+         "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14)")
 
 
 def drv(*args, timeout=300, env=None):
@@ -84,7 +137,8 @@ def main():
             time.sleep(20)
             drv("login", "root", "root", timeout=90, env=env)
             b = base64.b64encode(SETUP.encode()).decode()
-            rc, out = drv("run", f"echo {b} | base64 -d > /root/kvmqemu-setup.sh; sh /root/kvmqemu-setup.sh 2>&1 | tail -n 6", "1500", "aarch64", timeout=1700, env=env)
+            rc, out = drv("run", f"echo {b} | base64 -d > /root/kvmqemu-setup.sh; sh /root/kvmqemu-setup.sh 2>&1 | tail -n 14", "1500", "aarch64", timeout=1700, env=env)
+            print(out[-1200:])
             check("qemu + Alpine kernel + initramfs staged in the guest", "SETUP_DONE" in out, out[-500:])
             if "SETUP_DONE" in out:
                 rc, out = drv("run", RUNQ, "900", "aarch64", timeout=1000, env=env)
@@ -93,6 +147,16 @@ def main():
                 check("nested guest Linux boots", "Linux version" in out or "Booting Linux" in out, "no kernel banner in q.log")
                 check("nested guest reaches the initramfs", "NESTED-GUEST: init started on aarch64" in out, "marker missing")
                 check("QEMU exits via PSCI SYSTEM_OFF", "QEMU_RC=0" in out, "rc != 0")
+                rc, out = drv("run", RUNQ2, "900", "aarch64", timeout=1000, env=env)
+                print(out[-3200:])
+                check("default machine (ITS on) -smp 2: QEMU starts", "KVM_" not in out and "Unexpected error" not in out and "QEMU_RC=0" in out, out[-400:])
+                check("guest kernel uses the ITS", "ITS" in out, "no ITS line in the nested boot log")
+                check("guest brings up 2 CPUs", "NESTED-CPUS: 2" in out, "SMP")
+                check("guest reads a virtio-blk sector", "NESTED-BLK: KVMITS-BLOCK-1" in out, "virtio-blk")
+                check("guest writes a virtio-blk sector", "DISK_AFTER=guest-wrote-ok" in out, "virtio-blk write")
+                check("virtio-net link is up", "NESTED-LINK: up" in out or "NESTED-LINK: unknown" in out, "link")
+                check("guest reaches the slirp gateway", "NESTED-PING: ok" in out, "ping")
+                check("guest gets a DHCP lease (udhcpc over virtio-net)", "obtained" in out, "no lease")
     finally:
         try: drv("stop", timeout=60, env=env)
         except Exception: pass
