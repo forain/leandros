@@ -46,10 +46,12 @@ pub fn midr_part(midr: u64) -> u32 { ((midr >> 4) & 0xfff) as u32 }
 pub fn loop_k(midr: u64) -> Option<u32> {
     if midr_implementer(midr) != IMPL_ARM { return None; }
     match midr_part(midr) {
-        0xd0b | 0xd0c => Some(24), // A76, N1
-        0xd0d => Some(32), // A77
+        0xd4e | 0xd4f => Some(132), // X3, V2 (Linux 7.4-rc4 k132 list)
+        0xd4d | 0xd81 | 0xd89 => Some(38), // A715, A720, A720AE (Linux k38 list)
+        0xd0b | 0xd0e | 0xd0c => Some(24), // A76, A76AE, N1
+        0xd0d => Some(32), // A77 (Linux uses 24; 32 kept, longer is safe)
         0xd41 | 0xd42 | 0xd4b | 0xd44 | 0xd4c => Some(32), // A78, A78AE, A78C, X1, X1C
-        0xd47 | 0xd48 | 0xd40 => Some(32), // A710, X2, V1
+        0xd47 | 0xd48 | 0xd40 | 0xd49 => Some(32), // A710, X2, V1, N2
         _ => None,
     }
 }

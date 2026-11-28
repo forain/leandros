@@ -43,7 +43,12 @@ impl Vgic {
             if self.its.is_some() {
                 let c = &mut self.cpus[vcpu];
                 match rel {
-                    0x0 => { c.lpi_en = val & 1 != 0; self.kick_one(vcpu); }
+                    0x0 => {
+                        let en = val & 1 != 0;
+                        if en && !c.lpi_en { c.lpi_sync = true; self.lpi_sync_any = true; }
+                        c.lpi_en = en;
+                        self.kick_one(vcpu);
+                    }
                     0x70 => self.propbaser = (self.propbaser & !0xffff_ffff) | val as u64,
                     0x74 => self.propbaser = (self.propbaser & 0xffff_ffff) | (val as u64) << 32,
                     0x78 => c.pendbaser = (c.pendbaser & !0xffff_ffff) | val as u64,
