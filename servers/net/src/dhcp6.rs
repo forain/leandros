@@ -37,6 +37,8 @@ const REFRESH_DEFAULT: u64 = 86400;
 const REFRESH_MIN: u64 = 600;
 /// Transmissions of one message before giving up (RFC 8415 IRT 1 s, doubling, capped at 16 s here).
 const MAX_TRIES: u8 = 6;
+/// IA_NA addresses kept per NIC.
+const ADDR_MAX: usize = 8;
 
 #[derive(Clone)]
 struct D6 {
@@ -49,8 +51,8 @@ struct D6 {
     /// Server identifier option body picked from the Advertise.
     server: Vec<u8>,
     /// Address offered / bound and its valid-lifetime end (`ONE_SHOT` = infinite).
-    offer: Option<([u8; 16], u32, u32)>,
-    bound: Option<([u8; 16], u64)>,
+    offer: Vec<([u8; 16], u32, u32)>,
+    bound: Vec<([u8; 16], u64)>,
     dns: Vec<[u8; 16]>,
     dom: Vec<Vec<u8>>,
     replies: u32,
@@ -63,7 +65,7 @@ struct D6 {
 }
 impl D6 {
     const fn new() -> D6 {
-        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, server: Vec::new(), offer: None, bound: None,
+        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, server: Vec::new(), offer: Vec::new(), bound: Vec::new(),
              dns: Vec::new(), dom: Vec::new(), replies: 0,
              t1_at: u64::MAX, t2_at: u64::MAX, refresh_at: u64::MAX, sent: [0; 4] }
     }
@@ -106,11 +108,12 @@ pub(crate) fn detach(id: usize) { SOCK.lock()[id] = None; }
 /// Forget everything of `id` (link down, accept_ra off): the address, the servers.
 pub(crate) fn reset(id: usize, s: &mut crate::NetStack) {
     let (had_addr, had_dns) = with(id, |d| {
-        let r = (d.bound.map(|b| b.0), !d.dns.is_empty() || !d.dom.is_empty());
+        let r = (d.bound.iter().map(|b| b.0).collect::<Vec<_>>(), !d.dns.is_empty() || !d.dom.is_empty());
         *d = D6::new();
         r
     });
-    if let Some(a) = had_addr { remove_addr(s, a); iface::notify(id as u8); }
+    for a in &had_addr { remove_addr(s, *a); }
+    if !had_addr.is_empty() { iface::notify(id as u8); }
     if had_dns { crate::ip6::dns_publish(); }
 }
 
@@ -122,9 +125,15 @@ fn remove_addr(s: &mut crate::NetStack, a: [u8; 16]) {
     });
 }
 
-/// The DHCPv6 address of netif `id`.
-pub(crate) fn addr_of(id: u8) -> Option<[u8; 16]> {
-    ST.lock().get(id as usize).and_then(|d| d.bound.map(|b| b.0))
+/// The DHCPv6 addresses of netif `id`.
+pub(crate) fn addrs_of(id: u8) -> Vec<[u8; 16]> {
+    ST.lock().get(id as usize).map(|d| d.bound.iter().map(|b| b.0).collect()).unwrap_or_default()
+}
+
+/// Absolute time of the next stateless refresh from option 32 (`opt`, none = default), floored at 600 s.
+fn refresh_time(opt: Option<u32>, now: u64) -> u64 {
+    let r = opt.map(|v| v as u64).unwrap_or(REFRESH_DEFAULT);
+    if r == u32::MAX as u64 { u64::MAX } else { now.saturating_add(r.max(REFRESH_MIN) * SEC) }
 }
 /// Every DHCPv6 name server, with its netif.
 pub(crate) fn servers() -> Vec<(usize, [u8; 16])> {
@@ -187,7 +196,7 @@ fn build(msg: u8, d: &D6, mac: [u8; 6], iaid: u32) -> Vec<u8> {
         ia.extend_from_slice(&iaid.to_be_bytes());
         ia.extend_from_slice(&[0u8; 8]);
         if matches!(msg, 3 | 5 | 6) {
-            if let Some((a, pref, valid)) = d.offer {
+            for &(a, pref, valid) in &d.offer {
                 let mut ad = a.to_vec();
                 ad.extend_from_slice(&pref.to_be_bytes());
                 ad.extend_from_slice(&valid.to_be_bytes());
@@ -225,8 +234,8 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
     }
     let iaid = nif.id as u32 + 2;
     let mut dns_changed = false;
-    let mut install: Option<([u8; 16], u64)> = None;
-    let mut drop_addr: Option<[u8; 16]> = None;
+    let mut install: Vec<([u8; 16], u64)> = Vec::new();
+    let mut drop_addrs: Vec<[u8; 16]> = Vec::new();
     for g in &dgrams {
         if g.len() < 4 { continue; }
         let (ty, xid) = (g[0], [g[1], g[2], g[3]]);
@@ -236,27 +245,30 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
             // Our own client identifier must be echoed (RFC 8415 16.x).
             if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if c.len() != 10 || c[4..] != mac { return; } }
             let status_bad = o.iter().any(|x| x.0 == 13 && x.1.len() >= 2 && (x.1[0] != 0 || x.1[1] != 0));
-            let ia_addr = o.iter().filter(|x| x.0 == 3 && x.1.len() >= 12).find_map(|x| {
-                opts(&x.1[12..]).into_iter().find(|y| y.0 == 5 && y.1.len() >= 24).map(|y| {
+            // Every usable IA Address of every IA_NA (valid lifetime 0 = the server withdraws it).
+            let mut ia_addrs: Vec<([u8; 16], u32, u32)> = Vec::new();
+            for x in o.iter().filter(|x| x.0 == 3 && x.1.len() >= 12) {
+                for y in opts(&x.1[12..]).into_iter().filter(|y| y.0 == 5 && y.1.len() >= 24) {
                     let a: [u8; 16] = y.1[..16].try_into().unwrap();
-                    (a, u32::from_be_bytes(y.1[16..20].try_into().unwrap()), u32::from_be_bytes(y.1[20..24].try_into().unwrap()))
-                })
-            });
+                    let e = (a, u32::from_be_bytes(y.1[16..20].try_into().unwrap()), u32::from_be_bytes(y.1[20..24].try_into().unwrap()));
+                    if valid_addr(&e.0) && e.2 != 0 && !ia_addrs.iter().any(|z| z.0 == e.0) && ia_addrs.len() < ADDR_MAX { ia_addrs.push(e); }
+                }
+            }
             let rapid = o.iter().any(|x| x.0 == 14);
             match (d.st, ty) {
                 // A Reply to a Solicit counts only with Rapid Commit (RFC 8415 18.2.1); otherwise it is stray.
                 (SOLICIT, 7) if !rapid => {}
                 (SOLICIT, 2) if !status_bad => {
-                    let (Some((_, sid)), Some(a)) = (o.iter().find(|x| x.0 == 2), ia_addr) else { return };
-                    if !valid_addr(&a.0) || a.2 == 0 { return; }
+                    let Some((_, sid)) = o.iter().find(|x| x.0 == 2) else { return };
+                    if ia_addrs.is_empty() { return; }
                     d.server = sid.to_vec();
-                    d.offer = Some(a);
+                    d.offer = ia_addrs.clone();
                     d.st = REQUEST;
                     d.tries = 0;
                     d.xid = fresh_xid(id, now ^ 1);
                     d.next = now;
                 }
-                (RENEW, 7) | (REBIND, 7) if status_bad || ia_addr.is_none() => {
+                (RENEW, 7) | (REBIND, 7) if status_bad || ia_addrs.is_empty() => {
                     // NoBinding & co: the server forgot the lease, start over; the address stays until it expires.
                     d.replies += 1;
                     d.st = IDLE;
@@ -272,12 +284,16 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                         if x.0 == 24 { d.dom = parse_domains(x.1); dns_changed = true; }
                     }
                     if d.mode == MODE_FULL {
-                        let Some(a) = ia_addr else { d.st = GAVE_UP; return };
-                        if !valid_addr(&a.0) || a.2 == 0 { d.st = GAVE_UP; return; }
-                        let end = if a.2 == u32::MAX { u64::MAX } else { now.saturating_add(a.2 as u64 * SEC) };
-                        if let Some(old) = d.bound { if old.0 != a.0 { drop_addr = Some(old.0); } }
-                        d.bound = Some((a.0, end));
-                        d.offer = Some(a);
+                        if ia_addrs.is_empty() { d.st = GAVE_UP; return; }
+                        // Each address keeps its own valid-lifetime end; the earliest preferred
+                        // lifetime drives T1/T2.
+                        let key = |e: &([u8; 16], u32, u32)| if e.1 != 0 && e.1 != u32::MAX { e.1 as u64 } else { e.2 as u64 };
+                        let a = *ia_addrs.iter().min_by_key(|e| key(e)).unwrap();
+                        let all_inf = ia_addrs.iter().all(|e| e.2 == u32::MAX);
+                        let end_of = |e: &([u8; 16], u32, u32)| if e.2 == u32::MAX { u64::MAX } else { now.saturating_add(e.2 as u64 * SEC) };
+                        for old in &d.bound { if !ia_addrs.iter().any(|e| e.0 == old.0) { drop_addrs.push(old.0); } }
+                        d.bound = ia_addrs.iter().map(|e| (e.0, end_of(e))).collect();
+                        d.offer = ia_addrs.clone();
                         // T1/T2 from the IA_NA header; 0 = the client picks 0.5 / 0.8 of the preferred
                         // lifetime (valid when that is 0), infinity = never renew.
                         let ia_t = o.iter().find(|x| x.0 == 3 && x.1.len() >= 12)
@@ -288,15 +304,14 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                         if t1 == 0 { t1 = base / 2; }
                         if t2 == 0 { t2 = base * 4 / 5; }
                         if t2 < t1 { t2 = t1; }
-                        let at = |t: u64, inf: bool| if inf || a.2 == u32::MAX { u64::MAX } else { now.saturating_add(t * SEC) };
+                        let at = |t: u64, inf: bool| if inf || all_inf { u64::MAX } else { now.saturating_add(t * SEC) };
                         d.t1_at = at(t1, ia_t.0 == u32::MAX);
                         d.t2_at = at(t2, ia_t.1 == u32::MAX);
-                        install = Some((a.0, end));
+                        install = d.bound.clone();
                     }
                     if d.mode == MODE_INFO {
-                        let r = o.iter().find(|x| x.0 == 32 && x.1.len() == 4)
-                            .map(|x| u32::from_be_bytes(x.1[..4].try_into().unwrap()) as u64).unwrap_or(REFRESH_DEFAULT);
-                        d.refresh_at = if r == u32::MAX as u64 { u64::MAX } else { now.saturating_add(r.max(REFRESH_MIN) * SEC) };
+                        d.refresh_at = refresh_time(o.iter().find(|x| x.0 == 32 && x.1.len() == 4)
+                            .map(|x| u32::from_be_bytes(x.1[..4].try_into().unwrap())), now);
                     }
                     d.st = DONE;
                     crate::iface::serial(&[b"[NET] dhcp6: reply on ", nif.name().as_bytes(), b"\r\n"]);
@@ -305,23 +320,31 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
             }
         });
     }
-    if let Some(a) = drop_addr { remove_addr(s, a); }
-    if let Some((a, _)) = install {
+    for a in &drop_addrs { remove_addr(s, *a); }
+    for &(a, _) in &install {
         s.interface.update_ip_addrs(|v| {
             if !v.iter().any(|c| c.address() == IpAddress::Ipv6(Ipv6Address(a))) {
                 let _ = v.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address(a)), 128));
             }
         });
-        iface::notify(nif.id);
     }
-    // Lease end: drop the address and solicit again.
-    let expired = with(id, |d| match d.bound { Some((a, e)) if e <= now => { d.bound = None; d.st = IDLE; d.tries = 0; d.next = now; Some(a) } _ => None });
-    if let Some(a) = expired { remove_addr(s, a); iface::notify(nif.id); }
+    if !install.is_empty() || !drop_addrs.is_empty() { iface::notify(nif.id); }
+    // Lease end, per address; when the last one ends, solicit again.
+    let expired = with(id, |d| {
+        let gone: Vec<[u8; 16]> = d.bound.iter().filter(|b| b.1 <= now).map(|b| b.0).collect();
+        if !gone.is_empty() {
+            d.bound.retain(|b| b.1 > now);
+            if d.bound.is_empty() { d.st = IDLE; d.tries = 0; d.next = now; }
+        }
+        gone
+    });
+    for a in &expired { remove_addr(s, *a); }
+    if !expired.is_empty() { iface::notify(nif.id); }
     if dns_changed { crate::ip6::dns_publish(); }
 
     // Timers: T1 -> Renew, T2 -> Rebind, refresh time -> a new Information-Request.
     with(id, |d| {
-        if d.mode == MODE_FULL && d.bound.is_some() {
+        if d.mode == MODE_FULL && !d.bound.is_empty() {
             if matches!(d.st, DONE | RENEW) && now >= d.t2_at {
                 d.st = REBIND; d.xid = fresh_xid(id, now ^ 3); d.tries = 0; d.next = now;
             } else if d.st == DONE && now >= d.t1_at {
@@ -356,7 +379,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
     with(id, |d| {
         if d.mode == MODE_NONE || matches!(d.st, GAVE_UP) { return None; }
         let mut next = if d.st == DONE { u64::MAX } else { d.next };
-        if let Some((_, e)) = d.bound { next = next.min(e); }
+        for b in &d.bound { next = next.min(b.1); }
         if d.st == DONE { next = next.min(d.t1_at).min(d.t2_at).min(d.refresh_at); }
         if d.st == RENEW { next = next.min(d.t2_at); }
         if next == u64::MAX { None } else { Some(next.saturating_sub(now).max(1_000_000)) }
@@ -371,15 +394,36 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
         let mode = ["none", "info", "stateful"][d.mode as usize];
         let st = ["idle", "info-sent", "solicit", "request", "done", "gave-up", "renew", "rebind"][d.st as usize];
         let _ = write!(out, "{} {} {} {:02x}{:02x}{:02x} {} {} ", nif.name(), mode, st, d.xid[0], d.xid[1], d.xid[2], d.tries, d.replies);
-        match d.bound { Some((a, _)) => { for b in a { let _ = write!(out, "{:02x}", b); } } None => { let _ = write!(out, "-"); } }
+        match d.bound.first() { Some((a, _)) => { for b in a { let _ = write!(out, "{:02x}", b); } } None => { let _ = write!(out, "-"); } }
         for a in &d.dns { let _ = write!(out, " "); for b in a { let _ = write!(out, "{:02x}", b); } }
         let _ = writeln!(out);
         // Detail line (the leading '#' keeps it out of the per-interface parse): lease timers in
         // seconds from now (-1 = none), message counters, the client DUID.
         let secs = |at: u64| if at == u64::MAX { -1i64 } else { (at.saturating_sub(sched::monotonic_ns()) / SEC) as i64 };
-        let _ = write!(out, "# {} t1={} t2={} refresh={} solicits={} renews={} rebinds={} inforeqs={} duid=00030001", nif.name(),
+        let _ = write!(out, "# {} t1={} t2={} refresh={} solicits={} renews={} rebinds={} inforeqs={} addrs=", nif.name(),
             secs(d.t1_at), secs(d.t2_at), secs(d.refresh_at), d.sent[0], d.sent[1], d.sent[2], d.sent[3]);
+        if d.bound.is_empty() { let _ = write!(out, "-"); }
+        for (i, (a, _)) in d.bound.iter().enumerate() {
+            if i > 0 { let _ = write!(out, ","); }
+            for b in a { let _ = write!(out, "{:02x}", b); }
+        }
+        let _ = write!(out, " duid=00030001");
         if let Some(m) = nif.mac() { for b in m { let _ = write!(out, "{:02x}", b); } }
         let _ = writeln!(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_floor() {
+        let n = 1_000;
+        assert_eq!(refresh_time(Some(30), n), n + 600 * SEC);
+        assert_eq!(refresh_time(Some(0), n), n + 600 * SEC);
+        assert_eq!(refresh_time(Some(600), n), n + 600 * SEC);
+        assert_eq!(refresh_time(Some(5000), n), n + 5000 * SEC);
+        assert_eq!(refresh_time(None, n), n + 86400 * SEC);
+        assert_eq!(refresh_time(Some(u32::MAX), n), u64::MAX);
     }
 }
