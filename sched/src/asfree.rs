@@ -12,10 +12,10 @@
 //!                           a kernel thread takes the space's `busy` flag when
 //!                           the pid's exit decides to close, and keeps it until
 //!                           the closer is seen waiting on THAT space or
-//!                           `wait_us` (<= 5000) plus a fixed 20 ms margin have
+//!                           `wait_us` (<= 5000) plus a fixed 200 ms margin have
 //!                           passed: `wait_us` is how long the holder waits for
 //!                           the closer, not a hold time. The real maximum hold
-//!                           is therefore 5000 us + 20 ms = 25 ms;
+//!                           is therefore 5000 us + 200 ms = 205 ms;
 //!   `release <pid>`         drop the hold now (teardown runs here if last). For
 //!                           a `busyhold` it asks the worker to stop and WAITS
 //!                           (at most 500 ms) until the worker has finished and
@@ -55,7 +55,7 @@
 //! (IRQs masked, like real holders) when the pid's exit has decided to close
 //! and keeps it until the closer of the SAME space is seen waiting
 //! (`busy_waits`, counted per armed space; counted in `overlaps`) or the
-//! 25 ms bound above. Also rendered: `cpus <n>`, `armed <0|1>`.
+//! 205 ms bound above. Also rendered: `cpus <n>`, `armed <0|1>`.
 //! One fixed slot: a second arm while it is taken fails with EBUSY. The slot
 //! releases itself after 10 s; the release runs on the slot's own kernel
 //! thread (task context), never in an IRQ handler. Nothing here is on any hot
@@ -257,8 +257,11 @@ const AUTO_RELEASE_NS: u64 = 10_000_000_000;
 /// Largest `wait_us` of `busyhold`.
 const BUSYHOLD_MAX_US: u64 = 5000;
 /// Margin added to `wait_us` for the closer to arrive after its wake-up. The
-/// real maximum hold is `BUSYHOLD_MAX_US` * 1000 + this = 25 ms.
-const BUSYHOLD_MARGIN_NS: u64 = 20_000_000;
+/// real maximum hold is `BUSYHOLD_MAX_US` * 1000 + this = 205 ms. The margin
+/// must outlast a host stall of the whole guest (a throttled QEMU stops every
+/// vCPU together for tens of ms): guest time jumps over the stall, and a
+/// shorter bound expires before the closer is scheduled to wait.
+const BUSYHOLD_MARGIN_NS: u64 = 200_000_000;
 /// `release` of a busyhold waits at most this long for the worker's tail.
 const RELEASE_WAIT_NS: u64 = 500_000_000;
 
@@ -447,7 +450,7 @@ fn worker(gen: u64, pid: Pid, arc: Arc<AddressSpace>, wait_us: u64, deadline: u6
         // the pid's exit says it is about to close (`exit_before_close`), with
         // IRQs masked as real holders have them, and keeps it until a closer
         // of this space is seen waiting on it or `wait_us` plus the margin
-        // passed (25 ms at most).
+        // passed (205 ms at most).
         let w = Arc::downgrade(&arc);
         drop(arc);
         while !BUSY_GO.load(Ordering::Acquire) && slot_live(gen) && crate::monotonic_ns() < deadline {
