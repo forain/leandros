@@ -42,7 +42,8 @@
 //!                           = the leader too;
 //!   `exithold <tgid> <us>`  lane groupkillexit: one non-leader thread of `tgid`
 //!                           parks `us` (<= 2 s) inside exit(), after the
-//!                           teardown steps and before its clear_child_tid
+//!                           teardown steps and before thread_children_on_exit,
+//!                           the robust-futex release and its clear_child_tid
 //!                           write; once, auto-disarms after 10 s;
 //!   `dropdelay <tgid> <us>` (us <= 2000) the dispatch loop holds the drop of a
 //!                           removed member of `tgid` open for `us` after it
