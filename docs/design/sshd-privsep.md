@@ -37,6 +37,16 @@ sshd (listener, root)            accepts TCP, MaxStartups, LoginGraceTime kill
   cgroup scope (`cgsession.rs`), exec/subsystem/sftp, and opening `-L`/`-R` forward
   sockets (including privileged-port binds) are monitor operations; the child receives the
   resulting fds (pty master, pipes, accepted sockets) and only does channel I/O.
+- **Session environment.** Built in the monitor with OpenSSH precedence (`do_setup_env`):
+  client variables (`AcceptEnv`) < authorized_keys `environment=` < `~/.ssh/environment` <
+  the admin's `SetEnv NAME=value ...`, which wins over all. `~/.ssh/environment` is read as the
+  user, after the privilege drop (forked child, regular files only, anything else yields no
+  data), and only when `PermitUserEnvironment` allows it: `yes`, `no`, or a pattern list that
+  restricts the accepted variable names.
+- **Remote unix forward cleanup.** The monitor remembers the socket files it bound for `-R`
+  unix forwards. When the forward is cancelled the child sends the one-way
+  `STREAMLOCAL_CANCEL` RPC on `ctl`; the monitor also unlinks the files when the session
+  closes. The unlink runs as the user and only if the path is still a socket.
 
 ## Sandbox of the net child
 
