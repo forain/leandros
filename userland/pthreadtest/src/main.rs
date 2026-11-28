@@ -1098,6 +1098,7 @@ static mut GK2_PIPE_W: i32 = -1;
 
 extern "C" fn gk2_thread(_arg: *mut c_void) -> *mut c_void {
     unsafe {
+        syscall(gk2nr::PRCTL, 15i64, b"gkfxthread\0".as_ptr() as i64, 0i64, 0i64, 0i64); // PR_SET_NAME
         let child = fork();
         if child == 0 {
             usleep(1_500_000); // outlives the whole group
@@ -1175,9 +1176,37 @@ unsafe fn test_group_kill_exiting_sibling_effects() -> bool {
     }
     let (mut sv, mut sc) = (-1i32, -1i32);
     waitpid(victim, &mut sv, 0);
-    // clear_comm: T's tid has no /proc entry once its group is dead and reaped.
-    let tid_gone = tid > 0 && !path_exists(b"/proc/", tid, b"/comm", 0, b"\0")
+    // clear_comm: T's tid has no /proc entry once its group is dead and reaped,
+    // and its comm entry is gone: clone3 set_tid can reuse the tid, and the new
+    // process (no PR_SET_NAME of its own) must not read T's stale name.
+    let mut tid_gone = tid > 0 && !path_exists(b"/proc/", tid, b"/comm", 0, b"\0")
         && !path_exists(b"/proc/", victim, b"/task/", tid, b"/comm\0");
+    let mut comm_clear = false;
+    {
+        let tids = [tid as i64];
+        let mut ca = [0u64; 11]; // struct clone_args: set_tid at 64, set_tid_size at 72
+        ca[4] = 17; // exit_signal = SIGCHLD
+        ca[8] = tids.as_ptr() as u64;
+        ca[9] = 1;
+        let r = syscall(435i64, ca.as_ptr() as i64, 88i64);
+        if r == 0 {
+            // Reused tid: report this process's comm through the exit status.
+            let mut b = [0u8; 32];
+            let f = open(b"/proc/self/comm\0".as_ptr(), 0);
+            let n = if f >= 0 { read(f, b.as_mut_ptr(), 31) } else { -1 };
+            let stale = n >= 10 && &b[..10] == b"gkfxthread";
+            exit(if n > 0 && !stale { 0 } else { 3 });
+        }
+        if r > 0 {
+            let mut cs = -1i32;
+            waitpid(r as i32, &mut cs, 0);
+            comm_clear = cs == 0;
+            ll_print(b"gkfx reuse_tid_ok=", (r == tid as isize) as i64);
+        } else {
+            ll_print(b"gkfx clone3_set_tid_errno=", -(r as i64));
+        }
+    }
+    tid_gone = tid_gone && comm_clear;
     // thread_children_on_exit: the dead thread's child is waitable here (subreaper).
     let wc = waitpid(child, &mut sc, 0);
     let children_ok = wc == child && (sc & 0x7f) == 0 && ((sc >> 8) & 0xff) == 42;
