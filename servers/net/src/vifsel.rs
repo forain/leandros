@@ -108,7 +108,7 @@ mod tests {
 
     fn vif(up: bool, addrs: &[([u8; 4], u8)]) -> Vif {
         Vif { netns: 1, ifindex: 2, name: [0; 16], kind: VifKind::Lo, admin_up: up, mtu: 1500, mac: [0; 6],
-              addrs: addrs.to_vec(), addrs6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER }
+              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER }
     }
 
     #[test]

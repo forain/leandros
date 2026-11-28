@@ -18,6 +18,7 @@ use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv6Address};
 use spin::Mutex;
 use drivers::netdev::{self, MAX_NETIF};
 use crate::iface;
+use crate::dhcp6time::refresh_time;
 
 const SEC: u64 = 1_000_000_000;
 const MODE_NONE: u8 = 0;
@@ -32,9 +33,6 @@ const DONE: u8 = 4;
 const GAVE_UP: u8 = 5;
 const RENEW: u8 = 6;
 const REBIND: u8 = 7;
-/// OPTION_INFORMATION_REFRESH_TIME default and floor (RFC 8415 21.23, RFC 4242).
-const REFRESH_DEFAULT: u64 = 86400;
-const REFRESH_MIN: u64 = 600;
 /// Transmissions of one message before giving up (RFC 8415 IRT 1 s, doubling, capped at 16 s here).
 const MAX_TRIES: u8 = 6;
 /// IA_NA addresses kept per NIC.
@@ -130,11 +128,6 @@ pub(crate) fn addrs_of(id: u8) -> Vec<[u8; 16]> {
     ST.lock().get(id as usize).map(|d| d.bound.iter().map(|b| b.0).collect()).unwrap_or_default()
 }
 
-/// Absolute time of the next stateless refresh from option 32 (`opt`, none = default), floored at 600 s.
-fn refresh_time(opt: Option<u32>, now: u64) -> u64 {
-    let r = opt.map(|v| v as u64).unwrap_or(REFRESH_DEFAULT);
-    if r == u32::MAX as u64 { u64::MAX } else { now.saturating_add(r.max(REFRESH_MIN) * SEC) }
-}
 /// Every DHCPv6 name server, with its netif.
 pub(crate) fn servers() -> Vec<(usize, [u8; 16])> {
     let mut v = Vec::new();
@@ -410,20 +403,5 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
         let _ = write!(out, " duid=00030001");
         if let Some(m) = nif.mac() { for b in m { let _ = write!(out, "{:02x}", b); } }
         let _ = writeln!(out);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn refresh_floor() {
-        let n = 1_000;
-        assert_eq!(refresh_time(Some(30), n), n + 600 * SEC);
-        assert_eq!(refresh_time(Some(0), n), n + 600 * SEC);
-        assert_eq!(refresh_time(Some(600), n), n + 600 * SEC);
-        assert_eq!(refresh_time(Some(5000), n), n + 5000 * SEC);
-        assert_eq!(refresh_time(None, n), n + 86400 * SEC);
-        assert_eq!(refresh_time(Some(u32::MAX), n), u64::MAX);
     }
 }
