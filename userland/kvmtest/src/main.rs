@@ -975,12 +975,56 @@ unsafe fn ph_its() -> bool {
     pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (unmapped event dropped)")
 }
 
+/// Guest takes an injected exception (VBAR = RAM+0x800, handler at +0x200 reports SPSR/ESR/ELR/FAR).
+/// Returns (pstate in the handler, spsr, esr, elr, far).
+unsafe fn exc_case(n: &[u8], kvm: c_int, code: &[u32]) -> Option<(u64, u64, u64, u64, u64)> {
+    let c = setup(n, kvm, code)?;
+    for (i, w) in blob::EXC_HANDLER.iter().enumerate() { (c.ram as *mut u32).add(0xa00 / 4 + i).write_volatile(*w); }
+    let spsr = expect_mmio(n, &c, b"spsr", MMIO_GPA, true, 4)?;
+    let Some(ps) = get_u64(c.vcpu, REG_PSTATE) else { fail(n, b"GET PSTATE errno", errno() as u64); return None; };
+    let esr = expect_mmio(n, &c, b"esr", MMIO_GPA + 4, true, 4)?;
+    let elr = expect_mmio(n, &c, b"elr", MMIO_GPA + 8, true, 4)?;
+    let far = expect_mmio(n, &c, b"far", MMIO_GPA + 12, true, 4)?;
+    Some((ps, spsr, esr, elr, far))
+}
+
+unsafe fn ph_excundef() -> bool {
+    let n = b"excundef";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    // SCTLR.SPAN = 1 (reset), DSSBS = 0: no PAN, no SSBS
+    let Some((ps, spsr, esr, elr, _)) = exc_case(n, kvm, &blob::EXC_UNDEF) else { return false; };
+    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5)", spsr, 0x3c5) { return false; }
+    if !want(n, b"ESR_EL1 (want EC=0 IL=1)", esr, 0x0200_0000) { return false; }
+    if !want(n, b"ELR_EL1 (want the mrs at RAM+0x10)", elr, RAM_GPA + 0x10) { return false; }
+    if !want(n, b"PSTATE in the handler, SPAN=1 DSSBS=0 (want EL1h+DAIF)", ps, 0x3c5) { return false; }
+    // SPAN = 0, DSSBS = 1: PAN (bit 22) and SSBS (bit 12) set
+    let Some((ps, _, esr, _, _)) = exc_case(n, kvm, &blob::EXC_UNDEF2) else { return false; };
+    if !want(n, b"ESR_EL1 (2nd)", esr, 0x0200_0000) { return false; }
+    if !want(n, b"PSTATE in the handler, SPAN=0 DSSBS=1 (want PAN|SSBS|EL1h+DAIF)", ps, 0x3c5 | (1 << 22) | (1 << 12)) { return false; }
+    pass(n, b"injected UNDEF: PAN from SPAN, SSBS from DSSBS, ESR/ELR/SPSR as Linux")
+}
+
+unsafe fn ph_excifetch() -> bool {
+    let n = b"excifetch";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some((ps, spsr, esr, elr, far)) = exc_case(n, kvm, &blob::EXC_IFETCH) else { return false; };
+    if !want(n, b"SPSR_EL1 (want the guest's 0x3c5)", spsr, 0x3c5) { return false; }
+    if !want(n, b"ESR_EL1 (want EC=0x21 IL=1 IFSC=0x10 external abort)", esr, 0x8600_0010) { return false; }
+    if !want(n, b"ELR_EL1 (want the faulting fetch address)", elr, MMIO_GPA) { return false; }
+    if !want(n, b"FAR_EL1 (want the faulting fetch address)", far, MMIO_GPA) { return false; }
+    if !want(n, b"PSTATE in the handler (want EL1h+DAIF)", ps, 0x3c5) { return false; }
+    pass(n, b"fetch outside any memslot: prefetch abort (EC 0x21, external abort) injected, no KVM_RUN error")
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 18] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 20] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its),
+    (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

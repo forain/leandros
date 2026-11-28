@@ -238,17 +238,33 @@ kvm_exit_common:
     stp  x28, x29, [x0, #224]
     str  x30, [x0, #240]
 
-    // Spectre-BHB (Cortex-A76, k=24 loop as Linux): overwrite the branch history
-    // the guest trained before any host indirect branch runs. Guest x0-x30 are saved.
-    // TODO(kvm-run review): use CLRBHB where ID_AA64ISAR2.CLRBHB is set, and an
-    // SMCCC_ARCH_WORKAROUND_3 call where firmware needs one; CSV2==0 hosts also need
-    // a branch-predictor invalidate here (BCM2712 is CSV2>=1, check on the card).
-    mov  x2, #24
+    // Spectre-BHB: clear the branch history the guest trained before any host indirect
+    // branch runs. Guest x0-x30 are saved (x19/x20 are free to hold x0/x1 across a firmware
+    // call). Mode chosen at boot by kvm::bhb (arch bhb.rs): 0 none, 1 loop (kvm_bhb_k
+    // iterations), 2 CLRBHB, 3 SMCCC_ARCH_WORKAROUND_3.
+    adrp x2, kvm_bhb_mode
+    ldr  w3, [x2, :lo12:kvm_bhb_mode]
+    cbz  w3, 30f
+    cmp  w3, #2
+    b.eq 21f
+    b.hi 22f
+    ldr  w2, [x2, :lo12:kvm_bhb_k]
 8:  b    9f
-9:  subs x2, x2, #1
+9:  subs w2, w2, #1
     b.ne 8b
-    dsb  nsh
+    b    23f
+21: .inst 0xd50322df               // clrbhb (hint #22)
+    b    23f
+22: mov  x19, x0
+    mov  x20, x1
+    movz w0, #0x3fff
+    movk w0, #0x8000, lsl #16
+    smc  #0
+    mov  x0, x19
+    mov  x1, x20
+23: dsb  nsh
     isb
+30:
 
     mrs  x2, sp_el0
     str  x2, [x0, #HW_SPEL0]
