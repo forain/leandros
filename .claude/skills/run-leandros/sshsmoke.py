@@ -42,9 +42,14 @@ import driver  # noqa: E402
 RESULTS = []
 
 
+_LAST_STEP = [time.time()]
+
+
 def step(name, ok, detail=""):
     RESULTS.append((name, ok))
-    print(f"ssh_{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+    now = time.time()
+    took, _LAST_STEP[0] = now - _LAST_STEP[0], now
+    print(f"ssh_{name}: {'PASS' if ok else 'FAIL'} [{took:.1f}s] {detail}".rstrip(), flush=True)
     return ok
 
 
@@ -413,7 +418,8 @@ def errwatch(p):
         for line in iter(p.stderr.readline, b""):
             p.errbuf.append(line)
 
-    threading.Thread(target=drain, daemon=True).start()
+    p.errthread = threading.Thread(target=drain, daemon=True)
+    p.errthread.start()
     return p
 
 
@@ -442,9 +448,13 @@ def refused_by(p, pat, n=1, grace=8.0):
     while True:
         if nref(p, pat) >= n:
             return True
+        # the client exited and its stderr is fully drained: no further refusal message can arrive
+        th = getattr(p, "errthread", None)
+        if p.poll() is not None and th is not None and not th.is_alive():
+            return nref(p, pat) >= n
         if time.time() >= end:
             return False
-        time.sleep(0.2)
+        time.sleep(0.05)
 
 
 def fwd_outcome(ok, refused):
@@ -477,7 +487,7 @@ def tcp_exchange(port, payload=b"", want=b"", wait=25, abort=None):
                 return got
         except OSError:
             pass
-        time.sleep(1)
+        time.sleep(0.25)
     return got
 
 
@@ -531,11 +541,14 @@ def forwarding(ssh, user, pw, tmp):
     step("fwd_remote", b"ping-R" in got, f"got={got[:20]!r}")
 
     # -R with port 0: the server picks a port and reports it
-    p = fwd_client(ssh, user, "-R", f"0:127.0.0.1:{echo_port}", "-v")
-    time.sleep(6)
+    p = errwatch(fwd_client(ssh, user, "-R", f"0:127.0.0.1:{echo_port}", "-v"))
+    t0 = time.time()
+    while time.time() - t0 < 30 and p.poll() is None and "Allocated port" not in errtxt(p):
+        time.sleep(0.1)
     alive = p.poll() is None
     stop(p)
-    err = p.stderr.read().decode(errors="replace")
+    p.errthread.join(5)
+    err = errtxt(p)
     step("fwd_remote_dynamic_port", alive and "Allocated port" in err, f"alive={alive} err={err.strip()[-120:]!r}")
 
     # -R on a privileged port as a non-root user: refused (OpenSSH rule); a high port still works
@@ -1108,6 +1121,25 @@ def sshdcfg(ssh, user, pw, tmp):
     rc, out, err = login("echo [$SSHSMOKE_ENV]")
     step("cfg_environment_permitted_but_none_set", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
 
+    # --- ~/.ssh/environment (PermitUserEnvironment) --------------------------------
+    set_keys(ssh, user, pw, f'environment="SSHSMOKE_ENV=key",environment="SSHSMOKE_K=keyonly" {pub}')
+    ssh.run(user, "printf '# comment\\nSSHSMOKE_F=fromfile\\n\\nSSHSMOKE_ENV=file\\nnoequalsline\\n' > ~/.ssh/environment", key=True)
+    show = "echo [$SSHSMOKE_F][$SSHSMOKE_ENV][$SSHSMOKE_K]"
+    conf("PermitUserEnvironment no\n")
+    rc, out, err = login(show)
+    step("cfg_envfile_ignored_when_no", rc == 0 and out.strip() == "[][][]", f"rc={rc} out={out.strip()!r}")
+    conf("PermitUserEnvironment yes\n")
+    rc, out, err = login(show)
+    step("cfg_envfile_read_and_overrides_key_option", rc == 0 and out.strip() == "[fromfile][file][keyonly]", f"rc={rc} out={out.strip()!r}")
+    conf("PermitUserEnvironment SSHSMOKE_F,SSHSMOKE_K\n")
+    rc, out, err = login(show)
+    step("cfg_envfile_pattern_list_filters_names", rc == 0 and out.strip() == "[fromfile][][keyonly]", f"rc={rc} out={out.strip()!r}")
+    conf("PermitUserEnvironment yes\nSetEnv SSHSMOKE_F=admin\n")
+    rc, out, err = login(show)
+    step("cfg_envfile_setenv_wins", rc == 0 and out.strip() == "[admin][file][keyonly]", f"rc={rc} out={out.strip()!r}")
+    ssh.run(user, "rm -f ~/.ssh/environment", key=True)
+    set_keys(ssh, user, pw, pub)
+
     # --- $sha256$ rehash with a read-only root (/etc is on it) ---------------------
     import hashlib
     rc, orig, err = sudo_sh(ssh, user, pw, "cat /etc/shadow")
@@ -1191,7 +1223,7 @@ def unix_exchange(path, payload=b"", want=b"", wait=25, abort=None):
                 return got
         except OSError:
             pass
-        time.sleep(1)
+        time.sleep(0.25)
     return got
 
 
@@ -1349,6 +1381,15 @@ def sshdcfg2(ssh, user, pw, tmp):
                 break
             time.sleep(1)
 
+    def wait_sock(p, path, limit):
+        """Until `path` is a socket in the guest, or the client exited (a refusal ends it)."""
+        t0 = time.time()
+        while time.time() - t0 < limit and p.poll() is None:
+            if ssh.run(user, f"test -S {path}", key=True)[0] == 0:
+                return True
+            time.sleep(0.25)
+        return False
+
     def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None
         clean("a", "ha")
         g = errwatch(fwd_client(ssh, user, "-R", f"{gs('a')}:127.0.0.1:{echo_port}"))
@@ -1448,7 +1489,7 @@ def sshdcfg2(ssh, user, pw, tmp):
         clean("u")
         ssh.run(user, f"touch {gs('u')}", key=True)  # a stale file in the way
         p = fwd_client(ssh2, user, "-R", f"{gs('u')}:127.0.0.1:{echo_port}")
-        until_exit(p, 4)
+        wait_sock(p, gs("u"), 15)  # until the listener is bound (socket replaced the stale file) or the client gave up
         alive = p.poll() is None
         stop(p)
         return alive
@@ -1462,9 +1503,47 @@ def sshdcfg2(ssh, user, pw, tmp):
     until_exit(p, 4)
     step("cfg2_streamlocal_bind_missing_dir_refused", p.poll() is not None, "forward into a missing directory was accepted")
     stop(p)
+    # the -R socket file goes away when the forward ends (cancel-streamlocal-forward) or the session closes
+    def gone(path, limit=15):
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            if ssh.run(user, f"test ! -e {path}", key=True)[0] == 0:
+                return True
+            time.sleep(0.25)
+        return False
+
+    clean("c")
+    ctl = os.path.join(sockdir, "ctl")
+    p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('c')}:127.0.0.1:{echo_port}")
+    made = wait_sock(p, gs("c"), 20)
+    rc = subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('c')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"],
+                        capture_output=True, timeout=30).returncode
+    removed = made and gone(gs("c"))
+    still = p.poll() is None
+    stop(p)
+    step("cfg2_streamlocal_socket_removed_on_cancel", made and rc == 0 and removed and still, f"made={made} cancel_rc={rc} removed={removed} session_alive={still}")
+    clean("d")
+    p = fwd_client(ssh2, user, "-R", f"{gs('d')}:127.0.0.1:{echo_port}")
+    made = wait_sock(p, gs("d"), 20)
+    stop(p)
+    removed = made and gone(gs("d"))
+    step("cfg2_streamlocal_socket_removed_on_session_close", made and removed, f"made={made} removed={removed}")
+    # a file that is not ours (not a socket any more) is never removed
+    clean("e")
+    p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('e')}:127.0.0.1:{echo_port}")
+    made = wait_sock(p, gs("e"), 20)
+    ssh.run(user, f"rm -f {gs('e')}; echo keep > {gs('e')}", key=True)
+    subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('e')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"], capture_output=True, timeout=30)
+    time.sleep(1)
+    kept = ssh.run(user, f"cat {gs('e')}", key=True)[1].strip() == "keep"
+    stop(p)
+    clean("e")
+    step("cfg2_streamlocal_cancel_keeps_non_socket", made and kept, f"made={made} kept={kept}")
     clean("ho")
     p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ho')}:/tmp/sd2-no-listener.sock"))
-    time.sleep(3)
+    t0 = time.time()
+    while time.time() - t0 < 15 and p.poll() is None and not os.path.exists(hs("ho")):
+        time.sleep(0.1)
     alive = p.poll() is None  # the client must be up with its -L socket: a client that never started proves nothing
     got = unix_exchange(hs("ho"), payload=b"x\n", want=b"x", wait=6) if alive else b""
     err = "" if alive else errtxt(p)[-300:]

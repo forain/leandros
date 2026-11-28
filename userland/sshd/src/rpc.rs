@@ -30,6 +30,7 @@ pub const DIRECT_TCPIP: u8 = 22;
 pub const TCPIP_FORWARD: u8 = 23;
 pub const DIRECT_STREAMLOCAL: u8 = 24;
 pub const STREAMLOCAL_FORWARD: u8 = 25;
+pub const STREAMLOCAL_CANCEL: u8 = 26; // one-way: unlink the socket file of a cancelled forward
 // ctl channel, monitor -> child
 pub const AUTH_OK: u8 = 32;
 pub const AUTH_FAIL: u8 = 33;

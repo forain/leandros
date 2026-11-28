@@ -647,6 +647,9 @@ impl russh::server::Handler for Net {
         match self.fwds.remove(&(socket_path.to_string(), 0)) {
             Some(h) => {
                 h.abort();
+                let mut w = W::default();
+                w.str(socket_path.as_bytes());
+                self.ctl.notify(rpc::STREAMLOCAL_CANCEL, &w.0);
                 Ok(true)
             }
             None => Ok(false),
