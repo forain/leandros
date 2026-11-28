@@ -842,6 +842,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_rename_replace(b"/home/.vfstest", b"rename_replace_f2fs\0") { failures += 1; }
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
+    if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
+    if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
     if !test_devfs_rename() { failures += 1; }
     if !test_f2fs_ownership_enforced() { failures += 1; }
@@ -1114,6 +1116,79 @@ unsafe fn test_fcntl_byte_range_conflict() -> bool {
     close(fd);
 
     report(name, status == 0)
+}
+
+unsafe fn ofd_lk(fd: i32, cmd: i32, ty: i16, start: i64, len: i64, pid: i32) -> (i32, i32, flock_t) {
+    let mut l = flock_t::default();
+    l.l_type = ty;
+    l.l_whence = SEEK_SET as i16;
+    l.l_start = start;
+    l.l_len = len;
+    l.l_pid = pid;
+    let r = fcntl_lock(fd, cmd, &mut l as *mut flock_t);
+    (r, if r == -1 { get_errno() } else { 0 }, l)
+}
+
+/// Open-file-description locks (F_OFD_GETLK/SETLK/SETLKW), the way QEMU's
+/// raw-posix driver uses them: owned by the description, not the process;
+/// GETLK on a range the SAME description holds reports F_UNLCK; shared locks
+/// never conflict; l_pid must be 0 on the way in and is -1 on a reported
+/// conflict; dup()/fork share the description, a second open() does not.
+unsafe fn test_ofd_locks(path: &[u8], name: &[u8]) -> bool {
+    const F_OFD_GETLK: i32 = 36;
+    const F_OFD_SETLK: i32 = 37;
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+
+    let fd1 = open(path.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd2 = open(path.as_ptr(), O_RDWR, 0);
+    if fd1 < 0 || fd2 < 0 { return report(name, false); }
+
+    // QEMU: take shared locks on the perm bytes, then probe with a write lock.
+    chk!(ofd_lk(fd1, F_OFD_SETLK, F_RDLCK, 100, 1, 0).0 == 0);
+    chk!(ofd_lk(fd1, F_OFD_SETLK, F_RDLCK, 200, 1, 0).0 == 0);
+    // Same description: no conflict with itself.
+    chk!(ofd_lk(fd1, F_OFD_GETLK, F_WRLCK, 100, 1, 0).2.l_type == F_UNLCK);
+    // A second open() is a different description: reports the shared lock.
+    let g = ofd_lk(fd2, F_OFD_GETLK, F_WRLCK, 100, 1, 0);
+    chk!(g.0 == 0 && g.2.l_type == F_RDLCK && g.2.l_start == 100 && g.2.l_len == 1 && g.2.l_pid == -1);
+    // Disjoint range: free.
+    chk!(ofd_lk(fd2, F_OFD_GETLK, F_WRLCK, 300, 1, 0).2.l_type == F_UNLCK);
+    // Shared locks coexist; an exclusive one does not.
+    chk!(ofd_lk(fd2, F_OFD_SETLK, F_RDLCK, 100, 1, 0).0 == 0);
+    chk!(ofd_lk(fd2, F_OFD_GETLK, F_RDLCK, 100, 1, 0).2.l_type == F_UNLCK);
+    let w = ofd_lk(fd2, F_OFD_SETLK, F_WRLCK, 100, 1, 0);
+    chk!(w.0 == -1 && w.1 == EAGAIN);
+    // l_pid must be 0.
+    let e = ofd_lk(fd1, F_OFD_GETLK, F_WRLCK, 100, 1, 5);
+    chk!(e.0 == -1 && e.1 == EINVAL);
+    // A dup() shares the description.
+    let fd3 = dup(fd1);
+    chk!(fd3 >= 0 && ofd_lk(fd3, F_OFD_GETLK, F_WRLCK, 200, 1, 0).2.l_type == F_UNLCK);
+    // Closing one of two fds on a description keeps its locks.
+    close(fd3);
+    chk!(ofd_lk(fd2, F_OFD_GETLK, F_WRLCK, 200, 1, 0).2.l_type == F_RDLCK);
+    // A forked child inherits the description: no self-conflict, and its
+    // exit does not drop the parent's lock.
+    let pid = fork();
+    if pid == 0 {
+        let c = ofd_lk(fd1, F_OFD_GETLK, F_WRLCK, 200, 1, 0);
+        let c2 = ofd_lk(fd2, F_OFD_GETLK, F_WRLCK, 100, 1, 0);
+        exit(if c.2.l_type == F_UNLCK && c2.2.l_type == F_RDLCK { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    chk!(st == 0);
+    chk!(ofd_lk(fd2, F_OFD_GETLK, F_WRLCK, 200, 1, 0).2.l_type == F_RDLCK);
+    // Explicit unlock, then the other description may take it exclusively.
+    chk!(ofd_lk(fd1, F_OFD_SETLK, F_UNLCK, 200, 1, 0).0 == 0);
+    chk!(ofd_lk(fd2, F_OFD_SETLK, F_WRLCK, 200, 1, 0).0 == 0);
+    // Last close of a description releases its locks.
+    close(fd2);
+    chk!(ofd_lk(fd1, F_OFD_SETLK, F_WRLCK, 200, 1, 0).0 == 0);
+    close(fd1);
+    unlink(path.as_ptr());
+    report(name, ok)
 }
 
 /// A mode-0600 file must be readable by its root creator but denied to a
