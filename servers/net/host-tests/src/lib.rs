@@ -11,6 +11,8 @@ extern crate alloc;
 mod vifsel;
 #[path = "../../src/rxpolicy.rs"]
 pub mod rxpolicy;
+#[path = "../../src/dhcp6time.rs"]
+pub mod dhcp6time;
 #[path = "../../src/latestack.rs"]
 pub mod latestack;
 
@@ -18,6 +20,8 @@ pub mod latestack;
 mod tests;
 #[cfg(test)]
 mod latestack_tests;
+#[cfg(test)]
+mod dhcp6time_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

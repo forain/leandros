@@ -14,6 +14,7 @@ mod nfnl;
 mod iface;
 mod ip6;
 mod dhcp6;
+mod dhcp6time;
 mod vifsel;
 mod vif;
 pub mod tundev;
