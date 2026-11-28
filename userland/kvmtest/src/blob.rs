@@ -112,3 +112,53 @@ pub static COUNTER: [u32; 6] = [
     0xb9000022, // str w2, [x1]
     0x17fffffd, // b #-12
 ];
+
+/// exc undef: VBAR = RAM+0x800, then read an implementation-defined register (HCR_EL2.TIDCP traps it, the
+/// hypervisor injects UNDEFINED); the handler is EXC_HANDLER at RAM+0xa00
+pub static EXC_UNDEF: [u32; 6] = [
+    0xd2a80000, // movz x0, #0x4000, lsl #16
+    0xf2810000, // movk x0, #0x800
+    0xd518c000, // msr vbar_el1, x0
+    0xd5033fdf, // isb
+    0xd538f005, // mrs x5, S3_0_C15_C0_0
+    0x14000000, // b .
+];
+
+/// exc undef2: as exc undef, but SCTLR_EL1.SPAN cleared and SCTLR_EL1.DSSBS set first
+pub static EXC_UNDEF2: [u32; 10] = [
+    0xd2a80000, // movz x0, #0x4000, lsl #16
+    0xf2810000, // movk x0, #0x800
+    0xd518c000, // msr vbar_el1, x0
+    0xd5381001, // mrs x1, sctlr_el1
+    0x9268f821, // and x1, x1, #0xffffffffff7fffff
+    0xb2540021, // orr x1, x1, #0x100000000000
+    0xd5181001, // msr sctlr_el1, x1
+    0xd5033fdf, // isb
+    0xd538f005, // mrs x5, S3_0_C15_C0_0
+    0x14000000, // b .
+];
+
+/// exc ifetch: VBAR = RAM+0x800, branch to the unbacked IPA 0x0900_0000 (instruction fetch outside any memslot)
+pub static EXC_IFETCH: [u32; 7] = [
+    0xd2a80000, // movz x0, #0x4000, lsl #16
+    0xf2810000, // movk x0, #0x800
+    0xd518c000, // msr vbar_el1, x0
+    0xd5033fdf, // isb
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0xd61f0020, // br x1
+    0x14000000, // b .
+];
+
+/// exc handler (VBAR+0x200, EL1h): report SPSR, ESR, ELR, FAR by MMIO at +0, +4, +8, +12
+pub static EXC_HANDLER: [u32; 10] = [
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0xd5384000, // mrs x0, spsr_el1
+    0xb9000020, // str w0, [x1]
+    0xd5385200, // mrs x0, esr_el1
+    0xb9000420, // str w0, [x1, #4]
+    0xd5384020, // mrs x0, elr_el1
+    0xb9000820, // str w0, [x1, #8]
+    0xd5386000, // mrs x0, far_el1
+    0xb9000c20, // str w0, [x1, #12]
+    0x14000000, // b .
+];

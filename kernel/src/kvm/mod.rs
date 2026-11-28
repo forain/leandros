@@ -165,6 +165,7 @@ pub(crate) fn init() {
     mm::vmm::set_range_invalidate_hook(memslot::invalidate);
     vfs::register_device("/dev/kvm", port, 0, 10, 232);
     serial_print_str("[KVM] /dev/kvm registered (EL2/VHE host)\n");
+    log_bhb(arch_aarch64::kvm::bhb::init());
 }
 
 /// sys_ioctl hook (next to `syncfile_ioctl::intercept`): every `0xAE` ioctl on
@@ -207,4 +208,17 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
         Some(Some((true, at))) => at as isize,
         _ => { if !consumed { mm::pageref::unref_or_free(v.run_pa, 0); } -12 }
     })
+}
+
+fn log_bhb(m: ::kvm::bhb::Mitigation) {
+    use ::kvm::bhb::Mitigation as M;
+    serial_print_str(match m {
+        M::None => "[KVM] Spectre-BHB: not affected (CSV2=3/ECBHB)\n",
+        M::Clrbhb => "[KVM] Spectre-BHB: CLRBHB on guest exit\n",
+        M::Loop(24) => "[KVM] Spectre-BHB: branch loop k=24 on guest exit\n",
+        M::Loop(32) => "[KVM] Spectre-BHB: branch loop k=32 on guest exit\n",
+        M::Loop(_) => "[KVM] Spectre-BHB: branch loop on guest exit\n",
+        M::Smc => "[KVM] Spectre-BHB: SMCCC_ARCH_WORKAROUND_3 on guest exit\n",
+        M::Unmitigated => "[KVM] Spectre-BHB: WARNING affected core, no mitigation available\n",
+    });
 }

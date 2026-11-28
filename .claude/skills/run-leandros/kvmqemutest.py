@@ -96,7 +96,7 @@ RUNQ = ("cd /root/n; " + COMMON + "-M virt,gic-version=3,its=off -smp 1 -initrd 
 
 # Case 2: the default machine (ITS on), -smp 2, virtio-blk + virtio-net over PCI (MSI-X through the ITS).
 RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2.gz "
-         "-drive file=disk.img,if=none,format=raw,id=d0,file.locking=off -device virtio-blk-pci,drive=d0 "
+         "-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 "
          "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 "
          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q2.log 2>&1; "
          "echo QEMU_RC=$?; grep -a -c . q2.log; head -n 4 q2.log | cut -c1-200; "

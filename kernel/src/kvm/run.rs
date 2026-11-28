@@ -310,16 +310,26 @@ impl PsciVm for VmPsci<'_> {
 
 fn advance(hw: &mut VcpuHw, esr_val: u64) { ::kvm::mmio::advance_pc(hw, esr::insn_len(esr_val)); }
 
-/// Make the guest take a synchronous UNDEFINED exception at EL1 (trapped system register
-/// the VM does not implement). TODO(kvm-run): SPSR.PAN/SSBS/DIT bits and SCTLR.SPAN
-/// handling like Linux's enter_exception64.
-fn inject_undef(hw: &mut VcpuHw) {
-    let off = match hw.pstate & 0xf { 0 => 0x400, 4 => 0x000, _ => 0x200 }; // EL0 / EL1t / EL1h
+/// Take a synchronous exception to guest EL1 (Linux `enter_exception64`): PAN from SCTLR.SPAN,
+/// SSBS from SCTLR.DSSBS, DIT kept.
+fn inject_sync(hw: &mut VcpuHw, esr: u64) {
+    use ::kvm::inject as inj;
+    let off = inj::sync_vector_offset(hw.pstate);
     hw.el1.elr_el1 = hw.pc;
     hw.el1.spsr[0] = hw.pstate;
-    hw.el1.esr = 1 << 25; // EC=0 (unknown), IL=1
-    hw.pstate = 0x3c5;
+    hw.el1.esr = esr;
+    hw.pstate = inj::exception_pstate(hw.pstate, hw.el1.sctlr);
     hw.pc = (hw.el1.vbar & !0x7ff) + off;
+}
+
+/// UNDEFINED (trapped system register the VM does not implement).
+fn inject_undef(hw: &mut VcpuHw) { inject_sync(hw, ::kvm::inject::ESR_IL); } // EC=0 (unknown), IL=1
+
+/// Prefetch abort (external abort) for an instruction fetch outside any memslot, FAR = address.
+fn inject_pabt(hw: &mut VcpuHw, far: u64) {
+    let esr = ::kvm::inject::iabt_esr(hw.pstate);
+    hw.el1.far = far;
+    inject_sync(hw, esr);
 }
 
 fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, raw: &RawExit) -> Flow {
@@ -413,8 +423,9 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
         }
         Exit::InstAbort(ia) => match vm.fault(ia.ipa, false, true) {
             Ok(()) => Flow::Resume,
-            // TODO(kvm-run): inject a prefetch abort for a fetch from a non-memslot IPA.
-            Err(_) => internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, ia.ipa]),
+            Err(FaultErr::Bad) => internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, ia.ipa]),
+            // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.
+            Err(_) => { inject_pabt(hw, raw.far); Flow::Resume }
         },
         Exit::Unknown { ec, iss } => internal_error(run, KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON, &[ec as u64, iss as u64, raw.esr]),
     }

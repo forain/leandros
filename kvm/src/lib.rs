@@ -4,6 +4,8 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod bhb;
+pub mod inject;
 pub mod psci;
 pub mod sysreg;
 pub use abi::*;
