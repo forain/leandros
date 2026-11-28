@@ -12395,6 +12395,9 @@ struct LockRecord {
     key:       LockKey, // lock domain: the inode (tmpfs index, or mount port + inode)
     slot:      LockKey, // the open-file slot the lock was taken through (released by its close)
     pid:       u32,
+    /// Owning open file description for an OFD lock (F_OFD_SETLK); 0 = a
+    /// process-owned record (flock, POSIX fcntl).
+    ofd:       u32,
     start:     u64,
     end:       u64, // exclusive upper bound; u64::MAX == to EOF
     exclusive: bool,
@@ -12403,7 +12406,7 @@ struct LockRecord {
 
 impl LockRecord {
     const fn empty() -> Self {
-        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, start: 0, end: 0, exclusive: false, in_use: false }
+        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, start: 0, end: 0, exclusive: false, in_use: false }
     }
 }
 
@@ -12462,9 +12465,14 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 
 /// Find another pid's lock on `key` that conflicts with a request for `[start,end)`.
 /// A conflict requires either side to be exclusive (two shared locks never conflict).
-fn find_conflict(locks: &[LockRecord], key: LockKey, pid: u32, start: u64, end: u64, exclusive: bool) -> Option<LockRecord> {
+///
+/// `ofd != 0` asks as an open file description: only records of that same
+/// description are its own. `ofd == 0` asks as a process: its own records
+/// are the process-owned ones of `pid`; an OFD lock always conflicts.
+fn find_conflict(locks: &[LockRecord], key: LockKey, pid: u32, ofd: u32, start: u64, end: u64, exclusive: bool) -> Option<LockRecord> {
     locks.iter().find(|l| {
-        l.in_use && l.key == key && l.pid != pid
+        l.in_use && l.key == key
+            && (if ofd != 0 { l.ofd != ofd } else { l.ofd != 0 || l.pid != pid })
             && ranges_overlap(l.start, l.end, start, end)
             && (exclusive || l.exclusive)
     }).copied()
@@ -12496,11 +12504,12 @@ const LOCK_WAIT_BACKSTOP_NS: u64 = 1_000_000_000;
 /// supersedes the holder's own older range), so a waiter cannot miss one.
 /// Called with `locks` held; the wake happens after the caller drops it.
 #[must_use]
-fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32,
+fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32, ofd: u32,
                mut pick: impl FnMut(&LockRecord) -> bool) -> bool {
     let mut cleared = false;
     for l in locks.iter_mut() {
-        if l.in_use && l.key == key && l.pid == pid && pick(l) {
+        let own = if ofd != 0 { l.ofd == ofd } else { l.ofd == 0 && l.pid == pid };
+        if l.in_use && l.key == key && own && pick(l) {
             *l = LockRecord::empty();
             cleared = true;
         }
@@ -12511,6 +12520,17 @@ fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32,
 /// Wake the waiters for a lock on `key` (after some record on it was cleared).
 fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
 
+/// The last fd naming open file description `id` is gone: drop its OFD locks.
+/// Runs from `ofd::put_deferred`, possibly under FD_TABLES, so it only takes
+/// LOCKS (a leaf) and does not wake: a parked F_OFD_SETLKW re-probes on its
+/// backstop timeout.
+pub(crate) fn ofd_locks_dropped(id: u32) {
+    let mut locks = LOCKS.lock();
+    for l in locks.iter_mut() {
+        if l.in_use && l.ofd == id { *l = LockRecord::empty(); }
+    }
+}
+
 /// Release every lock `pid` holds on `key`.
 fn release_locks(slot: LockKey, pid: u32) {
     let pid = sched::tgid_of(pid);
@@ -12518,7 +12538,7 @@ fn release_locks(slot: LockKey, pid: u32) {
     {
         let mut locks = LOCKS.lock();
         for l in locks.iter_mut() {
-            if l.in_use && l.slot == slot && l.pid == pid {
+            if l.in_use && l.ofd == 0 && l.slot == slot && l.pid == pid {
                 woke = Some(l.key);
                 *l = LockRecord::empty();
             }
@@ -12598,21 +12618,32 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-fn handle_fcntl_lock(pid: u32, kind: VnodeKind, cmd: usize, arg: usize) -> Message {
+fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize) -> Message {
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
+    const F_OFD_GETLK: usize = 36;
+    const F_OFD_SETLK: usize = 37;
+    // OFD commands are the POSIX ones owned by the open file description.
+    let is_ofd = cmd >= F_OFD_GETLK;
+    let cmd = if is_ofd { cmd - F_OFD_GETLK + F_GETLK } else { cmd }; // 36/37/38 -> 5/6/7
+    let own_ofd: u32 = if is_ofd { ofd } else { 0 };
 
     let pid = sched::tgid_of(pid);
     let (key, slot) = match lock_domain_of(&kind) { Some(k) => k, None => return err_reply(-22) }; // EINVAL
-    let (l_type, l_whence, l_start, l_len, _) = match read_flock(arg) {
+    let (l_type, l_whence, l_start, l_len, l_pid) = match read_flock(arg) {
         Some(v) => v, None => return err_reply(-14), // EFAULT
     };
+    if is_ofd {
+        // OFD locks: l_pid must be 0, and a description-less fd cannot own one.
+        if l_pid != 0 || ofd == 0 { return err_reply(-22); }
+        if cmd == F_GETLK && l_type == F_UNLCK { return err_reply(-22); }
+    }
     let (start, end) = match resolve_lock_range(&kind, l_whence, l_start, l_len) {
         Some(r) => r, None => return err_reply(-22),
     };
 
     if l_type == F_UNLCK {
-        let cleared = locks_clear(&mut LOCKS.lock(), key, pid,
+        let cleared = locks_clear(&mut LOCKS.lock(), key, pid, own_ofd,
                                   |l| ranges_overlap(l.start, l.end, start, end));
         if cleared { locks_released(key); }
         return ok_reply();
@@ -12620,11 +12651,12 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, cmd: usize, arg: usize) -> Messa
 
     if cmd == F_GETLK {
         let locks = LOCKS.lock();
-        match find_conflict(&*locks, key, pid, start, end, l_type == F_WRLCK) {
+        match find_conflict(&*locks, key, pid, own_ofd, start, end, l_type == F_WRLCK) {
             Some(c) => {
                 drop(locks);
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
-                write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len, c.pid);
+                write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
+                            if c.ofd != 0 { u32::MAX } else { c.pid });
             }
             None => { drop(locks); write_flock(arg, F_UNLCK, 0, 0, 0, 0); }
         }
@@ -12635,13 +12667,13 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, cmd: usize, arg: usize) -> Messa
     let exclusive = l_type == F_WRLCK;
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, pid, start, end, exclusive).is_some() { return None; }
+        if find_conflict(&*locks, key, pid, own_ofd, start, end, exclusive).is_some() { return None; }
         // No sub-range splitting: a new grant simply supersedes any range
         // this same pid already held that overlaps it — which can release
         // bytes or downgrade exclusive to shared, so it wakes like a release.
-        let cleared = locks_clear(&mut locks, key, pid,
+        let cleared = locks_clear(&mut locks, key, pid, own_ofd,
                                   |l| ranges_overlap(l.start, l.end, start, end));
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, start, end, exclusive, in_use: true });
+        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true });
         drop(locks);
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
@@ -12676,10 +12708,10 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
 
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, pid, 0, u64::MAX, exclusive).is_some() { return None; }
+        if find_conflict(&*locks, key, pid, 0, 0, u64::MAX, exclusive).is_some() { return None; }
         // A conversion replaces the holder's own lock (EX -> SH releases).
-        let cleared = locks_clear(&mut locks, key, pid, |_| true);
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, start: 0, end: u64::MAX, exclusive, in_use: true });
+        let cleared = locks_clear(&mut locks, key, pid, 0, |_| true);
+        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true });
         drop(locks);
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
@@ -12698,6 +12730,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
     const F_SETLKW: usize = 7;
+    const F_OFD_GETLK: usize = 36;
+    const F_OFD_SETLKW: usize = 38;
     // Duplication commands. These MUST be handled: they return a *file
     // descriptor*, so the old catch-all `_ => ok_reply()` answered them with 0
     // — a plausible-looking success that silently aliased every duplicated
@@ -12756,10 +12790,11 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             }
             ok_reply()
         }
-        F_GETLK | F_SETLK | F_SETLKW => {
+        F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {
             let kind = tbl.fds[fd].kind;
+            let ofd = tbl.fds[fd].ofd;
             drop(tbls);
-            handle_fcntl_lock(pid, kind, cmd, arg)
+            handle_fcntl_lock(pid, kind, ofd, cmd, arg)
         }
         // Pipe capacity is fixed at PIPE_RING_SIZE. Report it honestly rather
         // than accepting a larger request we cannot satisfy: brush sizes a pipe
