@@ -184,6 +184,9 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc >= 2 && arg_eq(argv, 1, b"gkexit") {
         return if test_group_kill_exiting_sibling() { 0 } else { 1 };
     }
+    if argc >= 2 && arg_eq(argv, 1, b"gkexit_effects") {
+        return if test_group_kill_exiting_sibling_effects() { 0 } else { 1 };
+    }
     if argc >= 3 && arg_eq(argv, 1, b"late_leader_churn") {
         return churn_barrier_exit(arg_num(argv, 2));
     }
@@ -214,6 +217,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_futex_pi_contended() { failures += 1; }
     if !test_futex_pi_timeout() { failures += 1; }
     if !test_group_kill_exiting_sibling() { failures += 1; }
+    if !test_group_kill_exiting_sibling_effects() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_arch_gs_base() { failures += 1; }
 
@@ -1073,5 +1077,116 @@ unsafe fn test_group_kill_exiting_sibling() -> bool {
     ll_print(b"gkexit word=", word as i64);
     let _ = name;
     puts(if ok { b"gkexit: PASS\n\0".as_ptr() } else { b"gkexit: FAIL\n\0".as_ptr() });
+    ok
+}
+
+// ── Lane grpkilltest: the other exit effects of a group-killed mid-exit sibling ──
+// Same `exithold` mechanism as `gkexit`. A thread T of process V forks a child,
+// then is held inside exit() while V's leader calls exit_group. Observed from
+// outside the group (this process, a subreaper and V's parent):
+//   clear_comm:    T's tid is gone from /proc once V is dead;
+//   thread_children_on_exit: T's child is reparented to the subreaper, waitable;
+//   pidfd wake:    a pidfd on V's leader polls POLLIN while V dies mid-exit.
+
+#[cfg(target_arch = "x86_64")]
+mod gk2nr { pub const PRCTL: i64 = 157; pub const GETTID: i64 = 186; pub const PIPE2: i64 = 293; pub const POLL: i64 = 7; }
+#[cfg(target_arch = "aarch64")]
+mod gk2nr { pub const PRCTL: i64 = 167; pub const GETTID: i64 = 178; pub const PIPE2: i64 = 59; pub const POLL: i64 = 73; }
+const GK2_PIDFD_OPEN: i64 = 434;
+
+static mut GK2_PIPE_W: i32 = -1;
+
+extern "C" fn gk2_thread(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let child = fork();
+        if child == 0 {
+            usleep(1_500_000); // outlives the whole group
+            exit(42);
+        }
+        let info = [syscall(gk2nr::GETTID) as i32, child];
+        write(GK2_PIPE_W, info.as_ptr() as *const u8, 8);
+        usleep(200_000); // the parent arms `exithold` meanwhile
+        syscall(gknr::EXIT, 0i64); // raw thread exit
+    }
+    core::ptr::null_mut()
+}
+
+unsafe fn path_exists(prefix: &[u8], a: i32, mid: &[u8], b: i32, suffix: &[u8]) -> bool {
+    let mut p = [0u8; 80];
+    let mut n = 0;
+    for &c in prefix { p[n] = c; n += 1; }
+    let put = |p: &mut [u8; 80], n: &mut usize, mut v: u32| {
+        let mut d = [0u8; 12]; let mut k = 0;
+        loop { d[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+        while k > 0 { k -= 1; p[*n] = d[k]; *n += 1; }
+    };
+    put(&mut p, &mut n, a as u32);
+    for &c in mid { p[n] = c; n += 1; }
+    if b > 0 { put(&mut p, &mut n, b as u32); }
+    for &c in suffix { p[n] = c; n += 1; }
+    let fd = open(p.as_ptr(), 0);
+    if fd >= 0 { close(fd); true } else { false }
+}
+
+unsafe fn test_group_kill_exiting_sibling_effects() -> bool {
+    let mut fds = [0i32; 2];
+    if syscall(gk2nr::PIPE2, fds.as_mut_ptr() as i64, 0i64) != 0 { puts(b"gkfx: pipe failed\n\0".as_ptr()); return false; }
+    GK2_PIPE_W = fds[1];
+    let sub = syscall(gk2nr::PRCTL, 36i64, 1i64, 0i64, 0i64, 0i64); // PR_SET_CHILD_SUBREAPER
+    let victim = fork();
+    if victim == 0 {
+        close(fds[0]);
+        let mut t: pthread_t = core::ptr::null_mut();
+        if pthread_create(&mut t, core::ptr::null(), gk2_thread, core::ptr::null_mut()) != 0 { exit(2); }
+        usleep(300_000); // T is inside exit() by now (held 600 ms)
+        exit(0); // exit_group while T is mid-exit
+    }
+    close(fds[1]);
+    let mut info = [0i32; 2];
+    let got = read(fds[0], info.as_mut_ptr() as *mut u8, 8);
+    let (tid, child) = (info[0], info[1]);
+    let pidfd = syscall(GK2_PIDFD_OPEN, victim as i64, 0i64);
+    let mut armed = false;
+    let fd = open(b"/proc/leandros_asfree\0".as_ptr(), 1);
+    if fd >= 0 {
+        let mut cmd = [0u8; 40];
+        let pre = b"exithold ";
+        cmd[..pre.len()].copy_from_slice(pre);
+        let mut p = pre.len();
+        let mut digits = [0u8; 12]; let mut n = 0; let mut v = victim as u32;
+        while v > 0 { digits[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+        while n > 0 { n -= 1; cmd[p] = digits[n]; p += 1; }
+        let post = b" 600000";
+        cmd[p..p + post.len()].copy_from_slice(post);
+        p += post.len();
+        armed = write(fd, cmd.as_ptr(), p) == p as isize;
+        close(fd);
+    }
+    // pidfd wake: poll(pidfd, POLLIN) from outside while the group dies mid-exit.
+    let mut pollin = false;
+    if pidfd >= 0 {
+        #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
+        let mut pf = PollFd { fd: pidfd as i32, events: 1, revents: 0 };
+        #[cfg(target_arch = "x86_64")]
+        let r = syscall(gk2nr::POLL, &mut pf as *mut PollFd as i64, 1i64, 4000i64);
+        #[cfg(target_arch = "aarch64")]
+        let r = { let ts = [4u64, 0u64]; syscall(gk2nr::POLL, &mut pf as *mut PollFd as i64, 1i64, ts.as_ptr() as i64, 0i64, 0i64) };
+        pollin = r == 1 && (pf.revents & 1) != 0;
+    }
+    let (mut sv, mut sc) = (-1i32, -1i32);
+    waitpid(victim, &mut sv, 0);
+    // clear_comm: T's tid has no /proc entry once its group is dead and reaped.
+    let tid_gone = tid > 0 && !path_exists(b"/proc/", tid, b"/comm", 0, b"\0")
+        && !path_exists(b"/proc/", victim, b"/task/", tid, b"/comm\0");
+    // thread_children_on_exit: the dead thread's child is waitable here (subreaper).
+    let wc = waitpid(child, &mut sc, 0);
+    let children_ok = wc == child && (sc & 0x7f) == 0 && ((sc >> 8) & 0xff) == 42;
+    ll_print(b"gkfx armed=", armed as i64);
+    ll_print(b"gkfx subreaper_rc=", sub as i64 + 1);
+    ll_print(b"gkfx pidfd_pollin=", pollin as i64);
+    ll_print(b"gkfx tid_gone=", tid_gone as i64);
+    ll_print(b"gkfx child_waitable=", children_ok as i64);
+    let ok = got == 8 && sub == 0 && armed && sv == 0 && pollin && tid_gone && children_ok;
+    puts(if ok { b"gkfx: PASS\n\0".as_ptr() } else { b"gkfx: FAIL\n\0".as_ptr() });
     ok
 }
