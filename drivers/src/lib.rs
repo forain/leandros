@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod serial;
 pub mod kenv;
+pub mod gpu_hooks;
 pub mod kdiag;
 pub mod platform;
 pub mod pci;

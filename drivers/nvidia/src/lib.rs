@@ -321,6 +321,9 @@ fn parse_opts() -> Opts {
 /// - Otherwise a kernel thread `[nvrm]` runs `rm_init_rm` and, with
 ///   `nvrm.start=1`, the whole probe/start sequence (see `device`).
 pub fn init(env: &BootEnv) {
+    // The kernel's late-start run and kexec quiesce reach this driver only through these registries.
+    drivers::gpu_hooks::register_late_start(start_thread);
+    drivers::gpu_hooks::register_kexec_unload(kexec_unload_hook);
     let n = env.cmdline.len().min(2047);
     unsafe {
         let buf = &mut *core::ptr::addr_of_mut!(CMDLINE);
@@ -383,6 +386,11 @@ pub fn init(env: &BootEnv) {
         sched::nvrm_state::set(sched::nvrm_state::PROBING);
     }
     *PENDING.lock() = Some((opts, gpu));
+}
+
+fn kexec_unload_hook() -> drivers::gpu_hooks::KexecOut {
+    let r = kexec::kexec_unload();
+    drivers::gpu_hooks::KexecOut { lines: r.lines, force_reset: r.force_reset }
 }
 
 static PENDING: spin::Mutex<Option<(Opts, Option<drivers::pci::PciFunction>)>> = spin::Mutex::new(None);
