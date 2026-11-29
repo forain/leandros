@@ -333,6 +333,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-gpu"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-kapi",
+ "spin",
+]
+
+[[package]]
 name = "kmod-hda"
 version = "0.1.0"
 dependencies = [
@@ -366,6 +375,7 @@ name = "kmod-i915"
 version = "0.1.0"
 dependencies = [
  "kmod-abi",
+ "kmod-gpu",
  "kmod-kapi",
  "kmod-rt",
  "spin",

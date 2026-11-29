@@ -59,6 +59,10 @@ fn init() -> i32 {
         None => i915::BootEnv { fb_phys: 0, fb_width: 0, fb_height: 0, fb_pitch: 0 },
     };
     // The VFS tmpfs census lives in the kernel (servers/drm registers it with drm_class): reach it through the kapi.
+    kenv::uapi::set_hooks(kenv::uapi::Hooks {
+        proc_text: Some(i915::proc_text), prime_dedup: Some(i915::prime_dedup),
+        ptecheck_mmap: Some(i915::ptecheck_dmabuf_mmap), ptecheck_fd_to_handle: Some(i915::ptecheck_fd_to_handle),
+    });
     i915::set_tmpfs_census(kmod_kapi::drm::tmpfs_census);
     i915::run(&env);
     if !kenv::registered() { return -19; }

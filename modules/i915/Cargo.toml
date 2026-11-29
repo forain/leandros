@@ -12,4 +12,5 @@ crate-type = ["staticlib"]
 kmod-rt = { path = "../../lib/kmod-rt" }
 kmod-kapi = { path = "../../lib/kmod-kapi" }
 kmod-abi = { path = "../../lib/kmod-abi" }
+kmod-gpu = { path = "../../lib/kmod-gpu" }
 spin = { workspace = true }
