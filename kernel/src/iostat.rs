@@ -207,6 +207,7 @@ pub extern "C" fn kernel_pollfds_gpu(buf: *mut u8, cap: usize) -> usize {
 pub extern "C" fn kernel_drm_fence_stats(buf: *mut u8, cap: usize) -> usize {
     let mut s = alloc::string::String::new();
     drivers::virtio_gpu::fence_stats_text(&mut s);
+    drivers::drm_vblank::stats_text(&mut s);
     let n = s.len().min(cap);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
     n
