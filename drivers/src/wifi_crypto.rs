@@ -820,7 +820,8 @@ fn compute_mic(kck: &[u8; 16], pdu: &[u8]) -> Option<[u8; 16]> {
     let mut mic = [0u8; 16];
     match ver {
         2 => mic.copy_from_slice(&hmac_sha1(kck, &parts)[..16]),
-        3 => mic = aes_cmac(kck, &parts),
+        // 0 = AKM-defined (SAE, AKM 8): AES-128-CMAC like version 3.
+        0 | 3 => mic = aes_cmac(kck, &parts),
         _ => return None,
     }
     Some(mic)
@@ -1100,7 +1101,7 @@ impl Supplicant {
             return Self::err("unsupported key descriptor (WPA1)");
         }
         let ver = k.key_info & key_info::VERSION_MASK;
-        if ver != 2 && ver != 3 {
+        if ver != 2 && ver != 3 && !(ver == 0 && self.akm == 8) {
             return Self::err("unsupported key descriptor version");
         }
         if self.ver != 0 && ver != self.ver {
@@ -1128,7 +1129,7 @@ impl Supplicant {
             return Self::err("pairwise rekey not supported");
         }
         let ver = k.key_info & key_info::VERSION_MASK;
-        let ptk = if self.akm == 6 || ver == 3 {
+        let ptk = if self.akm == 6 || self.akm == 8 || ver == 3 {
             derive_ptk_sha256(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
         } else {
             derive_ptk(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
