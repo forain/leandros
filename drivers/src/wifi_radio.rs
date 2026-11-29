@@ -180,7 +180,8 @@ impl KWifiFail {
 pub fn fail_to_k(f: &Fail) -> KWifiFail {
     let mut k = KWifiFail::zero();
     k.reason = f.reason;
-    k.fw_assert = f.fw_assert as u8;
+    // Bit 0: firmware assert; bit 1: SAE got no valid answer (see `Fail::sae_silent`).
+    k.fw_assert = f.fw_assert as u8 | (f.sae_silent as u8) << 1;
     k.ieee_status = f.ieee_status;
     k.ieee_reason = f.ieee_reason;
     let mut n = f.msg.len().min(KFAIL_MSG);
@@ -193,7 +194,7 @@ pub fn fail_to_k(f: &Fail) -> KWifiFail {
 pub fn fail_from_k(k: &KWifiFail) -> Fail {
     let n = (k.msg_len as usize).min(KFAIL_MSG);
     Fail {
-        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert != 0, sae_silent: false,
+        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert & 1 != 0, sae_silent: k.fw_assert & 2 != 0,
         msg: String::from_utf8_lossy(&k.msg[..n]).into_owned(),
     }
 }
