@@ -66,6 +66,8 @@ pub mod ioctl {
     pub const KVM_SET_GSI_ROUTING: usize = iow(0x6a, 8);
     pub const KVM_SIGNAL_MSI: usize = iow(0xa5, size_of::<KvmMsi>());
     pub const KVM_IOEVENTFD: usize = iow(0x79, size_of::<KvmIoeventfd>());
+    pub const KVM_GET_DIRTY_LOG: usize = iow(0x42, size_of::<KvmDirtyLog>());
+    pub const KVM_CLEAR_DIRTY_LOG: usize = iowr(0xc0, size_of::<KvmClearDirtyLog>());
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
     pub const KVM_CREATE_DEVICE: usize = iowr(0xe0, size_of::<KvmCreateDevice>());
@@ -287,6 +289,28 @@ pub struct KvmIrqRoutingHdr {
 pub const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
 pub const KVM_IRQFD_FLAG_RESAMPLE: u32 = 1 << 1;
 
+/// KVM_GET_DIRTY_LOG argument (Linux `struct kvm_dirty_log`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmDirtyLog {
+    pub slot: u32,
+    pub padding1: u32,
+    pub dirty_bitmap: u64,
+}
+
+/// KVM_CLEAR_DIRTY_LOG argument (Linux `struct kvm_clear_dirty_log`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmClearDirtyLog {
+    pub slot: u32,
+    pub num_pages: u32,
+    pub first_page: u64,
+    pub dirty_bitmap: u64,
+}
+
+/// KVM_ENABLE_CAP(MANUAL_DIRTY_LOG_PROTECT2) args[0] bit: enable manual protect.
+pub const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KvmEnableCap {
@@ -437,12 +461,14 @@ pub mod cap {
     pub const KVM_CAP_ARM_PSCI: u32 = 87;
     pub const KVM_CAP_DEVICE_CTRL: u32 = 89;
     pub const KVM_CAP_ARM_EL1_32BIT: u32 = 93;
+    pub const KVM_CAP_ENABLE_CAP_VM: u32 = 98;
     pub const KVM_CAP_ARM_PSCI_0_2: u32 = 102;
     pub const KVM_CAP_IOEVENTFD_ANY_LENGTH: u32 = 122;
     pub const KVM_CAP_ARM_PMU_V3: u32 = 126;
     pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
     pub const KVM_CAP_ARM_USER_IRQ: u32 = 144;
     pub const KVM_CAP_ARM_VM_IPA_SIZE: u32 = 165;
+    pub const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: u32 = 168;
     pub const KVM_CAP_ARM_SVE: u32 = 170;
     pub const KVM_CAP_ARM_NISV_TO_USER: u32 = 177;
     pub const KVM_CAP_STEAL_TIME: u32 = 187;
@@ -469,6 +495,8 @@ pub mod cap {
             | KVM_CAP_ARM_PSCI_0_2
             | KVM_CAP_ARM_USER_IRQ
             | KVM_CAP_READONLY_MEM
+            | KVM_CAP_ENABLE_CAP_VM
+            | KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2
             | KVM_CAP_MP_STATE => 1,
             KVM_CAP_IRQCHIP | KVM_CAP_IRQFD | KVM_CAP_SIGNAL_MSI | KVM_CAP_MSI_DEVID => vgic as i32,
             KVM_CAP_IRQ_ROUTING => if vgic { super::KVM_MAX_IRQ_ROUTES as i32 } else { 0 },

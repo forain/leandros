@@ -19,6 +19,7 @@ use ::kvm::abi::cap;
 mod arch;
 mod dev;
 mod device;
+mod dirty;
 mod eventfd;
 mod iface;
 mod irqfd;

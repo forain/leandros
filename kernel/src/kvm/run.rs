@@ -78,6 +78,8 @@ pub(super) fn run(vm: &Arc<Vm>, v: &Arc<Vcpu>) -> isize {
     unsafe {
         if (*run).immediate_exit != 0 { (*run).exit_reason = KVM_EXIT_INTR; return -EINTR; }
     }
+    // An in-kernel vGIC that never got its base addresses cannot run (Linux: kvm_vgic_map_resources -> ENXIO).
+    if vm.has_vgic() && !vm.vgic.lock().as_ref().map_or(false, |g| g.ready) { return -6; }
     let gfp: *mut u8 = {
         let mut g = v.arch.lock();
         match g.hw_mut() {

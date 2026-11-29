@@ -45,21 +45,21 @@ pub fn wfi_deadline_ns(hw: &VcpuHw) -> u64 {
 }
 
 /// Program the guest virtual timer into hardware. `forced_mask`: the level is already
-/// delivered (to userspace or the vGIC), so keep the hardware output masked until the
-/// guest touches the timer; PPI 27 is enabled so an expiry during the run exits.
+/// delivered (to userspace or the vGIC), so the PPI 27 stays disabled at this CPU's
+/// redistributor until the next exit instead of masking the timer output with IMASK:
+/// the guest keeps its own CNTV_CTL (ISTATUS visible, its IMASK writes preserved) and
+/// `save` reads back exactly what it wrote. A timer that fires later in this run is
+/// noticed at the next exit (host tick, WFI, any trap).
 pub fn load(hw: &VcpuHw, forced_mask: bool) {
     wr!("S3_5_C14_C3_2", hw.el1.cntv_cval); // CNTV_CVAL_EL02
-    wr!("S3_5_C14_C3_1", hw.el1.cntv_ctl | if forced_mask { CTL_IMASK } else { 0 }); // CNTV_CTL_EL02
+    wr!("S3_5_C14_C3_1", hw.el1.cntv_ctl); // CNTV_CTL_EL02
     unsafe { core::arch::asm!("isb", options(nomem, nostack)); }
-    arch_aarch64::gic::ppi_set_enabled(arch_aarch64::gic::ppi_virt_timer_guest(), true);
+    arch_aarch64::gic::ppi_set_enabled(arch_aarch64::gic::ppi_virt_timer_guest(), !forced_mask);
 }
 
 /// Save the guest virtual timer, then switch the hardware timer off.
-pub fn save(hw: &mut VcpuHw, forced_mask: bool) {
-    let orig = hw.el1.cntv_ctl;
-    let mut ctl = rd!("S3_5_C14_C3_1") & 3; // drop ISTATUS
-    if forced_mask && orig & CTL_IMASK == 0 { ctl &= !CTL_IMASK; } // the mask was ours
-    hw.el1.cntv_ctl = ctl;
+pub fn save(hw: &mut VcpuHw, _forced_mask: bool) {
+    hw.el1.cntv_ctl = rd!("S3_5_C14_C3_1") & 3; // drop ISTATUS
     hw.el1.cntv_cval = rd!("S3_5_C14_C3_2");
     wr!("S3_5_C14_C3_1", 0u64);
     arch_aarch64::gic::ppi_set_enabled(arch_aarch64::gic::ppi_virt_timer_guest(), false);

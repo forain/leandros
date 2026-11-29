@@ -31,6 +31,7 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
             let Some((hva, slot)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
             if slot.readonly() { return false; } // KVM_MEM_READONLY: kvm_write_guest refuses
             if unsafe { ua::copy_to_user(hva as usize, buf[done..].as_ptr(), n) } != 0 { return false; }
+            self.0.mark_dirty(gpa); // Linux kvm_write_guest -> mark_page_dirty
             gpa += n as u64;
             done += n;
         }

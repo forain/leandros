@@ -266,3 +266,15 @@ fn nomem_is_reported_and_leaves_state_usable() {
     assert_eq!(s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal), Err(S2Err::NoMem));
     assert_eq!(s.walk(0x4000_0000), None);
 }
+
+#[test]
+fn write_protect_range_downgrades_only_writable() {
+    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
+    s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+    s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
+    s.map(0x4000_2000, BASE + 0x12000, Perm::RWX, Attr::Normal).unwrap();
+    assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 2);
+    assert_eq!(s.walk(0x4000_0000).unwrap().1, Perm::RO);
+    assert_eq!(s.walk(0x4000_2000).unwrap().1, Perm::RX);
+    assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 0);
+}

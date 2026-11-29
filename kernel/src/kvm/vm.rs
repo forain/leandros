@@ -36,6 +36,12 @@ pub struct Vm {
     pub as_root: usize,
     pub ipa_bits: u32,
     pub slots: Mutex<SlotTable>,
+    /// Serializes `set_memory_region` (slot table + dirty bitmap), like Linux `slots_lock`.
+    pub slots_lock: Mutex<()>,
+    /// Dirty bitmap per memslot id (`Some` while the slot has LOG_DIRTY_PAGES; `dirty.rs`).
+    pub dirty: Mutex<[Option<Vec<u64>>; KVM_NR_MEMSLOTS as usize]>,
+    /// KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 enabled: GET_DIRTY_LOG does not clear/protect.
+    pub manual_protect: AtomicBool,
     pub s2: Mutex<Stage2<KFrames>>,
     pub vmid: Mutex<VmidSlot>,
     pub vttbr: AtomicU64,
@@ -111,7 +117,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), s2: Mutex::new(s2), vmid: Mutex::new(slot),
+        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), s2: Mutex::new(s2), vmid: Mutex::new(slot),
         vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
@@ -140,7 +146,9 @@ pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
         KVM_IRQFD => match rd::<KvmIrqfd>(arg) { Ok(a) => vm.irqfd(pid, &a), Err(e) => e },
         KVM_SIGNAL_MSI => match rd::<KvmMsi>(arg) { Ok(m) => signal_msi(vm, &m), Err(e) => e },
         KVM_SET_GSI_ROUTING => set_gsi_routing(vm, arg),
-        KVM_ENABLE_CAP => -22,
+        KVM_GET_DIRTY_LOG => match rd::<KvmDirtyLog>(arg) { Ok(l) => vm.get_dirty_log(&l), Err(e) => e },
+        KVM_CLEAR_DIRTY_LOG => match rd::<KvmClearDirtyLog>(arg) { Ok(l) => vm.clear_dirty_log(&l), Err(e) => e },
+        KVM_ENABLE_CAP => match rd::<KvmEnableCap>(arg) { Ok(c) => vm.enable_cap(&c), Err(e) => e },
         _ => -25, // ENOTTY
     }
 }
