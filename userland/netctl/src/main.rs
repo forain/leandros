@@ -37,12 +37,12 @@ use netctl_abi::profiles::Profile;
 use netctl_abi::*;
 
 fn usage() -> i32 {
-    eprintln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget SSID|UUID|reload|watch [--no-snapshot] [--for S] [--stamp]]");
+    eprintln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget SSID|UUID|forget-sae SSID|UUID|reload|watch [--no-snapshot] [--for S] [--stamp]]");
     2
 }
 
 fn help() -> i32 {
-    sayln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect [--] SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save [--] SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget [--] SSID|UUID|reload|watch [--no-snapshot] [--for S] [--stamp]]");
+    sayln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect [--] SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save [--] SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget [--] SSID|UUID|forget-sae SSID|UUID|reload|watch [--no-snapshot] [--for S] [--stamp]]");
     sayln!("  -h, --help  show this help; use `--` before an SSID that starts with '-'");
     0
 }
@@ -370,7 +370,7 @@ fn profiles() -> i32 {
                 say!("  {} \"{}\" akm {} prio {}{}", Uuid(m.uuid), Esc(m.ssid()), akm_name(m.akm), m.priority,
                      if m.autoconnect != 0 { " autoconnect" } else { "" });
                 for (b, s) in [(profile_flags::HIDDEN, " hidden"), (profile_flags::HAS_SECRET, " secret"),
-                               (profile_flags::LEGACY, " legacy"), (profile_flags::BLOCKED_WRONG_KEY, " blocked-wrong-key")] {
+                               (profile_flags::LEGACY, " legacy"), (profile_flags::BLOCKED_WRONG_KEY, " blocked-wrong-key"), (profile_flags::SAE_ONLY, " sae-only")] {
                     if m.flags & b != 0 { say!("{}", s); }
                 }
                 sayln!("");
@@ -450,6 +450,27 @@ unsafe fn forget(argc: usize, argv: *const *const u8) -> i32 {
     match n.reload() { Ok(r) => { print_reload(&r); 0 } Err(e) => fail("reload", e) }
 }
 
+/// `netctl forget-sae SSID|UUID`: clear the stored WPA3 state of a profile (the Transition
+/// Disable flag and the BSSes where SAE worked), so the next attempt may use WPA2-PSK again.
+unsafe fn forget_sae(argc: usize, argv: *const *const u8) -> i32 {
+    if argc != 3 { return usage(); }
+    let key = arg(argv, 2);
+    if is_opt(key) { return usage(); }
+    let uuid = util::uuid_from_str(key);
+    let n = match open_rw() { Ok(n) => n, Err(e) => return fail("open /dev/netctl for writing", e) };
+    let r = with_current(|list, gflags| {
+        let p = match list.iter_mut().find(|p| Some(p.uuid) == uuid || p.ssid() == key) { Some(p) => p, None => return Err(ENOENT) };
+        let had = p.clear_sae();
+        if had { write_profiles(list, gflags).map(|_| true) } else { Ok(false) }
+    });
+    match r {
+        Ok(Ok(true)) => sayln!("netctl: forgot the stored WPA3 state of \"{}\"", Esc(key)),
+        Ok(Ok(false)) => sayln!("netctl: \"{}\" has no stored WPA3 state", Esc(key)),
+        Ok(Err(e)) | Err(e) => return fail("forget-sae", e),
+    }
+    match n.reload() { Ok(r) => { print_reload(&r); 0 } Err(e) => fail("reload", e) }
+}
+
 fn print_event(m: &EventMeta, e: &Event) {
     say!("[{:>8}] #{} {}{}", m.time_ms, m.seq, kind_ev_name(m.kind), if m.is_snapshot() { " (snapshot)" } else { "" });
     match e {
@@ -468,11 +489,20 @@ fn print_event(m: &EventMeta, e: &Event) {
     }
 }
 
-fn stamp_profile(uuid: [u8; 16]) {
+fn stamp_profile(uuid: [u8; 16], bssid: [u8; 6], flags: u32) {
     let now = { let mut ts = leandros_libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { leandros_libc::clock_gettime(0, &mut ts); } ts.tv_sec as u64 };
     let r = with_current(|list, gflags| {
         let mut changed = false;
-        if let Some(p) = list.iter_mut().find(|p| p.uuid == uuid) { changed = netctl_abi::profiles::stamp(p, now); }
+        if let Some(p) = list.iter_mut().find(|p| p.uuid == uuid) {
+            changed = netctl_abi::profiles::stamp(p, now);
+            // WPA3 state the kernel's connection manager learned: it must outlive a reboot, or a
+            // reboot reopens the WPA2-PSK downgrade.
+            if flags & netctl_abi::wifi_flags::SAE_USED != 0 { changed |= p.add_sae_bss(&bssid); }
+            if flags & netctl_abi::wifi_flags::TD_WPA3 != 0 && p.flags & profile_flags::SAE_ONLY == 0 {
+                p.flags |= profile_flags::SAE_ONLY;
+                changed = true;
+            }
+        }
         if changed { write_profiles(list, gflags).map(|_| true) } else { Ok(false) }
     });
     match r {
@@ -501,7 +531,7 @@ fn watch(show_snapshot: bool, secs: u64, stamp: bool) -> i32 {
                 if let Event::WifiState(w) = &e {
                     if w.state == netctl_abi::wifi_state::CONNECTED && w.profile_uuid != [0u8; 16] && w.attempt != last_attempt {
                         last_attempt = w.attempt;
-                        stamp_profile(w.profile_uuid);
+                        stamp_profile(w.profile_uuid, w.bssid, w.flags);
                     }
                 }
             } else if show_snapshot || !m.is_snapshot() { print_event(&m, &e) }
@@ -566,6 +596,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         b"profiles" => profiles(),
         b"save" => save(argc, argv),
         b"forget" => forget(argc, argv),
+        b"forget-sae" => forget_sae(argc, argv),
         b"watch" => {
             let mut snap = true;
             let mut stamp = false;

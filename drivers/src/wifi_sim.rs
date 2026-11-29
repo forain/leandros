@@ -35,7 +35,8 @@
 //! every 4-way handshake, as a flaky real AP did; `l` a legacy AP (no WMM,
 //! no HT; every other AP is an HT AP, see "HT access point emulation"
 //! below); SAE APs: `p` hunt-and-peck only (no H2E), `c` anti-clogging token
-//! required, `q` SAE broken (a transition AP then falls back to PSK). Default set:
+//! required, `q` SAE broken (never answers: a transition AP then falls back to PSK),
+//! `f` SAE refused with status 1 (no fallback), `T` Transition Disable KDE. Default set:
 //!
 //! | SSID      | security | secret          | dBm | ch |
 //! |-----------|----------|-----------------|-----|----|
@@ -127,6 +128,10 @@ struct SimAp {
     clog: bool,
     /// SAE authentication always fails (flag `q`).
     sae_broken: bool,
+    /// SAE: the AP answers every commit with a refusal, status 1 (flag `f`).
+    sae_refuse: bool,
+    /// Message 3 carries a Transition Disable KDE, WPA3-Personal bit (flag `T`).
+    td: bool,
     /// The PMKSA the AP holds from the last SAE: (PMKID, PMK).
     sae_pmk: Option<([u8; 16], [u8; 32])>,
     on_air: bool,
@@ -227,7 +232,7 @@ fn default_bssid(i: usize) -> [u8; 6] { [0x0a, 0x57, 0x53, 0xa0, 0x00, (i + 1) a
 fn ap(i: usize, ssid: &str, sec: Sec, secret: &str, dbm: i8, chan: u8, flags: &str) -> SimAp {
     let mut a = SimAp {
         ssid: ssid.as_bytes().to_vec(), bssid: default_bssid(i), chan, dbm, sec, secret: secret.as_bytes().to_vec(),
-        hidden: false, refuse_assoc: false, h2e: true, clog: false, sae_broken: false, sae_pmk: None, on_air: true, pmk: None, path: 0, rsn_var: RsnVar::Plain, deauth_hs: false,
+        hidden: false, refuse_assoc: false, h2e: true, clog: false, sae_broken: false, sae_refuse: false, td: false, sae_pmk: None, on_air: true, pmk: None, path: 0, rsn_var: RsnVar::Plain, deauth_hs: false,
         ht: true,
     };
     apply_flags(&mut a, flags);
@@ -250,6 +255,8 @@ fn apply_flags(a: &mut SimAp, flags: &str) {
             'p' => a.h2e = false,
             'c' => a.clog = true,
             'q' => a.sae_broken = true,
+            'f' => a.sae_refuse = true,
+            'T' => a.td = true,
             'l' => a.ht = false,
             _ => {}
         }
@@ -287,7 +294,7 @@ fn parse_aps(spec: &str) -> Vec<SimAp> {
         let mut a = SimAp {
             ssid, bssid: default_bssid(i), chan: 6, dbm: -50, sec,
             secret: f.get(2).map(|s| percent_decode(s)).unwrap_or_default(),
-            hidden: false, refuse_assoc: false, h2e: true, clog: false, sae_broken: false, sae_pmk: None, on_air: true, pmk: None, path: 0, rsn_var: RsnVar::Plain,
+            hidden: false, refuse_assoc: false, h2e: true, clog: false, sae_broken: false, sae_refuse: false, td: false, sae_pmk: None, on_air: true, pmk: None, path: 0, rsn_var: RsnVar::Plain,
             deauth_hs: false, ht: true,
         };
         if let Some(d) = f.get(3).and_then(|s| s.parse::<i8>().ok()) { a.dbm = d; }
@@ -610,8 +617,11 @@ fn sim_group_deliver(m1: &[u8]) -> Result<(), String> {
     if done { Ok(()) } else { Err(String::from("no GTK install event")) }
 }
 
+/// Transition Disable bitmap of the last handshake (flag `T`).
+static SIM_TD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 /// What the station's RSN element in the association request says.
-struct HsCfg { tkip: bool, akm: u8, caps: u16, pmkid: Option<[u8; 16]> }
+struct HsCfg { tkip: bool, akm: u8, caps: u16, pmkid: Option<[u8; 16]>, td: bool }
 
 fn four_way(ap_pmk: &[u8; 32], sta_pmk: &[u8; 32], aa: [u8; 6], spa: [u8; 6], cfg: &HsCfg, cx: &ConnCtx) -> Result<[u8; 16], Fail> {
     use wc::key_info as ki;
@@ -652,6 +662,7 @@ fn four_way(ap_pmk: &[u8; 32], sta_pmk: &[u8; 32], aa: [u8; 6], spa: [u8; 6], cf
                 kd.extend_from_slice(&[0xdd, 28, 0x00, 0x0f, 0xac, 0x09, 4, 0, 0, 0, 0, 0, 0, 0]);
                 kd.extend_from_slice(&igtk);
             }
+            if cfg.td { kd.extend_from_slice(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, wc::TD_WPA3_PERSONAL]); }
             // Key data padding (IEEE 802.11 12.7.2): 0xdd then zeros to a multiple of 8.
             if kd.len() % 8 != 0 { kd.push(0xdd); while kd.len() % 8 != 0 { kd.push(0); } }
             let wrapped = wc::aes_key_wrap(&ptk.kek, &kd);
@@ -672,6 +683,7 @@ fn four_way(ap_pmk: &[u8; 32], sta_pmk: &[u8; 32], aa: [u8; 6], spa: [u8; 6], cf
                         got_igtk = true;
                     }
                     wc::HsEvent::Error(e) => return Err(Fail::new(reason::FW_ERROR, alloc::format!("supplicant: {}", e))),
+                    wc::HsEvent::TransitionDisable(b) => SIM_TD.store(b, Ordering::Relaxed),
                     wc::HsEvent::InstallGtk { key_id, .. } => wm::gk::note_install(key_id, group_tkip),
                     _ => {}
                 }
@@ -727,45 +739,46 @@ fn sae_auth(a: &SimAp, ssid: &[u8], secret: &[u8], sta: [u8; 6], cx: &ConnCtx) -
     let rej = |m: alloc::string::String| Fail::new(reason::AUTH_REJECTED, m).status(1);
     macro_rules! step { () => { if !cx.sleep(MGMT_MS) { return Err(Fail::superseded()); } } }
     step!();
-    if a.sae_broken { return Err(rej(String::from("SAE authentication rejected by the AP: status 1"))); }
+    if a.sae_broken { return Err(Fail::new(reason::TIMEOUT, "SAE authentication timed out").sae_silent()); }
+    if a.sae_refuse { return Err(rej(String::from("SAE authentication rejected by the AP: status 1"))); }
     let ap_mac = a.bssid;
     let h2e = a.h2e;
     let t0 = now_ms();
     let mk = |ss: &[u8], pw: &[u8], me: &[u8; 6], other: &[u8; 6]| {
-        if h2e { sae::pwe_from_pt(&sae::pt_h2e(ss, pw, None), me, other) } else { sae::pwe_hunt_and_peck(pw, me, other, None) }
+        let mut r = |b: &mut [u8]| sched::random::fill(b);
+        if h2e { sae::pt_h2e(ss, pw, None).and_then(|pt| sae::pwe_from_pt(&pt, me, other)) } else { sae::pwe_hunt_and_peck(pw, me, other, None, &mut r) }
+            .map_err(|_| rej(String::from("SAE: no password element")))
     };
-    let sta_pwe = mk(ssid, secret, &sta, &ap_mac);
+    let sta_pwe = mk(ssid, secret, &sta, &ap_mac)?;
     if cx.aborted() { return Err(Fail::superseded()); }
-    let ap_pwe = mk(&a.ssid, &a.secret, &ap_mac, &sta);
+    let ap_pwe = mk(&a.ssid, &a.secret, &ap_mac, &sta)?;
     (if h2e { &ST_H2E } else { &ST_HNP }).fetch_add(1, Ordering::Relaxed);
     let mut rng = |b: &mut [u8]| sched::random::fill(b);
-    let mut s = sae::Sae::new(sta_pwe, &mut rng);
-    let mut p = sae::Sae::new(ap_pwe, &mut rng);
+    let mut s = sae::Sae::new(sta_pwe, &mut rng).map_err(|_| rej(String::from("SAE: commit")))?;
+    let mut p = sae::Sae::new(ap_pwe, &mut rng).map_err(|_| rej(String::from("SAE: commit")))?;
     let status = if h2e { sae::STATUS_H2E } else { sae::STATUS_SUCCESS };
     let mut frame = sae::commit_frame(status, &[], &s.commit_body());
-    let mut token_len = 0usize;
     if a.clog {
         // The AP is under load: it answers the commit with a token request.
         let mut secret_t = [0u8; 32];
         sched::random::fill(&mut secret_t);
         step!();
-        let req = sae::anti_clogging_frame(&sae::make_token(&secret_t, &sta));
+        let want = sae::make_token(&secret_t, &sta);
+        let req = sae::anti_clogging_frame_for(h2e, &want);
         let ab = sae::parse_auth(&req).ok_or_else(|| rej(String::from("malformed token request")))?;
-        if ab.status != sae::STATUS_ANTI_CLOGGING || ab.rest.len() < 2 { return Err(rej(String::from("malformed token request"))); }
-        let token = ab.rest[2..].to_vec();
+        if ab.status != sae::STATUS_ANTI_CLOGGING { return Err(rej(String::from("malformed token request"))); }
+        let token = sae::clog_request_token(h2e, ab.rest).ok_or_else(|| rej(String::from("malformed token request")))?.to_vec();
         ST_CLOG.fetch_add(1, Ordering::Relaxed);
-        token_len = token.len();
         frame = sae::commit_frame(status, &token, &s.commit_body());
         step!();
         let ab = sae::parse_auth(&frame).ok_or_else(|| rej(String::from("malformed commit")))?;
-        if ab.rest.len() < 2 + token_len || ab.rest[2..2 + token_len] != sae::make_token(&secret_t, &sta)[..] {
-            return Err(rej(String::from("the AP rejected the anti-clogging token")));
-        }
+        let (tok, _) = sae::split_commit(h2e, ab.rest).ok_or_else(|| rej(String::from("malformed commit")))?;
+        if tok != &want[..] { return Err(rej(String::from("the AP rejected the anti-clogging token"))); }
     }
     step!();
     let ab = sae::parse_auth(&frame).ok_or_else(|| rej(String::from("malformed commit")))?;
-    if ab.rest.len() < 2 + token_len { return Err(rej(String::from("malformed commit"))); }
-    p.process_commit(&ab.rest[2 + token_len..]).map_err(|e| rej(alloc::format!("the AP rejected the SAE commit: {:?}", e)))?;
+    let (_, commit) = sae::split_commit(h2e, ab.rest).ok_or_else(|| rej(String::from("malformed commit")))?;
+    p.process_commit(commit).map_err(|e| rej(alloc::format!("the AP rejected the SAE commit: {:?}", e)))?;
     step!();
     let f2 = sae::commit_frame(status, &[], &p.commit_body());
     let ab = sae::parse_auth(&f2).ok_or_else(|| rej(String::from("malformed commit")))?;
@@ -933,7 +946,8 @@ impl Radio for SimRadio {
                 (ap_pmk, sta_pmk, None)
             };
             if cx.aborted() { return Err(Fail::superseded()); }
-            let cfg = HsCfg { tkip: a.rsn_var == RsnVar::TkipGroup, akm: if akm_ == akm::SAE { 8 } else { 2 }, caps, pmkid };
+            SIM_TD.store(0, Ordering::Relaxed);
+            let cfg = HsCfg { tkip: a.rsn_var == RsnVar::TkipGroup, akm: if akm_ == akm::SAE { 8 } else { 2 }, caps, pmkid, td: a.td };
             four_way(&ap_pmk, &sta_pmk, bssid, *MAC.lock(), &cfg, cx)?;
             slog!("4-way handshake complete with {} (pairwise key agreed by both sides)", wm::fmt_mac(&bssid));
         }
@@ -996,6 +1010,7 @@ impl Radio for SimRadio {
     fn signal(&mut self) -> Option<i8> { with_sim(|s| s.assoc.map(|i| s.aps[i].dbm)).flatten() }
 
     fn tx_rate_kbps(&mut self) -> u32 { 54_000 }
+    fn transition_disable(&mut self) -> u8 { SIM_TD.load(Ordering::Relaxed) }
 }
 
 // ── HT access point emulation ───────────────────────────────────────────────
@@ -1782,7 +1797,9 @@ fn wpa3_selftest(t: &mut T) {
     t.check("sae-known-answers", kat.is_ok(), alloc::format!("{:?}", kat));
     add_aps(&[(20, "SimHnP", Sec::Sae, "hnp-pass-12", -52, 6, "p"), (21, "SimClog", Sec::Sae, "clog-pass-12", -53, 6, "c"),
               (22, "SimQ", Sec::PskSae, "q-pass-1234", -54, 6, "q"), (23, "SimMfp", Sec::Psk, "mfp-pass-123", -55, 6, "m"),
-              (24, "SimRoam", Sec::Sae, "roam-pass-12", -50, 1, ""), (25, "SimRoam", Sec::Sae, "roam-pass-12", -85, 11, "")]);
+              (24, "SimRoam", Sec::Sae, "roam-pass-12", -50, 1, ""), (25, "SimRoam", Sec::Sae, "roam-pass-12", -85, 11, ""),
+              (26, "SimQF", Sec::PskSae, "qf-pass-1234", -54, 6, "f"), (27, "SimTr", Sec::PskSae, "tr-pass-1234", -54, 6, ""),
+              (28, "SimTd", Sec::PskSae, "td-pass-1234", -54, 6, "T")]);
     msleep(2_100);
     let _ = scan(true, &[]);
     let _ = disconnect(true);
@@ -1822,6 +1839,21 @@ fn wpa3_selftest(t: &mut T) {
     // Transition AP whose SAE is broken: joined as PSK.
     let r = do_connect(connect_params(35, "SimQ", akm::AUTO, "q-pass-1234", 5));
     t.check("transition-psk-fallback", r.is_ok() && mgr().state().akm == akm::PSK, alloc::format!("{:?} akm {}", r, mgr().state().akm));
+    // A transition AP that REFUSES SAE (status 1, an unauthenticated frame): no downgrade.
+    let r = do_connect(connect_params(41, "SimQF", akm::AUTO, "qf-pass-1234", 11));
+    t.check("sae-refusal-does-not-downgrade", r.is_err() && mgr().state().akm != akm::PSK, alloc::format!("{:?}", r));
+    // SAE worked once on this profile + BSS: when the AP then stops answering SAE there is no PSK fallback.
+    let r = do_connect(connect_params(42, "SimTr", akm::AUTO, "tr-pass-1234", 12));
+    let first_sae = r.is_ok() && mgr().state().akm == akm::SAE;
+    let _ = disconnect(true);
+    PMKSA.lock().clear(); // a cached PMK would skip the exchange altogether
+    with_sim(|s| for a in s.aps.iter_mut() { if a.ssid == b"SimTr" { a.sae_broken = true; } });
+    let r = do_connect(connect_params(43, "SimTr", akm::AUTO, "tr-pass-1234", 12));
+    t.check("sae-sticky-no-fallback", first_sae && r.is_err() && mgr().state().akm != akm::PSK, alloc::format!("first {} then {:?}", first_sae, r));
+    // Transition Disable KDE: the profile becomes SAE-only.
+    let r = do_connect(connect_params(44, "SimTd", akm::AUTO, "td-pass-1234", 13));
+    t.check("transition-disable-kde", r.is_ok() && mgr().sae_only(&connect_params(0, "SimTd", akm::AUTO, "x", 13).profile_uuid), alloc::format!("{:?}", r));
+    let _ = disconnect(true);
     // PSK network requiring management frame protection.
     let r = do_connect(connect_params(36, "SimMfp", akm::AUTO, "mfp-pass-123", 6));
     t.check("mfp-required-connect", r.is_ok() && mgr().state().akm == akm::PSK && pmf_active(), alloc::format!("{:?} pmf {}", r, pmf_active()));

@@ -528,3 +528,107 @@ fn ccmp_group_refuses_tkip_gtk() {
     let ev = sup.on_eapol(&auth.msg3(2, &[0x77u8; 32], [0; 8]));
     assert!(matches!(ev[..], [HsEvent::Error("unsupported GTK length")]));
 }
+
+/// Message 3 with an explicit key data prefix (RSNE [RSNXE]) and trailing KDEs.
+fn msg3_with(auth: &Authenticator, counter: u64, head: &[u8], tail: &[u8]) -> Vec<u8> {
+    let ptk = auth.ptk.as_ref().unwrap();
+    let mut kd = head.to_vec();
+    kd.extend_from_slice(&gtk_kde(1, &[0x77; 16]));
+    kd.extend_from_slice(tail);
+    let wrapped = aes_key_wrap(&ptk.kek, &pad_key_data(kd));
+    let mut m = build_eapol_key(
+        2,
+        2 | key_info::TYPE_PAIRWISE | key_info::INSTALL | key_info::ACK | key_info::MIC | key_info::SECURE | key_info::ENCRYPTED_KEY_DATA,
+        16, &rc(counter), &auth.anonce, &wrapped,
+    );
+    eapol_set_mic(&ptk.kck, &mut m);
+    m
+}
+
+fn handshake_to_msg3(sup: &mut Supplicant, auth: &mut Authenticator) {
+    let mut ev = sup.on_eapol(&auth.msg1(1));
+    let msg2 = expect_send(&mut ev);
+    let k = parse_eapol_key(&msg2).unwrap();
+    let ptk = derive_ptk(&auth.pmk, &AP, &STA, &auth.anonce, &k.nonce);
+    auth.ptk = Some(ptk);
+}
+
+#[test]
+fn msg3_rsne_must_match_the_beacon() {
+    let beacon_rsne = rsn_ie_psk_ccmp().to_vec();
+    // Matching RSNE (and no RSNXE on either side): completes.
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon_rsne.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    let ev = sup.on_eapol(&msg3_with(&auth, 2, &beacon_rsne, &[]));
+    assert!(matches!(ev.last(), Some(HsEvent::Complete)), "{:?}", ev.len());
+    // A different RSNE in message 3 (a downgrade the beacon did not show): refused.
+    let (mut sup, mut auth) = setup();
+    let mut other = beacon_rsne.clone();
+    other[8] ^= 1;
+    sup.set_ap_ies(other, None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    let ev = sup.on_eapol(&auth.msg3(2, &[0x77; 16], [0; 8]));
+    assert!(matches!(ev.as_slice(), [HsEvent::Downgrade(_)]));
+    assert!(!sup.is_complete());
+    // The beacon had an RSNXE, message 3 has none: refused; with it: fine.
+    let rsnxe = vec![244u8, 1, 0x20];
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon_rsne.clone(), Some(rsnxe.clone()), None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &beacon_rsne, &[])).as_slice(), [HsEvent::Downgrade(_)]));
+    let mut head = beacon_rsne.clone();
+    head.extend_from_slice(&rsnxe);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 3, &head, &[])).last(), Some(HsEvent::Complete)));
+    // An RSNXE appearing in message 3 that the beacon did not have: refused.
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon_rsne.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &head, &[])).as_slice(), [HsEvent::Downgrade(_)]));
+}
+
+#[test]
+fn msg2_repeats_our_rsnxe_and_msg3_carries_transition_disable() {
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(rsn_ie_psk_ccmp().to_vec(), None, Some(vec![244, 1, 0x20]));
+    let mut ev = sup.on_eapol(&auth.msg1(1));
+    let msg2 = expect_send(&mut ev);
+    let k = parse_eapol_key(&msg2).unwrap();
+    let mut want = rsn_ie_psk_ccmp().to_vec();
+    want.extend_from_slice(&[244, 1, 0x20]);
+    assert_eq!(k.key_data, &want[..]);
+    auth.ptk = Some(derive_ptk(&auth.pmk, &AP, &STA, &auth.anonce, &k.nonce));
+    let td = [0xddu8, 5, 0x00, 0x0f, 0xac, 0x20, 0x01];
+    let ev = sup.on_eapol(&msg3_with(&auth, 2, &rsn_ie_psk_ccmp(), &td));
+    assert!(ev.iter().any(|e| matches!(e, HsEvent::TransitionDisable(1))));
+    assert_eq!(find_td_kde(&td), Some(1));
+    assert_eq!(find_td_kde(&[0xdd, 5, 0, 0x0f, 0xac, 0x09, 1]), None);
+    for n in 0..td.len() { let _ = find_td_kde(&td[..n]); let _ = find_element(&td[..n], 48); }
+}
+
+#[test]
+fn msg3_rsne_compare_is_parsed_not_bytewise() {
+    // Beacon: SAE (AKM 8), MFPC+MFPR, replay-counter bits 0x0c, a PMKID list is absent.
+    let beacon = rsn_ie_build(0x000f_ac04, 8, 0xc0 | 0x0c, None);
+    // Message 3: same security parameters, other (non-MFP) capability bits: accepted.
+    let m3 = rsn_ie_build(0x000f_ac04, 8, 0xc0, None);
+    assert_ne!(beacon, m3);
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &m3, &[])).last(), Some(HsEvent::Complete)));
+    // AKM 8 stripped (a PSK-only RSNE): refused.
+    let psk = rsn_ie_build(0x000f_ac04, 2, 0xc0 | 0x0c, None);
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &psk, &[])).as_slice(), [HsEvent::Downgrade(_)]));
+    // MFPR/MFPC cleared: refused.
+    let nomfp = rsn_ie_build(0x000f_ac04, 8, 0x0c, None);
+    assert!(!rsne_equivalent(&beacon, &nomfp));
+    // Two RSNEs in the beacon: message 3 may match either.
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies_multi(vec![psk.clone(), beacon.clone()], None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &m3, &[])).last(), Some(HsEvent::Complete)));
+}

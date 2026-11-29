@@ -58,9 +58,16 @@ mod tkip_tests;
 pub mod wifi_sae;
 #[cfg(test)]
 mod sae_tests;
+#[cfg(test)]
+mod wpa3_tests;
 
 #[path = "../../src/wifi_frame.rs"]
 pub mod wifi_frame;
+
+#[path = "../../src/iwl_sae.rs"]
+pub mod iwl_sae;
+#[cfg(test)]
+mod saeauth_tests;
 #[cfg(test)]
 mod frame_tests;
 
@@ -70,3 +77,5 @@ pub mod wifi_ht;
 mod ht_tests;
 #[cfg(test)]
 mod vhtrs_tests;
+#[cfg(test)]
+mod pmf_tests;

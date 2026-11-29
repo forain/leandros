@@ -34,17 +34,21 @@ pub struct Fail {
     pub ieee_reason: u16,
     /// The firmware asserted (the radio must be restarted).
     pub fw_assert: bool,
+    /// SAE ended with no valid response from the AP through all retries
+    /// (the only SAE failure that may fall back to WPA2-PSK in transition mode).
+    pub sae_silent: bool,
     pub msg: String,
 }
 
 impl Fail {
     pub fn new(reason: u8, msg: impl Into<String>) -> Fail {
-        Fail { reason, ieee_status: 0, ieee_reason: 0, fw_assert: false, msg: msg.into() }
+        Fail { reason, ieee_status: 0, ieee_reason: 0, fw_assert: false, sae_silent: false, msg: msg.into() }
     }
     pub fn status(mut self, s: u16) -> Fail { self.ieee_status = s; self }
     pub fn ieee_reason(mut self, r: u16) -> Fail { self.ieee_reason = r; self }
+    pub fn sae_silent(mut self) -> Fail { self.sae_silent = true; self }
     pub fn fw_assert(msg: impl Into<String>) -> Fail {
-        Fail { reason: reason::FW_ERROR, ieee_status: 0, ieee_reason: 0, fw_assert: true, msg: msg.into() }
+        Fail { reason: reason::FW_ERROR, ieee_status: 0, ieee_reason: 0, fw_assert: true, sae_silent: false, msg: msg.into() }
     }
     pub fn superseded() -> Fail { Fail::new(reason::SUPERSEDED, "preempted by a newer command") }
 }
@@ -111,6 +115,9 @@ pub trait Radio {
     fn signal(&mut self) -> Option<i8> { None }
     /// TX rate in kbit/s, 0 = unknown.
     fn tx_rate_kbps(&mut self) -> u32 { 0 }
+    /// The Transition Disable bitmap the AP sent in the handshake of the last
+    /// connect (`wifi_crypto::TD_WPA3_PERSONAL` = bit 0); 0 = none / unknown.
+    fn transition_disable(&mut self) -> u8 { 0 }
 }
 
 // ── the repr(C) table ───────────────────────────────────────────────────────
@@ -173,7 +180,8 @@ impl KWifiFail {
 pub fn fail_to_k(f: &Fail) -> KWifiFail {
     let mut k = KWifiFail::zero();
     k.reason = f.reason;
-    k.fw_assert = f.fw_assert as u8;
+    // Bit 0: firmware assert; bit 1: SAE got no valid answer (see `Fail::sae_silent`).
+    k.fw_assert = f.fw_assert as u8 | (f.sae_silent as u8) << 1;
     k.ieee_status = f.ieee_status;
     k.ieee_reason = f.ieee_reason;
     let mut n = f.msg.len().min(KFAIL_MSG);
@@ -186,7 +194,7 @@ pub fn fail_to_k(f: &Fail) -> KWifiFail {
 pub fn fail_from_k(k: &KWifiFail) -> Fail {
     let n = (k.msg_len as usize).min(KFAIL_MSG);
     Fail {
-        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert != 0,
+        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert & 1 != 0, sae_silent: k.fw_assert & 2 != 0,
         msg: String::from_utf8_lossy(&k.msg[..n]).into_owned(),
     }
 }
@@ -240,7 +248,8 @@ pub fn hit_from_k(k: &KScanHit) -> Option<ScanHit> {
 
 pub type ScanSink = extern "C" fn(usize, *const KScanHit);
 
-/// The radio table. `size` lets the kernel accept older/newer tables. `fail` out-parameters are
+/// The radio table. `size` is the module's `size_of` this struct; the kernel refuses a table
+/// shorter than its own (older) and ignores the tail of a longer (newer) one. `fail` out-parameters are
 /// filled when the call returns non-zero (scan/connect: failed; poll_connected: link gone).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -266,6 +275,8 @@ pub struct KWifiRadioOps {
     pub kick: extern "C" fn(usize),
     /// The manager loop ended (the kernel thread is done with the table).
     pub stopped: extern "C" fn(usize),
+    /// The Transition Disable bitmap of the last connect (0 = none).
+    pub transition_disable: extern "C" fn(usize) -> u8,
 }
 
 /// Legacy network (wifi.conf / wifi.ssid=) as the autoconnect profile until netctl publishes the
@@ -318,6 +329,7 @@ extern "C" fn t_signal(c: usize, out: *mut i8) -> bool {
     match h(c).r.signal() { Some(s) => { unsafe { *out = s; } true } None => false }
 }
 extern "C" fn t_rate(c: usize) -> u32 { h(c).r.tx_rate_kbps() }
+extern "C" fn t_td(c: usize) -> u8 { h(c).r.transition_disable() }
 extern "C" fn t_kick(c: usize) { (h(c).kick)() }
 extern "C" fn t_stopped(c: usize) { h(c).done.store(true, Ordering::Release); }
 
@@ -340,7 +352,7 @@ pub fn register(r: Box<dyn Radio>, name: &str, prefix: &str, mac: [u8; 6], kick:
         size: core::mem::size_of::<KWifiRadioOps>(), caps, mac, name: fixed(name), prefix: fixed(prefix),
         scan: t_scan, connect: t_connect, poll_connected: t_poll, leave: t_leave, settle: t_settle, idle: t_idle,
         set_radio: t_set_radio, hw_rfkill: t_rfkill, rfkill_released: t_rfkill_rel, signal: t_signal,
-        tx_rate_kbps: t_rate, kick: t_kick, stopped: t_stopped,
+        tx_rate_kbps: t_rate, kick: t_kick, stopped: t_stopped, transition_disable: t_td,
     };
     let lg = legacy.map(|(s, p)| KLegacy { ssid: s.as_ptr(), ssid_len: s.len(), psk: p.as_ptr(), psk_len: p.len() });
     let rc = crate::kenv::wifi_register(&ops, holder as usize, lg.as_ref().map_or(core::ptr::null(), |l| l as *const KLegacy));

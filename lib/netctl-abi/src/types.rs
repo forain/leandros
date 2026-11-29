@@ -193,6 +193,10 @@ pub mod wifi_flags {
     pub const AUTO: u32 = 1 << 2;
     /// PMF is in use on the current association.
     pub const PMF_ACTIVE: u32 = 1 << 3;
+    /// The current association authenticated with SAE (`bssid` is then a BSS where SAE works).
+    pub const SAE_USED: u32 = 1 << 4;
+    /// The AP sent the Transition Disable KDE for WPA3-Personal on this association.
+    pub const TD_WPA3: u32 = 1 << 5;
 }
 
 /// IPv4 configuration state (`NcIpv4.state`).
@@ -331,8 +335,11 @@ pub mod profile_flags {
     /// (meta only) Autoconnect skips it after a WRONG_KEY failure until the
     /// next RELOAD_PROFILES or an explicit CONNECT.
     pub const BLOCKED_WRONG_KEY: u8 = 1 << 3;
+    /// Stored: an AP sent the Transition Disable KDE for WPA3-Personal; the profile never
+    /// falls back to WPA2-PSK (cleared by `netctl forget-sae`).
+    pub const SAE_ONLY: u8 = 1 << 4;
     /// Bits a slot file may set (the rest are kernel-reported only).
-    pub const STORED_MASK: u8 = HIDDEN;
+    pub const STORED_MASK: u8 = HIDDEN | SAE_ONLY;
 }
 
 /// Snapshot reason (`NcSnapshotInfo.reason`).

@@ -161,6 +161,7 @@ pub mod cmdline_secrets;
 #[cfg(feature = "iwlwifi")] pub mod iwl_assoc;
 #[cfg(feature = "iwlwifi")] pub mod iwl_rs;
 #[cfg(feature = "wifi-stack")] pub mod iwl_agg;
+#[cfg(feature = "wifi-stack")] pub mod iwl_sae;
 #[cfg(feature = "wifi-stack")] pub mod wifi_frame;
 /// WMM, HT and Block Ack (incl. the RX reorder buffer), shared by iwlwifi
 /// and wifi_sim (host-tested in drivers/iwlwifi-tests).

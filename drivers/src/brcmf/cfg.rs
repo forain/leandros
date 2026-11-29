@@ -1253,10 +1253,11 @@ impl<F: Fwil> Brcmf<F> {
                         if !self.rx.sup_done { self.log("host supplicant: 4-way handshake complete"); }
                         self.rx.sup_done = true;
                     }
-                    HsEvent::Error(m) => {
+                    HsEvent::Error(m) | HsEvent::Downgrade(m) => {
                         self.rsn.last = alloc::format!("{} -> {}", self.rsn.last, m);
                         self.log(&alloc::format!("host supplicant: {}", m))
                     }
+                    HsEvent::TransitionDisable(_) => {}
                 }
             }
         }

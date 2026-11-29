@@ -164,3 +164,20 @@ fn akm_decides_kdf_and_v1_refused() {
     let ptk = derive_ptk_sha256(&pmk, &AP, &STA, &an, &sn);
     assert!(eapol_mic_ok(&ptk.kck, &m2));
 }
+
+/// SAE (AKM 8): the AP uses key descriptor version 0 (AKM-defined crypto):
+/// KDF-SHA256 PTK, AES-CMAC MIC. Version 0 is refused for other AKMs.
+#[test]
+fn akm8_descriptor_version_zero() {
+    let pmk = [9u8; 32];
+    let (an, sn) = nonces();
+    let m1 = build_eapol_key(2, key_info::TYPE_PAIRWISE | key_info::ACK, 16, &1u64.to_be_bytes(), &an, &[]);
+    let mut sup = Supplicant::new(pmk, STA, AP, rsn_ie_psk_ccmp().to_vec(), sn);
+    assert!(matches!(sup.on_eapol(&m1).remove(0), HsEvent::Error(_)));
+    let mut sup = Supplicant::new(pmk, STA, AP, rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, Some(&[1; 16])), sn);
+    sup.set_akm(8);
+    let HsEvent::Send(m2) = sup.on_eapol(&m1).remove(0) else { panic!("msg2") };
+    assert_eq!(parse_eapol_key(&m2).unwrap().key_info & key_info::VERSION_MASK, 0);
+    let ptk = derive_ptk_sha256(&pmk, &AP, &STA, &an, &sn);
+    assert!(eapol_mic_ok(&ptk.kck, &m2));
+}

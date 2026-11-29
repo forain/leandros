@@ -386,6 +386,25 @@ pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
     }
 }
 
+/// HKDF-Extract (RFC 5869) with HMAC-SHA256; `ikm` is the concatenation of the parts.
+pub fn hkdf_extract_sha256(salt: &[u8], ikm: &[&[u8]]) -> [u8; 32] { hmac_sha256(salt, ikm) }
+
+/// HKDF-Expand (RFC 5869) with HMAC-SHA256; `out.len()` must be <= 255 * 32.
+pub fn hkdf_expand_sha256(prk: &[u8], info: &[u8], out: &mut [u8]) {
+    let mut t = [0u8; 32];
+    let mut tlen = 0usize;
+    let mut pos = 0usize;
+    let mut ctr = 1u8;
+    while pos < out.len() {
+        t = hmac_sha256(prk, &[&t[..tlen], info, &[ctr]]);
+        tlen = 32;
+        let n = core::cmp::min(32, out.len() - pos);
+        out[pos..pos + n].copy_from_slice(&t[..n]);
+        pos += n;
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
 /// PTK for AKM 6 (PSK-SHA256) with CCMP = KDF-SHA256-384(PMK, "Pairwise key
 /// expansion", min(AA,SPA) || max(AA,SPA) || min(ANonce,SNonce) || max(ANonce,SNonce)).
 pub fn derive_ptk_sha256(
@@ -418,6 +437,22 @@ fn split_ptk(out: &[u8; 48]) -> Ptk {
     ptk.kek.copy_from_slice(&out[16..32]);
     ptk.tk.copy_from_slice(&out[32..48]);
     ptk
+}
+
+/// The two AES-CMAC subkeys (K1, K2) of `key` (RFC 4493 section 2.3); the
+/// iwlwifi firmware's IGTK command wants them next to the key.
+pub fn cmac_subkeys(key: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
+    let aes = Aes128::new(key);
+    let dbl = |b: [u8; 16]| -> [u8; 16] {
+        let mut o = [0u8; 16];
+        for i in 0..16 { o[i] = (b[i] << 1) | if i < 15 { b[i + 1] >> 7 } else { 0 }; }
+        if b[0] & 0x80 != 0 { o[15] ^= 0x87; }
+        o
+    };
+    let mut l = [0u8; 16];
+    aes.encrypt_block(&mut l);
+    let k1 = dbl(l);
+    (k1, dbl(k1))
 }
 
 /// AES-128-CMAC (RFC 4493 / NIST SP 800-38B) over the concatenation of `parts`.
@@ -804,7 +839,8 @@ fn compute_mic(kck: &[u8; 16], pdu: &[u8]) -> Option<[u8; 16]> {
     let mut mic = [0u8; 16];
     match ver {
         2 => mic.copy_from_slice(&hmac_sha1(kck, &parts)[..16]),
-        3 => mic = aes_cmac(kck, &parts),
+        // 0 = AKM-defined (SAE, AKM 8): AES-128-CMAC like version 3.
+        0 | 3 => mic = aes_cmac(kck, &parts),
         _ => return None,
     }
     Some(mic)
@@ -925,6 +961,91 @@ pub fn find_igtk_kde(key_data: &[u8]) -> Option<Igtk> {
     None
 }
 
+/// The security-relevant content of an RSNE (whole element): version, group cipher, pairwise
+/// ciphers and AKM suites as sorted sets, and the MFP capability bits (MFPR 0x40, MFPC 0x80).
+/// Other capability bits, PMKID lists and the order of the suite lists do not count (as
+/// wpa_supplicant's `wpa_compare_rsn_ie`). `None` when the element is malformed.
+fn rsne_security(e: &[u8]) -> Option<(u16, u32, Vec<u32>, Vec<u32>, u16)> {
+    if e.len() < 2 || e[0] != 48 || e[1] as usize != e.len() - 2 { return None; }
+    let d = &e[2..];
+    let rd16 = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let rd32 = |o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let ver = rd16(0)?;
+    let mut o = 2;
+    let (mut group, mut pw, mut akm, mut caps) = (0x000f_ac04u32, vec![0x000f_ac04u32], vec![0x000f_ac01u32], 0u16);
+    if o < d.len() {
+        group = rd32(o)?; o += 4;
+        if o < d.len() {
+            let n = rd16(o)? as usize; o += 2;
+            pw = Vec::new();
+            for _ in 0..n { pw.push(rd32(o)?); o += 4; }
+            if o < d.len() {
+                let n = rd16(o)? as usize; o += 2;
+                akm = Vec::new();
+                for _ in 0..n { akm.push(rd32(o)?); o += 4; }
+                if o < d.len() { caps = rd16(o)?; }
+            }
+        }
+    }
+    pw.sort_unstable(); pw.dedup();
+    akm.sort_unstable(); akm.dedup();
+    Some((ver, group, pw, akm, caps & 0x00c0))
+}
+
+/// Message 3's RSNE against the beacon's: the same security parameters (see `rsne_security`).
+pub fn rsne_equivalent(beacon: &[u8], msg3: &[u8]) -> bool {
+    if beacon == msg3 { return true; }
+    match (rsne_security(beacon), rsne_security(msg3)) { (Some(a), Some(b)) => a == b, _ => false }
+}
+
+/// RSNXE comparison: whole elements, trailing zero octets of the capability field ignored.
+fn rsnxe_equal(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+    let trim = |e: &[u8]| { let mut n = e.len(); while n > 3 && e[n - 1] == 0 { n -= 1; } e[..n].to_vec() };
+    match (a, b) { (None, None) => true, (Some(x), Some(y)) => x == y || trim(x) == trim(y), _ => false }
+}
+
+/// The first element with `id` in the element list at the front of key data
+/// (whole element: id, length, data); KDEs (0xdd) are hopped over, the scan
+/// ends at a truncated element.
+pub fn find_element(key_data: &[u8], id: u8) -> Option<&[u8]> {
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let t = key_data[p];
+        let end = p + 2 + key_data[p + 1] as usize;
+        if end > key_data.len() { return None; }
+        if t == id { return Some(&key_data[p..end]); }
+        p = end;
+    }
+    None
+}
+
+/// Every element with `id` (whole elements) in the element list.
+pub fn find_all_elements(key_data: &[u8], id: u8) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let end = p + 2 + key_data[p + 1] as usize;
+        if end > key_data.len() { break; }
+        if key_data[p] == id { v.push(key_data[p..end].to_vec()); }
+        p = end;
+    }
+    v
+}
+
+/// The Transition Disable KDE (`dd len 00-0f-ac 20 bitmap`): the bitmap.
+pub fn find_td_kde(key_data: &[u8]) -> Option<u8> {
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let len = key_data[p + 1] as usize;
+        if len == 0 && key_data[p] == 0xdd { return None; }
+        let end = p + 2 + len;
+        let body = key_data.get(p + 2..end)?;
+        if key_data[p] == 0xdd && body.len() >= 5 && body[..4] == [0x00, 0x0f, 0xac, 0x20] { return Some(body[4]); }
+        p = end;
+    }
+    None
+}
+
 /// A group temporal key from a GTK KDE.
 pub struct Gtk {
     pub key_id: u8,
@@ -989,6 +1110,13 @@ pub enum HsEvent {
     },
     /// The 4-way handshake completed (port authorized).
     Complete,
+    /// The AP's Transition Disable KDE (message 3): bitmap of the security
+    /// modes whose weaker transition fallbacks must be turned off
+    /// (`TD_WPA3_PERSONAL` = bit 0).
+    TransitionDisable(u8),
+    /// Message 3's RSNE / RSNXE differs from the AP's beacon or probe
+    /// response: a downgrade attempt (12.7.6.4); the association must end.
+    Downgrade(&'static str),
     /// A protocol error the caller should log.
     Error(&'static str),
 }
@@ -1011,7 +1139,15 @@ pub struct Supplicant {
     akm: u8,
     /// Key descriptor version in use (from message 1): 2 or 3.
     ver: u16,
+    /// The AP's RSNE / RSNXE elements (id, length and data) from its beacon
+    /// or probe response, compared with message 3's; `None` = no check.
+    ap_ies: Option<(Vec<Vec<u8>>, Option<Vec<u8>>)>,
+    /// Our RSNXE, as sent in the association request (repeated in message 2).
+    own_rsnxe: Option<Vec<u8>>,
 }
+
+/// Transition Disable KDE bit: WPA3-Personal (disable WPA2-PSK transition).
+pub const TD_WPA3_PERSONAL: u8 = 1;
 
 const GTK_LEN: usize = 16;
 
@@ -1038,7 +1174,23 @@ impl Supplicant {
             gtk_len: GTK_LEN,
             akm: 0,
             ver: 0,
+            ap_ies: None,
+            own_rsnxe: None,
         }
+    }
+
+    /// Check message 3 against the AP's beacon / probe response elements
+    /// (`rsne`, `rsnxe`: whole elements); and repeat `own_rsnxe` in message 2.
+    pub fn set_ap_ies(&mut self, rsne: Vec<u8>, rsnxe: Option<Vec<u8>>, own_rsnxe: Option<Vec<u8>>) {
+        self.ap_ies = Some((vec![rsne], rsnxe));
+        self.own_rsnxe = own_rsnxe;
+    }
+
+    /// As `set_ap_ies` for a beacon / probe response that carries several RSNEs: message 3 may
+    /// match any of them.
+    pub fn set_ap_ies_multi(&mut self, rsnes: Vec<Vec<u8>>, rsnxe: Option<Vec<u8>>, own_rsnxe: Option<Vec<u8>>) {
+        self.ap_ies = Some((rsnes, rsnxe));
+        self.own_rsnxe = own_rsnxe;
     }
 
     /// The network's group cipher is TKIP (WPA/WPA2 mixed mode): expect a
@@ -1084,7 +1236,7 @@ impl Supplicant {
             return Self::err("unsupported key descriptor (WPA1)");
         }
         let ver = k.key_info & key_info::VERSION_MASK;
-        if ver != 2 && ver != 3 {
+        if ver != 2 && ver != 3 && !(ver == 0 && self.akm == 8) {
             return Self::err("unsupported key descriptor version");
         }
         if self.ver != 0 && ver != self.ver {
@@ -1112,7 +1264,7 @@ impl Supplicant {
             return Self::err("pairwise rekey not supported");
         }
         let ver = k.key_info & key_info::VERSION_MASK;
-        let ptk = if self.akm == 6 || ver == 3 {
+        let ptk = if self.akm == 6 || self.akm == 8 || ver == 3 {
             derive_ptk_sha256(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
         } else {
             derive_ptk(&self.pmk, &self.ap_addr, &self.own_addr, &k.nonce, &self.snonce)
@@ -1126,7 +1278,7 @@ impl Supplicant {
             0,
             &k.replay_counter,
             &self.snonce,
-            &self.own_rsn_ie,
+            &{ let mut kd = self.own_rsn_ie.clone(); if let Some(x) = self.own_rsnxe.as_ref() { kd.extend_from_slice(x); } kd },
         );
         eapol_set_mic(&ptk.kck, &mut msg2);
         self.ptk = Some(ptk);
@@ -1154,6 +1306,15 @@ impl Supplicant {
         } else {
             k.key_data.to_vec()
         };
+        if let Some((rsne, rsnxe)) = self.ap_ies.as_ref() {
+            let m3 = find_element(&data, 48);
+            if !m3.map_or(false, |m| rsne.iter().any(|r| rsne_equivalent(r, m))) {
+                return vec![HsEvent::Downgrade("message 3 RSNE differs from the AP's beacon")];
+            }
+            if !rsnxe_equal(find_element(&data, 244), rsnxe.as_deref()) {
+                return vec![HsEvent::Downgrade("message 3 RSNXE differs from the AP's beacon")];
+            }
+        }
         let Some(gtk) = find_gtk_kde(&data) else {
             return Self::err("message 3 has no GTK");
         };
@@ -1183,6 +1344,7 @@ impl Supplicant {
             if let Some(ig) = find_igtk_kde(&data) {
                 ev.push(HsEvent::InstallIgtk { key_id: ig.key_id, key: ig.key, ipn: ig.ipn });
             }
+            if let Some(td) = find_td_kde(&data) { ev.push(HsEvent::TransitionDisable(td)); }
             ev.push(HsEvent::Complete);
         }
         ev
@@ -1589,4 +1751,157 @@ pub fn sa_query_frame(response: bool, transaction: u16) -> [u8; 4] {
 /// The response a station sends to an SA Query request body, if it is one.
 pub fn sa_query_response(req: &[u8]) -> Option<[u8; 4]> {
     if req.len() >= 4 && req[0] == 8 && req[1] == 0 { Some([8, 1, req[2], req[3]]) } else { None }
+}
+
+// ── 802.11w receive-side policy ─────────────────────────────────────────────
+
+/// Bit the driver sets in a received management frame's status word (the
+/// word in front of the frame in the driver's notification queue) once the
+/// frame was CCMP-decrypted by the firmware (MIC ok), its PN was fresh and its
+/// CCMP header and MIC were stripped. The firmware's own bit 31 is cleared first.
+pub const RX_MGMT_VERIFIED: u32 = 1 << 31;
+
+/// Robust management action categories (802.11-2020 Table 9-51, "Robust" = Yes; TDLS (12) is not, 126 is Vendor-specific Protected).
+pub fn robust_action_category(c: u8) -> bool {
+    matches!(c, 0 | 1 | 2 | 3 | 5 | 6 | 8 | 9 | 10 | 13 | 14 | 18 | 19 | 126)
+}
+
+/// What to do with a received management frame while PMF is on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MgmtVerdict {
+    /// Not subject to PMF filtering: deliver unchanged.
+    Pass,
+    /// A unicast robust frame the firmware decrypted (MIC ok) with a fresh PN:
+    /// the frame with its CCMP header and MIC removed and the Protected bit cleared.
+    Protected(Vec<u8>),
+    /// An unprotected unicast deauthentication / disassociation: not to be
+    /// believed, but a reason for an SA Query.
+    Unprotected,
+    Drop,
+}
+
+/// Judge a received management frame (`frame` = MAC header + body, no FCS).
+/// `ccm_ok`: the firmware's RX status says CCMP with MIC ok. `last_pn`: the
+/// highest PN accepted so far on this TK for protected management frames.
+pub fn pmf_rx_mgmt(frame: &[u8], ccm_ok: bool, last_pn: &mut u64) -> MgmtVerdict {
+    let Some(hdr) = frame.get(..24) else { return MgmtVerdict::Drop };
+    let fc = u16::from_le_bytes([hdr[0], hdr[1]]);
+    if fc & 0x000c != 0 { return MgmtVerdict::Pass; }
+    let st = (fc >> 4) & 0xf;
+    let (deauth, action) = (st == 12 || st == 10, st == 13);
+    if !deauth && !action { return MgmtVerdict::Pass; }
+    let protected = fc & 0x4000 != 0;
+    if hdr[4] & 1 != 0 {
+        // Group-addressed: BIP (checked by `pmf_group_ok`); never CCMP.
+        if protected { return MgmtVerdict::Drop; }
+        // Group-addressed action frames: only robust categories need BIP (and are not accepted
+        // here, BIP-protected ones are not handled for actions); Public (4) etc. pass.
+        if action && frame.get(24).map_or(true, |&c| robust_action_category(c)) { return MgmtVerdict::Drop; }
+        return MgmtVerdict::Pass;
+    }
+    if protected {
+        if !ccm_ok { return MgmtVerdict::Drop; }
+        let Some(ch) = frame.get(24..32) else { return MgmtVerdict::Drop };
+        // ExtIV set, key id 0 (the pairwise key).
+        if ch[3] & 0x20 == 0 || ch[3] >> 6 != 0 { return MgmtVerdict::Drop; }
+        let pn = ch[0] as u64 | (ch[1] as u64) << 8 | (ch[4] as u64) << 16 | (ch[5] as u64) << 24
+            | (ch[6] as u64) << 32 | (ch[7] as u64) << 40;
+        if pn <= *last_pn { return MgmtVerdict::Drop; }
+        // CCMP header + at least one body octet + the 8-byte MIC.
+        let Some(body) = frame.get(32..).and_then(|b| b.len().checked_sub(8).map(|n| &b[..n])) else { return MgmtVerdict::Drop };
+        if body.len() < if deauth { 2 } else { 1 } { return MgmtVerdict::Drop; }
+        *last_pn = pn;
+        let mut v = Vec::with_capacity(24 + body.len());
+        v.extend_from_slice(hdr);
+        v.extend_from_slice(body);
+        let nfc = fc & !0x4000;
+        v[0..2].copy_from_slice(&nfc.to_le_bytes());
+        return MgmtVerdict::Protected(v);
+    }
+    if deauth { return MgmtVerdict::Unprotected; }
+    match frame.get(24) {
+        Some(&c) if !robust_action_category(c) => MgmtVerdict::Pass,
+        _ => MgmtVerdict::Drop,
+    }
+}
+
+/// BIP check of a group-addressed deauthentication / disassociation against
+/// the IGTK; every slice is bounds-checked (a 22-byte frame is just `false`).
+pub fn pmf_group_ok(f: &[u8], key: &[u8; 16], id: u16, ipn: &mut u64) -> bool {
+    let (Some(a1), Some(a2), Some(a3), Some(body)) = (f.get(4..10), f.get(10..16), f.get(16..22), f.get(24..)) else { return false };
+    let fcv = match f.get(..2) { Some(b) => u16::from_le_bytes([b[0], b[1]]), None => return false };
+    let (a1, a2, a3): ([u8; 6], [u8; 6], [u8; 6]) = (a1.try_into().unwrap(), a2.try_into().unwrap(), a3.try_into().unwrap());
+    bip_verify(key, id, ipn, fcv, &a1, &a2, &a3, body)
+}
+
+/// The SA Query response action body (category 8, action 1): transaction id.
+pub fn parse_sa_query_response_body(b: &[u8]) -> Option<u16> {
+    match b {
+        [8, 1, t0, t1, ..] => Some(u16::from_le_bytes([*t0, *t1])),
+        _ => None,
+    }
+}
+
+/// SA Query procedure (802.11w 11.13): after an unprotected deauthentication
+/// the station sends protected SA Query requests every `RETRY_MS` until a
+/// protected response with one of the transaction ids arrives or
+/// `TIMEOUT_MS` passed (then the association is considered gone). One query
+/// at a time, and at most one every `MIN_INTERVAL_MS`.
+pub struct SaQuery {
+    ids: [u16; 8],
+    n: usize,
+    started: u64,
+    last_tx: u64,
+    last_end: u64,
+    active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaqAction { None, Send(u16), Timeout }
+
+impl SaQuery {
+    pub const RETRY_MS: u64 = 200;
+    pub const TIMEOUT_MS: u64 = 1000;
+    pub const MIN_INTERVAL_MS: u64 = 3000;
+    pub const fn new() -> SaQuery { SaQuery { ids: [0; 8], n: 0, started: 0, last_tx: 0, last_end: 0, active: false } }
+    pub fn active(&self) -> bool { self.active }
+    pub fn reset(&mut self) { *self = SaQuery::new(); }
+    /// An unprotected deauthentication / disassociation arrived at `now`.
+    /// `Send(t)` = start with request `t`; `None` = a query is running or one
+    /// finished too recently (the frame is ignored).
+    pub fn on_unprotected(&mut self, now: u64, rnd: u16) -> SaqAction {
+        if self.active { return SaqAction::None; }
+        if self.last_end != 0 && now.saturating_sub(self.last_end) < Self::MIN_INTERVAL_MS { return SaqAction::None; }
+        self.active = true;
+        self.n = 0;
+        self.started = now;
+        self.last_tx = now;
+        self.ids[0] = rnd;
+        self.n = 1;
+        SaqAction::Send(rnd)
+    }
+    /// Call periodically: a retransmission or the final timeout.
+    pub fn poll(&mut self, now: u64, rnd: u16) -> SaqAction {
+        if !self.active { return SaqAction::None; }
+        if now.saturating_sub(self.started) >= Self::TIMEOUT_MS {
+            self.active = false;
+            self.last_end = now.max(1);
+            return SaqAction::Timeout;
+        }
+        if now.saturating_sub(self.last_tx) >= Self::RETRY_MS && self.n < self.ids.len() {
+            self.last_tx = now;
+            self.ids[self.n] = rnd;
+            self.n += 1;
+            return SaqAction::Send(rnd);
+        }
+        SaqAction::None
+    }
+    /// A protected SA Query response with `trans` arrived: true when it
+    /// answers one of our requests (the association is alive).
+    pub fn on_response(&mut self, now: u64, trans: u16) -> bool {
+        if !self.active || !self.ids[..self.n].contains(&trans) { return false; }
+        self.active = false;
+        self.last_end = now.max(1);
+        true
+    }
 }

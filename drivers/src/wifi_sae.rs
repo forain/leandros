@@ -8,10 +8,12 @@
 //! * Anti-clogging token helpers and the auth-frame body encodings.
 //!
 //! Everything is hand-rolled, like `wifi_crypto`: kernel code may not touch
-//! SIMD registers. Field arithmetic is 4x64-bit Montgomery. NOT constant
-//! time (variable-time scalar multiplication, hunt-and-peck loop): fine for
-//! the simulator and for H2E clients, but a hardened hunt-and-peck AP would
-//! need more; this station prefers H2E whenever the AP offers it.
+//! SIMD registers. Field arithmetic is 4x64-bit Montgomery. Hunt-and-peck runs
+//! all k = 40 rounds with masked selects and a blinded residue test, and the
+//! scalar multiplication is double-and-add-always over a blinded scalar; the
+//! point formulas still branch on special cases (infinity, equal points), so
+//! this is hardened against timing of the secret bits, not formally constant
+//! time. The station prefers H2E whenever the AP offers it.
 //!
 //! Known-answer tests live in `selftest()`, run on the host
 //! (`drivers/iwlwifi-tests`) and at boot by `wifi_sim`.
@@ -51,10 +53,22 @@ fn to_be(a: &U256) -> [u8; 32] {
     for i in 0..32 { o[31 - i] = (a[i / 8] >> (8 * (i % 8))) as u8; }
     o
 }
-fn is_zero(a: &U256) -> bool { a.iter().all(|&x| x == 0) }
-fn ge(a: &U256, b: &U256) -> bool {
-    for i in (0..4).rev() { if a[i] != b[i] { return a[i] > b[i]; } }
-    true
+fn is_zero(a: &U256) -> bool { (a[0] | a[1] | a[2] | a[3]) == 0 }
+/// a >= b, without data-dependent branches.
+fn ge(a: &U256, b: &U256) -> bool { !sub_raw(a, b).1 }
+/// `if take_b { b } else { a }` with a mask, not a branch.
+fn ct_sel(a: &U256, b: &U256, take_b: bool) -> U256 {
+    let m = (take_b as u64).wrapping_neg();
+    [a[0] ^ (m & (a[0] ^ b[0])), a[1] ^ (m & (a[1] ^ b[1])), a[2] ^ (m & (a[2] ^ b[2])), a[3] ^ (m & (a[3] ^ b[3]))]
+}
+/// Overwrite `b` with zeros in a way the optimizer may not remove.
+pub fn zeroize(b: &mut [u8]) {
+    for x in b.iter_mut() { unsafe { core::ptr::write_volatile(x, 0) }; }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+fn zeroize_u256(a: &mut U256) {
+    for x in a.iter_mut() { unsafe { core::ptr::write_volatile(x, 0) }; }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 fn add_raw(a: &U256, b: &U256) -> (U256, bool) {
     let mut o = [0u64; 4];
@@ -75,11 +89,12 @@ fn sub_raw(a: &U256, b: &U256) -> (U256, bool) {
 /// (a + b) mod m for a, b < m.
 fn add_mod(a: &U256, b: &U256, m: &U256) -> U256 {
     let (s, c) = add_raw(a, b);
-    if c || ge(&s, m) { sub_raw(&s, m).0 } else { s }
+    let (d, br) = sub_raw(&s, m);
+    ct_sel(&s, &d, c | !br)
 }
 fn sub_mod(a: &U256, b: &U256, m: &U256) -> U256 {
     let (d, br) = sub_raw(a, b);
-    if br { add_raw(&d, m).0 } else { d }
+    ct_sel(&d, &add_raw(&d, m).0, br)
 }
 /// Reduce a big-endian integer of any length modulo `m` (bitwise).
 fn reduce_be(bytes: &[u8], m: &U256) -> U256 {
@@ -134,13 +149,14 @@ impl Mont {
             t[5] = 0;
         }
         let r = [t[0], t[1], t[2], t[3]];
-        if t[4] != 0 || ge(&r, &self.m) { sub_raw(&r, &self.m).0 } else { r }
+        let (d, br) = sub_raw(&r, &self.m);
+        ct_sel(&r, &d, (t[4] != 0) | !br)
     }
     fn to(&self, a: &U256) -> U256 { self.mul(a, &self.r2) }
     fn from(&self, a: &U256) -> U256 { self.mul(a, &[1, 0, 0, 0]) }
     fn add(&self, a: &U256, b: &U256) -> U256 { add_mod(a, b, &self.m) }
     fn sub(&self, a: &U256, b: &U256) -> U256 { sub_mod(a, b, &self.m) }
-    fn neg(&self, a: &U256) -> U256 { if is_zero(a) { *a } else { sub_raw(&self.m, a).0 } }
+    fn neg(&self, a: &U256) -> U256 { ct_sel(&sub_raw(&self.m, a).0, a, is_zero(a)) }
     fn sqr(&self, a: &U256) -> U256 { self.mul(a, a) }
     /// a^e, e a plain integer.
     fn pow(&self, a: &U256, e: &U256) -> U256 {
@@ -161,6 +177,15 @@ struct Jac { x: U256, y: U256, z: U256 }
 /// An affine point (plain integers) or infinity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pt { pub x: [u8; 32], pub y: [u8; 32] }
+
+impl Pt {
+    /// Zero a point that was derived from the password (PWE, PT) once it is no longer needed.
+    pub fn wipe(&mut self) { zeroize(&mut self.x); zeroize(&mut self.y); }
+}
+
+/// A 32-byte key (PMK) that is zeroed when dropped.
+pub struct Secret32(pub [u8; 32]);
+impl Drop for Secret32 { fn drop(&mut self) { zeroize(&mut self.0); } }
 
 struct Curve { f: Mont, b: U256, three: U256 }
 
@@ -230,11 +255,26 @@ impl Curve {
         let z3 = f.mul(&f.sub(&f.sub(&zs, &z1z1), &z2z2), &h);
         Jac { x: x3, y: y3, z: z3 }
     }
+    /// k * p for a point of prime order N (every P-256 point). Double-and-add-
+    /// always over the blinded scalar k + N or k + 2N (bit 256 always set), so
+    /// the operation sequence does not depend on the bits of `k`.
     fn mul(&self, k: &U256, p: &Jac) -> Jac {
-        let mut r = self.inf();
+        let mut kk = [0u64; 5];
+        let mut c = 0u128;
+        for i in 0..4 { let v = k[i] as u128 + N[i] as u128 + c; kk[i] = v as u64; c = v >> 64; }
+        kk[4] = c as u64;
+        // If bit 256 is clear, add N once more.
+        let add2 = (kk[4] & 1) ^ 1;
+        let m2 = add2.wrapping_neg();
+        let mut c = 0u128;
+        for i in 0..4 { let v = kk[i] as u128 + (N[i] & m2) as u128 + c; kk[i] = v as u64; c = v >> 64; }
+        kk[4] = kk[4].wrapping_add(c as u64);
+        let mut r = *p;
         for i in (0..256).rev() {
             r = self.dbl(&r);
-            if (k[i / 64] >> (i % 64)) & 1 == 1 { r = self.add(&r, p); }
+            let t = self.add(&r, p);
+            let bit = (kk[i / 64] >> (i % 64)) & 1 == 1;
+            r = Jac { x: ct_sel(&r.x, &t.x, bit), y: ct_sel(&r.y, &t.y, bit), z: ct_sel(&r.z, &t.z, bit) };
         }
         r
     }
@@ -256,6 +296,25 @@ impl Curve {
         let e = shr1(&sub_raw(&P, &[1, 0, 0, 0]).0);
         let r = self.f.pow(a, &e);
         r == self.f.one || is_zero(&r)
+    }
+    /// Quadratic-residue test blinded as in 802.11-2020 12.4.4.2.2: multiply by
+    /// r^2 and by a random square or non-square (chosen by a random bit) before
+    /// the Legendre exponentiation, so the exponent input is not the secret value.
+    fn is_square_blind(&self, a: &U256, rng: &mut dyn FnMut(&mut [u8])) -> bool {
+        let f = &self.f;
+        let r = f.to(&random_scalar(rng));
+        let sq = f.to(&random_scalar(rng));
+        let mut b = [0u8; 1];
+        rng(&mut b);
+        let bit = b[0] & 1 == 1;
+        let qnr = f.neg(&f.to(&[10, 0, 0, 0])); // -10 is a non-residue mod p (RFC 9380 Z)
+        let blind = f.sqr(&sq);
+        let factor = ct_sel(&f.mul(&blind, &qnr), &blind, bit);
+        let m = f.mul(&f.mul(&f.sqr(&r), &factor), a);
+        let l = f.pow(&m, &shr1(&sub_raw(&P, &[1, 0, 0, 0]).0));
+        let is_qr_m = l == f.one;
+        // bit set: m has a's residuosity; clear: m = a * non-residue (flipped).
+        is_qr_m == bit
     }
     /// sqrt for p = 3 mod 4: a^((p+1)/4).
     fn sqrt(&self, a: &U256) -> U256 {
@@ -308,59 +367,79 @@ pub fn map_to_curve(u: &[u8; 32]) -> Pt { sswu(&Curve::new(), &from_be(u)) }
 
 // ── password element ────────────────────────────────────────────────────────
 
-/// Hunt-and-peck PWE (802.11-2020 12.4.4.2.2) for group 19.
-pub fn pwe_hunt_and_peck(password: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6], identifier: Option<&[u8]>) -> Pt {
+/// Hunt-and-peck PWE (802.11-2020 12.4.4.2.2) for group 19. All k = 40 rounds
+/// do the full work (hash, residue test, square root) and the first hit is
+/// kept with a masked select; the residue test is blinded with `rng`.
+pub fn pwe_hunt_and_peck(password: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6], identifier: Option<&[u8]>,
+                         rng: &mut dyn FnMut(&mut [u8])) -> Result<Pt, SaeErr> {
     let c = Curve::new();
     let (hi, lo) = if mac_a >= mac_b { (mac_a, mac_b) } else { (mac_b, mac_a) };
     let mut key = [0u8; 12];
     key[..6].copy_from_slice(hi);
     key[6..].copy_from_slice(lo);
     let p_be = to_be(&P);
-    let mut found: Option<(U256, U256, u8)> = None;
+    let mut found = false;
+    let (mut fx, mut fy, mut flsb) = ([0u64; 4], [0u64; 4], 0u64);
     let mut counter: u32 = 1;
-    while counter <= 40 || found.is_none() {
+    // k = 40 rounds, then (probability 2^-40) keep going until a hit.
+    while counter <= 40 || !found {
+        if counter > 255 { return Err(SaeErr::NoElement); }
         let ctr = [counter as u8];
-        let seed = match identifier {
+        let mut seed = match identifier {
             Some(id) => wc::hmac_sha256(&key, &[password, id, &ctr]),
             None => wc::hmac_sha256(&key, &[password, &ctr]),
         };
         let mut val = [0u8; 32];
         wc::kdf_sha256(&seed, b"SAE Hunting and Pecking", &p_be, &mut val);
-        let x = from_be(&val);
-        if found.is_none() && !ge(&x, &P) {
-            let xm = c.f.to(&x);
-            let g = c.rhs(&xm);
-            if c.is_square(&g) {
-                let y = c.f.from(&c.sqrt(&g));
-                found = Some((x, y, seed[31] & 1));
-            }
-        }
+        let mut x = from_be(&val);
+        let x_ok = !ge(&x, &P);
+        let mut x_red = ct_sel(&x, &sub_raw(&x, &P).0, !x_ok);
+        let xm = c.f.to(&x_red);
+        let g = c.rhs(&xm);
+        let qr = c.is_square_blind(&g, rng);
+        let mut y = c.f.from(&c.sqrt(&g));
+        let hit = x_ok & qr;
+        let take = hit & !found;
+        fx = ct_sel(&fx, &x, take);
+        fy = ct_sel(&fy, &y, take);
+        flsb = ct_sel(&[flsb, 0, 0, 0], &[(seed[31] & 1) as u64, 0, 0, 0], take)[0];
+        found |= hit;
+        zeroize_u256(&mut x); zeroize_u256(&mut x_red); zeroize_u256(&mut y);
+        zeroize(&mut seed);
+        zeroize(&mut val);
         counter += 1;
-        if counter > 1000 { break; }
     }
-    let (x, y, lsb_seed) = found.expect("no PWE");
-    let y = if (y[0] & 1) as u8 == lsb_seed { y } else { sub_raw(&P, &y).0 };
-    Pt { x: to_be(&x), y: to_be(&y) }
+    let mut ny = sub_raw(&P, &fy).0;
+    let want_odd = flsb == 1;
+    let mut y = ct_sel(&ny, &fy, ((fy[0] & 1) == 1) == want_odd);
+    let out = Pt { x: to_be(&fx), y: to_be(&y) };
+    zeroize_u256(&mut fx); zeroize_u256(&mut fy); zeroize_u256(&mut ny); zeroize_u256(&mut y);
+    Ok(out)
 }
 
-/// H2E: the password-to-element PT (802.11-2020 12.4.4.2.3).
-pub fn pt_h2e(ssid: &[u8], password: &[u8], identifier: Option<&[u8]>) -> Pt {
+/// H2E: the password-to-element PT (802.11-2020 12.4.4.2.3, HKDF-SHA256).
+pub fn pt_h2e(ssid: &[u8], password: &[u8], identifier: Option<&[u8]>) -> Result<Pt, SaeErr> {
     let c = Curve::new();
-    let seed = match identifier {
-        Some(id) => wc::hmac_sha256(ssid, &[password, id]),
-        None => wc::hmac_sha256(ssid, &[password]),
+    let mut seed = match identifier {
+        Some(id) => wc::hkdf_extract_sha256(ssid, &[password, id]),
+        None => wc::hkdf_extract_sha256(ssid, &[password]),
     };
     let mut v1 = [0u8; 48];
-    wc::kdf_sha256(&seed, b"SAE Hash to Element u1 P1", &[], &mut v1);
+    wc::hkdf_expand_sha256(&seed, b"SAE Hash to Element u1 P1", &mut v1);
     let mut v2 = [0u8; 48];
-    wc::kdf_sha256(&seed, b"SAE Hash to Element u2 P2", &[], &mut v2);
-    let p1 = sswu(&c, &reduce_be(&v1, &P));
-    let p2 = sswu(&c, &reduce_be(&v2, &P));
-    c.affine(&c.add(&c.lift(&p1), &c.lift(&p2))).expect("PT at infinity")
+    wc::hkdf_expand_sha256(&seed, b"SAE Hash to Element u2 P2", &mut v2);
+    zeroize(&mut seed);
+    let mut p1 = sswu(&c, &reduce_be(&v1, &P));
+    let mut p2 = sswu(&c, &reduce_be(&v2, &P));
+    zeroize(&mut v1);
+    zeroize(&mut v2);
+    let r = c.affine(&c.add(&c.lift(&p1), &c.lift(&p2))).ok_or(SaeErr::NoElement);
+    p1.wipe(); p2.wipe();
+    r
 }
 
 /// H2E: PWE = (val mod (r-1) + 1) * PT with val = HMAC-SHA256(0^32, max(a,b) || min(a,b)).
-pub fn pwe_from_pt(pt: &Pt, mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Pt {
+pub fn pwe_from_pt(pt: &Pt, mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Result<Pt, SaeErr> {
     let c = Curve::new();
     let (hi, lo) = if mac_a >= mac_b { (mac_a, mac_b) } else { (mac_b, mac_a) };
     let val = from_be(&wc::hmac_sha256(&[0u8; 32], &[hi, lo]));
@@ -368,7 +447,7 @@ pub fn pwe_from_pt(pt: &Pt, mac_a: &[u8; 6], mac_b: &[u8; 6]) -> Pt {
     let mut v = val;
     while ge(&v, &nm1) { v = sub_raw(&v, &nm1).0; }
     let k = add_raw(&v, &[1, 0, 0, 0]).0;
-    c.affine(&c.mul(&k, &c.lift(pt))).expect("PWE at infinity")
+    c.affine(&c.mul(&k, &c.lift(pt))).ok_or(SaeErr::NoElement)
 }
 
 // ── the exchange ────────────────────────────────────────────────────────────
@@ -381,6 +460,7 @@ pub enum SaeErr {
     Reflection,
     BadConfirm,
     NoSecret,
+    NoElement,
 }
 
 /// One side of an SAE exchange.
@@ -406,21 +486,45 @@ fn random_scalar(rng: &mut dyn FnMut(&mut [u8])) -> U256 {
     }
 }
 
+impl Drop for Sae {
+    fn drop(&mut self) {
+        zeroize_u256(&mut self.rand);
+        zeroize(&mut self.kck);
+        zeroize(&mut self.pmk);
+        zeroize(&mut self.pmkid);
+        zeroize(&mut self.pwe.x);
+        zeroize(&mut self.pwe.y);
+    }
+}
+
 impl Sae {
     /// Generate our commit for `pwe`.
-    pub fn new(pwe: Pt, rng: &mut dyn FnMut(&mut [u8])) -> Sae {
+    pub fn new(pwe: Pt, rng: &mut dyn FnMut(&mut [u8])) -> Result<Sae, SaeErr> {
         let c = Curve::new();
-        let rand = random_scalar(rng);
-        let mask = random_scalar(rng);
-        let scalar = add_mod(&rand, &mask, &N);
-        let mp = c.affine(&c.mul(&mask, &c.lift(&pwe))).expect("mask*PWE");
+        let two = [2u64, 0, 0, 0];
+        let (rand, mut mask, scalar) = loop {
+            let rand = random_scalar(rng);
+            let mask = random_scalar(rng);
+            let scalar = add_mod(&rand, &mask, &N);
+            // The commit scalar must be in 2..r-1 (a scalar of 0 or 1 is rejected by the peer).
+            if ge(&scalar, &two) { break (rand, mask, scalar); }
+        };
+        let mp = c.affine(&c.mul(&mask, &c.lift(&pwe)));
+        zeroize_u256(&mut mask);
+        let mut mp = mp.ok_or(SaeErr::NoElement)?;
         // ELEMENT = inverse(mask * PWE).
         let ny = sub_raw(&P, &from_be(&mp.y)).0;
-        Sae {
-            pwe, rand, scalar: to_be(&scalar), element: Pt { x: mp.x, y: to_be(&ny) },
+        let element = Pt { x: mp.x, y: to_be(&ny) };
+        mp.wipe();
+        Ok(Sae {
+            pwe, rand, scalar: to_be(&scalar), element,
             peer: None, kck: [0; 32], pmk: [0; 32], pmkid: [0; 16], send_confirm: 1, keyed: false,
-        }
+        })
     }
+
+    /// Count a retransmitted or fresh confirm (802.11-2020 12.4.7.5): the
+    /// send-confirm counter increments, saturating below 0xffff.
+    pub fn next_confirm(&mut self) { if self.send_confirm < 0xfffe { self.send_confirm += 1; } }
 
     /// The commit body after the group id: scalar || element x || element y.
     pub fn commit_body(&self) -> Vec<u8> {
@@ -440,7 +544,8 @@ impl Sae {
         ps.copy_from_slice(&body[..32]);
         let pe = Pt { x: body[32..64].try_into().unwrap(), y: body[64..96].try_into().unwrap() };
         let s = from_be(&ps);
-        if is_zero(&s) || ge(&s, &N) { return Err(SaeErr::BadScalar); }
+        // 1 < scalar < r (a scalar of 1 makes the shared secret depend on PWE only).
+        if !ge(&s, &[2, 0, 0, 0]) || ge(&s, &N) { return Err(SaeErr::BadScalar); }
         if !c.on_curve(&pe) { return Err(SaeErr::BadElement); }
         if ps == self.scalar && pe == self.element { return Err(SaeErr::Reflection); }
         // K = rand * (peer_scalar * PWE + PEER_ELEMENT)
@@ -487,15 +592,84 @@ impl Sae {
 
 /// Authentication frame body (after the MAC header) for an SAE commit.
 /// `status` 0 (hunt-and-peck) or 126 (H2E); `token` the anti-clogging token
-/// the AP asked for, if any.
+/// the AP asked for, if any. Hunt-and-peck carries the token between the
+/// group id and the commit; H2E in an Anti-Clogging Token Container element
+/// (extension element 93) after the commit (802.11-2020 12.4.7.5).
 pub fn commit_frame(status: u16, token: &[u8], commit: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&AUTH_ALG_SAE.to_le_bytes());
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&status.to_le_bytes());
     v.extend_from_slice(&GROUP.to_le_bytes());
-    v.extend_from_slice(token);
+    let h2e = status == STATUS_H2E;
+    if !h2e { v.extend_from_slice(token); }
     v.extend_from_slice(commit);
+    if h2e && !token.is_empty() { push_token_container(&mut v, token); }
+    v
+}
+
+fn push_token_container(v: &mut Vec<u8>, token: &[u8]) {
+    v.push(255);
+    v.push((token.len() + 1).min(255) as u8);
+    v.push(EXT_TOKEN_CONTAINER);
+    v.extend_from_slice(&token[..token.len().min(254)]);
+}
+
+/// Extension element id of the Anti-Clogging Token Container.
+pub const EXT_TOKEN_CONTAINER: u8 = 93;
+
+/// Extension element ids that may follow the commit element (802.11-2020 9.4.2.1, Table 9-92).
+pub const EXT_PASSWORD_ID: u8 = 33;
+pub const EXT_REJECTED_GROUPS: u8 = 92;
+
+/// A tail of well-formed extension elements (`255, len, ext id, data`) filling `t` exactly:
+/// the (ext id, data) pairs, or `None` when anything else is there.
+fn ext_chain(mut t: &[u8]) -> Option<alloc::vec::Vec<(u8, &[u8])>> {
+    let mut v = alloc::vec::Vec::new();
+    while !t.is_empty() {
+        let [255, n, rest @ ..] = t else { return None };
+        let n = *n as usize;
+        if n < 1 || rest.len() < n { return None; }
+        v.push((rest[0], &rest[1..n]));
+        t = &rest[n..];
+    }
+    Some(v)
+}
+
+/// Split the part of a commit body after the auth fixed fields (group id,
+/// [anti-clogging token,] scalar, element, optional extension elements: Password
+/// Identifier, Rejected Groups, Token Container) into (token, scalar || element).
+/// H2E carries the token in a Token Container element after the commit; hunt-and-peck puts
+/// it in front of the scalar, so its length is what makes the rest parse as scalar (32) +
+/// element (64) + well-formed trailing elements.
+pub fn split_commit(h2e: bool, rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let body = rest.get(2..)?;
+    if body.len() < 96 { return None; }
+    if h2e {
+        let chain = ext_chain(&body[96..])?;
+        let token = chain.iter().find(|(id, _)| *id == EXT_TOKEN_CONTAINER).map_or(&[][..], |(_, d)| *d);
+        return Some((token, &body[..96]));
+    }
+    for t in 0..=body.len() - 96 {
+        if ext_chain(&body[t + 96..]).is_some() { return Some((&body[..t], &body[t..t + 96])); }
+    }
+    None
+}
+
+/// The token an AP's anti-clogging request (status 76) carries.
+pub fn clog_request_token(h2e: bool, rest: &[u8]) -> Option<&[u8]> {
+    let body = rest.get(2..)?;
+    if !h2e { return Some(body); }
+    match body {
+        [255, n, EXT_TOKEN_CONTAINER, t @ ..] if *n >= 1 && t.len() + 1 >= *n as usize => Some(&t[..*n as usize - 1]),
+        _ => None,
+    }
+}
+
+/// The anti-clogging request an AP sends, in the encoding of the exchange.
+pub fn anti_clogging_frame_for(h2e: bool, token: &[u8]) -> Vec<u8> {
+    let mut v = anti_clogging_frame(&[]);
+    if h2e { push_token_container(&mut v, token); } else { v.extend_from_slice(token); }
     v
 }
 
@@ -563,21 +737,57 @@ pub fn selftest(rng: &mut dyn FnMut(&mut [u8])) -> Result<(), &'static str> {
     let q1 = map_to_curve(&unhex32("8c0f1d43204bd6f6ea70ae8013070a1518b43873bcd850aafa0a9e220e2eea5a"));
     if q1.x != unhex32("51cce63c50d972a6e51c61334f0f4875c9ac1cd2d3238412f84e31da7d980ef5")
         || q1.y != unhex32("b45d1a36d00ad90e5ec7840a60a4de411917fbe7c82c3949a6e699e5a1b66aac") { return Err("RFC 9380 SSWU Q1"); }
+    // IEEE 802.11-2020 Annex J.10 (hostapd common_module_tests.c sae_tests): hunt-and-peck
+    // PWE, commit, KCK / PMK / PMKID with the test rand and mask.
+    let hx = |s: &str| -> Vec<u8> {
+        let v = |c: u8| -> u8 { match c { b'0'..=b'9' => c - b'0', _ => c - b'a' + 10 } };
+        s.as_bytes().chunks(2).map(|p| v(p[0]) << 4 | v(p[1])).collect()
+    };
+    let (a1, a2) = ([0x4d, 0x3f, 0x2f, 0xff, 0xe3, 0x87], [0xa5, 0xd8, 0xaa, 0x95, 0x8e, 0x3c]);
+    let mut blind = |o: &mut [u8]| { for v in o.iter_mut() { *v = 0x5a; } };
+    let hpwe = pwe_hunt_and_peck(b"mekmitasdigoat", &a1, &a2, None, &mut blind).map_err(|_| "H&P")?;
+    {
+        let mut q = Vec::new();
+        q.extend_from_slice(&hx("992465fd3daa3c60aa6565b7f62a2a7f2e12dd12f198faf4fbed89d7ff1ace94"));
+        q.extend_from_slice(&hx("9507a90f777a044d6a0830b91ea3d5dd70bece44e1acffb86983b5e1bf9fb322"));
+        let mut off = 0usize;
+        let mut fixed = |o: &mut [u8]| { o.copy_from_slice(&q[off..off + o.len()]); off += o.len(); };
+        let mut sae = Sae::new(hpwe, &mut fixed).map_err(|_| "KAT new")?;
+        let want = hx("13002e2c0f0db52440ad146d967114ce005ce1eab0aa2c2e5c2871b774f6c2575c65d5ad9e00829707aa36ba8b859738fc961d08243505f47c035376d7ac4bc8d7b95083bf43827d0fc31ed778dd3671fd21a46d1091d64b6f9a1e1272621325dbe1");
+        let mut got = GROUP.to_le_bytes().to_vec();
+        got.extend_from_slice(&sae.commit_body());
+        if got != want { return Err("KAT local commit (hunt-and-peck PWE)"); }
+        let peer = hx("1300591b96f3397fb945100848e7b550543b6720d88337ee93fc49fd6df7e08b5223e71b9bb048d3873f20556953a96c91536fd8ee6ca9b4a68a148b056a909be03e83ae208f60f8ef5537858074db06687032399862999b511e0a1552a5fea317c2");
+        sae.process_commit(&peer[2..]).map_err(|_| "KAT peer commit")?;
+        if sae.kck[..] != hx("1e733f6d9bd53256287304338831b09a39406d121017073a5c30db36f36cb81a")[..] { return Err("KAT KCK"); }
+        if sae.pmk[..] != hx("4e4dfab1a2dd8ac1a91790f953faaa452ae5c6873ab75b63605ba663f8a7fe59")[..] { return Err("KAT PMK"); }
+        if sae.pmkid[..] != hx("8747a600eea3f9f22475df58ca1e5498")[..] { return Err("KAT PMKID"); }
+    }
+    // Same annex: H2E PT (ssid "byteme", identifier "psk4internet") -> PWE for the second address pair.
+    {
+        let pt = pt_h2e(b"byteme", b"mekmitasdigoat", Some(b"psk4internet")).map_err(|_| "PT")?;
+        let pwe = pwe_from_pt(&pt, &[0x00, 0x09, 0x5b, 0x66, 0xec, 0x1e], &[0x00, 0x0b, 0x6b, 0xd9, 0x02, 0x46]).map_err(|_| "PWE")?;
+        if pwe.x != unhex32("c93049b9e64000f848201649e999f2b5c22dea69b5632c9df4d633b8aa1f6c1e")
+            || pwe.y != unhex32("73634e94b53d82e7383a8d258199d9dc1a5ee8269d060382ccbf33e614ff59a0") { return Err("KAT H2E PT/PWE"); }
+    }
     // Both roles agree, hunt-and-peck and H2E; a wrong password does not.
     let (a, b) = ([0x4d, 0x3f, 0x2f, 0xff, 0xe3, 0x87], [0xa5, 0xd8, 0xaa, 0x95, 0x8e, 0x3c]);
     for h2e in [false, true] {
         let mk = |pw: &[u8], x: &[u8; 6], y: &[u8; 6]| -> Pt {
-            if h2e { pwe_from_pt(&pt_h2e(b"TestSsid", pw, None), x, y) } else { pwe_hunt_and_peck(pw, x, y, None) }
+            let mut c = 7u8;
+            let mut blind = |o: &mut [u8]| { for v in o.iter_mut() { c = c.wrapping_mul(37).wrapping_add(11); *v = c; } };
+            if h2e { pwe_from_pt(&pt_h2e(b"TestSsid", pw, None).unwrap(), x, y).unwrap() }
+            else { pwe_hunt_and_peck(pw, x, y, None, &mut blind).unwrap() }
         };
         if mk(b"mekmitasdigoat", &a, &b) != mk(b"mekmitasdigoat", &b, &a) { return Err("PWE not symmetric"); }
-        let mut s1 = Sae::new(mk(b"mekmitasdigoat", &a, &b), rng);
-        let mut s2 = Sae::new(mk(b"mekmitasdigoat", &b, &a), rng);
+        let mut s1 = Sae::new(mk(b"mekmitasdigoat", &a, &b), rng).map_err(|_| "new 1")?;
+        let mut s2 = Sae::new(mk(b"mekmitasdigoat", &b, &a), rng).map_err(|_| "new 2")?;
         s1.process_commit(&s2.commit_body()).map_err(|_| "commit 1")?;
         s2.process_commit(&s1.commit_body()).map_err(|_| "commit 2")?;
         if s1.pmk != s2.pmk || s1.kck != s2.kck || s1.pmkid != s2.pmkid { return Err("keys differ"); }
         s2.verify_confirm(&s1.confirm_body().map_err(|_| "cb")?).map_err(|_| "confirm 1->2")?;
         s1.verify_confirm(&s2.confirm_body().map_err(|_| "cb")?).map_err(|_| "confirm 2->1")?;
-        let mut s3 = Sae::new(mk(b"wrong-password", &b, &a), rng);
+        let mut s3 = Sae::new(mk(b"wrong-password", &b, &a), rng).map_err(|_| "new 3")?;
         s3.process_commit(&s1.commit_body()).map_err(|_| "commit 3")?;
         if s3.pmk == s1.pmk { return Err("wrong password agreed"); }
         if s1.verify_confirm(&s3.confirm_body().map_err(|_| "cb")?).is_ok() { return Err("wrong password confirmed"); }

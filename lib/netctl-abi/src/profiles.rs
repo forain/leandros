@@ -67,6 +67,8 @@ pub const HEADER_SIZE: usize = 64;
 pub const ENTRY_SIZE: usize = 320;
 /// Bytes of an entry a v1 reader interprets (entries must be at least this).
 pub const ENTRY_MIN: usize = 288;
+/// BSSes remembered per profile as SAE-capable (6 bytes each, from `ENTRY_MIN` on).
+pub const SAE_BSS_MAX: usize = 5;
 pub const CRC_SIZE: usize = 4;
 /// Largest valid v1 file.
 pub const FILE_MAX: usize = HEADER_SIZE + MAX_PROFILES * ENTRY_SIZE + CRC_SIZE;
@@ -147,6 +149,9 @@ pub struct Profile {
     pub id: [u8; PROFILE_ID_MAX],
     pub secret_len: u16,
     pub secret: [u8; SECRET_MAX],
+    /// BSSes where SAE worked for this profile (all-zero = free slot): a PSK-only offer from
+    /// one of them is a downgrade, never a fallback. Stored in the entry's reserved tail.
+    pub sae_bss: [[u8; 6]; SAE_BSS_MAX],
 }
 
 impl core::fmt::Debug for Profile {
@@ -179,7 +184,7 @@ impl Profile {
             uuid, kind: if_kind::WIFI, akm: akm_, autoconnect: true, flags: 0, priority: 0,
             pmf: crate::types::pmf::DEFAULT, timestamp_s: 0, iface: [0; IFNAMSIZ],
             ssid_len: ssid.len() as u8, ssid: [0; SSID_MAX], id_len: 0, id: [0; PROFILE_ID_MAX],
-            secret_len: secret.len() as u16, secret: [0; SECRET_MAX],
+            secret_len: secret.len() as u16, secret: [0; SECRET_MAX], sae_bss: [[0; 6]; SAE_BSS_MAX],
         };
         p.ssid[..ssid.len()].copy_from_slice(ssid);
         p.secret[..secret.len()].copy_from_slice(secret);
@@ -275,7 +280,11 @@ impl Profile {
             ssid: arr(&e[64..96]),
             id: arr(&e[96..160]),
             secret: [0; SECRET_MAX],
+            sae_bss: [[0; 6]; SAE_BSS_MAX],
         };
+        if e.len() >= ENTRY_MIN + 6 * SAE_BSS_MAX {
+            for i in 0..SAE_BSS_MAX { p.sae_bss[i] = arr(&e[ENTRY_MIN + 6 * i..ENTRY_MIN + 6 * i + 6]); }
+        }
         if p.secret_len as usize > SECRET_MAX {
             p.secret_len = 0;
             return Err(EntryError::BadSecret);
@@ -306,6 +315,29 @@ impl Profile {
         e[96..96 + self.id().len()].copy_from_slice(self.id());
         e[160..160 + self.secret().len()].copy_from_slice(self.secret());
         e[64 + self.ssid().len()..96].fill(0);
+        for i in 0..SAE_BSS_MAX { e[ENTRY_MIN + 6 * i..ENTRY_MIN + 6 * i + 6].copy_from_slice(&self.sae_bss[i]); }
+    }
+
+    /// SAE worked on `bssid` for this profile.
+    pub fn has_sae_bss(&self, bssid: &[u8; 6]) -> bool { *bssid != [0; 6] && self.sae_bss.contains(bssid) }
+
+    /// Remember `bssid` (never the all-zero address; the oldest entry goes when full).
+    /// True when the profile changed.
+    pub fn add_sae_bss(&mut self, bssid: &[u8; 6]) -> bool {
+        if *bssid == [0; 6] || self.has_sae_bss(bssid) { return false; }
+        match self.sae_bss.iter().position(|b| *b == [0; 6]) {
+            Some(i) => self.sae_bss[i] = *bssid,
+            None => { self.sae_bss.copy_within(1.., 0); self.sae_bss[SAE_BSS_MAX - 1] = *bssid; }
+        }
+        true
+    }
+
+    /// Forget the SAE-only flag and every pinned BSS. True when anything was set.
+    pub fn clear_sae(&mut self) -> bool {
+        let had = self.flags & profile_flags::SAE_ONLY != 0 || self.sae_bss.iter().any(|b| *b != [0; 6]);
+        self.flags &= !profile_flags::SAE_ONLY;
+        self.sae_bss = [[0; 6]; SAE_BSS_MAX];
+        had
     }
 }
 

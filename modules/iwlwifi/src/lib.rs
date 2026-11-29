@@ -122,6 +122,10 @@ pub mod wifi_frame;
 pub mod wifi_ht;
 #[path = "../../../drivers/src/wifi_crypto.rs"]
 pub mod wifi_crypto;
+#[path = "../../../drivers/src/wifi_sae.rs"]
+pub mod wifi_sae;
+#[path = "../../../drivers/src/wifi_pref.rs"]
+pub mod wifi_pref;
 #[path = "../../../drivers/src/iwl_fw.rs"]
 pub mod iwl_fw;
 #[path = "../../../drivers/src/iwl_cmd.rs"]
@@ -132,6 +136,8 @@ pub mod iwl_assoc;
 pub mod iwl_rs;
 #[path = "../../../drivers/src/iwl_agg.rs"]
 pub mod iwl_agg;
+#[path = "../../../drivers/src/iwl_sae.rs"]
+pub mod iwl_sae;
 #[path = "../../../drivers/src/iwl_trans.rs"]
 pub mod iwl_trans;
 #[path = "../../../drivers/src/iwlwifi.rs"]
@@ -191,6 +197,7 @@ static DONE: AtomicBool = AtomicBool::new(false);
 
 fn init() -> i32 {
     if DONE.swap(true, Ordering::SeqCst) { return -16; }
+    wifi_pref::set_knobs(kmod_kapi::cmdline());
     iwlwifi::init(kmod_kapi::cmdline());
     if !iwlwifi::present() { DONE.store(false, Ordering::SeqCst); return -19; }
     match kmod_kapi::netdev::register(kmod_kapi::netdev::Kind::Wifi, "wifi", &OPS, 0) {
