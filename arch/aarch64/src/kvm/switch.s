@@ -285,7 +285,8 @@ kvm_exit_common:
     // HPFAR_EL2 is not valid for a stage-2 permission fault outside a stage-1 walk (Cortex-A76 leaves it
     // stale/zero; Linux __get_fault_info does the same): resolve the IPA with AT S1E1R. TGE is clear and
     // the guest EL1 state is live, so AT walks the guest's stage 1 (MMU off: IPA = VA). PAR_EL1 was
-    // saved above and the host's is restored below. On PAR.F (stage 1 changed under us) HPFAR stays.
+    // saved above and the host's is restored below. On PAR.F (stage 1 changed under us) HPFAR is set to
+    // all-ones (HPFAR_RETRY): the Rust exit handler resumes the guest so the fault is taken again.
     cbnz w1, 42f
     lsr  x7, x2, #26
     cmp  x7, #0x24
@@ -299,9 +300,11 @@ kvm_exit_common:
     at   s1e1r, x3
     isb
     mrs  x7, par_el1
-    tbnz x7, #0, 42f
+    tbnz x7, #0, 43f
     and  x7, x7, #0x0000fffffffff000
     lsr  x6, x7, #8
+    b    42f
+43: mov  x6, #-1
 42:
     strb w1, [x5, #0]
     str  x2, [x5, #8]
