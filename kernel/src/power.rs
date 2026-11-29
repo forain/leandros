@@ -85,7 +85,7 @@ static mut ACPI_POWER: Option<boot::acpi::AcpiPower> = None;
 /// Read the FADT/DSDT power registers once at boot, while the tables are
 /// known to be intact (x86_64; aarch64 uses PSCI and needs nothing).
 #[cfg(target_arch = "x86_64")]
-pub fn init_acpi(rsdp_phys: u64, hhdm_offset: u64) {
+pub fn init_acpi(rsdp_phys: u64, hhdm_offset: u64) { crate::kmod::exports::set_rsdp_phys(rsdp_phys);
     let info = unsafe { boot::acpi::find_power_info(rsdp_phys, hhdm_offset) };
     match info {
         Some(p) => {

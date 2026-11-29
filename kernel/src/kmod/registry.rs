@@ -87,6 +87,11 @@ pub fn remove(id: KmodId) {
 
 pub fn registrations_of_kind(id: KmodId, k: RegKind) -> usize { REGS.lock().iter().filter(|r| r.0 == id && r.1 == k).count() }
 
+/// True when `owner` holds registration `handle` of `kind`.
+pub fn owns(owner: KmodId, kind: RegKind, handle: u64) -> bool {
+    REGS.lock().iter().any(|r| r.0 == owner && r.1 == kind && r.2 == handle)
+}
+
 pub fn reg_count(id: KmodId) -> usize { REGS.lock().iter().filter(|r| r.0 == id).count() }
 
 pub fn name_of(id: KmodId) -> [u8; 32] {
@@ -140,6 +145,9 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         // Idempotent: a normal unload already removed the netif in unbind_upper.
         RegKind::NETDEV => { super::exports::netdev_unregister(handle); true }
         RegKind::V3D => { drivers::v3d_class::unregister(); true }
+        RegKind::WORKQ => { super::exports::wq_release(handle); true }
+        RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
+        RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
         _ => false,
     }
 }

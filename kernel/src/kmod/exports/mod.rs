@@ -40,6 +40,7 @@ mod dma40;
 mod rp1;
 mod pi5pins;
 mod v3d;
+mod nvrm;
 
 pub use pci::*;
 pub use usbfn::{usb_class_teardown, usb_class_reopened};
@@ -57,6 +58,7 @@ pub use dma40::*;
 pub use rp1::*;
 pub use pi5pins::*;
 pub use v3d::*;
+pub use nvrm::*;
 pub use v4l2::*;
 pub use usbfn::*;
 pub use hci::*;
@@ -230,7 +232,7 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 175;
+pub const NEXPORTS: usize = 212;
 
 #[used]
 #[link_section = ".ksymtab"]
@@ -326,6 +328,43 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_secret_peek", kapi_secret_peek),
     sym!("kapi_ext_event_stats", kapi_ext_event_stats),
     sym!("kapi_proc_prime", kapi_proc_prime),
+    sym!("kapi_wq_create", kapi_wq_create),
+    sym!("kapi_wq_queue", kapi_wq_queue),
+    sym!("kapi_wq_flush", kapi_wq_flush),
+    sym!("kapi_wq_destroy", kapi_wq_destroy),
+    sym!("kapi_wq_queue_system", kapi_wq_queue_system),
+    sym!("kapi_wq_flush_system", kapi_wq_flush_system),
+    sym!("kapi_sleep_ns", kapi_sleep_ns),
+    sym!("kapi_cond_resched", kapi_cond_resched),
+    sym!("kapi_active_cpu_count", kapi_active_cpu_count),
+    sym!("kapi_realtime_ns", kapi_realtime_ns),
+    sym!("kapi_current_tgid", kapi_current_tgid),
+    sym!("kapi_current_euid", kapi_current_euid),
+    sym!("kapi_host_capable", kapi_host_capable),
+    sym!("kapi_exe_path", kapi_exe_path),
+    sym!("kapi_in_irq", kapi_in_irq),
+    sym!("kapi_atomic_depth", kapi_atomic_depth),
+    sym!("kapi_sleep_forbidden_reason", kapi_sleep_forbidden_reason),
+    sym!("kapi_phys_end", kapi_phys_end),
+    sym!("kapi_max_order", kapi_max_order),
+    sym!("kapi_kva_in_window", kapi_kva_in_window),
+    sym!("kapi_kva_stats", kapi_kva_stats),
+    sym!("kapi_atomic_alloc", kapi_atomic_alloc),
+    sym!("kapi_atomic_free", kapi_atomic_free),
+    sym!("kapi_fb_hw_hold", kapi_fb_hw_hold),
+    sym!("kapi_fb_hw_held", kapi_fb_hw_held),
+    sym!("kapi_fb_scanout_claim", kapi_fb_scanout_claim),
+    sym!("kapi_fb_scanout_release", kapi_fb_scanout_release),
+    sym!("kapi_nvrm_state_set", kapi_nvrm_state_set),
+    sym!("kapi_nvrm_state_finish_probing", kapi_nvrm_state_finish_probing),
+    sym!("kapi_late_start_register", kapi_late_start_register),
+    sym!("kapi_gpu_kexec_register", kapi_gpu_kexec_register),
+    sym!("kapi_rsdp_phys", kapi_rsdp_phys),
+    sym!("kapi_klog_flush", kapi_klog_flush),
+    sym!("kapi_alloc_bo_obj", kapi_alloc_bo_obj),
+    sym!("kapi_fence_wait_stats_take", kapi_fence_wait_stats_take),
+    sym!("kapi_ext_frame_stats_take", kapi_ext_frame_stats_take),
+    sym!("kapi_sync_file_pending", kapi_sync_file_pending),
     sym!("kapi_v4l2_register", kapi_v4l2_register),
     sym!("kapi_tick_register", kapi_tick_register),
     sym!("kapi_usb_class_register", kapi_usb_class_register),
