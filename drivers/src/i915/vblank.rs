@@ -151,20 +151,11 @@ fn vblank_ts(now_ns: u64) -> u64 {
     if vbs == 0 || vt == 0 || ln == 0 { return now_ns; }
     let dsl = kms::mmio().r(reg::PIPEDSL_A) & 0x1FFF;
     let since = (dsl + vt - vbs.min(vt)) % vt;
-    now_ns.saturating_sub(since as u64 * ln as u64)
-}
-
-/// `vblank_ts` for the vblank interrupt itself. The interrupt can be raised a
-/// few scan lines before PIPEDSL reaches the vblank start; the plain formula
-/// then reads "almost a whole frame since vblank start" and stamps the event a
-/// frame early (a timestamp 1 us after the previous one, then a 33 ms gap).
-/// Within 64 lines before the start the vblank is happening now.
-fn vblank_ts_irq(now_ns: u64) -> u64 {
-    if fake() { return now_ns; }
-    let (vbs, vt, ln) = (kms::VBL_START.load(Ordering::Relaxed), kms::VTOTAL.load(Ordering::Relaxed), kms::LINE_NS.load(Ordering::Relaxed));
-    if vbs == 0 || vt == 0 || ln == 0 { return now_ns; }
-    let dsl = kms::mmio().r(reg::PIPEDSL_A) & 0x1FFF;
-    let since = (dsl + vt - vbs.min(vt)) % vt;
+    // The counter / interrupt can run a few scan lines ahead of PIPEDSL
+    // reaching the vblank start: the formula would then say "almost a whole
+    // frame ago" and stamp the vblank a frame early (a timestamp 1 us after
+    // the previous one, then a 33 ms gap). Within 64 lines before the start
+    // the vblank is happening now.
     if since > vt.saturating_sub(64) { return now_ns; }
     now_ns.saturating_sub(since as u64 * ln as u64)
 }
@@ -240,7 +231,7 @@ fn check(from_irq: bool) -> bool {
         Q2D_MAX.fetch_max(q2d, Ordering::Relaxed);
         NDONE.fetch_add(1, Ordering::Relaxed);
         if from_irq { DONE_IRQ.fetch_add(1, Ordering::Relaxed); } else { DONE_POLL.fetch_add(1, Ordering::Relaxed); }
-        (p, f, if from_irq { vblank_ts_irq(t) } else { vblank_ts(t) })
+        (p, f, vblank_ts(t))
     };
     for &e in &p.ev { if e != 0 { crate::kenv::drm::ext_event_complete(e, seq, ts); } }
     false
@@ -572,7 +563,7 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         IRQ_IDLE_STREAK.store(0, Ordering::Relaxed);
         let _ = check(true);
         // drm_crtc_handle_vblank: the counter and the vblank start time.
-        if vbl { crate::kenv::drm::vblank_handle(0, frame_now(), vblank_ts_irq(now())); }
+        if vbl { crate::kenv::drm::vblank_handle(0, frame_now(), vblank_ts(now())); }
     } else if hpd_seen {
         IRQ_IDLE_STREAK.store(0, Ordering::Relaxed);
     } else if IRQ_IDLE_STREAK.fetch_add(1, Ordering::Relaxed) > 100_000 {
