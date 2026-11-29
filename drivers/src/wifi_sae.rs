@@ -573,15 +573,64 @@ impl Sae {
 
 /// Authentication frame body (after the MAC header) for an SAE commit.
 /// `status` 0 (hunt-and-peck) or 126 (H2E); `token` the anti-clogging token
-/// the AP asked for, if any.
+/// the AP asked for, if any. Hunt-and-peck carries the token between the
+/// group id and the commit; H2E in an Anti-Clogging Token Container element
+/// (extension element 93) after the commit (802.11-2020 12.4.7.5).
 pub fn commit_frame(status: u16, token: &[u8], commit: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&AUTH_ALG_SAE.to_le_bytes());
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&status.to_le_bytes());
     v.extend_from_slice(&GROUP.to_le_bytes());
-    v.extend_from_slice(token);
+    let h2e = status == STATUS_H2E;
+    if !h2e { v.extend_from_slice(token); }
     v.extend_from_slice(commit);
+    if h2e && !token.is_empty() { push_token_container(&mut v, token); }
+    v
+}
+
+fn push_token_container(v: &mut Vec<u8>, token: &[u8]) {
+    v.push(255);
+    v.push((token.len() + 1).min(255) as u8);
+    v.push(EXT_TOKEN_CONTAINER);
+    v.extend_from_slice(&token[..token.len().min(254)]);
+}
+
+/// Extension element id of the Anti-Clogging Token Container.
+pub const EXT_TOKEN_CONTAINER: u8 = 93;
+
+/// Split the part of a commit body after the auth fixed fields (group id,
+/// token, scalar, element) into (token, scalar || element).
+pub fn split_commit(h2e: bool, rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let body = rest.get(2..)?;
+    if body.len() < 96 { return None; }
+    if h2e {
+        let tail = &body[96..];
+        let token: &[u8] = match tail {
+            [255, n, EXT_TOKEN_CONTAINER, t @ ..] if t.len() + 1 >= *n as usize && *n >= 1 => &t[..*n as usize - 1],
+            _ => &[],
+        };
+        Some((token, &body[..96]))
+    } else {
+        let n = body.len() - 96;
+        Some((&body[..n], &body[n..]))
+    }
+}
+
+/// The token an AP's anti-clogging request (status 76) carries.
+pub fn clog_request_token(h2e: bool, rest: &[u8]) -> Option<&[u8]> {
+    let body = rest.get(2..)?;
+    if !h2e { return Some(body); }
+    match body {
+        [255, n, EXT_TOKEN_CONTAINER, t @ ..] if *n >= 1 && t.len() + 1 >= *n as usize => Some(&t[..*n as usize - 1]),
+        _ => None,
+    }
+}
+
+/// The anti-clogging request an AP sends, in the encoding of the exchange.
+pub fn anti_clogging_frame_for(h2e: bool, token: &[u8]) -> Vec<u8> {
+    let mut v = anti_clogging_frame(&[]);
+    if h2e { push_token_container(&mut v, token); } else { v.extend_from_slice(token); }
     v
 }
 

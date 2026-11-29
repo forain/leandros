@@ -961,6 +961,35 @@ pub fn find_igtk_kde(key_data: &[u8]) -> Option<Igtk> {
     None
 }
 
+/// The first element with `id` in the element list at the front of key data
+/// (whole element: id, length, data); KDEs (0xdd) are hopped over, the scan
+/// ends at a truncated element.
+pub fn find_element(key_data: &[u8], id: u8) -> Option<&[u8]> {
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let t = key_data[p];
+        let end = p + 2 + key_data[p + 1] as usize;
+        if end > key_data.len() { return None; }
+        if t == id { return Some(&key_data[p..end]); }
+        p = end;
+    }
+    None
+}
+
+/// The Transition Disable KDE (`dd len 00-0f-ac 20 bitmap`): the bitmap.
+pub fn find_td_kde(key_data: &[u8]) -> Option<u8> {
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let len = key_data[p + 1] as usize;
+        if len == 0 && key_data[p] == 0xdd { return None; }
+        let end = p + 2 + len;
+        let body = key_data.get(p + 2..end)?;
+        if key_data[p] == 0xdd && body.len() >= 5 && body[..4] == [0x00, 0x0f, 0xac, 0x20] { return Some(body[4]); }
+        p = end;
+    }
+    None
+}
+
 /// A group temporal key from a GTK KDE.
 pub struct Gtk {
     pub key_id: u8,
@@ -1025,6 +1054,13 @@ pub enum HsEvent {
     },
     /// The 4-way handshake completed (port authorized).
     Complete,
+    /// The AP's Transition Disable KDE (message 3): bitmap of the security
+    /// modes whose weaker transition fallbacks must be turned off
+    /// (`TD_WPA3_PERSONAL` = bit 0).
+    TransitionDisable(u8),
+    /// Message 3's RSNE / RSNXE differs from the AP's beacon or probe
+    /// response: a downgrade attempt (12.7.6.4); the association must end.
+    Downgrade(&'static str),
     /// A protocol error the caller should log.
     Error(&'static str),
 }
@@ -1047,7 +1083,15 @@ pub struct Supplicant {
     akm: u8,
     /// Key descriptor version in use (from message 1): 2 or 3.
     ver: u16,
+    /// The AP's RSNE / RSNXE elements (id, length and data) from its beacon
+    /// or probe response, compared with message 3's; `None` = no check.
+    ap_ies: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Our RSNXE, as sent in the association request (repeated in message 2).
+    own_rsnxe: Option<Vec<u8>>,
 }
+
+/// Transition Disable KDE bit: WPA3-Personal (disable WPA2-PSK transition).
+pub const TD_WPA3_PERSONAL: u8 = 1;
 
 const GTK_LEN: usize = 16;
 
@@ -1074,7 +1118,16 @@ impl Supplicant {
             gtk_len: GTK_LEN,
             akm: 0,
             ver: 0,
+            ap_ies: None,
+            own_rsnxe: None,
         }
+    }
+
+    /// Check message 3 against the AP's beacon / probe response elements
+    /// (`rsne`, `rsnxe`: whole elements); and repeat `own_rsnxe` in message 2.
+    pub fn set_ap_ies(&mut self, rsne: Vec<u8>, rsnxe: Option<Vec<u8>>, own_rsnxe: Option<Vec<u8>>) {
+        self.ap_ies = Some((rsne, rsnxe));
+        self.own_rsnxe = own_rsnxe;
     }
 
     /// The network's group cipher is TKIP (WPA/WPA2 mixed mode): expect a
@@ -1162,7 +1215,7 @@ impl Supplicant {
             0,
             &k.replay_counter,
             &self.snonce,
-            &self.own_rsn_ie,
+            &{ let mut kd = self.own_rsn_ie.clone(); if let Some(x) = self.own_rsnxe.as_ref() { kd.extend_from_slice(x); } kd },
         );
         eapol_set_mic(&ptk.kck, &mut msg2);
         self.ptk = Some(ptk);
@@ -1190,6 +1243,14 @@ impl Supplicant {
         } else {
             k.key_data.to_vec()
         };
+        if let Some((rsne, rsnxe)) = self.ap_ies.as_ref() {
+            if find_element(&data, 48) != Some(&rsne[..]) {
+                return vec![HsEvent::Downgrade("message 3 RSNE differs from the AP's beacon")];
+            }
+            if find_element(&data, 244) != rsnxe.as_deref() {
+                return vec![HsEvent::Downgrade("message 3 RSNXE differs from the AP's beacon")];
+            }
+        }
         let Some(gtk) = find_gtk_kde(&data) else {
             return Self::err("message 3 has no GTK");
         };
@@ -1219,6 +1280,7 @@ impl Supplicant {
             if let Some(ig) = find_igtk_kde(&data) {
                 ev.push(HsEvent::InstallIgtk { key_id: ig.key_id, key: ig.key, ipn: ig.ipn });
             }
+            if let Some(td) = find_td_kde(&data) { ev.push(HsEvent::TransitionDisable(td)); }
             ev.push(HsEvent::Complete);
         }
         ev

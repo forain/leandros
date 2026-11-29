@@ -123,3 +123,27 @@ fn scalar_mul_matches_known_multiples() {
     assert_eq!(p.x, g.x);
     assert_ne!(p.y, g.y);
 }
+
+#[test]
+fn h2e_token_rides_in_a_container_after_the_commit() {
+    let mut r = rng();
+    let pwe = pwe_hunt_and_peck(b"pw", &[1; 6], &[2; 6], None, &mut rng()).unwrap();
+    let s = Sae::new(pwe, &mut r).unwrap();
+    let tok = [0xabu8; 32];
+    for h2e in [false, true] {
+        let st = if h2e { STATUS_H2E } else { STATUS_SUCCESS };
+        let f = commit_frame(st, &tok, &s.commit_body());
+        let a = parse_auth(&f).unwrap();
+        let (t, c) = split_commit(h2e, a.rest).unwrap();
+        assert_eq!(t, &tok[..]);
+        assert_eq!(c, &s.commit_body()[..]);
+        let none = commit_frame(st, &[], &s.commit_body());
+        assert_eq!(split_commit(h2e, parse_auth(&none).unwrap().rest).unwrap().0.len(), 0);
+        let req = anti_clogging_frame_for(h2e, &tok);
+        assert_eq!(clog_request_token(h2e, parse_auth(&req).unwrap().rest), Some(&tok[..]));
+        // Every truncation parses without panicking.
+        for n in 0..=f.len() { if let Some(a) = parse_auth(&f[..n]) { let _ = split_commit(h2e, a.rest); } }
+        for n in 0..=req.len() { if let Some(a) = parse_auth(&req[..n]) { let _ = clog_request_token(h2e, a.rest); } }
+    }
+    assert_eq!(commit_frame(STATUS_H2E, &tok, &s.commit_body())[8 + 96..][..3], [255, 33, 93]);
+}

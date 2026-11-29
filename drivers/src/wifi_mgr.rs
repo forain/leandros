@@ -391,6 +391,10 @@ struct St {
     bss_backoff: Vec<BssBackoff>,
     /// BSSes that rejected us (handshake/assoc/flap), with the time of the last one.
     bss_rejected: Vec<([u8; 6], u64)>,
+    /// (profile, BSS) pairs that completed SAE: never joined with PSK again (this boot).
+    sae_sticky: Vec<([u8; 16], [u8; 6])>,
+    /// Profiles the AP told (Transition Disable KDE) to stop using WPA2-PSK.
+    sae_only: Vec<[u8; 16]>,
     /// (profile, `now_ms` of its last successful connection this boot).
     used: Vec<([u8; 16], u64)>,
     /// BSSs whose RSN details were logged as not joinable, with the `ext`
@@ -443,7 +447,7 @@ impl Mgr {
                 },
                 bss: Vec::new(), last_scan: None, last_scan_ms: 0, scan_gen: 0, radio_on: true, caps: 0,
                 age_out_ms: BSS_AGE_OUT_MS as u64, auto_blocked: false, wrong_key: Vec::new(), wk_bss: Vec::new(), backoff: Vec::new(),
-                bss_backoff: Vec::new(), bss_rejected: Vec::new(), used: Vec::new(), rejected_logged: Vec::new(), flaps: Vec::new(),
+                bss_backoff: Vec::new(), bss_rejected: Vec::new(), sae_sticky: Vec::new(), sae_only: Vec::new(), used: Vec::new(), rejected_logged: Vec::new(), flaps: Vec::new(),
                 fallback: Vec::new(), next_auto_ms: 0, next_attempt: 1, last_signal: (0, 0),
             }),
             events: Mutex::new((0, VecDeque::new())),
@@ -899,6 +903,31 @@ impl Mgr {
         }
     }
 
+    /// SAE already worked for this profile on this BSS, or the profile is SAE-only.
+    fn sae_locked(&self, uuid: &[u8; 16], bssid: [u8; 6]) -> bool {
+        if uuid_is_nil(uuid) { return false; }
+        let st = self.st.lock();
+        st.sae_only.contains(uuid) || st.sae_sticky.contains(&(*uuid, bssid))
+    }
+
+    /// Whether the profile was told by an AP to disable WPA2-PSK.
+    pub fn sae_only(&self, uuid: &[u8; 16]) -> bool { self.st.lock().sae_only.contains(uuid) }
+
+    /// SAE succeeded: pin it for this profile and BSS (and, with the Transition
+    /// Disable bit, for the whole profile).
+    fn note_sae(&self, uuid: &[u8; 16], bssid: [u8; 6], td: bool) {
+        if uuid_is_nil(uuid) { return; }
+        let mut st = self.st.lock();
+        if !st.sae_sticky.contains(&(*uuid, bssid)) {
+            if st.sae_sticky.len() >= 32 { st.sae_sticky.remove(0); }
+            st.sae_sticky.push((*uuid, bssid));
+        }
+        if td && !st.sae_only.contains(uuid) {
+            if st.sae_only.len() >= 32 { st.sae_only.remove(0); }
+            st.sae_only.push(*uuid);
+        }
+    }
+
     fn note_success(&self, uuid: &[u8; 16], bssid: [u8; 6]) {
         let now = now_ms();
         let mut st = self.st.lock();
@@ -1319,6 +1348,12 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
             return fail_attempt(mgr, r, &req, &Fail::new(why, cause), false);
         }
     };
+    // SAE worked here before, or the AP's Transition Disable KDE said so: a
+    // PSK-only offer now is a downgrade, not a fallback.
+    if a != akm::SAE && a != akm::NONE && req.akm == akm::AUTO && mgr.sae_locked(&req.uuid, nc.bssid) {
+        return fail_attempt(mgr, r, &req, &Fail::new(reason::UNSUPPORTED_SECURITY,
+            "this network used WPA3 (SAE) before; not downgrading to WPA2-PSK"), false);
+    }
     if a != akm::NONE && req.secret.is_empty() {
         return fail_attempt(mgr, r, &req, &Fail::new(reason::NO_SECRET, "the network needs a passphrase"), false);
     }
@@ -1337,11 +1372,15 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
     let mut a = a;
     let mut res = r.connect(&hit, &req.ssid, a, req.secret.as_bytes(), &cx);
     // WPA3 transition mode: SAE is preferred, the passphrase also works as a
-    // PSK, so an AP whose SAE does not work is joined the old way. A wrong
-    // key, a newer command or the deadline are not SAE problems.
+    // PSK. The fallback is only for an AP that never answered SAE (the radio
+    // says so: `sae_silent`, no valid frame through all retries): a refusal, a
+    // deauthentication, a bad commit or a group mismatch are unauthenticated
+    // frames anyone can forge, so they never downgrade. And once SAE worked on
+    // this profile + BSS (or the AP sent a Transition Disable KDE) there is no
+    // fallback at all.
     if let Err(f) = &res {
         if a == akm::SAE && req.akm == akm::AUTO && nc.ext & bss_ext::TRANSITION != 0 && caps & wifi_caps::PSK != 0
-            && !matches!(f.reason, reason::WRONG_KEY | reason::SUPERSEDED | reason::TIMEOUT) && !mgr.preempt_pending() {
+            && f.sae_silent && !mgr.sae_locked(&req.uuid, nc.bssid) && !mgr.preempt_pending() {
             mgr.log(&alloc::format!("SAE with {} failed ({}); the network is in WPA3 transition mode, falling back to WPA2-PSK", fmt_mac(&nc.bssid), f.msg));
             a = akm::PSK;
             mgr.set_state(wifi_state::AUTHENTICATING, reason::NONE);
@@ -1356,6 +1395,14 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
     }
     // Connected.
     mgr.note_success(&req.uuid, nc.bssid);
+    if a == akm::SAE {
+        let td = r.transition_disable() & crate::wifi_crypto::TD_WPA3_PERSONAL != 0;
+        if td { mgr.log(&alloc::format!("{} sent a Transition Disable KDE: WPA2-PSK is off for this profile", fmt_mac(&nc.bssid))); }
+        mgr.note_sae(&req.uuid, nc.bssid, td);
+    } else if a != akm::NONE && r.transition_disable() & crate::wifi_crypto::TD_WPA3_PERSONAL != 0 {
+        // A PSK association whose AP says WPA3-Personal exists: the next attempt must use SAE.
+        mgr.note_sae(&req.uuid, [0; 6], true);
+    }
     {
         // Ask the radio before taking the state lock: a firmware query can
         // take up to its control timeout, and every status reader spins on

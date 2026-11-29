@@ -143,6 +143,7 @@ use crate::iwl_rs::{self as rs, EnqFail, RateCtl, TxStats};
 use crate::iwl_trans::{self as tr, ilog, log, msleep, now_ms, Dma, FwChunk, Mmio, RxPacket, Trans, TransError};
 use crate::pci::{self, PciFunction};
 use crate::wifi_frame as wf;
+use crate::wifi_crypto as wc;
 use crate::wifi_ht as ht;
 use crate::wifi_sae as sae;
 use crate::wifi_mgr::{self as wm, Fail};
@@ -1129,6 +1130,25 @@ impl Dev {
                 return;
             }
             // Other management frames go to the driver thread (auth, assoc, deauth).
+            let mut status = status & !wc::RX_MGMT_VERIFIED;
+            let mut unwrapped: Option<Vec<u8>> = None;
+            if PMF_ON.load(Ordering::Relaxed) {
+                // With PMF a unicast deauth / disassoc / robust action frame counts only
+                // when the firmware decrypted it (CCMP, MIC ok) with a fresh PN; the
+                // CCMP header and MIC are removed here, once.
+                let ccm_ok = cmd::rx_crypto_lengths(fc, status) == Some((8, 8));
+                let mut pn = RX_MGMT_PN.load(Ordering::Relaxed);
+                match wc::pmf_rx_mgmt(frame, ccm_ok, &mut pn) {
+                    wc::MgmtVerdict::Pass | wc::MgmtVerdict::Unprotected => {}
+                    wc::MgmtVerdict::Protected(v) => { RX_MGMT_PN.store(pn, Ordering::Relaxed); status |= wc::RX_MGMT_VERIFIED; unwrapped = Some(v); }
+                    wc::MgmtVerdict::Drop => {
+                        let n = PMF_DROP.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 5 { ilog!("PMF: dropped an unprotected / undecryptable / replayed robust management frame ({} so far)", n); }
+                        return;
+                    }
+                }
+            }
+            let frame = unwrapped.as_deref().unwrap_or(frame);
             let mut v = Vec::with_capacity(frame.len() + 4);
             v.extend_from_slice(&status.to_le_bytes());
             v.extend_from_slice(frame);
@@ -2324,7 +2344,9 @@ fn tx_mgmt(frame: &[u8], channel: u8) -> Res<()> {
     let pm = match st { wf::fc::STYPE_ASSOC_REQ => asc::PM_FRAME_ASSOC, wf::fc::STYPE_ACTION => asc::PM_FRAME_NONE, _ => asc::PM_FRAME_MGMT };
     // PMF: robust unicast management frames (action, deauth, disassoc) go
     // out CCMP-protected with the pairwise key once it exists.
-    let robust = matches!(st, wf::fc::STYPE_ACTION | wf::fc::STYPE_DEAUTH | wf::fc::STYPE_DISASSOC);
+    // Action frames only when their category is robust (Public, HT, VHT ... go out clear).
+    let robust = matches!(st, wf::fc::STYPE_DEAUTH | wf::fc::STYPE_DISASSOC)
+        || (st == wf::fc::STYPE_ACTION && frame.get(24).map_or(false, |c| wc::robust_action_category(*c)));
     let prot = if robust && PMF_ON.load(Ordering::Relaxed) {
         with_dev(|d| d.link.as_mut().and_then(|l| l.tk.map(|k| { l.pn += 1; (k, l.pn) }))).flatten()
     } else { None };
@@ -2427,7 +2449,7 @@ fn wait_mgmt(bssid: &[u8; 6], st: u16, timeout_ms: u64) -> Res<Vec<u8>> {
         p.group == 0xff && p.cmd == 0 && p.data.len() > 28
             && wf::frame_control(&p.data[4..]).map_or(false, |fc| wf::subtype(fc) == st || wf::subtype(fc) == wf::fc::STYPE_DEAUTH
                                                        || wf::subtype(fc) == wf::fc::STYPE_DISASSOC)
-            && wf::addr3(&p.data[4..]).as_ref() == Some(bssid)
+            && wf::addr3(&p.data[4..]).as_ref() == Some(bssid) && wf::addr2(&p.data[4..]).as_ref() == Some(bssid)
     }, log_async)?;
     let frame = p.data[4..].to_vec();
     let sub = wf::subtype(wf::frame_control(&frame).unwrap_or(0));
@@ -2516,7 +2538,10 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
         ilog!("note: the AP lists the 'HT PHY required' selector; this driver associates as a legacy (non-HT) station and may be refused");
     }
     PMF_ON.store(false, Ordering::Relaxed);
-    *IGTK.lock() = None;
+    *IGTK.lock() = [None, None];
+    RX_MGMT_PN.store(0, Ordering::Relaxed);
+    SAQ.lock().reset();
+    TD_BITS.store(0, Ordering::Relaxed);
     // Management frame protection: always with SAE (AKM 8), and on a PSK
     // network that requires it (MFPR) when WPA3 is enabled.
     let ap_mfpr = b.rsn.as_ref().map_or(false, |r| r.caps & (1 << 6) != 0);
@@ -2536,6 +2561,9 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     // SAE: the password element and our commit are CPU work; do them before
     // the channel switch and the session-protection window.
     let h2e = sae_pw.is_some() && wf::rsnx_h2e(&b.ies);
+    if sae_pw.is_some() && !h2e && crate::wifi_pref::sae_h2e_require() {
+        return Err(Fail::new(reason::UNSUPPORTED_SECURITY, "the AP does not offer SAE hash-to-element (wifi.sae_h2e=require)"));
+    }
     let mut sae_st = match sae_pw {
         Some(pw) => {
             let t0 = now_ms();
@@ -2948,6 +2976,12 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     let mut sup = crate::wifi_crypto::Supplicant::new(*pmk, hw.mac, bssid, rsn.to_vec(), snonce);
     sup.set_group_tkip(group_tkip);
     if sae_keys.is_some() { sup.set_akm(8); }
+    // Message 3's RSNE / RSNXE must be the AP's beacon / probe response ones (12.7.6.4);
+    // our RSNXE (H2E) is repeated in message 2.
+    if let Some(r) = wc::find_element(&b.ies, 48) {
+        sup.set_ap_ies(r.to_vec(), wc::find_element(&b.ies, 244).map(|x| x.to_vec()),
+                       if h2e { Some(alloc::vec![244, 1, 0x20]) } else { None });
+    }
     let t1 = now_ms();
     // EAPOL-Key frames we sent before completion (>= 1: message 2 went out).
     let mut sent = 0u32;
@@ -2989,7 +3023,7 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     log("4-way handshake complete; keys installed");
     if pmf {
         PMF_ON.store(true, Ordering::Relaxed);
-        ilog!("management frame protection on (PMF, BIP-CMAC-128 IGTK {}); AKM {}", if IGTK.lock().is_some() { "installed" } else { "missing" },
+        ilog!("management frame protection on (PMF, BIP-CMAC-128 IGTK {}); AKM {}", if IGTK.lock().iter().any(|g| g.is_some()) { "installed" } else { "missing" },
               if sae_keys.is_some() { "8 (SAE)" } else { "2 (PSK)" });
     }
     *GROUP_REKEY.lock() = Some(sup);
@@ -3015,51 +3049,76 @@ fn sae_auth(st: &mut sae::Sae, b: &wf::Bss, own: &[u8; 6], h2e: bool, aborted: &
     let send_commit = |st: &sae::Sae, token: &[u8]| tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::commit_frame(status, token, &st.commit_body())), ch);
     send_commit(st, &token)?;
     let (mut got_commit, mut got_confirm, mut sent_confirm) = (false, false, false);
-    let mut quiet = 0u32;
+    // Frames that fail validation are discarded silently (802.11-2020 12.4.8): they
+    // neither end the exchange nor count as an answer. Only a confirm mismatch that is
+    // still there when the exchange times out is a wrong password.
+    let (mut quiet, mut ignored, mut deauths, mut bad_confirm, mut last_peer_sc) = (0u32, 0u32, 0u32, false, 0u16);
+    let t_start = now_ms();
+    macro_rules! resend { () => {
+        if !got_commit { send_commit(st, &token)?; }
+        else if sent_confirm && !got_confirm {
+            st.next_confirm();
+            let cb = st.confirm_body().map_err(|_| rej(String::from("no SAE confirm"), 1))?;
+            tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::confirm_frame(&cb)), ch)?;
+        }
+    } }
     while !(got_commit && got_confirm) {
         if aborted() { return Err(Fail::superseded()); }
-        match wait_mgmt(&bssid, wf::fc::STYPE_AUTH, 500) {
+        if now_ms() - t_start > 15_000 { quiet = 99; }
+        let w = if quiet == 99 { Err(Err::Timeout("SAE")) } else { wait_mgmt(&bssid, wf::fc::STYPE_AUTH, 500) };
+        match w {
             Ok(f) => {
                 let a = match wf::auth_body(&f).and_then(sae::parse_auth) { Some(a) => a, None => continue };
-                quiet = 0;
+                let group_ok = a.rest.get(..2).map_or(false, |g| u16::from_le_bytes([g[0], g[1]]) == sae::GROUP);
                 if a.seq == 1 {
                     if a.status == sae::STATUS_ANTI_CLOGGING {
-                        if a.rest.len() < 2 { return Err(rej(String::from("malformed anti-clogging request"), a.status)); }
-                        token = a.rest[2..].to_vec();
-                        ilog!("SAE: the AP asks for an anti-clogging token ({} bytes)", token.len());
-                        send_commit(st, &token)?;
+                        if got_commit || !group_ok { ignored += 1; continue; }
+                        match sae::clog_request_token(h2e, a.rest) {
+                            Some(t) if !t.is_empty() => {
+                                token = t.to_vec();
+                                ilog!("SAE: the AP asks for an anti-clogging token ({} bytes)", token.len());
+                                send_commit(st, &token)?;
+                            }
+                            _ => ignored += 1,
+                        }
                         continue;
                     }
-                    if a.status != sae::STATUS_SUCCESS && a.status != sae::STATUS_H2E {
-                        return Err(rej(format!("SAE commit refused by the AP: status {} ({})", a.status, status_name(a.status)), a.status));
-                    }
-                    if got_commit { continue; }
-                    if a.rest.len() < 2 || u16::from_le_bytes([a.rest[0], a.rest[1]]) != sae::GROUP {
-                        return Err(rej(String::from("the AP's SAE commit names another group"), sae::STATUS_UNSUPPORTED_GROUP));
-                    }
-                    st.process_commit(&a.rest[2..]).map_err(|e| rej(format!("the AP's SAE commit is invalid: {:?}", e), 1))?;
+                    // The status must be the one we chose (0 hunt-and-peck, 126 H2E); a refusal
+                    // here is an unauthenticated frame: not believed, the exchange goes on.
+                    if a.status != status || !group_ok || got_commit { ignored += 1; continue; }
+                    let commit = match sae::split_commit(h2e, a.rest) { Some((_, c)) => c, None => { ignored += 1; continue; } };
+                    if let Err(e) = st.process_commit(commit) { ignored += 1; ilog!("SAE: discarding an invalid commit ({:?})", e); continue; }
                     got_commit = true;
+                    quiet = 0;
                     let cb = st.confirm_body().map_err(|_| rej(String::from("no SAE confirm"), 1))?;
                     tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::confirm_frame(&cb)), ch)?;
                     sent_confirm = true;
                 } else if a.seq == 2 {
-                    if !got_commit { continue; }
-                    if a.status != sae::STATUS_SUCCESS { return Err(rej(format!("SAE confirm refused by the AP: status {} ({})", a.status, status_name(a.status)), a.status)); }
-                    if st.verify_confirm(a.rest).is_err() { return Err(Fail::new(reason::WRONG_KEY, "SAE confirm mismatch: wrong password").status(1)); }
+                    if !got_commit || a.status != sae::STATUS_SUCCESS { ignored += 1; continue; }
+                    let sc = a.rest.get(..2).map_or(0, |g| u16::from_le_bytes([g[0], g[1]]));
+                    if sc == 0 || sc <= last_peer_sc { ignored += 1; continue; }
+                    if st.verify_confirm(a.rest).is_err() { bad_confirm = true; ignored += 1; ilog!("SAE: discarding a confirm that does not verify"); continue; }
+                    last_peer_sc = sc;
                     got_confirm = true;
                 }
             }
             Err(Err::Timeout(_)) => {
                 quiet += 1;
-                if quiet > 4 { return Err(Fail::new(reason::TIMEOUT, "SAE authentication timed out")); }
-                ilog!("SAE: no answer (attempt {})", quiet);
-                if !got_commit { send_commit(st, &token)?; }
-                else if sent_confirm && !got_confirm {
-                    let cb = st.confirm_body().map_err(|_| rej(String::from("no SAE confirm"), 1))?;
-                    tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::confirm_frame(&cb)), ch)?;
+                if quiet > 4 {
+                    if bad_confirm { return Err(Fail::new(reason::WRONG_KEY, "SAE confirm mismatch: wrong password").status(1)); }
+                    let f = Fail::new(reason::TIMEOUT, format!("SAE authentication timed out ({} frames discarded)", ignored));
+                    // No valid answer at all: the only SAE failure a transition-mode fallback may act on.
+                    return Err(if !got_commit { f.sae_silent() } else { f });
                 }
+                ilog!("SAE: no answer (attempt {})", quiet);
+                resend!();
             }
-            Err(Err::Deauth(r)) => return Err(rej(format!("deauthenticated during SAE (reason {})", r), 1).ieee_reason(r)),
+            // A deauthentication from the BSSID during SAE: retry, never a reason to downgrade.
+            Err(Err::Deauth(r)) => {
+                deauths += 1;
+                if deauths > 3 { return Err(rej(format!("deauthenticated during SAE (reason {})", r), 1).ieee_reason(r)); }
+                resend!();
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -3124,7 +3183,8 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 ilog!("group key {} (CCMP) installed", key_id);
             }
             HsEvent::InstallIgtk { key_id, key, ipn } => {
-                *IGTK.lock() = Some(IgtkState { key, id: key_id, ipn: ipn_u64(&ipn) });
+                // Slot by key id (4, 5): the previous IGTK stays valid until its frames stop.
+                IGTK.lock()[(key_id & 1) as usize] = Some(IgtkState { key, id: key_id, ipn: ipn_u64(&ipn) });
                 if IGTK_FW.load(Ordering::Relaxed) {
                     let (k1, k2) = crate::wifi_crypto::cmac_subkeys(&key);
                     let r = send(cmd::MGMT_MCAST_KEY, None, &asc::igtk_cmd(AP_STA_ID, key_id, &key, &k1, &k2, ipn_u64(&ipn)))?;
@@ -3133,6 +3193,11 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 ilog!("IGTK {} (BIP-CMAC-128) received", key_id);
             }
             HsEvent::Complete => {}
+            HsEvent::TransitionDisable(bits) => {
+                TD_BITS.store(bits, Ordering::Relaxed);
+                ilog!("Transition Disable KDE from the AP (bitmap {:#04x})", bits);
+            }
+            HsEvent::Downgrade(why) => return Err(Err::Other(String::from(why))),
             HsEvent::Error(e) => ilog!("EAPOL: {}", e),
         }
     }
@@ -3210,25 +3275,14 @@ fn queue_line(d: &Dev, now: u64) -> String {
 /// protected: unicast ones arrive decrypted with the Protected bit still set,
 /// group-addressed ones carry a BIP MMIE verified here against the IGTK.
 /// Forged ones are ignored (the deauth attack PMF exists to stop).
-fn pmf_accepts_mgmt(f: &[u8]) -> bool {
-    if !PMF_ON.load(Ordering::Relaxed) { return true; }
-    let fcv = wf::frame_control(f).unwrap_or(0);
-    let a1: [u8; 6] = match f.get(4..10) { Some(x) => x.try_into().unwrap(), None => return false };
-    let ok = if a1[0] & 1 != 0 {
-        let a2: [u8; 6] = f[10..16].try_into().unwrap();
-        let a3: [u8; 6] = f[16..22].try_into().unwrap();
-        match IGTK.lock().as_mut() {
-            Some(g) => crate::wifi_crypto::bip_verify(&g.key, g.id, &mut g.ipn, fcv, &a1, &a2, &a3, &f[24..]),
-            None => false,
-        }
-    } else {
-        fcv & wf::fc::PROTECTED != 0
-    };
-    if !ok {
-        let n = PMF_DROP.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 5 { ilog!("PMF: ignoring an unprotected or forged deauthentication / disassociation ({} so far)", n); }
+fn pmf_group_accepts(f: &[u8]) -> bool {
+    // The MMIE (last 18 octets) names the IGTK; the slot with that id verifies.
+    let kid = f.len().checked_sub(18).and_then(|m| f.get(m + 2..m + 4)).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let mut g = IGTK.lock();
+    match g.iter_mut().flatten().find(|s| Some(s.id) == kid) {
+        Some(g) => wc::pmf_group_ok(f, &g.key, g.id, &mut g.ipn),
+        None => false,
     }
-    ok
 }
 
 fn monitor_once(bssid: &[u8; 6], budget_ms: u64) -> Option<Fail> {
@@ -3236,6 +3290,20 @@ fn monitor_once(bssid: &[u8; 6], budget_ms: u64) -> Option<Fail> {
     loop {
         let spent = now_ms() - t0;
         if spent >= budget_ms { break; }
+        if PMF_ON.load(Ordering::Relaxed) {
+            let mut r = [0u8; 2];
+            sched::random::fill(&mut r);
+            let act = SAQ.lock().poll(now_ms(), u16::from_le_bytes(r));
+            match act {
+                wc::SaqAction::Send(t) => {
+                    let own = *MAC.lock();
+                    let ch = INFO.lock().as_ref().map_or(0, |i| i.channel);
+                    let _ = tx_mgmt(&wf::build_sa_query(bssid, &own, false, t), ch);
+                }
+                wc::SaqAction::Timeout => return Some(Fail::new(reason::DEAUTH_BY_AP, "no SA Query response after an unprotected deauthentication / disassociation")),
+                wc::SaqAction::None => {}
+            }
+        }
         // Rate control's table (when the data path went quiet before it went out) and ERP changes.
         let erp_changed = with_dev(|d| {
             let now = now_ms();
@@ -3261,22 +3329,53 @@ fn monitor_once(bssid: &[u8; 6], budget_ms: u64) -> Option<Fail> {
         match held.map(Ok).unwrap_or_else(|| wait_notif(if quiet { 0 } else { (budget_ms - spent).min(100) }, |_| true, |_| {})) {
             Ok(p) => {
                 if p.group == 0xff && p.cmd == 0 {
+                    let verified = cmd::le32(&p.data, 0).unwrap_or(0) & wc::RX_MGMT_VERIFIED != 0;
                     let f = &p.data[4..];
                     let st = wf::subtype(wf::frame_control(f).unwrap_or(0));
-                    if (st == wf::fc::STYPE_DEAUTH || st == wf::fc::STYPE_DISASSOC) && wf::addr3(f).as_ref() == Some(bssid)
-                        && pmf_accepts_mgmt(f) {
-                        let r = wf::parse_deauth_reason(f).unwrap_or(0);
-                        return Some(Fail::new(reason::DEAUTH_BY_AP, format!("{} by the AP (reason {})",
-                            if st == wf::fc::STYPE_DEAUTH { "deauthenticated" } else { "disassociated" }, r)).ieee_reason(r));
+                    let from_ap = wf::addr3(f).as_ref() == Some(bssid) && wf::addr2(f).as_ref() == Some(bssid);
+                    let pmf = PMF_ON.load(Ordering::Relaxed);
+                    if (st == wf::fc::STYPE_DEAUTH || st == wf::fc::STYPE_DISASSOC) && from_ap {
+                        let group = wf::addr1(f).map_or(false, |a| a[0] & 1 != 0);
+                        // PMF: a unicast one counts only if it arrived protected (checked at
+                        // reception), a group-addressed one if its BIP MMIE verifies.
+                        let accept = !pmf || (if group { pmf_group_accepts(f) } else { verified });
+                        if accept {
+                            let r = wf::parse_deauth_reason(f).unwrap_or(0);
+                            return Some(Fail::new(reason::DEAUTH_BY_AP, format!("{} by the AP (reason {})",
+                                if st == wf::fc::STYPE_DEAUTH { "deauthenticated" } else { "disassociated" }, r)).ieee_reason(r));
+                        }
+                        // Unprotected unicast: do not believe it, ask the AP (SA Query).
+                        let n = PMF_DROP.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 5 { ilog!("PMF: ignoring an unprotected or forged deauthentication / disassociation ({} so far)", n); }
+                        if !group {
+                            let mut r = [0u8; 2];
+                            sched::random::fill(&mut r);
+                            let act = SAQ.lock().on_unprotected(now_ms(), u16::from_le_bytes(r));
+                            if let wc::SaqAction::Send(t) = act {
+                                let own = *MAC.lock();
+                                let ch = INFO.lock().as_ref().map_or(0, |i| i.channel);
+                                ilog!("PMF: unprotected deauthentication; SA Query (transaction {:#06x})", t);
+                                let _ = tx_mgmt(&wf::build_sa_query(bssid, &own, false, t), ch);
+                            }
+                        }
+                        continue;
                     }
                     if st == wf::fc::STYPE_ACTION && wf::addr3(f).as_ref() == Some(bssid) {
                         let own = *MAC.lock();
                         let ch = INFO.lock().as_ref().map_or(0, |i| i.channel);
+                        if pmf && verified {
+                            if let Some(t) = f.get(24..).and_then(wc::parse_sa_query_response_body) {
+                                if SAQ.lock().on_response(now_ms(), t) { ilog!("SA Query answered by the AP (transaction {:#06x}); the association stands", t); }
+                                continue;
+                            }
+                        }
                         if let Some(t) = wf::parse_sa_query_request(f) {
-                            // 802.11w SA Query: prove we are still here.
-                            PMF_SAQ.fetch_add(1, Ordering::Relaxed);
-                            ilog!("SA Query request from the AP (transaction {:#06x}); answering", t);
-                            let _ = tx_mgmt(&wf::build_sa_query(bssid, &own, true, t), ch);
+                            // 802.11w SA Query: prove we are still here (PMF frames arrive here only protected).
+                            if pmf && verified {
+                                PMF_SAQ.fetch_add(1, Ordering::Relaxed);
+                                ilog!("SA Query request from the AP (transaction {:#06x}); answering", t);
+                                let _ = tx_mgmt(&wf::build_sa_query(bssid, &own, true, t), ch);
+                            }
                             continue;
                         }
                         if let Err(Err::FwError) = handle_action(f, bssid, &own, ch) {
@@ -3366,7 +3465,14 @@ static IGTK_FW: AtomicBool = AtomicBool::new(false);
 static PMF_ON: AtomicBool = AtomicBool::new(false);
 /// The group management key and its replay counter, for the host's BIP check.
 struct IgtkState { key: [u8; 16], id: u16, ipn: u64 }
-static IGTK: Mutex<Option<IgtkState>> = Mutex::new(None);
+/// Two slots (key ids 4 and 5): a rekey installs the new id next to the old one.
+static IGTK: Mutex<[Option<IgtkState>; 2]> = Mutex::new([None, None]);
+/// Highest PN accepted on the pairwise key for protected management frames.
+static RX_MGMT_PN: AtomicU64 = AtomicU64::new(0);
+/// The SA Query procedure state (unprotected deauthentication / disassociation).
+static SAQ: Mutex<crate::wifi_crypto::SaQuery> = Mutex::new(crate::wifi_crypto::SaQuery::new());
+/// The Transition Disable bitmap the AP sent in message 3 of the last handshake.
+static TD_BITS: AtomicU8 = AtomicU8::new(0);
 /// Counters: SA Query requests answered, unprotected / forged frames ignored.
 static PMF_SAQ: AtomicU32 = AtomicU32::new(0);
 static PMF_DROP: AtomicU32 = AtomicU32::new(0);
@@ -3633,6 +3739,7 @@ impl wm::Radio for IwlRadio {
     fn signal(&mut self) -> Option<i8> { with_dev(|d| d.bcn_rssi).flatten() }
 
     /// Rate control's current rate (nominal; short GI is 10/9 faster).
+    fn transition_disable(&mut self) -> u8 { TD_BITS.load(Ordering::Relaxed) }
     fn tx_rate_kbps(&mut self) -> u32 {
         with_dev(|d| d.rc.as_ref().map(|c| {
             let id = c.rates[c.cur];

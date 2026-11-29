@@ -24,12 +24,19 @@ pub static PREFER_5GHZ: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 pub static WRONGKEY_BSS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
 pub fn wrongkey_bss() -> u8 { WRONGKEY_BSS.load(core::sync::atomic::Ordering::Relaxed) }
 
+/// `wifi.sae_h2e=require`: refuse WPA3 networks whose AP does not offer SAE
+/// hash-to-element (default: prefer H2E when the AP's RSNX offers it, else hunt-and-peck).
+pub static SAE_H2E_REQUIRE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn sae_h2e_require() -> bool { SAE_H2E_REQUIRE.load(core::sync::atomic::Ordering::Relaxed) }
+
 /// Read the manager's kernel command-line knobs (`wifi.prefer5=0|1`, `wifi.wrongkey_bss=N`).
 pub fn set_knobs(cmdline: &str) {
     if let Some(n) = cmdline.split_ascii_whitespace().filter_map(|t| t.strip_prefix("wifi.wrongkey_bss="))
         .filter_map(|v| v.parse::<u8>().ok()).last() {
         WRONGKEY_BSS.store(n.max(1), core::sync::atomic::Ordering::Relaxed);
     }
+    SAE_H2E_REQUIRE.store(cmdline.split_ascii_whitespace().filter_map(|t| t.strip_prefix("wifi.sae_h2e=")).last() == Some("require"),
+                          core::sync::atomic::Ordering::Relaxed);
     if let Some(v) = cmdline.split_ascii_whitespace().filter_map(|t| t.strip_prefix("wifi.prefer5=")).last() {
         PREFER_5GHZ.store(v != "0", core::sync::atomic::Ordering::Relaxed);
     }

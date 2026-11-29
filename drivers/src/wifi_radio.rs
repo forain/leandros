@@ -34,17 +34,21 @@ pub struct Fail {
     pub ieee_reason: u16,
     /// The firmware asserted (the radio must be restarted).
     pub fw_assert: bool,
+    /// SAE ended with no valid response from the AP through all retries
+    /// (the only SAE failure that may fall back to WPA2-PSK in transition mode).
+    pub sae_silent: bool,
     pub msg: String,
 }
 
 impl Fail {
     pub fn new(reason: u8, msg: impl Into<String>) -> Fail {
-        Fail { reason, ieee_status: 0, ieee_reason: 0, fw_assert: false, msg: msg.into() }
+        Fail { reason, ieee_status: 0, ieee_reason: 0, fw_assert: false, sae_silent: false, msg: msg.into() }
     }
     pub fn status(mut self, s: u16) -> Fail { self.ieee_status = s; self }
     pub fn ieee_reason(mut self, r: u16) -> Fail { self.ieee_reason = r; self }
+    pub fn sae_silent(mut self) -> Fail { self.sae_silent = true; self }
     pub fn fw_assert(msg: impl Into<String>) -> Fail {
-        Fail { reason: reason::FW_ERROR, ieee_status: 0, ieee_reason: 0, fw_assert: true, msg: msg.into() }
+        Fail { reason: reason::FW_ERROR, ieee_status: 0, ieee_reason: 0, fw_assert: true, sae_silent: false, msg: msg.into() }
     }
     pub fn superseded() -> Fail { Fail::new(reason::SUPERSEDED, "preempted by a newer command") }
 }
@@ -111,6 +115,9 @@ pub trait Radio {
     fn signal(&mut self) -> Option<i8> { None }
     /// TX rate in kbit/s, 0 = unknown.
     fn tx_rate_kbps(&mut self) -> u32 { 0 }
+    /// The Transition Disable bitmap the AP sent in the handshake of the last
+    /// connect (`wifi_crypto::TD_WPA3_PERSONAL` = bit 0); 0 = none / unknown.
+    fn transition_disable(&mut self) -> u8 { 0 }
 }
 
 // ── the repr(C) table ───────────────────────────────────────────────────────
@@ -186,7 +193,7 @@ pub fn fail_to_k(f: &Fail) -> KWifiFail {
 pub fn fail_from_k(k: &KWifiFail) -> Fail {
     let n = (k.msg_len as usize).min(KFAIL_MSG);
     Fail {
-        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert != 0,
+        reason: k.reason, ieee_status: k.ieee_status, ieee_reason: k.ieee_reason, fw_assert: k.fw_assert != 0, sae_silent: false,
         msg: String::from_utf8_lossy(&k.msg[..n]).into_owned(),
     }
 }
