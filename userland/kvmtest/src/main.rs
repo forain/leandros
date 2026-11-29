@@ -1121,9 +1121,10 @@ unsafe fn ph_itssave() -> bool {
     let r = msi(c.vm, 0x10, 3);
     if r != 0 { return fail(n, b"MSI after reset must be dropped, got", r as u64); }
 
-    // Restore the tables, enable LPIs again (pending bits are read from PENDBASER now).
-    if !dev_attr(its, 4, 2, 0, 0) { return fail(n, b"ITS_RESTORE_TABLES errno", errno() as u64); }
+    // QEMU's order: the GICv3 comes back first (EnableLPIs=1 while no LPI exists), then the ITS tables.
+    // The LPIs RESTORE_TABLES creates must read their pending bit from PENDBASER themselves.
     if !dev_attr(g, 5, 0x0, 1, 4) { return fail(n, b"GICR_CTLR re-enable errno", errno() as u64); }
+    if !dev_attr(its, 4, 2, 0, 0) { return fail(n, b"ITS_RESTORE_TABLES errno", errno() as u64); }
     // The restored map must route the same MSI to the same LPI.
     let r = msi(c.vm, 0x10, 3);
     if r != 1 { return fail(n, b"MSI dev 0x10 ev 3 after restore must be delivered", r as u64); }

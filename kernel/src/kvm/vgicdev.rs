@@ -28,7 +28,8 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
         let mut done = 0;
         while done < buf.len() {
             let n = (4096 - (gpa as usize & 0xfff)).min(buf.len() - done);
-            let Some((hva, _)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
+            let Some((hva, slot)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
+            if slot.readonly() { return false; } // KVM_MEM_READONLY: kvm_write_guest refuses
             if unsafe { ua::copy_to_user(hva as usize, buf[done..].as_ptr(), n) } != 0 { return false; }
             gpa += n as u64;
             done += n;
