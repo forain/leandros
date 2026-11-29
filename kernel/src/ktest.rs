@@ -1156,9 +1156,9 @@ fn kmodkapi_l7a(t: &mut T) {
         let cfg: [u8; 9] = [9, 4, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0];
         let uvc_cfg: [u8; 9] = [9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0];
         t.check(usb::class::wants(&cfg, 0xdead, 0xbeef).is_none(), "vendor interface unwanted before register");
-        #[cfg(not(feature = "mod-usb-video-class"))]
+        #[cfg(feature = "drv-usb-video-class")]
         t.check(usb::class::wants(&uvc_cfg, 0x1234, 0x5678) == Some(0x0E), "built-in table wants video streaming");
-        #[cfg(feature = "mod-usb-video-class")]
+        #[cfg(not(feature = "drv-usb-video-class"))]
         t.check(usb::class::wants(&uvc_cfg, 0x1234, 0x5678).is_none(), "no built-in video driver: video streaming unwanted");
         t.check(usb::class::wants(&[9, 4, 0, 0, 0, 0x0E, 0x01, 0, 0], 1, 2).is_none(), "video control alone unwanted");
         let ids = [id(BUS_USB, 0xdead, 0xbeef, 0xDE_AD_00, 0xFF_FF_00)];

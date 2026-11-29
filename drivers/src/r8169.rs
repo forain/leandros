@@ -64,7 +64,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
 
-use crate::pci::{self, PciFunction};
+use crate::kenv::pci::{self, PciFunction};
+use crate::kenv::{firmware, irq, mm, netdev, sched};
 use crate::r8169_hw::{self as hw, ChipInfo, FwProgram, RxEvent, RxRing, TxRing};
 
 // ── registers ───────────────────────────────────────────────────────────────
@@ -229,16 +230,12 @@ const MAX_FRAME: usize = 1514;
 
 // ── logging ─────────────────────────────────────────────────────────────────
 
-extern "C" {
-    fn serial_print_str_raw(s: *const u8, len: usize);
-}
-
 fn log(msg: &str) {
     let mut s = String::with_capacity(msg.len() + 10);
     s.push_str("[r8169] ");
     s.push_str(msg);
     s.push('\n');
-    unsafe { serial_print_str_raw(s.as_ptr(), s.len()); }
+    crate::kenv::serial_raw(&s);
 }
 
 macro_rules! rlog { ($($a:tt)*) => { log(&format!($($a)*)) }; }
@@ -297,7 +294,7 @@ static INFO: Mutex<Option<Info>> = Mutex::new(None);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static IRQ_LINKCHG: AtomicU64 = AtomicU64::new(0);
 /// The link monitor parks here; every IntrStatus reader wakes it on LinkChg.
-pub static LINKMON: crate::netdev::LinkMon = crate::netdev::LinkMon::new();
+pub static LINKMON: netdev::LinkMon = netdev::LinkMon::new();
 /// Link-monitor cadence: while frames move, while TX is in flight (watchdog),
 /// during an RX-stall episode or when no interrupt is wired; otherwise (idle).
 const MON_FAST_MS: u64 = 250;
@@ -362,6 +359,8 @@ struct Rings {
 }
 
 static RINGS: Mutex<Option<Rings>> = Mutex::new(None);
+/// The driver thread has left its loop (true while none runs); module unload waits for it.
+static THREAD_DONE: AtomicBool = AtomicBool::new(true);
 /// Tally-counter DMA block (64 bytes, 64-byte aligned), physical.
 static TALLY_PHYS: AtomicU64 = AtomicU64::new(0);
 static TALLY_LOCK: Mutex<()> = Mutex::new(());
@@ -1307,20 +1306,20 @@ fn note_status(st: u16) {
 /// `hw::irq_service` for why the whole mask goes to 0: an enabled bit left
 /// latched would keep the interrupt condition asserted and no later event
 /// would raise another MSI (the 2026-10 PC RX stalls).
-extern "C" fn isr(_ctx: usize) -> crate::irq::IrqReturn {
+extern "C" fn isr(_ctx: usize) -> irq::IrqReturn {
     let base = BASE.load(Ordering::Relaxed);
-    if base == 0 { return crate::irq::IrqReturn::None; }
+    if base == 0 { return irq::IrqReturn::None; }
     let mut m = Mmio(base);
     let st = match hw::irq_service(&mut m) {
         Some(st) => st,
-        None => { IRQ_EMPTY.fetch_add(1, Ordering::Relaxed); return crate::irq::IrqReturn::None; }
+        None => { IRQ_EMPTY.fetch_add(1, Ordering::Relaxed); return irq::IrqReturn::None; }
     };
     IRQS.fetch_add(1, Ordering::Relaxed);
     if st & INT_RX_OK != 0 { IRQ_RX.fetch_add(1, Ordering::Relaxed); }
     note_status(st);
     // Always: the mask is 0 now and only the daemon turns it back on.
-    crate::netdev::kick_from_irq();
-    crate::irq::IrqReturn::Handled
+    netdev::kick_from_irq();
+    irq::IrqReturn::Handled
 }
 
 // ── probe ───────────────────────────────────────────────────────────────────
@@ -1459,7 +1458,7 @@ pub fn init(cmdline: &str) {
     let irq_desc = if !hwst.opts.msi {
         String::from("none (r8169.msi=0, polled)")
     } else {
-        match crate::irq::request_msi(func, isr, 0) {
+        match irq::request_msi(func, isr, 0) {
             Ok(h) => {
                 let v = h.vector();
                 core::mem::forget(h);
@@ -1483,7 +1482,9 @@ pub fn init(cmdline: &str) {
     });
     PRESENT.store(true, Ordering::SeqCst);
 
-    if sched::kthread::spawn("r8169", move || driver_thread(hwst)).is_none() {
+    THREAD_DONE.store(false, Ordering::SeqCst);
+    if sched::kthread::spawn("r8169", move || { driver_thread(hwst); THREAD_DONE.store(true, Ordering::SeqCst); }).is_none() {
+        THREAD_DONE.store(true, Ordering::SeqCst);
         log("could not start the driver thread; NIC stays down");
     }
 }
@@ -1522,14 +1523,14 @@ fn load_firmware(hw: &mut Hw) -> String {
     if hw.opts.fw == FwMode::Off { return format!("{} skipped (r8169.fw=0)", name); }
     let wait_s = if hw.opts.fw == FwMode::On { 120 } else { 30 };
     let t0 = now_ms();
-    while !crate::firmware::root_ready() {
+    while !firmware::root_ready() {
         if now_ms() - t0 > wait_s * 1000 {
             return format!("{} not loaded: root filesystem not mounted within {} s", name, wait_s);
         }
         msleep(250);
     }
     let path = format!("/lib/firmware/{}", name);
-    let fw = match crate::firmware::request_firmware(&path, 256 * 1024) {
+    let fw = match firmware::request_firmware(&path, 256 * 1024) {
         Ok(f) => f,
         Err(e) => return format!("{} not loaded ({:?}); continuing without it", path, e),
     };
@@ -1579,6 +1580,7 @@ impl StatsSnap {
 fn driver_thread(mut hw: Hw) {
     let fw_msg = load_firmware(&mut hw);
     rlog!("firmware: {}", fw_msg);
+    if sched::kthread::should_stop() { return; }
     hw.up();
     let id = hw.phy_id();
     if let Some(i) = INFO.lock().as_mut() { i.fw = fw_msg; i.phy_id = id; }
@@ -1615,6 +1617,7 @@ fn driver_thread(mut hw: Hw) {
     let mut traffic = (RX_PKTS.load(Ordering::Relaxed), TX_PKTS.load(Ordering::Relaxed));
     loop {
         LINKMON.wait(&mut mon_seen, period);
+        if sched::kthread::should_stop() { break; }
         {
             let t = (RX_PKTS.load(Ordering::Relaxed), TX_PKTS.load(Ordering::Relaxed));
             let busy = t != traffic || tx_stall_since.is_some() || episode.is_some() || !irq_active();
@@ -1658,14 +1661,14 @@ fn driver_thread(mut hw: Hw) {
                                   now - rx_still_since, n, diag);
                             episode = Some((1, now));
                         }
-                        crate::netdev::kick();
+                        netdev::kick();
                     } else if !matches!(episode, Some((2, _))) {
                         let n = RX_STALL_SOFT.fetch_add(1, Ordering::Relaxed) + 1;
                         let dump = hw.mac_dump();
                         let st = hw.m.r16(INTR_STATUS);
                         if st != 0 && st != 0xffff { hw.m.w16(INTR_STATUS, st); note_status(st); }
                         if irq_active() { hw.m.w16(INTR_MASK, IRQ_EN.load(Ordering::Relaxed)); }
-                        crate::netdev::kick();
+                        netdev::kick();
                         rlog!("RX stall: no frame delivered for {} ms while the chip dropped frames: {}; acked IntrStatus {:04x} and re-armed the mask (soft recovery #{}): {}",
                               now - rx_still_since, diag, st, n, dump);
                         episode = Some((2, now));
@@ -1677,7 +1680,7 @@ fn driver_thread(mut hw: Hw) {
                         rlog!("RX stall persists after the soft recovery ({} ms without a frame): {}; resetting the chip (rx reset #{}): {}",
                               now - rx_still_since, diag, n, hw.mac_dump());
                         hw.reset_datapath();
-                        crate::netdev::kick();
+                        netdev::kick();
                         episode = None;
                         rx_still_since = now_ms();
                         ovf_base = IRQ_RX_OVERFLOW.load(Ordering::Relaxed) + IRQ_RX_FIFO.load(Ordering::Relaxed);
@@ -1782,6 +1785,38 @@ pub fn shutdown() -> Option<String> {
     m.w8(CHIP_CMD, CMD_RESET);
     let ok = m.wait("ChipCmd reset", 100, 100, false, |m| m.r8(CHIP_CMD) & CMD_RESET != 0);
     Some(format!("r8169: interrupts masked, RX/TX off, chip reset {}", if ok { "done" } else { "NOT done in 10 ms" }))
+}
+
+/// Module unload (rmmod), run with bus mastering still on: data path off, wait (bounded) for the driver
+/// thread to leave its loop so nothing re-enables RX/TX, then the `shutdown` quiesce (interrupts masked,
+/// RX/TX off, chip reset). `None` when the driver never bound a NIC.
+#[allow(dead_code)]
+pub fn unload_quiesce() -> Option<String> {
+    if BASE.load(Ordering::Acquire) == 0 { return None; }
+    RUNNING.store(false, Ordering::SeqCst);
+    LINKMON.notify();
+    let mut waited = 0u32;
+    while !THREAD_DONE.load(Ordering::SeqCst) && waited < 3000 { msleep(1); waited += 1; LINKMON.notify(); }
+    if !THREAD_DONE.load(Ordering::SeqCst) { log("unload: driver thread still running after 3 s; quiescing anyway"); }
+    shutdown()
+}
+
+/// Module unload only: give the descriptor pages, the RX/TX buffer pages and the tally page back to the
+/// page allocator. Call after `unload_quiesce()` (DMA engine stopped). Returns pages freed.
+#[allow(dead_code)]
+pub fn free_rings() -> usize {
+    let mut n = 0;
+    let t = TALLY_PHYS.swap(0, Ordering::SeqCst);
+    if t != 0 { mm::buddy::free(t as usize, 0); n += 1; }
+    let Some(r) = RINGS.lock().take() else { return n };
+    let per_page = 4096 / BUF_SIZE;
+    mm::buddy::free(r.rx_desc_phys as usize, 0);
+    mm::buddy::free(r.tx_desc_phys as usize, 0);
+    n += 2;
+    for bufs in [&r.rx_buf_phys, &r.tx_buf_phys] {
+        for chunk in bufs.chunks(per_page) { mm::buddy::free(chunk[0] as usize, 0); n += 1; }
+    }
+    n
 }
 
 /// A Realtek NIC was found and set up (the link may still be down).

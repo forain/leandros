@@ -118,6 +118,8 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `VIRTIO_SND` | `virtio-snd` | sound kapi |
 | `HDA` | `hda` | Intel HD Audio, playback + capture + jack |
 | `E1000E` | `e1000e` | netdev, irq, wait, pm |
+| `ENA` | `ena` | netdev, MSI-X, pm; PCI 1d0f:ec20/ec21/0ec2/1ec2 |
+| `R8169` | `r8169` | netdev, MSI, firmware request, pm; PCI 10ec:8168/8161/8136/8169/8167 |
 | `USB_VIDEO_CLASS` | `uvc` | v4l2 camera, USB ctrl/isoch pipes |
 | `NVME` | `nvme` | block kapi, in BOOT |
 | `VIRTIO_BLK` | `virtio-blk` | block kapi, first in BOOT |

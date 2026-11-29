@@ -102,6 +102,7 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 - **Laptop SSH came up late on two 2026-10 boots** (not reproduced in ten later boots; watch).
 - **Batocera Pi wired DHCP after a LeandrOS warm reboot** (not reproduced, watch): 2 of 2 tryboot round trips on 2026-11-28 kept wired eth0 192.168.2.120; the one failure on 11-27 was likely transient; reopen if it recurs.
 - **r8169 RX stalls/chip resets on the PC**: ISR-mask fix needs PC confirmation (R8169 as a loadable module also deferred).
+- **r8169 RX stalls/chip resets on the PC**: ISR-mask fix needs PC confirmation (R8169 =m builds and loads in QEMU with no device; not yet tried on the real NIC, where the module cannot reach config offsets >= 0x100 and takes the CSI path).
 - **One permanent COSMIC patch** (`ports/cosmic-comp/0001-toplevel-info-weak-window.patch`) until upstream has an equivalent (checked 2026-11-13: pop-os/cosmic-comp#2084 and Smithay#1562 still OPEN, PR #2095 closed unmerged - patch stays).
 - **Real-PC (RTX 3070) verification deferred ~1 month** (user, 2026-10-24).
 - **XWayland, accountsservice, hotplug, multi-seat** are explicitly out of scope.
@@ -122,3 +123,5 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 - Every port/container script takes its Alpine release from `ports/alpine/toolchain.lock` via `scripts/lib/alpine-release.sh`; bumping `alpine-lock.py refresh` moves them all. Mesa 25.3.6 ship-set rebuilt on 3.24 (3 LeandrOS patches apply clean); gst-pipewire vendored sources rebased to 1.6.8 (build fails loudly if Alpine's pipewire moves).
 - Open: the aarch64 ship-set on 3.24 was built under qemu-user; real-GPU (laptop/PC/Pi) runs of the 3.24 stage not done.
 - reboot/restart/poweroff now run the dma_shutdown Device-stage hooks (lane/rebootshut; device trial via device-update.sh pending)
+- brtest nftnat_nonat_ident flake (lane/brflake 2026-11-28): the check read conntrack after the netns child exited, racing the async veth forget() that purges its entries; the test now polls for the identity entry while the child lives
+- **kmodnet 2026-11-29**: ENA and R8169 are tristate (modules/ena, modules/r8169; smoke in kmodsuite, no QEMU hardware for either). The old `UVC` bool gated nothing and is gone; `USB_VIDEO_CLASS` is the only UVC switch. Open: WIFI_SIM stays bool (it claims the built-in virtio-net at boot and drives the kernel-side wifi manager); `USB_VIDEO_CLASS` now has `drv-usb-video-class` (y builds uvc in, m builds modules/uvc only, n neither).

@@ -49,14 +49,19 @@ config E1000E
 	default y
 
 config ENA
-	bool "Amazon ENA (AWS EC2 Nitro Ethernet)"
+	tristate "Amazon ENA (AWS EC2 Nitro Ethernet)"
 	depends on PCI
 	default y
+	help
+	  =m builds modules/ena, loaded by the PCI alias 1d0f:ec20/ec21/0ec2/1ec2.
 
 config R8169
-	bool "Realtek r8169"
+	tristate "Realtek r8169"
 	depends on PCI
 	default y
+	help
+	  =m builds modules/r8169, loaded by the PCI alias 10ec:8168/8161/8136/8169/8167. The PHY firmware
+	  patch is requested from the mounted root, as for =y.
 
 config IWLWIFI
 	tristate "Intel iwlwifi"
@@ -69,6 +74,9 @@ config WIFI_SIM
 	depends on VIRTIO_NET=y
 	select WIFI_STACK
 	default y
+	help
+	  Stays built in: it takes over the built-in virtio-net marked with the simulator OUI while the NICs
+	  register at boot and drives the kernel-side Wi-Fi manager directly, which a module cannot do.
 
 config MACB
 	tristate "Cadence macb (Pi 5 RP1 Ethernet)"

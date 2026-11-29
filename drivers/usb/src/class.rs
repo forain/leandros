@@ -60,7 +60,7 @@ pub struct Driver {
 }
 
 /// Built-in drivers: video streaming interfaces (class 0x0E, subclass 0x02) go to uvc.
-#[cfg(not(feature = "uvc-module"))]
+#[cfg(feature = "uvc")]
 static BUILTIN: [Driver; 1] = [Driver {
     owner: KmodId(0),
     ids: &[IdEntry { vid: 0xffff, pid: 0xffff, class: 0x0E_02_00, mask: 0xFF_FF_00 }],
@@ -68,8 +68,8 @@ static BUILTIN: [Driver; 1] = [Driver {
     detach: Some(crate::uvcenv::class_detach),
     ctx: 0,
 }];
-/// CONFIG_USB_VIDEO_CLASS=m or n: video interfaces go to the uvc module (or nobody).
-#[cfg(feature = "uvc-module")]
+/// CONFIG_USB_VIDEO_CLASS=m or =n: video interfaces go to the uvc module (or nobody).
+#[cfg(not(feature = "uvc"))]
 static BUILTIN: [Driver; 0] = [];
 
 static MODULES: Mutex<Vec<Driver>> = Mutex::new(Vec::new());
