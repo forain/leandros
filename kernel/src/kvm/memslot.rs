@@ -42,6 +42,8 @@ fn sync_icache() {
 impl Vm {
     /// KVM_SET_USER_MEMORY_REGION. No mapping happens here; stage 2 fills lazily.
     pub(super) fn set_memory_region(&self, r: &KvmUserspaceMemoryRegion) -> isize {
+        // Linux `slots_lock`: the slot update and the dirty-bitmap update are one critical section.
+        let _g = self.slots_lock.lock();
         let change = self.slots.lock().set(r, 1u64 << self.ipa_bits);
         let id = (r.slot & 0xffff) as usize;
         match change {

@@ -1138,6 +1138,10 @@ unsafe fn ph_dirtylog_one(n: &[u8], manual: bool) -> bool {
     // no logging yet: no bitmap
     if let Err(e) = dirty_get(&c, 0) { if e != ENOENT { return fail(n, b"GET_DIRTY_LOG without logging, errno (want ENOENT)", e as u64); } }
     else { return fail(n, b"GET_DIRTY_LOG without logging succeeded", 0); }
+    // no memslot at all: ENOENT (Linux); an address-space id or slot id out of range: EINVAL
+    match dirty_get(&c, 5) { Err(e) if e == ENOENT => {} _ => return fail(n, b"GET_DIRTY_LOG on a missing memslot must be ENOENT", 0) }
+    match dirty_get(&c, 0x10000) { Err(e) if e == 22 => {} _ => return fail(n, b"GET_DIRTY_LOG with as_id != 0 must be EINVAL", 0) }
+    match dirty_get(&c, 0xffff) { Err(e) if e == 22 => {} _ => return fail(n, b"GET_DIRTY_LOG with slot id out of range must be EINVAL", 0) }
     if manual {
         let cap = EnableCap { cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 as u32, flags: 0, args: [1, 0, 0, 0], pad: [0; 64] };
         if ioctl(c.vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { return fail(n, b"ENABLE_CAP(MANUAL_PROTECT2) errno", errno() as u64); }
@@ -1148,7 +1152,7 @@ unsafe fn ph_dirtylog_one(n: &[u8], manual: bool) -> bool {
     // pages 2 and 6 are mapped writable before logging starts: enabling it must write-protect them
     if !dirty_round(n, &c, pages(&[2, 6])) { return false; }
     if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
-    match dirty_get(&c, 9) { Err(e) if e == EINVAL => {} _ => return fail(n, b"GET_DIRTY_LOG(slot 9) must be EINVAL", 0) }
+    match dirty_get(&c, 9) { Err(e) if e == ENOENT => {} _ => return fail(n, b"GET_DIRTY_LOG(slot 9) must be ENOENT (no memslot)", 0) }
     if !want_dirty(n, &c, b"fresh log", 0) { return false; }
     if !dirty_round(n, &c, pages(&[2])) { return false; }
     if !want_dirty(n, &c, b"write to a page mapped before logging", pages(&[2])) { return false; }

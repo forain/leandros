@@ -36,6 +36,8 @@ pub struct Vm {
     pub as_root: usize,
     pub ipa_bits: u32,
     pub slots: Mutex<SlotTable>,
+    /// Serializes `set_memory_region` (slot table + dirty bitmap), like Linux `slots_lock`.
+    pub slots_lock: Mutex<()>,
     /// Dirty bitmap per memslot id (`Some` while the slot has LOG_DIRTY_PAGES; `dirty.rs`).
     pub dirty: Mutex<[Option<Vec<u64>>; KVM_NR_MEMSLOTS as usize]>,
     /// KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 enabled: GET_DIRTY_LOG does not clear/protect.
@@ -115,7 +117,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), s2: Mutex::new(s2), vmid: Mutex::new(slot),
+        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), s2: Mutex::new(s2), vmid: Mutex::new(slot),
         vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });

@@ -4,9 +4,14 @@
 //! A logging slot keeps one bit per page in `Vm::dirty`. Enabling logging (and every
 //! GET_DIRTY_LOG without manual protect) write-protects the slot's stage-2 leaves; the
 //! next guest write takes a permission fault, `Vm::fault` maps the page writable and
-//! sets the bit (`mark_dirty`). The protect happens before the bitmap snapshot, so a
-//! page written between the two is reported by the next call, never lost.
-//! Not logged: writes the kernel makes to guest memory itself (vGIC/ITS tables).
+//! sets the bit (`mark_dirty`). GET_DIRTY_LOG follows Linux `kvm_get_dirty_log_protect`:
+//! snapshot+clear the bitmap under the dirty lock, THEN write-protect, TLBI, copy to user.
+//! (Protecting first would lose a page: a vCPU write between protect and snapshot maps the
+//! page writable and sets the bit, the snapshot clears it, and the page stays writable so
+//! later writes never fault.) A page written after the snapshot but before the protect is in
+//! this round's snapshot, and userspace copies page contents only after the ioctl returns.
+//! Not logged yet: kernel writes to guest memory (vGIC/ITS tables). `VmMem` has no write
+//! path today; the one that adds it must call `mark_dirty` for every page it touches.
 use super::*;
 use ::kvm::memslot::Slot;
 
@@ -18,7 +23,7 @@ impl Vm {
     pub(super) fn sync_dirty_bitmap(&self, id: usize, slot: Option<Slot>) {
         let mut d = self.dirty.lock();
         match slot {
-            Some(s) if s.logging() => if d[id].is_none() { d[id] = Some(alloc::vec![0u64; words(s.pages())]); },
+            Some(s) if s.logging() => if d[id].as_ref().map_or(true, |b| b.len() != words(s.pages())) { d[id] = Some(alloc::vec![0u64; words(s.pages())]); },
             _ => d[id] = None,
         }
     }
@@ -34,7 +39,7 @@ impl Vm {
         let Some((id, s)) = self.slots.lock().find_gpa(ipa) else { return };
         if !s.logging() { return; }
         let pg = ((ipa - s.gpa) >> 12) as usize;
-        if let Some(b) = self.dirty.lock()[id].as_mut() { b[pg / 64] |= 1u64 << (pg % 64); }
+        if let Some(w) = self.dirty.lock()[id].as_mut().and_then(|b| b.get_mut(pg / 64)) { *w |= 1u64 << (pg % 64); }
     }
 
     fn logging_slot(&self, slot: u32) -> Result<(usize, Slot), isize> {
@@ -42,7 +47,7 @@ impl Vm {
         let id = (slot & 0xffff) as usize;
         if id >= KVM_NR_MEMSLOTS as usize { return Err(-22); }
         match self.slots.lock().get(id) {
-            None => Err(-22),
+            None => Err(-2), // ENOENT: no memslot (Linux: !memslot || !dirty_bitmap)
             Some(s) if !s.logging() => Err(-2), // ENOENT: no dirty bitmap
             Some(s) => Ok((id, s)),
         }
@@ -51,15 +56,17 @@ impl Vm {
     pub(super) fn get_dirty_log(&self, l: &KvmDirtyLog) -> isize {
         let (id, s) = match self.logging_slot(l.slot) { Ok(x) => x, Err(e) => return e };
         let manual = self.manual_protect.load(Ordering::Acquire);
-        // Protect first, snapshot second (see the module comment).
-        if !manual { self.write_protect(s.gpa, s.size); }
+        let nw = words(s.pages());
+        // (a) snapshot and clear under the dirty lock, (b) protect, (c) TLBI (inside write_protect), (d) copy.
         let snap: Vec<u64> = {
             let mut d = self.dirty.lock();
             let Some(b) = d[id].as_mut() else { return -2 };
-            let c = b.clone();
+            if b.len() != nw { return -22; }
+            let c = b[..nw].to_vec();
             if !manual { b.iter_mut().for_each(|w| *w = 0); }
             c
         };
+        if !manual { self.write_protect(s.gpa, s.size); }
         if unsafe { ua::copy_to_user(l.dirty_bitmap as usize, snap.as_ptr() as *const u8, snap.len() * 8) } != 0 {
             // Put the bits back so a retry still sees them.
             if !manual { if let Some(b) = self.dirty.lock()[id].as_mut() { for (w, o) in b.iter_mut().zip(&snap) { *w |= *o; } } }
@@ -83,11 +90,13 @@ impl Vm {
         {
             let mut d = self.dirty.lock();
             let Some(b) = d[id].as_mut() else { return -2 };
+            if b.len() != words(npages) { return -22; }
             for (i, w) in user.iter().enumerate() {
                 let mut m = *w;
                 let rem = num - (i as u64) * 64;
                 if rem < 64 { m &= (1u64 << rem) - 1; }
-                b[first as usize / 64 + i] &= !m;
+                let Some(bw) = b.get_mut(first as usize / 64 + i) else { return -22 };
+                *bw &= !m;
                 while m != 0 {
                     let bit = m.trailing_zeros() as u64;
                     protect.push(s.gpa + ((first + i as u64 * 64 + bit) << 12));
