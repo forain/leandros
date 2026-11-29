@@ -19,7 +19,7 @@ WINDOW = {"aarch64": 0xfffffe0000000000, "x86_64": 0xffffffff90000000}
 WINDOW_SIZE = 0x10000000
 NSLOTS = WINDOW_SIZE // SLOT
 RESERVED_FROM = NSLOTS - 2  # 1022-1023: ktest/testblob
-ALLOW_DEPS = {"netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "kmod-gpu", "spin", "bitflags", "leandros-lib",
+ALLOW_DEPS = {"nvidia-rm", "netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "kmod-gpu", "spin", "bitflags", "leandros-lib",
               "lock_api", "scopeguard"}
 FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot"]
 FLAG_SOFTFLOAT_CHECKED, FLAG_PERMANENT, FLAG_UNLOADABLE = 1, 2, 4
@@ -70,7 +70,34 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, **kw)
 
 
-def check_lib(arch, crate, spec, archive, nm):
+# Strong symbols a module's staticlib and a linked-in foreign archive (libnvrm.a) may both define: the libc-like
+# mem helpers (compiler_builtins' `memcpy` and friends vs the C glue's own). lld takes the first definition from the
+# staticlib; the archive member is only pulled in when it is needed for something else, and then the link fails with
+# a duplicate-symbol error, so a NEW overlap must be looked at, not silently allowed.
+ALLOW_DUP = {"memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "strcmp", "strncmp", "strcpy", "strncpy"}
+
+
+def nm_symbols(nm, archive):
+    r = run([nm, "-P", archive])
+    if r.returncode:
+        die("symbols", f"nm failed on {archive}: {r.stderr.strip()[:200]}")
+    defined, weak, undef = set(), set(), set()
+    for ln in r.stdout.splitlines():
+        p = ln.split()
+        if len(p) < 2 or ln.endswith(":"):
+            continue
+        sym, ty = p[0], p[1]
+        if ty in ("U", "w", "v"):
+            undef.add(sym)
+        elif ty in ("W", "V"):
+            weak.add(sym)
+            defined.add(sym)
+        elif ty not in ("a", "N", "n", "-"):
+            defined.add(sym)
+    return defined, weak, undef
+
+
+def check_lib(arch, crate, spec, archive, nm, extra=()):
     env = dict(os.environ, RUSTFLAGS="")
     r = subprocess.run(["cargo", "tree", "-p", crate, "-e", "normal", "--prefix", "none", "--target", spec,
                         "-Zjson-target-spec"], capture_output=True, text=True, cwd=ROOT, env=env)
@@ -100,6 +127,18 @@ def check_lib(arch, crate, spec, archive, nm):
             defined.add(sym)
             if legacy.match(sym) or v0.match(sym):
                 die("duplicate-global", f"defined symbol `{sym}` belongs to a kernel crate")
+    # Foreign archives linked into the module (modules/<name>/link-extra): their definitions satisfy the staticlib's
+    # undefined symbols and vice versa; what is left must be a kapi_ export. Strong overlaps are refused.
+    for ar in extra:
+        edef, eweak, eundef = nm_symbols(nm, ar)
+        dup = (defined & edef) - eweak - ALLOW_DUP
+        if dup:
+            die("duplicate-global", f"{os.path.basename(ar)} and the module both define: {', '.join(sorted(dup)[:8])}")
+        for sym in edef:
+            if legacy.match(sym) or v0.match(sym):
+                die("duplicate-global", f"{os.path.basename(ar)} defines `{sym}`, which belongs to a kernel crate")
+        undef |= eundef
+        defined |= edef
     # weak-undefined that is also defined elsewhere is fine; the difference is what must be kapi_
     for sym in sorted(undef - defined):
         if not sym.startswith("kapi_"):
@@ -285,7 +324,8 @@ def main():
         base, size = slot(a[1], a[2])
         print(f"{base:#x} {size:#x}")
     elif a[0] == "lib":
-        check_lib(*a[1:6])
+        extra = [a[i + 1] for i, x in enumerate(a) if x == "--extra-archive"]
+        check_lib(*[x for x in a[1:6] if not x.startswith("--")], extra=extra)
     elif a[0] == "elf":
         alias = a[a.index("--alias") + 1] if "--alias" in a else None
         post_elf(a[1], a[2], a[3], a[4], a[5], alias)

@@ -27,6 +27,8 @@ if [[ " $extra " == *" all "* ]]; then
         x86_64) skip=" v3d " ;;   # Pi 5 V3D (driver module gated on aarch64)
         *)      skip=" " ;;
     esac
+    # nvidia needs NVIDIA's libnvrm.a (ports/openrm): only with KMOD_OPENRM=1 (it is also skipped when the archive is absent).
+    [[ "${KMOD_OPENRM:-}" == 1 ]] || skip="$skip""nvidia "
     for d in "$ROOT"/modules/*/Cargo.toml; do
         m="$(basename "$(dirname "$d")")"; m="${m//-/_}"
         case "$m" in kmbad_*) continue;; esac
@@ -69,11 +71,32 @@ HOST="$(rustc -vV | sed -n 's/^host: //p')"
 RUSTFLAGS= cargo build -q -p kmod-elf --example kmodcheck --target "$HOST" --target-dir "$ROOT/target/kmod-host" --release
 CHECK="$ROOT/target/kmod-host/$HOST/release/examples/kmodcheck"
 
+# resolve_extra <arch> <archive-name>: path of a foreign archive named in modules/<dash>/link-extra (OpenRM cache), or fail.
+resolve_extra() {
+    local a="$1" n="$2" d
+    for d in "${NVRM_LIB_DIR:-}" "${OPENRM_CACHE:-$HOME/.cache/leandros/openrm}/build-$a"; do
+        [[ -n "$d" && -f "$d/$n" ]] && { echo "$d/$n"; return 0; }
+    done
+    return 1
+}
+
 build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying why on stderr
-    local name="$1" dash base size feat lib v elf id d
+    local name="$1" dash base size feat lib v elf id d extra_ar
     dash="${name//_/-}"
     [[ -f "$ROOT/modules/$dash/Cargo.toml" ]] || { echo "kmod-build: no module crate modules/$dash" >&2; return 1; }
     read -r base size < <(python3 "$HERE/kmodpost.py" slot "$arch" "$name") || { echo "kmod-build: $name has no slot (modules/SLOTS)" >&2; return 1; }
+    # Foreign archives linked after the module's staticlib (modules/<dash>/link-extra). A host without them
+    # (no OpenRM) skips the module: not a failure.
+    extra_ar=()
+    if [[ -f "$ROOT/modules/$dash/link-extra" ]]; then
+        local an ap
+        for an in $(sed 's/#.*//' "$ROOT/modules/$dash/link-extra"); do
+            if ! ap="$(resolve_extra "$arch" "$an")"; then
+                echo "kmod-build: $name ($arch) SKIPPED: $an not found (set NVRM_LIB_DIR or build ports/openrm)"; return 0
+            fi
+            extra_ar+=("$ap")
+        done
+    fi
     echo "kmod-build: $name ($arch) slot $base size $size"
     # Board-specific modules (sdhci): the crate features mirror the kernel build's board.
     feat=""
@@ -87,12 +110,14 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
     fi
     lib="$ROOT/target/kmod-build/$arch-unknown-kernel/release/libkmod_${name}.a"
     [[ -f "$lib" ]] || { echo "kmod-build: $lib missing" >&2; return 1; }
-    python3 "$HERE/kmodpost.py" lib "$arch" "kmod-$dash" "$SPEC" "$lib" "$NM" || return 1
+    local xp=() xa
+    for xa in ${extra_ar[@]+"${extra_ar[@]}"}; do xp+=(--extra-archive "$xa"); done
+    python3 "$HERE/kmodpost.py" lib "$arch" "kmod-$dash" "$SPEC" "$lib" "$NM" ${xp[@]+"${xp[@]}"} || return 1
     for v in "${variants[@]}"; do
         elf="$OUT/$v-$name.elf"
         "$LLD" -flavor gnu -static -nostdlib --gc-sections -z max-page-size=4096 -z norelro --build-id=none \
             --no-undefined -T "$HERE/kmod.ld" --defsym=SLOT_BASE="$base" --defsym=SLOT_SIZE="$size" \
-            "$OUT/ksyms-$v.ld" -u kmod_init -e kmod_init "$lib" -o "$elf" 2>"$OUT/ld-$name.log" \
+            "$OUT/ksyms-$v.ld" -u kmod_init -e kmod_init "$lib" ${extra_ar[@]+"${extra_ar[@]}"} -o "$elf" 2>"$OUT/ld-$name.log" \
             || { grep -E 'undefined symbol' "$OUT/ld-$name.log" | sort -u | head -n 10 >&2; echo "kmod-build: link of $name ($v) failed" >&2; return 1; }
         id="$(bid_of $v)"
         d="$OUT/initrd/lib/modules/$id"

@@ -1,0 +1,4 @@
+# Extra archives kmod-build.sh links after the module's staticlib (one per line).
+# nvrm = libnvrm.a from ports/openrm/build.sh, found in $NVRM_LIB_DIR, else $OPENRM_CACHE/build-x86_64,
+# else ~/.cache/leandros/openrm/build-x86_64. The module is skipped (not an error) when it is absent.
+libnvrm.a

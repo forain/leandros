@@ -456,6 +456,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-nvidia"
+version = "0.1.0"
+dependencies = [
+ "kmod-abi",
+ "kmod-gpu",
+ "kmod-kapi",
+ "kmod-rt",
+ "nvidia-rm",
+ "spin",
+]
+
+[[package]]
 name = "kmod-nvme"
 version = "0.1.0"
 dependencies = [
@@ -672,6 +684,9 @@ name = "nvidia-rm"
 version = "0.1.0"
 dependencies = [
  "drivers",
+ "kmod-abi",
+ "kmod-gpu",
+ "kmod-kapi",
  "mm",
  "sched",
  "spin",

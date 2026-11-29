@@ -1,5 +1,5 @@
 # <name> <first_slot> <nslots>  (slot = 256 KiB; slots 1022-1023 are reserved for ktest/testblob)
-# Names are the underscore form of the crate (modules/<dash-name>). Next free: 314.
+# Names are the underscore form of the crate (modules/<dash-name>). Next free: 384 (nvidia holds 384-447; 317-319, 328-383 are free).
 hello 0 1
 virtio_rng 4 4
 e1000e 8 16
@@ -28,3 +28,4 @@ kmbad_reload 313 1
 kmbad_thread 314 1
 kmbad_freectx 315 1
 kmbad_leak 316 1
+nvidia 384 64
