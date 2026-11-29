@@ -1846,6 +1846,7 @@ fn wpa3_selftest(t: &mut T) {
     let r = do_connect(connect_params(42, "SimTr", akm::AUTO, "tr-pass-1234", 12));
     let first_sae = r.is_ok() && mgr().state().akm == akm::SAE;
     let _ = disconnect(true);
+    PMKSA.lock().clear(); // a cached PMK would skip the exchange altogether
     with_sim(|s| for a in s.aps.iter_mut() { if a.ssid == b"SimTr" { a.sae_broken = true; } });
     let r = do_connect(connect_params(43, "SimTr", akm::AUTO, "tr-pass-1234", 12));
     t.check("sae-sticky-no-fallback", first_sae && r.is_err() && mgr().state().akm != akm::PSK, alloc::format!("first {} then {:?}", first_sae, r));
