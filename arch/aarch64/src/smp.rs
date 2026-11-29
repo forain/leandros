@@ -185,6 +185,7 @@ pub static mut AP_BOOT_PARAMS: ApBootParams = ApBootParams {
 
 // KVM_VHE selects the AP stub's EL2 behaviour: 0 = drop to EL1 (default
 // builds, unchanged), 1 = stay at EL2 with VHE when the CPU has it.
+core::arch::global_asm!(".equ EL2_STUB_N, {n}", n = const MAX_CPUS);
 #[cfg(feature = "kvm")]
 core::arch::global_asm!(".equ KVM_VHE, 1");
 #[cfg(not(feature = "kvm"))]
@@ -275,7 +276,12 @@ aarch64_ap_entry:
     mov   x4, #3                  // CNTHCTL: EL1PCTEN | EL1PCEN
     msr   cnthctl_el2, x4
     msr   cntvoff_el2, xzr
-    mov   x4, #0x32ff             // CPTR_EL2: nVHE RES1, no traps
+    mov   x4, #0x33ff             // CPTR_EL2: nVHE RES1 (TZ too), no traps
+    mrs   x5, id_aa64pfr0_el1
+    ubfx  x5, x5, #32, #4
+    cbz   x5, 4f
+    bic   x4, x4, #0x100          // SVE: TZ clear
+4:
     mrs   x5, id_aa64pfr1_el1
     ubfx  x5, x5, #24, #4
     cbz   x5, 5f
@@ -392,8 +398,11 @@ aarch64_ap_entry_high:
     // kexec (hyp::stub_present). Slot ap_idx + 1 (CPU 0 is the BSP).
     adrp  x1,  EL2_STUB
     add   x1,  x1, :lo12:EL2_STUB
+    cmp   x0,  #(EL2_STUB_N - 2)
+    b.hi  6f                      // beyond the table: no flag
     add   x1,  x1, x0
     strb  w21, [x1, #1]
+6:
 
     // Load this AP's kernel stack (HHDM virtual) from the table.
     adrp  x1,  ap_stack_table

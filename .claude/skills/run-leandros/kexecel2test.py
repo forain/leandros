@@ -9,7 +9,8 @@ Needs BOTH kernels in the image: /boot/kexec (default, non-KVM) and /boot/kexec-
 `BUILD_KVM_SIBLING=1 ./scripts/build-all.sh` sibling, target/final-aarch64/kernel-direct-kvm).
 Chains (each hop is a `kexec -l` + `kexec -e` over the serial console):
   A  non-KVM -> KVM -> KVM -> non-KVM -> KVM        handover stub, vhe, vhe, stub
-  P  the same with kexec.cpu_off=0 (the Pi park route: APs switch to EL2 themselves)
+  P  the same with kexec.cpuoff=0 (the Pi park route: APs switch to EL2 themselves; asserted via the
+     '[KEXEC] secondaries: park loop' line of every kernel that booted with the knob)
   F1 virtualization=off: non-KVM -> KVM -> non-KVM  handover none, EL1, SMP intact
   F2 kexec.el2=0 knob: non-KVM -> non-KVM -> KVM    forced fallback, KVM kernel at EL1
   F3 Limine first boot (EL1 entry, no stub) -> KVM: fallback, EL1. NB: a non-KVM Limine kernel
@@ -94,7 +95,7 @@ class Chain:
         _, out = guest("grep -c '^processor' /proc/cpuinfo")
         return out.split()[-1:] == ["4"]
 
-    def hop(self, kernel, append, want_handover, want_el, kvm_gen):
+    def hop(self, kernel, append, want_handover, want_el, kvm_gen, want_park=False):
         """kexec -l kernel; kexec -e; assert the old kernel's handover line and the new `[el]` line."""
         self.gen += 1
         marker = f"kexec.gen={self.gen}"
@@ -116,6 +117,9 @@ class Chain:
             check(f"{tag}: new kernel logs '[el] {want_el}'", f"[el] {want_el}" in lg, el_seen)
         else:  # a non-KVM kernel at EL1 without a stub prints no [el] line
             check(f"{tag}: new kernel is at EL1 without a stub", "(EL2 stub)" not in lg and "EL2 (VHE)" not in lg, el_seen)
+        if want_park:
+            check(f"{tag}: old kernel took the park route", "[KEXEC] secondaries: park loop" in lg,
+                  " ".join(re.findall(r"secondaries: [^\n]*", lg)) or "no secondaries line")
         check(f"{tag}: 4 CPUs online", self.cpus())
         if kvm_gen:
             _, o = guest("test -c /dev/kvm && echo HAVEKVM")
@@ -161,14 +165,14 @@ def main():
         return 1
     want = set(sys.argv[1:]) or {"A", "P", "F1", "F2", "F3"}
     el = "ktest=elcheck"
-    park = "kexec.cpu_off=0"
+    park = "kexec.cpuoff=0"
     if "A" in want:
         chain("A", True, "direct", [(KVM, el, "stub", VHE, True), (KVM, el, "vhe", VHE, True),
                                     (PLAIN, "", "vhe", STUB, False), (KVM, el, "stub", VHE, True)], STUB)
     if "P" in want:
-        chain("P", True, "direct", [(PLAIN, park, "stub", STUB, False), (KVM, f"{park} {el}", "stub", VHE, True),
-                                    (KVM, f"{park} {el}", "vhe", VHE, True), (PLAIN, park, "vhe", STUB, False),
-                                    (KVM, f"{park} {el}", "stub", VHE, True)], STUB)
+        chain("P", True, "direct", [(PLAIN, park, "stub", STUB, False), (KVM, f"{park} {el}", "stub", VHE, True, True),
+                                    (KVM, f"{park} {el}", "vhe", VHE, True, True), (PLAIN, park, "vhe", STUB, False, True),
+                                    (KVM, f"{park} {el}", "stub", VHE, True, True)], STUB)
     if "F1" in want:
         chain("F1", False, "direct", [(KVM, "", "none", EL1, False), (PLAIN, "", "none", None, False)], None)
     if "F2" in want:

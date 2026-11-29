@@ -165,6 +165,8 @@ check_el2:
     add     x5, x5, :lo12:boot_entered_el2
     mov     x6, #1
     str     x6, [x5]
+    dmb     sy
+    dc      civac, x5               // MMU/D-cache may be off: push the store to memory
 
 .if KVM_VHE
     // ── KVM_VHE=1: stay at EL2 with VHE (E2H=TGE=1) if the CPU has it ─────────
@@ -248,8 +250,14 @@ el2_drop_to_el1:
     mov     x4, #3
     msr     cnthctl_el2, x4
     msr     cntvoff_el2, xzr
-    // 4. CPTR_EL2: nVHE RES1, no FP/SVE traps; TSM (bit 12) clear if SME.
-    mov     x4, #0x32ff
+    // 4. CPTR_EL2: nVHE RES1 (incl. TZ, bit 8, RES1 without SVE), no FP traps;
+    // TZ clear only with SVE, TSM (bit 12) clear if SME.
+    mov     x4, #0x33ff
+    mrs     x5, id_aa64pfr0_el1
+    ubfx    x5, x5, #32, #4
+    cbz     x5, 7f
+    bic     x4, x4, #0x100
+7:
     mrs     x5, id_aa64pfr1_el1
     ubfx    x5, x5, #24, #4
     cbz     x5, 1f
@@ -320,6 +328,8 @@ el2_sre_done:
     add     x4, x4, :lo12:el2_stub_present
     mov     x5, #1
     str     x5, [x4]
+    dmb     sy
+    dc      civac, x4               // MMU/D-cache may be off: push the store to memory
 el2_stub_skip:
 
     // Check if we are running at a virtual address (MMU ON)

@@ -126,7 +126,7 @@ pub const STUB_COPY_LEN: usize = 0x600;
 /// entry stub stores x21 at index `ap_idx + 1` with the MMU on; CPU 0 uses
 /// `el2_stub_present`, written by the BSP drop path).
 #[no_mangle]
-pub static EL2_STUB: [core::sync::atomic::AtomicU8; 16] = [const { core::sync::atomic::AtomicU8::new(0) }; 16];
+pub static EL2_STUB: [core::sync::atomic::AtomicU8; sched::MAX_CPUS] = [const { core::sync::atomic::AtomicU8::new(0) }; sched::MAX_CPUS];
 static EL2_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_arch = "aarch64")]
@@ -143,7 +143,7 @@ extern "C" {
 pub fn stub_present(cpu: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        if EL2_OFF.load(core::sync::atomic::Ordering::Relaxed) || vhe() || cpu >= 16 { return false; }
+        if EL2_OFF.load(core::sync::atomic::Ordering::Relaxed) || vhe() || cpu >= sched::MAX_CPUS { return false; }
         if cpu == 0 { return unsafe { core::ptr::read_volatile(core::ptr::addr_of!(el2_stub_present)) } != 0; }
         EL2_STUB[cpu].load(core::sync::atomic::Ordering::Relaxed) != 0
     }
@@ -191,7 +191,7 @@ pub fn hvc_fixup(elr: usize) -> Option<usize> {
 /// park-page stub copy so a stray EL2 exception hangs instead of jumping into
 /// freed memory. Runs on every CPU in host context (after the park IPI took
 /// it out of any vCPU). No-op unless this kernel runs as a VHE host.
-pub fn kexec_reset_el2(vbar: u64) {
+pub fn kexec_reset_el2() {
     if !vhe() { return; }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -208,13 +208,11 @@ pub fn kexec_reset_el2(vbar: u64) {
             "cbz {t}, 2f",
             "msr S3_4_C12_C11_0, xzr",   // ICH_HCR_EL2
             "2:",
-            "msr vbar_el2, {v}",
             "isb",
-            t = out(reg) _, v = in(reg) vbar,
+            t = out(reg) _,
             options(nostack)
         );
     }
-    let _ = vbar;
 }
 
 /// Boot line the runtests suites grep for.

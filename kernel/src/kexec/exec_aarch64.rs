@@ -190,7 +190,11 @@ pub fn prepare(img: &Loaded, map: &[super::info::Raw]) -> Result<(), isize> {
     // Validate at `kexec -l` time rather than inside the purgatory: HVC is
     // UNDEFINED when firmware left SCR_EL3.HCE = 0 (the exception fixup in
     // exception.rs turns that into a failed ping).
-    if el2 && arch_aarch64::hyp::stub_present(unsafe { arch_aarch64::smp::arch_cpu_id() }) && !arch_aarch64::hyp::ping() {
+    // Stay on one CPU between the stub_present() check and the ping: HVC answers per CPU.
+    sched::preempt_disable();
+    let ping_failed = el2 && arch_aarch64::hyp::stub_present(unsafe { arch_aarch64::smp::arch_cpu_id() }) && !arch_aarch64::hyp::ping();
+    sched::preempt_enable();
+    if ping_failed {
         crate::serial_print_str("[KEXEC] EL2 stub ping failed; EL1 handover\n");
         arch_aarch64::hyp::stub_disable();
         el2 = false;
@@ -277,13 +281,14 @@ fn park_off() -> ! {
         arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
         el2 = 1;
     }
-    arch_aarch64::hyp::kexec_reset_el2(p.park + STUB_PARK_OFF);
-    enter_idmap(p.park + off, [0, smc as u64, (p.cpu_off == 0) as u64, me, el2], 0)
+    arch_aarch64::hyp::kexec_reset_el2();
+    let vbar = if arch_aarch64::hyp::vhe() { p.park + STUB_PARK_OFF } else { 0 };
+    enter_idmap(p.park + off, [0, smc as u64, (p.cpu_off == 0) as u64, me, el2], 0, vbar)
 }
 
 /// Switch TTBR0 to the identity map and branch to physical `target` with
 /// x0..x4 = `a`, x5 = `el2` (hand over at EL2). Never returns.
-fn enter_idmap(target: u64, a: [u64; 5], el2: u64) -> ! {
+fn enter_idmap(target: u64, a: [u64; 5], el2: u64, vbar: u64) -> ! {
     let p = unsafe { core::ptr::addr_of!(PLAN).read() };
     stage(3);
     unsafe {
@@ -302,11 +307,17 @@ fn enter_idmap(target: u64, a: [u64; 5], el2: u64) -> ! {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
+            // VHE: vectors to the park page's stub (physical, identity-mapped now).
+            "cbz x8, 2f",
+            "msr vbar_el2, x8",
+            "isb",
+            "2:",
             "br x10",
             in("x6") p.ttbr0,
             in("x7") p.tcr,
             in("x10") target,
             in("x5") el2,
+            in("x8") vbar,
             in("x0") a[0],
             in("x1") a[1],
             in("x2") a[2],
@@ -567,11 +578,14 @@ fn final_cpu0() -> ! {
     // EL2 handover: the stub vectors in the park page (HVC_SET_VECTORS), then
     // the ping runs the copy itself. A wrong answer means the EL1 jump.
     let mut el2 = 0;
+    // VBAR_EL2 of a VHE kernel is only repointed (physical) inside the idmap path.
+    let mut vhe_vbar = 0u64;
     if p.el2 != 0 && arch_aarch64::hyp::stub_present(0) {
         arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
         if arch_aarch64::hyp::ping() { el2 = 1; } else { log("[KEXEC] EL2 stub copy did not answer; EL1 handover\n"); }
     } else if arch_aarch64::hyp::vhe() {
-        arch_aarch64::hyp::kexec_reset_el2(p.park + STUB_PARK_OFF);
+        arch_aarch64::hyp::kexec_reset_el2();
+        vhe_vbar = p.park + STUB_PARK_OFF;
     }
     log(if el2 != 0 { "[KEXEC] EL2 handover: stub\n" } else if arch_aarch64::hyp::vhe() { "[KEXEC] EL2 handover: vhe\n" } else { "[KEXEC] EL2 handover: none\n" });
     // One CPU left, interrupts masked: reset the PCI functions.
@@ -584,7 +598,7 @@ fn final_cpu0() -> ! {
     hex(p.fdt);
     log("\n");
     super::prevlog::seal();
-    enter_idmap(p.purgatory, [p.head, p.entry, p.fdt, p.ranges, p.nranges], el2)
+    enter_idmap(p.purgatory, [p.head, p.entry, p.fdt, p.ranges, p.nranges], el2, vhe_vbar)
 }
 
 #[allow(dead_code)]

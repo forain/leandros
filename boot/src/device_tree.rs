@@ -96,10 +96,6 @@ pub fn take_rng_seed(out: &mut [u8; RNG_SEED_MAX]) -> usize {
     n
 }
 
-/// Validate a DTB pointer and return true if it looks like a valid FDT.
-///
-/// # Safety
-/// `dtb_phys` must be a readable physical address.
 /// `/psci` `method` of the parsed DTB: 0 = none, 1 = smc, 2 = hvc.
 static PSCI_METHOD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
@@ -108,6 +104,10 @@ pub fn psci_conduit_hvc() -> Option<bool> {
     match PSCI_METHOD.load(core::sync::atomic::Ordering::Relaxed) { 1 => Some(false), 2 => Some(true), _ => None }
 }
 
+/// Validate a DTB pointer and return true if it looks like a valid FDT.
+///
+/// # Safety
+/// `dtb_phys` must be a readable physical address.
 pub unsafe fn is_valid_dtb(dtb_virt: usize) -> bool {
     if dtb_virt == 0 || dtb_virt & 3 != 0 { return false; }
     
