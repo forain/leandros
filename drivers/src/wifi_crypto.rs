@@ -386,6 +386,25 @@ pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
     }
 }
 
+/// HKDF-Extract (RFC 5869) with HMAC-SHA256; `ikm` is the concatenation of the parts.
+pub fn hkdf_extract_sha256(salt: &[u8], ikm: &[&[u8]]) -> [u8; 32] { hmac_sha256(salt, ikm) }
+
+/// HKDF-Expand (RFC 5869) with HMAC-SHA256; `out.len()` must be <= 255 * 32.
+pub fn hkdf_expand_sha256(prk: &[u8], info: &[u8], out: &mut [u8]) {
+    let mut t = [0u8; 32];
+    let mut tlen = 0usize;
+    let mut pos = 0usize;
+    let mut ctr = 1u8;
+    while pos < out.len() {
+        t = hmac_sha256(prk, &[&t[..tlen], info, &[ctr]]);
+        tlen = 32;
+        let n = core::cmp::min(32, out.len() - pos);
+        out[pos..pos + n].copy_from_slice(&t[..n]);
+        pos += n;
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
 /// PTK for AKM 6 (PSK-SHA256) with CCMP = KDF-SHA256-384(PMK, "Pairwise key
 /// expansion", min(AA,SPA) || max(AA,SPA) || min(ANonce,SNonce) || max(ANonce,SNonce)).
 pub fn derive_ptk_sha256(

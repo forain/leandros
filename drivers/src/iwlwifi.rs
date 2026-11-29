@@ -2539,10 +2539,11 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     let mut sae_st = match sae_pw {
         Some(pw) => {
             let t0 = now_ms();
-            let pwe = if h2e { sae::pwe_from_pt(&sae::pt_h2e(&b.ssid, pw, None), &hw.mac, &bssid) }
-                      else { sae::pwe_hunt_and_peck(pw, &hw.mac, &bssid, None) };
             let mut rng = |x: &mut [u8]| sched::random::fill(x);
-            let st = sae::Sae::new(pwe, &mut rng);
+            let pwe = if h2e { sae::pt_h2e(&b.ssid, pw, None).and_then(|pt| sae::pwe_from_pt(&pt, &hw.mac, &bssid)) }
+                      else { sae::pwe_hunt_and_peck(pw, &hw.mac, &bssid, None, &mut rng) };
+            let pwe = pwe.map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: no password element"))?;
+            let st = sae::Sae::new(pwe, &mut rng).map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: commit generation failed"))?;
             ilog!("SAE: password element ({}) and commit in {} ms", if h2e { "hash-to-element" } else { "hunt-and-peck" }, now_ms() - t0);
             Some(st)
         }

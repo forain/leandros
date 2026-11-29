@@ -22,8 +22,8 @@ fn rng() -> impl FnMut(&mut [u8]) {
 #[test]
 fn sae_auth_frames_on_the_air() {
     let mut r = rng();
-    let pwe = sae::pwe_hunt_and_peck(b"pw", &STA, &AP, None);
-    let s = sae::Sae::new(pwe, &mut r);
+    let pwe = sae::pwe_hunt_and_peck(b"pw", &STA, &AP, None, &mut rng()).unwrap();
+    let s = sae::Sae::new(pwe, &mut r).unwrap();
     let f = wf::build_auth_frame(&AP, &STA, &sae::commit_frame(0, &[], &s.commit_body()));
     // 24 header + alg/seq/status + group + 96 = 24 + 6 + 2 + 96
     assert_eq!(f.len(), 24 + 6 + 2 + 96);
@@ -44,8 +44,9 @@ fn sae_auth_frames_on_the_air() {
 #[test]
 fn sae_exchange_through_frames() {
     let mut r = rng();
-    let mut a = sae::Sae::new(sae::pwe_from_pt(&sae::pt_h2e(b"net", b"secret-pw", None), &STA, &AP), &mut r);
-    let mut b = sae::Sae::new(sae::pwe_from_pt(&sae::pt_h2e(b"net", b"secret-pw", None), &AP, &STA), &mut r);
+    let pt = sae::pt_h2e(b"net", b"secret-pw", None).unwrap();
+    let mut a = sae::Sae::new(sae::pwe_from_pt(&pt, &STA, &AP).unwrap(), &mut r).unwrap();
+    let mut b = sae::Sae::new(sae::pwe_from_pt(&pt, &AP, &STA).unwrap(), &mut r).unwrap();
     let fa = wf::build_auth_frame(&AP, &STA, &sae::commit_frame(sae::STATUS_H2E, &[], &a.commit_body()));
     let fb = wf::build_auth_frame(&STA, &AP, &sae::commit_frame(sae::STATUS_H2E, &[], &b.commit_body()));
     let pa = sae::parse_auth(wf::auth_body(&fb).unwrap()).unwrap();

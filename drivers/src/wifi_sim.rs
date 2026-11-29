@@ -732,15 +732,17 @@ fn sae_auth(a: &SimAp, ssid: &[u8], secret: &[u8], sta: [u8; 6], cx: &ConnCtx) -
     let h2e = a.h2e;
     let t0 = now_ms();
     let mk = |ss: &[u8], pw: &[u8], me: &[u8; 6], other: &[u8; 6]| {
-        if h2e { sae::pwe_from_pt(&sae::pt_h2e(ss, pw, None), me, other) } else { sae::pwe_hunt_and_peck(pw, me, other, None) }
+        let mut r = |b: &mut [u8]| sched::random::fill(b);
+        if h2e { sae::pt_h2e(ss, pw, None).and_then(|pt| sae::pwe_from_pt(&pt, me, other)) } else { sae::pwe_hunt_and_peck(pw, me, other, None, &mut r) }
+            .map_err(|_| rej(String::from("SAE: no password element")))
     };
-    let sta_pwe = mk(ssid, secret, &sta, &ap_mac);
+    let sta_pwe = mk(ssid, secret, &sta, &ap_mac)?;
     if cx.aborted() { return Err(Fail::superseded()); }
-    let ap_pwe = mk(&a.ssid, &a.secret, &ap_mac, &sta);
+    let ap_pwe = mk(&a.ssid, &a.secret, &ap_mac, &sta)?;
     (if h2e { &ST_H2E } else { &ST_HNP }).fetch_add(1, Ordering::Relaxed);
     let mut rng = |b: &mut [u8]| sched::random::fill(b);
-    let mut s = sae::Sae::new(sta_pwe, &mut rng);
-    let mut p = sae::Sae::new(ap_pwe, &mut rng);
+    let mut s = sae::Sae::new(sta_pwe, &mut rng).map_err(|_| rej(String::from("SAE: commit")))?;
+    let mut p = sae::Sae::new(ap_pwe, &mut rng).map_err(|_| rej(String::from("SAE: commit")))?;
     let status = if h2e { sae::STATUS_H2E } else { sae::STATUS_SUCCESS };
     let mut frame = sae::commit_frame(status, &[], &s.commit_body());
     let mut token_len = 0usize;
