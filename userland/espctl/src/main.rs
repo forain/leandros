@@ -1275,6 +1275,7 @@ fn blkwin_main(a: Vec<String>) -> ! {
     let mut was_ro: libc::c_int = 0;
     let got = unsafe { libc::ioctl(win.as_raw_fd(), blkroget as _, &mut was_ro as *mut libc::c_int) } == 0;
     let mut cleared = false;
+    if std::env::var_os("BLKWIN_VERBOSE").is_some() { eprintln!("blkwin: BLKROGET under window: ro={}", was_ro); }
     if got && was_ro != 0 {
         let zero: libc::c_int = 0;
         cleared = unsafe { libc::ioctl(win.as_raw_fd(), blkroset as _, &zero as *const libc::c_int) } == 0;

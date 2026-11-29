@@ -36,7 +36,10 @@ o=$(r "$W sh -c 'printf X | dd of=$D bs=512 seek=0 conv=notrunc 2>&1'; echo rc=\
 echo "$o" | grep -q 'rc=0' && fail "sector-0 write inside p1 window succeeded" || ok "write outside window (sector 0) refused"
 o=$(r "$W sh -c 'printf X | dd of=$D bs=512 seek=600000 conv=notrunc 2>&1'; echo rc=\$?")
 echo "$o" | grep -q 'rc=0' && fail "write past window succeeded" || ok "write past window refused"
+r "$W sh -c 'cat /sys/class/block/nvme0n1p1/ro /sys/class/block/nvme0n1/ro; ls -l /dev/nvme0n1p1'" | tail -3
 o=$(r "$W e2fsck -f -y ${D}p1; echo rc=\$?"); echo "$o" | tail -2
 echo "$o" | grep -q 'rc=[01]$' && ok "e2fsck -fy under the window" || fail "e2fsck -fy under window failed"
+o=$(r "BLKWIN_VERBOSE=1 /tmp/blkwin $D 2048 524288 -- true 2>&1; echo rc=\$?"); echo "$o" | tail -2
+echo "$o" | grep -q 'ro=0' && ok "BLKROGET is 0 under a window (no BLKROSET needed)" || fail "BLKROGET still 1 under a window (kernel without the fix?)"
 o=$(r "/tmp/blkwin $D 0 1 -- sh -c 'exit 7'; echo rc=\$?"); echo "$o" | grep -q 'rc=7' && ok "exit status passed through" || fail "status: $o"
 r 'sync; poweroff' >/dev/null 2>&1; sleep 5; kill $QPID 2>/dev/null; rm -f "$STATE" "$DISK"; echo ALL-OK

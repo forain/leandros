@@ -256,6 +256,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
                     .map_or(false, |n| drivers::nvme::set_writable(n)),
+            // SD whole-card node: stays read-only; true only on LeandrOS's own
+            // (granted) card, so BLKWRWIN may open a window there (window-only).
+            #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+            Some(d) if d.class == "mmcblk" && d.parent.is_none() => drivers::sdhci::window_grantable(),
             _ => false,
         },
         set_ro: |i| match drivers::blkdev::describe(i) {
