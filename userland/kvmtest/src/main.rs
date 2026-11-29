@@ -1415,7 +1415,7 @@ unsafe fn msi2(vm: c_int, ev: u32) -> i64 {
 
 unsafe fn ph_itsinv() -> bool {
     let n = b"itsinv";
-    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as u64, ($exp) as u64) { return false; } } }
+    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as i64 as u64, ($exp) as i64 as u64) { return false; } } }
     macro_rules! q { ($w:expr, $($c:expr),+) => { if !qcmds(&mut $w, &[$($c),+]) { return fail(n, b"command queue not consumed", 0); } } }
     let kvm = open_kvm();
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
@@ -1450,13 +1450,13 @@ unsafe fn ph_itsinv() -> bool {
     // 7. GITS_CTLR.Enabled = 0 -> EBUSY
     q!(w, c_mapd(true), c_mapti(0, 8201, 2), C_SYNC);
     if !dev_attr(w.its, 8, 0, 0, 4) { return fail(n, b"GITS_CTLR off errno", errno() as u64); }
-    ck!(b"7: MSI with the ITS disabled (-EBUSY)", msi2(vm, 0), -16);
+    ck!(b"7: MSI with the ITS disabled (-EBUSY)", msi2(vm, 0), -16i64);
     if !dev_attr(w.its, 8, 0, 1, 4) { return fail(n, b"GITS_CTLR on errno", errno() as u64); }
     ck!(b"7: MSI with the ITS re-enabled", msi2(vm, 0), 1);
     q!(w, c_ev(4, 0, 0), C_SYNC);
     // 8. EnableLPIs = 0 at the target redistributor -> EBUSY
     if !dev_attr(w.g, 5, 1 << 32, 0, 4) { return fail(n, b"GICR_CTLR clear errno", errno() as u64); }
-    ck!(b"8: MSI with LPIs disabled (-EBUSY)", msi2(vm, 0), -16);
+    ck!(b"8: MSI with LPIs disabled (-EBUSY)", msi2(vm, 0), -16i64);
     if !dev_attr(w.g, 5, 1 << 32, 1, 4) { return fail(n, b"GICR_CTLR set errno", errno() as u64); }
     ck!(b"8: MSI with LPIs re-enabled", msi2(vm, 0), 1);
     close(w.its); close(w.g); close(vm); close(kvm);
@@ -1552,7 +1552,7 @@ unsafe fn time_ns(iters: u64, mut f: impl FnMut()) -> u64 {
 
 unsafe fn ph_itsstress() -> bool {
     let n = b"itsstress";
-    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as u64, ($exp) as u64) { return false; } } }
+    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as i64 as u64, ($exp) as i64 as u64) { return false; } } }
     let kvm = open_kvm();
     if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
     let Some(mut w) = its_world(n, kvm, &IRQ_BLOB) else { return false; };
@@ -1596,7 +1596,7 @@ unsafe fn ph_itsstress() -> bool {
     ck!(b"C: irqfd (resample) MSI pends event 1", pv(&w, 0, 8201), 1); ck!(b"C: irqfd MSI pends event 2", pv(&w, 0, 8202), 1);
     ck!(b"C: neighbour event 0 stays clear", pv(&w, 0, 8200), 0); ck!(b"C: neighbour event 3 stays clear", pv(&w, 0, 8203), 0);
     let mut buf = [0u8; 8];
-    ck!(b"C: MSI GSI resamplefd must stay quiet (read rc)", read(rs, buf.as_mut_ptr(), 8), -1);
+    ck!(b"C: MSI GSI resamplefd must stay quiet (read rc)", read(rs, buf.as_mut_ptr(), 8), -1i64);
     let d1 = IrqfdArg { fd: e1 as u32, gsi: 6, flags: IRQFD_DEASSIGN, resamplefd: 0, pad: [0; 16] };
     let d2 = IrqfdArg { fd: e2 as u32, gsi: 7, flags: IRQFD_DEASSIGN, resamplefd: 0, pad: [0; 16] };
     if ioctl(vm, KVM_IRQFD, &d1 as *const IrqfdArg) != 0 || ioctl(vm, KVM_IRQFD, &d2 as *const IrqfdArg) != 0 { return fail(n, b"irqfd deassign errno", errno() as u64); }
