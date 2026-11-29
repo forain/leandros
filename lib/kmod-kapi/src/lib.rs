@@ -79,6 +79,16 @@ pub mod pci {
         pub fn write32(&self, off: u16, v: u32) { self.wr(off, 4, v) }
         pub fn find_capability(&self, id: u8) -> Option<u16> { find_capability(self.bdf(), id) }
         pub fn enable_mem_and_bus_master(&self) { let _ = enable(self.bdf(), true); }
+        /// Set or clear bus mastering (command bit 2). The kernel notes a function whose BME a module turned on,
+        /// so it is quiesced if the module is removed without doing it itself.
+        pub fn set_bus_master(&self, on: bool) {
+            let c = self.read16(0x04);
+            let n = if on { c | 0x4 } else { c & !0x4 };
+            if n != c { self.write16(0x04, n); }
+        }
+        /// Config offsets >= 0x100 are not reachable through `kapi_pci_cfg_*` (they read as all-ones), so a
+        /// module always reports false and takes the driver's CSI/ERI fallback.
+        pub fn has_extended_config(&self) -> bool { false }
         pub fn set_intx_disable(&self, disable: bool) {
             let c = self.read16(0x04);
             let n = if disable { c | PCI_CMD_INTX_DISABLE } else { c & !PCI_CMD_INTX_DISABLE };
@@ -490,6 +500,11 @@ pub mod irq {
         }
         /// Disable MSI-X and unmap the table. Free every `request`ed handle first.
         pub fn disable(self) { unsafe { sys::kapi_msix_disable(self.bdf); } }
+        /// Table size from the MSI-X capability (message control bits 10:0, N-1 encoded).
+        pub fn entries(&self) -> u16 {
+            let f = super::pci::PciFunction::new((self.bdf >> 16) as u8, (self.bdf >> 8) as u8, self.bdf as u8);
+            match f.find_capability(super::pci::cap::MSIX) { Some(c) => (f.read16(c + 2) & 0x7ff) + 1, None => 0 }
+        }
     }
 
     /// Single-vector MSI on the function `bdf`.

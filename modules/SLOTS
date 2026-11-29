@@ -8,6 +8,7 @@ nvme 32 8
 virtio_blk 40 4
 usb_storage 44 8
 r8169 52 8
+ena 320 8
 virtio_net 60 4
 virtio_snd 64 4
 hda 68 8

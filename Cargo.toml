@@ -37,6 +37,8 @@ members = [
     "modules/kmbad-freectx",
     "modules/virtio-rng",
     "modules/e1000e",
+    "modules/ena",
+    "modules/r8169",
     "modules/iwlwifi",
     "modules/i915",
     "modules/nvme",

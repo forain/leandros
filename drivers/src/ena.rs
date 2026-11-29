@@ -23,19 +23,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::ena_hw::{self as hw, DmaBuf, Ena, EnaBus, Watchdog};
-use crate::irq;
-use crate::pci;
-
-extern "C" {
-    fn serial_print_str_raw(s: *const u8, len: usize);
-}
+use crate::kenv::{irq, mm, netdev, pci, sched};
 
 fn log(msg: &str) {
     let mut s = String::with_capacity(msg.len() + 8);
     s.push_str("[ena] ");
     s.push_str(msg);
     s.push('\n');
-    unsafe { serial_print_str_raw(s.as_ptr(), s.len()); }
+    crate::kenv::serial_raw(&s);
 }
 macro_rules! elog { ($($a:tt)*) => { log(&format!($($a)*)) }; }
 
@@ -55,6 +50,7 @@ impl EnaBus for KBus {
         let pa = mm::buddy::alloc_below(0, 1usize << 32)?;
         let va = mm::phys_to_virt(pa);
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
+        DMA_PAGES.lock().push(pa);
         Some(DmaBuf { va: va as *mut u8, pa: pa as u64, len: 4096 })
     }
     fn udelay(&self, us: u64) { sched::kthread::udelay(us) }
@@ -81,6 +77,10 @@ impl EnaBus for KBus {
 }
 
 static DEV: Mutex<Option<Ena<KBus>>> = Mutex::new(None);
+/// Every DMA page `KBus::dma_alloc` handed out (admin queues, rings, buffers), so a module unload can give them back.
+static DMA_PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The watchdog thread has left its loop (true while none runs); module unload waits for it.
+static THREAD_DONE: AtomicBool = AtomicBool::new(true);
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static LINK_UP: AtomicBool = AtomicBool::new(false);
@@ -105,7 +105,7 @@ extern "C" fn mgmt_irq(_ctx: usize) -> irq::IrqReturn {
 extern "C" fn io_irq(_ctx: usize) -> irq::IrqReturn {
     IO_IRQS.fetch_add(1, Ordering::Relaxed);
     // The device masked the vector; `rx_rearm` unmasks it after the daemon drained the ring.
-    crate::netdev::kick_from_irq();
+    netdev::kick_from_irq();
     irq::IrqReturn::Handled
 }
 
@@ -222,14 +222,16 @@ pub fn init(cmdline: &str) {
     mirror(&ena);
     *DEV.lock() = Some(ena);
     PRESENT.store(true, Ordering::SeqCst);
-    if sched::kthread::spawn("ena", watchdog_thread).is_none() {
+    THREAD_DONE.store(false, Ordering::SeqCst);
+    if sched::kthread::spawn("ena", || { watchdog_thread(); THREAD_DONE.store(true, Ordering::SeqCst); }).is_none() {
+        THREAD_DONE.store(true, Ordering::SeqCst);
         log("could not start the watchdog thread; no keep-alive monitoring");
     }
 }
 
 /// ~10 Hz: AENQ events (link, keep-alive), device health, resets.
 fn watchdog_thread() {
-    while !STOP.load(Ordering::Relaxed) {
+    while !STOP.load(Ordering::Relaxed) && !sched::kthread::should_stop() {
         sched::kthread::msleep(100);
         // An AENQ interrupt is consumed by `watchdog()` just below (it polls the AENQ every pass).
         AENQ_PENDING.store(false, Ordering::Relaxed);
@@ -243,7 +245,7 @@ fn watchdog_thread() {
             Watchdog::Reset(why) => elog!("device reset ({}), queues rebuilt", why),
             Watchdog::ResetFailed(why) => elog!("device reset ({}) FAILED; retrying", why),
         }
-        if w != Watchdog::Ok { crate::netdev::kick(); }
+        if w != Watchdog::Ok { netdev::kick(); }
     }
 }
 
@@ -257,6 +259,32 @@ pub fn shutdown() -> Option<String> {
     let r = e.shutdown();
     mirror(e);
     Some(format!("ena: device reset ({})", match r { Ok(()) => String::from("ok"), Err(x) => format!("{:?}", x) }))
+}
+
+/// Module unload (rmmod), bus mastering still on: stop the watchdog thread (bounded wait), reset the
+/// device (stops its DMA), then release the MSI-X handlers and table. `None` when no device was bound.
+#[allow(dead_code)]
+pub fn unload_quiesce() -> Option<String> {
+    if !PRESENT.load(Ordering::Relaxed) { return None; }
+    STOP.store(true, Ordering::SeqCst);
+    MSIX_ON.store(false, Ordering::SeqCst);
+    let mut waited = 0u32;
+    while !THREAD_DONE.load(Ordering::SeqCst) && waited < 3000 { sched::kthread::msleep(1); waited += 1; }
+    if !THREAD_DONE.load(Ordering::SeqCst) { log("unload: watchdog thread still running after 3 s; resetting anyway"); }
+    let msg = shutdown();
+    if let Some((tab, hs)) = MSIX.lock().take() { for h in hs { irq::free_irq(h); } tab.disable(); }
+    msg
+}
+
+/// Module unload only: drop the device state and give every DMA page back. Call after `unload_quiesce()`
+/// (the device reset stopped its DMA). Returns pages freed.
+#[allow(dead_code)]
+pub fn free_dma() -> usize {
+    drop(DEV.lock().take());
+    PRESENT.store(false, Ordering::SeqCst);
+    let pages = core::mem::take(&mut *DMA_PAGES.lock());
+    for &p in &pages { mm::buddy::free(p, 0); }
+    pages.len()
 }
 
 pub fn present() -> bool { PRESENT.load(Ordering::Relaxed) }
