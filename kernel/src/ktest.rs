@@ -1525,9 +1525,13 @@ fn t_kva() -> T {
             unsafe { (mm::phys_to_virt(blk + off) as *mut u64).write_volatile(0xFEED_F00D_1234_5678); }
             t.check(unsafe { ((b + off) as *const u64).read_volatile() } == 0xFEED_F00D_1234_5678,
                 "big mapping translates correctly near its end");
+            let to0 = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
             kva::iounmap(b);
             let again = kva::ioremap(blk as u64, 4096, CacheMode::Uncached).unwrap_or(0);
-            t.check(again != 0 && again > b, "freed range not reused immediately (next-fit)");
+            // A range whose unmap flush every CPU acked is reused first (its page tables are already there);
+            // one whose flush timed out is held back until the cursor wraps.
+            let acked = mm::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0;
+            t.check(again != 0 && if acked { again == b } else { again > b }, "freed range reused when acked, held back when not");
             kva::iounmap(again);
         }
         mm::buddy::free(blk, order);
