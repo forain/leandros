@@ -420,6 +420,22 @@ fn split_ptk(out: &[u8; 48]) -> Ptk {
     ptk
 }
 
+/// The two AES-CMAC subkeys (K1, K2) of `key` (RFC 4493 section 2.3); the
+/// iwlwifi firmware's IGTK command wants them next to the key.
+pub fn cmac_subkeys(key: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
+    let aes = Aes128::new(key);
+    let dbl = |b: [u8; 16]| -> [u8; 16] {
+        let mut o = [0u8; 16];
+        for i in 0..16 { o[i] = (b[i] << 1) | if i < 15 { b[i + 1] >> 7 } else { 0 }; }
+        if b[0] & 0x80 != 0 { o[15] ^= 0x87; }
+        o
+    };
+    let mut l = [0u8; 16];
+    aes.encrypt_block(&mut l);
+    let k1 = dbl(l);
+    (k1, dbl(k1))
+}
+
 /// AES-128-CMAC (RFC 4493 / NIST SP 800-38B) over the concatenation of `parts`.
 pub fn aes_cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     let aes = Aes128::new(key);

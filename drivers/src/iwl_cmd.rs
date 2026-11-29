@@ -594,6 +594,8 @@ pub fn phy_ctxt_cmd_80(id: u32, color: u32, action: u32, channel: u8, center: u8
 pub const STA_LINK: u8 = 0;
 pub const STA_AUX_ACTIVITY: u8 = 4;
 pub const ADD_STA_SUCCESS: u32 = 1;
+/// Management frame protection enabled for the station (802.11w).
+pub const STA_FLG_MFP_EN: u32 = 1 << 5;
 pub const STA_FLG_CLASS_AUTH: u32 = 1 << 14;
 pub const STA_FLG_CLASS_ASSOC: u32 = 1 << 15;
 pub const STA_MODE_ADD: u8 = 0;

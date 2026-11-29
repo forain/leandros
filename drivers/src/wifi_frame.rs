@@ -496,6 +496,53 @@ pub fn build_auth_open(bssid: &[u8; 6], own: &[u8; 6]) -> Vec<u8> {
     v
 }
 
+/// Authentication frame carrying `body` (algorithm, sequence, status and the
+/// rest, as `wifi_sae` builds it) from `own` to the AP: SAE commit / confirm.
+pub fn build_auth_frame(bssid: &[u8; 6], own: &[u8; 6], body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(24 + body.len());
+    mgmt_header(&mut v, fc::STYPE_AUTH, bssid, own, bssid);
+    v.extend_from_slice(body);
+    v
+}
+
+/// The body of an Authentication frame (everything after the MAC header),
+/// the input of `wifi_sae::parse_auth`.
+pub fn auth_body(frame: &[u8]) -> Option<&[u8]> {
+    let fcv = frame_control(frame)?;
+    if !is_mgmt(fcv) || subtype(fcv) != fc::STYPE_AUTH || frame.len() < MGMT_HDR_LEN + 6 { return None; }
+    Some(&frame[MGMT_HDR_LEN..])
+}
+
+/// SA Query action frame (category 8) to the AP; `response` false = request.
+pub fn build_sa_query(bssid: &[u8; 6], own: &[u8; 6], response: bool, transaction: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(28);
+    mgmt_header(&mut v, fc::STYPE_ACTION, bssid, own, bssid);
+    v.extend_from_slice(&[8, response as u8]);
+    v.extend_from_slice(&transaction.to_le_bytes());
+    v
+}
+
+/// The AP's SA Query request (transaction id) in an action frame, if it is one.
+pub fn parse_sa_query_request(frame: &[u8]) -> Option<u16> {
+    let fcv = frame_control(frame)?;
+    if !is_mgmt(fcv) || subtype(fcv) != fc::STYPE_ACTION || frame.len() < MGMT_HDR_LEN + 4 { return None; }
+    let b = &frame[MGMT_HDR_LEN..];
+    if b[0] == 8 && b[1] == 0 { Some(u16::from_le_bytes([b[2], b[3]])) } else { None }
+}
+
+/// Whether the information elements carry an RSN Extension element (id 244)
+/// with the SAE hash-to-element capability (bit 5 of its first octet).
+pub fn rsnx_h2e(ies: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 <= ies.len() {
+        let (id, n) = (ies[i], ies[i + 1] as usize);
+        if i + 2 + n > ies.len() { return false; }
+        if id == 244 && n >= 1 { return ies[i + 2] & 0x20 != 0; }
+        i += 2 + n;
+    }
+    false
+}
+
 /// Fixed fields of an Authentication frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Auth {
