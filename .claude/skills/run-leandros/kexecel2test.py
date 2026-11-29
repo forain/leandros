@@ -12,7 +12,8 @@ Chains (each hop is a `kexec -l` + `kexec -e` over the serial console):
   P  the same with kexec.cpu_off=0 (the Pi park route: APs switch to EL2 themselves)
   F1 virtualization=off: non-KVM -> KVM -> non-KVM  handover none, EL1, SMP intact
   F2 kexec.el2=0 knob: non-KVM -> non-KVM -> KVM    forced fallback, KVM kernel at EL1
-  F3 Limine first boot (MMU-on EL2 entry, no stub) -> KVM: fallback, EL1
+  F3 Limine first boot (EL1 entry, no stub) -> KVM: fallback, EL1. NB: a non-KVM Limine kernel
+     does not boot at all under virtualization=on (pre-existing: Limine rev 6 enters at EL2 with the MMU on).
 Every kernel in a chain must log its `[el]` line (a non-KVM kernel at EL1 without a stub logs none), every KVM gen at EL2 must have /dev/kvm
 and pass `kvmtest all`, and all 4 CPUs must be online. The VM ends kexec'd: run alone.
 SKIPs under HVF/KVM (no nested EL2). Usage: LEANDROS_RUN_ID=<lane> python3 kexecel2test.py [A P F1 F2 F3]
@@ -174,7 +175,7 @@ def main():
         chain("F2", True, "direct", [(PLAIN, "kexec.el2=0", "stub", STUB, False), (KVM, "kexec.el2=0", "none", EL1, False),
                                      (PLAIN, "", "none", None, False)], STUB)
     if "F3" in want:
-        chain("F3", True, "uefi", [(KVM, "", "none", EL1, False), (PLAIN, "", "none", None, False)], None)
+        chain("F3", False, "uefi", [(KVM, "", "none", EL1, False), (PLAIN, "", "none", None, False)], None)
     print(f"kexecel2test: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
     return 1 if fails else 0
 
