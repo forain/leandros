@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use drivers::pci::PciFunction;
+use crate::kenv::drivers::pci::PciFunction;
 
 use crate::{nvlog, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, NV_OK};
 

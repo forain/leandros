@@ -38,10 +38,12 @@
 
 extern crate alloc;
 
+use crate::kenv::{drivers, sched};
 use core::ffi::{c_char, CStr};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+mod kenv;
 #[macro_use]
 mod trace;
 mod basic;

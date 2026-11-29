@@ -8,10 +8,11 @@
 //! per millisecond from those clock reads, when the caller may sleep, and is
 //! where the bring-up watchdog can park a runaway RM thread.
 
+use crate::kenv::sched;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sched::hrtimer::{HrTimer, TimerMode};
+use crate::kenv::sched::hrtimer::{HrTimer, TimerMode};
 
 use crate::{nvlog, NV_OK};
 

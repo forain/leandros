@@ -16,14 +16,15 @@
 //!     masks the MSI so the GPU stops writing to RAM.
 //!   - RM's own bug checks park the RM thread instead of panicking.
 
+use crate::kenv::{drivers, mm, sched};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use drivers::irq::{self, IrqHandle, IrqReturn};
-use drivers::pci::PciFunction;
-use sched::workqueue::{Work, WorkQueue};
+use crate::kenv::drivers::irq::{self, IrqHandle, IrqReturn};
+use crate::kenv::drivers::pci::PciFunction;
+use crate::kenv::sched::workqueue::{Work, WorkQueue};
 
 use crate::glue::{self, NvState, NV_GPU_BAR_INDEX_FB, NV_GPU_BAR_INDEX_IMEM, NV_GPU_BAR_INDEX_REGS};
 use crate::{nvlog, rm, Opts, NV_OK};

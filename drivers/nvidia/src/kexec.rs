@@ -11,6 +11,7 @@
 //! A timeout, a failed worker start or WPR2 still up afterwards ask devreset
 //! to reset the GPU function even when it owns the boot framebuffer.
 
+use crate::kenv::{mm, sched};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;

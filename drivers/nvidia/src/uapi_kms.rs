@@ -35,14 +35,15 @@
 //!
 //! Options: `nvrm.kms=0` (do not register), `nvrm.kms_log=0|1|2`.
 
+use crate::kenv::{drivers, mm, sched};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-use drivers::gpu_kms::{KmsBackend, KmsFbReq};
-use drivers::DriverError;
-use sched::ksync::KMutex;
+use crate::kenv::drivers::gpu_kms::{KmsBackend, KmsFbReq};
+use crate::kenv::drivers::DriverError;
+use crate::kenv::sched::ksync::KMutex;
 
 use crate::client::*;
 use core::result::Result;

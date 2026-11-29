@@ -6,10 +6,11 @@
 //! so a missing or truncated file is reported before the GPU is touched and
 //! RM's own request is served from memory.
 
+use crate::kenv::sched;
 use alloc::boxed::Box;
 use core::ffi::c_void;
 
-use drivers::firmware::{self, Firmware, FwError};
+use crate::kenv::drivers::firmware::{self, Firmware, FwError};
 
 use crate::nvlog;
 

@@ -3,6 +3,7 @@
 //! debug/crash hooks and the NVLink libc wrappers. Values follow
 //! nvidia-haiku's os-haiku.cpp unless a comment says otherwise.
 
+use crate::kenv::{drivers, sched};
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

@@ -36,6 +36,7 @@
 //! default 10 s) or whose RM error notifier fires, so a hung submission ends
 //! as VK_ERROR_DEVICE_LOST instead of a hung machine.
 
+use crate::kenv::{drivers, mm, sched};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -43,10 +44,10 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use drivers::gpu_uapi::{UapiBackend, UapiPrime, EXT_FENCE};
-use drivers::pci::PciFunction;
-use drivers::DriverError;
-use sched::ksync::KMutex;
+use crate::kenv::drivers::gpu_uapi::{UapiBackend, UapiPrime, EXT_FENCE};
+use crate::kenv::drivers::pci::PciFunction;
+use crate::kenv::drivers::DriverError;
+use crate::kenv::sched::ksync::KMutex;
 
 use crate::client::*;
 use core::result::Result;
