@@ -1037,10 +1037,11 @@ unsafe fn ph_its() -> bool {
     let mut m = MsiArg { lo: 0x0808_0000 + 0x10040, hi: 0, data: 3, flags: 0, devid: 0x10, pad: [0; 12] };
     if ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg) >= 0 || errno() != EINVAL { return fail(n, b"MSI without VALID_DEVID must be EINVAL", errno() as u64); }
     m.flags = 1;
+    // The ITS is not enabled here (GITS_CTLR.Enabled = 0): -EBUSY as in Linux (an unmapped event on an enabled ITS gives 0: itsinv).
     let r = ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg);
-    if r != 0 { return fail(n, b"MSI to an unmapped event must return 0", r as u64); }
+    if r != -1 || errno() != 16 { return fail(n, b"MSI with the ITS disabled must be EBUSY, rc", r as u64); }
     close(its); close(g); close(vm); close(kvm);
-    pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (unmapped event dropped)")
+    pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (EBUSY while the ITS is disabled)")
 }
 
 
