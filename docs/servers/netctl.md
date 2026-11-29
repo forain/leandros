@@ -384,7 +384,7 @@ entries (count × entry_size)
     16  1  kind: 3 wifi (2 ethernet reserved; v1 writers store only wifi)
     17  1  akm: 0 AUTO ("wpa-psk": SAE / PSK-SHA256 / PSK per AP) | 1 NONE | 2 PSK | 3 PSK_SHA256 | 4 SAE
     18  1  autoconnect 0/1
-    19  1  flags: bit 0 HIDDEN
+    19  1  flags: bit 0 HIDDEN, bit 4 SAE_ONLY (Transition Disable KDE seen; WPA2-PSK never again)
     20  4  priority (i32, higher first)
     24  1  ssid_len (1..32)
     25  1  id_len (0..64)
@@ -397,7 +397,8 @@ entries (count × entry_size)
     64 32  ssid
     96 64  id (UTF-8 display name; the NM shim uses the SSID)
    160 128 secret: passphrase (8..63) | 64 hex digits | SAE password (<= 128)
-   288 32  reserved (v1: zero)
+   288 30  sae_bss: 5 x BSSID where SAE worked for this profile (zero = free); a PSK-only offer there is refused
+   318  2  reserved (v1: zero)
 trailer
      4     crc32 (CRC-32/ISO-HDLC = zlib.crc32) of every byte before it
 ```

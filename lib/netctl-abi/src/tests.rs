@@ -559,3 +559,31 @@ fn stamp_policy() {
     assert!(!stamp(&mut p, 1_800_000_000 + 3600), "within 6 h: no write");
     assert!(stamp(&mut p, 1_800_000_000 + 7 * 3600));
 }
+
+#[test]
+fn sae_state_survives_the_slot_file() {
+    use crate::profiles::{Profile, ENTRY_SIZE, SAE_BSS_MAX};
+    let mut p = Profile::new_wifi([7; 16], b"Net", crate::akm::AUTO, b"12345678").unwrap();
+    p.flags |= crate::profile_flags::SAE_ONLY;
+    assert!(p.add_sae_bss(&[2, 0, 0, 0, 0, 1]));
+    assert!(!p.add_sae_bss(&[2, 0, 0, 0, 0, 1]), "no duplicate");
+    assert!(!p.add_sae_bss(&[0; 6]), "an all-zero BSSID never becomes sticky");
+    let mut e = [0u8; ENTRY_SIZE];
+    p.encode(&mut e);
+    let q = Profile::decode(&e).unwrap();
+    assert!(q.flags & crate::profile_flags::SAE_ONLY != 0);
+    assert!(q.has_sae_bss(&[2, 0, 0, 0, 0, 1]));
+    assert!(!q.has_sae_bss(&[0; 6]));
+    // Fill past the limit: the oldest goes.
+    let mut r = q;
+    for i in 2..(SAE_BSS_MAX as u8 + 3) { r.add_sae_bss(&[2, 0, 0, 0, 0, i]); }
+    assert!(!r.has_sae_bss(&[2, 0, 0, 0, 0, 1]));
+    assert!(r.has_sae_bss(&[2, 0, 0, 0, 0, SAE_BSS_MAX as u8 + 2]));
+    // forget-sae clears both.
+    assert!(r.clear_sae());
+    assert!(!r.clear_sae());
+    let mut e2 = [0u8; ENTRY_SIZE];
+    r.encode(&mut e2);
+    let z = Profile::decode(&e2).unwrap();
+    assert!(z.flags & crate::profile_flags::SAE_ONLY == 0 && z.sae_bss == [[0; 6]; SAE_BSS_MAX]);
+}

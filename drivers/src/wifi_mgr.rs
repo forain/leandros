@@ -395,6 +395,12 @@ struct St {
     sae_sticky: Vec<([u8; 16], [u8; 6])>,
     /// Profiles the AP told (Transition Disable KDE) to stop using WPA2-PSK.
     sae_only: Vec<[u8; 16]>,
+    /// What the slot files said at the last profile load (flag SAE_ONLY / pinned BSSes), so a
+    /// `netctl forget-sae` + reload can tell stored state from this boot's.
+    persisted_only: Vec<[u8; 16]>,
+    persisted_sticky: Vec<([u8; 16], [u8; 6])>,
+    /// Profiles whose `not downgrading` refusal was already logged.
+    refused_logged: Vec<[u8; 16]>,
     /// (profile, `now_ms` of its last successful connection this boot).
     used: Vec<([u8; 16], u64)>,
     /// BSSs whose RSN details were logged as not joinable, with the `ext`
@@ -447,7 +453,7 @@ impl Mgr {
                 },
                 bss: Vec::new(), last_scan: None, last_scan_ms: 0, scan_gen: 0, radio_on: true, caps: 0,
                 age_out_ms: BSS_AGE_OUT_MS as u64, auto_blocked: false, wrong_key: Vec::new(), wk_bss: Vec::new(), backoff: Vec::new(),
-                bss_backoff: Vec::new(), bss_rejected: Vec::new(), sae_sticky: Vec::new(), sae_only: Vec::new(), used: Vec::new(), rejected_logged: Vec::new(), flaps: Vec::new(),
+                bss_backoff: Vec::new(), bss_rejected: Vec::new(), sae_sticky: Vec::new(), sae_only: Vec::new(), persisted_only: Vec::new(), persisted_sticky: Vec::new(), refused_logged: Vec::new(), used: Vec::new(), rejected_logged: Vec::new(), flaps: Vec::new(),
                 fallback: Vec::new(), next_auto_ms: 0, next_attempt: 1, last_signal: (0, 0),
             }),
             events: Mutex::new((0, VecDeque::new())),
@@ -534,7 +540,7 @@ impl Mgr {
                 st.ws.pmf = 0;
                 st.ws.attempt = 0;
                 st.ws.tx_rate_kbps = 0;
-                st.ws.flags &= !(wifi_flags::AUTO | wifi_flags::PMF_ACTIVE);
+                st.ws.flags &= !(wifi_flags::AUTO | wifi_flags::PMF_ACTIVE | wifi_flags::SAE_USED | wifi_flags::TD_WPA3);
                 if state != wifi_state::DISCONNECTED || why == reason::NONE {
                     st.ws.ieee_status = 0;
                     st.ws.ieee_reason = 0;
@@ -906,19 +912,52 @@ impl Mgr {
     /// SAE already worked for this profile on this BSS, or the profile is SAE-only.
     fn sae_locked(&self, uuid: &[u8; 16], bssid: [u8; 6]) -> bool {
         if uuid_is_nil(uuid) { return false; }
+        let (only, pinned) = Self::stored_sae(uuid, &bssid);
         let st = self.st.lock();
-        st.sae_only.contains(uuid) || st.sae_sticky.contains(&(*uuid, bssid))
+        only || pinned || st.sae_only.contains(uuid) || st.sae_sticky.contains(&(*uuid, bssid))
     }
 
-    /// Whether the profile was told by an AP to disable WPA2-PSK.
-    pub fn sae_only(&self, uuid: &[u8; 16]) -> bool { self.st.lock().sae_only.contains(uuid) }
+    /// The slot file's SAE state for a profile: (Transition Disable flag, `bssid` pinned).
+    fn stored_sae(uuid: &[u8; 16], bssid: &[u8; 6]) -> (bool, bool) {
+        crate::wifi_api::with_profiles(|_, l| l.iter().find(|p| p.uuid == *uuid)
+            .map_or((false, false), |p| (p.flags & netctl_abi::profile_flags::SAE_ONLY != 0, p.has_sae_bss(bssid))))
+    }
+
+    /// Whether the profile was told by an AP to disable WPA2-PSK (this boot or stored).
+    pub fn sae_only(&self, uuid: &[u8; 16]) -> bool {
+        Self::stored_sae(uuid, &[0; 6]).0 || self.st.lock().sae_only.contains(uuid)
+    }
+
+    /// A new profile list was published: adopt the stored SAE state, and drop this boot's entries
+    /// the files no longer have (`netctl forget-sae`). Entries of profiles that are not in the
+    /// list (legacy) and fresh ones the stamper has not written yet stay.
+    fn sae_reload(&self) {
+        let now = now_ms();
+        let (only, pinned, known): (Vec<[u8; 16]>, Vec<([u8; 16], [u8; 6])>, Vec<[u8; 16]>) = crate::wifi_api::with_profiles(|_, l| {
+            let mut o = Vec::new(); let mut s = Vec::new();
+            for p in l {
+                if p.flags & netctl_abi::profile_flags::SAE_ONLY != 0 { o.push(p.uuid); }
+                for b in p.sae_bss.iter().filter(|b| **b != [0; 6]) { s.push((p.uuid, *b)); }
+            }
+            (o, s, l.iter().map(|p| p.uuid).collect())
+        });
+        let mut st = self.st.lock();
+        let fresh = |used: &Vec<([u8; 16], u64)>, u: &[u8; 16]| used.iter().any(|x| x.0 == *u && now.saturating_sub(x.1) < 10_000);
+        let used = st.used.clone();
+        let (po, ps) = (st.persisted_only.clone(), st.persisted_sticky.clone());
+        st.sae_only.retain(|u| only.contains(u) || !known.contains(u) || (!po.contains(u) && fresh(&used, u)));
+        st.sae_sticky.retain(|k| pinned.contains(k) || !known.contains(&k.0) || (!ps.contains(k) && fresh(&used, &k.0)));
+        st.persisted_only = only;
+        st.persisted_sticky = pinned;
+        st.refused_logged.clear();
+    }
 
     /// SAE succeeded: pin it for this profile and BSS (and, with the Transition
     /// Disable bit, for the whole profile).
     fn note_sae(&self, uuid: &[u8; 16], bssid: [u8; 6], td: bool) {
         if uuid_is_nil(uuid) { return; }
         let mut st = self.st.lock();
-        if !st.sae_sticky.contains(&(*uuid, bssid)) {
+        if bssid != [0; 6] && !st.sae_sticky.contains(&(*uuid, bssid)) {
             if st.sae_sticky.len() >= 32 { st.sae_sticky.remove(0); }
             st.sae_sticky.push((*uuid, bssid));
         }
@@ -1166,6 +1205,7 @@ pub fn run<R: Radio>(mgr: &'static Mgr, r: &mut R) {
                         st.auto_blocked = false;
                         st.next_auto_ms = 0;
                     }
+                    mgr.sae_reload();
                     mgr.refresh_flags();
                 }
             }
@@ -1351,6 +1391,11 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
     // SAE worked here before, or the AP's Transition Disable KDE said so: a
     // PSK-only offer now is a downgrade, not a fallback.
     if a != akm::SAE && a != akm::NONE && req.akm == akm::AUTO && mgr.sae_locked(&req.uuid, nc.bssid) {
+        let first = { let mut st = mgr.st.lock(); if st.refused_logged.contains(&req.uuid) { false } else { st.refused_logged.push(req.uuid); true } };
+        if first {
+            mgr.log(&alloc::format!("profile '{}': {} used WPA3 (SAE) before and now offers only WPA2-PSK; not downgrading. If the AP was reconfigured on purpose: `netctl forget-sae '{}'`, or set the profile's akm to psk",
+                wf::ssid_display(&req.ssid), fmt_mac(&nc.bssid), wf::ssid_display(&req.ssid)));
+        }
         return fail_attempt(mgr, r, &req, &Fail::new(reason::UNSUPPORTED_SECURITY,
             "this network used WPA3 (SAE) before; not downgrading to WPA2-PSK"), false);
     }
@@ -1395,13 +1440,16 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
     }
     // Connected.
     mgr.note_success(&req.uuid, nc.bssid);
+    let mut sae_td = false;
     if a == akm::SAE {
         let td = r.transition_disable() & crate::wifi_crypto::TD_WPA3_PERSONAL != 0;
+        sae_td = td;
         if td { mgr.log(&alloc::format!("{} sent a Transition Disable KDE: WPA2-PSK is off for this profile", fmt_mac(&nc.bssid))); }
         mgr.note_sae(&req.uuid, nc.bssid, td);
     } else if a != akm::NONE && r.transition_disable() & crate::wifi_crypto::TD_WPA3_PERSONAL != 0 {
         // A PSK association whose AP says WPA3-Personal exists: the next attempt must use SAE.
         mgr.note_sae(&req.uuid, [0; 6], true);
+        sae_td = true;
     }
     {
         // Ask the radio before taking the state lock: a firmware query can
@@ -1410,6 +1458,9 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
         let rate = r.tx_rate_kbps();
         let mut st = mgr.st.lock();
         st.ws.akm = a;
+        st.ws.flags &= !(wifi_flags::SAE_USED | wifi_flags::TD_WPA3);
+        if a == akm::SAE { st.ws.flags |= wifi_flags::SAE_USED; }
+        if sae_td { st.ws.flags |= wifi_flags::TD_WPA3; }
         st.ws.tx_rate_kbps = rate;
         st.last_signal = (now_ms(), nc.signal_dbm);
     }
@@ -1517,6 +1568,7 @@ fn connected<R: Radio>(mgr: &Mgr, r: &mut R, req: &Req, bssid: [u8; 6]) -> After
                         st.bss_rejected.clear();
                     st.auto_blocked = false;
                 }
+                mgr.sae_reload();
                 mgr.refresh_flags();
             }
             WifiCmd::Disconnect { block_autoconnect } => {
