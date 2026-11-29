@@ -59,6 +59,7 @@ impl Radio for KRadio {
     fn rfkill_released(&mut self) -> bool { (self.ops.rfkill_released)(self.ctx) }
     fn signal(&mut self) -> Option<i8> { let mut s = 0i8; if (self.ops.signal)(self.ctx, &mut s) { Some(s) } else { None } }
     fn tx_rate_kbps(&mut self) -> u32 { (self.ops.tx_rate_kbps)(self.ctx) }
+    fn transition_disable(&mut self) -> u8 { (self.ops.transition_disable)(self.ctx) }
 }
 
 fn cstr(b: &[u8]) -> &str {

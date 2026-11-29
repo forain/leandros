@@ -274,6 +274,8 @@ pub struct KWifiRadioOps {
     pub kick: extern "C" fn(usize),
     /// The manager loop ended (the kernel thread is done with the table).
     pub stopped: extern "C" fn(usize),
+    /// The Transition Disable bitmap of the last connect (0 = none).
+    pub transition_disable: extern "C" fn(usize) -> u8,
 }
 
 /// Legacy network (wifi.conf / wifi.ssid=) as the autoconnect profile until netctl publishes the
@@ -326,6 +328,7 @@ extern "C" fn t_signal(c: usize, out: *mut i8) -> bool {
     match h(c).r.signal() { Some(s) => { unsafe { *out = s; } true } None => false }
 }
 extern "C" fn t_rate(c: usize) -> u32 { h(c).r.tx_rate_kbps() }
+extern "C" fn t_td(c: usize) -> u8 { h(c).r.transition_disable() }
 extern "C" fn t_kick(c: usize) { (h(c).kick)() }
 extern "C" fn t_stopped(c: usize) { h(c).done.store(true, Ordering::Release); }
 
@@ -348,7 +351,7 @@ pub fn register(r: Box<dyn Radio>, name: &str, prefix: &str, mac: [u8; 6], kick:
         size: core::mem::size_of::<KWifiRadioOps>(), caps, mac, name: fixed(name), prefix: fixed(prefix),
         scan: t_scan, connect: t_connect, poll_connected: t_poll, leave: t_leave, settle: t_settle, idle: t_idle,
         set_radio: t_set_radio, hw_rfkill: t_rfkill, rfkill_released: t_rfkill_rel, signal: t_signal,
-        tx_rate_kbps: t_rate, kick: t_kick, stopped: t_stopped,
+        tx_rate_kbps: t_rate, kick: t_kick, stopped: t_stopped, transition_disable: t_td,
     };
     let lg = legacy.map(|(s, p)| KLegacy { ssid: s.as_ptr(), ssid_len: s.len(), psk: p.as_ptr(), psk_len: p.len() });
     let rc = crate::kenv::wifi_register(&ops, holder as usize, lg.as_ref().map_or(core::ptr::null(), |l| l as *const KLegacy));
