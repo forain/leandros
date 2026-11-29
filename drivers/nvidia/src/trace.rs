@@ -8,6 +8,7 @@
 //!     prints when a step overruns.
 //! Lock-free and allocation-free: usable from the RM ISR.
 
+use crate::kenv::sched;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::nvlog;

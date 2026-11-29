@@ -17,12 +17,13 @@
 //! - Everything is zeroed (RM passes `zeroed` when it needs it; zeroing
 //!   always costs ~10 ms for the 63 MB radix3 copy and removes a variable).
 
+use crate::kenv::{mm, sched};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use mm::kva::CacheMode;
+use crate::kenv::mm::kva::CacheMode;
 
 use crate::{nvlog, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, NV_ERR_NO_MEMORY, NV_OK};
 

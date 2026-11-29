@@ -14,9 +14,10 @@
 //! every expired slice logs one line naming the lock and the waiting time,
 //! and is an abort point for the bring-up watchdog (`device::abort_point`).
 
+use crate::kenv::sched;
 use core::ffi::c_void;
 
-use sched::ksync::{KCompletion, KRawMutex, KRawRwLock, KSemaphore, RawSpinLock};
+use crate::kenv::sched::ksync::{KCompletion, KRawMutex, KRawRwLock, KSemaphore, RawSpinLock};
 
 use crate::{nvlog, NV_ERR_INVALID_REQUEST, NV_ERR_NO_MEMORY, NV_ERR_TIMEOUT_RETRY, NV_OK};
 

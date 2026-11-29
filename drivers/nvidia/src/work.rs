@@ -7,11 +7,12 @@
 //! `nv->queue` is set to a non-NULL cookie so RM treats the device queue as
 //! present.
 
+use crate::kenv::sched;
 use alloc::sync::Arc;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sched::workqueue::WorkQueue;
+use crate::kenv::sched::workqueue::WorkQueue;
 
 use crate::{nvlog, NV_ERR_ILLEGAL_ACTION, NV_ERR_NOT_READY, NV_ERR_NO_MEMORY, NV_OK};
 

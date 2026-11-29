@@ -9,12 +9,13 @@
 //! WB + UC), the lock / wait / delay callbacks, and nv_get_firmware on the
 //! staged GSP image. Ends with `[nvrm] testdev: N pass, M fail`.
 
+use crate::kenv::{drivers, mm, sched};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use drivers::irq::{self, IrqReturn};
-use drivers::pci::PciFunction;
-use sched::ksync::KSemaphore;
+use crate::kenv::drivers::irq::{self, IrqReturn};
+use crate::kenv::drivers::pci::PciFunction;
+use crate::kenv::sched::ksync::KSemaphore;
 
 use crate::glue::{self, NvState};
 use crate::mem::{NV_MEMORY_CACHED, NV_MEMORY_UNCACHED};

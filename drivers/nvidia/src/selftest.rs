@@ -30,6 +30,7 @@
 //! bring-up watchdog; the stick log is flushed before every step that touches
 //! the GPU.
 
+use crate::kenv::{drivers, mm, sched};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
