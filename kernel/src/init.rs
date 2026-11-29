@@ -550,7 +550,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::firmware::init();
     sched::register_dump_hook(sched::workqueue::dump);
     crate::ktest::maybe_start();
-    #[cfg(all(feature = "nvidia", target_arch = "x86_64"))] nvidia_rm::start_thread(); // [nvrm] thread, after init took its pid; one line, see above
+    drivers::gpu_hooks::run_late_start(); // GPU driver threads ([nvrm]), after init took its pid; one line, see above
     serial_print_str("[INIT] Starting scheduler loop...\n");
     crate::console_staging_enable();
     sched::run();

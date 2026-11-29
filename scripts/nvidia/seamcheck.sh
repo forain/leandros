@@ -38,7 +38,9 @@ import re, subprocess, sys, hashlib
 elf, out = sys.argv[1:3]
 p = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-w", elf], capture_output=True, text=True, check=True)
 hashre = re.compile(r"17h[0-9a-f]{16}E")
-def norm_sym(s): return hashre.sub("E", s)
+v0re = re.compile(r"C[sc][0-9A-Za-z]*_")      # v0-mangling crate disambiguators change whenever a crate's contents do
+sufre = re.compile(r"\.[0-9]+(?![0-9A-Za-z_])")  # rustc/llvm ".1234" local-copy suffixes renumber with unrelated edits
+def norm_sym(s): return sufre.sub("", v0re.sub("Cs_", hashre.sub("E", s)))
 funcs, cur, name = {}, None, None
 head = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 ins = re.compile(r"^\s*[0-9a-f]+:\t(.*)$")

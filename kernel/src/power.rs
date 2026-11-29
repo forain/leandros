@@ -665,9 +665,7 @@ fn kexec_quiesced_line(ok: &[&str], xhci: usize, bad: &[&str]) -> alloc::string:
 /// system memory). Bounded by `nvidia.kexec_timeout_ms`; a failure makes
 /// devreset reset the GPU instead (drivers/nvidia/src/kexec.rs).
 fn nvidia_kexec_unload() {
-    #[cfg(all(feature = "nvidia", target_arch = "x86_64"))]
-    {
-        let r = nvidia_rm::kexec::kexec_unload();
+    for r in drivers::gpu_hooks::run_kexec_unload() {
         for l in &r.lines {
             serial_print_str(&alloc::format!("[KEXEC] {}\n", l));
         }
