@@ -976,11 +976,13 @@ fn wrwin_open(disk: &str, start: u64, len: u64) -> Option<std::fs::File> {
     struct WrWin { count: u32, flags: u32, r: [[u64; 2]; 16] }
     const BLKWRWIN: libc::c_ulong = 0x4108_12F0;
     let path = if disk.starts_with("/dev/") { disk.to_string() } else { format!("/dev/{}", disk) };
-    let f = std::fs::File::open(path).ok()?;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
     let mut w = WrWin { count: 1, flags: 0, r: [[0; 2]; 16] };
     w.r[0] = [start, len];
     use std::os::unix::io::AsRawFd;
-    (unsafe { libc::ioctl(f.as_raw_fd(), BLKWRWIN as _, &w as *const WrWin) } == 0).then_some(f)
+    let ok = unsafe { libc::ioctl(f.as_raw_fd(), BLKWRWIN as _, &w as *const WrWin) } == 0;
+    if !ok { eprintln!("blkwin: BLKWRWIN ioctl: {}", io::Error::last_os_error()); }
+    ok.then_some(f)
 }
 
 fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
@@ -1250,9 +1252,58 @@ const USAGE: &str = "usage: espctl [--dev /dev/<esp>] <command>
   klog [--all|--list|--boot N]  console log partition: this boot (dmesg), or all 4
   ls [dir] | cat <f> | get <f> <local> | put <local> <f> | rm <f>";
 
+/// `blkwin DISK START COUNT -- CMD [ARGS...]`: run CMD while a BLKWRWIN write
+/// window over exactly [START, START+COUNT) (512-byte sectors) of the whole-disk
+/// node DISK is held open; exit with CMD's status. Writes through any node of
+/// the disk succeed only inside the window while it is alive.
+fn blkwin_main(a: Vec<String>) -> ! {
+    let usage = || -> ! { eprintln!("usage: blkwin /dev/DISK START_SECTOR COUNT -- CMD [ARGS...]"); std::process::exit(2) };
+    if a.len() < 5 || a[3] != "--" { usage(); }
+    let (start, len) = match (a[1].parse::<u64>(), a[2].parse::<u64>()) {
+        (Ok(s), Ok(l)) if l > 0 => (s, l),
+        _ => usage(),
+    };
+    let win = match wrwin_open(&a[0], start, len) {
+        Some(f) => f,
+        None => { eprintln!("blkwin: BLKWRWIN on {} refused (not root, not a whole-disk node, or kernel without write windows)", a[0]); std::process::exit(1) }
+    };
+    // e2fsprogs refuse a node whose BLKROGET says read-only even under a window,
+    // so clear the disk's flag for the run (best effort: the SD lock may refuse,
+    // then BLKROGET is already 0 on its window-only nodes) and put it back after.
+    use std::os::unix::io::AsRawFd;
+    let (blkroget, blkroset): (libc::c_ulong, libc::c_ulong) = (0x125E, 0x125D);
+    let mut was_ro: libc::c_int = 0;
+    let got = unsafe { libc::ioctl(win.as_raw_fd(), blkroget as _, &mut was_ro as *mut libc::c_int) } == 0;
+    let mut cleared = false;
+    if got && was_ro != 0 {
+        let zero: libc::c_int = 0;
+        cleared = unsafe { libc::ioctl(win.as_raw_fd(), blkroset as _, &zero as *const libc::c_int) } == 0;
+        if !cleared { eprintln!("blkwin: note: BLKROSET 0 refused ({}); continuing with the window only", std::io::Error::last_os_error()); }
+    }
+    let st = std::process::Command::new(&a[4]).args(&a[5..]).status();
+    if cleared {
+        let one: libc::c_int = 1;
+        unsafe { libc::ioctl(win.as_raw_fd(), blkroset as _, &one as *const libc::c_int) };
+    }
+    drop(win);
+    match st {
+        Ok(s) => {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::exit(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)))
+        }
+        Err(e) => { eprintln!("blkwin: {}: {}", a[4], e); std::process::exit(127) }
+    }
+}
+
 fn main() {
-    // Installed a second time as /usr/sbin/mbrtool.
+    // Installed a second time as /usr/sbin/mbrtool and /usr/sbin/blkwin.
     let argv0 = std::env::args().next().unwrap_or_default();
+    if argv0.rsplit('/').next() == Some("blkwin") {
+        blkwin_main(std::env::args().skip(1).collect());
+    }
+    if std::env::args().nth(1).as_deref() == Some("blkwin") {
+        blkwin_main(std::env::args().skip(2).collect());
+    }
     if argv0.rsplit('/').next() == Some("mbrtool") {
         let a: Vec<String> = std::env::args().skip(1).collect();
         if let Err(e) = mbr::run(a) { eprintln!("mbrtool: {}", e); std::process::exit(1); }
