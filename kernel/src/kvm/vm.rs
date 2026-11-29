@@ -149,17 +149,18 @@ pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
         KVM_GET_DIRTY_LOG => match rd::<KvmDirtyLog>(arg) { Ok(l) => vm.get_dirty_log(&l), Err(e) => e },
         KVM_CLEAR_DIRTY_LOG => match rd::<KvmClearDirtyLog>(arg) { Ok(l) => vm.clear_dirty_log(&l), Err(e) => e },
         KVM_ENABLE_CAP => match rd::<KvmEnableCap>(arg) { Ok(c) => vm.enable_cap(&c), Err(e) => e },
+        KVM_GET_STATS_FD => -25, // ENOTTY, QEMU probes it and tolerates the failure
         _ => -25, // ENOTTY
     }
 }
 
-/// KVM_SIGNAL_MSI: 1 = delivered, 0 = dropped (no such mapping / ITS off), as on Linux.
+/// KVM_SIGNAL_MSI: 1 = delivered, 0 = no mapping / unmapped collection, -EBUSY = ITS or LPIs off, as on Linux.
 fn signal_msi(vm: &Arc<Vm>, m: &KvmMsi) -> isize {
     if m.flags & !KVM_MSI_VALID_DEVID != 0 || m.flags & KVM_MSI_VALID_DEVID == 0 { return -22; }
     match (vm.has_vgic(), vgic()) {
         (true, Some(b)) => match b.msi(vm, m.devid, m.data) {
             Ok(()) => 1,
-            Err(2) | Err(16) => 0,
+            Err(2) => 0,
             Err(e) => -(e as isize),
         },
         _ => -6,

@@ -121,11 +121,13 @@ impl Vgic {
         let its = self.its.as_ref().ok_or(abi_shim::EINVAL)?;
         if !its.enabled { return Err(abi_shim::EBUSY); }
         let ite = self.its_lookup(dev, eid).ok_or(ENOENT)?;
-        let v = match self.lpis.get_mut(&ite.intid) {
-            Some(l) => { l.irq.latch = true; l.vcpu }
-            None => return Err(ENOENT),
-        };
-        if v < self.nr_vcpus { self.kick_one(v); }
+        // Linux `vgic_its_resolve_lpi`: an unmapped collection returns 0 without pending the LPI
+        // (a later MAPC must not deliver it; reported as 0 like an unmapped event); a redistributor with LPIs off gives -EBUSY.
+        let v = self.lpis.get(&ite.intid).ok_or(ENOENT)?.vcpu;
+        if v >= self.nr_vcpus { return Err(ENOENT); }
+        if !self.cpus[v].lpi_en { return Err(abi_shim::EBUSY); }
+        if let Some(l) = self.lpis.get_mut(&ite.intid) { l.irq.latch = true; }
+        self.kick_one(v);
         Ok(self.take_kicks())
     }
 
@@ -306,7 +308,9 @@ impl Vgic {
         if gpa < b || gpa >= b + ITS_REGION { return false; }
         let off = gpa - b;
         if off >= 0x1_0000 {
-            // Translation frame: a CPU write to GITS_TRANSLATER has no requester id here.
+            // Translation frame: a CPU write to GITS_TRANSLATER has no requester id (Linux has no
+            // region there: RAZ/WI).
+            if !write { *val = 0; }
             return true;
         }
         self.sized(off, len, write, val, false, |s, o| s.its_rd32(o), |s, o, v| s.its_wr32(o, v, mem));
