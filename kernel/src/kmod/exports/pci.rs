@@ -98,7 +98,7 @@ pub extern "C" fn kapi_page_alloc(order: u32, below: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn kapi_page_free(phys: u64, order: u32) {
-    crate::kmod::lower::note_page_free(phys);
+    crate::kmod::lower::note_page_free(phys, order);
     if phys != 0 && (order as usize) < mm::buddy::MAX_ORDER { mm::buddy::free(phys as usize, order as usize); }
 }
 

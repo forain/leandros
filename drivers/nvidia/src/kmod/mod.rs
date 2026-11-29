@@ -10,8 +10,6 @@ pub mod drivers {
     pub use kmod_gpu::{cmdline_known, cmdline_opt, cmdline_word, DriverError};
     pub mod irq {
         pub use kmod_kapi::irq::*;
-        /// The kapi has no per-vector MSI mask: bus mastering off (the caller's next step) is what quiesces it.
-        pub fn msi_set_masked(_h: &IrqHandle, _masked: bool) -> bool { false }
     }
 
     pub mod pci {
@@ -111,6 +109,9 @@ pub mod drivers {
         pub struct KexecOut { pub lines: alloc::vec::Vec<alloc::string::String>, pub force_reset: Option<(u8, u8, u8)> }
         pub fn register_late_start(f: fn()) { super::super::prims::late_start(f) }
         pub fn register_kexec_unload(f: fn() -> KexecOut) { super::super::prims::kexec_unload(f) }
+        /// Hand both hooks to the kernel. Done after `init` has queued its work: a hook registered on a running
+        /// system runs at once.
+        pub fn arm() { super::super::prims::arm_hooks() }
     }
     #[allow(unused)]
     fn _v(_: Vec<u8>) {}
@@ -147,8 +148,8 @@ pub mod sched {
     pub use kmod_gpu::sched::uaccess;
 
     pub fn current_pid() -> u32 { kmod_kapi::sys_common::current_pid() }
-    /// No `kapi` exports the CPU number yet (TODO with the nvkmod lane): 0 is a valid id on every machine.
-    pub unsafe fn cpu_id() -> usize { 0 }
+    /// The current CPU number (`kapi_cpu_id`, the completion-handler export).
+    pub unsafe fn cpu_id() -> usize { kmod_kapi::blk::env::ipi::cpu_id() }
     pub fn yield_now(_why: &str) { kthread::yield_now() }
     /// Path of the calling process's executable (the kapi has no per-tgid query).
     pub fn exe_path(_tgid: u32, out: &mut [u8]) -> Option<usize> {
@@ -179,6 +180,6 @@ pub unsafe extern "C" fn serial_print_str_raw(s: *const u8, len: usize) {
     if s.is_null() { return; }
     kmod_gpu::emit(&alloc::string::String::from_utf8_lossy(core::slice::from_raw_parts(s, len)));
 }
-/// The kapi exports no TSC rate yet (TODO with the nvkmod lane): 0 makes `os_get_cpu_frequency` report 1 GHz.
+/// The TSC rate (`kapi_tsc_khz`): `os_get_cpu_frequency` and the time conversions read it by this name.
 #[no_mangle]
-pub extern "C" fn arch_tsc_khz() -> u64 { 0 }
+pub extern "C" fn arch_tsc_khz() -> u64 { kmod_kapi::nv::tsc_khz() }

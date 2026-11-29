@@ -36,6 +36,13 @@ pub fn hold_irq(owner: KmodId, key: u64, h: drivers::irq::IrqHandle) {
     IRQS.lock().push((super::gate::owner(owner), key, h));
 }
 
+/// Mask / unmask the MSI vector of a held handle (per-vector masking only). `None`: `owner` holds no such handle.
+pub fn msi_set_masked(owner: KmodId, key: u64, masked: bool) -> Option<bool> {
+    let v = IRQS.lock();
+    let h = v.iter().find(|x| x.0 == owner && x.1 == key)?;
+    Some(drivers::irq::msi_set_masked(&h.2, masked))
+}
+
 /// Is any MSI-X handle on the table at `table_va` still held?
 pub fn has_msix_handle(table_va: usize) -> bool { IRQS.lock().iter().any(|x| x.2.msix_table() == Some(table_va)) }
 
@@ -121,14 +128,41 @@ pub fn note_page_alloc(phys: u64, order: u32) {
     let g = super::gate::running_owner().0;
     if g != 0 && phys != 0 { DMA.lock().push((KmodId(g), phys, order)); }
 }
-pub fn note_page_free(phys: u64) {
+/// Aligned power-of-two pieces covering [from, to) (bytes, page aligned).
+fn aligned_pieces(mut from: u64, to: u64, owner: KmodId, out: &mut Vec<(KmodId, u64, u32)>) {
+    while from < to {
+        let mut k = 0u32;
+        while (k as usize) + 1 < 20 && from % (4096u64 << (k + 1)) == 0 && from + (4096u64 << (k + 1)) <= to { k += 1; }
+        out.push((owner, from, k));
+        from += 4096u64 << k;
+    }
+}
+
+/// A block of `1 << order` pages starting at `phys` went back to the buddy allocator. The module may free a block
+/// in other pieces than it allocated it (a run of two adjacent chunks as one block, the tail of a block, a block in
+/// halves): every record the freed range overlaps gives up exactly that range and keeps the rest.
+pub fn note_page_free(phys: u64, order: u32) {
+    let (fs, fe) = (phys, phys.saturating_add(4096u64 << order.min(40)));
     let mut v = DMA.lock();
-    if let Some(i) = v.iter().position(|x| x.1 == phys) { v.remove(i); }
+    let mut keep = Vec::new();
+    v.retain(|&(o, s, k)| {
+        let e = s + (4096u64 << k);
+        if e <= fs || s >= fe { return true; }
+        if s < fs { aligned_pieces(s, fs, o, &mut keep); }
+        if fe < e { aligned_pieces(fe, e, o, &mut keep); }
+        false
+    });
+    v.extend(keep);
 }
 /// Pages the generation still owns after exit: logged, never freed (no IOMMU).
 pub fn dma_leftover(owner: KmodId) -> usize {
     let mut v = DMA.lock();
     let n: usize = v.iter().filter(|x| x.0 == owner).map(|x| 1usize << x.2).sum();
+    if n != 0 {
+        let mut t = alloc::string::String::new();
+        for x in v.iter().filter(|x| x.0 == owner).take(8) { t.push_str(&alloc::format!(" {:#x}/o{}", x.1, x.2)); }
+        drivers::pci::serial_debug(&alloc::format!("[kmod] DMA leftover (first 8 phys/order):{}\n", t));
+    }
     v.retain(|x| x.0 != owner);
     n
 }

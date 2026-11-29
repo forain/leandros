@@ -473,6 +473,12 @@ pub mod irq {
     /// Give an interrupt back (task context). A MSI-X handle goes before `MsixTable::disable`.
     pub fn free_irq(h: IrqHandle) { unsafe { sys::kapi_irq_free(owner(), h.key); } }
 
+    /// Mask / unmask the MSI vector of a handle from `request_msi` (per-vector masking only; `false` when the
+    /// function has none or the handle is not this module's). Any context.
+    pub fn msi_set_masked(h: &IrqHandle, masked: bool) -> bool {
+        unsafe { sys::kapi_msi_set_masked(owner(), h.key, masked as u32) == 1 }
+    }
+
     fn raw(h: IrqHandler) -> kmod_abi::KIrqHandler { unsafe { core::mem::transmute(h) } }
 
     /// Where an interrupt comes from (the Y build's `irq::IrqSource`, line variant only).

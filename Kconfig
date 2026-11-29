@@ -65,9 +65,14 @@ config WIFI_STACK
 	  Shared wifi_* stack (selected by Wi-Fi drivers).
 
 config NVIDIA
-	bool "NVIDIA GPUs via OpenRM (needs ports/openrm build; ./build-all.sh --nvidia)"
+	tristate "NVIDIA GPUs via OpenRM (needs ports/openrm build; ./build-all.sh --nvidia = y)"
 	depends on ARCH_X86_64
 	default n
+	help
+	  =y links OpenRM into the kernel (Cargo feature nvidia, same as build-all.sh --nvidia).
+	  =m builds modules/nvidia into nvidia.kmod (loaded by the PCI alias 10de + display
+	  class; ENODEV without an NVIDIA GPU; unloadable only while no GPU registered DRM/KMS).
+	  Both need NVIDIA's libnvrm.a (ports/openrm/build.sh).
 
 config KVM
 	bool "KVM host support (EL2/VHE; /dev/kvm, Linux KVM ioctl ABI)"

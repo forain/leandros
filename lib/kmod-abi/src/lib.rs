@@ -569,6 +569,8 @@ pub mod sys {
         pub fn kapi_cond_resched();
         pub fn kapi_active_cpu_count() -> u32;
         pub fn kapi_realtime_ns() -> u64;
+        pub fn kapi_tsc_khz() -> u64;
+        pub fn kapi_msi_set_masked(owner: KmodId, key: u64, masked: u32) -> i32;
         pub fn kapi_current_tgid() -> u32;
         pub fn kapi_current_euid() -> u32;
         pub fn kapi_host_capable(cap: u32) -> bool;

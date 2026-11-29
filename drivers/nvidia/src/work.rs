@@ -35,6 +35,16 @@ pub(crate) fn init() -> bool {
     }
 }
 
+/// Module unload: drain and destroy the private queue (items fall back to the system queue afterwards).
+#[cfg(feature = "kmod")]
+pub(crate) fn shutdown() {
+    unsafe {
+        if let Some(q) = (*core::ptr::addr_of_mut!(QUEUE)).take() {
+            q.flush();
+        }
+    }
+}
+
 fn queue() -> Option<&'static WorkQueue> {
     unsafe {
         match &*core::ptr::addr_of!(QUEUE) {
