@@ -41,7 +41,7 @@ def exact_cmd(n):
     while n - len(" ".join(toks)) > 60:
         toks.append(f"kexec.b{i:03d}=0123456789abcdef")
         i += 1
-    rem = n - len(" ".join(toks)) - 1
+    rem = n - len(" ".join(toks)) - (1 if toks else 0)
     toks.append("kexec.z=" + "a" * (rem - 8))
     s = " ".join(toks)
     assert len(s) == n, (len(s), n)
@@ -103,6 +103,7 @@ def main():
         # --reuse-cmdline keeps the whole running line (long on x86_64): fill what is left of 2047.
         _, wc = guest("wc -c < /proc/cmdline")
         used = int(re.findall(r"\d+", wc)[-1])
+        print("  x86 running cmdline bytes:", used, flush=True)
         xlong = exact_cmd(max(60, 2000 - used - len("kexec.gen=2 ") - len(" kexec.tail=KXTAILOK"))) + " kexec.tail=KXTAILOK"
         rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=2 {xlong}'")
         r2 = kexec_exec("kexec.gen=2")
