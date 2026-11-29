@@ -130,12 +130,18 @@ try:
         sw, sh = int(cfg[-1][0]), int(cfg[-1][1])
         top, right, bottom, left = (int(x) for x in mar[-1]) if mar else (0, 0, 0, 0)
         rx, ry, rw, rh = (int(x) for x in reg[-1])
-        sx, sy = left, H - bottom - sh          # surface origin on the output
+        # The output is 1280x800 on aarch64 but 1920x1080 on the x86_64 virgl box: take the width
+        # from the dock's configure (full output width minus margins) and the height from the
+        # framebuffer, so the click lands on the real pill (a fixed 1280x800 sent it off-screen).
+        ow = sw + left + right
+        fb = len(cb.grab())
+        oh = fb // (3 * ow) if fb and fb % (3 * ow) == 0 else H
+        sx, sy = left, oh - bottom - sh         # surface origin on the output
         item = rh                                # entries are square, pill height wide
         cx, cy = sx + rx + rw - item / 2, sy + ry + rh / 2
         cb.log("CLICK at", cx, cy, f"surface=({sx},{sy},{sw},{sh}) region=({rx},{ry},{rw},{rh})")
         cb.save("minimized")
-        cb.click(cx, cy)
+        cb.click(cx, cy, ow, oh)
         st = wait_state(lambda s: "minimized" not in s, 20)
         check("un-hidden by applet click", st is not None and "minimized" not in st, str(st))
         st = wait_state(lambda s: "activated" in s, 10)
