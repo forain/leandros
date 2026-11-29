@@ -1626,3 +1626,154 @@ pub fn sa_query_frame(response: bool, transaction: u16) -> [u8; 4] {
 pub fn sa_query_response(req: &[u8]) -> Option<[u8; 4]> {
     if req.len() >= 4 && req[0] == 8 && req[1] == 0 { Some([8, 1, req[2], req[3]]) } else { None }
 }
+
+// ── 802.11w receive-side policy ─────────────────────────────────────────────
+
+/// Bit the driver sets in a received management frame's status word (the
+/// word in front of the frame in the driver's notification queue) once the
+/// frame was CCMP-decrypted by the firmware (MIC ok), its PN was fresh and its
+/// CCMP header and MIC were stripped. The firmware's own bit 31 is cleared first.
+pub const RX_MGMT_VERIFIED: u32 = 1 << 31;
+
+/// Robust management action categories (802.11-2020 Table 9-51, "Robust" = Yes).
+pub fn robust_action_category(c: u8) -> bool {
+    matches!(c, 0 | 1 | 2 | 3 | 5 | 6 | 8 | 9 | 10 | 12 | 13 | 14 | 18 | 19)
+}
+
+/// What to do with a received management frame while PMF is on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MgmtVerdict {
+    /// Not subject to PMF filtering: deliver unchanged.
+    Pass,
+    /// A unicast robust frame the firmware decrypted (MIC ok) with a fresh PN:
+    /// the frame with its CCMP header and MIC removed and the Protected bit cleared.
+    Protected(Vec<u8>),
+    /// An unprotected unicast deauthentication / disassociation: not to be
+    /// believed, but a reason for an SA Query.
+    Unprotected,
+    Drop,
+}
+
+/// Judge a received management frame (`frame` = MAC header + body, no FCS).
+/// `ccm_ok`: the firmware's RX status says CCMP with MIC ok. `last_pn`: the
+/// highest PN accepted so far on this TK for protected management frames.
+pub fn pmf_rx_mgmt(frame: &[u8], ccm_ok: bool, last_pn: &mut u64) -> MgmtVerdict {
+    let Some(hdr) = frame.get(..24) else { return MgmtVerdict::Drop };
+    let fc = u16::from_le_bytes([hdr[0], hdr[1]]);
+    if fc & 0x000c != 0 { return MgmtVerdict::Pass; }
+    let st = (fc >> 4) & 0xf;
+    let (deauth, action) = (st == 12 || st == 10, st == 13);
+    if !deauth && !action { return MgmtVerdict::Pass; }
+    let protected = fc & 0x4000 != 0;
+    if hdr[4] & 1 != 0 {
+        // Group-addressed: BIP (checked by `pmf_group_ok`); never CCMP.
+        if protected { return MgmtVerdict::Drop; }
+        if action { return MgmtVerdict::Drop; }
+        return MgmtVerdict::Pass;
+    }
+    if protected {
+        if !ccm_ok { return MgmtVerdict::Drop; }
+        let Some(ch) = frame.get(24..32) else { return MgmtVerdict::Drop };
+        // ExtIV set, key id 0 (the pairwise key).
+        if ch[3] & 0x20 == 0 || ch[3] >> 6 != 0 { return MgmtVerdict::Drop; }
+        let pn = ch[0] as u64 | (ch[1] as u64) << 8 | (ch[4] as u64) << 16 | (ch[5] as u64) << 24
+            | (ch[6] as u64) << 32 | (ch[7] as u64) << 40;
+        if pn <= *last_pn { return MgmtVerdict::Drop; }
+        // CCMP header + at least one body octet + the 8-byte MIC.
+        let Some(body) = frame.get(32..).and_then(|b| b.len().checked_sub(8).map(|n| &b[..n])) else { return MgmtVerdict::Drop };
+        if body.len() < if deauth { 2 } else { 1 } { return MgmtVerdict::Drop; }
+        *last_pn = pn;
+        let mut v = Vec::with_capacity(24 + body.len());
+        v.extend_from_slice(hdr);
+        v.extend_from_slice(body);
+        let nfc = fc & !0x4000;
+        v[0..2].copy_from_slice(&nfc.to_le_bytes());
+        return MgmtVerdict::Protected(v);
+    }
+    if deauth { return MgmtVerdict::Unprotected; }
+    match frame.get(24) {
+        Some(&c) if !robust_action_category(c) => MgmtVerdict::Pass,
+        _ => MgmtVerdict::Drop,
+    }
+}
+
+/// BIP check of a group-addressed deauthentication / disassociation against
+/// the IGTK; every slice is bounds-checked (a 22-byte frame is just `false`).
+pub fn pmf_group_ok(f: &[u8], key: &[u8; 16], id: u16, ipn: &mut u64) -> bool {
+    let (Some(a1), Some(a2), Some(a3), Some(body)) = (f.get(4..10), f.get(10..16), f.get(16..22), f.get(24..)) else { return false };
+    let fcv = match f.get(..2) { Some(b) => u16::from_le_bytes([b[0], b[1]]), None => return false };
+    let (a1, a2, a3): ([u8; 6], [u8; 6], [u8; 6]) = (a1.try_into().unwrap(), a2.try_into().unwrap(), a3.try_into().unwrap());
+    bip_verify(key, id, ipn, fcv, &a1, &a2, &a3, body)
+}
+
+/// The SA Query response action body (category 8, action 1): transaction id.
+pub fn parse_sa_query_response_body(b: &[u8]) -> Option<u16> {
+    match b {
+        [8, 1, t0, t1, ..] => Some(u16::from_le_bytes([*t0, *t1])),
+        _ => None,
+    }
+}
+
+/// SA Query procedure (802.11w 11.13): after an unprotected deauthentication
+/// the station sends protected SA Query requests every `RETRY_MS` until a
+/// protected response with one of the transaction ids arrives or
+/// `TIMEOUT_MS` passed (then the association is considered gone). One query
+/// at a time, and at most one every `MIN_INTERVAL_MS`.
+pub struct SaQuery {
+    ids: [u16; 8],
+    n: usize,
+    started: u64,
+    last_tx: u64,
+    last_end: u64,
+    active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaqAction { None, Send(u16), Timeout }
+
+impl SaQuery {
+    pub const RETRY_MS: u64 = 200;
+    pub const TIMEOUT_MS: u64 = 1000;
+    pub const MIN_INTERVAL_MS: u64 = 3000;
+    pub const fn new() -> SaQuery { SaQuery { ids: [0; 8], n: 0, started: 0, last_tx: 0, last_end: 0, active: false } }
+    pub fn active(&self) -> bool { self.active }
+    pub fn reset(&mut self) { *self = SaQuery::new(); }
+    /// An unprotected deauthentication / disassociation arrived at `now`.
+    /// `Send(t)` = start with request `t`; `None` = a query is running or one
+    /// finished too recently (the frame is ignored).
+    pub fn on_unprotected(&mut self, now: u64, rnd: u16) -> SaqAction {
+        if self.active { return SaqAction::None; }
+        if self.last_end != 0 && now.saturating_sub(self.last_end) < Self::MIN_INTERVAL_MS { return SaqAction::None; }
+        self.active = true;
+        self.n = 0;
+        self.started = now;
+        self.last_tx = now;
+        self.ids[0] = rnd;
+        self.n = 1;
+        SaqAction::Send(rnd)
+    }
+    /// Call periodically: a retransmission or the final timeout.
+    pub fn poll(&mut self, now: u64, rnd: u16) -> SaqAction {
+        if !self.active { return SaqAction::None; }
+        if now.saturating_sub(self.started) >= Self::TIMEOUT_MS {
+            self.active = false;
+            self.last_end = now.max(1);
+            return SaqAction::Timeout;
+        }
+        if now.saturating_sub(self.last_tx) >= Self::RETRY_MS && self.n < self.ids.len() {
+            self.last_tx = now;
+            self.ids[self.n] = rnd;
+            self.n += 1;
+            return SaqAction::Send(rnd);
+        }
+        SaqAction::None
+    }
+    /// A protected SA Query response with `trans` arrived: true when it
+    /// answers one of our requests (the association is alive).
+    pub fn on_response(&mut self, now: u64, trans: u16) -> bool {
+        if !self.active || !self.ids[..self.n].contains(&trans) { return false; }
+        self.active = false;
+        self.last_end = now.max(1);
+        true
+    }
+}

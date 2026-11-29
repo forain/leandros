@@ -72,3 +72,5 @@ pub mod wifi_ht;
 mod ht_tests;
 #[cfg(test)]
 mod vhtrs_tests;
+#[cfg(test)]
+mod pmf_tests;
