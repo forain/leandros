@@ -688,6 +688,10 @@ impl PciFunction {
         if off < 0x100 { return self.legacy(off, size, write); }
         #[cfg(target_arch = "aarch64")]
         if let Some(f) = cfg_backend() { return f(self.bus, self.dev, self.func, off, size, write); }
+        // aarch64 maps only buses 0..=PCI_MAX_BUS of the ECAM window: a config access to a bus beyond it (a
+        // bdf a module passes in, a bridge scan) would be a data abort on an unmapped page, so it reads as absent.
+        #[cfg(target_arch = "aarch64")]
+        if self.bus > PCI_MAX_BUS.load(core::sync::atomic::Ordering::Relaxed) { return ones; }
         let page = self.ecam_page();
         if page == 0 { return ones; }
         let a = page + off as usize;

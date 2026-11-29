@@ -926,6 +926,7 @@ fn t_kmodkapi() -> T {
 
         // Hardware RNG registration reseeds at once.
         let owner = KmodId(60001);
+        let _ghw = crate::kmod::gate::create(owner); // kapi_hwrng_register needs the owner's gate (-19 without)
         let name = b"ktest-hwrng";
         KAPI_RNG_CALLS.store(0, Ordering::SeqCst);
         t.check(hw(owner, core::ptr::null(), 0, kapi_fake_rng) == -22, "hwrng_register empty name -> -22");
@@ -1040,11 +1041,20 @@ fn kmodkapi_w2(t: &mut T) {
         t.check(vreg(owner, &KT_CAM_OPS, 0x7e58) == 0, "w2: v4l2_register ok");
         t.check(registry::release_all(owner) && crate::syscall::v4l2::camera_count() == n0, "w2: failed init releases the camera");
 
-        // kinds with no unregister path keep the slot mapped (leak-safe), and the record stays.
+        // Kinds with no unregister path keep the slot mapped (leak-safe), and the record stays: a kthread, and an
+        // irq whose handle the owner does not hold. hwrng (hwrng_release, 8d037f78f) and usb_class (torn down by
+        // pre_exit) have a release path since the kmod lower lane, so their records are dropped.
         for k in [RegKind::IRQ, RegKind::HWRNG, RegKind::KTHREAD, RegKind::USB_CLASS] {
             registry::note_registration(owner, k, 1);
         }
-        t.check(!registry::release_all(owner) && registry::reg_count(owner) == 4, "w2: irq/hwrng/kthread/usb_class stay recorded");
+        let all_gone = registry::release_all(owner);
+        let (mut irq_left, mut kth_left, mut hw_left, mut usb_left) = (false, false, false, false);
+        registry::registrations(owner, &mut |k, _| match k {
+            RegKind::IRQ => irq_left = true, RegKind::KTHREAD => kth_left = true,
+            RegKind::HWRNG => hw_left = true, RegKind::USB_CLASS => usb_left = true, _ => {}
+        });
+        t.check(!all_gone && registry::reg_count(owner) == 2 && irq_left && kth_left, "w2: irq/kthread stay recorded");
+        t.check(!hw_left && !usb_left, "w2: hwrng/usb_class records released");
         registry::remove(owner);
 
         // virt_to_phys: HHDM yes, module window and kernel statics no.
@@ -2232,7 +2242,18 @@ fn kmodkapi_k2b(t: &mut T) {
     registry::release_all(b);
     t.check(drivers::power_sysfs::bl_count(b.0 as u32) == 0, "k2b: second owner withdrawn");
 
-    // page references
+    // page references: the checks below compare buddy::free_pages(), a global counter that every CPU moves. On aarch64
+    // SMP the ktest thread runs while init and the servers still start (a 32-page allocation landed between two
+    // reads), so wait until the counter has stood still for 3 samples 10 ms apart (bounded: 1.2 s, under the 2 s tick watchdog) before measuring.
+    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM (see TODO.md).
+    {
+        let (mut last, mut calm) = (mm::buddy::free_pages(), 0);
+        for _ in 0..120 {
+            kthread::udelay(10_000);
+            let now = mm::buddy::free_pages();
+            if now == last { calm += 1; if calm >= 3 { break; } } else { calm = 0; last = now; }
+        }
+    }
     let p = exports::kapi_page_alloc(1, 0);
     t.check(p != 0, "k2b: page_alloc order 1");
     if p != 0 {
@@ -2243,9 +2264,11 @@ fn kmodkapi_k2b(t: &mut T) {
         t.check(mm::pageref::get(p0) == 2 && mm::pageref::get(p0 + 4096) == 1, "k2b: ref_many counts the listed frame only");
         let free0 = mm::buddy::free_pages();
         t.check(exports::kapi_page_free_pinned(p, 1), "k2b: free_pinned reports a still-held page");
-        t.check(mm::pageref::get(p0) == 1 && mm::buddy::free_pages() == free0 + 1, "k2b: free_pinned dropped our ref and freed the unheld page");
+        let (rf, f1) = (mm::pageref::get(p0), mm::buddy::free_pages());
+        t.check(rf == 1 && f1 == free0 + 1, &format!("k2b: free_pinned dropped our ref and freed the unheld page (ref {}, free {} -> {})", rf, free0, f1));
         exports::kapi_page_free(p, 0);
-        t.check(mm::buddy::free_pages() == free0 + 2, "k2b: last holder frees the held page");
+        let f2 = mm::buddy::free_pages();
+        t.check(f2 == free0 + 2, &format!("k2b: last holder frees the held page (free {} -> {})", free0, f2));
     }
     let q = exports::kapi_page_alloc(0, 0);
     if q != 0 {
