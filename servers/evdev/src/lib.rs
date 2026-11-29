@@ -1132,6 +1132,38 @@ pub fn clients_census(out: &mut [EvClientCensus]) -> usize {
 // ── evdev capability constants (linux/input-event-codes.h) ────────────────────
 
 const BUS_VIRTUAL: u16 = 0x06;
+const BUS_I8042: u16 = 0x11;
+
+// Identity of the two fixed nodes (event0 keyboard, event1 pointer). Default is the virtio-input one;
+// a virtio-input driver pins it, otherwise a PS/2 source (i8042 keyboard, psmouse) names the node as
+// Linux does for the same hardware.
+static VIRTIO_NODES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static PS2_KBD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A virtio-input driver feeds fixed node `node` (0 keyboard, 1 pointer): keep the QEMU Virtio name.
+pub fn note_virtio_node(node: u32) {
+    if node < 2 { VIRTIO_NODES.fetch_or(1 << node, core::sync::atomic::Ordering::Relaxed); }
+}
+/// The i8042 keyboard is present and feeds event0.
+pub fn note_ps2_keyboard() { PS2_KBD.store(true, core::sync::atomic::Ordering::Relaxed); }
+/// Name and input_id {bustype, vendor, product, version} of fixed node `n` (0 keyboard, 1 pointer).
+fn fixed_identity(n: usize) -> (&'static [u8], [u16; 4]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let virt = VIRTIO_NODES.load(Relaxed) & (1 << n) != 0;
+    if n == DEV_TABLET {
+        // Real hardware without virtio-input: PS/2 and USB mice have their own relative nodes,
+        // event1 is only the aggregate pointer.
+        if !virt && PS2_KBD.load(Relaxed) {
+            return (b"LeandrOS Virtual Pointer", [BUS_VIRTUAL, 0x0627, 0x0003, 0x0001]);
+        }
+        (b"QEMU Virtio Tablet", [BUS_VIRTUAL, 0x0627, 0x0001, 0x0001])
+    } else {
+        if !virt && PS2_KBD.load(Relaxed) {
+            return (b"AT Translated Set 2 keyboard", [BUS_I8042, 0x0001, 0x0001, 0xab41]);
+        }
+        (b"QEMU Virtio Keyboard", [BUS_VIRTUAL, 0x0627, 0x0002, 0x0001])
+    }
+}
 const ABS_X: usize = 0;
 const ABS_Y: usize = 1;
 
@@ -1638,8 +1670,7 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                         let d = { let st = STATE.lock(); let d = &st.devs[dev_id]; (d.bus, d.vendor, d.product) };
                         unsafe { arch_interrupt_restore(f); }
                         [d.0, d.1, d.2, 0x0110]
-                    } else if dev_id == DEV_TABLET { [BUS_VIRTUAL, 0x0627, 0x0001, 0x0001] }
-                    else { [BUS_VIRTUAL, 0x0627, 0x0002, 0x0001] };
+                    } else { fixed_identity(dev_id).1 };
                     copy_out(pid, arg_ptr, unsafe {
                         core::slice::from_raw_parts(ids.as_ptr() as *const u8, 8)
                     })
@@ -1653,8 +1684,11 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                                     dyn_name[..l].copy_from_slice(&d.name[..l]); l };
                         unsafe { arch_interrupt_restore(f); }
                         &dyn_name[..len + 1]
-                    } else if dev_id == DEV_TABLET { b"QEMU Virtio Tablet\0" }
-                    else { b"QEMU Virtio Keyboard\0" };
+                    } else {
+                        let nm = fixed_identity(dev_id).0;
+                        dyn_name[..nm.len()].copy_from_slice(nm);
+                        &dyn_name[..nm.len() + 1]
+                    };
                     let n = core::cmp::min(size, name.len());
                     copy_out(pid, arg_ptr, &name[..n])
                 }
@@ -2367,11 +2401,7 @@ fn sysfs_info(n: usize) -> Option<vfs_server::sysinput::Info> {
             Some(i)
         } else {
             let mut i = vfs_server::sysinput::Info::empty();
-            let (nm, ids): (&[u8], [u16; 4]) = if n == DEV_TABLET {
-                (b"QEMU Virtio Tablet", [BUS_VIRTUAL, 0x0627, 0x0001, 0x0001])
-            } else {
-                (b"QEMU Virtio Keyboard", [BUS_VIRTUAL, 0x0627, 0x0002, 0x0001])
-            };
+            let (nm, ids) = fixed_identity(n);
             i.name[..nm.len()].copy_from_slice(nm);
             i.name_len = nm.len();
             i.ids = ids;

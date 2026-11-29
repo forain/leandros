@@ -220,6 +220,7 @@ pub fn init(acpi_8042: Option<bool>) {
     match unsafe { probe() } {
         Ok(()) => {
             PRESENT.store(true, Ordering::Release);
+            evdev_server::note_ps2_keyboard();
             if fadt_absent { log("probe: present, self-test 0x55, kbd port ok\n"); }
             else { log("[I8042] PS/2 controller present (self-test 0x55, kbd port ok)\n"); }
         }
@@ -274,6 +275,7 @@ pub fn recheck(when: &str) {
         // off. Probing is bounded and safe on absent hardware.
         if unsafe { probe() }.is_ok() {
             PRESENT.store(true, Ordering::Release);
+            evdev_server::note_ps2_keyboard();
             unsafe { super::ioapic::set_isa_irq(1, super::cpus::bsp_apic_id().min(0xFF) as u8, 33) };
             log_irq1_route();
             log("[I8042] PS/2 controller found ");

@@ -428,25 +428,34 @@ fn resolve_tsc_khz(stated: Option<(u64, TscSource)>, measured_khz: Option<u64>) 
 /// `[TSC] 1896.000 MHz (cpuid 0x15+0x16); pit measured 1895.912 MHz` — once,
 /// so a reader of any later `*_us` diagnostic can trust its unit.
 fn log_tsc(khz: u64, src: TscSource, stated: Option<(u64, TscSource)>, measured_khz: Option<u64>) {
-    fn s(m: &str) { for &b in m.as_bytes() { unsafe { super::putc(b) } } }
-    fn dec(mut v: u64) {
-        let mut buf = [0u8; 20]; let mut n = 0;
-        loop { buf[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; if v == 0 { break; } }
-        while n > 0 { n -= 1; unsafe { super::putc(buf[n]) } }
+    // The line is assembled first, then sent twice: to the UART as before, and to the klog ring
+    // (klog_write_only: ring only), so `dmesg` over ssh shows which calibration path was taken.
+    struct Buf { b: [u8; 160], n: usize }
+    impl Buf {
+        fn s(&mut self, m: &str) { for &c in m.as_bytes() { if self.n < self.b.len() { self.b[self.n] = c; self.n += 1; } } }
+        fn dec(&mut self, mut v: u64) {
+            let mut t = [0u8; 20]; let mut n = 0;
+            loop { t[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; if v == 0 { break; } }
+            while n > 0 { n -= 1; if self.n < self.b.len() { self.b[self.n] = t[n]; self.n += 1; } }
+        }
+        fn mhz(&mut self, khz: u64) {
+            self.dec(khz / 1000); self.s(".");
+            let f = khz % 1000; if f < 100 { self.s("0"); } if f < 10 { self.s("0"); } self.dec(f); self.s(" MHz");
+        }
     }
-    fn mhz(khz: u64) {
-        dec(khz / 1000); s(".");
-        let f = khz % 1000; if f < 100 { s("0"); } if f < 10 { s("0"); } dec(f); s(" MHz");
-    }
-    s("[TSC] "); mhz(khz); s(" ("); s(src.name()); s(")");
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    let mut w = Buf { b: [0; 160], n: 0 };
+    w.s("[TSC] "); w.mhz(khz); w.s(" ("); w.s(src.name()); w.s(")");
     if let Some((v, ssrc)) = stated {
-        if ssrc != src { s("; "); s(ssrc.name()); s(" states "); mhz(v); }
+        if ssrc != src { w.s("; "); w.s(ssrc.name()); w.s(" states "); w.mhz(v); }
     }
     match measured_khz {
-        Some(m) => { if src != TscSource::Pit { s("; pit measured "); mhz(m); } }
-        None => s("; no pit"),
+        Some(m) => { if src != TscSource::Pit { w.s("; pit measured "); w.mhz(m); } }
+        None => w.s("; no pit"),
     }
-    s("\n");
+    w.s("\n");
+    for &c in &w.b[..w.n] { unsafe { super::putc(c) } }
+    unsafe { klog_write_only(w.b.as_ptr(), w.n) };
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────

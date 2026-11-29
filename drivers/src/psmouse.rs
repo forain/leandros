@@ -135,6 +135,25 @@ pub fn forced_protocol() -> Option<u8> {
 /// Synaptics, `syn` describes the pad. `stick`: relative packets are a
 /// pointing stick's (middle-button scrolling, SRC_STICK). Advertises the
 /// pointer capabilities. `port`: 0..=3 mux port, or [`LEGACY`].
+/// A relative PS/2 device (mouse, or pointing stick) is its own relative evdev node, named and
+/// identified like Linux psmouse; touchpads in absolute mode keep the shared pointer node.
+fn ps2_node(port: usize, proto: u8, stick: bool) {
+    let (src, name, product): (usize, &str, u16) = if stick { (SRC_STICK, "DualPoint Stick", 1) }
+        else if proto == PROTO_BARE { (SRC_PS2, "PS/2 Generic Mouse", 1) }
+        else if proto == PROTO_IMPS { (SRC_PS2, "ImPS/2 Generic Wheel Mouse", 5) }
+        else if proto == PROTO_EXPS { (SRC_PS2, "ImExPS/2 Generic Explorer Mouse", 6) }
+        else { return };
+    let _ = port;
+    if NODES.lock()[src] != u32::MAX { return; }
+    const BUS_I8042: u16 = 0x11;
+    if let Some(n) = evdev_server::register_input_device(evdev_server::DEVKIND_MOUSE, name, BUS_I8042, 0x0002, product) {
+        evdev_server::set_device_props(n, &[if stick { 0x21 } else { 0x01 }, 0, 0, 0], &[]);
+        NODES.lock()[src] = n;
+        rp::set_node(src, Some(n));
+    }
+}
+static NODES: spin::Mutex<[u32; 3]> = spin::Mutex::new([u32::MAX; 3]);
+
 pub fn set_protocol(port: usize, proto: u8, syn: Option<SynInfo>, stick: bool) {
     PROTO[port].store(PROTO_OFF, Ordering::Release);
     STICK[port].store(stick, Ordering::Relaxed);
@@ -144,6 +163,7 @@ pub fn set_protocol(port: usize, proto: u8, syn: Option<SynInfo>, stick: bool) {
         if let Some(s) = syn { st.syn = s; }
     }
     if proto == PROTO_OFF { return; }
+    ps2_node(port, proto, stick);
     rp::init_scale();
     match proto {
         PROTO_SYNAPTICS => rp::advertise(0x07, true, true),

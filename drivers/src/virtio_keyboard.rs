@@ -655,6 +655,7 @@ pub fn init() {
     if inputs.is_empty() {
         *inputs = probed;
     }
+    for d in inputs.iter() { crate::kenv::input::note_virtio_node(d.evdev_index); }
     crate::kenv::pci::serial_debug("[INPUT] bound=");
     crate::kenv::pci::serial_debug_hex(inputs.len() as u32);
     crate::kenv::pci::serial_debug("\n");
