@@ -1390,7 +1390,8 @@ fn attempt<R: Radio>(mgr: &Mgr, r: &mut R, req: Req) -> After {
     };
     // SAE worked here before, or the AP's Transition Disable KDE said so: a
     // PSK-only offer now is a downgrade, not a fallback.
-    if a != akm::SAE && a != akm::NONE && req.akm == akm::AUTO && mgr.sae_locked(&req.uuid, nc.bssid) {
+    // A radio without SAE (iwlwifi.sae=0) is the local choice to use WPA2, not an AP downgrade.
+    if a != akm::SAE && a != akm::NONE && req.akm == akm::AUTO && caps & wifi_caps::SAE != 0 && mgr.sae_locked(&req.uuid, nc.bssid) {
         let first = { let mut st = mgr.st.lock(); if st.refused_logged.contains(&req.uuid) { false } else { st.refused_logged.push(req.uuid); true } };
         if first {
             mgr.log(&alloc::format!("profile '{}': {} used WPA3 (SAE) before and now offers only WPA2-PSK; not downgrading. If the AP was reconfigured on purpose: `netctl forget-sae '{}'`, or set the profile's akm to psk",
