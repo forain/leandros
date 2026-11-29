@@ -335,6 +335,8 @@ fn inject_pabt(hw: &mut VcpuHw, far: u64) {
 }
 
 fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, raw: &RawExit) -> Flow {
+    // switch.s could not resolve the fault IPA (stage 1 changed under its AT): retake the fault.
+    if raw.kind == khw::EXIT_SYNC && raw.hpfar == u64::MAX { return Flow::Resume; }
     match esr::decode_raw(raw) {
         Exit::Irq | Exit::Fiq => Flow::Resume,
         Exit::SError => { v.run.lock().vse = true; Flow::Resume }
