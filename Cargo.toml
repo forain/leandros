@@ -41,6 +41,7 @@ members = [
     "modules/r8169",
     "modules/iwlwifi",
     "modules/i915",
+    "modules/nvidia",
     "modules/nvme",
     "modules/sdhci",
     "modules/brcmf",

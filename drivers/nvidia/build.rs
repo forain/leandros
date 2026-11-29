@@ -10,6 +10,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVRM_LIB_DIR");
     println!("cargo:rerun-if-env-changed=OPENRM_CACHE");
 
+    // The module build (`kmod` backend) does not link libnvrm.a here: scripts/kmod/kmod-build.sh links it
+    // into the final module ELF (modules/nvidia/link-extra) with the module linker script.
+    if env::var_os("CARGO_FEATURE_KMOD").is_some() {
+        return;
+    }
+
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if arch != "x86_64" {
         // OpenRM builds for arm64 on Linux too, but LeandrOS only wires x86_64.

@@ -8,8 +8,17 @@ edition.workspace = true
 links = "nvrm"
 build = "build.rs"
 
+# Exactly one backend: `builtin` (the =y kernel: drivers/sched/mm) or `kmod` (modules/nvidia: kmod-kapi/kmod-gpu).
+[features]
+default = ["builtin"]
+builtin = ["dep:drivers", "dep:sched", "dep:mm"]
+kmod = ["dep:kmod-kapi", "dep:kmod-abi", "dep:kmod-gpu"]
+
 [dependencies]
-drivers = { path = ".." }
-sched = { path = "../../sched" }
-mm = { path = "../../mm" }
+drivers = { path = "..", optional = true }
+sched = { path = "../../sched", optional = true }
+mm = { path = "../../mm", optional = true }
+kmod-kapi = { path = "../../lib/kmod-kapi", optional = true }
+kmod-abi = { path = "../../lib/kmod-abi", optional = true }
+kmod-gpu = { path = "../../lib/kmod-gpu", optional = true }
 spin = { workspace = true }
