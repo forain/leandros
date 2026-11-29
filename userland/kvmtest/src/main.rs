@@ -24,6 +24,19 @@ use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 type c_int = i32;
 
+/// Clean+invalidate the host cache line of `p` to the point of coherency. The blobs run with the guest MMU
+/// off, so their accesses are Device (non-cacheable) while the host maps the same RAM cacheable: on real
+/// hardware (Cortex-A76) a host store is not seen by the guest until it leaves the cache, and a guest store is
+/// not seen by a host load that hits a stale line. Linux KVM has the same rule (the VMM does the cache
+/// maintenance), QEMU/TCG has no caches and hides it.
+#[inline(always)]
+unsafe fn coherent(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("dc civac, {0}", "dsb sy", in(reg) p, options(nostack));
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = p;
+}
+
 extern "C" {
     fn open(path: *const u8, flags: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
@@ -740,9 +753,9 @@ unsafe fn ph_forkvm() -> bool {
         if rc >= 0 { bad |= 1; }
         let nv = ioctl(c.vm, KVM_CREATE_VCPU, 5usize);
         if nv >= 0 { bad |= 2; }
-        let a = ctr.read_volatile();
+        coherent(ctr as *const u8); let a = ctr.read_volatile();
         usleep(100_000);
-        let b = ctr.read_volatile();
+        coherent(ctr as *const u8); let b = ctr.read_volatile();
         if a != b { bad |= 4; } // the child's RAM copy must be frozen: guest stores go to the parent's pages
         _exit(bad);
     }
@@ -754,9 +767,9 @@ unsafe fn ph_forkvm() -> bool {
     if code & 2 != 0 { return fail(n, b"child KVM_CREATE_VCPU on the inherited vm fd succeeded", 2); }
     if code & 4 != 0 { return fail(n, b"child sees guest stores (stale stage-2 shares COW page)", 4); }
     // parent's VM keeps working: the counter still advances and KVM_RUN is still interruptible
-    let a = ctr.read_volatile();
+    coherent(ctr as *const u8); let a = ctr.read_volatile();
     usleep(100_000);
-    let b = ctr.read_volatile();
+    coherent(ctr as *const u8); let b = ctr.read_volatile();
     if a == b { return fail(n, b"parent guest stalled after fork, counter", a as u64); }
     pthread_kill(th, SIGUSR1);
     if !wait_run(3000) { return fail(n, b"parent KVM_RUN not interruptible after fork", 0); }
@@ -1228,8 +1241,10 @@ const fn pages(pg: &[u32]) -> u64 {
 /// The guest writes the pages in `mask` (bit i = page i of the 16-page slot) and reports by MMIO.
 unsafe fn dirty_round(n: &[u8], c: &Ctx, mask: u64) -> bool {
     (c.ram.add(0x800) as *mut u32).write_volatile(mask as u32);
+    coherent(c.ram.add(0x800));
     if expect_mmio(n, c, b"round", MMIO_GPA, true, 4).is_none() { return false; }
     for i in 1..16usize {
+        coherent(c.ram.add(i * 0x1000));
         let v = (c.ram.add(i * 0x1000) as *const u32).read_volatile();
         if (mask >> i) & 1 != 0 && v != 0xaa { return fail(n, b"guest did not write page", i as u64); }
     }

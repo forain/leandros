@@ -282,6 +282,27 @@ kvm_exit_common:
     mrs  x2, esr_el2
     mrs  x3, far_el2
     mrs  x6, hpfar_el2
+    // HPFAR_EL2 is not valid for a stage-2 permission fault outside a stage-1 walk (Cortex-A76 leaves it
+    // stale/zero; Linux __get_fault_info does the same): resolve the IPA with AT S1E1R. TGE is clear and
+    // the guest EL1 state is live, so AT walks the guest's stage 1 (MMU off: IPA = VA). PAR_EL1 was
+    // saved above and the host's is restored below. On PAR.F (stage 1 changed under us) HPFAR stays.
+    cbnz w1, 42f
+    lsr  x7, x2, #26
+    cmp  x7, #0x24
+    b.eq 41f
+    cmp  x7, #0x20
+    b.ne 42f
+41: tbnz x2, #7, 42f
+    and  x7, x2, #0x3c
+    cmp  x7, #0xc
+    b.ne 42f
+    at   s1e1r, x3
+    isb
+    mrs  x7, par_el1
+    tbnz x7, #0, 42f
+    and  x7, x7, #0x0000fffffffff000
+    lsr  x6, x7, #8
+42:
     strb w1, [x5, #0]
     str  x2, [x5, #8]
     str  x3, [x5, #16]
