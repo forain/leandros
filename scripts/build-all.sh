@@ -222,6 +222,14 @@ kconfig_features() {
     python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" features --arch "$arch" --config "$cfg" --kmod-list "$ROOT_DIR/target/kconfig-$arch/kmod-list"
 }
 
+# OpenRM (drivers/nvidia, modules/nvidia): libnvrm.a. build.sh is incremental (seconds when up to date)
+# and fetches the pinned source + firmware on first use.
+build_openrm() {
+    ( source "$ROOT_DIR/ports/openrm/version.sh"; [[ -f "$OPENRM_FW_DIR/gsp_ga10x.bin" ]] ) \
+        || "$ROOT_DIR/ports/openrm/fetch.sh"
+    "$ROOT_DIR/ports/openrm/build.sh"
+}
+
 # Function to build kernel
 build_kernel() {
     local arch="$1"
@@ -254,16 +262,23 @@ build_kernel() {
     elif [[ "$arch" == "aarch64" && "$RASPI4B" == "true" ]]; then
         features_arg="--features raspi4b"
     elif [[ "$arch" == "x86_64" && "$NVIDIA" == "true" ]]; then
-        # OpenRM (drivers/nvidia). build.sh is incremental (seconds when up to
-        # date) and fetches the pinned source + firmware on first use.
-        ( source "$ROOT_DIR/ports/openrm/version.sh"; [[ -f "$OPENRM_FW_DIR/gsp_ga10x.bin" ]] ) \
-            || "$ROOT_DIR/ports/openrm/fetch.sh"
-        "$ROOT_DIR/ports/openrm/build.sh"
+        build_openrm
         features_arg="--features nvidia"
     fi
     # Kconfig: .config (or the target's defconfig) -> extra cargo features.
     local kc_feats
     kc_feats="$(kconfig_features "$arch")"
+    if [[ "$arch" == "x86_64" ]]; then
+        local kml="$ROOT_DIR/target/kconfig-$arch/kmod-list"
+        if [[ "$NVIDIA" == "true" ]]; then
+            # --nvidia is NVIDIA=y: a .config's NVIDIA=m must not also stage the module.
+            [[ -f "$kml" ]] && sed -i.bak '/^nvidia$/d' "$kml" && rm -f "$kml.bak"
+            kc_feats="$(printf '%s' "$kc_feats" | tr ',' '\n' | grep -vx 'mod-nvidia' | paste -sd, -)"
+        elif [[ ",$kc_feats," == *",nvidia,"* ]] || { [[ -f "$kml" ]] && grep -qx nvidia "$kml"; }; then
+            # CONFIG_NVIDIA=y (kernel feature) or =m (nvidia.kmod): both link libnvrm.a.
+            build_openrm
+        fi
+    fi
     if [[ -n "$kc_feats" ]]; then
         local have="${features_arg#--features }" f
         local -a all=()

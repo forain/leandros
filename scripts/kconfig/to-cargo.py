@@ -6,7 +6,7 @@
   to-cargo.py features     --arch A --config .config [--kmod-list FILE]
 
 `features` prints a comma-separated cargo feature list for the kernel crate:
-  BOARD_RPI5 -> rpi5, BOARD_RASPI4B -> raspi4b, NVIDIA -> nvidia,
+  BOARD_RPI5 -> rpi5, BOARD_RASPI4B -> raspi4b, NVIDIA=y -> nvidia (NVIDIA=m: module list + mod-nvidia),
   CONFIG_FOO_BAR=y -> drv-foo-bar   (only if kernel/Cargo.toml declares it)
   CONFIG_FOO_BAR=m -> not a feature; "foo-bar" is added to the module list.
 """
@@ -70,7 +70,7 @@ def main():
         if sym.type not in (kconfiglib.BOOL, kconfiglib.TRISTATE) or sym.name.startswith("ARCH_"):
             continue
         val = sym.tri_value
-        if sym.name in BOARD_FEATURES:
+        if sym.name in BOARD_FEATURES and not (sym.name == "NVIDIA" and val == 1):
             if val == 2:
                 feats.append(BOARD_FEATURES[sym.name])
             continue

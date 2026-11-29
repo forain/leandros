@@ -388,6 +388,46 @@ pub fn init(env: &BootEnv) {
     *PENDING.lock() = Some((opts, gpu));
 }
 
+/// Module entry (modules/nvidia, `kmod` backend only): `-19` (ENODEV) with no NVIDIA display function, no
+/// `nvrm.testdev` function and no `nvrm.selftest=abi`; otherwise the same as the boot-time [`init`], then the
+/// hooks are armed (late start runs the `[nvrm]` thread at once on a module loaded after boot).
+#[cfg(feature = "kmod")]
+pub fn module_init(env: &BootEnv) -> i32 {
+    let n = env.cmdline.len().min(2047);
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(CMDLINE);
+        buf[..n].copy_from_slice(&env.cmdline.as_bytes()[..n]);
+        CMDLINE_LEN = n;
+    }
+    let opts = parse_opts();
+    let scan = drivers::pci::scan();
+    let gpu = scan.iter().any(|d| d.vendor_id == PCI_VENDOR_NVIDIA && d.class == 0x03);
+    let fake = opts.fakegpu.map_or(false, |(v, d)| scan.iter().any(|p| p.vendor_id == v && p.device_id == d));
+    let test = opts.testdev.map_or(false, |(v, d)| scan.iter().any(|p| p.vendor_id == v && p.device_id == d));
+    if !gpu && !fake && !test && opts.selftest != selftest::Mode::Abi {
+        nvlog!("[nvrm] module: no NVIDIA display controller (and no nvrm.testdev function): not loading\n");
+        return -19;
+    }
+    init(env);
+    drivers::gpu_hooks::arm();
+    0
+}
+
+/// Module exit (the kernel refuses the unload with EBUSY first once DRM/KMS is registered): wait for the
+/// `[nvrm]` thread, drop what the driver itself holds. Hooks, MSI, DMA pages and the rest are released by the
+/// kernel's owner-tagged registrations.
+#[cfg(feature = "kmod")]
+pub fn module_exit() {
+    if PENDING.lock().take().is_none() {
+        device::wait_finished(4000);
+    }
+    // RM core teardown (frees the RM heap and the locks rm_init_rm made), then the private work queue.
+    if device::RM_UP.swap(false, Ordering::AcqRel) {
+        unsafe { rm::rm_shutdown_rm(core::ptr::null_mut()) };
+    }
+    work::shutdown();
+}
+
 fn kexec_unload_hook() -> drivers::gpu_hooks::KexecOut {
     let r = kexec::kexec_unload();
     drivers::gpu_hooks::KexecOut { lines: r.lines, force_reset: r.force_reset }

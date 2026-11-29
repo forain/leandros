@@ -202,7 +202,7 @@ pub mod kthread {
 // ---- hook registries ----
 static LATE: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn late_tramp() { let f = LATE.load(Ordering::Acquire); if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f() } }
-pub fn late_start(f: fn()) { LATE.store(f as usize, Ordering::Release); let _ = nv::late_start_register(late_tramp); }
+pub fn late_start(f: fn()) { LATE.store(f as usize, Ordering::Release); }
 
 static KEXEC: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn kexec_tramp(buf: *mut u8, cap: usize, bdf: *mut u32) -> i32 {
@@ -216,7 +216,12 @@ extern "C" fn kexec_tramp(buf: *mut u8, cap: usize, bdf: *mut u32) -> i32 {
     unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), buf, n); }
     n as i32
 }
-pub fn kexec_unload(f: fn() -> super::drivers::gpu_hooks::KexecOut) { KEXEC.store(f as usize, Ordering::Release); let _ = nv::gpu_kexec_register(kexec_tramp); }
+pub fn kexec_unload(f: fn() -> super::drivers::gpu_hooks::KexecOut) { KEXEC.store(f as usize, Ordering::Release); }
+/// Register the stored hooks with the kernel (late start runs at once when boot is past it).
+pub fn arm_hooks() {
+    if LATE.load(Ordering::Acquire) != 0 { let _ = nv::late_start_register(late_tramp); }
+    if KEXEC.load(Ordering::Acquire) != 0 { let _ = nv::gpu_kexec_register(kexec_tramp); }
+}
 
 /// Reasons are a handful of fixed strings: keep one leaked copy of each distinct one.
 static REASONS: KSpinLock<Vec<&'static str>> = KSpinLock::new(Vec::new());

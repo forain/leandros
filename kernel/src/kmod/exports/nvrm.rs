@@ -96,6 +96,21 @@ pub extern "C" fn kapi_sleep_ns(ns: u64) { sched::kthread::sleep_ns(ns) }
 pub extern "C" fn kapi_cond_resched() { sched::kthread::cond_resched() }
 #[no_mangle]
 pub extern "C" fn kapi_active_cpu_count() -> u32 { sched::active_cpu_count() as u32 }
+/// TSC rate in kHz (x86_64; 0 elsewhere or before the timer calibrated). Read-only, no owner.
+#[no_mangle]
+pub extern "C" fn kapi_tsc_khz() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { extern "C" { fn arch_tsc_khz() -> u64; } unsafe { arch_tsc_khz() } }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
+}
+/// Mask (`masked` != 0) or unmask the MSI vector `key` (a `kapi_irq_request_msi` return) the caller holds.
+/// 1 done, 0 the function has no per-vector mask, -1 `owner` holds no such vector. Any context.
+#[no_mangle]
+pub extern "C" fn kapi_msi_set_masked(owner: KmodId, key: u64, masked: u32) -> i32 {
+    let owner = gate::owner(owner);
+    match crate::kmod::lower::msi_set_masked(owner, key, masked != 0) { Some(true) => 1, Some(false) => 0, None => -1 }
+}
 /// Wall clock, ns since the Unix epoch.
 #[no_mangle]
 pub extern "C" fn kapi_realtime_ns() -> u64 { sched::realtime_ns() }

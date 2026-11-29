@@ -2285,7 +2285,7 @@ fn kmodkapi_nv(t: &mut T) {
               "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold",
               "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
               "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",
-              "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending"] {
+              "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending", "kapi_tsc_khz", "kapi_msi_set_masked", "kapi_cpu_id"] {
         t.check(exports::lookup(n).is_some(), "nv export in KSYMTAB");
     }
     let a = KmodId(60040);
@@ -2391,6 +2391,11 @@ fn kmodkapi_nv(t: &mut T) {
     t.check(exports::kapi_ext_frame_stats_take(o.as_mut_ptr(), 3) == 3 && exports::kapi_ext_frame_stats_take(o.as_mut_ptr(), 99) == 10
             && exports::kapi_ext_frame_stats_take(core::ptr::null_mut(), 3) == 0, "nv: ext_frame_stats_take clamps to its field count");
     let _ = exports::kapi_sync_file_pending();
+    // lane nvkmod: TSC rate, and the owner-checked MSI mask (a vector nobody holds answers -1 to everyone)
+    #[cfg(target_arch = "x86_64")]
+    t.check(exports::kapi_tsc_khz() > 100_000, "nv: kapi_tsc_khz reports the calibrated TSC rate");
+    t.check(exports::kapi_msi_set_masked(a, 0x77, 1) == -1 && exports::kapi_msi_set_masked(b, 0x77, 0) == -1,
+            "nv: msi_set_masked on a vector the caller does not hold = -1");
 }
 
 // ── kvmmem: pin_user_page / unpin / range-invalidate hook / MADV_DONTFORK ─────

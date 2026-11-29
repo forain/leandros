@@ -26,6 +26,7 @@ Options:
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
+                             nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
                              kmodbuild host:kmodbuildtest.py (every loadable module builds and links against the kernel export table)
                              failevid  host:failevidtest.py (failing suites leave <out>/fail/<NN>-<name>/ evidence)
                              harness   host:harnesstest.py (line-buffering, auto -D on host tracing, quoted-command survival)
@@ -491,6 +492,7 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    "nvmod": ["host:nvmodtest.py"],
     "harness": ["host:harnesstest.py"],
     "failevid": ["host:failevidtest.py"],
     "stdev": ["host:stdevtest.py"],

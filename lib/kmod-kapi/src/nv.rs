@@ -33,6 +33,8 @@ pub fn sleep_ns(ns: u64) { unsafe { sys::kapi_sleep_ns(ns) } }
 pub fn cond_resched() { unsafe { sys::kapi_cond_resched() } }
 pub fn active_cpu_count() -> u32 { unsafe { sys::kapi_active_cpu_count() } }
 pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
+/// TSC rate in kHz (0 when unknown).
+pub fn tsc_khz() -> u64 { unsafe { sys::kapi_tsc_khz() } }
 pub fn current_tgid() -> u32 { unsafe { sys::kapi_current_tgid() } }
 pub fn current_euid() -> u32 { unsafe { sys::kapi_current_euid() } }
 pub fn host_capable(cap: u32) -> bool { unsafe { sys::kapi_host_capable(cap) } }

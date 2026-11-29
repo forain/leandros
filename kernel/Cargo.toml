@@ -24,6 +24,7 @@ nvidia = ["dep:nvidia-rm"]
 # GPU / display drivers (Kconfig I915, VIRTIO_GPU, V3D). Feature on == today's code.
 drv-i915 = ["drivers/i915"]
 mod-i915 = []
+mod-nvidia = []
 drv-virtio-gpu = ["drivers/virtio-gpu"]
 drv-v3d = ["drivers/v3d", "drivers/v3d-core"]
 mod-v3d = ["drivers/v3d-core"]

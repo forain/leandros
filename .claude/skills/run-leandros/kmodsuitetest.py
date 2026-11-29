@@ -8,7 +8,8 @@ images of the tree under test are never touched. Then, in a QEMU guest with an e
   virtio_net  3 unload/load cycles: eth0 gone after rmmod, back after load, DHCP + ping of the gateway each time
   nvme        load, read a known block of the QEMU nvme disk, rmmod refused (EBUSY) while an fd is open,
               rmmod after close, 3 cycles
-  iwlwifi / brcmf / ena / r8169 / sdhci   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
+  iwlwifi / brcmf / ena / r8169 / nvidia / sdhci   load-only smoke without a device: load, listed with refcount 0, rmmod, gone (x2)
+              (nvidia: x86_64 with libnvrm.a only, CONFIG_NVIDIA=m; ENODEV without a GPU; "skipped" line otherwise)
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: kmodsuitetest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
@@ -26,6 +27,18 @@ rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = f"{REPO}-kmodvar-{arch}-{os.getpid()}"
 MAGIC = b"KMODSUITE-NVME-BLOCK1-OK"
 fails = []
+
+
+def openrm_lib():
+    """libnvrm.a for the nvidia module (NVRM_LIB_DIR, else the OpenRM cache), or None: the nvidia smoke is skipped then."""
+    for dd in (os.environ.get("NVRM_LIB_DIR", ""),
+               os.path.join(os.environ.get("OPENRM_CACHE") or os.path.expanduser("~/.cache/leandros/openrm"), "build-x86_64")):
+        if dd and os.path.isfile(os.path.join(dd, "libnvrm.a")):
+            return os.path.join(dd, "libnvrm.a")
+    return None
+
+
+NVIDIA_MOD = arch == "x86_64" and openrm_lib() is not None
 
 
 def check(name, ok, detail=""):
@@ -66,7 +79,7 @@ def build():
     for stale in glob.glob(os.path.join(VAR, "target", f"final-{arch}", "kernel*")):
         os.unlink(stale)
     with open(os.path.join(VAR, ".config"), "w") as f:
-        f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\n")
+        f.write("CONFIG_MODULES=y\nCONFIG_VIRTIO_NET=m\nCONFIG_NVME=m\nCONFIG_IWLWIFI=m\nCONFIG_BRCMF=m\nCONFIG_ENA=m\nCONFIG_R8169=m\n" + ("CONFIG_NVIDIA=m\n" if NVIDIA_MOD else ""))
     env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA="sdhci" if arch == "aarch64" else "", KMOD_BOARD="raspi4b" if arch == "aarch64" else "", LEANDROS_RUN_ID=f"{rid}-var")
     env.pop("KMOD_TEST", None)
     with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
@@ -177,7 +190,9 @@ def main():
             check(f"nvme cycle #{i} unload", "RM_RC=0" in o, o.strip()[-120:])
             check(f"nvme cycle #{i} node gone then block 1 readable", ("No such" in o or "cannot access" in o) and MAGIC.decode() in o, o.strip()[-300:])
         # ---- hardware-less modules: load-only smoke
-        for mod in ("iwlwifi", "brcmf", "ena", "r8169") + (("sdhci",) if arch == "aarch64" else ()):
+        if arch == "x86_64" and not NVIDIA_MOD:
+            print("  skipped nvidia smoke: libnvrm.a not found (build ports/openrm or set NVRM_LIB_DIR); not a failure", flush=True)
+        for mod in ("iwlwifi", "brcmf", "ena", "r8169") + (("nvidia",) if NVIDIA_MOD else ()) + (("sdhci",) if arch == "aarch64" else ()):
             for i in (1, 2):
                 o = run(f"kmodctl load {mod}; echo LD_RC=$?; n=$(grep '^{mod} ' /proc/modules | wc -l); echo LISTED=$((n)); echo SM_END")
                 # Without the device the init probes and answers ENODEV (or, if it stays loaded, must be rmmod-able

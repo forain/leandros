@@ -61,6 +61,9 @@ static RM_PID: AtomicU32 = AtomicU32::new(0);
 static ABORT: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicBool = AtomicBool::new(false);
 static FINISHED: AtomicBool = AtomicBool::new(false);
+/// `rm_init_rm` succeeded (the module's exit then calls `rm_shutdown_rm`).
+#[cfg(feature = "kmod")]
+pub(crate) static RM_UP: AtomicBool = AtomicBool::new(false);
 pub(crate) static ISR_COUNT: AtomicU64 = AtomicU64::new(0);
 static ISR_HANDLED: AtomicU64 = AtomicU64::new(0);
 static BH_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -371,6 +374,18 @@ pub(crate) fn kexec_stop_irq() {
     }
 }
 
+/// Module unload: wait (task context, up to `ms`) for the bring-up thread to have finished. False on timeout.
+#[cfg(feature = "kmod")]
+pub(crate) fn wait_finished(ms: u64) -> bool {
+    let mut left = ms;
+    while !FINISHED.load(Ordering::Acquire) {
+        if left == 0 { return false; }
+        sched::kthread::msleep(10);
+        left = left.saturating_sub(10);
+    }
+    true
+}
+
 pub(crate) fn spawn(opts: Opts, gpu: Option<PciFunction>) {
     if sched::kthread::spawn("nvrm", move || main(opts, gpu)).is_none() {
         nvlog!("[nvrm] could not start the [nvrm] kernel thread\n");
@@ -387,6 +402,8 @@ fn main(opts: Opts, gpu: Option<PciFunction>) {
 
     enter(S_RMINIT, "rm_init_rm (RM core init, no device access)");
     let ok = unsafe { rm::rm_init_rm(core::ptr::null_mut()) };
+    #[cfg(feature = "kmod")]
+    RM_UP.store(ok, Ordering::Release);
     if !leave(S_RMINIT, ok, &opts) {
         finish("rm_init_rm");
         return;
@@ -667,6 +684,8 @@ pub(crate) fn spawn_abi_selftest() {
             nvlog!("[nvrm] could not create the nvrm-q work queue (using the system queue)\n");
         }
         let ok = unsafe { rm::rm_init_rm(core::ptr::null_mut()) };
+        #[cfg(feature = "kmod")]
+        RM_UP.store(ok, Ordering::Release);
         nvlog!("[nvrm] +{}ms rm_init_rm -> {}\n", crate::ms(), ok);
         let pass = ok && crate::selftest::run(crate::selftest::Mode::Abi, None);
         finish(if pass { "selftest=abi PASSED" } else { "selftest=abi FAILED" });
