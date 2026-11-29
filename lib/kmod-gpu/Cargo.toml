@@ -1,0 +1,14 @@
+# Module-side GPU kernel-environment seam over kmod-kapi: the DRM/KMS/uapi adapters (extern "C" trampoline
+# tables for kapi_kms_register / kapi_drm_register), logging, cmdline, pci, mm, sched and uaccess shims that a
+# GPU driver built as a loadable module (i915 today; virtio_gpu, nvidia later) gets from `crate::kenv`.
+[package]
+name = "kmod-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+kmod-kapi = { path = "../kmod-kapi" }
+kmod-abi = { path = "../kmod-abi" }
+spin = { workspace = true }
