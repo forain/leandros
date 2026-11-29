@@ -662,11 +662,18 @@ fn wait4_scan_children_only() -> bool {
     const N: u64 = 300;
     static GATE: AtomicU32 = AtomicU32::new(0);
     GATE.store(0, SeqCst);
+    // The child stays alive until the parent closes the pipe, not for a fixed
+    // time: on a starved host spawning the threads can outlast any timer, and
+    // an already-exited child makes every scan a full scan (running 0/N).
+    let mut pf = [0i32; 2];
+    unsafe { pipe2(pf.as_mut_ptr(), 0) };
     let child = unsafe { fork() };
     if child == 0 {
-        thread::sleep(Duration::from_millis(1500));
+        let mut b = [0u8; 1];
+        unsafe { close(pf[1]); c_read(pf[0], b.as_mut_ptr(), 1); }
         std::process::exit(0);
     }
+    unsafe { close(pf[0]); }
     let hs: Vec<_> = (0..T).map(|_| thread::spawn(|| {
         while GATE.load(SeqCst) == 0 { futex(&GATE, FUTEX_WAIT | FUTEX_PRIVATE, 0, core::ptr::null(), 0); }
     })).collect();
@@ -678,6 +685,7 @@ fn wait4_scan_children_only() -> bool {
         if unsafe { waitpid(child, &mut st, 1) } == 0 { running += 1; }
     }
     let after = w4scan_row();
+    unsafe { close(pf[1]); }
     GATE.store(1, SeqCst);
     futex(&GATE, FUTEX_WAKE | FUTEX_PRIVATE, i32::MAX as u32, core::ptr::null(), 0);
     for h in hs { let _ = h.join(); }
