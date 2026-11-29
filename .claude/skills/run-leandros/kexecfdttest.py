@@ -95,10 +95,11 @@ def main():
     fails = []
     if "x86_64" in guest("uname -m")[1]:
         # x86_64 has no FDT; just prove the chain gen0 -> gen1 -> gen2 still works.
-        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=1'")
-        print("  x86 load", rc, flush=True)
+        # Before the chain's own load: kexec -e runs whatever was loaded last.
         b_ok, b_out, b_bad, b_bout = boundary_loads()
         print("  cmdline 2047 chars loads:", b_ok, b_out, "| 2048 chars EINVAL:", b_bad, b_bout, flush=True)
+        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=1'")
+        print("  x86 load", rc, flush=True)
         r1 = kexec_exec("kexec.gen=1")
         # --reuse-cmdline keeps the whole running line (long on x86_64): fill what is left of 2047.
         _, wc = guest("wc -c < /proc/cmdline")
