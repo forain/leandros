@@ -93,6 +93,15 @@ pub static mut EARLY_STACK: PageAligned<0x10000> = PageAligned([0u8; 0x10000]);
 #[link_section = ".data"]
 pub static mut boot_entered_el2: u64 = 0;
 
+/// Set to 1 by the BSP's EL2 -> EL1 drop (entry_aarch64.s) once the EL2
+/// hypervisor stub is VBAR_EL2 (arch/aarch64/src/el2stub.s). Boot-time
+/// knowledge for kexec; never probed. .data for the same reason as above.
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+#[used]
+#[link_section = ".data"]
+pub static mut el2_stub_present: u64 = 0;
+
 #[no_mangle]
 pub static mut early_pgtables: PageAligned<32768> = PageAligned([0u8; 32768]);
 
@@ -1119,7 +1128,13 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
             serial_print_hex(dtb_addr);
             serial_print_str("\n");
             let boot_info = if dtb_addr != 0 {
-                unsafe { boot::device_tree::parse(dtb_addr) }
+                let bi = unsafe { boot::device_tree::parse(dtb_addr) };
+                // The DTB's /psci method names the conduit the firmware serves
+                // (a kexec parent writes the one it uses itself), not the boot EL.
+                if let Some(hvc) = boot::device_tree::psci_conduit_hvc() {
+                    arch_aarch64::smp::set_psci_conduit(hvc);
+                }
+                bi
             } else {
                 // Fallback for QEMU virt machine: 1GB RAM at 0x40000000
                 static mut FALLBACK_MM: [boot::MemoryRegion; 1] = [boot::MemoryRegion {

@@ -269,9 +269,7 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, a: &mut Alloc) -> R
     }
     if cpus.is_empty() { cpus.push(0); }
 
-    extern "C" { static boot_entered_el2: u64; }
-    let smc = cfg!(feature = "rpi5")
-        || unsafe { core::ptr::read_volatile(core::ptr::addr_of!(boot_entered_el2)) } != 0;
+    let smc = arch_aarch64::smp::psci_uses_smc();
 
     let mut seed = [0u8; 64];
     sched::random::fill(&mut seed);

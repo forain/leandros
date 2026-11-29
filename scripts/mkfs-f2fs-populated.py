@@ -1384,6 +1384,10 @@ def main():
     if os.path.isfile(_kexec_img):
         m4_share_dirs.add("/boot")
         m4_share_files.append(("/boot", "kexec", _kexec_img))
+        # KVM sibling (build-all.sh BUILD_KVM_SIBLING=1): kexecel2test.py chains
+        # between /boot/kexec and /boot/kexec-kvm.
+        if os.path.isfile(f"target/final-{arch}/kernel-direct-kvm"):
+            m4_share_files.append(("/boot", "kexec-kvm", f"target/final-{arch}/kernel-direct-kvm"))
         # Its initrd (lane kexecexec): the same cpio Limine loads as a module.
         _kexec_initrd = f"initrd-{arch}.cpio"
         if os.path.isfile(_kexec_initrd):
