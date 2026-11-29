@@ -285,6 +285,12 @@ impl Vgic {
 
     /// `mmio` with guest memory (ITS command queue, LPI property table).
     pub fn mmio_mem(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64, mem: &mut dyn super::its::GuestMem) -> bool {
+        let r = self.mmio_inner(vcpu, gpa, len, write, val, mem);
+        self.lpi_pending_sync(mem);
+        r
+    }
+
+    fn mmio_inner(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64, mem: &mut dyn super::its::GuestMem) -> bool {
         if !matches!(len, 1 | 2 | 4 | 8) || vcpu >= self.nr_vcpus {
             return false;
         }

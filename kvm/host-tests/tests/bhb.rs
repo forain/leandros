@@ -17,6 +17,13 @@ fn per_midr_k() {
 }
 
 #[test]
+fn linux_k38_k132_and_extras() {
+    for (part, k) in [(0xd4d, 38), (0xd81, 38), (0xd89, 38), (0xd4e, 132), (0xd4f, 132), (0xd49, 32), (0xd0e, 24)] {
+        assert_eq!(select(midr(part), 0, 0, 0, false), Mitigation::Loop(k), "part {part:#x}");
+    }
+}
+
+#[test]
 fn non_arm_is_unknown() {
     assert_eq!(loop_k(0x5100_0000 | (0xd0b << 4)), None);
 }

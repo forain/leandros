@@ -24,6 +24,18 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
         }
         true
     }
+    fn write(&mut self, mut gpa: u64, buf: &[u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (4096 - (gpa as usize & 0xfff)).min(buf.len() - done);
+            let Some((hva, slot)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
+            if slot.readonly() { return false; } // KVM_MEM_READONLY: kvm_write_guest refuses
+            if unsafe { ua::copy_to_user(hva as usize, buf[done..].as_ptr(), n) } != 0 { return false; }
+            gpa += n as u64;
+            done += n;
+        }
+        true
+    }
 }
 
 /// KVM_DEV_TYPE_ARM_VGIC_ITS: its state lives in the vGIC (`Vgic::its`).
@@ -87,7 +99,12 @@ impl DeviceOps for Dev {
             // QEMU creates every vCPU before INIT: size the redistributor table to them.
             g.set_nr_vcpus(n);
         }
+        if op == AttrOp::Set && a.group == GRP_CTRL && a.attr == CTRL_SAVE_PENDING_TABLES {
+            if !g.inited { return Err(16); }
+            return g.save_pending_tables(&mut VmMem(&self.vm));
+        }
         if op == AttrOp::Set { g.attr_set(a.group, a.attr, &mut val)?; } else { g.attr_get(a.group, a.attr, &mut val)?; }
+        if op == AttrOp::Set { g.lpi_pending_sync(&mut VmMem(&self.vm)); }
         if op == AttrOp::Set && g.version == Version::V2 && g.ready {
             if let Some(cpu) = g.cpu_base { map_gicv(&self.vm, cpu)?; }
         }
