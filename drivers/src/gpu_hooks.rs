@@ -36,14 +36,62 @@ pub fn register_late_start(f: fn()) -> bool { LATE.lock().add(f) }
 /// Register a hook for `run_kexec_unload`. False when the table is full.
 pub fn register_kexec_unload(f: fn() -> KexecOut) -> bool { KEXEC.lock().add(f) }
 
+// Loadable-module hooks. A module registers closures keyed by its owner id: late-start is one per
+// owner (run once; at once when the boot run already happened), kexec-unload is a single slot. A
+// module's teardown clears both through `unregister_owner`.
+type LateBox = alloc::boxed::Box<dyn Fn() + Send + Sync>;
+type KexecBox = alloc::boxed::Box<dyn Fn() -> KexecOut + Send + Sync>;
+static LATE_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static LATE_OWNED: spin::Mutex<Vec<(u16, alloc::sync::Arc<LateBox>)>> = spin::Mutex::new(Vec::new());
+static KEXEC_OWNED: spin::Mutex<Option<(u16, alloc::sync::Arc<KexecBox>)>> = spin::Mutex::new(None);
+
+/// Register a module late-start hook. 0 ok (already run if the boot run is past), -16 owner already has one.
+pub fn register_late_start_owned(owner: u16, f: LateBox) -> i32 {
+    let f = alloc::sync::Arc::new(f);
+    {
+        let mut l = LATE_OWNED.lock();
+        if l.iter().any(|e| e.0 == owner) { return -16; }
+        l.push((owner, f.clone()));
+    }
+    if LATE_RAN.load(core::sync::atomic::Ordering::Acquire) { f(); }
+    0
+}
+
+/// Register the module kexec-unload hook. 0 ok, -16 the single slot is taken.
+pub fn register_kexec_owned(owner: u16, f: KexecBox) -> i32 {
+    let mut k = KEXEC_OWNED.lock();
+    if k.is_some() { return -16; }
+    *k = Some((owner, alloc::sync::Arc::new(f)));
+    0
+}
+
+/// Drop every hook `owner` registered.
+pub fn unregister_owner(owner: u16) {
+    LATE_OWNED.lock().retain(|e| e.0 != owner);
+    let mut k = KEXEC_OWNED.lock();
+    if k.as_ref().map_or(false, |e| e.0 == owner) { *k = None; }
+}
+
+/// True when `owner` has a late-start / kexec hook (ktest).
+pub fn owned_counts(owner: u16) -> (usize, usize) {
+    (LATE_OWNED.lock().iter().filter(|e| e.0 == owner).count(),
+     KEXEC_OWNED.lock().as_ref().map_or(0, |e| (e.0 == owner) as usize))
+}
+
 /// Boot, after init has its pid: run every late-start hook once, in registration order.
 pub fn run_late_start() {
     let hooks = LATE.lock().snapshot();
     for f in hooks.iter().flatten() { f(); }
+    LATE_RAN.store(true, core::sync::atomic::Ordering::Release);
+    let owned: Vec<_> = LATE_OWNED.lock().iter().map(|e| e.1.clone()).collect();
+    for f in owned { f(); }
 }
 
 /// kexec: run every unload hook; the outputs in registration order.
 pub fn run_kexec_unload() -> Vec<KexecOut> {
     let hooks = KEXEC.lock().snapshot();
-    hooks.iter().flatten().map(|f| f()).collect()
+    let mut v: Vec<KexecOut> = hooks.iter().flatten().map(|f| f()).collect();
+    let m = KEXEC_OWNED.lock().as_ref().map(|e| e.1.clone());
+    if let Some(f) = m { v.push(f()); }
+    v
 }

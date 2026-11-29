@@ -943,6 +943,7 @@ fn t_kmodkapi() -> T {
     kmodkapi_w2(&mut t);
     kmodkapi_k2a(&mut t);
     kmodkapi_k2b(&mut t);
+    kmodkapi_nv(&mut t);
     t
 }
 
@@ -2267,6 +2268,129 @@ fn kmodkapi_k2b(t: &mut T) {
     let m2 = exports::kapi_irqs_masked();
     exports::kapi_irq_restore(f1);
     t.check(m1 && m2 && exports::kapi_irqs_masked() == was, "k2b: irq_save masks, nested restore keeps mask, outer restore returns to the prior state");
+}
+
+// ── lane nvkapi: the GPU-module export group (kernel/src/kmod/exports/nvrm.rs) ──
+static KT_NV_WORK: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn kt_nv_work(ctx: usize) { KT_NV_WORK.fetch_add(ctx, Ordering::SeqCst); }
+extern "C" fn kt_nv_late() {}
+extern "C" fn kt_nv_kexec(_b: *mut u8, _c: usize, _bdf: *mut u32) -> i32 { -1 }
+
+fn kmodkapi_nv(t: &mut T) {
+    use crate::kmod::{exports, gate, registry};
+    use kmod_abi::KmodId;
+    for n in ["kapi_wq_create", "kapi_wq_queue", "kapi_wq_flush", "kapi_wq_destroy", "kapi_wq_queue_system", "kapi_wq_flush_system",
+              "kapi_sleep_ns", "kapi_cond_resched", "kapi_active_cpu_count", "kapi_realtime_ns", "kapi_current_tgid", "kapi_current_euid",
+              "kapi_host_capable", "kapi_exe_path", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
+              "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold",
+              "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
+              "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",
+              "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending"] {
+        t.check(exports::lookup(n).is_some(), "nv export in KSYMTAB");
+    }
+    let a = KmodId(60040);
+    let b = KmodId(60041);
+    let _g = (gate::create(a), gate::create(b));
+
+    // work queues: owner checks, round trip, failed-init release
+    t.check(exports::kapi_wq_create(KmodId(60049), b"x".as_ptr(), 1) == 0, "nv: wq_create without a live module = 0");
+    let q = exports::kapi_wq_create(a, b"ktnv".as_ptr(), 4);
+    t.check(q != 0 && registry::registrations_of_kind(a, kmod_abi::RegKind::WORKQ) == 1, "nv: wq_create records a WORKQ registration");
+    t.check(exports::kapi_wq_queue(b, q, Some(kt_nv_work), 1) == -1, "nv: wq_queue by a non-owner refused (-1)");
+    t.check(exports::kapi_wq_flush(b, q) == -1 && exports::kapi_wq_destroy(b, q) == -1, "nv: wq_flush/destroy by a non-owner refused (-1)");
+    t.check(exports::kapi_wq_queue(a, q, None, 1) == -22, "nv: wq_queue null fn = -22");
+    t.check(exports::kapi_wq_queue(a, 0xdead_0000, Some(kt_nv_work), 1) == -1, "nv: wq_queue on an unknown handle refused");
+    KT_NV_WORK.store(0, Ordering::SeqCst);
+    t.check(exports::kapi_wq_queue(a, q, Some(kt_nv_work), 5) == 0 && exports::kapi_wq_flush(a, q) == 0, "nv: wq_queue + flush ok");
+    t.check(KT_NV_WORK.load(Ordering::SeqCst) == 5, "nv: queued work ran with its ctx before flush returned");
+    t.check(exports::kapi_wq_destroy(a, q) == 0 && registry::reg_count(a) == 0, "nv: wq_destroy ok and drops the record");
+    t.check(exports::kapi_wq_queue(a, q, Some(kt_nv_work), 1) == -1, "nv: wq_queue after destroy refused");
+    let q2 = exports::kapi_wq_create(a, b"ktnv2".as_ptr(), 5);
+    t.check(q2 != 0 && exports::kapi_wq_queue(a, q2, Some(kt_nv_work), 10) == 0, "nv: second queue accepts work");
+    t.check(registry::release_all(a) && registry::reg_count(a) == 0, "nv: failed init destroys the queue (work run out) and drops the record");
+    t.check(KT_NV_WORK.load(Ordering::SeqCst) == 15, "nv: release ran the pending work");
+    t.check(exports::kapi_wq_queue(a, q2, Some(kt_nv_work), 1) == -1, "nv: released queue handle refused");
+    if sched::workqueue::system().is_some() {
+        t.check(exports::kapi_wq_queue_system(a, Some(kt_nv_work), 100) == 0 && exports::kapi_wq_flush_system(a) == 0
+                && KT_NV_WORK.load(Ordering::SeqCst) == 115, "nv: system queue round trip");
+    }
+    t.check(exports::kapi_wq_queue_system(KmodId(60049), Some(kt_nv_work), 1) == -19 || sched::workqueue::system().is_none(),
+            "nv: system queue refuses a module with no gate");
+
+    // task info and irq context
+    t.check(exports::kapi_current_euid() == sched::current_euid() as u32 && exports::kapi_current_tgid() == sched::current_tgid() as u32, "nv: task info matches sched");
+    t.check(exports::kapi_exe_path(core::ptr::null_mut(), 8) == -22, "nv: exe_path null buffer = -22");
+    let mut pb = [0u8; 64];
+    let _ = exports::kapi_exe_path(pb.as_mut_ptr(), pb.len());
+    t.check(!exports::kapi_in_irq() && exports::kapi_atomic_depth() == sched::irqctx::atomic_depth(), "nv: irq context queries agree with sched");
+    t.check(exports::kapi_sleep_forbidden_reason(core::ptr::null_mut(), 4) == -22, "nv: sleep_forbidden_reason null = -22");
+    t.check((exports::kapi_sleep_forbidden_reason(pb.as_mut_ptr(), pb.len()) == 0) == sched::irqctx::sleep_forbidden_reason().is_none(), "nv: sleep_forbidden_reason agrees");
+    let t0 = exports::kapi_realtime_ns();
+    exports::kapi_sleep_ns(1_000_000);
+    exports::kapi_cond_resched();
+    t.check(exports::kapi_active_cpu_count() >= 1 && exports::kapi_realtime_ns() >= t0, "nv: sleep_ns/cond_resched/cpu count/realtime");
+
+    // address space facts and the atomic pool
+    let mut ks = [0u64; 3];
+    exports::kapi_kva_stats(ks.as_mut_ptr());
+    exports::kapi_kva_stats(core::ptr::null_mut());
+    t.check(exports::kapi_phys_end() > 0 && exports::kapi_max_order() as usize == mm::buddy::MAX_ORDER && !exports::kapi_kva_in_window(0), "nv: phys_end/max_order/kva_in_window");
+    let ap = exports::kapi_atomic_alloc(64, 16);
+    if !ap.is_null() {
+        t.check(exports::kapi_atomic_free(ap), "nv: atomic_free of a pool block");
+    }
+    let mut local = 0u64;
+    t.check(!exports::kapi_atomic_free(&mut local as *mut u64 as *mut u8) && !exports::kapi_atomic_free(core::ptr::null_mut()), "nv: atomic_free refuses a pointer the pool does not own");
+
+    // console hold and scanout: single holder, only the holder releases, teardown hands it back
+    t.check(exports::kapi_fb_hw_hold(KmodId(60049), true) == -19, "nv: fb_hw_hold without a live module = -19");
+    t.check(exports::kapi_fb_hw_hold(a, true) == 0 && exports::kapi_fb_hw_held(), "nv: fb_hw_hold(on) holds");
+    t.check(exports::kapi_fb_hw_hold(b, true) == -16, "nv: a second owner cannot take the hold (-16)");
+    t.check(exports::kapi_fb_hw_hold(b, false) == -1 && exports::kapi_fb_hw_held(), "nv: a non-holder cannot release the hold (-1)");
+    t.check(exports::kapi_fb_hw_hold(a, false) >= 0 && !exports::kapi_fb_hw_held() && registry::reg_count(a) == 0, "nv: holder releases, record dropped");
+    t.check(exports::kapi_fb_hw_hold(a, true) == 0 && registry::release_all(a) && !exports::kapi_fb_hw_held(), "nv: failed init gives the hold back");
+    t.check(exports::kapi_fb_scanout_claim(a, 77) == 0 && exports::kapi_fb_scanout_claim(b, 78) == -16, "nv: scanout single holder");
+    t.check(exports::kapi_fb_scanout_release(b, 0) == -1, "nv: scanout release by a non-holder refused");
+    t.check(exports::kapi_fb_scanout_release(a, 0) == 0 && registry::reg_count(a) == 0, "nv: scanout holder releases");
+    t.check(exports::kapi_fb_scanout_claim(a, 79) == 0 && registry::release_all(a), "nv: failed init gives the scanout back");
+    t.check(exports::kapi_fb_scanout_claim(b, 80) == 0 && exports::kapi_fb_scanout_release(b, 0) == 0, "nv: scanout free again after teardown");
+    registry::release_all(b);
+
+    // nvrm_state answers only to the module named `nvidia`
+    let was = sched::nvrm_state::get();
+    t.check(exports::kapi_nvrm_state_set(a, 2) == -1 && sched::nvrm_state::get() == was, "nv: nvrm_state_set from another module refused");
+    let mut nm = [0u8; 32];
+    nm[..6].copy_from_slice(b"nvidia");
+    if let Some(id) = registry::add(nm, 0, 0, 0, false) {
+        t.check(exports::kapi_nvrm_state_set(id, 9) == -22, "nv: nvrm_state_set bad value = -22");
+        t.check(exports::kapi_nvrm_state_set(id, 1) == 0 && sched::nvrm_state::get() == 1, "nv: nvrm_state_set by `nvidia` ok");
+        t.check(exports::kapi_nvrm_state_finish_probing(id, 3) == 0 && sched::nvrm_state::get() == 3, "nv: finish_probing PROBING -> FAILED");
+        sched::nvrm_state::set(was);
+        registry::remove(id);
+    } else { t.skip("nvidia registry name taken"); }
+
+    // late-start / kexec hooks: one late-start per owner, one kexec slot, cleared on teardown
+    t.check(exports::kapi_late_start_register(a, None) == -22 && exports::kapi_gpu_kexec_register(a, None) == -22, "nv: hook register null = -22");
+    t.check(exports::kapi_late_start_register(KmodId(60049), Some(kt_nv_late)) == -19, "nv: late_start without a live module = -19");
+    t.check(exports::kapi_late_start_register(a, Some(kt_nv_late)) == 0 && exports::kapi_late_start_register(a, Some(kt_nv_late)) == -16, "nv: late_start once per owner");
+    t.check(exports::kapi_gpu_kexec_register(a, Some(kt_nv_kexec)) == 0 && exports::kapi_gpu_kexec_register(b, Some(kt_nv_kexec)) == -16, "nv: kexec hook single slot");
+    t.check(drivers::gpu_hooks::owned_counts(a.0) == (1, 1), "nv: hooks recorded");
+    t.check(registry::release_all(a) && drivers::gpu_hooks::owned_counts(a.0) == (0, 0), "nv: teardown clears both hooks");
+    t.check(exports::kapi_gpu_kexec_register(b, Some(kt_nv_kexec)) == 0, "nv: kexec slot free again after teardown");
+    registry::release_all(b);
+
+    // rsdp, klog, drm stats
+    let r0 = exports::kapi_rsdp_phys();
+    exports::set_rsdp_phys(0xe0000);
+    t.check(exports::kapi_rsdp_phys() == 0xe0000, "nv: rsdp_phys round trip");
+    exports::set_rsdp_phys(r0);
+    let (b1, b2) = (exports::kapi_alloc_bo_obj(), exports::kapi_alloc_bo_obj());
+    t.check(b1 != b2, "nv: alloc_bo_obj gives fresh ids");
+    let mut o = [0u64; 10];
+    exports::kapi_fence_wait_stats_take(o.as_mut_ptr());
+    t.check(exports::kapi_ext_frame_stats_take(o.as_mut_ptr(), 3) == 3 && exports::kapi_ext_frame_stats_take(o.as_mut_ptr(), 99) == 10
+            && exports::kapi_ext_frame_stats_take(core::ptr::null_mut(), 3) == 0, "nv: ext_frame_stats_take clamps to its field count");
+    let _ = exports::kapi_sync_file_pending();
 }
 
 // ── kvmmem: pin_user_page / unpin / range-invalidate hook / MADV_DONTFORK ─────

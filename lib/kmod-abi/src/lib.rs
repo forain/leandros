@@ -97,6 +97,12 @@ impl RegKind {
     pub const BACKLIGHT: RegKind = RegKind(17);
     pub const HRTIMER: RegKind = RegKind(18);
     pub const V3D: RegKind = RegKind(19);
+    /// A module work queue (`kapi_wq_create`); the handle is the queue address.
+    pub const WORKQ: RegKind = RegKind(20);
+    /// Console/scanout hold (`kapi_fb_hw_hold` handle 1, `kapi_fb_scanout_claim` handle 2).
+    pub const FBHOLD: RegKind = RegKind(21);
+    /// Late-start (handle 1) and GPU kexec-unload (handle 2) hooks in `drivers::gpu_hooks`.
+    pub const GPUHOOK: RegKind = RegKind(22);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -553,6 +559,43 @@ pub mod sys {
         pub fn kapi_secret_peek(owner: KmodId, key: *const u8, klen: usize, buf: *mut u8, cap: usize) -> isize;
         pub fn kapi_ext_event_stats(out: *mut u64) -> i32;
         pub fn kapi_proc_prime(buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_wq_create(owner: KmodId, name: *const u8, len: usize) -> usize;
+        pub fn kapi_wq_queue(owner: KmodId, wq: usize, f: Option<extern "C" fn(usize)>, ctx: usize) -> i32;
+        pub fn kapi_wq_flush(owner: KmodId, wq: usize) -> i32;
+        pub fn kapi_wq_destroy(owner: KmodId, wq: usize) -> i32;
+        pub fn kapi_wq_queue_system(owner: KmodId, f: Option<extern "C" fn(usize)>, ctx: usize) -> i32;
+        pub fn kapi_wq_flush_system(owner: KmodId) -> i32;
+        pub fn kapi_sleep_ns(ns: u64);
+        pub fn kapi_cond_resched();
+        pub fn kapi_active_cpu_count() -> u32;
+        pub fn kapi_realtime_ns() -> u64;
+        pub fn kapi_current_tgid() -> u32;
+        pub fn kapi_current_euid() -> u32;
+        pub fn kapi_host_capable(cap: u32) -> bool;
+        pub fn kapi_exe_path(buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_in_irq() -> bool;
+        pub fn kapi_atomic_depth() -> u32;
+        pub fn kapi_sleep_forbidden_reason(buf: *mut u8, cap: usize) -> isize;
+        pub fn kapi_phys_end() -> u64;
+        pub fn kapi_max_order() -> u32;
+        pub fn kapi_kva_in_window(va: usize) -> bool;
+        pub fn kapi_kva_stats(out: *mut u64);
+        pub fn kapi_atomic_alloc(size: usize, align: usize) -> *mut u8;
+        pub fn kapi_atomic_free(p: *mut u8) -> bool;
+        pub fn kapi_fb_hw_hold(owner: KmodId, on: bool) -> i32;
+        pub fn kapi_fb_hw_held() -> bool;
+        pub fn kapi_fb_scanout_claim(owner: KmodId, open_id: u32) -> i32;
+        pub fn kapi_fb_scanout_release(owner: KmodId, open_id: u32) -> i32;
+        pub fn kapi_nvrm_state_set(owner: KmodId, v: u32) -> i32;
+        pub fn kapi_nvrm_state_finish_probing(owner: KmodId, to: u32) -> i32;
+        pub fn kapi_late_start_register(owner: KmodId, f: Option<extern "C" fn()>) -> i32;
+        pub fn kapi_gpu_kexec_register(owner: KmodId, f: Option<extern "C" fn(*mut u8, usize, *mut u32) -> i32>) -> i32;
+        pub fn kapi_rsdp_phys() -> u64;
+        pub fn kapi_klog_flush();
+        pub fn kapi_alloc_bo_obj() -> u32;
+        pub fn kapi_fence_wait_stats_take(out: *mut u64);
+        pub fn kapi_ext_frame_stats_take(out: *mut u64, n: usize) -> usize;
+        pub fn kapi_sync_file_pending() -> usize;
         pub fn kapi_tick_register(owner: KmodId, f: super::KTickFn, ctx: usize) -> i32;
         pub fn kapi_usb_class_register(owner: KmodId, ids: *const super::KmodDevId, nids: usize,
                                        probe: super::KUsbProbeFn, detach: Option<super::KUsbDetachFn>,
