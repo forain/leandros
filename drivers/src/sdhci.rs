@@ -710,12 +710,12 @@ impl SdhciDevice {
 // Command Complete / Transfer Complete spins briefly (completions that are
 // microseconds away) and then parks the CPU on the controller's SPI. The
 // handler masks the signal enables (level line deasserts) and kicks parked
-// CPUs; the status registers remain the source of truth. `sdhci.irq=0` forces
+// CPUs; the status registers remain the source of truth. `sdhci.irq=1` enables it (default off, polled); `sdhci.irq=0` forces
 // the original poll loop; any failure to register, an IRQ-less completion run,
 // or a timeout falls back to polling.
 
-/// `sdhci.irq=0` clears this.
-static IRQ_ON: AtomicBool = AtomicBool::new(true);
+/// Off by default (measured slower than polling, no CPU freed); `sdhci.irq=1` sets this.
+static IRQ_ON: AtomicBool = AtomicBool::new(false);
 /// The SPI handler is registered.
 static IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 /// Completions keep arriving without an interrupt: poll for good.
@@ -759,14 +759,14 @@ fn irq_arm() {
     #[cfg(feature = "rpi5")]
     {
         if !IRQ_ON.load(Ordering::Relaxed) {
-            crate::kenv::pci::serial_debug("[sdhci] sdhci.irq=0: completion interrupt off, polling\n");
+            crate::kenv::pci::serial_debug("[sdhci] completion interrupt off (default, sdhci.irq=1 enables), polling\n");
             return;
         }
         match crate::kenv::irq::request_irq(crate::kenv::irq::IrqSource::Line(SDHCI_INTID), sdhci_irq, 0) {
             Ok(h) => {
                 core::mem::forget(h);
                 IRQ_ARMED.store(true, Ordering::Release);
-                crate::kenv::pci::serial_debug("[sdhci] completion interrupt armed (SPI 273); sdhci.irq=0 opts out\n");
+                crate::kenv::pci::serial_debug("[sdhci] completion interrupt armed (SPI 273); sdhci.irq=0 turns it off\n");
             }
             Err(_) => crate::kenv::pci::serial_debug("[sdhci] irq registration refused; polling only\n"),
         }
