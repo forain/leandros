@@ -113,7 +113,7 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 - **fd-limit fence loss**: EMFILE in a virgl client's submit kills its context (as Linux); fd headroom is the defence.
 - **Host-refused `RING_IDX` submit is never completed by QEMU** (descriptors lost); Mesa cannot reach it. Do not rewrite RING_IDX kernel-side.
 - **Laptop SSH came up late on two 2026-10 boots** (not reproduced in ten later boots; watch).
-- **r8169 RX stalls/chip resets on the PC**: ISR-mask fix needs PC confirmation (R8169 as a loadable module also deferred).
+- **r8169 RX stalls/chip resets on the PC**: ISR-mask fix needs PC confirmation (R8169 =m builds and loads in QEMU with no device; not yet tried on the real NIC, where the module cannot reach config offsets >= 0x100 and takes the CSI path).
 - **One permanent COSMIC patch** (`ports/cosmic-comp/0001-toplevel-info-weak-window.patch`) until upstream has an equivalent (checked 2026-11-13: pop-os/cosmic-comp#2084 and Smithay#1562 still OPEN, PR #2095 closed unmerged - patch stays).
 - **Real-PC (RTX 3070) verification deferred ~1 month** (user, 2026-10-24).
 - **XWayland, accountsservice, hotplug, multi-seat** are explicitly out of scope.
@@ -136,3 +136,4 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 - ffsandbox harness (lane/ffsbfix 2026-11-28): benign broker 'Failed errno -22 op readlink' + 'Recording mapping' ignored (Linux logs the same); page now fetches loopback http so the lazy socket process spawns and is checked (Seccomp 2); x86_64+aarch64 'on' pass.
 - reboot/restart/poweroff now run the dma_shutdown Device-stage hooks (lane/rebootshut; device trial via device-update.sh pending)
 - brtest nftnat_nonat_ident flake (lane/brflake 2026-11-28): the check read conntrack after the netns child exited, racing the async veth forget() that purges its entries; the test now polls for the identity entry while the child lives
+- **kmodnet 2026-11-29**: ENA and R8169 are tristate (modules/ena, modules/r8169; smoke in kmodsuite, no QEMU hardware for either). The old `UVC` bool gated nothing and is gone; `USB_VIDEO_CLASS` is the only UVC switch. Open: WIFI_SIM stays bool (it claims the built-in virtio-net at boot and drives the kernel-side wifi manager); `USB_VIDEO_CLASS=n` still builds uvc in (to-cargo only emits `mod-` for =m).

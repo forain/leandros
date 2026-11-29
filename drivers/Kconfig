@@ -74,6 +74,9 @@ config WIFI_SIM
 	depends on VIRTIO_NET=y
 	select WIFI_STACK
 	default y
+	help
+	  Stays built in: it takes over the built-in virtio-net marked with the simulator OUI while the NICs
+	  register at boot and drives the kernel-side Wi-Fi manager directly, which a module cannot do.
 
 config MACB
 	tristate "Cadence macb (Pi 5 RP1 Ethernet)"
