@@ -80,6 +80,12 @@ fn unprotected_frames() {
     let mut ga = hdr(13, false, &[0xff; 6]);
     ga.extend_from_slice(&[8, 0, 1, 0]);
     assert_eq!(wc::pmf_rx_mgmt(&ga, false, &mut pn), MgmtVerdict::Drop);
+    // A group-addressed non-robust action (Public 4, TDLS 12) is not dropped; vendor protected 126 is robust.
+    for (cat, want_drop) in [(4u8, false), (12, false), (126, true), (127, false)] {
+        let mut gp = hdr(13, false, &[0xff; 6]);
+        gp.extend_from_slice(&[cat, 0, 1, 0]);
+        assert_eq!(wc::pmf_rx_mgmt(&gp, false, &mut pn) == MgmtVerdict::Drop, want_drop, "group category {}", cat);
+    }
     // Other management subtypes are untouched.
     assert_eq!(wc::pmf_rx_mgmt(&hdr(11, false, &STA), false, &mut pn), MgmtVerdict::Pass);
 }

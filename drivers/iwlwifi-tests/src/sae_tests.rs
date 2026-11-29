@@ -147,3 +147,37 @@ fn h2e_token_rides_in_a_container_after_the_commit() {
     }
     assert_eq!(commit_frame(STATUS_H2E, &tok, &s.commit_body())[8 + 96..][..3], [255, 33, 93]);
 }
+
+#[test]
+fn commit_with_trailing_elements_is_parsed_not_guessed() {
+    let mut r = rng();
+    let pwe = pwe_hunt_and_peck(b"pw", &[1; 6], &[2; 6], None, &mut rng()).unwrap();
+    let s = Sae::new(pwe, &mut r).unwrap();
+    let body = s.commit_body();
+    // Password Identifier (ext 33) and Rejected Groups (ext 92) after the commit element.
+    let mut trail = vec![255u8, 5, EXT_PASSWORD_ID, b'a', b'b', b'c', b'd'];
+    trail.extend_from_slice(&[255, 3, EXT_REJECTED_GROUPS, 20, 0]);
+    for h2e in [false, true] {
+        let mut rest = GROUP.to_le_bytes().to_vec();
+        rest.extend_from_slice(&body);
+        rest.extend_from_slice(&trail);
+        let (t, c) = split_commit(h2e, &rest).unwrap();
+        assert!(t.is_empty());
+        assert_eq!(c, &body[..]);
+        // With a token as well: hunt-and-peck in front, H2E as a container in the tail.
+        let tok = [0x5au8; 32];
+        let mut rest = GROUP.to_le_bytes().to_vec();
+        if !h2e { rest.extend_from_slice(&tok); }
+        rest.extend_from_slice(&body);
+        rest.extend_from_slice(&trail);
+        if h2e { rest.extend_from_slice(&[255, 33, EXT_TOKEN_CONTAINER]); rest.extend_from_slice(&tok); }
+        let (t, c) = split_commit(h2e, &rest).unwrap();
+        assert_eq!(t, &tok[..]);
+        assert_eq!(c, &body[..]);
+        // A malformed trailing element is refused.
+        let mut bad = GROUP.to_le_bytes().to_vec();
+        bad.extend_from_slice(&body);
+        bad.extend_from_slice(&[255, 9, 33, 1]);
+        if h2e { assert!(split_commit(h2e, &bad).is_none()); } // hunt-and-peck cannot tell junk from a token prefix
+    }
+}

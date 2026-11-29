@@ -605,3 +605,30 @@ fn msg2_repeats_our_rsnxe_and_msg3_carries_transition_disable() {
     assert_eq!(find_td_kde(&[0xdd, 5, 0, 0x0f, 0xac, 0x09, 1]), None);
     for n in 0..td.len() { let _ = find_td_kde(&td[..n]); let _ = find_element(&td[..n], 48); }
 }
+
+#[test]
+fn msg3_rsne_compare_is_parsed_not_bytewise() {
+    // Beacon: SAE (AKM 8), MFPC+MFPR, replay-counter bits 0x0c, a PMKID list is absent.
+    let beacon = rsn_ie_build(0x000f_ac04, 8, 0xc0 | 0x0c, None);
+    // Message 3: same security parameters, other (non-MFP) capability bits: accepted.
+    let m3 = rsn_ie_build(0x000f_ac04, 8, 0xc0, None);
+    assert_ne!(beacon, m3);
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &m3, &[])).last(), Some(HsEvent::Complete)));
+    // AKM 8 stripped (a PSK-only RSNE): refused.
+    let psk = rsn_ie_build(0x000f_ac04, 2, 0xc0 | 0x0c, None);
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies(beacon.clone(), None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &psk, &[])).as_slice(), [HsEvent::Downgrade(_)]));
+    // MFPR/MFPC cleared: refused.
+    let nomfp = rsn_ie_build(0x000f_ac04, 8, 0x0c, None);
+    assert!(!rsne_equivalent(&beacon, &nomfp));
+    // Two RSNEs in the beacon: message 3 may match either.
+    let (mut sup, mut auth) = setup();
+    sup.set_ap_ies_multi(vec![psk.clone(), beacon.clone()], None, None);
+    handshake_to_msg3(&mut sup, &mut auth);
+    assert!(matches!(sup.on_eapol(&msg3_with(&auth, 2, &m3, &[])).last(), Some(HsEvent::Complete)));
+}

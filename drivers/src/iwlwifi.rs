@@ -146,6 +146,7 @@ use crate::wifi_frame as wf;
 use crate::wifi_crypto as wc;
 use crate::wifi_ht as ht;
 use crate::wifi_sae as sae;
+use crate::iwl_sae;
 use crate::wifi_mgr::{self as wm, Fail};
 use netctl_abi::{reason, wifi_caps, wifi_state};
 
@@ -2568,16 +2569,18 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
         Some(pw) => {
             let t0 = now_ms();
             let mut rng = |x: &mut [u8]| sched::random::fill(x);
-            let pwe = if h2e { sae::pt_h2e(&b.ssid, pw, None).and_then(|pt| sae::pwe_from_pt(&pt, &hw.mac, &bssid)) }
+            let pwe = if h2e { sae::pt_h2e(&b.ssid, pw, None).and_then(|mut pt| { let r = sae::pwe_from_pt(&pt, &hw.mac, &bssid); pt.wipe(); r }) }
                       else { sae::pwe_hunt_and_peck(pw, &hw.mac, &bssid, None, &mut rng) };
-            let pwe = pwe.map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: no password element"))?;
-            let st = sae::Sae::new(pwe, &mut rng).map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: commit generation failed"))?;
+            let mut pwe = pwe.map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: no password element"))?;
+            let st = sae::Sae::new(pwe, &mut rng);
+            pwe.wipe();
+            let st = st.map_err(|_| Fail::new(reason::AUTH_REJECTED, "SAE: commit generation failed"))?;
             ilog!("SAE: password element ({}) and commit in {} ms", if h2e { "hash-to-element" } else { "hunt-and-peck" }, now_ms() - t0);
             Some(st)
         }
         None => None,
     };
-    let mut sae_keys: Option<([u8; 32], [u8; 16])> = None;
+    let mut sae_keys: Option<(sae::Secret32, [u8; 16])> = None;
     // QoS / HT as the AP's beacon offers them and the knobs allow. HT
     // needs WMM, the AP's HT capabilities and operation (mac80211 drops HT
     // without either) and an HT-capable SKU.
@@ -2966,7 +2969,7 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
 
     let pmk = match (pmk, sae_keys.as_ref()) {
         (Some(p), _) => p,
-        (None, Some((p, _))) => p,
+        (None, Some((p, _))) => &p.0,
         (None, None) => { log("open network: no handshake"); return Ok(()); }
     };
     // WPA2 4-way handshake.
@@ -2978,9 +2981,10 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     if sae_keys.is_some() { sup.set_akm(8); }
     // Message 3's RSNE / RSNXE must be the AP's beacon / probe response ones (12.7.6.4);
     // our RSNXE (H2E) is repeated in message 2.
-    if let Some(r) = wc::find_element(&b.ies, 48) {
-        sup.set_ap_ies(r.to_vec(), wc::find_element(&b.ies, 244).map(|x| x.to_vec()),
-                       if h2e { Some(alloc::vec![244, 1, 0x20]) } else { None });
+    let rsnes = wc::find_all_elements(&b.ies, 48);
+    if !rsnes.is_empty() {
+        sup.set_ap_ies_multi(rsnes, wc::find_element(&b.ies, 244).map(|x| x.to_vec()),
+                             if h2e { Some(alloc::vec![244, 1, 0x20]) } else { None });
     }
     let t1 = now_ms();
     // EAPOL-Key frames we sent before completion (>= 1: message 2 went out).
@@ -3036,93 +3040,36 @@ trait IpnBytes { fn ipn(&self) -> u64; }
 impl IpnBytes for [u8; 6] { fn ipn(&self) -> u64 { let mut b = [0u8; 8]; b[..6].copy_from_slice(self); u64::from_le_bytes(b) } }
 impl IpnBytes for u64 { fn ipn(&self) -> u64 { *self } }
 
-/// SAE authentication (WPA3): commit, [anti-clogging token,] commit,
-/// confirm, confirm, as Authentication frames (algorithm 3) with the AP.
-/// Returns the PMK and PMKID. `Err` of kind WRONG_KEY = the confirm did not
-/// verify (AP side or ours).
-fn sae_auth(st: &mut sae::Sae, b: &wf::Bss, own: &[u8; 6], h2e: bool, aborted: &dyn Fn() -> bool) -> Result<([u8; 32], [u8; 16]), Fail> {
-    let bssid = b.bssid;
-    let ch = b.channel;
-    let rej = |m: String, s: u16| Fail::new(reason::AUTH_REJECTED, m).status(s);
-    let status = if h2e { sae::STATUS_H2E } else { sae::STATUS_SUCCESS };
-    let mut token: Vec<u8> = Vec::new();
-    let send_commit = |st: &sae::Sae, token: &[u8]| tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::commit_frame(status, token, &st.commit_body())), ch);
-    send_commit(st, &token)?;
-    let (mut got_commit, mut got_confirm, mut sent_confirm) = (false, false, false);
-    // Frames that fail validation are discarded silently (802.11-2020 12.4.8): they
-    // neither end the exchange nor count as an answer. Only a confirm mismatch that is
-    // still there when the exchange times out is a wrong password.
-    let (mut quiet, mut ignored, mut deauths, mut bad_confirm, mut last_peer_sc) = (0u32, 0u32, 0u32, false, 0u16);
-    let t_start = now_ms();
-    macro_rules! resend { () => {
-        if !got_commit { send_commit(st, &token)?; }
-        else if sent_confirm && !got_confirm {
-            st.next_confirm();
-            let cb = st.confirm_body().map_err(|_| rej(String::from("no SAE confirm"), 1))?;
-            tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::confirm_frame(&cb)), ch)?;
-        }
-    } }
-    while !(got_commit && got_confirm) {
-        if aborted() { return Err(Fail::superseded()); }
-        if now_ms() - t_start > 15_000 { quiet = 99; }
-        let w = if quiet == 99 { Err(Err::Timeout("SAE")) } else { wait_mgmt(&bssid, wf::fc::STYPE_AUTH, 500) };
-        match w {
-            Ok(f) => {
-                let a = match wf::auth_body(&f).and_then(sae::parse_auth) { Some(a) => a, None => continue };
-                let group_ok = a.rest.get(..2).map_or(false, |g| u16::from_le_bytes([g[0], g[1]]) == sae::GROUP);
-                if a.seq == 1 {
-                    if a.status == sae::STATUS_ANTI_CLOGGING {
-                        if got_commit || !group_ok { ignored += 1; continue; }
-                        match sae::clog_request_token(h2e, a.rest) {
-                            Some(t) if !t.is_empty() => {
-                                token = t.to_vec();
-                                ilog!("SAE: the AP asks for an anti-clogging token ({} bytes)", token.len());
-                                send_commit(st, &token)?;
-                            }
-                            _ => ignored += 1,
-                        }
-                        continue;
-                    }
-                    // The status must be the one we chose (0 hunt-and-peck, 126 H2E); a refusal
-                    // here is an unauthenticated frame: not believed, the exchange goes on.
-                    if a.status != status || !group_ok || got_commit { ignored += 1; continue; }
-                    let commit = match sae::split_commit(h2e, a.rest) { Some((_, c)) => c, None => { ignored += 1; continue; } };
-                    if let Err(e) = st.process_commit(commit) { ignored += 1; ilog!("SAE: discarding an invalid commit ({:?})", e); continue; }
-                    got_commit = true;
-                    quiet = 0;
-                    let cb = st.confirm_body().map_err(|_| rej(String::from("no SAE confirm"), 1))?;
-                    tx_mgmt(&wf::build_auth_frame(&bssid, own, &sae::confirm_frame(&cb)), ch)?;
-                    sent_confirm = true;
-                } else if a.seq == 2 {
-                    if !got_commit || a.status != sae::STATUS_SUCCESS { ignored += 1; continue; }
-                    let sc = a.rest.get(..2).map_or(0, |g| u16::from_le_bytes([g[0], g[1]]));
-                    if sc == 0 || sc <= last_peer_sc { ignored += 1; continue; }
-                    if st.verify_confirm(a.rest).is_err() { bad_confirm = true; ignored += 1; ilog!("SAE: discarding a confirm that does not verify"); continue; }
-                    last_peer_sc = sc;
-                    got_confirm = true;
-                }
-            }
-            Err(Err::Timeout(_)) => {
-                quiet += 1;
-                if quiet > 4 {
-                    if bad_confirm { return Err(Fail::new(reason::WRONG_KEY, "SAE confirm mismatch: wrong password").status(1)); }
-                    let f = Fail::new(reason::TIMEOUT, format!("SAE authentication timed out ({} frames discarded)", ignored));
-                    // No valid answer at all: the only SAE failure a transition-mode fallback may act on.
-                    return Err(if !got_commit { f.sae_silent() } else { f });
-                }
-                ilog!("SAE: no answer (attempt {})", quiet);
-                resend!();
-            }
-            // A deauthentication from the BSSID during SAE: retry, never a reason to downgrade.
-            Err(Err::Deauth(r)) => {
-                deauths += 1;
-                if deauths > 3 { return Err(rej(format!("deauthenticated during SAE (reason {})", r), 1).ieee_reason(r)); }
-                resend!();
-            }
-            Err(e) => return Err(e.into()),
+/// The radio side of `iwl_sae::sae_auth`: the management queue and the notification stream.
+struct SaeRadio<'a> { bssid: [u8; 6], aborted: &'a dyn Fn() -> bool }
+impl<'a> iwl_sae::SaeLink<Err> for SaeRadio<'a> {
+    fn tx(&mut self, frame: &[u8], channel: u8) -> Res<()> { tx_mgmt(frame, channel) }
+    fn wait(&mut self, timeout_ms: u64) -> Res<iwl_sae::SaeWait> {
+        match wait_mgmt(&self.bssid, wf::fc::STYPE_AUTH, timeout_ms) {
+            Ok(f) => Ok(iwl_sae::SaeWait::Frame(f)),
+            Err(Err::Timeout(_)) => Ok(iwl_sae::SaeWait::Timeout),
+            Err(Err::Deauth(r)) => Ok(iwl_sae::SaeWait::Deauth(r)),
+            Err(e) => Err(e),
         }
     }
-    Ok((st.pmk, st.pmkid))
+    fn now_ms(&self) -> u64 { now_ms() }
+    fn aborted(&self) -> bool { (self.aborted)() }
+    fn log(&self, msg: &str) { ilog!("{}", msg); }
+}
+
+/// SAE authentication (WPA3) on the radio: see `iwl_sae::sae_auth`. `Err` of kind WRONG_KEY =
+/// the confirm did not verify (AP side or ours).
+fn sae_auth(st: &mut sae::Sae, b: &wf::Bss, own: &[u8; 6], h2e: bool, aborted: &dyn Fn() -> bool) -> Result<(sae::Secret32, [u8; 16]), Fail> {
+    use iwl_sae::SaeFail;
+    let mut link = SaeRadio { bssid: b.bssid, aborted };
+    iwl_sae::sae_auth(&mut link, st, &b.bssid, b.channel, own, h2e).map_err(|e| match e {
+        SaeFail::Superseded => Fail::superseded(),
+        SaeFail::Rejected(m, s) => Fail::new(reason::AUTH_REJECTED, m).status(s),
+        SaeFail::Deauthed(r) => Fail::new(reason::AUTH_REJECTED, format!("deauthenticated during SAE (reason {})", r)).status(1).ieee_reason(r),
+        SaeFail::WrongKey => Fail::new(reason::WRONG_KEY, "SAE confirm mismatch: wrong password").status(1),
+        SaeFail::Timeout { msg, silent } => { let f = Fail::new(reason::TIMEOUT, msg); if silent { f.sae_silent() } else { f } }
+        SaeFail::Link(e) => e.into(),
+    })
 }
 
 /// Feed one EAPOL frame (Ethernet II) to the supplicant and act on it.

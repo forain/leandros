@@ -132,6 +132,8 @@ pub mod iwl_assoc;
 pub mod iwl_rs;
 #[path = "../../../drivers/src/iwl_agg.rs"]
 pub mod iwl_agg;
+#[path = "../../../drivers/src/iwl_sae.rs"]
+pub mod iwl_sae;
 #[path = "../../../drivers/src/iwl_trans.rs"]
 pub mod iwl_trans;
 #[path = "../../../drivers/src/iwlwifi.rs"]

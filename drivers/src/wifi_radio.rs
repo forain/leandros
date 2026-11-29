@@ -248,7 +248,8 @@ pub fn hit_from_k(k: &KScanHit) -> Option<ScanHit> {
 
 pub type ScanSink = extern "C" fn(usize, *const KScanHit);
 
-/// The radio table. `size` lets the kernel accept older/newer tables. `fail` out-parameters are
+/// The radio table. `size` is the module's `size_of` this struct; the kernel refuses a table
+/// shorter than its own (older) and ignores the tail of a longer (newer) one. `fail` out-parameters are
 /// filled when the call returns non-zero (scan/connect: failed; poll_connected: link gone).
 #[repr(C)]
 #[derive(Clone, Copy)]

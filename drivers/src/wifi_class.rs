@@ -67,13 +67,17 @@ fn cstr(b: &[u8]) -> &str {
     core::str::from_utf8(&b[..n]).unwrap_or("")
 }
 
+/// The table is only readable in full when the module's own `size` covers the kernel's struct;
+/// a shorter (older) table is refused before any other field is read.
+pub fn size_ok(size: usize) -> bool { size >= core::mem::size_of::<KWifiRadioOps>() }
+
 /// Register a radio. `legacy` (SSID, PSK) is the wifi.conf / wifi.ssid= network, used as the
 /// autoconnect profile until netctl publishes the stored ones; it is never logged.
 /// Returns the registry index, or -errno.
 pub fn register_raw(ops: *const KWifiRadioOps, ctx: usize, legacy: *const KLegacy) -> i32 {
     if ops.is_null() { return -22; }
+    if !size_ok(unsafe { core::ptr::addr_of!((*ops).size).read() }) { return -22; }
     let ops = unsafe { *ops };
-    if ops.size < core::mem::size_of::<KWifiRadioOps>() { return -22; }
     let name: &'static str = Box::leak(String::from(cstr(&ops.name)).into_boxed_str());
     let prefix: &'static str = Box::leak(String::from(cstr(&ops.prefix)).into_boxed_str());
     if name.is_empty() || prefix.is_empty() { return -22; }
@@ -154,4 +158,19 @@ pub fn scan_lines(out: &mut String) {
 /// One manager's info block.
 pub fn info_lines(name: &str, out: &mut String) {
     if let Some(m) = lookup(name) { m.info_lines(out); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_table_is_refused_without_reading_past_it() {
+        // A buffer holding only a `size` word, smaller than the struct: must be rejected
+        // by the size check alone (the full copy would read out of bounds).
+        let short: [usize; 1] = [core::mem::size_of::<usize>()];
+        let rc = register_raw(short.as_ptr() as *const KWifiRadioOps, 0, core::ptr::null());
+        assert_eq!(rc, -22);
+        assert!(!size_ok(short[0]));
+        assert!(size_ok(core::mem::size_of::<KWifiRadioOps>()));
+    }
 }

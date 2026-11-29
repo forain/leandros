@@ -178,6 +178,15 @@ struct Jac { x: U256, y: U256, z: U256 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pt { pub x: [u8; 32], pub y: [u8; 32] }
 
+impl Pt {
+    /// Zero a point that was derived from the password (PWE, PT) once it is no longer needed.
+    pub fn wipe(&mut self) { zeroize(&mut self.x); zeroize(&mut self.y); }
+}
+
+/// A 32-byte key (PMK) that is zeroed when dropped.
+pub struct Secret32(pub [u8; 32]);
+impl Drop for Secret32 { fn drop(&mut self) { zeroize(&mut self.0); } }
+
 struct Curve { f: Mont, b: U256, three: U256 }
 
 impl Curve {
@@ -382,26 +391,30 @@ pub fn pwe_hunt_and_peck(password: &[u8], mac_a: &[u8; 6], mac_b: &[u8; 6], iden
         };
         let mut val = [0u8; 32];
         wc::kdf_sha256(&seed, b"SAE Hunting and Pecking", &p_be, &mut val);
-        let x = from_be(&val);
+        let mut x = from_be(&val);
         let x_ok = !ge(&x, &P);
-        let x_red = ct_sel(&x, &sub_raw(&x, &P).0, !x_ok);
+        let mut x_red = ct_sel(&x, &sub_raw(&x, &P).0, !x_ok);
         let xm = c.f.to(&x_red);
         let g = c.rhs(&xm);
         let qr = c.is_square_blind(&g, rng);
-        let y = c.f.from(&c.sqrt(&g));
+        let mut y = c.f.from(&c.sqrt(&g));
         let hit = x_ok & qr;
         let take = hit & !found;
         fx = ct_sel(&fx, &x, take);
         fy = ct_sel(&fy, &y, take);
         flsb = ct_sel(&[flsb, 0, 0, 0], &[(seed[31] & 1) as u64, 0, 0, 0], take)[0];
         found |= hit;
+        zeroize_u256(&mut x); zeroize_u256(&mut x_red); zeroize_u256(&mut y);
         zeroize(&mut seed);
+        zeroize(&mut val);
         counter += 1;
     }
-    let ny = sub_raw(&P, &fy).0;
+    let mut ny = sub_raw(&P, &fy).0;
     let want_odd = flsb == 1;
-    let y = ct_sel(&ny, &fy, ((fy[0] & 1) == 1) == want_odd);
-    Ok(Pt { x: to_be(&fx), y: to_be(&y) })
+    let mut y = ct_sel(&ny, &fy, ((fy[0] & 1) == 1) == want_odd);
+    let out = Pt { x: to_be(&fx), y: to_be(&y) };
+    zeroize_u256(&mut fx); zeroize_u256(&mut fy); zeroize_u256(&mut ny); zeroize_u256(&mut y);
+    Ok(out)
 }
 
 /// H2E: the password-to-element PT (802.11-2020 12.4.4.2.3, HKDF-SHA256).
@@ -416,11 +429,13 @@ pub fn pt_h2e(ssid: &[u8], password: &[u8], identifier: Option<&[u8]>) -> Result
     let mut v2 = [0u8; 48];
     wc::hkdf_expand_sha256(&seed, b"SAE Hash to Element u2 P2", &mut v2);
     zeroize(&mut seed);
-    let p1 = sswu(&c, &reduce_be(&v1, &P));
-    let p2 = sswu(&c, &reduce_be(&v2, &P));
+    let mut p1 = sswu(&c, &reduce_be(&v1, &P));
+    let mut p2 = sswu(&c, &reduce_be(&v2, &P));
     zeroize(&mut v1);
     zeroize(&mut v2);
-    c.affine(&c.add(&c.lift(&p1), &c.lift(&p2))).ok_or(SaeErr::NoElement)
+    let r = c.affine(&c.add(&c.lift(&p1), &c.lift(&p2))).ok_or(SaeErr::NoElement);
+    p1.wipe(); p2.wipe();
+    r
 }
 
 /// H2E: PWE = (val mod (r-1) + 1) * PT with val = HMAC-SHA256(0^32, max(a,b) || min(a,b)).
@@ -487,18 +502,22 @@ impl Sae {
     pub fn new(pwe: Pt, rng: &mut dyn FnMut(&mut [u8])) -> Result<Sae, SaeErr> {
         let c = Curve::new();
         let two = [2u64, 0, 0, 0];
-        let (rand, mask, scalar) = loop {
+        let (rand, mut mask, scalar) = loop {
             let rand = random_scalar(rng);
             let mask = random_scalar(rng);
             let scalar = add_mod(&rand, &mask, &N);
             // The commit scalar must be in 2..r-1 (a scalar of 0 or 1 is rejected by the peer).
             if ge(&scalar, &two) { break (rand, mask, scalar); }
         };
-        let mp = c.affine(&c.mul(&mask, &c.lift(&pwe))).ok_or(SaeErr::NoElement)?;
+        let mp = c.affine(&c.mul(&mask, &c.lift(&pwe)));
+        zeroize_u256(&mut mask);
+        let mut mp = mp.ok_or(SaeErr::NoElement)?;
         // ELEMENT = inverse(mask * PWE).
         let ny = sub_raw(&P, &from_be(&mp.y)).0;
+        let element = Pt { x: mp.x, y: to_be(&ny) };
+        mp.wipe();
         Ok(Sae {
-            pwe, rand, scalar: to_be(&scalar), element: Pt { x: mp.x, y: to_be(&ny) },
+            pwe, rand, scalar: to_be(&scalar), element,
             peer: None, kck: [0; 32], pmk: [0; 32], pmkid: [0; 16], send_confirm: 1, keyed: false,
         })
     }
@@ -599,22 +618,42 @@ fn push_token_container(v: &mut Vec<u8>, token: &[u8]) {
 /// Extension element id of the Anti-Clogging Token Container.
 pub const EXT_TOKEN_CONTAINER: u8 = 93;
 
+/// Extension element ids that may follow the commit element (802.11-2020 9.4.2.1, Table 9-92).
+pub const EXT_PASSWORD_ID: u8 = 33;
+pub const EXT_REJECTED_GROUPS: u8 = 92;
+
+/// A tail of well-formed extension elements (`255, len, ext id, data`) filling `t` exactly:
+/// the (ext id, data) pairs, or `None` when anything else is there.
+fn ext_chain(mut t: &[u8]) -> Option<alloc::vec::Vec<(u8, &[u8])>> {
+    let mut v = alloc::vec::Vec::new();
+    while !t.is_empty() {
+        let [255, n, rest @ ..] = t else { return None };
+        let n = *n as usize;
+        if n < 1 || rest.len() < n { return None; }
+        v.push((rest[0], &rest[1..n]));
+        t = &rest[n..];
+    }
+    Some(v)
+}
+
 /// Split the part of a commit body after the auth fixed fields (group id,
-/// token, scalar, element) into (token, scalar || element).
+/// [anti-clogging token,] scalar, element, optional extension elements: Password
+/// Identifier, Rejected Groups, Token Container) into (token, scalar || element).
+/// H2E carries the token in a Token Container element after the commit; hunt-and-peck puts
+/// it in front of the scalar, so its length is what makes the rest parse as scalar (32) +
+/// element (64) + well-formed trailing elements.
 pub fn split_commit(h2e: bool, rest: &[u8]) -> Option<(&[u8], &[u8])> {
     let body = rest.get(2..)?;
     if body.len() < 96 { return None; }
     if h2e {
-        let tail = &body[96..];
-        let token: &[u8] = match tail {
-            [255, n, EXT_TOKEN_CONTAINER, t @ ..] if t.len() + 1 >= *n as usize && *n >= 1 => &t[..*n as usize - 1],
-            _ => &[],
-        };
-        Some((token, &body[..96]))
-    } else {
-        let n = body.len() - 96;
-        Some((&body[..n], &body[n..]))
+        let chain = ext_chain(&body[96..])?;
+        let token = chain.iter().find(|(id, _)| *id == EXT_TOKEN_CONTAINER).map_or(&[][..], |(_, d)| *d);
+        return Some((token, &body[..96]));
     }
+    for t in 0..=body.len() - 96 {
+        if ext_chain(&body[t + 96..]).is_some() { return Some((&body[..t], &body[t..t + 96])); }
+    }
+    None
 }
 
 /// The token an AP's anti-clogging request (status 76) carries.

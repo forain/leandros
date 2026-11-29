@@ -63,6 +63,11 @@ mod wpa3_tests;
 
 #[path = "../../src/wifi_frame.rs"]
 pub mod wifi_frame;
+
+#[path = "../../src/iwl_sae.rs"]
+pub mod iwl_sae;
+#[cfg(test)]
+mod saeauth_tests;
 #[cfg(test)]
 mod frame_tests;
 

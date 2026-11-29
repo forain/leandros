@@ -961,6 +961,49 @@ pub fn find_igtk_kde(key_data: &[u8]) -> Option<Igtk> {
     None
 }
 
+/// The security-relevant content of an RSNE (whole element): version, group cipher, pairwise
+/// ciphers and AKM suites as sorted sets, and the MFP capability bits (MFPR 0x40, MFPC 0x80).
+/// Other capability bits, PMKID lists and the order of the suite lists do not count (as
+/// wpa_supplicant's `wpa_compare_rsn_ie`). `None` when the element is malformed.
+fn rsne_security(e: &[u8]) -> Option<(u16, u32, Vec<u32>, Vec<u32>, u16)> {
+    if e.len() < 2 || e[0] != 48 || e[1] as usize != e.len() - 2 { return None; }
+    let d = &e[2..];
+    let rd16 = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let rd32 = |o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let ver = rd16(0)?;
+    let mut o = 2;
+    let (mut group, mut pw, mut akm, mut caps) = (0x000f_ac04u32, vec![0x000f_ac04u32], vec![0x000f_ac01u32], 0u16);
+    if o < d.len() {
+        group = rd32(o)?; o += 4;
+        if o < d.len() {
+            let n = rd16(o)? as usize; o += 2;
+            pw = Vec::new();
+            for _ in 0..n { pw.push(rd32(o)?); o += 4; }
+            if o < d.len() {
+                let n = rd16(o)? as usize; o += 2;
+                akm = Vec::new();
+                for _ in 0..n { akm.push(rd32(o)?); o += 4; }
+                if o < d.len() { caps = rd16(o)?; }
+            }
+        }
+    }
+    pw.sort_unstable(); pw.dedup();
+    akm.sort_unstable(); akm.dedup();
+    Some((ver, group, pw, akm, caps & 0x00c0))
+}
+
+/// Message 3's RSNE against the beacon's: the same security parameters (see `rsne_security`).
+pub fn rsne_equivalent(beacon: &[u8], msg3: &[u8]) -> bool {
+    if beacon == msg3 { return true; }
+    match (rsne_security(beacon), rsne_security(msg3)) { (Some(a), Some(b)) => a == b, _ => false }
+}
+
+/// RSNXE comparison: whole elements, trailing zero octets of the capability field ignored.
+fn rsnxe_equal(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+    let trim = |e: &[u8]| { let mut n = e.len(); while n > 3 && e[n - 1] == 0 { n -= 1; } e[..n].to_vec() };
+    match (a, b) { (None, None) => true, (Some(x), Some(y)) => x == y || trim(x) == trim(y), _ => false }
+}
+
 /// The first element with `id` in the element list at the front of key data
 /// (whole element: id, length, data); KDEs (0xdd) are hopped over, the scan
 /// ends at a truncated element.
@@ -974,6 +1017,19 @@ pub fn find_element(key_data: &[u8], id: u8) -> Option<&[u8]> {
         p = end;
     }
     None
+}
+
+/// Every element with `id` (whole elements) in the element list.
+pub fn find_all_elements(key_data: &[u8], id: u8) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    let mut p = 0usize;
+    while p + 2 <= key_data.len() {
+        let end = p + 2 + key_data[p + 1] as usize;
+        if end > key_data.len() { break; }
+        if key_data[p] == id { v.push(key_data[p..end].to_vec()); }
+        p = end;
+    }
+    v
 }
 
 /// The Transition Disable KDE (`dd len 00-0f-ac 20 bitmap`): the bitmap.
@@ -1085,7 +1141,7 @@ pub struct Supplicant {
     ver: u16,
     /// The AP's RSNE / RSNXE elements (id, length and data) from its beacon
     /// or probe response, compared with message 3's; `None` = no check.
-    ap_ies: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    ap_ies: Option<(Vec<Vec<u8>>, Option<Vec<u8>>)>,
     /// Our RSNXE, as sent in the association request (repeated in message 2).
     own_rsnxe: Option<Vec<u8>>,
 }
@@ -1126,7 +1182,14 @@ impl Supplicant {
     /// Check message 3 against the AP's beacon / probe response elements
     /// (`rsne`, `rsnxe`: whole elements); and repeat `own_rsnxe` in message 2.
     pub fn set_ap_ies(&mut self, rsne: Vec<u8>, rsnxe: Option<Vec<u8>>, own_rsnxe: Option<Vec<u8>>) {
-        self.ap_ies = Some((rsne, rsnxe));
+        self.ap_ies = Some((vec![rsne], rsnxe));
+        self.own_rsnxe = own_rsnxe;
+    }
+
+    /// As `set_ap_ies` for a beacon / probe response that carries several RSNEs: message 3 may
+    /// match any of them.
+    pub fn set_ap_ies_multi(&mut self, rsnes: Vec<Vec<u8>>, rsnxe: Option<Vec<u8>>, own_rsnxe: Option<Vec<u8>>) {
+        self.ap_ies = Some((rsnes, rsnxe));
         self.own_rsnxe = own_rsnxe;
     }
 
@@ -1244,10 +1307,11 @@ impl Supplicant {
             k.key_data.to_vec()
         };
         if let Some((rsne, rsnxe)) = self.ap_ies.as_ref() {
-            if find_element(&data, 48) != Some(&rsne[..]) {
+            let m3 = find_element(&data, 48);
+            if !m3.map_or(false, |m| rsne.iter().any(|r| rsne_equivalent(r, m))) {
                 return vec![HsEvent::Downgrade("message 3 RSNE differs from the AP's beacon")];
             }
-            if find_element(&data, 244) != rsnxe.as_deref() {
+            if !rsnxe_equal(find_element(&data, 244), rsnxe.as_deref()) {
                 return vec![HsEvent::Downgrade("message 3 RSNXE differs from the AP's beacon")];
             }
         }
@@ -1697,9 +1761,9 @@ pub fn sa_query_response(req: &[u8]) -> Option<[u8; 4]> {
 /// CCMP header and MIC were stripped. The firmware's own bit 31 is cleared first.
 pub const RX_MGMT_VERIFIED: u32 = 1 << 31;
 
-/// Robust management action categories (802.11-2020 Table 9-51, "Robust" = Yes).
+/// Robust management action categories (802.11-2020 Table 9-51, "Robust" = Yes; TDLS (12) is not, 126 is Vendor-specific Protected).
 pub fn robust_action_category(c: u8) -> bool {
-    matches!(c, 0 | 1 | 2 | 3 | 5 | 6 | 8 | 9 | 10 | 12 | 13 | 14 | 18 | 19)
+    matches!(c, 0 | 1 | 2 | 3 | 5 | 6 | 8 | 9 | 10 | 13 | 14 | 18 | 19 | 126)
 }
 
 /// What to do with a received management frame while PMF is on.
@@ -1730,7 +1794,9 @@ pub fn pmf_rx_mgmt(frame: &[u8], ccm_ok: bool, last_pn: &mut u64) -> MgmtVerdict
     if hdr[4] & 1 != 0 {
         // Group-addressed: BIP (checked by `pmf_group_ok`); never CCMP.
         if protected { return MgmtVerdict::Drop; }
-        if action { return MgmtVerdict::Drop; }
+        // Group-addressed action frames: only robust categories need BIP (and are not accepted
+        // here, BIP-protected ones are not handled for actions); Public (4) etc. pass.
+        if action && frame.get(24).map_or(true, |&c| robust_action_category(c)) { return MgmtVerdict::Drop; }
         return MgmtVerdict::Pass;
     }
     if protected {
