@@ -29,8 +29,23 @@ ENV = dict(os.environ, LEANDROS_PI_SERIAL="unix:" + driver.SERIAL_SOCK, LEANDROS
 KEEP = " kexec.keep_fdt_hole=1" if os.environ.get("KEXECFDT_NOFIX") == "1" else ""
 KX = "/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd"
 # A >1500-byte append whose last knob must reach the next kernel's /proc/cmdline
-# (lane cmdline: the kernel used to keep only 512 bytes).
-LONG = " ".join(f"kexec.pad{i:03d}=0123456789abcdef" for i in range(70)) + " kexec.tail=KXTAILOK"
+# (lane cmdline: the kernel used to keep only 512 bytes). It must stay well below
+# boot::COMMAND_LINE_SIZE (2048, NUL included) with "kexec.gen=N " and, on x86_64,
+# the --reuse-cmdline text in front: kexec_file_load returns EINVAL above that.
+LONG = " ".join(f"kexec.pad{i:03d}=0123456789abcdef" for i in range(52)) + " kexec.tail=KXTAILOK"
+
+
+def exact_cmd(n):
+    """A command line of exactly n characters made of unique key=value words."""
+    toks, i = [], 0
+    while n - len(" ".join(toks)) > 60:
+        toks.append(f"kexec.b{i:03d}=0123456789abcdef")
+        i += 1
+    rem = n - len(" ".join(toks)) - 1
+    toks.append("kexec.z=" + "a" * (rem - 8))
+    s = " ".join(toks)
+    assert len(s) == n, (len(s), n)
+    return s
 
 
 def guest(cmd, timeout=120):
@@ -67,19 +82,30 @@ def last_pt_load(path):
     return best  # (file offset of p_memsz, paddr, memsz)
 
 
+def boundary_loads():
+    """kexec_file_load takes cmdline_len up to COMMAND_LINE_SIZE (2048) with the
+    NUL, as Linux does: 2047 characters load, 2048 characters (2049 B) EINVAL."""
+    rc_ok, out_ok = guest(f"{KX} --append='{exact_cmd(2047)}'")
+    rc_bad, out_bad = guest(f"{KX} --append='{exact_cmd(2048)}'")
+    return (rc_ok == 0, out_ok.strip()[-80:],
+            rc_bad != 0 and "nvalid argument" in out_bad, out_bad.strip()[-80:])
+
+
 def main():
     fails = []
     if "x86_64" in guest("uname -m")[1]:
         # x86_64 has no FDT; just prove the chain gen0 -> gen1 -> gen2 still works.
         rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=1'")
         print("  x86 load", rc, flush=True)
+        b_ok, b_out, b_bad, b_bout = boundary_loads()
+        print("  cmdline 2047 chars loads:", b_ok, b_out, "| 2048 chars EINVAL:", b_bad, b_bout, flush=True)
         r1 = kexec_exec("kexec.gen=1")
         rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=2 {LONG}'")
         r2 = kexec_exec("kexec.gen=2")
         _, cl = guest("cat /proc/cmdline")
         tail = "kexec.tail=KXTAILOK" in cl and len(cl) > 1500
         print("  long cmdline carried through kexec:", tail, len(cl), flush=True)
-        ok = r1 == 0 and r2 == 0 and rc == 0 and tail
+        ok = r1 == 0 and r2 == 0 and rc == 0 and tail and b_ok and b_bad
         print("RESULT:", "PASS" if ok else "FAIL x86 chain")
         return 0 if ok else 1
 
@@ -88,6 +114,9 @@ def main():
         if not ok:
             fails.append(name)
 
+    b_ok, b_out, b_bad, b_bout = boundary_loads()
+    check("cmdline of 2047 chars (2048 B with NUL) loads", b_ok, b_out)
+    check("cmdline of 2048 chars (2049 B with NUL) is EINVAL", b_bad, b_bout)
     # gen0 -> gen1 (fdt_low on in gen1, so gen1's FDT for gen2 sits above its image).
     rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.fdt_low=1 kexec.gen=1{KEEP}'")
     check("gen0 load", rc == 0, out.strip()[-80:])
