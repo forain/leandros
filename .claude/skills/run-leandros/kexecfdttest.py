@@ -100,7 +100,11 @@ def main():
         b_ok, b_out, b_bad, b_bout = boundary_loads()
         print("  cmdline 2047 chars loads:", b_ok, b_out, "| 2048 chars EINVAL:", b_bad, b_bout, flush=True)
         r1 = kexec_exec("kexec.gen=1")
-        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=2 {LONG}'")
+        # --reuse-cmdline keeps the whole running line (long on x86_64): fill what is left of 2047.
+        _, wc = guest("wc -c < /proc/cmdline")
+        used = int(re.findall(r"\d+", wc)[-1])
+        xlong = exact_cmd(max(60, 2000 - used - len("kexec.gen=2 ") - len(" kexec.tail=KXTAILOK"))) + " kexec.tail=KXTAILOK"
+        rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=2 {xlong}'")
         r2 = kexec_exec("kexec.gen=2")
         _, cl = guest("cat /proc/cmdline")
         tail = "kexec.tail=KXTAILOK" in cl and len(cl) > 1500
