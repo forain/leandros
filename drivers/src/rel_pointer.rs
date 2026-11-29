@@ -29,6 +29,8 @@ const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
 pub const REL_WHEEL: u16 = 8;
 pub const REL_WHEEL_HI_RES: u16 = 11;
@@ -82,10 +84,46 @@ fn button_code(bit: u8) -> u16 {
     match bit { 0 => 0x110, 1 => 0x111, 2 => 0x112, 3 => 0x113, _ => 0x114 }
 }
 
+/// Per-source own evdev node (u32::MAX = none: the source feeds the shared absolute pointer node).
+/// A PS/2 mouse or pointing stick gets a relative node like Linux psmouse, not an absolute tablet.
+static NODE: [core::sync::atomic::AtomicU32; 3] = [const { core::sync::atomic::AtomicU32::new(u32::MAX) }; 3];
+static NODE_HELD: [core::sync::atomic::AtomicU8; 3] = [const { core::sync::atomic::AtomicU8::new(0) }; 3];
+static NODE_WHEEL: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+
+/// Route source `src` to its own relative node (`None` back to the shared pointer node).
+pub fn set_node(src: usize, node: Option<u32>) {
+    if src < NODE.len() { NODE[src].store(node.unwrap_or(u32::MAX), Ordering::Release); }
+}
+
+/// Raw relative report on a source's own node: REL_X/REL_Y/REL_WHEEL and BTN_*.
+fn report_node(node: u32, si: usize, dx: i32, dy: i32, wheel: i32, buttons: u8) {
+    let mut any = false;
+    if dx != 0 { evdev_server::push_event(node, EV_REL, REL_X, dx); any = true; }
+    if dy != 0 { evdev_server::push_event(node, EV_REL, REL_Y, dy); any = true; }
+    let buttons = buttons & 0x1F;
+    let changed = NODE_HELD[si].swap(buttons, Ordering::Relaxed) ^ buttons;
+    for bit in 0..5u8 {
+        if changed & (1 << bit) != 0 {
+            evdev_server::push_event(node, EV_KEY, button_code(bit), ((buttons >> bit) & 1) as i32);
+            any = true;
+        }
+    }
+    if wheel != 0 {
+        let a = NODE_WHEEL[si].load(Ordering::Relaxed) + wheel;
+        let detents = a / 120;
+        NODE_WHEEL[si].store(a - detents * 120, Ordering::Relaxed);
+        if detents != 0 { evdev_server::push_event(node, EV_REL, REL_WHEEL, detents); any = true; }
+    }
+    if any { evdev_server::push_event(node, EV_SYN, 0, 0); }
+}
+
 /// One report from source `src`: motion in device counts (screen
 /// orientation: +x right, +y down), wheels in v120 units (+ = up / right),
 /// and the full button state (bit 0 left .. bit 4 extra).
 pub fn report(src: usize, dx: i32, dy: i32, wheel: i32, hwheel: i32, buttons: u8) {
+    let si = src.min(NODE.len() - 1);
+    let node = NODE[si].load(Ordering::Acquire);
+    if node != u32::MAX { return report_node(node, si, dx, dy, wheel, buttons); }
     let mut any = false;
     if dx != 0 {
         let x = (POS_X.load(Ordering::Relaxed) + dx * SCALE_X.load(Ordering::Relaxed) / 256).clamp(0, ABS_MAX);

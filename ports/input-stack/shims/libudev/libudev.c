@@ -250,7 +250,7 @@ static const size_t g_ndevices = sizeof(g_devices) / sizeof(g_devices[0]);
 #define HOTPLUG_NODE "/dev/input/hotplug"
 
 enum { C_KEYBOARD = 1, C_KEY = 2, C_MOUSE = 4, C_TABLET = 8, C_TOUCHPAD = 16,
-       C_TOUCHSCREEN = 32, C_JOYSTICK = 64 };
+       C_TOUCHSCREEN = 32, C_JOYSTICK = 64, C_POINTINGSTICK = 128 };
 
 struct input_info {
 	int present;
@@ -297,6 +297,7 @@ static unsigned cls_from_caps(int fd) {
 	int direct = bit_set(prop, sizeof prop, 1);
 	if (bit_set(ev, sizeof ev, 2) && bit_set(rel, sizeof rel, 0) && bit_set(rel, sizeof rel, 1) && btn_left)
 		c |= C_MOUSE;
+	if ((c & C_MOUSE) && bit_set(prop, sizeof prop, 5)) c |= C_POINTINGSTICK; /* INPUT_PROP_POINTING_STICK */
 	if (bit_set(ev, sizeof ev, 3) && bit_set(abs, sizeof abs, 0) && bit_set(abs, sizeof abs, 1)) {
 		if (pen) c |= C_TABLET;
 		else if (finger && !direct) c |= C_TOUCHPAD;
@@ -386,6 +387,7 @@ static struct dyn_desc *dyn_input(int n, int is_parent, const struct input_info 
 	if (in->cls & C_KEYBOARD) DP("ID_INPUT_KEYBOARD", "1");
 	if (in->cls & C_KEY) DP("ID_INPUT_KEY", "1");
 	if (in->cls & C_MOUSE) DP("ID_INPUT_MOUSE", "1");
+	if (in->cls & C_POINTINGSTICK) DP("ID_INPUT_POINTINGSTICK", "1");
 	if (in->cls & C_TABLET) DP("ID_INPUT_TABLET", "1");
 	if (in->cls & C_TOUCHPAD) DP("ID_INPUT_TOUCHPAD", "1");
 	if (in->cls & C_TOUCHSCREEN) DP("ID_INPUT_TOUCHSCREEN", "1");

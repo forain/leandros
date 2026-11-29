@@ -28,6 +28,7 @@ pub extern "C" fn kapi_input_register(owner: KmodId, kind: u32, _name: *const u8
         };
     }
     if kind >= NODES as u32 { return -22; }
+    evdev_server::note_virtio_node(kind);
     if CLAIMED.fetch_or(1 << kind, Ordering::AcqRel) & (1 << kind) != 0 { return -16; }
     crate::kmod::registry::note_registration(owner, RegKind::INPUT, kind as u64);
     kind as i32
