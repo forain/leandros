@@ -1071,7 +1071,7 @@ unsafe fn ph_itssave() -> bool {
     let t = t as *mut u8;
     let mut o = 0;
     while o < TB_SIZE { t.add(o).write_volatile(0); o += 4096; }
-    let rg = MemRegion { slot: 1, flags: 0, gpa: TB, size: TB_SIZE as u64, hva: t as u64 };
+    let rg = MemRegion { slot: 1, flags: MEM_LOG_DIRTY_PAGES, gpa: TB, size: TB_SIZE as u64, hva: t as u64 };
     if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"table memslot errno", errno() as u64); }
     let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
     if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGICv3 errno", errno() as u64); }
@@ -1107,6 +1107,14 @@ unsafe fn ph_itssave() -> bool {
     // Save, then check the guest-memory image against Linux's ABI rev 0 encodings.
     if !dev_attr(its, 4, 1, 0, 0) { return fail(n, b"ITS_SAVE_TABLES errno", errno() as u64); }
     if !dev_attr(g, 4, 3, 0, 0) { return fail(n, b"SAVE_PENDING_TABLES errno", errno() as u64); }
+    // The kernel's own writes into the logged table slot must be in the dirty bitmap (Linux mark_page_dirty).
+    let mut bm = [0u64; 4];
+    let dl = DirtyLog { slot: 1, pad: 0, bitmap: bm.as_mut_ptr() as u64 };
+    if ioctl(c.vm, KVM_GET_DIRTY_LOG, &dl as *const DirtyLog) != 0 { return fail(n, b"GET_DIRTY_LOG(table slot) errno", errno() as u64); }
+    for (what, pg) in [(&b"pending table page not logged dirty"[..], (T_PEND - TB) >> 12), (&b"device table page not logged dirty"[..], (T_DEVTAB - TB) >> 12),
+                       (&b"collection table page not logged dirty"[..], (T_COLTAB - TB) >> 12), (&b"ITT page not logged dirty"[..], (T_ITT - TB) >> 12)] {
+        if (bm[(pg / 64) as usize] >> (pg % 64)) & 1 == 0 { return fail(n, what, pg); }
+    }
     if !want(n, b"DTE dev 0x10", tq(t, T_DEVTAB + 0x10 * 8), 1 << 63 | (T_ITT >> 8) << 5 | 3) { return false; }
     if !want(n, b"ITE event 3", tq(t, T_ITT + 3 * 8), 1 << 48 | 8200 << 16 | 1) { return false; }
     if !want(n, b"ITE event 4", tq(t, T_ITT + 4 * 8), 8201 << 16 | 1) { return false; }
@@ -1322,7 +1330,7 @@ unsafe fn ph_dirtylog() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 21] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 22] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),

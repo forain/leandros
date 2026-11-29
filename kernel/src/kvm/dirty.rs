@@ -10,8 +10,8 @@
 //! page writable and sets the bit, the snapshot clears it, and the page stays writable so
 //! later writes never fault.) A page written after the snapshot but before the protect is in
 //! this round's snapshot, and userspace copies page contents only after the ioctl returns.
-//! Not logged yet: kernel writes to guest memory (vGIC/ITS tables). `VmMem` has no write
-//! path today; the one that adds it must call `mark_dirty` for every page it touches.
+//! Writes the kernel makes to guest memory itself (vGIC/ITS tables) go through `VmMem::write`,
+//! which calls `mark_dirty` for every page it touches.
 use super::*;
 use ::kvm::memslot::Slot;
 
