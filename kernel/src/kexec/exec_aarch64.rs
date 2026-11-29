@@ -49,14 +49,22 @@ struct Plan {
     /// 1 = secondaries call PSCI CPU_OFF, 0 = they stay in the park loop
     /// (`boot::mpidr::kexec_cpu_off`).
     cpu_off: u64,
+    /// 1 = hand over at EL2 through the EL2 stub (decided in `prepare`).
+    el2: u64,
 }
 
-static mut PLAN: Plan = Plan { purgatory: 0, ttbr0: 0, tcr: 0, head: 0, entry: 0, fdt: 0, ranges: 0, nranges: 0, park: 0, cpu_off: 1 };
+static mut PLAN: Plan = Plan { purgatory: 0, ttbr0: 0, tcr: 0, head: 0, entry: 0, fdt: 0, ranges: 0, nranges: 0, park: 0, cpu_off: 1, el2: 0 };
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Per-CPU stage words in the park page (8 B per dense CPU, 16 CPUs):
 /// 1 divert entry, 2 after gic/timer off, 3 just before the `br`, 4 park page entry.
 const STAGE_OFF: u64 = 0x980;
+/// The EL2 stub vectors (`el2stub.s`) live at park+STUB_PARK_OFF; table offsets
+/// 0x200..0x800 are copied to park+0xa00..0x1000 (the first 0x200 bytes overlap
+/// the mailbox and stage words and are never used: EL2t).
+const STUB_PARK_OFF: u64 = 0x800;
+const _: () = assert!(STAGE_OFF + 16 * 8 <= STUB_PARK_OFF + arch_aarch64::hyp::STUB_COPY_OFF as u64);
+const _: () = assert!(STUB_PARK_OFF as usize + arch_aarch64::hyp::STUB_COPY_OFF + arch_aarch64::hyp::STUB_COPY_LEN == 0x1000);
 static CLEAN_PTR: [core::sync::atomic::AtomicUsize; 16] = [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
 static CLEAN_LEN: [core::sync::atomic::AtomicUsize; 16] = [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
 
@@ -172,9 +180,29 @@ pub fn prepare(img: &Loaded, map: &[super::info::Raw]) -> Result<(), isize> {
         "[KEXEC] secondaries: park loop, no PSCI CPU_OFF (next kernel starts them from the mailbox)\n"
     });
     let kv = mm::phys_to_virt(park as usize);
+    // EL2 handover (el2stub design): only on boot-time proof that this kernel
+    // installed the stub on CPU 0 and, when the secondaries are parked rather
+    // than PSCI-restarted at EL2, on every one of them. `kexec.el2=0` turns it off.
+    let n = arch_aarch64::smp::assigned();
+    let knob_off = crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "kexec.el2=0"));
+    let mut el2 = !knob_off && arch_aarch64::hyp::stub_present(0)
+        && (cpu_off || (1..n).all(arch_aarch64::hyp::stub_present));
+    // Validate at `kexec -l` time rather than inside the purgatory: HVC is
+    // UNDEFINED when firmware left SCR_EL3.HCE = 0 (the exception fixup in
+    // exception.rs turns that into a failed ping).
+    if el2 && arch_aarch64::hyp::stub_present(unsafe { arch_aarch64::smp::arch_cpu_id() }) && !arch_aarch64::hyp::ping() {
+        crate::serial_print_str("[KEXEC] EL2 stub ping failed; EL1 handover\n");
+        arch_aarch64::hyp::stub_disable();
+        el2 = false;
+    }
     unsafe {
         core::ptr::copy_nonoverlapping(code as *const u8, pv as *mut u8, len);
         core::ptr::copy_nonoverlapping(code as *const u8, kv as *mut u8, len);
+        // The stub vectors for the next kernel's EL2 window (W^X: written
+        // through the RW/XN linear map; executed only at EL2 with the MMU off).
+        let tab = arch_aarch64::hyp::stub_vectors_va() + arch_aarch64::hyp::STUB_COPY_OFF;
+        core::ptr::copy_nonoverlapping(tab as *const u8,
+            (kv + STUB_PARK_OFF as usize + arch_aarch64::hyp::STUB_COPY_OFF) as *mut u8, arch_aarch64::hyp::STUB_COPY_LEN);
         let r = (pv + RANGES_OFF) as *mut u64;
         for (i, &(s, e)) in img.footprint.iter().enumerate() {
             r.add(2 * i).write_volatile(s);
@@ -208,6 +236,7 @@ pub fn prepare(img: &Loaded, map: &[super::info::Raw]) -> Result<(), isize> {
             ranges: (purg + RANGES_OFF) as u64, nranges: img.footprint.len() as u64,
             park,
             cpu_off: cpu_off as u64,
+            el2: el2 as u64,
         };
     }
     crate::serial_print_str(&alloc::format!(
@@ -237,17 +266,24 @@ fn park_off() -> ! {
     stage(2);
     let p = unsafe { core::ptr::addr_of!(PLAN).read() };
     if p.purgatory == 0 { arch_aarch64::smp::cpu_off() }
-    extern "C" { static boot_entered_el2: u64; }
-    let smc = cfg!(feature = "rpi5")
-        || unsafe { core::ptr::read_volatile(core::ptr::addr_of!(boot_entered_el2)) } != 0;
+    let smc = arch_aarch64::smp::psci_uses_smc();
     let off = kexec_purgatory_off as *const () as u64 - kexec_purgatory_start as *const () as u64;
     let me = unsafe { arch_aarch64::smp::arch_cpu_id() } as u64;
-    enter_idmap(p.park + off, [0, smc as u64, (p.cpu_off == 0) as u64, me, 0])
+    // Parked secondaries (no PSCI CPU_OFF) never see PSCI again: switch each to
+    // EL2 here. The stub in the old image still answers this HVC; the park
+    // code then restarts at EL2 from the page copy (purgatory_aarch64.s).
+    let mut el2 = 0;
+    if p.el2 != 0 && p.cpu_off == 0 && arch_aarch64::hyp::stub_present(me as usize) {
+        arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
+        el2 = 1;
+    }
+    arch_aarch64::hyp::kexec_reset_el2(p.park + STUB_PARK_OFF);
+    enter_idmap(p.park + off, [0, smc as u64, (p.cpu_off == 0) as u64, me, el2], 0)
 }
 
 /// Switch TTBR0 to the identity map and branch to physical `target` with
-/// x0..x4 = `a`. Never returns.
-fn enter_idmap(target: u64, a: [u64; 5]) -> ! {
+/// x0..x4 = `a`, x5 = `el2` (hand over at EL2). Never returns.
+fn enter_idmap(target: u64, a: [u64; 5], el2: u64) -> ! {
     let p = unsafe { core::ptr::addr_of!(PLAN).read() };
     stage(3);
     unsafe {
@@ -266,10 +302,11 @@ fn enter_idmap(target: u64, a: [u64; 5]) -> ! {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
-            "br x5",
+            "br x10",
             in("x6") p.ttbr0,
             in("x7") p.tcr,
-            in("x5") target,
+            in("x10") target,
+            in("x5") el2,
             in("x0") a[0],
             in("x1") a[1],
             in("x2") a[2],
@@ -527,6 +564,16 @@ fn final_cpu0() -> ! {
         }
     }
     arch_aarch64::gic::kexec_quiesce();
+    // EL2 handover: the stub vectors in the park page (HVC_SET_VECTORS), then
+    // the ping runs the copy itself. A wrong answer means the EL1 jump.
+    let mut el2 = 0;
+    if p.el2 != 0 && arch_aarch64::hyp::stub_present(0) {
+        arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
+        if arch_aarch64::hyp::ping() { el2 = 1; } else { log("[KEXEC] EL2 stub copy did not answer; EL1 handover\n"); }
+    } else if arch_aarch64::hyp::vhe() {
+        arch_aarch64::hyp::kexec_reset_el2(p.park + STUB_PARK_OFF);
+    }
+    log(if el2 != 0 { "[KEXEC] EL2 handover: stub\n" } else if arch_aarch64::hyp::vhe() { "[KEXEC] EL2 handover: vhe\n" } else { "[KEXEC] EL2 handover: none\n" });
     // One CPU left, interrupts masked: reset the PCI functions.
     super::devreset::execute(log);
     log(if p.cpu_off != 0 { "[KEXEC] cpu0: other CPUs off; purgatory " } else { "[KEXEC] cpu0: other CPUs parked; purgatory " });
@@ -537,7 +584,7 @@ fn final_cpu0() -> ! {
     hex(p.fdt);
     log("\n");
     super::prevlog::seal();
-    enter_idmap(p.purgatory, [p.head, p.entry, p.fdt, p.ranges, p.nranges])
+    enter_idmap(p.purgatory, [p.head, p.entry, p.fdt, p.ranges, p.nranges], el2)
 }
 
 #[allow(dead_code)]

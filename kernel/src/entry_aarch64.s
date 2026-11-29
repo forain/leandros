@@ -224,7 +224,64 @@ el2_vhe_stay:
     b       at_el1                  // never eret: the kernel stays at EL2
 .endif
 el2_drop_to_el1:
+    // x7 = SCTLR_EL2.M on entry.  MMU on (Limine rev 6 enters at EL2 with
+    // the MMU on): keep the minimal drop below, we execute at a virtual
+    // address in the middle of a regime we must not disturb, and install no
+    // EL2 stub there (kexec then falls back to the EL1 jump).  MMU off
+    // (firmware, QEMU -kernel, kexec entry): the fixed sequence of the EL2
+    // stub design, identical in the AP stub (smp.rs).
+    mrs     x7, sctlr_el2
+    and     x7, x7, #1
+    cbnz    x7, el2_drop_mmu_on
 
+    // 1. HCR_EL2 = RW first: clears E2H/TGE a VHE parent left set, so every
+    //    write below uses the nVHE register layouts.
+    movz    x4, #0x8000, lsl #16
+    msr     hcr_el2, x4
+    isb
+    // 2. SCTLR_EL2: RES1, M=C=I=0, EE=0, WXN=0.
+    movz    x4, #0x0830
+    movk    x4, #0x30c5, lsl #16
+    msr     sctlr_el2, x4
+    isb
+    // 3. EL1 may use the physical/virtual counters and timers; no offset.
+    mov     x4, #3
+    msr     cnthctl_el2, x4
+    msr     cntvoff_el2, xzr
+    // 4. CPTR_EL2: nVHE RES1, no FP/SVE traps; TSM (bit 12) clear if SME.
+    mov     x4, #0x32ff
+    mrs     x5, id_aa64pfr1_el1
+    ubfx    x5, x5, #24, #4
+    cbz     x5, 1f
+    bic     x4, x4, #0x1000
+1:  msr     cptr_el2, x4
+    // 5. MDCR_EL2.HPMN = PMCR_EL0.N (no debug/PMU traps), HSTR = 0, VTTBR = 0.
+    mov     x4, xzr
+    mrs     x5, id_aa64dfr0_el1
+    ubfx    x5, x5, #8, #4
+    cbz     x5, 2f
+    mrs     x4, pmcr_el0
+    ubfx    x4, x4, #11, #5
+2:  msr     mdcr_el2, x4
+    msr     hstr_el2, xzr
+    msr     vttbr_el2, xzr
+    mrs     x5, id_aa64mmfr0_el1
+    ubfx    x5, x5, #56, #4
+    cbz     x5, 3f
+    msr     S3_4_C1_C1_4, xzr           // HFGRTR_EL2
+    msr     S3_4_C1_C1_5, xzr           // HFGWTR_EL2
+    msr     S3_4_C1_C1_6, xzr           // HFGITR_EL2
+    msr     S3_4_C3_C1_4, xzr           // HDFGRTR_EL2
+    msr     S3_4_C3_C1_5, xzr           // HDFGWTR_EL2
+3:
+    // 6. The real IDs (a KVM parent may have left a guest's vMPIDR behind).
+    mrs     x4, midr_el1
+    msr     vpidr_el2, x4
+    mrs     x4, mpidr_el1
+    msr     vmpidr_el2, x4
+    b       el2_drop_sre
+
+el2_drop_mmu_on:
     // Let EL1 read the physical/virtual counter without trapping to EL2,
     // otherwise the timer init later faults into nonexistent EL2 vectors.
     mrs     x4, cnthctl_el2
@@ -235,11 +292,11 @@ el2_drop_to_el1:
     movz    x4, #0x8000, lsl #16    // HCR_EL2.RW (bit 31): EL1 executes AArch64
     msr     hcr_el2, x4
 
-    // GICv3 system-register interface (see the identical block in the AP
+el2_drop_sre:
+    // 7. GICv3 system-register interface (see the identical block in the AP
     // stub, arch/aarch64/src/smp.rs): without ICC_SRE_EL2.Enable, EL1's
-    // ICC_SRE_EL1 access traps into the EL2 vectors we never install.
-    // Gated on ID_AA64PFR0_EL1.GIC so a core without the interface never
-    // touches the register.
+    // ICC_SRE_EL1 access traps to EL2.  Gated on ID_AA64PFR0_EL1.GIC so a
+    // core without the interface never touches the register.
     mrs     x4, id_aa64pfr0_el1
     ubfx    x4, x4, #24, #4
     cbz     x4, el2_sre_done
@@ -249,7 +306,21 @@ el2_drop_to_el1:
     orr     x4, x4, x5
     msr     S3_4_C12_C9_5, x4
     isb
+    cbnz    x7, el2_sre_done        // MMU-on path: ICH_HCR_EL2 untouched
+    msr     S3_4_C12_C11_0, xzr     // ICH_HCR_EL2 = 0 (no maintenance IRQs, no vGIC)
 el2_sre_done:
+    // 8. Install the EL2 stub (MMU-off entry only) and record it.  The flag is
+    // a plain .data store, like boot_entered_el2 above.
+    cbnz    x7, el2_stub_skip
+    adrp    x4, el2_stub_vectors
+    add     x4, x4, :lo12:el2_stub_vectors
+    msr     vbar_el2, x4
+    isb
+    adrp    x4, el2_stub_present
+    add     x4, x4, :lo12:el2_stub_present
+    mov     x5, #1
+    str     x5, [x4]
+el2_stub_skip:
 
     // Check if we are running at a virtual address (MMU ON)
     adr     x4, at_el1

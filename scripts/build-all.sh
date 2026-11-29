@@ -308,6 +308,24 @@ build_kernel() {
     cp "$target_root_dir/$target_triple/release/kernel" "target/final-$arch/kernel-direct"
 
     check_stack_frames "target/final-$arch/kernel-direct" "$arch direct"
+
+    # 2b. Optional KVM sibling (BUILD_KVM_SIBLING=1, aarch64): the same direct
+    # kernel plus the drv-kvm feature, left next to the default one as
+    # kernel-direct-kvm. mkfs-f2fs-populated.py ships it as /boot/kexec-kvm so
+    # kexecel2test.py can chain non-KVM <-> KVM kernels in one image.
+    if [[ "$arch" == "aarch64" && "${BUILD_KVM_SIBLING:-0}" == "1" && ",$features_arg," != *drv-kvm* ]]; then
+        echo "  Building KVM sibling direct-boot kernel..."
+        local target_root_kvm="target/build-$arch-direct-kvm"
+        local kvm_features_arg="--features drv-kvm"
+        [[ -n "$features_arg" ]] && kvm_features_arg="$features_arg,drv-kvm"
+        mkdir -p "$target_root_kvm"
+        cargo clean -p kernel --target "$target_spec" --target-dir "$target_root_kvm" -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec || true
+        RUSTFLAGS="-C link-arg=-T$direct_linker -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
+        cargo build -p kernel $kvm_features_arg --target "$target_spec" --target-dir "$target_root_kvm" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
+        cp "$target_root_kvm/$target_triple/release/kernel" "target/final-$arch/kernel-direct-kvm"
+    else
+        rm -f "target/final-$arch/kernel-direct-kvm"
+    fi
     
     # Generate flat binary and 32-bit ELF for direct boot
     local sysroot

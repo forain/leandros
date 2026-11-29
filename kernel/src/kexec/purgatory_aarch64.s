@@ -5,7 +5,7 @@
 //
 //   x0 = first indirection page (phys)    x1 = entry of the new kernel
 //   x2 = FDT (phys)                       x3 = (start, end) pairs to clean
-//   x4 = number of pairs
+//   x4 = number of pairs                  x5 = 1: hand over at EL2 (HVC_SOFT_RESTART)
 //
 // 1. TTBR1 walks off: the old kernel's tables may be overwritten below.
 // 2. Walk the Linux-style list (DESTINATION 1, INDIRECTION 2, DONE 4,
@@ -81,7 +81,14 @@ kexec_purgatory_start:
     dsb     ish
     isb
 
-    mov     x0, x7
+    cbz     x5, 30f                     // x5 = 1: EL2 handover (HVC_SOFT_RESTART)
+    mov     x0, #1                      // the stub `br`s to x8 at EL2h with
+    mov     x1, x8                      // x0 = FDT, x1..x3 = 0, MMU/caches off
+    mov     x2, x7
+    mov     x3, xzr
+    mov     x4, xzr
+    hvc     #0
+30: mov     x0, x7
     mov     x1, xzr
     mov     x2, xzr
     mov     x3, xzr
@@ -127,7 +134,8 @@ kexec_purgatory_off:
     str     x12, [x14]                  // stage 4: park page entry
     dc      civac, x14
     dsb     sy
-    mov     x17, x1                     // 1 = SMC conduit
+    mov     x14, x1                     // 1 = SMC conduit (x17 is the EL2 stub's scratch)
+    mov     x8, x4                      // 1 = switch to EL2 before parking
     mov     x15, x2                     // 1 = park, no CPU_OFF
     mov     x16, x3                     // dense CPU index
     dsb     sy
@@ -181,7 +189,20 @@ kexec_purgatory_off:
     msr     csselr_el1, xzr
     dsb     sy
     isb
-20: adr     x11, kexec_purgatory_start
+20: cbz     x8, 21f
+    // The vectors point at the park-page stub copy (HVC_SET_VECTORS, done by
+    // park_off in the old kernel). Restart at .Lpark_el2 at EL2: if the switch
+    // fails this CPU never reports "arrived" and kexec aborts before any copy.
+    mov     x0, #1
+    adr     x1, .Lpark_el2
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    hvc     #0
+    b       .
+.Lpark_el2:
+    mov     x14, #1                     // at EL2 PSCI is SMC
+21: adr     x11, kexec_purgatory_start
     add     x11, x11, #0x900            // info.rs AP_ARRIVED_OFF
     mov     x12, #1
     str     x12, [x11, x16, lsl #3]     // arrived: MMU off, caches flushed
@@ -189,7 +210,7 @@ kexec_purgatory_off:
     cbnz    x15, 2f
     movz    x0, #0x0002                 // PSCI CPU_OFF
     movk    x0, #0x8400, lsl #16
-    cbnz    x17, 1f
+    cbnz    x14, 1f
     hvc     #0
     b       2f
 1:  .inst   0xd4000003                  // smc #0

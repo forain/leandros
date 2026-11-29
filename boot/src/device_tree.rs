@@ -100,6 +100,14 @@ pub fn take_rng_seed(out: &mut [u8; RNG_SEED_MAX]) -> usize {
 ///
 /// # Safety
 /// `dtb_phys` must be a readable physical address.
+/// `/psci` `method` of the parsed DTB: 0 = none, 1 = smc, 2 = hvc.
+static PSCI_METHOD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The PSCI conduit the boot DTB names: `Some(true)` = HVC, `Some(false)` = SMC.
+pub fn psci_conduit_hvc() -> Option<bool> {
+    match PSCI_METHOD.load(core::sync::atomic::Ordering::Relaxed) { 1 => Some(false), 2 => Some(true), _ => None }
+}
+
 pub unsafe fn is_valid_dtb(dtb_virt: usize) -> bool {
     if dtb_virt == 0 || dtb_virt & 3 != 0 { return false; }
     
@@ -197,6 +205,7 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
     let mut in_pl011  = false;
     let mut in_framebuf = false;
     let mut in_pcie = false;
+    let mut in_psci = false;
 
     let mut address_cells = 2; 
     let mut size_cells = 2;    
@@ -218,6 +227,7 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                 in_pl011    = name.starts_with(b"pl011@") || name.starts_with(b"uart@");
                 in_framebuf = name.starts_with(b"framebuffer@") || name == b"framebuffer";
                 in_pcie     = name.starts_with(b"pcie@") || name == b"pcie";
+                in_psci     = name == b"psci" || name.starts_with(b"psci@");
 
                 ptr = ptr.add(4 + align_up(name_len + 1, 4));
             }
@@ -233,6 +243,7 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                 in_memory = false;
                 in_pl011 = false;
                 in_framebuf = false;
+                in_psci = false;
                 if depth == 0 { break; }
                 ptr = ptr.add(4);
             }
@@ -250,6 +261,10 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                     
                     b"reg" if in_framebuf && data_len >= 8 => {
                         info.framebuffer_base = if address_cells >= 2 { be64(data_ptr) } else { be32(data_ptr) as u64 };
+                    }
+                    b"method" if in_psci => {
+                        // "smc" / "hvc" (NUL-terminated): the conduit the firmware serves.
+                        PSCI_METHOD.store(if data_len >= 3 && &core::slice::from_raw_parts(data_ptr, 3)[..] == b"hvc" { 2 } else if data_len >= 3 && &core::slice::from_raw_parts(data_ptr, 3)[..] == b"smc" { 1 } else { 0 }, core::sync::atomic::Ordering::Relaxed);
                     }
                     b"width" if in_framebuf && data_len >= 4 => { info.framebuffer_width = be32(data_ptr); }
                     b"height" if in_framebuf && data_len >= 4 => { info.framebuffer_height = be32(data_ptr); }

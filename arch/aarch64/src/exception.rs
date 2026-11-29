@@ -333,6 +333,14 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
 
     let ec   = (esr >> 26) & 0x3F;
     let dfsc = esr & 0x3F;
+    // `hvc` to the EL2 stub while SCR_EL3.HCE = 0 is UNDEFINED: land in the
+    // probe's failure path (hyp::hvc_stub) instead of faulting.
+    if ec == 0 {
+        if let Some(landing) = super::hyp::hvc_fixup(elr as usize) {
+            *frame.add(ELR_SLOT) = landing as u64;
+            return;
+        }
+    }
     if ec == 0x25 && far >> 48 == 0 {
         let is_translation = (0x04..=0x07).contains(&dfsc);
         let is_permission  = (0x0D..=0x0F).contains(&dfsc);

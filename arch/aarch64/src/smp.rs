@@ -207,6 +207,7 @@ core::arch::global_asm!(r#"
 .global aarch64_ap_entry
 .type   aarch64_ap_entry, %function
 aarch64_ap_entry:
+    mov   x21, xzr                // 1 = this CPU installed the EL2 stub (below)
     // ── Drop to EL1 if PSCI entered us at EL2 (mirrors _start) ───────────
     mrs   x4, CurrentEL
     lsr   x4, x4, #2
@@ -262,13 +263,45 @@ aarch64_ap_entry:
     b     .Lap_at_el1
 .endif
 .Lap_drop_to_el1:
-    mrs   x4, cnthctl_el2
-    orr   x4, x4, #3              // EL1PCTEN | EL1PCEN
+    // The fixed drop sequence of the EL2 stub design; identical to the BSP's
+    // (kernel/src/entry_aarch64.s). PSCI hands APs over with the MMU off.
+    movz  x4, #0x8000, lsl #16    // HCR_EL2 = RW first: clears E2H/TGE
+    msr   hcr_el2, x4
+    isb
+    movz  x4, #0x0830             // SCTLR_EL2: RES1, M=C=I=0
+    movk  x4, #0x30c5, lsl #16
+    msr   sctlr_el2, x4
+    isb
+    mov   x4, #3                  // CNTHCTL: EL1PCTEN | EL1PCEN
     msr   cnthctl_el2, x4
     msr   cntvoff_el2, xzr
-
-    movz  x4, #0x8000, lsl #16    // HCR_EL2.RW: EL1 is AArch64
-    msr   hcr_el2, x4
+    mov   x4, #0x32ff             // CPTR_EL2: nVHE RES1, no traps
+    mrs   x5, id_aa64pfr1_el1
+    ubfx  x5, x5, #24, #4
+    cbz   x5, 5f
+    bic   x4, x4, #0x1000         // SME: TSM clear
+5:  msr   cptr_el2, x4
+    mov   x4, xzr                 // MDCR_EL2.HPMN = PMCR_EL0.N
+    mrs   x5, id_aa64dfr0_el1
+    ubfx  x5, x5, #8, #4
+    cbz   x5, 6f
+    mrs   x4, pmcr_el0
+    ubfx  x4, x4, #11, #5
+6:  msr   mdcr_el2, x4
+    msr   hstr_el2, xzr
+    msr   vttbr_el2, xzr
+    mrs   x5, id_aa64mmfr0_el1
+    ubfx  x5, x5, #56, #4
+    cbz   x5, 7f
+    msr   S3_4_C1_C1_4, xzr       // HFGRTR_EL2
+    msr   S3_4_C1_C1_5, xzr       // HFGWTR_EL2
+    msr   S3_4_C1_C1_6, xzr       // HFGITR_EL2
+    msr   S3_4_C3_C1_4, xzr       // HDFGRTR_EL2
+    msr   S3_4_C3_C1_5, xzr       // HDFGWTR_EL2
+7:  mrs   x4, midr_el1
+    msr   vpidr_el2, x4
+    mrs   x4, mpidr_el1
+    msr   vmpidr_el2, x4
 
     // GICv3 system-register interface: with ICC_SRE_EL2.Enable clear, EL1's
     // first ICC_SRE_EL1 access traps to EL2, where nothing handles it. Set
@@ -284,7 +317,13 @@ aarch64_ap_entry:
     orr   x4, x4, x5
     msr   S3_4_C12_C9_5, x4
     isb
+    msr   S3_4_C12_C11_0, xzr     // ICH_HCR_EL2 = 0
 1:
+    adrp  x4, el2_stub_vectors    // EL2 stub installed; the flag rides in x21
+    add   x4, x4, :lo12:el2_stub_vectors
+    msr   vbar_el2, x4
+    isb
+    mov   x21, #1
     movz  x4, #0x0800             // SCTLR_EL1 reset: RES1, MMU off
     movk  x4, #0x30d0, lsl #16
     msr   sctlr_el1, x4
@@ -299,6 +338,19 @@ aarch64_ap_entry:
 .Lap_at_el1:
     msr   SPSel, #1
     isb
+.if KVM_VHE
+    // A VHE host cannot run a CPU at EL1 (mixed mode): refuse it.
+    adrp  x4, AP_BOOT_PARAMS
+    add   x4, x4, :lo12:AP_BOOT_PARAMS
+    ldr   x4, [x4, #0x30]
+    cbz   x4, 8f
+    mrs   x4, CurrentEL
+    cmp   x4, #4
+    b.ne  8f
+9:  wfe
+    b     9b
+8:
+.endif
 
     // ── Program the translation regime from the BSP's snapshot ───────────
     adrp  x1, AP_BOOT_PARAMS
@@ -335,6 +387,13 @@ aarch64_ap_entry:
 .type   aarch64_ap_entry_high, %function
 aarch64_ap_entry_high:
     // x0 = AP sequential index (0 for first AP, 1 for second, …)
+
+    // x21 = 1 when this CPU's drop path installed the EL2 stub: record it for
+    // kexec (hyp::stub_present). Slot ap_idx + 1 (CPU 0 is the BSP).
+    adrp  x1,  EL2_STUB
+    add   x1,  x1, :lo12:EL2_STUB
+    add   x1,  x1, x0
+    strb  w21, [x1, #1]
 
     // Load this AP's kernel stack (HHDM virtual) from the table.
     adrp  x1,  ap_stack_table
@@ -479,6 +538,25 @@ pub fn set_psci_conduit(hvc: bool) {
     PSCI_CONDUIT.store(if hvc { 2 } else { 1 }, Ordering::Relaxed);
 }
 
+/// True when PSCI calls use the SMC conduit (see [`psci_call`]). The boot FDT
+/// a kexec hands over names the same conduit.
+pub fn psci_uses_smc() -> bool {
+    extern "C" {
+        static boot_entered_el2: u64;
+    }
+    // On real Raspberry Pi 5 hardware, PSCI is handled by TF-A in EL3, which
+    // is reached via the SMC conduit. HVC will fault because there is no EL2 hypervisor.
+    if cfg!(feature = "rpi5") { return true; }
+    // An ACPI FADT (ARM_BOOT_ARCH.PSCI_USE_HVC) or a boot FDT `/psci` method
+    // names the conduit outright.
+    match PSCI_CONDUIT.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => unsafe { core::ptr::read_volatile(core::ptr::addr_of!(boot_entered_el2)) != 0 },
+    }
+}
+
+
 /// Issue a PSCI call `fid(a1, a2, a3)` on the platform's conduit; returns x0.
 ///
 /// The conduit (HVC vs SMC) depends on the boot EL: when the kernel entered
@@ -490,22 +568,8 @@ pub fn set_psci_conduit(hvc: bool) {
 /// Must be called from EL1 on a platform that implements PSCI.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn psci_call(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-    extern "C" {
-        static boot_entered_el2: u64;
-    }
     let result: i64;
-
-    // On real Raspberry Pi 5 hardware, PSCI is handled by TF-A in EL3, which
-    // is reached via the SMC conduit. HVC will fault because there is no EL2 hypervisor.
-    #[cfg(feature = "rpi5")]
-    let use_smc = true;
-    // An ACPI FADT (ARM_BOOT_ARCH.PSCI_USE_HVC) names the conduit outright.
-    #[cfg(not(feature = "rpi5"))]
-    let use_smc = match PSCI_CONDUIT.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => core::ptr::read_volatile(core::ptr::addr_of!(boot_entered_el2)) != 0,
-    };
+    let use_smc = psci_uses_smc();
 
     if use_smc {
         core::arch::asm!(
