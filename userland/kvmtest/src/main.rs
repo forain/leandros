@@ -1030,6 +1030,127 @@ unsafe fn ph_its() -> bool {
     pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (unmapped event dropped)")
 }
 
+
+// ---- itssave: ITS SAVE/RESTORE_TABLES + SAVE_PENDING_TABLES round trip through a reset -------------
+/// Guest-memory layout (a second memslot at TB, only the VMM and the ITS touch it).
+const TB: u64 = 0x5000_0000;
+const TB_SIZE: usize = 0x10_0000;
+const T_CMDQ: u64 = TB;
+const T_PROP: u64 = TB + 0x1_0000;
+const T_PEND: u64 = TB + 0x3_0000;
+const T_DEVTAB: u64 = TB + 0x4_0000;
+const T_COLTAB: u64 = TB + 0x5_0000;
+const T_ITT: u64 = TB + 0x6_0000;
+const ITS_BASE: u64 = 0x0808_0000;
+
+unsafe fn tq(t: *mut u8, gpa: u64) -> u64 { (t.add((gpa - TB) as usize) as *const u64).read_volatile() }
+unsafe fn tw(t: *mut u8, gpa: u64, v: u64) { (t.add((gpa - TB) as usize) as *mut u64).write_volatile(v) }
+unsafe fn msi(vm: c_int, devid: u32, ev: u32) -> c_int {
+    let m = MsiArg { lo: (ITS_BASE + 0x10040) as u32, hi: 0, data: ev, flags: 1, devid, pad: [0; 12] };
+    ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg)
+}
+
+/// ITS registers as QEMU programs them: queue, device + collection tables, enable.
+unsafe fn its_up(its: c_int) -> bool {
+    dev_attr(its, 8, 0x80, T_CMDQ | 1 << 63, 8) && dev_attr(its, 8, 0x100, 1 << 63 | T_DEVTAB | 2 << 8, 8)
+        && dev_attr(its, 8, 0x108, 1 << 63 | T_COLTAB | 2 << 8, 8) && dev_attr(its, 8, 0x0, 1, 4)
+}
+
+unsafe fn ph_itssave() -> bool {
+    let n = b"itssave";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let pvm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+    if pvm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let (r3, _) = create_dev(pvm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
+    close(pvm);
+    if r3 < 0 { close(kvm); return skip(n, b"no GICv3 vGIC on this host"); }
+    let Some(c) = setup(n, kvm, &IRQ_BLOB) else { return false; };
+    let t = mmap(null_mut(), TB_SIZE, 3, 0x22, -1, 0);
+    if t as isize == -1 { return fail(n, b"mmap tables errno", errno() as u64); }
+    let t = t as *mut u8;
+    let mut o = 0;
+    while o < TB_SIZE { t.add(o).write_volatile(0); o += 4096; }
+    let rg = MemRegion { slot: 1, flags: 0, gpa: TB, size: TB_SIZE as u64, hva: t as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"table memslot errno", errno() as u64); }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGICv3 errno", errno() as u64); }
+    let g = cd.fd as c_int;
+    if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) || !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGICv3 setup errno", errno() as u64); }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_ITS, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create ITS errno", errno() as u64); }
+    let its = cd.fd as c_int;
+    if !dev_attr(its, 0, 4, ITS_BASE, 8) || !dev_attr(its, 4, 0, 0, 0) { return fail(n, b"ITS setup errno", errno() as u64); }
+    if !dev_attr(g, 1, 0x0, 0x12, 4) { return fail(n, b"GICD_CTLR errno", errno() as u64); }
+    let Some(v) = expect_mmio(n, &c, b"ready", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"guest ready marker", v, 1) { return false; }
+
+    // Two LPIs from device 0x10: event 3 -> 8200, event 4 -> 8201, both in collection 1 (vCPU 0).
+    t.add((T_PROP - TB) as usize + 8).write_volatile(0xa1);
+    t.add((T_PROP - TB) as usize + 9).write_volatile(0xa1);
+    if !dev_attr(g, 5, 0x70, T_PROP | 15, 4) || !dev_attr(g, 5, 0x78, T_PEND, 4) { return fail(n, b"GICR_PROPBASER/PENDBASER errno", errno() as u64); }
+    if !its_up(its) { return fail(n, b"ITS table registers errno", errno() as u64); }
+    let cmds: [[u64; 4]; 5] = [
+        [0x08 | 0x10 << 32, 3, 1 << 63 | T_ITT, 0],      // MAPD dev 0x10, 16 events
+        [0x09, 0, 1 << 63 | 1, 0],                         // MAPC icid 1 -> vCPU 0
+        [0x0a | 0x10 << 32, 3 | 8200 << 32, 1, 0],         // MAPTI ev 3 -> 8200
+        [0x0a | 0x10 << 32, 4 | 8201 << 32, 1, 0],         // MAPTI ev 4 -> 8201
+        [0x05, 0, 0, 0],                                   // SYNC
+    ];
+    for (i, cm) in cmds.iter().enumerate() { for (j, q) in cm.iter().enumerate() { tw(t, T_CMDQ + (i * 32 + j * 8) as u64, *q); } }
+    if !dev_attr(its, 8, 0x88, 5 * 32, 8) { return fail(n, b"GITS_CWRITER errno", errno() as u64); }
+    match dev_get(its, 8, 0x90) { Some(v) if v == 5 * 32 => {} Some(v) => return fail(n, b"GITS_CREADR after 5 commands", v), None => return fail(n, b"GITS_CREADR errno", errno() as u64) }
+    if !dev_attr(g, 5, 0x0, 1, 4) { return fail(n, b"GICR_CTLR EnableLPIs errno", errno() as u64); }
+    let r = msi(c.vm, 0x10, 4);
+    if r != 1 { return fail(n, b"MSI dev 0x10 ev 4 (LPI 8201) must be delivered", r as u64); }
+
+    // Save, then check the guest-memory image against Linux's ABI rev 0 encodings.
+    if !dev_attr(its, 4, 1, 0, 0) { return fail(n, b"ITS_SAVE_TABLES errno", errno() as u64); }
+    if !dev_attr(g, 4, 3, 0, 0) { return fail(n, b"SAVE_PENDING_TABLES errno", errno() as u64); }
+    if !want(n, b"DTE dev 0x10", tq(t, T_DEVTAB + 0x10 * 8), 1 << 63 | (T_ITT >> 8) << 5 | 3) { return false; }
+    if !want(n, b"ITE event 3", tq(t, T_ITT + 3 * 8), 1 << 48 | 8200 << 16 | 1) { return false; }
+    if !want(n, b"ITE event 4", tq(t, T_ITT + 4 * 8), 8201 << 16 | 1) { return false; }
+    if !want(n, b"CTE icid 1", tq(t, T_COLTAB), 1 << 63 | 1) { return false; }
+    if !want(n, b"CTE after the last collection", tq(t, T_COLTAB + 8), 0) { return false; }
+    if !want(n, b"pending table byte of LPI 8201 (bit 1)", t.add((T_PEND - TB) as usize + 8201 / 8).read_volatile() as u64, 2) { return false; }
+
+    // Reset the ITS and LPIs: the model forgets everything, the same MSI is now dropped.
+    if !dev_attr(g, 5, 0x0, 0, 4) { return fail(n, b"GICR_CTLR disable errno", errno() as u64); }
+    if !dev_attr(its, 4, 4, 0, 0) { return fail(n, b"ITS_CTRL_RESET errno", errno() as u64); }
+    if !its_up(its) { return fail(n, b"ITS table registers after reset errno", errno() as u64); }
+    let r = msi(c.vm, 0x10, 3);
+    if r != 0 { return fail(n, b"MSI after reset must be dropped, got", r as u64); }
+
+    // QEMU's order: the GICv3 comes back first (EnableLPIs=1 while no LPI exists), then the ITS tables.
+    // The LPIs RESTORE_TABLES creates must read their pending bit from PENDBASER themselves.
+    if !dev_attr(g, 5, 0x0, 1, 4) { return fail(n, b"GICR_CTLR re-enable errno", errno() as u64); }
+    if !dev_attr(its, 4, 2, 0, 0) { return fail(n, b"ITS_RESTORE_TABLES errno", errno() as u64); }
+    // The restored map must route the same MSI to the same LPI.
+    let r = msi(c.vm, 0x10, 3);
+    if r != 1 { return fail(n, b"MSI dev 0x10 ev 3 after restore must be delivered", r as u64); }
+
+    // The guest now sees both: the restored pending LPI 8201 and the new MSI's LPI 8200.
+    let mut seen = [0u64; 4];
+    let mut reports = 0usize;
+    loop {
+        let (rc, e2) = vrun(c.vcpu);
+        if rc != 0 { return fail(n, b"KVM_RUN after restore, errno", e2 as u64); }
+        if rd32(c.run, R_EXIT_REASON) != EXIT_MMIO { return fail(n, b"exit_reason (want MMIO)", rd32(c.run, R_EXIT_REASON) as u64); }
+        let (addr, val) = (rd64(c.run, R_MMIO_ADDR), rd64(c.run, R_MMIO_DATA) & 0xffff_ffff);
+        if addr == MMIO_GPA + 4 {
+            if reports >= 4 { return fail(n, b"interrupt storm after restore", val & 0xff_ffff); }
+            seen[reports] = val & 0xff_ffff;
+            reports += 1;
+        } else if addr == MMIO_GPA + 8 { break; } else { return fail(n, b"unexpected mmio addr", addr); }
+    }
+    if !want(n, b"LPI deliveries (8200 and the saved-pending 8201)", reports as u64, 2) { return false; }
+    let (a, b) = (seen[0].min(seen[1]), seen[0].max(seen[1]));
+    if !want(n, b"first delivered LPI", a, 8200) { return false; }
+    if !want(n, b"second delivered LPI", b, 8201) { return false; }
+    close(its); close(g); close(c.vm); close(kvm);
+    pass(n, b"ITS tables saved in Linux ABI rev 0, ITS reset, restored: the same MSI hits the same LPI and the saved pending LPI (PENDBASER) is delivered")
+}
+
 /// Guest takes an injected exception (VBAR = RAM+0x800, handler at +0x200 reports SPSR/ESR/ELR/FAR).
 /// Returns (pstate in the handler, spsr, esr, elr, far).
 unsafe fn exc_case(n: &[u8], kvm: c_int, code: &[u32]) -> Option<(u64, u64, u64, u64, u64)> {
@@ -1074,11 +1195,11 @@ unsafe fn ph_excifetch() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 20] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 21] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
-    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its),
+    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
 ];
 

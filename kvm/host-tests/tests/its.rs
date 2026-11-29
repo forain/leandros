@@ -17,8 +17,14 @@ impl GuestMem for Mem {
         buf.copy_from_slice(&self.bytes[o..o + buf.len()]);
         true
     }
+    fn write(&mut self, gpa: u64, buf: &[u8]) -> bool {
+        let o = match gpa.checked_sub(self.base) { Some(o) => o as usize, None => return false };
+        if o + buf.len() > self.bytes.len() { return false; }
+        self.bytes[o..o + buf.len()].copy_from_slice(buf);
+        true
+    }
 }
-fn mem() -> Mem { Mem { base: QUEUE, bytes: vec![0; 0x2_0000] } }
+fn mem() -> Mem { Mem { base: QUEUE, bytes: vec![0; 0x8_0000] } }
 
 fn gic(vcpus: usize) -> Vgic {
     let mut g = Vgic::new(Version::V3, 96, vcpus);
@@ -193,4 +199,238 @@ fn attrs() {
     g.its_attr_access(GRP_ITS_REGS, 0x80, &mut { QUEUE | 1 << 63 }, true, &mut NoMem).unwrap();
     g.its_attr_access(GRP_ITS_REGS, 0x80, &mut v, false, &mut NoMem).unwrap();
     assert_eq!(v, QUEUE | 1 << 63);
+}
+
+const DEVTAB: u64 = QUEUE + 0x2_0000;
+const COLTAB: u64 = QUEUE + 0x3_0000;
+const ITT: u64 = QUEUE + 0x4_0000;
+const PEND: u64 = QUEUE + 0x5_0000;
+
+#[test]
+fn dte_ite_cte_encodings() {
+    // Bit positions from vgic-its.c: DTE valid 63 | next 62:49 | ITT>>8 at 48:5 | size 4:0.
+    let d = dte_encode(3, 0x4_0100, 4);
+    assert_eq!(d, 1 << 63 | 3 << 49 | (0x4_0100u64 >> 8) << 5 | 3);
+    assert_eq!(dte_decode(d), (true, 3, 0x4_0100, 4));
+    assert_eq!(dte_decode(0).0, false);
+    assert_eq!(dte_decode(dte_encode(1 << 20, 0x100, 1)).1, 0x3fff); // clamped to the field
+    let i = ite_encode(2, 8200, 3);
+    assert_eq!(i, 2 << 48 | 8200 << 16 | 3);
+    assert_eq!(ite_decode(i), (2, 8200, 3));
+    let c = cte_encode(1, 3);
+    assert_eq!(c, 1 << 63 | 1 << 16 | 3);
+    assert_eq!(cte_decode(c), (true, 1, 3));
+    assert!(!cte_decode(0).0);
+}
+
+fn tables_up(g: &mut Vgic, m: &mut Mem) {
+    // Device table: 1 page of 64K at DEVTAB, flat; collection table at COLTAB.
+    w(g, m, ITS + 0x100, 8, 1 << 63 | DEVTAB);
+    w(g, m, ITS + 0x108, 8, 1 << 63 | COLTAB);
+    w(g, m, REDIST + 0x78, 8, PEND);
+    w(g, m, REDIST + 0x2_0000 + 0x78, 8, PEND + 0x4000);
+}
+
+fn populate(g: &mut Vgic, m: &mut Mem) {
+    for (intid, eid) in [(8200u64, 2u64), (8300, 5)] { m.bytes[(PROP - QUEUE) as usize + (intid - 8192) as usize] = 0xa1; let _ = eid; }
+    run(g, m, &[
+        cmd(0x08, 5, 7, 1 << 63 | ITT),
+        cmd(0x08, 9, 3, 1 << 63 | (ITT + 0x1000)),
+        cmd(0x09, 0, 0, 1 << 63 | 1 << 16 | 3),
+        cmd(0x09, 0, 0, 1 << 63 | 0 << 16 | 4),
+        cmd(0x0a, 5, 2 | 8200 << 32, 3),
+        cmd(0x0a, 5, 5 | 8300 << 32, 4),
+        cmd(0x0a, 9, 1 | 8200 << 32 | 0, 3),
+    ]);
+}
+
+#[test]
+fn save_restore_tables_roundtrip() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m);
+    // dev 9 / event 1 re-maps LPI 8200; keep one LPI per event for the check below.
+    g.its_msi(5, 5).unwrap(); // LPI 8300 pending on vcpu 0
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    g.save_pending_tables(&mut m).unwrap();
+    // Raw layout: DTE 5 -> next offset 4 (to dev 9), DTE 9 last, ITE 2 -> next 3.
+    let rd = |m: &Mem, gpa: u64| u64::from_le_bytes(m.bytes[(gpa - QUEUE) as usize..][..8].try_into().unwrap());
+    assert_eq!(rd(&m, DEVTAB + 5 * 8), dte_encode(4, ITT, 8));
+    assert_eq!(rd(&m, DEVTAB + 9 * 8), dte_encode(0, ITT + 0x1000, 4));
+    assert_eq!(rd(&m, ITT + 2 * 8), ite_encode(3, 8200, 3));
+    assert_eq!(rd(&m, ITT + 5 * 8), ite_encode(0, 8300, 4));
+    assert_eq!(rd(&m, COLTAB), cte_encode(1, 3));
+    assert_eq!(rd(&m, COLTAB + 8), cte_encode(0, 4));
+    assert_eq!(rd(&m, COLTAB + 16), 0);
+    assert_eq!(m.bytes[(PEND - QUEUE) as usize + 8300 / 8] >> (8300 % 8) & 1, 1); // vcpu 0's table
+    assert_eq!(m.bytes[(PEND + 0x4000 - QUEUE) as usize + 8200 / 8] >> (8200 % 8) & 1, 0);
+
+    // Reset (model wiped), restore, and the same MSI reaches the same LPI.
+    w(&mut g, &mut m, REDIST, 4, 0); // EnableLPIs off
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut m).unwrap();
+    assert!(g.its_msi(5, 2).is_err());
+    tables_up(&mut g, &mut m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(!g.pending(0)); // pending is only read on EnableLPIs
+    w(&mut g, &mut m, REDIST, 4, 1);
+    assert!(g.pending(0), "saved pending LPI 8300 read from PENDBASER");
+    let mut lrs = [0u64; 4];
+    g.flush(0, &mut lrs, &V3Codec);
+    assert_eq!(V3Codec.decode(lrs[0]).intid, 8300);
+    g.fold(0, &[0; 4], 0xf, &V3Codec);
+    assert!(!g.pending(0));
+    let k = g.its_msi(5, 2).unwrap(); // dev 5 event 2 -> LPI 8200 on collection 3 = vcpu 1
+    assert!(k & 2 != 0);
+    g.flush(1, &mut lrs, &V3Codec);
+    assert_eq!(V3Codec.decode(lrs[0]).intid, 8200);
+}
+
+fn map_dev(g: &mut Vgic, m: &mut Mem, dev: u64, size: u64) {
+    run(g, m, &[cmd(0x08, dev, size, 1 << 63 | ITT)]);
+}
+
+#[test]
+fn mapd_rejects_oversized_ids() {
+    let mut g = gic(1);
+    let mut m = mem();
+    // Event-ID bits > 16 (size field 16 => 17 bits) are refused; 16 bits are fine.
+    map_dev(&mut g, &mut m, 5, 16);
+    assert!(g.its_msi(5, 0).is_err()); // not mapped (no ITE) but check device absence via MAPTI below
+    run(&mut g, &mut m, &[cmd(0x09, 0, 0, 1 << 63 | 3), cmd(0x0a, 5, 70000 | 8200 << 32, 3)]);
+    assert!(g.its_msi(5, 70000).is_err(), "17-bit device not created");
+    run(&mut g, &mut m, &[cmd(0x08, 6, 15, 1 << 63 | ITT), cmd(0x0a, 6, 65535 | 8201 << 32, 3)]);
+    assert!(g.its_msi(6, 65535).is_ok(), "16-bit device accepted");
+    // DeviceID beyond the advertised Devbits (and beyond the 64K flat table) is refused.
+    run(&mut g, &mut m, &[cmd(0x08, 0x1_0005, 3, 1 << 63 | ITT), cmd(0x0a, 0x1_0005, 0 | 8202 << 32, 3)]);
+    assert!(g.its_msi(0x1_0005, 0).is_err() && g.its_msi(5, 0).is_err());
+    // Table smaller than the DeviceID: one 64K page holds 8192 entries.
+    run(&mut g, &mut m, &[cmd(0x08, 9000, 3, 1 << 63 | ITT), cmd(0x0a, 9000, 0 | 8203 << 32, 3)]);
+    assert!(g.its_msi(9000, 0).is_err());
+    assert_eq!((r(&mut g, ITS + 0x8, 8) >> 13) & 0x1f, 15); // Devbits stays consistent
+    assert_eq!((r(&mut g, ITS + 0x8, 8) >> 8) & 0x1f, 15); // IDbits
+}
+
+#[test]
+fn restore_rejects_oversized_ids_and_leaves_no_state() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    let put64 = |m: &mut Mem, gpa: u64, v: u64| m.bytes[(gpa - QUEUE) as usize..][..8].copy_from_slice(&v.to_le_bytes());
+    put64(&mut m, COLTAB, cte_encode(0, 3));
+    put64(&mut m, DEVTAB + 5 * 8, dte_encode(0, ITT, 17)); // 17 event-ID bits
+    assert!(g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).is_err());
+    assert!(g.its_msi(5, 0).is_err());
+    // A valid DTE past the advertised DeviceID range: 16 pages of table, device 0x10000.
+    let mut g = gic(2);
+    let mut m = mem();
+    let big = QUEUE + 0x10_0000;
+    m.bytes.resize(0x30_0000, 0);
+    w(&mut g, &mut m, ITS + 0x100, 8, 1 << 63 | big | 15);
+    w(&mut g, &mut m, ITS + 0x108, 8, 1 << 63 | COLTAB);
+    put64(&mut m, COLTAB, cte_encode(0, 3));
+    put64(&mut m, big + 0x10000 * 8, dte_encode(0, ITT, 3));
+    assert_eq!(g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m), Err(EINVAL));
+    // A failure after a good device leaves nothing behind.
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    put64(&mut m, COLTAB, cte_encode(0, 3));
+    put64(&mut m, DEVTAB + 5 * 8, dte_encode(9 - 5, ITT, 3));
+    put64(&mut m, DEVTAB + 9 * 8, dte_encode(0, ITT + 0x1000, 17));
+    put64(&mut m, ITT + 2 * 8, ite_encode(0, 8200, 3));
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).is_err());
+    assert!(g.its_msi(5, 2).is_err());
+}
+
+#[test]
+fn baser_page_size_is_forced_to_64k() {
+    let mut g = gic(2);
+    let mut m = mem();
+    // Guest tries 4K pages (field 0) and 16K (1); both read back as 64K (2).
+    for ps in [0u64, 1] {
+        w(&mut g, &mut m, ITS + 0x100, 8, 1 << 63 | DEVTAB | ps << 8);
+        assert_eq!((r(&mut g, ITS + 0x100, 8) >> 8) & 3, 2);
+        w(&mut g, &mut m, ITS + 0x108, 8, 1 << 63 | COLTAB | ps << 8);
+        assert_eq!((r(&mut g, ITS + 0x108, 8) >> 8) & 3, 2);
+    }
+}
+
+#[test]
+fn unmap_zeroes_guest_tables_and_restore_stops_after_last() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    let rd = |m: &Mem, gpa: u64| u64::from_le_bytes(m.bytes[(gpa - QUEUE) as usize..][..8].try_into().unwrap());
+    assert_ne!(rd(&m, ITT + 5 * 8), 0);
+    run_more(&mut g, &mut m, &[cmd(0x0f, 5, 5, 0)]); // DISCARD dev 5 event 5
+    assert_eq!(rd(&m, ITT + 5 * 8), 0, "DISCARD clears the guest ITE");
+    run_more(&mut g, &mut m, &[cmd(0x08, 9, 3, 0 | ITT + 0x1000)]); // MAPD V=0
+    assert_eq!(rd(&m, DEVTAB + 9 * 8), 0, "MAPD V=0 clears the guest DTE");
+    assert_eq!(rd(&m, ITT + 0x1000 + 8), 0);
+    // Restore from the cleared tables must not bring dev 9 / event 5 back.
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut m).unwrap();
+    tables_up(&mut g, &mut m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(g.its_msi(9, 1).is_err() && g.its_msi(5, 5).is_err());
+    assert!(g.its_msi(5, 2).is_ok());
+}
+
+#[test]
+fn restore_after_redist_enable_delivers_saved_pending_lpi() {
+    // QEMU order: GICR_CTLR.EnableLPIs=1 first, then RESTORE_TABLES.
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m);
+    g.its_msi(5, 5).unwrap();
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    g.save_pending_tables(&mut m).unwrap();
+    w(&mut g, &mut m, REDIST, 4, 0);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut m).unwrap();
+    tables_up(&mut g, &mut m);
+    w(&mut g, &mut m, REDIST + 0x70, 8, PROP | 15);
+    w(&mut g, &mut m, REDIST, 4, 1); // enable first: no LPIs exist yet
+    w(&mut g, &mut m, ITS, 4, 1);    // any later mmio_mem runs the (empty) deferred sync
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    assert!(g.pending(0), "LPI 8300 created by restore reads its pending bit");
+}
+
+#[test]
+fn ptz_skips_enable_sync_but_not_lpi_add() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m); // LPI 8300 on vcpu 0, nothing pending yet
+    assert!(!g.pending(0));
+    m.bytes[(PEND - QUEUE) as usize + 8300 / 8] = 1 << (8300 % 8);
+    // EnableLPIs 0 -> 1 with PTZ set: the table is not read.
+    w(&mut g, &mut m, REDIST, 4, 0);
+    w(&mut g, &mut m, REDIST + 0x78, 8, PEND | 1 << 62);
+    w(&mut g, &mut m, REDIST, 4, 1);
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(!g.pending(0), "PTZ: enable sync skipped");
+    // Without PTZ the same transition reads it.
+    w(&mut g, &mut m, REDIST, 4, 0);
+    w(&mut g, &mut m, REDIST + 0x78, 8, PEND);
+    w(&mut g, &mut m, REDIST, 4, 1);
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(g.pending(0));
+    // MAPTI of a new LPI with PTZ set still reads its bit (Linux vgic_add_lpi).
+    g.fold(0, &[0; 4], 0xf, &V3Codec);
+    let mut lrs = [0u64; 4];
+    g.flush(0, &mut lrs, &V3Codec);
+    g.fold(0, &[0; 4], 0xf, &V3Codec);
+    assert!(!g.pending(0));
+    m.bytes[(PROP - QUEUE) as usize + (8400 - 8192)] = 0xa1;
+    m.bytes[(PEND - QUEUE) as usize + 8400 / 8] = 1 << (8400 % 8);
+    w(&mut g, &mut m, REDIST + 0x78, 8, PEND | 1 << 62);
+    run_more(&mut g, &mut m, &[cmd(0x0a, 5, 7 | 8400 << 32, 4)]);
+    w(&mut g, &mut m, ITS, 4, 1);
+    assert!(g.pending(0));
 }

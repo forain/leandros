@@ -83,6 +83,8 @@ pub struct Cpu {
     /// GICR_CTLR.EnableLPIs and GICR_PENDBASER.
     pub lpi_en: bool,
     pub pendbaser: u64,
+    /// EnableLPIs just went 0 -> 1: read the pending table at the next `lpi_pending_sync`.
+    pub lpi_sync: bool,
 }
 
 impl Cpu {
@@ -101,6 +103,7 @@ impl Cpu {
             iface: CpuIface { ctlr: 0, pmr: 0, bpr0: 0, bpr1: 0, ap0r: [0; 4], ap1r: [0; 4], igrpen0: 0, igrpen1: 0 },
             lpi_en: false,
             pendbaser: 0,
+            lpi_sync: false,
         }
     }
 }
@@ -125,6 +128,7 @@ pub struct Vgic {
     resample: Vec<u32>,
     /// The ITS (KVM_DEV_TYPE_ARM_VGIC_ITS) once created, and the LPIs it maps.
     pub its: Option<its::Its>,
+    pub(crate) lpi_sync_any: bool,
     pub lpis: BTreeMap<u32, its::Lpi>,
     pub propbaser: u64,
     scratch: Irq,
@@ -159,6 +163,7 @@ impl Vgic {
             resample: Vec::new(),
             its: None,
             lpis: BTreeMap::new(),
+            lpi_sync_any: false,
             propbaser: 0,
             scratch: Irq::new(),
         };
