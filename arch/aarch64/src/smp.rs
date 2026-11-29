@@ -276,6 +276,30 @@ aarch64_ap_entry:
     mov   x4, #3                  // CNTHCTL: EL1PCTEN | EL1PCEN
     msr   cnthctl_el2, x4
     msr   cntvoff_el2, xzr
+    // 3b. Leftover EL2/guest state from a KVM parent: stop the EL2 and EL1
+    // timers, fix CNTKCTL_EL1 (EL0VCTEN), drop stale guest TLB entries and
+    // quiesce the PMU (as Linux el2_setup.h / __kvm_flush_vm_context do).
+    msr   cnthp_ctl_el2, xzr
+    msr   cntp_ctl_el0, xzr
+    msr   cntv_ctl_el0, xzr
+    mov     x4, #2
+    msr   cntkctl_el1, x4
+    tlbi    alle1
+    dsb     nsh
+    isb
+    mrs     x5, id_aa64dfr0_el1
+    ubfx    x5, x5, #8, #4
+    cbz     x5, .Lpmu_done_ap
+    cmp     x5, #0xf
+    b.eq    .Lpmu_done_ap
+    mov     x4, #-1
+    msr   pmcntenclr_el0, x4
+    msr   pmintenclr_el1, x4
+    msr   pmovsclr_el0, x4
+    mrs     x4, pmcr_el0
+    bic     x4, x4, #1
+    msr   pmcr_el0, x4
+.Lpmu_done_ap:
     mov   x4, #0x33ff             // CPTR_EL2: nVHE RES1 (TZ too), no traps
     mrs   x5, id_aa64pfr0_el1
     ubfx  x5, x5, #32, #4

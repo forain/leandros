@@ -127,6 +127,14 @@ pub mod pm {
         (0..6).fold(0u8, |a, i| a | ((((rsts >> (2 * i)) & 1) as u8) << i))
     }
 
+    /// Reset-reason flags in PM_RSTS (bcm2835 PM_RSTS_HAD*): (power-on, watchdog,
+    /// software). Bits 0x400/0x100/0x40 (software/watchdog "hard") share their
+    /// position with partition bits 5/4/3, so a non-zero partition makes the
+    /// watchdog/software flags only indicative; power-on (0x1000) is unambiguous.
+    pub fn reset_flags(rsts: u32) -> (bool, bool, bool) {
+        (rsts & 0x1000 != 0, rsts & (0x40 | 0x20) != 0, rsts & (0x400 | 0x200 | 0x100) != 0)
+    }
+
     /// Request boot partition `p` for the next reset (read-modify-write, all
     /// other RSTS bits kept, as Linux does).
     pub fn set_partition(r: &mut dyn Regs32, p: u8) {

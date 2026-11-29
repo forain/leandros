@@ -212,7 +212,92 @@ pub fn kexec_reset_el2() {
             t = out(reg) _,
             options(nostack)
         );
+        // Timers a guest/host may have armed: CNTHP, CNTHV (EL2 aliases) and the
+        // EL1 virtual/physical timers (EL02 aliases under E2H), CNTKCTL_EL12.
+        core::arch::asm!(
+            "msr S3_4_C14_C2_1, xzr",    // CNTHP_CTL_EL2
+            "msr S3_4_C14_C3_1, xzr",    // CNTHV_CTL_EL2
+            "msr S3_5_C14_C3_1, xzr",    // CNTV_CTL_EL02
+            "msr S3_5_C14_C2_1, xzr",    // CNTP_CTL_EL02
+            "mov {t}, #2",
+            "msr S3_5_C14_C1_0, {t}",    // CNTKCTL_EL12 = EL0VCTEN
+            // PMU: counters/interrupts off, overflow flags cleared, PMCR.E=0.
+            "mrs {t}, id_aa64dfr0_el1",
+            "ubfx {t}, {t}, #8, #4",
+            "cbz {t}, 3f",
+            "cmp {t}, #0xf",
+            "b.eq 3f",
+            "mov {t}, #-1",
+            "msr pmcntenclr_el0, {t}",
+            "msr pmintenclr_el1, {t}",
+            "msr pmovsclr_el0, {t}",
+            "mrs {t}, pmcr_el0",
+            "bic {t}, {t}, #1",
+            "msr pmcr_el0, {t}",
+            "3:",
+            // Flush every VMID's stage-1+2 entries (__kvm_flush_vm_context).
+            "dsb ishst",
+            "tlbi alle1is",
+            "dsb ish",
+            "isb",
+            t = out(reg) _,
+            options(nostack)
+        );
+        // GICv2 hosts: zero the virtual interface (the Pi 5's GIC-400).
+        let gich = gich_va_kvm();
+        if gich != 0 { super::gic::gich_quiesce(gich); }
     }
+}
+
+/// GICH frame the KVM vGIC mapped (0 without the kvm feature or without a v2 vGIC).
+fn gich_va_kvm() -> usize {
+    #[cfg(feature = "kvm")]
+    { super::kvm::vgic_hw::gich_va() }
+    #[cfg(not(feature = "kvm"))]
+    { 0 }
+}
+
+/// One diagnostic line with the timer, PMU and GICv2 hypervisor-interface state
+/// this CPU would hand to (or has inherited from) another kernel:
+/// `[el2dump] <tag> el=N cnthp=.. cnthv=.. (EL2 only) cntp=.. cntv=.. cntkctl=..
+/// pmcr=.. pmcnten=.. gich_hcr=.. lr0=.. apr=.. vmcr=..`. Under a VHE host the
+/// EL1 timers/CNTKCTL are read through the EL02/EL12 aliases. Used behind
+/// `kexec.el2dump=1` before the jump and at boot of the next kernel.
+pub fn dump_state(tag: &str) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use super::uart::serial_print_str as p;
+        let x = |n: usize| { p("0x"); super::uart::print_hex(n); };
+        let (mut cnthp, mut cnthv): (u64, u64) = (u64::MAX, u64::MAX);
+        let (cntp, cntv, kctl, pmcr, pmcnten): (u64, u64, u64, u64, u64);
+        let el = current_el();
+        if vhe() {
+            core::arch::asm!("mrs {}, S3_4_C14_C2_1", out(reg) cnthp, options(nomem, nostack));
+            core::arch::asm!("mrs {}, S3_4_C14_C3_1", out(reg) cnthv, options(nomem, nostack));
+            core::arch::asm!("mrs {}, S3_5_C14_C2_1", out(reg) cntp, options(nomem, nostack));
+            core::arch::asm!("mrs {}, S3_5_C14_C3_1", out(reg) cntv, options(nomem, nostack));
+            core::arch::asm!("mrs {}, S3_5_C14_C1_0", out(reg) kctl, options(nomem, nostack));
+        } else {
+            core::arch::asm!("mrs {}, cntp_ctl_el0", out(reg) cntp, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) cntv, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cntkctl_el1", out(reg) kctl, options(nomem, nostack));
+        }
+        core::arch::asm!("mrs {}, pmcr_el0", out(reg) pmcr, options(nomem, nostack));
+        core::arch::asm!("mrs {}, pmcntenset_el0", out(reg) pmcnten, options(nomem, nostack));
+        p("[el2dump] "); p(tag); p(" el="); x(el as usize);
+        if cnthp != u64::MAX { p(" cnthp="); x(cnthp as usize); p(" cnthv="); x(cnthv as usize); }
+        p(" cntp="); x(cntp as usize); p(" cntv="); x(cntv as usize); p(" kctl="); x(kctl as usize);
+        p(" pmcr="); x(pmcr as usize); p(" pmcnten="); x(pmcnten as usize);
+        let g = gich_va_kvm();
+        let g = if g != 0 { g } else if super::gic::gich_base() != 0 && !super::gic::is_v3() { mm::phys_to_virt(super::gic::gich_base()) } else { 0 };
+        if g != 0 {
+            let r = |o: usize| ((g + o) as *const u32).read_volatile() as usize;
+            p(" gich_hcr="); x(r(0)); p(" lr0="); x(r(0x100)); p(" apr="); x(r(0xf0)); p(" vmcr="); x(r(0x8));
+        }
+        p("\n");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = tag; }
 }
 
 /// Boot line the runtests suites grep for.
