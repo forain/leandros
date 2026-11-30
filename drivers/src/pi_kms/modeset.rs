@@ -81,7 +81,8 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
         let seq: Vec<(u32, u32)> = list.split(',').filter_map(|t| { let (w, h) = t.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).collect();
         let delay: u64 = opt(cmdline, "pi.kms.modetest.delay").and_then(|v| v.parse().ok()).unwrap_or(40);
         let hold: u64 = opt(cmdline, "pi.kms.modetest.hold").and_then(|v| v.parse().ok()).unwrap_or(8);
-        if sched::kthread::spawn("pikms-modetest", move || modetest(&seq, delay, hold)).is_none() { log("[pikms] modetest thread did not start\n"); }
+        let keep = cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.modetest.keep=1");
+        if sched::kthread::spawn("pikms-modetest", move || modetest(&seq, delay, hold, keep)).is_none() { log("[pikms] modetest thread did not start\n"); }
     }
 }
 
@@ -95,11 +96,12 @@ pub fn find(w: u32, h: u32) -> Option<Mode> {
         .min_by_key(|m| (m.refresh_mhz() as i64 - 60_000).abs()).copied()
 }
 
-fn modetest(seq: &[(u32, u32)], delay_s: u64, hold_s: u64) {
+/// `keep`: leave the last mode set (the kexec stop hook must then restore the boot mode).
+fn modetest(seq: &[(u32, u32)], delay_s: u64, hold_s: u64, keep: bool) {
     sched::kthread::sleep_ns(delay_s * 1_000_000_000);
     let boot = boot_mode();
     let mut steps: Vec<Option<Mode>> = seq.iter().map(|&(w, h)| find(w, h)).collect();
-    steps.push(boot);
+    if !keep { steps.push(boot); }
     for (i, m) in steps.into_iter().enumerate() {
         let Some(m) = m else { log(&format!("[pikms] modetest step {}: no such mode in the EDID list\n", i)); continue };
         let f0 = frames_of_flips();
