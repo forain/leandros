@@ -1752,6 +1752,12 @@ fn inet_put_finish(p: InetPut, park: bool) {
         if let (SockState::InetConnected { sid, .. }, true) = (state, ty == SOCK_DGRAM as u8) {
             udpany::release(p.ofd, Some(sid));
         }
+        // A raw ICMPv6 socket's mirrors go with it (`icmpany`).
+        match state {
+            SockState::IcmpBound { sid, .. } => icmpany::release(p.ofd, Some(sid)),
+            SockState::IcmpUnbound => icmpany::release(p.ofd, None),
+            _ => {}
+        }
         release_inet_state(state, ty, park);
     }
     if p.hook { vfs::ofd::release(p.ofd); }
@@ -2878,7 +2884,10 @@ fn sock_keys(e: &SockEntry) -> Option<alloc::vec::Vec<u64>> {
                 None => alloc::vec![inet_key(sid, socket_handle)],
             }
         }
-        SockState::IcmpBound { socket_handle, sid } => alloc::vec![inet_key(sid, socket_handle)],
+        SockState::IcmpBound { socket_handle, sid } => match icmpany::of(e.ofd) {
+            Some(hs) => icmpany::order(&hs, (sid, socket_handle)).iter().map(|&(sd, h)| inet_key(sd, h)).collect(),
+            None => alloc::vec![inet_key(sid, socket_handle)],
+        },
         SockState::InetListening { lid, .. } => alloc::vec![listen::wake_key(lid)],
         SockState::UnixConnected { .. } | SockState::UnixPendingAccept { .. }
         | SockState::UnixListening { .. } => return None,
@@ -3074,6 +3083,27 @@ fn icmp_recv_locked(s: &mut NetStack, h: SocketHandle, cap: usize, peek: bool, r
     };
     let full = data.len();
     Ok((data[..full.min(cap)].to_vec(), full, from))
+}
+
+/// `icmp_recv_filtered` over every stack a raw ICMPv6 socket has a socket on (`icmpany`), primary first;
+/// the stack that answered comes with the datagram. EAGAIN when none holds one.
+fn icmp_any_recv(ofd: u32, primary: (Sid, SocketHandle), cap: usize, peek: bool, raw: bool, v6: bool, filt: &[u32; 8])
+    -> Result<(alloc::vec::Vec<u8>, usize, IpAddress, Sid), i32>
+{
+    let socks = match icmpany::of(ofd) {
+        Some(hs) => icmpany::order(&hs, primary),
+        None => alloc::vec![primary],
+    };
+    let mut err = -100i32;
+    for (sd, h) in socks {
+        let mut stack = stack_for(sd);
+        let Some(s) = stack.as_mut() else { continue };
+        match icmp_recv_filtered(s, h, cap, peek, raw, v6, filt) {
+            Ok((d, full, from)) => return Ok((d, full, from, sd)),
+            Err(e) => err = e,
+        }
+    }
+    Err(err)
 }
 
 /// POLLIN for an ICMP socket: a datagram in smoltcp or one already peeked.
@@ -3539,6 +3569,7 @@ mod mcast;
 mod igmp3;
 mod mld2;
 mod udpany;
+mod icmpany;
 mod syngate;
 mod sa;
 
@@ -3819,6 +3850,7 @@ fn teardown_nic(id: u8, sigs: &mut [alloc::vec::Vec<Sig>; MAX_STACKS], track: &m
     mld2::forget(sid);
     mcast::forget_sid(sid);
     udpany::forget_sid(sid);
+    icmpany::forget_sid(sid);
     netwatch::forget_sid(sid);
     strip_sid_handles(sid);
     *stack_for(sid) = None;
@@ -4608,6 +4640,8 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 if let Some(tbl) = find_tbl(pid, &mut *tbls) {
                     if slot < tbl.socks.len() && tbl.socks[slot].in_use && matches!(tbl.socks[slot].state, SockState::IcmpUnbound) {
                         tbl.socks[slot].state = SockState::IcmpBound { socket_handle, sid };
+                        // Every other stack of the namespace gets its own raw socket (`icmpany`).
+                        icmpany::create(tbl.socks[slot].netns(), tbl.socks[slot].ofd, sid, socket_handle);
                         ok = true;
                     }
                 }
@@ -6333,7 +6367,23 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let (mut sid, mut socket_handle) = (sid, socket_handle);
             if sock_domain == AF_INET6 && sock_is_raw {
                 if let Some(sid2) = iface::route_select(sock_netns(pid, slot), dest_ip) {
+                    // The socket already has a mirror on that stack (`icmpany`): it becomes the primary.
+                    let mut promoted = false;
                     if sid2 != sid {
+                        if let Some(h2) = icmpany::socket_on(ofd, sid2) {
+                            let mut t3 = SOCK_TABLES.lock();
+                            if let Some(tb) = find_tbl(pid, &mut *t3) {
+                                if slot < tb.socks.len() && tb.socks[slot].in_use && matches!(tb.socks[slot].state, SockState::IcmpBound { .. }) {
+                                    tb.socks[slot].state = SockState::IcmpBound { socket_handle: h2, sid: sid2 };
+                                    share_state(&mut *t3, pid, slot);
+                                    promoted = true;
+                                }
+                            }
+                            drop(t3);
+                            if promoted { sock_state_moved(&[sock_state_key(ofd)]); sid = sid2; socket_handle = h2; }
+                        }
+                    }
+                    if sid2 != sid && !promoted {
                         let mut st2 = stack_for(sid2);
                         let mut made = None;
                         if let Some(s2) = st2.as_mut() {
@@ -6789,13 +6839,10 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
             }
         }
         SockState::IcmpBound { socket_handle, sid } => {
-            let r = match stack_for(sid).as_mut() {
-                Some(s) => icmp_recv_filtered(s, socket_handle, len, peek, sock_type == SOCK_RAW as u8,
-                                              sock_domain == AF_INET6, &sock_opts(ofd).icmp6f),
-                None => return err_reply(-100),
-            };
+            let r = icmp_any_recv(ofd, (sid, socket_handle), len, peek, sock_type == SOCK_RAW as u8,
+                                  sock_domain == AF_INET6, &sock_opts(ofd).icmp6f);
             match r {
-                Ok((data, _, from_addr)) => {
+                Ok((data, _, from_addr, _)) => {
                     let n = data.len();
                     // Out to the caller with NET_STACK released.
                     if !ucopy_out(buf_ptr, &data) { return err_reply(-14); }
@@ -7342,11 +7389,11 @@ fn udp_recv_k0(pid: u32, fd: usize, cap: usize, peek: bool, gro: bool)
             (socket_handle, sid)
         }
         SockState::IcmpBound { socket_handle, sid } => {
+            let ofd = fd_ofd(pid, fd).unwrap_or(0);
+            let (d, full, from, sid) = icmp_any_recv(ofd, (sid, socket_handle), cap, peek, sock_type == SOCK_RAW as u8,
+                                                     sock_dom(pid, fd) == AF_INET6, &sock_opts(ofd).icmp6f)?;
             let mut stack = stack_for(sid);
             let s = stack.as_mut().ok_or(-100i32)?;
-            let ofd = fd_ofd(pid, fd).unwrap_or(0);
-            let (d, full, from) = icmp_recv_filtered(s, socket_handle, cap, peek, sock_type == SOCK_RAW as u8,
-                                                     sock_dom(pid, fd) == AF_INET6, &sock_opts(ofd).icmp6f)?;
             // ICMPv6 (ip6_datagram_recv_specific_ctl): smoltcp keeps no per-datagram
             // hop limit/tclass/destination, so report the default hop limit (64),
             // tclass 0 and the local address the peer reached us on.
@@ -9175,11 +9222,9 @@ fn handle_queue_len(pid: u32, sockfd: usize, outq: bool) -> Message {
         }
         // The next datagram's length, as for UDP. smoltcp cannot peek one, so
         // this parks it in `icmp_peeked`, where the next read finds it.
-        SockState::IcmpBound { socket_handle, sid } if !outq => match stack_for(sid).as_mut() {
-            Some(s) => icmp_recv_filtered(s, socket_handle, 0, true, sock_type == SOCK_RAW as u8,
-                                          sock_domain == AF_INET6, &sock_opts(ofd).icmp6f).map(|(_, full, _)| full).unwrap_or(0),
-            None => 0,
-        },
+        SockState::IcmpBound { socket_handle, sid } if !outq =>
+            icmp_any_recv(ofd, (sid, socket_handle), 0, true, sock_type == SOCK_RAW as u8,
+                          sock_domain == AF_INET6, &sock_opts(ofd).icmp6f).map(|(_, full, _, _)| full).unwrap_or(0),
         _ => 0,
     };
     val_reply(n as u64)
@@ -9715,24 +9760,26 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
         }
         SockState::IcmpBound { socket_handle, sid } => {
             drop(tbls);
-            let mut stack = stack_for(sid);
-            let mut seq = None;
-            let ev = if let Some(ref mut s) = *stack {
-                seq = Some(s.inet_seq.get(&socket_handle).copied().unwrap_or(0));
-                let mut ev = 0;
-                if s.socket_set.get_mut::<icmp::Socket>(socket_handle).can_send() { ev |= POLLOUT; }
-                let readable = if ent.domain as usize == AF_INET6 && sock_opts(ent.ofd).icmp6f != [0u32; 8] {
-                    icmp_recv_filtered(s, socket_handle, 0, true, false, true, &sock_opts(ent.ofd).icmp6f).is_ok()
-                } else { icmp_readable(s, socket_handle) };
-                if readable { ev |= POLLIN; }
-                ev
-            } else {
-                0
+            let socks = match icmpany::of(ent.ofd) {
+                Some(hs) => icmpany::order(&hs, (sid, socket_handle)),
+                None => alloc::vec![(sid, socket_handle)],
             };
+            let filtered = ent.domain as usize == AF_INET6 && sock_opts(ent.ofd).icmp6f != [0u32; 8];
+            let (mut ev, mut seq, mut any) = (0, 0u64, false);
+            for &(sd, h) in socks.iter() {
+                let mut stack = stack_for(sd);
+                let Some(ref mut s) = *stack else { continue };
+                any = true;
+                seq = seq.wrapping_add(s.inet_seq.get(&h).copied().unwrap_or(0));
+                if sd == sid && s.socket_set.get_mut::<icmp::Socket>(h).can_send() { ev |= POLLOUT; }
+                let readable = if filtered {
+                    icmp_recv_filtered(s, h, 0, true, false, true, &sock_opts(ent.ofd).icmp6f).is_ok()
+                } else { icmp_readable(s, h) };
+                if readable { ev |= POLLIN; }
+            }
             // The daemon wakes it like any UDP socket (`readiness_moved`
-            // covers ICMP); a MSG_PEEK recv changes no readiness.
-            drop(stack);
-            (ev, seq, sock_tag(&ent))
+            // covers ICMP, each mirror under its own key); a MSG_PEEK recv changes no readiness.
+            (ev, if any { Some(seq) } else { None }, sock_tag(&ent))
         }
         // A UDP or ping socket with no smoltcp socket yet can always be
         // written to: its first sendto() creates one. Edge-seq 0: one

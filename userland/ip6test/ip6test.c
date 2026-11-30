@@ -404,6 +404,28 @@ static void test_raw6_eperm(void) {
     CHECK("raw6_eperm", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
+// A raw ICMPv6 socket that never sent hears every stack of its namespace, not only the default route's
+// (lane ip6gaps): a ping6 to ::1 from another socket reaches it with the echo traffic on lo.
+static void test_raw6_all_stacks(void) {
+    int r = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (r < 0) { CHECK("raw6_all_stacks", 0); return; }
+    tmo(r, 2);
+    int s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    struct sockaddr_in6 a = lo6(0);
+    uint8_t q[64], b[256]; size_t n = echo_req(q, 0x5151, 1);
+    int ok = s >= 0 && sendto(s, q, n, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)n;
+    int seen = 0;
+    for (int i = 0; ok && i < 6 && !seen; i++) {
+        struct pollfd pf = { .fd = r, .events = POLLIN };
+        if (poll(&pf, 1, 800) <= 0) break;
+        ssize_t g = recv(r, b, sizeof b, 0);
+        if (g >= 8 && (b[0] == 128 || b[0] == 129)) seen = 1;
+    }
+    CHECK("raw6_all_stacks", ok && seen);
+    if (s >= 0) close(s);
+    close(r);
+}
+
 static void test_icmp6_filter(void) {
     int s = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
     if (s < 0) { CHECK("icmp6_filter", 0); return; }
@@ -1783,6 +1805,7 @@ int main(int argc, char **argv) {
     test_icmp6_cmsgs();
     test_raw6_eperm();
     test_icmp6_filter();
+    test_raw6_all_stacks();
     test_pktinfo6();
     test_opts6();
     test_pton_ntop6();

@@ -265,6 +265,14 @@ def main():
         # which never sent anything itself: the first hop prints an address.
         te_ok = re.search(r"^\s*1\s+[0-9a-f]+:[0-9a-f:]+\s", out, re.M) is not None
         check6("podman_v6_time_exceeded", te_ok, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
+        # Port Unreachable for a forwarded UDP flow (fwd6::icmp6_err_rx): traceroute6's UDP probe to a closed port on the
+        # gateway (hop 1 is the bridge's Time Exceeded, hop 2 the NAT66'd probe the host refuses) comes back translated to
+        # the container's addresses, or traceroute6 cannot match it to its probe and prints "*" for hop 2.
+        rc, out = run(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 2 -q 1 -w 4 {gw6}' 2>&1")
+        # slirp answers from its link-local address, so the hop prints as fe80::2%N.
+        pu = re.search(r"^\s*2\s+([0-9a-f]+:[0-9a-f:]+(?:%\S+)?)\s+\d", out, re.M)
+        check6("podman_v6_port_unreach", pu is not None,
+               f"rc={rc} " + out.strip()[-200:].replace("\n", " | "))
         # ---- L9 phase 2 (ip6dnat): DNAT66 for a published port -----------------------------
         rc, o6 = run("cat /proc/net/if_inet6")
         m6 = re.search(r"^([0-9a-f]{32}) 02 40 00 \w+\s+eth0", o6, re.M)
