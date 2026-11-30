@@ -1666,7 +1666,11 @@ pub fn dispatch(
     frame_ptr: usize,
 ) -> isize {
     dbg_serial_dump_maybe();
-    sched::note_syscall_enter(number);
+    sched::note_syscall_enter(number, frame_ptr);
+    {
+        let t = sched::SCTRACE_TGID.load(Ordering::Relaxed);
+        if t != 0 && sched::current_tgid() == t { sctrace(number, a0, a1); }
+    }
     let (sc_pid, sc_focus, sc_t0) = if SC_STATS {
         let pid = current_pid();
         LAST_SC[(pid as usize) & 1023].store(((pid as u64) << 32) | ((number as u64) << 1) | 1, Ordering::Relaxed);
@@ -1935,6 +1939,36 @@ fn ebadf_trace(number: usize, a0: usize, a1: usize, a2: usize, frame_ptr: usize)
     #[cfg(not(target_arch = "aarch64"))]
     let _ = frame_ptr;
     crate::serial_print_str("\n");
+}
+
+/// Path-taking syscalls for the `/proc/syscall_trace_pid` knob: (nr, index of
+/// the path argument, 0 = a0, 1 = a1 for the *at forms).
+#[cfg(target_arch = "x86_64")]
+const SCTRACE_PATH_NRS: &[(usize, u8)] = &[
+    (2, 0), (4, 0), (6, 0), (21, 0), (59, 0), (76, 0), (80, 0), (82, 0), (83, 0), (84, 0), (85, 0),
+    (86, 0), (87, 0), (88, 0), (89, 0), (90, 0), (92, 0), (94, 0), (133, 0), (137, 0), (257, 1), (258, 1),
+    (259, 1), (260, 1), (262, 1), (263, 1), (264, 1), (265, 1), (266, 1), (267, 1), (268, 1), (269, 1),
+    (280, 1), (322, 1), (332, 1), (437, 1), (439, 1),
+];
+#[cfg(target_arch = "aarch64")]
+const SCTRACE_PATH_NRS: &[(usize, u8)] = &[
+    (33, 1), (34, 1), (35, 1), (36, 1), (37, 1), (38, 1), (43, 0), (45, 0), (48, 1), (49, 0), (53, 1),
+    (54, 1), (56, 1), (78, 1), (79, 1), (88, 1), (221, 0), (276, 1), (281, 1), (291, 1), (437, 1), (439, 1),
+];
+
+/// `[SCTRACE] tgid= tid= nr= path="..."` for the pid `/proc/syscall_trace_pid`
+/// names (lane proctrace). Logged at syscall entry, so a call that blocks shows.
+#[cold]
+fn sctrace(number: usize, a0: usize, a1: usize) {
+    let Some(&(_, ai)) = SCTRACE_PATH_NRS.iter().find(|(n, _)| *n == number) else { return };
+    let p = if ai == 0 { a0 } else { a1 };
+    let path = match copy_user_str(p, 512) {
+        Ok(v) => v.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect::<alloc::string::String>(),
+        Err(_) => alloc::string::String::from("?"),
+    };
+    let line = alloc::format!("[SCTRACE] tgid={} tid={} nr={} path=\"{}\"\n", sched::current_tgid(), current_pid(), number, path);
+    let _g = TRACE_LOCK.lock();
+    crate::serial_print_str(&line);
 }
 
 /// Serializes multi-part trace prints — concurrent syscalls on other CPUs
