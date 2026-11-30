@@ -1537,6 +1537,7 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
     let t1 = mono_ms();
     report(b"infence_outfence_chain_waits", r.is_ok() && t1 - t0 >= 150);
     note(b"chained commit ms", t1 - t0);
+    note(b"chained commit errno", r.err().unwrap_or(0) as u64);
     let e1 = read_event(cfd, 2000);
     let a_ready = fd_signalled(ofd);
     let e2 = read_event(cfd, 2000);
