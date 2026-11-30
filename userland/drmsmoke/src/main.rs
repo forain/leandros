@@ -2595,6 +2595,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
                 puts(b"  CONSOLE_YIELDS_TO_ATOMIC: FAIL the scanout changed after an ATOMIC-only present -- the console was never claimed from the atomic path, or an unrelated card0 close handed it back\n\0".as_ptr());
             }
             if !report(b"CONSOLE_YIELDS_TO_ATOMIC", held) { failures += 1; }
+
+            // OUT_FENCE_PTR (lane outfence): the commit's out fence is a pollable fd that
+            // signals with the flip's event.
+            if held { failures += vbltest::outfence(fd, afb.fb_id, w, h) as i32; }
         }
     } else {
         if !report(b"ATOMIC_TEST_ONLY_NO_PRESENT", false) { failures += 1; }
