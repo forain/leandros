@@ -606,7 +606,9 @@ impl SdhciDevice {
         let p2 = sched::monotonic_ns();
         let mut ok = self.send_command(cmd, arg, RESP_48, true, true, true).is_some();
         let p3 = sched::monotonic_ns();
+        LONG_WAIT.store(len >= LONG_XFER_BYTES, Ordering::Relaxed);
         ok = ok && self.wait_normal_int(NI_XFER_COMPLETE);
+        LONG_WAIT.store(false, Ordering::Relaxed);
         let p4 = sched::monotonic_ns();
         if ok && self.r8(REG_ADMA_ERROR) & 0b111 != 0 { ok = false; }
         if ok && !is_write {
@@ -778,6 +780,11 @@ static PH_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static PH_SPIN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PH_SPANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PH_IRQ_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set by the HOST holder around a wait that is known to be long (a data transfer of tens of
+/// KiB or more): no busy spin window, sleep at once.
+static LONG_WAIT: AtomicBool = AtomicBool::new(false);
+/// A transfer of at least this many bytes takes longer than the spin window at any SD speed.
+const LONG_XFER_BYTES: usize = 32 * 1024;
 /// `monotonic_ns` at the last handler run (wake-latency origin).
 static SD_IRQ_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Longest park sequence per wait before handing back to the poll loop.
@@ -879,7 +886,7 @@ impl SdhciDevice {
         let mut spins: u32 = 0;
         let mut irq_tried = false;
         let use_irq = irq_usable();
-        let spin_ns = SPIN_US.load(Ordering::Relaxed) as u64 * 1000;
+        let spin_ns = if LONG_WAIT.load(Ordering::Relaxed) { 0 } else { SPIN_US.load(Ordering::Relaxed) as u64 * 1000 };
         let t_start = if use_irq { sched::monotonic_ns() } else { 0 };
         loop {
             let status = self.r16(REG_NORMAL_INT_STATUS);
