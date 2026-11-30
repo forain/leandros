@@ -71,6 +71,8 @@ pub mod buf_trans;
 pub mod ddb;
 pub mod disphw;
 pub mod sim;
+pub mod dpll;
+pub mod hdmi;
 pub mod extpipe;
 pub mod uapi_abi;
 pub mod softcs;

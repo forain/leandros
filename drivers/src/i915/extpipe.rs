@@ -166,7 +166,6 @@ pub struct Group { pub step: u32, pub ops: Vec<Op> }
 
 const fn b(a: u32, pipe: u32) -> u32 { a + 0x1000 * pipe }
 const TRANS_HTOTAL: u32 = 0x60000;
-const PIPESRC: u32 = 0x6001C;
 const PIPEMISC: u32 = 0x70030;
 const TRANSCONF: u32 = 0x70008;
 const FRMCOUNT: u32 = 0x70040;
