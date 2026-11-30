@@ -27,6 +27,12 @@ impl KSemaphore {
     pub const fn new(initial: u32) -> Self { KSemaphore { h: AtomicUsize::new(0), initial } }
     pub fn handle(&self) -> usize { lazy(&self.h, || unsafe { sys::kapi_sem_new(self.initial) }) }
     pub fn up(&self) { unsafe { sys::kapi_sem_up(self.handle()) } }
+    /// Take a permit if one is available.
+    pub fn try_down(&self) -> bool { self.down_timeout(0) }
+    /// Like `down_timeout` with an absolute `monotonic_ns` deadline.
+    pub fn down_deadline(&self, deadline: u64) -> bool {
+        self.down_timeout(deadline.saturating_sub(unsafe { sys::kapi_monotonic_ns() }))
+    }
     /// True when acquired within `ns`.
     pub fn down_timeout(&self, ns: u64) -> bool { unsafe { sys::kapi_sem_down_timeout(self.handle(), ns) } }
 }

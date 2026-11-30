@@ -7,6 +7,8 @@ pub use crate::irq;
 pub use crate::netdev;
 pub use crate::firmware;
 pub use crate::DriverError;
+/// True in the loadable-module build (its `kenv` sets it): no SPI request path, so SD completion stays polled.
+pub const IN_KMOD: bool = false;
 
 extern "C" {
     fn serial_print_str_raw(s: *const u8, len: usize);
