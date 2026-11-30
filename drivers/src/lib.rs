@@ -192,6 +192,8 @@ pub mod hdmi_probe;
 /// Pi 5 read-only HVS boot probe, opt-in with `hvs.probe=1`; rpi5 only.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod hvs_probe;
+/// Pi 5 HEVC decoder core (lane hevccore): phase-0 probe, job core; rpi5 only, inert on failure.
+pub mod rpi_hevc;
 pub mod hdmi_audio;
 pub mod hdmi_plat;
 /// Pi 5 Wi-Fi boot bring-up: sdio2 host → firmware → "ver" (rpi5 only).
