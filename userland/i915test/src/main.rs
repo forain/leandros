@@ -1575,6 +1575,15 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
         let mut ofd: i32 = -2;
         let r = atomic_out(cfd2, PLANE_PRIMARY, &with(fb1, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x61, &mut ofd);
         report(b"infence_close_commit_ok", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
+        // The console hand-off at the scanout owner's close would drop the
+        // flip (that is its own, tested, signal point): hand master and the
+        // scanout claim to the surviving open first (its commit is EBUSY
+        // while the first one waits, but claims the scanout on the way).
+        let _ = io(cfd2, DRM_IOCTL_DROP_MASTER, &mut dummy);
+        let _ = io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy);
+        let rb = atomic(cfd, PLANE_PRIMARY, &with(fb1, -1), FLIP_EVENT | ATOMIC_NONBLOCK, 0x63);
+        report(b"infence_close_other_busy", rb == Err(EBUSY));
+        let _ = io(cfd, DRM_IOCTL_DROP_MASTER, &mut dummy);
         close(cfd2);
         let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
         let early = poll(&mut p, 1, 60) > 0;
