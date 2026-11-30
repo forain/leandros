@@ -266,6 +266,12 @@ const PROP_MODE_ID: u32 = 61;
 /// core does (the core never rejects a 1 on a non-capable sink; drivers just
 /// leave adaptive sync off), but no backend programs variable refresh yet.
 const PROP_VRR_ENABLED: u32 = 62;
+/// CRTC `OUT_FENCE_PTR` (atomic range 0..u64::MAX): a user pointer to an s32
+/// the commit fills with a sync_file fd that signals when the flip completes
+/// (the point its PAGE_FLIP event is delivered). The fd lives in the caller's
+/// table, so the syscall layer mints it and stages its eventfd slot
+/// (`stage_out_fence`); the driver signals it with the event.
+const PROP_OUT_FENCE_PTR: u32 = 63;
 /// Connector `vrr_capable` (immutable range 0..1). Always 0: virtio-gpu has no
 /// variable-refresh scanout, and i915 does not yet parse the EDID range
 /// descriptor / DP MSA_TIMING_PAR_IGNORED (TODO.md "VRR").
@@ -346,6 +352,7 @@ static PROPS: &[PropDef] = &[
     prop(PROP_MODE_ID, b"MODE_ID\0", PropKind::Blob),
     prop(PROP_CONN_CRTC_ID, b"CRTC_ID\0", PropKind::Object(DRM_MODE_OBJECT_CRTC)),
     prop(PROP_VRR_ENABLED, b"VRR_ENABLED\0", PropKind::Range(0, 1)),
+    prop(PROP_OUT_FENCE_PTR, b"OUT_FENCE_PTR\0", PropKind::Range(0, u64::MAX)),
     prop(PROP_VRR_CAPABLE, b"vrr_capable\0", PropKind::Range(0, 1)),
     prop(PROP_CONN_EDID, b"EDID\0", PropKind::Blob),
 ];
@@ -415,7 +422,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
         PROP_CRTC_W,
         PROP_CRTC_H,
     ];
-    const CRTC: &[u32] = &[PROP_ACTIVE, PROP_MODE_ID, PROP_VRR_ENABLED];
+    const CRTC: &[u32] = &[PROP_ACTIVE, PROP_MODE_ID, PROP_VRR_ENABLED, PROP_OUT_FENCE_PTR];
     const CONNECTOR: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE];
     const CONNECTOR_EDID: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_CONN_EDID];
     // With a KMS backend (gpu_kms): IN_FORMATS on the primary (so smithay
@@ -3227,6 +3234,66 @@ pub fn clear_in_fence() {
     STAGED_IN_FENCE.lock().retain(|e| e.0 != pid);
 }
 
+// ── OUT_FENCE_PTR (lane outfence) ───────────────────────────────────────────
+//
+// The syscall layer mints the out fence's eventfd, takes one slot reference
+// for the driver and stages the slot (+1; 0 = none) for the task's commit.
+// Whoever takes it owns that reference and gives it back by signalling
+// (`out_flip_signal`) exactly once: when the flip's event is delivered, or
+// when the commit is cancelled / its open closes. A commit that carried no
+// flip to hang it on leaves it staged; the syscall layer then signals it.
+static STAGED_OUT_FENCE: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
+static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
+
+/// Stage eventfd `slot` as the current task's next commit's out fence.
+pub fn stage_out_fence(slot: u64) {
+    let pid = sched::current_pid() as u32;
+    let mut g = STAGED_OUT_FENCE.lock();
+    g.retain(|e| e.0 != pid);
+    g.push((pid, slot + 1));
+}
+
+/// The current task's staged out fence, if the commit did not take it
+/// (slot, still owing its signal).
+pub fn unstage_out_fence() -> Option<u64> {
+    let t = take_out_fence();
+    if t == 0 { None } else { Some(t - 1) }
+}
+
+fn take_out_fence() -> u64 {
+    let pid = sched::current_pid() as u32;
+    let mut g = STAGED_OUT_FENCE.lock();
+    match g.iter().position(|e| e.0 == pid) { Some(i) => g.swap_remove(i).1, None => 0 }
+}
+
+/// Signal out fence `tok` (slot + 1) and drop its reference. Any context;
+/// the signaller try-locks, so a contended one is retried by the tick.
+fn out_flip_signal(tok: u64) {
+    if tok == 0 { return; }
+    let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
+    if p == 0 { return; }
+    // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
+    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
+    if signal(tok - 1) { return; }
+    let mut r = OUT_RETRY.lock();
+    if let Some(e) = r.iter_mut().find(|e| **e == 0) {
+        *e = tok;
+        OUT_RETRY_N.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn out_flip_retry() {
+    if OUT_RETRY_N.load(Ordering::Acquire) == 0 { return; }
+    let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
+    if p == 0 { return; }
+    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
+    let mut r = OUT_RETRY.lock();
+    for e in r.iter_mut() {
+        if *e != 0 && signal(*e - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+    }
+}
+
 fn take_in_fence() -> Vec<u64> {
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_IN_FENCE.lock();
@@ -5239,7 +5306,7 @@ fn v3d_submit_copied(v: &crate::v3d_class::KV3dOps, nr: u32, arg: usize, open_id
 // flip was delivered and nothing hung, timed out, or lost an interrupt. Using
 // the free-running clock instead gives every entry the full, real grace
 // period regardless of phase.
-static PENDING_FLIPS: Mutex<VecDeque<([u8; 32], u64, u64, u32)>> = Mutex::new(VecDeque::new());
+static PENDING_FLIPS: Mutex<VecDeque<([u8; 32], u64, u64, u32, u64)>> = Mutex::new(VecDeque::new());
 /// Nanoseconds a fenced flip may wait for its fence before the tick delivers
 /// it anyway: two full 100 Hz tick periods (10 ms each). One tick's worth is
 /// the poller's own reap latency when no interrupt is armed, so one would
@@ -5291,12 +5358,22 @@ extern "C" {
     fn arch_monotonic_ns() -> u64;
 }
 
+/// A queued flip entry that owes only its out fence (no PAGE_FLIP_EVENT).
+fn flip_is_silent(blob: &[u8; 32]) -> bool { blob[4] == 0 }
+
 /// Queue a FLIP_COMPLETE event for delivery. Called from the PAGE_FLIP and
 /// ATOMIC ioctls (syscall context — a normal lock is fine; `drm_tick` uses
 /// try_lock). `fence` is the present's (`virtio_gpu::LAST_PRESENT_FENCE`,
 /// read by the caller right after the present it issued) or 0 for a commit
 /// that presented nothing, which the tick delivers.
 fn queue_flip_event(open_id: u32, crtc_id: u32, user_data: u64, fence: u64) {
+    queue_flip_event_out(open_id, crtc_id, user_data, fence, 0, false)
+}
+
+/// `queue_flip_event` with the commit's out fence (slot + 1) signalled where
+/// the event is delivered; `silent`: no event for userspace, only the fence
+/// (a zeroed blob, which the delivery points skip).
+fn queue_flip_event_out(open_id: u32, crtc_id: u32, user_data: u64, fence: u64, out: u64, silent: bool) {
     let seq = FLIP_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     // Sub-tick-resolution timestamp (interpolated inside the current 100 Hz
     // tick from the arch's free-running counter) rather than the raw tick
@@ -5315,7 +5392,8 @@ fn queue_flip_event(open_id: u32, crtc_id: u32, user_data: u64, fence: u64) {
     };
     let mut blob = [0u8; 32];
     unsafe { ptr::copy_nonoverlapping(&ev as *const _ as *const u8, blob.as_mut_ptr(), 32); }
-    PENDING_FLIPS.lock().push_back((blob, fence, now_ns, open_id));
+    if silent { blob = [0u8; 32]; }
+    PENDING_FLIPS.lock().push_back((blob, fence, now_ns, open_id, out));
 }
 
 // ── Synthetic vblank for a KMS backend (lane nvstall) ───────────────────────
@@ -5358,7 +5436,11 @@ fn ext_timer() -> Option<&'static sched::hrtimer::HrTimer> {
 /// Queue the flip event of a backend present (or of a no-pixel commit under
 /// a backend) and arm its delivery at the next synthetic vblank.
 fn queue_ext_flip_event(open_id: u32, crtc_id: u32, user_data: u64) {
-    queue_flip_event(open_id, crtc_id, user_data, EXT_PACED_FENCE);
+    queue_ext_flip_event_out(open_id, crtc_id, user_data, 0, false)
+}
+
+fn queue_ext_flip_event_out(open_id: u32, crtc_id: u32, user_data: u64, out: u64, silent: bool) {
+    queue_flip_event_out(open_id, crtc_id, user_data, EXT_PACED_FENCE, out, silent);
     ext_arm_delivery();
 }
 
@@ -5398,7 +5480,7 @@ extern "C" fn ext_flip_fire(_ctx: usize) {
 fn ext_flip_deliver() -> Option<bool> {
     let mut pend = PENDING_FLIPS.try_lock()?;
     let (queued, ok) = match pend.front() {
-        Some(&(_, f, q, _)) => (q, f == EXT_PACED_FENCE),
+        Some(&(_, f, q, _, _)) => (q, f == EXT_PACED_FENCE),
         None => return Some(false),
     };
     if !ok {
@@ -5407,8 +5489,9 @@ fn ext_flip_deliver() -> Option<bool> {
         return Some(pend.iter().any(|e| e.1 == EXT_PACED_FENCE));
     }
     let mut ready = READY_EVENTS.try_lock()?;
-    let (blob, _, _, o) = pend.pop_front()?;
-    ready.push_back((o, blob));
+    let (blob, _, _, o, out) = pend.pop_front()?;
+    if !flip_is_silent(&blob) { ready.push_back((o, blob)); }
+    out_flip_signal(out);
     let more = pend.iter().any(|e| e.1 == EXT_PACED_FENCE);
     drop(ready);
     drop(pend);
@@ -5436,8 +5519,10 @@ fn ext_flip_deliver() -> Option<bool> {
 #[derive(Clone, Copy)]
 enum HwEv {
     Free,
-    Pending { cookie: u32, open_id: u32, crtc_id: u32, user_data: u64 },
-    Done { seq: u64, open_id: u32, queued_ns: u64, blob: [u8; 32] },
+    /// `out`: the commit's out fence (slot + 1, 0 none), signalled with the
+    /// event; `silent`: no PAGE_FLIP_EVENT was asked, only the fence.
+    Pending { cookie: u32, open_id: u32, crtc_id: u32, user_data: u64, out: u64, silent: bool },
+    Done { seq: u64, open_id: u32, queued_ns: u64, blob: [u8; 32], out: u64, silent: bool },
 }
 
 /// Pending or finished backend events in all (flip + vblank). `HW_EV_PER_OPEN`
@@ -5468,7 +5553,7 @@ fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     let i = t.iter().position(|e| matches!(e, HwEv::Free))?;
     let gen = HW_EV_GEN.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
     let cookie = gen << 8 | (i as u32 + 1);
-    t[i] = HwEv::Pending { cookie, open_id, crtc_id, user_data };
+    t[i] = HwEv::Pending { cookie, open_id, crtc_id, user_data, out: 0, silent: false };
     Some(cookie)
 }
 
@@ -5485,18 +5570,33 @@ pub(crate) fn ext_event_new_vbl(open_id: u32, crtc_id: u32, user_data: u64) -> O
     let i = t.iter().position(|e| matches!(e, HwEv::Free))?;
     let gen = HW_EV_GEN.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
     let cookie = gen << 8 | (i as u32 + 1);
-    t[i] = HwEv::Pending { cookie, open_id, crtc_id, user_data };
+    t[i] = HwEv::Pending { cookie, open_id, crtc_id, user_data, out: 0, silent: false };
     Some(cookie)
+}
+
+/// Hang the commit's out fence on `cookie` (`silent`: its event is not
+/// delivered to userspace, only the fence signals).
+fn ext_event_set_out(cookie: u32, out: u64, silent: bool) {
+    let mut t = HW_EVENTS.lock();
+    let i = (cookie & 0xFF) as usize;
+    if i == 0 || i > HW_EV_SLOTS { return; }
+    if let HwEv::Pending { cookie: c, out: o, silent: s, .. } = &mut t[i - 1] {
+        if *c == cookie { *o = out; *s = silent; }
+    }
 }
 
 /// Forget a cookie whose commit failed before the backend took it.
 pub(crate) fn ext_event_cancel(cookie: u32) {
-    let mut t = HW_EVENTS.lock();
-    let i = (cookie & 0xFF) as usize;
-    if i == 0 || i > HW_EV_SLOTS { return; }
-    if let HwEv::Pending { cookie: c, .. } = t[i - 1] {
-        if c == cookie { t[i - 1] = HwEv::Free; }
+    let mut out = 0;
+    {
+        let mut t = HW_EVENTS.lock();
+        let i = (cookie & 0xFF) as usize;
+        if i == 0 || i > HW_EV_SLOTS { return; }
+        if let HwEv::Pending { cookie: c, out: o, .. } = t[i - 1] {
+            if c == cookie { t[i - 1] = HwEv::Free; out = o; }
+        }
     }
+    out_flip_signal(out);
 }
 
 /// The backend's flip for `cookie` latched: queue its FLIP_COMPLETE event
@@ -5513,8 +5613,8 @@ pub(crate) fn ext_event_complete_typed(cookie: u32, ev_type: u32, seq: u32, ts_n
     if cookie == 0 || i == 0 || i > HW_EV_SLOTS { return; }
     {
         let mut t = HW_EVENTS.lock();
-        let (open_id, crtc_id, user_data) = match t[i - 1] {
-            HwEv::Pending { cookie: c, open_id, crtc_id, user_data } if c == cookie => (open_id, crtc_id, user_data),
+        let (open_id, crtc_id, user_data, out, silent) = match t[i - 1] {
+            HwEv::Pending { cookie: c, open_id, crtc_id, user_data, out, silent } if c == cookie => (open_id, crtc_id, user_data, out, silent),
             _ => return,
         };
         let ev = drm_event_vblank {
@@ -5529,7 +5629,7 @@ pub(crate) fn ext_event_complete_typed(cookie: u32, ev_type: u32, seq: u32, ts_n
         let mut blob = [0u8; 32];
         unsafe { ptr::copy_nonoverlapping(&ev as *const _ as *const u8, blob.as_mut_ptr(), 32); }
         let seq_no = HW_DONE_SEQ.fetch_add(1, Ordering::Relaxed);
-        t[i - 1] = HwEv::Done { seq: seq_no, open_id, queued_ns: unsafe { arch_monotonic_ns() }, blob };
+        t[i - 1] = HwEv::Done { seq: seq_no, open_id, queued_ns: unsafe { arch_monotonic_ns() }, blob, out, silent };
         HW_DONE_N.fetch_add(1, Ordering::Release);
     }
     if !hw_events_drain() {
@@ -5557,10 +5657,14 @@ fn hw_events_drain() -> bool {
             }
         }
         let Some((i, _)) = best else { break };
-        if let HwEv::Done { open_id, blob, queued_ns, .. } = t[i] {
-            ready.push_back((open_id, blob));
-            ext_frame_note_delivery(unsafe { arch_monotonic_ns() }.saturating_sub(queued_ns));
-            if !woke[..nwoke].contains(&open_id) { woke[nwoke] = open_id; nwoke += 1; }
+        if let HwEv::Done { open_id, blob, queued_ns, out, silent, .. } = t[i] {
+            if !silent {
+                ready.push_back((open_id, blob));
+                ext_frame_note_delivery(unsafe { arch_monotonic_ns() }.saturating_sub(queued_ns));
+                if !woke[..nwoke].contains(&open_id) { woke[nwoke] = open_id; nwoke += 1; }
+            }
+            // The out fence signals where the event is delivered, after it.
+            out_flip_signal(out);
         }
         t[i] = HwEv::Free;
         HW_DONE_N.fetch_sub(1, Ordering::Release);
@@ -5581,15 +5685,15 @@ fn hw_events_drain() -> bool {
 fn hw_events_release_open(open_id: u32) {
     let mut t = HW_EVENTS.lock();
     for e in t.iter_mut() {
-        let mine = match *e {
-            HwEv::Pending { open_id: o, .. } => o == open_id,
-            HwEv::Done { open_id: o, .. } => {
+        let (mine, out) = match *e {
+            HwEv::Pending { open_id: o, out, .. } => (o == open_id, out),
+            HwEv::Done { open_id: o, out, .. } => {
                 if o == open_id { HW_DONE_N.fetch_sub(1, Ordering::Release); }
-                o == open_id
+                (o == open_id, out)
             }
-            HwEv::Free => false,
+            HwEv::Free => (false, 0),
         };
-        if mine { *e = HwEv::Free; }
+        if mine { *e = HwEv::Free; out_flip_signal(out); }
     }
 }
 
@@ -5691,7 +5795,7 @@ pub fn ext_frame_stats_take() -> ExtFrameStats {
 /// when a lock was busy and the fence hook should be called again.
 fn flip_fence_service() -> bool {
     let mut pend = match PENDING_FLIPS.try_lock() { Some(g) => g, None => return false };
-    let due = pend.front().map(|&(_, f, _, _)| f != 0 && crate::virtio_gpu::fence_done_lockfree(f)).unwrap_or(false);
+    let due = pend.front().map(|&(_, f, _, _, _)| f != 0 && crate::virtio_gpu::fence_done_lockfree(f)).unwrap_or(false);
     if !due { return true; }
     let mut ready = match READY_EVENTS.try_lock() { Some(g) => g, None => return false };
     let mut n = 0u64;
@@ -5700,10 +5804,11 @@ fn flip_fence_service() -> bool {
     let mut opens = [0u32; 8];
     let mut nopens = 0usize;
     let mut tags = 0u64;
-    while let Some(&(_, f, _, _)) = pend.front() {
+    while let Some(&(_, f, _, _, _)) = pend.front() {
         if f == 0 || !crate::virtio_gpu::fence_done_lockfree(f) { break; }
-        if let Some((blob, _, _, o)) = pend.pop_front() {
-            ready.push_back((o, blob));
+        if let Some((blob, _, _, o, out)) = pend.pop_front() {
+            if !flip_is_silent(&blob) { ready.push_back((o, blob)); }
+            out_flip_signal(out);
             if !opens[..nopens].contains(&o) {
                 if nopens < opens.len() { opens[nopens] = o; nopens += 1; }
                 else { tags |= drm_event_poll_tag(o); }
@@ -5999,6 +6104,7 @@ pub fn drm_tick() {
     // relaxed load when nothing is in flight, which is what keeps `idletest`'s
     // zero-idle-wake property intact on a build where v3d is never armed.
     v3d_tick();
+    out_flip_retry();
 
     let last = LAST_FLIP_DELIVER_TICK.load(Ordering::Relaxed);
     // One tick (~10 ms) since the last delivery. The throttle exists so an idle
@@ -6019,13 +6125,14 @@ pub fn drm_tick() {
     // lost) fence retirement under real GPU present latency.
     let now_ns = unsafe { arch_monotonic_ns() };
     let tick_due = match pend.front() {
-        Some(&(_, f, queued, _)) => f == 0 || now_ns.wrapping_sub(queued) >= FLIP_FALLBACK_NS,
+        Some(&(_, f, queued, _, _)) => f == 0 || now_ns.wrapping_sub(queued) >= FLIP_FALLBACK_NS,
         None => false,
     };
     if !tick_due { return; }
     let mut ready = match READY_EVENTS.try_lock() { Some(g) => g, None => return };
-    if let Some((blob, _, _, o)) = pend.pop_front() {
-        ready.push_back((o, blob));
+    if let Some((blob, _, _, o, out)) = pend.pop_front() {
+        if !flip_is_silent(&blob) { ready.push_back((o, blob)); }
+        out_flip_signal(out);
         drop(ready);
         drop(pend);
         LAST_FLIP_DELIVER_TICK.store(now, Ordering::Relaxed);
@@ -6060,7 +6167,13 @@ pub fn drm_has_events(open_id: u32) -> bool {
 /// hold up the queue behind it until the tick fallback.
 fn drm_events_release_open(open_id: u32) {
     crate::drm_vblank::release_open(open_id);
-    PENDING_FLIPS.lock().retain(|e| e.3 != open_id);
+    {
+        let mut pend = PENDING_FLIPS.lock();
+        let mut i = 0;
+        while i < pend.len() {
+            if pend[i].3 == open_id { let e = pend.remove(i); if let Some(e) = e { out_flip_signal(e.4); } } else { i += 1; }
+        }
+    }
     hw_events_release_open(open_id);
     READY_EVENTS.lock().retain(|e| e.0 != open_id);
 }
@@ -7867,6 +7980,7 @@ impl DrmDeviceInterface {
                 None => edid_blob() as u64,
             },
             PROP_IN_FENCE_FD => -1i64 as u64,
+            PROP_OUT_FENCE_PTR => 0,
             PROP_VRR_ENABLED => CRTC_VRR[(obj_id == DRM_CRTC2_ID) as usize].load(Ordering::Relaxed) as u64,
             PROP_CONN_CRTC_ID if two => {
                 if obj_id == DRM_CONNECTOR_ID { CONN_CRTC.load(Ordering::Relaxed) as u64 }
@@ -8158,6 +8272,11 @@ impl DrmDeviceInterface {
                         else { return Err(DriverError::InvalidParameter); }
                     }
                     PROP_VRR_CAPABLE | PROP_CONN_EDID => return Err(DriverError::InvalidParameter),
+                    // Validated and minted by the syscall layer (the pointer
+                    // is user memory, the fd is in its table); CRTC only.
+                    PROP_OUT_FENCE_PTR => {
+                        if obj != DRM_CRTC_ID && !(b_on && obj == DRM_CRTC2_ID) { return Err(DriverError::InvalidParameter); }
+                    }
                     PROP_ACTIVE if b_on && obj == DRM_CRTC2_ID => { touch_b = true; want_active_b = Some(val); }
                     PROP_MODE_ID if b_on && obj == DRM_CRTC2_ID => { touch_b = true; want_mode_b = Some(val); }
                     PROP_ACTIVE => {
@@ -8376,10 +8495,14 @@ impl DrmDeviceInterface {
         }
         // Its event cookie: allocated before anything is presented, so a
         // flip that latches at once has somewhere to complete to.
+        // OUT_FENCE_PTR rides the same cookie (a silent one when no event was
+        // asked): its fence signals where the event is delivered.
+        let out_a = if hw_flip.is_some() && touch_a { take_out_fence() } else { 0 };
+        let want_ev = flags & DRM_MODE_PAGE_FLIP_EVENT != 0;
         let hw_ev = match hw_flip {
-            Some(_) if touch_a && flags & DRM_MODE_PAGE_FLIP_EVENT != 0 => match ext_event_new(open_id, DRM_CRTC_ID, user_data) {
-                Some(c) => c,
-                None => return Err(DriverError::Errno(EBUSY)),
+            Some(_) if touch_a && (want_ev || out_a != 0) => match ext_event_new(open_id, DRM_CRTC_ID, user_data) {
+                Some(c) => { if out_a != 0 { ext_event_set_out(c, out_a, !want_ev); } c }
+                None => { out_flip_signal(out_a); return Err(DriverError::Errno(EBUSY)); }
             },
             _ => 0,
         };
@@ -8530,8 +8653,12 @@ impl DrmDeviceInterface {
                     _ => if old_conn_b.is_some() || want_active_b.is_some() { (p2.disable)() },
                 }
             }
-            let ev_b = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
-                ext_event_new(open_id, DRM_CRTC2_ID, user_data).ok_or(DriverError::Errno(EBUSY))?
+            let out_b = if !touch_a { take_out_fence() } else { 0 };
+            let ev_b = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_b != 0 {
+                match ext_event_new(open_id, DRM_CRTC2_ID, user_data) {
+                    Some(c) => { if out_b != 0 { ext_event_set_out(c, out_b, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
+                    None => { out_flip_signal(out_b); return Err(DriverError::Errno(EBUSY)); }
+                }
             } else { 0 };
             if fb_b {
                 let r = (p2.queue)(token_b, primary_b.src_x.unwrap_or(0), primary_b.src_y.unwrap_or(0), ev_b);
@@ -8559,7 +8686,9 @@ impl DrmDeviceInterface {
 
         // A commit that only reconfigured the cursor plane still owes the
         // client its completion event, otherwise smithay's frame loop stalls.
-        if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
+        let out_t = take_out_fence();
+        if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_t != 0 {
+            let silent = flags & DRM_MODE_PAGE_FLIP_EVENT == 0;
             // A backend present completed inside this ioctl: unfenced, the
             // tick delivers it (the synthetic vblank).
             let fence = if presented && !ext_presented {
@@ -8571,9 +8700,9 @@ impl DrmDeviceInterface {
             // a backend present or a commit that moved no pixels — is paced
             // by the synthetic 60 Hz vblank instead of the BSP tick.
             if fence == 0 && crate::gpu_kms::active() {
-                queue_ext_flip_event(open_id, DRM_CRTC_ID, user_data);
+                queue_ext_flip_event_out(open_id, DRM_CRTC_ID, user_data, out_t, silent);
             } else {
-                queue_flip_event(open_id, DRM_CRTC_ID, user_data, fence);
+                queue_flip_event_out(open_id, DRM_CRTC_ID, user_data, fence, out_t, silent);
             }
         }
         Ok(0)

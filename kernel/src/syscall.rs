@@ -13308,6 +13308,8 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     const DRM_IOCTL_MODE_ATOMIC: usize = 0xC03864BC;
     if cmd == DRM_IOCTL_MODE_ATOMIC && arg != 0 && validate_user_buf(arg, 56) {
         const PROP_IN_FENCE_FD: u32 = 53;
+        const PROP_OUT_FENCE_PTR: u32 = 63;
+        let mut out_ptr = 0usize;
         let rd32 = |a: usize| sched::uaccess::read_user::<u32>(a);
         let rd64 = |a: usize| sched::uaccess::read_user::<u64>(a);
         let (Some(nobj), Some(objs), Some(counts), Some(props), Some(vals)) =
@@ -13330,6 +13332,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             for _ in 0..(n as usize).min(64) {
                 let (Some(id), Some(val)) = (rd32(props as usize + 4 * k), rd64(vals as usize + 8 * k)) else { return -14 };
                 k += 1;
+                // OUT_FENCE_PTR (CRTC): the first non-null pointer is served below.
+                if id == PROP_OUT_FENCE_PTR {
+                    if out_ptr == 0 { out_ptr = val as usize; }
+                    continue;
+                }
                 if id != PROP_IN_FENCE_FD { continue; }
                 let in_fd = val as i64 as i32;
                 if in_fd == -1 { continue; }
@@ -13365,6 +13372,59 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             staged.sort_unstable();
             staged.dedup();
             drivers::drm_device_interface::stage_in_fence(&drivers::syncobj_core::Fence::from_ids(staged));
+        }
+        // OUT_FENCE_PTR, as Linux: the pointer is written -1 first (EFAULT if
+        // it is bad, before anything is committed); a TEST_ONLY commit stops
+        // there, otherwise a sync_file fd is minted and stored once the
+        // commit is accepted. The driver signals it where the flip's event
+        // is delivered; a commit that had no flip to hang it on signals it
+        // here at once. A failed commit closes it and leaves -1.
+        if out_ptr != 0 {
+            if !validate_user_buf(out_ptr, 4) || !sched::uaccess::write_user(out_ptr, -1i32) {
+                drivers::drm_device_interface::clear_in_fence();
+                return -14;
+            }
+            if !test_only {
+                const EFD_CLOEXEC: u64 = 0x8_0000;
+                let efd_msg = make_vfs_msg(vfs::VFS_EVENTFD, &[0u64, EFD_CLOEXEC]);
+                let efd = vfs_reply_val(&vfs::handle(&efd_msg, pid));
+                if efd < 0 {
+                    drivers::drm_device_interface::clear_in_fence();
+                    return efd;
+                }
+                let token = drivers::sync_file::new_token();
+                vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_SYNC_FILE, token, user_backtrace(frame_ptr));
+                let slot = match vfs::vfs_get_node_kind(pid, efd as usize) {
+                    Some(vfs::VnodeKind::EventFd { slot }) => slot,
+                    _ => {
+                        let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
+                        let _ = vfs::handle(&close_msg, pid);
+                        drivers::drm_device_interface::clear_in_fence();
+                        return -22;
+                    }
+                };
+                fn out_fence_signal(token: u64) -> bool { vfs::eventfd_slot_signal_unref(token as usize) }
+                drivers::drm_device_interface::set_out_fence_signaller(out_fence_signal);
+                vfs::eventfd_slot_ref(slot);
+                drivers::drm_device_interface::stage_out_fence(slot as u64);
+                let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+                let rc = vfs_reply_val(&vfs::handle(&msg, pid));
+                if let Some(s) = drivers::drm_device_interface::unstage_out_fence() {
+                    vfs::eventfd_slot_signal(s as usize);
+                    vfs::eventfd_slot_unref(s as usize);
+                }
+                if rc < 0 {
+                    let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
+                    let _ = vfs::handle(&close_msg, pid);
+                    return rc;
+                }
+                if !sched::uaccess::write_user(out_ptr, efd as i32) {
+                    let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
+                    let _ = vfs::handle(&close_msg, pid);
+                    return -14;
+                }
+                return rc;
+            }
         }
     }
     const DRM_IOCTL_VIRTGPU_EXECBUFFER: usize = 0xC0406442;
