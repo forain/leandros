@@ -4929,8 +4929,62 @@ static void nscd_suite(void) {
     report("nscd_connect_missing_setuid", nscd_in_child(nscd_suid));
 }
 
+/* ── nsrun: symlinks into VFS-served trees (/run, /tmp), root and mount ns ── */
+static int nsrun_probe(const char *tag, int rw) {
+    char b[160]; struct stat st; int bad = 0;
+    int fd;
+    if (stat("/var/run/nsrun_f", &st) || (fd = open("/var/run/nsrun_f", O_RDONLY)) < 0) { printf("  nsrun %s: /var/run/nsrun_f: %s\n", tag, strerror(errno)); bad++; } else close(fd);
+    if (stat("/var/nsrun_l1", &st) || (fd = open("/var/nsrun_l1", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs link -> /run: %s\n", tag, strerror(errno)); bad++; } else close(fd);
+    if (stat("/var/nsrun_l2", &st) || (fd = open("/var/nsrun_l2", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs link -> /tmp: %s\n", tag, strerror(errno)); bad++; } else close(fd);
+    if (stat("/var/nsrun_ld/f", &st) || (fd = open("/var/nsrun_ld/f", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs dir link -> /tmp/d: %s\n", tag, strerror(errno)); bad++; } else close(fd);
+    if (rw) {
+    if ((fd = open("/var/run/nsrun_c", O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { printf("  nsrun %s: create /var/run/nsrun_c: %s\n", tag, strerror(errno)); bad++; }
+    else { close(fd); if (stat("/run/nsrun_c", &st)) { printf("  nsrun %s: created file not in /run\n", tag); bad++; } if (unlink("/var/run/nsrun_c")) { printf("  nsrun %s: unlink via /var/run: %s\n", tag, strerror(errno)); bad++; } }
+    if (mkdir("/var/run/nsrun_dd", 0755) || rmdir("/var/run/nsrun_dd")) { printf("  nsrun %s: mkdir/rmdir via /var/run: %s\n", tag, strerror(errno)); bad++; }
+    if (rename("/var/run/nsrun_f", "/var/run/nsrun_f2") || rename("/run/nsrun_f2", "/run/nsrun_f")) { printf("  nsrun %s: rename via /var/run: %s\n", tag, strerror(errno)); bad++; }
+    }
+    ssize_t n = readlink("/var/nsrun_l1", b, sizeof b - 1);
+    if (n != (ssize_t)strlen("/run/nsrun_f") || strncmp(b, "/run/nsrun_f", n)) { printf("  nsrun %s: readlink l1 = %zd\n", tag, n); bad++; }
+    if (lstat("/var/nsrun_l2", &st) || !S_ISLNK(st.st_mode)) { printf("  nsrun %s: lstat l2 not a link\n", tag); bad++; }
+    return bad;
+}
+static int nsrun_ns_child(int m) { (void)m; if (unshare(CLONE_NEWNS) != 0) return 2; mount_(NULL, "/", NULL, (1UL << 15) | M_REC); return nsrun_probe("mntns", 1) ? 1 : 0; }
+static int nsrun_usr_child(int m) { (void)m; if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 2; return nsrun_probe("userns", 0) ? 1 : 0; }
+/* A namespace with a bind mount and a pivoted-style view: /var bound elsewhere, tmpfs mounted. */
+static int nsrun_bind_child(int m) {
+    (void)m;
+    if (unshare(CLONE_NEWNS) != 0) return 2;
+    mount_(NULL, "/", NULL, (1UL << 15) | M_REC);
+    mkdir("/tmp/nsrun_v", 0755);
+    if (mount_("/var", "/tmp/nsrun_v", NULL, M_BIND) != 0) return 3;
+    struct stat st; int fd, bad = 0;
+    if (stat("/tmp/nsrun_v/run/nsrun_f", &st) || (fd = open("/tmp/nsrun_v/run/nsrun_f", O_RDONLY)) < 0) { printf("  nsrun bind: /tmp/nsrun_v/run/nsrun_f: %s\n", strerror(errno)); bad++; } else close(fd);
+    if (stat("/tmp/nsrun_v/nsrun_l1", &st) || (fd = open("/tmp/nsrun_v/nsrun_l1", O_RDONLY)) < 0) { printf("  nsrun bind: link via bind: %s\n", strerror(errno)); bad++; } else close(fd);
+    if (mount_("tmpfs", "/mnt", "tmpfs", 0) == 0) { if (nsrun_probe("tmpfs-mnt", 1)) bad++; }
+    return bad ? 1 : 0;
+}
+static int nsrun_root_child(int m) { (void)m; return nsrun_probe("root", 1) ? 1 : 0; }
+static void nsrun_suite(void) {
+    int fd;
+    mkdir("/tmp/nsrun_d", 0755);
+    if ((fd = open("/run/nsrun_f", O_WRONLY | O_CREAT, 0644)) >= 0) close(fd);
+    if ((fd = open("/tmp/nsrun_z", O_WRONLY | O_CREAT, 0644)) >= 0) close(fd);
+    if ((fd = open("/tmp/nsrun_d/f", O_WRONLY | O_CREAT, 0644)) >= 0) close(fd);
+    unlink("/var/nsrun_l1"); unlink("/var/nsrun_l2"); unlink("/var/nsrun_ld");
+    int ok = symlink("/run/nsrun_f", "/var/nsrun_l1") == 0 && symlink("/tmp/nsrun_z", "/var/nsrun_l2") == 0
+          && symlink("/tmp/nsrun_d", "/var/nsrun_ld") == 0;
+    if (!ok) printf("  nsrun setup symlink: %s\n", strerror(errno));
+    report("nsrun_root_ns", ok && nscd_in_child(nsrun_root_child));
+    report("nsrun_mount_ns", ok && nscd_in_child(nsrun_ns_child));
+    report("nsrun_user_mount_ns", ok && nscd_in_child(nsrun_usr_child));
+    report("nsrun_bind_mount_ns", ok && nscd_in_child(nsrun_bind_child));
+    unlink("/var/nsrun_l1"); unlink("/var/nsrun_l2"); unlink("/var/nsrun_ld");
+    unlink("/run/nsrun_f"); unlink("/tmp/nsrun_z"); unlink("/tmp/nsrun_d/f"); rmdir("/tmp/nsrun_d");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
@@ -4972,6 +5026,7 @@ int main(int argc, char **argv) {
     bindpin_suite();
     tmpfs_ino_suite();
     nscd_suite();
+    nsrun_suite();
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
 }

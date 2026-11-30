@@ -470,6 +470,7 @@ SUITES = {
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
     "mnt": ["/bin/mnttest"],
+    "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest"],
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],

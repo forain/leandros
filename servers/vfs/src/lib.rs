@@ -5250,15 +5250,18 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let was_strict = sched::strict_links();
         let mut attempt = 0;
         let mut redirects = 0u32;
-        // A filesystem answered LINK_REDIRECT_ERR: the (single) path argument
-        // continues at this absolute VFS-served path. NUL-terminated.
-        let mut redir: Option<Vec<u8>> = None;
+        // A filesystem answered LINK_REDIRECT_ERR: a path argument continues at
+        // this absolute VFS-served path. NUL-terminated; one slot per argument
+        // (rename/link may need either, or both, redirected).
+        let mut redir: [Option<Vec<u8>>; 2] = [None, None];
         let out = loop {
             let mut b0: Vec<u8> = Vec::new();
             let mut b1: Vec<u8> = Vec::new();
             let mut m = *msg;
-            if let (Some(rp), Some((i, _)), None) = (&redir, p0, p1) {
-                m.data[i * 8..i * 8 + 8].copy_from_slice(&(rp.as_ptr() as u64).to_le_bytes());
+            for (k, sp) in [p0, p1].iter().enumerate() {
+                if let (Some(rp), Some((i, _))) = (&redir[k], sp) {
+                    m.data[i * 8..i * 8 + 8].copy_from_slice(&(rp.as_ptr() as u64).to_le_bytes());
+                }
             }
             let (mut i0, mut i1): (Option<u32>, Option<u32>) = (None, None);
             let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0) {
@@ -5278,27 +5281,58 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             let me = sched::current_pid();
             if !b0.is_empty() { mnt::callctx_clear(me, b0.as_ptr() as usize); }
             if !b1.is_empty() { mnt::callctx_clear(me, b1.as_ptr() as usize); }
+            // One operand of a rename/link was redirected into a VFS-served tree while the
+            // other still names an f2fs path through a link into one: the mismatch reads as
+            // EXDEV. Resolve the other operand's parent the same way, then retry.
+            if reply_val(&r) == -18 && p1.is_some() && matches!(msg.tag, VFS_RENAME | VFS_LINK)
+                && redir.iter().any(|x| x.is_some()) && redirects < 8
+            {
+                let mut moved = false;
+                for (k, sp) in [p0, p1].iter().enumerate() {
+                    let Some((i, _)) = sp else { continue };
+                    if redir[k].is_some() { continue; }
+                    let Some((v, l)) = read_cstr_raw(arg(msg, *i) as usize) else { continue };
+                    let cur = normalize_abs_floor(&v[..l], 1);
+                    let parent = match inotify_split(&cur) { Some((pp, _)) => pp.to_vec(), None => continue };
+                    let mut z = parent;
+                    z.push(0);
+                    let mut st = [0u8; STAT_SIZE];
+                    if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
+                    if let Some(t) = sched::link_redirect_take() {
+                        sched::link_redirect_set(&t.0, &t.1);
+                        if let Some(mut n) = link_redirect_next(&cur) { n.push(0); redir[k] = Some(n); moved = true; }
+                    }
+                }
+                if moved { redirects += 1; continue; }
+            }
             if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 {
                 let taken = sched::link_redirect_take();
                 redirects += 1;
-                // The path argument now: the original, or the previous redirect.
-                let cur: Option<Vec<u8>> = match (&redir, p0) {
-                    (Some(rp), _) => Some(rp[..rp.len() - 1].to_vec()),
-                    (None, Some((i, _))) => read_cstr_raw(arg(msg, i) as usize)
-                        .map(|(v, l)| normalize_abs_floor(&v[..l], 1)),
-                    _ => None,
-                };
-                let next = match (taken, cur) {
-                    (Some(t), Some(cur)) if p1.is_none() && redirects <= 8 => {
+                let mut moved = false;
+                if let (Some(t), true) = (taken, redirects <= 8) {
+                    // Which argument did the walk belong to? The first whose current
+                    // path carries the walked prefix (a one-path op has only one).
+                    for (k, sp) in [p0, p1].iter().enumerate() {
+                        let Some((i, _)) = sp else { continue };
+                        // The path argument now: the original, or the previous redirect.
+                        let cur: Vec<u8> = match &redir[k] {
+                            Some(rp) => rp[..rp.len() - 1].to_vec(),
+                            None => match read_cstr_raw(arg(msg, *i) as usize) {
+                                Some((v, l)) => normalize_abs_floor(&v[..l], 1),
+                                None => continue,
+                            },
+                        };
                         sched::link_redirect_set(&t.0, &t.1);
-                        link_redirect_next(&cur)
+                        if let Some(mut n) = link_redirect_next(&cur) {
+                            n.push(0);
+                            redir[k] = Some(n);
+                            moved = true;
+                            break;
+                        }
                     }
-                    _ => None,
-                };
-                match next {
-                    Some(mut n) => { n.push(0); redir = Some(n); continue; }
-                    None => r = err_reply(if redirects > 8 { -40 } else { -2 }),
                 }
+                if moved { continue; }
+                r = err_reply(if redirects > 8 { -40 } else { -2 });
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
                 attempt += 1;
