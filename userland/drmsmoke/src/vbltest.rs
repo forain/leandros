@@ -454,7 +454,12 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
         // the flip is, signalled with the event, as Linux. Needs drm.syncfile=1.
         let (sh, imp_errno) = syncobj_import(fd, ofd);
         let imp_gate_closed = sh == 0 && imp_errno == 38;
-        let pend_ok = fence_early || ev_early || sh == 0 || syncobj_wait(fd, sh, 0) == 62;
+        // A slow guest (TCG) can let the flip land between the polls above and the wait:
+        // a signalled wait only counts when the fence fd reads signalled afterwards.
+        let pend_ok = fence_early || ev_early || sh == 0 || {
+            let w = syncobj_wait(fd, sh, 0);
+            w == 62 || (w == 0 && readable_now(ofd, 0))
+        };
         let ev = read_ev(fd, 1000);
         report(b"outfence_event_arrives", matches!(ev, Some((2, _, _, _))), &mut f);
         report(b"outfence_signals_with_event", readable_now(ofd, 1000), &mut f);
