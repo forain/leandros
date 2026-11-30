@@ -1562,6 +1562,46 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
     let _ = read_event(cfd, 1500);
     if sfd >= 0 { close(sfd); }
     if ofd >= 0 { close(ofd); }
+
+    // 10. The open that queued a fenced flip closes with the flip still waiting
+    //     for its in-fence (the fb belongs to another open, so it survives):
+    //     Linux keeps the commit, so the out fence is NOT signalled at close
+    //     but when the flip completes after the in-fence; no slot leaks.
+    let _ = io(cfd, DRM_IOCTL_DROP_MASTER, &mut dummy);
+    let cfd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    report(b"infence_close_open2_master", cfd2 >= 0 && io(cfd2, DRM_IOCTL_SET_MASTER, &mut dummy).is_ok());
+    if cfd2 >= 0 {
+        let sfd = pending_fence_fd(rfd);
+        let mut ofd: i32 = -2;
+        let r = atomic_out(cfd2, PLANE_PRIMARY, &with(fb1, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x61, &mut ofd);
+        report(b"infence_close_commit_ok", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
+        // The console hand-off at the scanout owner's close would drop the
+        // flip (that is its own, tested, signal point): hand master and the
+        // scanout claim to the surviving open first (DIRTYFB claims it).
+        let _ = io(cfd2, DRM_IOCTL_DROP_MASTER, &mut dummy);
+        let _ = io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy);
+        let mut dc = [0u64; 3];
+        dc[0] = fb1 as u64;
+        let rb = io(cfd, 0xC018_64B1, &mut dc);
+        report(b"infence_close_other_claims", rb.is_ok());
+        let _ = io(cfd, DRM_IOCTL_DROP_MASTER, &mut dummy);
+        let sfd_at_close = fd_signalled(sfd);
+        close(cfd2);
+        let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
+        let early = poll(&mut p, 1, 60) > 0;
+        // (Slow TCG: the in-fence may already be done; then the out fence may too.)
+        report(b"infence_close_not_signalled_at_close", !early || sfd_at_close);
+        let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
+        let late = poll(&mut p, 1, 3000) > 0;
+        report(b"infence_close_signals_at_flip", late && fd_signalled(sfd));
+        out(b"close: early="); out_num(early as u64, false); out(b" late="); out_num(late as u64, false);
+        out(b" sfd="); out_num(fd_signalled(sfd) as u64, false); out(b" ofd="); out_num(ofd as u64, false); out(b"\n");
+        if sfd >= 0 { close(sfd); }
+        if ofd >= 0 { close(ofd); }
+    }
+    let _ = io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy);
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb1, -1), FLIP_EVENT | ATOMIC_NONBLOCK, 0x62);
+    report(b"infence_close_no_slot_leak", r.is_ok() && matches!(read_event(cfd, 3000), Some((2, 0x62, _))));
     close(cfd);
     FAILS
 }

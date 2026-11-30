@@ -5745,15 +5745,24 @@ fn hw_events_drain() -> bool {
 fn hw_events_release_open(open_id: u32) {
     let mut t = HW_EVENTS.lock();
     for e in t.iter_mut() {
-        let (mine, out) = match *e {
-            HwEv::Pending { open_id: o, out, .. } => (o == open_id, out),
-            HwEv::Done { open_id: o, out, .. } => {
-                if o == open_id { HW_DONE_N.fetch_sub(1, Ordering::Release); }
-                (o == open_id, out)
+        match *e {
+            HwEv::Pending { cookie, open_id: o, crtc_id, user_data, out, .. } if o == open_id => {
+                if out != 0 {
+                    // The flip outlives the open: keep the slot with its event
+                    // dropped; the out fence signals when the backend
+                    // completes (or drops) the flip, never at close.
+                    *e = HwEv::Pending { cookie, open_id: o, crtc_id, user_data, out, silent: true };
+                } else {
+                    *e = HwEv::Free;
+                }
             }
-            HwEv::Free => (false, 0),
-        };
-        if mine { *e = HwEv::Free; out_flip_signal(out); }
+            HwEv::Done { open_id: o, out, .. } if o == open_id => {
+                HW_DONE_N.fetch_sub(1, Ordering::Release);
+                *e = HwEv::Free;
+                out_flip_signal(out);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -6231,7 +6240,17 @@ fn drm_events_release_open(open_id: u32) {
         let mut pend = PENDING_FLIPS.lock();
         let mut i = 0;
         while i < pend.len() {
-            if pend[i].3 == open_id { let e = pend.remove(i); if let Some(e) = e { out_flip_signal(e.4); } } else { i += 1; }
+            if pend[i].3 == open_id {
+                if pend[i].4 != 0 {
+                    // The commit outlives the open (Linux keeps it): the entry
+                    // stays queued with its event dropped (silent) and its out
+                    // fence signals when the flip completes, in queue order.
+                    pend[i].0[4] = 0;
+                    i += 1;
+                } else {
+                    pend.remove(i);
+                }
+            } else { i += 1; }
         }
     }
     hw_events_release_open(open_id);
