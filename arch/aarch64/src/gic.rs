@@ -715,9 +715,12 @@ fn enable_spi_configured(id: u32, edge: bool) {
         gicd_set_byte_field(GICD_IPRIORITYR, id, IRQ_PRIORITY);
         if is_v3() {
             // ARE=1: ITARGETSR is ignored; IROUTER carries the target affinity.
-            gicd_w64(GICD_IROUTER + id as usize * 8, BSP_ROUTE.load(Ordering::Relaxed));
+            let any = spi_is_any(id);
+            gicd_w64(GICD_IROUTER + id as usize * 8, if any { 1u64 << 31 } else { BSP_ROUTE.load(Ordering::Relaxed) });
         } else {
-            gicd_set_byte_field(GICD_ITARGETSR,  id, v2_iface_mask(0));
+            // A requested any-CPU route survives a re-enable.
+            let m = if spi_is_any(id) { v2_all_iface_mask() } else { v2_iface_mask(0) };
+            gicd_set_byte_field(GICD_ITARGETSR, id, m);
         }
         dsb_st();
         gicd_w32(GICD_ISENABLER0 + (id as usize / 32) * 4, 1 << (id % 32));
@@ -730,18 +733,44 @@ fn enable_spi_configured(id: u32, edge: bool) {
 /// `IROUTER` Interrupt_Routing_Mode (any participating PE).
 pub fn set_spi_any_cpu(id: u32) {
     if id < 32 || (id as usize) >= NUM_IRQS { return; }
+    ANY_SPI[id as usize / 32].fetch_or(1 << (id % 32), Ordering::Relaxed);
     unsafe {
         if is_v3() {
             gicd_w64(GICD_IROUTER + id as usize * 8, 1u64 << 31);
         } else {
-            let mut m = 0u32;
-            for c in 0..sched::MAX_CPUS.min(8) {
-                m |= V2_IFACE[c].load(Ordering::Relaxed) as u32;
-            }
-            if m == 0 { m = v2_iface_mask(0); }
-            gicd_set_byte_field(GICD_ITARGETSR, id, m);
+            gicd_set_byte_field(GICD_ITARGETSR, id, v2_all_iface_mask());
         }
         dsb_st();
+    }
+}
+
+/// SPIs whose route was requested as any-CPU (kept across enable and re-applied
+/// when a CPU interface comes online).
+static ANY_SPI: [core::sync::atomic::AtomicU32; NUM_IRQS / 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; NUM_IRQS / 32];
+
+fn spi_is_any(id: u32) -> bool {
+    ANY_SPI[id as usize / 32].load(Ordering::Relaxed) & (1 << (id % 32)) != 0
+}
+
+/// Union of every recorded GICv2 CPU interface mask (boot CPU if none).
+fn v2_all_iface_mask() -> u32 {
+    let mut m = 0u32;
+    for c in 0..sched::MAX_CPUS.min(8) {
+        m |= V2_IFACE[c].load(Ordering::Relaxed) as u32;
+    }
+    if m == 0 { m = v2_iface_mask(0); }
+    m
+}
+
+/// A CPU interface came online: widen every any-CPU SPI's GICv2 target list.
+unsafe fn v2_reapply_any_routes() {
+    let m = v2_all_iface_mask();
+    for w in 1..NUM_IRQS / 32 {
+        let bits = ANY_SPI[w].load(Ordering::Relaxed);
+        for b in 0..32 {
+            if bits & (1 << b) != 0 { gicd_set_byte_field(GICD_ITARGETSR, (w * 32 + b) as u32, m); }
+        }
     }
 }
 
@@ -1162,6 +1191,7 @@ pub fn init_cpu_interface() {
     gich_quiesce_if_present();
     unsafe {
         record_v2_iface();
+        v2_reapply_any_routes();
         // Banked per-CPU enables: virtual timer PPI 27 + reschedule SGI 1.
         gicd_w32(GICD_ISENABLER0, (1 << ppi_virt_timer()) | (1 << SGI_RESCHED) | KVM_ENABLE_MASK);
 

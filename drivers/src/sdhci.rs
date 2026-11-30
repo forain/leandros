@@ -430,7 +430,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -438,7 +438,10 @@ pub fn proc_text() -> Option<alloc::string::String> {
         SD_IRQ_MISSES.load(Ordering::Relaxed), SD_PARK_NS.load(Ordering::Relaxed) / 1000,
         SD_SLEEPS.load(Ordering::Relaxed), SD_SLEEP_NS.load(Ordering::Relaxed) / 1000, SD_SPIN_HITS.load(Ordering::Relaxed),
         SD_WAKE_NS.load(Ordering::Relaxed) / 1000 / SD_WAKE_N.load(Ordering::Relaxed).max(1),
-        SD_WAKE_MAX_NS.load(Ordering::Relaxed) / 1000, SD_ATOMIC_POLLS.load(Ordering::Relaxed)))
+        SD_WAKE_MAX_NS.load(Ordering::Relaxed) / 1000, SD_ATOMIC_POLLS.load(Ordering::Relaxed),
+        PH_SPANS.load(Ordering::Relaxed), PH_COPY_NS.load(Ordering::Relaxed) / 1000, PH_SETUP_NS.load(Ordering::Relaxed) / 1000,
+        PH_CMD_NS.load(Ordering::Relaxed) / 1000, PH_WAIT_NS.load(Ordering::Relaxed) / 1000, PH_SPIN_NS.load(Ordering::Relaxed) / 1000,
+        PH_IRQ_NS.load(Ordering::Relaxed) / 1000))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -569,12 +572,14 @@ impl SdhciDevice {
         let arg = if self.high_capacity { sector as u32 } else { (sector * SECTOR_SIZE as u64) as u32 };
         let cmd = if is_write { CMD_WRITE_MULTIPLE_BLOCK } else { CMD_READ_MULTIPLE_BLOCK };
 
+        let p0 = sched::monotonic_ns();
         if is_write {
             core::ptr::copy_nonoverlapping(buf as *const u8, bvirt as *mut u8, len);
             mm::dma_cache::clean_range(bvirt, len);
         } else {
             mm::dma_cache::invalidate_range(bvirt, len);
         }
+        let p1 = sched::monotonic_ns();
         // Descriptor table: one 8-byte entry (attr u16, length u16, address u32)
         // per 4 KiB page, END on the last.
         let nd = (len + ADMA_DESC_BYTES - 1) / ADMA_DESC_BYTES;
@@ -598,13 +603,22 @@ impl SdhciDevice {
             | if is_write { 0 } else { TM_DIR_READ };
         self.w16(REG_TRANSFER_MODE, tm);
 
-        let mut ok = self.send_command(cmd, arg, RESP_48, true, true, true).is_some()
-            && self.wait_normal_int(NI_XFER_COMPLETE);
+        let p2 = sched::monotonic_ns();
+        let mut ok = self.send_command(cmd, arg, RESP_48, true, true, true).is_some();
+        let p3 = sched::monotonic_ns();
+        ok = ok && self.wait_normal_int(NI_XFER_COMPLETE);
+        let p4 = sched::monotonic_ns();
         if ok && self.r8(REG_ADMA_ERROR) & 0b111 != 0 { ok = false; }
         if ok && !is_write {
             mm::dma_cache::invalidate_range(bvirt, len);
             core::ptr::copy_nonoverlapping(bvirt as *const u8, buf, len);
         }
+        let p5 = sched::monotonic_ns();
+        PH_SPANS.fetch_add(1, Ordering::Relaxed);
+        PH_COPY_NS.fetch_add((p1 - p0) + (p5 - p4), Ordering::Relaxed);
+        PH_SETUP_NS.fetch_add(p2 - p1, Ordering::Relaxed);
+        PH_CMD_NS.fetch_add(p3 - p2, Ordering::Relaxed);
+        PH_WAIT_NS.fetch_add(p4 - p3, Ordering::Relaxed);
         // Leave Host Control 1 with SDMA selected, as PIO transfers expect.
         let hc = self.r8(REG_HOST_CONTROL1);
         self.w8(REG_HOST_CONTROL1, hc & !HC1_DMA_MASK);
@@ -755,6 +769,15 @@ static SD_ATOMIC_POLLS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 static SD_WAKE_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SD_WAKE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SD_WAKE_MAX_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Per-phase time (ns) inside ADMA spans: bounce copy + cache ops, descriptor/setup, command send,
+/// transfer wait (spin part / total), and the span count.
+static PH_COPY_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_SETUP_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_CMD_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_SPIN_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_SPANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PH_IRQ_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// `monotonic_ns` at the last handler run (wake-latency origin).
 static SD_IRQ_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Longest park sequence per wait before handing back to the poll loop.
@@ -772,6 +795,7 @@ fn irq_usable() -> bool {
 
 extern "C" fn sdhci_irq(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let h0 = sched::monotonic_ns();
     let b = mm::phys_to_virt(SDHCI_BASE);
     unsafe {
         ((b + REG_NORMAL_SIGNAL_ENABLE) as *mut u16).mmio_write(0);
@@ -782,6 +806,7 @@ extern "C" fn sdhci_irq(_ctx: usize) -> crate::kenv::irq::IrqReturn {
     SD_DONE.up();
     let m = WAITING_CPUS.load(SeqCst);
     if m != 0 { crate::kenv::ipi::kick_cpus(m); }
+    PH_IRQ_NS.fetch_add(sched::monotonic_ns().saturating_sub(h0), Relaxed);
     crate::kenv::irq::IrqReturn::Handled
 }
 
@@ -870,7 +895,10 @@ impl SdhciDevice {
             }
             if status & bits == bits {
                 self.w16(REG_NORMAL_INT_STATUS, bits);
-                if use_irq && !irq_tried { SD_SPIN_HITS.fetch_add(1, Ordering::Relaxed); }
+                if use_irq && !irq_tried {
+                    SD_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+                    PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
+                }
                 return true;
             }
             spins += 1;
@@ -880,6 +908,7 @@ impl SdhciDevice {
                 // simply re-reads it whatever ended the park (IRQ, tick, or
                 // the bounded timeout, after which the poll below carries on).
                 irq_tried = true;
+                PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
                 self.irq_wait(bits);
                 continue;
             }
