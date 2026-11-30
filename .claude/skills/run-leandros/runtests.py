@@ -110,16 +110,39 @@ import tempfile
 import time
 
 os.environ.setdefault("LEANDROS_RUN_ID", "runtests")
+def pick_hostfwd_port(salt=""):
+    """A host port for an auto-picked hostfwd rule. Below the ephemeral range
+    (32768+, where outgoing connections and other QEMU forwards land), starting
+    at a slot/run-specific offset so concurrent runs rarely probe the same port,
+    and bind-checked on 127.0.0.1."""
+    import hashlib
+    import socket as _s
+    key = f"{os.path.realpath(os.environ.get('REPO', os.getcwd()))}|{os.environ.get('LEANDROS_RUN_ID', '')}|{salt}"
+    base = int.from_bytes(hashlib.sha256(key.encode()).digest()[:4], "big") % 12000
+    for i in range(12000):
+        port = 20000 + (base + i) % 12000
+        sk = _s.socket()
+        try:
+            sk.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            pass
+        finally:
+            sk.close()
+    raise RuntimeError("no free hostfwd port")
+
+
+def set_auto_hostfwd(salt=""):
+    hp = pick_hostfwd_port(salt)
+    os.environ["PODBRIDGE_HOSTFWD_PORT"] = str(hp)
+    os.environ["LEANDROS_HOSTFWD"] = f"tcp:127.0.0.1:{hp}-:18081"
+    os.environ["RUNTESTS_AUTO_HOSTFWD"] = "1"
+
+
 if any("podbridge" in a for a in sys.argv[1:]):
     # podbridgetest publish_ext: a host port unique per run (a fixed one made concurrent runs collide).
     if "LEANDROS_HOSTFWD" not in os.environ:
-        import socket as _s
-        _sk = _s.socket()
-        _sk.bind(("127.0.0.1", 0))
-        _hp = _sk.getsockname()[1]
-        _sk.close()
-        os.environ["PODBRIDGE_HOSTFWD_PORT"] = str(_hp)
-        os.environ["LEANDROS_HOSTFWD"] = f"tcp:127.0.0.1:{_hp}-:18081"
+        set_auto_hostfwd()
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = os.path.join(HERE, "driver.py")
@@ -927,11 +950,35 @@ def private_images(env, arch):
     return d
 
 
+HOSTFWD_CLASH = "Could not set up host forwarding rule"
+
+
+def _qemu_stderr_tail():
+    try:
+        with open(driver.QEMU_STDERR_LOG, "rb") as ef:
+            return ef.read()[-2048:].decode(errors="replace")
+    except OSError:
+        return ""
+
+
 def boot_and_login(arch, mode, gpu, scale, run):
-    """Start runtests' VM and log in as root (2 attempts). True when it is up."""
+    """Start runtests' VM and log in as root (2 attempts). True when it is up.
+    A hostfwd port clash (another run took the auto-picked port between the
+    pick and QEMU's bind) re-picks the port and relaunches, up to 5 times,
+    without using up a normal attempt."""
     start = [sys.executable, DRV, "start", arch, mode] + ([f"--{gpu}"] if gpu != "none" else [])
-    for attempt in range(2):
+    attempt = 0
+    clashes = 0
+    while attempt < 2:
         r = subprocess.run(start, capture_output=True, text=True, errors="replace", timeout=900)
+        if (r.returncode != 0 and clashes < 5 and os.environ.get("RUNTESTS_AUTO_HOSTFWD")
+                and HOSTFWD_CLASH in (r.stdout + r.stderr + _qemu_stderr_tail())):
+            clashes += 1
+            print(f"run {run}: [harness] hostfwd port clash, retrying with new ports", flush=True)
+            subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+            set_auto_hostfwd(str(clashes))
+            continue
+        attempt += 1
         if r.returncode == 0:
             lg = subprocess.run([sys.executable, DRV, "login", "root", "root",
                                  str(int(60 * scale))],
@@ -1072,6 +1119,9 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
         os.makedirs(os.path.join(sd, "tmp"), exist_ok=True)
         # a private TMPDIR on the data disk: host scripts' mkdtemp images no longer land on the (often full) tmpfs /tmp
         env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-s{j}", FFSESSION_OUT=sd, RUNTESTS_EVIDENCE_CAP=str(EV_CAP // max(1, len(bins))), TMPDIR=os.path.join(sd, "tmp"))
+        if env.get("RUNTESTS_AUTO_HOSTFWD"):  # each shard picks its own port (a shared one made shards clash)
+            for k_ in ("LEANDROS_HOSTFWD", "PODBRIDGE_HOSTFWD_PORT", "RUNTESTS_AUTO_HOSTFWD"):
+                env.pop(k_, None)
         argv = [sys.executable, os.path.join(tree, ".claude", "skills", "run-leandros", "runtests.py"), arch, tag,
                 "--timeout", str(base_timeout), "--mode", mode, "--gpu", gpu, "--repeat", str(repeat)]
         if cmdline is not None:
