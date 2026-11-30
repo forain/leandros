@@ -68,6 +68,29 @@ fn report(name: &[u8], ok: bool, fails: &mut u32) {
     if !ok { *fails += 1; }
 }
 
+/// Import a sync file into a fresh syncobj: (handle, errno); handle 0 on failure.
+fn syncobj_import(fd: c_int, sync_fd: c_int) -> (u32, c_int) {
+    unsafe {
+        let mut c = [0u32; 2];
+        if ioctl(fd, 0xC008_64BF as c_ulong, c.as_mut_ptr()) != 0 { return (0, *__errno_location()); }
+        let mut h = [c[0], 1u32 /* IMPORT_SYNC_FILE */, sync_fd as u32, 0u32];
+        if ioctl(fd, 0xC010_64C2 as c_ulong, h.as_mut_ptr()) != 0 { return (0, *__errno_location()); }
+        (c[0], 0)
+    }
+}
+
+/// Syncobj wait with a relative timeout in ms (0 = poll): 0 signalled, else errno (62 = ETIME).
+fn syncobj_wait(fd: c_int, handle: u32, ms: u64) -> c_int {
+    unsafe {
+        let hs = [handle];
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&(hs.as_ptr() as u64).to_ne_bytes());
+        raw[8..16].copy_from_slice(&(if ms == 0 { 0 } else { mono_ns() + ms * 1_000_000 }).to_ne_bytes());
+        raw[16..20].copy_from_slice(&1u32.to_ne_bytes());
+        if ioctl(fd, 0xC020_64C3 as c_ulong, raw.as_mut_ptr()) == 0 { 0 } else { *__errno_location() }
+    }
+}
+
 fn mono_ns() -> u64 {
     let mut ts = Timespec::default();
     unsafe { clock_gettime(1, &mut ts); }
@@ -427,9 +450,21 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
         let fence_early = readable_now(ofd, 0);
         let ev_early = readable_now(fd, 0);
         report(b"outfence_not_before_event", !(fence_early && !ev_early), &mut f);
+        // The flip fence imports into a syncobj (IMPORT_SYNC_FILE): pending while
+        // the flip is, signalled with the event, as Linux. Needs drm.syncfile=1.
+        let (sh, imp_errno) = syncobj_import(fd, ofd);
+        let imp_gate_closed = sh == 0 && imp_errno == 38;
+        let pend_ok = fence_early || ev_early || sh == 0 || syncobj_wait(fd, sh, 0) == 62;
         let ev = read_ev(fd, 1000);
         report(b"outfence_event_arrives", matches!(ev, Some((2, _, _, _))), &mut f);
         report(b"outfence_signals_with_event", readable_now(ofd, 1000), &mut f);
+        if imp_gate_closed {
+            out(b"outfence_syncobj_import: SKIP (drm.syncfile gate closed)\n");
+        } else {
+            report(b"outfence_syncobj_import_accepted", sh != 0, &mut f);
+            report(b"outfence_syncobj_pending_until_flip", pend_ok, &mut f);
+            report(b"outfence_syncobj_signals_with_flip", sh != 0 && syncobj_wait(fd, sh, 2000) == 0, &mut f);
+        }
         let mut cnt = 0u64;
         let n = read(ofd, &mut cnt as *mut u64 as *mut c_void, 8);
         report(b"outfence_read_one", n == 8 && cnt >= 1, &mut f);
