@@ -25,7 +25,7 @@ const CLIPS: [Clip; 3] = [
 ];
 
 pub fn adler32(parts: &[&[u8]]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+    let (mut a, mut b) = (0u32, 0u32); // FFmpeg av_adler32_update(0, ..)
     for p in parts { for &x in *p { a = (a + x as u32) % 65521; b = (b + a) % 65521; } }
     (b << 16) | a
 }
