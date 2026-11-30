@@ -1582,6 +1582,8 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
         let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
         let late = poll(&mut p, 1, 3000) > 0;
         report(b"infence_close_signals_at_flip", late && fd_signalled(sfd));
+        out(b"close: early="); out_num(early as u64, false); out(b" late="); out_num(late as u64, false);
+        out(b" sfd="); out_num(fd_signalled(sfd) as u64, false); out(b" ofd="); out_num(ofd as u64, false); out(b"\n");
         if sfd >= 0 { close(sfd); }
         if ofd >= 0 { close(ofd); }
     }
