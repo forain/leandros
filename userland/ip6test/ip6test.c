@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -1283,6 +1284,8 @@ static int eth0_ll(unsigned char *a) {
     for (int i = 0; i < 16; i++) { unsigned v; sscanf(l + 2 * i, "%2x", &v); a[i] = v; }
     return 1;
 }
+static unsigned char g_cid_mac[6];   /* ClientID MAC of d6_send when a custom DUID is in force */
+static int g_cid_mac_set;
 /* A DHCPv6 message from the router to eth0: header, ClientID, ServerID, `extra` options. */
 static int d6_send(int type, const char *xid, const unsigned char *extra, int en) {
     unsigned char mac[6], ll[16], msg[600], p[700];
@@ -1291,7 +1294,7 @@ static int d6_send(int type, const char *xid, const unsigned char *extra, int en
     int n = 4;
     msg[0] = type;
     for (int i = 0; i < 3; i++) { unsigned v; sscanf(xid + 2 * i, "%2x", &v); msg[1 + i] = v; }
-    unsigned char cid[14] = { 0, 1, 0, 10, 0, 3, 0, 1 }; memcpy(cid + 8, mac, 6);
+    unsigned char cid[14] = { 0, 1, 0, 10, 0, 3, 0, 1 }; memcpy(cid + 8, g_cid_mac_set ? g_cid_mac : mac, 6);
     unsigned char sid[14] = { 0, 2, 0, 10, 0, 3, 0, 1 }; memcpy(sid + 8, FAKE_MAC, 6);
     memcpy(msg + n, cid, 14); n += 14;
     memcpy(msg + n, sid, 14); n += 14;
@@ -1652,6 +1655,97 @@ static int d6_addrs_line_has(const char *h1, const char *h2) {
     fclose(f);
     return ok;
 }
+/* DHCPv6 client DUID persistence (lane duid): one DUID per host in /proc/sys/net/ipv6/dhcp6_duid,
+ * restored from /var/lib/dhcp6/duid at boot by `netctl duid`, which saves the generated DUID-LL
+ * when there is no file. */
+#define DUID_SYSCTL "/proc/sys/net/ipv6/dhcp6_duid"
+#define DUID_FILE "/var/lib/dhcp6/duid"
+static int slurp_line(const char *path, char *out, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    out[0] = 0;
+    char *r = fgets(out, n, f);
+    fclose(f);
+    if (!r) return 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return 1;
+}
+static int duid_put(const char *path, const char *hex) {
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    int ok = fprintf(f, "%s\n", hex) > 0;
+    return fclose(f) == 0 && ok;
+}
+/* duid= of the "# eth0" detail line of /proc/net/dhcp6. */
+static int d6_duid(char *out, size_t n) {
+    FILE *f = fopen("/proc/net/dhcp6", "r");
+    if (!f) return 0;
+    char b[1024]; int ok = 0;
+    while (fgets(b, sizeof b, f)) {
+        if (strncmp(b, "# eth0 ", 7)) continue;
+        char *p = strstr(b, " duid=");
+        if (!p) break;
+        p += 6; p[strcspn(p, " \r\n")] = 0;
+        snprintf(out, n, "%s", p); ok = 1; break;
+    }
+    fclose(f);
+    return ok;
+}
+static int run_netctl_duid(void) {
+    pid_t p = fork();
+    if (p < 0) return -1;
+    if (p == 0) { execl("/bin/netctl", "netctl", "duid", (char *)NULL); _exit(127); }
+    int st = 0; waitpid(p, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static void test_dhcp6_duid(void) {
+    unsigned char mac[6]; char gen[64], cur[300], fl[300], det[300];
+    if (!eth0_mac(mac)) { CHECK("dhcp6_duid_generated_ll", 0); return; }
+    snprintf(gen, sizeof gen, "00030001%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    int ok = slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, gen);
+    CHECK("dhcp6_duid_generated_ll", ok);
+    ok = d6_duid(det, sizeof det) && !strcmp(det, gen);
+    CHECK("dhcp6_duid_client_uses_it", ok);
+    /* The boot step saved it (0644, no stray tmp file). */
+    ok = 0;
+    for (int i = 0; i < 100 && !ok; i++) { ok = slurp_line(DUID_FILE, fl, sizeof fl) && !strcmp(fl, gen); if (!ok) usleep(100000); }
+    struct stat sb;
+    CHECK("dhcp6_duid_saved_boot", ok && stat(DUID_FILE, &sb) == 0 && (sb.st_mode & 0777) == 0644 && stat(DUID_FILE ".tmp", &sb) != 0);
+
+    /* Restart without a file: clear the net server's DUID, run the boot step; same DUID, saved again. */
+    unlink(DUID_FILE);
+    ok = duid_put(DUID_SYSCTL, "") && run_netctl_duid() == 0;
+    ok = ok && slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, gen) && slurp_line(DUID_FILE, fl, sizeof fl) && !strcmp(fl, gen);
+    CHECK("dhcp6_duid_stable_restart", ok);
+
+    /* A pre-written file wins over what the net server generated. */
+    const char *custom = "00030001021122334455";
+    ok = duid_put(DUID_FILE, custom) && run_netctl_duid() == 0;
+    ok = ok && slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, custom) && d6_duid(det, sizeof det) && !strcmp(det, custom);
+    CHECK("dhcp6_duid_file_honoured", ok);
+    /* ... and is what the client puts on the wire: the Advertise is accepted only when its ClientID is ours. */
+    char m[16] = "", st[16] = "", x[8] = ""; int rep = 0;
+    d6_reset();
+    int r = inject_ra(0x80, NULL, 0);
+    ok = r == 0 && d6_wait("solicit") && d6_state(m, st, x, &rep);
+    unsigned char ia[] = { 0, 3, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 5, 0, 24, 0x20, 0x01, 0x0d, 0xb8, 0, 0xd6, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x35,
+        0, 0, 0x0e, 0x10, 0, 0, 0x1c, 0x20 };
+    /* the custom DUID's MAC is 02:11:22:33:44:55 */
+    memcpy(g_cid_mac, (unsigned char[]){ 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }, 6);
+    g_cid_mac_set = 1;
+    r = ok ? d6_send(2, x, ia, sizeof ia) : -1;
+    CHECK("dhcp6_duid_on_the_wire", ok && r == 0 && d6_wait("request"));
+    g_cid_mac_set = 0;
+
+    /* Back to the generated one, saved, for whatever runs next. */
+    unlink(DUID_FILE);
+    duid_put(DUID_SYSCTL, "");
+    ok = run_netctl_duid() == 0 && slurp_line(DUID_SYSCTL, cur, sizeof cur) && !strcmp(cur, gen);
+    CHECK("dhcp6_duid_restored", ok);
+    d6_reset();
+}
+
 static void test_dhcp6_two_addrs(void) {
     char m[16] = "", s[16] = "", x[8] = ""; int rep = 0;
     const unsigned char A1[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0xd6, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x41 };
@@ -1837,6 +1931,7 @@ int main(int argc, char **argv) {
     test_dhcp6_rapid();
     test_ra_two_pios();
     test_dhcp6_two_addrs();
+    test_dhcp6_duid();
     test_vif_ns_if_inet6();
     printf("ip6test: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;

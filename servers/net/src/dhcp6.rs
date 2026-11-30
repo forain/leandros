@@ -4,9 +4,9 @@
 //! exchange for an IA_NA address (/128, valid lifetime enforced; Renew to the server at T1, Rebind
 //! to any server at T2, the lease is kept while it is valid and is solicited again only when it
 //! ends or a server answers NoBinding). The stateless answer is refreshed after
-//! OPTION_INFORMATION_REFRESH_TIME (default 86400 s, at least 600 s). The client DUID is a DUID-LL
-//! of the NIC's own MAC: stable across reboots by construction (RFC 8415 11.4), so nothing needs
-//! storing (the net server has no file-write path to /var/lib). Servers and domains join the RDNSS/DNSSL ones in
+//! OPTION_INFORMATION_REFRESH_TIME (default 86400 s, at least 600 s). The client DUID is one per host
+//! (`client_duid`): set by userland through `/proc/sys/net/ipv6/dhcp6_duid` (`netctl duid` restores
+//! `/var/lib/dhcp6/duid` at boot), else a DUID-LL of the first NIC by name, persisted by `netctl duid`. Servers and domains join the RDNSS/DNSSL ones in
 //! `/etc/resolv.conf` (`ip6::dns_publish`). The client talks UDP 546 -> [ff02::1:2]:547 through a
 //! smoltcp UDP socket of the stack. State is in `/proc/net/dhcp6`.
 
@@ -85,6 +85,7 @@ pub(crate) fn attach(id: u8, set: &mut smoltcp::iface::SocketSet<'static>) {
     let _ = s.bind(546);
     SOCK.lock()[id as usize] = Some(set.add(s));
     with(id as usize, |d| *d = D6::new());
+    let _ = client_duid();
 }
 
 /// The RA's M/O flag byte (`icmp[5]`): M selects the stateful exchange, O the stateless one. The
@@ -178,11 +179,30 @@ fn parse_domains(mut b: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn build(msg: u8, d: &D6, mac: [u8; 6], iaid: u32) -> Vec<u8> {
+/// The client DUID in force: the one userland set through `/proc/sys/net/ipv6/dhcp6_duid`
+/// (`netctl duid` restores it from `/var/lib/dhcp6/duid` at boot), else a DUID-LL (type 3,
+/// hardware type 1) of the first NIC by name that has a MAC, stored so userland can persist it.
+pub(crate) fn client_duid() -> Vec<u8> {
+    let (b, n) = sched::ns::dhcp6_duid();
+    if n != 0 { return b[..n].to_vec(); }
+    let mut best: Option<(alloc::string::String, [u8; 6])> = None;
+    for nif in netdev::iter() {
+        let Some(m) = nif.mac() else { continue };
+        if m == [0; 6] { continue; }
+        let nm = alloc::string::String::from(nif.name());
+        if best.as_ref().map_or(true, |(n0, _)| nm < *n0) { best = Some((nm, m)); }
+    }
+    let Some((_, m)) = best else { return Vec::new() };
+    let mut d = alloc::vec![0u8, 3, 0, 1];
+    d.extend_from_slice(&m);
+    sched::ns::dhcp6_duid_default(&d);
+    let (b, n) = sched::ns::dhcp6_duid();
+    b[..n].to_vec()
+}
+
+fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32) -> Vec<u8> {
     let mut p = alloc::vec![msg, d.xid[0], d.xid[1], d.xid[2]];
-    let mut duid = alloc::vec![0u8, 3, 0, 1];
-    duid.extend_from_slice(&mac);
-    opt(&mut p, 1, &duid);
+    opt(&mut p, 1, duid);
     if !d.server.is_empty() && msg != 1 && msg != 6 { opt(&mut p, 2, &d.server); }
     if msg != 11 {
         let mut ia = Vec::new();
@@ -218,7 +238,9 @@ fn valid_addr(a: &[u8; 16]) -> bool { a[0] != 0xff && *a != [0; 16] && !(a[0] ==
 pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Option<u64> {
     let id = nif.id as usize;
     let h = SOCK.lock()[id]?;
-    let mac = nif.mac()?;
+    nif.mac()?;
+    let duid = client_duid();
+    if duid.is_empty() { return None; }
     let mut dgrams: Vec<Vec<u8>> = Vec::new();
     {
         let sock = s.socket_set.get_mut::<udp::Socket>(h);
@@ -236,7 +258,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         with(id, |d| {
             if d.xid != xid || d.st == IDLE || d.st == DONE || d.st == GAVE_UP { return; }
             // Our own client identifier must be echoed (RFC 8415 16.x).
-            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if c.len() != 10 || c[4..] != mac { return; } }
+            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if *c != duid[..] { return; } }
             let status_bad = o.iter().any(|x| x.0 == 13 && x.1.len() >= 2 && (x.1[0] != 0 || x.1[1] != 0));
             // Every usable IA Address of every IA_NA (valid lifetime 0 = the server withdraws it).
             let mut ia_addrs: Vec<([u8; 16], u32, u32)> = Vec::new();
@@ -359,7 +381,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         if d.tries >= MAX_TRIES && !matches!(d.st, RENEW | REBIND) { d.st = GAVE_UP; return None; }
         let msg = match d.st { SOLICIT => 1, REQUEST => 3, RENEW => 5, REBIND => 6, _ => 11 };
         d.sent[match msg { 1 | 3 => 0, 5 => 1, 6 => 2, _ => 3 }] += (msg != 3) as u32;
-        let p = build(msg, d, mac, iaid);
+        let p = build(msg, d, &duid, iaid);
         d.tries = d.tries.saturating_add(1);
         d.next = now + (SEC << (d.tries - 1).min(4));
         Some(p)
@@ -400,8 +422,8 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
             if i > 0 { let _ = write!(out, ","); }
             for b in a { let _ = write!(out, "{:02x}", b); }
         }
-        let _ = write!(out, " duid=00030001");
-        if let Some(m) = nif.mac() { for b in m { let _ = write!(out, "{:02x}", b); } }
+        let _ = write!(out, " duid=");
+        for b in client_duid() { let _ = write!(out, "{:02x}", b); }
         let _ = writeln!(out);
     }
 }

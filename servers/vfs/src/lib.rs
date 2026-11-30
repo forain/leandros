@@ -4621,6 +4621,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/net/ipv6/conf/default/dad_transmits", data: b"1\n" },
     RamEntry { path: b"/proc/sys/net/ipv6/conf/lo/dad_transmits", data: b"1\n" },
     RamEntry { path: b"/proc/sys/net/ipv6/bindv6only", data: b"0\n" },
+    RamEntry { path: b"/proc/sys/net/ipv6/dhcp6_duid", data: b"\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/route/mtu_expires", data: b"600\n" },
     RamEntry { path: b"/proc/sys/net/ipv6/route/mtu_expires", data: b"600\n" },
 ];
@@ -10387,6 +10388,14 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
+        } else if lookup_path == b"/proc/sys/net/ipv6/dhcp6_duid" {
+            // DHCPv6 client DUID (hex), 0644 root; a write needs CAP_SYS_ADMIN in the initial userns.
+            let write = flags & 0o3 != 0;
+            if write && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+            match gen_proc_dhcp6_duid(write) {
+                Some(v) => v,
+                None    => return err_reply(-23),
+            }
         } else if let Some(c) = nslimit_sysctl(lookup_path) {
             // Linux: 0644 root; a write needs CAP_SYS_ADMIN in the initial userns.
             let write = flags & 0o3 != 0;
@@ -11414,6 +11423,27 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
                 if s != b"reset" { return err_reply(-22); }
                 extern "C" { fn kernel_hvs_stats_reset(); }
                 unsafe { kernel_hvs_stats_reset() };
+                return val_reply(count as u64);
+            }
+            let duid_w = {
+                let tmp = TMP_FILES.lock();
+                let e = &tmp[idx];
+                e.in_use() && e.ephemeral() && e.path() == PROC_DUID_W
+            };
+            if duid_w {
+                if !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+                let n = count.min(2 * sched::ns::DUID_MAX + 2);
+                let mut b = [0u8; 2 * sched::ns::DUID_MAX + 2];
+                if unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
+                let mut s = &b[..n];
+                while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
+                if s.len() % 2 != 0 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return err_reply(-22); }
+                let hv = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+                let mut d = [0u8; sched::ns::DUID_MAX];
+                let l = s.len() / 2;
+                if l > d.len() || (l != 0 && l < 3) { return err_reply(-22); }
+                for i in 0..l { d[i] = hv(s[2 * i]) << 4 | hv(s[2 * i + 1]); }
+                if !sched::ns::set_dhcp6_duid(&d[..l]) { return err_reply(-22); }
                 return val_reply(count as u64);
             }
             let drm_hold = {
@@ -14126,6 +14156,28 @@ fn gen_proc_nslimit(pid: u32, c: usize, write: bool) -> Option<VnodeKind> {
 }
 
 const PROC_DRMH_W: &[u8] = b"/tmp/.proc_drmhold";
+const PROC_DUID_W: &[u8] = b"/tmp/.proc_dhcp6duid";
+
+/// `/proc/sys/net/ipv6/dhcp6_duid`: the DHCPv6 client DUID as hex ("\n" while none is set yet); a write of
+/// hex sets it, an empty write clears it (the net server then derives a DUID-LL again).
+fn gen_proc_dhcp6_duid(write: bool) -> Option<VnodeKind> {
+    let (d, n) = sched::ns::dhcp6_duid();
+    let mut data = [0u8; 2 * sched::ns::DUID_MAX + 1];
+    for i in 0..n { data[2 * i] = b"0123456789abcdef"[(d[i] >> 4) as usize]; data[2 * i + 1] = b"0123456789abcdef"[(d[i] & 15) as usize]; }
+    data[2 * n] = b'\n';
+    let l = 2 * n + 1;
+    if !write {
+        let mut buf = [0u8; TMP_BUF_SIZE];
+        buf[..l].copy_from_slice(&data[..l]);
+        return gen_proc_system_file(&buf, l);
+    }
+    let mut tmp = TMP_FILES.lock();
+    let idx = tmp_free_slot(&mut *tmp)?;
+    tmp.claim(idx, b"", true);
+    tmp.set_path(idx, PROC_DUID_W);
+    if !tmp_fill_kernel(&mut tmp, idx, &data[..l]) { tmp.release(idx); return None; }
+    Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
+}
 
 const PROC_HVS_W: &[u8] = b"/tmp/.proc_hvs";
 
