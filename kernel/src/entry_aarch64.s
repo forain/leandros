@@ -335,6 +335,9 @@ el2_drop_mmu_on:
     tbz     x5, #34, 3f
     mov     x6, #1
     orr     x4, x4, x6, lsl #34     // keep E2H
+    // E2H layout of CPTR_EL2: no FP/SVE/SME trap for EL1 (FPEN|ZEN|SMEN).
+    movz    x6, #0x0333, lsl #16
+    msr     cptr_el2, x6
 3:  msr     hcr_el2, x4
     isb
 
