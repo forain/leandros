@@ -84,7 +84,8 @@ impl M2mDriver for Vdec {
 }
 
 pub(super) fn init(_port: u32) {
-    if drivers::nvidia_probe::cmdline_opt("vdec.test") != Some(1) { return; }
+    let on = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "vdec.test=1");
+    if !on { return; }
     m2m::register(DEV_VDEC, &STATEFUL);
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);
