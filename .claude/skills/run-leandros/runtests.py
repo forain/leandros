@@ -806,7 +806,7 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
             t = "loadavg: " + open("/proc/loadavg").read()
             try:
                 t += "\ntop5 cpu:\n" + subprocess.run(["ps", "-eo", "pid,pcpu,pmem,etime,args", "--sort=-pcpu", "-ww"],
-                                                       capture_output=True, text=True, timeout=10).stdout.splitlines()[0:6].__str__().replace("', '", "\n").strip("[]'") + "\n"
+                                                       capture_output=True, text=True, errors="replace", timeout=10).stdout.splitlines()[0:6].__str__().replace("', '", "\n").strip("[]'") + "\n"
             except Exception:  # noqa: BLE001
                 pass
             for p in ("cpu", "memory", "io"):
@@ -862,7 +862,7 @@ def host_run(c, timeout, arch=None, scale=1.0):
     priv = private_images(env, arch) if self_boots(c) else None
     t0 = time.time()
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
         out = r.stdout + r.stderr
         st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
@@ -925,11 +925,11 @@ def boot_and_login(arch, mode, gpu, scale, run):
     """Start runtests' VM and log in as root (2 attempts). True when it is up."""
     start = [sys.executable, DRV, "start", arch, mode] + ([f"--{gpu}"] if gpu != "none" else [])
     for attempt in range(2):
-        r = subprocess.run(start, capture_output=True, text=True, timeout=900)
+        r = subprocess.run(start, capture_output=True, text=True, errors="replace", timeout=900)
         if r.returncode == 0:
             lg = subprocess.run([sys.executable, DRV, "login", "root", "root",
                                  str(int(60 * scale))],
-                                capture_output=True, text=True, timeout=900)
+                                capture_output=True, text=True, errors="replace", timeout=900)
             if lg.returncode == 0:
                 return True
             print(f"run {run}: login failed (attempt {attempt}): {lg.stdout[-300:]}{lg.stderr[-300:]}", flush=True)
