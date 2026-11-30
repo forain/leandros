@@ -26,6 +26,7 @@ drv-i915 = ["drivers/i915"]
 mod-i915 = []
 mod-nvidia = []
 drv-virtio-gpu = ["drivers/virtio-gpu"]
+drv-rpi-hevc = ["drivers/rpi-hevc"]
 drv-v3d = ["drivers/v3d", "drivers/v3d-core"]
 mod-v3d = ["drivers/v3d-core"]
 # Kconfig-gated network drivers (kmod L1a).

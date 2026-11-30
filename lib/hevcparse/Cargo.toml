@@ -1,0 +1,15 @@
+# H.265/HEVC bitstream parsing and decoder-state logic (Annex-B/NAL, VPS/SPS/PPS,
+# slice headers, POC, RPS, DPB, RefPicList, output bumping). Pure safe Rust,
+# no_std without alloc, panic-free by construction (see README.md).
+#
+# No dependencies and no workspace inheritance on purpose.
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p hevcparse --target x86_64-unknown-linux-gnu
+[package]
+name = "hevcparse"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

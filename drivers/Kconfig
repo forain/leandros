@@ -101,6 +101,11 @@ config V3D
 	depends on DRM && BOARD_RPI5
 	default y
 
+config RPI_HEVC
+	bool "Pi 5 HEVC decoder core (hevc.probe / hevc.test self-test)"
+	depends on BOARD_RPI5
+	default n
+
 config HDMI_AUDIO
 	tristate "Pi 5 HDMI audio"
 	depends on BOARD_RPI5
