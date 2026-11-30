@@ -369,6 +369,50 @@ pub mod sched {
         impl<T> Drop for KMutexGuard<'_, T> { fn drop(&mut self) { crate::sys_common::mutex_unlock(self.m.h); } }
     }
 
+    /// The kernel's `sched::iolock::IoMutex` surface (`new`, `lock_bounded`, `try_lock_nowait`)
+    /// over the kapi mutex. The kernel's FIFO hand-off is not reproduced: a contended
+    /// `lock_bounded` polls `trylock`, sleeping 200 us between tries where the caller may
+    /// sleep and spinning where it may not, and gives up after 20 s.
+    pub mod iolock {
+        use core::cell::UnsafeCell;
+        use core::ops::{Deref, DerefMut};
+        const BOUND_NS: u64 = 20_000_000_000;
+        pub struct IoMutex<T> { h: core::sync::atomic::AtomicUsize, name: &'static str, v: UnsafeCell<T> }
+        unsafe impl<T: Send> Send for IoMutex<T> {}
+        unsafe impl<T: Send> Sync for IoMutex<T> {}
+        pub struct IoGuard<'a, T> { m: &'a IoMutex<T> }
+        impl<T> IoMutex<T> {
+            /// Const (a `static` initializer): the kapi handle is created on first use.
+            pub const fn new(_id: u8, name: &'static str, v: T) -> Self {
+                IoMutex { h: core::sync::atomic::AtomicUsize::new(0), name, v: UnsafeCell::new(v) }
+            }
+            fn handle(&self) -> usize {
+                use core::sync::atomic::Ordering::SeqCst;
+                let h = self.h.load(SeqCst);
+                if h != 0 { return h; }
+                let n = crate::sys_common::mutex_new(self.name);
+                match self.h.compare_exchange(0, n, SeqCst, SeqCst) { Ok(_) => n, Err(cur) => cur }
+            }
+            pub fn try_lock_nowait(&self) -> Option<IoGuard<'_, T>> {
+                if crate::sys_common::mutex_trylock(self.handle()) { Some(IoGuard { m: self }) } else { None }
+            }
+            pub fn lock_bounded(&self) -> Option<IoGuard<'_, T>> {
+                if let Some(g) = self.try_lock_nowait() { return Some(g); }
+                let end = super::monotonic_ns().saturating_add(BOUND_NS);
+                loop {
+                    if crate::sys_common::can_sleep() { crate::sys_common::sleep_until(super::monotonic_ns() + 200_000); }
+                    else { core::hint::spin_loop(); }
+                    if let Some(g) = self.try_lock_nowait() { return Some(g); }
+                    if super::monotonic_ns() >= end { return None; }
+                }
+            }
+        }
+        impl<T> Deref for IoGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.m.v.get() } } }
+        impl<T> DerefMut for IoGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.m.v.get() } } }
+        impl<T> Drop for IoGuard<'_, T> { fn drop(&mut self) { crate::sys_common::mutex_unlock(self.m.m_h()); } }
+        impl<T> IoMutex<T> { fn m_h(&self) -> usize { self.h.load(core::sync::atomic::Ordering::SeqCst) } }
+    }
+
     pub fn monotonic_ns() -> u64 { unsafe { sys::kapi_monotonic_ns() } }
     pub fn monotonic_us() -> u64 { monotonic_ns() / 1000 }
 

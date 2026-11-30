@@ -70,6 +70,11 @@ impl blockdev::BlockDevice for Card {
         if buf.len() % 4096 != 0 { return Err(blockdev::BlkErr::Io); }
         if sdhci::write_blocks(self.idx, lba, buf) { Ok(()) } else { Err(blockdev::BlkErr::Io) }
     }
+    /// Panic / kexec flush: never waits for the controller lock.
+    fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), blockdev::BlkErr> {
+        if buf.len() % 4096 != 0 { return Err(blockdev::BlkErr::Io); }
+        if sdhci::write_blocks_try(self.idx, lba, buf) { Ok(()) } else { Err(blockdev::BlkErr::Io) }
+    }
     fn flush(&self) -> Result<(), blockdev::BlkErr> { if sdhci::flush(self.idx) { Ok(()) } else { Err(blockdev::BlkErr::Io) } }
     fn read_only(&self) -> bool { sdhci::read_only(self.idx) }
     fn removable(&self) -> bool { false }

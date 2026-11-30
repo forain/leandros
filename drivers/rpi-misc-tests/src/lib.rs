@@ -633,3 +633,24 @@ mod tests {
         assert!(String::from_utf8(b2[..n2].to_vec()).unwrap().contains("power: disabled"));
     }
 }
+
+#[cfg(test)]
+mod sdhost_tests {
+    use super::logic::sdhost::{lock_mode, LockMode};
+
+    #[test]
+    fn host_lock_mode_kexec_bounded_panic_nowait() {
+        // orderly kexec / reboot / poweroff flush: bounded wait, never dropped for a busy controller
+        assert_eq!(lock_mode(false, false), LockMode::Bounded);
+        // panic path (holder may be a dead CPU): never waits
+        assert_eq!(lock_mode(true, false), LockMode::Try);
+    }
+
+    #[test]
+    fn host_lock_mode_never_waits_in_flush_or_irq() {
+        assert_eq!(lock_mode(false, false), LockMode::Bounded);
+        assert_eq!(lock_mode(true, false), LockMode::Try);
+        assert_eq!(lock_mode(false, true), LockMode::Try);
+        assert_eq!(lock_mode(true, true), LockMode::Try);
+    }
+}
