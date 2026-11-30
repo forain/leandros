@@ -1678,7 +1678,7 @@ static void syscall_path_trace(void) {
     (void)!write(fd, "0", 1);
     close(fd);
     (void)stat(marker, &st); /* off again: must not be logged */
-    int kf = open("/proc/klog_ram", O_RDONLY);
+    int kf = open("/proc/klog", O_RDONLY);
     int hits = 0;
     if (kf >= 0) {
         static char big[1 << 20];
