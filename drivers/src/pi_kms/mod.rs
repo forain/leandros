@@ -68,7 +68,7 @@ const LIST_WORDS: usize = dlist::PLANE_WORDS + 1;
 struct State {
     port: hvs::Port,
     phase: Phase,
-    alloc: dlist::DlistAlloc<6>,
+    alloc: dlist::DlistAlloc<16>,
     /// List on screen (0: the firmware's).
     cur: usize,
     /// List written and not yet seen latched.
@@ -194,7 +194,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     FW_LPTRS.store(c0.lptrs, Ordering::Relaxed);
     FW_INTEN.store(hvs::Regs::rd(&pvm, PV_INTEN), Ordering::Relaxed);
     let hi = dl_words.min(DLIST_ADDR_WORDS);
-    let mut alloc = dlist::DlistAlloc::<6>::new(2048, hi);
+    let mut alloc = dlist::DlistAlloc::<16>::new(2048, hi);
     // Confirm room exists before committing.
     let probe = alloc.alloc(LIST_WORDS, |at, len| dlist::region_free(&core::array::from_fn::<u32, LIST_WORDS, _>(|i| if i < len { dl_word(at + i) } else { 0 })));
     let Some(p0) = probe else { return fail("no free dlist RAM") };
