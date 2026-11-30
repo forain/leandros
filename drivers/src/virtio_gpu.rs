@@ -3812,7 +3812,7 @@ impl VirtioGpuDevice {
         let e = resp.get(32..32 + size.min(1024))?;
         // Only the real blocks (base + extensions), not the zero padding of the
         // 1024-byte response field, as Linux's edid blob and sysfs `edid`.
-        let n = crate::hdmi_probe::decode::edid_total_len(e)?;
+        let n = crate::edid_len::edid_total_len(e)?;
         Some(e[..n].to_vec())
     }
 }

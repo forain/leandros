@@ -1,12 +1,16 @@
 //! Host tests for the HDMI probe. `decode.rs` is included verbatim, so these
 //! exercise exactly the code the kernel runs.
 
+#[path = "../../src/edid_len.rs"]
+mod edid_len;
+
 #[path = "../../src/hdmi_probe/decode.rs"]
 pub mod decode;
 
 #[cfg(test)]
 mod tests {
     use super::decode::*;
+    use super::edid_len::edid_total_len;
 
     /// Encodes a mode the way Linux `vc5_hdmi_set_timings` does (progressive, pixel_rep 1).
     fn encode(hd: u32, hss: u32, hse: u32, ht: u32, vd: u32, vss: u32, vse: u32, vt: u32, hpos: bool, vpos: bool) -> (u32, u32, u32, u32) {
