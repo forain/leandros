@@ -87,7 +87,7 @@ impl Vm {
                 sync_icache();
                 let mut s2 = self.s2.lock();
                 if s2.protect(page, Perm { read: true, write: perm.write, exec: true }) {
-                    unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr(), page); }
+                    unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
                 }
                 return Ok(());
             }
@@ -104,7 +104,7 @@ impl Vm {
                     if old == pa as u64 {
                         let np = Perm { read: true, write: operm.write || write, exec: operm.exec || exec };
                         if np != operm && s2.protect(page, np) {
-                            unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr(), page); }
+                            unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
                         }
                     }
                     return Some(Ok(()));

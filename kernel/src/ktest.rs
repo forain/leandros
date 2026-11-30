@@ -2547,11 +2547,11 @@ fn t_kvmmem() -> T {
 
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");
-    t.check(as_.set_dontfork(base + 4096, 2 * 4096, true), "set_dontfork on the middle pages");
+    t.check(as_.set_dontfork(base + 4096, 2 * 4096, true) == 0, "set_dontfork on the middle pages");
     let df = |a: &AddressSpace, va| a.find(va).map_or(false, |r| r.map_flags & mm::vmm::MAP_DONTFORK != 0);
     t.check(!df(&as_, base) && df(&as_, base + 4096) && df(&as_, base + 2 * 4096) && !df(&as_, base + 3 * 4096), "only the middle range is DONTFORK");
-    t.check(as_.set_dontfork(base + 4096, 2 * 4096, false) && !df(&as_, base + 4096), "DOFORK clears it");
-    t.check(!as_.set_dontfork(base, 16 * 4096, true), "DONTFORK over an unmapped range fails (ENOMEM)");
+    t.check(as_.set_dontfork(base + 4096, 2 * 4096, false) == 0 && !df(&as_, base + 4096), "DOFORK clears it");
+    t.check(as_.set_dontfork(base, 16 * 4096, true) == -12 && df(&as_, base), "DONTFORK over a partly unmapped range: ENOMEM, mapped part still applied");
 
     KVMMEM_AS.store(0, Ordering::Relaxed);
     drop(as_);

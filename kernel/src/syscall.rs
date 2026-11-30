@@ -5994,9 +5994,8 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
         return match with_current_address_space_mut(|as_| as_.set_dontfork(addr, len, advice == MADV_DONTFORK)) {
-            Some(true)  => 0,
-            Some(false) => -12,
-            None        => -22,
+            Some(e) => e,
+            None    => -22,
         };
     }
     if advice != MADV_DONTNEED || len == 0 { return 0; }

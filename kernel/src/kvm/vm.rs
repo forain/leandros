@@ -61,6 +61,12 @@ pub struct Vm {
 impl Vm {
     pub fn has_vgic(&self) -> bool { self.vgic_dev.load(Ordering::Acquire) != 0 }
     pub fn vttbr(&self) -> u64 { self.vttbr.load(Ordering::Acquire) }
+    /// VTTBR for a stage-2 TLBI after table writes: order the writes before the VMID read
+    /// (as Linux __kvm_tlb_flush_vmid_ipa), so a concurrent vmid_enter cannot hand us a stale VMID.
+    pub fn vttbr_fenced(&self) -> u64 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.vttbr.load(Ordering::SeqCst)
+    }
 
     /// A vCPU is about to enter the guest: make sure the VM owns a VMID of the current
     /// generation (rolling over with a TLB flush when the space is full), mark it running
@@ -88,7 +94,7 @@ impl Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
-        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr(), ipa, len); }
+        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); }
         for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
     }
 }
