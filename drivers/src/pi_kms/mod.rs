@@ -197,7 +197,15 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     let mut alloc = dlist::DlistAlloc::<16>::new(2048, hi);
     // Confirm room exists before committing.
     let probe = alloc.alloc(LIST_WORDS, |at, len| dlist::region_free(&core::array::from_fn::<u32, LIST_WORDS, _>(|i| if i < len { dl_word(at + i) } else { 0 })));
-    let Some(p0) = probe else { return fail("no free dlist RAM") };
+    let Some(p0) = probe else {
+        let (mut free, mut zero, mut other) = (0u32, 0u32, 0u32);
+        let mut first_other = [0usize; 4];
+        for w in 2048..hi {
+            match dl_word(w) { DLIST_FREE => free += 1, 0 => zero += 1, _ => { if (other as usize) < 4 { first_other[other as usize] = w; } other += 1; } }
+        }
+        log(&format!("[pikms] dlist RAM {}..{}: free={} zero={} other={} first_other_at={:?} words@2048={:08x} {:08x}\n", 2048, hi, free, zero, other, first_other, dl_word(2048), dl_word(2049)));
+        return fail("no free dlist RAM");
+    };
     alloc.free(p0);
     proc::DLIST_TOTAL.store(hi as u32, Ordering::Relaxed);
     *STATE.lock() = Some(State {
