@@ -181,3 +181,85 @@ fn commit_with_trailing_elements_is_parsed_not_guessed() {
         if h2e { assert!(split_commit(h2e, &bad).is_none()); } // hunt-and-peck cannot tell junk from a token prefix
     }
 }
+
+#[test]
+fn point_add_has_no_special_cases_on_secret_data() {
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let mut two = [0u8; 32];
+    two[31] = 2;
+    let mut three = [0u8; 32];
+    three[31] = 3;
+    let (g, g2, g3) = (base_mul(&one).unwrap(), base_mul(&two).unwrap(), base_mul(&three).unwrap());
+    assert_eq!(point_add(Some(&g), Some(&g)), Some(g2)); // equal operands double
+    assert_eq!(point_add(Some(&g), Some(&g2)), Some(g3));
+    assert_eq!(point_add(Some(&g2), Some(&g)), Some(g3));
+    let mut neg = g;
+    let mut ny = [0u8; 32];
+    // -G: y -> p - y (p = 2^256 - 2^224 + 2^192 + 2^96 - 1)
+    let p: [u8; 32] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let v = p[i] as i16 - g.y[i] as i16 - borrow;
+        borrow = (v < 0) as i16;
+        ny[i] = (v & 0xff) as u8;
+    }
+    neg.y = ny;
+    assert_eq!(point_add(Some(&g), Some(&neg)), None); // opposite operands -> infinity
+    assert_eq!(point_add(None, Some(&g)), Some(g));
+    assert_eq!(point_add(Some(&g), None), Some(g));
+    assert_eq!(point_add(None, None), None);
+}
+
+#[test]
+fn hunt_and_peck_always_runs_k_rounds() {
+    // Each round makes exactly one 1-byte rng call (the residue-test blinding bit), whether or
+    // not the candidate was a hit: the count is 40 for every password and MAC pair.
+    for (i, pw) in [&b"a"[..], b"password", b"correct horse battery staple", b"x1", b"zz", b"hunter2"].iter().enumerate() {
+        let mut inner = rng();
+        let mut ones = 0usize;
+        let mut total = 0usize;
+        let mut counting = |b: &mut [u8]| { total += 1; if b.len() == 1 { ones += 1; } inner(b); };
+        let mac_a = [i as u8 + 1, 2, 3, 4, 5, 6];
+        pwe_hunt_and_peck(pw, &mac_a, &[9; 6], None, &mut counting).unwrap();
+        assert_eq!(ones, 40, "password {}", i);
+        assert!(total >= 40 * 3, "blinding draws per round");
+    }
+}
+
+#[test]
+fn key_material_is_zeroed_on_drop() {
+    use core::mem::MaybeUninit;
+    // zeroize itself
+    let mut b = [0xa5u8; 40];
+    zeroize(&mut b);
+    assert!(b.iter().all(|&x| x == 0));
+    // Secret32
+    let mut s = MaybeUninit::new(Secret32([0x5a; 32]));
+    unsafe {
+        core::ptr::drop_in_place(s.as_mut_ptr());
+        assert!((*s.as_ptr()).0.iter().all(|&x| x == 0));
+    }
+    // Sae (rand, kck, pmk, pwe), after a full key derivation
+    let pwe = pwe_hunt_and_peck(b"pw", &[1; 6], &[2; 6], None, &mut rng()).unwrap();
+    let mut a = Sae::new(pwe, &mut rng()).unwrap();
+    let mut other_rng = { let mut r = rng(); let mut skip = [0u8; 8]; r(&mut skip); r };
+    let b = Sae::new(pwe, &mut other_rng).unwrap();
+    a.process_commit(&b.commit_body()).unwrap();
+    assert!(a.pmk.iter().any(|&x| x != 0) && a.kck.iter().any(|&x| x != 0));
+    let mut m = MaybeUninit::new(a);
+    unsafe {
+        core::ptr::drop_in_place(m.as_mut_ptr());
+        let r = &*m.as_ptr();
+        assert!(r.pmk.iter().all(|&x| x == 0) && r.kck.iter().all(|&x| x == 0) && r.pmkid.iter().all(|&x| x == 0));
+    }
+    // Ptk
+    let ptk = crate::wifi_crypto::derive_ptk(&[7; 32], &[1; 6], &[2; 6], &[3; 32], &[4; 32]);
+    assert!(ptk.tk.iter().any(|&x| x != 0));
+    let mut m = MaybeUninit::new(ptk);
+    unsafe {
+        core::ptr::drop_in_place(m.as_mut_ptr());
+        let r = &*m.as_ptr();
+        assert!(r.kck.iter().chain(r.kek.iter()).chain(r.tk.iter()).all(|&x| x == 0));
+    }
+}
