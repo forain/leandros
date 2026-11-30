@@ -1312,6 +1312,20 @@ fn atomic(cfd: c_int, plane: u32, kv: &[(u32, u64)], flags: u32, user: u64) -> R
     io(cfd, DRM_IOCTL_MODE_ATOMIC, &mut a)
 }
 
+/// `atomic` plus the CRTC's OUT_FENCE_PTR (property 63) storing into `out`.
+fn atomic_out(cfd: c_int, plane: u32, kv: &[(u32, u64)], flags: u32, user: u64, out: &mut i32) -> Result<(), i32> {
+    let mut objs = [plane, 1];
+    let mut counts = [kv.len() as u32, 1];
+    let mut props = [0u32; 17];
+    let mut vals = [0u64; 17];
+    for (i, &(k, v)) in kv.iter().enumerate() { props[i] = k; vals[i] = v; }
+    props[kv.len()] = 63;
+    vals[kv.len()] = out as *mut i32 as u64;
+    let mut a = Atomic { flags, count_objs: 2, objs: objs.as_mut_ptr() as u64, counts: counts.as_mut_ptr() as u64,
+        props: props.as_mut_ptr() as u64, values: vals.as_mut_ptr() as u64, user_data: user, ..Default::default() };
+    io(cfd, DRM_IOCTL_MODE_ATOMIC, &mut a)
+}
+
 /// Wait up to `ms` for one DRM event: (type, user_data, sequence).
 fn read_event(cfd: c_int, ms: i32) -> Option<(u32, u64, u32)> {
     let mut p = PollFd { fd: cfd, events: 1, revents: 0 };
@@ -1508,6 +1522,46 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
     for _ in 0..4 { if matches!(read_event(cfd, 1000), Some((2, 0x32, _))) { got = true; break; } }
     report(b"infence_after_rmfb_flip_completes", got);
     if sfd >= 0 { close(sfd); }
+
+    // 8. OUT_FENCE_PTR chaining (lane outfence): commit A waits for a pending
+    //    in-fence and carries an out fence; commit B names A's out fence as its
+    //    IN_FENCE_FD. The out fence is PENDING until A's flip event, so B must
+    //    wait for it (not flip early): B's ioctl takes about A's wait, A's event
+    //    comes first, A's fence is ready by then.
+    let fb3 = mk(); // fb2 was removed by step 7
+    let sfd = pending_fence_fd(rfd);
+    let mut ofd: i32 = -2;
+    let t0 = mono_ms();
+    let r = atomic_out(cfd, PLANE_PRIMARY, &with(fb1, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x41, &mut ofd);
+    report(b"infence_outfence_a", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb3, ofd as i64), FLIP_EVENT, 0x42);
+    let t1 = mono_ms();
+    report(b"infence_outfence_chain_waits", r.is_ok() && t1 - t0 >= 150);
+    out(b"chain: ms="); out_num(t1 - t0, false); out(b" errno="); out_num(r.err().unwrap_or(0) as u64, false); out(b"\n");
+    let e1 = read_event(cfd, 2000);
+    let a_ready = fd_signalled(ofd);
+    let e2 = read_event(cfd, 2000);
+    report(b"infence_outfence_a_event_first", matches!(e1, Some((2, 0x41, _))));
+    report(b"infence_outfence_a_fence_ready", a_ready);
+    report(b"infence_outfence_b_event_after", matches!(e2, Some((2, 0x42, _))));
+    if sfd >= 0 { close(sfd); }
+    if ofd >= 0 { close(ofd); }
+
+    // 9. A queued flip dropped by RMFB signals its out fence at the drop (Linux
+    //    signals it when the commit is torn down), while its in-fence is still pending.
+    let fb4 = mk();
+    let sfd = pending_fence_fd(rfd);
+    let mut ofd: i32 = -2;
+    let r = atomic_out(cfd, PLANE_PRIMARY, &with(fb4, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x51, &mut ofd);
+    report(b"infence_outfence_drop_queued", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
+    let mut id = fb4;
+    let _ = io(cfd, DRM_IOCTL_MODE_RMFB, &mut id);
+    let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
+    let got = poll(&mut p, 1, 80) > 0;
+    report(b"infence_outfence_signalled_at_drop", got && !fd_signalled(sfd));
+    let _ = read_event(cfd, 1500);
+    if sfd >= 0 { close(sfd); }
+    if ofd >= 0 { close(ofd); }
     close(cfd);
     FAILS
 }

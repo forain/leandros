@@ -2116,6 +2116,43 @@ unsafe fn crtc2_mode() -> i32 {
     }
     if !report(b"ATOMIC_CRTC2", c_ok && nb == 10 && na >= 1) { failures += 1; }
 
+    // ATOMIC_CRTC2_OUT_FENCES: one OUT_FENCE_PTR per CRTC. A commit touching both
+    // pipes returns two distinct fds; each is signalled by its own CRTC's flip
+    // (ready by the time that CRTC's event has been read).
+    if c_ok {
+        let (mut fa, mut fbb) = (-2i32, -2i32);
+        let o = [30u32, 1, 32, 2];
+        let c = [10u32, 1, 10, 1];
+        let mut p = [0u32; 22];
+        let mut v = [0u64; 22];
+        for k in 0..10 { p[k] = pp[k]; p[11 + k] = pp[k]; }
+        let va: [u64; 10] = [1, fba as u64, 0, 0, 1280 << 16, 720 << 16, 0, 0, 1280, 720];
+        let vb: [u64; 10] = [2, fb1 as u64, 0, 0, 1280 << 16, 720 << 16, 0, 0, 1280, 720];
+        for k in 0..10 { v[k] = va[k]; v[11 + k] = vb[k]; }
+        p[10] = 63; v[10] = &mut fa as *mut i32 as u64;
+        p[21] = 63; v[21] = &mut fbb as *mut i32 as u64;
+        let rc = c2_atomic(fd, DRM_MODE_PAGE_FLIP_EVENT, &o, &c, &p, &v);
+        let ready = |f: i32| { let mut q = pollfd { fd: f, events: POLLIN, revents: 0 }; poll(&mut q as *mut _, 1, 0) > 0 };
+        let mut ok = rc == 0 && fa >= 0 && fbb >= 0 && fa != fbb;
+        if ok {
+            let mut seen = [false; 2];
+            for _ in 0..2 {
+                match c2_event_crtc(fd) {
+                    1 => { seen[0] = true; ok &= ready(fa); }
+                    2 => { seen[1] = true; ok &= ready(fbb); }
+                    _ => { ok = false; break; }
+                }
+            }
+            ok &= seen[0] && seen[1];
+            let mut q = pollfd { fd: fa, events: POLLIN, revents: 0 };
+            let mut q2 = pollfd { fd: fbb, events: POLLIN, revents: 0 };
+            ok &= poll(&mut q as *mut _, 1, 1000) > 0 && poll(&mut q2 as *mut _, 1, 1000) > 0;
+        }
+        if fa >= 0 { close(fa); }
+        if fbb >= 0 { close(fbb); }
+        if !report(b"ATOMIC_CRTC2_OUT_FENCES", ok) { failures += 1; }
+    }
+
     // ATOMIC_BAD: eDP connector 1 -> CRTC 2 is refused; so is a second extra on CRTC 2.
     let o = [1u32]; let c = [1u32]; let p = [C2_PROP_CONN_CRTC_ID]; let v = [2u64];
     let bad1 = c2_atomic(fd, C2_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY, &o, &c, &p, &v) != 0 && errno() == EINVAL;
@@ -2595,6 +2632,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
                 puts(b"  CONSOLE_YIELDS_TO_ATOMIC: FAIL the scanout changed after an ATOMIC-only present -- the console was never claimed from the atomic path, or an unrelated card0 close handed it back\n\0".as_ptr());
             }
             if !report(b"CONSOLE_YIELDS_TO_ATOMIC", held) { failures += 1; }
+
+            // OUT_FENCE_PTR (lane outfence): the commit's out fence is a pollable fd that
+            // signals with the flip's event.
+            if held { failures += vbltest::outfence(fd, afb.fb_id, w, h) as i32; }
         }
     } else {
         if !report(b"ATOMIC_TEST_ONLY_NO_PRESENT", false) { failures += 1; }

@@ -345,3 +345,136 @@ pub unsafe fn rate(path: &[u8], n: u32) -> u32 {
     unsafe { close(fd); }
     f
 }
+
+// ── OUT_FENCE_PTR (lane outfence) ───────────────────────────────────────────
+//
+// A plane-only atomic commit on the primary plane plus the CRTC's
+// OUT_FENCE_PTR. Linux: the commit writes a sync_file fd to the pointer, it
+// signals when the flip completes (the PAGE_FLIP event point); TEST_ONLY
+// stores -1 and mints nothing; a bad pointer is EFAULT.
+
+#[repr(C)]
+#[derive(Default)]
+struct Atomic { flags: u32, count_objs: u32, objs: u64, counts: u64, props: u64, vals: u64, reserved: u64, user_data: u64 }
+
+const PROP_OUT_FENCE_PTR: u32 = 63;
+const A_EVENT: u32 = 0x01;
+const A_TEST_ONLY: u32 = 0x100;
+const EFAULT: i32 = 14;
+
+unsafe fn out_commit(fd: c_int, flags: u32, fb: u32, w: u32, h: u32, ptr: u64, crtc_obj: bool) -> c_int {
+    let objs: [u32; 2] = [30, 1];
+    let counts: [u32; 2] = [10, if crtc_obj { 1 } else { 0 }];
+    let props: [u32; 11] = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, PROP_OUT_FENCE_PTR];
+    let vals: [u64; 11] = [1, fb as u64, 0, 0, (w as u64) << 16, (h as u64) << 16, 0, 0, w as u64, h as u64, ptr];
+    let mut a = Atomic::default();
+    a.flags = flags;
+    a.count_objs = if crtc_obj { 2 } else { 1 };
+    a.objs = objs.as_ptr() as u64;
+    a.counts = counts.as_ptr() as u64;
+    a.props = props.as_ptr() as u64;
+    a.vals = vals.as_ptr() as u64;
+    ioctl(fd, 0xC038_64BC as c_ulong, &mut a as *mut Atomic)
+}
+
+/// Like `out_commit` with OUT_FENCE_PTR on both CRTCs (1 -> p1, 2 -> p2).
+unsafe fn out_commit2(fd: c_int, flags: u32, fb: u32, w: u32, h: u32, p1: u64, p2: u64) -> c_int {
+    let objs: [u32; 3] = [30, 1, 2];
+    let counts: [u32; 3] = [10, 1, 1];
+    let props: [u32; 12] = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, PROP_OUT_FENCE_PTR, PROP_OUT_FENCE_PTR];
+    let vals: [u64; 12] = [1, fb as u64, 0, 0, (w as u64) << 16, (h as u64) << 16, 0, 0, w as u64, h as u64, p1, p2];
+    let mut a = Atomic::default();
+    a.flags = flags;
+    a.count_objs = 3;
+    a.objs = objs.as_ptr() as u64;
+    a.counts = counts.as_ptr() as u64;
+    a.props = props.as_ptr() as u64;
+    a.vals = vals.as_ptr() as u64;
+    ioctl(fd, 0xC038_64BC as c_ulong, &mut a as *mut Atomic)
+}
+
+/// `fd` is a master card fd with `fb` (w x h) scannable.
+pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
+    let mut f = 0u32;
+    out(b"--- vbltest: OUT_FENCE_PTR ---\n");
+    // Drain stale events.
+    while read_ev(fd, 0).is_some() {}
+
+    // TEST_ONLY: succeeds, stores -1, mints no fd.
+    let mut ofd: i32 = 12345;
+    let rc = out_commit(fd, A_TEST_ONLY, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    report(b"outfence_test_only_minus1", rc == 0 && ofd == -1, &mut f);
+
+    // A null pointer is "no fence" (no write, no error).
+    let rc = out_commit(fd, 0, fb, w, h, 0, true);
+    report(b"outfence_null_ptr_ok", rc == 0, &mut f);
+    let _ = readable_now(fd, 100);
+    while read_ev(fd, 0).is_some() {}
+    // wait out any in-flight flip
+    let _ = vbl(fd, REL, 2, 0);
+
+    // A bad pointer is EFAULT, nothing committed.
+    let rc = out_commit(fd, 0, fb, w, h, 8, true);
+    report(b"outfence_bad_ptr_efault", rc != 0 && *__errno_location() == EFAULT, &mut f);
+
+    // With a PAGE_FLIP_EVENT: fd back, never ready before its event, ready
+    // once the event is readable, and stays ready.
+    let _ = vbl(fd, REL, 2, 0);
+    ofd = -2;
+    let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    report(b"outfence_fd_returned", rc == 0 && ofd >= 0, &mut f);
+    if rc == 0 && ofd >= 0 {
+        let fence_early = readable_now(ofd, 0);
+        let ev_early = readable_now(fd, 0);
+        report(b"outfence_not_before_event", !(fence_early && !ev_early), &mut f);
+        let ev = read_ev(fd, 1000);
+        report(b"outfence_event_arrives", matches!(ev, Some((2, _, _, _))), &mut f);
+        report(b"outfence_signals_with_event", readable_now(ofd, 1000), &mut f);
+        let mut cnt = 0u64;
+        let n = read(ofd, &mut cnt as *mut u64 as *mut c_void, 8);
+        report(b"outfence_read_one", n == 8 && cnt >= 1, &mut f);
+        close(ofd);
+    }
+    // Without an event request: the fence still signals.
+    let _ = vbl(fd, REL, 2, 0);
+    ofd = -2;
+    let rc = out_commit(fd, 0, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    report(b"outfence_no_event_fd", rc == 0 && ofd >= 0, &mut f);
+    if rc == 0 && ofd >= 0 {
+        report(b"outfence_no_event_signals", readable_now(ofd, 1000), &mut f);
+        close(ofd);
+    }
+    // Close the fd before it signals: no crash / leak, next commit works.
+    let _ = vbl(fd, REL, 2, 0);
+    ofd = -2;
+    let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    if rc == 0 && ofd >= 0 { close(ofd); }
+    let _ = read_ev(fd, 1000);
+    let _ = vbl(fd, REL, 2, 0);
+    let rc = out_commit(fd, 0, fb, w, h, 0, true);
+    report(b"outfence_close_early_ok", rc == 0, &mut f);
+    let _ = read_ev(fd, 200);
+
+    // Two CRTCs naming one OUT_FENCE_PTR address: EINVAL, nothing committed,
+    // nothing stored (the first fd would leak).
+    let mut dup: i32 = -7;
+    let rc = out_commit2(fd, 0, fb, w, h, &mut dup as *mut i32 as u64, &mut dup as *mut i32 as u64);
+    report(b"outfence_dup_ptr_einval", rc != 0 && *__errno_location() == 22 && dup == -7, &mut f);
+
+    // A failing commit (unknown fb) with OUT_FENCE_PTR leaves the fence table
+    // usable: 100 failures, then a good commit still gets an fd (not ENOMEM).
+    let mut fails = 0;
+    for _ in 0..100 {
+        let mut o: i32 = -2;
+        let rc = out_commit(fd, 0, 0x7FFF_0000, w, h, &mut o as *mut i32 as u64, true);
+        if rc != 0 && o == -1 { fails += 1; }
+    }
+    report(b"outfence_fail_loop_all_fail", fails == 100, &mut f);
+    let _ = vbl(fd, REL, 2, 0);
+    ofd = -2;
+    let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    report(b"outfence_table_usable_after_failures", rc == 0 && ofd >= 0, &mut f);
+    if rc == 0 && ofd >= 0 { let _ = read_ev(fd, 1000); close(ofd); }
+
+    f
+}
