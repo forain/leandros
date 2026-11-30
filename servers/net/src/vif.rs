@@ -281,8 +281,13 @@ fn has_unread(sid: Sid) -> bool {
     use smoltcp::socket::{tcp, AnySocket};
     let st = crate::STACKS[sid as usize].lock();
     let Some(s) = st.as_ref() else { return false };
-    s.socket_set.iter().any(|(_, sock)| tcp::Socket::downcast(sock).map_or(false, |t|
-        !matches!(t.state(), tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait) && t.recv_queue() > 0))
+    let mut unread = false;
+    for (_, sock) in s.socket_set.iter() {
+        if let Some(t) = tcp::Socket::downcast(sock) {
+            if !matches!(t.state(), tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait) && t.recv_queue() > 0 { unread = true; }
+        }
+    }
+    unread
 }
 
 fn x_sids_peers(x: &Dying) -> Vec<Sid> {
