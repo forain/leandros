@@ -919,6 +919,21 @@ fn window_check(i: u8, abs: u64, n: u64) -> WinCheck {
     if !any { WinCheck::None } else if inside { WinCheck::Inside } else { WinCheck::Outside }
 }
 
+/// True while any BLKWRWIN window is live on the whole disk behind `backing`
+/// (a partition's `parent` is a BDEVS index, resolved to its disk here).
+/// Must not be called with BDEVS held.
+fn window_live_on(backing: Backing) -> bool {
+    let disk = match backing {
+        Backing::Disk(i) => Some(i),
+        Backing::Part { parent, .. } => {
+            let b = BDEVS.lock();
+            match b.get(parent as usize) { Some(p) if p.in_use => match p.backing { Backing::Disk(i) => Some(i), _ => None }, _ => None }
+        }
+        _ => None,
+    };
+    disk.map_or(false, |i| !matches!(window_check(i, 0, 0), WinCheck::None))
+}
+
 fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: usize) -> isize {
     if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return -13; } // EACCES
     let i = match backing { Backing::Disk(i) => i, _ => return -22 }; // whole disk only
@@ -940,7 +955,10 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         match ops() {
             Some(o) => {
                 if !(o.set_rw)(i as usize) { return -13; }
-                if (o.describe)(i as usize).map_or(true, |d| d.ro) { return -1; } // EPERM
+                // The SD whole-card node (mmc) stays read-only by design:
+                // set_rw above is true only on the own, granted card and the window
+                // itself is the grant. Every other disk must be writable now.
+                if (o.describe)(i as usize).map_or(true, |d| d.ro && !d.mmc) { return -1; } // EPERM
             }
             None => return -6,
         }
@@ -1197,7 +1215,11 @@ fn attr_of(e: &BDev, key: &[u8], out: &mut [u8]) -> Option<usize> {
             _ => None,
         },
         b"removable" => Some(put(out, 0, if e.removable { b"1\n" } else { b"0\n" })),
-        b"ro" => Some(put(out, 0, if e.ro { b"1\n" } else { b"0\n" })),
+        b"ro" => {
+            // Like BLKROGET: a live BLKWRWIN window on the disk makes the node look writable.
+            let win = e.ro && window_live_on(e.backing);
+            Some(put(out, 0, if e.ro && !win { b"1\n" } else { b"0\n" }))
+        }
         b"hidden" => Some(put(out, 0, b"0\n")),
         b"dev" => {
             let p = put_u64(out, 0, e.major as u64);
@@ -1383,7 +1405,10 @@ pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
             put_user(arg, 0i32)
         }
         BLKROGET => {
-            put_user(arg, ro as i32)
+            // Under a live BLKWRWIN window the node reports writable so e2fsprogs
+            // open it; writes outside the window are still EROFS (write_chunk).
+            let win = ro && window_live_on(backing);
+            put_user(arg, (ro && !win) as i32)
         }
         // Read-only-ness is the driver's (an NVMe disk without nvme.rw=1).
         // "Make it writable" succeeds only where the driver allows it;

@@ -4,6 +4,7 @@
 Matches the on-disk layout expected by servers/f2fs/src/lib.rs.
 """
 import hashlib
+import json
 import re
 import struct
 import sys
@@ -1355,6 +1356,16 @@ def main():
         m4_share_files.append(("/root/.ssh", "authorized_keys", os.path.expanduser(_auth_keys)))
         print("  SSH keys: /root/.ssh/authorized_keys (from $LEANDROS_AUTHORIZED_KEYS)")
 
+    # LEANDROS_OVERLAY=<overlay.json>: Pi-specific state to carry into a fresh root
+    # (scripts/pigrow/capture-state.py): {dirs:[{path,mode,uid,gid}],
+    # files:[{path,mode,uid,gid,src|target}]}. Overlay files replace same-named
+    # build files; the directories are created/re-owned.
+    _overlay = json.load(open(os.environ["LEANDROS_OVERLAY"])) if os.environ.get("LEANDROS_OVERLAY") else None
+    if _overlay:
+        for _od in _overlay["dirs"]:
+            m4_share_dirs.add(_od["path"])
+        print(f"  overlay: {len(_overlay['files'])} files, {len(_overlay['dirs'])} directories (LEANDROS_OVERLAY)")
+
     # Saved network connections (/dev/netctl, docs/servers/netctl.md): the
     # directory root:netdev 0770 and both A/B slots pre-created empty,
     # root:netdev 0660. netdev members (the NM shim, the netctl CLI) rewrite a
@@ -2157,6 +2168,7 @@ def main():
         m4_share_dirs.add("/usr/sbin")
         m5_exec_files.append(("/usr/sbin", "espctl", p))
         m5_exec_files.append(("/usr/sbin", "mbrtool", p))
+        m5_exec_files.append(("/usr/sbin", "blkwin", p))
 
     # shadowfix: pads short /etc/shadow records to nine fields (userland/
     # shadowfix); init runs it once per boot so older roots still log in
@@ -3228,6 +3240,14 @@ def main():
         if _cap_segs < segs + 64:
             sys.exit(f"LEANDROS_F2FS_MAX_MIB={_cap} is below the content ({segs * 2} MiB) plus 128 MiB")
         total_segs = min(total_segs, _cap_segs)
+    # LEANDROS_F2FS_SIZE_MIB forces the exact image size (a partition-sized
+    # root, e.g. the Pi card's 16 GiB p2); it must hold the content plus margin.
+    _force = os.environ.get("LEANDROS_F2FS_SIZE_MIB")
+    if _force:
+        _force_segs = int(_force) * 1024 * 1024 // (BLOCKS_PER_SEG * BLOCK_SIZE)
+        if _force_segs < segs + 64:
+            sys.exit(f"LEANDROS_F2FS_SIZE_MIB={_force} is below the content ({segs * 2} MiB) plus 128 MiB")
+        total_segs = _force_segs
     total_blocks = total_segs * BLOCKS_PER_SEG
     main_segs = total_segs - META_SEGS
     
@@ -3351,6 +3371,20 @@ def main():
         # The Wi-Fi credentials are root-only (0600), like /etc/shadow.
         _mode = 0o100600 if (image_dir, name) in (("/etc/leandros", "wifi.conf"), ("/root/.ssh", "authorized_keys")) else 0o100644
         m4_tree_files_by_ino.setdefault(ino, []).append((name, hostpath, _mode))
+    if _overlay:
+        for _od in _overlay["dirs"]:
+            dir_owner[_path_to_ino[_od["path"]]] = (_od["mode"], _od["uid"], _od["gid"])
+        _ovl_keys = {(os.path.dirname(f["path"]), os.path.basename(f["path"])) for f in _overlay["files"]}
+        etc_files[:] = [e for e in etc_files if ("/etc", e[0]) not in _ovl_keys]
+        alpine_files[:] = [e for e in alpine_files if (e[0], e[1]) not in _ovl_keys]
+        for _ino, _lst in m4_tree_files_by_ino.items():
+            _dp = dir_nodes[_ino]
+            _lst[:] = [e for e in _lst if (_dp, e[0]) not in _ovl_keys]
+        for _f in _overlay["files"]:
+            _ino = _path_to_ino[os.path.dirname(_f["path"])]
+            _src = _f["src"] if "src" in _f else _f["target"].encode()
+            m4_tree_files_by_ino.setdefault(_ino, []).append(
+                (os.path.basename(_f["path"]), _src, _f["mode"], (_f["uid"], _f["gid"])))
     # The synthetic sysfs attributes ride the same packing table; they carry
     # their own mode because one of them (the "subsystem" link) is S_IFLNK and
     # the rest are 0444 like real sysfs.
@@ -3423,7 +3457,8 @@ def main():
                 _provs.append(_h)
         _provs = apkdb.dedupe_provides(_provs)
         _files = [pth for pth, nid in lx_pop.paths(dir_nodes)
-                  if (lx_pop.files[nid]["mode"] & 0o170000) == 0o100000]
+                  if (lx_pop.files[nid]["mode"] & 0o170000) == 0o100000
+                  and not (_overlay and pth in {f["path"] for f in _overlay["files"]})]
         _dmeta = {pth: (o[1], o[2], o[0]) for ino, pth in dir_nodes.items()
                   for o in [dir_owner.get(ino, (0o040755, 0, 0))]}
         _db = apkdb.build_installed(_files, _dmeta, _provs, arch, BUILD_TIME,

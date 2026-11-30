@@ -2823,6 +2823,11 @@ pub fn read_only(dev_idx: usize) -> bool {
     matches!(devs.get(dev_idx), Some(Some(d)) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
 }
 
+/// True when the card is LeandrOS's own (write grant given). Only then may the
+/// VFS accept a BLKWRWIN window on the whole-card node; a foreign/locked card
+/// never gets one (the driver would refuse the writes anyway).
+pub fn window_grantable() -> bool { SD_STATE.load(Ordering::Relaxed) == 1 }
+
 pub fn is_boot_fat(dev_idx: usize) -> bool {
     let devs = DEVICES.lock();
     matches!(devs.get(dev_idx), Some(Some(d)) if d.boot_fat)
