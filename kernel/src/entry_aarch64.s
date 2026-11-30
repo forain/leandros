@@ -374,6 +374,28 @@ el2_stub_skip:
     adr     x4, at_el1
     tbz     x4, #63, el2_mmu_off    // if bit 63 is 0, MMU is already off
 
+    // MMU on with E2H kept (Limine under virtualization=on): the EL2&0 regime
+    // has the EL1 register layouts, so hand Limine's own tables to EL1
+    // (translation registers through their _EL12 aliases) and eret to the
+    // virtual at_el1 with the EL1 MMU on: limine_entry then runs unchanged.
+    mrs     x6, hcr_el2
+    tbz     x6, #34, 4f
+    mrs     x5, S3_4_C10_C2_0       // MAIR_EL2
+    msr     S3_5_C10_C2_0, x5       // MAIR_EL12
+    mrs     x5, S3_4_C2_C0_2        // TCR_EL2
+    msr     S3_5_C2_C0_2, x5        // TCR_EL12
+    mrs     x5, S3_4_C2_C0_0        // TTBR0_EL2
+    msr     S3_5_C2_C0_0, x5        // TTBR0_EL12
+    mrs     x5, S3_4_C2_C0_1        // TTBR1_EL2
+    msr     S3_5_C2_C0_1, x5        // TTBR1_EL12
+    mrs     x5, S3_4_C1_C0_0        // SCTLR_EL2
+    msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
+    mov     x5, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
+    msr     spsr_el2, x5
+    msr     elr_el2, x4             // virtual at_el1
+    isb
+    eret
+4:
     // MMU is ON: Translate virtual at_el1 to physical address using KERNEL_ADDR_REQUEST
     adrp    x0, KERNEL_ADDR_REQUEST
     add     x0, x0, :lo12:KERNEL_ADDR_REQUEST
@@ -392,15 +414,8 @@ el2_mmu_off:
     // Configure SCTLR_EL1 with MMU OFF
     movz    x5, #0x0800             // SCTLR_EL1 reset: RES1 bits set, MMU off
     movk    x5, #0x30d0, lsl #16
-    // With HCR_EL2.E2H=1 (kept on the MMU-on drop) an EL2 access to SCTLR_EL1
-    // is redirected to SCTLR_EL2 and would turn the live EL2 MMU off: write
-    // the real EL1 register through its SCTLR_EL12 alias instead.
-    mrs     x6, hcr_el2
-    tbnz    x6, #34, 1f
     msr     sctlr_el1, x5
-    b       2f
-1:  msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
-2:
+
     mov     x5, #0x3c5              // SPSR_EL2: return to EL1h, DAIF masked
     msr     spsr_el2, x5
     msr     elr_el2, x4             // x4 contains physical address of at_el1
