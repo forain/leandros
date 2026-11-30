@@ -67,10 +67,15 @@ fn nearest256(c: u32) -> u8 {
 
 /// Resolve SGR state to the (foreground colour, background index) drawn:
 /// bold brightens the eight base colours, reverse swaps the two.
-fn sgr_resolve(sfg: u32, sbg: u8, bold: bool, rev: bool) -> (u32, u8) {
+fn sgr_resolve(sfg: u32, sbg: u8, bold: bool, rev: bool, dim: bool, ul: bool, blink: bool) -> (u32, u8) {
     let mut f = sfg;
     if bold { for i in 0..8 { if f == SGR_BASE[i] { f = SGR_BRIGHT[i]; break; } } }
-    if rev { (palette(sbg), nearest256(f)) } else { (f, sbg) }
+    // Linux's console on a colour display: underline is the `vt.underline`
+    // colour (cyan), half-bright darkens the foreground.
+    if ul { f = SGR_BASE[6]; } else if dim { f = (f >> 1) & 0x7F7F7F; }
+    let (f, b) = if rev { (palette(sbg), nearest256(f)) } else { (f, sbg) };
+    // Blink is the bright-background bit, as Linux's fbcon renders it.
+    (f, if blink && b < 8 { b + 8 } else { b })
 }
 
 /// DEC Special Graphics (`ESC ( 0`) → Unicode, for 0x5f..=0x7e.
@@ -183,6 +188,9 @@ pub struct Framebuffer {
     sbg: u8,
     bold: bool,
     rev: bool,
+    dim: bool,
+    ul: bool,
+    blink: bool,
     /// DECSTBM margins in rows: `[reg_top, reg_bot)`; `reg_bot == 0` = whole screen.
     reg_top: usize,
     reg_bot: usize,
@@ -252,6 +260,9 @@ impl Framebuffer {
             sbg: 0,
             bold: false,
             rev: false,
+            dim: false,
+            ul: false,
+            blink: false,
             reg_top: 0,
             reg_bot: 0,
             origin: false,
@@ -914,9 +925,14 @@ impl Framebuffer {
         let mut i = 0;
         while i < nums.len() {
             match nums[i] {
-                0 => { self.sfg = 0xFFFFFF; self.sbg = 0; self.bold = false; self.rev = false; }
+                0 => { self.sfg = 0xFFFFFF; self.sbg = 0; self.bold = false; self.rev = false; self.dim = false; self.ul = false; self.blink = false; }
                 1 => self.bold = true,
-                22 => self.bold = false,
+                2 => self.dim = true,
+                4 => self.ul = true,
+                5 => self.blink = true,
+                22 => { self.bold = false; self.dim = false; }
+                24 => self.ul = false,
+                25 => self.blink = false,
                 7 => self.rev = true,
                 27 => self.rev = false,
                 30..=37 => self.sfg = SGR_BASE[nums[i] - 30],
@@ -950,7 +966,7 @@ impl Framebuffer {
             }
             i += 1;
         }
-        let (fg, bgi) = sgr_resolve(self.sfg, self.sbg, self.bold, self.rev);
+        let (fg, bgi) = sgr_resolve(self.sfg, self.sbg, self.bold, self.rev, self.dim, self.ul, self.blink);
         self.fg = fg;
         self.bgi = bgi;
         self.bg = palette(bgi);
@@ -1512,10 +1528,13 @@ pub extern "C" fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64) {
         fb.sbg = (sgr >> 24) as u8;
         fb.bold = sgr >> 32 & 1 != 0;
         fb.rev = sgr >> 33 & 1 != 0;
+        fb.dim = sgr >> 37 & 1 != 0;
+        fb.ul = sgr >> 38 & 1 != 0;
+        fb.blink = sgr >> 39 & 1 != 0;
         fb.g0_gfx = sgr >> 34 & 1 != 0;
         fb.g1_gfx = sgr >> 35 & 1 != 0;
         fb.shift_out = sgr >> 36 & 1 != 0;
-        let (efg, ebg) = sgr_resolve(fb.sfg, fb.sbg, fb.bold, fb.rev);
+        let (efg, ebg) = sgr_resolve(fb.sfg, fb.sbg, fb.bold, fb.rev, fb.dim, fb.ul, fb.blink);
         fb.fg = efg;
         fb.bgi = ebg;
         fb.bg = palette(ebg);

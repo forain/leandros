@@ -160,6 +160,12 @@ struct Screen {
     sbg: u8,
     bold: bool,
     rev: bool,
+    /// SGR 2 / 4 / 5 pen state (resolved into colours by [`sgr_resolve`]).
+    dim: bool,
+    ul: bool,
+    blink: bool,
+    /// DECTCEM (`CSI ? 25 l`) hid the cursor.
+    cursor_hidden: bool,
     /// DECSTBM margins `[reg_top, reg_bot)`; `reg_bot == 0` = whole screen.
     reg_top: u32,
     reg_bot: u32,
@@ -207,6 +213,10 @@ impl Screen {
             sbg: 0,
             bold: false,
             rev: false,
+            dim: false,
+            ul: false,
+            blink: false,
+            cursor_hidden: false,
             reg_top: 0,
             reg_bot: 0,
             origin: false,
@@ -237,6 +247,10 @@ impl Screen {
         self.sbg = 0;
         self.bold = false;
         self.rev = false;
+        self.dim = false;
+        self.ul = false;
+        self.blink = false;
+        self.cursor_hidden = false;
         self.reg_top = 0;
         self.reg_bot = 0;
         self.origin = false;
@@ -564,6 +578,7 @@ impl Screen {
             // DEC private modes: ?7 autowrap is the only one that changes the grid.
             b'h' | b'l' if private => {
                 if params == b"?7" { self.autowrap = final_byte == b'h'; }
+                if params == b"?25" { self.cursor_hidden = final_byte == b'l'; }
                 if params == b"?6" {
                     self.origin = final_byte == b'h';
                     row = if self.origin { self.region(rows).0 } else { 0 };
@@ -697,9 +712,14 @@ impl Screen {
         let mut i = 0;
         while i < nums.len() {
             match nums[i] {
-                0 => { sfg = 0xFFFFFF; self.sbg = 0; self.bold = false; self.rev = false; }
+                0 => { sfg = 0xFFFFFF; self.sbg = 0; self.bold = false; self.rev = false; self.dim = false; self.ul = false; self.blink = false; }
                 1 => self.bold = true,
-                22 => self.bold = false,
+                2 => self.dim = true,
+                4 => self.ul = true,
+                5 => self.blink = true,
+                22 => { self.bold = false; self.dim = false; }
+                24 => self.ul = false,
+                25 => self.blink = false,
                 7 => self.rev = true,
                 27 => self.rev = false,
                 30..=37 => sfg = SGR_BASE[nums[i] - 30],
@@ -734,7 +754,7 @@ impl Screen {
             i += 1;
         }
         self.sfg = sfg ^ FG_XOR;
-        let (fg, bgi) = sgr_resolve(sfg, self.sbg, self.bold, self.rev);
+        let (fg, bgi) = sgr_resolve(sfg, self.sbg, self.bold, self.rev, self.dim, self.ul, self.blink);
         self.fg_enc = (fg ^ FG_XOR) | ((bgi as u32) << 24);
     }
 }
@@ -764,10 +784,15 @@ fn nearest256(c: u32) -> u8 {
 }
 
 /// Transcribed from `sgr_resolve` in `drivers/src/framebuffer.rs`.
-fn sgr_resolve(sfg: u32, sbg: u8, bold: bool, rev: bool) -> (u32, u8) {
+fn sgr_resolve(sfg: u32, sbg: u8, bold: bool, rev: bool, dim: bool, ul: bool, blink: bool) -> (u32, u8) {
     let mut f = sfg;
     if bold { for i in 0..8 { if f == SGR_BASE[i] { f = SGR_BRIGHT[i]; break; } } }
-    if rev { (palette(sbg), nearest256(f)) } else { (f, sbg) }
+    // Linux's console on a colour display: underline is the `vt.underline`
+    // colour (cyan), half-bright darkens the foreground.
+    if ul { f = SGR_BASE[6]; } else if dim { f = (f >> 1) & 0x7F7F7F; }
+    let (f, b) = if rev { (palette(sbg), nearest256(f)) } else { (f, sbg) };
+    // Blink is the bright-background bit, as Linux's fbcon renders it.
+    (f, if blink && b < 8 { b + 8 } else { b })
 }
 
 /// Transcribed from `xterm256` in `drivers/src/framebuffer.rs`; the mirror has
@@ -1152,7 +1177,8 @@ fn repaint(idx: usize) {
         let t = &s[idx];
         let sgr = ((t.sfg ^ FG_XOR) as u64) | (t.sbg as u64) << 24 | (t.bold as u64) << 32
             | (t.rev as u64) << 33 | (t.g0_gfx as u64) << 34 | (t.g1_gfx as u64) << 35
-            | (t.shift_out as u64) << 36;
+            | (t.shift_out as u64) << 36 | (t.dim as u64) << 37 | (t.ul as u64) << 38
+            | (t.blink as u64) << 39;
         (t.cur_col, t.cur_row, t.fg_enc ^ FG_XOR, sgr)
     };
     unsafe { fb_vt_repaint_end(col, row, fg, sgr) };
@@ -2469,7 +2495,7 @@ pub fn grid_text(vt: usize, buf: &mut [u8]) -> usize {
     let mut w = SliceWriter { buf, len: 0 };
     if vt >= VT_COUNT { return 0; }
     let s = SCREENS.lock();
-    let _ = writeln!(w, "vtgrid {} {} {}", vt + 1, s[vt].cur_col, s[vt].cur_row);
+    let _ = writeln!(w, "vtgrid {} {} {} {}", vt + 1, s[vt].cur_col, s[vt].cur_row, !s[vt].cursor_hidden as u8);
     for r in 0..VT_ROWS {
         let row = &s[vt].cells[r * VT_COLS..(r + 1) * VT_COLS];
         let end = row.iter().rposition(|&c| c as u32 != 0).map_or(0, |i| i + 1);
@@ -2477,6 +2503,12 @@ pub fn grid_text(vt: usize, buf: &mut [u8]) -> usize {
         for &c in &row[..end] { let _ = write!(w, " {:x}", c as u32); }
         let _ = writeln!(w);
         // Background palette index per cell, only for rows that use one.
+        let fend = row.iter().rposition(|&c| (c >> 32) as u32 & FG_XOR != 0).map_or(0, |i| i + 1);
+        if fend != 0 {
+            let _ = write!(w, "fg {}:", r);
+            for &c in &row[..fend] { let _ = write!(w, " {:x}", ((c >> 32) as u32 & FG_XOR) ^ FG_XOR); }
+            let _ = writeln!(w);
+        }
         let bend = row.iter().rposition(|&c| (c >> 56) != 0).map_or(0, |i| i + 1);
         if bend != 0 {
             let _ = write!(w, "bg {}:", r);
