@@ -258,7 +258,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         with(id, |d| {
             if d.xid != xid || d.st == IDLE || d.st == DONE || d.st == GAVE_UP { return; }
             // Our own client identifier must be echoed (RFC 8415 16.x).
-            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if *c != duid[..] { return; } }
+            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if **c != duid[..] { return; } }
             let status_bad = o.iter().any(|x| x.0 == 13 && x.1.len() >= 2 && (x.1[0] != 0 || x.1[1] != 0));
             // Every usable IA Address of every IA_NA (valid lifetime 0 = the server withdraws it).
             let mut ia_addrs: Vec<([u8; 16], u32, u32)> = Vec::new();
