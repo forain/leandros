@@ -445,20 +445,20 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
     let _ = vbl(fd, REL, 2, 0);
     ofd = -2;
     let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
-    report(b"outfence_chain_a", rc == 0 && ofd >= 0);
+    report(b"outfence_chain_a", rc == 0 && ofd >= 0, &mut f);
     if rc == 0 && ofd >= 0 {
         let mut rb = chain_commit(fd, A_EVENT | A_NONBLOCK, fb, w, h, ofd, 0xB);
         if rb != 0 && *__errno_location() == EBUSY {
             // One commit in flight per CRTC: take the blocking path, which waits for A.
             rb = chain_commit(fd, A_EVENT, fb, w, h, ofd, 0xB);
         }
-        report(b"outfence_chain_b_commit", rb == 0);
+        report(b"outfence_chain_b_commit", rb == 0, &mut f);
         let e1 = read_ev(fd, 2000);
         let a_ready = readable_now(ofd, 0);
         let e2 = read_ev(fd, 2000);
-        report(b"outfence_chain_a_event_first", matches!(e1, Some((2, 0, _, _))));
-        report(b"outfence_chain_a_fence_ready_by_its_event", a_ready);
-        report(b"outfence_chain_b_event_after", matches!(e2, Some((2, 0xB, _, _))));
+        report(b"outfence_chain_a_event_first", matches!(e1, Some((2, 0, _, _))), &mut f);
+        report(b"outfence_chain_a_fence_ready_by_its_event", a_ready, &mut f);
+        report(b"outfence_chain_b_event_after", matches!(e2, Some((2, 0xB, _, _))), &mut f);
         close(ofd);
     }
     f
