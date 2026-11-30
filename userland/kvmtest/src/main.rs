@@ -495,14 +495,19 @@ unsafe fn ph_vtimerimask() -> bool {
         if (rc < 0 && e == EINTR) || (rc == 0 && r == EXIT_INTR) {
             let lvl = rd64(c.run, R_DEVICE_IRQ_LEVEL) & 1 != 0;
             if lvl && stage < 2 { return fail(n, b"vtimer line asserted while IMASK set, stage", stage as u64); }
-            if lvl && stage == 2 { return pass(n, b"masked+expired: line low; unmasked: line high"); }
+            if lvl { return pass(n, b"masked+expired: line low; unmasked: line high"); }
             continue;
         }
         if rc != 0 { return fail(n, b"KVM_RUN errno", e as u64); }
         if r != EXIT_MMIO { return fail(n, b"exit_reason (want 6=MMIO)", r as u64); }
+        if rd64(c.run, R_MMIO_ADDR) == MMIO_GPA + 16 && rd8(c.run, R_MMIO_IS_WRITE) == 0 {
+            // gate: the guest unmasks only after this exit, so the line was low until here
+            if stage != 1 { return fail(n, b"gate read order", stage as u64); }
+            stage = 2; continue;
+        }
         match rd64(c.run, R_MMIO_DATA) & 0xffff_ffff {
             0x11 => stage = 1,
-            0x22 => { if stage != 1 { return fail(n, b"marker order", stage as u64); } stage = 2; }
+            0x22 => { if stage < 2 { return fail(n, b"marker order", stage as u64); } stage = 3; }
             v => return fail(n, b"unexpected mmio marker", v),
         }
     }
