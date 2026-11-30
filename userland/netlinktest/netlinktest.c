@@ -357,6 +357,121 @@ static int bwrap_lo_body(void) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
+/* ---- event-driven RTNLGRP notifications (lane rtnlev) ------------------------
+ * Every change must be multicast before the syscall that made it returns: the
+ * message is readable at once with MSG_DONTWAIT, no poll, no wait. */
+struct ev { int type, idx; unsigned flags; };
+static struct ev evs[64];
+static int nev;
+static void drain_ev(int sub) {
+    static char b[8192];
+    int n;
+    nev = 0;
+    while ((n = recv(sub, b, sizeof b, MSG_DONTWAIT)) > 0)
+        for (struct nlmsghdr *h = (struct nlmsghdr *)b; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (nev >= 64) break;
+            struct ev e = { h->nlmsg_type, 0, 0 };
+            if (e.type == RTM_NEWLINK || e.type == RTM_DELLINK) { struct ifinfomsg *i = NLMSG_DATA(h); e.idx = i->ifi_index; e.flags = i->ifi_flags; }
+            else if (e.type == RTM_NEWADDR || e.type == RTM_DELADDR) { struct ifaddrmsg *a = NLMSG_DATA(h); e.idx = a->ifa_index; }
+            evs[nev++] = e;
+        }
+}
+static int has_ev(int type, int idx, unsigned mask, unsigned val) {
+    for (int i = 0; i < nev; i++)
+        if (evs[i].type == type && (!idx || evs[i].idx == idx) && (evs[i].flags & mask) == val) return 1;
+    return 0;
+}
+static int nest_put(char *b, int off, int type, const void *d, int dl) {
+    struct rtattr *a = (struct rtattr *)(b + off);
+    a->rta_type = type; a->rta_len = RTA_LENGTH(dl);
+    if (dl) memcpy(RTA_DATA(a), d, dl);
+    return off + RTA_ALIGN(a->rta_len);
+}
+static int nl_newlink_kind(int s, const char *name, const char *kind, const char *peer) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    char li[256], dat[128], pr[96];
+    memset(li, 0, sizeof li);
+    int lo = nest_put(li, 0, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    if (peer) {
+        memset(pr, 0, sizeof pr);
+        int po = nest_put(pr, sizeof(struct ifinfomsg), IFLA_IFNAME, peer, strlen(peer) + 1);
+        int dof = nest_put(dat, 0, 1 /* VETH_INFO_PEER */, pr, po);
+        lo = nest_put(li, lo, IFLA_INFO_DATA, dat, dof);
+    }
+    nl_attr(&m, IFLA_LINKINFO, li, lo);
+    return nl_do(s, &m);
+}
+static int rtnlev_body(void) {
+    int bad = 0;
+#define E(name, cond) do { if (cond) printf("PASS %s\n", name); else { bad++; printf("FAIL %s (errno %d)\n", name, errno); } } while (0)
+    alarm(30);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) { printf("FAIL unshare\n"); return 1; }
+    int sub = nl_subscribe(1, RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE, 0);
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (sub < 0 || s < 0) { printf("FAIL rtnlev sockets\n"); return 1; }
+    E("rtnlev veth create", nl_newlink_kind(s, "rev0", "veth", "rev1") == 0);
+    int v0 = if_nametoindex("rev0"), v1 = if_nametoindex("rev1");
+    drain_ev(sub);
+    E("rtnlev veth NEWLINK both ends at return", v0 && v1 && has_ev(RTM_NEWLINK, v0, 0, 0) && has_ev(RTM_NEWLINK, v1, 0, 0));
+    E("rtnlev veth up", nl_link(s, RTM_SETLINK, 0, v0, IFF_UP, IFF_UP, 0, NULL, NULL) == 0);
+    drain_ev(sub);
+    E("rtnlev veth NEWLINK up at return", has_ev(RTM_NEWLINK, v0, IFF_UP, IFF_UP));
+    E("rtnlev newaddr", nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, v0, "10.77.0.1", 24) == 0);
+    drain_ev(sub);
+    E("rtnlev NEWADDR at return", has_ev(RTM_NEWADDR, v0, 0, 0));
+    E("rtnlev newroute", nl_route(s, RTM_NEWROUTE, NLM_F_CREATE, "10.78.0.0", 24, "10.77.0.2", v0) == 0);
+    drain_ev(sub);
+    E("rtnlev NEWROUTE at return", has_ev(RTM_NEWROUTE, 0, 0, 0));
+    E("rtnlev delroute", nl_route(s, RTM_DELROUTE, 0, "10.78.0.0", 24, "10.77.0.2", v0) == 0);
+    drain_ev(sub);
+    E("rtnlev DELROUTE at return", has_ev(RTM_DELROUTE, 0, 0, 0));
+    E("rtnlev deladdr", nl_addr(s, RTM_DELADDR, 0, v0, "10.77.0.1", 24) == 0);
+    drain_ev(sub);
+    E("rtnlev DELADDR at return", has_ev(RTM_DELADDR, v0, 0, 0));
+    E("rtnlev bridge create", nl_newlink_kind(s, "rebr0", "bridge", NULL) == 0);
+    int br = if_nametoindex("rebr0");
+    drain_ev(sub);
+    E("rtnlev bridge NEWLINK at return", br && has_ev(RTM_NEWLINK, br, 0, 0));
+    E("rtnlev veth delete", nl_link(s, RTM_DELLINK, 0, v0, 0, 0, 0, NULL, NULL) == 0);
+    drain_ev(sub);
+    E("rtnlev veth DELLINK both ends at return", has_ev(RTM_DELLINK, v0, 0, 0) && has_ev(RTM_DELLINK, v1, 0, 0));
+    drain_ev(sub);
+    /* tap through TUNSETIFF and the SIOCSIF* ioctls */
+    int tfd = open("/dev/net/tun", O_RDWR);
+    struct ifreq ifr; memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "retap0"); ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+    int tok = tfd >= 0 && ioctl(tfd, TUNSETIFF, &ifr) == 0;
+    int ti = if_nametoindex("retap0");
+    drain_ev(sub);
+    E("rtnlev tap NEWLINK at TUNSETIFF return", tok && ti && has_ev(RTM_NEWLINK, ti, 0, 0));
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "retap0");
+    ifr.ifr_flags = IFF_UP;
+    E("rtnlev SIOCSIFFLAGS up", ioctl(u, SIOCSIFFLAGS, &ifr) == 0);
+    drain_ev(sub);
+    E("rtnlev ioctl up NEWLINK at return", has_ev(RTM_NEWLINK, ti, IFF_UP, IFF_UP));
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "retap0");
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    sin->sin_family = AF_INET; inet_pton(AF_INET, "10.79.0.1", &sin->sin_addr);
+    E("rtnlev SIOCSIFADDR", ioctl(u, SIOCSIFADDR, &ifr) == 0);
+    drain_ev(sub);
+    E("rtnlev ioctl NEWADDR at return", has_ev(RTM_NEWADDR, ti, 0, 0));
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "retap0");
+    E("rtnlev SIOCSIFFLAGS down", ioctl(u, SIOCSIFFLAGS, &ifr) == 0);
+    drain_ev(sub);
+    E("rtnlev ioctl down NEWLINK at return", has_ev(RTM_NEWLINK, ti, IFF_UP, 0));
+    close(tfd);
+    drain_ev(sub);
+    E("rtnlev tap DELLINK at close return", has_ev(RTM_DELLINK, ti, 0, 0));
+    close(u); close(s); close(sub);
+    return bad;
+}
+
 static void rtnl_write_tests(void) {
     nl_connect_test();
     fflush(stdout);
@@ -364,6 +479,11 @@ static void rtnl_write_tests(void) {
     if (c == 0) { int bad = tap_cfg_body(); fflush(stdout); _exit(bad ? 1 : 0); }
     int st = 0; waitpid(c, &st, 0);
     CHECK("tap_cfg_netlink", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    fflush(stdout);
+    c = fork();
+    if (c == 0) { int bad = rtnlev_body(); fflush(stdout); _exit(bad ? 1 : 0); }
+    waitpid(c, &st, 0);
+    CHECK("rtnl_events_immediate", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     fflush(stdout);
     c = fork();
     if (c == 0) { int bad = bwrap_lo_body(); fflush(stdout); _exit(bad); }
