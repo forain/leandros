@@ -10,6 +10,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 use common::*;
+extern crate alloc;
+mod fuzzfront;
 use hevcparse::Sequencer;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -123,6 +125,12 @@ fn main() {
     let seeds: Vec<Vec<u8>> = NAMES.iter().map(|n| load(n)).collect();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
     let mut seq = Box::new(Sequencer::new());
+    let mut fseq = Box::new(Sequencer::new());
+    let mut front = fuzzfront::front::Front::new();
+    fuzzfront::desand_selftest(&mut rng);
+    for (n, d) in NAMES.iter().zip(seeds.iter()) {
+        fuzzfront::clean_check(n, d);
+    }
     let mut scratch = vec![0u8; 65536];
     std::panic::set_hook(Box::new(|_| {}));
     let start = Instant::now();
@@ -138,7 +146,16 @@ fn main() {
             mutate(&mut rng, &seeds)
         };
         let t = Instant::now();
-        let r = catch_unwind(AssertUnwindSafe(|| run(&mut seq, &mut scratch, &input)));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let o = run(&mut seq, &mut scratch, &input);
+            // The stateful front-end on the same bytes (half the time continuing the previous state).
+            if rng.below(2) == 0 {
+                front = fuzzfront::front::Front::new();
+                fseq.reset();
+            }
+            fuzzfront::run_front(&mut front, &mut fseq, &input, &mut rng);
+            o
+        }));
         let el = t.elapsed();
         execs += 1;
         worst = worst.max(el);
@@ -164,6 +181,8 @@ fn main() {
                     input.len()
                 );
                 seq.reset();
+                fseq.reset();
+                front = fuzzfront::front::Front::new();
             }
         }
         if el > Duration::from_millis(200) {
@@ -180,6 +199,12 @@ fn main() {
             );
         }
     }
+    println!(
+        "front: decodes={} outputs={} source_changes={}",
+        fuzzfront::DECODES.load(std::sync::atomic::Ordering::Relaxed),
+        fuzzfront::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
+        fuzzfront::SOURCES.load(std::sync::atomic::Ordering::Relaxed)
+    );
     println!(
         "DONE execs={execs} secs={} panics={panics} slow={slow} clean={clean} err={errs} worst={worst:?}",
         start.elapsed().as_secs()
