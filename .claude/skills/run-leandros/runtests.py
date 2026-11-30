@@ -631,6 +631,8 @@ SUITES = {
     # every fence for i915.fake_exec_ms (lane i915infence).
     "i915infence": ["/bin/i915test infence"],
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
+    # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
+    "vdec": ["/bin/vdectest", "/bin/camtest --probe"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],

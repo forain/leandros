@@ -1,0 +1,73 @@
+//! Buffer memory of the m2m queues: one contiguous DRM dumb object per
+//! buffer. That makes EXPBUF trivial and exact: the exported dma-buf is the
+//! same kind of object PRIME_HANDLE_TO_FD produces, so PRIME_FD_TO_HANDLE,
+//! the v3d BO import and the virtio resource paths accept it unchanged.
+
+use super::*;
+
+pub(crate) struct Mem {
+    pub handle: u32,
+    pub phys: usize,
+    pub order: usize,
+}
+
+impl Mem {
+    /// `len` bytes of zeroed contiguous memory (rounded up to a page; the
+    /// buddy block behind it is a power of two pages).
+    pub fn alloc(len: usize) -> Result<Mem, isize> {
+        let pages = len.div_ceil(4096).max(1);
+        let d = drivers::drm_device_interface::DrmDumbBuffer::create(4096, pages as u32, 8, 0).map_err(|_| ENOMEM)?;
+        match drivers::drm_device_interface::dumb_buffer_phys_order(d.handle) {
+            Some((phys, order)) => Ok(Mem { handle: d.handle, phys, order }),
+            None => { drivers::drm_device_interface::dumb_free_handle(d.handle); Err(ENOMEM) }
+        }
+    }
+
+    pub fn capacity(&self) -> usize { 4096usize << self.order }
+
+    pub fn bytes(&self, n: usize) -> &mut [u8] {
+        let n = n.min(self.capacity());
+        unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(self.phys) as *mut u8, n) }
+    }
+
+    /// Frames of `[0, len)` for an mmap, each pinned (+1) for the VMA.
+    pub fn pin_frames(&self, len: usize) -> Result<Vec<usize>, isize> {
+        if len == 0 || len > self.capacity() { return Err(EINVAL); }
+        let frames: Vec<usize> = (0..len.div_ceil(4096)).map(|k| self.phys + k * 4096).collect();
+        mm::pageref::inc_many(&frames);
+        Ok(frames)
+    }
+
+    /// Retire the gem handle. A dma-buf fd or a mapping that still exists
+    /// keeps the pages alive (DRM refcount / page pins).
+    pub fn release(self) { drivers::drm_device_interface::dumb_free_handle(self.handle); }
+}
+
+/// Export the dumb object `handle` as a new dma-buf fd of `pid` (what
+/// PRIME_HANDLE_TO_FD does for a dumb buffer). `cloexec` = O_CLOEXEC.
+pub(crate) fn export_fd(pid: u32, handle: u32, cloexec: bool) -> Result<i32, isize> {
+    static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let Some(backing) = drivers::drm_device_interface::prime_export_acquire(handle, 0) else { return Err(EINVAL) };
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = alloc::format!("/tmp/dmabuf:v{}\0", n);
+    let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
+        name.as_ptr() as u64,
+        0x042 | 0x200 | if cloexec { 0x8_0000 } else { 0 },
+        0o600u64,
+    ]);
+    let newfd = vfs_reply_val(&vfs::handle(&open_msg, pid));
+    if newfd < 0 {
+        drivers::drm_device_interface::bo_release_exported(backing.obj);
+        return Err(newfd);
+    }
+    let vpid = sched::tgid_of(pid);
+    let n_pages = if backing.pages != 0 { backing.pages } else { 1usize << backing.order };
+    if !vfs::install_dmabuf_vmo(vpid, newfd as usize, backing.phys, n_pages, backing.len, backing.obj, handle) {
+        let _ = vfs::handle(&make_vfs_msg(vfs::VFS_CLOSE, &[newfd as u64]), pid);
+        let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[name.as_ptr() as u64]), pid);
+        drivers::drm_device_interface::bo_release_exported(backing.obj);
+        return Err(ENOMEM);
+    }
+    let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[name.as_ptr() as u64]), pid);
+    Ok(newfd as i32)
+}

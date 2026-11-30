@@ -32,7 +32,7 @@ use vfs_server as vfs;
 /// Sync-file / dma-buf fence ioctls (fd-minting, so answered here like PRIME).
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
-#[path = "v4l2.rs"]
+#[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
 #[path = "kvm/mod.rs"]
@@ -3107,7 +3107,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // /dev/video0: the V4L2 layer hands out its frame buffers directly.
     if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) = kind {
         if vfs::dynamic_device_major(port, dev_id) == Some(v4l2::VIDEO_MAJOR) {
-            match v4l2::mmap_frames(open_id, off, len) {
+            match v4l2::mmap_frames(dev_id, open_id, off, len) {
                 Ok(f) => { phys_addr = f[0]; v4l2_pins = Some(f); }
                 Err(e) => return e,
             }

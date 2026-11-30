@@ -1,0 +1,187 @@
+//! V4L2 (a child module of `syscall`, kept apart like `syncfile_ioctl`).
+//!
+//! One kernel port serves every V4L2/media node; the VFS tells the handler
+//! which node by `dev_id`:
+//!
+//!   0  /dev/video0     UVC camera                      (`camera.rs`)
+//!   1  /dev/video10    vdec-test, stateful decoder     (`m2m.rs` + `vdectest.rs`)
+//!   2  /dev/video11    vdec-test, stateless decoder    (`m2m.rs` + `vdectest.rs`)
+//!   3  /dev/media0     media controller of the vdec-test (`media.rs`)
+//!   4  request fds     MEDIA_IOC_REQUEST_ALLOC hands out opens of this
+//!                      hidden node (`/dev/media-request`), one request each
+//!
+//! `m2m.rs` is the memory-to-memory framework (two queues per open, MPLANE and
+//! single-plane buffer types, REQBUFS/CREATE_BUFS/QBUF/DQBUF/STREAMON/OFF,
+//! EXPBUF, decoder commands, controls, selection, poll); `mem.rs` owns the
+//! buffer memory (DRM dumb objects, so an exported dma-buf imports through
+//! the existing DRM/v3d/virtio PRIME paths); `event.rs` is the per-open event
+//! queue; `media.rs` the media controller and the request API. A real decoder
+//! plugs into `m2m` by implementing `M2mDriver` and calling `m2m::register`.
+//!
+//! Structs follow linux/videodev2.h and linux/media.h on LP64 (both arches).
+
+use super::*;
+
+mod camera;
+pub(crate) mod event;
+pub(crate) mod m2m;
+pub(crate) mod media;
+pub(crate) mod mem;
+mod vdectest;
+
+pub(crate) use camera::*;
+
+use core::sync::atomic::AtomicU32;
+use spin::Mutex;
+
+pub const VIDEO_MAJOR: u32 = 81;
+pub const MEDIA_MAJOR: u32 = 239;
+
+pub(super) const DEV_CAM: u32 = 0;
+pub(super) const DEV_VDEC: u32 = 1;
+pub(super) const DEV_VDEC_SL: u32 = 2;
+pub(super) const DEV_MEDIA: u32 = 3;
+pub(super) const DEV_REQ: u32 = 4;
+
+pub(super) const VFS_OPEN: u64 = 0x10;
+pub(super) const VFS_CLOSE: u64 = 0x13;
+pub(super) const VFS_POLL: u64 = 0x2F;
+
+pub(super) const EPERM: isize = -1;
+pub(super) const ENOENT: isize = -2;
+pub(super) const EINTR: isize = -4;
+pub(super) const EIO: isize = -5;
+pub(super) const EAGAIN: isize = -11;
+pub(super) const ENOMEM: isize = -12;
+pub(super) const EACCES: isize = -13;
+pub(super) const EFAULT: isize = -14;
+pub(super) const EBUSY: isize = -16;
+pub(super) const ENODEV: isize = -19;
+pub(super) const EINVAL: isize = -22;
+pub(super) const ENOTTY: isize = -25;
+pub(super) const ENOSPC: isize = -28;
+pub(super) const EPIPE: isize = -32;
+pub(super) const EBADR: isize = -53;
+
+pub(super) const POLLIN: u32 = 0x1;
+pub(super) const POLLPRI: u32 = 0x2;
+pub(super) const POLLOUT: u32 = 0x4;
+pub(super) const POLLERR: u32 = 0x8;
+pub(super) const POLLRDNORM: u32 = 0x40;
+pub(super) const POLLWRNORM: u32 = 0x100;
+
+static PORT: AtomicU32 = AtomicU32::new(0);
+
+/// Create the shared port, /dev/video0 and the vdec-test nodes. Called once at boot.
+pub(crate) fn init() {
+    let Some(port) = ipc::port::create(0) else { return };
+    if !ipc::port::register_kernel_handler(port, handle) { return; }
+    PORT.store(port, Ordering::Release);
+    camera::init(port);
+    vdectest::init(port);
+}
+
+/// Register a node of the shared port (media.rs / vdectest.rs).
+pub(super) fn register_node(path: &'static str, dev_id: u32, major: u32, minor: u32) {
+    let port = PORT.load(Ordering::Acquire);
+    if port != 0 { vfs::register_device_notify_open(path, port, dev_id, major, minor); }
+}
+
+// ── message and user-memory helpers ─────────────────────────────────────────
+
+pub(super) fn msg_arg(msg: &Message, n: usize) -> u64 {
+    u64::from_le_bytes(msg.data[n * 8..n * 8 + 8].try_into().unwrap_or([0u8; 8]))
+}
+
+pub(super) fn reply(v: i64) -> Message {
+    let mut m = Message::empty();
+    m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
+    m
+}
+
+pub(super) fn rd<const N: usize>(arg: usize) -> Result<[u8; N], isize> {
+    let mut b = [0u8; N];
+    if unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, N) } != 0 { Err(EFAULT) } else { Ok(b) }
+}
+pub(super) fn rd_vec(arg: usize, n: usize) -> Result<Vec<u8>, isize> {
+    let mut b = alloc::vec![0u8; n];
+    if n != 0 && unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, n) } != 0 { Err(EFAULT) } else { Ok(b) }
+}
+pub(super) fn wr(arg: usize, b: &[u8]) -> isize {
+    if unsafe { ua::copy_to_user(arg, b.as_ptr(), b.len()) } != 0 { EFAULT } else { 0 }
+}
+pub(super) fn g32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or([0; 4])) }
+pub(super) fn g64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8])) }
+pub(super) fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+pub(super) fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+pub(super) fn pstr(b: &mut [u8], o: usize, n: usize, s: &str) {
+    let k = s.len().min(n - 1);
+    b[o..o + k].copy_from_slice(&s.as_bytes()[..k]);
+}
+
+/// Poll key of one open of a node (the camera uses index 0).
+pub(super) fn open_key(open_id: u32) -> u64 { sched::poll_key(sched::poll_class::VIDEO, open_id) }
+
+static POLL_SEQ: AtomicU64 = AtomicU64::new(1);
+static WAKES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Queue a poll wake for `key`; delivered by `flush_wakes` once no V4L2 lock is held.
+pub(super) fn note_wake(key: u64) {
+    POLL_SEQ.fetch_add(1, Ordering::AcqRel);
+    let mut w = WAKES.lock();
+    if !w.contains(&key) { w.push(key); }
+}
+pub(super) fn flush_wakes() {
+    let keys: Vec<u64> = core::mem::take(&mut *WAKES.lock());
+    for k in keys { sched::wake_poll_key(k); }
+}
+
+/// A VFS_POLL reply for `revents`, keyed on `key`.
+pub(super) fn poll_reply(revents: u32, key: u64) -> Message {
+    let mut m = Message::empty();
+    m.data[0..8].copy_from_slice(&(revents as u64).to_le_bytes());
+    m.data[8..16].copy_from_slice(&POLL_SEQ.load(Ordering::Acquire).to_le_bytes());
+    m.data[24..32].copy_from_slice(&sched::poll_key_bit(key).to_le_bytes());
+    m.data[32] = 1;
+    sched::poll_reply_put_keys(&mut m.data, &[key]);
+    m
+}
+
+// ── the port handler ────────────────────────────────────────────────────────
+
+fn handle(msg: &Message, caller: u32, target: u32) -> Message {
+    let dev = msg_arg(msg, 0) as u32;
+    match dev {
+        DEV_CAM => camera::handle(msg, caller, target),
+        DEV_VDEC | DEV_VDEC_SL => m2m::handle(dev, msg),
+        DEV_MEDIA => media::handle_media(msg),
+        DEV_REQ => media::handle_request(msg),
+        _ => reply(-38),
+    }
+}
+
+/// mmap of a V4L2 node at `off` for `len` bytes (the buffers' frames, each pinned +1).
+pub(super) fn mmap_frames(dev_id: u32, open_id: u32, off: usize, len: usize) -> Result<Vec<usize>, isize> {
+    match dev_id {
+        DEV_CAM => camera::mmap_frames(open_id, off, len),
+        DEV_VDEC | DEV_VDEC_SL => m2m::mmap_frames(open_id, off, len),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Answer an ioctl on one of our nodes; `None` = not ours.
+pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
+    let ty = (cmd >> 8) & 0xFF;
+    if ty != 0x56 && ty != 0x7C { return None; }
+    let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) = vfs::vfs_get_node_kind(pid, fd) else { return None };
+    if port == 0 || port != PORT.load(Ordering::Acquire) { return None; }
+    let r = match dev_id {
+        DEV_CAM if ty == 0x56 => camera::ioctl(pid, fd, if open_id == 0 { u32::MAX } else { open_id }, cmd, arg),
+        DEV_VDEC | DEV_VDEC_SL if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
+        DEV_MEDIA if ty == 0x7C => media::ioctl_media(pid, open_id, cmd, arg),
+        DEV_REQ if ty == 0x7C => media::ioctl_request(open_id, cmd),
+        _ => return None,
+    };
+    flush_wakes();
+    Some(r)
+}
