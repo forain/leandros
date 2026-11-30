@@ -377,6 +377,22 @@ unsafe fn out_commit(fd: c_int, flags: u32, fb: u32, w: u32, h: u32, ptr: u64, c
     ioctl(fd, 0xC038_64BC as c_ulong, &mut a as *mut Atomic)
 }
 
+/// Like `out_commit` with OUT_FENCE_PTR on both CRTCs (1 -> p1, 2 -> p2).
+unsafe fn out_commit2(fd: c_int, flags: u32, fb: u32, w: u32, h: u32, p1: u64, p2: u64) -> c_int {
+    let objs: [u32; 3] = [30, 1, 2];
+    let counts: [u32; 3] = [10, 1, 1];
+    let props: [u32; 12] = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, PROP_OUT_FENCE_PTR, PROP_OUT_FENCE_PTR];
+    let vals: [u64; 12] = [1, fb as u64, 0, 0, (w as u64) << 16, (h as u64) << 16, 0, 0, w as u64, h as u64, p1, p2];
+    let mut a = Atomic::default();
+    a.flags = flags;
+    a.count_objs = 3;
+    a.objs = objs.as_ptr() as u64;
+    a.counts = counts.as_ptr() as u64;
+    a.props = props.as_ptr() as u64;
+    a.vals = vals.as_ptr() as u64;
+    ioctl(fd, 0xC038_64BC as c_ulong, &mut a as *mut Atomic)
+}
+
 /// `fd` is a master card fd with `fb` (w x h) scannable.
 pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
     let mut f = 0u32;
@@ -438,6 +454,27 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
     let rc = out_commit(fd, 0, fb, w, h, 0, true);
     report(b"outfence_close_early_ok", rc == 0, &mut f);
     let _ = read_ev(fd, 200);
+
+    // Two CRTCs naming one OUT_FENCE_PTR address: EINVAL, nothing committed,
+    // nothing stored (the first fd would leak).
+    let mut dup: i32 = -7;
+    let rc = out_commit2(fd, 0, fb, w, h, &mut dup as *mut i32 as u64, &mut dup as *mut i32 as u64);
+    report(b"outfence_dup_ptr_einval", rc != 0 && *__errno_location() == 22 && dup == -7, &mut f);
+
+    // A failing commit (unknown fb) with OUT_FENCE_PTR leaves the fence table
+    // usable: 100 failures, then a good commit still gets an fd (not ENOMEM).
+    let mut fails = 0;
+    for _ in 0..100 {
+        let mut o: i32 = -2;
+        let rc = out_commit(fd, 0, 0x7FFF_0000, w, h, &mut o as *mut i32 as u64, true);
+        if rc != 0 && o == -1 { fails += 1; }
+    }
+    report(b"outfence_fail_loop_all_fail", fails == 100, &mut f);
+    let _ = vbl(fd, REL, 2, 0);
+    ofd = -2;
+    let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
+    report(b"outfence_table_usable_after_failures", rc == 0 && ofd >= 0, &mut f);
+    if rc == 0 && ofd >= 0 { let _ = read_ev(fd, 1000); close(ofd); }
 
     f
 }

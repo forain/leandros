@@ -13381,6 +13381,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // commit is accepted. The driver signals it where the flip's event
         // is delivered; a commit that had no flip to hang it on signals it
         // here at once. A failed commit closes it and leaves -1.
+        if out_ptrs[0] != 0 && out_ptrs[0] == out_ptrs[1] {
+            // Both CRTCs storing their fd at one address would leak the first.
+            drivers::drm_device_interface::clear_in_fence();
+            return -22;
+        }
         if out_ptrs != [0, 0] {
             for &p in out_ptrs.iter().filter(|&&p| p != 0) {
                 if !validate_user_buf(p, 4) || !sched::uaccess::write_user(p, -1i32) {
@@ -13392,18 +13397,16 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 const EFD_CLOEXEC: u64 = 0x8_0000;
                 fn out_fence_signal(token: u64) -> bool { vfs::eventfd_slot_signal_unref(token as usize) }
                 drivers::drm_device_interface::set_out_fence_signaller(out_fence_signal);
-                let mut efds = [-1isize; 2];
+                // As Linux: the out fence's fd is only installed once the commit
+                // succeeded (no fd number is exposed to sibling threads before).
+                // Until then the commit holds the unattached slot.
+                let mut slots = [usize::MAX; 2];
+                let mut fids = [0u64; 2];
                 let mut err = 0isize;
                 for c in 0..2 {
                     if out_ptrs[c] == 0 { continue; }
-                    let efd_msg = make_vfs_msg(vfs::VFS_EVENTFD, &[0u64, EFD_CLOEXEC]);
-                    let efd = vfs_reply_val(&vfs::handle(&efd_msg, pid));
-                    if efd < 0 { err = efd; break; }
-                    efds[c] = efd;
-                    let slot = match vfs::vfs_get_node_kind(pid, efd as usize) {
-                        Some(vfs::VnodeKind::EventFd { slot }) => slot,
-                        _ => { err = -22; break; }
-                    };
+                    let slot = match vfs::eventfd_new_slot() { Ok(s) => s, Err(e) => { err = e; break; } };
+                    slots[c] = slot;
                     vfs::eventfd_slot_ref(slot);
                     // The fd is noted with the flip fence's id: until it signals, the fd
                     // is a PENDING fence as an IN_FENCE_FD / FENCE_FD_IN / SYNC_IOC_MERGE operand.
@@ -13414,17 +13417,25 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                         err = -12;
                         break;
                     };
-                    vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fid, user_backtrace(frame_ptr));
+                    fids[c] = fid;
                 }
                 let rc = if err != 0 { err } else {
                     let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
                     vfs_reply_val(&vfs::handle(&msg, pid))
                 };
                 drivers::drm_device_interface::signal_staged_out_fences();
+                if rc < 0 { drivers::drm_device_interface::clear_in_fence(); }
                 let mut bad = rc < 0;
+                let mut efds = [-1isize; 2];
                 if !bad {
                     for c in 0..2 {
-                        if efds[c] >= 0 && !sched::uaccess::write_user(out_ptrs[c], efds[c] as i32) { bad = true; }
+                        if slots[c] == usize::MAX { continue; }
+                        let efd = vfs::eventfd_install(pid, slots[c], EFD_CLOEXEC as u32);
+                        if efd < 0 { bad = true; continue; }
+                        efds[c] = efd;
+                        slots[c] = usize::MAX; // the fd owns the slot reference now
+                        vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fids[c], user_backtrace(frame_ptr));
+                        if !sched::uaccess::write_user(out_ptrs[c], efd as i32) { bad = true; }
                     }
                 }
                 if bad {
@@ -13435,8 +13446,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                             let _ = sched::uaccess::write_user(out_ptrs[c], -1i32);
                         }
                     }
-                    return if rc < 0 { rc } else { -14 };
                 }
+                // Slots no fd took over: drop the commit's own reference.
+                for c in 0..2 { if slots[c] != usize::MAX { vfs::eventfd_slot_unref(slots[c]); } }
+                if bad { return if rc < 0 { rc } else { -14 }; }
                 return rc;
             }
         }

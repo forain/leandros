@@ -3249,6 +3249,10 @@ pub fn clear_in_fence() {
 // flip to hang it on leaves it staged; the syscall layer then signals it.
 static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 2])>> = Mutex::new(Vec::new());
 static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
+// Overflow tier of OUT_RETRY (`out_flip_retry` drains both). Live tokens are
+// bounded by FLIP_PENDING (64) plus those already awaiting a retry; if both
+// tiers are still full the signaller spins on the signal instead of dropping.
+static OUT_RETRY2: sched::ksync::KSpinLock<[u64; 512]> = sched::ksync::KSpinLock::new([0; 512]);
 static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
 /// Flip-fence ids (bit 62) are never reused; `FLIP_PENDING` holds the
 /// unsignalled ones (a full table lets a new fence read as signalled).
@@ -3312,11 +3316,24 @@ fn out_flip_signal(tok: u64) {
     // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
     let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
     if signal((tok & 0xF_FFFF) - 1) { return; }
-    let mut r = OUT_RETRY.lock();
-    if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-        *e = tok;
-        OUT_RETRY_N.fetch_add(1, Ordering::Release);
+    {
+        let mut r = OUT_RETRY.lock();
+        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
+            *e = tok;
+            OUT_RETRY_N.fetch_add(1, Ordering::Release);
+            return;
+        }
     }
+    {
+        let mut r = OUT_RETRY2.lock();
+        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
+            *e = tok;
+            OUT_RETRY_N.fetch_add(1, Ordering::Release);
+            return;
+        }
+    }
+    // Both tiers full: never lose the token, spin until the eventfd is free.
+    while !signal((tok & 0xF_FFFF) - 1) { ::core::hint::spin_loop(); }
 }
 
 fn out_flip_retry() {
@@ -3324,7 +3341,13 @@ fn out_flip_retry() {
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
     if p == 0 { return; }
     let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    let mut r = OUT_RETRY.lock();
+    {
+        let mut r = OUT_RETRY.lock();
+        for e in r.iter_mut() {
+            if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+        }
+    }
+    let mut r = OUT_RETRY2.lock();
     for e in r.iter_mut() {
         if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
     }
@@ -8543,7 +8566,14 @@ impl DrmDeviceInterface {
             },
             _ => 0,
         };
-        let mut hw_ev_owned = hw_ev != 0;
+        let hw_ev_owned = ::core::cell::Cell::new(hw_ev != 0);
+        // Any error return while the commit still owns the cookie cancels it
+        // (retiring its out fence), instead of leaking it Pending.
+        struct HwEvGuard<'a>(&'a ::core::cell::Cell<bool>, u32);
+        impl Drop for HwEvGuard<'_> {
+            fn drop(&mut self) { if self.0.get() && self.1 != 0 { ext_event_cancel(self.1); } }
+        }
+        let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
         for i in 0..2 { if let Some(v) = want_vrr[i] { CRTC_VRR[i].store(v, Ordering::Relaxed); } }
         if let Some(v) = want_active { CRTC_ACTIVE[0].store(v as u32, Ordering::Relaxed); }
@@ -8612,14 +8642,14 @@ impl DrmDeviceInterface {
                     let src = (primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0));
                     let ext = if hw_flip.is_some() {
                         let r = ext_present_async(fb_id, open_id, src, hw_ev, flags & DRM_MODE_PAGE_FLIP_ASYNC != 0, &fenced_ids);
-                        if r.is_some() { hw_ev_owned = false; }
+                        if r.is_some() { hw_ev_owned.set(false); }
                         r
                     } else {
                         ext_present(fb_id, open_id, src, rects.as_deref())
                     };
                     if let Some(Err(_)) = ext {
                         // Refused (validation): the cookie was not taken.
-                        if hw_ev != 0 { ext_event_cancel(hw_ev); }
+                        if hw_ev != 0 { ext_event_cancel(hw_ev); hw_ev_owned.set(false); }
                     }
                     ext_presented = ext.is_some();
                     let r = if let Some(r) = ext { r.map(|_| 0usize) } else {
@@ -8717,7 +8747,7 @@ impl DrmDeviceInterface {
         // Real-vblank backend: a commit that queued no flip (cursor only,
         // nothing changed) completes its event at the next vblank.
         if let Some(f) = hw_flip {
-            if hw_ev_owned { (f.event)(hw_ev); }
+            if hw_ev_owned.replace(false) { (f.event)(hw_ev); }
             return Ok(0);
         }
 

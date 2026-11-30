@@ -13753,6 +13753,40 @@ fn handle_eventfd(pid: u32, initval: u64, flags: u32) -> Message {
     val_reply(fd as u64)
 }
 
+/// Mint an eventfd counter slot (counter 0, one reference) that no fd names
+/// yet; `eventfd_install` gives that reference to an fd, `eventfd_slot_unref`
+/// drops it. Lets a caller commit first and install the fd only on success.
+pub fn eventfd_new_slot() -> Result<usize, isize> {
+    let mut counters = EVENTFD_COUNTERS.lock();
+    let slot = loop {
+        match counters.iter().position(|&v| v == u64::MAX) {
+            Some(s) => break s,
+            None => {
+                drop(counters);
+                if !eventfd_grow() { return Err(-23); }
+                counters = EVENTFD_COUNTERS.lock();
+            }
+        }
+    };
+    counters[slot] = 0;
+    drop(counters);
+    EVENTFD_SEM.lock()[slot] = false;
+    EVENTFD_SEQ.lock()[slot] = 0;
+    EVENTFD_REFS.lock()[slot] = 1;
+    Ok(slot)
+}
+
+/// Install an fd for the slot `eventfd_new_slot` minted (the slot's reference
+/// moves to the fd). On failure the reference stays with the caller.
+pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
+    let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    fd as isize
+}
+
 /// Install a pidfd naming process `target` in `pid`'s table. `flags` may carry
 /// O_NONBLOCK (PIDFD_NONBLOCK); pidfds are always close-on-exec, as on Linux.
 /// The kernel has already checked that `target` is a live process.
