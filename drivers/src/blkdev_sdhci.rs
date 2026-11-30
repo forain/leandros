@@ -163,18 +163,28 @@ pub fn removed_generation() -> usize { 0 }
 /// `blk.rw=` policy: the SD facade has no per-disk write policy (boot FAT is read-only by construction).
 pub fn set_rw_list(_cmdline: &str) {}
 
-/// Flush every SD device before reboot/poweroff: `(ok, failed)`.
+/// Flush every SD device before reboot/poweroff: `(ok, failed)`. Empty
+/// slots of the sparse device table (slot 0) are skipped, not failures.
 pub fn flush_all_disks() -> (usize, usize) {
-    let (mut ok, mut bad) = (0, 0);
-    for i in 0..device_count() {
-        if flush(i) { ok += 1; } else { bad += 1; }
-    }
-    (ok, bad)
+    let t = flush_all_disks_tally();
+    (t.ok + t.unsupported, t.failed)
 }
 
 pub fn flush_all_disks_tally() -> crate::flush_logic::FlushTally {
-    let (ok, bad) = flush_all_disks();
-    crate::flush_logic::FlushTally { ok, unsupported: 0, failed: bad }
+    let mut t = crate::flush_logic::FlushTally::default();
+    for i in 0..device_count() {
+        let present = crate::sdhci::device_present(i);
+        let ok = present && flush(i);
+        if let Some(r) = crate::flush_logic::slot_flush_result(present, ok) {
+            if r == crate::flush_logic::FlushResult::Failed {
+                crate::pci::serial_debug("[REBOOT] disk flush failed: ");
+                crate::pci::serial_debug(dev_path(i));
+                crate::pci::serial_debug("\n");
+            }
+            t.add(r);
+        }
+    }
+    t
 }
 
 /// `LABEL=` / `PARTUUID=` mount sources are not resolved on the SD-card

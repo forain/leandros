@@ -2884,6 +2884,9 @@ pub fn is_boot_fat(dev_idx: usize) -> bool {
     matches!(dev_at(dev_idx), Some(d) if d.boot_fat)
 }
 
+/// True when slot `dev_idx` of the (sparse) device table holds a device.
+pub fn device_present(dev_idx: usize) -> bool { dev_at(dev_idx).is_some() }
+
 pub fn flush(dev_idx: usize) -> bool {
     dev_at(dev_idx).is_some()
 }
