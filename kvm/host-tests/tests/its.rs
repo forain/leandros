@@ -434,3 +434,41 @@ fn ptz_skips_enable_sync_but_not_lpi_add() {
     w(&mut g, &mut m, ITS, 4, 1);
     assert!(g.pending(0));
 }
+
+#[test]
+fn msi_to_unmapped_collection_does_not_latch() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 2, 8200, 1);
+    run_more(&mut g, &mut m, &[cmd(0x09, 0, 0, 3)]); // MAPC V=0
+    assert_eq!(g.its_msi(5, 2), Err(kvm::irqfd::ENOENT));
+    assert!(!g.pending(1));
+    run_more(&mut g, &mut m, &[cmd(0x09, 0, 0, 1 << 63 | 1 << 16 | 3), cmd(0x05, 0, 0, 0)]); // MAPC again
+    assert!(!g.pending(1), "the early MSI must not be delivered by a later MAPC");
+}
+
+#[test]
+fn msi_ebusy_when_its_or_lpis_disabled() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 2, 8200, 1);
+    w(&mut g, &mut m, REDIST + 0x2_0000, 4, 0); // vcpu 1: EnableLPIs = 0
+    assert_eq!(g.its_msi(5, 2), Err(abi_shim::EBUSY));
+    w(&mut g, &mut m, REDIST + 0x2_0000, 4, 1);
+    assert!(g.its_msi(5, 2).is_ok());
+    w(&mut g, &mut m, ITS, 4, 0); // GITS_CTLR.Enabled = 0
+    assert_eq!(g.its_msi(5, 2), Err(abi_shim::EBUSY));
+}
+
+#[test]
+fn translation_frame_reads_zero_and_writes_are_ignored() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 2, 8200, 1);
+    let mut v = 0xdead_beef_u64;
+    assert!(g.mmio_mem(0, ITS + 0x1_0040, 4, false, &mut v, &mut NoMem));
+    assert_eq!(v, 0);
+    let mut v = 2u64;
+    assert!(g.mmio_mem(0, ITS + 0x1_0040, 4, true, &mut v, &mut m));
+    assert!(!g.pending(1));
+}

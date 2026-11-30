@@ -68,7 +68,7 @@ impl Vm {
     /// Guest EOI of the level SPIs `ints`: de-assert each irqfd line and signal its resamplefd.
     pub(super) fn resample(self: &Arc<Vm>, ints: &[u32]) {
         for &intid in ints {
-            let hits = self.irqfds.lock().resample_for(intid);
+            let hits = { let r = self.routes.lock(); self.irqfds.lock().resample_routed(intid, &r) };
             for (gsi, rslot) in hits {
                 fire(self, gsi, false);
                 vfs::eventfd_slot_signal(rslot);
@@ -91,7 +91,11 @@ fn on_eventfd_write(slot: usize) {
         let hits: Vec<(u32, bool)> = {
             let t = vm.irqfds.lock();
             if !t.has_slot(slot) { continue; }
-            t.gsis_for(slot).into_iter().map(|g| (g, t.resample_for(pure::gsi_to_intid(g)).iter().any(|x| x.0 == g))).collect()
+            let r = vm.routes.lock();
+            t.gsis_for(slot).into_iter().map(|g| (g, match r.resolve(g) {
+                ::kvm::irqfd::Dest::Spi(p) => t.resample_routed(pure::gsi_to_intid(p), &r).iter().any(|x| x.0 == g),
+                _ => false,
+            })).collect()
         };
         vfs::eventfd_slot_drain(slot);
         for (gsi, resampled) in hits {

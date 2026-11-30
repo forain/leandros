@@ -68,6 +68,7 @@ pub mod ioctl {
     pub const KVM_IOEVENTFD: usize = iow(0x79, size_of::<KvmIoeventfd>());
     pub const KVM_GET_DIRTY_LOG: usize = iow(0x42, size_of::<KvmDirtyLog>());
     pub const KVM_CLEAR_DIRTY_LOG: usize = iowr(0xc0, size_of::<KvmClearDirtyLog>());
+    pub const KVM_GET_STATS_FD: usize = io(0xce);
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
     pub const KVM_CREATE_DEVICE: usize = iowr(0xe0, size_of::<KvmCreateDevice>());

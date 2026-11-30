@@ -1037,10 +1037,11 @@ unsafe fn ph_its() -> bool {
     let mut m = MsiArg { lo: 0x0808_0000 + 0x10040, hi: 0, data: 3, flags: 0, devid: 0x10, pad: [0; 12] };
     if ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg) >= 0 || errno() != EINVAL { return fail(n, b"MSI without VALID_DEVID must be EINVAL", errno() as u64); }
     m.flags = 1;
+    // The ITS is not enabled here (GITS_CTLR.Enabled = 0): -EBUSY as in Linux (an unmapped event on an enabled ITS gives 0: itsinv).
     let r = ioctl(vm, KVM_SIGNAL_MSI, &m as *const MsiArg);
-    if r != 0 { return fail(n, b"MSI to an unmapped event must return 0", r as u64); }
+    if r != -1 || errno() != 16 { return fail(n, b"MSI with the ITS disabled must be EBUSY, rc", r as u64); }
     close(its); close(g); close(vm); close(kvm);
-    pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (unmapped event dropped)")
+    pass(n, b"ITS device + GITS_* registers + reset, MSI/IRQCHIP routing, KVM_SIGNAL_MSI (EBUSY while the ITS is disabled)")
 }
 
 
@@ -1344,12 +1345,288 @@ unsafe fn ph_dirtylog() -> bool {
     a && b
 }
 
+// ---- ITS parity phases: itsinv / itstrans / itsstress (lane kvmits2) -------------------------------
+const T_PEND2: u64 = TB + 0x7_0000;
+struct ItsW { c: Ctx, t: *mut u8, g: c_int, its: c_int, q: u64 }
+
+/// VM + 2 vCPUs + vGICv3 + ITS (bases, INIT), table slot at TB, LPI properties 8192..8448 enabled
+/// (priority 0xa0), command queue/device/collection tables programmed, ITS enabled. `None` = failed or skipped.
+unsafe fn its_world(n: &[u8], kvm: c_int, code: &[u32]) -> Option<ItsW> {
+    let pvm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+    if pvm < 0 { fail(n, b"CREATE_VM errno", errno() as u64); return None; }
+    let (r3, _) = create_dev(pvm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
+    close(pvm);
+    if r3 < 0 { close(kvm); skip(n, b"no GICv3 vGIC on this host"); return None; }
+    let c = setup(n, kvm, code)?;
+    let t = mmap(null_mut(), TB_SIZE, 3, 0x22, -1, 0);
+    if t as isize == -1 { fail(n, b"mmap tables errno", errno() as u64); return None; }
+    let t = t as *mut u8;
+    let mut o = 0;
+    while o < TB_SIZE { t.add(o).write_volatile(0); o += 4096; }
+    let rg = MemRegion { slot: 1, flags: 0, gpa: TB, size: TB_SIZE as u64, hva: t as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { fail(n, b"table memslot errno", errno() as u64); return None; }
+    if vcpu_create(c.vm, 1, c.run_len, true).is_none() { fail(n, b"vcpu 1 create errno", errno() as u64); return None; }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { fail(n, b"create vGICv3 errno", errno() as u64); return None; }
+    let g = cd.fd as c_int;
+    if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) || !dev_attr(g, 4, 0, 0, 0) { fail(n, b"vGICv3 setup errno", errno() as u64); return None; }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_ITS, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { fail(n, b"create ITS errno", errno() as u64); return None; }
+    let its = cd.fd as c_int;
+    if !dev_attr(its, 0, 4, ITS_BASE, 8) || !dev_attr(its, 4, 0, 0, 0) { fail(n, b"ITS setup errno", errno() as u64); return None; }
+    if !dev_attr(g, 1, 0x0, 0x12, 4) { fail(n, b"GICD_CTLR errno", errno() as u64); return None; }
+    for i in 0..256usize { t.add((T_PROP - TB) as usize + 8 + i).write_volatile(0xa1); }
+    for cpu in 0..2u64 {
+        let pend = if cpu == 0 { T_PEND } else { T_PEND2 };
+        if !dev_attr(g, 5, cpu << 32 | 0x70, T_PROP | 15, 4) || !dev_attr(g, 5, cpu << 32 | 0x78, pend, 4) { fail(n, b"GICR_PROPBASER/PENDBASER errno", errno() as u64); return None; }
+    }
+    if !its_up(its) { fail(n, b"ITS table registers errno", errno() as u64); return None; }
+    Some(ItsW { c, t, g, its, q: 0 })
+}
+
+/// Queue `cmds` (the queue wraps at 128 entries) and move GITS_CWRITER; true when CREADR caught up.
+unsafe fn qcmds(w: &mut ItsW, cmds: &[[u64; 4]]) -> bool {
+    for cm in cmds {
+        for (j, q) in cm.iter().enumerate() { tw(w.t, T_CMDQ + w.q * 32 + (j * 8) as u64, *q); }
+        w.q = (w.q + 1) % 128;
+    }
+    dev_attr(w.its, 8, 0x88, w.q * 32, 8) && matches!(dev_get(w.its, 8, 0x90), Some(r) if r == w.q * 32)
+}
+const ITS_DEV: u64 = 0x10;
+const fn c_mapd(valid: bool) -> [u64; 4] { [0x08 | ITS_DEV << 32, 5, if valid { 1 << 63 | T_ITT } else { 0 }, 0] } // 64 events
+const fn c_mapc(icid: u64, vcpu: u64, valid: bool) -> [u64; 4] { [0x09, 0, (valid as u64) << 63 | vcpu << 16 | icid, 0] }
+const fn c_mapti(ev: u64, lpi: u64, icid: u64) -> [u64; 4] { [0x0a | ITS_DEV << 32, ev | lpi << 32, icid, 0] }
+const fn c_ev(op: u64, ev: u64, icid: u64) -> [u64; 4] { [op | ITS_DEV << 32, ev, icid, 0] } // CLEAR 4, INT 3, DISCARD 0xf, MOVI 1
+const C_SYNC: [u64; 4] = [0x05, 0, 0, 0];
+
+/// 1 / 0 = the LPI is / is not pending in vCPU `vcpu`'s saved pending table; -1 = save failed.
+unsafe fn pv(w: &ItsW, vcpu: usize, intid: u64) -> i64 {
+    let base = (if vcpu == 0 { T_PEND } else { T_PEND2 } - TB) as usize;
+    let mut o = 0;
+    while o < 0x1000 { (w.t.add(base + o) as *mut u64).write_volatile(0); o += 8; }
+    if !dev_attr(w.g, 4, 3, 0, 0) { return -1; }
+    ((w.t.add(base + (intid / 8) as usize).read_volatile() >> (intid % 8)) & 1) as i64
+}
+/// The same MSI twice (the second one is a translation "hit"): its rc, -errno, or -1000 when they differ.
+unsafe fn msi2(vm: c_int, ev: u32) -> i64 {
+    let a = msi(vm, ITS_DEV as u32, ev); let ea = errno();
+    let b = msi(vm, ITS_DEV as u32, ev);
+    if a != b { -1000 } else if a < 0 { -(ea as i64) } else { a as i64 }
+}
+
+unsafe fn ph_itsinv() -> bool {
+    let n = b"itsinv";
+    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as i64 as u64, ($exp) as i64 as u64) { return false; } } }
+    macro_rules! q { ($w:expr, $($c:expr),+) => { if !qcmds(&mut $w, &[$($c),+]) { return fail(n, b"command queue not consumed", 0); } } }
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(mut w) = its_world(n, kvm, &IRQ_BLOB) else { return false; };
+    let vm = w.c.vm;
+    q!(w, c_mapd(true), c_mapc(1, 0, true), c_mapc(2, 1, true), c_mapti(0, 8200, 1), C_SYNC);
+    if !dev_attr(w.g, 5, 0, 1, 4) || !dev_attr(w.g, 5, 1 << 32, 1, 4) { return fail(n, b"GICR_CTLR EnableLPIs errno", errno() as u64); }
+    // 1. mapped: delivered (twice), pending on vCPU 0 only; an unmapped event is dropped
+    ck!(b"1: MSI rc", msi2(vm, 0), 1); ck!(b"1: pending v0", pv(&w, 0, 8200), 1); ck!(b"1: pending v1", pv(&w, 1, 8200), 0);
+    ck!(b"1: unmapped event rc", msi2(vm, 5), 0);
+    q!(w, c_ev(4, 0, 0), C_SYNC); ck!(b"1: CLEAR", pv(&w, 0, 8200), 0);
+    // 2. DISCARD
+    q!(w, c_ev(0xf, 0, 0), C_SYNC); ck!(b"2: MSI after DISCARD", msi2(vm, 0), 0); ck!(b"2: pending", pv(&w, 0, 8200), 0);
+    // 3. MAPTI to a new LPI: only the new one pends
+    q!(w, c_mapti(0, 8201, 1), C_SYNC);
+    ck!(b"3: MSI rc", msi2(vm, 0), 1); ck!(b"3: new LPI", pv(&w, 0, 8201), 1); ck!(b"3: old LPI", pv(&w, 0, 8200), 0);
+    q!(w, c_ev(4, 0, 0), C_SYNC);
+    // 4. MOVI to collection 2 (vCPU 1)
+    q!(w, c_ev(1, 0, 2), C_SYNC);
+    ck!(b"4: MSI rc", msi2(vm, 0), 1); ck!(b"4: pending v1", pv(&w, 1, 8201), 1); ck!(b"4: pending v0", pv(&w, 0, 8201), 0);
+    q!(w, c_ev(4, 0, 0), C_SYNC);
+    // 5. unmapped collection: no latch, and a later MAPC must not deliver it
+    q!(w, c_mapc(2, 1, false), C_SYNC);
+    ck!(b"5: MSI to an unmapped collection", msi2(vm, 0), 0);
+    ck!(b"5: latched v0", pv(&w, 0, 8201), 0); ck!(b"5: latched v1", pv(&w, 1, 8201), 0);
+    q!(w, c_mapc(2, 1, true), C_SYNC);
+    ck!(b"5: delivered by the later MAPC (v1)", pv(&w, 1, 8201), 0); ck!(b"5: delivered by the later MAPC (v0)", pv(&w, 0, 8201), 0);
+    ck!(b"5: MSI after the re-MAPC", msi2(vm, 0), 1); ck!(b"5: pending v1", pv(&w, 1, 8201), 1);
+    q!(w, c_ev(4, 0, 0), C_SYNC);
+    // 6. MAPD V=0
+    q!(w, c_mapd(false), C_SYNC); ck!(b"6: MSI after MAPD V=0", msi2(vm, 0), 0);
+    // 7. GITS_CTLR.Enabled = 0 -> EBUSY
+    q!(w, c_mapd(true), c_mapti(0, 8201, 2), C_SYNC);
+    if !dev_attr(w.its, 8, 0, 0, 4) { return fail(n, b"GITS_CTLR off errno", errno() as u64); }
+    ck!(b"7: MSI with the ITS disabled (-EBUSY)", msi2(vm, 0), -16i64);
+    if !dev_attr(w.its, 8, 0, 1, 4) { return fail(n, b"GITS_CTLR on errno", errno() as u64); }
+    ck!(b"7: MSI with the ITS re-enabled", msi2(vm, 0), 1);
+    q!(w, c_ev(4, 0, 0), C_SYNC);
+    // 8. EnableLPIs = 0 at the target redistributor -> EBUSY
+    if !dev_attr(w.g, 5, 1 << 32, 0, 4) { return fail(n, b"GICR_CTLR clear errno", errno() as u64); }
+    ck!(b"8: MSI with LPIs disabled (-EBUSY)", msi2(vm, 0), -16i64);
+    if !dev_attr(w.g, 5, 1 << 32, 1, 4) { return fail(n, b"GICR_CTLR set errno", errno() as u64); }
+    ck!(b"8: MSI with LPIs re-enabled", msi2(vm, 0), 1);
+    close(w.its); close(w.g); close(vm); close(kvm);
+    pass(n, b"invalidation/remap: DISCARD, MAPTI, MOVI, unmapped collection (no latch), MAPD V=0, ITS off and EnableLPIs=0 give EBUSY")
+}
+
+/// Guest: store 3 to GITS_TRANSLATER (ITS+0x10040), load it back (preloaded 0x55), report the loaded value at MMIO_GPA.
+static ITS_TRANS_BLOB: [u32; 9] = [
+    0xd2a10120, // movz x0, #0x809, lsl #16
+    0xf2800800, // movk x0, #0x40
+    0x52800061, // movz w1, #3
+    0xb9000001, // str w1, [x0]
+    0x52800aa2, // movz w2, #0x55
+    0xb9400002, // ldr w2, [x0]
+    0xd2a12003, // movz x3, #0x900, lsl #16
+    0xb9000062, // str w2, [x3]
+    0x14000000, // b .
+];
+
+unsafe fn ph_itstrans() -> bool {
+    let n = b"itstrans";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(mut w) = its_world(n, kvm, &ITS_TRANS_BLOB) else { return false; };
+    if !qcmds(&mut w, &[c_mapd(true), c_mapc(1, 0, true), c_mapti(3, 8200, 1), C_SYNC]) { return fail(n, b"command queue not consumed", 0); }
+    if !dev_attr(w.g, 5, 0, 1, 4) || !dev_attr(w.g, 5, 1 << 32, 1, 4) { return fail(n, b"GICR_CTLR EnableLPIs errno", errno() as u64); }
+    // The first KVM_EXIT_MMIO must be the report, not the GITS_TRANSLATER store or load.
+    let Some(v) = expect_mmio(n, &w.c, b"report", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"load from GITS_TRANSLATER (RAZ)", v, 0) { return false; }
+    if !want(n, b"LPI pending after a CPU write to GITS_TRANSLATER", (pv(&w, 0, 8200) | pv(&w, 1, 8200) << 1) as u64, 0) { return false; }
+    if !qcmds(&mut w, &[c_ev(3, 3, 0), C_SYNC]) { return fail(n, b"INT queue not consumed", 0); }
+    if !want(n, b"LPI pending after the VMM-queued INT", pv(&w, 0, 8200) as u64, 1) { return false; }
+    close(w.its); close(w.g); close(w.c.vm); close(kvm);
+    pass(n, b"GITS_TRANSLATER: CPU write ignored (no MMIO exit, no LPI), load reads 0; a VMM-queued INT pends the LPI")
+}
+
+static S_VM: AtomicU64 = AtomicU64::new(0);
+static S_N: AtomicU64 = AtomicU64::new(0);
+static S_SPAN: AtomicU64 = AtomicU64::new(32);
+static S_DONE: AtomicU64 = AtomicU64::new(0);
+static S_SENT: AtomicU64 = AtomicU64::new(0);
+static S_OK: AtomicU64 = AtomicU64::new(0);
+static S_BAD: AtomicU64 = AtomicU64::new(0);
+const STORM_BUDGET_NS: u64 = 25_000_000_000;
+
+/// Sends `S_N` MSIs round-robin over events 0..S_SPAN. Events 0..31 are stable (rc must be 1); 32..63 are
+/// being churned by the main thread (rc 0 or 1).
+extern "C" fn msi_sender(_a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let vm = S_VM.load(SeqCst) as c_int;
+        let (n, span) = (S_N.load(SeqCst), S_SPAN.load(SeqCst));
+        let t0 = now_ns();
+        let (mut ok, mut bad, mut i) = (0u64, 0u64, 0u64);
+        while i < n {
+            if i & 1023 == 0 && now_ns() - t0 > STORM_BUDGET_NS { break; }
+            let ev = (i * 7 % span) as u32;
+            let r = msi(vm, ITS_DEV as u32, ev);
+            if ev < 32 { if r == 1 { ok += 1 } else { bad += 1 } } else if r != 0 && r != 1 { bad += 1 }
+            i += 1;
+        }
+        S_SENT.store(i, SeqCst); S_OK.store(ok, SeqCst); S_BAD.store(bad, SeqCst);
+        S_DONE.store(1, SeqCst);
+    }
+    null_mut()
+}
+
+/// Run the sender (and, with `churn`, remap events 32..63 from this thread meanwhile).
+/// Returns (sent, stable delivered, bad rc, elapsed ns, churn batches).
+unsafe fn storm(vm: c_int, n: u64, span: u64, churn: Option<&mut ItsW>) -> Option<(u64, u64, u64, u64, u64)> {
+    S_VM.store(vm as u64, SeqCst); S_N.store(n, SeqCst); S_SPAN.store(span, SeqCst); S_DONE.store(0, SeqCst);
+    let t0 = now_ns();
+    let mut th = 0usize;
+    if pthread_create(&mut th, null(), msi_sender, null_mut()) != 0 { return None; }
+    let mut churned = 0u64;
+    if let Some(w) = churn {
+        while S_DONE.load(SeqCst) == 0 {
+            let ev = 32 + churned % 32;
+            let icid = 1 + (churned & 1);
+            let ok = if churned % 3 == 2 { qcmds(w, &[c_ev(0xf, ev, 0), c_mapti(ev, 8200 + ev, icid), C_SYNC]) } else { qcmds(w, &[c_ev(1, ev, icid), C_SYNC]) };
+            if !ok { pthread_join(th, null_mut()); return None; }
+            churned += 1;
+        }
+    }
+    pthread_join(th, null_mut());
+    Some((S_SENT.load(SeqCst), S_OK.load(SeqCst), S_BAD.load(SeqCst), now_ns() - t0, churned))
+}
+
+unsafe fn time_ns(iters: u64, mut f: impl FnMut()) -> u64 {
+    let t0 = now_ns();
+    for _ in 0..iters { f(); }
+    (now_ns() - t0) / iters
+}
+
+unsafe fn ph_itsstress() -> bool {
+    let n = b"itsstress";
+    macro_rules! ck { ($what:expr, $got:expr, $exp:expr) => { if !want(n, $what, ($got) as i64 as u64, ($exp) as i64 as u64) { return false; } } }
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(mut w) = its_world(n, kvm, &IRQ_BLOB) else { return false; };
+    let vm = w.c.vm;
+    let mut ok = qcmds(&mut w, &[c_mapd(true), c_mapc(1, 0, true), c_mapc(2, 1, true)]);
+    let mut k = 0u64;
+    while k < 64 { ok &= qcmds(&mut w, &[c_mapti(k, 8200 + k, 1)]); k += 1; }
+    ok &= qcmds(&mut w, &[C_SYNC]);
+    if !ok { return fail(n, b"mapping commands not consumed", 0); }
+    if !dev_attr(w.g, 5, 0, 1, 4) || !dev_attr(w.g, 5, 1 << 32, 1, 4) { return fail(n, b"GICR_CTLR EnableLPIs errno", errno() as u64); }
+
+    // A. storm over the 32 stable events, no churn: MSI/s baseline, every MSI delivered, exactly those LPIs pend.
+    let Some((sent, okc, bad, ns, _)) = storm(vm, 200_000, 32, None) else { return fail(n, b"storm A failed", 0); };
+    ck!(b"A: MSIs delivered (rc==1)", okc, sent); ck!(b"A: bad rc", bad, 0);
+    let mut wrong = 0u64;
+    for ev in 0..64u64 { let p = pv(&w, 0, 8200 + ev) | pv(&w, 1, 8200 + ev); if (p == 1) != (ev < 32) { wrong += 1; } }
+    ck!(b"A: LPIs with wrong pending state (lost or extra)", wrong, 0);
+    let rate = sent * 1_000_000_000 / ns.max(1);
+    // B. per-MSI cost: ioctl floor, device-table miss, event-table miss (both lookups, nothing latched), full MSI.
+    let it = 20_000u64;
+    let floor = time_ns(it, || { ioctl(vm, KVM_CHECK_EXTENSION, 0usize); });
+    let devmiss = time_ns(it, || { msi(vm, 0x99, 0); });
+    let evmiss = time_ns(it, || { msi(vm, ITS_DEV as u32, 100); });
+    let full = time_ns(it, || { msi(vm, ITS_DEV as u32, 0); });
+    let share = if full > 0 { evmiss.saturating_sub(floor) * 100 / full } else { 0 };
+    // C. irqfd: two MSI-routed GSIs (6 -> event 1 with a resamplefd, 7 -> event 2), 2000 writes each.
+    let mut qq = true;
+    for ev in 0..32u64 { qq &= qcmds(&mut w, &[c_ev(4, ev, 0)]); }
+    qq &= qcmds(&mut w, &[C_SYNC]);
+    if !qq { return fail(n, b"CLEAR commands not consumed", 0); }
+    let mut rb = RouteBuf { nr: 2, flags: 0, e: [[0; 12]; 2] };
+    rb.e[0][0] = 6; rb.e[0][1] = 2; rb.e[0][2] = 1; rb.e[0][4] = (ITS_BASE + 0x10040) as u32; rb.e[0][6] = 1; rb.e[0][7] = ITS_DEV as u32;
+    rb.e[1][0] = 7; rb.e[1][1] = 2; rb.e[1][2] = 1; rb.e[1][4] = (ITS_BASE + 0x10040) as u32; rb.e[1][6] = 2; rb.e[1][7] = ITS_DEV as u32;
+    if ioctl(vm, KVM_SET_GSI_ROUTING, &rb as *const RouteBuf) != 0 { return fail(n, b"SET_GSI_ROUTING errno", errno() as u64); }
+    let (e1, e2, rs) = (eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK));
+    let a1 = IrqfdArg { fd: e1 as u32, gsi: 6, flags: IRQFD_RESAMPLE, resamplefd: rs as u32, pad: [0; 16] };
+    let a2 = IrqfdArg { fd: e2 as u32, gsi: 7, flags: 0, resamplefd: 0, pad: [0; 16] };
+    if ioctl(vm, KVM_IRQFD, &a1 as *const IrqfdArg) != 0 || ioctl(vm, KVM_IRQFD, &a2 as *const IrqfdArg) != 0 { return fail(n, b"KVM_IRQFD on an MSI GSI errno", errno() as u64); }
+    let one = 1u64;
+    for _ in 0..2000 { write(e1, &one as *const u64 as *const u8, 8); write(e2, &one as *const u64 as *const u8, 8); }
+    ck!(b"C: irqfd (resample) MSI pends event 1", pv(&w, 0, 8201), 1); ck!(b"C: irqfd MSI pends event 2", pv(&w, 0, 8202), 1);
+    ck!(b"C: neighbour event 0 stays clear", pv(&w, 0, 8200), 0); ck!(b"C: neighbour event 3 stays clear", pv(&w, 0, 8203), 0);
+    let mut buf = [0u8; 8];
+    ck!(b"C: MSI GSI resamplefd must stay quiet (read rc)", read(rs, buf.as_mut_ptr(), 8), -1i64);
+    let d1 = IrqfdArg { fd: e1 as u32, gsi: 6, flags: IRQFD_DEASSIGN, resamplefd: 0, pad: [0; 16] };
+    let d2 = IrqfdArg { fd: e2 as u32, gsi: 7, flags: IRQFD_DEASSIGN, resamplefd: 0, pad: [0; 16] };
+    if ioctl(vm, KVM_IRQFD, &d1 as *const IrqfdArg) != 0 || ioctl(vm, KVM_IRQFD, &d2 as *const IrqfdArg) != 0 { return fail(n, b"irqfd deassign errno", errno() as u64); }
+    // D. storm over all 64 events while this thread churns events 32..63 (MOVI, DISCARD + MAPTI).
+    let mut qq = true;
+    for ev in 0..32u64 { qq &= qcmds(&mut w, &[c_ev(4, ev, 0)]); }
+    if !qq { return fail(n, b"CLEAR commands not consumed", 0); }
+    let Some((sent2, ok2, bad2, ns2, churned)) = storm(vm, 200_000, 64, Some(&mut w)) else { return fail(n, b"storm D: queue stalled or thread failed", 0); };
+    if !qcmds(&mut w, &[C_SYNC]) { return fail(n, b"final SYNC not consumed", 0); }
+    ck!(b"D: bad rc (lost stable MSI, or an error on a churned event)", bad2, 0);
+    let _ = ok2;
+    let mut lost = 0u64;
+    for ev in 0..32u64 { if pv(&w, 0, 8200 + ev) != 1 { lost += 1; } }
+    ck!(b"D: stable LPIs not pending after the storm", lost, 0);
+    Line::new().s(b"KVMTEST itsstress PASS ").d(sent).s(b" MSIs in ").d(ns / 1_000_000).s(b" ms = ").d(rate).s(b" MSI/s, none lost or extra").flush();
+    Line::new().s(b"KVMTEST itsstress cost ns/call: ioctl floor ").d(floor).s(b", dev miss ").d(devmiss).s(b", event miss ").d(evmiss).s(b", full MSI ").d(full)
+        .s(b" => ITS lookup <= ").d(share).s(b"% of an MSI").flush();
+    Line::new().s(b"KVMTEST itsstress churn ").d(churned).s(b" batches vs ").d(sent2).s(b" MSIs in ").d(ns2 / 1_000_000).s(b" ms; irqfd 2x2000 ok, MSI-GSI resamplefd quiet").flush();
+    PASS += 1;
+    close(w.its); close(w.g); close(vm); close(kvm);
+    true
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 22] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 25] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
-    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave),
+    (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog),
 ];

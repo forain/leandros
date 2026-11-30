@@ -2,6 +2,7 @@
 //! default routing maps GSI n to SPI n (INTID n + 32). With `KVM_IRQFD_FLAG_RESAMPLE` the guest
 //! EOI of the (level) interrupt de-asserts the line and signals `resample`.
 use crate::abi::*;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 pub const EINVAL: i32 = 22;
@@ -60,9 +61,13 @@ impl IrqfdTable {
     pub fn has_slot(&self, slot: usize) -> bool { self.list.iter().any(|x| x.slot == slot) }
 
     /// Resample registrations (gsi, resample slot) for the guest EOI of INTID `intid`.
-    pub fn resample_for(&self, intid: u32) -> Vec<(u32, usize)> {
+    pub fn resample_for(&self, intid: u32) -> Vec<(u32, usize)> { self.resample_routed(intid, &Routes::new()) }
+
+    /// Like `resample_for`, but a GSI follows the routing table: only an SPI route whose
+    /// INTID is `intid` matches (an MSI-routed GSI never resamples, as on Linux).
+    pub fn resample_routed(&self, intid: u32, routes: &Routes) -> Vec<(u32, usize)> {
         self.list.iter()
-            .filter(|x| gsi_to_intid(x.gsi) == intid)
+            .filter(|x| matches!(routes.resolve(x.gsi), Dest::Spi(p) if gsi_to_intid(p) == intid))
             .filter_map(|x| x.resample.map(|r| (x.gsi, r)))
             .collect()
     }
@@ -82,10 +87,10 @@ pub enum Dest {
 
 /// The VM's GSI routing table. A GSI with no entry keeps the arm64 default (SPI n + 32).
 #[derive(Default)]
-pub struct Routes { list: Vec<(u32, Dest)> }
+pub struct Routes { list: Vec<(u32, Dest)>, index: BTreeMap<u32, Dest> }
 
 impl Routes {
-    pub fn new() -> Self { Routes { list: Vec::new() } }
+    pub fn new() -> Self { Routes { list: Vec::new(), index: BTreeMap::new() } }
     pub fn len(&self) -> usize { self.list.len() }
     pub fn is_empty(&self) -> bool { self.list.is_empty() }
 
@@ -109,16 +114,19 @@ impl Routes {
             };
             list.push((e.gsi, d));
         }
+        let mut index = BTreeMap::new();
+        for &(g, d) in &list { index.entry(g).or_insert(d); } // the first entry per GSI wins
         self.list = list;
+        self.index = index;
         Ok(())
     }
 
     /// The explicit route of `gsi`, if any.
-    pub fn get(&self, gsi: u32) -> Option<Dest> { self.list.iter().find(|x| x.0 == gsi).map(|x| x.1) }
+    pub fn get(&self, gsi: u32) -> Option<Dest> { self.index.get(&gsi).copied() }
 
     /// Resolve `gsi`: its route, or the default SPI mapping.
     pub fn resolve(&self, gsi: u32) -> Dest {
         // Several entries may share a GSI; the first one is used.
-        self.list.iter().find(|x| x.0 == gsi).map_or(Dest::Spi(gsi), |x| x.1)
+        self.index.get(&gsi).copied().unwrap_or(Dest::Spi(gsi))
     }
 }

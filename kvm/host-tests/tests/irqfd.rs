@@ -60,3 +60,24 @@ fn routes_default_irqchip_and_msi() {
     assert!(r.set(&e).is_err());
     assert!(r.set(&[]).is_ok() && r.is_empty());
 }
+
+#[test]
+fn resample_follows_routes_and_index_first_entry_wins() {
+    use kvm::abi::*;
+    use kvm::irqfd::{Dest, Routes};
+    let mut t = IrqfdTable::new();
+    t.assign(Irqfd { slot: 1, gsi: 4, resample: Some(9) }).unwrap(); // MSI-routed
+    t.assign(Irqfd { slot: 2, gsi: 6, resample: Some(8) }).unwrap(); // re-routed to SPI pin 20
+    let mut r = Routes::new();
+    assert_eq!(t.resample_routed(36, &r), vec![(4, 9)]); // default routing
+    let mut e = [KvmIrqRoutingEntry::default(); 3];
+    e[0] = KvmIrqRoutingEntry { gsi: 4, type_: KVM_IRQ_ROUTING_MSI, flags: KVM_MSI_VALID_DEVID, u: [0, 0, 3, 0x18, 0, 0, 0, 0], ..Default::default() };
+    e[1] = KvmIrqRoutingEntry { gsi: 6, type_: KVM_IRQ_ROUTING_IRQCHIP, u: [0, 20, 0, 0, 0, 0, 0, 0], ..Default::default() };
+    e[2] = KvmIrqRoutingEntry { gsi: 6, type_: KVM_IRQ_ROUTING_IRQCHIP, u: [0, 21, 0, 0, 0, 0, 0, 0], ..Default::default() };
+    r.set(&e).unwrap();
+    assert!(t.resample_routed(36, &r).is_empty(), "MSI GSI 4 must not resample on SPI 36");
+    assert!(t.resample_routed(38, &r).is_empty(), "GSI 6 left its default SPI");
+    assert_eq!(t.resample_routed(52, &r), vec![(6, 8)]);
+    assert_eq!(r.resolve(6), Dest::Spi(20), "first entry per GSI wins");
+    assert_eq!(r.get(6), Some(Dest::Spi(20)));
+}

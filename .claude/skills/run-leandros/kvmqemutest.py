@@ -14,6 +14,7 @@ A second run then boots the default machine (`-M virt,gic-version=3`, ITS on) wi
 disk and virtio-net (slirp): the guest must see two CPUs, read and write a disk sector and ping the gateway.
 Usage: LEANDROS_RUN_ID=<lane> python3 kvmqemutest.py
 """
+import re
 import base64, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,12 +75,15 @@ echo "NESTED-LINK: $($B cat /sys/class/net/eth0/operstate 2>&1)"
 $B udhcpc -i eth0 -n -q -s /bin/true 2>&1 | $B head -n 4 | while read l; do echo "NESTED-DHCP: $l"; done
 $B ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; $B route add default gw 10.0.2.2
 if $B ping -c 2 -W 3 10.0.2.2 >/dev/null 2>&1; then echo "NESTED-PING: ok"; else echo "NESTED-PING: failed"; fi
+$B dd if=/dev/vda of=/dev/null bs=64k count=128 2>&1 | $B tail -n 1 | while read l; do echo "NESTED-READ8M: $l"; done
+$B ping -c 50 -w 150 -q 10.0.2.2 2>&1 | $B grep -i 'received' | while read l; do echo "NESTED-PING50: $l"; done
+echo "NESTED-MSICOUNT: $($B grep 'ITS' /proc/interrupts | $B awk '{t+=$2+$3} END{print t+0}')"
 $B grep -i 'msi\|its' /proc/interrupts | $B head -n 6 | while read l; do echo "NESTED-IRQ: $l"; done
 $B poweroff -f
 EOT
 chmod +x rf2/init
 (cd rf2 && find . | cpio -o -H newc 2>/dev/null | gzip > ../initrd2.gz)
-dd if=/dev/zero of=disk.img bs=512 count=64 2>/dev/null
+dd if=/dev/zero of=disk.img bs=512 count=16384 2>/dev/null
 printf 'KVMITS-BLOCK-1' | dd of=disk.img bs=512 seek=7 conv=notrunc 2>/dev/null
 ls -la Image initrd.gz initrd2.gz disk.img
 gzip -t initrd.gz && echo INITRD1_GZ_OK; gzip -dc initrd.gz | cpio -t 2>&1 | head -n 4
@@ -100,8 +104,9 @@ RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2
          "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 "
          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q2.log 2>&1; "
          "echo QEMU_RC=$?; grep -a -c . q2.log; head -n 4 q2.log | cut -c1-200; "
-         "grep -a 'Booting Linux\\|NESTED-\\|GICv3\\|ITS\\|SMP:\\|CPU1\\|virtio\\|rror\\|nitramfs\\|panic' q2.log | tail -n 40; "
-         "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14)")
+         "grep -a 'Booting Linux\\|NESTED-\\|GICv3\\|ITS\\|SMP:\\|CPU1\\|virtio\\|rror\\|nitramfs\\|panic' q2.log | tail -n 60; "
+         "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14); "
+         "echo MSI_ERRS=$(grep -ac 'Error sending MSI' q2.log)")
 
 
 # GICv2 case (LEANDROS_GIC=2: the outer LeandrOS runs on a gic-version=2 virtualization=on machine, the Pi 5 shape):
@@ -172,6 +177,11 @@ def main():
                 check("guest writes a virtio-blk sector", "DISK_AFTER=guest-wrote-ok" in out, "virtio-blk write")
                 check("virtio-net link is up", "NESTED-LINK: up" in out or "NESTED-LINK: unknown" in out, "link")
                 check("guest reaches the slirp gateway", "NESTED-PING: ok" in out, "ping")
+                check("guest reads 8 MiB from virtio-blk (ITS MSI-X)", "NESTED-READ8M:" in out and "8388608" in out, "read 8M")
+                check("ping -c 50: no loss over virtio-net", "50 packets received" in out or "50 received" in out, "ping 50")
+                m = re.search(r"NESTED-MSICOUNT: (\d+)", out)
+                check("guest ITS-MSI interrupt counts in /proc/interrupts rose", bool(m) and int(m.group(1)) >= 50, "msi count")
+                check("QEMU stderr has no 'Error sending MSI'", "MSI_ERRS=0" in out, "KVM_SIGNAL_MSI failures")
                 check("guest gets a DHCP lease (udhcpc over virtio-net)", "obtained" in out, "no lease")
     finally:
         try: drv("stop", timeout=60, env=env)
