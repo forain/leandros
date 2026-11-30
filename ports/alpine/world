@@ -7,6 +7,8 @@ busybox-static
 musl
 firefox
 ffmpeg-libavcodec
+# Firefox dlopens libavcodec.so.<=62 only; edge's ffmpeg is .63, so also ship the ffmpeg8 compat libs (.62)
+ffmpeg8-libavcodec
 libpulse
 font-dejavu
 git
