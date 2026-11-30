@@ -1772,6 +1772,9 @@ const GRID_COLS: usize = 256;
 static mut GRID_BUF: [u8; 393216] = [0; 393216];
 static mut GRID: [[u32; GRID_COLS]; GRID_ROWS] = [[0; GRID_COLS]; GRID_ROWS];
 static mut GRIDBG: [[u8; GRID_COLS]; GRID_ROWS] = [[0; GRID_COLS]; GRID_ROWS];
+/// Foreground RGB per cell (0xFFFFFF where the row has no `fg` line: default).
+static mut GRIDFG: [[u32; GRID_COLS]; GRID_ROWS] = [[0xFFFFFF; GRID_COLS]; GRID_ROWS];
+static mut CURSOR_VIS: bool = true;
 
 struct GridCur { col: u32, row: u32 }
 
@@ -1792,6 +1795,9 @@ unsafe fn grid_read() -> Option<GridCur> {
     for r in 0..GRID_ROWS { for c in 0..GRID_COLS { g[r][c] = 0; } }
     let gb = &mut *core::ptr::addr_of_mut!(GRIDBG);
     for r in 0..GRID_ROWS { for c in 0..GRID_COLS { gb[r][c] = 0; } }
+    let gf = &mut *core::ptr::addr_of_mut!(GRIDFG);
+    for r in 0..GRID_ROWS { for c in 0..GRID_COLS { gf[r][c] = 0xFFFFFF; } }
+    CURSOR_VIS = true;
     let mut cur = GridCur { col: 0, row: 0 };
     let mut seen = false;
     for line in buf[..n].split(|&b| b == b'\n') {
@@ -1801,7 +1807,18 @@ unsafe fn grid_read() -> Option<GridCur> {
             parse_num(line, &mut i, 10);
             i += 1; cur.col = parse_num(line, &mut i, 10);
             i += 1; cur.row = parse_num(line, &mut i, 10);
+            if i < line.len() { i += 1; CURSOR_VIS = parse_num(line, &mut i, 10) != 0; }
             seen = true;
+        } else if line.starts_with(b"fg ") {
+            i = 3;
+            let r = parse_num(line, &mut i, 10) as usize;
+            i += 1;
+            let mut c = 0usize;
+            while i < line.len() && c < GRID_COLS && r < GRID_ROWS {
+                i += 1;
+                gf[r][c] = parse_num(line, &mut i, 16);
+                c += 1;
+            }
         } else if line.starts_with(b"bg ") {
             i = 3;
             let r = parse_num(line, &mut i, 10) as usize;
@@ -1830,6 +1847,7 @@ unsafe fn grid_read() -> Option<GridCur> {
 
 unsafe fn gcell(r: usize, c: usize) -> u32 { (*core::ptr::addr_of!(GRID))[r][c] }
 unsafe fn gbg(r: usize, c: usize) -> u8 { (*core::ptr::addr_of!(GRIDBG))[r][c] }
+unsafe fn gfg(r: usize, c: usize) -> u32 { (*core::ptr::addr_of!(GRIDFG))[r][c] }
 
 /// Console size of VT 6 as (cols, rows).
 unsafe fn emu_size(fd: c_int) -> (usize, usize) {
@@ -2001,6 +2019,38 @@ unsafe fn t_emu_sgr() -> bool {
         && gbg(0, 2) == 0 && gbg(0, 3) == 0 && gbg(0, 4) == 15 && gbg(0, 5) == 1 && gbg(0, cols - 1) == 1;
     if !ok { out(b"  sgr bg:"); for c in 0..7 { out(b" "); out_hex(gbg(0, c) as u32); } out(b"\n"); }
     report(b"emu_sgr", ok)
+}
+
+/// SGR 2 (dim), 4 (underline), 5 (blink) and their resets, SGR 0, and DECTCEM.
+/// Linux colour console rendering: dim darkens the foreground, underline is
+/// the cyan `vt.underline` colour, blink is a bright background.
+unsafe fn t_emu_attrs() -> bool {
+    let fd = open_emu_vt();
+    if fd < 0 { return report(b"emu_attrs", false); }
+    let cur = emu_grid(fd, b"\x1b[2mA\x1b[22mB\x1b[4mC\x1b[24mD\x1b[5mE\x1b[25mF\x1b[2;4;5mG\x1b[0mH\x1b[5;44mI\x1b[0m");
+    let mut ok = cur.is_some() && CURSOR_VIS;
+    let want_fg: [u32; 9] = [0x7F7F7F, 0xFFFFFF, 0x00CDCD, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0x00CDCD, 0xFFFFFF, 0xFFFFFF];
+    let want_bg: [u8; 9] = [0, 0, 0, 0, 8, 0, 8, 0, 12];
+    for c in 0..9 {
+        if gfg(0, c) != want_fg[c] || gbg(0, c) != want_bg[c] { ok = false; }
+    }
+    if !ok { out(b"  attrs fg/bg:"); for c in 0..9 { out(b" "); out_hex(gfg(0, c)); out(b"/"); out_hex(gbg(0, c) as u32); } out(b"\n"); }
+    report(b"emu_attrs", ok)
+}
+
+/// DECTCEM: `CSI ? 25 l` hides the cursor, `CSI ? 25 h` shows it, a reset shows it.
+unsafe fn t_emu_cursor_vis() -> bool {
+    let fd = open_emu_vt();
+    if fd < 0 { return report(b"emu_cursor_vis", false); }
+    let cur = emu_grid(fd, b"\x1b[?25lX");
+    let hid = cur.is_some() && !CURSOR_VIS;
+    let cur = emu_grid(fd, b"\x1b[?25l\x1b[?25hX");
+    let shown = cur.is_some() && CURSOR_VIS;
+    emu_grid(fd, b"\x1b[?25l");
+    let cur = emu_grid(fd, b"\x1b[?25l\x1bcX");
+    close(fd);
+    let reset = cur.is_some() && CURSOR_VIS;
+    report(b"emu_cursor_vis", hid && shown && reset)
 }
 
 /// ESC ( 0 line drawing, G1 via SO/SI, and ESC ( B back to ASCII.
@@ -2279,7 +2329,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 52usize;
+    let total = 54usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2330,6 +2380,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_emu_region() { passed += 1; }
     if t_emu_sgr() { passed += 1; }
     if t_emu_acs() { passed += 1; }
+    if t_emu_attrs() { passed += 1; }
+    if t_emu_cursor_vis() { passed += 1; }
     if t_attr_switch(tty0) { passed += 1; }
     if t_wide_glyphs(tty0) { passed += 1; }
     if t_latin_glyphs(tty0) { passed += 1; }
