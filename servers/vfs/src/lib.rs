@@ -5281,6 +5281,30 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             let me = sched::current_pid();
             if !b0.is_empty() { mnt::callctx_clear(me, b0.as_ptr() as usize); }
             if !b1.is_empty() { mnt::callctx_clear(me, b1.as_ptr() as usize); }
+            // One operand of a rename/link was redirected into a VFS-served tree while the
+            // other still names an f2fs path through a link into one: the mismatch reads as
+            // EXDEV. Resolve the other operand's parent the same way, then retry.
+            if reply_val(&r) == -18 && p1.is_some() && matches!(msg.tag, VFS_RENAME | VFS_LINK)
+                && redir.iter().any(|x| x.is_some()) && redirects < 8
+            {
+                let mut moved = false;
+                for (k, sp) in [p0, p1].iter().enumerate() {
+                    let Some((i, _)) = sp else { continue };
+                    if redir[k].is_some() { continue; }
+                    let Some((v, l)) = read_cstr_raw(arg(msg, *i) as usize) else { continue };
+                    let cur = normalize_abs_floor(&v[..l], 1);
+                    let parent = match inotify_split(&cur) { Some((pp, _)) => pp.to_vec(), None => continue };
+                    let mut z = parent;
+                    z.push(0);
+                    let mut st = [0u8; STAT_SIZE];
+                    if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
+                    if let Some(t) = sched::link_redirect_take() {
+                        sched::link_redirect_set(&t.0, &t.1);
+                        if let Some(mut n) = link_redirect_next(&cur) { n.push(0); redir[k] = Some(n); moved = true; }
+                    }
+                }
+                if moved { redirects += 1; continue; }
+            }
             if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 {
                 let taken = sched::link_redirect_take();
                 redirects += 1;
