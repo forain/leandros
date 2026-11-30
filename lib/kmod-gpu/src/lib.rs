@@ -265,7 +265,7 @@ pub mod kms {
     #[repr(C)] #[derive(Clone, Copy, Default)]
     struct KTiming { clock_khz: u32, h: [u16; 4], v: [u16; 4], flags: u32 }
     #[repr(C)] #[derive(Clone, Copy, Default)]
-    struct KConnInfo { conn_type: u32, type_id: u32, enc_type: u32, connected: bool, mm_w: u32, mm_h: u32, modes: [KTiming; 4], nmodes: usize, edid: [[u8; 16]; 8], edid_len: usize, edid_ext: [[u8; 16]; 24], edid_ext_len: usize }
+    struct KConnInfo { conn_type: u32, type_id: u32, enc_type: u32, connected: bool, mm_w: u32, mm_h: u32, modes: [KTiming; 4], nmodes: usize, edid: [[u8; 16]; 8], edid_len: usize }
 
     #[repr(C)] #[derive(Clone, Copy)]
     struct KBackendOps {
@@ -304,6 +304,7 @@ pub mod kms {
         info: extern "C" fn(usize, usize, *mut KConnInfo) -> bool,
         cached: extern "C" fn(usize, usize, *mut KConnInfo) -> bool,
         crtc_mask: extern "C" fn(usize, usize) -> u32,
+        ext_edid: Option<extern "C" fn(usize, usize, *mut u8) -> usize>,
     }
     #[repr(C)] #[derive(Clone, Copy)]
     struct KPipe2Ops {
@@ -358,8 +359,7 @@ pub mod kms {
         let mut m = [KTiming::default(); 4];
         for k in 0..4 { m[k] = ctim(&i.modes[k]); }
         KConnInfo { conn_type: i.conn_type, type_id: i.type_id, enc_type: i.enc_type, connected: i.connected,
-                    mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len,
-                    edid_ext: i.edid_ext, edid_ext_len: i.edid_ext_len }
+                    mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len }
     }
     #[allow(dead_code)] fn _unused(t: &KTiming) -> KmsTiming { tim(t) }
 
@@ -417,6 +417,12 @@ pub mod kms {
         match (g!(OU).cached)(i) { Some(v) => { unsafe { *out = cinfo(&v); } true } None => false }
     }
     extern "C" fn o_mask(_: usize, i: usize) -> u32 { (g!(OU).crtc_mask)(i) }
+    extern "C" fn o_ext_edid(_: usize, i: usize, out: *mut u8) -> usize {
+        match (g!(OU).cached)(i) {
+            Some(v) => { let e = v.edid_vec(); let n = e.len().saturating_sub(128).min(384); if n > 0 { unsafe { core::ptr::copy_nonoverlapping(e[128..].as_ptr(), out, n); } } n }
+            None => 0,
+        }
+    }
 
     // Extra pipes: the table's ctx word is the slot (0 = pipe B, 1 = pipe C).
     macro_rules! gx { ($c:expr) => { unsafe { &*PX[$c].load(Ordering::Acquire) } }; }
@@ -489,7 +495,7 @@ pub mod kms {
     pub fn register_cursor(c: &'static KmsCursor) { reg_cursor::<0>(c, kd::KMS_CURSOR) }
     pub fn register_outputs(o: &'static KmsOutputs) {
         OU.store(o as *const _ as *mut _, Ordering::Release);
-        reg(kd::KMS_OUTPUTS, leak(KOutputsOps { size: core::mem::size_of::<KOutputsOps>() as u32, count: o_count, info: o_info, cached: o_cached, crtc_mask: o_mask }));
+        reg(kd::KMS_OUTPUTS, leak(KOutputsOps { size: core::mem::size_of::<KOutputsOps>() as u32, count: o_count, info: o_info, cached: o_cached, crtc_mask: o_mask, ext_edid: Some(o_ext_edid) }));
     }
     /// Register extra pipe `n` (1 = pipe B / CRTC 2, 2 = pipe C / CRTC 3).
     pub fn register_pipe(n: usize, p: &'static KmsPipe) {

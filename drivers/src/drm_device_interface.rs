@@ -414,7 +414,7 @@ static PROPS: &[PropDef] = &[
 fn prop_enums(id: u32) -> &'static [(u64, &'static [u8])] {
     match id {
         PROP_LINK_STATUS => &[(0, b"Good\0"), (1, b"Bad\0")],
-        PROP_BLEND => &[(0, b"Pre-multiplied\0"), (1, b"None\0"), (2, b"Coverage\0")],
+        PROP_BLEND => &[(0, b"Pre-multiplied\0"), (1, b"Coverage\0"), (2, b"None\0")],
         _ => &[],
     }
 }
@@ -1093,7 +1093,8 @@ pub(crate) const SYNTH_VBLANK_NS: u64 = 16_666_667;
 /// else the 60 Hz software one.
 /// An extra CRTC (1 = B, 2 = C) can answer WAIT_VBLANK: its pipe has a `frame` hook.
 pub(crate) fn vbl_extra_ok(ci: usize) -> bool {
-    crate::gpu_kms::pipe_x(ci).map_or(false, |p| p.frame.is_some())
+    // A registered but OFF pipe has no vblank (Linux: EINVAL).
+    crate::gpu_kms::pipe_x(ci).map_or(false, |p| p.frame.is_some() && (p.mode)().is_some())
 }
 
 pub(crate) fn vblank_now() -> (u32, u64) {
@@ -3989,8 +3990,16 @@ static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([
 
 /// The console owns the scanout again (VT switch away, last close): the extra
 /// pipes go dark (their backend hook) and the core forgets their bindings.
+/// The open that last committed a modeset on an extra pipe: only its close (or the last
+/// open's, `release(0)`) tears the extra pipes down, not a probe's.
+static EXT_OWNER: AtomicU32 = AtomicU32::new(0);
+
 fn ext_extras_off() {
     if crate::gpu_kms::extra_crtcs() == 0 { return; }
+    crate::gpu_kms::console_restore_extras();
+    for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
+    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
+    EXT_OWNER.store(0, Ordering::Relaxed);
     for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in EXT_CONN_CRTC.iter() { c.store(0, Ordering::Relaxed); }
@@ -7040,8 +7049,8 @@ impl DrmDeviceInterface {
     /// unconditionally.
     pub fn release(&mut self, open_id: u32) {
         crate::framebuffer::drm_scanout_release(open_id);
-        if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0 {
-            crate::gpu_kms::console_restore_extras();
+        if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
+            && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
             ext_extras_off();
         }
     }
@@ -8296,8 +8305,17 @@ impl DrmDeviceInterface {
             None => return Err(DriverError::Unsupported),
         };
 
-        let count = prop_value_count(def.kind);
-        let values = prop_values(def.kind);
+        // Enum properties report their values like Linux (count_values = entries).
+        let ents = prop_enums(def.id);
+        let mut values = [0u64; 4];
+        let count = if ents.is_empty() {
+            let v = prop_values(def.kind);
+            values[0] = v[0]; values[1] = v[1];
+            prop_value_count(def.kind)
+        } else {
+            for (k, e) in ents.iter().enumerate().take(4) { values[k] = e.0; }
+            ents.len().min(4) as u32
+        };
         let values_ptr = uread::<u64>(arg)?;
         let in_count = unsafe { ptr::read_unaligned((arg + 56) as *const u32) };
 
@@ -8847,6 +8865,43 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
+        // Modesets before any core state is stored: a refused modeset changes nothing.
+        // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
+        // with the whole desired state, else each pipe's own modeset/disable).
+        // Synchronous, no DRM lock held; the driver disables before it enables.
+        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
+        if changes_x_any {
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg)?; }
+            else {
+                // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
+                for pass in 0..2 {
+                    for xi in 1..=nx {
+                        let st = &xs[xi];
+                        if !st.changes { continue; }
+                        let Some(px) = crate::gpu_kms::pipe_x(xi) else { continue };
+                        match (st.act != 0, st.conn, st.timing) {
+                            (true, Some(i), Some(t)) => if pass == 0 { (px.modeset)(i, &t)? },
+                            _ => if pass == 1 && (st.old_conn.is_some() || want_active_x[xi].is_some()) { (px.disable)() },
+                        }
+                    }
+                }
+            }
+            for i in 0..crate::gpu_kms::ext_count() {
+                if ext_retrain[i] || ext_conn[i].map_or(false, |v| v != 0) { crate::gpu_kms::link_good(i); }
+            }
+        }
+        if changes_x_any && open_id != 0 { EXT_OWNER.store(open_id, Ordering::Relaxed); }
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            CRTC_ACTIVE[xi].store(xs[xi].act as u32, Ordering::Relaxed);
+            CRTC_MODE_BLOB[xi].store(xs[xi].mode as u32, Ordering::Relaxed);
+            if let Some(c) = primary_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][0].store(c, Ordering::Relaxed); }
+            if let Some(c) = cursor_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][1].store(c, Ordering::Relaxed); }
+        }
+        for i in 0..crate::gpu_kms::ext_count() {
+            if let Some(v) = ext_conn[i] { EXT_CONN_CRTC[i].store(v as u32, Ordering::Relaxed); }
+        }
+
         for i in 0..3 { if let Some(v) = want_vrr[i] { CRTC_VRR[i].store(v, Ordering::Relaxed); } }
         if let Some(v) = want_active { CRTC_ACTIVE[0].store(v as u32, Ordering::Relaxed); }
         if let Some(v) = want_mode { CRTC_MODE_BLOB[0].store(v as u32, Ordering::Relaxed); }
@@ -8880,40 +8935,40 @@ impl DrmDeviceInterface {
         }
         if let Some(v) = want_conn_crtc { CONN_CRTC.store(v as u32, Ordering::Relaxed); }
 
-        // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
-        // with the whole desired state, else each pipe's own modeset/disable).
-        // Synchronous, no DRM lock held; the driver disables before it enables.
-        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
-        if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg)?; }
-            else {
-                // Disables first, then enables, as the global path does.
-                for pass in 0..2 {
-                    for xi in 1..=nx {
-                        let st = &xs[xi];
-                        if !st.changes { continue; }
-                        let Some(px) = crate::gpu_kms::pipe_x(xi) else { continue };
-                        match (st.act != 0, st.conn, st.timing) {
-                            (true, Some(i), Some(t)) => if pass == 1 { (px.modeset)(i, &t)? },
-                            _ => if pass == 0 && (st.old_conn.is_some() || want_active_x[xi].is_some()) { (px.disable)() },
-                        }
-                    }
-                }
-            }
-            for i in 0..crate::gpu_kms::ext_count() {
-                if ext_retrain[i] || ext_conn[i].map_or(false, |v| v != 0) { crate::gpu_kms::link_good(i); }
-            }
-        }
+        // ── Extra pipes' flips and events (lane lapdisp C1, multicrtc) ──
+        // One event (and OUT_FENCE) per CRTC, each completing on its own vblank.
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
-            CRTC_ACTIVE[xi].store(xs[xi].act as u32, Ordering::Relaxed);
-            CRTC_MODE_BLOB[xi].store(xs[xi].mode as u32, Ordering::Relaxed);
-            if let Some(c) = primary_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][0].store(c, Ordering::Relaxed); }
-            if let Some(c) = cursor_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][1].store(c, Ordering::Relaxed); }
+            let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
+            let out_x = take_out_fence(xi);
+            let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
+                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
+                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
+                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                }
+            } else { 0 };
+            if xs[xi].fb {
+                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let r = match px.queue_fenced {
+                    Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
+                    _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
+                };
+                if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
+                r?;
+                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+            } else if ev_x != 0 {
+                (px.event)(ev_x);
+            }
         }
-        for i in 0..crate::gpu_kms::ext_count() {
-            if let Some(v) = ext_conn[i] { EXT_CONN_CRTC[i].store(v as u32, Ordering::Relaxed); }
+        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
+        for slot in ov_reqs.iter() {
+            let Some((oi, q, crtc_id)) = *slot else { continue };
+            let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
+            (o.set)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
+            OV_STATE.lock()[oi] = q;
+            OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
         }
+        if !touch_a { return Ok(0); }
 
         // ── Present ──
         //
@@ -9009,41 +9064,6 @@ impl DrmDeviceInterface {
                 LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
             }
         }
-
-        // ── Extra pipes' flips and events (lane lapdisp C1, multicrtc) ──
-        // One event (and OUT_FENCE) per CRTC, each completing on its own vblank.
-        for xi in 1..=nx {
-            if !touch_x[xi] { continue; }
-            let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
-            let out_x = take_out_fence(xi);
-            let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
-                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
-                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
-                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
-                }
-            } else { 0 };
-            if xs[xi].fb {
-                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
-                let r = match px.queue_fenced {
-                    Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
-                    _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
-                };
-                if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
-                r?;
-                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-            } else if ev_x != 0 {
-                (px.event)(ev_x);
-            }
-        }
-        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
-        for slot in ov_reqs.iter() {
-            let Some((oi, q, crtc_id)) = *slot else { continue };
-            let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
-            (o.set)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
-            OV_STATE.lock()[oi] = q;
-            OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
-        }
-        if !touch_a { return Ok(0); }
 
         match crate::gpu_kms::cursor() {
             Some(c) => Self::commit_cursor_plane_ext(c, &cursor),

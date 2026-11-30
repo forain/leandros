@@ -2452,6 +2452,21 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         a.plane(30, 1, fba, 1280, 720);
         let ok = blob != 0 && a.go(fd, MS | FL) == 0 && mc_events(fd, 3) == 0b111;
         if !report(b"ATOMIC_BOTH", ok) { failures += 1; }
+        // Closing another (probe) open must not darken B or C.
+        let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        if fd2 >= 0 { close(fd2); }
+        let lit = |crtc: u32| { let mut c = core::mem::zeroed::<DrmModeCrtc>(); c.crtc_id = crtc; ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut c as *mut _) == 0 && c.mode_valid != 0 };
+        if !report(b"CLOSE_OTHER_KEEPS_BC", fd2 >= 0 && lit(2) && lit(3)) { failures += 1; }
+        // A commit whose B part is invalid fails as a whole: no event for A either.
+        let mut bad = Ab::new();
+        bad.plane(32, 2, 0x7fff_0000, 1280, 720);
+        let mut ab = Ab::new();
+        ab.plane(30, 1, fba, 1280, 720);
+        for k in 0..ab.np { bad.props[bad.np + k] = ab.props[k]; bad.vals[bad.np + k] = ab.vals[k]; }
+        bad.objs[bad.no] = 30; bad.counts[bad.no] = ab.np as u32; bad.no += 1; bad.np += ab.np;
+        let mut pf = pollfd { fd, events: POLLIN, revents: 0 };
+        let failed = bad.go(fd, FL) != 0;
+        if !report(b"FAILED_B_LEAVES_A_UNTOUCHED", failed && poll(&mut pf as *mut _, 1, 150) == 0) { failures += 1; }
         let mut o = Ab::new();
         o.off(0x102, 3).off(0x100, 2);
         if !report(b"BOTH_OFF", o.go(fd, MS) == 0) { failures += 1; }

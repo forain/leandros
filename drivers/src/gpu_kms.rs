@@ -219,11 +219,13 @@ pub fn mode_allowed(w: u32, h: u32) -> bool {
 /// loader's surface back. Lock-free.
 pub fn console_restore() {
     if let Some(f) = backend().and_then(|b| b.console_restore) { f(); }
-    console_restore_extras();
+    // Only the extra pipes' lock-free hooks here (panic path, kexec, VT revoke).
+    for n in 1..=2 { if let Some(f) = pipe_x(n).and_then(|p| p.console_restore) { f(); } }
 }
 
-/// The extra pipes' share of the console hand-off: their `console_restore`, else
-/// `disable` while lit. Lock-free; a no-op without extra pipes.
+/// The extra pipes' share of the console hand-off for TASK-context callers: their
+/// `console_restore`, else `disable` while lit (`mode`/`disable` may lock or sleep).
+/// A no-op without extra pipes.
 pub fn console_restore_extras() {
     for n in 1..=2 {
         if let Some(p) = pipe_x(n) {
@@ -513,7 +515,7 @@ pub struct KmsOverlayReq {
     pub crtc_h: u32,
     pub zpos: u32,
     pub alpha: u16,
-    /// 0 none, 1 premultiplied, 2 coverage.
+    /// 0 pre-multiplied, 1 coverage, 2 none (Linux values).
     pub blend: u8,
 }
 

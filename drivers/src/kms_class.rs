@@ -54,8 +54,6 @@ pub struct KKmsConnInfo {
     pub conn_type: u32, pub type_id: u32, pub enc_type: u32, pub connected: bool,
     pub mm_w: u32, pub mm_h: u32, pub modes: [KKmsTiming; 4], pub nmodes: usize,
     pub edid: [[u8; 16]; 8], pub edid_len: usize,
-    /// EDID extension blocks (appended: absent from older modules).
-    pub edid_ext: [[u8; 16]; 24], pub edid_ext_len: usize,
 }
 
 fn to_c_timing(t: &KmsTiming) -> KKmsTiming { KKmsTiming { clock_khz: t.clock_khz, h: t.h, v: t.v, flags: t.flags } }
@@ -64,8 +62,7 @@ fn from_c_info(i: &KKmsConnInfo) -> KmsConnInfo {
     let mut m = [KmsTiming::default(); 4];
     for k in 0..4 { m[k] = from_c_timing(&i.modes[k]); }
     KmsConnInfo { conn_type: i.conn_type, type_id: i.type_id, enc_type: i.enc_type, connected: i.connected,
-                  mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len.min(128),
-                  edid_ext: i.edid_ext, edid_ext_len: i.edid_ext_len.min(384) }
+                  mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len.min(128), ..Default::default() }
 }
 
 #[repr(C)]
@@ -125,6 +122,9 @@ pub struct KKmsOutputsOps {
     pub info: extern "C" fn(ctx: usize, idx: usize, out: *mut KKmsConnInfo) -> bool,
     pub cached: extern "C" fn(ctx: usize, idx: usize, out: *mut KKmsConnInfo) -> bool,
     pub crtc_mask: extern "C" fn(ctx: usize, idx: usize) -> u32,
+    // ── appended (size-gated: `size > offset_of!(ext_edid)`); the conn-info struct itself never grows ──
+    /// Writes extension blocks 1..=3 of connector `idx`'s EDID (up to 384 bytes) to `out`; returns the length.
+    pub ext_edid: Option<extern "C" fn(ctx: usize, idx: usize, out: *mut u8) -> usize>,
 }
 
 #[repr(C)]
@@ -289,8 +289,21 @@ fn cu_hide<const N: usize>() { (unsafe { &*CU_T[N].load(Ordering::Acquire) }.hid
 
 // outputs
 fn o_count() -> usize { let (t, c) = tb!(OU_T, OU_C); (t.count)(c) }
-fn o_info(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.info)(c, i, &mut o) { Some(from_c_info(&o)) } else { None } }
-fn o_cached(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.cached)(c, i, &mut o) { Some(from_c_info(&o)) } else { None } }
+const OU_V1: usize = core::mem::offset_of!(KKmsOutputsOps, ext_edid);
+fn with_ext(i: usize, mut v: KmsConnInfo) -> KmsConnInfo {
+    let (t, c) = tb!(OU_T, OU_C);
+    if v.edid_len >= 128 && t.size as usize > OU_V1 {
+        if let Some(f) = t.ext_edid {
+            let mut b = [0u8; 384];
+            let n = f(c, i, b.as_mut_ptr()).min(384) / 128 * 128;
+            for (k, ch) in v.edid_ext.iter_mut().enumerate() { ch.copy_from_slice(&b[k * 16..k * 16 + 16]); }
+            v.edid_ext_len = n;
+        }
+    }
+    v
+}
+fn o_info(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.info)(c, i, &mut o) { Some(with_ext(i, from_c_info(&o))) } else { None } }
+fn o_cached(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.cached)(c, i, &mut o) { Some(with_ext(i, from_c_info(&o))) } else { None } }
 fn o_mask(i: usize) -> u32 { let (t, c) = tb!(OU_T, OU_C); (t.crtc_mask)(c, i) }
 
 // extra pipes (const generic = slot: 0 = B, 1 = C)
@@ -407,7 +420,9 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
             if n == 0 { gpu_kms::register_cursor(cur); }
         }
         KIND_OUTPUTS => {
-            let o = get!(KKmsOutputsOps);
+            // Size-gated: a table from before `ext_edid` is `OU_V1` bytes.
+            let o = unsafe { &*(ops as *const KKmsOutputsOps) };
+            if (o.size as usize) < OU_V1 { return -22; }
             if !claim(&OU_T, o as *const _) { return -17; }
             OU_C.store(ctx, Ordering::Release);
             gpu_kms::register_outputs(OU.call_once(|| KmsOutputs { count: o_count, info: o_info, cached: o_cached, crtc_mask: o_mask }));
