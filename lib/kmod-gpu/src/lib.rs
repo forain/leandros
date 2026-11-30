@@ -288,6 +288,7 @@ pub mod kms {
         frame: Option<extern "C" fn(usize, *mut u64)>,
         wait_frame: Option<extern "C" fn(usize, u32, u64, *mut u64) -> bool>,
         vblank_enable: Option<extern "C" fn(usize, bool) -> bool>,
+        queue_fenced: Option<extern "C" fn(usize, u32, u32, u32, u32, *const u64, usize) -> i32>,
     }
     #[repr(C)] #[derive(Clone, Copy)]
     struct KCursorOps {
@@ -365,6 +366,10 @@ pub mod kms {
         }
     }
 
+    extern "C" fn f_queue_fenced(_: usize, t: u32, sx: u32, sy: u32, ev: u32, ids: *const u64, n: usize) -> i32 {
+        let v: &[u64] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ids, n) } };
+        match g!(FL).queue_fenced { Some(f) => st(f(t, sx, sy, ev, v)), None => -22 }
+    }
     extern "C" fn f_vblank_enable(_: usize, on: bool) -> bool {
         match g!(FL).vblank_enable { Some(f) => f(on), None => false }
     }
@@ -411,7 +416,8 @@ pub mod kms {
             queue_async: if g!(FL).queue_async.is_some() { Some(f_queue_async) } else { None },
             frame: if g!(FL).frame.is_some() { Some(f_frame) } else { None },
             wait_frame: if g!(FL).wait_frame.is_some() { Some(f_wait_frame) } else { None },
-            vblank_enable: if g!(FL).vblank_enable.is_some() { Some(f_vblank_enable) } else { None } }));
+            vblank_enable: if g!(FL).vblank_enable.is_some() { Some(f_vblank_enable) } else { None },
+            queue_fenced: if g!(FL).queue_fenced.is_some() { Some(f_queue_fenced) } else { None } }));
     }
     fn reg_cursor<const N: usize>(c: &'static KmsCursor, kind: u32) {
         CU[N].store(c as *const _ as *mut _, Ordering::Release);

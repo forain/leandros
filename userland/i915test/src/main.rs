@@ -753,10 +753,16 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let mut churn_only = 0u32;
     let mut wake_only = 0u32;
     let mut vblrate_only = 0u32;
+    let mut infence_only = false;
+    let mut hw = false;
     for i in 1..argc.max(1) as usize {
         if argv.is_null() { break; }
         let a = *argv.add(i);
         if a.is_null() { continue; }
+        // `i915test infence` (suite i915infence, i915.fake_exec_ms=300): NONBLOCK commits with a pending IN_FENCE_FD.
+        if *a == b'i' && *a.add(1) == b'n' && *a.add(2) == b'f' { infence_only = true; }
+        // `i915test infence hw`: the real-hardware latency measurement (needs DRM master: stop the compositor).
+        if *a == b'h' && *a.add(1) == b'w' { hw = true; }
         if *a == b'-' && *a.add(1) == b'v' { VERBOSE = true; }
         if *a == b'c' && *a.add(1) == b'o' && *a.add(2) == b'h' { COH_ONLY = true; }
         // `i915test churn [N]`: only the BO-lifetime churn, N iterations.
@@ -785,6 +791,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let ok = io(fd, DRM_IOCTL_VERSION, &mut v).is_ok() && &name[..v.name_len.min(32)] == b"i915";
     report(b"version_name_i915", ok);
     if !ok { out(b"    (not an i915 node: boot with i915.fake=2 in QEMU, i915.uapi=1 on the laptop)\n"); return 1; }
+    if infence_only {
+        INFENCE_HW = hw;
+        let fl = kms_infence(fd);
+        close(fd);
+        out(b"--- i915test infence done, failures = ");
+        out_num(fl as u64, false);
+        out(b" ---\n");
+        return fl;
+    }
     if vblrate_only != 0 {
         let fl = vbltest::rate(b"/dev/dri/card0\0", vblrate_only) as i32;
         close(fd);
@@ -1319,6 +1334,182 @@ fn mono_ms() -> u64 {
     let nr = 113;
     unsafe { syscall(nr, 1i64, ts.as_mut_ptr()); }
     ts[0] as u64 * 1000 + ts[1] as u64 / 1_000_000
+}
+
+/// A sync_file fd on a soft-engine request that stays pending for
+/// `i915.fake_exec_ms` after submit (-1 on failure).
+unsafe fn pending_fence_fd(fd: c_int) -> c_int { pending_fence_fd_sized(fd, 4096) }
+
+/// As `pending_fence_fd`; on real hardware a batch of `size` bytes of MI_NOOP
+/// keeps the command streamer busy for a measurable time.
+unsafe fn pending_fence_fd_sized(fd: c_int, size: usize) -> c_int {
+    let bh = gem_create(fd, size as u64);
+    let bp = map(fd, bh, size);
+    let so = syncobj(fd);
+    if bh == 0 || bp.is_null() || so == 0 { return -1; }
+    let b = core::slice::from_raw_parts_mut(bp, size / 4);
+    for w in b.iter_mut() { *w = 0; } // MI_NOOP
+    b[size / 4 - 1] = 0x0A << 23; // MI_BATCH_BUFFER_END
+    let mut objs = [ExecObj { handle: bh, offset: canon(0x0000_7FFF_0000_0000), flags: PINNED | B48, ..Default::default() }];
+    let mut fences = [ExecFence { handle: so, flags: 2 /* SIGNAL */ }];
+    let mut eb = Execbuf2 { buffers: objs.as_mut_ptr() as u64, count: 1, len: 0, ncliprects: 1,
+        cliprects: fences.as_mut_ptr() as u64,
+        flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST | EXEC_FENCE_ARRAY | 1, ..Default::default() };
+    if io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).is_err() { return -1; }
+    let mut hf = SyncobjFd { handle: so, flags: 1, fd: -1, pad: 0 };
+    if io(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &mut hf).is_err() { return -1; }
+    hf.fd
+}
+
+fn fd_signalled(f: c_int) -> bool {
+    let mut p = PollFd { fd: f, events: 1, revents: 0 };
+    unsafe { poll(&mut p, 1, 0) > 0 }
+}
+
+/// IN_FENCE_FD on a NONBLOCK atomic commit (lane i915infence): returns at
+/// once, the flip waits for the fence and its event follows, a second
+/// NONBLOCK commit meanwhile is EBUSY, a blocking commit still waits, closing
+/// the fence fd or removing the framebuffer does not wedge the CRTC.
+static mut INFENCE_HW: bool = false;
+
+fn mono_us() -> u64 {
+    let mut ts = [0i64; 2];
+    #[cfg(target_arch = "x86_64")]
+    let nr = 228;
+    #[cfg(target_arch = "aarch64")]
+    let nr = 113;
+    unsafe { syscall(nr, 1i64, ts.as_mut_ptr()); }
+    ts[0] as u64 * 1_000_000 + ts[1] as u64 / 1000
+}
+
+/// Real hardware: a NONBLOCK commit with an in-fence on a long NOOP batch must
+/// cost about the ioctl, not the fence time; the event follows the fence.
+unsafe fn kms_infence_lat(rfd: c_int, cfd: c_int) -> i32 {
+    let mut dummy = 0u64;
+    report(b"infence_set_master", io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy).is_ok());
+    let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
+    let mut fbs = [0u32; 2];
+    for f in fbs.iter_mut() {
+        let h = gem_create(cfd, pitch as u64 * hgt as u64);
+        let mut fc = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fc.handles[0] = h;
+        fc.pitches[0] = pitch;
+        if h != 0 && io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() { *f = fc.fb_id; }
+    }
+    report(b"infence_hw_fbs", fbs[0] != 0 && fbs[1] != 0);
+    let (mut worst, mut ok) = (0u64, 0u32);
+    for i in 0..6usize {
+        let size = if i < 3 { 32usize << 20 } else { 64 << 20 };
+        let tg = mono_us();
+        let sfd = pending_fence_fd_sized(rfd, size);
+        let pending = sfd >= 0 && !fd_signalled(sfd);
+        let t0 = mono_us();
+        let kv = [(P_FB_ID, fbs[i & 1] as u64), (P_CRTC_ID, 1), (P_IN_FENCE_FD, sfd as u64)];
+        let r = atomic(cfd, PLANE_PRIMARY, &kv, FLIP_EVENT | ATOMIC_NONBLOCK, 0x40 + i as u64);
+        let t1 = mono_us();
+        // The fence's own time: poll the sync_file.
+        let mut p = PollFd { fd: sfd, events: 1, revents: 0 };
+        let _ = poll(&mut p, 1, 5000);
+        let tf = mono_us();
+        let ev = read_event(cfd, 2000);
+        let te = mono_us();
+        out(b"    infence_lat: ");
+        out_num(i as u64, false);
+        out(b" pending="); out_num(pending as u64, false);
+        out(b" commit_ioctl_us="); out_num(t1 - t0, false);
+        out(b" fence_done_after_us="); out_num(tf - tg, false);
+        out(b" event_after_commit_us="); out_num(te - t0, false);
+        out(b"\n");
+        if r.is_ok() && matches!(ev, Some((2, u, _)) if u == 0x40 + i as u64) { ok += 1; }
+        if pending { worst = worst.max(t1 - t0); }
+        if sfd >= 0 { close(sfd); }
+    }
+    report(b"infence_hw_commits_ok", ok == 6);
+    report(b"infence_hw_ioctl_under_2ms", worst < 2000);
+    note(b"worst nonblock commit ioctl us", worst);
+    close(cfd);
+    FAILS
+}
+
+unsafe fn kms_infence(rfd: c_int) -> i32 {
+    let cfd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    report(b"infence_open_card", cfd >= 0);
+    if INFENCE_HW { return kms_infence_lat(rfd, cfd); }
+    if cfd < 0 { return FAILS; }
+    let mut dummy = 0u64;
+    report(b"infence_set_master", io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy).is_ok());
+    let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
+    let mk = || {
+        let h = gem_create(cfd, pitch as u64 * hgt as u64);
+        let mut fc = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fc.handles[0] = h;
+        fc.pitches[0] = pitch;
+        if h != 0 && io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() { fc.fb_id } else { 0 }
+    };
+    let (fb1, fb2) = (mk(), mk());
+    report(b"infence_fbs", fb1 != 0 && fb2 != 0);
+    let with = |fb: u32, fd: i64| [(P_FB_ID, fb as u64), (P_CRTC_ID, 1), (P_IN_FENCE_FD, fd as u64)];
+
+    // 1. NONBLOCK + an unsignalled in-fence: returns at once, event after the fence.
+    let sfd = pending_fence_fd(rfd);
+    report(b"infence_fence_pending", sfd >= 0 && !fd_signalled(sfd));
+    let t0 = mono_ms();
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb1, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x11);
+    let t1 = mono_ms();
+    report(b"infence_nonblock_returns_at_once", r.is_ok() && t1 - t0 < 100);
+    note(b"nonblock ioctl ms", t1 - t0);
+    report(b"infence_fence_still_pending", sfd >= 0 && !fd_signalled(sfd));
+    report(b"infence_no_event_before_fence", read_event(cfd, 30).is_none());
+    // 2. A second NONBLOCK commit while pending is EBUSY.
+    let r2 = atomic(cfd, PLANE_PRIMARY, &with(fb2, -1), FLIP_EVENT | ATOMIC_NONBLOCK, 0x12);
+    report(b"infence_second_nonblock_ebusy", r2 == Err(EBUSY));
+    // 3. The event arrives after the fence signalled.
+    let ev = read_event(cfd, 3000);
+    let t2 = mono_ms();
+    report(b"infence_event_after_fence", matches!(ev, Some((2, 0x11, _))) && t2 - t0 >= 200);
+    note(b"flip event after ms", t2 - t0);
+    if sfd >= 0 { close(sfd); }
+
+    // 4. Closing the fence fd does not cancel the commit.
+    let sfd = pending_fence_fd(rfd);
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb2, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x21);
+    if sfd >= 0 { close(sfd); }
+    report(b"infence_close_fd_commit_ok", r.is_ok());
+    report(b"infence_close_fd_event_follows", matches!(read_event(cfd, 3000), Some((2, 0x21, _))));
+
+    // 5. A blocking commit with a pending in-fence still works (waits for it).
+    let sfd = pending_fence_fd(rfd);
+    let t0 = mono_ms();
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb1, sfd as i64), 0, 0);
+    let t1 = mono_ms();
+    report(b"infence_blocking_commit_waits", sfd >= 0 && r.is_ok() && t1 - t0 >= 200);
+    note(b"blocking commit ms", t1 - t0);
+    if sfd >= 0 { close(sfd); }
+    let _ = read_event(cfd, 100);
+
+    // 6. TEST_ONLY never waits for the fence.
+    let sfd = pending_fence_fd(rfd);
+    let t0 = mono_ms();
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb2, sfd as i64), ATOMIC_TEST_ONLY, 0);
+    report(b"infence_test_only_no_wait", r.is_ok() && mono_ms() - t0 < 100);
+    if sfd >= 0 { close(sfd); }
+    let _ = read_event(cfd, 600);
+
+    // 7. RMFB of the framebuffer while its flip waits for the fence cancels
+    //    the flip: the CRTC is free again at once.
+    let sfd = pending_fence_fd(rfd);
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb2, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x31);
+    let mut id = fb2;
+    report(b"infence_rmfb_queued_ok", r.is_ok() && io(cfd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
+    let t0 = mono_ms();
+    let r = atomic(cfd, PLANE_PRIMARY, &[(P_FB_ID, fb1 as u64), (P_CRTC_ID, 1)], FLIP_EVENT | ATOMIC_NONBLOCK, 0x32);
+    report(b"infence_rmfb_cancels_pending", r.is_ok() && mono_ms() - t0 < 100);
+    let mut got = false;
+    for _ in 0..4 { if matches!(read_event(cfd, 1000), Some((2, 0x32, _))) { got = true; break; } }
+    report(b"infence_after_rmfb_flip_completes", got);
+    if sfd >= 0 { close(sfd); }
+    close(cfd);
+    FAILS
 }
 
 unsafe fn kms_async() {

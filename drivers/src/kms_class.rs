@@ -89,6 +89,9 @@ pub struct KKmsFlipOps {
     /// vblank interrupt on/off (see `KmsFlip::vblank_enable`); true = an interrupt drives `kapi_kms_vblank_handle`.
     /// Read only when `size` covers it (an older module's table ends at `wait_frame`).
     pub vblank_enable: Option<extern "C" fn(ctx: usize, on: bool) -> bool>,
+    /// `queue` with the in-fence ids to wait first (`ids` x `n`, n <= 8; see `KmsFlip::queue_fenced`).
+    /// Read only when `size` covers it.
+    pub queue_fenced: Option<extern "C" fn(ctx: usize, token: u32, src_x: u32, src_y: u32, ev: u32, ids: *const u64, n: usize) -> i32>,
 }
 
 #[repr(C)]
@@ -174,6 +177,11 @@ fn f_busy() -> bool { let (t, c) = tb!(FL_T, FL_C); (t.busy)(c) }
 fn f_wait(ns: u64) -> bool { let (t, c) = tb!(FL_T, FL_C); (t.wait_idle)(c, ns) }
 const FL_V1: usize = core::mem::offset_of!(KKmsFlipOps, queue_async);
 const FL_V2: usize = core::mem::offset_of!(KKmsFlipOps, vblank_enable);
+const FL_V3: usize = core::mem::offset_of!(KKmsFlipOps, queue_fenced);
+fn f_queue_fenced(tok: u32, sx: u32, sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    let (t, c) = tb!(FL_T, FL_C);
+    match t.queue_fenced { Some(f) if t.size as usize > FL_V3 => errno(f(c, tok, sx, sy, ev, ids.as_ptr(), ids.len())), _ => Err(DriverError::Errno(22)) }
+}
 fn f_vblank_enable(on: bool) -> bool {
     let (t, c) = tb!(FL_T, FL_C);
     match t.vblank_enable { Some(f) if t.size as usize > FL_V2 => f(c, on), _ => false }
@@ -264,7 +272,8 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
                     queue_async: if v && o.queue_async.is_some() { Some(f_queue_async) } else { None },
                     frame: if v && o.frame.is_some() { Some(f_frame) } else { None },
                     wait_frame: if v && o.wait_frame.is_some() { Some(f_wait_frame) } else { None },
-                    vblank_enable: if o.size as usize > FL_V2 && o.vblank_enable.is_some() { Some(f_vblank_enable) } else { None } }
+                    vblank_enable: if o.size as usize > FL_V2 && o.vblank_enable.is_some() { Some(f_vblank_enable) } else { None },
+                    queue_fenced: if o.size as usize > FL_V3 && o.queue_fenced.is_some() { Some(f_queue_fenced) } else { None } }
             }));
         }
         KIND_CURSOR | KIND_CURSOR2 => {

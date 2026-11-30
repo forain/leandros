@@ -3199,12 +3199,46 @@ fn ext_present(
     Some(r)
 }
 
+/// IN_FENCE_FD fences of the calling task's next NONBLOCK atomic commit,
+/// resolved to fence ids by the syscall layer (the fd table lives there; a
+/// fence id is never reused, so closing the fd afterwards is safe). Set by
+/// `stage_in_fence` right before the ioctl, taken by the commit; the syscall
+/// layer replaces it on every atomic ioctl, so a stale entry never leaks.
+static STAGED_IN_FENCE: Mutex<Vec<(u32, Vec<u64>)>> = Mutex::new(Vec::new());
+
+/// Whether a NONBLOCK atomic commit may carry its in-fences down (no CPU wait
+/// in the syscall layer): the flip backend waits them in its worker.
+pub fn in_fence_nonblock_ok() -> bool {
+    crate::gpu_kms::flip().map_or(false, |f| f.queue_fenced.is_some())
+}
+
+/// Stage `f` for the current task's next atomic commit (empty clears).
+pub fn stage_in_fence(f: &Fence) {
+    let ids = f.pending(&fence_is_done);
+    let pid = sched::current_pid() as u32;
+    let mut g = STAGED_IN_FENCE.lock();
+    g.retain(|e| e.0 != pid);
+    if !ids.is_empty() { g.push((pid, ids)); }
+}
+
+/// Clear the current task's staged fences.
+pub fn clear_in_fence() {
+    let pid = sched::current_pid() as u32;
+    STAGED_IN_FENCE.lock().retain(|e| e.0 != pid);
+}
+
+fn take_in_fence() -> Vec<u64> {
+    let pid = sched::current_pid() as u32;
+    let mut g = STAGED_IN_FENCE.lock();
+    match g.iter().position(|e| e.0 == pid) { Some(i) => g.swap_remove(i).1, None => Vec::new() }
+}
+
 /// `ext_present` for a backend with real-vblank flips (`gpu_kms::flip`):
 /// the flip is only queued; the backend completes `ev` (if nonzero) when it
 /// has latched. On `Some(Err)` the cookie was not taken (the caller cancels
 /// it). A VT switch that lands meanwhile is caught as in `ext_present`; the
 /// backend's `console_restore` also drops a flip still waiting to be armed.
-fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: bool) -> Option<Result<(), DriverError>> {
+fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: bool, in_fence: &[u64]) -> Option<Result<(), DriverError>> {
     let f = crate::gpu_kms::flip()?;
     let token = ext_fb_token(fb_id);
     if token == 0 { return None; }
@@ -3213,7 +3247,9 @@ fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: b
         crate::framebuffer::drm_scanout_claim(open_id);
     }
     crate::drm::device::SCANOUT_WRITES.fetch_add(1, Ordering::Relaxed);
-    let r = if asyn {
+    let r = if !in_fence.is_empty() {
+        match f.queue_fenced { Some(q) => q(token, src.0, src.1, ev, in_fence), None => Err(DriverError::Errno(22)) }
+    } else if asyn {
         match f.queue_async { Some(q) => q(token, src.0, src.1, ev), None => Err(DriverError::Errno(22)) }
     } else {
         (f.queue)(token, src.0, src.1, ev)
@@ -4103,7 +4139,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 /// the backend — a semaphore read, lock-free, and `true` once its producer is
 /// gone; every other id is a virtio/v3d fence, retired by the in-order
 /// watermark exactly as before the backend seam existed.
-pub(crate) fn fence_is_done(f: FenceId) -> bool {
+pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
     if f & crate::gpu_uapi::EXT_FENCE != 0 {
         return match crate::gpu_uapi::backend() {
@@ -7535,7 +7571,7 @@ impl DrmDeviceInterface {
                     None => return Some(Err(DriverError::Errno(EBUSY))),
                 }
             } else { 0 };
-            let r = ext_present_async(flip.fb_id, open_id, (0, 0), ev, flip.flags & DRM_MODE_PAGE_FLIP_ASYNC != 0)?;
+            let r = ext_present_async(flip.fb_id, open_id, (0, 0), ev, flip.flags & DRM_MODE_PAGE_FLIP_ASYNC != 0, &[])?;
             match r {
                 Ok(()) => { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
                 Err(_) => if ev != 0 { ext_event_cancel(ev); },
@@ -8295,6 +8331,26 @@ impl DrmDeviceInterface {
         // one has not completed is EBUSY, a blocking one waits for it. Before
         // any state is applied, so an EBUSY commit changes nothing.
         let hw_flip = crate::gpu_kms::flip();
+        // IN_FENCE_FD fences the syscall layer staged (NONBLOCK only). A plain
+        // primary-plane flip hands them to the backend's worker and returns at
+        // once; anything else (a modeset, pipe B, an async flip, too many)
+        // waits them here, interruptibly, before any state is applied.
+        let mut fenced_ids = take_in_fence();
+        if !fenced_ids.is_empty() {
+            let fast = flags & DRM_MODE_ATOMIC_NONBLOCK != 0 && flags & DRM_MODE_PAGE_FLIP_ASYNC == 0
+                && touch_a && !touch_b && !allow_modeset && !changes_modeset && want_mode.is_none()
+                && primary.fb_id.map_or(false, |f| f != 0)
+                && fenced_ids.len() <= 8 && hw_flip.map_or(false, |f| f.queue_fenced.is_some());
+            if !fast {
+                EXEC_IN_FENCE_WAITS.fetch_add(1, Ordering::Relaxed);
+                match wait_fences(&fenced_ids, u64::MAX) {
+                    Ok(()) => {}
+                    Err(DriverError::Busy) => return Err(DriverError::Errno(62)),
+                    Err(_) => return Err(DriverError::Errno(4)),
+                }
+                fenced_ids.clear();
+            }
+        }
         // DRM_MODE_PAGE_FLIP_ASYNC: needs a backend that can flip mid-frame,
         // and is never a modeset (Linux: EINVAL both ways).
         if flags & DRM_MODE_PAGE_FLIP_ASYNC != 0
@@ -8395,7 +8451,7 @@ impl DrmDeviceInterface {
                     // goes with it.
                     let src = (primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0));
                     let ext = if hw_flip.is_some() {
-                        let r = ext_present_async(fb_id, open_id, src, hw_ev, flags & DRM_MODE_PAGE_FLIP_ASYNC != 0);
+                        let r = ext_present_async(fb_id, open_id, src, hw_ev, flags & DRM_MODE_PAGE_FLIP_ASYNC != 0, &fenced_ids);
                         if r.is_some() { hw_ev_owned = false; }
                         r
                     } else {

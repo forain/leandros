@@ -103,7 +103,13 @@ struct Pending {
     prev: u32,
     t_queue: u64,
     t_arm: u64,
+    /// IN_FENCE_FD fences (`n_in` used) the worker waits before the render fence.
+    in_fence: [u64; MAX_IN_FENCES],
+    n_in: u8,
 }
+
+/// Most in-fences a nonblocking commit carries (the DRM layer waits more itself).
+pub(super) const MAX_IN_FENCES: usize = 8;
 
 static STATE: KSpinLock<Option<Pending>> = KSpinLock::new(None);
 static GEN: AtomicU32 = AtomicU32::new(0);
@@ -125,6 +131,7 @@ static DONE_IRQ: AtomicU64 = AtomicU64::new(0);
 static DONE_POLL: AtomicU64 = AtomicU64::new(0);
 static ARMED_DIRECT: AtomicU64 = AtomicU64::new(0);
 static ARMED_WORKER: AtomicU64 = AtomicU64::new(0);
+static IN_FENCED: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static FENCE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static UNLATCHED: AtomicU64 = AtomicU64::new(0);
@@ -270,13 +277,28 @@ fn queue_async(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), Driver
 }
 
 fn queue_impl(token: u32, src_x: u32, src_y: u32, ev: u32, asyn: bool) -> Result<(), DriverError> {
+    queue_full(token, src_x, src_y, ev, asyn, &[])
+}
+
+/// NONBLOCK commit with IN_FENCE_FD (`KmsFlip::queue_fenced`): returns at
+/// once; the worker waits `ids`, then the render fence, then arms.
+fn queue_fenced(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    if ids.len() > MAX_IN_FENCES { return Err(DriverError::Errno(22)); }
+    queue_full(token, src_x, src_y, ev, false, ids)
+}
+
+fn fences_done(ids: &[u64]) -> bool {
+    ids.is_empty() || crate::kenv::drm::wait_fences(ids, 0).is_ok()
+}
+
+fn queue_full(token: u32, src_x: u32, src_y: u32, ev: u32, asyn: bool, ids: &[u64]) -> Result<(), DriverError> {
     let mut r = kms::prepare(token, src_x, src_y)?;
     if asyn { kms::make_async(&mut r)?; ASYNC_FLIPS.fetch_add(1, Ordering::Relaxed); }
     let t0 = now();
-    let ready = kms::fence_ready(&r) && !kms::needs_flush(&r);
+    let ready = fences_done(ids) && kms::fence_ready(&r) && !kms::needs_flush(&r);
     let mut p = Pending {
         regs: Some(r), ev: [ev, 0], stage: Stage::Queued { job: 0, taken: false },
-        gen: GEN.load(Ordering::Acquire), prev: 0, t_queue: t0, t_arm: t0,
+        gen: GEN.load(Ordering::Acquire), prev: 0, t_queue: t0, t_arm: t0, in_fence: [0; MAX_IN_FENCES], n_in: 0,
     };
     let armed = {
         let mut st = STATE.lock();
@@ -284,6 +306,9 @@ fn queue_impl(token: u32, src_x: u32, src_y: u32, ev: u32, asyn: bool) -> Result
         if ready {
             Some(arm_locked(&mut st, p))
         } else {
+            p.in_fence[..ids.len()].copy_from_slice(ids);
+            p.n_in = ids.len() as u8;
+            if !ids.is_empty() { IN_FENCED.fetch_add(1, Ordering::Relaxed); }
             p.stage = Stage::Queued { job: JOB.fetch_add(1, Ordering::Relaxed) + 1, taken: false };
             *st = Some(p);
             None
@@ -315,7 +340,7 @@ fn event(ev: u32) {
                 ARM_NS.store(t, Ordering::Relaxed);
                 *st = Some(Pending {
                     regs: None, ev: [ev, 0], stage: Stage::Armed { frame: frame_now() },
-                    gen: GEN.load(Ordering::Acquire), prev: 0, t_queue: t, t_arm: t,
+                    gen: GEN.load(Ordering::Acquire), prev: 0, t_queue: t, t_arm: t, in_fence: [0; MAX_IN_FENCES], n_in: 0,
                 });
                 vblank_irq(true);
                 drop(st);
@@ -389,7 +414,7 @@ fn wait_frame(target: u32, timeout_ns: u64) -> Option<(u32, u64)> {
     }
 }
 
-static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame), vblank_enable: Some(vblank_enable) };
+static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame), vblank_enable: Some(vblank_enable), queue_fenced: Some(queue_fenced) };
 
 // ── console / framebuffer lifetime ──────────────────────────────────────────
 
@@ -422,6 +447,13 @@ pub(super) fn quiesce(token: u32) {
 
 // ── the worker: fence wait, clflush, arm ────────────────────────────────────
 
+/// The commit `job` is still waiting for the worker and no console hand-off
+/// happened since it was queued.
+fn still_queued(job: u64, gen: u32) -> bool {
+    gen == GEN.load(Ordering::Acquire)
+        && matches!(*STATE.lock(), Some(p) if p.stage == (Stage::Queued { job, taken: true }))
+}
+
 fn worker() {
     let mut last_line = now();
     let mut last_done = 0u64;
@@ -433,16 +465,28 @@ fn worker() {
                 Some(p) => match p.stage {
                     Stage::Queued { job, taken: false } => {
                         p.stage = Stage::Queued { job, taken: true };
-                        Some((job, p.regs.expect("queued flip"), p.gen))
+                        Some((job, p.regs.expect("queued flip"), p.gen, p.in_fence, p.n_in as usize))
                     }
                     _ => None,
                 },
                 None => None,
             }
         };
-        if let Some((job, r, gen)) = job {
+        if let Some((job, r, gen, in_fence, n_in)) = job {
             let t0 = now();
-            let ok = kms::fence_wait(&r, 1_000_000_000);
+            // Linux waits for the fences however long it takes: only a
+            // framebuffer teardown (`quiesce`) or the console hand-off ends
+            // the wait early. Checked every slice.
+            let slice = 50_000_000;
+            let mut ok = true;
+            let ids = &in_fence[..n_in];
+            while !fences_done(ids) {
+                if !still_queued(job, gen) { ok = false; break; }
+                let _ = crate::kenv::drm::wait_fences(ids, now() + slice);
+            }
+            while ok && !kms::fence_wait(&r, slice) {
+                if !still_queued(job, gen) { ok = false; }
+            }
             let t1 = now();
             if ok && kms::needs_flush(&r) { kms::flush(&r); }
             let t2 = now();
@@ -470,11 +514,7 @@ fn worker() {
             }
             if let Some(p) = drop_it {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
-                if !ok {
-                    if FENCE_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        ilog!("kms: vblank: fb {} rendering not done after 1 s; flip dropped (event sent)", r.token);
-                    }
-                }
+                if !ok { FENCE_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
                 complete_now(&p);
             }
         }

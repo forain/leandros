@@ -115,6 +115,13 @@ pub struct KmsFlip {
     /// fallback); false = no interrupt, the layer's 60 Hz timer is the source.
     /// `None`: the same as always false.
     pub vblank_enable: Option<fn(on: bool) -> bool>,
+    /// `queue` for a commit whose IN_FENCE_FD fences (`ids`, at most 8) are not
+    /// signalled yet: returns at once; the backend's worker waits them, then
+    /// arms the flip. The commit stays pending (the next nonblocking commit
+    /// gets EBUSY) until the fences signal, as Linux; only a framebuffer
+    /// teardown or the console hand-off cancels it. `None`: the DRM layer
+    /// waits the fences in the ioctl.
+    pub queue_fenced: Option<fn(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError>>,
 }
 
 /// Where a cursor image comes from: a backend framebuffer (`token`), or the

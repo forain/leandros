@@ -329,7 +329,12 @@ static FAKE_DUE_AT: [AtomicU64; NENG] = [const { AtomicU64::new(0) }; NENG];
 fn fake_lat_ns() -> u64 {
     let mut v = FAKE_LAT_NS.load(Ordering::Relaxed);
     if v == u64::MAX {
-        v = super::opt("i915.fake_lat_us").unwrap_or(0).min(1_000_000) * 1000;
+        // `i915.fake_exec_ms=N` (1..=10000): the same latency in ms, so QEMU can
+        // hold an out-fence unsignalled across a NONBLOCK commit (it wins over _us).
+        v = match super::opt("i915.fake_exec_ms") {
+            Some(ms) if ms > 0 => ms.min(10_000) * 1_000_000,
+            _ => super::opt("i915.fake_lat_us").unwrap_or(0).min(1_000_000) * 1000,
+        };
         FAKE_LAT_NS.store(v, Ordering::Relaxed);
     }
     v
