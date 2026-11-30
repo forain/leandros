@@ -33,7 +33,10 @@ static NSES: Mutex<crate::latestack::Registry<u16>> = Mutex::new(crate::latestac
 pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = NSES.lock().snapshot();
     crate::latestack::adopt(&snap, |ns| iface::ns_sids(*ns).contains(&sid),
-        |ofd, _| socket_on(ofd, sid).is_some(),
+        |ofd, _| match socket_on(ofd, sid) {
+            Some(h) => { bind_unbound(ofd, sid, h); true }
+            None => false,
+        },
         |ofd| NSES.lock().contains(ofd), |_| {})
 }
 
@@ -67,6 +70,14 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle) {
         hs[sid as usize] = Some(s.socket_set.add(socket));
     }
     MIRRORS.lock().insert(ofd, hs);
+    NSES.lock().register(ofd, ns);
+}
+
+/// A raw ICMP socket made in a namespace that has no stack yet: no sockets, but registered, so the
+/// first stack built there (`adopt`) becomes its primary.
+pub(crate) fn create_pending(ns: u16, ofd: u32) {
+    if ofd == 0 { return; }
+    MIRRORS.lock().insert(ofd, [None; MAX_STACKS]);
     NSES.lock().register(ofd, ns);
 }
 
@@ -119,4 +130,25 @@ pub(crate) fn order(hs: &[Option<SocketHandle>; MAX_STACKS], primary: (Sid, Sock
         }
     }
     v
+}
+
+/// A socket still `IcmpUnbound` (made before any stack existed) takes the mirror `h` on `sid` as its primary.
+fn bind_unbound(ofd: u32, sid: Sid, h: SocketHandle) {
+    let mut moved = None;
+    {
+        let mut tbls = SOCK_TABLES.lock();
+        for t in tbls.iter_mut().filter(|t| t.in_use) {
+            for e in t.socks.iter_mut().filter(|e| e.in_use && e.ofd == ofd) {
+                if matches!(e.state, SockState::IcmpUnbound) {
+                    e.state = SockState::IcmpBound { socket_handle: h, sid };
+                    moved = Some(e.clone());
+                }
+            }
+        }
+        // A description shared between holders keeps one canonical row: bring it along.
+        if let Some(e) = moved.as_ref() {
+            if tbls.inet.contains_key(&ofd) { tbls.inet.insert(ofd, InetShared::of(e)); }
+        }
+    }
+    if moved.is_some() { sock_state_moved(&[sock_state_key(ofd)]); }
 }

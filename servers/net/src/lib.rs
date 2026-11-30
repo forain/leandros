@@ -4652,6 +4652,15 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 drop(tbls);
                 if !ok { let mut stack = stack_for(sid); if let Some(ref mut s) = *stack { release_inet_socket(s, socket_handle); } }
             }
+        } else {
+            // No stack in this namespace yet (a fresh netns before its lo is up): the socket waits
+            // for the first one, which `icmpany::adopt` binds it to.
+            let mut tbls = SOCK_TABLES.lock();
+            if let Some(tbl) = find_tbl(pid, &mut *tbls) {
+                if slot < tbl.socks.len() && tbl.socks[slot].in_use && matches!(tbl.socks[slot].state, SockState::IcmpUnbound) {
+                    icmpany::create_pending(tbl.socks[slot].netns(), tbl.socks[slot].ofd);
+                }
+            }
         }
     }
     val_reply((slot + SOCK_FD_BASE) as u64)

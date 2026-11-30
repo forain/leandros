@@ -149,6 +149,8 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     st.interface.set_pmtu_scope(sid as u16);
     smoltcp::pmtu::clear_scope(sid as u16);
     *crate::STACKS[sid as usize].lock() = Some(st);
+    // A raw ICMP socket made before the namespace had any stack binds to this first one.
+    let _ = crate::icmpany::adopt(sid);
 }
 
 /// Daemon pass: free the vifs and stacks of every namespace that died. A
