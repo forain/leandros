@@ -779,7 +779,8 @@ pub fn host_gpu_hung() -> bool {
 
 /// The host answered a fenced command: it is alive.
 fn host_fence_answered(id: u64) {
-    use core::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::Ordering::{Relaxed, Acquire};
+    if FENCE_HOLD_SILENT.load(Relaxed) && FENCE_HOLD_UNTIL_US.load(Acquire) != 0 { return; }
     let now = crate::snd::monotonic_us();
     LAST_FENCE_ANSWER_US.store(now, Relaxed);
     TL_LAST_ANSWER_US[((id >> FENCE_TL_SHIFT) as usize).min(FENCE_TLS - 1)].store(now, Relaxed);
@@ -829,6 +830,10 @@ static FENCES_RETIRED_AHEAD: core::sync::atomic::AtomicU64 = core::sync::atomic:
 static FIRST_RETIRE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Fence-hold test knob (`/proc/drm/fence_hold`): while `monotonic_us()` is
 /// below this, host fence retirements are parked instead of applied. 0 = off.
+/// Hold mode 7: the host also looks silent to the watchdog (answers that arrive
+/// during the hold, e.g. the console flush of an unrelated kernel print, do
+/// not count as host liveness), so the whole-host-silent path is deterministic.
+static FENCE_HOLD_SILENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static FENCE_HOLD_UNTIL_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Auto-release after this long, so a crashed test cannot wedge the desktop.
 const FENCE_HOLD_MAX_US: u64 = 2_000_000;
@@ -894,15 +899,17 @@ fn task_reap_event() {
 
 /// Fence-hold test knob. `mode` 1: park every retirement (up to 64); 3: park
 /// only the first one (so thousands may retire behind it; 20 s limit); 2:
-/// release every parked fence but the lowest id, keeping the hold; 0: end the hold and
+/// release every parked fence but the lowest id, keeping the hold; 7: like 4 and no
+/// answer counts as host liveness while it lasts (whole-host-silent write-off); 0: end the hold and
 /// apply every parked retirement, re-arming the fence event. Task context.
 pub fn fence_hold_set(mode: u32) {
     use core::sync::atomic::Ordering::{Relaxed, Release};
     match mode {
-        1 | 3 | 4 | 5 | 6 => {
+        1 | 3 | 4 | 5 | 6 | 7 => {
             FENCE_HOLDS.fetch_add(1, Relaxed);
             if let Some(g) = VIRTIO_GPU.lock().as_mut() { g.hold_win_n = 0; }
             FENCE_HOLD_ONE.store(mode >= 3, Relaxed);
+            FENCE_HOLD_SILENT.store(mode == 7, Relaxed);
             FENCE_HOLD_DROP.store(mode == 5 || mode == 6, Relaxed);
             FENCE_HOLD_STASH.store(mode == 6, Relaxed);
             FENCE_ALIVE_US.store(if mode >= 4 { 10_000_000 } else { FENCE_ALIVE_US_DEFAULT }, Relaxed);
@@ -918,6 +925,7 @@ pub fn fence_hold_set(mode: u32) {
         _ => {
             FENCE_HOLD_DROP.store(false, Relaxed);
             FENCE_HOLD_STASH.store(false, Relaxed);
+            FENCE_HOLD_SILENT.store(false, Relaxed);
             FENCE_HOLD_UNTIL_US.store(0, Release);
             if let Some(gpu) = VIRTIO_GPU.lock().as_mut() { gpu.hold_release(); }
             FENCE_EVENT_PENDING.store(true, Release);
