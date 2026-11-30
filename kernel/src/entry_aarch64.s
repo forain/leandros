@@ -392,8 +392,15 @@ el2_mmu_off:
     // Configure SCTLR_EL1 with MMU OFF
     movz    x5, #0x0800             // SCTLR_EL1 reset: RES1 bits set, MMU off
     movk    x5, #0x30d0, lsl #16
+    // With HCR_EL2.E2H=1 (kept on the MMU-on drop) an EL2 access to SCTLR_EL1
+    // is redirected to SCTLR_EL2 and would turn the live EL2 MMU off: write
+    // the real EL1 register through its SCTLR_EL12 alias instead.
+    mrs     x6, hcr_el2
+    tbnz    x6, #34, 1f
     msr     sctlr_el1, x5
-
+    b       2f
+1:  msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
+2:
     mov     x5, #0x3c5              // SPSR_EL2: return to EL1h, DAIF masked
     msr     spsr_el2, x5
     msr     elr_el2, x4             // x4 contains physical address of at_el1
