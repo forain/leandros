@@ -115,13 +115,14 @@ pub fn bo_matches(fw: &PlaneInfo, w: u32, h: u32, phys: u64, pitch: u32) -> bool
 }
 
 /// Is this 9-word window one of OUR lists (or `hvs_plane`'s): a valid unity plane entry of
-/// exactly 8 words with our context word, followed by END? Such lists left in dlist RAM by an
+/// exactly 8 words followed by END? (POS3 is not compared: the HVS overwrites that context word
+/// while it scans the list; measured 0x80000437 where we wrote 0xc0c0c0c0.) Such lists left in dlist RAM by an
 /// earlier kernel that did not clean up are reclaimed at init (the firmware's own plane has a
 /// different context word and a 32-word entry, so it never matches).
 pub fn is_our_list(w: &[u32; PLANE_WORDS + 1]) -> bool {
     w[0] & (CTL0_VALID | CTL0_END | CTL0_UNITY) == CTL0_VALID | CTL0_UNITY
         && (w[0] & CTL0_NEXT_MASK) >> CTL0_NEXT_SHIFT == PLANE_WORDS as u32
-        && w[4] == POS3_CONTEXT && w[8] == CTL0_END
+        && w[8] == CTL0_END
 }
 
 /// Is a dlist RAM region unused (the firmware's free pattern, or zeros)?

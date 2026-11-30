@@ -248,6 +248,8 @@ fn ppc_inference_measured() {
 fn our_lists_are_recognised_the_firmware_plane_is_not() {
     let l = build_primary(&FW, 0x1_0000_0000, 7680);
     assert!(is_our_list(&l));
+    let mut scanned = l; scanned[4] = 0x8000_0437; // the HVS rewrites the context word
+    assert!(is_our_list(&scanned));
     let mut fw9 = [0u32; PLANE_WORDS + 1];
     fw9[..8].copy_from_slice(&[0x600c_c007, 0, 0x0000_fff0, 0x0437_077f, 0x8000_002d, 0, 0x3f40_0000, 0x1e00]);
     fw9[8] = 0xb0b0_b0b0;
