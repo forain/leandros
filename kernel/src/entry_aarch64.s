@@ -316,13 +316,27 @@ el2_drop_to_el1:
 el2_drop_mmu_on:
     // Let EL1 read the physical/virtual counter without trapping to EL2,
     // otherwise the timer init later faults into nonexistent EL2 vectors.
+    // With HCR_EL2.E2H=1 (Limine under QEMU virtualization=on) CNTHCTL_EL2
+    // uses the VHE layout: EL1PCTEN|EL1PTEN are bits 10,11.
+    mrs     x5, hcr_el2
     mrs     x4, cnthctl_el2
+    tbnz    x5, #34, 1f
     orr     x4, x4, #3              // EL1PCTEN | EL1PCEN
-    msr     cnthctl_el2, x4
+    b       2f
+1:  orr     x4, x4, #0xc00          // E2H layout: EL1PCTEN | EL1PTEN
+2:  msr     cnthctl_el2, x4
     msr     cntvoff_el2, xzr        // zero virtual counter offset
 
+    // E2H=1 and the MMU on: clearing E2H would flip the live EL2 translation
+    // regime under this very fetch (prefetch abort into VBAR 0).  Keep E2H
+    // and only clear TGE: EL1 is then a plain EL1 and the EL2 regime is
+    // untouched (Linux likewise never changes E2H with the MMU on).
     movz    x4, #0x8000, lsl #16    // HCR_EL2.RW (bit 31): EL1 executes AArch64
-    msr     hcr_el2, x4
+    tbz     x5, #34, 3f
+    mov     x6, #1
+    orr     x4, x4, x6, lsl #34     // keep E2H
+3:  msr     hcr_el2, x4
+    isb
 
 el2_drop_sre:
     // 7. GICv3 system-register interface (see the identical block in the AP
