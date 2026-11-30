@@ -1,0 +1,12 @@
+# Host unit tests for the HEVC job/command builder (drivers/src/rpi_hevc/job.rs). Own workspace:
+#   cd drivers/hevc-tests && cargo test --target x86_64-unknown-linux-gnu
+[package]
+name = "hevc-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

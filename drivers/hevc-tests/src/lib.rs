@@ -1,0 +1,131 @@
+//! Host tests for the HEVC phase-1 command builder; `job.rs` and `regs.rs` are included verbatim.
+extern crate alloc;
+
+#[path = "../../src/rpi_hevc/regs.rs"]
+pub mod regs;
+#[path = "../../src/rpi_hevc/job.rs"]
+pub mod job;
+
+#[cfg(test)]
+mod tests {
+    use super::job::*;
+    use super::regs::*;
+
+    fn sps(w: u32, h: u32) -> Sps {
+        Sps { chroma_format_idc: 1, width: w, height: h, log2_min_cb_minus3: 0, log2_diff_max_min_cb: 3,
+              log2_min_tb_minus2: 0, log2_diff_max_min_tb: 3, max_th_depth_inter: 2, max_th_depth_intra: 2,
+              pcm_bit_depth_luma_minus1: 7, pcm_bit_depth_chroma_minus1: 7, log2_min_pcm_cb_minus3: 0, ..Default::default() }
+    }
+    fn pps(cw: u32, ch: u32) -> Pps {
+        let (c, r) = single_tile(cw, ch);
+        Pps { col_bd: c, row_bd: r, ..Default::default() }
+    }
+    fn islice() -> Slice {
+        Slice { slice_type: SLICE_I, data_byte_offset: 10, bit_size: 800, ..Default::default() }
+    }
+
+    #[test]
+    fn round_up_sizes() {
+        assert_eq!(round_up_size(1), 768);
+        assert_eq!(round_up_size(1000), 1536);
+        assert_eq!(round_up_size(3 << 20), 6 << 20);
+        let (pu, co) = pu_coeff_sizes(1920, 1080);
+        assert!(pu >= 1920 * 1080 / 4 && co >= 1920 * 1080);
+    }
+
+    #[test]
+    fn intra_single_slice_stream() {
+        let p = build_plan(&sps(208, 120), &pps(4, 2), &[], None, &[islice()], &[0x1000], 19, 1).unwrap();
+        assert_eq!(p.ctb_height, 2);
+        assert_eq!(p.framesize, (120 << 16) | 208);
+        assert_eq!(p.config2 & 0xff, 8 | (8 << 4));
+        assert_eq!((p.config2 >> 10) & 7, 6);
+        let c = &p.cmds;
+        assert_eq!(c[0], RpiCmd { addr: RPI_BFBASE, data: 0x1000 / 64 + 0 });
+        // bitstream length excludes the slice header bytes
+        assert_eq!(c[1], RpiCmd { addr: RPI_BFNUM, data: 100 - 10 });
+        // probability table: 39 words at 0x1000.., then PROB_BACKUP
+        assert!(c.iter().any(|x| x.addr == 0x1000));
+        assert!(c.iter().any(|x| x.addr == RPI_TRANSFER && x.data == PROB_BACKUP));
+        // last command: end of picture status
+        let last = c.last().unwrap();
+        assert_eq!(*last, RpiCmd { addr: RPI_STATUS, data: 1 | (3 << 5) | (1 << 18) });
+        // the control write (CTB 0,0) is present
+        assert!(c.iter().any(|x| x.addr == RPI_CONTROL && x.data == 0));
+    }
+
+    #[test]
+    fn prob_values_in_range() {
+        let p = build_plan(&sps(64, 64), &pps(1, 1), &[], None, &[islice()], &[0], 19, 1).unwrap();
+        for c in p.cmds.iter().filter(|c| (0x1000..0x1000 + 160).contains(&c.addr)) {
+            for b in c.data.to_le_bytes() { assert!(b <= 125, "{b}"); }
+        }
+        assert_eq!(p.cmds.iter().filter(|c| (0x1000..0x1000 + 160).contains(&c.addr)).count(), 39);
+    }
+
+    #[test]
+    fn p_slice_refs_and_collocated() {
+        let mut s = islice();
+        s.slice_type = SLICE_P;
+        s.num_ref_idx_active_minus1 = [1, 0];
+        s.ref_idx[0][0] = 2;
+        s.ref_idx[0][1] = 5;
+        s.poc = 8;
+        s.temporal_mvp = true;
+        let mut sp = sps(64, 64);
+        sp.temporal_mvp = true;
+        let dpb: Vec<DpbEntry> = (0..8).map(|i| DpbEntry { poc: i, long_term: false }).collect();
+        let p = build_plan(&sp, &pps(1, 1), &dpb, None, &[s], &[0], 1, 1).unwrap();
+        assert_eq!(p.dpbno_col, Some(2));
+        assert!(p.mk_aux && p.use_aux);
+        // slice command list: count + slice index, then message words at 0x4000
+        let n = p.cmds.iter().find(|c| c.addr == RPI_SLICECMDS).unwrap().data & 0xff;
+        assert_eq!(n as usize, p.cmds.iter().filter(|c| (0x4000..0x4400).contains(&c.addr)).count());
+        assert_eq!(p.currpoc, 8);
+    }
+
+    #[test]
+    fn wpp_and_tiles_emit_end_status() {
+        let mut pp = pps(4, 3);
+        pp.entropy_coding_sync = true;
+        let p = build_plan(&sps(256, 192), &pp, &[], None, &[islice()], &[0], 19, 1).unwrap();
+        let last = p.cmds.last().unwrap();
+        assert_eq!(last.addr, RPI_STATUS);
+        assert_eq!(last.data, 1 | (3 << 5) | (2 << 18));
+        let pauses = p.cmds.iter().filter(|c| c.addr == RPI_STATUS && c.data & 0x3f == 0x25).count();
+        assert_eq!(pauses, 3);
+        // two tile columns
+        let mut pt = pps(4, 3);
+        pt.col_bd = vec![0, 2, 4];
+        let p = build_plan(&sps(256, 192), &pt, &[], None, &[islice()], &[0], 19, 1).unwrap();
+        assert_eq!(p.cmds.iter().filter(|c| c.addr == RPI_TILESTART).count(), 2);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(build_plan(&sps(64, 64), &pps(1, 1), &[], None, &[], &[], 19, 1).unwrap_err(), JobError::BadParam);
+        let mut s = sps(64, 64);
+        s.bit_depth_luma_minus8 = 4;
+        s.bit_depth_chroma_minus8 = 4;
+        assert_eq!(build_plan(&s, &pps(1, 1), &[], None, &[islice()], &[0], 19, 1).unwrap_err(), JobError::Unsupported);
+        // tile table not matching the picture
+        assert_eq!(build_plan(&sps(64, 64), &pps(2, 2), &[], None, &[islice()], &[0], 19, 1).unwrap_err(), JobError::BadParam);
+        // data offset beyond the slice
+        let mut sl = islice();
+        sl.data_byte_offset = 200;
+        assert_eq!(build_plan(&sps(64, 64), &pps(1, 1), &[], None, &[sl], &[0], 19, 1).unwrap_err(), JobError::BadParam);
+    }
+
+    #[test]
+    fn scaling_expansion_layout() {
+        let m = ScalingMatrix { l4: [[1; 16]; 6], l8: [[2; 64]; 6], l16: [[3; 64]; 6], dc16: [9; 6], l32: [[4; 64]; 6], dc32: [7; 6] };
+        let f = scaling_factors(&m);
+        assert_eq!(f[0x0000], 1);
+        assert_eq!(f[0x0060], 2);
+        assert_eq!(f[0x01E0], 9);
+        assert_eq!(f[0x01E1], 3);
+        assert_eq!(f[0x07E0], 7);
+        assert_eq!(f[0x07E1], 4);
+        assert_eq!(f[0x0BE0], 7);
+    }
+}

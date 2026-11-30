@@ -379,6 +379,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         // BCM2712 HVS read-only probe, opt-in with hvs.probe=1 (no register writes).
         drivers::hvs_probe::probe_boot(crate::boot_cmdline().unwrap_or(""), arch_aarch64::exception::serror_checkpoint);
         // HEVC decoder phase-0 probe, opt-in with hevc.probe=1 (lane hevccore).
+        #[cfg(feature = "drv-rpi-hevc")]
         drivers::rpi_hevc::probe_boot(crate::boot_cmdline().unwrap_or(""), boot_info.hhdm_offset, arch_aarch64::exception::serror_checkpoint);
     }
     // dma40 engine self-test (64 KiB mem-to-mem copy, one [dma40] line), checkpointed like v3d.

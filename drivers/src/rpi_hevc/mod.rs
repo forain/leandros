@@ -5,6 +5,8 @@
 //! words. One `[hevc] ...` line per fact. Nothing is mapped for DMA and no node is created.
 pub mod regs;
 pub mod job;
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
+pub mod selftest;
 
 pub fn probe_enabled(cmdline: &str) -> bool {
     cmdline.split_ascii_whitespace().any(|t| t == "hevc.probe=1")
@@ -14,7 +16,7 @@ pub fn probe_enabled(cmdline: &str) -> bool {
 pub use hw::probe_boot;
 
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-mod hw {
+pub mod hw {
     use super::regs::*;
     use super::*;
     use crate::pci::serial_debug;
@@ -53,7 +55,8 @@ mod hw {
     }
 
     pub fn probe_boot(cmdline: &str, hhdm: u64, serror_check: SerrorCheck) {
-        if !probe_enabled(cmdline) { return; }
+        let test = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("hevc.test="));
+        if !probe_enabled(cmdline) && test.is_none() { return; }
         let map = |p: u64, l: usize| ioremap(p, l, CacheMode::Uncached);
         let (Some(iommu), Some(iommuc), Some(hevc), Some(intc), Some(mbox)) = (
             map(IOMMU2_PHYS, IOMMU_LEN), map(IOMMUC_PHYS, IOMMU_LEN), map(HEVC_PHYS, HEVC_LEN),
@@ -80,7 +83,7 @@ mod hw {
         let ctl = rd(hevc, RPI_CONTROL as usize);
         if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] serror syn=0x{:016x} on block read; stopped\n", syn)); return; }
         serial_debug(&format!("[hevc] block ictrl=0x{:08x} version=0x{:08x} status=0x{:08x} control=0x{:08x} status2=0x{:08x}\n", ic, ver, st, ctl, rd(hevc, RPI_STATUS2 as usize)));
-        let _ = wr; // writes arrive with the job core
+        if let Some(which) = test { super::selftest::run(which, serror_check); }
     }
 
     // ------------------------------------------------------------------------------------

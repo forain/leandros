@@ -193,6 +193,7 @@ pub mod hdmi_probe;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod hvs_probe;
 /// Pi 5 HEVC decoder core (lane hevccore): phase-0 probe, job core; rpi5 only, inert on failure.
+#[cfg(feature = "rpi-hevc")]
 pub mod rpi_hevc;
 pub mod hdmi_audio;
 pub mod hdmi_plat;
