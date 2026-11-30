@@ -1528,12 +1528,13 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
     //    IN_FENCE_FD. The out fence is PENDING until A's flip event, so B must
     //    wait for it (not flip early): B's ioctl takes about A's wait, A's event
     //    comes first, A's fence is ready by then.
+    let fb3 = mk(); // fb2 was removed by step 7
     let sfd = pending_fence_fd(rfd);
     let mut ofd: i32 = -2;
     let t0 = mono_ms();
     let r = atomic_out(cfd, PLANE_PRIMARY, &with(fb1, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x41, &mut ofd);
     report(b"infence_outfence_a", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
-    let r = atomic(cfd, PLANE_PRIMARY, &with(fb2, ofd as i64), FLIP_EVENT, 0x42);
+    let r = atomic(cfd, PLANE_PRIMARY, &with(fb3, ofd as i64), FLIP_EVENT, 0x42);
     let t1 = mono_ms();
     report(b"infence_outfence_chain_waits", r.is_ok() && t1 - t0 >= 150);
     out(b"chain: ms="); out_num(t1 - t0, false); out(b" errno="); out_num(r.err().unwrap_or(0) as u64, false); out(b"\n");
