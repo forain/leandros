@@ -690,7 +690,7 @@ unsafe fn sysfs_edid_matches(fd: c_int, conn: u32, ty: u32, id: u32) -> bool {
     const GETPROPBLOB: c_ulong = 0xC01064AC;
     let mut sys = [0u8; 512];
     let sn = read_conn_attr(ty, id, b"edid", &mut sys);
-    if sn < 0 { return false; }
+    if sn < 0 { print_dec(b"  sysedid read=", (-sn) as u64); return false; }
     let sn = sn as usize;
     let mut ids = [0u32; 16];
     let mut vals = [0u64; 16];
@@ -713,10 +713,14 @@ unsafe fn sysfs_edid_matches(fd: c_int, conn: u32, ty: u32, id: u32) -> bool {
         let mut gb = [0u64; 2];
         gb[0] = vals[k] | 512u64 << 32;
         gb[1] = blob.as_mut_ptr() as u64;
-        if vals[k] == 0 || ioctl(fd, GETPROPBLOB, &mut gb as *mut _) != 0 { return false; }
+        if vals[k] == 0 || ioctl(fd, GETPROPBLOB, &mut gb as *mut _) != 0 { print_dec(b"  edid blobid=", vals[k]); return false; }
         let bl = (gb[0] >> 32) as usize;
-        return bl >= 128 && bl == sn && blob[..bl] == sys[..bl]
-            && blob[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
+        // Whole 128-byte blocks, no zero padding, same bytes through both paths.
+        let ok = bl >= 128 && bl % 128 == 0 && bl == sn && blob[..bl] == sys[..bl]
+            && blob[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]
+            && bl == 128 * (1 + blob[126] as usize);
+        if !ok { print_dec(b"  edid sysfs_len=", sn as u64); print_dec(b"  edid blob_len=", bl as u64); }
+        return ok;
     }
     sn == 0
 }

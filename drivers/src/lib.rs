@@ -189,6 +189,7 @@ pub mod bcm2712_otp;
 /// Pi 5 read-only HDMI0/1 boot probe (HDMI vs DVI, pixel clock, audio gate, MAI); rpi5 only.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod hdmi_probe;
+pub mod edid_len;
 /// Pi 5 read-only HVS boot probe, opt-in with `hvs.probe=1`; rpi5 only.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod hvs_probe;
