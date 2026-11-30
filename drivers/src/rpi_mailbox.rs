@@ -470,7 +470,17 @@ pub unsafe fn property_call(
         log("\n");
         return Err(MboxError::Timeout);
     }
-    wr32(mbox, MBOX_WRITE, (bus as u32 & !0xF) | CHAN_PROPERTY);
+    // Drop replies a previous kernel (kexec) or caller left in MAIL0: a stale
+    // property-channel word would end the drain below before the firmware has
+    // written our reply, and the buffer would still hold our request.
+    for _ in 0..64 {
+        if rd32(mbox, MBOX_STATUS0) & MBOX_EMPTY != 0 {
+            break;
+        }
+        let _ = rd32(mbox, MBOX_READ);
+    }
+    let doorbell = (bus as u32 & !0xF) | CHAN_PROPERTY;
+    wr32(mbox, MBOX_WRITE, doorbell);
 
     // Drain until our channel comes back; anything else on MAIL0 belongs to a
     // channel we do not use and is discarded.
@@ -497,7 +507,7 @@ pub unsafe fn property_call(
             core::hint::spin_loop();
             continue;
         }
-        if rd32(mbox, MBOX_READ) & 0xF == CHAN_PROPERTY {
+        if rd32(mbox, MBOX_READ) == doorbell {
             break;
         }
     }
