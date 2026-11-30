@@ -17,7 +17,8 @@ Chains (each hop is a `kexec -l` + `kexec -e` over the serial console):
      does not boot at all under virtualization=on (pre-existing: Limine rev 6 enters at EL2 with the MMU on).
 Every kernel in a chain must log its `[el]` line (a non-KVM kernel at EL1 without a stub logs none), every KVM gen at EL2 must have /dev/kvm
 and pass `kvmtest all`, and all 4 CPUs must be online. The VM ends kexec'd: run alone.
-SKIPs under HVF/KVM (no nested EL2). Usage: LEANDROS_RUN_ID=<lane> python3 kexecel2test.py [A P F1 F2 F3]
+SKIPs under HVF/KVM (no nested EL2).   G  kvmtest all in a KVM gen, then KVM -> non-KVM with kexec.el2dump=1: timers/GICH/PMU all off (lane pireset)
+Usage: LEANDROS_RUN_ID=<lane> python3 kexecel2test.py [A P G F1 F2 F3]
 """
 import os, re, shutil, subprocess, sys, tempfile, time
 
@@ -95,7 +96,7 @@ class Chain:
         _, out = guest("grep -c '^processor' /proc/cpuinfo")
         return out.split()[-1:] == ["4"]
 
-    def hop(self, kernel, append, want_handover, want_el, kvm_gen, want_park=False):
+    def hop(self, kernel, append, want_handover, want_el, kvm_gen, want_park=False, want_dump=False):
         """kexec -l kernel; kexec -e; assert the old kernel's handover line and the new `[el]` line."""
         self.gen += 1
         marker = f"kexec.gen={self.gen}"
@@ -120,6 +121,8 @@ class Chain:
         if want_park:
             check(f"{tag}: old kernel took the park route", "[KEXEC] secondaries: park loop" in lg,
                   " ".join(re.findall(r"secondaries: [^\n]*", lg)) or "no secondaries line")
+        if want_dump:
+            check_dump(tag, lg)
         check(f"{tag}: 4 CPUs online", self.cpus())
         if kvm_gen:
             _, o = guest("test -c /dev/kvm && echo HAVEKVM")
@@ -127,6 +130,30 @@ class Chain:
             rc, o = guest("/bin/kvmtest all", timeout=300)
             check(f"{tag}: kvmtest all passes", rc == 0 and "FAIL" not in o, o.strip()[-120:])
         return True
+
+
+def _hexv(line, key):
+    m = re.search(key + r"=0x([0-9a-f]+)", line)
+    return int(m.group(1), 16) if m else None
+
+
+def check_dump(tag, lg):
+    """`kexec.el2dump=1` (lane pireset): after kvmtest guests ran, the KVM kernel's state at the jump
+    (bsp-post) and the next kernel's boot state must have every timer disabled (CTL.ENABLE=0), GICH_HCR=0
+    and the PMU counters off."""
+    for which in ("bsp-post", "boot"):
+        ln = next((l for l in lg.splitlines() if f"[el2dump] {which} " in l), "")
+        check(f"{tag}: [el2dump] {which} line", bool(ln), "missing")
+        if not ln:
+            continue
+        for k in ("cnthp", "cnthv", "cntp", "cntv"):
+            v = _hexv(ln, k)
+            if v is not None:
+                check(f"{tag}: {which} {k}_ctl ENABLE=0", v & 1 == 0, ln[-160:])
+        g = _hexv(ln, "gich_hcr")
+        check(f"{tag}: {which} GICH_HCR=0 (or no GICH)", g in (None, 0), ln[-160:])
+        pm = _hexv(ln, "pmcnten")
+        check(f"{tag}: {which} PMCNTENSET=0", pm in (None, 0), ln[-160:])
 
 
 def chain(tag, virt, mode, hops, first_el):
@@ -163,7 +190,7 @@ def main():
     if not os.path.exists(os.path.join(REPO, "target/final-aarch64/kernel-direct-kvm")):
         print("kexecel2test: FAIL no target/final-aarch64/kernel-direct-kvm (BUILD_KVM_SIBLING=1 ./scripts/build-all.sh --arch aarch64)")
         return 1
-    want = set(sys.argv[1:]) or {"A", "P", "F1", "F2", "F3"}
+    want = set(sys.argv[1:]) or {"A", "P", "G", "F1", "F2", "F3"}
     el = "ktest=elcheck"
     park = "kexec.cpuoff=0"
     if "A" in want:
@@ -173,6 +200,11 @@ def main():
         chain("P", True, "direct", [(PLAIN, park, "stub", STUB, False), (KVM, f"{park} {el}", "stub", VHE, True, True),
                                     (KVM, f"{park} {el}", "vhe", VHE, True, True), (PLAIN, park, "vhe", STUB, False, True),
                                     (KVM, f"{park} {el}", "stub", VHE, True, True)], STUB)
+    if "G" in want:
+        # kvmtest all runs in the KVM gen (hop kvm_gen=True) BEFORE the KVM -> non-KVM kexec; both kernels dump.
+        dump = "kexec.el2dump=1"
+        chain("G", True, "direct", [(KVM, f"{el} {dump}", "stub", VHE, True),
+                                    (PLAIN, dump, "vhe", STUB, False, False, True)], STUB)
     if "F1" in want:
         chain("F1", False, "direct", [(KVM, "", "none", EL1, False), (PLAIN, "", "none", None, False)], None)
     if "F2" in want:

@@ -309,6 +309,18 @@ pub fn pm_ok() -> bool { PM_OK.load(Ordering::Acquire) }
 /// boot_partition on a dual-boot card), as a plain reboot does.
 fn note_boot_partition() {
     use crate::rpi_misc_logic::pm;
+    // Reset reason first: the partition request is cleared just below, and a
+    // later reset would otherwise lose the evidence (persisted in klog by the caller).
+    if let Some(rsts) = crate::rpi_pm::with(|r| r.r(pm::RSTS)) {
+        let (por, wd, sw) = pm::reset_flags(rsts);
+        line(|b| {
+            b.s("[pifw] PM_RSTS=").x(rsts as u64).s(" boot-partition=").x(pm::partition_of(rsts) as u64).s(" (shares bits with some reset flags) reset-flags:");
+            if por { b.s(" power-on"); }
+            if wd { b.s(" watchdog"); }
+            if sw { b.s(" software"); }
+            if !(por || wd || sw) { b.s(" none-flagged"); }
+        });
+    }
     let Some(p) = crate::rpi_pm::with(|r| pm::partition_of(r.r(pm::RSTS))) else { return };
     if p == 0 || p == 63 { return; }
     line(|b| { b.s("[pifw] booted via reboot partition request ").x(p as u64).s(": cleared"); });
@@ -395,6 +407,7 @@ fn wdt_init(cmdline: &str) {
     PM_OK.store(true, Ordering::Release);
     note_boot_partition();
     let was = crate::rpi_pm::with(|r| crate::rpi_misc_logic::pm::is_running(r)).unwrap_or(false);
+    line(|b| { b.s("[pifw] PM watchdog already running at boot: ").s(if was { "yes" } else { "no" }); });
     if opt(cmdline, "wdt.off") == Some("1") {
         if was { crate::rpi_pm::wdt_stop(); }
         return line(|b| { b.s("[WDT] off (wdt.off=1)").s(if was { ", running watchdog stopped" } else { "" }); });

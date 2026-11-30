@@ -304,7 +304,8 @@ pub fn init() {
         // banked per PE, and every CPU runs this.
         let mut kctl: u64;
         core::arch::asm!("mrs {}, cntkctl_el1", out(reg) kctl, options(nomem, nostack));
-        kctl &= !((1 << 0) | (1 << 1) | (1 << 8) | (1 << 9)); // EL0PCTEN EL0VCTEN EL0VTEN EL0PTEN
+        // EL0PCTEN EL0VCTEN EL0VTEN EL0PTEN plus a guest's event-stream bits (EVNTEN/DIR/I 0..9 incl., EVNTIS 17)
+        kctl &= !(0x3ff | (1 << 17));
         kctl |= 1 << 1; // EL0VCTEN
         core::arch::asm!("msr cntkctl_el1, {}", in(reg) kctl, options(nomem, nostack));
 

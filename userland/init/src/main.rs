@@ -608,6 +608,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     vconsole_setup();
 
     spawn_netctl_stamper();
+    if daemon_wanted(4) { daemon_start(4); }
     start_bthid_early();
 
     // 5. Graphical login, when the image carries one and nothing opted out.
@@ -1031,14 +1032,15 @@ unsafe fn start_bthid_early() {
 /// sshd backoff when they exit.
 #[derive(Clone, Copy)]
 struct Daemon { pid: i32, started: u64, quick: u32, respawn_at: u64 }
-const DAEMON_NAMES: [&str; 4] = ["btd", "bthid", "netctl watch", "utmpd"];
-static mut DAEMONS: [Daemon; 4] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 4];
+const DAEMON_NAMES: [&str; 5] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist"];
+static mut DAEMONS: [Daemon; 5] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 5];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
     match k {
         0 => exists(BTD_PATH) && exists(b"/dev/hci0\0") && !cmdline_has(b"bt=0"),
         1 => exists(BTHID_PATH) && !cmdline_has(b"bt=0") && !cmdline_has(b"bthid=0"),
         3 => exists(b"/bin/utmpd\0"),
+        4 => exists(b"/bin/klogpersist\0") && !cmdline_has(b"klog.persist=0"),
         _ => exists(b"/dev/netctl\0"),
     }
 }
@@ -1048,6 +1050,7 @@ unsafe fn daemon_start(k: usize) {
         0 => spawn_daemon(BTD_PATH),
         1 => spawn_daemon(BTHID_PATH),
         3 => spawn_daemon(b"/bin/utmpd\0"),
+        4 => spawn_daemon(b"/bin/klogpersist\0"),
         _ => spawn_netctl_watch(),
     };
     DAEMONS[k].pid = if pid > 0 { pid } else { 0 };
@@ -1068,6 +1071,8 @@ unsafe fn daemon_index(pid: i32) -> Option<usize> {
 /// in the reap path; `daemon_tick` does the respawn).
 unsafe fn daemon_exited(k: usize, status: i32) {
     DAEMONS[k].pid = 0;
+    // klogpersist exits 0 when disabled by its gating (a log partition exists): not a failure.
+    if k == 4 && status == 0 { return; }
     let ran = monotonic_secs().saturating_sub(DAEMONS[k].started);
     if ran >= SSHD_STABLE_SECS { DAEMONS[k].quick = 0; }
     DAEMONS[k].quick += 1;

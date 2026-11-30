@@ -281,7 +281,10 @@ fn park_off() -> ! {
         arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
         el2 = 1;
     }
+    let dump = el2dump_knob();
+    if dump { arch_aarch64::hyp::dump_state("ap-pre"); }
     arch_aarch64::hyp::kexec_reset_el2();
+    if dump { arch_aarch64::hyp::dump_state("ap-post"); }
     let vbar = if arch_aarch64::hyp::vhe() { p.park + STUB_PARK_OFF } else { 0 };
     enter_idmap(p.park + off, [0, smc as u64, (p.cpu_off == 0) as u64, me, el2], 0, vbar)
 }
@@ -584,7 +587,10 @@ fn final_cpu0() -> ! {
         arch_aarch64::hyp::hvc_stub(arch_aarch64::hyp::HVC_SET_VECTORS, p.park + STUB_PARK_OFF, 0, 0, 0);
         if arch_aarch64::hyp::ping() { el2 = 1; } else { log("[KEXEC] EL2 stub copy did not answer; EL1 handover\n"); }
     } else if arch_aarch64::hyp::vhe() {
+        let dump = el2dump_knob();
+        if dump { arch_aarch64::hyp::dump_state("bsp-pre"); }
         arch_aarch64::hyp::kexec_reset_el2();
+        if dump { arch_aarch64::hyp::dump_state("bsp-post"); }
         vhe_vbar = p.park + STUB_PARK_OFF;
     }
     log(if el2 != 0 { "[KEXEC] EL2 handover: stub\n" } else if arch_aarch64::hyp::vhe() { "[KEXEC] EL2 handover: vhe\n" } else { "[KEXEC] EL2 handover: none\n" });
@@ -603,3 +609,9 @@ fn final_cpu0() -> ! {
 
 #[allow(dead_code)]
 pub fn armed() -> bool { ARMED.load(Ordering::Acquire) }
+
+/// `kexec.el2dump=1`: print the EL2/timer/PMU/GICH state of each CPU around
+/// `kexec_reset_el2` (diagnostic for leftover KVM state, lane pireset).
+fn el2dump_knob() -> bool {
+    crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "kexec.el2dump=1"))
+}

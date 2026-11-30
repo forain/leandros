@@ -136,6 +136,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # kparks: console poll/epoll, empty poll sets and VT_WAITACTIVE park on a narrow poll tag.
     echo "[userland] Building kparks (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/kparks" userland/kparks/kparks.c
+    # klogpersist: appends /proc/klog to /var/log/klog.persist (RAM-only-log boards, lane pireset).
+    echo "[userland] Building klogpersist (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/klogpersist" userland/klogpersist/klogpersist.c
     # netcheck: the end-to-end Internet check behind /bin/net-autotest (net.test=1).
     echo "[userland] Building netcheck (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/netcheck" userland/netcheck/netcheck.c

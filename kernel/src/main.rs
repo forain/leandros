@@ -10,6 +10,7 @@ mod kmod;
 mod klog;
 mod iostat;
 mod hungtask;
+mod hb;
 #[cfg(target_arch = "x86_64")]
 mod lappower;
 mod power;

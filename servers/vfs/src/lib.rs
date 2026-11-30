@@ -7961,6 +7961,20 @@ pub fn set_proc_klog(f: fn() -> alloc::vec::Vec<u8>) {
     PROC_KLOG.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// `/proc/klog_ram`: "1\n" when the log is RAM only (no log partition attached), else "0\n".
+static PROC_KLOG_RAM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_proc_klog_ram(f: fn() -> bool) {
+    PROC_KLOG_RAM.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn gen_klog_ram() -> Option<VnodeKind> {
+    let f = PROC_KLOG_RAM.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return None; }
+    let f: fn() -> bool = unsafe { core::mem::transmute(f) };
+    proc_snapshot(b"/tmp/.klog_ram", if f() { b"1\n" } else { b"0\n" }, false)
+}
+
 fn gen_klog() -> Option<VnodeKind> {
     let f = PROC_KLOG.load(core::sync::atomic::Ordering::Acquire);
     if f == 0 { return None; }
@@ -9275,7 +9289,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -10316,6 +10330,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if lookup_path == b"/proc/i915" {
             match gen_i915() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/klog_ram" {
+            match gen_klog_ram() {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }

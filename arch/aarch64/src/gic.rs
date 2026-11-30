@@ -796,6 +796,7 @@ pub fn init() {
         return;
     }
 
+    gich_quiesce_if_present();
     unsafe {
         record_v2_iface();
         // Enable distributor.
@@ -1138,6 +1139,7 @@ pub fn init_cpu_interface() {
         return;
     }
 
+    gich_quiesce_if_present();
     unsafe {
         record_v2_iface();
         // Banked per-CPU enables: virtual timer PPI 27 + reschedule SGI 1.
@@ -1275,6 +1277,58 @@ pub fn kexec_quiesce() {
 const GICD_CPENDSGIR0: usize = 0xF10;
 unsafe fn gicv2_clear_sgis() {
     for i in 0..4 { gicd_w32(GICD_CPENDSGIR0 + i * 4, 0xFFFF_FFFF); }
+}
+
+/// Zero this CPU's GICv2 virtual interface control registers (GICH_HCR, all
+/// list registers, APR, VMCR) through the mapped GICH frame at `va`. The
+/// frame is banked per CPU, so this only touches the calling CPU.
+///
+/// # Safety
+/// `va` must be a mapped Device-memory GICH frame (0x1000 bytes).
+pub unsafe fn gich_quiesce(va: usize) {
+    let w = |off: usize, v: u32| ((va + off) as *mut u32).write_volatile(v);
+    w(0x0, 0); // GICH_HCR
+    let vtr = ((va + 0x4) as *const u32).read_volatile();
+    let nlr = ((vtr & 0x3f) + 1).min(64) as usize;
+    for i in 0..nlr { w(0x100 + 4 * i, 0); }
+    w(0xf0, 0); // GICH_APR
+    w(0x8, 0);  // GICH_VMCR
+}
+
+/// Fill in the GICv2 virtualization frames (GICH/GICV/maintenance) the ACPI
+/// MADT did not give, from the DT GIC node's `reg` entries 3/4 (the Pi 5
+/// falls back to the standard GIC-400 layout). Needed by a non-KVM kernel only
+/// to zero the hypervisor interface a KVM parent may have left enabled.
+pub fn discover_gich() {
+    if gich_base() != 0 { return; }
+    let mut found: Option<(usize, usize, u32)> = None;
+    unsafe {
+        boot::device_tree::for_each_compatible(&mut |n| {
+            let c = n.compat;
+            let is_gic = c.split(|&b| b == 0).any(|x| x == b"arm,gic-400" || x == b"arm,cortex-a15-gic" || x == b"arm,cortex-a7-gic");
+            if found.is_some() || !is_gic || n.regs_n < 4 { return; }
+            let mut maint = 0u32;
+            if n.interrupts.len() >= 12 {
+                let w = |i: usize| u32::from_be_bytes([n.interrupts[i], n.interrupts[i + 1], n.interrupts[i + 2], n.interrupts[i + 3]]);
+                maint = match w(0) { 1 => 16 + w(4), 0 => 32 + w(4), _ => 0 };
+            }
+            found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, maint));
+        });
+    }
+    if let Some((h, v, m)) = found {
+        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: m });
+    } else if cfg!(feature = "rpi5") && gicd_base() != 0 {
+        let d = gicd_base();
+        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 25 });
+    }
+}
+
+/// Zero the GICH state when the platform has a hypervisor interface (a
+/// non-KVM kernel after a KVM parent). GICv2 only; no-op otherwise.
+fn gich_quiesce_if_present() {
+    let p = gich_base();
+    if p == 0 || is_v3() { return; }
+    unsafe { gich_quiesce(mm::phys_to_virt(p)); }
 }
 
 /// This CPU's interface off (an AP on its way to CPU_OFF).

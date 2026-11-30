@@ -151,6 +151,14 @@ pub fn init(boot_info: &boot::BootInfo) {
         };
         paging::map_4k(root_phys as *mut u64, gicd_virt, gicd_phys, device_flags);
         paging::map_4k(root_phys as *mut u64, gicc_virt, gicc_phys, device_flags);
+        // GICv2 virtualization frame: mapped so `gic::init` can zero a KVM parent's
+        // leftover GICH state (discovery only fills it for GICv2 GIC-400-style nodes).
+        gic::discover_gich();
+        if gic::gich_base() != 0 {
+            let gich_phys = gic::gich_base();
+            let gich_virt = gich_phys + boot_info.hhdm_offset as usize;
+            paging::map_4k(root_phys as *mut u64, gich_virt, gich_phys, device_flags);
+        }
 
         // virt may be a GICv3 (it must be, under HVF): the distributor is then
         // a 64 KiB frame whose IROUTER and ID registers lie above the first
@@ -244,6 +252,11 @@ pub fn init(boot_info: &boot::BootInfo) {
         exception::init();
 
         // Initialize GIC (needs virtual addresses; helpers use mm::phys_to_virt)
+        // `kexec.el2dump=1`: what the previous kernel left behind (read before
+        // `gic::init` zeroes the GICH registers).
+        if boot_info.cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "kexec.el2dump=1")) {
+            hyp::dump_state("boot");
+        }
         gic::init();
         // Boot line: which exception level the kernel runs at (see hyp.rs).
         hyp::report();
