@@ -522,7 +522,7 @@ static void test_raw_late_stack(void) {
     pid_t k = fork();
     if (k == 0) _exit(late_stack_body());
     int st = 0; waitpid(k, &st, 0);
-    if (WIFEXITED(st) && WEXITSTATUS(st)) printf("  late stack: rc %d (15 v6 missing, 16 v4 missing, 17 both)\n", WEXITSTATUS(st));
+    errno = WIFEXITED(st) ? WEXITSTATUS(st) : -1;   /* 15: v6 missing, 16: v4 missing, 17: both */
     CHECK("raw_late_stack", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
