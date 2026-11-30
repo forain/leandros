@@ -2153,6 +2153,7 @@ mod k2a {
     pub static P2: KKmsPipe2Ops = KKmsPipe2Ops {
         size: core::mem::size_of::<KKmsPipe2Ops>() as u32, name: NAME.as_ptr(), name_len: 9, modeset: pmodeset, disable: pdisable,
         queue, event, busy, wait_idle: wait, mode: pmode, dumb_ok: true, has_cursor: true,
+        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None,
     };
 
     // KDrmOps with the tail

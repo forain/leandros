@@ -692,6 +692,7 @@ pub mod drm {
     /// KMS table kinds for `kms_register` (`drivers::kms_class::KIND_*`).
     pub const KMS_BACKEND: u32 = 0; pub const KMS_FLIP: u32 = 1; pub const KMS_CURSOR: u32 = 2;
     pub const KMS_OUTPUTS: u32 = 3; pub const KMS_PIPE2: u32 = 4; pub const KMS_CURSOR2: u32 = 5;
+    pub const KMS_PIPE3: u32 = 6; pub const KMS_PIPES: u32 = 7; pub const KMS_OUTPUTS_X: u32 = 8; pub const KMS_MODESET_A: u32 = 9; pub const KMS_OVERLAY: u32 = 10;
     /// Register a KMS table of `kind` (valid for the life of the module). 0, -22 bad, -17 already registered.
     pub fn kms_register(kind: u32, ops: *const u8, ctx: usize) -> i32 { unsafe { sys::kapi_kms_register(owner(), kind, ops, ctx) } }
     pub fn kms_set_internal_panel(v: bool) { unsafe { sys::kapi_kms_set_internal_panel(v) } }

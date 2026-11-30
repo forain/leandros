@@ -254,7 +254,7 @@ fn leak<T>(v: T) -> &'static T { alloc::boxed::Box::leak(alloc::boxed::Box::new(
 
 pub mod kms {
     use super::*;
-    pub use super::gpu_kms::{KmsBackend, KmsConnInfo, KmsCursor, KmsCursorSrc, KmsFbReq, KmsFlip, KmsOutputs, KmsPipe2, KmsTiming,
+    pub use super::gpu_kms::{KmsBackend, KmsConnInfo, KmsCursor, KmsCursorSrc, KmsFbReq, KmsFlip, KmsOutputs, KmsPipe, KmsPipe2, KmsPipes, KmsPipeCfg, KmsOutputsX, KmsModesetA, KmsOverlay, KmsOverlayReq, KmsTiming,
                              EXT_CONN_BASE, EXT_ENC_BASE, EXT_MAX};
     use kmod_kapi::drm as kd;
 
@@ -265,7 +265,7 @@ pub mod kms {
     #[repr(C)] #[derive(Clone, Copy, Default)]
     struct KTiming { clock_khz: u32, h: [u16; 4], v: [u16; 4], flags: u32 }
     #[repr(C)] #[derive(Clone, Copy, Default)]
-    struct KConnInfo { conn_type: u32, type_id: u32, enc_type: u32, connected: bool, mm_w: u32, mm_h: u32, modes: [KTiming; 4], nmodes: usize, edid: [[u8; 16]; 8], edid_len: usize }
+    struct KConnInfo { conn_type: u32, type_id: u32, enc_type: u32, connected: bool, mm_w: u32, mm_h: u32, modes: [KTiming; 4], nmodes: usize, edid: [[u8; 16]; 8], edid_len: usize, edid_ext: [[u8; 16]; 24], edid_ext_len: usize }
 
     #[repr(C)] #[derive(Clone, Copy)]
     struct KBackendOps {
@@ -316,13 +316,40 @@ pub mod kms {
         wait_idle: extern "C" fn(usize, u64) -> bool,
         mode: extern "C" fn(usize, *mut u32) -> bool,
         dumb_ok: bool, has_cursor: bool,
+        queue_fenced: Option<extern "C" fn(usize, u32, u32, u32, u32, *const u64, usize) -> i32>,
+        frame: Option<extern "C" fn(usize, *mut u64)>,
+        wait_frame: Option<extern "C" fn(usize, u32, u64, *mut u64) -> bool>,
+        vblank_enable: Option<extern "C" fn(usize, bool) -> bool>,
+        console_restore: Option<extern "C" fn(usize)>,
+    }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    struct KPipeSlot { on: bool, conn_idx: usize, timing: KTiming }
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct KPipesOps { size: u32, check: extern "C" fn(usize, *const KPipeSlot) -> i32, apply: extern "C" fn(usize, *const KPipeSlot) -> i32 }
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct KOutputsXOps { size: u32, ddi_of: extern "C" fn(usize, usize) -> i64 }
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct KModesetAOps { size: u32, modeset: extern "C" fn(usize, *const KTiming) -> i32, check: extern "C" fn(usize, *const KTiming) -> i32 }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    struct KOverlayReq { token: u32, src: [u32; 4], crtc_x: i32, crtc_y: i32, crtc_w: u32, crtc_h: u32, zpos: u32, alpha: u16, blend: u8 }
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct KOverlayOps {
+        size: u32,
+        count: extern "C" fn(usize, usize) -> usize,
+        set: extern "C" fn(usize, usize, usize, *const KOverlayReq) -> i32,
+        check: extern "C" fn(usize, usize, usize, *const KOverlayReq) -> i32,
+        zpos: extern "C" fn(usize, usize, usize) -> u32,
     }
 
     static BE: AtomicPtr<KmsBackend> = AtomicPtr::new(core::ptr::null_mut());
     static FL: AtomicPtr<KmsFlip> = AtomicPtr::new(core::ptr::null_mut());
     static CU: [AtomicPtr<KmsCursor>; 2] = [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())];
     static OU: AtomicPtr<KmsOutputs> = AtomicPtr::new(core::ptr::null_mut());
-    static P2: AtomicPtr<KmsPipe2> = AtomicPtr::new(core::ptr::null_mut());
+    static PX: [AtomicPtr<KmsPipe>; 2] = [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())];
+    static PS: AtomicPtr<KmsPipes> = AtomicPtr::new(core::ptr::null_mut());
+    static OX: AtomicPtr<KmsOutputsX> = AtomicPtr::new(core::ptr::null_mut());
+    static MA: AtomicPtr<KmsModesetA> = AtomicPtr::new(core::ptr::null_mut());
+    static OV: AtomicPtr<KmsOverlay> = AtomicPtr::new(core::ptr::null_mut());
     macro_rules! g { ($s:expr) => { unsafe { &*$s.load(Ordering::Acquire) } }; }
 
     fn tim(t: &KTiming) -> KmsTiming { KmsTiming { clock_khz: t.clock_khz, h: t.h, v: t.v, flags: t.flags } }
@@ -331,7 +358,8 @@ pub mod kms {
         let mut m = [KTiming::default(); 4];
         for k in 0..4 { m[k] = ctim(&i.modes[k]); }
         KConnInfo { conn_type: i.conn_type, type_id: i.type_id, enc_type: i.enc_type, connected: i.connected,
-                    mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len }
+                    mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len,
+                    edid_ext: i.edid_ext, edid_ext_len: i.edid_ext_len }
     }
     #[allow(dead_code)] fn _unused(t: &KTiming) -> KmsTiming { tim(t) }
 
@@ -390,15 +418,49 @@ pub mod kms {
     }
     extern "C" fn o_mask(_: usize, i: usize) -> u32 { (g!(OU).crtc_mask)(i) }
 
-    extern "C" fn p_modeset(_: usize, i: usize, t: *const KTiming) -> i32 { st((g!(P2).modeset)(i, &tim(unsafe { &*t }))) }
-    extern "C" fn p_disable(_: usize) { (g!(P2).disable)() }
-    extern "C" fn p_queue(_: usize, t: u32, sx: u32, sy: u32, ev: u32) -> i32 { st((g!(P2).queue)(t, sx, sy, ev)) }
-    extern "C" fn p_event(_: usize, ev: u32) { (g!(P2).event)(ev) }
-    extern "C" fn p_busy(_: usize) -> bool { (g!(P2).busy)() }
-    extern "C" fn p_wait(_: usize, ns: u64) -> bool { (g!(P2).wait_idle)(ns) }
-    extern "C" fn p_mode(_: usize, o: *mut u32) -> bool {
-        match (g!(P2).mode)() { Some((w, h, r)) => { unsafe { *o = w; *o.add(1) = h; *o.add(2) = r; } true } None => false }
+    // Extra pipes: the table's ctx word is the slot (0 = pipe B, 1 = pipe C).
+    macro_rules! gx { ($c:expr) => { unsafe { &*PX[$c].load(Ordering::Acquire) } }; }
+    extern "C" fn p_modeset(c: usize, i: usize, t: *const KTiming) -> i32 { st((gx!(c).modeset)(i, &tim(unsafe { &*t }))) }
+    extern "C" fn p_disable(c: usize) { (gx!(c).disable)() }
+    extern "C" fn p_queue(c: usize, t: u32, sx: u32, sy: u32, ev: u32) -> i32 { st((gx!(c).queue)(t, sx, sy, ev)) }
+    extern "C" fn p_event(c: usize, ev: u32) { (gx!(c).event)(ev) }
+    extern "C" fn p_busy(c: usize) -> bool { (gx!(c).busy)() }
+    extern "C" fn p_wait(c: usize, ns: u64) -> bool { (gx!(c).wait_idle)(ns) }
+    extern "C" fn p_mode(c: usize, o: *mut u32) -> bool {
+        match (gx!(c).mode)() { Some((w, h, r)) => { unsafe { *o = w; *o.add(1) = h; *o.add(2) = r; } true } None => false }
     }
+    extern "C" fn p_queue_fenced(c: usize, t: u32, sx: u32, sy: u32, ev: u32, ids: *const u64, n: usize) -> i32 {
+        let v: &[u64] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(ids, n) } };
+        match gx!(c).queue_fenced { Some(f) => st(f(t, sx, sy, ev, v)), None => -22 }
+    }
+    extern "C" fn p_frame(c: usize, out: *mut u64) {
+        if let Some(f) = gx!(c).frame { let (n, t) = f(); unsafe { *out = n as u64; *out.add(1) = t; } }
+    }
+    extern "C" fn p_wait_frame(c: usize, target: u32, ns: u64, out: *mut u64) -> bool {
+        match gx!(c).wait_frame {
+            Some(f) => match f(target, ns) { Some((n, t)) => { unsafe { *out = n as u64; *out.add(1) = t; } true } None => false },
+            None => false,
+        }
+    }
+    extern "C" fn p_vblank_enable(c: usize, on: bool) -> bool { match gx!(c).vblank_enable { Some(f) => f(on), None => false } }
+    extern "C" fn p_restore(c: usize) { if let Some(f) = gx!(c).console_restore { f() } }
+
+    fn cfg_of(c: *const KPipeSlot) -> KmsPipeCfg {
+        let sl = unsafe { core::slice::from_raw_parts(c, 2) };
+        [if sl[0].on { Some((sl[0].conn_idx, tim(&sl[0].timing))) } else { None }, if sl[1].on { Some((sl[1].conn_idx, tim(&sl[1].timing))) } else { None }]
+    }
+    extern "C" fn ps_check(_: usize, c: *const KPipeSlot) -> i32 { st((g!(PS).check)(&cfg_of(c))) }
+    extern "C" fn ps_apply(_: usize, c: *const KPipeSlot) -> i32 { st((g!(PS).apply)(&cfg_of(c))) }
+    extern "C" fn ox_ddi(_: usize, i: usize) -> i64 { match (g!(OX).ddi_of)(i) { Some(d) => d as i64, None => -1 } }
+    extern "C" fn ma_modeset(_: usize, t: *const KTiming) -> i32 { st((g!(MA).modeset)(&tim(unsafe { &*t }))) }
+    extern "C" fn ma_check(_: usize, t: *const KTiming) -> i32 { st((g!(MA).check)(&tim(unsafe { &*t }))) }
+    fn ovq(r: &KOverlayReq) -> KmsOverlayReq {
+        KmsOverlayReq { token: r.token, src: r.src, crtc_x: r.crtc_x, crtc_y: r.crtc_y, crtc_w: r.crtc_w, crtc_h: r.crtc_h, zpos: r.zpos, alpha: r.alpha, blend: r.blend }
+    }
+    extern "C" fn ov_count(_: usize, c: usize) -> usize { (g!(OV).count)(c) }
+    extern "C" fn ov_set(_: usize, c: usize, i: usize, r: *const KOverlayReq) -> i32 { st((g!(OV).set)(c, i, &ovq(unsafe { &*r }))) }
+    extern "C" fn ov_check(_: usize, c: usize, i: usize, r: *const KOverlayReq) -> i32 { st((g!(OV).check)(c, i, &ovq(unsafe { &*r }))) }
+    extern "C" fn ov_zpos(_: usize, c: usize, i: usize) -> u32 { (g!(OV).zpos)(c, i) }
 
     fn reg<T>(kind: u32, t: &'static T) { note(kd::kms_register(kind, t as *const T as *const u8, 0)); }
 
@@ -429,13 +491,38 @@ pub mod kms {
         OU.store(o as *const _ as *mut _, Ordering::Release);
         reg(kd::KMS_OUTPUTS, leak(KOutputsOps { size: core::mem::size_of::<KOutputsOps>() as u32, count: o_count, info: o_info, cached: o_cached, crtc_mask: o_mask }));
     }
-    pub fn register_pipe2(p: &'static KmsPipe2) {
-        P2.store(p as *const _ as *mut _, Ordering::Release);
-        if let Some(c) = p.cursor { reg_cursor::<1>(c, kd::KMS_CURSOR2); }
-        reg(kd::KMS_PIPE2, leak(KPipe2Ops {
+    /// Register extra pipe `n` (1 = pipe B / CRTC 2, 2 = pipe C / CRTC 3).
+    pub fn register_pipe(n: usize, p: &'static KmsPipe) {
+        let slot = n - 1;
+        PX[slot].store(p as *const _ as *mut _, Ordering::Release);
+        if slot == 0 { if let Some(c) = p.cursor { reg_cursor::<1>(c, kd::KMS_CURSOR2); } }
+        let t = leak(KPipe2Ops {
             size: core::mem::size_of::<KPipe2Ops>() as u32, name: p.name.as_ptr(), name_len: p.name.len(), modeset: p_modeset, disable: p_disable,
-            queue: p_queue, event: p_event, busy: p_busy, wait_idle: p_wait, mode: p_mode, dumb_ok: p.dumb_ok, has_cursor: p.cursor.is_some(),
-        }));
+            queue: p_queue, event: p_event, busy: p_busy, wait_idle: p_wait, mode: p_mode, dumb_ok: p.dumb_ok, has_cursor: slot == 0 && p.cursor.is_some(),
+            queue_fenced: if p.queue_fenced.is_some() { Some(p_queue_fenced) } else { None },
+            frame: if p.frame.is_some() { Some(p_frame) } else { None },
+            wait_frame: if p.wait_frame.is_some() { Some(p_wait_frame) } else { None },
+            vblank_enable: if p.vblank_enable.is_some() { Some(p_vblank_enable) } else { None },
+            console_restore: if p.console_restore.is_some() { Some(p_restore) } else { None },
+        });
+        note(kd::kms_register(if slot == 0 { kd::KMS_PIPE2 } else { kd::KMS_PIPE3 }, t as *const _ as *const u8, slot));
+    }
+    pub fn register_pipe2(p: &'static KmsPipe2) { register_pipe(1, p) }
+    pub fn register_pipes(p: &'static KmsPipes) {
+        PS.store(p as *const _ as *mut _, Ordering::Release);
+        reg(kd::KMS_PIPES, leak(KPipesOps { size: core::mem::size_of::<KPipesOps>() as u32, check: ps_check, apply: ps_apply }));
+    }
+    pub fn register_outputs_x(o: &'static KmsOutputsX) {
+        OX.store(o as *const _ as *mut _, Ordering::Release);
+        reg(kd::KMS_OUTPUTS_X, leak(KOutputsXOps { size: core::mem::size_of::<KOutputsXOps>() as u32, ddi_of: ox_ddi }));
+    }
+    pub fn register_modeset_a(m: &'static KmsModesetA) {
+        MA.store(m as *const _ as *mut _, Ordering::Release);
+        reg(kd::KMS_MODESET_A, leak(KModesetAOps { size: core::mem::size_of::<KModesetAOps>() as u32, modeset: ma_modeset, check: ma_check }));
+    }
+    pub fn register_overlay(o: &'static KmsOverlay) {
+        OV.store(o as *const _ as *mut _, Ordering::Release);
+        reg(kd::KMS_OVERLAY, leak(KOverlayOps { size: core::mem::size_of::<KOverlayOps>() as u32, count: ov_count, set: ov_set, check: ov_check, zpos: ov_zpos }));
     }
     pub fn set_internal_panel(v: bool) { kd::kms_set_internal_panel(v) }
 }

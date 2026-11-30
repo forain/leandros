@@ -219,6 +219,20 @@ pub fn mode_allowed(w: u32, h: u32) -> bool {
 /// loader's surface back. Lock-free.
 pub fn console_restore() {
     if let Some(f) = backend().and_then(|b| b.console_restore) { f(); }
+    console_restore_extras();
+}
+
+/// The extra pipes' share of the console hand-off: their `console_restore`, else
+/// `disable` while lit. Lock-free; a no-op without extra pipes.
+pub fn console_restore_extras() {
+    for n in 1..=2 {
+        if let Some(p) = pipe_x(n) {
+            match p.console_restore {
+                Some(f) => f(),
+                None => if (p.mode)().is_some() { (p.disable)() },
+            }
+        }
+    }
 }
 
 // ── Extra connectors (lane lapdisp) ─────────────────────────────────────────
@@ -260,17 +274,40 @@ pub struct KmsConnInfo {
     /// nested so `Default` derives); `edid_len` 0 = none / invalid.
     pub edid: [[u8; 16]; 8],
     pub edid_len: usize,
+    /// EDID extension blocks 1..=3 (up to 3 x 128 bytes, appended after block 0);
+    /// `edid_ext_len` 0 = none. Only meaningful with `edid_len` 128.
+    pub edid_ext: [[u8; 16]; 24],
+    pub edid_ext_len: usize,
 }
 
 impl KmsConnInfo {
-    /// The raw EDID bytes, empty when the sink gave no valid one.
+    /// The raw EDID bytes (block 0 then any extension blocks), empty when the
+    /// sink gave no valid one.
     pub fn edid_vec(&self) -> alloc::vec::Vec<u8> {
         if self.edid_len == 0 { return alloc::vec::Vec::new(); }
-        self.edid.iter().flatten().copied().take(self.edid_len.min(128)).collect()
+        let mut v: alloc::vec::Vec<u8> = self.edid.iter().flatten().copied().take(self.edid_len.min(128)).collect();
+        if self.edid_len >= 128 {
+            v.extend(self.edid_ext.iter().flatten().copied().take(self.edid_ext_len.min(384)));
+        }
+        v
+    }
+    /// Set every EDID block (128..=512 bytes, a multiple of 128; excess is dropped).
+    pub fn set_edid_blocks(&mut self, e: &[u8]) {
+        if e.len() < 128 { return; }
+        let mut b0 = [0u8; 128];
+        b0.copy_from_slice(&e[..128]);
+        self.set_edid(&b0);
+        let ext = &e[128..e.len().min(512)];
+        let n = ext.len() / 128 * 128;
+        for (k, c) in self.edid_ext.iter_mut().enumerate() {
+            if k * 16 + 16 <= n { c.copy_from_slice(&ext[k * 16..k * 16 + 16]); } else { *c = [0; 16]; }
+        }
+        self.edid_ext_len = n;
     }
     pub fn set_edid(&mut self, e: &[u8; 128]) {
         for (k, c) in self.edid.iter_mut().enumerate() { c.copy_from_slice(&e[k * 16..k * 16 + 16]); }
         self.edid_len = 128;
+        self.edid_ext_len = 0;
     }
 }
 
@@ -313,13 +350,14 @@ pub fn ext_index(id: u32, base: u32) -> Option<usize> {
     if i < ext_count() { Some(i) } else { None }
 }
 
-// ── second pipe (lane lapdisp C1) ───────────────────────────────────────────
+// ── extra pipes (lane lapdisp C1, multicrtc) ────────────────────────────────
 
-/// The second CRTC's backend hooks. Pipe A's `KmsBackend`/`KmsFlip` stay as
-/// they are; a backend with a second pipe registers this beside them. Every
-/// hook runs in task context with no DRM lock held, except `busy` (any
-/// context, lock-free).
-pub struct KmsPipe2 {
+/// An extra CRTC's backend hooks (CRTC 2 = pipe B, CRTC 3 = pipe C). Pipe A's
+/// `KmsBackend`/`KmsFlip` stay as they are; a backend with more pipes
+/// registers one of these per extra pipe beside them. Every hook runs in task
+/// context with no DRM lock held, except `busy` (any context, lock-free).
+/// The optional hooks are appended (kmod ABI: size-gated).
+pub struct KmsPipe {
     pub name: &'static str,
     /// Light extra connector `conn_idx` with `t`.
     pub modeset: fn(conn_idx: usize, t: &KmsTiming) -> Result<(), DriverError>,
@@ -331,32 +369,176 @@ pub struct KmsPipe2 {
     pub event: fn(ev: u32),
     pub busy: fn() -> bool,
     pub wait_idle: fn(timeout_ns: u64) -> bool,
-    /// The cursor plane of pipe B (None: plane 33 is not exposed).
+    /// The cursor plane of the pipe (None: its cursor plane is not exposed).
     pub cursor: Option<&'static KmsCursor>,
     /// The current mode, `(w, h, refresh)`, while the pipe is on.
     pub mode: fn() -> Option<(u32, u32, u32)>,
     /// Accept plain dumb framebuffers (no backend token): the stub only.
     pub dumb_ok: bool,
+    /// As `KmsFlip::queue_fenced`: NONBLOCK + IN_FENCE_FD returns at once.
+    pub queue_fenced: Option<fn(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError>>,
+    /// As `KmsFlip::frame` for this pipe. `None`: WAIT_VBLANK on it is EINVAL.
+    pub frame: Option<fn() -> (u32, u64)>,
+    /// As `KmsFlip::wait_frame`.
+    pub wait_frame: Option<fn(target: u32, timeout_ns: u64) -> Option<(u32, u64)>>,
+    /// As `KmsFlip::vblank_enable`.
+    pub vblank_enable: Option<fn(on: bool) -> bool>,
+    /// The console owns the scanout again: turn the pipe off. Lock-free.
+    pub console_restore: Option<fn()>,
 }
 
-static PIPE2: AtomicPtr<KmsPipe2> = AtomicPtr::new(core::ptr::null_mut());
+/// Historic name (the second pipe only).
+pub type KmsPipe2 = KmsPipe;
 
-pub fn register_pipe2(p: &'static KmsPipe2) {
-    PIPE2.store(p as *const KmsPipe2 as *mut KmsPipe2, Ordering::Release);
+static PIPES: [AtomicPtr<KmsPipe>; 2] = [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())];
+
+/// Register extra pipe `n` (1 = CRTC 2 / pipe B, 2 = CRTC 3 / pipe C).
+pub fn register_pipe(n: usize, p: &'static KmsPipe) {
+    if (1..=2).contains(&n) { PIPES[n - 1].store(p as *const KmsPipe as *mut KmsPipe, Ordering::Release); }
+}
+
+pub fn register_pipe2(p: &'static KmsPipe) { register_pipe(1, p) }
+
+/// Extra pipe `n` (1 = B, 2 = C), while a backend is registered.
+#[inline]
+pub fn pipe_x(n: usize) -> Option<&'static KmsPipe> {
+    if !active() || !(1..=2).contains(&n) { return None; }
+    let p = PIPES[n - 1].load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
 /// The second pipe's hooks, while a backend and a second pipe are registered.
 #[inline]
-pub fn pipe2() -> Option<&'static KmsPipe2> {
-    if !active() { return None; }
-    let p = PIPE2.load(Ordering::Acquire);
-    if p.is_null() { None } else { Some(unsafe { &*p }) }
+pub fn pipe2() -> Option<&'static KmsPipe> { pipe_x(1) }
+
+/// CRTCs beyond the first (0..=2): the highest registered extra pipe.
+#[inline]
+pub fn extra_crtcs() -> usize {
+    if pipe_x(2).is_some() { 2 } else if pipe_x(1).is_some() { 1 } else { 0 }
 }
 
-/// CRTCs beyond the first (0 unless a second pipe is registered).
+/// Possible-CRTC bits of the registered extra pipes (0b010 B, 0b100 C).
 #[inline]
-pub fn extra_crtcs() -> usize { pipe2().map_or(0, |_| 1) }
+pub fn pipe_mask_all() -> u32 {
+    (pipe_x(1).is_some() as u32) << 1 | (pipe_x(2).is_some() as u32) << 2
+}
 
 /// `possible_crtcs` of extra connector `idx`'s encoder.
 #[inline]
-pub fn pipe2_mask(_idx: usize) -> u32 { if pipe2().is_some() { 0b10 } else { 0 } }
+pub fn pipe2_mask(_idx: usize) -> u32 { pipe_mask_all() }
+
+/// The desired state of the extra pipes: `[B, C]`, each `(connector idx, timing)`
+/// or `None` = off.
+pub type KmsPipeCfg = [Option<(usize, KmsTiming)>; 2];
+
+/// One global modeset entry for the extra pipes (DDB, DPLLs, CDCLK are shared):
+/// the DRM core hands over the whole desired state and the driver diffs it.
+/// `check` backs TEST_ONLY and must predict `apply`. Task context, no DRM lock.
+pub struct KmsPipes {
+    pub check: fn(cfg: &KmsPipeCfg) -> Result<(), DriverError>,
+    pub apply: fn(cfg: &KmsPipeCfg) -> Result<(), DriverError>,
+}
+
+static PIPES_ALL: AtomicPtr<KmsPipes> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_pipes(p: &'static KmsPipes) { PIPES_ALL.store(p as *const KmsPipes as *mut KmsPipes, Ordering::Release); }
+
+#[inline]
+pub fn pipes() -> Option<&'static KmsPipes> {
+    if !active() { return None; }
+    let p = PIPES_ALL.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+/// Optional output-side hooks, registered beside `KmsOutputs` (kept apart so
+/// `KmsOutputs` constructors stay as they are).
+pub struct KmsOutputsX {
+    /// The DDI (port) extra connector `idx` hangs on: two connectors of one DDI
+    /// (DP-n + HDMI-A-n) cannot both be bound. `None` = no constraint.
+    pub ddi_of: fn(idx: usize) -> Option<u32>,
+}
+
+static OUTPUTS_X: AtomicPtr<KmsOutputsX> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_outputs_x(o: &'static KmsOutputsX) { OUTPUTS_X.store(o as *const KmsOutputsX as *mut KmsOutputsX, Ordering::Release); }
+
+pub fn ddi_of(idx: usize) -> Option<u32> {
+    let p = OUTPUTS_X.load(Ordering::Acquire);
+    if p.is_null() { None } else { (unsafe { &*p }.ddi_of)(idx) }
+}
+
+/// Connector `link-status` (DRM enum GOOD 0 / BAD 1): the driver marks a
+/// connector's link BAD after a failed retrain; a modeset binding it (or
+/// userspace writing GOOD) clears it.
+static LINK_BAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `KmsOutputs::link_bad(idx)`: mark extra connector `idx`'s link BAD (any context).
+pub fn link_bad(idx: usize) { if idx < 32 { LINK_BAD.fetch_or(1 << idx, Ordering::AcqRel); } }
+pub fn link_good(idx: usize) { if idx < 32 { LINK_BAD.fetch_and(!(1 << idx), Ordering::AcqRel); } }
+pub fn link_is_bad(idx: usize) -> bool { idx < 32 && LINK_BAD.load(Ordering::Acquire) & (1 << idx) != 0 }
+
+/// Pipe A's modeset hook (a backend whose primary connector has real modes,
+/// i915 eDP / Pi HDMI). Without it connector 1's single mode is fixed.
+pub struct KmsModesetA {
+    /// Program pipe A with `t`. Task context, no DRM lock held.
+    pub modeset: fn(t: &KmsTiming) -> Result<(), DriverError>,
+    /// Would `modeset(t)` succeed? (TEST_ONLY.)
+    pub check: fn(t: &KmsTiming) -> Result<(), DriverError>,
+}
+
+static MODESET_A: AtomicPtr<KmsModesetA> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_modeset_a(m: &'static KmsModesetA) { MODESET_A.store(m as *const KmsModesetA as *mut KmsModesetA, Ordering::Release); }
+
+#[inline]
+pub fn modeset_a() -> Option<&'static KmsModesetA> {
+    if !active() { return None; }
+    let p = MODESET_A.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+// ── Overlay planes (pikms-core) ─────────────────────────────────────────────
+
+/// Maximum overlay planes per CRTC the core exposes.
+pub const OVERLAY_MAX: usize = 4;
+
+/// One overlay plane's requested state (CRTC rectangle, source rectangle 16.16).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct KmsOverlayReq {
+    pub token: u32,
+    pub src: [u32; 4],
+    pub crtc_x: i32,
+    pub crtc_y: i32,
+    pub crtc_w: u32,
+    pub crtc_h: u32,
+    pub zpos: u32,
+    pub alpha: u16,
+    /// 0 none, 1 premultiplied, 2 coverage.
+    pub blend: u8,
+}
+
+/// Overlay planes beside the primary of each CRTC. `crtc` is 0 (A), 1 (B), 2 (C).
+/// Task context, no DRM lock held.
+pub struct KmsOverlay {
+    /// Number of overlay planes of `crtc` (<= `OVERLAY_MAX`).
+    pub count: fn(crtc: usize) -> usize,
+    /// Show overlay `idx` of `crtc` (`req.token` 0 = hide). TEST_ONLY validates with `check`.
+    pub set: fn(crtc: usize, idx: usize, req: &KmsOverlayReq) -> Result<(), DriverError>,
+    pub check: fn(crtc: usize, idx: usize, req: &KmsOverlayReq) -> Result<(), DriverError>,
+    /// Fixed zpos of overlay `idx` (immutable property).
+    pub zpos: fn(crtc: usize, idx: usize) -> u32,
+}
+
+static OVERLAY: AtomicPtr<KmsOverlay> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_overlay(o: &'static KmsOverlay) { OVERLAY.store(o as *const KmsOverlay as *mut KmsOverlay, Ordering::Release); }
+
+#[inline]
+pub fn overlay() -> Option<&'static KmsOverlay> {
+    if !active() { return None; }
+    let p = OVERLAY.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+/// Overlay planes of `crtc` (0 when none).
+pub fn overlay_count(crtc: usize) -> usize { overlay().map_or(0, |o| (o.count)(crtc).min(OVERLAY_MAX)) }
