@@ -1546,6 +1546,22 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
     report(b"infence_outfence_b_event_after", matches!(e2, Some((2, 0x42, _))));
     if sfd >= 0 { close(sfd); }
     if ofd >= 0 { close(ofd); }
+
+    // 9. A queued flip dropped by RMFB signals its out fence at the drop (Linux
+    //    signals it when the commit is torn down), while its in-fence is still pending.
+    let fb4 = mk();
+    let sfd = pending_fence_fd(rfd);
+    let mut ofd: i32 = -2;
+    let r = atomic_out(cfd, PLANE_PRIMARY, &with(fb4, sfd as i64), FLIP_EVENT | ATOMIC_NONBLOCK, 0x51, &mut ofd);
+    report(b"infence_outfence_drop_queued", r.is_ok() && ofd >= 0 && !fd_signalled(ofd));
+    let mut id = fb4;
+    let _ = io(cfd, DRM_IOCTL_MODE_RMFB, &mut id);
+    let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
+    let got = poll(&mut p, 1, 80) > 0;
+    report(b"infence_outfence_signalled_at_drop", got && !fd_signalled(sfd));
+    let _ = read_event(cfd, 1500);
+    if sfd >= 0 { close(sfd); }
+    if ofd >= 0 { close(ofd); }
     close(cfd);
     FAILS
 }

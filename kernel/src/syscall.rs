@@ -13407,7 +13407,13 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                     vfs::eventfd_slot_ref(slot);
                     // The fd is noted with the flip fence's id: until it signals, the fd
                     // is a PENDING fence as an IN_FENCE_FD / FENCE_FD_IN / SYNC_IOC_MERGE operand.
-                    let fid = drivers::drm_device_interface::stage_out_fence(c, slot as u64);
+                    let Some(fid) = drivers::drm_device_interface::stage_out_fence(c, slot as u64) else {
+                        // Pending-fence table full: refuse before committing (ENOMEM), never
+                        // hand out a fence that reads as already signalled.
+                        vfs::eventfd_slot_unref(slot);
+                        err = -12;
+                        break;
+                    };
                     vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fid, user_backtrace(frame_ptr));
                 }
                 let rc = if err != 0 { err } else {

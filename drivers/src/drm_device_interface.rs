@@ -3266,19 +3266,23 @@ fn flip_fence_clear(f: u64) {
 }
 
 /// Stage eventfd `slot` as the current task's next commit's out fence for CRTC
-/// index `crtc` (0/1). Returns the fence id to note the eventfd with.
-pub fn stage_out_fence(crtc: usize, slot: u64) -> u64 {
+/// index `crtc` (0/1). Returns the fence id to note the eventfd with, None when
+/// the pending table is full (ENOMEM).
+pub fn stage_out_fence(crtc: usize, slot: u64) -> Option<u64> {
     let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
     let fid = FLIP_FENCE | seq;
     {
+        // A full table must never read as signalled (an early flip): the
+        // commit fails ENOMEM before it is committed. Ids retire when the
+        // flip's event is queued (`out_flip_signal`), never on read.
         let mut g = FLIP_PENDING.lock();
-        if let Some(e) = g.iter_mut().find(|e| **e == 0) { *e = fid; }
+        match g.iter_mut().find(|e| **e == 0) { Some(e) => *e = fid, None => return None }
     }
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
     let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 2])); g.len() - 1 } };
     g[i].1[crtc & 1] = seq << 20 | (slot + 1);
-    fid
+    Some(fid)
 }
 
 /// Signal whatever the commit left staged (no flip to hang it on, or it
