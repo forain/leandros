@@ -217,3 +217,23 @@ pub static DIRTY: [u32; 51] = [
     0xb90000a3, // str w3, [x5]
     0x17ffffce, // b #-200
 ];
+
+/// vtimerimask: arm CNTV (ENABLE|IMASK) ~1 ms out, spin until ISTATUS, report 0x11 by MMIO, unmask (ENABLE), report 0x22
+pub static VTIMER_IMASK: [u32; 16] = [
+    0xd53be044, // mrs x4, cntvct_el0
+    0xd53be005, // mrs x5, cntfrq_el0
+    0x8b452884, // add x4, x4, x5, lsr #10
+    0xd51be344, // msr cntv_cval_el0, x4
+    0xd2800066, // movz x6, #3
+    0xd51be326, // msr cntv_ctl_el0, x6
+    0xd53be327, // mrs x7, cntv_ctl_el0
+    0x3617ffe7, // tbz w7, #2, #-4
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0x52800222, // movz w2, #0x11
+    0xb9000c22, // str w2, [x1, #12]
+    0xd2800026, // movz x6, #1
+    0xd51be326, // msr cntv_ctl_el0, x6
+    0x52800442, // movz w2, #0x22
+    0xb9000c22, // str w2, [x1, #12]
+    0x14000000, // b .
+];
