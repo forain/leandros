@@ -1,5 +1,5 @@
 //! `vdec-test`: a virtual decoder on the m2m framework, visible in QEMU on
-//! both arches (`vdec.test=0` on the kernel command line removes it). Two
+//! both arches (off by default, like Linux vicodec/visl; `vdec.test=1` on the kernel command line creates the nodes). Two
 //! nodes share one "codec": a stateful decoder /dev/video10 (OUTPUT `VDT1`)
 //! and a stateless request-API decoder /dev/video11 (OUTPUT `VDTS`) behind
 //! /dev/media0. Its "bitstream" is a 16-byte header plus any payload:
@@ -84,7 +84,7 @@ impl M2mDriver for Vdec {
 }
 
 pub(super) fn init(_port: u32) {
-    if drivers::nvidia_probe::cmdline_opt("vdec.test") == Some(0) { return; }
+    if drivers::nvidia_probe::cmdline_opt("vdec.test") != Some(1) { return; }
     m2m::register(DEV_VDEC, &STATEFUL);
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);
