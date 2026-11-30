@@ -4937,6 +4937,10 @@ static int nsrun_probe(const char *tag) {
     if (stat("/var/nsrun_l1", &st) || (fd = open("/var/nsrun_l1", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs link -> /run: %s\n", tag, strerror(errno)); bad++; } else close(fd);
     if (stat("/var/nsrun_l2", &st) || (fd = open("/var/nsrun_l2", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs link -> /tmp: %s\n", tag, strerror(errno)); bad++; } else close(fd);
     if (stat("/var/nsrun_ld/f", &st) || (fd = open("/var/nsrun_ld/f", O_RDONLY)) < 0) { printf("  nsrun %s: f2fs dir link -> /tmp/d: %s\n", tag, strerror(errno)); bad++; } else close(fd);
+    if ((fd = open("/var/run/nsrun_c", O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { printf("  nsrun %s: create /var/run/nsrun_c: %s\n", tag, strerror(errno)); bad++; }
+    else { close(fd); if (stat("/run/nsrun_c", &st)) { printf("  nsrun %s: created file not in /run\n", tag); bad++; } if (unlink("/var/run/nsrun_c")) { printf("  nsrun %s: unlink via /var/run: %s\n", tag, strerror(errno)); bad++; } }
+    if (mkdir("/var/run/nsrun_dd", 0755) || rmdir("/var/run/nsrun_dd")) { printf("  nsrun %s: mkdir/rmdir via /var/run: %s\n", tag, strerror(errno)); bad++; }
+    if (rename("/var/run/nsrun_f", "/var/run/nsrun_f2") || rename("/run/nsrun_f2", "/run/nsrun_f")) { printf("  nsrun %s: rename via /var/run: %s\n", tag, strerror(errno)); bad++; }
     ssize_t n = readlink("/var/nsrun_l1", b, sizeof b - 1);
     if (n != (ssize_t)strlen("/run/nsrun_f") || strncmp(b, "/run/nsrun_f", n)) { printf("  nsrun %s: readlink l1 = %zd\n", tag, n); bad++; }
     if (lstat("/var/nsrun_l2", &st) || !S_ISLNK(st.st_mode)) { printf("  nsrun %s: lstat l2 not a link\n", tag); bad++; }
@@ -4944,6 +4948,19 @@ static int nsrun_probe(const char *tag) {
 }
 static int nsrun_ns_child(int m) { (void)m; if (unshare(CLONE_NEWNS) != 0) return 2; mount_(NULL, "/", NULL, (1UL << 15) | M_REC); return nsrun_probe("mntns") ? 1 : 0; }
 static int nsrun_usr_child(int m) { (void)m; if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 2; return nsrun_probe("userns") ? 1 : 0; }
+/* A namespace with a bind mount and a pivoted-style view: /var bound elsewhere, tmpfs mounted. */
+static int nsrun_bind_child(int m) {
+    (void)m;
+    if (unshare(CLONE_NEWNS) != 0) return 2;
+    mount_(NULL, "/", NULL, (1UL << 15) | M_REC);
+    mkdir("/tmp/nsrun_v", 0755);
+    if (mount_("/var", "/tmp/nsrun_v", NULL, M_BIND) != 0) return 3;
+    struct stat st; int fd, bad = 0;
+    if (stat("/tmp/nsrun_v/run/nsrun_f", &st) || (fd = open("/tmp/nsrun_v/run/nsrun_f", O_RDONLY)) < 0) { printf("  nsrun bind: /tmp/nsrun_v/run/nsrun_f: %s\n", strerror(errno)); bad++; } else close(fd);
+    if (stat("/tmp/nsrun_v/nsrun_l1", &st) || (fd = open("/tmp/nsrun_v/nsrun_l1", O_RDONLY)) < 0) { printf("  nsrun bind: link via bind: %s\n", strerror(errno)); bad++; } else close(fd);
+    if (mount_("tmpfs", "/mnt", "tmpfs", 0) == 0) { if (nsrun_probe("tmpfs-mnt")) bad++; }
+    return bad ? 1 : 0;
+}
 static int nsrun_root_child(int m) { (void)m; return nsrun_probe("root") ? 1 : 0; }
 static void nsrun_suite(void) {
     int fd;
@@ -4958,6 +4975,7 @@ static void nsrun_suite(void) {
     report("nsrun_root_ns", ok && nscd_in_child(nsrun_root_child));
     report("nsrun_mount_ns", ok && nscd_in_child(nsrun_ns_child));
     report("nsrun_user_mount_ns", ok && nscd_in_child(nsrun_usr_child));
+    report("nsrun_bind_mount_ns", ok && nscd_in_child(nsrun_bind_child));
     unlink("/var/nsrun_l1"); unlink("/var/nsrun_l2"); unlink("/var/nsrun_ld");
     unlink("/run/nsrun_f"); unlink("/tmp/nsrun_z"); unlink("/tmp/nsrun_d/f"); rmdir("/tmp/nsrun_d");
 }
