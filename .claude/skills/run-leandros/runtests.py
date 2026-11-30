@@ -621,6 +621,9 @@ SUITES = {
     # The same with every soft-engine fence pending for 2 ms after submit, so
     # CPU fence waits really wait: the fence-wait spin bound (lane rddsys).
     "i915fence": ["/bin/i915test"],
+    # NONBLOCK atomic commits with a pending IN_FENCE_FD; the fake engine holds
+    # every fence for i915.fake_exec_ms (lane i915infence).
+    "i915infence": ["/bin/i915test infence"],
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
@@ -1202,6 +1205,8 @@ def main(argv):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
+    if "i915infence" in suites and cmdline is None:
+        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300"
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same

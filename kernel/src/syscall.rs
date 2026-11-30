@@ -13314,9 +13314,16 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             (rd32(arg + 4), rd64(arg + 8), rd64(arg + 16), rd64(arg + 24), rd64(arg + 32)) else { return -14 };
         let _ = objs;
         // TEST_ONLY validates the fd but never waits on it (Linux: a test
-        // commit does not wait for fences).
+        // commit does not wait for fences). NONBLOCK on a backend whose flip
+        // worker waits fences (i915): the fence is staged by value and the
+        // commit returns at once; any other commit CPU-waits here.
         const ATOMIC_TEST_ONLY: u32 = 0x100;
-        let test_only = rd32(arg).map_or(false, |f| f & ATOMIC_TEST_ONLY != 0);
+        const ATOMIC_NONBLOCK: u32 = 0x200;
+        let aflags = rd32(arg).unwrap_or(0);
+        let test_only = aflags & ATOMIC_TEST_ONLY != 0;
+        let stage = !test_only && aflags & ATOMIC_NONBLOCK != 0 && drivers::drm_device_interface::in_fence_nonblock_ok();
+        drivers::drm_device_interface::clear_in_fence();
+        let mut staged: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut k = 0usize;
         for i in 0..(nobj as usize).min(32) {
             let Some(n) = rd32(counts as usize + 4 * i) else { return -14 };
@@ -13338,6 +13345,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 let rc = match fence {
                     None => -22,
                     Some(_) if test_only => 0,
+                    Some(f) if stage => {
+                        staged.extend(f.pending(&|id| drivers::drm_device_interface::fence_is_done(id)));
+                        0
+                    }
                     Some(f) => match {
                         drivers::drm_device_interface::EXEC_IN_FENCE_WAITS.fetch_add(1, Ordering::Relaxed);
                         drivers::drm_device_interface::wait_fence_obj(&f, u64::MAX)
@@ -13349,6 +13360,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 };
                 if rc != 0 { return rc; }
             }
+        }
+        if !staged.is_empty() {
+            staged.sort_unstable();
+            staged.dedup();
+            drivers::drm_device_interface::stage_in_fence(&drivers::syncobj_core::Fence::from_ids(staged));
         }
     }
     const DRM_IOCTL_VIRTGPU_EXECBUFFER: usize = 0xC0406442;
