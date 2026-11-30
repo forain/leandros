@@ -430,12 +430,12 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
         SD_IRQ_WAITS.load(Ordering::Relaxed), SD_IRQS.load(Ordering::Relaxed), SD_IRQ_TIMEOUTS.load(Ordering::Relaxed),
-        SD_IRQ_MISSES.load(Ordering::Relaxed), SD_PARK_NS.load(Ordering::Relaxed) / 1000,
+        SD_IRQ_MISSES.load(Ordering::Relaxed), SD_IRQ_MISSES_TOTAL.load(Ordering::Relaxed), TIMEOUT_WAIT_MAX_NS.load(Ordering::Relaxed) / 1000, SD_PARK_NS.load(Ordering::Relaxed) / 1000,
         SD_SLEEPS.load(Ordering::Relaxed), SD_SLEEP_NS.load(Ordering::Relaxed) / 1000, SD_SPIN_HITS.load(Ordering::Relaxed),
         SD_WAKE_NS.load(Ordering::Relaxed) / 1000 / SD_WAKE_N.load(Ordering::Relaxed).max(1),
         SD_WAKE_MAX_NS.load(Ordering::Relaxed) / 1000, SD_ATOMIC_POLLS.load(Ordering::Relaxed),
@@ -773,6 +773,14 @@ static SD_WAKE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static SD_WAKE_MAX_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Per-phase time (ns) inside ADMA spans: bounce copy + cache ops, descriptor/setup, command send,
 /// transfer wait (spin part / total), and the span count.
+/// Cumulative (never reset) completions that arrived without an interrupt, and the longest total
+/// wait of a request that went through an irq timeout before it finished.
+static SD_IRQ_MISSES_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TIMEOUT_WAIT_MAX_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set by a timed-out sleep/park; consumed when that wait finally completes.
+static WAIT_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+/// Bounded sleep windows (IRQ_WAIT_NS each) one wait may use before the final poll fallback.
+const IRQ_ROUNDS_MAX: u32 = 8;
 static PH_COPY_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PH_SETUP_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PH_CMD_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -808,6 +816,8 @@ extern "C" fn sdhci_irq(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         ((b + REG_NORMAL_SIGNAL_ENABLE) as *mut u16).mmio_write(0);
         ((b + REG_ERROR_SIGNAL_ENABLE) as *mut u16).mmio_write(0);
     }
+    // Post the signal-enable writes before the completion is announced.
+    unsafe { let _ = ((b + REG_NORMAL_SIGNAL_ENABLE) as *const u16).mmio_read(); }
     SD_IRQS.fetch_add(1, Relaxed);
     SD_IRQ_STAMP.store(sched::monotonic_ns(), Relaxed);
     SD_DONE.up();
@@ -884,7 +894,7 @@ impl SdhciDevice {
     /// realistic "no card inserted" case), never hangs forever on that path.
     unsafe fn wait_normal_int(&self, bits: u16) -> bool {
         let mut spins: u32 = 0;
-        let mut irq_tried = false;
+        let mut irq_rounds: u32 = 0;
         let use_irq = irq_usable();
         let spin_ns = if LONG_WAIT.load(Ordering::Relaxed) { 0 } else { SPIN_US.load(Ordering::Relaxed) as u64 * 1000 };
         let t_start = if use_irq { sched::monotonic_ns() } else { 0 };
@@ -902,20 +912,25 @@ impl SdhciDevice {
             }
             if status & bits == bits {
                 self.w16(REG_NORMAL_INT_STATUS, bits);
-                if use_irq && !irq_tried {
+                if use_irq && irq_rounds == 0 {
                     SD_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
                     PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
+                }
+                if use_irq && WAIT_TIMED_OUT.swap(false, Ordering::Relaxed) {
+                    TIMEOUT_WAIT_MAX_NS.fetch_max(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
                 }
                 return true;
             }
             spins += 1;
-            if use_irq && !irq_tried && (spin_ns == 0 || (spins & 7 == 0 && sched::monotonic_ns().saturating_sub(t_start) >= spin_ns)) {
+            if use_irq && irq_rounds < IRQ_ROUNDS_MAX && (irq_rounds > 0 || spin_ns == 0 || (spins & 7 == 0 && sched::monotonic_ns().saturating_sub(t_start) >= spin_ns)) {
                 // Past the fast-completion window: park on the interrupt. The
                 // status register stays the only source of truth, so the loop
                 // simply re-reads it whatever ended the park (IRQ, tick, or
                 // the bounded timeout, after which the poll below carries on).
-                irq_tried = true;
-                PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
+                // A timed-out window on a still-busy card sleeps again (bounded rounds) instead of
+                // busy-polling with preemption off; the final SPIN_LIMIT poll below stays the fallback.
+                if irq_rounds == 0 { PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed); }
+                irq_rounds += 1;
                 self.irq_wait(bits);
                 continue;
             }
@@ -973,12 +988,12 @@ impl SdhciDevice {
         if done() {
             if slept {
                 if SD_IRQS.load(Ordering::Relaxed) != i0 { SD_IRQ_MISSES.store(0, Ordering::Relaxed); }
-                else if SD_IRQ_MISSES.fetch_add(1, Ordering::Relaxed) + 1 == IRQ_MISS_LIMIT {
+                else if { SD_IRQ_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed); SD_IRQ_MISSES.fetch_add(1, Ordering::Relaxed) + 1 }== IRQ_MISS_LIMIT {
                     IRQ_DEAD.store(true, Ordering::Relaxed);
                     crate::kenv::pci::serial_debug("[sdhci] completions arrive without interrupts; back to polling\n");
                 }
             }
-        } else if slept && SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 {
+        } else if slept && { WAIT_TIMED_OUT.store(true, Ordering::Relaxed); SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 } {
             crate::kenv::pci::serial_debug("[sdhci] irq sleep timed out; polling the status register\n");
         }
         true
@@ -1014,7 +1029,7 @@ impl SdhciDevice {
             if s & NI_ERROR != 0 || s & bits == bits {
                 if parked_any {
                     if SD_IRQS.load(Ordering::Relaxed) != i0 { SD_IRQ_MISSES.store(0, Ordering::Relaxed); }
-                    else if SD_IRQ_MISSES.fetch_add(1, Ordering::Relaxed) + 1 == IRQ_MISS_LIMIT {
+                    else if { SD_IRQ_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed); SD_IRQ_MISSES.fetch_add(1, Ordering::Relaxed) + 1 }== IRQ_MISS_LIMIT {
                         IRQ_DEAD.store(true, Ordering::Relaxed);
                         crate::kenv::pci::serial_debug("[sdhci] completions arrive without interrupts; back to polling\n");
                     }
@@ -1022,6 +1037,7 @@ impl SdhciDevice {
                 return;
             }
             if sched::monotonic_ns().saturating_sub(t0) >= IRQ_WAIT_NS {
+                WAIT_TIMED_OUT.store(true, Ordering::Relaxed);
                 if SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::kenv::pci::serial_debug("[sdhci] irq wait timed out; polling the status register\n");
                 }
