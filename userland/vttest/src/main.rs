@@ -2283,6 +2283,88 @@ unsafe fn t_latin_glyphs(tty0: c_int) -> bool {
     report(b"latin_glyphs", ok)
 }
 
+/// Sample the 8x16 cell at text (row, col) of /dev/fb0 `n` times, `gap` ms apart:
+/// returns (times the two bottom pixel rows were fully lit, times any of the
+/// other rows had ink). Black cells, so a lit bottom row is the XOR cursor.
+unsafe fn cursor_sample(fb: c_int, pitch: i64, row: usize, col: usize, n: usize, gap: i64) -> (usize, usize) {
+    let (mut lit, mut stray) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < n {
+        let (mut bottom, mut other) = (0usize, 0usize);
+        let mut y = 0usize;
+        while y < 16 {
+            let mut px = [0u32; 8];
+            lseek(fb, (row * 16 + y) as i64 * pitch + (col * 8 * 4) as i64, 0);
+            read(fb, px.as_mut_ptr() as *mut c_void, 32);
+            let ink = px.iter().filter(|&&p| p & 0xFFFFFF != 0).count();
+            if y >= 14 { if ink == 8 { bottom += 1; } else if ink != 0 { other += 1; } } else if ink != 0 { other += 1; }
+            y += 1;
+        }
+        if bottom == 2 { lit += 1; }
+        if other != 0 { stray += 1; }
+        sleep_ms(gap);
+        i += 1;
+    }
+    (lit, stray)
+}
+
+/// The framebuffer console draws an underline text cursor (bottom sixth of the
+/// cell, colours inverted) that blinks, vanishes under `CSI ? 25 l`, returns
+/// with `CSI ? 25 h`, and is not drawn on a VT that is not on screen.
+unsafe fn t_text_cursor(tty0: c_int) -> bool {
+    let fb = open(b"/dev/fb0\0".as_ptr(), 0);
+    if fb < 0 { out(b"  fb0 open failed\n"); return report(b"text_cursor", false); }
+    let mut info = [0u32; 8];
+    if ioctl(fb, 0x4600, info.as_mut_ptr() as *mut c_void) != 0 || info[6] != 32 {
+        out(b"  FBIOGET_VSCREENINFO failed\n"); close(fb); return report(b"text_cursor", false);
+    }
+    let pitch = info[7] as i64;
+    let mut free: c_int = -1;
+    ioctl(tty0, VT_OPENQRY, &mut free as *mut c_int as *mut c_void);
+    if !(2..=6).contains(&free) { free = 6; }
+    let path = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + free as u8, 0];
+    let fd = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if fd < 0 { close(fb); return report(b"text_cursor", false); }
+    let sid = login_pause(fd);
+    let mut ok = switch_to(tty0, free as usize);
+    sleep_ms(300);
+    // Cursor ends at row 0, col 2 (cells 0..1 hold "ab", glyph rows untouched by the check).
+    let msg = "\x1b[2J\x1b[1;1H\x1b[?25h";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(300);
+    // Empty cell under the cursor: only the bottom two rows may ever be lit, and
+    // across 1.6 s both blink phases must show up.
+    let (lit, stray) = cursor_sample(fb, pitch, 0, 0, 32, 50);
+    out(b"  cursor visible: lit="); out_num(lit); out(b"/32 stray="); out_num(stray); out(b"\n");
+    if lit < 4 || lit > 28 || stray != 0 { ok = false; }
+    let msg = "\x1b[?25l";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(300);
+    let (lit, stray) = cursor_sample(fb, pitch, 0, 0, 16, 50);
+    out(b"  cursor hidden: lit="); out_num(lit); out(b"/16 stray="); out_num(stray); out(b"\n");
+    if lit != 0 || stray != 0 { ok = false; }
+    let msg = "\x1b[?25h";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(300);
+    let (lit, _) = cursor_sample(fb, pitch, 0, 0, 32, 50);
+    out(b"  cursor shown again: lit="); out_num(lit); out(b"/32\n");
+    if lit < 4 { ok = false; }
+    // Moving the cursor takes it off the old cell: the old cell must be clean.
+    let msg = "\x1b[1;5H";
+    write(fd, msg.as_ptr() as *const c_void, msg.len());
+    sleep_ms(300);
+    let (old_lit, _) = cursor_sample(fb, pitch, 0, 0, 16, 50);
+    let (new_lit, _) = cursor_sample(fb, pitch, 0, 4, 32, 50);
+    out(b"  moved: old cell lit="); out_num(old_lit); out(b" new cell lit="); out_num(new_lit); out(b"\n");
+    if old_lit != 0 || new_lit < 4 { ok = false; }
+    switch_to(tty0, 1);
+    sleep_ms(100);
+    login_resume(sid);
+    close(fd);
+    close(fb);
+    report(b"text_cursor", ok)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2329,7 +2411,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 54usize;
+    let total = 55usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2385,6 +2467,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_attr_switch(tty0) { passed += 1; }
     if t_wide_glyphs(tty0) { passed += 1; }
     if t_latin_glyphs(tty0) { passed += 1; }
+    if t_text_cursor(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS
