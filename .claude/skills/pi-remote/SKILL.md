@@ -48,8 +48,14 @@ new kernel will fail CPU_ON for that core (ALREADY_ON) but still boot.
 
 ## Dual-boot card (Raspberry Pi OS default, LeandrOS on request)
 Layout: p1 FAT32 = LeandrOS boot (kernel.img, config.txt, tryboot.txt, A/B
-slots) + `autoboot.txt`; p2 F2FS = LeandrOS root; p3 FAT32 = Raspberry Pi OS
-boot; p4 ext4 = Linux root. p1's `autoboot.txt`:
+slots) + `autoboot.txt`; p2 F2FS = LeandrOS root (16 GiB, label leandros-root,
+sectors 199667712+33554432 since 2026-11-29, AFTER p4 in disk order); p3 FAT32 =
+Raspberry Pi OS boot; p4 ext4 = Linux root (9551872+190115840, about 90 GiB).
+Both OSes find their root by LABEL, so partition order does not matter. The old
+3.6 GiB p2 bytes (sectors 1003520+7495680) are unused, no longer a partition.
+Resize history and backups: orch/designs/pigrow-design.md + pigrow-handoff.md;
+writes to other partitions need a `blkwin /dev/mmcblk0 START COUNT -- CMD`
+window (the SD lock keeps foreign partitions read-only otherwise). p1's `autoboot.txt`:
 ```
 [all]
 boot_partition=3
@@ -59,8 +65,7 @@ Never add `tryboot_a_b=1` (it makes the firmware ignore tryboot.txt).
 **Scratch region (raw test data only, may be overwritten any time).** The last
 8 GiB of the card is outside every partition: sectors 233222144..249999359
 (512-byte sectors; bytes 119409737728..127999672319, exactly 16777216 sectors
-= 8589934592 bytes). p4 was shrunk (2026-11-21) to start 9551872, size
-223670272 (ends at 233222144); its ext4 is 27958784 4K blocks. Write it from
+= 8589934592 bytes). It starts right after p2 (which ends at 233222144). Write it from
 LeandrOS through `/dev/mmcblk0` (e.g. `mbrtool copy IN /dev/mmcblk0 --seek
 $((233222144*512))`, `mbrtool sha256 /dev/mmcblk0 --skip ... --count ...`);
 the SD driver only guards its own F2FS root (p2), so no EBUSY there. Never
