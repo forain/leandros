@@ -204,6 +204,13 @@ pub struct Framebuffer {
     origin: bool,
     /// Cursor saved by `ESC 7` / `CSI s`, restored by `ESC 8` / `CSI u`.
     saved_cursor: (usize, usize),
+    /// DECTCEM (`CSI ? 25 l`): the text cursor is hidden.
+    cur_hidden: bool,
+    /// Blink phase of the text cursor: true = shown (fbcon: 200 ms on, 200 ms off).
+    cur_on: bool,
+    /// Pixel origin of the cell whose bottom rows are currently XOR-inverted in
+    /// the surface for the text cursor, if any.
+    cur_drawn: Option<(usize, usize)>,
     /// Tab stops (`ESC H`, `CSI g`); every 8 columns until changed.
     tabs: crate::wcwidth::TabStops,
     /// One bit per cell, set where a double-width character starts: the pixel
@@ -271,6 +278,9 @@ impl Framebuffer {
             shift_out: false,
             cs_target: 0,
             saved_cursor: (0, 0),
+            cur_hidden: false,
+            cur_on: true,
+            cur_drawn: None,
             tabs: crate::wcwidth::TabStops::default_stops(),
             wide: [[0; 4]; WIDE_ROWS],
             last_char: 0,
@@ -394,9 +404,51 @@ impl Framebuffer {
         }
         self.cursor_x = 0;
         self.cursor_y = 0;
+        self.cur_drawn = None; // the clear overwrote the inverted rows
         self.wide = [[0; 4]; WIDE_ROWS];
         let (w, h) = (self.width, self.height);
         self.mark_dirty(0, 0, w, h);
+    }
+
+    /// Height in pixel rows of the underline text cursor (Linux fbcon
+    /// `CUR_UNDERLINE`: a sixth of the cell, at least one row).
+    fn cursor_rows(&self) -> usize { (self.char_height / 6).max(1) }
+
+    /// XOR the bottom rows of the cell at pixel `(x, y)` (the cursor shape).
+    fn cursor_xor(&mut self, x: usize, y: usize) {
+        let (cw, ch, n) = (self.char_width, self.char_height, self.cursor_rows());
+        if x + cw > self.width || y + ch > self.height || self.surface().is_null() { return; }
+        let stride = self.pitch / 4;
+        let dst = self.surface();
+        for r in (ch - n)..ch {
+            for c in 0..cw {
+                unsafe {
+                    let p = dst.add((y + r) * stride + x + c);
+                    p.write_volatile(p.read_volatile() ^ 0x00FF_FFFF);
+                }
+            }
+        }
+        self.mark_dirty(x, y + ch - n, cw, n);
+    }
+
+    /// Take the cursor out of the surface (no-op when it is not drawn).
+    fn cursor_erase(&mut self) {
+        if let Some((x, y)) = self.cur_drawn.take() { self.cursor_xor(x, y); }
+    }
+
+    /// Bring the drawn cursor in line with the state: shown only while not
+    /// hidden by DECTCEM, in its "on" blink phase, and while the console is
+    /// what is on screen (active VT in KD_TEXT, no DRM scanout owner).
+    fn cursor_sync(&mut self, visible: bool) {
+        let want = visible && !self.cur_hidden && self.cur_on;
+        let at = (self.cursor_x, self.cursor_y);
+        if self.cur_drawn.is_some() && (!want || self.cur_drawn != Some(at)) { self.cursor_erase(); }
+        if want && self.cur_drawn.is_none() && self.char_width != 0 && self.char_height != 0
+            && at.0 + self.char_width <= self.width && at.1 + self.char_height <= self.height
+        {
+            self.cursor_xor(at.0, at.1);
+            self.cur_drawn = Some(at);
+        }
     }
 
     pub fn putc(&mut self, c: u8) {
@@ -422,7 +474,7 @@ impl Framebuffer {
                     // Charset / DEC selectors take one more byte: ESC ( B, ESC # 8, …
                     b'(' | b')' => { self.cs_target = c; EscState::Discard1 }
                     b'*' | b'+' | b'#' | b'%' => { self.cs_target = 0; EscState::Discard1 }
-                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; EscState::Ground }
+                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cur_hidden = false; EscState::Ground }
                     b'7' => { self.saved_cursor = (self.cursor_x, self.cursor_y); EscState::Ground }
                     b'8' => { let (x, y) = self.saved_cursor;
                               self.cursor_x = x; self.cursor_y = y; EscState::Ground }
@@ -678,6 +730,7 @@ impl Framebuffer {
         match final_byte {
             b'h' | b'l' if private => {                          // DECSET / DECRST
                 if &params[..] == b"?7" { self.autowrap = final_byte == b'h'; }
+                if &params[..] == b"?25" { self.cur_hidden = final_byte == b'l'; }
                 if &params[..] == b"?6" {
                     self.origin = final_byte == b'h';
                     row = if self.origin { self.region().0 } else { 0 };
@@ -1528,6 +1581,8 @@ pub extern "C" fn fb_vt_repaint_end(col: u32, row: u32, fg: u32, sgr: u64) {
         fb.sbg = (sgr >> 24) as u8;
         fb.bold = sgr >> 32 & 1 != 0;
         fb.rev = sgr >> 33 & 1 != 0;
+        fb.cur_hidden = sgr >> 40 & 1 != 0;
+        fb.cur_on = true;
         fb.dim = sgr >> 37 & 1 != 0;
         fb.ul = sgr >> 38 & 1 != 0;
         fb.blink = sgr >> 39 & 1 != 0;
@@ -1595,6 +1650,10 @@ pub fn fb_putc(c: u8) {
     // Without a shadow the console draws straight into the surface, which
     // the GPU driver's hold forbids: that output is lost (serial keeps it).
     if fb.shadow.is_null() && HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) { return; }
+    // Output restores the cursor to its "on" phase (as fbcon does) and takes it
+    // out of the surface while text is drawn, so scrolling never copies it.
+    fb.cursor_erase();
+    fb.cur_on = true;
     fb.putc(c);
 }
 
@@ -1792,6 +1851,8 @@ pub fn fb_flush() {
     let rect = {
         let mut fb = KERNEL_FB.lock();
         if fb.width == 0 || fb.height == 0 { return; }
+        let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
+        fb.cursor_sync(visible);
         let rect = fb.take_dirty();
         // Push the changed rows out of the shadow while still holding the lock,
         // so a concurrent writer cannot alter them between the blit and the
@@ -1825,6 +1886,19 @@ pub fn fb_flush() {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
     }
+}
+
+/// Blink tick for the text cursor (called every 200 ms from the console kick):
+/// flip the phase and put the change on screen. Does nothing while the cursor
+/// is hidden or the console is not on screen.
+pub fn fb_cursor_tick() {
+    {
+        let mut fb = KERNEL_FB.lock();
+        let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
+        if fb.cur_hidden || !visible { return; }
+        fb.cur_on = !fb.cur_on;
+    }
+    fb_flush();
 }
 
 /// Flushes `fb_flush` put back because this CPU already held `VIRTIO_GPU`.
@@ -1872,11 +1946,15 @@ pub extern "C" fn fb_dev_written(offset: usize, len: usize) {
     // Reads the surface back: not while the GPU driver holds it (`hw_hold`).
     if HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) { return; }
     let rect = {
-        let fb = KERNEL_FB.lock();
+        let mut fb = KERNEL_FB.lock();
         if fb.base.is_null() || fb.pitch == 0 || fb.width == 0 { return; }
         let y0 = offset / fb.pitch;
         let y1 = ((offset + len + fb.pitch - 1) / fb.pitch).min(fb.height);
         if y0 >= y1 { return; }
+        // fb0 pixels replace the cursor's rows: forget it rather than XOR them back.
+        if let Some((_, cy)) = fb.cur_drawn {
+            if cy + fb.char_height > y0 && cy < y1 { fb.cur_drawn = None; }
+        }
         if !fb.shadow.is_null() {
             let stride = fb.pitch / 4;
             unsafe {

@@ -42,7 +42,13 @@ fn task() -> ! {
         let mut next = sched::monotonic_ns();
         // Five console kicks per summary window.
         for _ in 0..(PERIOD_NS / KICK_NS) {
-            next += KICK_NS;
+            // Text-cursor blink: fbcon's 200 ms per phase.
+            for _ in 0..4 {
+                next += KICK_NS / 5;
+                sleep_until(next);
+                drivers::framebuffer::fb_cursor_tick();
+            }
+            next += KICK_NS / 5;
             sleep_until(next);
             uart_rx_report();
             crate::console_drain_outbox();
