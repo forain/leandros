@@ -725,6 +725,26 @@ fn enable_spi_configured(id: u32, edge: bool) {
     }
 }
 
+/// Route SPI `id` to every CPU that recorded an interface (GICv2 1-of-N: any
+/// CPU with IRQs open takes it, the rest read 1023) or, on GICv3, set
+/// `IROUTER` Interrupt_Routing_Mode (any participating PE).
+pub fn set_spi_any_cpu(id: u32) {
+    if id < 32 || (id as usize) >= NUM_IRQS { return; }
+    unsafe {
+        if is_v3() {
+            gicd_w64(GICD_IROUTER + id as usize * 8, 1u64 << 31);
+        } else {
+            let mut m = 0u32;
+            for c in 0..sched::MAX_CPUS.min(8) {
+                m |= V2_IFACE[c].load(Ordering::Relaxed) as u32;
+            }
+            if m == 0 { m = v2_iface_mask(0); }
+            gicd_set_byte_field(GICD_ITARGETSR, id, m);
+        }
+        dsb_st();
+    }
+}
+
 /// Disable a Shared Peripheral Interrupt and drop any pending state for it.
 ///
 /// Clearing pending as well as enable matters for the unhandled-IRQ path: a
