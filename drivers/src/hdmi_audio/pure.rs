@@ -152,8 +152,9 @@ pub const HDMI_CTS_1: usize = 0x0d8;
 /// Vertical timing registers (read-only here, logged raw for the pixel-clock follow-up).
 pub const HDMI_VERTA0: usize = 0x0f4;
 pub const HDMI_VERTB0: usize = 0x0f8;
-pub const HDMI_VERTA1: usize = 0x0fc;
-pub const HDMI_VERTB1: usize = 0x100;
+pub const HDMI_VERT_ALT: usize = 0x0fc;
+pub const HDMI_VERTA1: usize = 0x100;
+pub const HDMI_VERTB1: usize = 0x104;
 /// DVP clock block: MISC_CONFIG bit 3 + port gates the port's audio clock (set = closed).
 pub const DVP_MISC_CONFIG: usize = 0x08;
 pub fn dvp_gate_bit(port: usize) -> u32 {

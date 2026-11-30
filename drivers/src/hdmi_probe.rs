@@ -188,6 +188,7 @@ mod hw {
         let hotplug = rd(h, HDMI_HOTPLUG);
         let sched = rd(h, HDMI_SCHEDULER_CONTROL);
         let (horza, horzb, verta0, vertb0) = (rd(h, HDMI_HORZA), rd(h, HDMI_HORZB), rd(h, HDMI_VERTA0), rd(h, HDMI_VERTB0));
+        let verta0 = fix_vfp(verta0, rd(h, HDMI_VERT_ALT));
         let crp = rd(h, HDMI_CRP_CFG);
         let cts = rd(h, HDMI_CTS_0);
         let apc = rd(h, HDMI_AUDIO_PACKET_CONFIG);
