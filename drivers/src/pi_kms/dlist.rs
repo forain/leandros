@@ -9,7 +9,7 @@ use super::regs::*;
 /// Planes recorded per list; the firmware uses one, Linux composes at most a handful.
 pub const MAX_PLANES: usize = 8;
 /// The most words walked per list (guards a corrupt list).
-pub const MAX_WORDS: usize = 64;
+pub const MAX_WORDS: usize = 256;
 /// Words of a unity linear single-pixel-plane entry: CTL0 POS0 CTL2 POS2 POS3 PTR0 PTR1 PTR2.
 pub const PLANE_WORDS: usize = 8;
 
@@ -75,10 +75,12 @@ pub fn walk(words: &[u32]) -> Result<ListInfo, WalkError> {
     }
 }
 
-/// The one plane `pi_kms` can re-point: a single unity, linear, valid entry with a nonzero
-/// address and a pitch that covers its rows (XRGB8888: 4 bytes per pixel).
+/// The plane `pi_kms` re-points: the list's first entry (lowest z), when it is unity, linear and
+/// valid with a nonzero address and a pitch that covers its rows (XRGB8888: 4 bytes per pixel).
+/// Further entries (the firmware may leave padding or extra planes) are not carried over, as
+/// `hvs_plane` did.
 pub fn primary_of(li: &ListInfo) -> Option<PlaneInfo> {
-    if li.n != 1 { return None; }
+    if li.n < 1 { return None; }
     let p = li.planes[0];
     if !p.unity || !p.linear || p.words < PLANE_WORDS || p.phys == 0 || p.pitch < p.src_w * 4 { return None; }
     Some(p)

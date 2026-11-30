@@ -65,7 +65,7 @@ fn walk_rejects_bad_lists() {
 }
 
 #[test]
-fn second_plane_is_not_a_primary() {
+fn first_of_several_planes_is_the_primary() {
     let mut l = vec![0u32; 40];
     l[..8].copy_from_slice(&FW);
     l[0] = (l[0] & !CTL0_NEXT_MASK) | 8 << 24;
@@ -74,7 +74,8 @@ fn second_plane_is_not_a_primary() {
     l[16] = CTL0_END;
     let li = walk(&l).unwrap();
     assert_eq!(li.n, 2);
-    assert!(primary_of(&li).is_none());
+    // the first entry is the primary; later ones are not carried over
+    assert_eq!(primary_of(&li).unwrap().at, 0);
 }
 
 #[test]
@@ -211,4 +212,18 @@ fn takeover_state_machine() {
     assert_eq!(next(Phase::Dead, Event::Restore), Phase::Dead);
     assert!(!flip_allowed(Phase::Dead) && flip_allowed(Phase::Owned));
     assert!(needs_fw_list(Phase::Owned) && !needs_fw_list(Phase::Adopted));
+}
+
+#[test]
+fn ppc_inference_measured() {
+    // measured on the first Pi: ch0 1920x1080, PV0 hactive 960 total 1100x1125; ch1 640x480, PV1 hactive 320
+    assert_eq!(infer_ppc(1920, 960), Some(2));
+    assert_eq!(infer_ppc(640, 320), Some(2));
+    assert_eq!(infer_ppc(1920, 1920), Some(1));
+    assert_eq!(infer_ppc(1920, 700), None);
+    assert_eq!(infer_ppc(1920, 0), None);
+    let t = PvTiming { hactive: 960, hfp: 44, hsync: 22, hbp: 74, vactive: 1080, vfp: 4, vsync: 5, vbp: 36 };
+    let full = t.in_pixels(2);
+    assert_eq!((full.hactive, full.htotal(), full.vtotal()), (1920, 2200, 1125));
+    assert_eq!(full.refresh_mhz(148_352), 59_940);
 }

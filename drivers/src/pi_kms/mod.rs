@@ -156,13 +156,18 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
         let sched_ctl = rd_at(hdmi[n], HDMI_SCHEDULER_CONTROL);
         log(&format!("[pikms] fw ch{} ctrl0={:#010x} ctrl1={:#010x} lptrs={:#x} cob={:#010x} status={:#010x} dl={:#x} running={} {}x{} frcnt={}\n",
             n, c.ctrl0, c.ctrl1, c.lptrs, c.cob, c.status, c.dl, c.running() as u8, c.width, c.lines, c.frcnt()));
-        log(&format!("[pikms] fw pv{} control={:#x} vcontrol={:#x} inten={:#x} intstat={:#x} stat={:#x} h={}+{}+{}+{} v={}+{}+{}+{} total={}x{} hd_frames {}->{}(+{}/20ms) hdmi_sched={:#x} hdmi_active={}\n",
+        log(&format!("[pikms] fw pv{} control={:#x} vcontrol={:#x} inten={:#x} intstat={:#x} stat={:#x} h={}+{}+{}+{} v={}+{}+{}+{} total={}x{} ppc={:?} hd_frames {}->{}(+{}/20ms) hdmi_sched={:#x} hdmi_active={}\n",
             n, pc, pvc, hvs::Regs::rd(&pvm, PV_INTEN), hvs::Regs::rd(&pvm, PV_INTSTAT), hvs::Regs::rd(&pvm, PV_STAT),
-            t.hactive, t.hfp, t.hsync, t.hbp, t.vactive, t.vfp, t.vsync, t.vbp, t.htotal(), t.vtotal(),
+            t.hactive, t.hfp, t.hsync, t.hbp, t.vactive, t.vfp, t.vsync, t.vbp, t.htotal(), t.vtotal(), pv::infer_ppc(c.width, t.hactive),
             hd0[n], hd1[n], hd1[n].wrapping_sub(hd0[n]), sched_ctl, (sched_ctl & HDMI_ACTIVE != 0) as u8));
         if c.enabled && c.head() + 40 <= DLIST_ADDR_WORDS {
-            let w: [u32; 24] = core::array::from_fn(|i| dl_word(c.head() + i));
-            match dlist::walk(&w) {
+            let mut raw = [0u32; dlist::MAX_WORDS];
+            let nw = dlist::MAX_WORDS.min(DLIST_ADDR_WORDS - c.head());
+            for (i, x) in raw.iter_mut().enumerate().take(nw) { *x = dl_word(c.head() + i); }
+            for (r, row) in raw[..nw.min(72)].chunks(8).enumerate() {
+                log(&format!("[pikms] fw ch{} dl[{}..]: {}\n", n, c.head() + r * 8, row.iter().map(|x| format!("{:08x}", x)).collect::<Vec<_>>().join(" ")));
+            }
+            match dlist::walk(&raw[..nw]) {
                 Ok(li) => for (i, p) in li.planes[..li.n].iter().enumerate() {
                     log(&format!("[pikms] fw ch{} plane{} at={} words={} ctl0={:#010x} unity={} linear={} src={}x{} phys={:#x} pitch={} upm base={} handle={} size={}\n",
                         n, i, p.at, p.words, p.ctl0, p.unity as u8, p.linear as u8, p.src_w, p.src_h, p.phys, p.pitch, p.upm_base, p.upm_handle, p.upm_size)); },

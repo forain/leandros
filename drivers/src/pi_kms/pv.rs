@@ -60,3 +60,20 @@ pub fn inten_off(fw_inten: u32) -> u32 { fw_inten }
 
 /// Wrapping vblank counter advance between two 32-bit HD FRAME_COUNT reads.
 pub fn frames_between(prev: u32, now: u32) -> u32 { now.wrapping_sub(prev) }
+
+/// Pixels per clock the pixelvalve runs at: the PV counts `hactive` in clocks, the HVS channel in
+/// pixels (measured on the Pi 5: 1080p60 has PV hactive 960 + total 1100, i.e. 2 pixels per clock).
+pub fn infer_ppc(channel_width: u32, pv_hactive: u32) -> Option<u32> {
+    if pv_hactive == 0 { return None; }
+    match channel_width / pv_hactive {
+        r @ (1 | 2 | 4) if r * pv_hactive == channel_width => Some(r),
+        _ => None,
+    }
+}
+
+impl PvTiming {
+    /// The timing in pixels (every horizontal field times `ppc`).
+    pub fn in_pixels(&self, ppc: u32) -> PvTiming {
+        PvTiming { hactive: self.hactive * ppc, hsync: self.hsync * ppc, hbp: self.hbp * ppc, hfp: self.hfp * ppc, ..*self }
+    }
+}

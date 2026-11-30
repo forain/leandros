@@ -28,8 +28,9 @@ pub const HD_FRAME_COUNT: [usize; 2] = [0x60, 0x64];
 /// HDMI scheduler-control registers (`hdmi` range base + 0x00 ...): only the base is mapped here.
 pub const HDMI_PHYS: [u64; 2] = [0x10_7c70_1400, 0x10_7c70_6400];
 pub const HDMI_LEN: usize = 0x300;
-pub const HDMI_SCHEDULER_CONTROL: usize = 0x00;
-pub const HDMI_ACTIVE: u32 = 1 << 3; // SCHEDULER_CONTROL_HDMI_ACTIVE
+pub const HDMI_SCHEDULER_CONTROL: usize = 0x0e8;
+/// SCHEDULER_CONTROL_HDMI_ACTIVE (measured: hdmi0 sched=0x000cb00b active, hdmi1 0x000cb008 not).
+pub const HDMI_ACTIVE: u32 = 1 << 1;
 
 // HVS global
 pub const HVS_VERSION: usize = 0x00;
