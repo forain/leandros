@@ -560,6 +560,10 @@ static void test_stateless(void) {
     CHECK(i == 0 && used == 128 * 96 * 3 / 2 && verify_nv12(cm[0].p, 128, 96, 7), "frame 7 decoded through the request");
     CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && !(b.flags & V4L2_BUF_FLAG_ERROR), "OUTPUT returns");
     check_expbuf(fd, CAPMP, 0, &cm[0], 128, 96, 7);
+    { struct v4l2_capability dc; memset(&dc, 0, sizeof dc);
+      int r1_ = ioc(fd, VIDIOC_QUERYCAP, &dc); int e1 = errno;
+      int r2_ = qbuf(fd, CAPMP, 0, 0, -1, NULL); int e2 = errno;
+      printf("vdectest: DEBUG fd=%d req=%d querycap=%d/%d qbuf=%d/%d\n", fd, req, r1_, e1, r2_, e2); if (r2_ == 0) dqbuf(fd, CAPMP, &b, NULL); }
 
     // Reuse: REINIT returns the request to idle.
     CHECK(ioctl(req, MEDIA_REQUEST_IOC_REINIT) == 0, "REINIT of a completed request");
