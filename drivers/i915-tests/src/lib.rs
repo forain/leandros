@@ -37,8 +37,17 @@ pub mod disphw;
 #[path = "../../src/i915/sim.rs"]
 pub mod sim;
 
+#[path = "../../src/i915/dpll.rs"]
+pub mod dpll;
+
+#[path = "../../src/i915/hdmi.rs"]
+pub mod hdmi;
+
 #[path = "../../src/i915/extpipe.rs"]
 pub mod extpipe;
+
+#[cfg(test)]
+mod extpipe_tests;
 
 #[cfg(test)]
 mod g3_tests {

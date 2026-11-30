@@ -160,6 +160,8 @@ impl DispHw for SimHw {
             st.base[pipe] = Self::frames(&st, pipe);
             st.on_t[pipe] = st.t_ns;
         }
+        // IIR bits clear on write-1
+        let v = if matches!(reg, 0x44408 | 0x44418 | 0x44428) { old & !v } else { v };
         st.regs.insert(reg, v);
         if matches!(reg, 0x7019C | 0x7119C | 0x7219C) { Self::latch(&mut st, ((reg - 0x7019C) >> 12) as usize); }
     }
