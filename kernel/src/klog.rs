@@ -547,6 +547,9 @@ fn flusher() -> ! {
     }
 }
 
+/// True while no log partition is attached (the log lives in RAM only).
+pub fn ram_only() -> bool { STATE.lock().is_none() }
+
 /// Find the log partition on the boot disk, claim this boot's slot, dump the
 /// log so far and start the periodic flusher. Task context, after the block
 /// devices (USB included) are registered.

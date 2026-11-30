@@ -282,8 +282,15 @@ pub fn dump_state(tag: &str) {
             core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) cntv, options(nomem, nostack));
             core::arch::asm!("mrs {}, cntkctl_el1", out(reg) kctl, options(nomem, nostack));
         }
-        core::arch::asm!("mrs {}, pmcr_el0", out(reg) pmcr, options(nomem, nostack));
-        core::arch::asm!("mrs {}, pmcntenset_el0", out(reg) pmcnten, options(nomem, nostack));
+        let dfr0: u64;
+        core::arch::asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack));
+        let pmuver = (dfr0 >> 8) & 0xf;
+        if pmuver != 0 && pmuver != 0xf {
+            let (a, b): (u64, u64);
+            core::arch::asm!("mrs {}, pmcr_el0", out(reg) a, options(nomem, nostack));
+            core::arch::asm!("mrs {}, pmcntenset_el0", out(reg) b, options(nomem, nostack));
+            pmcr = a; pmcnten = b;
+        } else { pmcr = 0; pmcnten = 0; }
         p("[el2dump] "); p(tag); p(" el="); x(el as usize);
         if cnthp != u64::MAX { p(" cnthp="); x(cnthp as usize); p(" cnthv="); x(cnthv as usize); }
         p(" cntp="); x(cntp as usize); p(" cntv="); x(cntv as usize); p(" kctl="); x(kctl as usize);

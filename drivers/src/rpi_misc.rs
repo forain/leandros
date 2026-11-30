@@ -314,7 +314,7 @@ fn note_boot_partition() {
     if let Some(rsts) = crate::rpi_pm::with(|r| r.r(pm::RSTS)) {
         let (por, wd, sw) = pm::reset_flags(rsts);
         line(|b| {
-            b.s("[pifw] PM_RSTS=").x(rsts as u64).s(" partition=").x(pm::partition_of(rsts) as u64).s(" reset-reason:");
+            b.s("[pifw] PM_RSTS=").x(rsts as u64).s(" boot-partition=").x(pm::partition_of(rsts) as u64).s(" (shares bits with some reset flags) reset-flags:");
             if por { b.s(" power-on"); }
             if wd { b.s(" watchdog"); }
             if sw { b.s(" software"); }

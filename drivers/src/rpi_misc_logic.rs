@@ -132,7 +132,7 @@ pub mod pm {
     /// position with partition bits 5/4/3, so a non-zero partition makes the
     /// watchdog/software flags only indicative; power-on (0x1000) is unambiguous.
     pub fn reset_flags(rsts: u32) -> (bool, bool, bool) {
-        (rsts & 0x1000 != 0, rsts & (0x40 | 0x20) != 0, rsts & (0x400 | 0x200 | 0x100) != 0)
+        (rsts & 0x1000 != 0, rsts & (0x40 | 0x20 | 0x10) != 0, rsts & (0x400 | 0x200 | 0x100) != 0)
     }
 
     /// Request boot partition `p` for the next reset (read-modify-write, all

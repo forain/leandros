@@ -2,15 +2,18 @@
  * every 10 s so a hard reset keeps the last minutes (Pi 5: no log partition).
  *
  * Gating: klog.persist=0 on the kernel command line disables it; klog.persist=1
- * forces it; otherwise it runs only when the kernel reported
- * "[KLOG] no log partition" (the log is RAM only). When disabled it exits 0
+ * forces it; otherwise it runs only when the kernel reports
+ * /proc/klog_ram reads 1 (no log partition: the log is RAM only). When disabled it exits 0
  * (init does not restart a clean exit of this daemon).
  *
  * Wear: nothing is written unless new log lines appeared; each 10 s round is
  * one append plus one fdatasync. The file rotates at 1 MiB to klog.persist.1;
- * the previous boot's file is kept as klog.persist.prev. */
+ * the previous boot's file is kept as klog.persist.prev. Files are 0600 (the
+ * log holds the kernel command line). Only complete lines are taken (the ring
+ * head races the reader); SIGTERM does a final flush. */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -54,54 +57,74 @@ static int cmdline_has(const char *tok)
     return 0;
 }
 
+static volatile sig_atomic_t term;
+static void on_term(int sig) { (void)sig; term = 1; }
+
+static char anchor[ANCHOR];
+static size_t alen, size;
+static int fd = -1;
+
+static int open_log(int trunc)
+{
+    int f = open(LOG, O_WRONLY | O_CREAT | O_APPEND | (trunc ? O_TRUNC : 0), 0600);
+    if (f >= 0) fchmod(f, 0600);
+    return f;
+}
+
+static void round_once(void)
+{
+    size_t n, off = 0;
+    n = slurp("/proc/klog");
+    /* complete lines only: the ring head may still be filling the last bytes */
+    while (n > 0 && buf[n - 1] != '\n') n--;
+    if (n == 0) return;
+    if (alen) {
+        size_t i;
+        int found = 0;
+        for (i = n >= alen ? n - alen + 1 : 0; i-- > 0 && n >= alen;) {
+            if (memcmp(buf + i, anchor, alen) == 0) { off = i + alen; found = 1; break; }
+        }
+        if (!found) {
+            static const char gap[] = "[klogpersist: gap, log lines lost]\n";
+            if (fd >= 0 && write(fd, gap, sizeof gap - 1) > 0) size += sizeof gap - 1;
+        }
+    }
+    if (off >= n) return;
+    if (fd < 0) { fd = open_log(0); if (fd < 0) return; }
+    if (size >= ROTATE) {
+        close(fd);
+        rename(LOG, LOG1);
+        fd = open_log(1);
+        size = 0;
+        if (fd < 0) return;
+    }
+    if (write(fd, buf + off, n - off) > 0) {
+        size += n - off;
+        fdatasync(fd);
+    }
+    alen = n - off >= ANCHOR ? ANCHOR : n - off;
+    if (alen) memcpy(anchor, buf + n - alen, alen);
+}
+
 int main(void)
 {
-    static char anchor[ANCHOR];
-    size_t alen = 0, size = 0;
-    int fd;
-
+    struct sigaction sa;
     if (cmdline_has("klog.persist=0")) return 0;
     if (!cmdline_has("klog.persist=1")) {
-        size_t n = slurp("/proc/klog");
-        if (n == BUF) n--;
-        buf[n] = 0;
-        if (!strstr(buf, "[KLOG] no log partition")) return 0;
+        size_t n = slurp("/proc/klog_ram");
+        if (n == 0 || buf[0] != '1') return 0;
     }
     mkdir("/var", 0755);
     mkdir("/var/log", 0755);
     rename(LOG, LOGP);
-    fd = open(LOG, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-    for (;;) {
-        size_t n, off = 0;
+    fd = open_log(1);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    while (!term) {
         sleep(10);
-        n = slurp("/proc/klog");
-        if (n == 0) continue;
-        if (alen) {
-            /* newest occurrence of the last appended bytes */
-            size_t i;
-            int found = 0;
-            for (i = n >= alen ? n - alen + 1 : 0; i-- > 0 && n >= alen;) {
-                if (memcmp(buf + i, anchor, alen) == 0) { off = i + alen; found = 1; break; }
-            }
-            if (!found) {
-                static const char gap[] = "[klogpersist: gap, log lines lost]\n";
-                if (fd >= 0 && write(fd, gap, sizeof gap - 1) > 0) size += sizeof gap - 1;
-            }
-        }
-        if (off >= n) continue;
-        if (fd < 0) { fd = open(LOG, O_WRONLY | O_CREAT | O_APPEND, 0644); if (fd < 0) continue; }
-        if (size >= ROTATE) {
-            close(fd);
-            rename(LOG, LOG1);
-            fd = open(LOG, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-            size = 0;
-            if (fd < 0) continue;
-        }
-        if (write(fd, buf + off, n - off) > 0) {
-            size += n - off;
-            fdatasync(fd);
-        }
-        alen = n - off >= ANCHOR ? ANCHOR : n - off;
-        memcpy(anchor, buf + n - alen, alen);
+        round_once();
     }
+    if (fd >= 0) { fdatasync(fd); close(fd); }
+    return 0;
 }

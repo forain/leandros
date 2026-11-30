@@ -1307,14 +1307,19 @@ pub fn discover_gich() {
             let c = n.compat;
             let is_gic = c.split(|&b| b == 0).any(|x| x == b"arm,gic-400" || x == b"arm,cortex-a15-gic" || x == b"arm,cortex-a7-gic");
             if found.is_some() || !is_gic || n.regs_n < 4 { return; }
-            found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, 0));
+            let mut maint = 0u32;
+            if n.interrupts.len() >= 12 {
+                let w = |i: usize| u32::from_be_bytes([n.interrupts[i], n.interrupts[i + 1], n.interrupts[i + 2], n.interrupts[i + 3]]);
+                maint = match w(0) { 1 => 16 + w(4), 0 => 32 + w(4), _ => 0 };
+            }
+            found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, maint));
         });
     }
-    if let Some((h, v, _)) = found {
-        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: 0 });
+    if let Some((h, v, m)) = found {
+        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: m });
     } else if cfg!(feature = "rpi5") && gicd_base() != 0 {
         let d = gicd_base();
-        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 0 });
+        set_platform(&PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 25 });
     }
 }
 
