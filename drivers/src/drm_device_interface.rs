@@ -3236,46 +3236,78 @@ pub fn clear_in_fence() {
 
 // ── OUT_FENCE_PTR (lane outfence) ───────────────────────────────────────────
 //
-// The syscall layer mints the out fence's eventfd, takes one slot reference
-// for the driver and stages the slot (+1; 0 = none) for the task's commit.
-// Whoever takes it owns that reference and gives it back by signalling
+// The syscall layer mints each out fence's eventfd (one per CRTC named with an
+// OUT_FENCE_PTR), takes one slot reference for the driver and stages a token
+// per CRTC index (0 = A, 1 = B) for the task's commit. The token is
+// `seq << 20 | slot + 1` (0 = none); `seq` also names the fence's flip-fence
+// id (`FLIP_FENCE | seq`), which is what the eventfd is noted with, so the
+// fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE operand is a
+// PENDING fence (`fence_is_done`) until it is signalled.
+// Whoever takes a token owns it and gives it back by signalling
 // (`out_flip_signal`) exactly once: when the flip's event is delivered, or
 // when the commit is cancelled / its open closes. A commit that carried no
 // flip to hang it on leaves it staged; the syscall layer then signals it.
-static STAGED_OUT_FENCE: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 2])>> = Mutex::new(Vec::new());
 static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
 static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
+/// Flip-fence ids (bit 62) are never reused; `FLIP_PENDING` holds the
+/// unsignalled ones (a full table lets a new fence read as signalled).
+pub const FLIP_FENCE: u64 = 1 << 62;
+static OUT_SEQ: AtomicU64 = AtomicU64::new(1);
+static FLIP_PENDING: sched::ksync::KSpinLock<[u64; 64]> = sched::ksync::KSpinLock::new([0; 64]);
 
-/// Stage eventfd `slot` as the current task's next commit's out fence.
-pub fn stage_out_fence(slot: u64) {
+fn flip_fence_pending(f: u64) -> bool {
+    FLIP_PENDING.lock().iter().any(|&e| e == f)
+}
+
+fn flip_fence_clear(f: u64) {
+    let mut g = FLIP_PENDING.lock();
+    for e in g.iter_mut() { if *e == f { *e = 0; } }
+}
+
+/// Stage eventfd `slot` as the current task's next commit's out fence for CRTC
+/// index `crtc` (0/1). Returns the fence id to note the eventfd with.
+pub fn stage_out_fence(crtc: usize, slot: u64) -> u64 {
+    let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fid = FLIP_FENCE | seq;
+    {
+        let mut g = FLIP_PENDING.lock();
+        if let Some(e) = g.iter_mut().find(|e| **e == 0) { *e = fid; }
+    }
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
-    g.retain(|e| e.0 != pid);
-    g.push((pid, slot + 1));
+    let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 2])); g.len() - 1 } };
+    g[i].1[crtc & 1] = seq << 20 | (slot + 1);
+    fid
 }
 
-/// The current task's staged out fence, if the commit did not take it
-/// (slot, still owing its signal).
-pub fn unstage_out_fence() -> Option<u64> {
-    let t = take_out_fence();
-    if t == 0 { None } else { Some(t - 1) }
+/// Signal whatever the commit left staged (no flip to hang it on, or it
+/// failed before taking them).
+pub fn signal_staged_out_fences() {
+    for c in 0..2 { out_flip_signal(take_out_fence(c)); }
 }
 
-fn take_out_fence() -> u64 {
+fn take_out_fence(crtc: usize) -> u64 {
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
-    match g.iter().position(|e| e.0 == pid) { Some(i) => g.swap_remove(i).1, None => 0 }
+    let Some(i) = g.iter().position(|e| e.0 == pid) else { return 0 };
+    let t = ::core::mem::replace(&mut g[i].1[crtc & 1], 0);
+    if g[i].1 == [0; 2] { g.swap_remove(i); }
+    t
 }
 
-/// Signal out fence `tok` (slot + 1) and drop its reference. Any context;
-/// the signaller try-locks, so a contended one is retried by the tick.
+/// Signal out fence `tok`: its flip fence first (so a waiter sees it done),
+/// then its eventfd, dropping the reference. Any context; the signaller
+/// try-locks, so a contended one is retried by the tick.
 fn out_flip_signal(tok: u64) {
     if tok == 0 { return; }
+    flip_fence_clear(FLIP_FENCE | (tok >> 20));
+    if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 { syncobj_try_wake(); }
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
     if p == 0 { return; }
     // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
     let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    if signal(tok - 1) { return; }
+    if signal((tok & 0xF_FFFF) - 1) { return; }
     let mut r = OUT_RETRY.lock();
     if let Some(e) = r.iter_mut().find(|e| **e == 0) {
         *e = tok;
@@ -3290,7 +3322,7 @@ fn out_flip_retry() {
     let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
     let mut r = OUT_RETRY.lock();
     for e in r.iter_mut() {
-        if *e != 0 && signal(*e - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+        if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
     }
 }
 
@@ -4208,6 +4240,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 /// watermark exactly as before the backend seam existed.
 pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
+    if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !flip_fence_pending(f); }
     if f & crate::gpu_uapi::EXT_FENCE != 0 {
         return match crate::gpu_uapi::backend() {
             Some(b) => (b.fence_done)(f),
@@ -8497,7 +8530,7 @@ impl DrmDeviceInterface {
         // flip that latches at once has somewhere to complete to.
         // OUT_FENCE_PTR rides the same cookie (a silent one when no event was
         // asked): its fence signals where the event is delivered.
-        let out_a = if hw_flip.is_some() && touch_a { take_out_fence() } else { 0 };
+        let out_a = if hw_flip.is_some() && touch_a { take_out_fence(0) } else { 0 };
         let want_ev = flags & DRM_MODE_PAGE_FLIP_EVENT != 0;
         let hw_ev = match hw_flip {
             Some(_) if touch_a && (want_ev || out_a != 0) => match ext_event_new(open_id, DRM_CRTC_ID, user_data) {
@@ -8653,7 +8686,7 @@ impl DrmDeviceInterface {
                     _ => if old_conn_b.is_some() || want_active_b.is_some() { (p2.disable)() },
                 }
             }
-            let out_b = if !touch_a { take_out_fence() } else { 0 };
+            let out_b = take_out_fence(1);
             let ev_b = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_b != 0 {
                 match ext_event_new(open_id, DRM_CRTC2_ID, user_data) {
                     Some(c) => { if out_b != 0 { ext_event_set_out(c, out_b, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
@@ -8686,7 +8719,7 @@ impl DrmDeviceInterface {
 
         // A commit that only reconfigured the cursor plane still owes the
         // client its completion event, otherwise smithay's frame loop stalls.
-        let out_t = take_out_fence();
+        let out_t = take_out_fence(0);
         if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_t != 0 {
             let silent = flags & DRM_MODE_PAGE_FLIP_EVENT == 0;
             // A backend present completed inside this ioctl: unfenced, the

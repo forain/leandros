@@ -13309,12 +13309,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if cmd == DRM_IOCTL_MODE_ATOMIC && arg != 0 && validate_user_buf(arg, 56) {
         const PROP_IN_FENCE_FD: u32 = 53;
         const PROP_OUT_FENCE_PTR: u32 = 63;
-        let mut out_ptr = 0usize;
+        // One OUT_FENCE_PTR per CRTC (ids 1 and 2), as Linux.
+        let mut out_ptrs = [0usize; 2];
         let rd32 = |a: usize| sched::uaccess::read_user::<u32>(a);
         let rd64 = |a: usize| sched::uaccess::read_user::<u64>(a);
         let (Some(nobj), Some(objs), Some(counts), Some(props), Some(vals)) =
             (rd32(arg + 4), rd64(arg + 8), rd64(arg + 16), rd64(arg + 24), rd64(arg + 32)) else { return -14 };
-        let _ = objs;
         // TEST_ONLY validates the fd but never waits on it (Linux: a test
         // commit does not wait for fences). NONBLOCK on a backend whose flip
         // worker waits fences (i915): the fence is staged by value and the
@@ -13329,12 +13329,14 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         let mut k = 0usize;
         for i in 0..(nobj as usize).min(32) {
             let Some(n) = rd32(counts as usize + 4 * i) else { return -14 };
+            let obj_id = rd32(objs as usize + 4 * i).unwrap_or(0);
             for _ in 0..(n as usize).min(64) {
                 let (Some(id), Some(val)) = (rd32(props as usize + 4 * k), rd64(vals as usize + 8 * k)) else { return -14 };
                 k += 1;
                 // OUT_FENCE_PTR (CRTC): the first non-null pointer is served below.
                 if id == PROP_OUT_FENCE_PTR {
-                    if out_ptr == 0 { out_ptr = val as usize; }
+                    let c = match obj_id { 1 => 0, 2 => 1, _ => 2 };
+                    if c < 2 && out_ptrs[c] == 0 { out_ptrs[c] = val as usize; }
                     continue;
                 }
                 if id != PROP_IN_FENCE_FD { continue; }
@@ -13379,49 +13381,55 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // commit is accepted. The driver signals it where the flip's event
         // is delivered; a commit that had no flip to hang it on signals it
         // here at once. A failed commit closes it and leaves -1.
-        if out_ptr != 0 {
-            if !validate_user_buf(out_ptr, 4) || !sched::uaccess::write_user(out_ptr, -1i32) {
-                drivers::drm_device_interface::clear_in_fence();
-                return -14;
+        if out_ptrs != [0, 0] {
+            for &p in out_ptrs.iter().filter(|&&p| p != 0) {
+                if !validate_user_buf(p, 4) || !sched::uaccess::write_user(p, -1i32) {
+                    drivers::drm_device_interface::clear_in_fence();
+                    return -14;
+                }
             }
             if !test_only {
                 const EFD_CLOEXEC: u64 = 0x8_0000;
-                let efd_msg = make_vfs_msg(vfs::VFS_EVENTFD, &[0u64, EFD_CLOEXEC]);
-                let efd = vfs_reply_val(&vfs::handle(&efd_msg, pid));
-                if efd < 0 {
-                    drivers::drm_device_interface::clear_in_fence();
-                    return efd;
-                }
-                let token = drivers::sync_file::new_token();
-                vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_SYNC_FILE, token, user_backtrace(frame_ptr));
-                let slot = match vfs::vfs_get_node_kind(pid, efd as usize) {
-                    Some(vfs::VnodeKind::EventFd { slot }) => slot,
-                    _ => {
-                        let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
-                        let _ = vfs::handle(&close_msg, pid);
-                        drivers::drm_device_interface::clear_in_fence();
-                        return -22;
-                    }
-                };
                 fn out_fence_signal(token: u64) -> bool { vfs::eventfd_slot_signal_unref(token as usize) }
                 drivers::drm_device_interface::set_out_fence_signaller(out_fence_signal);
-                vfs::eventfd_slot_ref(slot);
-                drivers::drm_device_interface::stage_out_fence(slot as u64);
-                let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
-                let rc = vfs_reply_val(&vfs::handle(&msg, pid));
-                if let Some(s) = drivers::drm_device_interface::unstage_out_fence() {
-                    vfs::eventfd_slot_signal(s as usize);
-                    vfs::eventfd_slot_unref(s as usize);
+                let mut efds = [-1isize; 2];
+                let mut err = 0isize;
+                for c in 0..2 {
+                    if out_ptrs[c] == 0 { continue; }
+                    let efd_msg = make_vfs_msg(vfs::VFS_EVENTFD, &[0u64, EFD_CLOEXEC]);
+                    let efd = vfs_reply_val(&vfs::handle(&efd_msg, pid));
+                    if efd < 0 { err = efd; break; }
+                    efds[c] = efd;
+                    let slot = match vfs::vfs_get_node_kind(pid, efd as usize) {
+                        Some(vfs::VnodeKind::EventFd { slot }) => slot,
+                        _ => { err = -22; break; }
+                    };
+                    vfs::eventfd_slot_ref(slot);
+                    // The fd is noted with the flip fence's id: until it signals, the fd
+                    // is a PENDING fence as an IN_FENCE_FD / FENCE_FD_IN / SYNC_IOC_MERGE operand.
+                    let fid = drivers::drm_device_interface::stage_out_fence(c, slot as u64);
+                    vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fid, user_backtrace(frame_ptr));
                 }
-                if rc < 0 {
-                    let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
-                    let _ = vfs::handle(&close_msg, pid);
-                    return rc;
+                let rc = if err != 0 { err } else {
+                    let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+                    vfs_reply_val(&vfs::handle(&msg, pid))
+                };
+                drivers::drm_device_interface::signal_staged_out_fences();
+                let mut bad = rc < 0;
+                if !bad {
+                    for c in 0..2 {
+                        if efds[c] >= 0 && !sched::uaccess::write_user(out_ptrs[c], efds[c] as i32) { bad = true; }
+                    }
                 }
-                if !sched::uaccess::write_user(out_ptr, efd as i32) {
-                    let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efd as u64]);
-                    let _ = vfs::handle(&close_msg, pid);
-                    return -14;
+                if bad {
+                    for c in 0..2 {
+                        if efds[c] >= 0 {
+                            let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efds[c] as u64]);
+                            let _ = vfs::handle(&close_msg, pid);
+                            let _ = sched::uaccess::write_user(out_ptrs[c], -1i32);
+                        }
+                    }
+                    return if rc < 0 { rc } else { -14 };
                 }
                 return rc;
             }
