@@ -274,6 +274,17 @@ fn tcp_progress(sid: Sid) -> Option<usize> {
     if busy { Some(bytes) } else { None }
 }
 
+/// Whether stack `sid` holds a live TCP connection with bytes its owner has not read yet. Such
+/// bytes are lost with the stack, and a reader that is merely starved makes no "progress": the
+/// no-progress grace must not apply to them (only the hard cap does).
+fn has_unread(sid: Sid) -> bool {
+    use smoltcp::socket::{tcp, AnySocket};
+    let st = crate::STACKS[sid as usize].lock();
+    let Some(s) = st.as_ref() else { return false };
+    s.socket_set.iter().any(|(_, sock)| tcp::Socket::downcast(sock).map_or(false, |t|
+        !matches!(t.state(), tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait) && t.recv_queue() > 0))
+}
+
 fn x_sids_peers(x: &Dying) -> Vec<Sid> {
     x.sids.iter().copied().chain(x.peers.iter().map(|&(_, s)| s)).collect()
 }
@@ -313,7 +324,9 @@ fn finish_dying(force: bool) {
                     d[i].mark = sum;
                     d[i].deadline = (now + REAP_GRACE_TICKS).min(d[i].hard);
                 }
-                busy = any && now < d[i].deadline;
+                // A reader that has not drained its bytes keeps the stacks to the hard cap.
+                let unread = x_sids_peers(&d[i]).into_iter().any(has_unread);
+                busy = any && (now < d[i].deadline || (unread && now < d[i].hard));
             }
             if busy { i += 1; } else { out.push(d.swap_remove(i)); }
         }

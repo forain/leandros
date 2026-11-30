@@ -188,6 +188,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
     // them on every host address. `adopt` skips stacks of other namespaces
     // (listen::stacks_for) and is a no-op with none.
     let _ = crate::listen::adopt(sid);
+    let _ = (crate::udpany::adopt(sid), crate::icmpany::adopt(sid));
 }
 
 /// Take from `tx` the frames a stack built for one of its own interface

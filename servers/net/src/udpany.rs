@@ -40,7 +40,7 @@ static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; M
 /// (`adopt`). Leaf lock, taken after MIRRORS when both are needed.
 /// (port, family): an AF_INET server's mirrors never hear v6 datagrams, nor a V6ONLY
 /// AF_INET6 server's v4 ones.
-static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>)>> = Mutex::new(crate::latestack::Registry::new());
+static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16)>> = Mutex::new(crate::latestack::Registry::new());
 
 /// Stack `sid` was just built (wifi0, once its MAC is known): give every
 /// wildcard server a mirror there. Returns how many it carries. Caller
@@ -54,9 +54,9 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = PORTS.lock().snapshot();
     // The commit below checks, under MIRRORS, that the server still is one;
     // from then on `release`/`collapse` own the mirror like any other.
-    crate::latestack::adopt(&snap, |_| true,
+    crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
         |ofd, pf| {
-            let (port, fam) = *pf;
+            let (port, fam, _) = *pf;
             let h = {
                 let mut stack = stack_for(sid);
                 let Some(s) = stack.as_mut() else { return false };
@@ -117,8 +117,8 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         hs[sid as usize] = Some(s.socket_set.add(socket));
     }
     MIRRORS.lock().insert(ofd, hs);
-    // Only netns 0's servers follow a late NIC stack (`adopt`).
-    if ns == 0 { PORTS.lock().register(ofd, (port, fam)); }
+    // A stack built later in the namespace (wifi0, a veth) takes the server over (`adopt`).
+    PORTS.lock().register(ofd, (port, fam, ns));
 }
 
 /// The socket is gone (its last holder let go): remove the mirrors (the

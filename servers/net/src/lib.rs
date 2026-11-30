@@ -3642,6 +3642,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
     // A stack built after sockets that belong on every stack (wifi0: the
     // MAC comes late) takes them over; at boot there are none yet.
     let (nl, nu) = (listen::adopt(sid), udpany::adopt(sid));
+    let _ = icmpany::adopt(sid);
 
     iface::serial(&[b"[NET] ", nif.name().as_bytes(), b": stack up (", nif.driver().as_bytes(),
                     if prelease { b", 10.0.2.15/24 until the lease)\r\n" as &[u8] } else { b")\r\n" }]);
@@ -4620,11 +4621,14 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
     if domain == AF_NETLINK { nlsock::create(tbl.socks[slot].ofd, sched::tgid_of(pid), sched::ns::netns_of(pid), protocol); }
     // A raw ICMPv6 socket receives every echo and error message without having sent first (traceroute6 reads
     // Time Exceeded from one it never wrote to): bind a wildcard socket on the stack of the default route.
-    if domain == AF_INET6 && sock_type & 0xf == SOCK_RAW && protocol == IPPROTO_ICMPV6 {
+    // A raw IPv4 ICMP socket likewise (Linux raw sockets receive from socket() on).
+    if sock_type & 0xf == SOCK_RAW && ((domain == AF_INET6 && protocol == IPPROTO_ICMPV6) || (domain == AF_INET && protocol == IPPROTO_ICMP)) {
         drop(tbls);
         let ns = sched::ns::netns_of(pid);
-        let dflt = IpAddress::Ipv6(smoltcp::wire::Ipv6Address::new(0x2000, 0, 0, 0, 0, 0, 0, 1));
-        if let Some(sid) = iface::route_select(ns, dflt) {
+        let dflt = if domain == AF_INET6 { IpAddress::Ipv6(smoltcp::wire::Ipv6Address::new(0x2000, 0, 0, 0, 0, 0, 0, 1)) }
+                   else { IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(192, 0, 2, 1)) };
+        // No default route: the namespace's first stack still hears its own traffic.
+        if let Some(sid) = iface::route_select(ns, dflt).or_else(|| iface::ns_sids(ns).first().copied()) {
             let mut stack = stack_for(sid);
             let mut made = None;
             if let Some(s) = stack.as_mut() {
@@ -6310,7 +6314,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let mut socket = icmp::Socket::new(rx_buffer, tx_buffer);
             let ttl = sock_opts(ofd).ttl;
             if ttl != 0 { socket.set_hop_limit(Some(ttl)); }
-            let raw6 = sock_domain == AF_INET6 && sock_is_raw;
+            let raw6 = sock_is_raw;
             if socket.bind(if raw6 { icmp::Endpoint::Raw } else { icmp::Endpoint::Ident(ident) }).is_err() { return err_reply(-22); }
             let socket_handle = s.socket_set.add(socket);
             let result = s.socket_set.get_mut::<icmp::Socket>(socket_handle).send_slice(&data, dest_ip);
@@ -6365,7 +6369,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // A raw ICMPv6 socket was bound on the default route's stack at socket(); a destination on another
             // stack (::1, a scoped link-local) moves it there.
             let (mut sid, mut socket_handle) = (sid, socket_handle);
-            if sock_domain == AF_INET6 && sock_is_raw {
+            if sock_is_raw {
                 if let Some(sid2) = iface::route_select(sock_netns(pid, slot), dest_ip) {
                     // The socket already has a mirror on that stack (`icmpany`): it becomes the primary.
                     let mut promoted = false;

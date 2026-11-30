@@ -499,6 +499,16 @@ impl<'a> Socket<'a> {
                     | Icmpv6Repr::ParamProblem { .. },
                 ),
             ) => true,
+            #[cfg(feature = "proto-ipv4")]
+            (
+                &Endpoint::Raw,
+                &IcmpRepr::Ipv4(
+                    Icmpv4Repr::EchoRequest { .. }
+                    | Icmpv4Repr::EchoReply { .. }
+                    | Icmpv4Repr::DstUnreachable { .. }
+                    | Icmpv4Repr::TimeExceeded { .. },
+                ),
+            ) => true,
             _ => false,
         }
     }
