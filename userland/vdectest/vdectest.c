@@ -559,7 +559,9 @@ static void test_stateless(void) {
     int i = dqbuf(fd, CAPMP, &b, &used);
     CHECK(i == 0 && used == 128 * 96 * 3 / 2 && verify_nv12(cm[0].p, 128, 96, 7), "frame 7 decoded through the request");
     CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && !(b.flags & V4L2_BUF_FLAG_ERROR), "OUTPUT returns");
+    printf("vdectest: DEBUG1 fd=%d req=%d mfd=%d f0=%d\n", fd, req, mfd, fcntl(0, F_GETFD));
     check_expbuf(fd, CAPMP, 0, &cm[0], 128, 96, 7);
+    printf("vdectest: DEBUG2 fd=%d req=%d f_fd=%d f_req=%d\n", fd, req, fcntl(fd, F_GETFD), fcntl(req, F_GETFD));
 
     // Reuse: REINIT returns the request to idle.
     CHECK(ioctl(req, MEDIA_REQUEST_IOC_REINIT) == 0, "REINIT of a completed request");
