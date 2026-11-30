@@ -137,21 +137,40 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
         if kms_v3d::flip_log_due(n) { log("[kms] pi-scanout: BO job wait timed out, presenting anyway\n"); }
     }
     let off = src_y as u64 * pitch as u64 + src_x as u64 * 4;
-    if crate::hvs_plane::queue(obj, phys + off, w - src_x, h - src_y, pitch, ev).is_ok() { return Ok(()); }
+    if queue_hw(obj, phys + off, w - src_x, h - src_y, pitch, ev).is_ok() { return Ok(()); }
     // Cannot scan out directly: firmware framebuffer back, copy, and finish the event now.
-    crate::hvs_plane::restore();
+    restore();
     let r = (FWCOPY.present)(phys + off, w - src_x, h - src_y, pitch);
     if ev != 0 { dri::ext_event_complete(ev, 0, sched::monotonic_ns()); }
     r
 }
 
-fn f_event(ev: u32) { crate::hvs_plane::event(ev) }
+fn f_event(ev: u32) { if pk() { crate::pi_kms::event(ev) } else { crate::hvs_plane::event(ev) } }
 fn f_busy() -> bool {
-    let b = crate::hvs_plane::busy();
+    let b = if pk() { crate::pi_kms::busy() } else { crate::hvs_plane::busy() };
     if b { crate::hvs_plane::stats::BUSY_REFUSED.fetch_add(1, Ordering::Relaxed); }
     b
 }
-fn f_wait(timeout_ns: u64) -> bool { crate::hvs_plane::wait_idle(timeout_ns) }
+fn f_wait(timeout_ns: u64) -> bool { if pk() { crate::pi_kms::wait_idle(timeout_ns) } else { crate::hvs_plane::wait_idle(timeout_ns) } }
+
+/// `pi.kms=1` took over: flips go through `pi_kms` instead of `hvs_plane`.
+static PIKMS_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn pk() -> bool { PIKMS_ON.load(Ordering::Acquire) }
+fn restore() { if pk() { crate::pi_kms::restore() } else { crate::hvs_plane::restore() } }
+fn queue_hw(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result<(), DriverError> {
+    if pk() {
+        let r = crate::pi_kms::queue(obj, phys, w, h, pitch, ev);
+        if r.is_err() { crate::pi_kms::proc::COPY_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+        r
+    } else { crate::hvs_plane::queue(obj, phys, w, h, pitch, ev) }
+}
+fn pk_flip(obj: u32, phys: u64, w: u32, h: u32, pitch: u32) -> Result<(), DriverError> { queue_hw(obj, phys, w, h, pitch, 0) }
+fn pk_mode() -> (u32, u32, u32) { crate::pi_kms::mode() }
+fn pk_frame() -> (u32, u64) { crate::pi_kms::frame() }
+fn pk_vbl(on: bool) -> bool { crate::pi_kms::vblank_enable(on) }
+
+static PIKMS: Sink = Sink { name: "pikms", mode: pk_mode, present: hvs_never_copy, flip: Some(pk_flip) };
+static PIKMS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: Some(pk_frame), wait_frame: None, vblank_enable: Some(pk_vbl), queue_fenced: None };
 
 static HVS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None };
 
@@ -199,7 +218,7 @@ fn present(token: u32, src_x: u32, src_y: u32, _rects: Option<&[(i32, i32, i32, 
         if flip(obj, phys + off, w - src_x, h - src_y, pitch).is_ok() { return Ok(()); }
         // This frame (or the HVS) cannot scan out directly: show the firmware framebuffer again
         // and copy into it.
-        crate::hvs_plane::restore();
+        restore();
         return (FWCOPY.present)(phys + off, w - src_x, h - src_y, pitch);
     }
     (sink.present)(phys + off, w - src_x, h - src_y, pitch)
@@ -216,13 +235,16 @@ static BACKEND: KmsBackend = KmsBackend {
     fb_create,
     fb_destroy,
     present,
-    console_restore: Some(crate::hvs_plane::restore),
+    console_restore: Some(restore),
 };
 
 /// Choose a sink and register the backend. Called once, when the v3d probe armed the GPU.
 pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     let chosen: Option<&'static Sink> = if let Some((w, h)) = kms_v3d::parse_headless(cmdline) {
         if headless_init(w, h) { Some(&HEADLESS) } else { None }
+    } else if crate::pi_kms::init(cmdline, serror_check).is_some() {
+        PIKMS_ON.store(true, Ordering::Release);
+        Some(&PIKMS)
     } else if crate::hvs_plane::init(cmdline, serror_check).is_some() {
         Some(&HVS)
     } else if crate::framebuffer::get_hardware_fb_info().is_some() {
@@ -236,6 +258,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     };
     SINK.store(s as *const Sink as *mut Sink, Ordering::Release);
     if core::ptr::eq(s, &HVS) { gpu_kms::register_flip(&HVS_FLIP); }
+    if core::ptr::eq(s, &PIKMS) { gpu_kms::register_flip(&PIKMS_FLIP); }
     gpu_kms::register(&BACKEND);
     let (w, h, hz) = (s.mode)();
     log(&alloc::format!("[kms] pi-scanout registered sink={} {}x{}@{}\n", s.name, w, h, hz));
