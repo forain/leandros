@@ -216,6 +216,8 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
             match dl_word(w) { DLIST_FREE => free += 1, 0 => zero += 1, _ => { if (other as usize) < 4 { first_other[other as usize] = w; } other += 1; } }
         }
         log(&format!("[pikms] dlist RAM {}..{}: free={} zero={} other={} first_other_at={:?} words@2048={:08x} {:08x}\n", 2048, hi, free, zero, other, first_other, dl_word(2048), dl_word(2049)));
+        let row = |a: usize| (0..10).map(|i| format!("{:08x}", dl_word(a + i))).collect::<Vec<_>>().join(" ");
+        log(&format!("[pikms] dlist@2048: {}\n[pikms] dlist@2058: {}\n[pikms] dlist@2068: {}\n", row(2048), row(2058), row(2068)));
         return fail("no free dlist RAM");
     };
     alloc.free(p0);
