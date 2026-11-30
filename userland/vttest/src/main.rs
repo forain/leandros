@@ -2022,14 +2022,14 @@ unsafe fn t_emu_sgr() -> bool {
 }
 
 /// SGR 2 (dim), 4 (underline), 5 (blink) and their resets, SGR 0, and DECTCEM.
-/// Linux colour console rendering: dim darkens the foreground, underline is
+/// Linux colour console rendering: dim is the dark-grey halfcolor (wins over underline), underline is
 /// the cyan `vt.underline` colour, blink is a bright background.
 unsafe fn t_emu_attrs() -> bool {
     let fd = open_emu_vt();
     if fd < 0 { return report(b"emu_attrs", false); }
     let cur = emu_grid(fd, b"\x1b[2mA\x1b[22mB\x1b[4mC\x1b[24mD\x1b[5mE\x1b[25mF\x1b[2;4;5mG\x1b[0mH\x1b[5;44mI\x1b[0m");
     let mut ok = cur.is_some() && CURSOR_VIS;
-    let want_fg: [u32; 9] = [0x7F7F7F, 0xFFFFFF, 0x00CDCD, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0x00CDCD, 0xFFFFFF, 0xFFFFFF];
+    let want_fg: [u32; 9] = [0x7F7F7F, 0xFFFFFF, 0x00CDCD, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0x7F7F7F, 0xFFFFFF, 0xFFFFFF];
     let want_bg: [u8; 9] = [0, 0, 0, 0, 8, 0, 8, 0, 12];
     for c in 0..9 {
         if gfg(0, c) != want_fg[c] || gbg(0, c) != want_bg[c] { ok = false; }

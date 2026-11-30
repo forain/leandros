@@ -788,8 +788,9 @@ fn sgr_resolve(sfg: u32, sbg: u8, bold: bool, rev: bool, dim: bool, ul: bool, bl
     let mut f = sfg;
     if bold { for i in 0..8 { if f == SGR_BASE[i] { f = SGR_BRIGHT[i]; break; } } }
     // Linux's console on a colour display: underline is the `vt.underline`
-    // colour (cyan), half-bright darkens the foreground.
-    if ul { f = SGR_BASE[6]; } else if dim { f = (f >> 1) & 0x7F7F7F; }
+    // colour (cyan), half-bright is the `vc_halfcolor` (index 8, dark grey); half-bright wins over underline.
+    if ul { f = SGR_BASE[6]; }
+    if dim { f = SGR_BRIGHT[0]; }
     let (f, b) = if rev { (palette(sbg), nearest256(f)) } else { (f, sbg) };
     // Blink is the bright-background bit, as Linux's fbcon renders it.
     (f, if blink && b < 8 { b + 8 } else { b })
