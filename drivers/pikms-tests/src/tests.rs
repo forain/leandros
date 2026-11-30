@@ -53,6 +53,22 @@ fn walks_the_measured_firmware_list() {
 }
 
 #[test]
+fn walks_the_list_measured_on_the_first_pi() {
+    // ch0 @672 on a booted Pi 5: plane (NEXT 32), padding, then a not-valid 0x20000000 entry.
+    let mut l = vec![0xb0b0_b0b0u32; 96];
+    l[..8].copy_from_slice(&[0x600c_c007, 0, 0x0000_fff0, 0x0437_077f, 0x8000_002d, 0, 0x3f40_0000, 0x1e00]);
+    l[32] = 0x2000_0000;
+    l[64] = 0x2000_0000;
+    let li = walk(&l).unwrap();
+    assert_eq!((li.n, li.total), (1, 32));
+    let p = primary_of(&li).unwrap();
+    assert_eq!((p.src_w, p.src_h, p.phys, p.pitch), (1920, 1080, 0x3f40_0000, 7680));
+    // ch1 @0: END first (filter table follows), then a real list at 32: the head decides.
+    let c1 = [0x8000_0000u32, 0x07eb_fc00, 0x07e3_edf8];
+    assert_eq!(walk(&c1).unwrap().n, 0);
+}
+
+#[test]
 fn walk_rejects_bad_lists() {
     assert_eq!(walk(&[0x6000_c007]), Err(WalkError::BadNext));
     assert_eq!(walk(&[0x0000_0000; 4]), Err(WalkError::Invalid));

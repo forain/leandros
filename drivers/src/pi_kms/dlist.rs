@@ -50,7 +50,13 @@ pub fn walk(words: &[u32]) -> Result<ListInfo, WalkError> {
     loop {
         let c0 = *words.get(at).ok_or(WalkError::NoEnd)?;
         if c0 & CTL0_END != 0 { li.total = at + 1; return Ok(li); }
-        if c0 & CTL0_VALID == 0 { return Err(WalkError::Invalid); }
+        if c0 & CTL0_VALID == 0 {
+            // Measured: after the firmware's plane comes a not-valid entry (0x20000000, NEXT 32)
+            // instead of END, then free-space padding. Whatever follows a valid plane is the
+            // firmware's tail; stop there (it is never copied into our lists).
+            if li.n > 0 { li.total = at; return Ok(li); }
+            return Err(WalkError::Invalid);
+        }
         let next = ((c0 & CTL0_NEXT_MASK) >> CTL0_NEXT_SHIFT) as usize;
         if next < PLANE_WORDS || at + next >= words.len().min(MAX_WORDS) { return Err(WalkError::BadNext); }
         if li.n == MAX_PLANES { return Err(WalkError::TooManyPlanes); }
