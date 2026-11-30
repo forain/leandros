@@ -3,17 +3,20 @@
 
 The module-API self test (kernel/src/ktest.rs t_kmodkapi: the kapi_* exports, registry records, gates) runs in the
 kernel when `ktest=kmodkapi` is on the command line. This boots a clone of the Limine image with that knob and
-requires `[KTEST] kmodkapi PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` tick warning.
+requires `[KTEST] {KT} PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` tick warning.
 Opt-in suite (`runtests.py <arch> kmodkapi --suite kmodkapi`), not in the default run.
 Usage: LEANDROS_RUN_ID=<lane> python3 kmodkapitest.py [aarch64|x86_64]
 """
-import os, shutil, subprocess, sys, tempfile, time
+import os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import imgclone
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+
+
+KT = os.environ.get("KTEST_NAME", "kmodkapi")
 
 
 def drv(*args, timeout=200, env=None):
@@ -39,9 +42,9 @@ def main():
                          (os.path.join(REPO, f"f2fs-data0-{arch}.img"), root)):
             if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
                 imgclone.clone_file(src, dst)
-        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, "ktest=kmodkapi"], capture_output=True, text=True)
+        r = subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), img, f"ktest={KT}"], capture_output=True, text=True)
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
-        env.update({"LEANDROS_RUN_ID": f"{caller}-kmodkapi" if caller else "kmodkapi",
+        env.update({"LEANDROS_RUN_ID": f"{caller}-{KT}" if caller else KT,
                     "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
         rc, out = drv("start", arch, timeout=400, env=env)
         check("boot", rc == 0, out[-200:])
@@ -49,18 +52,24 @@ def main():
         end = time.time() + 240
         while time.time() < end:
             _, log = drv("log", timeout=60, env=env)
-            if "[KTEST] kmodkapi PASS" in log or "[KTEST] kmodkapi FAIL" in log or "[WDOG]" in log:
+            # The driver's accumulated log lags/loses lines; QEMU's own serial file is complete.
+            try:
+                with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as f:
+                    log = f.read().decode("latin1")
+            except OSError:
+                pass
+            if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
                 break
             time.sleep(5)
-        fails_in_log = [l for l in log.splitlines() if "[KTEST]" in l and "FAIL" in l]
-        check("kmodkapi PASS line", "[KTEST] kmodkapi PASS" in log, "; ".join(fails_in_log[:3]) or log[-200:])
+        fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]
+        check(f"{KT} PASS line", f"[KTEST] {KT} PASS" in log, "; ".join(fails_in_log[:3]) or log[-200:])
         check("no failed check", not fails_in_log, "; ".join(fails_in_log[:3]))
         check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
     finally:
         try: drv("stop", timeout=60, env=env)
         except Exception: pass
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"kmodkapitest {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
+    print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
     return 1 if fails else 0
 
 

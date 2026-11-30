@@ -21,14 +21,28 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 11] = ["irqctx", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 8] = ["memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
+const EXTRA: [&str; 9] = ["sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
 
-/// UART only (`arch_serial_putc`), never the framebuffer console: a console
+/// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
 /// printing while another CPU initialises the GPU under `VIRTIO_GPU` would
 /// make that CPU's own `[GPU]` diagnostics drain these lines into a flush
 /// that needs the lock it holds (seen on x86_64 TCG during development).
-fn log(s: &str) { drivers::pci::serial_debug(s); }
+///
+/// Bytes go out through the PATIENT putc (process-context bound, 200 ms, own latch), not `serial_debug`'s
+/// IRQ-context putc: that one waits 5 ms for the UART and then latches TX_WEDGED, dropping every byte until
+/// the host reader catches up. A test thread prints a burst of lines ~1 ms apart, and the QEMU chardev socket
+/// takes only ~280 bytes before the host reader must be scheduled, so on a loaded host the rest of the run
+/// (up to and including `[KTEST] ... PASS`) vanished while the thread ran to completion (lane sleepwake:
+/// the "kthread never wakes" stall of `ktest=kmodkapi`).
+fn log(s: &str) {
+    for &b in s.as_bytes() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe { arch_x86_64::putc_patient(b); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { arch_aarch64::uart::putc_patient(b); }
+    }
+}
 macro_rules! say { ($($a:tt)*) => { log(&format!("[KTEST] {}\n", format!($($a)*))) }; }
 
 struct T { name: &'static str, fails: u32, skipped: bool }
@@ -79,6 +93,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kmodwin" => t_kmodwin(),
             "kmodload" => t_kmodload(),
             "kmodkapi" => t_kmodkapi(),
+            "sleepstress" => t_sleepstress(),
             "pci" => t_pci(),
             "msi" => t_msi(),
             "firmware" => t_firmware(fw.as_deref()),
@@ -423,6 +438,54 @@ fn t_kthread() -> T {
     kthread::msleep(25);
     let dt = now() - a;
     t.check(dt >= 25_000_000 && dt < 500_000_000, &format!("msleep(25) slept {} us", dt / 1000));
+    t
+}
+
+// ── sleepstress ─────────────────────────────────────────────────────────────
+
+/// Timed sleepers loop `msleep` on several threads; the test thread watches (busy-waiting, so
+/// the watchdog itself never depends on a timed sleep) that every sleeper keeps making progress
+/// and reports the stuck one with its scheduler state.
+fn t_sleepstress() -> T {
+    let mut t = T::new("sleepstress");
+    const N: usize = 6;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr: Arc<Vec<AtomicU64>> = Arc::new((0..N).map(|_| AtomicU64::new(0)).collect());
+    let mut ths = Vec::new();
+    for i in 0..N {
+        let (st, c) = (stop.clone(), ctr.clone());
+        match kthread::spawn("ktest-sleeper", move || {
+            while !st.load(Ordering::Acquire) {
+                kthread::msleep(1 + (i as u64 % 3) * 3);
+                c[i].fetch_add(1, Ordering::AcqRel);
+            }
+        }) { Some(th) => ths.push(th), None => t.check(false, "spawn") }
+    }
+    say!("sleepstress: spawned {}", ths.len());
+    let start = now();
+    let mut last = [0u64; N];
+    let mut last_t = [start; N];
+    let mut stuck = 0;
+    while now() - start < 2_000_000_000 {
+        // Busy-wait without holding IRQs masked (a kthread runs masked): the tick watchdog must keep seeing ticks.
+        let t0 = now();
+        while now() - t0 < 20_000_000 { kthread::cond_resched(); core::hint::spin_loop(); }
+        if (now() - start) / 1_000_000_000 != (now() - start - 20_000_000) / 1_000_000_000 { say!("sleepstress: t+{}s counters {:?}", (now() - start) / 1_000_000_000, ctr.iter().map(|c| c.load(Ordering::Acquire)).collect::<Vec<_>>()); }
+        for i in 0..ths.len() {
+            let v = ctr[i].load(Ordering::Acquire);
+            if v != last[i] { last[i] = v; last_t[i] = now(); }
+            else if now() - last_t[i] > 500_000_000 {
+                stuck += 1;
+                let b = sched::task_brief(ths[i].pid());
+                say!("sleepstress: STUCK sleeper {} pid {} after {} sleeps, state {:?} blocked_on {:x?} cpu {:?}", i, ths[i].pid(), v,
+                     b.as_ref().map(|b| b.state as char), b.as_ref().and_then(|b| b.blocked_on), b.as_ref().and_then(|b| b.on_cpu));
+                last_t[i] = u64::MAX / 2;
+            }
+        }
+    }
+    t.check(stuck == 0, &format!("no sleeper stalled ({} stuck)", stuck));
+    stop.store(true, Ordering::Release);
+    for th in &ths { if !th.join_timeout(1_000_000_000) { say!("sleepstress: pid {} did not exit", th.pid()); } }
     t
 }
 
