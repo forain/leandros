@@ -230,7 +230,7 @@ fn play_phy(p: &Port, tmds: u64) {
 /// Everything after the HVS channel is running with a valid list: clocks, reset, PHY, HDMI
 /// timings, pixelvalve, CSC, video on, scheduler mode, AVI InfoFrame, FIFO recenter. Err names the
 /// step that failed to come up.
-pub fn enable(p: &Port, pv: usize, mode: &Mode, ppc: u32, sink_hdmi: bool, tmds_hz: u64) -> Result<(), &'static str> {
+pub fn enable(p: &Port, pv: usize, mode: &Mode, ppc: u32, sink_hdmi: bool, tmds_hz: u64, pv_ctl: u32) -> Result<(), &'static str> {
     set_clocks(&clk::plan(tmds_hz));
     // vc5_hdmi_reset + pre_crtc_configure
     reset_pulse(p);
@@ -263,7 +263,7 @@ pub fn enable(p: &Port, pv: usize, mode: &Mode, ppc: u32, sink_hdmi: bool, tmds_
     pv_wr(pv, 0x18, vb);
     pv_wr(pv, PV_MUX_CFG, timing::PV_MUX_NO_SWAP);
     pv_wr(pv, PV_PIPE_INIT_CTRL, timing::PV_PIPE_INIT);
-    pv_wr(pv, PV_CONTROL, timing::pv_control());
+    pv_wr(pv, PV_CONTROL, timing::pv_control(pv_ctl));
     pv_wr(pv, PV_CONTROL, pv_rd(pv, PV_CONTROL) | PV_CONTROL_EN);
     // pre_crtc_enable: CSC (RGB), FIFO
     let lim = timing::limited_range(mode);

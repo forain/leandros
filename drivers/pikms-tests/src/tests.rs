@@ -314,13 +314,12 @@ mod modeset {
     }
 
     #[test]
-    fn pv_control_fifo_level() {
-        // 64-byte FIFO minus 3 * 6 pixels of latency = 46, low 6 bits at 20:15, nothing above.
-        let c = timing::pv_control();
-        assert_eq!((c >> 15) & 0x3f, 46);
-        assert_eq!((c >> 25) & 3, 0);
-        assert_eq!(c & 1, 0, "EN is set separately");
-        assert_ne!(c & 2, 0, "FIFO_CLR");
+    fn pv_control_keeps_the_firmware_value() {
+        // Measured firmware PV0_CONTROL 0x07174001: EN cleared, FIFO_CLR set, everything else kept.
+        let c = timing::pv_control(0x0717_4001);
+        assert_eq!(c, 0x0717_4002);
+        assert_eq!((c >> 15) & 0x3f, 46, "FIFO level 46");
+        assert_eq!((c >> 2) & 3, 0, "CLK_SELECT 0");
     }
 
     #[test]

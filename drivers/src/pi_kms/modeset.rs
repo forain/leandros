@@ -15,6 +15,8 @@ pub struct Ms {
     cur: Mode,
     edid: edid::Edid,
     sink_hdmi: bool,
+    /// The firmware's PV_CONTROL, the template of every modeset.
+    pv_ctl: u32,
     notified: bool,
     count: u32,
 }
@@ -52,8 +54,8 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
     let ppc = ppc_hint.unwrap_or(2);
     let Some(port) = hdmi::map_port(0, hd) else { log("[pikms] modeset: ioremap of the hdmi0 blocks failed\n"); return };
     log(&format!("[pikms] modeset fw hdmi0: {}\n", port.summary()));
-    log(&format!("[pikms] modeset fw pv0: control={:#x} vcontrol={:#x} horza={:#x} horzb={:#x} verta={:#x} vertb={:#x} mux={:#x} ppc={}\n",
-        pv_rd(PV_CONTROL), pv_rd(PV_V_CONTROL), pv_rd(0x0c), pv_rd(0x10), pv_rd(0x14), pv_rd(0x18), pv_rd(0x34), ppc));
+    log(&format!("[pikms] modeset fw pv0: control={:#x} vcontrol={:#x} horza={:#x} horzb={:#x} verta={:#x} vertb={:#x} mux={:#x} hact_act={:#x} pipe_init={:#x} stat={:#x} ppc={}\n",
+        pv_rd(PV_CONTROL), pv_rd(PV_V_CONTROL), pv_rd(0x0c), pv_rd(0x10), pv_rd(0x14), pv_rd(0x18), pv_rd(0x34), pv_rd(0x30), pv_rd(0x94), pv_rd(0x2c), ppc));
     let pix = crate::hdmi_probe::PORT_PIX_KHZ[0].load(Ordering::Relaxed);
     let boot = boot_mode_of(&boot_t, ppc, pix);
     let raw = hdmi::read_edid(0);
@@ -74,7 +76,7 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
         None => log("[pikms] boot mode not recognised: no way back to it, modesets limited to the EDID list\n") }
     let cur = boot.unwrap_or_else(|| e.modes.first().copied().unwrap_or_default());
     *proc::MODES.lock() = names.join(" ");
-    *MS.lock() = Some(Ms { port, ppc, boot, cur, edid: e, sink_hdmi, notified: false, count: 0 });
+    *MS.lock() = Some(Ms { port, ppc, boot, cur, edid: e, sink_hdmi, pv_ctl: pv_rd(PV_CONTROL), notified: false, count: 0 });
     if let Some(list) = opt(cmdline, "pi.kms.modetest") {
         let seq: Vec<(u32, u32)> = list.split(',').filter_map(|t| { let (w, h) = t.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).collect();
         let delay: u64 = opt(cmdline, "pi.kms.modetest.delay").and_then(|v| v.parse().ok()).unwrap_or(40);
@@ -142,7 +144,7 @@ fn hw_modeset(ms: &Ms, m: &Mode, head: usize) -> Result<(), &'static str> {
     wr(c0, 1 << 30);
     wr(ch(0, CH_CTRL1), rd(ch(0, CH_CTRL1)) & !1);
     wr(c0, CTRL0_ENB | (((m.hdisplay - 1) & 0x1fff) << 16) | ((m.vdisplay - 1) & 0x1fff));
-    hdmi::enable(p, pv, m, ms.ppc, ms.sink_hdmi, m.tmds_hz())?;
+    hdmi::enable(p, pv, m, ms.ppc, ms.sink_hdmi, m.tmds_hz(), ms.pv_ctl)?;
     // verify: the channel runs this list, frames advance, the scheduler is active
     let f0 = p.frames();
     let t0 = sched::monotonic_ns();

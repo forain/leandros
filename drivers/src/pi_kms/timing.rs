@@ -127,18 +127,11 @@ pub fn pv_timing(mode: &Mode, ppc: u32) -> PvTiming {
 /// `PV_V_CONTROL` before VIDEN: CONTINUOUS, plus ODD_TIMING when one pixel per clock (Linux).
 pub fn pv_v_control(ppc: u32) -> u32 { 1 << 1 | if ppc == 1 { 1 << 29 } else { 0 } }
 
-/// `PV_CONTROL` for HDMI (format 24, fifo depth 64, clk select DPI/SMI/HDMI), without EN.
-pub fn pv_control() -> u32 {
-    const FIFO_DEPTH: u32 = 64;
-    const HVS_FIFO_LATENCY_PIX: u32 = 6;
-    let level = FIFO_DEPTH - 3 * HVS_FIFO_LATENCY_PIX;
-    (1 << 1) // FIFO_CLR
-        | ((level >> 6) << 25) | ((level & 0x3f) << 15)
-        | (1 << 14) // CLR_AT_START
-        | (1 << 13) // TRIGGER_UNDERFLOW
-        | (1 << 12) // WAIT_HSTART
-        | (1 << 2) // CLK_SELECT = DPI_SMI_HDMI
-}
+/// `PV_CONTROL` for a modeset: the firmware's own value (read at adopt) with EN cleared and FIFO_CLR
+/// set. Measured on the first Pi (0x07174001): format 24, FIFO level 46 (+ upper bits the Linux
+/// driver does not set), CLR_AT_START, CLK_SELECT 0 (the HDMI encoder's index in the pixelvalve's
+/// encoder list, not DPI/SMI/HDMI = 1), no WAIT_HSTART / TRIGGER_UNDERFLOW.
+pub fn pv_control(fw: u32) -> u32 { (fw & !1) | 1 << 1 }
 
 /// `PV_PIPE_INIT_CTRL`: INIT_WIDTH(1) | INIT_IDLE(1) | INIT_EN.
 pub const PV_PIPE_INIT: u32 = 1 << 8 | 1 << 4 | 1;
