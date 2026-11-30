@@ -1489,10 +1489,6 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
     // ECANCELED on the next ringed submit.
     {
         let vstream: [u32; 4] = [188, 0, 1, 0];
-        // Let the previous phase's last host answers (its hold release replays them) land
-        // before the fence is submitted: the whole-host-silent verdict counts from the last
-        // answer, and an answer racing the 10 s alive limit made this phase judge it guilty.
-        poll(core::ptr::null_mut(), 0, 2000);
         let fa = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         let inited = fa >= 0 && ctx_init_venus(fa);
         let mut ea = exec_req(EXECBUF_FENCE_FD_OUT | EXECBUF_RING_IDX, &vstream, &[], 0);
