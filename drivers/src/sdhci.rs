@@ -80,7 +80,7 @@ use crate::kenv::{mm, sched};
 /// Set once `init` returns: after that `dbg*` is a no-op. The rpi5 arm pokes the
 /// UART by physical address, valid only on the boot identity map; a runtime call
 /// (retune, error recovery, re-probe) from a user mm faults, and a fault while
-/// DEVICES is held wedges all block I/O. Runtime messages use `serial_debug`.
+/// HOST is held wedges all block I/O. Runtime messages use `serial_debug`.
 static PROBE_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Bring-up marker straight to the Pi's debug PL011, independent of the console
@@ -183,7 +183,7 @@ const SPIN_LIMIT: u32 = 20_000_000;
 /// reads on BCM2712), otherwise leaves the CPU deaf for that long — the
 /// `[WDOG] cpuN took no timer tick for ~12 s` seen on the Pi under heavy SD
 /// traffic. Same contract as `virtio_blk::irq_window_if_masked`: never a task
-/// switch (the caller may hold `DEVICES`), never in IRQ context, and boot-time
+/// switch (the caller may hold `HOST`), never in IRQ context, and boot-time
 /// requests (pid 0, before the scheduler) stay fully masked.
 #[inline]
 fn tick_window() {
@@ -340,7 +340,7 @@ const TM_MULTI_BLOCK:    u16 = 1 << 5;
 const CMD_TYPE_ABORT:    u16 = 0b11 << 6;
 
 /// Sectors per multi-block command, and so the most I/O done under one
-/// `DEVICES` hold: 128 x 512 B = 64 KiB.
+/// `HOST` hold: 128 x 512 B = 64 KiB.
 const MULTI_MAX_SECTORS: usize = 128;
 /// Blocks (4 KiB) per multi-block command.
 const MULTI_MAX_BLOCKS: usize = MULTI_MAX_SECTORS / SECTORS_PER_BLOCK;
@@ -523,7 +523,7 @@ static BOUNCE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomic
 static TABLE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Allocate the bounce buffer and descriptor page below 4 GiB. False = no DMA.
-/// Largest span (4 KiB blocks) one `DEVICES` hold may issue.
+/// Largest span (4 KiB blocks) one `HOST` hold may issue.
 fn span_max_blocks() -> usize {
     if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Relaxed) { DMA_MAX_BLOCKS } else { MULTI_MAX_BLOCKS }
 }
@@ -680,6 +680,7 @@ const MAX_BLK_DEVICES: usize = 8;
 
 // ── Register access ───────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy)]
 struct SdhciDevice {
     base: usize, // HHDM virtual address
     high_capacity: bool,
@@ -2351,11 +2352,10 @@ fn card_capacity_from_csd(csd: &[u32; 4]) {
 /// vdb and `[p2 start, + fs)` on the whole card.
 pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
     let fs = ROOT_FS_BYTES.load(Ordering::Relaxed);
-    let devs = DEVICES.lock();
-    let root = devs.get(1)?.as_ref()?;
+    let (root, whole) = { let d = DEVICES.lock(); ((*d.get(1)?)?, d.get(WHOLE_IDX).copied().flatten().is_some()) };
     match idx {
         1 => Some((0, if fs == 0 { u64::MAX } else { fs })),
-        WHOLE_IDX if devs.get(WHOLE_IDX)?.is_some() =>
+        WHOLE_IDX if whole =>
             Some((root.partition_offset * BLOCK_SIZE as u64, if fs == 0 { u64::MAX / 2 } else { fs })),
         _ => None,
     }
@@ -2375,7 +2375,7 @@ fn whole_write_blocked(dev_idx: usize, blk: u64, n: u64) -> bool {
 }
 
 pub fn is_whole_card(idx: usize) -> bool {
-    idx == WHOLE_IDX && matches!(DEVICES.lock().get(idx), Some(Some(_)))
+    idx == WHOLE_IDX && dev_at(idx).is_some()
 }
 
 /// MBR partition 1 if it is FAT32 (0x0b/0x0c) and 4 KiB-aligned:
@@ -2556,9 +2556,51 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
 
 // ── Global device table ───────────────────────────────────────────────────────
 
+/// Descriptor table only: written once by `init`, then read in short holds
+/// whose callers copy the entry out (`dev_at`). It never covers register
+/// access or I/O.
 static DEVICES: Mutex<[Option<SdhciDevice>; MAX_BLK_DEVICES]> =
     Mutex::new([const { None }; MAX_BLK_DEVICES]);
 static DEVICE_COUNT: Mutex<usize> = Mutex::new(0);
+
+/// Serializes the one controller: registers, signal enables, the ADMA bounce
+/// buffer and table, retune and `LAST_FAIL`. A sleeping FIFO mutex (lane
+/// f2fswatchdog's `IoMutex`), so waiters no longer spin with IRQs masked.
+/// Lock order: never take `HOST` while holding `DEVICES` (nor the reverse).
+static HOST: sched::iolock::IoMutex<()> = sched::iolock::IoMutex::new(0, "SDHCI_HOST", ());
+
+/// Preemption off for the lifetime of the value. `no_resched` on drop: safe
+/// in pid 0 and IRQ context, and `span_io` reschedules between chunks.
+struct PreemptOff;
+impl PreemptOff {
+    fn new() -> Self { sched::preempt_disable(); PreemptOff }
+}
+impl Drop for PreemptOff {
+    fn drop(&mut self) { sched::preempt_enable_no_resched(); }
+}
+
+/// The `HOST` hold. Fields drop in declaration order: the lock is released
+/// first, then preemption comes back (the virtio-blk rule: the holder is never
+/// preempted while it owns the controller).
+struct HostGuard { _g: sched::iolock::IoGuard<'static, ()>, _p: PreemptOff }
+
+/// Take the controller. `try_only` (panic / kexec flush) and IRQ context never
+/// wait: `try_lock_nowait` returns `None` at once (the request fails, EIO).
+/// Everyone else, pid 0 included, uses `lock_bounded`: a sleeping FIFO wait
+/// where the caller may sleep, a 20 s spin where it may not, then `None`.
+fn host_lock(try_only: bool) -> Option<HostGuard> {
+    use crate::rpi_misc_logic::sdhost::{lock_mode, LockMode};
+    let g = match lock_mode(try_only, sched::irqctx::in_irq()) {
+        LockMode::Try => HOST.try_lock_nowait()?,
+        LockMode::Bounded => HOST.lock_bounded()?,
+    };
+    Some(HostGuard { _g: g, _p: PreemptOff::new() })
+}
+
+/// Copy of descriptor `idx` (short `DEVICES` hold, dropped before any I/O).
+fn dev_at(idx: usize) -> Option<SdhciDevice> {
+    DEVICES.lock().get(idx).copied().flatten()
+}
 
 // ── Public API (matches virtio_blk.rs) ───────────────────────────────────────
 
@@ -2602,8 +2644,12 @@ fn decide_grant(_d: &SdhciDevice) -> bool {
 
 pub fn init() {
     let virt_base = mm::phys_to_virt(SDHCI_BASE);
-    let mut devs = DEVICES.lock();
-    let mut cnt = DEVICE_COUNT.lock();
+    // The table is built locally and published at the end (the descriptors
+    // are Copy): `DEVICES` is never held across bring-up I/O. `HOST` owns
+    // the controller for the whole bring-up (uncontended: nothing is
+    // registered yet), without `PreemptOff`: probing sleeps.
+    let _host = match HOST.lock_bounded() { Some(g) => g, None => return };
+    let mut devs: [Option<SdhciDevice>; MAX_BLK_DEVICES] = [const { None }; MAX_BLK_DEVICES];
 
     // Device index 0 is intentionally left empty. `userland/init` hardcodes
     // its mount source as `/dev/vdb` (device index 1), matching the virtio
@@ -2612,7 +2658,7 @@ pub fn init() {
     // boot disk — the kernel+initrd load via `-device loader`, not a block
     // device — so mirroring the index instead of touching shared userland
     // code keeps `/dev/vdb` working unmodified everywhere.
-    *cnt = match unsafe { probe_card(virt_base) } {
+    let n_devs = match unsafe { probe_card(virt_base) } {
         Some(d) => {
             let granted = decide_grant(&d);
             if !granted && !EXPOSE_RO.load(Ordering::Relaxed) {
@@ -2685,6 +2731,7 @@ pub fn init() {
             } else {
                 "[sdhci] I/O mode: PIO single-sector CMD17/CMD24 (multi-block off; sdhci.multi=1 enables it)\n"
             });
+            *DEVICES.lock() = devs;
             n
         }
         None => {
@@ -2698,6 +2745,7 @@ pub fn init() {
             0
         }
     };
+    *DEVICE_COUNT.lock() = n_devs;
     PROBE_DONE.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -2708,12 +2756,10 @@ pub fn device_count() -> usize {
 /// Read one 4096-byte block from device `dev_idx` at logical block `blk`.
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool {
     maybe_sdtest();
-    let devs = DEVICES.lock();
-    if let Some(ref dev) = devs[dev_idx] {
-        dev.allowed(false, blk, 1) && dev.do_io_span(false, blk, 1, buf.as_mut_ptr())
-    } else {
-        false
-    }
+    let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
+    if !dev.allowed(false, blk, 1) { return false; }
+    let _host = match host_lock(false) { Some(h) => h, None => return false };
+    dev.do_io_span(false, blk, 1, buf.as_mut_ptr())
 }
 
 /// Read `buf.len() / 4096` contiguous blocks starting at logical block `blk`
@@ -2726,12 +2772,21 @@ pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool 
 /// so no request this loop issues is larger than one 512-byte sector either
 /// way. One lock acquisition covers the whole span, matching virtio_blk.
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
-    span_io(dev_idx, false, blk, buf.as_mut_ptr(), buf.len())
+    span_io(dev_idx, false, blk, buf.as_mut_ptr(), buf.len(), false)
 }
 
 /// Write `buf.len() / BLOCK_SIZE` contiguous blocks starting at `blk`.
 pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
-    span_io(dev_idx, true, blk, buf.as_ptr() as *mut u8, buf.len())
+    span_io(dev_idx, true, blk, buf.as_ptr() as *mut u8, buf.len(), false)
+}
+
+/// PANIC-path write only (`try_write_sectors`, klog `Mode::Panic`): never waits
+/// for the controller (`HOST` via `try_lock_nowait`), because the holder may be a
+/// dead CPU; a busy controller fails the write at once. kexec, reboot and
+/// poweroff flushes (f2fs sync, klog final write) use `write_blocks`, i.e.
+/// `lock_bounded`: they wait, and fail only after the 20 s bound.
+pub fn write_blocks_try(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
+    span_io(dev_idx, true, blk, buf.as_ptr() as *mut u8, buf.len(), true)
 }
 
 /// Runs the `sdhci.sdtest` once, from the first block request (task context,
@@ -2739,8 +2794,9 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
 fn maybe_sdtest() {
     if SDTEST_PENDING.load(Ordering::Relaxed) && sched::current_pid() != 0 && !sched::irqctx::in_irq()
         && SDTEST_PENDING.swap(false, Ordering::Relaxed) {
-        let devs = DEVICES.lock();
-        if let Some(Some(d1)) = devs.get(1) {
+        if let Some(d1) = dev_at(1) {
+            // The whole test owns the controller (as it owned `DEVICES`).
+            let _host = match host_lock(false) { Some(h) => h, None => return };
             let log = |m: &str| crate::kenv::pci::serial_debug(&alloc::format!("[sdhci] sdtest REFUSED: {}\n", m));
             // Writes only on a card proven ours, that is exactly the card the
             // scratch window was cut for, and with no partition in the window.
@@ -2760,32 +2816,29 @@ fn maybe_sdtest() {
 }
 
 /// Contiguous span I/O, at most `MULTI_MAX_BLOCKS` per command and per
-/// `DEVICES` hold. Between chunks (lock dropped) the caller's CPU may be
+/// `HOST` hold. Between chunks (lock dropped) the caller's CPU may be
 /// given to another task: the whole span is polled PIO on this CPU, and a
 /// multi-megabyte f2fs writeback otherwise keeps every task queued behind
 /// it (sshd's keepalive reply, for one) off this CPU until it ends.
-fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize) -> bool {
+fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize, try_only: bool) -> bool {
     maybe_sdtest();
     if len == 0 || len % BLOCK_SIZE != 0 { return false; }
     if write_refused(is_write) { return false; }
     let total = len / BLOCK_SIZE;
-    {
-        let devs = DEVICES.lock();
-        match devs.get(dev_idx) {
-            Some(Some(d)) if d.allowed(is_write, blk, total as u64) => {}
-            _ => return false,
-        }
+    match dev_at(dev_idx) {
+        Some(d) if d.allowed(is_write, blk, total as u64) => {}
+        _ => return false,
     }
-    // After the DEVICES hold above: busy_range takes that lock itself.
+    // busy_range takes the DEVICES lock itself (a short, I/O-free hold).
     if is_write && whole_write_blocked(dev_idx, blk, total as u64) { return false; }
     if !MULTI_ON.load(Ordering::Relaxed) {
         // Exactly the pre-multi-block behaviour: one 4 KiB block (8 single
-        // sectors) per `DEVICES` hold, no reschedule point.
+        // sectors) per `HOST` hold, no reschedule point.
         for i in 0..total {
-            let devs = DEVICES.lock();
-            let dev = match devs.get(dev_idx) { Some(Some(d)) => d, _ => return false };
+            let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
+            let host = match host_lock(try_only) { Some(h) => h, None => return false };
             let ok = dev.do_io(is_write, blk + i as u64, unsafe { buf.add(i * BLOCK_SIZE) });
-            drop(devs);
+            drop(host);
             if !ok { return false; }
         }
         return true;
@@ -2793,13 +2846,13 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize) -
     let mut i = 0;
     while i < total {
         let n = (total - i).min(span_max_blocks());
-        let devs = DEVICES.lock();
-        let dev = match devs.get(dev_idx) { Some(Some(d)) => d, _ => return false };
+        let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
+        let host = match host_lock(try_only) { Some(h) => h, None => return false };
         let ok = dev.do_io_span(is_write, blk + i as u64, n, unsafe { buf.add(i * BLOCK_SIZE) });
-        drop(devs);
+        drop(host);
         if !ok { return false; }
         i += n;
-        if i < total { sched::kthread::cond_resched(); }
+        if i < total && !try_only && !sched::irqctx::in_irq() { sched::kthread::cond_resched(); }
     }
     true
 }
@@ -2819,8 +2872,7 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize) -
 /// reports failure exactly as virtio_blk does.
 /// The boot-FAT device is always read-only (writable only inside a BLKWRWIN window).
 pub fn read_only(dev_idx: usize) -> bool {
-    let devs = DEVICES.lock();
-    matches!(devs.get(dev_idx), Some(Some(d)) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
+    matches!(dev_at(dev_idx), Some(d) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
 }
 
 /// True when the card is LeandrOS's own (write grant given). Only then may the
@@ -2829,25 +2881,21 @@ pub fn read_only(dev_idx: usize) -> bool {
 pub fn window_grantable() -> bool { SD_STATE.load(Ordering::Relaxed) == 1 }
 
 pub fn is_boot_fat(dev_idx: usize) -> bool {
-    let devs = DEVICES.lock();
-    matches!(devs.get(dev_idx), Some(Some(d)) if d.boot_fat)
+    matches!(dev_at(dev_idx), Some(d) if d.boot_fat)
 }
 
 pub fn flush(dev_idx: usize) -> bool {
-    let devs = DEVICES.lock();
-    devs[dev_idx].is_some()
+    dev_at(dev_idx).is_some()
 }
 
 /// Write one 4096-byte block to device `dev_idx` at logical block `blk`.
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if write_refused(true) { return false; }
     if whole_write_blocked(dev_idx, blk, 1) { return false; }
-    let devs = DEVICES.lock();
-    if let Some(ref dev) = devs[dev_idx] {
-        dev.allowed(true, blk, 1) && dev.do_io_span(true, blk, 1, buf.as_ptr() as *mut u8)
-    } else {
-        false
-    }
+    let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
+    if !dev.allowed(true, blk, 1) { return false; }
+    let _host = match host_lock(false) { Some(h) => h, None => return false };
+    dev.do_io_span(true, blk, 1, buf.as_ptr() as *mut u8)
 }
 
 /// Returns true if device `dev_idx` contains an F2FS volume (magic at byte 1024 of block 0).
@@ -2866,9 +2914,7 @@ pub fn has_f2fs(dev_idx: usize) -> bool {
 /// whole card or just the F2FS partition this device is offset into, and that
 /// is a separate question from bus speed.
 pub fn info(dev_idx: usize) -> Option<crate::BlkDevInfo> {
-    let devs = DEVICES.lock();
-    let (boot, lim) = { let d = devs.get(dev_idx)?.as_ref()?; (d.boot_fat, d.limit_blocks) };
-    drop(devs);
+    let (boot, lim) = { let d = dev_at(dev_idx)?; (d.boot_fat, d.limit_blocks) };
     Some(crate::BlkDevInfo {
         total_blocks: lim,
         block_size: BLOCK_SIZE as u32,

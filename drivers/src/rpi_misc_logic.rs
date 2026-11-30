@@ -877,6 +877,26 @@ pub mod sdgrant {
     }
 }
 
+/// Lock policy of the SD host controller mutex (`sdhci::HOST`), pure so the
+/// host tests can pin it.
+pub mod sdhost {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum LockMode {
+        /// Take the lock only if it is free right now; never wait (panic / kexec
+        /// flush, IRQ context).
+        Try,
+        /// Sleeping FIFO wait where the caller may sleep, a 20 s bounded spin where
+        /// it may not (pid 0, spinlock held), then fail with EIO.
+        Bounded,
+    }
+
+    /// `panic_path`: the panic handler's write (the holder may be a dead CPU).
+    /// Orderly kexec / reboot / poweroff flushes pass `false`: they must wait.
+    pub fn lock_mode(panic_path: bool, in_irq: bool) -> LockMode {
+        if panic_path || in_irq { LockMode::Try } else { LockMode::Bounded }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
