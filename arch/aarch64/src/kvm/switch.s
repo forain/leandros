@@ -274,6 +274,8 @@ kvm_exit_common:
     str  x2, [x0, #HW_PC]
     mrs  x2, spsr_el2
     str  x2, [x0, #HW_PSTATE]
+    mrs  x2, hcr_el2               // HCR.VSE stays set until the guest takes the virtual SError
+    str  x2, [x0, #HW_HCR]
     GUEST_EL1_SAVE
 
     // syndrome -> RawExit

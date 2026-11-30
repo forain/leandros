@@ -38,6 +38,15 @@ pub unsafe fn tlbi_vmid(vttbr: u64) {
     });
 }
 
+/// Invalidate every EL1&0 stage-1+2 entry of every VMID, all CPUs (VMID generation rollover).
+///
+/// # Safety
+/// EL2 only, kernel in VHE mode.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn tlbi_all() {
+    asm!("dsb ishst", "tlbi alle1is", "dsb ish", "isb", options(nostack));
+}
+
 /// Invalidate the stage-2 (and combined) entries for one IPA page of the VM
 /// in `vttbr`, all CPUs. Also drops intermediate walk caches.
 ///

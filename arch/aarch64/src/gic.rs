@@ -480,10 +480,9 @@ unsafe fn init_cpu_v3() {
     gicr_w32(sgi, GICR_ICENABLER0, 0xFFFF_FFFF);
     gicr_wait_rwp(rd);
     gicr_w32(sgi, GICR_IGROUPR0, 0xFFFF_FFFF);
-    #[cfg(feature = "kvm")]
+    // SGI 2, PPI 25 and PPI 27 get the host priority in every build; only their enables
+    // (`KVM_ENABLE_MASK`) stay KVM-only.
     let prio_ids = [ppi_virt_timer(), SGI_RESCHED, SGI_KVM_KICK, PPI_KVM_MAINT, PPI_GUEST_VTIMER];
-    #[cfg(not(feature = "kvm"))]
-    let prio_ids = [ppi_virt_timer(), SGI_RESCHED];
     for id in prio_ids {
         let off   = GICR_IPRIORITYR + (id as usize / 4) * 4;
         let shift = (id % 4) * 8;

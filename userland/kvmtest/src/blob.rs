@@ -237,3 +237,16 @@ pub static VTIMER_IMASK: [u32; 16] = [
     0xb9000c22, // str w2, [x1, #12]
     0x14000000, // b .
 ];
+
+/// sgi1r: enable system registers, write ICC_SGI1R_EL1 (INTID 3 to the vCPU with Aff0=1; traps via HCR_EL2.IMO), report 0x5a
+pub static SGI1R: [u32; 9] = [
+    0xd2800020, // movz x0, #1
+    0xd518cca0, // msr ICC_SRE_EL1, x0
+    0xd2800043, // movz x3, #2
+    0xf2a06003, // movk x3, #0x300, lsl #16
+    0xd518cba3, // msr ICC_SGI1R_EL1, x3
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0x52800b42, // movz w2, #0x5a
+    0xb9000c22, // str w2, [x1, #12]
+    0x14000000, // b .
+];

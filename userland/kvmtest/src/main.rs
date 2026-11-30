@@ -544,6 +544,30 @@ unsafe fn ph_vmid() -> bool {
     pass(n, b"270 VMs created and run twice (VMID generations)")
 }
 
+/// A guest write to ICC_SGI1R_EL1 must trap to the host (HCR_EL2.IMO; ICH_HCR_EL2.TC is
+/// not needed for it) and raise the SGI on the target vCPU's redistributor.
+unsafe fn ph_sgi1r() -> bool {
+    let n = b"sgi1r";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::SGI1R) else { return false; };
+    let (r3, _) = create_dev(c.vm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
+    if r3 < 0 { return skip(n, b"no GICv3 vGIC on this host"); }
+    if vcpu_create(c.vm, 1, c.run_len, true).is_none() { return fail(n, b"vcpu1 create errno", errno() as u64); }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGIC errno", errno() as u64); }
+    let g = cd.fd as c_int;
+    if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) { return fail(n, b"vGIC address errno", errno() as u64); }
+    if !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGIC CTRL_INIT errno", errno() as u64); }
+    if !dev_attr(g, 1, 0x0, 0x12, 4) { return fail(n, b"GICD_CTLR errno", errno() as u64); }
+    let Some(v) = expect_mmio(n, &c, b"sgi write", MMIO_GPA + 12, true, 4) else { return false; };
+    if !want(n, b"guest marker after ICC_SGI1R_EL1 write", v, 0x5a) { return false; }
+    // GICR_ISPENDR0 of vCPU 1 (attr: mpidr<<32 | SGI frame 0x10000 + 0x200): SGI 3 pending
+    let Some(p) = dev_get(g, 5, (1u64 << 32) | 0x10200) else { return fail(n, b"read vcpu1 GICR_ISPENDR0 errno", errno() as u64); };
+    if !want(n, b"vcpu1 GICR_ISPENDR0 (SGI 3)", p & 0xff, 1 << 3) { return false; }
+    pass(n, b"ICC_SGI1R_EL1 write trapped, SGI 3 pending on vcpu1")
+}
+
 unsafe fn ph_sysoff() -> bool {
     let n = b"sysoff";
     let kvm = open_kvm();
@@ -1685,14 +1709,14 @@ unsafe fn ph_itsstress() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 27] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 28] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog),
-    (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid),
+    (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {
