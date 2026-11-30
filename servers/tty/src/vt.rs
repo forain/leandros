@@ -386,7 +386,7 @@ impl Screen {
                     b']' => ESC_OSC,
                     b'(' | b')' => { self.cs_target = c; ESC_DISCARD1 }
                     b'*' | b'+' | b'#' | b'%' => { self.cs_target = 0; ESC_DISCARD1 }
-                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; ESC_GROUND }
+                    b'c' => { self.g0_gfx = false; self.g1_gfx = false; self.shift_out = false; self.cursor_hidden = false; ESC_GROUND }
                     b'7' => { self.saved_col = self.cur_col; self.saved_row = self.cur_row; ESC_GROUND }
                     b'8' => { self.cur_col = self.saved_col; self.cur_row = self.saved_row; ESC_GROUND }
                     // ESC M — reverse index.
