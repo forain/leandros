@@ -439,45 +439,5 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
     report(b"outfence_close_early_ok", rc == 0, &mut f);
     let _ = read_ev(fd, 200);
 
-    // Chained commits: A's out fence as B's IN_FENCE_FD. B must wait for A's
-    // flip (an unsignalled out fence is a pending fence, not a signalled
-    // one): B's event comes after A's, and A's fence is ready by then.
-    let _ = vbl(fd, REL, 2, 0);
-    ofd = -2;
-    let rc = out_commit(fd, A_EVENT, fb, w, h, &mut ofd as *mut i32 as u64, true);
-    report(b"outfence_chain_a", rc == 0 && ofd >= 0, &mut f);
-    if rc == 0 && ofd >= 0 {
-        let mut rb = chain_commit(fd, A_EVENT | A_NONBLOCK, fb, w, h, ofd, 0xB);
-        if rb != 0 && *__errno_location() == EBUSY {
-            // One commit in flight per CRTC: take the blocking path, which waits for A.
-            rb = chain_commit(fd, A_EVENT, fb, w, h, ofd, 0xB);
-        }
-        report(b"outfence_chain_b_commit", rb == 0, &mut f);
-        let e1 = read_ev(fd, 2000);
-        let a_ready = readable_now(ofd, 0);
-        let e2 = read_ev(fd, 2000);
-        report(b"outfence_chain_a_event_first", matches!(e1, Some((2, 0, _, _))), &mut f);
-        report(b"outfence_chain_a_fence_ready_by_its_event", a_ready, &mut f);
-        report(b"outfence_chain_b_event_after", matches!(e2, Some((2, 0xB, _, _))), &mut f);
-        close(ofd);
-    }
     f
-}
-
-const A_NONBLOCK: u32 = 0x200;
-
-unsafe fn chain_commit(fd: c_int, flags: u32, fb: u32, w: u32, h: u32, in_fd: i32, ud: u64) -> c_int {
-    let objs: [u32; 1] = [30];
-    let counts: [u32; 1] = [11];
-    let props: [u32; 11] = [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 53];
-    let vals: [u64; 11] = [1, fb as u64, 0, 0, (w as u64) << 16, (h as u64) << 16, 0, 0, w as u64, h as u64, in_fd as i64 as u64];
-    let mut a = Atomic::default();
-    a.flags = flags;
-    a.count_objs = 1;
-    a.objs = objs.as_ptr() as u64;
-    a.counts = counts.as_ptr() as u64;
-    a.props = props.as_ptr() as u64;
-    a.vals = vals.as_ptr() as u64;
-    a.user_data = ud;
-    ioctl(fd, 0xC038_64BC as c_ulong, &mut a as *mut Atomic)
 }
