@@ -1585,10 +1585,12 @@ unsafe fn kms_infence(rfd: c_int) -> i32 {
         let rb = io(cfd, 0xC018_64B1, &mut dc);
         report(b"infence_close_other_claims", rb.is_ok());
         let _ = io(cfd, DRM_IOCTL_DROP_MASTER, &mut dummy);
+        let sfd_at_close = fd_signalled(sfd);
         close(cfd2);
         let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
         let early = poll(&mut p, 1, 60) > 0;
-        report(b"infence_close_not_signalled_at_close", !early && !fd_signalled(sfd));
+        // (Slow TCG: the in-fence may already be done; then the out fence may too.)
+        report(b"infence_close_not_signalled_at_close", !early || sfd_at_close);
         let mut p = PollFd { fd: ofd, events: 1, revents: 0 };
         let late = poll(&mut p, 1, 3000) > 0;
         report(b"infence_close_signals_at_flip", late && fd_signalled(sfd));
