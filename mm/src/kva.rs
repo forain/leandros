@@ -15,9 +15,13 @@
 //!   (called from `kernel_main` before the init task) creates it by mapping
 //!   and unmapping a probe page; every table below it is then shared.
 //! * Allocation is next-fit with a one-page unmapped guard after every
-//!   mapping. Freed ranges are reused only after the cursor wraps (256 GiB of
-//!   allocations), so a CPU that missed a TLB shootdown ack (x86 waits are
-//!   bounded) cannot be handed a stale translation of a recycled range.
+//!   mapping. A range whose unmap flush was acked by every CPU is reused at
+//!   once (first fit, neighbours coalesced): a mapping that comes and goes
+//!   (a module load/unload cycle) then re-walks the same page tables instead
+//!   of leaving a fresh set behind every time. A range whose flush timed out
+//!   (x86 waits are bounded) is reused only after the cursor wraps (256 GiB
+//!   of allocations), so a CPU that missed the ack cannot be handed a stale
+//!   translation of a recycled range.
 //! * `iounmap` clears the PTEs and flushes every CPU (x86_64: CR3 reload
 //!   broadcast — these PTEs are never global; aarch64: `tlbi vaae1is`).
 //!
@@ -73,13 +77,16 @@ struct State {
     cursor: usize,
     /// Live mappings (va of first page, pages mapped, excluding the guard).
     live: Vec<Region>,
-    /// Freed ranges (offset, pages incl. guard), reused after the cursor wraps.
+    /// Freed ranges (offset, pages incl. guard) whose flush may not have reached every CPU:
+    /// reused only after the cursor wraps.
     free: Vec<(usize, usize)>,
+    /// Freed ranges (offset, pages incl. guard) whose flush was acked everywhere: reused first.
+    reuse: Vec<(usize, usize)>,
     mapped_pages: usize,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), mapped_pages: 0,
+    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), reuse: Vec::new(), mapped_pages: 0,
 });
 
 /// Create the window's top-level table entry in the kernel root. Call once,
@@ -104,6 +111,13 @@ pub fn init() -> bool {
 
 fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
     let need = pages + 1; // + guard
+    for i in 0..st.reuse.len() {
+        let (off, n) = st.reuse[i];
+        if n >= need {
+            if n == need { st.reuse.swap_remove(i); } else { st.reuse[i] = (off + need * PAGE, n - need); }
+            return Some(KVA_BASE + off);
+        }
+    }
     let total = KVA_SIZE / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
@@ -134,6 +148,18 @@ fn unmap_pages(va: usize, pages: usize) {
         unsafe { crate::paging::unmap_page(root, va + i * PAGE); }
     }
     flush_kernel_range(va, pages);
+}
+
+/// Put a flushed range (offset, pages incl. guard) on the reuse list, merged with adjacent free ranges.
+fn release_ready(list: &mut Vec<(usize, usize)>, mut off: usize, mut n: usize) {
+    let mut i = 0;
+    while i < list.len() {
+        let (o, m) = list[i];
+        if o + m * PAGE == off { off = o; n += m; list.swap_remove(i); }
+        else if off + n * PAGE == o { n += m; list.swap_remove(i); }
+        else { i += 1; }
+    }
+    list.push((off, n));
 }
 
 /// Map `pages` physical frames (each 4 KiB-aligned) contiguously.
@@ -186,9 +212,11 @@ pub fn iounmap(va: usize) -> bool {
         None => return false,
     };
     let r = st.live.swap_remove(idx);
+    let to0 = crate::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
     unmap_pages(r.va, r.pages);
     st.mapped_pages -= r.pages;
-    st.free.push((r.va - KVA_BASE, r.pages + 1));
+    let acked = crate::paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0;
+    if acked { release_ready(&mut st.reuse, r.va - KVA_BASE, r.pages + 1); } else { st.free.push((r.va - KVA_BASE, r.pages + 1)); }
     true
 }
 

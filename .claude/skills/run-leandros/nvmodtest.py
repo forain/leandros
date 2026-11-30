@@ -28,7 +28,7 @@ rid = os.environ.get("LEANDROS_RUN_ID", "nvmod").replace("/", "_")
 TREE_ENV = os.environ.get("NVMOD_TREE")
 VAR = TREE_ENV or f"{REPO}-nvmodvar-{arch}-{os.getpid()}"
 fails = []
-MEM_TOL_KB = int(os.environ.get("NVMOD_MEM_TOL_KB", "256"))  # per cycle: the RM threads/queues leave ~170 kB (see TODO)
+MEM_TOL_KB = int(os.environ.get("NVMOD_MEM_TOL_KB", "96"))  # per cycle: the shell/console noise of the test itself is ~50 kB; the old kva page-table leak was ~170 kB
 
 
 def check(name, ok, detail=""):
