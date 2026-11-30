@@ -909,22 +909,26 @@ impl SdhciDevice {
         let t0 = sched::monotonic_ns();
         let i0 = SD_IRQS.load(Ordering::Relaxed);
         while SD_DONE.try_down() {}
-        self.w16(REG_ERROR_SIGNAL_ENABLE, EI_ALL);
-        self.w16(REG_NORMAL_SIGNAL_ENABLE, bits);
         let mut slept = false;
-        if !done() {
-            slept = true;
-            SD_SLEEPS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            self.w16(REG_ERROR_SIGNAL_ENABLE, EI_ALL);
+            self.w16(REG_NORMAL_SIGNAL_ENABLE, bits);
+            if done() { break; }
+            if !slept { slept = true; SD_SLEEPS.fetch_add(1, Ordering::Relaxed); }
             let got = SD_DONE.down_deadline(t0 + IRQ_WAIT_NS);
             let now = sched::monotonic_ns();
-            SD_SLEEP_NS.fetch_add(now.saturating_sub(t0), Ordering::Relaxed);
-            if got {
+            if !got { SD_SLEEP_NS.fetch_add(now.saturating_sub(t0), Ordering::Relaxed); break; }
+            // A unit from a late IRQ of an earlier wait wakes us early: the
+            // handler cleared the enables, so re-arm and look again.
+            if done() {
+                SD_SLEEP_NS.fetch_add(now.saturating_sub(t0), Ordering::Relaxed);
                 let lat = now.saturating_sub(SD_IRQ_STAMP.load(Ordering::Relaxed));
                 if lat < 1_000_000_000 {
                     SD_WAKE_N.fetch_add(1, Ordering::Relaxed);
                     SD_WAKE_NS.fetch_add(lat, Ordering::Relaxed);
                     SD_WAKE_MAX_NS.fetch_max(lat, Ordering::Relaxed);
                 }
+                break;
             }
         }
         self.w16(REG_NORMAL_SIGNAL_ENABLE, 0);
