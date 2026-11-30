@@ -109,6 +109,12 @@ pub struct KmsFlip {
     /// compare), at most `timeout_ns`; the (counter, time) seen, or `None`
     /// on timeout.
     pub wait_frame: Option<fn(target: u32, timeout_ns: u64) -> Option<(u32, u64)>>,
+    /// Turn the pipe's vblank interrupt on / off (`drm_vblank` refcount 0 <-> 1;
+    /// any context, lock-free of the DRM layer). Returns true when an interrupt
+    /// drives `drm_vblank::vblank_handle` (the layer then only polls as a
+    /// fallback); false = no interrupt, the layer's 60 Hz timer is the source.
+    /// `None`: the same as always false.
+    pub vblank_enable: Option<fn(on: bool) -> bool>,
 }
 
 /// Where a cursor image comes from: a backend framebuffer (`token`), or the

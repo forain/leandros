@@ -13313,6 +13313,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         let (Some(nobj), Some(objs), Some(counts), Some(props), Some(vals)) =
             (rd32(arg + 4), rd64(arg + 8), rd64(arg + 16), rd64(arg + 24), rd64(arg + 32)) else { return -14 };
         let _ = objs;
+        // TEST_ONLY validates the fd but never waits on it (Linux: a test
+        // commit does not wait for fences).
+        const ATOMIC_TEST_ONLY: u32 = 0x100;
+        let test_only = rd32(arg).map_or(false, |f| f & ATOMIC_TEST_ONLY != 0);
         let mut k = 0usize;
         for i in 0..(nobj as usize).min(32) {
             let Some(n) = rd32(counts as usize + 4 * i) else { return -14 };
@@ -13333,6 +13337,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 };
                 let rc = match fence {
                     None => -22,
+                    Some(_) if test_only => 0,
                     Some(f) => match {
                         drivers::drm_device_interface::EXEC_IN_FENCE_WAITS.fetch_add(1, Ordering::Relaxed);
                         drivers::drm_device_interface::wait_fence_obj(&f, u64::MAX)

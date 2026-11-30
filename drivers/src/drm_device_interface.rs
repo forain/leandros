@@ -231,7 +231,7 @@ struct drm_syncobj_wait {
 /// property-id ranges are disjoint per object class.
 const DRM_CURSOR_PLANE_ID: u32 = 31;
 const DRM_PLANE_TYPE_CURSOR: u32 = 2;
-const DRM_CRTC_ID: u32 = 1;
+pub(crate) const DRM_CRTC_ID: u32 = 1;
 /// Lane lapdisp C1: pipe B. Exposed only while a second pipe is registered
 /// (`gpu_kms::extra_crtcs() > 0`).
 const DRM_CRTC2_ID: u32 = 2;
@@ -474,6 +474,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 /// PAGE_FLIP and ATOMIC flag: flip at once, tearing allowed.
 const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
+pub(crate) const DRM_EVENT_VBLANK: u32 = 0x01;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 
 // ── Virtio-GPU (virtgpu_drm.h) IOCTLs ────────────────────────────────────────
@@ -1009,11 +1010,11 @@ struct drm_crtc_get_sequence { crtc_id: u32, active: u32, sequence: u64, sequenc
 
 static WAIT_VBLANKS: AtomicU64 = AtomicU64::new(0);
 /// Software vblank period of a backend with no hardware counter.
-const SYNTH_VBLANK_NS: u64 = 16_666_667;
+pub(crate) const SYNTH_VBLANK_NS: u64 = 16_666_667;
 
 /// (counter, monotonic ns of its vblank): the backend's hardware counter,
 /// else the 60 Hz software one.
-fn vblank_now() -> (u32, u64) {
+pub(crate) fn vblank_now() -> (u32, u64) {
     if let Some(fr) = crate::gpu_kms::flip().and_then(|f| f.frame) { return fr(); }
     let n = unsafe { arch_monotonic_ns() } / SYNTH_VBLANK_NS;
     (n as u32, n * SYNTH_VBLANK_NS)
@@ -5403,7 +5404,10 @@ enum HwEv {
     Done { seq: u64, open_id: u32, queued_ns: u64, blob: [u8; 32] },
 }
 
-const HW_EV_SLOTS: usize = 16;
+/// Pending or finished backend events in all (flip + vblank). `HW_EV_PER_OPEN`
+/// bounds the vblank events one open may queue (Linux `event_space`).
+const HW_EV_SLOTS: usize = 64;
+pub(crate) const HW_EV_PER_OPEN: usize = 16;
 static HW_EVENTS: sched::ksync::KSpinLock<[HwEv; HW_EV_SLOTS]> =
     sched::ksync::KSpinLock::new([HwEv::Free; HW_EV_SLOTS]);
 /// Finished events not yet in READY_EVENTS (lock-free fast check).
@@ -5432,8 +5436,25 @@ fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     Some(cookie)
 }
 
+/// A cookie for a DRM_VBLANK_EVENT: as `ext_event_new`, but one open holds at
+/// most `HW_EV_PER_OPEN` slots (ENOMEM beyond, like Linux's event space).
+pub(crate) fn ext_event_new_vbl(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
+    let _ = ext_timer();
+    let mut t = HW_EVENTS.lock();
+    let mine = t.iter().filter(|e| match **e {
+        HwEv::Pending { open_id: o, .. } | HwEv::Done { open_id: o, .. } => o == open_id,
+        HwEv::Free => false,
+    }).count();
+    if mine >= HW_EV_PER_OPEN { return None; }
+    let i = t.iter().position(|e| matches!(e, HwEv::Free))?;
+    let gen = HW_EV_GEN.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
+    let cookie = gen << 8 | (i as u32 + 1);
+    t[i] = HwEv::Pending { cookie, open_id, crtc_id, user_data };
+    Some(cookie)
+}
+
 /// Forget a cookie whose commit failed before the backend took it.
-fn ext_event_cancel(cookie: u32) {
+pub(crate) fn ext_event_cancel(cookie: u32) {
     let mut t = HW_EVENTS.lock();
     let i = (cookie & 0xFF) as usize;
     if i == 0 || i > HW_EV_SLOTS { return; }
@@ -5447,6 +5468,11 @@ fn ext_event_cancel(cookie: u32) {
 /// the vblank). Any context, hard IRQ included. A stale cookie (its open
 /// closed) is ignored.
 pub fn ext_event_complete(cookie: u32, seq: u32, ts_ns: u64) {
+    ext_event_complete_typed(cookie, DRM_EVENT_FLIP_COMPLETE, seq, ts_ns)
+}
+
+/// `ext_event_complete` for an event of type `ev_type` (FLIP_COMPLETE or VBLANK).
+pub(crate) fn ext_event_complete_typed(cookie: u32, ev_type: u32, seq: u32, ts_ns: u64) {
     let i = (cookie & 0xFF) as usize;
     if cookie == 0 || i == 0 || i > HW_EV_SLOTS { return; }
     {
@@ -5456,7 +5482,7 @@ pub fn ext_event_complete(cookie: u32, seq: u32, ts_ns: u64) {
             _ => return,
         };
         let ev = drm_event_vblank {
-            ev_type: DRM_EVENT_FLIP_COMPLETE,
+            ev_type,
             length: 32,
             user_data,
             tv_sec: (ts_ns / 1_000_000_000) as u32,
@@ -5997,6 +6023,7 @@ pub fn drm_has_events(open_id: u32) -> bool {
 /// Nobody can read them any more; left in place, a pending one would also
 /// hold up the queue behind it until the tick fallback.
 fn drm_events_release_open(open_id: u32) {
+    crate::drm_vblank::release_open(open_id);
     PENDING_FLIPS.lock().retain(|e| e.3 != open_id);
     hw_events_release_open(open_id);
     READY_EVENTS.lock().retain(|e| e.0 != open_id);
@@ -6474,7 +6501,7 @@ impl DrmDeviceInterface {
 
             // ── K4: Mesa/GBM buffer + Smithay/libdrm KMS surface ──
             DRM_IOCTL_GET_CAP => self.std_handle_get_cap(arg),
-            DRM_IOCTL_WAIT_VBLANK => Self::std_wait_vblank(arg),
+            DRM_IOCTL_WAIT_VBLANK => Self::std_wait_vblank(arg, open_id),
             DRM_IOCTL_CRTC_GET_SEQUENCE => Self::std_crtc_get_sequence(arg),
             DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg),
             DRM_IOCTL_SET_MASTER => master_set(open_id),
@@ -7605,45 +7632,42 @@ impl DrmDeviceInterface {
         }
     }
 
-    /// DRM_IOCTL_WAIT_VBLANK (CRTC 0): sleep until the vblank counter reaches
-    /// the requested sequence and report the counter and the vblank time. The
-    /// counter is the backend's hardware one (`KmsFlip::frame`) when it has
-    /// one, else a 60 Hz software count of the monotonic clock. EVENT and
-    /// SIGNAL delivery are not implemented (EINVAL). No DRM lock is held.
-    fn std_wait_vblank(arg: usize) -> Result<usize, DriverError> {
+    /// DRM_IOCTL_WAIT_VBLANK (CRTC 0), `drm_wait_vblank_ioctl`: sleep until the
+    /// vblank counter reaches the requested sequence and report the counter and
+    /// the vblank time; RELATIVE / absolute, NEXTONMISS for both. With EVENT
+    /// the ioctl returns at once (`reply.sequence` = the target) and a
+    /// DRM_EVENT_VBLANK is queued when it is reached (`drm_vblank`). SIGNAL
+    /// stays EINVAL (obsolete in Linux too). No DRM lock is held.
+    fn std_wait_vblank(arg: usize, open_id: u32) -> Result<usize, DriverError> {
         const RELATIVE: u32 = 1;
         const HIGH_CRTC_MASK: u32 = 0x3e;
         const EVENT: u32 = 0x0400_0000;
         const NEXTONMISS: u32 = 0x1000_0000;
         const SECONDARY: u32 = 0x2000_0000;
         const SIGNAL: u32 = 0x4000_0000;
-        const WAIT_NS: u64 = 1_000_000_000;
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let mut v = uread::<drm_wait_vblank>(arg)?;
-        if v.typ & (EVENT | SIGNAL) != 0 { return Err(DriverError::InvalidParameter); }
+        if v.typ & !(RELATIVE | HIGH_CRTC_MASK | EVENT | NEXTONMISS | SECONDARY | SIGNAL) != 0 { return Err(DriverError::InvalidParameter); }
+        if v.typ & SIGNAL != 0 { return Err(DriverError::InvalidParameter); }
         let crtc = if v.typ & HIGH_CRTC_MASK != 0 { (v.typ & HIGH_CRTC_MASK) >> 1 } else if v.typ & SECONDARY != 0 { 1 } else { 0 };
         if crtc != 0 { return Err(DriverError::InvalidParameter); }
-        let (cur, _) = vblank_now();
-        let mut target = if v.typ & RELATIVE != 0 { cur.wrapping_add(v.seq) } else { v.seq };
-        // `target` already passed (the counter wraps: half the range is "past").
-        let passed = |c: u32, t: u32| c.wrapping_sub(t) < 0x8000_0000;
-        if v.typ & NEXTONMISS != 0 && v.typ & RELATIVE == 0 && passed(cur, target) {
-            target = cur.wrapping_add(1);
-        }
         WAIT_VBLANKS.fetch_add(1, Ordering::Relaxed);
-        let (got, ts) = if passed(cur, target) {
-            vblank_now()
-        } else if let Some(wf) = crate::gpu_kms::flip().and_then(|f| f.wait_frame) {
-            wf(target, WAIT_NS).ok_or(DriverError::Errno(EBUSY))?
-        } else {
-            let t0 = unsafe { arch_monotonic_ns() };
-            loop {
-                let (c, ts) = vblank_now();
-                if passed(c, target) { break (c, ts); }
-                if unsafe { arch_monotonic_ns() }.saturating_sub(t0) >= WAIT_NS { return Err(DriverError::Errno(EBUSY)); }
-                sched::kthread::msleep(1);
-            }
-        };
+        use crate::drm_vblank as vbl;
+        vbl::get()?;
+        let (cur, _) = vbl::now();
+        let mut target = if v.typ & RELATIVE != 0 { cur.wrapping_add(v.seq) } else { v.seq };
+        if v.typ & NEXTONMISS != 0 && vbl::passed(cur, target) { target = cur.wrapping_add(1); }
+        if v.typ & EVENT != 0 {
+            // The reference taken above stays with the queued event until delivery.
+            // `signal` (the request's second word) is the event's user data.
+            let r = vbl::queue_event(open_id, v.tv_sec as u64, target);
+            if r.is_err() { vbl::put(); r?; }
+            v.seq = target;
+            return match uwrite(arg, &v) { Ok(()) => Ok(0), Err(e) => Err(e) };
+        }
+        let r = if vbl::passed(cur, target) { Ok(vbl::now()) } else { vbl::wait(target, vbl::WAIT_NS) };
+        vbl::put();
+        let (got, ts) = r?;
         v.seq = got;
         v.tv_sec = (ts / 1_000_000_000) as i64;
         v.tv_usec = ((ts % 1_000_000_000) / 1_000) as i64;

@@ -93,6 +93,7 @@ pub mod drm {
         ext_event_complete, ext_event_stats, ext_present_stats, gpu_fence_irq_hint, proc_prime,
         syncobj_exists, syncobj_in_fences, syncobj_install, wait_fences,
     };
+    pub use crate::drm_vblank::vblank_handle;
     pub use crate::drm_offset::{offset_for, release as offset_release};
 }
 

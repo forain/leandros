@@ -31,6 +31,8 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+#[path = "../../drmsmoke/src/vbltest.rs"]
+mod vbltest;
 #[allow(unused_imports)]
 use rt::syscall;
 
@@ -750,6 +752,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let argc = argc_c as isize;
     let mut churn_only = 0u32;
     let mut wake_only = 0u32;
+    let mut vblrate_only = 0u32;
     for i in 1..argc.max(1) as usize {
         if argv.is_null() { break; }
         let a = *argv.add(i);
@@ -760,12 +763,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if *a == b'c' && *a.add(1) == b'h' && *a.add(2) == b'u' { churn_only = CHURN_ITERS; }
         // `i915test wakebench [N]`: only the syncobj wake benchmark.
         if *a == b'w' && *a.add(1) == b'a' && *a.add(2) == b'k' { wake_only = 1000; }
+        // `i915test vblrate [N]`: N chained relative-1 vblank events (default 600).
+        if *a == b'v' && *a.add(1) == b'b' && *a.add(2) == b'l' { vblrate_only = 600; }
         if *a >= b'0' && *a <= b'9' {
             let mut n = 0u32;
             let mut p = a;
             while *p >= b'0' && *p <= b'9' { n = n.saturating_mul(10).saturating_add((*p - b'0') as u32); p = p.add(1); }
             if churn_only != 0 && n > 0 { churn_only = n; }
             if wake_only != 0 && n > 0 { wake_only = n; }
+            if vblrate_only != 0 && n > 0 { vblrate_only = n; }
         }
     }
     out(b"--- i915test: G3 i915 UAPI ---\n");
@@ -779,6 +785,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let ok = io(fd, DRM_IOCTL_VERSION, &mut v).is_ok() && &name[..v.name_len.min(32)] == b"i915";
     report(b"version_name_i915", ok);
     if !ok { out(b"    (not an i915 node: boot with i915.fake=2 in QEMU, i915.uapi=1 on the laptop)\n"); return 1; }
+    if vblrate_only != 0 {
+        let fl = vbltest::rate(b"/dev/dri/card0\0", vblrate_only) as i32;
+        close(fd);
+        out(b"--- i915test vblrate done, failures = ");
+        out_num(fl as u64, false);
+        out(b" ---\n");
+        return fl;
+    }
     if wake_only != 0 {
         wakebench(fd, wake_only);
         close(fd);
@@ -1093,6 +1107,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         report(b"kms_rmfb", added && io(fd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
         let _ = gem_close(fd, fbh);
         kms_async();
+        FAILS += vbltest::run(b"/dev/dri/card0\0") as i32;
     } else {
         out(b"    (no i915 KMS backend: boot with i915.kms=1 to test ADDFB2)\n");
     }

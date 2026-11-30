@@ -57,6 +57,10 @@ pub extern "C" fn kapi_fence_irq_hint() { drivers::drm_device_interface::gpu_fen
 #[no_mangle]
 pub extern "C" fn kapi_kms_event_complete(cookie: u32, seq: u32, ts_ns: u64) { drivers::drm_device_interface::ext_event_complete(cookie, seq, ts_ns) }
 
+/// `drm_crtc_handle_vblank`: the pipe's vblank interrupt fired (hard IRQ safe).
+#[no_mangle]
+pub extern "C" fn kapi_kms_vblank_handle(crtc: u32, seq: u32, ts_ns: u64) { drivers::drm_vblank::vblank_handle(crtc, seq, ts_ns) }
+
 /// Register one KMS table (`drivers::kms_class`): kind 0 backend, 1 flip, 2 cursor, 3 outputs, 4 pipe2, 5 pipe-B cursor.
 /// 0 ok, -22 bad kind/table, -17 already registered. Permanent: no unregister exists.
 #[no_mangle]

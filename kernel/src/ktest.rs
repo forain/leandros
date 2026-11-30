@@ -811,7 +811,7 @@ fn t_kmodkapi() -> T {
     say!("kmodkapi: {} exports", exports::NEXPORTS);
     t.check(exports::lookup("kapi_wifi_register").is_some(), "kapi_wifi_register in KSYMTAB");
     for n in ["kapi_drm_register", "kapi_drm_offset_alloc", "kapi_drm_offset_release", "kapi_fence_wait", "kapi_syncobj_install",
-              "kapi_syncobj_exists", "kapi_syncobj_in_fences", "kapi_fence_irq_hint", "kapi_kms_event_complete"] {
+              "kapi_syncobj_exists", "kapi_syncobj_in_fences", "kapi_fence_irq_hint", "kapi_kms_event_complete", "kapi_kms_vblank_handle"] {
         t.check(exports::lookup(n).is_some(), "drm class export in KSYMTAB");
     }
     t.check(exports::kapi_drm_register(KmodId(0), core::ptr::null(), 0) == -22, "drm_register(null table) = -22");
@@ -2066,7 +2066,7 @@ mod k2a {
     extern "C" fn event(_c: usize, ev: u32) { HITS.fetch_add(ev, Ordering::SeqCst); }
     extern "C" fn busy(_c: usize) -> bool { true }
     extern "C" fn wait(_c: usize, ns: u64) -> bool { ns == 7 }
-    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None };
+    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None };
     extern "C" fn cset(_c: usize, s: *const KKmsCursorSrc, x: i32, y: i32) -> bool { let s = unsafe { &*s }; s.token == 3 && s.width == 64 && x == -4 && y == 5 }
     extern "C" fn cmove(_c: usize, x: i32, _y: i32) { HITS.fetch_add(x as u32, Ordering::SeqCst); }
     extern "C" fn chide(_c: usize) { HITS.fetch_add(100_000, Ordering::SeqCst); }

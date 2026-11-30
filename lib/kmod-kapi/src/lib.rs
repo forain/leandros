@@ -664,6 +664,7 @@ pub mod drm {
     }
     pub fn fence_irq_hint() { unsafe { sys::kapi_fence_irq_hint() } }
     pub fn kms_event_complete(cookie: u32, seq: u32, ts_ns: u64) { unsafe { sys::kapi_kms_event_complete(cookie, seq, ts_ns) } }
+    pub fn kms_vblank_handle(crtc: u32, seq: u32, ts_ns: u64) { unsafe { sys::kapi_kms_vblank_handle(crtc, seq, ts_ns) } }
 }
 
 /// Boot framebuffer and backlight (K2b).

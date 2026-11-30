@@ -544,6 +544,7 @@ pub mod sys {
         pub fn kapi_syncobj_in_fences(handle: u32, open_id: u32, point: u64, out: *mut u64, cap: usize) -> i64;
         pub fn kapi_fence_irq_hint();
         pub fn kapi_kms_event_complete(cookie: u32, seq: u32, ts_ns: u64);
+        pub fn kapi_kms_vblank_handle(crtc: u32, seq: u32, ts_ns: u64);
         pub fn kapi_copy_from_user(dst: *mut u8, uaddr: usize, n: usize) -> i32;
         pub fn kapi_copy_to_user(uaddr: usize, src: *const u8, n: usize) -> i32;
         pub fn kapi_pci_scan(index: u32, out: *mut super::KPciDev) -> i32;

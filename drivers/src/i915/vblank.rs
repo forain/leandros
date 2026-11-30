@@ -112,6 +112,8 @@ static WORK: KSemaphore = KSemaphore::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The MSI is installed and GEN8_MASTER_IRQ enabled.
 static IRQ_ON: AtomicBool = AtomicBool::new(false);
+/// `drm_vblank` holds a reference: keep the IMR unmasked (set by `vblank_enable`).
+static VBL_REFS: AtomicU32 = AtomicU32::new(0);
 static FAKE_FRAME: AtomicU32 = AtomicU32::new(0);
 static TIMER: AtomicPtr<crate::kenv::sched::hrtimer::HrTimer> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -149,6 +151,12 @@ fn vblank_ts(now_ns: u64) -> u64 {
     if vbs == 0 || vt == 0 || ln == 0 { return now_ns; }
     let dsl = kms::mmio().r(reg::PIPEDSL_A) & 0x1FFF;
     let since = (dsl + vt - vbs.min(vt)) % vt;
+    // The counter / interrupt can run a few scan lines ahead of PIPEDSL
+    // reaching the vblank start: the formula would then say "almost a whole
+    // frame ago" and stamp the vblank a frame early (a timestamp 1 us after
+    // the previous one, then a 33 ms gap). Within 64 lines before the start
+    // the vblank is happening now.
+    if since > vt.saturating_sub(64) { return now_ns; }
     now_ns.saturating_sub(since as u64 * ln as u64)
 }
 
@@ -158,6 +166,8 @@ fn vblank_irq(on: bool) {
     if !IRQ_ON.load(Ordering::Relaxed) || fake() { return; }
     let m = kms::mmio();
     let imr = m.r(DE_PIPE_IMR);
+    // Unmasked while a flip is pending or `drm_vblank` holds a reference.
+    let on = on || VBL_REFS.load(Ordering::Acquire) != 0;
     let want = if on { imr & !OURS } else { imr | OURS };
     if want != imr { m.w(DE_PIPE_IMR, want); }
 }
@@ -354,6 +364,17 @@ fn frame() -> (u32, u64) {
     (f, vblank_ts(now()))
 }
 
+/// `KmsFlip::vblank_enable`: `drm_vblank`'s refcount went 0 <-> 1. Unmask /
+/// mask the pipe's vblank interrupt (the IMR is the pending-flip OR this).
+/// True when the interrupt will drive `vblank_handle`.
+fn vblank_enable(on: bool) -> bool {
+    VBL_REFS.store(on as u32, Ordering::Release);
+    if !IRQ_ON.load(Ordering::Acquire) || fake() { return false; }
+    let pending = STATE.lock().is_some();
+    vblank_irq(pending);
+    true
+}
+
 /// Sleep until PIPE_FRMCOUNT reaches `target` (DRM_IOCTL_WAIT_VBLANK). The
 /// counter is hardware; the sleep polls it every 500 us (an error of at
 /// most that), which needs no interrupt unmasked while nothing is flipping.
@@ -368,7 +389,7 @@ fn wait_frame(target: u32, timeout_ns: u64) -> Option<(u32, u64)> {
     }
 }
 
-static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame) };
+static FLIP: KmsFlip = KmsFlip { queue, event, busy, wait_idle, queue_async: Some(queue_async), frame: Some(frame), wait_frame: Some(wait_frame), vblank_enable: Some(vblank_enable) };
 
 // ── console / framebuffer lifetime ──────────────────────────────────────────
 
@@ -510,6 +531,7 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         }
     }
     let mut ours = false;
+    let mut vbl = false;
     let mut hpd_seen = false;
     if master & MASTER_DE_PIPE_A != 0 {
         let iir = m.r(DE_PIPE_IIR);
@@ -517,6 +539,7 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
             m.w(DE_PIPE_IIR, iir);
             if iir & PIPE_FIFO_UNDERRUN != 0 { kms::UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
             if iir & OURS != 0 { ours = true; }
+            if iir & PIPE_VBLANK != 0 { vbl = true; }
         }
     }
     for &(bit, iir) in [(MASTER_DE_PIPE_B, DE_PIPE_IIR + 0x10), (MASTER_DE_PIPE_C, DE_PIPE_IIR + 0x20),
@@ -539,6 +562,8 @@ extern "C" fn isr(_ctx: usize) -> crate::kenv::irq::IrqReturn {
         IRQ_VBL.fetch_add(1, Ordering::Relaxed);
         IRQ_IDLE_STREAK.store(0, Ordering::Relaxed);
         let _ = check(true);
+        // drm_crtc_handle_vblank: the counter and the vblank start time.
+        if vbl { crate::kenv::drm::vblank_handle(0, frame_now(), vblank_ts(now())); }
     } else if hpd_seen {
         IRQ_IDLE_STREAK.store(0, Ordering::Relaxed);
     } else if IRQ_IDLE_STREAK.fetch_add(1, Ordering::Relaxed) > 100_000 {

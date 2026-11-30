@@ -41,6 +41,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod vbltest;
 
 use core::ffi::c_void;
 
@@ -2141,6 +2142,20 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
     }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"vblrate") {
+        // `drmsmoke vblrate [N]`: N chained relative-1 vblank events (default 600).
+        let mut n = 600u32;
+        if argc > 2 {
+            let a = *argv.add(2) as *const u8;
+            let mut v = 0u32;
+            let mut i = 0;
+            while *a.add(i) >= b'0' && *a.add(i) <= b'9' { v = v * 10 + (*a.add(i) - b'0') as u32; i += 1; }
+            if v > 0 { n = v; }
+        }
+        let fl = vbltest::rate(b"/dev/dri/card0\0", n);
+        puts(b"--- drmsmoke done ---\n\0".as_ptr());
+        return fl as i32;
+    }
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--list") {
         let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         let ok = fd >= 0 && enum_connectors(fd, true);
@@ -3950,6 +3965,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // process opened is still closed the same way) and any early per-case
     // failure, since none of those branches return out of this function.
     close(fd);
+
+    if !hold_mode { failures += vbltest::run(b"/dev/dri/card0\0") as i32; }
 
     print_dec(b"drmsmoke: failed=", failures as u64);
     print_dec(b"drmsmoke: skipped=", skips as u64);

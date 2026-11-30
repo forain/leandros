@@ -1,0 +1,347 @@
+//! WAIT_VBLANK / DRM_VBLANK_EVENT checks (lane vblcore), shared by drmsmoke
+//! (virtio-gpu: the DRM core's 60 Hz timer source) and i915test (the fake
+//! device: the same timer source; the laptop: the display interrupt).
+//!
+//! `run(path)` is the functional suite (relative / absolute / NEXTONMISS,
+//! EVENT, the 16-per-open cap, the 3 s timeout, EINTR, release on close);
+//! `rate(path, n)` is `vblrate`: n chained relative-1 events plus a blocking
+//! wake-latency pass, with the interval statistics. Only `core` is used.
+
+#![allow(dead_code)]
+
+use core::ffi::{c_int, c_ulong, c_void};
+
+#[repr(C)]
+struct PollFd { fd: c_int, events: i16, revents: i16 }
+#[repr(C)]
+#[derive(Default)]
+struct Timespec { tv_sec: i64, tv_nsec: i64 }
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct WaitVbl { typ: u32, seq: u32, tv_sec: i64, tv_usec: i64 }
+
+extern "C" {
+    fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+    fn poll(fds: *mut PollFd, n: u64, ms: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+    fn open(path: *const u8, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, st: *mut c_int, opt: c_int) -> c_int;
+    fn _exit(c: c_int) -> !;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn getpid() -> c_int;
+    fn signal(sig: c_int, h: usize) -> usize;
+    fn clock_gettime(clk: c_int, ts: *mut Timespec) -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
+const WAIT_VBLANK: c_ulong = 0xC018_643A;
+const REL: u32 = 1;
+const EVENT: u32 = 0x0400_0000;
+const NEXTONMISS: u32 = 0x1000_0000;
+const SECONDARY: u32 = 0x2000_0000;
+const SIGNAL: u32 = 0x4000_0000;
+const EINVAL: i32 = 22;
+const EBUSY: i32 = 16;
+const ENOMEM: i32 = 12;
+const EINTR: i32 = 4;
+
+fn out(b: &[u8]) { unsafe { write(1, b.as_ptr() as *const c_void, b.len()); } }
+fn num(mut v: u64) {
+    let mut b = [0u8; 20];
+    let mut i = b.len();
+    if v == 0 { out(b"0"); return; }
+    while v > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
+    out(&b[i..]);
+}
+fn kv(k: &[u8], v: u64) { out(b" "); out(k); out(b"="); num(v); }
+
+fn report(name: &[u8], ok: bool, fails: &mut u32) {
+    let mut l = [0u8; 120];
+    let n = name.len().min(100);
+    l[..n].copy_from_slice(&name[..n]);
+    let s: &[u8] = if ok { b": PASS\n" } else { b": FAIL\n" };
+    l[n..n + 7].copy_from_slice(s);
+    out(&l[..n + 7]);
+    if !ok { *fails += 1; }
+}
+
+fn mono_ns() -> u64 {
+    let mut ts = Timespec::default();
+    unsafe { clock_gettime(1, &mut ts); }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+fn mono_ms() -> u64 { mono_ns() / 1_000_000 }
+
+fn vbl(fd: c_int, typ: u32, seq: u32, sig: i64) -> Result<WaitVbl, i32> {
+    let mut v = WaitVbl { typ, seq, tv_sec: sig, tv_usec: 0 };
+    if unsafe { ioctl(fd, WAIT_VBLANK, &mut v as *mut WaitVbl) } == 0 { Ok(v) } else { Err(unsafe { *__errno_location() }) }
+}
+
+/// One drm_event_vblank: (type, user_data, ts in us, sequence).
+fn read_ev(fd: c_int, ms: i32) -> Option<(u32, u64, u64, u32)> {
+    let mut p = PollFd { fd, events: 1, revents: 0 };
+    if unsafe { poll(&mut p, 1, ms) } <= 0 { return None; }
+    let mut b = [0u8; 32];
+    if unsafe { read(fd, b.as_mut_ptr() as *mut c_void, 32) } != 32 { return None; }
+    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let ud = u64::from(u32_at(8)) | u64::from(u32_at(12)) << 32;
+    Some((u32_at(0), ud, u32_at(16) as u64 * 1_000_000 + u32_at(20) as u64, u32_at(24)))
+}
+
+fn readable_now(fd: c_int, ms: i32) -> bool {
+    let mut p = PollFd { fd, events: 1, revents: 0 };
+    unsafe { poll(&mut p, 1, ms) > 0 }
+}
+
+/// `field` of the `vblank:` line of /proc/drm/fence_stats.
+fn stat(field: &[u8]) -> Option<u64> {
+    let fd = unsafe { open(b"/proc/drm/fence_stats\0".as_ptr(), 0) };
+    if fd < 0 { return None; }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+    unsafe { close(fd); }
+    if n <= 0 { return None; }
+    let b = &buf[..n as usize];
+    let find = |hay: &[u8], pat: &[u8], from: usize| -> Option<usize> {
+        if hay.len() < pat.len() { return None; }
+        (from..=hay.len() - pat.len()).find(|&i| &hay[i..i + pat.len()] == pat)
+    };
+    let l = find(b, b"vblank: refs", 0)?;
+    let p = find(b, field, l)? + field.len();
+    let mut v = 0u64;
+    let mut i = p;
+    while i < b.len() && b[i] == b' ' { i += 1; }
+    let s = i;
+    while i < b.len() && b[i].is_ascii_digit() { v = v * 10 + (b[i] - b'0') as u64; i += 1; }
+    if i == s { None } else { Some(v) }
+}
+
+extern "C" fn on_usr1(_: c_int) {}
+
+pub unsafe fn run(path: &[u8]) -> u32 {
+    let mut f = 0u32;
+    out(b"--- vbltest: WAIT_VBLANK / VBLANK events ---\n");
+    let fd = open(path.as_ptr(), 2);
+    report(b"vbl_open", fd >= 0, &mut f);
+    if fd < 0 { return f; }
+    let mut dummy = WaitVbl::default();
+    let _ = &mut dummy;
+
+    let c0 = vbl(fd, REL, 0, 0);
+    report(b"vbl_relative0_now", c0.is_ok(), &mut f);
+    let s0 = c0.map_or(0, |v| v.seq);
+
+    let t = mono_ms();
+    let r1 = vbl(fd, REL, 1, 0);
+    let r2 = vbl(fd, REL, 1, 0);
+    let r3 = vbl(fd, REL, 1, 0);
+    let dt = mono_ms() - t;
+    report(b"vbl_relative_advances", matches!((r1, r2, r3), (Ok(a), Ok(b), Ok(c)) if a.seq > s0 && b.seq > a.seq && c.seq > b.seq), &mut f);
+    report(b"vbl_relative_takes_frames", r3.is_ok() && dt >= 20 && dt < 400, &mut f);
+    report(b"vbl_timestamp_set", matches!(r3, Ok(v) if v.tv_sec > 0), &mut f);
+
+    let t = mono_ms();
+    let past = vbl(fd, 0, s0, 0);
+    report(b"vbl_absolute_past_immediate", past.is_ok() && mono_ms() - t < 15, &mut f);
+
+    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+    let t = mono_ms();
+    let fut = vbl(fd, 0, c.wrapping_add(4), 0);
+    let dt = mono_ms() - t;
+    report(b"vbl_absolute_future", matches!(fut, Ok(v) if v.seq.wrapping_sub(c.wrapping_add(4)) < 3) && dt >= 40 && dt < 300, &mut f);
+
+    // NEXTONMISS: a request that has passed (or is now) waits for the NEXT vblank.
+    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+    let t = mono_ms();
+    let n0 = vbl(fd, REL | NEXTONMISS, 0, 0);
+    report(b"vbl_nextonmiss_relative0", matches!(n0, Ok(v) if v.seq.wrapping_sub(c) >= 1 && v.seq.wrapping_sub(c) <= 2) && mono_ms() - t < 100, &mut f);
+    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+    let n1 = vbl(fd, NEXTONMISS, c.wrapping_sub(5), 0);
+    report(b"vbl_nextonmiss_absolute_past", matches!(n1, Ok(v) if v.seq.wrapping_sub(c) >= 1 && v.seq.wrapping_sub(c) <= 2), &mut f);
+    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+    let t = mono_ms();
+    let n2 = vbl(fd, NEXTONMISS, c.wrapping_add(3), 0);
+    report(b"vbl_nextonmiss_future_kept", matches!(n2, Ok(v) if v.seq.wrapping_sub(c.wrapping_add(3)) < 2) && mono_ms() - t >= 25, &mut f);
+
+    report(b"vbl_signal_einval", vbl(fd, REL | SIGNAL, 1, 0) == Err(EINVAL), &mut f);
+    report(b"vbl_unknown_bit_einval", vbl(fd, REL | 0x100, 1, 0) == Err(EINVAL), &mut f);
+    report(b"vbl_bad_crtc_einval", vbl(fd, SECONDARY, 0, 0) == Err(EINVAL), &mut f);
+
+    // EVENT: returns at once with the target; the event arrives at the vblank.
+    while read_ev(fd, 0).is_some() {}
+    let c = vbl(fd, REL, 0, 0).map_or(0, |v| v.seq);
+    let t = mono_ms();
+    let e = vbl(fd, REL | EVENT, 2, 0xBEEF);
+    let dt = mono_ms() - t;
+    let rs = e.map_or(0, |v| v.seq);
+    report(b"vbl_event_returns_at_once", e.is_ok() && dt < 15 && rs.wrapping_sub(c) >= 2 && rs.wrapping_sub(c) <= 3, &mut f);
+    report(b"vbl_event_not_early", !readable_now(fd, 0), &mut f);
+    let ev = read_ev(fd, 400);
+    note_ev(&ev);
+    report(b"vbl_event_read", matches!(ev, Some((1, 0xBEEF, ts, s)) if ts > 0 && s.wrapping_sub(rs) < 2), &mut f);
+    let e = vbl(fd, EVENT, s0, 0xCAFE);
+    report(b"vbl_event_past_immediate", e.is_ok() && matches!(read_ev(fd, 30), Some((1, 0xCAFE, _, _))), &mut f);
+
+    // A chain of 8 events: ordered, strictly increasing sequence and time.
+    let mut ok = true;
+    for i in 1..=8u32 { ok &= vbl(fd, REL | EVENT, i, 0x100 + i as i64).is_ok(); }
+    report(b"vbl_event_chain_queued", ok, &mut f);
+    let (mut prev_s, mut prev_t, mut first_t) = (0u32, 0u64, 0u64);
+    let mut good = true;
+    let mut got = 0u32;
+    for i in 1..=8u32 {
+        match read_ev(fd, 400) {
+            Some((1, ud, ts, s)) => {
+                got += 1;
+                if ud != 0x100 + i as u64 { good = false; }
+                if i > 1 && (s.wrapping_sub(prev_s) != 1 || ts <= prev_t) { good = false; }
+                if i == 1 { first_t = ts; }
+                prev_s = s; prev_t = ts;
+            }
+            _ => { good = false; break; }
+        }
+    }
+    report(b"vbl_event_chain_monotonic", good && got == 8, &mut f);
+    let span = prev_t.saturating_sub(first_t);
+    kv(b"    chain_span_us", span);
+    out(b"\n");
+    report(b"vbl_event_chain_spacing", span >= 7 * 13_000 && span < 7 * 30_000, &mut f);
+
+    // The cap: 16 queued events per open, the 17th is ENOMEM; closing the
+    // open releases its references.
+    let refs0 = stat(b"refs");
+    let fd2 = open(path.as_ptr(), 2);
+    let far = c.wrapping_add(1_000_000);
+    let mut ok = fd2 >= 0;
+    if fd2 >= 0 { for i in 0..16 { ok &= vbl(fd2, EVENT, far.wrapping_add(i), 1).is_ok(); } }
+    report(b"vbl_event_16_per_open", ok, &mut f);
+    report(b"vbl_event_17th_enomem", fd2 >= 0 && vbl(fd2, EVENT, far, 1) == Err(ENOMEM), &mut f);
+    let held = stat(b"refs");
+    if let (Some(a), Some(b)) = (refs0, held) { report(b"vbl_refs_held_by_events", b == a + 16, &mut f); }
+    if fd2 >= 0 { unsafe { close(fd2); } }
+    let mut back = false;
+    for _ in 0..20 {
+        if stat(b"refs") == refs0 { back = true; break; }
+        let t = mono_ms();
+        while mono_ms() - t < 20 {}
+    }
+    report(b"vbl_close_releases_refs", refs0.is_none() || back, &mut f);
+
+    // EINTR: a signal wakes a blocked wait.
+    signal(10, on_usr1 as usize);
+    let me = getpid();
+    let pid = fork();
+    if pid == 0 {
+        let t = mono_ms();
+        while mono_ms() - t < 150 {}
+        kill(me, 10);
+        _exit(0);
+    }
+    let t = mono_ms();
+    let r = vbl(fd, 0, far, 0);
+    let dt = mono_ms() - t;
+    let mut st = 0;
+    if pid > 0 { waitpid(pid, &mut st, 0); }
+    report(b"vbl_wait_eintr", pid > 0 && r == Err(EINTR) && dt >= 100 && dt < 2000, &mut f);
+
+    // The 3 s timeout (EBUSY).
+    let t = mono_ms();
+    let r = vbl(fd, 0, far, 0);
+    let dt = mono_ms() - t;
+    kv(b"    timeout_ms", dt);
+    out(b"\n");
+    report(b"vbl_wait_timeout_ebusy", r == Err(EBUSY) && dt >= 2800 && dt < 5000, &mut f);
+
+    unsafe { close(fd); }
+    f
+}
+
+fn note_ev(e: &Option<(u32, u64, u64, u32)>) {
+    if let Some((_, _, ts, s)) = e { kv(b"    event_seq", *s as u64); kv(b"ts_us", *ts); out(b"\n"); }
+}
+
+static mut GAPS: [u32; 1024] = [0; 1024];
+
+fn isqrt(v: u64) -> u64 {
+    if v < 2 { return v; }
+    let mut x = v;
+    let mut y = (x + 1) / 2;
+    while y < x { x = y; y = (x + v / x) / 2; }
+    x
+}
+
+/// `vblrate`: `n` chained relative-1 events (timestamps and sequences), then
+/// 100 blocking waits (wake latency after the vblank time).
+pub unsafe fn rate(path: &[u8], n: u32) -> u32 {
+    let mut f = 0u32;
+    let n = n.min(1024);
+    out(b"--- vblrate ---\n");
+    let fd = open(path.as_ptr(), 2);
+    report(b"vblrate_open", fd >= 0, &mut f);
+    if fd < 0 { return f; }
+    while read_ev(fd, 0).is_some() {}
+    let polled0 = stat(b"polled");
+    let (mut prev_t, mut prev_s) = (0u64, 0u32);
+    let (mut sum, mut mn, mut mx) = (0u64, u64::MAX, 0u64);
+    let (mut nonmono, mut gaps, mut cnt, mut lost) = (0u32, 0u32, 0u32, 0u32);
+    let t0 = mono_ns();
+    for i in 0..n {
+        if vbl(fd, REL | EVENT, 1, i as i64).is_err() { lost += 1; continue; }
+        match read_ev(fd, 500) {
+            Some((1, _, ts, s)) => {
+                if i > 0 {
+                    if ts <= prev_t { nonmono += 1; }
+                    if s != prev_s.wrapping_add(1) { gaps += 1; }
+                    let d = ts.wrapping_sub(prev_t);
+                    if ts > prev_t {
+                        sum += d; mn = mn.min(d); mx = mx.max(d);
+                        if (cnt as usize) < 1024 { GAPS[cnt as usize] = d as u32; }
+                        cnt += 1;
+                    }
+                }
+                prev_t = ts; prev_s = s;
+            }
+            _ => lost += 1,
+        }
+    }
+    let total_ms = (mono_ns() - t0) / 1_000_000;
+    let mean = if cnt > 0 { sum / cnt as u64 } else { 0 };
+    let mut var = 0u64;
+    for i in 0..(cnt as usize).min(1024) {
+        let d = GAPS[i] as i64 - mean as i64;
+        var += (d * d) as u64;
+    }
+    let sd = if cnt > 0 { isqrt(var / cnt as u64) } else { 0 };
+    out(b"vblrate:");
+    kv(b"events", cnt as u64 + 1); kv(b"lost", lost as u64); kv(b"total_ms", total_ms);
+    kv(b"mean_us", mean); kv(b"min_us", if mn == u64::MAX { 0 } else { mn }); kv(b"max_us", mx);
+    kv(b"stddev_us", sd); kv(b"nonmonotonic", nonmono as u64); kv(b"seq_gaps", gaps as u64);
+    out(b"\n");
+
+    // Blocking wake latency: how long after the vblank time the sleeper runs.
+    let (mut wsum, mut wmax, mut wn) = (0u64, 0u64, 0u64);
+    for _ in 0..100 {
+        if let Ok(v) = vbl(fd, REL, 1, 0) {
+            let now_us = mono_ns() / 1000;
+            let ts = v.tv_sec as u64 * 1_000_000 + v.tv_usec as u64;
+            let l = now_us.saturating_sub(ts);
+            wsum += l; wmax = wmax.max(l); wn += 1;
+        }
+    }
+    out(b"vblrate_wake:");
+    kv(b"waits", wn); kv(b"avg_us", if wn > 0 { wsum / wn } else { 0 }); kv(b"max_us", wmax);
+    out(b"\n");
+    let polled1 = stat(b"polled");
+    if let (Some(a), Some(b)) = (polled0, polled1) { out(b"vblrate_polled:"); kv(b"delta", b - a); out(b"\n"); }
+
+    report(b"vblrate_no_lost_events", lost == 0, &mut f);
+    report(b"vblrate_timestamps_monotonic", nonmono == 0, &mut f);
+    report(b"vblrate_sequences_consecutive", gaps == 0, &mut f);
+    report(b"vblrate_interval_16_7ms", mean >= 16_300 && mean <= 17_000, &mut f);
+    report(b"vblrate_wake_latency", wn == 100 && wsum / wn.max(1) < 2_000, &mut f);
+    unsafe { close(fd); }
+    f
+}

@@ -201,6 +201,8 @@ pub mod sched {
 pub mod drm {
     use super::*;
     pub fn ext_event_complete(cookie: u32, seq: u32, ts_ns: u64) { kmod_kapi::drm::kms_event_complete(cookie, seq, ts_ns) }
+    /// `drm_crtc_handle_vblank`: any context, hard IRQ included.
+    pub fn vblank_handle(crtc: u32, seq: u32, ts_ns: u64) { kmod_kapi::drm::kms_vblank_handle(crtc, seq, ts_ns) }
     pub fn ext_event_stats() -> (u64, u32) { let (a, b) = kmod_kapi::sys_common::ext_event_stats(); (a, b as u32) }
     pub fn ext_present_stats() -> (u64, u64, u64) { let s = kmod_kapi::drm::ext_present_stats(); (s[0], s[1], s[2]) }
     pub fn gpu_fence_irq_hint() { kmod_kapi::drm::fence_irq_hint() }
@@ -285,6 +287,7 @@ pub mod kms {
         queue_async: Option<extern "C" fn(usize, u32, u32, u32, u32) -> i32>,
         frame: Option<extern "C" fn(usize, *mut u64)>,
         wait_frame: Option<extern "C" fn(usize, u32, u64, *mut u64) -> bool>,
+        vblank_enable: Option<extern "C" fn(usize, bool) -> bool>,
     }
     #[repr(C)] #[derive(Clone, Copy)]
     struct KCursorOps {
@@ -362,6 +365,10 @@ pub mod kms {
         }
     }
 
+    extern "C" fn f_vblank_enable(_: usize, on: bool) -> bool {
+        match g!(FL).vblank_enable { Some(f) => f(on), None => false }
+    }
+
     extern "C" fn cu_set<const N: usize>(_: usize, s: *const KCursorSrc, x: i32, y: i32) -> bool {
         let s = unsafe { &*s };
         (g!(CU[N]).set)(&KmsCursorSrc { token: s.token, phys: s.phys, pitch: s.pitch, width: s.width, height: s.height }, x, y)
@@ -403,7 +410,8 @@ pub mod kms {
         reg(kd::KMS_FLIP, leak(KFlipOps { size: core::mem::size_of::<KFlipOps>() as u32, queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait,
             queue_async: if g!(FL).queue_async.is_some() { Some(f_queue_async) } else { None },
             frame: if g!(FL).frame.is_some() { Some(f_frame) } else { None },
-            wait_frame: if g!(FL).wait_frame.is_some() { Some(f_wait_frame) } else { None } }));
+            wait_frame: if g!(FL).wait_frame.is_some() { Some(f_wait_frame) } else { None },
+            vblank_enable: if g!(FL).vblank_enable.is_some() { Some(f_vblank_enable) } else { None } }));
     }
     fn reg_cursor<const N: usize>(c: &'static KmsCursor, kind: u32) {
         CU[N].store(c as *const _ as *mut _, Ordering::Release);
