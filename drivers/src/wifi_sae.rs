@@ -54,6 +54,11 @@ fn to_be(a: &U256) -> [u8; 32] {
     o
 }
 fn is_zero(a: &U256) -> bool { (a[0] | a[1] | a[2] | a[3]) == 0 }
+/// a == b without an early exit.
+fn ct_eq(a: &U256, b: &U256) -> bool { is_zero(&[a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]) }
+fn jac_sel(a: &Jac, b: &Jac, take_b: bool) -> Jac {
+    Jac { x: ct_sel(&a.x, &b.x, take_b), y: ct_sel(&a.y, &b.y, take_b), z: ct_sel(&a.z, &b.z, take_b) }
+}
 /// a >= b, without data-dependent branches.
 fn ge(a: &U256, b: &U256) -> bool { !sub_raw(a, b).1 }
 /// `if take_b { b } else { a }` with a mask, not a branch.
@@ -61,11 +66,7 @@ fn ct_sel(a: &U256, b: &U256, take_b: bool) -> U256 {
     let m = (take_b as u64).wrapping_neg();
     [a[0] ^ (m & (a[0] ^ b[0])), a[1] ^ (m & (a[1] ^ b[1])), a[2] ^ (m & (a[2] ^ b[2])), a[3] ^ (m & (a[3] ^ b[3]))]
 }
-/// Overwrite `b` with zeros in a way the optimizer may not remove.
-pub fn zeroize(b: &mut [u8]) {
-    for x in b.iter_mut() { unsafe { core::ptr::write_volatile(x, 0) }; }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
+pub use crate::wifi_crypto::zeroize;
 fn zeroize_u256(a: &mut U256) {
     for x in a.iter_mut() { unsafe { core::ptr::write_volatile(x, 0) }; }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
@@ -210,7 +211,6 @@ impl Curve {
     }
     fn dbl(&self, p: &Jac) -> Jac {
         let f = &self.f;
-        if self.is_inf(p) || is_zero(&p.y) { return self.inf(); }
         let delta = f.sqr(&p.z);
         let gamma = f.sqr(&p.y);
         let beta = f.mul(&p.x, &gamma);
@@ -226,21 +226,24 @@ impl Curve {
         let g2_4 = f.add(&g2_2, &g2_2);
         let g2_8 = f.add(&g2_4, &g2_4);
         let y3 = f.sub(&f.mul(&alpha, &f.sub(&beta4, &x3)), &g2_8);
-        Jac { x: x3, y: y3, z: z3 }
+        // p at infinity (z = 0) or y = 0 (order 2, impossible on P-256): the result is
+        // infinity, chosen with a mask.
+        jac_sel(&Jac { x: x3, y: y3, z: z3 }, &self.inf(), self.is_inf(p) | is_zero(&p.y))
     }
+    /// Complete addition: the generic formula, the doubling and the infinity
+    /// cases are all computed and the right one is picked with masks, so neither
+    /// the sequence of operations nor any branch depends on the operands.
     fn add(&self, p: &Jac, q: &Jac) -> Jac {
         let f = &self.f;
-        if self.is_inf(p) { return *q; }
-        if self.is_inf(q) { return *p; }
+        let (pinf, qinf) = (self.is_inf(p), self.is_inf(q));
         let z1z1 = f.sqr(&p.z);
         let z2z2 = f.sqr(&q.z);
         let u1 = f.mul(&p.x, &z2z2);
         let u2 = f.mul(&q.x, &z1z1);
         let s1 = f.mul(&f.mul(&p.y, &q.z), &z2z2);
         let s2 = f.mul(&f.mul(&q.y, &p.z), &z1z1);
-        if u1 == u2 {
-            return if s1 == s2 { self.dbl(p) } else { self.inf() };
-        }
+        let same_x = ct_eq(&u1, &u2);
+        let same_y = ct_eq(&s1, &s2);
         let h = f.sub(&u2, &u1);
         let h2 = f.add(&h, &h);
         let i = f.sqr(&h2);
@@ -253,7 +256,12 @@ impl Curve {
         let y3 = f.sub(&f.mul(&r, &f.sub(&v, &x3)), &f.add(&s1j, &s1j));
         let zs = f.sqr(&f.add(&p.z, &q.z));
         let z3 = f.mul(&f.sub(&f.sub(&zs, &z1z1), &z2z2), &h);
-        Jac { x: x3, y: y3, z: z3 }
+        let mut out = Jac { x: x3, y: y3, z: z3 };
+        // Same x: doubling when the points are equal, infinity when they are opposite.
+        out = jac_sel(&out, &self.dbl(p), same_x & same_y);
+        out = jac_sel(&out, &self.inf(), same_x & !same_y);
+        out = jac_sel(&out, q, pinf);
+        jac_sel(&out, p, qinf & !pinf)
     }
     /// k * p for a point of prime order N (every P-256 point). Double-and-add-
     /// always over the blinded scalar k + N or k + 2N (bit 256 always set), so
@@ -274,7 +282,7 @@ impl Curve {
             r = self.dbl(&r);
             let t = self.add(&r, p);
             let bit = (kk[i / 64] >> (i % 64)) & 1 == 1;
-            r = Jac { x: ct_sel(&r.x, &t.x, bit), y: ct_sel(&r.y, &t.y, bit), z: ct_sel(&r.z, &t.z, bit) };
+            r = jac_sel(&r, &t, bit);
         }
         r
     }
@@ -284,7 +292,7 @@ impl Curve {
         if ge(&x, &P) || ge(&y, &P) { return false; }
         let (x, y) = (f.to(&x), f.to(&y));
         let rhs = f.add(&f.sub(&f.mul(&f.sqr(&x), &x), &f.mul(&self.three, &x)), &self.b);
-        f.sqr(&y) == rhs
+        ct_eq(&f.sqr(&y), &rhs)
     }
     fn generator(&self) -> Jac { self.lift(&Pt { x: to_be(&GX), y: to_be(&GY) }) }
     /// g(x) = x^3 - 3x + b.
@@ -295,7 +303,7 @@ impl Curve {
     fn is_square(&self, a: &U256) -> bool {
         let e = shr1(&sub_raw(&P, &[1, 0, 0, 0]).0);
         let r = self.f.pow(a, &e);
-        r == self.f.one || is_zero(&r)
+        ct_eq(&r, &self.f.one) | is_zero(&r)
     }
     /// Quadratic-residue test blinded as in 802.11-2020 12.4.4.2.2: multiply by
     /// r^2 and by a random square or non-square (chosen by a random bit) before
@@ -312,7 +320,7 @@ impl Curve {
         let factor = ct_sel(&f.mul(&blind, &qnr), &blind, bit);
         let m = f.mul(&f.mul(&f.sqr(&r), &factor), a);
         let l = f.pow(&m, &shr1(&sub_raw(&P, &[1, 0, 0, 0]).0));
-        let is_qr_m = l == f.one;
+        let is_qr_m = ct_eq(&l, &f.one);
         // bit set: m has a's residuosity; clear: m = a * non-residue (flipped).
         is_qr_m == bit
     }
@@ -333,6 +341,15 @@ fn shr2(a: &U256) -> U256 { shr1(&shr1(a)) }
 pub fn base_mul(k: &[u8; 32]) -> Option<Pt> {
     let c = Curve::new();
     c.affine(&c.mul(&from_be(k), &c.generator()))
+}
+
+/// a + b on the curve (test helper; `None` is the point at infinity). Goes through the
+/// same complete addition the exchange uses, so equal and opposite operands are covered.
+pub fn point_add(a: Option<&Pt>, b: Option<&Pt>) -> Option<Pt> {
+    let c = Curve::new();
+    let ja = a.map_or_else(|| c.inf(), |p| c.lift(p));
+    let jb = b.map_or_else(|| c.inf(), |p| c.lift(p));
+    c.affine(&c.add(&ja, &jb))
 }
 
 /// RFC 9380 6.6.2 simple SWU map for P-256 (Z = -10) of `u` (< p).
@@ -550,13 +567,16 @@ impl Sae {
         if ps == self.scalar && pe == self.element { return Err(SaeErr::Reflection); }
         // K = rand * (peer_scalar * PWE + PEER_ELEMENT)
         let t = c.add(&c.mul(&s, &c.lift(&self.pwe)), &c.lift(&pe));
-        let k = c.affine(&c.mul(&self.rand, &t)).ok_or(SaeErr::BadElement)?;
-        let keyseed = wc::hmac_sha256(&[0u8; 32], &[&k.x]);
+        let mut k = c.affine(&c.mul(&self.rand, &t)).ok_or(SaeErr::BadElement)?;
+        let mut keyseed = wc::hmac_sha256(&[0u8; 32], &[&k.x]);
+        k.wipe();
         let sum = to_be(&add_mod(&from_be(&self.scalar), &s, &N));
         let mut out = [0u8; 64];
         wc::kdf_sha256(&keyseed, b"SAE KCK and PMK", &sum, &mut out);
+        zeroize(&mut keyseed);
         self.kck.copy_from_slice(&out[..32]);
         self.pmk.copy_from_slice(&out[32..]);
+        zeroize(&mut out);
         self.pmkid.copy_from_slice(&sum[..16]);
         self.peer = Some((ps, pe));
         self.keyed = true;
@@ -581,9 +601,10 @@ impl Sae {
         if body.len() < 34 { return Err(SaeErr::Malformed); }
         let (ps, pe) = self.peer.as_ref().ok_or(SaeErr::NoSecret)?;
         let sc = u16::from_le_bytes([body[0], body[1]]);
-        let want = self.confirm_for(sc, ps, pe, &self.scalar, &self.element);
+        let mut want = self.confirm_for(sc, ps, pe, &self.scalar, &self.element);
         let mut d = 0u8;
         for i in 0..32 { d |= want[i] ^ body[2 + i]; }
+        zeroize(&mut want);
         if d == 0 { Ok(()) } else { Err(SaeErr::BadConfirm) }
     }
 }

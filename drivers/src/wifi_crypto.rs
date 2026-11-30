@@ -216,11 +216,25 @@ pub fn prf_sha1(key: &[u8], label: &[u8], data: &[u8], out: &mut [u8]) {
     }
 }
 
-/// Pairwise transient key split for CCMP.
+/// Overwrite `b` with zeros in a way the optimizer may not remove.
+pub fn zeroize(b: &mut [u8]) {
+    for x in b.iter_mut() { unsafe { core::ptr::write_volatile(x, 0) }; }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Pairwise transient key split for CCMP; zeroed when dropped.
 pub struct Ptk {
     pub kck: [u8; 16],
     pub kek: [u8; 16],
     pub tk: [u8; 16],
+}
+
+impl Drop for Ptk {
+    fn drop(&mut self) {
+        zeroize(&mut self.kck);
+        zeroize(&mut self.kek);
+        zeroize(&mut self.tk);
+    }
 }
 
 /// PTK for CCMP (384 bits) = PRF-384(PMK, "Pairwise key expansion",
@@ -235,7 +249,9 @@ pub fn derive_ptk(
     let data = ptk_context(aa, spa, anonce, snonce);
     let mut out = [0u8; 48];
     prf_sha1(pmk, b"Pairwise key expansion", &data, &mut out);
-    split_ptk(&out)
+    let ptk = split_ptk(&out);
+    zeroize(&mut out);
+    ptk
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +433,9 @@ pub fn derive_ptk_sha256(
     let data = ptk_context(aa, spa, anonce, snonce);
     let mut out = [0u8; 48];
     kdf_sha256(pmk, b"Pairwise key expansion", &data, &mut out);
-    split_ptk(&out)
+    let ptk = split_ptk(&out);
+    zeroize(&mut out);
+    ptk
 }
 
 fn ptk_context(aa: &[u8; 6], spa: &[u8; 6], anonce: &[u8; 32], snonce: &[u8; 32]) -> [u8; 76] {
@@ -1144,6 +1162,14 @@ pub struct Supplicant {
     ap_ies: Option<(Vec<Vec<u8>>, Option<Vec<u8>>)>,
     /// Our RSNXE, as sent in the association request (repeated in message 2).
     own_rsnxe: Option<Vec<u8>>,
+}
+
+impl Drop for Supplicant {
+    fn drop(&mut self) {
+        zeroize(&mut self.pmk);
+        zeroize(&mut self.snonce);
+        // `ptk` zeroes itself on drop.
+    }
 }
 
 /// Transition Disable KDE bit: WPA3-Personal (disable WPA2-PSK transition).
