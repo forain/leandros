@@ -17,6 +17,9 @@ mod kenv {
         pub use kmod_kapi::mm::{buddy, phys_to_virt};
         pub use kmod_kapi::pci::serial_debug;
         pub const TX_BUF_BYTES: usize = 512;
+        /// No KMS modeset hook in the module build (pi.kms=2 pauses only the built-in backend).
+        pub fn display_paused() -> bool { false }
+        pub fn display_gen() -> u32 { 0 }
 
         // Mirrors drivers/src/hdmi_probe.rs (kernel/src/kmod/exports/dma40.rs asserts they agree).
         pub const PROBE_NOT_RUN: u32 = 0;

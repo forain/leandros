@@ -10,3 +10,9 @@
 
 #[cfg(test)]
 mod tests;
+#[path = "../../src/pi_kms/timing.rs"] pub mod timing;
+#[path = "../../src/pi_kms/hdmi_phy.rs"] pub mod hdmi_phy;
+#[path = "../../src/pi_kms/edid.rs"] pub mod edid;
+#[path = "../../src/pi_kms/clk.rs"] pub mod clk;
+#[path = "../../src/hdmi_probe/decode.rs"] pub mod probe_decode;
+#[path = "../../src/pi_kms/ddc.rs"] pub mod ddc;

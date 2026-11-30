@@ -107,6 +107,23 @@ pub fn build_primary(fw: &[u32; PLANE_WORDS], phys: u64, pitch: u32) -> [u32; PL
     l
 }
 
+/// Like `build_primary` for a BO window of `w`x`h` pixels (unity, top-left): POS2 carries the
+/// BO size so a BO smaller or larger than the firmware plane (after a modeset to another size)
+/// is shown 1:1; the channel clips what lies outside the mode.
+pub fn build_primary_sized(fw: &[u32; PLANE_WORDS], phys: u64, pitch: u32, w: u32, h: u32) -> [u32; PLANE_WORDS + 1] {
+    let mut l = build_primary(fw, phys, pitch);
+    l[3] = ((h.saturating_sub(1) & 0x1fff) << 16) | (w.saturating_sub(1) & 0x1fff);
+    l
+}
+
+/// May a BO window of any size be scanned out unscaled at the top-left of the channel? (phase B:
+/// the mode no longer equals the firmware plane.) Same address / pitch rules as `bo_matches`.
+pub fn bo_fits(w: u32, h: u32, phys: u64, pitch: u32) -> bool {
+    w >= 1 && h >= 1 && w <= 8192 && h <= 8192
+        && phys != 0 && phys & 0xf == 0 && phys >> 40 == 0
+        && pitch >= w * 4 && pitch & 3 == 0 && pitch <= PTR2_PITCH_MASK
+}
+
 /// May a BO window be scanned out by `fw` as is? Same size as the firmware plane, 16-byte aligned
 /// linear layout within the 40-bit address / 17-bit pitch reach of the plane words.
 pub fn bo_matches(fw: &PlaneInfo, w: u32, h: u32, phys: u64, pitch: u32) -> bool {

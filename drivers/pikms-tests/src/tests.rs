@@ -258,3 +258,275 @@ fn our_lists_are_recognised_the_firmware_plane_is_not() {
     assert!(!is_our_list(&bad));
     assert!(!is_our_list(&[DLIST_FREE; 9]));
 }
+
+// ---- phase B: modeset math ----
+mod modeset {
+    use crate::clk;
+    use crate::ddc::{self, Bsc};
+    use crate::edid;
+    use crate::hdmi_phy as phy;
+    use crate::probe_decode::decode_timing;
+    use crate::pv;
+    use crate::timing::{self, Mode};
+
+    fn all() -> Vec<Mode> { timing::CEA.iter().chain(timing::DMT.iter()).copied().collect() }
+
+    #[test]
+    fn refresh_rates() {
+        let c = |vic| timing::CEA.iter().find(|m| m.vic == vic).unwrap().refresh_mhz();
+        assert_eq!(c(16), 60_000);
+        assert_eq!(c(4), 60_000);
+        assert_eq!(c(95), 30_000);
+        assert_eq!(c(31), 50_000);
+        assert_eq!(c(19), 50_000);
+        assert_eq!(timing::ntsc(&timing::CEA.iter().find(|m| m.vic == 16).unwrap()).clock_khz, 148_352);
+    }
+
+    #[test]
+    fn hdmi_timing_roundtrips_through_the_probe_decoder() {
+        for m in all() {
+            let t = timing::hdmi_timing(&m);
+            let d = decode_timing(t.horza, t.horzb, t.verta, t.vertb_even);
+            assert_eq!((d.hactive, d.htotal, d.vactive, d.vtotal), (m.hdisplay, m.htotal, m.vdisplay, m.vtotal), "{:?}", m);
+            assert_eq!((d.hsync_pos, d.vsync_pos), (m.phsync(), m.pvsync()));
+            assert_eq!(t.vertb_odd >> 16, m.htotal / 2);
+            assert_eq!(t.vertb_odd & 0x1ff, t.vertb_even);
+        }
+    }
+
+    #[test]
+    fn pv_registers_for_two_pixels_per_clock() {
+        // Measured on the first Pi: 1080p60 PV hactive 960, total 1100 x 1125.
+        let m = timing::CEA.iter().find(|m| m.vic == 16).unwrap();
+        let t = timing::pv_timing(m, 2);
+        assert_eq!((t.hactive, t.htotal(), t.vactive, t.vtotal()), (960, 1100, 1080, 1125));
+        assert_eq!(pv::infer_ppc(1920, t.hactive), Some(2));
+        let (ha, hb, va, vb) = pv::encode(&t);
+        assert_eq!(pv::decode(ha, hb, va, vb), t);
+        assert_eq!(hb & 0xffff, 960);
+        assert_eq!(timing::pv_v_control(2), 2);
+        assert_eq!(timing::pv_v_control(1), 2 | 1 << 29);
+        // every table mode with even horizontal fields is accepted at 2 ppc up to 340 MHz
+        for m in all() {
+            let why = timing::unsupported(&m, 2);
+            if m.hdisplay % 2 == 0 && m.hfp() % 2 == 0 && m.hsw() % 2 == 0 && m.hbp() % 2 == 0 { assert!(why.is_none(), "{:?} {:?}", m, why); }
+        }
+    }
+
+    #[test]
+    fn pv_control_fifo_level() {
+        // 64-byte FIFO minus 3 * 6 pixels of latency = 46, low 6 bits at 20:15, nothing above.
+        let c = timing::pv_control();
+        assert_eq!((c >> 15) & 0x3f, 46);
+        assert_eq!((c >> 25) & 3, 0);
+        assert_eq!(c & 1, 0, "EN is set separately");
+        assert_ne!(c & 2, 0, "FIFO_CLR");
+    }
+
+    #[test]
+    fn clock_policy() {
+        assert_eq!(timing::hsm_rate_hz(148_500_000), 149_985_000);
+        assert_eq!(timing::hsm_rate_hz(25_175_000), 120_000_000);
+        assert_eq!(timing::bvb_rate_hz(74_250_000), 75_000_000);
+        assert_eq!(timing::bvb_rate_hz(148_500_000), 75_000_000);
+        assert_eq!(timing::bvb_rate_hz(297_000_000), 150_000_000);
+        assert_eq!(timing::bvb_rate_hz(340_000_000), 300_000_000);
+        let p = clk::plan(297_000_000);
+        assert_eq!((p.hsm_hz, p.bvb_hz), (299_970_000, 150_000_000));
+        assert_eq!(clk::hsm_request(150_000_000, 120_000_000), None);
+        assert_eq!(clk::hsm_request(0, 120_000_000), Some(120_000_000));
+        assert_eq!(clk::set_rate_vals(13, 150_000_000), [13, 150_000_000, 0]);
+    }
+
+    #[test]
+    fn phy_vco_and_rate_manager() {
+        // Computed independently from vc6_phy_get_vco_freq / phy_get_rm_offset (54 MHz crystal).
+        for (t, vco, div, off) in [
+            (25_175_000u64, 9_818_250_000u64, 39u32, 0x16ba38e3u32),
+            (74_250_000, 9_652_500_000, 13, 0x1658_0000),
+            (148_500_000, 10_395_000_000, 7, 0x1810_0000),
+            (297_000_000, 8_910_000_000, 3, 0x14a0_0000),
+        ] {
+            assert_eq!(phy::vco_freq(t), (vco, div));
+            assert!(vco >= phy::VCO_MIN_HZ && vco <= phy::VCO_MAX_HZ);
+            assert_eq!(phy::rm_offset(vco), off);
+            assert_eq!(phy::rm_offset_reg(vco), 1 << 31 | off);
+        }
+    }
+
+    #[test]
+    fn phy_lane_settings_by_rate() {
+        // Linux vc6_hdmi_phy_settings: <= 222 MHz, <= 297 MHz, <= 597 MHz.
+        assert_eq!(phy::lane_words(148_500_000), [0x80828700; 4]);
+        assert_eq!(phy::lane_words(222_000_000), [0x80828700; 4]);
+        assert_eq!(phy::lane_words(222_000_001), [0xc0870000, 0xc0870000, 0xc0870000, 0xc0870800]);
+        assert_eq!(phy::lane_words(297_000_000)[0], 0xc0870000);
+        assert_eq!(phy::lane_words(297_000_001)[3], 0x849f8f00);
+        assert_eq!(phy::lane_words(900_000_000), phy::lane_words(597_000_000));
+        // decode the first entry back into the C fields
+        let w = phy::lane_words(74_250_000)[0];
+        assert_eq!(w >> 28, 8, "ext_current_ctl 200 mA");
+        assert_eq!((w >> 23) & 3, 1, "ldmos_bias_ctl 0.85 V");
+        assert_eq!((w >> 17) & 1, 1, "ext_current_src_en");
+        assert_eq!((w >> 12) & 0xf, 8, "int_current_ctl");
+        assert_eq!((w >> 8) & 7, 7, "main_tap_current_select 17.6 mA");
+    }
+
+    #[test]
+    fn phy_write_order() {
+        let mut img = [(phy::Block::Phy, 0usize, 0u32); 40];
+        let n = phy::phy_writes(148_500_000, &mut img);
+        assert_eq!(n, 25);
+        assert_eq!(img[0], (phy::Block::Phy, phy::PHY_RESET_CTL, 0));
+        assert_eq!(img[2], (phy::Block::Phy, phy::PHY_PLL_POST_KDIV, phy::KDIV_BYPASS_EN));
+        assert_eq!(img[3].2, 0x810c6000);
+        assert_eq!(img[11], (phy::Block::Phy, phy::PHY_PLL_MISC_0 + 32, 0xf80f8000));
+        assert_eq!(img[12], (phy::Block::Phy, phy::PHY_PLL_REFCLK, 1 << 13 | 54));
+        assert_eq!(img[13], (phy::Block::Phy, phy::PHY_RESET_CTL, 0x7f));
+        assert_eq!(img[14], (phy::Block::Rm, phy::RM_OFFSET, 1 << 31 | 0x1810_0000));
+        assert_eq!(img[15], (phy::Block::Phy, phy::PHY_PLL_VCOCLK_DIV, 1 << 10 | 7));
+        assert_eq!(img[17], (phy::Block::Phy, phy::PHY_PLL_POST_KDIV, 2 << 2 | 1));
+        assert_eq!(img[22], (phy::Block::Phy, phy::PHY_TMDS_CLK_WORD_SEL, 0));
+        assert_eq!(img[n - 1], (phy::Block::Phy, phy::PHY_PLL_POWERUP_CTL, 1));
+        let mut hi = [(phy::Block::Phy, 0usize, 0u32); 40];
+        let _ = phy::phy_writes(594_000_000, &mut hi);
+        assert_eq!(hi[22], (phy::Block::Phy, phy::PHY_TMDS_CLK_WORD_SEL, 3));
+    }
+
+    #[test]
+    fn avi_infoframe_and_csc() {
+        for m in all() {
+            let f = timing::avi_infoframe(&m);
+            assert_eq!(f.iter().fold(0u8, |a, x| a.wrapping_add(*x)), 0, "checksum {:?}", m);
+            assert_eq!(f[7], m.vic);
+        }
+        let hd = timing::CEA.iter().find(|m| m.vic == 16).unwrap();
+        let f = timing::avi_infoframe(hd);
+        assert_eq!(f[5] >> 4 & 3, 2, "16:9");
+        assert_eq!(f[6] >> 2 & 3, 1, "limited RGB for a CEA mode");
+        assert_eq!(timing::csc_rgb(false), [0x2000, 0, 0x2000_0000, 0, 0, 0x2000]);
+        assert_eq!(timing::csc_rgb(true)[0], 0x1b80);
+        assert_eq!(timing::csc_rgb(true)[1], 0x0400_0000);
+        assert!(!timing::limited_range(timing::CEA.iter().find(|m| m.vic == 1).unwrap()));
+    }
+
+    fn sum_fix(b: &mut [u8; 128]) { b[127] = 0; b[127] = 0u8.wrapping_sub(b.iter().fold(0u8, |a, x| a.wrapping_add(*x))); }
+
+    fn dtd(m: &Mode) -> [u8; 18] {
+        let mut d = [0u8; 18];
+        let c = (m.clock_khz / 10) as u16;
+        d[0] = c as u8; d[1] = (c >> 8) as u8;
+        let (hb, vb) = (m.htotal - m.hdisplay, m.vtotal - m.vdisplay);
+        d[2] = m.hdisplay as u8; d[3] = hb as u8; d[4] = ((m.hdisplay >> 4) & 0xf0 | (hb >> 8)) as u8;
+        d[5] = m.vdisplay as u8; d[6] = vb as u8; d[7] = ((m.vdisplay >> 4) & 0xf0 | (vb >> 8)) as u8;
+        d[8] = m.hfp() as u8; d[9] = m.hsw() as u8; d[10] = ((m.vfp() & 0xf) << 4 | (m.vsw() & 0xf)) as u8;
+        d[11] = ((m.hfp() >> 8) << 6 | (m.hsw() >> 8) << 4 | (m.vfp() >> 4) << 2 | (m.vsw() >> 4)) as u8;
+        d[17] = 0x18 | if m.pvsync() { 4 } else { 0 } | if m.phsync() { 2 } else { 0 };
+        d
+    }
+
+    /// A monitor-like EDID: preferred 1080p60 DTD, established 640x480/800x600/1024x768, a CEA
+    /// block with SVDs for 1080p60, 720p60, 4K30 (+ a 4K60 VIC 97 this driver does not offer), and
+    /// an HDMI vendor block.
+    fn sample(hdmi: bool) -> Vec<[u8; 128]> {
+        let hd = *timing::CEA.iter().find(|m| m.vic == 16).unwrap();
+        let mut b0 = [0u8; 128];
+        b0[..8].copy_from_slice(&edid::HEADER);
+        b0[35] = 0x21; b0[36] = 0x08;
+        for k in 0..8 { b0[38 + k * 2] = 1; b0[39 + k * 2] = 1; }
+        b0[54..72].copy_from_slice(&dtd(&hd));
+        b0[126] = 1;
+        sum_fix(&mut b0);
+        let mut b1 = [0u8; 128];
+        b1[0] = 0x02; b1[1] = 3;
+        let mut p = 4;
+        let svds = [0x90u8, 4, 0x80 | 95, 97];
+        b1[p] = 2 << 5 | svds.len() as u8; p += 1;
+        for s in svds { b1[p] = s; p += 1; }
+        if hdmi { b1[p] = 3 << 5 | 5; b1[p + 1..p + 6].copy_from_slice(&[0x03, 0x0c, 0x00, 0x10, 0x00]); p += 6; }
+        b1[2] = p as u8;
+        sum_fix(&mut b1);
+        vec![b0, b1]
+    }
+
+    #[test]
+    fn edid_modes_and_sink() {
+        let blocks = sample(true);
+        let refs: Vec<&[u8]> = blocks.iter().map(|b| &b[..]).collect();
+        let e = edid::parse(&refs, 2);
+        assert!(e.valid && e.hdmi && e.extensions == 1);
+        let has = |w, h, mhz| e.modes().iter().any(|m| m.hdisplay == w && m.vdisplay == h && m.refresh_mhz() == mhz);
+        assert!(has(1920, 1080, 60_000), "1080p60");
+        assert!(has(1280, 720, 60_000), "720p60");
+        assert!(has(3840, 2160, 30_000), "4K30 (297 MHz)");
+        assert!(has(640, 480, 59_940) || has(640, 480, 60_000));
+        assert!(has(1024, 768, 60_004) || e.modes().iter().any(|m| m.hdisplay == 1024));
+        assert!(e.modes().iter().all(|m| m.tmds_hz() <= timing::MAX_TMDS_HZ), "nothing above 340 MHz");
+        assert_eq!(e.preferred, Some(0));
+        assert_eq!((e.modes[0].hdisplay, e.modes[0].vdisplay), (1920, 1080));
+        assert!(e.modes().iter().any(|m| m.hdisplay == 1920 && m.clock_khz == 148_352), "1080p59.94");
+        // no duplicates
+        for (i, a) in e.modes().iter().enumerate() { for b in &e.modes()[i + 1..] { assert!(!(a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.clock_khz == b.clock_khz && a.htotal == b.htotal)); } }
+        let dvi = sample(false);
+        let refs: Vec<&[u8]> = dvi.iter().map(|b| &b[..]).collect();
+        assert!(!edid::parse(&refs, 2).hdmi, "no vendor block = DVI");
+    }
+
+    #[test]
+    fn edid_rejects_junk_and_falls_back() {
+        let bad = [0u8; 128];
+        assert!(!edid::parse(&[&bad[..]], 2).valid);
+        let mut b = sample(true)[0];
+        b[10] ^= 1;
+        assert!(!edid::parse(&[&b[..]], 2).valid, "checksum");
+        let f = edid::fallback(2);
+        assert_eq!((f.modes[0].hdisplay, f.modes[0].vdisplay), (1920, 1080));
+        assert!(!f.hdmi);
+        // odd horizontal fields are dropped at 2 ppc
+        let mut odd = timing::CEA[2];
+        odd.hsync_start += 1;
+        assert!(timing::unsupported(&odd, 2).is_some());
+        assert!(timing::unsupported(&odd, 1).is_none());
+    }
+
+    /// A fake brcmstb BSC: write then read transfers against a 256-byte EDID image.
+    struct Fake { regs: [u32; 0x58 / 4], image: Vec<u8>, ptr: usize, t: u64, log: Vec<(usize, u32)> }
+    impl Bsc for Fake {
+        fn rd(&mut self, off: usize) -> u32 { self.regs[off / 4] }
+        fn wr(&mut self, off: usize, v: u32) {
+            self.log.push((off, v));
+            if off == ddc::REG_IIC_ENABLE {
+                if v & 1 != 0 {
+                    let addr = self.regs[ddc::REG_CHIP_ADDRESS / 4];
+                    let cnt = (self.regs[ddc::REG_CNT / 4] & 0x3f) as usize;
+                    let read = addr & 1 != 0;
+                    if !read && addr >> 1 == 0x50 && cnt == 1 { self.ptr = (self.regs[ddc::REG_DATA_IN / 4] & 0xff) as usize; }
+                    if read {
+                        for i in 0..cnt { let b = self.image[self.ptr + i]; let w = &mut self.regs[ddc::REG_DATA_OUT / 4 + i / 4]; if i % 4 == 0 { *w = 0; } *w |= (b as u32) << (8 * (i % 4)); }
+                        self.ptr += cnt;
+                    }
+                    self.regs[ddc::REG_IIC_ENABLE / 4] = v | 2; // INTRP: done
+                } else { self.regs[ddc::REG_IIC_ENABLE / 4] = v; }
+            } else { self.regs[off / 4] = v; }
+        }
+        fn now_ns(&mut self) -> u64 { self.t += 1000; self.t }
+    }
+
+    #[test]
+    fn ddc_reads_a_block() {
+        let blocks = sample(true);
+        let mut image = Vec::new();
+        for b in &blocks { image.extend_from_slice(b); }
+        let mut f = Fake { regs: [0; 0x58 / 4], image: image.clone(), ptr: 0, t: 0, log: vec![] };
+        ddc::init(&mut f);
+        assert_eq!(f.regs[ddc::REG_CTLHI / 4] & 0x40, 0x40, "4-byte data registers");
+        let mut out = [0u8; 128];
+        ddc::read_block(&mut f, 0, &mut out).unwrap();
+        assert_eq!(&out[..], &image[..128]);
+        ddc::read_block(&mut f, 1, &mut out).unwrap();
+        assert_eq!(&out[..], &image[128..256]);
+        // the last chunk of the read ends with a STOP: none of NOSTART / NOSTOP / RESTART set before the final enable
+        let last = f.log.iter().rev().find(|(o, v)| *o == ddc::REG_IIC_ENABLE && v & 1 != 0).unwrap().1;
+        assert_eq!(last & 0x70, 0x20, "final chunk: NOSTART only (stop generated)");
+    }
+}

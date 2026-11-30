@@ -188,6 +188,10 @@ pub mod hdmi {
         Sink { state, flags, pix_khz, sink, d0: crate::hdmi_plat::is_d0(), d0_unknown: crate::hdmi_plat::stepping_code() == 2 }
     }
     pub fn monotonic_ns() -> u64 { ::sched::monotonic_ns() }
+    /// A modeset is in progress (`pi.kms=2`): leave the HDMI registers alone.
+    pub fn display_paused() -> bool { crate::hdmi_plat::audio_paused() }
+    /// Counts completed modesets.
+    pub fn display_gen() -> u32 { crate::hdmi_plat::display_gen() }
     /// Uncached device mapping; 0 on failure.
     pub fn ioremap_uc(phys: u64, len: usize) -> usize {
         ::mm::kva::ioremap(phys, len, ::mm::kva::CacheMode::Uncached).unwrap_or(0)
