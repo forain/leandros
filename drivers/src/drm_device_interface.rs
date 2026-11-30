@@ -829,8 +829,8 @@ pub struct SysConn {
     pub nmodes: usize,
     /// width, height, refresh Hz
     pub modes: [(u32, u32, u32); 17],
-    /// Raw EDID (up to 256 bytes); `edid_len` 0 = none.
-    pub edid: [u8; 256],
+    /// Raw EDID (up to 1024 bytes, 8 blocks); `edid_len` 0 = none.
+    pub edid: [u8; 1024],
     pub edid_len: usize,
 }
 
@@ -845,7 +845,7 @@ fn sysfs_drm_present() -> bool {
 /// Connector `i` (0 = the primary, 1.. = the backend's extras), `None` past the end.
 pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     if !sysfs_drm_present() { return None; }
-    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 17], edid: [0; 256], edid_len: 0 };
+    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 17], edid: [0; 1024], edid_len: 0 };
     if i == 0 {
         c.conn_type = if crate::gpu_kms::internal_panel() { 14 } else { 11 };
         c.type_id = 1;
@@ -854,7 +854,7 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
         for k in 0..n { c.modes[k] = (sizes[k].0, sizes[k].1, 60); }
         c.nmodes = n;
         if let Some(e) = crate::virtio_gpu::primary_edid() {
-            let l = e.len().min(256);
+            let l = e.len().min(1024);
             c.edid[..l].copy_from_slice(&e[..l]);
             c.edid_len = l;
         }

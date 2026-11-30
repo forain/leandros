@@ -115,6 +115,28 @@ mod tests {
     }
 
     #[test]
+    fn edid_total_len_blocks() {
+        // base block only, zero-padded to the virtio 1024-byte field
+        let mut v = [0u8; 1024];
+        v[..128].copy_from_slice(&edid_base(0));
+        assert_eq!(edid_total_len(&v), Some(128));
+        // one extension block (QEMU's 256-byte EDID)
+        v[..128].copy_from_slice(&edid_base(1));
+        assert_eq!(edid_total_len(&v), Some(256));
+        // three extensions = 512 bytes (more than the old 256-byte limit)
+        v[..128].copy_from_slice(&edid_base(3));
+        assert_eq!(edid_total_len(&v), Some(512));
+        // a truncated delivery keeps whole blocks only
+        assert_eq!(edid_total_len(&v[..300]), Some(256));
+        // extension count above the delivered data is clamped
+        v[..128].copy_from_slice(&edid_base(255));
+        assert_eq!(edid_total_len(&v), Some(1024));
+        // bad header / short
+        assert_eq!(edid_total_len(&[0u8; 256]), None);
+        assert_eq!(edid_total_len(&v[..100]), None);
+    }
+
+    #[test]
     fn edid_hdmi_vs_dvi() {
         assert_eq!(edid_extensions(&edid_base(1)), Some(1));
         assert_eq!(edid_extensions(&[0u8; 128]), None);
