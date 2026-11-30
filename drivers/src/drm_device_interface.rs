@@ -8706,7 +8706,14 @@ impl DrmDeviceInterface {
             let r = &ov[oi].req;
             let crtc_id = r.crtc_id.unwrap_or(OV_CRTC[oi].load(Ordering::Relaxed));
             let mut q = cur;
-            q.token = match r.fb_id { Some(0) => 0, Some(fb) => { let t = ext_fb_token(fb); if t == 0 { return Err(DriverError::InvalidParameter); } t } None => cur.token };
+            q.token = match r.fb_id { Some(0) => 0, Some(fb) => {
+                let mut t = ext_fb_token(fb);
+                // A plain dumb framebuffer is acceptable to a pipe that takes them (the stub): its id is the token.
+                let dumb_ok = crate::gpu_kms::pipe_x(ci).map_or(false, |p| p.dumb_ok);
+                if t == 0 && dumb_ok && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_some() { t = fb; }
+                if t == 0 { return Err(DriverError::InvalidParameter); }
+                t
+            } None => cur.token };
             if crtc_id == 0 { q.token = 0; }
             if let Some(v) = r.src_x { q.src[0] = v; }
             if let Some(v) = r.src_y { q.src[1] = v; }
