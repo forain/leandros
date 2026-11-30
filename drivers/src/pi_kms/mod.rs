@@ -194,6 +194,18 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     FW_LPTRS.store(c0.lptrs, Ordering::Relaxed);
     FW_INTEN.store(hvs::Regs::rd(&pvm, PV_INTEN), Ordering::Relaxed);
     let hi = dl_words.min(DLIST_ADDR_WORDS);
+    // Lists an earlier kernel left behind (never refilled): reclaim them, except any a channel runs.
+    let live: [usize; 4] = [chs[0].head(), chs[0].lact(), chs[1].head(), chs[1].lact()];
+    let mut reclaimed = 0u32;
+    for at in 2048..hi.saturating_sub(LIST_WORDS) {
+        if live.iter().any(|&l| l <= at + LIST_WORDS && at <= l + LIST_WORDS) { continue; }
+        let w: [u32; LIST_WORDS] = core::array::from_fn(|i| dl_word(at + i));
+        if dlist::is_our_list(&w) {
+            for i in 0..LIST_WORDS { wr(DLIST_OFF + (at + i) * 4, DLIST_FREE); }
+            reclaimed += 1;
+        }
+    }
+    if reclaimed != 0 { log(&format!("[pikms] reclaimed {} stale display lists left by an earlier kernel\n", reclaimed)); }
     let mut alloc = dlist::DlistAlloc::<16>::new(2048, hi);
     // Confirm room exists before committing.
     let probe = alloc.alloc(LIST_WORDS, |at, len| dlist::region_free(&core::array::from_fn::<u32, LIST_WORDS, _>(|i| if i < len { dl_word(at + i) } else { 0 })));
@@ -313,7 +325,11 @@ fn service(s: &mut State, now: u64, from_irq: bool) {
     let on_screen = s.cur;
     let mut keep = Vec::new();
     for (h, at) in core::mem::take(&mut s.stale) {
-        if frames.wrapping_sub(at) >= 2 && h != on_screen && h != (lact as usize) { s.alloc.free(h); } else { keep.push((h, at)); }
+        if frames.wrapping_sub(at) >= 2 && h != on_screen && h != (lact as usize) {
+            // Back to the firmware's free pattern, so the space passes `region_free` when reused.
+            for i in 0..LIST_WORDS { wr(DLIST_OFF + (h + i) * 4, DLIST_FREE); }
+            s.alloc.free(h);
+        } else { keep.push((h, at)); }
     }
     s.stale = keep;
     let mut keep = Vec::new();

@@ -243,3 +243,16 @@ fn ppc_inference_measured() {
     assert_eq!((full.hactive, full.htotal(), full.vtotal()), (1920, 2200, 1125));
     assert_eq!(full.refresh_mhz(148_352), 59_940);
 }
+
+#[test]
+fn our_lists_are_recognised_the_firmware_plane_is_not() {
+    let l = build_primary(&FW, 0x1_0000_0000, 7680);
+    assert!(is_our_list(&l));
+    let mut fw9 = [0u32; PLANE_WORDS + 1];
+    fw9[..8].copy_from_slice(&[0x600c_c007, 0, 0x0000_fff0, 0x0437_077f, 0x8000_002d, 0, 0x3f40_0000, 0x1e00]);
+    fw9[8] = 0xb0b0_b0b0;
+    assert!(!is_our_list(&fw9));
+    let mut bad = l; bad[8] = 0;
+    assert!(!is_our_list(&bad));
+    assert!(!is_our_list(&[DLIST_FREE; 9]));
+}
