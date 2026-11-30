@@ -107,10 +107,34 @@ fn modetest(seq: &[(u32, u32)], delay_s: u64, hold_s: u64) {
         let r = set_mode(&m);
         log(&format!("[pikms] modetest step {} -> {} clock={}: {:?} in {} ms\n", i, fmt_mode(&m), m.clock_khz, r, sched::monotonic_ns().wrapping_sub(t0) / 1_000_000));
         sched::kthread::sleep_ns(hold_s * 1_000_000_000);
+        let before = proc::LATCHED.load(Ordering::Relaxed);
+        let reflip = reflip();
+        sched::kthread::sleep_ns(150_000_000);
+        log(&format!("[pikms] modetest step {} re-flip of the BO on screen: {:?}, latched {}->{}\n", i, reflip, before, proc::LATCHED.load(Ordering::Relaxed)));
+        log(&format!("[pikms] modetest step {} regs: {}\n", i, regs_line()));
         let (fl, lat) = (proc::FLIPS.load(Ordering::Relaxed), proc::LATCHED.load(Ordering::Relaxed));
         log(&format!("[pikms] modetest step {} held {} s: flips {}->{} latched={} irqs={} {}\n", i, hold_s, f0, fl, lat, proc::IRQS.load(Ordering::Relaxed), audio_line()));
     }
     log("[pikms] modetest done\n");
+}
+
+/// Flip the BO that is on screen again (what a compositor does on its next frame).
+fn reflip() -> Result<(), DriverError> {
+    let (obj, phys, pitch, w, h) = {
+        let g = STATE.lock();
+        let s = g.as_ref().ok_or(DriverError::NotFound)?;
+        (s.cur_obj, s.cur_phys, s.cur_pitch, s.cur_w, s.cur_h)
+    };
+    if obj == 0 { return Err(DriverError::NotFound); }
+    queue(obj, phys, w, h, pitch, 0)
+}
+
+fn regs_line() -> String {
+    let g = MS.try_lock();
+    let Some(ms) = g.as_ref().and_then(|g| g.as_ref()) else { return String::new() };
+    format!("hdmi0 {} | pv0 control={:#x} vcontrol={:#x} horza={:#x} horzb={:#x} verta={:#x} vertb={:#x} stat={:#x} hvs status={:#x} dl={:#x}",
+        ms.port.summary(), pv_rd(PV_CONTROL), pv_rd(PV_V_CONTROL), pv_rd(0x0c), pv_rd(0x10), pv_rd(0x14), pv_rd(0x18), pv_rd(0x2c),
+        rd(ch(0, CH_STATUS)), rd(ch(0, CH_DL)))
 }
 
 fn frames_of_flips() -> u64 { proc::FLIPS.load(Ordering::Relaxed) }

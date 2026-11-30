@@ -520,7 +520,10 @@ mod hw {
                 let k = env::sink().pix_khz;
                 if k != 0 { self.pix_khz = k; }
                 self.policy.rearm();
-                if let Err(why) = self.restart_hw(IRQ_INFOFRAME_SPIN_NS) { self.go_dead(why); }
+                match self.restart_hw(IRQ_INFOFRAME_SPIN_NS) {
+                    Ok(()) => logf!("[hdmiaud] display mode changed: pix={} kHz N={} CTS={} (audio reprogrammed, InfoFrame rewritten)\n", self.pix_khz, self.n, self.cts),
+                    Err(why) => self.go_dead(why),
+                }
                 return;
             }
             self.infoframe_tick();
