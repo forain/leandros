@@ -1698,6 +1698,7 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
     // The host's render-server proxy must still answer it (not drop it with the
     // context): every out-fence signals through poll and through a syncobj wait.
     {
+        let vstream: [u32; 4] = [188, 0, 1, 0];
         let mut made = 0u32;
         let mut sig_poll = 0u32;
         let mut sig_sync = 0u32;
