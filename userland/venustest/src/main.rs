@@ -1114,6 +1114,8 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
         let held3 = fence_hold_mode(3);
         let mut eh = exec_req(EXECBUF_FENCE_FD_OUT, &stream, &[], 0);
         let okh = ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &mut eh as *mut _) == 0 && eh.fence_fd >= 3;
+        // Syncobj path: the stalled fence imported into a syncobj must read ETIME the whole time.
+        let sh7c = if okh { syncobj_from_sync_file(fd, eh.fence_fd) } else { 0 };
         let mut ok_n = 0u64;
         let mut fails = 0u64;
         let mut early = false;
@@ -1134,8 +1136,10 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
         let still_held = okh && !early && !poll_in_within(eh.fence_fd, 100);
         let dropped1 = fence_stat(b"ahead_dropped");
         let refused1 = fence_stat(b"submit_refused");
+        let sh_still = sh7c != 0 && syncobj_wait_ms(fd, sh7c, 100) == 62;
         let rel = fence_hold_mode(0);
         let signals = okh && poll_in_within(eh.fence_fd, 2000);
+        let sh_signals = sh7c != 0 && syncobj_wait_ms(fd, sh7c, 2000) == 0;
         if okh { close(eh.fence_fd); }
         // Healthy again once the floor caught up.
         let mut ea = exec_req(EXECBUF_FENCE_FD_OUT, &stream, &[], 0);
@@ -1158,6 +1162,12 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
             failures += 1;
         }
         if !report(b"phase7c_deep_stalled_fence_signals_on_release", rel && signals && again) {
+            failures += 1;
+        }
+        if !report(b"phase7c_syncobj_stalled_fence_etime_while_stalled", still_held && sh_still) {
+            failures += 1;
+        }
+        if !report(b"phase7c_syncobj_signals_on_release", rel && sh_signals) {
             failures += 1;
         }
     }
@@ -1680,6 +1690,39 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
         out_u64(!e_hung as u64); out_u64(e_rel as u64); out_u64(e_orph_back as u64); out(b"\n");
         if !report(b"phase7h_e_orphan_on_idle_host_is_no_hang", e_ok && !e_hung && e_rel) { failures += 1; }
         if !report(b"phase7h_f_orphan_heals_by_next_create_on_id", e_orph_back) { failures += 1; }
+    }
+
+    // -- 7i. A destroyed context's late fence is delivered by the host ----------
+    // No hold knob: submit one ringed out-fence per fresh Venus context and close the
+    // context straight away, so the fence retires after its context was destroyed.
+    // The host's render-server proxy must still answer it (not drop it with the
+    // context): every out-fence signals through poll and through a syncobj wait.
+    {
+        let vstream: [u32; 4] = [188, 0, 1, 0];
+        let mut made = 0u32;
+        let mut sig_poll = 0u32;
+        let mut sig_sync = 0u32;
+        let fb = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        for _ in 0..8 {
+            let fx = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+            if fx < 0 || !ctx_init_venus(fx) { if fx >= 0 { close(fx); } continue; }
+            let mut ex = exec_req(EXECBUF_FENCE_FD_OUT | EXECBUF_RING_IDX, &vstream, &[], 0);
+            if ioctl(fx, DRM_IOCTL_VIRTGPU_EXECBUFFER, &mut ex as *mut _) == 0 && ex.fence_fd >= 3 {
+                made += 1;
+                let sh = if fb >= 0 { syncobj_from_sync_file(fb, ex.fence_fd) } else { 0 };
+                close(fx);
+                if poll_in_within(ex.fence_fd, 5000) { sig_poll += 1; }
+                if sh != 0 && syncobj_wait_ms(fb, sh, 5000) == 0 { sig_sync += 1; }
+                close(ex.fence_fd);
+            } else {
+                close(fx);
+            }
+        }
+        if fb >= 0 { close(fb); }
+        out(b"  7i: made="); out_u64(made as u64); out(b" poll="); out_u64(sig_poll as u64);
+        out(b" sync="); out_u64(sig_sync as u64); out(b"\n");
+        if !report(b"phase7i_destroyed_ctx_late_fence_signals_poll", made == 8 && sig_poll == made) { failures += 1; }
+        if !report(b"phase7i_destroyed_ctx_late_fence_signals_syncobj", made == 8 && sig_sync == made) { failures += 1; }
     }
 
     // Unlock drains only happen when an interrupt loses the device lock, which a
