@@ -99,12 +99,13 @@ fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
     if slot.as_ref().is_some_and(|b| b.len >= need) { return true; }
     if let Some(b) = slot.take() { b.free(); }
     *slot = DmaBuf::alloc_named(need, DMA_LIMIT, name);
-    if slot.is_none() { trace(&alloc::format!("[hevcsf] grow({}) {} bytes: no DMA memory\n", name, need)); }
+    if slot.is_none() { drivers::pci::serial_debug(&alloc::format!("[hevcsf] grow({}) {} bytes: no DMA memory\n", name, need)); }
     slot.is_some()
 }
 
-/// Decode-path trace (serial); on while `hevc.sftrace=1` is not needed: it is a few lines per picture.
-fn trace(msg: &str) { drivers::pci::serial_debug(msg); }
+/// Per-picture decode trace (`hevc.trace=1` on the kernel command line); off by default.
+static TRACE: AtomicBool = AtomicBool::new(false);
+fn trace(msg: &str) { if TRACE.load(Ordering::Relaxed) { drivers::pci::serial_debug(msg); } }
 
 // ── backend: stage, decode, output ──────────────────────────────────────────
 
@@ -344,6 +345,7 @@ impl M2mDriver for HevcDec {
 pub(super) fn init(_port: u32) {
     let off = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.v4l2=0");
     if off { return; }
+    TRACE.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.trace=1"), Ordering::Relaxed);
     m2m::register(DEV_HEVC_SF, &HEVC);
     register_node("/dev/video20", DEV_HEVC_SF, VIDEO_MAJOR, 20);
 }
