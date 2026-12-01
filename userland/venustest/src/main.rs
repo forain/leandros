@@ -1483,7 +1483,8 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
     }
 
     // ── 2g. Whole-host-silent write-off does NOT mark the context lost ──────
-    // One fence held past the 10 s limit while NOTHING else is answered: the
+    // One fence held past the 10 s limit while NOTHING else is answered (hold
+    // mode 7 discards ambient answers such as a console flush): the
     // host looks silent (a host-wide stall that recovers), so the write-off
     // must not turn into a guilty-context verdict: no error status, no
     // ECANCELED on the next ringed submit.
@@ -1495,7 +1496,7 @@ unsafe fn phase7_simulate_syncobj(fd: c_int) -> i32 {
         let mut oka = false;
         let mut a_wo = false;
         if inited {
-            fence_hold_mode(4);
+            fence_hold_mode(7);
             oka = ioctl(fa, DRM_IOCTL_VIRTGPU_EXECBUFFER, &mut ea as *mut _) == 0 && ea.fence_fd >= 3;
             a_wo = oka && poll_in_within(ea.fence_fd, 18000);
         }
