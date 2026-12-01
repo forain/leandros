@@ -17,3 +17,4 @@ mod tests;
 #[path = "../../src/hdmi_probe/decode.rs"] pub mod probe_decode;
 #[path = "../../src/pi_kms/ddc.rs"] pub mod ddc;
 #[path = "../../src/pi_kms/plane.rs"] pub mod plane;
+#[path = "../../src/pi_kms/hpd.rs"] pub mod hpd;

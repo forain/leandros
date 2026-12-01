@@ -140,6 +140,20 @@ pub fn set_clocks(plan: &clk::Plan) {
     log(&alloc::format!("[pikms] clocks: hsm cur={} want={} set={:?}; bvb want={} set={:?}\n", cur, plan.hsm_hz, r1, plan.bvb_hz, r2));
 }
 
+/// The firmware's HSM clock is at least, and BVB exactly, what `plan` wants: bringing a second port
+/// up then needs no clock request at all.
+pub fn shared_clocks_serve(plan: &clk::Plan) -> bool {
+    let hsm = fw_clock(clk::CLK_HSM, crate::rpi_mailbox::TAG_GET_CLOCK_RATE).unwrap_or(0) as u64;
+    let bvb = fw_clock(clk::CLK_BVB, crate::rpi_mailbox::TAG_GET_CLOCK_RATE).unwrap_or(0) as u64;
+    log(&alloc::format!("[pikms] shared clocks: hsm={} (want <= {}) bvb={} (want {})\n", hsm, plan.hsm_hz, bvb, plan.bvb_hz));
+    clk::hsm_request(hsm, plan.hsm_hz).is_none() && bvb == plan.bvb_hz
+}
+
+/// Map the `hdmi` register block of port `n` alone (HPD polling needs nothing else).
+pub fn map_hdmi_regs(n: usize) -> Option<usize> { ioremap(HDMI[n], 0x300, CacheMode::Uncached) }
+/// `HDMI_HOTPLUG` bit 0 (CONNECTED) of a mapped `hdmi` block.
+pub fn hotplug_connected(hdmi_base: usize) -> bool { rd(hdmi_base, HOTPLUG) & 1 != 0 }
+
 // ---- DDC / EDID ----
 
 struct Win(usize);
@@ -231,10 +245,15 @@ fn play_phy(p: &Port, tmds: u64) {
 /// timings, pixelvalve, CSC, video on, scheduler mode, AVI InfoFrame, FIFO recenter. Err names the
 /// step that failed to come up.
 pub fn enable(p: &Port, pv: usize, mode: &Mode, ppc: u32, sink_hdmi: bool, tmds_hz: u64, pv_ctl: u32) -> Result<(), &'static str> {
-    set_clocks(&clk::plan(tmds_hz));
+    if p.n == 0 {
+        set_clocks(&clk::plan(tmds_hz));
+    } else if !shared_clocks_serve(&clk::plan(tmds_hz)) {
+        // HSM / BVB are one pair of firmware clocks for both ports: never retune them under a live HDMI0.
+        return Err("the shared hdmi clocks would have to change");
+    }
     // vc5_hdmi_reset + pre_crtc_configure
     reset_pulse(p);
-    wr(p.hd, HD_DVP_CTL, 0);
+    if p.n == 0 { wr(p.hd, HD_DVP_CTL, 0); } // shared hd register: port 1 must not touch the live port 0
     rmw(p.dvp, CLOCK_STOP, 0, CLOCK_STOP_PIXEL);
     play_phy(p, tmds_hz);
     rmw(p.hdmi, SCHED, 0, SCHED_MANUAL_FORMAT | SCHED_IGNORE_VSYNC_PREDICTS);
