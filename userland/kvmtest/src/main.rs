@@ -1914,26 +1914,26 @@ unsafe fn ph_dirtyring() -> bool {
     }
     let s1 = dstats(&c);
     if !want(n, b"stats: entries reset == entries pushed", s1.ring_resets - s0.ring_resets, s1.ring_pushes - s0.ring_pushes) { return false; }
-    // soft limit: ring_used >= 256-64. GET_DIRTY_LOG re-protects without consuming, so 15-page rounds pile up entries.
+    // soft limit: 256 - 64 = 192 entries. GET_DIRTY_LOG re-protects without consuming, so 15-page rounds pile up entries.
+    let all = pages(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     let mut used = 0u32;
-    let mut rounds = 0;
-    while used < ENTRIES - 64 && rounds < 40 {
-        if !dirty_round(n, &c, pages(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])) { return false; }
-        used += 15; rounds += 1;
+    while used + 15 <= ENTRIES - 64 {
+        if !dirty_round(n, &c, all) { return false; }
+        used += 15;
         if dirty_get(&c, 0).is_err() { return fail(n, b"GET_DIRTY_LOG (re-protect) errno", errno() as u64); }
     }
-    // KVM_RUN must now leave with KVM_EXIT_DIRTY_RING_FULL before running the guest
+    // the next round crosses the soft limit part-way: KVM_RUN leaves with KVM_EXIT_DIRTY_RING_FULL before it ends
+    (c.ram.add(0x800) as *mut u32).write_volatile(all as u32);
+    coherent(c.ram.add(0x800));
     let (rc, e) = vrun(c.vcpu);
-    if rc != 0 { return fail(n, b"KVM_RUN with a soft-full ring: errno", e as u64); }
+    if rc != 0 { return fail(n, b"KVM_RUN crossing the soft limit: errno", e as u64); }
     if !want(n, b"exit_reason (want 31 = DIRTY_RING_FULL)", rd32(c.run, R_EXIT_REASON) as u64, EXIT_DIRTY_RING_FULL as u64) { return false; }
     let (rc, _) = vrun(c.vcpu);
     if rc != 0 || rd32(c.run, R_EXIT_REASON) != EXIT_DIRTY_RING_FULL { return fail(n, b"a second KVM_RUN must exit DIRTY_RING_FULL again", rd32(c.run, R_EXIT_REASON) as u64); }
     let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
-    if !want(n, b"harvested entries when full", k as u64, used as u64) { return false; }
+    if !want(n, b"entries when the ring went soft-full (256 - 64)", k as u64, (ENTRIES - 64) as u64) { return false; }
     if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != k as c_int { return fail(n, b"RESET after full: count", 0); }
-    // the ring is drained: the guest runs again (this KVM_RUN finishes the pending round, mask 0 -> next MMIO)
-    (c.ram.add(0x800) as *mut u32).write_volatile(0);
-    coherent(c.ram.add(0x800));
+    // the ring is drained: the interrupted round runs to its MMIO exit
     if expect_mmio(n, &c, b"after reset", MMIO_GPA, true, 4).is_none() { return false; }
     close(c.vm); close(kvm);
     pass(n, b"vCPU writes land in the mmapped ring, RESET consumes+re-protects, soft limit exits KVM_RUN with DIRTY_RING_FULL")
