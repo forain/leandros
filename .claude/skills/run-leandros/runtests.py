@@ -159,7 +159,7 @@ LONGLINE_CHECK = (
     + "echo \"longline: $__n steps: PASS\"; test $__n = 80"
 )
 
-# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is ports/ffmpeg62
+# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is the rpi-ffmpeg-libs APK (leandros repo)
 # (FFmpeg 8.1 + V4L2 Request HEVC hwaccel): the ffmpeg CLI loads it, has the hevc_v4l2request hwaccel (device type drm) and the hevc/sand pieces, and decodes.
 FFREQ_CHECK = (
     "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"ffreq: $1: PASS\" || { echo \"ffreq: $1: FAIL\"; __f=1; }; }; "

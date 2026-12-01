@@ -2897,19 +2897,6 @@ def main():
     else:
         print(f"  (no GStreamer staged: {_gst_root} missing — ports/gstreamer/build.sh {arch})")
 
-    # ── FFmpeg 8.1 + V4L2 Request HEVC hwaccel (aarch64, ports/ffmpeg62) ──────
-    # libavcodec.so.62/libavutil.so.60/libswresample.so.6 (+ avformat/avfilter/avdevice/swscale) and
-    # /usr/bin/ffmpeg, ffprobe from the Raspberry Pi FFmpeg fork; replaces Alpine's ffmpeg8 on aarch64.
-    _ff_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             "..", "ports", "ffmpeg62", "out", arch))
-    if arch == "aarch64":
-        if os.path.isfile(os.path.join(_ff_root, "usr", "lib", "libavcodec.so.62")):
-            _ff_n, _ff_bytes, _ff_won = _overlay_port_tree(_ff_root)
-            print(f"  FFmpeg(v4l2request): {_ff_n} file(s), {_ff_bytes // (1024 * 1024)} MiB "
-                  f"from {_ff_root}; image copy kept for {len(_ff_won)}: {' '.join(sorted(_ff_won))}")
-        else:
-            print(f"  (no FFmpeg v4l2request staged: {_ff_root} missing — ports/ffmpeg62/build.sh {arch})")
-
     # ── libflatpak (optional, ports/libflatpak) ─────────────────────────────
     # libflatpak.so.0 + closure (ostree, json-glib, libarchive, gpgme, ...) so
     # cosmic-store's Flatpak backend starts without `apk add flatpak`. Same overlay rules.
@@ -3007,7 +2994,14 @@ def main():
     m4_share_files.append(("/etc/apk", "world", ("\n".join(_ap_world) + "\n").encode()))
     _ap_rel = alpinepkgs.lk.REL
     m4_share_files.append(("/etc/apk", "repositories", "".join(
-        f"{alpinepkgs.lk.MIRROR}/{_ap_rel}/{r}\n" for r in ("main", "community")).encode()))
+        f"{alpinepkgs.lk.MIRROR}/{_ap_rel}/{r}\n" for r in ("main", "community")).encode()
+        + (alpinepkgs.lk.LEANDROS_PUBLIC_URL + "\n").encode()))
+    # LeandrOS repository signing key(s) (ports/apk/keys), beside alpine-keys: in-guest `apk upgrade` verifies with them.
+    _lk_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "apk", "keys"))
+    m4_share_dirs.add("/etc/apk/keys")
+    for _kn in sorted(os.listdir(_lk_dir)):
+        if _kn.endswith(".rsa.pub"):
+            m4_share_files.append(("/etc/apk/keys", _kn, os.path.join(_lk_dir, _kn)))
     # LeandrOS files that sit beside the packages
     _ff_port = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "firefox")
     bin_files.append(("firefox", os.path.join(_ff_port, "firefox.sh"), 0o100755))

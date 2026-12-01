@@ -176,6 +176,8 @@ pkg podman 6.1.4-r1 community Q1UPscW1rLp4VV6wT9fe6b46wFzTM= 2477de53fe08d102d60
 pkg rav1e-libs 0.8.1-r0 community Q1RiucukLoAB4RS2HL9cg2AKKsqPc= c236c1372a8a8c9d9ea87919f39ba0aa525e3a40258d999b9478ec1d1e10227c -
 pkg readline 8.3.3-r1 main Q1QCfXo0vQv4/OwHnLmOG2hyxew5Y= ef3339d5a240b3501b57b21b48da192b429780af9e8a1ba3def629a72810dfbf -
 pkg ripgrep 16.0.0-r0 community Q1S2Vw3s3QJQMuSOJ6NDKCLi0aNGU= bceac6b0797694ea1289d75c51ecce0476a765bc71eb411c17217605b9ea9712 -
+pkg rpi-ffmpeg-libs 8.1_git20260512-r1 leandros Q1MDudP8eIRKxVeEHaHz86RW5zou4= 95629b7622700454b0fc347fe61df35da853c620e0deb1cc0d628aef82c89e28 -
+pkg rpi-ffmpeg-tools 8.1_git20260512-r1 leandros Q1315DCLhkTdby7vGAgTCb25vT/qI= 65b768e5541f64fe81ebc228a904a67390371e8234a7ee5920627c98161f9bb7 -
 pkg scudo-malloc 23.1.6-r0 main Q1WKHRb9yI26a+wJGtyZlb/WWLgl4= 1a5eaef472903dd22814f18aabc4e1e6198468fb5fd9c7f02e184f8bcd6e4dc0 -
 pkg shadow-libs 4.20.4-r1 community Q1kJV2w0PKFvW7AbzWOiXDF0Kjtc4= d12a1b3e6ffb0cc5e415374a800e15db12f9798c4ca86129fa17493fa91e9773 -
 pkg shadow-subids 4.20.4-r1 community Q1OPQ+XW+od2KNTr7l5Z5MIOxA+so= 66054ee3d4a12bc6b4dc5978add39fd889e5a71bc2bb852be49d39e10aef5da5 -
@@ -223,7 +225,9 @@ held so:libGLESv2.so.2 kmscube
 held so:libdrm.so.2 ffmpeg-libavutil
 held so:libdrm.so.2 kmscube
 held so:libdrm.so.2 libva
+held so:libdrm.so.2 rpi-ffmpeg-libs
 held so:libgbm.so.1 kmscube
 held so:libpipewire-0.3.so.0 firefox
 held so:libudev.so.1 libinput-libs
+held so:libudev.so.1 rpi-ffmpeg-libs
 generated 4d65de5fd9373b5ba82ef0d4a3e2bf823ef4c18851aef326f7bc299c6eac6937
