@@ -49,7 +49,7 @@ build revision of the good entry's kernel from the ESP (`espctl cat`, the
 `LEANDROS_KERNEL_TAG` prefix) and, if it is not a descendant of da51b45e (or
 unknown), appends `f2fs.rf=0` to the **trial** cmdline (every fsync is then a
 full journaled checkpoint). It prints the decision; `--no-rf-guard` skips it.
-`promote` strips `f2fs.rf=0` from the good entry (set a deliberate one again with
+`promote` never copies `f2fs.rf=0` to the good entry (set a deliberate one with
 `espctl cmdline good`). Current state: the laptop's good kernel postdates
 f2fsync, so no knob is added; only the flashed `factory` entry (a3f226cc)
 predates it. It is never guarded, so booting factory after an unclean shutdown
@@ -59,8 +59,12 @@ of a new kernel loses the last <=30 s of fsyncs until the stick is re-flashed.
 
 
 Promote: `remote.py promote` (or `deploy-kernel --reboot --promote`, which
-promotes only when the check passed). Promoting copies the trial's cmdline to
-the good entry and then strips `netwatch=`/`netwatch.*` from it, and `espctl
+promotes only when the check passed). The good entry keeps its previous extra args; only args the
+trial marked persistent (`deploy-kernel --persist 'a=b c=d'`, carried as a
+`devpersist=` marker token, stripped at promote) are added, so trial knobs
+(`iwlwifi.igtk=1`, `i915.extpipe=1`, `netwatch=`, `f2fs.rf=0`) never become
+defaults by accident; `espctl cmdline good ...` is the explicit way to change
+defaults. `espctl
 promote` disarms the running kernel's watchdog (`NETCTL_NETWATCH_DISARM`;
 console: `[netwatch] disarmed (promoted)`), so a promoted kernel never reboots
 itself over a network outage, neither now nor on later boots.
@@ -135,3 +139,5 @@ itself under ONE `lock3.sh laptop` hold and does deploy-kernel --reboot, checks
 panic/WDOG/oops, no netwatch reboot within its window) and `promote` in that
 same hold; on any failure nothing is promoted and it exits 1. Do not split
 deploy and promote into two lock holds.
+
+`--trial-only` (`device-update.sh laptop <tag> --trial-only [--append ARGS] [--persist ARGS]`): same single lock hold and all checks, but NEVER promotes; prints `TRIAL OK (not promoted): ...` and leaves the good entry untouched (the trial boots once). Lanes use it to test on the device without promoting. `--append` adds trial-only cmdline args; `--persist` args survive a later `remote.py promote`.
