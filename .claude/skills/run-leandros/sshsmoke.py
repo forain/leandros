@@ -46,7 +46,7 @@ RESULTS = []
 SECTIONS = None  # --sections a,b: sshdcfg runs only those sections (None = all)
 
 
-def want(name):
+def section_on(name):
     return SECTIONS is None or name in SECTIONS
 
 
@@ -760,7 +760,7 @@ def sshdcfg(ssh, user, pw, tmp):
         r = ssh.run(user, f"cat > {path}", key=True, stdin=data if isinstance(data, bytes) else data.encode())
         return r[0] == 0
 
-    if want("match"):
+    if section_on("match"):
         # --- Match blocks, ForceCommand ---------------------------------------
         if not conf("Match User nobody-such\n  PasswordAuthentication no\n"):
             return
@@ -805,7 +805,7 @@ def sshdcfg(ssh, user, pw, tmp):
         rc, out, err = sudo_sh(ssh, user, pw, f"printf 'Match Bogus x\\\\n' > /tmp/sshdcfg-bad.conf; {SSHD2_BIN} -t -f /tmp/sshdcfg-bad.conf")
         step("cfg_match_bad_criterion_rejected", rc != 0, f"rc={rc} err={err.strip()[-100:]!r}")
 
-    if want("forward"):
+    if section_on("forward"):
         # --- AllowTcpForwarding -----------------------------------------------
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
@@ -885,7 +885,7 @@ def sshdcfg(ssh, user, pw, tmp):
         return
     cap = open(ca + ".pub").read().strip()
     sudo_write(ssh, user, pw, "/tmp/sshdcfg-ca.pub", cap)
-    if want("certs"):
+    if section_on("certs"):
         conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\n")
         rc, out, err = cert_run(ssh2, user, uk, sign("ok"), "id -un")
         step("cert_trusted_ca_login", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
@@ -941,7 +941,7 @@ def sshdcfg(ssh, user, pw, tmp):
         step("cert_authority_command_option", out.strip() == "line-forced", f"rc={rc} out={out.strip()!r}")
         rc, out, err = cert_run(ssh2, user, uk, sign("ak7", ca, user, "-O", "force-command=echo other"), "id -un")
         step("cert_force_command_conflict", rc == 255, f"rc={rc}")
-    if want("matchhost"):
+    if section_on("matchhost"):
         # --- Match Host / LocalAddress / RDomain ---------------------------------
         set_keys(ssh, user, pw, pub)
 
@@ -972,7 +972,7 @@ def sshdcfg(ssh, user, pw, tmp):
         match_case("cfg_match_host_dns_suffix_not_resolved", "Host *.localdomain", False)
         match_case("cfg_match_and_all_match", f"Host 127.0.0.1 LocalAddress 127.0.0.0/8 RDomain default LocalPort {SSHD2_PORT}", True)
 
-    if want("principals"):
+    if section_on("principals"):
         # --- AuthorizedPrincipalsFile (certificates signed by a TrustedUserCAKeys CA) ----
         sudo_sh(ssh, user, pw, "mkdir -p /etc/ssh/principals; chmod 755 /etc/ssh/principals")
         sudo_write(ssh, user, pw, f"/etc/ssh/principals/{user}", "# principals\ndeploy\n\nops\nrelease")
@@ -1023,7 +1023,7 @@ def sshdcfg(ssh, user, pw, tmp):
         set_keys(ssh, user, pw, pub)
         sudo_sh(ssh, user, pw, "rm -rf /etc/ssh/principals")
 
-    if want("revoked"):
+    if section_on("revoked"):
         # --- RevokedKeys: plain list ------------------------------------------------
         cabits = open(ca + ".pub").read()
         ca2bits = open(ca2 + ".pub").read()
@@ -1119,7 +1119,7 @@ def sshdcfg(ssh, user, pw, tmp):
         rc, out, err = cert_run(ssh2, user, uk, sign("kc2"), "id -un")
         step("cfg_krl_malformed_refuses_cert", rc == 255, f"rc={rc}")
 
-    if want("env"):
+    if section_on("env"):
         # --- PermitUserEnvironment yes + environment= (second config) ----------------
         envkeys = f'environment="SSHSMOKE_ENV=seen",environment="SSHSMOKE_B=two words" {pub}'
         set_keys(ssh, user, pw, envkeys)
@@ -1161,7 +1161,7 @@ def sshdcfg(ssh, user, pw, tmp):
         ssh.run(user, "rm -f ~/.ssh/environment", key=True)
         set_keys(ssh, user, pw, pub)
 
-    if want("rehash"):
+    if section_on("rehash"):
         # --- $sha256$ rehash with a read-only root (/etc is on it) ---------------------
         import hashlib
         rc, orig, err = sudo_sh(ssh, user, pw, "cat /etc/shadow")
@@ -1272,7 +1272,7 @@ def sshdcfg2(ssh, user, pw, tmp):
     def login(cmd="id -un"):
         return ssh2.run(user, cmd, key=True)
 
-    if want("dflag"):
+    if section_on("dflag"):
         # --- -D (foreground; sshd never detaches) ---------------------------------
         if conf("", flags="-D"):
             rc, out, err = login()
@@ -1282,7 +1282,7 @@ def sshdcfg2(ssh, user, pw, tmp):
         rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -Z 2>&1; echo rc=\\$?")
         step("cfg2_unknown_flag_still_usage", "usage" in out and "rc=2" in out, f"out={out.strip()[-120:]!r}")
 
-    if want("apc"):
+    if section_on("apc"):
         # --- AuthorizedPrincipalsCommand -------------------------------------------
         def keygen(*a):
             return subprocess.run(["ssh-keygen", "-q", "-N", "", *a], capture_output=True).returncode == 0
@@ -1355,7 +1355,7 @@ def sshdcfg2(ssh, user, pw, tmp):
         step("cfg2_principals_command_match_none", rc == 255, f"rc={rc}")
         sudo_sh(ssh, user, pw, "rm -f /etc/ssh/apc.sh /etc/ssh/apc-fail.sh /tmp/apc.args")
 
-    if want("stream"):
+    if section_on("stream"):
         # --- streamlocal forwarding --------------------------------------------------
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
