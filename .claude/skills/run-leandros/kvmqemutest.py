@@ -200,6 +200,7 @@ while [ $r -le $ROUNDS ]; do
   for k in 1 2 3; do echo "ROUND $r: pc$k: $(mon 'info registers' | grep -a -i 'pc' | head -n 1 | cut -c1-120)"; sleep 3; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
+  grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
   head -n 4 s$r.log.err | cut -c1-200 | while read l; do echo "ROUND $r: stderr: $l"; done
   echo "ROUND $r: before=$base after=$(lastn s$r.log)"
   grep -a '^TICK' s$r.log | tail -n 3
