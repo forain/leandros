@@ -168,8 +168,9 @@ RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd
 # pinging (virtio-net MSI), reading and writing the ext4 root (virtio-blk MSI) after the restore. Two rounds
 # (the second saves a restored VM).
 MIGSH = r"""
+ITS=$1; SMP=$2; ROUNDS=$3
 cd /root/n
-runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm -cpu host -m 256 -smp 2 -M virt,gic-version=3 \
+runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
   -display none -no-reboot -kernel Image -initrd initrd3.gz \
   -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' \
   -drive file=ext4.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
@@ -185,7 +186,7 @@ waitn s0.log 4 500 || echo MIG_BOOT_TIMEOUT
 grep -a 'NESTED-' s0.log | head -n 8
 grep -a '^TICK' s0.log | tail -n 1
 prev=s0.log; r=1
-while [ $r -le 2 ]; do
+while [ $r -le $ROUNDS ]; do
   base=$(lastn $prev)
   echo "ROUND $r: migrating at tick $base"
   mon "migrate \"exec:cat > mig$r.bin\"" >/dev/null
@@ -196,6 +197,7 @@ while [ $r -le 2 ]; do
   rm -f mon.sock
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || echo "ROUND $r: NO PROGRESS after restore"
+  for k in 1 2 3; do echo "ROUND $r: pc$k: $(mon 'info registers' | grep -a -i 'pc' | head -n 1 | cut -c1-120)"; sleep 3; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
   head -n 4 s$r.log.err | cut -c1-200 | while read l; do echo "ROUND $r: stderr: $l"; done
@@ -245,22 +247,27 @@ def run_boot_cases(check, env):
 
 def run_mig_case(check, env):
     b = base64.b64encode(MIGSH.encode()).decode()
-    rc, out = drv("run", f"echo {b} | base64 -d > /root/n/mig.sh; sh /root/n/mig.sh 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
-    print(out[-3500:])
-    check("migrate: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
-    check("migrate: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
-    for r in (1, 2):
-        check(f"migrate round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
-        check(f"migrate round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
-              f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
-    def worst(tag):
-        v = [int(x) for x in re.findall(tag + r": (\d+)", out)]
-        return max(v) if v else 99
-    # one probe may be in flight across the save (slirp does not migrate): allow a single miss per round
-    check("restored guest: virtio-net MSIs work (ping after restore)", worst("ROUND_PINGFAIL") <= 1, "ping")
-    check("restored guest: virtio-blk MSIs work", worst("ROUND_BLKFAIL") == 0, "blk")
-    check("restored guest: ext4 root stays writable", worst("ROUND_WRFAIL") == 0, "write")
-    check("no kernel fault / MSI error in the nested guest log", "KMSG_N: 0" in out, "kmsg")
+    drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
+    # (its, smp, rounds): first without the ITS (INTx through GICv3 SPIs), then the default machine with the ITS
+    for its, smp, rounds in (("off", 1, 1), ("on", 2, 2)):
+        tag = f"migrate its={its}"
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
+        print(out[-3500:])
+        check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
+        check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
+        for r in range(1, rounds + 1):
+            check(f"{tag} round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
+            check(f"{tag} round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
+                  f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
+
+        def worst(t):
+            v = [int(x) for x in re.findall(t + r": (\d+)", out)]
+            return max(v) if v else 99
+        # one probe may be in flight across the save (slirp does not migrate): allow a single miss per round
+        check(f"{tag}: restored guest pings the gateway", worst("ROUND_PINGFAIL") <= 1, "ping")
+        check(f"{tag}: restored guest reads virtio-blk", worst("ROUND_BLKFAIL") == 0, "blk")
+        check(f"{tag}: restored guest writes the ext4 root", worst("ROUND_WRFAIL") == 0, "write")
+        check(f"{tag}: no kernel fault / MSI error in the nested guest log", "KMSG_N: 0" in out, "kmsg")
 
 
 def main():
