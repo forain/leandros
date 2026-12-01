@@ -599,6 +599,93 @@ static void test_stateless(void) {
 }
 
 // CREATE_BUFS on its own, and buffers outliving close.
+
+// The streaming-decoder hook (/dev/video12, what real hardware decoders use): decoupled output with one
+// frame of delay, drain, dynamic resolution change with the old frames delivered first, then a seek.
+static void push_frame(int fd, struct bufmap *om, unsigned idx, unsigned w, unsigned h, unsigned seq, long usec) {
+    struct v4l2_buffer b;
+    struct timeval ts = { 7, usec };
+    hdr(om[idx].p, w, h, seq);
+    CHECK(qbuf(fd, OUTMP, idx, 16, -1, &ts) == 0, "QBUF OUTPUT %u (seq %u)", idx, seq);
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == (int)idx && !(b.flags & V4L2_BUF_FLAG_ERROR), "DQBUF OUTPUT %u", idx);
+}
+
+static void test_stream(void) {
+    printf("-- streaming decoder node (/dev/video12)\n");
+    int fd = open("/dev/video12", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open /dev/video12");
+    if (fd < 0) return;
+    struct v4l2_format f;
+    struct v4l2_event ev;
+    struct v4l2_buffer b;
+    unsigned used;
+    struct bufmap om[4], cm[4];
+    CHECK(set_fmt(fd, OUTMP, PF_VDT1, 64, 48, &f) == 0, "S_FMT OUTPUT");
+    CHECK(subscribe(fd, V4L2_EVENT_SOURCE_CHANGE) == 0 && subscribe(fd, V4L2_EVENT_EOS) == 0, "SUBSCRIBE_EVENT");
+    CHECK(reqbufs(fd, OUTMP, 4, NULL) == 4 && map_bufs(fd, OUTMP, 4, om) == 0, "OUTPUT buffers");
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof cap);
+    CHECK(ioc(fd, VIDIOC_QUERYCAP, &cap) == 0 && strcmp((char *)cap.bus_info, "platform:vdec-test-stream") == 0, "QUERYCAP bus_info from the driver");
+    hdr(om[0].p, 64, 48, 0);
+    struct timeval t0 = { 7, 70 };
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, &t0) == 0, "QBUF OUTPUT 0");
+    CHECK(stream(fd, OUTMP, 1) == 0, "STREAMON OUTPUT");
+    CHECK(pollev(fd, POLLPRI) & POLLPRI, "POLLPRI for the initial SOURCE_CHANGE");
+    CHECK(dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_SOURCE_CHANGE, "DQEVENT SOURCE_CHANGE");
+    CHECK(get_fmt(fd, CAPMP, &f) == 0 && f.fmt.pix_mp.width == 64 && f.fmt.pix_mp.height == 48, "G_FMT CAPTURE 64x48");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0, "OUTPUT 0 returned (stream consumed it, data held)");
+    CHECK(reqbufs(fd, CAPMP, 4, NULL) == 4 && map_bufs(fd, CAPMP, 4, cm) == 0, "CAPTURE buffers");
+    for (unsigned i = 0; i < 4; i++) CHECK(qbuf(fd, CAPMP, i, 0, -1, NULL) == 0, "QBUF CAPTURE %u", i);
+    CHECK(stream(fd, CAPMP, 1) == 0, "STREAMON CAPTURE");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "frame 0 is held: nothing on CAPTURE yet");
+    push_frame(fd, om, 1, 64, 48, 1, 71);
+    push_frame(fd, om, 2, 64, 48, 2, 72);
+    for (unsigned k = 0; k < 2; k++) {
+        int i = dqbuf(fd, CAPMP, &b, &used);
+        CHECK(i >= 0 && used == 64 * 48 * 3 / 2 && !(b.flags & (V4L2_BUF_FLAG_ERROR | V4L2_BUF_FLAG_LAST)), "DQBUF CAPTURE #%u -> %d", k, i);
+        CHECK(i >= 0 && verify_nv12(cm[i].p, 64, 48, k), "pixels of frame %u", k);
+        CHECK(b.timestamp.tv_sec == 7 && b.timestamp.tv_usec == 70 + (long)k, "timestamp of frame %u", k);
+    }
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "frame 2 still held");
+    CHECK(decoder_cmd(fd, VIDIOC_DECODER_CMD, V4L2_DEC_CMD_STOP) == 0, "DECODER_CMD STOP");
+    int i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && (b.flags & V4L2_BUF_FLAG_LAST) && verify_nv12(cm[i].p, 64, 48, 2), "drain delivers frame 2 with LAST");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EPIPE, "EPIPE after LAST");
+    CHECK(dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_EOS, "EOS event");
+    CHECK(decoder_cmd(fd, VIDIOC_DECODER_CMD, V4L2_DEC_CMD_START) == 0, "DECODER_CMD START");
+    for (unsigned k = 0; k < 3; k++) (void)qbuf(fd, CAPMP, k, 0, -1, NULL);
+    // Dynamic resolution change: frame 3 (64x48) is delivered with LAST before the SOURCE_CHANGE.
+    push_frame(fd, om, 3, 64, 48, 3, 73);
+    push_frame(fd, om, 0, 96, 64, 4, 74);
+    CHECK(pollev(fd, POLLPRI) & POLLPRI, "POLLPRI for the resolution change");
+    CHECK(dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_SOURCE_CHANGE, "DQEVENT SOURCE_CHANGE (resolution)");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && (b.flags & V4L2_BUF_FLAG_LAST) && verify_nv12(cm[i].p, 64, 48, 3), "old-format frame 3 delivered with LAST");
+    CHECK(stream(fd, CAPMP, 0) == 0, "STREAMOFF CAPTURE");
+    CHECK(reqbufs(fd, CAPMP, 0, NULL) == 0, "REQBUFS CAPTURE 0");
+    CHECK(get_fmt(fd, CAPMP, &f) == 0 && f.fmt.pix_mp.width == 96 && f.fmt.pix_mp.height == 64, "G_FMT CAPTURE 96x64");
+    CHECK(reqbufs(fd, CAPMP, 3, NULL) == 3 && map_bufs(fd, CAPMP, 3, cm) == 0, "CAPTURE buffers (new size)");
+    for (unsigned k = 0; k < 3; k++) CHECK(qbuf(fd, CAPMP, k, 0, -1, NULL) == 0, "QBUF CAPTURE %u", k);
+    CHECK(stream(fd, CAPMP, 1) == 0, "STREAMON CAPTURE (new size)");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "frame 4 is held after the change");
+    push_frame(fd, om, 1, 96, 64, 5, 75);
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && used == 96 * 64 * 3 / 2 && verify_nv12(cm[i].p, 96, 64, 4), "frame 4 at 96x64 after the resume");
+    // Seek: STREAMOFF/ON of OUTPUT drops the held frame; the stream restarts without a new SOURCE_CHANGE.
+    CHECK(stream(fd, OUTMP, 0) == 0 && stream(fd, OUTMP, 1) == 0, "seek: STREAMOFF/ON OUTPUT");
+    (void)qbuf(fd, CAPMP, (unsigned)i, 0, -1, NULL);
+    push_frame(fd, om, 2, 96, 64, 10, 80);
+    push_frame(fd, om, 3, 96, 64, 11, 81);
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && verify_nv12(cm[i].p, 96, 64, 10), "after the seek the first frame is seq 10 (frame 5 was dropped)");
+    CHECK(pollev(fd, POLLPRI) == 0 || !(pollev(fd, POLLPRI) & POLLPRI), "no SOURCE_CHANGE for a same-size seek");
+    // Malformed input: ERROR flag, no wedge.
+    memset(om[0].p, 0x55, 16);
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, NULL) == 0, "QBUF garbage");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && (b.flags & V4L2_BUF_FLAG_ERROR), "garbage OUTPUT buffer comes back with V4L2_BUF_FLAG_ERROR");
+    close(fd);
+}
+
 static void test_create_bufs(void) {
     SECTION("CREATE_BUFS");
     int fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
@@ -636,6 +723,7 @@ int main(int argc, char **argv) {
     test_probe();
     test_stateful();
     test_stateless();
+    test_stream();
     test_create_bufs();
     printf("vdectest: SUMMARY %s %d/%d\n", g_fail ? "FAIL" : "PASS", g_pass, g_pass + g_fail);
     return g_fail ? 1 : 0;

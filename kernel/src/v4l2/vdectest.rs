@@ -12,7 +12,9 @@
 //! recomputes every pixel. Dimensions are 16-aligned in CAPTURE, with the
 //! visible rectangle reported as the COMPOSE selection.
 
-use super::m2m::{self, CtrlDef, Frame, M2mDriver};
+use super::m2m::{self, CtrlDef, Frame, M2mDriver, StreamDec, StreamPush};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use super::*;
 
 pub(crate) const CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
@@ -83,6 +85,81 @@ impl M2mDriver for Vdec {
     }
 }
 
+/// /dev/video12: the VDT1 stream through the STREAMING decoder hook (`m2m::schedule_stream`), the path real
+/// hardware decoders use. Output is decoupled from input: a frame comes out only when the next one arrives
+/// (one frame of reorder delay) or on drain; a size change flushes the old frame first, then holds the rest
+/// of the stream until CAPTURE is set up again.
+struct FakeStream {
+    cur: Option<(u32, u32)>,
+    held: Option<(u32, u32, u32, (u64, u64))>,
+    out: VecDeque<(u32, u32, u32, (u64, u64))>,
+    backlog: Option<(Vec<u8>, (u64, u64))>,
+}
+
+impl FakeStream {
+    fn feed(&mut self, data: &[u8], ts: (u64, u64)) -> StreamPush {
+        let bad = StreamPush { source: None, damaged: true };
+        if data.len() < 16 || data.get(0..4) != Some(b"VDT1") { return bad; }
+        let (w, h, seq) = (
+            u16::from_le_bytes([data[4], data[5]]) as u32,
+            u16::from_le_bytes([data[6], data[7]]) as u32,
+            g32(data, 8),
+        );
+        if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) { return bad; }
+        if self.cur != Some((w, h)) {
+            if self.cur.is_some() { if let Some(f) = self.held.take() { self.out.push_back(f); } }
+            self.cur = Some((w, h));
+            self.backlog = Some((data.to_vec(), ts));
+            return StreamPush { source: Some((w, h)), damaged: false };
+        }
+        if let Some(f) = self.held.replace((w, h, seq, ts)) { self.out.push_back(f); }
+        StreamPush::default()
+    }
+}
+
+impl StreamDec for FakeStream {
+    fn push(&mut self, data: &[u8], ts: (u64, u64), _more: bool) -> StreamPush { self.feed(data, ts) }
+    fn resume(&mut self) -> StreamPush {
+        match self.backlog.take() { Some((d, ts)) => self.feed(&d, ts), None => StreamPush::default() }
+    }
+    fn has_backlog(&self) -> bool { self.backlog.is_some() }
+    fn pending(&self) -> usize { self.out.len() }
+    fn take(&mut self, dst: &mut [u8], bpl: u32, coded_h: u32) -> Option<((u64, u64), bool)> {
+        let (w, h, seq, ts) = self.out.pop_front()?;
+        STATEFUL.render(&Frame { w, h, seq }, dst, bpl, coded_h);
+        Some((ts, false))
+    }
+    fn drain(&mut self) { if let Some(f) = self.held.take() { self.out.push_back(f); } }
+    fn reset(&mut self, full: bool) {
+        self.held = None;
+        self.out.clear();
+        self.backlog = None;
+        if full { self.cur = None; }
+    }
+    fn drop_output(&mut self) { self.out.clear(); }
+}
+
+struct VdecStream;
+static STREAMING: VdecStream = VdecStream;
+
+impl M2mDriver for VdecStream {
+    fn driver(&self) -> &'static str { "vdec-test" }
+    fn card(&self) -> &'static str { "vdec-test streaming decoder" }
+    fn bus_info(&self) -> &'static str { "platform:vdec-test-stream" }
+    fn stateless(&self) -> bool { false }
+    fn coded_fourcc(&self) -> u32 { STATEFUL.coded_fourcc() }
+    fn coded_desc(&self) -> &'static str { "vdec-test stream" }
+    fn ctrls(&self) -> &'static [CtrlDef] { &CTRLS_STATEFUL }
+    fn out_size(&self, w: u32, h: u32) -> u32 { STATEFUL.out_size(w, h) }
+    fn cap_layout(&self, w: u32, h: u32) -> (u32, u32, u32, u32) { STATEFUL.cap_layout(w, h) }
+    fn parse(&self, _src: &[u8], _params: Option<&[u8]>) -> Option<Frame> { None }
+    fn render(&self, f: &Frame, dst: &mut [u8], bpl: u32, coded_h: u32) { STATEFUL.render(f, dst, bpl, coded_h) }
+    fn streaming(&self) -> bool { true }
+    fn open_stream(&self) -> Option<Box<dyn StreamDec>> {
+        Some(Box::new(FakeStream { cur: None, held: None, out: VecDeque::new(), backlog: None }))
+    }
+}
+
 pub(super) fn init(_port: u32) {
     let on = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "vdec.test=1");
     if !on { return; }
@@ -90,6 +167,8 @@ pub(super) fn init(_port: u32) {
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);
     register_node("/dev/video11", DEV_VDEC_SL, VIDEO_MAJOR, 11);
+    m2m::register(DEV_VDEC_SS, &STREAMING);
+    register_node("/dev/video12", DEV_VDEC_SS, VIDEO_MAJOR, 12);
     register_node("/dev/media0", DEV_MEDIA, MEDIA_MAJOR, 0);
     register_node("/dev/media-request", DEV_REQ, MEDIA_MAJOR, 255);
 }
