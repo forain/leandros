@@ -201,7 +201,13 @@ impl HevcBe {
             drop(extra);
             trace(&alloc::format!("[hevcsf] run attempt={} pu={} coeff={} -> {:?}\n", attempt, pu.len, coeff.len, result));
             // As Linux: an exhausted stream grows one step and phase 1 runs again (the hardware is idle).
-            let Err(RunError::Exhausted { pu: ex_pu, coeff: ex_co }) = result else { break };
+            // A retry that stops early again with a status bit set (hardware reports 4 on the second pass of
+            // a high-bitrate picture) is an exhausted stream too: grow both and run phase 1 again.
+            let (ex_pu, ex_co) = match result {
+                Err(RunError::Exhausted { pu, coeff }) => (pu, coeff),
+                Err(RunError::Phase1Status(_, _, st)) if attempt > 0 && st & 0x1c != 0 => (true, true),
+                _ => break,
+            };
             if attempt == 7 { break; }
             let (np, nc) = (sizing::next_size(sh.pu.as_ref().map_or(0, |b| b.len)), sizing::next_size(sh.coeff.as_ref().map_or(0, |b| b.len)));
             let ok = (!ex_pu || (np <= sizing::SCRATCH_MAX && grow(&mut sh.pu, np, "pu")))
@@ -319,7 +325,9 @@ impl M2mDriver for HevcDec {
     fn coded_fourcc(&self) -> u32 { u32::from_le_bytes(*b"HEVC") }
     fn coded_desc(&self) -> &'static str { "HEVC" }
     fn ctrls(&self) -> &'static [CtrlDef] { &CTRLS }
-    fn out_size(&self, w: u32, h: u32) -> u32 { (w.saturating_mul(h) / 8 * 3).clamp(1 << 20, 4 << 20) }
+    // Room for a whole high-bitrate access unit: FFmpeg's hevc_v4l2m2m truncates a packet to one buffer
+    // (s1080hi's 1.1 MB intra picture lost its last slices in the old 1 MiB buffers).
+    fn out_size(&self, w: u32, h: u32) -> u32 { (w.saturating_mul(h) / 2 * 3).clamp(1 << 20, 8 << 20) }
     fn cap_layout(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
         let (bpl, ah) = (align(w, 64), align(h, 16));
         (bpl, bpl.saturating_mul(ah).saturating_mul(3) / 2, align(w, 16), ah)
