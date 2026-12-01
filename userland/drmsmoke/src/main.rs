@@ -2172,6 +2172,341 @@ unsafe fn crtc2_mode() -> i32 {
     failures
 }
 
+// ── lane multicrtc: three CRTCs, per-CRTC events/vblank/fences, overlays, link props ──
+// Needs `i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3` (QEMU): pipes B (CRTC 2) and
+// C (CRTC 3), extra connectors 0x100 DP-1 / 0x101 HDMI-A-1 (DDI B) and 0x102 DP-2 / 0x103
+// HDMI-A-2 (DDI C), overlay planes 0x44 (CRTC 2) and 0x48 (CRTC 3), one per extra CRTC.
+const MC_CRTC3: u32 = 1;
+const MC_MULTI: u32 = 2;
+const MC_EXTOUT: u32 = 4;
+const MC_BOTH: u32 = 8;
+const MC_MIRROR: u32 = 16;
+const MC_ALL: u32 = 31;
+const DRM_IOCTL_WAIT_VBLANK_MC: c_ulong = 0xC018643A;
+const DRM_IOCTL_CRTC_GET_SEQUENCE_MC: c_ulong = 0xC018643B;
+const MC_OBJ_GETPROPERTIES: c_ulong = 0xC02064B9;
+const MC_GETPROPERTY: c_ulong = 0xC04064AA;
+const MC_P_IN_FENCE: u32 = 53;
+const MC_P_ZPOS: u32 = 54;
+const MC_P_ALPHA: u32 = 55;
+const MC_P_OUT_FENCE: u32 = 63;
+const MC_P_LINK: u32 = 73;
+const MC_P_NONDESK: u32 = 74;
+const MC_PP: [u32; 10] = [PROP_PLANE_CRTC_ID, PROP_FB_ID, PROP_SRC_X, PROP_SRC_Y, PROP_SRC_W, PROP_SRC_H, PROP_CRTC_X, PROP_CRTC_Y, PROP_CRTC_W, PROP_CRTC_H];
+
+/// An atomic request under construction (objects, their property counts, flat props/values).
+struct Ab { objs: [u32; 16], counts: [u32; 16], props: [u32; 200], vals: [u64; 200], no: usize, np: usize }
+impl Ab {
+    fn new() -> Ab { Ab { objs: [0; 16], counts: [0; 16], props: [0; 200], vals: [0; 200], no: 0, np: 0 } }
+    fn obj(&mut self, id: u32) -> &mut Ab { self.objs[self.no] = id; self.counts[self.no] = 0; self.no += 1; self }
+    fn prop(&mut self, p: u32, v: u64) -> &mut Ab { self.props[self.np] = p; self.vals[self.np] = v; self.np += 1; self.counts[self.no - 1] += 1; self }
+    /// A full-screen primary plane `plane` bound to `crtc` showing `fb` (0 = hide).
+    fn plane(&mut self, plane: u32, crtc: u32, fb: u32, w: u32, h: u32) -> &mut Ab {
+        self.obj(plane);
+        let v: [u64; 10] = [if fb == 0 { 0 } else { crtc as u64 }, fb as u64, 0, 0, (w as u64) << 16, (h as u64) << 16, 0, 0, w as u64, h as u64];
+        for k in 0..10 { self.prop(MC_PP[k], v[k]); }
+        self
+    }
+    /// Light CRTC `crtc` on connector `conn` with mode blob `blob`.
+    fn light(&mut self, conn: u32, crtc: u32, blob: u32) -> &mut Ab {
+        self.obj(conn).prop(C2_PROP_CONN_CRTC_ID, crtc as u64);
+        self.obj(crtc).prop(C2_PROP_ACTIVE, 1).prop(C2_PROP_MODE_ID, blob as u64)
+    }
+    fn off(&mut self, conn: u32, crtc: u32) -> &mut Ab {
+        self.obj(conn).prop(C2_PROP_CONN_CRTC_ID, 0);
+        self.obj(crtc).prop(C2_PROP_ACTIVE, 0).prop(C2_PROP_MODE_ID, 0)
+    }
+    unsafe fn go(&self, fd: c_int, flags: u32) -> c_int {
+        c2_atomic(fd, flags, &self.objs[..self.no], &self.counts[..self.no], &self.props[..self.np], &self.vals[..self.np])
+    }
+}
+
+unsafe fn mc_blob(fd: c_int, clock: u32, w: u16, h: u16) -> u32 {
+    let mut mi = DrmModeModeinfo::default();
+    mi.clock = clock; mi.hdisplay = w; mi.hsync_start = w + 110; mi.hsync_end = w + 150; mi.htotal = w + 370;
+    mi.vdisplay = h; mi.vsync_start = h + 5; mi.vsync_end = h + 10; mi.vtotal = h + 30; mi.vrefresh = 60;
+    let mut b = C2Blob { data: &mi as *const _ as u64, length: core::mem::size_of::<DrmModeModeinfo>() as u32, blob_id: 0 };
+    if ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB_C2, &mut b as *mut _) != 0 { return 0; }
+    b.blob_id
+}
+
+/// One event: (type, sequence, crtc_id), or None on timeout.
+unsafe fn mc_event(fd: c_int) -> Option<(u32, u32, u32)> {
+    let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+    if poll(&mut pfd as *mut _, 1, 2000) <= 0 { return None; }
+    let mut b = [0u8; 32];
+    if read(fd, b.as_mut_ptr() as *mut c_void, 32) != 32 { return None; }
+    let u = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    Some((u(0), u(24), u(28)))
+}
+
+/// Drain `n` flip events; returns a bitmask of the CRTC ids seen (bit id-1), 0xFF00 on a bad event.
+unsafe fn mc_events(fd: c_int, n: u32) -> u32 {
+    let mut m = 0u32;
+    for _ in 0..n { match mc_event(fd) { Some((t, _, c)) if t == DRM_EVENT_FLIP_COMPLETE && (1..=3).contains(&c) => m |= 1 << (c - 1), _ => return 0xFF00 } }
+    m
+}
+
+unsafe fn mc_now_ns() -> u64 { let mut t = timespec { tv_sec: 0, tv_nsec: 0 }; clock_gettime(1, &mut t as *mut _); t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64 }
+
+unsafe fn mc_props(fd: c_int, obj: u32, ty: u32, ids: &mut [u32; 24], vals: &mut [u64; 24]) -> usize {
+    #[repr(C)] #[derive(Default)] struct G { props: u64, values: u64, count: u32, obj: u32, ty: u32, pad: u32 }
+    let mut g = G { props: ids.as_mut_ptr() as u64, values: vals.as_mut_ptr() as u64, count: 24, obj, ty, pad: 0 };
+    if ioctl(fd, MC_OBJ_GETPROPERTIES, &mut g as *mut _) != 0 { return 0; }
+    (g.count as usize).min(24)
+}
+
+fn mc_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() { return false; }
+    (0..=hay.len() - needle.len()).any(|i| &hay[i..i + needle.len()] == needle)
+}
+
+/// `/proc/drm/fence_stats` shows every extra CRTC's vblank refcount back at 0.
+unsafe fn mc_vbl_refs_zero() -> bool {
+    let f = open(b"/proc/drm/fence_stats\0".as_ptr(), O_RDONLY);
+    if f < 0 { return false; }
+    let mut buf = [0u8; 4096];
+    let n = read(f, buf.as_mut_ptr() as *mut c_void, 4096);
+    close(f);
+    if n <= 0 { return false; }
+    let t = &buf[..n as usize];
+    mc_contains(t, b"vblank1: refs 0 ") && mc_contains(t, b"vblank2: refs 0 ")
+}
+
+unsafe fn multi_mode(sel: u32) -> i32 {
+    let mut failures = 0i32;
+    let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if fd < 0 { puts(b"multicrtc: open failed\n\0".as_ptr()); return 1; }
+    let all = sel == MC_ALL;
+    let blob = mc_blob(fd, 74250, 1280, 720);
+    let (_h0, fb0) = dumb_fb(fd, 1280, 720);
+    let (_h1, fb1) = dumb_fb(fd, 1280, 720);
+    let (_ha, fba) = dumb_fb(fd, 1280, 720);
+    let (_ho, fbo) = dumb_fb(fd, 64, 64);
+    const FL: u32 = DRM_MODE_PAGE_FLIP_EVENT;
+    const MS: u32 = C2_ALLOW_MODESET;
+    const TO: u32 = DRM_MODE_ATOMIC_TEST_ONLY;
+
+    // CRTC_ENUM: three CRTCs, planes 30..35 map to their CRTC, encoders may use B and C.
+    if sel & (MC_CRTC3 | MC_MULTI) != 0 {
+        let mut res = DrmModeCardRes::default();
+        let mut ids = [0u32; 4];
+        let ok0 = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res as *mut _) == 0 && res.count_crtcs == 3;
+        let mut r2 = DrmModeCardRes::default();
+        r2.crtc_id_ptr = ids.as_mut_ptr() as u64; r2.count_crtcs = 3;
+        let ok1 = ok0 && ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut r2 as *mut _) == 0 && ids[..3] == [1, 2, 3];
+        let pl = |id: u32| -> u32 {
+            let mut g = C2GetPlane { plane_id: id, ..Default::default() };
+            if ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) != 0 { 0xFF } else { g.possible_crtcs }
+        };
+        let mut e = DrmModeGetEncoderL { encoder_id: 0x180, ..Default::default() };
+        let eok = ioctl(fd, DRM_IOCTL_MODE_GETENCODER_L, &mut e as *mut _) == 0 && e.possible_crtcs == 0b110;
+        if !report(b"CRTC3_ENUM", ok1 && pl(30) == 1 && pl(32) == 2 && pl(34) == 4 && eok) { failures += 1; }
+    }
+
+    // CRTC 3 alone: modeset, flip with its own event, off.
+    if sel & (MC_CRTC3 | MC_MULTI) != 0 {
+        let mut a = Ab::new();
+        a.light(0x102, 3, blob).plane(34, 3, fb0, 1280, 720);
+        let t = blob != 0 && fb0 != 0 && a.go(fd, MS | TO) == 0;
+        let ok = t && a.go(fd, MS | FL) == 0 && mc_events(fd, 1) == 0b100;
+        if !report(b"ATOMIC_CRTC3", ok) { failures += 1; }
+        let mut b = Ab::new();
+        b.plane(34, 3, fb1, 1280, 720);
+        let ok = b.go(fd, FL) == 0 && mc_events(fd, 1) == 0b100;
+        if !report(b"ATOMIC_CRTC3_FLIP", ok) { failures += 1; }
+        let mut o = Ab::new();
+        o.off(0x102, 3);
+        if !report(b"ATOMIC_CRTC3_OFF", o.go(fd, MS) == 0) { failures += 1; }
+    }
+
+    if sel & MC_MULTI != 0 {
+        // B alone.
+        let mut a = Ab::new();
+        a.light(0x100, 2, blob).plane(32, 2, fb0, 1280, 720);
+        let okb = a.go(fd, MS | FL) == 0 && mc_events(fd, 1) == 0b010;
+        if !report(b"ATOMIC_B", okb) { failures += 1; }
+
+        // TEST_ONLY rejects (nothing may change): same DDI twice (DP-1 on B, HDMI-A-1 on C), a mode
+        // over cdclk, eDP on CRTC 3, both pipes over the DDB budget, enabling without ALLOW_MODESET.
+        let big = mc_blob(fd, 650000, 1920, 1080);
+        let wm = mc_blob(fd, 594000, 1920, 1080);
+        let mut r1 = Ab::new(); r1.light(0x101, 3, blob);
+        let same_ddi = r1.go(fd, MS | TO) != 0 && errno() == EINVAL;
+        let mut r2 = Ab::new(); r2.obj(2).prop(C2_PROP_MODE_ID, big as u64);
+        let over_cdclk = r2.go(fd, MS | TO) != 0 && errno() == EINVAL;
+        let mut r3 = Ab::new(); r3.obj(1).prop(C2_PROP_CONN_CRTC_ID, 3);
+        let edp = r3.go(fd, MS | TO) != 0 && errno() == EINVAL;
+        let mut r4 = Ab::new(); r4.obj(2).prop(C2_PROP_MODE_ID, wm as u64); r4.light(0x102, 3, wm);
+        let wm_fit = r4.go(fd, MS | TO) != 0 && errno() == EINVAL;
+        let mut r5 = Ab::new(); r5.light(0x102, 3, blob);
+        let nomodeset = r5.go(fd, TO) != 0 && errno() == EINVAL;
+        if !report(b"MULTI_REJECTS", same_ddi && over_cdclk && edp && wm_fit && nomodeset) { failures += 1; }
+
+        // B + C in ONE commit, one event per CRTC.
+        let mut c = Ab::new();
+        c.light(0x102, 3, blob).plane(34, 3, fb0, 1280, 720).plane(32, 2, fb1, 1280, 720);
+        let okbc = c.go(fd, MS | FL) == 0 && mc_events(fd, 2) == 0b110;
+        if !report(b"ATOMIC_BC", okbc) { failures += 1; }
+
+        // 600 flips across A, B and C: each event carries its CRTC, sequences never go back.
+        let (mut last, mut bad, mut n) = ([0u32; 3], false, 0u32);
+        for i in 0..200 {
+            let fb = if i & 1 == 0 { fb1 } else { fb0 };
+            let mut a = Ab::new();
+            a.plane(32, 2, fb, 1280, 720).plane(34, 3, fb, 1280, 720);
+            let ra = atomic_plane_commit(fd, fba, 1280, 720, FL);
+            let rb = a.go(fd, FL);
+            if ra != 0 || rb != 0 { bad = true; break; }
+            for _ in 0..3 {
+                match mc_event(fd) {
+                    Some((t, seq, c)) if t == DRM_EVENT_FLIP_COMPLETE && (1..=3).contains(&c) => {
+                        let k = (c - 1) as usize;
+                        if seq.wrapping_sub(last[k]) > 0x8000_0000 { bad = true; }
+                        last[k] = seq; n += 1;
+                    }
+                    _ => { bad = true; }
+                }
+            }
+            if bad { break; }
+        }
+        if !report(b"FLIPS_600_ABC", !bad && n == 600) { failures += 1; }
+
+        // OUT_FENCE_PTR on B and C in one commit: two distinct fds, each signalled with its own event.
+        let (mut fb_, mut fc_) = (-2i32, -2i32);
+        let mut o = Ab::new();
+        o.plane(32, 2, fb0, 1280, 720).obj(2).prop(MC_P_OUT_FENCE, &mut fb_ as *mut i32 as u64);
+        o.plane(34, 3, fb1, 1280, 720).obj(3).prop(MC_P_OUT_FENCE, &mut fc_ as *mut i32 as u64);
+        let rc = o.go(fd, FL);
+        let ready = |f: i32| { let mut q = pollfd { fd: f, events: POLLIN, revents: 0 }; poll(&mut q as *mut _, 1, 1000) > 0 };
+        let ok = rc == 0 && fb_ >= 0 && fc_ >= 0 && fb_ != fc_ && mc_events(fd, 2) == 0b110 && ready(fb_) && ready(fc_);
+        if fb_ >= 0 { close(fb_); }
+        if fc_ >= 0 { close(fc_); }
+        if !report(b"OUT_FENCES_BC", ok) { failures += 1; }
+
+        // NONBLOCK + IN_FENCE_FD on B: C's out fence is still pending when B's commit goes in; the
+        // ioctl returns at once (the pipe's worker waits it), and B's event follows.
+        let mut fcc = -2i32;
+        let mut c1 = Ab::new();
+        c1.plane(34, 3, fb0, 1280, 720).obj(3).prop(MC_P_OUT_FENCE, &mut fcc as *mut i32 as u64);
+        let r1 = c1.go(fd, FL);
+        let mut b1 = Ab::new();
+        b1.plane(32, 2, fb1, 1280, 720).obj(32).prop(MC_P_IN_FENCE, fcc as u64);
+        let t0 = mc_now_ns();
+        let r2 = b1.go(fd, FL | 0x0200);
+        let dt = mc_now_ns() - t0;
+        let ok = r1 == 0 && fcc >= 0 && r2 == 0 && dt < 5_000_000 && mc_events(fd, 2) == 0b110;
+        if fcc >= 0 { close(fcc); }
+        if !report(b"INFENCE_NONBLOCK_B", ok) { failures += 1; }
+
+        // WAIT_VBLANK / CRTC_GET_SEQUENCE / DRM_VBLANK_EVENT per CRTC, refs back to 0.
+        #[repr(C)] #[derive(Default)] struct Wv { typ: u32, seq: u32, sig: i64, usec: i64 }
+        #[repr(C)] #[derive(Default)] struct Gs { crtc_id: u32, active: u32, sequence: u64, sequence_ns: i64 }
+        let mut ok = true;
+        for crtc in 1u32..3 {
+            let hi = crtc << 1;
+            let mut w = Wv { typ: 1 | hi, seq: 2, ..Default::default() };
+            let t0 = mc_now_ns();
+            ok &= ioctl(fd, DRM_IOCTL_WAIT_VBLANK_MC, &mut w as *mut _) == 0 && w.seq != 0 && mc_now_ns() - t0 > 10_000_000;
+            let mut s = Gs { crtc_id: crtc + 1, ..Default::default() };
+            ok &= ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE_MC, &mut s as *mut _) == 0 && s.active == 1 && s.sequence != 0;
+            let mut e = Wv { typ: 1 | hi | 0x0400_0000, seq: 1, sig: 0x5151, ..Default::default() };
+            ok &= ioctl(fd, DRM_IOCTL_WAIT_VBLANK_MC, &mut e as *mut _) == 0;
+            ok &= matches!(mc_event(fd), Some((1, _, c)) if c == crtc + 1);
+        }
+        // CRTC index 3 does not exist: EINVAL.
+        let mut w = Wv { typ: 1 | (3 << 1), seq: 1, ..Default::default() };
+        ok &= ioctl(fd, DRM_IOCTL_WAIT_VBLANK_MC, &mut w as *mut _) != 0;
+        ok &= mc_vbl_refs_zero();
+        if !report(b"VBLANK_PER_CRTC", ok) { failures += 1; }
+
+        // Overlay planes: listed, bound to their CRTC, shown/hidden through atomic, zpos immutable.
+        let mut g = C2GetPlane { plane_id: 0x44, ..Default::default() };
+        let listed = ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) == 0 && g.possible_crtcs == 2;
+        let ovl = |crtc: u32, fb: u32| -> Ab {
+            let mut a = Ab::new();
+            a.obj(if crtc == 2 { 0x44 } else { 0x48 });
+            let v: [u64; 10] = [if fb == 0 { 0 } else { crtc as u64 }, fb as u64, 0, 0, 64 << 16, 64 << 16, 10, 10, 64, 64];
+            for k in 0..10 { a.prop(MC_PP[k], v[k]); }
+            a.prop(MC_P_ALPHA, 0x8000);
+            a
+        };
+        let show = ovl(2, fbo);
+        let s_ok = show.go(fd, TO) == 0 && show.go(fd, 0) == 0;
+        let mut z = Ab::new(); z.obj(0x44).prop(MC_P_ZPOS, 7);
+        let zbad = z.go(fd, TO) != 0 && errno() == EINVAL;
+        let mut w2 = Ab::new(); w2.obj(0x44).prop(PROP_PLANE_CRTC_ID, 3);
+        let wrongcrtc = w2.go(fd, TO) != 0 && errno() == EINVAL;
+        let hide = ovl(2, 0).go(fd, 0) == 0;
+        if !report(b"OVERLAY_PLANES", listed && s_ok && zbad && wrongcrtc && hide) { failures += 1; }
+
+        let mut o = Ab::new();
+        o.off(0x102, 3).off(0x100, 2);
+        if !report(b"MULTI_OFF", o.go(fd, MS) == 0) { failures += 1; }
+    }
+
+    // A + B + C lit and flipped in one commit: one event per CRTC.
+    if sel & MC_BOTH != 0 && (sel & MC_MULTI == 0 || all) {
+        let mut a = Ab::new();
+        a.light(0x100, 2, blob).light(0x102, 3, blob).plane(32, 2, fb0, 1280, 720).plane(34, 3, fb1, 1280, 720);
+        a.plane(30, 1, fba, 1280, 720);
+        let ok = blob != 0 && a.go(fd, MS | FL) == 0 && mc_events(fd, 3) == 0b111;
+        if !report(b"ATOMIC_BOTH", ok) { failures += 1; }
+        // Closing another (probe) open must not darken B or C.
+        let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        if fd2 >= 0 { close(fd2); }
+        let lit = |crtc: u32| { let mut c = core::mem::zeroed::<DrmModeCrtc>(); c.crtc_id = crtc; ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut c as *mut _) == 0 && c.mode_valid != 0 };
+        if !report(b"CLOSE_OTHER_KEEPS_BC", fd2 >= 0 && lit(2) && lit(3)) { failures += 1; }
+        // A commit whose B part is invalid fails as a whole: no event for A either.
+        let mut bad = Ab::new();
+        bad.plane(32, 2, 0x7fff_0000, 1280, 720);
+        let mut ab = Ab::new();
+        ab.plane(30, 1, fba, 1280, 720);
+        for k in 0..ab.np { bad.props[bad.np + k] = ab.props[k]; bad.vals[bad.np + k] = ab.vals[k]; }
+        bad.objs[bad.no] = 30; bad.counts[bad.no] = ab.np as u32; bad.no += 1; bad.np += ab.np;
+        let mut pf = pollfd { fd, events: POLLIN, revents: 0 };
+        let failed = bad.go(fd, FL) != 0;
+        if !report(b"FAILED_B_LEAVES_A_UNTOUCHED", failed && poll(&mut pf as *mut _, 1, 150) == 0) { failures += 1; }
+        let mut o = Ab::new();
+        o.off(0x102, 3).off(0x100, 2);
+        if !report(b"BOTH_OFF", o.go(fd, MS) == 0) { failures += 1; }
+    }
+
+    // Mirror: B and C scan out the same framebuffer.
+    if sel & MC_MIRROR != 0 && (sel & MC_MULTI == 0 || all) {
+        let mut a = Ab::new();
+        a.light(0x100, 2, blob).light(0x102, 3, blob).plane(32, 2, fb0, 1280, 720).plane(34, 3, fb0, 1280, 720);
+        let ok = a.go(fd, MS | FL) == 0 && mc_events(fd, 2) == 0b110;
+        let mut f = Ab::new();
+        f.plane(32, 2, fb1, 1280, 720).plane(34, 3, fb1, 1280, 720);
+        let ok2 = f.go(fd, FL) == 0 && mc_events(fd, 2) == 0b110;
+        if !report(b"MIRROR_BC", ok && ok2) { failures += 1; }
+        let mut o = Ab::new();
+        o.off(0x102, 3).off(0x100, 2);
+        if !report(b"MIRROR_OFF", o.go(fd, MS) == 0) { failures += 1; }
+    }
+
+    // Connector properties: link-status (enum, GOOD only writable) and non-desktop (immutable 0).
+    if sel & MC_EXTOUT != 0 && (sel & MC_MULTI == 0 || all) {
+        let mut ids = [0u32; 24]; let mut vals = [0u64; 24];
+        let n = mc_props(fd, 0x100, 0xc0c0_c0c0, &mut ids, &mut vals);
+        let has_link = ids[..n].contains(&MC_P_LINK);
+        let has_nd = ids[..n].contains(&MC_P_NONDESK);
+        let nd_val = (0..n).find(|&i| ids[i] == MC_P_NONDESK).map_or(9, |i| vals[i]);
+        #[repr(C)] #[derive(Default)] struct Gp { values: u64, enums: u64, id: u32, flags: u32, name: [u8; 32], nvals: u32, nenums: u32 }
+        let mut gp = Gp { id: MC_P_LINK, ..Default::default() };
+        let enum_ok = ioctl(fd, MC_GETPROPERTY, &mut gp as *mut _) == 0 && gp.flags & (1 << 3) != 0 && gp.nenums == 2;
+        let mut bad = Ab::new(); bad.obj(0x100).prop(MC_P_LINK, 1);
+        let mut good = Ab::new(); good.obj(0x100).prop(MC_P_LINK, 0);
+        let mut nd = Ab::new(); nd.obj(0x100).prop(MC_P_NONDESK, 1);
+        let w_ok = bad.go(fd, MS | TO) != 0 && errno() == EINVAL && good.go(fd, MS | TO) == 0 && nd.go(fd, MS | TO) != 0 && errno() == EINVAL;
+        if !report(b"EXT_LINK_PROPS", has_link && has_nd && nd_val == 0 && enum_ok && w_ok) { failures += 1; }
+    }
+
+    puts(b"--- drmsmoke multicrtc done ---\n\0".as_ptr());
+    failures
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2182,6 +2517,12 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
+    }
+    if argc > 1 {
+        let a = *argv.add(1) as *const u8;
+        let sel = if arg_is(a, b"--crtc3") { MC_CRTC3 } else if arg_is(a, b"--multi") { MC_ALL } else if arg_is(a, b"--extout") { MC_EXTOUT }
+            else if arg_is(a, b"--both") { MC_BOTH } else if arg_is(a, b"--mirror") { MC_MIRROR } else { 0 };
+        if sel != 0 { return multi_mode(sel); }
     }
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"vblrate") {
         // `drmsmoke vblrate [N]`: N chained relative-1 vblank events (default 600).

@@ -237,6 +237,45 @@ pub(crate) const DRM_CRTC_ID: u32 = 1;
 const DRM_CRTC2_ID: u32 = 2;
 const DRM_PLANE2_ID: u32 = 32;
 const DRM_CURSOR2_PLANE_ID: u32 = 33;
+/// Pipe C (CRTC 3): planes 34 (primary) and 35 (cursor, only with a pipe cursor).
+const DRM_CRTC3_ID: u32 = 3;
+const DRM_PLANE3_ID: u32 = 34;
+const DRM_CURSOR3_PLANE_ID: u32 = 35;
+/// Overlay planes: id `OVERLAY_BASE + crtc_index * OVERLAY_MAX + k`.
+const OVERLAY_BASE: u32 = 0x40;
+const OV_TOTAL: usize = 3 * crate::gpu_kms::OVERLAY_MAX;
+const DRM_PLANE_TYPE_OVERLAY: u32 = 0;
+
+/// CRTC object id -> extra pipe index (1 = B, 2 = C) when that pipe is registered.
+fn crtc_xi(id: u32) -> Option<usize> {
+    let xi = match id { DRM_CRTC2_ID => 1, DRM_CRTC3_ID => 2, _ => return None };
+    crate::gpu_kms::pipe_x(xi).map(|_| xi)
+}
+
+/// Plane id -> (extra pipe index, is_cursor) for a registered pipe's planes.
+fn plane_xi(id: u32) -> Option<(usize, bool)> {
+    let (xi, cur) = match id {
+        DRM_PLANE2_ID => (1, false), DRM_CURSOR2_PLANE_ID => (1, true),
+        DRM_PLANE3_ID => (2, false), DRM_CURSOR3_PLANE_ID => (2, true),
+        _ => return None,
+    };
+    let p = crate::gpu_kms::pipe_x(xi)?;
+    if cur && p.cursor.is_none() { return None; }
+    Some((xi, cur))
+}
+
+fn is_cursor_plane(id: u32) -> bool { matches!(id, DRM_CURSOR_PLANE_ID | DRM_CURSOR2_PLANE_ID | DRM_CURSOR3_PLANE_ID) }
+
+/// Overlay plane id -> index (0..OV_TOTAL) when the backend exposes it.
+fn ov_index(id: u32) -> Option<usize> {
+    let i = id.checked_sub(OVERLAY_BASE)? as usize;
+    if i >= OV_TOTAL { return None; }
+    let (crtc, k) = (i / crate::gpu_kms::OVERLAY_MAX, i % crate::gpu_kms::OVERLAY_MAX);
+    if crtc > 0 && crate::gpu_kms::pipe_x(crtc).is_none() { return None; }
+    if k < crate::gpu_kms::overlay_count(crtc) { Some(i) } else { None }
+}
+fn ov_crtc_index(oi: usize) -> usize { oi / crate::gpu_kms::OVERLAY_MAX }
+fn crtc_id_of_index(ci: usize) -> u32 { ci as u32 + 1 }
 const DRM_CONNECTOR_ID: u32 = 1;
 
 // Property ids. Ranges are deliberately disjoint per object class:
@@ -260,6 +299,11 @@ const PROP_IN_FORMATS: u32 = 52;
 /// (-1 = none). The fd lives in the caller's table, so the syscall layer
 /// resolves and waits it before the commit (`drm_atomic_in_fence_fds`).
 const PROP_IN_FENCE_FD: u32 = 53;
+/// Overlay plane `zpos` (immutable here: fixed stacking), `alpha` (0..0xffff) and
+/// `pixel blend mode` (0 pre-multiplied, 1 none, 2 coverage).
+const PROP_ZPOS: u32 = 54;
+const PROP_ALPHA: u32 = 55;
+const PROP_BLEND: u32 = 56;
 const PROP_ACTIVE: u32 = 60;
 const PROP_MODE_ID: u32 = 61;
 /// CRTC `VRR_ENABLED` (range 0..1, mutable). Stored and read back as Linux's
@@ -279,6 +323,10 @@ const PROP_VRR_CAPABLE: u32 = 71;
 const PROP_CONN_CRTC_ID: u32 = 70;
 /// Connector `EDID` (immutable blob): the primary connector's host EDID.
 const PROP_CONN_EDID: u32 = 72;
+/// Extra connectors: `link-status` (enum GOOD 0 / BAD 1; userspace may write GOOD
+/// only, which asks for a retrain by modeset) and `non-desktop` (immutable 0).
+const PROP_LINK_STATUS: u32 = 73;
+const PROP_NON_DESKTOP: u32 = 74;
 
 // drm_mode_object types (used as OBJECT-property value types).
 const DRM_MODE_OBJECT_CRTC: u64 = 0xcccc_cccc;
@@ -355,7 +403,21 @@ static PROPS: &[PropDef] = &[
     prop(PROP_OUT_FENCE_PTR, b"OUT_FENCE_PTR\0", PropKind::Range(0, u64::MAX)),
     prop(PROP_VRR_CAPABLE, b"vrr_capable\0", PropKind::Range(0, 1)),
     prop(PROP_CONN_EDID, b"EDID\0", PropKind::Blob),
+    prop(PROP_ZPOS, b"zpos\0", PropKind::Range(0, 255)),
+    prop(PROP_ALPHA, b"alpha\0", PropKind::Range(0, 0xffff)),
+    prop(PROP_BLEND, b"pixel blend mode\0", PropKind::Enum),
+    prop(PROP_LINK_STATUS, b"link-status\0", PropKind::Enum),
+    prop(PROP_NON_DESKTOP, b"non-desktop\0", PropKind::Range(0, 1)),
 ];
+
+/// Enum entries (value, NUL-terminated name) reported with GETPROPERTY.
+fn prop_enums(id: u32) -> &'static [(u64, &'static [u8])] {
+    match id {
+        PROP_LINK_STATUS => &[(0, b"Good\0"), (1, b"Bad\0")],
+        PROP_BLEND => &[(0, b"Pre-multiplied\0"), (1, b"Coverage\0"), (2, b"None\0")],
+        _ => &[],
+    }
+}
 
 fn prop_def(id: u32) -> Option<&'static PropDef> {
     PROPS.iter().find(|p| p.id == id)
@@ -425,6 +487,13 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
     const CRTC: &[u32] = &[PROP_ACTIVE, PROP_MODE_ID, PROP_VRR_ENABLED, PROP_OUT_FENCE_PTR];
     const CONNECTOR: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE];
     const CONNECTOR_EDID: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_CONN_EDID];
+    const CONNECTOR_X: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_LINK_STATUS, PROP_NON_DESKTOP];
+    const CONNECTOR_X_EDID: &[u32] = &[PROP_CONN_CRTC_ID, PROP_VRR_CAPABLE, PROP_CONN_EDID, PROP_LINK_STATUS, PROP_NON_DESKTOP];
+    const OVERLAY_PLANE: &[u32] = &[
+        PROP_TYPE, PROP_PLANE_CRTC_ID, PROP_FB_ID, PROP_SRC_X, PROP_SRC_Y, PROP_SRC_W, PROP_SRC_H,
+        PROP_CRTC_X, PROP_CRTC_Y, PROP_CRTC_W, PROP_CRTC_H, PROP_FB_DAMAGE_CLIPS, PROP_IN_FORMATS,
+        PROP_IN_FENCE_FD, PROP_ZPOS, PROP_ALPHA, PROP_BLEND,
+    ];
     // With a KMS backend (gpu_kms): IN_FORMATS on the primary (so smithay
     // allocates with the modifiers the backend can scan out), and a cursor
     // plane only when the backend has a hardware cursor (`gpu_kms::cursor`).
@@ -448,8 +517,9 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
         return match obj_id {
             DRM_PLANE_ID => PLANE_KMS,
             DRM_CURSOR_PLANE_ID if crate::gpu_kms::cursor().is_some() => CURSOR_PLANE,
-            DRM_PLANE2_ID if crate::gpu_kms::extra_crtcs() > 0 => PLANE_KMS,
-            DRM_CURSOR2_PLANE_ID if crate::gpu_kms::pipe2().map_or(false, |p| p.cursor.is_some()) => CURSOR_PLANE,
+            _ if plane_xi(obj_id).map_or(false, |(_, c)| !c) => PLANE_KMS,
+            _ if plane_xi(obj_id).is_some() => CURSOR_PLANE,
+            _ if ov_index(obj_id).is_some() => OVERLAY_PLANE,
             _ => &[],
         };
     }
@@ -461,12 +531,12 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
             _ => &[],
         },
         DRM_MODE_OBJECT_CRTC_T if obj_id == DRM_CRTC_ID => CRTC,
-        DRM_MODE_OBJECT_CRTC_T if obj_id == DRM_CRTC2_ID && crate::gpu_kms::extra_crtcs() > 0 => CRTC,
+        DRM_MODE_OBJECT_CRTC_T if crtc_xi(obj_id).is_some() => CRTC,
         DRM_MODE_OBJECT_CONNECTOR_T if obj_id == DRM_CONNECTOR_ID => {
             if crate::virtio_gpu::primary_edid().is_some() { CONNECTOR_EDID } else { CONNECTOR }
         }
-        DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some_and(|i| ext_edid(i).is_some()) => CONNECTOR_EDID,
-        DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some() => CONNECTOR,
+        DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some_and(|i| ext_edid(i).is_some()) => CONNECTOR_X_EDID,
+        DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some() => CONNECTOR_X,
         // obj_type 0 (DRM_MODE_OBJECT_ANY) or an unrecognised type: fall back
         // to the plane ids, which are the only unambiguous ones.
         _ => match obj_id {
@@ -1021,6 +1091,12 @@ pub(crate) const SYNTH_VBLANK_NS: u64 = 16_666_667;
 
 /// (counter, monotonic ns of its vblank): the backend's hardware counter,
 /// else the 60 Hz software one.
+/// An extra CRTC (1 = B, 2 = C) can answer WAIT_VBLANK: its pipe has a `frame` hook.
+pub(crate) fn vbl_extra_ok(ci: usize) -> bool {
+    // A registered but OFF pipe has no vblank (Linux: EINVAL).
+    crate::gpu_kms::pipe_x(ci).map_or(false, |p| p.frame.is_some() && (p.mode)().is_some())
+}
+
 pub(crate) fn vblank_now() -> (u32, u64) {
     if let Some(fr) = crate::gpu_kms::flip().and_then(|f| f.frame) { return fr(); }
     let n = unsafe { arch_monotonic_ns() } / SYNTH_VBLANK_NS;
@@ -3184,6 +3260,7 @@ fn ext_present(
         extern "C" { fn vt_console_reclaim() -> bool; }
         EXT_VT_REPAINTS.fetch_add(1, Ordering::Relaxed);
         crate::gpu_kms::console_restore();
+        ext_extras_off();
         unsafe { vt_console_reclaim(); }
     }
     match &r {
@@ -3217,6 +3294,7 @@ static STAGED_IN_FENCE: Mutex<Vec<(u32, Vec<u64>)>> = Mutex::new(Vec::new());
 /// in the syscall layer): the flip backend waits them in its worker.
 pub fn in_fence_nonblock_ok() -> bool {
     crate::gpu_kms::flip().map_or(false, |f| f.queue_fenced.is_some())
+        || (1..=2).any(|n| crate::gpu_kms::pipe_x(n).map_or(false, |p| p.queue_fenced.is_some()))
 }
 
 /// Stage `f` for the current task's next atomic commit (empty clears).
@@ -3238,7 +3316,7 @@ pub fn clear_in_fence() {
 //
 // The syscall layer mints each out fence's eventfd (one per CRTC named with an
 // OUT_FENCE_PTR), takes one slot reference for the driver and stages a token
-// per CRTC index (0 = A, 1 = B) for the task's commit. The token is
+// per CRTC index (0 = A, 1 = B, 2 = C) for the task's commit. The token is
 // `seq << 20 | slot + 1` (0 = none); `seq` also names the fence's flip-fence
 // id (`FLIP_FENCE | seq`), which is what the eventfd is noted with, so the
 // fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE operand is a
@@ -3247,7 +3325,7 @@ pub fn clear_in_fence() {
 // (`out_flip_signal`) exactly once: when the flip's event is delivered, or
 // when the commit is cancelled / its open closes. A commit that carried no
 // flip to hang it on leaves it staged; the syscall layer then signals it.
-static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 2])>> = Mutex::new(Vec::new());
+static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 3])>> = Mutex::new(Vec::new());
 static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
 // Overflow tier of OUT_RETRY (`out_flip_retry` drains both). Live tokens are
 // bounded by FLIP_PENDING (64) plus those already awaiting a retry; if both
@@ -3270,7 +3348,7 @@ fn flip_fence_clear(f: u64) {
 }
 
 /// Stage eventfd `slot` as the current task's next commit's out fence for CRTC
-/// index `crtc` (0/1). Returns the fence id to note the eventfd with, None when
+/// index `crtc` (0/1/2). Returns the fence id to note the eventfd with, None when
 /// the pending table is full (ENOMEM).
 pub fn stage_out_fence(crtc: usize, slot: u64) -> Option<u64> {
     let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3284,23 +3362,23 @@ pub fn stage_out_fence(crtc: usize, slot: u64) -> Option<u64> {
     }
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
-    let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 2])); g.len() - 1 } };
-    g[i].1[crtc & 1] = seq << 20 | (slot + 1);
+    let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 3])); g.len() - 1 } };
+    g[i].1[crtc.min(2)] = seq << 20 | (slot + 1);
     Some(fid)
 }
 
 /// Signal whatever the commit left staged (no flip to hang it on, or it
 /// failed before taking them).
 pub fn signal_staged_out_fences() {
-    for c in 0..2 { out_flip_signal(take_out_fence(c)); }
+    for c in 0..3 { out_flip_signal(take_out_fence(c)); }
 }
 
 fn take_out_fence(crtc: usize) -> u64 {
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
     let Some(i) = g.iter().position(|e| e.0 == pid) else { return 0 };
-    let t = ::core::mem::replace(&mut g[i].1[crtc & 1], 0);
-    if g[i].1 == [0; 2] { g.swap_remove(i); }
+    let t = ::core::mem::replace(&mut g[i].1[crtc.min(2)], 0);
+    if g[i].1 == [0; 3] { g.swap_remove(i); }
     t
 }
 
@@ -3384,6 +3462,7 @@ fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: b
         extern "C" { fn vt_console_reclaim() -> bool; }
         EXT_VT_REPAINTS.fetch_add(1, Ordering::Relaxed);
         crate::gpu_kms::console_restore();
+        ext_extras_off();
         unsafe { vt_console_reclaim(); }
     }
     match &r {
@@ -3416,7 +3495,8 @@ pub fn ext_present_stats() -> (u64, u64, u64) {
 /// Refuse a mode the backend's fixed scanout cannot show (no modeset): the
 /// connector lists exactly one mode while a KMS backend is registered.
 fn mode_refused(w: u32, h: u32, what: &str) -> bool {
-    if crate::gpu_kms::mode_allowed(w, h) { return false; }
+    // A backend with a pipe-A modeset hook takes the mode through it.
+    if crate::gpu_kms::mode_allowed(w, h) || crate::gpu_kms::modeset_a().is_some() { return false; }
     static NOTED: AtomicU32 = AtomicU32::new(0);
     if NOTED.fetch_add(1, Ordering::Relaxed) < 8 {
         crate::pci::serial_debug("[DRM] ");
@@ -3895,14 +3975,36 @@ const MAX_DAMAGE_RECTS: usize = 64;
 
 // Committed crtc/connector state. Only used to decide whether an incoming
 // atomic request needs ALLOW_MODESET.
-static CRTC_VRR: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static CRTC_ACTIVE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static CRTC_MODE_BLOB: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static CRTC_VRR: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CRTC_ACTIVE: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CRTC_MODE_BLOB: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static CONN_CRTC: AtomicU32 = AtomicU32::new(0);
 /// Extra connector i -> the CRTC id it is bound to (0 = none). Lane lapdisp C1.
 static EXT_CONN_CRTC: [AtomicU32; crate::gpu_kms::EXT_MAX] = [const { AtomicU32::new(0) }; crate::gpu_kms::EXT_MAX];
-/// Pipe B's planes: [primary, cursor] -> CRTC id (0 = unbound).
-static PLANE_B_CRTC: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Extra pipes' planes: [pipe B, pipe C][primary, cursor] -> CRTC id (0 = unbound).
+static PLANE_X_CRTC: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
+/// Overlay planes: the CRTC id each is bound to, its last request, alpha and blend.
+static OV_CRTC: [AtomicU32; OV_TOTAL] = [const { AtomicU32::new(0) }; OV_TOTAL];
+static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([crate::gpu_kms::KmsOverlayReq {
+    token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
+
+/// The console owns the scanout again (VT switch away, last close): the extra
+/// pipes go dark (their backend hook) and the core forgets their bindings.
+/// The open that last committed a modeset on an extra pipe: only its close (or the last
+/// open's, `release(0)`) tears the extra pipes down, not a probe's.
+static EXT_OWNER: AtomicU32 = AtomicU32::new(0);
+
+fn ext_extras_off() {
+    if crate::gpu_kms::extra_crtcs() == 0 { return; }
+    crate::gpu_kms::console_restore_extras();
+    for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
+    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
+    EXT_OWNER.store(0, Ordering::Relaxed);
+    for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
+    for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
+    for c in EXT_CONN_CRTC.iter() { c.store(0, Ordering::Relaxed); }
+    for pl in PLANE_X_CRTC.iter() { for c in pl.iter() { c.store(0, Ordering::Relaxed); } }
+}
 
 /// A `drm_mode_modeinfo` blob -> timing (None when malformed).
 fn blob_timing(blob: u32) -> Option<crate::gpu_kms::KmsTiming> {
@@ -3917,6 +4019,28 @@ fn blob_timing(blob: u32) -> Option<crate::gpu_kms::KmsTiming> {
         flags: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
     };
     if t.h[0] == 0 || t.v[0] == 0 { None } else { Some(t) }
+}
+
+/// Per extra pipe, resolved state of one atomic commit.
+#[derive(Default, Clone, Copy)]
+struct XState {
+    conn: Option<usize>,
+    old_conn: Option<usize>,
+    act: u64,
+    mode: u64,
+    changes: bool,
+    timing: Option<crate::gpu_kms::KmsTiming>,
+    token: u32,
+    fb: bool,
+}
+
+/// One overlay plane's worth of an atomic request.
+#[derive(Default, Clone, Copy, PartialEq)]
+struct OvReq {
+    touched: bool,
+    req: AtomicPlaneReq,
+    alpha: Option<u16>,
+    blend: Option<u8>,
 }
 
 /// One plane's worth of an atomic request. Every field is `None` when the
@@ -6845,6 +6969,7 @@ impl DrmDeviceInterface {
             extern "C" { fn vt_console_reclaim() -> bool; }
             EXT_VT_REPAINTS.fetch_add(1, Ordering::Relaxed);
             crate::gpu_kms::console_restore();
+            ext_extras_off();
             unsafe { vt_console_reclaim(); }
         }
 
@@ -6951,6 +7076,10 @@ impl DrmDeviceInterface {
     /// unconditionally.
     pub fn release(&mut self, open_id: u32) {
         crate::framebuffer::drm_scanout_release(open_id);
+        if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
+            && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
+            ext_extras_off();
+        }
     }
 
     /// Handle DRM_IOCTL_CREATE_FB
@@ -7355,7 +7484,7 @@ impl DrmDeviceInterface {
         with_user_struct(arg, |res: &mut drm_mode_card_res| {
         
         // We report 1 of each for a simple virtual device
-        let crtc_ids = [1u32, DRM_CRTC2_ID];
+        let crtc_ids = [1u32, DRM_CRTC2_ID, DRM_CRTC3_ID];
         let ncrtc = 1 + crate::gpu_kms::extra_crtcs();
         let connector_ids = [1u32];
         let encoder_ids = [1u32];
@@ -7503,8 +7632,8 @@ impl DrmDeviceInterface {
     fn std_handle_get_crtc(&mut self, device: &mut DrmDevice, arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         with_user_struct(arg, |crtc_out: &mut drm_mode_crtc| {
-        if crtc_out.crtc_id == DRM_CRTC2_ID {
-            let p2 = crate::gpu_kms::pipe2().ok_or(DriverError::NotFound)?;
+        if matches!(crtc_out.crtc_id, DRM_CRTC2_ID | DRM_CRTC3_ID) {
+            let p2 = crate::gpu_kms::pipe_x(crtc_out.crtc_id as usize - 1).ok_or(DriverError::NotFound)?;
             crtc_out.fb_id = 0;
             crtc_out.x = 0;
             crtc_out.y = 0;
@@ -7708,7 +7837,7 @@ impl DrmDeviceInterface {
         if !crate::gpu_kms::active() || arg == 0 { return None; }
         let set = uread::<drm_mode_crtc>(arg).ok()?;
         // Pipe B is driven by atomic commits only (v1).
-        if set.crtc_id == DRM_CRTC2_ID && crate::gpu_kms::extra_crtcs() > 0 {
+        if crtc_xi(set.crtc_id).is_some() {
             return Some(Err(DriverError::InvalidParameter));
         }
         if set.mode_valid != 0 && mode_refused(set.mode.hdisplay as u32, set.mode.vdisplay as u32, "SETCRTC") {
@@ -7739,14 +7868,14 @@ impl DrmDeviceInterface {
         if !crate::gpu_kms::active() || arg == 0 { return None; }
         let flip = uread::<drm_mode_crtc_page_flip>(arg).ok()?;
         if ext_fb_token(flip.fb_id) == 0 { return None; }
-        if flip.crtc_id == DRM_CRTC2_ID {
-            let p2 = crate::gpu_kms::pipe2()?;
+        if let Some(xi) = crtc_xi(flip.crtc_id) {
+            let p2 = crate::gpu_kms::pipe_x(xi)?;
             if (p2.busy)() {
                 EXT_EBUSY.fetch_add(1, Ordering::Relaxed);
                 return Some(Err(DriverError::Errno(EBUSY)));
             }
             let ev = if flip.flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
-                match ext_event_new(open_id, DRM_CRTC2_ID, flip.user_data) {
+                match ext_event_new(open_id, flip.crtc_id, flip.user_data) {
                     Some(c) => c,
                     None => return Some(Err(DriverError::Errno(EBUSY))),
                 }
@@ -7868,7 +7997,8 @@ impl DrmDeviceInterface {
         }
     }
 
-    /// DRM_IOCTL_WAIT_VBLANK (CRTC 0), `drm_wait_vblank_ioctl`: sleep until the
+    /// DRM_IOCTL_WAIT_VBLANK (CRTC 0; CRTC 1/2 = pipes B/C through `_DRM_VBLANK_HIGH_CRTC_MASK`
+    /// or `_DRM_VBLANK_SECONDARY`, with a pipe `frame` hook), `drm_wait_vblank_ioctl`: sleep until the
     /// vblank counter reaches the requested sequence and report the counter and
     /// the vblank time; RELATIVE / absolute, NEXTONMISS for both. With EVENT
     /// the ioctl returns at once (`reply.sequence` = the target) and a
@@ -7886,23 +8016,24 @@ impl DrmDeviceInterface {
         if v.typ & !(RELATIVE | HIGH_CRTC_MASK | EVENT | NEXTONMISS | SECONDARY | SIGNAL) != 0 { return Err(DriverError::InvalidParameter); }
         if v.typ & SIGNAL != 0 { return Err(DriverError::InvalidParameter); }
         let crtc = if v.typ & HIGH_CRTC_MASK != 0 { (v.typ & HIGH_CRTC_MASK) >> 1 } else if v.typ & SECONDARY != 0 { 1 } else { 0 };
-        if crtc != 0 { return Err(DriverError::InvalidParameter); }
+        let crtc = crtc as usize;
+        if crtc > 2 || (crtc > 0 && !vbl_extra_ok(crtc)) { return Err(DriverError::InvalidParameter); }
         WAIT_VBLANKS.fetch_add(1, Ordering::Relaxed);
         use crate::drm_vblank as vbl;
-        vbl::get()?;
-        let (cur, _) = vbl::now();
+        vbl::get(crtc)?;
+        let (cur, _) = vbl::now(crtc);
         let mut target = if v.typ & RELATIVE != 0 { cur.wrapping_add(v.seq) } else { v.seq };
         if v.typ & NEXTONMISS != 0 && vbl::passed(cur, target) { target = cur.wrapping_add(1); }
         if v.typ & EVENT != 0 {
             // The reference taken above stays with the queued event until delivery.
             // `signal` (the request's second word) is the event's user data.
-            let r = vbl::queue_event(open_id, v.tv_sec as u64, target);
-            if r.is_err() { vbl::put(); r?; }
+            let r = vbl::queue_event(crtc, open_id, v.tv_sec as u64, target);
+            if r.is_err() { vbl::put(crtc); r?; }
             v.seq = target;
             return match uwrite(arg, &v) { Ok(()) => Ok(0), Err(e) => Err(e) };
         }
-        let r = if vbl::passed(cur, target) { Ok(vbl::now()) } else { vbl::wait(target, vbl::WAIT_NS) };
-        vbl::put();
+        let r = if vbl::passed(cur, target) { Ok(vbl::now(crtc)) } else { vbl::wait(crtc, target, vbl::WAIT_NS) };
+        vbl::put(crtc);
         let (got, ts) = r?;
         v.seq = got;
         v.tv_sec = (ts / 1_000_000_000) as i64;
@@ -7915,8 +8046,9 @@ impl DrmDeviceInterface {
     fn std_crtc_get_sequence(arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let mut s = uread::<drm_crtc_get_sequence>(arg)?;
-        if s.crtc_id != DRM_CRTC_ID { return Err(DriverError::InvalidParameter); }
-        let (c, ts) = vblank_now();
+        let ci = match s.crtc_id { DRM_CRTC_ID => 0, DRM_CRTC2_ID => 1, DRM_CRTC3_ID => 2, _ => return Err(DriverError::InvalidParameter) };
+        if ci > 0 && !vbl_extra_ok(ci) { return Err(DriverError::InvalidParameter); }
+        let (c, ts) = crate::drm_vblank::src_now(ci);
         s.active = 1;
         s.sequence = c as u64;
         s.sequence_ns = ts as i64;
@@ -8058,7 +8190,8 @@ impl DrmDeviceInterface {
         let two = crate::gpu_kms::extra_crtcs() > 0;
         match prop_id {
             PROP_TYPE => match obj_id {
-                DRM_CURSOR_PLANE_ID | DRM_CURSOR2_PLANE_ID => DRM_PLANE_TYPE_CURSOR as u64,
+                DRM_CURSOR_PLANE_ID | DRM_CURSOR2_PLANE_ID | DRM_CURSOR3_PLANE_ID => DRM_PLANE_TYPE_CURSOR as u64,
+                _ if ov_index(obj_id).is_some() => DRM_PLANE_TYPE_OVERLAY as u64,
                 _ => DRM_PLANE_TYPE_PRIMARY as u64,
             },
             PROP_IN_FORMATS => in_formats_blob() as u64,
@@ -8068,16 +8201,26 @@ impl DrmDeviceInterface {
             },
             PROP_IN_FENCE_FD => -1i64 as u64,
             PROP_OUT_FENCE_PTR => 0,
-            PROP_VRR_ENABLED => CRTC_VRR[(obj_id == DRM_CRTC2_ID) as usize].load(Ordering::Relaxed) as u64,
+            PROP_VRR_ENABLED => CRTC_VRR[crtc_xi(obj_id).unwrap_or(0)].load(Ordering::Relaxed) as u64,
+            PROP_LINK_STATUS => crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE)
+                .map_or(0, |i| crate::gpu_kms::link_is_bad(i) as u64),
+            PROP_NON_DESKTOP => 0,
+            PROP_ZPOS => ov_index(obj_id).map_or(0, |oi| crate::gpu_kms::overlay()
+                .map_or(0, |o| (o.zpos)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX) as u64)),
+            PROP_ALPHA => ov_index(obj_id).map_or(0, |oi| OV_STATE.lock()[oi].alpha as u64),
+            PROP_BLEND => ov_index(obj_id).map_or(0, |oi| OV_STATE.lock()[oi].blend as u64),
+            PROP_PLANE_CRTC_ID if ov_index(obj_id).is_some() => OV_CRTC[ov_index(obj_id).unwrap()].load(Ordering::Relaxed) as u64,
             PROP_CONN_CRTC_ID if two => {
                 if obj_id == DRM_CONNECTOR_ID { CONN_CRTC.load(Ordering::Relaxed) as u64 }
                 else { crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE)
                         .map_or(0, |i| EXT_CONN_CRTC[i].load(Ordering::Relaxed) as u64) }
             }
-            PROP_ACTIVE if two => CRTC_ACTIVE[(obj_id == DRM_CRTC2_ID) as usize].load(Ordering::Relaxed) as u64,
-            PROP_MODE_ID if two => CRTC_MODE_BLOB[(obj_id == DRM_CRTC2_ID) as usize].load(Ordering::Relaxed) as u64,
-            PROP_PLANE_CRTC_ID if two && obj_id == DRM_PLANE2_ID => PLANE_B_CRTC[0].load(Ordering::Relaxed) as u64,
-            PROP_PLANE_CRTC_ID if two && obj_id == DRM_CURSOR2_PLANE_ID => PLANE_B_CRTC[1].load(Ordering::Relaxed) as u64,
+            PROP_ACTIVE if two => CRTC_ACTIVE[crtc_xi(obj_id).unwrap_or(0)].load(Ordering::Relaxed) as u64,
+            PROP_MODE_ID if two => CRTC_MODE_BLOB[crtc_xi(obj_id).unwrap_or(0)].load(Ordering::Relaxed) as u64,
+            PROP_PLANE_CRTC_ID if two && plane_xi(obj_id).is_some() => {
+                let (xi, cur) = plane_xi(obj_id).unwrap();
+                PLANE_X_CRTC[xi - 1][cur as usize].load(Ordering::Relaxed) as u64
+            }
             _ => 0,
         }
     }
@@ -8091,14 +8234,17 @@ impl DrmDeviceInterface {
         const ALL_PLANES: [u32; 2] = [DRM_PLANE_ID, DRM_CURSOR_PLANE_ID];
         // A KMS backend's scanout has a cursor plane only with a hardware
         // cursor (see `object_props`).
-        let mut plist = [0u32; 4];
+        let mut plist = [0u32; 8 + OV_TOTAL];
         let mut np = 0usize;
         plist[np] = DRM_PLANE_ID; np += 1;
         if crate::gpu_kms::cursor_plane_exposed() { plist[np] = DRM_CURSOR_PLANE_ID; np += 1; }
-        if let Some(p2) = crate::gpu_kms::pipe2() {
-            plist[np] = DRM_PLANE2_ID; np += 1;
-            if p2.cursor.is_some() { plist[np] = DRM_CURSOR2_PLANE_ID; np += 1; }
+        for (xi, (pl, cu)) in [(DRM_PLANE2_ID, DRM_CURSOR2_PLANE_ID), (DRM_PLANE3_ID, DRM_CURSOR3_PLANE_ID)].into_iter().enumerate() {
+            if let Some(p) = crate::gpu_kms::pipe_x(xi + 1) {
+                plist[np] = pl; np += 1;
+                if p.cursor.is_some() { plist[np] = cu; np += 1; }
+            }
         }
+        for oi in 0..OV_TOTAL { if ov_index(OVERLAY_BASE + oi as u32).is_some() { plist[np] = OVERLAY_BASE + oi as u32; np += 1; } }
         let _ = ALL_PLANES;
         let planes: &[u32] = &plist[..np];
         let ptr_planes = uread::<u64>(arg)?;
@@ -8131,15 +8277,19 @@ impl DrmDeviceInterface {
             DRM_CURSOR_PLANE_ID if !crate::gpu_kms::cursor_plane_exposed() => return Err(DriverError::NotFound),
             DRM_CURSOR_PLANE_ID => &CURSOR_FORMATS,
             DRM_PLANE_ID => &PRIMARY_FORMATS,
-            DRM_PLANE2_ID if crate::gpu_kms::extra_crtcs() > 0 => &PRIMARY_FORMATS,
-            DRM_CURSOR2_PLANE_ID if crate::gpu_kms::pipe2().map_or(false, |p| p.cursor.is_some()) => &CURSOR_FORMATS,
+            _ if plane_xi(plane_id).map_or(false, |(_, c)| !c) => &PRIMARY_FORMATS,
+            _ if plane_xi(plane_id).is_some() => &CURSOR_FORMATS,
+            _ if ov_index(plane_id).is_some() => &PRIMARY_FORMATS,
             _ => return Err(DriverError::NotFound),
         };
-        let b_plane = plane_id == DRM_PLANE2_ID || plane_id == DRM_CURSOR2_PLANE_ID;
+        let possible: u32 = match plane_xi(plane_id) {
+            Some((xi, _)) => 1 << xi,
+            None => ov_index(plane_id).map_or(1, |oi| 1 << ov_crtc_index(oi)),
+        };
         unsafe {
             ptr::write_unaligned((arg + 4) as *mut u32, 0);  // crtc_id: not currently bound
             ptr::write_unaligned((arg + 8) as *mut u32, 0);  // fb_id
-            ptr::write_unaligned((arg + 12) as *mut u32, if b_plane { 2 } else { 1 }); // possible_crtcs: crtc index 0 (A) or 1 (B)
+            ptr::write_unaligned((arg + 12) as *mut u32, possible); // possible_crtcs: the pipe's CRTC index bit
             ptr::write_unaligned((arg + 16) as *mut u32, 0); // gamma_size
         }
         let cap = unsafe { ptr::read_unaligned((arg + 20) as *const u32) };
@@ -8168,7 +8318,7 @@ impl DrmDeviceInterface {
         if open_id != 0 && !master_ok(open_id) { return Err(DriverError::Errno(EACCES)); }
         if prop_id != PROP_VRR_ENABLED || value > 1 { return Err(DriverError::InvalidParameter); }
         let idx = if obj_id == DRM_CRTC_ID { 0 }
-            else if obj_id == DRM_CRTC2_ID && crate::gpu_kms::extra_crtcs() > 0 { 1 }
+            else if let Some(xi) = crtc_xi(obj_id) { xi }
             else { return Err(DriverError::InvalidParameter) };
         CRTC_VRR[idx].store(value as u32, Ordering::Relaxed);
         Ok(0)
@@ -8182,14 +8332,23 @@ impl DrmDeviceInterface {
             None => return Err(DriverError::Unsupported),
         };
 
-        let count = prop_value_count(def.kind);
-        let values = prop_values(def.kind);
+        // Enum properties report their values like Linux (count_values = entries).
+        let ents = prop_enums(def.id);
+        let mut values = [0u64; 4];
+        let count = if ents.is_empty() {
+            let v = prop_values(def.kind);
+            values[0] = v[0]; values[1] = v[1];
+            prop_value_count(def.kind)
+        } else {
+            for (k, e) in ents.iter().enumerate().take(4) { values[k] = e.0; }
+            ents.len().min(4) as u32
+        };
         let values_ptr = uread::<u64>(arg)?;
         let in_count = unsafe { ptr::read_unaligned((arg + 56) as *const u32) };
 
         unsafe {
             ptr::write_unaligned((arg + 20) as *mut u32, prop_flags(def.kind)
-                | if def.id == PROP_VRR_CAPABLE || def.id == PROP_CONN_EDID { DRM_MODE_PROP_IMMUTABLE } else { 0 });
+                | if matches!(def.id, PROP_VRR_CAPABLE | PROP_CONN_EDID | PROP_NON_DESKTOP | PROP_ZPOS) { DRM_MODE_PROP_IMMUTABLE } else { 0 });
             // name[32] — zero the field first so a shorter name never inherits
             // the caller's stack bytes.
             ptr::write_bytes((arg + 24) as *mut u8, 0, 32);
@@ -8209,7 +8368,19 @@ impl DrmDeviceInterface {
         }
         unsafe {
             ptr::write_unaligned((arg + 56) as *mut u32, count);
-            ptr::write_unaligned((arg + 60) as *mut u32, 0); // count_enum_blobs
+            // Enum entries (struct drm_mode_property_enum { u64 value; char name[32]; }).
+            let ents = prop_enums(def.id);
+            let enum_ptr = ptr::read_unaligned((arg + 8) as *const u64);
+            let in_enums = ptr::read_unaligned((arg + 60) as *const u32) as usize;
+            if enum_ptr != 0 && in_enums >= ents.len() {
+                for (k, (v, name)) in ents.iter().enumerate() {
+                    let mut e = [0u8; 40];
+                    e[..8].copy_from_slice(&v.to_le_bytes());
+                    e[8..8 + name.len().min(32)].copy_from_slice(&name[..name.len().min(32)]);
+                    ucp_out(enum_ptr + (k * 40) as u64, e.as_ptr(), 40);
+                }
+            }
+            ptr::write_unaligned((arg + 60) as *mut u32, ents.len() as u32); // count_enum_blobs
         }
         Ok(0)
     }
@@ -8330,16 +8501,21 @@ impl DrmDeviceInterface {
         let mut want_active: Option<u64> = None;
         let mut want_mode: Option<u64> = None;
         let mut want_conn_crtc: Option<u64> = None;
-        // Pipe B (lane lapdisp C1); all inert unless a second pipe is registered.
-        let b_on = crate::gpu_kms::extra_crtcs() > 0;
-        let mut primary_b = AtomicPlaneReq::default();
-        let mut cursor_b = AtomicPlaneReq::default();
-        let mut want_active_b: Option<u64> = None;
-        let mut want_mode_b: Option<u64> = None;
+        // Extra pipes (lane lapdisp C1, multicrtc): index 1 = CRTC 2 / pipe B,
+        // 2 = CRTC 3 / pipe C; all inert unless a pipe is registered.
+        let nx = crate::gpu_kms::extra_crtcs();
+        let b_on = nx > 0;
+        let mut primary_x: [AtomicPlaneReq; 3] = Default::default();
+        let mut cursor_x: [AtomicPlaneReq; 3] = Default::default();
+        let mut want_active_x: [Option<u64>; 3] = [None; 3];
+        let mut want_mode_x: [Option<u64>; 3] = [None; 3];
         let mut ext_conn: [Option<u64>; crate::gpu_kms::EXT_MAX] = [None; crate::gpu_kms::EXT_MAX];
-        let mut touch_b = false;
+        // `link-status` written GOOD: a retrain by modeset of that connector's pipe.
+        let mut ext_retrain = [false; crate::gpu_kms::EXT_MAX];
+        let mut touch_x = [false; 3];
         let mut a_obj = false;
-        let mut want_vrr: [Option<u32>; 2] = [None; 2];
+        let mut want_vrr: [Option<u32>; 3] = [None; 3];
+        let mut ov: [OvReq; OV_TOTAL] = [OvReq::default(); OV_TOTAL];
 
         let mut k = 0usize;
         for (i, &obj) in objs.iter().enumerate() {
@@ -8355,17 +8531,25 @@ impl DrmDeviceInterface {
                     PROP_VRR_ENABLED => {
                         if val > 1 { return Err(DriverError::InvalidParameter); }
                         if obj == DRM_CRTC_ID { want_vrr[0] = Some(val as u32); }
-                        else if b_on && obj == DRM_CRTC2_ID { want_vrr[1] = Some(val as u32); }
+                        else if let Some(xi) = crtc_xi(obj) { want_vrr[xi] = Some(val as u32); }
                         else { return Err(DriverError::InvalidParameter); }
                     }
-                    PROP_VRR_CAPABLE | PROP_CONN_EDID => return Err(DriverError::InvalidParameter),
+                    PROP_VRR_CAPABLE | PROP_CONN_EDID | PROP_NON_DESKTOP => return Err(DriverError::InvalidParameter),
+                    // Writable by userspace as GOOD only (a retrain request).
+                    PROP_LINK_STATUS => {
+                        let Some(ei) = crate::gpu_kms::ext_index(obj, crate::gpu_kms::EXT_CONN_BASE) else { return Err(DriverError::InvalidParameter) };
+                        if val != 0 { return Err(DriverError::InvalidParameter); }
+                        ext_retrain[ei] = true;
+                        let cur = EXT_CONN_CRTC[ei].load(Ordering::Relaxed);
+                        if let Some(xi) = crtc_xi(cur) { touch_x[xi] = true; }
+                    }
                     // Validated and minted by the syscall layer (the pointer
                     // is user memory, the fd is in its table); CRTC only.
                     PROP_OUT_FENCE_PTR => {
-                        if obj != DRM_CRTC_ID && !(b_on && obj == DRM_CRTC2_ID) { return Err(DriverError::InvalidParameter); }
+                        if obj != DRM_CRTC_ID && crtc_xi(obj).is_none() { return Err(DriverError::InvalidParameter); }
                     }
-                    PROP_ACTIVE if b_on && obj == DRM_CRTC2_ID => { touch_b = true; want_active_b = Some(val); }
-                    PROP_MODE_ID if b_on && obj == DRM_CRTC2_ID => { touch_b = true; want_mode_b = Some(val); }
+                    PROP_ACTIVE if crtc_xi(obj).is_some() => { let xi = crtc_xi(obj).unwrap(); touch_x[xi] = true; want_active_x[xi] = Some(val); }
+                    PROP_MODE_ID if crtc_xi(obj).is_some() => { let xi = crtc_xi(obj).unwrap(); touch_x[xi] = true; want_mode_x[xi] = Some(val); }
                     PROP_ACTIVE => {
                         if obj != DRM_CRTC_ID { return Err(DriverError::InvalidParameter); }
                         a_obj = true;
@@ -8377,14 +8561,18 @@ impl DrmDeviceInterface {
                         want_mode = Some(val);
                     }
                     // ── connector ──
-                    // An extra connector (lane lapdisp) can only stay off.
+                    // An extra connector binds to one of the extra CRTCs in its mask.
                     PROP_CONN_CRTC_ID if obj != DRM_CONNECTOR_ID
                         && crate::gpu_kms::ext_index(obj, crate::gpu_kms::EXT_CONN_BASE).is_some() => {
                         let ei = crate::gpu_kms::ext_index(obj, crate::gpu_kms::EXT_CONN_BASE).unwrap();
-                        if val != 0 && !(b_on && val == DRM_CRTC2_ID as u64) { return Err(DriverError::InvalidParameter); }
+                        if val != 0 {
+                            let Some(xi) = crtc_xi(val as u32) else { return Err(DriverError::InvalidParameter) };
+                            if crate::gpu_kms::ext_crtc_mask(ei) & (1 << (val - 1)) == 0 { return Err(DriverError::InvalidParameter); }
+                            touch_x[xi] = true;
+                        }
                         if b_on {
                             ext_conn[ei] = Some(val);
-                            if val != 0 || EXT_CONN_CRTC[ei].load(Ordering::Relaxed) != 0 { touch_b = true; }
+                            if let Some(xi) = crtc_xi(EXT_CONN_CRTC[ei].load(Ordering::Relaxed)) { touch_x[xi] = true; }
                         }
                     }
                     PROP_CONN_CRTC_ID => {
@@ -8395,7 +8583,9 @@ impl DrmDeviceInterface {
                     }
                     // ── planes ──
                     _ => {
-                        let mut plane_b = false;
+                        // The CRTC id this plane may be bound to.
+                        let mut plane_crtc = DRM_CRTC_ID;
+                        let mut ovi: Option<usize> = None;
                         let p = match obj {
                             DRM_PLANE_ID => { a_obj = true; &mut primary }
                             DRM_CURSOR_PLANE_ID => {
@@ -8405,16 +8595,27 @@ impl DrmDeviceInterface {
                                 a_obj = true;
                                 &mut cursor
                             }
-                            DRM_PLANE2_ID if b_on => { plane_b = true; touch_b = true; &mut primary_b }
-                            DRM_CURSOR2_PLANE_ID if b_on && crate::gpu_kms::pipe2().map_or(false, |p| p.cursor.is_some()) => {
-                                plane_b = true; touch_b = true; &mut cursor_b
+                            _ if plane_xi(obj).is_some() => {
+                                let (xi, cur) = plane_xi(obj).unwrap();
+                                touch_x[xi] = true;
+                                plane_crtc = crtc_id_of_index(xi);
+                                if cur { &mut cursor_x[xi] } else { &mut primary_x[xi] }
+                            }
+                            _ if ov_index(obj).is_some() => {
+                                let oi = ov_index(obj).unwrap();
+                                let ci = ov_crtc_index(oi);
+                                if ci == 0 { a_obj = true; } else { touch_x[ci] = true; }
+                                plane_crtc = crtc_id_of_index(ci);
+                                ovi = Some(oi);
+                                ov[oi].touched = true;
+                                &mut ov[oi].req
                             }
                             _ => return Err(DriverError::InvalidParameter),
                         };
                         match pid {
                             PROP_TYPE => {} // immutable; ignore writes
                             // A plane may bind only to its own pipe's CRTC.
-                            PROP_PLANE_CRTC_ID if b_on && val != 0 && val != if plane_b { DRM_CRTC2_ID } else { DRM_CRTC_ID } as u64 => {
+                            PROP_PLANE_CRTC_ID if b_on && val != 0 && val != plane_crtc as u64 => {
                                 return Err(DriverError::InvalidParameter);
                             }
                             PROP_PLANE_CRTC_ID => p.crtc_id = Some(val as u32),
@@ -8429,14 +8630,29 @@ impl DrmDeviceInterface {
                             PROP_CRTC_W => p.crtc_w = Some(val as u32),
                             PROP_CRTC_H => p.crtc_h = Some(val as u32),
                             PROP_FB_DAMAGE_CLIPS => p.damage_blob = Some(val as u32),
+                            // Overlay-only: zpos is fixed, alpha and blend mode are per commit.
+                            PROP_ZPOS if ovi.is_some() => {
+                                let oi = ovi.unwrap();
+                                let fixed = crate::gpu_kms::overlay().map_or(0, |o| (o.zpos)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX));
+                                if val != fixed as u64 { return Err(DriverError::InvalidParameter); }
+                            }
+                            PROP_ALPHA if ovi.is_some() => {
+                                if val > 0xffff { return Err(DriverError::InvalidParameter); }
+                                ov[ovi.unwrap()].alpha = Some(val as u16);
+                            }
+                            PROP_BLEND if ovi.is_some() => {
+                                if val > 2 { return Err(DriverError::InvalidParameter); }
+                                ov[ovi.unwrap()].blend = Some(val as u8);
+                            }
                             // Already waited for (and validated) by the syscall layer.
-                            PROP_IN_FENCE_FD if crate::gpu_kms::active() && !matches!(obj, DRM_CURSOR_PLANE_ID | DRM_CURSOR2_PLANE_ID) => {}
+                            PROP_IN_FENCE_FD if crate::gpu_kms::active() && !is_cursor_plane(obj) => {}
                             _ => return Err(DriverError::InvalidParameter),
                         }
                     }
                 }
             }
         }
+        let touch_any_x = touch_x[1] || touch_x[2];
 
         // ── Modeset gating ──
         // Without ALLOW_MODESET a request that *changes* ACTIVE, MODE_ID or the
@@ -8452,51 +8668,117 @@ impl DrmDeviceInterface {
             || want_mode.map_or(false, |v| v != cur_mode)
             || want_conn_crtc.map_or(false, |v| v != cur_conn);
 
-        // ── Pipe B validation ──
-        // The extra bound to CRTC 2 afterwards (at most one), its timing, and
-        // the framebuffer token: all resolved before anything is applied.
-        let mut conn_b: Option<usize> = None;
-        let mut act_b = 0u64;
-        let mut mode_b = 0u64;
-        let mut changes_b = false;
-        let mut timing_b: Option<crate::gpu_kms::KmsTiming> = None;
-        let mut token_b = 0u32;
-        let mut fb_b = false;
+        // ── Extra pipe validation ──
+        // For each extra CRTC: the extra connector bound to it afterwards (at
+        // most one), its timing and the framebuffer token, all resolved before
+        // anything is applied.
+        let mut xs: [XState; 3] = Default::default();
+        let mut changes_x_any = false;
         if b_on {
-            for i in 0..crate::gpu_kms::ext_count() {
-                let v = ext_conn[i].unwrap_or(EXT_CONN_CRTC[i].load(Ordering::Relaxed) as u64);
-                if v == DRM_CRTC2_ID as u64 {
-                    if conn_b.is_some() { return Err(DriverError::InvalidParameter); }
-                    conn_b = Some(i);
+            for xi in 1..=nx {
+                let cid = crtc_id_of_index(xi) as u64;
+                let st = &mut xs[xi];
+                for i in 0..crate::gpu_kms::ext_count() {
+                    let v = ext_conn[i].unwrap_or(EXT_CONN_CRTC[i].load(Ordering::Relaxed) as u64);
+                    if v == cid {
+                        if st.conn.is_some() { return Err(DriverError::InvalidParameter); }
+                        st.conn = Some(i);
+                    }
+                }
+                st.act = want_active_x[xi].unwrap_or(CRTC_ACTIVE[xi].load(Ordering::Relaxed) as u64);
+                st.mode = want_mode_x[xi].unwrap_or(CRTC_MODE_BLOB[xi].load(Ordering::Relaxed) as u64);
+                st.old_conn = (0..crate::gpu_kms::ext_count()).find(|&i| EXT_CONN_CRTC[i].load(Ordering::Relaxed) as u64 == cid);
+                st.changes = want_active_x[xi].map_or(false, |v| v != CRTC_ACTIVE[xi].load(Ordering::Relaxed) as u64)
+                    || want_mode_x[xi].map_or(false, |v| v != CRTC_MODE_BLOB[xi].load(Ordering::Relaxed) as u64)
+                    || st.conn != st.old_conn
+                    || st.conn.map_or(false, |c| ext_retrain[c]);
+                if st.act != 0 {
+                    // An active CRTC needs a connector and a valid mode.
+                    if st.conn.is_none() || st.mode == 0 { return Err(DriverError::InvalidParameter); }
+                    st.timing = blob_timing(st.mode as u32);
+                    if st.timing.is_none() { return Err(DriverError::InvalidParameter); }
+                } else if primary_x[xi].fb_id.map_or(false, |f| f != 0) || primary_x[xi].crtc_id.map_or(false, |c| c != 0) {
+                    // Showing a plane on an inactive CRTC.
+                    return Err(DriverError::InvalidParameter);
+                }
+                if let Some(fb) = primary_x[xi].fb_id.filter(|&f| f != 0) {
+                    st.token = ext_fb_token(fb);
+                    let dumb_ok = crate::gpu_kms::pipe_x(xi).map_or(false, |p| p.dumb_ok);
+                    let known = st.token != 0 || (dumb_ok && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_some());
+                    if !known { return Err(DriverError::InvalidParameter); }
+                    st.fb = true;
+                }
+                changes_x_any |= st.changes;
+            }
+            // Two connectors of one DDI (DP-n + HDMI-A-n) cannot both be lit.
+            for xi in 1..=nx {
+                for xj in xi + 1..=nx {
+                    if let (Some(a), Some(b)) = (xs[xi].conn, xs[xj].conn) {
+                        if matches!((crate::gpu_kms::ddi_of(a), crate::gpu_kms::ddi_of(b)), (Some(da), Some(db)) if da == db) {
+                            return Err(DriverError::InvalidParameter);
+                        }
+                    }
                 }
             }
-            act_b = want_active_b.unwrap_or(CRTC_ACTIVE[1].load(Ordering::Relaxed) as u64);
-            mode_b = want_mode_b.unwrap_or(CRTC_MODE_BLOB[1].load(Ordering::Relaxed) as u64);
-            let old_conn_b = (0..crate::gpu_kms::ext_count()).find(|&i| EXT_CONN_CRTC[i].load(Ordering::Relaxed) != 0);
-            changes_b = want_active_b.map_or(false, |v| v != CRTC_ACTIVE[1].load(Ordering::Relaxed) as u64)
-                || want_mode_b.map_or(false, |v| v != CRTC_MODE_BLOB[1].load(Ordering::Relaxed) as u64)
-                || conn_b != old_conn_b;
-            if act_b != 0 {
-                // An active CRTC needs a connector and a valid mode.
-                if conn_b.is_none() || mode_b == 0 { return Err(DriverError::InvalidParameter); }
-                timing_b = blob_timing(mode_b as u32);
-                if timing_b.is_none() { return Err(DriverError::InvalidParameter); }
-            } else if primary_b.fb_id.map_or(false, |f| f != 0) || primary_b.crtc_id.map_or(false, |c| c != 0) {
-                // Showing a plane on an inactive CRTC.
-                return Err(DriverError::InvalidParameter);
-            }
-            if let Some(fb) = primary_b.fb_id.filter(|&f| f != 0) {
-                token_b = ext_fb_token(fb);
-                let dumb_ok = crate::gpu_kms::pipe2().map_or(false, |p| p.dumb_ok);
-                let known = token_b != 0 || (dumb_ok && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_some());
-                if !known { return Err(DriverError::InvalidParameter); }
-                fb_b = true;
+        }
+        // The whole desired state of the extra pipes, for the driver's global check/apply.
+        let mut pipe_cfg: crate::gpu_kms::KmsPipeCfg = [None, None];
+        for xi in 1..=nx {
+            if xs[xi].act != 0 {
+                if let (Some(c), Some(t)) = (xs[xi].conn, xs[xi].timing) { pipe_cfg[xi - 1] = Some((c, t)); }
             }
         }
-        if (changes_modeset || changes_b) && !allow_modeset {
+        if (changes_modeset || changes_x_any) && !allow_modeset {
             return Err(DriverError::InvalidParameter);
         }
-        let touch_a = !touch_b || a_obj;
+        // Pipe A's own modeset hook (a backend with real modes on connector 1).
+        let a_timing = if crate::gpu_kms::modeset_a().is_some() {
+            want_mode.filter(|&m| m != 0 && m != cur_mode).and_then(|m| blob_timing(m as u32))
+        } else { None };
+        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.check)(t)?; }
+        if changes_x_any {
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.check)(&pipe_cfg)?; }
+        }
+        let touch_a = !touch_any_x || a_obj;
+
+        // Overlay planes: resolve each touched plane's full request and check it.
+        let mut ov_reqs: [Option<(usize, crate::gpu_kms::KmsOverlayReq, u32)>; OV_TOTAL] = [None; OV_TOTAL];
+        for oi in 0..OV_TOTAL {
+            if !ov[oi].touched { continue; }
+            let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
+            let ci = ov_crtc_index(oi);
+            let cur = OV_STATE.lock()[oi];
+            let r = &ov[oi].req;
+            let crtc_id = r.crtc_id.unwrap_or(OV_CRTC[oi].load(Ordering::Relaxed));
+            let mut q = cur;
+            q.token = match r.fb_id { Some(0) => 0, Some(fb) => {
+                let mut t = ext_fb_token(fb);
+                // A plain dumb framebuffer is acceptable to a pipe that takes them (the stub): its id is the token.
+                let dumb_ok = crate::gpu_kms::pipe_x(ci).map_or(false, |p| p.dumb_ok);
+                if t == 0 && dumb_ok && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_some() { t = fb; }
+                if t == 0 { return Err(DriverError::InvalidParameter); }
+                t
+            } None => cur.token };
+            if crtc_id == 0 { q.token = 0; }
+            if let Some(v) = r.src_x { q.src[0] = v; }
+            if let Some(v) = r.src_y { q.src[1] = v; }
+            if let Some(v) = r.src_w { q.src[2] = v; }
+            if let Some(v) = r.src_h { q.src[3] = v; }
+            if let Some(v) = r.crtc_x { q.crtc_x = v; }
+            if let Some(v) = r.crtc_y { q.crtc_y = v; }
+            if let Some(v) = r.crtc_w { q.crtc_w = v; }
+            if let Some(v) = r.crtc_h { q.crtc_h = v; }
+            if let Some(v) = ov[oi].alpha { q.alpha = v; }
+            if let Some(v) = ov[oi].blend { q.blend = v; }
+            q.zpos = (o.zpos)(ci, oi % crate::gpu_kms::OVERLAY_MAX);
+            // A visible overlay needs an active CRTC and a nonempty rectangle.
+            if q.token != 0 {
+                let active = if ci == 0 { true } else { xs[ci].act != 0 };
+                if !active || q.crtc_w == 0 || q.crtc_h == 0 || q.src[2] == 0 || q.src[3] == 0 { return Err(DriverError::InvalidParameter); }
+            }
+            (o.check)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
+            ov_reqs[oi] = Some((oi, q, crtc_id));
+        }
 
         // A MODE_ID blob must exist if one was named.
         if let Some(mode_blob) = want_mode {
@@ -8542,11 +8824,17 @@ impl DrmDeviceInterface {
         // once; anything else (a modeset, pipe B, an async flip, too many)
         // waits them here, interruptibly, before any state is applied.
         let mut fenced_ids = take_in_fence();
+        let a_fb = primary.fb_id.map_or(false, |f| f != 0);
+        let n_x_fb = (1..=nx).filter(|&xi| xs[xi].fb).count();
+        // The one flipping plane the staged fences belong to when it is an extra pipe's.
+        let fence_x: Option<usize> = if !a_fb && n_x_fb == 1 { (1..=nx).find(|&xi| xs[xi].fb) } else { None };
         if !fenced_ids.is_empty() {
-            let fast = flags & DRM_MODE_ATOMIC_NONBLOCK != 0 && flags & DRM_MODE_PAGE_FLIP_ASYNC == 0
-                && touch_a && !touch_b && !allow_modeset && !changes_modeset && want_mode.is_none()
-                && primary.fb_id.map_or(false, |f| f != 0)
-                && fenced_ids.len() <= 8 && hw_flip.map_or(false, |f| f.queue_fenced.is_some());
+            let plain = flags & DRM_MODE_ATOMIC_NONBLOCK != 0 && flags & DRM_MODE_PAGE_FLIP_ASYNC == 0
+                && !allow_modeset && !changes_modeset && !changes_x_any && want_mode.is_none()
+                && ov.iter().all(|o| !o.touched) && fenced_ids.len() <= 8;
+            let fast = plain && (
+                (a_fb && touch_a && !touch_any_x && hw_flip.map_or(false, |f| f.queue_fenced.is_some()))
+                || fence_x.map_or(false, |xi| crate::gpu_kms::pipe_x(xi).map_or(false, |p| p.queue_fenced.is_some())));
             if !fast {
                 EXEC_IN_FENCE_WAITS.fetch_add(1, Ordering::Relaxed);
                 match wait_fences(&fenced_ids, u64::MAX) {
@@ -8564,9 +8852,11 @@ impl DrmDeviceInterface {
         {
             return Err(DriverError::InvalidParameter);
         }
-        if let Some(p2) = crate::gpu_kms::pipe2().filter(|_| touch_b) {
-            if (p2.busy)() {
-                if flags & DRM_MODE_ATOMIC_NONBLOCK != 0 || !(p2.wait_idle)(EXT_BLOCKING_WAIT_NS) {
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let Some(px) = crate::gpu_kms::pipe_x(xi) else { continue };
+            if (px.busy)() {
+                if flags & DRM_MODE_ATOMIC_NONBLOCK != 0 || !(px.wait_idle)(EXT_BLOCKING_WAIT_NS) {
                     EXT_EBUSY.fetch_add(1, Ordering::Relaxed);
                     return Err(DriverError::Errno(EBUSY));
                 }
@@ -8602,7 +8892,44 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
-        for i in 0..2 { if let Some(v) = want_vrr[i] { CRTC_VRR[i].store(v, Ordering::Relaxed); } }
+        // Modesets before any core state is stored: a refused modeset changes nothing.
+        // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
+        // with the whole desired state, else each pipe's own modeset/disable).
+        // Synchronous, no DRM lock held; the driver disables before it enables.
+        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
+        if changes_x_any {
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg)?; }
+            else {
+                // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
+                for pass in 0..2 {
+                    for xi in 1..=nx {
+                        let st = &xs[xi];
+                        if !st.changes { continue; }
+                        let Some(px) = crate::gpu_kms::pipe_x(xi) else { continue };
+                        match (st.act != 0, st.conn, st.timing) {
+                            (true, Some(i), Some(t)) => if pass == 0 { (px.modeset)(i, &t)? },
+                            _ => if pass == 1 && (st.old_conn.is_some() || want_active_x[xi].is_some()) { (px.disable)() },
+                        }
+                    }
+                }
+            }
+            for i in 0..crate::gpu_kms::ext_count() {
+                if ext_retrain[i] || ext_conn[i].map_or(false, |v| v != 0) { crate::gpu_kms::link_good(i); }
+            }
+        }
+        if changes_x_any && open_id != 0 { EXT_OWNER.store(open_id, Ordering::Relaxed); }
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            CRTC_ACTIVE[xi].store(xs[xi].act as u32, Ordering::Relaxed);
+            CRTC_MODE_BLOB[xi].store(xs[xi].mode as u32, Ordering::Relaxed);
+            if let Some(c) = primary_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][0].store(c, Ordering::Relaxed); }
+            if let Some(c) = cursor_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][1].store(c, Ordering::Relaxed); }
+        }
+        for i in 0..crate::gpu_kms::ext_count() {
+            if let Some(v) = ext_conn[i] { EXT_CONN_CRTC[i].store(v as u32, Ordering::Relaxed); }
+        }
+
+        for i in 0..3 { if let Some(v) = want_vrr[i] { CRTC_VRR[i].store(v, Ordering::Relaxed); } }
         if let Some(v) = want_active { CRTC_ACTIVE[0].store(v as u32, Ordering::Relaxed); }
         if let Some(v) = want_mode { CRTC_MODE_BLOB[0].store(v as u32, Ordering::Relaxed); }
 
@@ -8634,6 +8961,41 @@ impl DrmDeviceInterface {
             }
         }
         if let Some(v) = want_conn_crtc { CONN_CRTC.store(v as u32, Ordering::Relaxed); }
+
+        // ── Extra pipes' flips and events (lane lapdisp C1, multicrtc) ──
+        // One event (and OUT_FENCE) per CRTC, each completing on its own vblank.
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
+            let out_x = take_out_fence(xi);
+            let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
+                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
+                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
+                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                }
+            } else { 0 };
+            if xs[xi].fb {
+                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let r = match px.queue_fenced {
+                    Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
+                    _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
+                };
+                if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
+                r?;
+                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+            } else if ev_x != 0 {
+                (px.event)(ev_x);
+            }
+        }
+        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
+        for slot in ov_reqs.iter() {
+            let Some((oi, q, crtc_id)) = *slot else { continue };
+            let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
+            (o.set)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
+            OV_STATE.lock()[oi] = q;
+            OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
+        }
+        if !touch_a { return Ok(0); }
 
         // ── Present ──
         //
@@ -8728,41 +9090,6 @@ impl DrmDeviceInterface {
                 LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
                 LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
             }
-        }
-
-        // ── Pipe B commit (lane lapdisp C1) ──
-        if touch_b {
-            let p2 = crate::gpu_kms::pipe2().ok_or(DriverError::InvalidParameter)?;
-            let old_conn_b = (0..crate::gpu_kms::ext_count()).find(|&i| EXT_CONN_CRTC[i].load(Ordering::Relaxed) != 0);
-            for i in 0..crate::gpu_kms::ext_count() {
-                if let Some(v) = ext_conn[i] { EXT_CONN_CRTC[i].store(v as u32, Ordering::Relaxed); }
-            }
-            CRTC_ACTIVE[1].store(act_b as u32, Ordering::Relaxed);
-            CRTC_MODE_BLOB[1].store(mode_b as u32, Ordering::Relaxed);
-            if let Some(c) = primary_b.crtc_id { PLANE_B_CRTC[0].store(c, Ordering::Relaxed); }
-            if let Some(c) = cursor_b.crtc_id { PLANE_B_CRTC[1].store(c, Ordering::Relaxed); }
-            if changes_b {
-                match (act_b != 0, conn_b, timing_b) {
-                    (true, Some(i), Some(t)) => (p2.modeset)(i, &t)?,
-                    _ => if old_conn_b.is_some() || want_active_b.is_some() { (p2.disable)() },
-                }
-            }
-            let out_b = take_out_fence(1);
-            let ev_b = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_b != 0 {
-                match ext_event_new(open_id, DRM_CRTC2_ID, user_data) {
-                    Some(c) => { if out_b != 0 { ext_event_set_out(c, out_b, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
-                    None => { out_flip_signal(out_b); return Err(DriverError::Errno(EBUSY)); }
-                }
-            } else { 0 };
-            if fb_b {
-                let r = (p2.queue)(token_b, primary_b.src_x.unwrap_or(0), primary_b.src_y.unwrap_or(0), ev_b);
-                if r.is_err() && ev_b != 0 { ext_event_cancel(ev_b); }
-                r?;
-                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-            } else if ev_b != 0 {
-                (p2.event)(ev_b);
-            }
-            if !touch_a { return Ok(0); }
         }
 
         match crate::gpu_kms::cursor() {
