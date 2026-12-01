@@ -92,6 +92,20 @@ fn pool_alloc(len: usize) -> Option<DmaBuf> {
     DmaBuf::alloc(len, DMA_LIMIT)
 }
 
+/// Overflow canary in the last 64 bytes of a scratch buffer (the decoder lays rows out to the end of it).
+const CANARY: u8 = 0xA5;
+
+fn canary_arm(b: &mut DmaBuf) {
+    let n = b.len;
+    if let Some(t) = b.bytes_mut().get_mut(n.saturating_sub(64)..) { t.fill(CANARY); }
+    b.flush();
+}
+
+fn canary_ok(b: &DmaBuf) -> bool {
+    b.flush();
+    b.bytes().get(b.len.saturating_sub(64)..).is_some_and(|t| t.iter().all(|&x| x == CANARY))
+}
+
 fn grow(slot: &mut Option<DmaBuf>, need: usize) -> bool {
     if slot.as_ref().is_some_and(|b| b.len >= need) { return true; }
     if let Some(b) = slot.take() { b.free(); }
@@ -163,9 +177,14 @@ impl HevcBe {
         let _ = staged;
         let mut hwg = HW.lock();
         let Some(sh) = hwg.as_mut() else { return false };
+        // Generous: the row strides come from these sizes and the decoder writes to the end of a row.
+        let px = (g.w as usize).saturating_mul(g.h as usize);
         let (pu_b, co_b) = job::pu_coeff_sizes(g.w, g.h);
+        let (pu_b, co_b) = (pu_b.saturating_mul(4).max(px), co_b.saturating_mul(2).max(px.saturating_mul(2)));
         let cmd_b = job.plan.cmds.len().saturating_mul(core::mem::size_of::<job::RpiCmd>()).saturating_add(4096);
         if !grow(&mut sh.pu, pu_b) || !grow(&mut sh.coeff, co_b) || !grow(&mut sh.cmds, cmd_b.max(1 << 18)) { return false; }
+        if let Some(b) = sh.pu.as_mut() { canary_arm(b); }
+        if let Some(b) = sh.coeff.as_mut() { canary_arm(b); }
         let (Some(pu), Some(coeff), Some(cmds)) = (sh.pu.as_ref(), sh.coeff.as_ref(), sh.cmds.as_mut()) else { return false };
         if !upload_cmds(cmds, &job.plan.cmds) { return false; }
         let cur_y = cur.phys();
@@ -182,6 +201,11 @@ impl HevcBe {
             mv_base: if job.plan.mk_aux { cur.mv_phys() } else { 0 }, col_base: col, colmv_stride: align(g.w, 64),
         };
         let r = sh.core.run(&job.plan, &bufs, arch_aarch64::exception::serror_checkpoint);
+        let (pu_ok, co_ok) = (sh.pu.as_ref().is_none_or(canary_ok), sh.coeff.as_ref().is_none_or(canary_ok));
+        if !pu_ok || !co_ok || r.is_err() {
+            drivers::pci::serial_debug(&alloc::format!("[hevcsf] {}x{} poc={} cmds={} pu_canary={} coeff_canary={} run={:?}\n",
+                g.w, g.h, job.poc, job.plan.cmds.len(), pu_ok, co_ok, r));
+        }
         drop(hwg);
         if let Some(f) = self.frames.get_mut(slot) { *f = Some(cur); }
         r.is_ok()
