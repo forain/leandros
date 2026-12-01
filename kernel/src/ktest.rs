@@ -2146,13 +2146,14 @@ mod k2a {
     extern "C" fn oinfo(_c: usize, i: usize, o: *mut KKmsConnInfo) -> bool { fill(i, o) }
     extern "C" fn ocached(_c: usize, i: usize, o: *mut KKmsConnInfo) -> bool { fill(i, o) && i == 0 }
     extern "C" fn omask(_c: usize, i: usize) -> u32 { 1 << i }
-    pub static OU: KKmsOutputsOps = KKmsOutputsOps { size: core::mem::size_of::<KKmsOutputsOps>() as u32, count: ocount, info: oinfo, cached: ocached, crtc_mask: omask };
+    pub static OU: KKmsOutputsOps = KKmsOutputsOps { size: core::mem::size_of::<KKmsOutputsOps>() as u32, count: ocount, info: oinfo, cached: ocached, crtc_mask: omask, ext_edid: None };
     extern "C" fn pmodeset(_c: usize, i: usize, t: *const KKmsTiming) -> i32 { if i == 1 && unsafe { (*t).clock_khz } == 148500 { 0 } else { -22 } }
     extern "C" fn pdisable(_c: usize) { HITS.fetch_add(1_000_000, Ordering::SeqCst); }
     extern "C" fn pmode(_c: usize, o: *mut u32) -> bool { unsafe { *o = 1920; *o.add(1) = 1080; *o.add(2) = 60; } true }
     pub static P2: KKmsPipe2Ops = KKmsPipe2Ops {
         size: core::mem::size_of::<KKmsPipe2Ops>() as u32, name: NAME.as_ptr(), name_len: 9, modeset: pmodeset, disable: pdisable,
         queue, event, busy, wait_idle: wait, mode: pmode, dumb_ok: true, has_cursor: true,
+        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None,
     };
 
     // KDrmOps with the tail

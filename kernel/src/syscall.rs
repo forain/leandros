@@ -13309,8 +13309,8 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if cmd == DRM_IOCTL_MODE_ATOMIC && arg != 0 && validate_user_buf(arg, 56) {
         const PROP_IN_FENCE_FD: u32 = 53;
         const PROP_OUT_FENCE_PTR: u32 = 63;
-        // One OUT_FENCE_PTR per CRTC (ids 1 and 2), as Linux.
-        let mut out_ptrs = [0usize; 2];
+        // One OUT_FENCE_PTR per CRTC (ids 1..3), as Linux.
+        let mut out_ptrs = [0usize; 3];
         let rd32 = |a: usize| sched::uaccess::read_user::<u32>(a);
         let rd64 = |a: usize| sched::uaccess::read_user::<u64>(a);
         let (Some(nobj), Some(objs), Some(counts), Some(props), Some(vals)) =
@@ -13335,8 +13335,8 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 k += 1;
                 // OUT_FENCE_PTR (CRTC): the first non-null pointer is served below.
                 if id == PROP_OUT_FENCE_PTR {
-                    let c = match obj_id { 1 => 0, 2 => 1, _ => 2 };
-                    if c < 2 && out_ptrs[c] == 0 { out_ptrs[c] = val as usize; }
+                    let c = match obj_id { 1 => 0, 2 => 1, 3 => 2, _ => 3 };
+                    if c < 3 && out_ptrs[c] == 0 { out_ptrs[c] = val as usize; }
                     continue;
                 }
                 if id != PROP_IN_FENCE_FD { continue; }
@@ -13381,12 +13381,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // commit is accepted. The driver signals it where the flip's event
         // is delivered; a commit that had no flip to hang it on signals it
         // here at once. A failed commit closes it and leaves -1.
-        if out_ptrs[0] != 0 && out_ptrs[0] == out_ptrs[1] {
+        if (0..3).any(|a| out_ptrs[a] != 0 && (a + 1..3).any(|b| out_ptrs[a] == out_ptrs[b])) {
             // Both CRTCs storing their fd at one address would leak the first.
             drivers::drm_device_interface::clear_in_fence();
             return -22;
         }
-        if out_ptrs != [0, 0] {
+        if out_ptrs != [0, 0, 0] {
             for &p in out_ptrs.iter().filter(|&&p| p != 0) {
                 if !validate_user_buf(p, 4) || !sched::uaccess::write_user(p, -1i32) {
                     drivers::drm_device_interface::clear_in_fence();
@@ -13400,10 +13400,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 // As Linux: the out fence's fd is only installed once the commit
                 // succeeded (no fd number is exposed to sibling threads before).
                 // Until then the commit holds the unattached slot.
-                let mut slots = [usize::MAX; 2];
-                let mut fids = [0u64; 2];
+                let mut slots = [usize::MAX; 3];
+                let mut fids = [0u64; 3];
                 let mut err = 0isize;
-                for c in 0..2 {
+                for c in 0..3 {
                     if out_ptrs[c] == 0 { continue; }
                     let slot = match vfs::eventfd_new_slot() { Ok(s) => s, Err(e) => { err = e; break; } };
                     slots[c] = slot;
@@ -13426,9 +13426,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 drivers::drm_device_interface::signal_staged_out_fences();
                 if rc < 0 { drivers::drm_device_interface::clear_in_fence(); }
                 let mut bad = rc < 0;
-                let mut efds = [-1isize; 2];
+                let mut efds = [-1isize; 3];
                 if !bad {
-                    for c in 0..2 {
+                    for c in 0..3 {
                         if slots[c] == usize::MAX { continue; }
                         let efd = vfs::eventfd_install(pid, slots[c], EFD_CLOEXEC as u32);
                         if efd < 0 { bad = true; continue; }
@@ -13439,7 +13439,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                     }
                 }
                 if bad {
-                    for c in 0..2 {
+                    for c in 0..3 {
                         if efds[c] >= 0 {
                             let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[efds[c] as u64]);
                             let _ = vfs::handle(&close_msg, pid);
@@ -13448,7 +13448,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                     }
                 }
                 // Slots no fd took over: drop the commit's own reference.
-                for c in 0..2 { if slots[c] != usize::MAX { vfs::eventfd_slot_unref(slots[c]); } }
+                for c in 0..3 { if slots[c] != usize::MAX { vfs::eventfd_slot_unref(slots[c]); } }
                 if bad { return if rc < 0 { rc } else { -14 }; }
                 return rc;
             }

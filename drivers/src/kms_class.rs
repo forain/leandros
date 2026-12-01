@@ -10,7 +10,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use crate::gpu_kms::{self, KmsBackend, KmsConnInfo, KmsCursor, KmsCursorSrc, KmsFbReq, KmsFlip, KmsOutputs, KmsPipe2, KmsTiming};
+use crate::gpu_kms::{self, KmsBackend, KmsConnInfo, KmsCursor, KmsCursorSrc, KmsFbReq, KmsFlip, KmsOutputs, KmsPipe, KmsTiming};
 use crate::DriverError;
 
 pub const KMS_NOT_MINE: i64 = i64::MIN;
@@ -22,6 +22,16 @@ pub const KIND_OUTPUTS: u32 = 3;
 pub const KIND_PIPE2: u32 = 4;
 /// Second pipe's own cursor table (`KmsPipe2::cursor`).
 pub const KIND_CURSOR2: u32 = 5;
+/// Third pipe (CRTC 3 / pipe C): the same table as `KIND_PIPE2`.
+pub const KIND_PIPE3: u32 = 6;
+/// `KmsPipes` (global check/apply of the extra pipes).
+pub const KIND_PIPES: u32 = 7;
+/// `KmsOutputsX` (DDI of an extra connector).
+pub const KIND_OUTPUTS_X: u32 = 8;
+/// `KmsModesetA` (pipe A's modeset hook).
+pub const KIND_MODESET_A: u32 = 9;
+/// `KmsOverlay` (overlay planes).
+pub const KIND_OVERLAY: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -52,7 +62,7 @@ fn from_c_info(i: &KKmsConnInfo) -> KmsConnInfo {
     let mut m = [KmsTiming::default(); 4];
     for k in 0..4 { m[k] = from_c_timing(&i.modes[k]); }
     KmsConnInfo { conn_type: i.conn_type, type_id: i.type_id, enc_type: i.enc_type, connected: i.connected,
-                  mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len.min(128) }
+                  mm_w: i.mm_w, mm_h: i.mm_h, modes: m, nmodes: i.nmodes.min(4), edid: i.edid, edid_len: i.edid_len.min(128), ..Default::default() }
 }
 
 #[repr(C)]
@@ -112,6 +122,9 @@ pub struct KKmsOutputsOps {
     pub info: extern "C" fn(ctx: usize, idx: usize, out: *mut KKmsConnInfo) -> bool,
     pub cached: extern "C" fn(ctx: usize, idx: usize, out: *mut KKmsConnInfo) -> bool,
     pub crtc_mask: extern "C" fn(ctx: usize, idx: usize) -> u32,
+    // ── appended (size-gated: `size > offset_of!(ext_edid)`); the conn-info struct itself never grows ──
+    /// Writes extension blocks 1..=3 of connector `idx`'s EDID (up to 384 bytes) to `out`; returns the length.
+    pub ext_edid: Option<extern "C" fn(ctx: usize, idx: usize, out: *mut u8) -> usize>,
 }
 
 #[repr(C)]
@@ -130,10 +143,67 @@ pub struct KKmsPipe2Ops {
     pub dumb_ok: bool,
     /// Register the cursor half with `KIND_CURSOR2` BEFORE this table to expose pipe B's cursor plane.
     pub has_cursor: bool,
+    // ── appended (size-gated: `size > offset_of!(queue_fenced)`) ──
+    pub queue_fenced: Option<extern "C" fn(ctx: usize, token: u32, src_x: u32, src_y: u32, ev: u32, ids: *const u64, n: usize) -> i32>,
+    /// Fills `out[0..2]` = (counter, ns).
+    pub frame: Option<extern "C" fn(ctx: usize, out: *mut u64)>,
+    pub wait_frame: Option<extern "C" fn(ctx: usize, target: u32, timeout_ns: u64, out: *mut u64) -> bool>,
+    pub vblank_enable: Option<extern "C" fn(ctx: usize, on: bool) -> bool>,
+    pub console_restore: Option<extern "C" fn(ctx: usize)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KKmsPipeSlot { pub on: bool, pub conn_idx: usize, pub timing: KKmsTiming }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KKmsPipesOps {
+    pub size: u32,
+    /// `cfg` points at 2 `KKmsPipeSlot` (pipe B, pipe C).
+    pub check: extern "C" fn(ctx: usize, cfg: *const KKmsPipeSlot) -> i32,
+    pub apply: extern "C" fn(ctx: usize, cfg: *const KKmsPipeSlot) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KKmsOutputsXOps {
+    pub size: u32,
+    /// The DDI of extra connector `idx`, or -1.
+    pub ddi_of: extern "C" fn(ctx: usize, idx: usize) -> i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KKmsModesetAOps {
+    pub size: u32,
+    pub modeset: extern "C" fn(ctx: usize, t: *const KKmsTiming) -> i32,
+    pub check: extern "C" fn(ctx: usize, t: *const KKmsTiming) -> i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KKmsOverlayReq {
+    pub token: u32, pub src: [u32; 4], pub crtc_x: i32, pub crtc_y: i32, pub crtc_w: u32, pub crtc_h: u32,
+    pub zpos: u32, pub alpha: u16, pub blend: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KKmsOverlayOps {
+    pub size: u32,
+    pub count: extern "C" fn(ctx: usize, crtc: usize) -> usize,
+    pub set: extern "C" fn(ctx: usize, crtc: usize, idx: usize, req: *const KKmsOverlayReq) -> i32,
+    pub check: extern "C" fn(ctx: usize, crtc: usize, idx: usize, req: *const KKmsOverlayReq) -> i32,
+    pub zpos: extern "C" fn(ctx: usize, crtc: usize, idx: usize) -> u32,
 }
 
 unsafe impl Send for KKmsBackendOps {} unsafe impl Sync for KKmsBackendOps {}
 unsafe impl Send for KKmsPipe2Ops {} unsafe impl Sync for KKmsPipe2Ops {}
+unsafe impl Send for KKmsPipesOps {} unsafe impl Sync for KKmsPipesOps {}
+unsafe impl Send for KKmsOutputsXOps {} unsafe impl Sync for KKmsOutputsXOps {}
+unsafe impl Send for KKmsModesetAOps {} unsafe impl Sync for KKmsModesetAOps {}
+unsafe impl Send for KKmsOverlayOps {} unsafe impl Sync for KKmsOverlayOps {}
 
 macro_rules! slot { ($t:ident, $c:ident, $ty:ty) => {
     static $t: AtomicPtr<$ty> = AtomicPtr::new(core::ptr::null_mut());
@@ -142,7 +212,13 @@ macro_rules! slot { ($t:ident, $c:ident, $ty:ty) => {
 slot!(BE_T, BE_C, KKmsBackendOps);
 slot!(FL_T, FL_C, KKmsFlipOps);
 slot!(OU_T, OU_C, KKmsOutputsOps);
-slot!(P2_T, P2_C, KKmsPipe2Ops);
+slot!(PI_T, PI_C, KKmsPipesOps);
+slot!(OX_T, OX_C, KKmsOutputsXOps);
+slot!(MA_T, MA_C, KKmsModesetAOps);
+slot!(OV_T, OV_C, KKmsOverlayOps);
+// Extra pipes: slot 0 = pipe B (CRTC 2), 1 = pipe C (CRTC 3).
+static PX_T: [AtomicPtr<KKmsPipe2Ops>; 2] = [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())];
+static PX_C: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 // Cursor: slot 0 = pipe A, 1 = pipe B.
 static CU_T: [AtomicPtr<KKmsCursorOps>; 2] = [AtomicPtr::new(core::ptr::null_mut()), AtomicPtr::new(core::ptr::null_mut())];
 static CU_C: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -213,24 +289,79 @@ fn cu_hide<const N: usize>() { (unsafe { &*CU_T[N].load(Ordering::Acquire) }.hid
 
 // outputs
 fn o_count() -> usize { let (t, c) = tb!(OU_T, OU_C); (t.count)(c) }
-fn o_info(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.info)(c, i, &mut o) { Some(from_c_info(&o)) } else { None } }
-fn o_cached(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.cached)(c, i, &mut o) { Some(from_c_info(&o)) } else { None } }
+const OU_V1: usize = core::mem::offset_of!(KKmsOutputsOps, ext_edid);
+fn with_ext(i: usize, mut v: KmsConnInfo) -> KmsConnInfo {
+    let (t, c) = tb!(OU_T, OU_C);
+    if v.edid_len >= 128 && t.size as usize > OU_V1 {
+        if let Some(f) = t.ext_edid {
+            let mut b = [0u8; 384];
+            let n = f(c, i, b.as_mut_ptr()).min(384) / 128 * 128;
+            for (k, ch) in v.edid_ext.iter_mut().enumerate() { ch.copy_from_slice(&b[k * 16..k * 16 + 16]); }
+            v.edid_ext_len = n;
+        }
+    }
+    v
+}
+fn o_info(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.info)(c, i, &mut o) { Some(with_ext(i, from_c_info(&o))) } else { None } }
+fn o_cached(i: usize) -> Option<KmsConnInfo> { let (t, c) = tb!(OU_T, OU_C); let mut o = KKmsConnInfo::default(); if (t.cached)(c, i, &mut o) { Some(with_ext(i, from_c_info(&o))) } else { None } }
 fn o_mask(i: usize) -> u32 { let (t, c) = tb!(OU_T, OU_C); (t.crtc_mask)(c, i) }
 
-// pipe2
-fn p_modeset(i: usize, t2: &KmsTiming) -> Result<(), DriverError> { let (t, c) = tb!(P2_T, P2_C); errno((t.modeset)(c, i, &to_c_timing(t2))) }
-fn p_disable() { let (t, c) = tb!(P2_T, P2_C); (t.disable)(c) }
-fn p_queue(tok: u32, sx: u32, sy: u32, ev: u32) -> Result<(), DriverError> { let (t, c) = tb!(P2_T, P2_C); errno((t.queue)(c, tok, sx, sy, ev)) }
-fn p_event(ev: u32) { let (t, c) = tb!(P2_T, P2_C); (t.event)(c, ev) }
-fn p_busy() -> bool { let (t, c) = tb!(P2_T, P2_C); (t.busy)(c) }
-fn p_wait(ns: u64) -> bool { let (t, c) = tb!(P2_T, P2_C); (t.wait_idle)(c, ns) }
-fn p_mode() -> Option<(u32, u32, u32)> { let (t, c) = tb!(P2_T, P2_C); let mut o = [0u32; 3]; if (t.mode)(c, o.as_mut_ptr()) { Some((o[0], o[1], o[2])) } else { None } }
+// extra pipes (const generic = slot: 0 = B, 1 = C)
+macro_rules! tbx { ($n:expr) => { (unsafe { &*PX_T[$n].load(Ordering::Acquire) }, PX_C[$n].load(Ordering::Acquire)) }; }
+const PX_V1: usize = core::mem::offset_of!(KKmsPipe2Ops, queue_fenced);
+fn p_modeset<const N: usize>(i: usize, t2: &KmsTiming) -> Result<(), DriverError> { let (t, c) = tbx!(N); errno((t.modeset)(c, i, &to_c_timing(t2))) }
+fn p_disable<const N: usize>() { let (t, c) = tbx!(N); (t.disable)(c) }
+fn p_queue<const N: usize>(tok: u32, sx: u32, sy: u32, ev: u32) -> Result<(), DriverError> { let (t, c) = tbx!(N); errno((t.queue)(c, tok, sx, sy, ev)) }
+fn p_event<const N: usize>(ev: u32) { let (t, c) = tbx!(N); (t.event)(c, ev) }
+fn p_busy<const N: usize>() -> bool { let (t, c) = tbx!(N); (t.busy)(c) }
+fn p_wait<const N: usize>(ns: u64) -> bool { let (t, c) = tbx!(N); (t.wait_idle)(c, ns) }
+fn p_mode<const N: usize>() -> Option<(u32, u32, u32)> { let (t, c) = tbx!(N); let mut o = [0u32; 3]; if (t.mode)(c, o.as_mut_ptr()) { Some((o[0], o[1], o[2])) } else { None } }
+fn p_queue_fenced<const N: usize>(tok: u32, sx: u32, sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    let (t, c) = tbx!(N);
+    match t.queue_fenced { Some(f) if t.size as usize > PX_V1 => errno(f(c, tok, sx, sy, ev, ids.as_ptr(), ids.len())), _ => Err(DriverError::Errno(22)) }
+}
+fn p_frame<const N: usize>() -> (u32, u64) {
+    let (t, c) = tbx!(N);
+    let mut o = [0u64; 2];
+    if let Some(f) = t.frame { f(c, o.as_mut_ptr()); }
+    (o[0] as u32, o[1])
+}
+fn p_wait_frame<const N: usize>(target: u32, ns: u64) -> Option<(u32, u64)> {
+    let (t, c) = tbx!(N);
+    let mut o = [0u64; 2];
+    match t.wait_frame { Some(f) if f(c, target, ns, o.as_mut_ptr()) => Some((o[0] as u32, o[1])), _ => None }
+}
+fn p_vblank_enable<const N: usize>(on: bool) -> bool { let (t, c) = tbx!(N); match t.vblank_enable { Some(f) => f(c, on), None => false } }
+fn p_restore<const N: usize>() { let (t, c) = tbx!(N); if let Some(f) = t.console_restore { f(c) } }
+
+// KmsPipes / KmsOutputsX / KmsModesetA / KmsOverlay
+fn cfg_to_c(cfg: &gpu_kms::KmsPipeCfg) -> [KKmsPipeSlot; 2] {
+    let mut o = [KKmsPipeSlot::default(); 2];
+    for (k, e) in cfg.iter().enumerate() { if let Some((i, t)) = e { o[k] = KKmsPipeSlot { on: true, conn_idx: *i, timing: to_c_timing(t) }; } }
+    o
+}
+fn pi_check(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> { let (t, c) = tb!(PI_T, PI_C); errno((t.check)(c, cfg_to_c(cfg).as_ptr())) }
+fn pi_apply(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> { let (t, c) = tb!(PI_T, PI_C); errno((t.apply)(c, cfg_to_c(cfg).as_ptr())) }
+fn ox_ddi(i: usize) -> Option<u32> { let (t, c) = tb!(OX_T, OX_C); let v = (t.ddi_of)(c, i); if v < 0 { None } else { Some(v as u32) } }
+fn ma_modeset(t2: &KmsTiming) -> Result<(), DriverError> { let (t, c) = tb!(MA_T, MA_C); errno((t.modeset)(c, &to_c_timing(t2))) }
+fn ma_check(t2: &KmsTiming) -> Result<(), DriverError> { let (t, c) = tb!(MA_T, MA_C); errno((t.check)(c, &to_c_timing(t2))) }
+fn ov_c(r: &gpu_kms::KmsOverlayReq) -> KKmsOverlayReq {
+    KKmsOverlayReq { token: r.token, src: r.src, crtc_x: r.crtc_x, crtc_y: r.crtc_y, crtc_w: r.crtc_w, crtc_h: r.crtc_h, zpos: r.zpos, alpha: r.alpha, blend: r.blend }
+}
+fn ov_count(crtc: usize) -> usize { let (t, c) = tb!(OV_T, OV_C); (t.count)(c, crtc) }
+fn ov_set(crtc: usize, i: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> { let (t, c) = tb!(OV_T, OV_C); errno((t.set)(c, crtc, i, &ov_c(r))) }
+fn ov_check(crtc: usize, i: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> { let (t, c) = tb!(OV_T, OV_C); errno((t.check)(c, crtc, i, &ov_c(r))) }
+fn ov_zpos(crtc: usize, i: usize) -> u32 { let (t, c) = tb!(OV_T, OV_C); (t.zpos)(c, crtc, i) }
 
 static BE: spin::Once<KmsBackend> = spin::Once::new();
 static FL: spin::Once<KmsFlip> = spin::Once::new();
 static CU: [spin::Once<KmsCursor>; 2] = [spin::Once::new(), spin::Once::new()];
 static OU: spin::Once<KmsOutputs> = spin::Once::new();
-static P2: spin::Once<KmsPipe2> = spin::Once::new();
+static PX: [spin::Once<KmsPipe>; 2] = [spin::Once::new(), spin::Once::new()];
+static PI: spin::Once<gpu_kms::KmsPipes> = spin::Once::new();
+static OX: spin::Once<gpu_kms::KmsOutputsX> = spin::Once::new();
+static MA: spin::Once<gpu_kms::KmsModesetA> = spin::Once::new();
+static OVL: spin::Once<gpu_kms::KmsOverlay> = spin::Once::new();
 
 fn leak_str(p: *const u8, n: usize) -> &'static str {
     if p.is_null() { return ""; }
@@ -289,21 +420,58 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
             if n == 0 { gpu_kms::register_cursor(cur); }
         }
         KIND_OUTPUTS => {
-            let o = get!(KKmsOutputsOps);
+            // Size-gated: a table from before `ext_edid` is `OU_V1` bytes.
+            let o = unsafe { &*(ops as *const KKmsOutputsOps) };
+            if (o.size as usize) < OU_V1 { return -22; }
             if !claim(&OU_T, o as *const _) { return -17; }
             OU_C.store(ctx, Ordering::Release);
             gpu_kms::register_outputs(OU.call_once(|| KmsOutputs { count: o_count, info: o_info, cached: o_cached, crtc_mask: o_mask }));
         }
-        KIND_PIPE2 => {
-            let o = get!(KKmsPipe2Ops);
+        KIND_PIPE2 | KIND_PIPE3 => {
+            let n = (kind == KIND_PIPE3) as usize;
+            // Size-gated: a table from before the appended hooks is `PX_V1` bytes.
+            let o = unsafe { &*(ops as *const KKmsPipe2Ops) };
+            if (o.size as usize) < PX_V1 { return -22; }
             if o.name.is_null() || o.name_len == 0 { return -22; }
-            if !claim(&P2_T, o as *const _) { return -17; }
-            P2_C.store(ctx, Ordering::Release);
-            let cursor = if o.has_cursor && CU[1].get().is_some() { CU[1].get() } else { None };
-            gpu_kms::register_pipe2(P2.call_once(|| KmsPipe2 {
-                name: leak_str(o.name, o.name_len), modeset: p_modeset, disable: p_disable, queue: p_queue, event: p_event,
-                busy: p_busy, wait_idle: p_wait, cursor, mode: p_mode, dumb_ok: o.dumb_ok,
-            }));
+            if !claim(&PX_T[n], o as *const _) { return -17; }
+            PX_C[n].store(ctx, Ordering::Release);
+            let v = o.size as usize > PX_V1;
+            let cursor = if n == 0 && o.has_cursor && CU[1].get().is_some() { CU[1].get() } else { None };
+            macro_rules! mk { ($n:literal) => { KmsPipe {
+                name: leak_str(o.name, o.name_len), modeset: p_modeset::<$n>, disable: p_disable::<$n>, queue: p_queue::<$n>, event: p_event::<$n>,
+                busy: p_busy::<$n>, wait_idle: p_wait::<$n>, cursor, mode: p_mode::<$n>, dumb_ok: o.dumb_ok,
+                queue_fenced: if v && o.queue_fenced.is_some() { Some(p_queue_fenced::<$n>) } else { None },
+                frame: if v && o.frame.is_some() { Some(p_frame::<$n>) } else { None },
+                wait_frame: if v && o.wait_frame.is_some() { Some(p_wait_frame::<$n>) } else { None },
+                vblank_enable: if v && o.vblank_enable.is_some() { Some(p_vblank_enable::<$n>) } else { None },
+                console_restore: if v && o.console_restore.is_some() { Some(p_restore::<$n>) } else { None },
+            } }; }
+            let pipe = if n == 0 { PX[0].call_once(|| mk!(0)) } else { PX[1].call_once(|| mk!(1)) };
+            gpu_kms::register_pipe(n + 1, pipe);
+        }
+        KIND_PIPES => {
+            let o = get!(KKmsPipesOps);
+            if !claim(&PI_T, o as *const _) { return -17; }
+            PI_C.store(ctx, Ordering::Release);
+            gpu_kms::register_pipes(PI.call_once(|| gpu_kms::KmsPipes { check: pi_check, apply: pi_apply }));
+        }
+        KIND_OUTPUTS_X => {
+            let o = get!(KKmsOutputsXOps);
+            if !claim(&OX_T, o as *const _) { return -17; }
+            OX_C.store(ctx, Ordering::Release);
+            gpu_kms::register_outputs_x(OX.call_once(|| gpu_kms::KmsOutputsX { ddi_of: ox_ddi }));
+        }
+        KIND_MODESET_A => {
+            let o = get!(KKmsModesetAOps);
+            if !claim(&MA_T, o as *const _) { return -17; }
+            MA_C.store(ctx, Ordering::Release);
+            gpu_kms::register_modeset_a(MA.call_once(|| gpu_kms::KmsModesetA { modeset: ma_modeset, check: ma_check }));
+        }
+        KIND_OVERLAY => {
+            let o = get!(KKmsOverlayOps);
+            if !claim(&OV_T, o as *const _) { return -17; }
+            OV_C.store(ctx, Ordering::Release);
+            gpu_kms::register_overlay(OVL.call_once(|| gpu_kms::KmsOverlay { count: ov_count, set: ov_set, check: ov_check, zpos: ov_zpos }));
         }
         _ => return -22,
     }
@@ -318,7 +486,12 @@ pub fn registered(kind: u32) -> bool {
         KIND_CURSOR => !CU_T[0].load(Ordering::Acquire).is_null(),
         KIND_CURSOR2 => !CU_T[1].load(Ordering::Acquire).is_null(),
         KIND_OUTPUTS => !OU_T.load(Ordering::Acquire).is_null(),
-        KIND_PIPE2 => !P2_T.load(Ordering::Acquire).is_null(),
+        KIND_PIPE2 => !PX_T[0].load(Ordering::Acquire).is_null(),
+        KIND_PIPE3 => !PX_T[1].load(Ordering::Acquire).is_null(),
+        KIND_PIPES => !PI_T.load(Ordering::Acquire).is_null(),
+        KIND_OUTPUTS_X => !OX_T.load(Ordering::Acquire).is_null(),
+        KIND_MODESET_A => !MA_T.load(Ordering::Acquire).is_null(),
+        KIND_OVERLAY => !OV_T.load(Ordering::Acquire).is_null(),
         _ => false,
     }
 }
