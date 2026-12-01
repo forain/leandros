@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 mod kenv {
     pub use kmod_kapi::blk::env::*;
+    pub const IN_KMOD: bool = true;
 }
 
 // The driver source names the kernel's `crate::kdiag`.

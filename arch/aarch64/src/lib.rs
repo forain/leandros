@@ -389,6 +389,12 @@ pub extern "C" fn arch_irq_line_enable(id: u32, edge: bool) -> bool {
     true
 }
 
+/// Route SPI `id` to all CPUs (1-of-N).
+#[no_mangle]
+pub extern "C" fn arch_irq_line_route_any(id: u32) {
+    gic::set_spi_any_cpu(id);
+}
+
 /// Distributor state of GIC line `id` for `drivers` self-tests: bit0 pending,
 /// bit1 active, bit2 enabled. Read-only (nothing is acknowledged).
 #[no_mangle]

@@ -352,6 +352,8 @@ pub mod sched {
     pub mod ksync {
         use core::cell::UnsafeCell;
         use core::ops::{Deref, DerefMut};
+        /// The kernel's `KSemaphore` surface used by the SD driver, over the kapi semaphore (lazy handle).
+        pub use crate::ksync::KSemaphore;
         pub struct KMutex<T> { h: usize, v: UnsafeCell<T> }
         unsafe impl<T: Send> Send for KMutex<T> {}
         unsafe impl<T: Send> Sync for KMutex<T> {}
@@ -510,6 +512,9 @@ pub mod irq {
             }
         }
     }
+
+    /// GIC 1-of-N routing of an SPI: kernel-only, a no-op for modules.
+    pub fn line_route_any(_id: u32) {}
 
     /// Can this machine deliver MSI / MSI-X (x86_64 always; aarch64 with a live ITS)?
     pub fn msi_supported() -> bool { unsafe { sys::kapi_msi_supported() } }

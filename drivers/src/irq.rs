@@ -368,6 +368,7 @@ pub fn line_count(id: u32) -> u64 {
 extern "C" {
     fn arch_irq_line_enable(id: u32, edge: bool) -> bool;
     fn arch_irq_line_disable(id: u32);
+    fn arch_irq_line_route_any(id: u32);
 }
 
 fn line_enable(id: u32, edge: bool) -> bool {
@@ -375,6 +376,14 @@ fn line_enable(id: u32, edge: bool) -> bool {
     { unsafe { arch_irq_line_enable(id, edge) } }
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = (id, edge); false }
+}
+
+/// Let any CPU take line `id` (GIC 1-of-N). No-op off aarch64.
+pub fn line_route_any(id: u32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { arch_irq_line_route_any(id) }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = id;
 }
 
 fn line_disable(id: u32) {
