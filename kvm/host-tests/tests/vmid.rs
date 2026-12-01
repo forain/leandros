@@ -112,3 +112,50 @@ fn alloc_fixed_never_rolls_over() {
     a.release(&mut slots[7]);
     assert_eq!(a.alloc_fixed(&mut extra), Some(freed));
 }
+
+/// Fill the allocator so that the next fresh `get` rolls over; returns the fillers.
+fn force_rollover(a: &mut VmidAlloc) -> Vec<VmidSlot> {
+    let mut v = Vec::new();
+    loop {
+        let g = a.generation();
+        let mut s = VmidSlot::default();
+        a.get(&mut s).unwrap();
+        v.push(s);
+        if a.generation() != g { return v; }
+    }
+}
+
+#[test]
+fn running_vmid_survives_double_and_triple_rollover() {
+    let mut a = VmidAlloc::new(8);
+    let mut owner = VmidSlot::default();
+    let (vm, _) = a.get(&mut owner).unwrap();
+    a.enter(vm); // vCPU0 stays in the guest
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        others.extend(force_rollover(&mut a));
+        // nobody else may hold the carried vmid in the current generation
+        assert!(others.iter().filter(|s| s.gen == a.generation()).all(|s| s.vmid != vm));
+    }
+    assert!(a.generation() >= owner.gen + 3);
+    // vCPU1 enters: the VM keeps ONE vmid
+    assert_eq!(a.get(&mut owner), Some((vm, false)));
+    assert_eq!(owner.gen, a.generation());
+    // all current-generation owners hold distinct vmids
+    let mut ids: Vec<u16> = others.iter().filter(|s| s.gen == a.generation()).map(|s| s.vmid).collect();
+    ids.push(vm);
+    let n = ids.len();
+    ids.sort(); ids.dedup();
+    assert_eq!(ids.len(), n);
+    // a further rollover while still running keeps it again
+    a.get(&mut owner).unwrap();
+    force_rollover(&mut a);
+    force_rollover(&mut a);
+    assert_eq!(a.get(&mut owner), Some((vm, false)));
+    a.exit(vm);
+    // once not running, a rollover drops it and the VM gets a new vmid
+    force_rollover(&mut a);
+    let (n2, _) = a.get(&mut owner).unwrap();
+    assert_eq!(owner.gen, a.generation());
+    let _ = n2;
+}

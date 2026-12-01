@@ -2876,25 +2876,34 @@ impl AddressSpace {
         Some(phys)
     }
 
-    /// `madvise(MADV_DONTFORK / MADV_DOFORK)` over `[addr, addr+len)`; false
-    /// if part of the range is unmapped (ENOMEM).
-    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> bool {
+    /// `madvise(MADV_DONTFORK / MADV_DOFORK)` over `[addr, addr+len)`. Returns 0, or a
+    /// negative errno: -ENOMEM if part of the range is unmapped (the mapped parts are still
+    /// updated, as Linux) or the region table is full, -EINVAL if the range cuts a device
+    /// mapping (never split) or wraps.
+    pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
-            Some(e) => e, None => return false };
-        if end == addr { return true; }
-        let mut va = addr;
-        while va < end {
-            match self.find(va) { Some(r) => va = r.end, None => return false }
-        }
+            Some(e) => e, None => return -12 };
+        if end == addr { return 0; }
+        // split_at is false both for "boundary already on an edge" and for a failure;
+        // a failure shows below as a region that sticks out of the range.
         self.split_at(addr);
         self.split_at(end);
+        let mut covered = 0usize;
+        let mut err = 0isize;
         for r in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
+            if r.end <= addr || r.start >= end { continue; }
             if r.start >= addr && r.end <= end {
+                covered += r.end - r.start;
                 if on { r.map_flags |= MAP_DONTFORK } else { r.map_flags &= !MAP_DONTFORK }
+            } else if r.file_cap == usize::MAX {
+                err = -22;
+            } else if err == 0 {
+                err = -12; // region table full: could not split
             }
         }
-        true
+        if err != 0 { return err; }
+        if covered != end - addr { -12 } else { 0 }
     }
 
     /// Return the page table root physical address.

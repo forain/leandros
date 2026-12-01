@@ -61,6 +61,29 @@ pub struct Vm {
 impl Vm {
     pub fn has_vgic(&self) -> bool { self.vgic_dev.load(Ordering::Acquire) != 0 }
     pub fn vttbr(&self) -> u64 { self.vttbr.load(Ordering::Acquire) }
+    /// VTTBR for a stage-2 TLBI after table writes: order the writes before the VMID read
+    /// (as Linux __kvm_tlb_flush_vmid_ipa), so a concurrent vmid_enter cannot hand us a stale VMID.
+    pub fn vttbr_fenced(&self) -> u64 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.vttbr.load(Ordering::SeqCst)
+    }
+
+    /// A vCPU is about to enter the guest: make sure the VM owns a VMID of the current
+    /// generation (rolling over with a TLB flush when the space is full), mark it running
+    /// and return it with the VTTBR value to load. Pair with `vmid_exit`.
+    pub fn vmid_enter(&self) -> (u16, u64) {
+        let mut al = VMIDS.lock();
+        let mut slot = self.vmid.lock();
+        let (vmid, flush) = al.get(&mut slot).expect("kvm: every VMID is running");
+        al.enter(vmid);
+        // The flush runs under the allocator lock: no vCPU can use a new VMID before it.
+        if flush { unsafe { arch_aarch64::kvm::tlb::tlbi_all(); } }
+        let vt = (self.vttbr.load(Ordering::Relaxed) & !(0xffffu64 << 48)) | (vmid as u64) << 48;
+        self.vttbr.store(vt, Ordering::Release);
+        (vmid, vt)
+    }
+
+    pub fn vmid_exit(&self, vmid: u16) { VMIDS.lock().exit(vmid); }
 
     pub fn vcpu(&self, i: usize) -> Option<Arc<Vcpu>> {
         self.vcpus.lock().get(i).and_then(|w| w.as_ref()).and_then(|w| w.upgrade())
@@ -71,7 +94,7 @@ impl Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
-        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr(), ipa, len); }
+        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); }
         for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
     }
 }
@@ -107,12 +130,11 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     if want < 32 || want > max { return -22; }
     let Some(as_root) = sched::with_current_address_space(|a| a.root()) else { return -22 };
     let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
-    let mut slot = VmidSlot::default();
-    // The VMID is fixed for the VM's life (the run loop never re-calls get()), so it is
-    // taken without rollover; when all 255 are live CREATE_VM fails with ENOMEM. A VMID
-    // freed by a destroyed VM was flushed by that VM's tlbi_vmid in Drop.
-    let Some(vmid) = VMIDS.lock().alloc_fixed(&mut slot) else { return -12 };
-    let vttbr = s2.vttbr(vmid);
+    // Linux: no VMID is taken at creation. Each vCPU entry takes one from the current
+    // generation (`vmid_enter`); running out rolls the generation over with a full TLB
+    // flush, so any number of VMs can exist.
+    let slot = VmidSlot::default();
+    let vttbr = s2.vttbr(0);
     let vtcr = s2.vtcr_with(super::parange(), false);
     let id = next_serial();
     let vm = Arc::new(Vm {

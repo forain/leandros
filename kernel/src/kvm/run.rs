@@ -181,7 +181,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // ---- enter -------------------------------------------------------------------
         let lines = v.irq_lines.load(Ordering::Acquire);
         let vse = core::mem::take(&mut v.run.lock().vse);
-        hw.vttbr = vm.vttbr();
+        let (vmid, vttbr) = vm.vmid_enter();
+        hw.vttbr = vttbr;
         hw.vtcr = vm.vtcr;
         hw.hcr = GUEST_HCR
             | if lines & vcpu::IRQ_PENDING != 0 { HCR_VI } else { 0 }
@@ -210,6 +211,10 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             || unsafe { (*run).immediate_exit } != 0
             || sched::signal::has_deliverable_signal();
         let raw = if abort { None } else { Some(unsafe { arch_aarch64::kvm::enter(hw) }) };
+        vm.vmid_exit(vmid);
+        // A virtual SError stays pending until the guest takes it (hardware clears HCR.VSE
+        // then), as Linux KVM: an aborted entry or a still-set VSE re-arms it.
+        if if raw.is_some() { hw.hcr & HCR_VSE != 0 } else { vse } { v.run.lock().vse = true; }
         sched::set_current_vcpu_mode(sched::task::VCPU_OUTSIDE);
         v.in_guest.store(false, Ordering::SeqCst);
         super::timer::save(hw, forced);

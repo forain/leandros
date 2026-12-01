@@ -481,6 +481,98 @@ unsafe fn ph_wfi() -> bool {
     fail(n, b"guest never woke from WFI after 1000 runs", 0)
 }
 
+/// The vtimer output is ISTATUS && !IMASK. A masked, expired timer must not assert the
+/// line (device_irq_level bit 0) while the guest sees ISTATUS; unmasking it must assert it.
+unsafe fn ph_vtimerimask() -> bool {
+    let n = b"vtimerimask";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::VTIMER_IMASK) else { return false; };
+    let mut stage = 0u32; // 1 = ISTATUS seen while masked (0x11), 2 = unmasked (0x22)
+    for _ in 0..2000 {
+        let (rc, e) = vrun(c.vcpu);
+        let r = rd32(c.run, R_EXIT_REASON);
+        if (rc < 0 && e == EINTR) || (rc == 0 && r == EXIT_INTR) {
+            let lvl = rd64(c.run, R_DEVICE_IRQ_LEVEL) & 1 != 0;
+            if lvl && stage < 2 { return fail(n, b"vtimer line asserted while IMASK set, stage", stage as u64); }
+            if lvl { return pass(n, b"masked+expired: line low; unmasked: line high"); }
+            continue;
+        }
+        if rc != 0 { return fail(n, b"KVM_RUN errno", e as u64); }
+        if r != EXIT_MMIO { return fail(n, b"exit_reason (want 6=MMIO)", r as u64); }
+        if rd64(c.run, R_MMIO_ADDR) == MMIO_GPA + 16 && rd8(c.run, R_MMIO_IS_WRITE) == 0 {
+            // gate: the guest unmasks only after this exit, so the line was low until here
+            if stage != 1 { return fail(n, b"gate read order", stage as u64); }
+            stage = 2; continue;
+        }
+        match rd64(c.run, R_MMIO_DATA) & 0xffff_ffff {
+            0x11 => stage = 1,
+            0x22 => { if stage < 2 { return fail(n, b"marker order", stage as u64); } stage = 3; }
+            v => return fail(n, b"unexpected mmio marker", v),
+        }
+    }
+    fail(n, b"line never asserted after unmask, stage", stage as u64)
+}
+
+/// More VMs than VMIDs (8-bit VMID space = 255): Linux never fails CREATE_VM for it, it
+/// allocates a VMID per run with generations and flushes the TLBs on rollover. Runs every
+/// VM twice (second pass re-adopts or re-allocates a VMID of the new generation).
+unsafe fn ph_vmid() -> bool {
+    let n = b"vmid";
+    const N: usize = 270;
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let mut vcpus = [-1 as c_int; N];
+    let mut runs = [null_mut::<u8>(); N];
+    let mut first_vm = -1;
+    for i in 0..N {
+        let Some(c) = setup(n, kvm, &blob::SYSOFF) else { return fail(n, b"VM index that failed", i as u64) };
+        if i == 0 { first_vm = c.vm; }
+        vcpus[i] = c.vcpu; runs[i] = c.run;
+    }
+    let mut init = VcpuInit { target: 0, features: [0; 7] };
+    if ioctl(first_vm, KVM_ARM_PREFERRED_TARGET, &mut init as *mut VcpuInit) != 0 { return fail(n, b"preferred target errno", errno() as u64); }
+    init.features[0] |= 1 << 2;
+    for pass_no in 0..2u64 {
+        for i in 0..N {
+            if pass_no == 1 {
+                if ioctl(vcpus[i], KVM_ARM_VCPU_INIT, &init as *const VcpuInit) != 0
+                    || !set_u64(vcpus[i], REG_PC, RAM_GPA) || !set_u64(vcpus[i], REG_PSTATE, PSTATE_EL1H) {
+                    return fail(n, b"reinit errno", errno() as u64);
+                }
+            }
+            let (rc, e) = vrun(vcpus[i]);
+            if rc != 0 { return fail(n, b"KVM_RUN errno (VM index in vmid*1000+i)", pass_no * 1000 + i as u64 + (e as u64) * 100000); }
+            if rd32(runs[i], R_EXIT_REASON) != EXIT_SYSTEM_EVENT { return fail(n, b"exit_reason, VM index", i as u64); }
+        }
+    }
+    pass(n, b"270 VMs created and run twice (VMID generations)")
+}
+
+/// A guest write to ICC_SGI1R_EL1 must trap to the host (HCR_EL2.IMO; ICH_HCR_EL2.TC is
+/// not needed for it) and raise the SGI on the target vCPU's redistributor.
+unsafe fn ph_sgi1r() -> bool {
+    let n = b"sgi1r";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::SGI1R) else { return false; };
+    let (r3, _) = create_dev(c.vm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
+    if r3 < 0 { return skip(n, b"no GICv3 vGIC on this host"); }
+    if vcpu_create(c.vm, 1, c.run_len, true).is_none() { return fail(n, b"vcpu1 create errno", errno() as u64); }
+    let mut cd = CreateDev { ty: KVM_DEV_TYPE_ARM_VGIC_V3, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return fail(n, b"create vGIC errno", errno() as u64); }
+    let g = cd.fd as c_int;
+    if !dev_attr(g, 0, 2, 0x0800_0000, 8) || !dev_attr(g, 0, 3, 0x080a_0000, 8) { return fail(n, b"vGIC address errno", errno() as u64); }
+    if !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGIC CTRL_INIT errno", errno() as u64); }
+    if !dev_attr(g, 1, 0x0, 0x12, 4) { return fail(n, b"GICD_CTLR errno", errno() as u64); }
+    let Some(v) = expect_mmio(n, &c, b"sgi write", MMIO_GPA + 12, true, 4) else { return false; };
+    if !want(n, b"guest marker after ICC_SGI1R_EL1 write", v, 0x5a) { return false; }
+    // GICR_ISPENDR0 of vCPU 1 (attr: mpidr<<32 | SGI frame 0x10000 + 0x200): SGI 3 pending
+    let Some(p) = dev_get(g, 5, (1u64 << 32) | 0x10200) else { return fail(n, b"read vcpu1 GICR_ISPENDR0 errno", errno() as u64); };
+    if !want(n, b"vcpu1 GICR_ISPENDR0 (SGI 3)", p & 0xff, 1 << 3) { return false; }
+    pass(n, b"ICC_SGI1R_EL1 write trapped, SGI 3 pending on vcpu1")
+}
+
 unsafe fn ph_sysoff() -> bool {
     let n = b"sysoff";
     let kvm = open_kvm();
@@ -1622,13 +1714,14 @@ unsafe fn ph_itsstress() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 25] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 28] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog),
+    (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

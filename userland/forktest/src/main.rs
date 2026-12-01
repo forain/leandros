@@ -79,6 +79,7 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int,
                 fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
+    pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
 
     pub fn malloc(size: size_t) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
@@ -123,6 +124,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_pthread_atfork_hooks_run() { failures += 1; }
     if !test_cow_isolation() { failures += 1; }
     if !test_cow_kernel_write() { failures += 1; }
+    if !test_madv_dontfork() { failures += 1; }
     if !test_cow_threads_fork() { failures += 1; }
     if !test_cow_socket_fork() { failures += 1; }
     if !test_cow_fork_cost() { failures += 1; }
@@ -389,6 +391,45 @@ unsafe fn test_cow_isolation() -> bool {
              good };
     munmap(p as *mut c_void, LEN);
     munmap(sh as *mut c_void, PAGE);
+    report(name, ok)
+}
+
+// MADV_DONTFORK / MADV_DOFORK (Linux): a DONTFORK range is absent in the child
+// (a kernel read of it faults with EFAULT, via write(2) to a pipe), DOFORK
+// restores inheritance, the rest of the region stays copy-on-write private,
+// and the parent keeps every page. A DONTFORK range is not a MAP_SHARED one.
+unsafe fn test_madv_dontfork() -> bool {
+    let name = b"madv_dontfork\0";
+    const MADV_DONTFORK: c_int = 10;
+    const MADV_DOFORK: c_int = 11;
+    const LEN: size_t = 4 * PAGE;
+    let p = private_region(LEN);
+    if p.is_null() { return report(name, false); }
+    fill(p, LEN, 0x5151_5151);
+    let mut ok = madvise(p.add(PAGE) as *mut c_void, 2 * PAGE, MADV_DONTFORK) == 0
+        && madvise(p.add(2 * PAGE) as *mut c_void, PAGE, MADV_DOFORK) == 0
+        // unaligned address: EINVAL
+        && madvise(p.add(1) as *mut c_void, PAGE, MADV_DONTFORK) == -1;
+    let mut fds = [0 as c_int; 2];
+    if pipe(fds.as_mut_ptr()) != 0 { return report(name, false); }
+    let pid = fork();
+    if pid == 0 {
+        let probe = |off: usize| -> isize { write(fds[1], p.add(off) as *const c_void, 1) };
+        let mut code = 0;
+        if probe(0) != 1 { code |= 1; }
+        if probe(PAGE) != -1 { code |= 2; }       // DONTFORK page: not inherited
+        if probe(2 * PAGE) != 1 { code |= 4; }    // DOFORK restored it
+        if probe(3 * PAGE) != 1 { code |= 8; }
+        // CoW on an inherited page stays private to the child.
+        p.write_volatile(0x77);
+        _exit(code);
+    }
+    if pid < 0 { return report(name, false); }
+    let code = wait_exit_code(pid);
+    close(fds[0]); close(fds[1]);
+    ok = ok && code == 0
+        && check(p, LEN, 0x5151_5151);
+    munmap(p as *mut c_void, LEN);
     report(name, ok)
 }
 

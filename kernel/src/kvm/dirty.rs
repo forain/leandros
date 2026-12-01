@@ -31,7 +31,7 @@ impl Vm {
     /// Write-protect `[ipa, ipa+len)` and invalidate the TLB (DSB inside the tlbi helpers).
     pub(super) fn write_protect(&self, ipa: u64, len: u64) {
         let n = self.s2.lock().write_protect_range(ipa, len);
-        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr(), ipa, len); } }
+        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); } }
     }
 
     /// Called by `fault` after a successful write fault at `ipa`.
@@ -106,7 +106,7 @@ impl Vm {
         }
         let mut n = 0;
         { let mut s2 = self.s2.lock(); for &p in &protect { n += s2.write_protect_range(p, 4096); } }
-        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr(), s.gpa + (first << 12), num << 12); } }
+        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), s.gpa + (first << 12), num << 12); } }
         0
     }
 
