@@ -33,18 +33,37 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
         if write(fd, buf.as_ptr(), 4096) != 4096 { out(b"FAIL mmaporphan write\n"); return 1; }
     }
     leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize);
+    let s_fsync = crate::statfs_bfree(d).unwrap_or(0);
     let m = mmap(core::ptr::null_mut(), LEN, PROT_READ, MAP_SHARED, fd, 0);
     if failed(m) { out(b"FAIL mmaporphan mmap\n"); return 1; }
     close(fd);
+    let s_close = crate::statfs_bfree(d).unwrap_or(0);
     unlink(p);
+    let s_unlink = crate::statfs_bfree(d).unwrap_or(0);
+    // Right after a fresh boot fsync() alone left f_bfree unchanged (9 of 10 boots,
+    // base == held, measured before the unlink): the 256 data blocks only show in
+    // statfs once sync(2) has committed them. Commit first, then measure.
+    leandros_libc::syscall::syscall0(SYS_SYNC);
+    let s_sync = crate::statfs_bfree(d).unwrap_or(0);
     if core::ptr::read_volatile(m.add(LEN - 1)) != 0x5A { out(b"FAIL mmaporphan content\n"); return 1; }
     let held = crate::statfs_bfree(d).unwrap_or(0);
-    if held + 200 > base { out(b"FAIL mmaporphan file took no space\n"); return 1; }
+    if held + 200 > base {
+        out(b"FAIL mmaporphan file took no space base="); out_dec(base);
+        out(b" held="); out_dec(held);
+        out(b" fsync="); out_dec(s_fsync); out(b" close="); out_dec(s_close);
+        out(b" unlink="); out_dec(s_unlink);
+        out(b" sync="); out_dec(s_sync); out(b"\n");
+        return 1;
+    }
     munmap(m, LEN);
     let mut now = 0;
     for _ in 0..30 {
         now = crate::statfs_bfree(d).unwrap_or(0);
-        if now + 8 >= base {
+        // Background writers on the same volume (klogpersist's 10 s fsync appends to
+        // /var/log/klog.persist, node/dnode blocks) legitimately move valid blocks by
+        // a few dozen; a leak of the mapped file is 256 blocks (checked above: held+200
+        // <= base), so 64 still catches it.
+        if now + 64 >= base {
             out(b"PASS mmaporphan\n");
             return 0;
         }
