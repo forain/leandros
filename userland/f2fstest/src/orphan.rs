@@ -13,10 +13,6 @@ const MAP_SHARED: i32 = 1;
 const LEN: usize = 1 << 20;
 
 #[cfg(target_arch = "aarch64")]
-const SYS_SYNC: usize = 81;
-#[cfg(target_arch = "x86_64")]
-const SYS_SYNC: usize = 162;
-#[cfg(target_arch = "aarch64")]
 const SYS_FSYNC: usize = 82;
 #[cfg(target_arch = "x86_64")]
 const SYS_FSYNC: usize = 74;
