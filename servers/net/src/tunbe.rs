@@ -398,6 +398,7 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
         }
     }
     drivers::netdev::kick();
+    crate::nlsock::poll_notify(); // NEWLINK / NEWADDR / DELADDR before the ioctl returns
     Some(0)
 }
 

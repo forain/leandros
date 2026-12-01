@@ -314,6 +314,7 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
                 owner = po; group = pg; persist = true;
             } else if !capable { return Err(1); }
             let (_idx, fin) = (b.attach)(ons, &name, tap, open_id)?;
+            crate::nlsock::poll_notify(); // NEWLINK before TUNSETIFF returns
             if let Some(i) = pidx { PERSIST.lock().remove(i); }
             {
                 let mut o = OPENS.lock();
