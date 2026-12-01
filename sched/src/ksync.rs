@@ -615,7 +615,7 @@ impl KRawMutex {
     #[track_caller]
     pub fn lock_class(&self, class: LockClass, deadline: u64) -> bool {
         if self.try_lock() { return true; }
-        let sleep = irqctx::might_sleep();
+        let sleep = irqctx::might_sleep_lenient();
         let f = self.lock.lock_irqsave();
         let o = unsafe { &mut *self.owner.get() };
         if *o == 0 {

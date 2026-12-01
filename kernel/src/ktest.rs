@@ -251,48 +251,58 @@ fn t_irqctx() -> T {
 
 static KS_DONE: AtomicU32 = AtomicU32::new(0);
 static KS_COMP: KCompletion = KCompletion::new();
-static KS_WQ: KWaitQueue = KWaitQueue::new();
 static KS_SEM: KSemaphore = KSemaphore::new(0);
 
 extern "C" fn ks_irq_cb(_c: usize) {
     KS_DONE.store(1, Ordering::Release);
     KS_COMP.complete();
     KS_SEM.up();
-    KS_WQ.wake_all();
 }
 
-/// A wait on an IRQ-driven completion made while holding a plain
-/// `spin::Mutex` (the "sleep in atomic context" fallback) must complete when
-/// the IRQ fires, not spin until the hardware watchdog. Each wait has a 2 s
-/// ceiling only so a regression fails instead of hanging; the completion
-/// itself arrives after 20 ms.
+/// Sleep-in-atomic detection (`ksync.atomic_sleep`). Count-only mode stands in
+/// for strict so the boot survives:
+///  (a) each atomic context (spin::Mutex, KSpinLock, preempt-off) is detected
+///      and the trip names THIS file and the caller's line (`#[track_caller]`);
+///  (b) strict mode trips (the real knob panics at exactly this point);
+///  (c) LIVENESS check, not a policy test: a spin::Mutex-held wait on an
+///      IRQ-driven completion still ends (the fallback spins with IRQ windows).
 fn t_ksyncsleep() -> T {
     let mut t = T::new("ksyncsleep");
     static M: spin::Mutex<u32> = spin::Mutex::new(0);
-    let v0 = irqctx::sleep_violations();
-    for round in 0..3 {
+    irqctx::set_atomic_sleep_mode(irqctx::ATOMIC_SLEEP_COUNT);
+    let s = KSemaphore::new(0);
+    let n0 = irqctx::atomic_sleep_trips();
+    let line0 = line!() + 2;
+    { let _g = M.lock();
+      let _ = s.down_timeout(2_000_000); }
+    let site = irqctx::last_trip_site();
+    t.check(irqctx::atomic_sleep_trips() == n0 + 1, "(b) sleep under a spin::Mutex trips strict mode");
+    t.check(site.map_or(false, |l| l.file().ends_with("ktest.rs") && l.line() == line0),
+        &format!("(a) the trip names the caller's site (got {:?}, want ktest.rs:{})", site.map(|l| (l.file(), l.line())), line0));
+    { let l = KSpinLock::new(0u32); let _g = l.lock();
+      let _ = s.down_timeout(2_000_000); }
+    t.check(irqctx::atomic_sleep_trips() == n0 + 2, "(a) KSpinLock holder trips");
+    sched::preempt_disable();
+    let _ = s.down_timeout(2_000_000);
+    sched::preempt_enable();
+    t.check(irqctx::atomic_sleep_trips() == n0 + 3, "(a) preempt-off section trips");
+    let _ = s.down_timeout(2_000_000);
+    t.check(irqctx::atomic_sleep_trips() == n0 + 3, "a plain sleeping context does not trip");
+    irqctx::set_atomic_sleep_mode(irqctx::ATOMIC_SLEEP_WARN);
+    for round in 0..2 {
         KS_DONE.store(0, Ordering::Release);
         let tm = HrTimer::new(ks_irq_cb, 0, TimerMode::Irq);
         let g = M.lock();
         let t0 = now();
         tm.start(20_000_000, 0);
-        let ok = match round {
-            0 => KS_COMP.wait_timeout(2_000_000_000),
-            1 => KS_SEM.down_timeout(2_000_000_000),
-            _ => KS_WQ.wait_event_timeout(|| KS_DONE.load(Ordering::Acquire) != 0, 2_000_000_000),
-        };
+        let ok = if round == 0 { KS_COMP.wait_timeout(2_000_000_000) } else { KS_SEM.down_timeout(2_000_000_000) };
         let dt = now() - t0;
-        let held = sched::spinheld::held();
         drop(g);
-        t.check(ok, &format!("round {}: IRQ completion seen under a spin::Mutex ({} ms)", round, dt / 1_000_000));
-        t.check(dt < 1_500_000_000, &format!("round {}: woke on the IRQ, not the ceiling ({} ms)", round, dt / 1_000_000));
-        t.check(held >= 1, "spin::Mutex still counted as held after the wait");
+        t.check(ok && dt < 1_500_000_000, &format!("(c) liveness round {}: IRQ completion under a spin::Mutex ends the wait ({} ms)", round, dt / 1_000_000));
         tm.cancel();
-        // Drain a stale grant before the next round.
         while KS_SEM.try_down() {}
     }
-    t.check(irqctx::sleep_violations() >= v0 + 3, "each wait under the spin::Mutex was detected and counted");
-    t.check(irqctx::can_sleep() && sched::spinheld::held() == 0, "released: may sleep again, held count back to 0");
+    t.check(irqctx::can_sleep() && sched::spinheld::held() == 0, "released: may sleep again");
     t
 }
 

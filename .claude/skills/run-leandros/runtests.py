@@ -1278,6 +1278,10 @@ def main(argv):
     if gpu in ("venus", "virgl") and any("venustest" in c for c in cmds) \
             and "drm.syncfile" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "drm.syncfile=1") if x)
+    # Test boots run with ksync.atomic_sleep=strict (Linux CONFIG_DEBUG_ATOMIC_SLEEP): a sleep in atomic
+    # context panics with its call site instead of logging one line. LEANDROS_ATOMIC_SLEEP=warn opts out.
+    if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
+        cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
     scale = driver.wait_scale(arch, mode)
     accel = driver.accel_kind(arch, mode)

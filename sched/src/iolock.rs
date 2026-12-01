@@ -143,9 +143,9 @@ impl<T> IoMutex<T> {
             // hand-off to queued sleepers). A spinner is a RUNNING CPU: let it overtake sleeping
             // waiters a bounded number of times, so the grant does not sit on a Ready-but-
             // CPU-less task while a CPU spins on a spinlock the spinner's holder needs.
-            let class = if crate::irqctx::might_sleep() { crate::ksync::LockClass::Fifo }
+            let class = if crate::irqctx::might_sleep_lenient() { crate::ksync::LockClass::Fifo }
                         else { crate::ksync::LockClass::Prio { max_bypass: 16 } };
-            let sleeps = crate::irqctx::might_sleep();
+            let sleeps = crate::irqctx::might_sleep_lenient();
             let deadline = if sleeps { u64::MAX } else { crate::ksync::deadline_after(NOSLEEP_LOCK_TIMEOUT_NS) };
             if !self.raw.lock_class(class, deadline) {
                 crate::irqctx::raw_log("[IOLOCK] non-sleeping wait for ");
