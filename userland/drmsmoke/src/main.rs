@@ -2565,6 +2565,10 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         ok &= ioctl(fd, DRM_IOCTL_WAIT_VBLANK_MC, &mut w as *mut _) != 0;
         ok &= mc_vbl_refs_zero();
         if !report(b"VBLANK_PER_CRTC", ok) { failures += 1; }
+        let mut sf = 0u32;
+        for crtc in 1u32..4 { vbltest::seqtest(fd, crtc, &mut sf); }
+        failures += sf as i32;
+        if !report(b"SEQUENCE_PER_CRTC", mc_vbl_refs_zero()) { failures += 1; }
 
         // Overlay planes: listed, bound to their CRTC, shown/hidden through atomic, zpos immutable.
         let mut g = C2GetPlane { plane_id: 0x44, ..Default::default() };
