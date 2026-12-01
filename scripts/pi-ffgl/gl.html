@@ -1,0 +1,17 @@
+<!doctype html><html><body><script>
+function probe(kind){
+  try{
+    var c=document.createElement('canvas'); c.width=c.height=64;
+    var g=c.getContext(kind);
+    if(!g){dump('FFGL-'+kind.toUpperCase()+' none\n');return;}
+    var e=g.getExtension('WEBGL_debug_renderer_info');
+    var r=g.getParameter(e?e.UNMASKED_RENDERER_WEBGL:g.RENDERER);
+    dump('FFGL-'+kind.toUpperCase()+' '+r+' | '+g.getParameter(g.VERSION)+'\n');
+    g.clearColor(1,0,0,1); g.clear(g.COLOR_BUFFER_BIT);
+    var px=new Uint8Array(4); g.readPixels(32,32,1,1,g.RGBA,g.UNSIGNED_BYTE,px);
+    dump('FFGL-DRAW '+(px[0]==255&&px[1]==0&&px[2]==0?'ok':'bad '+px)+' '+kind+'\n');
+  }catch(x){dump('FFGL-'+kind.toUpperCase()+' err '+x+'\n');}
+}
+probe('webgl'); probe('webgl2');
+document.body.textContent='ffgl';
+</script></body></html>

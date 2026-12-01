@@ -418,10 +418,29 @@ mod hw {
     /// Timer tick: the polled interrupt fallback, the hang timer and dependency re-checks.
     pub fn tick() {
         if !active() { return; }
-        if irq::polled() { irq::poll(); }
+        // Always sweep INT_STS: harmless in IRQ mode, and it rescues a done event whose interrupt was
+        // not delivered (the Pi 5 binner then hung every GL job, resetting the GPU once a second).
+        irq::poll();
         let r = match regs() { Some(r) => r, None => return };
+        let mut hang = None;
         if let Some(mut q) = QUEUE.try_lock() {
-            if !q.idle() { q.tick(r, &HwEnv); }
+            if !q.idle() {
+                let (phase, before) = (q.running_phase(), q.stats.timeouts);
+                q.tick(r, &HwEnv);
+                if q.stats.timeouts != before { hang = Some((phase, q.stats, q.hang_regs)); }
+            }
+        }
+        // A hang resets the GPU and bumps GLOBAL_RESET_COUNTER, which Mesa reads as an innocent
+        // context reset (Firefox WebRender then drops its device): say so.
+        if let Some((phase, st, hr)) = hang {
+            if st.timeouts <= 8 || st.timeouts % 32 == 0 {
+                crate::kenv::v3d::serial_debug(&alloc::format!(
+                    "[v3d] HANG phase={:?} timeouts={} resets={} reset_fail={} submitted={} completed={} bin_done={} render_done={} outomem={} overflow_fail={} stray_irq={} pool_chunks={}\n",
+                    phase, st.timeouts, st.resets, st.reset_fail, st.submitted, st.completed,
+                    st.bin_done, st.render_done, st.outomem, st.overflow_fail, st.stray_irq,
+                    CHUNKS.load(Ordering::Relaxed)));
+                crate::kenv::v3d::serial_debug(&alloc::format!("[v3d] HANG regs ct0cs={:#x} ct0ca={:#x} ct0ra={:#x} ct1ca={:#x} ct1ra={:#x} int_sts={:#x} hub_msk_sts={:#x} mmu_ctl={:#x} vio_id={:#x} vio_addr={:#x}\n", hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8], hr[9]));
+            }
         }
         service();
     }
