@@ -11,6 +11,7 @@
 //! Single-threaded (RefCell); the kernel wraps it in a spin mutex. Compiled
 //! into the kernel (QEMU `i915.pipeb_stub=2`) and into drivers/i915-tests.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -25,6 +26,13 @@ pub const F_TRANS_NOSTATE: u32 = 2;
 pub const F_PW_NOSTATE: u32 = 4;
 pub const F_WM_NONE: u32 = 8;
 pub const F_DDI_NOIDLE: u32 = 16;
+
+/// A simulated DP sink behind an AUX channel (`sim_sink.rs`). `regs` reads
+/// the simulator's raw registers so the sink can check what the PHY is doing
+/// (DP_TP_CTL pattern, DDI_BUF_CTL level and lanes).
+pub trait AuxSink {
+    fn xfer(&mut self, regs: &dyn Fn(u32) -> u32, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str>;
+}
 
 const PWR_WELL_CTL2: u32 = 0x45404;
 const DPLL_STATUS: u32 = 0x6C060;
@@ -47,6 +55,7 @@ struct St {
     /// per pipe: latched plane + cursor DDB ranges of a live plane
     latched: [Option<((u32, u32), (u32, u32))>; 3],
     sagv_on: bool,
+    sinks: [Option<Box<dyn AuxSink>>; 3],
 }
 
 pub struct SimHw {
@@ -74,7 +83,7 @@ impl SimHw {
         regs.insert(0x7027C, super::ddb::ddb_entry(0, 860));
         regs.insert(0x7017C, super::ddb::ddb_entry(860, 892));
         let mut st = St { regs, trace: Vec::new(), log: Vec::new(), viol: Vec::new(), t_ns: 1_000_000_000,
-                          refs: [0; 3], on_t: [0; 3], base: [0; 3], latched: [None; 3], sagv_on: true };
+                          refs: [0; 3], on_t: [0; 3], base: [0; 3], latched: [None; 3], sagv_on: true, sinks: [None, None, None] };
         st.latched[0] = Some(((0, 860), (860, 892)));
         SimHw { st: RefCell::new(st), fail: Cell::new(0), a_width: Cell::new(1920) }
     }
@@ -88,6 +97,8 @@ impl SimHw {
     pub fn raw(&self, reg: u32) -> u32 { *self.st.borrow().regs.get(&reg).unwrap_or(&0) }
     pub fn sagv_on(&self) -> bool { self.st.borrow().sagv_on }
     pub fn latched(&self, pipe: usize) -> Option<((u32, u32), (u32, u32))> { self.st.borrow().latched[pipe] }
+    /// Put a sink behind AUX channel `ch` (1 = B, 2 = C).
+    pub fn set_sink(&self, ch: u8, s: Box<dyn AuxSink>) { self.st.borrow_mut().sinks[ch as usize] = Some(s); }
     pub fn set_reg(&self, reg: u32, v: u32) { self.st.borrow_mut().regs.insert(reg, v); }
 
     fn frames(st: &St, pipe: usize) -> u32 {
@@ -121,6 +132,11 @@ impl SimHw {
             }
             0x64000 | 0x64100 | 0x64200 => {
                 if raw >> 31 == 0 && f & F_DDI_NOIDLE == 0 { raw | 1 << 7 } else { raw & !(1 << 7) }
+            }
+            // DP_TP_STATUS: IDLE_DONE (25) once the idle pattern is on the wire
+            0x64144 | 0x64244 => {
+                let ctl = *st.regs.get(&(reg - 4)).unwrap_or(&0);
+                if ctl >> 31 != 0 && (ctl >> 8) & 7 == 2 { raw | 1 << 25 } else { raw & !(1 << 25) }
             }
             0x70040 | 0x71040 | 0x72040 => Self::frames(&st, ((reg - 0x70040) >> 12) as usize),
             0x701AC | 0x711AC | 0x721AC => *st.regs.get(&(reg - 0x10)).unwrap_or(&0),
@@ -179,7 +195,18 @@ impl DispHw for SimHw {
 
     fn udelay(&self, us: u64) { self.st.borrow_mut().t_ns += us * 1000; }
     fn now_ns(&self) -> u64 { self.st.borrow().t_ns }
-    fn aux(&self, _ch: u8, _tx: &[u8], _rx: &mut [u8; 20]) -> Result<usize, &'static str> { Err("sim: no sink") }
+    fn aux(&self, ch: u8, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
+        let mut st = self.st.borrow_mut();
+        if tx.len() >= 4 {
+            let addr = (tx[0] as u32 & 0xf) << 16 | (tx[1] as u32) << 8 | tx[2] as u32;
+            let mut l = format!("A {} {:05x}", if tx[0] >> 4 & 1 != 0 { "R" } else { "W" }, addr);
+            if tx[0] >> 4 & 1 == 0 { for b in &tx[4..] { l.push_str(&format!(" {:02x}", b)); } } else { l.push_str(&format!(" len {}", tx[3] as u32 + 1)); }
+            st.trace.push(l);
+        }
+        let St { regs, sinks, .. } = &mut *st;
+        let Some(Some(sink)) = sinks.get_mut(ch as usize) else { return Err("sim: no sink") };
+        sink.xfer(&|r| *regs.get(&r).unwrap_or(&0), tx, rx)
+    }
 
     fn pw_get(&self, pw: Pw) -> bool {
         {

@@ -7,11 +7,13 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::buf_trans;
 use super::ddb::{ddb_entry, skl_ddb_plan};
 use super::disphw::{DispHw, Pw};
+use super::dp;
+use super::dp_train;
 use super::dpll::{self, Dplls};
 use super::hdmi;
 use super::wrpll::{self, Params};
@@ -22,6 +24,8 @@ pub const DDB_SIZE: u32 = 892;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtErr {
     Inval, Busy, NoPll, Power, PllLock, TransState, DdiIdle, Wm, NoDdb, Timeout, Tripped, Unsupported,
+    /// DP: AUX failure or link training failed at every rate/lane count.
+    Link,
 }
 
 impl ExtErr {
@@ -54,13 +58,31 @@ pub trait PortDriver {
 
 static HPD_EVENTS: AtomicU32 = AtomicU32::new(0);
 static HPD_LAST: AtomicU32 = AtomicU32::new(0);
+static HPD_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Bit per DDI (1 = B, 2 = C): the DP link of that port is bad (the
+/// connector's `link-status` property reads BAD until a modeset retrains it).
+static LINK_BAD: AtomicU32 = AtomicU32::new(0);
 
-/// outputs.rs's `hpd_thread` calls this after every reprobe of an external
-/// DDI (`ddi` 1 = B, 2 = C). HDMI: bookkeeping only. The DP branch
-/// (retrain / link BAD) is lane lapmulti-dp's.
+/// Called by the HPD thread for every DDI B/C event: counts it and, if the
+/// kernel registered a hook, lets the DP code check the link.
 pub fn hpd_event(ddi: u32, long_pulse: bool, connected: bool) {
     HPD_EVENTS.fetch_add(1, Ordering::Relaxed);
     HPD_LAST.store(ddi | (long_pulse as u32) << 8 | (connected as u32) << 9, Ordering::Relaxed);
+    let h = HPD_HOOK.load(Ordering::Acquire);
+    if h != 0 {
+        // SAFETY: only `set_hpd_hook` stores here, always a `fn(u32, bool, bool)`.
+        let f: fn(u32, bool, bool) = unsafe { core::mem::transmute(h) };
+        f(ddi, long_pulse, connected);
+    }
+}
+
+/// Register the DP link checker (kernel: pipeb.rs, which owns the live `ExtPipes`).
+pub fn set_hpd_hook(f: fn(u32, bool, bool)) { HPD_HOOK.store(f as usize, Ordering::Release); }
+
+/// `link-status` of DDI `ddi` is BAD.
+pub fn link_bad(ddi: u32) -> bool { LINK_BAD.load(Ordering::Relaxed) & (1 << ddi) != 0 }
+pub fn set_link_bad(ddi: u32, bad: bool) {
+    if bad { LINK_BAD.fetch_or(1 << ddi, Ordering::Relaxed); } else { LINK_BAD.fetch_and(!(1 << ddi), Ordering::Relaxed); }
 }
 
 /// (events seen, last packed event) for /proc/i915 and tests.
@@ -213,8 +235,60 @@ pub fn plane_alloc_ops(pipe: u32, a: &PlaneAlloc, t: &Timing) -> Vec<Op> {
     v
 }
 
+/// Pipe timings, PIPESRC, PIPEMISC and linetime of extra pipe `pipe` (steps 6-7).
+pub fn timing_ops(pipe: u32, t: &Timing) -> Vec<Op> {
+    let l = ['B', 'C'][pipe as usize - 1];
+    let tt = |o: u32, v: u32, n: &str| Op::w(b(TRANS_HTOTAL, pipe) + o, v, format!("{}_{}", n, l));
+    alloc::vec![
+        tt(0x00, (t.ht - 1) << 16 | (t.hd - 1), "HTOTAL"),
+        tt(0x04, (t.ht - 1) << 16 | (t.hd - 1), "HBLANK"),
+        tt(0x08, (t.hse - 1) << 16 | (t.hss - 1), "HSYNC"),
+        tt(0x0C, (t.vt - 1) << 16 | (t.vd - 1), "VTOTAL"),
+        tt(0x10, (t.vt - 1) << 16 | (t.vd - 1), "VBLANK"),
+        tt(0x14, (t.vse - 1) << 16 | (t.vss - 1), "VSYNC"),
+        tt(0x1C, (t.hd - 1) << 16 | (t.vd - 1), "PIPESRC"),
+        Op::w(b(PIPEMISC, pipe), 0, format!("PIPEMISC_{} 8 bpc, no dither", l)),
+        Op::w(WM_LINETIME + 4 * pipe, (t.ht * 1000 * 8 + t.clock / 2) / t.clock, format!("WM_LINETIME_{} (1/8 us, DIV_ROUND_CLOSEST)", l)),
+    ]
+}
+
+/// Plane 1 and cursor-off setup of extra pipe `pipe` (step 11).
+pub fn plane_group(pipe: u32, pitch: u32, surf: u32, t: &Timing, a: &PlaneAlloc) -> Group {
+    let l = ['B', 'C'][pipe as usize - 1];
+    let mut ops = plane_alloc_ops(pipe, a, t);
+    for i in 0..8 { ops.push(Op::w(b(CUR_WM, pipe) + 4 * i, 0, format!("CUR_WM_{} level {} (cursor off)", l, i))); }
+    ops.push(Op::w(b(CUR_WM_TRANS, pipe), 0, format!("CUR_WM_TRANS_{}", l)));
+    ops.push(Op::w(b(PLANE_STRIDE, pipe), pitch / 64, format!("PLANE_STRIDE_1_{} (64 B units, linear)", l)));
+    ops.push(Op::w(b(PLANE_POS, pipe), 0, format!("PLANE_POS_1_{}", l)));
+    ops.push(Op::w(b(PLANE_SIZE, pipe), (t.vd - 1) << 16 | (t.hd - 1), format!("PLANE_SIZE_1_{}", l)));
+    ops.push(Op::w(b(PLANE_OFFSET, pipe), 0, format!("PLANE_OFFSET_1_{}", l)));
+    ops.push(Op::w(b(PLANE_CTL, pipe), 1 << 31 | 0x4 << 24, format!("PLANE_CTL_1_{} enable, XRGB8888, linear", l)));
+    ops.push(Op::w(b(PLANE_SURF, pipe), surf, format!("PLANE_SURF_1_{} = GGTT address of the fb (arms)", l)));
+    Group { step: S_PLANE, ops }
+}
+
+/// TRANSCONF on (step 12).
+pub fn trans_group(pipe: u32) -> Group {
+    let l = ['B', 'C'][pipe as usize - 1];
+    Group { step: S_TRANS, ops: alloc::vec![
+        Op::w(b(TRANSCONF, pipe), 1 << 31, format!("TRANSCONF_{} enable", l)),
+        Op::wait(b(TRANSCONF, pipe), 1 << 30, 1 << 30, 1000, "TRANSCONF state <= 1 ms"),
+    ] }
+}
+
+/// Pipe interrupts and two frames (steps 14-15).
+pub fn irq_group(pipe: u32) -> Group {
+    let l = ['B', 'C'][pipe as usize - 1];
+    Group { step: S_IRQ, ops: alloc::vec![
+        Op::w(b(DE_PIPE_IIR, 0) + 0x10 * pipe, !0, format!("DE_PIPE_{} IIR clear", l)),
+        Op::w(DE_PIPE_IMR + 0x10 * pipe, !PIPE_IRQ_MASK, format!("DE_PIPE_{} IMR unmask underrun + flip done", l)),
+        Op::w(DE_PIPE_IER + 0x10 * pipe, PIPE_IRQ_MASK, format!("DE_PIPE_{} IER underrun + flip done", l)),
+        Op::Frames { pipe, n: 2 },
+    ] }
+}
+
 /// The whole enable plan of an HDMI/DVI output (design §1.1), in order.
-pub fn hdmi_enable_groups(r: &HdmiReq, id: u32, p: &Params, a: &PlaneAlloc) -> Vec<Group> {
+pub fn hdmi_enable_groups(r: &HdmiReq, id: u32, p: &Params, a_: &PlaneAlloc) -> Vec<Group> {
     let (pipe, port, t) = (r.pipe, r.port, &r.t);
     let l = ['B', 'C'][pipe as usize - 1];
     let mut g: Vec<Group> = Vec::new();
@@ -242,18 +316,7 @@ pub fn hdmi_enable_groups(r: &HdmiReq, id: u32, p: &Params, a: &PlaneAlloc) -> V
         Op::w(TRANS_CLK_SEL + 4 * pipe, (port + 1) << 29, format!("TRANS_CLK_SEL_{}", l)),
     ] });
     // 6-7: timings, PIPESRC, PIPEMISC, linetime
-    let tt = |o: u32, v: u32, n: &str| Op::w(b(TRANS_HTOTAL, pipe) + o, v, format!("{}_{}", n, l));
-    g.push(Group { step: S_TIMING, ops: alloc::vec![
-        tt(0x00, (t.ht - 1) << 16 | (t.hd - 1), "HTOTAL"),
-        tt(0x04, (t.ht - 1) << 16 | (t.hd - 1), "HBLANK"),
-        tt(0x08, (t.hse - 1) << 16 | (t.hss - 1), "HSYNC"),
-        tt(0x0C, (t.vt - 1) << 16 | (t.vd - 1), "VTOTAL"),
-        tt(0x10, (t.vt - 1) << 16 | (t.vd - 1), "VBLANK"),
-        tt(0x14, (t.vse - 1) << 16 | (t.vss - 1), "VSYNC"),
-        tt(0x1C, (t.hd - 1) << 16 | (t.vd - 1), "PIPESRC"),
-        Op::w(b(PIPEMISC, pipe), 0, format!("PIPEMISC_{} 8 bpc, no dither", l)),
-        Op::w(WM_LINETIME + 4 * pipe, (t.ht * 1000 * 8 + t.clock / 2) / t.clock, format!("WM_LINETIME_{} (1/8 us, DIV_ROUND_CLOSEST)", l)),
-    ] });
+    g.push(Group { step: S_TIMING, ops: timing_ops(pipe, t) });
     // 8: AVI infoframe (HDMI mode only)
     if !r.dvi {
         let vic = hdmi::cea_vic(t.hd, t.vd, t.clock, t.ht, t.vt);
@@ -270,32 +333,15 @@ pub fn hdmi_enable_groups(r: &HdmiReq, id: u32, p: &Params, a: &PlaneAlloc) -> V
               format!("TRANS_DDI_FUNC_CTL_{} enable, port {}, {}, 8 bpc", l, port, if r.dvi { "DVI" } else { "HDMI" })),
     ] });
     // 11: plane 1 (the DDB move of the other pipes happened before this)
-    let mut ops = plane_alloc_ops(pipe, a, t);
-    for i in 0..8 { ops.push(Op::w(b(CUR_WM, pipe) + 4 * i, 0, format!("CUR_WM_{} level {} (cursor off)", l, i))); }
-    ops.push(Op::w(b(CUR_WM_TRANS, pipe), 0, format!("CUR_WM_TRANS_{}", l)));
-    ops.push(Op::w(b(PLANE_STRIDE, pipe), r.pitch / 64, format!("PLANE_STRIDE_1_{} (64 B units, linear)", l)));
-    ops.push(Op::w(b(PLANE_POS, pipe), 0, format!("PLANE_POS_1_{}", l)));
-    ops.push(Op::w(b(PLANE_SIZE, pipe), (t.vd - 1) << 16 | (t.hd - 1), format!("PLANE_SIZE_1_{}", l)));
-    ops.push(Op::w(b(PLANE_OFFSET, pipe), 0, format!("PLANE_OFFSET_1_{}", l)));
-    ops.push(Op::w(b(PLANE_CTL, pipe), 1 << 31 | 0x4 << 24, format!("PLANE_CTL_1_{} enable, XRGB8888, linear", l)));
-    ops.push(Op::w(b(PLANE_SURF, pipe), r.surf, format!("PLANE_SURF_1_{} = GGTT address of the fb (arms)", l)));
-    g.push(Group { step: S_PLANE, ops });
+    g.push(plane_group(pipe, r.pitch, r.surf, t, a_));
     // 12: transcoder
-    g.push(Group { step: S_TRANS, ops: alloc::vec![
-        Op::w(b(TRANSCONF, pipe), 1 << 31, format!("TRANSCONF_{} enable", l)),
-        Op::wait(b(TRANSCONF, pipe), 1 << 30, 1 << 30, 1000, "TRANSCONF state <= 1 ms"),
-    ] });
+    g.push(trans_group(pipe));
     // 13: DDI buffer
     g.push(Group { step: S_DDI, ops: alloc::vec![
         Op::w(DDI_BUF_CTL + 0x100 * port, 1 << 31 | (r.lane_rev as u32) << 16, format!("DDI_BUF_CTL({}) enable", port)),
     ] });
     // 14-15: interrupts, two frames
-    g.push(Group { step: S_IRQ, ops: alloc::vec![
-        Op::w(b(DE_PIPE_IIR, 0) + 0x10 * pipe, !0, format!("DE_PIPE_{} IIR clear", l)),
-        Op::w(DE_PIPE_IMR + 0x10 * pipe, !PIPE_IRQ_MASK, format!("DE_PIPE_{} IMR unmask underrun + flip done", l)),
-        Op::w(DE_PIPE_IER + 0x10 * pipe, PIPE_IRQ_MASK, format!("DE_PIPE_{} IER underrun + flip done", l)),
-        Op::Frames { pipe, n: 2 },
-    ] });
+    g.push(irq_group(pipe));
     g
 }
 
@@ -395,19 +441,32 @@ pub fn pipe_underrun<H: DispHw + ?Sized>(h: &H, pipe: u32) -> bool { h.r(DE_PIPE
 pub struct HdmiPort {
     pub req: HdmiReq,
     pub id: u32,
-    pub params: Params,
+    /// WRPLL dividers (HDMI only).
+    pub params: Option<Params>,
     pub alloc: PlaneAlloc,
     pub steps: u32,
+    /// Some: this is a DP output (lane lapmulti-dp, dp.rs drives the link).
+    pub dp: Option<dp::DpState>,
 }
 
 const PRE: [u32; 7] = [S_PW2, S_IO, S_PLL, S_CLK, S_TIMING, S_DIP, S_FUNC];
 const MAIN: [u32; 4] = [S_PLANE, S_TRANS, S_DDI, S_IRQ];
+/// DP: the DDI buffer is already on (link training), so no S_DDI here.
+const MAIN_DP: [u32; 3] = [S_PLANE, S_TRANS, S_IRQ];
 
 impl HdmiPort {
-    pub fn new(req: HdmiReq, id: u32, params: Params, alloc: PlaneAlloc) -> Self { HdmiPort { req, id, params, alloc, steps: 0 } }
+    pub fn new(req: HdmiReq, id: u32, params: Params, alloc: PlaneAlloc) -> Self { HdmiPort { req, id, params: Some(params), alloc, steps: 0, dp: None } }
+    pub fn new_dp(req: HdmiReq, id: u32, dp: dp::DpState, alloc: PlaneAlloc) -> Self { HdmiPort { req, id, params: None, alloc, steps: 0, dp: Some(dp) } }
 
-    fn run_steps(&mut self, h: &dyn DispHw, which: &[u32]) -> Result<(), ExtErr> {
-        for gr in hdmi_enable_groups(&self.req, self.id, &self.params, &self.alloc) {
+    pub(super) fn groups(&self) -> Vec<Group> {
+        match &self.dp {
+            Some(d) => dp::dp_enable_groups(&self.req, self.id, d, &self.alloc),
+            None => hdmi_enable_groups(&self.req, self.id, self.params.as_ref().expect("hdmi port without WRPLL params"), &self.alloc),
+        }
+    }
+
+    pub(super) fn run_steps(&mut self, h: &dyn DispHw, which: &[u32]) -> Result<(), ExtErr> {
+        for gr in self.groups() {
             if !which.contains(&gr.step) { continue; }
             self.steps |= gr.step;
             run(h, &gr.ops)?;
@@ -415,10 +474,16 @@ impl HdmiPort {
         Ok(())
     }
 
-    fn undo(&mut self, h: &dyn DispHw, order: &[u32]) {
+    fn disable_ops(&self, s: u32) -> Vec<Op> {
+        match &self.dp { Some(_) => dp::dp_disable_ops(s, &self.req, self.id), None => hdmi_disable_ops(s, &self.req, self.id) }
+    }
+
+    pub(super) fn undo(&mut self, h: &dyn DispHw, order: &[u32]) {
         for &s in order {
             if self.steps & s != 0 {
-                run_all(h, &hdmi_disable_ops(s, &self.req, self.id));
+                // DP: the sink goes to D3 before the DDI buffer stops.
+                if s == S_DDI { dp::sink_off(self, h); }
+                run_all(h, &self.disable_ops(s));
                 self.steps &= !s;
             }
         }
@@ -427,12 +492,12 @@ impl HdmiPort {
 
 impl PortDriver for HdmiPort {
     fn pre_enable(&mut self, h: &dyn DispHw) -> Result<(), ExtErr> {
-        let r = self.run_steps(h, &PRE);
+        let r = if self.dp.is_some() { dp::pre_enable(self, h) } else { self.run_steps(h, &PRE) };
         if r.is_err() { self.post_disable(h); }
         r
     }
     fn enable(&mut self, h: &dyn DispHw) -> Result<(), ExtErr> {
-        let r = self.run_steps(h, &MAIN);
+        let r = self.run_steps(h, if self.dp.is_some() { &MAIN_DP } else { &MAIN });
         if r.is_err() { self.disable(h); self.post_disable(h); }
         r
     }
@@ -443,8 +508,11 @@ impl PortDriver for HdmiPort {
     fn post_disable(&mut self, h: &dyn DispHw) {
         self.undo(h, &[S_PLANE, S_TRANS, S_FUNC, S_DIP, S_DDI, S_CLK, S_PLL, S_IRQ]);
         self.steps &= !S_TIMING;
+        dp::sink_off(self, h);
     }
-    fn check_link(&mut self, _h: &dyn DispHw) -> LinkState { LinkState::Good }
+    fn check_link(&mut self, h: &dyn DispHw) -> LinkState {
+        if self.dp.is_some() { dp::check_link(self, h) } else { LinkState::Good }
+    }
 }
 
 impl HdmiPort {
@@ -575,13 +643,46 @@ impl ExtPipes {
     /// completed step is unwound and nothing is left behind.
     pub fn enable_hdmi<H: DispHw>(&mut self, h: &H, r: HdmiReq) -> Result<(), ExtErr> {
         let (id, params) = self.check_hdmi(h, &r)?;
+        self.enable_port(h, r, id, |alloc| HdmiPort::new(r, id, params, alloc), "")
+    }
+
+    /// Everything `enable_dp` would reject, without touching hardware: the
+    /// DPLL (any of 1..3), the link configuration and the DDB plan.
+    pub fn check_dp<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg) -> Result<(u32, dp_train::Link), ExtErr> {
+        if self.tripped { return Err(ExtErr::Tripped); }
+        if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
+        if self.ports[r.pipe as usize - 1].is_some() { return Err(ExtErr::Busy); }
+        if self.ports.iter().flatten().any(|p| p.req.port == r.port) { return Err(ExtErr::Busy); }
+        let t = &r.t;
+        if t.clock == 0 || t.hd == 0 || t.ht <= t.hd || t.vd == 0 || t.vt <= t.vd || r.pitch < t.hd * 4 { return Err(ExtErr::Inval); }
+        if r.cdclk_khz != 0 && t.clock > r.cdclk_khz {
+            h.log(&format!("extpipe: DP {} kHz exceeds the current cdclk {} kHz (cdclk is not raised); refused", t.clock, r.cdclk_khz));
+            return Err(ExtErr::Inval);
+        }
+        let Some(link) = dp_train::choose_link(t.clock, &cfg.caps, cfg.force_rate, cfg.force_lanes) else {
+            h.log(&format!("extpipe: DP {} kHz fits no link (sink max rate 0x{:02x} x{})", t.clock, cfg.caps.max_rate, cfg.caps.max_lanes));
+            return Err(ExtErr::Inval);
+        };
+        let id = self.dplls.peek(Self::busy_dplls(h)).ok_or(ExtErr::NoPll)?;
+        self.allocs(h, self.widths(h, Some(r), None), Some(r))?;
+        Ok((id, link))
+    }
+
+    /// Light up DP SST on extra pipe `r.pipe` / DDI `r.port` (design §2.2).
+    pub fn enable_dp<H: DispHw>(&mut self, h: &H, r: HdmiReq, cfg: dp::DpCfg) -> Result<(), ExtErr> {
+        let (id, link) = self.check_dp(h, &r, &cfg)?;
+        let st = dp::DpState::new(cfg, link);
+        self.enable_port(h, r, id, |alloc| HdmiPort::new_dp(r, id, st, alloc), " DP")
+    }
+
+    fn enable_port<H: DispHw>(&mut self, h: &H, r: HdmiReq, id: u32, mk: impl FnOnce(PlaneAlloc) -> HdmiPort, kind: &str) -> Result<(), ExtErr> {
         let idx = r.pipe as usize - 1;
         let first = self.ports.iter().all(|p| p.is_none());
         let widths = self.widths(h, Some(&r), None);
         let allocs = self.allocs(h, widths, Some(&r))?;
         let alloc = allocs[r.pipe as usize].ok_or(ExtErr::Inval)?;
         self.dplls.owner[id as usize - 1] = Some(idx as u8);
-        let mut port = HdmiPort::new(r, id, params, alloc);
+        let mut port = mk(alloc);
         if let Err(e) = port.pre_enable(h) { port.release_power(h); self.dplls.free(id); return Err(e); }
         // SAGV off before the first extra pipe's DDB transition.
         let sagv_now = if first { h.sagv_off() } else { false };
@@ -600,9 +701,22 @@ impl ExtPipes {
             return Err(e);
         }
         if pipe_underrun(h, r.pipe) { self.underruns[idx] += 1; h.log("extpipe: underrun while enabling"); }
+        let link = port.dp.as_ref().map(|d| format!(" link 0x{:02x} x{}", d.link.rate, d.link.lanes)).unwrap_or_default();
         self.ports[idx] = Some(port);
-        h.log(&format!("extpipe: pipe {} DDI {} DPLL{} {}x{} {} kHz up", ['B', 'C'][idx], r.port, id, r.t.hd, r.t.vd, r.t.clock));
+        set_link_bad(r.port, false);
+        h.log(&format!("extpipe: pipe {} DDI {} DPLL{} {}x{} {} kHz{}{} up", ['B', 'C'][idx], r.port, id, r.t.hd, r.t.vd, r.t.clock, kind, link));
         Ok(())
+    }
+
+    /// An HPD event on DDI `ddi` (kernel: from `hpd_event`'s hook). DP: a short
+    /// pulse, or a long one with the sink still there, checks the link of a lit
+    /// port; a failed retrain sets `link-status` BAD.
+    pub fn hpd<H: DispHw>(&mut self, h: &H, ddi: u32, _long_pulse: bool, connected: bool) -> Option<LinkState> {
+        let port = self.ports.iter_mut().flatten().find(|p| p.req.port == ddi && p.dp.is_some())?;
+        let st = if connected { port.check_link(h) } else { LinkState::Gone };
+        set_link_bad(ddi, st != LinkState::Good);
+        if st != LinkState::Good { h.log(&format!("extpipe: DDI {} link {:?}: link-status BAD", ddi, st)); }
+        Some(st)
     }
 
     fn sagv_unwind<H: DispHw + ?Sized>(&mut self, h: &H, first: bool) {
@@ -643,7 +757,7 @@ impl ExtPipes {
 
     /// The `/proc/i915 extpipe:` line.
     pub fn proc_line<H: DispHw + ?Sized>(&self, h: &H, sagv_on: bool) -> String {
-        let st = |i: usize| match &self.ports[i] { Some(p) => format!("DDI{}/DPLL{}", p.req.port, p.id), None => String::from("off") };
+        let st = |i: usize| match &self.ports[i] { Some(p) => match &p.dp { Some(d) => format!("DDI{}/DPLL{} dp 0x{:02x}x{}", p.req.port, p.id, d.link.rate, d.link.lanes), None => format!("DDI{}/DPLL{}", p.req.port, p.id) }, None => String::from("off") };
         let own = |i: usize| match self.dplls.owner[i] { Some(p) => format!("{}", ['B', 'C'][p as usize]), None => String::from("-") };
         format!("extpipe: B {} C {} dpll 1:{} 2:{} 3:{} refs PW2 {} DDI_B_IO {} DDI_C_IO {} sagv {} tripped {} underruns B/C {}/{}",
                 st(0), st(1), own(0), own(1), own(2), h.pw_refs(Pw::Pw2), h.pw_refs(Pw::DdiBIo), h.pw_refs(Pw::DdiCIo),

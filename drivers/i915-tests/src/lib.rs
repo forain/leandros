@@ -37,6 +37,15 @@ pub mod disphw;
 #[path = "../../src/i915/sim.rs"]
 pub mod sim;
 
+#[path = "../../src/i915/sim_sink.rs"]
+pub mod sim_sink;
+
+#[path = "../../src/i915/dp_train.rs"]
+pub mod dp_train;
+
+#[path = "../../src/i915/dp.rs"]
+pub mod dp;
+
 #[path = "../../src/i915/dpll.rs"]
 pub mod dpll;
 
@@ -48,6 +57,9 @@ pub mod extpipe;
 
 #[cfg(test)]
 mod extpipe_tests;
+
+#[cfg(test)]
+mod dp_tests;
 
 #[cfg(test)]
 mod g3_tests {
