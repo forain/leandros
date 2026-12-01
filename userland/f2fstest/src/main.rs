@@ -74,6 +74,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"mmaporphan" => return orphan::mmaporphan(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
+            b"fsyncdur_write" => return orphan::fsyncdur_write(dir, true),
+            b"fsyncdur_bfree" => return orphan::fsyncdur_write(dir, false),
+            b"fsyncdur_verify" => return orphan::fsyncdur_verify(dir),
             b"mmapfault" => {
                 let d = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)

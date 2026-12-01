@@ -195,6 +195,29 @@ def main(argv):
     check("orphanreuse: fsck --strict-leaks", rc == 0, o.strip()[-300:])
     check("orphanreuse: fsck --strict-links", rc2 == 0, "")
 
+    # Phase 4 (lane fsyncbfree): fsync must make a new file durable (power cut
+    # right after it returns) and statfs f_bfree must show its blocks at once.
+    os.environ["LEANDROS_QEMU_EXTRA"] = (extra0 + f" -drive if=none,id=orphdisk,format=raw,file={img} -device {pci}").strip()
+    boot()
+    # Same check on the root f2fs, first thing after a fresh boot (lane flakeacct saw f_bfree unchanged here).
+    r = run("mkdir -p /root/fdb && /bin/f2fstest fsyncdur_bfree /root/fdb; echo RC=$?", 120)
+    check("fsyncdur: root f2fs bfree drops at fsync (fresh boot)", "FSYNCDUR_DONE" in r, r.strip()[-200:])
+    check("fsyncdur: mount", "MOUNT_OK" in mount())
+    run("( /bin/f2fstest fsyncdur_write /mnt/op > /tmp/fd.log 2>&1 & )", 20)
+    r = ""
+    for _ in range(12):
+        r = run("sleep 3; cat /tmp/fd.log", 30)
+        if "SYNCED" in r or "FAIL" in r:
+            break
+    check("fsyncdur: fsync + bfree dropped", "SYNCED" in r, r.strip()[-200:])
+    driver.cmd_stop()  # power cut right after fsync, no sync/umount
+    boot()
+    check("fsyncdur: remount", "MOUNT_OK" in mount())
+    r = run("/bin/f2fstest fsyncdur_verify /mnt/op; echo RC=$?", 120)
+    check("fsyncdur: data durable after power cut", "fsyncdur verify: PASS" in r, r.strip()[-200:])
+    run("umount /mnt/op", 120)
+    driver.cmd_stop()
+
     print("f2fsorphantest:", "PASS" if not fails else f"FAIL ({', '.join(fails)})", flush=True)
     return 0 if not fails else 1
 

@@ -121,3 +121,55 @@ pub unsafe fn holdorphan(dir: &[u8]) -> i32 {
     let ts = [60i64, 0i64];
     loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
 }
+
+fn pat(blk: usize) -> u8 { (blk as u8).wrapping_mul(7).wrapping_add(0x31) }
+
+/// `f2fstest fsyncdur write DIR` (lane fsyncbfree): write a 1 MiB file whose
+/// 4 KiB block `i` is filled with `pat(i)`, fsync it, then require statfs
+/// f_bfree to have dropped by ~256 blocks right after fsync (Linux
+/// valid_user_blocks counts a block from its allocation). Prints SYNCED and
+/// sleeps; the host test then powers the machine off and `fsyncdur verify`
+/// checks the contents after the next mount.
+pub unsafe fn fsyncdur_write(dir: &[u8], hold: bool) -> i32 {
+    let mut db = [0u8; 256];
+    let mut pb = [0u8; 256];
+    for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
+    let p = path(&mut pb, dir, b"fd", None);
+    let base = match crate::statfs_bfree(db.as_ptr()) { Some(v) => v, None => { out(b"FAIL fsyncdur statfs\n"); return 1; } };
+    let fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { out(b"FAIL fsyncdur open\n"); return 1; }
+    let mut buf = [0u8; 4096];
+    for i in 0..256 {
+        for b in buf.iter_mut() { *b = pat(i); }
+        if write(fd, buf.as_ptr(), 4096) != 4096 { out(b"FAIL fsyncdur write\n"); return 1; }
+    }
+    if leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize) != 0 { out(b"FAIL fsyncdur fsync\n"); return 1; }
+    let after = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
+    out(b"fsyncdur base="); out_dec(base); out(b" after="); out_dec(after); out(b"\n");
+    if after + 200 > base { out(b"FAIL fsyncdur bfree unchanged after fsync\n"); return 1; }
+    out(b"SYNCED\n");
+    if hold {
+        let ts = [60i64, 0i64];
+        loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+    }
+    close(fd);
+    unlink(p);
+    out(b"FSYNCDUR_DONE\n");
+    0
+}
+
+/// `f2fstest fsyncdur verify DIR`: after a power cut, the fsynced file must
+/// exist with all 1 MiB and the right bytes.
+pub unsafe fn fsyncdur_verify(dir: &[u8]) -> i32 {
+    let mut pb = [0u8; 256];
+    let p = path(&mut pb, dir, b"fd", None);
+    let fd = open(p, O_RDONLY, 0);
+    if fd < 0 { out(b"FAIL fsyncdur verify: file lost\n"); return 1; }
+    let mut buf = [0u8; 4096];
+    for i in 0..256 {
+        if read(fd, buf.as_mut_ptr(), 4096) != 4096 { out(b"FAIL fsyncdur verify: short file at block "); out_dec(i as u64); out(b"\n"); return 1; }
+        if buf.iter().any(|&b| b != pat(i)) { out(b"FAIL fsyncdur verify: bad data at block "); out_dec(i as u64); out(b"\n"); return 1; }
+    }
+    out(b"fsyncdur verify: PASS\n");
+    0
+}
