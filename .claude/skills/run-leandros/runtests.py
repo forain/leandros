@@ -512,6 +512,7 @@ SUITES = {
     # kvm-plan step 7a: unmodified QEMU -accel kvm inside the guest (aarch64 TCG, CONFIG_KVM=y, network for apk; opt-in, not in regress)
     "kvmqemu": ["host:kvmqemutest.py"],
     "kvmqemuv2": ["host:kvmqemutest.py"],
+    "kvmqemumig": ["host:kvmqemutest.py"],  # only the save/restore (migrate to a file and back) nested-guest case
     # lane kmodblk: a kexec'd kernel mounts root with VIRTIO_BLK=m (CONFIG_VIRTIO_BLK=m build only).
     "kexecblk": ["host:kexecblktest.py"],
     # lane kexecacpi: x86_64 ACPI tables in Reserved RAM above 2 GiB survive kexec (own boot, 6G + max-ram-below-4g=3G).
@@ -1288,6 +1289,8 @@ def main(argv):
             print("SKIP el2boot: need aarch64 under TCG (virtualization=on)")
             return 0
         os.environ["LEANDROS_VIRT"] = "1"
+    if "kvmqemumig" in suites:
+        os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "nitrox86" in suites:
