@@ -556,3 +556,102 @@ pub(super) fn sim_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
     }
     Some(Ok(()))
 }
+
+// ---------------------------------------------------------------------------
+// `i915.extout=1 i915.extpipe=1` on the real hardware: the same global KmsPipes
+// check/apply as `sim_*`, driving `EXT` through `KHw`. The CRTC objects, events
+// and fences are the `pipeb_stub` ones (a 60 Hz tick completes a flip event, it is
+// not tied to the pipe's vblank yet). An enable lights the pipe on a black buffer
+// (the self-test GGTT slot, all PTEs on one zeroed page); a flip writes the plane
+// surface address of the client's framebuffer (its pitch must equal hdisplay * 4).
+
+pub(super) fn sim_active() -> bool { SIM.lock().is_some() }
+
+pub(super) fn real_on() -> bool { opt("i915.extpipe") == Some(1) && opt("i915.extout") == Some(1) }
+
+static REAL_CUR: spin::Mutex<[Option<(usize, u32, u16, u16)>; 2]> = spin::Mutex::new([None, None]);
+/// (GGTT address of the black buffer, backing page, PTEs written).
+static BLACK: spin::Mutex<Option<(u64, u64, u64)>> = spin::Mutex::new(None);
+
+fn black_surf(size: u64) -> Option<u32> {
+    if size > super::kms::SLOT_BYTES { return None; }
+    let mut b = BLACK.lock();
+    if b.is_none() {
+        let gaddr = super::kms::selftest_slot()?;
+        let phys = crate::kenv::mm::buddy::alloc(0)? as u64;
+        let va = crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8;
+        // SAFETY: a freshly allocated page of ours.
+        unsafe { core::ptr::write_bytes(va, 0, 4096); }
+        super::kms::flush_for_display(phys, 4096);
+        *b = Some((gaddr, phys, 0));
+    }
+    let (gaddr, phys, mapped) = b.as_mut()?;
+    let pages = (size + 4095) / 4096;
+    while *mapped < pages { super::kms::gsm_write(*gaddr / 4096 + *mapped, super::hw::ggtt_pte(*phys)); *mapped += 1; }
+    Some(*gaddr as u32)
+}
+
+/// A client flip on real pipe `pipe` (1 = B, 2 = C): point plane 1 at the new surface.
+pub(super) fn real_flip(pipe: u32, token: u32) {
+    let m = super::kms::mmio();
+    if m.va == 0 { return; }
+    m.w(0x7019C + 0x1000 * pipe, token << 12);
+}
+
+fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
+    let (ddi, is_dp) = super::outputs::conn_ddi(conn)?;
+    if !(1..=2).contains(&ddi) { return None; }
+    let tm = timing_of(t);
+    let pi = super::outputs::port_info(ddi);
+    let pitch = (tm.hd * 4 + 255) & !255;
+    let surf = black_surf(pitch as u64 * tm.vd as u64)?;
+    let m = super::kms::mmio();
+    let req = HdmiReq {
+        pipe: pipe as u32 + 1, port: ddi as u32, t: tm, dvi: opt("i915.hdmi_dvi") != Some(0),
+        level: pi.and_then(|p| p.level), iboost: None, lane_rev: false, surf, pitch,
+        max_tmds_khz: pi.map_or(0, |p| p.max_tmds_khz), cdclk_khz: super::outputs::cdclk_khz(&m).unwrap_or(0), wide: tm.hd * 9 == tm.vd * 16,
+    };
+    if !is_dp { return Some((req, None)); }
+    Some((req, Some(dp_cfg(g, ddi, pi)?)))
+}
+
+pub(super) fn real_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
+    if !real_on() || SIM.lock().is_some() { return None; }
+    let m = super::kms::mmio();
+    if m.va == 0 { return Some(Err(crate::DriverError::NotFound)); }
+    let hw = KHw { m };
+    let g = Guard::new(&hw);
+    let x = EXT.lock();
+    for (pipe, e) in cfg.iter().enumerate() {
+        let Some((conn, t)) = e else { continue };
+        let Some((req, dp)) = real_req(&g, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        let r = match dp { Some(c) => x.check_dp(&g, &req, &c).map(|_| ()), None => x.check_hdmi(&g, &req).map(|_| ()) };
+        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+    }
+    Some(Ok(()))
+}
+
+pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
+    if !real_on() || SIM.lock().is_some() { return None; }
+    let m = super::kms::mmio();
+    if m.va == 0 { return Some(Err(crate::DriverError::NotFound)); }
+    let hw = KHw { m };
+    let g = Guard::new(&hw);
+    let mut x = EXT.lock();
+    let mut cur = REAL_CUR.lock();
+    for pipe in 0..2 {
+        let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
+        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; }
+    }
+    for pipe in 0..2 {
+        let Some((conn, t)) = cfg[pipe] else { continue };
+        if cur[pipe].is_some() { continue; }
+        let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
+        match r {
+            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); }
+            Err(e) => { ilog!("drm: extpipe: enable pipe {} failed: {:?}", pipe + 1, e); return Some(Err(crate::DriverError::Io)); }
+        }
+    }
+    Some(Ok(()))
+}
