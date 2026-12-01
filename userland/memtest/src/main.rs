@@ -3177,6 +3177,7 @@ unsafe fn test_asfree_reaper_close_body() -> bool {
 unsafe fn test_wait_memory_drift() -> bool {
     let name = b"wait_memory_drift\0";
     let before = ram_plus_cache_pages();
+    let (f0, c0, s0) = (free_ram() / PAGE, meminfo_kb(b"Cached:") / 4, meminfo_kb(b"Shmem:") / 4);
     let mut ok = true;
     for _ in 0..30 {
         let pid = fork();
@@ -3190,6 +3191,12 @@ unsafe fn test_wait_memory_drift() -> bool {
         drift = before.saturating_sub(ram_plus_cache_pages());
         tries += 1;
     }
+    let (f1, c1, s1) = (free_ram() / PAGE, meminfo_kb(b"Cached:") / 4, meminfo_kb(b"Shmem:") / 4);
+    for (l, a, b) in [(&b"  dbg free "[..], f0, f1), (&b" cached "[..], c0, c1), (&b" shmem "[..], s0, s1)] {
+        write(STDOUT_FILENO, l.as_ptr(), l.len()); print_dec(a);
+        write(STDOUT_FILENO, b"->".as_ptr(), 2); print_dec(b);
+    }
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     write(STDOUT_FILENO, b"  drift_pages=".as_ptr(), 14); print_dec(drift);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, ok && drift < 64)
