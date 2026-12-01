@@ -43,7 +43,7 @@ struct Hw {
 
 /// 0 = not tried, 1 = up, 2 = failed.
 static STATE: Mutex<u8> = Mutex::new(0);
-static HW: Mutex<Option<Hw>> = Mutex::new(None);
+static HW: sched::ksync::KMutex<Option<Hw>> = sched::ksync::KMutex::new(None);
 
 /// Bring the core up once (first open of the node). Idempotent; false = no usable hardware.
 pub fn init(serror: SerrorCheck) -> bool {

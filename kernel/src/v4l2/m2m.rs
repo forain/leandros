@@ -272,7 +272,8 @@ struct Ctx {
     reconf: Option<(u32, u32)>,
 }
 
-static CTXS: Mutex<Vec<Ctx>> = Mutex::new(Vec::new());
+/// A sleeping lock: a decode (which waits for the hardware interrupt) runs with it held.
+static CTXS: sched::ksync::KMutex<Vec<Ctx>> = sched::ksync::KMutex::new(Vec::new());
 
 fn find(l: &mut Vec<Ctx>, open: u32) -> Option<&mut Ctx> { l.iter_mut().find(|c| c.open == open) }
 

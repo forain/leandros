@@ -231,11 +231,12 @@ pub mod hw {
 
     /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.
     static PENDING: AtomicU32 = AtomicU32::new(0);
+    static STORM: AtomicBool = AtomicBool::new(false);
     static INTC_VA: AtomicUsize = AtomicUsize::new(0);
     /// `Some(irq)` once brought up.
     static UP: spin::Mutex<Option<bool>> = spin::Mutex::new(None);
     /// One decode job on the block at a time, whichever front-end submits it.
-    static JOB: spin::Mutex<()> = spin::Mutex::new(());
+    static JOB: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
     static WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
 
     extern "C" fn hevc_isr(_ctx: usize) -> crate::irq::IrqReturn {
@@ -245,6 +246,12 @@ pub mod hw {
         let got = ic & (IC_ACTIVE1_INT | IC_ACTIVE2_INT);
         if got == 0 { return crate::irq::IrqReturn::None; }
         wr(intc, 0, ic & !IC_SET_ZERO_MASK);
+        // A level line that stays asserted after the clear would storm this CPU (no timer tick):
+        // switch the interrupt enables off and let the waiter's register fallback see the status.
+        if rd(intc, 0) & (IC_ACTIVE1_INT | IC_ACTIVE2_INT) != 0 {
+            wr(intc, 0, rd(intc, 0) & !(IC_ACTIVE1_EN | IC_ACTIVE2_EN | IC_SET_ZERO_MASK));
+            STORM.store(true, Ordering::Release);
+        }
         PENDING.fetch_or(got, Ordering::Release);
         WQ.wake_all();
         crate::irq::IrqReturn::Handled
@@ -293,7 +300,7 @@ pub mod hw {
 
         fn wait_irq(&self, bit: u32, timeout_us: u64) -> bool {
             let t0 = now_us();
-            if self.irq {
+            if self.irq && !STORM.load(Ordering::Acquire) {
                 let deadline = sched::monotonic_ns().saturating_add(timeout_us.saturating_mul(1000));
                 WQ.wait_event_deadline(|| PENDING.load(Ordering::Acquire) & bit != 0, deadline);
                 if PENDING.fetch_and(!bit, Ordering::AcqRel) & bit != 0 { return true; }
@@ -318,6 +325,7 @@ pub mod hw {
         /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
             let _job = JOB.lock();
+            if !sched::irqctx::might_sleep() { serial_debug("[hevc] run() called where sleeping is not allowed\n"); }
             if disabled() { return Err(RunError::Disabled); }
             let n = plan.cmds.len() as u32;
             let ch = plan.ctb_height.max(1);

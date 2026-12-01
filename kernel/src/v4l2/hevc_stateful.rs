@@ -46,11 +46,11 @@ struct Shared {
     coeff: Option<DmaBuf>,
 }
 
-static HW: Mutex<Option<Shared>> = Mutex::new(None);
+static HW: sched::ksync::KMutex<Option<Shared>> = sched::ksync::KMutex::new(None);
 static HW_FAILED: AtomicBool = AtomicBool::new(false);
 static POOL: Mutex<Vec<DmaBuf>> = Mutex::new(Vec::new());
 /// Two decode sessions at a time (a `Sequencer` is ~250 KiB, so they are static).
-static SEQS: [Mutex<Sequencer>; 2] = [Mutex::new(Sequencer::new()), Mutex::new(Sequencer::new())];
+static SEQS: [sched::ksync::KMutex<Sequencer>; 2] = [sched::ksync::KMutex::new(Sequencer::new()), sched::ksync::KMutex::new(Sequencer::new())];
 static SEQ_USED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 fn ensure_hw() -> bool {
