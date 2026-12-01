@@ -27,13 +27,16 @@ $RM push "$T/zz-lapff.js" /usr/lib/firefox/defaults/pref/zz-lapff.js >/dev/null
 $RM run 'rm -rf /tmp/lapff; mkdir -p /tmp/lapff; chmod 777 /tmp/lapff; chmod 644 /tmp/lapff-vid.html /tmp/lapff-h264.mp4
  su leandro -c "env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 MOZ_CRASHREPORTER_DISABLE=1 MOZ_LOG=FFmpegVideo:5,PlatformDecoderModule:5,Dmabuf:3 MOZ_LOG_FILE=/tmp/lapff/moz.log nohup firefox '"${LAPFF_ARGS:-}"' '"${LAPFF_URL:-file:///tmp/lapff-vid.html}"' > /tmp/lapff/ff.log 2>&1 < /dev/null &"
  t=0; while [ $t -lt '"$WAIT"' ]; do grep -q "^LAPFF-END\|^LAPFF-SNAP-ERR" /tmp/lapff/ff.log 2>/dev/null && break; sleep 3; t=$((t+3)); done
+ cpus() { for p in /proc/[0-9]*; do c=$(cat $p/comm 2>/dev/null); case "$c" in *irefox*|*Content*|RDD*|GPU*|Utility*) set -- $(cut -d")" -f2 $p/stat 2>/dev/null); echo "${p#/proc/} $c $(( ${12:-0} + ${13:-0} ))";; esac; done; }
+ cpus > /tmp/lapff/cpu0; sleep 10; cpus > /tmp/lapff/cpu1; echo "cpu ticks over 10 s (100/s = one core)" > /tmp/lapff/cpu.txt; while read a b c d; do [ -n "$a" ] && { e=$(grep "^$a " /tmp/lapff/cpu1 | head -n 1); echo "$a $b $c -> $e"; }; done < /tmp/lapff/cpu0 >> /tmp/lapff/cpu.txt
  for p in /proc/[0-9]*; do c=$(cat $p/comm 2>/dev/null); case "$c" in *irefox*|*Content*|RDD*|Socket*|Utility*|Privileged*|WebExt*|Isolated*|forkserver|GPU*) echo "== ${p#/proc/} $c"; for tk in $p/task/*; do echo "  ${tk##*/} $(cat $tk/comm 2>/dev/null) wchan=$(cat $tk/wchan 2>/dev/null) sc=$(cat $tk/syscall 2>/dev/null | cut -c1-60)"; done;; esac; done > /tmp/lapff/threads.txt 2>&1
  for p in /proc/[0-9]*; do case "$(cat $p/comm 2>/dev/null)" in RDD*) echo "iHD maps: $(grep iHD_drv $p/maps | head -n 1 | cut -c1-120) | renderD fds: $(ls -l $p/fd 2>/dev/null | grep renderD | head -n 2)";; esac; done > /tmp/lapff/rdd-ihd.txt 2>&1
  cat /tmp/lapff/moz.log* > /tmp/lapff/moz.all 2>/dev/null; cp /tmp/lapff/ff.log /tmp/lapff/ff.copy' >/dev/null 2>&1
 $RM pull /tmp/lapff/ff.copy "$OUT/ff.log" >/dev/null 2>&1; $RM pull /tmp/lapff/moz.all "$OUT/moz.log" >/dev/null 2>&1
-$RM pull /tmp/lapff/threads.txt "$OUT/threads.txt" >/dev/null 2>&1; $RM pull /tmp/lapff/rdd-ihd.txt "$OUT/rdd-ihd.txt" >/dev/null 2>&1
+$RM pull /tmp/lapff/threads.txt "$OUT/threads.txt" >/dev/null 2>&1; $RM pull /tmp/lapff/cpu.txt "$OUT/cpu.txt" >/dev/null 2>&1; $RM pull /tmp/lapff/rdd-ihd.txt "$OUT/rdd-ihd.txt" >/dev/null 2>&1
 echo "out: $OUT"
 grep -a "^LAPFF-SNAP\|^LAPFF-FEATURES\|^LAPFF-ADAPTER\|^LAPFF-ERR" "$OUT/ff.log" | cut -c1-600
 grep -a "^LAPFF-HWV" "$OUT/ff.log" | sed -n '3p;$p'
+cat "$OUT/cpu.txt" 2>/dev/null
 echo "rdd iHD maps: $(cat $OUT/rdd-ihd.txt 2>/dev/null | tr '\n' ' ')"
 grep -a -i -E "VA-API|vaapi|hwaccel|Using .* decoder|HW.*decod" "$OUT/moz.log" 2>/dev/null | cut -c1-200 | sort | uniq -c | head -8
