@@ -1946,8 +1946,16 @@ unsafe fn test_tmpfs_enospc() -> bool {
     if p >= 0 { close(p); }
     close(fd);
     ok = ok && unlink(path) == 0;
-    let after = tmp_bfree().unwrap_or(0);
-    ok = ok && after + 16 >= before;
+    // Other processes create/remove small /tmp files meanwhile (before/after is not
+    // an exact quantity); the leak this guards is the whole file (~512k pages), so
+    // allow 1 MiB and let a late free settle.
+    let mut after = tmp_bfree().unwrap_or(0);
+    for _ in 0..20 {
+        if after + 256 >= before { break; }
+        usleep(250_000);
+        after = tmp_bfree().unwrap_or(0);
+    }
+    ok = ok && after + 256 >= before;
     if !ok {
         puts(b"tmpfs_enospc detail follows (errno, MiB written, bfree before/full/after)\0".as_ptr());
         print_num(errno as u64); print_num((written >> 20) as u64);

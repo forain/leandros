@@ -82,7 +82,10 @@ def main():
             print(f"WDOG lines: {len(wl)} (pid=0 dead-tick/host-steal: {len(p0)}, pid!=0: {len([l for l in wl if re.search(r'pid=[1-9]', l)])})")
             for l in wl[:12]: print("  " + l[:220])
             keep = os.path.join(out, "serial.log"); open(keep, "w").write(log); print("serial log kept: " + keep)
-        if "spinfw: start" not in log:
+        # The kernel's ktest lines go straight to the UART (no console lock) and a "start"
+        # line can be lost in boot-time output; a "N polls" line (every 30 s) proves the
+        # thread ran, so that is the evidence, not the one-shot start line.
+        if "spinfw: start" not in log and not re.search(r"spinfw: \d+ polls", log):
             ok = False; print("FAIL: the spinfw knob never started")
     finally:
         drv("stop", timeout=60)

@@ -44,7 +44,11 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
     let mut now = 0;
     for _ in 0..30 {
         now = crate::statfs_bfree(d).unwrap_or(0);
-        if now + 8 >= base {
+        // Background writers on the same volume (klogpersist's 10 s fsync appends to
+        // /var/log/klog.persist, node/dnode blocks) legitimately move valid blocks by
+        // a few dozen; a leak of the mapped file is 256 blocks (checked above: held+200
+        // <= base), so 64 still catches it.
+        if now + 64 >= base {
             out(b"PASS mmaporphan\n");
             return 0;
         }
