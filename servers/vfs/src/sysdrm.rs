@@ -38,7 +38,7 @@ pub struct Conn {
     pub connected: bool,
     pub nmodes: usize,
     /// width, height, Hz
-    pub modes: [(u32, u32, u32); 17],
+    pub modes: [(u32, u32, u32); 32],
     pub edid: [u8; 1024],
     pub edid_len: usize,
 }
