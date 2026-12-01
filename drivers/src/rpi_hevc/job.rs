@@ -628,17 +628,7 @@ pub fn build_plan(sps: &Sps, pps: &Pps, dpb: &[DpbEntry], scaling: Option<&Scali
     })
 }
 
-/// Size sizing helper (Linux `hevc_d_round_up_size`): 3 or 4 times a power of two.
-pub fn round_up_size(x: usize) -> usize {
-    let n = if x < 256 { 8 } else { (usize::BITS - 1 - x.leading_zeros()) as usize };
-    if x >= (3usize << n) { 4usize << n } else { 3usize << n }
-}
-
-/// Phase-1 write buffers for a picture of `w` x `h` luma samples: `(pu_bytes, coeff_bytes)`.
-pub fn pu_coeff_sizes(w: u32, h: u32) -> (usize, usize) {
-    let w = if w == 0 { 1920 } else { w.min(4096) } as usize;
-    let h = if h == 0 { 1088 } else { h.min(4096) } as usize;
-    (round_up_size(w * h / 4), round_up_size(w * h))
-}
+pub use super::sizing::{pu_coeff_sizes, round_up_size};
+pub fn sizing_colmv(w: u32, h: u32) -> usize { super::sizing::colmv_picsize(w, h) }
 
 include!("prob_table.in");
