@@ -174,23 +174,26 @@ impl Vm {
         for i in 0..KVM_MAX_VCPUS as usize {
             if let Some(v) = self.vcpu(i) { if let Some(r) = v.ring.as_ref() { cleared += r.collect_reset(&mut ents) as isize; } }
         }
+        // Resolve the runs to IPA ranges first: the slot table is never taken under `s2`.
+        // A stale entry (slot gone, no longer logging, or beyond the slot) is dropped, as Linux.
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (slot, first, cnt) in ::kvm::dirtyring::coalesce(&mut ents) {
+            if slot >> 16 != 0 || slot as usize >= KVM_NR_MEMSLOTS as usize { continue; }
+            let Some(sl) = self.slots.lock().get(slot as usize) else { continue };
+            if !sl.logging() || first >= sl.pages() { continue; }
+            ranges.push((sl.gpa + (first << 12), cnt.min(sl.pages() - first) << 12));
+        }
         let mut n = 0;
         let (mut lo, mut hi) = (u64::MAX, 0u64);
         {
             let mut s2 = self.s2.lock();
-            for (slot, first, cnt) in ::kvm::dirtyring::coalesce(&mut ents) {
-                // A stale entry (slot gone, or no longer logging, or beyond the slot) is dropped, as Linux.
-                if slot >> 16 != 0 || slot as usize >= KVM_NR_MEMSLOTS as usize { continue; }
-                let Some(sl) = self.slots.lock().get(slot as usize) else { continue };
-                if !sl.logging() || first >= sl.pages() { continue; }
-                let cnt = cnt.min(sl.pages() - first);
-                let (a, len) = (sl.gpa + (first << 12), cnt << 12);
+            for &(a, len) in &ranges {
                 n += s2.write_protect_range(a, len);
-                self.dstats.wp_batches.fetch_add(1, Ordering::Relaxed);
                 lo = lo.min(a);
                 hi = hi.max(a + len);
             }
         }
+        self.dstats.wp_batches.fetch_add(ranges.len() as u64, Ordering::Relaxed);
         self.dstats.wp_pages.fetch_add(n as u64, Ordering::Relaxed);
         self.dstats.ring_resets.fetch_add(cleared as u64, Ordering::Relaxed);
         if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), lo, hi - lo); } }
