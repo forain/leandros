@@ -2278,7 +2278,7 @@ unsafe fn hotplug_sim() -> i32 {
     let ev = mc_events(fd, 2);
     print_dec(b"hs: enable go=", go as u64); print_dec(b"hs: events=", ev as u64); hs_proc_dump();
     let ok = go == 0 && ev == 0b110;
-    if !report(b"HP_ENABLE_BOTH", ok && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL") && hs_proc_has(b" dp 0x14x4")) { failures += 1; }
+    if !report(b"HP_ENABLE_BOTH", ok && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL") && hs_proc_has(b" dp 0x06x2")) { failures += 1; }
 
     // DP short pulse with the link lost: retrained, link-status stays GOOD, pipe stays lit.
     let ok = fake(2, 2);

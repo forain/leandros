@@ -523,6 +523,7 @@ pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
     let st = g.as_mut()?;
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
+        if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
         let Some((req, dp)) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let guard = Guard::new(&st.hw);
         let r = match dp { Some(c) => st.x.check_dp(&guard, &req, &c).map(|_| ()), None => st.x.check_hdmi(&guard, &req).map(|_| ()) };
