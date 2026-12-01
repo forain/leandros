@@ -1,12 +1,16 @@
 //! Host tests for the HDMI probe. `decode.rs` is included verbatim, so these
 //! exercise exactly the code the kernel runs.
 
+#[path = "../../src/edid_len.rs"]
+mod edid_len;
+
 #[path = "../../src/hdmi_probe/decode.rs"]
 pub mod decode;
 
 #[cfg(test)]
 mod tests {
     use super::decode::*;
+    use super::edid_len::edid_total_len;
 
     /// Encodes a mode the way Linux `vc5_hdmi_set_timings` does (progressive, pixel_rep 1).
     fn encode(hd: u32, hss: u32, hse: u32, ht: u32, vd: u32, vss: u32, vse: u32, vt: u32, hpos: bool, vpos: bool) -> (u32, u32, u32, u32) {
@@ -127,6 +131,28 @@ mod tests {
         b[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
         b[126] = ext;
         b
+    }
+
+    #[test]
+    fn edid_total_len_blocks() {
+        // base block only, zero-padded to the virtio 1024-byte field
+        let mut v = [0u8; 1024];
+        v[..128].copy_from_slice(&edid_base(0));
+        assert_eq!(edid_total_len(&v), Some(128));
+        // one extension block (QEMU's 256-byte EDID)
+        v[..128].copy_from_slice(&edid_base(1));
+        assert_eq!(edid_total_len(&v), Some(256));
+        // three extensions = 512 bytes (more than the old 256-byte limit)
+        v[..128].copy_from_slice(&edid_base(3));
+        assert_eq!(edid_total_len(&v), Some(512));
+        // a truncated delivery keeps whole blocks only
+        assert_eq!(edid_total_len(&v[..300]), Some(256));
+        // extension count above the delivered data is clamped
+        v[..128].copy_from_slice(&edid_base(255));
+        assert_eq!(edid_total_len(&v), Some(1024));
+        // bad header / short
+        assert_eq!(edid_total_len(&[0u8; 256]), None);
+        assert_eq!(edid_total_len(&v[..100]), None);
     }
 
     #[test]

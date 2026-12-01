@@ -3810,7 +3810,10 @@ impl VirtioGpuDevice {
         if u32::from_le_bytes(resp.get(0..4)?.try_into().ok()?) != VIRTIO_GPU_RESP_OK_EDID { return None; }
         let size = u32::from_le_bytes(resp.get(24..28)?.try_into().ok()?) as usize;
         let e = resp.get(32..32 + size.min(1024))?;
-        if e.len() >= 128 && e[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] { Some(e.to_vec()) } else { None }
+        // Only the real blocks (base + extensions), not the zero padding of the
+        // 1024-byte response field, as Linux's edid blob and sysfs `edid`.
+        let n = crate::edid_len::edid_total_len(e)?;
+        Some(e[..n].to_vec())
     }
 }
 
