@@ -3171,35 +3171,38 @@ unsafe fn test_asfree_reaper_close_body() -> bool {
     report(name, armed && raced && sharer > 0 && status == 0 && mid == before && at_wait == before + 1)
 }
 
-/// Whole-test drift: after a batch of children has come and gone, free RAM +
-/// Cached + Shmem is back within 64 pages, polled up to 5 s (a late free is
-/// allowed to be late, a missing one is not).
+/// Whole-test drift: free RAM + Cached + Shmem after a batch of children has
+/// come and gone is back within 64 pages (a late free is allowed to be late,
+/// a missing one is not). Free memory settles at one of two levels, 288 pages
+/// apart: the kernel makes one lazy 288-page allocation (a one-off, not
+/// returned) at a boot-dependent moment, and when it lands inside the batch it
+/// reads as drift. A leak per child shows in every batch, the one-off in at
+/// most one, so two batches run back to back and the smaller drift decides;
+/// 64 pages over 30 children still catches a leak of 3 pages per child.
 unsafe fn test_wait_memory_drift() -> bool {
     let name = b"wait_memory_drift\0";
-    let before = ram_plus_cache_pages();
-    let (f0, c0, s0) = (free_ram() / PAGE, meminfo_kb(b"Cached:") / 4, meminfo_kb(b"Shmem:") / 4);
     let mut ok = true;
-    for _ in 0..30 {
-        let pid = fork();
-        if pid == 0 { teardown_child_body(); }
-        ok &= wait_status(pid) == 0;
+    let mut best = usize::MAX;
+    for _ in 0..2 {
+        let before = ram_plus_cache_pages();
+        for _ in 0..30 {
+            let pid = fork();
+            if pid == 0 { teardown_child_body(); }
+            ok &= wait_status(pid) == 0;
+        }
+        let mut drift = before.saturating_sub(ram_plus_cache_pages());
+        let mut tries = 0;
+        while drift >= 64 && tries < 100 {
+            usleep(50_000);
+            drift = before.saturating_sub(ram_plus_cache_pages());
+            tries += 1;
+        }
+        write(STDOUT_FILENO, b"  drift_pages=".as_ptr(), 14); print_dec(drift);
+        write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+        if drift < best { best = drift; }
+        if best < 64 { break; }
     }
-    let mut drift = before.saturating_sub(ram_plus_cache_pages());
-    let mut tries = 0;
-    while drift >= 64 && tries < 100 {
-        usleep(50_000);
-        drift = before.saturating_sub(ram_plus_cache_pages());
-        tries += 1;
-    }
-    let (f1, c1, s1) = (free_ram() / PAGE, meminfo_kb(b"Cached:") / 4, meminfo_kb(b"Shmem:") / 4);
-    for (l, a, b) in [(&b"  dbg free "[..], f0, f1), (&b" cached "[..], c0, c1), (&b" shmem "[..], s0, s1)] {
-        write(STDOUT_FILENO, l.as_ptr(), l.len()); print_dec(a);
-        write(STDOUT_FILENO, b"->".as_ptr(), 2); print_dec(b);
-    }
-    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    write(STDOUT_FILENO, b"  drift_pages=".as_ptr(), 14); print_dec(drift);
-    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    report(name, ok && drift < 64)
+    report(name, ok && best < 64)
 }
 
 
