@@ -17,6 +17,7 @@
 //! netctl forget SSID|UUID              remove a saved profile, reload (W)
 //! netctl reload                        re-read the profile slots (W)
 //! netctl watch [--no-snapshot] [--for S] [--stamp]  print events as they arrive (--stamp: quietly record connects in timestamp_s)
+//! netctl duid                         DHCPv6 client DUID persistence (root): apply /var/lib/dhcp6/duid, else save the generated one
 //! ```
 //!
 //! (W): needs a write-capable open, i.e. root or the `netdev` group.
@@ -37,7 +38,7 @@ use netctl_abi::profiles::Profile;
 use netctl_abi::*;
 
 fn usage() -> i32 {
-    eprintln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget SSID|UUID|forget-sae SSID|UUID|reload|watch [--no-snapshot] [--for S] [--stamp]]");
+    eprintln!("usage: netctl [status|ifaces|scan [IF]|bss [IF]|connect SSID [PASS] [--if IF] [--bssid MAC] [--hidden] [--akm A]|connect --uuid UUID|disconnect [IF] [--keep-auto]|up IF|metric IF N|default|radio on|off [IF]|profiles|save SSID [PASS] [--prio N] [--hidden] [--no-auto]|forget SSID|UUID|forget-sae SSID|UUID|reload|duid|watch [--no-snapshot] [--for S] [--stamp]]");
     2
 }
 
@@ -539,6 +540,68 @@ fn watch(show_snapshot: bool, secs: u64, stamp: bool) -> i32 {
     }
 }
 
+const DUID_SYSCTL: &[u8] = b"/proc/sys/net/ipv6/dhcp6_duid\0";
+const DUID_DIR: &[u8] = b"/var/lib/dhcp6\0";
+const DUID_FILE: &[u8] = b"/var/lib/dhcp6/duid\0";
+const DUID_TMP: &[u8] = b"/var/lib/dhcp6/duid.tmp\0";
+
+fn read_small(path: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+    let fd = sys_open(path, O_RDONLY | O_CLOEXEC)?;
+    let r = sys_read(fd, out);
+    sys_close(fd);
+    r
+}
+/// The hex text of `b` without whitespace; None unless it is an even, 3..=130 octet hex DUID.
+fn duid_hex(b: &[u8]) -> Option<&[u8]> {
+    let mut s = b;
+    while let Some((&l, r)) = s.split_last() { if l.is_ascii_whitespace() { s = r } else { break } }
+    if s.len() % 2 != 0 || s.len() < 6 || s.len() > 260 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return None; }
+    Some(s)
+}
+
+/// Boot step: the DHCPv6 DUID is persisted like systemd-networkd / dhcpcd do. A valid
+/// `/var/lib/dhcp6/duid` is handed to the net server; otherwise the DUID-LL it generated from the
+/// first NIC is written there (0644, tmp + rename). Exit 0 when the two agree afterwards.
+unsafe fn duid() -> i32 {
+    let mut fb = [0u8; 300];
+    let saved = match read_small(DUID_FILE, &mut fb) { Ok(n) => duid_hex(&fb[..n]).map(|h| h.to_ascii_lowercase_vec()), Err(_) => None };
+    if let Some(h) = saved {
+        let mut line = h.clone();
+        line.push(b'\n');
+        let fd = match sys_open(DUID_SYSCTL, O_WRONLY | O_CLOEXEC) { Ok(f) => f, Err(e) => return fail("open dhcp6_duid", e) };
+        let r = sys_write(fd, &line);
+        sys_close(fd);
+        return match r { Ok(_) => 0, Err(e) => fail("set dhcp6_duid", e) };
+    }
+    // Nothing saved: wait for the net server to name a DUID (a NIC has to exist), then save it.
+    let mut cur = alloc::vec::Vec::new();
+    for _ in 0..300 {
+        let mut b = [0u8; 300];
+        if let Ok(n) = read_small(DUID_SYSCTL, &mut b) { if let Some(h) = duid_hex(&b[..n]) { cur = h.to_ascii_lowercase_vec(); break; } }
+        // The net server names its DUID when it first looks (a /proc/net/dhcp6 read does).
+        let mut junk = [0u8; 64];
+        let _ = read_small(b"/proc/net/dhcp6\0", &mut junk);
+        sleep_ms(100);
+    }
+    if cur.is_empty() { return fail("dhcp6_duid", ENODEV); }
+    cur.push(b'\n');
+    leandros_libc::mkdir(b"/var\0".as_ptr(), 0o755);
+    leandros_libc::mkdir(b"/var/lib\0".as_ptr(), 0o755);
+    leandros_libc::mkdir(DUID_DIR.as_ptr(), 0o755);
+    let fd = leandros_libc::open(DUID_TMP.as_ptr(), O_WRONLY | O_TRUNC | O_CLOEXEC | 0o100, 0o644);
+    if fd < 0 { return fail("create duid", -fd); }
+    let mut off = 0;
+    while off < cur.len() {
+        match sys_write(fd, &cur[off..]) { Ok(0) | Err(_) => { sys_close(fd); return fail("write duid", 5); } Ok(n) => off += n }
+    }
+    let _ = sys_fsync(fd);
+    sys_close(fd);
+    if leandros_libc::rename(DUID_TMP.as_ptr(), DUID_FILE.as_ptr()) != 0 { return fail("rename duid", 5); }
+    0
+}
+trait LowerHex { fn to_ascii_lowercase_vec(&self) -> alloc::vec::Vec<u8>; }
+impl LowerHex for [u8] { fn to_ascii_lowercase_vec(&self) -> alloc::vec::Vec<u8> { self.iter().map(|c| c.to_ascii_lowercase()).collect() } }
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     let argc = argc as usize;
@@ -592,6 +655,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Some(b"off") => simple_if_cmd(argc, argv, Some(false)),
             _ => usage(),
         },
+        b"duid" => duid(),
         b"reload" => reload(),
         b"profiles" => profiles(),
         b"save" => save(argc, argv),

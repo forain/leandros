@@ -1538,3 +1538,30 @@ pub fn bind_port_allowed(pid: u32, ns: NsId, port: u16) -> bool {
     let k = netctl_find(b"ipv4/ip_unprivileged_port_start").unwrap();
     port as u32 >= netctl_get(ns, k) || crate::caps::pid_capable_in(pid, owner_userns(2, ns), 10)
 }
+
+/// DHCPv6 client DUID (RFC 8415 11), global like Linux's one per host: the net server's
+/// `/proc/sys/net/ipv6/dhcp6_duid` channel. Userland (`netctl duid`) sets it from
+/// `/var/lib/dhcp6/duid` at boot; when nothing set it the net server stores a DUID-LL of the
+/// first NIC (by name) here, which userland then persists. Empty = none yet.
+pub const DUID_MAX: usize = 130;
+static DHCP6_DUID: spin::Mutex<([u8; DUID_MAX], usize)> = spin::Mutex::new(([0; DUID_MAX], 0));
+/// The current client DUID (empty slice length 0 when unset).
+pub fn dhcp6_duid() -> ([u8; DUID_MAX], usize) { *DHCP6_DUID.lock() }
+/// Set (or, with an empty slice, clear) the client DUID; false when longer than 130 octets (RFC 8415 11.1).
+pub fn set_dhcp6_duid(d: &[u8]) -> bool {
+    if d.len() > DUID_MAX { return false; }
+    let mut g = DHCP6_DUID.lock();
+    g.0 = [0; DUID_MAX];
+    g.0[..d.len()].copy_from_slice(d);
+    g.1 = d.len();
+    true
+}
+/// Store `d` only when no DUID is set yet; true when it is the one in force afterwards.
+pub fn dhcp6_duid_default(d: &[u8]) -> bool {
+    let mut g = DHCP6_DUID.lock();
+    if g.1 != 0 { return false; }
+    if d.len() > DUID_MAX { return false; }
+    g.0[..d.len()].copy_from_slice(d);
+    g.1 = d.len();
+    true
+}

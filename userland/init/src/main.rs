@@ -608,6 +608,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     vconsole_setup();
 
     spawn_netctl_stamper();
+    spawn_dhcp6_duid();
     if daemon_wanted(4) { daemon_start(4); }
     start_bthid_early();
 
@@ -1142,6 +1143,22 @@ unsafe fn sshd_wanted() -> bool {
 /// boots). Only started when the kernel exposes /dev/netctl; not waited for.
 unsafe fn spawn_netctl_stamper() {
     if daemon_wanted(2) { daemon_start(2); }
+}
+
+/// DHCPv6 DUID persistence (`netctl duid`): hands /var/lib/dhcp6/duid to the net server, or saves
+/// the DUID-LL it generated. A one-shot child, not waited for (it may wait for the first NIC).
+unsafe fn spawn_dhcp6_duid() {
+    if !exists(b"/bin/netctl\0") { return; }
+    let pid = fork();
+    if pid == 0 {
+        setsid();
+        let path = b"/bin/netctl\0";
+        let a1 = b"duid\0";
+        let argv: [*const u8; 3] = [path.as_ptr(), a1.as_ptr(), core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        exit(127);
+    }
 }
 
 unsafe fn spawn_netctl_watch() -> i32 {
