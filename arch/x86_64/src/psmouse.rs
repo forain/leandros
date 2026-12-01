@@ -329,7 +329,10 @@ unsafe fn setup_port(forced: Option<u8>) -> Result<u8, &'static str> {
         // Linux trackpoint_detect: Read Secondary ID (0xE1) answers {firmware id (bit 0 set),
         // variant}; a plain mouse does not ACK it or answers without the magic bit.
         let mut r = [0u8; 2];
-        if aux_cmd(0xE1, None, &mut r) && r[0] & 1 != 0 && (1..=6).contains(&r[1]) {
+        let ok = aux_cmd(0xE1, None, &mut r);
+        log("[PSMOUSE] TrackPoint probe E1: "); log(if ok { "ok " } else { "no reply " });
+        hex(r[0] as u32, 2); log(" "); hex(r[1] as u32, 2); log("\n");
+        if ok && r[0] & 1 != 0 && (1..=6).contains(&r[1]) {
             tp = r[1];
             log("[PSMOUSE] TrackPoint: firmware 0x"); hex(r[0] as u32, 2); log(", variant "); dec(tp as u32); log("\n");
             pm::set_trackpoint(port() as usize, tp);
