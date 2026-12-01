@@ -69,7 +69,8 @@ pub fn run(delay_s: u64) {
     sched::kthread::sleep_ns(200_000_000);
     let moves = mid.1 - before.1;
     if moves < 290 { fail.push(format!("only {} of 300 interior moves were POS0 writes", moves)); }
-    if mid.0 - before.0 > 3 { fail.push(format!("{} lists built during interior moves (full redraws)", mid.0 - before.0)); }
+    // The compositor's own cursor commits (image switch, its position writes) also build lists; 300 moves of ours must not.
+    if mid.0 - before.0 > 15 { fail.push(format!("{} lists built during interior moves (full redraws)", mid.0 - before.0)); }
     log(&format!("[pikms] planetest after edge walk: {}\n", stat()));
     cursor_hide();
     let _ = overlay_set(0, None);
