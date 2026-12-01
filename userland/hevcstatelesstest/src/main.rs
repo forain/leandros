@@ -165,8 +165,13 @@ unsafe fn set_ctrls(fd: c_int, req_fd: i32, ctrls: &mut [(u32, &mut [u8])]) -> c
     for (i, (id, buf)) in ctrls.iter_mut().enumerate() {
         let o = i * 20;
         p32(&mut arr, o, *id);
-        p32(&mut arr, o + 4, buf.len() as u32);
-        p64(&mut arr, o + 12, buf.as_mut_ptr() as u64);
+        if *id == CID_DECODE_MODE || *id == CID_START_CODE {
+            // Plain menu controls carry the value inline (size 0), not a pointer.
+            p32(&mut arr, o + 12, g32(buf, 0));
+        } else {
+            p32(&mut arr, o + 4, buf.len() as u32);
+            p64(&mut arr, o + 12, buf.as_mut_ptr() as u64);
+        }
     }
     let mut h = [0u8; 32];
     p32(&mut h, 0, if req_fd >= 0 { WHICH_REQUEST_VAL } else { 0 });
