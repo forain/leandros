@@ -95,6 +95,9 @@ pub mod kms_v3d;
 pub mod hvs_plane;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
 pub mod v3d_scanout;
+/// Pi 5 display driver, phase A "adopt" (`pi.kms=1`, default off): HVS lists + pixelvalve vblank.
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
+pub mod pi_kms;
 pub mod v3d_class;
 pub mod vector_font;
 pub mod glyphs;
@@ -371,7 +374,7 @@ pub mod wifi_mgr;
 /// `/proc/leandros_hvs` text (Pi 5 HVS flip path counters).
 pub fn hvs_stats_text(out: &mut alloc::string::String) {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
-    hvs_plane::stats::text(out);
+    { hvs_plane::stats::text(out); pi_kms::proc::text(out); }
     #[cfg(not(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core")))]
     out.push_str("hvs: not built (needs aarch64 rpi5 v3d-core)\n");
 }
