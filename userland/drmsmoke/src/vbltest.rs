@@ -270,7 +270,7 @@ pub unsafe fn run(path: &[u8]) -> u32 {
     if pid > 0 { waitpid(pid, &mut st, 0); }
     report(b"vbl_wait_eintr", pid > 0 && r == Err(EINTR) && dt >= 100 && dt < 2000, &mut f);
 
-    seqtest(fd, &mut f);
+    seqtest(fd, 1, &mut f);
 
     // The 3 s timeout (EBUSY).
     let t = mono_ms();
@@ -312,52 +312,54 @@ fn read_seq_ev(fd: c_int, ms: i32) -> Option<(u32, u32, u64, i64, u64)> {
     Some((u32_at(0), u32_at(4), u64_at(8), u64_at(16) as i64, u64_at(24)))
 }
 
-/// CRTC_GET_SEQUENCE / CRTC_QUEUE_SEQUENCE (lane i915seq) on CRTC object id 1.
-unsafe fn seqtest(fd: c_int, f: &mut u32) {
-    let g0 = get_seq(fd, 1);
+/// CRTC_GET_SEQUENCE / CRTC_QUEUE_SEQUENCE (lane i915seq) on CRTC object id `crtc` (1 = A);
+/// the reference-count checks read the `vblank:` stats line, CRTC A only.
+pub unsafe fn seqtest(fd: c_int, crtc: u32, f: &mut u32) {
+    let g0 = get_seq(fd, crtc);
     report(b"seq_get_active", matches!(g0, Ok(g) if g.active == 1 && g.sequence_ns > 0), f);
     let s0 = g0.map_or(0, |g| g.sequence);
     let t = mono_ms();
     while mono_ms() - t < 60 {}
-    let g1 = get_seq(fd, 1);
+    let g1 = get_seq(fd, crtc);
     report(b"seq_get_advances", matches!(g1, Ok(g) if g.sequence > s0 && g.sequence_ns > g0.map_or(0, |x| x.sequence_ns)), f);
     report(b"seq_get_bad_crtc_einval", matches!(get_seq(fd, 0x7777), Err(EINVAL)), f);
-    report(b"seq_refs_released_get", stat(b"refs").map_or(true, |r| r == 0), f);
+    report(b"seq_refs_released_get", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
 
     // Relative queue: the event comes at the target with user_data, time and 64-bit sequence.
-    let cur = get_seq(fd, 1).map_or(0, |g| g.sequence);
-    let q = queue_seq(fd, 1, SEQ_RELATIVE, 2, 0xABCD_1234_5678);
+    let cur = get_seq(fd, crtc).map_or(0, |g| g.sequence);
+    let q = queue_seq(fd, crtc, SEQ_RELATIVE, 2, 0xABCD_1234_5678);
     report(b"seq_queue_relative_reply", matches!(q, Ok(r) if r.sequence >= cur + 2 && r.sequence <= cur + 4), f);
     let tgt = q.map_or(0, |r| r.sequence);
     report(b"seq_queue_event_pending_not_early", !readable_now(fd, 0), f);
     let ev = read_seq_ev(fd, 1000);
     report(b"seq_event_delivered", matches!(ev, Some((3, 32, 0xABCD_1234_5678, ns, sq)) if ns > 0 && sq >= tgt && sq <= tgt + 2), f);
-    report(b"seq_refs_released_queue", stat(b"refs").map_or(true, |r| r == 0), f);
+    report(b"seq_refs_released_queue", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
 
     // Absolute target in the past with NEXT_ON_MISS: moved to the next vblank.
-    let cur = get_seq(fd, 1).map_or(0, |g| g.sequence);
-    let q = queue_seq(fd, 1, SEQ_NEXT_ON_MISS, cur.wrapping_sub(5), 7);
+    let cur = get_seq(fd, crtc).map_or(0, |g| g.sequence);
+    let q = queue_seq(fd, crtc, SEQ_NEXT_ON_MISS, cur.wrapping_sub(5), 7);
     report(b"seq_next_on_miss_reply", matches!(q, Ok(r) if r.sequence == cur + 1 || r.sequence == cur + 2), f);
     let ev = read_seq_ev(fd, 1000);
     report(b"seq_next_on_miss_event", matches!(ev, Some((3, 32, 7, _, sq)) if sq >= cur + 1), f);
 
     // Bad flags / CRTC: EINVAL; two events come in order.
-    report(b"seq_queue_bad_flags_einval", queue_seq(fd, 1, 4, 1, 0).is_err(), f);
+    report(b"seq_queue_bad_flags_einval", queue_seq(fd, crtc, 4, 1, 0).is_err(), f);
     report(b"seq_queue_bad_crtc_einval", queue_seq(fd, 0x7777, SEQ_RELATIVE, 1, 0).is_err(), f);
-    let a = queue_seq(fd, 1, SEQ_RELATIVE, 1, 11);
-    let b = queue_seq(fd, 1, SEQ_RELATIVE, 3, 22);
+    let a = queue_seq(fd, crtc, SEQ_RELATIVE, 1, 11);
+    let b = queue_seq(fd, crtc, SEQ_RELATIVE, 3, 22);
     let e1 = read_seq_ev(fd, 1000);
     let e2 = read_seq_ev(fd, 1000);
     report(b"seq_two_events_ordered", a.is_ok() && b.is_ok() && matches!((e1, e2), (Some((3, _, 11, _, s1)), Some((3, _, 22, _, s2))) if s2 > s1), f);
-    report(b"seq_refs_released_events", stat(b"refs").map_or(true, |r| r == 0), f);
+    report(b"seq_refs_released_events", (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
 
     // A queued event of a closing open is dropped with its reference.
+    if crtc != 1 { return; }
     let fd2 = open(b"/dev/dri/card0\0".as_ptr(), 2);
     if fd2 >= 0 {
         let r = queue_seq(fd2, 1, SEQ_RELATIVE, 1000, 99);
         let held = stat(b"refs").unwrap_or(0) >= 1;
         close(fd2);
-        report(b"seq_close_cleanup", r.is_ok() && held && stat(b"refs").map_or(true, |r| r == 0), f);
+        report(b"seq_close_cleanup", r.is_ok() && held && (crtc != 1 || stat(b"refs").map_or(true, |r| r == 0)), f);
     } else {
         report(b"seq_close_cleanup", false, f);
     }
