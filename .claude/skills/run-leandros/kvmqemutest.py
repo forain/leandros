@@ -196,6 +196,9 @@ while [ $r -le 2 ]; do
   rm -f mon.sock
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || echo "ROUND $r: NO PROGRESS after restore"
+  echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
+  tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
+  head -n 4 s$r.log.err | cut -c1-200 | while read l; do echo "ROUND $r: stderr: $l"; done
   echo "ROUND $r: before=$base after=$(lastn s$r.log)"
   grep -a '^TICK' s$r.log | tail -n 3
   echo "ROUND_PINGFAIL: $(grep -a -c 'ping=fail' s$r.log)"
@@ -205,8 +208,8 @@ while [ $r -le 2 ]; do
 done
 mon quit >/dev/null; wait
 echo "ERRS: $(cat s*.log.err | grep -a -i 'error\|fail' | head -n 5 | tr '\n' '|')"
-cat s*.log | grep -a -i 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
-echo "KMSG_N: $(cat s*.log | grep -a -c -i 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
+cat s*.log | grep -a 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
+echo "KMSG_N: $(cat s*.log | grep -a -c 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
 echo MIG_DONE
 """
 
