@@ -14460,9 +14460,9 @@ pub enum FhFs {
     F2fs,
     /// tmpfs: ino; decoded by the pool slot owning the inode.
     Tmpfs,
-    /// sysfs / cgroup2 (Linux kernfs): handles exist, but their inodes are
-    /// synthesized from the path, so no inode -> path map exists and decode goes
-    /// through the issued-this-boot table (the only user of FH_TABLE).
+    /// sysfs / cgroup2 (Linux kernfs): cgroup2 and the synthesized block sysfs
+    /// nodes decode by registered id + generation; the remaining sysfs nodes
+    /// (static, staged: their inodes are path hashes) go through FH_TABLE.
     Kernfs,
     /// No export operations (Linux: procfs, devpts, mqueue, fuse without
     /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
@@ -14499,6 +14499,8 @@ static FH_TABLE: Mutex<alloc::vec::Vec<((u64, u64), alloc::vec::Vec<u8>)>> = Mut
 
 pub fn fh_remember(id: (u64, u64), path: &[u8]) {
     if matches!(fh_fs(path), FhFs::NoExport) { return; }
+    // Block sysfs nodes carry registered ids (id + generation): no table entry.
+    if block::is_sysfs_ino(id.1) && block::is_sysfs_path(path) { return; }
     // cgroup2 nodes decode by id (generation + slot): no table entry.
     if cgroupfs::is_path(path) && cgroupfs::ino_gen(id.1).is_some() { return; }
     let mut t = FH_TABLE.lock();
@@ -14559,6 +14561,7 @@ fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), 
 
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
+    if block::is_sysfs_path(host) { return block::sysfs_node_id(host).map_or(0, |i| i.1); }
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
     if fh_fs(host) != FhFs::F2fs { return 0; }
     f2fs_ino_path(host, id.1).map(|r| r.2).unwrap_or(0)
@@ -14598,6 +14601,12 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
         }
         FhFs::Kernfs | FhFs::Other => {}
     }
+    if block::is_sysfs_ino(ino) && path_under(mp, b"/sys") {
+        // Block sysfs: the id names the node, the generation its registration;
+        // a removed node, or one re-added under a new generation, is ESTALE.
+        let (p, g) = block::sysfs_node_by_id(ino)?;
+        return if gen == 0 || gen == g { Some(p) } else { None };
+    }
     if cgroupfs::mounted() && path_under(mp, cgroupfs::ROOT) {
         // cgroup2: the id carries slot + generation; a removed cgroup is ESTALE.
         return cgroupfs::handle_path(ino, gen).ok();
@@ -14630,7 +14639,7 @@ fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>
     out.extend_from_slice(&0x4ci32.to_le_bytes());
     out.extend_from_slice(&id.1.to_le_bytes());
     let hp = FH_TABLE.lock().iter().find(|e| e.0 == id).map(|e| e.1.clone());
-    let g = match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) };
+    let g = if let Some((_, g)) = block::sysfs_node_by_id(id.1) { g } else { match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) } };
     out.extend_from_slice(&g.to_le_bytes());
     if let Some(n) = name { out.extend_from_slice(n); out.push(0); }
     while (out.len()) % 4 != 0 { out.push(0); }
@@ -18074,7 +18083,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
     }
     if let VnodeKind::SysBlock { dev, level, .. } = kind {
         write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0,
-                        0x5000_0000 + (dev as u64) * 8 + level as u64, 0, 0);
+                        block::sysfs_dir_ino(dev, level), 0, 0);
         return ok_reply();
     }
 
@@ -18503,13 +18512,13 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
         }
         if block::is_sysfs_path(lookup_path) {
             if let Some((dev, level)) = block::sysfs_dir(lookup_path) {
-                write_stat(stat_ptr, 0o040755, 0,
-                           0x5000_0000 + (dev as u64) * 8 + level as u64);
+                write_stat(stat_ptr, 0o040755, 0, block::sysfs_dir_ino(dev, level));
                 return ok_reply();
             }
             let mut buf = [0u8; TMP_BUF_SIZE];
             if let Some(n) = block::sysfs_attr(lookup_path, &mut buf) {
-                write_stat(stat_ptr, 0o100444, n as u64, path_ino(lookup_path, 5));
+                let ino = block::sysfs_node_id(lookup_path).map_or_else(|| path_ino(lookup_path, 5), |i| i.0);
+                write_stat(stat_ptr, 0o100444, n as u64, ino);
                 return ok_reply();
             }
             // ENOENT — nothing else exists under the synthesized subtree
