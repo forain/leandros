@@ -1,0 +1,642 @@
+// vdectest (lane v4l2m2m): exercises the kernel V4L2 memory-to-memory framework
+// through the virtual "vdec-test" decoder: a stateful node (/dev/video10), a
+// stateless request-API node (/dev/video11) and the media controller
+// (/dev/media0). Every ioctl struct is the stock Linux uapi layout; the
+// _Static_asserts below pin sizes, offsets and ioctl numbers to the values
+// the Linux headers produce on LP64 (x86_64 and aarch64).
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/media.h>
+#include <linux/videodev2.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ── ABI pins (values generated from the Linux 6.x uapi headers) ─────────────
+_Static_assert(sizeof(struct v4l2_capability) == 104, "v4l2_capability");
+_Static_assert(sizeof(struct v4l2_format) == 208, "v4l2_format");
+_Static_assert(sizeof(struct v4l2_requestbuffers) == 20, "v4l2_requestbuffers");
+_Static_assert(sizeof(struct v4l2_create_buffers) == 256, "v4l2_create_buffers");
+_Static_assert(sizeof(struct v4l2_buffer) == 88, "v4l2_buffer");
+_Static_assert(sizeof(struct v4l2_plane) == 64, "v4l2_plane");
+_Static_assert(sizeof(struct v4l2_exportbuffer) == 64, "v4l2_exportbuffer");
+_Static_assert(sizeof(struct v4l2_event) == 136, "v4l2_event");
+_Static_assert(sizeof(struct v4l2_event_subscription) == 32, "v4l2_event_subscription");
+_Static_assert(sizeof(struct v4l2_decoder_cmd) == 72, "v4l2_decoder_cmd");
+_Static_assert(sizeof(struct v4l2_ext_controls) == 32, "v4l2_ext_controls");
+_Static_assert(sizeof(struct v4l2_ext_control) == 20, "v4l2_ext_control");
+_Static_assert(sizeof(struct v4l2_query_ext_ctrl) == 232, "v4l2_query_ext_ctrl");
+_Static_assert(sizeof(struct v4l2_selection) == 64, "v4l2_selection");
+_Static_assert(sizeof(struct media_device_info) == 256, "media_device_info");
+_Static_assert(sizeof(struct media_v2_topology) == 72, "media_v2_topology");
+_Static_assert(sizeof(struct media_v2_entity) == 96, "media_v2_entity");
+_Static_assert(sizeof(struct media_v2_interface) == 112, "media_v2_interface");
+_Static_assert(sizeof(struct media_v2_pad) == 32, "media_v2_pad");
+_Static_assert(sizeof(struct media_v2_link) == 40, "media_v2_link");
+_Static_assert(offsetof(struct v4l2_create_buffers, format) == 16, "create_bufs.format");
+_Static_assert(offsetof(struct v4l2_create_buffers, capabilities) == 224, "create_bufs.caps");
+_Static_assert(offsetof(struct v4l2_buffer, m) == 64, "buffer.m");
+_Static_assert(offsetof(struct v4l2_buffer, length) == 72, "buffer.length");
+_Static_assert(offsetof(struct v4l2_buffer, request_fd) == 80, "buffer.request_fd");
+_Static_assert(offsetof(struct v4l2_event, pending) == 72, "event.pending");
+_Static_assert(offsetof(struct v4l2_event, id) == 96, "event.id");
+_Static_assert(offsetof(struct v4l2_ext_controls, request_fd) == 12, "ext_controls.request_fd");
+_Static_assert(offsetof(struct v4l2_ext_controls, controls) == 24, "ext_controls.controls");
+_Static_assert(offsetof(struct media_v2_topology, ptr_links) == 64, "topology.ptr_links");
+_Static_assert(offsetof(struct media_v2_interface, devnode) == 48, "interface.devnode");
+_Static_assert(VIDIOC_QBUF == 0xC058560Fu, "QBUF nr");
+_Static_assert(VIDIOC_DQBUF == 0xC0585611u, "DQBUF nr");
+_Static_assert(VIDIOC_EXPBUF == 0xC0405610u, "EXPBUF nr");
+_Static_assert(VIDIOC_CREATE_BUFS == 0xC100565Cu, "CREATE_BUFS nr");
+_Static_assert(VIDIOC_DQEVENT == 0x80885659u, "DQEVENT nr");
+_Static_assert(VIDIOC_DECODER_CMD == 0xC0485660u, "DECODER_CMD nr");
+_Static_assert(VIDIOC_S_EXT_CTRLS == 0xC0205648u, "S_EXT_CTRLS nr");
+_Static_assert(MEDIA_IOC_G_TOPOLOGY == 0xC0487C04u, "G_TOPOLOGY nr");
+_Static_assert(MEDIA_IOC_REQUEST_ALLOC == 0x80047C05u, "REQUEST_ALLOC nr");
+_Static_assert(MEDIA_REQUEST_IOC_QUEUE == 0x7C80u, "REQUEST_QUEUE nr");
+
+#define CID_VDEC_PARAMS 0x00A40FF0u
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define PF_VDT1 FOURCC('V', 'D', 'T', '1')
+#define PF_VDTS FOURCC('V', 'D', 'T', 'S')
+#define OUTMP V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+#define CAPMP V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+
+static int g_pass, g_fail;
+#define CHECK(c, ...) do { if (c) { g_pass++; } else { g_fail++; printf("vdectest: FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); } } while (0)
+#define SECTION(n) printf("vdectest: -- %s\n", n)
+
+static int ioc(int fd, unsigned long cmd, void *arg) {
+    int r;
+    do { r = ioctl(fd, cmd, arg); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static unsigned al16(unsigned v) { return (v + 15) & ~15u; }
+
+// The vdec-test "codec": mirrors the kernel's render().
+static int verify_nv12(const uint8_t *p, unsigned w, unsigned h, unsigned seq) {
+    unsigned aw = al16(w), ah = al16(h);
+    for (unsigned y = 0; y < ah; y++)
+        for (unsigned x = 0; x < aw; x++)
+            if (p[y * aw + x] != (uint8_t)(x + 2 * y + 3 * seq)) return 0;
+    const uint8_t *uv = p + aw * ah;
+    for (unsigned cy = 0; cy < ah / 2; cy++)
+        for (unsigned cx = 0; cx < aw / 2; cx++) {
+            if (uv[cy * aw + 2 * cx] != (uint8_t)(3 * cx + cy + seq)) return 0;
+            if (uv[cy * aw + 2 * cx + 1] != (uint8_t)(cx + 5 * cy + 2 * seq)) return 0;
+        }
+    return 1;
+}
+
+struct bufmap { void *p; size_t len; };
+
+static int set_fmt(int fd, unsigned type, unsigned pf, unsigned w, unsigned h, struct v4l2_format *f) {
+    memset(f, 0, sizeof *f);
+    f->type = type;
+    if (type == OUTMP || type == CAPMP) {
+        f->fmt.pix_mp.width = w; f->fmt.pix_mp.height = h; f->fmt.pix_mp.pixelformat = pf;
+    } else {
+        f->fmt.pix.width = w; f->fmt.pix.height = h; f->fmt.pix.pixelformat = pf;
+    }
+    return ioc(fd, VIDIOC_S_FMT, f);
+}
+
+static int get_fmt(int fd, unsigned type, struct v4l2_format *f) {
+    memset(f, 0, sizeof *f);
+    f->type = type;
+    return ioc(fd, VIDIOC_G_FMT, f);
+}
+
+static int reqbufs(int fd, unsigned type, unsigned n, unsigned *caps) {
+    struct v4l2_requestbuffers rb;
+    memset(&rb, 0, sizeof rb);
+    rb.count = n; rb.type = type; rb.memory = V4L2_MEMORY_MMAP;
+    if (ioc(fd, VIDIOC_REQBUFS, &rb) < 0) return -1;
+    if (caps) *caps = rb.capabilities;
+    return (int)rb.count;
+}
+
+static int map_bufs(int fd, unsigned type, unsigned n, struct bufmap *m) {
+    for (unsigned i = 0; i < n; i++) {
+        struct v4l2_plane pl[1];
+        struct v4l2_buffer b;
+        memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
+        b.type = type; b.memory = V4L2_MEMORY_MMAP; b.index = i;
+        size_t len, off;
+        if (type == OUTMP || type == CAPMP) { b.m.planes = pl; b.length = 1; }
+        if (ioc(fd, VIDIOC_QUERYBUF, &b) < 0) return -1;
+        if (type == OUTMP || type == CAPMP) { len = pl[0].length; off = pl[0].m.mem_offset; }
+        else { len = b.length; off = b.m.offset; }
+        m[i].len = len;
+        m[i].p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off);
+        if (m[i].p == MAP_FAILED) return -1;
+    }
+    return 0;
+}
+
+static int qbuf(int fd, unsigned type, unsigned idx, unsigned used, int req_fd, const struct timeval *ts) {
+    struct v4l2_plane pl[1];
+    struct v4l2_buffer b;
+    memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
+    b.type = type; b.memory = V4L2_MEMORY_MMAP; b.index = idx;
+    if (type == OUTMP || type == CAPMP) { b.m.planes = pl; b.length = 1; pl[0].bytesused = used; }
+    else b.bytesused = used;
+    if (ts) b.timestamp = *ts;
+    if (req_fd >= 0) { b.flags |= V4L2_BUF_FLAG_REQUEST_FD; b.request_fd = req_fd; }
+    return ioc(fd, VIDIOC_QBUF, &b);
+}
+
+// DQBUF; returns the buffer index or -errno.
+static int dqbuf(int fd, unsigned type, struct v4l2_buffer *b, unsigned *used) {
+    struct v4l2_plane pl[1];
+    memset(pl, 0, sizeof pl); memset(b, 0, sizeof *b);
+    b->type = type; b->memory = V4L2_MEMORY_MMAP;
+    if (type == OUTMP || type == CAPMP) { b->m.planes = pl; b->length = 1; }
+    if (ioc(fd, VIDIOC_DQBUF, b) < 0) return -errno;
+    if (used) *used = (type == OUTMP || type == CAPMP) ? pl[0].bytesused : b->bytesused;
+    return (int)b->index;
+}
+
+static void hdr(void *p, unsigned w, unsigned h, unsigned seq) {
+    uint8_t *d = p;
+    memcpy(d, "VDT1", 4);
+    d[4] = w & 0xFF; d[5] = w >> 8; d[6] = h & 0xFF; d[7] = h >> 8;
+    memcpy(d + 8, &seq, 4);
+    memset(d + 12, 0, 4);
+}
+
+static int stream(int fd, unsigned type, int on) {
+    int t = (int)type;
+    return ioc(fd, on ? VIDIOC_STREAMON : VIDIOC_STREAMOFF, &t);
+}
+
+static int pollev(int fd, short ev) {
+    struct pollfd p = { .fd = fd, .events = ev };
+    int r = poll(&p, 1, 500);
+    return r > 0 ? p.revents : 0;
+}
+
+static int dqevent(int fd, struct v4l2_event *e) {
+    memset(e, 0, sizeof *e);
+    return ioc(fd, VIDIOC_DQEVENT, e);
+}
+
+static int subscribe(int fd, unsigned type) {
+    struct v4l2_event_subscription s;
+    memset(&s, 0, sizeof s);
+    s.type = type;
+    return ioc(fd, VIDIOC_SUBSCRIBE_EVENT, &s);
+}
+
+static int decoder_cmd(int fd, unsigned long ioc_cmd, unsigned cmd) {
+    struct v4l2_decoder_cmd c;
+    memset(&c, 0, sizeof c);
+    c.cmd = cmd;
+    return ioc(fd, ioc_cmd, &c);
+}
+
+// Export CAPTURE buffer `idx`, map the dma-buf and compare it with the MMAP view; try a DRM import.
+static void check_expbuf(int fd, unsigned type, unsigned idx, const struct bufmap *m, unsigned w, unsigned h, unsigned seq) {
+    struct v4l2_exportbuffer e;
+    memset(&e, 0, sizeof e);
+    e.type = type; e.index = idx; e.flags = O_RDWR | O_CLOEXEC;
+    CHECK(ioc(fd, VIDIOC_EXPBUF, &e) == 0 && e.fd >= 3, "EXPBUF");
+    if (e.fd < 3) return;
+    struct stat st;
+    CHECK(fstat(e.fd, &st) == 0 && (size_t)st.st_size >= m->len, "dmabuf size %ld >= %zu", (long)st.st_size, m->len);
+    void *p = mmap(NULL, m->len, PROT_READ, MAP_SHARED, e.fd, 0);
+    CHECK(p != MAP_FAILED, "mmap dmabuf");
+    if (p != MAP_FAILED) {
+        CHECK(memcmp(p, m->p, m->len) == 0, "dmabuf view == MMAP view");
+        CHECK(verify_nv12(p, w, h, seq), "dmabuf pixels seq %u", seq);
+        munmap(p, m->len);
+    }
+    int dfd = e.fd;
+    struct v4l2_exportbuffer bad;
+    memset(&bad, 0, sizeof bad);
+    bad.type = type; bad.index = 99;
+    CHECK(ioc(fd, VIDIOC_EXPBUF, &bad) < 0 && errno == EINVAL, "EXPBUF bad index -> EINVAL");
+    close(dfd);
+}
+
+static void check_drm_import(int fd, unsigned type, unsigned idx) {
+    int drm = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (drm < 0) { printf("vdectest: skip DRM import (no /dev/dri/card0)\n"); return; }
+    struct v4l2_exportbuffer e;
+    memset(&e, 0, sizeof e);
+    e.type = type; e.index = idx; e.flags = O_RDWR | O_CLOEXEC;
+    if (ioc(fd, VIDIOC_EXPBUF, &e) < 0) { CHECK(0, "EXPBUF for import"); close(drm); return; }
+    uint32_t ph[3] = { 0, 0, (uint32_t)e.fd };
+    int r = ioctl(drm, 0xC00C642E, ph); // DRM_IOCTL_PRIME_FD_TO_HANDLE
+    CHECK(r == 0 && ph[0] != 0, "PRIME_FD_TO_HANDLE of an EXPBUF dma-buf (handle %u)", ph[0]);
+    if (r == 0) { uint32_t cl[2] = { ph[0], 0 }; ioctl(drm, 0x40086409, cl); } // DRM_IOCTL_GEM_CLOSE
+    close(e.fd);
+    close(drm);
+}
+
+// ── ABI/probe ───────────────────────────────────────────────────────────────
+static void test_probe(void) {
+    SECTION("probe");
+    int fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open /dev/video10");
+    if (fd < 0) return;
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof cap);
+    CHECK(ioc(fd, VIDIOC_QUERYCAP, &cap) == 0, "QUERYCAP");
+    CHECK(!strcmp((char *)cap.driver, "vdec-test"), "driver '%s'", cap.driver);
+    CHECK(cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE, "M2M_MPLANE");
+    CHECK(cap.device_caps & V4L2_CAP_STREAMING, "STREAMING");
+    CHECK((cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0, "DEVICE_CAPS bit");
+
+    struct v4l2_fmtdesc fd_;
+    memset(&fd_, 0, sizeof fd_);
+    fd_.type = OUTMP;
+    CHECK(ioc(fd, VIDIOC_ENUM_FMT, &fd_) == 0 && fd_.pixelformat == PF_VDT1 && (fd_.flags & V4L2_FMT_FLAG_COMPRESSED), "ENUM_FMT OUTPUT");
+    CHECK((fd_.flags & V4L2_FMT_FLAG_DYN_RESOLUTION) != 0, "stateful OUTPUT format is DYN_RESOLUTION");
+    fd_.index = 1;
+    CHECK(ioc(fd, VIDIOC_ENUM_FMT, &fd_) < 0 && errno == EINVAL, "ENUM_FMT end");
+    memset(&fd_, 0, sizeof fd_);
+    fd_.type = CAPMP;
+    CHECK(ioc(fd, VIDIOC_ENUM_FMT, &fd_) == 0 && fd_.pixelformat == V4L2_PIX_FMT_NV12, "ENUM_FMT CAPTURE NV12");
+    struct v4l2_frmsizeenum fs;
+    memset(&fs, 0, sizeof fs);
+    fs.pixel_format = PF_VDT1;
+    CHECK(ioc(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0 && fs.type == V4L2_FRMSIZE_TYPE_STEPWISE && fs.stepwise.max_width == 4096, "ENUM_FRAMESIZES");
+
+    struct v4l2_query_ext_ctrl q;
+    memset(&q, 0, sizeof q);
+    q.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && (q.flags & V4L2_CTRL_FLAG_READ_ONLY), "QUERY_EXT_CTRL MIN_BUFFERS");
+    memset(&q, 0, sizeof q);
+    q.id = V4L2_CTRL_FLAG_NEXT_CTRL;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && q.id == V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, "QUERY_EXT_CTRL NEXT_CTRL");
+    struct v4l2_event_subscription s;
+    memset(&s, 0, sizeof s);
+    s.type = V4L2_EVENT_CTRL;
+    CHECK(ioc(fd, VIDIOC_SUBSCRIBE_EVENT, &s) < 0 && errno == EINVAL, "SUBSCRIBE unsupported type -> EINVAL");
+    // A node nothing is queued on: poll says ERR, DQEVENT/DQBUF do not block.
+    int pr = pollev(fd, POLLIN | POLLOUT | POLLPRI);
+    CHECK(pr & POLLERR, "idle poll -> POLLERR (%x)", pr);
+    struct v4l2_event ev;
+    CHECK(dqevent(fd, &ev) < 0 && errno == ENOENT, "DQEVENT empty -> ENOENT");
+    struct v4l2_buffer b;
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EINVAL, "DQBUF not streaming -> EINVAL");
+    CHECK(decoder_cmd(fd, VIDIOC_TRY_DECODER_CMD, V4L2_DEC_CMD_STOP) == 0, "TRY_DECODER_CMD STOP");
+    CHECK(decoder_cmd(fd, VIDIOC_TRY_DECODER_CMD, 7) < 0 && errno == EINVAL, "TRY_DECODER_CMD 7 -> EINVAL");
+    close(fd);
+
+    int mfd = open("/dev/media0", O_RDWR);
+    CHECK(mfd >= 0, "open /dev/media0");
+    if (mfd >= 0) {
+        struct media_device_info mi;
+        memset(&mi, 0, sizeof mi);
+        CHECK(ioc(mfd, MEDIA_IOC_DEVICE_INFO, &mi) == 0 && !strcmp(mi.driver, "vdec-test"), "MEDIA_IOC_DEVICE_INFO");
+        struct media_v2_topology t;
+        memset(&t, 0, sizeof t);
+        CHECK(ioc(mfd, MEDIA_IOC_G_TOPOLOGY, &t) == 0, "G_TOPOLOGY count pass");
+        CHECK(t.num_entities == 3 && t.num_interfaces == 1 && t.num_pads == 4 && t.num_links == 4,
+              "topology counts %u/%u/%u/%u", t.num_entities, t.num_interfaces, t.num_pads, t.num_links);
+        struct media_v2_entity ents[3];
+        struct media_v2_interface ifs[1];
+        struct media_v2_pad pads[4];
+        struct media_v2_link links[4];
+        memset(ents, 0, sizeof ents); memset(ifs, 0, sizeof ifs); memset(pads, 0, sizeof pads); memset(links, 0, sizeof links);
+        t.ptr_entities = (uintptr_t)ents; t.ptr_interfaces = (uintptr_t)ifs;
+        t.ptr_pads = (uintptr_t)pads; t.ptr_links = (uintptr_t)links;
+        CHECK(ioc(mfd, MEDIA_IOC_G_TOPOLOGY, &t) == 0, "G_TOPOLOGY fill pass");
+        CHECK(ents[1].function == MEDIA_ENT_F_PROC_VIDEO_DECODER && ents[0].function == MEDIA_ENT_F_IO_V4L, "entity functions");
+        CHECK(ifs[0].intf_type == MEDIA_INTF_T_V4L_VIDEO && ifs[0].devnode.major == 81 && ifs[0].devnode.minor == 11, "interface devnode 81:11");
+        CHECK(links[0].source_id == pads[0].id && links[0].sink_id == pads[1].id && (links[0].flags & MEDIA_LNK_FL_ENABLED), "data link 0");
+        CHECK(links[2].source_id == ifs[0].id && (links[2].flags & MEDIA_LNK_FL_INTERFACE_LINK), "interface link");
+        CHECK(pads[0].entity_id == ents[0].id && (pads[0].flags & MEDIA_PAD_FL_SOURCE) && (pads[1].flags & MEDIA_PAD_FL_SINK), "pads");
+        close(mfd);
+    }
+    // The hidden request node is not a public interface.
+    int rf = open("/dev/media-request", O_RDWR);
+    CHECK(rf < 0, "direct open of the request node is refused");
+    if (rf >= 0) close(rf);
+}
+
+// ── stateful decoder ────────────────────────────────────────────────────────
+static void test_stateful(void) {
+    SECTION("stateful decoder (MPLANE)");
+    int fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open");
+    if (fd < 0) return;
+    CHECK(subscribe(fd, V4L2_EVENT_SOURCE_CHANGE) == 0 && subscribe(fd, V4L2_EVENT_EOS) == 0, "SUBSCRIBE_EVENT");
+    struct v4l2_format f;
+    CHECK(set_fmt(fd, OUTMP, PF_VDT1, 640, 480, &f) == 0 && f.fmt.pix_mp.pixelformat == PF_VDT1 && f.fmt.pix_mp.num_planes == 1
+          && f.fmt.pix_mp.plane_fmt[0].sizeimage >= 4096, "S_FMT OUTPUT");
+    CHECK(set_fmt(fd, OUTMP, FOURCC('X', 'X', 'X', 'X'), 640, 480, &f) == 0 && f.fmt.pix_mp.pixelformat == PF_VDT1, "S_FMT coerces unknown fourcc");
+    unsigned caps = 0;
+    CHECK(reqbufs(fd, OUTMP, 2, &caps) == 2, "REQBUFS OUTPUT 2");
+    CHECK((caps & V4L2_BUF_CAP_SUPPORTS_MMAP) && !(caps & V4L2_BUF_CAP_SUPPORTS_REQUESTS), "OUTPUT caps %x", caps);
+    CHECK(set_fmt(fd, OUTMP, PF_VDT1, 320, 240, &f) < 0 && errno == EBUSY, "S_FMT with buffers -> EBUSY");
+    struct bufmap om[2], cm[4];
+    CHECK(map_bufs(fd, OUTMP, 2, om) == 0, "mmap OUTPUT buffers");
+    CHECK(qbuf(fd, OUTMP, 5, 16, -1, NULL) < 0 && errno == EINVAL, "QBUF bad index -> EINVAL");
+    struct timeval ts = { 5, 123 };
+    hdr(om[0].p, 100, 60, 0);
+    hdr(om[1].p, 100, 60, 1);
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, &ts) == 0 && qbuf(fd, OUTMP, 1, 16, -1, NULL) == 0, "QBUF OUTPUT x2");
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, NULL) < 0 && errno == EINVAL, "QBUF twice -> EINVAL");
+    CHECK(stream(fd, OUTMP, 1) == 0, "STREAMON OUTPUT");
+    int pr = pollev(fd, POLLPRI);
+    CHECK(pr & POLLPRI, "poll POLLPRI for SOURCE_CHANGE (%x)", pr);
+    struct v4l2_event ev;
+    CHECK(dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_SOURCE_CHANGE && (ev.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION), "DQEVENT SOURCE_CHANGE");
+    CHECK(get_fmt(fd, CAPMP, &f) == 0 && f.fmt.pix_mp.width == 112 && f.fmt.pix_mp.height == 64
+          && f.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 && f.fmt.pix_mp.plane_fmt[0].bytesperline == 112
+          && f.fmt.pix_mp.plane_fmt[0].sizeimage == 112 * 64 * 3 / 2, "G_FMT CAPTURE after header: %ux%u", f.fmt.pix_mp.width, f.fmt.pix_mp.height);
+    struct v4l2_selection sel;
+    memset(&sel, 0, sizeof sel);
+    sel.type = CAPMP; sel.target = V4L2_SEL_TGT_COMPOSE;
+    CHECK(ioc(fd, VIDIOC_G_SELECTION, &sel) == 0 && sel.r.width == 100 && sel.r.height == 60 && sel.r.left == 0, "G_SELECTION COMPOSE 100x60");
+    sel.target = V4L2_SEL_TGT_COMPOSE_BOUNDS;
+    CHECK(ioc(fd, VIDIOC_G_SELECTION, &sel) == 0 && sel.r.width == 112 && sel.r.height == 64, "G_SELECTION COMPOSE_BOUNDS");
+    sel.target = V4L2_SEL_TGT_CROP;
+    CHECK(ioc(fd, VIDIOC_G_SELECTION, &sel) < 0 && errno == EINVAL, "G_SELECTION CROP -> EINVAL");
+    struct v4l2_control ctl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE };
+    CHECK(ioc(fd, VIDIOC_G_CTRL, &ctl) == 0 && ctl.value >= 1, "G_CTRL MIN_BUFFERS_FOR_CAPTURE = %d", ctl.value);
+    ctl.value = 9;
+    CHECK(ioc(fd, VIDIOC_S_CTRL, &ctl) < 0, "S_CTRL on a read-only control fails");
+    struct v4l2_ext_control ec = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE };
+    struct v4l2_ext_controls ecs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &ec };
+    CHECK(ioc(fd, VIDIOC_G_EXT_CTRLS, &ecs) == 0 && ec.value >= 1, "G_EXT_CTRLS");
+
+    CHECK(reqbufs(fd, CAPMP, 3, &caps) == 3, "REQBUFS CAPTURE 3");
+    CHECK(map_bufs(fd, CAPMP, 3, cm) == 0, "mmap CAPTURE buffers");
+    CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 2, 0, -1, NULL) == 0, "QBUF CAPTURE x3");
+    CHECK(stream(fd, CAPMP, 1) == 0, "STREAMON CAPTURE");
+
+    // The two queued frames decode, in order, into CAPTURE buffers 0 and 1.
+    struct v4l2_buffer b;
+    unsigned used;
+    pr = pollev(fd, POLLIN);
+    CHECK(pr & POLLIN, "poll POLLIN (%x)", pr);
+    for (unsigned k = 0; k < 2; k++) {
+        int i = dqbuf(fd, CAPMP, &b, &used);
+        CHECK(i == (int)k && used == 112 * 64 * 3 / 2 && !(b.flags & (V4L2_BUF_FLAG_ERROR | V4L2_BUF_FLAG_LAST)), "DQBUF CAPTURE #%u -> %d used %u", k, i, used);
+        CHECK(i >= 0 && verify_nv12(cm[i].p, 100, 60, k), "pixels of frame %u", k);
+        CHECK(b.sequence == k, "CAPTURE sequence %u", b.sequence);
+        if (k == 0) CHECK(b.timestamp.tv_sec == 5 && b.timestamp.tv_usec == 123, "timestamp copied OUTPUT->CAPTURE");
+    }
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "DQBUF CAPTURE empty -> EAGAIN");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && !(b.flags & V4L2_BUF_FLAG_ERROR), "DQBUF OUTPUT #0");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 1, "DQBUF OUTPUT #1");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == -EAGAIN, "DQBUF OUTPUT empty -> EAGAIN");
+    check_expbuf(fd, CAPMP, 0, &cm[0], 100, 60, 0);
+    check_drm_import(fd, CAPMP, 1);
+
+    // A stream of frames through the same buffers.
+    CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0, "requeue CAPTURE 0,1");
+    for (unsigned s = 2; s < 8; s++) {
+        unsigned oi = s & 1;
+        hdr(om[oi].p, 100, 60, s);
+        CHECK(qbuf(fd, OUTMP, oi, 16, -1, NULL) == 0, "QBUF frame %u", s);
+        int ci = dqbuf(fd, CAPMP, &b, &used);
+        CHECK(ci >= 0 && verify_nv12(cm[ci].p, 100, 60, s) && b.sequence == s, "frame %u decodes into buffer %d", s, ci);
+        CHECK(dqbuf(fd, OUTMP, &b, NULL) == (int)oi, "OUTPUT %u returns", oi);
+        if (ci >= 0) CHECK(qbuf(fd, CAPMP, (unsigned)ci, 0, -1, NULL) == 0, "recycle CAPTURE %d", ci);
+    }
+
+    // Drain: STOP flags the newest frame LAST, sends EOS, then DQBUF -> EPIPE.
+    hdr(om[0].p, 100, 60, 10);
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, NULL) == 0, "QBUF frame 10");
+    CHECK(decoder_cmd(fd, VIDIOC_DECODER_CMD, V4L2_DEC_CMD_STOP) == 0, "DECODER_CMD STOP");
+    int i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && (b.flags & V4L2_BUF_FLAG_LAST) && used > 0 && verify_nv12(cm[i].p, 100, 60, 10), "last frame carries LAST + data");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EPIPE, "DQBUF after LAST -> EPIPE");
+    pr = pollev(fd, POLLIN | POLLPRI);
+    CHECK((pr & POLLIN) && (pr & POLLPRI), "poll after drain: IN|PRI (%x)", pr);
+    CHECK(dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_EOS, "DQEVENT EOS");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0, "OUTPUT of the drained frame returns");
+    // While stopped nothing decodes; START resumes.
+    CHECK(qbuf(fd, CAPMP, (unsigned)i, 0, -1, NULL) == 0, "requeue CAPTURE");
+    hdr(om[1].p, 100, 60, 11);
+    CHECK(qbuf(fd, OUTMP, 1, 16, -1, NULL) == 0, "QBUF frame 11 while stopped");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EPIPE, "still EPIPE while stopped");
+    CHECK(decoder_cmd(fd, VIDIOC_DECODER_CMD, V4L2_DEC_CMD_START) == 0, "DECODER_CMD START");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && verify_nv12(cm[i].p, 100, 60, 11) && !(b.flags & V4L2_BUF_FLAG_LAST), "frame 11 after START");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 1, "OUTPUT 1 returns");
+
+    // Dynamic resolution change: SOURCE_CHANGE, an empty LAST buffer, EPIPE, re-setup.
+    CHECK(qbuf(fd, CAPMP, (unsigned)i, 0, -1, NULL) == 0, "recycle CAPTURE");
+    hdr(om[0].p, 200, 120, 20);
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, NULL) == 0, "QBUF frame 20 (200x120)");
+    pr = pollev(fd, POLLPRI);
+    CHECK((pr & POLLPRI) && dqevent(fd, &ev) == 0 && ev.type == V4L2_EVENT_SOURCE_CHANGE, "SOURCE_CHANGE on resolution change");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && (b.flags & V4L2_BUF_FLAG_LAST) && used == 0, "empty LAST buffer (idx %d used %u)", i, used);
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EPIPE, "EPIPE after the resolution-change LAST");
+    CHECK(stream(fd, CAPMP, 0) == 0, "STREAMOFF CAPTURE");
+    for (int k = 0; k < 3; k++) munmap(cm[k].p, cm[k].len);
+    CHECK(get_fmt(fd, CAPMP, &f) == 0 && f.fmt.pix_mp.width == 208 && f.fmt.pix_mp.height == 128, "G_FMT CAPTURE 208x128 (%ux%u)", f.fmt.pix_mp.width, f.fmt.pix_mp.height);
+    CHECK(reqbufs(fd, CAPMP, 0, NULL) == 0 && reqbufs(fd, CAPMP, 3, NULL) == 3, "REQBUFS CAPTURE 0 then 3");
+    CHECK(map_bufs(fd, CAPMP, 3, cm) == 0, "mmap new CAPTURE buffers");
+    CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0, "QBUF CAPTURE");
+    CHECK(stream(fd, CAPMP, 1) == 0, "STREAMON CAPTURE");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && used == 208 * 128 * 3 / 2 && verify_nv12(cm[i].p, 200, 120, 20), "frame 20 at the new size");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0, "OUTPUT 0 returns");
+
+    // Seek: STREAMOFF/ON OUTPUT, decoding continues.
+    CHECK(stream(fd, OUTMP, 0) == 0 && stream(fd, OUTMP, 1) == 0, "seek: STREAMOFF/ON OUTPUT");
+    hdr(om[1].p, 200, 120, 30);
+    CHECK(qbuf(fd, OUTMP, 1, 16, -1, NULL) == 0, "QBUF frame 30");
+    CHECK(qbuf(fd, CAPMP, (unsigned)i, 0, -1, NULL) == 0, "recycle CAPTURE");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && verify_nv12(cm[i].p, 200, 120, 30), "frame 30 after seek");
+    // A bad header is returned with the ERROR flag and produces no frame.
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 1, "OUTPUT 1 returns");
+    memset(om[0].p, 0x5A, 16);
+    CHECK(qbuf(fd, OUTMP, 0, 16, -1, NULL) == 0, "QBUF garbage");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && (b.flags & V4L2_BUF_FLAG_ERROR), "garbage OUTPUT returns with ERROR");
+    CHECK(dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "no frame for garbage");
+    CHECK(stream(fd, CAPMP, 0) == 0 && stream(fd, OUTMP, 0) == 0, "STREAMOFF both");
+    CHECK(reqbufs(fd, OUTMP, 0, NULL) == 0 && reqbufs(fd, CAPMP, 0, NULL) == 0, "REQBUFS 0 frees");
+    close(fd);
+
+    // A second open: the single-plane buffer types.
+    SECTION("stateful decoder (single-plane types)");
+    fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "second open");
+    if (fd < 0) return;
+    CHECK(set_fmt(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, PF_VDT1, 64, 48, &f) == 0 && f.fmt.pix.pixelformat == PF_VDT1 && f.fmt.pix.sizeimage >= 4096, "S_FMT single-plane OUTPUT");
+    CHECK(reqbufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1, NULL) == 1, "REQBUFS");
+    struct bufmap sm[1], sc[2];
+    CHECK(map_bufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1, sm) == 0, "mmap OUTPUT");
+    hdr(sm[0].p, 64, 48, 3);
+    CHECK(qbuf(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 0, 16, -1, NULL) == 0 && stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1) == 0, "QBUF + STREAMON");
+    CHECK(get_fmt(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &f) == 0 && f.fmt.pix.width == 64 && f.fmt.pix.height == 48 && f.fmt.pix.bytesperline == 64
+          && f.fmt.pix.sizeimage == 64 * 48 * 3 / 2, "G_FMT single-plane CAPTURE");
+    CHECK(reqbufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 2, NULL) == 2 && map_bufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 2, sc) == 0, "CAPTURE buffers");
+    CHECK(qbuf(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, -1, NULL) == 0 && stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 1) == 0, "QBUF + STREAMON CAPTURE");
+    i = dqbuf(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &b, &used);
+    CHECK(i == 0 && used == 64 * 48 * 3 / 2 && verify_nv12(sc[0].p, 64, 48, 3), "single-plane frame decodes");
+    close(fd);
+}
+
+// ── stateless decoder + media requests ──────────────────────────────────────
+static int set_params(int fd, int req_fd, unsigned w, unsigned h, unsigned seq) {
+    uint32_t p[4] = { w, h, seq, 0 };
+    struct v4l2_ext_control ec;
+    memset(&ec, 0, sizeof ec);
+    ec.id = CID_VDEC_PARAMS; ec.size = sizeof p; ec.ptr = p;
+    struct v4l2_ext_controls ecs;
+    memset(&ecs, 0, sizeof ecs);
+    ecs.which = req_fd >= 0 ? V4L2_CTRL_WHICH_REQUEST_VAL : V4L2_CTRL_WHICH_CUR_VAL;
+    ecs.request_fd = req_fd; ecs.count = 1; ecs.controls = &ec;
+    return ioc(fd, VIDIOC_S_EXT_CTRLS, &ecs);
+}
+
+static void test_stateless(void) {
+    SECTION("stateless decoder + request API");
+    int fd = open("/dev/video11", O_RDWR | O_NONBLOCK);
+    int mfd = open("/dev/media0", O_RDWR);
+    CHECK(fd >= 0 && mfd >= 0, "open video11 + media0");
+    if (fd < 0 || mfd < 0) return;
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof cap);
+    CHECK(ioc(fd, VIDIOC_QUERYCAP, &cap) == 0 && strstr((char *)cap.card, "stateless"), "QUERYCAP card '%s'", cap.card);
+    struct v4l2_format f;
+    CHECK(set_fmt(fd, OUTMP, PF_VDTS, 128, 96, &f) == 0 && f.fmt.pix_mp.pixelformat == PF_VDTS, "S_FMT OUTPUT VDTS");
+    CHECK(get_fmt(fd, CAPMP, &f) == 0 && f.fmt.pix_mp.width == 128 && f.fmt.pix_mp.height == 96 && f.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12, "CAPTURE follows OUTPUT size");
+    unsigned caps = 0;
+    CHECK(reqbufs(fd, OUTMP, 2, &caps) == 2 && (caps & V4L2_BUF_CAP_SUPPORTS_REQUESTS), "REQBUFS OUTPUT supports requests (%x)", caps);
+    CHECK(reqbufs(fd, CAPMP, 2, &caps) == 2 && !(caps & V4L2_BUF_CAP_SUPPORTS_REQUESTS), "REQBUFS CAPTURE (%x)", caps);
+    struct bufmap om[2], cm[2];
+    CHECK(map_bufs(fd, OUTMP, 2, om) == 0 && map_bufs(fd, CAPMP, 2, cm) == 0, "mmap");
+    CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0, "QBUF CAPTURE x2");
+    CHECK(stream(fd, OUTMP, 1) == 0 && stream(fd, CAPMP, 1) == 0, "STREAMON both");
+    memcpy(om[0].p, "VDTSpayload", 11);
+    memcpy(om[1].p, "VDTSpayload", 11);
+    CHECK(decoder_cmd(fd, VIDIOC_DECODER_CMD, V4L2_DEC_CMD_STOP) < 0 && errno == ENOTTY, "no DECODER_CMD on a stateless node");
+    CHECK(subscribe(fd, V4L2_EVENT_SOURCE_CHANGE) < 0, "no SOURCE_CHANGE on a stateless node");
+    CHECK(qbuf(fd, OUTMP, 0, 11, -1, NULL) < 0 && errno == EBADR, "OUTPUT QBUF without a request -> EBADR");
+    CHECK(qbuf(fd, CAPMP, 1, 0, 3, NULL) < 0, "CAPTURE QBUF into a request fails");
+
+    int req = -1;
+    CHECK(ioc(mfd, MEDIA_IOC_REQUEST_ALLOC, &req) == 0 && req >= 3, "MEDIA_IOC_REQUEST_ALLOC -> fd %d", req);
+    if (req < 0) return;
+    CHECK((fcntl(req, F_GETFD) & FD_CLOEXEC) != 0, "request fd is close-on-exec");
+    CHECK(ioctl(req, MEDIA_REQUEST_IOC_QUEUE) < 0 && errno == ENOENT, "QUEUE of an empty request -> ENOENT");
+    CHECK(qbuf(fd, OUTMP, 0, 11, 99, NULL) < 0, "QBUF with a bad request fd fails");
+    CHECK(set_params(fd, 99, 128, 96, 7) < 0, "S_EXT_CTRLS with a bad request fd fails");
+    CHECK(set_params(fd, req, 128, 96, 7) == 0, "S_EXT_CTRLS(REQUEST_VAL)");
+    struct v4l2_ext_control ec;
+    uint32_t got[4] = { 0 };
+    memset(&ec, 0, sizeof ec);
+    ec.id = CID_VDEC_PARAMS; ec.size = sizeof got; ec.ptr = got;
+    struct v4l2_ext_controls ecs;
+    memset(&ecs, 0, sizeof ecs);
+    ecs.which = V4L2_CTRL_WHICH_REQUEST_VAL; ecs.request_fd = req; ecs.count = 1; ecs.controls = &ec;
+    CHECK(ioc(fd, VIDIOC_G_EXT_CTRLS, &ecs) < 0 && errno == EACCES, "G_EXT_CTRLS of an incomplete request -> EACCES");
+    CHECK(qbuf(fd, OUTMP, 0, 11, req, NULL) == 0, "QBUF OUTPUT bound to the request");
+    struct v4l2_buffer b;
+    unsigned used;
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == -EAGAIN && dqbuf(fd, CAPMP, &b, NULL) == -EAGAIN, "nothing runs before the request is queued");
+    int pr = pollev(req, POLLPRI);
+    CHECK(!(pr & POLLPRI), "request not complete before queue (%x)", pr);
+    CHECK(ioctl(req, MEDIA_REQUEST_IOC_REINIT) == 0, "REINIT of an idle request unbinds");
+    CHECK(set_params(fd, req, 128, 96, 7) == 0 && qbuf(fd, OUTMP, 0, 11, req, NULL) == 0, "rebind after REINIT");
+    CHECK(ioctl(req, MEDIA_REQUEST_IOC_QUEUE) == 0, "MEDIA_REQUEST_IOC_QUEUE");
+    pr = pollev(req, POLLPRI);
+    CHECK(pr & POLLPRI, "request completes: POLLPRI (%x)", pr);
+    CHECK(ioctl(req, MEDIA_REQUEST_IOC_QUEUE) < 0 && errno == EBUSY, "second QUEUE -> EBUSY");
+    CHECK(set_params(fd, req, 128, 96, 8) < 0 && errno == EBUSY, "S_EXT_CTRLS on a used request -> EBUSY");
+    CHECK(ioc(fd, VIDIOC_G_EXT_CTRLS, &ecs) == 0 && got[0] == 128 && got[1] == 96 && got[2] == 7, "G_EXT_CTRLS of the completed request");
+    int i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i == 0 && used == 128 * 96 * 3 / 2 && verify_nv12(cm[0].p, 128, 96, 7), "frame 7 decoded through the request");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && !(b.flags & V4L2_BUF_FLAG_ERROR), "OUTPUT returns");
+    check_expbuf(fd, CAPMP, 0, &cm[0], 128, 96, 7);
+
+    // Reuse: REINIT returns the request to idle.
+    CHECK(ioctl(req, MEDIA_REQUEST_IOC_REINIT) == 0, "REINIT of a completed request");
+    pr = pollev(req, POLLPRI);
+    CHECK(!(pr & POLLPRI), "REINIT clears POLLPRI (%x)", pr);
+    CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0, "requeue CAPTURE 0");
+    CHECK(set_params(fd, req, 128, 96, 9) == 0 && qbuf(fd, OUTMP, 0, 11, req, NULL) == 0 && ioctl(req, MEDIA_REQUEST_IOC_QUEUE) == 0, "second job");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i == 1 && verify_nv12(cm[1].p, 128, 96, 9), "frame 9 decoded into the older buffer");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0, "OUTPUT returns");
+    close(req);
+
+    // Two requests in flight; the second one's frame does not fit the CAPTURE format.
+    int r1 = -1, r2 = -1;
+    CHECK(ioc(mfd, MEDIA_IOC_REQUEST_ALLOC, &r1) == 0 && ioc(mfd, MEDIA_IOC_REQUEST_ALLOC, &r2) == 0 && r1 != r2, "two requests");
+    CHECK(qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0, "requeue CAPTURE 1");
+    CHECK(set_params(fd, r1, 128, 96, 21) == 0 && qbuf(fd, OUTMP, 0, 11, r1, NULL) == 0, "request 1 bound");
+    CHECK(set_params(fd, r2, 4000, 96, 22) == 0 && qbuf(fd, OUTMP, 1, 11, r2, NULL) == 0, "request 2 bound (too wide)");
+    CHECK(ioctl(r1, MEDIA_REQUEST_IOC_QUEUE) == 0 && ioctl(r2, MEDIA_REQUEST_IOC_QUEUE) == 0, "queue both");
+    CHECK((pollev(r1, POLLPRI) & POLLPRI) && (pollev(r2, POLLPRI) & POLLPRI), "both complete");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 0 && !(b.flags & V4L2_BUF_FLAG_ERROR), "OUTPUT of request 1 ok");
+    CHECK(dqbuf(fd, OUTMP, &b, NULL) == 1 && (b.flags & V4L2_BUF_FLAG_ERROR), "OUTPUT of request 2 ERROR");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i == 0 && verify_nv12(cm[0].p, 128, 96, 21), "frame 21 decoded");
+    i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i == 1 && (b.flags & V4L2_BUF_FLAG_ERROR) && used == 0, "CAPTURE of request 2 returns with ERROR");
+    CHECK(set_params(fd, r1, 128, 96, 5) < 0 && errno == EBUSY, "completed request still EBUSY for controls");
+    CHECK(ioctl(r1, MEDIA_REQUEST_IOC_REINIT) == 0 && ioctl(r2, MEDIA_REQUEST_IOC_REINIT) == 0, "REINIT both");
+    // STREAMOFF while a request is bound unbinds the buffer.
+    CHECK(qbuf(fd, OUTMP, 0, 11, r1, NULL) == 0, "bind again");
+    CHECK(stream(fd, OUTMP, 0) == 0, "STREAMOFF OUTPUT with a bound request");
+    CHECK(ioctl(r1, MEDIA_REQUEST_IOC_QUEUE) < 0 && errno == ENOENT, "request lost its buffer");
+    close(r1); close(r2);
+    CHECK(stream(fd, CAPMP, 0) == 0, "STREAMOFF CAPTURE");
+    CHECK(reqbufs(fd, OUTMP, 0, NULL) == 0 && reqbufs(fd, CAPMP, 0, NULL) == 0, "REQBUFS 0");
+    close(fd);
+    close(mfd);
+}
+
+// CREATE_BUFS on its own, and buffers outliving close.
+static void test_create_bufs(void) {
+    SECTION("CREATE_BUFS");
+    int fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open");
+    if (fd < 0) return;
+    struct v4l2_format f;
+    CHECK(set_fmt(fd, OUTMP, PF_VDT1, 64, 48, &f) == 0, "S_FMT");
+    struct v4l2_create_buffers cb;
+    memset(&cb, 0, sizeof cb);
+    cb.count = 2; cb.memory = V4L2_MEMORY_MMAP; cb.format = f;
+    cb.format.type = OUTMP;
+    CHECK(ioc(fd, VIDIOC_CREATE_BUFS, &cb) == 0 && cb.index == 0 && cb.count == 2 && (cb.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP), "CREATE_BUFS 2");
+    cb.count = 1;
+    CHECK(ioc(fd, VIDIOC_CREATE_BUFS, &cb) == 0 && cb.index == 2 && cb.count == 1, "CREATE_BUFS appends (index %u)", cb.index);
+    struct bufmap m[3];
+    CHECK(map_bufs(fd, OUTMP, 3, m) == 0, "mmap all three");
+    struct v4l2_exportbuffer e;
+    memset(&e, 0, sizeof e);
+    e.type = OUTMP; e.index = 2; e.flags = O_RDWR | O_CLOEXEC;
+    CHECK(ioc(fd, VIDIOC_EXPBUF, &e) == 0, "EXPBUF of an OUTPUT buffer");
+    memcpy(m[2].p, "ALIVE", 6);
+    close(fd);
+    // The exported dma-buf keeps the memory after the node is closed.
+    void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, e.fd, 0);
+    CHECK(p != MAP_FAILED && !memcmp(p, "ALIVE", 6), "dma-buf outlives the V4L2 open");
+    if (p != MAP_FAILED) munmap(p, 4096);
+    close(e.fd);
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) { printf("usage: vdectest\n"); return 2; }
+    // Keep stdio's fd numbers occupied: a device opened as fd 0..2 is routed as console stdio.
+    for (int t; (t = open("/dev/null", O_RDWR)) >= 0 && t < 3; ) {}
+    test_probe();
+    test_stateful();
+    test_stateless();
+    test_create_bufs();
+    printf("vdectest: SUMMARY %s %d/%d\n", g_fail ? "FAIL" : "PASS", g_pass, g_pass + g_fail);
+    return g_fail ? 1 : 0;
+}

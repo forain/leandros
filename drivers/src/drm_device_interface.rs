@@ -4019,6 +4019,14 @@ pub struct PrimeExport {
     pub obj: u32,
 }
 
+/// Retire a dumb buffer's GEM handle from kernel code that created it with
+/// `DrmDumbBuffer::create` (the V4L2 m2m queues): the same one-shot release
+/// as GEM_CLOSE / DESTROY_DUMB, so an exported dmabuf fd or a pinned mapping
+/// keeps the pages alive until it goes too.
+pub fn dumb_free_handle(handle: u32) {
+    DrmDeviceInterface::free_dumb(handle);
+}
+
 /// Resolve a GEM handle for PRIME/dmabuf export, of EITHER BO kind, **and take
 /// one reference on the object** for the fd that is about to be built.
 ///

@@ -83,21 +83,8 @@ static CAMERAS: Mutex<Vec<Arc<Camera>>> = Mutex::new(Vec::new());
 #[derive(Clone)]
 struct CamRef { ops: GOps, ctx: usize }
 
-pub const VIDEO_MAJOR: u32 = 81;
 
-const VFS_OPEN: u64 = 0x10;
-const VFS_CLOSE: u64 = 0x13;
-const VFS_POLL: u64 = 0x2F;
 
-const EINTR: isize = -4;
-const EIO: isize = -5;
-const EAGAIN: isize = -11;
-const ENOMEM: isize = -12;
-const EFAULT: isize = -14;
-const EBUSY: isize = -16;
-const ENODEV: isize = -19;
-const EINVAL: isize = -22;
-const ENOTTY: isize = -25;
 
 const VIDIOC_QUERYCAP: usize = 0x8068_5600;
 const VIDIOC_ENUM_FMT: usize = 0xC040_5602;
@@ -175,11 +162,9 @@ fn poll_key() -> u64 { sched::poll_key(sched::poll_class::VIDEO, 0) }
 
 // ── registration, tick, VFS handler ─────────────────────────────────────────
 
-/// Create /dev/video0, hook the USB tick and take cameras from the built-in uvc driver.
+/// Register /dev/video0 on the shared V4L2 port, hook the USB tick and take cameras from the built-in uvc driver.
 /// Called once at boot.
-pub(crate) fn init() {
-    let Some(port) = ipc::port::create(0) else { return };
-    if !ipc::port::register_kernel_handler(port, handle) { return; }
+pub(super) fn init(port: u32) {
     vfs::register_device_notify_open("/dev/video0", port, 0, VIDEO_MAJOR, 0);
     usb::class::tick_register(KmodId(0), pump_tick, 0);
     #[cfg(feature = "drv-usb-video-class")]
@@ -244,23 +229,13 @@ fn pump() {
     }
 }
 
-fn msg_arg(msg: &Message, n: usize) -> u64 {
-    u64::from_le_bytes(msg.data[n * 8..n * 8 + 8].try_into().unwrap_or([0u8; 8]))
-}
-
-fn reply(v: i64) -> Message {
-    let mut m = Message::empty();
-    m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
-    m
-}
-
 fn default_format(cam: &Camera) -> (u8, u8) {
     let f = cam.info.formats.iter().find(|f| f.kind == FMT_MJPEG)
         .or(cam.info.formats.iter().find(|f| fourcc(f.kind) != 0));
     match f { Some(f) => (f.index, f.default_frame), None => (0, 0) }
 }
 
-fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
+pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
     match msg.tag {
         VFS_OPEN => {
             let id = match msg_arg(msg, 4) as u32 { 0 => u32::MAX, v => v };
@@ -330,30 +305,6 @@ pub(super) fn mmap_frames(open_id: u32, off: usize, len: usize) -> Result<Vec<us
 }
 
 // ── ioctls ──────────────────────────────────────────────────────────────────
-
-/// Answer a `'V'` ioctl on /dev/video0; `None` = not ours.
-pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<isize> {
-    if (cmd >> 8) & 0xFF != 0x56 { return None; }
-    let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) = vfs::vfs_get_node_kind(pid, fd) else { return None };
-    if vfs::dynamic_device_major(port, dev_id) != Some(VIDEO_MAJOR) { return None; }
-    let id = if open_id == 0 { u32::MAX } else { open_id };
-    Some(ioctl(pid, fd, id, cmd, arg))
-}
-
-fn rd<const N: usize>(arg: usize) -> Result<[u8; N], isize> {
-    let mut b = [0u8; N];
-    if unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, N) } != 0 { Err(EFAULT) } else { Ok(b) }
-}
-fn wr(arg: usize, b: &[u8]) -> isize {
-    if unsafe { ua::copy_to_user(arg, b.as_ptr(), b.len()) } != 0 { EFAULT } else { 0 }
-}
-fn g32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
-fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
-fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
-fn pstr(b: &mut [u8], o: usize, n: usize, s: &str) {
-    let k = s.len().min(n - 1);
-    b[o..o + k].copy_from_slice(&s.as_bytes()[..k]);
-}
 
 fn fourcc(kind: u8) -> u32 {
     match kind { FMT_MJPEG => 0x4750_4A4D, FMT_YUYV => 0x5659_5559, FMT_NV12 => 0x3231_564E, _ => 0 }
@@ -438,7 +389,7 @@ fn stream_off(d: &mut Dev) {
     d.queued = [false; MAX_BUFS];
 }
 
-fn ioctl(pid: u32, fd: usize, id: u32, cmd: usize, arg: usize) -> isize {
+pub(super) fn ioctl(pid: u32, fd: usize, id: u32, cmd: usize, arg: usize) -> isize {
     if cmd == VIDIOC_DQBUF { return dqbuf(pid, fd, id, arg); }
     let mut d = DEV.lock();
     if d.owner != id { return EBUSY; }

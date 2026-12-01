@@ -152,6 +152,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # camtest (lane lapv4l2): V4L2 mmap capture from /dev/video0; --probe is the no-camera regress check.
     echo "[userland] Building camtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/camtest" userland/camtest/camtest.c
+    # vdectest (lane v4l2m2m): V4L2 m2m framework + media requests against the virtual vdec-test decoder.
+    echo "[userland] Building vdectest (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/vdectest" userland/vdectest/vdectest.c
     # syscalltest: splice/tee/vmsplice, rseq and pidfd (checked against a host kernel).
     echo "[userland] Building syscalltest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/syscalltest" userland/syscalltest/syscalltest.c
