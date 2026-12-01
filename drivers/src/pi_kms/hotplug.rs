@@ -28,9 +28,15 @@ struct PortRec {
     modes: String,
     changes: u32,
     uevents: u32,
+    /// The sink's EDID blocks and parsed mode list (what the DRM connector reports).
+    raw: Vec<u8>,
+    list: Vec<Mode>,
 }
 
-static RECS: Mutex<[PortRec; 2]> = Mutex::new([PortRec { connected: false, known: false, edid_ok: false, hdmi: false, blocks: 0, modes: String::new(), changes: 0, uevents: 0 }, PortRec { connected: false, known: false, edid_ok: false, hdmi: false, blocks: 0, modes: String::new(), changes: 0, uevents: 0 }]);
+const REC0: PortRec = PortRec { connected: false, known: false, edid_ok: false, hdmi: false, blocks: 0, modes: String::new(), changes: 0, uevents: 0, raw: Vec::new(), list: Vec::new() };
+static RECS: Mutex<[PortRec; 2]> = Mutex::new([REC0, REC0]);
+/// The DRM core (CRTC B) brought HDMI1 up: the exerciser's hold timer and bring-up leave it alone.
+static DRM_OWNED: AtomicBool = AtomicBool::new(false);
 static STORMS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -69,13 +75,13 @@ pub fn text(out: &mut String) {
     }
 }
 
-fn edid_of(n: usize, ppc: u32) -> (edid::Edid, usize) {
+fn edid_of(n: usize, ppc: u32) -> (edid::Edid, usize, Vec<u8>) {
     match hdmi::read_edid(n) {
         Some(r) => {
             let blocks: Vec<&[u8]> = (0..r.blocks).map(|i| &r.data[i * 128..(i + 1) * 128]).collect();
-            (edid::parse(&blocks, ppc), r.blocks)
+            (edid::parse(&blocks, ppc), r.blocks, r.data[..r.blocks * 128].to_vec())
         }
-        None => (edid::fallback(ppc), 0),
+        None => (edid::fallback(ppc), 0, Vec::new()),
     }
 }
 
@@ -108,7 +114,7 @@ fn run(hd: usize, hold_s: Option<u64>) {
                 if st[n].storming { STORMS[n].fetch_add(1, Ordering::Relaxed); }
                 log(&format!("[pikms] hpd: hdmi{} {}{}\n", n, if connected { "connected" } else { "disconnected" }, if uevent { "" } else { " (uevent suppressed: hotplug storm)" }));
             }
-            let (e, blocks) = if connected { edid_of(n, ppc) } else { (edid::fallback(ppc), 0) };
+            let (e, blocks, raw) = if connected { edid_of(n, ppc) } else { (edid::fallback(ppc), 0, Vec::new()) };
             {
                 let mut r = RECS.lock();
                 let p = &mut r[n];
@@ -118,6 +124,8 @@ fn run(hd: usize, hold_s: Option<u64>) {
                 p.hdmi = e.hdmi;
                 p.blocks = blocks;
                 p.modes = if p.edid_ok { e.modes().iter().map(fmt_mode).collect::<Vec<_>>().join(" ") } else { String::new() };
+                p.raw = if p.edid_ok { raw } else { Vec::new() };
+                p.list = if p.edid_ok { e.modes().to_vec() } else { Vec::new() };
                 if matches!(out, Out::Changed { .. }) { p.changes += 1; if let Out::Changed { uevent: true, .. } = out { p.uevents += 1; } }
             }
             if matches!(out, Out::Initial { .. }) {
@@ -133,14 +141,14 @@ fn run(hd: usize, hold_s: Option<u64>) {
                 let up = P1_UP.load(Ordering::Acquire);
                 match hpd::port1_action(out, up, hold_s.is_some()) {
                     Port1::BringUp => if let Some(e) = edids[1].as_ref() { port1_up(hd, e); },
-                    Port1::TearDown => port1_down("sink unplugged"),
+                    Port1::TearDown => { port1_down("sink unplugged"); crate::pi_kms::crtcb::on_down("sink unplugged"); }
                     Port1::Idle => {}
                 }
             }
         }
         if P1_UP.load(Ordering::Acquire) {
             let since = PORT1.lock().as_ref().map_or(now, |p| p.since_ns);
-            if let Some(h) = hold_s { if now.wrapping_sub(since) >= h * 1_000_000_000 { port1_down("hold time elapsed"); } }
+            if let Some(h) = hold_s.filter(|_| !DRM_OWNED.load(Ordering::Acquire)) { if now.wrapping_sub(since) >= h * 1_000_000_000 { port1_down("hold time elapsed"); } }
             if P1_UP.load(Ordering::Acquire) && now.wrapping_sub(last_health) >= 5_000_000_000 {
                 last_health = now;
                 if let Some(p1) = PORT1.lock().as_ref() {
@@ -157,7 +165,7 @@ fn pv1_rd(off: usize) -> u32 { unsafe { ((PV_VA[1].load(Ordering::Relaxed) + off
 
 /// Bring up channel 1 / PV1 / HDMI1 in HDMI0's current mode over an empty list. Logs the outcome.
 fn port1_up(hd: usize, e: &edid::Edid) {
-    if P1_UP.load(Ordering::Acquire) { return; }
+    if P1_UP.load(Ordering::Acquire) || DRM_OWNED.load(Ordering::Acquire) { return; }
     let _serial = SERIAL.lock();
     let Some(snap) = modeset::snapshot() else { log("[pikms] hdmi1: no modeset state (HDMI0 mode unknown), not bringing the port up\n"); return };
     let m = snap.cur;
@@ -166,32 +174,64 @@ fn port1_up(hd: usize, e: &edid::Edid) {
         note_err("sink lacks the hdmi0 mode");
         return;
     }
-    let Some(port) = hdmi::map_port(1, hd) else { note_err("ioremap hdmi1"); return };
+    let _ = bring_up_locked(hd, snap, m, e.hdmi);
+}
+
+/// Channel 1 / PV1 / HDMI1 up in `m` over an empty list (`SERIAL` held). Returns the list head.
+fn bring_up_locked(hd: usize, snap: modeset::Snap, m: Mode, sink_hdmi: bool) -> Result<usize, &'static str> {
+    let Some(port) = hdmi::map_port(1, hd) else { note_err("ioremap hdmi1"); return Err("ioremap hdmi1") };
     let head = {
         let mut g = STATE.lock();
-        let Some(s) = g.as_mut() else { return };
-        let Some(h) = s.alloc.alloc(1, |at, len| (0..len).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else { drop(g); note_err("no free dlist word"); return };
+        let Some(s) = g.as_mut() else { return Err("no state") };
+        let Some(h) = s.alloc.alloc(1, |at, len| (0..len).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else { drop(g); note_err("no free dlist word"); return Err("no free dlist word") };
         h
     };
     wr(DLIST_OFF + head * 4, CTL0_END);
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
     let t0 = sched::monotonic_ns();
-    let r = hw_up(&port, &m, snap, head, e.hdmi);
+    let r = hw_up(&port, &m, snap, head, sink_hdmi);
     match r {
         Ok(()) => {
-            log(&format!("[pikms] hdmi1: pipe up in {} ms: {} ({}) regs: {}\n", sched::monotonic_ns().wrapping_sub(t0) / 1_000_000, fmt_mode(&m), if e.hdmi { "hdmi" } else { "dvi" }, port.summary()));
+            log(&format!("[pikms] hdmi1: pipe up in {} ms: {} ({}) regs: {}\n", sched::monotonic_ns().wrapping_sub(t0) / 1_000_000, fmt_mode(&m), if sink_hdmi { "hdmi" } else { "dvi" }, port.summary()));
             let mut g = PORT1.lock();
             let ups = g.as_ref().map_or(0, |p| p.ups) + 1;
             *g = Some(P1 { port, up: true, head, since_ns: sched::monotonic_ns(), mode: m, ups, last_err: String::new() });
             P1_UP.store(true, Ordering::Release);
+            Ok(head)
         }
         Err(why) => {
             log(&format!("[pikms] hdmi1: bring-up failed: {}; port torn down\n", why));
             hw_down(&port);
             free_head(head);
             note_err(why);
+            Err(why)
         }
     }
+}
+
+// ---- CRTC B (the DRM core drives HDMI1; `crtcb.rs`) ----
+
+/// What the HDMI-A-2 connector reports: (connected with a valid EDID, raw EDID blocks, mode list, sink is HDMI).
+pub(super) fn sink_view() -> (bool, Vec<u8>, Vec<Mode>, bool) {
+    let r = RECS.lock();
+    let p = &r[1];
+    (p.connected && p.edid_ok, p.raw.clone(), p.list.clone(), p.hdmi)
+}
+pub(super) fn drm_is_up() -> bool { P1_UP.load(Ordering::Acquire) }
+/// Bring HDMI1 up in `m` for the DRM core (an empty list; the first flip shows the picture).
+pub(super) fn drm_up(m: Mode, sink_hdmi: bool) -> Result<usize, &'static str> {
+    let _serial = SERIAL.lock();
+    if P1_UP.load(Ordering::Acquire) { return Err("hdmi1 pipe already up"); }
+    let Some(snap) = modeset::snapshot() else { return Err("hdmi0 modeset state unknown") };
+    DRM_OWNED.store(true, Ordering::Release);
+    let r = bring_up_locked(HD_VA.load(Ordering::Relaxed), snap, m, sink_hdmi);
+    if r.is_err() { DRM_OWNED.store(false, Ordering::Release); }
+    r
+}
+/// Take the pipe down for the DRM core (CRTC disabled, mode change). The channel is stopped when it returns.
+pub(super) fn drm_down(why: &str) {
+    port1_down(why);
+    DRM_OWNED.store(false, Ordering::Release);
 }
 
 fn note_err(why: &str) {
@@ -255,7 +295,7 @@ fn port1_down(why: &str) {
     let Some(p1) = g.as_mut() else { return };
     if !p1.up { return; }
     hw_down(&p1.port);
-    free_head(p1.head);
+    if !DRM_OWNED.load(Ordering::Acquire) { free_head(p1.head); }
     p1.up = false;
     P1_UP.store(false, Ordering::Release);
     log(&format!("[pikms] hdmi1: pipe torn down ({}); status={:#x} pv1_control={:#x} hdmi0 {}\n", why, rd(ch(1, CH_STATUS)), pv1_rd(PV_CONTROL),
@@ -265,6 +305,7 @@ fn port1_down(why: &str) {
 /// kexec stop hook: the next kernel finds HDMI1 as the firmware left it (dark).
 pub fn stop_for_kexec() {
     STOP.store(true, Ordering::Release);
+    crate::pi_kms::crtcb::stop();
     if !P1_UP.load(Ordering::Acquire) { return; }
     let Some(mut g) = PORT1.try_lock() else { return };
     let Some(p1) = g.as_mut() else { return };
