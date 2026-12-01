@@ -26,6 +26,9 @@ pkg encodings 1.1.0-r0 main Q1PxTFMUDy30EszcNcr+pD40QmsEk= 2dff25f7e2765bd66bf19
 pkg ffmpeg-libavcodec 9.1-r0 community Q1auxXMArsLBRE99yqrc7ARcUj8qI= 4060e8c179b4d06c7639459f0c1c9a9ffafe1aa8d048543aa9c2fc2036e1f900 -
 pkg ffmpeg-libavutil 9.1-r0 community Q1CfvJUI3DEPKoBox0e1zOJjZ2FFY= e61f21574b16c9e2efa8b0f1b5ad9916329d409fae008e94fc144cad7ae4a602 -
 pkg ffmpeg-libswresample 9.1-r0 community Q1LDUNOKD/xd0J4DiGFYuTqwtlUtQ= ef676c9c7c16a39f9c478277e5808dbe3a43cdfb3d5c36c3d1ae11a8bdc2485a -
+pkg ffmpeg8-libavcodec 8.1.3-r3 community Q1U2TvMSGXZgG4VqdkIzkYCpPsWF8= e81cf36de8d7835e16b7b0874e6e872072eb8b084c45af65e6ab2bd171a5026e -
+pkg ffmpeg8-libavutil 8.1.3-r3 community Q13GcwazoUdiFnrk6XR1dIJKwMUDs= 6ac5d28288fa4dc6a14d8911302ece4afd8fa85ab9ce536c543336300083788a -
+pkg ffmpeg8-libswresample 8.1.3-r3 community Q1z3jVKxmYxuJVBhAq3vIJbDV5yBM= c3864a92d93260009bcc6b70437324bbeeeada1bd4fc3c1d8ece5a15ac878023 -
 pkg firefox 161.0-r0 community Q1zTMFtCqRVMBZop1uwv7gmYIif4g= 2481f3ef5e7458b24de8381e0a5ccb5f35a9608e91c0767956547e68bef5edba -
 pkg font-dejavu 2.37-r6 main Q1DvM+6EZjOYWVlIUK9BvMYfZcA0I= 352f8513b9be7696007a305a0245c8b2daa54885b1fe7180e52c7f2f61dfb80b -
 pkg fontconfig 2.18.4-r0 main Q1WvoqTtwT0mUu4DEnvwPTTxTOfb4= 8c9a6ba86895c11d7f85ec4f98347eb2e5565ff342fd46bb43d37d8018ab7d2d trigger
@@ -225,6 +228,7 @@ held so:libEGL.so.1 kmscube
 held so:libGL.so.1 firefox
 held so:libGLESv2.so.2 kmscube
 held so:libdrm.so.2 ffmpeg-libavutil
+held so:libdrm.so.2 ffmpeg8-libavutil
 held so:libdrm.so.2 kmscube
 held so:libdrm.so.2 libva
 held so:libdrm.so.2 libva-utils
