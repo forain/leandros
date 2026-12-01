@@ -50,3 +50,8 @@ mtdev
 pixman
 libdisplay-info
 kmscube
+# LeandrOS-patched e2fsprogs (forain/leandros-apk): undo-durable + shrink-guard + e2undo-crash patches; provides/replaces Alpine's
+# e2fsprogs, -libs, -extra (provider_priority), so name all three. Used by the installer, ext4 shrink and the e2undo tests.
+e2fsprogs-leandros
+e2fsprogs-leandros-libs
+e2fsprogs-leandros-extra

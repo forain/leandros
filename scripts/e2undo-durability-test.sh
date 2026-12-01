@@ -1,6 +1,6 @@
 #!/bin/sh
 # e2undo-durability-test.sh [aarch64|x86_64] -- host-side proof (no QEMU) that
-# ports/e2fsprogs' patched libext2fs.so.2 keeps resize2fs's undo file durable.
+# e2fsprogs-leandros' (APK) patched libext2fs.so.2 keeps resize2fs's undo file durable.
 # In an Alpine 3.24 container: shrink an ext4 image with data placed high under
 # `resize2fs -z`, kill -9 it at several moments, `e2undo`, and compare the image
 # byte for byte with the first 1 GiB of the pre-image (the part a regular-file
@@ -10,12 +10,12 @@
 set -eu
 ARCH="${1:-aarch64}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LIB="$ROOT/ports/e2fsprogs/out/$ARCH/usr/lib"
-[ -f "$LIB/libext2fs.so.2" ] || { echo "build ports/e2fsprogs first"; exit 2; }
+LIB=$(mktemp -d "${TMPDIR:-/tmp}/e2fs-lib.XXXXXX")
+python3 -I "$ROOT/scripts/e2fs-patched-lib.py" "$ARCH" "$LIB" || { echo "no patched libext2fs from the e2fsprogs-leandros-libs lock entry"; exit 2; }
 . "$ROOT/scripts/container-lib.sh"
 leandros_pick_alpine || { echo "no Alpine backend: $ALPINE_WHY"; exit 2; }
 SNAP=$(mktemp -d "${TMPDIR:-/tmp}/e2undo-test.XXXXXX")
-mkdir -p "$SNAP/lib"; cp "$LIB/libext2fs.so.2" "$LIB/libleandros_ssp.so.1" "$SNAP/lib/"
+mkdir -p "$SNAP/lib"; cp "$LIB/libext2fs.so.2" "$SNAP/lib/"; rm -rf "$LIB"
 cat > "$SNAP/run.sh" <<'IN'
 set -eu
 apk add --no-cache e2fsprogs e2fsprogs-extra >/dev/null

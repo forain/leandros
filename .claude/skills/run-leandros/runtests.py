@@ -176,6 +176,21 @@ FFREQ_CHECK = (
     "fi; test $__f = 0"
 )
 
+# lane apke2fs: e2fsprogs-leandros (APK from the leandros repo: Alpine e2fsprogs + undo-durable/guard/e2undo-crash patches) is the e2fsprogs in the image
+E2FS_CHECK = (
+    "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"e2fs: $1: PASS\" || { echo \"e2fs: $1: FAIL\"; __f=1; }; }; "
+    "t apkdb 'for p in e2fsprogs-leandros e2fsprogs-leandros-libs e2fsprogs-leandros-extra; do grep -qx P:$p /lib/apk/db/installed || exit 1; done; ! grep -qx P:e2fsprogs /lib/apk/db/installed'; "
+    "t bin_names 'for n in mke2fs mkfs.ext4 e2fsck fsck.ext4 resize2fs dumpe2fs e2undo; do command -v $n || exit 1; done'; "
+    "t patched_undo 'grep -q E2UNDO_CRASH /usr/sbin/e2undo'; "
+    "rm -f /tmp/e2.img /tmp/e2.undo; "
+    "t mkfs 'dd if=/dev/zero of=/tmp/e2.img bs=1M count=64 && mkfs.ext4 -q -F /tmp/e2.img'; "
+    "t fsck 'e2fsck -fn /tmp/e2.img'; "
+    "t resize_undo 'resize2fs -z /tmp/e2.undo /tmp/e2.img 40M'; "
+    "t fsck_shrunk 'e2fsck -fn /tmp/e2.img'; "
+    "t e2undo 'e2undo /tmp/e2.undo /tmp/e2.img && e2fsck -fn /tmp/e2.img && dumpe2fs -h /tmp/e2.img | grep -q \"Block count: *16384\"'; "
+    "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
+)
+
 SYSFS_CHECK = (
     "__f=0; "
     "t() { eval \"$2\" >/dev/null 2>&1 && echo \"sysfs: $1: PASS\" || { echo \"sysfs: $1: FAIL\"; __f=1; }; }; "
@@ -313,6 +328,7 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
 SUITES = {
     "ffreq": [FFREQ_CHECK],
+    "e2fs": [E2FS_CHECK],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
