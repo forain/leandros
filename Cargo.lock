@@ -127,6 +127,7 @@ version = "0.1.0"
 dependencies = [
  "boot",
  "evdev-server",
+ "hevcparse",
  "ipc",
  "leandros-lib",
  "mm",
@@ -212,6 +213,10 @@ dependencies = [
  "hash32",
  "stable_deref_trait",
 ]
+
+[[package]]
+name = "hevcparse"
+version = "0.1.0"
 
 [[package]]
 name = "ipc"

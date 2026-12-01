@@ -23,6 +23,7 @@ members = [
     "lib",
     "lib/netctl-abi",
     "lib/bt-host",
+    "lib/hevcparse",
     "lib/kmod-abi",
     "lib/seccomp-bpf",
     "kvm",
