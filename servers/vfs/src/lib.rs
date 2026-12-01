@@ -13196,7 +13196,27 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                     r
                 };
                 match r {
-                    Some((n, d)) => (n, d, 0x5000_0000 + cur as u64),
+                    Some((n, d)) => {
+                        // Block sysfs: d_ino is the registered id stat reports.
+                        let ino = if sysclass::is_overlay_dev(dev) {
+                            // Same inode lstat reports for the child (links, dirs, attributes).
+                            sysclass::dir_path(dev, level).map_or(0x5000_0000 + cur as u64, |mut pp| {
+                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
+                                pp.extend_from_slice(&name[..n]);
+                                let mut lb = [0u8; 96];
+                                if sysclass::link(&pp, &mut lb).is_some() { path_ino(&pp, 6) }
+                                else if let Some((d2, l2)) = sysclass::dir(&pp) { 0x5000_0000 + (d2 as u64) * 8 + l2 as u64 }
+                                else { path_ino(&pp, 5) }
+                            })
+                        } else {
+                            block::sysfs_dir_path(dev, level).and_then(|mut pp| {
+                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
+                                pp.extend_from_slice(&name[..n]);
+                                block::sysfs_node_id(&pp)
+                            }).map_or(0x5000_0000 + cur as u64, |i| i.0)
+                        };
+                        (n, d, ino)
+                    }
                     None => break,
                 }
             };

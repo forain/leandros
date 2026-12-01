@@ -1596,6 +1596,30 @@ static void t_fhandle_follow(void)
  * EOPNOTSUPP (AT_HANDLE_FID still identifies), kernfs round-trips, f2fs rejects
  * a wrong generation with ESTALE. */
 #define FH_AT_HANDLE_FID 0x200
+/* getdents d_ino must equal lstat st_ino for every sysfs entry. */
+#include <dirent.h>
+static void t_sysfs_dino(void)
+{
+    const char *dirs[] = { "/sys/class/block", "/sys/class/block/loop0", "/sys/class/block/loop0/queue", "/sys/class/block/loop0/device", "/sys/block", "/sys/dev/block", "/sys/class/drm", "/sys/class/input" };
+    int bad = 0, seen = 0, ndirs = 0;
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d) continue;
+        ndirs++;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char p[512]; struct stat st;
+            snprintf(p, sizeof p, "%s/%s", dirs[i], de->d_name);
+            if (lstat(p, &st) != 0) continue;
+            seen++;
+            if (st.st_ino != de->d_ino) { if (bad++ < 5) printf("  sysfs_dino: %s d_ino=%llx st_ino=%llx\n", p, (unsigned long long)de->d_ino, (unsigned long long)st.st_ino); }
+        }
+        closedir(d);
+    }
+    report("t_sysfs_dino_eq_stat", ndirs >= 3 && seen > 10 && bad == 0);
+}
+
 /* Block sysfs nodes (/sys/class/block/loopN/loop/...) have registered ids: a
  * handle is id + generation and decodes with no per-boot table. It survives
  * unrelated node churn, goes ESTALE once its node is removed, and stays ESTALE
@@ -1694,10 +1718,11 @@ static void t_fhandle_classes(void)
         report("t_fhandle_mqueue_eopnotsupp", r == -1 && e == EOPNOTSUPP);
     }
     t_fhandle_sysfs_ids();
+    t_sysfs_dino();
     /* sysfs (kernfs): encode and decode round-trip */
-    if (stat("/sys/kernel", &sb) == 0) {
+    if (stat("/sys/class/block/loop0/size", &sb) == 0) {
         memset(&h, 0, sizeof h); h.hb = 20;
-        r = syscall(FH_N2H, AT_FDCWD, "/sys/kernel", &h, &mid, 0);
+        r = syscall(FH_N2H, AT_FDCWD, "/sys/class/block/loop0/size", &h, &mid, 0);
         int mf = open("/sys", O_RDONLY | O_DIRECTORY);
         int fd = (r == 0 && mf >= 0) ? (int)syscall(FH_OPEN, mf, &h, O_RDONLY) : -1;
         struct stat so; int ok = fd >= 0 && fstat(fd, &so) == 0 && so.st_ino == sb.st_ino;
