@@ -111,7 +111,7 @@ impl FakeStream {
         // Byte 12 = 0xAA: a job that never completes (hardware hang). The wait must end on SIGKILL,
         // the way every sleeping wait of a real decode path does, and the picture is given up.
         if data.get(12) == Some(&0xAA) && self.cur == Some((w, h)) {
-            STUCK.wait_event(|| false);
+            STUCK.wait_event_killable_deadline(|| false, u64::MAX);
             return bad;
         }
         if self.cur != Some((w, h)) {

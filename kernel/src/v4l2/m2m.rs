@@ -498,8 +498,14 @@ fn announce(c: &mut Ctx, f: Frame) {
     c.vis_w = f.w;
     c.vis_h = f.h;
     c.known = true;
+    let before = (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h);
     c.set_cap_dims();
     c.need_cap = true;
+    // The first header of a stream: a client that already streams a CAPTURE queue of exactly the
+    // announced layout (FFmpeg's hevc_v4l2m2m sets it up from the OUTPUT size before the event can
+    // exist, and a header split over several buffers is only seen on a later QBUF) has nothing to
+    // redo, so decoding does not wait for an acknowledgement it may never send.
+    if initial && c.cap.streaming && before == (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h) { c.need_cap = false; }
     if !initial { finish_last(c); }
     c.ev.send(EVENT_SOURCE_CHANGE, 0, SRC_CH_RESOLUTION);
     note_wake(open_key(c.open));
@@ -875,10 +881,11 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             if c.q(out).mp != mp && !c.q(out).bufs.is_empty() { return EINVAL; }
             if cmd == VIDIOC_STREAMON {
                 if c.q(out).bufs.is_empty() { return EINVAL; }
-                if !c.q(out).streaming {
-                    c.q(out).streaming = true;
-                    if !out { c.need_cap = false; }
-                }
+                c.q(out).streaming = true;
+                // STREAMON on a CAPTURE queue that already streams is the client's acknowledgement of a
+                // source change too: FFmpeg's hevc_v4l2m2m starts CAPTURE before the first header is
+                // seen and re-runs REQBUFS/STREAMON on it afterwards without a STREAMOFF.
+                if !out { c.need_cap = false; }
                 schedule(c);
             } else {
                 cancel(c, out);
