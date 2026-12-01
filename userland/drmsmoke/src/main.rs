@@ -2219,6 +2219,26 @@ unsafe fn hs_proc_has(needle: &[u8]) -> bool {
     mc_contains(&buf[..n], needle)
 }
 
+/// Prints the `extpipe:` line of /proc/i915 (diagnostics for a failed check).
+unsafe fn hs_proc_dump() {
+    let f = open(b"/proc/i915\0".as_ptr(), O_RDONLY);
+    if f < 0 { return; }
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    loop {
+        let r = read(f, buf.as_mut_ptr().add(n) as *mut c_void, 8192 - n);
+        if r <= 0 { break; }
+        n += r as usize;
+        if n >= 8192 { break; }
+    }
+    close(f);
+    let b = &buf[..n];
+    let Some(i) = (0..n.saturating_sub(8)).find(|&i| &b[i..i + 8] == b"extpipe:") else { puts(b"hs: no extpipe line\n\0".as_ptr()); return };
+    let e = (i..n).find(|&j| b[j] == b'\n').unwrap_or(n);
+    write(1, b[i..e].as_ptr() as *const c_void, e - i);
+    write(1, b"\n".as_ptr() as *const c_void, 1);
+}
+
 unsafe fn hs_link(fd: c_int, conn: u32) -> u64 {
     let mut ids = [0u32; 24]; let mut vals = [0u64; 24];
     let n = mc_props(fd, conn, 0xc0c0_c0c0, &mut ids, &mut vals);
@@ -2254,7 +2274,10 @@ unsafe fn hotplug_sim() -> i32 {
     // Enable both: HDMI on CRTC 2 (pipe B), DP on CRTC 3 (pipe C), one atomic commit.
     let mut a = Ab::new();
     a.light(0x101, 2, blob).plane(32, 2, fb0, 1280, 720).light(0x102, 3, blob).plane(34, 3, fb1, 1280, 720);
-    let ok = a.go(fd, MS | FL) == 0 && mc_events(fd, 2) == 0b110;
+    let go = a.go(fd, MS | FL);
+    let ev = mc_events(fd, 2);
+    print_dec(b"hs: enable go=", go as u64); print_dec(b"hs: events=", ev as u64); hs_proc_dump();
+    let ok = go == 0 && ev == 0b110;
     if !report(b"HP_ENABLE_BOTH", ok && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL") && hs_proc_has(b" dp 0x14x4")) { failures += 1; }
 
     // DP short pulse with the link lost: retrained, link-status stays GOOD, pipe stays lit.
@@ -2268,7 +2291,9 @@ unsafe fn hotplug_sim() -> i32 {
     if !report(b"HP_UNPLUG_LIT", ok && hs_conn(fd, 0x101).0 == 2 && hs_proc_has(b"B DDI1/DPLL")) { failures += 1; }
     let mut o = Ab::new();
     o.off(0x101, 2).plane(32, 2, 0, 0, 0);
-    let ok = o.go(fd, MS) == 0;
+    let go = o.go(fd, MS);
+    print_dec(b"hs: disable go=", go as u64); hs_proc_dump();
+    let ok = go == 0;
     if !report(b"HP_DISABLE_FREES_PIPE", ok && hs_proc_has(b"B off") && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
 
     // Replug the HDMI sink and light it on pipe C after the DP sink goes away.
