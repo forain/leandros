@@ -177,7 +177,7 @@ runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm -cpu host -m 
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
 mon() { (echo "$1"; sleep 2) | socat - UNIX-CONNECT:mon.sock 2>&1 | tr -d '\r'; }
-lastn() { grep -a '^TICK' $1 | tail -n 1 | cut -d' ' -f2; }
+lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
 waitn() { # $1 log, $2 min tick, $3 timeout s
   i=0; while [ $i -lt $3 ]; do n=$(lastn $1); [ -n "$n" ] && [ "$n" -ge $2 ] && return 0; sleep 2; i=$((i+2)); done; return 1; }
 rm -f mon.sock mig*.bin s*.log*
