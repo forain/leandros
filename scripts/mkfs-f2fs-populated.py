@@ -2897,6 +2897,19 @@ def main():
     else:
         print(f"  (no GStreamer staged: {_gst_root} missing — ports/gstreamer/build.sh {arch})")
 
+    # ── FFmpeg 8.1 + V4L2 Request HEVC hwaccel (aarch64, ports/ffmpeg62) ──────
+    # libavcodec.so.62/libavutil.so.60/libswresample.so.6 (+ avformat/avfilter/avdevice/swscale) and
+    # /usr/bin/ffmpeg, ffprobe from the Raspberry Pi FFmpeg fork; replaces Alpine's ffmpeg8 on aarch64.
+    _ff_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                             "..", "ports", "ffmpeg62", "out", arch))
+    if arch == "aarch64":
+        if os.path.isfile(os.path.join(_ff_root, "usr", "lib", "libavcodec.so.62")):
+            _ff_n, _ff_bytes, _ff_won = _overlay_port_tree(_ff_root)
+            print(f"  FFmpeg(v4l2request): {_ff_n} file(s), {_ff_bytes // (1024 * 1024)} MiB "
+                  f"from {_ff_root}; image copy kept for {len(_ff_won)}: {' '.join(sorted(_ff_won))}")
+        else:
+            print(f"  (no FFmpeg v4l2request staged: {_ff_root} missing — ports/ffmpeg62/build.sh {arch})")
+
     # ── libflatpak (optional, ports/libflatpak) ─────────────────────────────
     # libflatpak.so.0 + closure (ostree, json-glib, libarchive, gpgme, ...) so
     # cosmic-store's Flatpak backend starts without `apk add flatpak`. Same overlay rules.

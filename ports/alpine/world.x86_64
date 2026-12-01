@@ -4,3 +4,5 @@
 intel-media-driver
 intel-gmmlib
 libva-utils
+# libavcodec.so.62 compat libs for Firefox (aarch64 gets them from ports/ffmpeg62).
+ffmpeg8-libavcodec
