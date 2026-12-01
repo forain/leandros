@@ -6209,16 +6209,121 @@ pub(crate) fn pid_on_cpu(cpu: usize) -> u32 { CURRENT_PID[cpu.min(MAX_CPUS - 1)]
 /// was three of those), one that is "out" is a userland busy loop. One
 /// relaxed store on entry and exit; the pid load is a per-CPU atomic.
 static LAST_SYSCALL: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+/// Per-pid address of the user frame of the syscall in progress (same index
+/// as `LAST_SYSCALL`): it lives on the task's kernel stack, so a blocked task's
+/// `/proc/<pid>/syscall` reads its arguments, sp and pc from it.
+static LAST_SYSCALL_FRAME: [AtomicUsize; 1024] = [const { AtomicUsize::new(0) }; 1024];
 
 #[inline]
-pub fn note_syscall_enter(number: usize) {
+pub fn note_syscall_enter(number: usize, frame_ptr: usize) {
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     CUR_SYSCALL[id].store(number as u32, Ordering::Relaxed);
     let pid = CURRENT_PID[id].load(Ordering::Relaxed);
+    LAST_SYSCALL_FRAME[(pid as usize) & 1023].store(frame_ptr, Ordering::Relaxed);
     LAST_SYSCALL[(pid as usize) & 1023]
         .store(((pid as u64) << 32) | ((number as u64) << 1) | 1, Ordering::Relaxed);
     sysacct::enter(id);
 }
+/// `/proc/syscall_trace_pid`: the thread group whose path-taking syscalls are
+/// logged (`[SCTRACE]`, console + klog) by `syscall::dispatch`; 0 = off.
+pub static SCTRACE_TGID: AtomicU32 = AtomicU32::new(0);
+
+/// What `/proc/<tid>/{wchan,syscall}` need of a task: `None` = no such task.
+/// `blocked` is false for a running/ready task (Linux prints "0" / "running").
+struct WaitView { blocked: bool, stopped: bool, blocked_on: Option<u32>, futex: bool,
+                  nr: Option<u32>, frame: usize }
+
+fn wait_view(tid: Pid) -> Option<WaitView> {
+    for _ in 0..1000 {
+        if let Some(rq) = RUN_QUEUE.try_lock() {
+            let t = rq.find_pid(tid)?;
+            let st = t.eff_state();
+            let slot = LAST_SYSCALL[(tid as usize) & 1023].load(Ordering::Relaxed);
+            let in_sc = (slot >> 32) as u32 == tid && slot & 1 != 0;
+            return Some(WaitView {
+                blocked: st == TaskState::Blocked,
+                stopped: st == TaskState::Stopped,
+                blocked_on: t.blocked_on,
+                futex: t.blocked_futex != 0,
+                nr: if in_sc { Some(((slot >> 1) & 0xffff) as u32) } else { None },
+                frame: if in_sc { LAST_SYSCALL_FRAME[(tid as usize) & 1023].load(Ordering::Relaxed) } else { 0 },
+            });
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+mod scnr { pub const READ: [u32; 3] = [0, 19, 17]; pub const WRITE: [u32; 3] = [1, 20, 18];
+    pub const POLL: [u32; 3] = [7, 23, 271]; pub const EPOLL: [u32; 3] = [232, 281, 441];
+    pub const SLEEP: [u32; 2] = [35, 230]; pub const FUTEX: u32 = 202; pub const WAIT: [u32; 2] = [61, 247];
+    pub const ACCEPT: [u32; 2] = [43, 288]; pub const RECV: [u32; 2] = [45, 47]; pub const SEND: [u32; 2] = [44, 46];
+    pub const CONNECT: u32 = 42; pub const SIGWAIT: [u32; 3] = [34, 130, 128]; pub const FLOCK: u32 = 73;
+    pub const PSELECT: u32 = 270; }
+#[cfg(target_arch = "aarch64")]
+mod scnr { pub const READ: [u32; 3] = [63, 65, 67]; pub const WRITE: [u32; 3] = [64, 66, 68];
+    pub const POLL: [u32; 3] = [73, 72, 72]; pub const EPOLL: [u32; 3] = [22, 441, 441];
+    pub const SLEEP: [u32; 2] = [101, 115]; pub const FUTEX: u32 = 98; pub const WAIT: [u32; 2] = [260, 95];
+    pub const ACCEPT: [u32; 2] = [202, 242]; pub const RECV: [u32; 2] = [207, 212]; pub const SEND: [u32; 2] = [206, 211];
+    pub const CONNECT: u32 = 203; pub const SIGWAIT: [u32; 3] = [133, 137, 133]; pub const FLOCK: u32 = 32;
+    pub const PSELECT: u32 = 72; }
+
+/// `/proc/<tid>/wchan`: Linux semantics (the kernel function a blocked task
+/// sleeps in, "0" when it is running or runnable). LeandrOS has no kernel
+/// symbolization at the sleep site, so the name is a stable one per wait kind:
+/// the Linux function that waits for that kind of event, chosen from the wait
+/// primitive (futex / poll channel / port) refined by the blocking syscall.
+pub fn proc_wchan(tid: Pid) -> Option<&'static str> {
+    let v = wait_view(tid)?;
+    if v.stopped { return Some("do_signal_stop"); }
+    if !v.blocked { return Some("0"); }
+    let n = v.nr.unwrap_or(u32::MAX);
+    let is = |l: &[u32]| l.contains(&n);
+    Some(if v.futex || n == scnr::FUTEX { "futex_wait_queue" }
+        else if is(&scnr::EPOLL) { "do_epoll_wait" }
+        else if is(&scnr::SLEEP) { "hrtimer_nanosleep" }
+        else if is(&scnr::POLL) || n == scnr::PSELECT { "do_sys_poll" }
+        else if is(&scnr::WAIT) { "do_wait" }
+        else if is(&scnr::SIGWAIT) { "do_sigtimedwait" }
+        else if is(&scnr::ACCEPT) { "inet_csk_accept" }
+        else if is(&scnr::RECV) { "sock_recvmsg" }
+        else if is(&scnr::SEND) { "sock_sendmsg" }
+        else if n == scnr::CONNECT { "inet_stream_connect" }
+        else if n == scnr::FLOCK { "flock_lock_inode_wait" }
+        else if is(&scnr::READ) { "vfs_read" }
+        else if is(&scnr::WRITE) { "vfs_write" }
+        else if v.blocked_on == Some(POLL_WAIT_CHANNEL) { "do_sys_poll" }
+        else if v.blocked_on == Some(KWAIT_CHANNEL) { "kwait_event" }
+        else if v.blocked_on.is_some() { "ipc_wait_reply" }
+        else { "schedule" })
+}
+
+/// `/proc/<tid>/syscall`: "running" for a running/runnable task, "nr a0..a5
+/// sp pc" (decimal nr, 0x-hex rest) for one blocked in a syscall, and
+/// "-1 sp pc" for one blocked outside a syscall (sp/pc are unknown there and
+/// print as 0x0, a page-in or fault wait has no syscall frame).
+pub fn proc_syscall(tid: Pid) -> Option<alloc::string::String> {
+    use core::fmt::Write;
+    let v = wait_view(tid)?;
+    let mut s = alloc::string::String::new();
+    if !v.blocked && !v.stopped { s.push_str("running\n"); return Some(s); }
+    match v.nr {
+        Some(nr) if v.frame != 0 => {
+            let f = unsafe { core::ptr::read_volatile(v.frame as *const context::UserFrame) };
+            #[cfg(target_arch = "x86_64")]
+            let (a, sp, pc) = ([f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9], f.rsp, f.rip);
+            #[cfg(target_arch = "aarch64")]
+            let (a, sp, pc) = ([f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]], f.sp_el0, f.elr_el1);
+            let _ = write!(s, "{}", nr);
+            for x in a { let _ = write!(s, " {:#x}", x); }
+            let _ = write!(s, " {:#x} {:#x}\n", sp, pc);
+        }
+        _ => s.push_str("-1 0x0 0x0\n"),
+    }
+    Some(s)
+}
+
 /// Tag the current syscall with a 12-bit census sub-key (lane rddsys: the
 /// ioctl request), carried in bits 16..28 of the per-CPU syscall number so it
 /// follows the task across switches with `sc_saved`. The syscall's time is

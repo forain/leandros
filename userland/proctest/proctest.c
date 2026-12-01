@@ -31,6 +31,11 @@
  *   fd_reopen_other      open("/proc/<child>/fd/N") reopens the CHILD's fd N
  *                        (content read back); EACCES for another non-root
  *                        uid, ENOENT for a missing fd or pid
+ *   wchan_blocked        a child blocked in read(pipe) has a non-0 wchan (also
+ *                        under task/<tid>/)
+ *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
+ *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   syscall_path_trace   /proc/syscall_trace_pid <tgid> logs [SCTRACE] path lines
  * lifetime:
  *   clone3_exit_signal   clone3 exit_signal SIGUSR1: the parent gets SIGUSR1
  *                        and not SIGCHLD; plain waitpid is ECHILD, __WALL
@@ -1578,6 +1583,121 @@ static void proc_ns_dir(void) {
     if (ns_dir_check("/proc/self/ns", "proc_self_ns_dir") && ns_dir_check(p, "proc_pid_ns_dir")) pass("proc_ns_dir");
 }
 
+/* ---- /proc/<pid>/{wchan,syscall} and the per-pid path trace knob ---- */
+static int pt_slurp(const char *path, char *buf, size_t n) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t r = read(fd, buf, n - 1);
+    close(fd);
+    if (r < 0) return -1;
+    buf[r] = 0;
+    return (int)r;
+}
+
+/* Read `wpath` until it is (or is not) the running value "0" (<= 3 s). */
+static int wait_state(const char *wpath, int want_blocked, char *out, size_t n) {
+    out[0] = 0;
+    for (int i = 0; i < 300; i++) {
+        if (pt_slurp(wpath, out, n) > 0) {
+            int zero = !strcmp(out, "0") || !strcmp(out, "0\n");
+            if (want_blocked ? !zero : zero) return 1;
+        }
+        usleep(10000);
+    }
+    return 0;
+}
+
+static void wchan_syscall(void) {
+    int p[2];
+    if (pipe(p)) { fail("wchan_blocked", "pipe: %s", strerror(errno)); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        close(p[1]);
+        (void)!read(p[0], &b, 1);
+        _exit(0);
+    }
+    close(p[0]);
+    char wp[64], sp[64], twp[80], tsp[80], a[256], t[256], l[256] = "";
+    snprintf(wp, sizeof wp, "/proc/%d/wchan", (int)c);
+    snprintf(sp, sizeof sp, "/proc/%d/syscall", (int)c);
+    snprintf(twp, sizeof twp, "/proc/%d/task/%d/wchan", (int)c, (int)c);
+    snprintf(tsp, sizeof tsp, "/proc/%d/task/%d/syscall", (int)c, (int)c);
+    if (!wait_state(wp, 1, a, sizeof a)) fail("wchan_blocked", "child blocked in read(pipe): wchan stayed 0 or unreadable: '%s'", a);
+    else {
+        int ok = pt_slurp(twp, t, sizeof t) > 0 && strcmp(t, "0") && strcmp(t, "0\n");
+        for (char *q = a; *q; q++) if (*q == '\n') *q = 0;
+        if (ok && strlen(a) >= 2 && !strchr(a, ' ')) pass("wchan_blocked");
+        else fail("wchan_blocked", "wchan '%s', task/<tid>/wchan '%s'", a, ok ? t : "0");
+    }
+    char want[24];
+    snprintf(want, sizeof want, "%d 0x%x ", (int)SYS_read, p[0]);
+    t[0] = 0;
+    if (pt_slurp(sp, l, sizeof l) > 0 && !strncmp(l, want, strlen(want))) {
+        unsigned long long sp_v = 0, pc_v = 0, ar[6]; int nr;
+        int n = sscanf(l, "%d %llx %llx %llx %llx %llx %llx %llx %llx", &nr, &ar[0], &ar[1], &ar[2], &ar[3], &ar[4], &ar[5], &sp_v, &pc_v);
+        if (n == 9 && sp_v && pc_v && ar[2] == 1 && pt_slurp(tsp, t, sizeof t) > 0 && !strncmp(t, want, strlen(want))) pass("syscall_blocked");
+        else fail("syscall_blocked", "format '%s' (n=%d) task line '%s'", l, n, t);
+    } else fail("syscall_blocked", "want prefix '%s', got '%s'", want, l);
+    (void)!write(p[1], "x", 1);
+    wait_for(c, 3000, 0);
+    close(p[1]);
+
+    /* A busy child is running: syscall "running", wchan 0. */
+    c = fork();
+    if (c == 0) { for (;;) __asm__ volatile("" ::: "memory"); }
+    snprintf(wp, sizeof wp, "/proc/%d/wchan", (int)c);
+    snprintf(sp, sizeof sp, "/proc/%d/syscall", (int)c);
+    usleep(50000);
+    char w2[64] = "";
+    l[0] = 0;
+    int okw = pt_slurp(wp, w2, sizeof w2) > 0 && (!strcmp(w2, "0") || !strcmp(w2, "0\n"));
+    int oks = pt_slurp(sp, l, sizeof l) > 0 && !strcmp(l, "running\n");
+    if (okw && oks) pass("wchan_syscall_running");
+    else fail("wchan_syscall_running", "wchan '%s' syscall '%s'", w2, l);
+    kill(c, SIGKILL);
+    wait_for(c, 3000, 0);
+}
+
+static void syscall_path_trace(void) {
+    const char *knob = "/proc/syscall_trace_pid";
+    const char *marker = "/tmp/proctest-sctrace-marker-7f3a";
+    char b[32], pidtxt[16];
+    int fd = open(knob, O_RDWR);
+    if (fd < 0) { fail("syscall_path_trace", "open %s: %s", knob, strerror(errno)); return; }
+    snprintf(pidtxt, sizeof pidtxt, "%d", (int)getpid());
+    if (write(fd, pidtxt, strlen(pidtxt)) < 0) { fail("syscall_path_trace", "write: %s", strerror(errno)); close(fd); return; }
+    struct stat st;
+    (void)stat(marker, &st);
+    (void)!access(marker, F_OK);
+    int fd2 = open(knob, O_RDONLY);
+    ssize_t r = fd2 >= 0 ? read(fd2, b, sizeof b - 1) : -1;
+    if (fd2 >= 0) close(fd2);
+    b[r > 0 ? r : 0] = 0;
+    int readback = atoi(b) == (int)getpid();
+    (void)!write(fd, "0", 1);
+    close(fd);
+    (void)stat(marker, &st); /* off again: must not be logged */
+    int kf = open("/proc/klog", O_RDONLY);
+    int hits = 0;
+    if (kf >= 0) {
+        static char big[1 << 20];
+        size_t have = 0; ssize_t n;
+        while (have < sizeof big - 1 && (n = read(kf, big + have, sizeof big - 1 - have)) > 0) have += n;
+        big[have] = 0;
+        close(kf);
+        for (char *q = big; (q = strstr(q, "[SCTRACE]")); q++) {
+            char *e = strchr(q, '\n');
+            if (e) *e = 0;
+            if (strstr(q, marker) && strstr(q, pidtxt)) hits++;
+            if (!e) break;
+            *e = '\n';
+        }
+    }
+    if (readback && hits == 2) pass("syscall_path_trace");
+    else fail("syscall_path_trace", "readback %d, [SCTRACE] lines for the marker %d (want 2: stat + access, none after off)", readback, hits);
+}
+
 /* Kernel keyrings and listmount(2): quiet ENOSYS, as Linux without them. */
 static void quiet_enosys(void) {
 #ifdef __aarch64__
@@ -1658,6 +1778,8 @@ int main(int argc, char **argv) {
     random_uuid_files();
     proc_ns_dir();
     quiet_enosys();
+    wchan_syscall();
+    syscall_path_trace();
     for (int i = 0; i < ndirs; i++) tmpfile_link(dirs[i]);
 
     status_groups();
