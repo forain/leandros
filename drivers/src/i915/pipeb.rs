@@ -15,6 +15,14 @@
 //!                             bar for 10 s through `extpipe`, then turn it off.
 //!                             On the fake device the same sequence runs on the
 //!                             register simulator (`sim.rs`) and logs its trace.
+//!   `i915.pipeb_test=dp1|dp2`  the same on a DP sink (lane lapmulti-dp, also a USB-C
+//!                             DP-in sink through DDI-B/C): DPCD caps, link training
+//!                             with fallback, 10 s of bars, off. `i915.dp_rate=6|10|20`
+//!                             (DPCD code: RBR/HBR/HBR2) and `i915.dp_lanes=1|2|4` force
+//!                             the first link config; `i915.dp_tps3=0` forces TPS2. On
+//!                             the fake device it runs on SimHw + a simulated sink
+//!                             (`i915.dp_simfail=hbr2cr|lane3|eq` makes it fail training
+//!                             so the fallback logs show).
 //!   `i915.pipeb_mode=WxH`     the self-test mode (default: the sink's first).
 //!   `i915.hdmi_dvi=0|1`       0 = HDMI mode with an AVI infoframe (needs a sink
 //!                             that takes it), default DVI mode.
@@ -45,12 +53,14 @@ use super::extpipe::Timing;
 const M1080: Timing = Timing::M1080;
 
 pub(super) fn init(d: &Device) {
+    DEVID.store(d.func.device_id as u32, core::sync::atomic::Ordering::Relaxed);
+    extpipe::set_hpd_hook(hpd_hook);
     let test = word("i915.pipeb_test");
     let ddb = opt("i915.ddb_test") == Some(1);
     if d.fake && opt("i915.pipeb_stub") == Some(2) { sim_register(); }
     if test.is_none() && !ddb { return; }
-    if d.fake && test.map_or(true, |t| !matches!(t, "hdmi1" | "hdmi2")) {
-        ilog!("pipeb: i915.pipeb_test/ddb_test: skipped on the fake device (only hdmi1/hdmi2 run there, on the simulator)");
+    if d.fake && test.map_or(true, |t| !matches!(t, "hdmi1" | "hdmi2" | "dp1" | "dp2")) {
+        ilog!("pipeb: i915.pipeb_test/ddb_test: skipped on the fake device (only hdmi1/hdmi2/dp1/dp2 run there, on the simulator)");
         return;
     }
     let fake = d.fake;
@@ -62,7 +72,7 @@ pub(super) fn init(d: &Device) {
 fn worker(test: Option<&'static str>, ddb: bool, fake: bool) {
     if ddb { super::kms::ddb_test(); }
     if fake {
-        match test { Some("hdmi1") => sim_selftest(1), Some("hdmi2") => sim_selftest(2), _ => {} }
+        match test { Some("hdmi1") => sim_selftest(1), Some("hdmi2") => sim_selftest(2), Some("dp1") => sim_selftest_dp(1), Some("dp2") => sim_selftest_dp(2), _ => {} }
         return;
     }
     let m = super::kms::mmio();
@@ -72,7 +82,9 @@ fn worker(test: Option<&'static str>, ddb: bool, fake: bool) {
         Some("dryrun") => dryrun(&m),
         Some("hdmi1") => hdmi_selftest(&m, 1),
         Some("hdmi2") => hdmi_selftest(&m, 2),
-        Some(t) => ilog!("pipeb: unknown i915.pipeb_test={} (want pll, dryrun, hdmi1, hdmi2)", t),
+        Some("dp1") => ext_selftest(&m, 1, true),
+        Some("dp2") => ext_selftest(&m, 2, true),
+        Some(t) => ilog!("pipeb: unknown i915.pipeb_test={} (want pll, dryrun, hdmi1, hdmi2, dp1, dp2)", t),
     }
 }
 
@@ -142,12 +154,38 @@ fn draw(va: usize, w: u32, h: u32, pitch: u32, x: u32) {
     }
 }
 
-fn hdmi_selftest(m: &Mmio, ddi: u8) {
+fn hdmi_selftest(m: &Mmio, ddi: u8) { ext_selftest(m, ddi, false) }
+
+/// DPCD caps of the sink on DDI `ddi` (wells held around the read) and the
+/// knobs `i915.dp_rate` (DPCD code 6/10/20), `dp_lanes`, `dp_tps3`.
+fn dp_cfg(g: &Guard<'_, KHw>, ddi: u8, pi: Option<super::outputs::PortInfo>) -> Option<super::dp::DpCfg> {
+    if pi.map_or(false, |p| p.aux != ddi) {
+        ilog!("pipeb: dp{}: AUX channel {} != DDI {} is not supported", ddi, pi.map_or(0, |p| p.aux), ddi);
+        return None;
+    }
+    let io = Pw::ddi_io(ddi as u32)?;
+    g.pw_get(Pw::Pw2);
+    g.pw_get(io);
+    let caps = super::dp::read_caps(g, ddi, ddi as u32);
+    g.pw_put(io);
+    g.pw_put(Pw::Pw2);
+    let caps = match caps { Ok(c) => c, Err(e) => { ilog!("pipeb: dp{}: DPCD caps unreadable ({:?})", ddi, e); return None; } };
+    ilog!("pipeb: dp{}: sink DPCD rev 0x{:02x} max rate 0x{:02x} x{} lanes{}{}{}", ddi, caps.rev, caps.max_rate, caps.max_lanes,
+          if caps.enhanced { ", enhanced" } else { "" }, if caps.tps3 { ", TPS3" } else { "" }, if caps.dfp { ", branch device" } else { "" });
+    Some(super::dp::DpCfg { ch: ddi, caps, force_rate: opt("i915.dp_rate").unwrap_or(0) as u8, force_lanes: opt("i915.dp_lanes").unwrap_or(0) as u8,
+                            tps3: opt("i915.dp_tps3") != Some(0), devid: DEVID.load(core::sync::atomic::Ordering::Relaxed) as u16 })
+}
+
+static DEVID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `i915.pipeb_test=hdmi1|hdmi2|dp1|dp2` on the real hardware.
+fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
+    let kind = if dp { "dp" } else { "hdmi" };
     // Wait for the connector (HPD thread reprobes it).
     let t0 = now_ns();
     let info = loop {
-        if let Some((_, i)) = super::outputs::conn_on_ddi(ddi, true) { if i.connected && i.nmodes > 0 { break i; } }
-        if now_ns().wrapping_sub(t0) > 20_000_000_000 { ilog!("pipeb: hdmi{}: no connected HDMI connector on DDI-{} within 20 s (i915.extout=1 and a monitor needed)", ddi, (b'A' + ddi) as char); return; }
+        if let Some((_, i)) = super::outputs::conn_on_ddi(ddi, !dp) { if i.connected && i.nmodes > 0 { break i; } }
+        if now_ns().wrapping_sub(t0) > 20_000_000_000 { ilog!("pipeb: {}{}: no connected {} connector on DDI-{} within 20 s (i915.extout=1 and a monitor needed)", kind, ddi, if dp { "DP" } else { "HDMI" }, (b'A' + ddi) as char); return; }
         crate::kenv::sched::kthread::msleep(250);
     };
     let mut t = info.modes[0];
@@ -161,11 +199,11 @@ fn hdmi_selftest(m: &Mmio, ddi: u8) {
     let pi = super::outputs::port_info(ddi);
     let pitch = (tm.hd * 4 + 255) & !255;
     let size = pitch as u64 * tm.vd as u64;
-    let Some(gaddr) = super::kms::selftest_slot() else { ilog!("pipeb: hdmi{}: scanout slot busy", ddi); return };
-    if size > super::kms::SLOT_BYTES { ilog!("pipeb: hdmi{}: {}x{} does not fit a scanout slot", ddi, tm.hd, tm.vd); return; }
+    let Some(gaddr) = super::kms::selftest_slot() else { ilog!("pipeb: {}{}: scanout slot busy", kind, ddi); return };
+    if size > super::kms::SLOT_BYTES { ilog!("pipeb: {}{}: {}x{} does not fit a scanout slot", kind, ddi, tm.hd, tm.vd); return; }
     let pages = (size + 4095) / 4096;
     let order = (64 - (pages - 1).leading_zeros()) as usize;
-    let Some(phys) = crate::kenv::mm::buddy::alloc(order) else { ilog!("pipeb: hdmi{}: out of memory", ddi); return };
+    let Some(phys) = crate::kenv::mm::buddy::alloc(order) else { ilog!("pipeb: {}{}: out of memory", kind, ddi); return };
     let va = crate::kenv::mm::phys_to_virt(phys) as usize;
     draw(va, tm.hd, tm.vd, pitch, 0);
     super::kms::flush_for_display(phys as u64, size);
@@ -179,11 +217,16 @@ fn hdmi_selftest(m: &Mmio, ddi: u8) {
     let hw = KHw { m: *m };
     let g = Guard::new(&hw);
     let u0 = super::kms::underruns();
-    ilog!("pipeb: hdmi{}: lighting pipe {} on DDI-{} {}x{} {} kHz ({}), fb {} KiB at GGTT 0x{:x}",
-          ddi, ['B', 'C'][ddi as usize - 1], (b'A' + ddi) as char, tm.hd, tm.vd, tm.clock, if req.dvi { "DVI mode" } else { "HDMI mode" }, size >> 10, gaddr);
-    let r = EXT.lock().enable_hdmi(&g, req);
+    ilog!("pipeb: {}{}: lighting pipe {} on DDI-{} {}x{} {} kHz ({}), fb {} KiB at GGTT 0x{:x}",
+          kind, ddi, ['B', 'C'][ddi as usize - 1], (b'A' + ddi) as char, tm.hd, tm.vd, tm.clock, if req.dvi { "DVI mode" } else { "HDMI mode" }, size >> 10, gaddr);
+    let r = if dp {
+        match dp_cfg(&g, ddi, pi) {
+            Some(cfg) => EXT.lock().enable_dp(&g, req, cfg),
+            None => { power::report(m, "dp self-test, no sink caps"); return; }
+        }
+    } else { EXT.lock().enable_hdmi(&g, req) };
     match r {
-        Err(e) => ilog!("pipeb: hdmi{}: enable failed: {:?}", ddi, e),
+        Err(e) => ilog!("pipeb: {}{}: enable failed: {:?}", kind, ddi, e),
         Ok(()) => {
             let f = |pipe: u32| m.r(0x70040 + 0x1000 * pipe);
             let f0 = f(ddi as u32);
@@ -199,14 +242,14 @@ fn hdmi_selftest(m: &Mmio, ddi: u8) {
                 if f1 == 0 && now_ns().wrapping_sub(t0) >= 1_000_000_000 { f1 = f(ddi as u32).wrapping_sub(f0); }
             }
             let f10 = f(ddi as u32).wrapping_sub(f0);
-            ilog!("pipeb: hdmi{}: frames +{} at 1 s, +{} at 10 s; pipe A underruns {}", ddi, f1, f10, super::kms::underruns() - u0);
+            ilog!("pipeb: {}{}: frames +{} at 1 s, +{} at 10 s; pipe A underruns {}", kind, ddi, f1, f10, super::kms::underruns() - u0);
             let u = super::kms::underruns();
             EXT.lock().disable_pipe(&g, ddi as u32);
-            ilog!("pipeb: hdmi{}: off, A underruns {} total; {}", ddi, u, g.violations().len());
+            ilog!("pipeb: {}{}: off, A underruns {} total; {}", kind, ddi, u, g.violations().len());
         }
     }
     power::report(m, "hdmi self-test, end");
-    ilog!("pipeb: hdmi{} done; power: PW2 refs {}; guard violations {}", ddi, power::refs(Dom::Pw2), g.violations().len());
+    ilog!("pipeb: {}{} done; power: PW2 refs {}; guard violations {}", kind, ddi, power::refs(Dom::Pw2), g.violations().len());
     for i in 0..pages { super::kms::gsm_write(gaddr / 4096 + i, 0); }
     crate::kenv::mm::buddy::free(phys, order);
 }
@@ -237,6 +280,57 @@ fn sim_selftest(ddi: u8) {
     ilog!("pipeb: sim hdmi{}: off; PW2 refs {}; DDB A {:?}; violations {:?} {:?}; trace {} lines", ddi, hw.pw_refs(Pw::Pw2), hw.latched(0),
           hw.violations(), g.violations(), hw.trace().len());
     for l in hw.trace() { ilog!("pipeb: trace {}", l); }
+}
+
+/// `i915.fake=2 i915.pipeb_test=dp1|dp2`: DP enable on the simulator with a
+/// simulated sink (4 lanes HBR2), 2 s of frames, a link loss + retrain, disable.
+fn sim_selftest_dp(ddi: u8) {
+    use super::sim_sink::SimSink;
+    use super::dp_train::*;
+    let hw = SimHw::new();
+    let g = Guard::new(&hw);
+    let mut s = SimSink::new(ddi as u32, HBR2, 4);
+    let fail = word("i915.dp_simfail");
+    match fail {
+        Some("hbr2cr") => s.cr_fail_rates = alloc::vec![HBR2],
+        Some("lane3") => s.dead_lanes = 1 << 3,
+        Some("eq") => s.eq_fail_rates = alloc::vec![HBR2],
+        _ => {}
+    }
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&s.dpcd[..16]);
+    let h = s.into_handle();
+    hw.set_sink(ddi, alloc::boxed::Box::new(h.clone()));
+    let cfg = super::dp::DpCfg { ch: ddi, caps: DpCaps::parse(&b), force_rate: opt("i915.dp_rate").unwrap_or(if fail.is_some() { 20 } else { 0 }) as u8,
+                                 force_lanes: opt("i915.dp_lanes").unwrap_or(if fail.is_some() { 4 } else { 0 }) as u8, tps3: opt("i915.dp_tps3") != Some(0), devid: 0x5917 };
+    let mut x = ExtPipes::new();
+    let r = x.enable_dp(&g, sim_req(ddi as u32, ddi as u32, M1080, 0x1000_0000), cfg);
+    let (rate, lanes, fb) = x.ports[ddi as usize - 1].as_ref().and_then(|p| p.dp.as_ref()).map_or((0, 0, 0), |d| (d.link.rate, d.link.lanes, d.fallbacks));
+    ilog!("pipeb: sim dp{}: enable {:?}; link 0x{:02x} x{} ({} fallbacks); {} writes; DDB A {:?} B/C {:?}/{:?}; trained {}", ddi, r, rate, lanes, fb,
+          hw.trace().len(), hw.latched(0), hw.latched(1), hw.latched(2), h.borrow().trained);
+    hw.udelay(2_000_000);
+    ilog!("pipeb: sim dp{}: frames +{} after 2 s", ddi, hw.r(0x70040 + 0x1000 * ddi as u32));
+    if r.is_ok() {
+        h.borrow_mut().lose_link();
+        let st = x.hpd(&g, ddi as u32, false, true);
+        ilog!("pipeb: sim dp{}: link lost -> {:?}; link_bad {}; retrains {}", ddi, st, extpipe::link_bad(ddi as u32),
+              x.ports[ddi as usize - 1].as_ref().and_then(|p| p.dp.as_ref()).map_or(0, |d| d.retrains));
+        x.disable_pipe(&g, ddi as u32);
+    }
+    ilog!("pipeb: sim dp{}: off; PW2 refs {}; DDB A {:?}; violations {:?} {:?}; trace {} lines", ddi, hw.pw_refs(Pw::Pw2), hw.latched(0),
+          hw.violations(), g.violations(), hw.trace().len());
+    for l in hw.trace() { ilog!("pipeb: trace {}", l); }
+}
+
+/// From `extpipe::hpd_event` (the HPD thread): DP short pulses and long pulses
+/// check the lit port's link; BAD shows as `link-status`.
+fn hpd_hook(ddi: u32, long_pulse: bool, connected: bool) {
+    if let Some(st) = SIM.lock().as_mut() { let g = Guard::new(&st.hw); st.x.hpd(&g, ddi, long_pulse, connected); return; }
+    let m = super::kms::mmio();
+    if m.va == 0 { return; }
+    let hw = KHw { m };
+    let g = Guard::new(&hw);
+    EXT.lock().hpd(&g, ddi, long_pulse, connected);
 }
 
 static SIM_TICK: crate::kenv::sched::ksync::KSemaphore = crate::kenv::sched::ksync::KSemaphore::new(0);
