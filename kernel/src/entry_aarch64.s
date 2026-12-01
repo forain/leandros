@@ -316,13 +316,30 @@ el2_drop_to_el1:
 el2_drop_mmu_on:
     // Let EL1 read the physical/virtual counter without trapping to EL2,
     // otherwise the timer init later faults into nonexistent EL2 vectors.
+    // With HCR_EL2.E2H=1 (Limine under QEMU virtualization=on) CNTHCTL_EL2
+    // uses the VHE layout: EL1PCTEN|EL1PTEN are bits 10,11.
+    mrs     x5, hcr_el2
     mrs     x4, cnthctl_el2
+    tbnz    x5, #34, 1f
     orr     x4, x4, #3              // EL1PCTEN | EL1PCEN
-    msr     cnthctl_el2, x4
+    b       2f
+1:  orr     x4, x4, #0xc00          // E2H layout: EL1PCTEN | EL1PTEN
+2:  msr     cnthctl_el2, x4
     msr     cntvoff_el2, xzr        // zero virtual counter offset
 
+    // E2H=1 and the MMU on: clearing E2H would flip the live EL2 translation
+    // regime under this very fetch (prefetch abort into VBAR 0).  Keep E2H
+    // and only clear TGE: EL1 is then a plain EL1 and the EL2 regime is
+    // untouched (Linux likewise never changes E2H with the MMU on).
     movz    x4, #0x8000, lsl #16    // HCR_EL2.RW (bit 31): EL1 executes AArch64
-    msr     hcr_el2, x4
+    tbz     x5, #34, 3f
+    mov     x6, #1
+    orr     x4, x4, x6, lsl #34     // keep E2H
+    // E2H layout of CPTR_EL2: no FP/SVE/SME trap for EL1 (FPEN|ZEN|SMEN).
+    movz    x6, #0x0333, lsl #16
+    msr     cptr_el2, x6
+3:  msr     hcr_el2, x4
+    isb
 
 el2_drop_sre:
     // 7. GICv3 system-register interface (see the identical block in the AP
@@ -360,6 +377,28 @@ el2_stub_skip:
     adr     x4, at_el1
     tbz     x4, #63, el2_mmu_off    // if bit 63 is 0, MMU is already off
 
+    // MMU on with E2H kept (Limine under virtualization=on): the EL2&0 regime
+    // has the EL1 register layouts, so hand Limine's own tables to EL1
+    // (translation registers through their _EL12 aliases) and eret to the
+    // virtual at_el1 with the EL1 MMU on: limine_entry then runs unchanged.
+    mrs     x6, hcr_el2
+    tbz     x6, #34, 4f
+    mrs     x5, S3_4_C10_C2_0       // MAIR_EL2
+    msr     S3_5_C10_C2_0, x5       // MAIR_EL12
+    mrs     x5, S3_4_C2_C0_2        // TCR_EL2
+    msr     S3_5_C2_C0_2, x5        // TCR_EL12
+    mrs     x5, S3_4_C2_C0_0        // TTBR0_EL2
+    msr     S3_5_C2_C0_0, x5        // TTBR0_EL12
+    mrs     x5, S3_4_C2_C0_1        // TTBR1_EL2
+    msr     S3_5_C2_C0_1, x5        // TTBR1_EL12
+    mrs     x5, S3_4_C1_C0_0        // SCTLR_EL2
+    msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
+    mov     x5, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
+    msr     spsr_el2, x5
+    msr     elr_el2, x4             // virtual at_el1
+    isb
+    eret
+4:
     // MMU is ON: Translate virtual at_el1 to physical address using KERNEL_ADDR_REQUEST
     adrp    x0, KERNEL_ADDR_REQUEST
     add     x0, x0, :lo12:KERNEL_ADDR_REQUEST
