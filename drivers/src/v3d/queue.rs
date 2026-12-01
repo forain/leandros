@@ -162,7 +162,7 @@ pub struct ClQueue {
     pub stats: Stats,
     /// Registers sampled at the last hang, before the reset: CT0CS, CT0CA, CT0RA, CT1CA, CT1RA,
     /// core INT_STS, hub INT_MSK_STS, MMU_CTL, MMU_VIO_ID, MMU_VIO_ADDR (diagnostics only).
-    pub hang_regs: [u32; 10],
+    pub hang_regs: [u32; 12],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +216,7 @@ pub fn reset_gpu(regs: &dyn V3dRegs, env: &dyn QueueEnv) -> bool {
 
 impl ClQueue {
     pub const fn new() -> Self {
-        ClQueue { hang_regs: [0; 10], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
+        ClQueue { hang_regs: [0; 12], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
             timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0 } }
     }
@@ -314,7 +314,8 @@ impl ClQueue {
         if hung {
             self.hang_regs = [regs.core_r(CLE_CT0CS), regs.core_r(CLE_CT0CA), regs.core_r(CLE_CT0RA),
                 regs.core_r(CLE_CT1CA), regs.core_r(CLE_CT1RA), regs.core_r(CTL_INT_STS),
-                regs.hub_r(HUB_INT_MSK_STS), regs.hub_r(0x1200), regs.hub_r(MMU_VIO_ID), regs.hub_r(MMU_VIO_ADDR)];
+                regs.hub_r(HUB_INT_MSK_STS), regs.hub_r(0x1200), regs.hub_r(MMU_VIO_ID), regs.hub_r(MMU_VIO_ADDR),
+                regs.core_r(CTL_INT_MSK_STS), regs.hub_r(CTL_INT_STS)];
             self.stats.timeouts += 1;
             self.reset(regs, env);
         }

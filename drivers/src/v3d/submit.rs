@@ -360,6 +360,8 @@ mod hw {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static REGS: AtomicPtr<MmioRegs> = AtomicPtr::new(core::ptr::null_mut());
     static VER: AtomicU32 = AtomicU32::new(0);
+    /// `v3d.sweep=0` turns the tick's INT_STS sweep off in IRQ mode (diagnostics: shows the raw lost-IRQ bug).
+    static SWEEP: AtomicBool = AtomicBool::new(true);
     static CHUNKS: AtomicU32 = AtomicU32::new(0);
     /// Chunks mapped at bring-up; more are added (task context) while the pool runs low.
     const POOL_START: u32 = 4;
@@ -420,7 +422,7 @@ mod hw {
         if !active() { return; }
         // Always sweep INT_STS: harmless in IRQ mode, and it rescues a done event whose interrupt was
         // not delivered (the Pi 5 binner then hung every GL job, resetting the GPU once a second).
-        irq::poll();
+        if SWEEP.load(Ordering::Relaxed) || irq::polled() { irq::poll(); }
         let r = match regs() { Some(r) => r, None => return };
         let mut hang = None;
         if let Some(mut q) = QUEUE.try_lock() {
@@ -439,7 +441,9 @@ mod hw {
                     phase, st.timeouts, st.resets, st.reset_fail, st.submitted, st.completed,
                     st.bin_done, st.render_done, st.outomem, st.overflow_fail, st.stray_irq,
                     CHUNKS.load(Ordering::Relaxed)));
-                crate::kenv::v3d::serial_debug(&alloc::format!("[v3d] HANG regs ct0cs={:#x} ct0ca={:#x} ct0ra={:#x} ct1ca={:#x} ct1ra={:#x} int_sts={:#x} hub_msk_sts={:#x} mmu_ctl={:#x} vio_id={:#x} vio_addr={:#x}\n", hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8], hr[9]));
+                crate::kenv::v3d::serial_debug(&alloc::format!("[v3d] HANG regs ct0cs={:#x} ct0ca={:#x} ct0ra={:#x} ct1ca={:#x} ct1ra={:#x} int_sts={:#x} hub_msk_sts={:#x} mmu_ctl={:#x} vio_id={:#x} vio_addr={:#x} core_msk_sts={:#x} hub_int_sts={:#x} gic_core={} gic_hub={} core_dlv={} hub_dlv={} sweep={}\n", hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8], hr[9], hr[10], hr[11],
+                    crate::kenv::v3d::irq_line_state(irq::CORE_INTID), crate::kenv::v3d::irq_line_state(irq::HUB_INTID),
+                    irq::CORE_DELIVERED.load(Ordering::Relaxed), irq::HUB_DELIVERED.load(Ordering::Relaxed), SWEEP.load(Ordering::Relaxed)));
             }
         }
         service();
@@ -547,6 +551,7 @@ mod hw {
         REGS.store(r as *const MmioRegs as *mut MmioRegs, Ordering::Release);
         VER.store(ver, Ordering::Relaxed);
         QUEUE.lock().reserve();
+        if cmdline.split_ascii_whitespace().any(|t| t == "v3d.sweep=0") { SWEEP.store(false, Ordering::Relaxed); }
         irq::set_core_hook(core_hook);
         irq::set_hub_hook(hub_hook);
         ACTIVE.store(true, Ordering::Release);

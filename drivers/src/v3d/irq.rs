@@ -133,6 +133,11 @@ pub enum LineResult {
     NoLatch,
     /// The line could not be registered.
     Busy,
+    /// The SPI is asserted at the GIC while the block's `INT_STS` is empty and every source is
+    /// acked (re-pends right after a clear): something outside INT_STS drives it (on the Pi 5 the
+    /// 7.1 SMS leaves `SMS_REE_CS.INTERRUPT` set after its reset, which no register write clears).
+    /// Requesting such a line storms: the guard masks it and every later done IRQ is lost.
+    Stuck,
 }
 
 impl LineResult {
@@ -144,6 +149,7 @@ impl LineResult {
             LineResult::Silent => "silent",
             LineResult::NoLatch => "nolatch",
             LineResult::Busy => "busy",
+            LineResult::Stuck => "stuck",
         }
     }
 }
@@ -299,6 +305,17 @@ mod hw {
         }
     }
 
+    /// True when SPI `id` is still pending right after the GIC pending latch was cleared and the
+    /// block's `INT_STS` is empty: a level source we cannot ack holds it. The line stays disabled.
+    fn line_stuck(regs: &dyn V3dRegs, b: Block, id: u32, clock: &dyn super::super::mmu::Clock) -> bool {
+        extern "C" { fn arch_irq_line_disable(id: u32); }
+        if rd(regs, b, INT_STS) != 0 { return false; }
+        unsafe { arch_irq_line_disable(id); }
+        let t = clock.now_us();
+        while clock.now_us().wrapping_sub(t) < 20 { core::hint::spin_loop(); }
+        crate::kenv::v3d::irq_line_state(id) & 1 != 0
+    }
+
     /// Wire both lines and self-test them; appends `irq hub=282 <r> core=281 <r> mode=<m>`.
     pub fn bring_up(regs: &'static (dyn V3dRegs + Sync), ver: u32, va_width: u32, out: &mut dyn Write) {
         unsafe { *REGS.0.get() = Some(regs); }
@@ -306,16 +323,18 @@ mod hw {
         READY.store(true, Ordering::Release);
         enable(regs, ver);
         let clock = super::super::mmu::CntClock;
-        let hub = match crate::kenv::v3d::request_irq(IrqSource::Line(HUB_INTID), hub_isr, 0) {
+        let hub_stuck = line_stuck(regs, Block::Hub, HUB_INTID, &clock);
+        let core_stuck = line_stuck(regs, Block::Core, CORE_INTID, &clock);
+        let hub = if hub_stuck { LineResult::Stuck } else { match crate::kenv::v3d::request_irq(IrqSource::Line(HUB_INTID), hub_isr, 0) {
             Ok(h) => { core::mem::forget(h); selftest_line(regs, Block::Hub, HUB_INT_TFUC,
                 &Env { id: HUB_INTID, counter: &HUB_DELIVERED }, &clock, SELFTEST_TIMEOUT_US) }
             Err(_) => LineResult::Busy,
-        };
-        let core = match crate::kenv::v3d::request_irq(IrqSource::Line(CORE_INTID), core_isr, 0) {
+        } };
+        let core = if core_stuck { LineResult::Stuck } else { match crate::kenv::v3d::request_irq(IrqSource::Line(CORE_INTID), core_isr, 0) {
             Ok(h) => { core::mem::forget(h); selftest_line(regs, Block::Core, INT_FRDONE,
                 &Env { id: CORE_INTID, counter: &CORE_DELIVERED }, &clock, SELFTEST_TIMEOUT_US) }
             Err(_) => LineResult::Busy,
-        };
+        } };
         let polled = !(hub == LineResult::Ok && core == LineResult::Ok);
         POLLED.store(polled, Ordering::Relaxed);
         let _ = write!(out, "irq hub={} {} core={} {} mode={}", HUB_INTID, hub.tag(), CORE_INTID, core.tag(),
