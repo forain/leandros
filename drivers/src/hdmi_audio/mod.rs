@@ -205,8 +205,8 @@ mod hw {
             self.pkt = map(PACKET0_PHYS, PKT_LEN);
             if self.dvp == 0 || self.hd == 0 || self.hdmi == 0 || self.pkt == 0 { return Err("ioremap failed"); }
             // Raw vertical timing registers for the pixel-clock follow-up (read-only, before any write).
-            serial_debug(&format!("[hdmiaud] timing regs VERTA0=0x{:08x} VERTB0=0x{:08x} VERTA1=0x{:08x} VERTB1=0x{:08x}\n",
-                rd(self.hdmi, HDMI_VERTA0), rd(self.hdmi, HDMI_VERTB0), rd(self.hdmi, HDMI_VERTA1), rd(self.hdmi, HDMI_VERTB1)));
+            serial_debug(&format!("[hdmiaud] timing regs VERTA0=0x{:08x} VERTB0=0x{:08x} VERTA1=0x{:08x} VERTB1=0x{:08x} ALT=0x{:08x}\n",
+                rd(self.hdmi, HDMI_VERTA0), rd(self.hdmi, HDMI_VERTB0), rd(self.hdmi, HDMI_VERTA1), rd(self.hdmi, HDMI_VERTB1), rd(self.hdmi, HDMI_VERT_ALT)));
             if let Some(syn) = serror() {
                 serial_debug(&format!("[hdmiaud] serror pending before setup syn=0x{:016x}\n", syn));
             }

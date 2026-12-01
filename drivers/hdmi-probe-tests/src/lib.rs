@@ -26,6 +26,21 @@ mod tests {
     }
 
     #[test]
+    fn firmware_zero_vfp_uses_alt_word() {
+        // First Pi, firmware 1080p60: VERTA0=0x05000438 (VFP field 0), VERTB0=0x24, word 0xfc = 4.
+        let (horza, horzb, _, _) = encode(1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, true, true);
+        let t = decode_timing(horza, horzb, 0x0500_0438, 0x24);
+        assert_eq!(t.vtotal, 1121);
+        assert_eq!(snap_pixclk(pixclk_khz_raw(&t, 60_000)).0, 148352);
+        let t = decode_timing(horza, horzb, fix_vfp(0x0500_0438, 4), 0x24);
+        assert_eq!(t.vtotal, 1125);
+        assert_eq!(snap_pixclk(pixclk_khz_raw(&t, 60_000)), (148500, ClockClass::Cea));
+        // A non-zero VFP is left alone, and an unusable alt word changes nothing.
+        assert_eq!(fix_vfp(0x0504_0438, 9), 0x0504_0438);
+        assert_eq!(fix_vfp(0x0500_0438, 0), 0x0500_0438);
+    }
+
+    #[test]
     fn timing_720p_and_vga_and_4k() {
         let (a, b, c, d) = encode(1280, 1390, 1430, 1650, 720, 725, 730, 750, true, true);
         let t = decode_timing(a, b, c, d);

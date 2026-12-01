@@ -19,6 +19,9 @@ pub const HDMI_HORZA: usize = 0x0ec;
 pub const HDMI_HORZB: usize = 0x0f0;
 pub const HDMI_VERTA0: usize = 0x0f4;
 pub const HDMI_VERTB0: usize = 0x0f8;
+/// Undocumented word between VERTB0 and VERTA1 (Linux has no name for it). On the first Pi's
+/// firmware-programmed 1080p60 it reads 4 = the CEA vertical front porch while VERTA0.VFP reads 0.
+pub const HDMI_VERT_ALT: usize = 0x0fc;
 pub const HDMI_HOTPLUG: usize = 0x1c8;
 pub const HDMI_BLOCK_LEN: usize = 0x300;
 
@@ -127,6 +130,17 @@ pub fn decode_timing(horza: u32, horzb: u32, verta0: u32, vertb0: u32) -> Timing
         vtotal: val + vfp + vsp + vbp,
         hsync_pos: horza & (1 << 14) != 0,
         vsync_pos: horza & (1 << 15) != 0,
+    }
+}
+
+/// VERTA0.VFP (bits 22:16) reads 0 on the firmware-programmed 2712 HDMI block although no
+/// real mode has a zero front porch (that made 1080p60 decode as 1121 lines = 147972 kHz, which
+/// snapped to 148352 instead of 148500). Take the front porch from the word at 0xfc then.
+pub fn fix_vfp(verta0: u32, alt: u32) -> u32 {
+    if (verta0 >> 16) & 0x7f == 0 && (1..=0x7f).contains(&alt) {
+        verta0 | (alt << 16)
+    } else {
+        verta0
     }
 }
 
