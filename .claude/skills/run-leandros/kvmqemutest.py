@@ -197,7 +197,11 @@ while [ $r -le $ROUNDS ]; do
   rm -f mon.sock
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || { echo "ROUND $r: NO PROGRESS after restore"; ls -la s$r.log* mon.sock 2>&1 | cut -c1-120 | while read l; do echo "ROUND $r: ls: $l"; done; ps | grep -a '[q]emu-system' | cut -c1-110 | while read l; do echo "ROUND $r: ps: $l"; done; }
-  for k in 1 2 3; do echo "ROUND $r: pc$k: $(mon 'info registers' | grep -a -i 'pc' | head -n 1 | cut -c1-120)"; sleep 3; done
+  # PC/PSTATE and the next two instructions of every vCPU, four times: a WFI that never wakes shows the same
+  # PC every time (timer/IRQ not delivered after the restore), a busy vCPU shows moving PCs.
+  for k in 1 2 3 4; do for c in $(seq 0 $((SMP-1))); do mon "cpu $c" >/dev/null
+    echo "ROUND $r: pc$k cpu$c: $(mon 'info registers' | grep -a -i 'PC=\|PSTATE' | head -n 2 | tr '\n' ' ' | cut -c1-200)"
+    echo "ROUND $r: pc$k cpu$c insn: $(mon 'x/2i $pc' | tr '\n' '|' | cut -c1-160)"; done; sleep 2; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
   grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
@@ -256,7 +260,7 @@ def run_mig_case(check, env):
     # 1 and 2 vCPUs; the last variant migrates with KVM_CAP_DIRTY_LOG_RING (QEMU `-accel kvm,dirty-ring-size=4096`)
     for its, smp, rounds, acc in (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096")):
         tag = f"migrate its={its}" + (" dirty-ring" if acc else "")
-        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 110", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
         check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
         check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
