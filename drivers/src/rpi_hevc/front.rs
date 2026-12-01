@@ -13,10 +13,11 @@
 
 use super::job::{self, DpbEntry, Plan, Pps as JPps, ScalingMatrix, Slice as JSlice, Sps as JSps};
 use alloc::collections::VecDeque;
+pub use hevcparse::Sequencer;
 use alloc::vec::Vec;
 use hevcparse::dpb::NO_SLOT;
 use hevcparse::nal::{nal_type, rbsp_to_escaped, split_annexb, unescape_prefix, unescape_with_positions};
-use hevcparse::{BitReader, NalEvent, NalHeader, Sequencer, SliceHeader, SliceType};
+use hevcparse::{BitReader, NalEvent, NalHeader, SliceHeader, SliceType};
 
 /// V4L2 timestamp (seconds, microseconds).
 pub type Ts = (u64, u64);

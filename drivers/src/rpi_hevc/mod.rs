@@ -5,6 +5,8 @@
 //! words. One `[hevc] ...` line per fact. Nothing is mapped for DMA and no node is created.
 pub mod regs;
 pub mod job;
+#[cfg(feature = "rpi-hevc")]
+pub mod front;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod selftest;
 
@@ -84,6 +86,19 @@ pub mod hw {
         if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] serror syn=0x{:016x} on block read; stopped\n", syn)); return; }
         serial_debug(&format!("[hevc] block ictrl=0x{:08x} version=0x{:08x} status=0x{:08x} control=0x{:08x} status2=0x{:08x}\n", ic, ver, st, ctl, rd(hevc, RPI_STATUS2 as usize)));
         if let Some(which) = test { super::selftest::run(which, serror_check); }
+    }
+
+    /// Production bring-up for the V4L2 front-end: firmware clock 11 on at its maximum rate, block mapped,
+    /// interrupt delivery off (polled). `hhdm` = the higher-half direct-map offset.
+    pub fn bring_up(hhdm: usize) -> Option<Core> {
+        let mbox = ioremap(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
+        crate::rpi_mailbox::set_mbox_virt(mbox);
+        let maxr = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]);
+        fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1])?;
+        if let Some(m) = maxr { let _ = fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]); }
+        let c = Core::map()?;
+        c.reset_irq();
+        Some(c)
     }
 
     // ------------------------------------------------------------------------------------

@@ -16,6 +16,7 @@ use super::*;
 use super::event::*;
 use super::media::{request_of_fd, ReqState, REQS};
 use super::mem::Mem;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
 const T_CAP: u32 = 1;
@@ -114,9 +115,44 @@ pub(crate) trait M2mDriver: Sync {
     fn render(&self, f: &Frame, dst: &mut [u8], bpl: u32, coded_h: u32);
     /// The compound control carrying per-request parameters (stateless).
     fn params_ctrl(&self) -> u32 { 0 }
+    /// `bus_info` of VIDIOC_QUERYCAP.
+    fn bus_info(&self) -> &'static str { if self.stateless() { "platform:vdec-test-stateless" } else { "platform:vdec-test" } }
+    /// A real decoder: coded bytes in, frames out later and in display order (see [`StreamDec`]).
+    fn streaming(&self) -> bool { false }
+    /// A fresh decode session for one open (only called when `streaming()`).
+    fn open_stream(&self) -> Option<Box<dyn StreamDec>> { None }
 }
 
-static DRIVERS: Mutex<[Option<&'static dyn M2mDriver>; 2]> = Mutex::new([None, None]);
+/// What a streaming decoder reports for one chunk of coded bytes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StreamPush {
+    /// The stream geometry changed (or was found): visible width/height. The remainder of the
+    /// stream is held by the decoder until `resume`.
+    pub source: Option<(u32, u32)>,
+    /// The chunk was malformed or could not be decoded (OUTPUT buffer gets V4L2_BUF_FLAG_ERROR).
+    pub damaged: bool,
+}
+
+/// A decoder session whose output is decoupled from its input (Linux stateful decoder model).
+pub(crate) trait StreamDec: Send {
+    /// One OUTPUT buffer's bytes. `more`: the buffer is full, the last NAL may continue.
+    fn push(&mut self, data: &[u8], ts: (u64, u64), more: bool) -> StreamPush;
+    /// Continue after a source change once CAPTURE is set up.
+    fn resume(&mut self) -> StreamPush;
+    fn has_backlog(&self) -> bool;
+    /// Frames waiting for a CAPTURE buffer.
+    fn pending(&self) -> usize;
+    /// Convert the next frame into `dst` (`bpl` bytes per line, `coded_h` luma lines): (timestamp, error).
+    fn take(&mut self, dst: &mut [u8], bpl: u32, coded_h: u32) -> Option<((u64, u64), bool)>;
+    /// End of stream: decode what is pending and release every frame.
+    fn drain(&mut self);
+    /// Seek (STREAMOFF of OUTPUT): drop all state in flight; `full` also forgets the announced format.
+    fn reset(&mut self, full: bool);
+    /// Drop frames not yet delivered (STREAMOFF of CAPTURE).
+    fn drop_output(&mut self);
+}
+
+static DRIVERS: Mutex<[Option<&'static dyn M2mDriver>; 8]> = Mutex::new([None; 8]);
 
 /// Attach a driver to node `dev_id` (DEV_VDEC / DEV_VDEC_SL).
 pub(crate) fn register(dev_id: u32, drv: &'static dyn M2mDriver) {
@@ -195,6 +231,10 @@ struct Ctx {
     pending_last: bool,
     eos_after_last: bool,
     cur: Vec<(u32, Vec<u8>)>,
+    /// Streaming decoder session (real hardware decoders).
+    sd: Option<Box<dyn StreamDec>>,
+    /// A source change is waiting for the frames of the old format to be delivered.
+    reconf: Option<(u32, u32)>,
 }
 
 static CTXS: Mutex<Vec<Ctx>> = Mutex::new(Vec::new());
@@ -251,7 +291,10 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
         VFS_OPEN => {
             let open = msg_arg(msg, 4) as u32;
             let Some(Some(drv)) = DRIVERS.lock().get(dev as usize - 1).copied() else { return reply(ENODEV as i64) };
+            let sd = if drv.streaming() { drv.open_stream() } else { None };
+            if drv.streaming() && sd.is_none() { return reply(ENODEV as i64) }
             let mut c = Ctx {
+                sd, reconf: None,
                 open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(FOURCC_NV12), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
@@ -360,6 +403,9 @@ fn cancel(c: &mut Ctx, out: bool) {
         .filter(|(_, b)| b.req != 0 && (b.st == BState::InRequest || b.st == BState::Queued))
         .map(|(i, b)| (b.req, i as u32, b.st == BState::Queued)).collect();
     c.q(out).stop();
+    if let Some(sd) = c.sd.as_mut() {
+        if out { sd.reset(false); c.reconf = None; } else { sd.drop_output(); }
+    }
     for (r, i, q) in reqs { unbind_request(r, i, q); }
 }
 
@@ -421,7 +467,83 @@ fn announce(c: &mut Ctx, f: Frame) {
     note_wake(open_key(c.open));
 }
 
+/// Scheduling of a streaming decoder: input is consumed whenever there is room, frames go out
+/// in display order into whatever CAPTURE buffers are queued (the two sides are decoupled).
+fn schedule_stream(c: &mut Ctx) {
+    let Some(mut sd) = c.sd.take() else { return };
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 4096 { break; }
+        // Deliver finished frames.
+        if c.cap.streaming && !c.need_cap {
+            while sd.pending() > 0 {
+                let Some(&ci) = c.cap.ready.front() else { break };
+                c.cap.ready.pop_front();
+                let (size, bpl, ah) = (c.cap.size, c.cap.bpl, c.cap.h);
+                let fit = c.cap.bufs.get(ci as usize).is_some_and(|b| b.mem.capacity() >= size as usize);
+                let r = if fit { c.cap.bufs.get(ci as usize).and_then(|b| sd.take(b.mem.bytes(size as usize), bpl, ah)) } else { sd.take(&mut [], 0, 0).map(|(t, _)| (t, true)) };
+                let (ts, err) = r.unwrap_or(((0, 0), true));
+                finish_cap(c, ci, if err { 0 } else { size }, if err { BUF_FLAG_ERROR } else { 0 }, ts);
+                note_wake(open_key(c.open));
+            }
+        }
+        // A source change goes out once everything of the old format has been delivered.
+        if let Some((w, h)) = c.reconf {
+            if sd.pending() == 0 {
+                c.reconf = None;
+                announce(c, Frame { w, h, seq: 0 });
+            }
+            if c.reconf.is_some() { break; }
+            continue;
+        }
+        if c.stopped || c.need_cap { break; }
+        if sd.has_backlog() {
+            let r = sd.resume();
+            if let Some(g) = r.source { c.reconf = Some(g); }
+            continue;
+        }
+        if !c.out.streaming { break; }
+        let Some(&oi) = c.out.ready.front() else { break };
+        // Backpressure: do not decode further ahead than a few frames while CAPTURE has no room.
+        if sd.pending() >= 8 && c.cap.ready.is_empty() { break; }
+        let (used, ts, full) = match c.out.bufs.get(oi as usize) {
+            Some(b) => (b.used as usize, (b.ts_sec, b.ts_usec), b.used as usize >= b.mem.capacity()),
+            None => (0, (0, 0), false),
+        };
+        let r = match c.out.bufs.get(oi as usize) {
+            Some(b) => sd.push(b.mem.bytes(used), ts, full),
+            None => StreamPush { source: None, damaged: true },
+        };
+        c.out.ready.pop_front();
+        finish_out(c, oi, if r.damaged { BUF_FLAG_ERROR } else { 0 });
+        note_wake(open_key(c.open));
+        if let Some(g) = r.source { c.reconf = Some(g); }
+    }
+    if c.draining && c.out.ready.is_empty() && c.reconf.is_none() && !c.need_cap && !sd.has_backlog() {
+        sd.drain();
+        // Frames of the drain may still need CAPTURE buffers: deliver, then finish.
+        while sd.pending() > 0 {
+            let Some(&ci) = c.cap.ready.front() else { break };
+            c.cap.ready.pop_front();
+            let (size, bpl, ah) = (c.cap.size, c.cap.bpl, c.cap.h);
+            let r = c.cap.bufs.get(ci as usize).filter(|b| b.mem.capacity() >= size as usize).and_then(|b| sd.take(b.mem.bytes(size as usize), bpl, ah));
+            let (ts, err) = r.unwrap_or(((0, 0), true));
+            finish_cap(c, ci, if err { 0 } else { size }, if err { BUF_FLAG_ERROR } else { 0 }, ts);
+        }
+        if sd.pending() == 0 && finish_last(c) {
+            c.draining = false;
+            c.stopped = true;
+            c.ev.send(EVENT_EOS, 0, 0);
+        }
+        note_wake(open_key(c.open));
+    }
+    if c.pending_last && finish_last(c) { note_wake(open_key(c.open)); }
+    c.sd = Some(sd);
+}
+
 fn schedule(c: &mut Ctx) {
+    if c.sd.is_some() { return schedule_stream(c); }
     let stateless = c.drv.stateless();
     if c.out.streaming && !stateless && !c.known {
         if let Some(&oi) = c.out.ready.front() {
@@ -505,6 +627,7 @@ fn fmt_read(b: &[u8], mp: bool) -> (u32, u32, u32, u32) {
 
 /// Reset the dimensions/decoder state for a new OUTPUT format.
 fn set_out_fmt(c: &mut Ctx, w: u32, h: u32) {
+    if let Some(sd) = c.sd.as_mut() { sd.reset(true); c.reconf = None; }
     c.set_out_dims(w, h);
     c.vis_w = w;
     c.vis_h = h;
@@ -583,7 +706,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let mut b = [0u8; 104];
             pstr(&mut b, 0, 16, c.drv.driver());
             pstr(&mut b, 16, 32, c.drv.card());
-            pstr(&mut b, 48, 32, if c.drv.stateless() { "platform:vdec-test-stateless" } else { "platform:vdec-test" });
+            pstr(&mut b, 48, 32, c.drv.bus_info());
             p32(&mut b, 80, (6 << 16) | (12 << 8));
             p32(&mut b, 84, CAP_M2M_MPLANE | CAP_STREAMING | CAP_DEVICE_CAPS);
             p32(&mut b, 88, CAP_M2M_MPLANE | CAP_STREAMING);
