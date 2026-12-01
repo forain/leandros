@@ -10,8 +10,9 @@
 //!
 //! Struct offsets are the Linux 6.12 uapi (`v4l2-controls.h`) on LP64.
 use super::hw::{bring_up, upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
+use super::hw::RunError;
 use super::job::{self, DpbEntry, Plan, Pps, Slice, ScalingMatrix, Sps};
-use super::sand;
+use super::{sand, sizing};
 use crate::pci::serial_debug;
 use alloc::format;
 use alloc::vec::Vec;
@@ -33,7 +34,8 @@ fn s8(b: &[u8], o: usize) -> i32 { b[o] as i8 as i32 }
 struct Hw {
     core: Core,
     serror: SerrorCheck,
-    dims: (u32, u32),
+    /// A timeout or overrun happened: the hardware may still write, so buffers are never freed.
+    leak: bool,
     cmds: Option<DmaBuf>,
     pu: Option<DmaBuf>,
     coeff: Option<DmaBuf>,
@@ -48,7 +50,7 @@ pub fn init(serror: SerrorCheck) -> bool {
     let mut st = STATE.lock();
     if *st == 0 {
         match bring_up(serror) {
-            Some(core) => { *HW.lock() = Some(Hw { core, serror, dims: (0, 0), cmds: None, pu: None, coeff: None }); *st = 1; }
+            Some(core) => { *HW.lock() = Some(Hw { core, serror, leak: false, cmds: None, pu: None, coeff: None }); *st = 1; }
             None => { serial_debug("[hevc] v4l2: hardware bring-up failed\n"); *st = 2; }
         }
     }
@@ -63,6 +65,11 @@ pub struct Session { frames: Vec<Option<Shadow>>, dims: (u32, u32) }
 
 impl Session {
     pub fn new() -> Session { Session::default() }
+    /// Forget every buffer without freeing (the hardware may still be writing into them).
+    pub fn leak(&mut self) {
+        for s in self.frames.drain(..).flatten() { core::mem::forget(s); }
+        self.dims = (0, 0);
+    }
     pub fn release(&mut self) {
         for s in self.frames.drain(..).flatten() { s.buf.free(); if let Some(m) = s.mv { m.free(); } }
         self.dims = (0, 0);
@@ -71,12 +78,12 @@ impl Session {
         if self.dims != (w, h) { self.release(); self.dims = (w, h); }
         if self.frames.len() <= idx { self.frames.resize_with(idx + 1, || None); }
         if self.frames[idx].is_none() {
-            let Some(buf) = DmaBuf::alloc(sand::frame_bytes(w, h), DMA_LIMIT) else { return false };
+            let Some(buf) = DmaBuf::alloc_named(sizing::sand_frame_bytes(w, h), DMA_LIMIT, "frame") else { return false };
             self.frames[idx] = Some(Shadow { buf, mv: None });
         }
         let Some(s) = self.frames[idx].as_mut() else { return false };
         if mv && s.mv.is_none() {
-            s.mv = DmaBuf::alloc((sand::align(w, 64) * (sand::align(h, 64) >> 4)) as usize, DMA_LIMIT);
+            s.mv = DmaBuf::alloc_named(sizing::colmv_picsize(w, h), DMA_LIMIT, "mv");
         }
         !mv || s.mv.is_some()
     }
@@ -207,9 +214,9 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     for c in &chunks { total += (c.1 + 63) & !63; }
     let mut guard = HW.lock();
     let hw = guard.as_mut().ok_or("no hardware")?;
-    let mut src = DmaBuf::alloc(total + 64, DMA_LIMIT).ok_or("out of DMA memory")?;
+    let mut src = DmaBuf::alloc_named(total + 64, DMA_LIMIT, "src").ok_or("out of DMA memory")?;
     let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns);
-    src.free();
+    if hw.leak { sess.leak(); core::mem::forget(src); } else { src.free(); }
     r?;
     // Hand the frame back.
     let s = sess.frames[f.cap_idx].as_ref().ok_or("no frame")?;
@@ -231,16 +238,6 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
 fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb: &[DpbEntry], dpb_cap: &[Option<usize>; 16],
        need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize) -> Result<(), &'static str> {
     let (w, h) = (jsps.width, jsps.height);
-    // Scratch buffers follow the picture size.
-    if hw.dims != (w, h) || hw.cmds.is_none() {
-        for b in [hw.cmds.take(), hw.pu.take(), hw.coeff.take()].into_iter().flatten() { b.free(); }
-        let (pu, coeff) = job::pu_coeff_sizes(w, h);
-        hw.cmds = DmaBuf::alloc(1 << 20, DMA_LIMIT);
-        hw.pu = DmaBuf::alloc(pu, DMA_LIMIT);
-        hw.coeff = DmaBuf::alloc(coeff, DMA_LIMIT);
-        hw.dims = (w, h);
-        if hw.cmds.is_none() || hw.pu.is_none() || hw.coeff.is_none() { hw.dims = (0, 0); return Err("out of DMA memory"); }
-    }
     if !sess.ensure(f.cap_idx, w, h, need_mv) { return Err("out of DMA memory"); }
     let mut offs = Vec::new();
     let mut pos = 0usize;
@@ -302,6 +299,11 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
         serial_debug(&format!("[hevc] v4l2: build_plan {:?}\n", e));
         "build_plan"
     })?;
+    let (pu_need, co_need) = sizing::pu_coeff_sizes(w, h);
+    let cmd_need = plan.cmds.len() * core::mem::size_of::<job::RpiCmd>() + 4096;
+    if !grow(&mut hw.pu, pu_need, "pu") || !grow(&mut hw.coeff, co_need, "coeff") || !grow(&mut hw.cmds, cmd_need, "cmds") {
+        return Err("out of DMA memory");
+    }
     let cmds = hw.cmds.as_mut().ok_or("no cmd buffer")?;
     if !upload_cmds(cmds, &plan.cmds) { return Err("command list too large"); }
     let cs = sand::col_stride(h) as u32;
@@ -314,13 +316,40 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
     }
     let col = plan.dpbno_col.and_then(|d| dpb_cap.get(d).copied().flatten()).and_then(|c| sess.frames.get(c)).and_then(|s| s.as_ref())
         .and_then(|s| s.mv.as_ref()).map_or(0, |m| m.phys as u64);
-    let bufs = PicBufs {
-        cmds: hw.cmds.as_ref().ok_or("no cmd buffer")?, pu: hw.pu.as_ref().ok_or("no pu buffer")?, coeff: hw.coeff.as_ref().ok_or("no coeff buffer")?,
-        out_y: cur_y, out_c: cur_y + hh * 128, luma_stride: cs, chroma_stride: cs,
-        refs, mv_base: if plan.mk_aux { cur_mv } else { 0 }, col_base: col, colmv_stride: sand::align(w, 64),
-    };
-    hw.core.run(&plan, &bufs, hw.serror).map_err(|e| {
-        serial_debug(&format!("[hevc] v4l2: run failed {:?} (cmds={} slices={} poc={})\n", e, plan.cmds.len(), jslices.len(), plan.currpoc));
-        "hardware run failed"
-    })
+    for attempt in 0..8 {
+        let mut extra: Vec<&DmaBuf> = Vec::new();
+        extra.push(&cur.buf);
+        if let Some(m) = cur.mv.as_ref() { extra.push(m); }
+        let bufs = PicBufs {
+            cmds: hw.cmds.as_ref().ok_or("no cmd buffer")?, pu: hw.pu.as_ref().ok_or("no pu buffer")?, coeff: hw.coeff.as_ref().ok_or("no coeff buffer")?,
+            out_y: cur_y, out_c: cur_y + hh * 128, luma_stride: cs, chroma_stride: cs,
+            refs, mv_base: if plan.mk_aux { cur_mv } else { 0 }, col_base: col, colmv_stride: sizing::colmv_stride(w) as u32,
+            extra: &extra,
+        };
+        match hw.core.run(&plan, &bufs, hw.serror) {
+            Ok(()) => return Ok(()),
+            Err(RunError::Exhausted { pu, coeff }) if attempt < 7 => {
+                // As Linux: grow the exhausted stream(s) one step and run phase 1 again.
+                drop(extra);
+                let (np, nc) = (hw.pu.as_ref().map_or(0, |b| sizing::next_size(b.len)), hw.coeff.as_ref().map_or(0, |b| sizing::next_size(b.len)));
+                let ok = (!pu || (np <= sizing::SCRATCH_MAX && grow(&mut hw.pu, np, "pu")))
+                    && (!coeff || (nc <= sizing::SCRATCH_MAX && grow(&mut hw.coeff, nc, "coeff")));
+                if !ok { return Err("scratch limit reached"); }
+            }
+            Err(e) => {
+                serial_debug(&format!("[hevc] v4l2: run failed {:?} (cmds={} slices={} poc={})\n", e, plan.cmds.len(), jslices.len(), plan.currpoc));
+                if matches!(e, RunError::Phase1Timeout(_) | RunError::Phase2Timeout(_) | RunError::Overrun(_)) { hw.leak = true; }
+                return Err("hardware run failed");
+            }
+        }
+    }
+    Err("hardware run failed")
+}
+
+/// Make `slot` at least `need` bytes (replacing it; contents are scratch).
+fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
+    if slot.as_ref().map_or(false, |b| b.len >= need) { return true; }
+    let Some(nb) = DmaBuf::alloc_named(need, DMA_LIMIT, name) else { return false };
+    if let Some(old) = slot.replace(nb) { old.free(); }
+    true
 }
