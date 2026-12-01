@@ -673,7 +673,12 @@ pub fn flush_all_disks_tally() -> crate::flush_logic::FlushTally {
         t.add(match e.dev.flush() {
             Ok(()) => FlushResult::Ok,
             Err(BlkErr::Unsupported) => FlushResult::Unsupported,
-            Err(_) => FlushResult::Failed,
+            Err(_) => {
+                crate::pci::serial_debug("[REBOOT] disk flush failed: ");
+                crate::pci::serial_debug(dev_path(i));
+                crate::pci::serial_debug("\n");
+                FlushResult::Failed
+            }
         });
     }
     t

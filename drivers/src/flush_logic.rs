@@ -37,3 +37,10 @@ impl FlushTally {
         }
     }
 }
+
+/// One slot of a sparse device table (the rpi5 SD table keeps slot 0 empty so
+/// `/dev/vdb` stays index 1): an empty slot has nothing to flush and is not
+/// counted at all; a present device is Ok or Failed.
+pub fn slot_flush_result(present: bool, flush_ok: bool) -> Option<FlushResult> {
+    if !present { None } else if flush_ok { Some(FlushResult::Ok) } else { Some(FlushResult::Failed) }
+}
