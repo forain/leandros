@@ -42,7 +42,7 @@ static CTRLS: [CtrlDef; 8] = [
 
 static FORMATS: [(u32, &str); 2] = [(FOURCC_NC12, "Y/UV 4:2:0 (128b cols)"), (FOURCC_NV12, "Y/UV 4:2:0")];
 
-static SESSIONS: Mutex<Vec<(u32, stateless::Session)>> = Mutex::new(Vec::new());
+static SESSIONS: sched::ksync::KMutex<Vec<(u32, stateless::Session)>> = sched::ksync::KMutex::new(Vec::new());
 
 struct RpiHevc;
 static DRIVER: RpiHevc = RpiHevc;

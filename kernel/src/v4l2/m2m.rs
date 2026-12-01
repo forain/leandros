@@ -16,6 +16,7 @@ use super::*;
 use super::event::*;
 use super::media::{request_of_fd, ReqState, REQS};
 use super::mem::Mem;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
 const T_CAP: u32 = 1;
@@ -117,6 +118,10 @@ pub(crate) trait M2mDriver: Sync {
     fn params_ctrl(&self) -> u32 { 0 }
     /// `bus_info` of VIDIOC_QUERYCAP.
     fn bus(&self) -> &'static str { if self.stateless() { "platform:vdec-test-stateless" } else { "platform:vdec-test" } }
+    /// A real decoder: coded bytes in, frames out later and in display order (see [`StreamDec`]).
+    fn streaming(&self) -> bool { false }
+    /// A fresh decode session for one open (only called when `streaming()`).
+    fn open_stream(&self) -> Option<Box<dyn StreamDec>> { None }
     /// First open of the node: bring hardware up. An errno (negative) fails the open.
     fn open(&self) -> Result<(), isize> { Ok(()) }
     /// A context closed or its CAPTURE buffers were freed: drop per-open decoder state.
@@ -147,6 +152,36 @@ pub(crate) struct DecodeJob<'a> {
     pub w: u32,
     pub h: u32,
 }
+
+/// What a streaming decoder reports for one chunk of coded bytes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StreamPush {
+    /// The stream geometry changed (or was found): visible width/height. The remainder of the
+    /// stream is held by the decoder until `resume`.
+    pub source: Option<(u32, u32)>,
+    /// The chunk was malformed or could not be decoded (OUTPUT buffer gets V4L2_BUF_FLAG_ERROR).
+    pub damaged: bool,
+}
+
+/// A decoder session whose output is decoupled from its input (Linux stateful decoder model).
+pub(crate) trait StreamDec: Send {
+    /// One OUTPUT buffer's bytes. `more`: the buffer is full, the last NAL may continue.
+    fn push(&mut self, data: &[u8], ts: (u64, u64), more: bool) -> StreamPush;
+    /// Continue after a source change once CAPTURE is set up.
+    fn resume(&mut self) -> StreamPush;
+    fn has_backlog(&self) -> bool;
+    /// Frames waiting for a CAPTURE buffer.
+    fn pending(&self) -> usize;
+    /// Convert the next frame into `dst` (`bpl` bytes per line, `coded_h` luma lines): (timestamp, error).
+    fn take(&mut self, dst: &mut [u8], bpl: u32, coded_h: u32) -> Option<((u64, u64), bool)>;
+    /// End of stream: decode what is pending and release every frame.
+    fn drain(&mut self);
+    /// Seek (STREAMOFF of OUTPUT): drop all state in flight; `full` also forgets the announced format.
+    fn reset(&mut self, full: bool);
+    /// Drop frames not yet delivered (STREAMOFF of CAPTURE).
+    fn drop_output(&mut self);
+}
+
 
 impl DecodeJob<'_> {
     pub fn ctrl(&self, id: u32) -> Option<&[u8]> { self.ctrls.iter().find(|(i, _)| *i == id).map(|(_, v)| v.as_slice()) }
@@ -231,9 +266,14 @@ struct Ctx {
     pending_last: bool,
     eos_after_last: bool,
     cur: Vec<(u32, Vec<u8>)>,
+    /// Streaming decoder session (real hardware decoders).
+    sd: Option<Box<dyn StreamDec>>,
+    /// A source change is waiting for the frames of the old format to be delivered.
+    reconf: Option<(u32, u32)>,
 }
 
-static CTXS: Mutex<Vec<Ctx>> = Mutex::new(Vec::new());
+/// A sleeping lock: a decode (which waits for the hardware interrupt) runs with it held.
+static CTXS: sched::ksync::KMutex<Vec<Ctx>> = sched::ksync::KMutex::new(Vec::new());
 
 fn find(l: &mut Vec<Ctx>, open: u32) -> Option<&mut Ctx> { l.iter_mut().find(|c| c.open == open) }
 
@@ -288,7 +328,10 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             let open = msg_arg(msg, 4) as u32;
             let Some(Some(drv)) = DRIVERS.lock().get(dev as usize - 1).copied() else { return reply(ENODEV as i64) };
             if let Err(e) = drv.open() { return reply(e as i64); }
+            let sd = if drv.streaming() { drv.open_stream() } else { None };
+            if drv.streaming() && sd.is_none() { return reply(ENODEV as i64) }
             let mut c = Ctx {
+                sd, reconf: None,
                 open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
@@ -398,6 +441,9 @@ fn cancel(c: &mut Ctx, out: bool) {
         .filter(|(_, b)| b.req != 0 && (b.st == BState::InRequest || b.st == BState::Queued))
         .map(|(i, b)| (b.req, i as u32, b.st == BState::Queued)).collect();
     c.q(out).stop();
+    if let Some(sd) = c.sd.as_mut() {
+        if out { sd.reset(false); c.reconf = None; } else { sd.drop_output(); }
+    }
     for (r, i, q) in reqs { unbind_request(r, i, q); }
 }
 
@@ -452,14 +498,96 @@ fn announce(c: &mut Ctx, f: Frame) {
     c.vis_w = f.w;
     c.vis_h = f.h;
     c.known = true;
+    let before = (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h);
     c.set_cap_dims();
     c.need_cap = true;
+    // The first header of a stream: a client that already streams a CAPTURE queue of exactly the
+    // announced layout (FFmpeg's hevc_v4l2m2m sets it up from the OUTPUT size before the event can
+    // exist, and a header split over several buffers is only seen on a later QBUF) has nothing to
+    // redo, so decoding does not wait for an acknowledgement it may never send.
+    if initial && c.cap.streaming && before == (c.cap.bpl, c.cap.size, c.cap.w, c.cap.h) { c.need_cap = false; }
     if !initial { finish_last(c); }
     c.ev.send(EVENT_SOURCE_CHANGE, 0, SRC_CH_RESOLUTION);
     note_wake(open_key(c.open));
 }
 
+/// Scheduling of a streaming decoder: input is consumed whenever there is room, frames go out
+/// in display order into whatever CAPTURE buffers are queued (the two sides are decoupled).
+fn schedule_stream(c: &mut Ctx) {
+    let Some(mut sd) = c.sd.take() else { return };
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 4096 { break; }
+        // Deliver finished frames.
+        if c.cap.streaming && !c.need_cap {
+            while sd.pending() > 0 {
+                let Some(&ci) = c.cap.ready.front() else { break };
+                c.cap.ready.pop_front();
+                let (size, bpl, ah) = (c.cap.size, c.cap.bpl, c.cap.h);
+                let fit = c.cap.bufs.get(ci as usize).is_some_and(|b| b.mem.capacity() >= size as usize);
+                let r = if fit { c.cap.bufs.get(ci as usize).and_then(|b| sd.take(b.mem.bytes(size as usize), bpl, ah)) } else { sd.take(&mut [], 0, 0).map(|(t, _)| (t, true)) };
+                let (ts, err) = r.unwrap_or(((0, 0), true));
+                finish_cap(c, ci, if err { 0 } else { size }, if err { BUF_FLAG_ERROR } else { 0 }, ts);
+                note_wake(open_key(c.open));
+            }
+        }
+        // A source change goes out once everything of the old format has been delivered.
+        if let Some((w, h)) = c.reconf {
+            if sd.pending() == 0 {
+                c.reconf = None;
+                announce(c, Frame { w, h, seq: 0 });
+            }
+            if c.reconf.is_some() { break; }
+            continue;
+        }
+        if c.stopped || c.need_cap { break; }
+        if sd.has_backlog() {
+            let r = sd.resume();
+            if let Some(g) = r.source { c.reconf = Some(g); }
+            continue;
+        }
+        if !c.out.streaming { break; }
+        let Some(&oi) = c.out.ready.front() else { break };
+        // Backpressure: do not decode further ahead than a few frames while CAPTURE has no room.
+        if sd.pending() >= 8 && c.cap.ready.is_empty() { break; }
+        let (used, ts, full) = match c.out.bufs.get(oi as usize) {
+            Some(b) => (b.used as usize, (b.ts_sec, b.ts_usec), b.used as usize >= b.mem.capacity()),
+            None => (0, (0, 0), false),
+        };
+        let r = match c.out.bufs.get(oi as usize) {
+            Some(b) => sd.push(b.mem.bytes(used), ts, full),
+            None => StreamPush { source: None, damaged: true },
+        };
+        c.out.ready.pop_front();
+        finish_out(c, oi, if r.damaged { BUF_FLAG_ERROR } else { 0 });
+        note_wake(open_key(c.open));
+        if let Some(g) = r.source { c.reconf = Some(g); }
+    }
+    if c.draining && c.out.ready.is_empty() && c.reconf.is_none() && !c.need_cap && !sd.has_backlog() {
+        sd.drain();
+        // Frames of the drain may still need CAPTURE buffers: deliver, then finish.
+        while sd.pending() > 0 {
+            let Some(&ci) = c.cap.ready.front() else { break };
+            c.cap.ready.pop_front();
+            let (size, bpl, ah) = (c.cap.size, c.cap.bpl, c.cap.h);
+            let r = c.cap.bufs.get(ci as usize).filter(|b| b.mem.capacity() >= size as usize).and_then(|b| sd.take(b.mem.bytes(size as usize), bpl, ah));
+            let (ts, err) = r.unwrap_or(((0, 0), true));
+            finish_cap(c, ci, if err { 0 } else { size }, if err { BUF_FLAG_ERROR } else { 0 }, ts);
+        }
+        if sd.pending() == 0 && finish_last(c) {
+            c.draining = false;
+            c.stopped = true;
+            c.ev.send(EVENT_EOS, 0, 0);
+        }
+        note_wake(open_key(c.open));
+    }
+    if c.pending_last && finish_last(c) { note_wake(open_key(c.open)); }
+    c.sd = Some(sd);
+}
+
 fn schedule(c: &mut Ctx) {
+    if c.sd.is_some() { return schedule_stream(c); }
     let stateless = c.drv.stateless();
     if c.out.streaming && !stateless && !c.known {
         if let Some(&oi) = c.out.ready.front() {
@@ -565,6 +693,7 @@ fn fmt_read(b: &[u8], mp: bool) -> (u32, u32, u32, u32) {
 
 /// Reset the dimensions/decoder state for a new OUTPUT format.
 fn set_out_fmt(c: &mut Ctx, w: u32, h: u32) {
+    if let Some(sd) = c.sd.as_mut() { sd.reset(true); c.reconf = None; }
     c.set_out_dims(w, h);
     c.vis_w = w;
     c.vis_h = h;
@@ -752,10 +881,11 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             if c.q(out).mp != mp && !c.q(out).bufs.is_empty() { return EINVAL; }
             if cmd == VIDIOC_STREAMON {
                 if c.q(out).bufs.is_empty() { return EINVAL; }
-                if !c.q(out).streaming {
-                    c.q(out).streaming = true;
-                    if !out { c.need_cap = false; }
-                }
+                c.q(out).streaming = true;
+                // STREAMON on a CAPTURE queue that already streams is the client's acknowledgement of a
+                // source change too: FFmpeg's hevc_v4l2m2m starts CAPTURE before the first header is
+                // seen and re-runs REQBUFS/STREAMON on it afterwards without a STREAMOFF.
+                if !out { c.need_cap = false; }
                 schedule(c);
             } else {
                 cancel(c, out);

@@ -10,6 +10,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 use common::*;
+extern crate alloc;
+mod fuzzfront;
 use hevcparse::Sequencer;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -113,6 +115,28 @@ fn mutate(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("replay") {
+        // fuzz replay FILE...: time each file through the sequencer and the front-end (3 chunkings).
+        for f in &args[2..] {
+            let d = std::fs::read(f).expect("read");
+            let mut rng = Rng(7);
+            let mut seq = Box::new(Sequencer::new());
+            let mut fseq = Box::new(Sequencer::new());
+            let mut sc = vec![0u8; 65536];
+            let t = Instant::now();
+            let o = run(&mut seq, &mut sc, &d);
+            let t1 = t.elapsed();
+            let mut worst = Duration::ZERO;
+            for _ in 0..3 {
+                let mut front = fuzzfront::front::Front::new();
+                let t = Instant::now();
+                fuzzfront::run_front(&mut front, &mut fseq, &d, &mut rng);
+                worst = worst.max(t.elapsed());
+            }
+            println!("{f}: sequencer {t1:?} (errors {}), front worst {worst:?}", o.errors);
+        }
+        return;
+    }
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
     let crash_dir = args
         .get(2)
@@ -123,6 +147,12 @@ fn main() {
     let seeds: Vec<Vec<u8>> = NAMES.iter().map(|n| load(n)).collect();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
     let mut seq = Box::new(Sequencer::new());
+    let mut fseq = Box::new(Sequencer::new());
+    let mut front = fuzzfront::front::Front::new();
+    fuzzfront::desand_selftest(&mut rng);
+    for (n, d) in NAMES.iter().zip(seeds.iter()) {
+        fuzzfront::clean_check(n, d);
+    }
     let mut scratch = vec![0u8; 65536];
     std::panic::set_hook(Box::new(|_| {}));
     let start = Instant::now();
@@ -138,7 +168,16 @@ fn main() {
             mutate(&mut rng, &seeds)
         };
         let t = Instant::now();
-        let r = catch_unwind(AssertUnwindSafe(|| run(&mut seq, &mut scratch, &input)));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let o = run(&mut seq, &mut scratch, &input);
+            // The stateful front-end on the same bytes (half the time continuing the previous state).
+            if rng.below(2) == 0 {
+                front = fuzzfront::front::Front::new();
+                fseq.reset();
+            }
+            fuzzfront::run_front(&mut front, &mut fseq, &input, &mut rng);
+            o
+        }));
         let el = t.elapsed();
         execs += 1;
         worst = worst.max(el);
@@ -164,6 +203,8 @@ fn main() {
                     input.len()
                 );
                 seq.reset();
+                fseq.reset();
+                front = fuzzfront::front::Front::new();
             }
         }
         if el > Duration::from_millis(200) {
@@ -180,6 +221,12 @@ fn main() {
             );
         }
     }
+    println!(
+        "front: decodes={} outputs={} source_changes={}",
+        fuzzfront::DECODES.load(std::sync::atomic::Ordering::Relaxed),
+        fuzzfront::OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
+        fuzzfront::SOURCES.load(std::sync::atomic::Ordering::Relaxed)
+    );
     println!(
         "DONE execs={execs} secs={} panics={panics} slow={slow} clean={clean} err={errs} worst={worst:?}",
         start.elapsed().as_secs()

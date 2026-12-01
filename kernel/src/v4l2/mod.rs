@@ -9,6 +9,8 @@
 //!   3  /dev/media0     media controller of the vdec-test (`media.rs`)
 //!   5  /dev/video19    rpi-hevc-dec, Pi 5 HEVC stateless decoder (`hevc.rs`, CONFIG_RPI_HEVC)
 //!   6  /dev/media2     media controller of rpi-hevc-dec
+//!   7  /dev/video20    rpi-hevc-stateful, Pi 5 HEVC stateful decoder (`hevc_stateful.rs`, CONFIG_RPI_HEVC)
+//!   8  /dev/video12    vdec-test through the streaming-decoder hook
 //!   4  request fds     MEDIA_IOC_REQUEST_ALLOC hands out opens of this
 //!                      hidden node (`/dev/media-request`), one request each
 //!
@@ -32,6 +34,8 @@ pub(crate) mod mem;
 mod vdectest;
 #[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
 mod hevc;
+#[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+mod hevc_stateful;
 
 pub(crate) use camera::*;
 
@@ -48,6 +52,10 @@ pub(super) const DEV_MEDIA: u32 = 3;
 pub(super) const DEV_REQ: u32 = 4;
 pub(super) const DEV_HEVC: u32 = 5;
 pub(super) const DEV_MEDIA_HEVC: u32 = 6;
+/// /dev/video20, rpi-hevc-stateful decoder front-end (`hevc_stateful.rs`).
+pub(super) const DEV_HEVC_SF: u32 = 7;
+/// /dev/video12, vdec-test through the streaming-decoder hook.
+pub(super) const DEV_VDEC_SS: u32 = 8;
 
 pub(super) const VFS_OPEN: u64 = 0x10;
 pub(super) const VFS_CLOSE: u64 = 0x13;
@@ -87,6 +95,8 @@ pub(crate) fn init() {
     vdectest::init(port);
     #[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
     hevc::init(port);
+    #[cfg(all(feature = "drv-rpi-hevc", feature = "rpi5", target_arch = "aarch64"))]
+    hevc_stateful::init(port);
 }
 
 /// Register a node of the shared port (media.rs / vdectest.rs).
@@ -161,7 +171,7 @@ fn handle(msg: &Message, caller: u32, target: u32) -> Message {
     let dev = msg_arg(msg, 0) as u32;
     match dev {
         DEV_CAM => camera::handle(msg, caller, target),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC => m2m::handle(dev, msg),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS => m2m::handle(dev, msg),
         DEV_MEDIA | DEV_MEDIA_HEVC => media::handle_media(msg),
         DEV_REQ => media::handle_request(msg),
         _ => reply(-38),
@@ -172,7 +182,7 @@ fn handle(msg: &Message, caller: u32, target: u32) -> Message {
 pub(super) fn mmap_frames(dev_id: u32, open_id: u32, off: usize, len: usize) -> Result<Vec<usize>, isize> {
     match dev_id {
         DEV_CAM => camera::mmap_frames(open_id, off, len),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC => m2m::mmap_frames(open_id, off, len),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS => m2m::mmap_frames(open_id, off, len),
         _ => Err(EINVAL),
     }
 }
@@ -185,7 +195,7 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
     if port == 0 || port != PORT.load(Ordering::Acquire) { return None; }
     let r = match dev_id {
         DEV_CAM if ty == 0x56 => camera::ioctl(pid, fd, if open_id == 0 { u32::MAX } else { open_id }, cmd, arg),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
         DEV_MEDIA | DEV_MEDIA_HEVC if ty == 0x7C => media::ioctl_media(pid, dev_id, cmd, arg),
         DEV_REQ if ty == 0x7C => media::ioctl_request(open_id, cmd),
         _ => return None,

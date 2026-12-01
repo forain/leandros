@@ -51,3 +51,11 @@ nice -n 10 target/x86_64-unknown-linux-gnu/release/examples/fuzz 600 /tmp/hevc-c
 ```
 
 Panicking inputs are saved as `crash-N.hevc`, slow ones as `slow-N.hevc`.
+
+The same binary also drives the stateful V4L2 front-end core (`drivers/src/rpi_hevc/front.rs`, built on
+the host through `#[path]` with a null hardware backend, see `examples/fuzzfront/mod.rs`): every mutated
+input is fed in random chunk sizes with partial NALs (`more`), source changes with `resume`, seeks,
+drains and a backend that fails every 3rd/7th picture. It asserts job and output invariants (slots,
+geometry, held bytes bounded) and also checks the de-SAND helper against a model. All eleven corpus seeds
+must decode clean through the front-end first (`clean <seed>: ...` lines). `fuzz replay FILE...` times
+saved crash/slow inputs.

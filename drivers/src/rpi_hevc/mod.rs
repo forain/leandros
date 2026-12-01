@@ -5,6 +5,8 @@
 //! words. One `[hevc] ...` line per fact. Nothing is mapped for DMA and no node is created.
 pub mod regs;
 pub mod job;
+#[cfg(feature = "rpi-hevc")]
+pub mod front;
 pub mod sand;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod stateless;
@@ -25,7 +27,7 @@ pub mod hw {
     use super::*;
     use crate::pci::serial_debug;
     use alloc::format;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use leandros_lib::mmio::{MmioRd, MmioWr};
     use mm::kva::{ioremap, CacheMode};
 
@@ -91,9 +93,17 @@ pub mod hw {
         if let Some(which) = test { super::selftest::run(which, serror_check); }
     }
 
-    /// Bring the decoder up for a front-end: firmware clock on at max rate, mailbox mapped, IRQ delivery
-    /// masked (polled core). Returns the mapped core, or None if mapping or the first register read fails.
+    /// Bring the decoder up for a front-end (shared by the stateless and the stateful nodes): firmware
+    /// clock on at max rate, mailbox mapped, completion interrupt (SPI 98) when the line can be
+    /// requested, else sleeping polls. Done once; later calls only map another handle on the same block.
     pub fn bring_up(serror_check: SerrorCheck) -> Option<Core> {
+        let mut up = UP.lock();
+        if let Some(irq) = *up {
+            let mut c = Core::map()?;
+            c.sleepy = true;
+            c.irq = irq;
+            return Some(c);
+        }
         let hhdm = mm::phys_to_virt(0);
         let mbox = ioremap(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
         crate::rpi_mailbox::set_mbox_virt(mbox);
@@ -101,11 +111,21 @@ pub mod hw {
         let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]);
         let set = maxr.and_then(|m| fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]));
         serial_debug(&format!("[hevc] v4l2 bring-up clk11 max={:x?} set_on={:x?} set_rate={:x?}\n", maxr, on, set));
-        let core = Core::map()?;
+        let mut core = Core::map()?;
         let ver = rd(core.hevc, RPI_VERSION as usize);
         if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] v4l2 bring-up serror syn=0x{:016x}\n", syn)); return None; }
         serial_debug(&format!("[hevc] v4l2 bring-up version=0x{:08x}\n", ver));
         core.reset_irq();
+        core.sleepy = true;
+        INTC_VA.store(core.intc, Ordering::Release);
+        // The EN bits are already set by `reset_irq`; the line is level high.
+        if crate::irq::request_irq(crate::irq::IrqSource::Line(32 + SPI), hevc_isr, 0).is_ok() {
+            core.irq = true;
+            serial_debug("[hevc] completion by IRQ (SPI 98)\n");
+        } else {
+            serial_debug("[hevc] no IRQ line, sleeping poll\n");
+        }
+        *up = Some(core.irq);
         Some(core)
     }
 
@@ -203,6 +223,38 @@ pub mod hw {
     pub struct Core {
         pub hevc: usize,
         pub intc: usize,
+        /// Completion by interrupt (SPI 98) with the caller asleep; false = polled.
+        pub irq: bool,
+        /// Sleep between register polls instead of spinning (production, task context).
+        pub sleepy: bool,
+    }
+
+    /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.
+    static PENDING: AtomicU32 = AtomicU32::new(0);
+    static STORM: AtomicBool = AtomicBool::new(false);
+    static INTC_VA: AtomicUsize = AtomicUsize::new(0);
+    /// `Some(irq)` once brought up.
+    static UP: spin::Mutex<Option<bool>> = spin::Mutex::new(None);
+    /// One decode job on the block at a time, whichever front-end submits it.
+    static JOB: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+    static WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+
+    extern "C" fn hevc_isr(_ctx: usize) -> crate::irq::IrqReturn {
+        let intc = INTC_VA.load(Ordering::Acquire);
+        if intc == 0 { return crate::irq::IrqReturn::None; }
+        let ic = rd(intc, 0);
+        let got = ic & (IC_ACTIVE1_INT | IC_ACTIVE2_INT);
+        if got == 0 { return crate::irq::IrqReturn::None; }
+        wr(intc, 0, ic & !IC_SET_ZERO_MASK);
+        // A level line that stays asserted after the clear would storm this CPU (no timer tick):
+        // switch the interrupt enables off and let the waiter's register fallback see the status.
+        if rd(intc, 0) & (IC_ACTIVE1_INT | IC_ACTIVE2_INT) != 0 {
+            wr(intc, 0, rd(intc, 0) & !(IC_ACTIVE1_EN | IC_ACTIVE2_EN | IC_SET_ZERO_MASK));
+            STORM.store(true, Ordering::Release);
+        }
+        PENDING.fetch_or(got, Ordering::Release);
+        WQ.wake_all();
+        crate::irq::IrqReturn::Handled
     }
 
     /// One picture's buffers (all bus addresses = physical, see the IOMMU note in the lane report).
@@ -229,7 +281,7 @@ pub mod hw {
         pub fn map() -> Option<Core> {
             let hevc = ioremap(HEVC_PHYS, HEVC_LEN, CacheMode::Uncached)?;
             let intc = ioremap(INTC_PHYS, INTC_LEN, CacheMode::Uncached)?;
-            Some(Core { hevc, intc })
+            Some(Core { hevc, intc, irq: false, sleepy: false })
         }
         fn a(&self, off: u32, v: u32) { wr(self.hevc, off as usize, v) }
         fn r(&self, off: u32) -> u32 { rd(self.hevc, off as usize) }
@@ -243,8 +295,20 @@ pub mod hw {
             wr(self.intc, 0, st);
         }
 
+        /// Forget any stale latched completion of `bit`; call before starting the phase.
+        fn arm(&self, bit: u32) { PENDING.fetch_and(!bit, Ordering::AcqRel); }
+
         fn wait_irq(&self, bit: u32, timeout_us: u64) -> bool {
             let t0 = now_us();
+            if self.irq && !STORM.load(Ordering::Acquire) {
+                let deadline = sched::monotonic_ns().saturating_add(timeout_us.saturating_mul(1000));
+                WQ.wait_event_deadline(|| PENDING.load(Ordering::Acquire) & bit != 0, deadline);
+                if PENDING.fetch_and(!bit, Ordering::AcqRel) & bit != 0 { return true; }
+                // A lost interrupt: look at the register once before declaring a timeout.
+                let ic = rd(self.intc, 0);
+                if ic & bit != 0 { wr(self.intc, 0, ic & !IC_SET_ZERO_MASK); return true; }
+                return false;
+            }
             loop {
                 let ic = rd(self.intc, 0);
                 if ic & bit != 0 {
@@ -252,7 +316,7 @@ pub mod hw {
                     return true;
                 }
                 if now_us().wrapping_sub(t0) > timeout_us { return false; }
-                core::hint::spin_loop();
+                if self.sleepy { WQ.wait_event_timeout(|| false, 100_000); } else { core::hint::spin_loop(); }
             }
         }
 
@@ -260,6 +324,8 @@ pub mod hw {
         /// After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
         /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
+            let _job = JOB.lock();
+            if !sched::irqctx::might_sleep() { serial_debug("[hevc] run() called where sleeping is not allowed\n"); }
             if disabled() { return Err(RunError::Disabled); }
             let n = plan.cmds.len() as u32;
             let ch = plan.ctb_height.max(1);
@@ -276,6 +342,7 @@ pub mod hw {
             self.addr(RPI_COEFFWBASE, b.coeff.phys as u64);
             self.len(RPI_COEFFWSTRIDE, coeff_stride);
             self.a(RPI_CFNUM, n);
+            self.arm(IC_ACTIVE1_INT);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
             if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) {
@@ -314,6 +381,7 @@ pub mod hw {
             self.addr(RPI_MVBASE, b.mv_base);
             self.addr(RPI_COLBASE, b.col_base);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.arm(IC_ACTIVE2_INT);
             self.a(RPI_NUMROWS, plan.ctb_height);
             if !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
                 let st = self.r(RPI_STATUS2);
