@@ -202,7 +202,10 @@ while [ $r -le $ROUNDS ]; do
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
   grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
   head -n 4 s$r.log.err | cut -c1-200 | while read l; do echo "ROUND $r: stderr: $l"; done
-  echo "ROUND $r: before=$base after=$(lastn s$r.log)"
+  t1=$(lastn s$r.log); sleep 25; t2=$(lastn s$r.log)
+  echo "ROUND $r: before=$base after=$t2"
+  echo "ROUND $r: WINDOW t1=${t1:-0} t2=${t2:-0} gain=$(( ${t2:-0} - ${t1:-0} ))"
+  echo "ROUND $r: OKTICKS: $(grep -a '^TICK' s$r.log | grep -a -c 'ping=ok blk=ok wr=ok')"
   grep -a '^TICK' s$r.log | tail -n 3
   echo "ROUND_PINGFAIL: $(grep -a -c 'ping=fail' s$r.log)"
   echo "ROUND_BLKFAIL: $(grep -a -c 'blk=fail' s$r.log)"
@@ -260,6 +263,13 @@ def run_mig_case(check, env):
             check(f"{tag} round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
             check(f"{tag} round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
                   f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
+
+        for r in range(1, rounds + 1):
+            m = re.search(rf"ROUND {r}: WINDOW t1=\d+ t2=\d+ gain=(-?\d+)", out)
+            # sustained progress over a 25 s window (about one tick per 1-3 s), not a partial hang
+            check(f"{tag} round {r}: restored guest ticks on across a 25 s window", m is not None and int(m.group(1)) >= 8, "sustained progress")
+            m = re.search(rf"ROUND {r}: OKTICKS: (\d+)", out)
+            check(f"{tag} round {r}: restored guest completed ping+blk+ext4 write ticks", m is not None and int(m.group(1)) >= 8, "ok ticks after restore")
 
         def worst(t):
             v = [int(x) for x in re.findall(t + r": (\d+)", out)]

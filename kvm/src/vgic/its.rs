@@ -321,8 +321,15 @@ impl Vgic {
     pub fn its_reg_access(&mut self, off: u64, val: &mut u64, write: bool, mem: &mut dyn GuestMem) {
         let is64 = matches!(off, 0x8 | 0x80 | 0x88 | 0x90 | 0x100..=0x138);
         if write {
-            self.its_wr32(off & !4, *val as u32, mem);
-            if is64 { self.its_wr32((off & !7) + 4, (*val >> 32) as u32, mem); }
+            if is64 {
+                self.its_wr32(off & !7, *val as u32, mem);
+                self.its_wr32((off & !7) + 4, (*val >> 32) as u32, mem);
+            } else if off & !3 == 0x4 {
+                // GITS_IIDR is read-only; a restore writes the saved value back first. Accept it
+                // without side effects (it must not alias GITS_CTLR).
+            } else {
+                self.its_wr32(off & !3, *val as u32, mem);
+            }
         } else {
             let lo = self.its_rd32(off & !7) as u64;
             *val = if is64 { lo | (self.its_rd32((off & !7) + 4) as u64) << 32 } else { self.its_rd32(off & !3) as u64 };
