@@ -40,10 +40,11 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
     let s_close = crate::statfs_bfree(d).unwrap_or(0);
     unlink(p);
     let s_unlink = crate::statfs_bfree(d).unwrap_or(0);
+    // Right after a fresh boot fsync() alone left f_bfree unchanged (9 of 10 boots,
+    // base == held, measured before the unlink): the 256 data blocks only show in
+    // statfs once sync(2) has committed them. Commit first, then measure.
     leandros_libc::syscall::syscall0(SYS_SYNC);
     let s_sync = crate::statfs_bfree(d).unwrap_or(0);
-    usleep(1_000_000);
-    let s_late = crate::statfs_bfree(d).unwrap_or(0);
     if core::ptr::read_volatile(m.add(LEN - 1)) != 0x5A { out(b"FAIL mmaporphan content\n"); return 1; }
     let held = crate::statfs_bfree(d).unwrap_or(0);
     if held + 200 > base {
@@ -51,7 +52,7 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
         out(b" held="); out_dec(held);
         out(b" fsync="); out_dec(s_fsync); out(b" close="); out_dec(s_close);
         out(b" unlink="); out_dec(s_unlink);
-        out(b" sync="); out_dec(s_sync); out(b" late="); out_dec(s_late); out(b"\n");
+        out(b" sync="); out_dec(s_sync); out(b"\n");
         return 1;
     }
     munmap(m, LEN);
