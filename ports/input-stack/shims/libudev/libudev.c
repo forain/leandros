@@ -222,6 +222,16 @@ static const struct dev_desc g_devices[] = {
 	  'c', 226, 0, 1, "/sys/devices/platform/gpu", props_card0, NPROPS(props_card0) },
 	{ "/sys/class/drm/renderD128", "renderD128", "128", "drm", NULL, "/dev/dri/renderD128", NULL,
 	  'c', 226, 128, 1, "/sys/devices/platform/gpu", props_render, NPROPS(props_render) },
+	/* --- Pi 5 HEVC decoder (stateless /dev/video19 + /dev/media2, stateful /dev/video20) ---
+	 * FFmpeg's V4L2 request hwaccel finds its device with a udev "media" scan, then
+	 * udev_device_new_from_devnum() on every video interface of the media topology.
+	 * Listed only when the node exists (see udev_enumerate_scan_devices). */
+	{ "/sys/class/media/media2", "media2", "2", "media", NULL, "/dev/media2", NULL,
+	  'c', 239, 2, 1, NULL, NULL, 0 },
+	{ "/sys/class/video4linux/video19", "video19", "19", "video4linux", NULL, "/dev/video19", NULL,
+	  'c', 81, 19, 1, NULL, NULL, 0 },
+	{ "/sys/class/video4linux/video20", "video20", "20", "video4linux", NULL, "/dev/video20", NULL,
+	  'c', 81, 20, 1, NULL, NULL, 0 },
 
 };
 static const size_t g_ndevices = sizeof(g_devices) / sizeof(g_devices[0]);
@@ -1109,6 +1119,8 @@ int udev_enumerate_scan_devices(struct udev_enumerate *e) {
 		/* Only surface real device nodes (with a devnode) during a device
 		 * scan; bare parent nodes are reachable via get_parent, not here. */
 		if (!d->devnode) continue;
+		if ((strcmp(d->subsystem, "media") == 0 || strcmp(d->subsystem, "video4linux") == 0) &&
+		    access(d->devnode, F_OK) != 0) continue;
 		if (enum_matches(e, d))
 			list_append(&e->results, d->syspath, NULL);
 	}
