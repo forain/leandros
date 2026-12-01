@@ -197,6 +197,7 @@ def main(argv):
 
     # Phase 4 (lane fsyncbfree): fsync must make a new file durable (power cut
     # right after it returns) and statfs f_bfree must show its blocks at once.
+    os.environ["LEANDROS_QEMU_EXTRA"] = (extra0 + f" -drive if=none,id=orphdisk,format=raw,file={img} -device {pci}").strip()
     boot()
     check("fsyncdur: mount", "MOUNT_OK" in mount())
     run("( /bin/f2fstest fsyncdur_write /mnt/op > /tmp/fd.log 2>&1 & )", 20)
