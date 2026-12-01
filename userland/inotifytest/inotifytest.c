@@ -1693,6 +1693,7 @@ static void t_fhandle_classes(void)
         r = syscall(FH_N2H, AT_FDCWD, "/dev/mqueue", &h, &mid, 0); e = errno;
         report("t_fhandle_mqueue_eopnotsupp", r == -1 && e == EOPNOTSUPP);
     }
+    t_fhandle_sysfs_ids();
     /* sysfs (kernfs): encode and decode round-trip */
     if (stat("/sys/kernel", &sb) == 0) {
         memset(&h, 0, sizeof h); h.hb = 20;
@@ -1704,7 +1705,6 @@ static void t_fhandle_classes(void)
         report("t_fhandle_sysfs_roundtrip", ok);
         if (fd >= 0) close(fd);
         if (mf >= 0) close(mf);
-        t_fhandle_sysfs_ids();
     }
     /* cgroup2 (kernfs): ids are stable, per-cgroup, decode without a table; a
      * removed cgroup is ESTALE, a recreated one gets a new id */
