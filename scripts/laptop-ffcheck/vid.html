@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><body style="margin:0;background:#000">
+<video id=v src="lapff-h264.mp4" autoplay muted loop style="width:100%"></video>
+<script>
+const v = document.getElementById("v"); let n = 0;
+setInterval(() => { const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
+  dump("LAPFF-HWV " + (n++) + " t=" + v.currentTime.toFixed(2) + " total=" + q.totalVideoFrames + " dropped=" + q.droppedVideoFrames + " mozDecoded=" + v.mozDecodedFrames + " mozParsed=" + v.mozParsedFrames + " err=" + (v.error ? v.error.code : 0) + "\n"); }, 1000);
+</script>
