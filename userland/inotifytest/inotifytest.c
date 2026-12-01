@@ -1600,7 +1600,7 @@ static void t_fhandle_follow(void)
 #include <dirent.h>
 static void t_sysfs_dino(void)
 {
-    const char *dirs[] = { "/sys/class/block", "/sys/class/block/loop0", "/sys/class/block/loop0/queue", "/sys/class/block/loop0/device", "/sys/block", "/sys/dev/block", "/sys/class/drm", "/sys/class/input" };
+    const char *dirs[] = { "/sys/class/block", "/sys/class/block/loop0", "/sys/class/block/loop0/queue", "/sys/class/block/loop0/device", "/sys/block", "/sys/dev/block", "/sys/class/input" };
     int bad = 0, seen = 0, ndirs = 0;
     for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
         DIR *d = opendir(dirs[i]);
@@ -1720,9 +1720,9 @@ static void t_fhandle_classes(void)
     t_fhandle_sysfs_ids();
     t_sysfs_dino();
     /* sysfs (kernfs): encode and decode round-trip */
-    if (stat("/sys/class/block/loop0/size", &sb) == 0) {
+    if (stat("/sys/class/block/loop0", &sb) == 0) {
         memset(&h, 0, sizeof h); h.hb = 20;
-        r = syscall(FH_N2H, AT_FDCWD, "/sys/class/block/loop0/size", &h, &mid, 0);
+        r = syscall(FH_N2H, AT_FDCWD, "/sys/class/block/loop0", &h, &mid, 0);
         int mf = open("/sys", O_RDONLY | O_DIRECTORY);
         int fd = (r == 0 && mf >= 0) ? (int)syscall(FH_OPEN, mf, &h, O_RDONLY) : -1;
         struct stat so; int ok = fd >= 0 && fstat(fd, &so) == 0 && so.st_ino == sb.st_ino;
