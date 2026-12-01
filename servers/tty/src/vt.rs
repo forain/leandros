@@ -1178,7 +1178,7 @@ fn repaint(idx: usize) {
         let sgr = ((t.sfg ^ FG_XOR) as u64) | (t.sbg as u64) << 24 | (t.bold as u64) << 32
             | (t.rev as u64) << 33 | (t.g0_gfx as u64) << 34 | (t.g1_gfx as u64) << 35
             | (t.shift_out as u64) << 36 | (t.dim as u64) << 37 | (t.ul as u64) << 38
-            | (t.blink as u64) << 39;
+            | (t.blink as u64) << 39 | (t.cursor_hidden as u64) << 40;
         (t.cur_col, t.cur_row, t.fg_enc ^ FG_XOR, sgr)
     };
     unsafe { fb_vt_repaint_end(col, row, fg, sgr) };
