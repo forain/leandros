@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """conlossnoisetest.py -- conlosstest with kernel diagnostic lines printed during the flood
-(lane x86splice). A background loop of fsyncs (the long [fsync] summary line) and forks
+(lane x86splice). A background loop of fsyncs (the [fsync] summary line, console only with fsync.console=1) and forks
 ([FORK] lines) runs next to /bin/conloss; the same lossless + no-splice checks apply.
 Reports how many kernel lines landed inside the flood (a run with none proves nothing)."""
 import os

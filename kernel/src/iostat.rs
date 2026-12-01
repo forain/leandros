@@ -77,8 +77,17 @@ fn task() -> ! {
             crate::stat_line(s.as_bytes());
         }
         // Who fsyncs what, and what the checkpoints wrote (lane fsyncbatch).
+        // Like Linux, a routine fsync prints nothing on the console (the
+        // persistent log writer fsyncs every ~10 s): the summary goes to the
+        // kernel log only (dmesg, klog.persist); `fsync.console=1` on the
+        // kernel command line prints it on the console too. Counters stay in
+        // /proc/f2fsstat.
         if let Some(s) = f2fs_server::fsync_report(window) {
-            crate::stat_line(s.as_bytes());
+            if crate::cmdline_knob("fsync.console") == Some("1") {
+                crate::stat_line(s.as_bytes());
+            } else {
+                crate::klog::push_bytes(s.as_bytes());
+            }
         }
         pcache_report(window, &mut pc_last);
     }
