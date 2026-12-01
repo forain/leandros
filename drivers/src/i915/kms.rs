@@ -202,6 +202,100 @@ pub(super) fn ddb_test() {
           ce, u1 - u0, latched, live, m.r(preg(PLANE_BUF_CFG_1_A)), back, u2 - u1);
 }
 
+/// Pipe A's (hdisplay, pixel clock kHz, htotal), None when it is not lit.
+fn a_geom(m: &Mmio) -> Option<(u32, u32, u32)> {
+    let edp_on = m.r(reg::TRANSCONF_EDP) >> 31 != 0 && m.r(reg::TRANS_DDI_FUNC_CTL_EDP) >> 31 != 0;
+    let tbase = if edp_on { reg::TRANS_HTOTAL_EDP } else if m.r(reg::TRANSCONF_A) >> 31 != 0 { reg::TRANS_HTOTAL_A } else { return None };
+    let (_, htot) = hw::timing_pair(m.r(tbase));
+    let clk = PIX_KHZ.load(Ordering::Relaxed);
+    if clk == 0 { return None; }
+    Some(((m.r(preg(reg::PLANE_SIZE_1_A)) & 0x1FFF) + 1, clk, htot))
+}
+
+/// Pipe A's plane-1 width for the extra-pipe DDB split (0: not lit).
+pub(super) fn a_width() -> u32 {
+    let m = mmio();
+    if m.va == 0 || FAKE.load(Ordering::Relaxed) { return 0; }
+    a_geom(&m).map_or(0, |g| g.0)
+}
+
+/// Watermarks of plane 1A against `blocks` DDB blocks (None: level 0 does
+/// not fit, or the pcode latencies cannot be read).
+pub(super) fn a_wm(blocks: u32) -> Option<[u32; 9]> {
+    let m = mmio();
+    if m.va == 0 || FAKE.load(Ordering::Relaxed) { return None; }
+    let (w, clk, htot) = a_geom(&m)?;
+    let lat = skl_wm_latency(&m)?;
+    let wm = skl_plane_wm(&lat, clk as u64, htot, w, blocks);
+    (wm[0] != 0).then_some(wm)
+}
+
+/// lapmulti: move pipe A's plane-1 and cursor DDB ranges for a second/third
+/// pipe (the productised `ddb_test` mechanism). The cursor's levels are
+/// recomputed against its new range and trimmed to the plane's common
+/// levels; everything is written inside one vblank-evaded window and armed
+/// by rewriting PLANE_SURF (and CURBASE) with their live values. Later pipe-A
+/// flips keep the new values (`DDB_PLANE`, `NAT_WM`, the cursor plan).
+/// Returns once PLANE_SURFLIVE shows the arm (<= 50 ms).
+pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<[u32; 9]>) -> bool {
+    let m = mmio();
+    if m.va == 0 || FAKE.load(Ordering::Relaxed) { return false; }
+    let Some(mut wm) = wm else { return false };
+    let mut cur: Option<[u32; 9]> = None;
+    if let (Some((_, clk, htot)), Some(lat)) = (a_geom(&m), skl_wm_latency(&m)) {
+        let c = skl_plane_wm(&lat, clk as u64, htot, 64, cursor.1 - cursor.0);
+        let n = |w: &[u32; 9]| (0..8).take_while(|&i| w[i] >> 31 != 0).count();
+        let top = n(&wm).min(n(&c));
+        if top == 0 { return false; }
+        let mut c = c;
+        for i in top..8 { wm[i] = 0; c[i] = 0; }
+        cur = Some(c);
+    }
+    let surf = m.r(preg(reg::PLANE_SURF_1_A));
+    let curbase = m.r(0x70084);
+    DDB_PLANE.store(ddb_entry(plane.0, plane.1), Ordering::Relaxed);
+    DDB_PLANE_BLOCKS.store(plane.1 - plane.0, Ordering::Relaxed);
+    DDB_PENDING.store(false, Ordering::Release);
+    if NAT_WM_SET.load(Ordering::Relaxed) { for i in 0..9 { NAT_WM[i].store(wm[i], Ordering::Relaxed); } }
+    super::cursor::set_ddb(ddb_entry(cursor.0, cursor.1));
+    if let Some(c) = &cur { super::cursor::set_wm(c); }
+    let f = evade_and_cli();
+    m.w(preg(PLANE_BUF_CFG_1_A), ddb_entry(plane.0, plane.1));
+    for i in 0..WM_LEVELS { m.w(preg(PLANE_WM_1_A) + 4 * i as u32, wm[i]); }
+    m.w(preg(PLANE_WM_TRANS_1_A), wm[8]);
+    m.w(0x7017C, ddb_entry(cursor.0, cursor.1));
+    if let Some(c) = &cur { for i in 0..8 { m.w(0x70140 + 4 * i as u32, c[i]); } m.w(0x70168, c[8]); }
+    if curbase != 0 { m.w(0x70084, curbase); }
+    m.w(preg(reg::PLANE_SURF_1_A), surf);
+    irq_restore(f);
+    let t0 = super::now_ns();
+    while super::now_ns().wrapping_sub(t0) < 50_000_000 {
+        if m.r(preg(PLANE_SURFLIVE_1_A)) & !0xFFF == surf & !0xFFF && m.r(preg(PLANE_BUF_CFG_1_A)) == ddb_entry(plane.0, plane.1) { return true; }
+        crate::kenv::sched::kthread::msleep(1);
+    }
+    false
+}
+
+/// SAGV off for two or more active pipes (Linux intel_can_enable_sagv on
+/// display < 11). true = we turned it off and `sagv_restore` re-enables it;
+/// false = it was already off (skl_sagv_check) or pcode refused.
+pub(super) fn sagv_off() -> bool {
+    let m = mmio();
+    if m.va == 0 || SAGV_OFF.load(Ordering::Relaxed) || opt("i915.sagv") == Some(1) { return false; }
+    pcode(&m, GEN9_PCODE_SAGV_CONTROL, 0).is_some()
+}
+pub(super) fn sagv_restore() { let m = mmio(); if m.va != 0 { let _ = pcode(&m, GEN9_PCODE_SAGV_CONTROL, 3); } }
+/// Set when `skl_sagv_check` left SAGV disabled.
+static SAGV_OFF: AtomicBool = AtomicBool::new(false);
+
+/// GGTT address of the scanout slot reserved for the extra-pipe self-test
+/// (the last one), and whether no client holds it.
+pub(super) fn selftest_slot() -> Option<u64> {
+    if FBS.lock()[NSLOT - 1].is_some() { return None; }
+    Some(WIN_BASE + (NSLOT as u64 - 1) * SLOT)
+}
+pub(super) const SLOT_BYTES: u64 = SLOT;
+
 /// The scanout GGTT window: 16 slots of 32 MiB from 1 GiB (clear of the GOP
 /// surface at 0, the CPU aperture, exec's LRC slots and the G2 window at
 /// the top of the GGTT). 32 MiB slots are 256 KiB aligned (gen9 linear).
@@ -928,6 +1022,7 @@ fn skl_sagv_check(m: &Mmio, lat: &[u32; 8], nat: &[u32; 9]) {
         return;
     }
     let r = pcode(m, GEN9_PCODE_SAGV_CONTROL, 0);
+    if r.is_some() { SAGV_OFF.store(true, Ordering::Relaxed); }
     ilog!("kms: native: SAGV: top level {} latency {} us < 30 us block time: disabled via pcode ({})", top, lat[top],
           if r.is_some() { "ok" } else { "pcode refused or not supported" });
 }

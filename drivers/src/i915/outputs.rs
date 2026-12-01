@@ -60,6 +60,28 @@ struct Port {
     aux: u8,
     dp: bool,
     hdmi: bool,
+    /// VBT hdmi_level_shifter (child byte 7 bits 4:0), None without a VBT.
+    level: Option<u8>,
+    /// VBT hdmi_max_data_rate in kHz TMDS (0 = the platform's).
+    max_tmds: u32,
+}
+
+/// What the extra-pipe sequencer needs to know about a DDI (lane lapmulti-hdmi).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PortInfo { pub ddi: u8, pub aux: u8, pub dp: bool, pub hdmi: bool, pub level: Option<u32>, pub max_tmds_khz: u32 }
+
+/// The VBT-described port of DDI `ddi` (1 = B, 2 = C).
+pub(super) fn port_info(ddi: u8) -> Option<PortInfo> {
+    PORTS.lock().iter().find(|p| p.ddi == ddi)
+        .map(|p| PortInfo { ddi: p.ddi, aux: p.aux, dp: p.dp, hdmi: p.hdmi, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds })
+}
+
+/// The first connected HDMI-capable connector's (index, info) on DDI `ddi`.
+pub(super) fn conn_on_ddi(ddi: u8, hdmi: bool) -> Option<(usize, KmsConnInfo)> {
+    let ports = PORTS.lock();
+    CONNS.lock().iter().enumerate()
+        .find(|(_, c)| c.is_dp != hdmi && ports.get(c.port).map_or(false, |p| p.ddi == ddi))
+        .map(|(i, c)| (i, c.info))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -131,7 +153,8 @@ pub(super) fn set_vbt(vbt: &[u8]) {
                     if let Some(q) = out.iter_mut().find(|q: &&mut Port| q.ddi == ddi) {
                         q.dp |= dp; q.hdmi |= hdmi;
                     } else {
-                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi });
+                        let rate = match c[7] >> 5 { 1 => 297_000, 2 => 165_000, 3 => 594_000, 4 => 340_000, 5 => 300_000, _ => 0 };
+                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate });
                     }
                 }
             }
@@ -154,7 +177,7 @@ pub(super) fn init(d: &Device) {
         // SFUSE_STRAP bit 2/1/0 = DDI B/C/D present; SKL default GMBUS pins.
         let s = if d.fake { 0b110 } else { m.r(SFUSE_STRAP) };
         for (bit, ddi, pin) in [(2u32, 1u8, 5u8), (1, 2, 4), (0, 3, 6)] {
-            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true }); }
+            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0 }); }
         }
         if d.fake { "fake device" } else { "SFUSE_STRAP" }
     };
@@ -214,7 +237,7 @@ fn hpd_enable(m: &Mmio) {
 
 /// Current CDCLK in kHz (gen9 decode as Linux skl_get_cdclk); None when
 /// the PLL is off or the encoding is unknown.
-fn cdclk_khz(m: &Mmio) -> Option<u32> {
+pub(super) fn cdclk_khz(m: &Mmio) -> Option<u32> {
     if FAKE.load(Ordering::Relaxed) || m.r(LCPLL1_CTL) >> 31 == 0 { return None; }
     let vco8640 = match (m.r(DPLL_CTRL1) >> 1) & 7 { 0..=2 => false, 3..=5 => true, _ => return None };
     Some(match ((m.r(CDCLK_CTL) >> 26) & 3, vco8640) {
@@ -385,7 +408,7 @@ fn with_pw2<T>(f: impl FnOnce() -> T) -> T {
 // ── DP AUX ──────────────────────────────────────────────────────────────────
 
 /// One AUX transaction: `tx` bytes out, reply into `rx`; returns the reply length.
-fn aux_xfer(m: &Mmio, ch: u8, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
+pub(super) fn aux_xfer(m: &Mmio, ch: u8, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
     let ctl = AUX_CTL_BASE + ch as u32 * 0x100;
     if m.r(ctl) & AUX_BUSY != 0 { return Err("channel busy"); }
     for (i, w) in tx.chunks(4).enumerate() {
