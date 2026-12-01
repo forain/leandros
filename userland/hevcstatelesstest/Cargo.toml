@@ -1,0 +1,15 @@
+[package]
+name = "hevcstatelesstest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "hevcstatelesstest"
+path = "src/main.rs"
+
+# Static musl through the shared muslrt build script (MUSL_LINKED in scripts/build-userland.sh).
+# hevcparse is the same parser the kernel self-test uses (host-side stream parsing only; the decode is the
+# kernel's rpi-hevc-dec stateless V4L2 node).
+[dependencies]
+hevcparse = { path = "../../lib/hevcparse" }

@@ -57,18 +57,25 @@ pub(super) fn handle_media(msg: &Message) -> Message {
     }
 }
 
-pub(super) fn ioctl_media(pid: u32, _open_id: u32, cmd: usize, arg: usize) -> isize {
+/// (driver, bus_info, entity prefix, video node minor) of the media node `dev`.
+fn media_desc(dev: u32) -> (&'static str, &'static str, &'static str, u32) {
+    if dev == DEV_MEDIA_HEVC { ("rpi-hevc-dec", "platform:rpi-hevc-dec", "rpi-hevc-dec", 19) }
+    else { ("vdec-test", "platform:vdec-test", "vdec-test", 11) }
+}
+
+pub(super) fn ioctl_media(pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
+    let (drvname, bus, _, _) = media_desc(dev);
     match cmd {
         MEDIA_IOC_DEVICE_INFO => {
             let mut b = [0u8; 256];
-            pstr(&mut b, 0, 16, "vdec-test");
-            pstr(&mut b, 16, 32, "vdec-test");
-            pstr(&mut b, 88, 32, "platform:vdec-test");
+            pstr(&mut b, 0, 16, drvname);
+            pstr(&mut b, 16, 32, drvname);
+            pstr(&mut b, 88, 32, bus);
             p32(&mut b, 120, LINUX_VERSION);
             p32(&mut b, 128, LINUX_VERSION);
             wr(arg, &b)
         }
-        MEDIA_IOC_G_TOPOLOGY => topology(arg),
+        MEDIA_IOC_G_TOPOLOGY => topology(arg, dev),
         MEDIA_IOC_REQUEST_ALLOC => {
             ALLOCATING.store(true, Ordering::Release);
             let name = b"/dev/media-request\0";
@@ -93,13 +100,15 @@ const ID_PAD: u32 = 1 << 24;
 const ID_LINK: u32 = 2 << 24;
 const ID_INTF: u32 = 3 << 24;
 
-fn topology(arg: usize) -> isize {
+fn topology(arg: usize, dev: u32) -> isize {
+    let (_, _, pre, minor) = media_desc(dev);
+    let (n_src, n_proc, n_sink) = (alloc::format!("{}-source", pre), alloc::format!("{}-proc", pre), alloc::format!("{}-sink", pre));
     let mut t = match rd::<72>(arg) { Ok(b) => b, Err(e) => return e };
     // Entities: 1 source (OUTPUT video node), 2 decoder, 3 sink (CAPTURE video node).
     let ents: [(u32, &str, u32); 3] = [
-        (ID_ENT | 1, "vdec-test-source", 0x0001_0001),
-        (ID_ENT | 2, "vdec-test-proc", 0x4008),
-        (ID_ENT | 3, "vdec-test-sink", 0x0001_0001),
+        (ID_ENT | 1, &n_src, 0x0001_0001),
+        (ID_ENT | 2, &n_proc, 0x4008),
+        (ID_ENT | 3, &n_sink, 0x0001_0001),
     ];
     // Pads: source.src, proc.sink, proc.src, sink.sink.
     let pads: [(u32, u32, u32, u32); 4] = [
@@ -137,7 +146,7 @@ fn topology(arg: usize) -> isize {
         p32(&mut b, 0, ID_INTF | 1);
         p32(&mut b, 4, 0x200); // MEDIA_INTF_T_V4L_VIDEO
         p32(&mut b, 48, VIDEO_MAJOR);
-        p32(&mut b, 52, 11);
+        p32(&mut b, 52, minor);
         let r = wr(pi, &b);
         if r != 0 { return r; }
     }

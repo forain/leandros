@@ -5,6 +5,9 @@
 //! words. One `[hevc] ...` line per fact. Nothing is mapped for DMA and no node is created.
 pub mod regs;
 pub mod job;
+pub mod sand;
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
+pub mod stateless;
 pub mod sizing;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod selftest;
@@ -86,6 +89,24 @@ pub mod hw {
         if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] serror syn=0x{:016x} on block read; stopped\n", syn)); return; }
         serial_debug(&format!("[hevc] block ictrl=0x{:08x} version=0x{:08x} status=0x{:08x} control=0x{:08x} status2=0x{:08x}\n", ic, ver, st, ctl, rd(hevc, RPI_STATUS2 as usize)));
         if let Some(which) = test { super::selftest::run(which, serror_check); }
+    }
+
+    /// Bring the decoder up for a front-end: firmware clock on at max rate, mailbox mapped, IRQ delivery
+    /// masked (polled core). Returns the mapped core, or None if mapping or the first register read fails.
+    pub fn bring_up(serror_check: SerrorCheck) -> Option<Core> {
+        let hhdm = mm::phys_to_virt(0);
+        let mbox = ioremap(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
+        crate::rpi_mailbox::set_mbox_virt(mbox);
+        let maxr = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]);
+        let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]);
+        let set = maxr.and_then(|m| fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]));
+        serial_debug(&format!("[hevc] v4l2 bring-up clk11 max={:x?} set_on={:x?} set_rate={:x?}\n", maxr, on, set));
+        let core = Core::map()?;
+        let ver = rd(core.hevc, RPI_VERSION as usize);
+        if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] v4l2 bring-up serror syn=0x{:016x}\n", syn)); return None; }
+        serial_debug(&format!("[hevc] v4l2 bring-up version=0x{:08x}\n", ver));
+        core.reset_irq();
+        Some(core)
     }
 
     // ------------------------------------------------------------------------------------
