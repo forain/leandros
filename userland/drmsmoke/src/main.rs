@@ -2308,6 +2308,18 @@ unsafe fn hotplug_sim() -> i32 {
     let off_ok = o1080.go(fd, MS) == 0;
     if !report(b"HP_LIGHT_1080P", blob1080 != 0 && fb1080 != 0 && ok && off_ok && hs_proc_has(b"B off")) { failures += 1; }
 
+    // The boot console's buffer problem: a framebuffer smaller than the mode (a 1280x720 console on
+    // a 1080p / 4K sink) is refused, the pipe stays dark (Linux drm_atomic_plane_check: source
+    // rectangle outside the fb); the 4K30 preferred mode is no exception.
+    let blob4k = mc_blob(fd, 297000, 3840, 2160);
+    let mut small = Ab::new();
+    small.light(0x101, 2, blob1080).plane(32, 2, fb0, 1920, 1080);
+    let r1 = small.go(fd, MS | FL);
+    let mut small4 = Ab::new();
+    small4.light(0x101, 2, blob4k).plane(32, 2, fb1080, 3840, 2160);
+    let r2 = small4.go(fd, MS | FL);
+    if !report(b"HP_FB_TOO_SMALL", blob4k != 0 && r1 != 0 && r2 != 0 && hs_proc_has(b"B off")) { failures += 1; }
+
     // Enable both: HDMI on CRTC 2 (pipe B), DP on CRTC 3 (pipe C), one atomic commit.
     let mut a = Ab::new();
     a.light(0x101, 2, blob).plane(32, 2, fb0, 1280, 720).light(0x102, 3, blob).plane(34, 3, fb1, 1280, 720);
