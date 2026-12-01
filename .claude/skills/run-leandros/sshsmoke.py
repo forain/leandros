@@ -2070,6 +2070,8 @@ def main(argv):
         print(f"SSHSMOKE summary: {len(RESULTS) - len(bad)}/{len(RESULTS)} passed" + (f"; failed: {' '.join(bad)}" if bad else ""), flush=True)
         return 0 if not bad else 1
     chosen = argv[argv.index("--phases") + 1].split(",") if "--phases" in argv else [n for n, _ in PHASES]
+    if "--phases" in argv:  # a part on a fresh guest: the phases after options() expect the key to be installed
+        set_keys(ssh, user, pw, open(ssh.key + ".pub").read().strip())
     for name in chosen:
         if name == "full" and not full_mode:
             continue
