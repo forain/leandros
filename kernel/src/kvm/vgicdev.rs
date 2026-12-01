@@ -83,8 +83,41 @@ fn val_size(group: u32, attr: u64) -> usize {
     }
 }
 
+impl Dev {
+    /// GRP_CPU_SYSREGS (GICv3) / GRP_CPU_REGS (GICv2): the guest's CPU interface lives in the vCPU's
+    /// ICH_VMCR/AP0R/AP1R (GICH_VMCR/APR), not in the vGIC state (Linux vgic-sys-reg-v3.c, vgic_v2_get_vmcr).
+    fn cpu_iface(&self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32> {
+        let v3 = self.vm.vgic.lock().as_ref().ok_or(ENODEV)?.version == Version::V3;
+        if v3 != (a.group == GRP_CPU_SYSREGS) { return Err(6); }
+        let vcpu = self.vm.vcpu((a.attr >> 32 & 0xff) as usize).ok_or(22)?;
+        let sz = val_size(a.group, a.attr);
+        let write = op == AttrOp::Set;
+        let mut val = 0u64;
+        if write {
+            let mut b = [0u8; 8];
+            if unsafe { ua::copy_from_user(b.as_mut_ptr(), a.addr as usize, sz) } != 0 { return Err(14); }
+            val = u64::from_le_bytes(b);
+        }
+        {
+            let mut arch = vcpu.arch.lock();
+            let hw = arch.hw_mut().ok_or(22)?;
+            if v3 {
+                ::kvm::vgic::cpuif::v3_sysreg(&mut hw.ich, arch_aarch64::kvm::vgic_hw::v3_vtr(), a.attr & 0xffff, write, &mut val)?;
+            } else {
+                ::kvm::vgic::cpuif::v2_cpu(&mut hw.ich, a.attr & 0xffff_ffff, write, &mut val)?;
+            }
+        }
+        if !write {
+            let b = val.to_le_bytes();
+            if unsafe { ua::copy_to_user(a.addr as usize, b.as_ptr(), sz) } != 0 { return Err(14); }
+        }
+        Ok(())
+    }
+}
+
 impl DeviceOps for Dev {
     fn attr(&mut self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32> {
+        if op != AttrOp::Has && matches!(a.group, GRP_CPU_SYSREGS | GRP_CPU_REGS) { return self.cpu_iface(op, a); }
         let n = self.vm.vcpus.lock().iter().filter(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)).count();
         let mut guard = self.vm.vgic.lock();
         let g = guard.as_mut().ok_or(ENODEV)?;

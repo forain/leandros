@@ -338,7 +338,11 @@ fn sys_get(hw: &VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8)) -> Result<u64, i32> 
         sys::CNTKCTL_EL1 => e.cntkctl,
         sys::MDSCR_EL1 => e.mdscr,
         sys::MPIDR_EL1 => hw.vmpidr,
-        sys::TIMER_CTL => e.cntv_ctl,
+        // ISTATUS is computed, never stored (Linux read_timer_ctl)
+        sys::TIMER_CTL => {
+            let now = hw.host.cntpct.wrapping_sub(hw.cntvoff);
+            if e.cntv_ctl & 1 != 0 && now >= e.cntv_cval { e.cntv_ctl | 4 } else { e.cntv_ctl & !4 }
+        }
         sys::TIMER_CVAL => e.cntv_cval,
         // virtual count = physical count - CNTVOFF
         sys::TIMER_CNT => hw.host.cntpct.wrapping_sub(hw.cntvoff),
@@ -384,7 +388,7 @@ fn sys_set(hw: &mut VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8), v: u64) -> Resul
                 return Err(EINVAL);
             }
         }
-        sys::TIMER_CTL => hw.el1.cntv_ctl = v,
+        sys::TIMER_CTL => hw.el1.cntv_ctl = v & !4, // ISTATUS is read-only
         sys::TIMER_CVAL => hw.el1.cntv_cval = v,
         sys::TIMER_CNT => hw.cntvoff = hw.host.cntpct.wrapping_sub(v),
         sys::PTIMER_CTL => hw.el1.cntp_ctl = v,
@@ -518,3 +522,6 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
         }
     }
 }
+
+/// True for the KVM id of the virtual counter (its offset is VM-wide).
+pub fn is_timer_cnt(id: u64) -> bool { id == sys::TIMER_CNT }
