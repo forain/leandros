@@ -898,7 +898,7 @@ pub struct SysConn {
     pub connected: bool,
     pub nmodes: usize,
     /// width, height, refresh Hz
-    pub modes: [(u32, u32, u32); 17],
+    pub modes: [(u32, u32, u32); 32],
     /// Raw EDID (up to 1024 bytes, 8 blocks); `edid_len` 0 = none.
     pub edid: [u8; 1024],
     pub edid_len: usize,
@@ -915,7 +915,7 @@ fn sysfs_drm_present() -> bool {
 /// Connector `i` (0 = the primary, 1.. = the backend's extras), `None` past the end.
 pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     if !sysfs_drm_present() { return None; }
-    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 17], edid: [0; 1024], edid_len: 0 };
+    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 32], edid: [0; 1024], edid_len: 0 };
     if i == 0 {
         c.conn_type = if crate::gpu_kms::internal_panel() { 14 } else { 11 };
         c.type_id = 1;
@@ -938,7 +938,7 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     c.type_id = inf.type_id;
     c.connected = inf.connected && !hidden;
     if c.connected {
-        for (k, t) in inf.modes[..inf.nmodes.min(4)].iter().enumerate() {
+        for (k, t) in inf.modes[..inf.nmodes.min(32)].iter().enumerate() {
             let tot = t.h[3] as u64 * t.v[3] as u64;
             let hz = if tot > 0 { ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32 } else { 60 };
             c.modes[k] = (t.h[0] as u32, t.v[0] as u32, hz);

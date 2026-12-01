@@ -76,6 +76,7 @@ pub mod dp_train;
 pub mod dp;
 pub mod dpll;
 pub mod hdmi;
+pub mod edid;
 pub mod extpipe;
 pub mod uapi_abi;
 pub mod softcs;

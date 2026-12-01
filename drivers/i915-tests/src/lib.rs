@@ -52,6 +52,12 @@ pub mod dpll;
 #[path = "../../src/i915/hdmi.rs"]
 pub mod hdmi;
 
+#[path = "../../src/i915/edid.rs"]
+pub mod edid;
+
+#[cfg(test)]
+mod edid_tests;
+
 #[path = "../../src/i915/extpipe.rs"]
 pub mod extpipe;
 

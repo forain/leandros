@@ -236,6 +236,7 @@ fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
             let mut x = 0u32;
             let mut f1 = 0;
             while now_ns().wrapping_sub(t0) < 10_000_000_000 {
+                if REAL_CUR.lock()[ddi as usize - 1].is_some() { ilog!("pipeb: {}{}: a client took the pipe over; self-test scanout released", kind, ddi); break; }
                 x = (x + 8) % (tm.hd - 64);
                 draw(va, tm.hd, tm.vd, pitch, x);
                 super::kms::flush_for_display(phys as u64, size);
@@ -246,7 +247,7 @@ fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
             let f10 = f(ddi as u32).wrapping_sub(f0);
             ilog!("pipeb: {}{}: frames +{} at 1 s, +{} at 10 s; pipe A underruns {}", kind, ddi, f1, f10, super::kms::underruns() - u0);
             let u = super::kms::underruns();
-            EXT.lock().disable_pipe(&g, ddi as u32);
+            if REAL_CUR.lock()[ddi as usize - 1].is_none() { EXT.lock().disable_pipe(&g, ddi as u32); }
             ilog!("pipeb: {}{}: off, A underruns {} total; {}", kind, ddi, u, g.violations().len());
         }
     }
@@ -647,6 +648,8 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     for pipe in 0..2 {
         let Some((conn, t)) = cfg[pipe] else { continue };
         if cur[pipe].is_some() { continue; }
+        // The boot console / self-test owns this pipe: the first client commit takes it over.
+        if x.ports[pipe].is_some() { ilog!("drm: extpipe: pipe {} handed from the boot scanout to the client", pipe + 1); x.disable_pipe(&g, pipe as u32 + 1); }
         let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
         match r {
