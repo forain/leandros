@@ -380,9 +380,14 @@ fn sim_wait_idle(timeout_ns: u64) -> bool {
 }
 fn sim_mode() -> Option<(u32, u32, u32)> { *SIM_MODE.lock() }
 
+fn sim_frame() -> (u32, u64) { (SIM_FRAME.load(core::sync::atomic::Ordering::Acquire) as u32, now_ns()) }
+
 static SIMPIPE: crate::kenv::kms::KmsPipe2 = crate::kenv::kms::KmsPipe2 {
     name: "extpipe-sim", modeset: sim_modeset, disable: sim_disable, queue: sim_queue, event: sim_event, busy: sim_busy,
     wait_idle: sim_wait_idle, cursor: None, mode: sim_mode, dumb_ok: true,
+    // No fence-gated queue, vblank gating or lock-free console path in the simulator:
+    // console_restore None makes the core call `disable` instead.
+    queue_fenced: None, frame: Some(sim_frame), wait_frame: None, vblank_enable: None, console_restore: None,
 };
 
 fn sim_worker() {
