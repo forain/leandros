@@ -184,12 +184,13 @@ E2FS_CHECK = (
     "t patched_undo 'grep -q E2UNDO_CRASH /usr/sbin/e2undo'; "
     "rm -f /tmp/e2.img /tmp/e2.undo; "
     "t mkfs 'dd if=/dev/zero of=/tmp/e2.img bs=1M count=64 && mkfs.ext4 -q -F /tmp/e2.img'; "
+    "__b=$(dumpe2fs -h /tmp/e2.img 2>/dev/null | grep '^Block count'); "
     "t fsck 'e2fsck -fn /tmp/e2.img'; "
     "t resize_undo 'resize2fs -z /tmp/e2.undo /tmp/e2.img 40M'; "
     "t fsck_shrunk 'e2fsck -fn /tmp/e2.img'; "
     "t e2undo_run 'e2undo /tmp/e2.undo /tmp/e2.img'; "
     "t fsck_restored 'e2fsck -fn /tmp/e2.img'; "
-    "t size_restored 'dumpe2fs -h /tmp/e2.img 2>/dev/null | grep -q \"Block count: *16384\"'; "
+    "t size_restored 'dumpe2fs -h /tmp/e2.img 2>/dev/null | grep -qx \"$__b\"'; "
     "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
 
