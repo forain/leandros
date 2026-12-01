@@ -181,7 +181,8 @@ SYSFS_CHECK = (
     "t drm_class_render 'test -L /sys/class/drm/renderD128 && grep -q MINOR=128 /sys/class/drm/renderD128/uevent'; "
     "t drm_class_list 'ls /sys/class/drm | grep -q card0'; "
     "t drm_dev_char 'grep -q MAJOR=226 /sys/dev/char/226:0/uevent && test -d /sys/dev/char/226:0/device/drm'; "
-    "t drm_device_vendor 'grep -q 0x /sys/class/drm/card0/device/vendor && grep -q 0x /sys/class/drm/card0/device/device'; "
+    # A platform GPU (Pi 5 v3d) has no PCI vendor/device files, as on Linux: it carries OF_* uevent keys instead.
+    "t drm_device_vendor 'if grep -q ^DRIVER=v3d /sys/class/drm/card0/device/uevent; then grep -q ^OF_COMPATIBLE_0=brcm,2712-v3d /sys/class/drm/card0/device/uevent && ! test -e /sys/class/drm/card0/device/vendor; else grep -q 0x /sys/class/drm/card0/device/vendor && grep -q 0x /sys/class/drm/card0/device/device; fi'; "
     "t drm_subsystem 'test -L /sys/dev/char/226:0/device/subsystem'; "
     "t drm_conn_status 'grep -qx connected /sys/class/drm/card0-HDMI-A-1/status && grep -qx enabled /sys/class/drm/card0-HDMI-A-1/enabled && grep -qx On /sys/class/drm/card0-HDMI-A-1/dpms'; "
     "t drm_conn_modes 'test -s /sys/class/drm/card0-HDMI-A-1/modes && grep -q x /sys/class/drm/card0-HDMI-A-1/modes && test -e /sys/class/drm/card0-HDMI-A-1/edid'; "
@@ -189,7 +190,7 @@ SYSFS_CHECK = (
     "t drm_conn_driver 'grep -q ^DRIVER=virtio-pci /sys/class/drm/card0/device/uevent || grep -q ^DRIVER=i915 /sys/class/drm/card0/device/uevent || grep -q ^DRIVER=v3d /sys/class/drm/card0/device/uevent'; "
     "t sys_drm_list 'ls /sys/class/drm | grep -qx card0 && ls /sys/class/drm | grep -qx renderD128 && ls /sys/class/drm | grep -q ^card0-'; "
     "t sys_char_list 'ls /sys/dev/char | grep -qx 226:0 && ls /sys/dev/char | grep -qx 226:128 && ls /sys/dev/char | grep -q ^13:'; "
-    "t sys_drm_walk 'p=$(realpath /sys/dev/char/226:0/device) && grep -q ^PCI_SLOT_NAME= $p/uevent && grep -q ^PCI_ID= $p/uevent && test -s $p/vendor && test -s $p/device && test -s $p/subsystem_vendor && test -s $p/subsystem_device && readlink /sys/dev/char/226:0/device/subsystem | grep -q /bus/'; "
+    "t sys_drm_walk 'p=$(realpath /sys/dev/char/226:0/device) && if grep -q ^DRIVER=v3d $p/uevent; then case $p in /sys/devices/platform/*) ;; *) exit 1;; esac && grep -q ^OF_FULLNAME= $p/uevent && readlink /sys/dev/char/226:0/device/subsystem | grep -q /bus/platform; else grep -q ^PCI_SLOT_NAME= $p/uevent && grep -q ^PCI_ID= $p/uevent && test -s $p/vendor && test -s $p/device && test -s $p/subsystem_vendor && test -s $p/subsystem_device && readlink /sys/dev/char/226:0/device/subsystem | grep -q /bus/; fi'; "
     "t drm_char_is_link 'test -L /sys/dev/char/226:0 && test -L /sys/dev/char/226:128 && readlink /sys/dev/char/226:0 | grep -q ^../../devices/'; "
     "t drm_char_realpath 'realpath /sys/dev/char/226:0 | grep -Eq \"^/sys/devices/(pci[0-9a-f:]+/[0-9a-f:.]+|platform/.+)/drm/card0$\" && realpath /sys/dev/char/226:128 | grep -q /drm/renderD128$'; "
     "t drm_class_is_link 'readlink /sys/class/drm/card0 | grep -q ^../../devices/ && readlink /sys/class/drm/renderD128 | grep -q /drm/renderD128$ && test \"$(realpath /sys/class/drm/card0)\" = \"$(realpath /sys/dev/char/226:0)\"'; "

@@ -472,6 +472,17 @@ pub fn panic_end() {
     loop { core::hint::spin_loop(); }
 }
 
+static WDT_EARLY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Arm the PM watchdog at the very start of the init task (lane pisdmisc),
+/// before the PCIe/SD/Wi-Fi/V3D bring-up, so a hang in those phases resets the
+/// board too. Idempotent: `boot()` calls it again and finds it already done.
+pub fn early_wdt(cmdline: &str, hhdm_offset: u64) {
+    if WDT_EARLY_DONE.swap(true, Ordering::AcqRel) { return; }
+    HHDM.store(hhdm_offset as usize, Ordering::Relaxed);
+    wdt_init(cmdline);
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 /// Probe everything. Runs once on the boot CPU after `mm` is up (ioremap).
@@ -486,7 +497,7 @@ pub fn boot(cmdline: &str, hhdm_offset: u64) {
     }
     rng_init();
     rtc_init();
-    wdt_init(cmdline);
+    early_wdt(cmdline, hhdm_offset);
     thermal_init();
     cpufreq_init(cmdline);
     uvolt_init(cmdline);

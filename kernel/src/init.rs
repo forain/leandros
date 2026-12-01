@@ -40,6 +40,9 @@ fn nvme_ident(d: &drivers::blockdev::DiskDesc) -> Option<vfs_server::block::Disk
 
 pub fn init_task_main(boot_info: &boot::BootInfo) {
     serial_print_str("[INIT] Kernel init task starting\n");
+    // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_misc::early_wdt(crate::boot_cmdline().unwrap_or(""), boot_info.hhdm_offset);
 
     // Registers the task-exit hook that releases a dying process's IPC reply
     // ports (ipc::port::release_by_owner). Without this, every process that
