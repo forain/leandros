@@ -12,7 +12,13 @@
 //! HVS channel re-init), the boot mode restored on kexec, HDMI audio paused around a modeset.
 //!
 //! Pure parts (host-tested in `drivers/pikms-tests`): `regs`, `dlist`, `pv`, `hvs`, `console`,
-//! `timing`, `hdmi_phy`, `edid`, `clk`, `ddc`.
+//! `timing`, `hdmi_phy`, `edid`, `clk`, `ddc`, `plane`.
+//!
+//! Planes (`plane.rs`, knobs `pi.kms.cursor=0` / `pi.kms.overlays=0`): two overlay planes (zpos 1, 2) and a
+//! cursor plane (top) on CRTC A, unity linear XRGB/ARGB8888 entries after the primary in the same list. The
+//! cursor image is copied into one of two driver buffers; a cursor move rewrites only POS0 of the live
+//! list (as Linux `vc4_plane_atomic_async_update`), a geometry change (edge clip, image, show/hide) builds
+//! a new list. A commit that touches planes after the primary replaces the not yet latched list.
 //!
 //! TODO(multicrtc): once the multi-CRTC DRM hooks merge, register CRTC B (ch1 / PV1 / HDMI1) here
 //! through `KmsPipe2` (`vblank_enable`, `frame`, `queue_fenced`), give `drm_vblank::vblank_handle`
@@ -28,6 +34,8 @@ pub mod hdmi;
 pub mod hdmi_phy;
 pub mod hvs;
 mod modeset;
+pub mod plane;
+mod planetest;
 pub mod proc;
 pub mod pv;
 pub mod regs;
@@ -77,6 +85,22 @@ fn hd_count() -> u32 { unsafe { ((HD_VA.load(Ordering::Relaxed) + HD_FRAME_COUNT
 fn dl_word(w: usize) -> u32 { rd(DLIST_OFF + w * 4) }
 
 const LIST_WORDS: usize = dlist::PLANE_WORDS + 1;
+const CURSOR_BYTES: usize = 256 * 256 * 4;
+static CURSOR_KNOB: AtomicBool = AtomicBool::new(false);
+static OVL_KNOB: AtomicBool = AtomicBool::new(true);
+/// Phys of the two cursor image buffers (CURSOR_BYTES each); 0 when none.
+static CURSOR_BUF: AtomicU64 = AtomicU64::new(0);
+static CURSOR_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Clean the data cache over a kernel VA range (the HVS reads memory, not our cache).
+fn dc_clean(va: usize, len: usize) {
+    let mut p = va & !63;
+    while p < va + len {
+        unsafe { core::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags)); }
+        p += 64;
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+}
 
 struct State {
     port: hvs::Port,
@@ -93,17 +117,41 @@ struct State {
     cur_phys: u64, cur_pitch: u32, cur_w: u32, cur_h: u32,
     pend_phys: u64, pend_pitch: u32, pend_w: u32, pend_h: u32,
     ev: u32,
+    /// Overlay/cursor planes (index `plane::CURSOR` is the cursor) and the UPM allocator they draw from.
+    slots: [Slot; plane::SLOTS],
+    upm: plane::UpmAlloc,
+    /// UPM blocks released by a hidden plane: (base, handle, frame count then).
+    upm_stale: Vec<(u32, u32, u32)>,
+    /// The primary the newest list shows (None before the first flip).
+    last_prim: Option<Prim>,
+    /// Word counts of the lists on screen / pending, their slot BOs (one reference each) and the cursor entry
+    /// (absolute dlist word of its CTL0, placement).
+    cur_len: usize, pend_len: usize,
+    cur_ov: [u32; plane::SLOTS], pend_ov: [u32; plane::SLOTS],
+    cur_cursor: Option<(usize, plane::Placed)>, pend_cursor: Option<(usize, plane::Placed)>,
     /// (event, frame count when queued): no-pixel commits waiting for a vblank.
     extra: Vec<(u32, u32)>,
     issued_ns: u64,
     /// Lists that left the screen: (head, frame count then); freed two vblanks later.
-    stale: Vec<(usize, u32)>,
+    stale: Vec<(usize, u32, usize)>,
     /// BOs that left the screen: (obj, frame count then).
     retire: Vec<(u32, u32)>,
     frames: u32,
     last_hd: u32,
     flips: u64,
 }
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    req: Option<plane::Req>,
+    /// v3d BO behind the framebuffer (0: the driver's own cursor buffer).
+    obj: u32,
+    /// (base units, units, handle) of its UPM buffer.
+    upm: Option<(u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Prim { obj: u32, phys: u64, pitch: u32, w: u32, h: u32 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Guard = spin::MutexGuard<'static, Option<State>>;
@@ -213,18 +261,26 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     // Lists an earlier kernel left behind (never refilled): reclaim them, except any a channel runs.
     let live: [usize; 4] = [chs[0].head(), chs[0].lact(), chs[1].head(), chs[1].lact()];
     let mut reclaimed = 0u32;
-    for at in 2048..hi.saturating_sub(LIST_WORDS) {
-        if live.iter().any(|&l| l <= at + LIST_WORDS && at <= l + LIST_WORDS) { continue; }
-        let w: [u32; LIST_WORDS] = core::array::from_fn(|i| dl_word(at + i));
-        if dlist::is_our_list(&w) {
-            for i in 0..LIST_WORDS { wr(DLIST_OFF + (at + i) * 4, DLIST_FREE); }
-            reclaimed += 1;
+    {
+        let ram: Vec<u32> = (2048..hi).map(dl_word).collect();
+        let mut i = 0usize;
+        while i < ram.len() {
+            let at = 2048 + i;
+            if let Some(len) = plane::our_list_len(&ram[i..(i + plane::LIST_MAX).min(ram.len())]) {
+                if !live.iter().any(|&l| l < at + len && at <= l + plane::LIST_MAX) {
+                    for k in 0..len { wr(DLIST_OFF + (at + k) * 4, DLIST_FREE); }
+                    reclaimed += 1;
+                    i += len;
+                    continue;
+                }
+            }
+            i += 1;
         }
     }
     if reclaimed != 0 { log(&format!("[pikms] reclaimed {} stale display lists left by an earlier kernel\n", reclaimed)); }
     let mut alloc = dlist::DlistAlloc::<16>::new(2048, hi);
     // Confirm room exists before committing.
-    let probe = alloc.alloc(LIST_WORDS, |at, len| dlist::region_free(&core::array::from_fn::<u32, LIST_WORDS, _>(|i| if i < len { dl_word(at + i) } else { 0 })));
+    let probe = alloc.alloc(plane::LIST_MAX, |at, len| (0..len).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 }));
     let Some(p0) = probe else {
         let (mut free, mut zero, mut other) = (0u32, 0u32, 0u32);
         let mut first_other = [0usize; 4];
@@ -238,9 +294,37 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     };
     alloc.free(p0);
     proc::DLIST_TOTAL.store(hi as u32, Ordering::Relaxed);
+    // UPM: what the firmware's planes (both channels) occupy stays reserved; ours come from the rest.
+    let mut upm = plane::UpmAlloc::new();
+    {
+        let p = &port.primary;
+        upm.reserve(p.upm_base, plane::upm_units(p.pitch, p.upm_size), p.upm_handle);
+        if chs[1].enabled && chs[1].head() + 40 <= DLIST_ADDR_WORDS {
+            let mut raw = [0u32; dlist::MAX_WORDS];
+            let nw = dlist::MAX_WORDS.min(DLIST_ADDR_WORDS - chs[1].head());
+            for (i, x) in raw.iter_mut().enumerate().take(nw) { *x = dl_word(chs[1].head() + i); }
+            if let Ok(li) = dlist::walk(&raw[..nw]) {
+                for q in li.planes[..li.n].iter().filter(|q| q.unity && q.pitch != 0) {
+                    upm.reserve(q.upm_base, plane::upm_units(q.pitch, q.upm_size), q.upm_handle);
+                }
+            }
+        }
+    }
+    let knob = |k: &str| !cmdline.split_ascii_whitespace().any(|t| t == k);
+    CURSOR_KNOB.store(knob("pi.kms.cursor=0"), Ordering::Relaxed);
+    OVL_KNOB.store(knob("pi.kms.overlays=0"), Ordering::Relaxed);
+    if CURSOR_KNOB.load(Ordering::Relaxed) {
+        if let Some(phys) = mm::buddy::alloc(7) {
+            unsafe { core::ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, 2 * CURSOR_BYTES); }
+            dc_clean(mm::phys_to_virt(phys), 2 * CURSOR_BYTES);
+            CURSOR_BUF.store(phys as u64, Ordering::Release);
+        } else { log("[pikms] no memory for the cursor buffers: no hardware cursor\n"); CURSOR_KNOB.store(false, Ordering::Relaxed); }
+    }
     *STATE.lock() = Some(State {
         port, phase: Phase::Adopted, alloc, cur: 0, pend: 0, pending: false, cur_obj: 0, pend_obj: 0, ev: 0,
         cur_phys: 0, cur_pitch: 0, cur_w: 0, cur_h: 0, pend_phys: 0, pend_pitch: 0, pend_w: 0, pend_h: 0,
+        slots: [Slot::default(); plane::SLOTS], upm, upm_stale: Vec::new(), last_prim: None,
+        cur_len: 0, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS], cur_cursor: None, pend_cursor: None,
         extra: Vec::new(), issued_ns: 0, stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd_count(), flips: 0,
     });
     let tm = alloc::boxed::Box::into_raw(sched::hrtimer::HrTimer::new(tick, 0, sched::hrtimer::TimerMode::Worker));
@@ -255,6 +339,10 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     if level >= 2 {
         proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
         modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
+    }
+    if let Some(v) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("pi.kms.planetest=")) {
+        let delay: u64 = v.parse().unwrap_or(40);
+        if sched::kthread::spawn("pikms-planetest", move || planetest::run(delay)).is_none() { log("[pikms] planetest thread did not start\n"); }
     }
     log(&format!("[pikms] adopt ch0 {}x{} fw plane ptr={:#x} pitch={} lptrs={:#x} lact={:#x} irq={}\n",
         c0.width, c0.lines, port.primary.phys, port.primary.pitch, c0.lptrs, c0.dl, IRQ_OK.load(Ordering::Relaxed) as u8));
@@ -313,9 +401,13 @@ fn service(s: &mut State, now: u64, from_irq: bool) {
         let screen_fw = !ACTIVE.load(Ordering::Acquire);
         match console::latch_check(lact, s.pend as u32, now.wrapping_sub(s.issued_ns)) {
             Latch::Latched => {
-                if s.cur != 0 { s.stale.push((s.cur, s.frames)); }
+                if s.cur != 0 { s.stale.push((s.cur, s.frames, s.cur_len)); }
                 if s.cur_obj != 0 { s.retire.push((s.cur_obj, s.frames)); }
+                for o in core::mem::take(&mut s.cur_ov) { if o != 0 { s.retire.push((o, s.frames)); } }
                 s.cur = s.pend;
+                s.cur_len = s.pend_len;
+                s.cur_cursor = s.pend_cursor;
+                s.cur_ov = s.pend_ov;
                 s.cur_obj = s.pend_obj;
                 (s.cur_phys, s.cur_pitch, s.cur_w, s.cur_h) = (s.pend_phys, s.pend_pitch, s.pend_w, s.pend_h);
                 s.pending = false;
@@ -351,14 +443,20 @@ fn service(s: &mut State, now: u64, from_irq: bool) {
     let frames = s.frames;
     let on_screen = s.cur;
     let mut keep = Vec::new();
-    for (h, at) in core::mem::take(&mut s.stale) {
+    for (h, at, len) in core::mem::take(&mut s.stale) {
         if frames.wrapping_sub(at) >= 2 && h != on_screen && h != (lact as usize) {
             // Back to the firmware's free pattern, so the space passes `region_free` when reused.
-            for i in 0..LIST_WORDS { wr(DLIST_OFF + (h + i) * 4, DLIST_FREE); }
+            for i in 0..len { wr(DLIST_OFF + (h + i) * 4, DLIST_FREE); }
             s.alloc.free(h);
-        } else { keep.push((h, at)); }
+        } else { keep.push((h, at, len)); }
     }
     s.stale = keep;
+    let mut keep = Vec::new();
+    for (b, h, at) in core::mem::take(&mut s.upm_stale) {
+        if frames.wrapping_sub(at) >= 2 { s.upm.free(b, h); } else { keep.push((b, h, at)); }
+    }
+    s.upm_stale = keep;
+    proc::UPM_USED.store(s.upm.used_units(), Ordering::Relaxed);
     let mut keep = Vec::new();
     for (o, at) in core::mem::take(&mut s.retire) {
         if frames.wrapping_sub(at) >= 2 { dri::v3d_scanout_unref(o); } else { keep.push((o, at)); }
@@ -404,7 +502,7 @@ extern "C" fn tick(_ctx: usize) {
     let Some(s) = g.as_mut() else { return };
     service(s, now, false);
     if s.pending || !s.extra.is_empty() { arm(now + 2_000_000); }
-    else if !s.stale.is_empty() || !s.retire.is_empty() { arm(now + 20_000_000); }
+    else if !s.stale.is_empty() || !s.retire.is_empty() || !s.upm_stale.is_empty() { arm(now + 20_000_000); }
     drop(g);
     update_inten();
 }
@@ -417,8 +515,8 @@ fn quiesce() -> bool {
     restore();
     if PV_VA[0].load(Ordering::Relaxed) != 0 { pv_wr(PV_INTEN, FW_INTEN.load(Ordering::Relaxed)); }
     if !was { return true; }
-    let lists: Vec<usize> = match STATE.try_lock() {
-        Some(g) => g.as_ref().map_or(Vec::new(), |s| { let mut v: Vec<usize> = s.stale.iter().map(|x| x.0).collect(); v.push(s.cur); v.push(s.pend); v }),
+    let lists: Vec<(usize, usize)> = match STATE.try_lock() {
+        Some(g) => g.as_ref().map_or(Vec::new(), |s| { let mut v: Vec<(usize, usize)> = s.stale.iter().map(|x| (x.0, x.2)).collect(); v.push((s.cur, s.cur_len)); v.push((s.pend, s.pend_len)); v }),
         None => return true,
     };
     let fw_lact = FW_LPTRS.load(Ordering::Relaxed) & 0xfff;
@@ -427,7 +525,7 @@ fn quiesce() -> bool {
     let t1 = sched::monotonic_ns();
     while sched::monotonic_ns().wrapping_sub(t1) < 20_000_000 { core::hint::spin_loop(); }
     if (rd(ch(0, CH_DL)) & 0xfff) == fw_lact {
-        for off in lists.into_iter().filter(|&o| o != 0) { for i in 0..LIST_WORDS { wr(DLIST_OFF + (off + i) * 4, DLIST_FREE); } }
+        for (off, len) in lists.into_iter().filter(|&(o, _)| o != 0) { for i in 0..len { wr(DLIST_OFF + (off + i) * 4, DLIST_FREE); } }
     }
     true
 }
@@ -509,27 +607,14 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
         service(g.as_mut().unwrap(), sched::monotonic_ns(), false);
     }
     let s = g.as_mut().ok_or(DriverError::NotFound)?;
-    if !dri::v3d_scanout_ref_obj(obj) { return Err(DriverError::NotFound); }
-    let Some(head) = s.alloc.alloc(LIST_WORDS, |at, len| (0..len).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else {
-        dri::v3d_scanout_unref(obj);
-        proc::set_err("no free dlist RAM");
-        return Err(DriverError::Io);
-    };
-    let list = dlist::build_primary_sized(&s.port.fw_words, phys, pitch, w, h);
-    for (i, wd) in list.iter().enumerate() { wr(DLIST_OFF + (head + i) * 4, *wd); }
-    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+    let prim = Prim { obj, phys, pitch, w, h };
+    let comp = compose(s, &prim)?;
+    let head = comp.head;
     let now = sched::monotonic_ns();
-    s.pend = head;
-    s.pend_obj = obj;
-    (s.pend_phys, s.pend_pitch, s.pend_w, s.pend_h) = (phys, pitch, w, h);
-    s.pending = true;
+    install(s, comp, &prim, now, false);
     s.ev = ev;
-    s.issued_ns = now;
     s.flips += 1;
     s.phase = console::next(s.phase, Event::Flip);
-    PENDING.store(true, Ordering::Release);
-    ACTIVE.store(true, Ordering::Release);
-    wr(ch(0, CH_LPTRS), head as u32);
     proc::FLIPS.fetch_add(1, Ordering::Relaxed);
     let first = s.phase == Phase::Proving;
     let nflips = s.flips;
@@ -555,4 +640,237 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
             rd(ch(0, CH_DL)) & 0xfff, proc::IRQS.load(Ordering::Relaxed)));
     }
     Ok(())
+}
+
+// ---- list composition: primary + overlay/cursor planes -------------------------------------------
+
+/// A composed list written to dlist RAM, not yet pointed at.
+struct Comp {
+    head: usize,
+    len: usize,
+    ov: [u32; plane::SLOTS],
+    cursor: Option<(usize, plane::Placed)>,
+}
+
+fn unref_all(prim: u32, ov: &[u32; plane::SLOTS]) {
+    if prim != 0 { dri::v3d_scanout_unref(prim); }
+    for &o in ov { if o != 0 { dri::v3d_scanout_unref(o); } }
+}
+
+/// The UPM buffer of slot `i` for a plane of `pitch`, (re)allocated when it is missing or too small.
+fn ensure_upm(s: &mut State, i: usize, pitch: u32) -> Option<(u32, u32)> {
+    let units = plane::upm_units(pitch, 0);
+    if let Some((b, u, h)) = s.slots[i].upm {
+        if u >= units { return Some((b, h)); }
+        s.upm_stale.push((b, h, s.frames));
+        s.slots[i].upm = None;
+    }
+    let (b, h) = s.upm.alloc(units)?;
+    s.slots[i].upm = Some((b, units, h));
+    Some((b, h))
+}
+
+/// Release slot `i`'s UPM buffer once the HVS has surely left it.
+fn release_upm(s: &mut State, i: usize) {
+    if let Some((b, _, h)) = s.slots[i].upm.take() { s.upm_stale.push((b, h, s.frames)); }
+}
+
+/// Write a list showing `prim` plus every visible slot; takes one BO reference per plane.
+fn compose(s: &mut State, p: &Prim) -> Result<Comp, DriverError> {
+    if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
+    let (cw, chh) = (s.port.ch.width, s.port.ch.lines);
+    let mut words: [Option<[u32; plane::WORDS]>; plane::SLOTS] = [None; plane::SLOTS];
+    let mut ov = [0u32; plane::SLOTS];
+    let mut placed_cursor = None;
+    for i in 0..plane::SLOTS {
+        let Some(req) = s.slots[i].req else { continue };
+        let Some(pl) = plane::place(&req, cw, chh).ok().flatten() else { continue };
+        let Some((base, handle)) = ensure_upm(s, i, req.fb.pitch) else { proc::set_err("no UPM space for a plane"); continue };
+        let o = s.slots[i].obj;
+        if o != 0 && !dri::v3d_scanout_ref_obj(o) { continue; }
+        ov[i] = o;
+        words[i] = Some(plane::encode(&req, &pl, base, handle));
+        if i == plane::CURSOR { placed_cursor = Some(pl); }
+    }
+    let prim_list = dlist::build_primary_sized(&s.port.fw_words, p.phys, p.pitch, p.w, p.h);
+    let mut prim_words = [0u32; plane::WORDS];
+    prim_words.copy_from_slice(&prim_list[..plane::WORDS]);
+    let mut out = [0u32; plane::LIST_MAX];
+    let (len, offs) = plane::build_list(&mut out, &prim_words, &words);
+    let Some(head) = s.alloc.alloc(len, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else {
+        unref_all(p.obj, &ov);
+        proc::set_err("no free dlist RAM");
+        return Err(DriverError::Io);
+    };
+    for (i, wd) in out[..len].iter().enumerate() { wr(DLIST_OFF + (head + i) * 4, *wd); }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+    let cursor = match (offs[plane::CURSOR], placed_cursor) { (Some(o), Some(pl)) => Some((head + o, pl)), _ => None };
+    Ok(Comp { head, len, ov, cursor })
+}
+
+/// Point the channel at a composed list. `replace`: a list still waiting to latch is dropped in favour of
+/// this one (its event stays queued and completes when this one latches).
+fn install(s: &mut State, c: Comp, p: &Prim, now: u64, replace: bool) {
+    if replace && s.pending {
+        s.stale.push((s.pend, s.frames, s.pend_len));
+        if s.pend_obj != 0 { s.retire.push((s.pend_obj, s.frames)); }
+        for o in core::mem::take(&mut s.pend_ov) { if o != 0 { s.retire.push((o, s.frames)); } }
+    }
+    s.pend = c.head;
+    s.pend_len = c.len;
+    s.pend_obj = p.obj;
+    s.pend_ov = c.ov;
+    s.pend_cursor = c.cursor;
+    (s.pend_phys, s.pend_pitch, s.pend_w, s.pend_h) = (p.phys, p.pitch, p.w, p.h);
+    s.last_prim = Some(*p);
+    s.pending = true;
+    s.issued_ns = now;
+    PENDING.store(true, Ordering::Release);
+    ACTIVE.store(true, Ordering::Release);
+    wr(ch(0, CH_LPTRS), c.head as u32);
+}
+
+/// Show the current planes again (a slot changed): a fresh list for the primary that is up, replacing a
+/// pending one. Nothing to do before the first BO flip (the slots are picked up by it).
+fn rebuild() -> Result<(), DriverError> {
+    if DEAD.load(Ordering::Relaxed) { return Err(DriverError::NotFound); }
+    let _turn = QueueTurn::take();
+    let mut g = STATE.lock();
+    let s = g.as_mut().ok_or(DriverError::NotFound)?;
+    if !console::flip_allowed(s.phase) { return Err(DriverError::NotFound); }
+    let Some(p) = s.last_prim else { return Ok(()) };
+    if s.phase == Phase::Proving { return Ok(()); }
+    let now = sched::monotonic_ns();
+    let comp = compose(s, &p)?;
+    install(s, comp, &p, now, true);
+    proc::PLANE_LISTS.fetch_add(1, Ordering::Relaxed);
+    drop(g);
+    update_inten();
+    arm(sched::monotonic_ns() + 2_000_000);
+    Ok(())
+}
+
+// ---- overlay planes -----------------------------------------------------------------------------
+
+/// Overlay planes of CRTC A.
+pub fn overlay_count() -> usize {
+    if is_live() && OVL_KNOB.load(Ordering::Relaxed) && proc::LIVE.load(Ordering::Relaxed) == 1 { plane::OVERLAYS } else { 0 }
+}
+
+fn map_err(e: plane::PlaneErr) -> DriverError {
+    let _ = e;
+    DriverError::InvalidParameter
+}
+
+/// Atomic check (TEST_ONLY and real commits): the plane clips, is unity, its UPM buffer and a list fit.
+pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
+    if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
+    let mut g = STATE.lock();
+    let s = g.as_mut().ok_or(DriverError::NotFound)?;
+    let placed = plane::place(r, s.port.ch.width, s.port.ch.lines).map_err(map_err)?;
+    if placed.is_none() { return Ok(()); }
+    let units = plane::upm_units(r.fb.pitch, 0);
+    let have = s.slots[idx].upm.map_or(false, |u| u.1 >= units);
+    if !have {
+        let mut t = s.upm;
+        if t.alloc(units).is_none() { proc::set_err("overlay check: no UPM space"); return Err(DriverError::InvalidParameter); }
+    }
+    match s.alloc.alloc(plane::LIST_MAX, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) {
+        Some(at) => { s.alloc.free(at); Ok(()) }
+        None => { proc::set_err("overlay check: no free dlist RAM"); Err(DriverError::InvalidParameter) }
+    }
+}
+
+/// Show (`Some((obj, req))`) or hide overlay `idx`.
+pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+    if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
+    {
+        let mut g = STATE.lock();
+        let s = g.as_mut().ok_or(DriverError::NotFound)?;
+        match plane_req {
+            Some((obj, r)) => { s.slots[idx].req = Some(r); s.slots[idx].obj = obj; }
+            None => {
+                if s.slots[idx].req.is_none() { return Ok(()); }
+                s.slots[idx].req = None;
+                s.slots[idx].obj = 0;
+                release_upm(s, idx);
+            }
+        }
+    }
+    proc::OVL_SETS.fetch_add(1, Ordering::Relaxed);
+    rebuild()
+}
+
+// ---- cursor plane -------------------------------------------------------------------------------
+
+/// Largest cursor image (DRM_CAP_CURSOR_WIDTH/HEIGHT).
+pub const CURSOR_SIZE: u32 = 256;
+
+pub fn cursor_available() -> bool { CURSOR_KNOB.load(Ordering::Relaxed) && CURSOR_BUF.load(Ordering::Acquire) != 0 && is_live() }
+
+/// Load a `size` x `size` ARGB8888 image from `src_phys` (`pitch` bytes per row) and show it at (x, y).
+pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool {
+    let buf = CURSOR_BUF.load(Ordering::Acquire);
+    if !cursor_available() || src_phys == 0 || !matches!(size, 64 | 128 | 256) || pitch < size * 4 { return false; }
+    // The buffer written next is not on screen once the list that used it has latched.
+    let _ = wait_idle(50_000_000);
+    let next = 1 - CURSOR_ACTIVE.load(Ordering::Relaxed);
+    let dst_phys = buf + (next * CURSOR_BYTES) as u64;
+    let row = size as usize * 4;
+    let (dst, src) = (mm::phys_to_virt(dst_phys as usize) as *mut u8, mm::phys_to_virt(src_phys as usize) as *const u8);
+    unsafe { for r in 0..size as usize { core::ptr::copy_nonoverlapping(src.add(r * pitch as usize), dst.add(r * row), row); } }
+    dc_clean(dst as usize, row * size as usize);
+    CURSOR_ACTIVE.store(next, Ordering::Relaxed);
+    {
+        let mut g = STATE.lock();
+        let Some(s) = g.as_mut() else { return false };
+        s.slots[plane::CURSOR].req = Some(plane::Req {
+            fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true },
+            src: [0, 0, size << 16, size << 16], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+        });
+        s.slots[plane::CURSOR].obj = 0;
+    }
+    proc::CURSOR_SETS.fetch_add(1, Ordering::Relaxed);
+    rebuild().is_ok()
+}
+
+/// Same image, new position: POS0 of the live list when only the position changed, else a new list.
+pub fn cursor_move(x: i32, y: i32) {
+    {
+        let mut g = STATE.lock();
+        let Some(s) = g.as_mut() else { return };
+        let Some(mut req) = s.slots[plane::CURSOR].req else { return };
+        req.x = x;
+        req.y = y;
+        s.slots[plane::CURSOR].req = Some(req);
+        let now = plane::place(&req, s.port.ch.width, s.port.ch.lines).ok().flatten();
+        let newest = if s.pending { s.pend_cursor } else { s.cur_cursor };
+        if let (Some(n), Some((_, old))) = (now, newest) {
+            if n.w == old.w && n.h == old.h && n.phys == old.phys {
+                let word = plane::pos0(n.x, n.y);
+                for c in [s.pend_cursor.as_mut().filter(|_| s.pending), s.cur_cursor.as_mut()].into_iter().flatten() {
+                    wr(DLIST_OFF + (c.0 + 1) * 4, word);
+                    c.1.x = n.x;
+                    c.1.y = n.y;
+                }
+                proc::CURSOR_MOVES.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        } else if now.is_none() && newest.is_none() {
+            return; // off screen before and after
+        }
+    }
+    proc::CURSOR_REBUILDS.fetch_add(1, Ordering::Relaxed);
+    let _ = rebuild();
+}
+
+pub fn cursor_hide() {
+    {
+        let mut g = STATE.lock();
+        let Some(s) = g.as_mut() else { return };
+        if s.slots[plane::CURSOR].req.is_none() { return; }
+        s.slots[plane::CURSOR].req = None;
+        release_upm(s, plane::CURSOR);
+    }
+    let _ = rebuild();
 }

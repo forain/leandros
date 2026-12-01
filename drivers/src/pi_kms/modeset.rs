@@ -253,8 +253,10 @@ pub fn set_mode(m: &Mode) -> Result<(), String> {
 /// hardware frame counter restarted, the channel size changed.
 fn finish_state(s: &mut State, head: usize, is_bo: bool, m: &Mode) {
     if is_bo {
-        if s.cur != 0 && s.cur != head { s.stale.push((s.cur, s.frames)); }
+        if s.cur != 0 && s.cur != head { s.stale.push((s.cur, s.frames, s.cur_len)); }
         s.cur = head;
+        s.cur_len = LIST_WORDS;
+        s.cur_cursor = None;
         ACTIVE.store(true, Ordering::Release);
     }
     s.last_hd = hd_count();
