@@ -521,10 +521,10 @@ fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms
 pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
     let mut g = SIM.lock();
     let st = g.as_mut()?;
-    let guard = Guard::new(&st.hw);
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
         let Some((req, dp)) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        let guard = Guard::new(&st.hw);
         let r = match dp { Some(c) => st.x.check_dp(&guard, &req, &c).map(|_| ()), None => st.x.check_hdmi(&guard, &req).map(|_| ()) };
         if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
     }
