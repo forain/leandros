@@ -199,6 +199,9 @@ def main(argv):
     # right after it returns) and statfs f_bfree must show its blocks at once.
     os.environ["LEANDROS_QEMU_EXTRA"] = (extra0 + f" -drive if=none,id=orphdisk,format=raw,file={img} -device {pci}").strip()
     boot()
+    # Same check on the root f2fs, first thing after a fresh boot (lane flakeacct saw f_bfree unchanged here).
+    r = run("mkdir -p /root/fdb && /bin/f2fstest fsyncdur_bfree /root/fdb; echo RC=$?", 120)
+    check("fsyncdur: root f2fs bfree drops at fsync (fresh boot)", "FSYNCDUR_DONE" in r, r.strip()[-200:])
     check("fsyncdur: mount", "MOUNT_OK" in mount())
     run("( /bin/f2fstest fsyncdur_write /mnt/op > /tmp/fd.log 2>&1 & )", 20)
     r = ""

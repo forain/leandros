@@ -111,7 +111,7 @@ fn pat(blk: usize) -> u8 { (blk as u8).wrapping_mul(7).wrapping_add(0x31) }
 /// valid_user_blocks counts a block from its allocation). Prints SYNCED and
 /// sleeps; the host test then powers the machine off and `fsyncdur verify`
 /// checks the contents after the next mount.
-pub unsafe fn fsyncdur_write(dir: &[u8]) -> i32 {
+pub unsafe fn fsyncdur_write(dir: &[u8], hold: bool) -> i32 {
     let mut db = [0u8; 256];
     let mut pb = [0u8; 256];
     for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
@@ -129,8 +129,14 @@ pub unsafe fn fsyncdur_write(dir: &[u8]) -> i32 {
     out(b"fsyncdur base="); out_dec(base); out(b" after="); out_dec(after); out(b"\n");
     if after + 200 > base { out(b"FAIL fsyncdur bfree unchanged after fsync\n"); return 1; }
     out(b"SYNCED\n");
-    let ts = [60i64, 0i64];
-    loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+    if hold {
+        let ts = [60i64, 0i64];
+        loop { leandros_libc::syscall::syscall2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0); }
+    }
+    close(fd);
+    unlink(p);
+    out(b"FSYNCDUR_DONE\n");
+    0
 }
 
 /// `f2fstest fsyncdur verify DIR`: after a power cut, the fsynced file must
