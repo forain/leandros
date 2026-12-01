@@ -665,6 +665,20 @@ const EXTRA_MISS_MAX: usize = 1 << 16;
 /// which on the USB stick can queue behind a 0.25-1 s write).
 const FETCH_GAP: u64 = 4;
 
+/// Blocks fetched per metadata miss (`f2fs.mra=N` on the kernel command line,
+/// 1 = no readahead). Read once.
+fn meta_readahead() -> usize {
+    static STATE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+    match STATE.load(atomic::Ordering::Relaxed) {
+        0 => {
+            let n = drivers::nvidia_probe::cmdline_opt("f2fs.mra").map_or(8, |v| v as usize).clamp(1, FETCH_MAX);
+            STATE.store(n, atomic::Ordering::Relaxed);
+            n
+        }
+        n => n,
+    }
+}
+
 /// The misses of one doomed run (`BlockCache::misses`).
 type MissList = ([(u64, u32); MISS_BATCH], usize);
 
@@ -1112,7 +1126,13 @@ impl BlockCache {
             return Some(i);
         }
         if self.probe != PROBE_OFF {
-            self.note_miss(blk, 1);
+            // Metadata readahead (Linux f2fs_ra_meta_pages / f2fs_ra_node_page):
+            // the blocks that follow a missed node/NAT/dentry block are fetched
+            // in the same device command, so a cold path walk waits for the
+            // device once per window instead of once per pointer hop.
+            let ra = meta_readahead() as u64;
+            let n = if self.dev_blocks > blk { ra.min(self.dev_blocks - blk).max(1) } else { 1 };
+            self.note_miss(blk, n as usize);
             return None;
         }
         let i = self.take_slot(dev);
