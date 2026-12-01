@@ -744,3 +744,71 @@ mod hpd_tests {
         assert_eq!(port1_action(Out::None, true, true), Port1::Idle);
     }
 }
+
+mod crtcb {
+    use crate::bpolicy::*;
+    use crate::timing::{Mode, CEA};
+
+    fn cea(vic: u8) -> Mode { *CEA.iter().find(|m| m.vic == vic).unwrap() }
+
+    #[test]
+    fn drm_round_trip() {
+        let m = cea(16);
+        let (c, h, v, f) = to_drm(&m);
+        assert_eq!(f, DRM_PHSYNC | DRM_PVSYNC);
+        let back = from_drm(c, h, v, f).unwrap();
+        assert!(same_timing(&back, &m));
+        let n = cea(1);
+        assert_eq!(to_drm(&n).3, DRM_NHSYNC | DRM_NVSYNC);
+        assert_eq!(from_drm(c, h, v, f | 1 << 4), Err("interlaced / doublescan / other mode flags"));
+        assert_eq!(from_drm(c, h, v, f | 1 << 12).is_err(), true);
+    }
+
+    #[test]
+    fn check_needs_sink_and_live_clock() {
+        let live = cea(16);
+        let sink = [cea(16), cea(4), cea(32), cea(1)];
+        // the live mode: fine, and the sink entry (with its VIC) comes back
+        assert_eq!(check(true, Some(&live), &sink, &from_drm(148_500, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1125], DRM_PHSYNC | DRM_PVSYNC).unwrap(), 2).unwrap().vic, 16);
+        // same clock, other raster the sink lists (1080p50 at 148.5): accepted
+        assert!(check(true, Some(&live), &sink, &cea(31), 2).is_err()); // not in this sink list
+        let sink2 = [cea(16), cea(31)];
+        assert!(check(true, Some(&live), &sink2, &cea(31), 2).is_ok());
+        // different clock: refused
+        assert!(check(true, Some(&live), &sink, &cea(4), 2).unwrap_err().contains("clock"));
+        // unknown to the sink
+        assert!(check(true, Some(&live), &[cea(4)], &cea(16), 2).unwrap_err().contains("does not list"));
+        // no sink / no live mode
+        assert_eq!(check(false, Some(&live), &sink, &live, 2), Err("hdmi1 has no sink"));
+        assert_eq!(check(true, None, &sink, &live, 2), Err("hdmi0 mode unknown"));
+    }
+
+    #[test]
+    fn offered_lists_compatible_modes_live_first() {
+        let live = cea(16);
+        let sink = [cea(4), cea(31), cea(16), cea(32), cea(16)];
+        let (m, n) = offered(&sink, Some(&live), 2);
+        assert_eq!(n, 2);
+        assert!(same_timing(&m[0], &live));
+        assert_eq!(m[1].vic, 31);
+        // nothing when HDMI0's mode is unknown or nothing matches
+        assert_eq!(offered(&sink, None, 2).1, 0);
+        assert_eq!(offered(&[cea(4)], Some(&live), 2).1, 0);
+        // at most four
+        let many = [cea(16), cea(31), Mode { hdisplay: 1280, hsync_start: 1328, hsync_end: 1360, htotal: 1440, vdisplay: 720, vsync_start: 723, vsync_end: 728, vtotal: 741, ..cea(16) },
+            Mode { hdisplay: 1024, hsync_start: 1072, hsync_end: 1104, htotal: 1184, vdisplay: 768, vsync_start: 771, vsync_end: 777, vtotal: 790, ..cea(16) },
+            Mode { hdisplay: 800, hsync_start: 848, hsync_end: 880, htotal: 960, vdisplay: 600, vsync_start: 603, vsync_end: 607, vtotal: 620, ..cea(16) }];
+        assert_eq!(offered(&many, Some(&live), 2).1, 4);
+    }
+
+    #[test]
+    fn fb_and_edid_limits() {
+        assert!(fb_ok(1920, 1080, 0x3f40_0000, 7680));
+        assert!(!fb_ok(4096 + 8, 100, 0x3f40_0000, (4096 + 8) * 4)); // pitch beyond the UPM reservation
+        assert!(!fb_ok(1920, 1080, 0x3f40_0004, 7680));
+        let mut e = [0u8; 128];
+        e[21] = 52; e[22] = 29;
+        assert_eq!(edid_size_mm(&e), (520, 290));
+        assert_eq!(edid_size_mm(&e[..10]), (0, 0));
+    }
+}

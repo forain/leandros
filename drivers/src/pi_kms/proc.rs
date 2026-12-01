@@ -47,7 +47,7 @@ pub fn text(out: &mut String) {
     if LEVEL.load(Relaxed) >= 2 {
         let _ = writeln!(out, "pikms: modesets={} modes: {}", MODESETS.load(Relaxed), MODES.lock().as_str());
     }
-    if LEVEL.load(Relaxed) >= 2 { super::hotplug::text(out); }
+    if LEVEL.load(Relaxed) >= 2 { super::hotplug::text(out); super::crtcb::text(out); }
     let _ = writeln!(out, "pikms: planes: lists={} overlay_sets={} cursor_sets={} cursor_moves_pos0={} cursor_rebuilds={} upm_units_used={}/{}",
         PLANE_LISTS.load(Relaxed), OVL_SETS.load(Relaxed), CURSOR_SETS.load(Relaxed), CURSOR_MOVES.load(Relaxed), CURSOR_REBUILDS.load(Relaxed), UPM_USED.load(Relaxed), 1024);
     let _ = writeln!(out, "pikms: dlist_words_used={}/{} last_error={}", DLIST_USED.load(Relaxed), DLIST_TOTAL.load(Relaxed),

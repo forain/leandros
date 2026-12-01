@@ -33,6 +33,8 @@ pub mod edid;
 pub mod hdmi;
 pub mod hdmi_phy;
 mod hotplug;
+pub mod bpolicy;
+pub mod crtcb;
 pub mod hpd;
 pub mod hvs;
 mod modeset;
@@ -342,6 +344,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
         proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
         modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
         hotplug::start(cmdline, hd);
+        crtcb::init(cmdline);
     }
     if let Some(v) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("pi.kms.planetest=")) {
         let delay: u64 = v.parse().unwrap_or(40);
