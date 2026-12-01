@@ -701,6 +701,10 @@ SUITES = {
     # Three CRTCs on the stub pipes B and C with the global KmsPipes apply, per-CRTC
     # events/vblank/fences, overlays and connector link props (lane multicrtc).
     "i915multi": ["/bin/drmsmoke --multi"],
+    # Simulated external sinks plugged/unplugged through DRM_DEBUG_FAKE_HPD: HPD thread ->
+    # reprobe -> uevent -> connector status -> atomic enable/disable on the real sequencer
+    # (register simulator), pipes B/C freed on disable (lane lapmulti-cosmic).
+    "i915hotplug": ["/bin/drmsmoke --hotplug-sim"],
     # The same with every soft-engine fence pending for 2 ms after submit, so
     # CPU fence waits really wait: the fence-wait spin bound (lane rddsys).
     "i915fence": ["/bin/i915test"],
@@ -1345,6 +1349,8 @@ def main(argv):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
     if "i915multi" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3"
+    if "i915hotplug" in suites and cmdline is None:
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
     if "vdec" in suites and "vdec.test" not in (cmdline or ""):

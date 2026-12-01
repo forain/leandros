@@ -6814,7 +6814,7 @@ impl DrmDeviceInterface {
             0x1008 => Self::handle_gpu_irq_stats(arg),
             0x1009 => Self::handle_gpu_park_spin(arg),
             0x100A => Self::handle_ctx_drain_us(arg),
-            0x100B => Self::handle_fake_hpd(),
+            0x100B => Self::handle_fake_hpd(arg),
             // No device lock: the handler reads no device state, and a backend's
             // token check takes its own STATE lock (L1.14 per-open check).
             0x1007 => self.handle_ioctl_mmap(arg, open_id),
@@ -7353,8 +7353,14 @@ impl DrmDeviceInterface {
 
     /// LeandrOS 0x100B: queue a DRM `change` uevent on /dev/input/hotplug, the
     /// same record the i915 HPD thread sends (DRM_DEBUG_FAKE_HPD). Root only; test hook.
-    fn handle_fake_hpd() -> Result<usize, DriverError> {
+    /// With a nonzero `arg` (`ddi | event << 8`, ddi 1 = B, 2 = C; event 0 unplug,
+    /// 1 plug, 2 DP short pulse) the driver's simulated sink is toggled and its HPD
+    /// thread runs the whole reprobe -> uevent path; no record is queued here.
+    fn handle_fake_hpd(arg: usize) -> Result<usize, DriverError> {
         if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Err(DriverError::Access); }
+        if arg != 0 {
+            return if crate::gpu_kms::fake_hpd((arg & 0xff) as u32, ((arg >> 8) & 0xff) as u32) { Ok(0) } else { Err(DriverError::NotFound) };
+        }
         evdev_server::hp_drm_change(0);
         Ok(0)
     }
