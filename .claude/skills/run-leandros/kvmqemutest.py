@@ -249,8 +249,8 @@ def run_boot_cases(check, env):
 def run_mig_case(check, env):
     b = base64.b64encode(MIGSH.encode()).decode()
     drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
-    # (its, smp, rounds): first without the ITS (INTx through GICv3 SPIs), then the default machine with the ITS
-    for its, smp, rounds in (("off", 1, 1), ("on", 2, 2)):
+    # (its, smp, rounds): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs), 1 and 2 vCPUs
+    for its, smp, rounds in (("off", 1, 1), ("on", 1, 1), ("off", 2, 1), ("on", 2, 2)):
         tag = f"migrate its={its}"
         rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
