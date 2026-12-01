@@ -164,7 +164,9 @@ LONGLINE_CHECK = (
 FFREQ_CHECK = (
     "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"ffreq: $1: PASS\" || { echo \"ffreq: $1: FAIL\"; __f=1; }; }; "
     "t libs 'test -e /usr/lib/libavcodec.so.62 && test -e /usr/lib/libavutil.so.60 && test -e /usr/lib/libswresample.so.6'; "
+    "t apk_repo 'grep -qx https://forain.github.io/leandros-apk/edge/leandros /etc/apk/repositories && test -s /etc/apk/keys/leandros-apk-20261201.rsa.pub'; "
     "if [ \"$(uname -m)\" = aarch64 ]; then "
+    "t apkdb_libs 'grep -qx P:rpi-ffmpeg-libs /lib/apk/db/installed && grep -qx P:rpi-ffmpeg-tools /lib/apk/db/installed'; "
     "t ffmpeg_version '/usr/bin/ffmpeg -hide_banner -version | grep -q \"^ffmpeg version\"'; "
     "t hwaccel_drm '/usr/bin/ffmpeg -hide_banner -hwaccels | grep -qx drm'; "
     "t hevc_v4l2request 'grep -q hevc_v4l2request /usr/lib/libavcodec.so.62'; "
