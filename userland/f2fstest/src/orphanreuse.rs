@@ -24,7 +24,21 @@ static mut BUF: [u8; BUFSZ] = [0; BUFSZ];
 static mut RBUF: [u8; BUFSZ] = [0; BUFSZ];
 
 unsafe fn fail(what: &[u8], p: &[u8], e: u64) -> i32 {
-    out(b"orphanreuse: FAIL "); out(what); out(b" "); out(p); out(b" errno="); out_dec(e); out(b"\n");
+    // One write(2): the verdict must not be spliced with kernel console lines mid-line.
+    let mut line = [0u8; 400];
+    let mut n = 0usize;
+    let mut d = [0u8; 20];
+    let mut i = d.len();
+    let mut v = e;
+    loop { i -= 1; d[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    for part in [&b"orphanreuse: FAIL "[..], what, b" ", p, b" errno=", &d[i..], b"\n"] {
+        let m = part.len().min(line.len() - 1 - n);
+        line[n..n + m].copy_from_slice(&part[..m]);
+        n += m;
+    }
+    line[n] = b'\n';
+    if line[n - 1] != b'\n' { n += 1; }
+    out(&line[..n]);
     1
 }
 

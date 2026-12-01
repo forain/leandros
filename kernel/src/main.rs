@@ -317,19 +317,31 @@ pub extern "C" fn serial_write_byte(b: u8) {
 /// `serial_write_byte` for a byte already recorded in the klog ring (a staged
 /// kernel line, pushed whole when it was queued).
 fn serial_write_byte_noklog(b: u8) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe { arch_x86_64::putc(b); }
-    #[cfg(target_arch = "aarch64")]
-    unsafe { arch_aarch64::uart::putc(b); }
+    unsafe { uart_putc_ctx(b) };
     console_mirror_byte(b);
+}
+
+/// One UART byte for the staged/urgent console writers. Task context (staging
+/// on, so not boot or panic, and not inside an interrupt handler) takes the
+/// PATIENT putc: a burst of kernel lines (`pci::serial_debug` test verdicts and
+/// diagnostics all land here through the outbox drain) used to hit the 5 ms
+/// IRQ-context bound under host back-pressure, latch TX_WEDGED and lose the
+/// rest of the burst, `[... PASS]` lines included (lane conburst; same cure as
+/// ktest `log()`). Interrupt handlers, boot and the panic path keep the
+/// non-blocking `putc`.
+#[inline]
+unsafe fn uart_putc_ctx(b: u8) {
+    let patient = STAGING_ON.load(core::sync::atomic::Ordering::Relaxed)
+        && !sched::irqctx::in_interrupt();
+    #[cfg(target_arch = "x86_64")]
+    { if patient { arch_x86_64::putc_patient(b) } else { arch_x86_64::putc(b) } }
+    #[cfg(target_arch = "aarch64")]
+    { if patient { arch_aarch64::uart::putc_patient(b) } else { arch_aarch64::uart::putc(b) } }
 }
 
 /// `serial_write_byte_direct` (UART only) for a byte already in the klog ring.
 unsafe fn serial_write_byte_direct_noklog(b: u8) {
-    #[cfg(target_arch = "x86_64")]
-    arch_x86_64::putc(b);
-    #[cfg(target_arch = "aarch64")]
-    arch_aarch64::uart::putc(b);
+    uart_putc_ctx(b);
 }
 
 /// `serial_write_byte` for process context only (user console writes): waits
