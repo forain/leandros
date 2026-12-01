@@ -99,8 +99,12 @@ fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
     if slot.as_ref().is_some_and(|b| b.len >= need) { return true; }
     if let Some(b) = slot.take() { b.free(); }
     *slot = DmaBuf::alloc_named(need, DMA_LIMIT, name);
+    if slot.is_none() { trace(&alloc::format!("[hevcsf] grow({}) {} bytes: no DMA memory\n", name, need)); }
     slot.is_some()
 }
+
+/// Decode-path trace (serial); on while `hevc.sftrace=1` is not needed: it is a few lines per picture.
+fn trace(msg: &str) { drivers::pci::serial_debug(msg); }
 
 // ── backend: stage, decode, output ──────────────────────────────────────────
 
@@ -142,7 +146,9 @@ impl Backend for HevcBe {
     }
 
     fn decode(&mut self, job: &PicJob) -> bool {
+        trace(&alloc::format!("[hevcsf] decode {}x{} poc={} cmds={}\n", job.geom.w, job.geom.h, job.poc, job.plan.cmds.len()));
         let ok = self.decode_inner(job);
+        trace(&alloc::format!("[hevcsf] decode done ok={}\n", ok));
         // After a timeout/overrun the hardware may still read the staged bitstream: leak it.
         if self.leaked { if let Some(b) = self.staged.take() { core::mem::forget(b); } }
         self.unstage();
@@ -193,12 +199,14 @@ impl HevcBe {
             };
             result = sh.core.run(&job.plan, &bufs, arch_aarch64::exception::serror_checkpoint);
             drop(extra);
+            trace(&alloc::format!("[hevcsf] run attempt={} pu={} coeff={} -> {:?}\n", attempt, pu.len, coeff.len, result));
             // As Linux: an exhausted stream grows one step and phase 1 runs again (the hardware is idle).
             let Err(RunError::Exhausted { pu: ex_pu, coeff: ex_co }) = result else { break };
             if attempt == 7 { break; }
             let (np, nc) = (sizing::next_size(sh.pu.as_ref().map_or(0, |b| b.len)), sizing::next_size(sh.coeff.as_ref().map_or(0, |b| b.len)));
             let ok = (!ex_pu || (np <= sizing::SCRATCH_MAX && grow(&mut sh.pu, np, "pu")))
                 && (!ex_co || (nc <= sizing::SCRATCH_MAX && grow(&mut sh.coeff, nc, "coeff")));
+            trace(&alloc::format!("[hevcsf] grow after Exhausted: pu {} coeff {} ok={}\n", np, nc, ok));
             if !ok { break; }
         }
         if let Err(e) = &result {
@@ -259,8 +267,11 @@ impl StreamDec for Session {
     fn push(&mut self, data: &[u8], ts: (u64, u64), more: bool) -> StreamPush {
         let Some(i) = self.acquire() else { return StreamPush { source: None, damaged: true } };
         let Some(m) = SEQS.get(i) else { return StreamPush { source: None, damaged: true } };
+        trace(&alloc::format!("[hevcsf] push {} bytes more={}\n", data.len(), more));
         let mut g = m.lock();
-        Self::conv(self.front.push(&mut g, data, ts, more, &mut self.be))
+        let o = self.front.push(&mut g, data, ts, more, &mut self.be);
+        trace(&alloc::format!("[hevcsf] push done damaged={} pending={}\n", o.damaged, self.be.outq.len()));
+        Self::conv(o)
     }
     fn resume(&mut self) -> StreamPush {
         let Some(m) = self.seq.and_then(|i| SEQS.get(i)) else { return StreamPush::default() };
@@ -282,8 +293,10 @@ impl StreamDec for Session {
     }
     fn drain(&mut self) {
         let Some(m) = self.seq.and_then(|i| SEQS.get(i)) else { return };
+        trace("[hevcsf] drain\n");
         let mut g = m.lock();
         let _ = self.front.drain(&mut g, &mut self.be);
+        trace(&alloc::format!("[hevcsf] drain done pending={}\n", self.be.outq.len()));
     }
     fn reset(&mut self, full: bool) {
         if let Some(m) = self.seq.and_then(|i| SEQS.get(i)) { self.front.reset(&mut m.lock()); }

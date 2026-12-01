@@ -9,6 +9,7 @@
 #include <linux/media.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // ── ABI pins (values generated from the Linux 6.x uapi headers) ─────────────
@@ -686,6 +688,68 @@ static void test_stream(void) {
     close(fd);
 }
 
+
+// FFmpeg's hevc_v4l2m2m streams CAPTURE (sized from the OUTPUT format) before the first header can have
+// been seen; the stream's initial SOURCE_CHANGE then lands on a queue that already has the right layout
+// and decoding must not wait for a STREAMOFF/STREAMON that never comes (lane hevchang: s1080hi hung).
+static void test_stream_early_capture(void) {
+    printf("-- streaming node: CAPTURE streaming before the first header\n");
+    int fd = open("/dev/video12", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open /dev/video12");
+    if (fd < 0) return;
+    struct v4l2_format f;
+    struct v4l2_buffer b;
+    unsigned used;
+    struct bufmap om[4], cm[4];
+    CHECK(set_fmt(fd, OUTMP, PF_VDT1, 64, 48, &f) == 0, "S_FMT OUTPUT");
+    CHECK(subscribe(fd, V4L2_EVENT_SOURCE_CHANGE) == 0, "SUBSCRIBE_EVENT");
+    CHECK(reqbufs(fd, OUTMP, 4, NULL) == 4 && map_bufs(fd, OUTMP, 4, om) == 0, "OUTPUT buffers");
+    CHECK(reqbufs(fd, CAPMP, 4, NULL) == 4 && map_bufs(fd, CAPMP, 4, cm) == 0, "CAPTURE buffers before any header");
+    for (unsigned i = 0; i < 4; i++) CHECK(qbuf(fd, CAPMP, i, 0, -1, NULL) == 0, "QBUF CAPTURE %u", i);
+    CHECK(stream(fd, OUTMP, 1) == 0 && stream(fd, CAPMP, 1) == 0, "STREAMON OUTPUT + CAPTURE");
+    push_frame(fd, om, 0, 64, 48, 0, 70);
+    push_frame(fd, om, 1, 64, 48, 1, 71);
+    push_frame(fd, om, 2, 64, 48, 2, 72);
+    int i = dqbuf(fd, CAPMP, &b, &used);
+    CHECK(i >= 0 && used == 64 * 48 * 3 / 2 && verify_nv12(cm[i].p, 64, 48, 0), "frame 0 decoded without a CAPTURE re-setup");
+    close(fd);
+}
+
+// A decode that never completes: SIGKILL ends the wait, the process goes away, the node is usable again.
+static void test_stream_kill(void) {
+    printf("-- streaming node: stuck job + SIGKILL\n");
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (int t; (t = open("/dev/null", O_RDWR)) >= 0 && t < 3; ) {}
+        int fd = open("/dev/video12", O_RDWR);
+        struct v4l2_format f;
+        struct bufmap om[2], cm[2];
+        if (fd < 0 || set_fmt(fd, OUTMP, PF_VDT1, 64, 48, &f) || reqbufs(fd, OUTMP, 2, NULL) != 2 || map_bufs(fd, OUTMP, 2, om)) _exit(3);
+        if (reqbufs(fd, CAPMP, 2, NULL) != 2 || map_bufs(fd, CAPMP, 2, cm) || qbuf(fd, CAPMP, 0, 0, -1, NULL) || qbuf(fd, CAPMP, 1, 0, -1, NULL) || stream(fd, CAPMP, 1)) _exit(6);
+        hdr(om[0].p, 64, 48, 0);
+        if (qbuf(fd, OUTMP, 0, 16, -1, NULL) || stream(fd, OUTMP, 1)) _exit(4);
+        hdr(om[1].p, 64, 48, 1);
+        ((uint8_t *)om[1].p)[12] = 0xAA;
+        (void)qbuf(fd, OUTMP, 1, 16, -1, NULL);
+        _exit(5);
+    }
+    CHECK(pid > 0, "fork");
+    if (pid <= 0) return;
+    usleep(300000);
+    int st = 0;
+    CHECK(waitpid(pid, &st, WNOHANG) == 0, "child is parked in the stuck job");
+    kill(pid, SIGKILL);
+    int done = 0;
+    for (int k = 0; k < 50 && !done; k++) { if (waitpid(pid, &st, WNOHANG) == pid) done = 1; else usleep(100000); }
+    CHECK(done && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "SIGKILL removes the process within 5 s");
+    if (!done) { kill(pid, SIGKILL); return; }
+    int fd = open("/dev/video12", O_RDWR | O_NONBLOCK);
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof cap);
+    CHECK(fd >= 0 && ioc(fd, VIDIOC_QUERYCAP, &cap) == 0, "node usable after the kill (no lock left held)");
+    if (fd >= 0) close(fd);
+}
+
 static void test_create_bufs(void) {
     SECTION("CREATE_BUFS");
     int fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
@@ -724,6 +788,8 @@ int main(int argc, char **argv) {
     test_stateful();
     test_stateless();
     test_stream();
+    test_stream_early_capture();
+    test_stream_kill();
     test_create_bufs();
     printf("vdectest: SUMMARY %s %d/%d\n", g_fail ? "FAIL" : "PASS", g_pass, g_pass + g_fail);
     return g_fail ? 1 : 0;

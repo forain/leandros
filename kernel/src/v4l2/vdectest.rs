@@ -89,6 +89,8 @@ impl M2mDriver for Vdec {
 /// hardware decoders use. Output is decoupled from input: a frame comes out only when the next one arrives
 /// (one frame of reorder delay) or on drain; a size change flushes the old frame first, then holds the rest
 /// of the stream until CAPTURE is set up again.
+static STUCK: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+
 struct FakeStream {
     cur: Option<(u32, u32)>,
     held: Option<(u32, u32, u32, (u64, u64))>,
@@ -106,6 +108,12 @@ impl FakeStream {
             g32(data, 8),
         );
         if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) { return bad; }
+        // Byte 12 = 0xAA: a job that never completes (hardware hang). The wait must end on SIGKILL,
+        // the way every sleeping wait of a real decode path does, and the picture is given up.
+        if data.get(12) == Some(&0xAA) && self.cur == Some((w, h)) {
+            STUCK.wait_event(|| false);
+            return bad;
+        }
         if self.cur != Some((w, h)) {
             if self.cur.is_some() { if let Some(f) = self.held.take() { self.out.push_back(f); } }
             self.cur = Some((w, h));

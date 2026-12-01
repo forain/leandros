@@ -935,8 +935,23 @@ impl KWaitQueue {
 
     /// As [`Self::wait_event_timeout`] with an absolute `monotonic_ns()` deadline.
     #[track_caller]
-    pub fn wait_event_deadline<F: FnMut() -> bool>(&self, mut cond: F, deadline: u64) -> bool {
+    pub fn wait_event_deadline<F: FnMut() -> bool>(&self, cond: F, deadline: u64) -> bool {
+        self.wait_inner(cond, deadline, false)
+    }
+
+    /// As [`Self::wait_event_deadline`], but a fatal signal (SIGKILL pending on the process or its
+    /// group being torn down) ends the wait: Linux's `wait_event_killable`. Returns the final value of
+    /// `cond()`; on false the caller checks the deadline / `signal::fatal_signal_pending()` and must
+    /// give the job up safely (never free what a device may still write).
+    #[track_caller]
+    pub fn wait_event_killable_deadline<F: FnMut() -> bool>(&self, cond: F, deadline: u64) -> bool {
+        self.wait_inner(cond, deadline, true)
+    }
+
+    #[track_caller]
+    fn wait_inner<F: FnMut() -> bool>(&self, mut cond: F, deadline: u64, killable: bool) -> bool {
         if cond() { return true; }
+        if killable && crate::signal::fatal_signal_pending() { return false; }
         if !irqctx::might_sleep() {
             loop {
                 if cond() { return true; }
@@ -955,6 +970,8 @@ impl KWaitQueue {
             crate::kwait_prepare(deadline);
             if cond() { crate::kwait_cancel(); break true; }
             if crate::monotonic_ns() >= deadline { crate::kwait_cancel(); break false; }
+            // Checked after the park is published: a SIGKILL sent from now on finds the task Blocked.
+            if killable && crate::signal::fatal_signal_pending() { crate::kwait_cancel(); break false; }
             // A waker may have taken this node off the list between the link
             // above and the park just published (its kwake then found the
             // task still running and did nothing). Parking unlinked would be
