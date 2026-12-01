@@ -38,7 +38,7 @@ pub fn adler32(parts: &[&[u8]]) -> u32 {
 }
 
 fn expected(crc: &str) -> Vec<u32> {
-    crc.lines().filter_map(|l| l.rsplit("0x").next().and_then(|h| u32::from_str_radix(h.trim(), 16).ok())).collect()
+    crc.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.rsplit("0x").next().and_then(|h| u32::from_str_radix(h.trim(), 16).ok())).collect()
 }
 
 struct Frame { buf: DmaBuf, mv: Option<DmaBuf> }
