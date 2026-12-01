@@ -292,7 +292,7 @@ unsafe fn setup(forced: Option<u8>) -> Result<(), &'static str> {
     // Plain relative devices next to a touchpad are pointing sticks.
     if protos.contains(&pm::PROTO_SYNAPTICS) {
         for n in 0..4usize {
-            if matches!(protos[n], pm::PROTO_BARE | pm::PROTO_IMPS) {
+            if matches!(protos[n], pm::PROTO_BARE | pm::PROTO_IMPS) && pm::trackpoint(n) == 0 {
                 pm::set_protocol(n, protos[n], None, true);
                 log("[I8042] AUX"); dec(n as u32); log(": pointing stick (middle-button scrolling)\n");
             }
@@ -311,6 +311,7 @@ unsafe fn setup_port(forced: Option<u8>) -> Result<u8, &'static str> {
 
     let mut proto = forced;
     let mut syn: Option<SynInfo> = None;
+    let mut tp = 0u8;
     let mut was_synaptics = false;
     if matches!(forced, None | Some(pm::PROTO_SYNAPTICS)) {
         syn = synaptics_probe(&mut was_synaptics, forced == Some(pm::PROTO_SYNAPTICS));
@@ -324,8 +325,20 @@ unsafe fn setup_port(forced: Option<u8>) -> Result<u8, &'static str> {
             let _ = reset();
         }
     }
+    if forced.is_none() && syn.is_none() {
+        // Linux trackpoint_detect: Read Secondary ID (0xE1) answers {firmware id (bit 0 set),
+        // variant}; a plain mouse does not ACK it or answers without the magic bit.
+        let mut r = [0u8; 2];
+        if aux_cmd(0xE1, None, &mut r) && r[0] & 1 != 0 && (1..=6).contains(&r[1]) {
+            tp = r[1];
+            log("[PSMOUSE] TrackPoint: firmware 0x"); hex(r[0] as u32, 2); log(", variant "); dec(tp as u32); log("\n");
+            pm::set_trackpoint(port() as usize, tp);
+        }
+        let _ = kb::flush_keep_keys();
+    }
     if proto != Some(pm::PROTO_SYNAPTICS) {
         let p = match proto {
+            _ if tp != 0 => pm::PROTO_BARE,
             Some(pm::PROTO_BARE) => pm::PROTO_BARE,
             Some(pm::PROTO_IMPS) => if knock(200, 100, 80) == Some(3) { pm::PROTO_IMPS } else { pm::PROTO_BARE },
             _ => {
@@ -350,7 +363,7 @@ unsafe fn setup_port(forced: Option<u8>) -> Result<u8, &'static str> {
         proto = Some(p);
     }
     let proto = proto.unwrap_or(pm::PROTO_BARE);
-    pm::set_protocol(port() as usize, proto, syn, false);
+    pm::set_protocol(port() as usize, proto, syn, tp != 0);
     if aux_send(0xF4).is_err() {
         pm::set_protocol(port() as usize, pm::PROTO_OFF, None, false);
         return Err("device did not ACK enable (0xF4)");
