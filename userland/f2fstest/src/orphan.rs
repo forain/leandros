@@ -33,15 +33,20 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
         if write(fd, buf.as_ptr(), 4096) != 4096 { out(b"FAIL mmaporphan write\n"); return 1; }
     }
     leandros_libc::syscall::syscall1(SYS_FSYNC, fd as usize);
+    let s_fsync = crate::statfs_bfree(d).unwrap_or(0);
     let m = mmap(core::ptr::null_mut(), LEN, PROT_READ, MAP_SHARED, fd, 0);
     if failed(m) { out(b"FAIL mmaporphan mmap\n"); return 1; }
     close(fd);
+    let s_close = crate::statfs_bfree(d).unwrap_or(0);
     unlink(p);
+    let s_unlink = crate::statfs_bfree(d).unwrap_or(0);
     if core::ptr::read_volatile(m.add(LEN - 1)) != 0x5A { out(b"FAIL mmaporphan content\n"); return 1; }
     let held = crate::statfs_bfree(d).unwrap_or(0);
     if held + 200 > base {
         out(b"FAIL mmaporphan file took no space base="); out_dec(base);
-        out(b" held="); out_dec(held); out(b"\n");
+        out(b" held="); out_dec(held);
+        out(b" fsync="); out_dec(s_fsync); out(b" close="); out_dec(s_close);
+        out(b" unlink="); out_dec(s_unlink); out(b"\n");
         return 1;
     }
     munmap(m, LEN);
