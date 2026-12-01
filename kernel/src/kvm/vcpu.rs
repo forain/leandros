@@ -102,7 +102,8 @@ fn sync_cntvoff(v: &Arc<Vcpu>) {
     for i in 0..KVM_MAX_VCPUS as usize {
         let Some(o) = v.vm.vcpu(i) else { continue };
         if o.id == v.id { continue; }
-        if let Some(h) = o.arch.lock().hw_mut() { h.cntvoff = off; }
+        let mut g = o.arch.lock();
+        if let Some(h) = g.hw_mut() { h.cntvoff = off; }
     }
 }
 
