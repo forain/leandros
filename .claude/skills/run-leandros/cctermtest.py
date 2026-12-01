@@ -10,8 +10,8 @@ come from files the typed commands write and from tmux capture-pane text (no scr
   help      `claude --help` prints its usage text
   size      `stty size` in the terminal reports a real window (rows>=10, cols>=40)
   tui       the interactive startup screen renders (theme picker) in the terminal's pty,
-            tmux's client size equals the terminal's `stty size` (TIOCGWINSZ reached the app)
-  tui-key   Down (typed in cosmic-term) moves the selection, Enter advances to the
+            tmux client size (minus its status row) equals the terminal's `stty size` (TIOCGWINSZ reached the app)
+  tui-key   Down (typed in cosmic-term) moves the selection cursor, Enter advances to the
             login-method screen (keys reach the app through the terminal's pty)
   exit      after killing the TUI the shell in cosmic-term answers again, and cosmic-term
             is still running (no panic/segv/wdog in the serial log)
@@ -113,8 +113,14 @@ def tmux(args):
 
 
 def screen():
-    s = tmux("capture-pane -p -t cc")
-    return s
+    # the serial console shares the output: drop kernel log lines
+    return "\n".join(l for l in tmux("capture-pane -p -t cc").splitlines()
+                     if not re.match(r"\s*\[\s*\d+\.\d+\]", l))
+
+
+def cursor(s):
+    m = re.search(r"^\s*❯\s*(?:✔\s*)?(.+?)\s*$", s, re.M)
+    return m.group(1) if m else None
 
 
 def main():
@@ -163,14 +169,17 @@ def main():
     ok = wait_for("tui", lambda: "Choose the text style" in screen(), 120 * SCALE)
     s1 = screen()
     open(f"{OUT}/screen1.txt", "w").write(s1)
-    wh = tmux("display -p -t cc '#{window_width} #{window_height}'").strip().split()
-    same = len(wh) == 2 and (int(wh[0]), int(wh[1])) == (cols, rows)
+    dm = re.findall(r"^(\d+) (\d+)$", tmux("display -p -t cc '#{window_width} #{window_height}'"), re.M)
+    wh = dm[-1] if dm else ("0", "0")
+    # tmux keeps one row of the client for its status line
+    same = (int(wh[0]), int(wh[1]) + 1) == (cols, rows)
     verdict("tui", ok and "Dark mode" in s1 and same, f"tmux {wh} vs stty {cols}x{rows}")
     key("down")
     SER.pump(4 * SCALE)
     s2 = screen()
     open(f"{OUT}/screen2.txt", "w").write(s2)
-    moved = re.search(r"❯ *Light mode", s2) is not None
+    c1, c2 = cursor(s1), cursor(s2)
+    moved = c1 is not None and c2 is not None and c1 != c2
     key("ret")
     t = time.time()
     s3 = ""
@@ -178,7 +187,7 @@ def main():
         SER.pump(3 * SCALE)
         s3 = screen()
     open(f"{OUT}/screen3.txt", "w").write(s3)
-    verdict("tui-key", moved and "Select login method" in s3, f"moved={moved}")
+    verdict("tui-key", moved and "Select login method" in s3, f"cursor {c1!r} -> {c2!r}")
 
     tmux("kill-server")
     SER.pump(3 * SCALE)
