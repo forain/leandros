@@ -196,7 +196,7 @@ while [ $r -le $ROUNDS ]; do
   mon quit >/dev/null; wait
   rm -f mon.sock
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
-  waitn s$r.log $((base+6)) 400 || echo "ROUND $r: NO PROGRESS after restore"
+  waitn s$r.log $((base+6)) 400 || { echo "ROUND $r: NO PROGRESS after restore"; ls -la s$r.log* mon.sock 2>&1 | cut -c1-120 | while read l; do echo "ROUND $r: ls: $l"; done; ps | grep -a '[q]emu-system' | cut -c1-110 | while read l; do echo "ROUND $r: ps: $l"; done; }
   for k in 1 2 3; do echo "ROUND $r: pc$k: $(mon 'info registers' | grep -a -i 'pc' | head -n 1 | cut -c1-120)"; sleep 3; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
