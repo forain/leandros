@@ -53,7 +53,7 @@ use super::extpipe::Timing;
 const M1080: Timing = Timing::M1080;
 
 pub(super) fn init(d: &Device) {
-    DEVID.store(d.func.device_id as u32, core::sync::atomic::Ordering::Relaxed);
+    DEVID.store(d.func.device_id() as u32, core::sync::atomic::Ordering::Relaxed);
     extpipe::set_hpd_hook(hpd_hook);
     let test = word("i915.pipeb_test");
     let ddb = opt("i915.ddb_test") == Some(1);

@@ -157,6 +157,10 @@ impl SinkHandle {
     pub fn borrow_mut(&self) -> RefMut<'_, SimSink> { self.0.borrow_mut() }
 }
 
+// SAFETY: a handle only lives inside a `SimHw` (single-threaded, behind the
+// kernel's spin mutex) and its test; the Rc is never shared across threads.
+unsafe impl Send for SinkHandle {}
+
 impl AuxSink for SinkHandle {
     fn xfer(&mut self, regs: &dyn Fn(u32) -> u32, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
         self.0.borrow_mut().xfer(regs, tx, rx)

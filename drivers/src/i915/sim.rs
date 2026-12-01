@@ -30,7 +30,7 @@ pub const F_DDI_NOIDLE: u32 = 16;
 /// A simulated DP sink behind an AUX channel (`sim_sink.rs`). `regs` reads
 /// the simulator's raw registers so the sink can check what the PHY is doing
 /// (DP_TP_CTL pattern, DDI_BUF_CTL level and lanes).
-pub trait AuxSink {
+pub trait AuxSink: Send {
     fn xfer(&mut self, regs: &dyn Fn(u32) -> u32, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str>;
 }
 
