@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 11] = ["irqctx", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 9] = ["sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
+const EXTRA: [&str; 10] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -83,6 +83,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
     for n in names {
         let t = match n {
             "irqctx" => t_irqctx(),
+            "ksyncsleep" => t_ksyncsleep(),
             "sync" => t_sync(),
             "kthread" => t_kthread(),
             "workqueue" => t_workqueue(),
@@ -243,6 +244,65 @@ fn t_irqctx() -> T {
     sched::preempt_disable();
     t.check(irqctx::sleep_forbidden_reason() == Some("preemption disabled"), "preempt_disable forbids sleeping");
     sched::preempt_enable();
+    t
+}
+
+// ── ksyncsleep ──────────────────────────────────────────────────────────────
+
+static KS_DONE: AtomicU32 = AtomicU32::new(0);
+static KS_COMP: KCompletion = KCompletion::new();
+static KS_SEM: KSemaphore = KSemaphore::new(0);
+
+extern "C" fn ks_irq_cb(_c: usize) {
+    KS_DONE.store(1, Ordering::Release);
+    KS_COMP.complete();
+    KS_SEM.up();
+}
+
+/// Sleep-in-atomic detection (`ksync.atomic_sleep`). Count-only mode stands in
+/// for strict so the boot survives:
+///  (a) each atomic context (spin::Mutex, KSpinLock, preempt-off) is detected
+///      and the trip names THIS file and the caller's line (`#[track_caller]`);
+///  (b) strict mode trips (the real knob panics at exactly this point);
+///  (c) LIVENESS check, not a policy test: a spin::Mutex-held wait on an
+///      IRQ-driven completion still ends (the fallback spins with IRQ windows).
+fn t_ksyncsleep() -> T {
+    let mut t = T::new("ksyncsleep");
+    static M: spin::Mutex<u32> = spin::Mutex::new(0);
+    irqctx::set_atomic_sleep_mode(irqctx::ATOMIC_SLEEP_COUNT);
+    let s = KSemaphore::new(0);
+    let n0 = irqctx::atomic_sleep_trips();
+    let line0 = line!() + 2;
+    { let _g = M.lock();
+      let _ = s.down_timeout(2_000_000); }
+    let site = irqctx::last_trip_site();
+    t.check(irqctx::atomic_sleep_trips() == n0 + 1, "(b) sleep under a spin::Mutex trips strict mode");
+    t.check(site.map_or(false, |l| l.file().ends_with("ktest.rs") && l.line() == line0),
+        &format!("(a) the trip names the caller's site (got {:?}, want ktest.rs:{})", site.map(|l| (l.file(), l.line())), line0));
+    { let l = KSpinLock::new(0u32); let _g = l.lock();
+      let _ = s.down_timeout(2_000_000); }
+    t.check(irqctx::atomic_sleep_trips() == n0 + 2, "(a) KSpinLock holder trips");
+    sched::preempt_disable();
+    let _ = s.down_timeout(2_000_000);
+    sched::preempt_enable();
+    t.check(irqctx::atomic_sleep_trips() == n0 + 3, "(a) preempt-off section trips");
+    let _ = s.down_timeout(2_000_000);
+    t.check(irqctx::atomic_sleep_trips() == n0 + 3, "a plain sleeping context does not trip");
+    irqctx::set_atomic_sleep_mode(irqctx::ATOMIC_SLEEP_WARN);
+    for round in 0..2 {
+        KS_DONE.store(0, Ordering::Release);
+        let tm = HrTimer::new(ks_irq_cb, 0, TimerMode::Irq);
+        let g = M.lock();
+        let t0 = now();
+        tm.start(20_000_000, 0);
+        let ok = if round == 0 { KS_COMP.wait_timeout(2_000_000_000) } else { KS_SEM.down_timeout(2_000_000_000) };
+        let dt = now() - t0;
+        drop(g);
+        t.check(ok && dt < 1_500_000_000, &format!("(c) liveness round {}: IRQ completion under a spin::Mutex ends the wait ({} ms)", round, dt / 1_000_000));
+        tm.cancel();
+        while KS_SEM.try_down() {}
+    }
+    t.check(irqctx::can_sleep() && sched::spinheld::held() == 0, "released: may sleep again");
     t
 }
 

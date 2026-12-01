@@ -36,10 +36,19 @@
 //! locks must use `KSpinLock` (or a sleeping lock) for those locks.
 //!
 //! A blocking primitive called where sleeping is not allowed does not park:
-//! it logs `[KSYNC] sleep in atomic context` once for that call site and
-//! degrades to a bounded-cost spin (the behaviour of the interim spinning
-//! implementations). That turns a would-be silent whole-CPU deadlock into one
-//! diagnostic line plus, at worst, a spin that the `[WDOG]` watchdog names.
+//! it logs `[KSYNC] sleep in atomic context (<reason>) at <file>:<line>
+//! (pid N comm X)` once for that call site and degrades to a bounded-cost
+//! spin that opens IRQ windows where it can (`ksync::relax`). Parking under a
+//! plain `spin::Mutex` is NOT an option (refuted: the parked holder's count is
+//! zeroed by `spinheld::switch_out`, the next task on the CPU spins on the
+//! lock with IRQs masked and nothing ever wakes the holder).
+//!
+//! Like Linux's `CONFIG_DEBUG_ATOMIC_SLEEP`, the knob
+//! `ksync.atomic_sleep=strict` on the kernel command line turns every such
+//! detection into a panic naming the call site: the farm's test boots run
+//! with it, so a new caller sleeping in atomic context fails CI instead of
+//! logging one line nobody reads. [`set_atomic_sleep_mode`] switches modes at
+//! run time (`ktest=ksyncsleep` uses the count-only mode).
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::MAX_CPUS;
@@ -183,12 +192,73 @@ static DETECTIONS: AtomicU32 = AtomicU32::new(0);
 /// Number of sleep-in-atomic detections since boot.
 pub fn sleep_violations() -> u32 { DETECTIONS.load(Ordering::Relaxed) }
 
+/// Strict-mode values for [`set_atomic_sleep_mode`].
+pub const ATOMIC_SLEEP_WARN: u32 = 0;
+/// Panic on any sleep in atomic context (`ksync.atomic_sleep=strict`).
+pub const ATOMIC_SLEEP_STRICT: u32 = 1;
+/// Count trips and remember the last site without logging or panicking (tests).
+pub const ATOMIC_SLEEP_COUNT: u32 = 2;
+
+static ATOMIC_SLEEP_MODE: AtomicU32 = AtomicU32::new(ATOMIC_SLEEP_WARN);
+static TRIPS: AtomicU32 = AtomicU32::new(0);
+static LAST_TRIP: AtomicUsize = AtomicUsize::new(0);
+
+/// Select what a detected sleep in atomic context does (see the module docs).
+pub fn set_atomic_sleep_mode(m: u32) { ATOMIC_SLEEP_MODE.store(m, Ordering::Relaxed); }
+
+/// Detections seen while in [`ATOMIC_SLEEP_COUNT`] mode.
+pub fn atomic_sleep_trips() -> u32 { TRIPS.load(Ordering::Relaxed) }
+
+/// `file:line` of the last [`ATOMIC_SLEEP_COUNT`] detection, if any.
+pub fn last_trip_site() -> Option<&'static core::panic::Location<'static>> {
+    let v = LAST_TRIP.load(Ordering::Relaxed);
+    if v == 0 { None } else { Some(unsafe { &*(v as *const core::panic::Location<'static>) }) }
+}
+
+/// Apply `ksync.atomic_sleep=<warn|strict>` from the command line.
+pub fn parse_cmdline(cmd: &str) {
+    for t in cmd.split_ascii_whitespace() {
+        match t {
+            "ksync.atomic_sleep=strict" => set_atomic_sleep_mode(ATOMIC_SLEEP_STRICT),
+            "ksync.atomic_sleep=warn" => set_atomic_sleep_mode(ATOMIC_SLEEP_WARN),
+            _ => {}
+        }
+    }
+}
+
+fn raw_comm() {
+    // comm_of takes the COMMS spin lock: only safe when this CPU holds none.
+    if in_interrupt() || crate::spinheld::held() != 0 || atomic_depth() != 0 { return; }
+    let mut c = [0u8; 15];
+    let n = crate::comm_of(crate::current_pid(), &mut c).min(15);
+    raw_log(" comm ");
+    raw_log(core::str::from_utf8(&c[..n]).unwrap_or("?"));
+}
+
+fn raw_ident() {
+    raw_log(" (pid ");
+    raw_dec(crate::current_pid() as u64);
+    raw_comm();
+    raw_log(")");
+}
+
 /// Check that the caller may sleep. Returns true if it may. Otherwise logs
-/// `[KSYNC] sleep in atomic context (<reason>) at <file>:<line>` once per
-/// call site and returns false; the caller must then not park (the ksync
-/// primitives fall back to spinning).
+/// `[KSYNC] sleep in atomic context (<reason>) at <file>:<line> (pid N comm X)`
+/// once per call site (the location is the ksync entry point's caller: every
+/// blocking entry point is `#[track_caller]`) and returns false; the caller
+/// must then not park (the ksync primitives fall back to spinning). With
+/// `ksync.atomic_sleep=strict` it panics instead.
 #[track_caller]
-pub fn might_sleep() -> bool {
+pub fn might_sleep() -> bool { might_sleep_mode(true) }
+
+/// [`might_sleep`] for primitives that are DEFINED to be callable from atomic
+/// context and degrade to a bounded spin there (`iolock::IoMutex`): reported
+/// once per site as usual, but never a strict-mode panic.
+#[track_caller]
+pub fn might_sleep_lenient() -> bool { might_sleep_mode(false) }
+
+#[track_caller]
+fn might_sleep_mode(strict_ok: bool) -> bool {
     match sleep_forbidden_reason() {
         None => true,
         Some(reason) => {
@@ -197,6 +267,26 @@ pub fn might_sleep() -> bool {
             if !has_task() && !in_interrupt() { return false; }
             DETECTIONS.fetch_add(1, Ordering::Relaxed);
             let loc = core::panic::Location::caller();
+            let mode = if strict_ok { ATOMIC_SLEEP_MODE.load(Ordering::Relaxed) } else { ATOMIC_SLEEP_WARN };
+            match mode {
+                ATOMIC_SLEEP_COUNT => {
+                    TRIPS.fetch_add(1, Ordering::Relaxed);
+                    LAST_TRIP.store(loc as *const _ as usize, Ordering::Relaxed);
+                    return false;
+                }
+                ATOMIC_SLEEP_STRICT => {
+                    raw_log("[KSYNC] sleep in atomic context (");
+                    raw_log(reason);
+                    raw_log(") at ");
+                    raw_log(loc.file());
+                    raw_log(":");
+                    raw_dec(loc.line() as u64);
+                    raw_ident();
+                    raw_log("; ksync.atomic_sleep=strict\n");
+                    panic!("ksync.atomic_sleep=strict: sleep in atomic context ({}) at {}:{}", reason, loc.file(), loc.line());
+                }
+                _ => {}
+            }
             let key = loc as *const _ as usize;
             for s in REPORTED.iter() {
                 let v = s.load(Ordering::Relaxed);
@@ -209,6 +299,7 @@ pub fn might_sleep() -> bool {
                         raw_log(loc.file());
                         raw_log(":");
                         raw_dec(loc.line() as u64);
+                        raw_ident();
                         raw_log("; spinning instead\n");
                         return false;
                     }

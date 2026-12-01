@@ -43,6 +43,7 @@ Options:
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
+                             ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
@@ -596,6 +597,8 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane sleepwake: ktest=sleepstress (6 kthreads loop msleep, a busy-waiting watcher reports a stuck sleeper). Opt-in.
     "sleepstress": ["host:sleepstresstest.py"],
+    # lane ksyncsleep: ktest=ksyncsleep (IRQ-completion waits under a spin::Mutex sleep, not spin). Opt-in.
+    "ksyncsleep": ["host:ksyncsleeptest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
     # switch on cpu1 (x86_64; own boot via cmdline timer.dead_delay=1); the CPU's tick must survive.
     "deadtimer": ["/bin/timertest deadtick"],
@@ -1316,6 +1319,10 @@ def main(argv):
     if gpu in ("venus", "virgl") and any(("venustest" in c or "drmsmoke" in c) for c in cmds) \
             and "drm.syncfile" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "drm.syncfile=1") if x)
+    # Test boots run with ksync.atomic_sleep=strict (Linux CONFIG_DEBUG_ATOMIC_SLEEP): a sleep in atomic
+    # context panics with its call site instead of logging one line. LEANDROS_ATOMIC_SLEEP=warn opts out.
+    if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
+        cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
     scale = driver.wait_scale(arch, mode)
     accel = driver.accel_kind(arch, mode)
