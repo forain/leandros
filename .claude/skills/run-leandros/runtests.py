@@ -268,25 +268,26 @@ def rawline_run(c, timeout, arch):
 # Long suites split into parts that run as separate commands (lane slowsplit), so a merge-queue shard
 # never waits on one 20-minute suite. Every case runs exactly once across the parts of a suite
 # (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern).
-# The third value is the part's share of the unsplit command's recorded duration (SPLIT_SEED, below).
+# The third value is the part's share of the unsplit command's recorded duration (SPLIT_SEED, below),
+# measured on aarch64 TCG (first run after the split; later runs use each part's own record).
 # privsep_count (sshsmoke) leaves the guest without sshd on some trees: its part stays the LAST ssh part.
 SSHP = "host:sshsmoke.py --phases "
 SPLIT_PARTS = [
     ("host:sshsmoke.py", [
-        (SSHP + "quick,options,forwarding,accounts_extra,sshdcfg --sections match,forward", 0.16),
-        (SSHP + "sshdcfg --sections certs,matchhost,principals", 0.20),
-        (SSHP + "sshdcfg --sections revoked,env,rehash", 0.19),
-        (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.16),
-        (SSHP + "sshdcfg2 --sections stream", 0.15),
-        (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_crash,privsep_count", 0.14)]),
+        (SSHP + "quick,options,forwarding,accounts_extra,sshdcfg --sections match,forward", 0.145),
+        (SSHP + "sshdcfg --sections certs,matchhost,principals", 0.196),
+        (SSHP + "sshdcfg --sections revoked,env,rehash", 0.133),
+        (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.175),
+        (SSHP + "sshdcfg2 --sections stream", 0.177),
+        (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_crash,privsep_count", 0.123)]),
     ("host:trialwatchtest.py", [
-        ("host:trialwatchtest.py --cases blip", 0.40),
-        ("host:trialwatchtest.py --cases loss", 0.45),
-        ("host:trialwatchtest.py --cases promote", 0.30)]),
+        ("host:trialwatchtest.py --cases blip", 0.29),
+        ("host:trialwatchtest.py --cases loss", 0.76),
+        ("host:trialwatchtest.py --cases promote", 0.18)]),
     ("host:f2fsckpttest.py", [
-        ("host:f2fsckpttest.py --count-only", 0.25),
-        ("host:f2fsckpttest.py --cut-mode plain", 0.40),
-        ("host:f2fsckpttest.py --cut-mode cfg", 0.40)]),
+        ("host:f2fsckpttest.py --count-only", 0.12),
+        ("host:f2fsckpttest.py --cut-mode plain", 0.46),
+        ("host:f2fsckpttest.py --cut-mode cfg", 0.46)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
