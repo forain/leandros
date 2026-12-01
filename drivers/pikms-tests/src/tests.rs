@@ -529,3 +529,140 @@ mod modeset {
         assert_eq!(last & 0x70, 0x20, "final chunk: NOSTART only (stop generated)");
     }
 }
+
+// ---- planes (overlay + cursor) ----
+
+mod planes {
+    use crate::plane::*;
+    use crate::regs::*;
+
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
+        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+    }
+
+    #[test]
+    fn cursor_unity_words_match_linux_gen6d() {
+        let r = req(fb(64, 64, true), 100, 50, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.phys), (100, 50, 64, 64, 0x1_2000_0000));
+        let w = encode(&r, &p, 5, 3);
+        // VALID | UNITY | NEXT 8 | ORDER ARGB | RGBA8888, premultiplied alpha, alpha mask NONE (ARGB)
+        assert_eq!(w[0], 0x4000_0000 | (8 << 24) | (1 << 15) | (2 << 13) | 7);
+        assert_eq!(w[1], (50 << 16) | 100);
+        assert_eq!(w[2], (1 << 29) | (0xfff << 4));
+        assert_eq!(w[3], (63 << 16) | 63);
+        assert_eq!(w[4], 0xc0c0_c0c0);
+        assert_eq!(w[5], (5 << 16) | (3 << 10) | 1);
+        assert_eq!(w[6], 0x2000_0000);
+        assert_eq!(w[7], 256);
+    }
+
+    #[test]
+    fn xrgb_uses_fixed_alpha_mask_and_plane_alpha_mixes_only_with_alpha() {
+        let r = req(fb(16, 16, false), 0, 0, 16, 16);
+        let p = place(&r, 640, 480).unwrap().unwrap();
+        assert_eq!(encode(&r, &p, 0, 0)[0] >> 18 & 3, 3);
+        let mut a = req(fb(16, 16, true), 0, 0, 16, 16);
+        a.alpha = 0x8000;
+        assert_eq!(encode(&a, &p, 0, 0)[2] & (1 << 28), 1 << 28);
+        let mut x = req(fb(16, 16, false), 0, 0, 16, 16);
+        x.alpha = 0x8000;
+        assert_eq!(encode(&x, &p, 0, 0)[2] & (1 << 28), 0);
+        assert_eq!(encode(&x, &p, 0, 0)[2] >> 4 & 0xfff, 0x800);
+        assert_eq!(encode(&x, &p, 0, 0)[2] >> 30, 1);
+        a.blend = 2; // pixel blend none -> fixed alpha mask
+        assert_eq!(encode(&a, &p, 0, 0)[0] >> 18 & 3, 3);
+        a.blend = 1; // coverage: no premult
+        assert_eq!(encode(&a, &p, 0, 0)[2] & (1 << 29), 0);
+    }
+
+    #[test]
+    fn clipping_moves_the_first_pixel_and_trims() {
+        let r = req(fb(64, 64, true), -10, -5, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (0, 0, 54, 59));
+        assert_eq!(p.phys, 0x1_2000_0000 + 5 * 256 + 10 * 4);
+        let r = req(fb(64, 64, true), 1900, 1070, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.phys), (1900, 1070, 20, 10, 0x1_2000_0000));
+        assert_eq!(place(&req(fb(64, 64, true), 1920, 0, 64, 64), 1920, 1080), Ok(None));
+        assert_eq!(place(&req(fb(64, 64, true), -64, 0, 64, 64), 1920, 1080), Ok(None));
+    }
+
+    #[test]
+    fn src_window_and_refusals() {
+        let mut r = req(fb(128, 128, false), 10, 10, 32, 16);
+        r.src = [8 << 16, 4 << 16, 32 << 16, 16 << 16];
+        let p = place(&r, 640, 480).unwrap().unwrap();
+        assert_eq!(p.phys, 0x1_2000_0000 + 4 * 512 + 8 * 4);
+        r.src[2] = 16 << 16; // 16 -> 32 wide: scaled
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::Scaled));
+        r.src = [0x8000, 0, 32 << 16, 16 << 16];
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::Fractional));
+        r.src = [120 << 16, 0, 32 << 16, 16 << 16];
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::OutsideFb));
+        let mut b = req(fb(16, 16, false), 0, 0, 16, 16);
+        b.fb.phys = 0x1_0000_0002;
+        assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+        b.fb.phys = 1 << 40;
+        assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+    }
+
+    #[test]
+    fn list_composition_and_reclaim_walk() {
+        let prim = [0x4800_8000u32 | 0x07, 0, 0, 0, 0xc0c0_c0c0, 0, 0, 0];
+        let r = req(fb(64, 64, true), 1, 2, 64, 64);
+        let e = encode(&r, &place(&r, 1920, 1080).unwrap().unwrap(), 0, 1);
+        let mut out = [0u32; LIST_MAX];
+        let (n, offs) = build_list(&mut out, &prim, &[None, Some(e), Some(e)]);
+        assert_eq!(n, 8 * 3 + 1);
+        assert_eq!(offs, [None, Some(8), Some(16)]);
+        assert_eq!(out[n - 1], CTL0_END);
+        assert_eq!(&out[8..16], &e);
+        // the primary here is not unity: it does not look like ours; fix it and walk
+        let mut p2 = prim;
+        p2[0] = e[0];
+        let (n2, _) = build_list(&mut out, &p2, &[None, Some(e), Some(e)]);
+        assert_eq!(our_list_len(&out[..n2]), Some(n2));
+        assert_eq!(our_list_len(&out[..n2 - 1]), None);
+        let (n3, _) = build_list(&mut out, &p2, &[None, None, None]);
+        assert_eq!(our_list_len(&out[..n3]), Some(9));
+        // a firmware-style 32-word entry is not ours
+        let mut fw = [0u32; 40];
+        fw[0] = 0x4000_0000 | (32 << 24) | (1 << 15);
+        assert_eq!(our_list_len(&fw), None);
+    }
+
+    #[test]
+    fn upm_sizes_match_linux_formula() {
+        // 1920x1080 XRGB, 2 lines: ((7680 + 62) / 32) * 32 = 7712; * 2 = 15424 -> 61 units
+        assert_eq!(upm_units(7680, 0), 61);
+        // 64x64 cursor: 288 * 2 = 576 -> 3 units
+        assert_eq!(upm_units(256, 0), 3);
+        assert_eq!(upm_units(7680, 3), 7712 * 16 / 256);
+    }
+
+    #[test]
+    fn upm_allocator_first_fit_handles_and_free() {
+        let mut u = UpmAlloc::new();
+        assert!(u.reserve(0, 100, 7));
+        let (a, ha) = u.alloc(61).unwrap();
+        assert_eq!((a, ha), (100, 0));
+        let (b, hb) = u.alloc(3).unwrap();
+        assert_eq!((b, hb), (161, 1));
+        u.free(a, ha);
+        assert_eq!(u.alloc(10), Some((100, 0)));
+        assert_eq!(u.alloc(UPM_UNITS), None);
+        // handle 7 stays reserved
+        let mut v = UpmAlloc::new();
+        v.reserve(0, 1, 0);
+        for h in 1..32u32 { assert_eq!(v.alloc(1).unwrap().1, h); }
+        assert_eq!(v.alloc(1), None);
+        // exhaustion by space
+        let mut w = UpmAlloc::new();
+        assert!(w.alloc(1000).is_some());
+        assert!(w.alloc(25).is_none());
+        assert!(w.alloc(24).is_some());
+    }
+}
