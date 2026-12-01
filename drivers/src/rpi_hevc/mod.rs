@@ -8,6 +8,7 @@ pub mod job;
 pub mod sand;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod stateless;
+pub mod sizing;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod selftest;
 
@@ -24,6 +25,7 @@ pub mod hw {
     use super::*;
     use crate::pci::serial_debug;
     use alloc::format;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use leandros_lib::mmio::{MmioRd, MmioWr};
     use mm::kva::{ioremap, CacheMode};
 
@@ -114,39 +116,87 @@ pub mod hw {
     use super::job::{Plan, RpiCmd};
 
     /// A physically contiguous, kernel-mapped (cacheable) buffer from the buddy allocator.
+    /// `len` is the usable size (page multiple); behind it sits a guard region (at least 64 KiB,
+    /// filled with a pattern) that the decoder must never touch: `guard_ok` checks it.
     pub struct DmaBuf {
         pub phys: usize,
         pub va: usize,
         pub order: usize,
         pub len: usize,
+        pub guard: usize,
+        pub name: &'static str,
     }
 
     impl DmaBuf {
-        /// Zeroed buffer of at least `len` bytes below `limit` (physical).
-        pub fn alloc(len: usize, limit: usize) -> Option<DmaBuf> {
-            let pages = (len + 4095) / 4096;
+        /// Zeroed buffer of at least `len` bytes below `limit` (physical), guarded.
+        pub fn alloc(len: usize, limit: usize) -> Option<DmaBuf> { Self::alloc_named(len, limit, "buf") }
+
+        pub fn alloc_named(len: usize, limit: usize, name: &'static str) -> Option<DmaBuf> {
+            let len = sizing::align_up(len.max(1), 4096);
+            let pages = (len + sizing::GUARD_MIN) / 4096;
             let order = pages.next_power_of_two().trailing_zeros() as usize;
             let phys = mm::buddy::alloc_below(order, limit)?;
             let va = mm::phys_to_virt(phys);
-            let len = 4096usize << order;
-            unsafe { core::ptr::write_bytes(va as *mut u8, 0, len); }
-            let b = DmaBuf { phys, va, order, len };
-            b.flush();
+            let guard = sizing::guard_len(4096usize << order, len);
+            unsafe {
+                core::ptr::write_bytes(va as *mut u8, 0, len);
+                sizing::fill_guard(core::slice::from_raw_parts_mut((va + len) as *mut u8, guard));
+            }
+            let b = DmaBuf { phys, va, order, len, guard, name };
+            crate::bcm2712_dma40::dcache_clean_inval(va, len + guard);
             Some(b)
         }
-        /// Clean+invalidate the whole buffer (CPU wrote it / CPU will read hardware output).
+        /// Clean+invalidate the usable part (CPU wrote it / CPU will read hardware output).
         pub fn flush(&self) { crate::bcm2712_dma40::dcache_clean_inval(self.va, self.len); }
+        /// True while the guard region still holds its pattern (reads memory, not the cache).
+        pub fn guard_ok(&self) -> bool {
+            if self.guard == 0 { return true; }
+            crate::bcm2712_dma40::dcache_clean_inval(self.va + self.len, self.guard);
+            sizing::guard_intact(unsafe { core::slice::from_raw_parts((self.va + self.len) as *const u8, self.guard) })
+        }
         pub fn free(self) { mm::buddy::free(self.phys, self.order); }
         pub fn bytes(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.va as *const u8, self.len) } }
         pub fn bytes_mut(&mut self) -> &mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.len) } }
+    }
+
+    /// Set after a DMA overrun or a decoder timeout (the hardware may still be writing): every
+    /// later job fails until reboot.
+    static DISABLED: AtomicBool = AtomicBool::new(false);
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn disabled() -> bool { DISABLED.load(Ordering::SeqCst) }
+
+    fn disable(msg: &str) {
+        DISABLED.store(true, Ordering::SeqCst);
+        if !REPORTED.swap(true, Ordering::SeqCst) { serial_debug(msg); }
+    }
+
+    /// Check every guard; on a hit log `[hevc] DMA overrun buffer=<name>` once and disable the decoder.
+    fn check_guards(b: &PicBufs) -> Result<(), RunError> {
+        for buf in [b.cmds, b.pu, b.coeff].into_iter().chain(b.extra.iter().copied()) {
+            if !buf.guard_ok() {
+                disable(&format!("[hevc] DMA overrun buffer={}\n", buf.name));
+                return Err(RunError::Overrun(buf.name));
+            }
+        }
+        Ok(())
     }
 
     #[derive(Debug)]
     pub enum RunError {
         Phase1Timeout(u32),
         Phase1Status(u32, u32, u32),
+        /// Phase 1 ran out of PU and/or coefficient space (the per-row stride limit): grow
+        /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
+        Exhausted { pu: bool, coeff: bool },
         Phase2Timeout(u32),
         Serror(u64),
+        /// A guard region was overwritten (the buffer name); the decoder is disabled until reboot.
+        Overrun(&'static str),
+        /// The decoder was disabled by an earlier overrun or timeout.
+        Disabled,
+        /// A buffer the hardware would write is missing or too small.
+        BadBuffer,
     }
 
     /// Mapped decoder block.
@@ -169,6 +219,8 @@ pub mod hw {
         pub mv_base: u64,
         pub col_base: u64,
         pub colmv_stride: u32,
+        /// Other hardware-written buffers (current frame, its MV buffer): guard-checked after each phase.
+        pub extra: &'a [&'a DmaBuf],
     }
 
     fn now_us() -> u64 { sched::monotonic_ns() / 1000 }
@@ -205,11 +257,19 @@ pub mod hw {
         }
 
         /// Run both phases for one picture. `plan.cmds` must already be in `b.cmds` (as `RpiCmd`).
+        /// After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
+        /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
+            if disabled() { return Err(RunError::Disabled); }
             let n = plan.cmds.len() as u32;
-            let ch = plan.ctb_height.max(1) as usize;
-            let pu_stride = ((b.pu.len / ch) & !63) as u32;
-            let coeff_stride = ((b.coeff.len / ch) & !63) as u32;
+            let ch = plan.ctb_height.max(1);
+            // The hardware limit: row r of each stream lives at base + r*stride and the decoder
+            // stops with an EXHAUSTED status when the row is full (Linux phase1_claimed).
+            let pu_stride = sizing::row_stride(b.pu.len, ch);
+            let coeff_stride = sizing::row_stride(b.coeff.len, ch);
+            if pu_stride == 0 || coeff_stride == 0 || b.out_y == 0 || b.out_c == 0 || (plan.mk_aux && b.mv_base == 0) {
+                return Err(RunError::BadBuffer);
+            }
             // Phase 1.
             self.addr(RPI_PUWBASE, b.pu.phys as u64);
             self.len(RPI_PUWSTRIDE, pu_stride);
@@ -219,11 +279,17 @@ pub mod hw {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
             if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) {
-                return Err(RunError::Phase1Timeout(self.r(RPI_STATUS)));
+                let st = self.r(RPI_STATUS);
+                disable("[hevc] phase 1 timeout: decoder disabled until reboot\n");
+                return Err(RunError::Phase1Timeout(st));
             }
+            check_guards(b)?;
             if let Some(s) = serror() { return Err(RunError::Serror(s)); }
             let (cfs, cfn, st) = (self.r(RPI_CFSTATUS), self.r(RPI_CFNUM), self.r(RPI_STATUS));
-            if cfs != cfn { return Err(RunError::Phase1Status(cfs, cfn, st)); }
+            if cfs != cfn {
+                let (pu, coeff) = (st & sizing::STATUS_PU_EXHAUSTED != 0, st & sizing::STATUS_COEFF_EXHAUSTED != 0);
+                return Err(if pu || coeff { RunError::Exhausted { pu, coeff } } else { RunError::Phase1Status(cfs, cfn, st) });
+            }
             // Phase 2.
             self.addr(RPI_PURBASE, b.pu.phys as u64);
             self.len(RPI_PURSTRIDE, pu_stride);
@@ -250,8 +316,11 @@ pub mod hw {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.a(RPI_NUMROWS, plan.ctb_height);
             if !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
-                return Err(RunError::Phase2Timeout(self.r(RPI_STATUS2)));
+                let st = self.r(RPI_STATUS2);
+                disable("[hevc] phase 2 timeout: decoder disabled until reboot\n");
+                return Err(RunError::Phase2Timeout(st));
             }
+            check_guards(b)?;
             if let Some(s) = serror() { return Err(RunError::Serror(s)); }
             Ok(())
         }
