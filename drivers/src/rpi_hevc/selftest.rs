@@ -1,7 +1,8 @@
 //! `hevc.test=<intra|ipp|bpyr|all>`: in-kernel decode of embedded x265 clips through hevcparse,
 //! the job builder and the hardware core, comparing per-frame Adler-32 of the de-SANDed NV12
 //! output with FFmpeg software decode (`framecrc`, files `testdata/*.crc`). Logs `[hevc] test ...`.
-use super::hw::{upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
+use super::hw::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
+use super::sizing;
 use super::job::{self, DpbEntry, Plan, Pps as JPps, Slice as JSlice, Sps as JSps};
 use crate::pci::serial_debug;
 use alloc::format;
@@ -17,11 +18,17 @@ pub const DMA_LIMIT: usize = 1 << 32;
 
 static SEQ: Mutex<Sequencer> = Mutex::new(Sequencer::new());
 
-struct Clip { name: &'static str, data: &'static [u8], crc: &'static str }
-const CLIPS: [Clip; 3] = [
-    Clip { name: "intra", data: include_bytes!("testdata/intra.hevc"), crc: include_str!("testdata/intra.crc") },
-    Clip { name: "ipp", data: include_bytes!("testdata/ipp.hevc"), crc: include_str!("testdata/ipp.crc") },
-    Clip { name: "bpyr", data: include_bytes!("testdata/bpyr.hevc"), crc: include_str!("testdata/bpyr.crc") },
+struct Clip { name: &'static str, data: &'static [u8], crc: &'static str, stress: bool }
+macro_rules! clip {
+    ($n:literal) => { Clip { name: $n, data: include_bytes!(concat!("testdata/", $n, ".hevc")), crc: include_str!(concat!("testdata/", $n, ".crc")), stress: false } };
+    (stress $n:literal) => { Clip { name: $n, data: include_bytes!(concat!("testdata/stress/", $n, ".hevc")), crc: include_str!(concat!("testdata/stress/", $n, ".crc")), stress: true } };
+}
+/// `hevc.test=all` runs the first three; `stress` the 1080p/2160p x265 clips (ctb 16/32/64, one
+/// high-bitrate); `full` both; or a clip name.
+const CLIPS: [Clip; 9] = [
+    clip!("intra"), clip!("ipp"), clip!("bpyr"),
+    clip!(stress "s1080c64"), clip!(stress "s1080c32"), clip!(stress "s1080c16"), clip!(stress "s1080hi"),
+    clip!(stress "s2160c64"), clip!(stress "s2160c32"),
 ];
 
 pub fn adler32(parts: &[&[u8]]) -> u32 {
@@ -31,7 +38,7 @@ pub fn adler32(parts: &[&[u8]]) -> u32 {
 }
 
 fn expected(crc: &str) -> Vec<u32> {
-    crc.lines().filter_map(|l| l.rsplit("0x").next().and_then(|h| u32::from_str_radix(h.trim(), 16).ok())).collect()
+    crc.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.rsplit("0x").next().and_then(|h| u32::from_str_radix(h.trim(), 16).ok())).collect()
 }
 
 struct Frame { buf: DmaBuf, mv: Option<DmaBuf> }
@@ -43,6 +50,9 @@ struct Ctx<'a> {
     cmds: DmaBuf,
     pu: DmaBuf,
     coeff: DmaBuf,
+    /// The hardware may still own the buffers (timeout/overrun): never hand them back to the allocator.
+    leak: bool,
+    exhausted: u32,
     pending: Vec<(Vec<u8>, hevcparse::SliceHeader, hevcparse::dpb::RefLists)>,
     pic_slot: u8,
     expect: Vec<u32>,
@@ -57,19 +67,27 @@ struct Ctx<'a> {
 fn align(x: u32, a: u32) -> u32 { (x + a - 1) / a * a }
 
 impl<'a> Ctx<'a> {
-    fn col_stride(&self) -> u32 { align(self.h, 64) * 3 / 2 * 128 }
-    fn frame_bytes(&self) -> usize { (align(self.w, 128) / 128) as usize * self.col_stride() as usize }
+    fn col_stride(&self) -> u32 { sizing::sand_col_stride(self.h) as u32 }
+    fn frame_bytes(&self) -> usize { sizing::sand_frame_bytes(self.w, self.h) }
+
+    /// Make `slot` at least `need` bytes (never shrinks); the hardware is idle here.
+    fn grow(slot: &mut DmaBuf, need: usize, name: &'static str) -> bool {
+        if slot.len >= need { return true; }
+        let Some(nb) = DmaBuf::alloc_named(need, DMA_LIMIT, name) else { return false };
+        core::mem::replace(slot, nb).free();
+        true
+    }
 
     fn ensure_frame(&mut self, slot: usize, mv: bool) -> bool {
         if self.frames.len() <= slot { self.frames.resize_with(slot + 1, || None); }
         if self.frames[slot].is_none() {
-            let Some(buf) = DmaBuf::alloc(self.frame_bytes(), DMA_LIMIT) else { return false };
+            let Some(buf) = DmaBuf::alloc_named(self.frame_bytes(), DMA_LIMIT, "frame") else { return false };
             self.frames[slot] = Some(Frame { buf, mv: None });
         }
         if mv {
-            let sz = (align(self.w, 64) * (align(self.h, 64) >> 4)) as usize;
+            let sz = job::sizing_colmv(self.w, self.h);
             if let Some(f) = self.frames[slot].as_mut() {
-                if f.mv.is_none() { f.mv = DmaBuf::alloc(sz, DMA_LIMIT); }
+                if f.mv.is_none() { f.mv = DmaBuf::alloc_named(sz, DMA_LIMIT, "mv"); }
                 return f.mv.is_some();
             }
         }
@@ -182,7 +200,10 @@ impl<'a> Ctx<'a> {
             Ok(p) => p,
             Err(e) => { serial_debug(&format!("[hevc] test: build_plan {:?}\n", e)); self.err = true; return; }
         };
-        if !upload_cmds(&mut self.cmds, &plan.cmds) { serial_debug("[hevc] test: cmd buffer too small\n"); self.err = true; return; }
+        let (pu_need, co_need) = sizing::pu_coeff_sizes(self.w, self.h);
+        let cmd_need = plan.cmds.len() * core::mem::size_of::<job::RpiCmd>() + 4096;
+        if !Self::grow(&mut self.pu, pu_need, "pu") || !Self::grow(&mut self.coeff, co_need, "coeff") || !Self::grow(&mut self.cmds, cmd_need, "cmds")
+            || !upload_cmds(&mut self.cmds, &plan.cmds) { serial_debug("[hevc] test: scratch alloc failed\n"); self.err = true; return; }
         let cs = self.col_stride();
         let hh = align(self.h, 64);
         let cur = self.frames[slot].as_ref().map(|f| (f.buf.phys as u64, f.mv.as_ref().map_or(0, |m| m.phys as u64))).unwrap_or((0, 0));
@@ -191,18 +212,34 @@ impl<'a> Ctx<'a> {
             if let Some(f) = f { refs[i] = (f.buf.phys as u64, f.buf.phys as u64 + hh as u64 * 128); }
         }
         let col = plan.dpbno_col.and_then(|s| self.frames.get(s)).and_then(|f| f.as_ref()).and_then(|f| f.mv.as_ref()).map_or(0, |m| m.phys as u64);
-        let bufs = PicBufs {
-            cmds: &self.cmds, pu: &self.pu, coeff: &self.coeff,
-            out_y: cur.0, out_c: cur.0 + hh as u64 * 128, luma_stride: cs, chroma_stride: cs,
-            refs, mv_base: if plan.mk_aux { cur.1 } else { 0 }, col_base: col, colmv_stride: align(self.w, 64),
-        };
-        match self.core.run(&plan, &bufs, self.serror) {
-            Ok(()) => {}
-            Err(e) => {
-                serial_debug(&format!("[hevc] test: run failed {:?} (cmds={} slices={} poc={})\n", e, plan.cmds.len(), jslices.len(), plan.currpoc));
-                self.err = true;
+        for attempt in 0..8 {
+            let mut extra: Vec<&DmaBuf> = Vec::new();
+            if let Some(f) = self.frames[slot].as_ref() { extra.push(&f.buf); if let Some(m) = f.mv.as_ref() { extra.push(m); } }
+            let bufs = PicBufs {
+                cmds: &self.cmds, pu: &self.pu, coeff: &self.coeff,
+                out_y: cur.0, out_c: cur.0 + hh as u64 * 128, luma_stride: cs, chroma_stride: cs,
+                refs, mv_base: if plan.mk_aux { cur.1 } else { 0 }, col_base: col, colmv_stride: sizing::colmv_stride(self.w) as u32,
+                extra: &extra,
+            };
+            match self.core.run(&plan, &bufs, self.serror) {
+                Ok(()) => break,
+                Err(RunError::Exhausted { pu, coeff }) if attempt < 7 => {
+                    // As Linux: grow the exhausted stream(s) one step and run phase 1 again.
+                    self.exhausted += 1;
+                    let (np, nc) = (sizing::next_size(self.pu.len), sizing::next_size(self.coeff.len));
+                    let ok = (!pu || (np <= sizing::SCRATCH_MAX && Self::grow(&mut self.pu, np, "pu")))
+                        && (!coeff || (nc <= sizing::SCRATCH_MAX && Self::grow(&mut self.coeff, nc, "coeff")));
+                    if !ok { serial_debug("[hevc] test: scratch limit reached\n"); self.err = true; break; }
+                }
+                Err(e) => {
+                    serial_debug(&format!("[hevc] test: run failed {:?} (cmds={} slices={} poc={})\n", e, plan.cmds.len(), jslices.len(), plan.currpoc));
+                    if matches!(e, RunError::Phase1Timeout(_) | RunError::Phase2Timeout(_) | RunError::Overrun(_)) { self.leak = true; }
+                    self.err = true;
+                    break;
+                }
             }
         }
+        if self.leak { core::mem::forget(src); return; }
         src.free();
     }
 
@@ -228,9 +265,9 @@ impl<'a> Ctx<'a> {
 }
 
 fn run_clip(core: &Core, serror: SerrorCheck, clip: &Clip) -> (usize, usize) {
-    let (Some(cmds), Some(pu), Some(coeff)) = (DmaBuf::alloc(1 << 20, DMA_LIMIT), DmaBuf::alloc(1 << 20, DMA_LIMIT), DmaBuf::alloc(1 << 22, DMA_LIMIT))
+    let (Some(cmds), Some(pu), Some(coeff)) = (DmaBuf::alloc_named(1 << 20, DMA_LIMIT, "cmds"), DmaBuf::alloc_named(1 << 16, DMA_LIMIT, "pu"), DmaBuf::alloc_named(1 << 16, DMA_LIMIT, "coeff"))
     else { serial_debug("[hevc] test: out of DMA memory\n"); return (0, 0) };
-    let mut c = Ctx { core, serror, frames: Vec::new(), cmds, pu, coeff, pending: Vec::new(), pic_slot: 0, expect: expected(clip.crc),
+    let mut c = Ctx { core, serror, frames: Vec::new(), cmds, pu, coeff, leak: false, exhausted: 0, pending: Vec::new(), pic_slot: 0, expect: expected(clip.crc),
         out_n: 0, ok: 0, bad: 0, w: 0, h: 0, err: false };
     let mut seq = SEQ.lock();
     seq.reset();
@@ -253,9 +290,15 @@ fn run_clip(core: &Core, serror: SerrorCheck, clip: &Clip) -> (usize, usize) {
     let _ = seq.finish();
     while let Some(o) = seq.dpb.pop_output() { if c.err { break } c.emit(o.slot as usize, o.poc); }
     let r = (c.ok, c.bad + if c.err { 1 } else { 0 });
-    serial_debug(&format!("[hevc] test clip={} frames_ok={} bad={} out={}/{} err={}\n", clip.name, c.ok, c.bad, c.out_n, c.expect.len(), c.err as u8));
-    for f in c.frames.drain(..).flatten() { f.buf.free(); if let Some(m) = f.mv { m.free(); } }
-    c.cmds.free(); c.pu.free(); c.coeff.free();
+    serial_debug(&format!("[hevc] test clip={} {}x{} frames_ok={} bad={} out={}/{} err={} exhausted_retries={} pu={} coeff={} guard_hit={}\n", clip.name, c.w, c.h,
+        c.ok, c.bad, c.out_n, c.expect.len(), c.err as u8, c.exhausted, c.pu.len, c.coeff.len, super::hw::disabled() as u8));
+    if c.leak {
+        for f in c.frames.drain(..).flatten() { core::mem::forget(f); }
+        core::mem::forget(c);
+    } else {
+        for f in c.frames.drain(..).flatten() { f.buf.free(); if let Some(m) = f.mv { m.free(); } }
+        c.cmds.free(); c.pu.free(); c.coeff.free();
+    }
     r
 }
 
@@ -263,7 +306,8 @@ pub fn run(which: &str, serror: SerrorCheck) {
     let Some(core) = Core::map() else { serial_debug("[hevc] test: map failed\n"); return };
     core.reset_irq();
     for clip in CLIPS.iter() {
-        if which != "all" && which != "1" && which != clip.name { continue; }
+        let sel = match which { "all" | "1" => !clip.stress, "stress" => clip.stress, "full" => true, n => n == clip.name };
+        if !sel { continue; }
         let (ok, bad) = run_clip(&core, serror, clip);
         if bad != 0 { serial_debug(&format!("[hevc] test stopped after {} (ok={} bad={})\n", clip.name, ok, bad)); break; }
     }
