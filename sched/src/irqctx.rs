@@ -126,12 +126,24 @@ pub fn has_task() -> bool {
     unsafe { !(*core::ptr::addr_of!(crate::CURRENT_CTX))[c].is_null() }
 }
 
-/// Why sleeping is not allowed right now, or `None` when it is.
+/// Why sleeping is not allowed right now, or `None` when it is. A held plain
+/// `spin::Mutex` counts (see [`hard_forbidden_reason`] for the contexts where
+/// a park is actually impossible).
 pub fn sleep_forbidden_reason() -> Option<&'static str> {
+    if let Some(r) = hard_forbidden_reason() { return Some(r); }
+    if crate::spinheld::held() != 0 { return Some("holding a spin::Mutex"); }
+    None
+}
+
+/// Contexts where parking the task cannot work at all (IRQ, no task, a
+/// `KSpinLock`/tracked lock/preempt-off section). A held plain `spin::Mutex`
+/// is NOT one of them: the scheduler carries the held count with the task
+/// across the switch (`spinheld::switch_out/in`), so a park is safe for the
+/// parking task, and (as in Linux) merely a bug to be reported.
+fn hard_forbidden_reason() -> Option<&'static str> {
     if in_interrupt() { return Some("in IRQ context"); }
     if !has_task() { return Some("no current task (boot/scheduler context)"); }
     if atomic_depth() != 0 { return Some("holding a KSpinLock"); }
-    if crate::spinheld::held() != 0 { return Some("holding a spin::Mutex"); }
     if crate::preempt_disabled() { return Some("preemption disabled"); }
     if crate::lockwatch::as_busy_held_here() { return Some("address-space busy flag"); }
     let me = cpu();
@@ -185,10 +197,21 @@ pub fn sleep_violations() -> u32 { DETECTIONS.load(Ordering::Relaxed) }
 
 /// Check that the caller may sleep. Returns true if it may. Otherwise logs
 /// `[KSYNC] sleep in atomic context (<reason>) at <file>:<line>` once per
-/// call site and returns false; the caller must then not park (the ksync
-/// primitives fall back to spinning).
+/// call site. Returns false where parking is impossible (IRQ, KSpinLock,
+/// tracked lock, preempt-off, boot): the ksync primitives then spin. A held
+/// plain `spin::Mutex` only warns and returns true (sleep anyway, as Linux).
 #[track_caller]
 pub fn might_sleep() -> bool {
+    // Linux semantics for a plain spin::Mutex holder: report once per call
+    // site (Linux's "BUG: sleeping function called from invalid context"),
+    // then sleep anyway. The old fallback spun instead, which deadlocks
+    // whenever the awaited event needs a task to run on this CPU and was only
+    // ever rescued by the hardware watchdog.
+    if hard_forbidden_reason().is_none() && crate::spinheld::held() != 0 {
+        DETECTIONS.fetch_add(1, Ordering::Relaxed);
+        report_once(core::panic::Location::caller(), "holding a spin::Mutex", "sleeping anyway");
+        return true;
+    }
     match sleep_forbidden_reason() {
         None => true,
         Some(reason) => {
@@ -196,26 +219,33 @@ pub fn might_sleep() -> bool {
             // waiting works (the scheduler is not running yet); not a bug.
             if !has_task() && !in_interrupt() { return false; }
             DETECTIONS.fetch_add(1, Ordering::Relaxed);
-            let loc = core::panic::Location::caller();
-            let key = loc as *const _ as usize;
-            for s in REPORTED.iter() {
-                let v = s.load(Ordering::Relaxed);
-                if v == key { return false; }
-                if v == 0 {
-                    if s.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                        raw_log("[KSYNC] sleep in atomic context (");
-                        raw_log(reason);
-                        raw_log(") at ");
-                        raw_log(loc.file());
-                        raw_log(":");
-                        raw_dec(loc.line() as u64);
-                        raw_log("; spinning instead\n");
-                        return false;
-                    }
-                    if s.load(Ordering::Relaxed) == key { return false; }
-                }
-            }
+            report_once(core::panic::Location::caller(), reason, "spinning instead");
             false
+        }
+    }
+}
+
+/// Log `[KSYNC] sleep in atomic context (<reason>) at <file>:<line>; <action>`
+/// once per call site.
+fn report_once(loc: &'static core::panic::Location<'static>, reason: &str, action: &str) {
+    let key = loc as *const _ as usize;
+    for s in REPORTED.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == key { return; }
+        if v == 0 {
+            if s.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                raw_log("[KSYNC] sleep in atomic context (");
+                raw_log(reason);
+                raw_log(") at ");
+                raw_log(loc.file());
+                raw_log(":");
+                raw_dec(loc.line() as u64);
+                raw_log("; ");
+                raw_log(action);
+                raw_log("\n");
+                return;
+            }
+            if s.load(Ordering::Relaxed) == key { return; }
         }
     }
 }

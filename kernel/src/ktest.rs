@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 11] = ["irqctx", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 9] = ["sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
+const EXTRA: [&str; 10] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -83,6 +83,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
     for n in names {
         let t = match n {
             "irqctx" => t_irqctx(),
+            "ksyncsleep" => t_ksyncsleep(),
             "sync" => t_sync(),
             "kthread" => t_kthread(),
             "workqueue" => t_workqueue(),
@@ -243,6 +244,55 @@ fn t_irqctx() -> T {
     sched::preempt_disable();
     t.check(irqctx::sleep_forbidden_reason() == Some("preemption disabled"), "preempt_disable forbids sleeping");
     sched::preempt_enable();
+    t
+}
+
+// ── ksyncsleep ──────────────────────────────────────────────────────────────
+
+static KS_DONE: AtomicU32 = AtomicU32::new(0);
+static KS_COMP: KCompletion = KCompletion::new();
+static KS_WQ: KWaitQueue = KWaitQueue::new();
+static KS_SEM: KSemaphore = KSemaphore::new(0);
+
+extern "C" fn ks_irq_cb(_c: usize) {
+    KS_DONE.store(1, Ordering::Release);
+    KS_COMP.complete();
+    KS_SEM.up();
+    KS_WQ.wake_all();
+}
+
+/// A wait on an IRQ-driven completion made while holding a plain
+/// `spin::Mutex` (the "sleep in atomic context" fallback) must complete when
+/// the IRQ fires, not spin until the hardware watchdog. Each wait has a 2 s
+/// ceiling only so a regression fails instead of hanging; the completion
+/// itself arrives after 20 ms.
+fn t_ksyncsleep() -> T {
+    let mut t = T::new("ksyncsleep");
+    static M: spin::Mutex<u32> = spin::Mutex::new(0);
+    let v0 = irqctx::sleep_violations();
+    for round in 0..3 {
+        KS_DONE.store(0, Ordering::Release);
+        let tm = HrTimer::new(ks_irq_cb, 0, TimerMode::Irq);
+        let g = M.lock();
+        let t0 = now();
+        tm.start(20_000_000, 0);
+        let ok = match round {
+            0 => KS_COMP.wait_timeout(2_000_000_000),
+            1 => KS_SEM.down_timeout(2_000_000_000),
+            _ => KS_WQ.wait_event_timeout(|| KS_DONE.load(Ordering::Acquire) != 0, 2_000_000_000),
+        };
+        let dt = now() - t0;
+        let held = sched::spinheld::held();
+        drop(g);
+        t.check(ok, &format!("round {}: IRQ completion seen under a spin::Mutex ({} ms)", round, dt / 1_000_000));
+        t.check(dt < 1_500_000_000, &format!("round {}: woke on the IRQ, not the ceiling ({} ms)", round, dt / 1_000_000));
+        t.check(held >= 1, "spin::Mutex still counted as held after the wait");
+        tm.cancel();
+        // Drain a stale grant before the next round.
+        while KS_SEM.try_down() {}
+    }
+    t.check(irqctx::sleep_violations() >= v0 + 3, "each wait under the spin::Mutex was detected and counted");
+    t.check(irqctx::can_sleep() && sched::spinheld::held() == 0, "released: may sleep again, held count back to 0");
     t
 }
 
