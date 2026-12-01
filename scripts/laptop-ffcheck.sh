@@ -19,7 +19,7 @@ cleanup() {
   $RM run 'for p in /proc/[0-9]*; do k=$(cat $p/comm 2>/dev/null); case "$k" in *irefox*|*Content*|RDD*|Socket*|Utility*|Privileged*|WebExt*|Isolated*|forkserver) kill -9 ${p#/proc/} 2>/dev/null;; esac; done; rm -f /usr/lib/firefox/defaults/pref/zz-lapff.js /usr/lib/firefox/lapff.cfg' >/dev/null 2>&1
 }
 trap cleanup EXIT
-bash "$REPO/scripts/desktop-login.sh" "$CREDS" --wait 90 >"$OUT/login.txt" 2>&1; tail -n 2 "$OUT/login.txt" | grep -vi pass
+GREETD_SOCK=${GREETD_SOCK:-$($RM run "ls /run/user/*/greetd-*.sock 2>/dev/null" | tr -d "\r" | head -n 1)} bash "$REPO/scripts/desktop-login.sh" "$CREDS" --wait 90 >"$OUT/login.txt" 2>&1; tail -n 2 "$OUT/login.txt" | grep -vi pass
 [ -f "$OUT/lapff-h264.mp4" ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 8 -c:v libx264 -profile:v high -pix_fmt yuv420p -g 30 "$OUT/lapff-h264.mp4"
 $RM push "$OUT/lapff-h264.mp4" /tmp/lapff-h264.mp4 >/dev/null || { echo FAIL push video; exit 1; }
 $RM push "$T/vid.html" /tmp/lapff-vid.html >/dev/null; $RM push "$T/lapff.cfg" /usr/lib/firefox/lapff.cfg >/dev/null
@@ -28,9 +28,9 @@ $RM run 'rm -rf /tmp/lapff; mkdir -p /tmp/lapff; chmod 777 /tmp/lapff; chmod 644
  su leandro -c "env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 MOZ_CRASHREPORTER_DISABLE=1 MOZ_LOG=FFmpegVideo:5,PlatformDecoderModule:5,Dmabuf:3 MOZ_LOG_FILE=/tmp/lapff/moz.log nohup firefox file:///tmp/lapff-vid.html > /tmp/lapff/ff.log 2>&1 < /dev/null &"
  t=0; while [ $t -lt '"$WAIT"' ]; do grep -q "^LAPFF-END\|^LAPFF-SNAP-ERR" /tmp/lapff/ff.log 2>/dev/null && break; sleep 3; t=$((t+3)); done
  for p in /proc/[0-9]*; do c=$(cat $p/comm 2>/dev/null); case "$c" in *irefox*|*Content*|RDD*|Socket*|Utility*|Privileged*|WebExt*|Isolated*|forkserver|GPU*) echo "== ${p#/proc/} $c"; for tk in $p/task/*; do echo "  ${tk##*/} $(cat $tk/comm 2>/dev/null) wchan=$(cat $tk/wchan 2>/dev/null) sc=$(cat $tk/syscall 2>/dev/null | cut -c1-60)"; done;; esac; done > /tmp/lapff/threads.txt 2>&1
- for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = RDD ] && grep -c iHD_drv $p/maps; done > /tmp/lapff/rdd-ihd.txt 2>&1
- cp /tmp/lapff/ff.log /tmp/lapff/ff.copy' >/dev/null 2>&1
-$RM pull /tmp/lapff/ff.copy "$OUT/ff.log" >/dev/null 2>&1; $RM pull /tmp/lapff/moz.log "$OUT/moz.log" >/dev/null 2>&1
+ for p in /proc/[0-9]*; do case "$(cat $p/comm 2>/dev/null)" in RDD*) echo "iHD maps $(grep -c iHD_drv $p/maps) renderD fds $(ls -l $p/fd 2>/dev/null | grep -c renderD)";; esac; done > /tmp/lapff/rdd-ihd.txt 2>&1
+ cat /tmp/lapff/moz.log* > /tmp/lapff/moz.all 2>/dev/null; cp /tmp/lapff/ff.log /tmp/lapff/ff.copy' >/dev/null 2>&1
+$RM pull /tmp/lapff/ff.copy "$OUT/ff.log" >/dev/null 2>&1; $RM pull /tmp/lapff/moz.all "$OUT/moz.log" >/dev/null 2>&1
 $RM pull /tmp/lapff/threads.txt "$OUT/threads.txt" >/dev/null 2>&1; $RM pull /tmp/lapff/rdd-ihd.txt "$OUT/rdd-ihd.txt" >/dev/null 2>&1
 echo "out: $OUT"
 grep -a "^LAPFF-SNAP\|^LAPFF-FEATURES\|^LAPFF-ADAPTER\|^LAPFF-ERR" "$OUT/ff.log" | cut -c1-600

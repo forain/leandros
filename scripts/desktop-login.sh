@@ -52,7 +52,7 @@ if [[ "$(have)" == *cosmic-comp*cosmic-panel* ]]; then
     exit 0
 fi
 
-pwsrc | $REMOTE run "/bin/greetd-login --user $user"
+pwsrc | $REMOTE run "/bin/greetd-login --user $user ${GREETD_SOCK:+--sock $GREETD_SOCK}"
 
 for ((i = 0; i < wait_s; i += 3)); do
     sleep 3
