@@ -32,6 +32,8 @@ pub mod dlist;
 pub mod edid;
 pub mod hdmi;
 pub mod hdmi_phy;
+mod hotplug;
+pub mod hpd;
 pub mod hvs;
 mod modeset;
 pub mod plane;
@@ -339,6 +341,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     if level >= 2 {
         proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
         modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
+        hotplug::start(cmdline, hd);
     }
     if let Some(v) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("pi.kms.planetest=")) {
         let delay: u64 = v.parse().unwrap_or(40);
@@ -510,6 +513,7 @@ extern "C" fn tick(_ctx: usize) {
 /// kexec stop hook: the firmware list back on screen, then (once it has surely latched) our
 /// lists refilled with the firmware's free-space pattern; the pixelvalve interrupt mask restored.
 fn quiesce() -> bool {
+    hotplug::stop_for_kexec();
     modeset::restore_boot();
     let was = ACTIVE.load(Ordering::Acquire);
     restore();

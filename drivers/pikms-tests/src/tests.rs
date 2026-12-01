@@ -666,3 +666,81 @@ mod planes {
         assert!(w.alloc(24).is_some());
     }
 }
+
+#[cfg(test)]
+mod hpd_tests {
+    use crate::hpd::*;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn first_sample_is_silent_and_disconnected_stays_quiet() {
+        let mut h = Hpd::new();
+        assert_eq!(h.feed(false, 0), Out::Initial { connected: false });
+        for i in 1..200u64 { assert_eq!(h.feed(false, i * 100 * MS), Out::None); }
+        assert_eq!(h.connected(), Some(false));
+    }
+
+    #[test]
+    fn glitch_shorter_than_debounce_is_ignored() {
+        let mut h = Hpd::new();
+        h.feed(true, 0);
+        assert_eq!(h.feed(false, 100 * MS), Out::None);
+        assert_eq!(h.feed(false, 200 * MS), Out::None); // only 100 ms old
+        assert_eq!(h.feed(true, 300 * MS), Out::None);
+        assert_eq!(h.connected(), Some(true));
+    }
+
+    #[test]
+    fn change_must_hold_then_fires_once_with_uevent() {
+        let mut h = Hpd::new();
+        h.feed(false, 0);
+        assert_eq!(h.feed(true, 1000 * MS), Out::None);
+        assert_eq!(h.feed(true, 1100 * MS), Out::None);
+        assert_eq!(h.feed(true, 1200 * MS), Out::Changed { connected: true, uevent: true });
+        assert_eq!(h.feed(true, 1300 * MS), Out::None);
+        assert_eq!(h.feed(false, 5000 * MS), Out::None);
+        assert_eq!(h.feed(false, 5200 * MS), Out::Changed { connected: false, uevent: true });
+    }
+
+    #[test]
+    fn flapping_port_is_storm_limited_then_recovers() {
+        let mut h = Hpd::new();
+        h.feed(false, 0);
+        let mut t = 0u64;
+        let mut uev = 0;
+        let mut ch = 0;
+        let mut level = false;
+        for _ in 0..20 {
+            level = !level;
+            for _ in 0..3 { // 300 ms per state: each flip confirms
+                t += 100 * MS;
+                if let Out::Changed { uevent, .. } = h.feed(level, t) { ch += 1; if uevent { uev += 1; } }
+            }
+        }
+        assert!(ch >= 10);
+        assert!(uev < ch && uev <= STORM_MAX - 1, "uevents {} changes {}", uev, ch);
+        assert!(h.storming && h.suppressed > 0);
+        // quiet for a whole window: no longer storming, next real change raises its uevent
+        t += STORM_WINDOW_NS + 1;
+        h.feed(level, t);
+        assert!(!h.storming);
+        level = !level;
+        let mut got = None;
+        for _ in 0..4 { t += 100 * MS; if let Out::Changed { uevent, .. } = h.feed(level, t) { got = Some(uevent); } }
+        assert_eq!(got, Some(true));
+    }
+
+    #[test]
+    fn port1_exerciser_actions() {
+        let c = Out::Changed { connected: true, uevent: true };
+        let d = Out::Changed { connected: false, uevent: true };
+        assert_eq!(port1_action(c, false, true), Port1::BringUp);
+        assert_eq!(port1_action(c, false, false), Port1::Idle);
+        assert_eq!(port1_action(c, true, true), Port1::Idle);
+        assert_eq!(port1_action(d, true, true), Port1::TearDown);
+        assert_eq!(port1_action(d, false, true), Port1::Idle);
+        assert_eq!(port1_action(Out::Initial { connected: false }, false, true), Port1::Idle);
+        assert_eq!(port1_action(Out::Initial { connected: true }, false, true), Port1::BringUp);
+        assert_eq!(port1_action(Out::None, true, true), Port1::Idle);
+    }
+}
