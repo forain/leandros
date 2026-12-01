@@ -8,6 +8,12 @@ pub mod regs;
 #[path = "../../../../drivers/src/rpi_hevc/job.rs"]
 pub mod job;
 #[allow(dead_code)]
+#[path = "../../../../drivers/src/rpi_hevc/sizing.rs"]
+pub mod sizing;
+#[allow(dead_code)]
+#[path = "../../../../drivers/src/rpi_hevc/sand.rs"]
+pub mod sand;
+#[allow(dead_code)]
 #[path = "../../../../drivers/src/rpi_hevc/front.rs"]
 pub mod front;
 use super::common::Rng;

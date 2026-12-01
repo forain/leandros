@@ -7,6 +7,9 @@ pub mod regs;
 pub mod job;
 #[cfg(feature = "rpi-hevc")]
 pub mod front;
+pub mod sand;
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
+pub mod stateless;
 pub mod sizing;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod selftest;
@@ -90,27 +93,40 @@ pub mod hw {
         if let Some(which) = test { super::selftest::run(which, serror_check); }
     }
 
-    /// Production bring-up for the V4L2 front-end: firmware clock 11 on at its maximum rate, block mapped,
-    /// interrupt delivery off (polled). `hhdm` = the higher-half direct-map offset.
-    pub fn bring_up(hhdm: usize) -> Option<Core> {
+    /// Bring the decoder up for a front-end (shared by the stateless and the stateful nodes): firmware
+    /// clock on at max rate, mailbox mapped, completion interrupt (SPI 98) when the line can be
+    /// requested, else sleeping polls. Done once; later calls only map another handle on the same block.
+    pub fn bring_up(serror_check: SerrorCheck) -> Option<Core> {
+        let mut up = UP.lock();
+        if let Some(irq) = *up {
+            let mut c = Core::map()?;
+            c.sleepy = true;
+            c.irq = irq;
+            return Some(c);
+        }
+        let hhdm = mm::phys_to_virt(0);
         let mbox = ioremap(crate::rpi_mailbox::MBOX_BASE_PHYS as u64, 0x40, CacheMode::Uncached)?;
         crate::rpi_mailbox::set_mbox_virt(mbox);
         let maxr = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]);
-        fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1])?;
-        if let Some(m) = maxr { let _ = fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]); }
-        let c = Core::map()?;
-        c.reset_irq();
-        let mut c = c;
-        c.sleepy = true;
-        INTC_VA.store(c.intc, Ordering::Release);
-        // Completion interrupt: the EN bits are already set by `reset_irq`; the line is level high.
+        let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]);
+        let set = maxr.and_then(|m| fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]));
+        serial_debug(&format!("[hevc] v4l2 bring-up clk11 max={:x?} set_on={:x?} set_rate={:x?}\n", maxr, on, set));
+        let mut core = Core::map()?;
+        let ver = rd(core.hevc, RPI_VERSION as usize);
+        if let Some(syn) = serror_check() { serial_debug(&format!("[hevc] v4l2 bring-up serror syn=0x{:016x}\n", syn)); return None; }
+        serial_debug(&format!("[hevc] v4l2 bring-up version=0x{:08x}\n", ver));
+        core.reset_irq();
+        core.sleepy = true;
+        INTC_VA.store(core.intc, Ordering::Release);
+        // The EN bits are already set by `reset_irq`; the line is level high.
         if crate::irq::request_irq(crate::irq::IrqSource::Line(32 + SPI), hevc_isr, 0).is_ok() {
-            c.irq = true;
+            core.irq = true;
             serial_debug("[hevc] completion by IRQ (SPI 98)\n");
         } else {
             serial_debug("[hevc] no IRQ line, sleeping poll\n");
         }
-        Some(c)
+        *up = Some(core.irq);
+        Some(core)
     }
 
     // ------------------------------------------------------------------------------------
@@ -216,6 +232,10 @@ pub mod hw {
     /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.
     static PENDING: AtomicU32 = AtomicU32::new(0);
     static INTC_VA: AtomicUsize = AtomicUsize::new(0);
+    /// `Some(irq)` once brought up.
+    static UP: spin::Mutex<Option<bool>> = spin::Mutex::new(None);
+    /// One decode job on the block at a time, whichever front-end submits it.
+    static JOB: spin::Mutex<()> = spin::Mutex::new(());
     static WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
 
     extern "C" fn hevc_isr(_ctx: usize) -> crate::irq::IrqReturn {
@@ -297,6 +317,7 @@ pub mod hw {
         /// After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
         /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
+            let _job = JOB.lock();
             if disabled() { return Err(RunError::Disabled); }
             let n = plan.cmds.len() as u32;
             let ch = plan.ctb_height.max(1);

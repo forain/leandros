@@ -145,7 +145,7 @@ static STREAMING: VdecStream = VdecStream;
 impl M2mDriver for VdecStream {
     fn driver(&self) -> &'static str { "vdec-test" }
     fn card(&self) -> &'static str { "vdec-test streaming decoder" }
-    fn bus_info(&self) -> &'static str { "platform:vdec-test-stream" }
+    fn bus(&self) -> &'static str { "platform:vdec-test-stream" }
     fn stateless(&self) -> bool { false }
     fn coded_fourcc(&self) -> u32 { STATEFUL.coded_fourcc() }
     fn coded_desc(&self) -> &'static str { "vdec-test stream" }

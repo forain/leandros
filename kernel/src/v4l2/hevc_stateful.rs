@@ -1,6 +1,6 @@
 //! `rpi-hevc-dec`: the Pi 5 HEVC decoder as a Linux-style STATEFUL V4L2 decoder.
 //!
-//! /dev/video19: OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12 (the
+//! /dev/video20 (the stateless node keeps Linux's /dev/video19): OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12 (the
 //! decoder block writes SAND128 column layout, converted per frame). That is what FFmpeg's
 //! `hevc_v4l2m2m` and Firefox's V4L2 probe need. The protocol (header parse -> SOURCE_CHANGE,
 //! drain, dynamic resolution change, seek) lives in `m2m.rs`; here are the codec and the hardware.
@@ -57,7 +57,7 @@ fn ensure_hw() -> bool {
     let mut g = HW.lock();
     if g.is_some() { return true; }
     if HW_FAILED.load(Ordering::Relaxed) { return false; }
-    match drivers::rpi_hevc::hw::bring_up(mm::phys_to_virt(0)) {
+    match drivers::rpi_hevc::hw::bring_up(arch_aarch64::exception::serror_checkpoint) {
         Some(core) => { *g = Some(Shared { core, cmds: None, pu: None, coeff: None }); true }
         None => { HW_FAILED.store(true, Ordering::Relaxed); false }
     }
@@ -301,7 +301,7 @@ static HEVC: HevcDec = HevcDec;
 impl M2mDriver for HevcDec {
     fn driver(&self) -> &'static str { "rpi-hevc-dec" }
     fn card(&self) -> &'static str { "rpi-hevc-dec (stateful)" }
-    fn bus_info(&self) -> &'static str { "platform:rpi-hevc-dec" }
+    fn bus(&self) -> &'static str { "platform:rpi-hevc-dec" }
     fn stateless(&self) -> bool { false }
     fn coded_fourcc(&self) -> u32 { u32::from_le_bytes(*b"HEVC") }
     fn coded_desc(&self) -> &'static str { "HEVC" }
@@ -324,5 +324,5 @@ pub(super) fn init(_port: u32) {
     let off = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.v4l2=0");
     if off { return; }
     m2m::register(DEV_HEVC_SF, &HEVC);
-    register_node("/dev/video19", DEV_HEVC_SF, VIDEO_MAJOR, 19);
+    register_node("/dev/video20", DEV_HEVC_SF, VIDEO_MAJOR, 20);
 }

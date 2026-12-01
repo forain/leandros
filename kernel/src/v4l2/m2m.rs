@@ -71,6 +71,7 @@ const WHICH_DEF_VAL: u32 = 0x0F00_0000;
 const CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
 const CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
 const CTRL_FLAG_HAS_PAYLOAD: u32 = 0x100;
+const CTRL_FLAG_DYNAMIC_ARRAY: u32 = 0x800;
 const ERANGE: isize = -34;
 
 pub(crate) const FOURCC_NV12: u32 = 0x3231_564E;
@@ -116,11 +117,40 @@ pub(crate) trait M2mDriver: Sync {
     /// The compound control carrying per-request parameters (stateless).
     fn params_ctrl(&self) -> u32 { 0 }
     /// `bus_info` of VIDIOC_QUERYCAP.
-    fn bus_info(&self) -> &'static str { if self.stateless() { "platform:vdec-test-stateless" } else { "platform:vdec-test" } }
+    fn bus(&self) -> &'static str { if self.stateless() { "platform:vdec-test-stateless" } else { "platform:vdec-test" } }
     /// A real decoder: coded bytes in, frames out later and in display order (see [`StreamDec`]).
     fn streaming(&self) -> bool { false }
     /// A fresh decode session for one open (only called when `streaming()`).
     fn open_stream(&self) -> Option<Box<dyn StreamDec>> { None }
+    /// First open of the node: bring hardware up. An errno (negative) fails the open.
+    fn open(&self) -> Result<(), isize> { Ok(()) }
+    /// A context closed or its CAPTURE buffers were freed: drop per-open decoder state.
+    fn release(&self, _open: u32) {}
+    /// CAPTURE pixel formats, preferred first: (fourcc, description).
+    fn cap_formats(&self) -> &'static [(u32, &'static str)] { &[(FOURCC_NV12, "Y/UV 4:2:0")] }
+    /// CAPTURE layout for one of `cap_formats`: (bytesperline, sizeimage, width, height).
+    fn cap_layout_for(&self, _fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) { self.cap_layout(w, h) }
+    /// The driver decodes whole requests itself through `decode` (stateless hardware decoders).
+    fn hooked(&self) -> bool { false }
+    /// Decode one request into the CAPTURE buffer; false = the frame failed.
+    fn decode(&self, _j: &mut DecodeJob) -> bool { false }
+}
+
+/// One request of a `hooked` stateless decoder.
+pub(crate) struct DecodeJob<'a> {
+    pub open: u32,
+    /// OUTPUT buffer payload.
+    pub src: &'a [u8],
+    /// Controls of the request over the context's current values.
+    pub ctrls: &'a [(u32, Vec<u8>)],
+    pub cap_idx: usize,
+    /// Timestamp (ns) of the frame each CAPTURE buffer last held, by index.
+    pub cap_ts: &'a [u64],
+    pub dst: &'a mut [u8],
+    pub fourcc: u32,
+    pub bpl: u32,
+    pub w: u32,
+    pub h: u32,
 }
 
 /// What a streaming decoder reports for one chunk of coded bytes.
@@ -152,9 +182,14 @@ pub(crate) trait StreamDec: Send {
     fn drop_output(&mut self);
 }
 
+
+impl DecodeJob<'_> {
+    pub fn ctrl(&self, id: u32) -> Option<&[u8]> { self.ctrls.iter().find(|(i, _)| *i == id).map(|(_, v)| v.as_slice()) }
+}
+
 static DRIVERS: Mutex<[Option<&'static dyn M2mDriver>; 8]> = Mutex::new([None; 8]);
 
-/// Attach a driver to node `dev_id` (DEV_VDEC / DEV_VDEC_SL).
+/// Attach a driver to node `dev_id` (DEV_VDEC / DEV_VDEC_SL / DEV_HEVC).
 pub(crate) fn register(dev_id: u32, drv: &'static dyn M2mDriver) {
     if let Some(s) = DRIVERS.lock().get_mut(dev_id as usize - 1) { *s = Some(drv); }
 }
@@ -252,7 +287,7 @@ impl Ctx {
 
     /// Recompute the CAPTURE format from the visible size.
     fn set_cap_dims(&mut self) {
-        let (bpl, size, aw, ah) = self.drv.cap_layout(self.vis_w, self.vis_h);
+        let (bpl, size, aw, ah) = self.drv.cap_layout_for(self.cap.fourcc, self.vis_w, self.vis_h);
         self.cap.bpl = bpl;
         self.cap.size = size;
         self.cap.w = aw;
@@ -280,7 +315,7 @@ impl Ctx {
     fn ctrl_val(&self, id: u32) -> Option<Vec<u8>> {
         if let Some((_, v)) = self.cur.iter().find(|(i, _)| *i == id) { return Some(v.clone()); }
         let d = self.drv.ctrls().iter().find(|d| d.id == id)?;
-        Some(if d.elem_size != 0 { alloc::vec![0u8; d.elem_size as usize] } else { (d.def as i32).to_le_bytes().to_vec() })
+        Some(if d.elem_size != 0 && d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0 { Vec::new() } else if d.elem_size != 0 { alloc::vec![0u8; d.elem_size as usize] } else { (d.def as i32).to_le_bytes().to_vec() })
     }
 }
 
@@ -291,11 +326,12 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
         VFS_OPEN => {
             let open = msg_arg(msg, 4) as u32;
             let Some(Some(drv)) = DRIVERS.lock().get(dev as usize - 1).copied() else { return reply(ENODEV as i64) };
+            if let Err(e) = drv.open() { return reply(e as i64); }
             let sd = if drv.streaming() { drv.open_stream() } else { None };
             if drv.streaming() && sd.is_none() { return reply(ENODEV as i64) }
             let mut c = Ctx {
                 sd, reconf: None,
-                open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(FOURCC_NV12), ev: EventQ::new(),
+                open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
             };
@@ -308,6 +344,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             let open = msg_arg(msg, 1) as u32;
             let gone = { let mut l = CTXS.lock(); l.iter().position(|c| c.open == open).map(|i| l.remove(i)) };
             if let Some(mut c) = gone {
+                c.drv.release(open);
                 c.out.free();
                 c.cap.free();
                 let mut q = REQS.lock();
@@ -562,6 +599,28 @@ fn schedule(c: &mut Ctx) {
         if c.stopped || c.need_cap || !c.out.streaming || !c.cap.streaming { break; }
         let Some(&oi) = c.out.ready.front() else { break };
         let (rid, ts) = { let b = &c.out.bufs[oi as usize]; (b.req, (b.ts_sec, b.ts_usec)) };
+        if stateless && c.drv.hooked() {
+            let Some(&ci) = c.cap.ready.front() else { break };
+            c.out.ready.pop_front();
+            c.cap.ready.pop_front();
+            let mut ctrls: Vec<(u32, Vec<u8>)> = if rid != 0 {
+                REQS.lock().iter().find(|r| r.id == rid).map(|r| r.ctrls.clone()).unwrap_or_default()
+            } else { Vec::new() };
+            for (i, v) in c.cur.iter() { if !ctrls.iter().any(|(x, _)| x == i) { ctrls.push((*i, v.clone())); } }
+            let cap_ts: Vec<u64> = c.cap.bufs.iter().map(|b| b.ts_sec.wrapping_mul(1_000_000_000).wrapping_add(b.ts_usec.wrapping_mul(1000))).collect();
+            let drv = c.drv;
+            let (fourcc, bpl, size, w, h, open) = (c.cap.fourcc, c.cap.bpl, c.cap.size, c.vis_w, c.vis_h, c.open);
+            let ok = c.cap.bufs[ci as usize].mem.capacity() >= size as usize && {
+                let b = &c.out.bufs[oi as usize];
+                let src = b.mem.bytes(b.used as usize);
+                let dst = c.cap.bufs[ci as usize].mem.bytes(size as usize);
+                drv.decode(&mut DecodeJob { open, src, ctrls: &ctrls, cap_idx: ci as usize, cap_ts: &cap_ts, dst, fourcc, bpl, w, h })
+            };
+            finish_cap(c, ci, if ok { size } else { 0 }, if ok { 0 } else { BUF_FLAG_ERROR }, ts);
+            finish_out(c, oi, if ok { 0 } else { BUF_FLAG_ERROR });
+            note_wake(open_key(c.open));
+            continue;
+        }
         let params = if stateless { request_params(c, rid) } else { None };
         let parsed = { let b = &c.out.bufs[oi as usize]; c.drv.parse(b.mem.bytes(b.used as usize), params.as_deref()) };
         let Some(f) = parsed else {
@@ -706,7 +765,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let mut b = [0u8; 104];
             pstr(&mut b, 0, 16, c.drv.driver());
             pstr(&mut b, 16, 32, c.drv.card());
-            pstr(&mut b, 48, 32, c.drv.bus_info());
+            pstr(&mut b, 48, 32, c.drv.bus());
             p32(&mut b, 80, (6 << 16) | (12 << 8));
             p32(&mut b, 84, CAP_M2M_MPLANE | CAP_STREAMING | CAP_DEVICE_CAPS);
             p32(&mut b, 88, CAP_M2M_MPLANE | CAP_STREAMING);
@@ -715,22 +774,24 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
         VIDIOC_ENUM_FMT => {
             let mut b = match rd::<64>(arg) { Ok(b) => b, Err(e) => return e };
             let Some((out, _)) = which(g32(&b, 4)) else { return EINVAL };
-            if g32(&b, 0) != 0 { return EINVAL; }
+            let idx = g32(&b, 0) as usize;
+            if idx != 0 && out { return EINVAL; }
+            let Some(&(cap_fc, cap_desc)) = c.drv.cap_formats().get(idx) else { return EINVAL };
             for x in &mut b[8..] { *x = 0; }
             if out {
                 p32(&mut b, 8, if c.drv.stateless() { 1 } else { 1 | 8 }); // COMPRESSED [| DYN_RESOLUTION]
                 pstr(&mut b, 12, 32, c.drv.coded_desc());
                 p32(&mut b, 44, c.drv.coded_fourcc());
             } else {
-                pstr(&mut b, 12, 32, "Y/UV 4:2:0");
-                p32(&mut b, 44, FOURCC_NV12);
+                pstr(&mut b, 12, 32, cap_desc);
+                p32(&mut b, 44, cap_fc);
             }
             wr(arg, &b)
         }
         VIDIOC_ENUM_FRAMESIZES => {
             let mut b = match rd::<44>(arg) { Ok(b) => b, Err(e) => return e };
             let pf = g32(&b, 4);
-            if g32(&b, 0) != 0 || (pf != c.drv.coded_fourcc() && pf != FOURCC_NV12) { return EINVAL; }
+            if g32(&b, 0) != 0 || (pf != c.drv.coded_fourcc() && !c.drv.cap_formats().iter().any(|f| f.0 == pf)) { return EINVAL; }
             for x in &mut b[8..] { *x = 0; }
             p32(&mut b, 8, 3); // STEPWISE
             for (o, v) in [(12, 16u32), (16, MAX_DIM), (20, 1), (24, 16), (28, MAX_DIM), (32, 1)] { p32(&mut b, o, v); }
@@ -756,9 +817,11 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 t.w = w; t.h = h; t.bpl = 0; t.size = c.drv.out_size(w, h);
                 if cmd == VIDIOC_S_FMT { c.out.mp = mp; set_out_fmt(c, w, h); }
             } else {
-                t.fourcc = FOURCC_NV12;
-                t.w = c.cap.w; t.h = c.cap.h; t.bpl = c.cap.bpl; t.size = c.cap.size;
-                if cmd == VIDIOC_S_FMT { c.cap.mp = mp; }
+                let fcc = c.drv.cap_formats().iter().map(|f| f.0).find(|&f| f == _fc).unwrap_or(c.cap.fourcc);
+                let (bpl, size, aw, ah) = c.drv.cap_layout_for(fcc, c.vis_w, c.vis_h);
+                t.fourcc = fcc;
+                t.w = aw; t.h = ah; t.bpl = bpl; t.size = size;
+                if cmd == VIDIOC_S_FMT { c.cap.mp = mp; c.cap.fourcc = fcc; c.set_cap_dims(); }
             }
             fmt_write(&mut b, &t, !out);
             wr(arg, &b)
@@ -775,6 +838,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             if !create {
                 cancel(c, out);
                 c.q(out).free();
+                if !out { c.drv.release(c.open); }
                 c.q(out).mp = mp;
                 if out { c.draining = false; c.stopped = false; }
                 first = 0;
@@ -894,7 +958,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 p32(&mut b, 76, d.elem_size.max(4));
                 p32(&mut b, 80, 1);
                 p32(&mut b, 84, if d.elem_size != 0 { 1 } else { 0 });
-                if d.elem_size != 0 { p32(&mut b, 88, 1); }
+                if d.elem_size != 0 { p32(&mut b, 88, if d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0 { d.max as u32 } else { 1 }); }
             } else {
                 p32(&mut b, 40, d.min as u32);
                 p32(&mut b, 44, d.max as u32);
@@ -1004,14 +1068,24 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
         let fail = |h: &mut [u8; 32], e: isize| { p32(h, 8, i as u32); let _ = wr(arg, &h[..]); e };
         let Some(d) = defs.iter().find(|d| d.id == id) else { return fail(&mut h, EINVAL) };
         if d.elem_size != 0 {
-            if size < d.elem_size { p32(&mut arr, o + 4, d.elem_size); let _ = wr(ptr, &arr); return fail(&mut h, ENOSPC); }
+            let dynamic = d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0;
             if get {
                 let v = if rid != 0 { REQS.lock().iter().find(|r| r.id == rid).and_then(|r| r.ctrls.iter().find(|(x, _)| *x == id).map(|(_, v)| v.clone())) } else { None }
                     .or_else(|| c.ctrl_val(id)).unwrap_or_default();
+                if size < v.len() as u32 || (!dynamic && size < d.elem_size) {
+                    p32(&mut arr, o + 4, (v.len() as u32).max(d.elem_size * (!dynamic) as u32));
+                    let _ = wr(ptr, &arr);
+                    return fail(&mut h, ENOSPC);
+                }
+                if dynamic { p32(&mut arr, o + 4, v.len() as u32); }
                 let r = wr(up, &v);
                 if r != 0 { return r; }
             } else {
-                let v = match rd_vec(up, d.elem_size as usize) { Ok(v) => v, Err(e) => return e };
+                let n = if dynamic { size } else { d.elem_size };
+                if dynamic {
+                    if size % d.elem_size != 0 || size / d.elem_size > d.max as u32 { return fail(&mut h, ERANGE); }
+                } else if size < d.elem_size { p32(&mut arr, o + 4, d.elem_size); let _ = wr(ptr, &arr); return fail(&mut h, ENOSPC); }
+                let v = match rd_vec(up, n as usize) { Ok(v) => v, Err(e) => return e };
                 if d.flags & 0x4 != 0 && set { return fail(&mut h, EACCES); }
                 updates.push((id, v));
             }

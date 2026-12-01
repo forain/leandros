@@ -513,8 +513,5 @@ fn copy_row(src: &[u8], col_stride: usize, x0: usize, row: usize, drow: &mut [u8
 
 /// SAND128 stripe stride of a `h`-line picture (luma + chroma rows per column) and the frame size.
 pub fn sand_layout(w: u32, h: u32) -> (usize, usize, usize) {
-    let hh = align(h, 64) as usize;
-    let col_stride = hh * 3 / 2 * 128;
-    let cols = (align(w, 128) / 128) as usize;
-    (col_stride, hh, cols.saturating_mul(col_stride))
+    (super::sand::col_stride(h), super::sand::luma_rows(h) as usize, super::sand::frame_bytes(w, h))
 }
