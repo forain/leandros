@@ -8,19 +8,32 @@
 //! a valid lock-free way back (panic, VT switch, kexec, failure). The first list must latch within
 //! 100 ms or KMS marks itself dead and `v3d_scanout` falls back to the copy path.
 //!
-//! Pure parts (host-tested in `drivers/pikms-tests`): `regs`, `dlist`, `pv`, `hvs`, `console`.
+//! Phase B (`pi.kms=2`, `modeset.rs`): HDMI0 modesets (EDID over DDC, firmware clocks, PHY, pixelvalve,
+//! HVS channel re-init), the boot mode restored on kexec, HDMI audio paused around a modeset.
+//!
+//! Pure parts (host-tested in `drivers/pikms-tests`): `regs`, `dlist`, `pv`, `hvs`, `console`,
+//! `timing`, `hdmi_phy`, `edid`, `clk`, `ddc`.
 //!
 //! TODO(multicrtc): once the multi-CRTC DRM hooks merge, register CRTC B (ch1 / PV1 / HDMI1) here
 //! through `KmsPipe2` (`vblank_enable`, `frame`, `queue_fenced`), give `drm_vblank::vblank_handle`
 //! the real CRTC index in `isr`, and add the second port to `State`; the pure `hvs::assess` and
 //! `dlist::DlistAlloc` already handle any channel.
 
+pub mod clk;
 pub mod console;
+pub mod ddc;
 pub mod dlist;
+pub mod edid;
+pub mod hdmi;
+pub mod hdmi_phy;
 pub mod hvs;
+mod modeset;
 pub mod proc;
 pub mod pv;
 pub mod regs;
+pub mod timing;
+
+pub use modeset::{boot_mode, current as current_mode, find as find_mode, modes, set_mode};
 
 use alloc::format;
 use alloc::string::String;
@@ -76,6 +89,9 @@ struct State {
     pending: bool,
     cur_obj: u32,
     pend_obj: u32,
+    /// Window of the BO on screen / waiting: (phys, pitch, w, h); a modeset rebuilds the list from it.
+    cur_phys: u64, cur_pitch: u32, cur_w: u32, cur_h: u32,
+    pend_phys: u64, pend_pitch: u32, pend_w: u32, pend_h: u32,
     ev: u32,
     /// (event, frame count when queued): no-pixel commits waiting for a vblank.
     extra: Vec<(u32, u32)>,
@@ -224,6 +240,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     proc::DLIST_TOTAL.store(hi as u32, Ordering::Relaxed);
     *STATE.lock() = Some(State {
         port, phase: Phase::Adopted, alloc, cur: 0, pend: 0, pending: false, cur_obj: 0, pend_obj: 0, ev: 0,
+        cur_phys: 0, cur_pitch: 0, cur_w: 0, cur_h: 0, pend_phys: 0, pend_pitch: 0, pend_w: 0, pend_h: 0,
         extra: Vec::new(), issued_ns: 0, stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd_count(), flips: 0,
     });
     let tm = alloc::boxed::Box::into_raw(sched::hrtimer::HrTimer::new(tick, 0, sched::hrtimer::TimerMode::Worker));
@@ -235,6 +252,10 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     crate::kenv::dma_quiesce_register("pi-kms", quiesce);
     *proc::MODE.lock() = format!("{}x{} ({}x{} total)", c0.width, c0.lines, timing.htotal(), timing.vtotal());
     proc::LIVE.store(1, Ordering::Relaxed);
+    if level >= 2 {
+        proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
+        modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
+    }
     log(&format!("[pikms] adopt ch0 {}x{} fw plane ptr={:#x} pitch={} lptrs={:#x} lact={:#x} irq={}\n",
         c0.width, c0.lines, port.primary.phys, port.primary.pitch, c0.lptrs, c0.dl, IRQ_OK.load(Ordering::Relaxed) as u8));
     Some((c0.width, c0.lines))
@@ -242,7 +263,10 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
 
 pub fn mode() -> (u32, u32, u32) {
     match STATE.try_lock() {
-        Some(g) => g.as_ref().map_or((0, 0, 60), |s| (s.port.ch.width, s.port.ch.lines, 60)),
+        Some(g) => g.as_ref().map_or((0, 0, 60), |s| {
+            let hz = modeset::current().map_or(60, |m| (m.refresh_mhz() + 500) / 1000);
+            (s.port.ch.width, s.port.ch.lines, hz)
+        }),
         None => (0, 0, 60),
     }
 }
@@ -293,6 +317,7 @@ fn service(s: &mut State, now: u64, from_irq: bool) {
                 if s.cur_obj != 0 { s.retire.push((s.cur_obj, s.frames)); }
                 s.cur = s.pend;
                 s.cur_obj = s.pend_obj;
+                (s.cur_phys, s.cur_pitch, s.cur_w, s.cur_h) = (s.pend_phys, s.pend_pitch, s.pend_w, s.pend_h);
                 s.pending = false;
                 s.phase = console::next(s.phase, Event::Latched);
                 proc::LATCHED.fetch_add(1, Ordering::Relaxed);
@@ -387,6 +412,7 @@ extern "C" fn tick(_ctx: usize) {
 /// kexec stop hook: the firmware list back on screen, then (once it has surely latched) our
 /// lists refilled with the firmware's free-space pattern; the pixelvalve interrupt mask restored.
 fn quiesce() -> bool {
+    modeset::restore_boot();
     let was = ACTIVE.load(Ordering::Acquire);
     restore();
     if PV_VA[0].load(Ordering::Relaxed) != 0 { pv_wr(PV_INTEN, FW_INTEN.load(Ordering::Relaxed)); }
@@ -466,7 +492,8 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     {
         let s = g.as_mut().ok_or(DriverError::NotFound)?;
         if !console::flip_allowed(s.phase) { return Err(DriverError::NotFound); }
-        if !dlist::bo_matches(&s.port.primary, w, h, phys, pitch) { return Err(DriverError::InvalidParameter); }
+        let ok = if proc::LEVEL.load(Ordering::Relaxed) >= 2 { dlist::bo_fits(w, h, phys, pitch) } else { dlist::bo_matches(&s.port.primary, w, h, phys, pitch) };
+        if !ok { return Err(DriverError::InvalidParameter); }
     }
     service(g.as_mut().unwrap(), sched::monotonic_ns(), false);
     if g.as_ref().unwrap().pending {
@@ -488,12 +515,13 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
         proc::set_err("no free dlist RAM");
         return Err(DriverError::Io);
     };
-    let list = dlist::build_primary(&s.port.fw_words, phys, pitch);
+    let list = dlist::build_primary_sized(&s.port.fw_words, phys, pitch, w, h);
     for (i, wd) in list.iter().enumerate() { wr(DLIST_OFF + (head + i) * 4, *wd); }
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
     let now = sched::monotonic_ns();
     s.pend = head;
     s.pend_obj = obj;
+    (s.pend_phys, s.pend_pitch, s.pend_w, s.pend_h) = (phys, pitch, w, h);
     s.pending = true;
     s.ev = ev;
     s.issued_ns = now;

@@ -137,6 +137,7 @@ mod hw {
         infoframe: InfoframeRetry,
         null: NullSink,
         pix_khz: u32,
+        seen_gen: u32,
         n: u32,
         cts: u32,
         in_rate: u32,
@@ -157,7 +158,7 @@ mod hw {
         pub fn new() -> Self {
             HdmiAudio {
                 initialized: false, stream_active: false, dvp: 0, hd: 0, hdmi: 0, pkt: 0, ring: 0, ring_phys: 0,
-                chan: None, fifo: 0, d0: true, d0_unknown: false, dreq_cell: 0, policy: StallPolicy::new(), infoframe: InfoframeRetry::new(), null: NullSink::new(), pix_khz: 0, n: 0, cts: 0, in_rate: 48_000, in_channels: 2,
+                chan: None, fifo: 0, d0: true, d0_unknown: false, dreq_cell: 0, policy: StallPolicy::new(), infoframe: InfoframeRetry::new(), null: NullSink::new(), pix_khz: 0, seen_gen: 0, n: 0, cts: 0, in_rate: 48_000, in_channels: 2,
                 hw_rate: 48_000, resamp: Resampler::new(48_000, 48_000), cs: [0; 24],
                 silence: [0; FRAMES_PER_BLOCK * 2], r: Ring::default(), mai_errs: 0, retrains: 0,
                 restarts: 0, stalls: 0, summary: String::new(),
@@ -227,6 +228,7 @@ mod hw {
             self.chan = Some(dma::claim(Some(DMA_CHANNEL)).map_err(|_| "dma40 channel unavailable")?);
 
             self.initialized = true;
+            self.seen_gen = env::display_gen();
             self.in_rate = 48_000;
             self.in_channels = 2;
             self.program(48_000, TASK_INFOFRAME_SPIN_NS)?;
@@ -273,6 +275,8 @@ mod hw {
         /// Programs MAI, packetizer, ACR and the InfoFrame for `fs` (Linux startup + prepare).
         fn program(&mut self, fs: u32, infoframe_spin_ns: u64) -> Result<(), &'static str> {
             let fmt = mai_fmt(fs).ok_or("unsupported rate")?;
+            // The pixel clock may have changed (pi.kms=2 modeset): N/CTS follow the live value.
+            { let k = env::sink().pix_khz; if k != 0 { self.pix_khz = k; } }
             let (mut n, mut cts) = env::acr_n_cts(self.pix_khz, fs);
             if n == 0 || cts == 0 { (n, cts) = n_cts_fallback(self.pix_khz, fs); }
             self.n = n;
@@ -507,6 +511,21 @@ mod hw {
 
         /// Position update, MAI error / firmware re-train check, silence refill, underrun resync.
         fn update(&mut self) {
+            // A KMS modeset (pi.kms=2) owns the HDMI block while it runs; afterwards the pixel clock
+            // (and so N/CTS) may differ and the audio InfoFrame is gone: reprogram from the new mode.
+            if env::display_paused() { return; }
+            let gen = env::display_gen();
+            if gen != self.seen_gen && self.initialized {
+                self.seen_gen = gen;
+                let k = env::sink().pix_khz;
+                if k != 0 { self.pix_khz = k; }
+                self.policy.rearm();
+                match self.restart_hw(IRQ_INFOFRAME_SPIN_NS) {
+                    Ok(()) => logf!("[hdmiaud] display mode changed: pix={} kHz N={} CTS={} (audio reprogrammed, InfoFrame rewritten)\n", self.pix_khz, self.n, self.cts),
+                    Err(why) => self.go_dead(why),
+                }
+                return;
+            }
             self.infoframe_tick();
             if self.policy.is_dead() {
                 // Dead: only a firmware re-train (the audio setup lost behind our back) re-arms.

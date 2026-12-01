@@ -20,6 +20,10 @@ pub static COPY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub static LAST_VBL_SEQ: AtomicU32 = AtomicU32::new(0);
 pub static DLIST_USED: AtomicU32 = AtomicU32::new(0);
 pub static DLIST_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// EDID mode list (names), modeset count, and whether NOTIFY_DISPLAY_DONE is sent before the first modeset.
+pub static MODES: Mutex<String> = Mutex::new(String::new());
+pub static MODESETS: AtomicU64 = AtomicU64::new(0);
+pub static KNOB_NOTIFY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static LAST_ERR: Mutex<String> = Mutex::new(String::new());
 pub static MODE: Mutex<String> = Mutex::new(String::new());
 
@@ -33,6 +37,9 @@ pub fn text(out: &mut String) {
     let _ = writeln!(out, "pikms: flips={} latched_by_hvs={} events={} irqs={} polled_latches={} late={} copy_fallbacks={} last_vbl_seq={}",
         FLIPS.load(Relaxed), LATCHED.load(Relaxed), EVENTS.load(Relaxed), IRQS.load(Relaxed), POLLED.load(Relaxed),
         LATE.load(Relaxed), COPY_FALLBACKS.load(Relaxed), LAST_VBL_SEQ.load(Relaxed));
+    if LEVEL.load(Relaxed) >= 2 {
+        let _ = writeln!(out, "pikms: modesets={} modes: {}", MODESETS.load(Relaxed), MODES.lock().as_str());
+    }
     let _ = writeln!(out, "pikms: dlist_words_used={}/{} last_error={}", DLIST_USED.load(Relaxed), DLIST_TOTAL.load(Relaxed),
         match LAST_ERR.lock().as_str() { "" => "none", e => e });
 }

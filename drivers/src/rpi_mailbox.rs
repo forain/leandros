@@ -131,6 +131,19 @@ const TAG_SET_DEPTH: u32 = 0x0004_8005;
 const TAG_SET_PIXEL_ORDER: u32 = 0x0004_8006;
 const TAG_SET_VIRTUAL_OFFSET: u32 = 0x0004_8009;
 
+/// Firmware clock / display tags the Pi 5 display driver (`pi_kms`) sends after boot.
+pub const TAG_GET_CLOCK_STATE: u32 = 0x0003_0001;
+pub const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
+pub const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
+pub const TAG_GET_MIN_CLOCK_RATE: u32 = 0x0003_0007;
+pub const TAG_SET_CLOCK_STATE: u32 = 0x0003_8001;
+pub const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
+/// Tell the firmware its display driver must stop touching the display (Linux `vc4_drv` sends this
+/// at bind; no value words).
+pub const TAG_NOTIFY_DISPLAY_DONE: u32 = 0x0003_0066;
+pub const TAG_GET_EDID_BLOCK_DISPLAY: u32 = 0x0003_0023;
+pub const TAG_GET_NUM_DISPLAYS: u32 = 0x0004_0013;
+
 const REQ_CODE: u32 = 0x0000_0000;
 const RESP_SUCCESS: u32 = 0x8000_0000;
 
