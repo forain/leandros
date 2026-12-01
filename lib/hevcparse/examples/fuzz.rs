@@ -115,6 +115,28 @@ fn mutate(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("replay") {
+        // fuzz replay FILE...: time each file through the sequencer and the front-end (3 chunkings).
+        for f in &args[2..] {
+            let d = std::fs::read(f).expect("read");
+            let mut rng = Rng(7);
+            let mut seq = Box::new(Sequencer::new());
+            let mut fseq = Box::new(Sequencer::new());
+            let mut sc = vec![0u8; 65536];
+            let t = Instant::now();
+            let o = run(&mut seq, &mut sc, &d);
+            let t1 = t.elapsed();
+            let mut worst = Duration::ZERO;
+            for _ in 0..3 {
+                let mut front = fuzzfront::front::Front::new();
+                let t = Instant::now();
+                fuzzfront::run_front(&mut front, &mut fseq, &d, &mut rng);
+                worst = worst.max(t.elapsed());
+            }
+            println!("{f}: sequencer {t1:?} (errors {}), front worst {worst:?}", o.errors);
+        }
+        return;
+    }
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
     let crash_dir = args
         .get(2)
