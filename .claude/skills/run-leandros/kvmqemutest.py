@@ -168,9 +168,9 @@ RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd
 # pinging (virtio-net MSI), reading and writing the ext4 root (virtio-blk MSI) after the restore. Two rounds
 # (the second saves a restored VM).
 MIGSH = r"""
-ITS=$1; SMP=$2; ROUNDS=$3
+ITS=$1; SMP=$2; ROUNDS=$3; ACC=$4
 cd /root/n
-runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
+runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm$ACC -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
   -display none -no-reboot -kernel Image -initrd initrd3.gz \
   -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' \
   -drive file=ext4.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
@@ -252,10 +252,11 @@ def run_boot_cases(check, env):
 def run_mig_case(check, env):
     b = base64.b64encode(MIGSH.encode()).decode()
     drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
-    # (its, smp, rounds): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs), 1 and 2 vCPUs
-    for its, smp, rounds in (("off", 1, 1), ("on", 1, 1), ("off", 2, 1), ("on", 2, 2)):
-        tag = f"migrate its={its}"
-        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
+    # (its, smp, rounds, accel options): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs),
+    # 1 and 2 vCPUs; the last variant migrates with KVM_CAP_DIRTY_LOG_RING (QEMU `-accel kvm,dirty-ring-size=4096`)
+    for its, smp, rounds, acc in (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096")):
+        tag = f"migrate its={its}" + (" dirty-ring" if acc else "")
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
         check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
         check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")

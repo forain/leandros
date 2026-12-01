@@ -17,5 +17,6 @@ pub mod s2;
 pub mod vmid;
 pub mod hw;
 pub mod esr;
+pub mod dirtyring;
 pub mod mmio;
 pub mod vgic;

@@ -25,6 +25,7 @@ mod iface;
 mod irqfd;
 mod kick;
 mod memslot;
+mod ring;
 mod run;
 mod timer;
 mod vcpu;
@@ -196,18 +197,28 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
     let id = vfs::kvm_obj_of_fd(pid, fd)?;
     let Some(Obj::Vcpu(v)) = lookup(id) else { return Some(-19) }; // ENODEV: only vCPU fds map
     if sched::tgid_of(pid) != v.vm.tgid { return Some(-5); }
-    if flags & MAP_SHARED == 0 || off != 0 || len > KVM_VCPU_MMAP_SIZE || prot & 4 != 0 { return Some(-22); }
+    if flags & MAP_SHARED == 0 || prot & 4 != 0 { return Some(-22); }
+    // Offset 0: the kvm_run page. Offset KVM_DIRTY_LOG_PAGE_OFFSET pages: the dirty ring (needs the
+    // ring enabled before the vCPU was created; writable, userspace sets the RESET flags).
+    let frames: Vec<usize> = if off == 0 {
+        if len > KVM_VCPU_MMAP_SIZE { return Some(-22); }
+        alloc::vec![v.run_pa]
+    } else if off == KVM_DIRTY_LOG_PAGE_OFFSET << 12 {
+        let Some(r) = v.ring.as_ref() else { return Some(-22) };
+        if len == 0 || (len + 4095) / 4096 > r.pages().len() { return Some(-22); }
+        r.pages()[..(len + 4095) / 4096].to_vec()
+    } else { return Some(-22) };
     let pf = prot_to_page_flags(prot);
-    mm::pageref::inc(v.run_pa); // the VMA's reference (moved into map_shared_frames)
+    for &pa in &frames { mm::pageref::inc(pa); } // the VMA's references (moved into map_shared_frames)
     let mut consumed = false;
     let r = sched::with_current_address_space_mut(|as_| {
         let at = if flags & MAP_FIXED != 0 { as_.unmap_range(virt, len); virt } else { mmap_place(as_, virt, len, place)? };
         consumed = true;
-        Some((as_.map_shared_frames(at, &[v.run_pa], pf), at))
+        Some((as_.map_shared_frames(at, &frames, pf), at))
     });
     Some(match r {
         Some(Some((true, at))) => at as isize,
-        _ => { if !consumed { mm::pageref::unref_or_free(v.run_pa, 0); } -12 }
+        _ => { if !consumed { for &pa in &frames { mm::pageref::unref_or_free(pa, 0); } } -12 }
     })
 }
 

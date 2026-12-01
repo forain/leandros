@@ -122,6 +122,12 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
+        // Dirty ring at its soft limit: userspace must harvest and KVM_RESET_DIRTY_RINGS (Linux
+        // kvm_dirty_ring_check_request; it stays requested while the ring is still soft full).
+        if v.ring.as_ref().map_or(false, |r| r.soft_full()) {
+            set_exit(run, KVM_EXIT_DIRTY_RING_FULL);
+            return 0;
+        }
         // Clear the request bit, then evaluate everything: a kick after this point is seen
         // by the re-check with IRQs masked right before the entry.
         v.req.swap(0, Ordering::SeqCst);
@@ -390,7 +396,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             Flow::Resume
         }
         Exit::DataAbort(da) => {
-            match vm.fault(da.ipa, da.write, false) {
+            match vm.fault(Some(&**v), da.ipa, da.write, false) {
                 Ok(()) => return Flow::Resume,
                 Err(FaultErr::Bad) => return internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, da.ipa]),
                 Err(_) => {} // no memslot / read-only slot: MMIO
@@ -430,7 +436,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             advance(hw, raw.esr);
             Flow::User(0)
         }
-        Exit::InstAbort(ia) => match vm.fault(ia.ipa, false, true) {
+        Exit::InstAbort(ia) => match vm.fault(Some(&**v), ia.ipa, false, true) {
             Ok(()) => Flow::Resume,
             Err(FaultErr::Bad) => internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, ia.ipa]),
             // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.
