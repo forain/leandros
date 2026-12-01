@@ -584,7 +584,6 @@ SUITES = {
     "pagecache-crash": ["host:pagecache-crashtest.py"],
     "powerctl": ["host:powerctltest.py"],
     "reboot": ["host:reboottest.py"],
-    "trialwatch": ["host:trialwatchtest.py"],
     "conloss": ["host:conlosstest.py"],
     "conlossnoise": ["host:conlossnoisetest.py"],
     "uartgap": ["host:uartgaptest.py"],
@@ -595,7 +594,7 @@ SUITES = {
     # Per-suite timeouts live in HOST_TIMEOUTS.
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
              "host:pagecache-crashtest.py", "host:usbunplugtest.py", "host:powerctltest.py",
-             "host:f2fsfulltest.py", "host:trialwatchtest.py"],
+             "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
     "cmdline": ["host:cmdlinetest.py"],
