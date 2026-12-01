@@ -35,6 +35,7 @@ pub mod hdmi_phy;
 pub mod hvs;
 mod modeset;
 pub mod plane;
+mod planetest;
 pub mod proc;
 pub mod pv;
 pub mod regs;
@@ -338,6 +339,10 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     if level >= 2 {
         proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
         modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
+    }
+    if let Some(v) = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("pi.kms.planetest=")) {
+        let delay: u64 = v.parse().unwrap_or(40);
+        if sched::kthread::spawn("pikms-planetest", move || planetest::run(delay)).is_none() { log("[pikms] planetest thread did not start\n"); }
     }
     log(&format!("[pikms] adopt ch0 {}x{} fw plane ptr={:#x} pitch={} lptrs={:#x} lact={:#x} irq={}\n",
         c0.width, c0.lines, port.primary.phys, port.primary.pitch, c0.lptrs, c0.dl, IRQ_OK.load(Ordering::Relaxed) as u8));
@@ -672,7 +677,7 @@ fn release_upm(s: &mut State, i: usize) {
 
 /// Write a list showing `prim` plus every visible slot; takes one BO reference per plane.
 fn compose(s: &mut State, p: &Prim) -> Result<Comp, DriverError> {
-    if !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
+    if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
     let (cw, chh) = (s.port.ch.width, s.port.ch.lines);
     let mut words: [Option<[u32; plane::WORDS]>; plane::SLOTS] = [None; plane::SLOTS];
     let mut ov = [0u32; plane::SLOTS];

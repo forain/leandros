@@ -1,0 +1,83 @@
+//! `pi.kms.planetest=<delay s>`: boot-time overlay + cursor plane exercise on the live channel (the
+//! compositor keeps flipping underneath). Logs `[pikms] planetest ...` lines and one PASS/FAIL verdict.
+
+use super::*;
+
+fn contiguous(order: usize, bytes: usize) -> Option<u64> {
+    let phys = mm::buddy::alloc(order)? as u64;
+    unsafe { core::ptr::write_bytes(mm::phys_to_virt(phys as usize) as *mut u8, 0, bytes); }
+    Some(phys)
+}
+
+fn fill_argb(phys: u64, w: u32, h: u32, f: impl Fn(u32, u32) -> u32) {
+    let p = mm::phys_to_virt(phys as usize) as *mut u32;
+    for y in 0..h { for x in 0..w { unsafe { p.add((y * w + x) as usize).write(f(x, y)); } } }
+    dc_clean(p as usize, (w * h * 4) as usize);
+}
+
+fn stat() -> String {
+    format!("ch0.status={:#010x} dl={:#x} pv_stat={:#x} flips={} latched={} late={} irqs={} lists={} moves={} rebuilds={} upm={} dlist={}/{}",
+        rd(ch(0, CH_STATUS)), rd(ch(0, CH_DL)), pv_rd(PV_STAT), proc::FLIPS.load(Ordering::Relaxed), proc::LATCHED.load(Ordering::Relaxed),
+        proc::LATE.load(Ordering::Relaxed), proc::IRQS.load(Ordering::Relaxed), proc::PLANE_LISTS.load(Ordering::Relaxed),
+        proc::CURSOR_MOVES.load(Ordering::Relaxed), proc::CURSOR_REBUILDS.load(Ordering::Relaxed), proc::UPM_USED.load(Ordering::Relaxed),
+        proc::DLIST_USED.load(Ordering::Relaxed), proc::DLIST_TOTAL.load(Ordering::Relaxed))
+}
+
+pub fn run(delay_s: u64) {
+    sched::kthread::sleep_ns(delay_s * 1_000_000_000);
+    let mut fail: Vec<String> = Vec::new();
+    let (w, h) = { let g = STATE.lock(); match g.as_ref() { Some(s) => (s.port.ch.width, s.port.ch.lines), None => return } };
+    log(&format!("[pikms] planetest start {}x{}: {}\n", w, h, stat()));
+    // A primary must be up: flip an own gradient when the compositor has not.
+    let have = STATE.lock().as_ref().map_or(false, |s| s.last_prim.is_some());
+    if !have {
+        let bytes = (w * h * 4) as usize;
+        let Some(ph) = contiguous(12, bytes.max(1)) else { log("[pikms] planetest FAIL no memory\n"); return };
+        fill_argb(ph, w, h, |x, y| 0xff00_0000 | ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | 0x40);
+        log(&format!("[pikms] planetest own primary flip: {:?}\n", queue(0, ph, w, h, w * 4, 0)));
+        sched::kthread::sleep_ns(200_000_000);
+    }
+    let (ow, oh) = (400u32, 300u32);
+    let Some(ovp) = contiguous(8, (ow * oh * 4) as usize) else { log("[pikms] planetest FAIL no memory\n"); return };
+    fill_argb(ovp, ow, oh, |x, y| if x < 8 || y < 8 || x >= ow - 8 || y >= oh - 8 { 0xffff_ffff } else { 0x80ff_0000 });
+    let Some(cup) = contiguous(4, 64 * 64 * 4) else { log("[pikms] planetest FAIL no memory\n"); return };
+    fill_argb(cup, 64, 64, |x, y| if x + y < 64 && x < 40 { if x < 3 || y < 3 || x + y > 61 { 0xff00_0000 } else { 0xffff_ffff } } else { 0 });
+    let req = plane::Req {
+        fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true },
+        src: [0, 0, ow << 16, oh << 16], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0,
+    };
+    let chk = overlay_check(0, &req);
+    let set = overlay_set(0, Some((0, req)));
+    log(&format!("[pikms] planetest overlay0 check={:?} set={:?}\n", chk, set));
+    if chk.is_err() || set.is_err() { fail.push(format!("overlay check/set {:?}/{:?}", chk, set)); }
+    // refused cases: scaled, off-fb source
+    let mut sc = req; sc.w = 800;
+    if overlay_check(0, &sc).is_ok() { fail.push(String::from("scaled overlay accepted")); }
+    sched::kthread::sleep_ns(300_000_000);
+    let shown = cursor_set(cup, 256, 64, 10, 10);
+    log(&format!("[pikms] planetest cursor_set={}\n", shown));
+    if !shown { fail.push(String::from("cursor_set refused")); }
+    sched::kthread::sleep_ns(100_000_000);
+    let before = (proc::PLANE_LISTS.load(Ordering::Relaxed), proc::CURSOR_MOVES.load(Ordering::Relaxed), proc::CURSOR_REBUILDS.load(Ordering::Relaxed),
+        proc::LATCHED.load(Ordering::Relaxed), proc::LATE.load(Ordering::Relaxed));
+    log(&format!("[pikms] planetest before moves: {}\n", stat()));
+    // 300 interior moves (POS0 only), then walk off the right edge and back (list rebuilds on clip changes).
+    for i in 0..300i32 { cursor_move(20 + i * 5, 20 + i * 2); sched::kthread::sleep_ns(8_000_000); }
+    let mid = (proc::PLANE_LISTS.load(Ordering::Relaxed), proc::CURSOR_MOVES.load(Ordering::Relaxed));
+    log(&format!("[pikms] planetest after interior moves: {}\n", stat()));
+    for i in 0..40i32 { cursor_move(w as i32 - 32 + i * 2 - 40, 400); sched::kthread::sleep_ns(16_000_000); }
+    sched::kthread::sleep_ns(200_000_000);
+    let moves = mid.1 - before.1;
+    if moves < 290 { fail.push(format!("only {} of 300 interior moves were POS0 writes", moves)); }
+    if mid.0 - before.0 > 3 { fail.push(format!("{} lists built during interior moves (full redraws)", mid.0 - before.0)); }
+    log(&format!("[pikms] planetest after edge walk: {}\n", stat()));
+    cursor_hide();
+    let _ = overlay_set(0, None);
+    sched::kthread::sleep_ns(300_000_000);
+    let late = proc::LATE.load(Ordering::Relaxed) - before.4;
+    if late > 2 { fail.push(format!("{} late latches", late)); }
+    if proc::LAST_ERR.lock().as_str() != "" && proc::LAST_ERR.lock().as_str().contains("no ") { fail.push(format!("last error {}", proc::LAST_ERR.lock().as_str())); }
+    if proc::LIVE.load(Ordering::Relaxed) != 1 { fail.push(String::from("pikms died")); }
+    log(&format!("[pikms] planetest end: {}\n", stat()));
+    if fail.is_empty() { log("[pikms] planetest PASS\n"); } else { log(&format!("[pikms] planetest FAIL: {}\n", fail.join("; "))); }
+}
