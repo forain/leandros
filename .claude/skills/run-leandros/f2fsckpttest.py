@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only]
+"""f2fsckpttest.py [aarch64|x86_64] [--n N] [--count-only|--cut-only] [--cut-mode plain|cfg]
 
 Atomic small writes on f2fs (lane f2fsckpt3), on a fresh 64 MiB volume attached as
 an extra disk (run id `<caller>-f2fsckpt`).
@@ -14,6 +14,8 @@ an extra disk (run id `<caller>-f2fsckpt`).
          guest writes generation 2 and the machine is SIGKILLed at the stage.
          fsck of the crashed image must pass; after recovery c0 must be a whole
          generation 1 or 2 (stage 3: generation 2) and fsck must pass again.
+--cut-mode M runs the cut cases of that pattern only (implies --cut-only); runtests schedules
+count, cut plain and cut cfg as three commands (lane slowsplit), each on its own VM.
 Exit 0 iff everything passes."""
 import os
 import hostclean
@@ -57,6 +59,7 @@ def fsck(img, strict_leaks):
 def main(argv):
     arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     n, do_count, do_cut = 100, True, True
+    cut_modes = ("plain", "cfg")
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -68,6 +71,8 @@ def main(argv):
             do_cut = False
         elif a == "--cut-only":
             do_count = False
+        elif a == "--cut-mode":
+            cut_modes = (argv[i + 1],); do_count = False; i += 1
         else:
             sys.exit(__doc__)
         i += 1
@@ -140,7 +145,7 @@ def main(argv):
             run("umount /mnt/ck && echo UMOUNT_OK", 120)
         driver.cmd_stop()
     if do_cut:
-        cases = [(m, s) for m in ("plain", "cfg") for s in (1, 2, 3)]
+        cases = [(m, s) for m in cut_modes for s in (1, 2, 3)]
         prev = None
         for k in range(len(cases) + 1):
             boot()
