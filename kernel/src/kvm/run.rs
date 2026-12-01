@@ -42,6 +42,39 @@ pub struct RunState {
     /// Timer lines last pushed into the in-kernel vGIC (PPI 27 / PPI 30).
     vt_line: bool,
     pt_line: bool,
+    /// Hang diagnostics (`dump_state`): next dump time, exits since the last dump, last exit ESR / kind.
+    next_dump_ns: u64,
+    exits: u64,
+    last_esr: u64,
+    last_kind: u8,
+}
+
+/// Interval of the L1-side vtimer/vGIC state line per vCPU (`[KVM] dump`), the evidence for a guest
+/// that stops making progress (restored VM with a lost timer or a stuck interrupt).
+const DUMP_NS: u64 = 20_000_000_000;
+
+fn dump_state(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
+    let now = super::timer::cntpct();
+    let (vt, pt) = (super::timer::vtimer_level(hw), super::timer::ptimer_level(hw));
+    let (st, rs_vt, exits, esr, kind) = {
+        let rs = v.run.lock();
+        let st = vm.vgic.lock().as_ref().map(|g| (g.dbg_irq(v.id as usize, 27), g.dbg_irq(v.id as usize, 30), g.dist_enabled));
+        (st, rs.vt_line, rs.exits, rs.last_esr, rs.last_kind)
+    };
+    serial_print_str(&alloc::format!(
+        "[KVM] dump {} vcpu{}: pc={:#x} pstate={:#x} cntv ctl={:#x} cval={:#x} off={:#x} now={:#x} left={} vt={} pt={} rs_vt={} ppi27(en,latch,line,act,edge)={:?} ppi30={:?} gicd_en={} hcr={:#x} vmcr={:#x} elrsr={:#x} lr0-3={:#x},{:#x},{:#x},{:#x} exits={} last(kind={},esr={:#x}) wfi={}\n",
+        why, v.id, hw.pc, hw.pstate, hw.el1.cntv_ctl, hw.el1.cntv_cval, hw.cntvoff, now,
+        hw.el1.cntv_cval as i64 - now.wrapping_sub(hw.cntvoff) as i64, vt, pt, rs_vt,
+        st.map(|x| x.0), st.map(|x| x.1), st.map_or(false, |x| x.2),
+        hw.ich.hcr, hw.ich.vmcr, hw.ich.elrsr, hw.ich.lr[0], hw.ich.lr[1], hw.ich.lr[2], hw.ich.lr[3],
+        exits, kind, esr, v.run.lock().wfi));
+}
+
+/// Dump every `DUMP_NS` of this vCPU's run loop.
+fn maybe_dump(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
+    let now = sched::monotonic_ns();
+    let due = { let mut rs = v.run.lock(); if rs.next_dump_ns == 0 { rs.next_dump_ns = now + DUMP_NS; false } else if now >= rs.next_dump_ns { rs.next_dump_ns = now + DUMP_NS; true } else { false } };
+    if due { dump_state(vm, v, hw, why); v.run.lock().exits = 0; }
 }
 
 extern "C" {
@@ -148,6 +181,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         let mut g = v.arch.lock();
         let hw = g.hw_mut().unwrap();
         let has_vgic = vm.has_vgic();
+        maybe_dump(vm, v, hw, "run");
         let (vt, pt) = (super::timer::vtimer_level(hw), super::timer::ptimer_level(hw));
         let mut kicks = 0u64;
         {
@@ -176,7 +210,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             // An asserted timer output wakes a WFI even when nothing was injected
             // (architecturally WFI wakes on a pending interrupt regardless of PSTATE masks).
             if !vcpu_irq_pending(vm, v) && !vt && !pt {
-                let dl = super::timer::wfi_deadline_ns(hw);
+                let dl = super::timer::wfi_deadline_ns(hw).min(sched::monotonic_ns().saturating_add(DUMP_NS / 2));
                 drop(g);
                 v.block_until(dl);
                 continue;
@@ -232,6 +266,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // Guest EOI of level SPIs: de-assert and signal the irqfd resamplefds.
         if !eoi.is_empty() { vm.resample(&eoi); }
         let Some(raw) = raw else { store_hw(v, hw); continue };
+        { let mut rs = v.run.lock(); rs.exits += 1; rs.last_esr = raw.esr; rs.last_kind = raw.kind; }
 
         let flow = handle_exit(vm, v, hw, run, &raw);
         store_hw(v, hw);

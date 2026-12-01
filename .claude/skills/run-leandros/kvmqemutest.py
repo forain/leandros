@@ -201,7 +201,8 @@ while [ $r -le $ROUNDS ]; do
   # PC every time (timer/IRQ not delivered after the restore), a busy vCPU shows moving PCs.
   for k in 1 2 3 4; do for c in $(seq 0 $((SMP-1))); do mon "cpu $c" >/dev/null
     echo "ROUND $r: pc$k cpu$c: $(mon 'info registers' | grep -a -i 'PC=\|PSTATE' | head -n 2 | tr '\n' ' ' | cut -c1-200)"
-    echo "ROUND $r: pc$k cpu$c insn: $(mon 'x/2i $pc' | tr '\n' '|' | cut -c1-160)"; done; sleep 2; done
+    pcv=$(mon 'info registers' | grep -a -o 'PC=[0-9a-f]*' | head -n 1 | cut -d= -f2)
+    echo "ROUND $r: pc$k cpu$c insn: $(mon "x/2i 0x$pcv" | grep -a '^0x\|^ *0x\|=>' | tr '\n' '|' | cut -c1-160)"; done; sleep 2; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
   grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
