@@ -58,6 +58,7 @@ pub(super) fn init(d: &Device) {
     let test = word("i915.pipeb_test");
     let ddb = opt("i915.ddb_test") == Some(1);
     if d.fake && opt("i915.pipeb_stub") == Some(2) { sim_register(); }
+    if d.fake && opt("i915.pipeb_stub") == Some(4) { *SIM.lock() = Some(SimState { hw: SimHw::new(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] }); }
     if test.is_none() && !ddb { return; }
     if d.fake && test.map_or(true, |t| !matches!(t, "hdmi1" | "hdmi2" | "dp1" | "dp2")) {
         ilog!("pipeb: i915.pipeb_test/ddb_test: skipped on the fake device (only hdmi1/hdmi2/dp1/dp2 run there, on the simulator)");
@@ -128,6 +129,7 @@ static EXT: spin::Mutex<ExtPipes> = spin::Mutex::new(ExtPipes::new());
 
 /// `/proc/i915` line while any extra pipe is or was configured.
 pub(super) fn proc_line() -> Option<String> {
+    if let Some(st) = SIM.try_lock().and_then(|g| g.as_ref().map(|s| s.x.proc_line(&s.hw, false))) { return Some(st); }
     let m = super::kms::mmio();
     if m.va == 0 { return None; }
     let x = EXT.try_lock()?;
@@ -257,7 +259,13 @@ fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
 // ---------------------------------------------------------------------------
 // QEMU: the real sequencer on the register simulator (`i915.pipeb_stub=2`)
 
-struct SimState { hw: SimHw, x: ExtPipes }
+struct SimState {
+    hw: SimHw, x: ExtPipes,
+    /// Simulated DP sink behind DDI B / C (created on the first DP enable).
+    sinks: [Option<super::sim_sink::SinkHandle>; 2],
+    /// What `sim_apply` lit on pipe B / C: (connector index, pixel clock, hdisplay, vdisplay).
+    cur: [Option<(usize, u32, u16, u16)>; 2],
+}
 static SIM: spin::Mutex<Option<SimState>> = spin::Mutex::new(None);
 
 fn sim_req(pipe: u32, port: u32, t: extpipe::Timing, surf: u32) -> HdmiReq {
@@ -400,7 +408,7 @@ fn sim_worker() {
 }
 
 fn sim_register() {
-    *SIM.lock() = Some(SimState { hw: SimHw::new(), x: ExtPipes::new() });
+    *SIM.lock() = Some(SimState { hw: SimHw::new(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] });
     if crate::kenv::sched::kthread::spawn("i915-pipeb-sim", sim_worker).is_none() { ilog!("drm: pipeb sim: could not start the vblank thread"); return; }
     crate::kenv::kms::register_pipe2(&SIMPIPE);
     ilog!("drm: 2 CRTCs (pipe B: extpipe sequencer on the register simulator)");
@@ -476,4 +484,75 @@ fn dryrun(m: &Mmio) {
     power::put(m, Dom::Pw2);
     power::report(m, "dryrun, end");
     ilog!("pipeb: dryrun done: DPLL{} {}; power: PW2 refs {} at end", id, if lock.is_some() { "locked" } else { "not locked" }, power::refs(Dom::Pw2));
+}
+
+// ---------------------------------------------------------------------------
+// `i915.pipeb_stub=4`: the global KmsPipes apply drives the real sequencer on
+// the register simulator, with the simulated sinks that `outputs.rs` plugs.
+
+/// A DP short pulse's link loss on the simulated sink behind DDI `ddi` (1 = B, 2 = C).
+pub(super) fn sim_lose_link(ddi: u32) {
+    if let Some(st) = SIM.lock().as_mut() {
+        if let Some(Some(h)) = st.sinks.get(ddi as usize - 1) { h.borrow_mut().lose_link(); }
+    }
+}
+
+fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
+    use super::dp_train::*;
+    let (ddi, is_dp) = super::outputs::conn_ddi(conn)?;
+    if !(1..=2).contains(&ddi) { return None; }
+    let tm = timing_of(t);
+    let req = sim_req(pipe as u32 + 1, ddi as u32, tm, 0x1000_0000);
+    if !is_dp { return Some((req, None)); }
+    let slot = ddi as usize - 1;
+    if st.sinks[slot].is_none() {
+        let s = super::sim_sink::SimSink::new(ddi as u32, HBR2, 4);
+        let h = s.into_handle();
+        st.hw.set_sink(ddi, alloc::boxed::Box::new(h.clone()));
+        st.sinks[slot] = Some(h);
+    }
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&st.sinks[slot].as_ref()?.borrow().dpcd[..16]);
+    let cfg = super::dp::DpCfg { ch: ddi, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, devid: 0x5917 };
+    Some((req, Some(cfg)))
+}
+
+/// `KmsPipes::check` on the simulator: both pipes' requests must pass the plan.
+pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
+    let mut g = SIM.lock();
+    let st = g.as_mut()?;
+    let guard = Guard::new(&st.hw);
+    for (pipe, e) in cfg.iter().enumerate() {
+        let Some((conn, t)) = e else { continue };
+        let Some((req, dp)) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        let r = match dp { Some(c) => st.x.check_dp(&guard, &req, &c).map(|_| ()), None => st.x.check_hdmi(&guard, &req).map(|_| ()) };
+        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+    }
+    Some(Ok(()))
+}
+
+/// `KmsPipes::apply` on the simulator: disables first (a pipe whose connector or mode
+/// changed counts as off), then enables, as the real sequencer does.
+pub(super) fn sim_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
+    let mut g = SIM.lock();
+    let st = g.as_mut()?;
+    for pipe in 0..2 {
+        let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
+        if st.cur[pipe].is_some() && st.cur[pipe] != want {
+            st.x.disable_pipe(&Guard::new(&st.hw), pipe as u32 + 1);
+            st.cur[pipe] = None;
+        }
+    }
+    for pipe in 0..2 {
+        let Some((conn, t)) = cfg[pipe] else { continue };
+        if st.cur[pipe].is_some() { continue; }
+        let Some((req, dp)) = sim_ddi_req(st, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        let guard = Guard::new(&st.hw);
+        let r = match dp { Some(c) => st.x.enable_dp(&guard, req, c), None => st.x.enable_hdmi(&guard, req) };
+        match r {
+            Ok(()) => { st.cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); }
+            Err(e) => { ilog!("drm: extpipe sim: enable pipe {} failed: {:?}", pipe + 1, e); return Some(Err(crate::DriverError::Io)); }
+        }
+    }
+    Some(Ok(()))
 }

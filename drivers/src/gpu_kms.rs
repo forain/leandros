@@ -334,6 +334,20 @@ pub fn ext_crtc_mask(idx: usize) -> u32 { outputs().map_or(0, |o| (o.crtc_mask)(
 
 static OUTPUTS: AtomicPtr<KmsOutputs> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Test hook behind DRM_DEBUG_FAKE_HPD with an argument (`ddi | event << 8`):
+/// the driver's simulated sink plug / unplug / short pulse. 0 = none.
+static FAKE_HPD_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn register_fake_hpd(f: fn(u32, u32)) { FAKE_HPD_HOOK.store(f as usize, Ordering::Release); }
+/// Run the registered hook; false when the driver has none.
+pub fn fake_hpd(ddi: u32, ev: u32) -> bool {
+    let h = FAKE_HPD_HOOK.load(Ordering::Acquire);
+    if h == 0 { return false; }
+    // SAFETY: only `register_fake_hpd` stores here, always a `fn(u32, u32)`.
+    let f: fn(u32, u32) = unsafe { core::mem::transmute(h) };
+    f(ddi, ev);
+    true
+}
+
 pub fn register_outputs(o: &'static KmsOutputs) {
     OUTPUTS.store(o as *const KmsOutputs as *mut KmsOutputs, Ordering::Release);
 }
