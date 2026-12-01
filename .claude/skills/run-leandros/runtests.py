@@ -39,7 +39,7 @@ Options:
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             audio-session|ffaudio|video|clickmove|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             audio-session|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
@@ -558,6 +558,7 @@ SUITES = {
     "ffaudio": ["host:virglsessiontest.py ffaudio"],
     "video": ["host:virglsessiontest.py video"],
     "clickmove": ["host:virglsessiontest.py clickmove"],
+    "ccterm": ["host:virglsessiontest.py ccterm"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
