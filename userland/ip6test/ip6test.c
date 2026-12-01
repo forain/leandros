@@ -2,6 +2,7 @@
 // Builds for the host too (cc ip6test.c) to confirm the expectations on Linux.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <linux/if_tun.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -424,6 +425,105 @@ static void test_raw6_all_stacks(void) {
     CHECK("raw6_all_stacks", ok && seen);
     if (s >= 0) close(s);
     close(r);
+}
+
+/* A raw IPv4 ICMP socket hears the namespace's ICMP traffic from socket() on, with no send first
+ * (lane netgaps2): a ping from another socket to 127.0.0.1 reaches it as echo traffic. */
+static void test_raw4_recv_first(void) {
+    int r = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (r < 0) { CHECK("raw4_recv_first", 0); return; }
+    tmo(r, 2);
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uint8_t q[16] = { 8, 0, 0, 0, 0x51, 0x52, 0, 1, 'p', 'i', 'n', 'g' }, b[256];
+    int ok = s >= 0 && sendto(s, q, 12, 0, (struct sockaddr *)&a, sizeof a) == 12;
+    int seen = 0;
+    for (int i = 0; ok && i < 6 && !seen; i++) {
+        struct pollfd pf = { .fd = r, .events = POLLIN };
+        if (poll(&pf, 1, 800) <= 0) break;
+        ssize_t g = recv(r, b, sizeof b, 0);
+        /* SOCK_RAW: the IPv4 header comes first */
+        if (g >= 28 && (b[20] == 8 || b[20] == 0)) seen = 1;
+    }
+    CHECK("raw4_recv_first", ok && seen);
+    if (s >= 0) close(s);
+    close(r);
+}
+
+static uint16_t csum16(const uint8_t *p, size_t n, uint32_t sum) {
+    for (size_t i = 0; i + 1 < n; i += 2) sum += (p[i] << 8) | p[i + 1];
+    if (n & 1) sum += p[n - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+/* Raw ICMP sockets (v4 and v6) opened BEFORE the namespace has a tap stack hear an echo request
+ * that arrives on it later: the stack gets a mirror when it is built, not at the first send. */
+static int nl_addr6_if(const char *ifn, int add, const unsigned char *a, int plen, unsigned flags);
+static int late_stack_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int r4 = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    int r6 = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (r4 < 0 || r6 < 0) return 3;
+    int t = open("/dev/net/tun", O_RDWR);
+    if (t < 0) return 4;
+    struct ifreq q; memset(&q, 0, sizeof q); strcpy(q.ifr_name, "ng2t0"); q.ifr_flags = IFF_TAP | IFF_NO_PI;
+    if (ioctl(t, TUNSETIFF, &q) != 0) return 5;
+    unsigned char a6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0x0d, 0x67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
+    int cs = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq f; memset(&f, 0, sizeof f); strcpy(f.ifr_name, "ng2t0");
+    struct sockaddr_in *sin = (struct sockaddr_in *)&f.ifr_addr;
+    sin->sin_family = AF_INET; sin->sin_addr.s_addr = htonl(0x0a4d0001);
+    if (ioctl(cs, SIOCSIFADDR, &f) != 0) return 6;
+    sin->sin_addr.s_addr = htonl(0xffffff00);
+    if (ioctl(cs, SIOCSIFNETMASK, &f) != 0) return 7;
+    if (ioctl(cs, SIOCGIFFLAGS, &f) != 0) return 8;
+    f.ifr_flags |= IFF_UP;
+    if (ioctl(cs, SIOCSIFFLAGS, &f) != 0) return 9;
+    if (nl_addr6_if("ng2t0", 1, a6, 64, 0x02) != 0) return 10;
+    if (ioctl(cs, SIOCGIFHWADDR, &f) != 0) return 11;
+    uint8_t mac[6]; memcpy(mac, f.ifr_hwaddr.sa_data, 6);
+    usleep(300000);
+    uint8_t fr[128]; memset(fr, 0, sizeof fr);
+    memcpy(fr, mac, 6); memcpy(fr + 6, "\x02\0\0\0\0\x99", 6);
+    /* v4: echo request from 10.77.0.9 to 10.77.0.1 */
+    fr[12] = 0x08; fr[13] = 0x00;
+    uint8_t *ip = fr + 14;
+    ip[0] = 0x45; ip[3] = 28; ip[8] = 64; ip[9] = 1;
+    ip[12] = 10; ip[13] = 77; ip[14] = 0; ip[15] = 9; ip[16] = 10; ip[17] = 77; ip[18] = 0; ip[19] = 1;
+    uint16_t c = csum16(ip, 20, 0); ip[10] = c >> 8; ip[11] = c;
+    uint8_t *ic = ip + 20; ic[0] = 8; ic[4] = 0x61; ic[5] = 0x62; ic[7] = 1;
+    c = csum16(ic, 8, 0); ic[2] = c >> 8; ic[3] = c;
+    if (write(t, fr, 14 + 28) != 14 + 28) return 12;
+    /* v6: echo request from 2001:db8:d67::9 to ...::1 */
+    memset(fr, 0, sizeof fr);
+    memcpy(fr, mac, 6); memcpy(fr + 6, "\x02\0\0\0\0\x99", 6);
+    fr[12] = 0x86; fr[13] = 0xdd;
+    uint8_t *h = fr + 14;
+    h[0] = 0x60; h[5] = 8; h[6] = 58; h[7] = 255;
+    memcpy(h + 8, a6, 16); h[8 + 15] = 9; memcpy(h + 24, a6, 16);
+    uint8_t *i6 = h + 40; i6[0] = 128; i6[4] = 0x61; i6[5] = 0x63; i6[7] = 1;
+    uint32_t ps = 0; for (int i = 0; i < 16; i += 2) ps += ((h[8 + i] << 8) | h[9 + i]) + ((h[24 + i] << 8) | h[25 + i]);
+    ps += 8 + 58;
+    c = csum16(i6, 8, ps); i6[2] = c >> 8; i6[3] = c;
+    if (write(t, fr, 14 + 48) != 14 + 48) return 13;
+    int got4 = 0, got6 = 0;
+    uint8_t b[256];
+    for (int i = 0; i < 20 && !(got4 && got6); i++) {
+        struct pollfd pf[2] = { { .fd = r4, .events = POLLIN }, { .fd = r6, .events = POLLIN } };
+        if (poll(pf, 2, 300) <= 0) continue;
+        if (pf[0].revents & POLLIN) { ssize_t g = recv(r4, b, sizeof b, MSG_DONTWAIT); if (g >= 28 && b[20] == 8 && b[24] == 0x61) got4 = 1; }
+        if (pf[1].revents & POLLIN) { ssize_t g = recv(r6, b, sizeof b, MSG_DONTWAIT); if (g >= 8 && b[0] == 128 && b[4] == 0x61) got6 = 1; }
+    }
+    return got4 && got6 ? 0 : (got4 ? 15 : got6 ? 16 : 17);
+}
+static void test_raw_late_stack(void) {
+    pid_t k = fork();
+    if (k == 0) _exit(late_stack_body());
+    int st = 0; waitpid(k, &st, 0);
+    errno = WIFEXITED(st) ? WEXITSTATUS(st) : -1;   /* 15: v6 missing, 16: v4 missing, 17: both */
+    CHECK("raw_late_stack", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
 static void test_icmp6_filter(void) {
@@ -1729,7 +1829,6 @@ static void test_dad_failed_peer(void) {
 
 /* A vif of a non-initial netns: its address is listed in THAT netns's /proc/net/if_inet6 (not the
  * NICs of the initial one), and not in the initial netns's. */
-#include <linux/if_tun.h>
 static int vif_ns_body(void) {
     unsigned char a[16] = { 0x20, 0x01, 0x0d, 0xb8, 0x0d, 0x66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 };
     if (unshare(CLONE_NEWNET) != 0) return 2;
@@ -1806,6 +1905,8 @@ int main(int argc, char **argv) {
     test_raw6_eperm();
     test_icmp6_filter();
     test_raw6_all_stacks();
+    test_raw4_recv_first();
+    test_raw_late_stack();
     test_pktinfo6();
     test_opts6();
     test_pton_ntop6();
