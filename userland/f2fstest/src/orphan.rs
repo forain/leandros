@@ -39,7 +39,11 @@ pub unsafe fn mmaporphan(dir: &[u8]) -> i32 {
     unlink(p);
     if core::ptr::read_volatile(m.add(LEN - 1)) != 0x5A { out(b"FAIL mmaporphan content\n"); return 1; }
     let held = crate::statfs_bfree(d).unwrap_or(0);
-    if held + 200 > base { out(b"FAIL mmaporphan file took no space\n"); return 1; }
+    if held + 200 > base {
+        out(b"FAIL mmaporphan file took no space base="); out_dec(base);
+        out(b" held="); out_dec(held); out(b"\n");
+        return 1;
+    }
     munmap(m, LEN);
     let mut now = 0;
     for _ in 0..30 {
