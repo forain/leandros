@@ -189,22 +189,23 @@ while [ $r -le 2 ]; do
   base=$(lastn $prev)
   echo "ROUND $r: migrating at tick $base"
   mon "migrate \"exec:cat > mig$r.bin\"" >/dev/null
-  i=0; st=; while [ $i -lt 600 ]; do st=$(mon "info migrate" | grep -a 'Migration status' | head -n 1); case "$st" in *completed*|*failed*) break;; esac; i=$((i+4)); done
-  echo "ROUND $r: $st"
+  i=0; st=; while [ $i -lt 600 ]; do st=$(mon "info migrate" | grep -a -i 'status' | head -n 1); case "$st" in *completed*|*failed*|*cancel*) break;; esac; i=$((i+4)); done
+  echo "ROUND $r: Migration status: $st"
   ls -la mig$r.bin | cut -c1-60
-  mon quit >/dev/null; wait $P
+  mon quit >/dev/null; wait
   rm -f mon.sock
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || echo "ROUND $r: NO PROGRESS after restore"
   echo "ROUND $r: before=$base after=$(lastn s$r.log)"
   grep -a '^TICK' s$r.log | tail -n 3
-  grep -a -c 'ping=fail' s$r.log | sed 's/^/ROUND_PINGFAIL: /'
-  grep -a -c 'blk=fail' s$r.log | sed 's/^/ROUND_BLKFAIL: /'
-  grep -a -c 'wr=fail' s$r.log | sed 's/^/ROUND_WRFAIL: /'
+  echo "ROUND_PINGFAIL: $(grep -a -c 'ping=fail' s$r.log)"
+  echo "ROUND_BLKFAIL: $(grep -a -c 'blk=fail' s$r.log)"
+  echo "ROUND_WRFAIL: $(grep -a -c 'wr=fail' s$r.log)"
   prev=s$r.log; r=$((r+1))
 done
-mon quit >/dev/null; wait $P
+mon quit >/dev/null; wait
 echo "ERRS: $(cat s*.log.err | grep -a -i 'error\|fail' | head -n 5 | tr '\n' '|')"
+cat s*.log | grep -a -i 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
 echo "KMSG_N: $(cat s*.log | grep -a -c -i 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
 echo MIG_DONE
 """
@@ -246,7 +247,7 @@ def run_mig_case(check, env):
     check("migrate: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
     check("migrate: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
     for r in (1, 2):
-        check(f"migrate round {r}: migration to a file completes", f"ROUND {r}: Migration status: completed" in out, "status")
+        check(f"migrate round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
         check(f"migrate round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
               f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
     def worst(tag):
