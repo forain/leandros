@@ -689,6 +689,27 @@ build_gstreamer() {
     stage_container_port "$port" "$arch" gstreamer GStreamer GSTREAMER
 }
 
+# Function to stage FFmpeg 8.1 + V4L2 Request HEVC hwaccel (ports/ffmpeg62, aarch64 only): the
+# libavcodec.so.62 family Firefox dlopens plus ffmpeg/ffprobe. LEANDROS_FFMPEG62_REBUILD=1 forces it,
+# LEANDROS_SKIP_FFMPEG62=1 skips it (the aarch64 image then has no libavcodec.so.62).
+build_ffmpeg62() {
+    local arch="$1"
+    [[ "$arch" == aarch64 ]] || return 0
+    echo "🎬 Staging $arch FFmpeg (V4L2 Request)..."
+    if [[ "${LEANDROS_SKIP_FFMPEG62:-0}" == 1 ]]; then
+        echo "⚠️  LEANDROS_SKIP_FFMPEG62=1, skipping"
+        return 0
+    fi
+    local port="$ROOT_DIR/ports/ffmpeg62"
+    local stamp="$port/out/$arch/.stamp"
+    if [[ "${LEANDROS_FFMPEG62_REBUILD:-0}" != 1 && -f "$stamp" ]] \
+       && leandros_port_fresh "$port" "$arch"; then
+        echo "  up to date ($port/out/$arch)"
+        return 0
+    fi
+    stage_container_port "$port" "$arch" ffmpeg62 FFmpeg FFMPEG62
+}
+
 # Function to stage libflatpak (ports/libflatpak): Alpine 3.24 flatpak's libflatpak.so.0
 # + closure for cosmic-store's `flatpak` feature, plus its -dev tree merged into the
 # cross sysroot. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
@@ -1284,6 +1305,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_portal build_portal "$arch"
     phase build_pipewire build_pipewire "$arch"
     phase build_gstreamer build_gstreamer "$arch"
+    phase build_ffmpeg62 build_ffmpeg62 "$arch"
     phase build_libflatpak build_libflatpak "$arch"
     phase build_alpine_pkgs build_alpine_pkgs "$arch"
     phase build_apk build_apk "$arch"

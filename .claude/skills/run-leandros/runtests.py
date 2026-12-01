@@ -158,6 +158,21 @@ LONGLINE_CHECK = (
     + "echo \"longline: $__n steps: PASS\"; test $__n = 80"
 )
 
+# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is ports/ffmpeg62
+# (FFmpeg 8.1 + V4L2 Request HEVC hwaccel): the ffmpeg CLI loads it, has the hevc_v4l2request hwaccel (device type drm) and the hevc/sand pieces, and decodes.
+FFREQ_CHECK = (
+    "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"ffreq: $1: PASS\" || { echo \"ffreq: $1: FAIL\"; __f=1; }; }; "
+    "t libs 'test -e /usr/lib/libavcodec.so.62 && test -e /usr/lib/libavutil.so.60 && test -e /usr/lib/libswresample.so.6'; "
+    "if [ \"$(uname -m)\" = aarch64 ]; then "
+    "t ffmpeg_version '/usr/bin/ffmpeg -hide_banner -version | grep -q \"^ffmpeg version\"'; "
+    "t hwaccel_drm '/usr/bin/ffmpeg -hide_banner -hwaccels | grep -qx drm'; "
+    "t hevc_v4l2request 'grep -q hevc_v4l2request /usr/lib/libavcodec.so.62'; "
+    "t hevc_decoder '/usr/bin/ffmpeg -hide_banner -decoders | grep -q \" hevc \"'; "
+    "t sand_unsand '/usr/bin/ffmpeg -hide_banner -filters | grep -q unsand'; "
+    "t sw_decode '/usr/bin/ffmpeg -nostdin -v error -i /usr/share/sounds/leandros/clip-mpeg4-vorbis.mkv -f null -'; "
+    "fi; test $__f = 0"
+)
+
 SYSFS_CHECK = (
     "__f=0; "
     "t() { eval \"$2\" >/dev/null 2>&1 && echo \"sysfs: $1: PASS\" || { echo \"sysfs: $1: FAIL\"; __f=1; }; }; "
@@ -267,6 +282,7 @@ def rawline_run(c, timeout, arch):
 
 
 SUITES = {
+    "ffreq": [FFREQ_CHECK],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
