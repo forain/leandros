@@ -24,7 +24,7 @@ pub mod hw {
     use super::*;
     use crate::pci::serial_debug;
     use alloc::format;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use leandros_lib::mmio::{MmioRd, MmioWr};
     use mm::kva::{ioremap, CacheMode};
 
@@ -100,6 +100,16 @@ pub mod hw {
         if let Some(m) = maxr { let _ = fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, m[1], 0]); }
         let c = Core::map()?;
         c.reset_irq();
+        let mut c = c;
+        c.sleepy = true;
+        INTC_VA.store(c.intc, Ordering::Release);
+        // Completion interrupt: the EN bits are already set by `reset_irq`; the line is level high.
+        if crate::irq::request_irq(crate::irq::IrqSource::Line(32 + SPI), hevc_isr, 0).is_ok() {
+            c.irq = true;
+            serial_debug("[hevc] completion by IRQ (SPI 98)\n");
+        } else {
+            serial_debug("[hevc] no IRQ line, sleeping poll\n");
+        }
         Some(c)
     }
 
@@ -197,6 +207,27 @@ pub mod hw {
     pub struct Core {
         pub hevc: usize,
         pub intc: usize,
+        /// Completion by interrupt (SPI 98) with the caller asleep; false = polled.
+        pub irq: bool,
+        /// Sleep between register polls instead of spinning (production, task context).
+        pub sleepy: bool,
+    }
+
+    /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.
+    static PENDING: AtomicU32 = AtomicU32::new(0);
+    static INTC_VA: AtomicUsize = AtomicUsize::new(0);
+    static WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+
+    extern "C" fn hevc_isr(_ctx: usize) -> crate::irq::IrqReturn {
+        let intc = INTC_VA.load(Ordering::Acquire);
+        if intc == 0 { return crate::irq::IrqReturn::None; }
+        let ic = rd(intc, 0);
+        let got = ic & (IC_ACTIVE1_INT | IC_ACTIVE2_INT);
+        if got == 0 { return crate::irq::IrqReturn::None; }
+        wr(intc, 0, ic & !IC_SET_ZERO_MASK);
+        PENDING.fetch_or(got, Ordering::Release);
+        WQ.wake_all();
+        crate::irq::IrqReturn::Handled
     }
 
     /// One picture's buffers (all bus addresses = physical, see the IOMMU note in the lane report).
@@ -223,7 +254,7 @@ pub mod hw {
         pub fn map() -> Option<Core> {
             let hevc = ioremap(HEVC_PHYS, HEVC_LEN, CacheMode::Uncached)?;
             let intc = ioremap(INTC_PHYS, INTC_LEN, CacheMode::Uncached)?;
-            Some(Core { hevc, intc })
+            Some(Core { hevc, intc, irq: false, sleepy: false })
         }
         fn a(&self, off: u32, v: u32) { wr(self.hevc, off as usize, v) }
         fn r(&self, off: u32) -> u32 { rd(self.hevc, off as usize) }
@@ -237,8 +268,20 @@ pub mod hw {
             wr(self.intc, 0, st);
         }
 
+        /// Forget any stale latched completion of `bit`; call before starting the phase.
+        fn arm(&self, bit: u32) { PENDING.fetch_and(!bit, Ordering::AcqRel); }
+
         fn wait_irq(&self, bit: u32, timeout_us: u64) -> bool {
             let t0 = now_us();
+            if self.irq {
+                let deadline = sched::monotonic_ns().saturating_add(timeout_us.saturating_mul(1000));
+                WQ.wait_event_deadline(|| PENDING.load(Ordering::Acquire) & bit != 0, deadline);
+                if PENDING.fetch_and(!bit, Ordering::AcqRel) & bit != 0 { return true; }
+                // A lost interrupt: look at the register once before declaring a timeout.
+                let ic = rd(self.intc, 0);
+                if ic & bit != 0 { wr(self.intc, 0, ic & !IC_SET_ZERO_MASK); return true; }
+                return false;
+            }
             loop {
                 let ic = rd(self.intc, 0);
                 if ic & bit != 0 {
@@ -246,7 +289,7 @@ pub mod hw {
                     return true;
                 }
                 if now_us().wrapping_sub(t0) > timeout_us { return false; }
-                core::hint::spin_loop();
+                if self.sleepy { WQ.wait_event_timeout(|| false, 100_000); } else { core::hint::spin_loop(); }
             }
         }
 
@@ -270,6 +313,7 @@ pub mod hw {
             self.addr(RPI_COEFFWBASE, b.coeff.phys as u64);
             self.len(RPI_COEFFWSTRIDE, coeff_stride);
             self.a(RPI_CFNUM, n);
+            self.arm(IC_ACTIVE1_INT);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
             if !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) {
@@ -308,6 +352,7 @@ pub mod hw {
             self.addr(RPI_MVBASE, b.mv_base);
             self.addr(RPI_COLBASE, b.col_base);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.arm(IC_ACTIVE2_INT);
             self.a(RPI_NUMROWS, plan.ctb_height);
             if !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
                 let st = self.r(RPI_STATUS2);

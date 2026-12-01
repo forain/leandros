@@ -18,7 +18,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
 use drivers::rpi_hevc::front::{desand_nv12, sand_layout, Backend, Front, Geom, PicJob, Sequencer, Ts};
 use drivers::rpi_hevc::hw::{upload_cmds, Core, DmaBuf, PicBufs};
-use drivers::rpi_hevc::job;
+use drivers::rpi_hevc::hw::RunError;
+use drivers::rpi_hevc::{job, sizing};
 
 
 /// The decoder reaches memory below 4 GiB (IOMMU2 is in bypass).
@@ -83,33 +84,21 @@ impl Drop for FrameBuf {
     }
 }
 
-fn pool_alloc(len: usize) -> Option<DmaBuf> {
+/// Pooled frame/mv buffers are matched on their page-rounded usable length and their name.
+fn pool_alloc(len: usize, name: &'static str) -> Option<DmaBuf> {
     {
         let mut pool = POOL.lock();
-        let want = (len.div_ceil(4096)).next_power_of_two() * 4096;
-        if let Some(i) = pool.iter().position(|b| b.len == want) { return Some(pool.swap_remove(i)); }
+        let want = sizing::align_up(len.max(1), 4096);
+        if let Some(i) = pool.iter().position(|b| b.len == want && b.name == name) { return Some(pool.swap_remove(i)); }
     }
-    DmaBuf::alloc(len, DMA_LIMIT)
+    DmaBuf::alloc_named(len, DMA_LIMIT, name)
 }
 
-/// Overflow canary in the last 64 bytes of a scratch buffer (the decoder lays rows out to the end of it).
-const CANARY: u8 = 0xA5;
-
-fn canary_arm(b: &mut DmaBuf) {
-    let n = b.len;
-    if let Some(t) = b.bytes_mut().get_mut(n.saturating_sub(64)..) { t.fill(CANARY); }
-    b.flush();
-}
-
-fn canary_ok(b: &DmaBuf) -> bool {
-    b.flush();
-    b.bytes().get(b.len.saturating_sub(64)..).is_some_and(|t| t.iter().all(|&x| x == CANARY))
-}
-
-fn grow(slot: &mut Option<DmaBuf>, need: usize) -> bool {
+/// Make `slot` at least `need` bytes (never shrinks). The hardware must be idle (or the buffer leaked).
+fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
     if slot.as_ref().is_some_and(|b| b.len >= need) { return true; }
     if let Some(b) = slot.take() { b.free(); }
-    *slot = DmaBuf::alloc(need, DMA_LIMIT);
+    *slot = DmaBuf::alloc_named(need, DMA_LIMIT, name);
     slot.is_some()
 }
 
@@ -121,10 +110,12 @@ struct HevcBe {
     frames: [Option<Arc<FrameBuf>>; 17],
     outq: VecDeque<Out>,
     staged: Option<DmaBuf>,
+    /// The hardware may still be writing (timeout/overrun): nothing it was given is ever freed.
+    leaked: bool,
 }
 
 impl HevcBe {
-    fn new() -> HevcBe { HevcBe { frames: core::array::from_fn(|_| None), outq: VecDeque::new(), staged: None } }
+    fn new() -> HevcBe { HevcBe { frames: core::array::from_fn(|_| None), outq: VecDeque::new(), staged: None, leaked: false } }
     fn unstage(&mut self) { if let Some(b) = self.staged.take() { b.free(); } }
 }
 
@@ -152,6 +143,8 @@ impl Backend for HevcBe {
 
     fn decode(&mut self, job: &PicJob) -> bool {
         let ok = self.decode_inner(job);
+        // After a timeout/overrun the hardware may still read the staged bitstream: leak it.
+        if self.leaked { if let Some(b) = self.staged.take() { core::mem::forget(b); } }
         self.unstage();
         ok
     }
@@ -166,26 +159,20 @@ impl Backend for HevcBe {
 impl HevcBe {
     fn decode_inner(&mut self, job: &PicJob) -> bool {
         let slot = usize::from(job.slot);
-        if slot >= self.frames.len() { return false; }
+        if slot >= self.frames.len() || self.staged.is_none() { return false; }
         let g = job.geom;
         if g.w == 0 || g.h == 0 || g.w > 4096 || g.h > 4096 { return false; }
-        let (_cs, hh, bytes) = sand_layout(g.w, g.h);
-        let (Some(y), mv) = (pool_alloc(bytes), if job.need_mv { pool_alloc((align(g.w, 64) as usize).saturating_mul((align(g.h, 64) >> 4) as usize)) } else { None }) else { return false };
+        let (cs, hh, bytes) = sand_layout(g.w, g.h);
+        let Some(y) = pool_alloc(bytes, "frame") else { return false };
+        let mv = if job.need_mv { pool_alloc(sizing::colmv_picsize(g.w, g.h), "mv") } else { None };
         if job.need_mv && mv.is_none() { y.free(); return false; }
         let cur = Arc::new(FrameBuf { y: Some(y), mv, geom: g });
-        let Some(staged) = self.staged.as_ref() else { return false };
-        let _ = staged;
         let mut hwg = HW.lock();
         let Some(sh) = hwg.as_mut() else { return false };
-        // Generous: the row strides come from these sizes and the decoder writes to the end of a row.
-        let px = (g.w as usize).saturating_mul(g.h as usize);
-        let (pu_b, co_b) = job::pu_coeff_sizes(g.w, g.h);
-        let (pu_b, co_b) = (pu_b.saturating_mul(4).max(px), co_b.saturating_mul(2).max(px.saturating_mul(2)));
+        let (pu_b, co_b) = sizing::pu_coeff_sizes(g.w, g.h);
         let cmd_b = job.plan.cmds.len().saturating_mul(core::mem::size_of::<job::RpiCmd>()).saturating_add(4096);
-        if !grow(&mut sh.pu, pu_b) || !grow(&mut sh.coeff, co_b) || !grow(&mut sh.cmds, cmd_b.max(1 << 18)) { return false; }
-        if let Some(b) = sh.pu.as_mut() { canary_arm(b); }
-        if let Some(b) = sh.coeff.as_mut() { canary_arm(b); }
-        let (Some(pu), Some(coeff), Some(cmds)) = (sh.pu.as_ref(), sh.coeff.as_ref(), sh.cmds.as_mut()) else { return false };
+        if !grow(&mut sh.pu, pu_b, "pu") || !grow(&mut sh.coeff, co_b, "coeff") || !grow(&mut sh.cmds, cmd_b.max(1 << 18), "cmds") { return false; }
+        let Some(cmds) = sh.cmds.as_mut() else { return false };
         if !upload_cmds(cmds, &job.plan.cmds) { return false; }
         let cur_y = cur.phys();
         let chroma_off = (hh as u64).saturating_mul(128);
@@ -194,21 +181,39 @@ impl HevcBe {
             if let Some(f) = f { if f.geom.w == g.w && f.geom.h == g.h { *r = (f.phys(), f.phys().saturating_add(chroma_off)); } }
         }
         let col = job.plan.dpbno_col.and_then(|s| self.frames.get(s)).and_then(|f| f.as_ref()).map_or(0, |f| f.mv_phys());
-        let (cs, _, _) = sand_layout(g.w, g.h);
-        let bufs = PicBufs {
-            cmds, pu, coeff, out_y: cur_y, out_c: cur_y.saturating_add(chroma_off),
-            luma_stride: cs as u32, chroma_stride: cs as u32, refs,
-            mv_base: if job.plan.mk_aux { cur.mv_phys() } else { 0 }, col_base: col, colmv_stride: align(g.w, 64),
-        };
-        let r = sh.core.run(&job.plan, &bufs, arch_aarch64::exception::serror_checkpoint);
-        let (pu_ok, co_ok) = (sh.pu.as_ref().is_none_or(canary_ok), sh.coeff.as_ref().is_none_or(canary_ok));
-        if !pu_ok || !co_ok || r.is_err() {
-            drivers::pci::serial_debug(&alloc::format!("[hevcsf] {}x{} poc={} cmds={} pu_canary={} coeff_canary={} run={:?}\n",
-                g.w, g.h, job.poc, job.plan.cmds.len(), pu_ok, co_ok, r));
+        let mut result = Ok(());
+        for attempt in 0..8 {
+            let (Some(pu), Some(coeff), Some(cmds)) = (sh.pu.as_ref(), sh.coeff.as_ref(), sh.cmds.as_ref()) else { return false };
+            let extra: Vec<&DmaBuf> = [cur.y.as_ref(), cur.mv.as_ref()].into_iter().flatten().collect();
+            let bufs = PicBufs {
+                cmds, pu, coeff, out_y: cur_y, out_c: cur_y.saturating_add(chroma_off),
+                luma_stride: cs as u32, chroma_stride: cs as u32, refs,
+                mv_base: if job.plan.mk_aux { cur.mv_phys() } else { 0 }, col_base: col, colmv_stride: align(g.w, 64),
+                extra: &extra,
+            };
+            result = sh.core.run(&job.plan, &bufs, arch_aarch64::exception::serror_checkpoint);
+            drop(extra);
+            // As Linux: an exhausted stream grows one step and phase 1 runs again (the hardware is idle).
+            let Err(RunError::Exhausted { pu: ex_pu, coeff: ex_co }) = result else { break };
+            if attempt == 7 { break; }
+            let (np, nc) = (sizing::next_size(sh.pu.as_ref().map_or(0, |b| b.len)), sizing::next_size(sh.coeff.as_ref().map_or(0, |b| b.len)));
+            let ok = (!ex_pu || (np <= sizing::SCRATCH_MAX && grow(&mut sh.pu, np, "pu")))
+                && (!ex_co || (nc <= sizing::SCRATCH_MAX && grow(&mut sh.coeff, nc, "coeff")));
+            if !ok { break; }
+        }
+        if let Err(e) = &result {
+            drivers::pci::serial_debug(&alloc::format!("[hevcsf] {}x{} poc={} cmds={} run={:?}\n", g.w, g.h, job.poc, job.plan.cmds.len(), e));
+            if matches!(e, RunError::Phase1Timeout(_) | RunError::Phase2Timeout(_) | RunError::Overrun(_)) {
+                // The hardware may still write to any buffer it was given: never free or reuse them.
+                self.leaked = true;
+                for b in [sh.pu.take(), sh.coeff.take(), sh.cmds.take()].into_iter().flatten() { core::mem::forget(b); }
+                core::mem::forget(cur);
+                return false;
+            }
         }
         drop(hwg);
         if let Some(f) = self.frames.get_mut(slot) { *f = Some(cur); }
-        r.is_ok()
+        result.is_ok()
     }
 }
 
