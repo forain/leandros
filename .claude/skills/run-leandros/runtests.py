@@ -283,6 +283,32 @@ def rawline_run(c, timeout, arch):
     return r
 
 
+# Long suites split into parts that run as separate commands (lane slowsplit), so a merge-queue shard
+# never waits on one 20-minute suite. Every case runs exactly once across the parts of a suite
+# (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern).
+# The third value is the part's share of the unsplit command's recorded duration (SPLIT_SEED, below),
+# measured on aarch64 TCG (first run after the split; later runs use each part's own record).
+# privsep_count (sshsmoke) leaves the guest without sshd on some trees: its part stays the LAST ssh part.
+SSHP = "host:sshsmoke.py --phases "
+SPLIT_PARTS = [
+    ("host:sshsmoke.py", [
+        (SSHP + "quick,options,forwarding,accounts_extra,sshdcfg --sections match,forward", 0.145),
+        (SSHP + "sshdcfg --sections certs,matchhost,principals", 0.196),
+        (SSHP + "sshdcfg --sections revoked,env,rehash", 0.133),
+        (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.175),
+        (SSHP + "sshdcfg2 --sections stream", 0.177),
+        (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_crash,privsep_count", 0.123)]),
+    ("host:trialwatchtest.py", [
+        ("host:trialwatchtest.py --cases blip", 0.29),
+        ("host:trialwatchtest.py --cases loss", 0.76),
+        ("host:trialwatchtest.py --cases promote", 0.18)]),
+    ("host:f2fsckpttest.py", [
+        ("host:f2fsckpttest.py --count-only", 0.12),
+        ("host:f2fsckpttest.py --cut-mode plain", 0.46),
+        ("host:f2fsckpttest.py --cut-mode cfg", 0.46)]),
+]
+PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
+
 SUITES = {
     "ffreq": [FFREQ_CHECK],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
@@ -383,7 +409,7 @@ SUITES = {
                 # Console poll/epoll, empty poll/select sets and VT_WAITACTIVE
                 # park narrow and wake on input / their deadline / a VT switch.
                 "host:kparkstest.py",
-                "host:sshsmoke.py",
+                *PARTS["host:sshsmoke.py"],
                 # libflatpak appstream refresh from a local ostree remote: pull of appstream2/<arch> + extraction (lane appstream; needs network for apk).
                 "host:appstreamtest.py",
                 # Network-free Flatpak: local ostree repo (runtime + app), --user install, run through the real bwrap sandbox, uninstall (lane flatrun).
@@ -411,9 +437,9 @@ SUITES = {
                 "host:f2fscommittest.py",
                 # Atomic small writes: checkpoints per write (plain 1, cosmic-config 2) and power cuts
                 # between fsync / rename / dir fsync (lane f2fsckpt3; own boots, stops this VM).
-                "host:f2fsckpttest.py", "host:f2fsfulltest.py",
+                *PARTS["host:f2fsckpttest.py"], "host:f2fsfulltest.py",
                 # Netwatch trial watch end to end through deploy-kernel (lane slowtier 2026-11-22; ~8 min x86_64 KVM, ~16 min aarch64 TCG, scheduled first as the longest shard job).
-                "host:trialwatchtest.py",
+                *PARTS["host:trialwatchtest.py"],
                 # Space reuse on a small f2fs volume: churn writes N x capacity,
                 # statfs/ENOSPC and fsck invariants (lane f2fsgc; own boot, stops this VM).
                 # A spin-locked caller reading a file (the wifi-brcmf ctl poll) must not stall f2fs
@@ -545,7 +571,8 @@ SUITES = {
     "stdev": ["host:stdevtest.py"],
     "f2fsnid": ["host:f2fsnidtest.py"],
     "f2fscommit": ["host:f2fscommittest.py"],
-    "f2fsckpt": ["host:f2fsckpttest.py"],
+    "f2fsckpt": PARTS["host:f2fsckpttest.py"],
+    "trialwatch": PARTS["host:trialwatchtest.py"],
     "f2fsgc": ["host:f2fsgctest.py"],
     "a64acpi": ["host:a64acpitest.py"],
     "blank": ["host:blanktest.py"],
@@ -580,7 +607,6 @@ SUITES = {
     "pagecache-crash": ["host:pagecache-crashtest.py"],
     "powerctl": ["host:powerctltest.py"],
     "reboot": ["host:reboottest.py"],
-    "trialwatch": ["host:trialwatchtest.py"],
     "conloss": ["host:conlosstest.py"],
     "conlossnoise": ["host:conlossnoisetest.py"],
     "uartgap": ["host:uartgaptest.py"],
@@ -591,7 +617,7 @@ SUITES = {
     # Per-suite timeouts live in HOST_TIMEOUTS.
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
              "host:pagecache-crashtest.py", "host:usbunplugtest.py", "host:powerctltest.py",
-             "host:f2fsfulltest.py", "host:trialwatchtest.py"],
+             "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
     "cmdline": ["host:cmdlinetest.py"],
@@ -699,7 +725,8 @@ SUITES = {
     # (sshsmoke.py: banner, password exec, exit status, stdin EOF, pty).
     # sshfull adds key auth, root refusal, window change, sftp/scp, and git
     # over ssh and https.
-    "ssh": ["host:sshsmoke.py"],
+    "ssh": PARTS["host:sshsmoke.py"],
+    "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
     "sshfull": ["host:sshsmoke.py --full"],
 }
@@ -1061,6 +1088,22 @@ def load_durations(arch):
         return {}
 
 
+# A long suite split into parts (lane slowsplit): until a part has a recorded duration of its own, it
+# is scheduled as its share of the unsplit command's recorded duration (so longest-first places the
+# parts right on the first run after the split). {part command: (old unsplit command, share)}.
+SPLIT_SEED = {c: (old, share) for old, parts in SPLIT_PARTS for c, share in parts}
+
+
+def seed_durations(dur, cmds):
+    """dur with an estimate for every split part that has no record of its own yet."""
+    out = dict(dur)
+    for c in cmds:
+        old = SPLIT_SEED.get(c)
+        if c not in out and old and old[0] in out:
+            out[c] = round(out[old[0]] * old[1], 1)
+    return out
+
+
 def record_durations(arch, rows):
     """Remember how long each command that passed took (the next sharded run partitions by it)."""
     try:
@@ -1125,7 +1168,7 @@ def make_shard_tree(dest):
 def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repeat, out):
     import shutil
     import threading
-    dur = load_durations(arch)
+    dur = seed_durations(load_durations(arch), cmds)
     # Latency-limited suites (EXCLUSIVE_HOST) run alone, after every other shard has finished: their
     # limits are on wakeup latency, which a host with every core busy with sibling guests blows through.
     excl = [c for c in cmds if c.startswith("host:") and c.split()[0][len("host:"):] in EXCLUSIVE_HOST]
