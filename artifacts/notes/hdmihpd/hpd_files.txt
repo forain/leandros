@@ -1,0 +1,7 @@
+i915_hpd_short_storm_ctl
+i915_hpd_storm_ctl
+i915_ignore_long_hpd
+i915_power_domain_info
+i915_vbt
+Threshold: 50
+Detected: no

@@ -1,0 +1,123 @@
+CRTC info
+---------
+[CRTC:59:pipe A]:
+	uapi: enable=yes, active=yes, mode="": 60 138700 1920 1968 2000 2080 1080 1083 1088 1111 0x0 0xa
+	hw: enable=yes, active=yes
+	adjusted_mode="1920x1080": 60 138700 1920 1968 2000 2080 1080 1083 1088 1111 0x48 0xa
+	pipe__mode="1920x1080": 60 138700 1920 1968 2000 2080 1080 1083 1088 1111 0x40 0xa
+	pipe src=1920x1080+0+0, dither=yes, bpp=18
+	port_clock=270000, lane_count=2
+	num_scalers=2, scaler_users=0 scaler_id=-1 scaling_filter=0 sharpness_strength=0, scalers[0]: use=no, mode=10000000, scalers[1]: use=no, mode=0
+	background color (10bpc XRGB2101010): 00000000
+	[ENCODER:110:DDI A/PHY A]: connectors:
+		[CONNECTOR:111:eDP-1]
+	[PLANE:35:plane 1A]: type=PRI
+		uapi: [FB:112] XR24 little-endian (0x34325258),0x100000000000001,1920x1080, visible=visible, src=1920.000000x1080.000000+0.000000+0.000000, dst=1920x1080+0+0, rotation=0 (0x00000001)
+		hw: [FB:112] XR24 little-endian (0x34325258),0x100000000000001,1920x1080, visible=yes, src=1920.000000x1080.000000+0.000000+0.000000, dst=1920x1080+0+0, rotation=0 (0x00000001)
+	[PLANE:44:plane 2A]: type=OVL
+		uapi: [FB:0] n/a,0x0,0x0,, visible=hidden, src=0.000000x0.000000+0.000000+0.000000, dst=0x0+0+0, rotation=0 (0x00000001)
+	[PLANE:53:cursor A]: type=CUR
+		uapi: [FB:152] AR24 little-endian (0x34325241),0x0,256x256, visible=visible, src=256.000000x256.000000+0.000000+0.000000, dst=256x256+957+539, rotation=0 (0x00000001)
+		hw: [FB:152] AR24 little-endian (0x34325241),0x0,256x256, visible=yes, src=256.000000x256.000000+0.000000+0.000000, dst=256x256+957+539, rotation=0 (0x00000001)
+	underrun reporting: cpu=yes pch=yes
+[CRTC:84:pipe B]:
+	uapi: enable=yes, active=yes, mode="": 60 148352 1920 2008 2052 2200 1080 1084 1089 1125 0x0 0x5
+	hw: enable=yes, active=yes
+	adjusted_mode="": 60 148352 1920 2008 2052 2200 1080 1084 1089 1125 0x0 0x5
+	pipe__mode="1920x1080": 60 148351 1920 2008 2052 2200 1080 1084 1089 1125 0x40 0x5
+	pipe src=1920x1080+0+0, dither=no, bpp=36
+	port_clock=222527, lane_count=4
+	num_scalers=2, scaler_users=0 scaler_id=-1 scaling_filter=0 sharpness_strength=0, scalers[0]: use=no, mode=0, scalers[1]: use=no, mode=0
+	background color (10bpc XRGB2101010): 00000000
+	[ENCODER:118:DDI B/PHY B]: connectors:
+		[CONNECTOR:129:HDMI-A-1]
+	[PLANE:60:plane 1B]: type=PRI
+		uapi: [FB:112] XR24 little-endian (0x34325258),0x100000000000001,1920x1080, visible=visible, src=1920.000000x1080.000000+0.000000+0.000000, dst=1920x1080+0+0, rotation=0 (0x00000001)
+		hw: [FB:112] XR24 little-endian (0x34325258),0x100000000000001,1920x1080, visible=yes, src=1920.000000x1080.000000+0.000000+0.000000, dst=1920x1080+0+0, rotation=0 (0x00000001)
+	[PLANE:69:plane 2B]: type=OVL
+		uapi: [FB:0] n/a,0x0,0x0,, visible=hidden, src=0.000000x0.000000+0.000000+0.000000, dst=0x0+0+0, rotation=0 (0x00000001)
+	[PLANE:78:cursor B]: type=CUR
+		uapi: [FB:153] AR24 little-endian (0x34325241),0x0,256x256, visible=visible, src=256.000000x256.000000+0.000000+0.000000, dst=256x256+957+539, rotation=0 (0x00000001)
+		hw: [FB:153] AR24 little-endian (0x34325241),0x0,256x256, visible=yes, src=256.000000x256.000000+0.000000+0.000000, dst=256x256+957+539, rotation=0 (0x00000001)
+	underrun reporting: cpu=yes pch=yes
+[CRTC:109:pipe C]:
+	uapi: enable=no, active=no, mode="": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+	hw: enable=no, active=no
+	adjusted_mode="": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+	pipe__mode="": 0 0 0 0 0 0 0 0 0 0 0x0 0x0
+	pipe src=0x0+0+0, dither=no, bpp=0
+	port_clock=0, lane_count=0
+	num_scalers=1, scaler_users=0 scaler_id=-1 scaling_filter=0 sharpness_strength=0, scalers[0]: use=no, mode=0
+	background color (10bpc XRGB2101010): 00000000
+	[PLANE:85:plane 1C]: type=PRI
+		uapi: [FB:0] n/a,0x0,0x0,, visible=hidden, src=0.000000x0.000000+0.000000+0.000000, dst=0x0+0+0, rotation=0 (0x00000001)
+	[PLANE:94:plane 2C]: type=OVL
+		uapi: [FB:0] n/a,0x0,0x0,, visible=hidden, src=0.000000x0.000000+0.000000+0.000000, dst=0x0+0+0, rotation=0 (0x00000001)
+	[PLANE:103:cursor C]: type=CUR
+		uapi: [FB:0] n/a,0x0,0x0,, visible=hidden, src=0.000000x0.000000+0.000000+0.000000, dst=0x0+0+0, rotation=0 (0x00000001)
+	underrun reporting: cpu=yes pch=yes
+
+Connector info
+--------------
+[CONNECTOR:111:eDP-1]: status: connected
+	physical dimensions: 310x170mm
+	subpixel order: Unknown
+	CEA rev: 0
+	DPCD rev: 12
+	audio support: no
+	DP branch device present: no
+	HDCP version: No Connector Support
+	max bpc: 6
+	fixed modes:
+		"1920x1080": 60 138700 1920 1968 2000 2080 1080 1083 1088 1111 0x48 0xa
+		"1920x1080": 40 92430 1920 1968 2000 2080 1080 1083 1088 1111 0x40 0xa
+	modes:
+		"1920x1080": 60 138700 1920 1968 2000 2080 1080 1083 1088 1111 0x48 0xa
+		"1920x1080": 40 92430 1920 1968 2000 2080 1080 1083 1088 1111 0x40 0xa
+[CONNECTOR:119:DP-1]: status: disconnected
+[CONNECTOR:129:HDMI-A-1]: status: connected
+	physical dimensions: 630x360mm
+	subpixel order: Unknown
+	CEA rev: 3
+	audio support: yes
+	HDCP version: HDCP1.4 HDCP2.2 
+	max bpc: 12
+	modes:
+		"3840x2160": 30 297000 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5
+		"3840x2160": 30 297000 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5
+		"3840x2160": 30 296703 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5
+		"2560x1440": 60 241500 2560 2608 2640 2720 1440 1443 1448 1481 0x40 0x9
+		"1920x1080": 60 148500 1920 2008 2052 2200 1080 1084 1089 1125 0x40 0x5
+		"1920x1080": 60 148352 1920 2008 2052 2200 1080 1084 1089 1125 0x40 0x5
+		"1920x1080": 50 148500 1920 2448 2492 2640 1080 1084 1089 1125 0x40 0x5
+		"1920x1080": 50 148500 1920 2448 2492 2640 1080 1084 1089 1125 0x40 0x5
+		"1680x1050": 60 119000 1680 1728 1760 1840 1050 1053 1059 1080 0x40 0x9
+		"1600x900": 60 108000 1600 1624 1704 1800 900 901 904 1000 0x40 0x5
+		"1280x1024": 75 135000 1280 1296 1440 1688 1024 1025 1028 1066 0x40 0x5
+		"1280x1024": 60 108000 1280 1328 1440 1688 1024 1025 1028 1066 0x40 0x5
+		"1440x900": 60 88750 1440 1488 1520 1600 900 903 909 926 0x40 0x9
+		"1280x800": 60 71000 1280 1328 1360 1440 800 803 809 823 0x40 0x9
+		"1152x864": 75 108000 1152 1216 1344 1600 864 865 868 900 0x40 0x5
+		"1280x720": 60 74250 1280 1390 1430 1650 720 725 730 750 0x40 0x5
+		"1280x720": 60 74250 1280 1390 1430 1650 720 725 730 750 0x40 0x5
+		"1280x720": 60 74176 1280 1390 1430 1650 720 725 730 750 0x40 0x5
+		"1280x720": 50 74250 1280 1720 1760 1980 720 725 730 750 0x40 0x5
+		"1024x768": 75 78750 1024 1040 1136 1312 768 769 772 800 0x40 0x5
+		"1024x768": 70 75000 1024 1048 1184 1328 768 771 777 806 0x40 0xa
+		"1024x768": 60 65000 1024 1048 1184 1344 768 771 777 806 0x40 0xa
+		"832x624": 75 57284 832 864 928 1152 624 625 628 667 0x40 0xa
+		"800x600": 75 49500 800 816 896 1056 600 601 604 625 0x40 0x5
+		"800x600": 72 50000 800 856 976 1040 600 637 643 666 0x40 0x5
+		"800x600": 60 40000 800 840 968 1056 600 601 605 628 0x40 0x5
+		"800x600": 56 36000 800 824 896 1024 600 601 603 625 0x40 0x5
+		"720x576": 50 27000 720 732 796 864 576 581 586 625 0x40 0xa
+		"720x480": 60 27027 720 736 798 858 480 489 495 525 0x40 0xa
+		"720x480": 60 27000 720 736 798 858 480 489 495 525 0x40 0xa
+		"640x480": 75 31500 640 656 720 840 480 481 484 500 0x40 0xa
+		"640x480": 73 31500 640 664 704 832 480 489 492 520 0x40 0xa
+		"640x480": 67 30240 640 704 768 864 480 483 486 525 0x40 0xa
+		"640x480": 60 25200 640 656 752 800 480 490 492 525 0x40 0xa
+		"640x480": 60 25175 640 656 752 800 480 490 492 525 0x40 0xa
+		"720x400": 70 28320 720 738 846 900 400 412 414 449 0x40 0x6
+[CONNECTOR:135:DP-2]: status: disconnected
+[CONNECTOR:141:HDMI-A-2]: status: disconnected
