@@ -901,7 +901,7 @@ pub struct SysConn {
     pub connected: bool,
     pub nmodes: usize,
     /// width, height, refresh Hz
-    pub modes: [(u32, u32, u32); 17],
+    pub modes: [(u32, u32, u32); 32],
     /// Raw EDID (up to 1024 bytes, 8 blocks); `edid_len` 0 = none.
     pub edid: [u8; 1024],
     pub edid_len: usize,
@@ -918,7 +918,7 @@ fn sysfs_drm_present() -> bool {
 /// Connector `i` (0 = the primary, 1.. = the backend's extras), `None` past the end.
 pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     if !sysfs_drm_present() { return None; }
-    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 17], edid: [0; 1024], edid_len: 0 };
+    let mut c = SysConn { conn_type: 0, type_id: 0, connected: false, nmodes: 0, modes: [(0, 0, 0); 32], edid: [0; 1024], edid_len: 0 };
     if i == 0 {
         c.conn_type = if crate::gpu_kms::internal_panel() { 14 } else { 11 };
         c.type_id = 1;
@@ -941,7 +941,7 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
     c.type_id = inf.type_id;
     c.connected = inf.connected && !hidden;
     if c.connected {
-        for (k, t) in inf.modes[..inf.nmodes.min(4)].iter().enumerate() {
+        for (k, t) in inf.modes[..inf.nmodes.min(32)].iter().enumerate() {
             let tot = t.h[3] as u64 * t.v[3] as u64;
             let hz = if tot > 0 { ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32 } else { 60 };
             c.modes[k] = (t.h[0] as u32, t.v[0] as u32, hz);
@@ -8766,6 +8766,19 @@ impl DrmDeviceInterface {
                     let dumb_ok = crate::gpu_kms::pipe_x(xi).map_or(false, |p| p.dumb_ok);
                     let known = st.token != 0 || (dumb_ok && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_some());
                     if !known { return Err(DriverError::InvalidParameter); }
+                    // Linux drm_atomic_plane_check: the plane's source rectangle (the whole mode
+                    // here, no scaler on the extra pipes) must lie inside the framebuffer. The
+                    // sequencer programs the plane size and stride from the mode, so a smaller
+                    // buffer (a console sized for another mode) would be read past its end.
+                    if st.act != 0 {
+                        if let Some(t) = st.timing.as_ref() {
+                            let fit = get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).map(|f| (f.width, f.height, f.pitch));
+                            if let Some((fw, fh, fp)) = fit {
+                                let (hd, vd) = (t.h[0] as u32, t.v[0] as u32);
+                                if fw < hd || fh < vd || fp < hd * 4 { return Err(DriverError::InvalidParameter); }
+                            }
+                        }
+                    }
                     st.fb = true;
                 }
                 changes_x_any |= st.changes;

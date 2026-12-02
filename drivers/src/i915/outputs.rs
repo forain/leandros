@@ -129,18 +129,35 @@ fn sim_kind_ok(is_dp: bool, ddi: u8) -> bool {
     !sim_on() || (ddi == 2) == is_dp
 }
 
-/// EDID of the simulated sink: one 1920x1080@60 DTD, 1 block, "LDR", serial = ddi.
-fn sim_edid(ddi: u8, edid: &mut [u8; 128]) {
-    *edid = [0u8; 128];
-    edid[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
-    edid[8] = 0x31; edid[9] = 0x92; // "LDR"
-    edid[10] = 0x01; edid[12] = ddi;
-    edid[17] = 34; edid[18] = 1; edid[19] = 4; edid[20] = 0x80; edid[21] = 52; edid[22] = 29;
-    let d = [0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0xc4, 0x8e, 0x21, 0x00, 0x00, 0x1e];
-    edid[54..72].copy_from_slice(&d);
-    edid[126] = 0;
-    let sum = edid[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
-    edid[127] = 0u8.wrapping_sub(sum);
+/// EDID of the simulated sink: 2 blocks, like a real HDMI monitor. The base block's DTD 0 is
+/// 3840x2160 at 594 MHz (over the HDMI 1.4 limit, dropped); the CEA-861 extension offers
+/// VICs 16 (1920x1080@60), 4, 3 and 95 (3840x2160@30) plus an HDMI VSDB. DDI-C (DP) gets
+/// the same pair. Serial = ddi, "LDR".
+fn sim_edid(ddi: u8) -> alloc::vec::Vec<u8> {
+    let mut e = [0u8; 256];
+    e[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    e[8] = 0x31; e[9] = 0x92; // "LDR"
+    e[10] = 0x01; e[12] = ddi;
+    e[17] = 34; e[18] = 3; e[19] = 4; e[20] = 0x80; e[21] = 52; e[22] = 29;
+    // DTD 0: 3840x2160, 594000 kHz, htotal 4400, vtotal 2250.
+    let d: [u8; 18] = [0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0x00, 0x78, 0x68, 0x21, 0x00, 0x00, 0x1e];
+    e[54..72].copy_from_slice(&d);
+    e[126] = 1;
+    let sum = e[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    e[127] = 0u8.wrapping_sub(sum);
+    let c = &mut e[128..];
+    c[0] = 2; c[1] = 3;
+    let mut i = 4;
+    let svd = [0x90u8, 4, 3, 95];
+    c[i] = 2 << 5 | svd.len() as u8; i += 1;
+    c[i..i + svd.len()].copy_from_slice(&svd); i += svd.len();
+    let vsdb = [0x03u8, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00];
+    c[i] = 3 << 5 | vsdb.len() as u8; i += 1;
+    c[i..i + vsdb.len()].copy_from_slice(&vsdb); i += vsdb.len();
+    c[2] = i as u8;
+    let sum = c[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    c[127] = 0u8.wrapping_sub(sum);
+    alloc::vec::Vec::from(&e[..])
 }
 
 /// DRM_DEBUG_FAKE_HPD with an argument: `ev` 0 unplug, 1 plug, 2 DP short pulse (link
@@ -318,7 +335,9 @@ fn hpd_live(m: &Mmio, ddi: u8) -> bool {
 }
 
 /// Possible-CRTC mask of extra `i`: 0 until a second pipe can drive the port.
-fn crtc_mask(_i: usize) -> u32 { 0 }
+/// DDI-B/C connectors can drive pipe B or C (Linux intel_ddi_init: pipe_mask 0b110 on a
+/// 3-pipe gen9); eDP stays on A. 0 until the extra CRTCs are registered (extpipe=1 / sim 4).
+fn crtc_mask(_i: usize) -> u32 { crate::kenv::kms::pipe_mask_all() }
 
 fn count() -> usize { CONNS.lock().len() }
 
@@ -351,9 +370,9 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     let mut clean = true;
     let mut over = 0;
     if hpd {
-        let mut edid = [0u8; 128];
+        let mut edid: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         let ok = if FAKE.load(Ordering::Relaxed) {
-            sim_edid(p.ddi, &mut edid);
+            edid = sim_edid(p.ddi);
             if c.is_dp { dp_khz = 540_000 * 4; }
             true
         } else if c.is_dp {
@@ -361,7 +380,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
             with_pw2(|| {
                 aux_native_read(&m, p.aux, 0, &mut dpcd).and_then(|_| {
                     dp_khz = match dpcd[1] { 0x06 => 162_000, 0x0a => 270_000, 0x14 => 540_000, _ => 0 } * (dpcd[2] & 0x1f) as u32;
-                    aux_i2c_read_edid(&m, p.aux, &mut edid)
+                    super::edid::read_all(|blk, out| aux_i2c_read_block(&m, p.aux, blk, out)).map(|e| edid = e)
                 })
             }).is_ok()
         } else {
@@ -369,19 +388,22 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
             let dp_sink = p.dp && with_pw2(|| aux_native_read(&m, p.aux, 0, &mut [0u8; 1])).is_ok();
             !dp_sink && gmbus_read_edid(&m, p.gmbus_pin, &mut edid).is_ok()
         };
-        let valid = edid[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]
-            && edid.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0;
+        let valid = edid.len() >= 128 && edid[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]
+            && super::edid::checksum_ok(&edid);
         if ok {
             inf.connected = true;
             if valid {
-                parse_edid(&edid, &mut inf);
-                inf.set_edid(&edid);
+                inf.mm_w = edid[21] as u32 * 10;
+                inf.mm_h = edid[22] as u32 * 10;
+                inf.set_edid_blocks(&edid);
                 let cc = Conn { dp_khz, ..c };
-                let before = inf.nmodes;
-                let mut k = 0;
-                for i in 0..before { if mode_ok(&m, &cc, &inf.modes[i].clone()) { inf.modes[k] = inf.modes[i]; k += 1; } }
-                inf.nmodes = k;
-                over = before - k;
+                let (sel, dropped) = super::edid::select(super::edid::modes(&edid), |t| mode_ok(&m, &cc, &to_timing(t)));
+                for t in sel.iter().take(inf.modes.len()) { inf.modes[inf.nmodes] = to_timing(t); inf.nmodes += 1; }
+                if let Some(d) = edid.get(54..72) {
+                    let (w, h) = (d[12] as u32 | (d[14] as u32 >> 4) << 8, d[13] as u32 | (d[14] as u32 & 0xf) << 8);
+                    if d[0] | d[1] != 0 && w > 0 && h > 0 { inf.mm_w = w; inf.mm_h = h; }
+                }
+                over = dropped;
             } else {
                 clean = false;
             }
@@ -423,41 +445,8 @@ fn fallback_modes(inf: &mut KmsConnInfo) {
     inf.nmodes = 3;
 }
 
-fn parse_edid(e: &[u8; 128], inf: &mut KmsConnInfo) {
-    inf.mm_w = e[21] as u32 * 10;
-    inf.mm_h = e[22] as u32 * 10;
-    for k in 0..4 {
-        let d = &e[54 + 18 * k..72 + 18 * k];
-        let clk = u16::from_le_bytes([d[0], d[1]]) as u32 * 10;
-        if clk == 0 || inf.nmodes >= inf.modes.len() { continue; }
-        let ha = d[2] as u32 | (d[4] as u32 >> 4) << 8;
-        let hb = d[3] as u32 | (d[4] as u32 & 0xf) << 8;
-        let va = d[5] as u32 | (d[7] as u32 >> 4) << 8;
-        let vb = d[6] as u32 | (d[7] as u32 & 0xf) << 8;
-        let hso = d[8] as u32 | ((d[11] as u32 >> 6) & 3) << 8;
-        let hsw = d[9] as u32 | ((d[11] as u32 >> 4) & 3) << 8;
-        let vso = (d[10] as u32 >> 4) | ((d[11] as u32 >> 2) & 3) << 4;
-        let vsw = (d[10] as u32 & 0xf) | (d[11] as u32 & 3) << 4;
-        if ha == 0 || va == 0 || d[17] & 0x80 != 0 { continue; } // skip interlaced
-        if k == 0 {
-            let (w, h) = (d[12] as u32 | (d[14] as u32 >> 4) << 8, d[13] as u32 | (d[14] as u32 & 0xf) << 8);
-            if w > 0 && h > 0 { inf.mm_w = w; inf.mm_h = h; }
-        }
-        let f = d[17];
-        let mut flags = 0;
-        if f & 0x18 == 0x18 {
-            flags |= if f & 2 != 0 { 1 } else { 2 }; // PHSYNC / NHSYNC
-            flags |= if f & 4 != 0 { 4 } else { 8 }; // PVSYNC / NVSYNC
-        }
-        let n = inf.nmodes;
-        inf.modes[n] = KmsTiming {
-            clock_khz: clk,
-            h: [ha as u16, (ha + hso) as u16, (ha + hso + hsw) as u16, (ha + hb) as u16],
-            v: [va as u16, (va + vso) as u16, (va + vso + vsw) as u16, (va + vb) as u16],
-            flags,
-        };
-        inf.nmodes += 1;
-    }
+fn to_timing(t: &super::edid::Mode) -> KmsTiming {
+    KmsTiming { clock_khz: t.clock_khz, h: t.h, v: t.v, flags: t.flags }
 }
 
 /// Run `f` with power well 2 (AUX B..D) on (refcounted by `power`).
@@ -527,32 +516,37 @@ fn aux_native_read(m: &Mmio, ch: u8, addr: u32, out: &mut [u8]) -> Result<(), &'
     if got < out.len() { Err("short read") } else { Ok(()) }
 }
 
-/// EDID block 0 over I2C-over-AUX (slave 0x50).
-fn aux_i2c_read_edid(m: &Mmio, ch: u8, edid: &mut [u8; 128]) -> Result<(), &'static str> {
+/// EDID block `blk` over I2C-over-AUX: E-DDC segment pointer (0x30) for blocks >= 2,
+/// word offset 0x80 for odd blocks, slave 0x50.
+fn aux_i2c_read_block(m: &Mmio, ch: u8, blk: usize, edid: &mut [u8; 128]) -> Result<(), &'static str> {
     const WRITE_MOT: u8 = 0x4;
     const READ_MOT: u8 = 0x5;
-    aux_req(m, ch, WRITE_MOT, 0x50, &[0], 0, &mut [])?;
-    let mut off = 0;
-    while off < 128 {
-        let mut chunk = [0u8; 16];
-        let want = 16.min(128 - off);
-        let got = aux_req(m, ch, READ_MOT, 0x50, &[], want, &mut chunk[..want])?.min(want);
-        if got == 0 { return Err("empty i2c read"); }
-        edid[off..off + got].copy_from_slice(&chunk[..got]);
-        off += got;
-    }
+    let r = (|| {
+        if blk >= 2 { aux_req(m, ch, WRITE_MOT, 0x30, &[(blk / 2) as u8], 0, &mut [])?; }
+        aux_req(m, ch, WRITE_MOT, 0x50, &[(blk % 2) as u8 * 128], 0, &mut [])?;
+        let mut off = 0;
+        while off < 128 {
+            let mut chunk = [0u8; 16];
+            let want = 16.min(128 - off);
+            let got = aux_req(m, ch, READ_MOT, 0x50, &[], want, &mut chunk[..want])?.min(want);
+            if got == 0 { return Err("empty i2c read"); }
+            edid[off..off + got].copy_from_slice(&chunk[..got]);
+            off += got;
+        }
+        Ok(())
+    })();
     // Stop: address-only READ without MOT.
     let _ = aux_req(m, ch, 0x1, 0x50, &[], 0, &mut []);
-    Ok(())
+    r
 }
 
 // ── GMBUS ───────────────────────────────────────────────────────────────────
 
-fn gmbus_read_edid(m: &Mmio, pin: u8, edid: &mut [u8; 128]) -> Result<(), &'static str> {
+fn gmbus_read_edid(m: &Mmio, pin: u8, edid: &mut alloc::vec::Vec<u8>) -> Result<(), &'static str> {
     if FAKE.load(Ordering::Relaxed) { return Err("fake device"); }
     let gate = m.r(SOUTH_DSPCLK_GATE_D);
     m.w(SOUTH_DSPCLK_GATE_D, gate | GMBUSUNIT_CLK_GATE_DIS);
-    let r = gmbus_read_edid_inner(m, pin, edid);
+    let r = super::edid::read_all(|blk, out| gmbus_read_edid_inner(m, pin, blk, out)).map(|e| *edid = e);
     m.w(SOUTH_DSPCLK_GATE_D, gate);
     r
 }
@@ -569,13 +563,28 @@ fn gmbus_wait_rdy(m: &Mmio) -> Result<(), &'static str> {
     }
 }
 
-fn gmbus_read_edid_inner(m: &Mmio, pin: u8, edid: &mut [u8; 128]) -> Result<(), &'static str> {
+/// One EDID block: E-DDC segment pointer write (0x30, no stop) for blocks >= 2, then an
+/// indexed read (offset 0x80 for odd blocks) from 0x50 (Linux gmbus_xfer, i2c msgs
+/// [seg write][offset write + read]).
+fn gmbus_read_edid_inner(m: &Mmio, pin: u8, blk: usize, edid: &mut [u8; 128]) -> Result<(), &'static str> {
     m.w(GMBUS4, 0);
     m.w(GMBUS5, 0);
     m.w(GMBUS0, pin as u32); // 100 kHz
     let len = 128u32;
-    // CYCLE_INDEX (offset 0) + CYCLE_WAIT, read from 0x50.
-    m.w(GMBUS1, 1 << 30 | 1 << 26 | 1 << 25 | len << 16 | (0x50 << 1) | 1);
+    if blk >= 2 {
+        m.w(GMBUS3, (blk / 2) as u32);
+        m.w(GMBUS1, 1 << 30 | 1 << 25 | 1 << 16 | (0x30 << 1));
+        let r = gmbus_wait_rdy(m).and_then(|_| m.wait(GMBUS2, 1 << 14, 1 << 14, 50_000).map(|_| ()).map_err(|_| "segment write timeout"));
+        if let Err(e) = r {
+            m.w(GMBUS1, 1 << 31);
+            let _ = m.wait(GMBUS2, 1 << 9, 0, 10_000);
+            m.w(GMBUS1, 0);
+            m.w(GMBUS0, 0);
+            return Err(e);
+        }
+    }
+    // CYCLE_INDEX (offset) + CYCLE_WAIT, read from 0x50.
+    m.w(GMBUS1, 1 << 30 | 1 << 26 | 1 << 25 | len << 16 | ((blk % 2) as u32 * 128) << 8 | (0x50 << 1) | 1);
     let mut r = Ok(());
     let mut off = 0usize;
     while off < 128 {
