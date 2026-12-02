@@ -1,0 +1,14 @@
+# Installer account / time zone / keyboard setup: validation, derivation and the
+# atomic-rewrite text transforms for /etc/{passwd,group,shadow,subuid,subgid}.
+# Pure std, no dependencies, no unsafe. Design: orch/designs/instsetup-design.md.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p instsetup --target x86_64-unknown-linux-gnu
+[package]
+name = "instsetup"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

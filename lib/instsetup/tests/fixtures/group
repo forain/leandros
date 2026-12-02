@@ -1,0 +1,13 @@
+root:x:0:
+tty:x:5:
+sshd:x:22:
+wheel:x:10:leandro
+audio:x:29:leandro
+video:x:44:leandro,cosmic-greeter
+input:x:104:leandro,cosmic-greeter
+netdev:x:108:leandro
+bluetooth:x:112:leandro
+cosmic-greeter:x:990:
+leandro:x:1000:
+nobody:x:65534:
+nogroup:x:65533:

@@ -1,0 +1,16 @@
+! model
+  pc104           Generic 104-key PC
+
+! layout
+  us              English (US)
+  de              German
+  fr              French
+
+! variant
+  intl            us: English (US, intl., with dead keys)
+  dvorak          us: English (Dvorak)
+  nodeadkeys      de: German (no dead keys)
+  neo             de: German (Neo 2)
+
+! option
+  grp             Switching to another layout
