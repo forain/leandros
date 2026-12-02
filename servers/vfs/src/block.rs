@@ -257,11 +257,16 @@ struct LoopState {
     plen: u8,
     /// LO_FLAGS_PARTSCAN: BLKRRPART reads the table on the backing file.
     partscan: bool,
+    /// Bind generation: a fresh nonzero value per LOOP_SET_FD, the
+    /// generation of the `loop/` sysfs node (and its attributes) while bound.
+    gen: u32,
 }
+
+static LOOP_BINDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 impl LoopState {
     const fn empty() -> Self {
-        Self { bound: false, backing: VnodeKind::None, path: [0; 128], plen: 0, partscan: false }
+        Self { bound: false, backing: VnodeKind::None, path: [0; 128], plen: 0, partscan: false, gen: 0 }
     }
 }
 
@@ -1104,6 +1109,83 @@ pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
     }
 }
 
+// ── sysfs node ids (kernfs-like) ─────────────────────────────────────────────
+//
+// Every synthesized block sysfs node has a registered id that decodes without
+// any table: a directory is `SYS_DIR_BASE + dev*8 + level`, an attribute is
+// `SYS_ATTR_BASE + (dev*8 + level)*32 + index` (its position in the parent's
+// `sysfs_dirent` listing). The handle's generation is the node's registration
+// generation: the bind generation for `loop/` and its attributes, 1 for the
+// rest (a retired disk slot is never handed out again). A removed node, or one
+// re-added under the same id with a new generation, is ESTALE.
+
+pub const SYS_DIR_BASE: u64 = 0x5100_0000;
+pub const SYS_ATTR_BASE: u64 = 0x5200_0000;
+const SYS_ATTR_END: u64 = SYS_ATTR_BASE + (MAX_BDEV as u64 * 8 + 8) * 32;
+
+pub fn sysfs_dir_ino(dev: u16, level: u8) -> u64 { SYS_DIR_BASE + (dev as u64) * 8 + level as u64 }
+
+/// Is `ino` in the id range of block sysfs nodes?
+pub fn is_sysfs_ino(ino: u64) -> bool {
+    (SYS_DIR_BASE..SYS_DIR_BASE + (MAX_BDEV as u64 * 8 + 8)).contains(&ino) || (SYS_ATTR_BASE..SYS_ATTR_END).contains(&ino)
+}
+
+/// Registration generation of the live directory `(dev, level)`.
+fn dir_gen(dev: u16, level: u8) -> Option<u32> {
+    if level == LVL_BLOCK { return Some(1); }
+    let b = BDEVS.lock();
+    let e = b.get(dev as usize)?;
+    if !e.in_use { return None; }
+    match (level, e.backing) {
+        (LVL_LOOP, Backing::Loop(n)) => { let l = LOOPS.lock()[n as usize]; if l.bound { Some(l.gen) } else { None } }
+        (LVL_LOOP, _) => None,
+        _ => Some(1),
+    }
+}
+
+/// `(id, generation)` of the node `path` names, `None` when it does not exist.
+pub fn sysfs_node_id(path: &[u8]) -> Option<(u64, u32)> {
+    if let Some((dev, level)) = sysfs_dir(path) { return Some((sysfs_dir_ino(dev, level), dir_gen(dev, level)?)); }
+    let mut tmp = [0u8; 256];
+    sysfs_attr(path, &mut tmp)?;
+    let slash = path.iter().rposition(|&c| c == b'/')?;
+    let (dev, level) = sysfs_dir(&path[..slash])?;
+    let leaf = &path[slash + 1..];
+    let mut n = [0u8; NAME_MAX];
+    for idx in 0..32usize {
+        let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
+        if !d && &n[..l] == leaf {
+            return Some((SYS_ATTR_BASE + ((dev as u64) * 8 + level as u64) * 32 + idx as u64, dir_gen(dev, level)?));
+        }
+    }
+    None
+}
+
+/// Inverse of `sysfs_node_id`: the path and generation of the live node `id`.
+pub fn sysfs_node_by_id(id: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
+    if !is_sysfs_ino(id) { return None; }
+    if id < SYS_ATTR_BASE {
+        let r = id - SYS_DIR_BASE;
+        let (dev, level) = ((r / 8) as u16, (r % 8) as u8);
+        let p = sysfs_dir_path(dev, level)?;
+        if sysfs_dir(&p) != Some((dev, level)) { return None; }
+        return Some((p, dir_gen(dev, level)?));
+    }
+    let r = id - SYS_ATTR_BASE;
+    let idx = (r % 32) as usize;
+    let (dev, level) = ((r / 32 / 8) as u16, ((r / 32) % 8) as u8);
+    let g = dir_gen(dev, level)?;
+    let mut p = sysfs_dir_path(dev, level)?;
+    let mut n = [0u8; NAME_MAX];
+    let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
+    if d { return None; }
+    p.push(b'/');
+    p.extend_from_slice(&n[..l]);
+    let mut tmp = [0u8; 256];
+    sysfs_attr(&p, &mut tmp)?;
+    Some((p, g))
+}
+
 // ── sysfs attribute generation ───────────────────────────────────────────────
 
 fn put(out: &mut [u8], pos: usize, s: &[u8]) -> usize {
@@ -1546,6 +1628,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             {
                 let mut l = LOOPS.lock();
                 l[n as usize].bound = true;
+                l[n as usize].gen = LOOP_BINDS.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
                 l[n as usize].backing = kind;
                 l[n as usize].path[..plen].copy_from_slice(&path[..plen]);
                 l[n as usize].plen = plen as u8;
