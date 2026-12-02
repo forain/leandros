@@ -53,6 +53,20 @@ pub struct RunState {
 /// that stops making progress (restored VM with a lost timer or a stuck interrupt).
 const DUMP_NS: u64 = 20_000_000_000;
 
+/// Off-by-default debug knobs from the boot command line: `kvm.debug_dump=1` enables the periodic
+/// `[KVM] dump`, `kvm.wfi_cap_ms=N` caps a blocking WFI at N ms (0 / absent = no cap, behavior as before).
+fn knob(key: &str) -> u64 {
+    static CACHE: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(u64::MAX), core::sync::atomic::AtomicU64::new(u64::MAX)];
+    let i = if key == "kvm.debug_dump" { 0 } else { 1 };
+    let c = CACHE[i].load(core::sync::atomic::Ordering::Relaxed);
+    if c != u64::MAX { return c; }
+    let v = crate::boot_cmdline().and_then(|l| l.split_ascii_whitespace()
+        .filter_map(|t| t.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .last().and_then(|r| r.parse::<u64>().ok())).unwrap_or(0);
+    CACHE[i].store(v, core::sync::atomic::Ordering::Relaxed);
+    v
+}
+
 fn dump_state(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
     let now = super::timer::cntpct();
     let (vt, pt) = (super::timer::vtimer_level(hw), super::timer::ptimer_level(hw));
@@ -72,6 +86,7 @@ fn dump_state(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
 
 /// Dump every `DUMP_NS` of this vCPU's run loop.
 fn maybe_dump(vm: &Vm, v: &Vcpu, hw: &VcpuHw, why: &str) {
+    if knob("kvm.debug_dump") == 0 { return; }
     let now = sched::monotonic_ns();
     let due = { let mut rs = v.run.lock(); if rs.next_dump_ns == 0 { rs.next_dump_ns = now + DUMP_NS; false } else if now >= rs.next_dump_ns { rs.next_dump_ns = now + DUMP_NS; true } else { false } };
     if due { dump_state(vm, v, hw, why); v.run.lock().exits = 0; }
@@ -210,7 +225,9 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             // An asserted timer output wakes a WFI even when nothing was injected
             // (architecturally WFI wakes on a pending interrupt regardless of PSTATE masks).
             if !vcpu_irq_pending(vm, v) && !vt && !pt {
-                let dl = super::timer::wfi_deadline_ns(hw).min(sched::monotonic_ns().saturating_add(DUMP_NS / 2));
+                let mut dl = super::timer::wfi_deadline_ns(hw);
+                let cap = knob("kvm.wfi_cap_ms");
+                if cap != 0 { dl = dl.min(sched::monotonic_ns().saturating_add(cap.saturating_mul(1_000_000))); }
                 drop(g);
                 v.block_until(dl);
                 continue;
