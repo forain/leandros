@@ -9933,6 +9933,11 @@ pub fn close_by_port(port: u32, file_id: u64) {
     }
 }
 
+/// True when an F2FS volume is mounted on block device `dev_idx`.
+pub fn dev_mounted(dev_idx: usize) -> bool {
+    lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
+}
+
 /// Unmount the F2FS volume mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
 pub fn unmount(mount_point: &str) -> bool {

@@ -25,6 +25,7 @@ Options:
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
+                             blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
                              nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
@@ -585,6 +586,7 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
+    "blkpgreg": ["host:blkpgregtest.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
     "rpi5check": ["host:rpi5checktest.py"],
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
