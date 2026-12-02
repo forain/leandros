@@ -57,6 +57,20 @@ static int dt_is_pi(void)
     return strstr(b, "bcm2712") != NULL;
 }
 
+static int ram_refused(int fd, char *b, uint64_t a, const char *what)
+{
+    int ok = 1;
+    errno = 0;
+    if (!(pread(fd, b, 8, a) < 0 && errno == EPERM)) {
+        printf("devmemtest: FAIL %s %llx: read not refused (errno %d); write skipped\n", what, (unsigned long long)a, errno);
+        fails++;
+        return 0;
+    }
+    errno = 0; if (!(pwrite(fd, b, 8, a) < 0 && errno == EPERM)) { printf("devmemtest: FAIL %s %llx: write not refused\n", what, (unsigned long long)a); fails++; ok = 0; }
+    errno = 0; if (!(mmap(0, 4096, PROT_READ, MAP_SHARED, fd, a) == MAP_FAILED && errno == EPERM)) { printf("devmemtest: FAIL %s %llx: mmap not refused (errno %d)\n", what, (unsigned long long)a, errno); fails++; ok = 0; }
+    return ok;
+}
+
 static int as_user(void)
 {
     int fd = open("/dev/mem", O_RDONLY);
@@ -98,23 +112,26 @@ int main(int argc, char **argv)
     CHECK(read(fd, &v2, 4) == 4 && v2 == v);
     CHECK(lseek(fd, 0, SEEK_CUR) == (off_t)(MMIO_ADDR + 4));
 
-    /* RAM is refused (EPERM) for read, write and mmap. */
+    /* RAM is refused (EPERM) for read, write and mmap. The read is checked
+     * first; if it was NOT refused the write is skipped (never write to RAM
+     * the read showed is unprotected). Returns 1 if every access was refused. */
     char b[8];
-    errno = 0; CHECK(pread(fd, b, 8, RAM_ADDR) < 0 && errno == EPERM);
-    errno = 0; CHECK(pwrite(fd, b, 8, RAM_ADDR) < 0 && errno == EPERM);
-    errno = 0; CHECK(mmap(0, 4096, PROT_READ, MAP_SHARED, fd, RAM_ADDR) == MAP_FAILED && errno == EPERM);
-
+    int ram_ok = ram_refused(fd, b, RAM_ADDR, "ram");
 #if defined(__aarch64__)
     /* The lowest RAM address (firmware-reserved bottom of RAM on a Pi) is RAM
      * too: Linux page_is_ram follows the DT /memory ranges, not what is free. */
-    errno = 0; CHECK(pread(fd, b, 8, LOWEST_RAM) < 0 && errno == EPERM);
-    errno = 0; CHECK(pwrite(fd, b, 8, LOWEST_RAM) < 0 && errno == EPERM);
-    errno = 0; CHECK(mmap(0, 4096, PROT_READ, MAP_SHARED, fd, LOWEST_RAM) == MAP_FAILED && errno == EPERM);
+    int low_ok = ram_refused(fd, b, LOWEST_RAM, "lowest ram");
+    int zero_ok = 1;
     if (is_pi) {
-        errno = 0; CHECK(pread(fd, b, 4, 0) < 0 && errno == EPERM);
-        printf("devmemtest: pi: phys 0 and %llx refused\n", (unsigned long long)RAM_ADDR);
+        zero_ok = ram_refused(fd, b, 0, "phys 0");
+        if (zero_ok && ram_ok && low_ok)
+            printf("devmemtest: pi: phys 0 and %llx refused\n", (unsigned long long)RAM_ADDR);
+        else
+            printf("devmemtest: pi: RAM NOT refused (phys0 %s, %llx %s)\n", zero_ok ? "ok" : "BAD",
+                   (unsigned long long)RAM_ADDR, ram_ok ? "ok" : "BAD");
     }
 #endif
+    (void)ram_ok;
 
     /* mmap of the device page reads the same value. */
     volatile uint32_t *p = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, MMIO_ADDR & ~0xFFFULL);
