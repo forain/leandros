@@ -8554,7 +8554,9 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         p = write_u32(buf, p, free as u32);
         p = write_lit(buf, p, b" kB\nMemAvailable:   ");
         p = write_u32(buf, p, avail as u32);
-        p = write_lit(buf, p, b" kB\nBuffers:        0 kB\nCached:         ");
+        p = write_lit(buf, p, b" kB\nBuffers:        ");
+        p = write_u32(buf, p, (mm::pagecache::buffer_pages() * 4) as u32);
+        p = write_lit(buf, p, b" kB\nCached:         ");
         p = write_u32(buf, p, cached.min(used) as u32);
         p = write_lit(buf, p, b" kB\nDirty:          ");
         p = write_u32(buf, p, (mm::pagecache::dirty_pages() * 4) as u32);
