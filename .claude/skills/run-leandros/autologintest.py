@@ -77,7 +77,12 @@ def wait_ps(pred, secs, step=10):
 
 
 def relogin():
-    cb.log("login", cb.drv("login", "root", "root", timeout=300)[-80:].replace("\n", " | "))
+    for t in range(4):
+        r = cb.drv("login", "root", "root", "120", timeout=400)
+        cb.log("login", t, r[-80:].replace("\n", " | "))
+        if "ERROR" not in r:
+            break
+        time.sleep(15)
     cb.SER = cb.Serial()
 
 
