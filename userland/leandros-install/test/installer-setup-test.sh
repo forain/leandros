@@ -5,14 +5,15 @@
 #
 #   test/installer-setup-test.sh <aarch64|x86_64> [virtio|nvme]       (env: ROOT = built tree, default this repo;
 #                                                                      LEANDROS_INSTALL_BIN = fresh installer)
-# Lane instsetup-tests owns the permanent version of this check; this wrapper keeps the lane test self-contained.
+# Run as a suite by `runtests --suite instsetup` (nvme). The generated script and installer-test.sh key their ssh port and
+# /tmp state on arch + bus + tree path, so different arch/bus runs can go in parallel.
 set -euo pipefail
 # nvme targets are read-only in the stick unless nvme.rw=1; the harness mounts the copied root to inspect/unlock it.
 export LEANDROS_USB_EXTRA_CMDLINE="${LEANDROS_USB_EXTRA_CMDLINE:-} nvme.rw=1"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${ROOT:-$(cd "$HERE/../../.." && pwd)}"
 SRC="$ROOT/scripts/installer-test.sh"
-GEN="$ROOT/scripts/.installer-setup-test.gen.sh"
+GEN="$ROOT/scripts/.installer-setup-test.gen-${1:-aarch64}-${2:-virtio}.sh"
 USER_="${INSTSETUP_USER:-alice}"; TZ_="${INSTSETUP_TZ:-Europe/Berlin}"; KM_="${INSTSETUP_KEYMAP:-de:nodeadkeys}"
 PW_="${INSTSETUP_PASSWORD:-correct horse}"
 HASH="$(openssl passwd -6 -salt "abcdefgh12345678" "$PW_")"
