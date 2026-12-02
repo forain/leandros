@@ -554,6 +554,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
             shared.iter().map(|(p, d)| format!("/{} ({} bytes)", p, d.len())).collect::<Vec<_>>().join("\n  "), root_pu, rw, backup_dir
         ),
     );
+    crate::install::emit_setup(o, &out);
     if o.dry_run {
         let (old, new) = esp::preview_conf_rw(&src_esp, &root_pu, &rw).map_err(|e| format!("boot ESP limine.conf: {}", e))?;
         out.event(
@@ -622,7 +623,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
 
     out.step("home", 0);
     let huuid = mkhome::random_uuid().map_err(io)?;
-    mkhome::write_home_at(&mut anchor_rw, layout.home.0 * S, layout.home.1 * S, &huuid, mkhome::now()).map_err(|e| format!("home: {}", e))?;
+    mkhome::write_home_at_for(&mut anchor_rw, layout.home.0 * S, layout.home.1 * S, &huuid, mkhome::now(), &crate::install::home_user(o)).map_err(|e| format!("home: {}", e))?;
     anchor_rw.sync_all().map_err(io)?;
     out.step("home", 100);
 
@@ -641,6 +642,14 @@ pub fn install(o: &Opts) -> Result<(), String> {
     }
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
+    if let Some(st) = &o.setup {
+        // The root partition is inside the still-open gap window.
+        let pno = ng.used().iter().find(|(_, e)| e.first == layout.root.0).map_or(0, |(i, _)| *i as u32 + 1);
+        let node = crate::setup::ensure_part_node(&target, pno, layout.root.0 * S, layout.root.1 * S)?;
+        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        anchor_rw.sync_all().map_err(io)?;
+        copy::flush_dev(&anchor_rw);
+    }
 
     // Last: the ESP, with a window that covers only the ESP.
     out.step("esp", 0);
@@ -658,8 +667,8 @@ pub fn install(o: &Opts) -> Result<(), String> {
     }
     out.event(
         &format!(
-            "{{\"ev\":\"done\",\"target\":\"{}\",\"mode\":\"dualboot\",\"root_partuuid\":\"{}\",\"boot_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\",\"backup_dir\":\"{}\"}}",
-            esc(&target), root_pu, boot_pu, gpt::guid_text(&g.disk_guid), copy::hex(&cr.sha256), esc(&backup_dir)
+            "{{\"ev\":\"done\",\"target\":\"{}\",\"mode\":\"dualboot\",\"root_partuuid\":\"{}\",\"boot_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\",\"backup_dir\":\"{}\"{}}}",
+            esc(&target), root_pu, boot_pu, gpt::guid_text(&g.disk_guid), copy::hex(&cr.sha256), esc(&backup_dir), if o.setup.is_some() { ",\"personalized\":true" } else { "" }
         ),
         &format!("done: root PARTUUID {} boot PARTUUID {} (root sha256 {}) backup {}", root_pu, boot_pu, copy::hex(&cr.sha256), backup_dir),
     );
@@ -881,6 +890,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
             shared.iter().map(|(p, d)| format!("/{} ({} bytes)", p, d.len())).collect::<Vec<_>>().join("\n  "), root_pu, rw, backup_dir
         ),
     );
+    crate::install::emit_setup(o, &out);
     if o.dry_run {
         let (old, new) = esp::preview_conf_rw(&src_esp, &root_pu, &rw).map_err(|e| format!("boot ESP limine.conf: {}", e))?;
         out.event(
@@ -892,6 +902,16 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     }
     if !o.yes {
         return Err("refusing to write without --yes".into());
+    }
+    if let (Some(st), false) = (&o.setup, o.wipe_home) {
+        // Keeping /home: the account (and its home directory) cannot be renamed.
+        if let Some(u) = &st.user {
+            let node = crate::setup::ensure_part_node(&target, n(&set.root) as u32, set.root.first * S, len(&set.root))?;
+            let ex = crate::setup::inspect_part(&node).map_err(|e| format!("existing installation: {}", e))?;
+            if &ex.user != u {
+                return Err(format!("username cannot change while keeping home (existing account {})", ex.user));
+            }
+        }
     }
     out.step("backup", 0);
     let files = backup(&target, &g, set.esp.first, set.esp.last - set.esp.first + 1, &backup_dir, &out)?;
@@ -936,7 +956,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     if o.wipe_home {
         out.step("home", 0);
         let huuid = mkhome::random_uuid().map_err(io)?;
-        mkhome::write_home_at(&mut anchor_rw, set.home.first * S, len(&set.home), &huuid, mkhome::now()).map_err(|e| format!("home: {}", e))?;
+        mkhome::write_home_at_for(&mut anchor_rw, set.home.first * S, len(&set.home), &huuid, mkhome::now(), &crate::install::home_user(o)).map_err(|e| format!("home: {}", e))?;
         anchor_rw.sync_all().map_err(io)?;
         out.step("home", 100);
     }
@@ -959,6 +979,13 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
 
+    if let Some(st) = &o.setup {
+        let node = crate::setup::ensure_part_node(&target, n(&set.root) as u32, set.root.first * S, len(&set.root))?;
+        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        anchor_rw.sync_all().map_err(io)?;
+        copy::flush_dev(&anchor_rw);
+    }
+
     out.step("esp", 0);
     set_window(&anchor, &[ext(&set.esp)])?;
     let edev = Dev::open_window(&target, set.esp.first * S, len(&set.esp), true).map_err(io)?;
@@ -970,8 +997,8 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     out.step("esp", 100);
     out.event(
         &format!(
-            "{{\"ev\":\"done\",\"target\":\"{}\",\"mode\":\"reinstall\",\"keep_home\":{},\"root_partuuid\":\"{}\",\"boot_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\",\"backup_dir\":\"{}\"}}",
-            esc(&target), !o.wipe_home, root_pu, boot_pu, gpt::guid_text(&g.disk_guid), copy::hex(&cr.sha256), esc(&backup_dir)
+            "{{\"ev\":\"done\",\"target\":\"{}\",\"mode\":\"reinstall\",\"keep_home\":{},\"root_partuuid\":\"{}\",\"boot_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\",\"backup_dir\":\"{}\"{}}}",
+            esc(&target), !o.wipe_home, root_pu, boot_pu, gpt::guid_text(&g.disk_guid), copy::hex(&cr.sha256), esc(&backup_dir), if o.setup.is_some() { ",\"personalized\":true" } else { "" }
         ),
         &format!("done: reinstalled root PARTUUID {} boot PARTUUID {} (root sha256 {}) backup {}", root_pu, boot_pu, copy::hex(&cr.sha256), backup_dir),
     );
