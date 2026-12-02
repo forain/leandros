@@ -57,5 +57,3 @@ ports/appstream-alpine/out/
 ports/libflatpak/out/
 ports/pam-rundir/out/
 userland/sudotest/.cargo/
-# ffmpeg62 port output (ports/ffmpeg62/build.sh)
-ports/ffmpeg62/out/
