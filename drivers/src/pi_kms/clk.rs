@@ -32,3 +32,11 @@ pub fn clamp(want_hz: u64, max_hz: u64) -> u64 { if max_hz == 0 { want_hz } else
 pub fn hsm_request(current_hz: u64, want_hz: u64) -> Option<u64> {
     if current_hz != 0 && current_hz >= want_hz { None } else { Some(want_hz) }
 }
+
+/// Lowering policy: after a modeset to a smaller mode has been verified, HSM goes back down to what
+/// that mode needs (`want_hz`) so it does not stay at the boot rate. Only when the current rate is more
+/// than 2 % above the want (the firmware reports 150 MHz for the 149.985 MHz of 1080p60, which is
+/// not worth a request) and the current rate is known.
+pub fn hsm_lower(current_hz: u64, want_hz: u64) -> Option<u64> {
+    if current_hz != 0 && current_hz > want_hz + want_hz / 50 { Some(want_hz) } else { None }
+}

@@ -95,6 +95,8 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
 }
 
 pub fn modes() -> Vec<Mode> { MS.lock().as_ref().map_or(Vec::new(), |m| m.edid.modes().to_vec()) }
+/// Modeset support is up (`pi.kms=2`, adopt done): `set_mode` can run and `modes()` is the sink's list.
+pub fn ready() -> bool { proc::LEVEL.load(Ordering::Relaxed) >= 2 && !DEAD.load(Ordering::Relaxed) && MS.lock().as_ref().map_or(false, |m| m.edid.n > 0) }
 pub fn current() -> Option<Mode> { MS.try_lock().and_then(|g| g.as_ref().map(|m| m.cur)) }
 pub fn boot_mode() -> Option<Mode> { MS.lock().as_ref().and_then(|m| m.boot) }
 
@@ -250,6 +252,8 @@ pub fn set_mode(m: &Mode) -> Result<(), String> {
     ms.count += 1;
     finish_state(s, head, is_bo, &shown);
     drop(g);
+    // HSM only went up so far: bring it back down to what this mode needs, unless HDMI1 runs on it too.
+    if !super::hotplug::drm_is_up() { hdmi::lower_hsm(&clk::plan(shown.clock_khz as u64 * 1000)); }
     crate::hdmi_plat::audio_resume(shown.clock_khz);
     update_inten();
     proc::MODESETS.fetch_add(1, Ordering::Relaxed);

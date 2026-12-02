@@ -20,10 +20,8 @@
 //! list (as Linux `vc4_plane_atomic_async_update`), a geometry change (edge clip, image, show/hide) builds
 //! a new list. A commit that touches planes after the primary replaces the not yet latched list.
 //!
-//! TODO(multicrtc): once the multi-CRTC DRM hooks merge, register CRTC B (ch1 / PV1 / HDMI1) here
-//! through `KmsPipe2` (`vblank_enable`, `frame`, `queue_fenced`), give `drm_vblank::vblank_handle`
-//! the real CRTC index in `isr`, and add the second port to `State`; the pure `hvs::assess` and
-//! `dlist::DlistAlloc` already handle any channel.
+//! CRTC A is registered with the DRM core through `gpu_kms::KmsModesetA` (+ the EDID mode list) in
+//! `v3d_scanout`, CRTC B through `KmsPipe` (`crtcb.rs`).
 
 pub mod clk;
 pub mod console;
@@ -45,7 +43,7 @@ pub mod pv;
 pub mod regs;
 pub mod timing;
 
-pub use modeset::{boot_mode, current as current_mode, find as find_mode, modes, set_mode};
+pub use modeset::{boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode};
 
 use alloc::format;
 use alloc::string::String;
@@ -483,7 +481,7 @@ extern "C" fn isr(_ctx: usize) -> crate::irq::IrqReturn {
     proc::IRQS.fetch_add(1, Ordering::Relaxed);
     let seq = hd_count();
     proc::LAST_VBL_SEQ.store(seq, Ordering::Relaxed);
-    crate::drm_vblank::vblank_handle(0, seq, now); // TODO(multicrtc): per-CRTC index
+    crate::drm_vblank::vblank_handle(0, seq, now); // CRTC A (B has its own isr in crtcb.rs)
     if !DEAD.load(Ordering::Relaxed) {
         if let Some(mut g) = STATE.try_lock() {
             if let Some(s) = g.as_mut() { service(s, now, true); }

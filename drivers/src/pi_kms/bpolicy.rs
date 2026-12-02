@@ -78,3 +78,9 @@ pub fn edid_size_mm(e: &[u8]) -> (u32, u32) {
     if e.len() < 128 { return (0, 0); }
     (e[21] as u32 * 10, e[22] as u32 * 10)
 }
+
+/// The EDID-list mode a DRM timing from our own connector mode list names: exact clock, h and v
+/// timings and sync polarities (a mode we did not list is refused).
+pub fn match_drm(modes: &[Mode], clock_khz: u32, h: [u16; 4], v: [u16; 4], flags: u32) -> Option<Mode> {
+    modes.iter().find(|m| to_drm(m) == (clock_khz, h, v, flags)).copied()
+}

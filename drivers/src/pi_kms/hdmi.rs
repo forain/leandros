@@ -140,6 +140,17 @@ pub fn set_clocks(plan: &clk::Plan) {
     log(&alloc::format!("[pikms] clocks: hsm cur={} want={} set={:?}; bvb want={} set={:?}\n", cur, plan.hsm_hz, r1, plan.bvb_hz, r2));
 }
 
+/// After a verified modeset to a smaller mode: lower HSM to `plan.hsm_hz` (`clk::hsm_lower`). Returns
+/// (before, after) in Hz, None when nothing was requested. Never called while HDMI1 shares the clock.
+pub fn lower_hsm(plan: &clk::Plan) -> Option<(u64, u64)> {
+    let cur = fw_clock(clk::CLK_HSM, crate::rpi_mailbox::TAG_GET_CLOCK_RATE).unwrap_or(0) as u64;
+    let want = clk::hsm_lower(cur, plan.hsm_hz)?;
+    let r = fw_set_clock(clk::CLK_HSM, want);
+    let after = fw_clock(clk::CLK_HSM, crate::rpi_mailbox::TAG_GET_CLOCK_RATE).unwrap_or(0) as u64;
+    log(&alloc::format!("[pikms] hsm lowered: before={} want={} set={:?} after={}\n", cur, want, r, after));
+    Some((cur, after))
+}
+
 /// The firmware's HSM clock is at least, and BVB exactly, what `plan` wants: bringing a second port
 /// up then needs no clock request at all.
 pub fn shared_clocks_serve(plan: &clk::Plan) -> bool {

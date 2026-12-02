@@ -513,6 +513,25 @@ pub fn modeset_a() -> Option<&'static KmsModesetA> {
     if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
+/// Pipe A's own mode list (kernel-built-in backends only, not part of the module ABI): the sink's
+/// modes, preferred first, written to `out`; returns how many. Without it connector 1 lists the
+/// backend's single fixed mode. Only consulted while `modeset_a()` is registered.
+pub type ModesAFn = fn(out: &mut [KmsTiming; 32]) -> usize;
+static MODES_A: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_modes_a(f: ModesAFn) { MODES_A.store(f as *const () as *mut (), Ordering::Release); }
+
+/// The pipe A mode list from the driver, empty when none (or no `KmsModesetA`).
+pub fn modes_a() -> ([KmsTiming; 32], usize) {
+    let mut out = [KmsTiming { clock_khz: 0, h: [0; 4], v: [0; 4], flags: 0 }; 32];
+    if modeset_a().is_none() { return (out, 0); }
+    let p = MODES_A.load(Ordering::Acquire);
+    if p.is_null() { return (out, 0); }
+    let f: ModesAFn = unsafe { core::mem::transmute::<*mut (), ModesAFn>(p) };
+    let n = f(&mut out).min(32);
+    (out, n)
+}
+
 // ── Overlay planes (pikms-core) ─────────────────────────────────────────────
 
 /// Maximum overlay planes per CRTC the core exposes.

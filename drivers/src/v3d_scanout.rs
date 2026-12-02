@@ -219,6 +219,29 @@ fn pk_cur_move(x: i32, y: i32) { crate::pi_kms::cursor_move(x, y) }
 fn pk_cur_hide() { crate::pi_kms::cursor_hide() }
 static PIKMS_CURSOR: gpu_kms::KmsCursor = gpu_kms::KmsCursor { size: crate::pi_kms::CURSOR_SIZE, set: pk_cur_set, move_to: pk_cur_move, hide: pk_cur_hide };
 
+// ---- pi_kms CRTC A: the pipe-A modeset hook (`pi.kms=2`), modes = the EDID list of HDMI-A-1 ------
+
+fn pa_mode(t: &gpu_kms::KmsTiming) -> Result<crate::pi_kms::timing::Mode, DriverError> {
+    crate::pi_kms::bpolicy::match_drm(&crate::pi_kms::modes(), t.clock_khz, t.h, t.v, t.flags).ok_or(DriverError::InvalidParameter)
+}
+fn pa_check(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> { pa_mode(t).map(|_| ()) }
+fn pa_modeset(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> {
+    let m = pa_mode(t)?;
+    crate::pi_kms::set_mode(&m).map_err(|_| DriverError::InvalidParameter)
+}
+/// The EDID modes, the preferred (first DTD / the sink's native) mode first.
+fn pa_modes(out: &mut [gpu_kms::KmsTiming; 32]) -> usize {
+    let ms = crate::pi_kms::modes();
+    let mut n = 0;
+    for m in ms.iter().take(32) {
+        let (clock_khz, h, v, flags) = crate::pi_kms::bpolicy::to_drm(m);
+        out[n] = gpu_kms::KmsTiming { clock_khz, h, v, flags };
+        n += 1;
+    }
+    n
+}
+static PIKMS_MODESET_A: gpu_kms::KmsModesetA = gpu_kms::KmsModesetA { modeset: pa_modeset, check: pa_check };
+
 // ---- pi_kms CRTC B: HDMI-A-2 on HVS channel 1 / PV1 (`pi.kms=2`) ----------------------------------
 
 fn pb_timing(t: &gpu_kms::KmsTiming) -> Result<crate::pi_kms::timing::Mode, DriverError> {
@@ -371,6 +394,10 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
         gpu_kms::register_flip(&PIKMS_FLIP);
         if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); }
         if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
+        if crate::pi_kms::modeset_ready() {
+            gpu_kms::register_modeset_a(&PIKMS_MODESET_A);
+            gpu_kms::register_modes_a(pa_modes);
+        }
         if crate::pi_kms::crtcb::available() {
             gpu_kms::register_outputs(&PIKMS_OUTPUTS);
             gpu_kms::register_pipe(1, &PIKMS_B);
