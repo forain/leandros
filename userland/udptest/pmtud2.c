@@ -299,14 +299,22 @@ static void pmtud_want_child(int wfd, int tun) {
     memcpy(q + 20, &la.sin_port, 2); memcpy(q + 22, &pa.sin_port, 2);
     c = pmtu_csum(ic, 8 + 28); ic[2] = c >> 8; ic[3] = c & 255;
     if (write(tun, m, sizeof m) != (ssize_t)sizeof m) { snprintf(why, sizeof why, "inject: %s", strerror(errno)); goto out; }
-    msleep(200);
+    /* the stack consumes the injected packet on its next poll; a loaded host
+     * can delay that, so wait for the cache to update rather than a fixed nap */
     int v = 0; socklen_t vl = sizeof v;
+    for (int w = 0; w < 200; w++) {
+        msleep(50); vl = sizeof v; v = 0;
+        if (getsockopt(s, IPPROTO_IP, IP_MTU, &v, &vl) == 0 && v == pmtu) break;
+    }
+    vl = sizeof v;
     if (getsockopt(s, IPPROTO_IP, IP_MTU, &v, &vl) || v != pmtu) { snprintf(why, sizeof why, "IP_MTU %d (%s), want %d", v, strerror(errno), pmtu); goto out; }
     while (read(tun, pk, sizeof pk) > 0) {}   /* drop anything queued so far */
     if (send(s, d, 3000, 0) != 3000) { snprintf(why, sizeof why, "WANT send of 3000: %s", strerror(errno)); goto out; }
-    msleep(200);
     int nfr = 0, total = 0, next = 0, ident = -1;
     for (;;) {
+        /* wait for each fragment (up to 10 s of silence) instead of one fixed nap */
+        struct pollfd pf = { .fd = tun, .events = POLLIN };
+        if (poll(&pf, 1, 10000) <= 0) break;
         ssize_t n = read(tun, pk, sizeof pk);
         if (n <= 0) break;
         if ((pk[0] >> 4) != 4 || pk[9] != 17) continue;
