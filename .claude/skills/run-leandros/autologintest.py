@@ -138,6 +138,14 @@ try:
     check("1 default: no session of the user", not has(ps, "cosmic-panel") and not has(ps, "cosmic-session")
           and not any(u == "1000" and c.startswith("cosmic") for c, u, _ in ps))
 
+    # ---- 1b control: a plain reboot of the default image comes back to the greeter and the serial login works
+    cb.SER.cmd("sync; echo SYNCED", 30, wait=r"\nSYNCED")
+    cb.SER.send(b"reboot\r")
+    time.sleep(60)
+    relogin()
+    up, ps = wait_ps(lambda p: has(p, "cosmic-greeter") and has(p, "greetd"), 240)
+    check("1b default reboot: greeter again, serial login works", up and not has(ps, "cosmic-panel", 1000))
+
     # ---- 2 enable autologin for a renamed account
     d = f"{OUT}/acct"; os.makedirs(d, exist_ok=True)
     tgt = f"{OUT}/acct-target"
