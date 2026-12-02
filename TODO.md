@@ -138,6 +138,7 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 
 ### Installer
 - **Dual-boot**: no whole-disk wipes; Windows/NTFS and new-machine flows per `docs/design/dualboot-methodology.md`.
+- **Raw block node writes were 4 KiB per request (lane virtiocopy, cbbc1b99 fix)**: `servers/vfs/src/block.rs` `disk_write` now passes aligned runs to `DiskOps::write_blocks`; `installer-test.sh x86_64 virtio` went from ~1.7-2 h to 96 s (nvme 70 s). Open: unaligned head/tail blocks still bounce one block at a time; no runtests suite times the raw-node write rate.
 - **Installer GUI setup steps (lane instsetup-gui, design orch/designs/instsetup-design.md)**: Keyboard (live) > Unlock > Disk > Mode > [Size] > Time zone > Account > Confirm > Progress in `ports/leandros-installer` on the shared `lib/instsetup`; window opens maximized, the time zone list does not repeat the selected zone under Suggested, the port srchash covers `lib/instsetup` + `lib/shadowhash`. Verified: `ports/leandros-installer/test/guiwalk.py` (not a named runtests suite) and `--self-test-setup`. Open: guiwalk is not wired into runtests/regress; maximize and a real-hardware install walk are unverified on the laptop.
 
 ### Toolchain / dev experience
