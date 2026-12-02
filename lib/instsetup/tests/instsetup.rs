@@ -248,7 +248,7 @@ fn greetd() {
     let conf = include_str!("../../../ports/greetd/data/greetd.conf");
     let a = greetd_autologin(conf, "alice");
     assert!(a.starts_with(conf.trim_end_matches('\n')));
-    assert!(a.ends_with("[initial_session]\ncommand = \"cosmic-session\"\nuser = \"alice\"\n"));
+    assert!(a.ends_with("[initial_session]\ncommand = \"/bin/sh /bin/start-cosmic-leandros\"\nuser = \"alice\"\n"));
     assert_eq!(greetd_autologin(&a, "alice"), a);
     let b = greetd_autologin(&a, "bob");
     assert_eq!(b.matches("[initial_session]").count(), 1);
