@@ -28,12 +28,14 @@ SETUP = r'''
 set -e
 mkdir -p /root/n; cd /root/n
 apk update >/dev/null 2>&1 || true
-apk add qemu-system-aarch64 busybox-static tar cpio gzip findutils 2>&1 | tail -n 1
+apk add qemu-system-aarch64 busybox-static tar cpio gzip findutils socat e2fsprogs 2>&1 | tail -n 1
 apk fetch --stdout linux-virt > lv.apk 2>/dev/null
 tar -xzf lv.apk boot/vmlinuz-virt
 tar -xzf lv.apk --wildcards 'lib/modules/*/kernel/drivers/virtio/*' 'lib/modules/*/kernel/drivers/block/virtio_blk*' \
     'lib/modules/*/kernel/drivers/net/virtio_net*' 'lib/modules/*/kernel/drivers/net/net_failover*' \
-    'lib/modules/*/kernel/net/core/failover*' 'lib/modules/*/kernel/net/packet/*' 'lib/modules/*/modules.*' 2>/dev/null || true
+    'lib/modules/*/kernel/net/core/failover*' 'lib/modules/*/kernel/net/packet/*' 'lib/modules/*/modules.*' \
+    'lib/modules/*/kernel/fs/ext4/*' 'lib/modules/*/kernel/fs/jbd2/*' 'lib/modules/*/kernel/fs/mbcache*' \
+    'lib/modules/*/kernel/lib/crc*' 'lib/modules/*/kernel/lib/libcrc32c*' 'lib/modules/*/kernel/crypto/crc*' 2>/dev/null || true
 f=boot/vmlinuz-virt
 off=$(od -An -tu4 -j8 -N4 $f | tr -d ' '); sz=$(od -An -tu4 -j12 -N4 $f | tr -d ' ')
 tail -c +$((off+1)) $f | head -c $sz | gunzip > Image
@@ -83,9 +85,53 @@ $B poweroff -f
 EOT
 chmod +x rf2/init
 (cd rf2 && find . | cpio -o -H newc 2>/dev/null | gzip > ../initrd2.gz)
+# third guest (save/restore): initramfs loads virtio + ext4, mounts /dev/vda (ext4) and switches to it; the
+# ext4 root runs a loop that prints a TICK line per second (uptime, ping over virtio-net, virtio-blk read, ext4 write)
+APPLETS3="$APPLETS2 awk cut tail mkdir switch_root sync date"
+mk rf3 "$APPLETS3"
+ls -d lib/modules/* >/dev/null 2>&1 && { mkdir -p rf3/lib; cp -a lib/modules rf3/lib/; }
+mkdir -p rf3/newroot
+cat > rf3/init <<'EOT'
+#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
+echo "NESTED-GUEST: init started on $($B uname -m) kernel $($B uname -r)"
+for m in virtio_pci virtio_blk virtio_net crc16 mbcache jbd2 ext4; do $B modprobe $m 2>&1 | $B head -n 2; done
+$B sleep 2
+$B mount -t ext4 /dev/vda /newroot 2>&1 | $B head -n 3
+$B grep -q ' /newroot ext4' /proc/mounts && echo "NESTED-ROOT: ext4 mounted" || echo "NESTED-ROOT: mount failed"
+exec $B switch_root /newroot /init
+EOT
+chmod +x rf3/init
+(cd rf3 && find . | cpio -o -H newc 2>/dev/null | gzip > ../initrd3.gz)
+rm -rf er; mkdir -p er/bin er/proc er/sys er/dev er/tmp
+cp /bin/busybox.static er/bin/busybox
+for a in $APPLETS3 poweroff; do ln -sf busybox er/bin/$a; done
+cat > er/init <<'EOT'
+#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
+$B mount -o remount,rw / 2>&1 | $B head -n 2
+echo "NESTED-EXT4ROOT: $($B grep ' / ' /proc/mounts | $B head -n 1)"
+$B ip link set lo up; $B ip link set eth0 up
+$B ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; $B route add default gw 10.0.2.2
+n=0
+while :; do
+  n=$((n+1))
+  up=$($B cut -d' ' -f1 /proc/uptime)
+  if $B ping -c 1 -W 3 10.0.2.2 >/dev/null 2>&1; then p=ok; else p=fail; fi
+  if $B dd if=/dev/vda of=/dev/null bs=64k count=8 skip=$n 2>/dev/null; then b=ok; else b=fail; fi
+  echo $n >> /cnt; $B sync
+  if [ "$($B tail -n 1 /cnt)" = "$n" ]; then w=ok; else w=fail; fi
+  echo "TICK $n up=$up ping=$p blk=$b wr=$w its=$($B awk '/ITS/{t+=$2+$3}END{print t+0}' /proc/interrupts)"
+  $B sleep 1
+done
+EOT
+chmod +x er/init
+rm -f ext4.img; mke2fs -q -t ext4 -d er ext4.img 64M && echo EXT4_IMG_OK
 dd if=/dev/zero of=disk.img bs=512 count=16384 2>/dev/null
 printf 'KVMITS-BLOCK-1' | dd of=disk.img bs=512 seek=7 conv=notrunc 2>/dev/null
-ls -la Image initrd.gz initrd2.gz disk.img
+ls -la Image initrd.gz initrd2.gz initrd3.gz disk.img ext4.img
 gzip -t initrd.gz && echo INITRD1_GZ_OK; gzip -dc initrd.gz | cpio -t 2>&1 | head -n 4
 echo SETUP_DONE
 '''
@@ -116,10 +162,123 @@ RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd
           "echo QEMU_RC=$?; grep -a -c . qv2.log; "
           "grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GIC\\|arch_timer\\|rror\\|SMP:\\|nitramfs\\|panic' qv2.log | tail -n 30")
 
+# Case 3: save/restore. The guest runs on an ext4 root over virtio-blk (ITS MSI-X) with virtio-net; QEMU migrates it
+# to a file (`migrate "exec:cat > f"`, which saves the in-kernel vGIC/ITS: KVM_DEV_ARM_ITS_SAVE_TABLES, the GICR
+# pending tables, GRP_* attrs), a fresh QEMU `-incoming` restores it; the guest must keep ticking (timer),
+# pinging (virtio-net MSI), reading and writing the ext4 root (virtio-blk MSI) after the restore. Two rounds
+# (the second saves a restored VM).
+MIGSH = r"""
+ITS=$1; SMP=$2; ROUNDS=$3
+cd /root/n
+runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
+  -display none -no-reboot -kernel Image -initrd initrd3.gz \
+  -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' \
+  -drive file=ext4.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
+  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+  -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
+mon() { (echo "$1"; sleep 2) | socat - UNIX-CONNECT:mon.sock 2>&1 | tr -d '\r'; }
+lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
+waitn() { # $1 log, $2 min tick, $3 timeout s
+  i=0; while [ $i -lt $3 ]; do n=$(lastn $1); [ -n "$n" ] && [ "$n" -ge $2 ] && return 0; sleep 2; i=$((i+2)); done; return 1; }
+rm -f mon.sock mig*.bin s*.log*
+runq s0.log & P=$!
+waitn s0.log 4 500 || echo MIG_BOOT_TIMEOUT
+grep -a 'NESTED-' s0.log | head -n 8
+grep -a '^TICK' s0.log | tail -n 1
+prev=s0.log; r=1
+while [ $r -le $ROUNDS ]; do
+  base=$(lastn $prev)
+  echo "ROUND $r: migrating at tick $base"
+  mon "migrate \"exec:cat > mig$r.bin\"" >/dev/null
+  i=0; st=; while [ $i -lt 600 ]; do st=$(mon "info migrate" | grep -a -i 'status' | head -n 1); case "$st" in *completed*|*failed*|*cancel*) break;; esac; i=$((i+4)); done
+  echo "ROUND $r: Migration status: $st"
+  ls -la mig$r.bin | cut -c1-60
+  mon quit >/dev/null; wait
+  rm -f mon.sock
+  runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
+  waitn s$r.log $((base+6)) 400 || { echo "ROUND $r: NO PROGRESS after restore"; ls -la s$r.log* mon.sock 2>&1 | cut -c1-120 | while read l; do echo "ROUND $r: ls: $l"; done; ps | grep -a '[q]emu-system' | cut -c1-110 | while read l; do echo "ROUND $r: ps: $l"; done; }
+  for k in 1 2 3; do echo "ROUND $r: pc$k: $(mon 'info registers' | grep -a -i 'pc' | head -n 1 | cut -c1-120)"; sleep 3; done
+  echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
+  tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
+  grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
+  head -n 4 s$r.log.err | cut -c1-200 | while read l; do echo "ROUND $r: stderr: $l"; done
+  t1=$(lastn s$r.log); sleep 25; t2=$(lastn s$r.log)
+  echo "ROUND $r: before=$base after=$t2"
+  echo "ROUND $r: WINDOW t1=${t1:-0} t2=${t2:-0} gain=$(( ${t2:-0} - ${t1:-0} ))"
+  echo "ROUND $r: OKTICKS: $(grep -a '^TICK' s$r.log | grep -a -c 'ping=ok blk=ok wr=ok')"
+  grep -a '^TICK' s$r.log | tail -n 3
+  echo "ROUND_PINGFAIL: $(grep -a -c 'ping=fail' s$r.log)"
+  echo "ROUND_BLKFAIL: $(grep -a -c 'blk=fail' s$r.log)"
+  echo "ROUND_WRFAIL: $(grep -a -c 'wr=fail' s$r.log)"
+  prev=s$r.log; r=$((r+1))
+done
+mon quit >/dev/null; wait
+echo "ERRS: $(cat s*.log.err | grep -a -i 'error\|fail' | head -n 5 | tr '\n' '|')"
+cat s*.log | grep -a 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
+echo "KMSG_N: $(cat s*.log | grep -a -c 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
+echo MIG_DONE
+"""
+
 
 def drv(*args, timeout=300, env=None):
     p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
+
+
+def run_boot_cases(check, env):
+    rc, out = drv("run", RUNQ, "900", "aarch64", timeout=1000, env=env)
+    print(out[-1800:])
+    check("QEMU -accel kvm starts (no KVM ioctl failure)", "KVM_" not in out and "Unexpected error" not in out, out[-400:])
+    check("nested guest Linux boots", "Linux version" in out or "Booting Linux" in out, "no kernel banner in q.log")
+    check("nested guest reaches the initramfs", "NESTED-GUEST: init started on aarch64" in out, "marker missing")
+    check("QEMU exits via PSCI SYSTEM_OFF", "QEMU_RC=0" in out, "rc != 0")
+    rc, out = drv("run", RUNQ2, "900", "aarch64", timeout=1000, env=env)
+    print(out[-3200:])
+    check("default machine (ITS on) -smp 2: QEMU starts", "KVM_" not in out and "Unexpected error" not in out and "QEMU_RC=0" in out, out[-400:])
+    check("guest kernel uses the ITS", "ITS" in out, "no ITS line in the nested boot log")
+    check("guest brings up 2 CPUs", "NESTED-CPUS: 2" in out, "SMP")
+    check("guest reads a virtio-blk sector", "NESTED-BLK: KVMITS-BLOCK-1" in out, "virtio-blk")
+    check("guest writes a virtio-blk sector", "DISK_AFTER=guest-wrote-ok" in out, "virtio-blk write")
+    check("virtio-net link is up", "NESTED-LINK: up" in out or "NESTED-LINK: unknown" in out, "link")
+    check("guest reaches the slirp gateway", "NESTED-PING: ok" in out, "ping")
+    check("guest reads 8 MiB from virtio-blk (ITS MSI-X)", "NESTED-READ8M:" in out and "8388608" in out, "read 8M")
+    check("ping -c 50: no loss over virtio-net", "50 packets received" in out or "50 received" in out, "ping 50")
+    m = re.search(r"NESTED-MSICOUNT: (\d+)", out)
+    check("guest ITS-MSI interrupt counts in /proc/interrupts rose", bool(m) and int(m.group(1)) >= 50, "msi count")
+    check("QEMU stderr has no 'Error sending MSI'", "MSI_ERRS=0" in out, "KVM_SIGNAL_MSI failures")
+    check("guest gets a DHCP lease (udhcpc over virtio-net)", "obtained" in out, "no lease")
+
+
+def run_mig_case(check, env):
+    b = base64.b64encode(MIGSH.encode()).decode()
+    drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
+    # (its, smp, rounds): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs), 1 and 2 vCPUs
+    for its, smp, rounds in (("off", 1, 1), ("on", 1, 1), ("off", 2, 1), ("on", 2, 2)):
+        tag = f"migrate its={its}"
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} 2>&1 | tail -n 60", "2400", "aarch64", timeout=2500, env=env)
+        print(out[-3500:])
+        check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
+        check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
+        for r in range(1, rounds + 1):
+            check(f"{tag} round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
+            check(f"{tag} round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
+                  f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
+
+        for r in range(1, rounds + 1):
+            m = re.search(rf"ROUND {r}: WINDOW t1=\d+ t2=\d+ gain=(-?\d+)", out)
+            # sustained progress over a 25 s window (about one tick per 1-3 s), not a partial hang
+            check(f"{tag} round {r}: restored guest ticks on across a 25 s window", m is not None and int(m.group(1)) >= 8, "sustained progress")
+            m = re.search(rf"ROUND {r}: OKTICKS: (\d+)", out)
+            check(f"{tag} round {r}: restored guest completed ping+blk+ext4 write ticks", m is not None and int(m.group(1)) >= 8, "ok ticks after restore")
+
+        def worst(t):
+            v = [int(x) for x in re.findall(t + r": (\d+)", out)]
+            return max(v) if v else 99
+        # one probe may be in flight across the save (slirp does not migrate): allow a single miss per round
+        check(f"{tag}: restored guest pings the gateway", worst("ROUND_PINGFAIL") <= 1, "ping")
+        check(f"{tag}: restored guest reads virtio-blk", worst("ROUND_BLKFAIL") == 0, "blk")
+        check(f"{tag}: restored guest writes the ext4 root", worst("ROUND_WRFAIL") == 0, "write")
+        check(f"{tag}: no kernel fault / MSI error in the nested guest log", "KMSG_N: 0" in out, "kmsg")
 
 
 def main():
@@ -162,27 +321,10 @@ def main():
                 check("GICv2: nested guest reaches the initramfs", "NESTED-GUEST: init started on aarch64" in out, "marker missing")
                 check("GICv2: QEMU exits via PSCI SYSTEM_OFF", "QEMU_RC=0" in out, "rc != 0")
             elif "SETUP_DONE" in out:
-                rc, out = drv("run", RUNQ, "900", "aarch64", timeout=1000, env=env)
-                print(out[-1800:])
-                check("QEMU -accel kvm starts (no KVM ioctl failure)", "KVM_" not in out and "Unexpected error" not in out, out[-400:])
-                check("nested guest Linux boots", "Linux version" in out or "Booting Linux" in out, "no kernel banner in q.log")
-                check("nested guest reaches the initramfs", "NESTED-GUEST: init started on aarch64" in out, "marker missing")
-                check("QEMU exits via PSCI SYSTEM_OFF", "QEMU_RC=0" in out, "rc != 0")
-                rc, out = drv("run", RUNQ2, "900", "aarch64", timeout=1000, env=env)
-                print(out[-3200:])
-                check("default machine (ITS on) -smp 2: QEMU starts", "KVM_" not in out and "Unexpected error" not in out and "QEMU_RC=0" in out, out[-400:])
-                check("guest kernel uses the ITS", "ITS" in out, "no ITS line in the nested boot log")
-                check("guest brings up 2 CPUs", "NESTED-CPUS: 2" in out, "SMP")
-                check("guest reads a virtio-blk sector", "NESTED-BLK: KVMITS-BLOCK-1" in out, "virtio-blk")
-                check("guest writes a virtio-blk sector", "DISK_AFTER=guest-wrote-ok" in out, "virtio-blk write")
-                check("virtio-net link is up", "NESTED-LINK: up" in out or "NESTED-LINK: unknown" in out, "link")
-                check("guest reaches the slirp gateway", "NESTED-PING: ok" in out, "ping")
-                check("guest reads 8 MiB from virtio-blk (ITS MSI-X)", "NESTED-READ8M:" in out and "8388608" in out, "read 8M")
-                check("ping -c 50: no loss over virtio-net", "50 packets received" in out or "50 received" in out, "ping 50")
-                m = re.search(r"NESTED-MSICOUNT: (\d+)", out)
-                check("guest ITS-MSI interrupt counts in /proc/interrupts rose", bool(m) and int(m.group(1)) >= 50, "msi count")
-                check("QEMU stderr has no 'Error sending MSI'", "MSI_ERRS=0" in out, "KVM_SIGNAL_MSI failures")
-                check("guest gets a DHCP lease (udhcpc over virtio-net)", "obtained" in out, "no lease")
+                mig_only = os.environ.get("LEANDROS_KVMQEMU_CASE") == "mig"
+                if not mig_only:
+                    run_boot_cases(check, env)
+                run_mig_case(check, env)
     finally:
         try: drv("stop", timeout=60, env=env)
         except Exception: pass

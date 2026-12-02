@@ -95,6 +95,18 @@ pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
     }
 }
 
+/// The virtual counter offset is VM-wide (Linux timer_set_offset: kvm->arch.timer_data.voffset):
+/// a KVM_SET_ONE_REG of CNT on one vCPU moves every vCPU's CNTVOFF.
+fn sync_cntvoff(v: &Arc<Vcpu>) {
+    let off = match v.arch.lock().hw_mut() { Some(h) => h.cntvoff, None => return };
+    for i in 0..KVM_MAX_VCPUS as usize {
+        let Some(o) = v.vm.vcpu(i) else { continue };
+        if o.id == v.id { continue; }
+        let mut g = o.arch.lock();
+        if let Some(h) = g.hw_mut() { h.cntvoff = off; }
+    }
+}
+
 fn one_reg(v: &Arc<Vcpu>, set: bool, arg: usize) -> isize {
     let r = match rd::<KvmOneReg>(arg) { Ok(r) => r, Err(e) => return e };
     let Some(sz) = RegSize::from_bits((r.id & KVM_REG_SIZE_MASK) >> KVM_REG_SIZE_SHIFT) else { return -22 };
@@ -102,7 +114,9 @@ fn one_reg(v: &Arc<Vcpu>, set: bool, arg: usize) -> isize {
     let mut buf = [0u8; 32];
     if set {
         if unsafe { ua::copy_from_user(buf.as_mut_ptr(), r.addr as usize, n) } != 0 { return -14; }
-        match v.arch.lock().set_one(r.id, &buf[..n]) { Ok(()) => 0, Err(e) => -(e as isize) }
+        let res = v.arch.lock().set_one(r.id, &buf[..n]);
+        if res.is_ok() && ::kvm::sysreg::is_timer_cnt(r.id) { sync_cntvoff(v); }
+        match res { Ok(()) => 0, Err(e) => -(e as isize) }
     } else {
         if let Err(e) = v.arch.lock().get_one(r.id, &mut buf[..n]) { return -(e as isize); }
         if unsafe { ua::copy_to_user(r.addr as usize, buf.as_ptr(), n) } != 0 { -14 } else { 0 }

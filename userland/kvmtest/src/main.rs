@@ -1231,6 +1231,10 @@ unsafe fn ph_itssave() -> bool {
     // Reset the ITS and LPIs: the model forgets everything, the same MSI is now dropped.
     if !dev_attr(g, 5, 0x0, 0, 4) { return fail(n, b"GICR_CTLR disable errno", errno() as u64); }
     if !dev_attr(its, 4, 4, 0, 0) { return fail(n, b"ITS_CTRL_RESET errno", errno() as u64); }
+    // QEMU writes GITS_IIDR first; it must not alias GITS_CTLR (which would enable the ITS and make the
+    // table registers read-only).
+    if !dev_attr(its, 8, 0x4, 0x0200_143b, 4) { return fail(n, b"GITS_IIDR restore write errno", errno() as u64); }
+    match dev_get(its, 8, 0x0) { Some(v) if v & 1 == 0 => {} Some(v) => return fail(n, b"GITS_IIDR write enabled the ITS, CTLR", v), None => return fail(n, b"GITS_CTLR errno", errno() as u64) }
     if !its_up(its) { return fail(n, b"ITS table registers after reset errno", errno() as u64); }
     let r = msi(c.vm, 0x10, 3);
     if r != 0 { return fail(n, b"MSI after reset must be dropped, got", r as u64); }

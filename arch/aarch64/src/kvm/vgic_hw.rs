@@ -136,3 +136,6 @@ impl VgicHw for V2Hw {
 static GICH_VA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub fn set_gich_va(va: usize) { GICH_VA.store(va, core::sync::atomic::Ordering::Release); }
 pub fn gich_va() -> usize { GICH_VA.load(core::sync::atomic::Ordering::Acquire) }
+
+/// ICH_VTR_EL2 (read-only ICC_CTLR_EL1 fields of a guest's CPU interface).
+pub fn v3_vtr() -> u64 { rd!("S3_4_C12_C11_1") }

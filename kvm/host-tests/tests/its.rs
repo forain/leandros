@@ -472,3 +472,37 @@ fn translation_frame_reads_zero_and_writes_are_ignored() {
     assert!(g.mmio_mem(0, ITS + 0x1_0040, 4, true, &mut v, &mut m));
     assert!(!g.pending(1));
 }
+
+#[test]
+fn iidr_restore_write_does_not_enable_and_qemu_order_restores() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    g.save_pending_tables(&mut m).unwrap();
+
+    // Fresh vGIC, QEMU's post-load order: IIDR, CBASER, CREADR, CWRITER, BASER[n], RESTORE_TABLES, CTLR.
+    let mut g = gic(2);
+    let mut v = 0x0200_143bu64;
+    g.its_attr_access(GRP_ITS_REGS, 0x4, &mut v, true, &mut m).unwrap();
+    let mut c = 0;
+    g.its_attr_access(GRP_ITS_REGS, 0x0, &mut c, false, &mut m).unwrap();
+    assert_eq!(c & 1, 0, "IIDR write must not enable the ITS");
+    for (off, val) in [(0x80u64, QUEUE | 1 << 63), (0x90, 0), (0x88, 0), (0x100, 1 << 63 | DEVTAB), (0x108, 1 << 63 | COLTAB)] {
+        g.its_attr_access(GRP_ITS_REGS, off, &mut { val }, true, &mut m).unwrap();
+        let mut rb = 0;
+        g.its_attr_access(GRP_ITS_REGS, off, &mut rb, false, &mut m).unwrap();
+        if off == 0x80 { assert_eq!(rb, val, "CBASER readback"); }
+        if off == 0x100 || off == 0x108 { assert_eq!(rb & 0xffff_ffff_f000, val & 0xffff_ffff_f000, "BASER{off:#x} readback"); }
+    }
+    w(&mut g, &mut m, REDIST + 0x78, 8, PEND);
+    w(&mut g, &mut m, REDIST + 0x2_0000 + 0x78, 8, PEND + 0x4000);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    g.its_attr_access(GRP_ITS_REGS, 0x0, &mut { 1 }, true, &mut m).unwrap();
+    w(&mut g, &mut m, REDIST, 4, 1);
+    w(&mut g, &mut m, REDIST + 0x2_0000, 4, 1);
+    g.its_msi(5, 2).unwrap();
+    g.its_msi(5, 5).unwrap();
+    g.its_msi(9, 1).unwrap();
+}
