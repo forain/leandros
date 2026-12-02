@@ -17457,7 +17457,7 @@ fn devmem_xfer(pos: u64, user: usize, count: usize, write: bool) -> i64 {
     let n = count.min(0x1_0000);
     if n == 0 { return 0; }
     let end = match pos.checked_add(n as u64) { Some(e) => e, None => return -14 };
-    if mm::buddy::is_ram(pos as usize, n) { return -1; } // EPERM
+    if mm::buddy::is_devmem_ram(pos as usize, n) { return -1; } // EPERM
     let va = match mm::kva::ioremap(pos, n, mm::kva::CacheMode::Uncached) { Some(v) => v, None => return -12 };
     let mut done = 0usize;
     let mut res = n as i64;
