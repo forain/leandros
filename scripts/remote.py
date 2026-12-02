@@ -30,7 +30,7 @@ Commands:
   pull <remote> <local>  download a file or directory, sha256-verified
   deploy-files <pairs|--manifest F>  upload many files: LOCAL:REMOTE[:MODE]
   deploy-kernel [--arch A] [--kernel F] [--initrd F] [--cmdline ARGS] [--netwatch S] [--no-arm]
-                [--reboot [--promote]]
+                [--persist ARGS] [--reboot [--promote]]
                          install the release build's kernel + initrd as the
                          one-shot "trial" boot entry (sha256-verified on the
                          ESP); with --reboot boot it and check it is running.
@@ -42,7 +42,8 @@ Commands:
                          real machines, off on qemu; --netwatch 0 = off.
                          --trial-max M adds netwatch.trial_max=M (minutes): an
                          un-promoted trial reboots to good after M minutes
-  promote | discard      trial -> good / drop the trial entry
+  promote | discard      trial -> good / drop the trial entry (promote keeps the good entry's
+                         previous args plus only the trial's --persist args)
   espctl <args...>       run espctl in the guest
   logs [--out DIR]       console log (all 4 boots), status, /var/log, ... into
                          artifacts/remote-logs/<time>-<host>/
@@ -611,17 +612,49 @@ def rf_guard_needed(t):
     return True, f"good kernel {rev} predates f2fsync ({F2FSYNC_REV}) or is not in this repo"
 
 
+PERSIST_KEY = "devpersist="   # marker token on a trial's cmdline: base64 of the args promote keeps
+
+
+def persist_token(args):
+    """Marker token carrying the cmdline args that must survive promote (empty string if none)."""
+    import base64
+    args = (args or "").strip()
+    return PERSIST_KEY + base64.urlsafe_b64encode(args.encode()).decode().rstrip("=") if args else ""
+
+
+def persist_args(tokens):
+    """Args carried by the marker token in `tokens` ([] if no marker)."""
+    import base64
+    for x in tokens:
+        if x.startswith(PERSIST_KEY):
+            v = x[len(PERSIST_KEY):]
+            return base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)).decode().split()
+    return []
+
+
+def merge_good_cmdline(old_good, trial):
+    """Good entry's extra args after promote: the previous good args plus only the
+    args the trial marked persistent (replacing same-key ones). Trial knobs
+    (netwatch=, f2fs.rf=0, iwlwifi.igtk=1, ...) never become defaults."""
+    keep = list(old_good)
+    for x in persist_args(trial):
+        key = x.split("=", 1)[0]
+        keep = [k for k in keep if k.split("=", 1)[0] != key]
+        keep.append(x)
+    return keep
+
+
 def promote(t):
-    """espctl promote (which also disarms the running kernel's netwatch), then drop
-    the trial-only netwatch=/netwatch.* knobs the good entry inherited."""
+    """espctl promote (which also disarms the running kernel's netwatch), then reset the
+    good entry's args to its previous ones plus the trial's explicitly persistent args."""
+    old = espctl_status(t).get("good_cmdline", "").split()
     p = t.run("espctl promote", check=False)
     out = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
     if p.returncode == 0:
-        args = espctl_status(t).get("good_cmdline", "").split()
-        # netwatch= and the deploy-time f2fs.rf=0 guard are trial-only knobs.
-        trial_only = lambda x: x.startswith("netwatch=") or x.startswith("netwatch.") or x == "f2fs.rf=0"
-        if any(trial_only(x) for x in args):
-            keep = " ".join(shlex.quote(x) for x in args if not trial_only(x))
+        new = espctl_status(t).get("good_cmdline", "").split()
+        want = merge_good_cmdline(old, new)
+        if want != new:
+            keep = " ".join(shlex.quote(x) for x in want)
             out += t.out(f"espctl cmdline good {keep}".rstrip())
     return p.returncode, out
 
@@ -665,6 +698,8 @@ def cmd_deploy_kernel(t, a):
         a.netwatch = 0 if t.qemu else 180
     if a.trial_max:
         a.append = ((a.append or "") + f" netwatch.trial_max={a.trial_max}").strip()
+    if a.persist:
+        a.append = ((a.append or "") + " " + a.persist + " " + persist_token(a.persist)).strip()
     if a.netwatch or a.append:
         # Trial entry only: espctl --cmdline is applied to the new (trial) entry;
         # the good entry keeps its own. Base = --cmdline if given, else the good entry's.
@@ -1157,6 +1192,7 @@ def main():
     p.add_argument("--cmdline", help="extra kernel arguments for this entry (default: the good entry's); '' = none")
     p.add_argument("--no-rf-guard", action="store_true", help="do not add f2fs.rf=0 to the trial when the good kernel predates f2fs roll-forward (da51b45e)"); p.add_argument("--netwatch", type=int, metavar="S", default=None, help="append netwatch=S to the TRIAL entry's cmdline only: if the trial kernel has no IPv4 address S seconds after boot, or its gateway stops answering pings for netwatch.reach= (300 s), it reboots itself to the good entry (default 180 on real machines, off on qemu; 0 = off)"); p.add_argument("--trial-max", type=int, metavar="M", help="append netwatch.trial_max=M: an un-promoted trial reboots to the good entry after M minutes")
     p.add_argument("--append", metavar="ARGS", help="append ARGS (e.g. 'sched.wakestat=1') to the TRIAL entry's cmdline only, keeping the good entry's arguments")
+    p.add_argument("--persist", metavar="ARGS", help="like --append, but promote also keeps ARGS on the good entry; without it promote restores the good entry's previous args (trial knobs never become defaults; `espctl cmdline good` changes defaults explicitly)")
     p.add_argument("--reboot", action="store_true"); p.add_argument("--promote", action="store_true")
     p.add_argument("--via-linux", metavar="USER@HOST", help="with --reboot on a systemd-boot dual boot: hop through the default Linux (env LEANDROS_DUALBOOT_LINUX); see reboot")
     p.add_argument("--timeout", type=int, default=300); p.add_argument("--no-logs", action="store_true")

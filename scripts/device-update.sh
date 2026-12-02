@@ -1,5 +1,6 @@
 #!/bin/bash
-# device-update.sh <laptop|pi> <expected-tag> [--via-linux USER@HOST]
+# device-update.sh <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only]
+#                  [--append ARGS] [--persist ARGS]
 #
 # Deploy the kernel built in THIS tree to the laptop or the Pi, boot it once,
 # verify it, and promote it, all inside ONE lock3.sh hold (the wrong-promote
@@ -15,21 +16,31 @@
 # Promotes only if every check passed; otherwise exits 1 and the previous good
 # stays. Never changes the default boot entry, never sets tryboot_a_b=1, never
 # prints cmdlines or secrets.
+#   --trial-only: same deploy + checks under the same lock hold, but NEVER promote; prints
+#           "TRIAL OK (not promoted)" and leaves the good entry untouched (the trial boots once).
+#   --append ARGS: extra cmdline args for the trial entry only (laptop and Pi).
+#   --persist ARGS (laptop): like --append, but promote keeps ARGS on the good entry. Promote
+#           otherwise leaves the good entry's args as they were (trial knobs never become
+#           defaults); `remote.py espctl cmdline good ...` changes defaults explicitly.
 #   LEANDROS_REMOTE=qemu uses the qemu lock kind and no netwatch wait (QEMU test).
 #   DEVUPDATE_NETWATCH_WAIT=S overrides the netwatch observation window (laptop).
 set -u
-usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST]" >&2; exit 2; }
+usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only] [--append ARGS] [--persist ARGS]" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 DEV=$1; TAG=$2; shift 2
-VIA=""
+VIA=""; TRIAL_ONLY=""; APPEND=""; PERSIST=""
 while [ $# -gt 0 ]; do
   case $1 in
     --via-linux) [ $# -ge 2 ] || usage; VIA=$2; shift 2;;
+    --trial-only) TRIAL_ONLY=1; shift;;
+    --append) [ $# -ge 2 ] || usage; APPEND=$2; shift 2;;
+    --persist) [ $# -ge 2 ] || usage; PERSIST=$2; shift 2;;
     *) usage;;
   esac
 done
 case $DEV in laptop|pi) ;; *) usage;; esac
 [ -n "$TAG" ] || usage
+[ "$DEV" = laptop ] || [ -z "$PERSIST" ] || usage
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 LOCK=/home/forain/code/leandros-artifacts/orch/box/lock3.sh
@@ -60,7 +71,7 @@ if [ -z "${DEVUPDATE_LOCKED:-}" ]; then
   kind=$DEV
   case ${LEANDROS_REMOTE:-} in qemu*) kind=qemu;; esac
   export DEVUPDATE_LOCKED=1
-  exec "$LOCK" "$kind" "$0" "$DEV" "$TAG" ${VIA:+--via-linux "$VIA"}
+  exec "$LOCK" "$kind" "$0" "$DEV" "$TAG" ${VIA:+--via-linux "$VIA"} ${TRIAL_ONLY:+--trial-only} ${APPEND:+--append "$APPEND"} ${PERSIST:+--persist "$PERSIST"}
 fi
 
 ok() { echo "ok: $*"; }
@@ -84,7 +95,7 @@ st() { $RM espctl status 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 if [ "$DEV" = laptop ]; then
   $RM run true >/dev/null 2>&1 || fail "ssh to the laptop does not work before deploy (is it in its Linux? boot LeandrOS first; pass --via-linux USER@HOST so the trial reboot hops through Linux)"
   OLD_GOOD=$(st good); echo "old good: ${OLD_GOOD:-?}"
-  $RM deploy-kernel --reboot ${VIA:+--via-linux "$VIA"} > "$OUT/deploy.txt" 2>&1; rc=$?
+  $RM deploy-kernel --reboot ${VIA:+--via-linux "$VIA"} ${APPEND:+--append "$APPEND"} ${PERSIST:+--persist "$PERSIST"} > "$OUT/deploy.txt" 2>&1; rc=$?
   grep -aE '^(kernel |initrd |slot id=|back after|NEW KERNEL|NOT the new|REBOOT FAILED|f2fs rf)' "$OUT/deploy.txt" | cut -c1-200
   KID=$(sed -n 's/^slot id=\([^ ]*\).*/\1/p' "$OUT/deploy.txt" | head -1)
   if [ $rc -ne 0 ]; then
@@ -114,6 +125,12 @@ if [ "$DEV" = laptop ]; then
     echo "netwatch window skipped (W=0)"
   fi
   [ "$(st booted_kid)" = "$KID" ] || fail "trial id changed during the netwatch window"
+  if [ -n "$TRIAL_ONLY" ]; then
+    NEW_GOOD=$(st good)
+    [ "$NEW_GOOD" = "${OLD_GOOD:-}" ] || fail "trial-only: good changed ($OLD_GOOD -> $NEW_GOOD)"
+    echo "TRIAL OK (not promoted): trial $KID booted and verified (uname -v tag '$TAG'); good stays ${OLD_GOOD:-?}"
+    rm -rf "$OUT"; exit 0
+  fi
   # promote, same hold
   $RM promote > "$OUT/promote.txt" 2>&1 || fail "promote failed"
   NEW_GOOD=$(st good)
@@ -124,7 +141,7 @@ else
   $RM run true >/dev/null 2>&1 || fail "ssh to the Pi does not work before deploy"
   OLD_GOOD=$($RM run 'cat /boot/pi/good/info 2>/dev/null' 2>/dev/null | head -1)
   echo "old good: ${OLD_GOOD:-none}"
-  $RM pi-deploy > "$OUT/deploy.txt" 2>&1; rc=$?
+  $RM pi-deploy ${APPEND:+--append "$APPEND"} > "$OUT/deploy.txt" 2>&1; rc=$?
   grep -aE '^(kexec into|back after|KEXEC|WARNING)' "$OUT/deploy.txt" | cut -c1-200
   if [ $rc -ne 0 ]; then
     echo "recovery: power-cycle the Pi (firmware boots the card kernel.img), then 'remote.py pi-boot good'. Previous good: ${OLD_GOOD:-none}." >&2
@@ -138,6 +155,10 @@ else
   uname_check
   klog_check "dmesg"
   echo "--- /proc/leandros_sd"; $RM run 'cat /proc/leandros_sd' 2>&1 | head -20
+  if [ -n "$TRIAL_ONLY" ]; then
+    echo "TRIAL OK (not promoted): trial $EXP booted and verified (uname -v tag '$TAG'); good stays ${OLD_GOOD:-none}"
+    rm -rf "$OUT"; exit 0
+  fi
   $RM pi-promote > "$OUT/promote.txt" 2>&1 || fail "pi-promote failed"
   NEW_GOOD=$($RM run 'cat /boot/pi/good/info' 2>/dev/null | head -1)
   case $NEW_GOOD in "$EXP "*) ;; *) fail "after promote good='$NEW_GOOD', expected $EXP";; esac
