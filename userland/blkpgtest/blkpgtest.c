@@ -22,7 +22,7 @@
 #define P1_START 2048ull
 #define P1_LEN 32768ull
 #define P2_START 40960ull
-#define P2_LEN 32768ull
+#define P2_LEN 131072ull
 
 struct blkpg_partition { long long start, length; int pno; char devname[64], volname[64]; };
 struct blkpg_ioctl_arg { int op, flags, datalen; void *data; };
@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
 	rep("write_gpt", write_gpt(fd, total, 2) == 0);
 	rep("rrpart_add", ioctl(fd, BLKRRPART_, 0) == 0);
 	rep("node_exists", access(p2, F_OK) == 0);
-	snprintf(cmd, sizeof cmd, "/usr/sbin/leandros-install mkhome --out %s --size 16M --full >/tmp/mkhome.log 2>&1", p2);
+	snprintf(cmd, sizeof cmd, "/usr/sbin/leandros-install mkhome --out %s --size 64M --full >/tmp/mkhome.log 2>&1", p2);
 	int mk = system(cmd);
 	if (mk != 0) { printf("mkhome rc=%d access=%d\n", mk, access("/usr/sbin/leandros-install", X_OK)); system("head -c 400 /tmp/mkhome.log"); }
 	rep("mkfs_f2fs", mk == 0);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runtime partitions are mountable (lane/blkpgreg, 2026-12-02).
 
-Boots with one extra blank 64 MiB virtio-blk disk and runs /bin/blkpgtest on
+Boots with one extra blank 128 MiB virtio-blk disk and runs /bin/blkpgtest on
 it: GPT written at runtime + BLKRRPART, mkfs f2fs (leandros-install mkhome) on
 the new partition, mount, write/read, EBUSY while mounted or open, delete the
 partition + BLKRRPART (mount fails ENXIO), BLKPG add/del likewise.
@@ -29,7 +29,7 @@ def main():
     os.makedirs(tmp, exist_ok=True)
     img = os.path.join(tmp, "spare.img")
     with open(img, "wb") as f:
-        f.truncate(64 << 20)
+        f.truncate(128 << 20)
     env = dict(os.environ)
     env["LEANDROS_QEMU_EXTRA"] = (f"-drive if=none,id=bp0,format=raw,file={img} "
                                   "-device virtio-blk-pci,drive=bp0,disable-legacy=on")
