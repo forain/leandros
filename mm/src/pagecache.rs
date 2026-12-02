@@ -262,6 +262,21 @@ pub fn stats() -> Stats {
 
 /// Frames currently held by the cache.
 pub fn cached_pages() -> usize { CACHED.load(Ordering::Relaxed) }
+
+/// Pages held by block-device buffer caches (the f2fs server's `BlockCache`
+/// chunks and slot tables; `Buffers:` in /proc/meminfo). They grow lazily, one
+/// chunk at a time, when a mount touches more distinct blocks than it has
+/// slots, and are never handed back: counting them keeps `MemFree + Cached +
+/// Buffers` steady across that growth (lane memoneoff: a 256-page chunk plus
+/// its slot table landing inside memtest's drift window read as a 288-page
+/// loss).
+static BUFFERS: AtomicUsize = AtomicUsize::new(0);
+pub fn buffer_pages() -> usize { BUFFERS.load(Ordering::Relaxed) }
+/// Adjust the buffer-cache page count by `delta` (negative when released).
+pub fn buffer_account(delta: isize) {
+    if delta >= 0 { BUFFERS.fetch_add(delta as usize, Ordering::Relaxed); }
+    else { BUFFERS.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed); }
+}
 pub fn dirty_pages() -> usize { DIRTY.load(Ordering::Relaxed) }
 
 /// Pages the cache could give back now, as far as it knows without a scan:
