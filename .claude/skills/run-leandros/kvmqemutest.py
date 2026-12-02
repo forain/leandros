@@ -259,7 +259,12 @@ def run_mig_case(check, env):
     drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
     # (its, smp, rounds, accel options): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs),
     # 1 and 2 vCPUs; the last variant migrates with KVM_CAP_DIRTY_LOG_RING (QEMU `-accel kvm,dirty-ring-size=4096`)
-    for its, smp, rounds, acc in (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096")):
+    variants = (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096"))
+    # LEANDROS_KVMQEMU_VARIANTS=0,3 runs only those variants (soak of the flaky ones)
+    sel = os.environ.get("LEANDROS_KVMQEMU_VARIANTS")
+    if sel:
+        variants = tuple(variants[int(i)] for i in sel.split(","))
+    for its, smp, rounds, acc in variants:
         tag = f"migrate its={its}" + (" dirty-ring" if acc else "")
         rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 110", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
