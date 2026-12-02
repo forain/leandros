@@ -150,7 +150,11 @@ impl Tz {
 
     /// Offline smart default (design 1): existing install, live zone, keyboard country, else UTC.
     pub fn guess(&mut self, existing: Option<&str>, live: Option<String>, layout: &str) {
-        self.suggested = suggested_zones(&self.index, &layout.to_uppercase()).iter().map(|z| z.zone.clone()).collect();
+        let cc = layout.to_uppercase();
+        let mut sug = suggested_zones(&self.index, &cc);
+        // Zones whose first (most populous) country is this one come first: DE -> Berlin before Zurich.
+        sug.sort_by_key(|z| z.countries.first().map(String::as_str) != Some(cc.as_str()));
+        self.suggested = sug.iter().map(|z| z.zone.clone()).collect();
         if self.picked {
             return;
         }

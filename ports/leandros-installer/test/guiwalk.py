@@ -48,6 +48,11 @@ def walk(shots):
         n[0] += 1
         out = os.path.join(shots, f"{n[0]}-{name}.png")
         driver.cmd_screenshot(out)
+        try:   # the VNC grab is a PPM; store a real PNG
+            from PIL import Image
+            Image.open(out).save(out, "PNG")
+        except Exception as e:  # noqa: BLE001
+            print("PNG convert failed:", e, flush=True)
         print("SHOT", out, os.path.getsize(out) if os.path.exists(out) else "MISSING", flush=True)
 
     time.sleep(25 * sc)                       # window up, keyboard search focused

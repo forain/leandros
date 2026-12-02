@@ -1475,7 +1475,7 @@ fn self_test_setup() -> i32 {
     check!(app.acct.username == "leandro", "default username {}", app.acct.username);
     send(&mut app, Message::AcName("Jos\u{e9} \u{c1}lvarez".into()));
     check!(app.acct.username == "jose", "username derived from the full name: {}", app.acct.username);
-    send(&mut app, Message::AcUser("Bad Name".into()));
+    send(&mut app, Message::AcUser("bad name".into()));
     check!(app.acct.username_err().is_some_and(|e| e.contains("Use only")), "invalid name message: {:?}", app.acct.username_err());
     send(&mut app, Message::AcUser("root".into()));
     check!(app.acct.username_err().is_some(), "root refused: {:?}", app.acct.username_err());

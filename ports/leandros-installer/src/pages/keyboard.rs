@@ -163,6 +163,7 @@ impl Keyboard {
             widget::search_input("Search layouts (name, country, variant)", &self.query)
                 .id(self.search_id.clone())
                 .on_input(Message::KbSearch)
+                .on_submit(|_| Message::Next)
                 .on_clear(Message::KbSearch(String::new())),
         );
         let m = self.matches();
