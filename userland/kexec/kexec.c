@@ -102,6 +102,18 @@ static int do_load(const char *kernel, const char *initrd, const char *append, i
         len = (size_t)n;
         while (len > 0 && (cmd[len - 1] == '\n' || cmd[len - 1] == ' ')) len--;
         cmd[len] = 0;
+        /* The firmware-tryboot trial marker and its deadline are not inherited:
+         * a kexec'd kernel is never a firmware trial. */
+        char *tmp = strdup(cmd);
+        if (!tmp) return 1;
+        char *tsave = NULL;
+        len = 0;
+        cmd[0] = 0;
+        for (char *e = strtok_r(tmp, " \t", &tsave); e; e = strtok_r(NULL, " \t", &tsave)) {
+            if (!strncmp(e, "leandros.tryboot=", 17) || !strncmp(e, "tryboot.deadline=", 17)) continue;
+            len += snprintf(cmd + len, sizeof cmd - len, "%s%s", len ? " " : "", e);
+        }
+        free(tmp);
     }
     if (append) {
         if (len + strlen(append) + 2 > sizeof cmd) {

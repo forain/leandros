@@ -2,6 +2,14 @@ import importlib.util, os, unittest
 spec = importlib.util.spec_from_file_location("remote", os.path.join(os.path.dirname(__file__), "remote.py"))
 remote = importlib.util.module_from_spec(spec); spec.loader.exec_module(remote)
 
+class StripTrial(unittest.TestCase):
+    def test_strip(self):
+        got = remote.strip_trial_args("console=ttyAMA10 leandros.tryboot=1 tryboot.deadline=20 a=b")
+        self.assertEqual(got, "console=ttyAMA10 a=b")
+        self.assertEqual(remote.strip_trial_args("a=b leandros.tryboot=1"), "a=b")
+        self.assertEqual(remote.strip_trial_args("a=b"), "a=b")
+
+
 class Persist(unittest.TestCase):
     def trial(self, base, extra, persist=""):
         t = base + extra.split()

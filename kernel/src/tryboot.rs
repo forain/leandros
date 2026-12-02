@@ -3,7 +3,7 @@
 //! plainly after `tryboot.deadline=<seconds>` (default 900) unless the trial is
 //! confirmed with `reboot(LEANDROS_REBOOT_CMD_TRYBOOT_CONFIRM)` (`reboot
 //! tryboot-commit`). A plain reboot consumes no tryboot flag, so the firmware
-//! then reads `config.txt` and boots the good slot. Only the token is checked;
+//! then reads `config.txt` and boots the good slot. A kexec'd kernel never arms (the marker is inherited, not a firmware trial). Only the token is checked;
 //! the command line is never printed.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +63,13 @@ fn watch() -> ! {
 pub fn init() {
     let on = boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "leandros.tryboot=1"));
     if !on { return; }
+    // A kexec'd kernel inherits the running kernel's args, trial marker
+    // included, but no firmware tryboot flag is pending for it: arming would
+    // reset into the good slot (a different OS on a dual-boot card) at the deadline.
+    if boot::kexec_prevlog().is_some() {
+        serial_print_str("[tryboot] ignoring inherited trial marker (kexec boot)\n");
+        return;
+    }
     ACTIVE.store(true, Ordering::Release);
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::set_trial_boot(true);
