@@ -101,8 +101,10 @@ int main(int argc, char **argv) {
 	rep("write_gpt", write_gpt(fd, total, 2) == 0);
 	rep("rrpart_add", ioctl(fd, BLKRRPART_, 0) == 0);
 	rep("node_exists", access(p2, F_OK) == 0);
-	snprintf(cmd, sizeof cmd, "/usr/sbin/leandros-install mkhome --out %s --size 16M --full >/dev/null 2>&1", p2);
-	rep("mkfs_f2fs", system(cmd) == 0);
+	snprintf(cmd, sizeof cmd, "/usr/sbin/leandros-install mkhome --out %s --size 16M --full >/tmp/mkhome.log 2>&1", p2);
+	int mk = system(cmd);
+	if (mk != 0) { printf("mkhome rc=%d access=%d\n", mk, access("/usr/sbin/leandros-install", X_OK)); system("head -c 400 /tmp/mkhome.log"); }
+	rep("mkfs_f2fs", mk == 0);
 	errno = 0;
 	int r = try_mount(p2, mp);
 	rep("mount_after_rrpart", r == 0);
