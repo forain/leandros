@@ -117,7 +117,11 @@ echo "== phase 1: v1a free install"
 LEANDROS_USB_IMAGE="$STICK" boot_vm stick --usb-stick=gpt --install-target="$IMG,nvme"
 [ -f "$BIN" ] && { $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'; }
 LI=/tmp/leandros-install
-r "$LI install --mode dualboot --use-free --target /dev/nvme0n1 --yes --json" > "$WORK/install.log" || { tail -5 "$WORK/install.log"; fail "free install failed"; }
+# Setup wave: the first install personalizes the account (alice, uid 1000); the reinstall must keep it (keep-home).
+PWH="$(openssl passwd -6 -salt abcdefgh12345678 'correct horse')"
+mkhash() { r "umask 077; printf '%s\\n' '$PWH' > /tmp/pw.hash"; }
+mkhash
+r "$LI install --mode dualboot --use-free --target /dev/nvme0n1 --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Berlin" > "$WORK/install.log" || { tail -5 "$WORK/install.log"; fail "free install failed"; }
 DONE="$(grep '"ev":"done"' "$WORK/install.log" | tail -1)"; [ -n "$DONE" ] || fail "no done event"
 ROOT_PU=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['root_partuuid'])" "$DONE")
 ok "installed (root PARTUUID $ROOT_PU)"
@@ -130,6 +134,7 @@ r 'mount | grep -q " /home " && echo HOMEMNT' | grep -q HOMEMNT || fail "/home i
 r 'echo reinstall-keep > /home/keep.txt && sync && cat /home/keep.txt' | grep -q reinstall-keep || fail "write /home/keep.txt"
 stop_vm
 use_loader "$IMG" orig
+r 'echo alice-keep > /home/alice/keep.txt && chown 1000:1000 /home/alice/keep.txt && sync && stat -c "%u %g" /home/alice/keep.txt' | grep -q '^1000 1000' || fail "write /home/alice/keep.txt"
 ok "home file written"
 
 echo "== phase 3: damage the installed root, snapshot the rest"
@@ -177,7 +182,14 @@ r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --dry-run --jso
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" || { tail -3 "$WORK/dry.log"; fail "dry run did not finish"; }
 grep -q '"mode":"reinstall"' "$WORK/dry.log" && grep -q '"action":"keep"' "$WORK/dry.log" && grep -q 'EFI/leandros' "$WORK/dry.log" || fail "dry run plan lacks partitions/actions/esp files"
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --json; echo rc=\$?" | grep -q 'rc=1' && ok "refused without --yes" || fail "ran without --yes"
-r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json" > "$WORK/reinstall.log" || { tail -5 "$WORK/reinstall.log"; fail "reinstall failed"; }
+# Different account over the kept home: refused before any write (design: "username cannot change while keeping home").
+mkhash
+r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user bob --password-hash-file /tmp/pw.hash; echo rc=\$?" > "$WORK/bob.log"
+grep -q 'rc=1' "$WORK/bob.log" || { tail -4 "$WORK/bob.log"; fail "reinstall --user bob was not refused"; }
+grep -q 'username cannot change while keeping home' "$WORK/bob.log" || { tail -4 "$WORK/bob.log"; fail "bob refusal lacks the documented message"; }
+grep -q '"ev":"done"\|"name":"backup"' "$WORK/bob.log" && fail "bob refusal came after the write started"
+ok "reinstall --user bob over the kept alice home refused: username cannot change while keeping home"
+r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Paris" > "$WORK/reinstall.log" || { tail -5 "$WORK/reinstall.log"; fail "reinstall failed"; }
 DONE2="$(grep '"ev":"done"' "$WORK/reinstall.log" | tail -1)"; [ -n "$DONE2" ] || { tail -3 "$WORK/reinstall.log"; fail "no done event"; }
 for s in backup boot log root verify esp; do grep -q "\"name\":\"$s\",\"pct\":100" "$WORK/reinstall.log" || fail "step $s did not finish"; done
 grep -q '"name":"gpt"' "$WORK/reinstall.log" && fail "a gpt step ran"
@@ -210,6 +222,10 @@ boot_vm after --boot-disk="$IMG,nvme"
 CMD=$(r 'cat /proc/cmdline'); echo "$CMD" | grep -qi "root=PARTUUID=$ROOT_PU" && ok "root=PARTUUID=$ROOT_PU (unchanged)" || fail "cmdline root"
 echo "$CMD" | grep -q 'blk.rw=' && ok "blk.rw= on the cmdline" || fail "blk.rw= missing"
 r 'cat /home/keep.txt' | grep -q reinstall-keep && ok "/home/keep.txt survived" || fail "home file lost"
+r 'cat /home/alice/keep.txt; stat -c "own=%u:%g" /home/alice/keep.txt; id alice; cat /etc/timezone; ls /home | tr "\n" " "' > "$WORK/alice.out"
+grep -q 'alice-keep' "$WORK/alice.out" && grep -q 'own=1000:1000' "$WORK/alice.out" || { cat "$WORK/alice.out"; fail "/home/alice/keep.txt lost or re-owned"; }
+grep -q 'uid=1000(alice)' "$WORK/alice.out" && grep -q 'Europe/Paris' "$WORK/alice.out" || { cat "$WORK/alice.out"; fail "alice account / reinstall timezone"; }
+ok "/home/alice/keep.txt survived the keep-home reinstall with uid 1000; account alice kept; timezone Europe/Paris applied"
 r 'echo ok > /root/re.txt && sync && cat /root/re.txt' | grep -q ok && ok "reinstalled root is writable"
 stop_vm
 use_loader "$IMG" orig
