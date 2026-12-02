@@ -38,6 +38,20 @@ pub const LEGACY: usize = 4;
 static PROTO: [AtomicU8; NPORTS] = [const { AtomicU8::new(PROTO_OFF) }; NPORTS];
 /// Relative device on a multiplexed port next to a touchpad: a pointing
 /// stick, decoded with middle-button scrolling and reported as SRC_STICK.
+/// TrackPoint variant per port (0 = not a TrackPoint; 1 IBM, 2 ALPS, 3 Elan, 4 NXP,
+/// 5 JYT_Synaptics, 6 Synaptics: Linux `trackpoint.h` TP_VARIANT_*), from the 0xE1 read-ID.
+static TP_VARIANT: [AtomicU8; NPORTS] = [const { AtomicU8::new(0) }; NPORTS];
+pub fn set_trackpoint(port: usize, variant: u8) { TP_VARIANT[port].store(variant, Ordering::Relaxed); }
+pub fn trackpoint(port: usize) -> u8 { TP_VARIANT[port].load(Ordering::Relaxed) }
+/// Input device name Linux's trackpoint driver gives: "TPPS/2 <vendor> TrackPoint".
+fn tp_name(variant: u8) -> &'static str {
+    match variant {
+        1 => "TPPS/2 IBM TrackPoint", 2 => "TPPS/2 ALPS TrackPoint", 3 => "TPPS/2 Elan TrackPoint",
+        4 => "TPPS/2 NXP TrackPoint", 5 => "TPPS/2 JYT_Synaptics TrackPoint", 6 => "TPPS/2 Synaptics TrackPoint",
+        _ => "DualPoint Stick",
+    }
+}
+
 static STICK: [AtomicBool; NPORTS] = [const { AtomicBool::new(false) }; NPORTS];
 static DEBUG: AtomicBool = AtomicBool::new(false);
 /// Touchpad / stick gain in percent (`psmouse.speed`, `psmouse.stickspeed`).
@@ -138,12 +152,11 @@ pub fn forced_protocol() -> Option<u8> {
 /// A relative PS/2 device (mouse, or pointing stick) is its own relative evdev node, named and
 /// identified like Linux psmouse; touchpads in absolute mode keep the shared pointer node.
 fn ps2_node(port: usize, proto: u8, stick: bool) {
-    let (src, name, product): (usize, &str, u16) = if stick { (SRC_STICK, "DualPoint Stick", 1) }
+    let (src, name, product): (usize, &str, u16) = if stick { (SRC_STICK, tp_name(TP_VARIANT[port.min(NPORTS - 1)].load(Ordering::Relaxed)), 1) }
         else if proto == PROTO_BARE { (SRC_PS2, "PS/2 Generic Mouse", 1) }
         else if proto == PROTO_IMPS { (SRC_PS2, "ImPS/2 Generic Wheel Mouse", 5) }
         else if proto == PROTO_EXPS { (SRC_PS2, "ImExPS/2 Generic Explorer Mouse", 6) }
         else { return };
-    let _ = port;
     if NODES.lock()[src] != u32::MAX { return; }
     const BUS_I8042: u16 = 0x11;
     if let Some(n) = evdev_server::register_input_device(evdev_server::DEVKIND_MOUSE, name, BUS_I8042, 0x0002, product) {

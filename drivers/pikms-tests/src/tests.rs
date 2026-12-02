@@ -529,3 +529,286 @@ mod modeset {
         assert_eq!(last & 0x70, 0x20, "final chunk: NOSTART only (stop generated)");
     }
 }
+
+// ---- planes (overlay + cursor) ----
+
+mod planes {
+    use crate::plane::*;
+    use crate::regs::*;
+
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
+        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+    }
+
+    #[test]
+    fn cursor_unity_words_match_linux_gen6d() {
+        let r = req(fb(64, 64, true), 100, 50, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.phys), (100, 50, 64, 64, 0x1_2000_0000));
+        let w = encode(&r, &p, 5, 3);
+        // VALID | UNITY | NEXT 8 | ORDER ARGB | RGBA8888, premultiplied alpha, alpha mask NONE (ARGB)
+        assert_eq!(w[0], 0x4000_0000 | (8 << 24) | (1 << 15) | (2 << 13) | 7);
+        assert_eq!(w[1], (50 << 16) | 100);
+        assert_eq!(w[2], (1 << 29) | (0xfff << 4));
+        assert_eq!(w[3], (63 << 16) | 63);
+        assert_eq!(w[4], 0xc0c0_c0c0);
+        assert_eq!(w[5], (5 << 16) | (3 << 10) | 1);
+        assert_eq!(w[6], 0x2000_0000);
+        assert_eq!(w[7], 256);
+    }
+
+    #[test]
+    fn xrgb_uses_fixed_alpha_mask_and_plane_alpha_mixes_only_with_alpha() {
+        let r = req(fb(16, 16, false), 0, 0, 16, 16);
+        let p = place(&r, 640, 480).unwrap().unwrap();
+        assert_eq!(encode(&r, &p, 0, 0)[0] >> 18 & 3, 3);
+        let mut a = req(fb(16, 16, true), 0, 0, 16, 16);
+        a.alpha = 0x8000;
+        assert_eq!(encode(&a, &p, 0, 0)[2] & (1 << 28), 1 << 28);
+        let mut x = req(fb(16, 16, false), 0, 0, 16, 16);
+        x.alpha = 0x8000;
+        assert_eq!(encode(&x, &p, 0, 0)[2] & (1 << 28), 0);
+        assert_eq!(encode(&x, &p, 0, 0)[2] >> 4 & 0xfff, 0x800);
+        assert_eq!(encode(&x, &p, 0, 0)[2] >> 30, 1);
+        a.blend = 2; // pixel blend none -> fixed alpha mask
+        assert_eq!(encode(&a, &p, 0, 0)[0] >> 18 & 3, 3);
+        a.blend = 1; // coverage: no premult
+        assert_eq!(encode(&a, &p, 0, 0)[2] & (1 << 29), 0);
+    }
+
+    #[test]
+    fn clipping_moves_the_first_pixel_and_trims() {
+        let r = req(fb(64, 64, true), -10, -5, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (0, 0, 54, 59));
+        assert_eq!(p.phys, 0x1_2000_0000 + 5 * 256 + 10 * 4);
+        let r = req(fb(64, 64, true), 1900, 1070, 64, 64);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.phys), (1900, 1070, 20, 10, 0x1_2000_0000));
+        assert_eq!(place(&req(fb(64, 64, true), 1920, 0, 64, 64), 1920, 1080), Ok(None));
+        assert_eq!(place(&req(fb(64, 64, true), -64, 0, 64, 64), 1920, 1080), Ok(None));
+    }
+
+    #[test]
+    fn src_window_and_refusals() {
+        let mut r = req(fb(128, 128, false), 10, 10, 32, 16);
+        r.src = [8 << 16, 4 << 16, 32 << 16, 16 << 16];
+        let p = place(&r, 640, 480).unwrap().unwrap();
+        assert_eq!(p.phys, 0x1_2000_0000 + 4 * 512 + 8 * 4);
+        r.src[2] = 16 << 16; // 16 -> 32 wide: scaled
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::Scaled));
+        r.src = [0x8000, 0, 32 << 16, 16 << 16];
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::Fractional));
+        r.src = [120 << 16, 0, 32 << 16, 16 << 16];
+        assert_eq!(place(&r, 640, 480), Err(PlaneErr::OutsideFb));
+        let mut b = req(fb(16, 16, false), 0, 0, 16, 16);
+        b.fb.phys = 0x1_0000_0002;
+        assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+        b.fb.phys = 1 << 40;
+        assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+    }
+
+    #[test]
+    fn list_composition_and_reclaim_walk() {
+        let prim = [0x4800_8000u32 | 0x07, 0, 0, 0, 0xc0c0_c0c0, 0, 0, 0];
+        let r = req(fb(64, 64, true), 1, 2, 64, 64);
+        let e = encode(&r, &place(&r, 1920, 1080).unwrap().unwrap(), 0, 1);
+        let mut out = [0u32; LIST_MAX];
+        let (n, offs) = build_list(&mut out, &prim, &[None, Some(e), Some(e)]);
+        assert_eq!(n, 8 * 3 + 1);
+        assert_eq!(offs, [None, Some(8), Some(16)]);
+        assert_eq!(out[n - 1], CTL0_END);
+        assert_eq!(&out[8..16], &e);
+        // the primary here is not unity: it does not look like ours; fix it and walk
+        let mut p2 = prim;
+        p2[0] = e[0];
+        let (n2, _) = build_list(&mut out, &p2, &[None, Some(e), Some(e)]);
+        assert_eq!(our_list_len(&out[..n2]), Some(n2));
+        assert_eq!(our_list_len(&out[..n2 - 1]), None);
+        let (n3, _) = build_list(&mut out, &p2, &[None, None, None]);
+        assert_eq!(our_list_len(&out[..n3]), Some(9));
+        // a firmware-style 32-word entry is not ours
+        let mut fw = [0u32; 40];
+        fw[0] = 0x4000_0000 | (32 << 24) | (1 << 15);
+        assert_eq!(our_list_len(&fw), None);
+    }
+
+    #[test]
+    fn upm_sizes_match_linux_formula() {
+        // 1920x1080 XRGB, 2 lines: ((7680 + 62) / 32) * 32 = 7712; * 2 = 15424 -> 61 units
+        assert_eq!(upm_units(7680, 0), 61);
+        // 64x64 cursor: 288 * 2 = 576 -> 3 units
+        assert_eq!(upm_units(256, 0), 3);
+        assert_eq!(upm_units(7680, 3), 7712 * 16 / 256);
+    }
+
+    #[test]
+    fn upm_allocator_first_fit_handles_and_free() {
+        let mut u = UpmAlloc::new();
+        assert!(u.reserve(0, 100, 7));
+        let (a, ha) = u.alloc(61).unwrap();
+        assert_eq!((a, ha), (100, 0));
+        let (b, hb) = u.alloc(3).unwrap();
+        assert_eq!((b, hb), (161, 1));
+        u.free(a, ha);
+        assert_eq!(u.alloc(10), Some((100, 0)));
+        assert_eq!(u.alloc(UPM_UNITS), None);
+        // handle 7 stays reserved
+        let mut v = UpmAlloc::new();
+        v.reserve(0, 1, 0);
+        for h in 1..32u32 { assert_eq!(v.alloc(1).unwrap().1, h); }
+        assert_eq!(v.alloc(1), None);
+        // exhaustion by space
+        let mut w = UpmAlloc::new();
+        assert!(w.alloc(1000).is_some());
+        assert!(w.alloc(25).is_none());
+        assert!(w.alloc(24).is_some());
+    }
+}
+
+#[cfg(test)]
+mod hpd_tests {
+    use crate::hpd::*;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn first_sample_is_silent_and_disconnected_stays_quiet() {
+        let mut h = Hpd::new();
+        assert_eq!(h.feed(false, 0), Out::Initial { connected: false });
+        for i in 1..200u64 { assert_eq!(h.feed(false, i * 100 * MS), Out::None); }
+        assert_eq!(h.connected(), Some(false));
+    }
+
+    #[test]
+    fn glitch_shorter_than_debounce_is_ignored() {
+        let mut h = Hpd::new();
+        h.feed(true, 0);
+        assert_eq!(h.feed(false, 100 * MS), Out::None);
+        assert_eq!(h.feed(false, 200 * MS), Out::None); // only 100 ms old
+        assert_eq!(h.feed(true, 300 * MS), Out::None);
+        assert_eq!(h.connected(), Some(true));
+    }
+
+    #[test]
+    fn change_must_hold_then_fires_once_with_uevent() {
+        let mut h = Hpd::new();
+        h.feed(false, 0);
+        assert_eq!(h.feed(true, 1000 * MS), Out::None);
+        assert_eq!(h.feed(true, 1100 * MS), Out::None);
+        assert_eq!(h.feed(true, 1200 * MS), Out::Changed { connected: true, uevent: true });
+        assert_eq!(h.feed(true, 1300 * MS), Out::None);
+        assert_eq!(h.feed(false, 5000 * MS), Out::None);
+        assert_eq!(h.feed(false, 5200 * MS), Out::Changed { connected: false, uevent: true });
+    }
+
+    #[test]
+    fn flapping_port_is_storm_limited_then_recovers() {
+        let mut h = Hpd::new();
+        h.feed(false, 0);
+        let mut t = 0u64;
+        let mut uev = 0;
+        let mut ch = 0;
+        let mut level = false;
+        for _ in 0..20 {
+            level = !level;
+            for _ in 0..3 { // 300 ms per state: each flip confirms
+                t += 100 * MS;
+                if let Out::Changed { uevent, .. } = h.feed(level, t) { ch += 1; if uevent { uev += 1; } }
+            }
+        }
+        assert!(ch >= 10);
+        assert!(uev < ch && uev <= STORM_MAX - 1, "uevents {} changes {}", uev, ch);
+        assert!(h.storming && h.suppressed > 0);
+        // quiet for a whole window: no longer storming, next real change raises its uevent
+        t += STORM_WINDOW_NS + 1;
+        h.feed(level, t);
+        assert!(!h.storming);
+        level = !level;
+        let mut got = None;
+        for _ in 0..4 { t += 100 * MS; if let Out::Changed { uevent, .. } = h.feed(level, t) { got = Some(uevent); } }
+        assert_eq!(got, Some(true));
+    }
+
+    #[test]
+    fn port1_exerciser_actions() {
+        let c = Out::Changed { connected: true, uevent: true };
+        let d = Out::Changed { connected: false, uevent: true };
+        assert_eq!(port1_action(c, false, true), Port1::BringUp);
+        assert_eq!(port1_action(c, false, false), Port1::Idle);
+        assert_eq!(port1_action(c, true, true), Port1::Idle);
+        assert_eq!(port1_action(d, true, true), Port1::TearDown);
+        assert_eq!(port1_action(d, false, true), Port1::Idle);
+        assert_eq!(port1_action(Out::Initial { connected: false }, false, true), Port1::Idle);
+        assert_eq!(port1_action(Out::Initial { connected: true }, false, true), Port1::BringUp);
+        assert_eq!(port1_action(Out::None, true, true), Port1::Idle);
+    }
+}
+
+mod crtcb {
+    use crate::bpolicy::*;
+    use crate::timing::{Mode, CEA};
+
+    fn cea(vic: u8) -> Mode { *CEA.iter().find(|m| m.vic == vic).unwrap() }
+
+    #[test]
+    fn drm_round_trip() {
+        let m = cea(16);
+        let (c, h, v, f) = to_drm(&m);
+        assert_eq!(f, DRM_PHSYNC | DRM_PVSYNC);
+        let back = from_drm(c, h, v, f).unwrap();
+        assert!(same_timing(&back, &m));
+        let n = cea(1);
+        assert_eq!(to_drm(&n).3, DRM_NHSYNC | DRM_NVSYNC);
+        assert_eq!(from_drm(c, h, v, f | 1 << 4), Err("interlaced / doublescan / other mode flags"));
+        assert_eq!(from_drm(c, h, v, f | 1 << 12).is_err(), true);
+    }
+
+    #[test]
+    fn check_needs_sink_and_live_clock() {
+        let live = cea(16);
+        let sink = [cea(16), cea(4), cea(32), cea(1)];
+        // the live mode: fine, and the sink entry (with its VIC) comes back
+        assert_eq!(check(true, Some(&live), &sink, &from_drm(148_500, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1125], DRM_PHSYNC | DRM_PVSYNC).unwrap(), 2).unwrap().vic, 16);
+        // same clock, other raster the sink lists (1080p50 at 148.5): accepted
+        assert!(check(true, Some(&live), &sink, &cea(31), 2).is_err()); // not in this sink list
+        let sink2 = [cea(16), cea(31)];
+        assert!(check(true, Some(&live), &sink2, &cea(31), 2).is_ok());
+        // different clock: refused
+        assert!(check(true, Some(&live), &sink, &cea(4), 2).unwrap_err().contains("clock"));
+        // unknown to the sink
+        assert!(check(true, Some(&live), &[cea(4)], &cea(16), 2).unwrap_err().contains("does not list"));
+        // no sink / no live mode
+        assert_eq!(check(false, Some(&live), &sink, &live, 2), Err("hdmi1 has no sink"));
+        assert_eq!(check(true, None, &sink, &live, 2), Err("hdmi0 mode unknown"));
+    }
+
+    #[test]
+    fn offered_lists_compatible_modes_live_first() {
+        let live = cea(16);
+        let sink = [cea(4), cea(31), cea(16), cea(32), cea(16)];
+        let (m, n) = offered(&sink, Some(&live), 2);
+        assert_eq!(n, 2);
+        assert!(same_timing(&m[0], &live));
+        assert_eq!(m[1].vic, 31);
+        // nothing when HDMI0's mode is unknown or nothing matches
+        assert_eq!(offered(&sink, None, 2).1, 0);
+        assert_eq!(offered(&[cea(4)], Some(&live), 2).1, 0);
+        // at most four
+        let many = [cea(16), cea(31), Mode { hdisplay: 1280, hsync_start: 1328, hsync_end: 1360, htotal: 1440, vdisplay: 720, vsync_start: 723, vsync_end: 728, vtotal: 741, ..cea(16) },
+            Mode { hdisplay: 1024, hsync_start: 1072, hsync_end: 1104, htotal: 1184, vdisplay: 768, vsync_start: 771, vsync_end: 777, vtotal: 790, ..cea(16) },
+            Mode { hdisplay: 800, hsync_start: 848, hsync_end: 880, htotal: 960, vdisplay: 600, vsync_start: 603, vsync_end: 607, vtotal: 620, ..cea(16) }];
+        assert_eq!(offered(&many, Some(&live), 2).1, 4);
+    }
+
+    #[test]
+    fn fb_and_edid_limits() {
+        assert!(fb_ok(1920, 1080, 0x3f40_0000, 7680));
+        assert!(!fb_ok(4096 + 8, 100, 0x3f40_0000, (4096 + 8) * 4)); // pitch beyond the UPM reservation
+        assert!(!fb_ok(1920, 1080, 0x3f40_0004, 7680));
+        let mut e = [0u8; 128];
+        e[21] = 52; e[22] = 29;
+        assert_eq!(edid_size_mm(&e), (520, 290));
+        assert_eq!(edid_size_mm(&e[..10]), (0, 0));
+    }
+}

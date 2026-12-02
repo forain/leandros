@@ -238,6 +238,33 @@ static void *acceptor_thread(void *p) {
     return NULL;
 }
 
+#define MAX_REMEASURE 5
+
+/* True when the canary saw a vCPU stall over [t0,t1] and no wake-up residue
+ * (the HOST-DELAYED verdict of canary_report). */
+static int host_delayed(long long t0, long long t1) {
+    long long sg = canary_max(canary_spin_ev, &canary_spin_n, t0, t1);
+    long long so = canary_max(canary_slp_ev, &canary_slp_n, t0, t1);
+    long long res = so > sg ? so - sg : 0;
+    return sg >= SPIN_MIN_US && res < SLEEP_MIN_US;
+}
+
+/* One idle gap, one connect; *d = accept latency (us), *t1 = connect time.
+ * Returns 0 ok, -1 connect failed, 1 never accepted within 1 s. */
+static int accept_sample(struct acceptor *a, int port, int gap_ms, long long *d, long long *t1) {
+    msleep(gap_ms);
+    int base = a->accepted;
+    int c = connect_lo(port);
+    *t1 = now_us();
+    if (c < 0) return -1;
+    while (a->accepted == base && now_us() - *t1 < 1000000) msleep(1);
+    if (a->accepted == base) { close(c); return 1; }
+    *d = a->at[base] - *t1;
+    if (*d < 0) *d = 0;
+    close(c);
+    return 0;
+}
+
 static void epollet_cases(void) {
     const char *nq = "epollet_quiet", *na = "epollet_accept";
     int port;
@@ -266,30 +293,35 @@ static void epollet_cases(void) {
     if (!skipped(na)) {
         static const int gaps[] = { 25, 40, 60, 150, 30, 110 };
         long long worst = 0;
-        int late = 0, lost = 0;
+        int late = 0, lost = 0, remeasured = 0;
         char cbuf[160];
         for (int i = 0; i < NCONN; i++) {
-            msleep(gaps[i % 6]);
-            int base = a.accepted;
-            int c = connect_lo(port);
-            long long t1 = now_us();
-            if (c < 0) { fail(na, "connect %d: errno %d", i, errno); bad = 1; break; }
-            /* Wait up to 1 s; past 20 ms it is late but still counted. */
-            while (a.accepted == base && now_us() - t1 < 1000000) msleep(1);
-            if (a.accepted == base) { lost++; close(c); continue; }
-            long long d = a.at[base] - t1;
-            if (d < 0) d = 0;
+            long long d, t1;
+            int r = accept_sample(&a, port, gaps[i % 6], &d, &t1);
+            if (r < 0) { fail(na, "connect %d: errno %d", i, errno); bad = 1; break; }
+            if (r > 0) { lost++; continue; }
             if (d > worst) worst = d;
             if (d > LIMIT_US) {
-                late++;
+                int hd = host_delayed(t1, t1 + d);
                 printf("%s: connect %d (gap %d ms) accepted after %lld us %s\n", na, i, gaps[i % 6], d,
-                       canary_report(t1, a.at[base], cbuf, sizeof cbuf));
+                       canary_report(t1, t1 + d, cbuf, sizeof cbuf));
+                /* A host-delayed sample (spinner saw the vCPU stall, no wake-up
+                 * residue) proves nothing about the kernel: measure once more,
+                 * bounded. Still late, or late without host delay, fails. */
+                if (hd && remeasured < MAX_REMEASURE) {
+                    long long d2, t2;
+                    remeasured++;
+                    int r2 = accept_sample(&a, port, gaps[i % 6], &d2, &t2);
+                    printf("%s: re-measure %d of %d for connect %d: %s\n", na, remeasured, MAX_REMEASURE, i,
+                           r2 < 0 ? "connect error" : r2 > 0 ? "LOST" : d2 > LIMIT_US ? "late again" : "on time");
+                    if (r2 > 0) lost++;
+                    else if (r2 < 0 || d2 > LIMIT_US) late++;
+                } else late++;
             }
-            close(c);
         }
         struct sysw w = wait_parked(&a.tid);
-        printf("%s: %d connects, worst %lld us, %d late, %d lost, %d epoll returns, mask %#llx\n",
-               na, NCONN, worst, late, lost, a.returned, w.mask);
+        printf("%s: %d connects, worst %lld us, %d late, %d lost, %d host-delayed re-measures, %d epoll returns, mask %#llx\n",
+               na, NCONN, worst, late, lost, remeasured, a.returned, w.mask);
         if (late || lost) { fail(na, "%d accepts later than 20 ms, %d never (worst %lld us)", late, lost, worst); }
         else if (w.found && w.mask == ~0ULL) { fail(na, "acceptor parked with the broadcast mask"); }
         else pass(na);

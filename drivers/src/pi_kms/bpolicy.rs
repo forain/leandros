@@ -1,0 +1,80 @@
+//! CRTC B / HDMI-A-2 policy for `pi.kms=2` (pure, host-tested): which modes the connector offers,
+//! what the atomic check accepts, and DRM <-> `Mode` timing conversion.
+//!
+//! HDMI0 and HDMI1 share the HSM and BVB firmware clocks, which are never retuned under a live
+//! HDMI0 (a retune would blank it). So CRTC B only runs a mode the sink lists whose pixel clock is
+//! the one HDMI0 runs now; every other mode is refused by the atomic check and not offered.
+
+use super::timing::{self, Mode, FLAG_PHSYNC, FLAG_PVSYNC};
+
+pub const DRM_PHSYNC: u32 = 1 << 0;
+pub const DRM_NHSYNC: u32 = 1 << 1;
+pub const DRM_PVSYNC: u32 = 1 << 2;
+pub const DRM_NVSYNC: u32 = 1 << 3;
+/// Offered at most this many modes (`KmsConnInfo::modes`).
+pub const OFFER_MAX: usize = 4;
+/// UPM units reserved for the primary plane of CRTC B: pitch up to 16384 bytes (4096 pixels).
+pub const UPM_PITCH_MAX: u32 = 16384;
+
+/// A DRM timing (kHz, h/v = [active, sync_start, sync_end, total], DRM_MODE_FLAG_*) as a `Mode`.
+/// Interlace, double scan, clock divide and any flag besides the four sync bits are refused.
+pub fn from_drm(clock_khz: u32, h: [u16; 4], v: [u16; 4], flags: u32) -> Result<Mode, &'static str> {
+    if flags & !(DRM_PHSYNC | DRM_NHSYNC | DRM_PVSYNC | DRM_NVSYNC) != 0 { return Err("interlaced / doublescan / other mode flags"); }
+    Ok(Mode {
+        clock_khz, hdisplay: h[0] as u32, hsync_start: h[1] as u32, hsync_end: h[2] as u32, htotal: h[3] as u32,
+        vdisplay: v[0] as u32, vsync_start: v[1] as u32, vsync_end: v[2] as u32, vtotal: v[3] as u32,
+        flags: if flags & DRM_PHSYNC != 0 { FLAG_PHSYNC } else { 0 } | if flags & DRM_PVSYNC != 0 { FLAG_PVSYNC } else { 0 }, vic: 0,
+    })
+}
+
+/// `(clock_khz, h, v, DRM flags)` of a mode.
+pub fn to_drm(m: &Mode) -> (u32, [u16; 4], [u16; 4], u32) {
+    (m.clock_khz,
+     [m.hdisplay as u16, m.hsync_start as u16, m.hsync_end as u16, m.htotal as u16],
+     [m.vdisplay as u16, m.vsync_start as u16, m.vsync_end as u16, m.vtotal as u16],
+     if m.flags & FLAG_PHSYNC != 0 { DRM_PHSYNC } else { DRM_NHSYNC } | if m.flags & FLAG_PVSYNC != 0 { DRM_PVSYNC } else { DRM_NVSYNC })
+}
+
+/// Same raster and clock (the VIC does not matter).
+pub fn same_timing(a: &Mode, b: &Mode) -> bool { Mode { vic: 0, ..*a } == Mode { vic: 0, ..*b } }
+
+/// Can `cand` run beside the live HDMI0 mode without retuning the shared clocks?
+pub fn clock_compatible(live: &Mode, cand: &Mode) -> bool { live.clock_khz != 0 && live.clock_khz == cand.clock_khz }
+
+/// The atomic check of a CRTC B mode: the matching entry of the sink's list (it carries the VIC), or why not.
+pub fn check(connected: bool, live: Option<&Mode>, sink: &[Mode], cand: &Mode, ppc: u32) -> Result<Mode, &'static str> {
+    if !connected { return Err("hdmi1 has no sink"); }
+    let Some(live) = live else { return Err("hdmi0 mode unknown") };
+    let Some(m) = sink.iter().find(|s| same_timing(s, cand)) else { return Err("the sink does not list the mode") };
+    if !clock_compatible(live, m) { return Err("the pixel clock differs from hdmi0's (shared HSM/BVB clocks stay as they are)"); }
+    if let Some(why) = timing::unsupported(m, ppc) { return Err(why); }
+    Ok(*m)
+}
+
+/// The modes the connector reports: the sink's compatible ones, the one HDMI0 runs first, then by
+/// area (largest first), at most `OFFER_MAX`.
+pub fn offered(sink: &[Mode], live: Option<&Mode>, ppc: u32) -> ([Mode; OFFER_MAX], usize) {
+    let mut out = [Mode::default(); OFFER_MAX];
+    let Some(live) = live else { return (out, 0) };
+    let mut ok: [Mode; 24] = [Mode::default(); 24];
+    let mut n = 0;
+    for m in sink {
+        if n < ok.len() && clock_compatible(live, m) && timing::unsupported(m, ppc).is_none() && !ok[..n].iter().any(|o| same_timing(o, m)) { ok[n] = *m; n += 1; }
+    }
+    let key = |m: &Mode| (!same_timing(m, live) as u32, u32::MAX - m.hdisplay * m.vdisplay);
+    ok[..n].sort_unstable_by_key(key);
+    let k = n.min(OFFER_MAX);
+    out[..k].copy_from_slice(&ok[..k]);
+    (out, k)
+}
+
+/// May a framebuffer window be the primary of CRTC B? (`dlist::bo_fits` rules plus the UPM reservation.)
+pub fn fb_ok(w: u32, h: u32, phys: u64, pitch: u32) -> bool {
+    super::dlist::bo_fits(w, h, phys, pitch) && pitch <= UPM_PITCH_MAX
+}
+
+/// Physical size in mm from EDID block 0 (bytes 21/22 are cm; 0 = unknown / projector).
+pub fn edid_size_mm(e: &[u8]) -> (u32, u32) {
+    if e.len() < 128 { return (0, 0); }
+    (e[21] as u32 * 10, e[22] as u32 * 10)
+}

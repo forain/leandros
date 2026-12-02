@@ -1596,6 +1596,101 @@ static void t_fhandle_follow(void)
  * EOPNOTSUPP (AT_HANDLE_FID still identifies), kernfs round-trips, f2fs rejects
  * a wrong generation with ESTALE. */
 #define FH_AT_HANDLE_FID 0x200
+/* getdents d_ino must equal lstat st_ino for every sysfs entry. */
+#include <dirent.h>
+static void t_sysfs_dino(void)
+{
+    const char *dirs[] = { "/sys/class/block", "/sys/class/block/loop0", "/sys/class/block/loop0/queue", "/sys/class/block/loop0/device", "/sys/block", "/sys/dev/block", "/sys/class/input" };
+    int bad = 0, seen = 0, ndirs = 0;
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        DIR *d = opendir(dirs[i]);
+        if (!d) continue;
+        ndirs++;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char p[512]; struct stat st;
+            snprintf(p, sizeof p, "%s/%s", dirs[i], de->d_name);
+            if (lstat(p, &st) != 0) continue;
+            seen++;
+            if (st.st_ino != de->d_ino) { if (bad++ < 5) printf("  sysfs_dino: %s d_ino=%llx st_ino=%llx\n", p, (unsigned long long)de->d_ino, (unsigned long long)st.st_ino); }
+        }
+        closedir(d);
+    }
+    report("t_sysfs_dino_eq_stat", ndirs >= 3 && seen > 10 && bad == 0);
+}
+
+/* Block sysfs nodes (/sys/class/block/loopN/loop/...) have registered ids: a
+ * handle is id + generation and decodes with no per-boot table. It survives
+ * unrelated node churn, goes ESTALE once its node is removed, and stays ESTALE
+ * after the node is re-added (new generation). */
+static int fh_sys_open(int mf, struct fh20 *h, int *err)
+{
+    long fd = syscall(FH_OPEN, mf, h, O_RDONLY);
+    *err = errno;
+    if (fd >= 0) close((int)fd);
+    return fd >= 0;
+}
+static int fh_loop_bind(const char *dev, const char *img)
+{
+    int ld = open(dev, O_RDWR), bf = open(img, O_RDWR);
+    int r = (ld >= 0 && bf >= 0) ? ioctl(ld, 0x4C00 /* LOOP_SET_FD */, bf) : -1;
+    if (ld >= 0) close(ld);
+    if (bf >= 0) close(bf);
+    return r;
+}
+static int fh_loop_clr(const char *dev)
+{
+    int ld = open(dev, O_RDWR);
+    int r = ld >= 0 ? ioctl(ld, 0x4C01 /* LOOP_CLR_FD */, 0) : -1;
+    if (ld >= 0) close(ld);
+    return r;
+}
+static void t_fhandle_sysfs_ids(void)
+{
+    const char *img = "/tmp/fhsys.img", *dv = "/dev/loop5", *dv2 = "/dev/loop6";
+    const char *pd = "/sys/class/block/loop5/loop", *pa = "/sys/class/block/loop5/loop/offset", *ps = "/sys/class/block/loop5/size";
+    struct fh20 hd, ha, hs, hd2; int mid, e = 0, mf = open("/sys", O_RDONLY | O_DIRECTORY);
+    int f = open(img, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (f >= 0) { if (ftruncate(f, 1 << 20) != 0) {} close(f); }
+    if (mf < 0 || f < 0 || access(dv, F_OK) < 0 || fh_loop_bind(dv, img) < 0) {
+        printf("  fhandle_sysfs_ids: skip (mf=%d f=%d bind=%d)\n", mf, f, errno); if (mf >= 0) close(mf); unlink(img); return;
+    }
+    memset(&hd, 0, sizeof hd); hd.hb = 20; memset(&ha, 0, sizeof ha); ha.hb = 20; memset(&hs, 0, sizeof hs); hs.hb = 20;
+    int g = syscall(FH_N2H, AT_FDCWD, pd, &hd, &mid, 0) == 0 && syscall(FH_N2H, AT_FDCWD, pa, &ha, &mid, 0) == 0
+         && syscall(FH_N2H, AT_FDCWD, ps, &hs, &mid, 0) == 0;
+    struct stat sd; int sok = stat(pd, &sd) == 0 && sd.st_ino == hd.ino && hd.gen != 0 && ha.gen == hd.gen && ha.ino != hd.ino && hs.ino != ha.ino;
+    /* unrelated churn: bind/unbind another loop, handles for many other nodes */
+    int churn = 1;
+    for (int i = 0; i < 6 && churn; i++) {
+        churn = fh_loop_bind(dv2, img) == 0;
+        struct fh20 t; memset(&t, 0, sizeof t); t.hb = 20;
+        const char *o[] = { "/sys/class/block/loop6/size", "/sys/class/block/loop6/loop/offset", "/sys/class/block/loop6/queue/rotational", "/sys/class/block/loop6/dev", "/sys/class/block/loop7/ro", "/sys/class/block/loop4/removable" };
+        for (int k = 0; k < 6; k++) { memset(&t, 0, sizeof t); t.hb = 20; (void)syscall(FH_N2H, AT_FDCWD, o[k], &t, &mid, 0); }
+        if (fh_loop_clr(dv2) != 0) churn = 0;
+    }
+    int d1 = fh_sys_open(mf, &hd, &e), a1 = fh_sys_open(mf, &ha, &e), s1 = fh_sys_open(mf, &hs, &e);
+    /* the loop node is removed: its handles are ESTALE, the disk's size node lives */
+    int cl = fh_loop_clr(dv) == 0;
+    int d2 = fh_sys_open(mf, &hd, &e); int ed = e; int a2 = fh_sys_open(mf, &ha, &e); int ea = e;
+    int s2 = fh_sys_open(mf, &hs, &e);
+    /* re-added: the old handles stay ESTALE, a fresh one has a new generation and opens */
+    int rb = fh_loop_bind(dv, img) == 0;
+    int d3 = fh_sys_open(mf, &hd, &e); int ed3 = e; int a3 = fh_sys_open(mf, &ha, &e); int ea3 = e;
+    hd2 = hd; memset(&hd2, 0, sizeof hd2); hd2.hb = 20;
+    int g2 = syscall(FH_N2H, AT_FDCWD, pd, &hd2, &mid, 0) == 0 && hd2.ino == hd.ino && hd2.gen != hd.gen;
+    int d4 = g2 && fh_sys_open(mf, &hd2, &e);
+    if (!(g && sok && churn && d1 && a1 && s1 && cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2 && rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4))
+        printf("  fhandle_sysfs_ids: g=%d sok=%d churn=%d open=%d%d%d cl=%d stale=%d/%d %d/%d s2=%d rb=%d re=%d/%d %d/%d g2=%d d4=%d\n",
+               g, sok, churn, d1, a1, s1, cl, d2, ed, a2, ea, s2, rb, d3, ed3, a3, ea3, g2, d4);
+    report("t_fhandle_sysfs_ids_churn", g && sok && churn && d1 && a1 && s1);
+    report("t_fhandle_sysfs_ids_estale_removed", cl && !d2 && ed == ESTALE && !a2 && ea == ESTALE && s2);
+    report("t_fhandle_sysfs_ids_estale_readded", rb && !d3 && ed3 == ESTALE && !a3 && ea3 == ESTALE && g2 && d4);
+    fh_loop_clr(dv);
+    close(mf);
+    unlink(img);
+}
+
 static void t_fhandle_classes(void)
 {
     struct fh20 h; int mid;
@@ -1622,10 +1717,12 @@ static void t_fhandle_classes(void)
         r = syscall(FH_N2H, AT_FDCWD, "/dev/mqueue", &h, &mid, 0); e = errno;
         report("t_fhandle_mqueue_eopnotsupp", r == -1 && e == EOPNOTSUPP);
     }
+    t_fhandle_sysfs_ids();
+    t_sysfs_dino();
     /* sysfs (kernfs): encode and decode round-trip */
-    if (stat("/sys/kernel", &sb) == 0) {
+    if (stat("/sys/class/block/loop0", &sb) == 0) {
         memset(&h, 0, sizeof h); h.hb = 20;
-        r = syscall(FH_N2H, AT_FDCWD, "/sys/kernel", &h, &mid, 0);
+        r = syscall(FH_N2H, AT_FDCWD, "/sys/class/block/loop0", &h, &mid, 0);
         int mf = open("/sys", O_RDONLY | O_DIRECTORY);
         int fd = (r == 0 && mf >= 0) ? (int)syscall(FH_OPEN, mf, &h, O_RDONLY) : -1;
         struct stat so; int ok = fd >= 0 && fstat(fd, &so) == 0 && so.st_ino == sb.st_ino;

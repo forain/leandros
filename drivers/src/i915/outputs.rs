@@ -60,6 +60,28 @@ struct Port {
     aux: u8,
     dp: bool,
     hdmi: bool,
+    /// VBT hdmi_level_shifter (child byte 7 bits 4:0), None without a VBT.
+    level: Option<u8>,
+    /// VBT hdmi_max_data_rate in kHz TMDS (0 = the platform's).
+    max_tmds: u32,
+}
+
+/// What the extra-pipe sequencer needs to know about a DDI (lane lapmulti-hdmi).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PortInfo { pub ddi: u8, pub aux: u8, pub dp: bool, pub hdmi: bool, pub level: Option<u32>, pub max_tmds_khz: u32 }
+
+/// The VBT-described port of DDI `ddi` (1 = B, 2 = C).
+pub(super) fn port_info(ddi: u8) -> Option<PortInfo> {
+    PORTS.lock().iter().find(|p| p.ddi == ddi)
+        .map(|p| PortInfo { ddi: p.ddi, aux: p.aux, dp: p.dp, hdmi: p.hdmi, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds })
+}
+
+/// The first connected HDMI-capable connector's (index, info) on DDI `ddi`.
+pub(super) fn conn_on_ddi(ddi: u8, hdmi: bool) -> Option<(usize, KmsConnInfo)> {
+    let ports = PORTS.lock();
+    CONNS.lock().iter().enumerate()
+        .find(|(_, c)| c.is_dp != hdmi && ports.get(c.port).map_or(false, |p| p.ddi == ddi))
+        .map(|(i, c)| (i, c.info))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -93,6 +115,58 @@ static HPD_WAKES: AtomicU64 = AtomicU64::new(0);
 static HPD_REPROBES: AtomicU64 = AtomicU64::new(0);
 static HPD_THREAD: AtomicBool = AtomicBool::new(false);
 static HPD_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// QEMU simulator (`i915.pipeb_stub=2|4` on the fake device): bit per DDI (1 = B, 2 = C)
+/// with a simulated sink plugged. DDI-B carries a 1080p HDMI sink, DDI-C a DP 1.2 sink
+/// (4 x HBR2). `i915.sim_plug=<mask>` plugs at boot; DRM_DEBUG_FAKE_HPD toggles.
+static SIM_PLUG: AtomicU32 = AtomicU32::new(0);
+
+fn sim_on() -> bool { FAKE.load(Ordering::Relaxed) && matches!(opt("i915.pipeb_stub"), Some(2) | Some(4)) }
+
+/// A simulated DP sink sits behind DDI-C, an HDMI sink behind DDI-B; the other
+/// connector of each port stays disconnected (a dual-mode port has one sink).
+fn sim_kind_ok(is_dp: bool, ddi: u8) -> bool {
+    !sim_on() || (ddi == 2) == is_dp
+}
+
+/// EDID of the simulated sink: one 1920x1080@60 DTD, 1 block, "LDR", serial = ddi.
+fn sim_edid(ddi: u8, edid: &mut [u8; 128]) {
+    *edid = [0u8; 128];
+    edid[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    edid[8] = 0x31; edid[9] = 0x92; // "LDR"
+    edid[10] = 0x01; edid[12] = ddi;
+    edid[17] = 34; edid[18] = 1; edid[19] = 4; edid[20] = 0x80; edid[21] = 52; edid[22] = 29;
+    let d = [0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0xc4, 0x8e, 0x21, 0x00, 0x00, 0x1e];
+    edid[54..72].copy_from_slice(&d);
+    edid[126] = 0;
+    let sum = edid[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    edid[127] = 0u8.wrapping_sub(sum);
+}
+
+/// DRM_DEBUG_FAKE_HPD with an argument: `ev` 0 unplug, 1 plug, 2 DP short pulse (link
+/// loss on the lit sink). Sets the simulated sink state and raises the same pulse bits
+/// the PCH ISR would, so `i915-hpd` runs reprobe -> hpd_event -> uevent as on hardware.
+fn sim_hpd(ddi: u32, ev: u32) {
+    if !sim_on() || !(1..=2).contains(&ddi) { return; }
+    let shift = (ddi - 1) * 8;
+    match ev {
+        0 => { SIM_PLUG.fetch_and(!(1 << ddi), Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
+        1 => { SIM_PLUG.fetch_or(1 << ddi, Ordering::AcqRel); HPD_PENDING.fetch_or(2 << shift | 1 << 31, Ordering::AcqRel); }
+        _ => { super::pipeb::sim_lose_link(ddi); HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel); }
+    }
+    ilog!("outputs: simulated HPD DDI-{} {} (plug mask 0x{:x})", (b'A' + ddi as u8) as char,
+        match ev { 0 => "unplug", 1 => "plug", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
+    HPD_WAKE.up();
+}
+
+/// Whether a simulated sink is plugged on DDI `ddi`.
+pub(super) fn sim_plugged(ddi: u32) -> bool { SIM_PLUG.load(Ordering::Relaxed) & (1 << ddi) != 0 }
+
+/// (DDI, is_dp) of extra connector `idx`.
+pub(super) fn conn_ddi(idx: usize) -> Option<(u8, bool)> {
+    let c = *CONNS.lock().get(idx)?;
+    PORTS.lock().get(c.port).map(|p| (p.ddi, c.is_dp))
+}
 
 /// From the ISR: remember the latched pulse status and wake the thread. No locks.
 pub(super) fn hpd_irq(status: u32) {
@@ -131,7 +205,8 @@ pub(super) fn set_vbt(vbt: &[u8]) {
                     if let Some(q) = out.iter_mut().find(|q: &&mut Port| q.ddi == ddi) {
                         q.dp |= dp; q.hdmi |= hdmi;
                     } else {
-                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi });
+                        let rate = match c[7] >> 5 { 1 => 297_000, 2 => 165_000, 3 => 594_000, 4 => 340_000, 5 => 300_000, _ => 0 };
+                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate });
                     }
                 }
             }
@@ -148,13 +223,17 @@ pub(super) fn init(d: &Device) {
     if opt("i915.extout") != Some(1) { ilog!("outputs: external connectors not reported (i915.extout=1 to enable)"); return; }
     MMIO.store(d.mmio.va, Ordering::Release);
     FAKE.store(d.fake, Ordering::Release);
+    if sim_on() {
+        SIM_PLUG.store(opt("i915.sim_plug").unwrap_or(0) as u32 & 6, Ordering::Release);
+        crate::kenv::kms::register_fake_hpd(sim_hpd);
+    }
     let m = d.mmio;
     let mut ports = VBT_PORTS.lock().clone();
     let src = if !ports.is_empty() { "VBT" } else {
         // SFUSE_STRAP bit 2/1/0 = DDI B/C/D present; SKL default GMBUS pins.
         let s = if d.fake { 0b110 } else { m.r(SFUSE_STRAP) };
         for (bit, ddi, pin) in [(2u32, 1u8, 5u8), (1, 2, 4), (0, 3, 6)] {
-            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true }); }
+            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0 }); }
         }
         if d.fake { "fake device" } else { "SFUSE_STRAP" }
     };
@@ -214,7 +293,7 @@ fn hpd_enable(m: &Mmio) {
 
 /// Current CDCLK in kHz (gen9 decode as Linux skl_get_cdclk); None when
 /// the PLL is off or the encoding is unknown.
-fn cdclk_khz(m: &Mmio) -> Option<u32> {
+pub(super) fn cdclk_khz(m: &Mmio) -> Option<u32> {
     if FAKE.load(Ordering::Relaxed) || m.r(LCPLL1_CTL) >> 31 == 0 { return None; }
     let vco8640 = match (m.r(DPLL_CTRL1) >> 1) & 7 { 0..=2 => false, 3..=5 => true, _ => return None };
     Some(match ((m.r(CDCLK_CTL) >> 26) & 3, vco8640) {
@@ -234,7 +313,7 @@ fn mode_ok(m: &Mmio, c: &Conn, t: &KmsTiming) -> bool {
 }
 
 fn hpd_live(m: &Mmio, ddi: u8) -> bool {
-    if FAKE.load(Ordering::Relaxed) { return false; }
+    if FAKE.load(Ordering::Relaxed) { return sim_plugged(ddi as u32); }
     m.r(SDEISR) & (1 << (20 + ddi as u32)) != 0
 }
 
@@ -258,7 +337,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
         (c, *PORTS.lock().get(c.port)?)
     };
     let m = mmio();
-    let hpd = hpd_live(&m, p.ddi);
+    let hpd = hpd_live(&m, p.ddi) && sim_kind_ok(c.is_dp, p.ddi);
     if c.hpd == hpd as u8 || PROBING.swap(true, Ordering::Acquire) { return Some(c.info); }
     // A previous probe failed with HPD high: retry at most 5 times, 500 ms apart.
     if c.hpd == u8::MAX && c.fail > 0 && (c.fail >= 5 || now_ns() < c.next_ns) {
@@ -273,7 +352,11 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     let mut over = 0;
     if hpd {
         let mut edid = [0u8; 128];
-        let ok = if c.is_dp {
+        let ok = if FAKE.load(Ordering::Relaxed) {
+            sim_edid(p.ddi, &mut edid);
+            if c.is_dp { dp_khz = 540_000 * 4; }
+            true
+        } else if c.is_dp {
             let mut dpcd = [0u8; 16];
             with_pw2(|| {
                 aux_native_read(&m, p.aux, 0, &mut dpcd).and_then(|_| {
@@ -385,7 +468,7 @@ fn with_pw2<T>(f: impl FnOnce() -> T) -> T {
 // ── DP AUX ──────────────────────────────────────────────────────────────────
 
 /// One AUX transaction: `tx` bytes out, reply into `rx`; returns the reply length.
-fn aux_xfer(m: &Mmio, ch: u8, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
+pub(super) fn aux_xfer(m: &Mmio, ch: u8, tx: &[u8], rx: &mut [u8; 20]) -> Result<usize, &'static str> {
     let ctl = AUX_CTL_BASE + ch as u32 * 0x100;
     if m.r(ctl) & AUX_BUSY != 0 { return Err("channel busy"); }
     for (i, w) in tx.chunks(4).enumerate() {
@@ -515,7 +598,9 @@ fn gmbus_read_edid_inner(m: &Mmio, pin: u8, edid: &mut [u8; 128]) -> Result<(), 
 // ── hotplug: PCH HPD interrupt, `i915-hpd` thread ───────────────────────────
 
 /// Live DDI B/C/D bits of SDEISR (SPT: 21..23).
-fn live_bits(m: &Mmio) -> u32 { if FAKE.load(Ordering::Relaxed) { 0 } else { m.r(SDEISR) & (7 << 21) } }
+fn live_bits(m: &Mmio) -> u32 {
+    if FAKE.load(Ordering::Relaxed) { (SIM_PLUG.load(Ordering::Relaxed) & 6) << 20 } else { m.r(SDEISR) & (7 << 21) }
+}
 
 /// Enable the HPD interrupt (unless `i915.hpd=0`) and start `i915-hpd`.
 /// Only reached with `i915.extout=1`.
@@ -566,6 +651,7 @@ fn hpd_thread(debounce_ms: u64) {
         let pend = HPD_PENDING.swap(0, Ordering::AcqRel);
         let live = live_bits(&m);
         let mut ddis = 0u32;
+        let mut shorts = 0u32;
         // Per port: B=[1:0], C=[9:8], D=[17:16]; 10 = long pulse, 01 = short pulse.
         for (ddi, shift) in [(1u32, 0u32), (2, 8), (3, 16)] {
             let v = (pend >> shift) & 3;
@@ -574,7 +660,8 @@ fn hpd_thread(debounce_ms: u64) {
                 ilog!("outputs: hpd DDI-{} long pulse (PCH_PORT_HOTPLUG status 0x{:08x}) -> reprobe", name, pend & !(1 << 31));
                 ddis |= 1 << ddi;
             } else if v & 1 != 0 {
-                ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD), logged only", name);
+                ilog!("outputs: hpd DDI-{} short pulse (DP IRQ_HPD): link check", name);
+                shorts |= 1 << ddi;
             }
             if (live ^ last_live) & (1 << (20 + ddi)) != 0 {
                 if v == 0 { ilog!("outputs: hpd DDI-{} live bit changed without a pulse (poll backstop) -> reprobe", name); }
@@ -584,11 +671,18 @@ fn hpd_thread(debounce_ms: u64) {
         last_live = live;
         if ddis != 0 {
             crate::kenv::sched::kthread::msleep(debounce_ms);
-            if reprobe_ports(ddis) {
+            let changed = reprobe_ports(ddis);
+            for ddi in 1..4u32 {
+                if ddis & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, true, live & (1 << (20 + ddi)) != 0); }
+            }
+            if changed {
                 let g = HPD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 ilog!("outputs: uevent drm change card0 (gen {})", g);
                 crate::kenv::hotplug(0);
             }
+        }
+        for ddi in 1..4u32 {
+            if shorts & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, false, live & (1 << (20 + ddi)) != 0); }
         }
         if !woke && now_ns() >= next_report {
             next_report = now_ns() + 300_000_000_000;
