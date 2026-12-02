@@ -1066,6 +1066,7 @@ fn t_kmodkapi() -> T {
     kmodkapi_l7a(&mut t);
     kmodkapi_w2(&mut t);
     kmodkapi_k2a(&mut t);
+    kmodkapi_kms_abi(&mut t);
     kmodkapi_k2b(&mut t);
     kmodkapi_nv(&mut t);
     t
@@ -2250,6 +2251,26 @@ mod k2a {
     };
 }
 
+/// The kmod KMS tables are an ABI (lib/kmod-gpu mirrors them): a field added or moved changes a
+/// size or an appended-field offset here, so it cannot slip by unnoticed. Update the numbers
+/// together with lib/kmod-gpu (and keep the size-gated reads in kms_class.rs).
+fn kmodkapi_kms_abi(t: &mut T) {
+    use drivers::kms_class::*;
+    use core::mem::{offset_of, size_of};
+    t.check(size_of::<KKmsTiming>() == 24 && size_of::<KKmsConnInfo>() == 264, "kms abi: KKmsTiming = 24, KKmsConnInfo = 264");
+    t.check(size_of::<KKmsBackendOps>() == 80, "kms abi: KKmsBackendOps = 80");
+    t.check(size_of::<KKmsFlipOps>() == 80 && offset_of!(KKmsFlipOps, queue_async) == 40
+        && offset_of!(KKmsFlipOps, vblank_enable) == 64 && offset_of!(KKmsFlipOps, queue_fenced) == 72, "kms abi: KKmsFlipOps = 80, appended fields at 40/64/72");
+    t.check(size_of::<KKmsCursorOps>() == 32, "kms abi: KKmsCursorOps = 32");
+    t.check(size_of::<KKmsOutputsOps>() == 48 && offset_of!(KKmsOutputsOps, ext_edid) == 40, "kms abi: KKmsOutputsOps = 48, ext_edid at 40");
+    t.check(size_of::<KKmsPipe2Ops>() == 128 && offset_of!(KKmsPipe2Ops, queue_fenced) == 88
+        && offset_of!(KKmsPipe2Ops, console_restore) == 120, "kms abi: KKmsPipe2Ops = 128, appended fields from 88");
+    t.check(size_of::<KKmsPipesOps>() == 24 && size_of::<KKmsOutputsXOps>() == 16 && size_of::<KKmsModesetAOps>() == 24, "kms abi: Pipes/OutputsX/ModesetA = 24/16/24");
+    t.check(size_of::<KKmsOverlayOps>() == 40, "kms abi: KKmsOverlayOps = 40");
+    // Every table a module hands over carries its own size: the ktest tables do.
+    t.check(k2a::BE.size as usize == size_of::<KKmsBackendOps>() && k2a::FL.size as usize == size_of::<KKmsFlipOps>()
+        && k2a::P2.size as usize == size_of::<KKmsPipe2Ops>(), "kms abi: tables carry size_of");
+}
 fn kmodkapi_k2a(t: &mut T) {
     use crate::kmod::{exports, registry};
     use kmod_abi::{KmodId, RegKind};
