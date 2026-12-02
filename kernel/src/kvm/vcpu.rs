@@ -26,6 +26,8 @@ pub struct Vcpu {
     pub wait_tag: u64,
     /// PSCI CPU_ON request for a stopped vCPU: (entry, context id).
     pub boot: Mutex<Option<(u64, u64)>>,
+    /// Dirty ring (KVM_CAP_DIRTY_LOG_RING enabled before this vCPU was created).
+    pub ring: Option<ring::DirtyRing>,
 }
 
 impl Vcpu {
@@ -43,6 +45,7 @@ impl Drop for Vcpu {
 pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     if id >= KVM_MAX_VCPUS as usize { return -22; }
     let arch = match arch().new_vcpu(vm, id as u32) { Ok(a) => a, Err(e) => return -(e as isize) };
+    let ring = match vm.ring_bytes.load(Ordering::Acquire) { 0 => None, b => match ring::DirtyRing::new(b as usize) { Some(r) => Some(r), None => return -12 } };
     let Some(run_pa) = mm::buddy::alloc(0) else { return -12 };
     unsafe { core::ptr::write(mm::phys_to_virt(run_pa) as *mut KvmRun, KvmRun::zeroed()); }
     let v = Arc::new(Vcpu {
@@ -50,7 +53,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
         irq_lines: AtomicU8::new(0), mp_state: AtomicU32::new(KVM_MP_STATE_UNINITIALIZED),
         run: Mutex::new(run::RunState::default()), req: AtomicU32::new(0),
         in_guest: AtomicBool::new(false), guest_cpu: AtomicUsize::new(0),
-        wait_tag: 1u64 << (next_serial() & 63), boot: Mutex::new(None),
+        wait_tag: 1u64 << (next_serial() & 63), boot: Mutex::new(None), ring,
     });
     {
         let mut t = vm.vcpus.lock();

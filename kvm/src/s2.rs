@@ -23,6 +23,9 @@ pub const DESC_VALID: u64 = 1 << 0;
 pub const DESC_TABLE: u64 = 1 << 1; // with VALID: table (L0-L2) or page (L3)
 pub const DESC_AF: u64 = 1 << 10;
 pub const DESC_XN: u64 = 1 << 54;
+/// Software bit (55): the leaf was writable and dirty logging write-protected it, so a write
+/// fault may restore write in place (Linux relaxes the permission) instead of re-pinning.
+pub const DESC_SW_WP: u64 = 1 << 55;
 pub const S2AP_SHIFT: u32 = 6;
 pub const SH_SHIFT: u32 = 8;
 pub const SH_INNER: u64 = 0b11;
@@ -264,7 +267,7 @@ impl<A: FrameAlloc> Stage2<A> {
         let d = match self.walk_desc(ipa) { Some(d) => d, None => return false };
         let device = (d >> MEMATTR_SHIFT) & 0xF == MEMATTR_DEVICE_NGNRE;
         if device && perm.exec { return false; }
-        let nd = (d & !((0b11 << S2AP_SHIFT) | DESC_XN))
+        let nd = (d & !((0b11 << S2AP_SHIFT) | DESC_XN | if perm.write { DESC_SW_WP } else { 0 }))
             | (perm.s2ap() << S2AP_SHIFT)
             | if perm.exec { 0 } else { DESC_XN };
         // Re-walk to the slot (walk_desc returned the value only).
@@ -280,19 +283,64 @@ impl<A: FrameAlloc> Stage2<A> {
     }
 
     /// Drop the write permission of every writable leaf in `[ipa, ipa+len)`
-    /// (dirty logging). Returns how many leaves were downgraded; the caller
-    /// must invalidate the TLB when it is non-zero.
+    /// (dirty logging) and tag it `DESC_SW_WP`. Returns how many leaves were
+    /// downgraded; the caller must invalidate the TLB when it is non-zero.
+    /// Walks table by table, so an unmapped 2 MiB / 1 GiB subtree costs one
+    /// descriptor read (there are no block mappings to split: every leaf is a page).
     pub fn write_protect_range(&mut self, ipa: u64, len: u64) -> usize {
-        let mut n = 0;
-        let mut p = ipa & !(PAGE_SIZE - 1);
-        let end = ipa.saturating_add(len);
-        while p < end {
-            if let Some((_, perm)) = self.walk(p) {
-                if perm.write && self.protect(p, Perm { write: false, ..perm }) { n += 1; }
-            }
-            p += PAGE_SIZE;
+        let limit = 1u64 << self.geo.ipa_bits;
+        let start = ipa & !(PAGE_SIZE - 1);
+        let end = ipa.saturating_add(len).min(limit);
+        if start >= end { return 0; }
+        let sl = self.geo.start_level;
+        let root_span = level_span(sl);
+        let n = self.geo.root_pages * ENTRIES;
+        let (mut i, last) = (self.root_index(start), self.root_index(end - 1));
+        let mut cnt = 0;
+        while i <= last && i < n {
+            let e = unsafe { self.root.add(i).read_volatile() };
+            if e & DESC_VALID != 0 { cnt += self.wp_table(e & ADDR_MASK, sl + 1, i as u64 * root_span, start, end); }
+            i += 1;
         }
-        n
+        cnt
+    }
+
+    fn wp_table(&mut self, pa: u64, level: u32, base: u64, start: u64, end: u64) -> usize {
+        let table = self.alloc.ptr(pa);
+        let span = level_span(level);
+        let first = if start > base { ((start - base) / span) as usize } else { 0 };
+        let mut cnt = 0;
+        for i in first..ENTRIES {
+            let eb = base + i as u64 * span;
+            if eb >= end { break; }
+            let e = unsafe { table.add(i).read_volatile() };
+            if e & DESC_VALID == 0 { continue; }
+            if level == 3 {
+                if (e >> S2AP_SHIFT) & 0b10 != 0 {
+                    unsafe { table.add(i).write_volatile((e & !(0b10 << S2AP_SHIFT)) | DESC_SW_WP); }
+                    cnt += 1;
+                }
+            } else {
+                cnt += self.wp_table(e & ADDR_MASK, level + 1, eb, start, end);
+            }
+        }
+        cnt
+    }
+
+    /// Restore write on a leaf that dirty logging write-protected (`DESC_SW_WP`), in place.
+    /// False when `ipa` is unmapped or the leaf was never writable. The caller invalidates the TLB.
+    pub fn relax_write(&mut self, ipa: u64) -> bool {
+        let Some(d) = self.walk_desc(ipa) else { return false };
+        if d & DESC_SW_WP == 0 { return false; }
+        let mut table = self.root;
+        let mut idx = self.root_index(ipa);
+        for level in self.geo.start_level..3 {
+            let e = unsafe { table.add(idx).read_volatile() };
+            table = self.alloc.ptr(e & ADDR_MASK);
+            idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
+        }
+        unsafe { table.add(idx).write_volatile((d & !DESC_SW_WP) | (0b10 << S2AP_SHIFT)); }
+        true
     }
 
     /// Unmap `[ipa, ipa+len)` (page aligned; clamped to the IPA space),

@@ -278,3 +278,46 @@ fn write_protect_range_downgrades_only_writable() {
     assert_eq!(s.walk(0x4000_2000).unwrap().1, Perm::RX);
     assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 0);
 }
+
+#[test]
+fn write_protect_tags_and_relax_restores_in_place() {
+    use kvm::s2::DESC_SW_WP;
+    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
+    s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+    s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
+    assert_eq!(s.write_protect_range(0x4000_0000, 0x2000), 1);
+    assert_ne!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
+    assert_eq!(s.walk_desc(0x4000_1000).unwrap() & DESC_SW_WP, 0, "a read-only leaf is not tagged");
+    // never writable: no in-place upgrade (the frame may be CoW-shared)
+    assert!(!s.relax_write(0x4000_1000));
+    assert!(!s.relax_write(0x5000_0000), "unmapped");
+    let pa = s.walk(0x4000_0000).unwrap().0;
+    assert!(s.relax_write(0x4000_0000));
+    assert_eq!(s.walk(0x4000_0000).unwrap(), (pa, Perm::RW), "same frame, writable again");
+    assert_eq!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
+    assert!(!s.relax_write(0x4000_0000), "tag is consumed");
+    // protect() granting write also drops the tag
+    s.write_protect_range(0x4000_0000, 0x1000);
+    assert!(s.protect(0x4000_0000, Perm::RW));
+    assert_eq!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
+}
+
+#[test]
+fn write_protect_range_walks_sparse_ranges_and_edges() {
+    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
+    // pages around a 2 MiB table boundary and one far away
+    for ipa in [0x401f_f000u64, 0x4020_0000, 0x4020_1000, 0x8000_0000, 0x10_0000_0000] {
+        s.map(ipa, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+    }
+    // a range that starts and ends mid-table covers exactly the pages inside it
+    assert_eq!(s.write_protect_range(0x4020_0000, 0x1000), 1);
+    assert_eq!(s.walk(0x401f_f000).unwrap().1, Perm::RW);
+    assert_eq!(s.walk(0x4020_0000).unwrap().1, Perm::RO);
+    assert_eq!(s.walk(0x4020_1000).unwrap().1, Perm::RW);
+    // an unaligned start rounds down to its page
+    assert_eq!(s.write_protect_range(0x4020_1800, 1), 1);
+    // a huge range hits the rest, clamped to the IPA space, skipping empty subtrees
+    assert_eq!(s.write_protect_range(0, u64::MAX), 3);
+    assert_eq!(s.write_protect_range(0, u64::MAX), 0);
+    assert_eq!(s.write_protect_range(0x4000_0000, 0), 0);
+}

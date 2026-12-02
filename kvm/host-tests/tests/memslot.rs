@@ -89,3 +89,14 @@ fn dirty_logging_toggle() {
     assert!(!t.get(2).unwrap().logging());
     assert_eq!(t.set(&r(2, 0x8000_0000, 0x4000, 0x1000, KVM_MEM_LOG_DIRTY_PAGES), LIM), Ok(Change::Flags(t.get(2).map(|mut s| { s.flags = 0; s }).unwrap())));
 }
+
+#[test]
+fn dirty_ring_size_rules_and_coalescing() {
+    use kvm::dirtyring::*;
+    for ok in [4096u64, 8192, 65536, 1 << 20] { assert!(valid_ring_bytes(ok), "{ok}"); }
+    for bad in [0u64, 1024, 4095, 6144, 12288, 2 << 20, (1 << 20) + 4096] { assert!(!valid_ring_bytes(bad), "{bad}"); }
+    assert_eq!(soft_limit(256), 192);
+    let mut e = vec![(0u32, 7u64), (0, 5), (0, 6), (1, 5), (0, 5), (0, 100), (0, 8)];
+    assert_eq!(coalesce(&mut e), vec![(0, 5, 4), (0, 100, 1), (1, 5, 1)]);
+    assert!(coalesce(&mut vec![]).is_empty());
+}
