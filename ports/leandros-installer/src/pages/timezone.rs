@@ -167,6 +167,11 @@ impl Tz {
             .unwrap_or_else(|| "UTC".into());
     }
 
+    /// Suggested zones minus the current selection (it is already shown under "Selected").
+    pub fn suggested_rest(&self) -> Vec<&str> {
+        self.suggested.iter().map(String::as_str).filter(|z| *z != self.selected).collect()
+    }
+
     pub fn pick(&mut self, zone: &str) {
         if self.selected != zone || !self.picked {
             self.selected = zone.to_string();
@@ -205,9 +210,10 @@ impl Tz {
             col = col.push(widget::text::body(format!("Selected: {} (UTC)", self.selected)));
         }
         let q = self.query.trim();
-        if q.is_empty() && !self.suggested.is_empty() {
+        let rest = self.suggested_rest();
+        if q.is_empty() && !rest.is_empty() {
             col = col.push(widget::text::caption("Suggested for your keyboard"));
-            for z in &self.suggested {
+            for z in rest {
                 if let Some(r) = self.row(z) {
                     col = col.push(self.row_button(r));
                 }

@@ -487,10 +487,11 @@ impl Application for App {
     fn init(mut core: Core, _: ()) -> (Self, Task<Message>) {
         core.window.show_close = false;
         log("window init");
+        let max = core.maximize(None, true);
         let app = App::new(core);
         let t = if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() };
         let f = app.focus_task();
-        (app, Task::batch([t, f]))
+        (app, Task::batch([t, f, max]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1453,6 +1454,12 @@ fn self_test_setup() -> i32 {
     check!(!app.tz.rows.is_empty(), "{} zones listed", app.tz.rows.len());
     if !app.tz.rows.is_empty() {
         check!(app.tz.suggested.iter().any(|z| z == "Europe/Berlin") && app.tz.selected == "Europe/Berlin", "German keyboard suggests Europe/Berlin (selected {}, suggested {:?})", app.tz.selected, app.tz.suggested);
+        let dup = usize::from(app.tz.suggested.contains(&app.tz.selected));
+        check!(!app.tz.suggested_rest().contains(&app.tz.selected.as_str()) && app.tz.suggested_rest().len() + dup == app.tz.suggested.len(), "suggestions omit the current selection ({:?})", app.tz.suggested_rest());
+        app.tz.selected = "UTC".into();
+        check!(app.tz.suggested_rest().len() == app.tz.suggested.len(), "a suggestion is listed again once it is not the selection");
+        app.tz.selected = app.tz.suggested.first().cloned().unwrap_or_default();
+        check!(app.tz.suggested.is_empty() || app.tz.suggested_rest().len() + 1 == app.tz.suggested.len(), "the selected suggestion is not repeated");
         let has = |app: &App, q: &str, z: &str| app.tz.search(q).iter().any(|r| r.zone == z);
         check!(has(&app, "germany", "Europe/Berlin"), "search by country");
         check!(has(&app, "tokyo", "Asia/Tokyo"), "search by city");

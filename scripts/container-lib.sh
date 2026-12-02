@@ -94,9 +94,17 @@ leandros_port_srchash() {
   if [ -f "$1/build-in-alpine.sh" ] && [ -f "$1/../alpine/toolchain.lock" ]; then
     _ps_lock=$( { sha256sum "$1/../alpine/toolchain.lock" 2>/dev/null || shasum -a 256 "$1/../alpine/toolchain.lock"; } | cut -d' ' -f1)
   fi
+  # The installer links the shared crates lib/instsetup and lib/shadowhash: a change
+  # there must never reuse a stale installer binary.
+  _ps_extra=""
+  case "$(basename "$1")" in leandros-installer|cosmic*)
+    _ps_extra=$( for _d in "$1/../../lib/instsetup" "$1/../../lib/shadowhash"; do
+      [ -d "$_d" ] && ( cd "$_d" && { git ls-files . 2>/dev/null || find . -type f; } | grep -v '^target/' | LC_ALL=C sort | while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done )
+    done | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1) ;;
+  esac
   ( cd "$1" && { if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n "$(git ls-files . | head -n 1)" ]; then
         git ls-files . | grep -v '^out/' | sed 's|^|./|'; else find . -path ./out -prune -o -type f -print; fi; } | LC_ALL=C sort \
-      | { while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done; [ -z "$_ps_lock" ] || printf 'alpine-lock %s\n' "$_ps_lock"; } \
+      | { while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done; [ -z "$_ps_lock" ] || printf 'alpine-lock %s\n' "$_ps_lock"; [ -z "$_ps_extra" ] || printf 'shared-libs %s\n' "$_ps_extra"; } \
       | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1 )
 }
 
