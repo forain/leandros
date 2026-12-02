@@ -957,6 +957,16 @@ def pi_check_elf(path):
         die(f"{path}: no arm64 Image header")
 
 
+TRIAL_ARGS = ("leandros.tryboot=", "tryboot.deadline=")
+
+
+def strip_trial_args(cmdline):
+    """Drop the firmware-tryboot trial marker and its deadline from an inherited
+    command line: a kexec'd kernel is never a firmware trial, and an armed
+    deadline nothing confirms resets the Pi into the other boot partition."""
+    return " ".join(x for x in cmdline.split() if not x.startswith(TRIAL_ARGS))
+
+
 def pi_kexec(t, slot, append, timeout):
     if not t.pi:
         die("pi-* commands need LEANDROS_REMOTE=pi (or pi:<host>)")
@@ -966,7 +976,7 @@ def pi_kexec(t, slot, append, timeout):
     before = t.out("uname -v").strip()
     # --append is per boot, not cumulative: the running cmdline is cut at the
     # PI_APPEND_MARK an earlier pi-boot/pi-deploy put before its own extras.
-    base = t.out("cat /proc/cmdline").strip().split(f" {PI_APPEND_MARK}")[0].strip()
+    base = strip_trial_args(t.out("cat /proc/cmdline").strip().split(f" {PI_APPEND_MARK}")[0].strip())
     cmd = f"{base} {PI_APPEND_MARK} {append}" if append else base
     t.out(f"/bin/kexec -l {d}/kernel --initrd={d}/initrd --command-line={shlex.quote(cmd)}")
     t.run("echo remdbg > /tmp/.remdbg-alive && sync", check=False, timeout=60)
