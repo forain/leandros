@@ -3434,6 +3434,14 @@ def main():
                    for n in sorted(os.listdir(os.path.join(_apk_root, "..", "..", "..")))]
         _provs = list(apkdb.STATIC_PROVIDES)
         _lock_names = {x[0] for x in _ap_stanzas}
+        # A name a locked package provides (e2fsprogs-libs from e2fsprogs-leandros-libs, libuuid, ...) must not also be
+        # a leandros-base provide: a second provider makes apk 3 report "conflicts: leandros-base", so the base's
+        # /bin/sh and so:* provides vanish and every `apk add` fails. Stale ports/*/out trees of removed ports
+        # (ports/e2fsprogs) still list such closure provides.
+        for _n, _st in _ap_stanzas:
+            for _l in _st.decode().split("\n"):
+                if _l.startswith("p:"):
+                    _lock_names.update(x.split("=")[0] for x in _l[2:].split())
         _provs += [p for p in apkdb.closure_provides(_p_dirs) if p.split("=")[0] not in _lock_names]
         _libs = [(n, h) for n, h, _m in lib_files + usr_lib_files]
         _libs += [(n, h) for d, n, h in m4_share_files + m5_exec_files if d in ("/lib", "/usr/lib")]
