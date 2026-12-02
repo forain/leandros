@@ -220,3 +220,10 @@ pub fn f2fs_label_is(_idx: usize, _label: &str) -> bool { false }
 
 /// Absolute byte range of device `idx` the mounted root filesystem occupies.
 pub fn busy_range(idx: usize) -> Option<(u64, u64)> { crate::sdhci::busy_range(idx) }
+
+// Runtime partition-table changes (BLKPG/BLKRRPART): the SD-card path has no
+// kernel registry to update; the VFS owns its partition nodes.
+pub fn part_add(_disk: usize, _pno: u32, _start: u64, _bytes: u64) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
+pub fn part_del(_disk: usize, _pno: u32) -> bool { false }
+pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
+pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
