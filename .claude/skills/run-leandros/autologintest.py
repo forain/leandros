@@ -100,6 +100,12 @@ def relogin():
     cb.SER = cb.Serial()
 
 
+def dm_pid():
+    out = cb.SER.cmd("echo DMPID=$(cat /run/greetd-init.pid);", 20)
+    m = re.search(r"^DMPID=(\d+)", out, re.M)
+    return m.group(1) if m else None
+
+
 def restart_greetd():
     """Make greetd start as on a fresh boot: init respawns the display manager after
     it is terminated, and /run/greetd.run (greetd's 'already started since boot'
@@ -187,7 +193,7 @@ try:
     env = cb.SER.cmd(f"tr '\\0' '\\n' < /proc/{sp}/environ | grep -E '^(USER|LOGNAME|HOME|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|XDG_SESSION_CLASS)='; echo ENVEND", 30, wait=r"\nENVEND") if sp else ""
     check("3 session env is the user's", f"USER={NEW}" in env and f"HOME=/home/{NEW}" in env and "XDG_RUNTIME_DIR=/run/user/1000" in env
           and "XDG_SESSION_TYPE=wayland" in env, env.replace("\r", "").replace("\n", " ")[-300:])
-    gpid = pid_of(ps, "greetd")
+    gpid = dm_pid()
     serial = open(f"{OUT}/serial.log", errors="replace").read()
     check("3 no greetd/session errors", not re.search(r"unable to start|client loop failed|PAM.*(fail|error)", serial[-200000:]))
     cb.save("3-desktop")
@@ -200,7 +206,7 @@ try:
     ps = procs()
     check("4 still the greeter after 60 s (no autologin respawn)", has(ps, "cosmic-greeter") and not has(ps, "cosmic-panel", 1000)
           and not has(ps, "cosmic-session"))
-    check("4 same greetd process", pid_of(ps, "greetd") == gpid, f"{gpid} -> {pid_of(ps, 'greetd')}")
+    check("4 same greetd daemon (init did not respawn it)", gpid is not None and dm_pid() == gpid, f"{gpid} -> {dm_pid()}")
     cb.save("4-greeter")
 finally:
     cb.log("stop", cb.drv("stop")[-100:])
