@@ -271,28 +271,36 @@ fn scan_partitions(idx: usize) {
     };
     if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(disk_id); }
     for p in res.parts {
-        let aligned = p.aligned_4k(e.ss);
-        let r = push(Entry {
-            dev,
-            name: [0; NAME_MAX],
-            nlen: 0,
-            path: "",
-            parent: Some(idx as u16),
-            pno: p.pno,
-            start: p.start_lba,
-            nsectors: p.num_lbas,
-            ss: e.ss,
-            aligned,
-            ptype: Some(p.ptype),
-            partuuid: Some(p.uuid),
-            disk_id: None,
-            class: e.class,
-            ordinal: 0,
-            removable: e.removable,
-            gone: false,
-        });
-        match r {
-            Ok(pi) => if let Some(pe) = get(pi) {
+        if !push_part(idx, &e, &p) { break; }
+    }
+}
+
+/// Append partition `p` of whole disk `idx` (entry `e`) to the registry.
+/// False when the registry is full.
+fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
+    let aligned = p.aligned_4k(e.ss);
+    let r = push(Entry {
+        dev: e.dev,
+        name: [0; NAME_MAX],
+        nlen: 0,
+        path: "",
+        parent: Some(idx as u16),
+        pno: p.pno,
+        start: p.start_lba,
+        nsectors: p.num_lbas,
+        ss: e.ss,
+        aligned,
+        ptype: Some(p.ptype),
+        partuuid: Some(p.uuid),
+        disk_id: None,
+        class: e.class,
+        ordinal: 0,
+        removable: e.removable,
+        gone: false,
+    });
+    match r {
+        Ok(pi) => {
+            if let Some(pe) = get(pi) {
                 log("[BLK] ");
                 log(pe.path);
                 log(": start ");
@@ -303,10 +311,98 @@ fn scan_partitions(idx: usize) {
                 if p.ptype.is_linux_fs() { log(", linux"); }
                 if !aligned { log(", NOT 4K-aligned (no f2fs)"); }
                 log("\n");
-            },
-            Err(_) => { log("[BLK] registry full, partition dropped\n"); break; }
+            }
+            true
+        }
+        Err(_) => { log("[BLK] registry full, partition dropped\n"); false }
+    }
+}
+
+/// Live partition entries of whole disk `idx`: (registry index, entry).
+fn live_parts(idx: usize) -> alloc::vec::Vec<(usize, Entry)> {
+    let t = REG.lock();
+    t.e[..t.n].iter().enumerate()
+        .filter_map(|(i, e)| e.filter(|e| !e.gone && e.parent == Some(idx as u16)).map(|e| (i, e)))
+        .collect()
+}
+
+/// Registry index of partition `pno` of whole disk `disk`.
+pub fn part_index(disk: usize, pno: u32) -> Option<usize> {
+    live_parts(disk).into_iter().find(|(_, e)| e.pno == pno).map(|(i, _)| i)
+}
+
+/// Registry indices of every live partition of whole disk `disk`.
+pub fn part_indices(disk: usize) -> alloc::vec::Vec<usize> {
+    live_parts(disk).into_iter().map(|(i, _)| i).collect()
+}
+
+/// BLKPG ADD_PARTITION at runtime: make `/dev/<part>` resolvable for mount.
+/// The partition carries no PARTUUID/type (BLKPG does not know them; a later
+/// rescan fills them in). Errors: EBUSY same number or overlap, EINVAL range.
+pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<usize, BlkErr> {
+    let _g = REGISTER.lock();
+    let e = match get(disk) { Some(e) if e.parent.is_none() && e.class != "mmcblk" => e, _ => return Err(BlkErr::NoDevice) };
+    let ss = e.ss as u64;
+    if start_bytes % ss != 0 || bytes % ss != 0 || bytes == 0 { return Err(BlkErr::Unsupported); }
+    let (start, n) = (start_bytes / ss, bytes / ss);
+    if start.checked_add(n).map_or(true, |x| x > e.nsectors) { return Err(BlkErr::Unsupported); }
+    for (_, o) in live_parts(disk) {
+        if o.pno == pno || (start < o.start + o.nsectors && o.start < start + n) { return Err(BlkErr::Unsupported); }
+    }
+    let aligned = start_bytes % BLOCK as u64 == 0;
+    push(Entry {
+        dev: e.dev, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u16), pno,
+        start, nsectors: n, ss: e.ss, aligned, ptype: None, partuuid: None, disk_id: None,
+        class: e.class, ordinal: 0, removable: e.removable, gone: false,
+    })
+}
+
+/// BLKPG DEL_PARTITION at runtime: the name stops resolving. The index stays
+/// taken (indices are never reused).
+pub fn part_del(disk: usize, pno: u32) -> bool {
+    let _g = REGISTER.lock();
+    let mut t = REG.lock();
+    let n = t.n;
+    for slot in t.e[..n].iter_mut().flatten() {
+        if !slot.gone && slot.parent == Some(disk as u16) && slot.pno == pno { slot.gone = true; return true; }
+    }
+    false
+}
+
+/// BLKRRPART at runtime: re-read whole disk `idx`'s table and make the
+/// registry match. Unchanged partitions keep their index (and gain a PARTUUID
+/// if a BLKPG add left it unknown); changed or vanished ones are retired; new
+/// ones are appended. Write policy (`blk.rw=`) is evaluated per entry from its
+/// PARTUUID as always, so a rescan never makes an unlisted partition writable.
+pub fn rescan(idx: usize) -> Result<(), BlkErr> {
+    let _g = REGISTER.lock();
+    let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" => e, _ => return Err(BlkErr::NoDevice) };
+    let dev = e.dev;
+    let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
+    if let Table::Gpt { disk_guid, .. } = res.table {
+        if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(BootDisk::Gpt(disk_guid)); }
+    } else if let Table::Mbr { disk_sig } = res.table {
+        if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(BootDisk::Mbr(disk_sig)); }
+    }
+    let mut kept = alloc::vec::Vec::new();
+    for (i, o) in live_parts(idx) {
+        match res.parts.iter().find(|p| p.pno == o.pno && p.start_lba == o.start && p.num_lbas == o.nsectors) {
+            Some(p) => {
+                kept.push(p.pno);
+                if o.partuuid.is_none() {
+                    if let Some(Some(slot)) = REG.lock().e.get_mut(i) {
+                        slot.partuuid = Some(p.uuid);
+                        slot.ptype = Some(p.ptype);
+                    }
+                }
+            }
+            None => { if let Some(Some(slot)) = REG.lock().e.get_mut(i) { slot.gone = true; } }
         }
     }
+    for p in res.parts.iter().filter(|p| !kept.contains(&p.pno)) {
+        if !push_part(idx, &e, p) { return Err(BlkErr::Full); }
+    }
+    Ok(())
 }
 
 // ── Registration API (boot + runtime) ────────────────────────────────────────

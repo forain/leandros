@@ -1,0 +1,151 @@
+/* blkpgtest <disk> (lane blkpgreg): partitions created at runtime must be
+ * mountable. On a blank spare virtio disk: write a GPT, BLKRRPART, mkfs f2fs
+ * on the new partition (leandros-install mkhome), mount it, write and read a
+ * file, EBUSY while mounted/open, unmount; delete the partition from the table,
+ * BLKRRPART, the mount now fails; BLKPG add/del likewise.
+ * Output: "case: PASS|FAIL", final "blkpgtest: PASS|FAIL". */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define BLKRRPART_ 0x125F
+#define BLKPG_ 0x1269
+#define SS 512u
+#define P1_START 2048ull
+#define P1_LEN 32768ull
+#define P2_START 40960ull
+#define P2_LEN 131072ull
+
+struct blkpg_partition { long long start, length; int pno; char devname[64], volname[64]; };
+struct blkpg_ioctl_arg { int op, flags, datalen; void *data; };
+
+static int fails;
+static void rep(const char *n, int ok) { printf("%s: %s\n", n, ok ? "PASS" : "FAIL"); fflush(stdout); if (!ok) fails++; }
+
+static uint32_t crc32(const uint8_t *d, size_t n) {
+	uint32_t c = 0xFFFFFFFFu;
+	for (size_t i = 0; i < n; i++) { c ^= d[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & -(c & 1)); }
+	return ~c;
+}
+static void le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
+static void le64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = v >> (8 * i); }
+
+static const uint8_t TYPE_LINUX[16] = {0xAF,0x3D,0xC6,0x0F,0x83,0x84,0x72,0x47,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4};
+static const uint8_t DISK_GUID[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+
+/* Write a GPT with the first `n` of the two partitions (n = 0..2) to `fd`. */
+static int write_gpt(int fd, uint64_t total, int n) {
+	static uint8_t ents[128 * 128];
+	memset(ents, 0, sizeof ents);
+	uint64_t st[2] = {P1_START, P2_START}, ln[2] = {P1_LEN, P2_LEN};
+	for (int i = 0; i < n; i++) {
+		uint8_t *e = ents + i * 128;
+		memcpy(e, TYPE_LINUX, 16);
+		for (int k = 0; k < 16; k++) e[16 + k] = 0xA0 + i * 16 + k;
+		le64(e + 32, st[i]); le64(e + 40, st[i] + ln[i] - 1);
+	}
+	uint32_t ecrc = crc32(ents, sizeof ents);
+	uint8_t mbr[SS] = {0}, hdr[SS];
+	mbr[446 + 4] = 0xEE; le32(mbr + 446 + 8, 1); le32(mbr + 446 + 12, total > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(total - 1));
+	mbr[510] = 0x55; mbr[511] = 0xAA;
+	for (int bk = 0; bk < 2; bk++) {
+		memset(hdr, 0, SS);
+		memcpy(hdr, "EFI PART", 8); le32(hdr + 8, 0x10000); le32(hdr + 12, 92);
+		le64(hdr + 24, bk ? total - 1 : 1); le64(hdr + 32, bk ? 1 : total - 1);
+		le64(hdr + 40, 34); le64(hdr + 48, total - 34);
+		memcpy(hdr + 56, DISK_GUID, 16);
+		le64(hdr + 72, bk ? total - 33 : 2); le32(hdr + 80, 128); le32(hdr + 84, 128); le32(hdr + 88, ecrc);
+		le32(hdr + 16, 0); le32(hdr + 16, crc32(hdr, 92));
+		if (pwrite(fd, ents, sizeof ents, (bk ? total - 33 : 2) * SS) != (ssize_t)sizeof ents) return -1;
+		if (pwrite(fd, hdr, SS, (bk ? total - 1 : 1) * SS) != SS) return -1;
+	}
+	if (pwrite(fd, mbr, SS, 0) != SS) return -1;
+	fsync(fd);
+	return 0;
+}
+
+static int blkpg(int fd, int op, int pno, uint64_t start_b, uint64_t len_b) {
+	struct blkpg_partition p; memset(&p, 0, sizeof p);
+	p.start = start_b; p.length = len_b; p.pno = pno;
+	struct blkpg_ioctl_arg a = { op, 0, sizeof p, &p };
+	return ioctl(fd, BLKPG_, &a);
+}
+
+static int try_mount(const char *src, const char *tgt) { return mount(src, tgt, "f2fs", 0, NULL); }
+
+int main(int argc, char **argv) {
+	if (argc < 2) { fprintf(stderr, "usage: blkpgtest <diskname e.g. vdd>\n"); return 2; }
+	char disk[64], p2[96], cmd[256];
+	snprintf(disk, sizeof disk, "/dev/%s", argv[1]);
+	snprintf(p2, sizeof p2, "/dev/%s2", argv[1]);
+	const char *mp = "/mnt/blkpg";
+	mkdir("/mnt", 0755); mkdir(mp, 0755);
+	int fd = open(disk, O_RDWR);
+	if (fd < 0) { perror(disk); return 1; }
+	off_t sz = lseek(fd, 0, SEEK_END);
+	uint64_t total = sz / SS;
+	rep("disk_size", sz >= (off_t)((P2_START + P2_LEN + 40) * SS));
+
+	/* 1: the partition does not exist yet */
+	errno = 0; rep("mount_before_table", try_mount(p2, mp) != 0);
+
+	/* 2: GPT + BLKRRPART makes /dev/<disk>2 resolvable */
+	rep("write_gpt", write_gpt(fd, total, 2) == 0);
+	rep("rrpart_add", ioctl(fd, BLKRRPART_, 0) == 0);
+	rep("node_exists", access(p2, F_OK) == 0);
+	snprintf(cmd, sizeof cmd, "/usr/sbin/leandros-install mkhome --out %s --size 64M --full >/tmp/mkhome.log 2>&1", p2);
+	int mk = system(cmd);
+	if (mk != 0) { printf("mkhome rc=%d access=%d\n", mk, access("/usr/sbin/leandros-install", X_OK)); system("head -c 400 /tmp/mkhome.log"); }
+	rep("mkfs_f2fs", mk == 0);
+	errno = 0;
+	int r = try_mount(p2, mp);
+	rep("mount_after_rrpart", r == 0);
+	if (r == 0) {
+		char f[128]; snprintf(f, sizeof f, "%s/hello.txt", mp);
+		int w = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		rep("write_file", w >= 0 && write(w, "blkpg-ok", 8) == 8);
+		if (w >= 0) close(w);
+		char buf[16] = {0}; int rd = open(f, O_RDONLY);
+		rep("read_file", rd >= 0 && read(rd, buf, 8) == 8 && !memcmp(buf, "blkpg-ok", 8));
+		if (rd >= 0) close(rd);
+		errno = 0; rep("rrpart_ebusy_mounted", ioctl(fd, BLKRRPART_, 0) == -1 && errno == EBUSY);
+		errno = 0; rep("blkpg_del_ebusy_mounted", blkpg(fd, 2, 2, 0, 0) == -1 && errno == EBUSY);
+		rep("umount", umount(mp) == 0);
+	}
+	/* EBUSY while a partition node is open */
+	int pf = open(p2, O_RDONLY);
+	errno = 0; rep("rrpart_ebusy_open", pf >= 0 && ioctl(fd, BLKRRPART_, 0) == -1 && errno == EBUSY);
+	if (pf >= 0) close(pf);
+
+	/* 3: delete the partition from the table, BLKRRPART: mount now fails */
+	rep("write_gpt_p1_only", write_gpt(fd, total, 1) == 0);
+	rep("rrpart_del", ioctl(fd, BLKRRPART_, 0) == 0);
+	errno = 0; rep("mount_after_rrpart_del", try_mount(p2, mp) != 0 && errno == ENXIO);
+	rep("node_gone", access(p2, F_OK) != 0);
+
+	/* 4: BLKPG add makes it mountable again (the f2fs bytes are still there) */
+	rep("blkpg_add", blkpg(fd, 1, 2, P2_START * SS, P2_LEN * SS) == 0);
+	r = try_mount(p2, mp);
+	rep("mount_after_blkpg_add", r == 0);
+	if (r == 0) {
+		char f[128]; snprintf(f, sizeof f, "%s/hello.txt", mp);
+		char buf[16] = {0}; int rd = open(f, O_RDONLY);
+		rep("persisted_file", rd >= 0 && read(rd, buf, 8) == 8 && !memcmp(buf, "blkpg-ok", 8));
+		if (rd >= 0) close(rd);
+		errno = 0; rep("blkpg_del_ebusy_mounted2", blkpg(fd, 2, 2, 0, 0) == -1 && errno == EBUSY);
+		rep("umount2", umount(mp) == 0);
+	}
+	rep("blkpg_del", blkpg(fd, 2, 2, 0, 0) == 0);
+	errno = 0; rep("mount_after_blkpg_del", try_mount(p2, mp) != 0 && errno == ENXIO);
+	close(fd);
+	printf("blkpgtest: %s\n", fails ? "FAIL" : "PASS");
+	return fails ? 1 : 0;
+}

@@ -107,6 +107,16 @@ pub struct DiskOps {
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
     pub busy: fn(usize) -> Option<(u64, u64)>,
+    /// BLKPG add: register partition `pno` (byte start, byte length) of whole
+    /// disk `idx` so `/dev/<part>` resolves for mount. False when refused.
+    pub part_add: fn(usize, u32, u64, u64) -> bool,
+    /// BLKPG delete: retire partition `pno` of whole disk `idx`.
+    pub part_del: fn(usize, u32) -> bool,
+    /// BLKRRPART: re-read whole disk `idx`'s table into the registry.
+    pub rescan: fn(usize) -> bool,
+    /// A filesystem is mounted on partition `pno` of whole disk `idx`
+    /// (`pno` 0: on any partition of it).
+    pub part_mounted: fn(usize, u32) -> bool,
 }
 
 /// NVMe controller identity (model / serial strings are already trimmed).
@@ -358,6 +368,10 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
             }),
             Some(p) => b.iter()
                 .position(|e| e.in_use && e.backing == Backing::Disk(p as u8))
+                // A BLKPG/BLKRRPART node already made for this partition
+                // (the registry entry follows it) is not mirrored twice.
+                .filter(|&ps| !b.iter().any(|e| e.in_use
+                    && e.backing == (Backing::Part { parent: ps as u8, pno: d.pno })))
                 .map(|ps| BDev {
                     in_use: true,
                     name: d.name,
@@ -1698,6 +1712,9 @@ fn rrpart(dev: u16) -> isize {
     // Linux blk_drop_partitions: a rescan fails with EBUSY while any
     // partition of the disk is open.
     if any_partition_open(dev) { return -16; }
+    if let (Root::Disk(d), Some(o)) = (root, ops()) {
+        if (o.part_mounted)(d as usize, 0) { return -16; }
+    }
     let res = partscan::scan(lbs, size / lbs as u64, |lba, buf| {
         root_read(root, base + lba * lbs as u64, buf)
     });
@@ -1725,6 +1742,9 @@ fn rrpart(dev: u16) -> isize {
         let r = add_partition(dev, p, s as i64, l as i64);
         if r != 0 { rc = r; }
     }
+    // Keep the kernel registry (what mount(2), LABEL= and PARTUUID= resolve
+    // through) in step with the nodes.
+    if let (Root::Disk(d), Some(o)) = (root, ops()) { let _ = (o.rescan)(d as usize); }
     rc
 }
 
@@ -1743,12 +1763,38 @@ fn blkpg(dev: u16, arg: usize) -> isize {
     if pno <= 0 { return -22; }
 
     match op {
-        BLKPG_ADD => add_partition(dev, pno as u32, start, length),
-        BLKPG_DEL => del_partition(dev, pno as u32),
+        BLKPG_ADD => {
+            let r = add_partition(dev, pno as u32, start, length);
+            if r == 0 { registry_part(dev, |o, d| { (o.part_add)(d, pno as u32, start as u64, length as u64); }); }
+            r
+        }
+        BLKPG_DEL => {
+            // Linux bdev_del_partition: EBUSY while the partition is mounted.
+            let mounted = registry_part_q(dev, |o, d| (o.part_mounted)(d, pno as u32));
+            if mounted { return -16; }
+            let r = del_partition(dev, pno as u32);
+            if r == 0 { registry_part(dev, |o, d| { (o.part_del)(d, pno as u32); }); }
+            r
+        }
         // BLKPG_RESIZE_PARTITION (3) and the newer ops are not implemented;
         // Linux answers EINVAL for an op it does not know.
         _ => -22,
     }
+}
+
+/// Run `f` with the backend index of `dev` when it is a whole backend disk.
+fn registry_part(dev: u16, f: impl FnOnce(&DiskOps, usize)) {
+    let d = match BDEVS.lock().get(dev as usize) {
+        Some(e) if e.in_use => match e.backing { Backing::Disk(i) => i as usize, _ => return },
+        _ => return,
+    };
+    if let Some(o) = ops() { f(o, d); }
+}
+
+fn registry_part_q(dev: u16, f: impl FnOnce(&DiskOps, usize) -> bool) -> bool {
+    let mut r = false;
+    registry_part(dev, |o, d| r = f(o, d));
+    r
 }
 
 /// Partition node name: `<disk>N`, or `<disk>pN` when the disk name already
