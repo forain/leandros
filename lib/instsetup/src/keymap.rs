@@ -189,8 +189,12 @@ pub fn x11_keyboard_conf(k: &Keymap) -> String {
     s
 }
 
+/// Autologin session command; matches the `Exec=` line of
+/// ports/greetd/data/cosmic.desktop (and greetdlogin's FALLBACK_CMD).
+pub const AUTOLOGIN_COMMAND: &str = "/bin/sh /bin/start-cosmic-leandros";
+
 /// Return `conf` with its `[initial_session]` section replaced (or added at the
-/// end) so `user` is logged in automatically with `cosmic-session`. Other
+/// end) so `user` is logged in automatically with `AUTOLOGIN_COMMAND`. Other
 /// sections and comments are untouched; idempotent. `user` must already be a
 /// validated username.
 pub fn greetd_autologin(conf: &str, user: &str) -> String {
@@ -207,6 +211,6 @@ pub fn greetd_autologin(conf: &str, user: &str) -> String {
     }
     out.truncate(out.trim_end_matches('\n').len());
     out.push('\n');
-    out.push_str(&format!("\n[initial_session]\ncommand = \"cosmic-session\"\nuser = \"{user}\"\n"));
+    out.push_str(&format!("\n[initial_session]\ncommand = \"{AUTOLOGIN_COMMAND}\"\nuser = \"{user}\"\n"));
     out
 }
