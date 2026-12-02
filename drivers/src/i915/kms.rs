@@ -666,6 +666,18 @@ pub(super) fn prepare(token: u32, src_x: u32, src_y: u32) -> Result<FlipRegs, Dr
     })
 }
 
+/// A client framebuffer scanned out by an external pipe: (PLANE_SURF GGTT address,
+/// pitch, width, height). Flushes the dirty rows for the display engine.
+pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32)> {
+    let slot = token.wrapping_sub(1) as usize;
+    let fb = FBS.lock().get(slot).copied().flatten()?;
+    if uapi::kms_bo_needs_clflush(fb.obj) {
+        uapi::kms_bo_take_dirty(fb.obj);
+        flush_for_display(fb.phys + fb.offset as u64, fb.height as u64 * fb.pitch as u64);
+    }
+    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height))
+}
+
 /// PLANE_CTL async-flip bit (skl..kbl, bit 9).
 const PLANE_CTL_ASYNC_FLIP: u32 = 1 << 9;
 

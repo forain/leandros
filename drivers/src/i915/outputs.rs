@@ -680,6 +680,24 @@ fn hpd_thread(debounce_ms: u64) {
         last_live = live;
         if ddis != 0 {
             crate::kenv::sched::kthread::msleep(debounce_ms);
+            // A sink that drops HPD for a moment (an HDMI monitor resyncing after our modeset)
+            // is not an unplug: when the line is low, wait out the settle time and only treat
+            // the port as changed if it is still low or its state differs.
+            if !FAKE.load(Ordering::Relaxed) {
+                let low = (1..4u32).filter(|d| ddis & (1 << d) != 0 && live_bits(&m) & (1 << (20 + d)) == 0).fold(0u32, |a, d| a | 1 << d);
+                if low != 0 {
+                    let settle = opt("i915.hpd_settle_ms").unwrap_or(2500).min(10000);
+                    crate::kenv::sched::kthread::msleep(settle);
+                    let now = live_bits(&m);
+                    for d in 1..4u32 {
+                        if low & (1 << d) != 0 && now & (1 << (20 + d)) != 0 {
+                            ilog!("outputs: hpd DDI-{} dropped and came back within {} ms: not an unplug", (b'A' + d as u8) as char, settle + debounce_ms);
+                            ddis &= !(1 << d);
+                        }
+                    }
+                    if ddis == 0 { last_live = now; continue; }
+                }
+            }
             let changed = reprobe_ports(ddis);
             for ddi in 1..4u32 {
                 if ddis & (1 << ddi) != 0 { super::extpipe::hpd_event(ddi, true, live & (1 << (20 + ddi)) != 0); }

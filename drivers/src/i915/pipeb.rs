@@ -597,7 +597,18 @@ fn black_surf(size: u64) -> Option<u32> {
 pub(super) fn real_flip(pipe: u32, token: u32) {
     let m = super::kms::mmio();
     if m.va == 0 { return; }
-    m.w(0x7019C + 0x1000 * pipe, token << 12);
+    // `token` is the backend framebuffer token (1-based slot), not an address: program the
+    // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
+    // then PLANE_SURF last, which arms the others.
+    let Some((surf, pitch, fw, fh)) = super::kms::ext_flip_prep(token) else { return };
+    let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
+    let (w, h) = (fw.min(mw), fh.min(mh));
+    if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
+    let base = 0x70000 + 0x1000 * pipe;
+    m.w(base + 0x188, pitch / 64);
+    m.w(base + 0x190, (h - 1) << 16 | (w - 1));
+    m.w(base + 0x1A4, 0);
+    m.w(base + 0x19C, surf);
 }
 
 fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
