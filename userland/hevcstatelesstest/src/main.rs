@@ -433,9 +433,11 @@ impl Run<'_> {
             for r in 0..h { adler32(&mut a, &mut b, &buf[r * bpl..r * bpl + w]); }
             for r in 0..h / 2 { adler32(&mut a, &mut b, &buf[(h + r) * bpl..(h + r) * bpl + w]); }
         } else {
-            // NC12: columns of 128 bytes, `bpl` bytes apart; chroma starts align(h,64) rows into a column.
+            // NC12 (Linux rpivid / rpi-ffmpeg): `bytesperline` is stride2, the luma rows of one column; a column
+            // holds stride2 rows of luma then stride2/2 rows of chroma, 128 bytes wide each.
             let buf = core::slice::from_raw_parts(base, self.dev.cap_len);
-            let hh = (h + 63) / 64 * 64;
+            let hh = bpl;
+            let bpl = bpl * 128 * 3 / 2;
             let mut row = [0u8; 4096];
             for r in 0..h {
                 for x in 0..w { row[x] = buf[(x / 128) * bpl + r * 128 + x % 128]; }

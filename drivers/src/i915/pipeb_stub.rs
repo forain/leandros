@@ -67,13 +67,15 @@ fn modeset<const N: usize>(conn_idx: usize, t: &KmsTiming) -> Result<(), DriverE
 
 fn disable<const N: usize>() { ST[N].mode_w.store(0, Ordering::Release); }
 
-fn queue<const N: usize>(_token: u32, _sx: u32, _sy: u32, ev: u32) -> Result<(), DriverError> {
+fn queue<const N: usize>(token: u32, _sx: u32, _sy: u32, ev: u32) -> Result<(), DriverError> {
+    if super::pipeb::real_on() && !super::pipeb::sim_active() { super::pipeb::real_flip(N as u32 + 1, token); }
     ST[N].flips.fetch_add(1, Ordering::Relaxed);
     event::<N>(ev);
     Ok(())
 }
 
-fn queue_fenced<const N: usize>(_token: u32, _sx: u32, _sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+fn queue_fenced<const N: usize>(token: u32, _sx: u32, _sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    if super::pipeb::real_on() && !super::pipeb::sim_active() { super::pipeb::real_flip(N as u32 + 1, token); }
     ST[N].flips.fetch_add(1, Ordering::Relaxed);
     *ST[N].fenced.lock() = Some((ev, ids.to_vec()));
     Ok(())
@@ -115,6 +117,8 @@ static PIPE_C: KmsPipe = pipe!(1);
 
 // The global modeset (stub=3): the whole desired state of B and C at once.
 fn pipes_check(cfg: &KmsPipeCfg) -> Result<(), DriverError> {
+    if let Some(r) = super::pipeb::sim_check(cfg) { return r; }
+    if let Some(r) = super::pipeb::real_check(cfg) { return r; }
     let mut bw = 0u64;
     for e in cfg.iter().flatten() {
         // "A mode over cdclk": a pixel clock beyond the simulated limit.
@@ -129,6 +133,8 @@ fn pipes_check(cfg: &KmsPipeCfg) -> Result<(), DriverError> {
 fn pipes_apply(cfg: &KmsPipeCfg) -> Result<(), DriverError> {
     pipes_check(cfg)?;
     APPLIES.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = super::pipeb::sim_apply(cfg) { r?; }
+    if let Some(r) = super::pipeb::real_apply(cfg) { r?; }
     // Disables first, then enables, as the real sequencer does.
     if cfg[0].is_none() && mode::<0>().is_some() { disable::<0>(); }
     if cfg[1].is_none() && mode::<1>().is_some() { disable::<1>(); }
@@ -179,16 +185,18 @@ fn worker() {
 }
 
 pub(super) fn init(d: &super::Device) {
-    let mode_opt = opt("i915.pipeb_stub");
-    if !d.fake || !matches!(mode_opt, Some(1) | Some(3)) { return; }
+    let mut mode_opt = opt("i915.pipeb_stub");
+    if !d.fake && super::pipeb::real_on() { mode_opt = Some(4); ilog!("drm: i915.extpipe=1: external pipes on the real sequencer"); }
+    let ok = if d.fake { matches!(mode_opt, Some(1) | Some(3) | Some(4)) } else { super::pipeb::real_on() };
+    if !ok { return; }
     ST[0].registered.store(true, Ordering::Release);
-    if mode_opt == Some(3) { ST[1].registered.store(true, Ordering::Release); }
+    if matches!(mode_opt, Some(3) | Some(4)) { ST[1].registered.store(true, Ordering::Release); }
     if crate::kenv::sched::kthread::spawn("i915-pipeb-stub", worker).is_none() {
         ilog!("drm: pipeb stub: could not start the vblank thread");
         return;
     }
     crate::kenv::kms::register_pipe(1, &PIPE_B);
-    if mode_opt == Some(3) {
+    if matches!(mode_opt, Some(3) | Some(4)) {
         crate::kenv::kms::register_pipe(2, &PIPE_C);
         crate::kenv::kms::register_pipes(&PIPES);
         crate::kenv::kms::register_outputs_x(&OUTX);

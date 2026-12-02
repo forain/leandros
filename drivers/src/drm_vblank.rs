@@ -35,7 +35,7 @@ use ::core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use sched::ksync::KSpinLock;
 
-use crate::drm_device_interface::{ext_event_cancel, ext_event_complete_typed, ext_event_new_vbl, vblank_now, DRM_EVENT_VBLANK};
+use crate::drm_device_interface::{ext_event_cancel, ext_event_complete_typed, ext_event_new_vbl, vblank_now, DRM_EVENT_CRTC_SEQUENCE, DRM_EVENT_VBLANK};
 use crate::DriverError;
 
 const EBUSY: i32 = 16;
@@ -49,7 +49,7 @@ const MAXEV: usize = 64;
 pub const NCRTC: usize = 3;
 
 #[derive(Clone, Copy)]
-struct VEv { cookie: u32, open: u32, target: u32 }
+struct VEv { cookie: u32, open: u32, target: u32, ev_type: u32 }
 
 struct Core {
     refs: u32,
@@ -168,18 +168,18 @@ fn wake(c: usize) {
 
 /// Complete the queued events that `seq` reaches and wake the sleepers.
 fn deliver(c: usize, seq: u32, ts: u64) {
-    let mut due = [0u32; MAXEV];
+    let mut due = [(0u32, 0u32); MAXEV];
     let mut n = 0;
     {
         let mut k = CORE[c].lock();
         for e in k.ev.iter_mut() {
             if let Some(v) = *e {
-                if passed(seq, v.target) { due[n] = v.cookie; n += 1; *e = None; }
+                if passed(seq, v.target) { due[n] = (v.cookie, v.ev_type); n += 1; *e = None; }
             }
         }
     }
-    for &cookie in &due[..n] {
-        ext_event_complete_typed(cookie, DRM_EVENT_VBLANK, seq, ts);
+    for &(cookie, ev_type) in &due[..n] {
+        ext_event_complete_typed(cookie, ev_type, seq, ts);
         N_EVENTS[c].fetch_add(1, Ordering::Relaxed);
         put(c);
     }
@@ -280,11 +280,20 @@ pub fn wait(c: usize, target: u32, timeout_ns: u64) -> Result<(u32, u64), Driver
 /// Queue a DRM_EVENT_VBLANK for `open` on CRTC `c` at `target` (the caller's
 /// reference is kept for it). ENOMEM when the open has 16 queued or the slots are gone.
 pub fn queue_event(c: usize, open: u32, user_data: u64, target: u32) -> Result<(), DriverError> {
+    queue_typed(c, open, user_data, target, DRM_EVENT_VBLANK)
+}
+
+/// As `queue_event`, for a DRM_EVENT_CRTC_SEQUENCE (CRTC_QUEUE_SEQUENCE).
+pub fn queue_seq_event(c: usize, open: u32, user_data: u64, target: u32) -> Result<(), DriverError> {
+    queue_typed(c, open, user_data, target, DRM_EVENT_CRTC_SEQUENCE)
+}
+
+fn queue_typed(c: usize, open: u32, user_data: u64, target: u32, ev_type: u32) -> Result<(), DriverError> {
     let cookie = ext_event_new_vbl(open, c as u32 + 1, user_data).ok_or(DriverError::Errno(ENOMEM))?;
     {
         let mut k = CORE[c].lock();
         match k.ev.iter_mut().find(|e| e.is_none()) {
-            Some(e) => *e = Some(VEv { cookie, open, target }),
+            Some(e) => *e = Some(VEv { cookie, open, target, ev_type }),
             None => { drop(k); ext_event_cancel(cookie); return Err(DriverError::Errno(ENOMEM)); }
         }
     }

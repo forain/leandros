@@ -230,6 +230,7 @@ pub fn proc_text() -> Option<String> {
         }
     }
     // Live display-buffer allocation (raw BUF_CFG values: start | end << 16).
+    if let Some(l) = super::pipeb::proc_line() { let _ = writeln!(s, "{}", l); }
     if let Some((pl, cur)) = super::kms::ddb_regs() {
         let _ = writeln!(s, "ddb_plane {}\nddb_cursor {}", pl, cur);
         let _ = writeln!(s, "cursor_size {}", super::cursor::loaded_size());

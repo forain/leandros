@@ -66,12 +66,13 @@ fn igtk_command_layout() {
     let key = [0x11u8; 16];
     let (k1, k2) = wc::cmac_subkeys(&key);
     let c = igtk_cmd(0, 4, &key, &k1, &k2, 0x0000_0102_0304);
-    assert_eq!(c.len(), 4 + 16 * 3 + 4 + 8);
+    assert_eq!(c.len(), 4 + 16 * 3 + 4 + 4 + 8, "v1 command is 68 bytes: key_id precedes sta_id");
     assert_eq!(&c[4..20], &key);
     assert_eq!(&c[20..36], &k1);
     assert_eq!(&c[36..52], &k2);
-    assert_eq!(u32::from_le_bytes(c[52..56].try_into().unwrap()), 0);
-    assert_eq!(u64::from_le_bytes(c[56..64].try_into().unwrap()), 0x0102_0304);
+    assert_eq!(u32::from_le_bytes(c[52..56].try_into().unwrap()), 4, "key_id");
+    assert_eq!(u32::from_le_bytes(c[56..60].try_into().unwrap()), 0, "sta_id");
+    assert_eq!(u64::from_le_bytes(c[60..68].try_into().unwrap()), 0x0102_0304);
 }
 
 #[test]

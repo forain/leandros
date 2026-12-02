@@ -1295,7 +1295,7 @@ fi
 # initrd and the boot image only; the userland, the ports and the populated f2fs volumes of the copy are reused.
 for arch in "${ARCHS[@]}"; do
   if [[ "${KMOD_ONLY:-}" == "1" ]]; then
-    phase build_kernel build_kernel "$arch" || exit 1
+    phase build_kernel build_kernel "$arch"  # no `|| ...`: that context turns errexit off inside build_kernel (a failed cargo build then shipped the stale kernel with rc 0)
   else
     phase build_userland build_userland "$arch"
     phase build_doom build_doom "$arch"

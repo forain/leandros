@@ -2172,6 +2172,152 @@ unsafe fn crtc2_mode() -> i32 {
     failures
 }
 
+
+// ── lane lapmulti-cosmic: hotplug on the simulated external sinks ───────────
+// Needs `i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4` (suite i915hotplug): a 1080p
+// HDMI sink behind DDI-B (connector 0x101, pipe B) and a DP sink behind DDI-C (0x102, pipe C),
+// plugged by DRM_DEBUG_FAKE_HPD `ddi | event << 8` (0 unplug, 1 plug, 2 DP short pulse).
+unsafe fn hp_wait(hp: c_int) -> bool {
+    let mut buf = [0u8; 96];
+    let mut got = false;
+    for _ in 0..8 {
+        let mut p = pollfd { fd: hp, events: POLLIN, revents: 0 };
+        poll(&mut p, 1, 1000);
+        loop {
+            let r = read(hp, buf.as_mut_ptr() as *mut c_void, buf.len() - 1);
+            if r <= 0 { break; }
+            if r >= 18 && &buf[..11] == b"change card" && &buf[12..16] == b" drm" { got = true; }
+        }
+        if got { break; }
+    }
+    got
+}
+
+unsafe fn hp_drain(hp: c_int) { let mut b = [0u8; 96]; while read(hp, b.as_mut_ptr() as *mut c_void, 96) > 0 {} }
+
+/// (connection 1 connected / 2 disconnected, mode count) of extra connector `id`.
+unsafe fn hs_conn(fd: c_int, id: u32) -> (u32, u32) {
+    let mut modes: [DrmModeModeinfo; 4] = core::array::from_fn(|_| DrmModeModeinfo::default());
+    let mut c = DrmModeGetConnector::default();
+    c.connector_id = id; c.modes_ptr = modes.as_mut_ptr() as u64; c.count_modes = 4;
+    if ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut c as *mut _) != 0 { return (0, 0); }
+    (c.connection, c.count_modes)
+}
+
+unsafe fn hs_proc_has(needle: &[u8]) -> bool {
+    let f = open(b"/proc/i915\0".as_ptr(), O_RDONLY);
+    if f < 0 { return false; }
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    loop {
+        let r = read(f, buf.as_mut_ptr().add(n) as *mut c_void, 8192 - n);
+        if r <= 0 { break; }
+        n += r as usize;
+        if n >= 8192 { break; }
+    }
+    close(f);
+    mc_contains(&buf[..n], needle)
+}
+
+/// Prints the `extpipe:` line of /proc/i915 (diagnostics for a failed check).
+unsafe fn hs_proc_dump() {
+    let f = open(b"/proc/i915\0".as_ptr(), O_RDONLY);
+    if f < 0 { return; }
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    loop {
+        let r = read(f, buf.as_mut_ptr().add(n) as *mut c_void, 8192 - n);
+        if r <= 0 { break; }
+        n += r as usize;
+        if n >= 8192 { break; }
+    }
+    close(f);
+    let b = &buf[..n];
+    let Some(i) = (0..n.saturating_sub(8)).find(|&i| &b[i..i + 8] == b"extpipe:") else { puts(b"hs: no extpipe line\n\0".as_ptr()); return };
+    let e = (i..n).find(|&j| b[j] == b'\n').unwrap_or(n);
+    write(1, b[i..e].as_ptr() as *const c_void, e - i);
+    write(1, b"\n".as_ptr() as *const c_void, 1);
+}
+
+unsafe fn hs_link(fd: c_int, conn: u32) -> u64 {
+    let mut ids = [0u32; 24]; let mut vals = [0u64; 24];
+    let n = mc_props(fd, conn, 0xc0c0_c0c0, &mut ids, &mut vals);
+    (0..n).find(|&i| ids[i] == MC_P_LINK).map_or(99, |i| vals[i])
+}
+
+unsafe fn hotplug_sim() -> i32 {
+    let mut failures = 0i32;
+    let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let hp = open(b"/dev/input/hotplug\0".as_ptr(), O_RDONLY | 0o4000);
+    if fd < 0 || hp < 0 { puts(b"hotplug: open failed\n\0".as_ptr()); return 1; }
+    let fake = |ddi: usize, ev: usize| ioctl(fd, 0x100B as c_ulong, ddi | ev << 8) == 0;
+    const MS: u32 = C2_ALLOW_MODESET;
+    const FL: u32 = DRM_MODE_PAGE_FLIP_EVENT;
+    let blob = mc_blob(fd, 74250, 1280, 720);
+    let (_h0, fb0) = dumb_fb(fd, 1280, 720);
+    let (_h1, fb1) = dumb_fb(fd, 1280, 720);
+
+    // Cold: nothing plugged, both connectors known and disconnected.
+    if !report(b"HP_COLD", hs_conn(fd, 0x101).0 == 2 && hs_conn(fd, 0x102).0 == 2 && blob != 0 && fb0 != 0 && fb1 != 0) { failures += 1; }
+    hp_drain(hp);
+
+    // Plug HDMI (DDI-B): one uevent, HDMI-A-1 connected with modes, DP-2 untouched.
+    let ok = fake(1, 1) && hp_wait(hp);
+    let (c, m) = hs_conn(fd, 0x101);
+    if !report(b"HP_PLUG_HDMI", ok && c == 1 && m >= 1 && hs_conn(fd, 0x102).0 == 2 && hs_conn(fd, 0x100).0 == 2) { failures += 1; }
+    hp_drain(hp);
+    let ok = fake(2, 1) && hp_wait(hp);
+    let (c, m) = hs_conn(fd, 0x102);
+    if !report(b"HP_PLUG_DP", ok && c == 1 && m >= 1) { failures += 1; }
+    hp_drain(hp);
+
+    // Enable both: HDMI on CRTC 2 (pipe B), DP on CRTC 3 (pipe C), one atomic commit.
+    let mut a = Ab::new();
+    a.light(0x101, 2, blob).plane(32, 2, fb0, 1280, 720).light(0x102, 3, blob).plane(34, 3, fb1, 1280, 720);
+    let go = a.go(fd, MS | FL);
+    let ev = mc_events(fd, 2);
+    print_dec(b"hs: enable go=", go as u64); print_dec(b"hs: events=", ev as u64); hs_proc_dump();
+    let ok = go == 0 && ev == 0b110;
+    if !report(b"HP_ENABLE_BOTH", ok && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL") && hs_proc_has(b" dp 0x06x2")) { failures += 1; }
+
+    // DP short pulse with the link lost: retrained, link-status stays GOOD, pipe stays lit.
+    let ok = fake(2, 2);
+    usleep(600_000);
+    if !report(b"HP_DP_SHORT_PULSE", ok && hs_link(fd, 0x102) == 0 && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
+
+    // Unplug the lit HDMI sink: uevent + disconnected, the pipe stays until the compositor disables it.
+    hp_drain(hp);
+    let ok = fake(1, 0) && hp_wait(hp);
+    if !report(b"HP_UNPLUG_LIT", ok && hs_conn(fd, 0x101).0 == 2 && hs_proc_has(b"B DDI1/DPLL")) { failures += 1; }
+    let mut o = Ab::new();
+    o.off(0x101, 2).plane(32, 2, 0, 0, 0);
+    let go = o.go(fd, MS);
+    print_dec(b"hs: disable go=", go as u64); hs_proc_dump();
+    let ok = go == 0;
+    if !report(b"HP_DISABLE_FREES_PIPE", ok && hs_proc_has(b"B off") && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
+
+    // Replug the HDMI sink and light it on pipe C after the DP sink goes away.
+    hp_drain(hp);
+    let ok = fake(2, 0) && hp_wait(hp);
+    let mut o = Ab::new();
+    o.off(0x102, 3).plane(34, 3, 0, 0, 0);
+    let off_ok = o.go(fd, MS) == 0;
+    hp_drain(hp);
+    let plug = fake(1, 1) && hp_wait(hp);
+    let mut r = Ab::new();
+    r.light(0x101, 3, blob).plane(34, 3, fb0, 1280, 720);
+    let relit = r.go(fd, MS | FL) == 0 && mc_events(fd, 1) == 0b100;
+    if !report(b"HP_REPLUG_RELIGHT_C", ok && off_ok && plug && hs_conn(fd, 0x102).0 == 2 && relit && hs_proc_has(b"C DDI1/DPLL")) { failures += 1; }
+    let mut o = Ab::new();
+    o.off(0x101, 3).plane(34, 3, 0, 0, 0);
+    let ok = o.go(fd, MS) == 0;
+    if !report(b"HP_ALL_OFF", ok && hs_proc_has(b"B off C off") && hs_proc_has(b"PW2 0 ")) { failures += 1; }
+
+    print_dec(b"drmsmoke: failed=", failures as u64);
+    puts(b"--- drmsmoke done ---\n\0".as_ptr());
+    failures
+}
+
 // ── lane multicrtc: three CRTCs, per-CRTC events/vblank/fences, overlays, link props ──
 // Needs `i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3` (QEMU): pipes B (CRTC 2) and
 // C (CRTC 3), extra connectors 0x100 DP-1 / 0x101 HDMI-A-1 (DDI B) and 0x102 DP-2 / 0x103
@@ -2419,6 +2565,10 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         ok &= ioctl(fd, DRM_IOCTL_WAIT_VBLANK_MC, &mut w as *mut _) != 0;
         ok &= mc_vbl_refs_zero();
         if !report(b"VBLANK_PER_CRTC", ok) { failures += 1; }
+        let mut sf = 0u32;
+        for crtc in 1u32..4 { vbltest::seqtest(fd, crtc, &mut sf); }
+        failures += sf as i32;
+        if !report(b"SEQUENCE_PER_CRTC", mc_vbl_refs_zero()) { failures += 1; }
 
         // Overlay planes: listed, bound to their CRTC, shown/hidden through atomic, zpos immutable.
         let mut g = C2GetPlane { plane_id: 0x44, ..Default::default() };
@@ -2544,6 +2694,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         report(b"CONNECTOR_ENUM", ok);
         puts(b"--- drmsmoke done ---\n\0".as_ptr());
         return if ok { 0 } else { 1 };
+    }
+
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug-sim") {
+        return hotplug_sim();
     }
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--hotplug") {

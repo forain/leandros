@@ -185,13 +185,13 @@ pub fn add_sta_key_ccmp(sta_id: u8, offset: u8, key_idx: u8, key: &[u8; 16], mca
     b.done()
 }
 
-/// MGMT_MCAST_KEY (iwl_mvm_mgmt_mcast_key_cmd_v1, 64 bytes): the BIP-CMAC-128
+/// MGMT_MCAST_KEY (iwl_mvm_mgmt_mcast_key_cmd_v1, 68 bytes: ctrl_flags, igtk, k1, k2, key_id, sta_id, receive_seq_cnt): the BIP-CMAC-128
 /// IGTK `key` with id `key_id` (4 or 5) for the AP station, its CMAC subkeys
 /// `k1`/`k2` and the receive IPN (6 bytes, little endian in the low bits).
 pub fn igtk_cmd(sta_id: u8, key_id: u16, key: &[u8; 16], k1: &[u8; 16], k2: &[u8; 16], ipn: u64) -> Vec<u8> {
     let ctrl = STA_KEY_FLG_CCM as u32 | ((key_id as u32 & 3) << 8);
     let mut b = Buf::new();
-    b.u32(ctrl).bytes(key).bytes(k1).bytes(k2).u32(sta_id as u32).u64(ipn);
+    b.u32(ctrl).bytes(key).bytes(k1).bytes(k2).u32(key_id as u32).u32(sta_id as u32).u64(ipn);
     b.done()
 }
 

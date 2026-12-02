@@ -24,6 +24,7 @@ const DRM_IOCTL_MODE_SETCRTC: u32 = 0xC06864A2;
 const DRM_IOCTL_MODE_PAGE_FLIP: u32 = 0xC01864B0;
 const DRM_IOCTL_WAIT_VBLANK: u32 = 0xC018643A;
 const DRM_IOCTL_CRTC_GET_SEQUENCE: u32 = 0xC018643B;
+const DRM_IOCTL_CRTC_QUEUE_SEQUENCE: u32 = 0xC018643C;
 const DRM_IOCTL_VERSION: u32 = 0xC0406400;
 
 // ── K4: Mesa/GBM buffer + Smithay/libdrm KMS surface ─────────────────────────
@@ -552,6 +553,8 @@ const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 /// PAGE_FLIP and ATOMIC flag: flip at once, tearing allowed.
 const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
 pub(crate) const DRM_EVENT_VBLANK: u32 = 0x01;
+/// `struct drm_event_crtc_sequence`: user_data, time_ns, 64-bit sequence.
+pub(crate) const DRM_EVENT_CRTC_SEQUENCE: u32 = 0x03;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 
 // ── Virtio-GPU (virtgpu_drm.h) IOCTLs ────────────────────────────────────────
@@ -1084,6 +1087,9 @@ struct drm_wait_vblank { typ: u32, seq: u32, tv_sec: i64, tv_usec: i64 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct drm_crtc_get_sequence { crtc_id: u32, active: u32, sequence: u64, sequence_ns: i64 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct drm_crtc_queue_sequence { crtc_id: u32, flags: u32, sequence: u64, user_data: u64 }
 
 static WAIT_VBLANKS: AtomicU64 = AtomicU64::new(0);
 /// Software vblank period of a backend with no hardware counter.
@@ -5809,6 +5815,15 @@ pub(crate) fn ext_event_complete_typed(cookie: u32, ev_type: u32, seq: u32, ts_n
             HwEv::Pending { cookie: c, open_id, crtc_id, user_data, out, silent } if c == cookie => (open_id, crtc_id, user_data, out, silent),
             _ => return,
         };
+        let mut blob = [0u8; 32];
+        if ev_type == DRM_EVENT_CRTC_SEQUENCE {
+            // struct drm_event_crtc_sequence { header, user_data, time_ns, sequence }
+            blob[0..4].copy_from_slice(&ev_type.to_le_bytes());
+            blob[4..8].copy_from_slice(&32u32.to_le_bytes());
+            blob[8..16].copy_from_slice(&user_data.to_le_bytes());
+            blob[16..24].copy_from_slice(&(ts_ns as i64).to_le_bytes());
+            blob[24..32].copy_from_slice(&(seq as u64).to_le_bytes());
+        } else {
         let ev = drm_event_vblank {
             ev_type,
             length: 32,
@@ -5818,8 +5833,8 @@ pub(crate) fn ext_event_complete_typed(cookie: u32, ev_type: u32, seq: u32, ts_n
             sequence: seq,
             crtc_id,
         };
-        let mut blob = [0u8; 32];
         unsafe { ptr::copy_nonoverlapping(&ev as *const _ as *const u8, blob.as_mut_ptr(), 32); }
+        }
         let seq_no = HW_DONE_SEQ.fetch_add(1, Ordering::Relaxed);
         t[i - 1] = HwEv::Done { seq: seq_no, open_id, queued_ns: unsafe { arch_monotonic_ns() }, blob, out, silent };
         HW_DONE_N.fetch_add(1, Ordering::Release);
@@ -6814,7 +6829,7 @@ impl DrmDeviceInterface {
             0x1008 => Self::handle_gpu_irq_stats(arg),
             0x1009 => Self::handle_gpu_park_spin(arg),
             0x100A => Self::handle_ctx_drain_us(arg),
-            0x100B => Self::handle_fake_hpd(),
+            0x100B => Self::handle_fake_hpd(arg),
             // No device lock: the handler reads no device state, and a backend's
             // token check takes its own STATE lock (L1.14 per-open check).
             0x1007 => self.handle_ioctl_mmap(arg, open_id),
@@ -6863,6 +6878,7 @@ impl DrmDeviceInterface {
             DRM_IOCTL_GET_CAP => self.std_handle_get_cap(arg),
             DRM_IOCTL_WAIT_VBLANK => Self::std_wait_vblank(arg, open_id),
             DRM_IOCTL_CRTC_GET_SEQUENCE => Self::std_crtc_get_sequence(arg),
+            DRM_IOCTL_CRTC_QUEUE_SEQUENCE => Self::std_crtc_queue_sequence(arg, open_id),
             DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg),
             DRM_IOCTL_SET_MASTER => master_set(open_id),
             DRM_IOCTL_DROP_MASTER => master_drop(open_id),
@@ -7353,8 +7369,14 @@ impl DrmDeviceInterface {
 
     /// LeandrOS 0x100B: queue a DRM `change` uevent on /dev/input/hotplug, the
     /// same record the i915 HPD thread sends (DRM_DEBUG_FAKE_HPD). Root only; test hook.
-    fn handle_fake_hpd() -> Result<usize, DriverError> {
+    /// With a nonzero `arg` (`ddi | event << 8`, ddi 1 = B, 2 = C; event 0 unplug,
+    /// 1 plug, 2 DP short pulse) the driver's simulated sink is toggled and its HPD
+    /// thread runs the whole reprobe -> uevent path; no record is queued here.
+    fn handle_fake_hpd(arg: usize) -> Result<usize, DriverError> {
         if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Err(DriverError::Access); }
+        if arg != 0 {
+            return if crate::gpu_kms::fake_hpd((arg & 0xff) as u32, ((arg >> 8) & 0xff) as u32) { Ok(0) } else { Err(DriverError::NotFound) };
+        }
         evdev_server::hp_drm_change(0);
         Ok(0)
     }
@@ -8042,17 +8064,55 @@ impl DrmDeviceInterface {
         Ok(0)
     }
 
-    /// DRM_IOCTL_CRTC_GET_SEQUENCE: the counter now and its time, no wait.
+    /// CRTC index of a CRTC object id with a working vblank (Linux: EINVAL for an unknown
+    /// or inactive CRTC, which has no vblank).
+    fn seq_crtc(crtc_id: u32) -> Result<usize, DriverError> {
+        let ci = match crtc_id { DRM_CRTC_ID => 0, DRM_CRTC2_ID => 1, DRM_CRTC3_ID => 2, _ => return Err(DriverError::InvalidParameter) };
+        if ci > 0 && !vbl_extra_ok(ci) { return Err(DriverError::InvalidParameter); }
+        Ok(ci)
+    }
+
+    /// DRM_IOCTL_CRTC_GET_SEQUENCE (`drm_crtc_get_sequence_ioctl`): the counter now and the
+    /// time of its vblank, no wait. The vblank reference is held for the read.
     fn std_crtc_get_sequence(arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let mut s = uread::<drm_crtc_get_sequence>(arg)?;
-        let ci = match s.crtc_id { DRM_CRTC_ID => 0, DRM_CRTC2_ID => 1, DRM_CRTC3_ID => 2, _ => return Err(DriverError::InvalidParameter) };
-        if ci > 0 && !vbl_extra_ok(ci) { return Err(DriverError::InvalidParameter); }
-        let (c, ts) = crate::drm_vblank::src_now(ci);
+        let ci = Self::seq_crtc(s.crtc_id)?;
+        crate::drm_vblank::get(ci)?;
+        let (c, ts) = crate::drm_vblank::now(ci);
+        crate::drm_vblank::put(ci);
         s.active = 1;
         s.sequence = c as u64;
         s.sequence_ns = ts as i64;
         uwrite(arg, &s)?;
+        Ok(0)
+    }
+
+    /// DRM_IOCTL_CRTC_QUEUE_SEQUENCE (`drm_crtc_queue_sequence_ioctl`): queue a
+    /// DRM_EVENT_CRTC_SEQUENCE (with `user_data`) for when the counter reaches the sequence;
+    /// RELATIVE adds the current count, NEXT_ON_MISS moves a missed target to the next
+    /// vblank. The reply carries the sequence the event is queued for. The vblank reference
+    /// stays with the event until it is delivered or the open closes.
+    fn std_crtc_queue_sequence(arg: usize, open_id: u32) -> Result<usize, DriverError> {
+        const RELATIVE: u32 = 1;
+        const NEXT_ON_MISS: u32 = 2;
+        if arg == 0 { return Err(DriverError::InvalidParameter); }
+        let mut q = uread::<drm_crtc_queue_sequence>(arg)?;
+        if q.flags & !(RELATIVE | NEXT_ON_MISS) != 0 { return Err(DriverError::InvalidParameter); }
+        let ci = Self::seq_crtc(q.crtc_id)?;
+        use crate::drm_vblank as vbl;
+        vbl::get(ci)?;
+        let (cur, _) = vbl::now(ci);
+        let cur64 = cur as u64;
+        let mut target = if q.flags & RELATIVE != 0 { cur64.wrapping_add(q.sequence) } else { q.sequence };
+        if q.flags & NEXT_ON_MISS != 0 && cur64.wrapping_sub(target) < (1u64 << 63) {
+            // target <= cur (missed): Linux `(req_seq - current_seq) > U64_MAX / 2`
+            target = cur64.wrapping_add(1);
+        }
+        let r = vbl::queue_seq_event(ci, open_id, q.user_data, target as u32);
+        if r.is_err() { vbl::put(ci); r?; }
+        q.sequence = target;
+        uwrite(arg, &q)?;
         Ok(0)
     }
 
