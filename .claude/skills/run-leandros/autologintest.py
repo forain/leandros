@@ -76,12 +76,26 @@ def wait_ps(pred, secs, step=10):
     return False, ps
 
 
+def serial_evidence():
+    """On a failed serial login: the filtered tail of the guest console."""
+    try:
+        import driver
+        t = open(driver.SERIAL_FULL_LOG, "rb").read()[-60000:]
+        t = driver._strip_ansi(t).decode(errors="replace")
+        keep = [l for l in t.splitlines() if re.search(r"login|Password|greetd|GREETER|getty|cosmic-session|initial|panic|PAM|session|EXEC|unable|exit|spawn", l)
+                and not re.search(r"FORK|MMAP|pcache|fslock", l)]
+        cb.log("serial-evidence", " || ".join(keep[-25:])[:3000])
+    except Exception as e:
+        cb.log("serial-evidence failed", e)
+
+
 def relogin():
     for t in range(4):
         r = cb.drv("login", "root", "root", "120", timeout=400)
         cb.log("login", t, r[-80:].replace("\n", " | "))
         if "ERROR" not in r:
             break
+        serial_evidence()
         time.sleep(15)
     cb.SER = cb.Serial()
 
