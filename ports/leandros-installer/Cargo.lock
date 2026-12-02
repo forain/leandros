@@ -2414,6 +2414,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "instsetup"
+version = "0.1.0"
+
+[[package]]
 name = "intl-memoizer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2650,6 +2654,8 @@ name = "leandros-installer"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "instsetup",
+ "jiff",
  "libc",
  "libcosmic",
  "serde_json",
