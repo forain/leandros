@@ -18,8 +18,13 @@ One virgl boot of the image, several phases (arch from LEANDROS_TEST_ARCH):
     CS_REPO=<repo> CS_OUT=<dir> LEANDROS_RUN_ID=x LEANDROS_VNC_PORT=59xx python3 autologintest.py
 """
 import base64, os, re, subprocess, sys, time
-R = os.environ["CS_REPO"]
-OUT = os.environ["CS_OUT"]
+HERE = os.path.dirname(os.path.abspath(__file__))
+R = os.environ.setdefault("CS_REPO", os.path.abspath(os.path.join(HERE, "..", "..", "..")))
+_arch = os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
+OUT = os.environ.setdefault("CS_OUT", os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"autologin-{_arch}"))
+os.makedirs(OUT, exist_ok=True)
+os.environ["LEANDROS_RUN_ID"] = os.environ.get("LEANDROS_RUN_ID", "autologin") + "-autologin"
+os.environ["LEANDROS_TEST_ARCH"] = _arch
 sys.path.insert(0, R + "/.claude/skills/run-leandros")
 import importlib.util
 spec = importlib.util.spec_from_file_location("cb", R + "/.claude/skills/run-leandros/coldstart-bench.py")
