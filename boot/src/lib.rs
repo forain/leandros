@@ -217,7 +217,7 @@ pub fn fw_ram_note(base: u64, len: u64) {
 /// The recorded ranges (base, end), for the kexec FDT builder.
 pub fn fw_ram_ranges() -> &'static [(u64, u64)] {
     let n = FW_RAM_N.load(core::sync::atomic::Ordering::Relaxed);
-    unsafe { &(*core::ptr::addr_of!(FW_RAM))[..n] }
+    unsafe { &(&(*core::ptr::addr_of!(FW_RAM)))[..n] }
 }
 
 /// True if any byte of `[base, base+len)` is firmware-described RAM.
