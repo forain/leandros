@@ -121,7 +121,7 @@ LI=/tmp/leandros-install
 PWH="$(openssl passwd -6 -salt abcdefgh12345678 'correct horse')"
 mkhash() { r "umask 077; printf '%s\\n' '$PWH' > /tmp/pw.hash"; }
 mkhash
-r "$LI install --mode dualboot --use-free --target /dev/nvme0n1 --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Berlin" > "$WORK/install.log" || { tail -5 "$WORK/install.log"; fail "free install failed"; }
+r "$LI install --mode dualboot --use-free --target /dev/nvme0n1 --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Berlin --keep-root-password" > "$WORK/install.log" || { tail -5 "$WORK/install.log"; fail "free install failed"; }
 DONE="$(grep '"ev":"done"' "$WORK/install.log" | tail -1)"; [ -n "$DONE" ] || fail "no done event"
 ROOT_PU=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['root_partuuid'])" "$DONE")
 ok "installed (root PARTUUID $ROOT_PU)"
@@ -184,12 +184,12 @@ grep -q '"mode":"reinstall"' "$WORK/dry.log" && grep -q '"action":"keep"' "$WORK
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --json; echo rc=\$?" | grep -q 'rc=1' && ok "refused without --yes" || fail "ran without --yes"
 # Different account over the kept home: refused before any write (design: "username cannot change while keeping home").
 mkhash
-r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user bob --password-hash-file /tmp/pw.hash; echo rc=\$?" > "$WORK/bob.log"
+r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user bob --password-hash-file /tmp/pw.hash --keep-root-password; echo rc=\$?" > "$WORK/bob.log"
 grep -q 'rc=1' "$WORK/bob.log" || { tail -4 "$WORK/bob.log"; fail "reinstall --user bob was not refused"; }
 grep -q 'username cannot change while keeping home' "$WORK/bob.log" || { tail -4 "$WORK/bob.log"; fail "bob refusal lacks the documented message"; }
 grep -q '"ev":"done"\|"name":"backup"' "$WORK/bob.log" && fail "bob refusal came after the write started"
 ok "reinstall --user bob over the kept alice home refused: username cannot change while keeping home"
-r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Paris" > "$WORK/reinstall.log" || { tail -5 "$WORK/reinstall.log"; fail "reinstall failed"; }
+r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json --user alice --password-hash-file /tmp/pw.hash --timezone Europe/Paris --keep-root-password" > "$WORK/reinstall.log" || { tail -5 "$WORK/reinstall.log"; fail "reinstall failed"; }
 DONE2="$(grep '"ev":"done"' "$WORK/reinstall.log" | tail -1)"; [ -n "$DONE2" ] || { tail -3 "$WORK/reinstall.log"; fail "no done event"; }
 for s in backup boot log root verify esp; do grep -q "\"name\":\"$s\",\"pct\":100" "$WORK/reinstall.log" || fail "step $s did not finish"; done
 grep -q '"name":"gpt"' "$WORK/reinstall.log" && fail "a gpt step ran"
