@@ -686,12 +686,12 @@ fn hpd_thread(debounce_ms: u64) {
             if !FAKE.load(Ordering::Relaxed) {
                 let low = (1..4u32).filter(|d| ddis & (1 << d) != 0 && live_bits(&m) & (1 << (20 + d)) == 0).fold(0u32, |a, d| a | 1 << d);
                 if low != 0 {
-                    let settle = opt("i915.hpd_settle_ms").unwrap_or(2500).min(10000);
+                    let settle = opt("i915.hpd_settle_ms").unwrap_or(4000).min(10000);
                     crate::kenv::sched::kthread::msleep(settle);
                     let now = live_bits(&m);
                     for d in 1..4u32 {
                         if low & (1 << d) != 0 && now & (1 << (20 + d)) != 0 {
-                            ilog!("outputs: hpd DDI-{} dropped and came back within {} ms: not an unplug", (b'A' + d as u8) as char, settle + debounce_ms);
+                            ilog!("outputs: hpd drop absorbed: DDI-{} dropped and came back within {} ms, not an unplug", (b'A' + d as u8) as char, settle + debounce_ms);
                             ddis &= !(1 << d);
                         }
                     }
