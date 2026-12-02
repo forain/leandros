@@ -236,6 +236,7 @@ fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
             let mut x = 0u32;
             let mut f1 = 0;
             while now_ns().wrapping_sub(t0) < 10_000_000_000 {
+                if REAL_CUR.lock()[ddi as usize - 1].is_some() { ilog!("pipeb: {}{}: a client took the pipe over; self-test scanout released", kind, ddi); break; }
                 x = (x + 8) % (tm.hd - 64);
                 draw(va, tm.hd, tm.vd, pitch, x);
                 super::kms::flush_for_display(phys as u64, size);
@@ -246,7 +247,7 @@ fn ext_selftest(m: &Mmio, ddi: u8, dp: bool) {
             let f10 = f(ddi as u32).wrapping_sub(f0);
             ilog!("pipeb: {}{}: frames +{} at 1 s, +{} at 10 s; pipe A underruns {}", kind, ddi, f1, f10, super::kms::underruns() - u0);
             let u = super::kms::underruns();
-            EXT.lock().disable_pipe(&g, ddi as u32);
+            if REAL_CUR.lock()[ddi as usize - 1].is_none() { EXT.lock().disable_pipe(&g, ddi as u32); }
             ilog!("pipeb: {}{}: off, A underruns {} total; {}", kind, ddi, u, g.violations().len());
         }
     }
@@ -596,7 +597,18 @@ fn black_surf(size: u64) -> Option<u32> {
 pub(super) fn real_flip(pipe: u32, token: u32) {
     let m = super::kms::mmio();
     if m.va == 0 { return; }
-    m.w(0x7019C + 0x1000 * pipe, token << 12);
+    // `token` is the backend framebuffer token (1-based slot), not an address: program the
+    // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
+    // then PLANE_SURF last, which arms the others.
+    let Some((surf, pitch, fw, fh)) = super::kms::ext_flip_prep(token) else { return };
+    let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
+    let (w, h) = (fw.min(mw), fh.min(mh));
+    if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
+    let base = 0x70000 + 0x1000 * pipe;
+    m.w(base + 0x188, pitch / 64);
+    m.w(base + 0x190, (h - 1) << 16 | (w - 1));
+    m.w(base + 0x1A4, 0);
+    m.w(base + 0x19C, surf);
 }
 
 fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
@@ -647,6 +659,8 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     for pipe in 0..2 {
         let Some((conn, t)) = cfg[pipe] else { continue };
         if cur[pipe].is_some() { continue; }
+        // The boot console / self-test owns this pipe: the first client commit takes it over.
+        if x.ports[pipe].is_some() { ilog!("drm: extpipe: pipe {} handed from the boot scanout to the client", pipe + 1); x.disable_pipe(&g, pipe as u32 + 1); }
         let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
         match r {

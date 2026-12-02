@@ -2204,6 +2204,24 @@ unsafe fn hs_conn(fd: c_int, id: u32) -> (u32, u32) {
     (c.connection, c.count_modes)
 }
 
+/// Does extra connector `id` offer `w`x`h`@`hz` among its modes (up to 16), and which is first?
+unsafe fn hs_modes(fd: c_int, id: u32, w: u16, h: u16, hz: u32) -> (bool, u32, u16, u16) {
+    let mut modes: [DrmModeModeinfo; 16] = core::array::from_fn(|_| DrmModeModeinfo::default());
+    let mut c = DrmModeGetConnector::default();
+    c.connector_id = id; c.modes_ptr = modes.as_mut_ptr() as u64; c.count_modes = 16;
+    if ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut c as *mut _) != 0 { return (false, 0, 0, 0); }
+    let n = (c.count_modes as usize).min(16);
+    let has = modes[..n].iter().any(|m| m.hdisplay == w && m.vdisplay == h && m.vrefresh == hz);
+    (has, c.count_modes, modes[0].hdisplay, modes[0].vdisplay)
+}
+
+/// possible_crtcs of the encoder of extra connector `id` (0x100 + i -> encoder 0x180 + i).
+unsafe fn hs_possible(fd: c_int, id: u32) -> u32 {
+    let mut e = DrmModeGetEncoderL { encoder_id: 0x180 + (id - 0x100), ..Default::default() };
+    if ioctl(fd, DRM_IOCTL_MODE_GETENCODER_L, &mut e as *mut _) != 0 { return 0xFFFF; }
+    e.possible_crtcs
+}
+
 unsafe fn hs_proc_has(needle: &[u8]) -> bool {
     let f = open(b"/proc/i915\0".as_ptr(), O_RDONLY);
     if f < 0 { return false; }
@@ -2270,6 +2288,37 @@ unsafe fn hotplug_sim() -> i32 {
     let (c, m) = hs_conn(fd, 0x102);
     if !report(b"HP_PLUG_DP", ok && c == 1 && m >= 1) { failures += 1; }
     hp_drain(hp);
+
+    // The HDMI sink has a 2-block EDID (base DTD 3840x2160@594 MHz over the HDMI limit, CEA VICs
+    // 16/4/3/95): 1080p60 is offered, the 4K30 mode leads (highest resolution that fits), the
+    // encoder can drive pipes B and C, and a client modeset to 1080p60 on CRTC 2 lights.
+    let (has1080, nm, f_w, f_h) = hs_modes(fd, 0x101, 1920, 1080, 60);
+    print_dec(b"hs: hdmi modes=", nm as u64);
+    if !report(b"HP_EDID_MODES", has1080 && nm == 4 && f_w == 3840 && f_h == 2160) { failures += 1; }
+    if !report(b"HP_POSSIBLE_CRTCS", hs_possible(fd, 0x101) == 0b110 && hs_possible(fd, 0x102) == 0b110) { failures += 1; }
+    let blob1080 = mc_blob(fd, 148500, 1920, 1080);
+    let (_h2, fb1080) = dumb_fb(fd, 1920, 1080);
+    let mut l = Ab::new();
+    l.light(0x101, 2, blob1080).plane(32, 2, fb1080, 1920, 1080);
+    let go = l.go(fd, MS | FL);
+    let ev = mc_events(fd, 1);
+    let ok = go == 0 && ev == 0b010 && hs_proc_has(b"B DDI1/DPLL");
+    let mut o1080 = Ab::new();
+    o1080.off(0x101, 2).plane(32, 2, 0, 0, 0);
+    let off_ok = o1080.go(fd, MS) == 0;
+    if !report(b"HP_LIGHT_1080P", blob1080 != 0 && fb1080 != 0 && ok && off_ok && hs_proc_has(b"B off")) { failures += 1; }
+
+    // The boot console's buffer problem: a framebuffer smaller than the mode (a 1280x720 console on
+    // a 1080p / 4K sink) is refused, the pipe stays dark (Linux drm_atomic_plane_check: source
+    // rectangle outside the fb); the 4K30 preferred mode is no exception.
+    let blob4k = mc_blob(fd, 297000, 3840, 2160);
+    let mut small = Ab::new();
+    small.light(0x101, 2, blob1080).plane(32, 2, fb0, 1920, 1080);
+    let r1 = small.go(fd, MS | FL);
+    let mut small4 = Ab::new();
+    small4.light(0x101, 2, blob4k).plane(32, 2, fb1080, 3840, 2160);
+    let r2 = small4.go(fd, MS | FL);
+    if !report(b"HP_FB_TOO_SMALL", blob4k != 0 && r1 != 0 && r2 != 0 && hs_proc_has(b"B off")) { failures += 1; }
 
     // Enable both: HDMI on CRTC 2 (pipe B), DP on CRTC 3 (pipe C), one atomic commit.
     let mut a = Ab::new();

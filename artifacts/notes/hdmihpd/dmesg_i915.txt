@@ -1,0 +1,16 @@
+[    0.859234] ACPI: bus type drm_connector registered
+[    0.875320] simple-framebuffer simple-framebuffer.0: [drm] Registered 1 planes with drm panic
+[    0.875328] [drm] Initialized simpledrm 1.0.0 for simple-framebuffer.0 on minor 0
+[    0.877169] simple-framebuffer simple-framebuffer.0: [drm] fb0: simpledrmdrmfb frame buffer device
+[    3.996453] systemd[1]: Load Kernel Module drm skipped, unmet condition check ConditionKernelModuleLoaded=!drm
+[    5.478009] i915 0000:00:02.0: [drm] Found kabylake (device ID 5917) integrated display version 9.00 stepping C0
+[    5.513246] i915 0000:00:02.0: vgaarb: deactivate vga console
+[    5.532007] i915 0000:00:02.0: [drm] Finished loading DMC firmware i915/kbl_dmc_ver1_04.bin (v1.4)
+[    5.573239] i915 0000:00:02.0: vgaarb: VGA decodes changed: olddecodes=io+mem,decodes=io:owns=io+mem
+[    5.575400] mei_hdcp 0000:00:16.0-b638ab7e-94e2-4ea2-a552-d1c54b627f04: bound 0000:00:02.0 (ops i915_hdcp_ops [i915])
+[    5.591014] i915 0000:00:02.0: [drm] Registered 3 planes with drm panic
+[    5.620899] [drm] Initialized i915 1.6.0 for 0000:00:02.0 on minor 1
+[    7.056624] i915 0000:00:02.0: [drm] Allocating fbdev: Stolen memory not preferred.
+[    7.056683] snd_hda_intel 0000:00:1f.3: bound 0000:00:02.0 (ops intel_audio_component_bind_ops [i915])
+[    7.064125] fbcon: i915drmfb (fb0) is primary device
+[    8.311014] i915 0000:00:02.0: [drm] fb0: i915drmfb frame buffer device

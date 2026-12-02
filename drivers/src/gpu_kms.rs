@@ -270,7 +270,7 @@ pub struct KmsConnInfo {
     pub connected: bool,
     pub mm_w: u32,
     pub mm_h: u32,
-    pub modes: [KmsTiming; 4],
+    pub modes: [KmsTiming; 32],
     pub nmodes: usize,
     /// EDID block 0 as read over DDC/AUX (`[[u8; 16]; 8]` = 128 bytes, kept
     /// nested so `Default` derives); `edid_len` 0 = none / invalid.
