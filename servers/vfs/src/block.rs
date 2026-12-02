@@ -96,6 +96,10 @@ pub struct DiskOps {
     pub read_blocks: fn(usize, u64, &mut [u8]) -> bool,
     /// Write exactly one 4096-byte block.
     pub write_block: fn(usize, u64, &[u8]) -> bool,
+    /// Write `buf.len() / 4096` contiguous blocks from block `blk` as one
+    /// backend call (`buf.len()` a non-zero multiple of 4096): the driver
+    /// issues large requests instead of one per block.
+    pub write_blocks: fn(usize, u64, &[u8]) -> bool,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
     /// Changes whenever a backend entry is removed (an unplugged USB disk).
@@ -661,6 +665,14 @@ fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
         let blk = abs / DISK_BLOCK as u64;
         let within = (abs % DISK_BLOCK as u64) as usize;
         let left = buf.len() - done;
+        if within == 0 && left >= DISK_BLOCK {
+            // Aligned run: one multi-block write (a per-block loop cost one
+            // virtio-blk round trip, with its IRQ park, per 4 KiB).
+            let nblk = left / DISK_BLOCK;
+            if !(o.write_blocks)(idx, blk, &buf[done..done + nblk * DISK_BLOCK]) { return false; }
+            done += nblk * DISK_BLOCK;
+            continue;
+        }
         let mut tmp = alloc::vec![0u8; DISK_BLOCK];
         let n = (DISK_BLOCK - within).min(left);
         if !(within == 0 && n == DISK_BLOCK) {

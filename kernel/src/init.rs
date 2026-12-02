@@ -261,6 +261,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
             Err(_) => false,
         },
+        write_blocks: |i, blk, buf| drivers::blkdev::write_blocks(i, blk, buf),
         flush: |i| drivers::blkdev::flush(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
