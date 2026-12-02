@@ -132,9 +132,9 @@ use_loader "$IMG" leandros.conf
 boot_vm inst --boot-disk="$IMG,nvme"
 r 'mount | grep -q " /home " && echo HOMEMNT' | grep -q HOMEMNT || fail "/home is not a mount in the installed system"
 r 'echo reinstall-keep > /home/keep.txt && sync && cat /home/keep.txt' | grep -q reinstall-keep || fail "write /home/keep.txt"
+r 'echo alice-keep > /home/alice/keep.txt && chown 1000:1000 /home/alice/keep.txt && sync && stat -c "%u %g" /home/alice/keep.txt' | grep -q '^1000 1000' || fail "write /home/alice/keep.txt"
 stop_vm
 use_loader "$IMG" orig
-r 'echo alice-keep > /home/alice/keep.txt && chown 1000:1000 /home/alice/keep.txt && sync && stat -c "%u %g" /home/alice/keep.txt' | grep -q '^1000 1000' || fail "write /home/alice/keep.txt"
 ok "home file written"
 
 echo "== phase 3: damage the installed root, snapshot the rest"
