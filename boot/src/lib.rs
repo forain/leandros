@@ -188,6 +188,46 @@ impl BootInfo {
     }
 }
 
+// ── Firmware RAM table (/dev/mem STRICT_DEVMEM) ─────────────────────────────
+// Every range the firmware describes as RAM, recorded BEFORE sanitizing and
+// before any reservation is carved out: DT /memory nodes (aarch64) and
+// Limine usable / bootloader-reclaimable / kernel+modules entries. Reserved
+// holes inside RAM (armstub, memreserve, kernel image, initrd) stay RAM here,
+// as Linux's page_is_ram (memblock.memory, not memblock.reserved).
+const FW_RAM_MAX: usize = 128;
+static mut FW_RAM: [(u64, u64); FW_RAM_MAX] = [(0, 0); FW_RAM_MAX];
+static FW_RAM_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Record `[base, base+len)` as firmware-described RAM (early boot only).
+pub fn fw_ram_note(base: u64, len: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if len == 0 { return; }
+    let end = base.saturating_add(len);
+    let n = FW_RAM_N.load(Relaxed);
+    unsafe {
+        let t = &mut *core::ptr::addr_of_mut!(FW_RAM);
+        if t[..n].iter().any(|&(s, e)| s <= base && end <= e) { return; }
+        if n > 0 && t[n - 1].1 == base { t[n - 1].1 = end; return; }
+        if n == FW_RAM_MAX { t[n - 1].1 = t[n - 1].1.max(end); return; } // errs towards RAM
+        t[n] = (base, end);
+    }
+    FW_RAM_N.store(n + 1, Relaxed);
+}
+
+/// The recorded ranges (base, end), for the kexec FDT builder.
+pub fn fw_ram_ranges() -> &'static [(u64, u64)] {
+    let n = FW_RAM_N.load(core::sync::atomic::Ordering::Relaxed);
+    unsafe { &(&(*core::ptr::addr_of!(FW_RAM)))[..n] }
+}
+
+/// True if any byte of `[base, base+len)` is firmware-described RAM.
+pub fn fw_ram_overlaps(base: u64, len: u64) -> bool {
+    let end = base.saturating_add(len.max(1));
+    let n = FW_RAM_N.load(core::sync::atomic::Ordering::Relaxed);
+    let t = unsafe { &*core::ptr::addr_of!(FW_RAM) };
+    t[..n].iter().any(|&(s, e)| base < e && s < end)
+}
+
 // ── Memory map sanitizing (lane fbmm) ────────────────────────────────────────
 
 /// Room for a whole sanitized map plus extra entries (the kernel re-runs the

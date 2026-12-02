@@ -306,6 +306,7 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                                 let base = if address_cells == 2 { be64(data_ptr.add(off)) } else { be32(data_ptr.add(off)) as u64 };
                                 let size_off = off + address_cells as usize * 4;
                                 let size = if size_cells == 2 { be64(data_ptr.add(size_off)) } else { be32(data_ptr.add(size_off)) as u64 };
+                                super::fw_ram_note(base, size);
                                 unsafe {
                                     MM[mm_idx] = MemoryRegion { base, length: size, kind: MemoryType::Available };
                                     mm_idx += 1;
@@ -320,6 +321,13 @@ pub unsafe fn parse(dtb_phys: usize) -> BootInfo {
                     }
                     b"leandros,kexec-prevlog" if in_chosen && data_len >= 16 => {
                         super::set_kexec_prevlog(be64(data_ptr), be64(data_ptr.add(8)));
+                    }
+                    b"leandros,fw-ram" if in_chosen && data_len >= 16 => {
+                        let mut o = 0;
+                        while o + 16 <= data_len {
+                            super::fw_ram_note(be64(data_ptr.add(o)), be64(data_ptr.add(o + 8)));
+                            o += 16;
+                        }
                     }
                     b"leandros,kexec-ap-mailbox" if in_chosen && data_len >= 8 => {
                         KEXEC_AP_MAILBOX.store(be64(data_ptr), core::sync::atomic::Ordering::Relaxed);

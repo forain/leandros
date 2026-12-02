@@ -3138,8 +3138,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // /dev/mem (STRICT_DEVMEM): the offset IS the physical address; RAM is EPERM.
     let mut devmem_map = false;
     if let Some(vfs::VnodeKind::DevMem { .. }) = kind {
-        if off == 0 || off & 0xfff != 0 { return -22; }
-        if mm::buddy::is_ram(off, len) { return -1; } // EPERM
+        if off & 0xfff != 0 { return -22; }
+        if mm::buddy::is_devmem_ram(off, len) { return -1; } // EPERM
+        if off == 0 { return -22; }
         phys_addr = off;
         devmem_map = true;
     }
