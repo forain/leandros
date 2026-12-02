@@ -82,9 +82,20 @@ def relogin():
 
 
 def guest_file(path):
-    out = cb.SER.cmd(f"echo BEGINB64; base64 -w0 {path}; echo; echo ENDB64", 30, wait=r"\nENDB64")
-    m = re.search(r"BEGINB64\s*\n([A-Za-z0-9+/=]*)\s*\n", out)
-    return base64.b64decode(m.group(1)) if m else b""
+    """File contents from the guest; short tagged base64 lines survive the kernel log
+    that shares the serial console, and the byte count is checked (retried)."""
+    for _ in range(4):
+        out = cb.SER.cmd(f'echo BEGINB64; base64 -w48 {path} | while read l; do echo "B:$l;"; done; '
+                         f'echo "SIZE:$(wc -c < {path});"; echo ENDB64', 40, wait=r"\nENDB64")
+        lines = re.findall(r"^B:([A-Za-z0-9+/=]+);", out, re.M)
+        sz = re.search(r"^SIZE:\s*(\d+);", out, re.M)
+        try:
+            data = base64.b64decode("".join(lines))
+        except Exception:
+            continue
+        if sz and len(data) == int(sz.group(1)):
+            return data
+    return b""
 
 
 def push_file(data, path):
