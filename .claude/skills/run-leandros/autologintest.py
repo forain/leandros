@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""autologintest.py -- greetd autologin (lane instsetup-autologin).
+
+One virgl boot of the image, several phases (arch from LEANDROS_TEST_ARCH):
+  1 default   no [initial_session] in /etc/greetd/greetd.conf; the boot reaches the
+              greeter (cosmic-greeter runs as the greeter account), no session of
+              the user runs: autologin is OFF by default.
+  2 enable    copy /etc/{passwd,group,shadow,subuid,subgid,greetd/greetd.conf} out,
+              rename leandro -> alice and add [initial_session] with lib/instsetup
+              (ports/greetd/test/autologin-acct), move /home/leandro, write back,
+              reboot.
+  3 autologin the boot goes straight to the desktop: cosmic-comp + cosmic-panel +
+              cosmic-session run as alice (uid 1000) with USER=alice and no greeter
+              process ever started.
+  4 logout    cosmic-session is terminated; the greeter comes back (cosmic-greeter
+              as the greeter account), alice's session processes are gone, greetd is
+              the same process and does not start another autologin session.
+    CS_REPO=<repo> CS_OUT=<dir> LEANDROS_RUN_ID=x LEANDROS_VNC_PORT=59xx python3 autologintest.py
+"""
+import base64, os, re, subprocess, sys, time
+R = os.environ["CS_REPO"]
+OUT = os.environ["CS_OUT"]
+sys.path.insert(0, R + "/.claude/skills/run-leandros")
+import importlib.util
+spec = importlib.util.spec_from_file_location("cb", R + "/.claude/skills/run-leandros/coldstart-bench.py")
+cb = importlib.util.module_from_spec(spec); spec.loader.exec_module(cb)
+
+# The exact session command: what the greeter's session launches today
+# (ports/greetd/data/cosmic.desktop Exec=, userland/greetdlogin FALLBACK_CMD).
+CMD = "/bin/sh /bin/start-cosmic-leandros"
+NEW = "alice"
+OLD = "leandro"
+ETC = ["passwd", "group", "shadow", "subuid", "subgid"]
+ok = True
+
+
+def check(name, cond, detail=""):
+    global ok
+    cb.log(("PASS " if cond else "FAIL ") + name, detail)
+    if not cond:
+        ok = False
+    return cond
+
+
+def procs():
+    """[(comm, uid)] of every process, read in the guest."""
+    out = cb.SER.cmd('for p in /proc/[0-9]*; do c=$(cat $p/comm 2>/dev/null); while read k v r; do '
+                     '[ "$k" = Uid: ] && echo "PROC $c $v ${p#/proc/}"; done < $p/status; done; echo ENDPROCS', 40, wait=r"\nENDPROCS")
+    return [(m[0], m[1], m[2]) for m in re.findall(r"^PROC (\S+) (\d+) (\d+)\s*$", out, re.M)]
+
+
+def has(ps, comm, uid=None):
+    return any(c.startswith(comm) and (uid is None or u == str(uid)) for c, u, _ in ps)
+
+
+def pid_of(ps, comm):
+    for c, _, p in ps:
+        if c.startswith(comm):
+            return p
+    return None
+
+
+def wait_ps(pred, secs, step=10):
+    dl = time.time() + secs
+    ps = []
+    while time.time() < dl:
+        ps = procs()
+        if pred(ps):
+            return True, ps
+        time.sleep(step)
+    return False, ps
+
+
+def relogin():
+    cb.log("login", cb.drv("login", "root", "root", timeout=300)[-80:].replace("\n", " | "))
+    cb.SER = cb.Serial()
+
+
+def guest_file(path):
+    out = cb.SER.cmd(f"echo BEGINB64; base64 -w0 {path}; echo; echo ENDB64", 30, wait=r"\nENDB64")
+    m = re.search(r"BEGINB64\s*\n([A-Za-z0-9+/=]*)\s*\n", out)
+    return base64.b64decode(m.group(1)) if m else b""
+
+
+def push_file(data, path):
+    b = base64.b64encode(data).decode()
+    cb.SER.cmd(f": > {path}.b64", 20)
+    for i in range(0, len(b), 120):
+        cb.SER.cmd(f"printf %s {b[i:i+120]} >> {path}.b64", 20)
+    cb.SER.cmd(f"base64 -d {path}.b64 > {path}; /bin/rm -f {path}.b64; echo PUSHED", 20, wait=r"\nPUSHED")
+
+
+try:
+    cb.log("start", cb.drv("start", os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), "--virgl")[-200:].replace("\n", " | "))
+    relogin()
+    # ---- 1 default: greeter, no session
+    conf = guest_file("/etc/greetd/greetd.conf").decode(errors="replace")
+    check("1 default conf has no [initial_session]", "[initial_session]" not in conf and "[default_session]" in conf)
+    up, ps = wait_ps(lambda p: has(p, "cosmic-greeter") and has(p, "greetd"), 240)
+    check("1 default boot reaches the greeter", up, [c for c, _, _ in ps if c.startswith(("cosmic", "greet"))])
+    time.sleep(30)
+    ps = procs()
+    check("1 default: no session of the user", not has(ps, "cosmic-panel") and not has(ps, "cosmic-session")
+          and not any(u == "1000" and c.startswith("cosmic") for c, u, _ in ps))
+
+    # ---- 2 enable autologin for a renamed account
+    d = f"{OUT}/acct"; os.makedirs(d, exist_ok=True)
+    tgt = f"{OUT}/acct-target"
+    r = subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu"],
+                       cwd=f"{R}/ports/greetd/test/autologin-acct", env=dict(os.environ, CARGO_TARGET_DIR=tgt),
+                       capture_output=True, text=True)
+    tool = f"{tgt}/x86_64-unknown-linux-gnu/release/autologin-acct"
+    check("2 acct tool builds", r.returncode == 0 and os.path.exists(tool), r.stderr[-200:])
+    for n in ETC:
+        open(f"{d}/{n}", "wb").write(guest_file(f"/etc/{n}"))
+    open(f"{d}/greetd.conf", "wb").write(guest_file("/etc/greetd/greetd.conf"))
+    r = subprocess.run([tool, d, NEW, CMD], capture_output=True, text=True)
+    check("2 crate renames the account", r.returncode == 0 and r.stdout.strip() == f"{OLD} -> {NEW}", r.stdout + r.stderr)
+    for n in ETC:
+        push_file(open(f"{d}/{n}.new", "rb").read(), f"/etc/{n}")
+    push_file(open(f"{d}/greetd.conf.new", "rb").read(), "/etc/greetd/greetd.conf")
+    cb.SER.cmd(f"/bin/mv /home/{OLD} /home/{NEW}; ls -d /home/{NEW}; echo MVDONE", 30, wait=r"\nMVDONE")
+    conf = guest_file("/etc/greetd/greetd.conf").decode(errors="replace")
+    check("2 conf has the initial_session", f'[initial_session]\ncommand = "{CMD}"\nuser = "{NEW}"' in conf, conf[-120:])
+    check("2 passwd renamed", f"{NEW}:x:1000:1000:" in guest_file("/etc/passwd").decode())
+    cb.SER.cmd("sync; echo SYNCED", 30, wait=r"\nSYNCED")
+    mk = cb.SER.mark()
+    cb.SER.send(b"reboot\r")
+    time.sleep(60)
+
+    # ---- 3 autologin boot
+    relogin()
+    up, ps = wait_ps(lambda p: has(p, "cosmic-panel", 1000) and has(p, "cosmic-comp", 1000), 300)
+    check("3 desktop session runs as alice (cosmic-comp + cosmic-panel uid 1000)", up,
+          sorted({(c, u) for c, u, _ in ps if c.startswith(("cosmic", "greet"))}))
+    check("3 cosmic-session runs as alice", has(ps, "cosmic-session", 1000))
+    check("3 no greeter process", not has(ps, "cosmic-greeter") and not has(ps, "greeter-launch"))
+    sp = pid_of(ps, "cosmic-session")
+    env = cb.SER.cmd(f"tr '\\0' '\\n' < /proc/{sp}/environ | grep -E '^(USER|LOGNAME|HOME|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|XDG_SESSION_CLASS)='; echo ENVEND", 30, wait=r"\nENVEND") if sp else ""
+    check("3 session env is the user's", f"USER={NEW}" in env and f"HOME=/home/{NEW}" in env and "XDG_RUNTIME_DIR=/run/user/1000" in env
+          and "XDG_SESSION_TYPE=wayland" in env, env.replace("\r", "").replace("\n", " ")[-300:])
+    gpid = pid_of(ps, "greetd")
+    serial = open(f"{OUT}/serial.log", errors="replace").read()
+    check("3 no greetd/session errors", not re.search(r"unable to start|client loop failed|PAM.*(fail|error)", serial[-200000:]))
+    cb.save("3-desktop")
+
+    # ---- 4 logout: back to the greeter, no respawn loop
+    cb.SER.cmd(f"kill -TERM {sp}; echo KILLED", 20, wait=r"\nKILLED")
+    up, ps = wait_ps(lambda p: has(p, "cosmic-greeter") and not has(p, "cosmic-session"), 120, 8)
+    check("4 greeter back after logout", up, sorted({(c, u) for c, u, _ in ps if c.startswith(("cosmic", "greet"))}))
+    time.sleep(60)
+    ps = procs()
+    check("4 still the greeter after 60 s (no autologin respawn)", has(ps, "cosmic-greeter") and not has(ps, "cosmic-panel", 1000)
+          and not has(ps, "cosmic-session"))
+    check("4 same greetd process", pid_of(ps, "greetd") == gpid, f"{gpid} -> {pid_of(ps, 'greetd')}")
+    cb.save("4-greeter")
+finally:
+    cb.log("stop", cb.drv("stop")[-100:])
+    cb.log("RESULT", "PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)

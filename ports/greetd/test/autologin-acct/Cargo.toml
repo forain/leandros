@@ -1,0 +1,15 @@
+# Host helper for the autologin suite: renames the uid-1000 account in copies of
+# /etc/{passwd,group,shadow,subuid,subgid} with lib/instsetup (the installer's own
+# rewrite functions) and writes the greetd.conf with an [initial_session] section.
+# Standalone (own workspace); build for the host:
+#   cargo build --release --target x86_64-unknown-linux-gnu
+[package]
+name = "autologin-acct"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+instsetup = { path = "../../../../lib/instsetup" }
+
+[workspace]
