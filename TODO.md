@@ -136,6 +136,7 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 
 ### Installer
 - **Dual-boot**: no whole-disk wipes; Windows/NTFS and new-machine flows per `docs/design/dualboot-methodology.md`.
+- **Installer GUI setup steps (lane instsetup-gui, design orch/designs/instsetup-design.md)**: Keyboard (live) > Unlock > Disk > Mode > [Size] > Time zone > Account > Confirm > Progress in `ports/leandros-installer` on the shared `lib/instsetup`; window opens maximized, the time zone list does not repeat the selected zone under Suggested, the port srchash covers `lib/instsetup` + `lib/shadowhash`. Verified: `ports/leandros-installer/test/guiwalk.py` (not a named runtests suite) and `--self-test-setup`. Open: guiwalk is not wired into runtests/regress; maximize and a real-hardware install walk are unverified on the laptop.
 
 ### Toolchain / dev experience
 - **Claude Code in-guest**: `claude-run` rewrites the Alpine root's passwd/group atomically; `claude-code-install` takes the registry's latest (2.1.330 verified, `CLAUDE_CODE_VERSION` overrides); x86_64 VT run verified. Verified under cosmic-term in a COSMIC session by `runtests --suite ccterm` (`cctermtest.py`, text checks only: --version/--help, `stty size`, TUI theme picker in the terminal's pty with tmux size == stty size, Down/Enter reach it); stale `artifacts/m20_term.py` removed.
