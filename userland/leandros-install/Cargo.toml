@@ -19,6 +19,7 @@ path = "src/main.rs"
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 sha2 = "0.10"
 libc = "0.2"
+instsetup = { path = "../../lib/instsetup" }
 
 [profile.release]
 panic = "abort"

@@ -1,6 +1,7 @@
 use leandros_install::install::{self, Opts};
 use leandros_install::mkhome;
 use leandros_install::progress::Out;
+use leandros_install::setup;
 use leandros_install::shrink;
 fn bye(code: i32) -> ! {
     install::restore_ro();
@@ -31,10 +32,15 @@ const USAGE: &str = "usage:
       session A of the dual-boot ext4 shrink (filesystem only, GPT untouched)
   leandros-install shrink --recover [--part DEV] [--dir D] --yes [--json]   (e2undo after a crash)
   leandros-install shrink-status [--dir D] [--mark-verified] [--json]
-  leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full]";
+  install setup flags (any mode): [--user NAME] [--full-name TEXT] [--password-hash-file F | --password-stdin]
+                           [--timezone ZONE] [--keymap LAYOUT[:VARIANT]] [--lock-root | --keep-root-password] [--autologin]
+  leandros-install inspect --target /dev/X [--json]   (existing LeandrOS root: account, zone, keymap)
+  leandros-install live-apply [--timezone Z] [--console-keymap K] [--json]
+  leandros-install validate-setup [setup flags] [--json]
+  leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full] [--user NAME]";
 
 fn mkhome_cmd(args: &[String]) {
-    let (mut out, mut size, mut uuid, mut time, mut full) = (None, None, None, None, false);
+    let (mut out, mut size, mut uuid, mut time, mut full, mut user) = (None, None, None, None, false, None::<String>);
     let mut i = 1;
     while i < args.len() {
         let val = |i: usize| args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"));
@@ -44,6 +50,7 @@ fn mkhome_cmd(args: &[String]) {
             "--uuid" => { uuid = Some(val(i)); i += 2; }
             "--time" => { time = Some(val(i)); i += 2; }
             "--full" => { full = true; i += 1; }
+            "--user" => { user = Some(val(i)); i += 2; }
             a => die(&format!("unknown argument {a}")),
         }
     }
@@ -57,7 +64,11 @@ fn mkhome_cmd(args: &[String]) {
         Some(t) => t.parse().unwrap_or_else(|_| die("bad --time")),
         None => mkhome::now(),
     };
-    if let Err(e) = mkhome::write_home(std::path::Path::new(&out), size, &uuid, time, !full) {
+    let user = user.unwrap_or_else(|| mkhome::DEFAULT_USER.to_string());
+    if let Err(e) = instsetup::validate_username(&user, &[]) {
+        die(&format!("--user {user}: {}", e.message()));
+    }
+    if let Err(e) = mkhome::write_home_for(std::path::Path::new(&out), size, &uuid, time, !full, &user) {
         die(&e.to_string());
     }
 }
@@ -90,6 +101,7 @@ fn parse_opts(args: &[String]) -> Opts {
     let mut o = Opts::default();
     let mut i = 1;
     while i < args.len() {
+        let val = |i: usize| args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"));
         match args[i].as_str() {
             "--target" => { o.target = Some(args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"))); i += 2; }
             "--root-gib" => {
@@ -108,6 +120,15 @@ fn parse_opts(args: &[String]) -> Opts {
             "--use-free" => { o.use_free = true; i += 1; }
             "--after-shrink" => { o.after_shrink = true; o.use_free = true; i += 1; }
             "--backup-root" => { o.backup_root = Some(args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"))); i += 2; }
+            "--user" => { o.setup_args.user = Some(val(i)); i += 2; }
+            "--full-name" => { o.setup_args.full_name = Some(val(i)); i += 2; }
+            "--password-hash-file" => { o.setup_args.password_hash_file = Some(val(i)); i += 2; }
+            "--password-stdin" => { o.setup_args.password_stdin = true; i += 1; }
+            "--timezone" => { o.setup_args.timezone = Some(val(i)); i += 2; }
+            "--keymap" => { o.setup_args.keymap = Some(val(i)); i += 2; }
+            "--lock-root" => { o.setup_args.lock_root = true; i += 1; }
+            "--keep-root-password" => { o.setup_args.keep_root = true; i += 1; }
+            "--autologin" => { o.setup_args.autologin = true; i += 1; }
             "--mode" => {
                 match args.get(i + 1).map(String::as_str) {
                     Some("dualboot") => o.dualboot = true,
@@ -120,6 +141,23 @@ fn parse_opts(args: &[String]) -> Opts {
         }
     }
     o
+}
+
+fn current_account() -> String {
+    std::fs::read_to_string("/etc/passwd").ok().and_then(|p| instsetup::account_name_of_uid(&p).ok()).unwrap_or_else(|| "leandro".into())
+}
+
+/// `inspect --target /dev/X`: the account, zone and keymap of the disk's LeandrOS root (read-only mount).
+fn inspect_cmd(o: &Opts) -> Result<setup::Existing, String> {
+    use leandros_install::{dualboot, gpt};
+    let target = o.target.clone().ok_or("--target /dev/X is required")?;
+    let mut f = std::fs::File::open(&target).map_err(|e| format!("{target}: {e}"))?;
+    let len = std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let g = gpt::Gpt::read(&mut f, 512, len / 512)?;
+    let set = dualboot::find_set(&g)?;
+    let pno = g.used().iter().find(|(_, e)| e.first == set.root.first).map_or(0, |(i, _)| *i as u32 + 1);
+    let node = setup::ensure_part_node(&target, pno, set.root.first * 512, (set.root.last - set.root.first + 1) * 512)?;
+    setup::inspect_part(&node)
 }
 
 fn shrink_cmd(args: &[String]) -> shrink::Opts {
@@ -172,8 +210,65 @@ fn run_main() {
         Some("gaps") => gaps_cmd(&args),
         Some("mkhome") => mkhome_cmd(&args),
         Some("list") => install::list(&parse_opts(&args)),
-        Some("install") => {
+        Some("validate-setup") => {
+            let mut o = parse_opts(&args);
+            o.setup_args.password_optional = true;
+            let out = Out { json: o.json };
+            match setup::Setup::prepare(&o.setup_args, &setup::Env::live(), &mut std::io::stdin().lock()) {
+                Ok(Some(s)) => {
+                    let (j, h) = s.event(&current_account());
+                    out.event(&j, &h);
+                }
+                Ok(None) => out.info("no setup flags given"),
+                Err(e) => {
+                    out.error(&e);
+                    bye(1);
+                }
+            }
+        }
+        Some("live-apply") => {
+            let (mut tz, mut ck, mut json) = (None, None, false);
+            let mut i = 1;
+            while i < args.len() {
+                let val = |i: usize| args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"));
+                match args[i].as_str() {
+                    "--timezone" => { tz = Some(val(i)); i += 2; }
+                    "--console-keymap" => { ck = Some(val(i)); i += 2; }
+                    "--json" => { json = true; i += 1; }
+                    a => die(&format!("unknown argument {a}")),
+                }
+            }
+            let out = Out { json };
+            if let Err(e) = setup::live_apply(std::path::Path::new("/"), tz.as_deref(), ck.as_deref()) {
+                out.error(&e);
+                bye(1);
+            }
+            out.event("{\"ev\":\"done\",\"live_apply\":true}", "live-apply done");
+        }
+        Some("inspect") => {
             let o = parse_opts(&args);
+            let out = Out { json: o.json };
+            match inspect_cmd(&o) {
+                Ok(ex) => {
+                    let (j, h) = ex.event();
+                    out.event(&j, &h);
+                }
+                Err(e) => {
+                    out.error(&e);
+                    bye(1);
+                }
+            }
+        }
+        Some("install") => {
+            let mut o = parse_opts(&args);
+            let out = Out { json: o.json };
+            match setup::Setup::prepare(&o.setup_args, &setup::Env::live(), &mut std::io::stdin().lock()) {
+                Ok(s) => o.setup = s,
+                Err(e) => {
+                    out.error(&e);
+                    bye(1);
+                }
+            }
             if let Err(e) = install::install(&o) {
                 Out { json: o.json }.error(&e);
                 bye(1);

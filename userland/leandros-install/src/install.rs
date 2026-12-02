@@ -27,6 +27,23 @@ pub struct Opts {
     pub backup_root: Option<String>,
     pub reinstall: bool,
     pub wipe_home: bool,
+    /// Validated account/time zone/keyboard setup (none = the image defaults stay).
+    pub setup: Option<crate::setup::Setup>,
+    pub setup_args: crate::setup::Args,
+}
+
+/// Name of the account whose home directory a fresh /home gets.
+pub fn home_user(o: &Opts) -> String {
+    o.setup.as_ref().and_then(|s| s.user.clone()).unwrap_or_else(|| mkhome::DEFAULT_USER.to_string())
+}
+
+/// The `setup` event for the plan phase (also on --dry-run); never the hash.
+pub fn emit_setup(o: &Opts, out: &Out) {
+    if let Some(s) = &o.setup {
+        let cur = std::fs::read_to_string("/etc/passwd").ok().and_then(|p| instsetup::account_name_of_uid(&p).ok()).unwrap_or_else(|| mkhome::DEFAULT_USER.to_string());
+        let (j, h) = s.event(&cur);
+        out.event(&j, &h);
+    }
 }
 
 pub fn list(o: &Opts) {
@@ -176,6 +193,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
         ),
     );
 
+    emit_setup(o, &out);
     let sdisk = format!("/dev/{}", bdisk);
     let src_esp = Dev::open_window(&sdisk, esp_part.start, esp_part.size, false).map_err(|e| format!("boot ESP: {}", e))?;
     if o.dry_run {
@@ -233,7 +251,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     // 4. home
     out.step("home", 0);
     let huuid = mkhome::random_uuid().map_err(io)?;
-    mkhome::write_home_at(&mut disk, layout.home.0 * gpt::SECTOR, home_bytes, &huuid, mkhome::now()).map_err(|e| format!("home: {}", e))?;
+    mkhome::write_home_at_for(&mut disk, layout.home.0 * gpt::SECTOR, home_bytes, &huuid, mkhome::now(), &home_user(o)).map_err(|e| format!("home: {}", e))?;
     disk.sync_all().map_err(io)?;
     out.step("home", 100);
 
@@ -255,10 +273,18 @@ pub fn install(o: &Opts) -> Result<(), String> {
     }
     disk.sync_all().map_err(io)?;
     copy::flush_dev(&disk);
+
+    // 7. personalize the verified copy (account, time zone, keyboard)
+    if let Some(s) = &o.setup {
+        let node = crate::setup::ensure_part_node(&target, 2, layout.root.0 * gpt::SECTOR, layout.root.1 * gpt::SECTOR)?;
+        crate::setup::apply(&node, s, &out).map_err(|e| format!("personalize: {}", e))?;
+        disk.sync_all().map_err(io)?;
+        copy::flush_dev(&disk);
+    }
     out.event(
         &format!(
-            "{{\"ev\":\"done\",\"target\":\"{}\",\"root_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\"}}",
-            esc(&target), root_pu, gpt::guid_text(&disk_guid), copy::hex(&cr.sha256)
+            "{{\"ev\":\"done\",\"target\":\"{}\",\"root_partuuid\":\"{}\",\"disk_guid\":\"{}\",\"root_sha256\":\"{}\"{}}}",
+            esc(&target), root_pu, gpt::guid_text(&disk_guid), copy::hex(&cr.sha256), if o.setup.is_some() { ",\"personalized\":true" } else { "" }
         ),
         &format!("done: root PARTUUID {} (root sha256 {})", root_pu, copy::hex(&cr.sha256)),
     );
