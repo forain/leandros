@@ -69,6 +69,9 @@ pub mod ioctl {
     pub const KVM_GET_DIRTY_LOG: usize = iow(0x42, size_of::<KvmDirtyLog>());
     pub const KVM_CLEAR_DIRTY_LOG: usize = iowr(0xc0, size_of::<KvmClearDirtyLog>());
     pub const KVM_GET_STATS_FD: usize = io(0xce);
+    pub const KVM_RESET_DIRTY_RINGS: usize = io(0xc7);
+    /// LeandrOS-only (no Linux number): the VM's dirty-logging counters, `KvmDirtyStats` (kvmtest).
+    pub const KVM_LEANDROS_DIRTY_STATS: usize = ior(0xf8, size_of::<KvmDirtyStats>());
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
     pub const KVM_CREATE_DEVICE: usize = iowr(0xe0, size_of::<KvmCreateDevice>());
@@ -309,6 +312,40 @@ pub struct KvmClearDirtyLog {
     pub dirty_bitmap: u64,
 }
 
+/// `kvm_dirty_gfn` (Linux uapi): one dirty-ring entry, 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmDirtyGfn {
+    pub flags: u32,
+    pub slot: u32,
+    pub offset: u64,
+}
+pub const KVM_DIRTY_GFN_F_DIRTY: u32 = 1 << 0;
+pub const KVM_DIRTY_GFN_F_RESET: u32 = 1 << 1;
+/// Page offset of the ring in the vCPU fd mapping (arm64: 64 pages).
+pub const KVM_DIRTY_LOG_PAGE_OFFSET: usize = 64;
+/// Entries kept back for writes the vCPU makes after the soft limit (Linux `KVM_DIRTY_RING_RSVD_ENTRIES`).
+pub const KVM_DIRTY_RING_RSVD_ENTRIES: u32 = 64;
+pub const KVM_DIRTY_RING_MAX_ENTRIES: u32 = 65536;
+
+/// Counters behind `KVM_LEANDROS_DIRTY_STATS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvmDirtyStats {
+    /// Write faults on a logged page served by restoring write on the existing leaf.
+    pub wp_upgrades: u64,
+    /// Write faults that unmapped the leaf and pinned the page again.
+    pub repins: u64,
+    /// Entries pushed to the dirty rings.
+    pub ring_pushes: u64,
+    /// Entries consumed by KVM_RESET_DIRTY_RINGS.
+    pub ring_resets: u64,
+    /// Pages write-protected by GET/CLEAR_DIRTY_LOG and ring resets.
+    pub wp_pages: u64,
+    /// Stage-2 write-protect walks (batches) behind `wp_pages`.
+    pub wp_batches: u64,
+}
+
 /// KVM_ENABLE_CAP(MANUAL_DIRTY_LOG_PROTECT2) args[0] bit: enable manual protect.
 pub const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
 
@@ -423,6 +460,7 @@ pub mod exit {
     pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
     pub const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
     pub const KVM_EXIT_ARM_NISV: u32 = 28;
+    pub const KVM_EXIT_DIRTY_RING_FULL: u32 = 31;
 
     pub const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
     pub const KVM_SYSTEM_EVENT_RESET: u32 = 2;
@@ -475,6 +513,8 @@ pub mod cap {
     pub const KVM_CAP_STEAL_TIME: u32 = 187;
     pub const KVM_CAP_DIRTY_LOG_RING: u32 = 192;
     pub const KVM_CAP_ARM_MTE: u32 = 205;
+    pub const KVM_CAP_DIRTY_LOG_RING_ACQ_REL: u32 = 223;
+    pub const KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: u32 = 225;
     pub const KVM_CAP_USER_MEMORY2: u32 = 231;
     pub const KVM_CAP_GUEST_MEMFD: u32 = 234;
 
@@ -504,6 +544,10 @@ pub mod cap {
             KVM_CAP_NR_VCPUS | KVM_CAP_MAX_VCPUS => super::KVM_MAX_VCPUS as i32,
             KVM_CAP_NR_MEMSLOTS => super::KVM_NR_MEMSLOTS as i32,
             KVM_CAP_ARM_VM_IPA_SIZE => ipa_max as i32,
+            // Largest ring in bytes. Our publish is a release store and the reset an acquire load,
+            // so the plain cap (TSO hosts) is honest too, not only ACQ_REL (Linux arm64).
+            KVM_CAP_DIRTY_LOG_RING | KVM_CAP_DIRTY_LOG_RING_ACQ_REL => (super::KVM_DIRTY_RING_MAX_ENTRIES * 16) as i32,
+            KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP => 1,
             _ => 0,
         }
     }

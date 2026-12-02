@@ -45,7 +45,7 @@ def cmd_lock(arch):
         e = {"name": n, "ver": q["ver"], "repo": q["repo"], "C": q["C"], "sha256": "", "scripts": []}
         f = lk.apk_path(arch, e)
         if not os.path.exists(f):
-            lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, lk.REL, q["repo"], arch, lk.apk_name(e)), f)
+            lk.download("%s/%s" % (lk.repo_url(q["repo"], arch), lk.apk_name(e)), f)
         e["sha256"] = lk.sha256_file(f)
         c, e["scripts"] = lk.control_info(f)
         if c != q["C"]:
@@ -81,7 +81,7 @@ def trees(arch):
     for n, p in dev.items():
         f = lk.apk_path(arch, p)
         if not os.path.exists(f):
-            lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, lk.REL, p["repo"], arch, lk.apk_name(p)), f)
+            lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
         if lk.sha256_file(f) != p["sha256"]:
             sys.exit("alpine-dev: %s sha256 differs from %s" % (lk.apk_name(p), devlock_path(arch)))
         want[n] = p
@@ -92,7 +92,7 @@ def trees(arch):
         if n in want:
             f = lk.apk_path(arch, p)
             if not os.path.exists(f):
-                lk.download("%s/%s/%s/%s/%s" % (lk.MIRROR, lk.REL, p["repo"], arch, lk.apk_name(p)), f)
+                lk.download("%s/%s" % (lk.repo_url(p["repo"], arch), lk.apk_name(p)), f)
     return [(n, lk.extract_one(arch, want[n])) for n in sorted(want)]
 
 

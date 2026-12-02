@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 pub use crate::abi::vgic::*; // the UAPI constants stay reachable as kvm::vgic::GRP_* (this module shadows abi::vgic)
 pub mod abi_shim;
 pub mod attr;
+pub mod cpuif;
 pub mod dist;
 pub mod its;
 pub mod lr;

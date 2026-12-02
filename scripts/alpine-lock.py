@@ -5,6 +5,8 @@
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
   alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
+  alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
+                                    $LEANDROS_APK_MIRROR/edge/leandros/<arch>/ (a file:// LEANDROS_APK_URL)
 
 ports/alpine/world lists the wanted packages (ports/alpine/world.<arch> adds per-arch ones), ports/alpine/held what
 leandros-base satisfies itself, ports/alpine/scriptallow the maintainer scripts
@@ -45,7 +47,14 @@ ADIR = os.path.join(ROOT, "ports", "alpine")
 MIRROR = os.environ.get("ALPINE_MIRROR", "https://dl-cdn.alpinelinux.org/alpine")
 REL = os.environ.get("LEANDROS_ALPINE_RELEASE", "")   # set by resolve_latest() / read_lock()
 PIN = os.environ.get("LEANDROS_ALPINE_PIN") == "1"      # 1: never move the lock to a newer release
-REPOS = ("main", "community")
+REPOS = ("main", "community", "leandros")
+# leandros: LeandrOS' own signed repository (forain/leandros-apk on GitHub Pages). LEANDROS_APK_URL may be file://
+# (offline builds, packages from a PR build); its index signature is verified against ports/apk/keys/*.rsa.pub
+# (or the single key LEANDROS_APK_KEY). Alpine's own indexes stay TLS-trusted.
+LEANDROS_PUBLIC_URL = "https://forain.github.io/leandros-apk/edge/leandros"   # the line written to /etc/apk/repositories
+LEANDROS_URL = os.environ.get("LEANDROS_APK_URL", LEANDROS_PUBLIC_URL).rstrip("/")
+KEYDIR = os.path.join(ROOT, "ports", "apk", "keys")
+MIRROR_DIR = os.environ.get("LEANDROS_APK_MIRROR", "/home/forain/code/leandros-artifacts/apk-mirror")
 CACHE = os.environ.get("LEANDROS_APK_CACHE", os.path.expanduser(os.path.join(os.environ.get("XDG_CACHE_HOME", "~/.cache"), "leandros/apk")))
 SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade",
                 ".pre-deinstall", ".post-deinstall", ".trigger")
@@ -73,6 +82,13 @@ def sha256_file(p):
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def repo_url(repo, arch):
+    """Directory URL holding <arch>/ for a repository: Alpine's <mirror>/<rel>/<repo>, or the leandros repo."""
+    if repo == "leandros":
+        return "%s/%s" % (LEANDROS_URL, arch)
+    return "%s/%s/%s/%s" % (MIRROR, REL, repo, arch)
 
 
 def adir(arch):
@@ -162,12 +178,47 @@ def satisfies(have, op, want):
 
 
 # ---- APKINDEX ---------------------------------------------------------------------------
+def verify_index_signature(path):
+    """The first gzip member is a tar holding .SIGN.RSA[256].<key>.rsa.pub; it signs the raw second member."""
+    segs = apkdb._apk_segments(open(path, "rb").read())
+    if len(segs) < 2:
+        die("%s: not a signed APKINDEX (%d gzip members)" % (path, len(segs)))
+    sig = None
+    for m in tarfile.open(fileobj=io.BytesIO(segs[0][1])):
+        if m.name.startswith(".SIGN.RSA"):
+            sig = (m.name, tarfile.open(fileobj=io.BytesIO(segs[0][1])).extractfile(m).read())
+            break
+    if sig is None:
+        die("%s: no .SIGN.RSA member" % path)
+    name, sigbytes = sig
+    digest = "sha256" if name.startswith(".SIGN.RSA256.") else "sha1"
+    keyname = name.split(".", 3)[3]
+    explicit = os.environ.get("LEANDROS_APK_KEY")
+    if explicit:
+        keys = [explicit]
+    else:
+        keys = [os.path.join(KEYDIR, keyname)]
+    keys = [k for k in keys if os.path.isfile(k)]
+    if not keys:
+        die("%s signed by %s, no such key in %s (set LEANDROS_APK_KEY to a .pub)" % (path, keyname, KEYDIR))
+    with tempfile.TemporaryDirectory() as td:
+        sf, df = os.path.join(td, "sig"), os.path.join(td, "data")
+        open(sf, "wb").write(sigbytes)
+        open(df, "wb").write(segs[1][0])
+        r = subprocess.run(["openssl", "dgst", "-" + digest, "-verify", keys[0], "-signature", sf, df],
+                           capture_output=True, text=True)
+    if r.returncode != 0:
+        die("%s: index signature does not verify against %s (%s)" % (path, keys[0], (r.stdout + r.stderr).strip()))
+
+
 def load_index(arch, cached):
     pkgs = {}
     for repo in REPOS:
         p = os.path.join(adir(arch), "APKINDEX-%s-%s.tar.gz" % (REL, repo))
         if not (cached and os.path.exists(p)):
-            download("%s/%s/%s/%s/APKINDEX.tar.gz" % (MIRROR, REL, repo, arch), p)
+            download("%s/APKINDEX.tar.gz" % repo_url(repo, arch), p)
+        if repo == "leandros":
+            verify_index_signature(p)
         text = tarfile.open(p).extractfile("APKINDEX").read().decode()
         for st in text.split("\n\n"):
             if not st.strip():
@@ -376,7 +427,7 @@ def cmd_refresh(arch, cached, generated):
         e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
         f = apk_path(arch, e)
         if not os.path.exists(f):
-            download("%s/%s/%s/%s/%s" % (MIRROR, REL, p["repo"], arch, apk_name(e)), f)
+            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(e)), f)
         e["sha256"] = sha256_file(f)
         c, e["scripts"] = control_info(f)
         if c != p["C"]:
@@ -454,7 +505,7 @@ def cmd_fetch(arch, verify_only=False):
         if not os.path.exists(f):
             if verify_only:
                 die("%s missing from the cache" % apk_name(p))
-            download("%s/%s/%s/%s/%s" % (MIRROR, REL, p["repo"], arch, apk_name(p)), f)
+            download("%s/%s" % (repo_url(p["repo"], arch), apk_name(p)), f)
         got = sha256_file(f)
         if got != p["sha256"]:
             os.unlink(f)
@@ -468,6 +519,30 @@ def cmd_fetch(arch, verify_only=False):
     if bad:
         die("maintainer scripts not allowed: " + "; ".join(bad))
     print("%s: %d packages ok" % (arch, len(pkgs)))
+
+
+def cmd_mirror(arch):
+    """Offline copy of the leandros repository: LEANDROS_APK_URL=file://$MIRROR_DIR/edge/leandros then works."""
+    pkgs, _, _ = read_lock(arch)
+    d = os.path.join(MIRROR_DIR, "edge", "leandros", arch)
+    os.makedirs(d, exist_ok=True)
+    idx = os.path.join(adir(arch), "APKINDEX-%s-leandros.tar.gz" % REL)
+    if not os.path.exists(idx):
+        download("%s/APKINDEX.tar.gz" % repo_url("leandros", arch), idx)
+    verify_index_signature(idx)
+    shutil.copyfile(idx, os.path.join(d, "APKINDEX.tar.gz"))
+    n = 0
+    for name, p in sorted(pkgs.items()):
+        if p["repo"] != "leandros":
+            continue
+        f = apk_path(arch, p)
+        if not os.path.exists(f):
+            download("%s/%s" % (repo_url("leandros", arch), apk_name(p)), f)
+        if sha256_file(f) != p["sha256"]:
+            die("%s: sha256 differs from the lock" % apk_name(p))
+        shutil.copyfile(f, os.path.join(d, apk_name(p)))
+        n += 1
+    print("%s: leandros index + %d package(s) mirrored to %s" % (arch, n, d))
 
 
 # ---- generated tar (container) ------------------------------------------------------------
@@ -713,7 +788,7 @@ def main(argv):
     if c == "_tar":
         return _tar(argv[2], argv[3])
     if len(argv) < 3 or argv[2] not in ARCHS:
-        die("usage: alpine-lock.py refresh|fetch|verify|check <aarch64|x86_64> [--cached] [--generated]")
+        die("usage: alpine-lock.py refresh|fetch|verify|check|mirror <aarch64|x86_64> [--cached] [--generated]")
     arch, flags = argv[2], argv[3:]
     if c == "refresh":
         cmd_refresh(arch, "--cached" in flags, "--generated" in flags)
@@ -721,6 +796,8 @@ def main(argv):
         cmd_fetch(arch)
     elif c == "check":
         cmd_check(arch)
+    elif c == "mirror":
+        cmd_mirror(arch)
     elif c == "verify":
         cmd_fetch(arch, verify_only=True)
     else:

@@ -20,7 +20,7 @@ mod blob;
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 type c_int = i32;
 
@@ -212,7 +212,7 @@ unsafe fn now_ns() -> u64 {
 }
 
 // ---- VM construction -----------------------------------------------------------------------
-struct Ctx { kvm: c_int, vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8, run_len: usize }
+struct Ctx { kvm: c_int, vm: c_int, vcpu: c_int, run: *mut u8, ram: *mut u8, run_len: usize, ring: *mut u8 }
 
 unsafe fn open_kvm() -> c_int { open(b"/dev/kvm\0".as_ptr(), 2 /* O_RDWR */) }
 
@@ -230,9 +230,20 @@ unsafe fn vcpu_create(vm: c_int, id: usize, run_len: usize, power_off: bool) -> 
 }
 
 /// VM with 64 KiB of RAM at RAM_GPA (slot 0) holding `code`, vCPU 0 at pc=RAM_GPA, PSTATE=EL1h.
-unsafe fn setup(name: &[u8], kvm: c_int, code: &[u32]) -> Option<Ctx> {
+unsafe fn setup(name: &[u8], kvm: c_int, code: &[u32]) -> Option<Ctx> { setup_ring(name, kvm, code, 0, false) }
+
+/// `setup` with a dirty ring of `ring_bytes` per vCPU (0 = none) and, with `bitmap`, WITH_BITMAP.
+unsafe fn setup_ring(name: &[u8], kvm: c_int, code: &[u32], ring_bytes: u64, bitmap: bool) -> Option<Ctx> {
     let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
     if vm < 0 { fail(name, b"CREATE_VM errno", errno() as u64); return None; }
+    if ring_bytes != 0 {
+        let cap = EnableCap { cap: CAP_DIRTY_LOG_RING_ACQ_REL as u32, flags: 0, args: [ring_bytes, 0, 0, 0], pad: [0; 64] };
+        if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { fail(name, b"ENABLE_CAP(DIRTY_LOG_RING_ACQ_REL) errno", errno() as u64); return None; }
+    }
+    if bitmap {
+        let cap = EnableCap { cap: CAP_DIRTY_LOG_RING_WITH_BITMAP as u32, flags: 0, args: [0; 4], pad: [0; 64] };
+        if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { fail(name, b"ENABLE_CAP(DIRTY_LOG_RING_WITH_BITMAP) errno", errno() as u64); return None; }
+    }
     let ram = mmap(null_mut(), RAM_SIZE, 3, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
     if ram as isize == -1 { fail(name, b"mmap ram errno", errno() as u64); return None; }
     let ram = ram as *mut u8;
@@ -249,7 +260,13 @@ unsafe fn setup(name: &[u8], kvm: c_int, code: &[u32]) -> Option<Ctx> {
     if !set_u64(vcpu, REG_PC, RAM_GPA) || !set_u64(vcpu, REG_PSTATE, PSTATE_EL1H) {
         fail(name, b"set pc/pstate errno", errno() as u64); return None;
     }
-    Some(Ctx { kvm, vm, vcpu, run, ram, run_len: run_len as usize })
+    let mut ring = null_mut();
+    if ring_bytes != 0 {
+        let r = mmap(null_mut(), ring_bytes as usize, 3, 1 /* MAP_SHARED */, vcpu, (64 * 4096) as i64);
+        if r as isize == -1 { fail(name, b"mmap(dirty ring at KVM_DIRTY_LOG_PAGE_OFFSET) errno", errno() as u64); return None; }
+        ring = r as *mut u8;
+    }
+    Some(Ctx { kvm, vm, vcpu, run, ram, run_len: run_len as usize, ring })
 }
 
 /// KVM_RUN; returns (rc, errno).
@@ -1231,6 +1248,10 @@ unsafe fn ph_itssave() -> bool {
     // Reset the ITS and LPIs: the model forgets everything, the same MSI is now dropped.
     if !dev_attr(g, 5, 0x0, 0, 4) { return fail(n, b"GICR_CTLR disable errno", errno() as u64); }
     if !dev_attr(its, 4, 4, 0, 0) { return fail(n, b"ITS_CTRL_RESET errno", errno() as u64); }
+    // QEMU writes GITS_IIDR first; it must not alias GITS_CTLR (which would enable the ITS and make the
+    // table registers read-only).
+    if !dev_attr(its, 8, 0x4, 0x0200_143b, 4) { return fail(n, b"GITS_IIDR restore write errno", errno() as u64); }
+    match dev_get(its, 8, 0x0) { Some(v) if v & 1 == 0 => {} Some(v) => return fail(n, b"GITS_IIDR write enabled the ITS, CTLR", v), None => return fail(n, b"GITS_CTLR errno", errno() as u64) }
     if !its_up(its) { return fail(n, b"ITS table registers after reset errno", errno() as u64); }
     let r = msi(c.vm, 0x10, 3);
     if r != 0 { return fail(n, b"MSI after reset must be dropped, got", r as u64); }
@@ -1713,14 +1734,219 @@ unsafe fn ph_itsstress() -> bool {
     true
 }
 
+
+// ---- dirty logging: in-place write upgrade, batching, dirty ring ----------------------------------
+const KVM_RESET_DIRTY_RINGS: usize = 0xAEC7;
+const KVM_LEANDROS_DIRTY_STATS: usize = 0x8030_AEF8;
+const CAP_DIRTY_LOG_RING: usize = 192;
+const CAP_DIRTY_LOG_RING_ACQ_REL: usize = 223;
+const CAP_DIRTY_LOG_RING_WITH_BITMAP: usize = 225;
+const EXIT_DIRTY_RING_FULL: u32 = 31;
+const EINVAL_: c_int = 22;
+const ENXIO_: c_int = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DStats { wp_upgrades: u64, repins: u64, ring_pushes: u64, ring_resets: u64, wp_pages: u64, wp_batches: u64 }
+
+unsafe fn dstats(c: &Ctx) -> DStats {
+    let mut s = DStats::default();
+    if ioctl(c.vm, KVM_LEANDROS_DIRTY_STATS, &mut s as *mut DStats) != 0 { FAIL += 1; Line::new().s(b"KVMTEST ").s(CUR).s(b" FAIL KVM_LEANDROS_DIRTY_STATS errno ").d(errno() as u64).flush(); }
+    s
+}
+
+unsafe fn enable_cap(vm: c_int, cap: usize, a0: u64) -> c_int {
+    let c = EnableCap { cap: cap as u32, flags: 0, args: [a0, 0, 0, 0], pad: [0; 64] };
+    if ioctl(vm, KVM_ENABLE_CAP, &c as *const EnableCap) != 0 { errno() } else { 0 }
+}
+
+unsafe fn ph_dirtyupg() -> bool {
+    let n = b"dirtyupg";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::DIRTY) else { return false; };
+    let all = pages(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    // every page mapped writable before logging starts
+    if !dirty_round(n, &c, all) { return false; }
+    if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    let s0 = dstats(&c);
+    // first write after logging starts: the leaf was writable, so write is restored in place (no unmap, no re-pin)
+    if !dirty_round(n, &c, all) { return false; }
+    let s1 = dstats(&c);
+    if !want(n, b"write-fault upgrades after enabling logging (want 15)", s1.wp_upgrades - s0.wp_upgrades, 15) { return false; }
+    if !want(n, b"re-pins after enabling logging (want 0)", s1.repins - s0.repins, 0) { return false; }
+    if !want_dirty(n, &c, b"all 15 pages dirty", all) { return false; }
+    // GET_DIRTY_LOG protected the whole slot in ONE stage-2 walk (not page by page)
+    let s2 = dstats(&c);
+    if !want(n, b"GET_DIRTY_LOG write-protect batches (want 1)", s2.wp_batches - s1.wp_batches, 1) { return false; }
+    if !want(n, b"GET_DIRTY_LOG write-protected pages (want 15)", s2.wp_pages - s1.wp_pages, 15) { return false; }
+    // a protected page written again is upgraded again; untouched ones stay protected
+    if !dirty_round(n, &c, pages(&[2, 5])) { return false; }
+    let s3 = dstats(&c);
+    if !want(n, b"second round upgrades (want 2)", s3.wp_upgrades - s2.wp_upgrades, 2) { return false; }
+    if !want(n, b"second round re-pins (want 0)", s3.repins - s2.repins, 0) { return false; }
+    if !want_dirty(n, &c, b"pages 2 and 5 only", pages(&[2, 5])) { return false; }
+    close(c.vm); close(kvm);
+
+    // manual protect: CLEAR_DIRTY_LOG of {1..5, 9} is two runs, two batches, six pages
+    let kvm = open_kvm();
+    let Some(c) = setup(n, kvm, &blob::DIRTY) else { return false; };
+    if enable_cap(c.vm, KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, 1) != 0 { return fail(n, b"ENABLE_CAP(MANUAL_PROTECT2) errno", errno() as u64); }
+    if !dirty_round(n, &c, all) { return false; }
+    if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    if !dirty_round(n, &c, all) { return false; }
+    let b0 = dstats(&c);
+    let bm = [pages(&[1, 2, 3, 4, 5, 9])];
+    let cl = ClearLog { slot: 0, num: 16, first: 0, bitmap: bm.as_ptr() as u64 };
+    if ioctl(c.vm, KVM_CLEAR_DIRTY_LOG, &cl as *const ClearLog) != 0 { return fail(n, b"CLEAR_DIRTY_LOG errno", errno() as u64); }
+    let b1 = dstats(&c);
+    if !want(n, b"CLEAR_DIRTY_LOG batches (two runs)", b1.wp_batches - b0.wp_batches, 2) { return false; }
+    if !want(n, b"CLEAR_DIRTY_LOG protected pages", b1.wp_pages - b0.wp_pages, 6) { return false; }
+    if !dirty_round(n, &c, pages(&[1, 9, 12])) { return false; }
+    let b2 = dstats(&c);
+    // 1 and 9 were protected by the CLEAR (upgrade); 12 was not (no fault at all)
+    if !want(n, b"upgrades after CLEAR (pages 1, 9)", b2.wp_upgrades - b1.wp_upgrades, 2) { return false; }
+    if !want(n, b"re-pins after CLEAR", b2.repins - b1.repins, 0) { return false; }
+    close(c.vm); close(kvm);
+    pass(n, b"write fault on a logged page restores write in place (0 re-pins); GET/CLEAR protect in range batches")
+}
+
+/// Harvest the ring from `*tail`: collect (slot, offset) of every DIRTY entry, mark each RESET. Returns the count.
+unsafe fn ring_harvest(c: &Ctx, entries: u32, tail: &mut u32, out: &mut [(u32, u64); 512]) -> usize {
+    let mut n = 0;
+    loop {
+        let e = c.ring.add(((*tail & (entries - 1)) as usize) * 16);
+        let flags = AtomicU32::from_ptr(e as *mut u32);
+        if flags.load(SeqCst) & 1 == 0 || n >= out.len() { break; }
+        out[n] = ((e.add(4) as *const u32).read_volatile(), (e.add(8) as *const u64).read_volatile());
+        flags.store(2, SeqCst); // KVM_DIRTY_GFN_F_RESET
+        *tail = tail.wrapping_add(1);
+        n += 1;
+    }
+    n
+}
+
+unsafe fn ring_set(out: &[(u32, u64)], n: usize) -> u64 {
+    let mut m = 0u64;
+    for &(slot, off) in &out[..n] { if slot != 0 { return u64::MAX; } m |= 1u64 << off; }
+    m
+}
+
+unsafe fn ph_dirtyring() -> bool {
+    let n = b"dirtyring";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_DIRTY_LOG_RING_ACQ_REL) != 1 << 20 { return fail(n, b"CAP_DIRTY_LOG_RING_ACQ_REL must be the max ring bytes (1 MiB)", ioctl(kvm, KVM_CHECK_EXTENSION, CAP_DIRTY_LOG_RING_ACQ_REL) as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_DIRTY_LOG_RING) != 1 << 20 { return fail(n, b"CAP_DIRTY_LOG_RING must be the max ring bytes", 0); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_DIRTY_LOG_RING_WITH_BITMAP) != 1 { return fail(n, b"CAP_DIRTY_LOG_RING_WITH_BITMAP must be 1", 0); }
+    // enable-time rules (Linux kvm_vm_ioctl_enable_dirty_log_ring)
+    {
+        let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+        if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+        if ioctl(vm, KVM_RESET_DIRTY_RINGS, 0usize) >= 0 || errno() != ENXIO_ { return fail(n, b"RESET_DIRTY_RINGS without a ring must be ENXIO", errno() as u64); }
+        for bad in [0u64, 1024, 4095, 12288, 2 << 20] {
+            if enable_cap(vm, CAP_DIRTY_LOG_RING_ACQ_REL, bad) != EINVAL_ { return fail(n, b"ENABLE_CAP(ring) with a bad size must be EINVAL, size", bad); }
+        }
+        if enable_cap(vm, CAP_DIRTY_LOG_RING_ACQ_REL, 4096) != 0 { return fail(n, b"ENABLE_CAP(ring, 4096) errno", errno() as u64); }
+        if enable_cap(vm, CAP_DIRTY_LOG_RING_ACQ_REL, 4096) != EINVAL_ { return fail(n, b"a second ENABLE_CAP(ring) must be EINVAL", 0); }
+        close(vm);
+        let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+        if vcpu_create(vm, 0, 4096, false).is_none() { return fail(n, b"vcpu create errno", errno() as u64); }
+        if enable_cap(vm, CAP_DIRTY_LOG_RING_ACQ_REL, 4096) != EINVAL_ { return fail(n, b"ENABLE_CAP(ring) after a vCPU exists must be EINVAL", 0); }
+        close(vm);
+        let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+        let ram = mmap(null_mut(), RAM_SIZE, 3, 0x22, -1, 0);
+        let rg = MemRegion { slot: 0, flags: 0, gpa: RAM_GPA, size: RAM_SIZE as u64, hva: ram as u64 };
+        if ioctl(vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+        if enable_cap(vm, CAP_DIRTY_LOG_RING_WITH_BITMAP, 0) != EINVAL_ { return fail(n, b"ENABLE_CAP(WITH_BITMAP) with a memslot present must be EINVAL", 0); }
+        close(vm);
+    }
+    // without WITH_BITMAP the bitmap ioctls are unavailable next to a ring (Linux: ENXIO)
+    {
+        let Some(c) = setup_ring(n, kvm, &blob::DIRTY, 4096, false) else { return false; };
+        if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+        match dirty_get(&c, 0) { Err(e) if e == ENXIO_ => {} _ => return fail(n, b"GET_DIRTY_LOG with a ring and no WITH_BITMAP must be ENXIO", 0) }
+        close(c.vm);
+    }
+    const ENTRIES: u32 = 256; // 4096 bytes
+    let Some(c) = setup_ring(n, kvm, &blob::DIRTY, 4096, true) else { return false; };
+    if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    let mut tail = 0u32;
+    let mut out = [(0u32, 0u64); 512];
+    let s0 = dstats(&c);
+    // round 1: pages mapped for the first time under logging
+    if !dirty_round(n, &c, pages(&[1, 3, 4, 9])) { return false; }
+    let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+    if !want(n, b"entries after round 1", k as u64, 4) { return false; }
+    if !want(n, b"round 1 pages (bitmap of entry offsets)", ring_set(&out, k), pages(&[1, 3, 4, 9])) { return false; }
+    // vCPU writes went to the ring, not to the bitmap
+    if !want_dirty(n, &c, b"bitmap stays empty in ring mode", 0) { return false; }
+    // GET_DIRTY_LOG protected the pages: rewrite them and consume with RESET instead
+    let r = ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize);
+    if !want(n, b"RESET_DIRTY_RINGS returns the consumed entries", r as u64, 4) { return false; }
+    // a page written again before any reset... pages 3 and 5: 3 was protected by GET/RESET (upgrade), 5 is new
+    if !dirty_round(n, &c, pages(&[3, 5])) { return false; }
+    let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+    if !want(n, b"round 2 pages", ring_set(&out, k), pages(&[3, 5])) || !want(n, b"round 2 entries", k as u64, 2) { return false; }
+    if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != 2 { return fail(n, b"RESET_DIRTY_RINGS (2) return", 0); }
+    // RESET protected exactly the harvested pages: writing them faults again, untouched ones do not
+    // (page 3 written twice before a reset yields one entry)
+    if !dirty_round(n, &c, pages(&[3])) { return false; }
+    if !dirty_round(n, &c, pages(&[3])) { return false; }
+    let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+    if !want(n, b"entries for a page written twice before RESET", k as u64, 1) { return false; }
+    if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != 1 { return fail(n, b"RESET_DIRTY_RINGS (1) return", 0); }
+    // an entry userspace did not mark RESET is not consumed
+    if !dirty_round(n, &c, pages(&[7, 8])) { return false; }
+    if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != 0 { return fail(n, b"RESET_DIRTY_RINGS without RESET flags must consume nothing", 0); }
+    let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+    if !want(n, b"round 4 pages", ring_set(&out, k), pages(&[7, 8])) { return false; }
+    if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != 2 { return fail(n, b"RESET_DIRTY_RINGS (2) return", 0); }
+    // 40 rounds of pseudo-random write sets: every round's entries are exactly its write set
+    let mut x = 0x2545_f491u32;
+    for round in 0..40u64 {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        let m = (x as u64 & 0xfffe) | (1 << (1 + (round % 15)));
+        if !dirty_round(n, &c, m) { return false; }
+        let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+        if ring_set(&out, k) != m || k as u32 != m.count_ones() { return fail(n, b"random round: ring entries != written pages, round", round); }
+        if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != k as c_int { return fail(n, b"random round: RESET count", round); }
+    }
+    let s1 = dstats(&c);
+    if !want(n, b"stats: entries reset == entries pushed", s1.ring_resets - s0.ring_resets, s1.ring_pushes - s0.ring_pushes) { return false; }
+    // soft limit: 256 - 64 = 192 entries. GET_DIRTY_LOG re-protects without consuming, so 15-page rounds pile up entries.
+    let all = pages(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let mut used = 0u32;
+    while used + 15 <= ENTRIES - 64 {
+        if !dirty_round(n, &c, all) { return false; }
+        used += 15;
+        if dirty_get(&c, 0).is_err() { return fail(n, b"GET_DIRTY_LOG (re-protect) errno", errno() as u64); }
+    }
+    // the next round crosses the soft limit part-way: KVM_RUN leaves with KVM_EXIT_DIRTY_RING_FULL before it ends
+    (c.ram.add(0x800) as *mut u32).write_volatile(all as u32);
+    coherent(c.ram.add(0x800));
+    let (rc, e) = vrun(c.vcpu);
+    if rc != 0 { return fail(n, b"KVM_RUN crossing the soft limit: errno", e as u64); }
+    if !want(n, b"exit_reason (want 31 = DIRTY_RING_FULL)", rd32(c.run, R_EXIT_REASON) as u64, EXIT_DIRTY_RING_FULL as u64) { return false; }
+    let (rc, _) = vrun(c.vcpu);
+    if rc != 0 || rd32(c.run, R_EXIT_REASON) != EXIT_DIRTY_RING_FULL { return fail(n, b"a second KVM_RUN must exit DIRTY_RING_FULL again", rd32(c.run, R_EXIT_REASON) as u64); }
+    let k = ring_harvest(&c, ENTRIES, &mut tail, &mut out);
+    if !want(n, b"entries when the ring went soft-full (256 - 64)", k as u64, (ENTRIES - 64) as u64) { return false; }
+    if ioctl(c.vm, KVM_RESET_DIRTY_RINGS, 0usize) != k as c_int { return fail(n, b"RESET after full: count", 0); }
+    // the ring is drained: the interrupted round runs to its MMIO exit
+    if expect_mmio(n, &c, b"after reset", MMIO_GPA, true, 4).is_none() { return false; }
+    close(c.vm); close(kvm);
+    pass(n, b"vCPU writes land in the mmapped ring, RESET consumes+re-protects, soft limit exits KVM_RUN with DIRTY_RING_FULL")
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 28] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 30] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
-    (b"dirtylog", ph_dirtylog),
+    (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring),
     (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
 ];
 

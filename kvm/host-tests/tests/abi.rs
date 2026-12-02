@@ -70,8 +70,16 @@ fn caps() {
     assert_eq!(answer(KVM_CAP_IRQ_ROUTING, 40, false), 0);
     assert_eq!(answer(KVM_CAP_SIGNAL_MSI, 40, true), 1);
     assert_eq!(answer(KVM_CAP_MSI_DEVID, 40, false), 0);
+    // Dirty ring: the largest ring in bytes (65536 entries of 16), WITH_BITMAP is a plain 1.
+    assert_eq!((KVM_CAP_DIRTY_LOG_RING, KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP), (192, 223, 225));
+    assert_eq!(answer(KVM_CAP_DIRTY_LOG_RING, 40, true), 1 << 20);
+    assert_eq!(answer(KVM_CAP_DIRTY_LOG_RING_ACQ_REL, 40, false), 1 << 20);
+    assert_eq!(answer(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP, 40, true), 1);
+    assert_eq!(KVM_RESET_DIRTY_RINGS, 0xAEC7);
+    assert_eq!(exit::KVM_EXIT_DIRTY_RING_FULL, 31);
+    assert_eq!(core::mem::size_of::<KvmDirtyGfn>(), 16);
     for c in [KVM_CAP_SYNC_MMU, KVM_CAP_ARM_SVE, KVM_CAP_ARM_PMU_V3, KVM_CAP_ARM_MTE,
-              KVM_CAP_VCPU_EVENTS, KVM_CAP_DIRTY_LOG_RING, KVM_CAP_COALESCED_MMIO, KVM_CAP_GUEST_MEMFD,
+              KVM_CAP_VCPU_EVENTS, KVM_CAP_COALESCED_MMIO, KVM_CAP_GUEST_MEMFD,
               KVM_CAP_USER_MEMORY2, KVM_CAP_ARM_NISV_TO_USER, KVM_CAP_STEAL_TIME, KVM_CAP_ARM_EL1_32BIT, 9999] {
         assert_eq!(answer(c, 40, true), 0, "cap {c}");
     }

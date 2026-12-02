@@ -25,6 +25,7 @@ Options:
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
+                             blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
                              nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
@@ -160,12 +161,14 @@ LONGLINE_CHECK = (
     + "echo \"longline: $__n steps: PASS\"; test $__n = 80"
 )
 
-# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is ports/ffmpeg62
+# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is the rpi-ffmpeg-libs APK (leandros repo)
 # (FFmpeg 8.1 + V4L2 Request HEVC hwaccel): the ffmpeg CLI loads it, has the hevc_v4l2request hwaccel (device type drm) and the hevc/sand pieces, and decodes.
 FFREQ_CHECK = (
     "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"ffreq: $1: PASS\" || { echo \"ffreq: $1: FAIL\"; __f=1; }; }; "
     "t libs 'test -e /usr/lib/libavcodec.so.62 && test -e /usr/lib/libavutil.so.60 && test -e /usr/lib/libswresample.so.6'; "
+    "t apk_repo 'grep -qx https://forain.github.io/leandros-apk/edge/leandros /etc/apk/repositories && test -s /etc/apk/keys/leandros-apk-20261201.rsa.pub'; "
     "if [ \"$(uname -m)\" = aarch64 ]; then "
+    "t apkdb_libs 'grep -qx P:rpi-ffmpeg-libs /lib/apk/db/installed && grep -qx P:rpi-ffmpeg-tools /lib/apk/db/installed'; "
     "t ffmpeg_version '/usr/bin/ffmpeg -hide_banner -version | grep -q \"^ffmpeg version\"'; "
     "t hwaccel_drm '/usr/bin/ffmpeg -hide_banner -hwaccels | grep -qx drm'; "
     "t hevc_v4l2request 'grep -q hevc_v4l2request /usr/lib/libavcodec.so.62'; "
@@ -173,6 +176,24 @@ FFREQ_CHECK = (
     "t sand_unsand '/usr/bin/ffmpeg -hide_banner -filters | grep -q unsand'; "
     "t sw_decode '/usr/bin/ffmpeg -nostdin -v error -i /usr/share/sounds/leandros/clip-mpeg4-vorbis.mkv -f null -'; "
     "fi; test $__f = 0"
+)
+
+# lane apke2fs: e2fsprogs-leandros (APK from the leandros repo: Alpine e2fsprogs + undo-durable/guard/e2undo-crash patches) is the e2fsprogs in the image
+E2FS_CHECK = (
+    "__f=0; t() { __o=$(eval \"$2\" 2>&1) && echo \"e2fs: $1: PASS\" || { echo \"e2fs: $1: FAIL: $(echo $__o | tail -c 300)\"; __f=1; }; }; "
+    "t apkdb 'for p in e2fsprogs-leandros e2fsprogs-leandros-libs e2fsprogs-leandros-extra; do grep -qx P:$p /lib/apk/db/installed || exit 1; done; ! grep -qx P:e2fsprogs /lib/apk/db/installed'; "
+    "t bin_names 'for n in mke2fs mkfs.ext4 e2fsck fsck.ext4 resize2fs dumpe2fs e2undo; do command -v $n || exit 1; done'; "
+    "t patched_undo 'grep -q E2UNDO_CRASH /usr/sbin/e2undo'; "
+    "rm -f /tmp/e2.img /tmp/e2.undo; "
+    "t mkfs 'dd if=/dev/zero of=/tmp/e2.img bs=1M count=64 && mkfs.ext4 -q -F /tmp/e2.img'; "
+    "__b=$(dumpe2fs -h /tmp/e2.img 2>/dev/null | grep '^Block count'); "
+    "t fsck 'e2fsck -fn /tmp/e2.img'; "
+    "t resize_undo 'resize2fs -z /tmp/e2.undo /tmp/e2.img 40M'; "
+    "t fsck_shrunk 'e2fsck -fn /tmp/e2.img'; "
+    "t e2undo_run 'e2undo /tmp/e2.undo /tmp/e2.img'; "
+    "t fsck_restored 'e2fsck -fn /tmp/e2.img'; "
+    "t size_restored 'dumpe2fs -h /tmp/e2.img 2>/dev/null | grep -qx \"$__b\"'; "
+    "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
 
 SYSFS_CHECK = (
@@ -312,6 +333,8 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
 SUITES = {
     "ffreq": [FFREQ_CHECK],
+    "e2fs": [E2FS_CHECK],
+    "devmem": ["/bin/devmemtest"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -346,7 +369,7 @@ SUITES = {
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/pcachetest",
-                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/chroottest", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/chroottest", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -539,6 +562,7 @@ SUITES = {
     # kvm-plan step 7a: unmodified QEMU -accel kvm inside the guest (aarch64 TCG, CONFIG_KVM=y, network for apk; opt-in, not in regress)
     "kvmqemu": ["host:kvmqemutest.py"],
     "kvmqemuv2": ["host:kvmqemutest.py"],
+    "kvmqemumig": ["host:kvmqemutest.py"],  # only the save/restore (migrate to a file and back) nested-guest case
     # lane kmodblk: a kexec'd kernel mounts root with VIRTIO_BLK=m (CONFIG_VIRTIO_BLK=m build only).
     "kexecblk": ["host:kexecblktest.py"],
     # lane kexecacpi: x86_64 ACPI tables in Reserved RAM above 2 GiB survive kexec (own boot, 6G + max-ram-below-4g=3G).
@@ -562,6 +586,7 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
+    "blkpgreg": ["host:blkpgregtest.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
     "rpi5check": ["host:rpi5checktest.py"],
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
@@ -1338,6 +1363,8 @@ def main(argv):
             print("SKIP el2boot: need aarch64 under TCG (virtualization=on)")
             return 0
         os.environ["LEANDROS_VIRT"] = "1"
+    if "kvmqemumig" in suites:
+        os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "nitrox86" in suites or "nitrolevel" in suites:

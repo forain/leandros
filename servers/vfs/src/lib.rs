@@ -1818,6 +1818,8 @@ pub enum VnodeKind {
     DevZero,
     /// /dev/full (1:7) — reads return zero bytes; every write fails ENOSPC.
     DevFull,
+    /// /dev/mem (1:1) — physical memory, STRICT_DEVMEM: non-RAM only, CAP_SYS_RAWIO at open.
+    DevMem { pos: u64 },
     /// One end of a pipe.
     Pipe { ring: usize, is_write: bool },
     /// One end of a pseudo-terminal pair (`/dev/ptmx` or `/dev/pts/N`).
@@ -2356,7 +2358,7 @@ pub fn fd_epoll_eperm(pid: u32, fd: usize) -> bool {
         }
     };
     match kind {
-        VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevFb { .. }
+        VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => true,
         VnodeKind::RamFile { is_dir, .. } => is_dir,
         VnodeKind::TmpFile { idx, .. } => {
@@ -4462,6 +4464,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/dev/null",    data: b"" },
     RamEntry { path: b"/dev/zero",    data: b"" },
     RamEntry { path: b"/dev/full",    data: b"" },
+    RamEntry { path: b"/dev/mem",     data: b"" },
     RamEntry { path: b"/dev/urandom", data: b"" },
     RamEntry { path: b"/dev/random",  data: b"" },
     RamEntry { path: b"/dev/stdin",   data: b"" },
@@ -9862,6 +9865,10 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             VnodeKind::DevZero
         } else if lookup_path == b"/dev/full" {
             VnodeKind::DevFull
+        } else if lookup_path == b"/dev/mem" {
+            // Linux open_port(): CAP_SYS_RAWIO in the initial namespace, else EPERM.
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_RAWIO) { return err_reply(-1); }
+            VnodeKind::DevMem { pos: 0 }
         } else if lookup_path == b"/dev/urandom" || lookup_path == b"/dev/random" {
             VnodeKind::DevUrandom
         } else if lookup_path == b"/dev/stdin" {
@@ -10851,6 +10858,11 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
             }
             val_reply(n as u64)
         }
+        VnodeKind::DevMem { pos } => {
+            let r = devmem_xfer(*pos, buf as usize, count, false);
+            if r > 0 { *pos += r as u64; }
+            if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
+        }
         VnodeKind::DevUrandom => {
             // /dev/urandom and /dev/random: the kernel CSPRNG, the same one
             // getrandom(2) uses (sched::random). Never blocks — it is seeded
@@ -11251,6 +11263,11 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
     let buf = buf_ptr as *const u8;
     match &mut tbl.fds[fd].kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
+        VnodeKind::DevMem { pos } => {
+            let r = devmem_xfer(*pos, buf as usize, count, true);
+            if r > 0 { *pos += r as u64; }
+            if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
+        }
         VnodeKind::DevUrandom | VnodeKind::DevNull | VnodeKind::DevZero =>
             val_reply(count as u64),
         // fanotify permission verdict: struct fanotify_response { s32 fd; u32 response }.
@@ -11954,6 +11971,16 @@ fn handle_lseek(pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
             };
             if new_pos < 0 { return err_reply(-22); }
             set_dir_pos(&mut tbl.fds[fd], new_pos as usize);
+            val_reply(new_pos as u64)
+        }
+        VnodeKind::DevMem { pos } => {
+            let new_pos = match whence {
+                SEEK_SET => offset,
+                SEEK_CUR => *pos as i64 + offset,
+                _        => return err_reply(-22),
+            };
+            if new_pos < 0 { return err_reply(-22); }
+            *pos = new_pos as u64;
             val_reply(new_pos as u64)
         }
         VnodeKind::DevFb { pos } => {
@@ -13196,7 +13223,27 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                     r
                 };
                 match r {
-                    Some((n, d)) => (n, d, 0x5000_0000 + cur as u64),
+                    Some((n, d)) => {
+                        // Block sysfs: d_ino is the registered id stat reports.
+                        let ino = if sysclass::is_overlay_dev(dev) {
+                            // Same inode lstat reports for the child (links, dirs, attributes).
+                            sysclass::dir_path(dev, level).map_or(0x5000_0000 + cur as u64, |mut pp| {
+                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
+                                pp.extend_from_slice(&name[..n]);
+                                let mut lb = [0u8; 96];
+                                if sysclass::link(&pp, &mut lb).is_some() { path_ino(&pp, 6) }
+                                else if let Some((d2, l2)) = sysclass::dir(&pp) { 0x5000_0000 + (d2 as u64) * 8 + l2 as u64 }
+                                else { path_ino(&pp, 5) }
+                            })
+                        } else {
+                            block::sysfs_dir_path(dev, level).and_then(|mut pp| {
+                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
+                                pp.extend_from_slice(&name[..n]);
+                                block::sysfs_node_id(&pp)
+                            }).map_or(0x5000_0000 + cur as u64, |i| i.0)
+                        };
+                        (n, d, ino)
+                    }
                     None => break,
                 }
             };
@@ -14460,9 +14507,9 @@ pub enum FhFs {
     F2fs,
     /// tmpfs: ino; decoded by the pool slot owning the inode.
     Tmpfs,
-    /// sysfs / cgroup2 (Linux kernfs): handles exist, but their inodes are
-    /// synthesized from the path, so no inode -> path map exists and decode goes
-    /// through the issued-this-boot table (the only user of FH_TABLE).
+    /// sysfs / cgroup2 (Linux kernfs): cgroup2 and the synthesized block sysfs
+    /// nodes decode by registered id + generation; the remaining sysfs nodes
+    /// (static, staged: their inodes are path hashes) go through FH_TABLE.
     Kernfs,
     /// No export operations (Linux: procfs, devpts, mqueue, fuse without
     /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
@@ -14499,6 +14546,8 @@ static FH_TABLE: Mutex<alloc::vec::Vec<((u64, u64), alloc::vec::Vec<u8>)>> = Mut
 
 pub fn fh_remember(id: (u64, u64), path: &[u8]) {
     if matches!(fh_fs(path), FhFs::NoExport) { return; }
+    // Block sysfs nodes carry registered ids (id + generation): no table entry.
+    if block::is_sysfs_ino(id.1) && block::is_sysfs_path(path) { return; }
     // cgroup2 nodes decode by id (generation + slot): no table entry.
     if cgroupfs::is_path(path) && cgroupfs::ino_gen(id.1).is_some() { return; }
     let mut t = FH_TABLE.lock();
@@ -14559,6 +14608,7 @@ fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), 
 
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
+    if block::is_sysfs_path(host) { return block::sysfs_node_id(host).map_or(0, |i| i.1); }
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
     if fh_fs(host) != FhFs::F2fs { return 0; }
     f2fs_ino_path(host, id.1).map(|r| r.2).unwrap_or(0)
@@ -14598,6 +14648,12 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
         }
         FhFs::Kernfs | FhFs::Other => {}
     }
+    if block::is_sysfs_ino(ino) && path_under(mp, b"/sys") {
+        // Block sysfs: the id names the node, the generation its registration;
+        // a removed node, or one re-added under a new generation, is ESTALE.
+        let (p, g) = block::sysfs_node_by_id(ino)?;
+        return if gen == 0 || gen == g { Some(p) } else { None };
+    }
     if cgroupfs::mounted() && path_under(mp, cgroupfs::ROOT) {
         // cgroup2: the id carries slot + generation; a removed cgroup is ESTALE.
         return cgroupfs::handle_path(ino, gen).ok();
@@ -14630,7 +14686,7 @@ fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>
     out.extend_from_slice(&0x4ci32.to_le_bytes());
     out.extend_from_slice(&id.1.to_le_bytes());
     let hp = FH_TABLE.lock().iter().find(|e| e.0 == id).map(|e| e.1.clone());
-    let g = match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) };
+    let g = if let Some((_, g)) = block::sysfs_node_by_id(id.1) { g } else { match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) } };
     out.extend_from_slice(&g.to_le_bytes());
     if let Some(n) = name { out.extend_from_slice(n); out.push(0); }
     while (out.len()) % 4 != 0 { out.push(0); }
@@ -15139,7 +15195,7 @@ fn poll_vnode_foreign(kind: &VnodeKind) -> bool {
         | VnodeKind::DynamicDevice { .. }
         // The static kinds (`static_poll_tag`): no producer at all.
         | VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
-        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. })
 }
 
@@ -15221,7 +15277,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
              sched::poll_tag(sched::poll_class::PTY, p as u32))
         }
         VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
-        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => {
             // Always ready and never changing: a poller parks on these only
             // under EPOLLET after the first edge, or for bits they never
@@ -16073,7 +16129,7 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Mes
         if !block::path_for_rdev(major, minor, &mut buf) { return err_reply(-6); }
     } else {
         let fixed: Option<&[u8]> = match (major, minor) {
-            (1, 3) => Some(b"/dev/null"), (1, 5) => Some(b"/dev/zero"), (1, 7) => Some(b"/dev/full"),
+            (1, 1) => Some(b"/dev/mem"), (1, 3) => Some(b"/dev/null"), (1, 5) => Some(b"/dev/zero"), (1, 7) => Some(b"/dev/full"),
             (1, 8) => Some(b"/dev/random"), (1, 9) => Some(b"/dev/urandom"),
             (5, 0) => Some(b"/dev/tty"), (5, 1) => Some(b"/dev/console"),
             (5, 2) => Some(b"/dev/ptmx"), (29, 0) => Some(b"/dev/fb0"),
@@ -17393,6 +17449,53 @@ fn dyn_dev_meta_rdev(rdev: u64) -> xattr::FileMeta {
 }
 
 /// /dev/fb0: root:video 0660 (writing it paints over whoever owns the screen).
+/// /dev/mem read/write (Linux STRICT_DEVMEM): `[pos, pos+count)` must be non-RAM
+/// (EPERM otherwise). The range is mapped uncached per access and moved with
+/// naturally aligned volatile accesses (a 4-byte read of a 32-bit register is
+/// one 32-bit bus access). Returns bytes moved or a negative errno.
+fn devmem_xfer(pos: u64, user: usize, count: usize, write: bool) -> i64 {
+    let n = count.min(0x1_0000);
+    if n == 0 { return 0; }
+    let end = match pos.checked_add(n as u64) { Some(e) => e, None => return -14 };
+    if mm::buddy::is_ram(pos as usize, n) { return -1; } // EPERM
+    let va = match mm::kva::ioremap(pos, n, mm::kva::CacheMode::Uncached) { Some(v) => v, None => return -12 };
+    let mut done = 0usize;
+    let mut res = n as i64;
+    while done < n {
+        let a = pos as usize + done;
+        let left = n - done;
+        let w = if a % 8 == 0 && left >= 8 { 8 } else if a % 4 == 0 && left >= 4 { 4 }
+                else if a % 2 == 0 && left >= 2 { 2 } else { 1 };
+        let mut tmp = [0u8; 8];
+        let p = (va + done) as *mut u8;
+        let bad = if write {
+            if unsafe { sched::uaccess::copy_raw(tmp.as_mut_ptr(), (user + done) as *const u8, w) } != 0 { true }
+            else {
+                unsafe { match w {
+                    8 => core::ptr::write_volatile(p as *mut u64, u64::from_ne_bytes(tmp)),
+                    4 => core::ptr::write_volatile(p as *mut u32, u32::from_ne_bytes(tmp[..4].try_into().unwrap())),
+                    2 => core::ptr::write_volatile(p as *mut u16, u16::from_ne_bytes(tmp[..2].try_into().unwrap())),
+                    _ => core::ptr::write_volatile(p, tmp[0]),
+                } }
+                false
+            }
+        } else {
+            unsafe { match w {
+                8 => tmp = core::ptr::read_volatile(p as *const u64).to_ne_bytes(),
+                4 => tmp[..4].copy_from_slice(&core::ptr::read_volatile(p as *const u32).to_ne_bytes()),
+                2 => tmp[..2].copy_from_slice(&core::ptr::read_volatile(p as *const u16).to_ne_bytes()),
+                _ => tmp[0] = core::ptr::read_volatile(p),
+            } }
+            unsafe { sched::uaccess::copy_raw((user + done) as *mut u8, tmp.as_ptr(), w) != 0 }
+        };
+        if bad { res = if done > 0 { done as i64 } else { -14 }; break; }
+        done += w;
+    }
+    mm::kva::iounmap(va);
+    let _ = end;
+    res
+}
+
 fn fb_meta() -> xattr::FileMeta {
     xattr::FileMeta { mode: 0o020000 | 0o660, uid: 0, gid: GID_VIDEO }
 }
@@ -18074,7 +18177,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
     }
     if let VnodeKind::SysBlock { dev, level, .. } = kind {
         write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0,
-                        0x5000_0000 + (dev as u64) * 8 + level as u64, 0, 0);
+                        block::sysfs_dir_ino(dev, level), 0, 0);
         return ok_reply();
     }
 
@@ -18134,6 +18237,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         VnodeKind::DevVt { vt, .. } => (S_IFCHR | 0o620, 0, VT_INO_BASE + vt as u64),
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom
         | VnodeKind::DevFb { .. } => (S_IFCHR | 0o666, 0, 0),
+        VnodeKind::DevMem { .. } => (S_IFCHR | 0o640, 0, 0),
         // DynamicDevice is handled by the early return above (it needs st_rdev);
         // this arm exists only for match exhaustiveness.
         VnodeKind::DynamicDevice { .. } => return err_reply(-9),
@@ -18230,6 +18334,7 @@ fn char_dev_rdev(kind: &VnodeKind) -> u64 {
         VnodeKind::DevNull => makedev(1, 3),
         VnodeKind::DevZero => makedev(1, 5),
         VnodeKind::DevFull => makedev(1, 7),
+        VnodeKind::DevMem { .. } => makedev(1, 1),
         VnodeKind::DevUrandom => makedev(1, 9),
         VnodeKind::DevFb { .. } => makedev(29, 0),
         _ => 0,
@@ -18247,6 +18352,7 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
         b"/dev/null" => makedev(1, 3),
         b"/dev/zero" => makedev(1, 5),
         b"/dev/full" => makedev(1, 7),
+        b"/dev/mem" => makedev(1, 1),
         b"/dev/random" => makedev(1, 8),
         b"/dev/urandom" => makedev(1, 9),
         b"/dev/tty" => makedev(5, 0),
@@ -18432,6 +18538,10 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
             write_stat_full_rdev(stat_ptr, 0o020666, 1, 0, 2, 0, 0, dev_node_rdev(lookup_path));
             return ok_reply();
         }
+        if lookup_path == b"/dev/mem" {
+            write_stat_full_rdev(stat_ptr, 0o020640, 1, 0, 2, 0, 0, dev_node_rdev(lookup_path));
+            return ok_reply();
+        }
         if lookup_path == b"/dev/fb0" {
             let m = fb_meta();
             write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, 2, m.uid, m.gid, makedev(29, 0));
@@ -18503,13 +18613,13 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
         }
         if block::is_sysfs_path(lookup_path) {
             if let Some((dev, level)) = block::sysfs_dir(lookup_path) {
-                write_stat(stat_ptr, 0o040755, 0,
-                           0x5000_0000 + (dev as u64) * 8 + level as u64);
+                write_stat(stat_ptr, 0o040755, 0, block::sysfs_dir_ino(dev, level));
                 return ok_reply();
             }
             let mut buf = [0u8; TMP_BUF_SIZE];
             if let Some(n) = block::sysfs_attr(lookup_path, &mut buf) {
-                write_stat(stat_ptr, 0o100444, n as u64, path_ino(lookup_path, 5));
+                let ino = block::sysfs_node_id(lookup_path).map_or_else(|| path_ino(lookup_path, 5), |i| i.0);
+                write_stat(stat_ptr, 0o100444, n as u64, ino);
                 return ok_reply();
             }
             // ENOENT — nothing else exists under the synthesized subtree
@@ -18648,6 +18758,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
             VnodeKind::DevNull => FdInfo::Static(b"/dev/null"),
             VnodeKind::DevZero => FdInfo::Static(b"/dev/zero"),
             VnodeKind::DevFull => FdInfo::Static(b"/dev/full"),
+            VnodeKind::DevMem { .. } => FdInfo::Static(b"/dev/mem"),
             VnodeKind::Pipe { ring, .. } => FdInfo::Pipe(*ring),
             // ptsname(3) in some libcs is a readlink of /proc/self/fd/N on the
             // *master*, and ttyname(3) on the slave is the same readlink — so

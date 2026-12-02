@@ -68,10 +68,11 @@ impl Vm {
 
     /// Map the page of `ipa` into stage 2 (called by kvm-run on a stage-2 abort
     /// with the vCPU thread inside the VM's address space). `exec` = instruction abort.
-    pub fn fault(&self, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
+    pub fn fault(&self, v: Option<&Vcpu>, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
         let r = self.fault_inner(ipa, write, exec);
         // Mapped writable, then marked: GET_DIRTY_LOG protects before it snapshots (dirty.rs).
-        if r.is_ok() && write { self.mark_dirty(ipa); }
+        // A vCPU's write goes to its dirty ring when one is enabled.
+        if r.is_ok() && write { self.mark_dirty_in(v, ipa); }
         r
     }
 
@@ -91,7 +92,15 @@ impl Vm {
                 }
                 return Ok(());
             }
+            // Dirty logging write-protected a leaf that was writable (Linux: relax the permission of the
+            // existing mapping, `kvm_pgtable_stage2_relax_perms`): same pinned frame, no unmap, no re-pin.
+            if self.s2.lock().relax_write(page) {
+                unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
+                self.dstats.wp_upgrades.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             // Read-only mapping, write fault: the frame may be shared (CoW), so drop it and re-pin for write.
+            self.dstats.repins.fetch_add(1, Ordering::Relaxed);
             self.unmap_ipa(page, 4096);
         }
         for attempt in 0..2 {

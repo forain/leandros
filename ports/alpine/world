@@ -8,7 +8,7 @@ musl
 firefox
 ffmpeg-libavcodec
 # Firefox dlopens libavcodec.so.<=62 only; edge's ffmpeg is .63. The .62 libs come from ffmpeg8-libavcodec on x86_64
-# (ports/alpine/world.x86_64) and from ports/ffmpeg62 on aarch64 (FFmpeg 8.1 + V4L2 Request HEVC hwaccel).
+# (ports/alpine/world.x86_64) and from the rpi-ffmpeg-libs APK on aarch64 (ports/alpine/world.aarch64; FFmpeg 8.1 + V4L2 Request HEVC hwaccel).
 libpulse
 font-dejavu
 git
@@ -50,3 +50,8 @@ mtdev
 pixman
 libdisplay-info
 kmscube
+# LeandrOS-patched e2fsprogs (forain/leandros-apk): undo-durable + shrink-guard + e2undo-crash patches; provides/replaces Alpine's
+# e2fsprogs, -libs, -extra (provider_priority), so name all three. Used by the installer, ext4 shrink and the e2undo tests.
+e2fsprogs-leandros
+e2fsprogs-leandros-libs
+e2fsprogs-leandros-extra

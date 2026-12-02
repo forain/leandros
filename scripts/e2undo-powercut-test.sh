@@ -1,6 +1,6 @@
 #!/bin/sh
 # e2undo-powercut-test.sh [aarch64|x86_64] -- power-cut model for the e2undo file
-# that ports/e2fsprogs' patched libext2fs keeps durable (undo-durable.patch).
+# that e2fsprogs-leandros' (APK) patched libext2fs keeps durable (undo-durable.patch).
 # kill -9 keeps the host page cache, so it cannot tell a durable undo file from
 # one that only reached cache. Here resize2fs -z runs under an LD_PRELOAD tracer
 # (e2undo-powercut/wtrace.c) that records every write/fsync/ftruncate to the image
@@ -14,12 +14,12 @@
 set -eu
 ARCH="${1:-x86_64}"; CUTS="${CUTS:-40}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LIB="$ROOT/ports/e2fsprogs/out/$ARCH/usr/lib"
-[ -f "$LIB/libext2fs.so.2" ] || { echo "build ports/e2fsprogs first"; exit 2; }
+LIB=$(mktemp -d "${TMPDIR:-/tmp}/e2fs-lib.XXXXXX")
+python3 -I "$ROOT/scripts/e2fs-patched-lib.py" "$ARCH" "$LIB" || { echo "no patched libext2fs from the e2fsprogs-leandros-libs lock entry"; exit 2; }
 . "$ROOT/scripts/container-lib.sh"
 leandros_pick_alpine || { echo "no Alpine backend: $ALPINE_WHY"; exit 2; }
 SNAP=$(mktemp -d "${TMPDIR:-/tmp}/e2undo-pc.XXXXXX")
-mkdir -p "$SNAP/lib"; cp "$LIB/libext2fs.so.2" "$LIB/libleandros_ssp.so.1" "$SNAP/lib/"
+mkdir -p "$SNAP/lib"; cp "$LIB/libext2fs.so.2" "$SNAP/lib/"; rm -rf "$LIB"
 cp "$ROOT/scripts/e2undo-powercut/wtrace.c" "$ROOT/scripts/e2undo-powercut/replay.py" "$SNAP/"
 cat > "$SNAP/run.sh" <<'IN'
 set -eu

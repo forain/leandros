@@ -487,7 +487,7 @@ def main():
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "execdev", "chroottest", "nstest", "leakns", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "mnttest", "seccomptest", "bpftest", "preadtest", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "blkpgtest", "execdev", "chroottest", "nstest", "leakns", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "mnttest", "seccomptest", "bpftest", "preadtest", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -2897,19 +2897,6 @@ def main():
     else:
         print(f"  (no GStreamer staged: {_gst_root} missing — ports/gstreamer/build.sh {arch})")
 
-    # ── FFmpeg 8.1 + V4L2 Request HEVC hwaccel (aarch64, ports/ffmpeg62) ──────
-    # libavcodec.so.62/libavutil.so.60/libswresample.so.6 (+ avformat/avfilter/avdevice/swscale) and
-    # /usr/bin/ffmpeg, ffprobe from the Raspberry Pi FFmpeg fork; replaces Alpine's ffmpeg8 on aarch64.
-    _ff_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             "..", "ports", "ffmpeg62", "out", arch))
-    if arch == "aarch64":
-        if os.path.isfile(os.path.join(_ff_root, "usr", "lib", "libavcodec.so.62")):
-            _ff_n, _ff_bytes, _ff_won = _overlay_port_tree(_ff_root)
-            print(f"  FFmpeg(v4l2request): {_ff_n} file(s), {_ff_bytes // (1024 * 1024)} MiB "
-                  f"from {_ff_root}; image copy kept for {len(_ff_won)}: {' '.join(sorted(_ff_won))}")
-        else:
-            print(f"  (no FFmpeg v4l2request staged: {_ff_root} missing — ports/ffmpeg62/build.sh {arch})")
-
     # ── libflatpak (optional, ports/libflatpak) ─────────────────────────────
     # libflatpak.so.0 + closure (ostree, json-glib, libarchive, gpgme, ...) so
     # cosmic-store's Flatpak backend starts without `apk add flatpak`. Same overlay rules.
@@ -2921,22 +2908,6 @@ def main():
               f"from {_lfp_root}; image copy kept for {len(_lfp_won)}: {' '.join(sorted(_lfp_won))}")
     else:
         print(f"  (no libflatpak staged: {_lfp_root} missing — ports/libflatpak/build.sh {arch})")
-
-    # ── e2fsprogs (optional, ports/e2fsprogs) ─────────────────────────────────
-    # Alpine's e2fsck/resize2fs/dumpe2fs/e2undo/mke2fs in /usr/sbin (+ closure
-    # in /usr/lib, /etc/mke2fs.conf). Also hard-linked into /bin (the console
-    # login's PATH is /bin alone).
-    _e2_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             "..", "ports", "e2fsprogs", "out", arch))
-    if os.path.isfile(os.path.join(_e2_root, "usr", "sbin", "e2fsck")):
-        _e2_n, _e2_bytes, _e2_won = _overlay_port_tree(_e2_root)
-        for _name in ("e2fsck", "resize2fs", "dumpe2fs", "e2undo", "mke2fs"):
-            _p = os.path.realpath(os.path.join(_e2_root, "usr", "sbin", _name))
-            if os.path.isfile(_p):
-                bin_files.append((_name, _p, 0o100755))
-        print(f"  e2fsprogs: {_e2_n} file(s), {_e2_bytes // 1024} KiB from {_e2_root}")
-    else:
-        print(f"  (no e2fsprogs staged: {_e2_root} missing — ports/e2fsprogs/build.sh {arch})")
 
     # ── Vanilla Alpine packages (ports/alpine/<arch>.lock) ───────────────────
     # Firefox, git, ripgrep, dosfstools, xfsprogs, musl, apk-tools, ... are the
@@ -3007,7 +2978,14 @@ def main():
     m4_share_files.append(("/etc/apk", "world", ("\n".join(_ap_world) + "\n").encode()))
     _ap_rel = alpinepkgs.lk.REL
     m4_share_files.append(("/etc/apk", "repositories", "".join(
-        f"{alpinepkgs.lk.MIRROR}/{_ap_rel}/{r}\n" for r in ("main", "community")).encode()))
+        f"{alpinepkgs.lk.MIRROR}/{_ap_rel}/{r}\n" for r in ("main", "community")).encode()
+        + (alpinepkgs.lk.LEANDROS_PUBLIC_URL + "\n").encode()))
+    # LeandrOS repository signing key(s) (ports/apk/keys), beside alpine-keys: in-guest `apk upgrade` verifies with them.
+    _lk_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "apk", "keys"))
+    m4_share_dirs.add("/etc/apk/keys")
+    for _kn in sorted(os.listdir(_lk_dir)):
+        if _kn.endswith(".rsa.pub"):
+            m4_share_files.append(("/etc/apk/keys", _kn, os.path.join(_lk_dir, _kn)))
     # LeandrOS files that sit beside the packages
     _ff_port = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "firefox")
     bin_files.append(("firefox", os.path.join(_ff_port, "firefox.sh"), 0o100755))
@@ -3025,8 +3003,12 @@ def main():
     for _n in ("git", "git-upload-pack", "git-receive-pack", "git-upload-archive", "less", "nano", "rg"):
         bin_files.append((_n, f"/usr/bin/{_n}".encode(), S_IFLNK | 0o777))
     bin_files.append(("kmscube", b"/usr/bin/kmscube", S_IFLNK | 0o777))
-    for _n in ("mkfs.fat", "mkfs.xfs"):
+    for _n in ("mkfs.fat", "mkfs.xfs", "e2fsck", "mke2fs", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4",
+               "fsck.ext2", "fsck.ext3", "fsck.ext4"):
         bin_files.append((_n, f"/sbin/{_n}".encode(), S_IFLNK | 0o777))
+    # e2fsprogs-leandros-extra (APK, forain/leandros-apk) keeps the tools in /usr/sbin
+    for _n in ("resize2fs", "dumpe2fs", "e2undo", "tune2fs", "debugfs", "e2image"):
+        bin_files.append((_n, f"/usr/sbin/{_n}".encode(), S_IFLNK | 0o777))
 
     # apk-shadow: the choke point. After every ship set is appended, a non-apk
     # entry whose image path a package owns is dropped.
@@ -3452,6 +3434,14 @@ def main():
                    for n in sorted(os.listdir(os.path.join(_apk_root, "..", "..", "..")))]
         _provs = list(apkdb.STATIC_PROVIDES)
         _lock_names = {x[0] for x in _ap_stanzas}
+        # A name a locked package provides (e2fsprogs-libs from e2fsprogs-leandros-libs, libuuid, ...) must not also be
+        # a leandros-base provide: a second provider makes apk 3 report "conflicts: leandros-base", so the base's
+        # /bin/sh and so:* provides vanish and every `apk add` fails. Stale ports/*/out trees of removed ports
+        # (ports/e2fsprogs) still list such closure provides.
+        for _n, _st in _ap_stanzas:
+            for _l in _st.decode().split("\n"):
+                if _l.startswith("p:"):
+                    _lock_names.update(x.split("=")[0] for x in _l[2:].split())
         _provs += [p for p in apkdb.closure_provides(_p_dirs) if p.split("=")[0] not in _lock_names]
         _libs = [(n, h) for n, h, _m in lib_files + usr_lib_files]
         _libs += [(n, h) for d, n, h in m4_share_files + m5_exec_files if d in ("/lib", "/usr/lib")]
