@@ -519,3 +519,15 @@ pub fn live_apply(root: &Path, timezone: Option<&str>, console_keymap: Option<&s
     }
     Ok(())
 }
+
+impl std::fmt::Debug for Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Setup")
+            .field("user", &self.user)
+            .field("timezone", &self.timezone)
+            .field("keymap", &self.keymap.as_ref().map(|k| k.spec()))
+            .field("lock_root", &self.lock_root)
+            .field("hash", &self.hash.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
