@@ -117,11 +117,12 @@ echo "== phase 1: v1a free install"
 LEANDROS_USB_IMAGE="$STICK" boot_vm stick --usb-stick=gpt --install-target="$IMG,nvme"
 [ -f "$BIN" ] && { $REMOTE push "$BIN" /tmp/leandros-install >/dev/null; r 'chmod +x /tmp/leandros-install'; }
 LI=/tmp/leandros-install
-# Setup wave: the first install personalizes the account (alice, uid 1000); the reinstall must keep it (keep-home).
-# DBREINST_PLAIN=1 runs the original flow (no --user; the installed root then equals the stick root byte for byte).
-PLAIN="${DBREINST_PLAIN:-}"
+# Default: the plain flow (no --user; the installed root equals the stick root byte for byte).
+# DBREINST_SETUP=1: the first install personalizes the account (alice, uid 1000), the keep-home reinstall must keep it
+# (same --user, new time zone) and refuses a different --user; the sha256 root check does not apply (root is personalized).
+SETUP="${DBREINST_SETUP:-}"
 S1=""; S2=""; SB=""
-if [ -z "$PLAIN" ]; then S1="--user alice --password-hash-file /tmp/pw.hash --timezone Europe/Berlin --keep-root-password"; S2="--user alice --password-hash-file /tmp/pw.hash --timezone Europe/Paris --keep-root-password"; SB="--user bob --password-hash-file /tmp/pw.hash --keep-root-password"; fi
+if [ -n "$SETUP" ]; then S1="--user alice --password-hash-file /tmp/pw.hash --timezone Europe/Berlin --keep-root-password"; S2="--user alice --password-hash-file /tmp/pw.hash --timezone Europe/Paris --keep-root-password"; SB="--user bob --password-hash-file /tmp/pw.hash --keep-root-password"; fi
 PWH="$(openssl passwd -6 -salt abcdefgh12345678 'correct horse')"
 mkhash() { r "umask 077; printf '%s\\n' '$PWH' > /tmp/pw.hash"; }
 mkhash
@@ -136,7 +137,7 @@ use_loader "$IMG" leandros.conf
 boot_vm inst --boot-disk="$IMG,nvme"
 r 'mount | grep -q " /home " && echo HOMEMNT' | grep -q HOMEMNT || fail "/home is not a mount in the installed system"
 r 'echo reinstall-keep > /home/keep.txt && sync && cat /home/keep.txt' | grep -q reinstall-keep || fail "write /home/keep.txt"
-[ -n "$PLAIN" ] || r 'echo alice-keep > /home/alice/keep.txt && chown 1000:1000 /home/alice/keep.txt && sync && stat -c "%u %g" /home/alice/keep.txt' | grep -q '^1000 1000' || fail "write /home/alice/keep.txt"
+[ -z "$SETUP" ] || r 'echo alice-keep > /home/alice/keep.txt && chown 1000:1000 /home/alice/keep.txt && sync && stat -c "%u %g" /home/alice/keep.txt' | grep -q '^1000 1000' || fail "write /home/alice/keep.txt"
 stop_vm
 use_loader "$IMG" orig
 ok "home file written"
@@ -186,7 +187,7 @@ r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --dry-run --jso
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" || { tail -3 "$WORK/dry.log"; fail "dry run did not finish"; }
 grep -q '"mode":"reinstall"' "$WORK/dry.log" && grep -q '"action":"keep"' "$WORK/dry.log" && grep -q 'EFI/leandros' "$WORK/dry.log" || fail "dry run plan lacks partitions/actions/esp files"
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --json; echo rc=\$?" | grep -q 'rc=1' && ok "refused without --yes" || fail "ran without --yes"
-if [ -z "$PLAIN" ]; then
+if [ -n "$SETUP" ]; then
 # Different account over the kept home: refused before any write (design: "username cannot change while keeping home").
 mkhash
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json $SB; echo rc=\$?" > "$WORK/bob.log"
@@ -212,7 +213,7 @@ echo "== phase 6: host asserts"
 [ "$(esp_snap "$IMG")" = "$E0" ] && ok "foreign ESP files unchanged" || fail "foreign ESP files changed"
 [ "$(hpart "$IMG" 5)" != "$R_DAMAGED" ] && ok "root p5 was rewritten"
 BYTES=$(extract_root "$IMG" "$WORK/root.img")
-if [ -n "$PLAIN" ]; then
+if [ -z "$SETUP" ]; then
 [ "$(head -c "$BYTES" "$WORK/root.img" | shasum -a 256 | cut -d' ' -f1)" = "$RSHA" ] || fail "the installed root differs from the copy source (done.root_sha256)"
 ok "installed root == the stick's root (sha256 $RSHA)"
 else ok "personalized reinstall: root differs from the stick root by design (account/time zone applied); fsck below"; fi
@@ -230,7 +231,7 @@ boot_vm after --boot-disk="$IMG,nvme"
 CMD=$(r 'cat /proc/cmdline'); echo "$CMD" | grep -qi "root=PARTUUID=$ROOT_PU" && ok "root=PARTUUID=$ROOT_PU (unchanged)" || fail "cmdline root"
 echo "$CMD" | grep -q 'blk.rw=' && ok "blk.rw= on the cmdline" || fail "blk.rw= missing"
 r 'cat /home/keep.txt' | grep -q reinstall-keep && ok "/home/keep.txt survived" || fail "home file lost"
-if [ -z "$PLAIN" ]; then
+if [ -n "$SETUP" ]; then
 r 'cat /home/alice/keep.txt; stat -c "own=%u:%g" /home/alice/keep.txt; id alice; cat /etc/timezone; ls /home | tr "\n" " "' > "$WORK/alice.out"
 grep -q 'alice-keep' "$WORK/alice.out" && grep -q 'own=1000:1000' "$WORK/alice.out" || { cat "$WORK/alice.out"; fail "/home/alice/keep.txt lost or re-owned"; }
 grep -q 'uid=1000(alice)' "$WORK/alice.out" && grep -q 'Europe/Paris' "$WORK/alice.out" || { cat "$WORK/alice.out"; fail "alice account / reinstall timezone"; }
