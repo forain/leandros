@@ -38,7 +38,7 @@ pub struct Sink {
     pub flip: Option<fn(obj: u32, phys: u64, w: u32, h: u32, pitch: u32) -> Result<(), DriverError>>,
 }
 
-struct Fb { obj: u32, phys: u64, w: u32, h: u32, pitch: u32 }
+struct Fb { obj: u32, phys: u64, w: u32, h: u32, pitch: u32, argb: bool }
 
 static FBS: Mutex<BTreeMap<u32, Fb>> = Mutex::new(BTreeMap::new());
 static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
@@ -174,6 +174,115 @@ static PIKMS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: 
 
 static HVS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_event, busy: f_busy, wait_idle: f_wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None };
 
+// ---- pi_kms planes (overlays + cursor) ----------------------------------------------------------
+
+fn pk_plane_req(r: &gpu_kms::KmsOverlayReq) -> Option<(u32, crate::pi_kms::plane::Req)> {
+    let g = FBS.lock();
+    let fb = g.get(&r.token)?;
+    Some((fb.obj, crate::pi_kms::plane::Req {
+        fb: crate::pi_kms::plane::Fb { phys: fb.phys, pitch: fb.pitch, w: fb.w, h: fb.h, argb: fb.argb },
+        src: r.src, x: r.crtc_x, y: r.crtc_y, w: r.crtc_w, h: r.crtc_h, alpha: r.alpha, blend: r.blend,
+    }))
+}
+fn pk_ov_count(crtc: usize) -> usize { if crtc == 0 { crate::pi_kms::overlay_count() } else { 0 } }
+fn pk_ov_check(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
+    if crtc != 0 { return Err(DriverError::InvalidParameter); }
+    if r.token == 0 { return Ok(()); }
+    let (_, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
+    crate::pi_kms::overlay_check(idx, &q)
+}
+fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
+    if crtc != 0 { return Err(DriverError::InvalidParameter); }
+    if r.token == 0 { return crate::pi_kms::overlay_set(idx, None); }
+    let (obj, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
+    pk_ov_check(crtc, idx, r)?;
+    // The GPU wrote the BO: its last job retires before the HVS reads it.
+    if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
+    crate::pi_kms::overlay_set(idx, Some((obj, q)))
+}
+fn pk_ov_zpos(_crtc: usize, idx: usize) -> u32 { 1 + idx as u32 }
+static PIKMS_OVL: gpu_kms::KmsOverlay = gpu_kms::KmsOverlay { count: pk_ov_count, set: pk_ov_set, check: pk_ov_check, zpos: pk_ov_zpos };
+
+fn pk_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
+    let (phys, pitch, w, h) = if src.token != 0 {
+        let (obj, phys, pitch, w, h) = {
+            let g = FBS.lock();
+            let Some(fb) = g.get(&src.token) else { return false };
+            (fb.obj, fb.phys, fb.pitch, fb.w, fb.h)
+        };
+        if !dri::v3d_scanout_wait(obj, 50_000_000) { return false; }
+        (phys, pitch, w, h)
+    } else { (src.phys, src.pitch, src.width, src.height) };
+    w == h && crate::pi_kms::cursor_set(phys, pitch, w, x, y)
+}
+fn pk_cur_move(x: i32, y: i32) { crate::pi_kms::cursor_move(x, y) }
+fn pk_cur_hide() { crate::pi_kms::cursor_hide() }
+static PIKMS_CURSOR: gpu_kms::KmsCursor = gpu_kms::KmsCursor { size: crate::pi_kms::CURSOR_SIZE, set: pk_cur_set, move_to: pk_cur_move, hide: pk_cur_hide };
+
+// ---- pi_kms CRTC B: HDMI-A-2 on HVS channel 1 / PV1 (`pi.kms=2`) ----------------------------------
+
+fn pb_timing(t: &gpu_kms::KmsTiming) -> Result<crate::pi_kms::timing::Mode, DriverError> {
+    crate::pi_kms::bpolicy::from_drm(t.clock_khz, t.h, t.v, t.flags).map_err(|_| DriverError::InvalidParameter)
+}
+fn pb_modeset(conn_idx: usize, t: &gpu_kms::KmsTiming) -> Result<(), DriverError> {
+    if conn_idx != 0 { return Err(DriverError::InvalidParameter); }
+    crate::pi_kms::crtcb::modeset(&pb_timing(t)?)
+}
+fn pb_disable() { crate::pi_kms::crtcb::disable() }
+fn pb_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverError> {
+    let (obj, phys, w, h, pitch) = {
+        let g = FBS.lock();
+        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
+    };
+    if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
+    let _ = dri::v3d_scanout_wait(obj, 200_000_000);
+    let off = src_y as u64 * pitch as u64 + src_x as u64 * 4;
+    crate::pi_kms::crtcb::queue(obj, phys + off, w - src_x, h - src_y, pitch, ev)
+}
+fn pb_mode() -> Option<(u32, u32, u32)> { crate::pi_kms::crtcb::mode() }
+fn pb_frame() -> (u32, u64) { crate::pi_kms::crtcb::frame() }
+fn pb_restore() { /* lock-free hook: HDMI1 keeps its last picture; the compositor owns it */ }
+
+static PIKMS_B: gpu_kms::KmsPipe = gpu_kms::KmsPipe {
+    name: "pikms-b", modeset: pb_modeset, disable: pb_disable, queue: pb_queue, event: crate::pi_kms::crtcb::event,
+    busy: crate::pi_kms::crtcb::busy, wait_idle: crate::pi_kms::crtcb::wait_idle, cursor: None, mode: pb_mode, dumb_ok: false,
+    queue_fenced: None, frame: Some(pb_frame), wait_frame: None, vblank_enable: Some(crate::pi_kms::crtcb::vblank_enable), console_restore: Some(pb_restore),
+};
+
+fn pb_check(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> {
+    if cfg[1].is_some() { return Err(DriverError::InvalidParameter); }
+    match cfg[0] {
+        Some((0, t)) => crate::pi_kms::crtcb::check(&pb_timing(&t)?).map(|_| ()),
+        Some(_) => Err(DriverError::InvalidParameter),
+        None => Ok(()),
+    }
+}
+fn pb_apply(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> {
+    pb_check(cfg)?;
+    match cfg[0] {
+        Some((i, t)) => pb_modeset(i, &t),
+        None => { if pb_mode().is_some() { pb_disable(); } Ok(()) }
+    }
+}
+static PIKMS_PIPES: gpu_kms::KmsPipes = gpu_kms::KmsPipes { check: pb_check, apply: pb_apply };
+
+fn po_count() -> usize { crate::pi_kms::crtcb::available() as usize }
+fn po_info(idx: usize) -> Option<gpu_kms::KmsConnInfo> {
+    if idx != 0 || !crate::pi_kms::crtcb::available() { return None; }
+    let c = crate::pi_kms::crtcb::conn();
+    let mut inf = gpu_kms::KmsConnInfo { conn_type: 11, type_id: 2, enc_type: 2, connected: c.connected, mm_w: c.mm.0, mm_h: c.mm.1, ..Default::default() };
+    for (k, m) in c.modes[..c.nmodes].iter().enumerate() {
+        let (clock_khz, h, v, flags) = crate::pi_kms::bpolicy::to_drm(m);
+        inf.modes[k] = gpu_kms::KmsTiming { clock_khz, h, v, flags };
+    }
+    inf.nmodes = c.nmodes;
+    if c.connected { inf.set_edid_blocks(&c.edid); }
+    Some(inf)
+}
+fn po_crtc_mask(_idx: usize) -> u32 { 0b010 }
+static PIKMS_OUTPUTS: gpu_kms::KmsOutputs = gpu_kms::KmsOutputs { count: po_count, info: po_info, cached: po_info, crtc_mask: po_crtc_mask };
+
 // ---- The KmsBackend -----------------------------------------------------------------------
 
 const MOD_LINEAR: u64 = 0;
@@ -187,7 +296,7 @@ fn fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
         return Some(Err(DriverError::InvalidParameter));
     }
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    FBS.lock().insert(token, Fb { obj: bo.obj, phys: bo.phys, w: req.width, h: req.height, pitch: req.pitch });
+    FBS.lock().insert(token, Fb { obj: bo.obj, phys: bo.phys, w: req.width, h: req.height, pitch: req.pitch, argb: req.fourcc == kms_v3d::FOURCC_AR24 });
     Some(Ok(token))
 }
 
@@ -258,7 +367,16 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     };
     SINK.store(s as *const Sink as *mut Sink, Ordering::Release);
     if core::ptr::eq(s, &HVS) { gpu_kms::register_flip(&HVS_FLIP); }
-    if core::ptr::eq(s, &PIKMS) { gpu_kms::register_flip(&PIKMS_FLIP); }
+    if core::ptr::eq(s, &PIKMS) {
+        gpu_kms::register_flip(&PIKMS_FLIP);
+        if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); }
+        if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
+        if crate::pi_kms::crtcb::available() {
+            gpu_kms::register_outputs(&PIKMS_OUTPUTS);
+            gpu_kms::register_pipe(1, &PIKMS_B);
+            gpu_kms::register_pipes(&PIKMS_PIPES);
+        }
+    }
     gpu_kms::register(&BACKEND);
     let (w, h, hz) = (s.mode)();
     log(&alloc::format!("[kms] pi-scanout registered sink={} {}x{}@{}\n", s.name, w, h, hz));

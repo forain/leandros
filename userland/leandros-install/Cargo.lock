@@ -78,10 +78,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "instsetup"
+version = "0.1.0"
+
+[[package]]
 name = "leandros-install"
 version = "0.1.0"
 dependencies = [
  "fatfs",
+ "instsetup",
  "libc",
  "sha2",
 ]

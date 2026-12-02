@@ -19,5 +19,6 @@ pub mod gpt;
 pub mod install;
 pub mod plan;
 pub mod progress;
+pub mod setup;
 pub mod sbguard;
 pub mod shrink;

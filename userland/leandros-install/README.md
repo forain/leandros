@@ -90,6 +90,29 @@ Source layout: `plan.rs` (disks, eligibility, layout), `gpt.rs`, `esp.rs`
 `install.rs` (the flow). `dev.rs`, `disks.rs`, `conf.rs` are espctl's, included
 by path. Acceptance test: `scripts/installer-test.sh aarch64 virtio`.
 
+## Account, time zone and keyboard (`setup`)
+
+Any install mode (`--dry-run` included) takes these flags; without them nothing changes (the image account
+`leandro` keeps its password, root keeps its password, no `personalize` step):
+
+```
+--user NAME  --full-name TEXT  --password-hash-file F | --password-stdin
+--timezone ZONE  --keymap LAYOUT[:VARIANT]  --lock-root | --keep-root-password  --autologin
+```
+
+Everything is validated (`lib/instsetup`) before any disk write. `--user` needs a password source (a `$6$` crypt
+string in a 0600 file owned by root or the sudo caller, or one plaintext line on stdin; never argv). With an account
+change root is locked (`!` prefix) unless `--keep-root-password`. After the root copy and its verification the target
+root is mounted rw, `passwd group shadow subuid subgid`, `timezone localtime vconsole.conf`, the X11 keyboard conf and
+the COSMIC `xkb_config` default are rewritten atomically, and it is unmounted (`{"ev":"step","name":"personalize"}`;
+`done` gains `"personalized":true`). A fresh `/home` carries `/home/<user>` (`mkhome --user`). `--reinstall --keep-home`
+refuses a `--user` that differs from the existing account. `--autologin` only edits `greetd.conf` (`[initial_session]`).
+
+Events: `{"ev":"setup","user","uid","full_name","timezone","keymap","console_keymap","lock_root","autologin","password":bool}`
+(plan phase, never the hash). Subcommands: `validate-setup [flags]` (no root, emits `setup` or `error`),
+`inspect --target /dev/X` (`{"ev":"existing","user","full_name","timezone","keymap"}` from the disk's LeandrOS root,
+mounted read-only), `live-apply [--timezone Z] [--console-keymap K]` (live root `/etc/timezone`, `/etc/localtime`, `loadkmap`).
+
 ## Partition types
 
 LeandrOS partitions use their own type GUIDs and carry GPT attribute bit 63

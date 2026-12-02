@@ -22,12 +22,20 @@ pub struct Ms {
 }
 
 static MS: Mutex<Option<Ms>> = Mutex::new(None);
+/// Serialises every modeset-class operation (HDMI0 `set_mode`, HDMI1 bring-up / teardown): the HSM
+/// and BVB firmware clocks are shared by both ports.
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
+
+/// What the HDMI1 path copies from the HDMI0 modeset state.
+#[derive(Clone, Copy)]
+pub(super) struct Snap { pub ppc: u32, pub pv_ctl: u32, pub cur: Mode }
+pub(super) fn snapshot() -> Option<Snap> { MS.try_lock().and_then(|g| g.as_ref().map(|m| Snap { ppc: m.ppc, pv_ctl: m.pv_ctl, cur: m.cur })) }
 
 fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
 }
 
-fn fmt_mode(m: &Mode) -> String { let mut b = edid::alloc_free::Buf::new(); b.mode(m); String::from(b.s()) }
+pub(super) fn fmt_mode(m: &Mode) -> String { let mut b = edid::alloc_free::Buf::new(); b.mode(m); String::from(b.s()) }
 
 /// The mode the firmware booted, from the pixelvalve timing (in clocks of `ppc` pixels).
 fn boot_mode_of(t: &pv::PvTiming, ppc: u32, pix_khz: u32) -> Option<Mode> {
@@ -205,6 +213,7 @@ fn show_list(s: &mut State) -> Result<(usize, bool), &'static str> {
 pub fn set_mode(m: &Mode) -> Result<(), String> {
     if proc::LEVEL.load(Ordering::Relaxed) < 2 { return Err(String::from("pi.kms=2 is not set")); }
     if DEAD.load(Ordering::Relaxed) { return Err(String::from("pi_kms is dead")); }
+    let _serial = SERIAL.lock();
     let mut msg = MS.lock();
     let ms = msg.as_mut().ok_or_else(|| String::from("no modeset support (init failed)"))?;
     if let Some(why) = timing::unsupported(m, ms.ppc) { return Err(format!("mode refused: {}", why)); }
@@ -253,8 +262,10 @@ pub fn set_mode(m: &Mode) -> Result<(), String> {
 /// hardware frame counter restarted, the channel size changed.
 fn finish_state(s: &mut State, head: usize, is_bo: bool, m: &Mode) {
     if is_bo {
-        if s.cur != 0 && s.cur != head { s.stale.push((s.cur, s.frames)); }
+        if s.cur != 0 && s.cur != head { s.stale.push((s.cur, s.frames, s.cur_len)); }
         s.cur = head;
+        s.cur_len = LIST_WORDS;
+        s.cur_cursor = None;
         ACTIVE.store(true, Ordering::Release);
     }
     s.last_hd = hd_count();

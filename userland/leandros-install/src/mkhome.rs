@@ -247,6 +247,14 @@ fn place_dentries(entries: &[(Vec<u8>, u32, u8)]) -> (BTreeMap<u64, Blk>, u32) {
 
 /// Every non-zero block of a fresh volume plus its length in blocks.
 pub fn build(size: u64, uuid: &[u8; 16], time: u64) -> Result<(BTreeMap<u64, Blk>, u64), String> {
+    build_for(size, uuid, time, DEFAULT_USER)
+}
+
+/// The account whose home directory the image carries (the image default).
+pub const DEFAULT_USER: &str = "leandro";
+
+/// `build` with the uid-1000 home directory named `user` (validated by the caller).
+pub fn build_for(size: u64, uuid: &[u8; 16], time: u64, user: &str) -> Result<(BTreeMap<u64, Blk>, u64), String> {
     let total_segs = size / (BLOCK as u64 * BPS);
     if total_segs < 32 {
         return Err(format!("{size} bytes is too small for a home volume (64 MiB minimum)"));
@@ -312,7 +320,7 @@ pub fn build(size: u64, uuid: &[u8; 16], time: u64) -> Result<(BTreeMap<u64, Blk
 
     // Directories: ino 3 is the root, the skeleton follows from ino 4.
     let mut dirs: Vec<(&str, u16, u32, u32)> = vec![("", 0o040755, 0, 0)];
-    dirs.extend(SKELETON.iter().copied());
+    dirs.extend(SKELETON.iter().copied().map(|d| if d.0 == DEFAULT_USER { (user, d.1, d.2, d.3) } else { d }));
     let dirname = |p: &str| -> String { p.rfind('/').map(|i| p[..i].to_string()).unwrap_or_default() };
     let basename = |p: &str| -> String { p.rsplit('/').next().unwrap().to_string() };
     let ino_of = |p: &str| -> u32 { 3 + dirs.iter().position(|d| d.0 == p).unwrap() as u32 };
@@ -474,7 +482,11 @@ fn zero_meta(f: &mut std::fs::File, off: u64, size: u64) -> io::Result<()> {
 }
 
 pub fn write_home(path: &Path, size: u64, uuid: &[u8; 16], time: u64, head_only: bool) -> io::Result<u64> {
-    let (blocks, total_blocks) = build(size, uuid, time)
+    write_home_for(path, size, uuid, time, head_only, DEFAULT_USER)
+}
+
+pub fn write_home_for(path: &Path, size: u64, uuid: &[u8; 16], time: u64, head_only: bool, user: &str) -> io::Result<u64> {
+    let (blocks, total_blocks) = build_for(size, uuid, time, user)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut f = OpenOptions::new().write(true).create(true).open(path)?;
     let is_file = f.metadata()?.is_file();
@@ -496,7 +508,11 @@ pub fn write_home(path: &Path, size: u64, uuid: &[u8; 16], time: u64, head_only:
 /// open block device (or file). Metadata areas are zeroed explicitly; the main area is left alone: the
 /// f2fs server zeroes the blocks it allocates. Returns the bytes written.
 pub fn write_home_at(f: &mut std::fs::File, off: u64, size: u64, uuid: &[u8; 16], time: u64) -> io::Result<u64> {
-    let (blocks, _total) = build(size, uuid, time).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_home_at_for(f, off, size, uuid, time, DEFAULT_USER)
+}
+
+pub fn write_home_at_for(f: &mut std::fs::File, off: u64, size: u64, uuid: &[u8; 16], time: u64, user: &str) -> io::Result<u64> {
+    let (blocks, _total) = build_for(size, uuid, time, user).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     zero_meta(f, off, size)?;
     let mut n = 0;
     for (b, data) in &blocks {

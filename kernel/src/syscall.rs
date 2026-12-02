@@ -3135,6 +3135,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return mmap_anon(virt, len, place, flags & (MAP_SHARED | MAP_FIXED), page_flags, prot, tr);
     }
     let mut phys_addr: usize = 0;
+    // /dev/mem (STRICT_DEVMEM): the offset IS the physical address; RAM is EPERM.
+    let mut devmem_map = false;
+    if let Some(vfs::VnodeKind::DevMem { .. }) = kind {
+        if off & 0xfff != 0 { return -22; }
+        if mm::buddy::is_devmem_ram(off, len) { return -1; } // EPERM
+        if off == 0 { return -22; }
+        phys_addr = off;
+        devmem_map = true;
+    }
     // Set from slot 1 of the device's 0x1007 reply; see MMAP_HINT_UNCACHED.
     let mut dev_uncached = false;
     let mut v4l2_pins: Option<Vec<usize>> = None;
@@ -3231,7 +3240,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // a buffer userspace memcpys through. WRITECOMBINE is Normal
         // Non-cacheable there and PCD (UC) on x86-64 — non-cached on both, and
         // still ordinary memory on both.
-        let dev_flags = if dev_uncached {
+        let dev_flags = if devmem_map {
+            // Linux pgprot_noncached: Device memory on arm64, UC on x86.
+            page_flags | PageFlags::NOCACHE
+        } else if dev_uncached {
             page_flags | PageFlags::WRITECOMBINE
         } else {
             page_flags

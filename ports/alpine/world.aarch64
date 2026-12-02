@@ -1,0 +1,5 @@
+# aarch64 only. rpi-ffmpeg (forain/leandros-apk, repository `leandros`): FFmpeg 8.1 + V4L2 Request HEVC hwaccel,
+# libavcodec.so.62 family for Firefox plus /usr/bin/ffmpeg, ffprobe. Alpine edge's ffmpeg8-lib* also provide
+# so:libavcodec.so.62 etc.; listing ours here makes the resolver pick them deterministically.
+rpi-ffmpeg-libs
+rpi-ffmpeg-tools

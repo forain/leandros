@@ -122,3 +122,5 @@ slot trial, `uname -v` tag, ssh, dmesg without panic/WDOG/oops, prints
 `/proc/leandros_sd`) and pi-promote; nothing is promoted if a check fails.
 Limit: the card's kernel.img is unchanged, so after a power cycle you still run
 `remote.py pi-boot good`.
+
+`--trial-only` (`device-update.sh pi <tag> --trial-only [--append ARGS]`): same checks in the same hold, never pi-promote; prints `TRIAL OK (not promoted): ...`, good stays. The Pi path has no cmdline merge (kexec args are per boot via `--append`), so `--persist` is laptop-only.

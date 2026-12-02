@@ -75,6 +75,10 @@ pub enum Event {
     Done { root_partuuid: String, disk_guid: String, dry_run: bool },
     ShrinkStatus { state: String, phase: String },
     Error(String),
+    /// `inspect`: account, time zone and keyboard of an existing LeandrOS installation.
+    Existing { user: String, full_name: String, timezone: String, keymap: String },
+    /// Plan-phase echo of the validated setup (never carries a hash).
+    Setup { user: String, timezone: String, keymap: String, console_keymap: String },
     /// Process finished; Some(code) of the exit status.
     Exit(Option<i32>, String),
 }
@@ -181,6 +185,18 @@ pub fn parse_line(line: &str) -> Option<Event> {
             disk_guid: s(&["disk_guid"]),
             dry_run: v.get("dry_run").and_then(|x| x.as_bool()).unwrap_or(false),
         }),
+        "existing" => Some(Event::Existing {
+            user: s(&["user"]),
+            full_name: s(&["full_name"]),
+            timezone: s(&["timezone"]),
+            keymap: s(&["keymap"]),
+        }),
+        "setup" => Some(Event::Setup {
+            user: s(&["user"]),
+            timezone: s(&["timezone"]),
+            keymap: s(&["keymap"]),
+            console_keymap: s(&["console_keymap"]),
+        }),
         "error" => Some(Event::Error(s(&["msg", "message"]))),
         _ => None,
     }
@@ -257,6 +273,11 @@ pub enum Mode {
 }
 
 pub fn install_args(dev: &str, mode: Mode, root_gib: Option<u64>, dry: bool) -> Vec<String> {
+    install_args_setup(dev, mode, root_gib, dry, &[])
+}
+
+/// `setup` = the account/time zone/keyboard flags of `setup::SetupArgs::to_args`, placed before `--yes`.
+pub fn install_args_setup(dev: &str, mode: Mode, root_gib: Option<u64>, dry: bool, setup: &[String]) -> Vec<String> {
     let mut a: Vec<String> = vec!["install".into(), "--target".into(), dev.into()];
     if mode != Mode::Erase {
         let flag = match mode {
@@ -269,6 +290,7 @@ pub fn install_args(dev: &str, mode: Mode, root_gib: Option<u64>, dry: bool) -> 
     if let Some(g) = root_gib {
         a.extend(["--root-gib".into(), g.to_string()]);
     }
+    a.extend(setup.iter().cloned());
     a.push("--yes".into());
     a.push("--json".into());
     if dry {
@@ -297,4 +319,22 @@ pub fn shrink_status_args() -> Vec<String> {
 pub fn wrong_password(stderr: &str) -> bool {
     let l = stderr.to_lowercase();
     l.contains("incorrect password") || l.contains("authentication failed") || l.contains("sorry, try again")
+}
+
+/// Existing account, time zone and keyboard of a dual-boot LeandrOS set (reinstall prefill).
+pub fn inspect_args(dev: &str) -> Vec<String> {
+    vec!["inspect".into(), "--target".into(), dev.into(), "--json".into()]
+}
+
+/// Apply the time zone and/or console keymap to the running live system.
+pub fn live_apply_args(timezone: Option<&str>, console_keymap: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = vec!["live-apply".into()];
+    if let Some(z) = timezone {
+        a.extend(["--timezone".into(), z.into()]);
+    }
+    if let Some(k) = console_keymap {
+        a.extend(["--console-keymap".into(), k.into()]);
+    }
+    a.push("--json".into());
+    a
 }

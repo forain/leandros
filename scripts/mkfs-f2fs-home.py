@@ -15,6 +15,7 @@ Commands:
                                     create <img> when it is missing or is not a
                                     home volume (an old root clone); keep it
                                     otherwise. --reset recreates it regardless.
+  (create/head/ensure also take --user NAME: the uid-1000 home directory, default leandro)
   head <out> --size SIZE            write only the volume's head (metadata and
                                     seeded blocks; the rest of a fresh volume is
                                     zeros) for embedding in a disk image
@@ -49,6 +50,7 @@ later get their home from init, which creates any missing /home/<user> listed
 in /etc/passwd at boot (userland/init: seed_home_dirs).
 """
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -376,7 +378,7 @@ def main(argv):
         print(__doc__)
         return 0
     cmd, rest = argv[0], argv[1:]
-    size, reset, offset, pos = DEFAULT_SIZE, False, 0, []
+    size, reset, offset, pos, user = DEFAULT_SIZE, False, 0, [], None
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -386,8 +388,16 @@ def main(argv):
             reset = True; i += 1
         elif a == "--offset":
             offset = int(rest[i + 1]); i += 2
+        elif a == "--user":
+            user = rest[i + 1]; i += 2
         else:
             pos.append(a); i += 1
+
+    if user is not None:
+        # The uid-1000 home directory carries the account name (default leandro).
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            die(f"bad --user {user!r}")
+        SKELETON[0] = (user,) + SKELETON[0][1:]
 
     if cmd == "create" and len(pos) == 1:
         n = write_volume(pos[0], size)

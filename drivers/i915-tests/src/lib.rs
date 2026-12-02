@@ -31,6 +31,36 @@ pub mod buf_trans;
 #[path = "../../src/i915/ddb.rs"]
 pub mod ddb;
 
+#[path = "../../src/i915/disphw.rs"]
+pub mod disphw;
+
+#[path = "../../src/i915/sim.rs"]
+pub mod sim;
+
+#[path = "../../src/i915/sim_sink.rs"]
+pub mod sim_sink;
+
+#[path = "../../src/i915/dp_train.rs"]
+pub mod dp_train;
+
+#[path = "../../src/i915/dp.rs"]
+pub mod dp;
+
+#[path = "../../src/i915/dpll.rs"]
+pub mod dpll;
+
+#[path = "../../src/i915/hdmi.rs"]
+pub mod hdmi;
+
+#[path = "../../src/i915/extpipe.rs"]
+pub mod extpipe;
+
+#[cfg(test)]
+mod extpipe_tests;
+
+#[cfg(test)]
+mod dp_tests;
+
 #[cfg(test)]
 mod g3_tests {
     use super::softcs::*;

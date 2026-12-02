@@ -74,6 +74,8 @@ pub unsafe fn parse_with_requests(
         for i in 0..count {
             let entry = entries[i];
             LIMINE_RAW[i] = RawEntry { base: entry.base, length: entry.length, raw_type: entry.type_ as u32 };
+            // 0 usable, 5 bootloader-reclaimable, 6 kernel+modules: all RAM.
+            if matches!(entry.type_ as u32, 0 | 5 | 6) { super::fw_ram_note(entry.base, entry.length); }
             LIMINE_REGIONS[i] = MemoryRegion {
                 base: entry.base,
                 length: entry.length,

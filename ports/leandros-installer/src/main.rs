@@ -1,12 +1,18 @@
 // LeandrOS installer GUI. Unprivileged; all disk work is done by the
 // `leandros-install` backend (see backend.rs).
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Alignment, Length, Limits};
+use cosmic::iced::{Alignment, Length, Limits, Subscription};
 use cosmic::{Application, Element, theme, widget};
 use futures::StreamExt;
+use std::sync::Mutex;
 
 mod backend;
+mod pages;
+mod setup;
 use backend::{Disk, Event, Mode, Plan};
+use pages::account::{Account, Existing};
+use pages::keyboard::Keyboard;
+use pages::timezone::Tz;
 
 const GIB: u64 = 1 << 30;
 /// Safety margin added on top of the filesystem minimum when shrinking.
@@ -16,15 +22,32 @@ const FIXED_OVERHEAD: u64 = (512 << 20) + (64 << 20) + 2 * GIB;
 const MIN_ROOT_GIB: u64 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page {
-    Welcome,
+pub enum Page {
+    Keyboard,
+    Unlock,
     Disk,
     Mode,
     Size,
+    TimeZone,
+    Account,
     Confirm,
     Progress,
     Done,
     ShrinkDone,
+}
+
+/// Wizard order for a mode: Keyboard, Unlock, Disk, Mode, [Size], [Time zone, Account], Confirm.
+/// Shrink (session A) installs nothing, so it skips Time zone and Account.
+pub fn flow(mode: Mode) -> Vec<Page> {
+    let mut v = vec![Page::Keyboard, Page::Unlock, Page::Disk, Page::Mode];
+    if matches!(mode, Mode::Free | Mode::Shrink) {
+        v.push(Page::Size);
+    }
+    if mode != Mode::Shrink {
+        v.extend([Page::TimeZone, Page::Account]);
+    }
+    v.push(Page::Confirm);
+    v
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +58,15 @@ enum Op {
     Shrink,
     ShrinkStatus,
     Recover,
+}
+
+/// Side commands that do not touch the main op state machine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Aux {
+    /// `live-apply`: time zone / console keymap of the running session.
+    Live,
+    /// `inspect`: existing installation, for the reinstall prefill.
+    Inspect,
 }
 
 /// Slider bounds (GiB) for the Size page: (lo, hi, is_shrink).
@@ -51,9 +83,13 @@ fn bounds(d: &Disk, mode: Mode) -> (u64, u64) {
 }
 
 #[derive(Clone, Debug)]
-enum Message {
+pub enum Message {
     Next,
     Back,
+    KeyEnter,
+    KeyEsc,
+    /// Jump from the Confirm summary to a page; Next returns to Confirm.
+    Change(Page),
     Password(String),
     Select(usize),
     SetMode(Mode),
@@ -65,14 +101,31 @@ enum Message {
     Ack(bool),
     Booted(bool),
     Backend(Event),
+    Aux(Aux, Event),
     PowerOff,
     Recover,
+    KbSearch(String),
+    KbPick(String),
+    KbVariant(usize),
+    KbTest(String),
+    TzSearch(String),
+    TzPick(String),
+    Tick,
+    AcName(String),
+    AcUser(String),
+    AcPw(String),
+    AcConfirm(String),
+    AcShow,
+    AcAuto(bool),
+    /// Move focus to an Account field (0 name, 1 username, 2 password, 3 confirm).
+    Focus(u8),
 }
 
-struct App {
+pub struct App {
     core: Core,
     page: Page,
     password: String,
+    pw_id: widget::Id,
     disks: Vec<Disk>,
     selected: Option<usize>,
     typed: String,
@@ -96,19 +149,88 @@ struct App {
     finished: bool,
     /// Phase of an interrupted shrink found on startup (None = nothing to recover).
     interrupted: Option<String>,
+    kb: Keyboard,
+    tz: Tz,
+    acct: Account,
+    /// Next on Keyboard/Time zone/Account returns to Confirm (opened with a Change button).
+    return_confirm: bool,
+    /// `inspect` of this disk is running or done.
+    inspected: Option<String>,
+    inspecting: bool,
+    /// (password, crypt hash) so the slow hash is computed once per password.
+    pw_hash: Option<(String, String)>,
+    hash_file: Option<std::path::PathBuf>,
+    console_applied: Option<String>,
 }
 
-fn log(msg: &str) {
+pub fn log(msg: &str) {
     eprintln!("leandros-installer: {msg}");
 }
 
+/// Self-test mode: backend streams are queued instead of becoming iced tasks,
+/// and `pump` feeds them to `update` so the real page logic runs headless.
+static TEST_QUEUE: Mutex<Option<Vec<(Option<Aux>, futures::channel::mpsc::UnboundedReceiver<Event>)>>> = Mutex::new(None);
+
 fn start(args: Vec<String>, password: Option<String>) -> Task<Message> {
+    spawn(None, args, password)
+}
+
+fn spawn(aux: Option<Aux>, args: Vec<String>, password: Option<String>) -> Task<Message> {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     backend::run(args, password, tx);
-    cosmic::task::stream(rx.map(|e| cosmic::Action::App(Message::Backend(e))))
+    if let Some(q) = TEST_QUEUE.lock().unwrap().as_mut() {
+        q.push((aux, rx));
+        return Task::none();
+    }
+    cosmic::task::stream(rx.map(move |e| {
+        cosmic::Action::App(match aux {
+            Some(a) => Message::Aux(a, e),
+            None => Message::Backend(e),
+        })
+    }))
 }
 
 impl App {
+    fn new(core: Core) -> Self {
+        let kb = Keyboard::load();
+        App {
+            core,
+            page: Page::Keyboard,
+            password: String::new(),
+            pw_id: widget::Id::unique(),
+            disks: vec![],
+            selected: None,
+            typed: String::new(),
+            typed_erase: String::new(),
+            backed_up: false,
+            mode: Mode::Free,
+            slider: MIN_ROOT_GIB,
+            root_text: String::new(),
+            op: Op::List,
+            gates: vec![],
+            plan: None,
+            dry_ok: false,
+            steps: vec![],
+            ack: false,
+            loading: false,
+            error: String::new(),
+            step: String::new(),
+            pct: 0,
+            installing: false,
+            finished: false,
+            interrupted: None,
+            kb,
+            tz: Tz::load(),
+            acct: Account::load(),
+            return_confirm: false,
+            inspected: None,
+            inspecting: false,
+            pw_hash: None,
+            hash_file: None,
+            console_applied: None,
+        }
+    }
+
     fn pw(&self) -> Option<String> {
         (!backend::is_root()).then(|| self.password.clone())
     }
@@ -132,6 +254,44 @@ impl App {
 
     fn root_gib(&self) -> Option<u64> {
         (!matches!(self.mode, Mode::Shrink | Mode::Erase | Mode::Finish | Mode::Reinstall)).then_some(self.slider)
+    }
+
+    /// Flags for the account, time zone and keyboard (none for Shrink session A).
+    fn setup_args(&self) -> setup::SetupArgs {
+        if self.mode == Mode::Shrink {
+            return setup::SetupArgs::default();
+        }
+        let a = &self.acct;
+        let user = if a.keep() { a.has_password().then(|| a.effective_user()) } else { Some(a.username.clone()) };
+        setup::SetupArgs {
+            full_name: if a.keep() { String::new() } else { a.full_name.clone() },
+            hash_file: if a.has_password() { self.hash_file.clone() } else { None },
+            timezone: Some(self.tz.selected.clone()),
+            keymap: Some(self.kb.sel.spec()),
+            lock_root: user.is_some(),
+            autologin: a.autologin,
+            user,
+        }
+    }
+
+    fn install_cmd(&self, dev: &str, dry: bool) -> Vec<String> {
+        let su = self.setup_args().to_args();
+        backend::install_args_setup(dev, self.mode, self.root_gib(), dry, &su)
+    }
+
+    /// Hash the password (once per value) and write the 0600 file the backend reads.
+    fn prepare_hash(&mut self) -> Result<(), String> {
+        self.hash_file = None;
+        if self.mode == Mode::Shrink || !self.acct.has_password() {
+            return Ok(());
+        }
+        let pw = self.acct.password.clone();
+        if self.pw_hash.as_ref().is_none_or(|(p, _)| *p != pw) {
+            self.pw_hash = Some((pw.clone(), setup::hash_password(&pw)?));
+        }
+        let h = &self.pw_hash.as_ref().unwrap().1;
+        self.hash_file = Some(setup::write_hash_file(h)?);
+        Ok(())
     }
 
     fn begin(&mut self, op: Op, args: Vec<String>) -> Task<Message> {
@@ -164,6 +324,151 @@ impl App {
         self.op = Op::List;
         start(backend::list_args(), self.pw())
     }
+
+    fn aux(&self, kind: Aux, args: Vec<String>) -> Task<Message> {
+        spawn(Some(kind), args, self.pw())
+    }
+
+    /// Console map of the chosen layout on the live system (after Unlock: needs root).
+    fn apply_console(&mut self) -> Task<Message> {
+        let spec = self.kb.sel.spec();
+        match self.kb.sel.console() {
+            Some(c) if self.console_applied.as_deref() != Some(&spec) => {
+                self.console_applied = Some(spec);
+                self.aux(Aux::Live, backend::live_apply_args(None, Some(c)))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Why Next is disabled on this page (None = enabled).
+    fn blocked(&self) -> Option<String> {
+        match self.page {
+            Page::Unlock if self.loading => Some("Looking for disks...".into()),
+            Page::Disk if self.selected.is_none() => Some("Choose a disk".into()),
+            Page::Size => {
+                let d = self.disk().unwrap_or_default();
+                let (lo, hi) = bounds(&d, self.mode);
+                (hi < lo).then(|| "There is not enough room on this disk".into())
+            }
+            Page::TimeZone if self.tz.row(&self.tz.selected).is_none() => Some("Choose a time zone".into()),
+            Page::Account if self.inspecting => Some("Reading the existing installation...".into()),
+            Page::Account => self.acct.blocking_reason(),
+            _ => None,
+        }
+    }
+
+    fn confirm_reason(&self) -> Option<String> {
+        let d = self.disk().unwrap_or_default();
+        if matches!(self.mode, Mode::Free | Mode::Finish | Mode::Reinstall) && !self.dry_ok {
+            return Some(if self.error.is_empty() { "Waiting for the safety checks".into() } else { "A safety check failed".into() });
+        }
+        if self.typed.trim() != d.dev {
+            return Some(format!("Type {} to confirm", d.dev));
+        }
+        if self.mode == Mode::Erase && self.typed_erase.trim() != "ERASE" {
+            return Some("Type ERASE to confirm".into());
+        }
+        if !self.backed_up {
+            return Some("Confirm that you have backed up your data".into());
+        }
+        if !self.ack {
+            return Some("Confirm that you understand this cannot be undone".into());
+        }
+        None
+    }
+
+    fn prev_page(&self) -> Page {
+        let f = flow(self.mode);
+        match f.iter().position(|p| *p == self.page) {
+            Some(i) if i > 0 => f[i - 1],
+            _ => self.page,
+        }
+    }
+
+    fn focus_task(&self) -> Task<Message> {
+        let id = match self.page {
+            Page::Keyboard => self.kb.search_id.clone(),
+            Page::Unlock if !backend::is_root() && self.interrupted.is_none() => self.pw_id.clone(),
+            Page::TimeZone => self.tz.search_id.clone(),
+            Page::Account if self.acct.keep() => self.acct.pw_id.clone(),
+            Page::Account => self.acct.name_id.clone(),
+            _ => return Task::none(),
+        };
+        widget::text_input::focus(id)
+    }
+
+    /// Enter a page moving forward: per-page setup, and the dry run on Confirm.
+    fn enter(&mut self, p: Page) -> Task<Message> {
+        self.page = p;
+        match p {
+            Page::Size => {
+                if let Some(d) = self.disk() {
+                    let (lo, hi) = bounds(&d, self.mode);
+                    self.slider = if self.mode == Mode::Shrink { hi.max(lo) } else { MIN_ROOT_GIB.clamp(lo, hi.max(lo)) };
+                    self.root_text = self.slider.to_string();
+                }
+            }
+            Page::TimeZone => {
+                let ex = self.acct.existing.as_ref().map(|e| e.timezone.clone());
+                self.tz.guess(ex.as_deref(), setup::live_timezone(), &self.kb.sel.layout.clone());
+                log(&format!("timezone guess {} suggested={}", self.tz.selected, self.tz.suggested.len()));
+                if self.mode == Mode::Reinstall {
+                    if let Some(d) = self.disk().filter(|d| self.inspected.as_deref() != Some(&d.dev)) {
+                        self.inspected = Some(d.dev.clone());
+                        self.inspecting = true;
+                        self.acct.existing = None;
+                        return self.aux(Aux::Inspect, backend::inspect_args(&d.dev));
+                    }
+                }
+            }
+            Page::Confirm => {
+                self.typed.clear();
+                self.typed_erase.clear();
+                self.ack = false;
+                self.backed_up = false;
+                if let Err(e) = self.prepare_hash() {
+                    self.error = format!("Could not prepare the password: {e}");
+                    return Task::none();
+                }
+                if matches!(self.mode, Mode::Free | Mode::Finish | Mode::Reinstall) {
+                    if let Some(d) = self.disk() {
+                        let a = self.install_cmd(&d.dev, true);
+                        return self.begin(Op::Dry, a);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Next page of the wizard (or Confirm after a Change).
+    fn forward(&mut self) -> Task<Message> {
+        let f = flow(self.mode);
+        let mut tasks = vec![];
+        if self.page == Page::TimeZone {
+            tasks.push(self.aux(Aux::Live, backend::live_apply_args(Some(&self.tz.selected.clone()), None)));
+        }
+        if self.page == Page::Keyboard && self.return_confirm {
+            tasks.push(self.apply_console());
+        }
+        let dest = if self.return_confirm && matches!(self.page, Page::Keyboard | Page::TimeZone | Page::Account) {
+            Page::Confirm
+        } else if self.page == Page::Keyboard {
+            Page::Unlock
+        } else {
+            match f.iter().position(|p| *p == self.page) {
+                Some(i) if i + 1 < f.len() => f[i + 1],
+                _ => return Task::batch(tasks),
+            }
+        };
+        if dest == Page::Confirm {
+            self.return_confirm = false;
+        }
+        tasks.push(self.enter(dest));
+        Task::batch(tasks)
+    }
 }
 
 impl Application for App {
@@ -182,236 +487,38 @@ impl Application for App {
     fn init(mut core: Core, _: ()) -> (Self, Task<Message>) {
         core.window.show_close = false;
         log("window init");
-        (
-            App {
-                core,
-                page: Page::Welcome,
-                password: String::new(),
-                disks: vec![],
-                selected: None,
-                typed: String::new(),
-                typed_erase: String::new(),
-                backed_up: false,
-                mode: Mode::Free,
-                slider: MIN_ROOT_GIB,
-                root_text: String::new(),
-                op: Op::List,
-                gates: vec![],
-                plan: None,
-                dry_ok: false,
-                steps: vec![],
-                ack: false,
-                loading: false,
-                error: String::new(),
-                step: String::new(),
-                pct: 0,
-                installing: false,
-                finished: false,
-                interrupted: None,
-            },
-            if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() },
-        )
+        let max = core.maximize(None, true);
+        let app = App::new(core);
+        let t = if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() };
+        let f = app.focus_task();
+        (app, Task::batch([t, f, max]))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        use cosmic::iced::keyboard::{Event as KeyEvent, Key, key::Named};
+        let keys = cosmic::iced::event::listen_with(|ev, status, _| match ev {
+            cosmic::iced::Event::Keyboard(KeyEvent::KeyPressed { key: Key::Named(n), .. })
+                if status == cosmic::iced::event::Status::Ignored =>
+            {
+                match n {
+                    Named::Enter => Some(Message::KeyEnter),
+                    Named::Escape => Some(Message::KeyEsc),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        if self.page == Page::TimeZone {
+            Subscription::batch([keys, cosmic::iced::time::every(std::time::Duration::from_secs(20)).map(|_| Message::Tick)])
+        } else {
+            keys
+        }
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
-        match msg {
-            Message::Password(p) => self.password = p,
-            Message::Select(i) => {
-                if self.disks.get(i).is_some_and(|d| d.eligible) {
-                    self.selected = Some(i);
-                }
-            }
-            Message::Typed(t) => self.typed = t,
-            Message::TypedErase(t) => self.typed_erase = t,
-            Message::Backup(a) => self.backed_up = a,
-            Message::Ack(a) => self.ack = a,
-            Message::SetMode(m) => self.mode = m,
-            Message::Slider(v) => {
-                self.slider = v as u64;
-                self.root_text = v.to_string();
-            }
-            Message::RootText(t) => {
-                if let (Ok(v), Some(d)) = (t.trim().parse::<u64>(), self.disk()) {
-                    let (lo, hi) = bounds(&d, self.mode);
-                    self.slider = v.clamp(lo, hi.max(lo));
-                }
-                self.root_text = t;
-            }
-            Message::Back => {
-                self.error.clear();
-                self.page = match self.page {
-                    Page::Disk => Page::Welcome,
-                    Page::Mode => Page::Disk,
-                    Page::Size => Page::Mode,
-                    Page::Confirm if matches!(self.mode, Mode::Erase | Mode::Finish | Mode::Reinstall) => Page::Mode,
-                    Page::Confirm => Page::Size,
-                    Page::Progress if !self.installing && self.op == Op::Recover => Page::Welcome,
-                    Page::Progress if !self.installing => Page::Mode,
-                    p => p,
-                };
-            }
-            Message::Next => match self.page {
-                Page::Welcome => return self.check_shrink(),
-                Page::Disk if self.selected.is_some() => {
-                    self.mode = match self.disk() {
-                        Some(d) if d.finish == "ready_b" => Mode::Finish,
-                        Some(d) if d.reinstall => Mode::Reinstall,
-                        Some(d) if d.dualboot => Mode::Free,
-                        Some(d) if !d.shrink_part.is_empty() => Mode::Shrink,
-                        _ => Mode::Erase,
-                    };
-                    self.page = Page::Mode;
-                }
-                Page::Mode => {
-                    self.typed.clear();
-                    self.typed_erase.clear();
-                    self.ack = false;
-                    self.backed_up = false;
-                    if self.mode == Mode::Erase {
-                        self.page = Page::Confirm;
-                    } else if matches!(self.mode, Mode::Finish | Mode::Reinstall) {
-                        self.page = Page::Confirm;
-                        if let Some(d) = self.disk() {
-                            let a = backend::install_args(&d.dev, self.mode, None, true);
-                            return self.begin(Op::Dry, a);
-                        }
-                    } else if let Some(d) = self.disk() {
-                        let (lo, hi) = bounds(&d, self.mode);
-                        self.slider = if self.mode == Mode::Shrink { hi.max(lo) } else { MIN_ROOT_GIB.clamp(lo, hi.max(lo)) };
-                        self.root_text = self.slider.to_string();
-                        self.page = Page::Size;
-                    }
-                }
-                Page::Size => {
-                    self.page = Page::Confirm;
-                    if self.mode == Mode::Free {
-                        if let Some(d) = self.disk() {
-                            let a = backend::install_args(&d.dev, Mode::Free, self.root_gib(), true);
-                            return self.begin(Op::Dry, a);
-                        }
-                    }
-                }
-                Page::Confirm => {
-                    let Some(d) = self.disk() else {
-                        return Task::none();
-                    };
-                    self.page = Page::Progress;
-                    self.installing = true;
-                    log(&format!("start {:?} {}", self.mode, d.dev));
-                    if self.mode == Mode::Shrink {
-                        let a = backend::shrink_args(&d.shrink_part, self.slider * GIB);
-                        return self.begin(Op::Shrink, a);
-                    }
-                    let a = backend::install_args(&d.dev, self.mode, self.root_gib(), false);
-                    return self.begin(Op::Install, a);
-                }
-                _ => {}
-            },
-            Message::Backend(ev) => match ev {
-                Event::Disk(d) => self.disks.push(d),
-                Event::Gate { id, name, status, msg } => {
-                    log(&format!("gate {id} {status}"));
-                    self.gates.push((id, name, status, msg));
-                }
-                Event::Plan(p) => self.plan = Some(p),
-                Event::Info(_) => {}
-                Event::ShrinkStatus { state, phase } => {
-                    log(&format!("shrink-status {state} {phase}"));
-                    self.interrupted = (state == "interrupted").then_some(phase);
-                }
-                Event::Step { name, pct } => {
-                    log(&format!("step {name} {pct}"));
-                    match self.steps.iter_mut().find(|(n, _)| *n == name) {
-                        Some(e) => e.1 = pct,
-                        None => self.steps.push((name.clone(), pct)),
-                    }
-                    self.step = name;
-                    self.pct = pct;
-                }
-                Event::Done { root_partuuid, dry_run, .. } => {
-                    log(&format!("done {root_partuuid} dry={dry_run}"));
-                    if dry_run {
-                        self.dry_ok = self.plan.is_some() && !self.gates.iter().any(|g| g.2 == "fail");
-                    } else {
-                        self.finished = true;
-                    }
-                }
-                Event::Error(m) => self.error = m,
-                Event::Exit(code, stderr) => match self.op {
-                    Op::Install | Op::Shrink => {
-                        self.installing = false;
-                        if self.finished {
-                            self.page = if self.op == Op::Shrink { Page::ShrinkDone } else { Page::Done };
-                        } else if self.error.is_empty() {
-                            self.error = format!("Installer exited ({code:?}) {}", stderr.trim());
-                        }
-                    }
-                    Op::Dry => {
-                        if !self.dry_ok && self.error.is_empty() {
-                            self.error = if self.gates.iter().any(|g| g.2 == "fail") {
-                                "A safety check failed; nothing was written.".into()
-                            } else {
-                                format!("Dry run failed ({code:?}) {}", stderr.trim())
-                            };
-                        }
-                    }
-                    Op::ShrinkStatus => {
-                        if code == Some(0) && self.mode == Mode::Finish {
-                            if let Some(i) = self.selected {
-                                self.disks[i].finish = "ready_b".into();
-                            }
-                            if let Some(d) = self.disk() {
-                                let a = backend::install_args(&d.dev, Mode::Finish, None, true);
-                                return self.begin(Op::Dry, a);
-                            }
-                        } else if backend::wrong_password(&stderr) {
-                            self.loading = false;
-                            self.error = "Incorrect password.".into();
-                        } else if self.interrupted.is_some() {
-                            self.loading = false;
-                        } else {
-                            return self.load_disks();
-                        }
-                    }
-                    Op::Recover => {
-                        self.installing = false;
-                        if self.finished {
-                            self.interrupted = None;
-                            self.error.clear();
-                            self.page = Page::Welcome;
-                        } else if self.error.is_empty() {
-                            self.error = format!("Recovery exited ({code:?}) {}", stderr.trim());
-                        }
-                    }
-                    Op::List => {
-                        self.loading = false;
-                        if backend::wrong_password(&stderr) {
-                            self.error = "Incorrect password.".into();
-                        } else if code != Some(0) && self.error.is_empty() {
-                            self.error = format!("Could not list disks ({code:?}) {}", stderr.trim());
-                        } else if self.error.is_empty() {
-                            self.page = Page::Disk;
-                        }
-                    }
-                },
-            },
-            Message::Recover => {
-                self.mode = Mode::Shrink;
-                self.page = Page::Progress;
-                self.installing = true;
-                return self.begin(Op::Recover, backend::recover_args());
-            }
-            Message::Booted(true) => {
-                if self.mode == Mode::Finish {
-                    return self.begin(Op::ShrinkStatus, backend::mark_verified_args());
-                }
-            }
-            Message::Booted(false) => {}
-            Message::PowerOff => {
-                let _ = std::process::Command::new("poweroff").spawn();
-            }
-        }
-        Task::none()
+        let prev = self.page;
+        let t = self.update_inner(msg);
+        if self.page != prev { Task::batch([t, self.focus_task()]) } else { t }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -430,7 +537,10 @@ impl Application for App {
             r
         };
         match self.page {
-            Page::Welcome if self.interrupted.is_some() => {
+            Page::Keyboard => {
+                col = col.push(self.kb.view()).push(nav(false, Some(("Continue", true))));
+            }
+            Page::Unlock if self.interrupted.is_some() => {
                 col = col
                     .push(widget::text::title1("A previous shrink was interrupted"))
                     .push(widget::text::body(format!(
@@ -443,16 +553,16 @@ impl Application for App {
                 if !backend::is_root() {
                     col = col
                         .push(widget::text::body("Enter your password to allow disk access:"))
-                        .push(widget::secure_input("Password", &self.password, None, true).on_input(Message::Password));
+                        .push(widget::secure_input("Password", &self.password, None, true).id(self.pw_id.clone()).on_input(Message::Password));
                 }
                 if !self.error.is_empty() {
                     col = col.push(widget::text::body(self.error.clone()));
                 }
                 col = col.push(widget::button::destructive("Recover").on_press(Message::Recover));
             }
-            Page::Welcome => {
+            Page::Unlock => {
                 col = col
-                    .push(widget::text::title1("Install LeandrOS"))
+                    .push(widget::text::title1("Unlock the installer"))
                     .push(widget::text::body(
                         "This will install LeandrOS onto a disk in this computer, next to your \
                          existing system when there is room, or by erasing the disk.",
@@ -462,9 +572,12 @@ impl Application for App {
                         .push(widget::text::body("Enter your password to allow disk access:"))
                         .push(
                             widget::secure_input("Password", &self.password, None, true)
+                                .id(self.pw_id.clone())
                                 .on_input(Message::Password)
                                 .on_submit(|_| Message::Next),
-                        );
+                        )
+                        .push(widget::text::caption("Live session password: leandro"))
+                        .push(widget::text::caption(format!("Keyboard: {}", self.kb.describe())));
                 }
                 if self.loading {
                     col = col.push(widget::text::body("Looking for disks..."));
@@ -472,7 +585,7 @@ impl Application for App {
                 if !self.error.is_empty() {
                     col = col.push(widget::text::body(self.error.clone()));
                 }
-                col = col.push(nav(false, Some(("Continue", !self.loading))));
+                col = col.push(nav(true, Some(("Continue", self.blocked().is_none()))));
             }
             Page::Disk => {
                 col = col.push(widget::text::title2("Choose the disk to install to"));
@@ -569,10 +682,23 @@ impl Application for App {
                 }
                 col = col.push(nav(true, Some(("Next", hi >= lo))));
             }
+            Page::TimeZone => {
+                col = col.push(self.tz.view());
+                col = col.push(self.reason_line());
+                col = col.push(nav(true, Some(("Continue", self.blocked().is_none()))));
+            }
+            Page::Account => {
+                col = col.push(self.acct.view(&self.kb.describe()));
+                col = col.push(self.reason_line());
+                col = col.push(nav(true, Some(("Continue", self.blocked().is_none()))));
+            }
             Page::Confirm => {
                 let d = self.disk().unwrap_or_default();
                 col = col.push(widget::text::title2("Confirm"));
                 col = col.push(widget::text::body(format!("{}, {}", d.label(), d.size_human())));
+                if self.mode != Mode::Shrink {
+                    col = col.push(self.system_card());
+                }
                 match self.mode {
                     Mode::Erase => {
                         col = col.push(widget::text::title3(format!("ALL DATA ON {} WILL BE ERASED", d.dev)));
@@ -659,6 +785,9 @@ impl Application for App {
                     Mode::Finish => "Finish installation",
                     Mode::Erase => "Erase and install",
                 };
+                if let Some(r) = self.confirm_reason().filter(|_| !ok) {
+                    col = col.push(widget::text::caption(format!("{label} is disabled: {r}")));
+                }
                 col = col.push(nav(true, Some((label, ok))));
             }
             Page::Progress => {
@@ -703,7 +832,323 @@ impl Application for App {
                 col = col.push(widget::button::destructive("Power off").on_press(Message::PowerOff));
             }
         }
-        widget::container(widget::scrollable(col)).width(Length::Fill).height(Length::Fill).into()
+        let page = widget::container(col).max_width(720.0);
+        widget::container(widget::scrollable(
+            widget::container(page).width(Length::Fill).align_x(cosmic::iced::alignment::Horizontal::Center),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+impl App {
+    fn update_inner(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Password(p) => self.password = p,
+            Message::Select(i) => {
+                if self.disks.get(i).is_some_and(|d| d.eligible) {
+                    self.selected = Some(i);
+                }
+            }
+            Message::Typed(t) => self.typed = t,
+            Message::TypedErase(t) => self.typed_erase = t,
+            Message::Backup(a) => self.backed_up = a,
+            Message::Ack(a) => self.ack = a,
+            Message::SetMode(m) => self.mode = m,
+            Message::Slider(v) => {
+                self.slider = v as u64;
+                self.root_text = v.to_string();
+            }
+            Message::RootText(t) => {
+                if let (Ok(v), Some(d)) = (t.trim().parse::<u64>(), self.disk()) {
+                    let (lo, hi) = bounds(&d, self.mode);
+                    self.slider = v.clamp(lo, hi.max(lo));
+                }
+                self.root_text = t;
+            }
+            Message::KbSearch(q) => self.kb.query = q,
+            Message::KbPick(c) => {
+                self.kb.pick(&c);
+                return widget::text_input::focus(self.kb.test_id.clone());
+            }
+            Message::KbVariant(i) => {
+                self.kb.pick_variant(i);
+                return widget::text_input::focus(self.kb.test_id.clone());
+            }
+            Message::KbTest(t) => self.kb.test = t,
+            Message::TzSearch(q) => self.tz.query = q,
+            Message::TzPick(z) => self.tz.pick(&z),
+            Message::Tick => self.tz.refresh(jiff::Timestamp::now()),
+            Message::AcName(s) => self.acct.set_full_name(s),
+            Message::AcUser(s) => self.acct.set_username(s),
+            Message::AcPw(s) => self.acct.password = s,
+            Message::AcConfirm(s) => self.acct.confirm = s,
+            Message::AcShow => self.acct.show = !self.acct.show,
+            Message::AcAuto(a) => self.acct.autologin = a,
+            Message::Focus(n) => {
+                let id = match n {
+                    0 => self.acct.name_id.clone(),
+                    1 => self.acct.user_id.clone(),
+                    2 => self.acct.pw_id.clone(),
+                    _ => self.acct.confirm_id.clone(),
+                };
+                return widget::text_input::focus(id);
+            }
+            Message::Change(p) => {
+                self.return_confirm = true;
+                self.page = p;
+            }
+            Message::KeyEnter => {
+                if !matches!(self.page, Page::Confirm | Page::Progress | Page::Done | Page::ShrinkDone) && self.interrupted.is_none() {
+                    return self.update_inner(Message::Next);
+                }
+            }
+            Message::KeyEsc => {
+                if !matches!(self.page, Page::Keyboard | Page::Progress | Page::Done | Page::ShrinkDone) {
+                    return self.update_inner(Message::Back);
+                }
+            }
+            Message::Back => {
+                self.error.clear();
+                if self.page == Page::Confirm {
+                    setup::remove_hash_file();
+                }
+                if self.return_confirm && matches!(self.page, Page::Keyboard | Page::TimeZone | Page::Account) {
+                    self.return_confirm = false;
+                    self.page = Page::Confirm;
+                    return Task::none();
+                }
+                self.page = match self.page {
+                    Page::Progress if !self.installing && self.op == Op::Recover => Page::Unlock,
+                    Page::Progress if !self.installing => Page::Mode,
+                    Page::Keyboard | Page::Progress | Page::Done | Page::ShrinkDone => self.page,
+                    _ => self.prev_page(),
+                };
+            }
+            Message::Next => {
+                if let Some(why) = self.blocked() {
+                    log(&format!("next blocked on {:?}: {why}", self.page));
+                    return Task::none();
+                }
+                match self.page {
+                    Page::Keyboard => return self.forward(),
+                    Page::Unlock => return self.check_shrink(),
+                    Page::Disk if self.selected.is_some() => {
+                        self.mode = match self.disk() {
+                            Some(d) if d.finish == "ready_b" => Mode::Finish,
+                            Some(d) if d.reinstall => Mode::Reinstall,
+                            Some(d) if d.dualboot => Mode::Free,
+                            Some(d) if !d.shrink_part.is_empty() => Mode::Shrink,
+                            _ => Mode::Erase,
+                        };
+                        self.page = Page::Mode;
+                    }
+                    Page::Mode | Page::Size | Page::TimeZone | Page::Account => return self.forward(),
+                    Page::Confirm => {
+                        let Some(d) = self.disk() else {
+                            return Task::none();
+                        };
+                        self.page = Page::Progress;
+                        self.installing = true;
+                        log(&format!("start {:?} {}", self.mode, d.dev));
+                        if self.mode == Mode::Shrink {
+                            let a = backend::shrink_args(&d.shrink_part, self.slider * GIB);
+                            return self.begin(Op::Shrink, a);
+                        }
+                        if let Err(e) = self.prepare_hash() {
+                            self.installing = false;
+                            self.error = format!("Could not prepare the password: {e}");
+                            return Task::none();
+                        }
+                        let a = self.install_cmd(&d.dev, false);
+                        return self.begin(Op::Install, a);
+                    }
+                    _ => {}
+                }
+            }
+            Message::Aux(kind, ev) => match (kind, ev) {
+                (Aux::Inspect, Event::Existing { user, full_name, timezone, keymap }) => {
+                    log(&format!("inspect existing user={user} tz={timezone} keymap={keymap}"));
+                    if !user.is_empty() {
+                        let ex = Existing { user, full_name, timezone, keymap };
+                        if self.page == Page::TimeZone && !self.tz.picked {
+                            self.tz.guess(Some(&ex.timezone), setup::live_timezone(), &self.kb.sel.layout.clone());
+                        }
+                        self.acct.existing = Some(ex);
+                    }
+                }
+                (Aux::Inspect, Event::Exit(code, _)) => {
+                    log(&format!("inspect exit {code:?}"));
+                    self.inspecting = false;
+                }
+                (Aux::Live, Event::Exit(code, err)) => log(&format!("live-apply exit {code:?} {}", err.trim())),
+                _ => {}
+            },
+            Message::Backend(ev) => match ev {
+                Event::Disk(d) => self.disks.push(d),
+                Event::Existing { .. } | Event::Setup { .. } => {
+                    if let Event::Setup { user, timezone, keymap, console_keymap } = &ev {
+                        log(&format!("setup user={user} tz={timezone} keymap={keymap} console={console_keymap}"));
+                    }
+                }
+                Event::Gate { id, name, status, msg } => {
+                    log(&format!("gate {id} {status}"));
+                    self.gates.push((id, name, status, msg));
+                }
+                Event::Plan(p) => self.plan = Some(p),
+                Event::Info(_) => {}
+                Event::ShrinkStatus { state, phase } => {
+                    log(&format!("shrink-status {state} {phase}"));
+                    self.interrupted = (state == "interrupted").then_some(phase);
+                }
+                Event::Step { name, pct } => {
+                    log(&format!("step {name} {pct}"));
+                    match self.steps.iter_mut().find(|(n, _)| *n == name) {
+                        Some(e) => e.1 = pct,
+                        None => self.steps.push((name.clone(), pct)),
+                    }
+                    self.step = name;
+                    self.pct = pct;
+                }
+                Event::Done { root_partuuid, dry_run, .. } => {
+                    log(&format!("done {root_partuuid} dry={dry_run}"));
+                    if dry_run {
+                        self.dry_ok = self.plan.is_some() && !self.gates.iter().any(|g| g.2 == "fail");
+                    } else {
+                        self.finished = true;
+                    }
+                }
+                Event::Error(m) => self.error = m,
+                Event::Exit(code, stderr) => match self.op {
+                    Op::Install | Op::Shrink => {
+                        self.installing = false;
+                        setup::remove_hash_file();
+                        if self.finished {
+                            self.page = if self.op == Op::Shrink { Page::ShrinkDone } else { Page::Done };
+                        } else if self.error.is_empty() {
+                            self.error = format!("Installer exited ({code:?}) {}", stderr.trim());
+                        }
+                    }
+                    Op::Dry => {
+                        if !self.dry_ok && self.error.is_empty() {
+                            self.error = if self.gates.iter().any(|g| g.2 == "fail") {
+                                "A safety check failed; nothing was written.".into()
+                            } else {
+                                format!("Dry run failed ({code:?}) {}", stderr.trim())
+                            };
+                        }
+                    }
+                    Op::ShrinkStatus => {
+                        if code == Some(0) && self.mode == Mode::Finish {
+                            if let Some(i) = self.selected {
+                                self.disks[i].finish = "ready_b".into();
+                            }
+                            if let Some(d) = self.disk() {
+                                let a = self.install_cmd(&d.dev, true);
+                                return self.begin(Op::Dry, a);
+                            }
+                        } else if backend::wrong_password(&stderr) {
+                            self.loading = false;
+                            self.error = "Incorrect password.".into();
+                        } else if self.interrupted.is_some() {
+                            self.loading = false;
+                        } else {
+                            return self.load_disks();
+                        }
+                    }
+                    Op::Recover => {
+                        self.installing = false;
+                        if self.finished {
+                            self.interrupted = None;
+                            self.error.clear();
+                            self.page = Page::Unlock;
+                        } else if self.error.is_empty() {
+                            self.error = format!("Recovery exited ({code:?}) {}", stderr.trim());
+                        }
+                    }
+                    Op::List => {
+                        self.loading = false;
+                        if backend::wrong_password(&stderr) {
+                            self.error = "Incorrect password.".into();
+                        } else if code != Some(0) && self.error.is_empty() {
+                            self.error = format!("Could not list disks ({code:?}) {}", stderr.trim());
+                        } else if self.error.is_empty() {
+                            self.page = Page::Disk;
+                            // Test knob (test/guiwalk.py): preselect a disk so a keyboard-only walk can continue.
+                            if let Ok(dev) = std::env::var("LEANDROS_INSTALLER_AUTOSELECT") {
+                                self.selected = self.disks.iter().position(|d| d.dev == dev && d.eligible);
+                            }
+                            return self.apply_console();
+                        }
+                    }
+                },
+            },
+            Message::Recover => {
+                self.mode = Mode::Shrink;
+                self.page = Page::Progress;
+                self.installing = true;
+                return self.begin(Op::Recover, backend::recover_args());
+            }
+            Message::Booted(true) => {
+                if self.mode == Mode::Finish {
+                    return self.begin(Op::ShrinkStatus, backend::mark_verified_args());
+                }
+            }
+            Message::Booted(false) => {}
+            Message::PowerOff => {
+                let _ = std::process::Command::new("poweroff").spawn();
+            }
+        }
+        Task::none()
+    }
+}
+
+
+impl App {
+    fn reason_line(&self) -> Element<'_, Message> {
+        match self.blocked() {
+            Some(r) => widget::text::caption(format!("Continue is disabled: {r}")).into(),
+            None => widget::space::vertical().height(Length::Fixed(0.0)).into(),
+        }
+    }
+
+    /// "Your system" summary of the Confirm page, one Change button per row.
+    fn system_card(&self) -> Element<'_, Message> {
+        let sp = theme::spacing();
+        let a = &self.acct;
+        let user = a.effective_user();
+        let who = match &a.existing {
+            Some(e) if !e.full_name.is_empty() => format!("{user} ({}) \u{b7} kept", e.full_name),
+            Some(_) => format!("{user} \u{b7} kept"),
+            None if a.full_name.trim().is_empty() => format!("{user} \u{b7} administrator"),
+            None => format!("{user} ({}) \u{b7} administrator", a.full_name.trim()),
+        };
+        let who = if a.autologin { format!("{who} \u{b7} logs in automatically") } else { who };
+        let tz = match self.tz.row(&self.tz.selected) {
+            Some(r) => format!("{} ({})", r.zone, r.offset_text()),
+            None => self.tz.selected.clone(),
+        };
+        let kb = match self.kb.sel.console() {
+            Some(c) => format!("{} \u{b7} console {c}", self.kb.describe()),
+            None => format!("{} \u{b7} console US", self.kb.describe()),
+        };
+        let row = |label: &'static str, value: String, p: Page| {
+            widget::Row::new()
+                .spacing(sp.space_s)
+                .align_y(Alignment::Center)
+                .push(widget::text::caption(label).width(Length::Fixed(90.0)))
+                .push(widget::text::body(value).width(Length::Fill))
+                .push(widget::button::standard("Change").on_press(Message::Change(p)))
+        };
+        let c = widget::Column::new()
+            .spacing(sp.space_xs)
+            .padding(sp.space_s)
+            .push(widget::text::title3("Your system"))
+            .push(row("Account", who, Page::Account))
+            .push(row("Time zone", tz, Page::TimeZone))
+            .push(row("Keyboard", kb, Page::Keyboard));
+        widget::container(c).class(theme::Container::Card).width(Length::Fill).into()
     }
 }
 
@@ -907,9 +1352,248 @@ fn self_test_recover() -> i32 {
     }
 }
 
+/// Drain queued backend streams into `update` (self-test mode only).
+fn pump(app: &mut App) {
+    loop {
+        let item = TEST_QUEUE.lock().unwrap().as_mut().and_then(|q| (!q.is_empty()).then(|| q.remove(0)));
+        let Some((aux, mut rx)) = item else { break };
+        futures::executor::block_on(async {
+            while let Some(ev) = rx.next().await {
+                let m = match aux {
+                    Some(a) => Message::Aux(a, ev),
+                    None => Message::Backend(ev),
+                };
+                let _ = app.update_inner(m);
+            }
+        });
+    }
+}
+
+fn send(app: &mut App, m: Message) {
+    let _ = app.update_inner(m);
+    pump(app);
+}
+
+/// The wizard pages of the account/time zone/keyboard work, driven through the real `update`
+/// against the fake backend; the exact backend argv is read back from FAKE_ARGV_LOG.
+fn self_test_setup() -> i32 {
+    let tmp = std::env::temp_dir().join(format!("leandros-installer-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let argv_log = tmp.join("argv.log");
+    // Single-threaded here: no other thread reads the environment yet.
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", &tmp);
+        std::env::set_var("XDG_CONFIG_HOME", tmp.join("config"));
+        std::env::set_var("FAKE_ARGV_LOG", &argv_log);
+        std::env::set_var("FAKE_DELAY", "0");
+        std::env::set_var("LEANDROS_INSTALL_NOSUDO", "1");
+        std::env::set_var("FAKE_REINSTALL", "1");
+        if std::env::var_os("LEANDROS_INSTALL_BIN").is_none() {
+            std::env::set_var("LEANDROS_INSTALL_BIN", "/tmp/fake-backend.sh");
+        }
+    }
+    *TEST_QUEUE.lock().unwrap() = Some(vec![]);
+    let (mut pass, mut total) = (0, 0);
+    macro_rules! check {
+        ($c:expr, $($m:tt)*) => {{
+            total += 1;
+            if $c { pass += 1; println!("ok   {}", format!($($m)*)); } else { println!("FAIL {}", format!($($m)*)); }
+        }};
+    }
+    let argv = || -> Vec<String> {
+        let t = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        let _ = std::fs::write(&argv_log, "");
+        t.lines().map(str::to_string).collect()
+    };
+    let hash_path = tmp.join("leandros-installer").join("pw.hash");
+    let kbdev = |d: &str| d.to_string();
+    let _ = kbdev;
+
+    println!("== flow");
+    let names = |m: Mode| flow(m).iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(">");
+    check!(names(Mode::Free) == "Keyboard>Unlock>Disk>Mode>Size>TimeZone>Account>Confirm", "free flow {}", names(Mode::Free));
+    check!(names(Mode::Shrink) == "Keyboard>Unlock>Disk>Mode>Size>Confirm", "shrink skips Time zone and Account: {}", names(Mode::Shrink));
+    check!(names(Mode::Erase) == "Keyboard>Unlock>Disk>Mode>TimeZone>Account>Confirm", "erase flow {}", names(Mode::Erase));
+    check!(names(Mode::Reinstall) == names(Mode::Finish), "reinstall and finish flow {}", names(Mode::Reinstall));
+
+    println!("== Keyboard");
+    let mut app = App::new(Core::default());
+    check!(app.page == Page::Keyboard, "starts on Keyboard (page {:?})", app.page);
+    check!(!app.kb.matches().is_empty(), "common layouts listed ({})", app.kb.matches().len());
+    send(&mut app, Message::KbSearch("german".into()));
+    check!(app.kb.matches().iter().any(|c| c == "de"), "search 'german' finds de: {:?}", app.kb.matches());
+    send(&mut app, Message::KbPick("de".into()));
+    let vi = app.kb.variant_codes.iter().position(|c| c == "nodeadkeys");
+    check!(vi.is_some(), "German has the variant nodeadkeys");
+    send(&mut app, Message::KbVariant(vi.unwrap_or(0)));
+    send(&mut app, Message::KbTest("hallo".into()));
+    check!(app.kb.sel.spec() == "de:nodeadkeys", "layout spec {}", app.kb.sel.spec());
+    check!(app.kb.console_line() == "Text console: de-latin1-nodeadkeys", "{}", app.kb.console_line());
+    let cfg = std::fs::read_to_string(setup::xkb_config_path()).unwrap_or_default();
+    check!(cfg.contains("layout: \"de\"") && cfg.contains("variant: \"nodeadkeys\""), "live xkb_config written");
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Unlock, "Keyboard -> Unlock (page {:?})", app.page);
+
+    println!("== Unlock and Disk");
+    send(&mut app, Message::Password("leandro".into()));
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Disk && !app.disks.is_empty(), "Unlock -> Disk with {} disks", app.disks.len());
+    let lines = argv();
+    check!(lines.iter().any(|l| l == "live-apply|--console-keymap|de-latin1-nodeadkeys|--json"), "console keymap applied to the live system: {lines:?}");
+    let di = app.disks.iter().position(|d| d.dev == "/dev/nvme0n1").unwrap_or(0);
+    send(&mut app, Message::Select(di));
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Mode && app.mode == Mode::Free, "Disk -> Mode ({:?})", app.mode);
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Size, "Mode -> Size (page {:?})", app.page);
+    send(&mut app, Message::Next);
+    check!(app.page == Page::TimeZone, "Size -> Time zone (page {:?})", app.page);
+
+    println!("== Time zone");
+    check!(!app.tz.rows.is_empty(), "{} zones listed", app.tz.rows.len());
+    if !app.tz.rows.is_empty() {
+        check!(app.tz.suggested.iter().any(|z| z == "Europe/Berlin") && app.tz.selected == "Europe/Berlin", "German keyboard suggests Europe/Berlin (selected {}, suggested {:?})", app.tz.selected, app.tz.suggested);
+        let dup = usize::from(app.tz.suggested.contains(&app.tz.selected));
+        check!(!app.tz.suggested_rest().contains(&app.tz.selected.as_str()) && app.tz.suggested_rest().len() + dup == app.tz.suggested.len(), "suggestions omit the current selection ({:?})", app.tz.suggested_rest());
+        app.tz.selected = "UTC".into();
+        check!(app.tz.suggested_rest().len() == app.tz.suggested.len(), "a suggestion is listed again once it is not the selection");
+        app.tz.selected = app.tz.suggested.first().cloned().unwrap_or_default();
+        check!(app.tz.suggested.is_empty() || app.tz.suggested_rest().len() + 1 == app.tz.suggested.len(), "the selected suggestion is not repeated");
+        let has = |app: &App, q: &str, z: &str| app.tz.search(q).iter().any(|r| r.zone == z);
+        check!(has(&app, "germany", "Europe/Berlin"), "search by country");
+        check!(has(&app, "tokyo", "Asia/Tokyo"), "search by city");
+        check!(has(&app, "+5:30", "Asia/Kolkata") && has(&app, "UTC+05:30", "Asia/Kolkata"), "search by offset");
+        check!(has(&app, "JP", "Asia/Tokyo"), "search by ISO code");
+        check!(has(&app, "Asia/Kolkata", "Asia/Kolkata"), "search by zone id");
+        let ab = app.tz.row("America/New_York").map(|r| r.abbr.clone()).unwrap_or_default();
+        check!(!ab.is_empty() && has(&app, &ab, "America/New_York"), "search by abbreviation {ab}");
+        check!(app.tz.row("Europe/Berlin").is_some_and(|r| r.hhmm.len() == 5), "rows carry a clock");
+    }
+    send(&mut app, Message::TzPick("Europe/Berlin".into()));
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Account, "Time zone -> Account (page {:?})", app.page);
+    let lines = argv();
+    check!(lines.iter().any(|l| l == "live-apply|--timezone|Europe/Berlin|--json"), "time zone applied to the live session");
+
+    println!("== Account");
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Account && app.blocked().is_some(), "Next blocked while the password is empty: {:?}", app.blocked());
+    check!(app.acct.username == "leandro", "default username {}", app.acct.username);
+    send(&mut app, Message::AcName("Jos\u{e9} \u{c1}lvarez".into()));
+    check!(app.acct.username == "jose", "username derived from the full name: {}", app.acct.username);
+    send(&mut app, Message::AcUser("bad name".into()));
+    check!(app.acct.username_err().is_some_and(|e| e.contains("Use only")), "invalid name message: {:?}", app.acct.username_err());
+    send(&mut app, Message::AcUser("root".into()));
+    check!(app.acct.username_err().is_some(), "root refused: {:?}", app.acct.username_err());
+    send(&mut app, Message::AcUser("alice".into()));
+    send(&mut app, Message::AcName("Alice Test".into()));
+    check!(app.acct.username == "alice", "edited username is not re-derived");
+    send(&mut app, Message::AcPw("correct horse".into()));
+    send(&mut app, Message::AcConfirm("different".into()));
+    check!(app.blocked().as_deref() == Some("Passwords do not match"), "mismatch blocks: {:?}", app.blocked());
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Account, "Next ignored on mismatch");
+    send(&mut app, Message::AcConfirm("correct horse".into()));
+    check!(app.blocked().is_none(), "valid account unblocks Next");
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Confirm, "Account -> Confirm (page {:?})", app.page);
+    check!(app.dry_ok, "dry run with the setup passed (gates {}, error {:?})", app.gates.len(), app.error);
+    use std::os::unix::fs::PermissionsExt;
+    let hm = std::fs::metadata(&hash_path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+    let hc = std::fs::read_to_string(&hash_path).unwrap_or_default();
+    check!(hm == 0o600 && hc.starts_with("$6$rounds=65536$") && !hc.contains("correct horse"), "password hash file 0{hm:o} {}", &hc[..hc.len().min(16)]);
+    let dry = argv();
+    let want_setup = format!(
+        "--user|alice|--full-name|Alice Test|--password-hash-file|{}|--timezone|Europe/Berlin|--keymap|de:nodeadkeys|--lock-root",
+        hash_path.display()
+    );
+    let want_dry = format!("install|--target|/dev/nvme0n1|--mode|dualboot|--use-free|--root-gib|16|{want_setup}|--yes|--json|--dry-run");
+    check!(dry.iter().any(|l| *l == want_dry), "dry-run argv exact: {dry:?}");
+
+    println!("== Confirm");
+    send(&mut app, Message::Change(Page::TimeZone));
+    send(&mut app, Message::TzPick("Europe/Paris".into()));
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Confirm && app.dry_ok, "Change Time zone returns to Confirm (page {:?})", app.page);
+    send(&mut app, Message::Change(Page::Account));
+    send(&mut app, Message::Back);
+    check!(app.page == Page::Confirm, "Back from a Change page returns to Confirm");
+    let _ = argv();
+    send(&mut app, Message::Change(Page::TimeZone));
+    send(&mut app, Message::TzPick("Europe/Berlin".into()));
+    send(&mut app, Message::Next);
+    let _ = argv();
+    check!(app.confirm_reason().is_some(), "Install disabled until confirmed: {:?}", app.confirm_reason());
+    send(&mut app, Message::Typed("/dev/nvme0n1".into()));
+    send(&mut app, Message::Backup(true));
+    send(&mut app, Message::Ack(true));
+    check!(app.confirm_reason().is_none(), "Install enabled once confirmed");
+    send(&mut app, Message::Next);
+    check!(app.page == Page::Done, "install reaches Done (page {:?}, error {:?})", app.page, app.error);
+    let inst = argv();
+    let want_inst = format!("install|--target|/dev/nvme0n1|--mode|dualboot|--use-free|--root-gib|16|{want_setup}|--yes|--json");
+    check!(inst.iter().any(|l| *l == want_inst), "install argv exact: {inst:?}");
+    check!(inst.iter().all(|l| !l.contains("correct horse")), "no plaintext password in any argv");
+    check!(inst.iter().any(|l| l == "HASHFILE mode=600 crypt6=1"), "backend saw a 0600 crypt hash file");
+    check!(app.steps.iter().any(|(n, p)| n == "personalize" && *p == 100), "personalize step reported");
+    check!(!hash_path.exists(), "hash file deleted after the run");
+
+    println!("== Shrink session A");
+    let mut sh = App::new(Core::default());
+    sh.password = "leandro".into();
+    send(&mut sh, Message::Next);
+    send(&mut sh, Message::Next);
+    let si = sh.disks.iter().position(|d| !d.shrink_part.is_empty()).unwrap_or(0);
+    send(&mut sh, Message::Select(si));
+    send(&mut sh, Message::Next);
+    check!(sh.page == Page::Mode && sh.mode == Mode::Shrink, "shrink disk -> Mode Shrink");
+    send(&mut sh, Message::Next);
+    send(&mut sh, Message::Next);
+    check!(sh.page == Page::Confirm && sh.setup_args() == setup::SetupArgs::default(), "Size -> Confirm skips Time zone and Account (page {:?})", sh.page);
+    send(&mut sh, Message::Back);
+    check!(sh.page == Page::Size, "Back from Confirm -> Size");
+
+    println!("== Reinstall prefill");
+    let _ = argv();
+    let mut re = App::new(Core::default());
+    send(&mut re, Message::Next);
+    re.password = "leandro".into();
+    send(&mut re, Message::Next);
+    let ri = re.disks.iter().position(|d| d.reinstall).unwrap_or(0);
+    send(&mut re, Message::Select(ri));
+    send(&mut re, Message::Next);
+    check!(re.mode == Mode::Reinstall, "reinstall disk -> Mode Reinstall");
+    send(&mut re, Message::Next);
+    check!(re.page == Page::TimeZone && re.acct.existing.as_ref().is_some_and(|e| e.user == "bob"), "inspect prefilled the account: {:?}", re.acct.existing);
+    if !re.tz.rows.is_empty() {
+        check!(re.tz.selected == "Europe/Berlin", "time zone prefilled from the old install: {}", re.tz.selected);
+    }
+    send(&mut re, Message::Next);
+    check!(re.page == Page::Account && re.blocked().is_none(), "kept account needs no password (reason {:?})", re.blocked());
+    send(&mut re, Message::Next);
+    check!(re.page == Page::Confirm && re.dry_ok, "Account -> Confirm, dry run ok");
+    let l = argv();
+    let ks = re.kb.sel.spec();
+    let want = format!("install|--target|/dev/nvme2n1|--mode|dualboot|--reinstall|--timezone|{}|--keymap|{ks}|--yes|--json|--dry-run", re.tz.selected);
+    check!(l.iter().any(|x| *x == want), "reinstall argv keeps the account (no --user): {l:?}");
+    send(&mut re, Message::Change(Page::Account));
+    send(&mut re, Message::AcPw("newpass1".into()));
+    send(&mut re, Message::AcConfirm("newpass1".into()));
+    send(&mut re, Message::Next);
+    let l = argv();
+    check!(l.iter().any(|x| x.contains("--user|bob|--password-hash-file|") && x.contains("--lock-root") && !x.contains("newpass1")), "new password for the kept account: {l:?}");
+    setup::remove_hash_file();
+
+    println!("self-test-setup: {pass}/{total} passed");
+    let _ = std::fs::remove_dir_all(&tmp);
+    if pass == total { 0 } else { 1 }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--self-test-setup") => std::process::exit(self_test_setup()),
         Some("--self-test-list") => std::process::exit(self_test_list()),
         Some("--self-test-install") => {
             let dev = args.get(1).map(String::as_str).unwrap_or("/dev/fake");

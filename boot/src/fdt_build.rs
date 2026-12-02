@@ -229,6 +229,19 @@ pub fn build_fdt(input: &FdtInput, buf: &mut [u8]) -> Result<usize, FdtError> {
         v[8..].copy_from_slice(&l.to_be_bytes());
         f.prop(b"leandros,kexec-prevlog", &v);
     }
+    // Firmware RAM incl. reserved holes (the `memory` nodes list Available only).
+    {
+        let r = crate::fw_ram_ranges();
+        let n = r.len().min(16);
+        if n > 0 {
+            let mut v = [0u8; 16 * 16];
+            for (i, &(b, e)) in r[..n].iter().enumerate() {
+                v[i * 16..i * 16 + 8].copy_from_slice(&b.to_be_bytes());
+                v[i * 16 + 8..i * 16 + 16].copy_from_slice(&(e - b).to_be_bytes());
+            }
+            f.prop(b"leandros,fw-ram", &v[..n * 16]);
+        }
+    }
     if input.uart_base != 0 {
         let n = node_name(&mut nm, b"/pl011@", input.uart_base);
         let mut tmp = [0u8; 48];

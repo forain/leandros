@@ -96,6 +96,10 @@ pub struct DiskOps {
     pub read_blocks: fn(usize, u64, &mut [u8]) -> bool,
     /// Write exactly one 4096-byte block.
     pub write_block: fn(usize, u64, &[u8]) -> bool,
+    /// Write `buf.len() / 4096` contiguous blocks from block `blk` as one
+    /// backend call (`buf.len()` a non-zero multiple of 4096): the driver
+    /// issues large requests instead of one per block.
+    pub write_blocks: fn(usize, u64, &[u8]) -> bool,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
     /// Changes whenever a backend entry is removed (an unplugged USB disk).
@@ -107,6 +111,16 @@ pub struct DiskOps {
     /// Absolute byte range of whole disk `idx` that a mounted filesystem
     /// owns (the root): `write(2)` on any node overlapping it is EBUSY.
     pub busy: fn(usize) -> Option<(u64, u64)>,
+    /// BLKPG add: register partition `pno` (byte start, byte length) of whole
+    /// disk `idx` so `/dev/<part>` resolves for mount. False when refused.
+    pub part_add: fn(usize, u32, u64, u64) -> bool,
+    /// BLKPG delete: retire partition `pno` of whole disk `idx`.
+    pub part_del: fn(usize, u32) -> bool,
+    /// BLKRRPART: re-read whole disk `idx`'s table into the registry.
+    pub rescan: fn(usize) -> bool,
+    /// A filesystem is mounted on partition `pno` of whole disk `idx`
+    /// (`pno` 0: on any partition of it).
+    pub part_mounted: fn(usize, u32) -> bool,
 }
 
 /// NVMe controller identity (model / serial strings are already trimmed).
@@ -247,11 +261,16 @@ struct LoopState {
     plen: u8,
     /// LO_FLAGS_PARTSCAN: BLKRRPART reads the table on the backing file.
     partscan: bool,
+    /// Bind generation: a fresh nonzero value per LOOP_SET_FD, the
+    /// generation of the `loop/` sysfs node (and its attributes) while bound.
+    gen: u32,
 }
+
+static LOOP_BINDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 impl LoopState {
     const fn empty() -> Self {
-        Self { bound: false, backing: VnodeKind::None, path: [0; 128], plen: 0, partscan: false }
+        Self { bound: false, backing: VnodeKind::None, path: [0; 128], plen: 0, partscan: false, gen: 0 }
     }
 }
 
@@ -358,6 +377,10 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
             }),
             Some(p) => b.iter()
                 .position(|e| e.in_use && e.backing == Backing::Disk(p as u8))
+                // A BLKPG/BLKRRPART node already made for this partition
+                // (the registry entry follows it) is not mirrored twice.
+                .filter(|&ps| !b.iter().any(|e| e.in_use
+                    && e.backing == (Backing::Part { parent: ps as u8, pno: d.pno })))
                 .map(|ps| BDev {
                     in_use: true,
                     name: d.name,
@@ -642,6 +665,14 @@ fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
         let blk = abs / DISK_BLOCK as u64;
         let within = (abs % DISK_BLOCK as u64) as usize;
         let left = buf.len() - done;
+        if within == 0 && left >= DISK_BLOCK {
+            // Aligned run: one multi-block write (a per-block loop cost one
+            // virtio-blk round trip, with its IRQ park, per 4 KiB).
+            let nblk = left / DISK_BLOCK;
+            if !(o.write_blocks)(idx, blk, &buf[done..done + nblk * DISK_BLOCK]) { return false; }
+            done += nblk * DISK_BLOCK;
+            continue;
+        }
         let mut tmp = alloc::vec![0u8; DISK_BLOCK];
         let n = (DISK_BLOCK - within).min(left);
         if !(within == 0 && n == DISK_BLOCK) {
@@ -1090,6 +1121,83 @@ pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
     }
 }
 
+// ── sysfs node ids (kernfs-like) ─────────────────────────────────────────────
+//
+// Every synthesized block sysfs node has a registered id that decodes without
+// any table: a directory is `SYS_DIR_BASE + dev*8 + level`, an attribute is
+// `SYS_ATTR_BASE + (dev*8 + level)*32 + index` (its position in the parent's
+// `sysfs_dirent` listing). The handle's generation is the node's registration
+// generation: the bind generation for `loop/` and its attributes, 1 for the
+// rest (a retired disk slot is never handed out again). A removed node, or one
+// re-added under the same id with a new generation, is ESTALE.
+
+pub const SYS_DIR_BASE: u64 = 0x5100_0000;
+pub const SYS_ATTR_BASE: u64 = 0x5200_0000;
+const SYS_ATTR_END: u64 = SYS_ATTR_BASE + (MAX_BDEV as u64 * 8 + 8) * 32;
+
+pub fn sysfs_dir_ino(dev: u16, level: u8) -> u64 { SYS_DIR_BASE + (dev as u64) * 8 + level as u64 }
+
+/// Is `ino` in the id range of block sysfs nodes?
+pub fn is_sysfs_ino(ino: u64) -> bool {
+    (SYS_DIR_BASE..SYS_DIR_BASE + (MAX_BDEV as u64 * 8 + 8)).contains(&ino) || (SYS_ATTR_BASE..SYS_ATTR_END).contains(&ino)
+}
+
+/// Registration generation of the live directory `(dev, level)`.
+fn dir_gen(dev: u16, level: u8) -> Option<u32> {
+    if level == LVL_BLOCK { return Some(1); }
+    let b = BDEVS.lock();
+    let e = b.get(dev as usize)?;
+    if !e.in_use { return None; }
+    match (level, e.backing) {
+        (LVL_LOOP, Backing::Loop(n)) => { let l = LOOPS.lock()[n as usize]; if l.bound { Some(l.gen) } else { None } }
+        (LVL_LOOP, _) => None,
+        _ => Some(1),
+    }
+}
+
+/// `(id, generation)` of the node `path` names, `None` when it does not exist.
+pub fn sysfs_node_id(path: &[u8]) -> Option<(u64, u32)> {
+    if let Some((dev, level)) = sysfs_dir(path) { return Some((sysfs_dir_ino(dev, level), dir_gen(dev, level)?)); }
+    let mut tmp = [0u8; 256];
+    sysfs_attr(path, &mut tmp)?;
+    let slash = path.iter().rposition(|&c| c == b'/')?;
+    let (dev, level) = sysfs_dir(&path[..slash])?;
+    let leaf = &path[slash + 1..];
+    let mut n = [0u8; NAME_MAX];
+    for idx in 0..32usize {
+        let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
+        if !d && &n[..l] == leaf {
+            return Some((SYS_ATTR_BASE + ((dev as u64) * 8 + level as u64) * 32 + idx as u64, dir_gen(dev, level)?));
+        }
+    }
+    None
+}
+
+/// Inverse of `sysfs_node_id`: the path and generation of the live node `id`.
+pub fn sysfs_node_by_id(id: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
+    if !is_sysfs_ino(id) { return None; }
+    if id < SYS_ATTR_BASE {
+        let r = id - SYS_DIR_BASE;
+        let (dev, level) = ((r / 8) as u16, (r % 8) as u8);
+        let p = sysfs_dir_path(dev, level)?;
+        if sysfs_dir(&p) != Some((dev, level)) { return None; }
+        return Some((p, dir_gen(dev, level)?));
+    }
+    let r = id - SYS_ATTR_BASE;
+    let idx = (r % 32) as usize;
+    let (dev, level) = ((r / 32 / 8) as u16, ((r / 32) % 8) as u8);
+    let g = dir_gen(dev, level)?;
+    let mut p = sysfs_dir_path(dev, level)?;
+    let mut n = [0u8; NAME_MAX];
+    let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
+    if d { return None; }
+    p.push(b'/');
+    p.extend_from_slice(&n[..l]);
+    let mut tmp = [0u8; 256];
+    sysfs_attr(&p, &mut tmp)?;
+    Some((p, g))
+}
+
 // ── sysfs attribute generation ───────────────────────────────────────────────
 
 fn put(out: &mut [u8], pos: usize, s: &[u8]) -> usize {
@@ -1532,6 +1640,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             {
                 let mut l = LOOPS.lock();
                 l[n as usize].bound = true;
+                l[n as usize].gen = LOOP_BINDS.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
                 l[n as usize].backing = kind;
                 l[n as usize].path[..plen].copy_from_slice(&path[..plen]);
                 l[n as usize].plen = plen as u8;
@@ -1698,6 +1807,9 @@ fn rrpart(dev: u16) -> isize {
     // Linux blk_drop_partitions: a rescan fails with EBUSY while any
     // partition of the disk is open.
     if any_partition_open(dev) { return -16; }
+    if let (Root::Disk(d), Some(o)) = (root, ops()) {
+        if (o.part_mounted)(d as usize, 0) { return -16; }
+    }
     let res = partscan::scan(lbs, size / lbs as u64, |lba, buf| {
         root_read(root, base + lba * lbs as u64, buf)
     });
@@ -1725,6 +1837,9 @@ fn rrpart(dev: u16) -> isize {
         let r = add_partition(dev, p, s as i64, l as i64);
         if r != 0 { rc = r; }
     }
+    // Keep the kernel registry (what mount(2), LABEL= and PARTUUID= resolve
+    // through) in step with the nodes.
+    if let (Root::Disk(d), Some(o)) = (root, ops()) { let _ = (o.rescan)(d as usize); }
     rc
 }
 
@@ -1743,12 +1858,38 @@ fn blkpg(dev: u16, arg: usize) -> isize {
     if pno <= 0 { return -22; }
 
     match op {
-        BLKPG_ADD => add_partition(dev, pno as u32, start, length),
-        BLKPG_DEL => del_partition(dev, pno as u32),
+        BLKPG_ADD => {
+            let r = add_partition(dev, pno as u32, start, length);
+            if r == 0 { registry_part(dev, |o, d| { (o.part_add)(d, pno as u32, start as u64, length as u64); }); }
+            r
+        }
+        BLKPG_DEL => {
+            // Linux bdev_del_partition: EBUSY while the partition is mounted.
+            let mounted = registry_part_q(dev, |o, d| (o.part_mounted)(d, pno as u32));
+            if mounted { return -16; }
+            let r = del_partition(dev, pno as u32);
+            if r == 0 { registry_part(dev, |o, d| { (o.part_del)(d, pno as u32); }); }
+            r
+        }
         // BLKPG_RESIZE_PARTITION (3) and the newer ops are not implemented;
         // Linux answers EINVAL for an op it does not know.
         _ => -22,
     }
+}
+
+/// Run `f` with the backend index of `dev` when it is a whole backend disk.
+fn registry_part(dev: u16, f: impl FnOnce(&DiskOps, usize)) {
+    let d = match BDEVS.lock().get(dev as usize) {
+        Some(e) if e.in_use => match e.backing { Backing::Disk(i) => i as usize, _ => return },
+        _ => return,
+    };
+    if let Some(o) = ops() { f(o, d); }
+}
+
+fn registry_part_q(dev: u16, f: impl FnOnce(&DiskOps, usize) -> bool) -> bool {
+    let mut r = false;
+    registry_part(dev, |o, d| r = f(o, d));
+    r
 }
 
 /// Partition node name: `<disk>N`, or `<disk>pN` when the disk name already

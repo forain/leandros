@@ -250,11 +250,18 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }),
         removed_gen: || drivers::blkdev::removed_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
+        part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
+        part_del: |i, pno| drivers::blkdev::part_del(i, pno),
+        rescan: |i| drivers::blkdev::rescan(i).is_ok(),
+        part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
+            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && f2fs_server::dev_mounted(x)
+        }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
             Err(_) => false,
         },
+        write_blocks: |i, blk, buf| drivers::blkdev::write_blocks(i, blk, buf),
         flush: |i| drivers::blkdev::flush(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>

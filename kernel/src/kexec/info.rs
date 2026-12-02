@@ -253,6 +253,8 @@ pub fn build(bi: &boot::BootInfo, map: &[Raw], inp: &Inputs, a: &mut Alloc) -> R
         let g = crate::DTB_RESERVED.lock();
         for &(s, e) in &g.0[..g.1] {
             work.push(MemoryRegion { base: s, length: e - s, kind: boot::MemoryType::Reserved });
+            // Still RAM for /dev/mem (carried in /chosen leandros,fw-ram).
+            boot::fw_ram_note(s, e - s);
             crate::serial_print_str(&alloc::format!("[KEXEC] carrying DTB reserved {:#x}-{:#x} (left out of /memory)\n", s, e));
         }
     }

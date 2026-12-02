@@ -121,6 +121,13 @@ pub fn is_ram(phys: usize, len: usize) -> bool {
     g.0[..g.1].iter().any(|&(s, e)| phys < e && s < end)
 }
 
+/// /dev/mem STRICT_DEVMEM: true if the range touches RAM the allocator manages
+/// or ANY firmware-described RAM (DT /memory, Limine usable/reclaimable/kernel),
+/// including reserved holes inside it (armstub, memreserve, kernel, initrd).
+pub fn is_devmem_ram(phys: usize, len: usize) -> bool {
+    is_ram(phys, len) || boot::fw_ram_overlaps(phys as u64, len as u64)
+}
+
 /// One past the highest physical address the allocator manages.
 pub fn phys_end() -> usize { PHYS_END.load(Ordering::Relaxed) }
 

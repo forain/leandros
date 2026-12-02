@@ -32,8 +32,10 @@ case "$BUS" in virtio|nvme) ;; *) echo "usage: $0 [aarch64|x86_64] [virtio|nvme]
 TARGET_DEV=/dev/vda; [ "$BUS" = nvme ] && TARGET_DEV=/dev/nvme0n1
 PSEP=""; [ "$BUS" = nvme ] && PSEP=p
 WORK="$ROOT/target/installer-test-$ARCH-$BUS"
-RUN_ID="installer-$ARCH-$BUS"
-PORT=$((2290 + $(printf '%s' "$ARCH$BUS" | cksum | cut -d' ' -f1) % 60))
+# Keyed by arch, bus AND the tree path, so runs of different arch/bus/trees never share the ssh port or the /tmp state file.
+TREE_ID="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+RUN_ID="installer-$ARCH-$BUS-$((TREE_ID % 100000))"
+PORT=$((20000 + $(printf '%s' "$ARCH$BUS$ROOT" | cksum | cut -d' ' -f1) % 12000))
 STATE="/tmp/leandros-$RUN_ID-ssh"
 export LEANDROS_REMOTE="qemu:$RUN_ID"
 REMOTE="python3 $ROOT/scripts/remote.py"

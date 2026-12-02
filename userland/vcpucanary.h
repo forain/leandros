@@ -88,6 +88,21 @@ static long long canary_max(const struct canary_ev *ev, volatile unsigned *np, l
     }
     return m;
 }
+/* Total vCPU stall time the spin canary saw inside [t0, t1]: the overlap of every recorded
+ * gap with the window, summed. One long gap is canary_max; a loaded host stalls a guest
+ * several times inside one 20 ms window, and each stall delays the wake-up on top of the last. */
+static long long canary_sum(const struct canary_ev *ev, volatile unsigned *np, long long t0, long long t1) {
+    unsigned n = *np, lo = n > CANARY_N ? n - CANARY_N : 0;
+    long long sum = 0;
+    for (unsigned i = lo; i < n; i++) {
+        const struct canary_ev *e = &ev[i % CANARY_N];
+        long long a = e->end - e->len, b = e->end;
+        if (a < t0) a = t0;
+        if (b > t1) b = t1;
+        if (b > a) sum += b - a;
+    }
+    return sum;
+}
 /* "vcpu-delay: spin-gap X us, sleep-overshoot Y us [HOST-DELAYED|KERNEL?]" for window [t0,t1]. */
 static const char *canary_report(long long t0, long long t1, char *buf, size_t sz) {
     long long sg = canary_max(canary_spin_ev, &canary_spin_n, t0, t1);

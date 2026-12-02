@@ -18,6 +18,13 @@ pub static POLLED: AtomicU64 = AtomicU64::new(0);
 pub static LATE: AtomicU64 = AtomicU64::new(0);
 pub static COPY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub static LAST_VBL_SEQ: AtomicU32 = AtomicU32::new(0);
+pub static UPM_USED: AtomicU32 = AtomicU32::new(0);
+/// Lists built for a plane change, overlay sets, cursor image loads / fast moves (POS0 only) / list rebuilds.
+pub static PLANE_LISTS: AtomicU64 = AtomicU64::new(0);
+pub static OVL_SETS: AtomicU64 = AtomicU64::new(0);
+pub static CURSOR_SETS: AtomicU64 = AtomicU64::new(0);
+pub static CURSOR_MOVES: AtomicU64 = AtomicU64::new(0);
+pub static CURSOR_REBUILDS: AtomicU64 = AtomicU64::new(0);
 pub static DLIST_USED: AtomicU32 = AtomicU32::new(0);
 pub static DLIST_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// EDID mode list (names), modeset count, and whether NOTIFY_DISPLAY_DONE is sent before the first modeset.
@@ -40,6 +47,9 @@ pub fn text(out: &mut String) {
     if LEVEL.load(Relaxed) >= 2 {
         let _ = writeln!(out, "pikms: modesets={} modes: {}", MODESETS.load(Relaxed), MODES.lock().as_str());
     }
+    if LEVEL.load(Relaxed) >= 2 { super::hotplug::text(out); super::crtcb::text(out); }
+    let _ = writeln!(out, "pikms: planes: lists={} overlay_sets={} cursor_sets={} cursor_moves_pos0={} cursor_rebuilds={} upm_units_used={}/{}",
+        PLANE_LISTS.load(Relaxed), OVL_SETS.load(Relaxed), CURSOR_SETS.load(Relaxed), CURSOR_MOVES.load(Relaxed), CURSOR_REBUILDS.load(Relaxed), UPM_USED.load(Relaxed), 1024);
     let _ = writeln!(out, "pikms: dlist_words_used={}/{} last_error={}", DLIST_USED.load(Relaxed), DLIST_TOTAL.load(Relaxed),
         match LAST_ERR.lock().as_str() { "" => "none", e => e });
 }

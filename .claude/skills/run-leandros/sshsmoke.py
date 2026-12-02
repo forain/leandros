@@ -11,6 +11,9 @@ Quick (the regress step): sshd answers with its banner, password login as
 leandro runs a command with the right uid/home/PATH, the exit status comes
 back, stderr arrives separately, and a pty session gets a tty.
 
+--phases a,b runs only those phases (PHASES, below); --sections a,b limits sshdcfg to those
+sections. runtests uses both to run the merge-queue ssh smoke as parallel parts (lane slowsplit).
+
 --full adds: root password login refused (prohibit-password), public-key
 login (key installed over ssh), window-change reaching the pty, sftp and scp
 round trips, git clone/push over ssh against a repository in the guest, and
@@ -40,6 +43,11 @@ sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
 RESULTS = []
+SECTIONS = None  # --sections a,b: sshdcfg runs only those sections (None = all)
+
+
+def section_on(name):
+    return SECTIONS is None or name in SECTIONS
 
 
 _LAST_STEP = [time.time()]
@@ -748,110 +756,116 @@ def sshdcfg(ssh, user, pw, tmp):
     rc, gname, _ = ssh.run(user, "id -gn", key=True)
     gname = gname.strip() or user
 
-    # --- Match blocks, ForceCommand ---------------------------------------
-    if not conf("Match User nobody-such\n  PasswordAuthentication no\n"):
-        return
-    rc, out, err = login(password=True)
-    step("cfg_match_user_other_keeps_password", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    conf("Match User " + user + "\n  PasswordAuthentication no\n")
-    rc, out, err = login(password=True)
-    step("cfg_match_user_disables_password", rc == 255, f"rc={rc}")
-    rc, out, err = login()
-    step("cfg_match_user_pubkey_still_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    conf("Match User !" + user + "\n  PasswordAuthentication no\n")
-    rc, out, err = login(password=True)
-    step("cfg_match_user_negation", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    conf("PasswordAuthentication no\nMatch User " + user + "\n  PasswordAuthentication yes\n")
-    rc, out, err = login(password=True)
-    step("cfg_match_overrides_global", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    conf("PubkeyAuthentication no\nMatch User " + user + "\n  PubkeyAuthentication yes\n")
-    rc, out, err = login()
-    step("cfg_match_enables_pubkey", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+    def put(path, data):
+        r = ssh.run(user, f"cat > {path}", key=True, stdin=data if isinstance(data, bytes) else data.encode())
+        return r[0] == 0
 
-    conf(f"Match Group {gname}\n  ForceCommand echo grp-forced\n")
-    rc, out, err = login()
-    step("cfg_match_group", out.strip() == "grp-forced", f"rc={rc} out={out.strip()!r}")
-    conf("Match Address 127.0.0.0/8\n  ForceCommand echo addr-forced\n")
-    rc, out, err = login()
-    step("cfg_match_address", out.strip() == "addr-forced", f"rc={rc} out={out.strip()!r}")
-    conf("Match Address 10.99.*,!10.99.1.1\n  ForceCommand echo addr-forced\n")
-    rc, out, err = login()
-    step("cfg_match_address_miss", rc == 0 and out.strip() == user, f"rc={rc} out={out.strip()!r}")
-    conf(f"Match User {user} LocalPort {SSHD2_PORT}\n  ForceCommand echo lp-forced\nMatch User {user} LocalPort 1\n  ForceCommand echo wrong\n")
-    rc, out, err = login()
-    step("cfg_match_localport_all_criteria", out.strip() == "lp-forced", f"rc={rc} out={out.strip()!r}")
-    conf(f"Match User {user} LocalPort 1\n  ForceCommand echo wrong\nMatch all\n  ForceCommand echo all-forced\n")
-    rc, out, err = login()
-    step("cfg_match_all", out.strip() == "all-forced", f"rc={rc} out={out.strip()!r}")
-    conf(f"Match User {user}\n  ForceCommand echo first\nMatch all\n  ForceCommand echo second\n")
-    rc, out, err = login()
-    step("cfg_match_first_value_wins", out.strip() == "first", f"rc={rc} out={out.strip()!r}")
-    conf("ForceCommand echo orig=$SSH_ORIGINAL_COMMAND\n")
-    rc, out, err = login("hello world")
-    step("cfg_forcecommand_original_command", out.strip() == "orig=hello world", f"rc={rc} out={out.strip()!r}")
-    rc, out, err = sudo_sh(ssh, user, pw, f"printf 'Match Bogus x\\\\n' > /tmp/sshdcfg-bad.conf; {SSHD2_BIN} -t -f /tmp/sshdcfg-bad.conf")
-    step("cfg_match_bad_criterion_rejected", rc != 0, f"rc={rc} err={err.strip()[-100:]!r}")
+    if section_on("match"):
+        # --- Match blocks, ForceCommand ---------------------------------------
+        if not conf("Match User nobody-such\n  PasswordAuthentication no\n"):
+            return
+        rc, out, err = login(password=True)
+        step("cfg_match_user_other_keeps_password", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        conf("Match User " + user + "\n  PasswordAuthentication no\n")
+        rc, out, err = login(password=True)
+        step("cfg_match_user_disables_password", rc == 255, f"rc={rc}")
+        rc, out, err = login()
+        step("cfg_match_user_pubkey_still_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        conf("Match User !" + user + "\n  PasswordAuthentication no\n")
+        rc, out, err = login(password=True)
+        step("cfg_match_user_negation", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        conf("PasswordAuthentication no\nMatch User " + user + "\n  PasswordAuthentication yes\n")
+        rc, out, err = login(password=True)
+        step("cfg_match_overrides_global", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        conf("PubkeyAuthentication no\nMatch User " + user + "\n  PubkeyAuthentication yes\n")
+        rc, out, err = login()
+        step("cfg_match_enables_pubkey", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
 
-    # --- AllowTcpForwarding -----------------------------------------------
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    echo_port = srv.getsockname()[1]
+        conf(f"Match Group {gname}\n  ForceCommand echo grp-forced\n")
+        rc, out, err = login()
+        step("cfg_match_group", out.strip() == "grp-forced", f"rc={rc} out={out.strip()!r}")
+        conf("Match Address 127.0.0.0/8\n  ForceCommand echo addr-forced\n")
+        rc, out, err = login()
+        step("cfg_match_address", out.strip() == "addr-forced", f"rc={rc} out={out.strip()!r}")
+        conf("Match Address 10.99.*,!10.99.1.1\n  ForceCommand echo addr-forced\n")
+        rc, out, err = login()
+        step("cfg_match_address_miss", rc == 0 and out.strip() == user, f"rc={rc} out={out.strip()!r}")
+        conf(f"Match User {user} LocalPort {SSHD2_PORT}\n  ForceCommand echo lp-forced\nMatch User {user} LocalPort 1\n  ForceCommand echo wrong\n")
+        rc, out, err = login()
+        step("cfg_match_localport_all_criteria", out.strip() == "lp-forced", f"rc={rc} out={out.strip()!r}")
+        conf(f"Match User {user} LocalPort 1\n  ForceCommand echo wrong\nMatch all\n  ForceCommand echo all-forced\n")
+        rc, out, err = login()
+        step("cfg_match_all", out.strip() == "all-forced", f"rc={rc} out={out.strip()!r}")
+        conf(f"Match User {user}\n  ForceCommand echo first\nMatch all\n  ForceCommand echo second\n")
+        rc, out, err = login()
+        step("cfg_match_first_value_wins", out.strip() == "first", f"rc={rc} out={out.strip()!r}")
+        conf("ForceCommand echo orig=$SSH_ORIGINAL_COMMAND\n")
+        rc, out, err = login("hello world")
+        step("cfg_forcecommand_original_command", out.strip() == "orig=hello world", f"rc={rc} out={out.strip()!r}")
+        rc, out, err = sudo_sh(ssh, user, pw, f"printf 'Match Bogus x\\\\n' > /tmp/sshdcfg-bad.conf; {SSHD2_BIN} -t -f /tmp/sshdcfg-bad.conf")
+        step("cfg_match_bad_criterion_rejected", rc != 0, f"rc={rc} err={err.strip()[-100:]!r}")
 
-    def echo():
-        while True:
-            try:
-                c, _ = srv.accept()
-            except OSError:
-                return
-            try:
-                c.sendall(c.recv(256))
-            except OSError:
-                pass
-            c.close()
+    if section_on("forward"):
+        # --- AllowTcpForwarding -----------------------------------------------
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        echo_port = srv.getsockname()[1]
 
-    threading.Thread(target=echo, daemon=True).start()
+        def echo():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    c.sendall(c.recv(256))
+                except OSError:
+                    pass
+                c.close()
 
-    lastl = [""]
+        threading.Thread(target=echo, daemon=True).start()
 
-    def can_local(pat=L_REFUSED, n=L_TIMES):  # -L to the guest's own port 22 (the target is resolved by the guest); True / False (refused) / None
-        lp = free_port()
-        p = errwatch(fwd_client(ssh2, user, "-L", f"{lp}:127.0.0.1:22"))
-        got = tcp_exchange(lp, want=b"SSH-", wait=40, abort=lambda: nref(p, pat) >= n)
-        ok = got.startswith(b"SSH-")
-        ref = not ok and refused_by(p, pat, n)
-        stop(p)
-        lastl[:] = [errtxt(p)[-200:]]
-        return fwd_outcome(ok, ref)
+        lastl = [""]
 
-    def can_remote():  # -R on the second sshd, read back through a -L on the first; True / False (refused) / None
-        rp, lp = free_port(), free_port()
-        p = errwatch(fwd_client(ssh2, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}"))
-        p2 = fwd_client(ssh, user, "-L", f"{lp}:127.0.0.1:{rp}")
-        got = tcp_exchange(lp, payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None)
-        ok = b"ping-R" in got
-        ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
-        stop(p)
-        stop(p2)
-        return fwd_outcome(ok, ref)
+        def can_local(pat=L_REFUSED, n=L_TIMES):  # -L to the guest's own port 22 (the target is resolved by the guest); True / False (refused) / None
+            lp = free_port()
+            p = errwatch(fwd_client(ssh2, user, "-L", f"{lp}:127.0.0.1:22"))
+            got = tcp_exchange(lp, want=b"SSH-", wait=40, abort=lambda: nref(p, pat) >= n)
+            ok = got.startswith(b"SSH-")
+            ref = not ok and refused_by(p, pat, n)
+            stop(p)
+            lastl[:] = [errtxt(p)[-200:]]
+            return fwd_outcome(ok, ref)
 
-    for mode, want_l, want_r in (("yes", True, True), ("all", True, True), ("local", True, False),
-                                 ("remote", False, True), ("no", False, False)):
-        conf(f"AllowTcpForwarding {mode}\n")
-        l, r = can_local(), can_remote()  # a refused case ends at once on the client's refusal message
-        step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}")
-    conf(f"AllowTcpForwarding yes\nMatch User {user}\n  AllowTcpForwarding local\n")
-    l, r = can_local(), can_remote()
-    step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}")
-    set_keys(ssh, user, pw, pub)
-    conf("AllowTcpForwarding no\n")  # the key allows forwarding, the config does not
-    l, r = can_local(), can_remote()
-    set_keys(ssh, user, pw, f"no-port-forwarding {pub}")
-    conf("AllowTcpForwarding yes\n")  # the key forbids it, the config allows
-    l2 = can_local(STDIO_REFUSED, 1)  # the key blocks the -W hop of the second sshd's client
-    set_keys(ssh, user, pw, pub)
-    step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}")
-    srv.close()
+        def can_remote():  # -R on the second sshd, read back through a -L on the first; True / False (refused) / None
+            rp, lp = free_port(), free_port()
+            p = errwatch(fwd_client(ssh2, user, "-R", f"127.0.0.1:{rp}:127.0.0.1:{echo_port}"))
+            p2 = fwd_client(ssh, user, "-L", f"{lp}:127.0.0.1:{rp}")
+            got = tcp_exchange(lp, payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None)
+            ok = b"ping-R" in got
+            ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
+            stop(p)
+            stop(p2)
+            return fwd_outcome(ok, ref)
+
+        for mode, want_l, want_r in (("yes", True, True), ("all", True, True), ("local", True, False),
+                                     ("remote", False, True), ("no", False, False)):
+            conf(f"AllowTcpForwarding {mode}\n")
+            l, r = can_local(), can_remote()  # a refused case ends at once on the client's refusal message
+            step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}")
+        conf(f"AllowTcpForwarding yes\nMatch User {user}\n  AllowTcpForwarding local\n")
+        l, r = can_local(), can_remote()
+        step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}")
+        set_keys(ssh, user, pw, pub)
+        conf("AllowTcpForwarding no\n")  # the key allows forwarding, the config does not
+        l, r = can_local(), can_remote()
+        set_keys(ssh, user, pw, f"no-port-forwarding {pub}")
+        conf("AllowTcpForwarding yes\n")  # the key forbids it, the config allows
+        l2 = can_local(STDIO_REFUSED, 1)  # the key blocks the -W hop of the second sshd's client
+        set_keys(ssh, user, pw, pub)
+        step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}")
+        srv.close()
 
     # --- user certificates --------------------------------------------------
     def keygen(*a):
@@ -871,328 +885,330 @@ def sshdcfg(ssh, user, pw, tmp):
         return
     cap = open(ca + ".pub").read().strip()
     sudo_write(ssh, user, pw, "/tmp/sshdcfg-ca.pub", cap)
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("ok"), "id -un")
-    step("cert_trusted_ca_login", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, None, "id -un")
-    step("cert_bare_key_refused", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("badp", ca, "someoneelse"), "id -un")
-    step("cert_wrong_principal", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("two", ca, f"x,{user},y"), "id -un")
-    step("cert_principal_in_list", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("exp", ca, user, "-V", "20200101:20200102"), "id -un")
-    step("cert_expired", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("future", ca, user, "-V", "20990101:20991231"), "id -un")
-    step("cert_not_yet_valid", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("other", ca2), "id -un")
-    step("cert_untrusted_ca", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("fc", ca, user, "-O", "force-command=echo cert-forced"), "id -un")
-    step("cert_force_command", out.strip() == "cert-forced", f"rc={rc} out={out.strip()!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("srcno", ca, user, "-O", "source-address=10.99.0.0/16"), "id -un")
-    step("cert_source_address_refused", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("srcok", ca, user, "-O", "source-address=127.0.0.0/8"), "id -un")
-    step("cert_source_address_allowed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("unk", ca, user, "-O", "critical:xyz=1"), "id -un")
-    step("cert_unknown_critical_option", rc == 255, f"rc={rc}")
-    c = sign("hostc", ca, user, "-h")
-    rc, out, err = cert_run(ssh2, user, uk, c, "id -un") if c else (255, "", "")
-    step("cert_host_cert_refused", rc == 255, f"rc={rc}")
-    for kt in ("ecdsa", "rsa"):
-        k2 = os.path.join(tmp, "uk-" + kt)
-        if keygen("-t", kt, "-f", k2):
-            subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", kt, "-n", user, k2 + ".pub"], capture_output=True)
-            rc, out, err = cert_run(ssh2, user, k2, k2 + "-cert.pub", "id -un")
-            step(f"cert_{kt}_user_key", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+    if section_on("certs"):
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("ok"), "id -un")
+        step("cert_trusted_ca_login", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, None, "id -un")
+        step("cert_bare_key_refused", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("badp", ca, "someoneelse"), "id -un")
+        step("cert_wrong_principal", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("two", ca, f"x,{user},y"), "id -un")
+        step("cert_principal_in_list", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("exp", ca, user, "-V", "20200101:20200102"), "id -un")
+        step("cert_expired", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("future", ca, user, "-V", "20990101:20991231"), "id -un")
+        step("cert_not_yet_valid", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("other", ca2), "id -un")
+        step("cert_untrusted_ca", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("fc", ca, user, "-O", "force-command=echo cert-forced"), "id -un")
+        step("cert_force_command", out.strip() == "cert-forced", f"rc={rc} out={out.strip()!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("srcno", ca, user, "-O", "source-address=10.99.0.0/16"), "id -un")
+        step("cert_source_address_refused", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("srcok", ca, user, "-O", "source-address=127.0.0.0/8"), "id -un")
+        step("cert_source_address_allowed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("unk", ca, user, "-O", "critical:xyz=1"), "id -un")
+        step("cert_unknown_critical_option", rc == 255, f"rc={rc}")
+        c = sign("hostc", ca, user, "-h")
+        rc, out, err = cert_run(ssh2, user, uk, c, "id -un") if c else (255, "", "")
+        step("cert_host_cert_refused", rc == 255, f"rc={rc}")
+        for kt in ("ecdsa", "rsa"):
+            k2 = os.path.join(tmp, "uk-" + kt)
+            if keygen("-t", kt, "-f", k2):
+                subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", kt, "-n", user, k2 + ".pub"], capture_output=True)
+                rc, out, err = cert_run(ssh2, user, k2, k2 + "-cert.pub", "id -un")
+                step(f"cert_{kt}_user_key", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
 
-    # authorized_keys cert-authority
-    conf("")
-    set_keys(ssh, user, pw, f"{pub}\ncert-authority {cap}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak1"), "id -un")
-    step("cert_authority_line_login", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, ca, None, "id -un")
-    step("cert_authority_key_is_not_a_login_key", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak2", ca2), "id -un")
-    step("cert_authority_other_ca_refused", rc == 255, f"rc={rc}")
-    set_keys(ssh, user, pw, f'{pub}\ncert-authority,principals="deploy,ops-*" {cap}')
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak3", ca, "deploy"), "id -un")
-    step("cert_authority_principals_option", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak4", ca, user), "id -un")
-    step("cert_authority_principals_excludes_username", rc == 255, f"rc={rc}")
-    set_keys(ssh, user, pw, f'{pub}\ncert-authority,from="10.99.*" {cap}')
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak5"), "id -un")
-    step("cert_authority_from_option", rc == 255, f"rc={rc}")
-    set_keys(ssh, user, pw, f'{pub}\ncommand="echo line-forced",cert-authority {cap}')
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak6"), "id -un")
-    step("cert_authority_command_option", out.strip() == "line-forced", f"rc={rc} out={out.strip()!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("ak7", ca, user, "-O", "force-command=echo other"), "id -un")
-    step("cert_force_command_conflict", rc == 255, f"rc={rc}")
-    # --- Match Host / LocalAddress / RDomain ---------------------------------
-    set_keys(ssh, user, pw, pub)
-
-    def match_case(name, crit, forced):
-        conf(f"Match {crit}\n  ForceCommand echo mx\n")
-        rc, out, err = login()
-        want = "mx" if forced else user
-        step(name, rc == 0 and out.strip() == want, f"rc={rc} out={out.strip()!r} want={want!r}")
-
-    match_case("cfg_match_host_pattern", "Host 127.0.0.*", True)
-    match_case("cfg_match_host_other", "Host 10.*,192.168.*", False)
-    match_case("cfg_match_host_negated", "Host !127.0.0.1,*", False)
-    match_case("cfg_match_host_star_negated_other", "Host *,!10.1.1.1", True)
-    match_case("cfg_match_host_and_user", f"Host 127.0.0.1 User {user}", True)
-    match_case("cfg_match_localaddress_cidr", "LocalAddress 127.0.0.0/8", True)
-    match_case("cfg_match_localaddress_other_cidr", "LocalAddress 10.0.0.0/8", False)
-    match_case("cfg_match_localaddress_list", "LocalAddress 192.168.0.0/16,127.0.0.1", True)
-    match_case("cfg_match_localaddress_negated", "LocalAddress 127.0.0.0/8,!127.0.0.1", False)
-    match_case("cfg_match_localaddress_exact", "LocalAddress 127.0.0.1", True)
-    match_case("cfg_match_rdomain_default", "RDomain default", True)
-    match_case("cfg_match_rdomain_other", "RDomain blue", False)
-    match_case("cfg_match_rdomain_negated", "RDomain !default", False)
-    match_case("cfg_match_rdomain_star", "RDomain *", True)
-    match_case("cfg_match_and_mismatch", "Host 127.0.0.1 LocalAddress 10.0.0.0/8", False)
-    # UseDNS no: the "host name" is the client address, so a name never matches.
-    match_case("cfg_match_host_name_not_resolved", "Host localhost", False)
-    match_case("cfg_match_host_negated_name", "Host *,!localhost", True)
-    match_case("cfg_match_host_dns_suffix_not_resolved", "Host *.localdomain", False)
-    match_case("cfg_match_and_all_match", f"Host 127.0.0.1 LocalAddress 127.0.0.0/8 RDomain default LocalPort {SSHD2_PORT}", True)
-
-    # --- AuthorizedPrincipalsFile (certificates signed by a TrustedUserCAKeys CA) ----
-    def put(path, data):
-        r = ssh.run(user, f"cat > {path}", key=True, stdin=data if isinstance(data, bytes) else data.encode())
-        return r[0] == 0
-
-    sudo_sh(ssh, user, pw, "mkdir -p /etc/ssh/principals; chmod 755 /etc/ssh/principals")
-    sudo_write(ssh, user, pw, f"/etc/ssh/principals/{user}", "# principals\ndeploy\n\nops\nrelease")
-    sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/{user}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/%u\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf1", ca, "deploy"), "id -un")
-    step("cfg_principals_file_listed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf2", ca, "x,release"), "id -un")
-    step("cfg_principals_file_second_cert_principal", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf3", ca, user), "id -un")
-    step("cfg_principals_file_username_not_implicit", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf4", ca, "stranger"), "id -un")
-    step("cfg_principals_file_unlisted", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf5", ca, "# principals"), "id -un")
-    step("cfg_principals_file_comment_not_a_name", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, f"chmod 664 /etc/ssh/principals/{user}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf6", ca, "deploy"), "id -un")
-    step("cfg_principals_file_strict_modes", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/{user}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/missing-%u\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf7", ca, user), "id -un")
-    step("cfg_principals_file_missing_refuses", rc == 255, f"rc={rc}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile none\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf8", ca, user), "id -un")
-    step("cfg_principals_file_none_uses_username", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile %h/.sshd-principals\n")
-    put(".sshd-principals", 'viahome\ncommand="echo princ-forced" cmdname\nfrom="10.99.*" remote-only\n')
-    sudo_sh(ssh, user, pw, f"chmod 600 ~{user}/.sshd-principals 2>/dev/null; chown {user} ~{user}/.sshd-principals 2>/dev/null; true")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf9", ca, "viahome"), "id -un")
-    step("cfg_principals_file_home_token", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf10", ca, "cmdname"), "id -un")
-    step("cfg_principals_file_line_command_option", rc == 0 and out.strip() == "princ-forced", f"rc={rc} out={out.strip()!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf11", ca, "remote-only"), "id -un")
-    step("cfg_principals_file_line_from_option", rc == 255, f"rc={rc}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile %u/%q\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf12", ca, user), "id -un")
-    step("cfg_principals_file_unknown_token", rc == 255, f"rc={rc}")
-    sudo_write(ssh, user, pw, f"/etc/ssh/principals/%{user}", "pct")
-    sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/%{user}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/%%%u\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf13", ca, "pct"), "id -un")
-    step("cfg_principals_file_percent_token", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    # not consulted for a cert-authority line of authorized_keys (that has principals=)
-    conf("AuthorizedPrincipalsFile /etc/ssh/principals/missing-%u\n")
-    set_keys(ssh, user, pw, f"{pub}\ncert-authority {cap}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("pf14", ca, user), "id -un")
-    step("cfg_principals_file_not_for_cert_authority_line", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    set_keys(ssh, user, pw, pub)
-    sudo_sh(ssh, user, pw, "rm -rf /etc/ssh/principals")
-
-    # --- RevokedKeys: plain list ------------------------------------------------
-    cabits = open(ca + ".pub").read()
-    ca2bits = open(ca2 + ".pub").read()
-    ukbits = open(uk + ".pub").read()
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys /tmp/sshdcfg-revoked\n")
-    put("/tmp/sshdcfg-revoked", "# nothing revoked yet\n" + ca2bits)
-    rc, out, err = login()
-    step("cfg_revoked_plain_other_key_listed_login_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    c1 = sign("rv1")
-    rc, out, err = cert_run(ssh2, user, uk, c1, "id -un")
-    step("cfg_revoked_plain_cert_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    put("/tmp/sshdcfg-revoked", "# the login key\n" + pub + "\n")
-    rc, out, err = login()
-    step("cfg_revoked_plain_key_refused", rc == 255, f"rc={rc}")
-    put("/tmp/sshdcfg-revoked", cabits)
-    rc, out, err = cert_run(ssh2, user, uk, sign("rv2"), "id -un")
-    step("cfg_revoked_plain_ca_refused", rc == 255, f"rc={rc}")
-    rc, out, err = login()
-    step("cfg_revoked_plain_ca_leaves_plain_key", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    put("/tmp/sshdcfg-revoked", ukbits)
-    rc, out, err = cert_run(ssh2, user, uk, sign("rv3"), "id -un")
-    step("cfg_revoked_plain_cert_subject_key_refused", rc == 255, f"rc={rc}")
-    put("/tmp/sshdcfg-revoked", open(c1).read())
-    rc, out, err = cert_run(ssh2, user, uk, c1, "id -un")
-    step("cfg_revoked_plain_cert_itself_refused", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, "rm -f /tmp/sshdcfg-revoked")
-    rc, out, err = login()
-    step("cfg_revoked_unreadable_refuses_key", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("rv4"), "id -un")
-    step("cfg_revoked_unreadable_refuses_cert", rc == 255, f"rc={rc}")
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys none\n")
-    rc, out, err = login()
-    step("cfg_revoked_none_login_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-
-    # --- RevokedKeys: OpenSSH binary KRL (ssh-keygen -k) -------------------------
-    def krl(name, spec, ca_pub=None):
-        sp, out = os.path.join(tmp, name + ".spec"), os.path.join(tmp, name + ".krl")
-        with open(sp, "w") as f:
-            f.write("\n".join(spec) + "\n")
-        if os.path.exists(out):
-            os.unlink(out)
-        r = subprocess.run(["ssh-keygen", "-q", "-k", "-f", out, *(["-s", ca_pub] if ca_pub else []), sp], capture_output=True)
-        if r.returncode != 0:
-            print(f"sshdcfg: ssh-keygen -k {name}: {r.stderr.decode(errors='replace')[-200:]!r}", flush=True)
-            return None
-        return open(out, "rb").read()
-
-    def use_krl(data):
-        return data is not None and put("/tmp/sshdcfg-revoked", data)
-
-    conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys /tmp/sshdcfg-revoked\n")
-    ok = use_krl(krl("k1", ["key: " + ca2bits.strip()]))
-    rc, out, err = login()
-    step("cfg_krl_unrelated_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
-    ok = use_krl(krl("k2", ["key: " + pub]))
-    rc, out, err = login()
-    step("cfg_krl_explicit_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
-    ok = use_krl(krl("k3", ["sha256: " + pub]))
-    rc, out, err = login()
-    step("cfg_krl_sha256_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
-    ok = use_krl(krl("k4", ["key: " + ca2bits.strip()]))
-    ok = use_krl(krl("k4b", ["sha256: " + ca2bits.strip()])) and ok
-    rc, out, err = login()
-    step("cfg_krl_sha256_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
-    ok = use_krl(krl("k4s", ["sha1: " + ca2bits.strip()]))
-    rc, out, err = login()
-    step("cfg_krl_sha1_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
-    ok = use_krl(krl("k3s", ["sha1: " + pub]))
-    rc, out, err = login()
-    step("cfg_krl_sha1_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
-    ok = use_krl(krl("k5", ["key: " + cabits.strip()]))
-    rc, out, err = cert_run(ssh2, user, uk, sign("kr1"), "id -un")
-    step("cfg_krl_ca_key_refuses_cert", ok and rc == 255, f"ok={ok} rc={rc}")
-    ok = use_krl(krl("k6", ["key: " + ukbits.strip()]))
-    rc, out, err = cert_run(ssh2, user, uk, sign("kr2"), "id -un")
-    step("cfg_krl_cert_subject_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
-    ok = use_krl(krl("k7", ["serial: 1234", "serial: 2000-2005", "serial: 3001", "serial: 3003", "serial: 3005", "serial: 3007", "id: revoked-id"], ca + ".pub"))
-    for n, serial, expect in (("ser", "1234", False), ("rng_lo", "2000", False), ("rng_mid", "2003", False), ("rng_hi", "2005", False),
-                              ("rng_after", "2006", True), ("bm_hit", "3005", False), ("bm_gap", "3004", True), ("bm_last", "3007", False),
-                              ("unlisted", "77", True)):
-        rc, out, err = cert_run(ssh2, user, uk, sign("ks_" + n, ca, user, "-z", serial), "id -un")
-        step(f"cfg_krl_serial_{n}", ok and (rc == 0 and out.strip() == user if expect else rc == 255), f"ok={ok} serial={serial} rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("revoked-id"), "id -un")
-    step("cfg_krl_key_id_refused", ok and rc == 255, f"ok={ok} rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("other-id", ca, user, "-z", "55"), "id -un")
-    step("cfg_krl_other_key_id_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
-    ok = use_krl(krl("k8", ["serial: 4000"], ca2 + ".pub"))
-    rc, out, err = cert_run(ssh2, user, uk, sign("kc1", ca, user, "-z", "4000"), "id -un")
-    step("cfg_krl_serial_is_scoped_to_its_ca", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
-    put("/tmp/sshdcfg-revoked", b"SSHKRL\n\x00\x00\x00\x00\x01garbage")
-    rc, out, err = login()
-    step("cfg_krl_malformed_refuses_key", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("kc2"), "id -un")
-    step("cfg_krl_malformed_refuses_cert", rc == 255, f"rc={rc}")
-
-    # --- PermitUserEnvironment yes + environment= (second config) ----------------
-    envkeys = f'environment="SSHSMOKE_ENV=seen",environment="SSHSMOKE_B=two words" {pub}'
-    set_keys(ssh, user, pw, envkeys)
-    conf("PermitUserEnvironment yes\n")
-    rc, out, err = login("echo [$SSHSMOKE_ENV][$SSHSMOKE_B]")
-    step("cfg_environment_option_permitted", rc == 0 and out.strip() == "[seen][two words]", f"rc={rc} out={out.strip()!r}")
-    rc, out, err = login("echo [$HOME][$USER]")
-    step("cfg_environment_option_keeps_login_env", rc == 0 and out.strip() != "[][]", f"rc={rc} out={out.strip()!r}")
-    conf("PermitUserEnvironment no\n")
-    rc, out, err = login("echo [$SSHSMOKE_ENV]")
-    step("cfg_environment_option_denied_when_no", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
-    conf(f"PermitUserEnvironment no\nMatch User {user}\n  PermitUserEnvironment yes\n")
-    rc, out, err = login("echo [$SSHSMOKE_ENV]")
-    step("cfg_environment_option_via_match", rc == 0 and out.strip() == "[seen]", f"rc={rc} out={out.strip()!r}")
-    conf(f"PermitUserEnvironment yes\nMatch User {user}\n  PermitUserEnvironment no\n")
-    rc, out, err = login("echo [$SSHSMOKE_ENV]")
-    step("cfg_environment_option_match_turns_off", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
-    set_keys(ssh, user, pw, pub)
-    conf("PermitUserEnvironment yes\n")
-    rc, out, err = login("echo [$SSHSMOKE_ENV]")
-    step("cfg_environment_permitted_but_none_set", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
-
-    # --- ~/.ssh/environment (PermitUserEnvironment) --------------------------------
-    set_keys(ssh, user, pw, f'environment="SSHSMOKE_ENV=key",environment="SSHSMOKE_K=keyonly" {pub}')
-    ssh.run(user, "printf '# comment\\nSSHSMOKE_F=fromfile\\n\\nSSHSMOKE_ENV=file\\nnoequalsline\\n' > ~/.ssh/environment", key=True)
-    show = "echo [$SSHSMOKE_F][$SSHSMOKE_ENV][$SSHSMOKE_K]"
-    conf("PermitUserEnvironment no\n")
-    rc, out, err = login(show)
-    step("cfg_envfile_ignored_when_no", rc == 0 and out.strip() == "[][][]", f"rc={rc} out={out.strip()!r}")
-    conf("PermitUserEnvironment yes\n")
-    rc, out, err = login(show)
-    step("cfg_envfile_read_and_overrides_key_option", rc == 0 and out.strip() == "[fromfile][file][keyonly]", f"rc={rc} out={out.strip()!r}")
-    conf("PermitUserEnvironment SSHSMOKE_F,SSHSMOKE_K\n")
-    rc, out, err = login(show)
-    step("cfg_envfile_pattern_list_filters_names", rc == 0 and out.strip() == "[fromfile][][keyonly]", f"rc={rc} out={out.strip()!r}")
-    conf("PermitUserEnvironment yes\nSetEnv SSHSMOKE_F=admin\n")
-    rc, out, err = login(show)
-    step("cfg_envfile_setenv_wins", rc == 0 and out.strip() == "[admin][file][keyonly]", f"rc={rc} out={out.strip()!r}")
-    ssh.run(user, "rm -f ~/.ssh/environment", key=True)
-    set_keys(ssh, user, pw, pub)
-
-    # --- $sha256$ rehash with a read-only root (/etc is on it) ---------------------
-    import hashlib
-    rc, orig, err = sudo_sh(ssh, user, pw, "cat /etc/shadow")
-    if rc != 0 or f"\n{user}:" not in "\n" + orig:
-        step("cfg_rehash_readonly_etc", False, f"cannot read /etc/shadow rc={rc}")
-    else:
-        legacy = "$sha256$lnd0$" + hashlib.sha256(b"lnd0" + pw.encode()).hexdigest()
-        lines = [(f"{user}:{legacy}:" + l.split(":", 2)[2]) if l.startswith(user + ":") else l for l in orig.splitlines()]
+        # authorized_keys cert-authority
         conf("")
-        # The guest script remounts / read-only for a window, records what it sees, and remounts it read-write.
-        sudo_write(ssh, user, pw, "/tmp/sshdcfg-ro.sh", "\n".join([
-            "trap '' HUP",
-            "rm -f /tmp/sshdcfg-ro-*",
-            "sleep 3",
-            "mount -o remount,ro /",
-            "touch /etc/sshdcfg-ro-probe 2>/dev/null; echo $? > /tmp/sshdcfg-ro-probe",
-            "sleep 14",
-            f"grep '^{user}:' /etc/shadow | cut -d: -f2 | cut -c1-8 > /tmp/sshdcfg-ro-field",
-            "ls /etc/shadow.sshd-new > /tmp/sshdcfg-ro-new 2>&1; echo $? >> /tmp/sshdcfg-ro-new",
-            "cp /tmp/sshdcfg.log /tmp/sshdcfg-ro-log",
-            "mount -o remount,rw /",
-            "rm -f /etc/sshdcfg-ro-probe",
-            "chmod 644 /tmp/sshdcfg-ro-*",
-            "echo done > /tmp/sshdcfg-ro-done",
-        ]))
-        # One sudo plants the legacy hash and starts the script (sudo cannot authenticate against it afterwards).
-        sudo_write(ssh, user, pw, "/etc/shadow", "\n".join(lines) + "\n",
-                   then="chmod 755 /tmp/sshdcfg-ro.sh; sh /tmp/sshdcfg-ro.sh > /dev/null 2>&1 < /dev/null &")
-        time.sleep(7)  # the root is read-only from here on
-        rc, out, err = login(password=True)
-        step("cfg_rehash_readonly_login_still_works", rc == 0 and out.strip() == user, f"rc={rc} out={out.strip()!r} err={err.strip()[-100:]!r}")
-        for _ in range(40):
-            rc, done, _ = ssh.run(user, "cat /tmp/sshdcfg-ro-done", key=True)
-            if rc == 0 and "done" in done:
-                break
-            time.sleep(3)
-        rc, got, _ = ssh.run(user, "cd /tmp; cat sshdcfg-ro-probe sshdcfg-ro-field sshdcfg-ro-new sshdcfg-ro-log", key=True)
-        parts = got.splitlines()
-        step("cfg_rehash_etc_was_readonly", bool(parts) and parts[0].strip() not in ("", "0"), f"got={got[:200]!r}")
-        step("cfg_rehash_readonly_keeps_legacy_hash", len(parts) > 2 and parts[1].strip() == "$sha256$" and "No such file" in got, f"got={got[:300]!r}")
-        step("cfg_rehash_readonly_failure_logged", "shadow hash upgrade failed" in got and "upgraded from" not in got, f"got={got[-300:]!r}")
-        rc, out, err = login(password=True)
-        time.sleep(1)
-        rc2, after, _ = sudo_sh(ssh, user, pw, "cat /etc/shadow")
-        new = [l for l in after.splitlines() if l.startswith(user + ":")]
-        step("cfg_rehash_after_remount_rw_upgrades", rc == 0 and bool(new) and new[0].split(":")[1].startswith("$6$"), f"rc={rc} field={(new[0][:30] if new else None)!r}")
-        sudo_write(ssh, user, pw, "/etc/shadow", orig)
+        set_keys(ssh, user, pw, f"{pub}\ncert-authority {cap}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak1"), "id -un")
+        step("cert_authority_line_login", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, ca, None, "id -un")
+        step("cert_authority_key_is_not_a_login_key", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak2", ca2), "id -un")
+        step("cert_authority_other_ca_refused", rc == 255, f"rc={rc}")
+        set_keys(ssh, user, pw, f'{pub}\ncert-authority,principals="deploy,ops-*" {cap}')
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak3", ca, "deploy"), "id -un")
+        step("cert_authority_principals_option", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak4", ca, user), "id -un")
+        step("cert_authority_principals_excludes_username", rc == 255, f"rc={rc}")
+        set_keys(ssh, user, pw, f'{pub}\ncert-authority,from="10.99.*" {cap}')
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak5"), "id -un")
+        step("cert_authority_from_option", rc == 255, f"rc={rc}")
+        set_keys(ssh, user, pw, f'{pub}\ncommand="echo line-forced",cert-authority {cap}')
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak6"), "id -un")
+        step("cert_authority_command_option", out.strip() == "line-forced", f"rc={rc} out={out.strip()!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("ak7", ca, user, "-O", "force-command=echo other"), "id -un")
+        step("cert_force_command_conflict", rc == 255, f"rc={rc}")
+    if section_on("matchhost"):
+        # --- Match Host / LocalAddress / RDomain ---------------------------------
+        set_keys(ssh, user, pw, pub)
+
+        def match_case(name, crit, forced):
+            conf(f"Match {crit}\n  ForceCommand echo mx\n")
+            rc, out, err = login()
+            want = "mx" if forced else user
+            step(name, rc == 0 and out.strip() == want, f"rc={rc} out={out.strip()!r} want={want!r}")
+
+        match_case("cfg_match_host_pattern", "Host 127.0.0.*", True)
+        match_case("cfg_match_host_other", "Host 10.*,192.168.*", False)
+        match_case("cfg_match_host_negated", "Host !127.0.0.1,*", False)
+        match_case("cfg_match_host_star_negated_other", "Host *,!10.1.1.1", True)
+        match_case("cfg_match_host_and_user", f"Host 127.0.0.1 User {user}", True)
+        match_case("cfg_match_localaddress_cidr", "LocalAddress 127.0.0.0/8", True)
+        match_case("cfg_match_localaddress_other_cidr", "LocalAddress 10.0.0.0/8", False)
+        match_case("cfg_match_localaddress_list", "LocalAddress 192.168.0.0/16,127.0.0.1", True)
+        match_case("cfg_match_localaddress_negated", "LocalAddress 127.0.0.0/8,!127.0.0.1", False)
+        match_case("cfg_match_localaddress_exact", "LocalAddress 127.0.0.1", True)
+        match_case("cfg_match_rdomain_default", "RDomain default", True)
+        match_case("cfg_match_rdomain_other", "RDomain blue", False)
+        match_case("cfg_match_rdomain_negated", "RDomain !default", False)
+        match_case("cfg_match_rdomain_star", "RDomain *", True)
+        match_case("cfg_match_and_mismatch", "Host 127.0.0.1 LocalAddress 10.0.0.0/8", False)
+        # UseDNS no: the "host name" is the client address, so a name never matches.
+        match_case("cfg_match_host_name_not_resolved", "Host localhost", False)
+        match_case("cfg_match_host_negated_name", "Host *,!localhost", True)
+        match_case("cfg_match_host_dns_suffix_not_resolved", "Host *.localdomain", False)
+        match_case("cfg_match_and_all_match", f"Host 127.0.0.1 LocalAddress 127.0.0.0/8 RDomain default LocalPort {SSHD2_PORT}", True)
+
+    if section_on("principals"):
+        # --- AuthorizedPrincipalsFile (certificates signed by a TrustedUserCAKeys CA) ----
+        sudo_sh(ssh, user, pw, "mkdir -p /etc/ssh/principals; chmod 755 /etc/ssh/principals")
+        sudo_write(ssh, user, pw, f"/etc/ssh/principals/{user}", "# principals\ndeploy\n\nops\nrelease")
+        sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/{user}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/%u\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf1", ca, "deploy"), "id -un")
+        step("cfg_principals_file_listed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf2", ca, "x,release"), "id -un")
+        step("cfg_principals_file_second_cert_principal", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf3", ca, user), "id -un")
+        step("cfg_principals_file_username_not_implicit", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf4", ca, "stranger"), "id -un")
+        step("cfg_principals_file_unlisted", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf5", ca, "# principals"), "id -un")
+        step("cfg_principals_file_comment_not_a_name", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, f"chmod 664 /etc/ssh/principals/{user}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf6", ca, "deploy"), "id -un")
+        step("cfg_principals_file_strict_modes", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/{user}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/missing-%u\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf7", ca, user), "id -un")
+        step("cfg_principals_file_missing_refuses", rc == 255, f"rc={rc}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile none\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf8", ca, user), "id -un")
+        step("cfg_principals_file_none_uses_username", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile %h/.sshd-principals\n")
+        put(".sshd-principals", 'viahome\ncommand="echo princ-forced" cmdname\nfrom="10.99.*" remote-only\n')
+        sudo_sh(ssh, user, pw, f"chmod 600 ~{user}/.sshd-principals 2>/dev/null; chown {user} ~{user}/.sshd-principals 2>/dev/null; true")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf9", ca, "viahome"), "id -un")
+        step("cfg_principals_file_home_token", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf10", ca, "cmdname"), "id -un")
+        step("cfg_principals_file_line_command_option", rc == 0 and out.strip() == "princ-forced", f"rc={rc} out={out.strip()!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf11", ca, "remote-only"), "id -un")
+        step("cfg_principals_file_line_from_option", rc == 255, f"rc={rc}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile %u/%q\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf12", ca, user), "id -un")
+        step("cfg_principals_file_unknown_token", rc == 255, f"rc={rc}")
+        sudo_write(ssh, user, pw, f"/etc/ssh/principals/%{user}", "pct")
+        sudo_sh(ssh, user, pw, f"chmod 644 /etc/ssh/principals/%{user}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\nAuthorizedPrincipalsFile /etc/ssh/principals/%%%u\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf13", ca, "pct"), "id -un")
+        step("cfg_principals_file_percent_token", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        # not consulted for a cert-authority line of authorized_keys (that has principals=)
+        conf("AuthorizedPrincipalsFile /etc/ssh/principals/missing-%u\n")
+        set_keys(ssh, user, pw, f"{pub}\ncert-authority {cap}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("pf14", ca, user), "id -un")
+        step("cfg_principals_file_not_for_cert_authority_line", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        set_keys(ssh, user, pw, pub)
+        sudo_sh(ssh, user, pw, "rm -rf /etc/ssh/principals")
+
+    if section_on("revoked"):
+        # --- RevokedKeys: plain list ------------------------------------------------
+        cabits = open(ca + ".pub").read()
+        ca2bits = open(ca2 + ".pub").read()
+        ukbits = open(uk + ".pub").read()
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys /tmp/sshdcfg-revoked\n")
+        put("/tmp/sshdcfg-revoked", "# nothing revoked yet\n" + ca2bits)
+        rc, out, err = login()
+        step("cfg_revoked_plain_other_key_listed_login_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        c1 = sign("rv1")
+        rc, out, err = cert_run(ssh2, user, uk, c1, "id -un")
+        step("cfg_revoked_plain_cert_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        put("/tmp/sshdcfg-revoked", "# the login key\n" + pub + "\n")
+        rc, out, err = login()
+        step("cfg_revoked_plain_key_refused", rc == 255, f"rc={rc}")
+        put("/tmp/sshdcfg-revoked", cabits)
+        rc, out, err = cert_run(ssh2, user, uk, sign("rv2"), "id -un")
+        step("cfg_revoked_plain_ca_refused", rc == 255, f"rc={rc}")
+        rc, out, err = login()
+        step("cfg_revoked_plain_ca_leaves_plain_key", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        put("/tmp/sshdcfg-revoked", ukbits)
+        rc, out, err = cert_run(ssh2, user, uk, sign("rv3"), "id -un")
+        step("cfg_revoked_plain_cert_subject_key_refused", rc == 255, f"rc={rc}")
+        put("/tmp/sshdcfg-revoked", open(c1).read())
+        rc, out, err = cert_run(ssh2, user, uk, c1, "id -un")
+        step("cfg_revoked_plain_cert_itself_refused", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, "rm -f /tmp/sshdcfg-revoked")
+        rc, out, err = login()
+        step("cfg_revoked_unreadable_refuses_key", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("rv4"), "id -un")
+        step("cfg_revoked_unreadable_refuses_cert", rc == 255, f"rc={rc}")
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys none\n")
+        rc, out, err = login()
+        step("cfg_revoked_none_login_ok", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+
+        # --- RevokedKeys: OpenSSH binary KRL (ssh-keygen -k) -------------------------
+        def krl(name, spec, ca_pub=None):
+            sp, out = os.path.join(tmp, name + ".spec"), os.path.join(tmp, name + ".krl")
+            with open(sp, "w") as f:
+                f.write("\n".join(spec) + "\n")
+            if os.path.exists(out):
+                os.unlink(out)
+            r = subprocess.run(["ssh-keygen", "-q", "-k", "-f", out, *(["-s", ca_pub] if ca_pub else []), sp], capture_output=True)
+            if r.returncode != 0:
+                print(f"sshdcfg: ssh-keygen -k {name}: {r.stderr.decode(errors='replace')[-200:]!r}", flush=True)
+                return None
+            return open(out, "rb").read()
+
+        def use_krl(data):
+            return data is not None and put("/tmp/sshdcfg-revoked", data)
+
+        conf("TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nRevokedKeys /tmp/sshdcfg-revoked\n")
+        ok = use_krl(krl("k1", ["key: " + ca2bits.strip()]))
+        rc, out, err = login()
+        step("cfg_krl_unrelated_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+        ok = use_krl(krl("k2", ["key: " + pub]))
+        rc, out, err = login()
+        step("cfg_krl_explicit_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
+        ok = use_krl(krl("k3", ["sha256: " + pub]))
+        rc, out, err = login()
+        step("cfg_krl_sha256_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
+        ok = use_krl(krl("k4", ["key: " + ca2bits.strip()]))
+        ok = use_krl(krl("k4b", ["sha256: " + ca2bits.strip()])) and ok
+        rc, out, err = login()
+        step("cfg_krl_sha256_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+        ok = use_krl(krl("k4s", ["sha1: " + ca2bits.strip()]))
+        rc, out, err = login()
+        step("cfg_krl_sha1_other_key_login_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+        ok = use_krl(krl("k3s", ["sha1: " + pub]))
+        rc, out, err = login()
+        step("cfg_krl_sha1_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
+        ok = use_krl(krl("k5", ["key: " + cabits.strip()]))
+        rc, out, err = cert_run(ssh2, user, uk, sign("kr1"), "id -un")
+        step("cfg_krl_ca_key_refuses_cert", ok and rc == 255, f"ok={ok} rc={rc}")
+        ok = use_krl(krl("k6", ["key: " + ukbits.strip()]))
+        rc, out, err = cert_run(ssh2, user, uk, sign("kr2"), "id -un")
+        step("cfg_krl_cert_subject_key_refused", ok and rc == 255, f"ok={ok} rc={rc}")
+        ok = use_krl(krl("k7", ["serial: 1234", "serial: 2000-2005", "serial: 3001", "serial: 3003", "serial: 3005", "serial: 3007", "id: revoked-id"], ca + ".pub"))
+        for n, serial, expect in (("ser", "1234", False), ("rng_lo", "2000", False), ("rng_mid", "2003", False), ("rng_hi", "2005", False),
+                                  ("rng_after", "2006", True), ("bm_hit", "3005", False), ("bm_gap", "3004", True), ("bm_last", "3007", False),
+                                  ("unlisted", "77", True)):
+            rc, out, err = cert_run(ssh2, user, uk, sign("ks_" + n, ca, user, "-z", serial), "id -un")
+            step(f"cfg_krl_serial_{n}", ok and (rc == 0 and out.strip() == user if expect else rc == 255), f"ok={ok} serial={serial} rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("revoked-id"), "id -un")
+        step("cfg_krl_key_id_refused", ok and rc == 255, f"ok={ok} rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("other-id", ca, user, "-z", "55"), "id -un")
+        step("cfg_krl_other_key_id_ok", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+        ok = use_krl(krl("k8", ["serial: 4000"], ca2 + ".pub"))
+        rc, out, err = cert_run(ssh2, user, uk, sign("kc1", ca, user, "-z", "4000"), "id -un")
+        step("cfg_krl_serial_is_scoped_to_its_ca", ok and rc == 0 and out.strip() == user, f"ok={ok} rc={rc} err={err.strip()[-100:]!r}")
+        put("/tmp/sshdcfg-revoked", b"SSHKRL\n\x00\x00\x00\x00\x01garbage")
+        rc, out, err = login()
+        step("cfg_krl_malformed_refuses_key", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("kc2"), "id -un")
+        step("cfg_krl_malformed_refuses_cert", rc == 255, f"rc={rc}")
+
+    if section_on("env"):
+        # --- PermitUserEnvironment yes + environment= (second config) ----------------
+        envkeys = f'environment="SSHSMOKE_ENV=seen",environment="SSHSMOKE_B=two words" {pub}'
+        set_keys(ssh, user, pw, envkeys)
+        conf("PermitUserEnvironment yes\n")
+        rc, out, err = login("echo [$SSHSMOKE_ENV][$SSHSMOKE_B]")
+        step("cfg_environment_option_permitted", rc == 0 and out.strip() == "[seen][two words]", f"rc={rc} out={out.strip()!r}")
+        rc, out, err = login("echo [$HOME][$USER]")
+        step("cfg_environment_option_keeps_login_env", rc == 0 and out.strip() != "[][]", f"rc={rc} out={out.strip()!r}")
+        conf("PermitUserEnvironment no\n")
+        rc, out, err = login("echo [$SSHSMOKE_ENV]")
+        step("cfg_environment_option_denied_when_no", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
+        conf(f"PermitUserEnvironment no\nMatch User {user}\n  PermitUserEnvironment yes\n")
+        rc, out, err = login("echo [$SSHSMOKE_ENV]")
+        step("cfg_environment_option_via_match", rc == 0 and out.strip() == "[seen]", f"rc={rc} out={out.strip()!r}")
+        conf(f"PermitUserEnvironment yes\nMatch User {user}\n  PermitUserEnvironment no\n")
+        rc, out, err = login("echo [$SSHSMOKE_ENV]")
+        step("cfg_environment_option_match_turns_off", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
+        set_keys(ssh, user, pw, pub)
+        conf("PermitUserEnvironment yes\n")
+        rc, out, err = login("echo [$SSHSMOKE_ENV]")
+        step("cfg_environment_permitted_but_none_set", rc == 0 and out.strip() == "[]", f"rc={rc} out={out.strip()!r}")
+
+        # --- ~/.ssh/environment (PermitUserEnvironment) --------------------------------
+        set_keys(ssh, user, pw, f'environment="SSHSMOKE_ENV=key",environment="SSHSMOKE_K=keyonly" {pub}')
+        ssh.run(user, "printf '# comment\\nSSHSMOKE_F=fromfile\\n\\nSSHSMOKE_ENV=file\\nnoequalsline\\n' > ~/.ssh/environment", key=True)
+        show = "echo [$SSHSMOKE_F][$SSHSMOKE_ENV][$SSHSMOKE_K]"
+        conf("PermitUserEnvironment no\n")
+        rc, out, err = login(show)
+        step("cfg_envfile_ignored_when_no", rc == 0 and out.strip() == "[][][]", f"rc={rc} out={out.strip()!r}")
+        conf("PermitUserEnvironment yes\n")
+        rc, out, err = login(show)
+        step("cfg_envfile_read_and_overrides_key_option", rc == 0 and out.strip() == "[fromfile][file][keyonly]", f"rc={rc} out={out.strip()!r}")
+        conf("PermitUserEnvironment SSHSMOKE_F,SSHSMOKE_K\n")
+        rc, out, err = login(show)
+        step("cfg_envfile_pattern_list_filters_names", rc == 0 and out.strip() == "[fromfile][][keyonly]", f"rc={rc} out={out.strip()!r}")
+        conf("PermitUserEnvironment yes\nSetEnv SSHSMOKE_F=admin\n")
+        rc, out, err = login(show)
+        step("cfg_envfile_setenv_wins", rc == 0 and out.strip() == "[admin][file][keyonly]", f"rc={rc} out={out.strip()!r}")
+        ssh.run(user, "rm -f ~/.ssh/environment", key=True)
+        set_keys(ssh, user, pw, pub)
+
+    if section_on("rehash"):
+        # --- $sha256$ rehash with a read-only root (/etc is on it) ---------------------
+        import hashlib
+        rc, orig, err = sudo_sh(ssh, user, pw, "cat /etc/shadow")
+        if rc != 0 or f"\n{user}:" not in "\n" + orig:
+            step("cfg_rehash_readonly_etc", False, f"cannot read /etc/shadow rc={rc}")
+        else:
+            legacy = "$sha256$lnd0$" + hashlib.sha256(b"lnd0" + pw.encode()).hexdigest()
+            lines = [(f"{user}:{legacy}:" + l.split(":", 2)[2]) if l.startswith(user + ":") else l for l in orig.splitlines()]
+            conf("")
+            # The guest script remounts / read-only for a window, records what it sees, and remounts it read-write.
+            sudo_write(ssh, user, pw, "/tmp/sshdcfg-ro.sh", "\n".join([
+                "trap '' HUP",
+                "rm -f /tmp/sshdcfg-ro-*",
+                "sleep 3",
+                "mount -o remount,ro /",
+                "touch /etc/sshdcfg-ro-probe 2>/dev/null; echo $? > /tmp/sshdcfg-ro-probe",
+                "sleep 14",
+                f"grep '^{user}:' /etc/shadow | cut -d: -f2 | cut -c1-8 > /tmp/sshdcfg-ro-field",
+                "ls /etc/shadow.sshd-new > /tmp/sshdcfg-ro-new 2>&1; echo $? >> /tmp/sshdcfg-ro-new",
+                "cp /tmp/sshdcfg.log /tmp/sshdcfg-ro-log",
+                "mount -o remount,rw /",
+                "rm -f /etc/sshdcfg-ro-probe",
+                "chmod 644 /tmp/sshdcfg-ro-*",
+                "echo done > /tmp/sshdcfg-ro-done",
+            ]))
+            # One sudo plants the legacy hash and starts the script (sudo cannot authenticate against it afterwards).
+            sudo_write(ssh, user, pw, "/etc/shadow", "\n".join(lines) + "\n",
+                       then="chmod 755 /tmp/sshdcfg-ro.sh; sh /tmp/sshdcfg-ro.sh > /dev/null 2>&1 < /dev/null &")
+            time.sleep(7)  # the root is read-only from here on
+            rc, out, err = login(password=True)
+            step("cfg_rehash_readonly_login_still_works", rc == 0 and out.strip() == user, f"rc={rc} out={out.strip()!r} err={err.strip()[-100:]!r}")
+            for _ in range(40):
+                rc, done, _ = ssh.run(user, "cat /tmp/sshdcfg-ro-done", key=True)
+                if rc == 0 and "done" in done:
+                    break
+                time.sleep(3)
+            rc, got, _ = ssh.run(user, "cd /tmp; cat sshdcfg-ro-probe sshdcfg-ro-field sshdcfg-ro-new sshdcfg-ro-log", key=True)
+            parts = got.splitlines()
+            step("cfg_rehash_etc_was_readonly", bool(parts) and parts[0].strip() not in ("", "0"), f"got={got[:200]!r}")
+            step("cfg_rehash_readonly_keeps_legacy_hash", len(parts) > 2 and parts[1].strip() == "$sha256$" and "No such file" in got, f"got={got[:300]!r}")
+            step("cfg_rehash_readonly_failure_logged", "shadow hash upgrade failed" in got and "upgraded from" not in got, f"got={got[-300:]!r}")
+            rc, out, err = login(password=True)
+            time.sleep(1)
+            rc2, after, _ = sudo_sh(ssh, user, pw, "cat /etc/shadow")
+            new = [l for l in after.splitlines() if l.startswith(user + ":")]
+            step("cfg_rehash_after_remount_rw_upgrades", rc == 0 and bool(new) and new[0].split(":")[1].startswith("$6$"), f"rc={rc} field={(new[0][:30] if new else None)!r}")
+            sudo_write(ssh, user, pw, "/etc/shadow", orig)
     set_keys(ssh, user, pw, pub)
     sudo_sh(ssh, user, pw, "mount -o remount,rw / 2>/dev/null; kill $(cat /tmp/sshdcfg.pid); rm -f /tmp/sshdcfg*; rm -rf /etc/ssh/principals")
 
@@ -1256,307 +1272,310 @@ def sshdcfg2(ssh, user, pw, tmp):
     def login(cmd="id -un"):
         return ssh2.run(user, cmd, key=True)
 
-    # --- -D (foreground; sshd never detaches) ---------------------------------
-    if conf("", flags="-D"):
-        rc, out, err = login()
-        step("cfg2_dflag_serves", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -D -t -f /dev/null 2>&1; echo rc=\\$?")
-    step("cfg2_dflag_accepted_by_test_mode", "rc=0" in out and "usage" not in out, f"out={out.strip()[-120:]!r}")
-    rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -Z 2>&1; echo rc=\\$?")
-    step("cfg2_unknown_flag_still_usage", "usage" in out and "rc=2" in out, f"out={out.strip()[-120:]!r}")
+    if section_on("dflag"):
+        # --- -D (foreground; sshd never detaches) ---------------------------------
+        if conf("", flags="-D"):
+            rc, out, err = login()
+            step("cfg2_dflag_serves", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -D -t -f /dev/null 2>&1; echo rc=\\$?")
+        step("cfg2_dflag_accepted_by_test_mode", "rc=0" in out and "usage" not in out, f"out={out.strip()[-120:]!r}")
+        rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -Z 2>&1; echo rc=\\$?")
+        step("cfg2_unknown_flag_still_usage", "usage" in out and "rc=2" in out, f"out={out.strip()[-120:]!r}")
 
-    # --- AuthorizedPrincipalsCommand -------------------------------------------
-    def keygen(*a):
-        return subprocess.run(["ssh-keygen", "-q", "-N", "", *a], capture_output=True).returncode == 0
+    if section_on("apc"):
+        # --- AuthorizedPrincipalsCommand -------------------------------------------
+        def keygen(*a):
+            return subprocess.run(["ssh-keygen", "-q", "-N", "", *a], capture_output=True).returncode == 0
 
-    ca, uk = os.path.join(tmp, "ca3"), os.path.join(tmp, "ukey3")
-    if not (keygen("-t", "ed25519", "-f", ca) and keygen("-t", "ed25519", "-f", uk)):
-        step("cfg2_keygen", False, "ssh-keygen failed")
-        return
+        ca, uk = os.path.join(tmp, "ca3"), os.path.join(tmp, "ukey3")
+        if not (keygen("-t", "ed25519", "-f", ca) and keygen("-t", "ed25519", "-f", uk)):
+            step("cfg2_keygen", False, "ssh-keygen failed")
+            return
 
-    def sign(n, principals=user, *opts):
-        cp = os.path.join(tmp, f"{n}.pub")
-        shutil.copy(uk + ".pub", cp)
-        r = subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", n, "-n", principals, "-z", "4242", *opts, cp], capture_output=True)
-        return os.path.join(tmp, f"{n}-cert.pub") if r.returncode == 0 else None
+        def sign(n, principals=user, *opts):
+            cp = os.path.join(tmp, f"{n}.pub")
+            shutil.copy(uk + ".pub", cp)
+            r = subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", n, "-n", principals, "-z", "4242", *opts, cp], capture_output=True)
+            return os.path.join(tmp, f"{n}-cert.pub") if r.returncode == 0 else None
 
-    sudo_write(ssh, user, pw, "/tmp/sshdcfg-ca.pub", open(ca + ".pub").read().strip())
-    # uploaded through stdin: the script holds double quotes that sudo_sh's quoting cannot carry
-    apc_text = "#!/bin/sh\necho \"$@\" > /tmp/apc.args\necho deploy\necho 'command=\"echo apc-forced\" cmdp'\n"
-    ssh.run(user, "cat > /tmp/apc.sh.new", key=True, stdin=apc_text.encode())
-    sudo_sh(ssh, user, pw, "cp /tmp/apc.sh.new /etc/ssh/apc.sh; chown 0:0 /etc/ssh/apc.sh; chmod 755 /etc/ssh/apc.sh; rm -f /tmp/apc.args")
-    ca_opts = "TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\n"
-    apc = "/etc/ssh/apc.sh"
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc1", "deploy"), "id -un")
-    step("cfg2_principals_command_listed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc2", "stranger"), "id -un")
-    step("cfg2_principals_command_unlisted", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc3", user), "id -un")
-    step("cfg2_principals_command_username_not_implicit", rc == 255, f"rc={rc}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc4", "cmdp"), "id -un")
-    step("cfg2_principals_command_line_option", rc == 0 and out.strip() == "apc-forced", f"rc={rc} out={out.strip()!r}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u %i %s %U %% %t %D\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc5", "deploy"), "id -un")
-    rc2, args, _ = ssh.run(user, "cat /tmp/apc.args; id -u", key=True)
-    a = args.split()
-    step("cfg2_principals_command_tokens", rc == 0 and a[:5] == [user, "apc5", "4242", a[-1], "%"] and "default" in a and any("cert-v01" in x for x in a),
-         f"rc={rc} args={args.strip()!r}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc6", "deploy"), "id -un")
-    step("cfg2_principals_command_needs_user", rc == 255, f"rc={rc}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %q\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc7", "deploy"), "id -un")
-    step("cfg2_principals_command_unknown_token", rc == 255, f"rc={rc}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser nobody-such\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc8", "deploy"), "id -un")
-    step("cfg2_principals_command_bad_user", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, "chmod 777 /etc/ssh/apc.sh")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc9", "deploy"), "id -un")
-    step("cfg2_principals_command_unsafe_modes", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, "chmod 755 /etc/ssh/apc.sh")
-    sudo_write(ssh, user, pw, "/etc/ssh/apc-fail.sh", "#!/bin/sh\necho deploy\nexit 3")
-    sudo_sh(ssh, user, pw, "chown 0:0 /etc/ssh/apc-fail.sh; chmod 755 /etc/ssh/apc-fail.sh")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand /etc/ssh/apc-fail.sh\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc10", "deploy"), "id -un")
-    step("cfg2_principals_command_failure_refuses", rc == 255, f"rc={rc}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand /etc/ssh/missing.sh\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc11", "deploy"), "id -un")
-    step("cfg2_principals_command_missing_refuses", rc == 255, f"rc={rc}")
-    r = ssh.run(user, "echo viafile > ~/.apc-pf; chmod 600 ~/.apc-pf", key=True)
-    conf(f"{ca_opts}AuthorizedPrincipalsFile %h/.apc-pf\nAuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc12", "viafile"), "id -un")
-    step("cfg2_principals_file_and_command_file_hit", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc13", "deploy"), "id -un")
-    step("cfg2_principals_file_and_command_command_hit", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc14", "neither"), "id -un")
-    step("cfg2_principals_file_and_command_neither", rc == 255, f"rc={rc}")
-    conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\nMatch User {user}\n  AuthorizedPrincipalsCommand none\n")
-    rc, out, err = cert_run(ssh2, user, uk, sign("apc15", "deploy"), "id -un")
-    step("cfg2_principals_command_match_none", rc == 255, f"rc={rc}")
-    sudo_sh(ssh, user, pw, "rm -f /etc/ssh/apc.sh /etc/ssh/apc-fail.sh /tmp/apc.args")
+        sudo_write(ssh, user, pw, "/tmp/sshdcfg-ca.pub", open(ca + ".pub").read().strip())
+        # uploaded through stdin: the script holds double quotes that sudo_sh's quoting cannot carry
+        apc_text = "#!/bin/sh\necho \"$@\" > /tmp/apc.args\necho deploy\necho 'command=\"echo apc-forced\" cmdp'\n"
+        ssh.run(user, "cat > /tmp/apc.sh.new", key=True, stdin=apc_text.encode())
+        sudo_sh(ssh, user, pw, "cp /tmp/apc.sh.new /etc/ssh/apc.sh; chown 0:0 /etc/ssh/apc.sh; chmod 755 /etc/ssh/apc.sh; rm -f /tmp/apc.args")
+        ca_opts = "TrustedUserCAKeys /tmp/sshdcfg-ca.pub\nAuthorizedKeysFile /dev/null\n"
+        apc = "/etc/ssh/apc.sh"
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc1", "deploy"), "id -un")
+        step("cfg2_principals_command_listed", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc2", "stranger"), "id -un")
+        step("cfg2_principals_command_unlisted", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc3", user), "id -un")
+        step("cfg2_principals_command_username_not_implicit", rc == 255, f"rc={rc}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc4", "cmdp"), "id -un")
+        step("cfg2_principals_command_line_option", rc == 0 and out.strip() == "apc-forced", f"rc={rc} out={out.strip()!r}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u %i %s %U %% %t %D\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc5", "deploy"), "id -un")
+        rc2, args, _ = ssh.run(user, "cat /tmp/apc.args; id -u", key=True)
+        a = args.split()
+        step("cfg2_principals_command_tokens", rc == 0 and a[:5] == [user, "apc5", "4242", a[-1], "%"] and "default" in a and any("cert-v01" in x for x in a),
+             f"rc={rc} args={args.strip()!r}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc6", "deploy"), "id -un")
+        step("cfg2_principals_command_needs_user", rc == 255, f"rc={rc}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %q\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc7", "deploy"), "id -un")
+        step("cfg2_principals_command_unknown_token", rc == 255, f"rc={rc}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser nobody-such\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc8", "deploy"), "id -un")
+        step("cfg2_principals_command_bad_user", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, "chmod 777 /etc/ssh/apc.sh")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc9", "deploy"), "id -un")
+        step("cfg2_principals_command_unsafe_modes", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, "chmod 755 /etc/ssh/apc.sh")
+        sudo_write(ssh, user, pw, "/etc/ssh/apc-fail.sh", "#!/bin/sh\necho deploy\nexit 3")
+        sudo_sh(ssh, user, pw, "chown 0:0 /etc/ssh/apc-fail.sh; chmod 755 /etc/ssh/apc-fail.sh")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand /etc/ssh/apc-fail.sh\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc10", "deploy"), "id -un")
+        step("cfg2_principals_command_failure_refuses", rc == 255, f"rc={rc}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand /etc/ssh/missing.sh\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc11", "deploy"), "id -un")
+        step("cfg2_principals_command_missing_refuses", rc == 255, f"rc={rc}")
+        r = ssh.run(user, "echo viafile > ~/.apc-pf; chmod 600 ~/.apc-pf", key=True)
+        conf(f"{ca_opts}AuthorizedPrincipalsFile %h/.apc-pf\nAuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc12", "viafile"), "id -un")
+        step("cfg2_principals_file_and_command_file_hit", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc13", "deploy"), "id -un")
+        step("cfg2_principals_file_and_command_command_hit", rc == 0 and out.strip() == user, f"rc={rc} err={err.strip()[-100:]!r}")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc14", "neither"), "id -un")
+        step("cfg2_principals_file_and_command_neither", rc == 255, f"rc={rc}")
+        conf(f"{ca_opts}AuthorizedPrincipalsCommand {apc} %u\nAuthorizedPrincipalsCommandUser {user}\nMatch User {user}\n  AuthorizedPrincipalsCommand none\n")
+        rc, out, err = cert_run(ssh2, user, uk, sign("apc15", "deploy"), "id -un")
+        step("cfg2_principals_command_match_none", rc == 255, f"rc={rc}")
+        sudo_sh(ssh, user, pw, "rm -f /etc/ssh/apc.sh /etc/ssh/apc-fail.sh /tmp/apc.args")
 
-    # --- streamlocal forwarding --------------------------------------------------
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    echo_port = srv.getsockname()[1]
+    if section_on("stream"):
+        # --- streamlocal forwarding --------------------------------------------------
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        echo_port = srv.getsockname()[1]
 
-    def echo():
-        while True:
-            try:
-                c, _ = srv.accept()
-            except OSError:
-                return
-            try:
-                c.sendall(c.recv(256))
-            except OSError:
-                pass
-            c.close()
+        def echo():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                try:
+                    c.sendall(c.recv(256))
+                except OSError:
+                    pass
+                c.close()
 
-    threading.Thread(target=echo, daemon=True).start()
-    gs = lambda n: f"/tmp/sd2-{n}.sock"  # guest sockets
-    # host sockets live in a short private dir: TMPDIR (<out>/sN/tmp, sharded) can be long enough to push a
-    # socket path past the 107-byte sun_path limit, and ssh -L then rejects the spec ("Bad local forwarding specification")
-    sockdir = tempfile.mkdtemp(prefix="s2-", dir="/tmp")
-    atexit.register(shutil.rmtree, sockdir, True)
-    hs = lambda n: _short_sock(sockdir, f"sd2-{n}.sock")  # host sockets
+        threading.Thread(target=echo, daemon=True).start()
+        gs = lambda n: f"/tmp/sd2-{n}.sock"  # guest sockets
+        # host sockets live in a short private dir: TMPDIR (<out>/sN/tmp, sharded) can be long enough to push a
+        # socket path past the 107-byte sun_path limit, and ssh -L then rejects the spec ("Bad local forwarding specification")
+        sockdir = tempfile.mkdtemp(prefix="s2-", dir="/tmp")
+        atexit.register(shutil.rmtree, sockdir, True)
+        hs = lambda n: _short_sock(sockdir, f"sd2-{n}.sock")  # host sockets
 
-    def client_gone(p, what):  # a client that already exited cannot forward: say why at once instead of timing out
-        if p.poll() is None:
+        def client_gone(p, what):  # a client that already exited cannot forward: say why at once instead of timing out
+            if p.poll() is None:
+                return False
+            diag.append(f"{what} client exited rc={p.returncode}: {errtxt(p)[-300:]!r}")
+            return True
+
+        def clean(*names):
+            ssh.run(user, "rm -f " + " ".join(gs(n) for n in names), key=True)
+            for n in names:
+                try:
+                    os.unlink(hs(n))
+                except OSError:
+                    pass
+
+        diag = []
+
+        def wait_fwd(p, path, limit=60):
+            """Until the -R listener's socket exists in the guest, or the client gave up (ExitOnForwardFailure)."""
+            t0 = time.time()
+            while time.time() - t0 < limit and p.poll() is None:
+                if ssh.run(user, f"test -S {path}", key=True)[0] == 0:
+                    break
+                time.sleep(1)
+
+        def wait_sock(p, path, limit):
+            """Until `path` is a socket in the guest, or the client exited (a refusal ends it)."""
+            t0 = time.time()
+            while time.time() - t0 < limit and p.poll() is None:
+                if ssh.run(user, f"test -S {path}", key=True)[0] == 0:
+                    return True
+                time.sleep(0.25)
             return False
-        diag.append(f"{what} client exited rc={p.returncode}: {errtxt(p)[-300:]!r}")
-        return True
 
-    def clean(*names):
-        ssh.run(user, "rm -f " + " ".join(gs(n) for n in names), key=True)
-        for n in names:
-            try:
-                os.unlink(hs(n))
-            except OSError:
-                pass
+        def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None
+            clean("a", "ha")
+            g = errwatch(fwd_client(ssh, user, "-R", f"{gs('a')}:127.0.0.1:{echo_port}"))
+            wait_fwd(g, gs("a"))
+            p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ha')}:{gs('a')}"))
+            def refused_now():  # the client's message AND sshd's own refusal line (a failed open for another reason, e.g.
+                # "send failed: Bad file descriptor", is also reported to the client as "administratively prohibited")
+                return nref(p, L_REFUSED) >= 1 and sudo_sh(ssh, user, pw, "grep -c 'forwarding disabled' /tmp/sshdcfg.log")[1].strip() not in ("", "0")
 
-    diag = []
+            got = unix_exchange(hs("ha"), payload=b"ping-L\n", want=b"ping-L", wait=40, abort=lambda: refused_now() or client_gone(p, "-L"))
+            ok = b"ping-L" in got
+            ref = not ok and g.poll() is None and refused_now()  # the guest socket is there: only ssh2 can have refused
+            stop(p)
+            stop(g)
+            diag.append(f"L:{got!r} p={errtxt(p)[-150:]!r} g={errtxt(g)[-150:]!r}")
+            return fwd_outcome(ok, ref)
 
-    def wait_fwd(p, path, limit=60):
-        """Until the -R listener's socket exists in the guest, or the client gave up (ExitOnForwardFailure)."""
-        t0 = time.time()
-        while time.time() - t0 < limit and p.poll() is None:
-            if ssh.run(user, f"test -S {path}", key=True)[0] == 0:
-                break
-            time.sleep(1)
+        def can_remote():  # ssh2 -R guest-socket, read back through a -L on the first sshd; True / False (refused) / None
+            clean("b", "hb")
+            p = errwatch(fwd_client(ssh2, user, "-o", "LogLevel=DEBUG1", "-R", f"{gs('b')}:127.0.0.1:{echo_port}"))
+            wait_fwd(p, gs("b"))
+            p2 = errwatch(fwd_client(ssh, user, "-o", "LogLevel=DEBUG1", "-L", f"{hs('hb')}:{gs('b')}"))
+            got = unix_exchange(hs("hb"), payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None or client_gone(p2, "-L"))
+            ok = b"ping-R" in got
+            ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
+            diag.append("first sshd: " + sudo_sh(ssh, user, pw, "tail -n 6 /var/log/sshd.log")[1].replace("\n", "|"))
+            stop(p)
+            stop(p2)
+            diag.append(f"R:{got!r} p={errtxt(p)[-700:]!r} p2={errtxt(p2)[-700:]!r}")
+            return fwd_outcome(ok, ref)
 
-    def wait_sock(p, path, limit):
-        """Until `path` is a socket in the guest, or the client exited (a refusal ends it)."""
-        t0 = time.time()
-        while time.time() - t0 < limit and p.poll() is None:
-            if ssh.run(user, f"test -S {path}", key=True)[0] == 0:
-                return True
-            time.sleep(0.25)
-        return False
+        def both():  # the two directions use disjoint sockets: run them side by side
+            res = {}
+            th = threading.Thread(target=lambda: res.update(r=can_remote()))
+            th.start()
+            l = can_local()
+            th.join()
+            return (l, res["r"])
 
-    def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None
-        clean("a", "ha")
-        g = errwatch(fwd_client(ssh, user, "-R", f"{gs('a')}:127.0.0.1:{echo_port}"))
-        wait_fwd(g, gs("a"))
-        p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ha')}:{gs('a')}"))
-        def refused_now():  # the client's message AND sshd's own refusal line (a failed open for another reason, e.g.
-            # "send failed: Bad file descriptor", is also reported to the client as "administratively prohibited")
-            return nref(p, L_REFUSED) >= 1 and sudo_sh(ssh, user, pw, "grep -c 'forwarding disabled' /tmp/sshdcfg.log")[1].strip() not in ("", "0")
+        def until_exit(p, limit):  # a refused forward ends the client at once; only an accepted one needs the full time
+            t0 = time.time()
+            while time.time() - t0 < limit and p.poll() is None:
+                time.sleep(0.25)
 
-        got = unix_exchange(hs("ha"), payload=b"ping-L\n", want=b"ping-L", wait=40, abort=lambda: refused_now() or client_gone(p, "-L"))
-        ok = b"ping-L" in got
-        ref = not ok and g.poll() is None and refused_now()  # the guest socket is there: only ssh2 can have refused
-        stop(p)
-        stop(g)
-        diag.append(f"L:{got!r} p={errtxt(p)[-150:]!r} g={errtxt(g)[-150:]!r}")
-        return fwd_outcome(ok, ref)
-
-    def can_remote():  # ssh2 -R guest-socket, read back through a -L on the first sshd; True / False (refused) / None
-        clean("b", "hb")
-        p = errwatch(fwd_client(ssh2, user, "-o", "LogLevel=DEBUG1", "-R", f"{gs('b')}:127.0.0.1:{echo_port}"))
-        wait_fwd(p, gs("b"))
-        p2 = errwatch(fwd_client(ssh, user, "-o", "LogLevel=DEBUG1", "-L", f"{hs('hb')}:{gs('b')}"))
-        got = unix_exchange(hs("hb"), payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None or client_gone(p2, "-L"))
-        ok = b"ping-R" in got
-        ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
-        diag.append("first sshd: " + sudo_sh(ssh, user, pw, "tail -n 6 /var/log/sshd.log")[1].replace("\n", "|"))
-        stop(p)
-        stop(p2)
-        diag.append(f"R:{got!r} p={errtxt(p)[-700:]!r} p2={errtxt(p2)[-700:]!r}")
-        return fwd_outcome(ok, ref)
-
-    def both():  # the two directions use disjoint sockets: run them side by side
-        res = {}
-        th = threading.Thread(target=lambda: res.update(r=can_remote()))
-        th.start()
-        l = can_local()
-        th.join()
-        return (l, res["r"])
-
-    def until_exit(p, limit):  # a refused forward ends the client at once; only an accepted one needs the full time
-        t0 = time.time()
-        while time.time() - t0 < limit and p.poll() is None:
-            time.sleep(0.25)
-
-    for mode, want in (("yes", (True, True)), ("all", (True, True)), ("local", (True, False)),
-                       ("remote", (False, True)), ("no", (False, False))):
-        conf(f"AllowStreamLocalForwarding {mode}\n")
+        for mode, want in (("yes", (True, True)), ("all", (True, True)), ("local", (True, False)),
+                           ("remote", (False, True)), ("no", (False, False))):
+            conf(f"AllowStreamLocalForwarding {mode}\n")
+            got = both()
+            lg = sudo_sh(ssh, user, pw, "grep -c . /dev/null; tail -n 12 /tmp/sshdcfg.log")[1].replace("\n", "|") if got != want else ""
+            _l = sudo_sh(ssh, user, pw, "cat /tmp/sshdcfg.log")[1]
+            rt = f"retry={_l.count('fdpass-retry')} ebadf={_l.count('Bad file descriptor')}"
+            step(f"cfg2_streamlocal_{mode}", got == want, f"got={got} want={want} fdpass-retry/EBADF={rt} {lg}")
+        conf("AllowTcpForwarding no\nAllowStreamLocalForwarding yes\n")
         got = both()
-        lg = sudo_sh(ssh, user, pw, "grep -c . /dev/null; tail -n 12 /tmp/sshdcfg.log")[1].replace("\n", "|") if got != want else ""
-        _l = sudo_sh(ssh, user, pw, "cat /tmp/sshdcfg.log")[1]
-        rt = f"retry={_l.count('fdpass-retry')} ebadf={_l.count('Bad file descriptor')}"
-        step(f"cfg2_streamlocal_{mode}", got == want, f"got={got} want={want} fdpass-retry/EBADF={rt} {lg}")
-    conf("AllowTcpForwarding no\nAllowStreamLocalForwarding yes\n")
-    got = both()
-    lg = sudo_sh(ssh, user, pw, "tail -c 1500 /tmp/sshdcfg.log")[1].replace("\n", "|") + " ".join(diag[-3:]) if got != (True, True) else ""
-    step("cfg2_streamlocal_independent_of_tcp_no", got == (True, True), f"got={got} {lg}")
-    conf("AllowTcpForwarding yes\nAllowStreamLocalForwarding no\n")
-    got = both()
-    step("cfg2_streamlocal_no_while_tcp_yes", got == (False, False), f"got={got}")
-    conf(f"AllowStreamLocalForwarding yes\nMatch User {user}\n  AllowStreamLocalForwarding no\n")
-    got = both()
-    step("cfg2_streamlocal_match_no", got == (False, False), f"got={got}")
-    sudo_write(ssh, user, pw, "/tmp/sshdcfg.conf", base + "AllowStreamLocalForwarding bogus\n")
-    rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -t -f /tmp/sshdcfg.conf 2>&1; echo rc=\\$?")
-    step("cfg2_streamlocal_bad_value_rejected", "rc=0" not in out, f"out={out.strip()[-120:]!r}")
-    conf("AllowStreamLocalForwarding yes\n")
-    ssh.run(user, f"echo 'no-port-forwarding {pub}' > ~/.sd2-ak; chmod 600 ~/.sd2-ak", key=True)
-    conf("AllowStreamLocalForwarding yes\nAuthorizedKeysFile %h/.sd2-ak\n")  # only this sshd's key has the option
-    clean("k")
-    p = errwatch(fwd_client(ssh2, user, "-R", f"{gs('k')}:127.0.0.1:{echo_port}"))
-    until_exit(p, 40)
-    refused = p.poll() is not None and refused_by(p, R_REFUSED)
-    stop(p)
-    ssh.run(user, "rm -f ~/.sd2-ak ~/.apc-pf", key=True)
-    step("cfg2_streamlocal_key_no_port_forwarding", refused, "-R accepted although the key has no-port-forwarding")
-
-    # StreamLocalBindMask / StreamLocalBindUnlink
-    def mode_of(n):
-        rc, out, _ = ssh.run(user, f"ls -l {gs(n)} | cut -c1-10", key=True)
-        return out.strip()
-
-    for tag, extra, want in (("default", "", "srw-------"), ("0", "StreamLocalBindMask 0\n", "srwxrwxrwx"),
-                             ("077", "StreamLocalBindMask 077\n", "srwx------"), ("0117", "StreamLocalBindMask 0117\n", "srw-rw----")):
-        conf("AllowStreamLocalForwarding yes\n" + extra)
-        clean("m")
-        p = fwd_client(ssh2, user, "-R", f"{gs('m')}:127.0.0.1:{echo_port}")
-        wait_fwd(p, gs("m"), 15)
-        got = mode_of("m")
+        lg = sudo_sh(ssh, user, pw, "tail -c 1500 /tmp/sshdcfg.log")[1].replace("\n", "|") + " ".join(diag[-3:]) if got != (True, True) else ""
+        step("cfg2_streamlocal_independent_of_tcp_no", got == (True, True), f"got={got} {lg}")
+        conf("AllowTcpForwarding yes\nAllowStreamLocalForwarding no\n")
+        got = both()
+        step("cfg2_streamlocal_no_while_tcp_yes", got == (False, False), f"got={got}")
+        conf(f"AllowStreamLocalForwarding yes\nMatch User {user}\n  AllowStreamLocalForwarding no\n")
+        got = both()
+        step("cfg2_streamlocal_match_no", got == (False, False), f"got={got}")
+        sudo_write(ssh, user, pw, "/tmp/sshdcfg.conf", base + "AllowStreamLocalForwarding bogus\n")
+        rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -t -f /tmp/sshdcfg.conf 2>&1; echo rc=\\$?")
+        step("cfg2_streamlocal_bad_value_rejected", "rc=0" not in out, f"out={out.strip()[-120:]!r}")
+        conf("AllowStreamLocalForwarding yes\n")
+        ssh.run(user, f"echo 'no-port-forwarding {pub}' > ~/.sd2-ak; chmod 600 ~/.sd2-ak", key=True)
+        conf("AllowStreamLocalForwarding yes\nAuthorizedKeysFile %h/.sd2-ak\n")  # only this sshd's key has the option
+        clean("k")
+        p = errwatch(fwd_client(ssh2, user, "-R", f"{gs('k')}:127.0.0.1:{echo_port}"))
+        until_exit(p, 40)
+        refused = p.poll() is not None and refused_by(p, R_REFUSED)
         stop(p)
-        step(f"cfg2_streamlocal_bindmask_{tag}", got == want, f"got={got!r} want={want!r}")
-    sudo_write(ssh, user, pw, "/tmp/sshdcfg.conf", base + "StreamLocalBindMask 08\n")
-    rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -t -f /tmp/sshdcfg.conf 2>&1; echo rc=\\$?")
-    step("cfg2_streamlocal_bindmask_bad_rejected", "rc=0" not in out, f"out={out.strip()[-120:]!r}")
+        ssh.run(user, "rm -f ~/.sd2-ak ~/.apc-pf", key=True)
+        step("cfg2_streamlocal_key_no_port_forwarding", refused, "-R accepted although the key has no-port-forwarding")
 
-    def stale_forward(extra):
-        conf("AllowStreamLocalForwarding yes\n" + extra)
-        clean("u")
-        ssh.run(user, f"touch {gs('u')}", key=True)  # a stale file in the way
-        p = fwd_client(ssh2, user, "-R", f"{gs('u')}:127.0.0.1:{echo_port}")
-        wait_sock(p, gs("u"), 15)  # until the listener is bound (socket replaced the stale file) or the client gave up
-        alive = p.poll() is None
+        # StreamLocalBindMask / StreamLocalBindUnlink
+        def mode_of(n):
+            rc, out, _ = ssh.run(user, f"ls -l {gs(n)} | cut -c1-10", key=True)
+            return out.strip()
+
+        for tag, extra, want in (("default", "", "srw-------"), ("0", "StreamLocalBindMask 0\n", "srwxrwxrwx"),
+                                 ("077", "StreamLocalBindMask 077\n", "srwx------"), ("0117", "StreamLocalBindMask 0117\n", "srw-rw----")):
+            conf("AllowStreamLocalForwarding yes\n" + extra)
+            clean("m")
+            p = fwd_client(ssh2, user, "-R", f"{gs('m')}:127.0.0.1:{echo_port}")
+            wait_fwd(p, gs("m"), 15)
+            got = mode_of("m")
+            stop(p)
+            step(f"cfg2_streamlocal_bindmask_{tag}", got == want, f"got={got!r} want={want!r}")
+        sudo_write(ssh, user, pw, "/tmp/sshdcfg.conf", base + "StreamLocalBindMask 08\n")
+        rc, out, err = sudo_sh(ssh, user, pw, f"{SSHD2_BIN} -t -f /tmp/sshdcfg.conf 2>&1; echo rc=\\$?")
+        step("cfg2_streamlocal_bindmask_bad_rejected", "rc=0" not in out, f"out={out.strip()[-120:]!r}")
+
+        def stale_forward(extra):
+            conf("AllowStreamLocalForwarding yes\n" + extra)
+            clean("u")
+            ssh.run(user, f"touch {gs('u')}", key=True)  # a stale file in the way
+            p = fwd_client(ssh2, user, "-R", f"{gs('u')}:127.0.0.1:{echo_port}")
+            wait_sock(p, gs("u"), 15)  # until the listener is bound (socket replaced the stale file) or the client gave up
+            alive = p.poll() is None
+            stop(p)
+            return alive
+
+        step("cfg2_streamlocal_bindunlink_default_refuses_stale", not stale_forward(""), "forward succeeded over a stale file")
+        step("cfg2_streamlocal_bindunlink_no_refuses_stale", not stale_forward("StreamLocalBindUnlink no\n"), "forward succeeded over a stale file")
+        step("cfg2_streamlocal_bindunlink_yes_replaces_stale", stale_forward("StreamLocalBindUnlink yes\n"), "forward failed with StreamLocalBindUnlink yes")
+        conf("AllowStreamLocalForwarding yes\n")
+        clean("n")
+        p = fwd_client(ssh2, user, "-R", "/tmp/sd2-no-such-dir/x.sock:127.0.0.1:%d" % echo_port)
+        until_exit(p, 4)
+        step("cfg2_streamlocal_bind_missing_dir_refused", p.poll() is not None, "forward into a missing directory was accepted")
         stop(p)
-        return alive
+        # the -R socket file goes away when the forward ends (cancel-streamlocal-forward) or the session closes
+        def gone(path, limit=15):
+            t0 = time.time()
+            while time.time() - t0 < limit:
+                if ssh.run(user, f"test ! -e {path}", key=True)[0] == 0:
+                    return True
+                time.sleep(0.25)
+            return False
 
-    step("cfg2_streamlocal_bindunlink_default_refuses_stale", not stale_forward(""), "forward succeeded over a stale file")
-    step("cfg2_streamlocal_bindunlink_no_refuses_stale", not stale_forward("StreamLocalBindUnlink no\n"), "forward succeeded over a stale file")
-    step("cfg2_streamlocal_bindunlink_yes_replaces_stale", stale_forward("StreamLocalBindUnlink yes\n"), "forward failed with StreamLocalBindUnlink yes")
-    conf("AllowStreamLocalForwarding yes\n")
-    clean("n")
-    p = fwd_client(ssh2, user, "-R", "/tmp/sd2-no-such-dir/x.sock:127.0.0.1:%d" % echo_port)
-    until_exit(p, 4)
-    step("cfg2_streamlocal_bind_missing_dir_refused", p.poll() is not None, "forward into a missing directory was accepted")
-    stop(p)
-    # the -R socket file goes away when the forward ends (cancel-streamlocal-forward) or the session closes
-    def gone(path, limit=15):
+        clean("c")
+        ctl = os.path.join(sockdir, "ctl")
+        p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('c')}:127.0.0.1:{echo_port}")
+        made = wait_sock(p, gs("c"), 20)
+        rc = subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('c')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"],
+                            capture_output=True, timeout=30).returncode
+        removed = made and gone(gs("c"))
+        still = p.poll() is None
+        stop(p)
+        step("cfg2_streamlocal_socket_removed_on_cancel", made and rc == 0 and removed and still, f"made={made} cancel_rc={rc} removed={removed} session_alive={still}")
+        clean("d")
+        p = fwd_client(ssh2, user, "-R", f"{gs('d')}:127.0.0.1:{echo_port}")
+        made = wait_sock(p, gs("d"), 20)
+        stop(p)
+        removed = made and gone(gs("d"))
+        step("cfg2_streamlocal_socket_removed_on_session_close", made and removed, f"made={made} removed={removed}")
+        # a file that is not ours (not a socket any more) is never removed
+        clean("e")
+        p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('e')}:127.0.0.1:{echo_port}")
+        made = wait_sock(p, gs("e"), 20)
+        ssh.run(user, f"rm -f {gs('e')}; echo keep > {gs('e')}", key=True)
+        subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('e')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"], capture_output=True, timeout=30)
+        time.sleep(1)
+        kept = ssh.run(user, f"cat {gs('e')}", key=True)[1].strip() == "keep"
+        stop(p)
+        clean("e")
+        step("cfg2_streamlocal_cancel_keeps_non_socket", made and kept, f"made={made} kept={kept}")
+        clean("ho")
+        p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ho')}:/tmp/sd2-no-listener.sock"))
         t0 = time.time()
-        while time.time() - t0 < limit:
-            if ssh.run(user, f"test ! -e {path}", key=True)[0] == 0:
-                return True
-            time.sleep(0.25)
-        return False
-
-    clean("c")
-    ctl = os.path.join(sockdir, "ctl")
-    p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('c')}:127.0.0.1:{echo_port}")
-    made = wait_sock(p, gs("c"), 20)
-    rc = subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('c')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"],
-                        capture_output=True, timeout=30).returncode
-    removed = made and gone(gs("c"))
-    still = p.poll() is None
-    stop(p)
-    step("cfg2_streamlocal_socket_removed_on_cancel", made and rc == 0 and removed and still, f"made={made} cancel_rc={rc} removed={removed} session_alive={still}")
-    clean("d")
-    p = fwd_client(ssh2, user, "-R", f"{gs('d')}:127.0.0.1:{echo_port}")
-    made = wait_sock(p, gs("d"), 20)
-    stop(p)
-    removed = made and gone(gs("d"))
-    step("cfg2_streamlocal_socket_removed_on_session_close", made and removed, f"made={made} removed={removed}")
-    # a file that is not ours (not a socket any more) is never removed
-    clean("e")
-    p = fwd_client(ssh2, user, "-o", "ControlMaster=yes", "-o", f"ControlPath={ctl}", "-R", f"{gs('e')}:127.0.0.1:{echo_port}")
-    made = wait_sock(p, gs("e"), 20)
-    ssh.run(user, f"rm -f {gs('e')}; echo keep > {gs('e')}", key=True)
-    subprocess.run(["ssh", "-S", ctl, "-O", "cancel", "-R", f"{gs('e')}:127.0.0.1:{echo_port}", f"{user}@{ssh2.host}"], capture_output=True, timeout=30)
-    time.sleep(1)
-    kept = ssh.run(user, f"cat {gs('e')}", key=True)[1].strip() == "keep"
-    stop(p)
-    clean("e")
-    step("cfg2_streamlocal_cancel_keeps_non_socket", made and kept, f"made={made} kept={kept}")
-    clean("ho")
-    p = errwatch(fwd_client(ssh2, user, "-L", f"{hs('ho')}:/tmp/sd2-no-listener.sock"))
-    t0 = time.time()
-    while time.time() - t0 < 15 and p.poll() is None and not os.path.exists(hs("ho")):
-        time.sleep(0.1)
-    alive = p.poll() is None  # the client must be up with its -L socket: a client that never started proves nothing
-    got = unix_exchange(hs("ho"), payload=b"x\n", want=b"x", wait=6) if alive else b""
-    err = "" if alive else errtxt(p)[-300:]
-    stop(p)
-    step("cfg2_streamlocal_direct_no_listener_closed", alive and b"x" not in got, f"alive={alive} got={got!r} err={err!r}")
-    srv.close()
-    clean("a", "b", "ha", "hb", "m", "u", "n", "ho")
+        while time.time() - t0 < 15 and p.poll() is None and not os.path.exists(hs("ho")):
+            time.sleep(0.1)
+        alive = p.poll() is None  # the client must be up with its -L socket: a client that never started proves nothing
+        got = unix_exchange(hs("ho"), payload=b"x\n", want=b"x", wait=6) if alive else b""
+        err = "" if alive else errtxt(p)[-300:]
+        stop(p)
+        step("cfg2_streamlocal_direct_no_listener_closed", alive and b"x" not in got, f"alive={alive} got={got!r} err={err!r}")
+        srv.close()
+        clean("a", "b", "ha", "hb", "m", "u", "n", "ho")
     set_keys(ssh, user, pw, pub)
     sudo_sh(ssh, user, pw, "kill $(cat /tmp/sshdcfg.pid); rm -f /tmp/sshdcfg*")
 
@@ -1992,8 +2011,35 @@ def privsep_count(ssh, user, pw):
          f"keyscan={b'ssh-' in r.stdout} listener_unchanged={same}")
 
 
+# Independent groups of cases, in run order. `--phases a,b` runs only those (runtests splits the
+# merge-queue run into parts this way, each on its own VM); no flag runs all of them. privsep_count
+# must stay the last phase of whatever runs: on a tree without per-connection processes it leaves the
+# guest without sshd.
+PHASES = [
+    ("quick", lambda ssh, u, p, t: quick(ssh, u, p)),
+    ("options", lambda ssh, u, p, t: options(ssh, u, p, t)),
+    ("forwarding", lambda ssh, u, p, t: forwarding(ssh, u, p, t)),
+    ("accounts_extra", lambda ssh, u, p, t: accounts_extra(ssh, u, p, t)),
+    ("sshdcfg", lambda ssh, u, p, t: sshdcfg(ssh, u, p, t)),
+    ("sshdcfg2", lambda ssh, u, p, t: sshdcfg2(ssh, u, p, t)),
+    ("full", lambda ssh, u, p, t: full(ssh, u, p, t)),  # only with --full
+    ("privsep_isolation", lambda ssh, u, p, t: privsep_isolation(ssh, u, p)),
+    ("privsep_hooks", lambda ssh, u, p, t: privsep_hooks(ssh, u, p, t)),
+    ("privsep_grace", lambda ssh, u, p, t: privsep_grace(ssh, u, p, t)),
+    ("privsep_stalled_monitor", lambda ssh, u, p, t: privsep_stalled_monitor(ssh, u, p)),
+    ("privsep_highfd", lambda ssh, u, p, t: privsep_highfd(ssh, u, p)),
+    ("privsep_perf", lambda ssh, u, p, t: privsep_perf(ssh, u, p, t)),
+    ("privsep_crash", lambda ssh, u, p, t: privsep_crash(ssh, u, p)),
+    ("privsep_count", lambda ssh, u, p, t: privsep_count(ssh, u, p)),
+]
+PHASE_FN = dict(PHASES)
+
+
 def main(argv):
+    global SECTIONS
     full_mode = "--full" in argv
+    if "--sections" in argv:
+        SECTIONS = set(argv[argv.index("--sections") + 1].split(","))
     user, pw = "leandro", "leandro"
     if "--user" in argv:
         user = argv[argv.index("--user") + 1]
@@ -2013,28 +2059,23 @@ def main(argv):
         if b"ssh-" in r.stdout:
             break
         time.sleep(2)
-    quick(ssh, user, pw)
-    options(ssh, user, pw, tmp)
-    forwarding(ssh, user, pw, tmp)
-    accounts_extra(ssh, user, pw, tmp)
-    sshdcfg(ssh, user, pw, tmp)
-    sshdcfg2(ssh, user, pw, tmp)
+    if not os.path.exists(ssh.key):  # options() made it first; every phase may run alone (--phases)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh.key], check=True)
     if "--only-crash" in argv:
+        for name, fn in PHASES[:6]:  # as before: the setup phases first, then only the crash case
+            fn(ssh, user, pw, tmp)
         for _ in range(int(os.environ.get("CRASH_REPEAT", "1"))):
             privsep_crash(ssh, user, pw)
         bad = [n for n, ok in RESULTS if not ok]
         print(f"SSHSMOKE summary: {len(RESULTS) - len(bad)}/{len(RESULTS)} passed" + (f"; failed: {' '.join(bad)}" if bad else ""), flush=True)
         return 0 if not bad else 1
-    if full_mode:
-        full(ssh, user, pw, tmp)
-    privsep_isolation(ssh, user, pw)
-    privsep_hooks(ssh, user, pw, tmp)
-    privsep_grace(ssh, user, pw, tmp)
-    privsep_stalled_monitor(ssh, user, pw)
-    privsep_highfd(ssh, user, pw)
-    privsep_perf(ssh, user, pw, tmp)
-    privsep_crash(ssh, user, pw)
-    privsep_count(ssh, user, pw)  # last: on a tree without per-connection processes it leaves the guest without sshd
+    chosen = argv[argv.index("--phases") + 1].split(",") if "--phases" in argv else [n for n, _ in PHASES]
+    if "--phases" in argv:  # a part on a fresh guest: the phases after options() expect the key to be installed
+        set_keys(ssh, user, pw, open(ssh.key + ".pub").read().strip())
+    for name in chosen:
+        if name == "full" and not full_mode:
+            continue
+        PHASE_FN[name](ssh, user, pw, tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     bad = [n for n, ok in RESULTS if not ok]
     print(f"SSHSMOKE summary: {len(RESULTS) - len(bad)}/{len(RESULTS)} passed"

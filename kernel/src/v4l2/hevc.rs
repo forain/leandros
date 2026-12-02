@@ -62,8 +62,9 @@ impl M2mDriver for RpiHevc {
     fn cap_formats(&self) -> &'static [(u32, &'static str)] { &FORMATS }
     fn cap_layout_for(&self, fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
         if fourcc == FOURCC_NC12 {
-            // One plane; bytesperline is the pitch between 128-byte columns.
-            (sand::col_stride(h) as u32, sand::frame_bytes(w, h) as u32, w, h)
+            // One plane; as in Linux rpivid bytesperline is stride2, the luma rows of one 128-byte column (the
+            // chroma rows follow them inside the column), which rpi-ffmpeg turns into DRM SAND128_COL_HEIGHT.
+            (sand::luma_rows(h), sand::frame_bytes(w, h) as u32, w, h)
         } else {
             let bpl = align(w, 32);
             (bpl, bpl * h * 3 / 2, w, h)

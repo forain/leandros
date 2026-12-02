@@ -689,27 +689,6 @@ build_gstreamer() {
     stage_container_port "$port" "$arch" gstreamer GStreamer GSTREAMER
 }
 
-# Function to stage FFmpeg 8.1 + V4L2 Request HEVC hwaccel (ports/ffmpeg62, aarch64 only): the
-# libavcodec.so.62 family Firefox dlopens plus ffmpeg/ffprobe. LEANDROS_FFMPEG62_REBUILD=1 forces it,
-# LEANDROS_SKIP_FFMPEG62=1 skips it (the aarch64 image then has no libavcodec.so.62).
-build_ffmpeg62() {
-    local arch="$1"
-    [[ "$arch" == aarch64 ]] || return 0
-    echo "🎬 Staging $arch FFmpeg (V4L2 Request)..."
-    if [[ "${LEANDROS_SKIP_FFMPEG62:-0}" == 1 ]]; then
-        echo "⚠️  LEANDROS_SKIP_FFMPEG62=1, skipping"
-        return 0
-    fi
-    local port="$ROOT_DIR/ports/ffmpeg62"
-    local stamp="$port/out/$arch/.stamp"
-    if [[ "${LEANDROS_FFMPEG62_REBUILD:-0}" != 1 && -f "$stamp" ]] \
-       && leandros_port_fresh "$port" "$arch"; then
-        echo "  up to date ($port/out/$arch)"
-        return 0
-    fi
-    stage_container_port "$port" "$arch" ffmpeg62 FFmpeg FFMPEG62
-}
-
 # Function to stage libflatpak (ports/libflatpak): Alpine 3.24 flatpak's libflatpak.so.0
 # + closure for cosmic-store's `flatpak` feature, plus its -dev tree merged into the
 # cross sysroot. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
@@ -1111,26 +1090,6 @@ build_leandros_install() {
     "$ROOT_DIR/userland/leandros-install/build.sh" "$arch"
 }
 
-# Function to stage e2fsprogs (ports/e2fsprogs): Alpine 3.24's e2fsck,
-# resize2fs, dumpe2fs, e2undo and mke2fs (dual-boot installer, ext4 shrink).
-# LEANDROS_E2FSPROGS_REBUILD=1 forces it, LEANDROS_SKIP_E2FSPROGS=1 skips it.
-build_e2fsprogs() {
-    local arch="$1"
-    echo "🧰 Staging $arch e2fsprogs..."
-    if [[ "${LEANDROS_SKIP_E2FSPROGS:-0}" == 1 ]]; then
-        echo "⚠️  LEANDROS_SKIP_E2FSPROGS=1, skipping"
-        return 0
-    fi
-    local port="$ROOT_DIR/ports/e2fsprogs"
-    local stamp="$port/out/$arch/.stamp"
-    if [[ "${LEANDROS_E2FSPROGS_REBUILD:-0}" != 1 && -f "$stamp" ]] \
-       && leandros_port_fresh "$port" "$arch"; then
-        echo "  up to date ($port/out/$arch)"
-        return 0
-    fi
-    stage_container_port "$port" "$arch" e2fsprogs e2fsprogs E2FSPROGS
-}
-
 # Function to build disktester — AerynOS's disks-rs end-to-end provisioning
 # driver, which is what actually exercises the block layer: sparse file, loop
 # device, GPT write, BLKPG partition sync, then mkfs.fat/mkfs.xfs on the
@@ -1295,7 +1254,7 @@ fi
 # initrd and the boot image only; the userland, the ports and the populated f2fs volumes of the copy are reused.
 for arch in "${ARCHS[@]}"; do
   if [[ "${KMOD_ONLY:-}" == "1" ]]; then
-    phase build_kernel build_kernel "$arch" || exit 1
+    phase build_kernel build_kernel "$arch"  # no `|| ...`: that context turns errexit off inside build_kernel (a failed cargo build then shipped the stale kernel with rc 0)
   else
     phase build_userland build_userland "$arch"
     phase build_doom build_doom "$arch"
@@ -1305,7 +1264,6 @@ for arch in "${ARCHS[@]}"; do
     phase build_portal build_portal "$arch"
     phase build_pipewire build_pipewire "$arch"
     phase build_gstreamer build_gstreamer "$arch"
-    phase build_ffmpeg62 build_ffmpeg62 "$arch"
     phase build_libflatpak build_libflatpak "$arch"
     phase build_alpine_pkgs build_alpine_pkgs "$arch"
     phase build_apk build_apk "$arch"
@@ -1328,7 +1286,6 @@ for arch in "${ARCHS[@]}"; do
     phase build_espctl build_espctl "$arch"
     phase build_shadowfix build_shadowfix "$arch"
     phase build_leandros_install build_leandros_install "$arch"
-    phase build_e2fsprogs build_e2fsprogs "$arch"
     phase build_disktester build_disktester "$arch"
     phase build_grep build_grep "$arch"
     phase stage_dbus_session stage_dbus_session "$arch"
