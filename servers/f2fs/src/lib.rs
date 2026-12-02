@@ -767,8 +767,8 @@ impl BlockCache {
             PROBE_MISSED => {
                 if !FSYNCBATCH_ON.load(atomic::Ordering::Relaxed) { return; }
                 if blk == 0 || blk >= self.dev_blocks { return; }
-                    // A readahead window (n > 1) must not hide the miss: the
-                    // prefetch walk (collect_all) needs every distinct block.
+                // A readahead window (n > 1) must not hide the miss: the
+                // prefetch walk (collect_all) needs every distinct block.
                 if self.nmiss >= MISS_BATCH {
                     if self.collect_all && self.extra.len() < EXTRA_MISS_MAX
                         && self.extra.last() != Some(&blk) && self.extra.try_reserve(1).is_ok() {
