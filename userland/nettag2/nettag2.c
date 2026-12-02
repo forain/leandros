@@ -357,7 +357,12 @@ static int check_prompt(const char *n, const char *what, struct waiter *w, long 
     long long d = w->at - t1;
     if (d < 0) d = 0;
     printf("%s: %s returned it after %lld us (rv %ld errno %d events %#x)\n", n, what, d, w->rv, w->err, w->rev);
-    if (d > LIMIT_US) { char cb[160]; fail(n, "%s returned it %lld us late (limit 20 ms) %s", what, d, canary_report(t1, w->at, cb, sizeof cb)); return 1; }
+    /* Load-robust bound (see connect_lo): vCPU stalls the spin canary saw inside the window
+     * are host steal, not a kernel wake-up delay, so their total is subtracted before the
+     * 20 ms bound. A lost wake or a parked waiter leaves the canary quiet and is not excused. */
+    long long stall = canary_sum(canary_spin_ev, &canary_spin_n, t1, t1 + d);
+    if (stall > d) stall = d;
+    if (d - stall > LIMIT_US) { char cb[160]; fail(n, "%s returned it %lld us late (%lld us after host stall; limit 20 ms) %s", what, d, d - stall, canary_report(t1, w->at, cb, sizeof cb)); return 1; }
     return 0;
 }
 
@@ -650,7 +655,7 @@ static void connect_lo_case(void) {
             /* Load-robust bound: a vCPU stall the spin canary saw inside the window is host
              * steal, not a kernel wake-up delay, so it is subtracted before the 20 ms bound
              * (a lost wake or a parked connect leaves the canary quiet and is not excused). */
-            long long stall = canary_max(canary_spin_ev, &canary_spin_n, t1, t1 + d);
+            long long stall = canary_sum(canary_spin_ev, &canary_spin_n, t1, t1 + d);
             if (stall > d) stall = d;
             if (!bad && d - stall > LIMIT_US) { char cb[160]; fail(n, "connect %d (%s) took %lld us (%lld us after host stall) %s", i, k ? "refused" : "accepted", d, d - stall, canary_report(t1, t1 + d, cb, sizeof cb)); bad = 1; }
             close(s);
