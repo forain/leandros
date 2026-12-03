@@ -58,7 +58,7 @@ pub(super) fn init(d: &Device) {
     let test = word("i915.pipeb_test");
     let ddb = opt("i915.ddb_test") == Some(1);
     if d.fake && opt("i915.pipeb_stub") == Some(2) { sim_register(); }
-    if d.fake && opt("i915.pipeb_stub") == Some(4) { *SIM.lock() = Some(SimState { hw: SimHw::new(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] }); }
+    if d.fake && opt("i915.pipeb_stub") == Some(4) { *SIM.lock() = Some(SimState { hw: sim_hw(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] }); }
     if test.is_none() && !ddb { return; }
     if d.fake && test.map_or(true, |t| !matches!(t, "hdmi1" | "hdmi2" | "dp1" | "dp2")) {
         ilog!("pipeb: i915.pipeb_test/ddb_test: skipped on the fake device (only hdmi1/hdmi2/dp1/dp2 run there, on the simulator)");
@@ -135,6 +135,13 @@ pub(super) fn proc_line() -> Option<String> {
     let x = EXT.try_lock()?;
     if x.ports.iter().all(|p| p.is_none()) && !x.tripped && power::refs(Dom::Pw2) == 0 { return None; }
     Some(x.proc_line(&KHw { m }, false))
+}
+
+/// SimHw whose pipe A DDB moves reach the live cursor, as `kms::ddb_reconfigure` does on hardware.
+fn sim_hw() -> SimHw {
+    let hw = SimHw::new();
+    hw.on_cursor_ddb.set(Some(|c| super::cursor::with_cur(|| super::cursor::set_ddb(super::ddb::ddb_entry(c.0, c.1)))));
+    hw
 }
 
 /// A kernel `KmsTiming` (DRM units) as the sequencer's timing.
@@ -409,7 +416,7 @@ fn sim_worker() {
 }
 
 fn sim_register() {
-    *SIM.lock() = Some(SimState { hw: SimHw::new(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] });
+    *SIM.lock() = Some(SimState { hw: sim_hw(), x: ExtPipes::new(), sinks: [None, None], cur: [None, None] });
     if crate::kenv::sched::kthread::spawn("i915-pipeb-sim", sim_worker).is_none() { ilog!("drm: pipeb sim: could not start the vblank thread"); return; }
     crate::kenv::kms::register_pipe2(&SIMPIPE);
     ilog!("drm: 2 CRTCs (pipe B: extpipe sequencer on the register simulator)");
