@@ -18189,8 +18189,8 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         return ok_reply();
     }
     if let VnodeKind::SysBlock { dev, level, .. } = kind {
-        write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0,
-                        block::sysfs_dir_ino(dev, level), 0, 0);
+        let ino = if sysclass::is_overlay_dev(dev) { sysclass::dir_id(dev, level) } else { block::sysfs_dir_ino(dev, level) };
+        write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0, ino, 0, 0);
         return ok_reply();
     }
 

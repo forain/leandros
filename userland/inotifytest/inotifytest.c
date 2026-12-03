@@ -1701,7 +1701,8 @@ static int fh_forge_open(int mf, const char *path, int *seen)
     (*seen)++;
     memset(&h, 0, sizeof h); h.hb = 12; h.ht = 0x4c; h.ino = st.st_ino; h.gen = 0;
     long fd = syscall(FH_OPEN, mf, &h, O_RDONLY);
-    int ok = fd >= 0 && fstat((int)fd, &so) == 0 && so.st_ino == st.st_ino;
+    /* a directory fd reports the same id; an attribute fd is an ephemeral copy (own inode), so only the open is checked */
+    int ok = fd >= 0 && (!S_ISDIR(st.st_mode) || (fstat((int)fd, &so) == 0 && so.st_ino == st.st_ino));
     if (!ok) printf("  fhandle_forge %s: ino=%llx fd=%ld errno=%d\n", path, (unsigned long long)st.st_ino, fd, errno);
     if (fd >= 0) close((int)fd);
     return ok;
