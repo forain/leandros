@@ -28,6 +28,8 @@ instructions (xmm = SSE, ymm = AVX2, NEON, scalar). No stack unwinding: the samp
 
 `.claude/skills/run-leandros/canvasperf.html`: 1500 gradient arcs + 40 text lines at 1900x1000
 per `requestAnimationFrame`, `console.log("CANVASPERF fps=N")` each second. Run it with
-`ffsession.py <arch> <tag> --put .claude/skills/run-leandros/canvasperf.html:/tmp/canvasperf.html
---url file:///tmp/canvasperf.html --prefs 'devtools.console.stdout.content=true;browser.download.folderList=2;browser.download.dir="/tmp";browser.download.useDownloadDir=true' --post "cat /tmp/canvasperf.txt /tmp/Downloads/canvasperf.txt"`;
-the FPS lines land in `ff.log`, and after 10 samples the page saves `/tmp/canvasperf.txt` (ten `CANVASPERF fps=N` lines and a `CANVASPERF mean=N` line) through a Blob download, so the number does not depend on stdout capture.
+`ffsession.py <arch> <tag> --put .claude/skills/run-leandros/canvasperf.html:/tmp/canvasperf.html,.claude/skills/run-leandros/canvasperf-post.sh:/tmp/canvasperf-post.sh
+--url file:///tmp/canvasperf.html --prefs 'devtools.console.stdout.content=true' --post "sh /tmp/canvasperf-post.sh"`;
+the FPS lines land in `ff.log`, and `canvasperf-post.sh` writes them to `/tmp/canvasperf.txt` in the guest
+and prints them, so they are in `post.txt` (the guest has no sed/awk: average the last 8 samples on the host).
+x86_64 KVM guest, virgl, 2026-12-03 (lane conwriters): ~7.5 fps steady (7.1-7.9; 3-6.5 in the first 5 s).
