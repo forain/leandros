@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|coreutils>
+"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|flathub|coreutils>
 
 Runs one of the virgl-COSMIC-session suites (or, for coreutils, the brush-guest
 coreutils suite) as a `host:` script of runtests.py; arch from LEANDROS_TEST_ARCH
@@ -15,6 +15,7 @@ the Mac GPU QEMU, or the box). Exit 0 iff the underlying test passes.
              dock minimize-applet entry (geometry from the panel wltrace), activated + takes keyboard input
   notifpanel notifpaneltest.py: cosmic-panel respawns the notifications applet after a non-zero exit code
              (gate); signal path, notifications<->panel handshake and socket latency are info
+  flathub    flathubtest.py: a real Flathub app (Flatseal) installed from dl.flathub.org and run in the sandbox on virgl (network)
   coreutils  coreutils-test.py against a fresh brush guest (no GPU)
 """
 import json, os, subprocess, sys, tempfile
@@ -100,6 +101,8 @@ elif name == "minimize":
     ok = run([py, f"{HERE}/minimizetest.py"]).returncode == 0
 elif name == "notifpanel":
     ok = run([py, f"{HERE}/notifpaneltest.py"]).returncode == 0
+elif name == "flathub":
+    ok = run([py, f"{HERE}/flathubtest.py", out]).returncode == 0
 elif name == "coreutils":
     env["LEANDROS_GPU"] = "none"
     env["LEANDROS_SERIAL_RAW"] = os.path.join(out, "serial-raw.txt")

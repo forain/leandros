@@ -624,6 +624,7 @@ SUITES = {
     "minimize": ["host:virglsessiontest.py minimize"],
     "notifpanel": ["host:virglsessiontest.py notifpanel"],
     "coreutils": ["host:virglsessiontest.py coreutils"],
+    "flathub": ["host:virglsessiontest.py flathub"],
     "virgl": ["host:virglsessiontest.py audio", "host:virglsessiontest.py video",
               "host:virglsessiontest.py clickmove", "host:virglsessiontest.py udevhot"],
     "blkhang": ["host:blkhangtest.py"],
