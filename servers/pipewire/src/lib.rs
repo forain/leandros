@@ -257,9 +257,7 @@ fn claim(want: u64) -> Result<(), i32> {
         if !free { return Err(-16); } // EBUSY
         if WRITER.compare_exchange(cur, want, AcqRel, Acquire).is_ok() {
             if cur != 0 {
-                pci::serial_debug("[PW] device holder pid ");
-                pci::serial_debug_hex(cur as u32);
-                pci::serial_debug(" is gone, released\n");
+                pci::serial_line(format_args!("[PW] device holder pid {:#010X} is gone, released", cur as u32));
             }
             return Ok(());
         }
@@ -425,9 +423,7 @@ fn push_spool_blocking(data: &[u8]) -> usize {
             if now.wrapping_sub(start) > 3_000_000 {
                 // Give up and drop the rest. Say so: a producer that keeps
                 // hitting this is what a "silent" audio death looks like.
-                pci::serial_debug("[PW] push blocked 3 s with no TX progress, dropping ");
-                pci::serial_debug_hex((data.len() - off) as u32);
-                pci::serial_debug(" bytes\n");
+                pci::serial_line(format_args!("[PW] push blocked 3 s with no TX progress, dropping {:#010X} bytes", (data.len() - off) as u32));
                 break;
             }
         }
@@ -775,9 +771,7 @@ pub fn handle(msg: &Message) -> Message {
                 let last = state.last_pcm_us;
                 state.last_pcm_us = now;
                 if last != 0 && now.wrapping_sub(last) > 100_000 {
-                    pci::serial_debug("[PW] producer gap ms=");
-                    pci::serial_debug_hex((now.wrapping_sub(last) / 1000) as u32);
-                    pci::serial_debug("\n");
+                    pci::serial_line(format_args!("[PW] producer gap ms={:#010X}", (now.wrapping_sub(last) / 1000) as u32));
                 }
             }
             push_spool_blocking(&msg.data[2..2 + len]);

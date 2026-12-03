@@ -29,5 +29,5 @@ instructions (xmm = SSE, ymm = AVX2, NEON, scalar). No stack unwinding: the samp
 `.claude/skills/run-leandros/canvasperf.html`: 1500 gradient arcs + 40 text lines at 1900x1000
 per `requestAnimationFrame`, `console.log("CANVASPERF fps=N")` each second. Run it with
 `ffsession.py <arch> <tag> --put .claude/skills/run-leandros/canvasperf.html:/tmp/canvasperf.html
---url file:///tmp/canvasperf.html --prefs 'devtools.console.stdout.content=true' --post "<capture above>"`;
-the FPS lines land in `ff.log`.
+--url file:///tmp/canvasperf.html --prefs 'devtools.console.stdout.content=true;browser.download.folderList=2;browser.download.dir="/tmp";browser.download.useDownloadDir=true' --post "cat /tmp/canvasperf.txt /tmp/Downloads/canvasperf.txt"`;
+the FPS lines land in `ff.log`, and after 10 samples the page saves `/tmp/canvasperf.txt` (ten `CANVASPERF fps=N` lines and a `CANVASPERF mean=N` line) through a Blob download, so the number does not depend on stdout capture.
