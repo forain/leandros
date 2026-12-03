@@ -257,17 +257,19 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
     DDB_PLANE_BLOCKS.store(plane.1 - plane.0, Ordering::Relaxed);
     DDB_PENDING.store(false, Ordering::Release);
     if NAT_WM_SET.load(Ordering::Relaxed) { for i in 0..9 { NAT_WM[i].store(wm[i], Ordering::Relaxed); } }
-    super::cursor::set_ddb(ddb_entry(cursor.0, cursor.1));
-    if let Some(c) = &cur { super::cursor::set_wm(c); }
-    let f = evade_and_cli();
-    m.w(preg(PLANE_BUF_CFG_1_A), ddb_entry(plane.0, plane.1));
-    for i in 0..WM_LEVELS { m.w(preg(PLANE_WM_1_A) + 4 * i as u32, wm[i]); }
-    m.w(preg(PLANE_WM_TRANS_1_A), wm[8]);
-    m.w(0x7017C, ddb_entry(cursor.0, cursor.1));
-    if let Some(c) = &cur { for i in 0..8 { m.w(0x70140 + 4 * i as u32, c[i]); } m.w(0x70168, c[8]); }
-    if curbase != 0 { m.w(0x70084, curbase); }
-    m.w(preg(reg::PLANE_SURF_1_A), surf);
-    irq_restore(f);
+    super::cursor::with_cur(|| {
+        super::cursor::set_ddb(ddb_entry(cursor.0, cursor.1));
+        if let Some(c) = &cur { super::cursor::set_wm(c); }
+        let f = evade_and_cli();
+        m.w(preg(PLANE_BUF_CFG_1_A), ddb_entry(plane.0, plane.1));
+        for i in 0..WM_LEVELS { m.w(preg(PLANE_WM_1_A) + 4 * i as u32, wm[i]); }
+        m.w(preg(PLANE_WM_TRANS_1_A), wm[8]);
+        m.w(0x7017C, ddb_entry(cursor.0, cursor.1));
+        if let Some(c) = &cur { for i in 0..8 { m.w(0x70140 + 4 * i as u32, c[i]); } m.w(0x70168, c[8]); }
+        if curbase != 0 { m.w(0x70084, curbase); }
+        m.w(preg(reg::PLANE_SURF_1_A), surf);
+        irq_restore(f);
+    });
     let t0 = super::now_ns();
     while super::now_ns().wrapping_sub(t0) < 50_000_000 {
         if m.r(preg(PLANE_SURFLIVE_1_A)) & !0xFFF == surf & !0xFFF && m.r(preg(PLANE_BUF_CFG_1_A)) == ddb_entry(plane.0, plane.1) { return true; }
