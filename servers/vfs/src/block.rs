@@ -659,32 +659,30 @@ fn disk_read(idx: usize, off: u64, buf: &mut [u8]) -> bool {
 
 fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
     let o = match ops() { Some(o) => o, None => return false };
-    let mut done = 0usize;
-    while done < buf.len() {
-        let abs = off + done as u64;
-        let blk = abs / DISK_BLOCK as u64;
-        let within = (abs % DISK_BLOCK as u64) as usize;
-        let left = buf.len() - done;
-        if within == 0 && left >= DISK_BLOCK {
-            // Aligned run: one multi-block write (a per-block loop cost one
-            // virtio-blk round trip, with its IRQ park, per 4 KiB).
-            let nblk = left / DISK_BLOCK;
-            if !(o.write_blocks)(idx, blk, &buf[done..done + nblk * DISK_BLOCK]) { return false; }
-            done += nblk * DISK_BLOCK;
-            continue;
-        }
-        let mut tmp = alloc::vec![0u8; DISK_BLOCK];
-        let n = (DISK_BLOCK - within).min(left);
-        if !(within == 0 && n == DISK_BLOCK) {
-            // Partial block: read-modify-write, or the untouched bytes of the
-            // block are zeroed out from under whoever owns them.
-            if !(o.read_blocks)(idx, blk, &mut tmp) { return false; }
-        }
-        tmp[within..within + n].copy_from_slice(&buf[done..done + n]);
-        if !(o.write_block)(idx, blk, &tmp) { return false; }
-        done += n;
+    if buf.is_empty() { return true; }
+    let bs = DISK_BLOCK as u64;
+    let head = (off % bs) as usize;
+    let end = off + buf.len() as u64;
+    let tail_pad = ((bs - end % bs) % bs) as usize;
+    let first = off / bs;
+    if head == 0 && tail_pad == 0 {
+        // Aligned: one multi-block write (a per-block loop cost one
+        // virtio-blk round trip, with its IRQ park, per 4 KiB).
+        return (o.write_blocks)(idx, first, buf);
     }
-    true
+    // Unaligned head and/or tail: read-modify-write only the partial first and
+    // last blocks, then write the whole span in ONE multi-block request (the
+    // head and tail used to bounce one block at a time: a read and a write
+    // each, on top of the body run).
+    let span = head + buf.len() + tail_pad;
+    let nblk = span / DISK_BLOCK;
+    let last = nblk - 1;
+    let mut v = alloc::vec![0u8; span];
+    if head != 0 && !(o.read_blocks)(idx, first, &mut v[..DISK_BLOCK]) { return false; }
+    if tail_pad != 0 && !(head != 0 && last == 0)
+        && !(o.read_blocks)(idx, first + last as u64, &mut v[last * DISK_BLOCK..]) { return false; }
+    v[head..head + buf.len()].copy_from_slice(buf);
+    (o.write_blocks)(idx, first, &v)
 }
 
 // ── Backing-file I/O (loop devices) ─────────────────────────────────────────
