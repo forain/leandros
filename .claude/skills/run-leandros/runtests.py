@@ -813,6 +813,9 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
+# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
+# virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
+GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
 
 
 # ---- failure evidence -------------------------------------------------------
@@ -1480,7 +1483,10 @@ def main(argv):
                         # an earlier self-booting script stopped our VM: boot it again
                         if not boot_and_login(arch, mode, gpu, scale, run):
                             raise RuntimeError("reboot failed")
-                    if c.startswith("host:"):
+                    if c in GPU_ONLY_CMDS and gpu == "none":
+                        r = {"rc": 0, "status": "skip", "secs": 0.0,
+                             "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                    elif c.startswith("host:"):
                         r = host_run(c, timeout, arch, scale)
                     elif c.startswith("rawline:"):
                         r = rawline_run(c, timeout, arch)
