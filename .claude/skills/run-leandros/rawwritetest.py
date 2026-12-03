@@ -22,7 +22,11 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MIB = 1024 * 1024
 SECT = {"virtio": 131072, "nvme": 98304}   # 512 B sectors: tells the extra disks apart from the base ones
 # MB/s floors per case; overridable: RAWWRITE_FLOOR_<BUS>_<ALIGNED|UNALIGNED>
-RW_FLOORS = {"virtio": {"aligned": 1.0, "unaligned": 1.0, "small": 1.0}, "nvme": {"aligned": 1.0, "unaligned": 1.0, "small": 1.0}}
+# x86_64 KVM measured 2026-12-03: virtio 32-84 / 45-99 / 2.3 (old) 6.7 (fixed); nvme 570-640 / 246-307 / 10.2 (old) 17.5 (fixed).
+# "small" separates the head/tail bounce from one span; aarch64 (TCG) floors are scaled by ARCH_SCALE.
+RW_FLOORS = {"virtio": {"aligned": 15.0, "unaligned": 15.0, "small": 4.0},
+             "nvme": {"aligned": 100.0, "unaligned": 100.0, "small": 13.0}}
+ARCH_SCALE = {"x86_64": 1.0, "aarch64": 1.0}
 OFF = 1000
 N = 16
 
@@ -95,7 +99,7 @@ def main():
                 ms = int(mm.group(1)) if mm else 0
                 mb = 4 if case == "small" else N
                 t[case] = mb * 1000.0 / ms if ms else 0.0
-                fl = float(os.environ.get(f"RAWWRITE_FLOOR_{bus.upper()}_{case.upper()}", RW_FLOORS[bus][case]))
+                fl = float(os.environ.get(f"RAWWRITE_FLOOR_{bus.upper()}_{case.upper()}", RW_FLOORS[bus][case] * ARCH_SCALE[arch]))
                 print(f"RATE {bus} {case}: {t[case]:.2f} MB/s ({ms} ms, floor {fl})")
                 check(ms > 0 and t[case] >= fl, f"{bus} {case} write >= {fl} MB/s", out)
             # data: the aligned pass wrote p1, the unaligned pass p2 at OFF -> device == exp
