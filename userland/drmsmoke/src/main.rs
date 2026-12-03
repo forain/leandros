@@ -2592,6 +2592,24 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         let nomodeset = r5.go(fd, TO) != 0 && errno() == EINVAL;
         if !report(b"MULTI_REJECTS", same_ddi && over_cdclk && edp && wm_fit && nomodeset) { failures += 1; }
 
+        // All-or-nothing: B lit and flipping to a new fb, C refused (a pixel clock over the
+        // simulated cdclk, then a flip of the dark C): the commit fails as a whole, B's flip is
+        // not queued (no event, B keeps showing what it showed) and the next B flip still works.
+        let mut cbad = Ab::new();
+        cbad.plane(32, 2, fb1, 1280, 720).light(0x102, 3, big);
+        let mut pfa = pollfd { fd, events: POLLIN, revents: 0 };
+        let r_big = cbad.go(fd, MS | FL);
+        let e_big = errno();
+        let quiet1 = poll(&mut pfa as *mut _, 1, 150) == 0;
+        let mut cdark = Ab::new();
+        cdark.plane(32, 2, fb1, 1280, 720).plane(34, 3, fb1, 1280, 720);
+        let r_dark = cdark.go(fd, FL);
+        let quiet2 = poll(&mut pfa as *mut _, 1, 150) == 0;
+        let mut bnext = Ab::new();
+        bnext.plane(32, 2, fb1, 1280, 720);
+        let still_ok = bnext.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
+        if !report(b"ATOMIC_B_OK_C_REFUSED", r_big != 0 && e_big == EINVAL && quiet1 && r_dark != 0 && quiet2 && still_ok) { failures += 1; }
+
         // B + C in ONE commit, one event per CRTC.
         let mut c = Ab::new();
         c.light(0x102, 3, blob).plane(34, 3, fb0, 1280, 720).plane(32, 2, fb1, 1280, 720);
