@@ -216,10 +216,10 @@ def phase_c():
         check("(c) rmmod mid bring-up refused (rc != 0, module still Live)",
               re.search(r"RM_RC=[1-9]", o) is not None and "LISTED=1" in o and re.search(r"^nvidia .*Live", o, re.M) is not None, o.strip()[-200:])
         for _ in range(40):
-            o = g.run("echo FIN=$(grep -ac 'bring-up finished' /proc/klog); echo POLL_END", 30)
+            o = g.run("echo FIN=$(grep -ac 'testdev: [0-9]* pass' /proc/klog); echo POLL_END", 30)
             if re.search(r"FIN=[1-9]", o):
                 break
-        o = g.run("kmodctl rmmod nvidia; echo RM_RC=$?; sleep 1; " + STAT, 120)
+        o = g.run("sleep 2; kmodctl rmmod nvidia; echo RM_RC=$?; sleep 1; " + STAT, 120)
         check("(c) rmmod after the bring-up finished works", "RM_RC=0" in o and "REGS=0" in o and not re.search(r"^nvidia ", o, re.M), o.strip()[-200:])
         log = g.log()
         check("(c) the refusal was the kernel's busy answer (gpu bring-up in progress)", "gpu bring-up in progress" in log)
