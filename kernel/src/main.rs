@@ -656,9 +656,15 @@ fn stage_cpu() -> Option<usize> {
 /// the outbox, which is then drained if the console lock is free.
 fn stage_bytes(cpu: usize, bytes: &[u8], direct: bool) {
     let mut queued = false;
+    // IRQs stay off across a line (not per byte): a task preempted between
+    // two bytes of a line let another task's bytes land on this CPU's stage
+    // mid-line (lane conwriters). Bounded to line granularity: the window is
+    // reopened after each '\n' and after every 256 bytes without one, so a
+    // huge newline-free write does not hold IRQs off for its whole length.
+    let mut f = unsafe { arch_interrupt_save() };
+    let mut run = 0usize;
     for &b in bytes {
         let tag = b as u16 | if direct { STAGE_DIRECT } else { 0 };
-        let f = unsafe { arch_interrupt_save() };
         let st = unsafe { &mut (*core::ptr::addr_of_mut!(STAGES))[cpu] };
         if st.len == 0 && b != b'\n' && PRINTK_TIME.load(core::sync::atomic::Ordering::Relaxed) {
             push_stamp(st, direct);
@@ -698,8 +704,13 @@ fn stage_bytes(cpu: usize, bytes: &[u8], direct: bool) {
                 OUTBOX_DROPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
-        unsafe { arch_interrupt_restore(f) };
+        run += 1;
+        if b == b'\n' || run >= 256 {
+            unsafe { arch_interrupt_restore(f); f = arch_interrupt_save(); }
+            run = 0;
+        }
     }
+    unsafe { arch_interrupt_restore(f) };
     if queued { console_drain_outbox(); }
 }
 
