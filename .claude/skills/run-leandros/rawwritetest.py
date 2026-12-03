@@ -26,7 +26,7 @@ SECT = {"virtio": 131072, "nvme": 98304}   # 512 B sectors: tells the extra disk
 # "small" separates the head/tail bounce from one span; aarch64 (TCG) floors are scaled by ARCH_SCALE.
 RW_FLOORS = {"virtio": {"aligned": 15.0, "unaligned": 15.0, "small": 4.0},
              "nvme": {"aligned": 100.0, "unaligned": 100.0, "small": 13.0}}
-ARCH_SCALE = {"x86_64": 1.0, "aarch64": 1.0}
+ARCH_SCALE = {"x86_64": 1.0, "aarch64": 0.4}  # aarch64 TCG 2026-12-03: virtio 46-52 / 4.2, nvme 80-90 / 9.0 (3 runs differ ~2x)
 OFF = 1000
 N = 16
 
