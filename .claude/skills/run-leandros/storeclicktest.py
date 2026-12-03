@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""storeclicktest.py <arch> <outdir>   (lane flatpakgaps: the COSMIC store's own click-to-install path)
+
+virgl boot, greeter login as leandro, flathub remote + appstream refresh (network: dl.flathub.org only), then
+`cosmic-store appstream:com.github.tchx84.Flatseal` as the session user, a real pointer click on the page's
+Install button (QMP absolute pointer; STORE_CLICK=x,y overrides the default), and the gate: Flatseal appears in
+`flatpak --user list` (installed by the store's own FlatpakTransaction), then it runs in the sandbox.
+Env: STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
+Output: <outdir>/store.out. Exit 0 iff installed through the click."""
+import imgclone
+import os, re, subprocess, sys, time
+os.environ.setdefault("LEANDROS_RUN_ID", "storeclick")
+os.environ.setdefault("LEANDROS_VNC_BASE", "5983")
+SK = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SK)
+import gstsession as g  # noqa: E402
+driver, drv, log, key, typ = g.driver, g.drv, g.log, g.key, g.typ
+
+arch, out = sys.argv[1], sys.argv[2]
+os.makedirs(out, exist_ok=True)
+FA = "com.github.tchx84.Flatseal"
+scale = driver.wait_scale(arch)
+for what, src, var in (("boot", f"leandros-limine-{arch}.img", "LEANDROS_DISK_IMAGE"),
+                       ("root", f"f2fs-data0-{arch}.img", "LEANDROS_ROOT_IMAGE")):
+    img = g.clone_path(arch, what)
+    try: os.unlink(img)
+    except OSError: pass
+    s = os.path.join(g.REPO, src)
+    if subprocess.run(["cp", "--reflink=auto", s, img], capture_output=True).returncode != 0 and \
+       subprocess.run([*imgclone.CPC, s, img], capture_output=True).returncode != 0:
+        subprocess.run(["cp", s, img], check=True)
+    os.environ[var] = img
+if drv("start", arch, "--virgl", t=900) != 0:
+    drv("stop", t=60); sys.exit("boot failed")
+if drv("login", "root", "root", str(int(60 * scale)), t=900) != 0:
+    sys.exit("serial login failed")
+ser = driver._Serial()
+R = open(f"{out}/store.out", "w")
+def sh(c, t=60):
+    o = driver.serial_run(c, timeout=t * scale, arch=arch, ser=ser)["output"]
+    o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[ *\d+\.\d+\]", l) and not re.search(r"\[(FORK|MMAP-BIG|fslock|pcache)\]", l))
+    R.write(f"### {time.strftime('%T')} {c[:200]}\n{o[-20000:]}\n"); R.flush()
+    return o
+def put(path, lines):
+    import base64
+    b = base64.b64encode(("\n".join(lines) + "\n").encode()).decode()
+    sh(f"echo {b} | base64 -d > {path}; chmod 755 {path}; wc -c < {path}", 30)
+argv = 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\\0" "\\n"'
+def have(name):
+    return any(os.path.basename(l.strip()).startswith(name) for l in sh(argv, 90).splitlines())
+def wait_for(name, pred, timeout):
+    t = time.time()
+    while time.time() - t < timeout * scale:
+        if pred(): log(f"{name}: after {time.time()-t:.0f} s"); return True
+        ser.pump(4)
+    log(f"{name}: NOT ready"); return False
+def ok(): R.close(); drv("stop", t=60)
+
+# remote + appstream, retrying until the guest resolver is up
+sh("su leandro -c 'for i in 1 2 3 4 5 6 7 8; do flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak --user update --appstream flathub > /tmp/as.out 2>&1 && break; sleep 10; done; flatpak --user remotes; tail -n 2 /tmp/as.out'", 600)
+n = sh("grep -c '<component' /home/leandro/.local/share/flatpak/appstream/flathub/*/active/appstream.xml 2>/dev/null; echo done", 60)
+wait_for("greeter", lambda: have("cosmic-greeter"), 150)
+ser.pump(4 * scale); typ("leandro"); key("ret")
+wait_for("panel", lambda: have("cosmic-panel"), 150)
+ser.pump(10 * scale)
+put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
+    "for n in cosmic-session cosmic-comp cosmic-panel; do for c in /proc/[0-9]*/comm; do",
+    "  [ \"$(cat $c 2>/dev/null)\" = \"$n\" ] || continue; d=${c%/comm}",
+    "  if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -q '^DBUS_SESSION_BUS_ADDRESS=.'; then",
+    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY)=' > /tmp/env.txt; break 2; fi",
+    "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
+sh("/tmp/cap.sh 2>&1", 90)
+put("/tmp/store.sh", ["#!/bin/sh", "set -a; . /tmp/env.txt; set +a", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
+    "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
+sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
+ser.pump(60 * scale)
+ppm = g.shot(f"{out}/probe-1.ppm")
+w, h = g.ppm_size(ppm)
+cx, cy = (int(v) for v in os.environ.get("STORE_CLICK", f"{w // 2},{h // 2}").split(","))
+log("click at", cx, cy, "of", w, h)
+g.click(cx, cy, w, h)
+ser.pump(20 * scale)
+g.shot(f"{out}/probe-2.ppm")
+if os.environ.get("STORE_PROBE"):
+    sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
+done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 900)
+sh("tail -n 25 /tmp/store.log | cut -c1-220", 30)
+sh("su leandro -c 'flatpak run --command=sh " + FA + " -c \"echo STORE_APP_RUN_OK; id -u\" 2>&1 | tail -n 3'", 300)
+ok()
+print("storeclick", "PASS" if done else "FAIL"); sys.exit(0 if done else 1)
