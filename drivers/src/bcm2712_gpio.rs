@@ -380,17 +380,20 @@ pub const fn l2_offs(k: L2Kind) -> L2Offs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum L2Id { MainIrq = 0, BscIrq = 1, CpuL2 = 2 }
+pub enum L2Id { MainIrq = 0, BscIrq = 1, CpuL2 = 2, AonIntr = 3 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct L2Desc { pub name: &'static str, pub phys: u64, pub spi: u32, pub kind: L2Kind, pub consumers: &'static str }
 
 /// The enabled l2 controllers of the D0 tree (same SPIs on C1). Physical
 /// addresses include the soc `ranges` offset (+0x10_0000_0000).
-pub const L2_CONTROLLERS: [L2Desc; 3] = [
+pub const L2_CONTROLLERS: [L2Desc; 4] = [
     L2Desc { name: "main_irq", phys: 0x10_7d50_8400, spi: 0xf4, kind: L2Kind::Level7271, consumers: "gio@0" },
     L2Desc { name: "bsc_irq", phys: 0x10_7d50_8380, spi: 0xf2, kind: L2Kind::Level7271, consumers: "ddc0@0,ddc1@1" },
     L2Desc { name: "cpu_l2_irq", phys: 0x10_7d50_3000, spi: 0xee, kind: L2Kind::Edge, consumers: "-" },
+    // `aon_intr` (brcm,bcm2711-l2-intc, `status = disabled` in the D0 tree): HDMI hpd-connected /
+    // hpd-removed at hwirq 7/8 (hdmi0) and 14/15 (hdmi1), used by `pi_kms::hotplug`.
+    L2Desc { name: "aon_intr", phys: 0x10_7d51_0600, spi: 239, kind: L2Kind::Level2711, consumers: "hdmi0/1 hpd@7,8,14,15" },
 ];
 
 /// GIC INTID of an SPI.

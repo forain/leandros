@@ -269,12 +269,22 @@ fn pb_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErr
 }
 fn pb_mode() -> Option<(u32, u32, u32)> { crate::pi_kms::crtcb::mode() }
 fn pb_frame() -> (u32, u64) { crate::pi_kms::crtcb::frame() }
-fn pb_restore() { /* lock-free hook: HDMI1 keeps its last picture; the compositor owns it */ }
+fn pb_restore() { crate::pi_kms::crtcb::restore() }
+fn pb_queue_fenced(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    let (obj, phys, w, h, pitch) = {
+        let g = FBS.lock();
+        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
+    };
+    if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
+    let off = src_y as u64 * pitch as u64 + src_x as u64 * 4;
+    crate::pi_kms::crtcb::queue_fenced(obj, phys + off, w - src_x, h - src_y, pitch, ev, ids)
+}
 
 static PIKMS_B: gpu_kms::KmsPipe = gpu_kms::KmsPipe {
     name: "pikms-b", modeset: pb_modeset, disable: pb_disable, queue: pb_queue, event: crate::pi_kms::crtcb::event,
     busy: crate::pi_kms::crtcb::busy, wait_idle: crate::pi_kms::crtcb::wait_idle, cursor: None, mode: pb_mode, dumb_ok: false,
-    queue_fenced: None, frame: Some(pb_frame), wait_frame: None, vblank_enable: Some(crate::pi_kms::crtcb::vblank_enable), console_restore: Some(pb_restore),
+    queue_fenced: Some(pb_queue_fenced), frame: Some(pb_frame), wait_frame: None, vblank_enable: Some(crate::pi_kms::crtcb::vblank_enable), console_restore: Some(pb_restore),
 };
 
 fn pb_check(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> {

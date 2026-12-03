@@ -861,3 +861,94 @@ mod crtcb {
         assert_eq!(edid_size_mm(&e[..10]), (0, 0));
     }
 }
+
+#[cfg(test)]
+mod crtcb_misc {
+    use crate::bpolicy::*;
+
+    #[test]
+    fn fenced_flip_admission() {
+        assert_eq!(fence_admit(1, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES + 1, false, false, true), Err(FenceErr::Inval));
+        assert_eq!(fence_admit(0, false, false, true), Err(FenceErr::Inval));
+        // a fenced commit already waits, or a list is still latching: EBUSY, as Linux
+        assert_eq!(fence_admit(1, true, false, true), Err(FenceErr::Busy));
+        assert_eq!(fence_admit(1, false, true, true), Err(FenceErr::Busy));
+        // a CRTC that is off has nothing to flip
+        assert_eq!(fence_admit(1, false, false, false), Err(FenceErr::NoDev));
+    }
+
+    #[test]
+    fn fence_wait_outcomes() {
+        // signalled: arm the flip
+        assert_eq!(fence_outcome(true, FenceWait::Signalled), FenceAct::Arm);
+        // the wait timed out: arm anyway (a stuck producer must not freeze the screen), flagged late
+        assert_eq!(fence_outcome(true, FenceWait::TimedOut), FenceAct::ArmLate);
+        // a signal woke the worker: wait again
+        assert_eq!(fence_outcome(true, FenceWait::Interrupted), FenceAct::Rewait);
+        // the pipe went down / the commit was cancelled meanwhile: drop it whatever the fences say
+        for w in [FenceWait::Signalled, FenceWait::TimedOut, FenceWait::Interrupted] {
+            assert_eq!(fence_outcome(false, w), FenceAct::Drop);
+        }
+    }
+
+    #[test]
+    fn console_restore_blanks_a_lit_pipe_only() {
+        assert_eq!(restore_plan(true, true), Restore::Blank);
+        assert_eq!(restore_plan(false, true), Restore::Nothing);
+        assert_eq!(restore_plan(false, false), Restore::Nothing);
+        // a lock held by the interrupted context (panic path): skip, never spin
+        assert_eq!(restore_plan(true, false), Restore::Skip);
+    }
+}
+
+#[cfg(test)]
+mod hpd_irq {
+    use crate::hpd::*;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn irq_mode_slows_the_poll_to_a_fallback_but_settles_fast() {
+        // no IRQ: the 100 ms poll
+        assert_eq!(next_wait_ns(false, false), POLL_NS);
+        assert_eq!(next_wait_ns(false, true), POLL_NS);
+        // IRQ live and nothing in flight: the slow fallback sample
+        assert_eq!(next_wait_ns(true, false), FALLBACK_POLL_NS);
+        assert!(FALLBACK_POLL_NS >= 10 * POLL_NS);
+        // a change being debounced still needs the fast cadence
+        assert_eq!(next_wait_ns(true, true), POLL_NS);
+    }
+
+    #[test]
+    fn settling_tracks_the_debounce_candidate() {
+        let mut h = Hpd::new();
+        assert!(!h.settling());
+        h.feed(true, 0);
+        assert!(!h.settling());
+        h.feed(false, 100 * MS);
+        assert!(h.settling());
+        h.feed(false, 400 * MS);
+        assert!(!h.settling());
+    }
+
+    #[test]
+    fn irq_gate_passes_a_plug_and_trips_on_a_storm() {
+        let mut g = IrqGate::new();
+        // a plug: a couple of edges
+        assert_eq!(g.feed(0, 2), GateOut::Ok);
+        assert_eq!(g.feed(500 * MS, 1), GateOut::Ok);
+        // a stuck line: hundreds within one window
+        let mut g = IrqGate::new();
+        assert_eq!(g.feed(10 * MS, IRQ_STORM_MAX), GateOut::Ok);
+        assert_eq!(g.feed(20 * MS, 1), GateOut::Storm);
+        // once tripped it stays tripped
+        assert_eq!(g.feed(10_000 * MS, 0), GateOut::Storm);
+    }
+
+    #[test]
+    fn irq_gate_window_rolls_over() {
+        let mut g = IrqGate::new();
+        for i in 0..50u64 { assert_eq!(g.feed(i * IRQ_WINDOW_NS, IRQ_STORM_MAX), GateOut::Ok); }
+    }
+}

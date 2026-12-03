@@ -88,3 +88,42 @@ pub fn match_drm(modes: &[Mode], clock_khz: u32, h: [u16; 4], v: [u16; 4], flags
 /// True when `m` is larger than the boot (adopted) mode in either dimension. Such a mode is refused
 /// (TODO pibigmode: the COSMIC greeter's wgpu dies after a modeset above the boot mode).
 pub fn larger_than_boot(m: &Mode, boot: &Mode) -> bool { m.hdisplay > boot.hdisplay || m.vdisplay > boot.vdisplay }
+
+// ---- IN_FENCE_FD fast path (`queue_fenced`) and the console hand-off ----
+
+/// Most in-fences one commit may carry (`KmsPipe::queue_fenced`).
+pub const MAX_IN_FENCES: usize = 8;
+/// How long the worker waits the fences of one flip before it arms the flip anyway.
+pub const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceErr { Inval, Busy, NoDev }
+
+/// May a fenced commit be taken? `fenced`: one already waits; `flipping`: a list is still latching.
+pub fn fence_admit(nids: usize, fenced: bool, flipping: bool, up: bool) -> Result<(), FenceErr> {
+    if nids == 0 || nids > MAX_IN_FENCES { return Err(FenceErr::Inval); }
+    if !up { return Err(FenceErr::NoDev); }
+    if fenced || flipping { return Err(FenceErr::Busy); }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceWait { Signalled, TimedOut, Interrupted }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceAct { Arm, ArmLate, Rewait, Drop }
+
+/// What the worker does once its fence wait returned. `live`: the commit is still the pending one
+/// (the pipe was not disabled / unplugged / restored meanwhile).
+pub fn fence_outcome(live: bool, w: FenceWait) -> FenceAct {
+    if !live { return FenceAct::Drop; }
+    match w { FenceWait::Signalled => FenceAct::Arm, FenceWait::TimedOut => FenceAct::ArmLate, FenceWait::Interrupted => FenceAct::Rewait }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restore { Nothing, Blank, Skip }
+
+/// `console_restore` on CRTC B: blank a lit pipe; with a lock held by the interrupted context skip.
+pub fn restore_plan(up: bool, locks_free: bool) -> Restore {
+    if !up { Restore::Nothing } else if locks_free { Restore::Blank } else { Restore::Skip }
+}
