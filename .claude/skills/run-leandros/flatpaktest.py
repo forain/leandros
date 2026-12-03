@@ -81,11 +81,8 @@ echo LIST1=\$(flatpak --user list --columns=application | tr '\n' ,)
 flatpak --user run org.leandros.Hello; echo RUN_RC=\$?
 XR=/tmp/xdg-run-1000; rm -rf \$XR; mkdir -p \$XR; chmod 700 \$XR
 export XDG_RUNTIME_DIR=\$XR
-# busybox nc has no -U (row 111: it never made a socket); dbus-daemon binds a real AF_UNIX socket at the path
-(dbus-daemon --session --nofork --address=unix:path=\$XR/wayland-0 >/tmp/nc.out 2>&1 &)
-sleep 2
-echo SOCK_OUT=\$(head -n 3 /tmp/nc.out | tr '\n' '|'); ls -l \$XR/wayland-0 2>&1
-dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
+# busybox nc has no -U (row 111: it never made a socket); xdg-dbus-proxy binds a real AF_UNIX socket at the path
+dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; (xdg-dbus-proxy \$DBUS_SESSION_BUS_ADDRESS \$XDG_RUNTIME_DIR/wayland-0 >/tmp/nc.out 2>&1 &); sleep 2; echo SOCK_OUT=\$(head -n 3 /tmp/nc.out | tr "\\n" "|"); ls -l \$XDG_RUNTIME_DIR/wayland-0 2>&1; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
 ls -l \$XR; test -S \$XR/wayland-0 && echo HOST_WAYLAND_SOCK_OK
 kill \$(jobs -p) 2>/dev/null; true
 flatpak --user uninstall -y --noninteractive org.leandros.Hello org.leandros.Probe org.leandros.Platform >/dev/null 2>&1; echo UNINSTALL_RC=\$?
