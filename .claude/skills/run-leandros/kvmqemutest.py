@@ -177,7 +177,7 @@ runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm$ACC -cpu host
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
 mon() { (echo "$1"; sleep 2) | socat - UNIX-CONNECT:mon.sock 2>&1 | tr -d '\r'; }
-lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
+lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 2>/dev/null | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
 waitn() { # $1 log, $2 min tick, $3 timeout s
   i=0; while [ $i -lt $3 ]; do n=$(lastn $1); [ -n "$n" ] && [ "$n" -ge $2 ] && return 0; sleep 2; i=$((i+2)); done; return 1; }
 rm -f mon.sock mig*.bin s*.log*
@@ -270,7 +270,7 @@ def run_mig_case(check, env):
         variants = tuple(variants[int(i)] for i in sel.split(","))
     for its, smp, rounds, acc in variants:
         tag = f"migrate its={its}" + (" dirty-ring" if acc else "")
-        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 110", "2400", "aarch64", timeout=2500, env=env)
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | grep -a -v '^rg:' | tail -n 160", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
         check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
         check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
