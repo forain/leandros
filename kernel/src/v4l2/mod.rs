@@ -52,6 +52,10 @@ pub(super) const DEV_MEDIA: u32 = 3;
 pub(super) const DEV_REQ: u32 = 4;
 pub(super) const DEV_HEVC: u32 = 5;
 pub(super) const DEV_MEDIA_HEVC: u32 = 6;
+/// Node numbers of rpi-hevc-dec, /dev/video19 + /dev/media2 as on Raspberry Pi OS: the single source for the
+/// registered paths' minors and for the media controller's topology.
+pub(super) const HEVC_VIDEO_MINOR: u32 = 19;
+pub(super) const HEVC_MEDIA_MINOR: u32 = 2;
 /// /dev/video20, rpi-hevc-stateful decoder front-end (`hevc_stateful.rs`).
 pub(super) const DEV_HEVC_SF: u32 = 7;
 /// /dev/video12, vdec-test through the streaming-decoder hook.

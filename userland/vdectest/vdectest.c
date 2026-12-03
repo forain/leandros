@@ -65,6 +65,7 @@ _Static_assert(MEDIA_IOC_REQUEST_ALLOC == 0x80047C05u, "REQUEST_ALLOC nr");
 _Static_assert(MEDIA_REQUEST_IOC_QUEUE == 0x7C80u, "REQUEST_QUEUE nr");
 
 #define CID_VDEC_PARAMS 0x00A40FF0u
+#define CID_VDEC_DYN 0x00A40FF1u
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 #define PF_VDT1 FOURCC('V', 'D', 'T', '1')
 #define PF_VDTS FOURCC('V', 'D', 'T', 'S')
@@ -600,6 +601,65 @@ static void test_stateless(void) {
     close(mfd);
 }
 
+// Dynamic-array controls as in Linux: QUERY_EXT_CTRL reports the current element count (elems) and the maximum
+// in dims[0]; G_EXT_CTRLS with a too small size fails with ENOSPC and writes the real size back.
+static int ext_one(int fd, unsigned long cmd, unsigned id, void *p, unsigned size, unsigned *err_idx) {
+    struct v4l2_ext_control ec;
+    struct v4l2_ext_controls ecs;
+    memset(&ec, 0, sizeof ec);
+    memset(&ecs, 0, sizeof ecs);
+    ec.id = id; ec.size = size; ec.ptr = p;
+    ecs.which = V4L2_CTRL_WHICH_CUR_VAL; ecs.count = 1; ecs.controls = &ec;
+    int r = ioc(fd, cmd, &ecs);
+    if (err_idx) *err_idx = ecs.error_idx;
+    return r == 0 ? (int)ec.size : (errno == ENOSPC ? -1000 - (int)ec.size : -1);
+}
+
+static void test_dynarray(void) {
+    SECTION("dynamic-array controls");
+    int fd = open("/dev/video11", O_RDWR | O_NONBLOCK);
+    CHECK(fd >= 0, "open video11");
+    if (fd < 0) return;
+    struct v4l2_query_ext_ctrl q;
+    memset(&q, 0, sizeof q);
+    q.id = CID_VDEC_DYN;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0, "QUERY_EXT_CTRL dyn");
+    CHECK(q.type == V4L2_CTRL_TYPE_U32 && q.elem_size == 4, "type %#x elem_size %u", q.type, q.elem_size);
+    CHECK((q.flags & V4L2_CTRL_FLAG_DYNAMIC_ARRAY) && (q.flags & V4L2_CTRL_FLAG_HAS_PAYLOAD), "flags %#x", q.flags);
+    CHECK(q.nr_of_dims == 1 && q.dims[0] == 64, "nr_of_dims %u dims[0] %u", q.nr_of_dims, q.dims[0]);
+    CHECK(q.elems == 1, "initial elems %u", q.elems);
+    CHECK(q.minimum == 0 && q.maximum == 0xffffffffll && q.step == 1, "element range %lld..%lld step %llu", (long long)q.minimum, (long long)q.maximum, (unsigned long long)q.step);
+    struct v4l2_query_ext_ctrl qp;
+    memset(&qp, 0, sizeof qp);
+    qp.id = CID_VDEC_PARAMS;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &qp) == 0 && qp.nr_of_dims == 0 && qp.elems == 1 && !(qp.flags & V4L2_CTRL_FLAG_DYNAMIC_ARRAY),
+          "plain compound: nr_of_dims %u elems %u flags %#x", qp.nr_of_dims, qp.elems, qp.flags);
+
+    uint32_t v[64] = { 0xdead };
+    unsigned ei = 99;
+    CHECK(ext_one(fd, VIDIOC_G_EXT_CTRLS, CID_VDEC_DYN, v, 4, &ei) == 4 && v[0] == 0, "G initial: one zero element");
+    uint32_t in[3] = { 11, 22, 33 };
+    CHECK(ext_one(fd, VIDIOC_S_EXT_CTRLS, CID_VDEC_DYN, in, 12, &ei) == 12, "S 3 elements");
+    memset(&q, 0, sizeof q);
+    q.id = CID_VDEC_DYN;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && q.elems == 3 && q.dims[0] == 64, "elems after S = %u (dims[0] %u)", q.elems, q.dims[0]);
+    ei = 99;
+    int r = ext_one(fd, VIDIOC_G_EXT_CTRLS, CID_VDEC_DYN, v, 4, &ei);
+    CHECK(r == -1000 - 12 && ei == 0, "G with size 4 -> ENOSPC, size 12 (%d), error_idx %u", r, ei);
+    memset(v, 0, sizeof v);
+    CHECK(ext_one(fd, VIDIOC_G_EXT_CTRLS, CID_VDEC_DYN, v, 12, NULL) == 12 && v[0] == 11 && v[1] == 22 && v[2] == 33, "G exact size");
+    memset(v, 0, sizeof v);
+    CHECK(ext_one(fd, VIDIOC_G_EXT_CTRLS, CID_VDEC_DYN, v, 256, NULL) == 12 && v[2] == 33 && v[3] == 0, "G larger size is shrunk to 12");
+    uint32_t big[65] = { 0 };
+    CHECK(ext_one(fd, VIDIOC_S_EXT_CTRLS, CID_VDEC_DYN, big, 65 * 4, NULL) == -1 && (errno == ERANGE || errno == EINVAL), "S beyond dims[0] fails");
+    uint32_t one[1] = { 7 };
+    CHECK(ext_one(fd, VIDIOC_S_EXT_CTRLS, CID_VDEC_DYN, one, 4, NULL) == 4, "S shrinks to one element");
+    memset(&q, 0, sizeof q);
+    q.id = CID_VDEC_DYN;
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && q.elems == 1, "elems after shrink = %u", q.elems);
+    close(fd);
+}
+
 // CREATE_BUFS on its own, and buffers outliving close.
 
 // The streaming-decoder hook (/dev/video12, what real hardware decoders use): decoupled output with one
@@ -787,6 +847,7 @@ int main(int argc, char **argv) {
     test_probe();
     test_stateful();
     test_stateless();
+    test_dynarray();
     test_stream();
     test_stream_early_capture();
     test_stream_kill();
