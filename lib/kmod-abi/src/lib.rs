@@ -103,6 +103,8 @@ impl RegKind {
     pub const FBHOLD: RegKind = RegKind(21);
     /// Late-start (handle 1) and GPU kexec-unload (handle 2) hooks in `drivers::gpu_hooks`.
     pub const GPUHOOK: RegKind = RegKind(22);
+    /// A GPU bring-up thread is running (`kapi_nv_bringup`, handle 1): `rmmod` is refused with EBUSY meanwhile.
+    pub const BRINGUP: RegKind = RegKind(23);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -586,6 +588,7 @@ pub mod sys {
         pub fn kapi_atomic_alloc(size: usize, align: usize) -> *mut u8;
         pub fn kapi_atomic_free(p: *mut u8) -> bool;
         pub fn kapi_fb_hw_hold(owner: KmodId, on: bool) -> i32;
+        pub fn kapi_nv_bringup(owner: KmodId, on: bool) -> i32;
         pub fn kapi_fb_hw_held() -> bool;
         pub fn kapi_fb_scanout_claim(owner: KmodId, open_id: u32) -> i32;
         pub fn kapi_fb_scanout_release(owner: KmodId, open_id: u32) -> i32;

@@ -232,7 +232,7 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 215;
+pub const NEXPORTS: usize = 216;
 
 #[used]
 #[link_section = ".ksymtab"]
@@ -355,6 +355,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_atomic_alloc", kapi_atomic_alloc),
     sym!("kapi_atomic_free", kapi_atomic_free),
     sym!("kapi_fb_hw_hold", kapi_fb_hw_hold),
+    sym!("kapi_nv_bringup", kapi_nv_bringup),
     sym!("kapi_fb_hw_held", kapi_fb_hw_held),
     sym!("kapi_fb_scanout_claim", kapi_fb_scanout_claim),
     sym!("kapi_fb_scanout_release", kapi_fb_scanout_release),

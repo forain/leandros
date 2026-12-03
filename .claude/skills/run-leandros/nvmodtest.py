@@ -12,6 +12,8 @@ prints "skipped" and exits 0 (not a failure).
       self-test prints `testdev: N pass, 0 fail` (the two firmware checks may fail where the GSP image is not staged), rmmod works; unload + reload 3 times: every cycle has the same N,
       registrations (/proc/modules column 3) are 0 again after each rmmod and the module is gone from the list, MemFree
       returns to its first-cycle level (no leak beyond a small tolerance), no "exit left N DMA pages owned", no Zombie.
+  (c) `nvrm.hold_ms=25000`: rmmod while the bring-up thread runs is refused (rc != 0, still Live, kernel says
+      "gpu bring-up in progress"); after `bring-up finished` rmmod works.
   whole run: no panic / oops / data abort in the console log.
 Usage: nvmodtest.py [arch]   (default x86_64)
 """
@@ -201,6 +203,32 @@ def phase_b():
         g.stop()
 
 
+def phase_c():
+    print("== (c) rmmod mid bring-up is refused with EBUSY, then works once the bring-up finished", flush=True)
+    g = Guest("c", "nvrm.testdev=1234:11e8 nvrm.hold_ms=25000", "-device edu", "c")
+    try:
+        if not g.boot():
+            fails.append("boot (c)")
+            return
+        o = g.run("kmodctl load nvidia; echo LD_RC=$?; grep -c ' nvidia$' /proc/modules; echo LD_END", 150)
+        check("(c) load", "LD_RC=0" in o, o.strip()[-160:])
+        o = g.run("kmodctl rmmod nvidia; echo RM_RC=$?; echo LISTED=$(grep -c '^nvidia ' /proc/modules); grep '^nvidia ' /proc/modules; echo RM_END", 60)
+        check("(c) rmmod mid bring-up refused (rc != 0, module still Live)",
+              re.search(r"RM_RC=[1-9]", o) is not None and "LISTED=1" in o and re.search(r"^nvidia .*Live", o, re.M) is not None, o.strip()[-200:])
+        for _ in range(40):
+            o = g.run("echo FIN=$(grep -ac 'testdev: [0-9]* pass' /proc/klog); echo POLL_END", 30)
+            if re.search(r"FIN=[1-9]", o):
+                break
+        o = g.run("sleep 2; kmodctl rmmod nvidia; echo RM_RC=$?; sleep 1; " + STAT, 120)
+        check("(c) rmmod after the bring-up finished works", "RM_RC=0" in o and "REGS=0" in o and not re.search(r"^nvidia ", o, re.M), o.strip()[-200:])
+        log = g.log()
+        check("(c) the refusal was the kernel's busy answer (gpu bring-up in progress)", "gpu bring-up in progress" in log)
+        bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|TLB shootdown unacked", l)]
+        check("(c) no Zombie / panic in the console log", not bad, "; ".join(bad[:3]))
+    finally:
+        g.stop()
+
+
 def main():
     if arch != "x86_64":
         print("skipped nvmodtest: x86_64 only (NVIDIA depends on ARCH_X86_64)")
@@ -216,6 +244,7 @@ def main():
             return 1
         phase_a()
         phase_b()
+        phase_c()
     finally:
         if not TREE_ENV:
             shutil.rmtree(VAR, ignore_errors=True)

@@ -63,6 +63,8 @@ pub fn atomic_free(p: *mut u8) -> bool { unsafe { sys::kapi_atomic_free(p) } }
 
 /// Console surface hold. Err = kernel errno (-16 another module holds it).
 pub fn fb_hw_hold(on: bool) -> Result<u32, i32> { match unsafe { sys::kapi_fb_hw_hold(owner(), on) } { n if n < 0 => Err(n), n => Ok(n as u32) } }
+/// Mark the GPU bring-up thread running (`rmmod` is refused with EBUSY while set).
+pub fn bringup_busy(on: bool) { unsafe { sys::kapi_nv_bringup(owner(), on); } }
 pub fn fb_hw_held() -> bool { unsafe { sys::kapi_fb_hw_held() } }
 pub fn fb_scanout_claim(open_id: u32) -> Result<(), i32> { match unsafe { sys::kapi_fb_scanout_claim(owner(), open_id) } { 0 => Ok(()), e => Err(e) } }
 pub fn fb_scanout_release(open_id: u32) -> Result<(), i32> { match unsafe { sys::kapi_fb_scanout_release(owner(), open_id) } { 0 => Ok(()), e => Err(e) } }
