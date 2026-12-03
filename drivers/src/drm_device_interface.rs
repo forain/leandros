@@ -3838,6 +3838,21 @@ pub fn bo_release_exported(obj: u32) {
     crate::pci::serial_debug("\n");
 }
 
+/// Take one more reference on BO object `obj` for an in-kernel importer (the
+/// V4L2 DMABUF memory of the m2m queues): the pages then outlive the exporter's
+/// handle and fd until `bo_release_exported(obj)` hands the reference back.
+/// `false` = no such live dumb/blob object (a GPU-backend object is not
+/// refcounted here and cannot be imported).
+pub fn bo_acquire_obj(obj: u32) -> bool {
+    if obj == 0 { return false; }
+    if let Some(o) = BLOB_OBJS.lock().get_mut(&obj) { o.refs = o.refs.saturating_add(1); return true; }
+    let mut dumb = DUMB_BUFFERS.lock();
+    match dumb.values_mut().find(|b| b.obj == obj && b.alias_of == 0) {
+        Some(b) => { b.refs = b.refs.saturating_add(1); true }
+        None => false,
+    }
+}
+
 /// How many blob objects are live right now. Backs
 /// `VIRTGPU_PARAM_LEANDROS_BLOB_OBJS`, which is what makes the refcount
 /// assertable from userspace at all.
