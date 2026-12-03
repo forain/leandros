@@ -54,6 +54,7 @@ echo PROBE_SYS_CLASS_BLOCK=$(ls /sys/class/block | wc -l)
 echo PROBE_SYS_DEVICES=$(ls /sys/devices | wc -l)
 echo PROBE_SYS_DEV=$(ls /sys/dev | tr '\n' ,)
 echo PROBE_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
+echo PROBE_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
 echo PROBE_SYS_CLASS_DRM=$(ls /sys/class/drm 2>&1 | wc -l)
 test -d /proc/self && echo PROBE_PROC_OK
 echo PROBE_PROC_LS=$(ls /proc | tr '\\n' ,) PID=$$ TESTD=$(test -d /proc/$$ && echo y || echo n) SELFD=$(test -d /proc/self && echo y || echo n)
@@ -83,6 +84,8 @@ flatpak --user uninstall -y --noninteractive org.leandros.Hello org.leandros.Pro
 flatpak --user remote-delete --force flatrepo >/dev/null 2>&1
 echo LIST2=[\$(flatpak --user list --columns=application | tr '\n' ,)]
 U
+echo HOST_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
+echo HOST_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
 su leandro -c "sh $T/user.sh" 2>&1
 echo FLATPAK_DONE
 '''
@@ -100,15 +103,32 @@ def main():
     out = r.get("output", "")
     print(out.strip()[-2500:])
     need = ["EXPORT_RT_RC=0", "EXPORT_APP_RC=0", "ADD_RC=0", "INSTALL_RC=0",
-            "FINISH2_RC=0", "EXPORT_APP2_RC=0", "PROBE_START uid=1000", "PROBE_INFO_OK", "PROBE_TMP_OK", "PROBE_RC=0", "PROBE_BUS_SOCKET_OK", "PROBE_DRI_DIR_OK", "FLATPAK_RUN_MARKER_OK uid=1000",
+            "FINISH2_RC=0", "EXPORT_APP2_RC=0", "PROBE_START uid=1000", "PROBE_INFO_OK", "PROBE_TMP_OK", "PROBE_RC=0", "PROBE_BUS_SOCKET_OK", "PROBE_DRI_DIR_OK", "PROBE_WAYLAND_OK", "FLATPAK_RUN_MARKER_OK uid=1000",
             "APPDATA_OK", "RUN_RC=0", "UNINSTALL_RC=0", "LIST2=[]", "FLATPAK_DONE"]
     missing = [n for n in need if n not in out]
     l1 = [l for l in out.splitlines() if l.startswith("LIST1=")]
     if not l1 or not all(a in l1[0] for a in ("org.leandros.Hello", "org.leandros.Probe", "org.leandros.Platform")):
         missing.append("LIST1")
 
+    def num(k):
+        for l in out.splitlines():
+            if l.startswith(k + "="):
+                try:
+                    return int(l.split("=", 1)[1].strip())
+                except ValueError:
+                    return -1
+        return -1
+    # per-device sysfs through the /sys/dev + /sys/devices binds: the sandbox must see the host's entries, not empty staged dirs
+    for k in ("SYS_DEV_BLOCK", "SYS_DEVICES_DEEP"):
+        h, g = num("HOST_" + k), num("PROBE_" + k)
+        if h <= 0 or g != h:
+            missing.append(f"{k} host={h} sandbox={g}")
+
     for n in need:
         print(f"flatpak-{n.split('=')[0].split(' ')[0].lower()}: {'FAIL' if n in missing else 'PASS'}")
+    for m in missing:
+        if m not in need:
+            print("flatpak-missing:", m)
     print("flatpak", "FAIL" if missing else "PASS")
     return 1 if missing else 0
 
