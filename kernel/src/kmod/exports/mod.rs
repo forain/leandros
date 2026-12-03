@@ -225,6 +225,7 @@ const _: kmod_abi::plat::sys_v3d::IrqRequestSpiFn = kapi_irq_request_spi;
 const _: kmod_abi::plat::sys_v3d::IrqLineStateFn = kapi_irq_line_state;
 const _: kmod_abi::plat::sys_plat::Rp1IrqRequestFn = kapi_rp1_irq_request;
 const _: kmod_abi::plat::sys_plat::Rp1IrqFreeFn = kapi_rp1_irq_free;
+const _: kmod_abi::plat::sys_plat::IrqRequestSpiAnyFn = kapi_irq_request_spi_any;
 const _: () = {
     assert!(mm::kmodwin::BASE as u64 == kmod_abi::layout::BASE);
     assert!(mm::kmodwin::SIZE as u64 == kmod_abi::layout::SIZE);
@@ -232,7 +233,7 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 216;
+pub const NEXPORTS: usize = 217;
 
 #[used]
 #[link_section = ".ksymtab"]
@@ -356,6 +357,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_atomic_free", kapi_atomic_free),
     sym!("kapi_fb_hw_hold", kapi_fb_hw_hold),
     sym!("kapi_nv_bringup", kapi_nv_bringup),
+    sym!("kapi_irq_request_spi_any", kapi_irq_request_spi_any),
     sym!("kapi_fb_hw_held", kapi_fb_hw_held),
     sym!("kapi_fb_scanout_claim", kapi_fb_scanout_claim),
     sym!("kapi_fb_scanout_release", kapi_fb_scanout_release),

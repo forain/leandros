@@ -917,6 +917,11 @@ fn kmodplat_checks(t: &mut T) {
     t.check(exports::kapi_rp1_irq_request(KmodId(60023), 6, true, kp_irq, 0) == -19, "rp1_irq_request off the Pi 5 -> -19");
     t.check(exports::kapi_rp1_irq_free(KmodId(60023), 6) == -19, "rp1_irq_free of an unheld source -> -19");
     t.check(exports::lookup("kapi_rp1_irq_request").is_some() && exports::lookup("kapi_rp1_irq_free").is_some(), "rp1 irq exports in KSYMTAB");
+    // SPI request for the sdhci module (any-CPU routing, independent of V3D): bad arguments refused, no Pi 5 -> -19.
+    t.check(exports::kapi_irq_request_spi_any(KmodId(0), 273, kp_irq, 0) == -22 && exports::kapi_irq_request_spi_any(KmodId(60023), 31, kp_irq, 0) == -22 && exports::kapi_irq_request_spi_any(KmodId(60023), 1020, kp_irq, 0) == -22, "irq_request_spi_any bad args -> -22");
+    #[cfg(not(all(target_arch = "aarch64", feature = "rpi5")))]
+    t.check(exports::kapi_irq_request_spi_any(KmodId(60023), 273, kp_irq, 0) == -19, "irq_request_spi_any off the Pi 5 -> -19");
+    t.check(exports::lookup("kapi_irq_request_spi_any").is_some(), "irq_request_spi_any in KSYMTAB");
 }
 
 /// L5a: the PCI / memory / entropy kapi exports, called through the KSYMTAB addresses
