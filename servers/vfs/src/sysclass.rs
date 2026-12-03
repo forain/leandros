@@ -91,7 +91,7 @@ fn split(path: &[u8]) -> Option<Split<'_>> {
 
 /// True when `path` is inside an active overlay class directory.
 pub fn is_path(path: &[u8]) -> bool {
-    is_chardir(path) || is_blkdir(path) || is_blkentry(path) || super::sysinput::is_path(path) || super::sysdrm::is_path(path) || cpu_split(path).is_some() || split(path).is_some()
+    is_chardir(path) || is_blkdir(path) || is_blkentry(path) || super::sysinput::is_path(path) || super::sysv4l::is_path(path) || super::sysdrm::is_path(path) || cpu_split(path).is_some() || split(path).is_some()
 }
 
 /// Resolve `path` to an overlay directory as `(dev, level)`.
@@ -99,6 +99,7 @@ pub fn dir(path: &[u8]) -> Option<(u16, u8)> {
     if is_chardir(path) { return Some((CHAR_DEV, LVL_CHAR)); }
     if is_blkdir(path) { return Some((BLK_DEV, LVL_BLK)); }
     if super::sysinput::is_path(path) { return super::sysinput::dir(path); }
+    if super::sysv4l::is_path(path) { return super::sysv4l::dir(path); }
     if super::sysdrm::is_path(path) { return super::sysdrm::dir(path); }
     if let Some(c) = cpu_split(path) { return cpu_dir(c); }
     let s = split(path)?;
@@ -116,6 +117,7 @@ pub fn dir(path: &[u8]) -> Option<(u16, u8)> {
 /// Read an attribute file.
 pub fn attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if super::sysinput::is_path(path) { return super::sysinput::attr(path, out); }
+    if super::sysv4l::is_path(path) { return super::sysv4l::attr(path, out); }
     if super::sysdrm::is_path(path) { return super::sysdrm::attr(path, out); }
     if let Some(c) = cpu_split(path) { return cpu_attr(c, out); }
     let s = split(path)?;
@@ -188,6 +190,7 @@ pub fn dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_LEN]) -> Opti
     if dev == CHAR_DEV { return chardir_dirent(idx, out); }
     if dev == BLK_DEV { return blkdir_dirent(idx, out); }
     if (dev >> 8) & 0xF == super::sysinput::SI_CLS { return super::sysinput::dirent(dev, level, idx, out); }
+    if (dev >> 8) & 0xF == super::sysv4l::SV_CLS { return super::sysv4l::dirent(dev, level, idx, out); }
     if (dev >> 8) & 0xF == super::sysdrm::SD_CLS { return super::sysdrm::dirent(dev, level, idx, out); }
     if (dev >> 8) & 0xF == CPU_CLS as u16 { return cpu_dirent(dev, idx, out); }
     let o = ops()?;
@@ -349,7 +352,7 @@ pub const CHAR_DEV: u16 = SC_BASE | CHAR_CLS << 8 | 0xFF;
 fn is_chardir(path: &[u8]) -> bool {
     let mut p = path;
     while p.len() > 1 && p[p.len() - 1] == b'/' { p = &p[..p.len() - 1]; }
-    p == b"/sys/dev/char" && (super::sysdrm::present() || super::sysinput::present())
+    p == b"/sys/dev/char" && (super::sysdrm::present() || super::sysinput::present() || super::sysv4l::present())
 }
 
 fn chardir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> {
@@ -359,7 +362,9 @@ fn chardir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)>
         if idx < 2 { out[..names[idx].len()].copy_from_slice(names[idx].as_bytes()); return Some((names[idx].len(), false)); }
         idx -= 2;
     }
-    super::sysinput::char_dirent(idx, out)
+    let n_input = (0..super::sysinput::MAX_N).filter(|&i| super::sysinput::char_dirent(i, &mut [0u8; NAME_LEN]).is_some()).count();
+    if idx < n_input { return super::sysinput::char_dirent(idx, out); }
+    super::sysv4l::char_dirent(idx - n_input, out)
 }
 
 // `/sys/dev/block`: `<major>:<minor>` symlinks to `../../class/block/<name>`,
@@ -429,7 +434,7 @@ pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
         out[..t.len()].copy_from_slice(&t);
         return Some(t.len());
     }
-    let t = super::sysinput::link(path)?;
+    let t = super::sysinput::link(path).or_else(|| super::sysv4l::link(path))?;
     let b = t.as_bytes();
     if b.len() > out.len() { return None; }
     out[..b.len()].copy_from_slice(b);
@@ -439,7 +444,7 @@ pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Expand generated symlinks inside `path` (all components, and the last one
 /// only when `follow`). `Ok(None)` when none is met. The result is normalised.
 pub fn expand(path: &[u8], follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, i32> {
-    if !(path.starts_with(b"/sys/dev/char/13:") || path.starts_with(b"/sys/dev/block/") || path.starts_with(b"/sys/class/input/")
+    if !(path.starts_with(b"/sys/dev/char/13:") || path.starts_with(b"/sys/dev/char/81:") || path.starts_with(b"/sys/dev/char/239:") || path.starts_with(b"/sys/dev/block/") || path.starts_with(b"/sys/class/input/")
         || path.starts_with(b"/sys/class/drm/card0") || path.starts_with(b"/sys/dev/char/226:0")) { return Ok(None); }
     let mut cur = path.to_vec();
     let mut hops = 0;
@@ -509,10 +514,11 @@ fn normalize(p: &[u8]) -> alloc::vec::Vec<u8> {
 // its roots through `dir`/`dirent`, so every directory any overlay module can
 // resolve names its own path with no per-module inverse to keep in sync.
 
-const ROOTS: [&[u8]; 13] = [
+const ROOTS: [&[u8]; 15] = [
     b"/sys/class/power_supply", b"/sys/class/backlight", b"/sys/class/leds", b"/sys/class/rtc", b"/sys/power",
     b"/sys/devices/system/cpu", b"/sys/devices/cpu", b"/sys/firmware/acpi/tables",
     b"/sys/class/drm", b"/sys/class/input", b"/sys/dev/char", b"/sys/dev/char/226:0", b"/sys/dev/block",
+    b"/sys/class/video4linux", b"/sys/class/media",
 ];
 
 // ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ pub mod block;
 pub mod sysclass;
 pub mod sysinput;
 pub mod sysdrm;
+pub mod sysv4l;
 pub mod cgroupfs;
 
 /// Open file descriptions (see the module docs): what epoll keys by.
@@ -1348,6 +1349,18 @@ pub fn dmabuf_obj_of(pid: u32, fd: usize) -> Option<u32> {
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
         Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 => Some(vmo.dmabuf_obj),
+        _ => None,
+    }
+}
+
+/// The frames and byte length behind a dma-buf fd (a borrowed dma-buf VMO), for
+/// in-kernel importers (V4L2 DMABUF memory). `None` if the fd is not one or has
+/// no guest pages (a host-only blob).
+pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>, usize)> {
+    let idx = tmpfile_owner_of(pid, fd)?;
+    let vmos = TMP_VMOS.lock();
+    match vmos[idx].as_ref() {
+        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.clone(), vmo.len)),
         _ => None,
     }
 }

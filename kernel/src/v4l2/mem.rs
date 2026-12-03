@@ -6,41 +6,67 @@
 use super::*;
 
 pub(crate) struct Mem {
+    /// Own DRM dumb object of an MMAP buffer; 0 for imported memory.
     pub handle: u32,
     pub phys: usize,
     pub order: usize,
+    /// Usable bytes: the buddy block of an own buffer, the dma-buf's frames of an import.
+    cap: usize,
+    /// DRM object whose reference an imported dma-buf keeps (0 = not an import).
+    obj: u32,
 }
 
 impl Mem {
+    /// No memory yet (a DMABUF buffer before its first QBUF, the second plane of a single-plane format).
+    pub const fn empty() -> Mem { Mem { handle: 0, phys: 0, order: 0, cap: 0, obj: 0 } }
+
+    pub fn is_empty(&self) -> bool { self.cap == 0 }
+
     /// `len` bytes of zeroed contiguous memory (rounded up to a page; the
     /// buddy block behind it is a power of two pages).
     pub fn alloc(len: usize) -> Result<Mem, isize> {
         let pages = len.div_ceil(4096).max(1);
         let d = drivers::drm_device_interface::DrmDumbBuffer::create(4096, pages as u32, 8, 0).map_err(|_| ENOMEM)?;
         match drivers::drm_device_interface::dumb_buffer_phys_order(d.handle) {
-            Some((phys, order)) => Ok(Mem { handle: d.handle, phys, order }),
+            Some((phys, order)) => Ok(Mem { handle: d.handle, phys, order, cap: 4096usize << order, obj: 0 }),
             None => { drivers::drm_device_interface::dumb_free_handle(d.handle); Err(ENOMEM) }
         }
     }
 
-    pub fn capacity(&self) -> usize { 4096usize << self.order }
+    /// Import the dma-buf `fd` of `pid` (V4L2_MEMORY_DMABUF). The frames must be one contiguous run, as
+    /// every dma-buf this kernel exports from a dumb or blob object is. The import holds a reference on
+    /// the DRM object, so the pages stay valid after the exporter closes its fd and handle.
+    pub fn import(pid: u32, fd: i32) -> Result<Mem, isize> {
+        if fd < 0 { return Err(-9); }
+        let (pages, len) = vfs::dmabuf_backing_of(pid, fd as usize).ok_or(EINVAL)?;
+        if pages.windows(2).any(|w| w[1] != w[0] + 4096) { return Err(EINVAL); }
+        let obj = vfs::dmabuf_obj_of(pid, fd as usize).ok_or(EINVAL)?;
+        if !drivers::drm_device_interface::bo_acquire_obj(obj) { return Err(EINVAL); }
+        Ok(Mem { handle: 0, phys: pages[0], order: 0, cap: len.min(pages.len() * 4096), obj })
+    }
+
+    pub fn capacity(&self) -> usize { self.cap }
 
     pub fn bytes(&self, n: usize) -> &mut [u8] {
-        let n = n.min(self.capacity());
+        let n = n.min(self.cap);
+        if n == 0 { return &mut []; }
         unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(self.phys) as *mut u8, n) }
     }
 
     /// Frames of `[0, len)` for an mmap, each pinned (+1) for the VMA.
     pub fn pin_frames(&self, len: usize) -> Result<Vec<usize>, isize> {
-        if len == 0 || len > self.capacity() { return Err(EINVAL); }
+        if len == 0 || len > self.cap || self.handle == 0 { return Err(EINVAL); }
         let frames: Vec<usize> = (0..len.div_ceil(4096)).map(|k| self.phys + k * 4096).collect();
         mm::pageref::inc_many(&frames);
         Ok(frames)
     }
 
-    /// Retire the gem handle. A dma-buf fd or a mapping that still exists
-    /// keeps the pages alive (DRM refcount / page pins).
-    pub fn release(self) { drivers::drm_device_interface::dumb_free_handle(self.handle); }
+    /// Retire the gem handle (own memory) or hand the import's reference back. A dma-buf fd or a mapping
+    /// that still exists keeps the pages alive (DRM refcount / page pins).
+    pub fn release(self) {
+        if self.handle != 0 { drivers::drm_device_interface::dumb_free_handle(self.handle); }
+        if self.obj != 0 { drivers::drm_device_interface::bo_release_exported(self.obj); }
+    }
 }
 
 /// Export the dumb object `handle` as a new dma-buf fd of `pid` (what
