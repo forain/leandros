@@ -1122,6 +1122,9 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     if !d.fake {
         if let Some((nw, nh)) = native_setup(m, w, h) { mw = nw; mh = nh; }
     }
+    // A fake device without a firmware framebuffer (aarch64 QEMU has no GOP) still gets a pipe A mode,
+    // so the hardware cursor is visible and its DDB can be checked there as on x86_64.
+    if d.fake && (mw == 0 || mh == 0) { mw = 1920; mh = 1080; }
     MODE_W.store(mw, Ordering::Release);
     MODE_H.store(mh, Ordering::Release);
     for (i, k) in ["i915.kmsdump", "i915.kmsdump2"].iter().enumerate() {
