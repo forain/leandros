@@ -19,14 +19,18 @@ use super::*;
 
 pub(crate) const CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
 pub(crate) const CID_VDEC_PARAMS: u32 = 0x00A4_0FF0;
+/// A dynamic U32 array (max 64 elements), for the dynamic-array control tests.
+pub(crate) const CID_VDEC_DYN: u32 = 0x00A4_0FF1;
 
 static CTRLS_STATEFUL: [CtrlDef; 1] = [
     CtrlDef { id: CID_MIN_BUFFERS_FOR_CAPTURE, ty: 1, name: "Minimum Number of Capture Buffers",
               min: 1, max: 32, step: 1, def: 2, flags: 0x4, elem_size: 0 },
 ];
-static CTRLS_STATELESS: [CtrlDef; 1] = [
+static CTRLS_STATELESS: [CtrlDef; 2] = [
     CtrlDef { id: CID_VDEC_PARAMS, ty: 0x100, name: "vdec-test Frame Parameters",
               min: 0, max: 255, step: 1, def: 0, flags: 0, elem_size: 16 },
+    CtrlDef { id: CID_VDEC_DYN, ty: 0x102, name: "vdec-test Dynamic Array",
+              min: 0, max: 64, step: 1, def: 0, flags: 0x800, elem_size: 4 },
 ];
 
 struct Vdec { stateless: bool }
