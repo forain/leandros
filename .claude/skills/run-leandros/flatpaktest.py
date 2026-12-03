@@ -55,6 +55,11 @@ echo PROBE_SYS_DEVICES=$(ls /sys/devices | wc -l)
 echo PROBE_SYS_DEV=$(ls /sys/dev | tr '\n' ,)
 echo PROBE_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
 echo PROBE_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
+B=$(ls /sys/dev/block | head -n 1)
+echo PROBE_BLK_ENT=$B DEVFILE=$(cat /sys/dev/block/$B/dev 2>&1 | head -n 1) SIZE=$(cat /sys/dev/block/$B/size 2>&1 | head -n 1) LINK=$(readlink /sys/dev/block/$B 2>&1)
+echo PROBE_CHAR_N=$(ls /sys/dev/char | wc -l)
+echo PROBE_DEVICES=$(ls /sys/devices | tr '\n' ,)
+ls -l /run/user/1000/ 2>&1 | head -n 8
 echo PROBE_SYS_CLASS_DRM=$(ls /sys/class/drm 2>&1 | wc -l)
 test -d /proc/self && echo PROBE_PROC_OK
 echo PROBE_PROC_LS=$(ls /proc | tr '\\n' ,) PID=$$ TESTD=$(test -d /proc/$$ && echo y || echo n) SELFD=$(test -d /proc/self && echo y || echo n)
@@ -79,11 +84,16 @@ export XDG_RUNTIME_DIR=\$XR
 (/bin/busybox.static nc -lU \$XR/wayland-0 >/dev/null 2>&1 &)
 sleep 2
 dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
+ls -l \$XR; test -S \$XR/wayland-0 && echo HOST_WAYLAND_SOCK_OK
 kill \$(jobs -p) 2>/dev/null; true
 flatpak --user uninstall -y --noninteractive org.leandros.Hello org.leandros.Probe org.leandros.Platform >/dev/null 2>&1; echo UNINSTALL_RC=\$?
 flatpak --user remote-delete --force flatrepo >/dev/null 2>&1
 echo LIST2=[\$(flatpak --user list --columns=application | tr '\n' ,)]
 U
+B=$(ls /sys/dev/block | head -n 1)
+echo HOST_BLK_ENT=$B DEVFILE=$(cat /sys/dev/block/$B/dev 2>&1 | head -n 1) SIZE=$(cat /sys/dev/block/$B/size 2>&1 | head -n 1) LINK=$(readlink /sys/dev/block/$B 2>&1)
+echo HOST_CHAR_N=$(ls /sys/dev/char | wc -l)
+echo HOST_DEVICES=$(ls /sys/devices | tr '\n' ,)
 echo HOST_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
 echo HOST_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
 su leandro -c "sh $T/user.sh" 2>&1
@@ -110,18 +120,15 @@ def main():
     if not l1 or not all(a in l1[0] for a in ("org.leandros.Hello", "org.leandros.Probe", "org.leandros.Platform")):
         missing.append("LIST1")
 
-    def num(k):
+    def val(k):
         for l in out.splitlines():
             if l.startswith(k + "="):
-                try:
-                    return int(l.split("=", 1)[1].strip())
-                except ValueError:
-                    return -1
-        return -1
-    # per-device sysfs through the /sys/dev + /sys/devices binds: the sandbox must see the host's entries, not empty staged dirs
-    for k in ("SYS_DEV_BLOCK", "SYS_DEVICES_DEEP"):
-        h, g = num("HOST_" + k), num("PROBE_" + k)
-        if h <= 0 or g != h:
+                return l.split("=", 1)[1].strip()
+        return None
+    # per-device sysfs through the /sys/dev + /sys/devices binds: the sandbox must see what the host sees, not empty staged dirs
+    for k in ("SYS_DEV_BLOCK", "SYS_DEVICES_DEEP", "CHAR_N", "BLK_ENT", "DEVICES"):
+        h, g = val("HOST_" + k), val("PROBE_" + k)
+        if h is None or g != h or (k.endswith("_N") or k.startswith("SYS_DEV")) and h in ("0", ""):
             missing.append(f"{k} host={h} sandbox={g}")
 
     for n in need:
