@@ -91,8 +91,28 @@ def main():
 
 
 def run(arch, scale):
+    def stall_dump(why):
+        """The serial login did not reach a shell: login's state is only visible from another
+        door, so list every process with its threads' stat over ssh (kernel alive) and the tail
+        of the console log."""
+        try:
+            h, pt = sshsmoke.target()
+            d = tempfile.mkdtemp(prefix="powerctl-stall-")
+            hostclean.track(d)
+            rc, out, err = sshsmoke.Ssh(h, pt, d).run(
+                "leandro", "for p in /proc/[0-9]*; do echo STALLPS $p; cat $p/cmdline $p/task/*/stat 2>/dev/null; echo; done; "
+                "cat /proc/locks 2>/dev/null; ls -l /proc/*/fd 2>/dev/null | grep -i 'utmp\\|pwd.lock\\|shadow'",
+                password="leandro", timeout=120)
+            print(f"powerctl_stall: {why} ssh rc={rc}\n{out[-12000:]}\n{err[-400:]}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"powerctl_stall: {why} dump failed: {e}", flush=True)
+        print("powerctl_stall: console tail\n" + log_since(max(0, log_size() - 3000)), flush=True)
+
     def root_login():
-        return nms.drv("login", "root", "root", str(int(120 * scale)), t=1200) == 0
+        ok = nms.drv("login", "root", "root", str(int(120 * scale)), t=1200) == 0
+        if not ok:
+            stall_dump("serial root login did not reach a shell")
+        return ok
 
     if not step("login1", root_login()):
         return
