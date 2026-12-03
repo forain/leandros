@@ -109,8 +109,8 @@ pub(super) fn init(_port: u32) {
     if cmd.split_ascii_whitespace().any(|t| t == "hevc.v4l2=0") { return; }
     m2m::register(DEV_HEVC, &DRIVER);
     // Raspberry Pi OS: /dev/video19 (rpi-hevc-dec) behind a media device.
-    register_node("/dev/video19", DEV_HEVC, VIDEO_MAJOR, 19);
-    register_node("/dev/media2", DEV_MEDIA_HEVC, MEDIA_MAJOR, 2);
+    register_node("/dev/video19", DEV_HEVC, VIDEO_MAJOR, HEVC_VIDEO_MINOR);
+    register_node("/dev/media2", DEV_MEDIA_HEVC, MEDIA_MAJOR, HEVC_MEDIA_MINOR);
     if !cmd.split_ascii_whitespace().any(|t| t == "vdec.test=1") {
         register_node("/dev/media-request", DEV_REQ, MEDIA_MAJOR, 255);
     }

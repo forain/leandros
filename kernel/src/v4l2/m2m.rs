@@ -121,7 +121,8 @@ pub(crate) trait M2mDriver: Sync {
     /// A real decoder: coded bytes in, frames out later and in display order (see [`StreamDec`]).
     fn streaming(&self) -> bool { false }
     /// A fresh decode session for one open (only called when `streaming()`).
-    fn open_stream(&self) -> Option<Box<dyn StreamDec>> { None }
+    /// An errno (negative) fails the open: EBUSY when every hardware session is taken.
+    fn open_stream(&self) -> Result<Box<dyn StreamDec>, isize> { Err(ENODEV) }
     /// First open of the node: bring hardware up. An errno (negative) fails the open.
     fn open(&self) -> Result<(), isize> { Ok(()) }
     /// A context closed or its CAPTURE buffers were freed: drop per-open decoder state.
@@ -316,7 +317,7 @@ impl Ctx {
     fn ctrl_val(&self, id: u32) -> Option<Vec<u8>> {
         if let Some((_, v)) = self.cur.iter().find(|(i, _)| *i == id) { return Some(v.clone()); }
         let d = self.drv.ctrls().iter().find(|d| d.id == id)?;
-        Some(if d.elem_size != 0 && d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0 { Vec::new() } else if d.elem_size != 0 { alloc::vec![0u8; d.elem_size as usize] } else { (d.def as i32).to_le_bytes().to_vec() })
+        Some(if d.elem_size != 0 { alloc::vec![0u8; d.elem_size as usize] } else { (d.def as i32).to_le_bytes().to_vec() })
     }
 }
 
@@ -328,8 +329,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             let open = msg_arg(msg, 4) as u32;
             let Some(Some(drv)) = DRIVERS.lock().get(dev as usize - 1).copied() else { return reply(ENODEV as i64) };
             if let Err(e) = drv.open() { return reply(e as i64); }
-            let sd = if drv.streaming() { drv.open_stream() } else { None };
-            if drv.streaming() && sd.is_none() { return reply(ENODEV as i64) }
+            let sd = if drv.streaming() { match drv.open_stream() { Ok(s) => Some(s), Err(e) => return reply(e as i64) } } else { None };
             let mut c = Ctx {
                 sd, reconf: None,
                 open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
@@ -958,15 +958,24 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             p32(&mut b, 4, d.ty);
             pstr(&mut b, 8, 32, d.name);
             if ext {
-                p64(&mut b, 40, d.min as u64);
-                p64(&mut b, 48, d.max as u64);
-                p64(&mut b, 56, d.step);
-                p64(&mut b, 64, d.def as u64);
+                let dynamic = d.elem_size != 0 && d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0;
+                // As Linux: min/max/step/def are the element range of integer arrays (0 for structs);
+                // elems is the current element count, dims[0] the capacity of a dynamic array.
+                let (emin, emax, estep) = if d.elem_size == 0 { (d.min as u64, d.max as u64, d.step) } else {
+                    match d.ty { 0x100 => (0, 0xff, 1), 0x101 => (0, 0xffff, 1), 0x102 => (0, 0xffff_ffff, 1), _ => (0, 0, 0) }
+                };
+                p64(&mut b, 40, emin);
+                p64(&mut b, 48, emax);
+                p64(&mut b, 56, estep);
+                p64(&mut b, 64, if d.elem_size == 0 { d.def as u64 } else { 0 });
                 p32(&mut b, 72, d.flags | if d.elem_size != 0 { CTRL_FLAG_HAS_PAYLOAD } else { 0 });
                 p32(&mut b, 76, d.elem_size.max(4));
-                p32(&mut b, 80, 1);
-                p32(&mut b, 84, if d.elem_size != 0 { 1 } else { 0 });
-                if d.elem_size != 0 { p32(&mut b, 88, if d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0 { d.max as u32 } else { 1 }); }
+                let elems = if dynamic {
+                    c.ctrl_val(d.id).map_or(1, |v| (v.len() / d.elem_size as usize) as u32)
+                } else { 1 };
+                p32(&mut b, 80, elems);
+                p32(&mut b, 84, if dynamic { 1 } else { 0 });
+                if dynamic { p32(&mut b, 88, d.max as u32); }
             } else {
                 p32(&mut b, 40, d.min as u32);
                 p32(&mut b, 44, d.max as u32);

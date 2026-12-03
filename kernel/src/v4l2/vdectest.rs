@@ -167,8 +167,8 @@ impl M2mDriver for VdecStream {
     fn parse(&self, _src: &[u8], _params: Option<&[u8]>) -> Option<Frame> { None }
     fn render(&self, f: &Frame, dst: &mut [u8], bpl: u32, coded_h: u32) { STATEFUL.render(f, dst, bpl, coded_h) }
     fn streaming(&self) -> bool { true }
-    fn open_stream(&self) -> Option<Box<dyn StreamDec>> {
-        Some(Box::new(FakeStream { cur: None, held: None, out: VecDeque::new(), backlog: None }))
+    fn open_stream(&self) -> Result<Box<dyn StreamDec>, isize> {
+        Ok(Box::new(FakeStream { cur: None, held: None, out: VecDeque::new(), backlog: None }))
     }
 }
 

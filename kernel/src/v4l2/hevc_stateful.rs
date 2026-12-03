@@ -336,9 +336,12 @@ impl M2mDriver for HevcDec {
     fn parse(&self, _src: &[u8], _params: Option<&[u8]>) -> Option<Frame> { None }
     fn render(&self, _f: &Frame, _dst: &mut [u8], _bpl: u32, _coded_h: u32) {}
     fn streaming(&self) -> bool { true }
-    fn open_stream(&self) -> Option<Box<dyn StreamDec>> {
-        if !ensure_hw() { return None; }
-        Some(Box::new(Session { front: Front::new(), be: HevcBe::new(), seq: None }))
+    fn open_stream(&self) -> Result<Box<dyn StreamDec>, isize> {
+        if !ensure_hw() { return Err(ENODEV); }
+        // Take a sequencer now: a third session fails its open with EBUSY instead of decoding with ERROR later.
+        let mut s = Session { front: Front::new(), be: HevcBe::new(), seq: None };
+        if s.acquire().is_none() { return Err(EBUSY); }
+        Ok(Box::new(s))
     }
 }
 
