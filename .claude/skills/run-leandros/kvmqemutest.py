@@ -276,6 +276,9 @@ def run_mig_case(check, env):
         check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
         for r in range(1, rounds + 1):
             check(f"{tag} round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
+            # reopen-after-close: the previous QEMU (and its /dev/kvm fd) is gone; the node must still exist and open
+            check(f"{tag} round {r}: /dev/kvm reopens after the previous QEMU exited",
+                  re.search(rf"ROUND {r}: devkvm: crw\S* .*/dev/kvm \| open: *\|", out) is not None, "/dev/kvm gone after close")
             check(f"{tag} round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
                   f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
 
