@@ -1691,6 +1691,43 @@ static void t_fhandle_sysfs_ids(void)
     unlink(img);
 }
 
+/* Registered ids for the non-block sysfs nodes: a handle forged from st_ino alone (the node was never
+ * passed to name_to_handle_at, so no issued-this-boot table can know it) opens the node, and an id
+ * no node owns is ESTALE. Overlay nodes (cpu, class dirs) and staged on-disk nodes are checked apart. */
+static int fh_forge_open(int mf, const char *path, int *seen)
+{
+    struct stat st, so; struct fh20 h;
+    if (stat(path, &st) != 0) return 1; /* node absent on this machine */
+    (*seen)++;
+    memset(&h, 0, sizeof h); h.hb = 12; h.ht = 0x4c; h.ino = st.st_ino; h.gen = 0;
+    long fd = syscall(FH_OPEN, mf, &h, O_RDONLY);
+    /* a directory fd reports the same id; an attribute fd is an ephemeral copy (own inode), so only the open is checked */
+    int ok = fd >= 0 && (!S_ISDIR(st.st_mode) || (fstat((int)fd, &so) == 0 && so.st_ino == st.st_ino));
+    if (!ok) printf("  fhandle_forge %s: ino=%llx fd=%ld errno=%d\n", path, (unsigned long long)st.st_ino, fd, errno);
+    if (fd >= 0) close((int)fd);
+    return ok;
+}
+static void t_fhandle_sysfs_nodes(void)
+{
+    int mf = open("/sys", O_RDONLY | O_DIRECTORY);
+    if (mf < 0) { printf("  fhandle_sysfs_nodes: skip (no /sys)\n"); return; }
+    const char *ovl[] = { "/sys/devices/system/cpu", "/sys/devices/system/cpu/online", "/sys/class/input", "/sys/class/drm",
+                          "/sys/class/drm/card0-Virtual-1", "/sys/class/drm/renderD128", "/sys/class/power_supply", "/sys/dev/char", "/sys/dev/block" };
+    const char *stg[] = { "/sys/bus/pci", "/sys/bus/pci/devices", "/sys/firmware", "/sys/fs", "/sys/class" };
+    int o = 1, g = 1, so = 0, sg = 0, i;
+    for (i = 0; i < (int)(sizeof ovl / sizeof *ovl); i++) o &= fh_forge_open(mf, ovl[i], &so);
+    for (i = 0; i < (int)(sizeof stg / sizeof *stg); i++) g &= fh_forge_open(mf, stg[i], &sg);
+    /* an id no overlay node owns */
+    struct fh20 h; memset(&h, 0, sizeof h); h.hb = 12; h.ht = 0x4c; h.ino = 0x5000ffffULL; h.gen = 0;
+    long r = syscall(FH_OPEN, mf, &h, O_RDONLY); int e = errno;
+    int est = r == -1 && e == ESTALE;
+    if (!est) printf("  fhandle_sysfs_nodes: bogus r=%ld errno=%d\n", r, e);
+    report("t_fhandle_sysfs_forged_overlay", so > 0 && o);
+    report("t_fhandle_sysfs_forged_staged", sg > 0 && g);
+    report("t_fhandle_sysfs_forged_estale", est);
+    close(mf);
+}
+
 static void t_fhandle_classes(void)
 {
     struct fh20 h; int mid;
@@ -1718,6 +1755,7 @@ static void t_fhandle_classes(void)
         report("t_fhandle_mqueue_eopnotsupp", r == -1 && e == EOPNOTSUPP);
     }
     t_fhandle_sysfs_ids();
+    t_fhandle_sysfs_nodes();
     t_sysfs_dino();
     /* sysfs (kernfs): encode and decode round-trip */
     if (stat("/sys/class/block/loop0", &sb) == 0) {
