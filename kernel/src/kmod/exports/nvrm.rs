@@ -183,6 +183,21 @@ pub extern "C" fn kapi_atomic_free(p: *mut u8) -> bool {
 
 // ── console / scanout hold ───────────────────────────────────────────────────
 
+/// The module's GPU bring-up thread starts (`on`) or has finished: while it runs `rmmod` answers EBUSY, as Linux
+/// refuses to unload a module that is still in use. 0, -19 no live module.
+#[no_mangle]
+pub extern "C" fn kapi_nv_bringup(owner: KmodId, on: bool) -> i32 {
+    let owner = gate::owner(owner);
+    if on {
+        if gate::get(owner).is_none() { return -19; }
+        registry::drop_registration(owner, RegKind::BRINGUP, 1);
+        registry::note_registration(owner, RegKind::BRINGUP, 1);
+    } else {
+        registry::drop_registration(owner, RegKind::BRINGUP, 1);
+    }
+    0
+}
+
 static HOLD_OWNER: spin::Mutex<u16> = spin::Mutex::new(0);
 static SCANOUT_OWNER: spin::Mutex<u16> = spin::Mutex::new(0);
 const HOLD_H: u64 = 1;

@@ -219,6 +219,7 @@ pub struct BootEnv<'a> {
 /// | `nvrm.nomsi=1` | do not set up MSI (expect "no interrupts" failure; bisection aid) |
 /// | `nvrm.testdev=VVVV:DDDD` | callback self-test against that PCI function (QEMU `edu` = 1234:11e8) |
 /// | `nvrm.fakegpu=VVVV:DDDD` | QEMU rehearsal: the full start sequence on that function (implies start; skips the NVIDIA-only RM calls) |
+/// | `nvrm.hold_ms=N` | with testdev: the bring-up thread idles N ms first (rmmod-refusal test window) |
 /// | `nvrm.fakehang=1\|2` | with fakegpu: hang in the adapter step (1 polling the clock, 2 without OS calls) to exercise the watchdog |
 /// | `nvrm.selftest=ce\|abi` | after `rm_init_adapter`: the in-kernel RM client self-test (`selftest`); `abi` also runs without a GPU |
 /// | `nvrm.selftest_stop=<step>`, `nvrm.selftest_skip=<step>[,...]`, `nvrm.selftest_hold=<s>`, `nvrm.selftest_loops=<n>`, `nvrm.selftest_fbphys=<hex>` | self-test controls (see `selftest`) |
@@ -244,6 +245,8 @@ pub(crate) struct Opts {
     /// Rehearsal of a hang in the adapter step: 1 = RM-like poll loop on
     /// os_get_current_tick, 2 = a loop that never calls the OS.
     pub fakehang: u32,
+    /// `nvrm.hold_ms=N` (test rehearsal): the bring-up thread idles N ms before the testdev run, a window for the rmmod refusal test.
+    pub hold_ms: u64,
     /// `nvrm.selftest`: what to run after rm_init_adapter.
     pub selftest: selftest::Mode,
 }
@@ -306,6 +309,7 @@ fn parse_opts() -> Opts {
         testdev,
         fakegpu,
         fakehang: opt_num("nvrm.fakehang").unwrap_or(0) as u32,
+        hold_ms: opt_num("nvrm.hold_ms").unwrap_or(0),
         selftest: selftest::mode_from_cmdline(),
     }
 }

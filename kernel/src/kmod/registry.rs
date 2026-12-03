@@ -148,6 +148,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::WORKQ => { super::exports::wq_release(handle); true }
         RegKind::FBHOLD => { super::exports::fbhold_release(owner, handle); true }
         RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
+        RegKind::BRINGUP => true,
         _ => false,
     }
 }
@@ -170,6 +171,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::SND => { if super::exports::snd_busy() { return Some("sound open"); } }
             RegKind::DRM | RegKind::KMS => return Some("display in use"),
             RegKind::V3D => return Some("gpu in use"),
+            RegKind::BRINGUP => return Some("gpu bring-up in progress"),
             _ => {}
         }
     }
