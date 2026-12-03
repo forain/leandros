@@ -210,11 +210,23 @@ fn show_list(s: &mut State) -> Result<(usize, bool), &'static str> {
     Ok((head, true))
 }
 
+/// True (and logs once) when `m` exceeds the boot mode: refused as an unlisted timing (pibigmode).
+pub fn refuse_bigger_than_boot(m: &Mode) -> bool {
+    static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let Some(boot) = boot_mode() else { return false };
+    if !bpolicy::larger_than_boot(m, &boot) { return false; }
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log(&format!("[pikms] mode {}x{} refused: larger than boot mode {}x{} (TODO pibigmode)\n", m.hdisplay, m.vdisplay, boot.hdisplay, boot.vdisplay));
+    }
+    true
+}
+
 /// Switch HDMI0 to `m`. Waits out a flip in flight, pauses the HDMI audio, reverts to the previous
 /// mode and then the boot mode if the new one does not come up.
 pub fn set_mode(m: &Mode) -> Result<(), String> {
     if proc::LEVEL.load(Ordering::Relaxed) < 2 { return Err(String::from("pi.kms=2 is not set")); }
     if DEAD.load(Ordering::Relaxed) { return Err(String::from("pi_kms is dead")); }
+    if refuse_bigger_than_boot(m) { return Err(String::from("mode larger than boot mode")); }
     let _serial = SERIAL.lock();
     let mut msg = MS.lock();
     let ms = msg.as_mut().ok_or_else(|| String::from("no modeset support (init failed)"))?;

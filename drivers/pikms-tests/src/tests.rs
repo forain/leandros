@@ -787,6 +787,20 @@ mod crtcb {
     fn cea(vic: u8) -> Mode { *CEA.iter().find(|m| m.vic == vic).unwrap() }
 
     #[test]
+    fn modes_larger_than_boot_are_refused() {
+        let boot = cea(16); // 1920x1080
+        assert!(!larger_than_boot(&cea(16), &boot));
+        assert!(!larger_than_boot(&cea(4), &boot)); // 1280x720
+        assert!(!larger_than_boot(&cea(1), &boot)); // 640x480
+        assert!(larger_than_boot(&cea(95), &boot)); // 3840x2160@30
+        // one dimension larger is enough
+        let mut wide = boot; wide.hdisplay = 2560;
+        assert!(larger_than_boot(&wide, &boot));
+        let mut tall = boot; tall.vdisplay = 1200;
+        assert!(larger_than_boot(&tall, &boot));
+    }
+
+    #[test]
     fn drm_round_trip() {
         let m = cea(16);
         let (c, h, v, f) = to_drm(&m);

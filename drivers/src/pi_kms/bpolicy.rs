@@ -84,3 +84,7 @@ pub fn edid_size_mm(e: &[u8]) -> (u32, u32) {
 pub fn match_drm(modes: &[Mode], clock_khz: u32, h: [u16; 4], v: [u16; 4], flags: u32) -> Option<Mode> {
     modes.iter().find(|m| to_drm(m) == (clock_khz, h, v, flags)).copied()
 }
+
+/// True when `m` is larger than the boot (adopted) mode in either dimension. Such a mode is refused
+/// (TODO pibigmode: the COSMIC greeter's wgpu dies after a modeset above the boot mode).
+pub fn larger_than_boot(m: &Mode, boot: &Mode) -> bool { m.hdisplay > boot.hdisplay || m.vdisplay > boot.vdisplay }

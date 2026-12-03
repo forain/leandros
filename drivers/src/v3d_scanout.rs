@@ -224,7 +224,11 @@ static PIKMS_CURSOR: gpu_kms::KmsCursor = gpu_kms::KmsCursor { size: crate::pi_k
 fn pa_mode(t: &gpu_kms::KmsTiming) -> Result<crate::pi_kms::timing::Mode, DriverError> {
     crate::pi_kms::bpolicy::match_drm(&crate::pi_kms::modes(), t.clock_khz, t.h, t.v, t.flags).ok_or(DriverError::InvalidParameter)
 }
-fn pa_check(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> { pa_mode(t).map(|_| ()) }
+fn pa_check(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> {
+    let m = pa_mode(t)?;
+    if crate::pi_kms::refuse_bigger_than_boot(&m) { return Err(DriverError::InvalidParameter); }
+    Ok(())
+}
 fn pa_modeset(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> {
     let m = pa_mode(t)?;
     crate::pi_kms::set_mode(&m).map_err(|_| DriverError::InvalidParameter)
