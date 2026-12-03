@@ -517,17 +517,17 @@ const ROOTS: [&[u8]; 13] = [
 
 // ---------------------------------------------------------------------------
 // Registered node ids (kernfs-like): every overlay node has an id that decodes
-// with no table. A directory is `DIR_ID_BASE + dev*8 + level`; a file or
-// symlink is `NODE_ID_BASE + (dev*8 + level)*256 + index` (its position in the
+// with no table. A directory is `DIR_ID_BASE + dev<<8 | level`; a file or
+// symlink is `NODE_ID_BASE + (dev<<8 | level)<<8 | index` (its position in the
 // parent's `dirent` listing). A node that no longer exists decodes to `None`
 // (ESTALE for open_by_handle_at).
 
 pub const DIR_ID_BASE: u64 = 0x5000_0000;
-const DIR_ID_END: u64 = DIR_ID_BASE + 0x1_0000 * 8;
+const DIR_ID_END: u64 = DIR_ID_BASE + 0x100_0000;
 pub const NODE_ID_BASE: u64 = 0x40_0000_0000;
-const NODE_ID_END: u64 = NODE_ID_BASE + 0x1_0000 * 8 * 256;
+const NODE_ID_END: u64 = NODE_ID_BASE + 0x1_0000_0000;
 
-pub fn dir_id(dev: u16, level: u8) -> u64 { DIR_ID_BASE + (dev as u64) * 8 + level as u64 }
+pub fn dir_id(dev: u16, level: u8) -> u64 { DIR_ID_BASE + ((dev as u64) << 8 | level as u64) }
 
 /// Is `id` in the id range of overlay nodes?
 pub fn is_node_ino(id: u64) -> bool {
@@ -544,7 +544,7 @@ pub fn node_id(path: &[u8]) -> Option<u64> {
     let mut name = [0u8; NAME_LEN];
     for idx in 0..256usize {
         let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
-        if &name[..n] == leaf { return Some(NODE_ID_BASE + ((d as u64) * 8 + l as u64) * 256 + idx as u64); }
+        if &name[..n] == leaf { return Some(NODE_ID_BASE + (((d as u64) << 8 | l as u64) << 8) + idx as u64); }
     }
     None
 }
@@ -567,13 +567,13 @@ pub fn node_by_id(id: u64) -> Option<alloc::vec::Vec<u8>> {
     if !is_node_ino(id) { return None; }
     if id < NODE_ID_BASE {
         let r = id - DIR_ID_BASE;
-        let (dev, level) = ((r / 8) as u16, (r % 8) as u8);
+        let (dev, level) = ((r >> 8) as u16, (r & 0xFF) as u8);
         let p = dir_path(dev, level)?;
         return if dir_or_tables(&p) == Some((dev, level)) { Some(p) } else { None };
     }
     let r = id - NODE_ID_BASE;
-    let idx = (r % 256) as usize;
-    let (dev, level) = ((r / 256 / 8) as u16, ((r / 256) % 8) as u8);
+    let idx = (r & 0xFF) as usize;
+    let (dev, level) = ((r >> 16) as u16, ((r >> 8) & 0xFF) as u8);
     let mut p = dir_path(dev, level)?;
     let mut name = [0u8; NAME_LEN];
     let (n, _) = dirent(dev, level, idx, &mut name)?;
