@@ -81,8 +81,9 @@ echo LIST1=\$(flatpak --user list --columns=application | tr '\n' ,)
 flatpak --user run org.leandros.Hello; echo RUN_RC=\$?
 XR=/tmp/xdg-run-1000; rm -rf \$XR; mkdir -p \$XR; chmod 700 \$XR
 export XDG_RUNTIME_DIR=\$XR
-(/bin/busybox.static nc -lU \$XR/wayland-0 >/dev/null 2>&1 &)
+(/bin/busybox.static nc -lU \$XR/wayland-0 >/tmp/nc.out 2>&1 &)
 sleep 2
+echo NC_OUT=\$(head -n 3 /tmp/nc.out | tr '\n' '|'); ls -l \$XR/wayland-0 2>&1; /bin/busybox.static nc 2>&1 | head -n 12
 dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
 ls -l \$XR; test -S \$XR/wayland-0 && echo HOST_WAYLAND_SOCK_OK
 kill \$(jobs -p) 2>/dev/null; true
