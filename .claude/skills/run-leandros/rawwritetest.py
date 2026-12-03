@@ -5,6 +5,7 @@ One boot with an extra virtio-blk disk (64 MiB) and an extra NVMe namespace (48 
 through the raw node (servers/vfs/src/block.rs disk_write):
   * aligned  dd bs=1M of 16 MiB          -> MB/s floor
   * unaligned dd bs=1M at byte offset 1000 (every 1 MiB write has a partial head and tail block) -> MB/s floor
+  * small    dd bs=8k of 4 MiB at byte offset 1000 (every 8 KiB write: partial head, one block, partial tail)
   * the bytes before/after the unaligned span are untouched and the span reads back exactly.
 The unaligned head/tail used to bounce one block at a time (a read and a write each); now head, body and tail go out
 as one multi-block request. Floors are per bus (RW_FLOORS), well below the measured rates, and fail a regression to a
@@ -20,8 +21,8 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MIB = 1024 * 1024
 SECT = {"virtio": 131072, "nvme": 98304}   # 512 B sectors: tells the extra disks apart from the base ones
-# (aligned MB/s, unaligned MB/s) floors; overridable: RAWWRITE_FLOOR_<BUS>_<ALIGNED|UNALIGNED>
-RW_FLOORS = {"virtio": (1.0, 1.0), "nvme": (1.0, 1.0)}
+# MB/s floors per case; overridable: RAWWRITE_FLOOR_<BUS>_<ALIGNED|UNALIGNED>
+RW_FLOORS = {"virtio": {"aligned": 1.0, "unaligned": 1.0, "small": 1.0}, "nvme": {"aligned": 1.0, "unaligned": 1.0, "small": 1.0}}
 OFF = 1000
 N = 16
 
@@ -72,6 +73,7 @@ def main():
         run(f"dd if=/dev/urandom of=/tmp/p1 bs=1M count={N} iflag=fullblock 2>&1 | tail -1; "
             f"dd if=/dev/urandom of=/tmp/p2 bs=1M count={N} iflag=fullblock 2>&1 | tail -1; "
             f"cp /tmp/p1 /tmp/exp; dd if=/tmp/p2 of=/tmp/exp bs=1M oflag=seek_bytes seek={OFF} conv=notrunc 2>&1 | tail -1; "
+            f"dd if=/tmp/p1 of=/tmp/exp bs=8k count=512 oflag=seek_bytes seek={OFF} conv=notrunc 2>&1 | tail -1; "
             "sha256sum /tmp/p1 /tmp/exp | cut -c1-16", "240")
         for bus, sect in SECT.items():
             node = run(f"for d in /sys/class/block/*; do [ \"$(cat $d/size)\" = {sect} ] && echo NODE=${{d##*/}}; done")
@@ -84,12 +86,16 @@ def main():
             for case, cmd in (
                 ("aligned", f"dd if=/tmp/p1 of={dev} bs=1M 2>&1 | tail -1"),
                 ("unaligned", f"dd if=/tmp/p2 of={dev} bs=1M oflag=seek_bytes seek={OFF} 2>&1 | tail -1"),
+                # 4 MiB in 8 KiB writes at offset 1000: each write is head + 1 block + tail (5 requests when the
+                # head and tail bounce one block at a time, 3 as one span)
+                ("small", f"dd if=/tmp/p1 of={dev} bs=8k count=512 oflag=seek_bytes seek={OFF} 2>&1 | tail -1"),
             ):
                 out = run(f"s=$(date +%s%N); {cmd}; e=$(date +%s%N); echo MS=$(( (e - s) / 1000000 ))", "300")
                 mm = re.search(r"MS=(\d+)", out)
                 ms = int(mm.group(1)) if mm else 0
-                t[case] = N * 1000.0 / ms if ms else 0.0
-                fl = float(os.environ.get(f"RAWWRITE_FLOOR_{bus.upper()}_{case.upper()}", RW_FLOORS[bus][case == "unaligned"]))
+                mb = 4 if case == "small" else N
+                t[case] = mb * 1000.0 / ms if ms else 0.0
+                fl = float(os.environ.get(f"RAWWRITE_FLOOR_{bus.upper()}_{case.upper()}", RW_FLOORS[bus][case]))
                 print(f"RATE {bus} {case}: {t[case]:.2f} MB/s ({ms} ms, floor {fl})")
                 check(ms > 0 and t[case] >= fl, f"{bus} {case} write >= {fl} MB/s", out)
             # data: the aligned pass wrote p1, the unaligned pass p2 at OFF -> device == exp
