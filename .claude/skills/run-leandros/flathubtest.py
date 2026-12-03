@@ -5,7 +5,7 @@ inside a virgl COSMIC session (lane flatpakgaps; needs the host GPU QEMU and net
 Drives flatsession.py (boot --virgl, apk add flatpak, `flatpak install --user flathub com.github.tchx84.Flatseal`,
 sandboxed command run, greeter login, GUI run with WAYLAND_DEBUG=1 for 100 s) and gates on its flat.out:
   install rc=0, in-sandbox command ran as uid 1000, the app created an xdg_toplevel and committed surfaces,
-  it was still running at the end (no EXIT), and the sandbox had /dev/dri.
+  it attached dmabuf (GPU) buffers and no wl_shm pool, it was still running at the end (no EXIT), and the sandbox had /dev/dri.
     LEANDROS_TEST_ARCH=x86_64 python3 flathubtest.py [outdir]
 """
 import os
@@ -35,6 +35,7 @@ checks = {
     "sandbox_cmd": "inside" in txt and "uid=1000" in txt,
     "toplevel": cnt("get_toplevel") > 0,
     "surface_commits": cnt("commit") > 0,
+    "gpu_buffers_only": cnt("zwp_linux_dmabuf_v1") > 0 and cnt("wl_shm.create_pool") == 0,
     "still_running": re.search(r"^EXIT=\S", txt, re.M) is None and "APPLINES" in txt,
     "dri_in_sandbox": "card" in txt.split("SANDBOX", 1)[-1][:600] or "renderD" in txt.split("SANDBOX", 1)[-1][:600],
 }
