@@ -2257,6 +2257,29 @@ unsafe fn hs_proc_dump() {
     write(1, b"\n".as_ptr() as *const c_void, 1);
 }
 
+/// Decimal value of the `key` line of /proc/i915 ("key 12345"), if present.
+unsafe fn hs_proc_u(key: &[u8]) -> Option<u64> {
+    let f = open(b"/proc/i915\0".as_ptr(), O_RDONLY);
+    if f < 0 { return None; }
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    loop {
+        let r = read(f, buf.as_mut_ptr().add(n) as *mut c_void, 8192 - n);
+        if r <= 0 { break; }
+        n += r as usize;
+        if n >= 8192 { break; }
+    }
+    close(f);
+    for line in buf[..n].split(|&c| c == b'\n') {
+        if line.len() > key.len() && line.starts_with(key) && line[key.len()] == b' ' {
+            let mut v = 0u64;
+            for &c in &line[key.len() + 1..] { if !c.is_ascii_digit() { break; } v = v * 10 + (c - b'0') as u64; }
+            return Some(v);
+        }
+    }
+    None
+}
+
 unsafe fn hs_link(fd: c_int, conn: u32) -> u64 {
     let mut ids = [0u32; 24]; let mut vals = [0u64; 24];
     let n = mc_props(fd, conn, 0xc0c0_c0c0, &mut ids, &mut vals);
@@ -2328,6 +2351,37 @@ unsafe fn hotplug_sim() -> i32 {
     print_dec(b"hs: enable go=", go as u64); print_dec(b"hs: events=", ev as u64); hs_proc_dump();
     let ok = go == 0 && ev == 0b110;
     if !report(b"HP_ENABLE_BOTH", ok && hs_proc_has(b"B DDI1/DPLL") && hs_proc_has(b"C DDI2/DPLL") && hs_proc_has(b" dp 0x06x2")) { failures += 1; }
+
+    // lane lapcursor: a cursor shown on pipe A after pipes B and C came up must write the
+    // re-planned CUR_BUF_CFG, not the single-pipe range cursor::init stored (860..891 overlapped
+    // pipe B's plane and cursor blocks: B underran and lost sync on the laptop).
+    {
+        let mut cd = DrmModeCreateDumb::default();
+        cd.width = 64; cd.height = 64; cd.bpp = 32;
+        let mut cf = DrmModeFbCmd2::default();
+        let made = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) == 0;
+        cf.width = 64; cf.height = 64; cf.pixel_format = 0x3432_5241; // ARGB8888
+        cf.handles[0] = cd.handle; cf.pitches[0] = cd.pitch;
+        let added = made && ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut cf as *mut _) == 0;
+        let mut ca = Ab::new();
+        ca.plane(31, 1, cf.fb_id, 64, 64);
+        let shown = added && ca.go(fd, 0) == 0;
+        usleep(100_000);
+        let cur = hs_proc_u(b"ddb_cursor");
+        let pl = hs_proc_u(b"ddb_plane");
+        print_dec(b"hs: ddb_cursor=", cur.unwrap_or(u64::MAX)); print_dec(b"hs: ddb_plane=", pl.unwrap_or(u64::MAX));
+        let ok = match (cur, pl) {
+            (Some(c), Some(p)) => {
+                let (cs, ce, pe) = (c & 0x7FF, (c >> 16) & 0x7FF, (p >> 16) & 0x7FF);
+                ce >= cs && ce < 860 && cs > pe
+            }
+            _ => false,
+        };
+        if !report(b"HP_CURSOR_DDB_REPLANNED", shown && ok) { failures += 1; }
+        let mut cf0 = Ab::new();
+        cf0.plane(31, 1, 0, 0, 0);
+        cf0.go(fd, 0);
+    }
 
     // DP short pulse with the link lost: retrained, link-status stays GOOD, pipe stays lit.
     let ok = fake(2, 2);
