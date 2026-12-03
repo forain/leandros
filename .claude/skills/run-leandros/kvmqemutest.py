@@ -195,6 +195,8 @@ while [ $r -le $ROUNDS ]; do
   ls -la mig$r.bin | cut -c1-60
   mon quit >/dev/null; wait
   rm -f mon.sock
+  echo "ROUND $r: devkvm: $(ls -l /dev/kvm 2>&1 | cut -c1-120) | open: $( (exec 3</dev/kvm) 2>&1 | cut -c1-120 ) | ls: $(ls /dev | tr '\n' ' ' | cut -c1-200)"
+  dmesg 2>/dev/null | grep -a 'KVM' | tail -n 4 | cut -c1-200 | while read l; do echo "ROUND $r: kmsg: $l"; done
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || { echo "ROUND $r: NO PROGRESS after restore"; ls -la s$r.log* mon.sock 2>&1 | cut -c1-120 | while read l; do echo "ROUND $r: ls: $l"; done; ps | grep -a '[q]emu-system' | cut -c1-110 | while read l; do echo "ROUND $r: ps: $l"; done; }
   # PC/PSTATE and the next two instructions of every vCPU, four times: a WFI that never wakes shows the same
