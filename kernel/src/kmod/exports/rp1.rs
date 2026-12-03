@@ -42,3 +42,26 @@ pub extern "C" fn kapi_rp1_irq_free(owner: KmodId, n: u32) -> i32 {
     #[allow(unreachable_code)]
     { let _ = (owner, n); -19 }
 }
+
+/// GIC SPI `intid` with any-CPU (1-of-N) routing, for the `sdhci` module's completion interrupt (Pi 5 only, not tied to
+/// the V3D build like `kapi_irq_request_spi`). The module keeps it for good. Line, -16 busy, -19 off the Pi 5 / owner gone,
+/// -22 bad arguments (owner 0, intid outside the SPI range 32..1020).
+#[no_mangle]
+pub extern "C" fn kapi_irq_request_spi_any(owner: KmodId, intid: u32, h: KIrqHandler, ctx: usize) -> i64 {
+    if owner.0 == 0 || !(32..1020).contains(&intid) { return -22; }
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    {
+        let (hf, hc) = match crate::kmod::lower::wrap_irq(owner, h, ctx) { Some(x) => x, None => return -19 };
+        return match drivers::irq::request_irq(drivers::irq::IrqSource::Line(intid), hf, hc) {
+            Ok(hd) => {
+                drivers::irq::line_route_any(intid);
+                crate::kmod::lower::hold_irq(owner, intid as u64, hd);
+                crate::kmod::registry::note_registration(owner, RegKind::IRQ, intid as u64);
+                intid as i64
+            }
+            Err(e) => irq_errno(e),
+        };
+    }
+    #[allow(unreachable_code)]
+    { let _ = (h, ctx); -19 }
+}

@@ -225,6 +225,7 @@ const _: kmod_abi::plat::sys_v3d::IrqRequestSpiFn = kapi_irq_request_spi;
 const _: kmod_abi::plat::sys_v3d::IrqLineStateFn = kapi_irq_line_state;
 const _: kmod_abi::plat::sys_plat::Rp1IrqRequestFn = kapi_rp1_irq_request;
 const _: kmod_abi::plat::sys_plat::Rp1IrqFreeFn = kapi_rp1_irq_free;
+const _: kmod_abi::plat::sys_plat::IrqRequestSpiAnyFn = kapi_irq_request_spi_any;
 const _: () = {
     assert!(mm::kmodwin::BASE as u64 == kmod_abi::layout::BASE);
     assert!(mm::kmodwin::SIZE as u64 == kmod_abi::layout::SIZE);
@@ -447,6 +448,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_hdmi_sink_info", kapi_hdmi_sink_info),
     sym!("kapi_rp1_irq_request", kapi_rp1_irq_request),
     sym!("kapi_rp1_irq_free", kapi_rp1_irq_free),
+    sym!("kapi_irq_request_spi_any", kapi_irq_request_spi_any),
     sym!("kapi_pi5_pins", kapi_pi5_pins),
     sym!("kapi_msi_supported", kapi_msi_supported),
     sym!("kapi_irq_free", kapi_irq_free),

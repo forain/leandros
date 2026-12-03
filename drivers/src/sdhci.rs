@@ -831,22 +831,15 @@ extern "C" fn sdhci_irq(_ctx: usize) -> crate::kenv::irq::IrqReturn {
 fn irq_arm() {
     #[cfg(feature = "rpi5")]
     {
-        if crate::kenv::IN_KMOD {
-            // The module ABI has no SPI request path yet: the module keeps the polled wait.
-            return;
-        }
         if !IRQ_ON.load(Ordering::Relaxed) {
             crate::kenv::pci::serial_debug("[sdhci] completion interrupt off (sdhci.irq=0), polling\n");
             return;
         }
-        match crate::kenv::irq::request_irq(crate::kenv::irq::IrqSource::Line(SDHCI_INTID), sdhci_irq, 0) {
-            Ok(h) => {
-                core::mem::forget(h);
-                if ROUTE_ANY.load(Ordering::Relaxed) { crate::kenv::irq::line_route_any(SDHCI_INTID); }
-                IRQ_ARMED.store(true, Ordering::Release);
-                crate::kenv::pci::serial_debug("[sdhci] completion interrupt armed (SPI 273); sdhci.irq=0 turns it off\n");
-            }
-            Err(_) => crate::kenv::pci::serial_debug("[sdhci] irq registration refused; polling only\n"),
+        if crate::kenv::irq_request_spi_any(SDHCI_INTID, ROUTE_ANY.load(Ordering::Relaxed), sdhci_irq, 0) {
+            IRQ_ARMED.store(true, Ordering::Release);
+            crate::kenv::pci::serial_debug("[sdhci] completion interrupt armed (SPI 273); sdhci.irq=0 turns it off\n");
+        } else {
+            crate::kenv::pci::serial_debug("[sdhci] irq registration refused; polling only\n");
         }
     }
 }
