@@ -62,9 +62,11 @@ impl M2mDriver for RpiHevc {
     fn cap_formats(&self) -> &'static [(u32, &'static str)] { &FORMATS }
     fn cap_layout_for(&self, fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
         if fourcc == FOURCC_NC12 {
-            // One plane; as in Linux rpivid bytesperline is stride2, the luma rows of one 128-byte column (the
-            // chroma rows follow them inside the column), which rpi-ffmpeg turns into DRM SAND128_COL_HEIGHT.
-            (sand::luma_rows(h), sand::frame_bytes(w, h) as u32, w, h)
+            // One plane. rpi-ffmpeg turns `bytesperline` into DRM SAND128_COL_HEIGHT, the rows between two
+            // columns (luma then chroma rows, so 3/2 of the luma rows), and puts the chroma plane `height * 128`
+            // bytes into a column, so the reported height is the luma rows of one column.
+            let rows = sand::luma_rows(h);
+            (rows * 3 / 2, sand::frame_bytes(w, h) as u32, w, rows)
         } else {
             let bpl = align(w, 32);
             (bpl, bpl * h * 3 / 2, w, h)
