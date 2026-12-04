@@ -86,3 +86,51 @@ mod tests {
         assert!(!overlaps((5, 5), (0, 10)));
     }
 }
+
+/// skl_compute_plane_wm + skl_allocate_plane_ddb's level check, for one
+/// linear (not X/Y-tiled, not rotated, unscaled) 4-byte-per-pixel plane on
+/// display version 9 without IPC: levels 0..7 then WM_TRANS (off: gen9 has
+/// a transition WM only with IPC). `clk` pixel rate kHz, `ddb` the plane's
+/// DDB blocks. Fixed16 math as Linux's (values * 65536).
+pub fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    const CPP: u64 = 4;
+    const BLK: u64 = 512;
+    let mut out = [0u32; 9];
+    if clk == 0 || htot == 0 || ddb == 0 { return out; }
+    let htot = htot as u64;
+    let bytes_per_line = width as u64 * CPP;
+    // Linear: DIV_ROUND_UP(bytes, 512) + 1.
+    let pbpl = (bytes_per_line + BLK - 1) / BLK + 1;
+    let linetime_us = (htot * 1000 + clk - 1) / clk;
+    for level in 0..8 {
+        let latency = lat[level] as u64;
+        if latency == 0 { break; }
+        // skl_wm_method1: latency * rate * cpp / (1000 * 512), fixed16.
+        let m1 = (latency * clk * CPP << 16) / (1000 * BLK);
+        // skl_wm_method2: DIV_ROUND_UP(latency * rate, htotal * 1000) * pbpl.
+        let m2 = ((latency * clk + htot * 1000 - 1) / (htot * 1000)) * (pbpl << 16);
+        let sel = if CPP * htot / BLK < 1 && bytes_per_line / BLK < 1 { m2 }
+                  else if latency >= linetime_us { m1.min(m2) } // display version 9
+                  else { m1 };
+        let mut blocks = ((sel + 0xFFFF) >> 16) + 1;
+        if level >= 1 { blocks += 1; } // Display WA #1126 (not Y-tiled)
+        let lines = (sel + (pbpl << 16) - 1) / (pbpl << 16);
+        let min_ddb = blocks + (blocks + 9) / 10;
+        // Bspec: lines <= 31; a level must fit the DDB (else it and every
+        // level above are disabled).
+        if lines > 31 || min_ddb > ddb as u64 || blocks > 0x3FF { break; }
+        out[level] = 1 << 31 | (lines as u32) << 14 | blocks as u32;
+    }
+    out
+}
+
+/// The cursor's own watermarks (skl_compute_wm for the cursor plane): a
+/// `size`-wide ARGB8888 linear cursor against its `ddb` blocks, with every
+/// level above the lowest the pipe's plane (`plane_levels` enabled levels)
+/// has disabled, as Linux enables a level only if all planes fit it.
+pub fn cursor_wm(lat: &[u32; 8], clk: u64, htot: u32, size: u32, ddb: u32, plane_levels: usize) -> [u32; 9] {
+    let mut w = skl_plane_wm(lat, clk, htot, size, ddb);
+    let n = (0..8).take_while(|&i| w[i] >> 31 != 0).count().min(plane_levels);
+    for v in w[n..].iter_mut() { *v = 0; }
+    w
+}

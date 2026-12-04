@@ -1472,3 +1472,9 @@ mod reloc_tests {
         assert!(check_execbuf(&e, None, &ok).is_ok());
     }
 }
+
+#[path = "../../src/i915/flipq.rs"]
+pub mod flipq;
+
+#[cfg(test)]
+mod wm_tests;

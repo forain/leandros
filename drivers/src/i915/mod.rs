@@ -92,6 +92,7 @@ mod exec;
 mod kms;
 mod rps;
 pub use rps::proc_text;
+mod flipq;
 mod vblank;
 mod cursor;
 mod outputs;
