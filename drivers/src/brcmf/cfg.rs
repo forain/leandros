@@ -1711,6 +1711,16 @@ impl<F: Fwil> Brcmf<F> {
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }
+        if let (Err(JoinFail::Assoc { .. }), Some(b)) = (&r, self.pmksa_used) {
+            // The firmware's PMKID association was refused: forget the PMKSA and join again with a
+            // full SAE exchange (pmksa_used is cleared, so this recursion happens once).
+            self.pmksa.retain(|p| p.bssid != b);
+            self.pmksa_used = None;
+            let _ = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+            self.log("join: PMKSA association refused; joining again with a full SAE exchange");
+            self.host = None;
+            return self.join(req, obs, timeout_ms);
+        }
         if let (Err(JoinFail::Handshake { .. }), Some(b)) = (&r, self.pmksa_used) {
             // The cached PMK did not carry the handshake: forget it and the firmware's PMKID.
             self.pmksa.retain(|p| p.bssid != b);

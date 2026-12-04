@@ -1188,6 +1188,23 @@ fn sae_join_ignores_the_stale_disassoc_before_ext_auth_req() {
 }
 
 #[test]
+fn sae_pmksa_assoc_failure_falls_back_to_a_full_exchange() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, _s) = sae_ap_setup(true, pw, own);
+    let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req(), &mut NoObserver, 300);
+    assert_eq!(d.pmksa_count(), 1);
+    // Reuse attempt: the firmware's PMKID association is refused (SET_SSID status 1, as on the Pi).
+    // The driver drops the PMKSA and joins again with a full exchange.
+    d.fw.on("join", vec![evf(ev::SET_SSID, 1, 0, 0, &[])]);
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &auth_status(1, AP, SSID, &[0; 16]))]);
+    let _ = d.join(req(), &mut NoObserver, 300);
+    let joins = d.fw.calls.iter().filter(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).count();
+    assert_eq!(joins, 3, "initial join, refused PMKSA join, full-exchange join");
+}
+
+#[test]
 fn sae_mfp_required_while_down_knob() {
     let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
     let mfp2 = |c: &Call| matches!(c, Call::IovarSet(n, v) if n == "mfp" && v[..] == 2u32.to_le_bytes());
