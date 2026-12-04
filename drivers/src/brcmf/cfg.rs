@@ -579,6 +579,45 @@ impl JoinOpts {
     }
 }
 
+/// `BRCMF_VNDR_IE_ASSOCREQ_FLAG`: the element goes into every (re)association request.
+pub const VNDR_IE_ASSOCREQ_FLAG: u32 = 0x20;
+/// The RSN Extension element the station sends when it uses SAE hash-to-element:
+/// id 244, length 1, bit 5 (SAE H2E).
+pub const STA_RSNXE_H2E: [u8; 3] = [244, 1, 0x20];
+/// `brcmf_pmk_list_le`: npmk then BRCMF_MAXPMKID (16) entries of bssid[6] + pmkid[16].
+pub const PMK_LIST_LEN: usize = 4 + 16 * 22;
+
+/// "vndr_ie" iovar payload as Linux `brcmf_vif_set_mgmt_ie`: the verb (`add`/`del`,
+/// NUL terminated), the element count, then per element the packet flag and the raw
+/// element (id, length, body).
+pub fn vndr_ie_params(verb: &str, flags: u32, ies: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(verb.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&(ies.len() as u32).to_le_bytes());
+    for ie in ies {
+        v.extend_from_slice(&flags.to_le_bytes());
+        v.extend_from_slice(ie);
+    }
+    v
+}
+
+/// "pmkid_info" payload with no entries: flushes the firmware's PMKSA list (Linux
+/// `brcmf_cfg80211_flush_pmksa`, done at the start of every connect).
+pub fn pmkid_flush_params() -> Vec<u8> { alloc::vec![0u8; PMK_LIST_LEN] }
+
+/// One host PMKSA: what the SAE exchange with `bssid` produced. The firmware keeps the
+/// PMKID and may reuse it to associate without a new exchange; the PMK stays here.
+struct Pmksa {
+    bssid: [u8; 6],
+    pmkid: [u8; 16],
+    pmk: [u8; 32],
+}
+
+impl Drop for Pmksa {
+    fn drop(&mut self) { for b in self.pmk.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } } }
+}
+
 /// Host 4-way handshake state for one join (sup_wpa 0).
 struct HostSup {
     pmk: [u8; 32],
@@ -1002,6 +1041,12 @@ pub struct Brcmf<F: Fwil> {
     /// Who ran the last keyed join's handshake ("firmware" / "host").
     pub sup_used: &'static str,
     host: Option<HostSup>,
+    /// PMKSAs from SAE exchanges, newest last (host copy of what the firmware may reuse).
+    pmksa: Vec<Pmksa>,
+    /// The BSSID whose cached PMK the current join relies on.
+    pmksa_used: Option<[u8; 6]>,
+    /// The current SAE join uses hash-to-element (the AP's RSNXE says it can).
+    sae_h2e: bool,
     /// BSSs from the last scan (for the AP's RSN element at join time).
     pub last_bss: Vec<BssEntry>,
     /// RSN/EAPOL diagnostics for /proc/net/nic (never key material).
@@ -1042,7 +1087,7 @@ impl<F: Fwil> Brcmf<F> {
     pub fn new(fw: F, env: Env) -> Self {
         Brcmf { fw, rx: Rx::new(), env, mac: [0; 6], country: *b"PT", connected: false, radio_on: false,
                 sync_id: 0, last: None, stats: Stats::default(), opts: JoinOpts::default(), caps: None,
-                fail_cmd: alloc::string::String::new(), sup_used: "-", host: None,
+                fail_cmd: alloc::string::String::new(), sup_used: "-", host: None, pmksa: Vec::new(), pmksa_used: None, sae_h2e: false,
                 last_bss: Vec::new(), rsn: RsnDiag::default() }
     }
 
@@ -1190,12 +1235,27 @@ impl<F: Fwil> Brcmf<F> {
     /// Security for a join. Returns true when the host runs the handshake.
     /// The target AP's RSN element from the last scan (by BSSID, else the
     /// strongest BSS with the SSID).
-    fn ap_rsn(&self, req: &JoinReq) -> Option<ApRsn> {
-        let b = match req.bssid {
+    fn bss_for(&self, req: &JoinReq) -> Option<&BssEntry> {
+        match req.bssid {
             Some(id) => self.last_bss.iter().find(|b| b.bssid == id),
             None => self.last_bss.iter().find(|b| b.ssid == req.ssid),
-        }?;
-        parse_ap_rsn(find_rsn_ie(&b.ies)?)
+        }
+    }
+
+    fn ap_rsn(&self, req: &JoinReq) -> Option<ApRsn> {
+        parse_ap_rsn(find_rsn_ie(&self.bss_for(req)?.ies)?)
+    }
+
+    /// Number of host PMKSAs (tests, diagnostics).
+    pub fn pmksa_count(&self) -> usize { self.pmksa.len() }
+    /// The PMKID cached for `bssid`.
+    pub fn pmksa_id(&self, bssid: &[u8; 6]) -> Option<[u8; 16]> { self.pmksa.iter().find(|p| &p.bssid == bssid).map(|p| p.pmkid) }
+    /// Whether the host supplicant of the current join holds a (non-zero) PMK.
+    pub fn host_has_pmk(&self) -> bool { self.host.as_ref().map(|h| h.pmk != [0; 32]).unwrap_or(false) }
+    fn pmksa_put(&mut self, bssid: [u8; 6], pmkid: [u8; 16], pmk: [u8; 32]) {
+        self.pmksa.retain(|p| p.bssid != bssid);
+        if self.pmksa.len() >= 8 { self.pmksa.remove(0); }
+        self.pmksa.push(Pmksa { bssid, pmkid, pmk });
     }
 
     /// The RSN IE we advertise, the AKM, the "mfp" iovar value (if any) and
@@ -1265,7 +1325,23 @@ impl<F: Fwil> Brcmf<F> {
             if !a.has_akm(8) { self.log(&alloc::format!("join: AKM 8 (SAE) not offered by the AP (akm list {:?})", a.akm)); }
         }
         if !self.has_cap("sae_ext") { self.log("join: the firmware does not list sae_ext in its caps; trying anyway"); }
-        let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, None);
+        // PMKSA: a cached PMK for this AP lets the firmware reuse its PMKID (no exchange);
+        // otherwise drop the firmware's list so it cannot reuse one the host has no PMK for.
+        let target = req.bssid.or_else(|| self.bss_for(req).map(|b| b.bssid));
+        let cached = target.and_then(|t| self.pmksa.iter().find(|p| p.bssid == t).map(|p| (p.pmkid, p.pmk)));
+        self.pmksa_used = None;
+        let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, cached.as_ref().map(|c| &c.0));
+        if cached.is_some() { self.pmksa_used = target; } else {
+            let r = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+            let _ = self.step("iovar pmkid_info (flush)", r);
+        }
+        // H2E when the AP's RSNXE says so; then the station's RSNXE goes into the association request.
+        self.sae_h2e = self.bss_for(req).map(|b| crate::wifi_frame::rsnx_h2e(&b.ies)).unwrap_or(false);
+        let _ = self.fw.iovar_set("vndr_ie", &vndr_ie_params("del", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
+        if self.sae_h2e {
+            let r = self.fw.iovar_set("vndr_ie", &vndr_ie_params("add", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
+            let _ = self.step("iovar vndr_ie (assoc req RSNXE)", r);
+        }
         let x = self.opts.sae;
         self.rsn.assoc_ours = hex(&ie);
         self.rsn.chosen = alloc::format!("akm=8 mfpc=1 mfpr=1 mfp_iovar=2 group=ccmp wpa_auth=0x{:x} sae_knob={}", WPA3_AUTH_SAE_PSK, x);
@@ -1318,7 +1394,7 @@ impl<F: Fwil> Brcmf<F> {
         self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
         let r = self.fw.iovar_set("join_pref", &[1, 2, 0, 0]);
         let _ = self.step("iovar join_pref (rssi)", r);
-        self.host = Some(HostSup { pmk: [0; 32], rsn_ie: ie, akm: 8, group_tkip: false, sup: None, ap: req.bssid.unwrap_or([0; 6]) });
+        self.host = Some(HostSup { pmk: cached.map(|c| c.1).unwrap_or([0; 32]), rsn_ie: ie, akm: 8, group_tkip: false, sup: None, ap: req.bssid.unwrap_or([0; 6]) });
         self.sup_used = "host";
         Ok(true)
     }
@@ -1337,18 +1413,21 @@ impl<F: Fwil> Brcmf<F> {
         let rnd = self.env.random;
         let mut rng = |b: &mut [u8]| rnd(b);
         let t0 = (self.env.now_ms)();
-        let pwe = sae::pwe_hunt_and_peck(pw, &own, &bssid, None, &mut rng);
+        let h2e = self.sae_h2e;
+        let pwe = if h2e {
+            sae::pt_h2e(&req.ssid, pw, None).and_then(|mut pt| { let r = sae::pwe_from_pt(&pt, &own, &bssid); pt.wipe(); r })
+        } else { sae::pwe_hunt_and_peck(pw, &own, &bssid, None, &mut rng) };
         let mut pwe = pwe.map_err(|_| JoinFail::Fw(FwError::Status(-1)))?;
         let st = sae::Sae::new(pwe, &mut rng);
         pwe.wipe();
         let mut st = st.map_err(|_| JoinFail::Fw(FwError::Status(-1)))?;
-        self.log(&alloc::format!("SAE: external auth requested by the firmware for {}; password element and commit in {} ms",
-                                 fmt_mac6(&bssid), (self.env.now_ms)() - t0));
+        self.log(&alloc::format!("SAE: external auth requested by the firmware for {}; password element ({}) and commit in {} ms",
+                                 fmt_mac6(&bssid), if h2e { "hash-to-element" } else { "hunt-and-peck" }, (self.env.now_ms)() - t0));
         self.rx.ext_auth_req = false;
         let res = {
             let mut link = SaeLink { fw: &mut self.fw, rx: &mut self.rx, obs, now_ms: self.env.now_ms, sleep_ms: self.env.sleep_ms,
                                      log_fn: self.env.log, channel, pid: 1 };
-            sae_auth(&mut link, &mut st, &bssid, channel, &own, false)
+            sae_auth(&mut link, &mut st, &bssid, channel, &own, h2e)
         };
         match res {
             Ok((pmk, pmkid)) => {
@@ -1356,6 +1435,7 @@ impl<F: Fwil> Brcmf<F> {
                 let ie = crate::wifi_crypto::rsn_ie_build(0x000f_ac04, 8,
                     crate::wifi_crypto::RSN_CAP_MFPC | crate::wifi_crypto::RSN_CAP_MFPR, Some(&pmkid));
                 if let Some(h) = self.host.as_mut() { h.pmk = pmk.0; h.rsn_ie = ie.clone(); }
+                self.pmksa_put(bssid, pmkid, pmk.0);
                 self.rsn.assoc_ours = hex(&ie);
                 let r = self.fw.iovar_set("wpaie", &ie);
                 let _ = self.step("iovar wpaie (with PMKID)", r);
@@ -1571,6 +1651,11 @@ impl<F: Fwil> Brcmf<F> {
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }
+        if let (Err(JoinFail::Handshake { .. }), Some(b)) = (&r, self.pmksa_used) {
+            // The cached PMK did not carry the handshake: forget it and the firmware's PMKID.
+            self.pmksa.retain(|p| p.bssid != b);
+            let _ = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+        }
         match r {
             Ok(()) => {
                 self.connected = true;

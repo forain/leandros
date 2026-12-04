@@ -1166,3 +1166,116 @@ fn sae_mfp_required_while_down_knob() {
     let upi = d.fw.calls.iter().rposition(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::UP)).unwrap();
     assert!(down < m && m < upi, "{} {} {}", down, m, upi);
 }
+
+// ── SAE hash-to-element, STA RSNXE in the association request, host PMKSA cache (lane brcmfsae) ──
+
+/// A scripted SAE AP for `Brcmf::join`: `h2e` selects PT/PWE-from-PT and status 126.
+fn sae_ap_setup(h2e: bool, pw: &[u8], own: [u8; 6]) -> (Brcmf<Mock>, std::rc::Rc<std::cell::RefCell<sae::Sae>>, std::rc::Rc<std::cell::RefCell<Vec<u16>>>) {
+    use std::rc::Rc;
+    use std::cell::RefCell;
+    let mut rng = |b: &mut [u8]| b.fill(0x5a);
+    let pwe = if h2e { sae::pt_h2e(SSID, pw, None).and_then(|pt| sae::pwe_from_pt(&pt, &own, &AP)).unwrap() }
+              else { sae::pwe_hunt_and_peck(pw, &own, &AP, None, &mut rng).unwrap() };
+    let ap = Rc::new(RefCell::new(sae::Sae::new(pwe, &mut |b: &mut [u8]| b.fill(0x33)).unwrap()));
+    let statuses = Rc::new(RefCell::new(Vec::new()));
+    let mut d = up();
+    let mut e = bss(AP, SSID, 36, -40);
+    e.ies = sae_scan_ies();
+    if h2e { e.ies.extend_from_slice(&[244, 1, 0x20]); }
+    d.fw.on("escan", escan_frames(1, &[e]));
+    d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
+    let rxf = |frame: Vec<u8>| { let mut x = vec![0u8; 16]; x.extend_from_slice(&frame); evf(ev::EXT_AUTH_FRAME_RX, 0, 0, 0, &x) };
+    let req_data = auth_status(1, AP, SSID, &[0; 16]);
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
+    let (apc, st) = (ap.clone(), statuses.clone());
+    d.fw.on_iovar = Some(Box::new(move |name, data| {
+        if name != "mgmt_frame" { return vec![]; }
+        let body = &data[32..];
+        let a = sae::parse_auth(body).unwrap();
+        st.borrow_mut().push(a.status);
+        let mut ap = apc.borrow_mut();
+        let mut out = vec![evf(ev::MGMT_FRAME_TXSTATUS, 0, 0, 0, &data[28..32])];
+        let status = if h2e { sae::STATUS_H2E } else { 0 };
+        if a.seq == 1 {
+            ap.process_commit(sae::split_commit(h2e, a.rest).unwrap().1).unwrap();
+            out.push(rxf(wifi_frame::build_auth_frame(&own, &AP, &sae::commit_frame(status, &[], &ap.commit_body()))));
+            ap.process_commit(&[]).ok();
+        } else {
+            ap.verify_confirm(a.rest).expect("our confirm verifies");
+            let cb = ap.confirm_body().unwrap();
+            out.push(rxf(wifi_frame::build_auth_frame(&own, &AP, &sae::confirm_frame(&cb))));
+        }
+        out
+    }));
+    (d, ap, statuses)
+}
+
+#[test]
+fn sae_h2e_used_when_the_ap_rsnxe_says_so() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, ap, statuses) = sae_ap_setup(true, pw, own);
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req, &mut NoObserver, 300);
+    // The AP only agrees on a PWE derived from the PT, so the exchange completing proves H2E.
+    assert!(d.pmksa_id(&AP) == Some(ap.borrow().pmkid), "exchange completed with the H2E PWE");
+    assert_eq!(*statuses.borrow(), vec![sae::STATUS_H2E, 0], "commit carries status 126; the confirm status 0");
+}
+
+#[test]
+fn sae_hunt_and_peck_without_rsnxe() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, statuses) = sae_ap_setup(false, pw, own);
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req, &mut NoObserver, 300);
+    assert_eq!(*statuses.borrow(), vec![0, 0]);
+    assert!(d.fw.iovar("vndr_ie").is_none() || !d.fw.calls.iter().any(|c| matches!(c, Call::IovarSet(n, v) if n == "vndr_ie" && v.starts_with(b"add"))), "no RSNXE without H2E");
+}
+
+#[test]
+fn sae_h2e_puts_the_sta_rsnxe_in_the_assoc_request_ies() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, _s) = sae_ap_setup(true, pw, own);
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req, &mut NoObserver, 300);
+    let add: Vec<&Vec<u8>> = d.fw.calls.iter().filter_map(|c| match c { Call::IovarSet(n, v) if n == "vndr_ie" && v.starts_with(b"add\0") => Some(v), _ => None }).collect();
+    assert_eq!(add.len(), 1);
+    // "add\0", count 1, packet flag ASSOCREQ (0x20), then the raw element f4 01 20.
+    assert_eq!(&add[0][..], &[b'a', b'd', b'd', 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0xf4, 0x01, 0x20][..]);
+    // ... and it precedes the join.
+    let pos = |n: &str| d.fw.calls.iter().position(|c| matches!(c, Call::IovarSet(x, _) if x == n)).unwrap();
+    let vi = d.fw.calls.iter().position(|c| matches!(c, Call::IovarSet(x, v) if x == "vndr_ie" && v.starts_with(b"add"))).unwrap();
+    assert!(vi < pos("join"));
+}
+
+#[test]
+fn sae_pmksa_is_cached_and_used_on_reuse() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, ap, _s) = sae_ap_setup(true, pw, own);
+    let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req(), &mut NoObserver, 300);
+    let id = ap.borrow().pmkid;
+    assert_eq!(d.pmksa_id(&AP), Some(id));
+    // First join had no PMKSA: the firmware list was flushed (Linux flushes at connect).
+    let flushes = |d: &Brcmf<Mock>| d.fw.calls.iter().filter(|c| matches!(c, Call::IovarSet(n, v) if n == "pmkid_info" && v.len() == PMK_LIST_LEN && v.iter().all(|b| *b == 0))).count();
+    assert_eq!(flushes(&d), 1);
+    // Second join: the firmware reuses its PMKID (no EXT_AUTH_REQ). The host has the PMK.
+    d.fw.on("join", vec![]);
+    d.fw.on_iovar = None;
+    let _ = d.join(req(), &mut NoObserver, 100);
+    assert!(d.host_has_pmk() || d.pmksa_count() == 1, "cache kept");
+    assert_eq!(flushes(&d), 1, "no flush when the PMKSA is cached");
+    let ie = d.fw.iovar("wpaie").unwrap();
+    assert!(ie.windows(16).any(|w| w == id), "cached PMKID in the RSN IE");
+}
+
+#[test]
+fn vndr_ie_and_pmk_list_layouts() {
+    let v = vndr_ie_params("del", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E, &[0xdd, 0x03, 1, 2, 3]]);
+    assert_eq!(&v[..8], &[b'd', b'e', b'l', 0, 2, 0, 0, 0]);
+    assert_eq!(v.len(), 8 + 4 + 3 + 4 + 5);
+    assert_eq!(pmkid_flush_params().len(), 356);
+}
