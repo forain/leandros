@@ -26,6 +26,9 @@ NVIDIA="false"
 # The /home volume (f2fs-data1-<arch>.img) holds user data and is created only
 # when missing; --reset-home / LEANDROS_RESET_HOME=1 recreates it.
 RESET_HOME="${LEANDROS_RESET_HOME:-}"
+# --kconfig NAME (repeatable) / LEANDROS_KCONFIG="NAME ...": append configs/NAME.config fragments after
+# the defconfig and .config (test variants, e.g. kvm; release builds never pass it).
+KCONFIG_FRAGS="${LEANDROS_KCONFIG:-}"
 [[ "$RESET_HOME" == 1 ]] || RESET_HOME=""
 
 show_usage() {
@@ -37,6 +40,7 @@ show_usage() {
     echo "  --nvidia             x86_64 standard kernel with the OpenRM NVIDIA driver (feature nvidia):"
     echo "                       builds libnvrm.a (ports/openrm/build.sh) first; the GSP firmware in"
     echo "                       \$OPENRM_CACHE is staged into the root image either way when present"
+    echo "  --kconfig NAME       Append configs/NAME.config to the kernel config (repeatable; e.g. kvm = CONFIG_KVM=y)"
     echo "  --reset-home         Recreate the persistent /home volume f2fs-data1-<arch>.img"
     echo "                       (also LEANDROS_RESET_HOME=1). Without it the volume is kept"
     echo "                       across builds and only created when missing."
@@ -50,10 +54,12 @@ while [[ $# -gt 0 ]]; do
         --raspi4b) RASPI4B="true"; shift ;;
         --nvidia) NVIDIA="true"; shift ;;
         --reset-home) RESET_HOME=1; shift ;;
+        --kconfig) KCONFIG_FRAGS="$KCONFIG_FRAGS $2"; shift 2 ;;
         --help) show_usage; exit 0 ;;
         *) echo "❌ Unknown option: $1"; show_usage; exit 1 ;;
     esac
 done
+for _f in $KCONFIG_FRAGS; do [[ -f "configs/$_f.config" ]] || { echo "❌ --kconfig $_f: no configs/$_f.config"; exit 1; }; done
 
 echo "🚀 LeandrOS Build Process Started"
 echo "🏗️  Architecture(s): $ARCH"
@@ -209,12 +215,15 @@ kconfig_features() {
     else def="$arch"; fi
     mkdir -p "$ROOT_DIR/target/kconfig-$arch"
     cfg="$ROOT_DIR/target/kconfig-$arch/.config"
-    if [[ -f "$ROOT_DIR/.config" ]]; then
+    local frags=() f
+    for f in $KCONFIG_FRAGS; do frags+=("$ROOT_DIR/configs/$f.config"); done
+    if [[ -f "$ROOT_DIR/.config" || ${#frags[@]} -gt 0 ]]; then
         # .config overrides the target's defconfig instead of replacing it: a
         # partial .config (say CONFIG_MODULES=y + one =m line) used to drop the
         # board options (BOARD_RPI5 -> no SDHCI, no root; INTEL=1 laptop set).
         # Kconfig takes the last assignment, so the defconfig goes first.
-        cat "$ROOT_DIR/configs/${def}_defconfig" "$ROOT_DIR/.config" > "$cfg.in"
+        # fragments (--kconfig) go last: an explicit variant request wins over a local .config.
+        cat "$ROOT_DIR/configs/${def}_defconfig" $([[ -f "$ROOT_DIR/.config" ]] && echo "$ROOT_DIR/.config") "${frags[@]}" > "$cfg.in"
         python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" olddefconfig --arch "$arch" --config "$cfg.in" --out "$cfg" >&2
     else
         python3 "$ROOT_DIR/scripts/kconfig/to-cargo.py" defconfig --arch "$arch" --defconfig "$ROOT_DIR/configs/${def}_defconfig" --out "$cfg" >&2
