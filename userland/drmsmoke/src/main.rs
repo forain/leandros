@@ -2036,8 +2036,13 @@ struct C2GetPlane { plane_id: u32, crtc_id: u32, fb_id: u32, possible_crtcs: u32
 struct C2Blob { data: u64, length: u32, blob_id: u32 }
 
 unsafe fn c2_atomic(fd: c_int, flags: u32, objs: &[u32], counts: &[u32], props: &[u32], vals: &[u64]) -> c_int {
+    c2_atomic_ud(fd, flags, objs, counts, props, vals, 0)
+}
+
+unsafe fn c2_atomic_ud(fd: c_int, flags: u32, objs: &[u32], counts: &[u32], props: &[u32], vals: &[u64], user_data: u64) -> c_int {
     let mut req = DrmModeAtomic::default();
     req.flags = flags;
+    req.user_data = user_data;
     req.count_objs = objs.len() as u32;
     req.objs_ptr = objs.as_ptr() as u64;
     req.count_props_ptr = counts.as_ptr() as u64;
@@ -2427,6 +2432,9 @@ unsafe fn hotplug_sim() -> i32 {
 // HDMI-A-2 (DDI C), overlay planes 0x44 (CRTC 2) and 0x48 (CRTC 3), one per extra CRTC.
 const MC_CRTC3: u32 = 1;
 const MC_MULTI: u32 = 2;
+/// Commit user_data values the stub backend reads as fault knobs (drivers/src/drm_device_interface.rs).
+const MC_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
+const MC_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
 const MC_EXTOUT: u32 = 4;
 const MC_BOTH: u32 = 8;
 const MC_MIRROR: u32 = 16;
@@ -2467,6 +2475,9 @@ impl Ab {
     }
     unsafe fn go(&self, fd: c_int, flags: u32) -> c_int {
         c2_atomic(fd, flags, &self.objs[..self.no], &self.counts[..self.no], &self.props[..self.np], &self.vals[..self.np])
+    }
+    unsafe fn go_ud(&self, fd: c_int, flags: u32, ud: u64) -> c_int {
+        c2_atomic_ud(fd, flags, &self.objs[..self.no], &self.counts[..self.no], &self.props[..self.np], &self.vals[..self.np], ud)
     }
 }
 
@@ -2615,6 +2626,24 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         c.light(0x102, 3, blob).plane(34, 3, fb0, 1280, 720).plane(32, 2, fb1, 1280, 720);
         let okbc = c.go(fd, MS | FL) == 0 && mc_events(fd, 2) == 0b110;
         if !report(b"ATOMIC_BC", okbc) { failures += 1; }
+
+        // All-or-nothing past the check stage (lane kmsprecheck): the stub pipe C is told (fault knob
+        // in the commit's user_data, stub backend only) to fail its flip queue, then its event
+        // allocation. B's flip must not be queued, no event may be delivered, and B stays usable.
+        let mut pfk = pollfd { fd, events: POLLIN, revents: 0 };
+        let (mut kok, mut kn) = (true, 0u32);
+        for knob in [MC_KNOB_C_QUEUE, MC_KNOB_C_EVENT] {
+            let mut k = Ab::new();
+            k.plane(32, 2, fb1, 1280, 720).plane(34, 3, fb0, 1280, 720);
+            let r = k.go_ud(fd, FL, knob);
+            let q = poll(&mut pfk as *mut _, 1, 150) == 0;
+            let mut bn = Ab::new();
+            bn.plane(32, 2, fb0, 1280, 720);
+            let again = bn.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
+            if r == 0 || !q || !again { kok = false; }
+            kn += 1;
+        }
+        if !report(b"ATOMIC_MULTI_PRECHECK", kok && kn == 2) { failures += 1; }
 
         // 600 flips across A, B and C: each event carries its CRTC, sequences never go back.
         let (mut last, mut bad, mut n) = ([0u32; 3], false, 0u32);

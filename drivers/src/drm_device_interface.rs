@@ -5743,6 +5743,14 @@ static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
 
 /// A cookie for this commit's event (nonzero), or None when the table is
 /// full (answered EBUSY).
+/// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
+/// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
+const KMS_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
+const KMS_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
+fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) -> bool {
+    xi == 2 && user_data == knob && px.name == "stub"
+}
+
 fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     // The retry timer `ext_event_complete` may need from IRQ context is
     // created here, in task context (it allocates).
@@ -9056,6 +9064,7 @@ impl DrmDeviceInterface {
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
             let out_x = take_out_fence(xi);
             let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
+                if kms_knob(px, xi, user_data, KMS_KNOB_C_EVENT) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
                 match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
                     Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
                     None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
@@ -9063,10 +9072,10 @@ impl DrmDeviceInterface {
             } else { 0 };
             if xs[xi].fb {
                 let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
-                let r = match px.queue_fenced {
+                let r = if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { Err(DriverError::Errno(EBUSY)) } else { match px.queue_fenced {
                     Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
                     _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
-                };
+                } };
                 if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
                 r?;
                 FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
