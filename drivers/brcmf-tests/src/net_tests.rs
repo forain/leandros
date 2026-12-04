@@ -662,6 +662,22 @@ fn sup_wpa_unsupported_falls_back_to_host_handshake() {
 }
 
 #[test]
+fn host_handshake_authorizes_the_port_after_the_keys() {
+    // Without idsup the firmware keeps the 802.1X port closed until the host sends
+    // BRCMF_C_SET_SCB_AUTHORIZE (121) with the AP MAC (Linux change_station AUTHORIZED).
+    let mut d = up();
+    d.fw.refuse = vec!["sup_wpa".into()];
+    let gtk = [0x33u8; 16];
+    let _ = ap_handshake(&mut d, b"correct horse battery", gtk);
+    assert_eq!(d.join(psk_req(), &mut Steps::default(), 5_000), Ok(()));
+    let pos = |f: &dyn Fn(&Call) -> bool| d.fw.calls.iter().position(|c| f(c));
+    let auth = pos(&|c| matches!(c, Call::CmdSet(121, b) if b[..] == AP[..]));
+    assert!(auth.is_some(), "no SCB_AUTHORIZE for the AP");
+    let last_key = d.fw.calls.iter().rposition(|c| matches!(c, Call::IovarSet(n, _) if n == "wsec_key")).unwrap();
+    assert!(auth.unwrap() > last_key, "port opened before the keys were in");
+}
+
+#[test]
 fn forced_firmware_supplicant_reports_the_refused_command() {
     let mut d = up();
     d.fw.refuse = vec!["sup_wpa".into()];

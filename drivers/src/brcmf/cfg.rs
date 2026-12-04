@@ -35,6 +35,7 @@ pub mod cmd {
     pub const SET_SSID: u32 = 26;
     pub const SET_PASSIVE_SCAN: u32 = 49;
     pub const DISASSOC: u32 = 52;
+    pub const SET_SCB_AUTHORIZE: u32 = 121;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
     pub const SET_WPA_AUTH: u32 = 165;
@@ -1642,6 +1643,12 @@ impl<F: Fwil> Brcmf<F> {
                     }
                     HsEvent::Complete => {
                         if !self.rx.sup_done { self.log("host supplicant: 4-way handshake complete"); }
+                        if !self.rx.sup_done {
+                            // No idsup: the firmware keeps the 802.1X port closed (data frames dropped)
+                            // until the host authorizes the peer, as Linux change_station AUTHORIZED.
+                            let r = self.fw.cmd_set(cmd::SET_SCB_AUTHORIZE, &h.ap);
+                            let _ = self.step("WLC_SET_SCB_AUTHORIZE", r);
+                        }
                         self.rx.sup_done = true;
                     }
                     HsEvent::Error(m) | HsEvent::Downgrade(m) => {
