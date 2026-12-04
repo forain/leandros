@@ -169,9 +169,9 @@ def main():
     ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
-    typ(f"alpine-run tmux -S {SOCK} new-session -d -s bt /usr/local/bin/btmw > /tmp/bt-o.txt 2>&1; echo rc=$? >> /tmp/bt-o.txt; id >> /tmp/bt-o.txt; ls -ld /tmp /tmp/bt.sock >> /tmp/bt-o.txt 2>&1"); key("ret")
+    typ(f"alpine-run tmux -S {SOCK} new-session -d -s bt /usr/local/bin/btmw > /tmp/bt-o.txt 2>&1; id >> /tmp/bt-o.txt; ls -ld /tmp /tmp/bt.sock >> /tmp/bt-o.txt 2>&1"); key("ret")
     SER.pump(5 * SCALE)
-    open(f"{OUT}/tmux-start.txt", "w").write(cat("/tmp/bt-o.txt") + tmux("ls"))
+    open(f"{OUT}/tmux-start.txt", "w").write(cat("/tmp/bt-o.txt") + tmux("ls") + sh('cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\\0" " " | tr " " "\\n" | grep -a "tmux\\|btm\\|sleep"; dmesg | tail -15', 60))
     typ(f"alpine-run tmux -S {SOCK} attach -t bt"); key("ret")
     wait_for("btm", lambda: "Processes" in screen() or "btm_rc" in screen(), 90 * SCALE)
     SER.pump(6 * SCALE)
