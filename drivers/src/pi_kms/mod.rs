@@ -107,7 +107,7 @@ fn dc_clean(va: usize, len: usize) {
 struct State {
     port: hvs::Port,
     phase: Phase,
-    alloc: dlist::DlistAlloc<16>,
+    alloc: dlist::DlistAlloc<32>,
     /// List on screen (0: the firmware's).
     cur: usize,
     /// List written and not yet seen latched.
@@ -280,7 +280,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
         }
     }
     if reclaimed != 0 { log(&format!("[pikms] reclaimed {} stale display lists left by an earlier kernel\n", reclaimed)); }
-    let mut alloc = dlist::DlistAlloc::<16>::new(2048, hi);
+    let mut alloc = dlist::DlistAlloc::<32>::new(2048, hi);
     // Confirm room exists before committing.
     let probe = alloc.alloc(plane::LIST_MAX, |at, len| (0..len).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 }));
     let Some(p0) = probe else {

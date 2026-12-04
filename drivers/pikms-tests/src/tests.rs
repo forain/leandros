@@ -952,3 +952,125 @@ mod hpd_irq {
         for i in 0..50u64 { assert_eq!(g.feed(i * IRQ_WINDOW_NS, IRQ_STORM_MAX), GateOut::Ok); }
     }
 }
+
+// ---- plane sets: planes on both CRTCs (lane crtcbplanes) ----
+
+#[cfg(test)]
+mod plane_sets {
+    use crate::plane::*;
+    use crate::regs::*;
+
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
+        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+    }
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn composing_a_set_matches_build_list_and_reports_the_cursor() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 1, 2, 64, 64));
+        s.req[CURSOR] = Some(req(fb(64, 64, true), 10, 20, 64, 64));
+        let mut gone = Vec::new();
+        let c = s.compose(&PRIM, 1920, 1080, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(c.len, WORDS * 3 + 1);
+        assert_eq!(c.offs, [Some(8), None, Some(16)]);
+        assert_eq!(c.out[c.len - 1], CTL0_END);
+        let (_, pl) = c.cursor.unwrap();
+        assert_eq!((c.cursor.unwrap().0, pl.x, pl.y), (16, 10, 20));
+        assert!(s.upm[0].is_some() && s.upm[CURSOR].is_some() && s.upm[1].is_none());
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn two_crtcs_share_the_upm_without_overlap_and_free_independently() {
+        let mut upm = UpmAlloc::new();
+        let (mut a, mut b) = (SlotSet::new(), SlotSet::new());
+        a.req[0] = Some(req(fb(1920, 1080, false), 0, 0, 1920, 1080));
+        b.req[0] = Some(req(fb(1280, 720, false), 0, 0, 1280, 720));
+        b.req[CURSOR] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        let mut nop = |_: u32, _: u32| {};
+        a.compose(&PRIM, 1920, 1080, &mut upm, &mut nop, &mut |_, _| true);
+        b.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |_, _| true);
+        let (ua, ub, uc) = (a.upm[0].unwrap(), b.upm[0].unwrap(), b.upm[CURSOR].unwrap());
+        let ranges = [(ua.0, ua.1), (ub.0, ub.1), (uc.0, uc.1)];
+        for i in 0..3 { for j in i + 1..3 { assert!(ranges[i].0 + ranges[i].1 <= ranges[j].0 || ranges[j].0 + ranges[j].1 <= ranges[i].0, "{:?}", ranges); } }
+        let handles = [ua.2, ub.2, uc.2];
+        assert!(handles[0] != handles[1] && handles[1] != handles[2] && handles[0] != handles[2]);
+        // hiding B's cursor retires only that block
+        let mut gone = Vec::new();
+        b.hide(CURSOR, &mut |bs, h| gone.push((bs, h)));
+        assert_eq!(gone, vec![(uc.0, uc.2)]);
+        assert!(a.upm[0].is_some() && b.upm[0].is_some() && b.upm[CURSOR].is_none());
+    }
+
+    #[test]
+    fn a_bigger_pitch_retires_the_old_block_and_a_smaller_one_keeps_it() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        let mut gone = Vec::new();
+        s.req[1] = Some(req(fb(256, 256, true), 0, 0, 256, 256));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        let first = s.upm[1].unwrap();
+        s.req[1] = Some(req(fb(128, 128, true), 0, 0, 128, 128));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(s.upm[1], Some(first));
+        assert!(gone.is_empty());
+        s.req[1] = Some(req(fb(512, 512, true), 0, 0, 512, 512));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(gone, vec![(first.0, first.2)]);
+        assert!(s.upm[1].unwrap().1 > first.1);
+    }
+
+    #[test]
+    fn an_offscreen_or_refused_plane_gets_no_entry() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 5000, 5000, 64, 64));
+        s.req[1] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        s.obj[1] = 77;
+        let mut nop = |_: u32, _: u32| {};
+        let c = s.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |i, o| { assert_eq!((i, o), (1, 77)); false });
+        assert_eq!(c.len, WORDS + 1);
+        assert_eq!(c.offs, [None, None, None]);
+        assert_eq!(c.ov, [0, 0, 0]);
+    }
+
+    #[test]
+    fn taken_objects_are_reported_per_slot() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        s.obj[0] = 5;
+        s.req[CURSOR] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        let mut nop = |_: u32, _: u32| {};
+        let c = s.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |_, _| true);
+        assert_eq!(c.ov, [5, 0, 0]);
+    }
+
+    #[test]
+    fn check_refuses_scaling_and_a_full_upm_and_never_commits_the_allocation() {
+        let mut upm = UpmAlloc::new();
+        let s = SlotSet::new();
+        let ok = req(fb(256, 256, true), 0, 0, 256, 256);
+        assert!(s.check(0, &ok, 1280, 720, &upm).is_ok());
+        assert_eq!(upm.used_units(), 0);
+        let mut scaled = ok;
+        scaled.w = 512;
+        assert_eq!(s.check(0, &scaled, 1280, 720, &upm), Err(PlaneErr::Scaled));
+        // fully off screen needs nothing
+        let mut off = ok;
+        off.x = 9000;
+        upm.alloc(UPM_UNITS - 1);
+        assert!(s.check(0, &off, 1280, 720, &upm).is_ok());
+        assert_eq!(s.check(0, &ok, 1280, 720, &upm), Err(PlaneErr::NoUpm));
+    }
+
+    #[test]
+    fn plane_masks_follow_linux_possible_crtcs() {
+        // overlay / cursor planes of CRTC index n are possible on that CRTC only
+        assert_eq!(plane_possible_crtcs(0), 0b001);
+        assert_eq!(plane_possible_crtcs(1), 0b010);
+    }
+}

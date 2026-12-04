@@ -73,6 +73,8 @@ pub enum PlaneErr {
     BadAddress,
     /// A rectangle the 13-bit position fields cannot hold.
     TooBig,
+    /// No UPM space or handle left for the plane's fetch buffer.
+    NoUpm,
 }
 
 /// A plane after clipping to the CRTC: visible rectangle and the address of its first pixel.
@@ -214,4 +216,86 @@ impl UpmAlloc {
         }
     }
     pub fn used_units(&self) -> u32 { self.used.iter().map(|u| u.1).sum() }
+}
+
+/// `possible_crtcs` of the overlay / cursor planes of CRTC index `crtc` (0 = A / HDMI0, 1 = B / HDMI1):
+/// each CRTC owns its planes, so the mask is that CRTC's bit.
+pub const fn plane_possible_crtcs(crtc: usize) -> u32 { 1 << crtc }
+
+/// One CRTC's overlay + cursor planes: requests, the BO behind each and its UPM block
+/// `(base units, units, handle)`. The UPM allocator is shared by every CRTC on the HVS.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotSet {
+    pub req: [Option<Req>; SLOTS],
+    pub obj: [u32; SLOTS],
+    pub upm: [Option<(u32, u32, u32)>; SLOTS],
+}
+
+/// A composed list: words, per-plane entry offsets, the BO of every plane that made it in, and the
+/// cursor entry (offset of its CTL0 in `out`, placement).
+pub struct Composed {
+    pub out: [u32; LIST_MAX],
+    pub len: usize,
+    pub offs: [Option<usize>; SLOTS],
+    pub ov: [u32; SLOTS],
+    pub cursor: Option<(usize, Placed)>,
+}
+
+impl SlotSet {
+    pub const fn new() -> Self { SlotSet { req: [None; SLOTS], obj: [0; SLOTS], upm: [None; SLOTS] } }
+
+    /// Slot `i`'s UPM block for a plane of `pitch`; a block too small is handed to `retire` (still
+    /// allocated: the HVS may fetch from it until the old list is gone) and replaced.
+    pub fn ensure_upm(&mut self, i: usize, pitch: u32, alloc: &mut UpmAlloc, retire: &mut dyn FnMut(u32, u32)) -> Option<(u32, u32)> {
+        let units = upm_units(pitch, 0);
+        if let Some((b, u, h)) = self.upm[i] {
+            if u >= units { return Some((b, h)); }
+            retire(b, h);
+            self.upm[i] = None;
+        }
+        let (b, h) = alloc.alloc(units)?;
+        self.upm[i] = Some((b, units, h));
+        Some((b, h))
+    }
+
+    /// Hide slot `i`: its request goes, its UPM block is handed to `retire`.
+    pub fn hide(&mut self, i: usize, retire: &mut dyn FnMut(u32, u32)) {
+        self.req[i] = None;
+        self.obj[i] = 0;
+        if let Some((b, _, h)) = self.upm[i].take() { retire(b, h); }
+    }
+
+    /// Atomic check of a request for slot `i` on a `cw` x `ch` CRTC against the current UPM state;
+    /// allocates nothing.
+    pub fn check(&self, i: usize, r: &Req, cw: u32, ch: u32, alloc: &UpmAlloc) -> Result<(), PlaneErr> {
+        if place(r, cw, ch)?.is_none() { return Ok(()); }
+        let units = upm_units(r.fb.pitch, 0);
+        if self.upm[i].map_or(false, |u| u.1 >= units) { return Ok(()); }
+        let mut t = *alloc;
+        if t.alloc(units).is_none() { return Err(PlaneErr::NoUpm); }
+        Ok(())
+    }
+
+    /// Compose the list for `primary` plus every visible slot. `take(slot, obj)` pins a plane's BO
+    /// (false: the plane is left out); a plane without UPM space is left out too.
+    pub fn compose(&mut self, primary: &[u32; WORDS], cw: u32, ch: u32, alloc: &mut UpmAlloc,
+                   retire: &mut dyn FnMut(u32, u32), take: &mut dyn FnMut(usize, u32) -> bool) -> Composed {
+        let mut words: [Option<[u32; WORDS]>; SLOTS] = [None; SLOTS];
+        let mut ov = [0u32; SLOTS];
+        let mut placed_cursor = None;
+        for i in 0..SLOTS {
+            let Some(req) = self.req[i] else { continue };
+            let Some(pl) = place(&req, cw, ch).ok().flatten() else { continue };
+            let Some((base, handle)) = self.ensure_upm(i, req.fb.pitch, alloc, retire) else { continue };
+            let o = self.obj[i];
+            if o != 0 && !take(i, o) { continue; }
+            ov[i] = o;
+            words[i] = Some(encode(&req, &pl, base, handle));
+            if i == CURSOR { placed_cursor = Some(pl); }
+        }
+        let mut out = [0u32; LIST_MAX];
+        let (len, offs) = build_list(&mut out, primary, &words);
+        let cursor = match (offs[CURSOR], placed_cursor) { (Some(o), Some(pl)) => Some((o, pl)), _ => None };
+        Composed { out, len, offs, ov, cursor }
+    }
 }
