@@ -1220,8 +1220,13 @@ impl<F: Fwil> Brcmf<F> {
         self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", WPA3_AUTH_SAE_PSK)?;
         self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", AUTH_SAE)?;
         self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES)?;
+        // MFP required; a firmware that refuses that value gets 1 (capable), then none:
+        // the RSN IE we send still carries MFPC|MFPR.
         let r = self.iovar_u32("mfp", 2);
-        self.step("iovar mfp=2", r)?;
+        if self.step("iovar mfp=2", r).is_err() {
+            let r = self.iovar_u32("mfp", 1);
+            let _ = self.step("iovar mfp=1", r);
+        }
         let r = self.fw.iovar_set("wpaie", &ie);
         let _ = self.step("iovar wpaie (late)", r);
         let _ = self.iovar_u32("sup_wpa", 0);
