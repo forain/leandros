@@ -5,7 +5,8 @@ inside a virgl COSMIC session (lane flatpakgaps; needs the host GPU QEMU and net
 Drives flatsession.py (boot --virgl, apk add flatpak, `flatpak install --user flathub com.github.tchx84.Flatseal`,
 sandboxed command run, greeter login, GUI run with WAYLAND_DEBUG=1 for 100 s) and gates on its flat.out:
   install rc=0, in-sandbox command ran as uid 1000, the app created an xdg_toplevel and committed surfaces,
-  it attached dmabuf (GPU) buffers and no wl_shm pool, it was still running at the end (no EXIT), and the sandbox had /dev/dri.
+  it attached dmabuf (GPU) buffers and no wl_shm pool, it was still running at the end (no EXIT), the sandbox had /dev/dri,
+  and the xdg-desktop-portal pid is unchanged across the screenshot step with no [FAULTVMA] comm=xdg-desktop-por in dmesg.
     LEANDROS_TEST_ARCH=x86_64 python3 flathubtest.py [outdir]
 """
 import os
@@ -30,7 +31,11 @@ def cnt(k):
     return int(m.group(1)) if m else 0
 
 
+mb = re.search(r"^XDPPID_BEFORE=\[(.*?)\]", txt, re.M)
+ma = re.search(r"^XDPPID_AFTER=\[(.*?)\]", txt, re.M)
 checks = {
+    "portal_pid_stable": bool(mb and ma and mb.group(1).strip() and mb.group(1).strip() == ma.group(1).strip()),
+    "portal_no_faultvma": re.search(r"^XDPFAULT=0n\s*$", txt, re.M) is not None,
     "install_rc0": re.search(r"^(inst rc=0|already-installed)\s*$", txt, re.M) is not None,
     "sandbox_cmd": "inside" in txt and "uid=1000" in txt,
     "toplevel": cnt("get_toplevel") > 0,
