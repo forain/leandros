@@ -211,17 +211,18 @@ pub(crate) fn rf_enabled() -> bool {
     }
 }
 
-/// `f2fs.lxchain=1` (default OFF; lane f2fsnlog1): roll-forward fsync also
-/// writes a Linux warm-node chain, so a Linux mount replays it. Needs `rf`.
+/// `f2fs.lxchain` (default ON since lane lapf2fslx; `f2fs.lxchain=0` turns it
+/// off): roll-forward fsync also writes a Linux warm-node chain, so a Linux
+/// mount replays it. Needs `rf`. Laptop NVMe A/B: ~2.05 ms vs ~2.15 ms per fsync.
 pub(crate) fn lx_enabled() -> bool {
     static S: atomic::AtomicU8 = atomic::AtomicU8::new(0);
     match S.load(atomic::Ordering::Relaxed) {
         1 => true,
         2 => false,
         _ => {
-            let on = rf_enabled() && drivers::nvidia_probe::cmdline_opt("f2fs.lxchain") == Some(1);
+            let on = rf_enabled() && drivers::nvidia_probe::cmdline_opt("f2fs.lxchain").map_or(true, |v| v != 0);
             S.store(if on { 1 } else { 2 }, atomic::Ordering::Relaxed);
-            if on { dbg_str("[F2FS] f2fs.lxchain=1: fsync also writes the Linux warm-node chain\n"); }
+            if on { dbg_str("[F2FS] f2fs.lxchain on: fsync also writes the Linux warm-node chain\n"); }
             on
         }
     }

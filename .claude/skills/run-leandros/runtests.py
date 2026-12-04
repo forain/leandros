@@ -51,6 +51,8 @@ Options:
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
+                             rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
+                             dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; skips without the fixture)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
@@ -662,6 +664,10 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane instsetup-tests: personalized wipe-mode install on nvme (alice / Europe/Berlin / de:nodeadkeys / --lock-root), ~25+ min per arch. Opt-in.
     "instsetup": ["host:instsetuptest.py"],
+    # lane rawwrite: raw block-node write rate (aligned + unaligned head/tail) with MB/s floors on virtio-blk and NVMe. Opt-in.
+    "rawwrite": ["host:rawwritetest.py"],
+    # lane rawwrite: dualboot-reinstall-test.sh (keep-home reinstall on the 60 GiB fixture). Opt-in, slow; skips without the fixture.
+    "dbreinstall": ["host:dbreinstalltest.py"],
     # lane instsetup-tests: the installer GUI setup pages in a live GPU COSMIC session against the fake backend. Opt-in.
     "guiwalk": ["host:../../../ports/leandros-installer/test/guiwalk.py"],
     # lane sleepwake: ktest=sleepstress (6 kthreads loop msleep, a busy-waiting watcher reports a stuck sleeper). Opt-in.
@@ -781,7 +787,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):
@@ -810,6 +816,9 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
+# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
+# virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
+GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
 
 
 # ---- failure evidence -------------------------------------------------------
@@ -1553,7 +1562,10 @@ def main(argv):
                         # an earlier self-booting script stopped our VM: boot it again
                         if not boot_and_login(arch, mode, gpu, scale, run):
                             raise RuntimeError("reboot failed")
-                    if c.startswith("host:"):
+                    if c in GPU_ONLY_CMDS and gpu == "none":
+                        r = {"rc": 0, "status": "skip", "secs": 0.0,
+                             "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                    elif c.startswith("host:"):
                         r = host_run(c, timeout, arch, scale)
                     elif c.startswith("rawline:"):
                         r = rawline_run(c, timeout, arch)

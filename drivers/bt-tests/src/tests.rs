@@ -663,3 +663,15 @@ fn bdaddr_knob_selection() {
     assert!(bringup::parse_bdaddr_text("aa:bb:cc:dd:ee").is_none());
     assert!(bringup::parse_bdaddr_text("00:00:00:00:00:00").is_none());
 }
+
+#[test]
+fn recv_spin_window_shrinks_when_the_line_is_quiet() {
+    // Bytes flowing (or just seen): the full back-to-back window.
+    assert_eq!(bringup::recv_spin_us(0), bringup::RECV_SPIN_HOT_US);
+    assert_eq!(bringup::recv_spin_us(bringup::RECV_QUIET_AFTER - 1), bringup::RECV_SPIN_HOT_US);
+    // Idle line: a short window, enough for the controller to answer a freshly asserted RTS but not a 200 us burn per ms.
+    assert_eq!(bringup::recv_spin_us(bringup::RECV_QUIET_AFTER), bringup::RECV_SPIN_QUIET_US);
+    assert_eq!(bringup::recv_spin_us(u32::MAX), bringup::RECV_SPIN_QUIET_US);
+    assert!(bringup::RECV_SPIN_QUIET_US * 3 <= bringup::RECV_SPIN_HOT_US);
+    assert!(bringup::RECV_SPIN_QUIET_US >= 30);
+}

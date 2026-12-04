@@ -142,3 +142,37 @@ fn tags_are_greppable() {
     let tags: Vec<_> = all.iter().map(|r| r.tag()).collect();
     assert_eq!(tags, ["ok", "gic-pending", "cpu-masked", "silent", "nolatch", "busy"]);
 }
+
+struct FakeGic { pending: bool, disabled: Cell<bool> }
+impl LineStuckEnv for FakeGic {
+    fn disable_line(&self) { self.disabled.set(true); }
+    fn gic_state(&self) -> u32 { if self.pending { 1 } else { 0 } }
+}
+
+#[test]
+fn level_asserted_line_with_empty_int_sts_is_stuck_and_forces_poll() {
+    let r = MockRegs::new();
+    let g = FakeGic { pending: true, disabled: Cell::new(false) };
+    assert!(line_stuck(&r, Block::Core, &g, &FakeClock::new()));
+    assert!(g.disabled.get(), "a stuck line must be disabled before probing");
+    // bring_up maps Stuck on either line to mode=poll.
+    assert!(polled_for(LineResult::Ok, LineResult::Stuck));
+    assert!(polled_for(LineResult::Stuck, LineResult::Ok));
+    assert!(!polled_for(LineResult::Ok, LineResult::Ok));
+}
+
+#[test]
+fn quiet_line_is_not_stuck() {
+    let r = MockRegs::new();
+    let g = FakeGic { pending: false, disabled: Cell::new(false) };
+    assert!(!line_stuck(&r, Block::Hub, &g, &FakeClock::new()));
+}
+
+#[test]
+fn pending_with_int_sts_set_is_not_stuck() {
+    let r = MockRegs::new();
+    r.hub_w(INT_SET, HUB_INT_TFUC);
+    let g = FakeGic { pending: true, disabled: Cell::new(false) };
+    assert!(!line_stuck(&r, Block::Hub, &g, &FakeClock::new()));
+    assert!(!g.disabled.get());
+}

@@ -7,6 +7,36 @@ pub const DEBOUNCE_NS: u64 = 200_000_000;
 pub const POLL_NS: u64 = 100_000_000;
 pub const STORM_WINDOW_NS: u64 = 10_000_000_000;
 pub const STORM_MAX: usize = 6;
+/// With the aon_intr IRQ live the poll only samples this often (a missed edge is caught here).
+pub const FALLBACK_POLL_NS: u64 = 1_000_000_000;
+/// IRQ storm gate: more than `IRQ_STORM_MAX` edges in one `IRQ_WINDOW_NS` window unmasks nothing more.
+pub const IRQ_WINDOW_NS: u64 = 100_000_000;
+pub const IRQ_STORM_MAX: u32 = 20;
+
+/// How long the HPD thread waits for the next IRQ (or the sample): the 100 ms poll without a live
+/// IRQ or while a change is still being debounced, the slow fallback otherwise.
+pub fn next_wait_ns(irq_live: bool, settling: bool) -> u64 {
+    if irq_live && !settling { FALLBACK_POLL_NS } else { POLL_NS }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateOut { Ok, Storm }
+
+/// Counts aon_intr edges per window; once tripped it stays tripped (the caller masks the sources
+/// and goes back to the 100 ms poll).
+#[derive(Clone, Copy, Debug)]
+pub struct IrqGate { start: u64, count: u32, tripped: bool }
+
+impl IrqGate {
+    pub const fn new() -> IrqGate { IrqGate { start: 0, count: 0, tripped: false } }
+    pub fn feed(&mut self, now: u64, edges: u32) -> GateOut {
+        if self.tripped { return GateOut::Storm; }
+        if now.wrapping_sub(self.start) >= IRQ_WINDOW_NS { self.start = now; self.count = 0; }
+        self.count = self.count.saturating_add(edges);
+        if self.count > IRQ_STORM_MAX { self.tripped = true; return GateOut::Storm; }
+        GateOut::Ok
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Out {
@@ -33,6 +63,8 @@ impl Hpd {
         Hpd { stable: None, cand: false, cand_since: 0, changes: [0; STORM_MAX], n: 0, storming: false, suppressed: 0 }
     }
     pub fn connected(&self) -> Option<bool> { self.stable }
+    /// A change is being debounced (the sample cadence must stay fast).
+    pub fn settling(&self) -> bool { self.stable.map_or(false, |s| self.cand != s) }
 
     fn recent(&self, now: u64) -> usize {
         self.changes[..self.n].iter().filter(|&&t| now.wrapping_sub(t) < STORM_WINDOW_NS).count()

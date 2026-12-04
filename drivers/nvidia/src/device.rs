@@ -387,7 +387,12 @@ pub(crate) fn wait_finished(ms: u64) -> bool {
 }
 
 pub(crate) fn spawn(opts: Opts, gpu: Option<PciFunction>) {
+    // The module cannot be unloaded while the bring-up thread runs (rmmod answers EBUSY until `finish`).
+    #[cfg(feature = "kmod")]
+    kmod_kapi::nv::bringup_busy(true);
     if sched::kthread::spawn("nvrm", move || main(opts, gpu)).is_none() {
+        #[cfg(feature = "kmod")]
+        kmod_kapi::nv::bringup_busy(false);
         nvlog!("[nvrm] could not start the [nvrm] kernel thread\n");
     }
 }
@@ -411,6 +416,10 @@ fn main(opts: Opts, gpu: Option<PciFunction>) {
     apply_registry_overrides();
 
     if let Some((v, d)) = opts.testdev {
+        if opts.hold_ms != 0 {
+            nvlog!("[nvrm] +{}ms nvrm.hold_ms={}: bring-up idles before the testdev run\n", crate::ms(), opts.hold_ms);
+            sched::kthread::msleep(opts.hold_ms);
+        }
         crate::edutest::run(v, d);
         finish("testdev");
         return;
@@ -442,6 +451,8 @@ fn finish(how: &str) {
     sched::nvrm_state::finish_probing(sched::nvrm_state::FAILED);
     STEP.store(S_DONE, Ordering::Release);
     FINISHED.store(true, Ordering::Release);
+    #[cfg(feature = "kmod")]
+    kmod_kapi::nv::bringup_busy(false);
     nvlog!("[nvrm] +{}ms ==== bring-up finished: {} ====\n", crate::ms(), how);
     crate::trace::dump_counts();
     crate::uapi::summary();
@@ -676,6 +687,8 @@ fn start(opts: &Opts, f: PciFunction) -> &'static str {
 /// `nvrm.selftest=abi` without a GPU: rm_init_rm, then the device
 /// independent part of the self-test (ABI table, client, controls).
 pub(crate) fn spawn_abi_selftest() {
+    #[cfg(feature = "kmod")]
+    kmod_kapi::nv::bringup_busy(true);
     let r = sched::kthread::spawn("nvrm", move || {
         crate::T0.store(sched::monotonic_ns(), Ordering::Relaxed);
         RM_PID.store(sched::current_pid(), Ordering::Relaxed);
@@ -691,6 +704,8 @@ pub(crate) fn spawn_abi_selftest() {
         finish(if pass { "selftest=abi PASSED" } else { "selftest=abi FAILED" });
     });
     if r.is_none() {
+        #[cfg(feature = "kmod")]
+        kmod_kapi::nv::bringup_busy(false);
         nvlog!("[nvrm] could not start the [nvrm] kernel thread\n");
     }
 }

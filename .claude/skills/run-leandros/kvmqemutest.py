@@ -177,7 +177,7 @@ runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm$ACC -cpu host
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
 mon() { (echo "$1"; sleep 2) | socat - UNIX-CONNECT:mon.sock 2>&1 | tr -d '\r'; }
-lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
+lastn() { grep -a '^TICK [0-9]* up=.* its=[0-9]*[[:space:]]*$' $1 2>/dev/null | tail -n 1 | cut -d' ' -f2; }  # whole lines only: a half-written tail line must not read as a tick
 waitn() { # $1 log, $2 min tick, $3 timeout s
   i=0; while [ $i -lt $3 ]; do n=$(lastn $1); [ -n "$n" ] && [ "$n" -ge $2 ] && return 0; sleep 2; i=$((i+2)); done; return 1; }
 rm -f mon.sock mig*.bin s*.log*
@@ -195,13 +195,18 @@ while [ $r -le $ROUNDS ]; do
   ls -la mig$r.bin | cut -c1-60
   mon quit >/dev/null; wait
   rm -f mon.sock
+  echo "ROUND $r: devkvm: $(ls -l /dev/kvm 2>&1 | cut -c1-120) | open: $( (exec 3</dev/kvm) 2>&1 | cut -c1-120 ) | ls: $(ls /dev | tr '\n' ' ' | cut -c1-200)"
+  dmesg 2>/dev/null | grep -a 'KVM' | tail -n 4 | cut -c1-200 | while read l; do echo "ROUND $r: kmsg: $l"; done
   runq s$r.log -incoming "exec:cat mig$r.bin" & P=$!
   waitn s$r.log $((base+6)) 400 || { echo "ROUND $r: NO PROGRESS after restore"; ls -la s$r.log* mon.sock 2>&1 | cut -c1-120 | while read l; do echo "ROUND $r: ls: $l"; done; ps | grep -a '[q]emu-system' | cut -c1-110 | while read l; do echo "ROUND $r: ps: $l"; done; }
   # PC/PSTATE and the next two instructions of every vCPU, four times: a WFI that never wakes shows the same
   # PC every time (timer/IRQ not delivered after the restore), a busy vCPU shows moving PCs.
   for k in 1 2 3 4; do for c in $(seq 0 $((SMP-1))); do mon "cpu $c" >/dev/null
     echo "ROUND $r: pc$k cpu$c: $(mon 'info registers' | grep -a -i 'PC=\|PSTATE' | head -n 2 | tr '\n' ' ' | cut -c1-200)"
-    echo "ROUND $r: pc$k cpu$c insn: $(mon 'x/2i $pc' | tr '\n' '|' | cut -c1-160)"; done; sleep 2; done
+    pcv=$(mon 'info registers' | grep -a -o 'PC=[0-9a-f]*' | head -n 1 | cut -d= -f2)
+    echo "ROUND $r: pc$k cpu$c insn: $(mon "x/2i 0x$pcv" | grep -a '^0x\|^ *0x\|=>' | tr '\n' '|' | cut -c1-160)"; done; sleep 2; done
+  # L1 kernel's own view (kernel/src/kvm/run.rs dump_state, every 20 s per vCPU): vtimer ctl/cval/cntvoff, PPI 27/30 vGIC state, LRs, exit counts
+  dmesg 2>/dev/null | grep -a 'KVM\] dump' | tail -n 6 | cut -c1-420 | while read l; do echo "ROUND $r: l1: $l"; done
   echo "ROUND $r: vm: $(mon 'info status' | grep -a -i 'VM status' | head -n 1)"
   tail -n 6 s$r.log | cut -c1-200 | while read l; do echo "ROUND $r: serial: $l"; done
   grep -a -m1 -A12 'blocked for more than' s$r.log | cut -c1-150 | while read l; do echo "ROUND $r: hung: $l"; done
@@ -258,14 +263,22 @@ def run_mig_case(check, env):
     drv("run", f"echo {b} | base64 -d > /root/n/mig.sh", "60", "aarch64", timeout=100, env=env)
     # (its, smp, rounds, accel options): without the ITS (INTx through GICv3 SPIs) and with it (MSI-X through LPIs),
     # 1 and 2 vCPUs; the last variant migrates with KVM_CAP_DIRTY_LOG_RING (QEMU `-accel kvm,dirty-ring-size=4096`)
-    for its, smp, rounds, acc in (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096")):
+    variants = (("off", 1, 1, ""), ("on", 1, 1, ""), ("off", 2, 1, ""), ("on", 2, 2, ""), ("on", 2, 1, ",dirty-ring-size=4096"))
+    # LEANDROS_KVMQEMU_VARIANTS=0,3 runs only those variants (soak of the flaky ones)
+    sel = os.environ.get("LEANDROS_KVMQEMU_VARIANTS")
+    if sel:
+        variants = tuple(variants[int(i)] for i in sel.split(","))
+    for its, smp, rounds, acc in variants:
         tag = f"migrate its={its}" + (" dirty-ring" if acc else "")
-        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | tail -n 110", "2400", "aarch64", timeout=2500, env=env)
+        rc, out = drv("run", f"sh /root/n/mig.sh {its} {smp} {rounds} {acc} 2>&1 | grep -a -v '^rg:' | tail -n 160", "2400", "aarch64", timeout=2500, env=env)
         print(out[-3500:])
         check(f"{tag}: nested guest boots from an ext4 root", "NESTED-ROOT: ext4 mounted" in out and "NESTED-EXT4ROOT:" in out, "ext4 root")
         check(f"{tag}: guest ticks before the save", "MIG_BOOT_TIMEOUT" not in out, "boot")
         for r in range(1, rounds + 1):
             check(f"{tag} round {r}: migration to a file completes", re.search(rf"ROUND {r}: Migration status: .*completed", out) is not None, "status")
+            # reopen-after-close: the previous QEMU (and its /dev/kvm fd) is gone; the node must still exist and open
+            check(f"{tag} round {r}: /dev/kvm reopens after the previous QEMU exited",
+                  re.search(rf"ROUND {r}: devkvm: crw\S* .*/dev/kvm \| open: *\|", out) is not None, "/dev/kvm gone after close")
             check(f"{tag} round {r}: restored guest keeps running (timer, ping, blk, ext4 write)",
                   f"ROUND {r}: NO PROGRESS" not in out and f"ROUND {r}: before=" in out, "no progress after restore")
 

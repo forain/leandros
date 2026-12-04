@@ -11,7 +11,15 @@
 //! empty display list over the background colour, verifies the pipe and holds it for the given
 //! time. An unplug tears the pipe down at once; so does the kexec stop hook.
 //!
-//! Knobs: `pi.kms.hpd=off` disables the thread.
+//! HPD by interrupt: the `aon_intr` l2 controller (SPI 239, `brcm,bcm2711-l2-intc`) carries each
+//! port's `hpd-connected` / `hpd-removed` edges (hwirq 7/8 and 14/15, `bcm2712.dtsi`). The handler
+//! only counts the edge and wakes the thread; the thread keeps the debounce / storm policy of the
+//! poll. While the IRQ is live the poll only samples every `FALLBACK_POLL_NS` (a missed edge is
+//! still caught there); a change being debounced keeps the 100 ms cadence. If the controller cannot
+//! be claimed, or more than `IRQ_STORM_MAX` edges arrive in one window, the sources are masked and
+//! the 100 ms poll is the whole mechanism again.
+//!
+//! Knobs: `pi.kms.hpd=off` disables the thread; `pi.kms.hpdirq=0` keeps the pure poll.
 
 use super::*;
 use super::hpd::{self, Hpd, Out, Port1};
@@ -40,6 +48,41 @@ static DRM_OWNED: AtomicBool = AtomicBool::new(false);
 static STORMS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// aon_intr hwirqs per port: [hpd-connected, hpd-removed].
+const HPD_HWIRQ: [[u32; 2]; 2] = [[7, 8], [14, 15]];
+static HPD_WAKE: sched::ksync::KSemaphore = sched::ksync::KSemaphore::new(0);
+static HPD_EDGES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static HPD_IRQ_LIVE: AtomicBool = AtomicBool::new(false);
+static HPD_IRQ_STORMS: AtomicU32 = AtomicU32::new(0);
+static HPD_FALLBACK_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// aon_intr handler (hard IRQ): count the edge of port `ctx`, wake the thread. Nothing else.
+extern "C" fn hpd_isr(ctx: usize) -> crate::irq::IrqReturn {
+    if ctx < 2 { HPD_EDGES[ctx].fetch_add(1, Ordering::Relaxed); }
+    HPD_WAKE.up();
+    crate::irq::IrqReturn::Handled
+}
+
+/// Claim the four aon_intr sources. True when every one is routed.
+fn hpd_irq_claim() -> bool {
+    use crate::bcm2712_gpio::{l2_request, L2Id};
+    for n in 0..2 {
+        for h in HPD_HWIRQ[n] {
+            if let Err(e) = l2_request(L2Id::AonIntr, h, hpd_isr, n) {
+                log(&format!("[pikms] hpd: aon_intr hwirq {} unavailable ({:?}); polling only\n", h, e));
+                hpd_irq_release();
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn hpd_irq_release() {
+    use crate::bcm2712_gpio::{l2_free, L2Id};
+    for n in 0..2 { for h in HPD_HWIRQ[n] { l2_free(L2Id::AonIntr, h); } }
+    HPD_IRQ_LIVE.store(false, Ordering::Release);
+}
 struct P1 {
     port: hdmi::Port,
     up: bool,
@@ -67,6 +110,9 @@ pub fn text(out: &mut String) {
             p.blocks, p.changes, p.uevents, STORMS[n].load(Ordering::Relaxed),
             if p.connected && !p.modes.is_empty() { format!(" modes: {}", p.modes) } else { String::new() });
     }
+    let _ = writeln!(out, "pikms: hpd irq: {} edges hdmi0={} hdmi1={} storms={} fallback_samples={}",
+        if HPD_IRQ_LIVE.load(Ordering::Relaxed) { "aon_intr" } else { "poll" }, HPD_EDGES[0].load(Ordering::Relaxed), HPD_EDGES[1].load(Ordering::Relaxed),
+        HPD_IRQ_STORMS.load(Ordering::Relaxed), HPD_FALLBACK_SAMPLES.load(Ordering::Relaxed));
     if let Some(g) = PORT1.try_lock() {
         if let Some(p1) = g.as_ref() {
             let _ = writeln!(out, "pikms: hdmi1 pipe: {} ups={} mode={} last_err={}", if p1.up { "up" } else { "down" }, p1.ups,
@@ -89,10 +135,11 @@ fn edid_of(n: usize, ppc: u32) -> (edid::Edid, usize, Vec<u8>) {
 pub fn start(cmdline: &str, hd: usize) {
     if opt(cmdline, "pi.kms.hpd") == Some("off") { log("[pikms] hpd: thread disabled by pi.kms.hpd=off\n"); return; }
     let hold: Option<u64> = opt(cmdline, "pi.kms.hdmi1test").and_then(|v| v.parse().ok());
-    if sched::kthread::spawn("pikms-hpd", move || run(hd, hold)).is_none() { log("[pikms] hpd: thread did not start\n"); }
+    let irq = opt(cmdline, "pi.kms.hpdirq") != Some("0");
+    if sched::kthread::spawn("pikms-hpd", move || run(hd, hold, irq)).is_none() { log("[pikms] hpd: thread did not start\n"); }
 }
 
-fn run(hd: usize, hold_s: Option<u64>) {
+fn run(hd: usize, hold_s: Option<u64>, want_irq: bool) {
     let mut base = [0usize; 2];
     for n in 0..2 {
         match hdmi::map_hdmi_regs(n) { Some(b) => base[n] = b, None => { log("[pikms] hpd: ioremap failed\n"); return; } }
@@ -101,6 +148,13 @@ fn run(hd: usize, hold_s: Option<u64>) {
     let mut st = [Hpd::new(); 2];
     let mut edids: [Option<edid::Edid>; 2] = [None, None];
     let mut last_health = 0u64;
+    let mut gate = hpd::IrqGate::new();
+    let mut seen_edges = 0u64;
+    let mut fast_until = 0u64;
+    if want_irq && hpd_irq_claim() {
+        HPD_IRQ_LIVE.store(true, Ordering::Release);
+        log(&format!("[pikms] hpd: aon_intr irq live (spi 239, hwirq {:?}); poll falls back to every {} ms\n", HPD_HWIRQ, hpd::FALLBACK_POLL_NS / 1_000_000));
+    }
     log(&format!("[pikms] hpd: polling both ports every {} ms, debounce {} ms{}\n", hpd::POLL_NS / 1_000_000, hpd::DEBOUNCE_NS / 1_000_000,
         match hold_s { Some(h) => format!(", hdmi1 exerciser armed (hold {} s)", h), None => String::new() }));
     while !STOP.load(Ordering::Acquire) && !DEAD.load(Ordering::Relaxed) {
@@ -157,8 +211,26 @@ fn run(hd: usize, hold_s: Option<u64>) {
                 }
             }
         }
-        sched::kthread::sleep_ns(hpd::POLL_NS);
+        // IRQ accounting: edges seen since the last pass feed the storm gate and keep the fast cadence.
+        let edges = HPD_EDGES[0].load(Ordering::Relaxed) + HPD_EDGES[1].load(Ordering::Relaxed);
+        let fresh = edges.wrapping_sub(seen_edges);
+        if fresh > 0 {
+            seen_edges = edges;
+            fast_until = now + 2 * hpd::DEBOUNCE_NS;
+            if edges <= 16 { log(&format!("[pikms] hpd: aon_intr edge(s) +{} (total hdmi0={} hdmi1={})\n", fresh, HPD_EDGES[0].load(Ordering::Relaxed), HPD_EDGES[1].load(Ordering::Relaxed))); }
+            if HPD_IRQ_LIVE.load(Ordering::Acquire) && gate.feed(now, fresh.min(u32::MAX as u64) as u32) == hpd::GateOut::Storm {
+                hpd_irq_release();
+                HPD_IRQ_STORMS.fetch_add(1, Ordering::Relaxed);
+                log(&format!("[pikms] hpd: aon_intr storm ({} edges in one window); sources masked, back to the {} ms poll\n", edges, hpd::POLL_NS / 1_000_000));
+            }
+        }
+        let live = HPD_IRQ_LIVE.load(Ordering::Acquire);
+        let settling = st[0].settling() || st[1].settling() || now < fast_until;
+        let wait = hpd::next_wait_ns(live, settling);
+        if HPD_WAKE.down_timeout(wait) { while HPD_WAKE.try_down() {} }
+        else if live { HPD_FALLBACK_SAMPLES.fetch_add(1, Ordering::Relaxed); }
     }
+    if HPD_IRQ_LIVE.load(Ordering::Acquire) { hpd_irq_release(); }
 }
 
 fn pv1_rd(off: usize) -> u32 { unsafe { ((PV_VA[1].load(Ordering::Relaxed) + off) as *const u32).mmio_read() } }
@@ -234,6 +306,23 @@ pub(super) fn drm_down(why: &str) {
     DRM_OWNED.store(false, Ordering::Release);
 }
 
+/// Lock-free-ish variant of `drm_down` for the console hand-off (VT switch, panic, kexec): only
+/// `try_lock`s, the hardware stop is busy-wait only. False when a lock is held (nothing was done).
+/// The list head stays the caller's (`DRM_OWNED`).
+pub(super) fn drm_down_try(why: &str) -> bool {
+    let Some(_serial) = SERIAL.try_lock() else { return false };
+    let Some(mut g) = PORT1.try_lock() else { return false };
+    if let Some(p1) = g.as_mut() {
+        if p1.up {
+            hw_down(&p1.port);
+            p1.up = false;
+            P1_UP.store(false, Ordering::Release);
+            log(&format!("[pikms] hdmi1: pipe blanked ({})\n", why));
+        }
+    }
+    true
+}
+
 fn note_err(why: &str) {
     let mut g = PORT1.lock();
     if let Some(p) = g.as_mut() { p.last_err = String::from(why); }
@@ -305,6 +394,8 @@ fn port1_down(why: &str) {
 /// kexec stop hook: the next kernel finds HDMI1 as the firmware left it (dark).
 pub fn stop_for_kexec() {
     STOP.store(true, Ordering::Release);
+    HPD_WAKE.up();
+    if HPD_IRQ_LIVE.load(Ordering::Acquire) { hpd_irq_release(); }
     crate::pi_kms::crtcb::stop();
     if !P1_UP.load(Ordering::Acquire) { return; }
     let Some(mut g) = PORT1.try_lock() else { return };

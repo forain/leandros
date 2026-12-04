@@ -160,14 +160,18 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     if w == 0 || h == 0 || w > 4096 || h > 4096 { return Err("size"); }
     let sf = le64(sps, 32);
     let pf = le64(pps, 56);
+    // Without PCM FFmpeg (and Linux) leave the PCM fields wrapped (0xff, 0xff, 0xfd); the core ORs them into
+    // its SPS word unconditionally, so a stream without PCM must present zeros as the stateful parser does.
+    let pcm = sf & 0x10 != 0;
+    let pcm_field = |i: usize| if pcm { sps[i] as u32 } else { 0 };
     let jsps = Sps {
         chroma_format_idc: sps[24] as u32, width: w, height: h,
         bit_depth_luma_minus8: sps[6] as u32, bit_depth_chroma_minus8: sps[7] as u32,
         log2_min_cb_minus3: sps[12] as u32, log2_diff_max_min_cb: sps[13] as u32,
         log2_min_tb_minus2: sps[14] as u32, log2_diff_max_min_tb: sps[15] as u32,
         max_th_depth_inter: sps[16] as u32, max_th_depth_intra: sps[17] as u32,
-        pcm_bit_depth_luma_minus1: sps[18] as u32, pcm_bit_depth_chroma_minus1: sps[19] as u32,
-        log2_min_pcm_cb_minus3: sps[20] as u32, log2_diff_max_min_pcm_cb: sps[21] as u32,
+        pcm_bit_depth_luma_minus1: pcm_field(18), pcm_bit_depth_chroma_minus1: pcm_field(19),
+        log2_min_pcm_cb_minus3: pcm_field(20), log2_diff_max_min_pcm_cb: pcm_field(21),
         max_sub_layers_minus1: sps[25] as u32, separate_colour_plane: sf & 1 != 0,
         amp: sf & 4 != 0, pcm: sf & 0x10 != 0, pcm_loop_filter_disabled: sf & 0x20 != 0,
         scaling_list_enabled: sf & 2 != 0, strong_intra_smoothing: sf & 0x100 != 0, temporal_mvp: sf & 0x80 != 0,
