@@ -1173,13 +1173,17 @@ fn sae_join_ignores_the_stale_disassoc_before_ext_auth_req() {
     d.fw.on("escan", escan_frames(1, &[e]));
     d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
     let req_data = auth_status(1, AP, SSID, &[0; 16]);
-    d.fw.on("join", vec![evf(ev::DISASSOC, 0, 8, 0, &[]), evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
+    // The first join is cancelled by the stale leave (no EXT_AUTH_REQ); only the re-issued join gets one.
+    d.fw.on("join", vec![evf(ev::DISASSOC, 0, 8, 0, &[])]);
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
     d.fw.on_iovar = Some(Box::new(|name, data| {
         if name != "mgmt_frame" { return vec![]; }
         vec![evf(ev::MGMT_FRAME_TXSTATUS, 0, 0, 0, &data[28..32])]
     }));
     let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
     let r = d.join(req, &mut NoObserver, 300);
+    let joins = d.fw.calls.iter().filter(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).count();
+    assert_eq!(joins, 2, "the join is re-issued once after the stale leave");
     assert!(!d.rx.tx_status.is_empty(), "the SAE commit was never sent");
 }
 

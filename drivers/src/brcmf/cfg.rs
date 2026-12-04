@@ -803,6 +803,8 @@ pub struct Rx {
     /// An SAE join is waiting for EXT_AUTH_REQ: our own DISASSOC/DEAUTH before it is the stale
     /// leave of the previous AP, not an outcome of this join.
     pub sae_join: bool,
+    /// A stale own DISASSOC/DEAUTH was swallowed (the firmware dropped the pending join with it).
+    pub stale_leave: bool,
     pub ext_peer: [u8; 6],
     /// Authentication frames from the AP (whole 802.11 frames) for the SAE exchange.
     pub auth_rx: VecDeque<Vec<u8>>,
@@ -821,7 +823,7 @@ impl Rx {
         Rx {
             escan_sync: 0, escan_active: false, escan_done: None, results: Vec::new(),
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
-            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
+            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, stale_leave: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
             events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(),
         }
     }
@@ -837,6 +839,7 @@ impl Rx {
         self.down = None;
         self.ext_auth_req = false;
         self.sae_join = false;
+        self.stale_leave = false;
         self.auth_rx.clear();
         self.tx_status.clear();
     }
@@ -924,7 +927,7 @@ impl RxSink for Rx {
             }
             ev::DEAUTH | ev::DEAUTH_IND | ev::DISASSOC | ev::DISASSOC_IND => {
                 let by_ap = matches!(e.event_type, ev::DEAUTH_IND | ev::DISASSOC_IND);
-                if self.sae_join && self.joining && !by_ap && !self.ext_auth_req && !self.link_seen { return; }
+                if self.sae_join && self.joining && !by_ap && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
                 let r = e.reason as u16;
                 let d = if matches!(e.event_type, ev::DEAUTH | ev::DEAUTH_IND) {
                     Down::Deauth { reason: r, by_ap }
@@ -1763,11 +1766,24 @@ impl<F: Fwil> Brcmf<F> {
         let t_join = (self.env.now_ms)();
         let sae = matches!(req.key, Key::Sae(_));
         let mut w;
+        let mut rejoined = false;
         loop {
             let left = timeout_ms.saturating_sub((self.env.now_ms)().saturating_sub(t_join)).max(1);
-            w = self.wait(left, obs, |r| r.joined() || r.down.is_some() || r.ext_auth_req, |r, o| {
+            w = self.wait(left, obs, |r| r.joined() || r.down.is_some() || r.ext_auth_req || r.stale_leave, |r, o| {
                 if keyed && r.link_seen && !stepped { stepped = true; o.step(Step::Handshake); }
             }).map_err(JoinFail::Fw)?;
+            if sae && self.rx.stale_leave && !self.rx.ext_auth_req && self.rx.down.is_none() {
+                // The leave of the previous AP cancelled our join: issue it once more.
+                self.rx.stale_leave = false;
+                if !rejoined {
+                    rejoined = true;
+                    self.log("join: stale leave of the previous AP swallowed; joining again");
+                    let r = if joined { self.fw.iovar_set("join", &ext_join_params(&req.ssid, req.bssid, req.channel)) }
+                            else { self.fw.cmd_set(cmd::SET_SSID, &join_params(&req.ssid, req.bssid, req.channel)) };
+                    self.step("join again after the stale leave", r).map_err(JoinFail::Fw)?;
+                }
+                continue;
+            }
             if sae && self.rx.ext_auth_req && self.rx.down.is_none() { self.run_sae(req, obs)?; continue; }
             break;
         }
