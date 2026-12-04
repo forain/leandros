@@ -43,6 +43,10 @@ pub mod ev {
     pub const PSK_SUP: u32 = 46;
     pub const IF: u32 = 54;
     pub const ESCAN_RESULT: u32 = 69;
+    /// The firmware asks the host to run SAE (external authentication).
+    pub const EXT_AUTH_REQ: u32 = 187;
+    /// An Authentication frame from the AP, for the host's SAE exchange.
+    pub const EXT_AUTH_FRAME_RX: u32 = 188;
 }
 
 /// Event status values (`BRCMF_E_STATUS_*`).
@@ -191,7 +195,7 @@ pub fn parse_if(data: &[u8]) -> Option<IfEvent> {
 
 /// Bytes in the `event_msgs` mask (`WL_EVENTING_MASK_LEN` of the 7.45
 /// firmware family the CYW43455 runs; events 0..127).
-pub const MASK_LEN: usize = 16;
+pub const MASK_LEN: usize = 24;
 
 /// Builder for the `event_msgs` iovar: bit `n` enables event type `n`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,7 +218,7 @@ impl EventMask {
     pub fn station() -> Self {
         let mut m = Self::none();
         for t in [ev::SET_SSID, ev::JOIN, ev::AUTH, ev::DEAUTH, ev::DEAUTH_IND, ev::ASSOC, ev::REASSOC, ev::DISASSOC,
-                  ev::DISASSOC_IND, ev::LINK, ev::ROAM, ev::PSK_SUP, ev::IF, ev::ESCAN_RESULT] {
+                  ev::DISASSOC_IND, ev::LINK, ev::ROAM, ev::PSK_SUP, ev::IF, ev::ESCAN_RESULT, ev::EXT_AUTH_REQ, ev::EXT_AUTH_FRAME_RX] {
             m = m.set(t);
         }
         m

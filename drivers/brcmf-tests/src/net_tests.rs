@@ -37,6 +37,8 @@ struct Mock {
     on_tx: Option<Box<dyn FnMut(&[u8]) -> Vec<Frame>>>,
     /// Canned answers for iovar gets ("assoc_info", "assoc_req_ies", ...).
     gets: HashMap<String, Vec<u8>>,
+    /// The air's answer to any iovar set (the AP side of a management-frame exchange).
+    on_iovar: Option<Box<dyn FnMut(&str, &[u8]) -> Vec<Frame>>>,
 }
 
 impl Mock {
@@ -82,6 +84,7 @@ impl Fwil for Mock {
         self.calls.push(Call::IovarSet(name.into(), buf.to_vec()));
         if self.refuse.iter().any(|r| r == name) { return Err(FwError::Status(-23)); }
         self.fire(name);
+        if let Some(f) = self.on_iovar.as_mut() { let v = f(name, buf); self.pending.extend(v); }
         Ok(())
     }
     fn tx_data(&mut self, frame: &[u8]) -> Result<(), FwError> {
@@ -196,7 +199,7 @@ fn if_event_parses() {
 #[test]
 fn event_mask_bits() {
     let m = EventMask::station();
-    assert_eq!(m.bytes().len(), 16);
+    assert_eq!(m.bytes().len(), 24);
     for t in [ev::SET_SSID, ev::LINK, ev::DEAUTH, ev::DEAUTH_IND, ev::DISASSOC, ev::DISASSOC_IND, ev::PSK_SUP, ev::ESCAN_RESULT, ev::IF] {
         assert!(m.has(t), "{}", event::name(t));
     }
@@ -1016,4 +1019,100 @@ fn assoc_info_is_read_with_a_full_size_buffer() {
     ]);
     let _ = d.join(psk_req(), &mut Steps::default(), 500);
     assert!(d.rsn.assoc_fw.starts_with("30"), "assoc_fw {}", d.rsn.assoc_fw);
+}
+
+// ── WPA3-Personal (SAE) through the firmware's external-auth path (lane brcmfsae) ──
+
+use crate::wifi_sae as sae;
+
+#[test]
+fn ext_auth_wire_layouts() {
+    // mgmt_frame iovar: brcmf_mf_params_le (30-byte header) + the frame body.
+    let body = [3u8, 0, 1, 0, 0, 0, 0xaa, 0xbb];
+    let fr = wifi_frame::build_auth_frame(&AP, &[1, 2, 3, 4, 5, 6], &body);
+    let p = mgmt_frame_params(&fr, 0xd028, 9).unwrap();
+    assert_eq!(p.len(), 30 + body.len());
+    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 4000, "dwell");
+    assert_eq!(u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize, body.len());
+    assert_eq!(&p[10..12], &fr[0..2], "frame control");
+    assert_eq!(u16::from_le_bytes(p[12..14].try_into().unwrap()), 0xd028);
+    assert_eq!(&p[14..20], &AP);
+    assert_eq!(&p[20..26], &AP);
+    assert_eq!(u32::from_le_bytes(p[26..30].try_into().unwrap()), 9);
+    assert_eq!(&p[30..], &body);
+    assert!(mgmt_frame_params(&fr[..20], 1, 1).is_none());
+    // auth_status: flags, peer, ssid_len, ssid[32], pmkid[16].
+    let s = auth_status(EXTAUTH_SUCCESS, AP, b"homenet", &[7; 16]);
+    assert_eq!(s.len(), 60);
+    assert_eq!(u16::from_le_bytes([s[0], s[1]]), 4);
+    assert_eq!(&s[2..8], &AP);
+    assert_eq!(u32::from_le_bytes(s[8..12].try_into().unwrap()), 7);
+    assert_eq!(&s[12..19], b"homenet");
+    assert_eq!(&s[44..60], &[7; 16]);
+    // Received auth frame: 16-byte wl_event_rx_frame_data, then the frame.
+    let mut d = vec![0u8; 16];
+    d.extend_from_slice(&fr);
+    assert_eq!(rx_mgmt_frame(&d), Some(&fr[..]));
+    assert!(rx_mgmt_frame(&d[..10]).is_none());
+    let m = EventMask::station();
+    assert!(m.has(ev::EXT_AUTH_REQ) && m.has(ev::EXT_AUTH_FRAME_RX));
+}
+
+fn sae_scan_ies() -> Vec<u8> {
+    let mut v = rsn_ies(SSID, 36);
+    let n = v.len();
+    v[n - 6] = 8; // AKM 8 (SAE)
+    v[n - 2] = 0xc0; // MFPC | MFPR
+    v
+}
+
+#[test]
+fn sae_join_end_to_end_against_scripted_ap() {
+    use std::rc::Rc;
+    use std::cell::RefCell;
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let mut rng = |b: &mut [u8]| b.fill(0x5a);
+    let pwe = sae::pwe_hunt_and_peck(pw, &own, &AP, None, &mut rng).unwrap();
+    let ap = Rc::new(RefCell::new(sae::Sae::new(pwe, &mut |b: &mut [u8]| b.fill(0x33)).unwrap()));
+    let mut d = up();
+    let mut e = bss(AP, SSID, 36, -40);
+    e.ies = sae_scan_ies();
+    d.fw.on("escan", escan_frames(1, &[e]));
+    d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
+    let rxf = |frame: Vec<u8>| { let mut x = vec![0u8; 16]; x.extend_from_slice(&frame); evf(ev::EXT_AUTH_FRAME_RX, 0, 0, 0, &x) };
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &[])]);
+    let apc = ap.clone();
+    d.fw.on_iovar = Some(Box::new(move |name, data| {
+        if name != "mgmt_frame" { return vec![]; }
+        let body = &data[30..];
+        let a = sae::parse_auth(body).unwrap();
+        let mut ap = apc.borrow_mut();
+        let mut out = vec![];
+        if a.seq == 1 {
+            ap.process_commit(sae::split_commit(false, a.rest).unwrap().1).unwrap();
+            out.push(rxf(wifi_frame::build_auth_frame(&own, &AP, &sae::commit_frame(0, &[], &ap.commit_body()))));
+            ap.process_commit(&[]).ok();
+        } else {
+            ap.verify_confirm(a.rest).expect("our confirm verifies");
+            let cb = ap.confirm_body().unwrap();
+            out.push(rxf(wifi_frame::build_auth_frame(&own, &AP, &sae::confirm_frame(&cb))));
+        }
+        out
+    }));
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    // The firmware never completes the association in this script: the join times out
+    // AFTER the exchange, with auth_status reported and the PMKID in the RSN IE.
+    let r = d.join(req, &mut NoObserver, 300);
+    assert!(r.is_err());
+    assert_eq!(d.fw.cmd(cmd::SET_WPA_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())), Some(WPA3_AUTH_SAE_PSK));
+    assert_eq!(d.fw.cmd(cmd::SET_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())), Some(3));
+    assert_eq!(d.fw.iovar("mfp").map(|v| v.clone()), Some(2u32.to_le_bytes().to_vec()));
+    let st = d.fw.iovar("auth_status").expect("auth_status sent");
+    assert_eq!(u16::from_le_bytes([st[0], st[1]]), EXTAUTH_SUCCESS);
+    assert_eq!(&st[2..8], &AP);
+    let ie = d.fw.iovar("wpaie").unwrap();
+    assert_eq!(ie[0], 0x30);
+    assert!(ie.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 8]), "AKM 8 in the RSN IE");
+    assert!(ie.windows(16).any(|w| w == ap.borrow().pmkid), "PMKID in the RSN IE");
 }
