@@ -559,9 +559,6 @@ pub fn find_by_class(class: u8, subclass: u8, prog_if: u8) -> Vec<PciDevice> {
 #[cfg(target_arch = "x86_64")]
 static LEGACY_CFG: sched::ksync::KSpinLock<()> = sched::ksync::KSpinLock::new(());
 
-/// Physical ECAM base from ACPI MCFG (x86_64), 0 = none.
-#[cfg(target_arch = "x86_64")]
-static ECAM_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Mapped ECAM pages (x86_64): (bdf, va), mapped on first use, never unmapped.
 #[cfg(target_arch = "x86_64")]
 static ECAM_PAGES: Mutex<Vec<(u16, usize)>> = Mutex::new(Vec::new());
@@ -571,8 +568,8 @@ static ECAM_PAGES: Mutex<Vec<(u16, usize)>> = Mutex::new(Vec::new());
 pub fn init_ecam_from_acpi(rsdp_phys: u64, hhdm: u64) {
     #[cfg(target_arch = "x86_64")]
     {
-        let base = unsafe { boot::acpi::find_ecam_base(rsdp_phys, hhdm) };
-        ECAM_PHYS.store(base, core::sync::atomic::Ordering::Release);
+        // Keeps every MCFG record; ecam_page looks the bus up in segment 0.
+        unsafe { boot::acpi::find_ecam_base(rsdp_phys, hhdm) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     { let _ = (rsdp_phys, hhdm); }
@@ -650,12 +647,11 @@ impl PciFunction {
     pub fn ecam_page(&self) -> usize {
         #[cfg(target_arch = "x86_64")]
         {
-            let base = ECAM_PHYS.load(core::sync::atomic::Ordering::Acquire);
-            if base == 0 { return 0; }
+            let devfn = (self.dev << 3) | self.func;
+            let phys = match boot::acpi::mcfg_config_phys(0, self.bus, devfn) { Some(p) => p, None => return 0 };
             let cached = self.ecam_page_cached();
             if cached != 0 || sched::irqctx::in_interrupt() { return cached; }
             let key = self.bdf();
-            let phys = base + ((key as u64) << 12);
             let va = match mm::kva::ioremap(phys, 4096, mm::kva::CacheMode::Uncached) { Some(v) => v, None => return 0 };
             let mut g = ECAM_PAGES.lock();
             if let Some(&(_, old)) = g.iter().find(|(k, _)| *k == key) {
