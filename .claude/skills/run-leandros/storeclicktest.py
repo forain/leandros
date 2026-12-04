@@ -72,7 +72,7 @@ put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
 if os.environ.get("STORE_OLDENV"):  # reproduce the pre-fix narrow env copy: the GPU gate must go RED
     sh("sed -i 's/|WGPU_BACKEND.*LIBGL_\\[A-Z_\\]\\*)=/)=/' /tmp/cap.sh; grep -c WGPU /tmp/cap.sh", 30)
 sh("/tmp/cap.sh 2>&1", 90)
-put("/tmp/store.sh", ["#!/bin/sh", "set -a; . /tmp/env.txt; set +a", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
+put("/tmp/store.sh", ["#!/bin/sh", "while IFS= read -r l; do [ -n \"$l\" ] && export \"$l\"; done < /tmp/env.txt", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
     "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
