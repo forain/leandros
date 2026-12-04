@@ -117,6 +117,15 @@ def verdict(name, ok, detail=""):
     log(f"VERDICT {name}: {'PASS' if ok else 'FAIL'} {detail}")
 
 
+def tmux(args):
+    return sh(f"alpine-run tmux -S {SOCK} {args}", 60)
+
+
+def screen():
+    return "\n".join(l for l in tmux("capture-pane -p -t bt").splitlines()
+                     if not re.match(r"\s*\[\s*\d+\.\d+\]", l))
+
+
 def strip(raw):
     t = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", raw)
     t = re.sub(r"\x1b[()][0-9A-Za-z]|\x1b[=>]", "", t)
@@ -136,7 +145,11 @@ def main():
     if drv("login", "root", "root", str(int(60 * SCALE))) != 0:
         sys.exit("serial login failed")
     SER = driver._Serial()
-    sh("rm -f /tmp/bt-*; chmod 1777 /tmp", 30)
+    inst = sh("/usr/sbin/alpine-sysroot /opt/alpine tmux > /dev/null 2>&1; echo tmux_rc=$?; "
+              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; rm -f /tmp/bt-*", 600)
+    if "tmux_rc=0" not in inst or "cp_rc=0" not in inst:
+        open(f"{OUT}/install.log", "w").write(inst)
+        sys.exit("tmux/btm install failed")
     memtotal = sh("grep MemTotal /proc/meminfo", 30)
     ncpu = sh("grep -c '^cpu[0-9]' /proc/stat", 30)
     open(f"{OUT}/proc.txt", "w").write(memtotal + ncpu + sh("cat /proc/mounts | head -20; ls /sys/class/hwmon /sys/class/thermal", 30))
@@ -156,23 +169,21 @@ def main():
     ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
-    typ("script -q -c btm /tmp/bt-raw.txt 2>/tmp/bt-err.txt"); key("ret")
-    wait_for("btm", have("btm"), 60 * SCALE)
-    SER.pump(10 * SCALE)
-    open(f"{OUT}/script-err.txt", "w").write(cat("/tmp/bt-err.txt") + sh("ls -l /tmp/bt-raw.txt; which script btm", 30))
-    n1 = wcb()
-    raw1 = sh("cat -v /tmp/bt-raw.txt", 60)
+    typ(f"alpine-run tmux -S {SOCK} new-session -s bt /usr/local/bin/btm"); key("ret")
+    wait_for("btm", lambda: "Processes" in screen(), 90 * SCALE)
+    SER.pump(6 * SCALE)
+    txt = screen()
+    open(f"{OUT}/screen1.txt", "w").write(txt)
     SER.pump(8 * SCALE)
-    n2 = wcb()
-    # the serial echo of cat -v is ^[ notation; undo it
-    raw = raw1.replace("^[", "\x1b")
-    txt = strip(raw)
-    open(f"{OUT}/btm-text.txt", "w").write(txt)
-    sample = sh("cat /proc/meminfo | head -3; cat /proc/stat | grep -c '^cpu[0-9]'", 30)
-    open(f"{OUT}/live.txt", "w").write(sample + sh("cat /proc/net/dev | head -6", 30))
+    txt2 = screen()
+    open(f"{OUT}/screen2.txt", "w").write(txt2)
+    # a live widget changes between two captures (CPU/net/time-based graphs, process %CPU)
+    n1, n2 = len(txt), 1.0
+    changed = txt != txt2
+    open(f"{OUT}/live.txt", "w").write(sh("head -3 /proc/meminfo; head -6 /proc/net/dev; grep -c '^cpu[0-9]' /proc/stat", 30))
 
     missing = [w for w in ("CPU", "Memory", "Network", "Disk", "Temperatures", "Processes") if w not in txt]
-    verdict("render", not missing, f"missing {missing} bytes={n1}")
+    verdict("render", not missing, f"missing {missing} chars={n1}")
 
     mt = re.search(r"MemTotal:\s+(\d+)", memtotal)
     total_gib = int(mt.group(1)) / 1048576 if mt else 0
@@ -186,10 +197,11 @@ def main():
     disk_ok = re.search(r"/dev/\w+|\bvd\w|\bsd\w|\bnvme", txt) is not None
     verdict("data", mem_ok and procs_ok and cpu_ok and disk_ok,
             f"ram shown {shown:.2f} vs {total_gib:.2f} GiB, procs {procs_ok}, cpus {cpu_rows}/{nc}, disk {disk_ok}")
-    verdict("update", n1 > 0 and n2 >= 1.5 * n1, f"{n1} -> {n2} bytes")
+    verdict("update", changed, "screen changed between captures" if changed else "frozen")
 
     key("q")
     SER.pump(4 * SCALE)
+    tmux("kill-server")
     typ("echo bt_back > /tmp/bt-back.txt"); key("ret")
     back = wait_text("/tmp/bt-back.txt", r"bt_back", 60 * SCALE)
     gone = not have("btm")()
