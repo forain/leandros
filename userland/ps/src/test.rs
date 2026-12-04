@@ -105,6 +105,7 @@ fn has_pid_line(text: &[u8], pid: u32) -> bool {
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     if argc > 1 && arg(argv, 1) == b"--argv-child" { return argv_child(argc as usize, argv); }
     if argc > 1 && arg(argv, 1) == b"--env-child" { return env_child(envp); }
+    if argc > 1 && arg(argv, 1) == b"--env-has" { return env_has(); }
     let me = l::getpid();
     let mine = comm_path(me);
     let mut b = [0u8; 32];
@@ -259,6 +260,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     test_threads(me);
     test_argv();
     test_bigenv();
+    test_shell_env();
     test_tty(me);
     // 8. lane procfix
     test_accounting();
@@ -634,6 +636,47 @@ unsafe fn env_child(envp: *const *const u8) -> i32 {
     let mut x = [0u8; 1];
     let _ = sys_read(4, &mut x);
     0
+}
+
+/// `pstest --env-has`: exit status is a bitmask of which ENVDIAG_A..D appear in
+/// /proc/self/environ (A=1, B=2, C=4, D=8).
+unsafe fn env_has() -> i32 {
+    let mut b = [0u8; 4096];
+    let n = read_file(b"/proc/self/environ", &mut b).unwrap_or(0);
+    let mut m = 0;
+    for (bit, name) in [(1, &b"ENVDIAG_A=aaa"[..]), (2, b"ENVDIAG_B=bbb"), (4, b"ENVDIAG_C=ccc"), (8, b"ENVDIAG_D=ddd")] {
+        if b[..n].windows(name.len()).any(|w| w == name) { m |= bit; }
+    }
+    m
+}
+
+/// Runs `sh -c script` and returns the exit status of its last command.
+unsafe fn run_sh(script: &[u8]) -> i32 {
+    let child = l::fork();
+    if child == 0 {
+        let argv: [*const u8; 4] = [b"sh\0".as_ptr(), b"-c\0".as_ptr(), script.as_ptr(), core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        l::execve(b"/bin/sh\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        l::exit(127);
+    }
+    let mut st = 0;
+    l::wait4(child, &mut st, 0, core::ptr::null_mut());
+    (st >> 8) & 0xff
+}
+
+/// The store.sh pattern: variables the shell exports (`export $(...)`, a
+/// prefix assignment, `set -a`) must reach the exec'd program, directly and
+/// through `timeout`.
+unsafe fn test_shell_env() {
+    let st = run_sh(b"export $(printf 'ENVDIAG_A=aaa\\nENVDIAG_B=bbb\\n'); ENVDIAG_C=ccc /bin/pstest --env-has\0");
+    sayln!("  sh export $(..) + prefix assignment -> mask {}", st);
+    check(st == 7, "shell: export $(cmd) and prefix assignment reach the exec'd program");
+    let st = run_sh(b"export $(printf 'ENVDIAG_A=aaa\\nENVDIAG_B=bbb\\n'); timeout 20 /bin/pstest --env-has\0");
+    sayln!("  sh export $(..) then timeout -> mask {}", st);
+    check(st == 3, "shell: exports survive timeout");
+    let st = run_sh(b"printf 'ENVDIAG_A=aaa\\nENVDIAG_D=ddd\\n' > /tmp/envdiag.sh; set -a; . /tmp/envdiag.sh; set +a; /bin/pstest --env-has\0");
+    sayln!("  sh set -a + source -> mask {}", st);
+    check(st == 9, "shell: set -a; . file exports reach the exec'd program");
 }
 
 unsafe fn test_bigenv() {
