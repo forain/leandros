@@ -78,7 +78,7 @@ ser.pump(60 * scale)
 # GPU-only gate: the store must be on the GL/wgpu path (no software/tiny-skia rendering; wgpu_hal::vulkan enumerate_adapters errors from the venus-less ICD are benign)
 put("/tmp/gate.sh", ["#!/bin/sh", "for p in /proc/[0-9]*; do",
     "  tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'cosmic-store appstream' || continue",
-    "  echo STORE_ALIVE; done", "grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' /tmp/store.env",
+    "  echo STORE_ALIVE; echo ENVDIAG id=$(id -u) pid=${p#/proc/} uid=$(grep ^Uid: $p/status) environ=$(wc -c < $p/environ 2>&1) self=$(wc -c < /proc/self/environ 2>&1); done", "grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' /tmp/store.env",
     "echo GATEVK=$(grep -ciE 'tiny.?skia|llvmpipe|softpipe|swrast' /tmp/store.log)"])
 go = sh("/tmp/gate.sh 2>&1", 60)
 gate = "STORE_ALIVE" in go and "\nWGPU_BACKEND=gl" in "\n" + go and "\nICED_BACKEND=wgpu" in "\n" + go and "GATEVK=0" in go
