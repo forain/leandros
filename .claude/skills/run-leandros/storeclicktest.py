@@ -71,7 +71,7 @@ put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY" + GPUENV + ")=' > /tmp/env.txt; break 2; fi",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
 sh("/tmp/cap.sh 2>&1", 90)
-put("/tmp/store.sh", ["#!/bin/sh", "while IFS= read -r l; do [ -n \"$l\" ] && export \"$l\"; done < /tmp/env.txt", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}", "env > /tmp/store.env",
+put("/tmp/store.sh", ["#!/bin/sh", "while IFS= read -r l; do [ -n \"$l\" ] && export \"$l\"; done < /tmp/env.txt", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}", "{ echo WGPU_BACKEND=$WGPU_BACKEND; echo ICED_BACKEND=$ICED_BACKEND; env 2>&1; } > /tmp/store.env",
     "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
