@@ -46,7 +46,7 @@ Options:
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
-                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
+                             autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
@@ -346,6 +346,8 @@ SUITES = {
     "devmem": ["/bin/devmemtest"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
+    # lane faultvma: an unhandled user fault's kill line names pid/comm/VMA (dmesg).
+    "faultvma": ["/bin/sigtest faultvma"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -632,6 +634,7 @@ SUITES = {
     "video": ["host:virglsessiontest.py video"],
     "clickmove": ["host:virglsessiontest.py clickmove"],
     "ccterm": ["host:virglsessiontest.py ccterm"],
+    "bttest": ["host:virglsessiontest.py bttest"],
     "udevhot": ["host:virglsessiontest.py udevhot"],
     "autologin": ["host:autologintest.py"],
     "minimize": ["host:virglsessiontest.py minimize"],

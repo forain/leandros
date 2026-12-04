@@ -2018,3 +2018,31 @@ pub fn proc_partitions(buf: &mut [u8]) -> usize {
     }
     w.n
 }
+
+/// `/proc/diskstats`, Linux 5.5+ layout: `major minor name` and 17 counters
+/// (reads, writes, discards, flushes: ios, merges, sectors, ticks; in flight,
+/// io ticks, weighted ticks). There is no per-device I/O accounting yet, so
+/// every counter reads 0, as on an idle Linux disk; the point is that every
+/// whole disk and partition is listed, which is what monitors (bottom, iostat)
+/// key their disk tables on. Stops at a line boundary when `buf` is full.
+pub fn proc_diskstats(buf: &mut [u8]) -> usize {
+    use core::fmt::Write;
+    struct W<'a> { b: &'a mut [u8], n: usize }
+    impl Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if self.n + s.len() > self.b.len() { return Err(core::fmt::Error); }
+            self.b[self.n..self.n + s.len()].copy_from_slice(s.as_bytes());
+            self.n += s.len();
+            Ok(())
+        }
+    }
+    let mut w = W { b: buf, n: 0 };
+    let b = synced();
+    for e in b.iter() {
+        if !e.in_use || e.special || e.size == 0 { continue; }
+        let mark = w.n;
+        if write!(w, "{:4} {:7} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", e.major, e.minor,
+                  core::str::from_utf8(e.name()).unwrap_or("?")).is_err() { w.n = mark; break; }
+    }
+    w.n
+}
