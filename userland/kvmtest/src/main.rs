@@ -2024,15 +2024,82 @@ unsafe fn ph_dirtyringits() -> bool {
     pass(n, b"ITS command-queue writes made on a vCPU's doorbell land in that vCPU's dirty ring, not the bitmap")
 }
 
+
+// ---- s1ptwaf: stage-2 abort during the guest's stage-1 walk needs write access for the hardware AF update ------
+const TABLE_OFF: usize = 0x8000; // L1 at +0x8000, L2a +0x9000, L2b +0xa000, L3 +0xb000, data page +0xc000, stub +0x100
+const S1_CODE_VA: u64 = 0x4020_0000;
+const REG_MAIR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (10 << 7) | (2 << 3) | 0;
+const REG_TCR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (2 << 7) | (0 << 3) | 2;
+const REG_TTBR0_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (2 << 7) | (0 << 3) | 0;
+
+unsafe fn put_words(dst: *mut u8, w: &[u32]) {
+    for (i, x) in w.iter().enumerate() { (dst as *mut u32).add(i).write_volatile(*x); }
+    coherent(dst);
+}
+unsafe fn put_desc(c: &Ctx, off: usize, idx: usize, d: u64) {
+    let p = c.ram.add(off + idx * 8);
+    (p as *mut u64).write_volatile(d);
+    coherent(p);
+}
+
+/// Guest with the stage-1 MMU on (TCR.HA=1) running through an AF=0 L3 entry that maps `target` at S1_CODE_VA.
+/// `data`: load from it after `set_log(true)` (data abort path); else execute from it (instruction abort path).
+unsafe fn ph_s1ptwaf_one(n: &[u8], data: bool) -> bool {
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::S1PTW_PRE) else { return false; };
+    let dpa = RAM_GPA + 0xc000;
+    let target = if data { dpa } else { S1_CODE_VA };
+    let attr_ram = (1u64 << 2) | (3 << 8);
+    put_desc(&c, TABLE_OFF, 0, (RAM_GPA + 0x9000) | 3);
+    put_desc(&c, TABLE_OFF, 1, (RAM_GPA + 0xa000) | 3);
+    put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54)); // device block, AF=1
+    put_desc(&c, 0xa000, 0, RAM_GPA | 1 | attr_ram | (1 << 10)); // RAM block (code, tables, stub), AF=1
+    put_desc(&c, 0xa000, 1, (RAM_GPA + 0xb000) | 3);
+    put_desc(&c, 0xb000, 0, target | 3 | attr_ram); // L3 page, AF=0
+    let l3 = c.ram.add(0xb000);
+    if data {
+        put_words(c.ram.add(0x100), &blob::S1PTW_LOAD);
+        (c.ram.add(0xc000) as *mut u32).write_volatile(0x5a);
+        coherent(c.ram.add(0xc000));
+        if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    } else {
+        let code = mmap(null_mut(), 0x1000, 3, 0x22, -1, 0);
+        if code as isize == -1 { return fail(n, b"mmap code errno", errno() as u64); }
+        put_words(code as *mut u8, &blob::S1PTW_EXEC);
+        let rg = MemRegion { slot: 1, flags: 0, gpa: S1_CODE_VA, size: 0x1000, hva: code as u64 };
+        if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(code) errno", errno() as u64); }
+    }
+    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32) | (1u64 << 39);
+    let (x5, x7) = if data { (RAM_GPA + 0x100, S1_CODE_VA) } else { (S1_CODE_VA, 0) };
+    for (r, v) in [(core_x(1), 0xff00u64), (core_x(2), tcr), (core_x(3), RAM_GPA + TABLE_OFF as u64), (core_x(5), x5), (core_x(7), x7)] {
+        if !set_u64(c.vcpu, r, v) { return fail(n, b"set x1..x7 errno", errno() as u64); }
+    }
+    let Some(h) = expect_mmio(n, &c, b"HAFDBS report", MMIO_GPA, true, 4) else { return false; };
+    if h == 0 { return skip(n, b"ID_AA64MMFR1.HAFDBS == 0, guest has no hardware AF update"); }
+    let Some(v) = expect_mmio(n, &c, b"walk through AF=0 entry", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"guest report (want 0x5a)", v, 0x5a) { return false; }
+    coherent(l3);
+    let d = (l3 as *const u64).read_volatile();
+    if !want(n, b"L3 descriptor AF (want 1)", (d >> 10) & 1, 1) { return false; }
+    pass(n, if data { b"load through an AF=0 entry under dirty logging completed, AF set by the walker" }
+            else { b"fetch through an AF=0 entry completed, AF set by the walker" })
+}
+unsafe fn ph_s1ptwaf() -> bool {
+    let a = ph_s1ptwaf_one(b"s1ptwaf", false);
+    let b = ph_s1ptwaf_one(b"s1ptwaf", true);
+    a && b
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 32] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 33] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
-    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
+    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

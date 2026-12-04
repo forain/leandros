@@ -146,3 +146,23 @@ fn sgi_register_decode() {
     assert!(!t(0, 11, 7, false).is_sgi_write()); // the old, wrong SGI0R encoding
     assert!(!t(0, 11, 5, true).is_sgi_write());
 }
+
+// ISS bits: WnR = 6, S1PTW = 7 (data abort), S1PTW = 7 (instruction abort).
+#[test]
+fn fault_access_s1ptw_is_a_write_never_exec() {
+    const DABT: u64 = 0x24 << 26 | IL;
+    const IABT: u64 = 0x20 << 26 | IL;
+    let acc = |esr: u64| fault_access(&decode(esr, 0, 0x4000_0000 >> 8));
+    // Plain data read / write: WnR decides, never exec.
+    assert_eq!(acc(DABT | 0x07), (false, false));
+    assert_eq!(acc(DABT | 1 << 6 | 0x07), (true, false));
+    // Data abort on a stage-1 table walk with WnR=0: the walker may still write the descriptor (AF/DBM).
+    assert_eq!(acc(DABT | 1 << 7 | 0x0f), (true, false));
+    assert_eq!(acc(DABT | 1 << 7 | 1 << 6 | 0x0f), (true, false));
+    // Plain instruction fetch: exec, not write.
+    assert_eq!(acc(IABT | 0x07), (false, true));
+    // Instruction abort on a stage-1 table walk: a (write) access to a table page, not an execute.
+    assert_eq!(acc(IABT | 1 << 7 | 0x0f), (true, false));
+    // Non-abort exits need no mapping.
+    assert_eq!(fault_access(&Exit::Irq), (false, false));
+}
