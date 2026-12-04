@@ -401,6 +401,10 @@ pub struct KmsPipe {
     pub vblank_enable: Option<fn(on: bool) -> bool>,
     /// The console owns the scanout again: turn the pipe off. Lock-free.
     pub console_restore: Option<fn()>,
+    /// Pre-check of a flip `queue` would accept: an `Ok` here means `queue` with the same arguments
+    /// cannot fail (the core calls it for every touched pipe before queueing any, so a multi-CRTC
+    /// commit is all-or-nothing). `None`: nothing to check beyond what the core already does.
+    pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError>>,
 }
 
 /// Historic name (the second pipe only).

@@ -5810,6 +5810,14 @@ static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
 
 /// A cookie for this commit's event (nonzero), or None when the table is
 /// full (answered EBUSY).
+/// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
+/// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
+const KMS_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
+const KMS_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
+fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) -> bool {
+    xi == 2 && user_data == knob && px.name == "stub"
+}
+
 fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     // The retry timer `ext_event_complete` may need from IRQ context is
     // created here, in task context (it allocates).
@@ -9058,6 +9066,34 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
+        // ── Extra pipes: pre-check every flip and allocate every event before ANY state is applied
+        // (modesets included) or any flip queued, so a failure here leaves the commit unapplied: no
+        // earlier pipe's flip is queued and no event is delivered (the guard cancels the cookies).
+        let ev_pre: [::core::cell::Cell<u32>; 3] = [::core::cell::Cell::new(0), ::core::cell::Cell::new(0), ::core::cell::Cell::new(0)];
+        struct ExEvGuard<'a>(&'a [::core::cell::Cell<u32>; 3]);
+        impl Drop for ExEvGuard<'_> {
+            fn drop(&mut self) { for c in self.0.iter() { if c.get() != 0 { ext_event_cancel(c.get()); } } }
+        }
+        let _ex_ev_guard = ExEvGuard(&ev_pre);
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
+            let out_x = take_out_fence(xi);
+            if xs[xi].fb {
+                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let chk = if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { Err(DriverError::Errno(EBUSY)) }
+                    else { px.flip_check.map_or(Ok(()), |f| f(xs[xi].token, sx, sy)) };
+                if let Err(e) = chk { out_flip_signal(out_x); return Err(e); }
+            }
+            if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
+                if kms_knob(px, xi, user_data, KMS_KNOB_C_EVENT) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
+                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } ev_pre[xi].set(c); }
+                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                }
+            }
+        }
+
         // Modesets before any core state is stored: a refused modeset changes nothing.
         // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
         // with the whole desired state, else each pipe's own modeset/disable).
@@ -9133,13 +9169,7 @@ impl DrmDeviceInterface {
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
-            let out_x = take_out_fence(xi);
-            let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
-                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
-                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
-                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
-                }
-            } else { 0 };
+            let ev_x = ev_pre[xi].replace(0);
             if xs[xi].fb {
                 let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
                 let r = match px.queue_fenced {
