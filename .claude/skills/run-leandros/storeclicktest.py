@@ -67,13 +67,26 @@ put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "for n in cosmic-session cosmic-comp cosmic-panel; do for c in /proc/[0-9]*/comm; do",
     "  [ \"$(cat $c 2>/dev/null)\" = \"$n\" ] || continue; d=${c%/comm}",
     "  if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -q '^DBUS_SESSION_BUS_ADDRESS=.'; then",
-    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY)=' > /tmp/env.txt; break 2; fi",
+    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY|WGPU_BACKEND|ICED_BACKEND|VK_ICD_FILENAMES|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|LEANDROS_[A-Z_]*|GBM_[A-Z_]*|LIBGL_[A-Z_]*)=' > /tmp/env.txt; break 2; fi",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
+if os.environ.get("STORE_OLDENV"):  # reproduce the pre-fix narrow env copy: the GPU gate must go RED
+    sh("sed -i 's/|WGPU_BACKEND.*LIBGL_\\[A-Z_\\]\\*)=/)=/' /tmp/cap.sh; grep -c WGPU /tmp/cap.sh", 30)
 sh("/tmp/cap.sh 2>&1", 90)
 put("/tmp/store.sh", ["#!/bin/sh", "set -a; . /tmp/env.txt; set +a", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
     "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
+# GPU-only gate: the store must be on the GL/wgpu path (no Vulkan probing, no tiny-skia CPU rendering)
+put("/tmp/gate.sh", ["#!/bin/sh", "for p in /proc/[0-9]*; do",
+    "  [ \"$(cat $p/comm 2>/dev/null)\" = cosmic-store ] || continue",
+    "  tr '\\0' '\\n' < $p/environ | grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' | sed 's/^/GATEENV /'; done",
+    "echo GATEVK=$(grep -ci vulkan /tmp/store.log)"])
+go = sh("/tmp/gate.sh 2>&1", 60)
+gate = "GATEENV WGPU_BACKEND=gl" in go and "GATEENV ICED_BACKEND=wgpu" in go and "GATEVK=0" in go
+log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BACKEND=wgpu or store.log has vulkan lines)")
+if not gate:
+    sh("grep -i vulkan /tmp/store.log | head -n 3 | cut -c1-200", 30); ok()
+    print("storeclick FAIL: GPU gate"); sys.exit(2)
 ppm = g.shot(f"{out}/probe-1.ppm")
 w, h = g.ppm_size(ppm)
 cx, cy = (int(v) for v in os.environ.get("STORE_CLICK", f"{w // 2},{h // 2}").split(","))
