@@ -146,7 +146,7 @@ def main():
         sys.exit("serial login failed")
     SER = driver._Serial()
     inst = sh("/usr/sbin/alpine-sysroot /opt/alpine tmux > /dev/null 2>&1; echo tmux_rc=$?; "
-              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; echo 'set -g remain-on-exit on' > /opt/alpine/etc/bt.conf; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm\\necho btm_rc=$?\\nsleep 120\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
+              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; printf 'set -g remain-on-exit on\\nset -g default-shell /bin/sh\\n' > /opt/alpine/etc/bt.conf; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm\\necho btm_rc=$?\\nsleep 120\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
     if "tmux_rc=0" not in inst or "cp_rc=0" not in inst:
         open(f"{OUT}/install.log", "w").write(inst)
         sys.exit("tmux/btm install failed")
