@@ -1303,11 +1303,11 @@ impl<F: Fwil> Brcmf<F> {
                 let _ = self.step("iovar sae_password", r);
             }
         }
-        if x & 32 == 0 {
-            let r = self.fw.iovar_set("wpaie", &ie);
-            let _ = self.step("iovar wpaie (late)", r);
-        }
-        let _ = self.iovar_u32("sup_wpa", 0);
+        // Linux (brcmf_set_key_mgmt) re-sends wpa_auth after the mfp step, then join_pref
+        // (RSSI) precedes the join. No second wpaie, no sup_wpa without the idsup cap.
+        self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
+        let r = self.fw.iovar_set("join_pref", &[1, 2, 0, 0]);
+        let _ = self.step("iovar join_pref (rssi)", r);
         self.host = Some(HostSup { pmk: [0; 32], rsn_ie: ie, akm: 8, group_tkip: false, sup: None, ap: req.bssid.unwrap_or([0; 6]) });
         self.sup_used = "host";
         Ok(true)

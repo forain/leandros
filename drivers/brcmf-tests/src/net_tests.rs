@@ -1130,6 +1130,17 @@ fn sae_join_end_to_end_against_scripted_ap() {
     let st = d.fw.iovar("auth_status").expect("auth_status sent");
     assert_eq!(u16::from_le_bytes([st[0], st[1]]), EXTAUTH_SUCCESS);
     assert_eq!(&st[2..8], &AP);
+    // Linux's pre-join order (brcmf_cfg80211_connect): wpaie once, wpa_auth, auth, wsec, mfp,
+    // wpa_auth again, join_pref, join; no sup_wpa without idsup.
+    let order: Vec<&str> = d.fw.calls.iter().filter_map(|c| match c {
+        Call::CmdSet(x, _) if *x == cmd::SET_WPA_AUTH => Some("wpa_auth"),
+        Call::CmdSet(x, _) if *x == cmd::SET_AUTH => Some("auth"),
+        Call::CmdSet(x, _) if *x == cmd::SET_WSEC => Some("wsec"),
+        Call::IovarSet(n, _) if ["wpaie", "mfp", "join_pref", "join", "sup_wpa"].contains(&n.as_str()) => Some(n.as_str()),
+        _ => None,
+    }).skip_while(|n| *n != "wpaie").collect();
+    let order = &order[..order.iter().position(|n| *n == "join").unwrap() + 1]; // (a PMKID wpaie follows the exchange)
+    assert_eq!(order, ["wpaie", "wpa_auth", "auth", "wsec", "mfp", "wpa_auth", "join_pref", "join"]);
     let ie = d.fw.iovar("wpaie").unwrap();
     assert_eq!(ie[0], 0x30);
     assert!(ie.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 8]), "AKM 8 in the RSN IE");
