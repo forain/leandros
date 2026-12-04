@@ -535,8 +535,10 @@ impl RateMeter {
         }
     }
 
-    /// End of the start-up transient: everything counted so far is excluded from the verdict.
+    /// End of the start-up transient: everything counted so far is excluded from the verdict,
+    /// including a half-ring step seen before the mark (`bad` only judges the window).
     pub fn mark(&mut self) {
+        self.bad = false;
         self.marked = true;
         self.mark_total = self.total;
         self.mark_periods = self.periods;
@@ -562,51 +564,58 @@ impl RateMeter {
 /// Re-train check: does the programmed audio setup still read back? CRP_CFG must keep the
 /// external-CTS enable and N, CTS_0 its value, and the audio packet / MAI config registers all
 /// the bits we set (a firmware re-train that keeps N can still drop the rest).
+///
+/// A register that reads all ones (dead bus, gated block) says nothing about the setup: it
+/// falls back to "intact" for that register rather than reprogramming in a loop on a readback
+/// that cannot show a loss. The other registers are still checked.
 pub fn setup_intact(crp: u32, cts0: u32, apc: u32, mai_cfg: u32, n: u32, cts: u32, mask: u32) -> bool {
     let (want_apc, want_mai) = (audio_packet_config(mask), mai_config(mask));
-    crp & 0x010f_ffff == crp_cfg(n)
-        && cts0 & 0xf_ffff == cts & 0xf_ffff
-        && apc & want_apc == want_apc
-        && mai_cfg & want_mai == want_mai
+    let dead = |v: u32| v == u32::MAX;
+    (dead(crp) || crp & 0x010f_ffff == crp_cfg(n))
+        && (dead(cts0) || cts0 & 0xf_ffff == cts & 0xf_ffff)
+        && (dead(apc) || apc & want_apc == want_apc)
+        && (dead(mai_cfg) || mai_cfg & want_mai == want_mai)
 }
 
 /// The audio InfoFrame rewrite when the packet slot was busy: retried without waiting, one
 /// tick at a time. `Disable` stops the slot, `Write` rewrites and re-enables it once idle,
-/// `GiveUp` re-enables the old contents after too many busy ticks.
+/// `GiveUp` re-enables the old contents once the wall-clock deadline ([`INFOFRAME_RETRY_NS`]
+/// after the deferral) has passed with the slot still busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfoframeStep { Nothing, Disable, Write, GiveUp }
 
-pub const INFOFRAME_RETRY_TICKS: u32 = 100;
+/// How long a deferred rewrite may wait for the slot to go idle. Wall clock, so a hot update
+/// loop cannot burn the budget early and a slow timer cannot stretch it.
+pub const INFOFRAME_RETRY_NS: u64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InfoframeRetry {
     pending: bool,
     disabled: bool,
-    busy_ticks: u32,
+    deadline_ns: u64,
     logged: bool,
 }
 
 impl InfoframeRetry {
-    pub const fn new() -> Self { InfoframeRetry { pending: false, disabled: false, busy_ticks: 0, logged: false } }
+    pub const fn new() -> Self { InfoframeRetry { pending: false, disabled: false, deadline_ns: 0, logged: false } }
     pub fn is_pending(&self) -> bool { self.pending }
-    /// The blocking write found the slot busy. True the first time only (the caller logs once).
-    pub fn defer(&mut self) -> bool {
+    /// The blocking write found the slot busy at `now_ns`. True the first time only (the caller logs once).
+    pub fn defer(&mut self, now_ns: u64) -> bool {
         self.pending = true;
         self.disabled = false;
-        self.busy_ticks = 0;
+        self.deadline_ns = now_ns.saturating_add(INFOFRAME_RETRY_NS);
         let first = !self.logged;
         self.logged = true;
         first
     }
     /// A blocking write succeeded: nothing is owed any more.
-    pub fn done(&mut self) { self.pending = false; self.disabled = false; self.busy_ticks = 0; }
-    /// One tick; `slot_busy` is the packet status bit (read non-blockingly).
-    pub fn tick(&mut self, slot_busy: bool) -> InfoframeStep {
+    pub fn done(&mut self) { self.pending = false; self.disabled = false; self.deadline_ns = 0; }
+    /// One tick at `now_ns`; `slot_busy` is the packet status bit (read non-blockingly).
+    pub fn tick(&mut self, now_ns: u64, slot_busy: bool) -> InfoframeStep {
         if !self.pending { return InfoframeStep::Nothing; }
         if !self.disabled { self.disabled = true; return InfoframeStep::Disable; }
         if !slot_busy { self.done(); return InfoframeStep::Write; }
-        self.busy_ticks += 1;
-        if self.busy_ticks >= INFOFRAME_RETRY_TICKS { self.done(); return InfoframeStep::GiveUp; }
+        if now_ns >= self.deadline_ns { self.done(); return InfoframeStep::GiveUp; }
         InfoframeStep::Nothing
     }
 }
