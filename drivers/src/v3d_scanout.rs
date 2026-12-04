@@ -196,14 +196,16 @@ fn pk_ov_check(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<()
 }
 fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
     if crtc > 1 { return Err(DriverError::InvalidParameter); }
+    if crtc == 0 && r.zpos != 0 { crate::pi_kms::overlay_zpos(idx, r.zpos)?; }
     if r.token == 0 { return if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, None) } else { crate::pi_kms::overlay_set(idx, None) }; }
     let (obj, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
     pk_ov_check(crtc, idx, r)?;
+    if crtc == 0 { crate::pi_kms::overlay_zpos(idx, r.zpos)?; }
     // The GPU wrote the BO: its last job retires before the HVS reads it.
     if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
     if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, Some((obj, q))) } else { crate::pi_kms::overlay_set(idx, Some((obj, q))) }
 }
-fn pk_ov_zpos(_crtc: usize, idx: usize) -> u32 { 1 + idx as u32 }
+fn pk_ov_zpos(crtc: usize, idx: usize) -> u32 { if crtc == 0 { crate::pi_kms::overlay_zpos_get(idx) } else { 1 + idx as u32 } }
 static PIKMS_OVL: gpu_kms::KmsOverlay = gpu_kms::KmsOverlay { count: pk_ov_count, set: pk_ov_set, check: pk_ov_check, zpos: pk_ov_zpos };
 
 /// (phys, pitch, width, height) of a cursor image source; the GPU's last job on its BO retires first.
@@ -426,7 +428,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     if core::ptr::eq(s, &HVS) { gpu_kms::register_flip(&HVS_FLIP); }
     if core::ptr::eq(s, &PIKMS) {
         gpu_kms::register_flip(&PIKMS_FLIP);
-        if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); }
+        if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); gpu_kms::set_zpos_mutable(0); }
         if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
         if crate::pi_kms::modeset_ready() {
             gpu_kms::register_modeset_a(&PIKMS_MODESET_A);

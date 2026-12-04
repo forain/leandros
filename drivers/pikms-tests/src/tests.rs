@@ -1074,3 +1074,44 @@ mod plane_sets {
         assert_eq!(plane_possible_crtcs(1), 0b010);
     }
 }
+
+// ---- overlay zpos: a plane's stacking order is changeable (lane piplanes2) ----
+
+#[cfg(test)]
+mod zpos_order {
+    use crate::plane::*;
+    use crate::regs::*;
+
+    fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true } }
+    fn req(x: i32) -> Req { Req { fb: fb(), src: [0, 0, 64 << 16, 64 << 16], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn default_zpos_is_overlay_index_and_cursor_on_top() {
+        assert_eq!(SlotSet::new().zpos, [1, 2, CURSOR_ZPOS]);
+        assert_eq!(stack_order(&[1, 2, CURSOR_ZPOS]), [0, 1, CURSOR]);
+    }
+
+    #[test]
+    fn higher_zpos_is_later_in_the_list_ties_by_index_cursor_always_last() {
+        assert_eq!(stack_order(&[2, 1, 0]), [1, 0, CURSOR]);
+        assert_eq!(stack_order(&[5, 5, 0]), [0, 1, CURSOR]);
+        assert_eq!(stack_order(&[0, 255, 0]), [0, 1, CURSOR]);
+    }
+
+    #[test]
+    fn compose_follows_zpos_and_offs_stay_per_slot() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(1));
+        s.req[1] = Some(req(2));
+        s.req[CURSOR] = Some(req(3));
+        s.zpos = [2, 1, CURSOR_ZPOS];
+        let mut nop = |_: u32, _: u32| {};
+        let c = s.compose(&PRIM, 1920, 1080, &mut upm, &mut nop, &mut |_, _| true);
+        assert_eq!(c.offs, [Some(16), Some(8), Some(24)]);
+        assert_eq!(c.out[16 + 1] & 0x1fff, 1);
+        assert_eq!(c.out[8 + 1] & 0x1fff, 2);
+        assert_eq!(c.cursor.unwrap().0, 24);
+    }
+}

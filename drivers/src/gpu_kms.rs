@@ -566,6 +566,12 @@ pub struct KmsOverlay {
 
 static OVERLAY: AtomicPtr<KmsOverlay> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Bit per CRTC whose overlay planes take a changeable zpos (default: all fixed).
+static ZPOS_MUT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn set_zpos_mutable(crtc: usize) { ZPOS_MUT.fetch_or(1 << crtc, Ordering::Release); }
+pub fn zpos_mutable(crtc: usize) -> bool { ZPOS_MUT.load(Ordering::Acquire) & (1 << crtc) != 0 }
+pub fn zpos_mutable_any() -> bool { ZPOS_MUT.load(Ordering::Acquire) != 0 }
+
 pub fn register_overlay(o: &'static KmsOverlay) { OVERLAY.store(o as *const KmsOverlay as *mut KmsOverlay, Ordering::Release); }
 
 #[inline]

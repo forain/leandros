@@ -121,6 +121,8 @@ struct State {
     ev: u32,
     /// Overlay/cursor planes (index `plane::CURSOR` is the cursor) and the UPM allocator they draw from.
     slots: [Slot; plane::SLOTS],
+    /// Stacking value per plane slot (overlays changeable through the DRM zpos property).
+    zpos: [u32; plane::SLOTS],
     upm: plane::UpmAlloc,
     /// UPM blocks released by a hidden plane: (base, handle, frame count then).
     upm_stale: Vec<(u32, u32, u32)>,
@@ -325,7 +327,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     *STATE.lock() = Some(State {
         port, phase: Phase::Adopted, alloc, cur: 0, pend: 0, pending: false, cur_obj: 0, pend_obj: 0, ev: 0,
         cur_phys: 0, cur_pitch: 0, cur_w: 0, cur_h: 0, pend_phys: 0, pend_pitch: 0, pend_w: 0, pend_h: 0,
-        slots: [Slot::default(); plane::SLOTS], upm, upm_stale: Vec::new(), last_prim: None,
+        slots: [Slot::default(); plane::SLOTS], zpos: [1, 2, plane::CURSOR_ZPOS], upm, upm_stale: Vec::new(), last_prim: None,
         cur_len: 0, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS], cur_cursor: None, pend_cursor: None,
         extra: Vec::new(), issued_ns: 0, stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd_count(), flips: 0,
     });
@@ -701,7 +703,12 @@ fn compose(s: &mut State, p: &Prim) -> Result<Comp, DriverError> {
     let mut prim_words = [0u32; plane::WORDS];
     prim_words.copy_from_slice(&prim_list[..plane::WORDS]);
     let mut out = [0u32; plane::LIST_MAX];
-    let (len, offs) = plane::build_list(&mut out, &prim_words, &words);
+    let (len, offs) = plane::build_list_ordered(&mut out, &prim_words, &words, &plane::stack_order(&s.zpos));
+    {
+        let o = plane::stack_order(&s.zpos);
+        let code = (o[0] * 100 + o[1] * 10 + o[2]) as u32;
+        if proc::LIST_ORDER.swap(code, Ordering::Relaxed) != code && words[0].is_some() && words[1].is_some() { proc::ZPOS_REORDERS.fetch_add(1, Ordering::Relaxed); }
+    }
     let Some(head) = s.alloc.alloc(len, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else {
         unref_all(p.obj, &ov);
         proc::set_err("no free dlist RAM");
@@ -784,6 +791,20 @@ pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
         Some(at) => { s.alloc.free(at); Ok(()) }
         None => { proc::set_err("overlay check: no free dlist RAM"); Err(DriverError::InvalidParameter) }
     }
+}
+
+/// Set overlay `idx`'s stacking value; takes effect with the next `overlay_set` (the same commit).
+pub fn overlay_zpos(idx: usize, z: u32) -> Result<(), DriverError> {
+    if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
+    let mut g = STATE.lock();
+    let s = g.as_mut().ok_or(DriverError::NotFound)?;
+    s.zpos[idx] = z.min(plane::CURSOR_ZPOS - 1);
+    Ok(())
+}
+
+/// Current stacking value of overlay `idx`.
+pub fn overlay_zpos_get(idx: usize) -> u32 {
+    STATE.lock().as_ref().map_or(1 + idx as u32, |s| s.zpos[idx.min(plane::OVERLAYS - 1)])
 }
 
 /// Show (`Some((obj, req))`) or hide overlay `idx`.
