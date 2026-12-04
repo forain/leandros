@@ -1341,7 +1341,9 @@ fn sae_pmksa_is_cached_and_used_on_reuse() {
     assert!(d.host_has_pmk() || d.pmksa_count() == 1, "cache kept");
     assert_eq!(flushes(&d), 1, "no flush when the PMKSA is cached");
     let ie = d.fw.iovar("wpaie").unwrap();
-    assert!(ie.windows(16).any(|w| w == id), "cached PMKID in the RSN IE");
+    // The firmware appends the PMKID from its own list to the association request; a second one
+    // in the wpaie makes the AP refuse the association (Pi 5, status 1).
+    assert!(!ie.windows(16).any(|w| w == id), "no PMKID in the wpaie: the firmware adds it");
     // The firmware's PMKSA list holds the entry (Linux set_pmksa: npmk 1, bssid, pmkid), else it
     // never skips the exchange.
     let list = d.fw.iovar("pmkid_info").unwrap();

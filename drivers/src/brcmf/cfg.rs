@@ -436,7 +436,7 @@ pub struct JoinOpts {
     /// RSN IE put in message 2: the firmware's association request IE
     /// ("assoc_req_ies") when it reports one (auto/fw), or the IE we built.
     pub msg2ie: Msg2Ie,
-    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up. PMKSA reuse only: 2048 keep SAE auth, 4096 also WLC_SET_WSEC_PMK with the PMK, 8192 no PMKID in the wpaie.
+    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up. PMKSA reuse only: 2048 keep SAE auth, 4096 also WLC_SET_WSEC_PMK with the PMK, 8192 also put the PMKID in the wpaie (the default leaves it out).
     pub sae: u32,
 }
 
@@ -1359,7 +1359,9 @@ impl<F: Fwil> Brcmf<F> {
         let target = req.bssid.or_else(|| self.bss_for(req).map(|b| b.bssid));
         let cached = target.and_then(|t| self.pmksa.iter().find(|p| p.bssid == t).map(|p| (p.pmkid, p.pmk)));
         self.pmksa_used = None;
-        let want_id = cached.as_ref().filter(|_| self.opts.sae & 8192 == 0).map(|c| &c.0);
+        // The firmware adds the PMKID from its pmkid_info list to the association request itself;
+        // a second one from the wpaie makes the AP refuse it (Pi 5: SET_SSID status 1).
+        let want_id = cached.as_ref().filter(|_| self.opts.sae & 8192 != 0).map(|c| &c.0);
         let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, want_id);
         if let (Some(c), Some(t)) = (cached.as_ref(), target) {
             self.pmksa_used = target;
