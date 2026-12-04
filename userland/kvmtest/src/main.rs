@@ -531,6 +531,39 @@ unsafe fn ph_vtimerimask() -> bool {
     fail(n, b"line never asserted after unmask, stage", stage as u64)
 }
 
+/// A vtimer that expires mid-run, while the previous expiry was already delivered (PPI 27
+/// off), must still cause an exit soon: the host re-samples the timer about every 1 ms.
+/// Guest: expiry #1 (0x11), re-arm 1 ms out, spin 5 ms without touching the timer (0x22).
+/// Without a bound only a 100 Hz host tick (at most 1 in 6 ms) leaves the guest.
+unsafe fn ph_vtimerrun() -> bool {
+    let n = b"vtimerrun";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::VTIMER_RUN) else { return false; };
+    let mut first = u64::MAX;
+    for _ in 0..4000 {
+        let (rc, e) = vrun(c.vcpu);
+        let r = rd32(c.run, R_EXIT_REASON);
+        if (rc < 0 && e == EINTR) || (rc == 0 && r == EXIT_INTR) { continue; }
+        if rc != 0 { return fail(n, b"KVM_RUN errno", e as u64); }
+        if r != EXIT_MMIO { return fail(n, b"exit_reason (want 6=MMIO)", r as u64); }
+        let mut total = 0u64;
+        if ioctl(c.vcpu, KVM_LEANDROS_VCPU_EXITS, &mut total as *mut u64) != 0 { return fail(n, b"VCPU_EXITS errno", errno() as u64); }
+        match rd64(c.run, R_MMIO_DATA) & 0xffff_ffff {
+            0x11 => first = total,
+            0x22 => {
+                if first == u64::MAX { return fail(n, b"marker order", 0); }
+                // exits between the two markers, not counting the 0x22 exit itself
+                let mid = total - first - 1;
+                if mid < 3 { return fail(n, b"exits in the 5 ms window after a delivered expiry (want >= 3)", mid); }
+                return pass(n, b"timer expiry after a delivered one leaves the guest within ~1 ms");
+            }
+            v => return fail(n, b"unexpected mmio marker", v),
+        }
+    }
+    fail(n, b"markers never seen", 0)
+}
+
 /// More VMs than VMIDs (8-bit VMID space = 255): Linux never fails CREATE_VM for it, it
 /// allocates a VMID per run with generations and flushes the TLBs on rollover. Runs every
 /// VM twice (second pass re-adopts or re-allocates a VMID of the new generation).
@@ -1464,13 +1497,15 @@ struct ItsW { c: Ctx, t: *mut u8, g: c_int, its: c_int, q: u64 }
 
 /// VM + 2 vCPUs + vGICv3 + ITS (bases, INIT), table slot at TB, LPI properties 8192..8448 enabled
 /// (priority 0xa0), command queue/device/collection tables programmed, ITS enabled. `None` = failed or skipped.
-unsafe fn its_world(n: &[u8], kvm: c_int, code: &[u32]) -> Option<ItsW> {
+unsafe fn its_world(n: &[u8], kvm: c_int, code: &[u32]) -> Option<ItsW> { its_world_ring(n, kvm, code, 0, false) }
+/// `its_world` with a per-vCPU dirty ring of `ring_bytes` (0 = none) and, with `bitmap`, WITH_BITMAP.
+unsafe fn its_world_ring(n: &[u8], kvm: c_int, code: &[u32], ring_bytes: u64, bitmap: bool) -> Option<ItsW> {
     let pvm = ioctl(kvm, KVM_CREATE_VM, 0usize);
     if pvm < 0 { fail(n, b"CREATE_VM errno", errno() as u64); return None; }
     let (r3, _) = create_dev(pvm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST);
     close(pvm);
     if r3 < 0 { close(kvm); skip(n, b"no GICv3 vGIC on this host"); return None; }
-    let c = setup(n, kvm, code)?;
+    let c = setup_ring(n, kvm, code, ring_bytes, bitmap)?;
     let t = mmap(null_mut(), TB_SIZE, 3, 0x22, -1, 0);
     if t as isize == -1 { fail(n, b"mmap tables errno", errno() as u64); return None; }
     let t = t as *mut u8;
@@ -1738,6 +1773,7 @@ unsafe fn ph_itsstress() -> bool {
 // ---- dirty logging: in-place write upgrade, batching, dirty ring ----------------------------------
 const KVM_RESET_DIRTY_RINGS: usize = 0xAEC7;
 const KVM_LEANDROS_DIRTY_STATS: usize = 0x8030_AEF8;
+const KVM_LEANDROS_VCPU_EXITS: usize = 0x8008_AEF9;
 const CAP_DIRTY_LOG_RING: usize = 192;
 const CAP_DIRTY_LOG_RING_ACQ_REL: usize = 223;
 const CAP_DIRTY_LOG_RING_WITH_BITMAP: usize = 225;
@@ -1939,15 +1975,64 @@ unsafe fn ph_dirtyring() -> bool {
     pass(n, b"vCPU writes land in the mmapped ring, RESET consumes+re-protects, soft limit exits KVM_RUN with DIRTY_RING_FULL")
 }
 
+
+/// Guest: store 5 * 32 to GITS_CWRITER (ITS+0x88) from the vCPU, so the ITS processes the queued commands in
+/// vCPU context, then report at MMIO_GPA.
+static ITS_CWRITER_BLOB: [u32; 7] = [
+    0xd2a10100, // movz x0, #0x808, lsl #16
+    0xd2801401, // movz x1, #0xa0
+    0xf9004401, // str x1, [x0, #0x88]
+    0xd2a12003, // movz x3, #0x900, lsl #16
+    0x52800022, // movz w2, #1
+    0xb9000062, // str w2, [x3]
+    0x14000000, // b .
+];
+
+/// Kernel writes made while a vCPU runs the ITS (command queue processing: DTE and ITE clears) push to THAT
+/// vCPU's dirty ring (Linux kvm_write_guest from vcpu context -> kvm_vcpu_mark_page_dirty), not the bitmap.
+unsafe fn ph_dirtyringits() -> bool {
+    let n = b"dirtyringits";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(mut w) = its_world_ring(n, kvm, &ITS_CWRITER_BLOB, 4096, true) else { return false; };
+    if !qcmds(&mut w, &[c_mapd(true), c_mapc(1, 0, true), c_mapti(3, 8200, 1), C_SYNC]) { return fail(n, b"setup commands not consumed", 0); }
+    if w.q != 4 { return fail(n, b"queue position", w.q); }
+    // MAPD (invalid) clears the DTE and the mapped ITE; the guest rings the doorbell. CREADR must not move yet.
+    let cmd = c_mapd(false);
+    for (j, q) in cmd.iter().enumerate() { tw(w.t, T_CMDQ + 4 * 32 + (j * 8) as u64, *q); }
+    let rg = MemRegion { slot: 1, flags: MEM_LOG_DIRTY_PAGES, gpa: TB, size: TB_SIZE as u64, hva: w.t as u64 };
+    if ioctl(w.c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"table slot LOG_DIRTY_PAGES errno", errno() as u64); }
+    if expect_mmio(n, &w.c, b"report", MMIO_GPA, true, 4).is_none() { return false; }
+    match dev_get(w.its, 8, 0x90) { Some(r) if r == 5 * 32 => {} Some(r) => return fail(n, b"CREADR after the vCPU doorbell", r), None => return fail(n, b"CREADR errno", errno() as u64) }
+    if !want(n, b"DTE cleared", tq(w.t, T_DEVTAB + ITS_DEV * 8), 0) { return false; }
+    if !want(n, b"ITE cleared", tq(w.t, T_ITT + 3 * 8), 0) { return false; }
+    let mut tail = 0u32;
+    let mut out = [(0u32, 0u64); 512];
+    let k = ring_harvest(&w.c, 256, &mut tail, &mut out);
+    let (mut dt, mut it, mut other) = (0u64, 0u64, 0u64);
+    for &(sl, pg) in &out[..k] {
+        if sl == 1 && pg == (T_DEVTAB - TB) >> 12 { dt += 1 } else if sl == 1 && pg == (T_ITT - TB) >> 12 { it += 1 } else { other += 1 }
+    }
+    if !want(n, b"ring entries for the device table page", dt, 1) { return false; }
+    if !want(n, b"ring entries for the ITT page", it, 1) { return false; }
+    if !want(n, b"other ring entries", other, 0) { return false; }
+    let mut bm = [0u64; 8];
+    let l = DirtyLog { slot: 1, pad: 0, bitmap: bm.as_mut_ptr() as u64 };
+    if ioctl(w.c.vm, KVM_GET_DIRTY_LOG, &l as *const DirtyLog) != 0 { return fail(n, b"GET_DIRTY_LOG(table slot) errno", errno() as u64); }
+    if !want(n, b"table slot bitmap (the vCPU's writes belong in the ring)", bm.iter().fold(0, |a, b| a | b), 0) { return false; }
+    close(w.its); close(w.g); close(w.c.vm); close(kvm);
+    pass(n, b"ITS command-queue writes made on a vCPU's doorbell land in that vCPU's dirty ring, not the bitmap")
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 30] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 32] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
-    (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring),
-    (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
+    (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
+    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

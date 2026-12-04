@@ -917,6 +917,11 @@ fn kmodplat_checks(t: &mut T) {
     t.check(exports::kapi_rp1_irq_request(KmodId(60023), 6, true, kp_irq, 0) == -19, "rp1_irq_request off the Pi 5 -> -19");
     t.check(exports::kapi_rp1_irq_free(KmodId(60023), 6) == -19, "rp1_irq_free of an unheld source -> -19");
     t.check(exports::lookup("kapi_rp1_irq_request").is_some() && exports::lookup("kapi_rp1_irq_free").is_some(), "rp1 irq exports in KSYMTAB");
+    // SPI request for the sdhci module (any-CPU routing, independent of V3D): bad arguments refused, no Pi 5 -> -19.
+    t.check(exports::kapi_irq_request_spi_any(KmodId(0), 273, kp_irq, 0) == -22 && exports::kapi_irq_request_spi_any(KmodId(60023), 31, kp_irq, 0) == -22 && exports::kapi_irq_request_spi_any(KmodId(60023), 1020, kp_irq, 0) == -22, "irq_request_spi_any bad args -> -22");
+    #[cfg(not(all(target_arch = "aarch64", feature = "rpi5")))]
+    t.check(exports::kapi_irq_request_spi_any(KmodId(60023), 273, kp_irq, 0) == -19, "irq_request_spi_any off the Pi 5 -> -19");
+    t.check(exports::lookup("kapi_irq_request_spi_any").is_some(), "irq_request_spi_any in KSYMTAB");
 }
 
 /// L5a: the PCI / memory / entropy kapi exports, called through the KSYMTAB addresses
@@ -2454,7 +2459,7 @@ fn kmodkapi_nv(t: &mut T) {
     for n in ["kapi_wq_create", "kapi_wq_queue", "kapi_wq_flush", "kapi_wq_destroy", "kapi_wq_queue_system", "kapi_wq_flush_system",
               "kapi_sleep_ns", "kapi_cond_resched", "kapi_active_cpu_count", "kapi_realtime_ns", "kapi_current_tgid", "kapi_current_euid",
               "kapi_host_capable", "kapi_exe_path", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
-              "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold",
+              "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold", "kapi_nv_bringup",
               "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
               "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",
               "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending", "kapi_tsc_khz", "kapi_msi_set_masked", "kapi_cpu_id"] {

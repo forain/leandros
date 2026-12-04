@@ -11,6 +11,7 @@
 //!   6  /dev/media2     media controller of rpi-hevc-dec
 //!   7  /dev/video20    rpi-hevc-stateful, Pi 5 HEVC stateful decoder (`hevc_stateful.rs`, CONFIG_RPI_HEVC)
 //!   8  /dev/video12    vdec-test through the streaming-decoder hook
+//!   9  /dev/video13    vdec-test with asynchronous job completion (`job_done`)
 //!   4  request fds     MEDIA_IOC_REQUEST_ALLOC hands out opens of this
 //!                      hidden node (`/dev/media-request`), one request each
 //!
@@ -52,10 +53,16 @@ pub(super) const DEV_MEDIA: u32 = 3;
 pub(super) const DEV_REQ: u32 = 4;
 pub(super) const DEV_HEVC: u32 = 5;
 pub(super) const DEV_MEDIA_HEVC: u32 = 6;
+/// Node numbers of rpi-hevc-dec, /dev/video19 + /dev/media2 as on Raspberry Pi OS: the single source for the
+/// registered paths' minors and for the media controller's topology.
+pub(super) const HEVC_VIDEO_MINOR: u32 = 19;
+pub(super) const HEVC_MEDIA_MINOR: u32 = 2;
 /// /dev/video20, rpi-hevc-stateful decoder front-end (`hevc_stateful.rs`).
 pub(super) const DEV_HEVC_SF: u32 = 7;
 /// /dev/video12, vdec-test through the streaming-decoder hook.
 pub(super) const DEV_VDEC_SS: u32 = 8;
+/// /dev/video13, vdec-test whose jobs complete later through `m2m::job_done`.
+pub(super) const DEV_VDEC_AS: u32 = 9;
 
 pub(super) const VFS_OPEN: u64 = 0x10;
 pub(super) const VFS_CLOSE: u64 = 0x13;
@@ -103,6 +110,31 @@ pub(crate) fn init() {
 pub(super) fn register_node(path: &'static str, dev_id: u32, major: u32, minor: u32) {
     let port = PORT.load(Ordering::Acquire);
     if port != 0 { vfs::register_device_notify_open(path, port, dev_id, major, minor); }
+    // The hidden request node has no sysfs entry; every other node shows up in
+    // /sys/class/{video4linux,media} and /sys/dev/char/<major>:<minor>.
+    if dev_id == DEV_REQ { return; }
+    let mut n = NODES.lock();
+    if n.iter().any(|x| x.1 == major && x.2 == minor) { return; }
+    n.push((dev_id, major, minor));
+    if n.len() == 1 { vfs::sysv4l::set_ops(&SYSV4L_OPS); }
+}
+
+/// (dev_id, major, minor) of the registered nodes, in registration order.
+static NODES: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+static SYSV4L_OPS: vfs::sysv4l::Ops = vfs::sysv4l::Ops { node: sysv4l_node };
+
+fn sysv4l_node(i: usize) -> Option<vfs::sysv4l::Node> {
+    let (dev, major, minor) = *NODES.lock().get(i)?;
+    let media = major == MEDIA_MAJOR;
+    let mut node = vfs::sysv4l::Node { media, minor, name: [0; vfs::sysv4l::NAME_MAX], name_len: 0 };
+    if !media {
+        let card = m2m::card_of(dev).unwrap_or("video");
+        let k = card.len().min(vfs::sysv4l::NAME_MAX - 1);
+        node.name[..k].copy_from_slice(&card.as_bytes()[..k]);
+        node.name_len = k;
+    }
+    Some(node)
 }
 
 // ── message and user-memory helpers ─────────────────────────────────────────
@@ -171,7 +203,7 @@ fn handle(msg: &Message, caller: u32, target: u32) -> Message {
     let dev = msg_arg(msg, 0) as u32;
     match dev {
         DEV_CAM => camera::handle(msg, caller, target),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS => m2m::handle(dev, msg),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS | DEV_VDEC_AS => m2m::handle(dev, msg),
         DEV_MEDIA | DEV_MEDIA_HEVC => media::handle_media(msg),
         DEV_REQ => media::handle_request(msg),
         _ => reply(-38),
@@ -182,7 +214,7 @@ fn handle(msg: &Message, caller: u32, target: u32) -> Message {
 pub(super) fn mmap_frames(dev_id: u32, open_id: u32, off: usize, len: usize) -> Result<Vec<usize>, isize> {
     match dev_id {
         DEV_CAM => camera::mmap_frames(open_id, off, len),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS => m2m::mmap_frames(open_id, off, len),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS | DEV_VDEC_AS => m2m::mmap_frames(open_id, off, len),
         _ => Err(EINVAL),
     }
 }
@@ -195,7 +227,7 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
     if port == 0 || port != PORT.load(Ordering::Acquire) { return None; }
     let r = match dev_id {
         DEV_CAM if ty == 0x56 => camera::ioctl(pid, fd, if open_id == 0 { u32::MAX } else { open_id }, cmd, arg),
-        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
+        DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS | DEV_VDEC_AS if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
         DEV_MEDIA | DEV_MEDIA_HEVC if ty == 0x7C => media::ioctl_media(pid, dev_id, cmd, arg),
         DEV_REQ if ty == 0x7C => media::ioctl_request(open_id, cmd),
         _ => return None,

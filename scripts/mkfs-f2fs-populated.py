@@ -2081,6 +2081,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("killmt", p, 0o100755))
 
+    # mmapfixrace: MAP_FIXED over a big range must not expose a hole to a sibling mmap.
+    p = f"userland/mmapfixrace/target/{_musl_triple}/release/mmapfixrace"
+    if os.path.exists(p):
+        bin_files.append(("mmapfixrace", p, 0o100755))
+
     # futextest: futex keying, robust lists, PI hand-off (lane futex).
     p = f"userland/futextest/target/{_musl_triple}/release/futextest"
     if os.path.exists(p):

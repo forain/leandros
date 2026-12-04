@@ -38,6 +38,20 @@ class Gate(unittest.TestCase):
         self.assertFalse(pi_sync.shadow_gate(None, FakeR("SHADOWFIX-RC=0\nSHADOWFIX-CHECK=0\n"))[0])
 
 
+class Classify(unittest.TestCase):
+    def test_sys_is_skipped(self):
+        # /sys is synthesised by the kernel: every manifest entry under it (drm class nodes, the v3d device dir and its
+        # uevent/subsystem attrs, /sys/dev/char links) is an intercepted node that can never be written, so a sync
+        # that tried them reported FAIL for each (6 on the 2026-11 pi-sync).
+        for p in ("/sys", "/sys/class/drm", "/sys/class/drm/card0", "/sys/class/drm/renderD128",
+                  "/sys/dev/char/226:0", "/sys/dev/char/226:128", "/sys/devices/platform/axi/2000000.v3d",
+                  "/sys/devices/platform/axi/2000000.v3d/uevent", "/sys/devices/platform/axi/2000000.v3d/subsystem",
+                  "/sys/devices/platform/axi/2000000.v3d/drm/renderD128", "/sys/bus/platform", "/sys/class/input"):
+            self.assertEqual(pi_sync.classify(p), "skip", p)
+        for p in ("/bin/ls", "/etc/os-release", "/usr/lib/libdrm.so.2", "/etc/leandros/x", "/etc/passwd"):
+            self.assertNotEqual(pi_sync.classify(p), "skip", p)
+
+
 class MainPhases(unittest.TestCase):
     """pi_sync.main(): phase one swaps the unguarded paths, then the gate runs,
     phase two swaps the PAM-dependent ones only when the gate passed."""

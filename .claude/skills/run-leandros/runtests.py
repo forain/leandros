@@ -21,12 +21,14 @@ Options:
                              nitrox86 host:nitrotest.py alone (x86_64 without PIT/HPET/i8042/display, EC2 Nitro-like)
                              nitrolevel host:nitrolevel.py alone (nitrox86 + KVM CPUID level capped below 0x15: TSC from kvmclock, clockdrift < 0.1 %)
                              pcibridge host:pcibridgetest.py alone (root port -> PCI bridge -> virtio-rng, own boot)
+                             mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
+                             hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
                              nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
                              kmodbuild host:kmodbuildtest.py (every loadable module builds and links against the kernel export table)
@@ -37,9 +39,11 @@ Options:
                              vkwl     host:vkwltest.py alone (x86_64 --venus: Vulkan swapchain on a Wayland surface into cosmic-comp, frame callbacks counted)
                              kvmqemuv2 host:kvmqemutest.py on a gic-version=2 outer machine (GICv2 vGIC, nested -M virt,gic-version=2)
                              kvmqemu  host:kvmqemutest.py alone (aarch64 TCG, CONFIG_KVM=y, network: apk QEMU `-accel kvm` boots an Alpine kernel in the guest)
-                             kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM; needs BUILD_KVM_SIBLING=1 build)
+                             kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM, incl. a Limine E2H-drop first boot (case L); needs BUILD_KVM_SIBLING=1 build)
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
+                             kvmgate  meta: kvm + kvmv2 + kvmvhe, each in its own runtests process (they set process-wide env), up to
+                                      --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
@@ -49,6 +53,8 @@ Options:
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
+                             rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
+                             dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; skips without the fixture)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
@@ -338,10 +344,12 @@ SUITES = {
     "ffreq": [FFREQ_CHECK],
     "e2fs": [E2FS_CHECK],
     "devmem": ["/bin/devmemtest"],
+    # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
+    "mmapfixrace": ["/bin/mmapfixrace"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
-                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest",
+                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace",
                 "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
                 "/bin/f2fstest mmaporphan /root",
@@ -577,12 +585,15 @@ SUITES = {
     "vkwlload": ["host:vkwlload.py"],  # vkwl 900 frames + /proc/drm/fence_stats before/after
     # lane dtbres: devices behind PCIe root port -> PCI-PCI bridge (own boot).
     "pcibridge": ["host:pcibridgetest.py"],
+    # lane mcfgseg: MCFG records (segment + bus range) kept; device behind a pxb-pcie expander (bus 0x41) enumerated (own boot, x86_64).
+    "mcfgseg": ["host:mcfgsegtest.py"],
     # lane nitrox86: x86_64 with no PIT/HPET/i8042/display (EC2 Nitro-like): login on serial, TSC stated, clock true (own boot).
     "nitrox86": ["/bin/timertest", "host:nitrotest.py"],
     # lane ec2qemu: as nitrox86 with CPUID leaves 0x15/0x16 hidden (-cpu host,level=0xd): kvmclock must supply the TSC rate.
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
     "kvm": ["/bin/kvmtest all"],
+    "kvmgate": [],  # meta-suite, see KVMGATE / run_meta (kvmcfgq)
     "kvmv2": ["/bin/kvmtest all"],
     # lane el2drop: a NON-KVM kernel entered at EL2 with E2H=1 + MMU on (Limine + virtualization=on) must boot and drop to EL1.
     "el2boot": ["/bin/true", "/bin/sh -c 'dmesg | grep -q \"running at EL1\"'"],
@@ -594,6 +605,8 @@ SUITES = {
     "blkpgreg": ["host:blkpgregtest.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
     "rpi5check": ["host:rpi5checktest.py"],
+    # Pi 5 HDMI audio pure logic: cargo test of drivers/hdmi-audio-tests (host only, no boot).
+    "hdmiaud": ["host:hdmiaudtest.py"],
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
@@ -661,6 +674,10 @@ SUITES = {
     "kmodkapi": ["host:kmodkapitest.py"],
     # lane instsetup-tests: personalized wipe-mode install on nvme (alice / Europe/Berlin / de:nodeadkeys / --lock-root), ~25+ min per arch. Opt-in.
     "instsetup": ["host:instsetuptest.py"],
+    # lane rawwrite: raw block-node write rate (aligned + unaligned head/tail) with MB/s floors on virtio-blk and NVMe. Opt-in.
+    "rawwrite": ["host:rawwritetest.py"],
+    # lane rawwrite: dualboot-reinstall-test.sh (keep-home reinstall on the 60 GiB fixture). Opt-in, slow; skips without the fixture.
+    "dbreinstall": ["host:dbreinstalltest.py"],
     # lane instsetup-tests: the installer GUI setup pages in a live GPU COSMIC session against the fake backend. Opt-in.
     "guiwalk": ["host:../../../ports/leandros-installer/test/guiwalk.py"],
     # lane sleepwake: ktest=sleepstress (6 kthreads loop msleep, a busy-waiting watcher reports a stuck sleeper). Opt-in.
@@ -737,6 +754,9 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
+    # atomic/legacy round trips (lane vrrcore).
+    "vrr": ["/bin/drmsmoke --vrr"],
     "i915crtc2": ["/bin/drmsmoke --crtc2"],
     # Three CRTCs on the stub pipes B and C with the global KmsPipes apply, per-CRTC
     # events/vblank/fences, overlays and connector link props (lane multicrtc).
@@ -778,9 +798,9 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500,
+HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):
@@ -799,7 +819,7 @@ def find_fails(out):
 # arch). A run of the other arch reports them as a skip, not a failure.
 HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kexecacpitest.py": "x86_64", "nvmemsixtest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
-                  "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64"}
+                  "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "mcfgsegtest.py": "x86_64"}
 
 
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
@@ -809,6 +829,9 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
+# Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
+# virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
+GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
 
 
 # ---- failure evidence -------------------------------------------------------
@@ -1182,6 +1205,68 @@ def partition(cmds, k, dur):
     return [[cmds[i] for i in sorted(b, key=lambda i: (self_boots(cmds[i]), i))] for b in bins], load
 
 
+# kvmcfgq: suites that need a CONFIG_KVM=y kernel, and the merge-queue KVM gate (one runtests process each).
+KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig"}
+KVMGATE = ["kvm", "kvmv2", "kvmvhe"]
+
+
+def kernel_has(arch, sym):
+    """True if the build's resolved Kconfig (build-all.sh: target/kconfig-<arch>/.config) sets CONFIG_<sym>=y."""
+    try:
+        with open(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")) as f:
+            return f"CONFIG_{sym}=y" in f.read().split()
+    except OSError:
+        return False
+
+
+def run_meta(arch, tag, subs, k):
+    """Meta-suite: each sub-suite in its own runtests process (own shard tree, run id, TMPDIR), up to k at
+    once. '=== ' lines pass through as '=== [sub] ...'. A sub-suite that prints no '=== ' line (an early
+    SKIP/return) is a FAIL here: the gate must never pass on nothing run."""
+    import shutil
+    import threading
+    out = os.path.join(os.environ.get("FFSESSION_OUT", "/tmp/ffsession"), f"tests-{tag}")
+    rid = os.environ.get("LEANDROS_RUN_ID", "runtests")
+    lock, sem, res = threading.Lock(), threading.Semaphore(max(1, k)), {}
+
+    def one(s):
+        with sem:
+            sd = os.path.join(out, f"m-{s}")
+            shutil.rmtree(sd, ignore_errors=True)
+            os.makedirs(os.path.join(sd, "tmp"), exist_ok=True)
+            tree = os.path.join(sd, "tree")
+            make_shard_tree(tree)
+            env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-{s}", FFSESSION_OUT=sd, TMPDIR=os.path.join(sd, "tmp"))
+            p = subprocess.Popen([sys.executable, os.path.join(tree, ".claude", "skills", "run-leandros", "runtests.py"),
+                                  arch, f"{tag}-{s}", "--suite", s], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, bufsize=1, env=env, cwd=tree)
+            n = 0
+            for line in p.stdout:
+                line = line.rstrip("\n")
+                with lock:
+                    if line.startswith("=== "):
+                        n += 1
+                        print(f"=== [{s}] {line[4:]}", flush=True)
+                    else:
+                        print(f"[{s}] {line}", flush=True)
+            rc = p.wait()
+            if n == 0:
+                with lock:
+                    print(f"=== [{s}] (no result line): RC=1 [fail, 0.0s] fails=1 nothing ran", flush=True)
+                rc = rc or 1
+            res[s] = rc
+            shutil.rmtree(tree, ignore_errors=True)
+
+    ths = [threading.Thread(target=one, args=(s,), daemon=True) for s in subs]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    ok = all(res.get(s) == 0 for s in subs)
+    print(f"boots failed: {sum(1 for s in subs if res.get(s) != 0)}/{len(subs)}; overall: {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
 def make_shard_tree(dest):
     """A view of the checkout for one shard: everything symlinked except the mutable disk images and
     EFI vars (reflink copies) and this harness directory (a real copy, so driver.REPO_ROOT, which is
@@ -1351,6 +1436,13 @@ def main(argv):
             cmds.append(a); i += 1
     if not cmds and not suites:
         suites = ["regress"]
+    if suites == ["kvmgate"]:
+        if not kernel_has(arch, "KVM"):
+            print("=== kvmgate kconfig preflight: RC=1 [fail, 0.0s] fails=1 kernel built without CONFIG_KVM=y "
+                  "(farm: RG_KCFG=kvm regress3.sh; local: build-all.sh --kconfig kvm)")
+            print("boots failed: 0/0; overall: FAIL")
+            return 1
+        return run_meta(arch, tag, KVMGATE, max(shards, 1))
     for s in suites:
         if s not in SUITES:
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
@@ -1366,6 +1458,13 @@ def main(argv):
         os.environ["LEANDROS_VIRT"] = "1"  # driver.py: virt,virtualization=on + -cpu cortex-a76
         if "kvmv2" in suites:
             os.environ["LEANDROS_GIC"] = "2"  # GICv2 virt machine (Pi 5 shape)
+    if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and not kernel_has(arch, "KVM"):
+        _fl = driver._accel_flags(arch, mode)
+        if "-accel" in _fl and _fl[_fl.index("-accel") + 1].startswith("tcg"):
+            print(f"=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 {sorted(KVM_KERNEL_SUITES & set(suites))} need CONFIG_KVM=y "
+                  "(target/kconfig-aarch64/.config lacks it; farm: RG_KCFG=kvm regress3.sh; local: build-all.sh --kconfig kvm)")
+            print("boots failed: 0/0; overall: FAIL")
+            return 1
     if "el2boot" in suites:
         if arch != "aarch64":
             print("SKIP el2boot: aarch64 only")
@@ -1387,6 +1486,8 @@ def main(argv):
         cmdline = "timer.dead_delay=1 timer.fixmask=7"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
+    if "vrr" in suites and cmdline is None:
+        cmdline = "drm.vrrsim=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "i915crtc2" in suites and cmdline is None:
@@ -1476,7 +1577,10 @@ def main(argv):
                         # an earlier self-booting script stopped our VM: boot it again
                         if not boot_and_login(arch, mode, gpu, scale, run):
                             raise RuntimeError("reboot failed")
-                    if c.startswith("host:"):
+                    if c in GPU_ONLY_CMDS and gpu == "none":
+                        r = {"rc": 0, "status": "skip", "secs": 0.0,
+                             "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                    elif c.startswith("host:"):
                         r = host_run(c, timeout, arch, scale)
                     elif c.startswith("rawline:"):
                         r = rawline_run(c, timeout, arch)

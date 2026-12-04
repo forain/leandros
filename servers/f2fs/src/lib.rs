@@ -9855,8 +9855,12 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // chain flag, commit a non-umount CP before accepting writes, so a
         // stale chain stamped against the old CP is dead and the first fsync
         // of the session can chain. A failed commit leaves `lx_open` false.
-        let lx_mount_cp = durable::lx_enabled()
-            || (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
+        // With the knob on, the era opens at the session's first checkpoint
+        // (the first fsync takes one while `lx_open` is false), so a mount
+        // that recovered nothing writes nothing: like Linux, a read-only
+        // workload (mmap read faults) must not touch the medium at mount.
+        let lx_mount_cp = !durable::lx_enabled()
+            && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
         if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only { write_checkpoint(ms, false); }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }

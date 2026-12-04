@@ -206,6 +206,27 @@ pub fn selftest_line(
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub use hw::*;
 
+/// What the stuck-line probe needs from the GIC.
+pub trait LineStuckEnv {
+    /// Disable the SPI so a held level cannot storm while we look.
+    fn disable_line(&self);
+    /// GIC distributor state of the line: bit0 pending, bit1 active.
+    fn gic_state(&self) -> u32;
+}
+
+/// True when the SPI is still pending right after the GIC pending latch was cleared and the
+/// block's `INT_STS` is empty: a level source we cannot ack holds it. The line stays disabled.
+pub fn line_stuck(regs: &dyn V3dRegs, b: Block, env: &dyn LineStuckEnv, clock: &dyn super::mmu::Clock) -> bool {
+    if rd(regs, b, INT_STS) != 0 { return false; }
+    env.disable_line();
+    let t = clock.now_us();
+    while clock.now_us().wrapping_sub(t) < 20 { core::hint::spin_loop(); }
+    env.gic_state() & 1 != 0
+}
+
+/// The driver runs polled unless both lines proved themselves end to end.
+pub fn polled_for(hub: LineResult, core: LineResult) -> bool { !(hub == LineResult::Ok && core == LineResult::Ok) }
+
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 mod hw {
     use super::*;
@@ -305,15 +326,10 @@ mod hw {
         }
     }
 
-    /// True when SPI `id` is still pending right after the GIC pending latch was cleared and the
-    /// block's `INT_STS` is empty: a level source we cannot ack holds it. The line stays disabled.
-    fn line_stuck(regs: &dyn V3dRegs, b: Block, id: u32, clock: &dyn super::super::mmu::Clock) -> bool {
-        extern "C" { fn arch_irq_line_disable(id: u32); }
-        if rd(regs, b, INT_STS) != 0 { return false; }
-        unsafe { arch_irq_line_disable(id); }
-        let t = clock.now_us();
-        while clock.now_us().wrapping_sub(t) < 20 { core::hint::spin_loop(); }
-        crate::kenv::v3d::irq_line_state(id) & 1 != 0
+    struct StuckEnv(u32);
+    impl LineStuckEnv for StuckEnv {
+        fn disable_line(&self) { extern "C" { fn arch_irq_line_disable(id: u32); } unsafe { arch_irq_line_disable(self.0); } }
+        fn gic_state(&self) -> u32 { crate::kenv::v3d::irq_line_state(self.0) }
     }
 
     /// Wire both lines and self-test them; appends `irq hub=282 <r> core=281 <r> mode=<m>`.
@@ -323,8 +339,8 @@ mod hw {
         READY.store(true, Ordering::Release);
         enable(regs, ver);
         let clock = super::super::mmu::CntClock;
-        let hub_stuck = line_stuck(regs, Block::Hub, HUB_INTID, &clock);
-        let core_stuck = line_stuck(regs, Block::Core, CORE_INTID, &clock);
+        let hub_stuck = line_stuck(regs, Block::Hub, &StuckEnv(HUB_INTID), &clock);
+        let core_stuck = line_stuck(regs, Block::Core, &StuckEnv(CORE_INTID), &clock);
         let hub = if hub_stuck { LineResult::Stuck } else { match crate::kenv::v3d::request_irq(IrqSource::Line(HUB_INTID), hub_isr, 0) {
             Ok(h) => { core::mem::forget(h); selftest_line(regs, Block::Hub, HUB_INT_TFUC,
                 &Env { id: HUB_INTID, counter: &HUB_DELIVERED }, &clock, SELFTEST_TIMEOUT_US) }
@@ -335,7 +351,7 @@ mod hw {
                 &Env { id: CORE_INTID, counter: &CORE_DELIVERED }, &clock, SELFTEST_TIMEOUT_US) }
             Err(_) => LineResult::Busy,
         } };
-        let polled = !(hub == LineResult::Ok && core == LineResult::Ok);
+        let polled = polled_for(hub, core);
         POLLED.store(polled, Ordering::Relaxed);
         let _ = write!(out, "irq hub={} {} core={} {} mode={}", HUB_INTID, hub.tag(), CORE_INTID, core.tag(),
             if polled { "poll" } else { "irq" });

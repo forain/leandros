@@ -156,11 +156,37 @@ pub fn parse_mcfg(t: &[u8], out: &mut [EcamRegion; MAX_ECAM]) -> usize {
     let mut n = 0;
     let mut off = 44;
     while off + 16 <= len && n < MAX_ECAM {
-        out[n] = EcamRegion { base: u64_at(t, off), segment: u16_at(t, off + 8), start_bus: t[off + 10], end_bus: t[off + 11] };
-        n += 1;
+        let r = EcamRegion { base: u64_at(t, off), segment: u16_at(t, off + 8), start_bus: t[off + 10], end_bus: t[off + 11] };
         off += 16;
+        // Linux drops records with an inverted bus range or a null base.
+        if r.end_bus < r.start_bus || r.base == 0 { continue; }
+        out[n] = r;
+        n += 1;
     }
     n
+}
+
+/// Physical address of the 4 KiB config page of `(segment, bus, devfn)`, per
+/// the MCFG records: the record whose segment matches and whose bus range
+/// holds `bus`; the window starts at `start_bus`, so the offset is relative
+/// to it (Linux `pci_mmconfig_lookup` semantics).
+pub fn ecam_config_phys(regions: &[EcamRegion], segment: u16, bus: u8, devfn: u8) -> Option<u64> {
+    regions.iter()
+        .find(|r| r.segment == segment && (r.start_bus..=r.end_bus).contains(&bus))
+        .map(|r| r.base + (((bus - r.start_bus) as u64) << 20) + ((devfn as u64) << 12))
+}
+
+/// Last bus segment 0 reaches (highest `end_bus` over its records).
+pub fn segment0_end_bus(regions: &[EcamRegion]) -> Option<u8> {
+    regions.iter().filter(|r| r.segment == 0).map(|r| r.end_bus).max()
+}
+
+/// Base of the segment-0 window that starts at bus 0 (the one `ecam + bdf<<12`
+/// addressing assumes); falls back to the lowest-starting segment-0 window,
+/// 0 when there is none.
+pub fn segment0_base(regions: &[EcamRegion]) -> u64 {
+    if let Some(r) = regions.iter().find(|r| r.segment == 0 && r.start_bus == 0) { return r.base; }
+    regions.iter().filter(|r| r.segment == 0).min_by_key(|r| r.start_bus).map_or(0, |r| r.base)
 }
 
 // ── FADT ─────────────────────────────────────────────────────────────────────

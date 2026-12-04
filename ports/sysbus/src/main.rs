@@ -76,10 +76,10 @@ pub(crate) fn log(service: &str, msg: std::fmt::Arguments<'_>) {
 /// shared by every worktree, so a sysbus rebuilt by a lane on an older tree
 /// would otherwise silently drop e.g. `bluez` or `power`. Add every new
 /// subcommand here.
-const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pkcon,bluez,bluez-test,probe,power,portal,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim;";
+const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim;";
 
 fn usage() -> ExitCode {
-    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]>");
+    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
     eprintln!("{SERVICES}");
     ExitCode::from(2)
 }
@@ -102,7 +102,7 @@ fn main() -> ExitCode {
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
     // The portal lives on the session bus proper.
-    let address = if which == "portal" {
+    let address = if which == "portal" || which == "activate" {
         std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|v| !v.is_empty()).or_else(bus_address)
     } else {
         bus_address()
@@ -125,6 +125,61 @@ fn main() -> ExitCode {
             let t = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(30);
             let (_pass, fail) = portal_probe::run(builder.build().await?, &what, t).await;
             return Ok(Some(fail == 0));
+        }
+        if which == "activate" {
+            // Client: `leandros-sysbus activate NAME TIMEOUT_S` starts NAME on the session bus
+            // (StartServiceByName) with its own long timeout instead of GDBus's 25 s default,
+            // then waits until NAME has an owner. Exit 0 = owned, 1 = timeout/error.
+            // xdg-desktop-portal-launch uses it so the frontend's synchronous first call to the
+            // cosmic backend does not time out while the backend is slow to start (aarch64 TCG).
+            let name = std::env::args().nth(2).unwrap_or_default();
+            let secs: u64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(100);
+            if name.is_empty() {
+                return Ok(None);
+            }
+            let conn = builder.build().await?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let start = tokio::time::timeout(
+                std::time::Duration::from_secs(secs),
+                conn.call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "StartServiceByName",
+                    &(name.as_str(), 0u32),
+                ),
+            )
+            .await;
+            match start {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => log("activate", format_args!("StartServiceByName {name}: {e}")),
+                Err(_) => {
+                    log("activate", format_args!("StartServiceByName {name}: timeout after {secs}s"));
+                    return Ok(Some(false));
+                }
+            }
+            loop {
+                let r = conn
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &(name.as_str(),),
+                    )
+                    .await;
+                if let Ok(m) = r {
+                    if m.body().deserialize::<bool>().unwrap_or(false) {
+                        log("activate", format_args!("{name} owned"));
+                        return Ok(Some(true));
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    log("activate", format_args!("{name} not owned after {secs}s"));
+                    return Ok(Some(false));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
         }
         if which == "power" {
             // Client: `leandros-sysbus power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>`

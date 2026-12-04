@@ -496,3 +496,16 @@ pub fn pick_bdaddr(knob: Option<&str>, dt: Option<BdAddr>, otp: Option<BdAddr>) 
         },
     }
 }
+
+/// Busy-wait window (us) of a UART `recv` before it sleeps while bytes are flowing.
+pub const RECV_SPIN_HOT_US: u64 = 200;
+/// The same window on an idle line: long enough for the controller to start a packet once RTS is asserted,
+/// short enough that the 1 ms poll loop does not burn a fifth of a CPU doing nothing (idle baseline, lane sdidle).
+pub const RECV_SPIN_QUIET_US: u64 = 50;
+/// Consecutive empty `recv`s after which the line counts as quiet.
+pub const RECV_QUIET_AFTER: u32 = 4;
+
+/// Spin window for the next `recv` given how many in a row came back empty.
+pub fn recv_spin_us(empty_recvs: u32) -> u64 {
+    if empty_recvs >= RECV_QUIET_AFTER { RECV_SPIN_QUIET_US } else { RECV_SPIN_HOT_US }
+}

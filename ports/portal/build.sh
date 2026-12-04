@@ -79,6 +79,7 @@ for ARCH in $ARCHS; do
     cp -a "$OUT/$ARCH.alpine" "$T.new"
     cp "$BE" "$T.new/usr/libexec/xdg-desktop-portal-cosmic"
     chmod 0755 "$T.new/usr/libexec/xdg-desktop-portal-cosmic"
+    install -m 0755 "$HERE/data/xdg-desktop-portal-launch" "$T.new/usr/libexec/xdg-desktop-portal-launch"
     mkdir -p "$T.new/usr/share/dbus-1/services" "$T.new/usr/share/xdg-desktop-portal/portals"
     cp "$HERE"/data/*.service "$T.new/usr/share/dbus-1/services/"
     cp "$HERE/data/cosmic.portal" "$T.new/usr/share/xdg-desktop-portal/portals/"

@@ -926,6 +926,15 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
         let (sizes, n) = primary_modes();
         for k in 0..n { c.modes[k] = (sizes[k].0, sizes[k].1, 60); }
         c.nmodes = n;
+        let (ta, na) = crate::gpu_kms::modes_a();
+        if na > 0 {
+            for (k, t) in ta[..na].iter().enumerate() {
+                let tot = t.h[3] as u64 * t.v[3] as u64;
+                let hz = if tot > 0 { ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32 } else { 60 };
+                c.modes[k] = (t.h[0] as u32, t.v[0] as u32, hz);
+            }
+            c.nmodes = na;
+        }
         if let Some(e) = crate::virtio_gpu::primary_edid() {
             let l = e.len().min(1024);
             c.edid[..l].copy_from_slice(&e[..l]);
@@ -972,6 +981,18 @@ const DRM_MODE_TYPE_DRIVER: u32 = 1 << 6;
 /// blanking must be non-zero and consistent. Approximate CVT blanking, with
 /// htotal rounded up to a multiple of 50 so `clock` (kHz) = htotal*vtotal*60
 /// /1000 divides exactly and the derived rate is 60.000 Hz, not 59.99x.
+/// A backend's own timing as a `drm_mode_modeinfo`.
+fn timing_modeinfo(t: &crate::gpu_kms::KmsTiming, preferred: bool) -> drm_mode_modeinfo {
+    let mut mode = mode_60hz(t.h[0] as u32, t.v[0] as u32, preferred);
+    mode.clock = t.clock_khz;
+    mode.hsync_start = t.h[1]; mode.hsync_end = t.h[2]; mode.htotal = t.h[3];
+    mode.vsync_start = t.v[1]; mode.vsync_end = t.v[2]; mode.vtotal = t.v[3];
+    mode.flags = t.flags;
+    let tot = t.h[3] as u64 * t.v[3] as u64;
+    mode.vrefresh = if tot > 0 { ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32 } else { 60 };
+    mode
+}
+
 fn mode_60hz(w: u32, h: u32, preferred: bool) -> drm_mode_modeinfo {
     let htotal = (w + 160 + 49) / 50 * 50;
     let vtotal = h + 40;
@@ -3546,6 +3567,21 @@ fn ext_edid_blob(i: usize) -> u32 {
     new
 }
 
+/// `vrr_capable` (Linux semantics: the sink supports variable refresh). Nothing
+/// programs adaptive sync on the hardware yet, so a real EDID never reports
+/// it; `drm.vrrsim=1` simulates a capable sink: the connector's EDID range
+/// (FreeSync VSDB / HF-VSDB / range limits) decides, a sink without one gets
+/// the simulated range (48-144 Hz).
+fn conn_vrr_capable(obj_id: u32) -> u32 {
+    if crate::nvidia_probe::cmdline_opt("drm.vrrsim") != Some(1) { return 0; }
+    let edid = match crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE) {
+        Some(i) => ext_edid(i),
+        None => crate::virtio_gpu::primary_edid(),
+    };
+    let r = edid.as_deref().and_then(crate::edid_vrr::vrr_range).unwrap_or(crate::edid_vrr::SIM_RANGE);
+    (r.max_hz > r.min_hz) as u32
+}
+
 fn edid_blob() -> u32 {
     let id = EDID_BLOB.load(Ordering::Acquire);
     if id != 0 { return id; }
@@ -3836,6 +3872,21 @@ pub fn bo_release_exported(obj: u32) {
     crate::pci::serial_debug("[DRM] bo refcount underflow obj=");
     crate::pci::serial_debug_hex(obj);
     crate::pci::serial_debug("\n");
+}
+
+/// Take one more reference on BO object `obj` for an in-kernel importer (the
+/// V4L2 DMABUF memory of the m2m queues): the pages then outlive the exporter's
+/// handle and fd until `bo_release_exported(obj)` hands the reference back.
+/// `false` = no such live dumb/blob object (a GPU-backend object is not
+/// refcounted here and cannot be imported).
+pub fn bo_acquire_obj(obj: u32) -> bool {
+    if obj == 0 { return false; }
+    if let Some(o) = BLOB_OBJS.lock().get_mut(&obj) { o.refs = o.refs.saturating_add(1); return true; }
+    let mut dumb = DUMB_BUFFERS.lock();
+    match dumb.values_mut().find(|b| b.obj == obj && b.alias_of == 0) {
+        Some(b) => { b.refs = b.refs.saturating_add(1); true }
+        None => false,
+    }
 }
 
 /// How many blob objects are live right now. Backs
@@ -5427,6 +5478,22 @@ pub fn v3d_bo_hold(handle: u32, open_id: u32) -> i64 {
         Some(o) => { o.refs = o.refs.saturating_add(1); obj as i64 }
         None => -2,
     }
+}
+
+/// GPU virtual address range `(va, size)` of a v3d BO this open can reach, for the submit
+/// address checks. `None` for a handle that is unknown, unreachable, a dumb BO, or has no
+/// v3d mapping.
+pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
+    let obj = {
+        let blobs = BLOB_BUFFERS.lock();
+        match blobs.get(&handle) {
+            Some(h) if open_may_reach(open_id, h.owner) => h.obj,
+            _ => return None,
+        }
+    };
+    let objs = BLOB_OBJS.lock();
+    let o = objs.get(&obj)?;
+    if o.v3d_va == 0 { None } else { Some((o.v3d_va, o.size)) }
 }
 
 /// Drop a reference taken by `v3d_bo_hold` (`kapi_v3d_bo_unref`).
@@ -7574,6 +7641,23 @@ impl DrmDeviceInterface {
         }
         conn.count_encoders = 1;
 
+        // A backend with a pipe-A modeset hook lists the sink's own modes (preferred first).
+        let (ta, na) = crate::gpu_kms::modes_a();
+        if na > 0 {
+            if conn.modes_ptr != 0 {
+                for (i, t) in ta[..na.min(conn.count_modes as usize)].iter().enumerate() {
+                    let mode = timing_modeinfo(t, i == 0);
+                    unsafe {
+                        sched::uaccess::copy_to_user((conn.modes_ptr as *mut drm_mode_modeinfo).add(i) as usize, &mode as *const drm_mode_modeinfo as *const u8, ::core::mem::size_of::<drm_mode_modeinfo>());
+                    }
+                }
+            }
+            conn.count_modes = na as u32;
+            conn.mm_width = ta[0].h[0] as u32 * 254 / 1000;
+            conn.mm_height = ta[0].v[0] as u32 * 254 / 1000;
+            conn.encoder_id = 1;
+            return Ok(0);
+        }
         if conn.modes_ptr != 0 {
             let fit = (conn.count_modes as usize).min(n);
             for (i, &(w, h)) in sizes[..fit].iter().enumerate() {
@@ -7615,13 +7699,7 @@ impl DrmDeviceInterface {
         let n = if inf.connected { inf.nmodes } else { 0 };
         if conn.modes_ptr != 0 {
             for (k, t) in inf.modes[..n.min(conn.count_modes as usize)].iter().enumerate() {
-                let mut mode = mode_60hz(t.h[0] as u32, t.v[0] as u32, k == 0);
-                mode.clock = t.clock_khz;
-                mode.hsync_start = t.h[1]; mode.hsync_end = t.h[2]; mode.htotal = t.h[3];
-                mode.vsync_start = t.v[1]; mode.vsync_end = t.v[2]; mode.vtotal = t.v[3];
-                mode.flags = t.flags;
-                let tot = t.h[3] as u64 * t.v[3] as u64;
-                mode.vrefresh = if tot > 0 { ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32 } else { 60 };
+                let mode = timing_modeinfo(t, k == 0);
                 unsafe {
                     sched::uaccess::copy_to_user((conn.modes_ptr as *mut drm_mode_modeinfo).add(k) as usize, &mode as *const drm_mode_modeinfo as *const u8, ::core::mem::size_of::<drm_mode_modeinfo>());
                 }
@@ -8262,6 +8340,7 @@ impl DrmDeviceInterface {
             PROP_IN_FENCE_FD => -1i64 as u64,
             PROP_OUT_FENCE_PTR => 0,
             PROP_VRR_ENABLED => CRTC_VRR[crtc_xi(obj_id).unwrap_or(0)].load(Ordering::Relaxed) as u64,
+            PROP_VRR_CAPABLE => conn_vrr_capable(obj_id) as u64,
             PROP_LINK_STATUS => crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE)
                 .map_or(0, |i| crate::gpu_kms::link_is_bad(i) as u64),
             PROP_NON_DESKTOP => 0,

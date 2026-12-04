@@ -338,6 +338,41 @@ mod modeset {
     }
 
     #[test]
+    fn hsm_is_lowered_after_a_smaller_mode() {
+        // 1080p60 booted at 150 MHz: 720p60 wants 74.25 MHz * 1.01 -> floor 120 MHz.
+        let want = clk::plan(74_250_000).hsm_hz;
+        assert_eq!(want, 120_000_000);
+        assert_eq!(clk::hsm_lower(150_000_000, want), Some(120_000_000));
+        // Same mode again: the firmware's 150 MHz vs 149.985 MHz is not worth a request.
+        assert_eq!(clk::hsm_lower(150_000_000, clk::plan(148_500_000).hsm_hz), None);
+        // Unknown current rate, equal and lower rates: nothing to lower.
+        assert_eq!(clk::hsm_lower(0, want), None);
+        assert_eq!(clk::hsm_lower(120_000_000, want), None);
+        assert_eq!(clk::hsm_lower(100_000_000, want), None);
+        // Raise-only request and lowering never both fire for one pair.
+        for (cur, w) in [(150_000_000u64, 120_000_000u64), (120_000_000, 300_000_000), (300_000_000, 150_000_000)] {
+            assert!(!(clk::hsm_request(cur, w).is_some() && clk::hsm_lower(cur, w).is_some()));
+        }
+    }
+
+    #[test]
+    fn pipe_a_mode_matches_only_listed_timings() {
+        use crate::bpolicy;
+        let m720 = timing::Mode { clock_khz: 74_250, hdisplay: 1280, hsync_start: 1390, hsync_end: 1430, htotal: 1650,
+            vdisplay: 720, vsync_start: 725, vsync_end: 730, vtotal: 750, flags: timing::FLAG_PHSYNC | timing::FLAG_PVSYNC, vic: 4 };
+        let m720_59 = timing::Mode { clock_khz: 74_176, vic: 0, ..m720 };
+        let list = [m720_59, m720];
+        let (c, h, v, f) = bpolicy::to_drm(&m720);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f), Some(m720));
+        let (c, h, v, f) = bpolicy::to_drm(&m720_59);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f), Some(m720_59));
+        // A synthesized 60 Hz timing, or a flag change, is not a listed mode.
+        assert_eq!(bpolicy::match_drm(&list, 74_000, h, v, f), None);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f ^ 0b11), None);
+        assert_eq!(bpolicy::match_drm(&[], c, h, v, f), None);
+    }
+
+    #[test]
     fn phy_vco_and_rate_manager() {
         // Computed independently from vc6_phy_get_vco_freq / phy_get_rm_offset (54 MHz crystal).
         for (t, vco, div, off) in [
@@ -752,6 +787,20 @@ mod crtcb {
     fn cea(vic: u8) -> Mode { *CEA.iter().find(|m| m.vic == vic).unwrap() }
 
     #[test]
+    fn modes_larger_than_boot_are_refused() {
+        let boot = cea(16); // 1920x1080
+        assert!(!larger_than_boot(&cea(16), &boot));
+        assert!(!larger_than_boot(&cea(4), &boot)); // 1280x720
+        assert!(!larger_than_boot(&cea(1), &boot)); // 640x480
+        assert!(larger_than_boot(&cea(95), &boot)); // 3840x2160@30
+        // one dimension larger is enough
+        let mut wide = boot; wide.hdisplay = 2560;
+        assert!(larger_than_boot(&wide, &boot));
+        let mut tall = boot; tall.vdisplay = 1200;
+        assert!(larger_than_boot(&tall, &boot));
+    }
+
+    #[test]
     fn drm_round_trip() {
         let m = cea(16);
         let (c, h, v, f) = to_drm(&m);
@@ -810,5 +859,218 @@ mod crtcb {
         e[21] = 52; e[22] = 29;
         assert_eq!(edid_size_mm(&e), (520, 290));
         assert_eq!(edid_size_mm(&e[..10]), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod crtcb_misc {
+    use crate::bpolicy::*;
+
+    #[test]
+    fn fenced_flip_admission() {
+        assert_eq!(fence_admit(1, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES + 1, false, false, true), Err(FenceErr::Inval));
+        assert_eq!(fence_admit(0, false, false, true), Err(FenceErr::Inval));
+        // a fenced commit already waits, or a list is still latching: EBUSY, as Linux
+        assert_eq!(fence_admit(1, true, false, true), Err(FenceErr::Busy));
+        assert_eq!(fence_admit(1, false, true, true), Err(FenceErr::Busy));
+        // a CRTC that is off has nothing to flip
+        assert_eq!(fence_admit(1, false, false, false), Err(FenceErr::NoDev));
+    }
+
+    #[test]
+    fn fence_wait_outcomes() {
+        // signalled: arm the flip
+        assert_eq!(fence_outcome(true, FenceWait::Signalled), FenceAct::Arm);
+        // the wait timed out: arm anyway (a stuck producer must not freeze the screen), flagged late
+        assert_eq!(fence_outcome(true, FenceWait::TimedOut), FenceAct::ArmLate);
+        // a signal woke the worker: wait again
+        assert_eq!(fence_outcome(true, FenceWait::Interrupted), FenceAct::Rewait);
+        // the pipe went down / the commit was cancelled meanwhile: drop it whatever the fences say
+        for w in [FenceWait::Signalled, FenceWait::TimedOut, FenceWait::Interrupted] {
+            assert_eq!(fence_outcome(false, w), FenceAct::Drop);
+        }
+    }
+
+    #[test]
+    fn console_restore_blanks_a_lit_pipe_only() {
+        assert_eq!(restore_plan(true, true), Restore::Blank);
+        assert_eq!(restore_plan(false, true), Restore::Nothing);
+        assert_eq!(restore_plan(false, false), Restore::Nothing);
+        // a lock held by the interrupted context (panic path): skip, never spin
+        assert_eq!(restore_plan(true, false), Restore::Skip);
+    }
+}
+
+#[cfg(test)]
+mod hpd_irq {
+    use crate::hpd::*;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn irq_mode_slows_the_poll_to_a_fallback_but_settles_fast() {
+        // no IRQ: the 100 ms poll
+        assert_eq!(next_wait_ns(false, false), POLL_NS);
+        assert_eq!(next_wait_ns(false, true), POLL_NS);
+        // IRQ live and nothing in flight: the slow fallback sample
+        assert_eq!(next_wait_ns(true, false), FALLBACK_POLL_NS);
+        assert!(FALLBACK_POLL_NS >= 10 * POLL_NS);
+        // a change being debounced still needs the fast cadence
+        assert_eq!(next_wait_ns(true, true), POLL_NS);
+    }
+
+    #[test]
+    fn settling_tracks_the_debounce_candidate() {
+        let mut h = Hpd::new();
+        assert!(!h.settling());
+        h.feed(true, 0);
+        assert!(!h.settling());
+        h.feed(false, 100 * MS);
+        assert!(h.settling());
+        h.feed(false, 400 * MS);
+        assert!(!h.settling());
+    }
+
+    #[test]
+    fn irq_gate_passes_a_plug_and_trips_on_a_storm() {
+        let mut g = IrqGate::new();
+        // a plug: a couple of edges
+        assert_eq!(g.feed(0, 2), GateOut::Ok);
+        assert_eq!(g.feed(500 * MS, 1), GateOut::Ok);
+        // a stuck line: hundreds within one window
+        let mut g = IrqGate::new();
+        assert_eq!(g.feed(10 * MS, IRQ_STORM_MAX), GateOut::Ok);
+        assert_eq!(g.feed(20 * MS, 1), GateOut::Storm);
+        // once tripped it stays tripped
+        assert_eq!(g.feed(10_000 * MS, 0), GateOut::Storm);
+    }
+
+    #[test]
+    fn irq_gate_window_rolls_over() {
+        let mut g = IrqGate::new();
+        for i in 0..50u64 { assert_eq!(g.feed(i * IRQ_WINDOW_NS, IRQ_STORM_MAX), GateOut::Ok); }
+    }
+}
+
+// ---- plane sets: planes on both CRTCs (lane crtcbplanes) ----
+
+#[cfg(test)]
+mod plane_sets {
+    use crate::plane::*;
+    use crate::regs::*;
+
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
+        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+    }
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn composing_a_set_matches_build_list_and_reports_the_cursor() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 1, 2, 64, 64));
+        s.req[CURSOR] = Some(req(fb(64, 64, true), 10, 20, 64, 64));
+        let mut gone = Vec::new();
+        let c = s.compose(&PRIM, 1920, 1080, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(c.len, WORDS * 3 + 1);
+        assert_eq!(c.offs, [Some(8), None, Some(16)]);
+        assert_eq!(c.out[c.len - 1], CTL0_END);
+        let (_, pl) = c.cursor.unwrap();
+        assert_eq!((c.cursor.unwrap().0, pl.x, pl.y), (16, 10, 20));
+        assert!(s.upm[0].is_some() && s.upm[CURSOR].is_some() && s.upm[1].is_none());
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn two_crtcs_share_the_upm_without_overlap_and_free_independently() {
+        let mut upm = UpmAlloc::new();
+        let (mut a, mut b) = (SlotSet::new(), SlotSet::new());
+        a.req[0] = Some(req(fb(1920, 1080, false), 0, 0, 1920, 1080));
+        b.req[0] = Some(req(fb(1280, 720, false), 0, 0, 1280, 720));
+        b.req[CURSOR] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        let mut nop = |_: u32, _: u32| {};
+        a.compose(&PRIM, 1920, 1080, &mut upm, &mut nop, &mut |_, _| true);
+        b.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |_, _| true);
+        let (ua, ub, uc) = (a.upm[0].unwrap(), b.upm[0].unwrap(), b.upm[CURSOR].unwrap());
+        let ranges = [(ua.0, ua.1), (ub.0, ub.1), (uc.0, uc.1)];
+        for i in 0..3 { for j in i + 1..3 { assert!(ranges[i].0 + ranges[i].1 <= ranges[j].0 || ranges[j].0 + ranges[j].1 <= ranges[i].0, "{:?}", ranges); } }
+        let handles = [ua.2, ub.2, uc.2];
+        assert!(handles[0] != handles[1] && handles[1] != handles[2] && handles[0] != handles[2]);
+        // hiding B's cursor retires only that block
+        let mut gone = Vec::new();
+        b.hide(CURSOR, &mut |bs, h| gone.push((bs, h)));
+        assert_eq!(gone, vec![(uc.0, uc.2)]);
+        assert!(a.upm[0].is_some() && b.upm[0].is_some() && b.upm[CURSOR].is_none());
+    }
+
+    #[test]
+    fn a_bigger_pitch_retires_the_old_block_and_a_smaller_one_keeps_it() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        let mut gone = Vec::new();
+        s.req[1] = Some(req(fb(256, 256, true), 0, 0, 256, 256));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        let first = s.upm[1].unwrap();
+        s.req[1] = Some(req(fb(128, 128, true), 0, 0, 128, 128));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(s.upm[1], Some(first));
+        assert!(gone.is_empty());
+        s.req[1] = Some(req(fb(512, 512, true), 0, 0, 512, 512));
+        s.compose(&PRIM, 800, 600, &mut upm, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(gone, vec![(first.0, first.2)]);
+        assert!(s.upm[1].unwrap().1 > first.1);
+    }
+
+    #[test]
+    fn an_offscreen_or_refused_plane_gets_no_entry() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 5000, 5000, 64, 64));
+        s.req[1] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        s.obj[1] = 77;
+        let mut nop = |_: u32, _: u32| {};
+        let c = s.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |i, o| { assert_eq!((i, o), (1, 77)); false });
+        assert_eq!(c.len, WORDS + 1);
+        assert_eq!(c.offs, [None, None, None]);
+        assert_eq!(c.ov, [0, 0, 0]);
+    }
+
+    #[test]
+    fn taken_objects_are_reported_per_slot() {
+        let mut upm = UpmAlloc::new();
+        let mut s = SlotSet::new();
+        s.req[0] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        s.obj[0] = 5;
+        s.req[CURSOR] = Some(req(fb(64, 64, true), 0, 0, 64, 64));
+        let mut nop = |_: u32, _: u32| {};
+        let c = s.compose(&PRIM, 1280, 720, &mut upm, &mut nop, &mut |_, _| true);
+        assert_eq!(c.ov, [5, 0, 0]);
+    }
+
+    #[test]
+    fn check_refuses_scaling_and_a_full_upm_and_never_commits_the_allocation() {
+        let mut upm = UpmAlloc::new();
+        let s = SlotSet::new();
+        let ok = req(fb(256, 256, true), 0, 0, 256, 256);
+        assert!(s.check(0, &ok, 1280, 720, &upm).is_ok());
+        assert_eq!(upm.used_units(), 0);
+        let mut scaled = ok;
+        scaled.w = 512;
+        assert_eq!(s.check(0, &scaled, 1280, 720, &upm), Err(PlaneErr::Scaled));
+        // fully off screen needs nothing
+        let mut off = ok;
+        off.x = 9000;
+        upm.alloc(UPM_UNITS - 1);
+        assert!(s.check(0, &off, 1280, 720, &upm).is_ok());
+        assert_eq!(s.check(0, &ok, 1280, 720, &upm), Err(PlaneErr::NoUpm));
+    }
+
+    #[test]
+    fn plane_masks_follow_linux_possible_crtcs() {
+        // overlay / cursor planes of CRTC index n are possible on that CRTC only
+        assert_eq!(plane_possible_crtcs(0), 0b001);
+        assert_eq!(plane_possible_crtcs(1), 0b010);
     }
 }

@@ -226,9 +226,10 @@ fn fill_sps(seq: &Sequencer, sps_id: u8, b: &mut [u8; SPS_SIZE]) -> bool {
     b[15] = s.log2_max_tb - s.log2_min_tb;
     b[16] = s.max_transform_hierarchy_depth_inter;
     b[17] = s.max_transform_hierarchy_depth_intra;
-    b[18] = s.pcm_bit_depth_luma.saturating_sub(1);
-    b[19] = s.pcm_bit_depth_chroma.saturating_sub(1);
-    b[20] = s.log2_min_pcm_cb.saturating_sub(3);
+    // As FFmpeg and Linux fill them: wrapping, so a stream without PCM carries 0xff, 0xff, 0xfd here.
+    b[18] = s.pcm_bit_depth_luma.wrapping_sub(1);
+    b[19] = s.pcm_bit_depth_chroma.wrapping_sub(1);
+    b[20] = s.log2_min_pcm_cb.wrapping_sub(3);
     b[21] = s.log2_max_pcm_cb.saturating_sub(s.log2_min_pcm_cb);
     b[24] = s.chroma_format_idc;
     b[25] = s.max_sub_layers_minus1;
@@ -433,11 +434,12 @@ impl Run<'_> {
             for r in 0..h { adler32(&mut a, &mut b, &buf[r * bpl..r * bpl + w]); }
             for r in 0..h / 2 { adler32(&mut a, &mut b, &buf[(h + r) * bpl..(h + r) * bpl + w]); }
         } else {
-            // NC12 (Linux rpivid / rpi-ffmpeg): `bytesperline` is stride2, the luma rows of one column; a column
-            // holds stride2 rows of luma then stride2/2 rows of chroma, 128 bytes wide each.
+            // NC12 (rpi-ffmpeg SAND128_COL_HEIGHT): `bytesperline` is the rows between two columns (luma rows
+            // then half as many chroma rows); the chroma plane starts `height * 128` bytes into a column, and
+            // the reported height is the luma rows of a column.
             let buf = core::slice::from_raw_parts(base, self.dev.cap_len);
-            let hh = bpl;
-            let bpl = bpl * 128 * 3 / 2;
+            let hh = bpl * 2 / 3;
+            let bpl = bpl * 128;
             let mut row = [0u8; 4096];
             for r in 0..h {
                 for x in 0..w { row[x] = buf[(x / 128) * bpl + r * 128 + x % 128]; }
@@ -553,7 +555,19 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     p32(&mut eb, 4, 0);
     p32(&mut eb, 12, 0x8_0002);
     let ex = ioc(vid, VIDIOC_EXPBUF, &mut eb);
-    if ex >= 0 { close(g32(&eb, 16) as c_int); }
+    // The exported dma-buf must show the same bytes as the V4L2 mmap of that buffer (rpi-ffmpeg reads frames
+    // through the dma-buf mapping).
+    let mut dmabuf_same = true;
+    if ex >= 0 {
+        let dfd = g32(&eb, 16) as c_int;
+        let dm = mmap(core::ptr::null_mut(), run.dev.cap_len, 1, 1, dfd, 0) as *mut u8;
+        if dm.is_null() || dm as isize == -1 { dmabuf_same = false; }
+        else {
+            let v = run.dev.cap_map[0];
+            dmabuf_same = (0..run.dev.cap_len).all(|i| *dm.add(i) == *v.add(i));
+        }
+        close(dfd);
+    }
     let mut t = T_CAP;
     ioctl(vid, VIDIOC_STREAMOFF, &mut t as *mut u32 as usize);
     t = T_OUT;
@@ -564,6 +578,7 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     if err { return verdict(clip, fourcc, false, why, ok as u64); }
     if bad != 0 || outn != nexp || ok as usize != nexp { return verdict(clip, fourcc, false, b"adler mismatch or frame count", ok as u64); }
     if ex < 0 { return verdict(clip, fourcc, false, b"EXPBUF", ok as u64); }
+    if !dmabuf_same { return verdict(clip, fourcc, false, b"EXPBUF dma-buf mapping differs from the V4L2 mmap", ok as u64); }
     verdict(clip, fourcc, true, b"adler32 == FFmpeg framecrc", ok as u64)
 }
 
