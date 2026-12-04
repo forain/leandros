@@ -31,10 +31,14 @@ def cnt(k):
     return int(m.group(1)) if m else 0
 
 
+def portal_pids(s):  # frontend only: the backend (xdg-desktop-portal-cosmic) shares the truncated comm
+    return sorted(p.split(":")[0] for p in s.split() if p.endswith(":xdg-desktop-portal"))
+
+
 mb = re.search(r"^XDPPID_BEFORE=\[(.*?)\]", txt, re.M)
 ma = re.search(r"^XDPPID_AFTER=\[(.*?)\]", txt, re.M)
 checks = {
-    "portal_pid_stable": bool(mb and ma and mb.group(1).strip() and mb.group(1).strip() == ma.group(1).strip()),
+    "portal_pid_stable": bool(mb and ma and portal_pids(mb.group(1)) and portal_pids(mb.group(1)) == portal_pids(ma.group(1))),
     "portal_no_faultvma": re.search(r"^XDPFAULT=0n\s*$", txt, re.M) is not None,
     "install_rc0": re.search(r"^(inst rc=0|already-installed)\s*$", txt, re.M) is not None,
     "sandbox_cmd": "inside" in txt and "uid=1000" in txt,
