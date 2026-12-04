@@ -68,10 +68,10 @@ put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "for n in cosmic-session cosmic-comp cosmic-panel; do for c in /proc/[0-9]*/comm; do",
     "  [ \"$(cat $c 2>/dev/null)\" = \"$n\" ] || continue; d=${c%/comm}",
     "  if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -q '^DBUS_SESSION_BUS_ADDRESS=.'; then",
-    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY" + GPUENV + ")=' > /tmp/env.txt; break 2; fi",
+    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY" + GPUENV + ")=' | grep -v ' ' > /tmp/env.txt; break 2; fi",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
 sh("/tmp/cap.sh 2>&1", 90)
-put("/tmp/store.sh", ["#!/bin/sh", "while IFS= read -r l; do [ -n \"$l\" ] || continue; n=${l%%=*}; v=${l#*=}; export \"$n=$v\"; done < /tmp/env.txt", "echo ENVLINES=$(wc -l < /tmp/env.txt) FIRST=$(head -n 1 /tmp/env.txt) > /tmp/store.diag", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}", "{ echo WGPU_BACKEND=$WGPU_BACKEND; echo ICED_BACKEND=$ICED_BACKEND; env 2>&1; } > /tmp/store.env",
+put("/tmp/store.sh", ["#!/bin/sh", "export $(cat /tmp/env.txt)", "echo ENVLINES=$(wc -l < /tmp/env.txt) WGPU=$WGPU_BACKEND > /tmp/store.diag", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}", "{ echo WGPU_BACKEND=$WGPU_BACKEND; echo ICED_BACKEND=$ICED_BACKEND; env 2>&1; } > /tmp/store.env",
     "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
