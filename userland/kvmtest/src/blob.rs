@@ -239,6 +239,32 @@ pub static VTIMER_IMASK: [u32; 17] = [
     0x14000000, // b .
 ];
 
+/// vtimerrun: arm CNTV ~1 ms out, spin until ISTATUS, report 0x11; re-arm ~1 ms out, spin ~5 ms (timer expires mid-run, never rearmed), report 0x22
+pub static VTIMER_RUN: [u32; 22] = [
+    0xd53be005,
+    0xd34afca5,
+    0xd53be044,
+    0x8b050084,
+    0xd51be344,
+    0xd2800026,
+    0xd51be326,
+    0xd53be327,
+    0x3617ffe7,
+    0xd2a12001,
+    0x52800222,
+    0xb9000c22,
+    0xd53be044,
+    0x8b050084,
+    0xd51be344,
+    0x8b050889,
+    0xd53be047,
+    0xeb0900ff,
+    0x54ffffc3,
+    0x52800442,
+    0xb9000c22,
+    0x14000000,
+];
+
 /// sgi1r: enable system registers, write ICC_SGI1R_EL1 (INTID 3 to the vCPU with Aff0=1; traps via HCR_EL2.IMO), report 0x5a
 pub static SGI1R: [u32; 9] = [
     0xd2800020, // movz x0, #1

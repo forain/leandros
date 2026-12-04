@@ -45,6 +45,8 @@ pub struct RunState {
     /// Hang diagnostics (`dump_state`): next dump time, exits since the last dump, last exit ESR / kind.
     next_dump_ns: u64,
     exits: u64,
+    /// Exits since the vCPU was created (`KVM_LEANDROS_VCPU_EXITS`).
+    pub total_exits: u64,
     last_esr: u64,
     last_kind: u8,
 }
@@ -283,7 +285,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         // Guest EOI of level SPIs: de-assert and signal the irqfd resamplefds.
         if !eoi.is_empty() { vm.resample(&eoi); }
         let Some(raw) = raw else { store_hw(v, hw); continue };
-        { let mut rs = v.run.lock(); rs.exits += 1; rs.last_esr = raw.esr; rs.last_kind = raw.kind; }
+        { let mut rs = v.run.lock(); rs.exits += 1; rs.total_exits += 1; rs.last_esr = raw.esr; rs.last_kind = raw.kind; }
 
         let flow = handle_exit(vm, v, hw, run, &raw);
         store_hw(v, hw);
