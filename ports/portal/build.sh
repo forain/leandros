@@ -35,7 +35,7 @@ stage_alpine() {
   . "$ROOT/scripts/container-lib.sh"
   leandros_pick_alpine || { echo "no Alpine backend: $ALPINE_WHY"; return 1; }
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/portal-port-src.XXXXXX")
-  cp "$HERE/build-in-alpine.sh" "$HERE/pw-stub-symbols.txt" "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
+  cp "$HERE/build-in-alpine.sh" "$HERE/pw-stub-symbols.txt" "$ROOT/ports/mesa/ssp_guard.c" "$HERE/leandros-apk-20261201.rsa.pub" "$SNAP/"
   # sonames the image packs itself (keep in sync with ports/firefox/build.sh)
   : > "$SNAP/image-sonames.txt"
   [ -f "$ROOT/ports/firefox/build.sh" ] && sed -n '/^cat > "\$SNAP\/image-sonames.txt"/,/^EOF/p' "$ROOT/ports/firefox/build.sh" \
@@ -79,6 +79,7 @@ for ARCH in $ARCHS; do
     cp -a "$OUT/$ARCH.alpine" "$T.new"
     cp "$BE" "$T.new/usr/libexec/xdg-desktop-portal-cosmic"
     chmod 0755 "$T.new/usr/libexec/xdg-desktop-portal-cosmic"
+    install -m 0755 "$HERE/data/xdg-desktop-portal-launch" "$T.new/usr/libexec/xdg-desktop-portal-launch"
     mkdir -p "$T.new/usr/share/dbus-1/services" "$T.new/usr/share/xdg-desktop-portal/portals"
     cp "$HERE"/data/*.service "$T.new/usr/share/dbus-1/services/"
     cp "$HERE/data/cosmic.portal" "$T.new/usr/share/xdg-desktop-portal/portals/"

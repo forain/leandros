@@ -52,6 +52,7 @@ pub mod block;
 pub mod sysclass;
 pub mod sysinput;
 pub mod sysdrm;
+pub mod sysv4l;
 pub mod cgroupfs;
 
 /// Open file descriptions (see the module docs): what epoll keys by.
@@ -1348,6 +1349,18 @@ pub fn dmabuf_obj_of(pid: u32, fd: usize) -> Option<u32> {
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() {
         Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 => Some(vmo.dmabuf_obj),
+        _ => None,
+    }
+}
+
+/// The frames and byte length behind a dma-buf fd (a borrowed dma-buf VMO), for
+/// in-kernel importers (V4L2 DMABUF memory). `None` if the fd is not one or has
+/// no guest pages (a host-only blob).
+pub fn dmabuf_backing_of(pid: u32, fd: usize) -> Option<(alloc::vec::Vec<usize>, usize)> {
+    let idx = tmpfile_owner_of(pid, fd)?;
+    let vmos = TMP_VMOS.lock();
+    match vmos[idx].as_ref() {
+        Some(vmo) if vmo.borrowed && vmo.dmabuf_obj != 0 && !vmo.pages.is_empty() => Some((vmo.pages.clone(), vmo.len)),
         _ => None,
     }
 }
@@ -8500,6 +8513,10 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         return Some(block::proc_partitions(&mut buf[..]));
     }
 
+    if path == b"/proc/diskstats" {
+        return Some(block::proc_diskstats(&mut buf[..]));
+    }
+
     if path == b"/proc/uptime" {
         let mut p = 0;
         p = write_u32(buf, p, uptime_sec as u32);
@@ -8554,7 +8571,9 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         p = write_u32(buf, p, free as u32);
         p = write_lit(buf, p, b" kB\nMemAvailable:   ");
         p = write_u32(buf, p, avail as u32);
-        p = write_lit(buf, p, b" kB\nBuffers:        0 kB\nCached:         ");
+        p = write_lit(buf, p, b" kB\nBuffers:        ");
+        p = write_u32(buf, p, (mm::pagecache::buffer_pages() * 4) as u32);
+        p = write_lit(buf, p, b" kB\nCached:         ");
         p = write_u32(buf, p, cached.min(used) as u32);
         p = write_lit(buf, p, b" kB\nDirty:          ");
         p = write_u32(buf, p, (mm::pagecache::dirty_pages() * 4) as u32);
@@ -9355,7 +9374,7 @@ const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
 const PROC_SYSTEM_FILES: &[&[u8]] = &[b"/proc/meminfo", b"/proc/uptime", b"/proc/cmdline", b"/proc/nvrm_state",
-                                      b"/proc/loadavg", b"/proc/stat", b"/proc/mounts", b"/proc/partitions", b"/proc/interrupts",
+                                      b"/proc/loadavg", b"/proc/stat", b"/proc/mounts", b"/proc/partitions", b"/proc/diskstats", b"/proc/interrupts",
                                       b"/proc/sys/fs/nr_open", b"/proc/sys/fs/file-max", b"/proc/sys/fs/file-nr",
                                       b"/proc/sys/fs/ovl_selftest", b"/proc/sys/kernel/random/boot_id", b"/proc/sys/kernel/random/uuid", b"/proc/kmod_initrd", b"/proc/kmod_buildid"];
 const PROC_PID_FILES: &[&[u8]] = &[b"stat", b"status", b"statm", b"cmdline", b"comm", b"maps", b"smaps",
@@ -10529,7 +10548,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if lookup_path == b"/proc/meminfo" || lookup_path == b"/proc/uptime"
                || lookup_path == b"/proc/cmdline" || lookup_path == b"/proc/nvrm_state"
-               || lookup_path == b"/proc/loadavg" || lookup_path == b"/proc/stat" || lookup_path == b"/proc/partitions"
+               || lookup_path == b"/proc/loadavg" || lookup_path == b"/proc/stat" || lookup_path == b"/proc/partitions" || lookup_path == b"/proc/diskstats"
                || lookup_path == b"/proc/self" || lookup_path == b"/proc/mounts"
                || lookup_path == b"/proc/cpuinfo" || lookup_path == b"/proc/interrupts" || lookup_path == b"/etc/resolv.conf"
                || lookup_path == b"/proc/sys/fs/nr_open" || lookup_path == b"/proc/sys/fs/file-max"
@@ -13231,9 +13250,9 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                                 if pp.last() != Some(&b'/') { pp.push(b'/'); }
                                 pp.extend_from_slice(&name[..n]);
                                 let mut lb = [0u8; 96];
-                                if sysclass::link(&pp, &mut lb).is_some() { path_ino(&pp, 6) }
-                                else if let Some((d2, l2)) = sysclass::dir(&pp) { 0x5000_0000 + (d2 as u64) * 8 + l2 as u64 }
-                                else { path_ino(&pp, 5) }
+                                if sysclass::link(&pp, &mut lb).is_some() { sysclass::node_id(&pp).unwrap_or_else(|| path_ino(&pp, 6)) }
+                                else if let Some((d2, l2)) = sysclass::dir(&pp) { sysclass::dir_id(d2, l2) }
+                                else { sysclass::node_id(&pp).unwrap_or_else(|| path_ino(&pp, 5)) }
                             })
                         } else {
                             block::sysfs_dir_path(dev, level).and_then(|mut pp| {
@@ -14528,7 +14547,12 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
     let p = tmpfs_path(path).unwrap_or(path);
     if is_tmp_path(p) { return FhFs::Tmpfs; }
     if path_under(p, b"/proc") || path_under(p, b"/dev/pts") || path_under(p, b"/dev/mqueue") { return FhFs::NoExport; }
-    if path_under(p, b"/sys") { return FhFs::Kernfs; }
+    if path_under(p, b"/sys") {
+        // Synthesized nodes (block, cgroup2, overlay, DRM identity overrides) have registered ids or
+        // the issued-handle table; a staged on-disk node is an f2fs inode (ino + i_generation).
+        let synth = block::is_sysfs_path(p) || cgroupfs::is_path(p) || is_drm_sysfs_override(p) || sysclass::is_synth_node(p);
+        return if !synth && is_f2fs_path(p) { FhFs::F2fs } else { FhFs::Kernfs };
+    }
     if let Some(port) = find_mount_port(p) {
         let m = MOUNTS.lock();
         if let Some(e) = m.iter().find(|e| e.in_use && e.port == port) {
@@ -14548,6 +14572,8 @@ pub fn fh_remember(id: (u64, u64), path: &[u8]) {
     if matches!(fh_fs(path), FhFs::NoExport) { return; }
     // Block sysfs nodes carry registered ids (id + generation): no table entry.
     if block::is_sysfs_ino(id.1) && block::is_sysfs_path(path) { return; }
+    // Overlay nodes decode by registered id too.
+    if sysclass::is_node_ino(id.1) && sysclass::is_synth_node(path) { return; }
     // cgroup2 nodes decode by id (generation + slot): no table entry.
     if cgroupfs::is_path(path) && cgroupfs::ino_gen(id.1).is_some() { return; }
     let mut t = FH_TABLE.lock();
@@ -14621,6 +14647,22 @@ pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
 /// link whose recorded name is gone) falls back to the issued-handle table.
 /// `None` = ESTALE.
 pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<alloc::vec::Vec<u8>> {
+    // Registered ids decode with no table, whatever class the mount path is
+    // (a staged /sys mount fd is f2fs, its synthesized nodes are not).
+    if path_under(mp, b"/sys") {
+        if block::is_sysfs_ino(ino) {
+            // Block sysfs: the id names the node, the generation its registration;
+            // a removed node, or one re-added under a new generation, is ESTALE.
+            let (p, g) = block::sysfs_node_by_id(ino)?;
+            return if gen == 0 || gen == g { Some(p) } else { None };
+        }
+        // Overlay nodes (class, cpu, DRM, input): the id is the position in the live listing.
+        if sysclass::is_node_ino(ino) { return sysclass::node_by_id(ino); }
+    }
+    if cgroupfs::mounted() && path_under(mp, cgroupfs::ROOT) {
+        // cgroup2: the id carries slot + generation; a removed cgroup is ESTALE.
+        return cgroupfs::handle_path(ino, gen).ok();
+    }
     match fh_fs(mp) {
         FhFs::NoExport => return None,
         FhFs::Tmpfs => {
@@ -14647,16 +14689,6 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
             };
         }
         FhFs::Kernfs | FhFs::Other => {}
-    }
-    if block::is_sysfs_ino(ino) && path_under(mp, b"/sys") {
-        // Block sysfs: the id names the node, the generation its registration;
-        // a removed node, or one re-added under a new generation, is ESTALE.
-        let (p, g) = block::sysfs_node_by_id(ino)?;
-        return if gen == 0 || gen == g { Some(p) } else { None };
-    }
-    if cgroupfs::mounted() && path_under(mp, cgroupfs::ROOT) {
-        // cgroup2: the id carries slot + generation; a removed cgroup is ESTALE.
-        return cgroupfs::handle_path(ino, gen).ok();
     }
     let (id, p) = FH_TABLE.lock().iter().find(|e| e.0 .1 == ino && dev.map_or(true, |d| d == e.0 .0)).map(|e| (e.0, e.1.clone()))?;
     if fh_ident(&p) == Some(id) { Some(p) } else { None }
@@ -18176,8 +18208,8 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         return ok_reply();
     }
     if let VnodeKind::SysBlock { dev, level, .. } = kind {
-        write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0,
-                        block::sysfs_dir_ino(dev, level), 0, 0);
+        let ino = if sysclass::is_overlay_dev(dev) { sysclass::dir_id(dev, level) } else { block::sysfs_dir_ino(dev, level) };
+        write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0, ino, 0, 0);
         return ok_reply();
     }
 
@@ -18590,23 +18622,23 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
         if !follow && lookup_path.starts_with(b"/sys/") {
             let mut lb = [0u8; 96];
             if let Some(n) = sysclass::link(lookup_path, &mut lb) {
-                write_stat(stat_ptr, 0o120777, n as u64, path_ino(lookup_path, 6));
+                write_stat(stat_ptr, 0o120777, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 6)));
                 return ok_reply();
             }
         }
         if sysclass::is_path(lookup_path) {
             if let Some((dev, level)) = sysclass::dir(lookup_path) {
-                write_stat(stat_ptr, 0o040755, 0, 0x5000_0000 + (dev as u64) * 8 + level as u64);
+                write_stat(stat_ptr, 0o040755, 0, sysclass::dir_id(dev, level));
                 return ok_reply();
             }
             let mut buf = [0u8; TMP_BUF_SIZE];
             if let Some(n) = sysclass::attr(lookup_path, &mut buf) {
                 if sysclass::is_video_writable(lookup_path) {
-                    write_stat_owned(stat_ptr, 0o100664, n as u64, path_ino(lookup_path, 5), 0, sysclass::VIDEO_GID);
+                    write_stat_owned(stat_ptr, 0o100664, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 5)), 0, sysclass::VIDEO_GID);
                     return ok_reply();
                 }
                 let m = if sysclass::is_writable(lookup_path) { 0o100644 } else { 0o100444 };
-                write_stat(stat_ptr, m, n as u64, path_ino(lookup_path, 5));
+                write_stat(stat_ptr, m, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 5)));
                 return ok_reply();
             }
             return err_reply(-2);

@@ -91,7 +91,7 @@ fn split(path: &[u8]) -> Option<Split<'_>> {
 
 /// True when `path` is inside an active overlay class directory.
 pub fn is_path(path: &[u8]) -> bool {
-    is_chardir(path) || is_blkdir(path) || is_blkentry(path) || super::sysinput::is_path(path) || super::sysdrm::is_path(path) || cpu_split(path).is_some() || split(path).is_some()
+    is_chardir(path) || is_blkdir(path) || is_blkentry(path) || super::sysinput::is_path(path) || super::sysv4l::is_path(path) || super::sysdrm::is_path(path) || cpu_split(path).is_some() || split(path).is_some()
 }
 
 /// Resolve `path` to an overlay directory as `(dev, level)`.
@@ -99,6 +99,7 @@ pub fn dir(path: &[u8]) -> Option<(u16, u8)> {
     if is_chardir(path) { return Some((CHAR_DEV, LVL_CHAR)); }
     if is_blkdir(path) { return Some((BLK_DEV, LVL_BLK)); }
     if super::sysinput::is_path(path) { return super::sysinput::dir(path); }
+    if super::sysv4l::is_path(path) { return super::sysv4l::dir(path); }
     if super::sysdrm::is_path(path) { return super::sysdrm::dir(path); }
     if let Some(c) = cpu_split(path) { return cpu_dir(c); }
     let s = split(path)?;
@@ -116,6 +117,7 @@ pub fn dir(path: &[u8]) -> Option<(u16, u8)> {
 /// Read an attribute file.
 pub fn attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if super::sysinput::is_path(path) { return super::sysinput::attr(path, out); }
+    if super::sysv4l::is_path(path) { return super::sysv4l::attr(path, out); }
     if super::sysdrm::is_path(path) { return super::sysdrm::attr(path, out); }
     if let Some(c) = cpu_split(path) { return cpu_attr(c, out); }
     let s = split(path)?;
@@ -188,6 +190,7 @@ pub fn dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_LEN]) -> Opti
     if dev == CHAR_DEV { return chardir_dirent(idx, out); }
     if dev == BLK_DEV { return blkdir_dirent(idx, out); }
     if (dev >> 8) & 0xF == super::sysinput::SI_CLS { return super::sysinput::dirent(dev, level, idx, out); }
+    if (dev >> 8) & 0xF == super::sysv4l::SV_CLS { return super::sysv4l::dirent(dev, level, idx, out); }
     if (dev >> 8) & 0xF == super::sysdrm::SD_CLS { return super::sysdrm::dirent(dev, level, idx, out); }
     if (dev >> 8) & 0xF == CPU_CLS as u16 { return cpu_dirent(dev, idx, out); }
     let o = ops()?;
@@ -349,7 +352,7 @@ pub const CHAR_DEV: u16 = SC_BASE | CHAR_CLS << 8 | 0xFF;
 fn is_chardir(path: &[u8]) -> bool {
     let mut p = path;
     while p.len() > 1 && p[p.len() - 1] == b'/' { p = &p[..p.len() - 1]; }
-    p == b"/sys/dev/char" && (super::sysdrm::present() || super::sysinput::present())
+    p == b"/sys/dev/char" && (super::sysdrm::present() || super::sysinput::present() || super::sysv4l::present())
 }
 
 fn chardir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)> {
@@ -359,7 +362,9 @@ fn chardir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)>
         if idx < 2 { out[..names[idx].len()].copy_from_slice(names[idx].as_bytes()); return Some((names[idx].len(), false)); }
         idx -= 2;
     }
-    super::sysinput::char_dirent(idx, out)
+    let n_input = (0..super::sysinput::MAX_N).filter(|&i| super::sysinput::char_dirent(i, &mut [0u8; NAME_LEN]).is_some()).count();
+    if idx < n_input { return super::sysinput::char_dirent(idx, out); }
+    super::sysv4l::char_dirent(idx - n_input, out)
 }
 
 // `/sys/dev/block`: `<major>:<minor>` symlinks to `../../class/block/<name>`,
@@ -429,7 +434,7 @@ pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
         out[..t.len()].copy_from_slice(&t);
         return Some(t.len());
     }
-    let t = super::sysinput::link(path)?;
+    let t = super::sysinput::link(path).or_else(|| super::sysv4l::link(path))?;
     let b = t.as_bytes();
     if b.len() > out.len() { return None; }
     out[..b.len()].copy_from_slice(b);
@@ -439,7 +444,7 @@ pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Expand generated symlinks inside `path` (all components, and the last one
 /// only when `follow`). `Ok(None)` when none is met. The result is normalised.
 pub fn expand(path: &[u8], follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, i32> {
-    if !(path.starts_with(b"/sys/dev/char/13:") || path.starts_with(b"/sys/dev/block/") || path.starts_with(b"/sys/class/input/")
+    if !(path.starts_with(b"/sys/dev/char/13:") || path.starts_with(b"/sys/dev/char/81:") || path.starts_with(b"/sys/dev/char/239:") || path.starts_with(b"/sys/dev/block/") || path.starts_with(b"/sys/class/input/")
         || path.starts_with(b"/sys/class/drm/card0") || path.starts_with(b"/sys/dev/char/226:0")) { return Ok(None); }
     let mut cur = path.to_vec();
     let mut hops = 0;
@@ -509,11 +514,79 @@ fn normalize(p: &[u8]) -> alloc::vec::Vec<u8> {
 // its roots through `dir`/`dirent`, so every directory any overlay module can
 // resolve names its own path with no per-module inverse to keep in sync.
 
-const ROOTS: [&[u8]; 13] = [
+const ROOTS: [&[u8]; 15] = [
     b"/sys/class/power_supply", b"/sys/class/backlight", b"/sys/class/leds", b"/sys/class/rtc", b"/sys/power",
     b"/sys/devices/system/cpu", b"/sys/devices/cpu", b"/sys/firmware/acpi/tables",
     b"/sys/class/drm", b"/sys/class/input", b"/sys/dev/char", b"/sys/dev/char/226:0", b"/sys/dev/block",
+    b"/sys/class/video4linux", b"/sys/class/media",
 ];
+
+// ---------------------------------------------------------------------------
+// Registered node ids (kernfs-like): every overlay node has an id that decodes
+// with no table. A directory is `DIR_ID_BASE + dev<<8 | level`; a file or
+// symlink is `NODE_ID_BASE + (dev<<8 | level)<<8 | index` (its position in the
+// parent's `dirent` listing). A node that no longer exists decodes to `None`
+// (ESTALE for open_by_handle_at).
+
+pub const DIR_ID_BASE: u64 = 0x5000_0000;
+const DIR_ID_END: u64 = DIR_ID_BASE + 0x100_0000;
+pub const NODE_ID_BASE: u64 = 0x40_0000_0000;
+const NODE_ID_END: u64 = NODE_ID_BASE + 0x1_0000_0000;
+
+pub fn dir_id(dev: u16, level: u8) -> u64 { DIR_ID_BASE + ((dev as u64) << 8 | level as u64) }
+
+/// Is `id` in the id range of overlay nodes?
+pub fn is_node_ino(id: u64) -> bool {
+    (DIR_ID_BASE..DIR_ID_END).contains(&id) || (NODE_ID_BASE..NODE_ID_END).contains(&id)
+}
+
+/// Registered id of the overlay node `path` names (directory, file or symlink).
+pub fn node_id(path: &[u8]) -> Option<u64> {
+    if let Some((d, l)) = dir(path) { return Some(dir_id(d, l)); }
+    let slash = path.iter().rposition(|&c| c == b'/')?;
+    if slash == 0 { return None; }
+    let (d, l) = dir_or_tables(&path[..slash])?;
+    let leaf = &path[slash + 1..];
+    let mut name = [0u8; NAME_LEN];
+    for idx in 0..256usize {
+        let Some((n, _)) = dirent(d, l, idx, &mut name) else { break };
+        if &name[..n] == leaf { return Some(NODE_ID_BASE + (((d as u64) << 8 | l as u64) << 8) + idx as u64); }
+    }
+    None
+}
+
+/// Is `path` a node the overlay itself answers stat for (a directory, a
+/// generated symlink or an overlay attribute), as opposed to a staged on-disk
+/// entry that merely shows up in an overlay directory's listing?
+pub fn is_synth_node(path: &[u8]) -> bool {
+    if is_tables_path(path) { return true; }
+    if !is_path(path) { return false; }
+    if dir(path).is_some() { return true; }
+    let mut lb = [0u8; 96];
+    if link(path, &mut lb).is_some() { return true; }
+    let mut buf = [0u8; 1024];
+    attr(path, &mut buf).is_some()
+}
+
+/// Inverse of `node_id`: the path of the live node `id`.
+pub fn node_by_id(id: u64) -> Option<alloc::vec::Vec<u8>> {
+    if !is_node_ino(id) { return None; }
+    if id < NODE_ID_BASE {
+        let r = id - DIR_ID_BASE;
+        let (dev, level) = ((r >> 8) as u16, (r & 0xFF) as u8);
+        let p = dir_path(dev, level)?;
+        return if dir_or_tables(&p) == Some((dev, level)) { Some(p) } else { None };
+    }
+    let r = id - NODE_ID_BASE;
+    let idx = (r & 0xFF) as usize;
+    let (dev, level) = ((r >> 16) as u16, ((r >> 8) & 0xFF) as u8);
+    let mut p = dir_path(dev, level)?;
+    let mut name = [0u8; NAME_LEN];
+    let (n, _) = dirent(dev, level, idx, &mut name)?;
+    p.push(b'/');
+    p.extend_from_slice(&name[..n]);
+    if node_id(&p) == Some(id) && is_synth_node(&p) { Some(p) } else { None }
+}
 
 /// First (breadth-first) path whose overlay directory id is `(dev, level)`.
 pub fn dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {

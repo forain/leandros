@@ -5313,6 +5313,38 @@ fn pagein_eio_injected(tid: Pid) -> bool {
     m == n && c[..m] == want[..n]
 }
 
+/// Diagnostic for a user task the kernel is about to kill for an unhandled
+/// page fault at `addr` (pc `pc`): which task, and which VMA covers the
+/// address plus its neighbours. Two console/kmsg lines; at most 64 per boot.
+/// Takes the address-space lock like a fault does; skipped if the task has none.
+pub fn log_user_fault_kill(addr: usize, pc: usize) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    fn vma_str(v: Option<mm::vmm::VmaBrief>) -> alloc::string::String {
+        use mm::vmm::{PROT_READ, PROT_WRITE, PROT_EXEC, MAP_SHARED, MAP_ANONYMOUS};
+        match v {
+            None => alloc::string::String::from("none"),
+            Some(v) => alloc::format!("{:#x}-{:#x} {}{}{}{} {}", v.start, v.end,
+                if v.prot & PROT_READ != 0 { 'r' } else { '-' },
+                if v.prot & PROT_WRITE != 0 { 'w' } else { '-' },
+                if v.prot & PROT_EXEC != 0 { 'x' } else { '-' },
+                if v.map_flags & MAP_SHARED != 0 { 's' } else { 'p' },
+                if v.map_flags & MAP_ANONYMOUS != 0 || v.file_cap == 0 { "anon".into() }
+                else { alloc::format!("file(cap={:#x},off={:#x})", v.file_cap, v.file_off) }),
+        }
+    }
+    let tid = current_pid();
+    let tgid = current_tgid();
+    let mut c = [0u8; 15];
+    let m = comm_of(tid, &mut c);
+    let nb = with_address_space(tgid, |as_| as_.fault_neighbours(addr)).unwrap_or([None; 3]);
+    let text = alloc::format!("[FAULTVMA] pid={} tid={} comm={} addr={:#x} pc={:#x} vma={}\n[FAULTVMA] prev={} next={}\n",
+        tgid, tid, core::str::from_utf8(&c[..m]).unwrap_or("?"), addr, pc, vma_str(nb[0]),
+        vma_str(nb[1]), vma_str(nb[2]));
+    // The kernel log (dmesg); the log hook echoes it to the serial console.
+    klog_line(format_args!("{}", text));
+}
+
 /// Thread `tid`'s name into `out` (<= 15 bytes); returns the length.
 pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
     let set = COMMS.lock().get(&tid).copied();

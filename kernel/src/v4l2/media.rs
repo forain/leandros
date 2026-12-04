@@ -59,7 +59,7 @@ pub(super) fn handle_media(msg: &Message) -> Message {
 
 /// (driver, bus_info, entity prefix, video node minor) of the media node `dev`.
 fn media_desc(dev: u32) -> (&'static str, &'static str, &'static str, u32) {
-    if dev == DEV_MEDIA_HEVC { ("rpi-hevc-dec", "platform:rpi-hevc-dec", "rpi-hevc-dec", 19) }
+    if dev == DEV_MEDIA_HEVC { ("rpi-hevc-dec", "platform:rpi-hevc-dec", "rpi-hevc-dec", HEVC_VIDEO_MINOR) }
     else { ("vdec-test", "platform:vdec-test", "vdec-test", 11) }
 }
 

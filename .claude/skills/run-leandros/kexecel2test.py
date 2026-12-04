@@ -15,10 +15,12 @@ Chains (each hop is a `kexec -l` + `kexec -e` over the serial console):
   F2 kexec.el2=0 knob: non-KVM -> non-KVM -> KVM    forced fallback, KVM kernel at EL1
   F3 Limine first boot (EL1 entry, no stub) -> KVM: fallback, EL1. NB: a non-KVM Limine kernel
      does not boot at all under virtualization=on (pre-existing: Limine rev 6 enters at EL2 with the MMU on).
+  L  Limine first boot under virtualization=on (EL2 entry, E2H=1, MMU on): the non-KVM kernel drops to EL1 with the
+     EL2 stub installed (gen0 logs the stub line), then -> KVM at EL2 (handover stub) -> non-KVM (vhe) -> KVM (stub)
 Every kernel in a chain must log its `[el]` line (a non-KVM kernel at EL1 without a stub logs none), every KVM gen at EL2 must have /dev/kvm
 and pass `kvmtest all`, and all 4 CPUs must be online. The VM ends kexec'd: run alone.
 SKIPs under HVF/KVM (no nested EL2).   G  kvmtest all in a KVM gen, then KVM -> non-KVM with kexec.el2dump=1: timers/GICH/PMU all off (lane pireset)
-Usage: LEANDROS_RUN_ID=<lane> python3 kexecel2test.py [A P G F1 F2 F3]
+Usage: LEANDROS_RUN_ID=<lane> python3 kexecel2test.py [A P G F1 F2 F3 L]
 """
 import os, re, shutil, subprocess, sys, tempfile, time
 
@@ -190,7 +192,7 @@ def main():
     if not os.path.exists(os.path.join(REPO, "target/final-aarch64/kernel-direct-kvm")):
         print("kexecel2test: FAIL no target/final-aarch64/kernel-direct-kvm (BUILD_KVM_SIBLING=1 ./scripts/build-all.sh --arch aarch64)")
         return 1
-    want = set(sys.argv[1:]) or {"A", "P", "G", "F1", "F2", "F3"}
+    want = set(sys.argv[1:]) or {"A", "P", "G", "F1", "F2", "F3", "L"}
     el = "ktest=elcheck"
     park = "kexec.cpuoff=0"
     if "A" in want:
@@ -212,6 +214,9 @@ def main():
                                      (PLAIN, "", "none", None, False)], STUB)
     if "F3" in want:
         chain("F3", False, "uefi", [(KVM, "", "none", EL1, False), (PLAIN, "", "none", None, False)], None)
+    if "L" in want:
+        chain("L", True, "uefi", [(KVM, el, "stub", VHE, True), (PLAIN, "", "vhe", STUB, False),
+                                  (KVM, el, "stub", VHE, True)], STUB)
     print(f"kexecel2test: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
     return 1 if fails else 0
 

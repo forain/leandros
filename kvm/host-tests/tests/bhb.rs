@@ -54,3 +54,34 @@ fn modes() {
     assert_eq!(Mitigation::Smc.mode(), MODE_SMC);
     assert_eq!(Mitigation::None.mode(), MODE_NONE);
 }
+
+#[test]
+fn pack_roundtrip() {
+    for m in [Mitigation::None, Mitigation::Unmitigated, Mitigation::Clrbhb, Mitigation::Smc,
+              Mitigation::Loop(24), Mitigation::Loop(132)] {
+        assert_eq!(unpack(pack(m)), m);
+    }
+    assert_eq!(pack(Mitigation::Loop(132)) & 0xff, MODE_LOOP);
+    assert_ne!(pack(Mitigation::None), WORD_UNINIT);
+}
+
+#[test]
+fn per_cpu_choice_big_little() {
+    // cpu0 = A76 (loop 24), cpu1 = a CLRBHB core, cpu2 = X3 (loop 132): each keeps its own.
+    let t: PerCpu<4> = PerCpu::new();
+    let cores = [select(A76, 0, 0, 0, false), select(A76, 1 << 28, 0, 0, false),
+                 select(midr(0xd4e), 0, 0, 0, false)];
+    for (cpu, m) in cores.iter().enumerate() {
+        assert_eq!(t.get(cpu, || *m), (*m, true));
+    }
+    assert_eq!(t.get(0, || panic!("reselected")), (Mitigation::Loop(24), false));
+    assert_eq!(t.get(1, || panic!("reselected")), (Mitigation::Clrbhb, false));
+    assert_eq!(t.get(2, || panic!("reselected")), (Mitigation::Loop(132), false));
+}
+
+#[test]
+fn per_cpu_out_of_range_not_cached() {
+    let t: PerCpu<2> = PerCpu::new();
+    assert_eq!(t.get(5, || Mitigation::Smc), (Mitigation::Smc, false));
+    assert_eq!(t.get(5, || Mitigation::Clrbhb), (Mitigation::Clrbhb, false));
+}

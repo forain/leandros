@@ -1289,14 +1289,14 @@ unsafe fn vrr_find(fd: c_int, obj: u32, ty: u32, name: &[u8]) -> Option<(u32, u3
     None
 }
 
-unsafe fn vrr_cases(fd: c_int) -> i32 {
+unsafe fn vrr_cases(fd: c_int, sim: bool) -> i32 {
     let mut failures = 0i32;
     const CRTC_T: u32 = 0xcccc_cccc;
     const CONN_T: u32 = 0xc0c0_c0c0;
     let en = vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED");
     let cap = vrr_find(fd, 1, CONN_T, b"vrr_capable");
     let props_ok = matches!(en, Some((_, fl, 0, 1, 0)) if fl & 4 == 0 && fl & 2 != 0)
-        && matches!(cap, Some((_, fl, 0, 1, 0)) if fl & 4 != 0 && fl & 2 != 0);
+        && matches!(cap, Some((_, fl, 0, 1, v)) if fl & 4 != 0 && fl & 2 != 0 && v == sim as u64);
     if !report(b"VRR_PROPS_ENUMERATE", props_ok) { failures += 1; return failures; }
     let (en_id, cap_id) = (en.unwrap().0, cap.unwrap().0);
     let a = |flags: u32, obj: u32, p: u32, v: u64| c2_atomic(fd, flags, &[obj], &[1], &[p], &[v]);
@@ -1308,6 +1308,14 @@ unsafe fn vrr_cases(fd: c_int) -> i32 {
     if !report(b"VRR_ENABLED_OUT_OF_RANGE_EINVAL", r2) { failures += 1; }
     let r3 = a(DRM_MODE_ATOMIC_TEST_ONLY, 1, cap_id, 1) != 0 && errno() == EINVAL;
     if !report(b"VRR_CAPABLE_IMMUTABLE_EINVAL", r3) { failures += 1; }
+    // A real (committing) atomic commit with VRR_ENABLED sticks and clears.
+    let c1 = a(0, 1, en_id, 1) == 0 && matches!(vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED"), Some((_, _, _, _, 1)));
+    let c0 = a(0, 1, en_id, 0) == 0 && matches!(vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED"), Some((_, _, _, _, 0)));
+    if !report(b"VRR_ATOMIC_COMMIT_ROUNDTRIP", c1 && c0) { failures += 1; }
+    // Capability follows the sink: the simulated VRR sink reports 1 and a
+    // commit enabling VRR on it keeps the connector capable.
+    let capv = matches!(vrr_find(fd, 1, CONN_T, b"vrr_capable"), Some((_, _, _, _, v)) if v == sim as u64);
+    if !report(if sim { b"VRR_CAPABLE_SIM_SINK" } else { b"VRR_CAPABLE_ZERO_NO_SINK" }, capv) { failures += 1; }
     // Legacy OBJ_SETPROPERTY: {value, prop_id, obj_id, obj_type}.
     let mut sp: [u64; 3] = [1, (en_id as u64) | (1u64 << 32), CRTC_T as u64];
     let set1 = ioctl(fd, 0xC01864BA, &mut sp as *mut _) == 0
@@ -2059,6 +2067,49 @@ unsafe fn c2_event_crtc(fd: c_int) -> u32 {
     if read(fd, b.as_mut_ptr() as *mut c_void, 32) != 32 { return 0; }
     if u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != DRM_EVENT_FLIP_COMPLETE { return 0; }
     u32::from_le_bytes([b[28], b[29], b[30], b[31]])
+}
+
+/// `drmsmoke --pikms-planes` (Pi 5, `pi.kms=2`): the overlay / cursor planes of CRTC A and CRTC B
+/// (HDMI1) are listed with their own CRTC in possible_crtcs, a plane cannot move to the other
+/// CRTC, and atomic TEST_ONLY on CRTC B planes answers like Linux: hiding is fine, showing a plane
+/// on a CRTC that is not lit is refused. Showing a plane on a lit HDMI1 needs a second monitor.
+unsafe fn pikms_planes_mode() -> i32 {
+    let mut failures = 0i32;
+    let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if fd < 0 { puts(b"pikms-planes: open failed\n\0".as_ptr()); return 1; }
+    let pl = |id: u32| -> u32 {
+        let mut g = C2GetPlane { plane_id: id, ..Default::default() };
+        if ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) != 0 { 0xFF } else { g.possible_crtcs }
+    };
+    let listed = pl(0x40) == 1 && pl(0x41) == 1 && pl(32) == 2 && pl(0x44) == 2 && pl(0x45) == 2 && pl(33) == 2;
+    if !report(b"PIKMS_PLANES_LISTED", listed) { failures += 1; }
+    let ovl = |plane: u32, crtc: u32, fb: u32| -> Ab {
+        let mut a = Ab::new();
+        a.obj(plane);
+        let v: [u64; 10] = [if fb == 0 { 0 } else { crtc as u64 }, fb as u64, 0, 0, 64 << 16, 64 << 16, 10, 10, 64, 64];
+        for k in 0..10 { a.prop(MC_PP[k], v[k]); }
+        a
+    };
+    let hide = ovl(0x44, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0 && ovl(0x45, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0;
+    let hide_err = errno();
+    let mut z = Ab::new(); z.obj(0x44).prop(MC_P_ZPOS, 7);
+    let zr = z.go(fd, DRM_MODE_ATOMIC_TEST_ONLY);
+    let zerr = errno();
+    let zbad = zr != 0 && zerr == EINVAL;
+    let mut w = Ab::new(); w.obj(0x44).prop(PROP_PLANE_CRTC_ID, 1);
+    let wrong = w.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    let unlit = ovl(0x44, 2, 1).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    let hide_a = ovl(0x40, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0;
+    let hide_a_err = errno();
+    let mut za = Ab::new(); za.obj(0x40).prop(MC_P_ZPOS, 7);
+    let zbad_a = za.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    if !report_errno(b"PIKMS_PLANES_A_HIDE", hide_a, hide_a_err) { failures += 1; }
+    if !report(b"PIKMS_PLANES_A_ZPOS_IMMUTABLE", zbad_a) { failures += 1; }
+    if !report_errno(b"PIKMS_PLANES_B_HIDE", hide, hide_err) { failures += 1; }
+    if !report_errno(b"PIKMS_PLANES_B_ZPOS_IMMUTABLE", zbad, if zr == 0 { 0 } else { zerr }) { failures += 1; }
+    if !report(b"PIKMS_PLANES_B_NOT_ON_A", wrong) { failures += 1; }
+    if !report(b"PIKMS_PLANES_B_UNLIT_REFUSED", unlit) { failures += 1; }
+    failures
 }
 
 unsafe fn crtc2_mode() -> i32 {
@@ -2818,6 +2869,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
     }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--vrr") {
+        // Simulated VRR sink (kernel cmdline drm.vrrsim=1): vrr_capable reads 1.
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        if fd < 0 { puts(b"vrr: open failed\n\0".as_ptr()); return 1; }
+        let f = vrr_cases(fd, true);
+        puts(b"--- drmsmoke done ---\n\0".as_ptr());
+        return f;
+    }
     if argc > 1 {
         let a = *argv.add(1) as *const u8;
         let sel = if arg_is(a, b"--crtc3") { MC_CRTC3 } else if arg_is(a, b"--multi") { MC_ALL } else if arg_is(a, b"--extout") { MC_EXTOUT }
@@ -2837,6 +2896,9 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let fl = vbltest::rate(b"/dev/dri/card0\0", n);
         puts(b"--- drmsmoke done ---\n\0".as_ptr());
         return fl as i32;
+    }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--pikms-planes") {
+        return pikms_planes_mode();
     }
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--list") {
         let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
@@ -4168,6 +4230,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             feat[fi] = pf.value;
             fi += 1;
         }
+        // Real V3D hardware (the Pi 5 probe) advertises CSD; the QEMU stub never does. The stub
+        // checks below submit garbage command lists, which a real GPU would run (and hang on),
+        // so they are skipped on hardware.
+        let v3d_hw = feat_read && feat[1] == 1;
+        if v3d_hw {
+            report_skip(b"V3D_SUBMIT_CL (garbage CL, real hardware)");
+            report_skip(b"V3D_DISARM_RESTORES_IDENTITY (latched, real hardware)");
+        }
         // MAX_PERF_COUNTERS == 0 is the load-bearing one: non-zero makes
         // `v3dx_counter.c:41` issue PERFMON_GET_COUNTER, which is ENOSYS, and
         // `v3d_perfcntrs_init` failing is a hard `goto fail` in screen creation.
@@ -4268,6 +4338,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let mut so = DrmSyncobjCreate::default();
         let so_ok = ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut so as *mut _) == 0 && so.handle != 0;
 
+        if !v3d_hw {
         let bo_list: [u32; 1] = [cbo.handle];
         let mut sub = DrmV3dSubmitCl::default();
         sub.bcl_start = cbo.offset;
@@ -4370,12 +4441,29 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             && errno() == EINVAL;
         if !report(b"V3D_WAIT_BO_BAD_HANDLE_EINVAL", wait_einval) { failures += 1; }
 
+        }
         // ── The engines that are not implemented ────────────────────────────
-        // ENOSYS explicitly, so a caller can tell "absent" from "broken".
+        // SUBMIT_TFU: on the stub, ENOSYS explicitly (a caller can tell "absent" from
+        // "broken"); on real hardware the kernel confines the TFU to the submitted BOs, so an
+        // all-zero job (which used to sweep-write the whole shared GPU address space) and one
+        // whose output address lies outside its BO are both EINVAL, and nothing is run.
+        let tfu_want = if v3d_hw { EINVAL } else { ENOSYS };
         let mut tfu = [0u8; 88];
-        let tfu_enosys = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu.as_mut_ptr()) == -1
-            && errno() == ENOSYS;
-        if !report(b"V3D_SUBMIT_TFU_ENOSYS", tfu_enosys) { failures += 1; }
+        let tfu_zero = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu.as_mut_ptr()) == -1
+            && errno() == tfu_want;
+        if !report(b"V3D_SUBMIT_TFU_ZERO_EINVAL", tfu_zero) { failures += 1; }
+
+        // iia = ioa = a page inside the BO would be fine; ioa one BO-size past its end is not.
+        let mut tfu2 = [0u8; 88];
+        let put = |b: &mut [u8; 88], o: usize, v: u32| { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); };
+        put(&mut tfu2, 4, cbo.offset as u32);                       // iia
+        put(&mut tfu2, 20, (cbo.offset as u32).wrapping_add(0x100_0000)); // ioa outside the BO
+        put(&mut tfu2, 24, (16 << 16) | 16);                        // ios 16x16
+        put(&mut tfu2, 44, cbo.handle);                             // bo_handles[0]
+        let tfu_oob = create_ok
+            && ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu2.as_mut_ptr()) == -1
+            && errno() == tfu_want;
+        if !report(b"V3D_SUBMIT_TFU_IOA_OUTSIDE_BO_EINVAL", tfu_oob) { failures += 1; }
 
         let mut pm = [0u8; 40];
         let pm_enosys = ioctl(fd, DRM_IOCTL_V3D_PERFMON_CREATE, pm.as_mut_ptr()) == -1
@@ -4411,6 +4499,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // The identity must go back to what every other client on this machine
         // expects. Leaving the device claiming to be v3d would send the next
         // Mesa process hunting for a driver that cannot work here.
+        if !v3d_hw {
         ccap.value = 0;
         let disarm_ok = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut ccap as *mut _) == 0;
         let mut vnamebuf2 = [0u8; 32];
@@ -4424,6 +4513,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             && !(vnamebuf2[0] == b'v' && vnamebuf2[1] == b'3'
                  && vnamebuf2[2] == b'd' && vnamebuf2[3] == 0);
         if !report(b"V3D_DISARM_RESTORES_IDENTITY", restored) { failures += 1; }
+        }
     }
     if v3d_lock >= 0 { close(v3d_lock); }
 
@@ -4602,7 +4692,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
 
     // Lane vrr: VRR_ENABLED / vrr_capable properties.
-    failures += vrr_cases(fd);
+    failures += vrr_cases(fd, false);
 
     // Lane ffmagenta: virgl transfers and VIRTGPU_WAIT's busy errno.
     {

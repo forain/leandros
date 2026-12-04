@@ -12,13 +12,13 @@
 //! used as the switch-frame pointer while the guest runs and restored after.
 //! FP/SIMD state is not switched here: the run loop swaps it once per
 //! KVM_RUN (`fpsimd_save_live`/load) and the guest runs with CPTR FPEN=11.
-//! The Spectre-BHB exit loop (plan D-sec) is NOT in this lane.
+//! The Spectre-BHB word is chosen per CPU (`bhb::current_word`) and passed in x2.
 
 use core::mem::offset_of;
 pub use kvm_hw::hw::*;
 
 extern "C" {
-    fn kvm_enter_raw(hw: *mut VcpuHw, out: *mut RawExit);
+    fn kvm_enter_raw(hw: *mut VcpuHw, out: *mut RawExit, bhb_word: u32);
 }
 
 /// Run the guest until the next exit.
@@ -28,7 +28,12 @@ extern "C" {
 /// VMID in its high bits, and `hw.hcr` must have TGE clear.
 pub unsafe fn enter(hw: &mut VcpuHw) -> RawExit {
     let mut out = RawExit::default();
-    kvm_enter_raw(hw, &mut out);
+    // Choose on this CPU with interrupts masked so a migration cannot pair another core's word.
+    let daif: u64;
+    core::arch::asm!("mrs {}, daif", "msr daifset, #0xf", out(reg) daif, options(nomem, nostack));
+    let w = super::bhb::current_word();
+    kvm_enter_raw(hw, &mut out, w);
+    core::arch::asm!("msr daif, {}", in(reg) daif, options(nomem, nostack));
     if out.kind == EXIT_PARK {
         panic!("kvm: world-switch fault esr={:#x} far={:#x} elr={:#x}", out.esr, out.far, hw.pc);
     }

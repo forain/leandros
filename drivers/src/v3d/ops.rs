@@ -135,6 +135,10 @@ fn submit_tfu(arg: usize, open_id: u32) -> Result<usize, DriverError> {
     a.validate().map_err(map_submit_err)?;
     let plan = plan_syncs_single(a.flags, a.extensions, a.in_sync, a.out_sync, &mut |p, buf| copy_in(p, buf))
         .map_err(map_submit_err)?;
+    // The TFU dereferences raw GPU addresses: confine it to the submitted BOs.
+    let dst = if a.bo_handles[0] != 0 { kenv::bo_span(a.bo_handles[0], open_id) } else { None };
+    let src = if a.bo_handles[1] != 0 { kenv::bo_span(a.bo_handles[1], open_id) } else { None };
+    a.check(dst, src).map_err(map_submit_err)?;
     let job = queue::ClJob { kind: queue::JobKind::Tfu(a.regs), ..Default::default() };
     enqueue_single(job, &plan, &a.handles(), open_id)
 }

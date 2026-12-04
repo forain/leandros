@@ -111,3 +111,78 @@ fn madt_gicv2_virtualization_frames() {
     let m = parse_madt(&t).unwrap();
     assert_eq!((m.gicc_base, m.gicv_base, m.gich_base, m.vgic_maint), (0x0801_0000, 0x0804_0000, 0x0803_0000, 25));
 }
+
+fn mcfg(recs: &[(u64, u16, u8, u8)]) -> Vec<u8> {
+    let mut t = hdr(b"MCFG", 44);
+    for &(base, seg, s, e) in recs {
+        let mut r = vec![0u8; 16];
+        put64(&mut r, 0, base);
+        r[8..10].copy_from_slice(&seg.to_le_bytes());
+        r[10] = s; r[11] = e;
+        t.extend(r);
+    }
+    let n = t.len() as u32;
+    put32(&mut t, 4, n);
+    t
+}
+
+fn regions(t: &[u8]) -> Vec<EcamRegion> {
+    let mut out = [EcamRegion::default(); MAX_ECAM];
+    let n = parse_mcfg(t, &mut out);
+    out[..n].to_vec()
+}
+
+#[test]
+fn mcfg_split_segment0_uses_per_record_bus_offset() {
+    // Segment 0 split in two windows; the second one starts at bus 0x40 and
+    // its base is the address of bus 0x40, not of bus 0.
+    let r = regions(&mcfg(&[(0xB000_0000, 0, 0, 0x3F), (0xC000_0000, 0, 0x40, 0x7F)]));
+    assert_eq!(r.len(), 2);
+    assert_eq!(ecam_config_phys(&r, 0, 0x05, 0x10), Some(0xB000_0000 + (5 << 20) + (0x10 << 12)));
+    assert_eq!(ecam_config_phys(&r, 0, 0x41, 0x08), Some(0xC000_0000 + (1 << 20) + (0x08 << 12)));
+    assert_eq!(ecam_config_phys(&r, 0, 0x80, 0), None);
+    assert_eq!(segment0_end_bus(&r), Some(0x7F));
+    assert_eq!(segment0_base(&r), 0xB000_0000);
+}
+
+#[test]
+fn mcfg_other_segments_never_alias_segment0() {
+    let r = regions(&mcfg(&[(0xB000_0000, 0, 0, 0x1F), (0xD000_0000, 1, 0, 0xFF)]));
+    assert_eq!(r.len(), 2);
+    assert_eq!(ecam_config_phys(&r, 0, 0x20, 0), None);
+    assert_eq!(ecam_config_phys(&r, 1, 0x20, 0), Some(0xD000_0000 + (0x20 << 20)));
+    assert_eq!(segment0_end_bus(&r), Some(0x1F));
+}
+
+#[test]
+fn mcfg_segment0_not_listed_first_and_no_segment0() {
+    let r = regions(&mcfg(&[(0xD000_0000, 1, 0, 0xFF), (0xB000_0000, 0, 0, 0x7F)]));
+    assert_eq!(segment0_base(&r), 0xB000_0000);
+    assert_eq!(segment0_end_bus(&r), Some(0x7F));
+    let only1 = regions(&mcfg(&[(0xD000_0000, 1, 0, 0xFF)]));
+    assert_eq!(segment0_base(&only1), 0);
+    assert_eq!(segment0_end_bus(&only1), None);
+}
+
+#[test]
+fn mcfg_segment0_starting_above_bus0() {
+    let r = regions(&mcfg(&[(0xE000_0000, 0, 0x10, 0x1F)]));
+    assert_eq!(ecam_config_phys(&r, 0, 0x0F, 0), None);
+    assert_eq!(ecam_config_phys(&r, 0, 0x10, 0), Some(0xE000_0000));
+    assert_eq!(segment0_base(&r), 0xE000_0000);
+}
+
+#[test]
+fn mcfg_drops_bad_records() {
+    // inverted range, null base: dropped like Linux; the good one stays.
+    let r = regions(&mcfg(&[(0xB000_0000, 0, 0x20, 0x10), (0, 0, 0, 0xFF), (0xC000_0000, 0, 0, 0xFF)]));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].base, 0xC000_0000);
+}
+
+#[test]
+fn mcfg_truncated_table_is_safe() {
+    let mut t = mcfg(&[(0xB000_0000, 0, 0, 0xFF), (0xC000_0000, 1, 0, 0xFF)]);
+    t.truncate(44 + 16 + 7);
+    assert_eq!(regions(&t).len(), 1);
+}

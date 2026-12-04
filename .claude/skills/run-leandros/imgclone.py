@@ -42,3 +42,65 @@ def ensure_remote_key(img, key=None):
     esp = f"{img}@@{2048 * 512}"
     subprocess.run(["mmd", "-i", esp, "::/leandros"], stderr=subprocess.DEVNULL)
     subprocess.run(["mcopy", "-o", "-i", esp, key + ".pub", "::/leandros/authorized_keys"], check=True)
+
+
+# ---- per-run image copies in /tmp: removed when the creating process ends ----
+_tracked = set()
+_installed = False
+
+
+def _cleanup():
+    for p in list(_tracked):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        _tracked.discard(p)
+
+
+def sweep_stale(hours=6):
+    """Remove /tmp/leandros-*-{boot,root}-<arch>.img copies older than `hours` that no process holds open
+    (fuser must be available, else nothing is removed). Names are per run, so a live run is never matched
+    by age + unheld."""
+    import glob
+    import time
+    if shutil.which("fuser") is None:
+        return
+    for p in glob.glob("/tmp/leandros-*-*-*-*.img"):
+        base = os.path.basename(p)
+        if not (base.endswith(("-boot-x86_64.img", "-root-x86_64.img", "-boot-aarch64.img", "-root-aarch64.img"))
+                and "session" in base):
+            continue
+        try:
+            if time.time() - os.stat(p).st_mtime < hours * 3600:
+                continue
+            if subprocess.run(["fuser", "-s", p], stderr=subprocess.DEVNULL).returncode == 0:
+                continue  # held open by a live process
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def track(path):
+    """Register a per-run /tmp image copy for deletion at process exit (normal, exception, SIGTERM/SIGINT/SIGHUP).
+    Opt out with LEANDROS_KEEP_IMG=1 (or --keep on the command line)."""
+    global _installed
+    if os.environ.get("LEANDROS_KEEP_IMG") or "--keep" in sys.argv:
+        return
+    _tracked.add(path)
+    if _installed:
+        return
+    _installed = True
+    import atexit
+    import signal
+    atexit.register(_cleanup)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            if signal.getsignal(s) in (signal.SIG_DFL, signal.default_int_handler):
+                signal.signal(s, lambda n, f: sys.exit(128 + n))
+        except (ValueError, OSError):
+            pass
+    try:
+        sweep_stale()
+    except Exception:
+        pass

@@ -6,6 +6,9 @@ use ::kvm::hw::VcpuHw;
 
 pub const CTL_ENABLE: u64 = 1;
 pub const CTL_IMASK: u64 = 2;
+/// While the timer output is already delivered (PPI 27 disabled), the longest a guest run
+/// can go without a host exit that re-samples the timer.
+const FORCED_POLL_NS: u64 = 1_000_000;
 
 macro_rules! rd {
     ($name:literal) => {{
@@ -49,12 +52,17 @@ pub fn wfi_deadline_ns(hw: &VcpuHw) -> u64 {
 /// redistributor until the next exit instead of masking the timer output with IMASK:
 /// the guest keeps its own CNTV_CTL (ISTATUS visible, its IMASK writes preserved) and
 /// `save` reads back exactly what it wrote. A timer that fires later in this run is
-/// noticed at the next exit (host tick, WFI, any trap).
+/// noticed at the next exit: a host one-shot armed here bounds that to `FORCED_POLL_NS`.
 pub fn load(hw: &VcpuHw, forced_mask: bool) {
     wr!("S3_5_C14_C3_2", hw.el1.cntv_cval); // CNTV_CVAL_EL02
     wr!("S3_5_C14_C3_1", hw.el1.cntv_ctl); // CNTV_CTL_EL02
     unsafe { core::arch::asm!("isb", options(nomem, nostack)); }
     arch_aarch64::gic::ppi_set_enabled(arch_aarch64::gic::ppi_virt_timer_guest(), !forced_mask);
+    if forced_mask {
+        // PPI 27 is off, so a re-expiry later in this run raises no interrupt. Bound the
+        // blind window with a host one-shot instead of waiting for the next 10 ms tick.
+        arch_aarch64::timer::arm_deadline(sched::monotonic_ns().saturating_add(FORCED_POLL_NS));
+    }
 }
 
 /// Save the guest virtual timer, then switch the hardware timer off.

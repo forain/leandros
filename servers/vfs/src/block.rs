@@ -659,32 +659,30 @@ fn disk_read(idx: usize, off: u64, buf: &mut [u8]) -> bool {
 
 fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
     let o = match ops() { Some(o) => o, None => return false };
-    let mut done = 0usize;
-    while done < buf.len() {
-        let abs = off + done as u64;
-        let blk = abs / DISK_BLOCK as u64;
-        let within = (abs % DISK_BLOCK as u64) as usize;
-        let left = buf.len() - done;
-        if within == 0 && left >= DISK_BLOCK {
-            // Aligned run: one multi-block write (a per-block loop cost one
-            // virtio-blk round trip, with its IRQ park, per 4 KiB).
-            let nblk = left / DISK_BLOCK;
-            if !(o.write_blocks)(idx, blk, &buf[done..done + nblk * DISK_BLOCK]) { return false; }
-            done += nblk * DISK_BLOCK;
-            continue;
-        }
-        let mut tmp = alloc::vec![0u8; DISK_BLOCK];
-        let n = (DISK_BLOCK - within).min(left);
-        if !(within == 0 && n == DISK_BLOCK) {
-            // Partial block: read-modify-write, or the untouched bytes of the
-            // block are zeroed out from under whoever owns them.
-            if !(o.read_blocks)(idx, blk, &mut tmp) { return false; }
-        }
-        tmp[within..within + n].copy_from_slice(&buf[done..done + n]);
-        if !(o.write_block)(idx, blk, &tmp) { return false; }
-        done += n;
+    if buf.is_empty() { return true; }
+    let bs = DISK_BLOCK as u64;
+    let head = (off % bs) as usize;
+    let end = off + buf.len() as u64;
+    let tail_pad = ((bs - end % bs) % bs) as usize;
+    let first = off / bs;
+    if head == 0 && tail_pad == 0 {
+        // Aligned: one multi-block write (a per-block loop cost one
+        // virtio-blk round trip, with its IRQ park, per 4 KiB).
+        return (o.write_blocks)(idx, first, buf);
     }
-    true
+    // Unaligned head and/or tail: read-modify-write only the partial first and
+    // last blocks, then write the whole span in ONE multi-block request (the
+    // head and tail used to bounce one block at a time: a read and a write
+    // each, on top of the body run).
+    let span = head + buf.len() + tail_pad;
+    let nblk = span / DISK_BLOCK;
+    let last = nblk - 1;
+    let mut v = alloc::vec![0u8; span];
+    if head != 0 && !(o.read_blocks)(idx, first, &mut v[..DISK_BLOCK]) { return false; }
+    if tail_pad != 0 && !(head != 0 && last == 0)
+        && !(o.read_blocks)(idx, first + last as u64, &mut v[last * DISK_BLOCK..]) { return false; }
+    v[head..head + buf.len()].copy_from_slice(buf);
+    (o.write_blocks)(idx, first, &v)
 }
 
 // ── Backing-file I/O (loop devices) ─────────────────────────────────────────
@@ -2017,6 +2015,34 @@ pub fn proc_partitions(buf: &mut [u8]) -> usize {
             if write!(w, "{:4} {:7} {:10} {}\n", p.major, p.minor, p.size / 1024,
                       core::str::from_utf8(p.name()).unwrap_or("?")).is_err() { w.n = mark; return w.n; }
         }
+    }
+    w.n
+}
+
+/// `/proc/diskstats`, Linux 5.5+ layout: `major minor name` and 17 counters
+/// (reads, writes, discards, flushes: ios, merges, sectors, ticks; in flight,
+/// io ticks, weighted ticks). There is no per-device I/O accounting yet, so
+/// every counter reads 0, as on an idle Linux disk; the point is that every
+/// whole disk and partition is listed, which is what monitors (bottom, iostat)
+/// key their disk tables on. Stops at a line boundary when `buf` is full.
+pub fn proc_diskstats(buf: &mut [u8]) -> usize {
+    use core::fmt::Write;
+    struct W<'a> { b: &'a mut [u8], n: usize }
+    impl Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if self.n + s.len() > self.b.len() { return Err(core::fmt::Error); }
+            self.b[self.n..self.n + s.len()].copy_from_slice(s.as_bytes());
+            self.n += s.len();
+            Ok(())
+        }
+    }
+    let mut w = W { b: buf, n: 0 };
+    let b = synced();
+    for e in b.iter() {
+        if !e.in_use || e.special || e.size == 0 { continue; }
+        let mark = w.n;
+        if write!(w, "{:4} {:7} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", e.major, e.minor,
+                  core::str::from_utf8(e.name()).unwrap_or("?")).is_err() { w.n = mark; break; }
     }
     w.n
 }

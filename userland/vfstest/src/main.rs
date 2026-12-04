@@ -825,6 +825,45 @@ unsafe fn test_proc_partitions() -> bool {
     report(name, ok)
 }
 
+/// /proc/diskstats (Linux 5.5+ layout, what bottom/iostat build their disk
+/// tables from): every device of /proc/partitions has a line with the same
+/// major/minor/name and 14 or more numeric counters after the name.
+static mut DS_BUF: [u8; 4096] = [0; 4096];
+static mut DS_PART: [u8; 2048] = [0; 2048];
+unsafe fn read_proc(path: &[u8], buf: *mut u8, cap: usize) -> usize {
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return 0; }
+    let n = read(fd, buf, cap);
+    close(fd);
+    if n <= 0 { 0 } else { n as usize }
+}
+unsafe fn test_proc_diskstats() -> bool {
+    let name = b"proc_diskstats\0";
+    let pn = read_proc(b"/proc/partitions\0", core::ptr::addr_of_mut!(DS_PART) as *mut u8, 2048);
+    let dn = read_proc(b"/proc/diskstats\0", core::ptr::addr_of_mut!(DS_BUF) as *mut u8, 4096);
+    if pn == 0 || dn == 0 { return report(name, false); }
+    let parts = core::slice::from_raw_parts(core::ptr::addr_of!(DS_PART) as *const u8, pn);
+    let stats = core::slice::from_raw_parts(core::ptr::addr_of!(DS_BUF) as *const u8, dn);
+    let mut seen = 0usize;
+    for line in parts.split(|&c| c == b'\n').skip(2) {
+        let mut f = line.split(|&c| c == b' ').filter(|x| !x.is_empty());
+        let (maj, min, _, nm) = match (f.next(), f.next(), f.next(), f.next()) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d), _ => continue };
+        let mut found = false;
+        for sl in stats.split(|&c| c == b'\n') {
+            let mut g = sl.split(|&c| c == b' ').filter(|x| !x.is_empty());
+            let (a, b, c) = match (g.next(), g.next(), g.next()) {
+                (Some(a), Some(b), Some(c)) => (a, b, c), _ => continue };
+            if a != maj || b != min || c != nm { continue; }
+            let nums = g.filter(|x| !x.is_empty() && x.iter().all(|d| d.is_ascii_digit())).count();
+            if nums >= 14 { found = true; }
+        }
+        if !found { return report(name, false); }
+        seen += 1;
+    }
+    report(name, seen > 0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
     let mut failures = 0;
@@ -836,6 +875,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
 
     if !test_blockdev_full_read() { failures += 1; }
     if !test_proc_partitions() { failures += 1; }
+    if !test_proc_diskstats() { failures += 1; }
     if !test_rmdir() { failures += 1; }
     if !test_rename() { failures += 1; }
     if !test_rename_replace(b"/tmp", b"rename_replace_tmpfs\0") { failures += 1; }

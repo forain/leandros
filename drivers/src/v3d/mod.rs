@@ -69,6 +69,12 @@ pub fn ident_line(r: &power::ProbeReport) -> alloc::string::String {
     )
 }
 
+/// SMS REE_CS/TEE_CS before and after the reset (bit31 = INTERRUPT).
+pub fn sms_line(r: &power::ProbeReport) -> alloc::string::String {
+    alloc::format!("[v3d] sms ree=after:0x{:08x} tee=0x{:08x}->0x{:08x}\n",
+        r.sms_post[0], r.sms_pre[1], r.sms_post[1])
+}
+
 /// Formats the one failure line.
 pub fn fail_line(e: power::PowerError, r: &power::ProbeReport) -> alloc::string::String {
     alloc::format!(
@@ -228,6 +234,7 @@ mod hw {
             Ok((dev, rep)) => {
                 serial_debug(&alloc::format!("[v3d] fw-domain reply=0x{:08x} grafx_fw=0x{:08x}->0x{:08x}\n", rep.fw_dom, rep.grafx_pre_fw, rep.grafx_post_fw));
                 serial_debug(&ident_line(&rep));
+                serial_debug(&sms_line(&rep));
                 serial_debug(&alloc::format!(
                     "[v3d] regs hub_ident=0x{:08x},0x{:08x},0x{:08x},0x{:08x} core_ident=0x{:08x},0x{:08x},0x{:08x} mmu_debug=0x{:08x} grafx=0x{:08x}->0x{:08x} pm=0x{:08x}->0x{:08x} t={}us\n",
                     rep.hub_ident0, rep.hub_ident1, rep.hub_ident2, rep.hub_ident3,

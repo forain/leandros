@@ -578,6 +578,8 @@ struct BlockCache {
     hash_shift: u32,
     /// Soft cap (slots); the cache grows past it only when every slot is pinned.
     cap: usize,
+    /// Pages reported to `mm::pagecache::buffer_account` (chunks + slot table).
+    acct_pages: usize,
     /// Evictable list: most recently used at `head`, never-used slots at the
     /// tail end.
     head: u32,
@@ -685,6 +687,10 @@ type MissList = ([(u64, u32); MISS_BATCH], usize);
 #[derive(Clone, Copy)]
 struct Undo { i: u32, blk: u64, dirty: bool, wb: bool, data_off: usize }
 
+impl Drop for BlockCache {
+    fn drop(&mut self) { mm::pagecache::buffer_account(-(self.acct_pages as isize)); }
+}
+
 impl BlockCache {
     fn new(cap: usize) -> Self {
         let nb = (cap * 2).next_power_of_two().max(1024);
@@ -694,6 +700,7 @@ impl BlockCache {
             buckets: alloc::vec![NIL; nb],
             hash_shift: 64 - nb.trailing_zeros(),
             cap,
+            acct_pages: 0,
             head: NIL,
             tail: NIL,
             ndirty: 0,
@@ -1001,6 +1008,7 @@ impl BlockCache {
         if self.chunks.try_reserve(1).is_err() { return false; }
         v.resize(bytes, 0);
         self.chunks.push(v.into_boxed_slice());
+        self.account_pages();
         for _ in 0..CACHE_CHUNK {
             let i = self.meta.len();
             self.meta.push(SlotMeta { blk_no: NULL_BLK, dirty: false, wb: false, hnext: NIL, prev: NIL, next: NIL, uep: 0,
@@ -1008,6 +1016,16 @@ impl BlockCache {
             self.lru_push_back(i);
         }
         true
+    }
+
+    /// Report the chunk and slot-table pages to /proc/meminfo `Buffers:`.
+    /// The slot table is counted at its reserved capacity (`grow` has just
+    /// reserved the next chunk's slots, so it does not move while they fill).
+    fn account_pages(&mut self) {
+        let pages = self.chunks.len() * CACHE_CHUNK * BLOCK_SIZE / 4096
+            + (self.meta.capacity() * core::mem::size_of::<SlotMeta>() + 4095) / 4096;
+        mm::pagecache::buffer_account(pages as isize - self.acct_pages as isize);
+        self.acct_pages = pages;
     }
 
     /// Forget every clean, unpinned block (test knob `/proc/f2fsdropcache`).
@@ -9837,8 +9855,12 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // chain flag, commit a non-umount CP before accepting writes, so a
         // stale chain stamped against the old CP is dead and the first fsync
         // of the session can chain. A failed commit leaves `lx_open` false.
-        let lx_mount_cp = durable::lx_enabled()
-            || (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
+        // With the knob on, the era opens at the session's first checkpoint
+        // (the first fsync takes one while `lx_open` is false), so a mount
+        // that recovered nothing writes nothing: like Linux, a read-only
+        // workload (mmap read faults) must not touch the medium at mount.
+        let lx_mount_cp = !durable::lx_enabled()
+            && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
         if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only { write_checkpoint(ms, false); }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }

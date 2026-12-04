@@ -148,6 +148,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_asfree_vfork() { failures += 1; }
     if !test_asfree_reaper_close() { failures += 1; }
     if !test_late_leader_all() { failures += 1; }
+    if !test_buffers_count_f2fs_cache() { failures += 1; }
     if !test_wait_memory_drift() { failures += 1; }
     if !test_mempolicy_single_node() { failures += 1; }
     if !test_mmap_reuses_freed_va() { failures += 1; }
@@ -2238,9 +2239,10 @@ unsafe fn meminfo_kb(key: &[u8]) -> usize {
     0
 }
 
-/// free RAM + Cached + Shmem, in pages.
+/// free RAM + Cached + Shmem + Buffers, in pages.
 unsafe fn ram_plus_cache_pages() -> usize {
-    free_ram() / PAGE + (meminfo_kb(b"Cached:") + meminfo_kb(b"Shmem:")) / (PAGE / 1024)
+    free_ram() / PAGE
+        + (meminfo_kb(b"Cached:") + meminfo_kb(b"Shmem:") + meminfo_kb(b"Buffers:")) / (PAGE / 1024)
 }
 
 /// The child of the old exactness test: 1024 touched anonymous pages and a
@@ -3187,14 +3189,28 @@ unsafe fn test_asfree_reaper_close_body() -> bool {
     report(name, armed && raced && sharer > 0 && status == 0 && mid == before && at_wait == before + 1)
 }
 
-/// Whole-test drift: free RAM + Cached + Shmem after a batch of children has
-/// come and gone is back within 64 pages (a late free is allowed to be late,
-/// a missing one is not). Free memory settles at one of two levels, 288 pages
-/// apart: the kernel makes one lazy 288-page allocation (a one-off, not
-/// returned) at a boot-dependent moment, and when it lands inside the batch it
-/// reads as drift. A leak per child shows in every batch, the one-off in at
+/// Whole-test drift: free RAM + Cached + Shmem + Buffers after a batch of
+/// children has come and gone is back within 64 pages (a late free is allowed
+/// to be late, a missing one is not). Free memory used to settle at one of two
+/// levels, 288 pages apart: the f2fs block cache grows one 256-slot chunk (1
+/// MiB, plus its slot table) when a mount touches more distinct blocks than it
+/// has slots, never returned; when that landed inside the batch it read as
+/// drift (lane memoneoff: the chunk is now counted in `Buffers:`). Other
+/// one-off kernel allocations can still do the same, so the two-batch
+/// protection stays: a leak per child shows in every batch, a one-off in at
 /// most one, so two batches run back to back and the smaller drift decides;
 /// 64 pages over 30 children still catches a leak of 3 pages per child.
+/// The f2fs block cache (chunks of 256 blocks, never returned) is counted in
+/// /proc/meminfo `Buffers:`: the root and home volumes are mounted, so at
+/// least one chunk (1 MiB) is held. Without it the lazy growth of the cache
+/// reads as lost memory (lane memoneoff).
+unsafe fn test_buffers_count_f2fs_cache() -> bool {
+    let kb = meminfo_kb(b"Buffers:");
+    write(STDOUT_FILENO, b"  buffers_kb=".as_ptr(), 13); print_dec(kb);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(b"buffers_count_f2fs_cache\0", kb >= 1024)
+}
+
 unsafe fn test_wait_memory_drift() -> bool {
     let name = b"wait_memory_drift\0";
     let mut ok = true;

@@ -57,7 +57,7 @@ def wait_for(name, pred, timeout):
     log(f"{name}: NOT ready"); return False
 
 sh("apk add flatpak 2>&1 | tail -n 1; su leandro -c 'flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; echo ra rc=$?'", 400)
-sh("su leandro -c 'flatpak --user list | grep -q Flatseal && echo already || flatpak install --user -y --noninteractive flathub com.github.tchx84.Flatseal > /tmp/fi.log 2>&1; echo inst rc=$?; tr \"\\r\" \"\\n\" < /tmp/fi.log | grep -v -E \"Installing [0-9]\" | tail -n 6'", 1500)
+sh("su leandro -c 'flatpak --user list | grep -q Flatseal && echo already-installed || for i in 1 2 3 4 5 6 7 8 9 10; do flatpak install --user -y --noninteractive flathub com.github.tchx84.Flatseal > /tmp/fi.log 2>&1 && break; sleep 15; done; flatpak --user list | grep -q Flatseal && echo inst rc=0 || echo inst rc=1; tr \"\\r\" \"\\n\" < /tmp/fi.log | grep -v -E \"Installing [0-9]\" | tail -n 6'", 1500)
 if MODE.startswith("probe:"):
     L = [l for l in open(MODE[6:]).read().splitlines() if l.strip()]
     for l in [l for l in L if l.startswith("@")]: sh(l[1:], 30)
@@ -208,6 +208,9 @@ put("/tmp/diag.sh", [
     "echo SANDBOX; ls -l /dev/dri; flatpak --user info --show-permissions com.github.tchx84.Flatseal | head -n 20; flatpak --user list --runtime | head -n 12",
     "echo WLTAIL; grep -a -E 'wl_|xdg_' /tmp/fgui.log | tail -n 25 | cut -c1-200",
     "echo PROC; for c in /proc/[0-9]*/comm; do n=$(cat $c); case $n in gjs*) d=${c%/comm}; grep -E 'State' $d/status;; esac; done"])
+put("/tmp/xdppid.sh", ["#!/bin/sh", "for c in /proc/[0-9]*/comm; do [ \"$(cat $c 2>/dev/null)\" = xdg-desktop-por ] && { d=${c%/comm}; printf '%s:%s ' ${d#/proc/} $(basename $(readlink $d/exe)); }; done; echo"])
+put("/tmp/xdpfault.sh", ["#!/bin/sh", "echo XDPFAULT=$(dmesg | grep -a -c 'FAULTVMA.*comm=xdg-desktop-por')n"])
+sh("chmod 755 /tmp/xdppid.sh /tmp/xdpfault.sh; echo XDPPID_BEFORE=[$(/tmp/xdppid.sh)]", 30)
 sh("su leandro -c '/tmp/shot.sh after' 2>&1; grep -a -i screenshot /tmp/portal.log | tail -n 12 | cut -c1-200", 120)
 put("/tmp/pix.py", ["from PIL import Image, ImageChops",
     "import hashlib, sys",
@@ -219,6 +222,7 @@ put("/tmp/pix.py", ["from PIL import Image, ImageChops",
     "if bb:",
     "  c=b.crop(bb); print('crop_colors', len(c.getcolors(1<<24) or []), 'crop_sha', hashlib.sha1(c.tobytes()).hexdigest())",
     "print('after_colors', len(b.getcolors(1<<24) or []), 'base_sha', hashlib.sha1(a.tobytes()).hexdigest()[:12], 'after_sha', hashlib.sha1(b.tobytes()).hexdigest()[:12])"])
+sh("echo XDPPID_AFTER=[$(/tmp/xdppid.sh)]; /tmp/xdpfault.sh", 30)
 sh("ls -l /tmp/shots-*.png; python3 /tmp/pix.py 2>&1 | tail -n 12", 300)
 sh("for c in /proc/[0-9]*/comm; do case $(cat $c) in gjs*) ;; *) continue;; esac; d=${c%/comm}; echo GJSMAPS ${d#/proc/} $(cat $c); ls -l $d/fd | grep -a -E 'dri|dma|drm'; grep -a -o -E '[^ ]*(gallium|_dri|vulkan|lvp|virtio|swrast|libEGL|libGL|libgbm)[^ ]*' $d/maps | sort -u | head -n 20; done", 60)
 sh("/tmp/diag.sh 2>&1", 90)

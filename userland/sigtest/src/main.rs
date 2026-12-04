@@ -144,6 +144,7 @@ extern "C" {
     pub fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> c_int;
     pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     pub fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
     pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> c_int;
     pub fn dup(fd: c_int) -> c_int;
 
@@ -293,6 +294,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
                 if !test_sigfast_cross_thread_pingpong(iters.max(1) * 100) { failures += 1; }
                 if !test_sigfast_remote_post_then_unblock(iters.max(1) * 10) { failures += 1; }
                 puts(b"--- sigtest sigfast done ---\n\0".as_ptr());
+                return failures;
+            }
+            b"faultvma" => {
+                if !test_fault_kill_names_task_and_vma() { failures += 1; }
+                puts(b"--- sigtest faultvma done ---\n\0".as_ptr());
                 return failures;
             }
             b"futexab" => {
@@ -1386,6 +1392,57 @@ unsafe fn test_stack_overflow_sigsegv_on_altstack() -> bool {
     write(1, b"\n".as_ptr(), 1);
     // WIFEXITED && WEXITSTATUS == 42
     report(name, got == child && status & 0x7f == 0 && (status >> 8) & 0xff == 42)
+}
+
+// ── Kill diagnostics: an unhandled user fault names the task and the VMA ────
+//
+// The child writes to a page it just munmapped; with no handler the kernel
+// kills it and logs one `[FAULTVMA] pid=<pid> ... vma=none ...` line. The
+// parent checks the kernel log (dmesg) for that child's pid.
+unsafe fn test_fault_kill_names_task_and_vma() -> bool {
+    let name = b"fault_kill_names_task_and_vma\0";
+    let child = fork();
+    if child < 0 { return report(name, false); }
+    if child == 0 {
+        let p = mmap(core::ptr::null_mut(), 4096, PROT_RW, MAP_PRIVATE_ANON, -1, 0);
+        if p as isize == -1 { _exit(60); }
+        *(p as *mut u8) = 1;
+        if munmap(p, 4096) != 0 { _exit(61); }
+        core::ptr::write_volatile(p as *mut u8, 2);
+        _exit(62);
+    }
+    let mut status: c_int = 0;
+    let mut got = 0;
+    for _ in 0..500 {
+        got = waitpid(child, &mut status, WNOHANG);
+        if got == child { break; }
+        nap();
+    }
+    if got != child || status & 0x7f != SIGSEGV { return report(name, false); }
+    // sh -c 'dmesg | grep -q "pid=<child> .*vma=none"'
+    let mut cmd = [0u8; 96];
+    let pre = b"dmesg | grep -q \"pid=";
+    let post = b" .*vma=none\"\0";
+    cmd[..pre.len()].copy_from_slice(pre);
+    let mut n = pre.len();
+    let mut digits = [0u8; 12];
+    let mut d = 0;
+    let mut u = child as u32;
+    if u == 0 { digits[d] = b'0'; d += 1; }
+    while u > 0 { digits[d] = b'0' + (u % 10) as u8; d += 1; u /= 10; }
+    while d > 0 { d -= 1; cmd[n] = digits[d]; n += 1; }
+    cmd[n..n + post.len()].copy_from_slice(post);
+    let g = fork();
+    if g < 0 { return report(name, false); }
+    if g == 0 {
+        let argv: [*const u8; 4] = [b"sh\0".as_ptr(), b"-c\0".as_ptr(), cmd.as_ptr(), core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        execve(b"/bin/sh\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        _exit(127);
+    }
+    let mut gs: c_int = 0;
+    let r = waitpid(g, &mut gs, 0);
+    report(name, r == g && gs == 0)
 }
 
 // ── 13. Alternate signal stack lifetime ─────────────────────────────────────

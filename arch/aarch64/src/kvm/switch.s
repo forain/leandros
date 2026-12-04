@@ -7,11 +7,13 @@
 //   136 tpidr_el2  144 vbar  152 hcr  160 cptr  168 mdcr  176 cnthctl
 //   184 mdscr  192 csselr  200 par  208 vmpidr  216 vpidr  224 cntvoff  232 vttbr
 //   240 tpidr_el0  248 host PSTATE.PAN
-//   (256 bytes)
+//   256 Spectre-BHB word (mode | k << 8, see kvm::bhb::pack)
+//   (272 bytes)
 // VcpuHw: gp 0, sp_el0 248, sp_el1 256, pc 264, pstate 272, el1 288.. (El1Regs is align 16; first 26 u64 switched), hcr 1056,
 // vttbr 1064, vmpidr 1072, cntvoff 1080, vtcr 1088 (asserted in ctx.rs).
 
-.equ F_SIZE,   256
+.equ F_SIZE,   272
+.equ F_BHB,    256
 .equ F_HW,     0
 .equ F_X19,    8
 .equ F_OUT,    104
@@ -134,6 +136,7 @@ kvm_enter_raw:
     stp  x29, x30, [sp, #(F_X19 + 80)]
     str  x0, [sp, #F_HW]
     str  x1, [sp, #F_OUT]
+    str  w2, [sp, #F_BHB]          // this CPU's Spectre-BHB word (kvm::bhb::pack)
     HOST_SAVE daif,        F_DAIF
     msr  daifset, #0xf
     HOST_SAVE sp_el0,      F_SPEL0
@@ -240,15 +243,16 @@ kvm_exit_common:
 
     // Spectre-BHB: clear the branch history the guest trained before any host indirect
     // branch runs. Guest x0-x30 are saved (x19/x20 are free to hold x0/x1 across a firmware
-    // call). Mode chosen at boot by kvm::bhb (arch bhb.rs): 0 none, 1 loop (kvm_bhb_k
-    // iterations), 2 CLRBHB, 3 SMCCC_ARCH_WORKAROUND_3.
-    adrp x2, kvm_bhb_mode
-    ldr  w3, [x2, :lo12:kvm_bhb_mode]
+    // call). Per-CPU word from kvm::bhb (arch bhb.rs) in the frame: 0 none, 1 loop (k
+    // iterations in bits 8..24), 2 CLRBHB, 3 SMCCC_ARCH_WORKAROUND_3.
+    mrs  x2, tpidr_el2
+    ldr  w2, [x2, #F_BHB]
+    and  w3, w2, #0xff
     cbz  w3, 30f
     cmp  w3, #2
     b.eq 21f
     b.hi 22f
-    ldr  w2, [x2, :lo12:kvm_bhb_k]
+    ubfx w2, w2, #8, #16
 8:  b    9f
 9:  subs w2, w2, #1
     b.ne 8b
