@@ -596,7 +596,7 @@ impl<F: Fwil> BrcmfRadio<F> {
             *JOIN_INFO.lock() = alloc::format!("ctl join '{}': not found in scan", name);
             return;
         };
-        let key = if p.secret().is_empty() { Key::Open } else { Key::from_secret(p.secret()) };
+        let key = if p.secret().is_empty() { Key::Open } else if self.dev.opts.akm == Some(8) { Key::Sae(p.secret().to_vec()) } else { Key::from_secret(p.secret()) };
         let req = JoinReq { ssid: ssid.clone(), bssid: Some(best.bss.bssid), channel: best.bss.channel, key };
         log(&alloc::format!("ctl: join '{}' via {} ch {} {} dBm", name, wm::fmt_mac(&best.bss.bssid), best.bss.channel, best.rssi));
         let r = self.dev.join(req, &mut Obs { cx: None }, JOIN_TIMEOUT_MS);

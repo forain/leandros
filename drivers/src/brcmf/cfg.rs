@@ -432,6 +432,8 @@ pub struct JoinOpts {
     /// RSN IE put in message 2: the firmware's association request IE
     /// ("assoc_req_ies") when it reports one (auto/fw), or the IE we built.
     pub msg2ie: Msg2Ie,
+    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie.
+    pub sae: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,7 +510,7 @@ pub fn parse_ap_rsn(ie: &[u8]) -> Option<ApRsn> {
 impl Default for JoinOpts {
     fn default() -> Self {
         JoinOpts { method: JoinMethod::Auto, sup: SupMode::Auto, pmk: PmkForm::Auto, sec: SecPath::Auto, mfp: None, wpaie: true, wpaie_late: true,
-                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto }
+                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0 }
     }
 }
 
@@ -542,6 +544,8 @@ impl JoinOpts {
                 ("akm", "auto") => { self.akm = None; true }
                 ("akm", "2") => { self.akm = Some(2); true }
                 ("akm", "6") => { self.akm = Some(6); true }
+                ("akm", "8") => { self.akm = Some(8); true }
+                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 64 => { self.sae = n; true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -567,8 +571,8 @@ impl JoinOpts {
         let ob = |v: Option<bool>| match v { None => "auto", Some(true) => "1", Some(false) => "0" };
         let a = match self.akm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) };
         let i = match self.msg2ie { Msg2Ie::Auto => "auto", Msg2Ie::Ours => "ours", Msg2Ie::Fw => "fw" };
-        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={}",
-                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i)
+        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={}",
+                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i, self.sae)
     }
 }
 
@@ -1213,22 +1217,47 @@ impl<F: Fwil> Brcmf<F> {
         }
         if !self.has_cap("sae_ext") { self.log("join: the firmware does not list sae_ext in its caps; trying anyway"); }
         let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, None);
+        let x = self.opts.sae;
         self.rsn.assoc_ours = hex(&ie);
-        self.rsn.chosen = alloc::format!("akm=8 mfpc=1 mfpr=1 mfp_iovar=2 group=ccmp wpa_auth=0x{:x}", WPA3_AUTH_SAE_PSK);
-        let r = self.fw.iovar_set("wpaie", &ie);
-        let _ = self.step("iovar wpaie (RSN SAE AKM 8)", r);
-        self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", WPA3_AUTH_SAE_PSK)?;
-        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", AUTH_SAE)?;
+        self.rsn.chosen = alloc::format!("akm=8 mfpc=1 mfpr=1 mfp_iovar=2 group=ccmp wpa_auth=0x{:x} sae_knob={}", WPA3_AUTH_SAE_PSK, x);
+        if x & 4 != 0 {
+            let mut m = [0u8; 64];
+            m[..EventMask::station().bytes().len()].copy_from_slice(EventMask::station().bytes());
+            let r = self.fw.iovar_set("event_msgs", &m);
+            let _ = self.step("iovar event_msgs (64 bytes)", r);
+        }
+        if x & 32 == 0 {
+            let r = self.fw.iovar_set("wpaie", &ie);
+            let _ = self.step("iovar wpaie (RSN SAE AKM 8)", r);
+        }
+        let wa = if x & 8 != 0 { WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK } else { WPA3_AUTH_SAE_PSK };
+        self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
+        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", if x & 1 != 0 { 0 } else { AUTH_SAE })?;
         self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES)?;
         // MFP required; a firmware that refuses that value gets 1 (capable), then none:
         // the RSN IE we send still carries MFPC|MFPR.
-        let r = self.iovar_u32("mfp", 2);
-        if self.step("iovar mfp=2", r).is_err() {
-            let r = self.iovar_u32("mfp", 1);
-            let _ = self.step("iovar mfp=1", r);
+        if x & 2 == 0 {
+            let r = self.iovar_u32("mfp", 2);
+            if self.step("iovar mfp=2", r).is_err() {
+                let r = self.iovar_u32("mfp", 1);
+                let _ = self.step("iovar mfp=1", r);
+            }
         }
-        let r = self.fw.iovar_set("wpaie", &ie);
-        let _ = self.step("iovar wpaie (late)", r);
+        if x & 16 != 0 {
+            if let Key::Sae(pw) = &req.key {
+                let mut s = [0u8; 130];
+                let n = pw.len().min(128);
+                s[0..2].copy_from_slice(&(n as u16).to_le_bytes());
+                s[2..2 + n].copy_from_slice(&pw[..n]);
+                let r = self.fw.iovar_set("sae_password", &s);
+                for b in s.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } }
+                let _ = self.step("iovar sae_password", r);
+            }
+        }
+        if x & 32 == 0 {
+            let r = self.fw.iovar_set("wpaie", &ie);
+            let _ = self.step("iovar wpaie (late)", r);
+        }
         let _ = self.iovar_u32("sup_wpa", 0);
         self.host = Some(HostSup { pmk: [0; 32], rsn_ie: ie, akm: 8, group_tkip: false, sup: None, ap: req.bssid.unwrap_or([0; 6]) });
         self.sup_used = "host";
