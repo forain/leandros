@@ -800,6 +800,9 @@ pub struct Rx {
     pub rx_dropped: u64,
     /// The firmware asked for the SAE exchange (EXT_AUTH_REQ) and it is not done.
     pub ext_auth_req: bool,
+    /// An SAE join is waiting for EXT_AUTH_REQ: our own DISASSOC/DEAUTH before it is the stale
+    /// leave of the previous AP, not an outcome of this join.
+    pub sae_join: bool,
     pub ext_peer: [u8; 6],
     /// Authentication frames from the AP (whole 802.11 frames) for the SAE exchange.
     pub auth_rx: VecDeque<Vec<u8>>,
@@ -818,7 +821,7 @@ impl Rx {
         Rx {
             escan_sync: 0, escan_active: false, escan_done: None, results: Vec::new(),
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
-            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
+            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
             events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(),
         }
     }
@@ -833,6 +836,7 @@ impl Rx {
         self.sup_max = 0;
         self.down = None;
         self.ext_auth_req = false;
+        self.sae_join = false;
         self.auth_rx.clear();
         self.tx_status.clear();
     }
@@ -920,6 +924,7 @@ impl RxSink for Rx {
             }
             ev::DEAUTH | ev::DEAUTH_IND | ev::DISASSOC | ev::DISASSOC_IND => {
                 let by_ap = matches!(e.event_type, ev::DEAUTH_IND | ev::DISASSOC_IND);
+                if self.sae_join && self.joining && !by_ap && !self.ext_auth_req && !self.link_seen { return; }
                 let r = e.reason as u16;
                 let d = if matches!(e.event_type, ev::DEAUTH | ev::DEAUTH_IND) {
                     Down::Deauth { reason: r, by_ap }
@@ -1684,6 +1689,7 @@ impl<F: Fwil> Brcmf<F> {
         self.stats.joins += 1;
         let keyed = req.key != Key::Open;
         self.rx.begin_join(keyed);
+        self.rx.sae_join = matches!(req.key, Key::Sae(_));
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }

@@ -1164,6 +1164,26 @@ fn sae_join_end_to_end_against_scripted_ap() {
 }
 
 #[test]
+fn sae_join_ignores_the_stale_disassoc_before_ext_auth_req() {
+    // Joining while associated elsewhere: the firmware reports our own DISASSOC (reason 8,
+    // leaving) after the join iovar and before EXT_AUTH_REQ. It must not abort the join.
+    let mut d = up();
+    let mut e = bss(AP, SSID, 36, -40);
+    e.ies = sae_scan_ies();
+    d.fw.on("escan", escan_frames(1, &[e]));
+    d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
+    let req_data = auth_status(1, AP, SSID, &[0; 16]);
+    d.fw.on("join", vec![evf(ev::DISASSOC, 0, 8, 0, &[]), evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
+    d.fw.on_iovar = Some(Box::new(|name, data| {
+        if name != "mgmt_frame" { return vec![]; }
+        vec![evf(ev::MGMT_FRAME_TXSTATUS, 0, 0, 0, &data[28..32])]
+    }));
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
+    let r = d.join(req, &mut NoObserver, 300);
+    assert!(!d.rx.tx_status.is_empty(), "the SAE commit was never sent");
+}
+
+#[test]
 fn sae_mfp_required_while_down_knob() {
     let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
     let mfp2 = |c: &Call| matches!(c, Call::IovarSet(n, v) if n == "mfp" && v[..] == 2u32.to_le_bytes());
