@@ -1031,7 +1031,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 if !c.q(out).bufs.is_empty() && c.q(out).memory != memory { return EINVAL; }
                 // Plane sizes: zero or smaller than the queue's format is EINVAL (vb2 queue_setup).
                 // The plane count must be exactly the queue format's (0, fewer and more are EINVAL).
-                if b[204] as usize != c.q(out).nplanes { return EINVAL; }
+                if b[204] as u32 != c.q(out).nplanes { return EINVAL; }
                 let (s0, s1) = (g32(&b, 44), g32(&b, 64));
                 if s0 == 0 || s0 < c.q(out).size { return EINVAL; }
                 if c.q(out).size2 != 0 && b[204] >= 2 && s1 < c.q(out).size2 { return EINVAL; }
