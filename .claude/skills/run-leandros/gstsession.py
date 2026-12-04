@@ -97,7 +97,9 @@ def session_logs(sh):
 
 
 def clone_path(arch, what="boot"):
-    return f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-gstsession-{what}-{arch}.img"
+    p = f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-gstsession-{what}-{arch}.img"
+    imgclone.track(p)
+    return p
 
 
 def main():
