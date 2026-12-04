@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--linux]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--linux] [--mkfs lxext|lx2g|lxdir]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -36,6 +36,10 @@ hold F2FSINTEROP_LOCK=$SP/lock.sh): `fsck.f2fs --dry-run` of the crashed image
 recover_* lines logged), umount, `fsck.f2fs --dry-run` of the result (must be
 rc 0), and the recovered image is fetched back and checked by the usual
 crashscan against the claims (every fsynced file's content and size).
+--mkfs V (lane lapf2fsab): the volume is made by Linux's mkfs.f2fs on the box with the
+scripts/f2fslx/interop.py VARIANTS options and size (lxext = extra_attr, lx2g = 2G,
+lxdir = 4G), fetched back sparse, instead of the 64M mkfs-f2fs-home.py image.
+Suites f2fscrashlxext / f2fscrashlxbig (lx2g) / f2fscrashlxh1 (lxdir) run it with --linux.
 --keep-fail DIR (lane f2fsmiss): every iteration's crashed image (pre-recovery),
 the workload text and the crash-boot guest log are held until its recovery check;
 on a failing iteration they are copied to DIR/<arch>-seed<S>-it<N>/ together with
@@ -285,6 +289,7 @@ class Claims:
 def main(argv):
     if "--selftest" in argv:
         return selftest()
+    mkfs_v = None
     arch, iters, mode, seed, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 6, "mix", None, False
     extra_cmd = ""
     linux = False
@@ -313,6 +318,8 @@ def main(argv):
             keepfail = os.path.abspath(argv[i + 1]); i += 1
         elif a == "--linux":
             linux = True
+        elif a == "--mkfs":
+            mkfs_v = argv[i + 1]; i += 1
         else:
             sys.exit(__doc__)
         i += 1
@@ -327,9 +334,23 @@ def main(argv):
     img = os.path.join(out, "cr.img")
     if os.path.exists(img):
         os.unlink(img)
-    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img,
-                    "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
-    relabel(img)
+    if mkfs_v:
+        sys.path.insert(0, os.path.join(REPO, "scripts", "f2fslx"))
+        import interop
+        interop.LOCK = os.environ.get("F2FSINTEROP_LOCK", interop.LOCK)
+        mo, _mnt, *sz = interop.VARIANTS[mkfs_v]
+        rd = f"/tmp/f2fscrmk-{os.getpid()}"
+        rc, o = interop.box(f"mkdir -p {rd}; cd {rd}; truncate -s {sz[0] if sz else '64M'} m.img; "
+                            f"mkfs.f2fs -q -f -l {LABEL} {mo} m.img")
+        if rc != 0 or not interop.fetch(f"{rd}/m.img", img):
+            interop.box(f"rm -rf {rd}")
+            sys.exit(f"mkfs variant {mkfs_v} failed: {o.strip()[-200:]}")
+        interop.box(f"rm -rf {rd}")
+        print(f"f2fscrashtest: volume from Linux mkfs.f2fs variant {mkfs_v} ({mo or 'defaults'})", flush=True)
+    else:
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img,
+                        "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
+        relabel(img)
     pci = "virtio-blk-pci,drive=crdisk" + (",disable-legacy=on" if arch == "aarch64" else "")
     os.environ["LEANDROS_QEMU_EXTRA"] = (os.environ.get("LEANDROS_QEMU_EXTRA", "") +
                                          f" -drive if=none,id=crdisk,format=raw,file={img} -device {pci}").strip()
