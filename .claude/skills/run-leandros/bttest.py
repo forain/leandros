@@ -75,7 +75,8 @@ def drv(*a, t=900):
 
 def sh(c, t=60):
     r = driver.serial_run(c, timeout=t * SCALE, arch=ARCH, ser=SER)
-    return r["output"]
+    # kernel log lines ([FORK] ...) share the serial console: cut them out, even mid-line
+    return re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", r["output"])
 
 
 def have(prefix):
@@ -122,6 +123,11 @@ def strip(raw):
     return re.sub(r"[ \t]+", " ", t)
 
 
+def wcb():
+    m = re.findall(r"^(\d+)\s*$", sh("wc -c < /tmp/bt-raw.txt", 30), re.M)
+    return int(m[-1]) if m else 0
+
+
 def main():
     global SER
     log(f"bttest arch={ARCH} scale={SCALE}")
@@ -150,13 +156,14 @@ def main():
     ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
-    typ("script -q -c btm /tmp/bt-raw.txt"); key("ret")
+    typ("script -q -c btm /tmp/bt-raw.txt 2>/tmp/bt-err.txt"); key("ret")
     wait_for("btm", have("btm"), 60 * SCALE)
     SER.pump(10 * SCALE)
-    n1 = int((sh("wc -c < /tmp/bt-raw.txt", 30).strip().split() or ["0"])[-1])
+    open(f"{OUT}/script-err.txt", "w").write(cat("/tmp/bt-err.txt") + sh("ls -l /tmp/bt-raw.txt; which script btm", 30))
+    n1 = wcb()
     raw1 = sh("cat -v /tmp/bt-raw.txt", 60)
     SER.pump(8 * SCALE)
-    n2 = int((sh("wc -c < /tmp/bt-raw.txt", 30).strip().split() or ["0"])[-1])
+    n2 = wcb()
     # the serial echo of cat -v is ^[ notation; undo it
     raw = raw1.replace("^[", "\x1b")
     txt = strip(raw)
