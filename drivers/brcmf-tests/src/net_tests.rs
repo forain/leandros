@@ -12,7 +12,8 @@ use crate::wifi_frame;
 thread_local! { static NOW: Cell<u64> = Cell::new(0); }
 fn now() -> u64 { NOW.with(|n| n.get()) }
 fn advance(ms: u64) { NOW.with(|n| n.set(n.get() + ms)) }
-fn env() -> Env { Env { now_ms: now, sleep_ms: advance, log: |_| {}, random: |b| b.fill(7) } }
+thread_local! { static LOGS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new()); }
+fn env() -> Env { Env { now_ms: now, sleep_ms: advance, log: |m| LOGS.with(|l| l.borrow_mut().push(m.to_string())), random: |b| b.fill(7) } }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Call {
@@ -1205,6 +1206,20 @@ fn sae_pmksa_assoc_failure_falls_back_to_a_full_exchange() {
 }
 
 #[test]
+fn refused_association_logs_status_and_recent_events() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, _s) = sae_ap_setup(true, pw, own);
+    let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req(), &mut NoObserver, 300);
+    d.fw.on("join", vec![evf(ev::SET_SSID, 1, 0, 0, &[])]);
+    let _ = d.join(req(), &mut NoObserver, 300);
+    let log = LOGS.with(|l| l.borrow().join("\n"));
+    assert!(log.contains("association refused status=1"), "{}", log);
+    assert!(log.contains(&format!("{}/1/0", ev::SET_SSID)), "{}", log);
+}
+
+#[test]
 fn sae_mfp_required_while_down_knob() {
     let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
     let mfp2 = |c: &Call| matches!(c, Call::IovarSet(n, v) if n == "mfp" && v[..] == 2u32.to_le_bytes());
@@ -1334,6 +1349,24 @@ fn sae_pmksa_is_cached_and_used_on_reuse() {
     assert_eq!(u32::from_le_bytes(list[..4].try_into().unwrap()), 1);
     assert_eq!(&list[4..10], &AP);
     assert_eq!(&list[10..26], &id);
+    // Linux wpa_supplicant joins a cached SAE PMKSA with open-system auth (sme->auth_type OPEN
+    // -> "auth" 0); SAE auth (3) would make the firmware wait for an exchange.
+    let auth = d.fw.cmd(cmd::SET_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap()));
+    assert_eq!(auth, Some(0), "PMKSA reuse joins with open-system auth");
+}
+
+#[test]
+fn sae_full_exchange_after_pmksa_failure_uses_sae_auth() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, _s) = sae_ap_setup(true, pw, own);
+    let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req(), &mut NoObserver, 300);
+    d.fw.on("join", vec![evf(ev::SET_SSID, 1, 0, 0, &[])]);
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &auth_status(1, AP, SSID, &[0; 16]))]);
+    let _ = d.join(req(), &mut NoObserver, 300);
+    let auth = d.fw.cmd(cmd::SET_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap()));
+    assert_eq!(auth, Some(3), "the retry without a PMKSA is a full SAE exchange");
 }
 
 #[test]

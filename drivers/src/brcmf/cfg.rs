@@ -1389,7 +1389,10 @@ impl<F: Fwil> Brcmf<F> {
         }
         let wa = if x & 8 != 0 { WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK } else { WPA3_AUTH_SAE_PSK };
         self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
-        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", if x & 1 != 0 { 0 } else { AUTH_SAE })?;
+        // A cached PMKSA is joined with open-system auth, as wpa_supplicant/Linux do (SAE
+        // auth would make the firmware wait for an exchange it has no PMKID path for).
+        let auth = if x & 1 != 0 || self.pmksa_used.is_some() { 0 } else { AUTH_SAE };
+        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", auth)?;
         self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES)?;
         // MFP required; a firmware that refuses that value gets 1 (capable), then none:
         // the RSN IE we send still carries MFPC|MFPR.
@@ -1711,6 +1714,13 @@ impl<F: Fwil> Brcmf<F> {
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }
+        if let Err(JoinFail::Assoc { status, reason }) = &r {
+            // Diagnostics for a refused association (first join after boot): the last firmware
+            // events as type/status/reason, and whether the SAE exchange had completed.
+            let ev: Vec<alloc::string::String> = self.rx.recent.iter().map(|(t, s, r)| alloc::format!("{}/{}/{}", t, s, r)).collect();
+            self.log(&alloc::format!("join: association refused status={} reason={} sae_join={} pmksa={} events(type/status/reason)=[{}]",
+                status, reason, self.rx.sae_join, self.pmksa_used.is_some(), ev.join(" ")));
+        }
         if let (Err(JoinFail::Assoc { .. }), Some(b)) = (&r, self.pmksa_used) {
             // The firmware's PMKID association was refused: forget the PMKSA and join again with a
             // full SAE exchange (pmksa_used is cleared, so this recursion happens once).
