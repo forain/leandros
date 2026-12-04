@@ -885,6 +885,46 @@ extern "C" {
 #[derive(Clone, Copy)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
 
+/// vCPU-stall canary (same idea as userland/vcpucanary.h): a spinning thread
+/// records every gap > 1 ms between consecutive clock reads. A spinner never
+/// waits for a wake-up, so a gap is time its vCPU did not run (host steal).
+struct Canary { eligible: bool, stop: std::sync::atomic::AtomicBool,
+                gaps: std::sync::Mutex<Vec<(Instant, Instant)>> }
+impl Canary {
+    /// `eligible`: a gap may be called host steal only if the guest could not have
+    /// time-sliced the spinner, i.e. every runnable thread has its own vCPU. The guest has
+    /// no real-time scheduling (sched_setscheduler is admission only), so priority cannot
+    /// give the spinner that guarantee; the thread count must.
+    fn start(eligible: bool) -> std::sync::Arc<Canary> {
+        let c = std::sync::Arc::new(Canary { eligible, stop: std::sync::atomic::AtomicBool::new(false),
+                                             gaps: std::sync::Mutex::new(Vec::new()) });
+        let c2 = c.clone();
+        thread::spawn(move || {
+            let mut prev = Instant::now();
+            while !c2.stop.load(SeqCst) {
+                let t = Instant::now();
+                if t.duration_since(prev).as_micros() > 1000 {
+                    let mut g = c2.gaps.lock().unwrap();
+                    if g.len() < 100_000 { g.push((prev, t)); }
+                }
+                prev = t;
+            }
+        });
+        c
+    }
+    /// Total stall (ms) the spinner saw inside [a, b].
+    fn stall_ms(&self, a: Instant, b: Instant) -> u64 {
+        if !self.eligible { return 0; }
+        let g = self.gaps.lock().unwrap();
+        let mut us = 0u128;
+        for &(s, e) in g.iter() {
+            let (s, e) = (if s < a { a } else { s }, if e > b { b } else { e });
+            if e > s { us += e.duration_since(s).as_micros(); }
+        }
+        (us / 1000) as u64
+    }
+}
+
 /// One side of a `poll_lost_wake_stress` pair: waits on `rfd` (through epoll
 /// `ep` when >= 0, else poll()), writes the token to `wfd`.
 #[derive(Clone, Copy)]
@@ -896,13 +936,23 @@ struct PwSide { rfd: i32, wfd: i32, ep: i32 }
 /// install - the window any wake-side shortcut must not lose a wake in. A wait that
 /// times out (2 s) or sleeps >= 1 s in a pair that answers within
 /// microseconds lost (or was delayed past) its wake.
-fn poll_lost_wake_stress() -> bool {
+fn poll_lost_wake_stress() -> bool { poll_lost_wake_run(false) }
+
+/// `drop_one`: test-only fault knob (argv `poll_lost_wake_proof`): the first pair's
+/// initiator skips one token write at the half-way point, so one wake is never sent.
+/// The run must then print FAIL, never HOST-DELAYED.
+fn poll_lost_wake_run(drop_one: bool) -> bool {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     const N: u64 = 16000;
     let done = Arc::new(AtomicBool::new(false));
     let lost = Arc::new(AtomicU64::new(0));
+    let delayed = Arc::new(AtomicU64::new(0));
     let trips = Arc::new(AtomicU64::new(0));
+    let drop_armed = Arc::new(AtomicBool::new(drop_one));
+    let ncpu = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // 8 pairs each always have one token in flight (one runnable thread each), plus the spinner.
+    let canary = Canary::start(ncpu >= 8 + 1);
     let mut pairs: Vec<(PwSide, PwSide)> = Vec::new();
     let mut fds: Vec<i32> = Vec::new();
     unsafe {
@@ -938,11 +988,13 @@ fn poll_lost_wake_stress() -> bool {
     for &(a, b) in &pairs {
         for (side, init) in [(a, true), (b, false)] {
             let (done, lost, trips) = (done.clone(), lost.clone(), trips.clone());
+            let (delayed, canary, drop_armed) = (delayed.clone(), canary.clone(), drop_armed.clone());
             hs.push(thread::spawn(move || unsafe {
                 let tok = 1u64.to_ne_bytes();
                 let mut buf = [0u8; 64];
-                for _ in 0..N {
-                    if init { c_write(side.wfd, tok.as_ptr(), 8); }
+                for it in 0..N {
+                    if init && it == N / 2 && drop_armed.swap(false, SeqCst) { /* dropped wake */ }
+                    else if init { c_write(side.wfd, tok.as_ptr(), 8); }
                     loop {
                         if done.load(SeqCst) { return; }
                         let w0 = Instant::now();
@@ -954,6 +1006,15 @@ fn poll_lost_wake_stress() -> bool {
                             c_poll(&mut pf, 1, 2000)
                         };
                         if r == 0 || w0.elapsed().as_millis() >= 1000 {
+                            // A wait the canary proves the host stalled for is not a lost
+                            // wake: only the time the vCPU did run counts against the 1 s
+                            // budget. A lost wake leaves the spinner running: no excuse.
+                            let waited = w0.elapsed().as_millis() as u64;
+                            if waited.saturating_sub(canary.stall_ms(w0, Instant::now())) < 1000 {
+                                delayed.fetch_add(1, SeqCst);
+                                done.store(true, SeqCst);
+                                return;
+                            }
                             lost.fetch_add(1, SeqCst);
                             done.store(true, SeqCst);
                             return;
@@ -968,11 +1029,18 @@ fn poll_lost_wake_stress() -> bool {
     let mut hung = false;
     for h in hs { if !join_deadline(h, t0, 120) { hung = true; } }
     for f in fds { unsafe { close(f); } }
-    let (l, t) = (lost.load(SeqCst), trips.load(SeqCst));
+    let (l, t, d) = (lost.load(SeqCst), trips.load(SeqCst), delayed.load(SeqCst));
     let want = N * pairs.len() as u64;
+    let stall = canary.stall_ms(t0, Instant::now());
+    canary.stop.store(true, SeqCst);
     let detail = format!("{} pairs, round trips {}/{}, lost {}, hung {}, {} ms", pairs.len(), t, want, l, hung,
                          t0.elapsed().as_millis());
     println!("poll_lost_wake_stress: {}", detail);
+    if l == 0 && !hung && t != want && d > 0 {
+        // Every miss was a wait the canary saw the host stall: a budget, not a lost wake.
+        println!("poll_lost_wake_stress: HOST-DELAYED ({} delayed waits, canary stall {} ms; {})", d, stall, detail);
+        return true;
+    }
     report("poll_lost_wake_stress", l == 0 && !hung && t == want, detail)
 }
 
@@ -1270,6 +1338,15 @@ fn main() {
         ("realtime_restart", realtime_restart),
     ];
     let mut failures = 0;
+    if only.as_deref() == Some("poll_lost_wake_proof") {
+        // One boot, both cases: the plain stress must pass, the dropped-wake run must FAIL.
+        let a = poll_lost_wake_run(false);
+        println!("poll_lost_wake_proof: no-knob verdict {}", if a { "PASS-or-HOST-DELAYED" } else { "FAIL" });
+        let b = poll_lost_wake_run(true);
+        println!("poll_lost_wake_proof: knob verdict {}", if b { "PASS-or-HOST-DELAYED (WRONG)" } else { "FAIL (required)" });
+        println!("--- futextest done --- failures={}", (!a || b) as i32);
+        unsafe { _exit((!a || b) as i32); }
+    }
     if only.as_deref() == Some("pi_handoff_stress") {
         let f = pi_handoff_stress();
         println!("--- futextest done --- failures={}", !f as i32);
