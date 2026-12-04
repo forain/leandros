@@ -150,6 +150,10 @@ def main():
     if "tmux_rc=0" not in inst or "cp_rc=0" not in inst:
         open(f"{OUT}/install.log", "w").write(inst)
         sys.exit("tmux/btm install failed")
+    open(f"{OUT}/diag.txt", "w").write(sh(
+        "alpine-run /usr/local/bin/btm --version 2>&1; echo r1=$?; alpine-run sh -c 'echo hi; ls /proc | head -3; pwd' 2>&1; echo r2=$?; "
+        "alpine-run tmux -f /etc/bt.conf -S /tmp/dg.sock new-session -d -s t -x 120 -y 40 /usr/local/bin/btm; echo r3=$?; sleep 6; "
+        "alpine-run tmux -S /tmp/dg.sock capture-pane -p -t t | head -40; alpine-run tmux -S /tmp/dg.sock kill-server", 120))
     memtotal = sh("grep MemTotal /proc/meminfo", 30)
     ncpu = sh("grep -c '^cpu[0-9]' /proc/stat", 30)
     open(f"{OUT}/proc.txt", "w").write(memtotal + ncpu + sh("cat /proc/mounts | head -20; ls /sys/class/hwmon /sys/class/thermal", 30))
