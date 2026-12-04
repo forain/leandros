@@ -1061,7 +1061,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             p32(&mut b, cnt_o, got as u32);
             p32(&mut b, if create { 224 } else { 12 }, caps);
             // No cache hints / V4L2_MEMORY_FLAG_NON_COHERENT: the flags come back cleared (reserved bytes too).
-            if !create { for x in &mut b[16..20] { *x = 0; } }
+            if !create { for x in &mut b[16..20] { *x = 0; } } else { for x in &mut b[228..256] { *x = 0; } }
             wr(arg, &b)
         }
         VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_PREPARE_BUF => qbuf_like(c, pid, cmd, arg),
