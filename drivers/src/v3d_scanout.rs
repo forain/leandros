@@ -184,37 +184,51 @@ fn pk_plane_req(r: &gpu_kms::KmsOverlayReq) -> Option<(u32, crate::pi_kms::plane
         src: r.src, x: r.crtc_x, y: r.crtc_y, w: r.crtc_w, h: r.crtc_h, alpha: r.alpha, blend: r.blend,
     }))
 }
-fn pk_ov_count(crtc: usize) -> usize { if crtc == 0 { crate::pi_kms::overlay_count() } else { 0 } }
+/// Overlay planes per CRTC: 0 = A (HDMI0), 1 = B (HDMI1).
+fn pk_ov_count(crtc: usize) -> usize {
+    match crtc { 0 => crate::pi_kms::overlay_count(), 1 => crate::pi_kms::crtcb::overlay_count(), _ => 0 }
+}
 fn pk_ov_check(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
-    if crtc != 0 { return Err(DriverError::InvalidParameter); }
+    if crtc > 1 { return Err(DriverError::InvalidParameter); }
     if r.token == 0 { return Ok(()); }
     let (_, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
-    crate::pi_kms::overlay_check(idx, &q)
+    if crtc == 1 { crate::pi_kms::crtcb::overlay_check(idx, &q) } else { crate::pi_kms::overlay_check(idx, &q) }
 }
 fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
-    if crtc != 0 { return Err(DriverError::InvalidParameter); }
-    if r.token == 0 { return crate::pi_kms::overlay_set(idx, None); }
+    if crtc > 1 { return Err(DriverError::InvalidParameter); }
+    if r.token == 0 { return if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, None) } else { crate::pi_kms::overlay_set(idx, None) }; }
     let (obj, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
     pk_ov_check(crtc, idx, r)?;
     // The GPU wrote the BO: its last job retires before the HVS reads it.
     if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
-    crate::pi_kms::overlay_set(idx, Some((obj, q)))
+    if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, Some((obj, q))) } else { crate::pi_kms::overlay_set(idx, Some((obj, q))) }
 }
 fn pk_ov_zpos(_crtc: usize, idx: usize) -> u32 { 1 + idx as u32 }
 static PIKMS_OVL: gpu_kms::KmsOverlay = gpu_kms::KmsOverlay { count: pk_ov_count, set: pk_ov_set, check: pk_ov_check, zpos: pk_ov_zpos };
 
-fn pk_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
-    let (phys, pitch, w, h) = if src.token != 0 {
+/// (phys, pitch, width, height) of a cursor image source; the GPU's last job on its BO retires first.
+fn pk_cur_img(src: &gpu_kms::KmsCursorSrc) -> Option<(u64, u32, u32, u32)> {
+    if src.token != 0 {
         let (obj, phys, pitch, w, h) = {
             let g = FBS.lock();
-            let Some(fb) = g.get(&src.token) else { return false };
+            let fb = g.get(&src.token)?;
             (fb.obj, fb.phys, fb.pitch, fb.w, fb.h)
         };
-        if !dri::v3d_scanout_wait(obj, 50_000_000) { return false; }
-        (phys, pitch, w, h)
-    } else { (src.phys, src.pitch, src.width, src.height) };
+        if !dri::v3d_scanout_wait(obj, 50_000_000) { return None; }
+        Some((phys, pitch, w, h))
+    } else { Some((src.phys, src.pitch, src.width, src.height)) }
+}
+fn pk_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
+    let Some((phys, pitch, w, h)) = pk_cur_img(src) else { return false };
     w == h && crate::pi_kms::cursor_set(phys, pitch, w, x, y)
 }
+fn pkb_cur_set(src: &gpu_kms::KmsCursorSrc, x: i32, y: i32) -> bool {
+    let Some((phys, pitch, w, h)) = pk_cur_img(src) else { return false };
+    w == h && crate::pi_kms::crtcb::cursor_set(phys, pitch, w, x, y)
+}
+fn pkb_cur_move(x: i32, y: i32) { crate::pi_kms::crtcb::cursor_move(x, y) }
+fn pkb_cur_hide() { crate::pi_kms::crtcb::cursor_hide() }
+static PIKMS_CURSOR_B: gpu_kms::KmsCursor = gpu_kms::KmsCursor { size: crate::pi_kms::CURSOR_SIZE, set: pkb_cur_set, move_to: pkb_cur_move, hide: pkb_cur_hide };
 fn pk_cur_move(x: i32, y: i32) { crate::pi_kms::cursor_move(x, y) }
 fn pk_cur_hide() { crate::pi_kms::cursor_hide() }
 static PIKMS_CURSOR: gpu_kms::KmsCursor = gpu_kms::KmsCursor { size: crate::pi_kms::CURSOR_SIZE, set: pk_cur_set, move_to: pk_cur_move, hide: pk_cur_hide };
@@ -281,11 +295,17 @@ fn pb_queue_fenced(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> 
     crate::pi_kms::crtcb::queue_fenced(obj, phys + off, w - src_x, h - src_y, pitch, ev, ids)
 }
 
-static PIKMS_B: gpu_kms::KmsPipe = gpu_kms::KmsPipe {
+macro_rules! pikms_b {
+    ($name:ident, $cur:expr) => {
+static $name: gpu_kms::KmsPipe = gpu_kms::KmsPipe {
     name: "pikms-b", modeset: pb_modeset, disable: pb_disable, queue: pb_queue, event: crate::pi_kms::crtcb::event,
-    busy: crate::pi_kms::crtcb::busy, wait_idle: crate::pi_kms::crtcb::wait_idle, cursor: None, mode: pb_mode, dumb_ok: false,
+    busy: crate::pi_kms::crtcb::busy, wait_idle: crate::pi_kms::crtcb::wait_idle, cursor: $cur, mode: pb_mode, dumb_ok: false,
     queue_fenced: Some(pb_queue_fenced), frame: Some(pb_frame), wait_frame: None, vblank_enable: Some(crate::pi_kms::crtcb::vblank_enable), console_restore: Some(pb_restore),
 };
+    };
+}
+pikms_b!(PIKMS_B, None);
+pikms_b!(PIKMS_B_CUR, Some(&PIKMS_CURSOR_B));
 
 fn pb_check(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> {
     if cfg[1].is_some() { return Err(DriverError::InvalidParameter); }
@@ -414,7 +434,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
         }
         if crate::pi_kms::crtcb::available() {
             gpu_kms::register_outputs(&PIKMS_OUTPUTS);
-            gpu_kms::register_pipe(1, &PIKMS_B);
+            gpu_kms::register_pipe(1, if crate::pi_kms::crtcb::cursor_available() { &PIKMS_B_CUR } else { &PIKMS_B });
             gpu_kms::register_pipes(&PIKMS_PIPES);
         }
     }
