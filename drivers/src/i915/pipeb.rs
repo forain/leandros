@@ -133,12 +133,12 @@ static EXT: spin::Mutex<ExtPipes> = spin::Mutex::new(ExtPipes::new());
 pub(super) fn disable_all_real(why: &str) -> Option<String> {
     let m = super::kms::mmio();
     if m.va == 0 || super::kms::fake() { return None; }
-    let Some(mut x) = EXT.try_lock() else { return Some(format!("extpipe: busy, not disabled for {}", why)) };
+    let Some(mut x) = EXT.try_lock() else { return Some(alloc::format!("extpipe: busy, not disabled for {}", why)) };
     if x.ports.iter().all(|p| p.is_none()) { return None; }
     let hw = KHw { m };
     x.disable_all(&Guard::new(&hw));
     if let Some(mut c) = REAL_CUR.try_lock() { *c = [None, None]; }
-    Some(format!("extpipe: all extra pipes off for {}", why))
+    Some(alloc::format!("extpipe: all extra pipes off for {}", why))
 }
 
 /// Pipe-A underrun watcher (the `i915-hpd` thread, every wake): the breaker
