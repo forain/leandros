@@ -4201,6 +4201,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             feat[fi] = pf.value;
             fi += 1;
         }
+        // Real V3D hardware (the Pi 5 probe) advertises CSD; the QEMU stub never does. The stub
+        // checks below submit garbage command lists, which a real GPU would run (and hang on),
+        // so they are skipped on hardware.
+        let v3d_hw = feat_read && feat[1] == 1;
+        if v3d_hw {
+            report_skip(b"V3D_SUBMIT_CL (garbage CL, real hardware)");
+            report_skip(b"V3D_DISARM_RESTORES_IDENTITY (latched, real hardware)");
+        }
         // MAX_PERF_COUNTERS == 0 is the load-bearing one: non-zero makes
         // `v3dx_counter.c:41` issue PERFMON_GET_COUNTER, which is ENOSYS, and
         // `v3d_perfcntrs_init` failing is a hard `goto fail` in screen creation.
@@ -4301,6 +4309,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let mut so = DrmSyncobjCreate::default();
         let so_ok = ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut so as *mut _) == 0 && so.handle != 0;
 
+        if !v3d_hw {
         let bo_list: [u32; 1] = [cbo.handle];
         let mut sub = DrmV3dSubmitCl::default();
         sub.bcl_start = cbo.offset;
@@ -4403,12 +4412,29 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             && errno() == EINVAL;
         if !report(b"V3D_WAIT_BO_BAD_HANDLE_EINVAL", wait_einval) { failures += 1; }
 
+        }
         // ── The engines that are not implemented ────────────────────────────
-        // ENOSYS explicitly, so a caller can tell "absent" from "broken".
+        // SUBMIT_TFU: on the stub, ENOSYS explicitly (a caller can tell "absent" from
+        // "broken"); on real hardware the kernel confines the TFU to the submitted BOs, so an
+        // all-zero job (which used to sweep-write the whole shared GPU address space) and one
+        // whose output address lies outside its BO are both EINVAL, and nothing is run.
+        let tfu_want = if v3d_hw { EINVAL } else { ENOSYS };
         let mut tfu = [0u8; 88];
-        let tfu_enosys = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu.as_mut_ptr()) == -1
-            && errno() == ENOSYS;
-        if !report(b"V3D_SUBMIT_TFU_ENOSYS", tfu_enosys) { failures += 1; }
+        let tfu_zero = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu.as_mut_ptr()) == -1
+            && errno() == tfu_want;
+        if !report(b"V3D_SUBMIT_TFU_ZERO_EINVAL", tfu_zero) { failures += 1; }
+
+        // iia = ioa = a page inside the BO would be fine; ioa one BO-size past its end is not.
+        let mut tfu2 = [0u8; 88];
+        let put = |b: &mut [u8; 88], o: usize, v: u32| { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); };
+        put(&mut tfu2, 4, cbo.offset as u32);                       // iia
+        put(&mut tfu2, 20, (cbo.offset as u32).wrapping_add(0x100_0000)); // ioa outside the BO
+        put(&mut tfu2, 24, (16 << 16) | 16);                        // ios 16x16
+        put(&mut tfu2, 44, cbo.handle);                             // bo_handles[0]
+        let tfu_oob = create_ok
+            && ioctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, tfu2.as_mut_ptr()) == -1
+            && errno() == tfu_want;
+        if !report(b"V3D_SUBMIT_TFU_IOA_OUTSIDE_BO_EINVAL", tfu_oob) { failures += 1; }
 
         let mut pm = [0u8; 40];
         let pm_enosys = ioctl(fd, DRM_IOCTL_V3D_PERFMON_CREATE, pm.as_mut_ptr()) == -1
@@ -4444,6 +4470,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // The identity must go back to what every other client on this machine
         // expects. Leaving the device claiming to be v3d would send the next
         // Mesa process hunting for a driver that cannot work here.
+        if !v3d_hw {
         ccap.value = 0;
         let disarm_ok = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &mut ccap as *mut _) == 0;
         let mut vnamebuf2 = [0u8; 32];
@@ -4457,6 +4484,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             && !(vnamebuf2[0] == b'v' && vnamebuf2[1] == b'3'
                  && vnamebuf2[2] == b'd' && vnamebuf2[3] == 0);
         if !report(b"V3D_DISARM_RESTORES_IDENTITY", restored) { failures += 1; }
+        }
     }
     if v3d_lock >= 0 { close(v3d_lock); }
 

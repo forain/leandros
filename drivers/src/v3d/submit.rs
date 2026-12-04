@@ -193,6 +193,31 @@ impl TfuArgs {
         Ok(())
     }
 
+    /// The TFU takes raw GPU virtual addresses in IIA and IOA and writes through them with the
+    /// V3D MMU of the whole (shared) address space, so nothing but this check keeps a client's
+    /// job inside its own BOs. `dst` is the span (va, size) of `bo_handles[0]`, `src` that of
+    /// `bo_handles[1]` (`None` when the list has one entry, source == destination).
+    ///
+    /// Rejected (EINVAL): zero width or height (`ios`), no destination BO, `ioa`'s page outside
+    /// the destination BO, `iia`'s page outside both BOs, and a destination whose written extent
+    /// cannot fit: the TFU writes at least one byte per pixel, so `width * height` bytes from
+    /// the `ioa` page must end inside the BO. The low 12 bits of IOA/IIA are format flags
+    /// (V3D 4.2 DIMTW/FORMAT) and are ignored for the range. The exact extent depends on the
+    /// texel size, tiling and UIF padding, which are not worth re-deriving here; the one-byte
+    /// bound is the part no real Mesa job can violate.
+    pub fn check(&self, dst: Option<(u64, u64)>, src: Option<(u64, u64)>) -> Result<(), SubmitError> {
+        let (w, h) = ((self.regs.ios & 0xffff) as u64, (self.regs.ios >> 16) as u64);
+        if w == 0 || h == 0 { return Err(SubmitError::Inval); }
+        let (dva, dsz) = dst.ok_or(SubmitError::Inval)?;
+        let inside = |a: u64, (va, sz): (u64, u64)| a >= va && a - va < sz;
+        let ioa = (self.regs.ioa & !0xfff) as u64;
+        if !inside(ioa, (dva, dsz)) { return Err(SubmitError::Inval); }
+        if ioa - dva + w * h > dsz { return Err(SubmitError::Inval); }
+        let iia = (self.regs.iia & !0xfff) as u64;
+        if !inside(iia, (dva, dsz)) && !src.map_or(false, |s| inside(iia, s)) { return Err(SubmitError::Inval); }
+        Ok(())
+    }
+
     /// The BO handles up to the first 0 (Linux `v3d_submit_tfu_ioctl`).
     pub fn handles(&self) -> Vec<u32> { self.bo_handles.iter().copied().take_while(|&h| h != 0).collect() }
 }
