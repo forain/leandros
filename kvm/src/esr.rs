@@ -96,10 +96,13 @@ pub const fn insn_len(esr: u64) -> u64 { if esr & (1 << 25) != 0 { 4 } else { 2 
 pub const fn fault_ipa(far: u64, hpfar: u64) -> u64 { ((hpfar & 0x0000_0FFF_FFFF_FFF0) << 8) | (far & 0xFFF) }
 
 /// The (write, exec) access to map for a stage-2 abort, as `Vm::fault` takes it.
+/// A fault on the guest's stage-1 table walk (S1PTW) counts as a write (the walker may update the descriptor,
+/// hardware AF/DBM under FEAT_HAFDBS, and WnR does not say so) and never as an execute (Linux kvm_is_write_fault,
+/// kvm_vcpu_trap_is_exec_fault).
 pub fn fault_access(e: &Exit) -> (bool, bool) {
     match e {
-        Exit::DataAbort(d) => (d.write, false),
-        Exit::InstAbort(_) => (false, true),
+        Exit::DataAbort(d) => (d.write || d.s1ptw, false),
+        Exit::InstAbort(i) => (i.s1ptw, !i.s1ptw),
         _ => (false, false),
     }
 }
