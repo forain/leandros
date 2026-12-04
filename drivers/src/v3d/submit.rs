@@ -193,6 +193,9 @@ impl TfuArgs {
         Ok(())
     }
 
+    /// Address-range check (stub).
+    pub fn check(&self, _dst: Option<(u64, u64)>, _src: Option<(u64, u64)>) -> Result<(), SubmitError> { Ok(()) }
+
     /// The BO handles up to the first 0 (Linux `v3d_submit_tfu_ioctl`).
     pub fn handles(&self) -> Vec<u32> { self.bo_handles.iter().copied().take_while(|&h| h != 0).collect() }
 }

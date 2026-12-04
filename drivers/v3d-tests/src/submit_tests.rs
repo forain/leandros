@@ -151,6 +151,63 @@ fn tfu_args_layout() {
     assert_eq!(TfuArgs::parse(&b).validate(), Err(SubmitError::Inval));
 }
 
+// TFU address-range checks. BO spans are (va, size).
+const DST: (u64, u64) = (0x10_0000, 0x10_000);
+const SRC: (u64, u64) = (0x20_0000, 0x8_000);
+
+fn tfu(ios: u32, ioa: u32, iia: u32, h0: u32, h1: u32) -> TfuArgs {
+    let mut b = [0u8; SUBMIT_TFU_SIZE];
+    le(&mut b, 24, ios); le(&mut b, 20, ioa); le(&mut b, 4, iia);
+    le(&mut b, 44, h0); le(&mut b, 48, h1);
+    TfuArgs::parse(&b)
+}
+
+#[test]
+fn tfu_zero_args_rejected() {
+    let a = tfu(0, 0, 0, 1, 2);
+    assert_eq!(a.check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero ios");
+    let a = tfu(0, 0, 0, 0, 0);
+    assert_eq!(a.check(None, None), Err(SubmitError::Inval), "no BO at all");
+    // Non-zero size but handle 0: no destination BO.
+    let a = tfu((16 << 16) | 16, 0x10_0000, 0x20_0000, 0, 0);
+    assert_eq!(a.check(None, None), Err(SubmitError::Inval), "no dst BO");
+    assert_eq!(tfu(16 << 16, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero width");
+    assert_eq!(tfu(16, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero height");
+}
+
+#[test]
+fn tfu_ioa_outside_dst_rejected() {
+    let ios = (16 << 16) | 16;
+    for ioa in [0u32, 0x0f_f000, 0x11_0000, 0x20_0000, 0xffff_f000] {
+        assert_eq!(tfu(ios, ioa, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "ioa {ioa:#x}");
+    }
+    // The written extent must stay inside the BO as well: 256x256 bytes at the last page.
+    assert_eq!(tfu((256 << 16) | 256, 0x10_f000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_iia_outside_both_rejected() {
+    let ios = (16 << 16) | 16;
+    for iia in [0u32, 0x0f_f000, 0x28_0000, 0x30_0000] {
+        assert_eq!(tfu(ios, 0x10_0000, iia, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "iia {iia:#x}");
+    }
+    // With no second handle the source must be inside the destination BO.
+    assert_eq!(tfu(ios, 0x10_0000, 0x20_0000, 1, 0).check(Some(DST), None), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_mesa_shaped_args_accepted() {
+    // v3dX(tfu): ios = height << 16 | width, ioa/iia = bo offset + layer offset, src in the
+    // second BO; flag bits live in the low 12 bits of ioa (V3D 4.2) and are ignored.
+    let ios = (64 << 16) | 64;
+    assert!(tfu(ios, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
+    assert!(tfu(ios, 0x10_4000 | 0x19, 0x20_4000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
+    // src == dst (single handle): a mipmap generation reads and writes one BO.
+    assert!(tfu(ios, 0x10_8000, 0x10_0000, 1, 0).check(Some(DST), None).is_ok());
+    // A 4 KiB-aligned base page inside the BO whose extent fills it exactly.
+    assert!(tfu((64 << 16) | 64, 0x10_f000, 0x20_7000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
+}
+
 #[test]
 fn csd_args_layout() {
     let mut b = [0u8; SUBMIT_CSD_SIZE];
