@@ -305,6 +305,9 @@ fn main() {
     set_all(&st, zwlr_output_power_v1::Mode::On);
     pump(&mut q, &mut st, 2000, all_mode(zwlr_output_power_v1::Mode::On));
     new_win(&mut st, 0, "blanktest A");
+    // The compositor can be busy finishing the session start (loaded TCG): wait for
+    // window A's first frame callback (the readiness signal) before timing the rate.
+    pump(&mut q, &mut st, 90_000, |s| s.wins[0].frames >= 1);
     let t = Instant::now();
     pump(&mut q, &mut st, 10_000, |s| s.wins[0].frames >= 10);
     let on_frames = st.wins[0].frames;
