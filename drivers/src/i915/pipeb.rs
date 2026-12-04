@@ -556,14 +556,14 @@ fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms
 pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
     let mut g = SIM.lock();
     let st = g.as_mut()?;
+    let mut reqs = Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
         if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
-        let Some((req, dp)) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
-        let guard = Guard::new(&st.hw);
-        let r = match dp { Some(c) => st.x.check_dp(&guard, &req, &c).map(|_| ()), None => st.x.check_hdmi(&guard, &req).map(|_| ()) };
-        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+        let Some(rd) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        reqs.push(rd);
     }
+    if let Err(e) = st.x.check_cfg(&Guard::new(&st.hw), &reqs) { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
     Some(Ok(()))
 }
 
@@ -669,11 +669,17 @@ pub(super) fn real_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let hw = KHw { m };
     let g = Guard::new(&hw);
     let x = EXT.lock();
+    let mut reqs = Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
-        let Some((req, dp)) = real_req(&g, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
-        let r = match dp { Some(c) => x.check_dp(&g, &req, &c).map(|_| ()), None => x.check_hdmi(&g, &req).map(|_| ()) };
-        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+        // Lit as asked (the greeter's pipe, the session's identical commit, a new MODE_ID
+        // blob of the same mode): nothing to check. A changed mode is checked as drop + enable.
+        let Some(rd) = real_req(&g, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        reqs.push(rd);
+    }
+    if let Err(e) = x.check_cfg(&g, &reqs) {
+        ilog!("drm: extpipe: check refused: {:?}", e);
+        return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io }));
     }
     Some(Ok(()))
 }

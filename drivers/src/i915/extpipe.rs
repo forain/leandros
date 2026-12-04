@@ -594,10 +594,15 @@ impl ExtPipes {
     /// Everything `enable_hdmi` would reject, without touching hardware
     /// (backs TEST_ONLY).
     pub fn check_hdmi<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq) -> Result<(u32, Params), ExtErr> {
+        self.check_hdmi_ex(h, r, false)
+    }
+
+    /// `replace`: the pipe's own live port is going away first (a mode change:
+    /// drop, then enable), so it is not Busy.
+    fn check_hdmi_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, replace: bool) -> Result<(u32, Params), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        if self.ports[r.pipe as usize - 1].is_some() { return Err(ExtErr::Busy); }
-        if self.ports.iter().flatten().any(|p| p.req.port == r.port) { return Err(ExtErr::Busy); }
+        self.check_free(r, replace)?;
         let mut lim = 300_000u32;
         if r.max_tmds_khz != 0 { lim = lim.min(r.max_tmds_khz); }
         if r.cdclk_khz != 0 { lim = lim.min(r.cdclk_khz); }
@@ -607,6 +612,32 @@ impl ExtPipes {
         let id = self.dplls.peek(Self::busy_dplls(h)).ok_or(ExtErr::NoPll)?;
         self.allocs(h, self.widths(h, Some(r), None), Some(r))?;
         Ok((id, p))
+    }
+
+    /// The pipe and DDI of `r` are free (or, with `replace`, only held by this pipe's own port).
+    fn check_free(&self, r: &HdmiReq, replace: bool) -> Result<(), ExtErr> {
+        let own = r.pipe as usize - 1;
+        if self.ports[own].is_some() && !replace { return Err(ExtErr::Busy); }
+        let other = self.ports.iter().enumerate().any(|(i, p)| p.as_ref().map_or(false, |p| p.req.port == r.port) && !(replace && i == own));
+        if other { return Err(ExtErr::Busy); }
+        Ok(())
+    }
+
+    /// Pipe `r.pipe` is already lit on `r.port` with exactly this mode: a
+    /// commit asking for it again changes nothing.
+    pub fn lit_as_asked(&self, r: &HdmiReq) -> bool {
+        (1..=2).contains(&r.pipe) && self.ports[r.pipe as usize - 1].as_ref().map_or(false, |p| p.req.port == r.port && p.req.t == r.t)
+    }
+
+    /// TEST_ONLY for a whole commit: every entry (HDMI, or DP with its config)
+    /// that is not already lit as asked must be enableable once its pipe's
+    /// current port (if any) has been dropped.
+    pub fn check_cfg<H: DispHw + ?Sized>(&self, h: &H, reqs: &[(HdmiReq, Option<dp::DpCfg>)]) -> Result<(), ExtErr> {
+        for (r, d) in reqs {
+            if self.lit_as_asked(r) { continue; }
+            match d { Some(c) => self.check_dp_ex(h, r, c, true).map(|_| ())?, None => self.check_hdmi_ex(h, r, true).map(|_| ())? }
+        }
+        Ok(())
     }
 
     fn range(p: &PlaneAlloc) -> (u32, u32) { (p.plane.0.min(p.cursor.0), p.plane.1.max(p.cursor.1)) }
@@ -665,10 +696,13 @@ impl ExtPipes {
     /// Everything `enable_dp` would reject, without touching hardware: the
     /// DPLL (any of 1..3), the link configuration and the DDB plan.
     pub fn check_dp<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg) -> Result<(u32, dp_train::Link), ExtErr> {
+        self.check_dp_ex(h, r, cfg, false)
+    }
+
+    fn check_dp_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg, replace: bool) -> Result<(u32, dp_train::Link), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        if self.ports[r.pipe as usize - 1].is_some() { return Err(ExtErr::Busy); }
-        if self.ports.iter().flatten().any(|p| p.req.port == r.port) { return Err(ExtErr::Busy); }
+        self.check_free(r, replace)?;
         let t = &r.t;
         if t.clock == 0 || t.hd == 0 || t.ht <= t.hd || t.vd == 0 || t.vt <= t.vd || r.pitch < t.hd * 4 { return Err(ExtErr::Inval); }
         if r.cdclk_khz != 0 && t.clock > r.cdclk_khz {

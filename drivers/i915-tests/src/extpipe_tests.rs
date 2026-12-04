@@ -249,3 +249,43 @@ fn lane_reversal_and_iboost_reach_the_registers() {
     assert_eq!(sim.raw(0x64000 + 0x100) >> 16 & 1, 1, "DDI_BUF_CTL port reversal");
     assert_eq!(sim.raw(0x6C00C) >> 11 & 7, 3, "iboost field of port B");
 }
+
+fn m2160() -> Timing {
+    Timing { clock: 297_000, hd: 3840, hss: 4016, hse: 4104, ht: 4400, vd: 2160, vss: 2168, vse: 2178, vt: 2250, phsync: true, pvsync: true }
+}
+
+#[test]
+fn check_cfg_accepts_a_pipe_already_lit_as_asked() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    let r = req(1, 1, m2160(), true);
+    assert_eq!(r.pitch, 15360);
+    x.enable_hdmi(&g, r).unwrap();
+    // today's single-pipe check says Busy for the identical config ...
+    assert_eq!(x.check_hdmi(&g, &r).err(), Some(ExtErr::Busy));
+    // ... the commit-level check does not.
+    assert_eq!(x.check_cfg(&g, &[(r, None)]), Ok(()));
+    // a different fb/surface for the same mode is still the same pipe config
+    let mut r2 = r;
+    r2.surf += 0x0200_0000;
+    assert_eq!(x.check_cfg(&g, &[(r2, None)]), Ok(()));
+}
+
+#[test]
+fn check_cfg_checks_a_changed_mode_as_drop_then_enable() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    x.enable_hdmi(&g, req(1, 1, m2160(), true)).unwrap();
+    let r = req(1, 1, Timing::M1080, true);
+    assert_eq!(x.check_cfg(&g, &[(r, None)]), Ok(()));
+    // nothing was touched by the check
+    assert_eq!(x.ports[0].as_ref().unwrap().req.t, m2160());
+    // an impossible mode on the lit pipe is still refused
+    let mut bad = r;
+    bad.t.clock = 0;
+    assert_eq!(x.check_cfg(&g, &[(bad, None)]), Err(ExtErr::Inval));
+    // the other pipe cannot take the lit port
+    assert_eq!(x.check_cfg(&g, &[(req(2, 1, Timing::M1080, true), None)]), Err(ExtErr::Busy));
+}
