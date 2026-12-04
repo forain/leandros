@@ -1032,6 +1032,13 @@ impl<F: Fwil> Brcmf<F> {
         }
         if let Err(e) = self.iovar_u32("mpc", 0) { self.log(&alloc::format!("mpc 0 refused: {:?}", e)); }
         if let Err(e) = self.iovar_u32("bus:txglom", 0) { self.log(&alloc::format!("bus:txglom 0 refused: {:?}", e)); }
+        {
+            let mut b = [0u8; 64];
+            match self.fw.iovar_get("event_msgs", &mut b) {
+                Ok(n) => self.log(&alloc::format!("event_msgs: the firmware's mask is {} bytes", n)),
+                Err(e) => self.log(&alloc::format!("event_msgs get refused: {:?}", e)),
+            }
+        }
         // 24 bytes covers EXT_AUTH_REQ / EXT_AUTH_FRAME_RX (187/188); a firmware with the
         // older 16-byte mask refuses that length: set the first 16 bytes (no SAE events then).
         if let Err(e) = self.fw.iovar_set("event_msgs", EventMask::station().bytes()) {
@@ -1482,6 +1489,11 @@ impl<F: Fwil> Brcmf<F> {
                 if self.sup_used == "host" {
                     self.log(&alloc::format!("host supplicant: join ended without keys: eapol rx {} tx {} (this join), message 1 after message 2: {}, data frames rx {} dropped {} (since boot)",
                         self.rsn.eapol_rx_join, self.rsn.eapol_sent, self.rsn.msg1_after_msg2, self.rx.rx_frames, self.rx.rx_dropped));
+                }
+                if matches!(req.key, Key::Sae(_)) {
+                    let ev: Vec<alloc::string::String> = self.rx.recent.iter().filter(|r| r.0 != 69).map(|r| alloc::format!("{}/{}/{}", r.0, r.1, r.2)).collect();
+                    self.log(&alloc::format!("SAE join ended: ext_auth_req {} auth frames queued {} events(type/status/reason) {}",
+                                             self.rx.ext_auth_req as u8, self.rx.auth_rx.len(), ev.join(" ")));
                 }
                 let _ = self.fw.cmd_set(cmd::DISASSOC, &scb_val(REASON_LEAVING, [0; 6]));
                 self.rx.link_up = false;
