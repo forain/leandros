@@ -146,7 +146,7 @@ def main():
         sys.exit("serial login failed")
     SER = driver._Serial()
     inst = sh("/usr/sbin/alpine-sysroot /opt/alpine tmux > /dev/null 2>&1; echo tmux_rc=$?; "
-              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm\\necho btm_rc=$?\\nsleep 120\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
+              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; echo 'set -g remain-on-exit on' > /opt/alpine/etc/bt.conf; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm\\necho btm_rc=$?\\nsleep 120\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
     if "tmux_rc=0" not in inst or "cp_rc=0" not in inst:
         open(f"{OUT}/install.log", "w").write(inst)
         sys.exit("tmux/btm install failed")
@@ -169,9 +169,9 @@ def main():
     ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
-    typ(f"alpine-run tmux -S {SOCK} new-session -d -s bt /usr/local/bin/btmw > /tmp/bt-o.txt 2>&1; id >> /tmp/bt-o.txt; ls -ld /tmp /tmp/bt.sock >> /tmp/bt-o.txt 2>&1"); key("ret")
+    typ(f"alpine-run tmux -f /etc/bt.conf -S {SOCK} new-session -d -s bt /usr/local/bin/btmw > /tmp/bt-o.txt 2>&1; id >> /tmp/bt-o.txt; ls -ld /tmp /tmp/bt.sock >> /tmp/bt-o.txt 2>&1"); key("ret")
     SER.pump(5 * SCALE)
-    open(f"{OUT}/tmux-start.txt", "w").write(cat("/tmp/bt-o.txt") + tmux("ls") + sh('cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\\0" " " | tr " " "\\n" | grep -a "tmux\\|btm\\|sleep"; dmesg | tail -15', 60))
+    open(f"{OUT}/tmux-start.txt", "w").write(cat("/tmp/bt-o.txt") + tmux("ls") + tmux("capture-pane -p -t bt") + sh('cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\\0" " " | tr " " "\\n" | grep -a "tmux\\|btm\\|sleep"; dmesg | tail -15', 60))
     typ(f"alpine-run tmux -S {SOCK} attach -t bt"); key("ret")
     wait_for("btm", lambda: "Processes" in screen() or "btm_rc" in screen(), 90 * SCALE)
     SER.pump(6 * SCALE)
