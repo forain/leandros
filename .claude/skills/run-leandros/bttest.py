@@ -198,7 +198,7 @@ def main():
     m = re.search(r"RAM:\s*\d+%\s*([\d.]+)\s*(Ki|Mi|Gi)B\s*/\s*([\d.]+)\s*(Ki|Mi|Gi)B", txt)
     shown = float(m.group(3)) * {"Ki": 1 / 1048576, "Mi": 1 / 1024, "Gi": 1}[m.group(4)] if m else 0
     mem_ok = total_gib > 0 and abs(shown - total_gib) <= 0.15 * total_gib
-    procs_ok = "cosmic-comp" in txt or "cosmic-term" in txt or "cosmic-panel" in txt
+    procs_ok = re.search(r"\b\d+\s+(btm|brush|cosmic-[a-z]+)\b", txt) is not None
     nc = int(re.search(r"\d+", ncpu).group(0)) if re.search(r"\d+", ncpu) else 0
     cpu_rows = len(set(re.findall(r"\bCPU(\d+)\b", txt)))
     cpu_ok = nc > 0 and cpu_rows >= min(nc, 2)
