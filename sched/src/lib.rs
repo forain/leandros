@@ -5341,11 +5341,8 @@ pub fn log_user_fault_kill(addr: usize, pc: usize) {
     let text = alloc::format!("[FAULTVMA] pid={} tid={} comm={} addr={:#x} pc={:#x} vma={}\n[FAULTVMA] prev={} next={}\n",
         tgid, tid, core::str::from_utf8(&c[..m]).unwrap_or("?"), addr, pc, vma_str(nb[0]),
         vma_str(nb[1]), vma_str(nb[2]));
-    // The kernel log (dmesg) and the serial console, which is where the
-    // "task killed" line itself goes.
+    // The kernel log (dmesg); the log hook echoes it to the serial console.
     klog_line(format_args!("{}", text));
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in text.as_bytes() { unsafe { arch_serial_putc(b); } }
 }
 
 /// Thread `tid`'s name into `out` (<= 15 bytes); returns the length.
