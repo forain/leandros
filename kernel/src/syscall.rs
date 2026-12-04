@@ -2995,7 +2995,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
     let tm = monotonic_ns();
     // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
     // unmap below then only sees empty VMAs.
-    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
     let mapped = with_current_address_space_mut(|as_| {
         let at = if flags & MAP_FIXED != 0 {
             as_.unmap_range(virt, len);
@@ -3298,7 +3298,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         };
         // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
         // unmap below then only sees empty VMAs.
-        if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+        if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
         let mut pins_consumed = false;
         let mapped = with_current_address_space_mut(|as_| {
             let at = if flags & MAP_FIXED != 0 {
@@ -3366,7 +3366,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // Dmabuf/borrowed objects and ranges past EOF keep the eager path.
             if flags & MAP_SHARED != 0 {
                 if let Some(vmo_id) = vfs::vmo_lazy_prepare(pid, fd, off, len) {
-                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                     let placed = with_current_address_space_mut(|as_| {
                         let at = if flags & MAP_FIXED != 0 {
                             as_.unmap_range(virt, len);
@@ -3397,7 +3397,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                     let g2_n  = frames.len();
                     // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
                     // unmap below then only sees empty VMAs.
-                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                     let placed = with_current_address_space_mut(|as_| {
                         let at = if flags & MAP_FIXED != 0 {
                             as_.unmap_range(virt, len);
@@ -3498,7 +3498,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 };
                 // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
                 // unmap below then only sees empty VMAs.
-                if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+                if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
                 let mapped = with_current_address_space_mut(|as_| {
                     let at = if flags & MAP_FIXED != 0 {
                         as_.unmap_range(virt, len);
@@ -3647,7 +3647,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let tm = monotonic_ns();
     // L1.13: a big MAP_FIXED destination goes in bounded holds first; the in-hold
     // unmap below then only sees empty VMAs.
-    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked(virt, len); }
+    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
     let mapped = with_current_address_space_mut(|as_| {
         let at = if flags & MAP_FIXED != 0 {
             as_.unmap_range(virt, len);
@@ -3728,7 +3728,17 @@ const UNMAP_CHUNK_PAGES: usize = 2048;
 /// now nearly empty VMAs go in one short final `unmap`. A sibling thread
 /// touching the range between holds sees the same thing as touching it just
 /// before munmap began; nothing outside the range is affected.
-fn unmap_chunked(virt: usize, size: usize) {
+fn unmap_chunked(virt: usize, size: usize) { unmap_chunked_inner(virt, size, false); }
+
+/// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: the final hold
+/// leaves a PROT_NONE placeholder VMA instead of a hole, so a sibling thread's
+/// non-fixed mmap cannot be placed in the range before the caller's in-hold
+/// `unmap_range` + map (which replaces the placeholder atomically). Every
+/// caller goes straight from here to that hold, and a failed map there leaves
+/// the range unmapped, as on Linux.
+fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, size, true); }
+
+fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
     if size > chunk {
@@ -3751,6 +3761,10 @@ fn unmap_chunked(virt: usize, size: usize) {
     with_current_address_space_mut(|as_| {
         let t0 = sched::monotonic_ns();
         as_.unmap(virt, size);
+        if reserve {
+            let pf = PageFlags::PRESENT | PageFlags::USER;
+            if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
+        }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
     });
     mm::vmm::drain_deferred(true);
@@ -3836,7 +3850,7 @@ fn sys_mremap(
 
     // L1.13: the checks above are done, so empty a MREMAP_FIXED destination in
     // bounded holds before the single move hold.
-    if fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked(new_addr, new_len); }
+    if fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked_reserve(new_addr, new_len); }
     let hold_t0 = monotonic_ns();
     let r = with_current_address_space_mut(|as_| -> isize {
         // A sibling thread may have changed the range while it was unlocked.
