@@ -11,7 +11,7 @@ pub struct Dev { vm: Arc<Vm> }
 
 /// Guest memory as the ITS sees it (command queue, LPI property table): the memslot's host mapping,
 /// read from the calling vCPU/VMM thread, which runs in the VMM's address space.
-pub(super) struct VmMem<'a>(pub &'a Vm);
+pub(super) struct VmMem<'a>(pub &'a Vm, pub Option<&'a Vcpu>);
 impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
     fn read(&mut self, mut gpa: u64, buf: &mut [u8]) -> bool {
         let mut done = 0;
@@ -31,7 +31,7 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
             let Some((hva, slot)) = self.0.slots.lock().gpa_to_hva(gpa) else { return false };
             if slot.readonly() { return false; } // KVM_MEM_READONLY: kvm_write_guest refuses
             if unsafe { ua::copy_to_user(hva as usize, buf[done..].as_ptr(), n) } != 0 { return false; }
-            self.0.mark_dirty(gpa); // Linux kvm_write_guest -> mark_page_dirty
+            self.0.mark_dirty_in(self.1, gpa); // Linux kvm_write_guest -> mark_page_dirty (vCPU context: that vCPU's ring)
             gpa += n as u64;
             done += n;
         }
@@ -60,7 +60,7 @@ impl DeviceOps for ItsDev {
         let kicks = {
             let mut guard = self.vm.vgic.lock();
             let g = guard.as_mut().ok_or(ENODEV)?;
-            g.its_attr_access(a.group, a.attr, &mut val, op == AttrOp::Set, &mut VmMem(&self.vm))?;
+            g.its_attr_access(a.group, a.attr, &mut val, op == AttrOp::Set, &mut VmMem(&self.vm, None))?;
             g.take_kicks()
         };
         kick::kick_mask(&self.vm, kicks);
@@ -135,10 +135,10 @@ impl DeviceOps for Dev {
         }
         if op == AttrOp::Set && a.group == GRP_CTRL && a.attr == CTRL_SAVE_PENDING_TABLES {
             if !g.inited { return Err(16); }
-            return g.save_pending_tables(&mut VmMem(&self.vm));
+            return g.save_pending_tables(&mut VmMem(&self.vm, None));
         }
         if op == AttrOp::Set { g.attr_set(a.group, a.attr, &mut val)?; } else { g.attr_get(a.group, a.attr, &mut val)?; }
-        if op == AttrOp::Set { g.lpi_pending_sync(&mut VmMem(&self.vm)); }
+        if op == AttrOp::Set { g.lpi_pending_sync(&mut VmMem(&self.vm, None)); }
         if op == AttrOp::Set && g.version == Version::V2 && g.ready {
             if let Some(cpu) = g.cpu_base { map_gicv(&self.vm, cpu)?; }
         }
