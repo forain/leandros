@@ -2123,7 +2123,16 @@ fn kfacil_init(hhdm_offset: u64) {
     kmod::init();
     mm::atomic_pool::set_irq_query(sched::irqctx::in_interrupt);
     #[cfg(target_arch = "x86_64")]
-    drivers::pci::init_ecam_from_acpi(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr }, hhdm_offset);
+    {
+        drivers::pci::init_ecam_from_acpi(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr }, hhdm_offset);
+        for r in boot::acpi::mcfg_regions() {
+            serial_print_str("[PCI] MCFG segment="); serial_print_hex(r.segment as usize);
+            serial_print_str(" buses="); serial_print_hex(r.start_bus as usize);
+            serial_print_str("-"); serial_print_hex(r.end_bus as usize);
+            serial_print_str(" base="); serial_print_hex(r.base as usize);
+            serial_print_str("\n");
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     power::log_reset_cause();
     #[cfg(target_arch = "x86_64")]
@@ -3080,7 +3089,8 @@ fn a64_platform_init(hhdm: u64) {
             serial_print_str("\n");
         }
         if p.ecam_n > 0 {
-            BOOT_INFO.pci_ecam_base = p.ecam[0].base;
+            boot::acpi::set_mcfg_regions(&p.ecam[..p.ecam_n]);
+            BOOT_INFO.pci_ecam_base = boot::acpi_a64::segment0_base(&p.ecam[..p.ecam_n]);
             serial_print_str("[ACPI] MCFG segments="); serial_print_hex(p.ecam_n);
             serial_print_str(" ecam0="); serial_print_hex(p.ecam[0].base as usize);
             serial_print_str("\n");

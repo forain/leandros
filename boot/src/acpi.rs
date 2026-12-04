@@ -6,6 +6,8 @@
 /// RSDP/XSDP signature (without null terminator).
 const RSDP_SIG: &[u8; 8] = b"RSD PTR ";
 
+use crate::acpi_a64::{ecam_config_phys, parse_mcfg, segment0_base, segment0_end_bus, EcamRegion, MAX_ECAM};
+
 /// Read a little-endian u32 from a raw byte pointer.
 #[inline]
 unsafe fn read_u32(p: *const u8) -> u32 {
@@ -67,7 +69,8 @@ pub unsafe fn scan_legacy_rsdp(hhdm_offset: u64) -> u64 {
 /// * `rsdp_phys` — physical address of the RSDP, as reported by the firmware.
 /// * `hhdm_offset` — kernel HHDM offset to convert physical → virtual.
 ///
-/// Returns the physical base address of the first MCFG ECAM window, or 0.
+/// Returns the physical base of the segment-0 MCFG ECAM window (the one
+/// starting at bus 0), or 0. Every record is kept for [`mcfg_config_phys`].
 ///
 /// # Safety
 /// `rsdp_phys` must be a valid physical address accessible via `rsdp_phys + hhdm_offset`.
@@ -122,29 +125,50 @@ pub unsafe fn find_ecam_base(rsdp_phys: u64, hhdm_offset: u64) -> u64 {
             continue;
         }
 
-        // Found MCFG. First allocation record starts at offset 44 (36-byte SDT
-        // header + 8 reserved bytes). Each record is 16 bytes.
+        // Found MCFG: keep every allocation record (segment + bus range).
         let mcfg_len = read_u32(table.add(4)) as usize;
-        if mcfg_len < 44 + 16 {
+        if !(44..=1 << 20).contains(&mcfg_len) {
             return 0;
         }
-
-        // First allocation: BaseAddress at offset 44, start/end bus at 54/55.
-        MCFG_END_BUS.store(*table.add(55) as u32, core::sync::atomic::Ordering::Relaxed);
-        return read_u64(table.add(44));
+        let t = core::slice::from_raw_parts(table, mcfg_len);
+        let mut regs = [EcamRegion::default(); MAX_ECAM];
+        let n = parse_mcfg(t, &mut regs);
+        set_mcfg_regions(&regs[..n]);
+        return segment0_base(&regs[..n]);
     }
 
     0
 }
 
-/// End bus number of the first MCFG allocation seen by `find_ecam_base`
-/// (0x100 = no MCFG parsed yet).
-static MCFG_END_BUS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
+static mut MCFG_REGIONS: [EcamRegion; MAX_ECAM] = [EcamRegion { base: 0, segment: 0, start_bus: 0, end_bus: 0 }; MAX_ECAM];
+static MCFG_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The ECAM window's last bus per ACPI MCFG, once `find_ecam_base` found it.
+/// Record the MCFG allocation records (boot init, before any PCI access that
+/// needs them; later calls replace them).
+pub fn set_mcfg_regions(r: &[EcamRegion]) {
+    let n = r.len().min(MAX_ECAM);
+    unsafe {
+        let dst = &mut *core::ptr::addr_of_mut!(MCFG_REGIONS);
+        dst[..n].copy_from_slice(&r[..n]);
+    }
+    MCFG_N.store(n, core::sync::atomic::Ordering::Release);
+}
+
+/// The recorded MCFG allocation records.
+pub fn mcfg_regions() -> &'static [EcamRegion] {
+    let n = MCFG_N.load(core::sync::atomic::Ordering::Acquire);
+    unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(MCFG_REGIONS) as *const EcamRegion, n) }
+}
+
+/// Physical address of a function's ECAM page per MCFG, `None` if no record
+/// covers `(segment, bus)`.
+pub fn mcfg_config_phys(segment: u16, bus: u8, devfn: u8) -> Option<u64> {
+    ecam_config_phys(mcfg_regions(), segment, bus, devfn)
+}
+
+/// Segment 0's last bus per ACPI MCFG, once `find_ecam_base` found it.
 pub fn mcfg_end_bus() -> Option<u8> {
-    let v = MCFG_END_BUS.load(core::sync::atomic::Ordering::Relaxed);
-    if v > 0xff { None } else { Some(v as u8) }
+    segment0_end_bus(mcfg_regions())
 }
 
 // ── FADT power-management registers ───────────────────────────────────────────
