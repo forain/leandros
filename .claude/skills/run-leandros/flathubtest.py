@@ -32,7 +32,9 @@ def cnt(k):
 
 
 def portal_pids(s):  # frontend only: the backend (xdg-desktop-portal-cosmic) shares the truncated comm
-    return sorted(p.split(":")[0] for p in s.split() if p.endswith(":xdg-desktop-portal"))
+    # the -r instance started by the test is the newest; the bus-activated one it replaces exits cleanly at teardown
+    pids = sorted(int(p.split(":")[0]) for p in s.split() if p.endswith(":xdg-desktop-portal"))
+    return pids[-1:]
 
 
 mb = re.search(r"^XDPPID_BEFORE=\[(.*?)\]", txt, re.M)
