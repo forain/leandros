@@ -346,6 +346,8 @@ SUITES = {
     "devmem": ["/bin/devmemtest"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
+    # lane faultvma: an unhandled user fault's kill line names pid/comm/VMA (dmesg).
+    "faultvma": ["/bin/sigtest faultvma"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",

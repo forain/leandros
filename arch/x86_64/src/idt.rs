@@ -801,6 +801,7 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
         serial_str(b" err=0x"); serial_hex64(error_code);
         serial_str(b": task killed\r\n");
         unsafe { super::paging::debug_walk_pte((cr3 & !0xFFF) as usize, cr2 as usize); }
+        sched::log_user_fault_kill(cr2 as usize, frame.rip as usize);
     } else {
         serial_str(b"user fault vec="); serial_hex64(vector);
         serial_str(b" RIP=0x"); serial_hex64(frame.rip);

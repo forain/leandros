@@ -524,6 +524,7 @@ unsafe extern "C" fn exc_el0_sync_handler(esr: u64, elr: u64, frame: *mut UserFr
             serial_print_str(" elr=");
             print_hex(elr as usize);
             serial_print_str("\n");
+            sched::log_user_fault_kill(far as usize, elr as usize);
         }
 
         serial_print_str("\n[EXC] EL0 Fault! PID=");

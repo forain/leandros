@@ -3323,7 +3323,34 @@ impl VmaRegion {
     }
 }
 
+/// One VMA in brief, for the fault-kill diagnostic line.
+#[derive(Clone, Copy)]
+pub struct VmaBrief {
+    pub start: usize,
+    pub end: usize,
+    pub prot: u32,
+    pub map_flags: u32,
+    pub file_cap: usize,
+    pub file_off: u64,
+}
+
 impl AddressSpace {
+    /// The VMA covering `addr`, the nearest one below it and the nearest one
+    /// above it (`regions` is unsorted, so a scan). Diagnostics only.
+    pub fn fault_neighbours(&self, addr: usize) -> [Option<VmaBrief>; 3] {
+        let mut cov = None;
+        let mut prev: Option<VmaBrief> = None;
+        let mut next: Option<VmaBrief> = None;
+        for r in self.regions.iter().filter_map(|r| r.as_ref()) {
+            let b = VmaBrief { start: r.start, end: r.end, prot: r.prot, map_flags: r.map_flags,
+                               file_cap: r.file_cap, file_off: r.file_off };
+            if r.start <= addr && addr < r.end { cov = Some(b); }
+            else if r.end <= addr { if prev.map_or(true, |p| r.end > p.end) { prev = Some(b); } }
+            else if r.start > addr { if next.map_or(true, |n| r.start < n.start) { next = Some(b); } }
+        }
+        [cov, prev, next]
+    }
+
     fn is_stack_vma(&self, r: &VmaRegion) -> bool {
         self.stack_top != 0 && r.start < self.stack_top && self.stack_top <= r.end
     }
