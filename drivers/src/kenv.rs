@@ -7,7 +7,7 @@ pub use crate::irq;
 pub use crate::netdev;
 pub use crate::firmware;
 pub use crate::DriverError;
-/// True in the loadable-module build (its `kenv` sets it): no SPI request path, so SD completion stays polled.
+/// True in the loadable-module build (its `kenv` sets it).
 pub const IN_KMOD: bool = false;
 
 extern "C" {
@@ -44,6 +44,13 @@ pub fn rp1_irq_request(n: u32, level: bool, h: crate::irq::IrqHandler, ctx: usiz
 }
 #[cfg(not(all(target_arch = "aarch64", feature = "rpi5")))]
 pub fn rp1_irq_request(_n: u32, _level: bool, _h: crate::irq::IrqHandler, _ctx: usize) -> bool { false }
+/// Attach `h` to GIC SPI `intid` for good with any-CPU routing (the module build calls `kapi_irq_request_spi_any`).
+pub fn irq_request_spi_any(intid: u32, route_any: bool, h: crate::irq::IrqHandler, ctx: usize) -> bool {
+    match crate::irq::request_irq(crate::irq::IrqSource::Line(intid), h, ctx) {
+        Ok(hd) => { core::mem::forget(hd); if route_any { crate::irq::line_route_any(intid); } true }
+        Err(_) => false,
+    }
+}
 /// Register a kexec stop hook for a bus master (device stage); the module build calls `kapi_dma_quiesce_register`.
 pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
     crate::dma_shutdown::register(name, crate::dma_shutdown::Stage::Device, f)

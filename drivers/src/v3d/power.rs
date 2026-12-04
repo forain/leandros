@@ -136,6 +136,9 @@ pub struct ProbeReport {
     pub pa_width: u32,
     /// SMS_REE_CS state after the reset (0 = idle).
     pub sms_state: u32,
+    /// SMS REE_CS / TEE_CS (REE pre is not read: the REE read count is pinned by a test) right before and after the reset (evidence for the SPI 281 level).
+    pub sms_pre: [u32; 2],
+    pub sms_post: [u32; 2],
     /// Firmware V3D domain reply (`NO_FW_DOMAIN` = step skipped or no reply), and PM_GRAFX
     /// right before / after it.
     pub fw_dom: u32,
@@ -349,8 +352,9 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
     if let Err(e) = clock_on(env, &mut rep) { return Err((e, rep)); }
     if let Err(e) = pm_confirm(env, &mut rep) { return Err((e, rep)); }
     if let Err(e) = sms_power_on(&regs, env) { return Err((e, rep)); }
+    rep.sms_pre[1] = regs.sms_r(SMS_TEE_CS);
     match sms_reset(&regs, env) {
-        Ok(v) => rep.sms_state = sms_state(v),
+        Ok(v) => { rep.sms_state = sms_state(v); rep.sms_post = [v, regs.sms_r(SMS_TEE_CS)]; }
         Err(e) => return Err((e, rep)),
     }
     if let Err(e) = identify(&regs, &mut rep) { return Err((e, rep)); }

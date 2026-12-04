@@ -5,10 +5,12 @@
 #   seamcheck.sh save <kernel> <dir>   normalized per-function disassembly + call-target set of a kernel ELF
 #   seamcheck.sh cmp <dirA> <dirB>     compare two saved dumps; exit 1 on any code difference
 #   seamcheck.sh diff <kernelA> <kernelB>   save both to a temp dir and compare
+#   seamcheck.sh selftest              canned listings: folded generic instantiations compare equal, real changes do not
 #
 # Normalization: instruction bytes and addresses dropped, Rust legacy-mangling hashes dropped,
 # <sym+off> kept, large hex literals and rip-relative targets reduced to ADDR (panic Location
-# rodata and layout moves). Functions are compared by name; the call-target set is compared too.
+# rodata and layout moves). Functions are compared by name; the call-target set is compared too. Generic
+# instantiations (merged under a varying name by identical-code folding) are compared by body, not name.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -36,7 +38,11 @@ save() {
     python3 - "$elf" "$out" <<'PY'
 import re, subprocess, sys, hashlib
 elf, out = sys.argv[1:3]
-p = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-w", elf], capture_output=True, text=True, check=True)
+import os
+if os.environ.get("SEAMCHECK_OBJDUMP_TEXT"):   # selftest: a canned objdump listing instead of an ELF
+    class p: stdout = open(os.environ["SEAMCHECK_OBJDUMP_TEXT"]).read()
+else:
+    p = subprocess.run(["objdump", "-d", "--no-show-raw-insn", "-w", elf], capture_output=True, text=True, check=True)
 hashre = re.compile(r"17h[0-9a-f]{16}E")
 v0re = re.compile(r"C[sc][0-9A-Za-z]*_")      # v0-mangling crate disambiguators change whenever a crate's contents do
 sufre = re.compile(r"\.[0-9]+(?![0-9A-Za-z_])")  # rustc/llvm ".1234" local-copy suffixes renumber with unrelated edits
@@ -59,7 +65,28 @@ for line in p.stdout.splitlines():
         cur.append(t.strip())
 for n in funcs:   # trailing alignment padding belongs to layout, not to the function
     while funcs[n] and funcs[n][-1] in ("int3", "nop") : funcs[n].pop()
-import os
+# Merged generic instantiations: identical-code folding keeps ONE name for e.g. btree Iter<DumbBuf> and Iter<Bo>
+# (which one changes with the crate hash). Generic instantiations ($LT$ in the legacy mangling) are therefore
+# identified by their body, not their name: call targets become G:<hash of callee body>, and the generic functions
+# themselves are listed as G:<hash of own body> (one line per distinct body). Two levels of callees are folded in.
+generic = lambda n: "$LT$" in n
+callre = re.compile(r"^((?:call|jmp)\s+(?:[0-9a-f]+\s+)?)<([^>+]+)>$")
+def rewrite(body, hashes):
+    out = []
+    for t in body:
+        m = callre.match(t)
+        if m and generic(m.group(2)) and m.group(2) in hashes:
+            t = "%s<G:%s>" % (m.group(1), hashes[m.group(2)])
+        out.append(t)
+    return out
+sha = lambda b: hashlib.sha1("\n".join(b).encode()).hexdigest()[:16]
+h0 = {n: sha(b) for n, b in funcs.items() if generic(n)}
+h1 = {n: sha(rewrite(funcs[n], h0)) for n in h0}
+final = {}
+for n, b in funcs.items():
+    b = rewrite(b, h1)
+    final["G:" + sha(b) if generic(n) else n] = b
+funcs = final
 if os.environ.get("SEAMCHECK_BODIES"):
     with open(out + "/bodies.txt", "w") as f:
         for n in sorted(funcs):
@@ -94,7 +121,36 @@ cmp_() {
     return $rc
 }
 
+selftest() {
+    local t; t="$(mktemp -d)"
+    mk() { # <file> <generic name> <extra insn>
+        cat > "$1" <<LISTING
+0000000000001000 <caller>:
+    1000:	call   2000 <$2>
+    1005:	$3
+    1006:	ret
+0000000000002000 <$2>:
+    2000:	mov    %rdi,%rax
+    2003:	ret
+0000000000003000 <plain>:
+    3000:	xor    %eax,%eax
+    3002:	ret
+LISTING
+    }
+    mk "$t/a.s" '_ZN5alloc11collections5btree3map4Iter$LT$kernel..DumbBuf$GT$4next17h1111111111111111E' nop
+    mk "$t/b.s" '_ZN5alloc11collections5btree3map4Iter$LT$kernel..Bo$GT$4next17h2222222222222222E' nop
+    mk "$t/c.s" '_ZN5alloc11collections5btree3map4Iter$LT$kernel..Bo$GT$4next17h2222222222222222E' 'add    $0x1,%eax'
+    local rc=0 x
+    for x in a b c; do SEAMCHECK_OBJDUMP_TEXT="$t/$x.s" save /dev/null "$t/$x" > /dev/null; done
+    cmp_ "$t/a" "$t/b" > /dev/null || { echo "selftest FAIL: merged generic instantiations under another name must compare equal"; rc=1; }
+    cmp_ "$t/a" "$t/c" > /dev/null && { echo "selftest FAIL: a real code difference must be reported"; rc=1; }
+    [[ $rc == 0 ]] && echo "seamcheck selftest: ok"
+    rm -rf "$t"
+    return $rc
+}
+
 case "${1:-}" in
+    selftest) selftest ;;
     guard) guard ;;
     save) save "$2" "$3" ;;
     cmp) cmp_ "$2" "$3" ;;

@@ -252,6 +252,12 @@ impl Vgic {
         i.latch || (!i.edge && i.line)
     }
 
+    /// Debug dump of one interrupt: (enabled, latch, line, active, edge).
+    pub fn dbg_irq(&self, vcpu: usize, intid: u32) -> (bool, bool, bool, bool, bool) {
+        let i = self.irq(vcpu, intid);
+        (i.enabled, i.latch, i.line, i.active, i.edge)
+    }
+
     fn deliverable(&self, vcpu: usize, intid: u32) -> bool {
         self.dist_enabled && self.irq(vcpu, intid).enabled && self.is_pending(vcpu, intid)
     }

@@ -531,6 +531,39 @@ unsafe fn ph_vtimerimask() -> bool {
     fail(n, b"line never asserted after unmask, stage", stage as u64)
 }
 
+/// A vtimer that expires mid-run, while the previous expiry was already delivered (PPI 27
+/// off), must still cause an exit soon: the host re-samples the timer about every 1 ms.
+/// Guest: expiry #1 (0x11), re-arm 1 ms out, spin 5 ms without touching the timer (0x22).
+/// Without a bound only a 100 Hz host tick (at most 1 in 6 ms) leaves the guest.
+unsafe fn ph_vtimerrun() -> bool {
+    let n = b"vtimerrun";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::VTIMER_RUN) else { return false; };
+    let mut first = u64::MAX;
+    for _ in 0..4000 {
+        let (rc, e) = vrun(c.vcpu);
+        let r = rd32(c.run, R_EXIT_REASON);
+        if (rc < 0 && e == EINTR) || (rc == 0 && r == EXIT_INTR) { continue; }
+        if rc != 0 { return fail(n, b"KVM_RUN errno", e as u64); }
+        if r != EXIT_MMIO { return fail(n, b"exit_reason (want 6=MMIO)", r as u64); }
+        let mut total = 0u64;
+        if ioctl(c.vcpu, KVM_LEANDROS_VCPU_EXITS, &mut total as *mut u64) != 0 { return fail(n, b"VCPU_EXITS errno", errno() as u64); }
+        match rd64(c.run, R_MMIO_DATA) & 0xffff_ffff {
+            0x11 => first = total,
+            0x22 => {
+                if first == u64::MAX { return fail(n, b"marker order", 0); }
+                // exits between the two markers, not counting the 0x22 exit itself
+                let mid = total - first - 1;
+                if mid < 3 { return fail(n, b"exits in the 5 ms window after a delivered expiry (want >= 3)", mid); }
+                return pass(n, b"timer expiry after a delivered one leaves the guest within ~1 ms");
+            }
+            v => return fail(n, b"unexpected mmio marker", v),
+        }
+    }
+    fail(n, b"markers never seen", 0)
+}
+
 /// More VMs than VMIDs (8-bit VMID space = 255): Linux never fails CREATE_VM for it, it
 /// allocates a VMID per run with generations and flushes the TLBs on rollover. Runs every
 /// VM twice (second pass re-adopts or re-allocates a VMID of the new generation).
@@ -1740,6 +1773,7 @@ unsafe fn ph_itsstress() -> bool {
 // ---- dirty logging: in-place write upgrade, batching, dirty ring ----------------------------------
 const KVM_RESET_DIRTY_RINGS: usize = 0xAEC7;
 const KVM_LEANDROS_DIRTY_STATS: usize = 0x8030_AEF8;
+const KVM_LEANDROS_VCPU_EXITS: usize = 0x8008_AEF9;
 const CAP_DIRTY_LOG_RING: usize = 192;
 const CAP_DIRTY_LOG_RING_ACQ_REL: usize = 223;
 const CAP_DIRTY_LOG_RING_WITH_BITMAP: usize = 225;
@@ -1998,7 +2032,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 31] = [
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
-    (b"vtimerimask", ph_vtimerimask), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
+    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

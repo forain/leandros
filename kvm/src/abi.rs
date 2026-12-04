@@ -72,6 +72,8 @@ pub mod ioctl {
     pub const KVM_RESET_DIRTY_RINGS: usize = io(0xc7);
     /// LeandrOS-only (no Linux number): the VM's dirty-logging counters, `KvmDirtyStats` (kvmtest).
     pub const KVM_LEANDROS_DIRTY_STATS: usize = ior(0xf8, size_of::<KvmDirtyStats>());
+    /// LeandrOS-only: total KVM_RUN exits of a vCPU so far (u64, kvmtest `vtimerrun`).
+    pub const KVM_LEANDROS_VCPU_EXITS: usize = ior(0xf9, 8);
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
     pub const KVM_CREATE_DEVICE: usize = iowr(0xe0, size_of::<KvmCreateDevice>());

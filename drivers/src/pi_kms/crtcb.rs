@@ -55,6 +55,21 @@ static EVENTS: AtomicU64 = AtomicU64::new(0);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
+/// `console_restore` blanked the pipe; the next flip lights it again in the same mode.
+static BLANKED: AtomicBool = AtomicBool::new(false);
+static RESTORES: AtomicU32 = AtomicU32::new(0);
+static RESTORE_SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+/// A NONBLOCK commit with IN_FENCE_FD: parked until its fences signal (`fence_worker`).
+struct Fenced { obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32, ids: Vec<u64>, gen: u32 }
+static FENCED: Mutex<Option<Fenced>> = Mutex::new(None);
+static FENCED_PENDING: AtomicBool = AtomicBool::new(false);
+static FGEN: AtomicU32 = AtomicU32::new(0);
+static FWORK: sched::ksync::KSemaphore = sched::ksync::KSemaphore::new(0);
+static FWORKER: AtomicBool = AtomicBool::new(false);
+static FENCED_N: AtomicU64 = AtomicU64::new(0);
+static FENCED_LATE: AtomicU64 = AtomicU64::new(0);
+static FENCED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Called from `init` at `pi.kms>=2` (and `pi.kms.crtcb` not 0) once the HPD thread is started.
 pub fn init(cmdline: &str) {
@@ -113,7 +128,7 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
     let sink = check(m)?;
     {
         let g = BS.lock();
-        if let Some(b) = g.as_ref() { if bpolicy::same_timing(&b.mode, &sink) { return Ok(()); } }
+        if let Some(b) = g.as_ref() { if bpolicy::same_timing(&b.mode, &sink) && !BLANKED.load(Ordering::Acquire) { return Ok(()); } }
     }
     if BS.lock().is_some() { disable(); }
     let hdmi = hotplug::sink_view().3;
@@ -135,6 +150,7 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
     *BS.lock() = Some(B { mode: sink, sink_hdmi: hdmi, upm, cur: head, cur_len: 1, cur_obj: 0, pend: 0, pend_obj: 0, pending: false, ev: 0, issued_ns: 0,
         extra: Vec::new(), stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd1_count() });
     MODESETS.fetch_add(1, Ordering::Relaxed);
+    BLANKED.store(false, Ordering::Release);
     update_inten();
     log(&format!("[pikms] crtcb: CRTC B on: {} ({})\n", fmt_mode(&sink), if hdmi { "hdmi" } else { "dvi" }));
     Ok(())
@@ -142,12 +158,138 @@ pub fn modeset(m: &Mode) -> Result<(), DriverError> {
 
 /// Turn CRTC B off: pending events complete, the pipe goes down, lists and BOs are released.
 pub fn disable() {
+    cancel_fenced();
     teardown("crtc disabled");
 }
 
 /// The sink went away (HPD thread): the pipe is already down in hardware.
 pub fn on_down(why: &str) {
+    cancel_fenced();
     teardown(why);
+}
+
+/// `console_restore` for CRTC B (VT switch, panic, kexec; also from task context): blank HDMI1 so
+/// it does not keep the compositor's last frame under the console. Only `try_lock`s: when a lock
+/// is held by the interrupted context nothing is done (counted). The software state stays; the next
+/// flip lights the pipe again in the same mode (`relight`). A fenced commit is cancelled.
+pub fn restore() {
+    if !AVAIL.load(Ordering::Acquire) { return; }
+    let Some(g) = BS.try_lock() else { RESTORE_SKIPPED.fetch_add(1, Ordering::Relaxed); return };
+    let lit = g.is_some() && !BLANKED.load(Ordering::Acquire) && hotplug::drm_is_up();
+    match bpolicy::restore_plan(lit, true) {
+        bpolicy::Restore::Nothing | bpolicy::Restore::Skip => return,
+        bpolicy::Restore::Blank => {}
+    }
+    if !hotplug::drm_down_try("console restore") { RESTORE_SKIPPED.fetch_add(1, Ordering::Relaxed); return; }
+    BLANKED.store(true, Ordering::Release);
+    RESTORES.fetch_add(1, Ordering::Relaxed);
+    drop(g);
+    // The hardware is stopped: no latch can come, no vblank. Cancel a parked fenced commit (the
+    // worker completes its event in task context) and let the pending flip's latch check time out.
+    FGEN.fetch_add(1, Ordering::AcqRel);
+    FWORK.up();
+    update_inten();
+    arm(sched::monotonic_ns() + 2_000_000);
+}
+
+/// Light the blanked pipe again in its old mode (the first flip after a console hand-off).
+fn relight() -> Result<(), DriverError> {
+    let m = BS.lock().as_ref().map(|b| b.mode).ok_or(DriverError::NotFound)?;
+    teardown("console restore relight");
+    modeset(&m)
+}
+
+/// Cancel the parked fenced commit (disable / unplug): its event completes, its BO reference drops.
+fn cancel_fenced() {
+    FGEN.fetch_add(1, Ordering::AcqRel);
+    FWORK.up();
+    let f = FENCED.lock().take();
+    FENCED_PENDING.store(false, Ordering::Release);
+    if let Some(f) = f { drop_fenced(f); }
+}
+
+fn drop_fenced(f: Fenced) {
+    FENCED_DROPPED.fetch_add(1, Ordering::Relaxed);
+    complete(f.ev, 0, sched::monotonic_ns());
+    if f.obj != 0 { dri::v3d_scanout_unref(f.obj); }
+}
+
+/// IN_FENCE_FD fast path (`KmsPipe::queue_fenced`): returns at once; the worker waits `ids`, then
+/// arms the flip. The commit stays pending (`busy`, so the next NONBLOCK commit gets EBUSY, as
+/// Linux) until the fences signal; disable / unplug / console hand-off cancel it.
+pub fn queue_fenced(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
+    if !available() { return Err(DriverError::NotFound); }
+    let up = BS.lock().is_some();
+    bpolicy::fence_admit(ids.len(), FENCED_PENDING.load(Ordering::Acquire), PENDING_B.load(Ordering::Acquire), up).map_err(|e| match e {
+        bpolicy::FenceErr::Inval => DriverError::Errno(22),
+        bpolicy::FenceErr::Busy => DriverError::Errno(16),
+        bpolicy::FenceErr::NoDev => DriverError::NotFound,
+    })?;
+    if !bpolicy::fb_ok(w, h, phys, pitch) { return Err(DriverError::InvalidParameter); }
+    if obj != 0 && !dri::v3d_scanout_ref_obj(obj) { return Err(DriverError::NotFound); }
+    {
+        let mut g = FENCED.lock();
+        if g.is_some() { drop(g); if obj != 0 { dri::v3d_scanout_unref(obj); } return Err(DriverError::Errno(16)); }
+        *g = Some(Fenced { obj, phys, w, h, pitch, ev, ids: ids.to_vec(), gen: FGEN.load(Ordering::Acquire) });
+        FENCED_PENDING.store(true, Ordering::Release);
+    }
+    FENCED_N.fetch_add(1, Ordering::Relaxed);
+    if !FWORKER.swap(true, Ordering::AcqRel) {
+        if sched::kthread::spawn("pikms-bfence", fence_worker).is_none() { FWORKER.store(false, Ordering::Release); log("[pikms] crtcb: fence worker did not start\n"); }
+    }
+    FWORK.up();
+    Ok(())
+}
+
+const FENCE_SLICE_NS: u64 = 10_000_000;
+
+fn fence_worker() {
+    loop {
+        FWORK.down();
+        if STOPPED.load(Ordering::Acquire) { return; }
+        loop {
+            let (gen, ids) = match FENCED.lock().as_ref() { Some(f) => (f.gen, f.ids.clone()), None => break };
+            let t0 = sched::monotonic_ns();
+            let cur = |g: u32| FGEN.load(Ordering::Acquire) == g;
+            let w = loop {
+                if !cur(gen) || STOPPED.load(Ordering::Acquire) { break bpolicy::FenceWait::Signalled; }
+                match dri::wait_fences(&ids, sched::monotonic_ns() + FENCE_SLICE_NS) {
+                    Ok(()) => break bpolicy::FenceWait::Signalled,
+                    Err(DriverError::Busy) => if sched::monotonic_ns().wrapping_sub(t0) >= bpolicy::FENCE_TIMEOUT_NS { break bpolicy::FenceWait::TimedOut; },
+                    Err(_) => { sched::kthread::sleep_ns(1_000_000); break bpolicy::FenceWait::Interrupted; }
+                }
+            };
+            let live = cur(gen) && !STOPPED.load(Ordering::Acquire) && FENCED.lock().as_ref().map_or(false, |f| f.gen == gen);
+            match bpolicy::fence_outcome(live, w) {
+                bpolicy::FenceAct::Rewait => continue,
+                bpolicy::FenceAct::Drop => {
+                    // Cancelled (console hand-off) with the commit still parked: finish it here.
+                    let f = { let mut g = FENCED.lock(); if g.as_ref().map_or(false, |f| f.gen == gen) { g.take() } else { None } };
+                    FENCED_PENDING.store(false, Ordering::Release);
+                    if let Some(f) = f { drop_fenced(f); }
+                    break;
+                }
+                act => {
+                    let f = FENCED.lock().take();
+                    let Some(f) = f else { break };
+                    if act == bpolicy::FenceAct::ArmLate {
+                        FENCED_LATE.fetch_add(1, Ordering::Relaxed);
+                        log("[pikms] crtcb: in-fence wait timed out; flipping anyway\n");
+                    }
+                    // The flip takes over `PENDING_B` before the commit stops being "parked".
+                    let _ = dri::v3d_scanout_wait(f.obj, 200_000_000);
+                    let r = queue(f.obj, f.phys, f.w, f.h, f.pitch, f.ev);
+                    FENCED_PENDING.store(false, Ordering::Release);
+                    if f.obj != 0 { dri::v3d_scanout_unref(f.obj); }
+                    if let Err(e) = r {
+                        log(&format!("[pikms] crtcb: fenced flip failed ({:?}); event completed\n", e));
+                        complete(f.ev, 0, sched::monotonic_ns());
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn teardown(why: &str) {
@@ -171,6 +313,7 @@ fn teardown(why: &str) {
 
 pub fn stop() {
     STOPPED.store(true, Ordering::Release);
+    FWORK.up();
     PENDING_B.store(false, Ordering::Release);
     if let Some(mut g) = BS.try_lock() { if let Some(b) = g.as_mut() { b.pending = false; } }
 }
@@ -296,7 +439,7 @@ extern "C" fn tick(_ctx: usize) {
     update_inten();
 }
 
-pub fn busy() -> bool { PENDING_B.load(Ordering::Acquire) }
+pub fn busy() -> bool { PENDING_B.load(Ordering::Acquire) || FENCED_PENDING.load(Ordering::Acquire) }
 
 pub fn wait_idle(timeout_ns: u64) -> bool {
     let t0 = sched::monotonic_ns();
@@ -333,6 +476,7 @@ pub fn frame() -> (u32, u64) {
 pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result<(), DriverError> {
     if !available() { return Err(DriverError::NotFound); }
     if !bpolicy::fb_ok(w, h, phys, pitch) { return Err(DriverError::InvalidParameter); }
+    if BLANKED.load(Ordering::Acquire) { relight()?; }
     let mut g = BS.lock();
     // A list still waiting for its latch: wait it out (bounded), as `pi_kms::queue`.
     let t0 = sched::monotonic_ns();
@@ -386,8 +530,10 @@ pub fn text(out: &mut String) {
         Some(g) => match g.as_ref() { Some(b) => (true, fmt_mode(&b.mode)), None => (false, String::from("-")) },
         None => (true, String::from("?")),
     };
-    let _ = writeln!(out, "pikms: crtcb: {} mode={} modesets={} flips={} latched={} events={} irqs={} refused={} late={} irq={}",
-        if up { "on" } else { "off" }, mode, MODESETS.load(Ordering::Relaxed), FLIPS.load(Ordering::Relaxed), LATCHED.load(Ordering::Relaxed),
+    let _ = writeln!(out, "pikms: crtcb: {}{} mode={} modesets={} flips={} latched={} events={} irqs={} refused={} late={} irq={} fenced={} fence_late={} fence_dropped={} restores={} restore_skipped={}",
+        if up { "on" } else { "off" }, if BLANKED.load(Ordering::Relaxed) { " (blanked)" } else { "" }, mode, MODESETS.load(Ordering::Relaxed), FLIPS.load(Ordering::Relaxed), LATCHED.load(Ordering::Relaxed),
         EVENTS.load(Ordering::Relaxed), IRQS.load(Ordering::Relaxed), REFUSED.load(Ordering::Relaxed), LATE.load(Ordering::Relaxed),
-        if IRQ_OK_B.load(Ordering::Relaxed) { "pv1" } else { "none" });
+        if IRQ_OK_B.load(Ordering::Relaxed) { "pv1" } else { "none" },
+        FENCED_N.load(Ordering::Relaxed), FENCED_LATE.load(Ordering::Relaxed), FENCED_DROPPED.load(Ordering::Relaxed),
+        RESTORES.load(Ordering::Relaxed), RESTORE_SKIPPED.load(Ordering::Relaxed));
 }

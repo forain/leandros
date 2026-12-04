@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "mmapfixrace"
+version = "0.1.0"
+edition = "2021"
+description = "MAP_FIXED / MREMAP_FIXED over a big range must not expose a hole to a sibling thread's mmap"
+
+# Standalone, outside the userland workspace: needs std threads and musl.
+# Built by build.sh exactly like userland/killmt.
+[[bin]]
+name = "mmapfixrace"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

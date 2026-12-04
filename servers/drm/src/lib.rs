@@ -30,16 +30,6 @@ fn serial_debug(msg: &str) {
     }
 }
 
-fn serial_debug_hex(v: u32) {
-    if !drivers::pci::RENDER_DEBUG { return; }
-    serial_debug("0x");
-    for i in (0..8).rev() {
-        let n = (v >> (i * 4)) & 0xF;
-        let c = if n < 10 { b'0' + n as u8 } else { b'A' + n as u8 - 10 };
-        unsafe { arch_serial_putc(c); }
-    }
-}
-
 // ── Protocol helper ──────────────────────────────────────────────────────────
 
 fn arg(msg: &Message, n: usize) -> u64 {
@@ -305,9 +295,9 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
         // re-entrant across clients.
         let open_id = arg(msg, 4) as u32;
 
-        serial_debug("[DRM-SRV] handle VFS_IOCTL cmd=");
-        serial_debug_hex(cmd);
-        serial_debug("\n");
+        if drivers::pci::RENDER_DEBUG {
+            drivers::pci::serial_line(format_args!("[DRM-SRV] handle VFS_IOCTL cmd={:#010X}", cmd));
+        }
 
         // The only ioctl whose answer depends on WHICH node it arrived on.
         // Everything else — including every virtgpu 3D ioctl — is identical on
@@ -365,14 +355,10 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                     let cache_idx = cache.min(3) as usize;
                     let seen = MMAP_TRACE_SEEN[cache_idx].fetch_add(1, Ordering::Relaxed);
                     if seen < MMAP_TRACE_LIMIT {
-                        drivers::pci::serial_debug("[DRM-SRV] mmap token=");
-                        drivers::pci::serial_debug_hex_64(result as u64);
-                        drivers::pci::serial_debug(" map_info=0x0");
-                        drivers::pci::serial_debug(match cache {
-                            0 => "0", 1 => "1", 2 => "2", 3 => "3", _ => "?",
-                        });
-                        drivers::pci::serial_debug(
-                            if uncached { " -> uncached\n" } else { " -> writeback\n" });
+                        drivers::pci::serial_line(format_args!("[DRM-SRV] mmap token={:#018X} map_info=0x0{}{}",
+                            result as u64,
+                            match cache { 0 => "0", 1 => "1", 2 => "2", 3 => "3", _ => "?" },
+                            if uncached { " -> uncached" } else { " -> writeback" }));
                     }
                 }
                 m
