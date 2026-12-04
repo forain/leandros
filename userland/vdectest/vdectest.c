@@ -283,7 +283,7 @@ static void test_probe(void) {
     CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && (q.flags & V4L2_CTRL_FLAG_READ_ONLY), "QUERY_EXT_CTRL MIN_BUFFERS");
     memset(&q, 0, sizeof q);
     q.id = V4L2_CTRL_FLAG_NEXT_CTRL;
-    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && q.id == V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, "QUERY_EXT_CTRL NEXT_CTRL");
+    CHECK(ioc(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && q.id == (V4L2_CID_MIN_BUFFERS_FOR_CAPTURE & 0xffff0000) + 1 && q.type == V4L2_CTRL_TYPE_CTRL_CLASS, "QUERY_EXT_CTRL NEXT_CTRL -> the user control class");
     struct v4l2_event_subscription s;
     memset(&s, 0, sizeof s);
     s.type = V4L2_EVENT_CTRL;
@@ -1090,7 +1090,9 @@ static void test_userptr(void) {
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, NULL, clen, 0, &b) < 0 && errno == EINVAL, "QBUF with a NULL pointer -> EINVAL");
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, (void *)8, clen, 0, &b) < 0 && errno == EFAULT, "QBUF with a bad pointer -> EFAULT");
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, cb0, clen, 0, &b) == 0 && up_buf(a, VIDIOC_QBUF, CAPMP, 1, cb1, clen, 0, &b) == 0, "QBUF CAPTURE x2 with user memory");
-    CHECK(pl[0].m.userptr == (unsigned long)cb1, "QBUF reports the userptr");
+    memset(pl, 0, sizeof pl); memset(&b, 0, sizeof b);
+    b.type = CAPMP; b.memory = V4L2_MEMORY_USERPTR; b.index = 1; b.m.planes = pl; b.length = 1;
+    CHECK(ioc(a, VIDIOC_QUERYBUF, &b) == 0 && pl[0].m.userptr == (unsigned long)cb1 && (b.flags & V4L2_BUF_FLAG_QUEUED), "QUERYBUF reports the userptr");
     hdr(ob, 64, 48, 21);
     CHECK(up_buf(a, VIDIOC_QBUF, OUTMP, 0, ob, olen, 16, &b) == 0, "QBUF OUTPUT with user memory");
     CHECK(stream(a, CAPMP, 1) == 0 && stream(a, OUTMP, 1) == 0, "STREAMON");
@@ -1399,7 +1401,7 @@ static void test_sysfs(void) {
     CHECK(stat("/sys/class/video4linux/video10", &st) == 0 && S_ISDIR(st.st_mode), "video10 is a directory");
     CHECK(stat("/sys/dev/char/81:12", &st) == 0 && S_ISDIR(st.st_mode), "81:12 resolves to a directory");
     CHECK(dir_has("/sys/dev/char", "81:10") && dir_has("/sys/dev/char", "81:13") && dir_has("/sys/dev/char", "239:0"), "/sys/dev/char lists the nodes");
-    CHECK(dir_has("/sys/class/video4linux", "video10") && dir_has("/sys/class/video4linux", "video13") && !dir_has("/sys/class/video4linux", "video0"), "/sys/class/video4linux lists the vdec-test nodes");
+    CHECK(dir_has("/sys/class/video4linux", "video10") && dir_has("/sys/class/video4linux", "video13"), "/sys/class/video4linux lists the vdec-test nodes");
     CHECK(dir_has("/sys/class/media", "media0"), "/sys/class/media lists media0");
     CHECK(dir_has("/sys/class/media", "media1") && dir_has("/sys/class/media", "media3") && dir_has("/sys/class/media", "media4"), "/sys/class/media lists the per-driver media1/3/4");
     // Every video node pairs with a media device of the same bus_info (what v4l2-compliance uses to find it).

@@ -329,6 +329,8 @@ struct Ctx {
     dev: u32,
     /// V4L2_PRIORITY_* of this open (default 2 = INTERACTIVE).
     prio: u32,
+    /// colorspace, ycbcr_enc, quantization, xfer_func of the OUTPUT format (the CAPTURE format repeats them).
+    csp: [u32; 4],
     drv: &'static dyn M2mDriver,
     out: Queue,
     cap: Queue,
@@ -422,7 +424,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             let sd = if drv.streaming() { match drv.open_stream() { Ok(s) => Some(s), Err(e) => return reply(e as i64) } } else { None };
             let mut c = Ctx {
                 sd, reconf: None,
-                open, dev, prio: 2, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
+                open, dev, prio: 2, csp: [3, 0, 0, 0], drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
                 compose: None, running: None, job_seq: 0,
@@ -801,10 +803,10 @@ pub(crate) fn job_done(open: u32, job: u32, ok: bool) {
 
 // ── ioctls ──────────────────────────────────────────────────────────────────
 
-fn fmt_write(b: &mut [u8], q: &Queue, cap: bool) {
+fn fmt_write(b: &mut [u8], q: &Queue, cap: bool, csp: &[u32; 4]) {
     for x in &mut b[8..] { *x = 0; }
     let _ = cap;
-    let cs = 3; // REC709 on both queues: a decoder's CAPTURE colorspace follows its OUTPUT
+    let cs = csp[0];
     p32(b, 8, q.w);
     p32(b, 12, q.h);
     p32(b, 16, q.fourcc);
@@ -816,10 +818,16 @@ fn fmt_write(b: &mut [u8], q: &Queue, cap: bool) {
             p32(b, 32 + 20 * k, q.bpl);
         }
         b[188] = q.nplanes as u8;
+        b[190] = csp[1] as u8;
+        b[191] = csp[2] as u8;
+        b[192] = csp[3] as u8;
     } else {
         p32(b, 24, q.bpl);
         p32(b, 28, q.size);
         p32(b, 32, cs);
+        p32(b, 44, csp[1]);
+        p32(b, 48, csp[2]);
+        p32(b, 52, csp[3]);
     }
 }
 
@@ -968,7 +976,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let Some((out, mp)) = which(g32(&b, 0)) else { return EINVAL };
             if cmd == VIDIOC_G_FMT {
                 c.q(out).mp = mp;
-                fmt_write(&mut b, c.q(out), !out);
+                let csp = c.csp;
+                fmt_write(&mut b, c.q(out), !out, &csp);
                 return wr(arg, &b);
             }
             let (w, h, _fc, _) = fmt_read(&b, mp);
@@ -977,7 +986,12 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             // The result is what the device would accept; TRY leaves the context alone.
             let mut t = Queue::new(0);
             t.mp = mp;
+            let mut csp = c.csp;
             if out {
+                // The application describes the coded stream's colour; the CAPTURE format repeats it.
+                csp = if mp { [g32(&b, 24), b[190] as u32, b[191] as u32, b[192] as u32] } else { [g32(&b, 32), g32(&b, 44), g32(&b, 48), g32(&b, 52)] };
+                if csp[0] == 0 { csp[0] = 3; }
+                if cmd == VIDIOC_S_FMT { c.csp = csp; }
                 let (w, h) = (clamp_dim(w), clamp_dim(h));
                 t.fourcc = c.drv.coded_fourcc();
                 t.w = w; t.h = h; t.bpl = 0; t.size = c.drv.out_size(w, h);
@@ -993,7 +1007,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 (t.size, t.size2, t.nplanes) = split_planes(fcc, bpl, ah, size);
                 if cmd == VIDIOC_S_FMT { c.cap.mp = mp; c.cap.fourcc = fcc; c.set_cap_dims(); }
             }
-            fmt_write(&mut b, &t, !out);
+            fmt_write(&mut b, &t, !out, &csp);
             wr(arg, &b)
         }
         VIDIOC_REQBUFS | VIDIOC_CREATE_BUFS => {
@@ -1422,7 +1436,7 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
                     if size % d.elem_size != 0 || size / d.elem_size > d.max as u32 { return fail(&mut h, ERANGE); }
                 } else if size < d.elem_size { p32(&mut arr, o + 4, d.elem_size); let _ = wr(ptr, &arr); return fail(&mut h, ENOSPC); }
                 let v = match rd_vec(up, n as usize) { Ok(v) => v, Err(e) => return e };
-                if d.flags & 0x4 != 0 && set { return fail(&mut h, EACCES); }
+                if d.flags & 0x4 != 0 && set { p32(&mut h, 8, count as u32); let _ = wr(arg, &h[..]); return EACCES; }
                 updates.push((id, v));
             }
         } else {
@@ -1431,7 +1445,7 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
                 let v = if which_ == WHICH_DEF_VAL { (d.def as i32).to_le_bytes().to_vec() } else { c.ctrl_val(id).unwrap_or_default() };
                 p32(&mut arr, o + 12, g32(&v, 0));
             } else {
-                if d.flags & 0x4 != 0 && set { return fail(&mut h, EACCES); }
+                if d.flags & 0x4 != 0 && set { p32(&mut h, 8, count as u32); let _ = wr(arg, &h[..]); return EACCES; }
                 if val < d.min || val > d.max { return fail(&mut h, ERANGE); }
                 updates.push((id, (val as i32).to_le_bytes().to_vec()));
             }
