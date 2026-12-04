@@ -1085,7 +1085,7 @@ static void test_userptr(void) {
     unsigned olen = pl[0].length, clen = 64 * 48 * 3 / 2;
     uint8_t *ob = calloc(1, olen), *cb0 = calloc(1, clen + 64), *cb1 = calloc(1, clen + 64);
     CHECK(ob && cb0 && cb1, "malloc user buffers");
-    if (!ob || !cb0 || !cb1) { close(a); return; }
+    if (!ob || !cb0 || !cb1 || olen < 16) { close(a); return; }
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, cb0, 100, 0, &b) < 0 && errno == EINVAL, "QBUF with a too short length -> EINVAL");
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, NULL, clen, 0, &b) < 0 && errno == EINVAL, "QBUF with a NULL pointer -> EINVAL");
     CHECK(up_buf(a, VIDIOC_QBUF, CAPMP, 0, (void *)8, clen, 0, &b) < 0 && errno == EFAULT, "QBUF with a bad pointer -> EFAULT");
@@ -1401,6 +1401,27 @@ static void test_sysfs(void) {
     CHECK(dir_has("/sys/dev/char", "81:10") && dir_has("/sys/dev/char", "81:13") && dir_has("/sys/dev/char", "239:0"), "/sys/dev/char lists the nodes");
     CHECK(dir_has("/sys/class/video4linux", "video10") && dir_has("/sys/class/video4linux", "video13") && !dir_has("/sys/class/video4linux", "video0"), "/sys/class/video4linux lists the vdec-test nodes");
     CHECK(dir_has("/sys/class/media", "media0"), "/sys/class/media lists media0");
+    CHECK(dir_has("/sys/class/media", "media1") && dir_has("/sys/class/media", "media3") && dir_has("/sys/class/media", "media4"), "/sys/class/media lists the per-driver media1/3/4");
+    // Every video node pairs with a media device of the same bus_info (what v4l2-compliance uses to find it).
+    static const struct { const char *vid, *med; unsigned vminor; } pair[] = {
+        { "/dev/video10", "/dev/media1", 10 }, { "/dev/video11", "/dev/media0", 11 },
+        { "/dev/video12", "/dev/media3", 12 }, { "/dev/video13", "/dev/media4", 13 } };
+    for (unsigned k = 0; k < 4; k++) {
+        int vf = open(pair[k].vid, O_RDWR), mf = open(pair[k].med, O_RDWR);
+        struct v4l2_capability cap;
+        struct media_device_info mi;
+        memset(&cap, 0, sizeof cap); memset(&mi, 0, sizeof mi);
+        int ok = vf >= 0 && mf >= 0 && ioc(vf, VIDIOC_QUERYCAP, &cap) == 0 && ioc(mf, MEDIA_IOC_DEVICE_INFO, &mi) == 0;
+        CHECK(ok && !strcmp((char *)cap.bus_info, mi.bus_info), "%s and %s share bus_info '%s'", pair[k].vid, pair[k].med, ok ? mi.bus_info : "?");
+        struct media_v2_topology t;
+        struct media_v2_interface itf[1];
+        memset(&t, 0, sizeof t); memset(itf, 0, sizeof itf);
+        t.num_interfaces = 1; t.ptr_interfaces = (uintptr_t)itf;
+        CHECK(mf >= 0 && ioc(mf, MEDIA_IOC_G_TOPOLOGY, &t) == 0 && itf[0].devnode.minor == pair[k].vminor, "%s topology interface is video%u", pair[k].med, pair[k].vminor);
+        if (vf >= 0) close(vf);
+        if (mf >= 0) close(mf);
+    }
+    CHECK(slurp("/sys/class/media/media4/dev", buf, sizeof buf) > 0 && !strcmp(buf, "239:4\n"), "media4/dev");
     CHECK(access("/sys/dev/char/81:99", F_OK) < 0 && errno == ENOENT, "no such node -> ENOENT");
     CHECK(access("/sys/class/video4linux/video99", F_OK) < 0 && errno == ENOENT, "video99 -> ENOENT");
 }

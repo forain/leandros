@@ -12,6 +12,7 @@
 //!   7  /dev/video20    rpi-hevc-stateful, Pi 5 HEVC stateful decoder (`hevc_stateful.rs`, CONFIG_RPI_HEVC)
 //!   8  /dev/video12    vdec-test through the streaming-decoder hook
 //!   9  /dev/video13    vdec-test with asynchronous job completion (`job_done`)
+//!  10  /dev/media1    media controller of video10  (11: /dev/media3 of video12, 12: /dev/media4 of video13)
 //!   4  request fds     MEDIA_IOC_REQUEST_ALLOC hands out opens of this
 //!                      hidden node (`/dev/media-request`), one request each
 //!
@@ -63,6 +64,11 @@ pub(super) const DEV_HEVC_SF: u32 = 7;
 pub(super) const DEV_VDEC_SS: u32 = 8;
 /// /dev/video13, vdec-test whose jobs complete later through `m2m::job_done`.
 pub(super) const DEV_VDEC_AS: u32 = 9;
+/// Media controllers of the other vdec-test nodes (one per driver, as Linux has one media device per decoder driver):
+/// /dev/media1 -> video10, /dev/media3 -> video12, /dev/media4 -> video13 (media0 -> video11, media2 -> rpi-hevc-dec).
+pub(super) const DEV_MEDIA_SF: u32 = 10;
+pub(super) const DEV_MEDIA_SS: u32 = 11;
+pub(super) const DEV_MEDIA_AS: u32 = 12;
 
 pub(super) const VFS_OPEN: u64 = 0x10;
 pub(super) const VFS_CLOSE: u64 = 0x13;
@@ -113,10 +119,20 @@ pub(super) fn register_node(path: &'static str, dev_id: u32, major: u32, minor: 
     // The hidden request node has no sysfs entry; every other node shows up in
     // /sys/class/{video4linux,media} and /sys/dev/char/<major>:<minor>.
     if dev_id == DEV_REQ { return; }
+    sysfs_add(dev_id, major, minor);
+}
+
+/// Show a node in /sys/class/{video4linux,media} and /sys/dev/char (the UVC node only while a camera exists).
+pub(super) fn sysfs_add(dev_id: u32, major: u32, minor: u32) {
     let mut n = NODES.lock();
     if n.iter().any(|x| x.1 == major && x.2 == minor) { return; }
     n.push((dev_id, major, minor));
     if n.len() == 1 { vfs::sysv4l::set_ops(&SYSV4L_OPS); }
+}
+
+/// Drop a node's sysfs entries (its device went away).
+pub(super) fn sysfs_del(major: u32, minor: u32) {
+    NODES.lock().retain(|x| !(x.1 == major && x.2 == minor));
 }
 
 /// (dev_id, major, minor) of the registered nodes, in registration order.
@@ -129,7 +145,8 @@ fn sysv4l_node(i: usize) -> Option<vfs::sysv4l::Node> {
     let media = major == MEDIA_MAJOR;
     let mut node = vfs::sysv4l::Node { media, minor, name: [0; vfs::sysv4l::NAME_MAX], name_len: 0 };
     if !media {
-        let card = m2m::card_of(dev).unwrap_or("video");
+        let card = if dev == DEV_CAM { camera::card_string().unwrap_or_else(|| alloc::string::String::from("UVC Camera")) }
+                   else { alloc::string::String::from(m2m::card_of(dev).unwrap_or("video")) };
         let k = card.len().min(vfs::sysv4l::NAME_MAX - 1);
         node.name[..k].copy_from_slice(&card.as_bytes()[..k]);
         node.name_len = k;
@@ -204,7 +221,7 @@ fn handle(msg: &Message, caller: u32, target: u32) -> Message {
     match dev {
         DEV_CAM => camera::handle(msg, caller, target),
         DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS | DEV_VDEC_AS => m2m::handle(dev, msg),
-        DEV_MEDIA | DEV_MEDIA_HEVC => media::handle_media(msg),
+        DEV_MEDIA | DEV_MEDIA_HEVC | DEV_MEDIA_SF | DEV_MEDIA_SS | DEV_MEDIA_AS => media::handle_media(msg),
         DEV_REQ => media::handle_request(msg),
         _ => reply(-38),
     }
@@ -228,7 +245,7 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
     let r = match dev_id {
         DEV_CAM if ty == 0x56 => camera::ioctl(pid, fd, if open_id == 0 { u32::MAX } else { open_id }, cmd, arg),
         DEV_VDEC | DEV_VDEC_SL | DEV_HEVC | DEV_HEVC_SF | DEV_VDEC_SS | DEV_VDEC_AS if ty == 0x56 => m2m::ioctl(pid, fd, dev_id, open_id, cmd, arg),
-        DEV_MEDIA | DEV_MEDIA_HEVC if ty == 0x7C => media::ioctl_media(pid, dev_id, cmd, arg),
+        DEV_MEDIA | DEV_MEDIA_HEVC | DEV_MEDIA_SF | DEV_MEDIA_SS | DEV_MEDIA_AS if ty == 0x7C => media::ioctl_media(pid, dev_id, cmd, arg),
         DEV_REQ if ty == 0x7C => media::ioctl_request(open_id, cmd),
         _ => return None,
     };
