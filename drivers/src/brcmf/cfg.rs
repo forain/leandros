@@ -548,7 +548,7 @@ impl JoinOpts {
                 ("akm", "2") => { self.akm = Some(2); true }
                 ("akm", "6") => { self.akm = Some(6); true }
                 ("akm", "8") => { self.akm = Some(8); true }
-                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 128 => { self.sae = n; true } _ => false },
+                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 2048 => { self.sae = n; true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -1292,6 +1292,12 @@ impl<F: Fwil> Brcmf<F> {
     /// The RSN IE of the association request the firmware sent ("assoc_info"
     /// lengths, then "assoc_req_ies"), as Linux brcmf_get_assoc_ies reads it.
     fn assoc_req_rsn(&mut self) -> Result<Vec<u8>, alloc::string::String> {
+        let b = self.assoc_req_ies()?;
+        find_rsn_ie(&b).map(|i| i.to_vec()).ok_or_else(|| alloc::format!("no RSN IE in {} bytes", b.len()))
+    }
+
+    /// The information elements of the firmware's last association request.
+    fn assoc_req_ies(&mut self) -> Result<Vec<u8>, alloc::string::String> {
         // Linux queries with WL_ASSOC_INFO_MAX (512); a short buffer makes the
         // firmware answer BCME_BUFTOOSHORT on every join.
         let mut li = alloc::vec![0u8; 512];
@@ -1305,9 +1311,7 @@ impl<F: Fwil> Brcmf<F> {
         // Usually the IEs start at 0 (SSID first); some builds keep the fixed
         // fields (capability + listen interval, + current AP for reassoc).
         for off in [0usize, 4, 10] {
-            if b.get(off) == Some(&0) {
-                if let Some(ie) = find_rsn_ie(&b[off..]) { return Ok(ie.to_vec()); }
-            }
+            if b.get(off) == Some(&0) && find_rsn_ie(&b[off..]).is_some() { return Ok(b[off..].to_vec()); }
         }
         Err(alloc::format!("no RSN IE in {} bytes", req_len))
     }
@@ -1336,7 +1340,7 @@ impl<F: Fwil> Brcmf<F> {
             let _ = self.step("iovar pmkid_info (flush)", r);
         }
         // H2E when the AP's RSNXE says so; then the station's RSNXE goes into the association request.
-        self.sae_h2e = self.bss_for(req).map(|b| crate::wifi_frame::rsnx_h2e(&b.ies)).unwrap_or(false);
+        self.sae_h2e = self.opts.sae & 1024 == 0 && self.bss_for(req).map(|b| crate::wifi_frame::rsnx_h2e(&b.ies)).unwrap_or(false);
         let _ = self.fw.iovar_set("vndr_ie", &vndr_ie_params("del", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
         if self.sae_h2e {
             let r = self.fw.iovar_set("vndr_ie", &vndr_ie_params("add", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
@@ -1351,8 +1355,10 @@ impl<F: Fwil> Brcmf<F> {
             let r = self.fw.iovar_set("event_msgs", &m);
             let _ = self.step("iovar event_msgs (64 bytes)", r);
         }
+        let mut wie = ie.clone();
+        if self.sae_h2e && x & 128 != 0 { wie.extend_from_slice(&STA_RSNXE_H2E); }
         if x & 32 == 0 {
-            let r = self.fw.iovar_set("wpaie", &ie);
+            let r = self.fw.iovar_set("wpaie", &wie);
             let _ = self.step("iovar wpaie (RSN SAE AKM 8)", r);
         }
         let wa = if x & 8 != 0 { WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK } else { WPA3_AUTH_SAE_PSK };
@@ -1437,7 +1443,9 @@ impl<F: Fwil> Brcmf<F> {
                 if let Some(h) = self.host.as_mut() { h.pmk = pmk.0; h.rsn_ie = ie.clone(); }
                 self.pmksa_put(bssid, pmkid, pmk.0);
                 self.rsn.assoc_ours = hex(&ie);
-                let r = self.fw.iovar_set("wpaie", &ie);
+                let mut wie = ie.clone();
+                if self.sae_h2e && self.opts.sae & 128 != 0 { wie.extend_from_slice(&STA_RSNXE_H2E); }
+                let r = self.fw.iovar_set("wpaie", &wie);
                 let _ = self.step("iovar wpaie (with PMKID)", r);
                 let r = self.fw.iovar_set("auth_status", &auth_status(EXTAUTH_SUCCESS, bssid, &req.ssid, &pmkid));
                 self.step("iovar auth_status (success)", r).map_err(JoinFail::Fw)
@@ -1576,6 +1584,18 @@ impl<F: Fwil> Brcmf<F> {
                 let mut sup = crate::wifi_crypto::Supplicant::new(h.pmk, self.mac, h.ap, ie, snonce);
                 sup.set_akm(akm);
                 sup.set_group_tkip(h.group_tkip);
+                if self.sae_h2e {
+                    // Message 2 repeats the association request's RSNXE; take what the firmware sent
+                    // (knob sae=256: our own f4 01 20; sae=512: none).
+                    let ids = self.assoc_req_ies().ok();
+                    if let Some(i) = ids.as_ref() { self.log(&alloc::format!("join: association request elements {}", ie_list(i))); }
+                    let fw_x = ids.as_ref().and_then(|i| crate::wifi_crypto::find_element(i, 244).map(|x| x.to_vec()));
+                    let own_x = if self.opts.sae & 256 != 0 { Some(STA_RSNXE_H2E.to_vec()) } else if self.opts.sae & 512 != 0 { None } else { fw_x };
+                    let ap_ies = self.last_bss.iter().find(|b| b.bssid == h.ap)
+                        .and_then(|b| crate::wifi_crypto::find_element(&b.ies, 48).map(|r| (r.to_vec(), crate::wifi_crypto::find_element(&b.ies, 244).map(|x| x.to_vec()))));
+                    self.log(&alloc::format!("join: message 2 RSNXE {}", own_x.as_ref().map(|x| hex(x)).unwrap_or_else(|| "none".into())));
+                    if let Some((r, ax)) = ap_ies { sup.set_ap_ies(r, ax, own_x); }
+                }
                 h.sup = Some(sup);
             }
             if let Some(k) = crate::wifi_crypto::parse_eapol_key(&f[14..]) {
@@ -2018,4 +2038,16 @@ mod dp_tests {
         assert_eq!(parse_dp("seq=4.9 dp rx yield"), Some((Some(DP_RX), Some(true))));
         assert_eq!(parse_dp("seq=5.1 diag"), None);
     }
+}
+
+/// "id:len" of each element, for logs.
+fn ie_list(b: &[u8]) -> alloc::string::String {
+    let mut o = alloc::string::String::new();
+    let mut i = 0;
+    while i + 2 <= b.len() {
+        let n = b[i + 1] as usize;
+        o.push_str(&alloc::format!("{}:{} ", b[i], n));
+        i += 2 + n;
+    }
+    o
 }
