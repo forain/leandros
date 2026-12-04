@@ -102,8 +102,9 @@ fn has_pid_line(text: &[u8], pid: u32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     if argc > 1 && arg(argv, 1) == b"--argv-child" { return argv_child(argc as usize, argv); }
+    if argc > 1 && arg(argv, 1) == b"--env-child" { return env_child(envp); }
     let me = l::getpid();
     let mine = comm_path(me);
     let mut b = [0u8; 32];
@@ -257,6 +258,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     // setproctitle, kernel threads), the controlling tty (tty_nr, default ps)
     test_threads(me);
     test_argv();
+    test_bigenv();
     test_tty(me);
     // 8. lane procfix
     test_accounting();
@@ -595,6 +597,87 @@ unsafe fn argv_child(argc: usize, argv: *const *const u8) -> i32 {
     *start.add(long.len()) = 0;
     step(b'3');
     0
+}
+
+const BIGENV_N: usize = 30;
+const BIGENV_LEN: usize = 40;
+
+/// Variable `i` of the big environment: `ENVDIAG_NN=` padded with letters to 40 bytes.
+fn bigenv_var(i: usize, out: &mut [u8; BIGENV_LEN + 1]) {
+    let h = b"ENVDIAG_";
+    out[..8].copy_from_slice(h);
+    out[8] = b'0' + (i / 10) as u8;
+    out[9] = b'0' + (i % 10) as u8;
+    out[10] = b'=';
+    for k in 11..BIGENV_LEN { out[k] = b'a' + ((i + k) % 26) as u8; }
+    out[BIGENV_LEN] = 0;
+}
+
+/// `pstest --env-child`: compares its own envp with /proc/self/environ,
+/// reports 'Y'/'N' on fd 3, then waits on fd 4 so the parent can read
+/// /proc/<pid>/environ.
+unsafe fn env_child(envp: *const *const u8) -> i32 {
+    let mut want = [0u8; BIGENV_N * (BIGENV_LEN + 1)];
+    let mut w = 0;
+    let mut n = 0;
+    while !(*envp.add(n)).is_null() {
+        let mut k = 0;
+        while *(*envp.add(n)).add(k) != 0 { want[w] = *(*envp.add(n)).add(k); w += 1; k += 1; if w >= want.len() { break; } }
+        if w >= want.len() { break; }
+        want[w] = 0; w += 1; n += 1;
+    }
+    let mut b = [0u8; 4096];
+    let got = read_file(b"/proc/self/environ", &mut b).unwrap_or(0);
+    let ok = n == BIGENV_N && got == w && b[..got] == want[..w];
+    sayln!("  env-child: envp {} vars {} bytes, /proc/self/environ {} bytes", n, w, got);
+    let _ = sys_write(3, if ok { b"Y" } else { b"N" });
+    let mut x = [0u8; 1];
+    let _ = sys_read(4, &mut x);
+    0
+}
+
+unsafe fn test_bigenv() {
+    let mut up = [0i32; 2];
+    let mut down = [0i32; 2];
+    l::pipe(up.as_mut_ptr());
+    l::pipe(down.as_mut_ptr());
+    let mut vars = [[0u8; BIGENV_LEN + 1]; BIGENV_N];
+    let mut want = [0u8; BIGENV_N * (BIGENV_LEN + 1)];
+    for i in 0..BIGENV_N {
+        bigenv_var(i, &mut vars[i]);
+        want[i * (BIGENV_LEN + 1)..(i + 1) * (BIGENV_LEN + 1)].copy_from_slice(&vars[i]);
+    }
+    let child = l::fork();
+    if child == 0 {
+        l::dup3(up[1], 20, 0);
+        l::dup3(down[0], 21, 0);
+        for fd in [up[0], up[1], down[0], down[1]] { l::close(fd); }
+        l::dup3(20, 3, 0);
+        l::dup3(21, 4, 0);
+        l::close(20);
+        l::close(21);
+        let argv: [*const u8; 3] = [b"pstest\0".as_ptr(), b"--env-child\0".as_ptr(), core::ptr::null()];
+        let mut envp: [*const u8; BIGENV_N + 1] = [core::ptr::null(); BIGENV_N + 1];
+        for i in 0..BIGENV_N { envp[i] = vars[i].as_ptr(); }
+        l::execve(b"/bin/pstest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        l::exit(127);
+    }
+    l::close(up[1]);
+    l::close(down[0]);
+    let mut r = [0u8; 1];
+    let got = sys_read(up[0], &mut r) == Ok(1);
+    check(got && r[0] == b'Y', "big environ: child's envp equals its /proc/self/environ");
+    let mut ep = Buf::<48>::new();
+    let _ = write!(ep, "/proc/{}/environ", child);
+    let mut b = [0u8; 4096];
+    let n = read_file(ep.bytes(), &mut b).unwrap_or(0);
+    sayln!("  big environ read by parent: {} of {} bytes", n, want.len());
+    check(n == want.len() && b[..n] == want[..], "big environ: /proc/<pid>/environ holds all 30 variables");
+    let _ = sys_write(down[1], b"g");
+    let mut st = 0;
+    l::wait4(child, &mut st, 0, core::ptr::null_mut());
+    l::close(up[0]);
+    l::close(down[1]);
 }
 
 const ARGV_ENV: &[u8] = b"PSTEST_ENV=some value";
