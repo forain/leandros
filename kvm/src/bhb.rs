@@ -68,3 +68,49 @@ pub fn select(midr: u64, isar2: u64, pfr0: u64, mmfr1: u64, smc_wa3: bool) -> Mi
     if smc_wa3 { return Mitigation::Smc; }
     Mitigation::Unmitigated
 }
+
+/// Packed per-CPU word handed to `kvm_enter_raw`: bits 0..8 mode, bits 8..24 loop count,
+/// bit 24 set for an affected core with no mitigation (`Unmitigated`, mode 0).
+pub const WORD_UNINIT: u32 = u32::MAX;
+const WORD_UNMITIGATED: u32 = 1 << 24;
+
+pub fn pack(m: Mitigation) -> u32 {
+    let base = m.mode() | (m.loop_k().min(0xffff) << 8);
+    if m == Mitigation::Unmitigated { base | WORD_UNMITIGATED } else { base }
+}
+
+pub fn unpack(w: u32) -> Mitigation {
+    match w & 0xff {
+        MODE_LOOP => Mitigation::Loop((w >> 8) & 0xffff),
+        MODE_CLRBHB => Mitigation::Clrbhb,
+        MODE_SMC => Mitigation::Smc,
+        _ if w & WORD_UNMITIGATED != 0 => Mitigation::Unmitigated,
+        _ => Mitigation::None,
+    }
+}
+
+/// Per-CPU choice (big.LITTLE: each core class gets its own mitigation). Each CPU selects
+/// from its own ID registers the first time it enters a guest.
+pub struct PerCpu<const N: usize> {
+    words: [core::sync::atomic::AtomicU32; N],
+}
+
+impl<const N: usize> PerCpu<N> {
+    #[allow(clippy::declare_interior_mutable_const)]
+    pub const fn new() -> Self {
+        const U: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(WORD_UNINIT);
+        PerCpu { words: [U; N] }
+    }
+
+    /// Mitigation for `cpu`; `select_here` runs once per CPU (on that CPU) and the result is
+    /// returned with `true` when this call made the choice. Out-of-range CPUs are not cached.
+    pub fn get(&self, cpu: usize, select_here: impl FnOnce() -> Mitigation) -> (Mitigation, bool) {
+        use core::sync::atomic::Ordering::*;
+        if cpu >= N { return (select_here(), false); }
+        let w = self.words[cpu].load(Acquire);
+        if w != WORD_UNINIT { return (unpack(w), false); }
+        let m = select_here();
+        self.words[cpu].store(pack(m), Release);
+        (m, true)
+    }
+}
