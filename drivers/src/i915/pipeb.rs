@@ -556,7 +556,7 @@ fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms
 pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
     let mut g = SIM.lock();
     let st = g.as_mut()?;
-    let mut reqs = Vec::new();
+    let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
         if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
@@ -695,7 +695,7 @@ pub(super) fn real_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let hw = KHw { m };
     let g = Guard::new(&hw);
     let x = EXT.lock();
-    let mut reqs = Vec::new();
+    let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
         // Lit as asked (the greeter's pipe, the session's identical commit, a new MODE_ID
