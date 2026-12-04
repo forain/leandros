@@ -345,6 +345,55 @@ mod tests {
         assert_eq!((moved, adv.refill[0], r.played), (2048, (0, 2048), 2048));
     }
 
+    #[test]
+    fn meter_start_up_glitch_before_the_mark_is_excluded() {
+        // A half-ring jump (ambiguous lap) during the skip window is part of the transient.
+        let mut m = RateMeter::new();
+        m.sample(Some(0), 0);
+        m.sample(Some(RING_BYTES / 2), (RING_BYTES / 2 / PERIOD_BYTES) as u64);
+        m.mark();
+        let mut u = RING_BYTES as u64 / 2;
+        for i in 1..=60u64 {
+            u += 192; // 384 B/ms at 500 us
+            m.sample(Some((u % RING_BYTES as u64) as usize), u / PERIOD_BYTES as u64);
+            let _ = i;
+        }
+        assert!(m.verdict(30_000, 48_000), "bad-before-mark must not poison the window");
+    }
+
+    #[test]
+    fn meter_lost_position_before_the_mark_is_excluded_and_after_it_still_fails() {
+        let mut m = RateMeter::new();
+        m.sample(Some(0), 0);
+        m.sample(Some(RING_BYTES / 2 + 1), 0);
+        m.sample(None, 0);
+        m.mark();
+        m.sample(None, 0);
+        assert!(!m.verdict(30_000, 48_000), "a lost position after the mark still fails");
+    }
+
+    #[test]
+    fn meter_half_ring_step_after_the_mark_still_fails() {
+        let mut m = RateMeter::new();
+        m.sample(Some(0), 0);
+        m.mark();
+        m.sample(Some(RING_BYTES / 2), 0);
+        assert!(!m.verdict(30_000, 48_000));
+    }
+
+    #[test]
+    fn setup_intact_unreadable_registers_are_not_a_lost_setup() {
+        let (n, cts) = (6144u32, 148_500u32);
+        let (crp, c0) = (crp_cfg(n), cts);
+        let (apc, mai) = (audio_packet_config(3), mai_config(3));
+        // Dead bus / gated block: every readback is all ones. No evidence of a re-train.
+        assert!(setup_intact(!0, !0, !0, !0, n, cts, 3), "all-ones readback falls back to intact");
+        // One unreadable register falls back; a readable wrong one still fails.
+        assert!(setup_intact(crp, c0, !0, mai, n, cts, 3), "unreadable APC");
+        assert!(!setup_intact(0, c0, !0, mai, n, cts, 3), "readable CRP cleared still fails");
+        assert!(!setup_intact(crp, 0, apc, !0, n, cts, 3), "readable CTS lost still fails");
+    }
+
     // ----- setup_intact (firmware re-train beyond N) -----
 
     #[test]
@@ -362,28 +411,50 @@ mod tests {
 
     // ----- InfoframeRetry -----
 
+    const T0: u64 = 5_000_000_000;
+
     #[test]
     fn infoframe_retry_never_blocks_and_logs_once() {
         let mut r = InfoframeRetry::new();
-        assert_eq!(r.tick(false), InfoframeStep::Nothing, "nothing owed");
-        assert!(r.defer(), "first deferral is logged");
+        assert_eq!(r.tick(T0, false), InfoframeStep::Nothing, "nothing owed");
+        assert!(r.defer(T0), "first deferral is logged");
         assert!(r.is_pending());
-        assert!(!{ r.done(); r.defer() }, "later deferrals are not");
-        assert_eq!(r.tick(true), InfoframeStep::Disable, "stop the slot first");
-        assert_eq!(r.tick(true), InfoframeStep::Nothing, "still busy: wait for a later tick");
-        assert_eq!(r.tick(false), InfoframeStep::Write, "idle: rewrite and re-enable");
+        assert!(!{ r.done(); r.defer(T0) }, "later deferrals are not");
+        assert_eq!(r.tick(T0, true), InfoframeStep::Disable, "stop the slot first");
+        assert_eq!(r.tick(T0 + MS, true), InfoframeStep::Nothing, "still busy: wait for a later tick");
+        assert_eq!(r.tick(T0 + 2 * MS, false), InfoframeStep::Write, "idle: rewrite and re-enable");
         assert!(!r.is_pending());
-        assert_eq!(r.tick(false), InfoframeStep::Nothing);
+        assert_eq!(r.tick(T0 + 3 * MS, false), InfoframeStep::Nothing);
     }
 
     #[test]
     fn infoframe_retry_gives_up_and_re_enables_the_old_frame() {
         let mut r = InfoframeRetry::new();
-        r.defer();
-        assert_eq!(r.tick(true), InfoframeStep::Disable);
-        for _ in 0..INFOFRAME_RETRY_TICKS - 1 { assert_eq!(r.tick(true), InfoframeStep::Nothing); }
-        assert_eq!(r.tick(true), InfoframeStep::GiveUp);
+        r.defer(T0);
+        assert_eq!(r.tick(T0, true), InfoframeStep::Disable);
+        assert_eq!(r.tick(T0 + INFOFRAME_RETRY_NS - 1, true), InfoframeStep::Nothing);
+        assert_eq!(r.tick(T0 + INFOFRAME_RETRY_NS, true), InfoframeStep::GiveUp);
         assert!(!r.is_pending());
+    }
+
+    #[test]
+    fn infoframe_retry_deadline_is_wall_clock_not_tick_count() {
+        // A burst of ticks (a hot update loop) must not exhaust the budget early.
+        let mut r = InfoframeRetry::new();
+        r.defer(T0);
+        assert_eq!(r.tick(T0, true), InfoframeStep::Disable);
+        for _ in 0..10_000 { assert_eq!(r.tick(T0 + MS, true), InfoframeStep::Nothing); }
+        // A single late tick (a slow timer) after the deadline gives up at once.
+        assert_eq!(r.tick(T0 + 10 * INFOFRAME_RETRY_NS, true), InfoframeStep::GiveUp);
+    }
+
+    #[test]
+    fn infoframe_retry_deadline_runs_from_the_deferral_not_from_the_disable() {
+        let mut r = InfoframeRetry::new();
+        r.defer(T0);
+        // The first tick arrives late: the deadline already passed while nothing ran.
+        assert_eq!(r.tick(T0 + 2 * INFOFRAME_RETRY_NS, true), InfoframeStep::Disable);
+        assert_eq!(r.tick(T0 + 2 * INFOFRAME_RETRY_NS + MS, true), InfoframeStep::GiveUp);
     }
 
     // ----- StallPolicy (wall clock) -----
