@@ -325,6 +325,8 @@ el2_drop_mmu_on:
     // E2H-kept drop below (no stub).
     mrs     x5, hcr_el2
     tbz     x5, #34, el2_mmuon_keep
+    mrs     x5, S3_4_C2_C0_2        // TCR_EL2
+    tbnz    x5, #59, el2_mmuon_keep // DS (LPA2): descriptor formats differ, keep Limine's regime
     adrp    x0, KERNEL_ADDR_REQUEST
     add     x0, x0, :lo12:KERNEL_ADDR_REQUEST
     ldr     x1, [x0, #40]
@@ -398,6 +400,8 @@ el2_drop_mmu_on:
     add     x4, x4, x10
     str     x4, [x17, x6, lsl #3]   // the next GiB too (image may straddle)
     dsb     ishst
+    mrs     x21, S3_4_C2_C0_0       // keep Limine's TTBR0_EL2/TCR_EL2 for el2_mmuon_fail
+    mrs     x22, S3_4_C2_C0_2
     add     x4, x16, x2             // L0 physical
     msr     S3_4_C2_C0_0, x4        // TTBR0_EL2
     mrs     x4, S3_4_C2_C0_2        // TCR_EL2: low half = 48-bit VA, 4K, WB, inner-shareable, walks on
@@ -422,12 +426,25 @@ el2_drop_mmu_on:
     add     x10, x10, #4096
     cmp     x10, x9
     b.ls    1b
+    // Clean+invalidate the stub-flag line through its virtual alias, so a dirty
+    // line loaded by Limine cannot be evicted over the physical store later.
+    adrp    x4, el2_stub_present
+    add     x4, x4, :lo12:el2_stub_present
+    dc      civac, x4
     mov     x14, #1
     dsb     sy
     isb
     br      x12
 
 el2_mmuon_fail:
+    // The probe failed after TTBR0_EL2/TCR_EL2 were rewritten: put Limine's
+    // back before the keep path copies them to the EL12 aliases.
+    msr     S3_4_C2_C0_0, x21
+    msr     S3_4_C2_C0_2, x22
+    isb
+    tlbi    alle2
+    dsb     nsh
+    isb
 el2_mmuon_keep:
     // Let EL1 read the physical/virtual counter without trapping to EL2,
     // otherwise the timer init later faults into nonexistent EL2 vectors.
