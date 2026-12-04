@@ -301,7 +301,13 @@ pub unsafe fn test_cpu_time_timers() -> bool {
     let others = ok && vt_after_sleep == 0 && prof_rem_us > 0 && prof_rem_us <= 60_000
         && prof_after_sleep == 0 && bad_which;
     let budgets = vt_after_burn == 1 && prof_after_burn == 1 && cpu_case;
-    if others && !budgets && cpu_case_no_early && stall_ns >= 20_000_000 {
+    // The canary child is an ordinary (not real-time) process: the guest could time-slice it
+    // against the burner on a 1-2 vCPU guest and fake a "stall". Only with a vCPU for each of
+    // burner + canary + the shell/harness (>= 3 online) is a gap host steal.
+    let mut cbuf = [0u8; 16384];
+    let cn = read_file(b"/proc/cpuinfo\0", &mut cbuf);
+    let ncpu = cbuf[..cn].windows(10).filter(|w| *w == b"processor\t").count();
+    if others && !budgets && cpu_case_no_early && ncpu >= 3 && stall_ns >= 20_000_000 {
         print_kv(b"  host_delayed_stall_ms=\0", (stall_ns / 1_000_000) as u64);
         let msg = b"cpu_time_timers: HOST-DELAYED (CPU-time budget missed while the canary saw a vCPU stall)\n";
         write(1, msg.as_ptr(), msg.len());
