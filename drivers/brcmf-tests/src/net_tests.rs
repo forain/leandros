@@ -1279,3 +1279,16 @@ fn vndr_ie_and_pmk_list_layouts() {
     assert_eq!(v.len(), 8 + 4 + 3 + 4 + 5);
     assert_eq!(pmkid_flush_params().len(), 356);
 }
+
+#[test]
+fn join_while_associated_disassociates_first() {
+    let own = [0xb8, 0x27, 0xeb, 1, 2, 3];
+    let pw: &[u8] = b"correct horse battery";
+    let (mut d, _ap, _s) = sae_ap_setup(true, pw, own);
+    d.set_connected_for_test(true); // still associated to another AP
+    let req = JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(pw.to_vec()) };
+    let _ = d.join(req, &mut NoObserver, 300);
+    let di = d.fw.calls.iter().position(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::DISASSOC)).expect("WLC_DISASSOC sent");
+    let ji = d.fw.calls.iter().position(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).unwrap();
+    assert!(di < ji);
+}

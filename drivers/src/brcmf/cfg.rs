@@ -1246,6 +1246,8 @@ impl<F: Fwil> Brcmf<F> {
         parse_ap_rsn(find_rsn_ie(&self.bss_for(req)?.ies)?)
     }
 
+    #[doc(hidden)]
+    pub fn set_connected_for_test(&mut self, v: bool) { self.connected = v; }
     /// Number of host PMKSAs (tests, diagnostics).
     pub fn pmksa_count(&self) -> usize { self.pmksa.len() }
     /// The PMKID cached for `bssid`.
@@ -1664,6 +1666,13 @@ impl<F: Fwil> Brcmf<F> {
     }
 
     pub fn join(&mut self, req: JoinReq, obs: &mut dyn JoinObserver, timeout_ms: u64) -> Result<(), JoinFail> {
+        // Joining while still associated elsewhere: the firmware disassociates first and the
+        // SAE exchange is never requested. Leave and let the DISASSOC event pass before the join.
+        if self.connected || self.rx.link_up {
+            let _ = self.disconnect();
+            let _ = self.wait(400, obs, |r| r.down.is_some(), |_, _| {});
+            self.rx.down = None;
+        }
         self.connected = false;
         self.stats.joins += 1;
         let keyed = req.key != Key::Open;
