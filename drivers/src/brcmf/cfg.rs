@@ -843,7 +843,14 @@ impl RxSink for Rx {
                     if was && self.down.is_none() { self.down = Some(Down::LinkLost { reason: e.reason }); }
                 }
             }
-            ev::EXT_AUTH_REQ => { if self.joining { self.ext_auth_req = true; self.ext_peer = e.addr; } }
+            ev::EXT_AUTH_REQ => {
+                if self.joining {
+                    self.ext_auth_req = true;
+                    // brcmf_auth_req_status_le: peer_mac at data[2..8]; Linux rejects data < 60 bytes
+                    // (we keep going with the event's address then).
+                    self.ext_peer = if e.data.len() >= 60 { let mut p = [0u8; 6]; p.copy_from_slice(&e.data[2..8]); p } else { e.addr };
+                }
+            }
             ev::MGMT_FRAME_TXSTATUS => {
                 if e.data.len() >= 4 && self.tx_status.len() < 32 {
                     self.tx_status.push((u32::from_le_bytes([e.data[0], e.data[1], e.data[2], e.data[3]]), e.status));

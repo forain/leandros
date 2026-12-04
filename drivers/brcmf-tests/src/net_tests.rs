@@ -1095,7 +1095,9 @@ fn sae_join_end_to_end_against_scripted_ap() {
     d.fw.on("escan", escan_frames(1, &[e]));
     d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
     let rxf = |frame: Vec<u8>| { let mut x = vec![0u8; 16]; x.extend_from_slice(&frame); evf(ev::EXT_AUTH_FRAME_RX, 0, 0, 0, &x) };
-    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &[])]);
+    // EXT_AUTH_REQ carries brcmf_auth_req_status_le: the peer is data[2..8] (e.addr is not used).
+    let req_data = auth_status(1, AP2, SSID, &[0; 16]);
+    d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
     let apc = ap.clone();
     d.fw.on_iovar = Some(Box::new(move |name, data| {
         if name != "mgmt_frame" { return vec![]; }
@@ -1124,6 +1126,7 @@ fn sae_join_end_to_end_against_scripted_ap() {
     assert_eq!(d.fw.iovar("mfp").map(|v| v.clone()), Some(2u32.to_le_bytes().to_vec()));
     // Event 189 (tx status, packet_id then status 0 = ACK) was consumed for both SAE frames.
     assert_eq!(d.rx.tx_status, vec![(1, 0), (2, 0)]);
+    assert_eq!(d.rx.ext_peer, AP2, "peer from the auth_req struct");
     let st = d.fw.iovar("auth_status").expect("auth_status sent");
     assert_eq!(u16::from_le_bytes([st[0], st[1]]), EXTAUTH_SUCCESS);
     assert_eq!(&st[2..8], &AP);
