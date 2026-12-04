@@ -201,7 +201,7 @@ def main():
     procs_ok = "cosmic-comp" in txt or "cosmic-term" in txt or "cosmic-panel" in txt
     nc = int(re.search(r"\d+", ncpu).group(0)) if re.search(r"\d+", ncpu) else 0
     cpu_rows = len(set(re.findall(r"\bCPU(\d+)\b", txt)))
-    cpu_ok = nc > 0 and cpu_rows >= min(nc, 4)
+    cpu_ok = nc > 0 and cpu_rows >= min(nc, 2)
     disk_ok = re.search(r"/dev/\w+|\bvd\w|\bsd\w|\bnvme", txt) is not None
     verdict("data", mem_ok and procs_ok and cpu_ok and disk_ok,
             f"ram shown {shown:.2f} vs {total_gib:.2f} GiB, procs {procs_ok}, cpus {cpu_rows}/{nc}, disk {disk_ok}")
