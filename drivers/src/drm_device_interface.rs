@@ -3567,6 +3567,21 @@ fn ext_edid_blob(i: usize) -> u32 {
     new
 }
 
+/// `vrr_capable` (Linux semantics: the sink supports variable refresh). Nothing
+/// programs adaptive sync on the hardware yet, so a real EDID never reports
+/// it; `drm.vrrsim=1` simulates a capable sink: the connector's EDID range
+/// (FreeSync VSDB / HF-VSDB / range limits) decides, a sink without one gets
+/// the simulated range (48-144 Hz).
+fn conn_vrr_capable(obj_id: u32) -> u32 {
+    if crate::nvidia_probe::cmdline_opt("drm.vrrsim") != Some(1) { return 0; }
+    let edid = match crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE) {
+        Some(i) => ext_edid(i),
+        None => crate::virtio_gpu::primary_edid(),
+    };
+    let r = edid.as_deref().and_then(crate::edid_vrr::vrr_range).unwrap_or(crate::edid_vrr::SIM_RANGE);
+    (r.max_hz > r.min_hz) as u32
+}
+
 fn edid_blob() -> u32 {
     let id = EDID_BLOB.load(Ordering::Acquire);
     if id != 0 { return id; }
@@ -8309,6 +8324,7 @@ impl DrmDeviceInterface {
             PROP_IN_FENCE_FD => -1i64 as u64,
             PROP_OUT_FENCE_PTR => 0,
             PROP_VRR_ENABLED => CRTC_VRR[crtc_xi(obj_id).unwrap_or(0)].load(Ordering::Relaxed) as u64,
+            PROP_VRR_CAPABLE => conn_vrr_capable(obj_id) as u64,
             PROP_LINK_STATUS => crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE)
                 .map_or(0, |i| crate::gpu_kms::link_is_bad(i) as u64),
             PROP_NON_DESKTOP => 0,
