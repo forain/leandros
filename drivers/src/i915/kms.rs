@@ -621,6 +621,7 @@ fn fb_destroy(token: u32) {
     // A real-vblank flip of (or away from) it still in flight: dropped if
     // not armed yet, waited out if armed (the plane may still read it).
     super::vblank::quiesce(token);
+    super::pipeb::real_fb_destroy(token);
     if ON_SCREEN.load(Ordering::Acquire) == token {
         // Never unbind what the plane is reading: back to the GOP surface,
         // and wait for that flip to latch.

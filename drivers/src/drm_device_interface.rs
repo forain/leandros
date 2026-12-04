@@ -6625,6 +6625,20 @@ fn master_trace(msg: alloc::string::String) {
     unsafe { klog_write_only(line.as_ptr(), line.len()); }
 }
 
+/// A failed extra-pipe check/apply of an atomic commit (TEST_ONLY included): the
+/// errno and the config, rate-limited to 32 lines per boot.
+fn commit_fail_trace(what: &str, e: &DriverError, cfg: &crate::gpu_kms::KmsPipeCfg) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    let mut c = alloc::string::String::new();
+    for (i, e) in cfg.iter().enumerate() {
+        match e { Some((conn, t)) => c.push_str(&alloc::format!(" pipe{}=conn{} {}x{}@{}kHz", i + 2, conn, t.h[0], t.v[0], t.clock_khz)), None => c.push_str(&alloc::format!(" pipe{}=off", i + 2)) }
+    }
+    let line = alloc::format!("drm: atomic commit: extra-pipe {} failed: {:?};{}\n", what, e, c);
+    unsafe { klog_write_only(line.as_ptr(), line.len()); }
+}
+
 /// `DRM_IOCTL_SET_MASTER`.
 fn master_set(open_id: u32) -> Result<usize, DriverError> {
     if open_id == 0 { return Ok(0); }
@@ -8810,7 +8824,7 @@ impl DrmDeviceInterface {
         } else { None };
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.check)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.check)(&pipe_cfg)?; }
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.check)(&pipe_cfg).map_err(|e| { commit_fail_trace("check", &e, &pipe_cfg); e })?; }
         }
         let touch_a = !touch_any_x || a_obj;
 
@@ -8971,7 +8985,7 @@ impl DrmDeviceInterface {
         // Synchronous, no DRM lock held; the driver disables before it enables.
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg)?; }
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg).map_err(|e| { commit_fail_trace("apply", &e, &pipe_cfg); e })?; }
             else {
                 // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
                 for pass in 0..2 {

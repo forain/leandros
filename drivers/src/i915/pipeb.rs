@@ -643,6 +643,32 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
     m.w(base + 0x1A4, 0);
     m.w(base + 0x19C, surf);
+    ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
+}
+
+/// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
+/// black buffer or off).
+static ON_TOKEN: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// `kms::fb_destroy` of `token`: an extra pipe still scanning it goes back to the
+/// black buffer and one frame is waited out, so the slot's PTEs can be zeroed and the
+/// slot reused without the plane reading it (Linux disables the plane in
+/// drm_framebuffer_remove; this keeps the CRTC lit, black).
+pub(super) fn real_fb_destroy(token: u32) {
+    use core::sync::atomic::Ordering::*;
+    for i in 0..2usize {
+        if ON_TOKEN[i].compare_exchange(token, 0, AcqRel, Acquire).is_err() { continue; }
+        let m = super::kms::mmio();
+        if m.va == 0 { continue; }
+        let base = 0x70000 + 0x1000 * (i as u32 + 1);
+        // The plane's current extent: stride (64 B units) x height lines.
+        let (stride, size) = (m.r(base + 0x188) as u64 * 64, m.r(base + 0x190));
+        let h = ((size >> 16) & 0x1FFF) as u64 + 1;
+        let Some(surf) = black_surf(stride * h) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
+        m.w(base + 0x19C, surf);
+        crate::kenv::sched::kthread::msleep(40);
+        ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);
+    }
 }
 
 fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
@@ -694,7 +720,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let mut cur = REAL_CUR.lock();
     for pipe in 0..2 {
         let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
-        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; }
+        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
     }
     for pipe in 0..2 {
         let Some((conn, t)) = cfg[pipe] else { continue };
@@ -704,7 +730,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
         let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
         match r {
-            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); }
+            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
             Err(e) => { ilog!("drm: extpipe: enable pipe {} failed: {:?}", pipe + 1, e); return Some(Err(crate::DriverError::Io)); }
         }
     }
