@@ -1289,14 +1289,14 @@ unsafe fn vrr_find(fd: c_int, obj: u32, ty: u32, name: &[u8]) -> Option<(u32, u3
     None
 }
 
-unsafe fn vrr_cases(fd: c_int) -> i32 {
+unsafe fn vrr_cases(fd: c_int, sim: bool) -> i32 {
     let mut failures = 0i32;
     const CRTC_T: u32 = 0xcccc_cccc;
     const CONN_T: u32 = 0xc0c0_c0c0;
     let en = vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED");
     let cap = vrr_find(fd, 1, CONN_T, b"vrr_capable");
     let props_ok = matches!(en, Some((_, fl, 0, 1, 0)) if fl & 4 == 0 && fl & 2 != 0)
-        && matches!(cap, Some((_, fl, 0, 1, 0)) if fl & 4 != 0 && fl & 2 != 0);
+        && matches!(cap, Some((_, fl, 0, 1, v)) if fl & 4 != 0 && fl & 2 != 0 && v == sim as u64);
     if !report(b"VRR_PROPS_ENUMERATE", props_ok) { failures += 1; return failures; }
     let (en_id, cap_id) = (en.unwrap().0, cap.unwrap().0);
     let a = |flags: u32, obj: u32, p: u32, v: u64| c2_atomic(fd, flags, &[obj], &[1], &[p], &[v]);
@@ -1308,6 +1308,14 @@ unsafe fn vrr_cases(fd: c_int) -> i32 {
     if !report(b"VRR_ENABLED_OUT_OF_RANGE_EINVAL", r2) { failures += 1; }
     let r3 = a(DRM_MODE_ATOMIC_TEST_ONLY, 1, cap_id, 1) != 0 && errno() == EINVAL;
     if !report(b"VRR_CAPABLE_IMMUTABLE_EINVAL", r3) { failures += 1; }
+    // A real (committing) atomic commit with VRR_ENABLED sticks and clears.
+    let c1 = a(0, 1, en_id, 1) == 0 && matches!(vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED"), Some((_, _, _, _, 1)));
+    let c0 = a(0, 1, en_id, 0) == 0 && matches!(vrr_find(fd, 1, CRTC_T, b"VRR_ENABLED"), Some((_, _, _, _, 0)));
+    if !report(b"VRR_ATOMIC_COMMIT_ROUNDTRIP", c1 && c0) { failures += 1; }
+    // Capability follows the sink: the simulated VRR sink reports 1 and a
+    // commit enabling VRR on it keeps the connector capable.
+    let capv = matches!(vrr_find(fd, 1, CONN_T, b"vrr_capable"), Some((_, _, _, _, v)) if v == sim as u64);
+    if !report(if sim { b"VRR_CAPABLE_SIM_SINK" } else { b"VRR_CAPABLE_ZERO_NO_SINK" }, capv) { failures += 1; }
     // Legacy OBJ_SETPROPERTY: {value, prop_id, obj_id, obj_type}.
     let mut sp: [u64; 3] = [1, (en_id as u64) | (1u64 << 32), CRTC_T as u64];
     let set1 = ioctl(fd, 0xC01864BA, &mut sp as *mut _) == 0
@@ -2788,6 +2796,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
+    }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--vrr") {
+        // Simulated VRR sink (kernel cmdline drm.vrrsim=1): vrr_capable reads 1.
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        if fd < 0 { puts(b"vrr: open failed\n\0".as_ptr()); return 1; }
+        let f = vrr_cases(fd, true);
+        puts(b"--- drmsmoke done ---\n\0".as_ptr());
+        return f;
     }
     if argc > 1 {
         let a = *argv.add(1) as *const u8;
@@ -4573,7 +4589,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
 
     // Lane vrr: VRR_ENABLED / vrr_capable properties.
-    failures += vrr_cases(fd);
+    failures += vrr_cases(fd, false);
 
     // Lane ffmagenta: virgl transfers and VIRTGPU_WAIT's busy errno.
     {
