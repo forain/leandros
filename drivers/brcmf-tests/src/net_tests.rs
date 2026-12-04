@@ -1102,7 +1102,7 @@ fn sae_join_end_to_end_against_scripted_ap() {
         let body = &data[32..];
         let a = sae::parse_auth(body).unwrap();
         let mut ap = apc.borrow_mut();
-        let mut out = vec![];
+        let mut out = vec![evf(ev::MGMT_FRAME_TXSTATUS, 0, 0, 0, &data[28..32])];
         if a.seq == 1 {
             ap.process_commit(sae::split_commit(false, a.rest).unwrap().1).unwrap();
             out.push(rxf(wifi_frame::build_auth_frame(&own, &AP, &sae::commit_frame(0, &[], &ap.commit_body()))));
@@ -1122,6 +1122,8 @@ fn sae_join_end_to_end_against_scripted_ap() {
     assert_eq!(d.fw.cmd(cmd::SET_WPA_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())), Some(WPA3_AUTH_SAE_PSK));
     assert_eq!(d.fw.cmd(cmd::SET_AUTH).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())), Some(3));
     assert_eq!(d.fw.iovar("mfp").map(|v| v.clone()), Some(2u32.to_le_bytes().to_vec()));
+    // Event 189 (tx status, packet_id then status 0 = ACK) was consumed for both SAE frames.
+    assert_eq!(d.rx.tx_status, vec![(1, 0), (2, 0)]);
     let st = d.fw.iovar("auth_status").expect("auth_status sent");
     assert_eq!(u16::from_le_bytes([st[0], st[1]]), EXTAUTH_SUCCESS);
     assert_eq!(&st[2..8], &AP);

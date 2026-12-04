@@ -763,6 +763,8 @@ pub struct Rx {
     pub ext_peer: [u8; 6],
     /// Authentication frames from the AP (whole 802.11 frames) for the SAE exchange.
     pub auth_rx: VecDeque<Vec<u8>>,
+    /// MGMT_FRAME_TXSTATUS (189) results: (packet_id, status), status 0 = ACKed.
+    pub tx_status: Vec<(u32, u32)>,
     pub rx_frames: u64,
     pub events: u64,
     pub bad_events: u64,
@@ -776,7 +778,7 @@ impl Rx {
         Rx {
             escan_sync: 0, escan_active: false, escan_done: None, results: Vec::new(),
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
-            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), rx_frames: 0,
+            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
             events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(),
         }
     }
@@ -792,6 +794,7 @@ impl Rx {
         self.down = None;
         self.ext_auth_req = false;
         self.auth_rx.clear();
+        self.tx_status.clear();
     }
 
     /// The join finished: link up and, if keyed, the supplicant done.
@@ -841,6 +844,11 @@ impl RxSink for Rx {
                 }
             }
             ev::EXT_AUTH_REQ => { if self.joining { self.ext_auth_req = true; self.ext_peer = e.addr; } }
+            ev::MGMT_FRAME_TXSTATUS => {
+                if e.data.len() >= 4 && self.tx_status.len() < 32 {
+                    self.tx_status.push((u32::from_le_bytes([e.data[0], e.data[1], e.data[2], e.data[3]]), e.status));
+                }
+            }
             ev::EXT_AUTH_FRAME_RX => {
                 if let Some(f) = rx_mgmt_frame(e.data) { if self.auth_rx.len() < 16 { self.auth_rx.push_back(f.to_vec()); } }
             }
@@ -908,8 +916,26 @@ impl<'a, F: Fwil> crate::iwl_sae::SaeLink<FwError> for SaeLink<'a, F> {
             if self.fw.cmd_get(29, &mut b).is_ok() { self.channel = b[0]; }
         }
         let p = mgmt_frame_params(frame, self.channel as u16, self.pid).ok_or(FwError::TooLong)?;
+        let pid = self.pid;
         self.pid = self.pid.wrapping_add(1);
-        self.fw.iovar_set("mgmt_frame", &p)
+        self.fw.iovar_set("mgmt_frame", &p)?;
+        // Linux waits up to 4.1 s for the tx status (event 189, or 190 off-channel done).
+        // Not fatal when it never comes: log it, the exchange goes on.
+        let t0 = (self.now_ms)();
+        loop {
+            if let Some(&(_, st)) = self.rx.tx_status.iter().find(|(i, _)| *i == pid) {
+                (self.log_fn)(&alloc::format!("mgmt_frame pid {} tx status {} ({}) after {} ms", pid, st, if st == 0 { "ACK" } else { "NOACK" }, (self.now_ms)().saturating_sub(t0)));
+                break;
+            }
+            if (self.now_ms)().saturating_sub(t0) >= 1000 {
+                (self.log_fn)(&alloc::format!("mgmt_frame pid {}: no tx status within 1 s", pid));
+                break;
+            }
+            let before = self.rx.events;
+            self.fw.poll(self.rx, 2_000)?;
+            if self.rx.events == before { (self.sleep_ms)(1); }
+        }
+        Ok(())
     }
     fn wait(&mut self, timeout_ms: u64) -> Result<crate::iwl_sae::SaeWait, FwError> {
         use crate::iwl_sae::SaeWait;
