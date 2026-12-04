@@ -31,7 +31,7 @@ def cnt(k):
 
 
 checks = {
-    "install_rc0": "inst rc=0" in txt or "already" in txt,
+    "install_rc0": re.search(r"^(inst rc=0|already-installed)\s*$", txt, re.M) is not None,
     "sandbox_cmd": "inside" in txt and "uid=1000" in txt,
     "toplevel": cnt("get_toplevel") > 0,
     "surface_commits": cnt("commit") > 0,
