@@ -56,7 +56,6 @@ def wait_for(name, pred, timeout):
         ser.pump(4)
     log(f"{name}: NOT ready"); return False
 
-sh("for i in $(seq 1 60); do nslookup dl.flathub.org >/dev/null 2>&1 && break; sleep 3; done; nslookup dl.flathub.org 2>&1 | tail -n 3; echo dns-wait-done", 300)
 sh("apk add flatpak 2>&1 | tail -n 1; su leandro -c 'flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; echo ra rc=$?'", 400)
 sh("su leandro -c 'flatpak --user list | grep -q Flatseal && echo already || for i in 1 2 3; do flatpak install --user -y --noninteractive flathub com.github.tchx84.Flatseal > /tmp/fi.log 2>&1 && break; sleep 5; done; flatpak --user list | grep -q Flatseal && echo inst rc=0 || echo inst rc=1; tr \"\\r\" \"\\n\" < /tmp/fi.log | grep -v -E \"Installing [0-9]\" | tail -n 6'", 1500)
 if MODE.startswith("probe:"):
