@@ -219,7 +219,8 @@ impl EventMask {
     /// The `event_msgs_ext` iovar payload (Linux `brcmf_eventmsgs_ext`):
     /// ver 1, command 3 (SET_MASK), len, maxgetsize 0, mask.
     pub fn ext_payload(&self) -> Vec<u8> {
-        let mut v = vec![1u8, 3, MASK_LEN as u8, 0];
+        let mut v = Vec::with_capacity(4 + MASK_LEN);
+        v.extend_from_slice(&[1u8, 3, MASK_LEN as u8, 0]);
         v.extend_from_slice(&self.0);
         v
     }
