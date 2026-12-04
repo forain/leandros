@@ -85,7 +85,7 @@ go = sh("/tmp/gate.sh 2>&1", 60)
 gate = "GATEENV WGPU_BACKEND=gl" in go and "GATEENV ICED_BACKEND=wgpu" in go and "GATEVK=0" in go
 log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BACKEND=wgpu or store.log has vulkan lines)")
 if not gate:
-    sh("grep -i vulkan /tmp/store.log | head -n 3 | cut -c1-200", 30); ok()
+    sh("grep -i vulkan /tmp/store.log | head -n 3 | cut -c1-200; cut -c1-90 /tmp/env.txt; ls -la /tmp/store.log", 30); ok()
     print("storeclick FAIL: GPU gate"); sys.exit(2)
 ppm = g.shot(f"{out}/probe-1.ppm")
 w, h = g.ppm_size(ppm)
