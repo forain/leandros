@@ -62,6 +62,8 @@ pub struct SimHw {
     st: RefCell<St>,
     pub fail: Cell<u32>,
     pub a_width: Cell<u32>,
+    /// Called with the new pipe A cursor DDB range, like `kms::ddb_reconfigure` tells `cursor`.
+    pub on_cursor_ddb: Cell<Option<fn((u32, u32))>>,
 }
 
 fn range(v: u32) -> (u32, u32) {
@@ -85,7 +87,7 @@ impl SimHw {
         let mut st = St { regs, trace: Vec::new(), log: Vec::new(), viol: Vec::new(), t_ns: 1_000_000_000,
                           refs: [0; 3], on_t: [0; 3], base: [0; 3], latched: [None; 3], sagv_on: true, sinks: [None, None, None] };
         st.latched[0] = Some(((0, 860), (860, 892)));
-        SimHw { st: RefCell::new(st), fail: Cell::new(0), a_width: Cell::new(1920) }
+        SimHw { st: RefCell::new(st), fail: Cell::new(0), a_width: Cell::new(1920), on_cursor_ddb: Cell::new(None) }
     }
 
     pub fn trace(&self) -> Vec<String> { self.st.borrow().trace.clone() }
@@ -248,6 +250,8 @@ impl DispHw for SimHw {
         st.regs.insert(0x7027C, super::ddb::ddb_entry(plane.0, plane.1));
         st.regs.insert(0x7017C, super::ddb::ddb_entry(cursor.0, cursor.1));
         Self::latch(&mut st, 0);
+        drop(st);
+        if let Some(f) = self.on_cursor_ddb.get() { f(cursor); }
         true
     }
 

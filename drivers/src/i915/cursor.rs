@@ -274,7 +274,24 @@ static PLAN_DDB: AtomicU32 = AtomicU32::new(0);
 static PLAN_WM: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static PLAN_WM_SET: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn set_ddb(v: u32) { PLAN_DDB.store(v, Ordering::Relaxed); }
+/// Takes the new range for both the plan and the live `DDB` that `write_wm`
+/// writes back into CUR_BUF_CFG, and forces the next show to rewrite the
+/// watermarks against it (a stale single-pipe range overlapped pipe B).
+/// Call under `with_cur`.
+pub(super) fn set_ddb(v: u32) {
+    PLAN_DDB.store(v, Ordering::Relaxed);
+    if v != 0 {
+        DDB.store(v, Ordering::Relaxed);
+        WM_SIZE.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Runs `f` under the cursor lock, so `program()` cannot interleave with a
+/// DDB reconfigure.
+pub(super) fn with_cur<R>(f: impl FnOnce() -> R) -> R {
+    let _g = CUR.lock();
+    f()
+}
 
 /// Blocks of the planned cursor allocation, if there is a plan.
 pub(super) fn ddb_blocks() -> Option<u32> {

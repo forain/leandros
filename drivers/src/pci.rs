@@ -111,6 +111,33 @@ pub fn serial_debug(msg: &str) {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn serial_debug(_msg: &str) {}
 
+/// One whole console line, emitted by a single `serial_print` (lane conwriters).
+/// `serial_debug` pieces ("[PW] x=" + hex + "\n") are separate staged writes, so a
+/// preemption or another CPU's line between two pieces splices them mid-line;
+/// servers format the full line here instead. Truncated at 255 bytes, a trailing
+/// newline is added when missing.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn serial_line(args: core::fmt::Arguments) {
+    use core::fmt::Write;
+    extern "C" { fn serial_print(s: *const u8, len: usize); }
+    struct LineBuf { b: [u8; 256], n: usize }
+    impl Write for LineBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let m = s.len().min(255 - self.n);
+            self.b[self.n..self.n + m].copy_from_slice(&s.as_bytes()[..m]);
+            self.n += m;
+            Ok(())
+        }
+    }
+    let mut l = LineBuf { b: [0; 256], n: 0 };
+    let _ = l.write_fmt(args);
+    if l.n == 0 || l.b[l.n - 1] != b'\n' { if l.n == 255 { l.n -= 1; } l.b[l.n] = b'\n'; l.n += 1; }
+    unsafe { serial_print(l.b.as_ptr(), l.n); }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn serial_line(_args: core::fmt::Arguments) {}
+
 fn hex_digit(v: u8) -> u8 {
     if v < 10 { b'0' + v } else { b'A' + v - 10 }
 }

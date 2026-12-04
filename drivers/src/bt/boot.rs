@@ -105,6 +105,8 @@ struct Uart {
     soft: bool,
     rts_on: bool,
     dcts: u32,
+    /// Consecutive `recv`s that timed out empty (selects the spin window).
+    empty_recvs: u32,
 }
 
 unsafe impl Send for Uart {}
@@ -181,16 +183,17 @@ impl Transport for Uart {
     fn recv(&mut self, timeout_us: u32) -> Option<u8> {
         let t0 = now_us();
         self.rts(true);
+        let spin_us = super::bringup::recv_spin_us(self.empty_recvs);
         loop {
             let lsr = self.r(LSR);
             if lsr & LSR_ERR != 0 { self.line_errors += 1; }
-            if lsr & LSR_DR != 0 { return Some(self.r(RBR_THR_DLL) as u8); }
+            if lsr & LSR_DR != 0 { self.empty_recvs = 0; return Some(self.r(RBR_THR_DLL) as u8); }
             let el = now_us() - t0;
-            if el >= timeout_us as u64 { self.rts(false); return None; }
+            if el >= timeout_us as u64 { self.rts(false); self.empty_recvs = self.empty_recvs.saturating_add(1); return None; }
             // Spin briefly (back-to-back bytes), then sleep: RTS (auto, or
             // dropped by us in soft mode) holds the sender off meanwhile; the
             // 32-byte FIFO takes what was already in flight.
-            if el < 200 { sched::kthread::udelay(if self.soft { 2 } else { 10 }) } else {
+            if el < spin_us { sched::kthread::udelay(if self.soft { 2 } else { 10 }) } else {
                 self.rts(false);
                 sched::kthread::msleep(1);
                 self.rts(true);
@@ -296,7 +299,7 @@ pub fn start(cmdline: &str, serror: SerrorCheck, on_ready: fn(port: u32)) {
         Ok(m) => m,
         Err(m) => { bt_on(false); STATE.store(STATE_FAILED, Ordering::Release); return log(&format!("fail stage=pinmux {}", m)); }
     };
-    let uart = Uart { base, serror, line_errors: 0, soft: false, rts_on: true, dcts: 0 };
+    let uart = Uart { base, serror, line_errors: 0, soft: false, rts_on: true, dcts: 0, empty_recvs: 0 };
     let lsr = uart.r(LSR);
     if let Some(syn) = serror() {
         STATE.store(STATE_FAILED, Ordering::Release);

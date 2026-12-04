@@ -924,6 +924,19 @@ build_killmt() {
     "$ROOT_DIR/userland/killmt/build.sh" "$arch"
 }
 
+# Function to build mmapfixrace -- MAP_FIXED/MREMAP_FIXED over a big range must
+# not expose a hole to a sibling thread's mmap (userland/mmapfixrace). Same shape
+# as killmt.
+build_mmapfixrace() {
+    local arch="$1"
+    echo "🧱 Building $arch mmapfixrace..."
+    if [[ ! -x "$ROOT_DIR/userland/mmapfixrace/build.sh" ]]; then
+        echo "⚠️  userland/mmapfixrace not found, skipping"
+        return 0
+    fi
+    "$ROOT_DIR/userland/mmapfixrace/build.sh" "$arch"
+}
+
 # Function to build futextest -- futex keying, robust lists, PI hand-off,
 # CLOCK_REALTIME restarts (userland/futextest, lane futex). Same shape as
 # killmt: it needs musl's robust/pshared/PI mutexes.
@@ -1282,6 +1295,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_spawnwedge build_spawnwedge "$arch"
     phase build_killmt build_killmt "$arch"
     phase build_futextest build_futextest "$arch"
+    phase build_mmapfixrace build_mmapfixrace "$arch"
     phase build_schedstress build_schedstress "$arch"
     phase build_nmtest build_nmtest "$arch"
     phase build_procmax build_procmax "$arch"

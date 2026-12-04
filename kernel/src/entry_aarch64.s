@@ -232,10 +232,12 @@ el2_drop_to_el1:
     // EL2 stub there (kexec then falls back to the EL1 jump).  MMU off
     // (firmware, QEMU -kernel, kexec entry): the fixed sequence of the EL2
     // stub design, identical in the AP stub (smp.rs).
+    mov     x14, xzr                // 1 = trampoline drop (MMU-on entry, EL1 keeps Limine's tables)
     mrs     x7, sctlr_el2
     and     x7, x7, #1
     cbnz    x7, el2_drop_mmu_on
 
+el2_drop_nvhe_regs:
     // 1. HCR_EL2 = RW first: clears E2H/TGE a VHE parent left set, so every
     //    write below uses the nVHE register layouts.
     movz    x4, #0x8000, lsl #16
@@ -314,6 +316,136 @@ el2_drop_to_el1:
     b       el2_drop_sre
 
 el2_drop_mmu_on:
+    // E2H=1 and the MMU on (Limine under virtualization=on): try to turn this
+    // into the same state as the MMU-off drop (nVHE, EL2 stub installed, so
+    // kexec keeps EL2).  Needs the code from el2_drop_nvhe_regs to
+    // el2_tramp_end to be identity-mapped in the live EL2&0 regime, so the EL2
+    // MMU can be switched off while executing at the physical alias.  Probe
+    // that with AT S1E2R; if any page is not identity-mapped, fall back to the
+    // E2H-kept drop below (no stub).
+    mrs     x5, hcr_el2
+    tbz     x5, #34, el2_mmuon_keep
+    mrs     x5, S3_4_C2_C0_2        // TCR_EL2
+    tbnz    x5, #59, el2_mmuon_keep // DS (LPA2): descriptor formats differ, keep Limine's regime
+    adrp    x0, KERNEL_ADDR_REQUEST
+    add     x0, x0, :lo12:KERNEL_ADDR_REQUEST
+    ldr     x1, [x0, #40]
+    cbz     x1, el2_mmuon_keep
+    ldr     x2, [x1, #8]              // physical_base
+    ldr     x3, [x1, #16]             // virtual_base
+    sub     x2, x2, x3                // phys - virt
+    adr     x15, at_el1               // virtual at_el1 (EL1 return address)
+    adr     x8, el2_drop_nvhe_regs
+    add     x8, x8, x2                // physical start of the trampoline region
+    adr     x9, el2_tramp_end
+    add     x9, x9, x2                // physical end
+    adr     x12, el2_tramp
+    add     x12, x12, x2              // physical entry
+    // The EL1 regime takes Limine's tables (EL12 aliases, E2H is still 1).
+    mrs     x5, S3_4_C10_C2_0       // MAIR_EL2
+    msr     S3_5_C10_C2_0, x5
+    mrs     x5, S3_4_C2_C0_2        // TCR_EL2
+    msr     S3_5_C2_C0_2, x5
+    mrs     x5, S3_4_C2_C0_0        // TTBR0_EL2
+    msr     S3_5_C2_C0_0, x5
+    mrs     x5, S3_4_C2_C0_1        // TTBR1_EL2
+    msr     S3_5_C2_C0_1, x5
+    mrs     x5, S3_4_C1_C0_0        // SCTLR_EL2
+    movz    x6, #0xc000, lsl #16    // EnIA | EnIB (31, 30)
+    orr     x6, x6, #(1 << 27)      // | EnDA
+    orr     x6, x6, #(1 << 13)      // | EnDB
+    bic     x5, x5, x6              // HCR_EL2.API is not set for EL1: no PAuth enables
+    msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
+
+    // Limine rev 6 maps no identity range, so give the low half (TTBR0_EL2)
+    // our own: 1 GiB Normal blocks over the GiB(s) holding the trampoline,
+    // built in early_pgtables (unused on the Limine path; BSS is zeroed later).
+    // Needs a Normal write-back MAIR_EL2 attribute (0xff) to name.
+    mrs     x4, S3_4_C10_C2_0
+    mov     x5, xzr
+2:  and     x6, x4, #0xff
+    cmp     x6, #0xff
+    b.eq    3f
+    lsr     x4, x4, #8
+    add     x5, x5, #1
+    cmp     x5, #8
+    b.lt    2b
+    b       el2_mmuon_keep
+3:  lsl     x5, x5, #2              // AttrIndx
+    orr     x5, x5, #1              // block
+    orr     x5, x5, #(3 << 8)       // SH inner
+    orr     x5, x5, #(1 << 10)      // AF
+    adrp    x16, early_pgtables
+    add     x16, x16, :lo12:early_pgtables
+    mov     x6, x16
+    add     x4, x16, #0x2000
+4:  stp     xzr, xzr, [x6], #16
+    cmp     x6, x4
+    b.lo    4b
+    add     x17, x16, #0x1000       // L1 (virtual)
+    add     x4, x17, x2             // L1 physical
+    orr     x4, x4, #3
+    lsr     x6, x8, #39
+    and     x6, x6, #0x1ff
+    str     x4, [x16, x6, lsl #3]   // L0[i] -> L1
+    lsr     x6, x8, #30
+    and     x6, x6, #0x1ff          // GiB of the trampoline start
+    cmp     x6, #510
+    b.hi    el2_mmuon_keep
+    lsl     x4, x6, #30
+    orr     x4, x4, x5
+    str     x4, [x17, x6, lsl #3]
+    add     x6, x6, #1
+    movz    x10, #0x4000, lsl #16   // + 1 GiB
+    add     x4, x4, x10
+    str     x4, [x17, x6, lsl #3]   // the next GiB too (image may straddle)
+    dsb     ishst
+    mrs     x21, S3_4_C2_C0_0       // keep Limine's TTBR0_EL2/TCR_EL2 for el2_mmuon_fail
+    mrs     x22, S3_4_C2_C0_2
+    add     x4, x16, x2             // L0 physical
+    msr     S3_4_C2_C0_0, x4        // TTBR0_EL2
+    mrs     x4, S3_4_C2_C0_2        // TCR_EL2: low half = 48-bit VA, 4K, WB, inner-shareable, walks on
+    movz    x6, #0xffbf
+    bic     x4, x4, x6
+    movz    x6, #0x3510
+    orr     x4, x4, x6
+    msr     S3_4_C2_C0_2, x4
+    isb
+    tlbi    alle2
+    dsb     sy
+    isb
+    bic     x10, x8, #0xfff
+1:  at      s1e2r, x10
+    isb
+    mrs     x11, par_el1
+    tbnz    x11, #0, el2_mmuon_fail   // not mapped
+    ubfx    x11, x11, #12, #36
+    lsr     x13, x10, #12
+    cmp     x11, x13
+    b.ne    el2_mmuon_fail            // mapped, but not identity
+    add     x10, x10, #4096
+    cmp     x10, x9
+    b.ls    1b
+    // Clean+invalidate the stub-flag line through its virtual alias, so a dirty
+    // line loaded by Limine cannot be evicted over the physical store later.
+    adrp    x4, el2_stub_present
+    add     x4, x4, :lo12:el2_stub_present
+    dc      civac, x4
+    mov     x14, #1
+    dsb     sy
+    isb
+    br      x12
+
+el2_mmuon_fail:
+    // The probe failed after TTBR0_EL2/TCR_EL2 were rewritten: put Limine's
+    // back before the keep path copies them to the EL12 aliases.
+    msr     S3_4_C2_C0_0, x21
+    msr     S3_4_C2_C0_2, x22
+    isb
+    tlbi    alle2
+    dsb     nsh
+    isb
+el2_mmuon_keep:
     // Let EL1 read the physical/virtual counter without trapping to EL2,
     // otherwise the timer init later faults into nonexistent EL2 vectors.
     // With HCR_EL2.E2H=1 (Limine under QEMU virtualization=on) CNTHCTL_EL2
@@ -339,6 +471,9 @@ el2_drop_mmu_on:
     movz    x6, #0x0333, lsl #16
     msr     cptr_el2, x6
 3:  msr     hcr_el2, x4
+    isb
+    tlbi    vmalle1                 // drop EL1&0 entries cached under the old HCR_EL2
+    dsb     nsh
     isb
 
 el2_drop_sre:
@@ -372,6 +507,7 @@ el2_sre_done:
     dmb     sy
     dc      civac, x4               // MMU/D-cache may be off: push the store to memory
 el2_stub_skip:
+    cbnz    x14, el2_tramp_finish
 
     // Check if we are running at a virtual address (MMU ON)
     adr     x4, at_el1
@@ -392,12 +528,39 @@ el2_stub_skip:
     mrs     x5, S3_4_C2_C0_1        // TTBR1_EL2
     msr     S3_5_C2_C0_1, x5        // TTBR1_EL12
     mrs     x5, S3_4_C1_C0_0        // SCTLR_EL2
+    movz    x9, #0xc000, lsl #16    // EnIA | EnIB (31, 30)
+    orr     x9, x9, #(1 << 27)      // | EnDA
+    orr     x9, x9, #(1 << 13)      // | EnDB
+    bic     x5, x5, x9              // EL1 gets no PAuth enables (HCR_EL2.API/APK clear)
     msr     S3_5_C1_C0_0, x5        // SCTLR_EL12
     mov     x5, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
     msr     spsr_el2, x5
     msr     elr_el2, x4             // virtual at_el1
     isb
     eret
+
+    // Trampoline entry (physical alias, EL2 regime still E2H=1): MMU and
+    // D-cache off, then the standard nVHE drop runs from el2_drop_nvhe_regs
+    // with x7=0 (HCR_EL2=RW clears E2H, EL2 stub installed).
+el2_tramp:
+    mrs     x4, sctlr_el2
+    bic     x4, x4, #1              // M
+    bic     x4, x4, #4              // C
+    msr     sctlr_el2, x4
+    isb
+    mov     x7, xzr
+    b       el2_drop_nvhe_regs
+
+    // x15 = virtual at_el1; EL1 MMU state (Limine's) is already programmed.
+el2_tramp_finish:
+    mov     x5, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
+    msr     spsr_el2, x5
+    msr     elr_el2, x15
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    eret
+el2_tramp_end:
 4:
     // MMU is ON: Translate virtual at_el1 to physical address using KERNEL_ADDR_REQUEST
     adrp    x0, KERNEL_ADDR_REQUEST

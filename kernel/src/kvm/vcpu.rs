@@ -93,6 +93,7 @@ pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
             Ok(_) => -22,
             Err(e) => e,
         },
+        KVM_LEANDROS_VCPU_EXITS => wr(arg, &v.run.lock().total_exits),
         KVM_ENABLE_CAP => -22,
         _ => -25,
     }

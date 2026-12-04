@@ -12,22 +12,42 @@
 //! recomputes every pixel. Dimensions are 16-aligned in CAPTURE, with the
 //! visible rectangle reported as the COMPOSE selection.
 
-use super::m2m::{self, CtrlDef, Frame, M2mDriver, StreamDec, StreamPush};
+use super::m2m::{self, CtrlDef, Frame, M2mDriver, MenuItem, StreamDec, StreamPush, FOURCC_NV12, FOURCC_NV12M};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use super::*;
 
 pub(crate) const CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
 pub(crate) const CID_VDEC_PARAMS: u32 = 0x00A4_0FF0;
+/// A dynamic U32 array (max 64 elements), for the dynamic-array control tests.
+pub(crate) const CID_VDEC_DYN: u32 = 0x00A4_0FF1;
+
+/// A menu control and an integer-menu control of the async node, for VIDIOC_QUERYMENU.
+pub(crate) const CID_VDEC_MODE: u32 = 0x00A4_0FF2;
+pub(crate) const CID_VDEC_RATE: u32 = 0x00A4_0FF3;
+
+static CTRLS_ASYNC: [CtrlDef; 3] = [
+    CtrlDef { id: CID_MIN_BUFFERS_FOR_CAPTURE, ty: 1, name: "Minimum Number of Capture Buffers",
+              min: 1, max: 32, step: 1, def: 2, flags: 0x4, elem_size: 0 },
+    CtrlDef { id: CID_VDEC_MODE, ty: 3, name: "vdec-test Mode", min: 0, max: 2, step: 1, def: 1, flags: 0, elem_size: 0 },
+    CtrlDef { id: CID_VDEC_RATE, ty: 9, name: "vdec-test Rate", min: 0, max: 2, step: 1, def: 0, flags: 0, elem_size: 0 },
+];
+const MODES: [&str; 3] = ["Off", "Fast", "Slow"];
+const RATES: [i64; 3] = [100, 250, 4000];
 
 static CTRLS_STATEFUL: [CtrlDef; 1] = [
     CtrlDef { id: CID_MIN_BUFFERS_FOR_CAPTURE, ty: 1, name: "Minimum Number of Capture Buffers",
               min: 1, max: 32, step: 1, def: 2, flags: 0x4, elem_size: 0 },
 ];
-static CTRLS_STATELESS: [CtrlDef; 1] = [
+static CTRLS_STATELESS: [CtrlDef; 2] = [
     CtrlDef { id: CID_VDEC_PARAMS, ty: 0x100, name: "vdec-test Frame Parameters",
               min: 0, max: 255, step: 1, def: 0, flags: 0, elem_size: 16 },
+    CtrlDef { id: CID_VDEC_DYN, ty: 0x102, name: "vdec-test Dynamic Array",
+              min: 0, max: 64, step: 1, def: 0, flags: 0x800, elem_size: 4 },
 ];
+
+/// NV12 in one memory plane, then in two (Y and CbCr, each its own buffer).
+static CAP_FORMATS: [(u32, &str); 2] = [(FOURCC_NV12, "Y/UV 4:2:0"), (FOURCC_NV12M, "Y/UV 4:2:0 (N-C)")];
 
 struct Vdec { stateless: bool }
 
@@ -49,6 +69,7 @@ impl M2mDriver for Vdec {
         (aw, aw * ah * 3 / 2, aw, ah)
     }
     fn params_ctrl(&self) -> u32 { if self.stateless { CID_VDEC_PARAMS } else { 0 } }
+    fn cap_formats(&self) -> &'static [(u32, &'static str)] { &CAP_FORMATS }
 
     fn parse(&self, src: &[u8], params: Option<&[u8]>) -> Option<Frame> {
         let ok = |w: u32, h: u32| (16..=4096).contains(&w) && (16..=4096).contains(&h);
@@ -163,8 +184,50 @@ impl M2mDriver for VdecStream {
     fn parse(&self, _src: &[u8], _params: Option<&[u8]>) -> Option<Frame> { None }
     fn render(&self, f: &Frame, dst: &mut [u8], bpl: u32, coded_h: u32) { STATEFUL.render(f, dst, bpl, coded_h) }
     fn streaming(&self) -> bool { true }
-    fn open_stream(&self) -> Option<Box<dyn StreamDec>> {
-        Some(Box::new(FakeStream { cur: None, held: None, out: VecDeque::new(), backlog: None }))
+    fn open_stream(&self) -> Result<Box<dyn StreamDec>, isize> {
+        Ok(Box::new(FakeStream { cur: None, held: None, out: VecDeque::new(), backlog: None }))
+    }
+}
+
+/// /dev/video13: the stateful VDT1 decoder with jobs that complete in the background: `submit` starts a
+/// job, a kernel thread finishes it 60 ms later through `m2m::job_done` (byte 12 = 0xEE of the header:
+/// the job fails). Menu controls exercise VIDIOC_QUERYMENU.
+struct VdecAsync;
+static ASYNC: VdecAsync = VdecAsync;
+
+impl M2mDriver for VdecAsync {
+    fn driver(&self) -> &'static str { "vdec-test" }
+    fn card(&self) -> &'static str { "vdec-test async decoder" }
+    fn bus(&self) -> &'static str { "platform:vdec-test-async" }
+    fn stateless(&self) -> bool { false }
+    fn coded_fourcc(&self) -> u32 { STATEFUL.coded_fourcc() }
+    fn coded_desc(&self) -> &'static str { "vdec-test stream" }
+    fn ctrls(&self) -> &'static [CtrlDef] { &CTRLS_ASYNC }
+    fn out_size(&self, w: u32, h: u32) -> u32 { STATEFUL.out_size(w, h) }
+    fn cap_layout(&self, w: u32, h: u32) -> (u32, u32, u32, u32) { STATEFUL.cap_layout(w, h) }
+    fn cap_formats(&self) -> &'static [(u32, &'static str)] { &CAP_FORMATS }
+    fn parse(&self, src: &[u8], params: Option<&[u8]>) -> Option<Frame> {
+        let mut f = STATEFUL.parse(src, params)?;
+        if src.get(12) == Some(&0xEE) { f.seq |= 1 << 31; }
+        Some(f)
+    }
+    fn render(&self, f: &Frame, dst: &mut [u8], bpl: u32, coded_h: u32) {
+        STATEFUL.render(&Frame { seq: f.seq & !(1 << 31), ..*f }, dst, bpl, coded_h)
+    }
+    fn menu(&self, id: u32, idx: u32) -> Option<MenuItem> {
+        match id {
+            CID_VDEC_MODE => MODES.get(idx as usize).map(|n| MenuItem::Name(n)),
+            CID_VDEC_RATE => RATES.get(idx as usize).map(|v| MenuItem::Int(*v)),
+            _ => None,
+        }
+    }
+    fn asynchronous(&self) -> bool { true }
+    fn submit(&self, open: u32, job: u32, f: &Frame) -> bool {
+        let ok = f.seq & (1 << 31) == 0;
+        sched::kthread::spawn("vdecjob", move || {
+            sched::kthread::msleep(60);
+            m2m::job_done(open, job, ok);
+        }).is_some()
     }
 }
 
@@ -177,6 +240,8 @@ pub(super) fn init(_port: u32) {
     register_node("/dev/video11", DEV_VDEC_SL, VIDEO_MAJOR, 11);
     m2m::register(DEV_VDEC_SS, &STREAMING);
     register_node("/dev/video12", DEV_VDEC_SS, VIDEO_MAJOR, 12);
+    m2m::register(DEV_VDEC_AS, &ASYNC);
+    register_node("/dev/video13", DEV_VDEC_AS, VIDEO_MAJOR, 13);
     register_node("/dev/media0", DEV_MEDIA, MEDIA_MAJOR, 0);
     register_node("/dev/media-request", DEV_REQ, MEDIA_MAJOR, 255);
 }

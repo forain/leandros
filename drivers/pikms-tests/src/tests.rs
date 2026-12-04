@@ -338,6 +338,41 @@ mod modeset {
     }
 
     #[test]
+    fn hsm_is_lowered_after_a_smaller_mode() {
+        // 1080p60 booted at 150 MHz: 720p60 wants 74.25 MHz * 1.01 -> floor 120 MHz.
+        let want = clk::plan(74_250_000).hsm_hz;
+        assert_eq!(want, 120_000_000);
+        assert_eq!(clk::hsm_lower(150_000_000, want), Some(120_000_000));
+        // Same mode again: the firmware's 150 MHz vs 149.985 MHz is not worth a request.
+        assert_eq!(clk::hsm_lower(150_000_000, clk::plan(148_500_000).hsm_hz), None);
+        // Unknown current rate, equal and lower rates: nothing to lower.
+        assert_eq!(clk::hsm_lower(0, want), None);
+        assert_eq!(clk::hsm_lower(120_000_000, want), None);
+        assert_eq!(clk::hsm_lower(100_000_000, want), None);
+        // Raise-only request and lowering never both fire for one pair.
+        for (cur, w) in [(150_000_000u64, 120_000_000u64), (120_000_000, 300_000_000), (300_000_000, 150_000_000)] {
+            assert!(!(clk::hsm_request(cur, w).is_some() && clk::hsm_lower(cur, w).is_some()));
+        }
+    }
+
+    #[test]
+    fn pipe_a_mode_matches_only_listed_timings() {
+        use crate::bpolicy;
+        let m720 = timing::Mode { clock_khz: 74_250, hdisplay: 1280, hsync_start: 1390, hsync_end: 1430, htotal: 1650,
+            vdisplay: 720, vsync_start: 725, vsync_end: 730, vtotal: 750, flags: timing::FLAG_PHSYNC | timing::FLAG_PVSYNC, vic: 4 };
+        let m720_59 = timing::Mode { clock_khz: 74_176, vic: 0, ..m720 };
+        let list = [m720_59, m720];
+        let (c, h, v, f) = bpolicy::to_drm(&m720);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f), Some(m720));
+        let (c, h, v, f) = bpolicy::to_drm(&m720_59);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f), Some(m720_59));
+        // A synthesized 60 Hz timing, or a flag change, is not a listed mode.
+        assert_eq!(bpolicy::match_drm(&list, 74_000, h, v, f), None);
+        assert_eq!(bpolicy::match_drm(&list, c, h, v, f ^ 0b11), None);
+        assert_eq!(bpolicy::match_drm(&[], c, h, v, f), None);
+    }
+
+    #[test]
     fn phy_vco_and_rate_manager() {
         // Computed independently from vc6_phy_get_vco_freq / phy_get_rm_offset (54 MHz crystal).
         for (t, vco, div, off) in [
@@ -752,6 +787,20 @@ mod crtcb {
     fn cea(vic: u8) -> Mode { *CEA.iter().find(|m| m.vic == vic).unwrap() }
 
     #[test]
+    fn modes_larger_than_boot_are_refused() {
+        let boot = cea(16); // 1920x1080
+        assert!(!larger_than_boot(&cea(16), &boot));
+        assert!(!larger_than_boot(&cea(4), &boot)); // 1280x720
+        assert!(!larger_than_boot(&cea(1), &boot)); // 640x480
+        assert!(larger_than_boot(&cea(95), &boot)); // 3840x2160@30
+        // one dimension larger is enough
+        let mut wide = boot; wide.hdisplay = 2560;
+        assert!(larger_than_boot(&wide, &boot));
+        let mut tall = boot; tall.vdisplay = 1200;
+        assert!(larger_than_boot(&tall, &boot));
+    }
+
+    #[test]
     fn drm_round_trip() {
         let m = cea(16);
         let (c, h, v, f) = to_drm(&m);
@@ -810,5 +859,96 @@ mod crtcb {
         e[21] = 52; e[22] = 29;
         assert_eq!(edid_size_mm(&e), (520, 290));
         assert_eq!(edid_size_mm(&e[..10]), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod crtcb_misc {
+    use crate::bpolicy::*;
+
+    #[test]
+    fn fenced_flip_admission() {
+        assert_eq!(fence_admit(1, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES, false, false, true), Ok(()));
+        assert_eq!(fence_admit(MAX_IN_FENCES + 1, false, false, true), Err(FenceErr::Inval));
+        assert_eq!(fence_admit(0, false, false, true), Err(FenceErr::Inval));
+        // a fenced commit already waits, or a list is still latching: EBUSY, as Linux
+        assert_eq!(fence_admit(1, true, false, true), Err(FenceErr::Busy));
+        assert_eq!(fence_admit(1, false, true, true), Err(FenceErr::Busy));
+        // a CRTC that is off has nothing to flip
+        assert_eq!(fence_admit(1, false, false, false), Err(FenceErr::NoDev));
+    }
+
+    #[test]
+    fn fence_wait_outcomes() {
+        // signalled: arm the flip
+        assert_eq!(fence_outcome(true, FenceWait::Signalled), FenceAct::Arm);
+        // the wait timed out: arm anyway (a stuck producer must not freeze the screen), flagged late
+        assert_eq!(fence_outcome(true, FenceWait::TimedOut), FenceAct::ArmLate);
+        // a signal woke the worker: wait again
+        assert_eq!(fence_outcome(true, FenceWait::Interrupted), FenceAct::Rewait);
+        // the pipe went down / the commit was cancelled meanwhile: drop it whatever the fences say
+        for w in [FenceWait::Signalled, FenceWait::TimedOut, FenceWait::Interrupted] {
+            assert_eq!(fence_outcome(false, w), FenceAct::Drop);
+        }
+    }
+
+    #[test]
+    fn console_restore_blanks_a_lit_pipe_only() {
+        assert_eq!(restore_plan(true, true), Restore::Blank);
+        assert_eq!(restore_plan(false, true), Restore::Nothing);
+        assert_eq!(restore_plan(false, false), Restore::Nothing);
+        // a lock held by the interrupted context (panic path): skip, never spin
+        assert_eq!(restore_plan(true, false), Restore::Skip);
+    }
+}
+
+#[cfg(test)]
+mod hpd_irq {
+    use crate::hpd::*;
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn irq_mode_slows_the_poll_to_a_fallback_but_settles_fast() {
+        // no IRQ: the 100 ms poll
+        assert_eq!(next_wait_ns(false, false), POLL_NS);
+        assert_eq!(next_wait_ns(false, true), POLL_NS);
+        // IRQ live and nothing in flight: the slow fallback sample
+        assert_eq!(next_wait_ns(true, false), FALLBACK_POLL_NS);
+        assert!(FALLBACK_POLL_NS >= 10 * POLL_NS);
+        // a change being debounced still needs the fast cadence
+        assert_eq!(next_wait_ns(true, true), POLL_NS);
+    }
+
+    #[test]
+    fn settling_tracks_the_debounce_candidate() {
+        let mut h = Hpd::new();
+        assert!(!h.settling());
+        h.feed(true, 0);
+        assert!(!h.settling());
+        h.feed(false, 100 * MS);
+        assert!(h.settling());
+        h.feed(false, 400 * MS);
+        assert!(!h.settling());
+    }
+
+    #[test]
+    fn irq_gate_passes_a_plug_and_trips_on_a_storm() {
+        let mut g = IrqGate::new();
+        // a plug: a couple of edges
+        assert_eq!(g.feed(0, 2), GateOut::Ok);
+        assert_eq!(g.feed(500 * MS, 1), GateOut::Ok);
+        // a stuck line: hundreds within one window
+        let mut g = IrqGate::new();
+        assert_eq!(g.feed(10 * MS, IRQ_STORM_MAX), GateOut::Ok);
+        assert_eq!(g.feed(20 * MS, 1), GateOut::Storm);
+        // once tripped it stays tripped
+        assert_eq!(g.feed(10_000 * MS, 0), GateOut::Storm);
+    }
+
+    #[test]
+    fn irq_gate_window_rolls_over() {
+        let mut g = IrqGate::new();
+        for i in 0..50u64 { assert_eq!(g.feed(i * IRQ_WINDOW_NS, IRQ_STORM_MAX), GateOut::Ok); }
     }
 }

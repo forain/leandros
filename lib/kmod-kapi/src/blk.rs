@@ -95,6 +95,13 @@ pub mod env {
 
     pub use crate::irq;
 
+    /// Attach a GIC SPI handler for good with any-CPU routing (`kapi_irq_request_spi_any`).
+    /// `_route_any`: the kernel always routes it to any CPU (`sdhci.route=0` is a built-in-only A/B).
+    pub fn irq_request_spi_any(intid: u32, _route_any: bool, h: crate::irq::IrqHandler, ctx: usize) -> bool {
+        let raw: kmod_abi::KIrqHandler = unsafe { core::mem::transmute(h) };
+        crate::plat::irq_request_spi_any(intid, raw, ctx).is_ok()
+    }
+
     /// CPU identity and reschedule IPIs for completion handlers.
     pub mod ipi {
         pub fn cpu_id() -> usize { unsafe { kmod_abi::blk::sys_blk::kapi_cpu_id() } }
