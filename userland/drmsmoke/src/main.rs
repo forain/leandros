@@ -2078,12 +2078,24 @@ unsafe fn pikms_planes_mode() -> i32 {
         a
     };
     let hide = ovl(0x44, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0 && ovl(0x45, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0;
+    let hide_err = errno();
     let mut z = Ab::new(); z.obj(0x44).prop(MC_P_ZPOS, 7);
-    let zbad = z.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0 && errno() == EINVAL;
+    let zr = z.go(fd, DRM_MODE_ATOMIC_TEST_ONLY);
+    let zerr = errno();
+    let zbad = zr != 0 && zerr == EINVAL;
     let mut w = Ab::new(); w.obj(0x44).prop(PROP_PLANE_CRTC_ID, 1);
     let wrong = w.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
     let unlit = ovl(0x44, 2, 1).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
-    if !report(b"PIKMS_PLANES_ATOMIC_B", hide && zbad && wrong && unlit) { failures += 1; }
+    let hide_a = ovl(0x40, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0;
+    let hide_a_err = errno();
+    let mut za = Ab::new(); za.obj(0x40).prop(MC_P_ZPOS, 7);
+    let zbad_a = za.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    if !report_errno(b"PIKMS_PLANES_A_HIDE", hide_a, hide_a_err) { failures += 1; }
+    if !report(b"PIKMS_PLANES_A_ZPOS_IMMUTABLE", zbad_a) { failures += 1; }
+    if !report_errno(b"PIKMS_PLANES_B_HIDE", hide, hide_err) { failures += 1; }
+    if !report_errno(b"PIKMS_PLANES_B_ZPOS_IMMUTABLE", zbad, if zr == 0 { 0 } else { zerr }) { failures += 1; }
+    if !report(b"PIKMS_PLANES_B_NOT_ON_A", wrong) { failures += 1; }
+    if !report(b"PIKMS_PLANES_B_UNLIT_REFUSED", unlit) { failures += 1; }
     failures
 }
 
