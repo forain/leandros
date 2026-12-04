@@ -66,6 +66,13 @@ def main():
             log = ""
             while time.time() < deadline:
                 _, log = drv("log", timeout=60, env=env)
+                # serial.log can miss the earliest lines (the socket chardev drops output until a reader
+                # attaches); the chardev logfile has everything.
+                try:
+                    with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as _f:
+                        log += "\n" + _f.read().decode("utf-8", "replace")
+                except OSError:
+                    pass
                 if LINE in log or "[el] running at EL" in log:
                     if not ktest or "elcheck PASS" in log or "elcheck FAIL" in log:
                         break
