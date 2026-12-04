@@ -195,6 +195,8 @@ pkg tdb-libs 1.4.15-r1 main Q13WI7L3TcK1dJjOYoBo72Gfv1TwI= aedc39799d5f80de660f0
 pkg tzdata 2026f-r0 main Q1JzZRnBPEGt14rIQs6bAQ1KB6/0g= b7d06e9b1f8fba015d1a1fe29cad800feca509cba787335caff7e6114a98ef90 -
 pkg userspace-rcu 0.15.3-r0 main Q1e0WI8Mfcbj262dk1H3MfIrvxo18= 38f49cbe573e5bcbbea248b134ffc27e3f648baaedc762407795916a64939776 -
 pkg utmps-libs 0.1.3.4-r1 main Q1uU9BAmIzNTjDmXTW6BcPEOrgJLI= cbedd95dd5cef9e58250cc9042ab0d0e0508a799e7649a855fa12f25ba18ee1f -
+pkg v4l-utils 1.32.0-r1 community Q1KtakfjQS1irLWGP7GwFSdSiNGUk= 4bc669d24453024e9cc16503fdad598f5e855fc352fe061218ef8f65c66b77a7 -
+pkg v4l-utils-libs 1.32.0-r1 community Q1Tdy3L8C8pyUgxewyhT5phLfk5vE= 16a5e929f61cb47d85cddb76b6be96a0c59596dd2efe634aa52048b4e88506a9 -
 pkg wayland-libs-client 1.26.0-r0 main Q1xYKAzSE0AqgWNdlsZ+qgg5PpCQc= 8a31a094b379198ca621ff6f62be2faba0d000b715e5b634154e3ff326d4114a -
 pkg wayland-libs-cursor 1.26.0-r0 main Q1C8m8AiaHQTS5S136SnKqYZSvxvg= 16846b9383e7f0fa4abb986c860d8acf44f40bac9d763e52beb2992f30234397 -
 pkg wayland-libs-egl 1.26.0-r0 main Q1prhQMfDPgz+BOveNNUVVF3EyUS4= 650338ca2517897f2d30ef298d5d27167db665df5009313e3d03990bbc4e4acb -
@@ -234,4 +236,5 @@ held so:libgbm.so.1 kmscube
 held so:libpipewire-0.3.so.0 firefox
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 rpi-ffmpeg-libs
+held so:libudev.so.1 v4l-utils
 generated 4d65de5fd9373b5ba82ef0d4a3e2bf823ef4c18851aef326f7bc299c6eac6937
