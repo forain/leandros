@@ -1,0 +1,12 @@
+#!/bin/sh
+# Session-bus activation wrapper for the xdg-desktop-portal frontend.
+# The frontend makes one synchronous call to the cosmic backend at startup
+# with GDBus's default 25 s timeout and drops the error; on aarch64 TCG the
+# backend needs 18-34 s to claim its name, after which Screenshot, camera
+# and location are never exported. Start the backend first with a long
+# timeout, then exec the frontend. A failure here must not block the
+# frontend (the other portals still work).
+if ! /usr/libexec/leandros-sysbus activate org.freedesktop.impl.portal.desktop.cosmic 100; then
+    echo "xdg-desktop-portal-launch: cosmic backend not up after 100 s; starting frontend anyway" >&2
+fi
+exec /usr/libexec/xdg-desktop-portal "$@"
