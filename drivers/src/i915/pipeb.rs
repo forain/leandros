@@ -430,7 +430,7 @@ static SIMPIPE: crate::kenv::kms::KmsPipe2 = crate::kenv::kms::KmsPipe2 {
     wait_idle: sim_wait_idle, cursor: None, mode: sim_mode, dumb_ok: true,
     // No fence-gated queue, vblank gating or lock-free console path in the simulator:
     // console_restore None makes the core call `disable` instead.
-    queue_fenced: None, frame: Some(sim_frame), wait_frame: None, vblank_enable: None, console_restore: None,
+    queue_fenced: None, frame: Some(sim_frame), wait_frame: None, vblank_enable: None, console_restore: None, flip_check: None,
 };
 
 fn sim_worker() {

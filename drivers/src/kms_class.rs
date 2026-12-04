@@ -445,6 +445,7 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
                 wait_frame: if v && o.wait_frame.is_some() { Some(p_wait_frame::<$n>) } else { None },
                 vblank_enable: if v && o.vblank_enable.is_some() { Some(p_vblank_enable::<$n>) } else { None },
                 console_restore: if v && o.console_restore.is_some() { Some(p_restore::<$n>) } else { None },
+                flip_check: None,
             } }; }
             let pipe = if n == 0 { PX[0].call_once(|| mk!(0)) } else { PX[1].call_once(|| mk!(1)) };
             gpu_kms::register_pipe(n + 1, pipe);

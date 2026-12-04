@@ -329,6 +329,14 @@ pub fn frame() -> (u32, u64) {
     (hd1_count(), if t == 0 { sched::monotonic_ns() } else { t })
 }
 
+/// The refusals `queue` raises before it waits or touches the list: pipe present, framebuffer
+/// within the scanout policy. Pure; used by the commit pre-check.
+pub fn precheck(phys: u64, w: u32, h: u32, pitch: u32) -> Result<(), DriverError> {
+    if !available() { return Err(DriverError::NotFound); }
+    if !bpolicy::fb_ok(w, h, phys, pitch) { return Err(DriverError::InvalidParameter); }
+    Ok(())
+}
+
 /// Queue the BO window on channel 1; `ev` (nonzero) completes when the list latched.
 pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result<(), DriverError> {
     if !available() { return Err(DriverError::NotFound); }

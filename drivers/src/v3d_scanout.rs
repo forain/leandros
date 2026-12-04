@@ -248,7 +248,20 @@ static PIKMS_B: gpu_kms::KmsPipe = gpu_kms::KmsPipe {
     name: "pikms-b", modeset: pb_modeset, disable: pb_disable, queue: pb_queue, event: crate::pi_kms::crtcb::event,
     busy: crate::pi_kms::crtcb::busy, wait_idle: crate::pi_kms::crtcb::wait_idle, cursor: None, mode: pb_mode, dumb_ok: false,
     queue_fenced: None, frame: Some(pb_frame), wait_frame: None, vblank_enable: Some(crate::pi_kms::crtcb::vblank_enable), console_restore: Some(pb_restore),
+    flip_check: Some(pb_flip_check),
 };
+
+/// What `pb_queue` refuses before it touches the hardware: a dead token, a source offset outside
+/// the framebuffer, a framebuffer the pipe cannot scan out.
+fn pb_flip_check(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError> {
+    let (phys, w, h, pitch) = {
+        let g = FBS.lock();
+        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        (fb.phys, fb.w, fb.h, fb.pitch)
+    };
+    if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
+    crate::pi_kms::crtcb::precheck(phys, w, h, pitch)
+}
 
 fn pb_check(cfg: &gpu_kms::KmsPipeCfg) -> Result<(), DriverError> {
     if cfg[1].is_some() { return Err(DriverError::InvalidParameter); }
