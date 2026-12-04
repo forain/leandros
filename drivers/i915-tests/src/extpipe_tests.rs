@@ -186,3 +186,66 @@ fn ddb_overlap_is_detected_by_the_simulator() {
     sim.w(0x7119C, 0x1000);           // B latches [400,800) while A is [0,860)
     assert_eq!(sim.violations().len(), 1, "{:?}", sim.violations());
 }
+
+#[test]
+fn breaker_watches_pipe_a_underruns() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    // Nothing lit: the watcher only follows the counter.
+    assert!(!x.watch(&g, 100));
+    x.enable_hdmi(&g, req(1, 1, Timing::M1080, true)).unwrap();
+    assert!(!x.watch(&g, 100), "baseline is the count when the pipe went live");
+    assert!(!x.watch(&g, 100 + BREAKER_UNDERRUNS - 1));
+    assert!(!x.tripped);
+    assert!(x.watch(&g, 100 + BREAKER_UNDERRUNS));
+    assert!(x.tripped);
+    assert!(x.ports[0].is_none(), "the breaker disabled the pipe");
+    assert!(!x.watch(&g, 1000), "already tripped: no second trip");
+    idle(&sim);
+}
+
+#[test]
+fn breaker_baseline_resets_on_a_new_enable() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    x.enable_hdmi(&g, req(1, 1, Timing::M1080, true)).unwrap();
+    assert!(!x.watch(&g, 3));
+    x.disable_pipe(&g, 1);
+    assert!(!x.watch(&g, 50));
+    x.enable_hdmi(&g, req(1, 1, Timing::M1080, true)).unwrap();
+    assert!(!x.watch(&g, 50 + BREAKER_UNDERRUNS - 1));
+}
+
+#[test]
+fn vbt_child_lane_reversal_and_iboost() {
+    let mut c = [0u8; 0x28];
+    assert_eq!(vbt_child_phy(&c), (false, None));
+    c[0x17] = 1 << 1; // lane_reversal
+    assert_eq!(vbt_child_phy(&c), (true, None));
+    c[0x17] = 1 << 3; // iboost flag, level 0 -> 1
+    c[0x25] = 0x00;
+    assert_eq!(vbt_child_phy(&c), (false, Some(1)));
+    c[0x25] = 0x10; // hdmi_iboost_level 1 -> 3
+    assert_eq!(vbt_child_phy(&c), (false, Some(3)));
+    c[0x25] = 0x20; // 2 -> 7
+    assert_eq!(vbt_child_phy(&c), (false, Some(7)));
+    c[0x25] = 0x30; // out of range: default table
+    assert_eq!(vbt_child_phy(&c), (false, None));
+    // Short child: no iboost bytes, no flags.
+    assert_eq!(vbt_child_phy(&c[..0x20]), (false, None));
+}
+
+#[test]
+fn lane_reversal_and_iboost_reach_the_registers() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    let mut r = req(1, 1, Timing::M1080, true);
+    r.lane_rev = true;
+    r.iboost = Some(3);
+    x.enable_hdmi(&g, r).unwrap();
+    assert_eq!(sim.raw(0x64000 + 0x100) >> 16 & 1, 1, "DDI_BUF_CTL port reversal");
+    assert_eq!(sim.raw(0x6C00C) >> 11 & 7, 3, "iboost field of port B");
+}

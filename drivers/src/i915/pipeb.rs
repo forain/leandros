@@ -127,6 +127,33 @@ impl DispHw for KHw {
 /// the self-test). One lock: modesets are rare and slow.
 static EXT: spin::Mutex<ExtPipes> = spin::Mutex::new(ExtPipes::new());
 
+/// Every extra pipe off (kexec quiesce, system suspend): the next kernel / the
+/// resumed one must not inherit a lit DDI-B/C pipe with a live fb scanout.
+/// Never blocks (a modeset holding `EXT` is reported, not waited for).
+pub(super) fn disable_all_real(why: &str) -> Option<String> {
+    let m = super::kms::mmio();
+    if m.va == 0 || super::kms::fake() { return None; }
+    let Some(mut x) = EXT.try_lock() else { return Some(format!("extpipe: busy, not disabled for {}", why)) };
+    if x.ports.iter().all(|p| p.is_none()) { return None; }
+    let hw = KHw { m };
+    x.disable_all(&Guard::new(&hw));
+    if let Some(mut c) = REAL_CUR.try_lock() { *c = [None, None]; }
+    Some(format!("extpipe: all extra pipes off for {}", why))
+}
+
+/// Pipe-A underrun watcher (the `i915-hpd` thread, every wake): the breaker
+/// trips once extra pipes are lit and pipe A keeps underrunning.
+pub(super) fn watch_underruns() {
+    let m = super::kms::mmio();
+    if m.va == 0 || super::kms::fake() { return; }
+    let Some(mut x) = EXT.try_lock() else { return };
+    let hw = KHw { m };
+    if x.watch(&Guard::new(&hw), super::kms::underruns()) {
+        if let Some(mut c) = REAL_CUR.try_lock() { *c = [None, None]; }
+        ilog!("extpipe: pipe A underruns while extra pipes were lit: breaker tripped, extra pipes off");
+    }
+}
+
 /// `/proc/i915` line while any extra pipe is or was configured.
 pub(super) fn proc_line() -> Option<String> {
     if let Some(st) = SIM.try_lock().and_then(|g| g.as_ref().map(|s| s.x.proc_line(&s.hw, false))) { return Some(st); }
@@ -628,7 +655,7 @@ fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::
     let m = super::kms::mmio();
     let req = HdmiReq {
         pipe: pipe as u32 + 1, port: ddi as u32, t: tm, dvi: opt("i915.hdmi_dvi") != Some(0),
-        level: pi.and_then(|p| p.level), iboost: None, lane_rev: false, surf, pitch,
+        level: pi.and_then(|p| p.level), iboost: pi.and_then(|p| p.iboost), lane_rev: pi.map_or(false, |p| p.lane_rev), surf, pitch,
         max_tmds_khz: pi.map_or(0, |p| p.max_tmds_khz), cdclk_khz: super::outputs::cdclk_khz(&m).unwrap_or(0), wide: tm.hd * 9 == tm.vd * 16,
     };
     if !is_dp { return Some((req, None)); }

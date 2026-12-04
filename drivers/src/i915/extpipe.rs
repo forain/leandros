@@ -529,11 +529,27 @@ pub struct ExtPipes {
     pub sagv_taken: bool,
     pub tripped: bool,
     pub underruns: [u32; 2],
+    /// Pipe A underrun count when the first extra pipe went live (the watcher's baseline).
+    pub a_base: u32,
+}
+
+/// Pipe A frames that underran while extra pipes are lit before the breaker trips.
+pub const BREAKER_UNDERRUNS: u32 = 4;
+
+/// VBT child device bytes -> (lane reversal, HDMI iboost value): flags byte 0x17
+/// (bit 1 lane_reversal, bit 3 iboost), `hdmi_iboost_level` in the high nibble of
+/// byte 0x25 mapped as Linux `translate_iboost` ({1, 3, 7}; else the table default).
+pub fn vbt_child_phy(c: &[u8]) -> (bool, Option<u32>) {
+    let Some(&f) = c.get(0x17) else { return (false, None) };
+    let ib = if f & (1 << 3) != 0 {
+        c.get(0x25).and_then(|&b| [1u32, 3, 7].get((b >> 4) as usize).copied())
+    } else { None };
+    (f & (1 << 1) != 0, ib)
 }
 
 impl ExtPipes {
     pub const fn new() -> Self {
-        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2] }
+        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2], a_base: 0 }
     }
 
     fn busy_dplls<H: DispHw + ?Sized>(h: &H) -> [bool; 3] {
@@ -753,6 +769,16 @@ impl ExtPipes {
         self.tripped = true;
         h.log("extpipe: breaker tripped");
         self.disable_all(h);
+    }
+
+    /// The pipe-A underrun watcher: `total` is the running pipe A underrun count.
+    /// Follows the counter while no extra pipe is lit; trips the breaker once
+    /// `BREAKER_UNDERRUNS` more frames underran since the pipes went live.
+    /// Returns true when it tripped now.
+    pub fn watch<H: DispHw>(&mut self, h: &H, total: u32) -> bool {
+        if self.ports.iter().all(|p| p.is_none()) || self.tripped { self.a_base = total; return false; }
+        if total.wrapping_sub(self.a_base) >= BREAKER_UNDERRUNS { self.trip(h); return true; }
+        false
     }
 
     /// The `/proc/i915 extpipe:` line.
