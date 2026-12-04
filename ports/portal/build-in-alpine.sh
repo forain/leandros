@@ -44,8 +44,13 @@ esac
   [ -f /netretry/netretry.sh ] && { . /netretry/netretry.sh; net_shim; }
   [ "$(uname -m)" = "$ARCH" ] || { echo "container is $(uname -m), wanted $ARCH"; exit 3; }
   [ "${ALPINE_REL:?}" = edge ] || grep -q "^${ALPINE_REL}\." /etc/alpine-release || { echo "want Alpine $ALPINE_REL, got $(cat /etc/alpine-release)"; exit 3; }
-  apk add --no-cache xdg-desktop-portal glib-dev binutils file patchelf build-base
-  XDPVER=$(apk info -e -v xdg-desktop-portal)
+  # LeandrOS' patched frontend (forain/leandros-apk, xdg-desktop-portal-leandros): leaves the PipeWire loop before
+  # freeing it, which Alpine's 1.22.1 does not (musl robust-list SEGV at Camera finalize). It provides and replaces
+  # xdg-desktop-portal with provider_priority, same version, so every later step is unchanged.
+  cp /src/leandros-apk-20261201.rsa.pub /etc/apk/keys/
+  echo "https://forain.github.io/leandros-apk/edge/leandros" >> /etc/apk/repositories
+  apk add --no-cache xdg-desktop-portal-leandros glib-dev binutils file patchelf build-base
+  XDPVER=$(apk info -e -v xdg-desktop-portal-leandros)
   echo "package: $XDPVER $(apk info -e -v glib) (alpine $(cat /etc/alpine-release))"
 
   S=/tmp/portal-stage-$ARCH

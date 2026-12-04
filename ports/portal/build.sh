@@ -35,7 +35,7 @@ stage_alpine() {
   . "$ROOT/scripts/container-lib.sh"
   leandros_pick_alpine || { echo "no Alpine backend: $ALPINE_WHY"; return 1; }
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/portal-port-src.XXXXXX")
-  cp "$HERE/build-in-alpine.sh" "$HERE/pw-stub-symbols.txt" "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
+  cp "$HERE/build-in-alpine.sh" "$HERE/pw-stub-symbols.txt" "$ROOT/ports/mesa/ssp_guard.c" "$HERE/leandros-apk-20261201.rsa.pub" "$SNAP/"
   # sonames the image packs itself (keep in sync with ports/firefox/build.sh)
   : > "$SNAP/image-sonames.txt"
   [ -f "$ROOT/ports/firefox/build.sh" ] && sed -n '/^cat > "\$SNAP\/image-sonames.txt"/,/^EOF/p' "$ROOT/ports/firefox/build.sh" \
