@@ -179,3 +179,82 @@ mod tests {
         assert!(!cea_has_hdmi_vsdb(&notcea));
     }
 }
+
+#[path = "../../src/edid_vrr.rs"]
+mod edid_vrr;
+
+#[cfg(test)]
+mod vrr_tests {
+    use super::edid_vrr::*;
+
+    // Real sink EDIDs (Samsung LU28R55, read from sysfs): HDMI carries the AMD
+    // FreeSync VSDB plus a GTF range descriptor; DP only the range descriptor.
+    const HDMI: &[u8] = include_bytes!("../fixtures/samsung_lu28r55_hdmi.bin");
+    const DP: &[u8] = include_bytes!("../fixtures/samsung_lu28r55_dp.bin");
+
+    fn fix(b: &mut [u8]) { let s = b[..127].iter().fold(0u8, |a, x| a.wrapping_add(*x)); b[127] = 0u8.wrapping_sub(s); }
+
+    #[test]
+    fn real_hdmi_range_descriptor() { assert_eq!(range_limits(HDMI), Some((40, 60))); }
+
+    #[test]
+    fn real_hdmi_amd_vsdb() {
+        assert_eq!(vrr_range(HDMI), Some(VrrRange { min_hz: 40, max_hz: 60, source: VrrSource::AmdVsdb }));
+    }
+
+    #[test]
+    fn real_dp_range_limits_only() {
+        assert_eq!(range_limits(DP), Some((40, 60)));
+        assert_eq!(vrr_range(DP), Some(VrrRange { min_hz: 40, max_hz: 60, source: VrrSource::RangeLimits }));
+    }
+
+    #[test]
+    fn narrow_range_is_not_vrr() {
+        let mut e = DP.to_vec();
+        let off = [54usize, 72, 90, 108].into_iter().find(|&o| e[o + 3] == 0xfd).unwrap();
+        e[off + 5] = 55; e[off + 6] = 60;
+        assert_eq!(range_limits(&e), Some((55, 60)));
+        assert_eq!(vrr_range(&e), None);
+    }
+
+    #[test]
+    fn range_offset_flags() {
+        let mut e = DP.to_vec();
+        let off = [54usize, 72, 90, 108].into_iter().find(|&o| e[o + 3] == 0xfd).unwrap();
+        e[off + 4] = 2; e[off + 5] = 48; e[off + 6] = 0x10; // max 16 + 255
+        assert_eq!(range_limits(&e), Some((48, 271)));
+        e[off + 4] = 3; e[off + 5] = 1;
+        assert_eq!(range_limits(&e), Some((256, 271)));
+    }
+
+    #[test]
+    fn amd_vsdb_needs_caps_bit() {
+        let mut e = HDMI.to_vec();
+        let pos = e[128..].windows(4).position(|w| w == [0x68, 0x1a, 0x00, 0x00]).unwrap() + 128;
+        e[pos + 5] = 0; // feature caps: no FreeSync
+        fix(&mut e[128..]);
+        // falls back to the range descriptor
+        assert_eq!(vrr_range(&e).unwrap().source, VrrSource::RangeLimits);
+    }
+
+    #[test]
+    fn hdmi_forum_vrr() {
+        let mut e = vec![0u8; 256];
+        e[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+        e[126] = 1;
+        e[128] = 2; e[129] = 3;
+        // HF-VSDB, 9 payload bytes: VRRmin 48, VRRmax 120.
+        let hf = [0xd8u8, 0x5d, 0xc4, 1, 0x78, 0x80, 0x00, 48, 120];
+        e[132] = 3 << 5 | hf.len() as u8;
+        e[133..133 + hf.len()].copy_from_slice(&hf);
+        e[130] = 133 + hf.len() as u8;
+        assert_eq!(vrr_range(&e), Some(VrrRange { min_hz: 48, max_hz: 120, source: VrrSource::HdmiForum }));
+    }
+
+    #[test]
+    fn garbage_is_none() {
+        assert_eq!(vrr_range(&[]), None);
+        assert_eq!(vrr_range(&[0u8; 128]), None);
+        assert_eq!(vrr_range(&HDMI[..100]), None);
+    }
+}

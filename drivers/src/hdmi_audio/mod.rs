@@ -320,7 +320,7 @@ mod hw {
             if rd(h, HDMI_RAM_PACKET_STATUS) & bit != 0 {
                 wr(h, HDMI_RAM_PACKET_CONFIG, cfg | bit | RAM_PACKET_ENABLE);
                 // Retried on later ticks without waiting; logged once.
-                if self.infoframe.defer() {
+                if self.infoframe.defer(env::monotonic_ns()) {
                     logf!("[hdmiaud] audio InfoFrame slot busy: rewrite deferred to later ticks\n");
                 }
                 return;
@@ -344,7 +344,7 @@ mod hw {
             if !self.infoframe.is_pending() || self.hdmi == 0 { return; }
             let h = self.hdmi;
             let bit = 1u32 << AUDIO_PACKET_ID;
-            match self.infoframe.tick(rd(h, HDMI_RAM_PACKET_STATUS) & bit != 0) {
+            match self.infoframe.tick(env::monotonic_ns(), rd(h, HDMI_RAM_PACKET_STATUS) & bit != 0) {
                 InfoframeStep::Nothing => {}
                 InfoframeStep::Disable => { let cfg = rd(h, HDMI_RAM_PACKET_CONFIG); wr(h, HDMI_RAM_PACKET_CONFIG, cfg & !bit); }
                 InfoframeStep::Write => self.store_infoframe(),
