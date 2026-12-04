@@ -529,11 +529,27 @@ pub struct ExtPipes {
     pub sagv_taken: bool,
     pub tripped: bool,
     pub underruns: [u32; 2],
+    /// Pipe A underrun count when the first extra pipe went live (the watcher's baseline).
+    pub a_base: u32,
+}
+
+/// Pipe A frames that underran while extra pipes are lit before the breaker trips.
+pub const BREAKER_UNDERRUNS: u32 = 4;
+
+/// VBT child device bytes -> (lane reversal, HDMI iboost value): flags byte 0x17
+/// (bit 1 lane_reversal, bit 3 iboost), `hdmi_iboost_level` in the high nibble of
+/// byte 0x25 mapped as Linux `translate_iboost` ({1, 3, 7}; else the table default).
+pub fn vbt_child_phy(c: &[u8]) -> (bool, Option<u32>) {
+    let Some(&f) = c.get(0x17) else { return (false, None) };
+    let ib = if f & (1 << 3) != 0 {
+        c.get(0x25).and_then(|&b| [1u32, 3, 7].get((b >> 4) as usize).copied())
+    } else { None };
+    (f & (1 << 1) != 0, ib)
 }
 
 impl ExtPipes {
     pub const fn new() -> Self {
-        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2] }
+        ExtPipes { ports: [None, None], dplls: Dplls { owner: [None; 3] }, sagv_taken: false, tripped: false, underruns: [0; 2], a_base: 0 }
     }
 
     fn busy_dplls<H: DispHw + ?Sized>(h: &H) -> [bool; 3] {
@@ -578,10 +594,15 @@ impl ExtPipes {
     /// Everything `enable_hdmi` would reject, without touching hardware
     /// (backs TEST_ONLY).
     pub fn check_hdmi<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq) -> Result<(u32, Params), ExtErr> {
+        self.check_hdmi_ex(h, r, false)
+    }
+
+    /// `replace`: the pipe's own live port is going away first (a mode change:
+    /// drop, then enable), so it is not Busy.
+    fn check_hdmi_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, replace: bool) -> Result<(u32, Params), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        if self.ports[r.pipe as usize - 1].is_some() { return Err(ExtErr::Busy); }
-        if self.ports.iter().flatten().any(|p| p.req.port == r.port) { return Err(ExtErr::Busy); }
+        self.check_free(r, replace)?;
         let mut lim = 300_000u32;
         if r.max_tmds_khz != 0 { lim = lim.min(r.max_tmds_khz); }
         if r.cdclk_khz != 0 { lim = lim.min(r.cdclk_khz); }
@@ -591,6 +612,32 @@ impl ExtPipes {
         let id = self.dplls.peek(Self::busy_dplls(h)).ok_or(ExtErr::NoPll)?;
         self.allocs(h, self.widths(h, Some(r), None), Some(r))?;
         Ok((id, p))
+    }
+
+    /// The pipe and DDI of `r` are free (or, with `replace`, only held by this pipe's own port).
+    fn check_free(&self, r: &HdmiReq, replace: bool) -> Result<(), ExtErr> {
+        let own = r.pipe as usize - 1;
+        if self.ports[own].is_some() && !replace { return Err(ExtErr::Busy); }
+        let other = self.ports.iter().enumerate().any(|(i, p)| p.as_ref().map_or(false, |p| p.req.port == r.port) && !(replace && i == own));
+        if other { return Err(ExtErr::Busy); }
+        Ok(())
+    }
+
+    /// Pipe `r.pipe` is already lit on `r.port` with exactly this mode: a
+    /// commit asking for it again changes nothing.
+    pub fn lit_as_asked(&self, r: &HdmiReq) -> bool {
+        (1..=2).contains(&r.pipe) && self.ports[r.pipe as usize - 1].as_ref().map_or(false, |p| p.req.port == r.port && p.req.t == r.t)
+    }
+
+    /// TEST_ONLY for a whole commit: every entry (HDMI, or DP with its config)
+    /// that is not already lit as asked must be enableable once its pipe's
+    /// current port (if any) has been dropped.
+    pub fn check_cfg<H: DispHw + ?Sized>(&self, h: &H, reqs: &[(HdmiReq, Option<dp::DpCfg>)]) -> Result<(), ExtErr> {
+        for (r, d) in reqs {
+            if self.lit_as_asked(r) { continue; }
+            match d { Some(c) => self.check_dp_ex(h, r, c, true).map(|_| ())?, None => self.check_hdmi_ex(h, r, true).map(|_| ())? }
+        }
+        Ok(())
     }
 
     fn range(p: &PlaneAlloc) -> (u32, u32) { (p.plane.0.min(p.cursor.0), p.plane.1.max(p.cursor.1)) }
@@ -649,10 +696,13 @@ impl ExtPipes {
     /// Everything `enable_dp` would reject, without touching hardware: the
     /// DPLL (any of 1..3), the link configuration and the DDB plan.
     pub fn check_dp<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg) -> Result<(u32, dp_train::Link), ExtErr> {
+        self.check_dp_ex(h, r, cfg, false)
+    }
+
+    fn check_dp_ex<H: DispHw + ?Sized>(&self, h: &H, r: &HdmiReq, cfg: &dp::DpCfg, replace: bool) -> Result<(u32, dp_train::Link), ExtErr> {
         if self.tripped { return Err(ExtErr::Tripped); }
         if !(1..=2).contains(&r.pipe) || !(1..=2).contains(&r.port) { return Err(ExtErr::Inval); }
-        if self.ports[r.pipe as usize - 1].is_some() { return Err(ExtErr::Busy); }
-        if self.ports.iter().flatten().any(|p| p.req.port == r.port) { return Err(ExtErr::Busy); }
+        self.check_free(r, replace)?;
         let t = &r.t;
         if t.clock == 0 || t.hd == 0 || t.ht <= t.hd || t.vd == 0 || t.vt <= t.vd || r.pitch < t.hd * 4 { return Err(ExtErr::Inval); }
         if r.cdclk_khz != 0 && t.clock > r.cdclk_khz {
@@ -753,6 +803,16 @@ impl ExtPipes {
         self.tripped = true;
         h.log("extpipe: breaker tripped");
         self.disable_all(h);
+    }
+
+    /// The pipe-A underrun watcher: `total` is the running pipe A underrun count.
+    /// Follows the counter while no extra pipe is lit; trips the breaker once
+    /// `BREAKER_UNDERRUNS` more frames underran since the pipes went live.
+    /// Returns true when it tripped now.
+    pub fn watch<H: DispHw>(&mut self, h: &H, total: u32) -> bool {
+        if self.ports.iter().all(|p| p.is_none()) || self.tripped { self.a_base = total; return false; }
+        if total.wrapping_sub(self.a_base) >= BREAKER_UNDERRUNS { self.trip(h); return true; }
+        false
     }
 
     /// The `/proc/i915 extpipe:` line.

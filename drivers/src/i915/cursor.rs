@@ -58,7 +58,7 @@ const PIPECONF_A: u32 = 0x70008;
 /// Largest cursor gen9 scans out: 256x256 ARGB (Linux's DRM_CAP_CURSOR_WIDTH
 /// on skl+). 64 and 128 are the other square sizes the hardware has.
 const SIZE: u32 = 256;
-const BYTES: usize = (SIZE * SIZE * 4) as usize;
+pub(super) const BYTES: usize = (SIZE * SIZE * 4) as usize;
 /// MCURSOR_MODE_{64,128,256}_ARGB_AX.
 fn mode_for(size: u32) -> u32 { match size { 64 => 0x27, 128 => 0x22, _ => 0x23 } }
 /// gen9: 896 blocks, the last 4 reserved.

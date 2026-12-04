@@ -273,6 +273,7 @@ fn fake_device() -> Option<Device> {
 /// GOP surface back).
 pub fn kexec_quiesce() -> alloc::vec::Vec<String> {
     let mut v = alloc::vec::Vec::new();
+    v.extend(pipeb::disable_all_real("kexec"));
     v.extend(vblank::kexec_irq_off());
     v.extend(exec::kexec_quiesce());
     v
@@ -281,7 +282,10 @@ pub fn kexec_quiesce() -> alloc::vec::Vec<String> {
 /// System-sleep hooks (kernel pm): display plane off / back on. The render
 /// engines need nothing for a freeze cycle (no power loss); S3 needs the GT
 /// re-initialised and the modeset restored.
-pub fn pm_suspend() -> Result<String, String> { kms::pm_plane_off() }
+pub fn pm_suspend() -> Result<String, String> {
+    let x = pipeb::disable_all_real("suspend");
+    kms::pm_plane_off().map(|s| match x { Some(x) => alloc::format!("{}; {}", x, s), None => s })
+}
 pub fn pm_resume() -> Result<String, String> { kms::pm_plane_on() }
 
 /// Run the probe and, when asked, the engine bring-up. Called once from
