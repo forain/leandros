@@ -1174,7 +1174,7 @@ fn sae_join_ignores_the_stale_disassoc_before_ext_auth_req() {
     d.scan(&[SSID], 1000, &mut NoObserver).unwrap();
     let req_data = auth_status(1, AP, SSID, &[0; 16]);
     // The first join is cancelled by the stale leave (no EXT_AUTH_REQ); only the re-issued join gets one.
-    d.fw.on("join", vec![evf(ev::DISASSOC, 0, 8, 0, &[])]);
+    d.fw.on("join", vec![evf(ev::DISASSOC_IND, 0, 8, 0, &[]), evf(ev::LINK, 0, 2, 0, &[])]);
     d.fw.on("join", vec![evf(ev::EXT_AUTH_REQ, 0, 0, 0, &req_data)]);
     d.fw.on_iovar = Some(Box::new(|name, data| {
         if name != "mgmt_frame" { return vec![]; }

@@ -894,6 +894,7 @@ impl RxSink for Rx {
                     self.link_seen = true;
                     self.bssid = e.addr;
                 } else {
+                    if self.sae_join && self.joining && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
                     let was = self.link_up || self.joining;
                     self.link_up = false;
                     if was && self.down.is_none() { self.down = Some(Down::LinkLost { reason: e.reason }); }
@@ -936,7 +937,7 @@ impl RxSink for Rx {
             }
             ev::DEAUTH | ev::DEAUTH_IND | ev::DISASSOC | ev::DISASSOC_IND => {
                 let by_ap = matches!(e.event_type, ev::DEAUTH_IND | ev::DISASSOC_IND);
-                if self.sae_join && self.joining && !by_ap && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
+                if self.sae_join && self.joining && (!by_ap || e.reason == 8) && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
                 let r = e.reason as u16;
                 let d = if matches!(e.event_type, ev::DEAUTH | ev::DEAUTH_IND) {
                     Down::Deauth { reason: r, by_ap }
