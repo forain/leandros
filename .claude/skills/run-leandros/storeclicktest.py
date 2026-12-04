@@ -77,7 +77,7 @@ sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30
 ser.pump(60 * scale)
 # GPU-only gate: the store must be on the GL/wgpu path (no software/tiny-skia rendering; wgpu_hal::vulkan enumerate_adapters errors from the venus-less ICD are benign)
 put("/tmp/gate.sh", ["#!/bin/sh", "for p in /proc/[0-9]*; do",
-    "  [ \"$(cat $p/comm 2>/dev/null)\" = cosmic-store ] || continue",
+    "  tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'cosmic-store appstream' || continue",
     "  tr '\\0' '\\n' < $p/environ | grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' | grep -E '^(WGPU_BACKEND|ICED_BACKEND)='; done",
     "echo GATEVK=$(grep -ciE 'tiny.?skia|llvmpipe|softpipe|swrast' /tmp/store.log)"])
 go = sh("/tmp/gate.sh 2>&1", 60)
