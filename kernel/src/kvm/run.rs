@@ -396,7 +396,8 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             Flow::Resume
         }
         Exit::DataAbort(da) => {
-            match vm.fault(Some(&**v), da.ipa, da.write, false) {
+            let (fw, fx) = ::kvm::esr::fault_access(&Exit::DataAbort(da));
+            match vm.fault(Some(&**v), da.ipa, fw, fx) {
                 Ok(()) => return Flow::Resume,
                 Err(FaultErr::Bad) => return internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, da.ipa]),
                 Err(_) => {} // no memslot / read-only slot: MMIO
@@ -436,7 +437,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             advance(hw, raw.esr);
             Flow::User(0)
         }
-        Exit::InstAbort(ia) => match vm.fault(Some(&**v), ia.ipa, false, true) {
+        Exit::InstAbort(ia) => match { let (fw, fx) = ::kvm::esr::fault_access(&Exit::InstAbort(ia)); vm.fault(Some(&**v), ia.ipa, fw, fx) } {
             Ok(()) => Flow::Resume,
             Err(FaultErr::Bad) => internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, ia.ipa]),
             // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.

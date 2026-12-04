@@ -251,3 +251,35 @@ pub static SGI1R: [u32; 9] = [
     0xb9000c22, // str w2, [x1, #12]
     0x14000000, // b .
 ];
+
+/// s1ptwaf prologue (MMU off): report ID_AA64MMFR1.HAFDBS by MMIO, then program MAIR/TCR/TTBR0 from x1..x3 (host-set),
+/// turn the stage-1 MMU on and branch to x5. x9 = MMIO base on exit, for the code the host places at x5.
+pub static S1PTW_PRE: [u32; 13] = [
+    0xd5380720, // mrs x0, ID_AA64MMFR1_EL1
+    0xd3400c00, // ubfx x0, x0, #0, #4
+    0xd2a12009, // movz x9, #0x900, lsl #16
+    0xb9000120, // str w0, [x9]
+    0xd518a201, // msr MAIR_EL1, x1
+    0xd5182042, // msr TCR_EL1, x2
+    0xd5182003, // msr TTBR0_EL1, x3
+    0xd5033fdf, // isb
+    0xd5381004, // mrs x4, SCTLR_EL1
+    0xb2400084, // orr x4, x4, #1
+    0xd5181004, // msr SCTLR_EL1, x4
+    0xd5033fdf, // isb
+    0xd61f00a0, // br x5
+];
+
+/// s1ptwaf code page executed through the AF=0 L3 entry: report 0x5a
+pub static S1PTW_EXEC: [u32; 3] = [
+    0x52800b42, // movz w2, #0x5a
+    0xb9000122, // str w2, [x9]
+    0x14000000, // b .
+];
+
+/// s1ptwaf data case: load through the AF=0 L3 entry (x7), report the loaded value
+pub static S1PTW_LOAD: [u32; 3] = [
+    0xb94000e6, // ldr w6, [x7]
+    0xb9000126, // str w6, [x9]
+    0x14000000, // b .
+];
