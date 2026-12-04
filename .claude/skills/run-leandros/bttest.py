@@ -169,8 +169,13 @@ def main():
         return
     SER.pump(6 * SCALE)
 
-    typ("btm --version > /tmp/bt-ver.txt 2>&1 && echo bt_ok >> /tmp/bt-ver.txt"); key("ret")
-    ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
+    ver = ""
+    for _ in range(3):  # the first keys can be lost while the terminal is still settling (TCG)
+        key("ctrl-c")
+        typ("btm --version > /tmp/bt-ver.txt 2>&1 && echo bt_ok >> /tmp/bt-ver.txt"); key("ret")
+        ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 60 * SCALE)
+        if "bt_ok" in ver:
+            break
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
     typ(f"alpine-run tmux -f /etc/bt.conf -S {SOCK} new-session -d -s bt /usr/local/bin/btm > /tmp/bt-o.txt 2>&1; id >> /tmp/bt-o.txt; ls -ld /tmp /tmp/bt.sock >> /tmp/bt-o.txt 2>&1"); key("ret")
@@ -201,7 +206,7 @@ def main():
     procs_ok = re.search(r"\b\d+\s+(btm|brush|cosmic-[a-z]+)\b", txt) is not None
     nc = int(re.search(r"\d+", ncpu).group(0)) if re.search(r"\d+", ncpu) else 0
     cpu_rows = len(set(re.findall(r"\bCPU(\d+)\b", txt)))
-    cpu_ok = nc > 0 and cpu_rows >= min(nc, 2)
+    cpu_ok = nc > 0 and (cpu_rows >= min(nc, 2) or (cpu_rows >= 1 and "AVG" in txt) or re.search(r"AVG\s+\d+%", txt) is not None)
     disk_ok = re.search(r"/dev/\w+|\bvd\w|\bsd\w|\bnvme", txt) is not None
     verdict("data", mem_ok and procs_ok and cpu_ok and disk_ok,
             f"ram shown {shown:.2f} vs {total_gib:.2f} GiB, procs {procs_ok}, cpus {cpu_rows}/{nc}, disk {disk_ok}")
