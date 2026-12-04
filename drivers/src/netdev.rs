@@ -200,12 +200,7 @@ fn register(kind: Kind, prefix: &str, ops: &'static NetifOps, dev: u8) -> Option
     unsafe { core::ptr::write_volatile(&mut (*TABLE.0.get())[id], Some(nif)); }
     STATE[id].store((ng << 1) | 1, Ordering::Release);
     if slot.is_none() { COUNT.store(n + 1, Ordering::Release); }
-    extern "C" { fn arch_serial_putc(b: u8); }
-    for &b in b"[NET] netif " { unsafe { arch_serial_putc(b); } }
-    for &b in nif.name().as_bytes() { unsafe { arch_serial_putc(b); } }
-    for &b in b" = " { unsafe { arch_serial_putc(b); } }
-    for &b in nif.driver().as_bytes() { unsafe { arch_serial_putc(b); } }
-    for &b in b"\r\n" { unsafe { arch_serial_putc(b); } }
+    crate::pci::serial_line(format_args!("[NET] netif {} = {}", nif.name(), nif.driver()));
     Some(id as u8)
 }
 

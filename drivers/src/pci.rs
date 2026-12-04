@@ -102,10 +102,12 @@ unsafe fn pci_read_config(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn serial_debug(msg: &str) {
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in msg.as_bytes() {
-        unsafe { arch_serial_putc(b); }
-    }
+    // Through the kernel console stage (per-CPU line stage), not raw UART bytes: a raw
+    // putc loop spliced into other CPUs' and tasks' lines in driver-heavy boots
+    // (lane testharden). Pieces of one line still join on this CPU's stage until '\n'.
+    extern "C" { fn serial_print(s: *const u8, len: usize); }
+    if msg.is_empty() { return; }
+    unsafe { serial_print(msg.as_ptr(), msg.len()); }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -165,11 +167,13 @@ pub fn serial_debug_dec(mut v: u64) {
 }
 
 pub fn serial_debug_hex_64(v: u64) {
-    serial_debug("0x");
-    for i in (0..16).rev() {
-        let digit = hex_digit(((v >> (i * 4)) & 0xF) as u8);
-        serial_debug(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(&digit, 1)) });
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for i in 0..16 {
+        buf[17 - i] = hex_digit(((v >> (i * 4)) & 0xF) as u8);
     }
+    serial_debug(unsafe { core::str::from_utf8_unchecked(&buf) });
 }
 
 /// Verbose per-frame/per-sample serial logging for the render and audio hot

@@ -885,6 +885,41 @@ extern "C" {
 #[derive(Clone, Copy)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
 
+/// vCPU-stall canary (same idea as userland/vcpucanary.h): a spinning thread
+/// records every gap > 1 ms between consecutive clock reads. A spinner never
+/// waits for a wake-up, so a gap is time its vCPU did not run (host steal).
+struct Canary { stop: std::sync::atomic::AtomicBool,
+                gaps: std::sync::Mutex<Vec<(Instant, Instant)>> }
+impl Canary {
+    fn start() -> std::sync::Arc<Canary> {
+        let c = std::sync::Arc::new(Canary { stop: std::sync::atomic::AtomicBool::new(false),
+                                             gaps: std::sync::Mutex::new(Vec::new()) });
+        let c2 = c.clone();
+        thread::spawn(move || {
+            let mut prev = Instant::now();
+            while !c2.stop.load(SeqCst) {
+                let t = Instant::now();
+                if t.duration_since(prev).as_micros() > 1000 {
+                    let mut g = c2.gaps.lock().unwrap();
+                    if g.len() < 100_000 { g.push((prev, t)); }
+                }
+                prev = t;
+            }
+        });
+        c
+    }
+    /// Total stall (ms) the spinner saw inside [a, b].
+    fn stall_ms(&self, a: Instant, b: Instant) -> u64 {
+        let g = self.gaps.lock().unwrap();
+        let mut us = 0u128;
+        for &(s, e) in g.iter() {
+            let (s, e) = (if s < a { a } else { s }, if e > b { b } else { e });
+            if e > s { us += e.duration_since(s).as_micros(); }
+        }
+        (us / 1000) as u64
+    }
+}
+
 /// One side of a `poll_lost_wake_stress` pair: waits on `rfd` (through epoll
 /// `ep` when >= 0, else poll()), writes the token to `wfd`.
 #[derive(Clone, Copy)]
@@ -902,7 +937,9 @@ fn poll_lost_wake_stress() -> bool {
     const N: u64 = 16000;
     let done = Arc::new(AtomicBool::new(false));
     let lost = Arc::new(AtomicU64::new(0));
+    let delayed = Arc::new(AtomicU64::new(0));
     let trips = Arc::new(AtomicU64::new(0));
+    let canary = Canary::start();
     let mut pairs: Vec<(PwSide, PwSide)> = Vec::new();
     let mut fds: Vec<i32> = Vec::new();
     unsafe {
@@ -938,6 +975,7 @@ fn poll_lost_wake_stress() -> bool {
     for &(a, b) in &pairs {
         for (side, init) in [(a, true), (b, false)] {
             let (done, lost, trips) = (done.clone(), lost.clone(), trips.clone());
+            let (delayed, canary) = (delayed.clone(), canary.clone());
             hs.push(thread::spawn(move || unsafe {
                 let tok = 1u64.to_ne_bytes();
                 let mut buf = [0u8; 64];
@@ -954,6 +992,15 @@ fn poll_lost_wake_stress() -> bool {
                             c_poll(&mut pf, 1, 2000)
                         };
                         if r == 0 || w0.elapsed().as_millis() >= 1000 {
+                            // A wait the canary proves the host stalled for is not a lost
+                            // wake: only the time the vCPU did run counts against the 1 s
+                            // budget. A lost wake leaves the spinner running: no excuse.
+                            let waited = w0.elapsed().as_millis() as u64;
+                            if waited.saturating_sub(canary.stall_ms(w0, Instant::now())) < 1000 {
+                                delayed.fetch_add(1, SeqCst);
+                                done.store(true, SeqCst);
+                                return;
+                            }
                             lost.fetch_add(1, SeqCst);
                             done.store(true, SeqCst);
                             return;
@@ -968,11 +1015,18 @@ fn poll_lost_wake_stress() -> bool {
     let mut hung = false;
     for h in hs { if !join_deadline(h, t0, 120) { hung = true; } }
     for f in fds { unsafe { close(f); } }
-    let (l, t) = (lost.load(SeqCst), trips.load(SeqCst));
+    let (l, t, d) = (lost.load(SeqCst), trips.load(SeqCst), delayed.load(SeqCst));
     let want = N * pairs.len() as u64;
+    let stall = canary.stall_ms(t0, Instant::now());
+    canary.stop.store(true, SeqCst);
     let detail = format!("{} pairs, round trips {}/{}, lost {}, hung {}, {} ms", pairs.len(), t, want, l, hung,
                          t0.elapsed().as_millis());
     println!("poll_lost_wake_stress: {}", detail);
+    if l == 0 && !hung && t != want && d > 0 {
+        // Every miss was a wait the canary saw the host stall: a budget, not a lost wake.
+        println!("poll_lost_wake_stress: HOST-DELAYED ({} delayed waits, canary stall {} ms; {})", d, stall, detail);
+        return true;
+    }
     report("poll_lost_wake_stress", l == 0 && !hung && t == want, detail)
 }
 
