@@ -467,7 +467,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             let vg = {
                 let mut guard = vm.vgic.lock();
                 match guard.as_mut() {
-                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm)) { Some(g.take_kicks()) } else { None },
+                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm, Some(v))) { Some(g.take_kicks()) } else { None },
                     None => None,
                 }
             };
