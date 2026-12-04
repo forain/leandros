@@ -5465,6 +5465,22 @@ pub fn v3d_bo_hold(handle: u32, open_id: u32) -> i64 {
     }
 }
 
+/// GPU virtual address range `(va, size)` of a v3d BO this open can reach, for the submit
+/// address checks. `None` for a handle that is unknown, unreachable, a dumb BO, or has no
+/// v3d mapping.
+pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
+    let obj = {
+        let blobs = BLOB_BUFFERS.lock();
+        match blobs.get(&handle) {
+            Some(h) if open_may_reach(open_id, h.owner) => h.obj,
+            _ => return None,
+        }
+    };
+    let objs = BLOB_OBJS.lock();
+    let o = objs.get(&obj)?;
+    if o.v3d_va == 0 { None } else { Some((o.v3d_va, o.size)) }
+}
+
 /// Drop a reference taken by `v3d_bo_hold` (`kapi_v3d_bo_unref`).
 pub fn v3d_bo_unref(obj: u32) { blob_unref(obj, 0); }
 

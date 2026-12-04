@@ -273,6 +273,7 @@ pub mod v3d {
         let _ = crate::drm_device_interface::syncobj_install(h, open_id, 0, fence);
     }
     pub fn bo_hold(h: u32, open_id: u32) -> i64 { crate::drm_device_interface::v3d_bo_hold(h, open_id) }
+    pub fn bo_span(h: u32, open_id: u32) -> Option<(u64, u64)> { crate::drm_device_interface::v3d_bo_span(h, open_id) }
     pub fn bo_unref(obj: u32) { crate::drm_device_interface::v3d_bo_unref(obj) }
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { crate::drm_device_interface::v3d_bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { crate::drm_device_interface::v3d_queue_wait(deadline) }
