@@ -1587,6 +1587,18 @@ impl<F: Fwil> Brcmf<F> {
                     let ev: Vec<alloc::string::String> = self.rx.recent.iter().filter(|r| r.0 != 69).map(|r| alloc::format!("{}/{}/{}", r.0, r.1, r.2)).collect();
                     self.log(&alloc::format!("SAE join ended: ext_auth_req {} auth frames queued {} events(type/status/reason) {}",
                                              self.rx.ext_auth_req as u8, self.rx.auth_rx.len(), ev.join(" ")));
+                    // What the firmware really put in its association request, and what it holds.
+                    match self.assoc_req_rsn() {
+                        Ok(ie) => self.log(&alloc::format!("SAE diag: assoc request RSN IE {}", hex(&ie))),
+                        Err(e) => self.log(&alloc::format!("SAE diag: assoc request RSN IE unavailable: {}", e)),
+                    }
+                    for name in ["mfp", "wpaie"] {
+                        let mut b = [0u8; 64];
+                        match self.fw.iovar_get(name, &mut b) {
+                            Ok(n) => self.log(&alloc::format!("SAE diag: {} = {}", name, hex(&b[..n.min(64)]))),
+                            Err(e) => self.log(&alloc::format!("SAE diag: {} get refused: {:?}", name, e)),
+                        }
+                    }
                 }
                 let _ = self.fw.cmd_set(cmd::DISASSOC, &scb_val(REASON_LEAVING, [0; 6]));
                 self.rx.link_up = false;
