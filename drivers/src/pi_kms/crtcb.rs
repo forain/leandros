@@ -542,13 +542,14 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     let b = g.as_mut().ok_or(DriverError::NotFound)?;
     let p = Prim { obj, phys, pitch, w, h };
     let comp = compose(b, &p)?;
+    let comp_head = comp.head;
     install(b, comp, &p, false);
     PENDING_B.store(true, Ordering::Release);
     let n = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
     drop(g);
     update_inten();
     arm(sched::monotonic_ns() + 2_000_000);
-    if crate::kms_v3d::flip_log_due(n) { log(&format!("[pikms] crtcb flip {} list={} ptr={:#x} pitch={}\n", n, head, phys, pitch)); }
+    if crate::kms_v3d::flip_log_due(n) { log(&format!("[pikms] crtcb flip {} list={} ptr={:#x} pitch={}\n", n, comp_head, phys, pitch)); }
     Ok(())
 }
 
