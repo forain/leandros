@@ -1043,16 +1043,17 @@ fn ext_auth_wire_layouts() {
     // mgmt_frame iovar: brcmf_mf_params_le (30-byte header) + the frame body.
     let body = [3u8, 0, 1, 0, 0, 0, 0xaa, 0xbb];
     let fr = wifi_frame::build_auth_frame(&AP, &[1, 2, 3, 4, 5, 6], &body);
-    let p = mgmt_frame_params(&fr, 0xd028, 9).unwrap();
-    assert_eq!(p.len(), 30 + body.len());
+    let p = mgmt_frame_params(&fr, 40, 9).unwrap();
+    assert_eq!(p.len(), 32 + body.len());
     assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 4000, "dwell");
     assert_eq!(u16::from_le_bytes(p[8..10].try_into().unwrap()) as usize, body.len());
     assert_eq!(&p[10..12], &fr[0..2], "frame control");
-    assert_eq!(u16::from_le_bytes(p[12..14].try_into().unwrap()), 0xd028);
+    assert_eq!(u16::from_le_bytes(p[12..14].try_into().unwrap()), 40, "channel number, not chanspec");
     assert_eq!(&p[14..20], &AP);
     assert_eq!(&p[20..26], &AP);
-    assert_eq!(u32::from_le_bytes(p[26..30].try_into().unwrap()), 9);
-    assert_eq!(&p[30..], &body);
+    assert_eq!(&p[26..28], &[0, 0], "struct padding");
+    assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()), 9);
+    assert_eq!(&p[32..], &body);
     assert!(mgmt_frame_params(&fr[..20], 1, 1).is_none());
     // auth_status: flags, peer, ssid_len, ssid[32], pmkid[16].
     let s = auth_status(EXTAUTH_SUCCESS, AP, b"homenet", &[7; 16]);
@@ -1098,7 +1099,7 @@ fn sae_join_end_to_end_against_scripted_ap() {
     let apc = ap.clone();
     d.fw.on_iovar = Some(Box::new(move |name, data| {
         if name != "mgmt_frame" { return vec![]; }
-        let body = &data[30..];
+        let body = &data[32..];
         let a = sae::parse_auth(body).unwrap();
         let mut ap = apc.borrow_mut();
         let mut out = vec![];

@@ -266,18 +266,21 @@ pub fn chanspec20(ch: u8) -> u16 {
 
 /// "mgmt_frame" iovar (`brcmf_mf_params_le`): an Authentication frame the
 /// firmware transmits for the host's SAE exchange. `frame` is the whole 802.11
-/// frame; its header is replaced by the 30-byte parameter header.
-pub fn mgmt_frame_params(frame: &[u8], chanspec: u16, packet_id: u32) -> Option<Vec<u8>> {
+/// frame; its header is replaced by the 32-byte parameter header (the C struct
+/// is not packed: 2 pad bytes after bssid). `channel` is the channel NUMBER,
+/// not a chanspec (Linux f2d7c3c380bf; a chanspec gives BAD_CHAN).
+pub fn mgmt_frame_params(frame: &[u8], channel: u16, packet_id: u32) -> Option<Vec<u8>> {
     if frame.len() < 24 { return None; }
     let body = &frame[24..];
-    let mut p = Vec::with_capacity(30 + body.len());
+    let mut p = Vec::with_capacity(32 + body.len());
     p.extend_from_slice(&0u32.to_le_bytes()); // version
     p.extend_from_slice(&4000u32.to_le_bytes()); // dwell time (ms)
     p.extend_from_slice(&(body.len() as u16).to_le_bytes());
     p.extend_from_slice(&frame[0..2]); // frame control
-    p.extend_from_slice(&chanspec.to_le_bytes());
+    p.extend_from_slice(&channel.to_le_bytes());
     p.extend_from_slice(&frame[4..10]); // da
     p.extend_from_slice(&frame[16..22]); // bssid
+    p.extend_from_slice(&[0, 0]); // padding
     p.extend_from_slice(&packet_id.to_le_bytes());
     p.extend_from_slice(body);
     Some(p)
@@ -893,13 +896,18 @@ struct SaeLink<'a, F: Fwil> {
     now_ms: fn() -> u64,
     sleep_ms: fn(u64),
     log_fn: fn(&str),
-    chanspec: u16,
+    channel: u8,
     pid: u32,
 }
 
 impl<'a, F: Fwil> crate::iwl_sae::SaeLink<FwError> for SaeLink<'a, F> {
     fn tx(&mut self, frame: &[u8], _channel: u8) -> Result<(), FwError> {
-        let p = mgmt_frame_params(frame, self.chanspec, self.pid).ok_or(FwError::TooLong)?;
+        if self.channel == 0 {
+            // Unknown channel: ask the firmware (WLC_GET_CHANNEL, low u16 of hw_channel); never send 0.
+            let mut b = [0u8; 12];
+            if self.fw.cmd_get(29, &mut b).is_ok() { self.channel = b[0]; }
+        }
+        let p = mgmt_frame_params(frame, self.channel as u16, self.pid).ok_or(FwError::TooLong)?;
         self.pid = self.pid.wrapping_add(1);
         self.fw.iovar_set("mgmt_frame", &p)
     }
@@ -1296,7 +1304,7 @@ impl<F: Fwil> Brcmf<F> {
         self.rx.ext_auth_req = false;
         let res = {
             let mut link = SaeLink { fw: &mut self.fw, rx: &mut self.rx, obs, now_ms: self.env.now_ms, sleep_ms: self.env.sleep_ms,
-                                     log_fn: self.env.log, chanspec: chanspec20(channel), pid: 1 };
+                                     log_fn: self.env.log, channel, pid: 1 };
             sae_auth(&mut link, &mut st, &bssid, channel, &own, false)
         };
         match res {
