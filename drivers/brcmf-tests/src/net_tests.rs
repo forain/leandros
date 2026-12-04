@@ -307,8 +307,9 @@ fn init_sequence() {
     assert_eq!(c[1], Call::IovarSet("country".into(), country_params(*b"PT").to_vec()));
     assert_eq!(c[2], Call::IovarSet("mpc".into(), vec![0, 0, 0, 0]));
     assert_eq!(c[3], Call::IovarSet("bus:txglom".into(), vec![0, 0, 0, 0]));
-    assert_eq!(c[4], Call::IovarSet("event_msgs".into(), EventMask::station().bytes().to_vec()));
-    assert_eq!(c[5], Call::CmdSet(cmd::UP, vec![1, 0, 0, 0]));
+    assert_eq!(c[4], Call::IovarGet("event_msgs".into()));
+    assert_eq!(c[5], Call::IovarSet("event_msgs".into(), EventMask::station().bytes().to_vec()));
+    assert_eq!(c[6], Call::CmdSet(cmd::UP, vec![1, 0, 0, 0]));
     // Group-addressed frames (mDNS 224.0.0.251, IPv6 ND 33:33:..) are dropped
     // by the firmware unless allmulti is on (brcmf_netdev_set_multicast_list).
     assert!(c.contains(&Call::IovarSet("allmulti".into(), vec![1, 0, 0, 0])));
