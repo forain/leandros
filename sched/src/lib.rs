@@ -5338,9 +5338,14 @@ pub fn log_user_fault_kill(addr: usize, pc: usize) {
     let mut c = [0u8; 15];
     let m = comm_of(tid, &mut c);
     let nb = with_address_space(tgid, |as_| as_.fault_neighbours(addr)).unwrap_or([None; 3]);
-    klog_line(format_args!("\n[FAULTVMA] pid={} tid={} comm={} addr={:#x} pc={:#x} vma={}\n",
-        tgid, tid, core::str::from_utf8(&c[..m]).unwrap_or("?"), addr, pc, vma_str(nb[0])));
-    klog_line(format_args!("[FAULTVMA] prev={} next={}\n", vma_str(nb[1]), vma_str(nb[2])));
+    let text = alloc::format!("[FAULTVMA] pid={} tid={} comm={} addr={:#x} pc={:#x} vma={}\n[FAULTVMA] prev={} next={}\n",
+        tgid, tid, core::str::from_utf8(&c[..m]).unwrap_or("?"), addr, pc, vma_str(nb[0]),
+        vma_str(nb[1]), vma_str(nb[2]));
+    // The kernel log (dmesg) and the serial console, which is where the
+    // "task killed" line itself goes.
+    klog_line(format_args!("{}", text));
+    extern "C" { fn arch_serial_putc(c: u8); }
+    for &b in text.as_bytes() { unsafe { arch_serial_putc(b); } }
 }
 
 /// Thread `tid`'s name into `out` (<= 15 bytes); returns the length.
