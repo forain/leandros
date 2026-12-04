@@ -146,7 +146,7 @@ def main():
         sys.exit("serial login failed")
     SER = driver._Serial()
     inst = sh("/usr/sbin/alpine-sysroot /opt/alpine tmux > /dev/null 2>&1; echo tmux_rc=$?; "
-              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm 2>/tmp/bt-err.txt\\necho rc=$? > /tmp/bt-rc.txt\\nsleep 5\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
+              "mkdir -p /opt/alpine/usr/local/bin; cp /bin/btm /opt/alpine/usr/local/bin/btm; echo cp_rc=$?; printf '#!/bin/sh\\nexport TERM=xterm-256color\\n/usr/local/bin/btm\\necho btm_rc=$?\\nsleep 120\\n' > /opt/alpine/usr/local/bin/btmw; chmod 755 /opt/alpine/usr/local/bin/btmw;  rm -f /tmp/bt-*", 600)
     if "tmux_rc=0" not in inst or "cp_rc=0" not in inst:
         open(f"{OUT}/install.log", "w").write(inst)
         sys.exit("tmux/btm install failed")
@@ -173,7 +173,7 @@ def main():
     SER.pump(5 * SCALE)
     open(f"{OUT}/tmux-start.txt", "w").write(cat("/tmp/bt-o.txt") + tmux("ls"))
     typ(f"alpine-run tmux -S {SOCK} attach -t bt"); key("ret")
-    wait_for("btm", lambda: "Processes" in screen(), 90 * SCALE)
+    wait_for("btm", lambda: "Processes" in screen() or "btm_rc" in screen(), 90 * SCALE)
     SER.pump(6 * SCALE)
     open(f"{OUT}/tmux-err.txt", "w").write(cat("/tmp/bt-err.txt") + cat("/tmp/bt-rc.txt") + cat("/opt/alpine/tmp/bt-err.txt") + cat("/opt/alpine/tmp/bt-rc.txt") + sh("ls -l /opt/alpine/usr/local/bin/ /opt/alpine/usr/bin/tmux", 30))
     txt = screen()
