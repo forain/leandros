@@ -2056,6 +2056,37 @@ unsafe fn c2_event_crtc(fd: c_int) -> u32 {
     u32::from_le_bytes([b[28], b[29], b[30], b[31]])
 }
 
+/// `drmsmoke --pikms-planes` (Pi 5, `pi.kms=2`): the overlay / cursor planes of CRTC A and CRTC B
+/// (HDMI1) are listed with their own CRTC in possible_crtcs, a plane cannot move to the other
+/// CRTC, and atomic TEST_ONLY on CRTC B planes answers like Linux: hiding is fine, showing a plane
+/// on a CRTC that is not lit is refused. Showing a plane on a lit HDMI1 needs a second monitor.
+unsafe fn pikms_planes_mode() -> i32 {
+    let mut failures = 0i32;
+    let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if fd < 0 { puts(b"pikms-planes: open failed\n\0".as_ptr()); return 1; }
+    let pl = |id: u32| -> u32 {
+        let mut g = C2GetPlane { plane_id: id, ..Default::default() };
+        if ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) != 0 { 0xFF } else { g.possible_crtcs }
+    };
+    let listed = pl(0x40) == 1 && pl(0x41) == 1 && pl(32) == 2 && pl(0x44) == 2 && pl(0x45) == 2 && pl(33) == 2;
+    if !report(b"PIKMS_PLANES_LISTED", listed) { failures += 1; }
+    let ovl = |plane: u32, crtc: u32, fb: u32| -> Ab {
+        let mut a = Ab::new();
+        a.obj(plane);
+        let v: [u64; 10] = [if fb == 0 { 0 } else { crtc as u64 }, fb as u64, 0, 0, 64 << 16, 64 << 16, 10, 10, 64, 64];
+        for k in 0..10 { a.prop(MC_PP[k], v[k]); }
+        a
+    };
+    let hide = ovl(0x44, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0 && ovl(0x45, 0, 0).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0;
+    let mut z = Ab::new(); z.obj(0x44).prop(MC_P_ZPOS, 7);
+    let zbad = z.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0 && errno() == EINVAL;
+    let mut w = Ab::new(); w.obj(0x44).prop(PROP_PLANE_CRTC_ID, 1);
+    let wrong = w.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    let unlit = ovl(0x44, 2, 1).go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0;
+    if !report(b"PIKMS_PLANES_ATOMIC_B", hide && zbad && wrong && unlit) { failures += 1; }
+    failures
+}
+
 unsafe fn crtc2_mode() -> i32 {
     let mut failures = 0i32;
     let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
@@ -2808,6 +2839,9 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let fl = vbltest::rate(b"/dev/dri/card0\0", n);
         puts(b"--- drmsmoke done ---\n\0".as_ptr());
         return fl as i32;
+    }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--pikms-planes") {
+        return pikms_planes_mode();
     }
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--list") {
         let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
