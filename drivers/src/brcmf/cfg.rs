@@ -435,7 +435,7 @@ pub struct JoinOpts {
     /// RSN IE put in message 2: the firmware's association request IE
     /// ("assoc_req_ies") when it reports one (auto/fw), or the IE we built.
     pub msg2ie: Msg2Ie,
-    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie.
+    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up.
     pub sae: u32,
 }
 
@@ -548,7 +548,7 @@ impl JoinOpts {
                 ("akm", "2") => { self.akm = Some(2); true }
                 ("akm", "6") => { self.akm = Some(6); true }
                 ("akm", "8") => { self.akm = Some(8); true }
-                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 64 => { self.sae = n; true } _ => false },
+                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 128 => { self.sae = n; true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -1286,7 +1286,17 @@ impl<F: Fwil> Brcmf<F> {
         // MFP required; a firmware that refuses that value gets 1 (capable), then none:
         // the RSN IE we send still carries MFPC|MFPR.
         if x & 2 == 0 {
-            let r = self.iovar_u32("mfp", 2);
+            let mut r = self.iovar_u32("mfp", 2);
+            if r.is_err() && x & 64 != 0 {
+                // BCME_NOTDOWN (-5): this setting may only change while the radio is down.
+                // sae=64: down, mfp 2, up, then the security iovars once more (down may reset them).
+                let _ = self.step("iovar mfp=2", r);
+                let _ = self.set_u32(cmd::DOWN, 0);
+                r = self.iovar_u32("mfp", 2);
+                let _ = self.set_u32(cmd::UP, 1);
+                let _ = self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", if x & 1 != 0 { 0 } else { AUTH_SAE });
+                let _ = self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES);
+            }
             if self.step("iovar mfp=2", r).is_err() {
                 let r = self.iovar_u32("mfp", 1);
                 let _ = self.step("iovar mfp=1", r);

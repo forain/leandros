@@ -1146,3 +1146,23 @@ fn sae_join_end_to_end_against_scripted_ap() {
     assert!(ie.windows(4).any(|w| w == [0x00, 0x0f, 0xac, 8]), "AKM 8 in the RSN IE");
     assert!(ie.windows(16).any(|w| w == ap.borrow().pmkid), "PMKID in the RSN IE");
 }
+
+#[test]
+fn sae_mfp_required_while_down_knob() {
+    let req = || JoinReq { ssid: SSID.to_vec(), bssid: Some(AP), channel: 36, key: Key::Sae(b"pw".to_vec()) };
+    let mfp2 = |c: &Call| matches!(c, Call::IovarSet(n, v) if n == "mfp" && v[..] == 2u32.to_le_bytes());
+    // Default: mfp 2 refused (BCME_NOTDOWN on the real firmware) -> mfp 1, the radio stays up.
+    let mut d = up();
+    d.fw.refuse = vec!["mfp".into()];
+    let _ = d.join(req(), &mut NoObserver, 50);
+    assert!(!d.fw.calls.iter().any(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::DOWN)));
+    // sae=64: down, mfp 2, up.
+    let mut d = up();
+    d.opts.apply(&["sae=64"]);
+    d.fw.refuse = vec!["mfp".into()];
+    let _ = d.join(req(), &mut NoObserver, 50);
+    let down = d.fw.calls.iter().position(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::DOWN)).expect("WLC_DOWN");
+    let m = d.fw.calls.iter().rposition(mfp2).unwrap();
+    let upi = d.fw.calls.iter().rposition(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::UP)).unwrap();
+    assert!(down < m && m < upi, "{} {} {}", down, m, upi);
+}
