@@ -63,14 +63,13 @@ wait_for("greeter", lambda: have("cosmic-greeter"), 150)
 ser.pump(4 * scale); typ("leandro"); key("ret")
 wait_for("panel", lambda: have("cosmic-panel"), 150)
 ser.pump(10 * scale)
+GPUENV = "" if os.environ.get("STORE_OLDENV") else "|WGPU_BACKEND|ICED_BACKEND|VK_ICD_FILENAMES|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|LEANDROS_[A-Z_]*|GBM_[A-Z_]*|LIBGL_[A-Z_]*"  # STORE_OLDENV=1: the pre-fix narrow copy, the GPU gate must go RED
 put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "for n in cosmic-session cosmic-comp cosmic-panel; do for c in /proc/[0-9]*/comm; do",
     "  [ \"$(cat $c 2>/dev/null)\" = \"$n\" ] || continue; d=${c%/comm}",
     "  if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -q '^DBUS_SESSION_BUS_ADDRESS=.'; then",
-    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY|WGPU_BACKEND|ICED_BACKEND|VK_ICD_FILENAMES|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|LEANDROS_[A-Z_]*|GBM_[A-Z_]*|LIBGL_[A-Z_]*)=' > /tmp/env.txt; break 2; fi",
+    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY" + GPUENV + ")=' > /tmp/env.txt; break 2; fi",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
-if os.environ.get("STORE_OLDENV"):  # reproduce the pre-fix narrow env copy: the GPU gate must go RED
-    sh("sed -i 's/|WGPU_BACKEND.*LIBGL_\\[A-Z_\\]\\*)=/)=/' /tmp/cap.sh; grep -c WGPU /tmp/cap.sh", 30)
 sh("/tmp/cap.sh 2>&1", 90)
 put("/tmp/store.sh", ["#!/bin/sh", "while IFS= read -r l; do [ -n \"$l\" ] && export \"$l\"; done < /tmp/env.txt", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
     "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
@@ -79,10 +78,10 @@ ser.pump(60 * scale)
 # GPU-only gate: the store must be on the GL/wgpu path (no software/tiny-skia rendering; wgpu_hal::vulkan enumerate_adapters errors from the venus-less ICD are benign)
 put("/tmp/gate.sh", ["#!/bin/sh", "for p in /proc/[0-9]*; do",
     "  [ \"$(cat $p/comm 2>/dev/null)\" = cosmic-store ] || continue",
-    "  tr '\\0' '\\n' < $p/environ | grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' | sed 's/^/GATEENV /'; done",
+    "  tr '\\0' '\\n' < $p/environ | grep -E '^(WGPU_BACKEND|ICED_BACKEND)=' | grep -E '^(WGPU_BACKEND|ICED_BACKEND)='; done",
     "echo GATEVK=$(grep -ciE 'tiny.?skia|llvmpipe|softpipe|swrast' /tmp/store.log)"])
 go = sh("/tmp/gate.sh 2>&1", 60)
-gate = "GATEENV WGPU_BACKEND=gl" in go and "GATEENV ICED_BACKEND=wgpu" in go and "GATEVK=0" in go
+gate = "\nWGPU_BACKEND=gl" in "\n" + go and "\nICED_BACKEND=wgpu" in "\n" + go and "GATEVK=0" in go
 log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BACKEND=wgpu or store.log names a software renderer)")
 if not gate:
     sh("grep -i vulkan /tmp/store.log | head -n 3 | cut -c1-200; cut -c1-90 /tmp/env.txt; ls -la /tmp/store.log", 30); ok()
