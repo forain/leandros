@@ -57,7 +57,7 @@ def wait_for(name, pred, timeout):
     log(f"{name}: NOT ready"); return False
 
 sh("apk add flatpak 2>&1 | tail -n 1; su leandro -c 'flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; echo ra rc=$?'", 400)
-sh("su leandro -c 'flatpak --user list | grep -q Flatseal && echo already || flatpak install --user -y --noninteractive flathub com.github.tchx84.Flatseal > /tmp/fi.log 2>&1; echo inst rc=$?; tr \"\\r\" \"\\n\" < /tmp/fi.log | grep -v -E \"Installing [0-9]\" | tail -n 6'", 1500)
+sh("su leandro -c 'flatpak --user list | grep -q Flatseal && echo already-installed || for i in 1 2 3 4 5 6 7 8 9 10; do flatpak install --user -y --noninteractive flathub com.github.tchx84.Flatseal > /tmp/fi.log 2>&1 && break; sleep 15; done; flatpak --user list | grep -q Flatseal && echo inst rc=0 || echo inst rc=1; tr \"\\r\" \"\\n\" < /tmp/fi.log | grep -v -E \"Installing [0-9]\" | tail -n 6'", 1500)
 if MODE.startswith("probe:"):
     L = [l for l in open(MODE[6:]).read().splitlines() if l.strip()]
     for l in [l for l in L if l.startswith("@")]: sh(l[1:], 30)

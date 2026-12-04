@@ -54,6 +54,12 @@ echo PROBE_SYS_CLASS_BLOCK=$(ls /sys/class/block | wc -l)
 echo PROBE_SYS_DEVICES=$(ls /sys/devices | wc -l)
 echo PROBE_SYS_DEV=$(ls /sys/dev | tr '\n' ,)
 echo PROBE_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
+echo PROBE_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
+B=$(ls /sys/dev/block | head -n 1)
+echo PROBE_BLK_ENT=$B DEVFILE=$(cat /sys/dev/block/$B/dev 2>&1 | head -n 1) SIZE=$(cat /sys/dev/block/$B/size 2>&1 | head -n 1) LINK=$(readlink /sys/dev/block/$B 2>&1)
+echo PROBE_CHAR_N=$(ls /sys/dev/char | wc -l)
+echo PROBE_DEVICES=$(ls /sys/devices | tr '\n' ,)
+ls -l /run/user/1000/ 2>&1 | head -n 8
 echo PROBE_SYS_CLASS_DRM=$(ls /sys/class/drm 2>&1 | wc -l)
 test -d /proc/self && echo PROBE_PROC_OK
 echo PROBE_PROC_LS=$(ls /proc | tr '\\n' ,) PID=$$ TESTD=$(test -d /proc/$$ && echo y || echo n) SELFD=$(test -d /proc/self && echo y || echo n)
@@ -75,14 +81,20 @@ echo LIST1=\$(flatpak --user list --columns=application | tr '\n' ,)
 flatpak --user run org.leandros.Hello; echo RUN_RC=\$?
 XR=/tmp/xdg-run-1000; rm -rf \$XR; mkdir -p \$XR; chmod 700 \$XR
 export XDG_RUNTIME_DIR=\$XR
-(/bin/busybox.static nc -lU \$XR/wayland-0 >/dev/null 2>&1 &)
-sleep 2
-dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
+# busybox nc has no -U (row 111: it never made a socket); xdg-dbus-proxy binds a real AF_UNIX socket at the path
+dbus-run-session -- sh -c 'echo PROBE_HOSTBUS=\$DBUS_SESSION_BUS_ADDRESS; (xdg-dbus-proxy \$DBUS_SESSION_BUS_ADDRESS \$XDG_RUNTIME_DIR/wayland-0 >/tmp/nc.out 2>&1 &); sleep 2; echo SOCK_OUT=\$(head -n 3 /tmp/nc.out | tr "\\n" "|"); ls -l \$XDG_RUNTIME_DIR/wayland-0 2>&1; flatpak --user run org.leandros.Probe 2>&1; echo PROBE_RC=\$?'
+ls -l \$XR; test -S \$XR/wayland-0 && echo HOST_WAYLAND_SOCK_OK
 kill \$(jobs -p) 2>/dev/null; true
 flatpak --user uninstall -y --noninteractive org.leandros.Hello org.leandros.Probe org.leandros.Platform >/dev/null 2>&1; echo UNINSTALL_RC=\$?
 flatpak --user remote-delete --force flatrepo >/dev/null 2>&1
 echo LIST2=[\$(flatpak --user list --columns=application | tr '\n' ,)]
 U
+B=$(ls /sys/dev/block | head -n 1)
+echo HOST_BLK_ENT=$B DEVFILE=$(cat /sys/dev/block/$B/dev 2>&1 | head -n 1) SIZE=$(cat /sys/dev/block/$B/size 2>&1 | head -n 1) LINK=$(readlink /sys/dev/block/$B 2>&1)
+echo HOST_CHAR_N=$(ls /sys/dev/char | wc -l)
+echo HOST_DEVICES=$(ls /sys/devices | tr '\n' ,)
+echo HOST_SYS_DEV_BLOCK=$(ls /sys/dev/block | wc -l)
+echo HOST_SYS_DEVICES_DEEP=$(ls /sys/devices/* 2>/dev/null | wc -l)
 su leandro -c "sh $T/user.sh" 2>&1
 echo FLATPAK_DONE
 '''
@@ -100,15 +112,29 @@ def main():
     out = r.get("output", "")
     print(out.strip()[-2500:])
     need = ["EXPORT_RT_RC=0", "EXPORT_APP_RC=0", "ADD_RC=0", "INSTALL_RC=0",
-            "FINISH2_RC=0", "EXPORT_APP2_RC=0", "PROBE_START uid=1000", "PROBE_INFO_OK", "PROBE_TMP_OK", "PROBE_RC=0", "PROBE_BUS_SOCKET_OK", "PROBE_DRI_DIR_OK", "FLATPAK_RUN_MARKER_OK uid=1000",
+            "FINISH2_RC=0", "EXPORT_APP2_RC=0", "PROBE_START uid=1000", "PROBE_INFO_OK", "PROBE_TMP_OK", "PROBE_RC=0", "PROBE_BUS_SOCKET_OK", "PROBE_DRI_DIR_OK", "PROBE_WAYLAND_OK", "FLATPAK_RUN_MARKER_OK uid=1000",
             "APPDATA_OK", "RUN_RC=0", "UNINSTALL_RC=0", "LIST2=[]", "FLATPAK_DONE"]
     missing = [n for n in need if n not in out]
     l1 = [l for l in out.splitlines() if l.startswith("LIST1=")]
     if not l1 or not all(a in l1[0] for a in ("org.leandros.Hello", "org.leandros.Probe", "org.leandros.Platform")):
         missing.append("LIST1")
 
+    def val(k):
+        for l in out.splitlines():
+            if l.startswith(k + "="):
+                return l.split("=", 1)[1].strip()
+        return None
+    # per-device sysfs through the /sys/dev + /sys/devices binds: the sandbox must see what the host sees, not empty staged dirs
+    for k in ("SYS_DEV_BLOCK", "SYS_DEVICES_DEEP", "CHAR_N", "BLK_ENT", "DEVICES"):
+        h, g = val("HOST_" + k), val("PROBE_" + k)
+        if h is None or g != h or (k.endswith("_N") or k.startswith("SYS_DEV")) and h in ("0", ""):
+            missing.append(f"{k} host={h} sandbox={g}")
+
     for n in need:
         print(f"flatpak-{n.split('=')[0].split(' ')[0].lower()}: {'FAIL' if n in missing else 'PASS'}")
+    for m in missing:
+        if m not in need:
+            print("flatpak-missing:", m)
     print("flatpak", "FAIL" if missing else "PASS")
     return 1 if missing else 0
 
