@@ -752,6 +752,9 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
+    # atomic/legacy round trips (lane vrrcore).
+    "vrr": ["/bin/drmsmoke --vrr"],
     "i915crtc2": ["/bin/drmsmoke --crtc2"],
     # Three CRTCs on the stub pipes B and C with the global KmsPipes apply, per-CRTC
     # events/vblank/fences, overlays and connector link props (lane multicrtc).
@@ -1481,6 +1484,8 @@ def main(argv):
         cmdline = "timer.dead_delay=1 timer.fixmask=7"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
+    if "vrr" in suites and cmdline is None:
+        cmdline = "drm.vrrsim=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "i915crtc2" in suites and cmdline is None:
