@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|udevhot|minimize|notifpanel|coreutils>
+"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|minimize|notifpanel|coreutils>
 
 Runs one of the virgl-COSMIC-session suites (or, for coreutils, the brush-guest
 coreutils suite) as a `host:` script of runtests.py; arch from LEANDROS_TEST_ARCH
@@ -10,6 +10,7 @@ the Mac GPU QEMU, or the box). Exit 0 iff the underlying test passes.
   video      videotest.py: 1080p AV1 playback advances in Firefox
   clickmove  clickmovetest.py: clicks batched/interleaved with motion all reach a client
   ccterm     cctermtest.py: the in-guest coding CLI inside cosmic-term: --version/--help, tty size, TUI renders and takes keys (text checks)
+  bttest     bttest.py: btm (bottom) inside cosmic-term: version, widgets render, RAM/CPU/process/disk data agree with /proc, redraws keep coming, q exits (text checks)
   udevhot    udevhottest.py: USB keyboard hot-add/removal in a COSMIC session
   minimize   minimizetest.py: cosmic-term minimized (zcosmic_toplevel_manager), un-hidden by clicking its
              dock minimize-applet entry (geometry from the panel wltrace), activated + takes keyboard input
@@ -94,6 +95,8 @@ elif name == "clickmove":
     ok = run([py, f"{HERE}/clickmovetest.py"]).returncode == 0
 elif name == "ccterm":
     ok = run([py, f"{HERE}/cctermtest.py", arch, f"ccterm-{arch}"]).returncode == 0
+elif name == "bttest":
+    ok = run([py, f"{HERE}/bttest.py", arch, f"bttest-{arch}"]).returncode == 0
 elif name == "udevhot":
     ok = run([py, f"{HERE}/udevhottest.py"]).returncode == 0
 elif name == "minimize":
