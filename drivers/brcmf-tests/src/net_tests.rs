@@ -199,7 +199,13 @@ fn if_event_parses() {
 #[test]
 fn event_mask_bits() {
     let m = EventMask::station();
-    assert_eq!(m.bytes().len(), 24);
+    assert_eq!(m.bytes().len(), 25);
+    assert!(m.has(ev::MGMT_FRAME_TXSTATUS) && m.has(ev::MGMT_FRAME_OFFCHAN_DONE) && m.has(54));
+    let x = m.ext_payload();
+    assert_eq!(x.len(), 29);
+    assert_eq!(&x[..4], &[1, 3, 25, 0]);
+    assert_eq!(&x[4..], m.bytes());
+    assert_eq!(x[4 + 187 / 8] & (1 << (187 % 8)), 1 << 3);
     for t in [ev::SET_SSID, ev::LINK, ev::DEAUTH, ev::DEAUTH_IND, ev::DISASSOC, ev::DISASSOC_IND, ev::PSK_SUP, ev::ESCAN_RESULT, ev::IF] {
         assert!(m.has(t), "{}", event::name(t));
     }
@@ -307,9 +313,10 @@ fn init_sequence() {
     assert_eq!(c[1], Call::IovarSet("country".into(), country_params(*b"PT").to_vec()));
     assert_eq!(c[2], Call::IovarSet("mpc".into(), vec![0, 0, 0, 0]));
     assert_eq!(c[3], Call::IovarSet("bus:txglom".into(), vec![0, 0, 0, 0]));
-    assert_eq!(c[4], Call::IovarGet("event_msgs".into()));
-    assert_eq!(c[5], Call::IovarSet("event_msgs".into(), EventMask::station().bytes().to_vec()));
+    assert_eq!(c[4], Call::IovarSet("event_msgs_ext".into(), EventMask::station().ext_payload()));
+    assert_eq!(c[5], Call::IovarGet("event_msgs_ext".into()));
     assert_eq!(c[6], Call::CmdSet(cmd::UP, vec![1, 0, 0, 0]));
+    assert!(!c.iter().any(|x| matches!(x, Call::IovarSet(n, _) if n == "event_msgs")));
     // Group-addressed frames (mDNS 224.0.0.251, IPv6 ND 33:33:..) are dropped
     // by the firmware unless allmulti is on (brcmf_netdev_set_multicast_list).
     assert!(c.contains(&Call::IovarSet("allmulti".into(), vec![1, 0, 0, 0])));
@@ -323,7 +330,12 @@ fn init_tolerates_optional_refusals() {
     let mut d = Brcmf::new(m, env());
     assert!(d.init(*b"PT").is_ok());
     let mut m = Mock::default();
-    m.refuse = vec!["event_msgs".into()];
+    m.refuse = vec!["event_msgs_ext".into()];
+    let mut d = Brcmf::new(m, env());
+    assert!(d.init(*b"PT").is_ok());
+    assert!(d.fw.calls.contains(&Call::IovarSet("event_msgs".into(), EventMask::station().bytes()[..16].to_vec())));
+    let mut m = Mock::default();
+    m.refuse = vec!["event_msgs_ext".into(), "event_msgs".into()];
     let mut d = Brcmf::new(m, env());
     assert_eq!(d.init(*b"PT"), Err(FwError::Status(-23)));
 }

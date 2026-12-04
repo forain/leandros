@@ -1036,18 +1036,26 @@ impl<F: Fwil> Brcmf<F> {
         }
         if let Err(e) = self.iovar_u32("mpc", 0) { self.log(&alloc::format!("mpc 0 refused: {:?}", e)); }
         if let Err(e) = self.iovar_u32("bus:txglom", 0) { self.log(&alloc::format!("bus:txglom 0 refused: {:?}", e)); }
-        {
-            let mut b = [0u8; 64];
-            match self.fw.iovar_get("event_msgs", &mut b) {
-                Ok(n) => self.log(&alloc::format!("event_msgs: the firmware's mask is {} bytes", n)),
-                Err(e) => self.log(&alloc::format!("event_msgs get refused: {:?}", e)),
+        // Linux (CYW vendor ops) programs the event mask through `event_msgs_ext`
+        // (ver 1, SET_MASK, len 25); the legacy `event_msgs` mask is only 16 bytes
+        // there, which would leave 187/188 masked. Legacy is the fallback only.
+        match self.fw.iovar_set("event_msgs_ext", &EventMask::station().ext_payload()) {
+            Ok(()) => {
+                // GET form [ver 1, cmd 0, len 0, maxgetsize 25] is unverified: log the result.
+                let mut b = [0u8; 29];
+                b[..4].copy_from_slice(&[1, 0, 0, event::MASK_LEN as u8]);
+                match self.fw.iovar_get("event_msgs_ext", &mut b) {
+                    Ok(n) => {
+                        let bit = n >= 4 + 24 && b[4 + 187 / 8] & (1 << (187 % 8)) != 0;
+                        self.log(&alloc::format!("event_msgs_ext set ok, get {} bytes, hdr {:02x?}, bit187={}", n, &b[..4], bit));
+                    }
+                    Err(e) => self.log(&alloc::format!("event_msgs_ext set ok, get refused: {:?}", e)),
+                }
             }
-        }
-        // 24 bytes covers EXT_AUTH_REQ / EXT_AUTH_FRAME_RX (187/188); a firmware with the
-        // older 16-byte mask refuses that length: set the first 16 bytes (no SAE events then).
-        if let Err(e) = self.fw.iovar_set("event_msgs", EventMask::station().bytes()) {
-            self.log(&alloc::format!("event_msgs (24 bytes) refused: {:?}; using 16", e));
-            self.fw.iovar_set("event_msgs", &EventMask::station().bytes()[..16])?;
+            Err(e) => {
+                self.log(&alloc::format!("event_msgs_ext refused: {:?}; legacy event_msgs (16 bytes, no SAE events)", e));
+                self.fw.iovar_set("event_msgs", &EventMask::station().bytes()[..16])?;
+            }
         }
         self.set_u32(cmd::UP, 1)?;
         self.radio_on = true;
