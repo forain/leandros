@@ -607,6 +607,15 @@ pub fn vndr_ie_params(verb: &str, flags: u32, ies: &[&[u8]]) -> Vec<u8> {
 /// `brcmf_cfg80211_flush_pmksa`, done at the start of every connect).
 pub fn pmkid_flush_params() -> Vec<u8> { alloc::vec![0u8; PMK_LIST_LEN] }
 
+/// "pmkid_info" payload with one entry (Linux `brcmf_cfg80211_set_pmksa`: npmk, then bssid + PMKID).
+pub fn pmkid_set_params(bssid: &[u8; 6], pmkid: &[u8; 16]) -> Vec<u8> {
+    let mut v = alloc::vec![0u8; PMK_LIST_LEN];
+    v[..4].copy_from_slice(&1u32.to_le_bytes());
+    v[4..10].copy_from_slice(bssid);
+    v[10..26].copy_from_slice(pmkid);
+    v
+}
+
 /// One host PMKSA: what the SAE exchange with `bssid` produced. The firmware keeps the
 /// PMKID and may reuse it to associate without a new exchange; the PMK stays here.
 struct Pmksa {
@@ -1346,7 +1355,12 @@ impl<F: Fwil> Brcmf<F> {
         let cached = target.and_then(|t| self.pmksa.iter().find(|p| p.bssid == t).map(|p| (p.pmkid, p.pmk)));
         self.pmksa_used = None;
         let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, cached.as_ref().map(|c| &c.0));
-        if cached.is_some() { self.pmksa_used = target; } else {
+        if let (Some(c), Some(t)) = (cached.as_ref(), target) {
+            self.pmksa_used = target;
+            // The firmware reuses only a PMKID it was given (set_pmksa), so install it.
+            let r = self.fw.iovar_set("pmkid_info", &pmkid_set_params(&t, &c.0));
+            let _ = self.step("iovar pmkid_info (set)", r);
+        } else {
             let r = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
             let _ = self.step("iovar pmkid_info (flush)", r);
         }

@@ -1310,6 +1310,13 @@ fn sae_pmksa_is_cached_and_used_on_reuse() {
     assert_eq!(flushes(&d), 1, "no flush when the PMKSA is cached");
     let ie = d.fw.iovar("wpaie").unwrap();
     assert!(ie.windows(16).any(|w| w == id), "cached PMKID in the RSN IE");
+    // The firmware's PMKSA list holds the entry (Linux set_pmksa: npmk 1, bssid, pmkid), else it
+    // never skips the exchange.
+    let list = d.fw.iovar("pmkid_info").unwrap();
+    assert_eq!(list.len(), PMK_LIST_LEN);
+    assert_eq!(u32::from_le_bytes(list[..4].try_into().unwrap()), 1);
+    assert_eq!(&list[4..10], &AP);
+    assert_eq!(&list[10..26], &id);
 }
 
 #[test]
