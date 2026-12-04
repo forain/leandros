@@ -169,9 +169,10 @@ def main():
     ver = wait_text("/tmp/bt-ver.txt", r"bt_ok", 90 * SCALE)
     verdict("version", re.search(r"\d+\.\d+", ver) and "bt_ok" in ver, ver.strip()[-60:])
 
-    typ(f"alpine-run tmux -S {SOCK} new-session -s bt /usr/local/bin/btm"); key("ret")
+    typ(f"alpine-run tmux -S {SOCK} new-session -s bt /usr/local/bin/btm 2>/tmp/bt-err.txt"); key("ret")
     wait_for("btm", lambda: "Processes" in screen(), 90 * SCALE)
     SER.pump(6 * SCALE)
+    open(f"{OUT}/tmux-err.txt", "w").write(cat("/tmp/bt-err.txt") + sh("ls -l /opt/alpine/usr/local/bin/ /opt/alpine/usr/bin/tmux", 30))
     txt = screen()
     open(f"{OUT}/screen1.txt", "w").write(txt)
     SER.pump(8 * SCALE)
