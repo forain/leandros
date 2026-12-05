@@ -1,0 +1,24 @@
+v3d/driconf: expose non-MSAA texture limits for cosmic-comp
+
+COSMIC's compositor (cosmic-comp) pads its blur capture by 150 px on
+every side, so a 3840x2160 output asks GL for a 4140x2460 texture. The
+v3d default MAX_TEXTURE_SIZE of 4096 (the MSAA-safe limit) makes
+glTexImage2D fail with GL_INVALID_VALUE, the frame is never rendered
+and the swapchain is reallocated on every retry.
+
+Enable v3d_nonmsaa_texture_size_limit (7680) for the cosmic-comp
+executable, the same way gnome-shell, mutter, Xorg and labwc
+(491d28cb7f) do. cosmic-comp does not render to MSAA targets.
+---
+--- a/src/util/00-mesa-defaults.conf
++++ b/src/util/00-mesa-defaults.conf
+@@ -646,6 +646,9 @@
+         <application name="Xorg" executable="Xorg">
+             <option name="v3d_nonmsaa_texture_size_limit" value="true" />
+         </application>
++        <application name="cosmic-comp" executable="cosmic-comp">
++            <option name="v3d_nonmsaa_texture_size_limit" value="true" />
++        </application>
+ 
+         <application name="gfxbench" executable="testfw_app">
+             <option name="mesa_glthread_app_profile" value="0" />
