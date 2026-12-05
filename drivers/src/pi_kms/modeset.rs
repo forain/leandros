@@ -76,6 +76,19 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
         }
         None => (edid::fallback(ppc), "no ddc edid, fallback list"),
     };
+    let mut e = e;
+    // `pi.kms.mode=WxH[@Hz]`: that listed mode becomes the preferred one (index 0, DRM_MODE_TYPE_PREFERRED),
+    // so a compositor with no saved output config picks it instead of the EDID's own preference.
+    let mut forced = "";
+    if let Some(v) = opt(cmdline, "pi.kms.mode") {
+        match edid::parse_mode_knob(&v) {
+            Some((w, h, hz)) => match edid::force_preferred(&mut e, w, h, hz) {
+                Some(m) => { forced = "forced"; log(&format!("[pikms] preferred mode forced to {} by pi.kms.mode\n", fmt_mode(&m))); }
+                None => log(&format!("[pikms] pi.kms.mode={}: not in the EDID mode list, preferred mode unchanged\n", v)),
+            },
+            None => log(&format!("[pikms] pi.kms.mode={}: not WxH[@Hz], ignored\n", v)),
+        }
+    }
     let sink_hdmi = if e.valid { e.hdmi } else { boot_hdmi };
     let names: Vec<String> = e.modes().iter().map(fmt_mode).collect();
     log(&format!("[pikms] edid ({}): valid={} ext={} sink={} modes={}: {}\n", how, e.valid as u8, e.extensions,
@@ -83,7 +96,9 @@ pub fn init(cmdline: &str, hd: usize, boot_t: pv::PvTiming, ppc_hint: Option<u32
     match &boot { Some(b) => log(&format!("[pikms] boot mode {} clock={} kHz vic={}\n", fmt_mode(b), b.clock_khz, b.vic)),
         None => log("[pikms] boot mode not recognised: no way back to it, modesets limited to the EDID list\n") }
     let cur = boot.unwrap_or_else(|| e.modes.first().copied().unwrap_or_default());
-    *proc::MODES.lock() = names.join(" ");
+    let mut names_s = names.join(" ");
+    if !forced.is_empty() { names_s.push_str(" forced=1"); }
+    *proc::MODES.lock() = names_s;
     *MS.lock() = Some(Ms { port, ppc, boot, cur, edid: e, sink_hdmi, pv_ctl: pv_rd(PV_CONTROL), notified: false, count: 0 });
     if let Some(list) = opt(cmdline, "pi.kms.modetest") {
         let seq: Vec<(u32, u32)> = list.split(',').filter_map(|t| { let (w, h) = t.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).collect();

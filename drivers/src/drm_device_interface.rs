@@ -3788,7 +3788,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
         // here, unconditionally, from the one place the object dies.
         if o.v3d_va != 0 {
             // PTEs go before the span is reusable and before the pages go back below.
-            if let Some(v) = crate::v3d_class::registered() { (v.free_obj)(obj, o.v3d_va, o.size as u64); }
+            if let Some(v) = crate::v3d_class::registered() { (v.free_obj)(obj, o.v3d_va, v3d_va_len(o.v3d_va)); }
             v3d_va_free(o.v3d_va);
             // The 2D scanout resource ADDFB2 put over this BO's pages, if any:
             // released before the pages go back, so the host never holds a
@@ -4897,7 +4897,7 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     let r = loop {
         if !pending(ids) { break Ok(()); }
         if sched::monotonic_ns() >= deadline_ns { break Err(DriverError::Busy); }
-        if sched::has_deliverable_signal() { break Err(DriverError::Io); }
+        if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
         syncobj_park(wait_poll_deadline(deadline_ns, ext));
         if !pending(ids) || sched::monotonic_ns() >= deadline_ns || sched::has_deliverable_signal() {
             sched::block_on_poll_cancel();
@@ -5261,27 +5261,41 @@ pub fn v3d_hw_armed() -> bool {
 const V3D_VA_GRAIN: u64 = 4096;
 const V3D_VA_BASE: u64 = 0x1000;
 const V3D_VA_TOP: u64 = 0x1_0000_0000;
-const MAX_V3D_VA_SPANS: usize = 1024;
 
 static V3D_VA_SPANS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+/// High-water marks for `v3d_va_stats_text` (spans and bytes live at once).
+static V3D_VA_PEAK_SPANS: AtomicUsize = AtomicUsize::new(0);
+static V3D_VA_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// CREATE_BO calls that failed for lack of memory or address space (ENOMEM).
+static V3D_CREATE_BO_NOMEM: AtomicU64 = AtomicU64::new(0);
+
+/// Length of the VA reservation starting at `va` (0 when there is none).
+fn v3d_va_len(va: u64) -> u64 { V3D_VA_SPANS.lock().get(&va).copied().unwrap_or(0) }
+
+/// `v3d_va:` line for /proc/drm/fence_stats: live BOs (spans), VA bytes, peaks.
+pub fn v3d_va_stats_text(s: &mut alloc::string::String) {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering::Relaxed;
+    let (n, bytes) = { let g = V3D_VA_SPANS.lock(); (g.len(), g.values().sum::<u64>()) };
+    let _ = writeln!(s, "v3d_va: spans={} bytes={} peak_spans={} peak_bytes={} create_bo_nomem={}",
+        n, bytes, V3D_VA_PEAK_SPANS.load(Relaxed), V3D_VA_PEAK_BYTES.load(Relaxed),
+        V3D_CREATE_BO_NOMEM.load(Relaxed));
+}
 
 /// Reserve `bytes` of GPU address space. Returns the base address, or None when
 /// the window (or the span table) is full.
 fn v3d_va_alloc(bytes: u64) -> Option<u64> {
     if bytes == 0 { return None; }
-    let need = bytes.checked_add(V3D_VA_GRAIN - 1)? & !(V3D_VA_GRAIN - 1);
+    let need = crate::v3d_va_core::round_up(bytes, V3D_VA_GRAIN)?;
     let mut spans = V3D_VA_SPANS.lock();
-    if spans.len() >= MAX_V3D_VA_SPANS { return None; }
-    // First fit, ascending. `cursor` starts at V3D_VA_BASE rather than 0, which
-    // is the only difference from `hostvis_alloc`: page 0 is never a candidate,
-    // so it cannot be handed out even when the map is empty.
-    let mut cursor: u64 = V3D_VA_BASE;
-    for (&off, &len) in spans.iter() {
-        if off.saturating_sub(cursor) >= need { break; }
-        cursor = cursor.max(off.checked_add(len)?);
-    }
-    if cursor.checked_add(need)? > V3D_VA_TOP { return None; }
+    // First fit, ascending, from V3D_VA_BASE: page 0 is never a candidate (see above).
+    let cursor = crate::v3d_va_core::first_fit(&spans, need, V3D_VA_BASE, V3D_VA_TOP)?;
     spans.insert(cursor, need);
+    let n = spans.len();
+    let total: u64 = spans.values().sum();
+    drop(spans);
+    V3D_VA_PEAK_SPANS.fetch_max(n, Ordering::Relaxed);
+    V3D_VA_PEAK_BYTES.fetch_max(total, Ordering::Relaxed);
     Some(cursor)
 }
 
@@ -5524,7 +5538,7 @@ pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
     };
     let objs = BLOB_OBJS.lock();
     let o = objs.get(&obj)?;
-    if o.v3d_va == 0 { None } else { Some((o.v3d_va, o.size)) }
+    if o.v3d_va == 0 { None } else { Some((o.v3d_va, v3d_va_len(o.v3d_va))) }
 }
 
 /// Drop a reference taken by `v3d_bo_hold` (`kapi_v3d_bo_unref`).
@@ -11280,7 +11294,7 @@ impl DrmDeviceInterface {
         FENCE_WAITERS.fetch_add(1, Ordering::Relaxed);
         let outcome = loop {
             if sched::monotonic_ns() >= dl { break Err(DriverError::Busy); }
-            if sched::has_deliverable_signal() { break Err(DriverError::Io); }
+            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
             sched::block_on_poll_prepare_masked(dl, tag);
             match probe(fence) {
                 Err(e) => { sched::block_on_poll_cancel(); break Err(e); }
@@ -11485,7 +11499,7 @@ impl DrmDeviceInterface {
             // Returning EINTR is the honest equivalent at this seam; the
             // deadline is absolute, so a caller that restarts the ioctl waits
             // for exactly the time it had left.
-            if sched::has_deliverable_signal() { break Err(DriverError::Io); }
+            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
 
             waited = true;
             syncobj_park(wait_poll_deadline(dl, ext));
@@ -11641,7 +11655,7 @@ impl DrmDeviceInterface {
                         return Err(DriverError::InvalidParameter);
                     }
                     if sched::monotonic_ns() >= deadline { return Err(DriverError::Busy); }
-                    if sched::has_deliverable_signal() { return Err(DriverError::Io); }
+                    if sched::has_deliverable_signal() { return Err(DriverError::Errno(4)); }
                     sched::kthread::msleep(1);
                 }
             }
@@ -11898,18 +11912,25 @@ impl DrmDeviceInterface {
         let order = pages.next_power_of_two().trailing_zeros() as usize;
         let alloc_bytes = ((1usize << order) * 4096) as u64;
 
-        let phys = mm::buddy::alloc(order).ok_or(DriverError::Io)?;
+        // The GPU VA reservation covers the requested pages only; the physical
+        // allocation stays a power of two (`alloc_bytes`, `BlobObj.size`).
+        let va_bytes = (pages as u64) * 4096;
+        let phys = match mm::buddy::alloc(order) {
+            Some(p) => p,
+            None => { V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
+        };
         // Zeroed, like every other BO this driver hands out. A GPU BO whose
         // contents are whatever the buddy allocator last had there is an
         // information leak across processes, and the one class of bug that
         // looks like a rendering artefact rather than like a security hole.
         unsafe { ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, alloc_bytes as usize); }
 
-        let va = match v3d_va_alloc(alloc_bytes) {
+        let va = match v3d_va_alloc(va_bytes) {
             Some(v) => v,
             None => {
                 mm::buddy::free(phys, order);
-                return Err(DriverError::Io);
+                V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
+                return Err(DriverError::Errno(12));
             }
         };
 
@@ -11920,11 +11941,13 @@ impl DrmDeviceInterface {
         if let Some(v) = crate::v3d_class::registered() {
             // 0 mapped, 1 driver inactive (leave the path as it was), -12 no memory for this
             // client's table (fail closed), < 0 failed.
-            let r = (v.map_bo)(open_id, obj, va, phys as u64, alloc_bytes as u64);
+            let r = (v.map_bo)(open_id, obj, va, phys as u64, va_bytes);
             if r < 0 {
                 v3d_va_free(va);
                 mm::buddy::free(phys, order);
-                return Err(if r == -12 { DriverError::Errno(12) } else { DriverError::Io });
+                V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
+                // ENOMEM for every failure: EINTR would make drmIoctl() retry forever.
+                return Err(DriverError::Errno(12));
             }
         }
 
@@ -12074,7 +12097,7 @@ impl DrmDeviceInterface {
             // Upstream sleeps interruptibly and answers -ERESTARTSYS; EINTR is
             // the honest equivalent at this seam, and the deadline written back
             // below is what makes a restart wait only the remainder.
-            if sched::has_deliverable_signal() { break Err(DriverError::Io); }
+            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
 
             syncobj_park(dl);
             if v3d_fence_done(fence) || sched::monotonic_ns() >= dl || sched::has_deliverable_signal() {

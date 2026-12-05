@@ -243,7 +243,7 @@ fn drm_errno(cmd: u32, e: drivers::DriverError) -> i32 {
             E::InvalidParameter => -22, // EINVAL
             E::NotFound         => -2,  // ENOENT
             E::Busy             => -62, // ETIME
-            E::Io               => -4,  // EINTR
+            E::Io               => -5,  // EIO (EINTR makes drmIoctl() retry forever)
             E::Unsupported      => -38, // ENOSYS
             _                   => -1,
         };

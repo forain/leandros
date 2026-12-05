@@ -1151,3 +1151,33 @@ mod zpos_order {
         assert_eq!(c.cursor.unwrap().0, 24);
     }
 }
+
+
+#[cfg(test)]
+mod mode_knob {
+    use crate::edid;
+
+    #[test]
+    fn parses_mode_knob() {
+        assert_eq!(edid::parse_mode_knob("2560x1440@60"), Some((2560, 1440, Some(60))));
+        assert_eq!(edid::parse_mode_knob("3840x2160"), Some((3840, 2160, None)));
+        for bad in ["", "1920", "1920x", "x1080", "0x1080", "1920x1080@", "1920x1080@0", "axb", "1920x1080@x"] {
+            assert_eq!(edid::parse_mode_knob(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn forces_preferred_mode() {
+        let mut e = edid::fallback(2);
+        let n = e.n;
+        assert_eq!((e.modes[0].hdisplay, e.modes[0].vdisplay), (1920, 1080));
+        let m = edid::force_preferred(&mut e, 1280, 720, Some(60)).expect("720p listed");
+        assert_eq!((m.hdisplay, m.vdisplay), (1280, 720));
+        assert_eq!((e.modes[0].hdisplay, e.modes[0].vdisplay), (1280, 720));
+        assert_eq!(e.preferred, Some(0));
+        assert_eq!(e.n, n);
+        assert_eq!(e.modes().iter().filter(|x| x.hdisplay == 1920).count(), 1, "nothing lost");
+        assert!(edid::force_preferred(&mut e, 2560, 1440, None).is_none());
+        assert_eq!((e.modes[0].hdisplay, e.modes[0].vdisplay), (1280, 720), "untouched on miss");
+    }
+}
