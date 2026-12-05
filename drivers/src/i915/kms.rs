@@ -925,10 +925,23 @@ fn geom_tiling_bits(t: hw::Tiling) -> u32 { match t { hw::Tiling::X => 1 << 31, 
 
 static MODIFIERS: [u64; 4] = [0 /* DRM_FORMAT_MOD_LINEAR */, MOD_X_TILED, MOD_Y_TILED, MOD_Y_TILED_CCS];
 
+static MODIFIERS_NOCCS: [u64; 3] = [0, MOD_X_TILED, MOD_Y_TILED];
+
 static BACKEND: KmsBackend = KmsBackend {
     name: "i915-plane",
     mode,
     modifiers: &MODIFIERS,
+    fb_create,
+    fb_destroy,
+    present,
+    console_restore: Some(console_restore),
+};
+
+/// `i915.ccs=0`: the same without I915_FORMAT_MOD_Y_TILED_CCS in IN_FORMATS.
+static BACKEND_NOCCS: KmsBackend = KmsBackend {
+    name: "i915-plane",
+    mode,
+    modifiers: &MODIFIERS_NOCCS,
     fb_create,
     fb_destroy,
     present,
@@ -1225,7 +1238,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     super::outputs::init(d);
     super::pipeb_stub::init(d);
     super::pipeb::init(d);
-    crate::kenv::kms::register(&BACKEND);
+    crate::kenv::kms::register(if opt("i915.ccs") == Some(0) { &BACKEND_NOCCS } else { &BACKEND });
     ilog!("kms: flips {}; hardware cursor {}",
           if vbl { "on real vblank (queued, armed after the render fence, event at the latching vblank; i915.vblank=0: synchronous + 60 Hz synthetic events)" }
           else { "synchronous, events on the 60 Hz synthetic vblank" },
