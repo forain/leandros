@@ -178,6 +178,7 @@ pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
         KVM_GET_DIRTY_LOG => match rd::<KvmDirtyLog>(arg) { Ok(l) => vm.get_dirty_log(&l), Err(e) => e },
         KVM_CLEAR_DIRTY_LOG => match rd::<KvmClearDirtyLog>(arg) { Ok(l) => vm.clear_dirty_log(&l), Err(e) => e },
         KVM_ENABLE_CAP => match rd::<KvmEnableCap>(arg) { Ok(c) => vm.enable_cap(&c), Err(e) => e },
+        KVM_ARM_MTE_COPY_TAGS => match rd::<KvmArmCopyMteTags>(arg) { Ok(c) => vm.mte_copy_tags(&c), Err(e) => e },
         KVM_RESET_DIRTY_RINGS => vm.reset_dirty_rings(),
         KVM_LEANDROS_DIRTY_STATS => wr(arg, &vm.dstats.snapshot()),
         KVM_GET_STATS_FD => -25, // ENOTTY, QEMU probes it and tolerates the failure

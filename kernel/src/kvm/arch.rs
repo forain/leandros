@@ -131,7 +131,7 @@ impl ArchVcpu for HwVcpu {
         sysreg::set_one(&mut self.hw, id, v)
     }
 
-    fn reg_list(&self) -> &'static [u64] { sysreg::reg_list() }
+    fn reg_list(&self) -> &'static [u64] { sysreg::reg_list_for(self.hw.mte.en != 0) }
 
     fn hw_mut(&mut self) -> Option<&mut VcpuHw> { Some(&mut self.hw) }
 

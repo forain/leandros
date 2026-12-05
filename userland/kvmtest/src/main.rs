@@ -119,6 +119,7 @@ const MMIO_GPA: u64 = 0x0900_0000;
 const PSTATE_EL1H: u64 = 0x3c5;
 const EINTR: c_int = 4;
 const E2BIG: c_int = 7;
+const KVM_ARM_TAGS_FROM_GUEST: u64 = 1;
 const EINVAL: c_int = 22;
 const SIGUSR1: c_int = 10;
 const SIGALRM: c_int = 14;
@@ -2150,6 +2151,13 @@ unsafe fn ph_s1ptwro() -> bool {
 
 // ---- excmte: guest MTE (KVM_CAP_ARM_MTE) -------------------------------------------------------------------
 const REG_GCR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (1 << 7) | (0 << 3) | 6;
+#[repr(C)]
+struct CopyTags { guest_ipa: u64, length: u64, addr: u64, flags: u64, reserved: [u64; 2] }
+const KVM_ARM_MTE_COPY_TAGS: usize = 0x8030_AEB4;
+const EFAULT: c_int = 14;
+const REG_RGSR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (1 << 7) | (0 << 3) | 5;
+const REG_TFSR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (5 << 7) | (6 << 3) | 0;
+const REG_TFSRE0_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (5 << 7) | (6 << 3) | 1;
 const REG_ID_AA64PFR1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (0 << 7) | (4 << 3) | 1;
 
 unsafe fn ph_excmte() -> bool {
@@ -2172,6 +2180,15 @@ unsafe fn ph_excmte() -> bool {
     if !want(n, b"ID_AA64PFR1.MTE without the cap (want 0)", (pfr1 >> 8) & 0xf, 0) { return false; }
     let mut v = 0u64;
     if get_one(vcpu, REG_GCR_EL1, &mut v as *mut u64 as *mut u8) != -1 || errno() != ENOENT { return fail(n, b"GET GCR_EL1 without the cap (want ENOENT)", errno() as u64); }
+    let mut tb = [0u8; 256];
+    let nc = CopyTags { guest_ipa: 0, length: 0, addr: tb.as_mut_ptr() as u64, flags: 0, reserved: [0; 2] };
+    if ioctl(vm, KVM_ARM_MTE_COPY_TAGS, &nc as *const CopyTags) != -1 || errno() != EINVAL { return fail(n, b"COPY_TAGS without the cap (want EINVAL)", errno() as u64); }
+    REGBUF[0] = 512;
+    if ioctl(vcpu, KVM_GET_REG_LIST, REGBUF.as_mut_ptr()) != 0 { return fail(n, b"REG_LIST (no cap) errno", errno() as u64); }
+    for i in 0..REGBUF[0] as usize {
+        let id = REGBUF[1 + i];
+        if id == REG_GCR_EL1 || id == REG_RGSR_EL1 || id == REG_TFSR_EL1 || id == REG_TFSRE0_EL1 { return fail(n, b"MTE register listed without the cap, id", id); }
+    }
     close(vcpu); close(vm);
     // (2) With the cap: a file-backed memslot is refused (Linux: not VM_MTE_ALLOWED).
     WANT_MTE = true;
@@ -2230,7 +2247,53 @@ unsafe fn ph_excmte() -> bool {
     }
     let Some(v) = expect_mmio(n, &c, b"matching access after a same-frame re-pin (a tag check fault would exit at +8)", MMIO_GPA + 28, true, 4) else { return false; };
     if !want(n, b"re-pin report", v, 0x66) { return false; }
-    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin; file-backed slot EINVAL; no-cap VM hides MTE")
+    // (5) KVM_GET_REG_LIST lists the four MTE registers and they round-trip.
+    REGBUF[0] = 512;
+    if ioctl(c.vcpu, KVM_GET_REG_LIST, REGBUF.as_mut_ptr()) != 0 { return fail(n, b"REG_LIST (MTE VM) errno", errno() as u64); }
+    let cnt = REGBUF[0] as usize;
+    for r in [REG_GCR_EL1, REG_RGSR_EL1, REG_TFSR_EL1, REG_TFSRE0_EL1] {
+        if !(0..cnt).any(|i| REGBUF[1 + i] == r) { return fail(n, b"MTE register missing from REG_LIST, id", r); }
+        let want_v = 0x1234_0000u64 | (r & 0xff);
+        if !set_u64(c.vcpu, r, want_v) { return fail(n, b"SET_ONE_REG MTE reg errno, id", r); }
+        let Some(g) = get_u64(c.vcpu, r) else { return fail(n, b"GET_ONE_REG MTE reg errno, id", r); };
+        if !want(n, b"MTE register round trip", g, want_v) { return false; }
+    }
+    // (6) KVM_ARM_MTE_COPY_TAGS: validation, round trip, partial copy, no memslot.
+    let ipa = RAM_GPA + 0xe000;
+    let mut tin = [0u8; 256];
+    for i in 0..256 { tin[i] = ((i * 7 + 1) & 0xf) as u8; }
+    let mut tout = [0xffu8; 512];
+    let ct = |ipa: u64, length: u64, buf: *mut u8, flags: u64, r0: u64| CopyTags { guest_ipa: ipa, length, addr: buf as u64, flags, reserved: [r0, 0] };
+    for (what, arg) in [
+        (&b"flags=2 (want EINVAL)"[..], ct(ipa, 0x1000, tin.as_mut_ptr(), 2, 0)),
+        (&b"reserved != 0 (want EINVAL)"[..], ct(ipa, 0x1000, tin.as_mut_ptr(), 0, 1)),
+        (&b"unaligned length (want EINVAL)"[..], ct(ipa, 0x800, tin.as_mut_ptr(), 0, 0)),
+        (&b"unaligned ipa (want EINVAL)"[..], ct(ipa + 16, 0x1000, tin.as_mut_ptr(), 0, 0)),
+    ] {
+        if ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &arg as *const CopyTags) != -1 || errno() != EINVAL { return fail(n, what, errno() as u64); }
+    }
+    let a = ct(0x7000_0000, 0x1000, tin.as_mut_ptr(), 0, 0);
+    if ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags) != -1 || errno() != EFAULT { return fail(n, b"COPY_TAGS outside a memslot (want EFAULT)", errno() as u64); }
+    // never-tagged frame reads back as zeros
+    let a = ct(ipa, 0x1000, tout.as_mut_ptr(), KVM_ARM_TAGS_FROM_GUEST, 0);
+    let rc = ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags);
+    if rc != 0x1000 { return fail(n, b"COPY_TAGS FROM_GUEST of an untouched page rc (want 4096)", rc as u64); }
+    if tout[..256].iter().any(|&b| b != 0) { return fail(n, b"untouched page tags not zero", tout[0] as u64); }
+    let a = ct(ipa, 0x1000, tin.as_mut_ptr(), 0, 0);
+    let rc = ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags);
+    if rc != 0x1000 { return fail(n, b"COPY_TAGS TO_GUEST rc (want 4096)", if rc < 0 { errno() as u64 } else { rc as u64 }); }
+    tout = [0xffu8; 512];
+    let a = ct(ipa, 0x1000, tout.as_mut_ptr(), KVM_ARM_TAGS_FROM_GUEST, 0);
+    let rc = ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags);
+    if rc != 0x1000 { return fail(n, b"COPY_TAGS FROM_GUEST rc (want 4096)", if rc < 0 { errno() as u64 } else { rc as u64 }); }
+    for i in 0..256 { if tout[i] != tin[i] { return fail(n, b"tag round trip differs at granule", i as u64); } }
+    if tout[256] != 0xff { return fail(n, b"COPY_TAGS wrote past one page of tags", tout[256] as u64); }
+    // second page past the end of the 64 KiB slot: first page copied, then EFAULT -> partial count
+    let mut two = [0xffu8; 512];
+    let a = ct(RAM_GPA + 0xf000, 0x2000, two.as_mut_ptr(), KVM_ARM_TAGS_FROM_GUEST, 0);
+    let rc = ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags);
+    if rc != 0x1000 { return fail(n, b"COPY_TAGS across the end of the slot (want 4096 bytes done)", if rc < 0 { errno() as u64 } else { rc as u64 }); }
+    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin; file-backed slot EINVAL; no-cap VM hides MTE; REG_LIST lists GCR/RGSR/TFSR/TFSRE0 and they round-trip; KVM_ARM_MTE_COPY_TAGS validates, round-trips and copies partially")
 }
 
 // ---- driver -----------------------------------------------------------------------------------

@@ -253,3 +253,35 @@ fn mte_vm_shows_mte_and_has_the_mte_registers() {
     }
     assert_eq!((hw.mte.gcr, hw.mte.rgsr, hw.mte.tfsr, hw.mte.tfsre0), (0x102, 0x1234, 3, 5));
 }
+
+#[test]
+fn mte_regs_are_listed_only_with_the_cap_and_round_trip() {
+    let base = reg_list_for(false);
+    assert_eq!(base, reg_list());
+    let l = reg_list_for(true);
+    assert_eq!(l.len(), base.len() + 4);
+    for r in MTE_REGS {
+        assert!(l.contains(&r) && !base.contains(&r));
+    }
+    assert_eq!(*l.last().unwrap(), abi::KVM_REG_ARM_PSCI_VERSION);
+    let mut s = l.to_vec();
+    s.sort();
+    s.dedup();
+    assert_eq!(s.len(), l.len(), "duplicate ids");
+    let mut hw = VcpuHw::new(0, host());
+    hw.mte.en = 1;
+    for (i, &id) in l.iter().enumerate() {
+        let before = get_one(&hw, id).unwrap();
+        set_one(&mut hw, id, before).unwrap_or_else(|e| panic!("put-back {id:#x}: {e}"));
+        if MTE_REGS.contains(&id) {
+            let v = Val::U64(0x10 + i as u64);
+            set_one(&mut hw, id, v).unwrap();
+            assert_eq!(get_one(&hw, id).unwrap(), v);
+        }
+    }
+    // the guest-visible list and the accessors agree: with the cap off the MTE regs are not listed and not gettable
+    hw.mte.en = 0;
+    for r in MTE_REGS {
+        assert!(get_one(&hw, r).is_err());
+    }
+}
