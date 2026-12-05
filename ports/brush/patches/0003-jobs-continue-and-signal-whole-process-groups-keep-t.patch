@@ -1,7 +1,7 @@
-From 8ee33c7ba1e345cb2d8c8aaa73b80e86b53b5a2a Mon Sep 17 00:00:00 2001
+From 0e647f826462e6cbdecee1450dbd5e7157b54bbc Mon Sep 17 00:00:00 2001
 From: Leandro Forain <leandro.forain@instructure.com>
 Date: Fri, 18 Sep 2026 01:12:34 -0300
-Subject: [PATCH 3/4] jobs: continue and signal whole process groups, keep the
+Subject: [PATCH 3/6] jobs: continue and signal whole process groups, keep the
  terminal, report background pids
 
 Three job-control defects, all visible on Linux with the interactive tests
@@ -43,7 +43,7 @@ added here and on any login console:
  8 files changed, 456 insertions(+), 95 deletions(-)
 
 diff --git a/brush-builtins/src/fg.rs b/brush-builtins/src/fg.rs
-index ec5796f..e14ab17 100644
+index ec5796fe..e14ab177 100644
 --- a/brush-builtins/src/fg.rs
 +++ b/brush-builtins/src/fg.rs
 @@ -24,13 +24,7 @@ impl builtins::Command for FgCommand {
@@ -107,7 +107,7 @@ index ec5796f..e14ab17 100644
 +    result
 +}
 diff --git a/brush-core/Cargo.toml b/brush-core/Cargo.toml
-index d3f59d2..c455ed0 100644
+index d3f59d28..c455ed05 100644
 --- a/brush-core/Cargo.toml
 +++ b/brush-core/Cargo.toml
 @@ -45,7 +45,7 @@ thiserror = "2.0.18"
@@ -128,7 +128,7 @@ index d3f59d2..c455ed0 100644
  
  [target.'cfg(windows)'.dependencies]
 diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
-index e839662..8e5b3d1 100644
+index e8396627..8e5b3d13 100644
 --- a/brush-core/src/interp.rs
 +++ b/brush-core/src/interp.rs
 @@ -38,13 +38,34 @@ pub struct ExecutionParameters {
@@ -330,7 +330,7 @@ index e839662..8e5b3d1 100644
              tokio::task::consume_budget().await;
  
 diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
-index ebd6ee2..a83f646 100644
+index ebd6ee20..a83f6464 100644
 --- a/brush-core/src/jobs.rs
 +++ b/brush-core/src/jobs.rs
 @@ -17,12 +17,91 @@ use crate::traps;
@@ -602,7 +602,7 @@ index ebd6ee2..a83f646 100644
      }
  }
 diff --git a/brush-core/src/sys/stubs/signal.rs b/brush-core/src/sys/stubs/signal.rs
-index 24cab4e..7eceba2 100644
+index 24cab4e8..7eceba22 100644
 --- a/brush-core/src/sys/stubs/signal.rs
 +++ b/brush-core/src/sys/stubs/signal.rs
 @@ -36,6 +36,20 @@ pub(crate) fn continue_process(_pid: sys::process::ProcessId) -> Result<(), erro
@@ -627,7 +627,7 @@ index 24cab4e..7eceba2 100644
  ///
  /// This is a stub implementation that returns an error.
 diff --git a/brush-core/src/sys/unix/signal.rs b/brush-core/src/sys/unix/signal.rs
-index 1e9cb2b..6d64941 100644
+index 1e9cb2b4..6d64941c 100644
 --- a/brush-core/src/sys/unix/signal.rs
 +++ b/brush-core/src/sys/unix/signal.rs
 @@ -10,6 +10,41 @@ pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error
@@ -694,7 +694,7 @@ index 1e9cb2b..6d64941 100644
  
      Ok(())
 diff --git a/brush-shell/tests/cases/compat/background_jobs.yaml b/brush-shell/tests/cases/compat/background_jobs.yaml
-index 7afb338..7cc38c9 100644
+index 7afb338f..7cc38c94 100644
 --- a/brush-shell/tests/cases/compat/background_jobs.yaml
 +++ b/brush-shell/tests/cases/compat/background_jobs.yaml
 @@ -87,3 +87,46 @@ cases:
@@ -745,7 +745,7 @@ index 7afb338..7cc38c9 100644
 +      wait
 +      echo "status: $?"
 diff --git a/brush-shell/tests/interactive_tests.rs b/brush-shell/tests/interactive_tests.rs
-index 21f2c41..194a891 100644
+index 21f2c418..194a891c 100644
 --- a/brush-shell/tests/interactive_tests.rs
 +++ b/brush-shell/tests/interactive_tests.rs
 @@ -100,6 +100,74 @@ fn run_in_bg_then_fg() -> anyhow::Result<()> {
