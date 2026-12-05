@@ -40,6 +40,7 @@
 //! * A DELBA from the AP (recipient) ends the session; tid_disable_tx is
 //!   set again. A missing ADDBA response (1 s) is retried twice, 10 s apart.
 
+use alloc::vec::Vec;
 use alloc::format;
 use alloc::string::String;
 
