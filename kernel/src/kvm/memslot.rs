@@ -14,6 +14,9 @@ pub enum FaultErr {
     NoSlot,
     /// A write to a KVM_MEM_READONLY slot: MMIO exit as well.
     ReadOnly,
+    /// A stage-1 table walk needs write on a KVM_MEM_READONLY slot whose page is already mapped (a permission
+    /// fault: the hardware AF/dirty update): Linux injects a data abort into the guest.
+    RoS1ptw,
     /// The slot's host range cannot be pinned (unmapped / no access / device).
     Bad,
 }
@@ -68,18 +71,29 @@ impl Vm {
 
     /// Map the page of `ipa` into stage 2 (called by kvm-run on a stage-2 abort
     /// with the vCPU thread inside the VM's address space). `exec` = instruction abort.
-    pub fn fault(&self, v: Option<&Vcpu>, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
-        let r = self.fault_inner(ipa, write, exec);
+    /// `s1ptw` = Some(translation_fault) when the abort happened during a stage-1 walk (ESR.S1PTW).
+    pub fn fault(&self, v: Option<&Vcpu>, ipa: u64, write: bool, exec: bool, s1ptw: Option<bool>) -> Result<(), FaultErr> {
+        let mut write = write;
+        let r = self.fault_inner(ipa, &mut write, exec, s1ptw);
         // Mapped writable, then marked: GET_DIRTY_LOG protects before it snapshots (dirty.rs).
         // A vCPU's write goes to its dirty ring when one is enabled.
         if r.is_ok() && write { self.mark_dirty_in(v, ipa); }
         r
     }
 
-    fn fault_inner(&self, ipa: u64, write: bool, exec: bool) -> Result<(), FaultErr> {
+    fn fault_inner(&self, ipa: u64, write_: &mut bool, exec: bool, s1ptw: Option<bool>) -> Result<(), FaultErr> {
         let page = ipa & !0xfff;
         let (hva, slot) = self.slots.lock().gpa_to_hva(page).ok_or(FaultErr::NoSlot)?;
-        if write && slot.readonly() { return Err(FaultErr::ReadOnly); }
+        // Linux: a walk that translation-faults on a read-only slot only reads the table, so map it read-only;
+        // a permission fault (the AF/dirty write-back) is the guest's own table being read-only: abort it.
+        if *write_ && slot.readonly() {
+            match s1ptw {
+                Some(true) => *write_ = false,
+                Some(false) => return Err(FaultErr::RoS1ptw),
+                None => return Err(FaultErr::ReadOnly),
+            }
+        }
+        let write = *write_;
         let cur = self.s2.lock().walk(page);
         if let Some((_, perm)) = cur {
             let (need_w, need_x) = (write && !perm.write, exec && !perm.exec);

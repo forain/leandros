@@ -2091,15 +2091,64 @@ unsafe fn ph_s1ptwaf() -> bool {
     a && b
 }
 
+// ---- s1ptwro: the guest's page tables live in a KVM_MEM_READONLY slot ---------------------------------------
+const MEM_READONLY: u32 = 2;
+
+/// `ha` = false: the walk only reads, so the stage-2 translation fault maps the table page read-only and the guest
+/// runs. `ha` = true with an AF=0 entry: the walker's AF write-back is a stage-2 permission fault on a read-only
+/// page, which Linux turns into a data abort in the guest (synchronous external abort, ESR_EL1 EC 0x25 FSC 0x10).
+unsafe fn ph_s1ptwro_one(n: &[u8], ha: bool) -> bool {
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::S1PTWRO_PRE) else { return false; };
+    let attr_ram = (1u64 << 2) | (3 << 8);
+    let af = if ha { 0 } else { 1u64 << 10 };
+    put_desc(&c, TABLE_OFF, 0, (RAM_GPA + 0x9000) | 3);
+    put_desc(&c, TABLE_OFF, 1, (RAM_GPA + 0xa000) | 3);
+    put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54));
+    put_desc(&c, 0xa000, 0, RAM_GPA | 1 | attr_ram | (1 << 10));
+    put_desc(&c, 0xa000, 1, (RAM_GPA + 0xb000) | 3);
+    put_desc(&c, 0xb000, 0, S1_CODE_VA | 3 | attr_ram | af);
+    put_words(c.ram.add(0x1200), &blob::S1PTWRO_VEC);
+    let code = mmap(null_mut(), 0x1000, 3, 0x22, -1, 0);
+    if code as isize == -1 { return fail(n, b"mmap code errno", errno() as u64); }
+    put_words(code as *mut u8, &blob::S1PTW_EXEC);
+    let rg = MemRegion { slot: 1, flags: 0, gpa: S1_CODE_VA, size: 0x1000, hva: code as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(code) errno", errno() as u64); }
+    // Linux: READONLY cannot change on an existing slot, so delete slot 0 and create it again.
+    let del = MemRegion { slot: 0, flags: 0, gpa: RAM_GPA, size: 0, hva: c.ram as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &del as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(delete) errno", errno() as u64); }
+    let ro = MemRegion { slot: 0, flags: MEM_READONLY, gpa: RAM_GPA, size: RAM_SIZE as u64, hva: c.ram as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &ro as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(READONLY) errno", errno() as u64); }
+    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32) | if ha { 1u64 << 39 } else { 0 };
+    for (r, v) in [(core_x(1), 0xff00u64), (core_x(2), tcr), (core_x(3), RAM_GPA + TABLE_OFF as u64), (core_x(5), S1_CODE_VA), (core_x(6), RAM_GPA + 0x1000)] {
+        if !set_u64(c.vcpu, r, v) { return fail(n, b"set x1..x6 errno", errno() as u64); }
+    }
+    let Some(v) = expect_mmio(n, &c, b"guest report", MMIO_GPA, true, 4) else { return false; };
+    if ha {
+        if !want(n, b"ESR_EL1 EC (want 0x25 data abort, same EL)", (v >> 26) & 0x3f, 0x25) { return false; }
+        if !want(n, b"ESR_EL1 FSC (want 0x10 external abort)", v & 0x3f, 0x10) { return false; }
+        pass(n, b"AF write-back into a read-only table injected a data abort into the guest")
+    } else {
+        if !want(n, b"guest report (want 0x5a)", v, 0x5a) { return false; }
+        pass(n, b"walk through page tables in a read-only slot completed")
+    }
+}
+unsafe fn ph_s1ptwro() -> bool {
+    let a = ph_s1ptwro_one(b"s1ptwro", false);
+    let b = ph_s1ptwro_one(b"s1ptwro", true);
+    a && b
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 33] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 34] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
-    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf),
+    (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

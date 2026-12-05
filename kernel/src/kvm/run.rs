@@ -393,6 +393,13 @@ fn inject_sync(hw: &mut VcpuHw, esr: u64) {
 fn inject_undef(hw: &mut VcpuHw) { inject_sync(hw, ::kvm::inject::ESR_IL); } // EC=0 (unknown), IL=1
 
 /// Prefetch abort (external abort) for an instruction fetch outside any memslot, FAR = address.
+/// Data abort (external abort) for a stage-1 walk onto a read-only table page, FAR = the walked address.
+fn inject_dabt(hw: &mut VcpuHw, far: u64) {
+    let esr = ::kvm::inject::dabt_esr(hw.pstate);
+    hw.el1.far = far;
+    inject_sync(hw, esr);
+}
+
 fn inject_pabt(hw: &mut VcpuHw, far: u64) {
     let esr = ::kvm::inject::iabt_esr(hw.pstate);
     hw.el1.far = far;
@@ -451,8 +458,10 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
         }
         Exit::DataAbort(da) => {
             let (fw, fx) = ::kvm::esr::fault_access(&Exit::DataAbort(da));
-            match vm.fault(Some(&**v), da.ipa, fw, fx) {
+            let s1 = if da.s1ptw { Some(da.dfsc & 0x3c == 0x04) } else { None };
+            match vm.fault(Some(&**v), da.ipa, fw, fx, s1) {
                 Ok(()) => return Flow::Resume,
+                Err(FaultErr::RoS1ptw) => { inject_dabt(hw, raw.far); return Flow::Resume; }
                 Err(FaultErr::Bad) => return internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, da.ipa]),
                 Err(_) => {} // no memslot / read-only slot: MMIO
             }
@@ -491,8 +500,9 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             advance(hw, raw.esr);
             Flow::User(0)
         }
-        Exit::InstAbort(ia) => match { let (fw, fx) = ::kvm::esr::fault_access(&Exit::InstAbort(ia)); vm.fault(Some(&**v), ia.ipa, fw, fx) } {
+        Exit::InstAbort(ia) => match { let (fw, fx) = ::kvm::esr::fault_access(&Exit::InstAbort(ia)); vm.fault(Some(&**v), ia.ipa, fw, fx, if ia.s1ptw { Some(ia.ifsc & 0x3c == 0x04) } else { None }) } {
             Ok(()) => Flow::Resume,
+            Err(FaultErr::RoS1ptw) => { inject_dabt(hw, raw.far); Flow::Resume }
             Err(FaultErr::Bad) => internal_error(run, KVM_INTERNAL_ERROR_EMULATION, &[raw.esr, raw.far, ia.ipa]),
             // No memslot (or MMIO/read-only slot): the guest took a fetch from non-memory.
             Err(_) => { inject_pabt(hw, raw.far); Flow::Resume }

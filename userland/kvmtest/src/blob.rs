@@ -309,3 +309,26 @@ pub static S1PTW_LOAD: [u32; 3] = [
     0xb9000126, // str w6, [x9]
     0x14000000, // b .
 ];
+
+/// s1ptwro prologue (MMU off): like S1PTW_PRE plus VBAR_EL1 = x6 (host-set); no HAFDBS report.
+pub static S1PTWRO_PRE: [u32; 12] = [
+    0xd2a12009, // movz x9, #0x900, lsl #16
+    0xd518a201, // msr MAIR_EL1, x1
+    0xd5182042, // msr TCR_EL1, x2
+    0xd5182003, // msr TTBR0_EL1, x3
+    0xd518c006, // msr VBAR_EL1, x6
+    0xd5033fdf, // isb
+    0xd5381004, // mrs x4, SCTLR_EL1
+    0xb2400084, // orr x4, x4, #1
+    0xd5181004, // msr SCTLR_EL1, x4
+    0xd5033fdf, // isb
+    0xd61f00a0, // br x5
+    0xd503201f, // nop
+];
+
+/// s1ptwro vector stub at VBAR+0x200 (current EL, SPx, sync): report ESR_EL1
+pub static S1PTWRO_VEC: [u32; 3] = [
+    0xd5385202, // mrs x2, ESR_EL1
+    0xb9000122, // str w2, [x9]
+    0x14000000, // b .
+];
