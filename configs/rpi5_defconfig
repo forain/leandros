@@ -1,3 +1,4 @@
 # Raspberry Pi 5
 # All applicable drivers are y (symbol defaults). NVIDIA stays n (build-all --nvidia).
 CONFIG_BOARD_RPI5=y
+CONFIG_RPI_HEVC=y
