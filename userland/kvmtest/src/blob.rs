@@ -241,28 +241,28 @@ pub static VTIMER_IMASK: [u32; 17] = [
 
 /// vtimerrun: arm CNTV ~1 ms out, spin until ISTATUS, report 0x11; re-arm ~1 ms out, spin ~5 ms (timer expires mid-run, never rearmed), report 0x22
 pub static VTIMER_RUN: [u32; 22] = [
-    0xd53be005,
-    0xd34afca5,
-    0xd53be044,
-    0x8b050084,
-    0xd51be344,
-    0xd2800026,
-    0xd51be326,
-    0xd53be327,
-    0x3617ffe7,
-    0xd2a12001,
-    0x52800222,
-    0xb9000c22,
-    0xd53be044,
-    0x8b050084,
-    0xd51be344,
-    0x8b050889,
-    0xd53be047,
-    0xeb0900ff,
-    0x54ffffc3,
-    0x52800442,
-    0xb9000c22,
-    0x14000000,
+    0xd53be005, // mrs x5, CNTFRQ_EL0
+    0xd34afca5, // lsr x5, x5, #10
+    0xd53be044, // mrs x4, CNTVCT_EL0
+    0x8b050084, // add x4, x4, x5
+    0xd51be344, // msr CNTV_CVAL_EL0, x4
+    0xd2800026, // mov x6, #1
+    0xd51be326, // msr CNTV_CTL_EL0, x6
+    0xd53be327, // mrs x7, CNTV_CTL_EL0
+    0x3617ffe7, // tbz w7, #2, #-4
+    0xd2a12001, // mov x1, #150994944
+    0x52800222, // mov w2, #17
+    0xb9000c22, // str w2, [x1, #12]
+    0xd53be044, // mrs x4, CNTVCT_EL0
+    0x8b050084, // add x4, x4, x5
+    0xd51be344, // msr CNTV_CVAL_EL0, x4
+    0x8b050889, // add x9, x4, x5, lsl #2
+    0xd53be047, // mrs x7, CNTVCT_EL0
+    0xeb0900ff, // cmp x7, x9
+    0x54ffffc3, // b.lo #-8
+    0x52800442, // mov w2, #34
+    0xb9000c22, // str w2, [x1, #12]
+    0x14000000, // b .
 ];
 
 /// sgi1r: enable system registers, write ICC_SGI1R_EL1 (INTID 3 to the vCPU with Aff0=1; traps via HCR_EL2.IMO), report 0x5a
