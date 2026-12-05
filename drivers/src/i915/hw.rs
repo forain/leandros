@@ -1567,10 +1567,28 @@ pub fn plane_format_name(plane_ctl: u32) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tiling { Linear, X, Y, Yf, Other(u8) }
+pub enum Tiling { Linear, X, Y, Yf, Other(u8),
+    /// Y tiles with render decompression (I915_FORMAT_MOD_Y_TILED_CCS): PLANE_CTL
+    /// tiling field Y plus bit 15, and a CCS aux surface (PLANE_AUX_DIST).
+    YCcs }
+
+/// PLANE_CTL render decompression enable (gen9, bit 15).
+pub const PLANE_CTL_RENDER_DECOMP: u32 = 1 << 15;
+/// PLANE_CTL bits a framebuffer's tiling decides: the tiling field and render decompression.
+pub const PLANE_CTL_TILING_MASK: u32 = 7 << 10 | PLANE_CTL_RENDER_DECOMP;
+/// PLANE_AUX_DIST_1_A: bits 31:12 distance from the main surface to the CCS
+/// aux surface, bits 10:0 the aux stride in 128 B tile units. Double-buffered,
+/// armed by PLANE_SURF.
+pub const PLANE_AUX_DIST_1_A: u32 = 0x701C0;
+/// PLANE_AUX_OFFSET_1_A: (y << 16 | x) of the aux surface's first tile inside the aux plane.
+pub const PLANE_AUX_OFFSET_1_A: u32 = 0x701C4;
 
 pub fn plane_tiling(plane_ctl: u32) -> Tiling {
-    match (plane_ctl >> 10) & 7 { 0 => Tiling::Linear, 1 => Tiling::X, 4 => Tiling::Y, 5 => Tiling::Yf, t => Tiling::Other(t as u8) }
+    match (plane_ctl >> 10) & 7 {
+        0 => Tiling::Linear, 1 => Tiling::X,
+        4 if plane_ctl & PLANE_CTL_RENDER_DECOMP != 0 => Tiling::YCcs,
+        4 => Tiling::Y, 5 => Tiling::Yf, t => Tiling::Other(t as u8),
+    }
 }
 
 /// PLANE_STRIDE to bytes: linear strides are in 64-byte units, X-tiled in
@@ -1580,7 +1598,7 @@ pub fn plane_stride_bytes(stride_reg: u32, tiling: Tiling) -> u32 {
     match tiling {
         Tiling::Linear => units * 64,
         Tiling::X => units * 512,
-        Tiling::Y | Tiling::Yf => units * 128,
+        Tiling::Y | Tiling::Yf | Tiling::YCcs => units * 128,
         Tiling::Other(_) => units * 64,
     }
 }
@@ -1588,7 +1606,7 @@ pub fn plane_stride_bytes(stride_reg: u32, tiling: Tiling) -> u32 {
 /// PLANE_CTL tiling field (bits 12:10) for a scanout surface, as Linux's
 /// skl_plane_ctl_tiling (linear, X and Y are scanned out here).
 pub fn plane_ctl_tiling_bits(t: Tiling) -> u32 {
-    match t { Tiling::Linear => 0, Tiling::X => 1 << 10, Tiling::Y => 4 << 10, Tiling::Yf => 5 << 10, Tiling::Other(v) => (v as u32 & 7) << 10 }
+    match t { Tiling::Linear => 0, Tiling::X => 1 << 10, Tiling::Y => 4 << 10, Tiling::YCcs => 4 << 10 | PLANE_CTL_RENDER_DECOMP, Tiling::Yf => 5 << 10, Tiling::Other(v) => (v as u32 & 7) << 10 }
 }
 
 /// PLANE_STRIDE register value for a pitch in bytes, as Linux's
@@ -1596,7 +1614,7 @@ pub fn plane_ctl_tiling_bits(t: Tiling) -> u32 {
 /// tile row), Y/Yf in 128-byte units. None when the pitch is not a multiple
 /// of the unit or does not fit the 10-bit field.
 pub fn plane_stride_reg(pitch: u32, t: Tiling) -> Option<u32> {
-    let unit = match t { Tiling::Linear => 64, Tiling::X => 512, Tiling::Y | Tiling::Yf => 128, Tiling::Other(_) => return None };
+    let unit = match t { Tiling::Linear => 64, Tiling::X => 512, Tiling::Y | Tiling::Yf | Tiling::YCcs => 128, Tiling::Other(_) => return None };
     if pitch == 0 || pitch % unit != 0 || pitch / unit > 0x3FF { return None; }
     Some(pitch / unit)
 }
@@ -1614,13 +1632,60 @@ pub const Y_TILE_ROWS: u32 = 32;
 
 /// Rows per tile (1 for linear).
 pub fn tile_rows(t: Tiling) -> u32 {
-    match t { Tiling::X => X_TILE_ROWS, Tiling::Y | Tiling::Yf => Y_TILE_ROWS, _ => 1 }
+    match t { Tiling::X => X_TILE_ROWS, Tiling::Y | Tiling::Yf | Tiling::YCcs => Y_TILE_ROWS, _ => 1 }
 }
 
 /// Alignment of a framebuffer's offset in its object (and so of PLANE_SURF
 /// within the 32 MiB-aligned GGTT window): a whole 4 KiB tile for every
 /// tiling; the window base satisfies Linux's 1 MiB Y-tile surface alignment.
 pub fn plane_offset_align(_t: Tiling) -> u32 { 4096 }
+
+/// Gen9 CCS: one aux byte covers 8 x 16 pixels (drm_format_info hsub 8, vsub 16
+/// of the skl CCS formats); the aux plane is itself Y-tiled, 128 B x 32 rows.
+pub const CCS_HSUB: u32 = 8;
+pub const CCS_VSUB: u32 = 16;
+/// Widest plane CCS is accepted at: above it Display WA #0531 (8 tile stride)
+/// and WA #1125 (minimum DDB) apply; neither is implemented.
+pub const CCS_MAX_WIDTH: u32 = 3840;
+
+/// skl_plane_has_ccs for gen9 (KBL, not GLK): the primary plane and sprite 0
+/// of pipes A and B. `pipe` 0 = A, `plane` 0 = primary.
+pub fn skl_plane_has_ccs(pipe: u32, plane: u32) -> bool { pipe != 2 && plane <= 1 }
+
+/// Smallest aux pitch for a `width` pixel framebuffer: width / 8 bytes, whole
+/// 128 B tiles.
+pub fn ccs_aux_min_pitch(width: u32) -> u32 { ((width + CCS_HSUB - 1) / CCS_HSUB + 127) & !127 }
+
+/// Bytes of the aux surface: whole tile rows (32) of height / 16 rows.
+pub fn ccs_aux_bytes(aux_pitch: u32, height: u32) -> u64 {
+    let rows = (height + CCS_VSUB - 1) / CCS_VSUB;
+    aux_pitch as u64 * ((rows + Y_TILE_ROWS - 1) / Y_TILE_ROWS * Y_TILE_ROWS) as u64
+}
+
+/// intel_fb_stride_alignment for the main plane of a CCS framebuffer.
+pub fn ccs_main_pitch_align(width: u32) -> u32 { if width > 3840 { 512 } else { 128 } }
+
+/// ADDFB2 layout check of a Y_TILED_CCS framebuffer (intel_fb.c): main pitch
+/// aligned and covering the row, aux plane at a 4 KiB aligned offset past the
+/// main surface, aux pitch a whole number of tiles covering width / 8, both
+/// strides within the register. `Err` is the reason.
+pub fn ccs_check_layout(width: u32, height: u32, pitch0: u32, off0: u32, pitch1: u32, off1: u32) -> Result<(), &'static str> {
+    if width > CCS_MAX_WIDTH { return Err("wider than 3840"); }
+    if pitch0 % ccs_main_pitch_align(width) != 0 { return Err("main pitch not tile aligned"); }
+    if off0 % 4096 != 0 || off1 % 4096 != 0 { return Err("offset not 4 KiB aligned"); }
+    if pitch1 % 128 != 0 || pitch1 < ccs_aux_min_pitch(width) { return Err("aux pitch too small or not tile aligned"); }
+    if plane_stride_reg(pitch1, Tiling::Y).is_none() { return Err("aux pitch beyond the stride register"); }
+    if (off1 as u64) < off0 as u64 + fb_bytes(pitch0, height, Tiling::Y) { return Err("aux plane overlaps the main surface"); }
+    Ok(())
+}
+
+/// PLANE_AUX_DIST of a CCS flip: distance from the main surface to the aux
+/// surface (4 KiB aligned, so bits 31:12) | aux stride in 128 B units.
+pub fn plane_aux_dist(off0: u32, off1: u32, pitch1: u32) -> Option<u32> {
+    let dist = off1.checked_sub(off0)?;
+    if dist & 0xFFF != 0 || dist == 0 { return None; }
+    Some(dist | plane_stride_reg(pitch1, Tiling::Y)?)
+}
 
 /// Bytes a framebuffer of `height` rows at `pitch` occupies: tiled surfaces
 /// are whole tile rows.

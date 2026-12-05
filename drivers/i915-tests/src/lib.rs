@@ -1655,4 +1655,73 @@ mod ytiled_tests {
             }
         }
     }
+
+    #[test]
+    fn ccs_ctl_and_registers() {
+        assert_eq!(PLANE_CTL_RENDER_DECOMP, 0x8000);
+        assert_eq!(plane_ctl_tiling_bits(Tiling::YCcs), 0x9000);
+        let ctl = 0x8400_0000u32 | plane_ctl_tiling_bits(Tiling::YCcs);
+        assert_eq!(plane_tiling(ctl), Tiling::YCcs);
+        // plain Y keeps decode as Y; a modifier change replaces both fields
+        assert_eq!(plane_tiling(0x8400_0000 | plane_ctl_tiling_bits(Tiling::Y)), Tiling::Y);
+        let back = (ctl & !PLANE_CTL_TILING_MASK) | plane_ctl_tiling_bits(Tiling::Y);
+        assert_eq!(back & PLANE_CTL_RENDER_DECOMP, 0);
+        assert_eq!(plane_tiling(back), Tiling::Y);
+        assert_eq!(PLANE_AUX_DIST_1_A, 0x701C0);
+        assert_eq!(PLANE_AUX_OFFSET_1_A, 0x701C4);
+        // CCS strides/rows are Y's
+        assert_eq!(plane_stride_reg(7680, Tiling::YCcs), Some(60));
+        assert_eq!(plane_stride_bytes(60, Tiling::YCcs), 7680);
+        assert_eq!(tile_rows(Tiling::YCcs), 32);
+        assert_eq!(fb_bytes(7680, 1080, Tiling::YCcs), 7680 * 1088);
+    }
+
+    #[test]
+    fn ccs_plane_rules() {
+        assert!(skl_plane_has_ccs(0, 0));
+        assert!(skl_plane_has_ccs(1, 0));
+        assert!(!skl_plane_has_ccs(2, 0)); // pipe C: no CCS on gen9
+        assert!(skl_plane_has_ccs(0, 1)); // sprite 0
+        assert!(!skl_plane_has_ccs(0, 2));
+    }
+
+    #[test]
+    fn ccs_aux_geometry() {
+        assert_eq!(ccs_aux_min_pitch(1920), 256); // 240 -> 2 tiles
+        assert_eq!(ccs_aux_min_pitch(3840), 512); // 480 -> 4 tiles
+        assert_eq!(ccs_aux_min_pitch(1024), 128);
+        assert_eq!(ccs_aux_min_pitch(1025), 256);
+        // 1080 rows / 16 = 68 -> 96 rows (3 tile rows)
+        assert_eq!(ccs_aux_bytes(256, 1080), 256 * 96);
+        assert_eq!(ccs_aux_bytes(512, 2160), 512 * 160);
+        assert_eq!(ccs_main_pitch_align(3840), 128);
+        assert_eq!(ccs_main_pitch_align(3841), 512);
+    }
+
+    #[test]
+    fn ccs_layout_validation() {
+        let main = fb_bytes(7680, 1080, Tiling::Y) as u32;
+        assert_eq!(ccs_check_layout(1920, 1080, 7680, 0, 256, main), Ok(()));
+        assert!(ccs_check_layout(1920, 1080, 7680, 4096, 256, 4096 + main).is_ok());
+        assert!(ccs_check_layout(1920, 1080, 7680, 0, 256, main - 4096).is_err()); // overlaps main
+        assert!(ccs_check_layout(1920, 1080, 7680, 0, 256, main + 64).is_err()); // aux offset not 4 KiB
+        assert!(ccs_check_layout(1920, 1080, 7680, 0, 128, main).is_err()); // aux pitch too small
+        assert!(ccs_check_layout(1920, 1080, 7680, 0, 320, main).is_err()); // not a whole tile
+        assert!(ccs_check_layout(1920, 1080, 7744, 0, 256, main).is_err()); // main pitch not a tile
+        assert!(ccs_check_layout(1920, 1080, 7680, 100, 256, main + 4096).is_err());
+        assert!(ccs_check_layout(3840, 2160, 15360, 0, 512, 15360 * 2176).is_ok());
+        assert!(ccs_check_layout(4096, 2160, 16384, 0, 512, 16384 * 2176).is_err()); // > 3840
+    }
+
+    #[test]
+    fn ccs_aux_dist_register() {
+        let main = 7680u32 * 1088;
+        let d = plane_aux_dist(0, main, 256).unwrap();
+        assert_eq!(d & 0xFFFF_F000, main);
+        assert_eq!(d & 0x7FF, 2); // 256 B / 128
+        assert_eq!(plane_aux_dist(4096, 4096 + main, 512).unwrap(), main | 4);
+        assert_eq!(plane_aux_dist(main, 0, 256), None); // aux before main
+        assert_eq!(plane_aux_dist(0, main + 64, 256), None);
+        assert_eq!(plane_aux_dist(0, main, 100), None);
+    }
 }

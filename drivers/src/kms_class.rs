@@ -38,6 +38,7 @@ pub const KIND_OVERLAY: u32 = 10;
 pub struct KKmsFbReq {
     pub handle: u32, pub width: u32, pub height: u32, pub pitch: u32, pub offset: u32, pub fourcc: u32,
     pub has_modifier: bool, pub modifier: u64,
+    pub handle1: u32, pub pitch1: u32, pub offset1: u32,
 }
 
 #[repr(C)]
@@ -231,7 +232,8 @@ fn b_mode() -> (u32, u32, u32) { let (t, c) = tb!(BE_T, BE_C); let mut o = [0u32
 fn b_fb_create(r: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
     let (t, c) = tb!(BE_T, BE_C);
     let q = KKmsFbReq { handle: r.handle, width: r.width, height: r.height, pitch: r.pitch, offset: r.offset, fourcc: r.fourcc,
-                        has_modifier: r.modifier.is_some(), modifier: r.modifier.unwrap_or(0) };
+                        has_modifier: r.modifier.is_some(), modifier: r.modifier.unwrap_or(0),
+                        handle1: r.handle1, pitch1: r.pitch1, offset1: r.offset1 };
     match (t.fb_create)(c, &q, open_id) {
         KMS_NOT_MINE => None,
         v if v >= 0 => Some(Ok(v as u32)),

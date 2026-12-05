@@ -7954,6 +7954,7 @@ impl DrmDeviceInterface {
         let req = crate::gpu_kms::KmsFbReq {
             handle: add.handle, width: add.width, height: add.height, pitch: add.pitch, offset: 0,
             fourcc: if add.depth == 32 { 0x3432_5241 } else { 0x3432_5258 }, modifier: None,
+            handle1: 0, pitch1: 0, offset1: 0,
         };
         if add.bpp != 32 { return None; }
         let fb = match ext_framebuffer(&req, open_id)? {
@@ -9584,6 +9585,7 @@ impl DrmDeviceInterface {
         let ext_req = crate::gpu_kms::KmsFbReq {
             handle, width, height, pitch, offset: cmd2.offsets[0], fourcc: cmd2.pixel_format,
             modifier: if cmd2.flags & DRM_MODE_FB_MODIFIERS != 0 { Some(cmd2.modifier[0]) } else { None },
+            handle1: cmd2.handles[1], pitch1: cmd2.pitches[1], offset1: cmd2.offsets[1],
         };
         if let Some(r) = ext_framebuffer(&ext_req, open_id) {
             let fb = r?;

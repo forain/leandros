@@ -259,7 +259,7 @@ pub mod kms {
     use kmod_kapi::drm as kd;
 
     #[repr(C)] #[derive(Clone, Copy, Default)]
-    struct KFbReq { handle: u32, width: u32, height: u32, pitch: u32, offset: u32, fourcc: u32, has_modifier: bool, modifier: u64 }
+    struct KFbReq { handle: u32, width: u32, height: u32, pitch: u32, offset: u32, fourcc: u32, has_modifier: bool, modifier: u64, handle1: u32, pitch1: u32, offset1: u32 }
     #[repr(C)] #[derive(Clone, Copy, Default)]
     struct KCursorSrc { token: u32, phys: u64, pitch: u32, width: u32, height: u32 }
     #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -367,7 +367,8 @@ pub mod kms {
     extern "C" fn b_fb_create(_: usize, r: *const KFbReq, open_id: u32) -> i64 {
         let r = unsafe { &*r };
         let q = KmsFbReq { handle: r.handle, width: r.width, height: r.height, pitch: r.pitch, offset: r.offset, fourcc: r.fourcc,
-                           modifier: if r.has_modifier { Some(r.modifier) } else { None } };
+                           modifier: if r.has_modifier { Some(r.modifier) } else { None },
+                           handle1: r.handle1, pitch1: r.pitch1, offset1: r.offset1 };
         match (g!(BE).fb_create)(&q, open_id) { None => KMS_NOT_MINE, Some(Ok(t)) => t as i64, Some(Err(e)) => errno_of(e) as i64 }
     }
     extern "C" fn b_fb_destroy(_: usize, t: u32) { (g!(BE).fb_destroy)(t) }
