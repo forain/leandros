@@ -236,7 +236,7 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 219;
+pub const NEXPORTS: usize = 221;
 
 #[used]
 #[link_section = ".ksymtab"]
