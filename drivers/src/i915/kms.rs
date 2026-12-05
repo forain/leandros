@@ -55,6 +55,7 @@ const PIPE: u32 = 0;
 const PL: u32 = 0;
 pub(super) const PLANE_SURFLIVE_1_A: u32 = 0x701AC;
 /// eDP PSR (transcoder EDP, HSW..TGL offsets) and PSR2 control.
+static EDP_ON: AtomicBool = AtomicBool::new(false);
 const EDP_PSR_CTL: u32 = 0x64800;
 const EDP_PSR_STATUS: u32 = 0x64840;
 const EDP_PSR_DEBUG: u32 = 0x64860;
@@ -847,6 +848,7 @@ fn native_setup(m: &Mmio, gw: u32, gh: u32) -> Option<(u32, u32)> {
     let edp = m.r(reg::TRANS_DDI_FUNC_CTL_EDP);
     let edp_on = m.r(reg::TRANSCONF_EDP) >> 31 != 0 && edp >> 31 != 0 && matches!((edp >> 12) & 7, 0 | 4);
     crate::kenv::kms::set_internal_panel(edp_on);
+    EDP_ON.store(edp_on, Ordering::Relaxed);
     let (tbase, ddi, name) = if edp_on {
         (reg::TRANS_HTOTAL_EDP, edp, "eDP")
     } else if m.r(reg::TRANSCONF_A) >> 31 != 0 {
@@ -1125,6 +1127,17 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     let vbl = super::vblank::init(d);
     let cur = super::cursor::init(d);
     super::outputs::init(d);
+    if EDP_ON.load(Ordering::Relaxed) {
+        match super::outputs::read_edp_edid(d) {
+            Some(e) => {
+                let t = super::edid::panel_preferred(&e, mw, mh).map(|m| crate::kenv::kms::KmsTiming { clock_khz: m.clock_khz, h: m.h, v: m.v, flags: m.flags });
+                ilog!("kms: eDP EDID {} bytes over AUX; preferred timing {}", e.len(),
+                      match &t { Some(t) => alloc::format!("{}x{} {} kHz (used for the mode list)", t.h[0], t.v[0], t.clock_khz), None => alloc::string::String::from("does not match the native mode; keeping the transcoder mode") });
+                crate::kenv::kms::set_panel_edid(e, t);
+            }
+            None => log("kms: eDP EDID unreadable over AUX; keeping the GOP/transcoder mode"),
+        }
+    }
     super::pipeb_stub::init(d);
     super::pipeb::init(d);
     crate::kenv::kms::register(&BACKEND);

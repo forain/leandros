@@ -534,7 +534,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
         DRM_MODE_OBJECT_CRTC_T if obj_id == DRM_CRTC_ID => CRTC,
         DRM_MODE_OBJECT_CRTC_T if crtc_xi(obj_id).is_some() => CRTC,
         DRM_MODE_OBJECT_CONNECTOR_T if obj_id == DRM_CONNECTOR_ID => {
-            if crate::virtio_gpu::primary_edid().is_some() { CONNECTOR_EDID } else { CONNECTOR }
+            if primary_edid_bytes().is_some() { CONNECTOR_EDID } else { CONNECTOR }
         }
         DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some_and(|i| ext_edid(i).is_some()) => CONNECTOR_X_EDID,
         DRM_MODE_OBJECT_CONNECTOR_T if crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE).is_some() => CONNECTOR_X,
@@ -907,6 +907,12 @@ pub struct SysConn {
     pub edid_len: usize,
 }
 
+/// The primary connector's EDID: the internal panel's (read over eDP AUX) when
+/// the KMS backend has one, else the virtio-gpu host's.
+fn primary_edid_bytes() -> Option<Vec<u8>> {
+    crate::gpu_kms::panel_edid().or_else(crate::virtio_gpu::primary_edid)
+}
+
 /// Is there a DRM device whose GETCONNECTOR works?
 fn sysfs_drm_present() -> bool {
     extern "C" { fn vfs_get_framebuffer_info(info: &mut FramebufferInfo); }
@@ -925,6 +931,12 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
         c.connected = true;
         let (sizes, n) = primary_modes();
         for k in 0..n { c.modes[k] = (sizes[k].0, sizes[k].1, 60); }
+        if let Some(t) = crate::gpu_kms::panel_timing() {
+            let tot = t.h[3] as u64 * t.v[3] as u64;
+            if n > 0 && tot > 0 && (t.h[0] as u32, t.v[0] as u32) == (sizes[0].0, sizes[0].1) {
+                c.modes[0].2 = ((t.clock_khz as u64 * 1000 + tot / 2) / tot) as u32;
+            }
+        }
         c.nmodes = n;
         let (ta, na) = crate::gpu_kms::modes_a();
         if na > 0 {
@@ -935,7 +947,7 @@ pub fn sysfs_connector(i: usize) -> Option<SysConn> {
             }
             c.nmodes = na;
         }
-        if let Some(e) = crate::virtio_gpu::primary_edid() {
+        if let Some(e) = primary_edid_bytes() {
             let l = e.len().min(1024);
             c.edid[..l].copy_from_slice(&e[..l]);
             c.edid_len = l;
@@ -3578,7 +3590,7 @@ fn conn_vrr_capable(obj_id: u32) -> u32 {
     if crate::nvidia_probe::cmdline_opt("drm.vrrsim") != Some(1) { return 0; }
     let edid = match crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE) {
         Some(i) => ext_edid(i),
-        None => crate::virtio_gpu::primary_edid(),
+        None => primary_edid_bytes(),
     };
     let r = edid.as_deref().and_then(crate::edid_vrr::vrr_range).unwrap_or(crate::edid_vrr::SIM_RANGE);
     (r.max_hz > r.min_hz) as u32
@@ -3587,7 +3599,7 @@ fn conn_vrr_capable(obj_id: u32) -> u32 {
 fn edid_blob() -> u32 {
     let id = EDID_BLOB.load(Ordering::Acquire);
     if id != 0 { return id; }
-    let Some(e) = crate::virtio_gpu::primary_edid() else { return 0 };
+    let Some(e) = primary_edid_bytes() else { return 0 };
     let new = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
     BLOBS.lock().insert(new, e);
     match EDID_BLOB.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -7702,7 +7714,11 @@ impl DrmDeviceInterface {
         if conn.modes_ptr != 0 {
             let fit = (conn.count_modes as usize).min(n);
             for (i, &(w, h)) in sizes[..fit].iter().enumerate() {
-                let mode = mode_60hz(w, h, i == 0);
+                // The panel's EDID preferred timing (eDP AUX) replaces the synthetic 60 Hz one.
+                let mode = match crate::gpu_kms::panel_timing() {
+                    Some(t) if i == 0 && (t.h[0] as u32, t.v[0] as u32) == (w, h) => timing_modeinfo(&t, true),
+                    _ => mode_60hz(w, h, i == 0),
+                };
                 unsafe {
                     sched::uaccess::copy_to_user((conn.modes_ptr as *mut drm_mode_modeinfo).add(i) as usize, &mode as *const drm_mode_modeinfo as *const u8, ::core::mem::size_of::<drm_mode_modeinfo>());
                 }

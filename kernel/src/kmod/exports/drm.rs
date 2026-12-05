@@ -82,6 +82,20 @@ pub extern "C" fn kapi_kms_register_fake_hpd(owner: KmodId, f: extern "C" fn(u32
     crate::kmod::registry::note_registration(owner, RegKind::KMS, 0xFA4E_0000_0000);
 }
 
+/// The internal panel's EDID (copied) and, when non-null, its preferred timing
+/// `[clock_khz, h0..h3, v0..v3, flags]` for the mode list.
+#[no_mangle]
+pub extern "C" fn kapi_kms_set_panel_edid(edid: *const u8, len: usize, timing: *const u32) {
+    if edid.is_null() || len == 0 || len > 1024 { return; }
+    // SAFETY: the module passes a live buffer of `len` bytes / 10 u32s.
+    let e = unsafe { core::slice::from_raw_parts(edid, len) }.to_vec();
+    let t = if timing.is_null() { None } else {
+        let t = unsafe { core::slice::from_raw_parts(timing, 10) };
+        Some(drivers::gpu_kms::KmsTiming { clock_khz: t[0], h: [t[1] as u16, t[2] as u16, t[3] as u16, t[4] as u16], v: [t[5] as u16, t[6] as u16, t[7] as u16, t[8] as u16], flags: t[9] })
+    };
+    drivers::gpu_kms::set_panel_edid(e, t);
+}
+
 /// HPD uevent for DRM card `minor`.
 #[no_mangle]
 pub extern "C" fn kapi_drm_hotplug(minor: u8) { evdev_server::hp_drm_change(minor) }

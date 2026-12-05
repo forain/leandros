@@ -106,3 +106,27 @@ fn ycbcr420_only_vics_are_excluded() {
     assert!(v.iter().all(|m| m.h[0] != 3840), "{:?}", v);
     assert_eq!((v[0].h[0], v[0].v[0]), (1920, 1080)); // preferred = best that fits
 }
+
+/// A synthetic 1920x1080 eDP panel (DTD0 148.5 MHz, +/+ sync): no real panel's bytes.
+fn panel_1080() -> Vec<u8> {
+    let mut e = vec![0u8; 128];
+    e[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    e[18] = 1; e[19] = 4;
+    let d: [u8; 18] = [0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0xc4, 0x8e, 0x21, 0x00, 0x00, 0x1e];
+    e[54..72].copy_from_slice(&d);
+    fix(&mut e);
+    e
+}
+
+#[test]
+fn panel_preferred_matches_native() {
+    let e = panel_1080();
+    let m = panel_preferred(&e, 1920, 1080).expect("native match");
+    assert_eq!((m.h[0], m.v[0], m.clock_khz, m.vrefresh()), (1920, 1080, 148_500, 60));
+    assert!(panel_preferred(&e, 1366, 768).is_none(), "size differs from the pipe's mode");
+    let mut bad = e.clone(); bad[100] ^= 1;
+    assert!(panel_preferred(&bad, 1920, 1080).is_none(), "checksum");
+    let mut hdr = e.clone(); hdr[1] = 0; fix(&mut hdr);
+    assert!(panel_preferred(&hdr, 1920, 1080).is_none(), "header");
+    assert!(panel_preferred(&e[..64], 1920, 1080).is_none());
+}

@@ -169,6 +169,15 @@ fn cea_blocks(edid: &[u8]) -> impl Iterator<Item = &[u8]> {
     edid.chunks_exact(128).skip(1).filter(|b| b[0] == 0x02 && b[1] >= 1)
 }
 
+/// The built-in panel's preferred timing (base DTD 0) when the block is valid
+/// and its active size equals the native `w`x`h` the pipe runs; `None` keeps
+/// the transcoder-derived mode.
+pub fn panel_preferred(edid: &[u8], w: u32, h: u32) -> Option<Mode> {
+    if edid.len() < 128 || edid[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] || !checksum_ok(edid) { return None; }
+    let m = dtd(&edid[54..72])?;
+    if m.h[0] as u32 == w && m.v[0] as u32 == h { Some(m) } else { None }
+}
+
 /// All timings of the EDID: base DTDs (the first is flagged preferred), then
 /// CEA extension DTDs, SVD VICs (minus 4:2:0-only ones) and HDMI VSDB 4K VICs.
 pub fn modes(edid: &[u8]) -> Vec<Mode> {

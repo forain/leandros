@@ -545,6 +545,10 @@ pub mod kms {
         FAKE_HPD.store(f as usize, Ordering::Release);
         kd::kms_register_fake_hpd(fake_hpd_tramp);
     }
+    pub fn set_panel_edid(e: alloc::vec::Vec<u8>, t: Option<KmsTiming>) {
+        let a = t.map(|t| [t.clock_khz, t.h[0] as u32, t.h[1] as u32, t.h[2] as u32, t.h[3] as u32, t.v[0] as u32, t.v[1] as u32, t.v[2] as u32, t.v[3] as u32, t.flags]);
+        kd::kms_set_panel_edid(&e, a.as_ref());
+    }
 }
 
 pub mod uapi {

@@ -712,6 +712,10 @@ pub mod drm {
     pub fn kms_register(kind: u32, ops: *const u8, ctx: usize) -> i32 { unsafe { sys::kapi_kms_register(owner(), kind, ops, ctx) } }
     pub fn kms_set_internal_panel(v: bool) { unsafe { sys::kapi_kms_set_internal_panel(v) } }
     pub fn kms_register_fake_hpd(f: extern "C" fn(u32, u32)) { unsafe { sys::kapi_kms_register_fake_hpd(owner(), f) } }
+    /// The internal panel's EDID; `timing` = [clock_khz, h0..h3, v0..v3, flags] or null.
+    pub fn kms_set_panel_edid(edid: &[u8], timing: Option<&[u32; 10]>) {
+        unsafe { sys::kapi_kms_set_panel_edid(edid.as_ptr(), edid.len(), timing.map_or(core::ptr::null(), |t| t.as_ptr())) }
+    }
     pub fn hotplug(minor: u8) { unsafe { sys::kapi_drm_hotplug(minor) } }
     pub fn ext_present_stats() -> [u64; 3] { let mut o = [0u64; 3]; unsafe { sys::kapi_ext_present_stats(o.as_mut_ptr()) }; o }
     pub fn tmpfs_census() -> Option<[u64; 9]> { let mut o = [0u64; 9]; if unsafe { sys::kapi_tmpfs_census(o.as_mut_ptr()) } { Some(o) } else { None } }
