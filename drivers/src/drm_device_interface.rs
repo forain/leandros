@@ -5810,6 +5810,14 @@ static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
 
 /// A cookie for this commit's event (nonzero), or None when the table is
 /// full (answered EBUSY).
+/// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
+/// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
+const KMS_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
+const KMS_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
+fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) -> bool {
+    xi == 2 && user_data == knob && px.name == "stub"
+}
+
 fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     // The retry timer `ext_event_complete` may need from IRQ context is
     // created here, in task context (it allocates).
@@ -6689,6 +6697,20 @@ fn master_trace(msg: alloc::string::String) {
     if N.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
     extern "C" { fn klog_write_only(s: *const u8, len: usize); }
     let line = alloc::format!("drm: {}\n", msg);
+    unsafe { klog_write_only(line.as_ptr(), line.len()); }
+}
+
+/// A failed extra-pipe check/apply of an atomic commit (TEST_ONLY included): the
+/// errno and the config, rate-limited to 32 lines per boot.
+fn commit_fail_trace(what: &str, e: &DriverError, cfg: &crate::gpu_kms::KmsPipeCfg) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    let mut c = alloc::string::String::new();
+    for (i, e) in cfg.iter().enumerate() {
+        match e { Some((conn, t)) => c.push_str(&alloc::format!(" pipe{}=conn{} {}x{}@{}kHz", i + 2, conn, t.h[0], t.v[0], t.clock_khz)), None => c.push_str(&alloc::format!(" pipe{}=off", i + 2)) }
+    }
+    let line = alloc::format!("drm: atomic commit: extra-pipe {} failed: {:?};{}\n", what, e, c);
     unsafe { klog_write_only(line.as_ptr(), line.len()); }
 }
 
@@ -8889,7 +8911,7 @@ impl DrmDeviceInterface {
         } else { None };
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.check)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.check)(&pipe_cfg)?; }
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.check)(&pipe_cfg).map_err(|e| { commit_fail_trace("check", &e, &pipe_cfg); e })?; }
         }
         let touch_a = !touch_any_x || a_obj;
 
@@ -9044,13 +9066,41 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
+        // ── Extra pipes: pre-check every flip and allocate every event before ANY state is applied
+        // (modesets included) or any flip queued, so a failure here leaves the commit unapplied: no
+        // earlier pipe's flip is queued and no event is delivered (the guard cancels the cookies).
+        let ev_pre: [::core::cell::Cell<u32>; 3] = [::core::cell::Cell::new(0), ::core::cell::Cell::new(0), ::core::cell::Cell::new(0)];
+        struct ExEvGuard<'a>(&'a [::core::cell::Cell<u32>; 3]);
+        impl Drop for ExEvGuard<'_> {
+            fn drop(&mut self) { for c in self.0.iter() { if c.get() != 0 { ext_event_cancel(c.get()); } } }
+        }
+        let _ex_ev_guard = ExEvGuard(&ev_pre);
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
+            let out_x = take_out_fence(xi);
+            if xs[xi].fb {
+                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let chk = if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { Err(DriverError::Errno(EBUSY)) }
+                    else { px.flip_check.map_or(Ok(()), |f| f(xs[xi].token, sx, sy)) };
+                if let Err(e) = chk { out_flip_signal(out_x); return Err(e); }
+            }
+            if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
+                if kms_knob(px, xi, user_data, KMS_KNOB_C_EVENT) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
+                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } ev_pre[xi].set(c); }
+                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
+                }
+            }
+        }
+
         // Modesets before any core state is stored: a refused modeset changes nothing.
         // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
         // with the whole desired state, else each pipe's own modeset/disable).
         // Synchronous, no DRM lock held; the driver disables before it enables.
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg)?; }
+            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg).map_err(|e| { commit_fail_trace("apply", &e, &pipe_cfg); e })?; }
             else {
                 // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
                 for pass in 0..2 {
@@ -9119,13 +9169,7 @@ impl DrmDeviceInterface {
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
-            let out_x = take_out_fence(xi);
-            let ev_x = if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
-                match ext_event_new(open_id, crtc_id_of_index(xi), user_data) {
-                    Some(c) => { if out_x != 0 { ext_event_set_out(c, out_x, flags & DRM_MODE_PAGE_FLIP_EVENT == 0); } c }
-                    None => { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
-                }
-            } else { 0 };
+            let ev_x = ev_pre[xi].replace(0);
             if xs[xi].fb {
                 let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
                 let r = match px.queue_fenced {

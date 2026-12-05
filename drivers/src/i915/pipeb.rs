@@ -127,6 +127,33 @@ impl DispHw for KHw {
 /// the self-test). One lock: modesets are rare and slow.
 static EXT: spin::Mutex<ExtPipes> = spin::Mutex::new(ExtPipes::new());
 
+/// Every extra pipe off (kexec quiesce, system suspend): the next kernel / the
+/// resumed one must not inherit a lit DDI-B/C pipe with a live fb scanout.
+/// Never blocks (a modeset holding `EXT` is reported, not waited for).
+pub(super) fn disable_all_real(why: &str) -> Option<String> {
+    let m = super::kms::mmio();
+    if m.va == 0 || super::kms::fake() { return None; }
+    let Some(mut x) = EXT.try_lock() else { return Some(alloc::format!("extpipe: busy, not disabled for {}", why)) };
+    if x.ports.iter().all(|p| p.is_none()) { return None; }
+    let hw = KHw { m };
+    x.disable_all(&Guard::new(&hw));
+    if let Some(mut c) = REAL_CUR.try_lock() { *c = [None, None]; }
+    Some(alloc::format!("extpipe: all extra pipes off for {}", why))
+}
+
+/// Pipe-A underrun watcher (the `i915-hpd` thread, every wake): the breaker
+/// trips once extra pipes are lit and pipe A keeps underrunning.
+pub(super) fn watch_underruns() {
+    let m = super::kms::mmio();
+    if m.va == 0 || super::kms::fake() { return; }
+    let Some(mut x) = EXT.try_lock() else { return };
+    let hw = KHw { m };
+    if x.watch(&Guard::new(&hw), super::kms::underruns()) {
+        if let Some(mut c) = REAL_CUR.try_lock() { *c = [None, None]; }
+        ilog!("extpipe: pipe A underruns while extra pipes were lit: breaker tripped, extra pipes off");
+    }
+}
+
 /// `/proc/i915` line while any extra pipe is or was configured.
 pub(super) fn proc_line() -> Option<String> {
     if let Some(st) = SIM.try_lock().and_then(|g| g.as_ref().map(|s| s.x.proc_line(&s.hw, false))) { return Some(st); }
@@ -403,7 +430,7 @@ static SIMPIPE: crate::kenv::kms::KmsPipe2 = crate::kenv::kms::KmsPipe2 {
     wait_idle: sim_wait_idle, cursor: None, mode: sim_mode, dumb_ok: true,
     // No fence-gated queue, vblank gating or lock-free console path in the simulator:
     // console_restore None makes the core call `disable` instead.
-    queue_fenced: None, frame: Some(sim_frame), wait_frame: None, vblank_enable: None, console_restore: None,
+    queue_fenced: None, frame: Some(sim_frame), wait_frame: None, vblank_enable: None, console_restore: None, flip_check: None,
 };
 
 fn sim_worker() {
@@ -529,14 +556,14 @@ fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms
 pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(), crate::DriverError>> {
     let mut g = SIM.lock();
     let st = g.as_mut()?;
+    let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
         if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
-        let Some((req, dp)) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
-        let guard = Guard::new(&st.hw);
-        let r = match dp { Some(c) => st.x.check_dp(&guard, &req, &c).map(|_| ()), None => st.x.check_hdmi(&guard, &req).map(|_| ()) };
-        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+        let Some(rd) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        reqs.push(rd);
     }
+    if let Err(e) = st.x.check_cfg(&Guard::new(&st.hw), &reqs) { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
     Some(Ok(()))
 }
 
@@ -616,6 +643,32 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
     m.w(base + 0x1A4, 0);
     m.w(base + 0x19C, surf);
+    ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
+}
+
+/// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
+/// black buffer or off).
+static ON_TOKEN: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// `kms::fb_destroy` of `token`: an extra pipe still scanning it goes back to the
+/// black buffer and one frame is waited out, so the slot's PTEs can be zeroed and the
+/// slot reused without the plane reading it (Linux disables the plane in
+/// drm_framebuffer_remove; this keeps the CRTC lit, black).
+pub(super) fn real_fb_destroy(token: u32) {
+    use core::sync::atomic::Ordering::*;
+    for i in 0..2usize {
+        if ON_TOKEN[i].compare_exchange(token, 0, AcqRel, Acquire).is_err() { continue; }
+        let m = super::kms::mmio();
+        if m.va == 0 { continue; }
+        let base = 0x70000 + 0x1000 * (i as u32 + 1);
+        // The plane's current extent: stride (64 B units) x height lines.
+        let (stride, size) = (m.r(base + 0x188) as u64 * 64, m.r(base + 0x190));
+        let h = ((size >> 16) & 0x1FFF) as u64 + 1;
+        let Some(surf) = black_surf(stride * h) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
+        m.w(base + 0x19C, surf);
+        crate::kenv::sched::kthread::msleep(40);
+        ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);
+    }
 }
 
 fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
@@ -628,7 +681,7 @@ fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::
     let m = super::kms::mmio();
     let req = HdmiReq {
         pipe: pipe as u32 + 1, port: ddi as u32, t: tm, dvi: opt("i915.hdmi_dvi") != Some(0),
-        level: pi.and_then(|p| p.level), iboost: None, lane_rev: false, surf, pitch,
+        level: pi.and_then(|p| p.level), iboost: pi.and_then(|p| p.iboost), lane_rev: pi.map_or(false, |p| p.lane_rev), surf, pitch,
         max_tmds_khz: pi.map_or(0, |p| p.max_tmds_khz), cdclk_khz: super::outputs::cdclk_khz(&m).unwrap_or(0), wide: tm.hd * 9 == tm.vd * 16,
     };
     if !is_dp { return Some((req, None)); }
@@ -642,11 +695,17 @@ pub(super) fn real_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let hw = KHw { m };
     let g = Guard::new(&hw);
     let x = EXT.lock();
+    let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
-        let Some((req, dp)) = real_req(&g, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
-        let r = match dp { Some(c) => x.check_dp(&g, &req, &c).map(|_| ()), None => x.check_hdmi(&g, &req).map(|_| ()) };
-        if let Err(e) = r { return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io })); }
+        // Lit as asked (the greeter's pipe, the session's identical commit, a new MODE_ID
+        // blob of the same mode): nothing to check. A changed mode is checked as drop + enable.
+        let Some(rd) = real_req(&g, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
+        reqs.push(rd);
+    }
+    if let Err(e) = x.check_cfg(&g, &reqs) {
+        ilog!("drm: extpipe: check refused: {:?}", e);
+        return Some(Err(if e.errno() == 22 { crate::DriverError::InvalidParameter } else { crate::DriverError::Io }));
     }
     Some(Ok(()))
 }
@@ -661,7 +720,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let mut cur = REAL_CUR.lock();
     for pipe in 0..2 {
         let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
-        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; }
+        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
     }
     for pipe in 0..2 {
         let Some((conn, t)) = cfg[pipe] else { continue };
@@ -671,7 +730,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
         let Some((req, dp)) = real_req(&g, pipe, conn, &t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         let r = match dp { Some(c) => x.enable_dp(&g, req, c), None => x.enable_hdmi(&g, req) };
         match r {
-            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); }
+            Ok(()) => { cur[pipe] = Some((conn, t.clock_khz, t.h[0], t.v[0])); ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
             Err(e) => { ilog!("drm: extpipe: enable pipe {} failed: {:?}", pipe + 1, e); return Some(Err(crate::DriverError::Io)); }
         }
     }

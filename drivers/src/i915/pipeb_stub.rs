@@ -110,7 +110,7 @@ macro_rules! pipe { ($n:literal) => { KmsPipe {
     name: "stub", modeset: modeset::<$n>, disable: disable::<$n>, queue: queue::<$n>, event: event::<$n>, busy: busy::<$n>,
     wait_idle: wait_idle::<$n>, cursor: None, mode: mode::<$n>, dumb_ok: true,
     queue_fenced: Some(queue_fenced::<$n>), frame: Some(frame::<$n>), wait_frame: None,
-    vblank_enable: Some(vblank_enable::<$n>), console_restore: None,
+    vblank_enable: Some(vblank_enable::<$n>), console_restore: None, flip_check: None,
 } }; }
 static PIPE_B: KmsPipe = pipe!(0);
 static PIPE_C: KmsPipe = pipe!(1);

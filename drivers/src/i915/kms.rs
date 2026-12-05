@@ -254,16 +254,20 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
         for i in top..8 { wm[i] = 0; c[i] = 0; }
         cur = Some(c);
     }
-    let surf = m.r(preg(reg::PLANE_SURF_1_A));
-    let curbase = m.r(0x70084);
     DDB_PLANE.store(ddb_entry(plane.0, plane.1), Ordering::Relaxed);
     DDB_PLANE_BLOCKS.store(plane.1 - plane.0, Ordering::Relaxed);
     DDB_PENDING.store(false, Ordering::Release);
     if NAT_WM_SET.load(Ordering::Relaxed) { for i in 0..9 { NAT_WM[i].store(wm[i], Ordering::Relaxed); } }
+    let mut surf = 0u32;
     super::cursor::with_cur(|| {
         super::cursor::set_ddb(ddb_entry(cursor.0, cursor.1));
         if let Some(c) = &cur { super::cursor::set_wm(c); }
         let f = evade_and_cli();
+        // vblank::STATE against a concurrent pipe-A flip (flipq / the vblank ISR
+        // arm PLANE_SURF under it): the live surface is read and re-armed inside it.
+        let _st = super::vblank::state_guard();
+        surf = m.r(preg(reg::PLANE_SURF_1_A));
+        let curbase = m.r(0x70084);
         m.w(preg(PLANE_BUF_CFG_1_A), ddb_entry(plane.0, plane.1));
         for i in 0..WM_LEVELS { m.w(preg(PLANE_WM_1_A) + 4 * i as u32, wm[i]); }
         m.w(preg(PLANE_WM_TRANS_1_A), wm[8]);
@@ -271,6 +275,7 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
         if let Some(c) = &cur { for i in 0..8 { m.w(0x70140 + 4 * i as u32, c[i]); } m.w(0x70168, c[8]); }
         if curbase != 0 { m.w(0x70084, curbase); }
         m.w(preg(reg::PLANE_SURF_1_A), surf);
+        drop(_st);
         irq_restore(f);
     });
     let t0 = super::now_ns();
@@ -310,6 +315,8 @@ const NSLOT: usize = 16;
 /// The hardware cursor's two image buffers (`cursor.rs`): right above the
 /// scanout window.
 pub(super) const CURSOR_GGTT: u64 = WIN_BASE + NSLOT as u64 * SLOT;
+/// GGTT bytes the scanout slots and the cursor images reach (checked in `init`).
+const GGTT_NEEDED: u64 = CURSOR_GGTT + 2 * super::cursor::BYTES as u64;
 
 const WM_LEVELS: usize = 8;
 
@@ -403,6 +410,7 @@ struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32
 
 static FBS: spin::Mutex<[Option<Fb>; NSLOT]> = spin::Mutex::new([None; NSLOT]);
 
+pub(super) fn fake() -> bool { FAKE.load(Ordering::Relaxed) }
 pub(super) fn mmio() -> Mmio { Mmio { va: MMIO.load(Ordering::Acquire) } }
 pub(super) fn preg(a: u32) -> u32 { reg::plane(a, PIPE, PL) }
 
@@ -613,6 +621,7 @@ fn fb_destroy(token: u32) {
     // A real-vblank flip of (or away from) it still in flight: dropped if
     // not armed yet, waited out if armed (the plane may still read it).
     super::vblank::quiesce(token);
+    super::pipeb::real_fb_destroy(token);
     if ON_SCREEN.load(Ordering::Acquire) == token {
         // Never unbind what the plane is reading: back to the GOP surface,
         // and wait for that flip to latch.
@@ -1022,7 +1031,12 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     if opt("i915.kms") != Some(1) { return; }
     FAKE_PROBE.store(d.fake, Ordering::Relaxed);
     let g = match d.gsm { Some(g) => g, None => { log("kms: no GGTT mapping; KMS not registered"); return; } };
-    if d.gmch.ggtt_size < WIN_BASE + NSLOT as u64 * SLOT { log("kms: GGTT too small; KMS not registered"); return; }
+    // The whole window: NSLOT scanout slots plus the two cursor images above them.
+    if d.gmch.ggtt_size < GGTT_NEEDED {
+        ilog!("kms: GGTT {} MiB < the {} MiB the {} scanout slots + cursor images need; KMS not registered", d.gmch.ggtt_size >> 20, GGTT_NEEDED >> 20, NSLOT);
+        return;
+    }
+    ilog!("kms: GGTT {} MiB, scanout window needs {} MiB ({} slots)", d.gmch.ggtt_size >> 20, GGTT_NEEDED >> 20, NSLOT);
     let m = &d.mmio;
     let (w, h) = (env.fb_width, env.fb_height);
     if d.fake {
