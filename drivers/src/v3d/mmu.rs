@@ -20,6 +20,9 @@ pub const MMUC_CONTROL: u32 = 0x1000;
 pub const MMUC_CONTROL_ENABLE: u32 = 1 << 0;
 pub const MMUC_CONTROL_FLUSH: u32 = 1 << 1;
 pub const MMUC_CONTROL_FLUSHING: u32 = 1 << 2;
+/// V3D 7.1 `MMUC_CONTROL.CLEAR`: drop the whole MMU cache (kept for the page-table switch if the
+/// stale-TLB test ever needs it).
+pub const MMUC_CONTROL_CLEAR: u32 = 1 << 11;
 
 pub const MMU_CTL: u32 = 0x1200;
 pub const MMU_CTL_ENABLE: u32 = 1 << 0;
@@ -245,6 +248,17 @@ pub fn flush_all(regs: &dyn V3dRegs, clock: &dyn Clock) -> Result<(), MmuError> 
     Ok(())
 }
 
+/// Point the MMU at another page table (per-client contexts): order the PTE stores, write the
+/// base, then flush the MMU cache and clear the TLB. `MMU_CTL` is never touched (disabled = bypass).
+/// The caller guarantees the GPU is idle (the queue runs one job at a time).
+pub fn switch_to(regs: &dyn V3dRegs, pt_pa: u64, clock: &dyn Clock) -> Result<(), MmuError> {
+    if pt_pa & (PAGE_SIZE - 1) != 0 { return Err(MmuError::Misaligned); }
+    if (pt_pa >> PAGE_SHIFT) > u32::MAX as u64 { return Err(MmuError::PaTooHigh); }
+    barrier();
+    regs.hub_w(MMU_PT_PA_BASE, (pt_pa >> PAGE_SHIFT) as u32);
+    flush_all(regs, clock)
+}
+
 /// `v3d_mmu_set_page_table`: point the MMU at the table, arm the fault reporting, send illegal
 /// accesses to the scratch page, enable the MMU cache, flush.
 pub fn enable(regs: &dyn V3dRegs, pt_pa: u64, scratch_pa: u64, clock: &dyn Clock) -> Result<(), MmuError> {
@@ -312,6 +326,7 @@ pub use hw::*;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 mod hw {
     use super::*;
+    use super::super::ctx::{CtxError, CtxRef, Ctxs, PtMem};
     use crate::kenv::v3d::mm;
     use core::fmt::Write;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -359,20 +374,60 @@ mod hw {
         }
     }
 
-    struct HwMmu {
-        regs: &'static (dyn V3dRegs + Sync),
-        pt_va: usize,
+    /// Kernel + client page tables. Token 0 is the kernel table.
+    struct HwPtMem {
         pa_limit: u64,
+        /// (pa, kva) per token; `None` = free.
+        tables: alloc::vec::Vec<Option<(u64, usize)>>,
     }
 
-    static HW: Mutex<Option<HwMmu>> = Mutex::new(None);
-    /// Page table and scratch page, kept for the post-reset re-enable (phase C), lock-free because
-    /// a reset runs from the queue's interrupt/tick context.
+    impl PtMem for HwPtMem {
+        fn alloc(&mut self) -> Option<(u64, usize)> {
+            let pa = zeroed_block(PT_ORDER).ok()?;
+            if (pa + PT_BYTES) as u64 > self.pa_limit {
+                mm::buddy::free(pa, PT_ORDER);
+                return None;
+            }
+            let va = match mm::kva::ioremap(pa as u64, PT_BYTES, mm::kva::CacheMode::WriteCombining) {
+                Some(v) => v,
+                None => { mm::buddy::free(pa, PT_ORDER); return None; }
+            };
+            let ent = Some((pa as u64, va));
+            let tok = match self.tables.iter().skip(1).position(|t| t.is_none()) {
+                Some(p) => { self.tables[p + 1] = ent; p + 1 }
+                None => { self.tables.push(ent); self.tables.len() - 1 }
+            };
+            Some((pa as u64, tok))
+        }
+        fn table(&mut self, token: usize) -> &mut [u32] {
+            let (_, va) = self.tables[token].expect("v3d: live page table");
+            unsafe { core::slice::from_raw_parts_mut(va as *mut u32, PT_ENTRIES) }
+        }
+        fn free(&mut self, token: usize) {
+            if token == 0 { return; }
+            if let Some((pa, va)) = self.tables[token].take() {
+                let _ = mm::kva::iounmap(va);
+                mm::buddy::free(pa as usize, PT_ORDER);
+            }
+        }
+    }
+
+    /// The MMU lock: register sequences on the page-table base / flush, PTE writes and the
+    /// context table. Lock order: QUEUE -> MMU. Task context takes it with `lock`; the queue's
+    /// `arm` (IRQ/tick) only ever `try_lock`s it.
+    struct MmuState {
+        regs: &'static (dyn V3dRegs + Sync),
+        ctxs: Ctxs<HwPtMem>,
+    }
+
+    static MMU: Mutex<Option<MmuState>> = Mutex::new(None);
+    /// Kernel page table and scratch page, kept for the post-reset re-enable (phase C), lock-free
+    /// because a reset runs from the queue's interrupt/tick context.
     static PT_PA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static SCRATCH_PA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-    /// After a GPU reset: program the same page table again and flush. False if never enabled or
-    /// the flush timed out.
+    /// After a GPU reset: program the KERNEL page table again and flush. False if never enabled
+    /// or the flush timed out.
     pub fn reenable(regs: &dyn V3dRegs) -> bool {
         let pt = PT_PA.load(Ordering::Acquire);
         if pt == 0 { return false; }
@@ -386,34 +441,148 @@ mod hw {
     #[inline]
     pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
-    fn with_mmu<R>(f: impl FnOnce(&mut Mmu, &dyn V3dRegs) -> R) -> Option<R> {
-        let g = HW.lock();
-        let h = g.as_ref()?;
-        let pt = unsafe { core::slice::from_raw_parts_mut(h.pt_va as *mut u32, PT_ENTRIES) };
-        let mut m = Mmu { pt, allow_super: false, pa_limit: h.pa_limit };
-        Some(f(&mut m, h.regs))
+    /// Physical address of the kernel page table (0 until the MMU is up).
+    pub fn kernel_pt_pa() -> u64 { PT_PA.load(Ordering::Acquire) }
+
+    fn conv(e: CtxError) -> MmuError {
+        match e { CtxError::Mmu(m) => m, CtxError::NoMemory | CtxError::TooMany => MmuError::NoMemory }
     }
 
-    /// Map a freshly zeroed, physically contiguous BO at GPU `va`. Its zeroing went through the
-    /// cacheable HHDM alias, so that alias is cleaned and invalidated first: the GPU reads
-    /// memory, and no dirty line may be evicted later over GPU or write-combined user writes.
+    fn note_flush(e: &CtxError) {
+        if let CtxError::Mmu(MmuError::FlushTimeout(_)) = e { FLUSH_FAILURES.fetch_add(1, Ordering::Relaxed); }
+    }
+
+    /// Runs `f` under the MMU lock, then kicks the queue: an `arm` that found the lock busy left
+    /// its job pending.
+    fn with_state<R>(f: impl FnOnce(&mut MmuState) -> R) -> Option<R> {
+        let r = {
+            let mut g = MMU.lock();
+            let st = g.as_mut()?;
+            Some(f(st))
+        };
+        super::super::submit::service();
+        r
+    }
+
+    /// Map a freshly zeroed, physically contiguous KERNEL BO (overflow chunk, self-test BO) at
+    /// GPU `va` into the kernel table AND every client table. Its zeroing went through the
+    /// cacheable HHDM alias, so that alias is cleaned and invalidated first: the GPU reads memory,
+    /// and no dirty line may be evicted later over GPU or write-combined user writes.
     pub fn map_bo(va: u64, pa: u64, len: u64) -> Result<(), MmuError> {
         if !active() { return Err(MmuError::NotReady); }
         dcache_clean_inval(mm::phys_to_virt(pa as usize), len as usize);
-        let r = with_mmu(|m, regs| m.map(regs, &CntClock, va, pa, len)).ok_or(MmuError::NotReady)?;
-        if let Err(MmuError::FlushTimeout(_)) = r { FLUSH_FAILURES.fetch_add(1, Ordering::Relaxed); }
-        r.map(|_| ())
+        let r = with_state(|st| {
+            let regs = st.regs;
+            st.ctxs.map_global(va, pa, len, &mut || flush_all(regs, &CntClock))
+        }).ok_or(MmuError::NotReady)?;
+        if let Err(e) = &r { note_flush(e); }
+        r.map_err(conv)
     }
 
-    /// Remove a BO's PTEs. Must run before its VA is reused or its pages are freed.
+    /// Remove a kernel BO's PTEs everywhere. Must run before its VA is reused or its pages freed.
     pub fn unmap_bo(va: u64, len: u64) {
         if !active() { return; }
-        let r = with_mmu(|m, regs| m.unmap(regs, &CntClock, va, len));
+        let r = with_state(|st| {
+            let regs = st.regs;
+            st.ctxs.unmap_global(va, len, &mut || flush_all(regs, &CntClock))
+        });
         if let Some(Err(e)) = r {
-            FLUSH_FAILURES.fetch_add(1, Ordering::Relaxed);
+            note_flush(&e);
             let mut l = LineBuf::new();
-            let _ = write!(l, "[v3d] mmu unmap va={:#x} len={:#x} fail {}\n", va, len, e.tag());
+            let _ = write!(l, "[v3d] mmu unmap va={:#x} len={:#x} fail {}\n", va, len, conv(e).tag());
             l.emit();
+        }
+    }
+
+    /// Map client BO `obj` into the context of `open_id` (CREATE_BO / PRIME import / dumb import).
+    pub fn client_map(open_id: u32, obj: u32, va: u64, pa: u64, len: u64) -> Result<(), CtxError> {
+        if !active() { return Err(CtxError::Mmu(MmuError::NotReady)); }
+        dcache_clean_inval(mm::phys_to_virt(pa as usize), len as usize);
+        let r = with_state(|st| {
+            let regs = st.regs;
+            st.ctxs.map_obj(open_id, obj, va, pa, len, &mut || flush_all(regs, &CntClock))
+        }).unwrap_or(Err(CtxError::Mmu(MmuError::NotReady)));
+        if let Err(e) = &r { note_flush(e); }
+        r
+    }
+
+    /// The BO died: PTEs out of every context, flushed, before the caller frees the VA.
+    pub fn client_free_obj(obj: u32) {
+        if !active() { return; }
+        let r = with_state(|st| {
+            let regs = st.regs;
+            st.ctxs.free_obj(obj, &mut || flush_all(regs, &CntClock))
+        });
+        if let Some(Err(e)) = r { note_flush(&e); }
+    }
+
+    /// A job reference on the context of `open_id` (created on first use).
+    pub fn ctx_acquire(open_id: u32) -> Result<CtxRef, CtxError> {
+        if !active() { return Ok(CtxRef::KERNEL); }
+        with_state(|st| st.ctxs.acquire(open_id)).unwrap_or(Err(CtxError::Mmu(MmuError::NotReady)))
+    }
+
+    pub fn ctx_release(r: CtxRef) {
+        if r.is_kernel() { return; }
+        let mut g = MMU.lock();
+        if let Some(st) = g.as_mut() { st.ctxs.release(r); }
+    }
+
+    pub fn client_close(open_id: u32) {
+        let mut g = MMU.lock();
+        if let Some(st) = g.as_mut() { st.ctxs.close_open(open_id); SWEEP_DUE.store(true, Ordering::Release); }
+    }
+
+    /// A zombie context may be waiting for `sweep`.
+    pub fn sweep_due() -> bool { SWEEP_DUE.load(Ordering::Acquire) }
+    static SWEEP_DUE: AtomicBool = AtomicBool::new(false);
+
+    /// Free zombie contexts nobody queued a job on. The caller holds the QUEUE lock (order
+    /// QUEUE -> MMU) and passes `current` = the table in `MMU_PT_PA_BASE` (0 = kernel); returns
+    /// whether it had to switch to the kernel table.
+    pub fn sweep(current: &mut u64) -> usize {
+        let mut g = MMU.lock();
+        let st = match g.as_mut() { Some(s) => s, None => return 0 };
+        let regs = st.regs;
+        let kpa = PT_PA.load(Ordering::Acquire);
+        let n = st.ctxs.sweep(&mut |pa| {
+            if *current != pa { return true; }
+            if switch_to(regs, kpa, &CntClock).is_err() { return false; }
+            *current = 0;
+            true
+        });
+        SWEEP_DUE.store(st.ctxs.zombies() > 0, Ordering::Release);
+        n
+    }
+
+    /// (live contexts incl. zombies, created, destroyed).
+    /// `None` when the MMU lock is busy (callable from the tick).
+    pub fn ctx_stats() -> Option<(usize, u64, u64)> {
+        let g = MMU.try_lock()?;
+        let st = g.as_ref()?;
+        Some((st.ctxs.live(), st.ctxs.created, st.ctxs.destroyed))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SwitchResult { Done, Busy, Failed }
+
+    /// The queue's job-start switch. `pt_pa == 0` = the kernel table. Never blocks: a busy MMU
+    /// lock leaves the job pending (the task path kicks the queue after it unlocks).
+    pub fn switch_pt(regs: &dyn V3dRegs, pt_pa: u64) -> SwitchResult {
+        let _g = match MMU.try_lock() { Some(g) => g, None => return SwitchResult::Busy };
+        let pa = if pt_pa == 0 { PT_PA.load(Ordering::Acquire) } else { pt_pa };
+        match switch_to(regs, pa, &CntClock) {
+            Ok(()) => SwitchResult::Done,
+            Err(_) => { FLUSH_FAILURES.fetch_add(1, Ordering::Relaxed); SwitchResult::Failed }
+        }
+    }
+
+    /// Ack the sticky MMU fault bits (`MMU_CTL` write-back) under the MMU lock. False if the lock
+    /// is busy: the caller retries from the tick.
+    pub fn ack_faults(regs: &dyn V3dRegs) -> bool {
+        match MMU.try_lock() {
+            Some(_g) => { regs.hub_w(MMU_CTL, regs.hub_r(MMU_CTL)); true }
+            None => false,
         }
     }
 
@@ -452,7 +621,9 @@ mod hw {
         enable(regs, pt_pa as u64, scratch_pa as u64, &CntClock)?;
         PT_PA.store(pt_pa as u64, Ordering::Release);
         SCRATCH_PA.store(scratch_pa as u64, Ordering::Release);
-        *HW.lock() = Some(HwMmu { regs, pt_va, pa_limit });
+        let mut tables = alloc::vec::Vec::new();
+        tables.push(Some((pt_pa as u64, pt_va)));
+        *MMU.lock() = Some(MmuState { regs, ctxs: Ctxs::new(HwPtMem { pa_limit, tables }, pt_pa as u64) });
         ACTIVE.store(true, Ordering::Release);
         Ok(pt_pa as u64)
     }

@@ -26,6 +26,7 @@
 //!   A dispatch with zero workgroups in any dimension is not started (HW reads 0 as 65536).
 //! - hang: every `HANG_TIMEOUT_NS` the running CT's CA/RA must have moved, else reset (GMP stop,
 //!   SMS reset, re-init) and the job's fence signals with the job marked failed.
+use super::ctx::CtxRef;
 use super::regs::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -51,6 +52,16 @@ pub const GMP_STATUS_WR_COUNT_MASK: u32 = 0x7f00_0000;
 pub const GMP_STATUS_CFG_BUSY: u32 = 1 << 3;
 pub const GMP_STATUS_BUSY: u32 = GMP_STATUS_RD_COUNT_MASK | GMP_STATUS_WR_COUNT_MASK | GMP_STATUS_CFG_BUSY;
 
+/// Outcome of the job-start page-table switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Done,
+    /// The MMU lock is held elsewhere: leave the job pending, a kick retries it.
+    Busy,
+    /// The flush timed out: the job must not start (never run on an unknown table).
+    Failed,
+}
+
 /// The environment the queue runs in (kernel glue or a host test).
 pub trait QueueEnv {
     fn now_ns(&self) -> u64;
@@ -60,6 +71,9 @@ pub trait QueueEnv {
     fn signal(&self, fence: u64);
     /// After a reset: MMU page table + enable, interrupt masks. False = could not re-init.
     fn reinit(&self, regs: &dyn V3dRegs) -> bool;
+    /// Job-start switch of the MMU to table `pt_pa` (0 = the kernel table): barrier, base write,
+    /// MMU cache flush + TLB clear, each bounded. Hosts without per-client tables keep the default.
+    fn switch_pt(&self, _regs: &dyn V3dRegs, _pt_pa: u64) -> Switch { Switch::Done }
 }
 
 /// `drm_v3d_submit_tfu` register values (7.1).
@@ -112,6 +126,8 @@ pub struct ClJob {
     pub overflow: Vec<u32>,
     /// False when the job was killed by a reset (or a cache clean timed out).
     pub ok: bool,
+    /// The submitting client's page table (default = the kernel one).
+    pub ctx: CtxRef,
 }
 
 impl ClJob {
@@ -152,6 +168,9 @@ pub struct Stats {
     pub stray_irq: u64,
     pub tfu_done: u64,
     pub csd_done: u64,
+    /// Page-table switches done / refused (flush timeout: the job was failed, not started).
+    pub switches: u64,
+    pub switch_fail: u64,
 }
 
 pub struct ClQueue {
@@ -163,6 +182,8 @@ pub struct ClQueue {
     /// Registers sampled at the last hang, before the reset: CT0CS, CT0CA, CT0RA, CT1CA, CT1RA,
     /// core INT_STS, hub INT_MSK_STS, MMU_CTL, MMU_VIO_ID, MMU_VIO_ADDR (diagnostics only).
     pub hang_regs: [u32; 12],
+    /// Page table in `MMU_PT_PA_BASE` (0 = the kernel one: boot, after every reset).
+    cur_pt: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,8 +239,12 @@ impl ClQueue {
     pub const fn new() -> Self {
         ClQueue { hang_regs: [0; 12], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
-            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0 } }
+            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0 },
+            cur_pt: 0 }
     }
+
+    pub fn cur_pt(&self) -> u64 { self.cur_pt }
+    pub fn set_cur_pt(&mut self, pt: u64) { self.cur_pt = pt; }
 
     /// Phase of the job on the hardware right now (hang diagnostics).
     pub fn running_phase(&self) -> Option<Phase> { self.run.as_ref().map(|r| r.phase) }
@@ -325,6 +350,8 @@ impl ClQueue {
     /// Kills the running job (fence signalled, `ok = false`) and resets the GPU.
     pub fn reset(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
         if !reset_gpu(regs, env) { self.stats.reset_fail += 1; }
+        // `reinit` programs the kernel table.
+        self.cur_pt = 0;
         self.stats.resets += 1;
         if self.run.is_some() { self.finish(regs, env, false); }
     }
@@ -397,6 +424,26 @@ impl ClQueue {
         r.ra = 0;
     }
 
+    /// Before the first phase of the head job: if it belongs to another client than the table
+    /// the MMU holds, switch tables (the GPU is idle: one job in flight).
+    fn switch_for_head(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) -> Switch {
+        let want = match self.pending.front() { Some(j) => j.ctx.pt_pa, None => return Switch::Done };
+        if want == self.cur_pt { return Switch::Done; }
+        match env.switch_pt(regs, want) {
+            Switch::Done => { self.cur_pt = want; self.stats.switches += 1; Switch::Done }
+            Switch::Busy => Switch::Busy,
+            Switch::Failed => { self.stats.switch_fail += 1; Switch::Failed }
+        }
+    }
+
+    /// The switch failed: the head job is NOT started. Its fence signals failed and the GPU is
+    /// reset back to the kernel table.
+    fn fail_head(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
+        let job = self.pending.pop_front().unwrap();
+        self.run = Some(Running { job, phase: Phase::WaitRender, deadline: 0, ca: 0, ra: 0 });
+        self.reset(regs, env);
+    }
+
     fn pump(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
         loop {
             match self.run.as_ref().map(|r| r.phase) {
@@ -418,6 +465,11 @@ impl ClQueue {
                     let head = match self.pending.front() { Some(j) => j, None => return };
                     if head.kind != JobKind::Cl {
                         if !Self::deps_done(env, &head.bin_deps) { return; }
+                        match self.switch_for_head(regs, env) {
+                            Switch::Busy => return,
+                            Switch::Failed => { self.fail_head(regs, env); continue; }
+                            Switch::Done => {}
+                        }
                         let job = self.pending.pop_front().unwrap();
                         let (phase, start) = match job.kind {
                             JobKind::Tfu(_) => (Phase::Tfu, true),
@@ -434,6 +486,11 @@ impl ClQueue {
                         continue;
                     }
                     if head.has_bin() && !Self::deps_done(env, &head.bin_deps) { return; }
+                    match self.switch_for_head(regs, env) {
+                        Switch::Busy => return,
+                        Switch::Failed => { self.fail_head(regs, env); continue; }
+                        Switch::Done => {}
+                    }
                     let job = self.pending.pop_front().unwrap();
                     let bin = job.has_bin();
                     self.run = Some(Running { job, phase: Phase::WaitRender, deadline: 0, ca: 0, ra: 0 });

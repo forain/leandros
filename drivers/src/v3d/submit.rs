@@ -253,6 +253,22 @@ impl CsdArgs {
         if (self.flags & SUBMIT_EXTENSION != 0) != (self.extensions != 0) { return Err(SubmitError::Inval); }
         Ok(())
     }
+
+    /// Address hygiene for a dispatch that has work: the shader page (`cfg[5]`, low bits are
+    /// threading flags) and the uniforms (`cfg[6]`, 4-byte aligned, 0 = none) must lie inside a
+    /// listed BO (`spans` = `(va, size)` of every handle). With per-client page tables this is an
+    /// early EINVAL instead of a GPU fault, not the security boundary (`v3d.csdcheck=0` disables).
+    pub fn check(&self, spans: &[(u64, u64)]) -> Result<(), SubmitError> {
+        if !super::queue::csd_has_work(&self.cfg) { return Ok(()); }
+        let inside = |a: u64| spans.iter().any(|&(va, sz)| a >= va && a - va < sz);
+        let shader = (self.cfg[5] & !0xfff) as u64;
+        if !inside(shader) { return Err(SubmitError::Inval); }
+        let uni = self.cfg[6];
+        if uni != 0 {
+            if uni & 3 != 0 || !inside(uni as u64) { return Err(SubmitError::Inval); }
+        }
+        Ok(())
+    }
 }
 
 /// TFU self-test: a 64x64 R32F raster source converted to a UIF (no XOR) destination. TFU cannot
@@ -373,7 +389,7 @@ pub use hw::*;
 
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 mod hw {
-    use super::super::queue::{ClJob, ClQueue, JobKind, QueueEnv, Stats, EV_TFU_DONE, OVERFLOW_BYTES};
+    use super::super::queue::{ClJob, ClQueue, JobKind, QueueEnv, Stats, Switch, EV_TFU_DONE, OVERFLOW_BYTES};
     use super::super::regs::V3dRegs;
     use crate::kenv::v3d::{mm, sched};
     use super::super::{irq, mmu, MmioRegs};
@@ -385,6 +401,10 @@ mod hw {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static REGS: AtomicPtr<MmioRegs> = AtomicPtr::new(core::ptr::null_mut());
     static VER: AtomicU32 = AtomicU32::new(0);
+    /// `v3d.csdcheck=0` turns the CSD address check off (a Mesa path that omits the shader or
+    /// uniform BO from the list).
+    static CSDCHECK: AtomicBool = AtomicBool::new(true);
+    pub fn csd_check_enabled() -> bool { CSDCHECK.load(Ordering::Relaxed) }
     /// `v3d.sweep=0` turns the tick's INT_STS sweep off in IRQ mode (diagnostics: shows the raw lost-IRQ bug).
     static SWEEP: AtomicBool = AtomicBool::new(true);
     static CHUNKS: AtomicU32 = AtomicU32::new(0);
@@ -402,6 +422,13 @@ mod hw {
             let ok = mmu::reenable(regs);
             irq::enable(regs, VER.load(Ordering::Relaxed));
             ok
+        }
+        fn switch_pt(&self, regs: &dyn V3dRegs, pt_pa: u64) -> Switch {
+            match mmu::switch_pt(regs, pt_pa) {
+                mmu::SwitchResult::Done => Switch::Done,
+                mmu::SwitchResult::Busy => Switch::Busy,
+                mmu::SwitchResult::Failed => Switch::Failed,
+            }
         }
     }
 
@@ -448,6 +475,10 @@ mod hw {
         // Always sweep INT_STS: harmless in IRQ mode, and it rescues a done event whose interrupt was
         // not delivered (the Pi 5 binner then hung every GL job, resetting the GPU once a second).
         if SWEEP.load(Ordering::Relaxed) || irq::polled() { irq::poll(); }
+        if irq::ACK_PENDING.swap(false, Ordering::AcqRel) {
+            if let Some(r) = regs() { if !mmu::ack_faults(r) { irq::ACK_PENDING.store(true, Ordering::Release); } }
+        }
+        stats_line();
         let r = match regs() { Some(r) => r, None => return };
         let mut hang = None;
         if let Some(mut q) = QUEUE.try_lock() {
@@ -512,9 +543,36 @@ mod hw {
     /// Task context: drops completed jobs, handing each BO reference to `release`.
     pub fn reap(release: &mut dyn FnMut(u32)) {
         loop {
-            let job = match QUEUE.lock().take_retired() { Some(j) => j, None => return };
+            let job = match QUEUE.lock().take_retired() { Some(j) => j, None => break };
             for &o in job.bos.iter() { release(o); }
+            mmu::ctx_release(job.ctx);
         }
+        if mmu::sweep_due() { sweep_ctxs(); }
+    }
+
+    /// Frees zombie client contexts (closed opens whose jobs are all reaped). Lock order
+    /// QUEUE -> MMU; switches to the kernel table first if the zombie's table is the live one.
+    pub fn sweep_ctxs() {
+        let mut q = QUEUE.lock();
+        let mut cur = q.cur_pt();
+        mmu::sweep(&mut cur);
+        q.set_cur_pt(cur);
+    }
+
+    static LAST_STAT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static LAST_STAT_SW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// One `[v3d] ctx` line per minute while switching happens.
+    fn stats_line() {
+        let now = sched::monotonic_ns();
+        let last = LAST_STAT_NS.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) < 60_000_000_000 { return; }
+        if LAST_STAT_NS.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
+        let st = match QUEUE.try_lock() { Some(q) => q.stats, None => return };
+        if st.switches == LAST_STAT_SW.swap(st.switches, Ordering::Relaxed) { return; }
+        let (live, created, destroyed) = match mmu::ctx_stats() { Some(s) => s, None => return };
+        crate::kenv::v3d::serial_debug(&alloc::format!(
+            "[v3d] ctx live={} created={} destroyed={} switches={} switch_fail={} faults={}\n",
+            live, created, destroyed, st.switches, st.switch_fail, irq::MMU_FAULTS.load(Ordering::Relaxed)));
     }
 
     /// GET_PARAM answers from the probed hardware; `None` for params the caller keeps answering.
@@ -539,6 +597,13 @@ mod hw {
             14 => 0, // SUPER_PAGES
             15 => QUEUE.lock().stats.resets,
             16 => 0,
+            // Per-client MMU diagnostics (v3dmmutest): fault count, last faulting VA, switches,
+            // refused switches, live contexts.
+            17 => irq::MMU_FAULTS.load(Ordering::Relaxed),
+            18 => irq::LAST_FAULT_VA.load(Ordering::Relaxed),
+            19 => QUEUE.lock().stats.switches,
+            20 => QUEUE.lock().stats.switch_fail,
+            21 => mmu::ctx_stats().map_or(0, |s| s.0 as u64),
             _ => return None,
         })
     }
@@ -577,6 +642,7 @@ mod hw {
         VER.store(ver, Ordering::Relaxed);
         QUEUE.lock().reserve();
         if cmdline.split_ascii_whitespace().any(|t| t == "v3d.sweep=0") { SWEEP.store(false, Ordering::Relaxed); }
+        if cmdline.split_ascii_whitespace().any(|t| t == "v3d.csdcheck=0") { CSDCHECK.store(false, Ordering::Relaxed); }
         irq::set_core_hook(core_hook);
         irq::set_hub_hook(hub_hook);
         ACTIVE.store(true, Ordering::Release);

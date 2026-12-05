@@ -11,6 +11,7 @@
 //! it runs by default on rpi5; `v3d.probe=0` skips it.
 pub mod regs;
 pub mod power;
+pub mod ctx;
 pub mod mmu;
 pub mod irq;
 pub mod queue;
