@@ -140,7 +140,7 @@ pub struct ProbeReport {
     pub sms_pre: [u32; 2],
     pub sms_post: [u32; 2],
     /// REE/TEE after trying to clear INTERRUPT (zero when it was not set).
-    pub sms_clr: [u32; 2],
+    pub sms_clr: [u32; 8],
     /// Firmware V3D domain reply (`NO_FW_DOMAIN` = step skipped or no reply), and PM_GRAFX
     /// right before / after it.
     pub fw_dom: u32,
@@ -359,11 +359,23 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
         Ok(v) => {
             rep.sms_state = sms_state(v);
             rep.sms_post = [v, regs.sms_r(SMS_TEE_CS)];
-            // Experiment: INTERRUPT may be write-1-to-clear in both state registers.
-            if v & SMS_INTERRUPT != 0 || rep.sms_post[1] & SMS_INTERRUPT != 0 {
+            // Experiment: which write clears INTERRUPT.
+            if v & SMS_INTERRUPT != 0 {
+                regs.sms_w(SMS_REE_CS, 0);
+                rep.sms_clr[0] = regs.sms_r(SMS_REE_CS);
+                regs.sms_w(SMS_REE_CS, SMS_CLEAR_POWER_OFF | SMS_CLEAR_LOCK);
+                rep.sms_clr[1] = regs.sms_r(SMS_REE_CS);
                 regs.sms_w(SMS_REE_CS, SMS_INTERRUPT);
-                regs.sms_w(SMS_TEE_CS, SMS_INTERRUPT);
-                rep.sms_clr = [regs.sms_r(SMS_REE_CS), regs.sms_r(SMS_TEE_CS)];
+                rep.sms_clr[2] = regs.sms_r(SMS_REE_CS);
+                regs.sms_w(SMS_TEE_CS, SMS_INTERRUPT | SMS_CLEAR_LOCK);
+                rep.sms_clr[3] = regs.sms_r(SMS_REE_CS);
+                let _ = sms_reset(&regs, env);
+                rep.sms_clr[4] = regs.sms_r(SMS_REE_CS);
+                regs.sms_w(SMS_REE_CS, 0x7fff_ffff);
+                rep.sms_clr[5] = regs.sms_r(SMS_REE_CS);
+                regs.sms_w(SMS_REE_CS, 0xffff_ffff);
+                rep.sms_clr[6] = regs.sms_r(SMS_REE_CS);
+                rep.sms_clr[7] = regs.sms_r(SMS_TEE_CS);
             }
         }
         Err(e) => return Err((e, rep)),
