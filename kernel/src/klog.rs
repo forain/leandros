@@ -328,7 +328,7 @@ fn flush_locked(st: &mut State, mode: Mode) {
         st.written += n as u64;
         pos += n;
     }
-    if panic { st.flags |= FLAG_PANIC; }
+    if panic && !STALL_FLUSH.load(Ordering::Relaxed) { st.flags |= FLAG_PANIC; }
     st.pos = pos;
     st.seq = st.seq.wrapping_add(1);
     ok &= write_header(st, panic);
@@ -490,6 +490,19 @@ pub fn flush_panic() {
     if PANICKED.swap(true, Ordering::SeqCst) { return; }
     let mut g = match lock_spin() { Some(g) => g, None => return };
     if let Some(st) = g.as_mut() { flush_locked(st, Mode::Panic); }
+}
+
+static STALL_FLUSH: AtomicBool = AtomicBool::new(false);
+
+/// `wdog.klog=1`: flush from the stall watchdog's timer IRQ on a healthy CPU, polled and
+/// try-lock only like `flush_panic`, but repeatable (one call per stall episode) and without
+/// the PANICKED latch or the panic header flag. A flush already running is not waited for.
+pub fn flush_stall() {
+    if PANICKED.load(Ordering::Acquire) || STALL_FLUSH.swap(true, Ordering::SeqCst) { return; }
+    if let Some(mut g) = lock_spin() {
+        if let Some(st) = g.as_mut() { flush_locked(st, Mode::Panic); }
+    }
+    STALL_FLUSH.store(false, Ordering::SeqCst);
 }
 
 /// Adaptive cadence (lane fsio, lane readfirst). The next periodic flush is

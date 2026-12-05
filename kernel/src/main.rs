@@ -985,6 +985,14 @@ pub extern "C" fn klog_write_only(s: *const u8, len: usize) {
     for &b in bytes { klog::push(b); }
 }
 
+/// `wdog.klog=1`: the stall watchdog's klog flush (`klog::flush_stall`).
+#[no_mangle]
+pub extern "C" fn klog_flush_stall() { klog::flush_stall(); }
+
+/// Synchronous klog flush for drivers (`drivers::kenv::klog_flush_sync`, task context only).
+#[no_mangle]
+pub extern "C" fn klog_flush_now() { klog::flush_now(); }
+
 /// Periodic statistics lines (`[fslock]`, `[pcache]`, `[FORK]`, ...). On the
 /// Pi 5 the console is a 115200-baud UART the user types into; a few hundred
 /// bytes of stats every 5 s there cost ~25 ms of TX each and bury the shell,

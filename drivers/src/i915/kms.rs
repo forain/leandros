@@ -499,6 +499,8 @@ pub(super) fn flush_for_display(phys: u64, len: u64) {
 fn program(ctl: u32, stride: u32, offset: u32, surf: u32, aux: u32, wait: bool, native: bool) -> bool {
     let m = mmio();
     if m.va == 0 { return true; }
+    let ccs = ctl & hw::PLANE_CTL_RENDER_DECOMP != 0;
+    if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: plane program CCS pre-SURF ctl 0x{:08x} stride 0x{:x} offset 0x{:x} aux 0x{:08x} surf 0x{:08x} native {}", ctl, stride, offset, aux, surf, native)); }
     let switch = NATIVE_ON.load(Ordering::Acquire) != native && NATIVE_W.load(Ordering::Relaxed) != 0;
     let flags = if switch { evade_and_cli() } else { 0 };
     if switch {
@@ -537,6 +539,7 @@ fn program(ctl: u32, stride: u32, offset: u32, surf: u32, aux: u32, wait: bool, 
         irq_restore(flags);
         FASTSETS.fetch_add(1, Ordering::Relaxed);
     }
+    if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: plane program CCS post-SURF (surf 0x{:08x} written)", surf)); }
     if !wait || FAKE.load(Ordering::Relaxed) { return true; }
     // Bounded by time, not by iterations: msleep(1) may sleep a whole tick.
     let t0 = super::now_ns();
@@ -657,6 +660,10 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
     }
     if need > bo.size || need > SLOT { return Err(EINVAL); }
     let pages = (need + 4095) / 4096;
+    if t == hw::Tiling::YCcs {
+        super::dispdbg::step(|| alloc::format!("ccstrace: addfb Y_TILED_CCS {}x{} pitch {} offset {} pitch1 {} offset1 {} bo.size {} need {} pages {}",
+            req.width, req.height, req.pitch, req.offset, req.pitch1, req.offset1, bo.size, need, pages));
+    }
     let mut fbs = FBS.lock();
     let slot = fbs.iter().position(|f| f.is_none()).ok_or(ENOSPC)?;
     let base = ggtt_of(slot) / 4096;
@@ -821,7 +828,10 @@ pub(super) fn arm(r: &FlipRegs, wait: bool) -> Armed {
     let prev = ON_SCREEN.swap(r.token, Ordering::AcqRel);
     let native = NATIVE_W.load(Ordering::Relaxed) != 0;
     let was_native = NATIVE_ON.load(Ordering::Acquire);
+    let ccs = r.fb.tiling == hw::Tiling::YCcs;
+    if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: flip arm token {} (CCS)", r.token)); }
     let latched = program(r.ctl, r.stride, r.offset, r.surf, r.aux, wait, native);
+    if ccs { super::dispdbg::armed(&mmio()); }
     ON_GEOM.store(Geom { pitch: r.fb.pitch | geom_tiling_bits(r.fb.tiling), width: r.fb.width, height: r.fb.height }.pack(), Ordering::Release);
     Armed { prev, was_native, latched }
 }
@@ -1149,6 +1159,8 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     }
     ilog!("kms: GGTT {} MiB, scanout window needs {} MiB ({} slots)", d.gmch.ggtt_size >> 20, GGTT_NEEDED >> 20, NSLOT);
     let m = &d.mmio;
+    // Linux's gen9 display clock-gating workarounds, before anything scans out (wa #0390 and friends).
+    super::dispdbg::apply(d);
     let (w, h) = (env.fb_width, env.fb_height);
     if d.fake {
         // RAM registers: pretend the GOP left plane 1A on the boot framebuffer.
@@ -1251,6 +1263,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     }
     super::pipeb_stub::init(d);
     super::pipeb::init(d);
+    super::dispdbg::init(d);
     crate::kenv::kms::register(if super::hw::ccs_offered(opt("i915.ccs")) { &BACKEND } else { &BACKEND_NOCCS });
     ilog!("kms: flips {}; hardware cursor {}",
           if vbl { "on real vblank (queued, armed after the render fence, event at the latching vblank; i915.vblank=0: synchronous + 60 Hz synthetic events)" }

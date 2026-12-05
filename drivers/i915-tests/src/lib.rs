@@ -19,6 +19,9 @@ pub mod vmbind;
 #[path = "../../src/i915/wa.rs"]
 pub mod wa;
 
+#[path = "../../src/i915/dispwa.rs"]
+pub mod dispwa;
+
 #[path = "../../src/i915/gen9_renderstate.rs"]
 pub mod gen9_renderstate;
 
@@ -1757,5 +1760,46 @@ mod ytiled_tests {
         assert!(!modifier_listed(MOD_Y_TILED_CCS, true));
         assert!(modifier_listed(0x0100_0000_0000_0002, true));
         assert!(modifier_listed(0, true));
+    }
+}
+
+#[cfg(test)]
+mod dispwa_tests {
+    use crate::dispwa::*;
+
+    #[test]
+    fn linux_offsets_and_bits() {
+        assert_eq!(CHICKEN_PAR1_1, 0x42080);
+        assert_eq!(GEN8_CHICKEN_DCPR_1, 0x46430);
+        assert_eq!(DISP_ARB_CTL, 0x45000);
+        assert_eq!(SKL_DE_COMPRESSED_HASH_MODE, 0x8000);
+        assert_eq!(SKL_EDP_PSR_FIX_RDWRAP, 0x8);
+        assert_eq!(MASK_WAKEMEM, 0x2000);
+        assert_eq!(DISP_FBC_MEMORY_WAKE, 0x8000_0000);
+        assert_eq!(DISP_FBC_WM_DIS, 0x8000);
+    }
+
+    #[test]
+    fn rmw_keeps_other_bits() {
+        // values measured on the laptop with the good kernel
+        let old = [0x0000_0000, 0x0000_0008, 0x0e66_1056];
+        let new = new_values(old);
+        assert_eq!(new[0], 0x0000_8008);
+        assert_eq!(new[1], 0x0000_2008);
+        assert_eq!(new[2], 0x8e66_9056);
+        assert!(all_hold(new));
+        assert!(!all_hold(old));
+        // idempotent
+        assert_eq!(new_values(new), new);
+    }
+
+    #[test]
+    fn knobs() {
+        assert!(dispwa_enabled(None));
+        assert!(dispwa_enabled(Some(1)));
+        assert!(!dispwa_enabled(Some(0)));
+        assert!(!ccstrace_enabled(None));
+        assert!(!ccstrace_enabled(Some(0)));
+        assert!(ccstrace_enabled(Some(1)));
     }
 }

@@ -31,6 +31,16 @@ pub fn sleep_until(deadline: u64) {
     }
 }
 
+extern "C" { fn klog_flush_now(); }
+/// Synchronous klog flush to the stick, only where the context may sleep (task context, no spin
+/// lock held); returns false (nothing flushed) otherwise. The module build calls `kapi_klog_flush`.
+pub fn can_flush() -> bool { sched::irqctx::can_sleep() }
+pub fn klog_flush_sync() -> bool {
+    if !can_flush() { return false; }
+    unsafe { klog_flush_now() };
+    true
+}
+
 /// Uncached (Device) MMIO mapping of a physical range.
 pub fn ioremap_uc(pa: u64, len: usize) -> Option<usize> { ::mm::kva::ioremap(pa, len, ::mm::kva::CacheMode::Uncached) }
 /// Factory Ethernet MAC of the board (Pi 5 OTP); the module build calls `kapi_board_mac`.
