@@ -521,6 +521,17 @@ pub unsafe fn property_call(
             continue;
         }
         if rd32(mbox, MBOX_READ) == doorbell {
+            // The doorbell word carries only the buffer address and channel, so a stale
+            // reply (a request the previous kernel left in flight across kexec, answered
+            // after our start-of-call drain) is indistinguishable from ours. The firmware
+            // overwrites word 1 with RESP_SUCCESS/error; still REQ_CODE means it has not
+            // answered this request yet, so keep waiting for the real reply instead of
+            // returning the request and staying one reply behind on every later call.
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            arch_dcache_clean_inval_range(buf_virt, BUF_WORDS * 4);
+            if (buf_virt as *const u32).add(1).mmio_read() == REQ_CODE {
+                continue;
+            }
             break;
         }
     }

@@ -71,7 +71,20 @@ pub fn fw_tag(tag: u32, vals: &[u32]) -> Option<[u32; fw::VAL_WORDS]> {
     let mut msg = [0u32; fw::MSG_WORDS];
     fw::build(tag, vals, &mut msg);
     let _g = FW_LOCK.lock();
-    let r = unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), &msg) }.ok()?;
+    let r = match unsafe { crate::rpi_mailbox::property_call(HHDM.load(Ordering::Relaxed), &msg) } {
+        Ok(r) => r,
+        Err(e) => {
+            static FAILS: AtomicU32 = AtomicU32::new(0);
+            if FAILS.fetch_add(1, Ordering::Relaxed) < 4 {
+                line(|b| { b.s("[pimisc] fw_tag ").u(tag as u64).s(" failed: ").s(match e {
+                    crate::rpi_mailbox::MboxError::Timeout => "timeout",
+                    crate::rpi_mailbox::MboxError::BadCode(_) => "badcode",
+                    crate::rpi_mailbox::MboxError::BufOutOfRange(_) => "bufrange",
+                    _ => "other" }); });
+            }
+            return None;
+        }
+    };
     fw::parse(r)
 }
 
