@@ -508,3 +508,90 @@ pub fn sim_bar_hole(lost: u16, hold_ms: u64, bar_acked: bool, run_ms: u64) -> Ho
     }
     r
 }
+
+// ---------------------------------------------------------------------------
+// TX A-MSDU (the way mac80211's ieee80211_amsdu_aggregate builds it for
+// iwlmvm on the 8000 family: software aggregation of MSDUs of one TID into
+// one QoS data MPDU; with CCMP the whole A-MSDU is one MPDU, one PN).
+// ---------------------------------------------------------------------------
+
+/// The largest A-MSDU the 8265 firmware / TX FIFO takes (iwl_mvm_max_amsdu_size
+/// is bounded by the TX FIFO size; 3839 is the HT minimum and keeps the
+/// frame inside the 4 KiB TFD buffer with the TX command and CCMP header).
+pub const AMSDU_FW_MAX: usize = 3839;
+/// Most subframes in one A-MSDU (mac80211 default max_tx_amsdu_subframes).
+pub const AMSDU_MAX_SUBFRAMES: usize = 6;
+/// QoS Control bit 7: A-MSDU present.
+pub const QOS_AMSDU_PRESENT: u8 = 0x80;
+/// Subframe header: DA, SA, 2-byte length (big endian).
+pub const AMSDU_SUBHDR: usize = 14;
+
+/// Maximum A-MSDU length towards a peer: the VHT Maximum MPDU Length
+/// (3895 / 7991 / 11454) on a VHT link, else the HT Capabilities "Maximum
+/// A-MSDU Length" bit (3839 / 7935), bounded by the firmware limit.
+pub fn amsdu_max_len(ht_cap: Option<u16>, vht_cap: Option<u32>) -> usize {
+    let peer = match (vht_cap, ht_cap) {
+        (Some(v), _) => match v & 3 { 0 => 3895, 1 => 7991, _ => 11454 },
+        (None, Some(h)) => if h & (1 << 11) != 0 { 7935 } else { 3839 },
+        (None, None) => 0,
+    };
+    core::cmp::min(peer, AMSDU_FW_MAX)
+}
+
+/// Frames that must not be aggregated: EAPOL and anything that is not an
+/// Ethernet II frame with an EtherType (a length field means 802.3).
+pub fn amsdu_eligible(eth: &[u8]) -> bool {
+    if eth.len() < AMSDU_SUBHDR { return false; }
+    let et = u16::from_be_bytes([eth[12], eth[13]]);
+    et >= 0x600 && et != 0x888e
+}
+
+/// An A-MSDU under construction.
+#[derive(Default)]
+pub struct AmsduBuf {
+    /// The A-MSDU body: subframes, each but the last padded to 4 bytes.
+    pub body: Vec<u8>,
+    pub n: usize,
+    /// The first MSDU as an Ethernet frame (sent as a plain MPDU if alone).
+    pub first: Vec<u8>,
+    pub since_ms: u64,
+}
+
+impl AmsduBuf {
+    pub fn is_empty(&self) -> bool { self.n == 0 }
+    pub fn clear(&mut self) { self.body.clear(); self.first.clear(); self.n = 0; }
+
+    /// Length of the subframe for `eth` (header + LLC/SNAP + payload).
+    fn sub_len(eth: &[u8]) -> usize { AMSDU_SUBHDR + 8 + (eth.len() - 14) }
+
+    /// Would `eth` still fit?
+    pub fn fits(&self, eth: &[u8], max: usize) -> bool {
+        if !amsdu_eligible(eth) || self.n >= AMSDU_MAX_SUBFRAMES { return false; }
+        let start = (self.body.len() + 3) & !3;
+        start + Self::sub_len(eth) <= max
+    }
+
+    /// Append `eth` (an Ethernet II frame) as a subframe. False (nothing
+    /// changed) if it does not fit.
+    pub fn push(&mut self, eth: &[u8], max: usize, now_ms: u64) -> bool {
+        if !self.fits(eth, max) { return false; }
+        if self.n == 0 { self.first.extend_from_slice(eth); self.since_ms = now_ms; }
+        while self.body.len() % 4 != 0 { self.body.push(0); }
+        let et = u16::from_be_bytes([eth[12], eth[13]]);
+        let llc: [u8; 6] = if et == 0x80f3 || et == 0x8137 { [0xaa, 0xaa, 0x03, 0, 0, 0xf8] } else { [0xaa, 0xaa, 0x03, 0, 0, 0] };
+        // DA = eth dst, SA = eth src; the length covers LLC/SNAP + payload.
+        self.body.extend_from_slice(&eth[0..6]);
+        self.body.extend_from_slice(&eth[6..12]);
+        self.body.extend_from_slice(&((8 + eth.len() - 14) as u16).to_be_bytes());
+        self.body.extend_from_slice(&llc);
+        self.body.extend_from_slice(&eth[12..14]);
+        self.body.extend_from_slice(&eth[14..]);
+        self.n += 1;
+        true
+    }
+
+    /// No further frame of a typical size would fit.
+    pub fn nearly_full(&self, max: usize) -> bool {
+        self.n >= AMSDU_MAX_SUBFRAMES || max.saturating_sub(self.body.len()) < AMSDU_SUBHDR + 8 + 64
+    }
+}
