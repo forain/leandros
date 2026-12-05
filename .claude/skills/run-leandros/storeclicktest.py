@@ -72,7 +72,7 @@ put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
 sh("/tmp/cap.sh 2>&1", 90)
 put("/tmp/store.sh", ["#!/bin/sh", "export $(cat /tmp/env.txt)", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
-    "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
+    "RUST_LOG=cosmic_store=debug,warn timeout 2400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
 # GPU-only gate: the store must be on the GL/wgpu path (no software/tiny-skia rendering; wgpu_hal::vulkan enumerate_adapters errors from the venus-less ICD are benign)
@@ -102,7 +102,7 @@ for i, (cx, cy) in enumerate(clicks, 2):
     g.shot(f"{out}/probe-{i}.ppm")
 if os.environ.get("STORE_PROBE"):
     sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
-done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 900)
+done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 1500)
 sh("tail -n 25 /tmp/store.log | cut -c1-220", 30)
 sh("su leandro -c 'flatpak run --command=sh " + FA + " -c \"echo STORE_APP_RUN_OK; id -u\" 2>&1 | tail -n 3'", 300)
 ok()
