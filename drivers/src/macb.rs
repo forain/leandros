@@ -906,7 +906,7 @@ isr tcomp {} rcomp {} txubr {} hresp {} | sw tx {} rx {} | TSR {:#x} RSR {:#x} N
 fn pcie_fixup(cmdline: &str) -> String {
     let ep = match crate::pci::find_function(0x1de4, 0x0001) { Some(f) => f, None => return String::from("no rp1 function") };
     let Some(ec) = ep.find_capability(0x10) else { return String::from("rp1 has no pcie cap") };
-    let rc = crate::pci::PciFunction { bus: 0, dev: 0, func: 0 };
+    let rc = crate::pci::PciFunction { segment: 0, bus: 0, dev: 0, func: 0 };
     let rcap = rc.find_capability(0x10).unwrap_or(0xac);
     let rc_dc = rc.read16(rcap + 8);
     let cap = ep.read32(ec + 4);
