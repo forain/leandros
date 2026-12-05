@@ -406,7 +406,7 @@ mod hw {
         fn free(&mut self, token: usize) {
             if token == 0 { return; }
             if let Some((pa, va)) = self.tables[token].take() {
-                let _ = mm::kva::iounmap(va);
+                crate::kenv::v3d::iounmap(va, PT_BYTES);
                 mm::buddy::free(pa as usize, PT_ORDER);
             }
         }

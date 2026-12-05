@@ -221,6 +221,8 @@ pub mod v3d {
 
     pub mod mm { pub use ::mm::{buddy, kva, phys_to_virt}; }
     pub mod sched { pub use ::sched::monotonic_ns; }
+    /// Unmap a `kva::ioremap` mapping.
+    pub fn iounmap(va: usize, _len: usize) { let _ = ::mm::kva::iounmap(va); }
 
     /// One firmware property-tag call (`kapi_mbox_property`).
     ///

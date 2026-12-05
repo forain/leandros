@@ -11,6 +11,8 @@ pub mod v3d {
     pub const MBOX_BASE_PHYS: usize = 0x10_7C01_3880;
     pub mod mm { pub use kmod_kapi::mm::{buddy, kva, phys_to_virt}; }
     pub mod sched { pub use kmod_kapi::sched::monotonic_ns; }
+    /// Unmap a `kva::ioremap` mapping.
+    pub fn iounmap(va: usize, len: usize) { kmod_kapi::sys_common::iounmap(va, len) }
 
     #[derive(Debug, Clone, Copy)]
     pub enum MboxError { Err(i64) }
