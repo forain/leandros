@@ -3199,6 +3199,10 @@ def main():
     # Count each distinct host path once: repeated paths become hardlinks
     # sharing a single inode and its data blocks, so charging the image for
     # every name would over-allocate by ~100x once coreutils is installed.
+    # Never pack a cargo-built binary older than its crate's sources (scripts/stale_check.py).
+    import stale_check
+    stale_check.check_all([p for _n, p, _m in bin_files + lib_files + usr_lib_files + root_files if isinstance(p, str)]
+                          + [p for (_d, _n, p) in m5_exec_files if isinstance(p, str)])
     _sized = set()
     for name, path, mode in (bin_files + lib_files + usr_lib_files + gbm_files + root_files + etc_files
                              + [(n, p, 0) for (_d, n, p) in m4_share_files]
