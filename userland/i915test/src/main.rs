@@ -794,6 +794,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if infence_only {
         INFENCE_HW = hw;
         let fl = kms_infence(fd);
+        let fl = if INFENCE_HW { fl } else { kms_infence_b(fd) };
         close(fd);
         out(b"--- i915test infence done, failures = ");
         out_num(fl as u64, false);
@@ -1441,6 +1442,128 @@ unsafe fn kms_infence_lat(rfd: c_int, cfd: c_int) -> i32 {
     report(b"infence_hw_commits_ok", ok == 6);
     report(b"infence_hw_ioctl_under_2ms", worst < 2000);
     note(b"worst nonblock commit ioctl us", worst);
+    close(cfd);
+    FAILS
+}
+
+const DRM_IOCTL_MODE_CREATEPROPBLOB: c_ulong = 0xC010_64BD;
+const ATOMIC_ALLOW_MODESET: u32 = 0x400;
+#[repr(C)] struct PropBlob { data: u64, length: u32, blob_id: u32 }
+
+/// One atomic commit over several objects: (object id, [(prop, value)]).
+fn atomic_objs(cfd: c_int, objs: &[(u32, &[(u32, u64)])], flags: u32, user: u64) -> Result<(), i32> {
+    let mut ids = [0u32; 8];
+    let mut counts = [0u32; 8];
+    let mut props = [0u32; 64];
+    let mut vals = [0u64; 64];
+    let mut k = 0usize;
+    for (i, (id, kv)) in objs.iter().enumerate() {
+        ids[i] = *id;
+        counts[i] = kv.len() as u32;
+        for &(p, v) in kv.iter() { props[k] = p; vals[k] = v; k += 1; }
+    }
+    let mut a = Atomic { flags, count_objs: objs.len() as u32, objs: ids.as_mut_ptr() as u64, counts: counts.as_mut_ptr() as u64,
+        props: props.as_mut_ptr() as u64, values: vals.as_mut_ptr() as u64, user_data: user, ..Default::default() };
+    io(cfd, DRM_IOCTL_MODE_ATOMIC, &mut a)
+}
+
+/// A full-size primary-plane state: plane `plane` on CRTC `crtc` showing `fb` at `w` x `h`.
+fn plane_state(crtc: u32, fb: u32, w: u32, h: u32, fence: i64) -> [(u32, u64); 11] {
+    [(P_CRTC_ID, crtc as u64), (P_FB_ID, fb as u64), (P_SRC_X, 0), (P_SRC_Y, 0), (P_SRC_W, (w as u64) << 16),
+     (P_SRC_H, (h as u64) << 16), (P_CRTC_X, 0), (P_CRTC_Y, 0), (P_CRTC_W, w as u64), (P_CRTC_H, h as u64),
+     (P_IN_FENCE_FD, fence as u64)]
+}
+
+/// Pipe B (CRTC 2, plane 32, connector 0x101; needs `i915.extout=1 i915.pipeb_stub=3`): the
+/// in-fence of a NONBLOCK commit is waited by the pipe's worker, also when the commit carries a
+/// modeset, and a pending fence on B never delays pipe A.
+unsafe fn kms_infence_b(rfd: c_int) -> i32 {
+    const PROP_ACTIVE: u32 = 60;
+    const PROP_MODE_ID: u32 = 61;
+    const PROP_CONN_CRTC: u32 = 70;
+    const PLANE_B: u32 = 32;
+    const CRTC_B: u32 = 2;
+    const CONN_B: u32 = 0x101;
+    let cfd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if cfd < 0 { return FAILS; }
+    let mut dummy = 0u64;
+    if io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy).is_err() { close(cfd); return FAILS; }
+    // Mode 1280x720@60 (74.25 MHz) as drm_mode_modeinfo.
+    let mut mi = [0u8; 68];
+    let put16 = |m: &mut [u8; 68], o: usize, v: u16| { m[o..o + 2].copy_from_slice(&v.to_le_bytes()); };
+    mi[0..4].copy_from_slice(&74250u32.to_le_bytes());
+    put16(&mut mi, 4, 1280); put16(&mut mi, 6, 1390); put16(&mut mi, 8, 1430); put16(&mut mi, 10, 1650);
+    put16(&mut mi, 14, 720); put16(&mut mi, 16, 725); put16(&mut mi, 18, 730); put16(&mut mi, 20, 750);
+    mi[24..28].copy_from_slice(&60u32.to_le_bytes());
+    let mut pb = PropBlob { data: mi.as_ptr() as u64, length: 68, blob_id: 0 };
+    if io(cfd, DRM_IOCTL_MODE_CREATEPROPBLOB, &mut pb).is_err() {
+        out(b"    (no pipe B on this configuration: infence_b skipped)\n");
+        close(cfd);
+        return FAILS;
+    }
+    let mkfb = |w: u32, h: u32| {
+        let h_ = gem_create(cfd, w as u64 * 4 * h as u64);
+        let mut fc = FbCmd2 { width: w, height: h, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fc.handles[0] = h_;
+        fc.pitches[0] = w * 4;
+        if h_ != 0 && io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() { fc.fb_id } else { 0 }
+    };
+    let (b1, b2, a1) = (mkfb(1280, 720), mkfb(1280, 720), mkfb(2560, 1600));
+    report(b"infence_b_fbs", b1 != 0 && b2 != 0 && a1 != 0);
+    let light = [(PROP_CONN_CRTC, CRTC_B as u64)];
+    let crtc = [(PROP_ACTIVE, 1u64), (PROP_MODE_ID, pb.blob_id as u64)];
+
+    // 1. Light pipe B (blocking modeset, no fence).
+    let st = plane_state(CRTC_B, b1, 1280, 720, -1);
+    let r = atomic_objs(cfd, &[(CONN_B, &light), (CRTC_B, &crtc), (PLANE_B, &st[..10])], ATOMIC_ALLOW_MODESET | FLIP_EVENT, 0xB0);
+    report(b"infence_b_modeset", r.is_ok() && matches!(read_event(cfd, 3000), Some((2, 0xB0, _))));
+
+    // 2. NONBLOCK flip of B with a pending in-fence: returns at once, event after the fence.
+    let sfd = pending_fence_fd(rfd);
+    let st = plane_state(CRTC_B, b2, 1280, 720, sfd as i64);
+    let t0 = mono_ms();
+    let r = atomic_objs(cfd, &[(PLANE_B, &st[..])], FLIP_EVENT | ATOMIC_NONBLOCK, 0xB1);
+    let t1 = mono_ms();
+    report(b"infence_b_flip_returns_at_once", sfd >= 0 && r.is_ok() && t1 - t0 < 100);
+    note(b"pipe B nonblock ioctl ms", t1 - t0);
+    report(b"infence_b_no_event_before_fence", read_event(cfd, 30).is_none());
+
+    // 3. Pipe A is not delayed by B's pending fence.
+    let t2 = mono_ms();
+    let ra = atomic(cfd, PLANE_PRIMARY, &[(P_FB_ID, a1 as u64), (P_CRTC_ID, 1)], FLIP_EVENT | ATOMIC_NONBLOCK, 0xA2);
+    let ea = read_event(cfd, 1000);
+    let t3 = mono_ms();
+    report(b"infence_b_other_pipe_not_wedged", ra.is_ok() && matches!(ea, Some((2, 0xA2, _))) && t3 - t2 < 150);
+    let ev = read_event(cfd, 3000);
+    let t4 = mono_ms();
+    report(b"infence_b_event_after_fence", matches!(ev, Some((2, 0xB1, _))) && t4 - t0 >= 200);
+    note(b"pipe B flip event after ms", t4 - t0);
+    if sfd >= 0 { close(sfd); }
+
+    // 4. NONBLOCK commit that carries a modeset (ALLOW_MODESET) + in-fence: also returns at once.
+    let sfd = pending_fence_fd(rfd);
+    let st = plane_state(CRTC_B, b1, 1280, 720, sfd as i64);
+    let t0 = mono_ms();
+    let r = atomic_objs(cfd, &[(CONN_B, &light), (CRTC_B, &crtc), (PLANE_B, &st[..])],
+        ATOMIC_ALLOW_MODESET | FLIP_EVENT | ATOMIC_NONBLOCK, 0xB2);
+    let t1 = mono_ms();
+    report(b"infence_b_modeset_returns_at_once", sfd >= 0 && r.is_ok() && t1 - t0 < 100);
+    note(b"pipe B nonblock modeset ioctl ms", t1 - t0);
+    report(b"infence_b_modeset_no_event_before_fence", read_event(cfd, 30).is_none());
+    let ev = read_event(cfd, 3000);
+    report(b"infence_b_modeset_event_after_fence", matches!(ev, Some((2, 0xB2, _))) && mono_ms() - t0 >= 200);
+    if sfd >= 0 { close(sfd); }
+
+    // 5. Same on pipe A: a NONBLOCK modeset commit with a pending in-fence.
+    let sfd = pending_fence_fd(rfd);
+    let sa = plane_state(1, a1, 2560, 1600, sfd as i64);
+    let t0 = mono_ms();
+    let r = atomic_objs(cfd, &[(PLANE_PRIMARY, &sa[..])], ATOMIC_ALLOW_MODESET | FLIP_EVENT | ATOMIC_NONBLOCK, 0xA3);
+    let t1 = mono_ms();
+    report(b"infence_a_modeset_flag_returns_at_once", sfd >= 0 && r.is_ok() && t1 - t0 < 100);
+    let ev = read_event(cfd, 3000);
+    report(b"infence_a_modeset_flag_event_after_fence", matches!(ev, Some((2, 0xA3, _))) && mono_ms() - t0 >= 200);
+    if sfd >= 0 { close(sfd); }
     close(cfd);
     FAILS
 }
