@@ -53,6 +53,13 @@ pub unsafe fn enable_identity(_boot_info: &BootInfo) {
     MAIR_BEFORE = mair;
     let shift = MAIR_IDX_NORMAL_NC * 8;
     mair = (mair & !(0xFFu64 << shift)) | (MAIR_ATTR_NORMAL_NC << shift);
+    // FEAT_MTE (ID_AA64PFR1_EL1.MTE >= 2): Normal Tagged at index 4 (`PageDescFlags::ATTR_TAGGED`), the attribute
+    // the KVM allocation-tag clearing alias maps with. Nothing selects it otherwise; index 4 was zero (Device).
+    let pfr1: u64;
+    core::arch::asm!("mrs {}, S3_0_C0_C4_1", out(reg) pfr1, options(nomem, nostack));
+    if (pfr1 >> 8) & 0xf >= 2 {
+        mair = (mair & !(0xFFu64 << 32)) | (0xF0u64 << 32);
+    }
     core::arch::asm!(
         "msr mair_el1, {}",
         "dsb ish",

@@ -47,6 +47,10 @@ pub struct Vm {
     /// KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: GET/CLEAR_DIRTY_LOG stay usable next to the ring.
     pub ring_bitmap: AtomicBool,
     pub dstats: dirty::Stats,
+    /// `KVM_CAP_ARM_MTE` enabled (`mte.rs`).
+    pub mte: AtomicBool,
+    /// Guest frames whose allocation tags were cleared since their stage-2 mapping was made: bit per 4 KiB page, 512 pages a chunk.
+    pub mte_init: Mutex<BTreeMap<u64, [u64; 8]>>,
     pub s2: Mutex<Stage2<KFrames>>,
     pub vmid: Mutex<VmidSlot>,
     pub vttbr: AtomicU64,
@@ -99,6 +103,7 @@ impl Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
+        self.mte_forget(ipa, len);
         unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); }
         for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
     }
@@ -144,7 +149,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), s2: Mutex::new(s2), vmid: Mutex::new(slot),
+        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), mte_init: Mutex::new(BTreeMap::new()), s2: Mutex::new(s2), vmid: Mutex::new(slot),
         vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });

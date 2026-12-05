@@ -25,6 +25,7 @@ mod iface;
 mod irqfd;
 mod kick;
 mod memslot;
+mod mte;
 mod ring;
 mod run;
 mod timer;
@@ -109,7 +110,10 @@ pub(crate) fn ipa_max_bits() -> u32 {
     pa.min(44)
 }
 
-pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 { cap::answer(c, ipa_max_bits(), vgic) }
+pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 {
+    if c == cap::KVM_CAP_ARM_MTE { return mte::host_has_mte() as i32; }
+    cap::answer(c, ipa_max_bits(), vgic)
+}
 
 /// GICv2 host: find GICH/GICV/maintenance (ACPI MADT already filled `gic::*_base`; else the DT
 /// GIC node's `reg` entries 3/4 and `interrupts`), map GICH and publish it to the vGIC code.

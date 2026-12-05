@@ -535,8 +535,14 @@ def _virt_on(flags=None) -> bool:
     return flags is None or "tcg" in " ".join(flags)
 
 
+def _virt_mte() -> bool:
+    """LEANDROS_VIRT_MTE=1 (suite kvmmte): the virtualization=on machine gets tag memory (`mte=on`) and a CPU
+    with MTE (`max` minus the features the kernel does not take), for guest-MTE tests (KVM_CAP_ARM_MTE)."""
+    return _virt_on() and os.environ.get("LEANDROS_VIRT_MTE") == "1"
+
+
 def _virt_machine() -> str:
-    return ",virtualization=on" if _virt_on() else ""
+    return (",virtualization=on" + (",mte=on" if _virt_mte() else "")) if _virt_on() else ""
 
 
 def _virt_cpu(default: str) -> str:
@@ -544,6 +550,8 @@ def _virt_cpu(default: str) -> str:
     `max,lpa2=off,sve=off,sme=off,pauth=off,mte=off` is LEANDROS_VIRT_CPU."""
     if not _virt_on():
         return default
+    if _virt_mte():
+        return os.environ.get("LEANDROS_VIRT_CPU", "max,lpa2=off,sve=off,sme=off,pauth=off")
     return os.environ.get("LEANDROS_VIRT_CPU", "cortex-a76")
 
 

@@ -32,6 +32,9 @@ bitflags! {
         /// Kernel-only executable page: on AArch64 sets UXN (EL0 may never execute
         /// it) while leaving PXN clear. No effect on x86-64.
         const KERNEL_ONLY_X = 1 << 7;
+        /// AArch64 FEAT_MTE: Normal Write-Back *Tagged* memory (MAIR index 4, installed by `mmu::enable_identity`
+        /// when the CPU has MTE), the attribute allocation-tag instructions need. No effect on x86-64.
+        const TAGGED = 1 << 8;
     }
 }
 

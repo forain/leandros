@@ -43,6 +43,8 @@ bitflags! {
         /// constant is retained for the MAIR archaeology above rather than for
         /// any caller.
         const ATTR_NOCACHE = 3 << 2;
+        /// Index 4 — Normal Write-Back Tagged (attribute 0xf0), installed by `mmu::enable_identity` on a CPU with MTE.
+        const ATTR_TAGGED = 4 << 2;
         /// Non-secure access.
         const NS        = 1 << 5;
         /// User (EL0) access allowed.
@@ -279,6 +281,7 @@ fn translate_flags(bits: u64) -> PageDescFlags {
     // write-combining mapping; the attribute is installed by
     // `mmu::enable_identity` before anything can use it.
     else if src.contains(PageFlags::WRITECOMBINE) { f |= PageDescFlags::ATTR_NORMAL_NC; } // MAIR index 2
+    else if src.contains(PageFlags::TAGGED) { f |= PageDescFlags::ATTR_TAGGED; } // MAIR index 4 (MTE only)
 
     f
 }

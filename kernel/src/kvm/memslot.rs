@@ -47,6 +47,8 @@ impl Vm {
     pub(super) fn set_memory_region(&self, r: &KvmUserspaceMemoryRegion) -> isize {
         // Linux `slots_lock`: the slot update and the dirty-bitmap update are one critical section.
         let _g = self.slots_lock.lock();
+        // Linux kvm_arch_prepare_memory_region: an MTE VM needs MTE-capable backing (anonymous / shmem).
+        if self.mte() && r.memory_size != 0 && !Self::range_mte_ok(r.userspace_addr, r.memory_size) { return -22; }
         let change = self.slots.lock().set(r, 1u64 << self.ipa_bits);
         let id = (r.slot & 0xffff) as usize;
         match change {
@@ -119,7 +121,13 @@ impl Vm {
         }
         for attempt in 0..2 {
             let done = sched::with_current_address_space_mut(|as_| {
+                if self.mte() && as_.vma_mte_allowed(hva as usize) == Some(false) { return Some(Err(FaultErr::Bad)); }
                 let pa = as_.pin_user_page(hva as usize, write)?;
+                // MTE VM: strip stale allocation tags before the guest can see the frame (`mte.rs`).
+                if self.mte() && !self.mte_prepare(page, pa as u64) {
+                    mm::vmm::unpin_user_page(pa);
+                    return Some(Err(FaultErr::Bad));
+                }
                 let mut s2 = self.s2.lock();
                 if let Some((old, operm)) = s2.walk(page) {
                     // Another vCPU mapped it between our walk and the pin: keep one pin only.

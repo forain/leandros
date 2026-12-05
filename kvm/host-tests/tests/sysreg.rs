@@ -232,3 +232,24 @@ fn trapped_sysregs() {
     // unknown register
     assert_eq!(trap(&mut h, iss(3, 5, 15, 3, 1, 4, true)), TrapResult::Undef);
 }
+
+#[test]
+fn mte_vm_shows_mte_and_has_the_mte_registers() {
+    let enc = abi::sysreg_enc(3, 0, 0, 4, 1); // ID_AA64PFR1_EL1
+    let host_val = 3u64 << 8 | 0xf << 40; // MTE = 3, MTE_frac set
+    assert_eq!((sanitize_id(enc, host_val) >> 8) & 0xf, 0, "no cap: MTE hidden");
+    let v = sanitize_id_mte(enc, host_val, true);
+    assert_eq!((v >> 8) & 0xf, 3, "cap: host MTE level kept");
+    assert_eq!((v >> 40) & 0xf, 0, "MTE_frac stays hidden");
+    assert_eq!((sanitize_id_mte(enc, 1 << 8, true) >> 8) & 0xf, 0, "MTE=1 (instructions only) is not enough");
+
+    let mut hw = VcpuHw::new(0, host());
+    assert!(get_one(&hw, sys::GCR_EL1).is_err(), "no cap: no GCR_EL1");
+    assert!(set_one(&mut hw, sys::GCR_EL1, Val::U64(1)).is_err());
+    hw.mte.en = 1;
+    for (r, v) in [(sys::GCR_EL1, 0x102u64), (sys::RGSR_EL1, 0x1234), (sys::TFSR_EL1, 3), (sys::TFSRE0_EL1, 5)] {
+        set_one(&mut hw, r, Val::U64(v)).unwrap();
+        assert_eq!(get_one(&hw, r).unwrap(), Val::U64(v));
+    }
+    assert_eq!((hw.mte.gcr, hw.mte.rgsr, hw.mte.tfsr, hw.mte.tfsre0), (0x102, 0x1234, 3, 5));
+}

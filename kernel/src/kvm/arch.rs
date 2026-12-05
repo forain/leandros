@@ -96,8 +96,10 @@ pub struct HwVcpu {
 impl HwVcpu {
     /// Reset in place: the run loop holds a pointer to the FP area across KVM_RUN.
     fn reset(&mut self) {
+        let mte = self.hw.mte.en;
         *self.hw = VcpuHw::new(self.id, *host_regs());
         self.hw.hcr = GUEST_HCR;
+        self.hw.mte.en = mte;
     }
 
     fn fresh(id: u32) -> Box<VcpuHw> {
@@ -146,8 +148,10 @@ fn refresh_cnt(hw: &mut VcpuHw) { hw.host.cntpct = rd!("cntpct_el0"); }
 
 pub struct Backend;
 impl ArchBackend for Backend {
-    fn new_vcpu(&self, _vm: &Vm, id: u32) -> Result<Box<dyn ArchVcpu>, i32> {
-        Ok(Box::new(HwVcpu { id, hw: HwVcpu::fresh(id) }))
+    fn new_vcpu(&self, vm: &Vm, id: u32) -> Result<Box<dyn ArchVcpu>, i32> {
+        let mut hw = HwVcpu::fresh(id);
+        hw.mte.en = vm.mte() as u64;
+        Ok(Box::new(HwVcpu { id, hw }))
     }
 }
 pub(super) static BACKEND: Backend = Backend;

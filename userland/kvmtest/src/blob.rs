@@ -332,3 +332,54 @@ pub static S1PTWRO_VEC: [u32; 3] = [
     0xb9000122, // str w2, [x9]
     0x14000000, // b .
 ];
+/// excmte guest (MMU on, Tagged RAM, x9 = MMIO base from S1PTWRO_PRE): report ID_AA64PFR1.MTE, enable ATA + sync tag checks, set GCR_EL1, tag a granule with STG, matching access, mismatched access (tag check fault handled by EXCMTE_VEC), TCO suppresses it, then an injected UNDEF (TIDCP trap)
+pub static EXCMTE: [u32; 34] = [
+    0xd5380420, // mrs x0, ID_AA64PFR1_EL1
+    0xd3482c00, // ubfx x0, x0, #8, #4
+    0xb9000120, // str w0, [x9]
+    0xd5381004, // mrs x4, sctlr_el1
+    0xb2550084, // orr x4, x4, #(1 << 43)
+    0xb2580084, // orr x4, x4, #(1 << 40)
+    0xd5181004, // msr sctlr_el1, x4
+    0xd5033fdf, // isb
+    0xd2802040, // mov x0, #0x102
+    0xd51810c0, // msr S3_0_C1_C0_6, x0
+    0xd2a8000a, // movz x10, #0x4000, lsl #16
+    0xf298000a, // movk x10, #0xc000
+    0xd2800067, // mov x7, #3
+    0xd3481ce7, // lsl x7, x7, #56
+    0xaa070140, // orr x0, x10, x7
+    0xd9200800, // stg x0, [x0]
+    0x52800ee2, // mov w2, #0x77
+    0xb9000002, // str w2, [x0]
+    0xb9400003, // ldr w3, [x0]
+    0x52800222, // mov w2, #0x11
+    0xb9000522, // str w2, [x9, #4]
+    0xd28000a7, // mov x7, #5
+    0xd3481ce7, // lsl x7, x7, #56
+    0xaa070141, // orr x1, x10, x7
+    0xb9400023, // ldr w3, [x1]
+    0xd503419f, // msr tco, #1
+    0xb9400023, // ldr w3, [x1]
+    0xd503409f, // msr tco, #0
+    0x52800442, // mov w2, #0x22
+    0xb9000d22, // str w2, [x9, #12]
+    0xd538f005, // mrs x5, S3_0_C15_C0_0
+    0x52800b42, // mov w2, #0x5a
+    0xb9001522, // str w2, [x9, #20]
+    0x14000000, // b .
+];
+
+/// excmte vector at VBAR+0x200: report ESR_EL1 (+8) and PSTATE.TCO (+16), skip the instruction
+pub static EXCMTE_VEC: [u32; 10] = [
+    0xd538520d, // mrs x13, esr_el1
+    0xb900092d, // str w13, [x9, #8]
+    0xd53b42ee, // mrs x14, tco
+    0xd359fdce, // lsr x14, x14, #25
+    0x120001ce, // and w14, w14, #1
+    0xb900112e, // str w14, [x9, #16]
+    0xd538402f, // mrs x15, elr_el1
+    0x910011ef, // add x15, x15, #4
+    0xd518402f, // msr elr_el1, x15
+    0xd69f03e0, // eret
+];

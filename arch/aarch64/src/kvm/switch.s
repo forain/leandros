@@ -46,6 +46,7 @@
 .equ HW_VMPIDR,1072
 .equ HW_CNTVOFF,1080
 .equ HW_VTCR,  1088
+.equ HW_MTE,   1096            // MteRegs: gcr 0, rgsr 8, tfsr 16, tfsre0 24, en 32
 
 // guest constants (see kvm::hw)
 .equ G_CPTR,    0x300000
@@ -69,6 +70,15 @@
 .endm
 .macro G_LOAD reg, i
     ldr x2, [x0, #(HW_EL1 + 8*\i)]
+    msr \reg, x2
+.endm
+
+.macro G_SAVEM reg, off
+    mrs x2, \reg
+    str x2, [x0, #(HW_MTE + \off)]
+.endm
+.macro G_LOADM reg, off
+    ldr x2, [x0, #(HW_MTE + \off)]
     msr \reg, x2
 .endm
 
@@ -171,6 +181,16 @@ kvm_enter_raw:
     ldr  x2, [x0, #HW_CNTVOFF]
     msr  cntvoff_el2, x2
     GUEST_EL1_LOAD
+    // MTE guest (KVM_CAP_ARM_MTE): GCR/RGSR have no EL12 alias and are reached by their EL1 names, TFSR is
+    // TFSR_EL12, TFSRE0 is EL0's. EL2 accesses them untrapped (HCR_EL2.ATA only gates EL1/EL0). The host
+    // kernel does not use MTE, so its own values are not saved.
+    ldr  x2, [x0, #(HW_MTE + 32)]
+    cbz  x2, 60f
+    G_LOADM S3_0_C1_C0_6,  0
+    G_LOADM S3_0_C1_C0_5,  8
+    G_LOADM S3_5_C5_C6_0, 16
+    G_LOADM S3_0_C5_C6_1, 24
+60:
     ldr  x2, [x0, #HW_SPEL0]
     msr  sp_el0, x2
     ldr  x2, [x0, #HW_SPEL1]
@@ -281,6 +301,13 @@ kvm_exit_common:
     mrs  x2, hcr_el2               // HCR.VSE stays set until the guest takes the virtual SError
     str  x2, [x0, #HW_HCR]
     GUEST_EL1_SAVE
+    ldr  x2, [x0, #(HW_MTE + 32)]
+    cbz  x2, 61f
+    G_SAVEM S3_0_C1_C0_6,  0
+    G_SAVEM S3_0_C1_C0_5,  8
+    G_SAVEM S3_5_C5_C6_0, 16
+    G_SAVEM S3_0_C5_C6_1, 24
+61:
 
     // syndrome -> RawExit
     mrs  x4, tpidr_el2

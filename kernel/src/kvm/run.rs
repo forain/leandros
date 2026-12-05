@@ -15,7 +15,7 @@
 use super::*;
 use ::kvm::abi::exit::*;
 use ::kvm::esr::{self, Exit};
-use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_VF, HCR_VI, HCR_VSE};
+use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_VF, HCR_VI, HCR_VSE};
 use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
 use ::kvm::vgic::lr::{VgicHw, V2Codec, V3Codec, HCR_EN};
@@ -246,7 +246,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         hw.hcr = GUEST_HCR
             | if lines & vcpu::IRQ_PENDING != 0 { HCR_VI } else { 0 }
             | if lines & vcpu::FIQ_PENDING != 0 { HCR_VF } else { 0 }
-            | if vse { HCR_VSE } else { 0 };
+            | if vse { HCR_VSE } else { 0 }
+            | if hw.mte.en != 0 { HCR_ATA } else { 0 };
         let forced = vt;
         // Run on a stack copy: `v.arch` is a spin lock and handle_exit can sleep
         // (stage-2 fault -> prefault_user_page) or yield, so it is not held across
@@ -385,7 +386,7 @@ fn inject_sync(hw: &mut VcpuHw, esr: u64) {
     hw.el1.elr_el1 = hw.pc;
     hw.el1.spsr[0] = hw.pstate;
     hw.el1.esr = esr;
-    hw.pstate = inj::exception_pstate(hw.pstate, hw.el1.sctlr);
+    hw.pstate = inj::exception_pstate_mte(hw.pstate, hw.el1.sctlr, hw.mte.en != 0);
     hw.pc = (hw.el1.vbar & !0x7ff) + off;
 }
 
