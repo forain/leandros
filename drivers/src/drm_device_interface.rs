@@ -4098,6 +4098,7 @@ struct OvReq {
     req: AtomicPlaneReq,
     alpha: Option<u16>,
     blend: Option<u8>,
+    zpos: Option<u32>,
 }
 
 /// One plane's worth of an atomic request. Every field is `None` when the
@@ -8509,7 +8510,7 @@ impl DrmDeviceInterface {
 
         unsafe {
             ptr::write_unaligned((arg + 20) as *mut u32, prop_flags(def.kind)
-                | if matches!(def.id, PROP_VRR_CAPABLE | PROP_CONN_EDID | PROP_NON_DESKTOP | PROP_ZPOS) { DRM_MODE_PROP_IMMUTABLE } else { 0 });
+                | if matches!(def.id, PROP_VRR_CAPABLE | PROP_CONN_EDID | PROP_NON_DESKTOP) || (def.id == PROP_ZPOS && !crate::gpu_kms::zpos_mutable_any()) { DRM_MODE_PROP_IMMUTABLE } else { 0 });
             // name[32] — zero the field first so a shorter name never inherits
             // the caller's stack bytes.
             ptr::write_bytes((arg + 24) as *mut u8, 0, 32);
@@ -8795,7 +8796,10 @@ impl DrmDeviceInterface {
                             PROP_ZPOS if ovi.is_some() => {
                                 let oi = ovi.unwrap();
                                 let fixed = crate::gpu_kms::overlay().map_or(0, |o| (o.zpos)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX));
-                                if val != fixed as u64 { return Err(DriverError::InvalidParameter); }
+                                if crate::gpu_kms::zpos_mutable(ov_crtc_index(oi)) {
+                                    if val > 254 { return Err(DriverError::InvalidParameter); }
+                                    ov[oi].zpos = Some(val as u32);
+                                } else if val != fixed as u64 { return Err(DriverError::InvalidParameter); }
                             }
                             PROP_ALPHA if ovi.is_some() => {
                                 if val > 0xffff { return Err(DriverError::InvalidParameter); }
@@ -8944,7 +8948,7 @@ impl DrmDeviceInterface {
             if let Some(v) = r.crtc_h { q.crtc_h = v; }
             if let Some(v) = ov[oi].alpha { q.alpha = v; }
             if let Some(v) = ov[oi].blend { q.blend = v; }
-            q.zpos = (o.zpos)(ci, oi % crate::gpu_kms::OVERLAY_MAX);
+            q.zpos = match ov[oi].zpos { Some(z) if crate::gpu_kms::zpos_mutable(ci) => z, _ => (o.zpos)(ci, oi % crate::gpu_kms::OVERLAY_MAX) };
             // A visible overlay needs an active CRTC and a nonempty rectangle.
             if q.token != 0 {
                 let active = if ci == 0 { true } else { xs[ci].act != 0 };
