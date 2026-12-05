@@ -75,6 +75,7 @@ pub mod ioctl {
     /// LeandrOS-only: total KVM_RUN exits of a vCPU so far (u64, kvmtest `vtimerrun`).
     pub const KVM_LEANDROS_VCPU_EXITS: usize = ior(0xf9, 8);
     pub const KVM_ENABLE_CAP: usize = iow(0xa3, size_of::<KvmEnableCap>());
+    pub const KVM_ARM_MTE_COPY_TAGS: usize = ior(0xb4, size_of::<KvmArmCopyMteTags>());
     pub const KVM_ARM_PREFERRED_TARGET: usize = ior(0xaf, size_of::<KvmVcpuInit>());
     pub const KVM_CREATE_DEVICE: usize = iowr(0xe0, size_of::<KvmCreateDevice>());
     // device fd (Linux defines GET/HAS as _IOW too)
@@ -350,6 +351,21 @@ pub struct KvmDirtyStats {
 
 /// KVM_ENABLE_CAP(MANUAL_DIRTY_LOG_PROTECT2) args[0] bit: enable manual protect.
 pub const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
+
+/// struct kvm_arm_copy_mte_tags (`KVM_ARM_MTE_COPY_TAGS`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmArmCopyMteTags {
+    pub guest_ipa: u64,
+    pub length: u64,
+    pub addr: u64,
+    pub flags: u64,
+    pub reserved: [u64; 2],
+}
+pub const KVM_ARM_TAGS_TO_GUEST: u64 = 0;
+pub const KVM_ARM_TAGS_FROM_GUEST: u64 = 1;
+/// Allocation tags per 4 KiB page (16-byte granules).
+pub const MTE_GRANULES_PER_PAGE: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

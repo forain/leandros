@@ -11,9 +11,10 @@
 //!   and SCTLR_EL2.ATA while the tag stores run. The backing of a slot must be anonymous or tmpfs/memfd memory
 //!   (Linux: `VM_MTE_ALLOWED`): a file-backed slot is EINVAL at `KVM_SET_USER_MEMORY_REGION` and a bad fault
 //!   later.
+//! * `KVM_ARM_MTE_COPY_TAGS` (VM fd, Linux `kvm_vm_ioctl_mte_copy_tags`): one tag byte per 16-byte granule
+//!   between a userspace buffer and guest memory; `KVM_GET_REG_LIST` of such a VM lists the four registers.
 //! * Not done (see TODO.md): the tags do not follow a frame the host copies or migrates (CoW after fork,
-//!   a re-pin that draws a different frame gets it cleared), `KVM_ARM_MTE_COPY_TAGS`, the four
-//!   registers in `KVM_GET_REG_LIST`.
+//!   a re-pin that draws a different frame gets it cleared).
 use super::*;
 
 /// ID_AA64PFR1_EL1.MTE >= 2: the host implements allocation tags (FEAT_MTE2 or later).
@@ -56,7 +57,100 @@ fn clear_page_tags(pa: u64) -> bool {
     true
 }
 
+const GRANULES: usize = MTE_GRANULES_PER_PAGE;
+
+/// Run `body` on the page `pa` mapped Tagged with SCTLR_EL2.ATA set and interrupts masked (as `clear_page_tags`).
+fn with_tagged_page(pa: u64, body: impl FnOnce(u64)) -> bool {
+    use mm::kva::{iounmap, vmap, CacheMode};
+    let Some(va) = vmap(&[pa & !0xfff], CacheMode::Tagged) else { return false };
+    let (dsave, ssave): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, daif", "msr daifset, #0xf", "mrs {}, sctlr_el2", out(reg) dsave, out(reg) ssave, options(nomem, nostack));
+        core::arch::asm!("msr sctlr_el2, {}", "isb", in(reg) ssave | 1 << 43, options(nomem, nostack));
+    }
+    body(va as u64);
+    unsafe {
+        core::arch::asm!("dsb ish", "msr sctlr_el2, {}", "isb", "msr daif, {}", in(reg) ssave, in(reg) dsave, options(nomem, nostack));
+    }
+    iounmap(va);
+    true
+}
+
+/// The allocation tags of frame `pa`, one byte (0..15) per granule.
+fn read_page_tags(pa: u64, out: &mut [u8; GRANULES]) -> bool {
+    with_tagged_page(pa, |va| unsafe {
+        core::arch::asm!(
+            "2:",
+            "mov x11, xzr",
+            ".inst 0xd960012b", // ldg x11, [x9]
+            "lsr x11, x11, #56",
+            "and x11, x11, #15",
+            "strb w11, [x10], #1",
+            "add x9, x9, #16",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) GRANULES => _, inout("x9") va => _, inout("x10") out.as_mut_ptr() => _, out("x11") _,
+        );
+    })
+}
+
+/// Set the allocation tags of frame `pa` from `tags` (low 4 bits of each byte).
+fn write_page_tags(pa: u64, tags: &[u8; GRANULES]) -> bool {
+    with_tagged_page(pa, |va| unsafe {
+        core::arch::asm!(
+            "2:",
+            "ldrb w11, [x10], #1",
+            "and x11, x11, #15",
+            "lsl x11, x11, #56",
+            ".inst 0xd920092b", // stg x11, [x9]
+            "add x9, x9, #16",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) GRANULES => _, inout("x9") va => _, inout("x10") tags.as_ptr() => _, out("x11") _,
+        );
+    })
+}
+
 impl Vm {
+    /// `KVM_ARM_MTE_COPY_TAGS` (Linux `kvm_vm_ioctl_mte_copy_tags`): bytes of guest memory covered, or -errno when
+    /// nothing was copied.
+    pub(super) fn mte_copy_tags(&self, c: &KvmArmCopyMteTags) -> isize {
+        if !self.mte() || c.reserved != [0; 2] || c.flags & !KVM_ARM_TAGS_FROM_GUEST != 0 { return -22; }
+        if c.length & 0xfff != 0 || c.guest_ipa & 0xfff != 0 || c.length > i32::MAX as u64 { return -22; }
+        let from_guest = c.flags & KVM_ARM_TAGS_FROM_GUEST != 0;
+        let _g = self.slots_lock.lock();
+        // Linux: writing tags under dirty logging would need the page marked dirty, refuse.
+        if !from_guest && { let st = self.slots.lock(); (0..KVM_NR_MEMSLOTS as usize).any(|i| st.get(i).map_or(false, |s| s.logging())) } { return -16; }
+        let (mut ipa, mut left, mut user) = (c.guest_ipa, c.length, c.addr as usize);
+        let mut ret = 0isize;
+        let mut tags = [0u8; GRANULES];
+        while left > 0 {
+            let Some((hva, _)) = self.slots.lock().gpa_to_hva(ipa) else { ret = -14; break };
+            let pin = || sched::with_current_address_space_mut(|as_| as_.pin_user_page(hva as usize, !from_guest)).flatten();
+            let pa = match pin() {
+                Some(pa) => pa,
+                None => {
+                    sched::prefault_user_page(hva as usize);
+                    match pin() { Some(pa) => pa, None => { ret = -14; break } }
+                }
+            };
+            let ok = if from_guest {
+                let ok = if mm::mtetag::is_marked(pa) { read_page_tags(pa as u64, &mut tags) } else { tags = [0; GRANULES]; true };
+                ok && unsafe { ua::copy_to_user(user, tags.as_ptr(), GRANULES) } == 0
+            } else if unsafe { ua::copy_from_user(tags.as_mut_ptr(), user, GRANULES) } != 0 {
+                false
+            } else {
+                mm::mtetag::set_tagged(pa, || write_page_tags(pa as u64, &tags))
+            };
+            mm::vmm::unpin_user_page(pa);
+            if !ok { ret = -14; break; }
+            ipa += 4096;
+            user += GRANULES;
+            left -= 4096;
+        }
+        if left != c.length { (c.length - left) as isize } else { ret }
+    }
+
     pub fn mte(&self) -> bool { self.mte.load(Ordering::Acquire) }
 
     /// `KVM_ENABLE_CAP(KVM_CAP_ARM_MTE)` (Linux `kvm_vm_ioctl_enable_cap`).

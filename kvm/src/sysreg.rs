@@ -108,6 +108,32 @@ const fn build() -> [u64; N_STATIC] {
 }
 static LIST: [u64; N_STATIC] = build();
 
+/// The registers a VM that enabled `KVM_CAP_ARM_MTE` adds (Linux `mte_visibility`).
+pub const MTE_REGS: [u64; 4] = [abi::sys::RGSR_EL1, abi::sys::GCR_EL1, abi::sys::TFSR_EL1, abi::sys::TFSRE0_EL1];
+pub const N_STATIC_MTE: usize = N_STATIC + MTE_REGS.len();
+
+const fn build_mte() -> [u64; N_STATIC_MTE] {
+    let mut l = [0u64; N_STATIC_MTE];
+    let mut i = 0;
+    while i < N_STATIC - 1 {
+        l[i] = LIST[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < MTE_REGS.len() {
+        l[i + j] = MTE_REGS[j];
+        j += 1;
+    }
+    l[N_STATIC_MTE - 1] = LIST[N_STATIC - 1];
+    l
+}
+static LIST_MTE: [u64; N_STATIC_MTE] = build_mte();
+
+/// [`reg_list`] for a vCPU of a VM with `KVM_CAP_ARM_MTE` enabled (`mte`): adds RGSR/GCR/TFSR/TFSRE0.
+pub fn reg_list_for(mte: bool) -> &'static [u64] {
+    if mte { &LIST_MTE } else { &LIST }
+}
+
 /// Core + sysreg + firmware registers, in the order Linux lists them. The
 /// per-level CCSIDR demux entries depend on the host and come from
 /// [`reg_list_full`].

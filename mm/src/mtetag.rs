@@ -36,6 +36,20 @@ pub fn prepare(pa: usize, clear: impl FnOnce() -> bool) -> bool {
     true
 }
 
+/// Run `write` (which sets the frame's tags) serialized with [`prepare`], then mark the frame initialised when it
+/// succeeded (`KVM_ARM_MTE_COPY_TAGS` to the guest, Linux `set_page_mte_tagged`). False when `write` failed.
+pub fn set_tagged(pa: usize, write: impl FnOnce() -> bool) -> bool {
+    let _p = PREP.lock();
+    if !write() { return false; }
+    if is_marked(pa) { return true; }
+    let (c, b) = split(pa);
+    let mut m = MARKS.lock();
+    let e = m.entry(c).or_insert([0; 8]);
+    e[b / 64] |= 1 << (b % 64);
+    NMARKED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// The frames `[pa, pa+len)` are freed: forget their marks.
 pub fn forget(pa: usize, len: usize) {
     if NMARKED.load(Ordering::Relaxed) == 0 || len == 0 { return; }
