@@ -99,6 +99,9 @@
 //!   iwlwifi.tx40=0          (40 MHz link) transmit HT at 20 MHz
 //!   iwlwifi.vht=0           no VHT / 80 MHz on 5 GHz (default: VHT 80 MHz
 //!                           where the AP, the NVM and the SKU allow it)
+//!   iwlwifi.amsdu=0|1       TX A-MSDU: aggregate queued MSDUs of one TID into one QoS data
+//!                           MPDU on HT/VHT links (size per the AP's capabilities, <= 3839;
+//!                           never EAPOL / non-QoS; only while the TX queue is busy)
 //!   iwlwifi.vhttx=0         (80 MHz VHT link) transmit HT40 rates instead of VHT
 //!                           MCS 0-9 x 1-2 streams (default 1; verified on a real
 //!                           VHT80 2x2 link, lane iwl5g 2026-11-21)
@@ -295,6 +298,12 @@ static HT40_24: AtomicBool = AtomicBool::new(true);
 static VHT: AtomicBool = AtomicBool::new(true);
 /// iwlwifi.vhttx (default off): VHT TX rates on a VHT link.
 static VHTTX: AtomicBool = AtomicBool::new(true);
+/// iwlwifi.amsdu: TX A-MSDU aggregation.
+static AMSDU_TX: AtomicBool = AtomicBool::new(AMSDU_DEFAULT);
+const AMSDU_DEFAULT: bool = false;
+/// A-MSDUs sent / MSDUs in them / held-then-flushed singles.
+static AMSDU_SENT: AtomicU32 = AtomicU32::new(0);
+static AMSDU_MSDUS: AtomicU32 = AtomicU32::new(0);
 /// iwlwifi.txmimo=0: two-stream TX off on every band (default: on at both bands).
 static TXMIMO_OFF: AtomicBool = AtomicBool::new(false);
 /// iwlwifi.txpwr=<dBm>|max: send Linux's REDUCE_TX_POWER_CMD (SET_MAC) after the MAC context (-1 = not sent).
@@ -581,6 +590,8 @@ struct Dev {
     last_service_ms: u64,
     /// QoS / HT of the current association (None: legacy or not associated).
     htl: Option<HtLink>,
+    /// The A-MSDU being built (held while the data queue is busy).
+    amsdu: agg::AmsduBuf,
     /// HT operation mode of the tracked BSS's last beacon.
     ht_op_mode: Option<u16>,
     /// RX Block Ack sessions with the AP and their reorder buffers.
@@ -639,6 +650,8 @@ struct HtLink {
     ht40: Option<i8>,
     /// VHT at 80 MHz: the segment's centre channel and the AP's VHT receive streams.
     vht80: Option<(u8, u8)>,
+    /// Largest A-MSDU the AP takes (and the firmware): 0 = none.
+    amsdu_max: u16,
 }
 
 /// Block Ack action frames and BARs.
@@ -747,6 +760,7 @@ impl Dev {
             self.rxs.svc_gap_max_ms = self.rxs.svc_gap_max_ms.max(now - self.last_service_ms);
         }
         self.last_service_ms = now;
+        if !self.amsdu.is_empty() && now.saturating_sub(self.amsdu.since_ms) >= 1 { flush_amsdu(self); }
         let (eth0, notif0, resp0) = (self.rx_eth.len(), self.notifs.len(), self.resps.len());
         self.t.poll_int();
         let mut pkts = Vec::new();
@@ -945,6 +959,7 @@ impl Dev {
         let used = self.t.txq[BSS_QUEUE].as_ref().map_or(0, |t| t.used());
         TXQ_DEPTH.store(used as u32, Ordering::Relaxed);
         QS_DONE_N.fetch_add(1, Ordering::Relaxed);
+        if !self.amsdu.is_empty() && used < 2 { flush_amsdu(self); }
         QS_DONE_SUM.fetch_add(used as u32, Ordering::Relaxed);
         QS_DONE_H[qs_bucket(used)].fetch_add(1, Ordering::Relaxed);
         if used == 0 { QS_DONE_EMPTY.fetch_add(1, Ordering::Relaxed); }
@@ -1047,6 +1062,7 @@ impl Dev {
         self.erp = None;
         self.erp_changed = false;
         self.htl = None;
+        self.amsdu.clear();
         self.ht_op_mode = None;
         self.wmm_new = None;
         self.wmm_updates = 0;
@@ -1457,6 +1473,7 @@ pub fn init(cmdline: &str) {
     HT40_24.store(cmdline_val(cmdline, "iwlwifi.ht40_24") != Some("0"), Ordering::Relaxed);
     VHT.store(cmdline_val(cmdline, "iwlwifi.vht") != Some("0"), Ordering::Relaxed);
     VHTTX.store(cmdline_val(cmdline, "iwlwifi.vhttx") != Some("0"), Ordering::Relaxed);
+    AMSDU_TX.store(match cmdline_val(cmdline, "iwlwifi.amsdu") { Some("1") => true, Some("0") => false, _ => AMSDU_DEFAULT }, Ordering::Relaxed);
     TXMIMO_OFF.store(cmdline_val(cmdline, "iwlwifi.txmimo") == Some("0"), Ordering::Relaxed);
     TXPWR.store(match cmdline_val(cmdline, "iwlwifi.txpwr") { Some("max") => 0, Some(v) => v.parse::<i32>().ok().filter(|&d| d > 0).unwrap_or(-1), None => -1 }, Ordering::Relaxed);
     asc::LQ_FLAGS.store(if cmdline_val(cmdline, "iwlwifi.lqrts") == Some("1") { 1 } else { 0 }, Ordering::Relaxed);
@@ -1578,7 +1595,7 @@ pub fn init(cmdline: &str) {
         async_cmds: Vec::new(), reg: cmd::Regdom::default(), last_txrsp_ms: [0; 2], fail_logged: 0, erp: None, erp_changed: false, notif_dropped: 0,
         guard: None, tkip_group: None, last_service_ms: 0, rxs: RxStats::default(), csumcheck: opts.csumcheck,
         link: None, track: None, bcn: None, bcn_rssi: None,
-        htl: None, ht_op_mode: None, agg: ht::RxAgg::default(), bas: BaStats::default(),
+        htl: None, amsdu: agg::AmsduBuf::default(), ht_op_mode: None, agg: ht::RxAgg::default(), bas: BaStats::default(),
         tagg: TxAgg::new(true), bar_idx: None, agg_queue: false, te: asc::TeTrack::new(), agg_rate: 0, wmm_new: None, wmm_updates: 0,
         fw_stats: None, stats_n: 0, stats_bad_len: None, chain_dbm16: [0; 2],
     });
@@ -2374,12 +2391,64 @@ fn tx_mgmt(frame: &[u8], channel: u8) -> Res<()> {
 
 /// Ethernet frame -> 802.11 data frame to the AP (CCMP once a key is set).
 /// `port_control` marks EAPOL (sent in the clear before the keys exist).
+/// Send an Ethernet frame, aggregating into an A-MSDU while the data queue
+/// is busy (Linux builds A-MSDUs from the TX backlog: an idle queue sends at
+/// once, so latency never grows). A held A-MSDU goes out when it is full,
+/// when the queue drains (`txq_drained`, `service`) or after 1 ms.
 fn tx_data(d: &mut Dev, eth: &[u8], port_control: bool) -> bool {
+    let max = d.htl.map_or(0, |h| h.amsdu_max as usize);
+    let on = AMSDU_TX.load(Ordering::Relaxed) && !port_control && max > 0 && d.agg_queue && d.link.as_ref().map_or(false, |l| l.qos && l.tk.is_some());
+    if !on || !agg::amsdu_eligible(eth) {
+        // Order: whatever is held goes first.
+        if !d.amsdu.is_empty() { flush_amsdu(d); }
+        return tx_frame(d, eth, port_control, None);
+    }
+    let used = d.t.txq[BSS_QUEUE].as_ref().map_or(0, |t| t.used());
+    let now = now_ms();
+    if d.amsdu.is_empty() && used < 2 { return tx_frame(d, eth, false, None); }
+    if !d.amsdu.push(eth, max, now) {
+        if !flush_amsdu(d) { return false; }
+        if !d.amsdu.push(eth, max, now) { return tx_frame(d, eth, false, None); }
+    }
+    if d.amsdu.nearly_full(max) { flush_amsdu(d); }
+    true
+}
+
+/// Send the held A-MSDU (a lone MSDU goes out as a plain MPDU). False and
+/// kept if the queue is full.
+fn flush_amsdu(d: &mut Dev) -> bool {
+    if d.amsdu.is_empty() { return true; }
+    let first = core::mem::take(&mut d.amsdu.first);
+    let body = core::mem::take(&mut d.amsdu.body);
+    let n = d.amsdu.n;
+    d.amsdu.n = 0;
+    let ok = if n == 1 { tx_frame(d, &first, false, None) } else { tx_frame(d, &first, false, Some(&body)) };
+    if ok {
+        if n > 1 { AMSDU_SENT.fetch_add(1, Ordering::Relaxed); AMSDU_MSDUS.fetch_add(n as u32, Ordering::Relaxed); }
+    } else {
+        // Queue full: keep it for the next drain.
+        d.amsdu.first = first; d.amsdu.body = body; d.amsdu.n = n;
+    }
+    ok
+}
+
+/// Send one MSDU (or, with `amsdu`, the A-MSDU body `amsdu` standing for
+/// `eth`'s first frame) as one MPDU on the BSS data queue.
+fn tx_frame(d: &mut Dev, eth: &[u8], port_control: bool, amsdu: Option<&[u8]>) -> bool {
     let l = match d.link.as_mut() { Some(l) => l, None => return false };
-    let mut buf = [0u8; 2400];
-    let n = match wf::ethernet_to_data(eth, &l.bssid, &l.own, if l.qos { Some(asc::TID_BE) } else { None }, &mut buf[..2400 - 8]) {
+    let mut small = [0u8; 2400];
+    let mut big: Vec<u8> = Vec::new();
+    let buf: &mut [u8] = if amsdu.is_some() { big.resize(4200, 0); &mut big } else { &mut small };
+    let cap = buf.len() - 8;
+    let n = match wf::ethernet_to_data(eth, &l.bssid, &l.own, if l.qos { Some(asc::TID_BE) } else { None }, &mut buf[..cap]) {
         Some(n) => n,
         None => return false,
+    };
+    let n = match amsdu {
+        // QoS Control: A-MSDU present; the body replaces the one MSDU.
+        Some(b) if l.qos && n >= 26 + 8 && 26 + b.len() <= cap => { buf[24] |= agg::QOS_AMSDU_PRESENT; buf[26..26 + b.len()].copy_from_slice(b); 26 + b.len() }
+        Some(_) => return false,
+        None => n,
     };
     let hl = if l.qos { 26 } else { 24 };
     let used = d.t.txq[BSS_QUEUE].as_ref().map_or(0, |t| t.used());
@@ -2393,7 +2462,7 @@ fn tx_data(d: &mut Dev, eth: &[u8], port_control: bool) -> bool {
         QS_REFILL_SUM_US.fetch_add(us, Ordering::Relaxed);
         QS_REFILL_MAX_US.fetch_max(us as u32, Ordering::Relaxed);
     }
-    if used >= txq_cap() && !port_control && wf::is_pure_tcp_ack(eth) {
+    if used >= txq_cap() && !port_control && amsdu.is_none() && wf::is_pure_tcp_ack(eth) {
         d.txs.on_enqueue(Err(EnqFail::Capped));
         return false;
     }
@@ -2811,6 +2880,7 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
             ht_prot: use_ht && ht_op.map_or(false, |o| o.needs_ht_prot(wide.is_some())), op_mode: op,
             wmm_count: wmm.map_or(0, |w| w.set_count()), ht_rates: false, ht40: wide,
             vht80: if wide.is_some() { vht80.zip(rht.vht_cap).map(|(c, v)| (c, v.rx_streams().max(1))) } else { None },
+            amsdu_max: if use_ht { agg::amsdu_max_len(ap_ht.map(|c| c.cap), if wide.is_some() && vht80.is_some() { rht.vht_cap.map(|v| v.cap) } else { None }) as u16 } else { 0 },
         });
     }
     ilog!("associated: AID {}, AP capability {:#06x}; {}", aid, resp.capability,
@@ -3995,6 +4065,7 @@ fn tx_lines(out: &mut String) {
     d.txs.detail(out);
     let _ = writeln!(out, "tx_hold: now {} episodes {} (stack held at {} queued frames, cap {})", TX_HELD.load(Ordering::Relaxed),
                      TX_HOLDS.load(Ordering::Relaxed), TXQ_HIGH_V.load(Ordering::Relaxed), txq_cap());
+    let _ = writeln!(out, "tx_amsdu: {} (max {}) sent {} msdus {}", if AMSDU_TX.load(Ordering::Relaxed) { "on" } else { "off" }, d.htl.map_or(0, |h| h.amsdu_max), AMSDU_SENT.load(Ordering::Relaxed), AMSDU_MSDUS.load(Ordering::Relaxed));
     let _ = writeln!(out, "{}", qs_feed_line());
     let _ = writeln!(out, "tx_queues: {}", queue_line(d, now));
     match d.rc.as_ref() {

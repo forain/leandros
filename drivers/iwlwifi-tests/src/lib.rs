@@ -34,6 +34,8 @@ pub mod iwl_agg;
 #[cfg(test)]
 mod agg_tests;
 #[cfg(test)]
+mod amsdu_tests;
+#[cfg(test)]
 mod ht40_tests;
 #[cfg(test)]
 mod vht_tests;
