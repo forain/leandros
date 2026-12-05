@@ -1,0 +1,13 @@
+# Host unit tests for drivers/src/iostats.rs (the /proc/diskstats counters).
+#
+#   cd drivers/iostats-tests && cargo test
+[package]
+name = "iostats-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

@@ -15,17 +15,26 @@ fn act() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     crate::pi5_board::act_activity();
 }
+/// `/proc/diskstats` counters, same struct and semantics as the generic
+/// `blkdev` (counted on success, 512-byte sectors).
+static IO_STATS: crate::iostats::IoStats<8> = crate::iostats::IoStats::new();
+#[inline]
+fn counted(dev_idx: usize, write: bool, bytes: usize, ok: bool) -> bool {
+    if ok { IO_STATS.account(dev_idx, write, bytes); }
+    ok
+}
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; SD_BLOCK]) -> bool {
     act();
-    crate::sdhci::read_block(dev_idx, blk, buf)
+    counted(dev_idx, false, SD_BLOCK, crate::sdhci::read_block(dev_idx, blk, buf))
 }
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     act();
-    crate::sdhci::read_blocks(dev_idx, blk, buf)
+    let n = buf.len();
+    counted(dev_idx, false, n, crate::sdhci::read_blocks(dev_idx, blk, buf))
 }
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     act();
-    crate::sdhci::write_block(dev_idx, blk, buf)
+    counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
     is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
@@ -154,7 +163,7 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     const BS: usize = 4096;
     if buf.is_empty() || buf.len() % BS != 0 { return false; }
     act();
-    crate::sdhci::write_blocks(dev_idx, blk, buf)
+    counted(dev_idx, true, buf.len(), crate::sdhci::write_blocks(dev_idx, blk, buf))
 }
 
 /// Nothing is ever unplugged on this build (see `remove_disk`).
@@ -228,6 +237,5 @@ pub fn part_del(_disk: usize, _pno: u32) -> bool { false }
 pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
 pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
 
-/// `[read ios, read sectors, write ios, write sectors]`; the compile-time SD
-/// path keeps no per-device counters, so `/proc/diskstats` shows zeros.
-pub fn io_stats(_dev_idx: usize) -> [u64; 4] { [0; 4] }
+/// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
+pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
