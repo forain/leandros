@@ -239,9 +239,14 @@ el2_drop_to_el1:
 
 el2_drop_nvhe_regs:
     // 1. HCR_EL2 = RW first: clears E2H/TGE a VHE parent left set, so every
-    //    write below uses the nVHE register layouts.
+    //    write below uses the nVHE register layouts.  Without FEAT_E2H0
+    //    (ID_AA64MMFR4_EL1.E2H0 [27:24] negative) E2H is RES1: write it as 1.
     movz    x4, #0x8000, lsl #16
-    msr     hcr_el2, x4
+    mrs     x6, S3_0_C0_C7_4        // ID_AA64MMFR4_EL1 (RES0 on older CPUs)
+    tbz     x6, #27, 5f
+    mov     x6, #1
+    orr     x4, x4, x6, lsl #34     // HCR_EL2.E2H
+5:  msr     hcr_el2, x4
     isb
     // 2. SCTLR_EL2: RES1, M=C=I=0, EE=0, WXN=0.
     movz    x4, #0x0830

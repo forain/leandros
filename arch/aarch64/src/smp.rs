@@ -267,7 +267,11 @@ aarch64_ap_entry:
     // The fixed drop sequence of the EL2 stub design; identical to the BSP's
     // (kernel/src/entry_aarch64.s). PSCI hands APs over with the MMU off.
     movz  x4, #0x8000, lsl #16    // HCR_EL2 = RW first: clears E2H/TGE
-    msr   hcr_el2, x4
+    mrs   x6, S3_0_C0_C7_4        // ID_AA64MMFR4_EL1.E2H0 negative: E2H RES1
+    tbz   x6, #27, 5f
+    mov   x6, #1
+    orr   x4, x4, x6, lsl #34     // HCR_EL2.E2H
+5:  msr   hcr_el2, x4
     isb
     movz  x4, #0x0830             // SCTLR_EL2: RES1, M=C=I=0
     movk  x4, #0x30c5, lsl #16
