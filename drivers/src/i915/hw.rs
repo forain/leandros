@@ -1644,8 +1644,9 @@ pub fn plane_offset_align(_t: Tiling) -> u32 { 4096 }
 /// of the skl CCS formats); the aux plane is itself Y-tiled, 128 B x 32 rows.
 pub const CCS_HSUB: u32 = 8;
 pub const CCS_VSUB: u32 = 16;
-/// Widest plane CCS is accepted at: above it Display WA #0531 (8 tile stride)
-/// and WA #1125 (minimum DDB) apply; neither is implemented.
+/// Widest plane CCS is accepted at: above it Display WA #0531 (the main stride
+/// must be 4 tile aligned) applies, which is not implemented here; the layout
+/// check refuses it. (WA #1125 is a level-0 watermark rule, in `ddb`.)
 pub const CCS_MAX_WIDTH: u32 = 3840;
 
 /// skl_plane_has_ccs for gen9 (KBL, not GLK): the primary plane and sprite 0
@@ -1678,6 +1679,20 @@ pub fn ccs_check_layout(width: u32, height: u32, pitch0: u32, off0: u32, pitch1:
     if (off1 as u64) < off0 as u64 + fb_bytes(pitch0, height, Tiling::Y) { return Err("aux plane overlaps the main surface"); }
     Ok(())
 }
+
+/// I915_FORMAT_MOD_Y_TILED_CCS (fourcc_mod_code(INTEL, 4)).
+pub const MOD_Y_TILED_CCS: u64 = 0x0100_0000_0000_0004;
+
+/// ADDFB2 plane 1 (handle, pitch, offset) as the framebuffer request carries
+/// it: only meaningful with DRM_MODE_FB_MODIFIERS, else zero (older callers
+/// leave the fields unset).
+pub fn fb2_plane1(has_modifiers: bool, handle: u32, pitch: u32, offset: u32) -> (u32, u32, u32) {
+    if has_modifiers { (handle, pitch, offset) } else { (0, 0, 0) }
+}
+
+/// Is `modifier` listed in IN_FORMATS of a plane: CCS only where
+/// skl_plane_has_ccs (`no_ccs`: pipe C).
+pub fn modifier_listed(modifier: u64, no_ccs: bool) -> bool { !(no_ccs && modifier == MOD_Y_TILED_CCS) }
 
 /// PLANE_AUX_DIST of a CCS flip: distance from the main surface to the aux
 /// surface (4 KiB aligned, so bits 31:12) | aux stride in 128 B units.
