@@ -170,6 +170,12 @@ const fn clr(v: u64, hi: u32, lo: u32) -> u64 {
 /// Hide from the guest everything we do not virtualise. `id` is a ONE_REG id
 /// or just the 16-bit sysreg encoding; `host_val` the raw host value.
 pub fn sanitize_id(id: u64, host_val: u64) -> u64 {
+    sanitize_id_mte(id, host_val, false)
+}
+
+/// [`sanitize_id`] for a VM that enabled `KVM_CAP_ARM_MTE`: ID_AA64PFR1_EL1.MTE (bits 11:8) shows the host's level
+/// (Linux keeps it, `kvm_has_mte`); MTE_frac and MTEX stay hidden.
+pub fn sanitize_id_mte(id: u64, host_val: u64, mte: bool) -> u64 {
     let enc = id & 0xffff;
     let crm = ((enc >> 3) & 0xf) as u8;
     let op2 = (enc & 7) as u8;
@@ -187,7 +193,7 @@ pub fn sanitize_id(id: u64, host_val: u64) -> u64 {
         }
         // ID_AA64PFR1: no MTE, MPAM_frac, RAS_frac, SME, NMI, GCS, THE, MTEX, PFAR.
         (4, 1) => {
-            v = clr(v, 11, 8);
+            if !mte || (v >> 8) & 0xf < 2 { v = clr(v, 11, 8); }
             v = clr(v, 19, 12);
             v = clr(v, 27, 24);
             v = clr(v, 63, 36);
@@ -245,12 +251,12 @@ pub fn sanitize_id(id: u64, host_val: u64) -> u64 {
     v
 }
 
-fn id_value(host: &HostRegs, op1: u8, crn: u8, crm: u8, op2: u8) -> Option<u64> {
+fn id_value(host: &HostRegs, mte: bool, op1: u8, crn: u8, crm: u8, op2: u8) -> Option<u64> {
     if !is_id_reg(3, op1, crn, crm) {
         return None;
     }
     let enc = abi::sysreg_enc(3, 0, 0, crm as u64, op2 as u64);
-    Some(sanitize_id(enc, host.id[crm as usize][op2 as usize]))
+    Some(sanitize_id_mte(enc, host.id[crm as usize][op2 as usize], mte))
 }
 
 // ------------------------------------------------------------- core regs
@@ -337,6 +343,10 @@ fn sys_get(hw: &VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8)) -> Result<u64, i32> 
         sys::CSSELR_EL1 => e.csselr,
         sys::CNTKCTL_EL1 => e.cntkctl,
         sys::MDSCR_EL1 => e.mdscr,
+        sys::GCR_EL1 if hw.mte.en != 0 => hw.mte.gcr,
+        sys::RGSR_EL1 if hw.mte.en != 0 => hw.mte.rgsr,
+        sys::TFSR_EL1 if hw.mte.en != 0 => hw.mte.tfsr,
+        sys::TFSRE0_EL1 if hw.mte.en != 0 => hw.mte.tfsre0,
         sys::MPIDR_EL1 => hw.vmpidr,
         // ISTATUS is computed, never stored (Linux read_timer_ctl)
         sys::TIMER_CTL => {
@@ -352,7 +362,7 @@ fn sys_get(hw: &VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8)) -> Result<u64, i32> 
         _ => {
             let (op0, op1, crn, crm, op2) = enc;
             if op0 == 3 && op1 == 0 && crn == 0 && crm >= 1 && crm <= 7 {
-                return Ok(id_value(&hw.host, op1, crn, crm, op2).unwrap_or(0));
+                return Ok(id_value(&hw.host, hw.mte.en != 0, op1, crn, crm, op2).unwrap_or(0));
             }
             return Err(ENOENT);
         }
@@ -382,6 +392,10 @@ fn sys_set(hw: &mut VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8), v: u64) -> Resul
         sys::CSSELR_EL1 => hw.el1.csselr = v,
         sys::CNTKCTL_EL1 => hw.el1.cntkctl = v,
         sys::MDSCR_EL1 => hw.el1.mdscr = v,
+        sys::GCR_EL1 if hw.mte.en != 0 => hw.mte.gcr = v,
+        sys::RGSR_EL1 if hw.mte.en != 0 => hw.mte.rgsr = v,
+        sys::TFSR_EL1 if hw.mte.en != 0 => hw.mte.tfsr = v,
+        sys::TFSRE0_EL1 if hw.mte.en != 0 => hw.mte.tfsre0 = v,
         // MPIDR is fixed by the vcpu id; a set must write the same value.
         sys::MPIDR_EL1 => {
             if v != hw.vmpidr {
@@ -398,7 +412,7 @@ fn sys_set(hw: &mut VcpuHw, id: u64, enc: (u8, u8, u8, u8, u8), v: u64) -> Resul
         _ => {
             if op0 == 3 && op1 == 0 && crn == 0 && (1..=7).contains(&crm) {
                 // ID registers are read-only; a set must equal the sanitised value.
-                return if id_value(&hw.host, op1, crn, crm, op2) == Some(v) { Ok(()) } else { Err(EINVAL) };
+                return if id_value(&hw.host, hw.mte.en != 0, op1, crn, crm, op2) == Some(v) { Ok(()) } else { Err(EINVAL) };
             }
             return Err(ENOENT);
         }
@@ -492,7 +506,7 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
             sys_set(hw, id, e5, wval).ok().map(|_| 0)
         }
     } else if is_id_reg(op0, op1, crn, crm) {
-        if read { id_value(&hw.host, op1, crn, crm, op2) } else { None }
+        if read { id_value(&hw.host, hw.mte.en != 0, op1, crn, crm, op2) } else { None }
     } else if e5 == (3, 3, 0, 0, 1) {
         // CTR_EL0
         if read { Some(hw.host.ctr) } else { None }

@@ -88,6 +88,18 @@ pub struct IchState {
     pub ap1r: [u64; 4],
 }
 
+/// Per-vCPU MTE state, switched only when `en != 0` (Linux: GCR_EL1, RGSR_EL1, TFSR_EL1, TFSRE0_EL1).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct MteRegs {
+    pub gcr: u64,
+    pub rgsr: u64,
+    pub tfsr: u64,
+    pub tfsre0: u64,
+    /// 1 when the VM enabled `KVM_CAP_ARM_MTE` (HCR_EL2.ATA is set on every entry, the ID register shows MTE).
+    pub en: u64,
+}
+
 /// Everything the switch loads into / saves from the CPU for one vCPU.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -103,6 +115,8 @@ pub struct VcpuHw {
     pub vmpidr: u64,
     pub cntvoff: u64,
     pub vtcr: u64,
+    /// MTE guest state (offset 1096, switch.s `HW_MTE`); `en == 0` for a guest without `KVM_CAP_ARM_MTE`.
+    pub mte: MteRegs,
     pub ich: IchState,
     pub host: HostRegs,
 }
@@ -147,6 +161,9 @@ pub const HCR_TSW: u64 = 1 << 22;
 pub const HCR_RW: u64 = 1 << 31;
 pub const HCR_E2H: u64 = 1 << 34;
 pub const HCR_APK: u64 = 1 << 40;
+/// HCR_EL2.ATA: allocation-tag access (FEAT_MTE2) for EL1/EL0; clear it and the MTE registers and tag
+/// instructions trap / are NOPs. Set only for a VM that enabled `KVM_CAP_ARM_MTE`.
+pub const HCR_ATA: u64 = 1 << 56;
 pub const HCR_API: u64 = 1 << 41;
 
 /// Plan section 3 guest HCR_EL2 (TGE=0).
@@ -175,6 +192,7 @@ impl VcpuHw {
         VcpuHw {
             gp: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, pstate: RESET_PSTATE, el1,
             hcr: 0, vttbr: 0, vmpidr: 0x8000_0000 | (id as u64 & 0xff), cntvoff: 0, vtcr: 0,
+            mte: MteRegs { gcr: 0, rgsr: 0, tfsr: 0, tfsre0: 0, en: 0 },
             ich: IchState { hcr: 0, vmcr: 0, elrsr: 0, lr: [0; 16], ap0r: [0; 4], ap1r: [0; 4] },
             host,
         }

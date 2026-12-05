@@ -232,10 +232,18 @@ unsafe fn vcpu_create(vm: c_int, id: usize, run_len: usize, power_off: bool) -> 
 /// VM with 64 KiB of RAM at RAM_GPA (slot 0) holding `code`, vCPU 0 at pc=RAM_GPA, PSTATE=EL1h.
 unsafe fn setup(name: &[u8], kvm: c_int, code: &[u32]) -> Option<Ctx> { setup_ring(name, kvm, code, 0, false) }
 
+/// `setup_ring` enables KVM_CAP_ARM_MTE right after KVM_CREATE_VM while this is set (excmte).
+static mut WANT_MTE: bool = false;
+const CAP_ARM_MTE: usize = 205;
+
 /// `setup` with a dirty ring of `ring_bytes` per vCPU (0 = none) and, with `bitmap`, WITH_BITMAP.
 unsafe fn setup_ring(name: &[u8], kvm: c_int, code: &[u32], ring_bytes: u64, bitmap: bool) -> Option<Ctx> {
     let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
     if vm < 0 { fail(name, b"CREATE_VM errno", errno() as u64); return None; }
+    if WANT_MTE {
+        let cap = EnableCap { cap: CAP_ARM_MTE as u32, flags: 0, args: [0; 4], pad: [0; 64] };
+        if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { fail(name, b"ENABLE_CAP(ARM_MTE) errno", errno() as u64); return None; }
+    }
     if ring_bytes != 0 {
         let cap = EnableCap { cap: CAP_DIRTY_LOG_RING_ACQ_REL as u32, flags: 0, args: [ring_bytes, 0, 0, 0], pad: [0; 64] };
         if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { fail(name, b"ENABLE_CAP(DIRTY_LOG_RING_ACQ_REL) errno", errno() as u64); return None; }
@@ -2140,8 +2148,93 @@ unsafe fn ph_s1ptwro() -> bool {
     a && b
 }
 
+// ---- excmte: guest MTE (KVM_CAP_ARM_MTE) -------------------------------------------------------------------
+const REG_GCR_EL1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (1 << 7) | (0 << 3) | 6;
+const REG_ID_AA64PFR1: u64 = REG_U64 | (0x0013 << 16) | (3 << 14) | (0 << 11) | (0 << 7) | (4 << 3) | 1;
+
+unsafe fn ph_excmte() -> bool {
+    let n = b"excmte";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_ARM_MTE) <= 0 {
+        return skip(n, b"host has no MTE (needs QEMU -machine virt,mte=on and -cpu max: runtests --suite kvmmte)");
+    }
+    let capc = |flags: u32| EnableCap { cap: CAP_ARM_MTE as u32, flags, args: [0; 4], pad: [0; 64] };
+    // (1) Linux rules: flags must be 0; once a vCPU exists the cap is EINVAL. A VM without the cap hides MTE and
+    // has no MTE registers.
+    let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    if ioctl(vm, KVM_ENABLE_CAP, &capc(1) as *const EnableCap) != -1 || errno() != EINVAL { return fail(n, b"ENABLE_CAP(ARM_MTE, flags=1) (want EINVAL)", errno() as u64); }
+    let run_len = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0usize);
+    let Some((vcpu, _)) = vcpu_create(vm, 0, run_len as usize, true) else { return fail(n, b"vcpu create errno", errno() as u64); };
+    if ioctl(vm, KVM_ENABLE_CAP, &capc(0) as *const EnableCap) != -1 || errno() != EINVAL { return fail(n, b"ENABLE_CAP(ARM_MTE) after vCPU creation (want EINVAL)", errno() as u64); }
+    let Some(pfr1) = get_u64(vcpu, REG_ID_AA64PFR1) else { return fail(n, b"GET ID_AA64PFR1 errno", errno() as u64); };
+    if !want(n, b"ID_AA64PFR1.MTE without the cap (want 0)", (pfr1 >> 8) & 0xf, 0) { return false; }
+    let mut v = 0u64;
+    if get_one(vcpu, REG_GCR_EL1, &mut v as *mut u64 as *mut u8) != -1 || errno() != ENOENT { return fail(n, b"GET GCR_EL1 without the cap (want ENOENT)", errno() as u64); }
+    close(vcpu); close(vm);
+    // (2) With the cap: a file-backed memslot is refused (Linux: not VM_MTE_ALLOWED).
+    WANT_MTE = true;
+    let c = setup(n, kvm, &blob::S1PTWRO_PRE);
+    WANT_MTE = false;
+    let Some(c) = c else { return false; };
+    let Some(pfr1) = get_u64(c.vcpu, REG_ID_AA64PFR1) else { return fail(n, b"GET ID_AA64PFR1 (MTE VM) errno", errno() as u64); };
+    if (pfr1 >> 8) & 0xf < 2 { return fail(n, b"ID_AA64PFR1.MTE with the cap (want >= 2)", (pfr1 >> 8) & 0xf); }
+    let fd = open(b"/bin/kvmtest\0".as_ptr(), 0);
+    if fd >= 0 {
+        let f = mmap(null_mut(), 0x1000, 3, 2 /* MAP_PRIVATE */, fd, 0);
+        if f as isize != -1 {
+            let rg = MemRegion { slot: 5, flags: 0, gpa: 0x5000_0000, size: 0x1000, hva: f as u64 };
+            if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != -1 || errno() != EINVAL {
+                return fail(n, b"file-backed memslot on an MTE VM (want EINVAL)", errno() as u64);
+            }
+        }
+    }
+    // (3) The guest: tag a granule, matching access, tag check fault, TCO suppression, injected UNDEF sets TCO.
+    let attr_ram = (1u64 << 2) | (3 << 8);
+    put_desc(&c, TABLE_OFF, 0, (RAM_GPA + 0x9000) | 3);
+    put_desc(&c, TABLE_OFF, 1, (RAM_GPA + 0xa000) | 3);
+    put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54));
+    put_desc(&c, 0xa000, 0, RAM_GPA | 1 | attr_ram | (1 << 10));
+    put_words(c.ram.add(0x1200), &blob::EXCMTE_VEC);
+    put_words(c.ram.add(0x2000), &blob::EXCMTE);
+    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32) | (1u64 << 37); // 39-bit VA, TBI0
+    // MAIR attr 1 = 0xf0 (Normal, Tagged); attr 0 = Device-nGnRnE
+    for (r, val) in [(core_x(1), 0xf000u64), (core_x(2), tcr), (core_x(3), RAM_GPA + TABLE_OFF as u64), (core_x(5), RAM_GPA + 0x2000), (core_x(6), RAM_GPA + 0x1000)] {
+        if !set_u64(c.vcpu, r, val) { return fail(n, b"set x1..x6 errno", errno() as u64); }
+    }
+    let Some(v) = expect_mmio(n, &c, b"ID_AA64PFR1.MTE seen by the guest", MMIO_GPA, true, 4) else { return false; };
+    if v < 2 { return fail(n, b"guest ID_AA64PFR1.MTE (want >= 2)", v); }
+    let Some(v) = expect_mmio(n, &c, b"matching tag access", MMIO_GPA + 4, true, 4) else { return false; };
+    if !want(n, b"match report", v, 0x11) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"tag check fault ESR", MMIO_GPA + 8, true, 4) else { return false; };
+    if !want(n, b"ESR_EL1 EC (want 0x25 data abort, same EL)", (v >> 26) & 0x3f, 0x25) { return false; }
+    if !want(n, b"ESR_EL1 DFSC (want 0x11 synchronous tag check fault)", v & 0x3f, 0x11) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"PSTATE.TCO in the tag fault handler", MMIO_GPA + 16, true, 4) else { return false; };
+    if !want(n, b"PSTATE.TCO after the tag check fault (want 1)", v, 1) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"TCO-suppressed mismatch", MMIO_GPA + 12, true, 4) else { return false; };
+    if !want(n, b"suppressed report (a mismatched access under TCO must not fault)", v, 0x22) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"injected UNDEF ESR", MMIO_GPA + 8, true, 4) else { return false; };
+    if !want(n, b"ESR_EL1 of the injected UNDEF (want EC=0 IL=1)", v, 0x0200_0000) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"PSTATE.TCO in the UNDEF handler", MMIO_GPA + 16, true, 4) else { return false; };
+    if !want(n, b"PSTATE.TCO on a hypervisor-injected exception (want 1)", v, 1) { return false; }
+    let Some(v) = expect_mmio(n, &c, b"done", MMIO_GPA + 20, true, 4) else { return false; };
+    if !want(n, b"done report", v, 0x5a) { return false; }
+    let Some(g) = get_u64(c.vcpu, REG_GCR_EL1) else { return fail(n, b"GET GCR_EL1 errno", errno() as u64); };
+    if !want(n, b"GCR_EL1 written by the guest, read back through ONE_REG", g, 0x102) { return false; }
+    // (4) Tags belong to the frame: unmap the tagged page from stage 2 (mm invalidate hook through mprotect)
+    // and let the guest fault it back in on the SAME host frame; its tag must survive (no re-clear).
+    let Some(_) = expect_mmio(n, &c, b"re-pin sync", MMIO_GPA + 24, true, 4) else { return false; };
+    for prot in [1, 3] {
+        if mprotect(c.ram.add(0xc000) as *mut c_void, 0x1000, prot) != 0 { return fail(n, b"mprotect errno", errno() as u64); }
+    }
+    let Some(v) = expect_mmio(n, &c, b"matching access after a same-frame re-pin (a tag check fault would exit at +8)", MMIO_GPA + 28, true, 4) else { return false; };
+    if !want(n, b"re-pin report", v, 0x66) { return false; }
+    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin; file-backed slot EINVAL; no-cap VM hides MTE")
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 34] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 35] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
@@ -2149,6 +2242,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 34] = [
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
+    (b"excmte", ph_excmte),
 ];
 
 unsafe fn cstr_eq(p: *const u8, s: &[u8]) -> bool {

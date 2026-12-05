@@ -225,6 +225,7 @@ impl Vm {
                 drop(g);
                 0
             }
+            cap::KVM_CAP_ARM_MTE => self.enable_mte(c),
             _ => -22,
         }
     }

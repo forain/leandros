@@ -735,6 +735,7 @@ pub fn free(addr: usize, order: usize) {
         }
         if overlaps_reserved(addr, size) { report_bad_free(addr, order, b"reserved", loc); return; }
     }
+    crate::mtetag::forget(addr, PAGE_SIZE << order);
     let mut lists = FREE_LISTS.lock();
     if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
         drop(lists);

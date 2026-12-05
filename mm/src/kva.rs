@@ -53,6 +53,8 @@ pub enum CacheMode {
     /// Normal cached memory (RAM, e.g. scattered DMA pages on coherent
     /// platforms).
     WriteBack = 2,
+    /// Normal cached memory with the MTE Tagged attribute (aarch64 MAIR index 4; same as WriteBack elsewhere).
+    Tagged = 3,
 }
 
 impl CacheMode {
@@ -62,10 +64,11 @@ impl CacheMode {
             CacheMode::Uncached => base | PageFlags::MMIO | PageFlags::NOCACHE,
             CacheMode::WriteCombining => base | PageFlags::WRITECOMBINE,
             CacheMode::WriteBack => base,
+            CacheMode::Tagged => base | PageFlags::TAGGED,
         }
     }
     pub fn from_u32(v: u32) -> CacheMode {
-        match v { 1 => CacheMode::WriteCombining, 2 => CacheMode::WriteBack, _ => CacheMode::Uncached }
+        match v { 1 => CacheMode::WriteCombining, 2 => CacheMode::WriteBack, 3 => CacheMode::Tagged, _ => CacheMode::Uncached }
     }
 }
 

@@ -47,6 +47,8 @@ pub struct Vm {
     /// KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: GET/CLEAR_DIRTY_LOG stay usable next to the ring.
     pub ring_bitmap: AtomicBool,
     pub dstats: dirty::Stats,
+    /// `KVM_CAP_ARM_MTE` enabled (`mte.rs`).
+    pub mte: AtomicBool,
     pub s2: Mutex<Stage2<KFrames>>,
     pub vmid: Mutex<VmidSlot>,
     pub vttbr: AtomicU64,
@@ -144,7 +146,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), s2: Mutex::new(s2), vmid: Mutex::new(slot),
+        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2), vmid: Mutex::new(slot),
         vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });

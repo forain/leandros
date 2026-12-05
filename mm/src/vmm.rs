@@ -2876,6 +2876,15 @@ impl AddressSpace {
         Some(phys)
     }
 
+    /// KVM_CAP_ARM_MTE: Linux `VM_MTE_ALLOWED` for the VMA of `va` (anonymous, shared anonymous, tmpfs/memfd;
+    /// not a file or device mapping). None: no VMA there.
+    pub fn vma_mte_allowed(&self, va: usize) -> Option<bool> {
+        self.find(va).map(|r| r.file_cap == 0 || r.vmo != 0)
+    }
+
+    /// End (exclusive) of the VMA containing `va`.
+    pub fn vma_end(&self, va: usize) -> Option<usize> { self.find(va).map(|r| r.end) }
+
     /// `madvise(MADV_DONTFORK / MADV_DOFORK)` over `[addr, addr+len)`. Returns 0, or a
     /// negative errno: -ENOMEM if part of the range is unmapped (the mapped parts are still
     /// updated, as Linux) or the region table is full, -EINVAL if the range cuts a device

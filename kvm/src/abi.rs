@@ -679,6 +679,11 @@ pub mod sys {
     pub const CSSELR_EL1: u64 = sysreg(3, 2, 0, 0, 0);
     pub const CNTKCTL_EL1: u64 = sysreg(3, 0, 14, 1, 0);
     pub const MDSCR_EL1: u64 = sysreg(2, 0, 0, 2, 2);
+    // MTE (valid ONE_REGs only for a VM that enabled KVM_CAP_ARM_MTE; not in the static reg list).
+    pub const GCR_EL1: u64 = sysreg(3, 0, 1, 0, 6);
+    pub const RGSR_EL1: u64 = sysreg(3, 0, 1, 0, 5);
+    pub const TFSR_EL1: u64 = sysreg(3, 0, 5, 6, 0);
+    pub const TFSRE0_EL1: u64 = sysreg(3, 0, 5, 6, 1);
     pub const MPIDR_EL1: u64 = sysreg(3, 0, 0, 0, 5);
     // Timer registers. NOTE: the UAPI encodes CNT and CVAL swapped relative to
     // the architectural CNTV_*/CNTP_* names; reproduced verbatim.

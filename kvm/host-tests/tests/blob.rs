@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn encode(asm: &str) -> Option<u32> {
-    let mut c = Command::new("llvm-mc").args(["-triple=aarch64", "-show-encoding"])
+    let mut c = Command::new("llvm-mc").args(["-triple=aarch64", "-mattr=+mte", "-show-encoding"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     c.stdin.take()?.write_all(format!("{asm}\n").as_bytes()).ok()?;
     let out = String::from_utf8(c.wait_with_output().ok()?.stdout).ok()?;

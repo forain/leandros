@@ -36,3 +36,10 @@ fn dabt_esr_ec_by_mode() {
     assert_eq!(dabt_esr(0), (0x24 << 26) | (1 << 25) | 0x10);
     assert_eq!(dabt_esr(5), (0x25 << 26) | (1 << 25) | 0x10);
 }
+
+#[test]
+fn tco_set_on_entry_for_an_mte_guest_only() {
+    assert_eq!(exception_pstate(0, SCTLR_SPAN) & PSR_TCO, 0);
+    assert_eq!(exception_pstate_mte(0, SCTLR_SPAN, false) & PSR_TCO, 0);
+    assert_eq!(exception_pstate_mte(0, SCTLR_SPAN, true), PSR_MODE_EL1H | PSR_DAIF | PSR_TCO);
+}

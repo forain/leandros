@@ -42,7 +42,8 @@ Options:
                              kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM, incl. a Limine E2H-drop first boot (case L); needs BUILD_KVM_SIBLING=1 build)
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
-                             kvmgate  meta: kvm + kvmv2 + kvmvhe, each in its own runtests process (they set process-wide env), up to
+                             kvmmte   kvmtest excmte alone (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
+                             kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
@@ -595,6 +596,7 @@ SUITES = {
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
     "kvm": ["/bin/kvmtest all"],
+    "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
     "kvmgate": [],  # meta-suite, see KVMGATE / run_meta (kvmcfgq)
     "kvmv2": ["/bin/kvmtest all"],
     # lane el2drop: a NON-KVM kernel entered at EL2 with E2H=1 + MMU on (Limine + virtualization=on) must boot and drop to EL1.
@@ -1215,8 +1217,8 @@ def partition(cmds, k, dur):
 
 
 # kvmcfgq: suites that need a CONFIG_KVM=y kernel, and the merge-queue KVM gate (one runtests process each).
-KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig"}
-KVMGATE = ["kvm", "kvmv2", "kvmvhe"]
+KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig"}
+KVMGATE = ["kvm", "kvmv2", "kvmmte", "kvmvhe"]
 
 
 def kernel_has(arch, sym):
@@ -1457,7 +1459,7 @@ def main(argv):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
-    if "kvm" in suites or "kvmv2" in suites:
+    if "kvm" in suites or "kvmv2" in suites or "kvmmte" in suites:
         # EL2 for the guest kernel exists only under TCG (virtualization=on); HVF/KVM
         # hosts SKIP (A76 has no FEAT_NV, so nested KVM is unavailable there too).
         _fl = driver._accel_flags(arch, mode) if arch == "aarch64" else []
@@ -1465,6 +1467,8 @@ def main(argv):
             print("SKIP kvm suites: need aarch64 under TCG (virtualization=on)")
             return 0
         os.environ["LEANDROS_VIRT"] = "1"  # driver.py: virt,virtualization=on + -cpu cortex-a76
+        if "kvmmte" in suites:
+            os.environ["LEANDROS_VIRT_MTE"] = "1"  # driver.py: ,mte=on and -cpu max (MTE) instead of cortex-a76
         if "kvmv2" in suites:
             os.environ["LEANDROS_GIC"] = "2"  # GICv2 virt machine (Pi 5 shape)
     if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and not kernel_has(arch, "KVM"):
