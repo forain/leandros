@@ -559,10 +559,13 @@ mod hw {
         q.set_cur_pt(cur);
     }
 
+    /// `v3d.ctxstat=1` enables the periodic `[v3d] ctx` line (counters are in GET_PARAM 17..21).
+    static CTXSTAT: AtomicBool = AtomicBool::new(false);
     static LAST_STAT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static LAST_STAT_SW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    /// One `[v3d] ctx` line per minute while switching happens.
+    /// One `[v3d] ctx` line per minute while switching happens (only with `v3d.ctxstat=1`).
     fn stats_line() {
+        if !CTXSTAT.load(Ordering::Relaxed) { return; }
         let now = sched::monotonic_ns();
         let last = LAST_STAT_NS.load(Ordering::Relaxed);
         if now.wrapping_sub(last) < 60_000_000_000 { return; }
@@ -642,6 +645,7 @@ mod hw {
         VER.store(ver, Ordering::Relaxed);
         QUEUE.lock().reserve();
         if cmdline.split_ascii_whitespace().any(|t| t == "v3d.sweep=0") { SWEEP.store(false, Ordering::Relaxed); }
+        if cmdline.split_ascii_whitespace().any(|t| t == "v3d.ctxstat=1") { CTXSTAT.store(true, Ordering::Relaxed); }
         if cmdline.split_ascii_whitespace().any(|t| t == "v3d.csdcheck=0") { CSDCHECK.store(false, Ordering::Relaxed); }
         irq::set_core_hook(core_hook);
         irq::set_hub_hook(hub_hook);
