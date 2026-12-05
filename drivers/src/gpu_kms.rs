@@ -338,8 +338,18 @@ static OUTPUTS: AtomicPtr<KmsOutputs> = AtomicPtr::new(core::ptr::null_mut());
 /// the driver's simulated sink plug / unplug / short pulse. 0 = none.
 static FAKE_HPD_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub fn register_fake_hpd(f: fn(u32, u32)) { FAKE_HPD_HOOK.store(f as usize, Ordering::Release); }
+/// The module build's hook (an `extern "C"` trampoline in the module; its module is pinned by the KMS registration).
+static FAKE_HPD_HOOK_C: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn register_fake_hpd_c(f: extern "C" fn(u32, u32)) { FAKE_HPD_HOOK_C.store(f as usize, Ordering::Release); }
 /// Run the registered hook; false when the driver has none.
 pub fn fake_hpd(ddi: u32, ev: u32) -> bool {
+    let c = FAKE_HPD_HOOK_C.load(Ordering::Acquire);
+    if c != 0 {
+        // SAFETY: only `register_fake_hpd_c` stores here, always an `extern "C" fn(u32, u32)`.
+        let f: extern "C" fn(u32, u32) = unsafe { core::mem::transmute(c) };
+        f(ddi, ev);
+        return true;
+    }
     let h = FAKE_HPD_HOOK.load(Ordering::Acquire);
     if h == 0 { return false; }
     // SAFETY: only `register_fake_hpd` stores here, always a `fn(u32, u32)`.

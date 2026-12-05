@@ -58,6 +58,7 @@ pub mod sys_blk {
         pub fn kapi_blk_remove(idx: i64) -> i32;
         pub fn kapi_preempt_disabled() -> bool;
         pub fn kapi_preempt_enable_no_resched();
+        pub fn kapi_softlockup_touch();
         pub fn kapi_cpu_id() -> usize;
         pub fn kapi_kick_cpus(mask: u64);
     }

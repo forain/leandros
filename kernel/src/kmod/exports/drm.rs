@@ -74,6 +74,14 @@ pub extern "C" fn kapi_kms_register(owner: KmodId, kind: u32, ops: *const u8, ct
 #[no_mangle]
 pub extern "C" fn kapi_kms_set_internal_panel(v: bool) { drivers::gpu_kms::set_internal_panel(v) }
 
+/// Install the driver's simulated-HPD hook (DRM_DEBUG_FAKE_HPD, ioctl 0x100B with an argument). `f` lives in the
+/// module, so the registration pins it like any KMS table (the module is permanent from here on).
+#[no_mangle]
+pub extern "C" fn kapi_kms_register_fake_hpd(owner: KmodId, f: extern "C" fn(u32, u32)) {
+    drivers::gpu_kms::register_fake_hpd_c(f);
+    crate::kmod::registry::note_registration(owner, RegKind::KMS, 0xFA4E_0000_0000);
+}
+
 /// HPD uevent for DRM card `minor`.
 #[no_mangle]
 pub extern "C" fn kapi_drm_hotplug(minor: u8) { evdev_server::hp_drm_change(minor) }

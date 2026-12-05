@@ -115,6 +115,10 @@ pub mod env {
         pub fn preempt_disable() { crate::sys_common::preempt_disable() }
         pub fn preempt_disabled() -> bool { unsafe { kmod_abi::blk::sys_blk::kapi_preempt_disabled() } }
         pub fn preempt_enable_no_resched() { unsafe { kmod_abi::blk::sys_blk::kapi_preempt_enable_no_resched() } }
+        /// Pairs with `preempt_disable` where no lock is held (the kernel `sched::preempt_enable`, resched check included).
+        pub fn preempt_enable() { crate::sys_common::preempt_enable() }
+        /// Fresh soft-lockup section for a CPU that halts waiting on a device.
+        pub fn softlockup_touch() { unsafe { kmod_abi::blk::sys_blk::kapi_softlockup_touch() } }
         /// Open one interrupt window so the tick still runs (the kernel's `sched::irq_window`
         /// minus the timer-liveness check).
         #[inline(always)]

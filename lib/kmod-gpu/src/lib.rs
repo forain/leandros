@@ -531,6 +531,20 @@ pub mod kms {
         reg(kd::KMS_OVERLAY, leak(KOverlayOps { size: core::mem::size_of::<KOverlayOps>() as u32, count: ov_count, set: ov_set, check: ov_check, zpos: ov_zpos }));
     }
     pub fn set_internal_panel(v: bool) { kd::kms_set_internal_panel(v) }
+    /// Possible-CRTC bits of the registered extra pipes (0b010 B, 0b100 C), as `gpu_kms::pipe_mask_all`.
+    pub fn pipe_mask_all() -> u32 {
+        (!PX[0].load(Ordering::Acquire).is_null() as u32) << 1 | (!PX[1].load(Ordering::Acquire).is_null() as u32) << 2
+    }
+    static FAKE_HPD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    extern "C" fn fake_hpd_tramp(ddi: u32, ev: u32) {
+        let h = FAKE_HPD.load(Ordering::Acquire);
+        if h != 0 { let f: fn(u32, u32) = unsafe { core::mem::transmute(h) }; f(ddi, ev); }
+    }
+    /// Test hook behind DRM_DEBUG_FAKE_HPD (see `gpu_kms::register_fake_hpd`); the kernel calls it through a trampoline.
+    pub fn register_fake_hpd(f: fn(u32, u32)) {
+        FAKE_HPD.store(f as usize, Ordering::Release);
+        kd::kms_register_fake_hpd(fake_hpd_tramp);
+    }
 }
 
 pub mod uapi {
