@@ -1512,7 +1512,7 @@ def main(argv):
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300"
+        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
     # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
     # free context slots) need to be the only GPU client: with a GPU device
     # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same

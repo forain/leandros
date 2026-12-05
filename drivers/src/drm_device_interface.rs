@@ -8997,18 +8997,20 @@ impl DrmDeviceInterface {
         // one has not completed is EBUSY, a blocking one waits for it. Before
         // any state is applied, so an EBUSY commit changes nothing.
         let hw_flip = crate::gpu_kms::flip();
-        // IN_FENCE_FD fences the syscall layer staged (NONBLOCK only). A plain
-        // primary-plane flip hands them to the backend's worker and returns at
-        // once; anything else (a modeset, pipe B, an async flip, too many)
-        // waits them here, interruptibly, before any state is applied.
+        // IN_FENCE_FD fences the syscall layer staged (NONBLOCK only). A NONBLOCK
+        // primary-plane flip of pipe A or of one extra pipe (modeset or not) hands
+        // them to the backend's worker and returns at once; anything else (a
+        // blocking commit, an async flip, overlays, too many) waits them here,
+        // interruptibly, before any state is applied.
         let mut fenced_ids = take_in_fence();
         let a_fb = primary.fb_id.map_or(false, |f| f != 0);
         let n_x_fb = (1..=nx).filter(|&xi| xs[xi].fb).count();
         // The one flipping plane the staged fences belong to when it is an extra pipe's.
         let fence_x: Option<usize> = if !a_fb && n_x_fb == 1 { (1..=nx).find(|&xi| xs[xi].fb) } else { None };
         if !fenced_ids.is_empty() {
+            // A modeset in the commit is applied right here (the fence guards the buffer, not
+            // the mode): only the flip waits for the fence, in the pipe's worker.
             let plain = flags & DRM_MODE_ATOMIC_NONBLOCK != 0 && flags & DRM_MODE_PAGE_FLIP_ASYNC == 0
-                && !allow_modeset && !changes_modeset && !changes_x_any && want_mode.is_none()
                 && ov.iter().all(|o| !o.touched) && fenced_ids.len() <= 8;
             let fast = plain && (
                 (a_fb && touch_a && !touch_any_x && hw_flip.map_or(false, |f| f.queue_fenced.is_some()))

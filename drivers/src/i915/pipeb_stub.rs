@@ -65,7 +65,13 @@ fn light<const N: usize>(conn_idx: usize, t: &KmsTiming) {
 
 fn modeset<const N: usize>(conn_idx: usize, t: &KmsTiming) -> Result<(), DriverError> { light::<N>(conn_idx, t); Ok(()) }
 
-fn disable<const N: usize>() { ST[N].mode_w.store(0, Ordering::Release); }
+/// A dark pipe flips nothing: a flip still waiting for its in-fences (that may never signal) or for
+/// the next vblank is completed now, so the CRTC is not wedged busy.
+fn disable<const N: usize>() {
+    ST[N].mode_w.store(0, Ordering::Release);
+    let ev = ST[N].fenced.lock().take().map_or(0, |f| f.0).max(ST[N].pending.swap(0, Ordering::AcqRel));
+    if ev != 0 { crate::kenv::drm::ext_event_complete(ev, ST[N].frame.load(Ordering::Acquire), now_ns()); }
+}
 
 fn queue<const N: usize>(token: u32, _sx: u32, _sy: u32, ev: u32) -> Result<(), DriverError> {
     if super::pipeb::real_on() && !super::pipeb::sim_active() { super::pipeb::real_flip(N as u32 + 1, token); }
