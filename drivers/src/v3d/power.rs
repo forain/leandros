@@ -343,6 +343,18 @@ pub fn identify<R: V3dRegs>(regs: &R, rep: &mut ProbeReport) -> Result<(), Power
     Ok(())
 }
 
+/// Stops the GMP and waits (bounded) for its AXI traffic to drain, as `queue::reset_gpu` does
+/// before every runtime SMS reset. An SMS reset with traffic still in flight (a kernel kexec'd
+/// away mid-job) leaves `SMS_REE_CS.INTERRUPT` set, which holds SPI 281 asserted across every
+/// later kexec until a firmware reboot.
+pub fn gmp_quiesce<R: V3dRegs, E: PowerEnv>(regs: &R, env: &mut E) {
+    regs.hub_w(GMP_CFG, GMP_CFG_STOP_REQ);
+    for _ in 0..1000 {
+        if regs.hub_r(GMP_STATUS) & super::queue::GMP_STATUS_BUSY == 0 { return; }
+        env.delay_us(1);
+    }
+}
+
 /// The whole phase-A bring-up. On success the block is powered, clocked,
 /// reset and identified; on failure nothing past the failing step ran.
 pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>, ProbeReport), (PowerError, ProbeReport)> {
@@ -355,6 +367,7 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
     if let Err(e) = pm_confirm(env, &mut rep) { return Err((e, rep)); }
     if let Err(e) = sms_power_on(&regs, env) { return Err((e, rep)); }
     rep.sms_pre[1] = regs.sms_r(SMS_TEE_CS);
+    gmp_quiesce(&regs, env);
     match sms_reset(&regs, env) {
         Ok(v) => {
             rep.sms_state = sms_state(v);
