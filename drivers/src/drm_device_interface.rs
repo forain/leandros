@@ -7466,6 +7466,8 @@ impl DrmDeviceInterface {
     ///   [6] ctrlq_sync        [7] ctrlq_timeouts
     fn handle_gpu_irq_stats(arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
+        // No virtio-gpu (Pi 5 v3d/pi_kms): there is no census to read; drmsmoke SKIPs.
+        if !crate::virtio_gpu::present() { return Err(DriverError::Unsupported); }
         let out = unsafe { slice::from_raw_parts_mut(arg as *mut u64, 8) };
         out[0] = crate::virtio_gpu::irq_armed() as u64;
         out[1] = crate::virtio_gpu::CTRLQ_IRQS.load(Ordering::Relaxed);

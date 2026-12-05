@@ -1289,7 +1289,7 @@ unsafe fn vrr_find(fd: c_int, obj: u32, ty: u32, name: &[u8]) -> Option<(u32, u3
     None
 }
 
-unsafe fn vrr_cases(fd: c_int, sim: bool) -> i32 {
+unsafe fn vrr_cases(fd: c_int, sim: bool, no_master: bool) -> i32 {
     let mut failures = 0i32;
     const CRTC_T: u32 = 0xcccc_cccc;
     const CONN_T: u32 = 0xc0c0_c0c0;
@@ -1299,6 +1299,16 @@ unsafe fn vrr_cases(fd: c_int, sim: bool) -> i32 {
         && matches!(cap, Some((_, fl, 0, 1, v)) if fl & 4 != 0 && fl & 2 != 0 && v == sim as u64);
     if !report(b"VRR_PROPS_ENUMERATE", props_ok) { failures += 1; return failures; }
     let (en_id, cap_id) = (en.unwrap().0, cap.unwrap().0);
+    // Another DRM master (a compositor) makes every atomic/legacy write EACCES:
+    // the capability check below is read-only, the write cases SKIP.
+    if no_master {
+        let capv = matches!(vrr_find(fd, 1, CONN_T, b"vrr_capable"), Some((_, _, _, _, v)) if v == sim as u64);
+        if !report(if sim { b"VRR_CAPABLE_SIM_SINK" } else { b"VRR_CAPABLE_ZERO_NO_SINK" }, capv) { failures += 1; }
+        for n in [&b"VRR_ENABLED_TEST_ONLY_ACCEPTED"[..], b"VRR_TEST_ONLY_DOES_NOT_STICK", b"VRR_ENABLED_OUT_OF_RANGE_EINVAL",
+                  b"VRR_CAPABLE_IMMUTABLE_EINVAL", b"VRR_ATOMIC_COMMIT_ROUNDTRIP", b"VRR_LEGACY_SETPROPERTY_ROUNDTRIP",
+                  b"VRR_LEGACY_IMMUTABLE_EINVAL"] { report_skip(n); }
+        return failures;
+    }
     let a = |flags: u32, obj: u32, p: u32, v: u64| c2_atomic(fd, flags, &[obj], &[1], &[p], &[v]);
     let t_ok = a(DRM_MODE_ATOMIC_TEST_ONLY, 1, en_id, 1) == 0 && a(DRM_MODE_ATOMIC_TEST_ONLY, 1, en_id, 0) == 0;
     if !report(b"VRR_ENABLED_TEST_ONLY_ACCEPTED", t_ok) { failures += 1; }
@@ -2893,7 +2903,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // Simulated VRR sink (kernel cmdline drm.vrrsim=1): vrr_capable reads 1.
         let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         if fd < 0 { puts(b"vrr: open failed\n\0".as_ptr()); return 1; }
-        let f = vrr_cases(fd, true);
+        let f = vrr_cases(fd, true, false);
         puts(b"--- drmsmoke done ---\n\0".as_ptr());
         return f;
     }
@@ -3700,7 +3710,12 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     //     shared level line is not being held by another function.
     const DRM_IOCTL_LEANDROS_GPU_IRQ_STATS: c_ulong = 0x1008;
     const DRM_IOCTL_LEANDROS_GPU_PARK_SPIN: c_ulong = 0x1009;
-    if master_conflict {
+    // The census is virtio-gpu's: a board without it (Pi 5) fails the ioctl.
+    let irq_census = {
+        let mut probe = [0u64; 8];
+        ioctl(fd, DRM_IOCTL_LEANDROS_GPU_IRQ_STATS, probe.as_mut_ptr()) == 0
+    };
+    if master_conflict || !irq_census {
         report_skip(b"GPU_IRQ_ARMED");
         report_skip(b"GPU_IRQ_COMPLETIONS_COUNTED");
         report_skip(b"FLIP_EVENT_DELIVERED_ON_FENCE");
@@ -4721,7 +4736,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
 
     // Lane vrr: VRR_ENABLED / vrr_capable properties.
-    failures += vrr_cases(fd, false);
+    failures += vrr_cases(fd, false, master_conflict);
 
     // Lane ffmagenta: virgl transfers and VIRTGPU_WAIT's busy errno.
     {
