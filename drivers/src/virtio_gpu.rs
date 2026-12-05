@@ -966,6 +966,7 @@ pub fn fence_stats_text(s: &mut alloc::string::String) {
     let _ = writeln!(s, "hold active={} holds={} held_total={} auto_releases={}",
         fence_hold_active() as u8, FENCE_HOLDS.load(Relaxed), FENCE_HELD_TOTAL.load(Relaxed),
         FENCE_HOLD_AUTO_RELEASES.load(Relaxed));
+    crate::drm_device_interface::v3d_va_stats_text(s);
 }
 
 /// Called by `ctrlq_tick` after fences retired: the DRM layer's out-fence and

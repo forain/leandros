@@ -156,6 +156,26 @@ pub fn fallback(ppc: u32) -> Edid {
     e
 }
 
+/// `pi.kms.mode=WxH[@Hz]` -> (w, h, Some(hz)). `None` for anything malformed or zero.
+pub fn parse_mode_knob(v: &str) -> Option<(u32, u32, Option<u32>)> {
+    let (dim, hz) = match v.split_once('@') { Some((d, h)) => (d, Some(h.parse::<u32>().ok().filter(|&x| x > 0)?)), None => (v, None) };
+    let (w, h) = dim.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok().filter(|&x| x > 0)?, h.parse::<u32>().ok().filter(|&x| x > 0)?);
+    Some((w, h, hz))
+}
+
+/// Make the listed `w`x`h` mode (nearest to `hz`, or to 60 Hz when absent) the preferred one: rotated to
+/// index 0 with `preferred = Some(0)`. Returns the mode, or `None` (list untouched) when it is not listed.
+pub fn force_preferred(e: &mut Edid, w: u32, h: u32, hz: Option<u32>) -> Option<Mode> {
+    let want = hz.unwrap_or(60) as i64 * 1000;
+    let n = e.n;
+    let i = (0..n).filter(|&i| e.modes[i].hdisplay == w && e.modes[i].vdisplay == h)
+        .min_by_key(|&i| (e.modes[i].refresh_mhz() as i64 - want).abs())?;
+    e.modes[..=i].rotate_right(1);
+    e.preferred = Some(0);
+    Some(e.modes[0])
+}
+
 /// Does the list contain `m` (same raster and clock)?
 pub fn contains(e: &Edid, m: &Mode) -> bool {
     e.modes().iter().any(|x| x.hdisplay == m.hdisplay && x.vdisplay == m.vdisplay && x.htotal == m.htotal && x.clock_khz == m.clock_khz)

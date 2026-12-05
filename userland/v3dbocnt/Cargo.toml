@@ -1,0 +1,12 @@
+[package]
+name = "v3dbocnt"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "v3dbocnt"
+path = "src/main.rs"
+
+[dependencies]
+# Links against librelibc.a like v3dmmutest.

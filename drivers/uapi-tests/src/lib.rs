@@ -15,6 +15,61 @@ pub mod sync_file_core;
 #[path = "../../src/hostvis_core.rs"]
 pub mod hostvis_core;
 
+#[path = "../../src/v3d_va_core.rs"]
+pub mod v3d_va_core;
+
+#[cfg(test)]
+mod v3d_va_tests {
+    use super::v3d_va_core::*;
+    use alloc::collections::BTreeMap;
+    const BASE: u64 = 0x1000;
+    const TOP: u64 = 0x1_0000_0000;
+    const G: u64 = 4096;
+
+    fn place(m: &mut BTreeMap<u64, u64>, bytes: u64) -> Option<u64> {
+        let need = round_up(bytes, G)?;
+        let at = first_fit(m, need, BASE, TOP)?;
+        m.insert(at, need);
+        Some(at)
+    }
+
+    /// The 1024-live-BO cap is gone: 8192 spans place, none at page 0, none overlapping.
+    #[test]
+    fn many_live_spans_have_no_count_cap() {
+        let mut m = BTreeMap::new();
+        for _ in 0..8192 { assert!(place(&mut m, 4096).is_some()); }
+        assert_eq!(m.len(), 8192);
+        assert!(!m.contains_key(&0));
+        let mut end = 0;
+        for (&o, &l) in &m { assert!(o >= end && o >= BASE); end = o + l; }
+    }
+
+    /// Only the window limits: exhaustion gives None (CREATE_BO turns that into ENOMEM), and
+    /// freeing makes room again.
+    #[test]
+    fn window_exhaustion_is_none_then_recovers() {
+        let mut m = BTreeMap::new();
+        let mut first = None;
+        let mut n = 0u64;
+        while let Some(at) = place(&mut m, 1 << 30) { first.get_or_insert(at); n += 1; assert!(n < 8); }
+        assert_eq!(n, 3, "4 GiB window minus the guard page holds three 1 GiB spans");
+        m.remove(&first.unwrap());
+        assert_eq!(place(&mut m, 1 << 30), first);
+    }
+
+    /// Reserving the requested pages (not the power of two) saves address space.
+    #[test]
+    fn requested_size_reservation() {
+        let mut m = BTreeMap::new();
+        let a = place(&mut m, 8_294_400 + 64).unwrap(); // a 1080p XRGB buffer + readahead
+        let b = place(&mut m, 4096).unwrap();
+        assert_eq!(b - a, round_up(8_294_400 + 64, G).unwrap());
+        assert!(b - a < 16 << 20);
+        assert_eq!(round_up(0, G), None);
+        assert_eq!(round_up(u64::MAX, G), None);
+    }
+}
+
 #[cfg(test)]
 mod hostvis_tests {
     use super::hostvis_core::*;
