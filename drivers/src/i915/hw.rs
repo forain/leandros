@@ -1586,7 +1586,7 @@ pub fn plane_stride_bytes(stride_reg: u32, tiling: Tiling) -> u32 {
 }
 
 /// PLANE_CTL tiling field (bits 12:10) for a scanout surface, as Linux's
-/// skl_plane_ctl_tiling (only linear and X are scanned out here).
+/// skl_plane_ctl_tiling (linear, X and Y are scanned out here).
 pub fn plane_ctl_tiling_bits(t: Tiling) -> u32 {
     match t { Tiling::Linear => 0, Tiling::X => 1 << 10, Tiling::Y => 4 << 10, Tiling::Yf => 5 << 10, Tiling::Other(v) => (v as u32 & 7) << 10 }
 }
@@ -1607,12 +1607,26 @@ pub fn plane_offset_reg(x: u32, y: u32) -> u32 { (y & 0x1FFF) << 16 | (x & 0x1FF
 
 /// X tile geometry: 512 bytes wide, 8 rows (4 KiB).
 pub const X_TILE_ROWS: u32 = 8;
+/// Y tile geometry: 128 bytes wide, 32 rows (4 KiB), made of eight 16-byte
+/// columns of 32 rows each.
+pub const Y_TILE_WIDTH: u32 = 128;
+pub const Y_TILE_ROWS: u32 = 32;
 
-/// Bytes a framebuffer of `height` rows at `pitch` occupies: X-tiled
-/// surfaces are whole tile rows.
+/// Rows per tile (1 for linear).
+pub fn tile_rows(t: Tiling) -> u32 {
+    match t { Tiling::X => X_TILE_ROWS, Tiling::Y | Tiling::Yf => Y_TILE_ROWS, _ => 1 }
+}
+
+/// Alignment of a framebuffer's offset in its object (and so of PLANE_SURF
+/// within the 32 MiB-aligned GGTT window): a whole 4 KiB tile for every
+/// tiling; the window base satisfies Linux's 1 MiB Y-tile surface alignment.
+pub fn plane_offset_align(_t: Tiling) -> u32 { 4096 }
+
+/// Bytes a framebuffer of `height` rows at `pitch` occupies: tiled surfaces
+/// are whole tile rows.
 pub fn fb_bytes(pitch: u32, height: u32, t: Tiling) -> u64 {
-    let rows = if t == Tiling::X { (height + X_TILE_ROWS - 1) / X_TILE_ROWS * X_TILE_ROWS } else { height };
-    pitch as u64 * rows as u64
+    let tr = tile_rows(t);
+    pitch as u64 * ((height + tr - 1) / tr * tr) as u64
 }
 
 /// Byte offset of pixel (x, y) (4 bytes per pixel) in an X-tiled surface of
@@ -1623,6 +1637,16 @@ pub fn x_tiled_pixel_offset(pitch: u32, x: u32, y: u32) -> u64 {
     let (tx, ox) = (bx / 512, bx % 512);
     let (ty, oy) = (y as u64 / 8, y as u64 % 8);
     (ty * (pitch as u64 / 512) + tx) * 4096 + oy * 512 + ox
+}
+
+/// Byte offset of pixel (x, y) (4 bytes per pixel) in a Y-tiled surface of
+/// `pitch` bytes: tiles row-major, each 128 B x 32 rows; inside a tile the
+/// 16-byte columns are stored one after another, each 32 rows of 16 bytes.
+pub fn y_tiled_pixel_offset(pitch: u32, x: u32, y: u32) -> u64 {
+    let bx = x as u64 * 4;
+    let (tx, ox) = (bx / 128, bx % 128);
+    let (ty, oy) = (y as u64 / 32, y as u64 % 32);
+    (ty * (pitch as u64 / 128) + tx) * 4096 + (ox / 16) * 512 + oy * 16 + ox % 16
 }
 
 /// TRANS_DDI_FUNC_CTL decode: (enabled, port letter, mode, bpc, eDP input

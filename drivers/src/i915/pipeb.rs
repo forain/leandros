@@ -114,7 +114,7 @@ impl DispHw for KHw {
     fn a_wm(&self, blocks: u32) -> Option<[u32; 9]> { super::kms::a_wm(blocks) }
     fn plane_wm(&self, clock_khz: u32, htotal: u32, width: u32, blocks: u32) -> Option<[u32; 9]> {
         let lat = super::kms::skl_wm_latency(&self.m)?;
-        let w = super::kms::skl_plane_wm(&lat, clock_khz as u64, htotal, width, blocks);
+        let w = super::kms::skl_plane_wm_scanout(&lat, clock_khz as u64, htotal, width, blocks);
         (w[0] != 0).then_some(w)
     }
     fn ddb_reconfigure_a(&self, plane: (u32, u32), cursor: (u32, u32), wm: Option<[u32; 9]>) -> bool { super::kms::ddb_reconfigure(plane, cursor, wm) }
@@ -500,7 +500,7 @@ fn dryrun(m: &Mmio) {
     let wa = (m.r(reg::pipe(reg::PIPESRC_A, 0)) >> 16 & 0x1FFF) + 1;
     let Some(((ps, pe), (cs, ce))) = skl_ddb_plan(super::kms::DDB_SIZE, &[wa, mode.hd], 1, 0) else { ilog!("pipeb: dryrun: no DDB plan"); return };
     let a = skl_ddb_plan(super::kms::DDB_SIZE, &[wa, mode.hd], 0, 0).map(|(pl, c)| (pl.0, c.1)).unwrap_or((0, 0));
-    let wm = super::kms::skl_wm_latency(m).map(|lat| super::kms::skl_plane_wm(&lat, mode.clock as u64, mode.ht, mode.hd, pe - ps));
+    let wm = super::kms::skl_wm_latency(m).map(|lat| super::kms::skl_plane_wm_scanout(&lat, mode.clock as u64, mode.ht, mode.hd, pe - ps));
     // 0: power
     let io = Dom::ddi_io(port);
     let up = power::get(m, Dom::Pw2) & io.map_or(true, |d| power::get(m, d));
@@ -634,9 +634,8 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     // `token` is the backend framebuffer token (1-based slot), not an address: program the
     // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
     // then PLANE_SURF last, which arms the others.
-    let Some((surf, pitch, fw, fh, tiled)) = super::kms::ext_flip_prep(token) else { return };
-    let t = if tiled { super::hw::Tiling::X } else { super::hw::Tiling::Linear };
-    let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
+    let Some((surf, pitch, fw, fh, t)) = super::kms::ext_flip_prep(token) else { return };
+        let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
     let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
     let (w, h) = (fw.min(mw), fh.min(mh));
     if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
@@ -647,7 +646,7 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + 0x180, (m.r(base + 0x180) & !(7 << 10)) | super::hw::plane_ctl_tiling_bits(t));
     m.w(base + 0x19C, surf);
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
-    super::kms::crc_log_ext(pipe, token, tiled, fw, fh, pitch);
+    super::kms::crc_log_ext(pipe, token, t, fw, fh, pitch);
 }
 
 /// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
@@ -666,10 +665,10 @@ pub(super) fn real_fb_destroy(token: u32) {
         if m.va == 0 { continue; }
         let base = 0x70000 + 0x1000 * (i as u32 + 1);
         // The plane's current extent: stride (64 B units) x height lines.
-        let unit = if super::hw::plane_tiling(m.r(base + 0x180)) == super::hw::Tiling::X { 512 } else { 64 };
-        let (stride, size) = (m.r(base + 0x188) as u64 * unit, m.r(base + 0x190));
+        let (stride, size) = (super::hw::plane_stride_bytes(m.r(base + 0x188), super::hw::plane_tiling(m.r(base + 0x180))) as u64, m.r(base + 0x190));
         let h = ((size >> 16) & 0x1FFF) as u64 + 1;
-        let Some(surf) = black_surf(stride * h) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
+        let tr = super::hw::tile_rows(super::hw::plane_tiling(m.r(base + 0x180))) as u64;
+        let Some(surf) = black_surf(stride * ((h + tr - 1) / tr * tr)) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
         m.w(base + 0x19C, surf);
         crate::kenv::sched::kthread::msleep(40);
         ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);
