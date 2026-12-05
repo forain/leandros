@@ -1677,6 +1677,13 @@ mod ytiled_tests {
     }
 
     #[test]
+    fn ccs_default_excludes_ccs() {
+        assert!(!ccs_offered(None));
+        assert!(!ccs_offered(Some(0)));
+        assert!(ccs_offered(Some(1)));
+    }
+
+    #[test]
     fn ccs_plane_rules() {
         assert!(skl_plane_has_ccs(0, 0));
         assert!(skl_plane_has_ccs(1, 0));
