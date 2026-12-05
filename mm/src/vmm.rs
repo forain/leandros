@@ -1396,6 +1396,8 @@ impl AddressSpace {
                     PAGE_SIZE,
                 );
             }
+            // Allocation tags (MTE guest memory) follow the data: Linux copy_highpage -> mte_copy_page_tags.
+            crate::mtetag::copy_tags(lazy_phys, new_phys);
             // Break-before-make with ONE flush: the output address changes,
             // which AArch64 only permits through an invalid entry plus TLB
             // invalidation, and which on x86 must not let one thread's CPU
