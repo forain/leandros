@@ -89,25 +89,12 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-entry I/O accounting for `/proc/diskstats`: [read ios, read sectors,
 /// write ios, write sectors], sectors in 512-byte units. Counted on success.
-static IO_STATS: [[core::sync::atomic::AtomicU64; 4]; MAX_ENTRIES] =
-    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; MAX_ENTRIES];
+static IO_STATS: crate::iostats::IoStats<MAX_ENTRIES> = crate::iostats::IoStats::new();
 
-fn io_account(dev_idx: usize, write: bool, bytes: usize) {
-    if let Some(s) = IO_STATS.get(dev_idx) {
-        let k = if write { 2 } else { 0 };
-        s[k].fetch_add(1, Ordering::Relaxed);
-        s[k + 1].fetch_add((bytes / 512) as u64, Ordering::Relaxed);
-    }
-}
+fn io_account(dev_idx: usize, write: bool, bytes: usize) { IO_STATS.account(dev_idx, write, bytes); }
 
 /// `[read ios, read sectors, write ios, write sectors]` of entry `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; 4] {
-    match IO_STATS.get(dev_idx) {
-        Some(s) => [s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed),
-                    s[2].load(Ordering::Relaxed), s[3].load(Ordering::Relaxed)],
-        None => [0; 4],
-    }
-}
+pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
 /// Serializes whole registrations (a disk plus its partition scan). `REG`
 /// alone only makes each `push` atomic: two disks registering at once (an
 /// NVMe namespace and a USB stick, each from its own probe thread) used to

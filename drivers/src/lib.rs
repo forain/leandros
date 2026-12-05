@@ -296,6 +296,8 @@ pub mod v3d;
 pub mod blockdev;
 /// Pure MBR/GPT parser (host-tested in drivers/partscan-tests).
 pub mod partscan;
+/// `/proc/diskstats` counters shared by both blkdev backends (host-tested in drivers/iostats-tests).
+pub mod iostats;
 
 /// The block layer callers use (kernel/src/init.rs, kernel/src/syscall.rs,
 /// servers/f2fs). On QEMU `virt`/x86_64 it is the runtime registry
