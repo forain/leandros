@@ -236,11 +236,19 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 222;
+macro_rules! ksymtab {
+    (@unit $e:expr) => { () };
+    ($($e:expr),* $(,)?) => {
+        /// Number of exports, counted from the table below at compile time.
+        pub const NEXPORTS: usize = <[()]>::len(&[$(ksymtab!(@unit $e)),*]);
 
-#[used]
-#[link_section = ".ksymtab"]
-static KSYMTAB: [KSym; NEXPORTS] = [
+        #[used]
+        #[link_section = ".ksymtab"]
+        static KSYMTAB: [KSym; NEXPORTS] = [$($e),*];
+    };
+}
+
+ksymtab! {
     sym!("kapi_abi_version", kapi_abi_version),
     sym!("kapi_log", kapi_log),
     sym!("kapi_panic", kapi_panic),
@@ -463,7 +471,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_msix_disable", kapi_msix_disable),
     sym!("kapi_masked_poll_point", kapi_masked_poll_point),
     sym!("kapi_park_check", kapi_park_check),
-];
+}
 
 extern "C" {
     static __ksymtab_start: KSym;
