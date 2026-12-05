@@ -6451,7 +6451,9 @@ fn nmi_probe(cpu: usize) {
         fn print_number(n: u32);
         fn print_hex(n: usize);
     }
-    fn s(msg: &str) { for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } }
+    fn s(msg: &str) { wdog_kl(msg.as_bytes()); for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } }
+    fn pn(v: u32) { wdog_kl_num(v as u64, 10); unsafe { print_number(v) } }
+    fn ph(v: usize) { wdog_kl_num(v as u64, 16); unsafe { print_hex(v) } }
     let seq0 = NMI_SEQ[cpu].load(Ordering::Acquire);
     NMI_REQ[cpu].store(true, Ordering::Release);
     if !unsafe { arch_send_nmi(cpu) } {
@@ -6462,22 +6464,22 @@ fn nmi_probe(cpu: usize) {
     while NMI_SEQ[cpu].load(Ordering::Acquire) == seq0 {
         if monotonic_ns().wrapping_sub(t0) > 2_000_000 {
             NMI_REQ[cpu].store(false, Ordering::Release);
-            s("[WDOG]   cpu"); unsafe { print_number(cpu as u32) }; s(" NMI sample: no answer in 2 ms\n");
+            s("[WDOG]   cpu"); pn(cpu as u32); s(" NMI sample: no answer in 2 ms\n");
             return;
         }
         core::hint::spin_loop();
     }
     let d = &NMI_DATA[cpu];
     let cs = d[3].load(Ordering::Relaxed);
-    s("[WDOG]   cpu"); unsafe { print_number(cpu as u32) };
+    s("[WDOG]   cpu"); pn(cpu as u32);
     s(if cs & 3 == 0 { " NMI sample: kernel RIP=" } else { " NMI sample: USER RIP=" });
-    unsafe { print_hex(d[0].load(Ordering::Relaxed) as usize) };
-    s(" RSP="); unsafe { print_hex(d[1].load(Ordering::Relaxed) as usize) };
+    ph(d[0].load(Ordering::Relaxed) as usize);
+    s(" RSP="); ph(d[1].load(Ordering::Relaxed) as usize);
     s(if d[2].load(Ordering::Relaxed) & (1 << 9) != 0 { " IF=1" } else { " IF=0" });
     let n = d[4].load(Ordering::Relaxed).min(8) as usize;
     if n != 0 {
         s(" bt:");
-        for i in 0..n { s(" "); unsafe { print_hex(d[5 + i].load(Ordering::Relaxed) as usize) }; }
+        for i in 0..n { s(" "); ph(d[5 + i].load(Ordering::Relaxed) as usize); }
     }
     s("\n");
 }
@@ -6537,6 +6539,25 @@ pub fn wdog_tick_age_secs(cpu: usize) -> u32 {
 pub fn cpu_idle(cpu: usize) -> bool {
     cpu < MAX_CPUS && IDLE_SINCE[cpu].load(Ordering::Relaxed) != 0
 }
+/// `wdog.klog=1` (kernel command line): the `[WDOG]` stall report and the NMI sample also go to
+/// the persistent klog, flushed (polled, try-lock) once per stall episode, so a hang on a box
+/// with no serial port still leaves the report on the stick.
+static WDOG_KLOG: AtomicBool = AtomicBool::new(false);
+pub fn wdog_klog_enable() { WDOG_KLOG.store(true, Ordering::Relaxed); }
+
+fn wdog_kl(b: &[u8]) {
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    if WDOG_KLOG.load(Ordering::Relaxed) { unsafe { klog_write_only(b.as_ptr(), b.len()) } }
+}
+fn wdog_kl_num(mut v: u64, base: u64) {
+    if !WDOG_KLOG.load(Ordering::Relaxed) { return; }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop { i -= 1; buf[i] = b"0123456789abcdef"[(v % base) as usize]; v /= base; if v == 0 { break; } }
+    if base == 16 { wdog_kl(b"0x"); }
+    wdog_kl(&buf[i..]);
+}
+
 fn watchdog_scan(me: usize) {
     if me == 0 {
         let h = HW_WDOG_HOOK.load(Ordering::Acquire);
@@ -6550,9 +6571,9 @@ fn watchdog_scan(me: usize) {
     }
     // With wedge diagnostics on (rpi5), straight to the UART: the console
     // stage and its OUTBOX lock may be exactly what the stalled CPU holds.
-    fn s(msg: &str) { if wedge::enabled() { wedge::raw_str(msg) } else { for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } } }
-    fn pn(v: u32) { if wedge::enabled() { wedge::raw_dec(v as u64) } else { unsafe { print_number(v) } } }
-    fn ph(v: usize) { if wedge::enabled() { wedge::raw_hex(v as u64) } else { unsafe { print_hex(v) } } }
+    fn s(msg: &str) { wdog_kl(msg.as_bytes()); if wedge::enabled() { wedge::raw_str(msg) } else { for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } } }
+    fn pn(v: u32) { wdog_kl_num(v as u64, 10); if wedge::enabled() { wedge::raw_dec(v as u64) } else { unsafe { print_number(v) } } }
+    fn ph(v: usize) { wdog_kl_num(v as u64, 16); if wedge::enabled() { wedge::raw_hex(v as u64) } else { unsafe { print_hex(v) } } }
     wedge::scan_slots();
     let n = active_cpu_count();
     // Pass 1: age every other CPU's counter as seen from here.
@@ -6618,6 +6639,10 @@ fn watchdog_scan(me: usize) {
         }
         // Where exactly it is (x86_64: an NMI gets through masked IRQs).
         nmi_probe(j);
+        if WDOG_KLOG.load(Ordering::Relaxed) {
+            extern "C" { fn klog_flush_stall(); }
+            unsafe { klog_flush_stall() }
+        }
         if j == 1 { WDOG_SELFTEST_SEEN.store(true, Ordering::Release); }
     }
 }

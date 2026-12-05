@@ -651,7 +651,10 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), aux);
     m.w(base + (super::hw::PLANE_AUX_OFFSET_1_A - 0x70000), 0);
     m.w(base + 0x180, (m.r(base + 0x180) & !super::hw::PLANE_CTL_TILING_MASK) | super::hw::plane_ctl_tiling_bits(t));
+    let ccs = t == super::hw::Tiling::YCcs;
+    if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: pipe {} real_flip CCS pre-SURF fb {} surf 0x{:08x} stride 0x{:x} aux 0x{:08x}", pipe + 1, token, surf, stride, aux)); }
     m.w(base + 0x19C, surf);
+    if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: pipe {} real_flip CCS post-SURF", pipe + 1)); }
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
     super::kms::crc_log_ext(pipe, token, t, fw, fh, pitch);
 }

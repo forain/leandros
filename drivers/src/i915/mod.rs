@@ -19,6 +19,9 @@
 //! Kernel command line (Limine `cmdline:`), all optional:
 //!   `i915.off=1`             nothing at all (not even the probe)
 //!   `i915.probe=0`           skip the G0 probe (the self-test still runs if asked)
+//!   `i915.dispwa=0`          skip the gen9 display workarounds (CHICKEN_PAR1_1, CHICKEN_DCPR_1,
+//!                            DISP_ARB_CTL; default 1, `dispwa.rs`)
+//!   `i915.ccstrace=1`        klog line + synchronous flush per CCS step and a 250 ms heartbeat (default 0)
 //!   `i915.dumpvbt=0`         do not base64-dump the VBT into the klog (default 1)
 //!   `i915.ggttscan=0`        skip the GGTT occupancy scan (default 1)
 //!   `i915.selftest=LIST`     comma-separated, or `all`: store = execlists on
@@ -82,6 +85,8 @@ pub mod uapi_abi;
 pub mod softcs;
 pub mod vmbind;
 pub mod wa;
+pub mod dispwa;
+mod dispdbg;
 pub mod gen9_renderstate;
 mod probe;
 pub mod backlight;

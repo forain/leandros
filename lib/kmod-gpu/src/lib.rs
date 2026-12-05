@@ -44,6 +44,13 @@ pub fn emit(s: &str) {
     }
 }
 pub fn emit_logonly(s: &str) { emit(s) }
+/// Synchronous klog flush where the context may sleep (see the built-in `kenv`).
+pub fn can_flush() -> bool { kmod_kapi::nv::can_sleep() }
+pub fn klog_flush_sync() -> bool {
+    if !can_flush() { return false; }
+    kmod_kapi::nv::klog_flush();
+    true
+}
 pub fn now_ns() -> u64 { kmod_kapi::sched::monotonic_ns() }
 pub fn delay_us(us: u64) { kmod_kapi::sched::kthread::udelay(us) }
 

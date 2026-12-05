@@ -339,6 +339,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     } else if cl.split_ascii_whitespace().any(|t| t == "wdog.selftest=2") {
         sched::wdog_selftest_arm_forever();
     }
+    if cl.split_ascii_whitespace().any(|t| t == "wdog.klog=1") { sched::wdog_klog_enable(); }
     #[cfg(target_arch = "x86_64")]
     drivers::lapinv::run(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or(""));
     drivers::nvidia_probe::run(
