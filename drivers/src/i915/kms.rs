@@ -938,7 +938,7 @@ static BACKEND: KmsBackend = KmsBackend {
     console_restore: Some(console_restore),
 };
 
-/// `i915.ccs=0`: the same without I915_FORMAT_MOD_Y_TILED_CCS in IN_FORMATS.
+/// Default (CCS is opt-in with `i915.ccs=1`): no I915_FORMAT_MOD_Y_TILED_CCS in IN_FORMATS.
 static BACKEND_NOCCS: KmsBackend = KmsBackend {
     name: "i915-plane",
     mode,
@@ -1251,7 +1251,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     }
     super::pipeb_stub::init(d);
     super::pipeb::init(d);
-    crate::kenv::kms::register(if opt("i915.ccs") == Some(0) { &BACKEND_NOCCS } else { &BACKEND });
+    crate::kenv::kms::register(if super::hw::ccs_offered(opt("i915.ccs")) { &BACKEND } else { &BACKEND_NOCCS });
     ilog!("kms: flips {}; hardware cursor {}",
           if vbl { "on real vblank (queued, armed after the render fence, event at the latching vblank; i915.vblank=0: synchronous + 60 Hz synthetic events)" }
           else { "synchronous, events on the 60 Hz synthetic vblank" },

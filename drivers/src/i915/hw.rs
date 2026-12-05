@@ -1987,3 +1987,6 @@ pub fn bdb_block_name(id: u8) -> &'static str {
         57 => "generic DTD", 58 => "PSR", _ => "",
     }
 }
+
+/// Y_TILED_CCS is offered in IN_FORMATS only with `i915.ccs=1` (opt-in: an intermittent boot hang with CCS on).
+pub fn ccs_offered(opt: Option<u64>) -> bool { opt == Some(1) }
