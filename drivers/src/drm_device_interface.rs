@@ -4368,7 +4368,7 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
     BLOB_BUFFERS.lock().insert(handle, BlobHandle { obj, owner: open_id, ctx });
     // A v3d BO: the importer's GPU page table gets the mapping (a handle = access). On failure
     // (no memory for the importer's table) the import is undone: fail closed.
-    let v3d_info = BLOB_OBJS.lock().get(&obj).filter(|o| o.v3d_va != 0).map(|o| (o.v3d_va, o.phys, o.size));
+    let v3d_info = BLOB_OBJS.lock().get(&obj).filter(|o| o.v3d_va != 0).map(|o| (o.v3d_va, o.phys, v3d_va_len(o.v3d_va)));
     if let Some((va, phys, size)) = v3d_info {
         if let Some(v) = crate::v3d_class::registered() {
             if (v.map_bo)(open_id, obj, va, phys as u64, size) < 0 {
