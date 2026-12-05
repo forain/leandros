@@ -107,6 +107,11 @@ pub fn register_raw(ops: *const KWifiRadioOps, ctx: usize, legacy: *const KLegac
     let th: &'static str = Box::leak(th.into_boxed_str());
     if sched::kthread::spawn(th, move || {
         wm::run(mgr, &mut radio);
+        // Leave the class so the driver can register again (brcmfctl retry); keep the netif
+        // attach for the next manager of that name.
+        REGISTRY.lock().retain(|e| e.name != name);
+        let ifx = mgr.ifindex();
+        if ifx != 0 { PENDING.lock().push((String::from(name), ifx, mgr.ifname())); }
         (radio.ops.stopped)(radio.ctx);
     }).is_none() {
         REGISTRY.lock().retain(|e| e.name != name);

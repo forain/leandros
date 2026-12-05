@@ -474,6 +474,8 @@ impl Mgr {
 
     /// The ifindex events are tagged with (0 before [`Mgr::attach`]).
     pub fn ifindex(&self) -> u32 { self.ifindex.load(Ordering::Relaxed) }
+    /// The interface name given to [`Mgr::attach`].
+    pub fn ifname(&self) -> String { let n = *self.ifname.lock(); String::from_utf8_lossy(netctl_abi::util::cstr(&n)).into_owned() }
 
     /// Register with the netctl seam under `ifindex` (interface `name`).
     pub fn attach(&'static self, ifindex: IfIndex, name: &str) -> bool {
