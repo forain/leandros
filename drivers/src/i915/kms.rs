@@ -521,7 +521,6 @@ fn program(ctl: u32, stride: u32, offset: u32, surf: u32, aux: u32, wait: bool, 
             if NAT_WM_SET.load(Ordering::Relaxed) { write_wm(&ORIG_WM); }
         }
     }
-    m.w(preg(reg::PLANE_CTL_1_A), ctl);
     m.w(preg(reg::PLANE_STRIDE_1_A), stride);
     m.w(preg(reg::PLANE_OFFSET_1_A), offset);
     m.w(preg(hw::PLANE_AUX_DIST_1_A), aux);
@@ -530,6 +529,8 @@ fn program(ctl: u32, stride: u32, offset: u32, surf: u32, aux: u32, wait: bool, 
     // the watermarks computed against it (the cursor's range never moves and
     // the new plane range only grows into blocks no live plane uses).
     if DDB_PENDING.swap(false, Ordering::AcqRel) { m.w(preg(PLANE_BUF_CFG_1_A), DDB_PLANE.load(Ordering::Relaxed)); }
+    // PLANE_CTL (tiling, render decompression) last before PLANE_SURF, as Linux.
+    m.w(preg(reg::PLANE_CTL_1_A), ctl);
     m.w(preg(reg::PLANE_SURF_1_A), surf);
     if switch {
         irq_restore(flags);
@@ -917,7 +918,7 @@ const MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
 const MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
 
 /// I915_FORMAT_MOD_Y_TILED_CCS (fourcc_mod_code(INTEL, 4)): Y tiles + a CCS aux plane.
-const MOD_Y_TILED_CCS: u64 = 0x0100_0000_0000_0004;
+const MOD_Y_TILED_CCS: u64 = hw::MOD_Y_TILED_CCS;
 
 /// Geom pitch tag: bit 31 X-tiled, bit 30 Y-tiled (pitch is at most 32 KiB).
 fn geom_tiling_bits(t: hw::Tiling) -> u32 { match t { hw::Tiling::X => 1 << 31, hw::Tiling::Y => 1 << 30, hw::Tiling::YCcs => 1 << 29, _ => 0 } }
