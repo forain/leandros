@@ -195,12 +195,20 @@ pub(crate) fn register_camera(owner: KmodId, ops: &'static KCameraOps, ctx: usiz
     };
     let cam = Arc::new(Camera { owner, info: CamInfo { bcd_uvc: ci.bcd, formats }, slot: ci.slot, ops: GOps { ops, gate }, ctx });
     CAMERAS.lock().push(cam);
+    sysfs_add(DEV_CAM, VIDEO_MAJOR, 0);
     0
 }
 
 /// The camera with this ctx went away (unplugged).
 pub(crate) fn unregister_camera(ctx: usize) {
-    CAMERAS.lock().retain(|c| c.ctx != ctx);
+    let none = { let mut c = CAMERAS.lock(); c.retain(|c| c.ctx != ctx); c.is_empty() };
+    if none { sysfs_del(VIDEO_MAJOR, 0); }
+}
+
+/// sysfs `name` of /dev/video0: the card string of the first camera.
+pub(super) fn card_string() -> Option<alloc::string::String> {
+    let cam = camera(0)?;
+    Some(alloc::format!("UVC Camera (UVC {:x}.{:02x})", cam.info.bcd_uvc >> 8, cam.info.bcd_uvc & 0xFF))
 }
 
 /// True when /dev/video0 is open on a camera of `owner` (a busy pin for rmmod).

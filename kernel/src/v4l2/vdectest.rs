@@ -237,11 +237,14 @@ pub(super) fn init(_port: u32) {
     m2m::register(DEV_VDEC, &STATEFUL);
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);
+    register_node("/dev/media1", DEV_MEDIA_SF, MEDIA_MAJOR, 1);
     register_node("/dev/video11", DEV_VDEC_SL, VIDEO_MAJOR, 11);
     m2m::register(DEV_VDEC_SS, &STREAMING);
     register_node("/dev/video12", DEV_VDEC_SS, VIDEO_MAJOR, 12);
+    register_node("/dev/media3", DEV_MEDIA_SS, MEDIA_MAJOR, 3);
     m2m::register(DEV_VDEC_AS, &ASYNC);
     register_node("/dev/video13", DEV_VDEC_AS, VIDEO_MAJOR, 13);
+    register_node("/dev/media4", DEV_MEDIA_AS, MEDIA_MAJOR, 4);
     register_node("/dev/media0", DEV_MEDIA, MEDIA_MAJOR, 0);
     register_node("/dev/media-request", DEV_REQ, MEDIA_MAJOR, 255);
 }
