@@ -73,7 +73,7 @@ pub fn ident_line(r: &power::ProbeReport) -> alloc::string::String {
 /// SMS REE_CS/TEE_CS before and after the reset (bit31 = INTERRUPT).
 pub fn sms_line(r: &power::ProbeReport) -> alloc::string::String {
     alloc::format!("[v3d] sms ree=after:0x{:08x} tee=0x{:08x}->0x{:08x}\n",
-        r.sms_post[0], r.sms_pre[1], r.sms_post[1])
+        r.sms_post[0], r.sms_pre[1], r.sms_post[1]) + &alloc::format!("[v3d] sms clr ree=0x{:08x} tee=0x{:08x}\n", r.sms_clr[0], r.sms_clr[1])
 }
 
 /// Formats the one failure line.

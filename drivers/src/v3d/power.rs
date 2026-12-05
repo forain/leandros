@@ -139,6 +139,8 @@ pub struct ProbeReport {
     /// SMS REE_CS / TEE_CS (REE pre is not read: the REE read count is pinned by a test) right before and after the reset (evidence for the SPI 281 level).
     pub sms_pre: [u32; 2],
     pub sms_post: [u32; 2],
+    /// REE/TEE after trying to clear INTERRUPT (zero when it was not set).
+    pub sms_clr: [u32; 2],
     /// Firmware V3D domain reply (`NO_FW_DOMAIN` = step skipped or no reply), and PM_GRAFX
     /// right before / after it.
     pub fw_dom: u32,
@@ -354,7 +356,16 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
     if let Err(e) = sms_power_on(&regs, env) { return Err((e, rep)); }
     rep.sms_pre[1] = regs.sms_r(SMS_TEE_CS);
     match sms_reset(&regs, env) {
-        Ok(v) => { rep.sms_state = sms_state(v); rep.sms_post = [v, regs.sms_r(SMS_TEE_CS)]; }
+        Ok(v) => {
+            rep.sms_state = sms_state(v);
+            rep.sms_post = [v, regs.sms_r(SMS_TEE_CS)];
+            // Experiment: INTERRUPT may be write-1-to-clear in both state registers.
+            if v & SMS_INTERRUPT != 0 || rep.sms_post[1] & SMS_INTERRUPT != 0 {
+                regs.sms_w(SMS_REE_CS, SMS_INTERRUPT);
+                regs.sms_w(SMS_TEE_CS, SMS_INTERRUPT);
+                rep.sms_clr = [regs.sms_r(SMS_REE_CS), regs.sms_r(SMS_TEE_CS)];
+            }
+        }
         Err(e) => return Err((e, rep)),
     }
     if let Err(e) = identify(&regs, &mut rep) { return Err((e, rep)); }
