@@ -227,3 +227,7 @@ pub fn part_add(_disk: usize, _pno: u32, _start: u64, _bytes: u64) -> Result<usi
 pub fn part_del(_disk: usize, _pno: u32) -> bool { false }
 pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
 pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
+
+/// `[read ios, read sectors, write ios, write sectors]`; the compile-time SD
+/// path keeps no per-device counters, so `/proc/diskstats` shows zeros.
+pub fn io_stats(_dev_idx: usize) -> [u64; 4] { [0; 4] }
