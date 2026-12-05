@@ -390,6 +390,19 @@ static CRC_SRC: AtomicU32 = AtomicU32::new(0);
 const PIPE_CRC_CTL_A: u32 = 0x60050;
 const PIPE_CRC_RES_A: u32 = 0x60060;
 
+/// Pipe B/C (`pipe` 1/2) CRC after a flip of the `xtb` test framebuffers
+/// (3840x2168, taller than any mode, so the compositor's are never logged).
+pub(super) fn crc_log_ext(pipe: u32, token: u32, tiled: bool, w: u32, h: u32, pitch: u32) {
+    if !CRC_ON.load(Ordering::Relaxed) || w != 3840 || h != 2168 { return; }
+    let m = mmio();
+    let o = 0x1000 * pipe;
+    m.w(PIPE_CRC_CTL_A + o, 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);
+    crate::kenv::sched::kthread::msleep(80);
+    let v: [u32; 6] = core::array::from_fn(|i| m.r(PIPE_CRC_RES_A + o + 4 * i as u32));
+    ilog!("kms: crc pipe {} fb {} tiled={} {}x{} pitch {}: CTL 0x{:08x} RES {:08x?}",
+          ['A', 'B', 'C'][pipe as usize], token, tiled, w, h, pitch, m.r(PIPE_CRC_CTL_A + o), v);
+}
+
 fn crc_log(r: &FlipRegs) {
     let m = mmio();
     m.w(reg::pipe(PIPE_CRC_CTL_A, PIPE), 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);

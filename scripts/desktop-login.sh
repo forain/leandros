@@ -40,7 +40,7 @@ bin="$ROOT/userland/greetdlogin/target/$arch-unknown-linux-musl/release/greetd-l
 [[ -x "$bin" ]] || "$ROOT/userland/greetdlogin/build.sh" "$arch" >/dev/null
 $REMOTE deploy-files "$bin:/bin/greetd-login:755" >/dev/null
 
-uid="$($REMOTE run "while IFS=: read n x u rest; do [ \"\$n\" = $user ] && echo \$u; done < /etc/passwd" | tr -d '\r')"
+uid="$($REMOTE run "while IFS=: read n x u rest; do if [ \"\$n\" = $user ]; then echo \$u; fi; done < /etc/passwd; true" | tr -d '\r')" || true
 [[ -n "$uid" ]] || { echo "desktop-login: no account $user" >&2; exit 1; }
 
 # Session processes of the user already up? Then there is nothing to do.

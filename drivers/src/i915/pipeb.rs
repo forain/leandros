@@ -647,6 +647,7 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + 0x180, (m.r(base + 0x180) & !(7 << 10)) | super::hw::plane_ctl_tiling_bits(t));
     m.w(base + 0x19C, surf);
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
+    super::kms::crc_log_ext(pipe, token, tiled, fw, fh, pitch);
 }
 
 /// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the

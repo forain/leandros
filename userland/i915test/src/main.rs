@@ -750,12 +750,13 @@ unsafe fn wakebench(fd: c_int, n: u32) {
 /// X-tiled scanout: the same image in a linear and an X-tiled framebuffer is
 /// flipped linear, tiled, linear; the kernel (`i915.kmscrc=1`) logs the pipe
 /// CRC after each flip and the two linear CRCs must equal the tiled one.
-unsafe fn kms_xtilescan() -> i32 {
+unsafe fn kms_xtilescan(ext: bool) -> i32 {
     let cfd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
     if cfd < 0 { return 1; }
     let mut dummy = 0u64;
     if io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy).is_err() { out(b"    (card0 has another master: stop the compositor)\n"); return 1; }
-    let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
+    // ext: the external pipe B (CRTC 2, plane 32, already lit); 3840x2168 fbs, cropped to the mode.
+    let (w, hgt, pitch) = if ext { (3840u32, 2168u32, 15360u32) } else { (2560u32, 1600u32, 10240u32) };
     let size = pitch as usize * hgt as usize;
     let pat = |x: u32, y: u32| -> u32 { (x & 255) << 16 | (y & 255) << 8 | ((x ^ y) & 255) };
     let mut ids = [0u32; 3];
@@ -784,8 +785,13 @@ unsafe fn kms_xtilescan() -> i32 {
     }
     let mut fails = 0;
     for (i, &k) in [0usize, 1, 0, 2, 0].iter().enumerate() {
-        let prim = [(P_FB_ID, ids[k] as u64), (P_CRTC_ID, 1)];
-        let a = atomic(cfd, PLANE_PRIMARY, &prim, FLIP_EVENT, 0xB0 + i as u64).is_ok();
+        let a = if ext {
+            let st = plane_state(2, ids[k], 3840, 2160, -1);
+            atomic_objs(cfd, &[(32, &st[..10])], FLIP_EVENT, 0xB0 + i as u64).is_ok()
+        } else {
+            let prim = [(P_FB_ID, ids[k] as u64), (P_CRTC_ID, 1)];
+            atomic(cfd, PLANE_PRIMARY, &prim, FLIP_EVENT, 0xB0 + i as u64).is_ok()
+        };
         let ev = read_event(cfd, 1000);
         let okf = a && matches!(ev, Some((2, _, _)));
         report(b"xtile_flip", okf);
@@ -804,6 +810,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let mut infence_only = false;
     let mut hw = false;
     let mut xtile_only = false;
+    let mut xtile_ext = false;
     for i in 1..argc.max(1) as usize {
         if argv.is_null() { break; }
         let a = *argv.add(i);
@@ -814,6 +821,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if *a == b'h' && *a.add(1) == b'w' { hw = true; }
         // `i915test xtilescan`: flip a linear, an X-tiled and a linear fb of one image (needs DRM master and i915.kmscrc=1).
         if *a == b'x' && *a.add(1) == b't' { xtile_only = true; }
+        // `i915test xtb`: the same on the lit external pipe B (needs i915.kmscrc=1, DRM master).
+        if *a == b'x' && *a.add(1) == b't' && *a.add(2) == b'b' { xtile_ext = true; }
         if *a == b'-' && *a.add(1) == b'v' { VERBOSE = true; }
         if *a == b'c' && *a.add(1) == b'o' && *a.add(2) == b'h' { COH_ONLY = true; }
         // `i915test churn [N]`: only the BO-lifetime churn, N iterations.
@@ -843,7 +852,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     report(b"version_name_i915", ok);
     if !ok { out(b"    (not an i915 node: boot with i915.fake=2 in QEMU, i915.uapi=1 on the laptop)\n"); return 1; }
     if xtile_only {
-        let fl = kms_xtilescan();
+        let fl = kms_xtilescan(xtile_ext);
         close(fd);
         out(b"--- i915test xtilescan done, failures = ");
         out_num(fl as u64, false);
