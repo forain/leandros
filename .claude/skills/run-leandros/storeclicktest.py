@@ -94,7 +94,7 @@ g.click(w * 323 // 1000, h * 163 // 1000, w, h)
 g.key("ctrl-a"); g.typ("Flatseal"); g.key("ret")
 ser.pump(20 * scale)
 g.shot(f"{out}/probe-1.ppm")
-clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "").split(";") if c]
+clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "890,232;945,358").split(";") if c]
 for i, (cx, cy) in enumerate(clicks, 2):
     log("click at", cx, cy, "of", w, h)
     g.click(cx, cy, w, h)
