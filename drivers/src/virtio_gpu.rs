@@ -4551,6 +4551,12 @@ pub fn is_host_rendered(res_id: u32) -> bool {
     HOST_RENDERED.lock().contains(&res_id)
 }
 
+/// True when a virtio-gpu device was probed (false on boards whose KMS is
+/// another driver, e.g. the Pi 5 with v3d/pi_kms).
+pub fn present() -> bool {
+    VIRTIO_GPU.lock().is_some()
+}
+
 pub fn init() {
     // CONFIG_VIRTIO_GPU=n: never probe; VIRTIO_GPU stays None and the DRM /
     // KMS layers fall back as on a machine without the device.
