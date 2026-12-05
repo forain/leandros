@@ -340,7 +340,7 @@ mod hw {
 
     struct StuckEnv(u32);
     impl LineStuckEnv for StuckEnv {
-        fn disable_line(&self) { extern "C" { fn arch_irq_line_disable(id: u32); } unsafe { arch_irq_line_disable(self.0); } }
+        fn disable_line(&self) { crate::kenv::v3d::irq_line_disable(self.0) }
         fn gic_state(&self) -> u32 { crate::kenv::v3d::irq_line_state(self.0) }
     }
 

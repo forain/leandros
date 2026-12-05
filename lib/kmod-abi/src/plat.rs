@@ -179,6 +179,7 @@ pub mod sys_plat {
 pub mod sys_v3d {
     use crate::{KIrqHandler, KmodId};
     pub type BoHoldFn = unsafe extern "C" fn(u32, u32) -> i64;
+    pub type BoSpanFn = unsafe extern "C" fn(u32, u32, *mut u64) -> i32;
     pub type BoUnrefFn = unsafe extern "C" fn(u32);
     pub type BoFenceFn = unsafe extern "C" fn(u32, u32, u64);
     pub type QueueWaitFn = unsafe extern "C" fn(u64) -> i32;
@@ -196,6 +197,8 @@ pub mod sys_v3d {
     extern "C" {
         /// > 0 BO object held, 0 dumb BO (no reference), -2 not reachable by this open.
         pub fn kapi_v3d_bo_hold(handle: u32, open_id: u32) -> i64;
+        /// 1 and `out[0..2]` = (start, end) of the BO's GPU span; 0 not found.
+        pub fn kapi_v3d_bo_span(handle: u32, open_id: u32, out: *mut u64) -> i32;
         pub fn kapi_v3d_bo_unref(obj: u32);
         pub fn kapi_v3d_bo_fence(handle: u32, open_id: u32, fence: u64);
         /// Park the submitter up to 1 ms for queue room. 1 = a signal is pending (give up), 0 = retry.
@@ -218,5 +221,6 @@ pub mod sys_v3d {
         /// GIC SPI `intid` (not PCI INTx). Line or -errno.
         pub fn kapi_irq_request_spi(owner: KmodId, intid: u32, handler: KIrqHandler, ctx: usize) -> i64;
         pub fn kapi_irq_line_state(id: u32) -> u32;
+        pub fn kapi_irq_line_disable(id: u32);
     }
 }

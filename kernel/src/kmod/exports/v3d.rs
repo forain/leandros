@@ -19,6 +19,15 @@ macro_rules! v3d_gate {
 #[no_mangle]
 pub extern "C" fn kapi_v3d_bo_hold(h: u32, open_id: u32) -> i64 { v3d_gate!({ real::drm::v3d_bo_hold(h, open_id) }, { let _ = (h, open_id); -19 }) }
 #[no_mangle]
+pub unsafe extern "C" fn kapi_v3d_bo_span(h: u32, open_id: u32, out: *mut u64) -> i32 {
+    v3d_gate!({
+        match real::drm::v3d_bo_span(h, open_id) {
+            Some((a, b)) => { *out = a; *out.add(1) = b; 1 }
+            None => 0,
+        }
+    }, { let _ = (h, open_id, out); 0 })
+}
+#[no_mangle]
 pub extern "C" fn kapi_v3d_bo_unref(obj: u32) { v3d_gate!({ real::drm::v3d_bo_unref(obj) }, { let _ = obj; }) }
 #[no_mangle]
 pub extern "C" fn kapi_v3d_bo_fence(h: u32, open_id: u32, f: u64) { v3d_gate!({ real::drm::v3d_bo_fence(h, open_id, f) }, { let _ = (h, open_id, f); }) }
@@ -91,6 +100,13 @@ pub extern "C" fn kapi_irq_request_spi(owner: KmodId, intid: u32, handler: kmod_
     }, { let _ = (owner, intid, handler, ctx); -19 })
 }
 
+#[no_mangle]
+pub extern "C" fn kapi_irq_line_disable(id: u32) {
+    v3d_gate!({
+        extern "C" { fn arch_irq_line_disable(id: u32); }
+        unsafe { arch_irq_line_disable(id) }
+    }, { let _ = id; })
+}
 #[no_mangle]
 pub extern "C" fn kapi_irq_line_state(id: u32) -> u32 {
     v3d_gate!({

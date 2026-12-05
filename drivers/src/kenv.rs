@@ -247,6 +247,10 @@ pub mod v3d {
     }
     /// Hand the driver's `KV3dOps` table to core (`kapi_v3d_register`).
     pub fn register_ops(t: &'static crate::v3d_class::KV3dOps) { crate::v3d_class::register(t); }
+    pub fn irq_line_disable(id: u32) {
+        extern "C" { fn arch_irq_line_disable(id: u32); }
+        unsafe { arch_irq_line_disable(id) }
+    }
     /// GIC line state for the IRQ self-test / poll fallback (`kapi_irq_line_state`).
     pub fn irq_line_state(id: u32) -> u32 {
         extern "C" { fn arch_irq_line_state(id: u32) -> u32; }
