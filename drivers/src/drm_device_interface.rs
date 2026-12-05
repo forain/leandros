@@ -5274,8 +5274,8 @@ fn v3d_va_len(va: u64) -> u64 { V3D_VA_SPANS.lock().get(&va).copied().unwrap_or(
 
 /// `v3d_va:` line for /proc/drm/fence_stats: live BOs (spans), VA bytes, peaks.
 pub fn v3d_va_stats_text(s: &mut alloc::string::String) {
-    use core::fmt::Write;
-    use core::sync::atomic::Ordering::Relaxed;
+    use ::core::fmt::Write;
+    use ::core::sync::atomic::Ordering::Relaxed;
     let (n, bytes) = { let g = V3D_VA_SPANS.lock(); (g.len(), g.values().sum::<u64>()) };
     let _ = writeln!(s, "v3d_va: spans={} bytes={} peak_spans={} peak_bytes={} create_bo_nomem={}",
         n, bytes, V3D_VA_PEAK_SPANS.load(Relaxed), V3D_VA_PEAK_BYTES.load(Relaxed),

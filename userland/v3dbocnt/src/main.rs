@@ -31,6 +31,7 @@ const MAX_BIG: usize = 8;
 extern "C" {
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> isize;
     pub fn open(path: *const u8, oflag: c_int, ...) -> c_int;
+    pub fn exit(status: c_int) -> !;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn __errno_location() -> *mut c_int;
 }
@@ -113,4 +114,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if let Ok(h) = again { close_h(fd, h); }
     if !report(b"V3DBO_RECOVER", again.is_ok()) { fails += 1; }
     fails
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { exit(134); }
 }
