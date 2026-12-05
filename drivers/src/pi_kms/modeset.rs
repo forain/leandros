@@ -210,13 +210,17 @@ fn show_list(s: &mut State) -> Result<(usize, bool), &'static str> {
     Ok((head, true))
 }
 
-/// True (and logs once) when `m` exceeds the boot mode: refused as an unlisted timing (pibigmode).
+/// `pi.kms.big=1` was given.
+pub fn big_allowed() -> bool { proc::KNOB_BIG.load(Ordering::Relaxed) }
+
+/// True (and logs once) when `m` is beyond what the wgpu clients can configure (`bpolicy::CLIENT_MAX_DIM`)
+/// and larger than the boot mode: refused as an unlisted timing (pibigmode).
 pub fn refuse_bigger_than_boot(m: &Mode) -> bool {
     static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     let Some(boot) = boot_mode() else { return false };
-    if !bpolicy::larger_than_boot(m, &boot) { return false; }
+    if !bpolicy::refused_big(m, &boot, proc::KNOB_BIG.load(Ordering::Relaxed)) { return false; }
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        log(&format!("[pikms] mode {}x{} refused: larger than boot mode {}x{} (TODO pibigmode)\n", m.hdisplay, m.vdisplay, boot.hdisplay, boot.vdisplay));
+        log(&format!("[pikms] mode {}x{} refused: above {} and larger than boot mode {}x{} (wgpu clients cap, pi.kms.big=1 overrides)\n", m.hdisplay, m.vdisplay, bpolicy::CLIENT_MAX_DIM, boot.hdisplay, boot.vdisplay));
     }
     true
 }
@@ -262,6 +266,7 @@ pub fn set_mode(m: &Mode) -> Result<(), String> {
     }
     ms.cur = shown;
     ms.count += 1;
+    log_pixel_clock(ms);
     finish_state(s, head, is_bo, &shown);
     drop(g);
     // HSM only went up so far: bring it back down to what this mode needs, unless HDMI1 runs on it too.
@@ -272,6 +277,16 @@ pub fn set_mode(m: &Mode) -> Result<(), String> {
     *proc::MODE.lock() = format!("{} ({}x{} total)", fmt_mode(&shown), shown.htotal, shown.vtotal);
     log(&format!("[pikms] modeset #{} to {} ok in {} ms (list {} bo={})\n", ms.count, fmt_mode(&shown), sched::monotonic_ns().wrapping_sub(t0) / 1_000_000, head, is_bo as u8));
     Ok(())
+}
+
+/// Log the pixel clock the PHY PLL really runs at (from the `HDMI_RM_OFFSET` readback) against the
+/// mode's clock: `exact` when within 1 ppm.
+fn log_pixel_clock(ms: &Ms) {
+    let want = ms.cur.tmds_hz();
+    let reg = ms.port.rm_offset_reg();
+    let (got, ppb) = hdmi_phy::rm_reg_tmds(reg, want);
+    log(&format!("[pikms] pixel clock {}: want {} kHz, PHY PLL {} Hz (rm={:#x}, {:+} ppb) {}\n", fmt_mode(&ms.cur), ms.cur.clock_khz, got, reg, ppb,
+        if ppb.abs() <= 1000 { "exact" } else { "OFF" }));
 }
 
 /// Book-keeping after a modeset: the BO list (if any) is the live one, the old one goes stale, the
@@ -297,7 +312,12 @@ pub fn restore_boot() {
     if ms.cur == b { return; }
     let head = FW_LPTRS.load(Ordering::Relaxed) as usize & LPTRS_HEAD_MASK as usize;
     match hw_modeset(ms, &b, head) {
-        Ok(()) => { ms.cur = b; log("[pikms] boot mode restored for kexec\n"); }
+        Ok(()) => {
+            ms.cur = b;
+            log("[pikms] boot mode restored for kexec\n");
+            // HSM went up for a bigger mode: give it back before the next kernel inherits it.
+            if !super::hotplug::drm_is_up() { hdmi::lower_hsm(&clk::plan(b.clock_khz as u64 * 1000)); }
+        }
         Err(e) => log(&format!("[pikms] boot mode could not be restored for kexec: {}\n", e)),
     }
 }

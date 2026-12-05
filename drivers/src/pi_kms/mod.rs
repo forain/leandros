@@ -43,7 +43,7 @@ pub mod pv;
 pub mod regs;
 pub mod timing;
 
-pub use modeset::{boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
+pub use modeset::{big_allowed, boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
 
 use alloc::format;
 use alloc::string::String;
@@ -341,6 +341,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     *proc::MODE.lock() = format!("{}x{} ({}x{} total)", c0.width, c0.lines, timing.htotal(), timing.vtotal());
     proc::LIVE.store(1, Ordering::Relaxed);
     if level >= 2 {
+        proc::KNOB_BIG.store(cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.big=1"), Ordering::Relaxed);
         proc::KNOB_NOTIFY.store(!cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.notify=0"), Ordering::Relaxed);
         modeset::init(cmdline, hd, timing, pv::infer_ppc(c0.width, timing.hactive));
         hotplug::start(cmdline, hd);

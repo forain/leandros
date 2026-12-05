@@ -253,7 +253,11 @@ fn pa_modeset(t: &gpu_kms::KmsTiming) -> Result<(), DriverError> {
 fn pa_modes(out: &mut [gpu_kms::KmsTiming; 32]) -> usize {
     let ms = crate::pi_kms::modes();
     let mut n = 0;
+    let boot = crate::pi_kms::boot_mode();
+    let big = crate::pi_kms::big_allowed();
     for m in ms.iter().take(32) {
+        // A mode the pipe would refuse is not offered either (the wgpu clients cannot run on it).
+        if let Some(b) = boot { if crate::pi_kms::bpolicy::refused_big(m, &b, big) { continue; } }
         let (clock_khz, h, v, flags) = crate::pi_kms::bpolicy::to_drm(m);
         out[n] = gpu_kms::KmsTiming { clock_khz, h, v, flags };
         n += 1;

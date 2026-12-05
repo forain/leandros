@@ -33,6 +33,8 @@ pub static DLIST_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// EDID mode list (names), modeset count, and whether NOTIFY_DISPLAY_DONE is sent before the first modeset.
 pub static MODES: Mutex<String> = Mutex::new(String::new());
 pub static MODESETS: AtomicU64 = AtomicU64::new(0);
+/// `pi.kms.big=1`: modes above the wgpu clients' 2048 cap (and the boot mode) allowed.
+pub static KNOB_BIG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static KNOB_NOTIFY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static LAST_ERR: Mutex<String> = Mutex::new(String::new());
 pub static MODE: Mutex<String> = Mutex::new(String::new());
