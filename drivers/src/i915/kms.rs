@@ -635,6 +635,10 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
         ilog!("kms: ADDFB fb {} obj {} phys 0x{:x} {}x{} pitch {} -> GGTT 0x{:08x} ({} pages, PTE0 0x{:x})",
               slot + 1, bo.obj, bo.phys, req.width, req.height, req.pitch, ggtt_of(slot), pages, pte0);
     }
+    static FB_LOGS: AtomicU32 = AtomicU32::new(0);
+    if (req.width >= 640 || tiled) && FB_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+        ilog!("kms: addfb fb {} {}x{} pitch {} modifier {}", slot + 1, req.width, req.height, req.pitch, if tiled { "X_TILED" } else { "LINEAR" });
+    }
     fbs[slot] = Some(Fb { obj: bo.obj, phys: bo.phys, pages, pitch: req.pitch, offset: req.offset, width: req.width, height: req.height, tiled });
     Ok(slot as u32 + 1)
 }
@@ -710,7 +714,12 @@ pub(super) fn prepare(token: u32, src_x: u32, src_y: u32) -> Result<FlipRegs, Dr
 pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32)> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
-    if fb.tiled { return None; } // the extra pipes program linear planes only
+    if fb.tiled {
+        // the extra pipes program linear planes only
+        static REJ: AtomicU32 = AtomicU32::new(0);
+        if REJ.fetch_add(1, Ordering::Relaxed) < 8 { ilog!("kms: external pipe flip of X-tiled fb {} rejected (linear planes only)", token); }
+        return None;
+    }
     if uapi::kms_bo_needs_clflush(fb.obj) {
         uapi::kms_bo_take_dirty(fb.obj);
         flush_for_display(fb.phys + fb.offset as u64, fb.height as u64 * fb.pitch as u64);
