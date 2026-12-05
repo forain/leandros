@@ -124,6 +124,73 @@ pub fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -
     out
 }
 
+/// skl_compute_wm_params + skl_compute_plane_wm for one Y-tiled 4-byte-per-pixel
+/// plane on display version 9 (Linux v6.6, skl_watermark.c). `y_min_scanlines`
+/// is 4 doubled by the gen9 memory-bandwidth workaround (skl_needs_memory_bw_wa),
+/// so 8; plane_blocks_per_line = ceil(bytes_per_line * 8 / 512) / 8 (fixed16,
+/// rounded up) with no +1 below display version 10; y_tile_minimum =
+/// y_min_scanlines * plane_blocks_per_line; the selected result is
+/// max(method2, y_tile_minimum); level >= 1 adds Display WA #1126 (blocks +=
+/// ceil(y_tile_minimum), lines += y_min_scanlines) and is at least the level
+/// below. Level 0 carries no line count (skl_wm_has_lines). A level fits when
+/// blocks + 10 % <= `ddb`, the same bound the linear function uses (stricter
+/// than Linux's blocks + 1), else it and every level above stay disabled.
+pub fn skl_plane_wm_y(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    const CPP: u64 = 4;
+    const BLK: u64 = 512;
+    const YMIN: u64 = 8;
+    let mut out = [0u32; 9];
+    if clk == 0 || htot == 0 || ddb == 0 { return out; }
+    let htot = htot as u64;
+    let bytes_per_line = width as u64 * CPP;
+    let interm = (bytes_per_line * YMIN + BLK - 1) / BLK;
+    let pbl = ((interm << 16) + YMIN - 1) / YMIN; // fixed16, div_fixed16 rounds up
+    let ytmin = YMIN * pbl;
+    let up16 = |v: u64| (v + 0xFFFF) >> 16;
+    let mut prev_blocks = 0u64;
+    for level in 0..8 {
+        let latency = lat[level] as u64;
+        if latency == 0 { break; }
+        let m2 = ((latency * clk + htot * 1000 - 1) / (htot * 1000)) * pbl;
+        let sel = m2.max(ytmin);
+        let mut blocks = up16(sel) + 1;
+        if level >= 1 { blocks = blocks.max(up16(pbl)); }
+        let mut lines = (sel + pbl - 1) / pbl;
+        if level >= 1 {
+            blocks += up16(ytmin);
+            lines += YMIN;
+            blocks = blocks.max(prev_blocks);
+        }
+        let min_ddb = blocks + (blocks + 9) / 10;
+        let reg_lines = if level == 0 { 0 } else { lines };
+        if reg_lines > 31 || min_ddb > ddb as u64 || blocks > 0x3FF { break; }
+        prev_blocks = blocks;
+        out[level] = 1 << 31 | (reg_lines as u32) << 14 | blocks as u32;
+    }
+    out
+}
+
+/// Watermarks of a primary plane that may be scanned out linear, X-tiled or
+/// Y-tiled by the same modeset (the modifier of a later flip is not known when
+/// they are programmed): per level the larger of the linear and the Y-tiled
+/// blocks and lines, enabled only where both fit. Safe for every modifier;
+/// linear and X-tiled pay with possibly fewer enabled levels, never an underrun.
+pub fn skl_plane_wm_scanout(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    let l = skl_plane_wm(lat, clk, htot, width, ddb);
+    let y = skl_plane_wm_y(lat, clk, htot, width, ddb);
+    // Y level 0 does not fit (only a very wide pipe with a tiny DDB share):
+    // keep the linear levels so the modeset still works.
+    if y[0] >> 31 == 0 { return l; }
+    let mut out = [0u32; 9];
+    for i in 0..8 {
+        if l[i] >> 31 == 0 || y[i] >> 31 == 0 { break; }
+        let blocks = (l[i] & 0x3FF).max(y[i] & 0x3FF);
+        let lines = (l[i] >> 14 & 0x1F).max(y[i] >> 14 & 0x1F);
+        out[i] = 1 << 31 | lines << 14 | blocks;
+    }
+    out
+}
+
 /// The cursor's own watermarks (skl_compute_wm for the cursor plane): a
 /// `size`-wide ARGB8888 linear cursor against its `ddb` blocks, with every
 /// level above the lowest the pipe's plane (`plane_levels` enabled levels)

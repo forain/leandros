@@ -1515,3 +1515,144 @@ mod xtiled_tests {
         assert_eq!(x_tiled_pixel_offset(10240, 0, 8), 20 * 4096);
     }
 }
+
+#[cfg(test)]
+mod ytiled_tests {
+    use crate::ddb::{skl_plane_wm, skl_plane_wm_scanout, skl_plane_wm_y};
+    use crate::hw::*;
+
+    const LAT: [u32; 8] = [2, 4, 8, 22, 30, 30, 40, 50];
+    // eDP 1920x1080@60 and HDMI 3840x2160@30: (pixel clock kHz, htotal, width)
+    const EDP: (u64, u32, u32) = (148_500, 2200, 1920);
+    const HDMI: (u64, u32, u32) = (297_000, 4400, 3840);
+
+    #[test]
+    fn ctl_tiling_bits_y() {
+        assert_eq!(plane_ctl_tiling_bits(Tiling::Y), 0x1000);
+        assert_eq!(plane_tiling(plane_ctl_tiling_bits(Tiling::Y) | 1 << 31), Tiling::Y);
+        // the field is replaced, not or-ed, by a modifier change
+        let ctl = (0x8400_0000u32 | plane_ctl_tiling_bits(Tiling::X)) & !(7 << 10) | plane_ctl_tiling_bits(Tiling::Y);
+        assert_eq!(plane_tiling(ctl), Tiling::Y);
+    }
+
+    #[test]
+    fn y_stride_units() {
+        assert_eq!(plane_stride_reg(7680, Tiling::Y), Some(60));
+        assert_eq!(plane_stride_reg(15360, Tiling::Y), Some(120));
+        assert_eq!(plane_stride_reg(7744, Tiling::Y), None); // 64-aligned, not 128
+        assert_eq!(plane_stride_reg(7744, Tiling::Linear), Some(121));
+        assert_eq!(plane_stride_reg(32768, Tiling::Y), Some(256));
+        assert_eq!(plane_stride_reg(128 * 1024, Tiling::Y), None); // 10-bit field
+        assert_eq!(plane_stride_bytes(60, Tiling::Y), 7680);
+    }
+
+    #[test]
+    fn y_sizes_and_layout() {
+        assert_eq!(fb_bytes(7680, 1080, Tiling::Y), 7680 * 1088);
+        assert_eq!(fb_bytes(7680, 1088, Tiling::Y), 7680 * 1088);
+        assert_eq!(fb_bytes(15360, 2160, Tiling::Y), 15360 * 2176);
+        assert_eq!(tile_rows(Tiling::Y), 32);
+        assert_eq!(plane_offset_align(Tiling::Y), 4096);
+        assert_eq!(y_tiled_pixel_offset(7680, 0, 0), 0);
+        assert_eq!(y_tiled_pixel_offset(7680, 1, 0), 4);
+        assert_eq!(y_tiled_pixel_offset(7680, 3, 0), 12);
+        assert_eq!(y_tiled_pixel_offset(7680, 4, 0), 512); // next 16-byte column
+        assert_eq!(y_tiled_pixel_offset(7680, 0, 1), 16);
+        assert_eq!(y_tiled_pixel_offset(7680, 31, 31), 7 * 512 + 31 * 16 + 12);
+        assert_eq!(y_tiled_pixel_offset(7680, 32, 0), 4096); // next tile
+        assert_eq!(y_tiled_pixel_offset(7680, 0, 32), 60 * 4096);
+        // a tile is a bijection onto its 4 KiB
+        let mut seen = [false; 1024];
+        for y in 0..32 { for x in 0..32 { seen[(y_tiled_pixel_offset(7680, x, y) / 4) as usize] = true; } }
+        assert!(seen.iter().all(|&b| b));
+    }
+
+    /// Linux skl_compute_wm_params / skl_compute_plane_wm, gen9, Y-tiled
+    /// XRGB8888, written with exact rationals (num/den) instead of fixed16.
+    fn reference(clk: u64, htot: u32, width: u32) -> Vec<(u64, u64)> {
+        let ymin = 8u64; // 4 scanlines, doubled by skl_needs_memory_bw_wa
+        let interm = (width as u64 * 4 * ymin + 511) / 512;
+        let pbl = (interm, ymin); // blocks per line = interm / ymin
+        let ytmin = interm; // ymin * pbl
+        let mut prev = 0u64;
+        let mut out = vec![];
+        for (level, &lat) in LAT.iter().enumerate() {
+            let lines_m2 = (lat as u64 * clk + htot as u64 * 1000 - 1) / (htot as u64 * 1000);
+            let m2 = lines_m2 * pbl.0 / pbl.1; // exact: pbl.0 multiple of nothing, use ceil below
+            let m2c = (lines_m2 * pbl.0 + pbl.1 - 1) / pbl.1;
+            let _ = m2;
+            let sel = m2c.max(ytmin);
+            let mut blocks = sel + 1;
+            let mut lines = (sel * pbl.1 + pbl.0 - 1) / pbl.0;
+            if level >= 1 {
+                blocks = blocks.max((pbl.0 + pbl.1 - 1) / pbl.1) + ytmin;
+                lines += ymin;
+                blocks = blocks.max(prev);
+            }
+            prev = blocks;
+            out.push((blocks, if level == 0 { 0 } else { lines }));
+        }
+        out
+    }
+
+    #[test]
+    fn edp_1080p60_numbers() {
+        let w = skl_plane_wm_y(&LAT, EDP.0, EDP.1, EDP.2, 446);
+        assert_eq!(w[0], 0x8000_0079); // 15 * 8 + 1 blocks, no line count
+        for l in 1..8 { assert_eq!(w[l], 0x8004_00F1, "level {l}"); } // 241 blocks, 16 lines
+        assert_eq!(w[8], 0);
+        // the merged scanout wm is the Y one here (Y dominates linear); level 0
+        // keeps the linear function's line count, which the hardware ignores
+        let m = skl_plane_wm_scanout(&LAT, EDP.0, EDP.1, EDP.2, 446);
+        assert_eq!(m[0] & 0x3FF, 121);
+        assert_eq!(m[1..], w[1..]);
+    }
+
+    #[test]
+    fn hdmi_4k30_numbers_and_ddb_fit() {
+        let w = skl_plane_wm_y(&LAT, HDMI.0, HDMI.1, HDMI.2, 578);
+        assert_eq!(w[0], 0x8000_00F1); // 30 * 8 + 1
+        for l in 1..8 { assert_eq!(w[l], 0x8004_01E1, "level {l}"); } // 481 blocks, 16 lines
+        // 481 + 10 % does not fit 500 blocks: only level 0 stays enabled
+        let n = skl_plane_wm_y(&LAT, HDMI.0, HDMI.1, HDMI.2, 500);
+        assert_eq!(n[0], 0x8000_00F1);
+        assert!(n[1..8].iter().all(|&v| v == 0));
+        // does not even fit level 0
+        assert_eq!(skl_plane_wm_y(&LAT, HDMI.0, HDMI.1, HDMI.2, 200)[0], 0);
+    }
+
+    #[test]
+    fn matches_the_reference_formulas() {
+        for &(clk, htot, width) in &[EDP, HDMI, (148_500, 2200, 1280), (533_250, 4000, 3840), (241_500, 2720, 2560)] {
+            let r = reference(clk, htot, width);
+            let w = skl_plane_wm_y(&LAT, clk, htot, width, 1000);
+            for l in 0..8 {
+                let (b, ln) = r[l];
+                let en = ln <= 31 && b + (b + 9) / 10 <= 1000 && b <= 0x3FF;
+                if !en { assert!(w[l..8].iter().all(|&v| v == 0)); break; }
+                assert_eq!(w[l], 1 << 31 | (ln as u32) << 14 | b as u32, "{clk} {htot} {width} level {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn scanout_wm_covers_linear_and_y() {
+        for &(clk, htot, width) in &[EDP, HDMI] {
+            for ddb in [300u32, 446, 578, 892] {
+                let m = skl_plane_wm_scanout(&LAT, clk, htot, width, ddb);
+                let l = skl_plane_wm(&LAT, clk, htot, width, ddb);
+                let y = skl_plane_wm_y(&LAT, clk, htot, width, ddb);
+                if y[0] == 0 { assert_eq!(m, l); continue; }
+                for i in 0..8 {
+                    if m[i] >> 31 == 0 { assert!(m[i..8].iter().all(|&v| v == 0)); break; }
+                    assert!(l[i] >> 31 != 0 && y[i] >> 31 != 0);
+                    for (src, name) in [(l, "linear"), (y, "y")] {
+                        assert!(m[i] & 0x3FF >= src[i] & 0x3FF, "{name} blocks level {i}");
+                        assert!(m[i] >> 14 & 0x1F >= src[i] >> 14 & 0x1F, "{name} lines level {i}");
+                    }
+                }
+                assert!(m[0] >> 31 != 0, "level 0 always enabled when it fits");
+            }
+        }
+    }
+}
