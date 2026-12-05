@@ -30,3 +30,9 @@ fn vectors_and_iabt() {
     assert_eq!(iabt_esr(0), (0x20 << 26) | (1 << 25) | 0x10);
     assert_eq!(iabt_esr(5), (0x21 << 26) | (1 << 25) | 0x10);
 }
+
+#[test]
+fn dabt_esr_ec_by_mode() {
+    assert_eq!(dabt_esr(0), (0x24 << 26) | (1 << 25) | 0x10);
+    assert_eq!(dabt_esr(5), (0x25 << 26) | (1 << 25) | 0x10);
+}

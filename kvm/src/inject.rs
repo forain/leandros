@@ -35,3 +35,12 @@ pub fn iabt_esr(old: u64) -> u64 {
     let ec = if old & 0xf == 0 { EC_IABT_LOWER } else { EC_IABT_SAME };
     (ec << 26) | ESR_IL | FSC_EXTABT
 }
+
+pub const EC_DABT_LOWER: u64 = 0x24;
+pub const EC_DABT_SAME: u64 = 0x25;
+
+/// ESR_EL1 for a data abort injected by the hypervisor (Linux `kvm_inject_dabt`: synchronous external abort).
+pub fn dabt_esr(old: u64) -> u64 {
+    let ec = if old & 0xf == 0 { EC_DABT_LOWER } else { EC_DABT_SAME };
+    (ec << 26) | ESR_IL | FSC_EXTABT
+}
