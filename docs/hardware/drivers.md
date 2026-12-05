@@ -210,7 +210,7 @@ and is a loadable module on the kernel-owned Wi-Fi radio class (`kmodwifi`, see 
 The real Wi-Fi driver is `iwlwifi` in the `drivers` crate: Intel's 8265 (the laptop) as `wifi0`, with
 WPA2, scanning, roaming and the connection manager that `/dev/netctl` and the NetworkManager shim drive
 ([servers/netctl.md](../servers/netctl.md)). In QEMU, `wifi_sim` stands in for the radio and an access
-point, running the same station-side code paths. WPA3-Personal (SAE with P-256, hunt-and-peck and hash-to-element, anti-clogging, a PMKSA cache), 802.11w protected management frames (BIP-CMAC, SA Query), WPA3 transition fallback and roaming are implemented in the connection manager and run against `wifi_sim`'s SAE/MFP access points; the real radios (iwlwifi and the Pi 5's brcmf) do not yet report the `SAE`/`PMF`/`ROAM` capabilities, because firmware key install for BIP/IGTK and SAE authentication frames are not done, so WPA3 is unverified against a real AP. On 2.4 GHz the 8265 may use HT40 with the 20/40 coexistence rules (the AP must offer it and no 40 MHz-intolerant BSS may be seen in the span; `iwlwifi.ht40_24=0` disables it).
+point, running the same station-side code paths. WPA3-Personal (SAE with P-256, hunt-and-peck and hash-to-element, anti-clogging, a PMKSA cache), 802.11w protected management frames (BIP-CMAC, SA Query), WPA3 transition fallback and roaming are implemented in the connection manager and run against `wifi_sim`'s SAE/MFP access points; the real radios (iwlwifi and the Pi 5's brcmf) do not yet report the `SAE`/`PMF`/`ROAM` capabilities, because firmware key install for BIP/IGTK and SAE authentication frames are not done, so WPA3 is unverified against a real AP. On 2.4 GHz the 8265 may use HT40 with the 20/40 coexistence rules (the AP must offer it and no 40 MHz-intolerant BSS may be seen in the span; `iwlwifi.ht40_24=1` enables it, default off since it measured slower on the congested home band).
 
 ### Wi-Fi: QoS, HT and Block Ack
 
@@ -282,7 +282,7 @@ Kernel command-line knobs (`[iwlwifi] QoS/HT: …` in the boot log shows which a
 | `iwlwifi.lqrts=1` | off | RTS protection for aggregates in the LQ command (diagnostic; cut 2.4 GHz A-MPDU subframe loss about threefold without moving throughput) |
 | `iwlwifi.smps=static\|dynamic` | off | the SM power save we advertise; `static` makes the AP send one stream |
 | `iwlwifi.ldpc=0` | on | do not advertise LDPC receive |
-| `iwlwifi.ht40_24=0` | on | do not use 40 MHz on 2.4 GHz; by default 20/40 is used only when the AP offers it and no 40 MHz-intolerant BSS is seen in the span |
+| `iwlwifi.ht40_24=1` | off | use 40 MHz on 2.4 GHz; then 20/40 is used only when the AP offers it and no 40 MHz-intolerant BSS is seen in the span |
 | `iwlwifi.txagg=0` | on | no TX aggregation (no ADDBA request from us) |
 | `iwlwifi.ht40=0` | on | 20 MHz only, also on 5 GHz |
 | `iwlwifi.txant=a\|b` | automatic | transmit on one antenna only: no comparison, no toggling |

@@ -114,7 +114,9 @@
 //!   iwlwifi.ht40=0          (ht=1) 20 MHz only; default 1: 40 MHz on 5 GHz
 //!                           when the AP's HT operation allows it and the
 //!                           NVM allows 40 MHz on both 20 MHz halves
-//!   iwlwifi.ht40_24=0       (ht=1) 2.4 GHz stays 20 MHz; default 1: 40 MHz
+//!   iwlwifi.ht40_24=1       (ht=1) 40 MHz on 2.4 GHz; default 0: 20 MHz (on the
+//!                           congested home band 40 MHz measured 2-3x slower,
+//!                           lane ht40hw). With 1: 40 MHz
 //!                           when the AP's BSS is 40 MHz, the AP is not 40 MHz
 //!                           intolerant and no intolerant BSS in the scan
 //!                           overlaps the 40 MHz span (`wifi_ht::coex_40_24`)
@@ -291,9 +293,9 @@ static SMPS: AtomicU8 = AtomicU8::new(ht::SM_PS_DISABLED);
 static LDPC: AtomicBool = AtomicBool::new(true);
 /// iwlwifi.ht40 (default on): 40 MHz on 5 GHz where allowed.
 static HT40: AtomicBool = AtomicBool::new(true);
-/// iwlwifi.ht40_24 (default on): 40 MHz on 2.4 GHz when the AP runs a 40 MHz
+/// iwlwifi.ht40_24=1 (default OFF): 40 MHz on 2.4 GHz when the AP runs a 40 MHz
 /// BSS, is not 40 MHz intolerant and no intolerant neighbour overlaps.
-static HT40_24: AtomicBool = AtomicBool::new(true);
+static HT40_24: AtomicBool = AtomicBool::new(false);
 /// iwlwifi.vht (default on): VHT at 80 MHz on 5 GHz where allowed.
 static VHT: AtomicBool = AtomicBool::new(true);
 /// iwlwifi.vhttx (default off): VHT TX rates on a VHT link.
@@ -1470,7 +1472,7 @@ pub fn init(cmdline: &str) {
     LDPC.store(cmdline_val(cmdline, "iwlwifi.ldpc") != Some("0"), Ordering::Relaxed);
     TXAGG.store(cmdline_val(cmdline, "iwlwifi.txagg") != Some("0"), Ordering::Relaxed);
     HT40.store(cmdline_val(cmdline, "iwlwifi.ht40") != Some("0"), Ordering::Relaxed);
-    HT40_24.store(cmdline_val(cmdline, "iwlwifi.ht40_24") != Some("0"), Ordering::Relaxed);
+    HT40_24.store(cmdline_val(cmdline, "iwlwifi.ht40_24") == Some("1"), Ordering::Relaxed);
     VHT.store(cmdline_val(cmdline, "iwlwifi.vht") != Some("0"), Ordering::Relaxed);
     VHTTX.store(cmdline_val(cmdline, "iwlwifi.vhttx") != Some("0"), Ordering::Relaxed);
     AMSDU_TX.store(match cmdline_val(cmdline, "iwlwifi.amsdu") { Some("1") => true, Some("0") => false, _ => AMSDU_DEFAULT }, Ordering::Relaxed);
@@ -2685,9 +2687,16 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
             ht::Obss { channel: e.bss.channel, intolerant: h.ht_cap.map_or(false, |c| c.cap & ht::htcap::INTOLERANT_40 != 0) }
         }).collect()).unwrap_or_default();
         match ht::coex_40_24(&bht, ch, &others) {
-            Ok(o) if nvm40(ch) && nvm40(ht::secondary_channel(ch, o)) => Some(o),
+            Ok(o) if nvm40(ch) && nvm40(ht::secondary_channel(ch, o)) => {
+                let sec = ht::secondary_channel(ch, o) as i16;
+                let (lo, hi) = (ch.min(sec as u8) as i16 - 3, ch.max(sec as u8) as i16 + 3);
+                let inspan = others.iter().filter(|x| x.channel <= 14 && x.channel as i16 >= lo && x.channel as i16 <= hi).count();
+                ilog!("coex 20/40 (2.4 GHz): allowed, the AP offers 40 MHz and none of the {} other BSS within channels {}..{} (span {} BSS) is 40 MHz intolerant",
+                      others.len(), lo, hi, inspan);
+                Some(o)
+            }
             Ok(_) => { coex_why = Some("the NVM does not allow 40 MHz here"); None }
-            Err(w) => { coex_why = Some(w); None }
+            Err(w) => { ilog!("coex 20/40 (2.4 GHz): refused, {}", w); coex_why = Some(w); None }
         }
     } else {
         None
@@ -2698,7 +2707,7 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
                   o.ht_param & 3, (o.ht_param >> 2) & 1, bht.ht_cap.map_or(false, |c| c.sup_40()) as u8, ch, nvm40(ch) as u8,
                   match ht40 { Some(off) => format!("40 MHz (secondary ch {})", ht::secondary_channel(ch, off)),
                                None if !HT40.load(Ordering::Relaxed) => String::from("20 MHz (iwlwifi.ht40=0)"),
-                               None if band_24 && !HT40_24.load(Ordering::Relaxed) => String::from("20 MHz (iwlwifi.ht40_24=0)"),
+                               None if band_24 && !HT40_24.load(Ordering::Relaxed) => String::from("20 MHz (2.4 GHz HT40 is opt-in: iwlwifi.ht40_24=1)"),
                                None => match coex_why { Some(w) => format!("20 MHz ({})", w), None => String::from("20 MHz") } });
         }
     }
