@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub const KMOD_MAGIC: [u8; 8] = *b"LKMOD\0\0\x01";
-pub const KMOD_ABI_VERSION: u32 = 1;
+pub const KMOD_ABI_VERSION: u32 = 2;
 
 pub const EM_X86_64: u32 = 62;
 pub const EM_AARCH64: u32 = 183;
