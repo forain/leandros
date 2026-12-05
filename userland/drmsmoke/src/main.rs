@@ -2344,6 +2344,19 @@ unsafe fn hs_link(fd: c_int, conn: u32) -> u64 {
     (0..n).find(|&i| ids[i] == MC_P_LINK).map_or(99, |i| vals[i])
 }
 
+/// Bytes of `/sys/class/drm/card0-<TYPE>-<n>/edid` of extra connector `id` (-1 on error) and its
+/// first 8 bytes / extension count byte.
+unsafe fn hs_sys_edid(fd: c_int, id: u32) -> (isize, [u8; 8], u8, u8) {
+    let mut c = DrmModeGetConnector::default();
+    c.connector_id = id;
+    if ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut c as *mut _) != 0 { return (-1, [0; 8], 0, 0); }
+    let mut buf = [0u8; 1024];
+    let n = read_conn_attr(c.connector_type, c.connector_type_id, b"edid", &mut buf);
+    let mut h = [0u8; 8];
+    h.copy_from_slice(&buf[..8]);
+    (n, h, buf[126], buf[255])
+}
+
 unsafe fn hotplug_sim() -> i32 {
     let mut failures = 0i32;
     let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
@@ -2369,6 +2382,11 @@ unsafe fn hotplug_sim() -> i32 {
     let (c, m) = hs_conn(fd, 0x102);
     if !report(b"HP_PLUG_DP", ok && c == 1 && m >= 1) { failures += 1; }
     hp_drain(hp);
+
+    // The CEA-861 extension block reaches sysfs: 256 bytes, base block's extension count 1.
+    let (sn, hd, ext, _) = hs_sys_edid(fd, 0x101);
+    print_dec(b"hs: sysfs edid len=", sn.max(0) as u64);
+    if !report(b"HP_EDID_SYSFS_256", sn == 256 && hd == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] && ext == 1) { failures += 1; }
 
     // The HDMI sink has a 2-block EDID (base DTD 3840x2160@594 MHz over the HDMI limit, CEA VICs
     // 16/4/3/95): 1080p60 is offered, the 4K30 mode leads (highest resolution that fits), the
