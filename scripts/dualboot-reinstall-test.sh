@@ -20,7 +20,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 export LEANDROS_USB_ALLOW_GENERIC_GPU="${LEANDROS_USB_ALLOW_GENERIC_GPU:-1}"
 ARCH="${1:-aarch64}"
 case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64]"; exit 2 ;; esac
-FXDIR="${FX_DIR:-$HOME/code/leandros-artifacts/dualboot}"
+. "$(cd "$(dirname "$0")" && pwd)/lib/fxdir.sh"
+FXDIR="${FX_DIR:-$(fx_default_dir)}"
 WORK="$ROOT/target/dualboot-reinstall-test-$ARCH"
 IMG="$WORK/disk.img"
 RUN_ID="dbreinst-$ARCH"
@@ -107,7 +108,7 @@ echo "== images"
 rm -rf "$WORK"; mkdir -p "$WORK"
 SRC="$FXDIR/fxgap-$ARCH.img"
 [ -f "$SRC" ] || fail "missing $SRC"
-df -Pk "$HOME" | awk 'NR==2 && $4 < 60*1048576 { exit 1 }' || fail "less than 60 GiB free"
+df -Pk "$WORK" | awk 'NR==2 && $4 < 60*1048576 { exit 1 }' || fail "less than 60 GiB free"
 for f in "$SRC"*; do clone_cp "$f" "$WORK/$(basename "$f" | sed "s/fxgap-$ARCH/disk/")"; done
 STICK="$WORK/stick.img"
 export LEANDROS_USB_ALLOW_GENERIC_GPU=1  # QEMU fixture: non-INTEL image is fine
