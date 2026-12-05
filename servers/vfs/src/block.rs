@@ -102,6 +102,9 @@ pub struct DiskOps {
     pub write_blocks: fn(usize, u64, &[u8]) -> bool,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
+    /// `[read ios, read sectors, write ios, write sectors]` of backend entry
+    /// `idx` (512-byte sectors), for `/proc/diskstats`.
+    pub io_stats: fn(usize) -> [u64; 4],
     /// Changes whenever a backend entry is removed (an unplugged USB disk).
     pub removed_gen: fn() -> usize,
     /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
@@ -2021,10 +2024,10 @@ pub fn proc_partitions(buf: &mut [u8]) -> usize {
 
 /// `/proc/diskstats`, Linux 5.5+ layout: `major minor name` and 17 counters
 /// (reads, writes, discards, flushes: ios, merges, sectors, ticks; in flight,
-/// io ticks, weighted ticks). There is no per-device I/O accounting yet, so
-/// every counter reads 0, as on an idle Linux disk; the point is that every
-/// whole disk and partition is listed, which is what monitors (bottom, iostat)
-/// key their disk tables on. Stops at a line boundary when `buf` is full.
+/// io ticks, weighted ticks). Read/write ios and sectors are real counts of
+/// completed backend requests (raw nodes and the mounted filesystems alike); a
+/// whole disk also includes the I/O of its partitions, as on Linux. Merges,
+/// ticks, discards and flushes read 0. Stops at a line boundary when `buf` is full.
 pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     use core::fmt::Write;
     struct W<'a> { b: &'a mut [u8], n: usize }
@@ -2038,11 +2041,29 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     }
     let mut w = W { b: buf, n: 0 };
     let b = synced();
+    let o = ops();
     for e in b.iter() {
         if !e.in_use || e.special || e.size == 0 { continue; }
+        let mut st = [0u64; 4];
+        if let Some(o) = o {
+            let n = (o.disk_count)();
+            for k in 0..n {
+                let d = match (o.describe)(k) { Some(d) => d, None => continue };
+                if d.gone { continue; }
+                let mine = match e.backing {
+                    // A whole disk: itself plus its partitions (as on Linux).
+                    Backing::Disk(i) => k == i as usize || d.parent == Some(i as usize),
+                    Backing::Part { .. } => d.parent.is_some() && d.name[..d.nlen as usize] == *e.name(),
+                    Backing::Loop(_) => false,
+                };
+                if !mine { continue; }
+                let q = (o.io_stats)(k);
+                for j in 0..4 { st[j] += q[j]; }
+            }
+        }
         let mark = w.n;
-        if write!(w, "{:4} {:7} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", e.major, e.minor,
-                  core::str::from_utf8(e.name()).unwrap_or("?")).is_err() { w.n = mark; break; }
+        if write!(w, "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0 0 0 0\n", e.major, e.minor,
+                  core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[2], st[3]).is_err() { w.n = mark; break; }
     }
     w.n
 }
