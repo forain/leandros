@@ -89,12 +89,13 @@ pub fn match_drm(modes: &[Mode], clock_khz: u32, h: [u16; 4], v: [u16; 4], flags
 pub fn larger_than_boot(m: &Mode, boot: &Mode) -> bool { m.hdisplay > boot.hdisplay || m.vdisplay > boot.vdisplay }
 
 /// Largest surface dimension the COSMIC wgpu clients (greeter, panel, applets) can configure on the
-/// V3D Vulkan driver. Root cause of the old "bigger than boot" guard (lane pibigmode): V3D's
-/// `maxImageDimension2D` is 4096, below wgpu's `Limits::default()` (8192), so iced_wgpu's device
-/// request falls back to `Limits::downlevel_defaults()` whose `max_texture_dimension_2d` is 2048;
-/// `Surface::configure` for a wider/taller surface is a fatal validation error ("maximum extent
-/// for either dimension is 2048") and the greeter restart-loops. 1920x1080 only fits by luck.
-pub const CLIENT_MAX_DIM: u32 = 2048;
+/// V3D Vulkan driver. Root cause of the old "bigger than boot" guard (lane pibigmode): Mesa 25.3.6
+/// v3dv reported `maxImageDimension2D` 4096, below wgpu's `Limits::default()` (8192), so iced_wgpu's
+/// device request fell back to `Limits::downlevel_defaults()` (2048) and `Surface::configure` for a
+/// bigger surface was a fatal validation error. Lane v3d7680 (ports/mesa patch 0004 + gpu-env
+/// `V3D_WEBGPU_OVERRIDE=1`) makes v3dv report 8192 and render up to 7680 on V3D 7.1, so the cap is
+/// the V3D 7.1 framebuffer limit.
+pub const CLIENT_MAX_DIM: u32 = 7680;
 
 /// A mode the HDMI0 pipe must not switch to: it exceeds `CLIENT_MAX_DIM` in a dimension AND is larger
 /// than the boot mode (a boot mode that already exceeds it is kept, it exists anyway). `allow_big`

@@ -274,6 +274,12 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
             if [ "$_gpu_rc" = 0 ]; then
                 LEANDROS_RENDERER_PATH=v3d
                 LEANDROS_GL_RENDERER=$GL_RENDERER
+                # Mesa v3dv (ports/mesa patch 0004): V3D 7.1 renders up to 7680,
+                # and wgpu's default limits want maxImageDimension2D 8192;
+                # without this iced_wgpu falls back to downlevel (2048) and
+                # panics on bigger surfaces.
+                V3D_WEBGPU_OVERRIDE=1
+                export V3D_WEBGPU_OVERRIDE
             else
                 echo "gpu-env: v3d probe failed (rc=$_gpu_rc renderer='$GL_RENDERER')" >&2
                 unset VK_ICD_FILENAMES
