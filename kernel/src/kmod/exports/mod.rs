@@ -114,6 +114,7 @@ const _: kmod_abi::input::sys_input::InputSetCapsFn = kapi_input_set_caps;
 const _: kmod_abi::input::sys_input::InputSetCapsFn = kapi_input_set_props;
 const _: kmod_abi::blk::sys_blk::BoolFn = kapi_preempt_disabled;
 const _: kmod_abi::blk::sys_blk::VoidFn = kapi_preempt_enable_no_resched;
+const _: kmod_abi::blk::sys_blk::VoidFn = kapi_softlockup_touch;
 const _: kmod_abi::blk::sys_blk::CpuIdFn = kapi_cpu_id;
 const _: kmod_abi::blk::sys_blk::KickCpusFn = kapi_kick_cpus;
 const _: sys::CurrentPidFn = kapi_current_pid;
@@ -284,6 +285,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_kms_vblank_handle", kapi_kms_vblank_handle),
     sym!("kapi_kms_register", kapi_kms_register),
     sym!("kapi_kms_set_internal_panel", kapi_kms_set_internal_panel),
+    sym!("kapi_kms_register_fake_hpd", kapi_kms_register_fake_hpd),
     sym!("kapi_drm_hotplug", kapi_drm_hotplug),
     sym!("kapi_ext_present_stats", kapi_ext_present_stats),
     sym!("kapi_tmpfs_census", kapi_tmpfs_census),
@@ -414,6 +416,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_rel_pointer_advertise", kapi_rel_pointer_advertise),
     sym!("kapi_preempt_disabled", kapi_preempt_disabled),
     sym!("kapi_preempt_enable_no_resched", kapi_preempt_enable_no_resched),
+    sym!("kapi_softlockup_touch", kapi_softlockup_touch),
     sym!("kapi_cpu_id", kapi_cpu_id),
     sym!("kapi_kick_cpus", kapi_kick_cpus),
     sym!("kapi_plat_register", kapi_plat_register),

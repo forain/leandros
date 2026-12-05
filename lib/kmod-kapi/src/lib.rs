@@ -399,6 +399,10 @@ pub mod sched {
                 let n = crate::sys_common::mutex_new(self.name);
                 match self.h.compare_exchange(0, n, SeqCst, SeqCst) { Ok(_) => n, Err(cur) => cur }
             }
+            /// Blocking lock, as the kernel's `IoMutex::lock`: retries the bounded lock until it is held.
+            pub fn lock(&self) -> IoGuard<'_, T> {
+                loop { if let Some(g) = self.lock_bounded() { return g; } }
+            }
             pub fn try_lock_nowait(&self) -> Option<IoGuard<'_, T>> {
                 if crate::sys_common::mutex_trylock(self.handle()) { Some(IoGuard { m: self }) } else { None }
             }
@@ -621,6 +625,8 @@ pub mod input {
     pub fn rel_advertise(buttons: u8, hwheel: bool, hires: bool) {
         unsafe { sys_input::kapi_rel_pointer_advertise(buttons, hwheel, hires) }
     }
+    /// No-op: `kapi_input_register` (via `claim`) already marks the fixed node virtio in the evdev server.
+    pub fn note_virtio_node(_node: u32) {}
     pub fn register_stats_hook(_f: fn(&mut dyn core::fmt::Write)) {}
     pub fn vt_handoff_stats() -> (u64, u64) { (0, 0) }
 }
@@ -705,6 +711,7 @@ pub mod drm {
     /// Register a KMS table of `kind` (valid for the life of the module). 0, -22 bad, -17 already registered.
     pub fn kms_register(kind: u32, ops: *const u8, ctx: usize) -> i32 { unsafe { sys::kapi_kms_register(owner(), kind, ops, ctx) } }
     pub fn kms_set_internal_panel(v: bool) { unsafe { sys::kapi_kms_set_internal_panel(v) } }
+    pub fn kms_register_fake_hpd(f: extern "C" fn(u32, u32)) { unsafe { sys::kapi_kms_register_fake_hpd(owner(), f) } }
     pub fn hotplug(minor: u8) { unsafe { sys::kapi_drm_hotplug(minor) } }
     pub fn ext_present_stats() -> [u64; 3] { let mut o = [0u64; 3]; unsafe { sys::kapi_ext_present_stats(o.as_mut_ptr()) }; o }
     pub fn tmpfs_census() -> Option<[u64; 9]> { let mut o = [0u64; 9]; if unsafe { sys::kapi_tmpfs_census(o.as_mut_ptr()) } { Some(o) } else { None } }

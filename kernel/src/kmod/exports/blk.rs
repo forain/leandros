@@ -114,3 +114,7 @@ pub extern "C" fn kapi_kick_cpus(mask: u64) { drivers::kenv::ipi::kick_cpus(mask
 
 #[no_mangle]
 pub extern "C" fn kapi_preempt_enable_no_resched() { sched::preempt_enable_no_resched() }
+
+/// Start a fresh soft-lockup section (a CPU that halts waiting on a device is idle, not locked up).
+#[no_mangle]
+pub extern "C" fn kapi_softlockup_touch() { sched::softlockup_touch() }
