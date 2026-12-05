@@ -784,6 +784,27 @@ unsafe fn kms_xtilescan(ext: bool) -> i32 {
         ids[k] = fc.fb_id;
     }
     let mut fails = 0;
+    if ext {
+        // Light pipe B (CRTC 2, connector 0x101) in 3840x2160@30 (CEA 297 MHz), the external
+        // monitor's mode on the laptop; the greeter's exit leaves the pipe dark.
+        let mut mi = [0u8; 68];
+        let put16 = |m: &mut [u8; 68], o: usize, v: u16| { m[o..o + 2].copy_from_slice(&v.to_le_bytes()); };
+        mi[0..4].copy_from_slice(&297000u32.to_le_bytes());
+        put16(&mut mi, 4, 3840); put16(&mut mi, 6, 4016); put16(&mut mi, 8, 4104); put16(&mut mi, 10, 4400);
+        put16(&mut mi, 14, 2160); put16(&mut mi, 16, 2168); put16(&mut mi, 18, 2178); put16(&mut mi, 20, 2250);
+        mi[24..28].copy_from_slice(&30u32.to_le_bytes());
+        mi[32..32 + 8].copy_from_slice(b"3840x216");
+        let mut pb = PropBlob { data: mi.as_ptr() as u64, length: 68, blob_id: 0 };
+        if io(cfd, DRM_IOCTL_MODE_CREATEPROPBLOB, &mut pb).is_err() { out(b"    (no mode blob)\n"); return 1; }
+        let light = [(70u32, 2u64)];
+        let crtc = [(60u32, 1u64), (61u32, pb.blob_id as u64)];
+        let st = plane_state(2, ids[0], 3840, 2160, -1);
+        let r = atomic_objs(cfd, &[(0x101, &light), (2, &crtc), (32, &st[..10])], ATOMIC_ALLOW_MODESET | FLIP_EVENT, 0xB9);
+        let okm = r.is_ok() && matches!(read_event(cfd, 3000), Some((2, 0xB9, _)));
+        report(b"xtile_b_modeset", okm);
+        if !okm { return 1; }
+        sleep_ms(500);
+    }
     for (i, &k) in [0usize, 1, 0, 2, 0].iter().enumerate() {
         let a = if ext {
             let st = plane_state(2, ids[k], 3840, 2160, -1);
@@ -797,6 +818,27 @@ unsafe fn kms_xtilescan(ext: bool) -> i32 {
         report(b"xtile_flip", okf);
         if !okf { fails += 1; }
         sleep_ms(400);
+    }
+    if !ext {
+        // The cursor plane over a scanned-out X-tiled primary: image, then moves, each commit's event.
+        let st = [(P_FB_ID, ids[1] as u64), (P_CRTC_ID, 1)];
+        let t_ok = atomic(cfd, PLANE_PRIMARY, &st, FLIP_EVENT, 0xD0).is_ok() && matches!(read_event(cfd, 1000), Some((2, 0xD0, _)));
+        let mut cd = CreateDumb { width: 64, height: 64, bpp: 32, ..Default::default() };
+        let dumb = io(cfd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd).is_ok() && cd.handle != 0;
+        let mut cf = FbCmd2 { width: 64, height: 64, pixel_format: 0x3432_5241, ..Default::default() };
+        cf.handles[0] = cd.handle;
+        cf.pitches[0] = cd.pitch;
+        let cadded = dumb && io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut cf).is_ok() && cf.fb_id != 0;
+        let cur = [(P_CRTC_ID, 1u64), (P_FB_ID, cf.fb_id as u64), (P_CRTC_X, 100), (P_CRTC_Y, 100),
+            (P_CRTC_W, 64), (P_CRTC_H, 64), (P_SRC_X, 0), (P_SRC_Y, 0), (P_SRC_W, 64 << 16), (P_SRC_H, 64 << 16)];
+        let mut cok = t_ok && cadded && atomic(cfd, PLANE_CURSOR, &cur, FLIP_EVENT, 0xD1).is_ok() && matches!(read_event(cfd, 1000), Some((2, 0xD1, _)));
+        for (i, x) in [300u64, 700, 1100].iter().enumerate() {
+            cok = cok && atomic(cfd, PLANE_CURSOR, &[(P_CRTC_X, *x), (P_CRTC_Y, 100 + 200 * i as u64)], FLIP_EVENT, 0xD2 + i as u64).is_ok()
+                && matches!(read_event(cfd, 1000), Some((2, u, _)) if u == 0xD2 + i as u64);
+            sleep_ms(100);
+        }
+        report(b"xtile_cursor_moves_over_tiled_primary", cok);
+        if !cok { fails += 1; }
     }
     fails
 }
