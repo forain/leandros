@@ -214,6 +214,8 @@ unsafe fn session_main(master: c_int, slave: c_int) -> i32 {
     tcsetpgrp(slave, me);
     if !test_background_read_sigttin(master, slave, me) { failures += 1; }
     tcsetpgrp(slave, me);
+    if !test_background_reread_restop(master, slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_background_read_ignored_eio(slave, me) { failures += 1; }
     tcsetpgrp(slave, me);
     if !test_tcsetpgrp_from_background_sigttou(slave, me) { failures += 1; }
@@ -515,11 +517,62 @@ unsafe fn test_background_read_sigttin(master: c_int, slave: c_int, me: pid_t) -
         diag(b"waitpid_ret\0", got as i64);
         diag(b"waitpid_errno\0", errno() as i64);
         diag(b"waitpid_status\0", st as i64);
+        // What the child is doing now: told apart (A) exited, (B) -1, (C) unwritten status.
+        let mut st2: c_int = 0;
+        let r2 = waitpid(child, &mut st2, WNOHANG);
+        diag(b"child_wnohang_ret\0", r2 as i64);
+        diag(b"child_wnohang_status\0", st2 as i64);
+        if r2 == child && wifexited(st2) { diag(b"child_exit_code\0", wexitstatus(st2) as i64); }
+        diag(b"child_proc_state\0", proc_state(child) as i64);
         kill_reap(child); return fail_at(name, 8);
     }
     // Still alive and still waiting for input.
     if waitpid(child, &mut st, WNOHANG | WUNTRACED) != 0 { kill_reap(child); return fail_at(name, 9); }
     if write(master, b"y\n".as_ptr(), 2) != 2 { kill_reap(child); return fail_at(name, 10); }
+    let st = match reap(child) { Some(s) => s, None => { kill_reap(child); return fail_at(name, 11); } };
+    if tcsetpgrp(slave, me) != 0 { return fail_at(name, 12); }
+    if !wifexited(st) || wexitstatus(st) != 0 { return fail_at(name, 13); }
+    report(name, true)
+}
+
+// ── 2b. SIGCONT without the terminal: the reader stops again, and that stop
+// supersedes the unreported continue (Linux signal_set_stop_flags) ──────────
+
+unsafe fn test_background_reread_restop(master: c_int, slave: c_int, me: pid_t) -> bool {
+    let name = b"background_reread_restop\0";
+    if tcgetpgrp(slave) != me { return fail_at(name, 1); }
+    let child = fork();
+    if child < 0 { return fail_at(name, 2); }
+    if child == 0 {
+        if !own_pgrp() { _exit(90); }
+        read_slave_then_exit(slave, -1);
+    }
+    match wait_stopped(child) {
+        Some(sig) if sig == SIGTTIN => {}
+        _ => { kill_reap(child); return fail_at(name, 3); }
+    }
+    // Continue it while it is still a background group: it retries the read
+    // and stops again. SIGCONT zeroed the stop record, so this report can
+    // only be the second stop.
+    if kill(child, SIGCONT) != 0 { kill_reap(child); return fail_at(name, 4); }
+    match wait_stopped(child) {
+        Some(sig) if sig == SIGTTIN => {}
+        _ => { kill_reap(child); return fail_at(name, 5); }
+    }
+    // The continue was superseded by the re-stop.
+    let mut st: c_int = 0;
+    if waitpid(child, &mut st, WCONTINUED | WNOHANG) != 0 { kill_reap(child); return fail_at(name, 6); }
+    // A fresh continue, with the terminal handed over first, is reported.
+    if tcsetpgrp(slave, child) != 0 { kill_reap(child); return fail_at(name, 7); }
+    if kill(child, SIGCONT) != 0 { kill_reap(child); return fail_at(name, 8); }
+    let mut got: pid_t = 0;
+    for _ in 0..300 {
+        got = waitpid(child, &mut st, WCONTINUED | WNOHANG);
+        if got != 0 { break; }
+        nap();
+    }
+    if got != child || !wifcontinued(st) { kill_reap(child); return fail_at(name, 9); }
+    if write(master, b"z\n".as_ptr(), 2) != 2 { kill_reap(child); return fail_at(name, 10); }
     let st = match reap(child) { Some(s) => s, None => { kill_reap(child); return fail_at(name, 11); } };
     if tcsetpgrp(slave, me) != 0 { return fail_at(name, 12); }
     if !wifexited(st) || wexitstatus(st) != 0 { return fail_at(name, 13); }
