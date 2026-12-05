@@ -329,6 +329,14 @@ static INTERNAL_PANEL: AtomicBool = AtomicBool::new(false);
 pub fn set_internal_panel(v: bool) { INTERNAL_PANEL.store(v, Ordering::Release); }
 pub fn internal_panel() -> bool { INTERNAL_PANEL.load(Ordering::Acquire) }
 
+/// The internal panel's EDID read over its AUX channel, and its preferred
+/// timing when that matches the native mode the pipe runs.
+static PANEL_EDID: spin::Mutex<Option<alloc::vec::Vec<u8>>> = spin::Mutex::new(None);
+static PANEL_TIMING: spin::Mutex<Option<KmsTiming>> = spin::Mutex::new(None);
+pub fn set_panel_edid(e: alloc::vec::Vec<u8>, t: Option<KmsTiming>) { *PANEL_EDID.lock() = Some(e); *PANEL_TIMING.lock() = t; }
+pub fn panel_edid() -> Option<alloc::vec::Vec<u8>> { PANEL_EDID.lock().clone() }
+pub fn panel_timing() -> Option<KmsTiming> { *PANEL_TIMING.lock() }
+
 /// Possible-CRTC mask of extra `idx`, 0 when no backend/CRTC.
 pub fn ext_crtc_mask(idx: usize) -> u32 { outputs().map_or(0, |o| (o.crtc_mask)(idx)) | pipe2_mask(idx) }
 

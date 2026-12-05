@@ -440,6 +440,15 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     Some(inf)
 }
 
+/// The eDP panel's EDID over DDC-on-AUX (DDI-A, AUX channel A, i2c 0x50), the
+/// same path the DP outputs use. `None` when the read fails or the EDID is invalid.
+pub(super) fn read_edp_edid(d: &Device) -> Option<alloc::vec::Vec<u8>> {
+    if d.fake { return None; }
+    let m = Mmio { va: d.mmio.va };
+    let e = with_pw2(|| super::edid::read_all(|blk, out| aux_i2c_read_block(&m, 0, blk, out))).ok()?;
+    if e.len() >= 128 && e[..8] == [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] && super::edid::checksum_ok(&e) { Some(e) } else { None }
+}
+
 /// drm_add_modes_noedid: 1024x768, 800x600, 640x480 at 60 Hz (DMT timings).
 fn fallback_modes(inf: &mut KmsConnInfo) {
     let t = |clock_khz, h: [u16; 4], v: [u16; 4], flags| KmsTiming { clock_khz, h, v, flags };

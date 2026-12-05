@@ -529,6 +529,7 @@ pub mod sys {
         pub fn kapi_kms_register(owner: super::KmodId, kind: u32, ops: *const u8, ctx: usize) -> i32;
         pub fn kapi_kms_set_internal_panel(v: bool);
         pub fn kapi_kms_register_fake_hpd(owner: super::KmodId, f: extern "C" fn(u32, u32));
+        pub fn kapi_kms_set_panel_edid(edid: *const u8, len: usize, timing: *const u32);
         pub fn kapi_boot_fb(out: *mut super::KBootFb) -> bool;
         pub fn kapi_backlight_register(owner: super::KmodId, get: Option<super::KBlGetFn>, set: Option<super::KBlSetFn>, ctx: usize) -> i32;
         pub fn kapi_page_ref_many(frames: *const usize, n: usize);
