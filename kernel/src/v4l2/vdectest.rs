@@ -26,9 +26,9 @@ pub(crate) const CID_VDEC_DYN: u32 = 0x00A4_0FF1;
 pub(crate) const CID_VDEC_MODE: u32 = 0x00A4_0FF2;
 pub(crate) const CID_VDEC_RATE: u32 = 0x00A4_0FF3;
 
-static CTRLS_ASYNC: [CtrlDef; 3] = [
-    CtrlDef { id: CID_MIN_BUFFERS_FOR_CAPTURE, ty: 1, name: "Minimum Number of Capture Buffers",
-              min: 1, max: 32, step: 1, def: 2, flags: 0x4, elem_size: 0 },
+// No MIN_BUFFERS_FOR_CAPTURE: the fake VDT1 coded format is no codec v4l2-compliance knows, so it
+// (rightly) expects that control only on real stateful decoders.
+static CTRLS_ASYNC: [CtrlDef; 2] = [
     CtrlDef { id: CID_VDEC_MODE, ty: 3, name: "vdec-test Mode", min: 0, max: 2, step: 1, def: 1, flags: 0, elem_size: 0 },
     CtrlDef { id: CID_VDEC_RATE, ty: 9, name: "vdec-test Rate", min: 0, max: 2, step: 1, def: 0, flags: 0, elem_size: 0 },
 ];
@@ -237,11 +237,14 @@ pub(super) fn init(_port: u32) {
     m2m::register(DEV_VDEC, &STATEFUL);
     m2m::register(DEV_VDEC_SL, &STATELESS);
     register_node("/dev/video10", DEV_VDEC, VIDEO_MAJOR, 10);
+    register_node("/dev/media1", DEV_MEDIA_SF, MEDIA_MAJOR, 1);
     register_node("/dev/video11", DEV_VDEC_SL, VIDEO_MAJOR, 11);
     m2m::register(DEV_VDEC_SS, &STREAMING);
     register_node("/dev/video12", DEV_VDEC_SS, VIDEO_MAJOR, 12);
+    register_node("/dev/media3", DEV_MEDIA_SS, MEDIA_MAJOR, 3);
     m2m::register(DEV_VDEC_AS, &ASYNC);
     register_node("/dev/video13", DEV_VDEC_AS, VIDEO_MAJOR, 13);
+    register_node("/dev/media4", DEV_MEDIA_AS, MEDIA_MAJOR, 4);
     register_node("/dev/media0", DEV_MEDIA, MEDIA_MAJOR, 0);
     register_node("/dev/media-request", DEV_REQ, MEDIA_MAJOR, 255);
 }

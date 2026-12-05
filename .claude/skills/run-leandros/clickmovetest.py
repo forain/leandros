@@ -55,9 +55,19 @@ try:
         cb.log("LOGIN try", t, up)
         if up: break
     cb.save("1-desktop")
-    cb.key("meta_l-t", 0); time.sleep(25); cb.save("2-term")
+    # A key sent right after the desktop comes up can be lost on a slow (TCG) guest: launch the
+    # terminal and type the wrapper until the process / its WAYLAND_DEBUG log really exist.
+    for t in range(4):
+        cb.key("meta_l-t", 0); time.sleep(25); cb.save(f"2-term{t}")
+        up = "cosmic-term" in cb.SER.cmd("cat /proc/[0-9]*/comm", 30)
+        cb.log("TERM try", t, up)
+        if up: break
     cb.SER.cmd("echo 'WAYLAND_DEBUG=1 exec cosmic-term 2>/tmp/wd.log' > /tmp/wd.sh; chmod 755 /tmp/wd.sh", 15)
-    cb.typ("sh /tmp/wd.sh"); cb.key("ret", 0); time.sleep(30); cb.save("3-term2")
+    for t in range(4):
+        cb.typ("sh /tmp/wd.sh"); cb.key("ret", 0); time.sleep(30); cb.save(f"3-term2-{t}")
+        has = "WD2OK" in cb.SER.cmd("test -f /tmp/wd.log && echo WD$((1+1))OK", 20)
+        cb.log("WDLOG try", t, has)
+        if has: break
     cb.log("PS", cb.SER.cmd("ls -l /tmp/wd.log; wc -l /tmp/wd.log", 20)[-300:].replace("\n", " | "))
     count("base")
     for tag, fn in (("still", still), ("batched", batched), ("interleaved", interleaved), ("still2", still)):

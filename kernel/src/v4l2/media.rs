@@ -59,8 +59,14 @@ pub(super) fn handle_media(msg: &Message) -> Message {
 
 /// (driver, bus_info, entity prefix, video node minor) of the media node `dev`.
 fn media_desc(dev: u32) -> (&'static str, &'static str, &'static str, u32) {
-    if dev == DEV_MEDIA_HEVC { ("rpi-hevc-dec", "platform:rpi-hevc-dec", "rpi-hevc-dec", HEVC_VIDEO_MINOR) }
-    else { ("vdec-test", "platform:vdec-test", "vdec-test", 11) }
+    // bus_info equals the video node's, which is how v4l2-compliance pairs a video node with its media device.
+    match dev {
+        DEV_MEDIA_HEVC => ("rpi-hevc-dec", "platform:rpi-hevc-dec", "rpi-hevc-dec", HEVC_VIDEO_MINOR),
+        DEV_MEDIA_SF => ("vdec-test", "platform:vdec-test", "vdec-test-stateful", 10),
+        DEV_MEDIA_SS => ("vdec-test", "platform:vdec-test-stream", "vdec-test-stream", 12),
+        DEV_MEDIA_AS => ("vdec-test", "platform:vdec-test-async", "vdec-test-async", 13),
+        _ => ("vdec-test", "platform:vdec-test-stateless", "vdec-test", 11),
+    }
 }
 
 pub(super) fn ioctl_media(pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {

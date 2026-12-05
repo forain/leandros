@@ -146,12 +146,27 @@ pub fn upm_units(pitch: u32, lines_code: u32) -> u32 {
 /// Compose a list: the primary entry, the planes in order, END. Returns the word count and, per
 /// plane, its entry offset (`None` when absent).
 pub fn build_list(out: &mut [u32; LIST_MAX], primary: &[u32; WORDS], planes: &[Option<[u32; WORDS]>; SLOTS]) -> (usize, [Option<usize>; SLOTS]) {
+    build_list_ordered(out, primary, planes, &[0, 1, CURSOR])
+}
+
+/// The cursor's zpos: always on top, not changeable.
+pub const CURSOR_ZPOS: u32 = 255;
+
+/// Stacking order of the slots, bottom first: overlays by (zpos, index), the cursor last.
+pub fn stack_order(zpos: &[u32; SLOTS]) -> [usize; SLOTS] {
+    let mut o = [0, 1, CURSOR];
+    if zpos[1] < zpos[0] { o.swap(0, 1); }
+    o
+}
+
+/// `build_list` with the planes entered in `order`.
+pub fn build_list_ordered(out: &mut [u32; LIST_MAX], primary: &[u32; WORDS], planes: &[Option<[u32; WORDS]>; SLOTS], order: &[usize; SLOTS]) -> (usize, [Option<usize>; SLOTS]) {
     let mut at = 0;
     let mut offs = [None; SLOTS];
     out[..WORDS].copy_from_slice(primary);
     at += WORDS;
-    for (i, p) in planes.iter().enumerate() {
-        if let Some(w) = p {
+    for &i in order.iter() {
+        if let Some(w) = &planes[i] {
             out[at..at + WORDS].copy_from_slice(w);
             offs[i] = Some(at);
             at += WORDS;
@@ -229,6 +244,8 @@ pub struct SlotSet {
     pub req: [Option<Req>; SLOTS],
     pub obj: [u32; SLOTS],
     pub upm: [Option<(u32, u32, u32)>; SLOTS],
+    /// Stacking value per slot (overlays changeable, the cursor fixed at `CURSOR_ZPOS`).
+    pub zpos: [u32; SLOTS],
 }
 
 /// A composed list: words, per-plane entry offsets, the BO of every plane that made it in, and the
@@ -242,7 +259,7 @@ pub struct Composed {
 }
 
 impl SlotSet {
-    pub const fn new() -> Self { SlotSet { req: [None; SLOTS], obj: [0; SLOTS], upm: [None; SLOTS] } }
+    pub const fn new() -> Self { SlotSet { req: [None; SLOTS], obj: [0; SLOTS], upm: [None; SLOTS], zpos: [1, 2, CURSOR_ZPOS] } }
 
     /// Slot `i`'s UPM block for a plane of `pitch`; a block too small is handed to `retire` (still
     /// allocated: the HVS may fetch from it until the old list is gone) and replaced.
@@ -294,7 +311,7 @@ impl SlotSet {
             if i == CURSOR { placed_cursor = Some(pl); }
         }
         let mut out = [0u32; LIST_MAX];
-        let (len, offs) = build_list(&mut out, primary, &words);
+        let (len, offs) = build_list_ordered(&mut out, primary, &words, &stack_order(&self.zpos));
         let cursor = match (offs[CURSOR], placed_cursor) { (Some(o), Some(pl)) => Some((o, pl)), _ => None };
         Composed { out, len, offs, ov, cursor }
     }

@@ -101,7 +101,9 @@ def click(x, y, w, h, button="left"):
 
 
 def clone_path(arch, what="boot"):
-    return f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-nmsession-{what}-{arch}.img"
+    p = f"/tmp/leandros-{os.environ['LEANDROS_RUN_ID']}-nmsession-{what}-{arch}.img"
+    imgclone.track(p)
+    return p
 
 
 def main():

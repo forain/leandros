@@ -7,6 +7,7 @@ pub(crate) const EVENT_ALL: u32 = 0;
 pub(crate) const EVENT_EOS: u32 = 2;
 pub(crate) const EVENT_SOURCE_CHANGE: u32 = 5;
 pub(crate) const SRC_CH_RESOLUTION: u32 = 1;
+const EVENT_CTRL_T: u32 = 3;
 const MAX_QUEUED: usize = 32;
 
 pub(crate) const VIDIOC_SUBSCRIBE_EVENT: usize = 0x4020_565A;
@@ -16,7 +17,7 @@ pub(crate) const VIDIOC_DQEVENT: usize = 0x8088_5659;
 struct Sub { ty: u32, id: u32, seq: u32 }
 
 #[derive(Clone, Copy)]
-struct Ev { ty: u32, id: u32, data0: u32, seq: u32, ts_ns: u64 }
+struct Ev { ty: u32, id: u32, u: [u8; 64], seq: u32, ts_ns: u64 }
 
 #[derive(Default)]
 pub(crate) struct EventQ {
@@ -34,10 +35,28 @@ impl EventQ {
     pub fn send(&mut self, ty: u32, id: u32, data0: u32) -> bool {
         let Some(s) = self.subs.iter_mut().find(|s| s.ty == ty && s.id == id) else { return false };
         s.seq = s.seq.wrapping_add(1);
-        let ev = Ev { ty, id, data0, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() };
+        let mut u = [0u8; 64];
+        u[0..4].copy_from_slice(&data0.to_le_bytes());
+        let ev = Ev { ty, id, u, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() };
         if self.q.len() >= MAX_QUEUED { self.q.pop_front(); }
         self.q.push_back(ev);
         true
+    }
+
+    /// The initial V4L2_EVENT_CTRL of a SEND_INITIAL subscription (changes = value|flags|range).
+    pub fn send_ctrl(&mut self, id: u32, ty: u32, value: i32, flags: u32, min: i32, max: i32, step: i32, def: i32) {
+        let Some(s) = self.subs.iter_mut().find(|s| s.ty == EVENT_CTRL_T && s.id == id) else { return };
+        s.seq = s.seq.wrapping_add(1);
+        let mut u = [0u8; 64];
+        p32(&mut u, 0, 7);
+        p32(&mut u, 4, ty);
+        p32(&mut u, 8, value as u32);
+        p32(&mut u, 16, flags);
+        p32(&mut u, 20, min as u32);
+        p32(&mut u, 24, max as u32);
+        p32(&mut u, 28, step as u32);
+        p32(&mut u, 32, def as u32);
+        self.q.push_back(Ev { ty: EVENT_CTRL_T, id, u, seq: s.seq.wrapping_sub(1), ts_ns: monotonic_ns() });
     }
 
     /// `sup` = whether this device generates `ty`.
@@ -65,7 +84,7 @@ impl EventQ {
         let e = self.q.pop_front()?;
         let mut b = [0u8; 136];
         p32(&mut b, 0, e.ty);
-        p32(&mut b, 8, e.data0);
+        b[8..72].copy_from_slice(&e.u);
         p32(&mut b, 72, self.q.len() as u32);
         p32(&mut b, 76, e.seq);
         p64(&mut b, 80, e.ts_ns / 1_000_000_000);

@@ -19,8 +19,6 @@ use super::mem::Mem;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
-const T_CAP: u32 = 1;
-const T_OUT: u32 = 2;
 const T_CAP_MP: u32 = 9;
 const T_OUT_MP: u32 = 10;
 
@@ -53,17 +51,25 @@ const VIDIOC_DECODER_CMD: usize = 0xC048_5660;
 const VIDIOC_TRY_DECODER_CMD: usize = 0xC048_5661;
 const VIDIOC_QUERY_EXT_CTRL: usize = 0xC0E8_5667;
 
+const VIDIOC_G_PRIORITY: usize = 0x8004_5643;
+const VIDIOC_S_PRIORITY: usize = 0x4004_5644;
+const CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
+const CTRL_TYPE_CLASS: u32 = 6;
+const EVENT_CTRL: u32 = 3;
 const MEMORY_MMAP: u32 = 1;
+const MEMORY_USERPTR: u32 = 2;
 const MEMORY_DMABUF: u32 = 4;
 const FIELD_NONE: u32 = 1;
 const BUF_FLAG_QUEUED: u32 = 0x2;
 const BUF_FLAG_DONE: u32 = 0x4;
+const BUF_FLAG_PREPARED: u32 = 0x400;
 const BUF_FLAG_ERROR: u32 = 0x40;
 const BUF_FLAG_IN_REQUEST: u32 = 0x80;
 const BUF_FLAG_TIMESTAMP_COPY: u32 = 0x4000;
 const BUF_FLAG_LAST: u32 = 0x10_0000;
 const BUF_FLAG_REQUEST_FD: u32 = 0x80_0000;
 const BUF_CAP_MMAP: u32 = 0x1;
+const BUF_CAP_USERPTR: u32 = 0x2;
 const BUF_CAP_DMABUF: u32 = 0x4;
 const BUF_CAP_REQUESTS: u32 = 0x8;
 const BUF_CAP_ORPHANED: u32 = 0x10;
@@ -97,6 +103,7 @@ pub(crate) enum MenuItem { Name(&'static str), Int(i64) }
 pub(crate) struct Frame { pub w: u32, pub h: u32, pub seq: u32 }
 
 /// One control of a driver.
+#[derive(Clone, Copy)]
 pub(crate) struct CtrlDef {
     pub id: u32,
     /// V4L2_CTRL_TYPE_*: 1 = integer, 0x100 = U8 compound array.
@@ -231,6 +238,8 @@ struct Buf {
     mem2: Mem,
     /// DMABUF fds the application passed, per plane (reported back by QUERYBUF).
     fds: [i32; 2],
+    /// USERPTR addresses the application passed, per plane (the kernel copies through its own bounce memory).
+    uptr: [u64; 2],
     st: BState,
     used: u32,
     flags: u32,
@@ -315,6 +324,10 @@ struct Running { job: u32, oi: u32, ci: u32, ts: (u64, u64), f: Frame }
 struct Ctx {
     open: u32,
     dev: u32,
+    /// V4L2_PRIORITY_* of this open (default 2 = INTERACTIVE).
+    prio: u32,
+    /// colorspace, ycbcr_enc, quantization, xfer_func of the OUTPUT format (the CAPTURE format repeats them).
+    csp: [u32; 4],
     drv: &'static dyn M2mDriver,
     out: Queue,
     cap: Queue,
@@ -347,7 +360,8 @@ static CTXS: sched::ksync::KMutex<Vec<Ctx>> = sched::ksync::KMutex::new(Vec::new
 fn find(l: &mut Vec<Ctx>, open: u32) -> Option<&mut Ctx> { l.iter_mut().find(|c| c.open == open) }
 
 fn which(ty: u32) -> Option<(bool, bool)> {
-    match ty { T_CAP => Some((false, false)), T_CAP_MP => Some((false, true)), T_OUT => Some((true, false)), T_OUT_MP => Some((true, true)), _ => None }
+    // MPLANE only: Linux forbids M2M and M2M_MPLANE together and vicodec-style nodes reject single-plane types.
+    match ty { T_CAP_MP => Some((false, true)), T_OUT_MP => Some((true, true)), _ => None }
 }
 
 /// (plane 0 bytes, plane 1 bytes, planes) of an image of `total` bytes in format `fcc`.
@@ -408,7 +422,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
             let sd = if drv.streaming() { match drv.open_stream() { Ok(s) => Some(s), Err(e) => return reply(e as i64) } } else { None };
             let mut c = Ctx {
                 sd, reconf: None,
-                open, dev, drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
+                open, dev, prio: 2, csp: [3, 0, 0, 0], drv, out: Queue::new(drv.coded_fourcc()), cap: Queue::new(drv.cap_formats()[0].0), ev: EventQ::new(),
                 known: false, vis_w: 640, vis_h: 480, need_cap: false, draining: false, stopped: false,
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
                 compose: None, running: None, job_seq: 0,
@@ -787,9 +801,10 @@ pub(crate) fn job_done(open: u32, job: u32, ok: bool) {
 
 // ── ioctls ──────────────────────────────────────────────────────────────────
 
-fn fmt_write(b: &mut [u8], q: &Queue, cap: bool) {
+fn fmt_write(b: &mut [u8], q: &Queue, cap: bool, csp: &[u32; 4]) {
     for x in &mut b[8..] { *x = 0; }
-    let cs = if cap { 3 } else { 0 };
+    let _ = cap;
+    let cs = csp[0];
     p32(b, 8, q.w);
     p32(b, 12, q.h);
     p32(b, 16, q.fourcc);
@@ -801,10 +816,16 @@ fn fmt_write(b: &mut [u8], q: &Queue, cap: bool) {
             p32(b, 32 + 20 * k, q.bpl);
         }
         b[188] = q.nplanes as u8;
+        b[190] = csp[1] as u8;
+        b[191] = csp[2] as u8;
+        b[192] = csp[3] as u8;
     } else {
         p32(b, 24, q.bpl);
         p32(b, 28, q.size);
         p32(b, 32, cs);
+        p32(b, 44, csp[1]);
+        p32(b, 48, csp[2]);
+        p32(b, 52, csp[3]);
     }
 }
 
@@ -827,7 +848,7 @@ fn set_out_fmt(c: &mut Ctx, w: u32, h: u32) {
 }
 
 fn buf_caps(c: &Ctx, out: bool) -> u32 {
-    BUF_CAP_MMAP | BUF_CAP_DMABUF | BUF_CAP_ORPHANED | if out && c.drv.stateless() { BUF_CAP_REQUESTS } else { 0 }
+    BUF_CAP_MMAP | BUF_CAP_USERPTR | BUF_CAP_DMABUF | BUF_CAP_ORPHANED | if out && c.drv.stateless() { BUF_CAP_REQUESTS } else { 0 }
 }
 
 /// Fill a `struct v4l2_buffer` (and the plane array when `mp`).
@@ -842,6 +863,7 @@ fn buf_fill(b: &mut [u8; 88], q: &Queue, idx: usize, out: bool, mp: bool, user_p
     }
     let off = ((if out { 0 } else { MAX_BUFS } + idx) << OFF_SHIFT) as u32;
     let dmabuf = q.memory == MEMORY_DMABUF;
+    let userptr = q.memory == MEMORY_USERPTR;
     p32(b, 0, idx as u32);
     p32(b, 12, flags);
     p32(b, 16, FIELD_NONE);
@@ -858,13 +880,14 @@ fn buf_fill(b: &mut [u8; 88], q: &Queue, idx: usize, out: bool, mp: bool, user_p
             let o = k * 64;
             p32(&mut pl, o, if k == 0 { bf.used } else if bf.used != 0 { *sz } else { 0 });
             p32(&mut pl, o + 4, *sz);
-            p32(&mut pl, o + 8, if dmabuf { bf.fds[k] as u32 } else { off + ((k as u32) << PLANE_SHIFT) });
+            if userptr { p64(&mut pl, o + 8, bf.uptr[k]); }
+            else { p32(&mut pl, o + 8, if dmabuf { bf.fds[k] as u32 } else { off + ((k as u32) << PLANE_SHIFT) }); }
         }
         let r = wr(user_planes, &pl);
         if r != 0 { return r; }
     } else {
         p32(b, 8, bf.used);
-        p32(b, 64, if dmabuf { bf.fds[0] as u32 } else { off });
+        if userptr { p64(b, 64, bf.uptr[0]); } else { p32(b, 64, if dmabuf { bf.fds[0] as u32 } else { off }); }
         p32(b, 72, q.size);
     }
     0
@@ -888,8 +911,20 @@ pub(super) fn ioctl(pid: u32, fd: usize, dev: u32, open: u32, cmd: usize, arg: u
     }
     let r = {
         let mut l = CTXS.lock();
+        // Priority: the highest of every open of this node; state-changing ioctls of a lower one get EBUSY.
+        let pmax = l.iter().filter(|c| c.dev == dev).map(|c| c.prio).max().unwrap_or(2);
         let Some(c) = find(&mut l, open) else { return ENODEV };
-        locked(c, pid, dev, cmd, arg)
+        const PRIO_CMDS: [usize; 11] = [VIDIOC_S_FMT, VIDIOC_REQBUFS, VIDIOC_CREATE_BUFS, VIDIOC_STREAMON, VIDIOC_STREAMOFF,
+            VIDIOC_S_CTRL, VIDIOC_S_EXT_CTRLS, VIDIOC_S_SELECTION, VIDIOC_DECODER_CMD, VIDIOC_S_PRIORITY, VIDIOC_G_CROP];
+        if c.prio < pmax && PRIO_CMDS[..10].contains(&cmd) { return EBUSY; }
+        match cmd {
+            VIDIOC_G_PRIORITY => wr(arg, &pmax.to_le_bytes()),
+            VIDIOC_S_PRIORITY => match rd::<4>(arg) {
+                Ok(b) => { let v = u32::from_le_bytes(b); if !(1..=3).contains(&v) { EINVAL } else { c.prio = v; 0 } }
+                Err(e) => e,
+            },
+            _ => locked(c, pid, dev, cmd, arg),
+        }
     };
     r
 }
@@ -903,8 +938,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             pstr(&mut b, 16, 32, c.drv.card());
             pstr(&mut b, 48, 32, c.drv.bus());
             p32(&mut b, 80, (6 << 16) | (12 << 8));
-            p32(&mut b, 84, CAP_M2M_MPLANE | CAP_STREAMING | CAP_DEVICE_CAPS);
-            p32(&mut b, 88, CAP_M2M_MPLANE | CAP_STREAMING);
+            p32(&mut b, 84, CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT | CAP_DEVICE_CAPS);
+            p32(&mut b, 88, CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT);
             wr(arg, &b)
         }
         VIDIOC_ENUM_FMT => {
@@ -939,7 +974,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let Some((out, mp)) = which(g32(&b, 0)) else { return EINVAL };
             if cmd == VIDIOC_G_FMT {
                 c.q(out).mp = mp;
-                fmt_write(&mut b, c.q(out), !out);
+                let csp = c.csp;
+                fmt_write(&mut b, c.q(out), !out, &csp);
                 return wr(arg, &b);
             }
             let (w, h, _fc, _) = fmt_read(&b, mp);
@@ -948,7 +984,12 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             // The result is what the device would accept; TRY leaves the context alone.
             let mut t = Queue::new(0);
             t.mp = mp;
+            let mut csp = c.csp;
             if out {
+                // The application describes the coded stream's colour; the CAPTURE format repeats it.
+                csp = if mp { [g32(&b, 24), b[190] as u32, b[191] as u32, b[192] as u32] } else { [g32(&b, 32), g32(&b, 44), g32(&b, 48), g32(&b, 52)] };
+                if csp[0] == 0 { csp[0] = 3; }
+                if cmd == VIDIOC_S_FMT { c.csp = csp; }
                 let (w, h) = (clamp_dim(w), clamp_dim(h));
                 t.fourcc = c.drv.coded_fourcc();
                 t.w = w; t.h = h; t.bpl = 0; t.size = c.drv.out_size(w, h);
@@ -964,7 +1005,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 (t.size, t.size2, t.nplanes) = split_planes(fcc, bpl, ah, size);
                 if cmd == VIDIOC_S_FMT { c.cap.mp = mp; c.cap.fourcc = fcc; c.set_cap_dims(); }
             }
-            fmt_write(&mut b, &t, !out);
+            fmt_write(&mut b, &t, !out, &csp);
             wr(arg, &b)
         }
         VIDIOC_REQBUFS | VIDIOC_CREATE_BUFS => {
@@ -973,7 +1014,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let (cnt_o, ty_o, mem_o) = if create { (4, 16, 8) } else { (0, 4, 8) };
             let Some((out, mp)) = which(g32(&b, ty_o)) else { return EINVAL };
             let memory = g32(&b, mem_o);
-            if memory != MEMORY_MMAP && memory != MEMORY_DMABUF { return EINVAL; }
+            if memory != MEMORY_MMAP && memory != MEMORY_USERPTR && memory != MEMORY_DMABUF { return EINVAL; }
             let count = g32(&b, cnt_o) as usize;
             let caps = buf_caps(c, out);
             let first;
@@ -988,7 +1029,12 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             } else {
                 if c.q(out).mp != mp && !c.q(out).bufs.is_empty() { return EINVAL; }
                 if !c.q(out).bufs.is_empty() && c.q(out).memory != memory { return EINVAL; }
-                if g32(&b, 44) < c.q(out).size && g32(&b, 44) != 0 { return EINVAL; }
+                // Plane sizes: zero or smaller than the queue's format is EINVAL (vb2 queue_setup).
+                // The plane count must be exactly the queue format's (0, fewer and more are EINVAL).
+                if b[204] as u32 != c.q(out).nplanes { return EINVAL; }
+                let (s0, s1) = (g32(&b, 44), g32(&b, 64));
+                if s0 == 0 || s0 < c.q(out).size { return EINVAL; }
+                if c.q(out).size2 != 0 && b[204] >= 2 && s1 < c.q(out).size2 { return EINVAL; }
                 c.q(out).memory = memory;
                 first = c.q(out).bufs.len();
             }
@@ -1005,7 +1051,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 };
                 match mems {
                     Ok((mem, mem2)) => {
-                        c.q(out).bufs.push(Buf { mem, mem2, fds: [-1; 2], st: BState::Dequeued, used: 0, flags: 0, seq: 0, ts_sec: 0, ts_usec: 0, req: 0 });
+                        c.q(out).bufs.push(Buf { mem, mem2, fds: [-1; 2], uptr: [0; 2], st: BState::Dequeued, used: 0, flags: 0, seq: 0, ts_sec: 0, ts_usec: 0, req: 0 });
                         got += 1;
                     }
                     Err(e) => {
@@ -1017,6 +1063,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             if create { p32(&mut b, 0, first as u32); }
             p32(&mut b, cnt_o, got as u32);
             p32(&mut b, if create { 224 } else { 12 }, caps);
+            // No cache hints / V4L2_MEMORY_FLAG_NON_COHERENT: the flags come back cleared (reserved bytes too).
+            if !create { for x in &mut b[16..20] { *x = 0; } } else { for x in &mut b[228..256] { *x = 0; } }
             wr(arg, &b)
         }
         VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_PREPARE_BUF => qbuf_like(c, pid, cmd, arg),
@@ -1043,9 +1091,13 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
         }
         VIDIOC_DECODER_CMD | VIDIOC_TRY_DECODER_CMD => {
             if c.drv.stateless() { return ENOTTY; }
-            let b = match rd::<72>(arg) { Ok(b) => b, Err(e) => return e };
-            let (cm, fl) = (g32(&b, 0), g32(&b, 4));
-            if cm > 1 || fl != 0 { return EINVAL; }
+            let mut b = match rd::<72>(arg) { Ok(b) => b, Err(e) => return e };
+            let cm = g32(&b, 0);
+            if cm > 1 { return EINVAL; }
+            // A decoder takes no START/STOP flags, speed, format or pts: they come back zero.
+            for x in &mut b[4..] { *x = 0; }
+            let r = wr(arg, &b);
+            if r != 0 { return r; }
             if cmd == VIDIOC_TRY_DECODER_CMD { return 0; }
             if cm == 1 {
                 if !c.out.streaming || !c.cap.streaming || c.draining || c.stopped { return 0; }
@@ -1063,9 +1115,21 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let b = match rd::<32>(arg) { Ok(b) => b, Err(e) => return e };
             if cmd == VIDIOC_UNSUBSCRIBE_EVENT { return c.ev.unsubscribe(&b); }
             let stateful = !c.drv.stateless();
+            if g32(&b, 0) == EVENT_CTRL {
+                let (id, fl) = (g32(&b, 4), g32(&b, 8));
+                let all = all_ctrls(c.drv.ctrls());
+                let Some(d) = all.iter().find(|d| d.id == id) else { return EINVAL };
+                let r = c.ev.subscribe(&b, |t| t == EVENT_CTRL);
+                if r == 0 && fl & 1 != 0 && d.ty != CTRL_TYPE_CLASS {
+                    let v = c.ctrl_val(id).map_or(d.def as i32, |v| g32(&v, 0) as i32);
+                    c.ev.send_ctrl(id, d.ty, v, d.flags, d.min as i32, d.max as i32, d.step as i32, d.def as i32);
+                }
+                return r;
+            }
             c.ev.subscribe(&b, |t| stateful && (t == EVENT_EOS || t == EVENT_SOURCE_CHANGE))
         }
-        VIDIOC_G_SELECTION | VIDIOC_G_CROP => {
+        VIDIOC_G_CROP => ENOTTY,
+        VIDIOC_G_SELECTION => {
             let sel = cmd == VIDIOC_G_SELECTION;
             let mut b = [0u8; 64];
             match rd_vec(arg, if sel { 64 } else { 20 }) { Ok(v) => b[..v.len()].copy_from_slice(&v), Err(e) => return e }
@@ -1086,6 +1150,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             } else {
                 for (o, v) in [(4, 0u32), (8, 0), (12, c.vis_w), (16, c.vis_h)] { p32(&mut b, o, v); }
             }
+            if sel { for x in &mut b[28..64] { *x = 0; } }
             wr(arg, &b[..if sel { 64 } else { 20 }])
         }
         VIDIOC_S_SELECTION => {
@@ -1131,9 +1196,10 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let raw = g32(&b, 0);
             let next = raw & (CTRL_FLAG_NEXT_CTRL | CTRL_FLAG_NEXT_COMPOUND);
             let id = raw & !(CTRL_FLAG_NEXT_CTRL | CTRL_FLAG_NEXT_COMPOUND);
-            let defs = c.drv.ctrls();
+            let defs = all_ctrls(c.drv.ctrls());
+            // NEXT_CTRL walks the regular controls (class controls included), NEXT_COMPOUND the compound ones.
             let d = if next != 0 {
-                defs.iter().filter(|d| d.id > id && (d.elem_size == 0 || next & CTRL_FLAG_NEXT_COMPOUND != 0))
+                defs.iter().filter(|d| d.id > id && if d.elem_size != 0 { next & CTRL_FLAG_NEXT_COMPOUND != 0 } else { next & CTRL_FLAG_NEXT_CTRL != 0 })
                     .min_by_key(|d| d.id)
             } else { defs.iter().find(|d| d.id == id) };
             let Some(d) = d else { return EINVAL };
@@ -1213,8 +1279,27 @@ fn qbuf_like(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
             (if u == 0 { size } else { u }, g64(&b, 24), g64(&b, 32))
         } else { (0, 0, 0) };
         if used > size { return EINVAL; }
-        if cmd == VIDIOC_PREPARE_BUF { return 0; }
-        if c.q(out).memory == MEMORY_DMABUF {
+        let prepared = c.q(out).bufs[idx].flags & BUF_FLAG_PREPARED != 0;
+        if cmd == VIDIOC_PREPARE_BUF && prepared { return EINVAL; }
+        if c.q(out).memory == MEMORY_USERPTR {
+            // Validate every plane's address and length; the coded data is copied into the bounce buffer at QBUF.
+            let pl = if mp { match rd_vec(planes, 64 * np) { Ok(v) => v, Err(e) => return e } } else { Vec::new() };
+            let sizes = [c.q(out).size, c.q(out).size2];
+            let mut ptrs = [0u64; 2];
+            for k in 0..np {
+                let (ptr, len) = if mp { (g64(&pl, k * 64 + 8), g32(&pl, k * 64 + 4)) } else { (g64(&b, 64), g32(&b, 72)) };
+                if ptr == 0 || len < sizes[k] { return EINVAL; }
+                if let Err(e) = rd::<1>(ptr as usize) { return e; }
+                ptrs[k] = ptr;
+            }
+            if out && cmd == VIDIOC_QBUF && used != 0 {
+                let data = match rd_vec(ptrs[0] as usize, used as usize) { Ok(v) => v, Err(e) => return e };
+                let bf = &mut c.q(out).bufs[idx];
+                bf.mem.bytes(used as usize).copy_from_slice(&data);
+            }
+            c.q(out).bufs[idx].uptr = ptrs;
+        }
+        if c.q(out).memory == MEMORY_DMABUF && !prepared {
             // Import every plane's dma-buf first: nothing changes when one of them is refused.
             let pl = if mp { match rd_vec(planes, 64 * np) { Ok(v) => v, Err(e) => return e } } else { Vec::new() };
             let sizes = [c.q(out).size, c.q(out).size2];
@@ -1239,6 +1324,13 @@ fn qbuf_like(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
             if let Some(m) = it.next() { bf.mem = m; }
             if let Some(m) = it.next() { bf.mem2 = m; }
         }
+        if cmd == VIDIOC_PREPARE_BUF {
+            c.q(out).bufs[idx].flags |= BUF_FLAG_PREPARED;
+            let r = buf_fill(&mut b, if out { &c.out } else { &c.cap }, idx, out, mp, planes);
+            if r != 0 { return r; }
+            return wr(arg, &b);
+        }
+        c.q(out).bufs[idx].flags &= !BUF_FLAG_PREPARED;
         if out {
             let bf = &mut c.out.bufs[idx];
             bf.used = used;
@@ -1270,6 +1362,24 @@ fn qbuf_like(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
     wr(arg, &b)
 }
 
+/// The driver's controls plus one control-class control (id `class | 1`, read- and write-only) per class in use.
+fn all_ctrls(defs: &'static [CtrlDef]) -> Vec<CtrlDef> {
+    let mut v: Vec<CtrlDef> = defs.to_vec();
+    for d in defs {
+        let cls = d.id & 0xFFFF_0000;
+        if v.iter().any(|x| x.id == cls | 1) { continue; }
+        let name = match cls {
+            0x0098_0000 => "User Controls",
+            0x0099_0000 => "Stateful Codec Controls",
+            0x009A_0000 => "Camera Controls",
+            0x00A4_0000 => "Stateless Codec Controls",
+            _ => "Controls",
+        };
+        v.push(CtrlDef { id: cls | 1, ty: CTRL_TYPE_CLASS, name, min: 0, max: 0, step: 0, def: 0, flags: 0x4 | 0x40, elem_size: 0 });
+    }
+    v
+}
+
 fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
     let mut h = match rd::<32>(arg) { Ok(b) => b, Err(e) => return e };
     let (which_, count, req_fd, ptr) = (g32(&h, 0), g32(&h, 4) as usize, g32(&h, 12) as i32, g64(&h, 24) as usize);
@@ -1288,13 +1398,28 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
         if get && r.state != ReqState::Completed { return EACCES; }
         if set && r.state != ReqState::Idle { return EBUSY; }
     }
-    let defs = c.drv.ctrls();
+    let defs_v = all_ctrls(c.drv.ctrls());
+    let defs = &defs_v[..];
     let mut updates: Vec<(u32, Vec<u8>)> = Vec::new();
+    // which: 0/class = current values, DEF_VAL reads defaults; MIN/MAX_VAL need HAS_WHICH_MIN_MAX (none has it);
+    // a class `which` takes controls of that class only.
+    let cls = if which_ != 0 && which_ >> 24 != 0x0F { which_ } else { 0 };
+    if which_ == 0x0F02_0000 || which_ == 0x0F03_0000 || ((set || try_) && which_ == WHICH_DEF_VAL) {
+        p32(&mut h, 8, if set { count as u32 } else { 0 }); let _ = wr(arg, &h[..]); return EINVAL;
+    }
     for i in 0..count {
         let o = i * 20;
         let (id, size, up) = (g32(&arr, o), g32(&arr, o + 4), g64(&arr, o + 12) as usize);
         let fail = |h: &mut [u8; 32], e: isize| { p32(h, 8, i as u32); let _ = wr(arg, &h[..]); e };
-        let Some(d) = defs.iter().find(|d| d.id == id) else { return fail(&mut h, EINVAL) };
+        let Some(d) = defs.iter().find(|d| d.id == id) else {
+            p32(&mut h, 8, if get || set { count as u32 } else { i as u32 }); let _ = wr(arg, &h[..]); return EINVAL;
+        };
+        if cls != 0 && id & 0xFFFF_0000 != cls { return fail(&mut h, EINVAL); }
+        if d.ty == CTRL_TYPE_CLASS {
+            // Control classes can neither be read nor written.
+            p32(&mut h, 8, if try_ { 0 } else { count as u32 }); let _ = wr(arg, &h[..]); return EACCES;
+        }
+        if try_ && d.flags & 0x4 != 0 { return fail(&mut h, EACCES); }
         if d.elem_size != 0 {
             let dynamic = d.flags & CTRL_FLAG_DYNAMIC_ARRAY != 0;
             if get {
@@ -1314,16 +1439,16 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
                     if size % d.elem_size != 0 || size / d.elem_size > d.max as u32 { return fail(&mut h, ERANGE); }
                 } else if size < d.elem_size { p32(&mut arr, o + 4, d.elem_size); let _ = wr(ptr, &arr); return fail(&mut h, ENOSPC); }
                 let v = match rd_vec(up, n as usize) { Ok(v) => v, Err(e) => return e };
-                if d.flags & 0x4 != 0 && set { return fail(&mut h, EACCES); }
+                if d.flags & 0x4 != 0 && set { p32(&mut h, 8, count as u32); let _ = wr(arg, &h[..]); return EACCES; }
                 updates.push((id, v));
             }
         } else {
             let val = g32(&arr, o + 12) as i32 as i64;
             if get {
-                let v = c.ctrl_val(id).unwrap_or_default();
+                let v = if which_ == WHICH_DEF_VAL { (d.def as i32).to_le_bytes().to_vec() } else { c.ctrl_val(id).unwrap_or_default() };
                 p32(&mut arr, o + 12, g32(&v, 0));
             } else {
-                if d.flags & 0x4 != 0 && set { return fail(&mut h, EACCES); }
+                if d.flags & 0x4 != 0 && set { p32(&mut h, 8, count as u32); let _ = wr(arg, &h[..]); return EACCES; }
                 if val < d.min || val > d.max { return fail(&mut h, ERANGE); }
                 updates.push((id, (val as i32).to_le_bytes().to_vec()));
             }
@@ -1382,7 +1507,16 @@ fn dqbuf(fd: usize, pid: u32, open: u32, arg: usize) -> isize {
                 let i = i as usize;
                 if q.bufs[i].flags & BUF_FLAG_LAST != 0 { q.last_dq = true; }
                 q.bufs[i].st = BState::Dequeued;
-                let r = buf_fill(&mut b, q, i, out, mp, planes);
+                let mut r = buf_fill(&mut b, q, i, out, mp, planes);
+                // A USERPTR CAPTURE frame leaves the bounce buffer for the application's memory.
+                if q.memory == MEMORY_USERPTR && !out && r == 0 {
+                    let (used, size2) = (q.bufs[i].used as usize, q.size2 as usize);
+                    let bf = &q.bufs[i];
+                    if used != 0 {
+                        r = wr(bf.uptr[0] as usize, bf.mem.bytes(used));
+                        if r == 0 && size2 != 0 { r = wr(bf.uptr[1] as usize, bf.mem2.bytes(size2)); }
+                    }
+                }
                 q.bufs[i].flags = 0;
                 // The dequeued buffer is the application's again: an imported dma-buf is handed back.
                 if q.memory == MEMORY_DMABUF { q.bufs[i].drop_import(); }

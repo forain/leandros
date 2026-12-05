@@ -651,6 +651,10 @@ SUITES = {
     "f2fscp": ["host:f2fscptest.py"],
     "f2fscrash": ["host:f2fscrashtest.py"],
     "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # needs the box (F2FSINTEROP_LOCK); opt-in, not in regress
+    "f2fscrashlxext": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext"],
+    "f2fscrashlxbig": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g"],
+    "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
+    "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
     "hidkey": ["host:hidkeytest.py"],
@@ -777,6 +781,8 @@ SUITES = {
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
     "vdec": ["/bin/vdectest", "/bin/camtest --probe"],
+    # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
+    "v4l2comp": ["/usr/bin/v4l2-compliance -d /dev/video13"],
     # Fake UVC camera (module uvc, uvc.fake=1): the real capture path through kernel/src/v4l2/camera.rs.
     "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
@@ -1501,7 +1507,7 @@ def main(argv):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
-    if "vdec" in suites and "vdec.test" not in (cmdline or ""):
+    if ("vdec" in suites or "v4l2comp" in suites) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)

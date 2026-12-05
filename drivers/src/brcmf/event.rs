@@ -43,6 +43,13 @@ pub mod ev {
     pub const PSK_SUP: u32 = 46;
     pub const IF: u32 = 54;
     pub const ESCAN_RESULT: u32 = 69;
+    /// The firmware asks the host to run SAE (external authentication).
+    pub const EXT_AUTH_REQ: u32 = 187;
+    /// An Authentication frame from the AP, for the host's SAE exchange.
+    pub const EXT_AUTH_FRAME_RX: u32 = 188;
+    /// Tx status of a `mgmt_frame` (data: u32 packet_id; status 0 = ACKed).
+    pub const MGMT_FRAME_TXSTATUS: u32 = 189;
+    pub const MGMT_FRAME_OFFCHAN_DONE: u32 = 190;
 }
 
 /// Event status values (`BRCMF_E_STATUS_*`).
@@ -189,9 +196,9 @@ pub fn parse_if(data: &[u8]) -> Option<IfEvent> {
     Some(IfEvent { ifidx: data[0], action: data[1], flags: data[2], bsscfgidx: data[3], role: data[4] })
 }
 
-/// Bytes in the `event_msgs` mask (`WL_EVENTING_MASK_LEN` of the 7.45
-/// firmware family the CYW43455 runs; events 0..127).
-pub const MASK_LEN: usize = 16;
+/// Bytes in the `event_msgs_ext` mask: DIV_ROUND_UP(BRCMF_CYW_E_LAST = 197, 8),
+/// as Linux brcmf_cyw_alloc_fweh_info.
+pub const MASK_LEN: usize = 25;
 
 /// Builder for the `event_msgs` iovar: bit `n` enables event type `n`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,12 +216,21 @@ impl EventMask {
     }
     pub fn has(&self, t: u32) -> bool { (t as usize) < MASK_LEN * 8 && self.0[t as usize / 8] & (1 << (t % 8)) != 0 }
     pub fn bytes(&self) -> &[u8] { &self.0 }
+    /// The `event_msgs_ext` iovar payload (Linux `brcmf_eventmsgs_ext`):
+    /// ver 1, command 3 (SET_MASK), len, maxgetsize 0, mask.
+    pub fn ext_payload(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + MASK_LEN);
+        v.extend_from_slice(&[1u8, 3, MASK_LEN as u8, 0]);
+        v.extend_from_slice(&self.0);
+        v
+    }
     /// What a station needs: join progress, link, the supplicant, scans,
     /// interfaces, and every way the link can go away.
     pub fn station() -> Self {
         let mut m = Self::none();
         for t in [ev::SET_SSID, ev::JOIN, ev::AUTH, ev::DEAUTH, ev::DEAUTH_IND, ev::ASSOC, ev::REASSOC, ev::DISASSOC,
-                  ev::DISASSOC_IND, ev::LINK, ev::ROAM, ev::PSK_SUP, ev::IF, ev::ESCAN_RESULT] {
+                  ev::DISASSOC_IND, ev::LINK, ev::ROAM, ev::PSK_SUP, ev::IF, ev::ESCAN_RESULT, ev::EXT_AUTH_REQ, ev::EXT_AUTH_FRAME_RX,
+                  ev::MGMT_FRAME_TXSTATUS, ev::MGMT_FRAME_OFFCHAN_DONE] {
             m = m.set(t);
         }
         m

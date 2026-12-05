@@ -50,6 +50,24 @@ pub fn run(delay_s: u64) {
     let set = overlay_set(0, Some((0, req)));
     log(&format!("[pikms] planetest overlay0 check={:?} set={:?}\n", chk, set));
     if chk.is_err() || set.is_err() { fail.push(format!("overlay check/set {:?}/{:?}", chk, set)); }
+    // zpos: a second overlay overlapping the first, then swap the stacking, then back.
+    {
+        let mut r1 = req; r1.x = 200; r1.y = 160; r1.alpha = 0x8000;
+        let s1 = overlay_set(1, Some((0, r1)));
+        sched::kthread::sleep_ns(200_000_000);
+        let o_def = proc::LIST_ORDER.load(Ordering::Relaxed);
+        let z_a = overlay_zpos(0, 2).and_then(|_| overlay_zpos(1, 1)).and_then(|_| overlay_set(1, Some((0, r1))));
+        sched::kthread::sleep_ns(200_000_000);
+        let o_swap = proc::LIST_ORDER.load(Ordering::Relaxed);
+        let z_b = overlay_zpos(0, 1).and_then(|_| overlay_zpos(1, 2)).and_then(|_| overlay_set(1, Some((0, r1))));
+        sched::kthread::sleep_ns(200_000_000);
+        let o_back = proc::LIST_ORDER.load(Ordering::Relaxed);
+        log(&format!("[pikms] planetest zpos set1={:?} swap={:?} back={:?} order default={:03} swapped={:03} back={:03} reorders={}\n",
+            s1, z_a, z_b, o_def, o_swap, o_back, proc::ZPOS_REORDERS.load(Ordering::Relaxed)));
+        if s1.is_err() || z_a.is_err() || z_b.is_err() { fail.push(String::from("zpos sets failed")); }
+        if o_def != 12 || o_swap != 102 || o_back != 12 { fail.push(format!("zpos order default/swapped/back {:03}/{:03}/{:03}", o_def, o_swap, o_back)); }
+        let _ = overlay_set(1, None);
+    }
     // refused cases: scaled, off-fb source
     let mut sc = req; sc.w = 800;
     if overlay_check(0, &sc).is_ok() { fail.push(String::from("scaled overlay accepted")); }

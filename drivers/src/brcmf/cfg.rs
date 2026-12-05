@@ -35,6 +35,7 @@ pub mod cmd {
     pub const SET_SSID: u32 = 26;
     pub const SET_PASSIVE_SCAN: u32 = 49;
     pub const DISASSOC: u32 = 52;
+    pub const SET_SCB_AUTHORIZE: u32 = 121;
     pub const GET_RSSI: u32 = 127;
     pub const SET_WSEC: u32 = 134;
     pub const SET_WPA_AUTH: u32 = 165;
@@ -45,6 +46,15 @@ pub const WSEC_NONE: u32 = 0;
 pub const WSEC_AES: u32 = 0x4;
 pub const WPA_AUTH_DISABLED: u32 = 0;
 pub const WPA2_AUTH_PSK: u32 = 0x80;
+/// `WPA3_AUTH_SAE_PSK` (AKM 8), Linux brcmfmac.
+pub const WPA3_AUTH_SAE_PSK: u32 = 0x40000;
+/// `WLC_SET_AUTH` value for SAE (Linux `WL_AUTH_SAE`... brcmf_set_auth_type).
+pub const AUTH_SAE: u32 = 3;
+/// `brcmf_auth_req_status_le.flags` (Linux BRCMF_EXTAUTH_*).
+pub const EXTAUTH_START: u16 = 1;
+pub const EXTAUTH_ABORT: u16 = 2;
+pub const EXTAUTH_FAIL: u16 = 3;
+pub const EXTAUTH_SUCCESS: u16 = 4;
 /// AKM 6 (PSK-SHA256), Linux brcmfmac `WPA2_AUTH_PSK_SHA256`.
 pub const WPA2_AUTH_PSK_SHA256: u32 = 0x8000;
 pub const WSEC_TKIP: u32 = 0x2;
@@ -255,6 +265,47 @@ pub fn chanspec20(ch: u8) -> u16 {
     ch as u16 | 0x1000 | band
 }
 
+/// "mgmt_frame" iovar (`brcmf_mf_params_le`): an Authentication frame the
+/// firmware transmits for the host's SAE exchange. `frame` is the whole 802.11
+/// frame; its header is replaced by the 32-byte parameter header (the C struct
+/// is not packed: 2 pad bytes after bssid). `channel` is the channel NUMBER,
+/// not a chanspec (Linux f2d7c3c380bf; a chanspec gives BAD_CHAN).
+pub fn mgmt_frame_params(frame: &[u8], channel: u16, packet_id: u32) -> Option<Vec<u8>> {
+    if frame.len() < 24 { return None; }
+    let body = &frame[24..];
+    let mut p = Vec::with_capacity(32 + body.len());
+    p.extend_from_slice(&0u32.to_le_bytes()); // version
+    p.extend_from_slice(&4000u32.to_le_bytes()); // dwell time (ms)
+    p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    p.extend_from_slice(&frame[0..2]); // frame control
+    p.extend_from_slice(&channel.to_le_bytes());
+    p.extend_from_slice(&frame[4..10]); // da
+    p.extend_from_slice(&frame[16..22]); // bssid
+    p.extend_from_slice(&[0, 0]); // padding
+    p.extend_from_slice(&packet_id.to_le_bytes());
+    p.extend_from_slice(body);
+    Some(p)
+}
+
+/// "auth_status" iovar (`brcmf_auth_req_status_le`): the host's verdict on the
+/// external (SAE) authentication.
+pub fn auth_status(flags: u16, peer: [u8; 6], ssid: &[u8], pmkid: &[u8; 16]) -> [u8; 60] {
+    let mut p = [0u8; 60];
+    p[0..2].copy_from_slice(&flags.to_le_bytes());
+    p[2..8].copy_from_slice(&peer);
+    let n = ssid.len().min(32);
+    p[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+    p[12..12 + n].copy_from_slice(&ssid[..n]);
+    p[44..60].copy_from_slice(pmkid);
+    p
+}
+
+/// The 802.11 frame inside an EXT_AUTH_FRAME_RX event (after the 16-byte
+/// `wl_event_rx_frame_data`).
+pub fn rx_mgmt_frame(data: &[u8]) -> Option<&[u8]> {
+    if data.len() <= 16 { None } else { Some(&data[16..]) }
+}
+
 fn ssid_le(out: &mut Vec<u8>, ssid: &[u8]) {
     let l = ssid.len().min(32);
     out.extend_from_slice(&(l as u32).to_le_bytes());
@@ -385,6 +436,8 @@ pub struct JoinOpts {
     /// RSN IE put in message 2: the firmware's association request IE
     /// ("assoc_req_ies") when it reports one (auto/fw), or the IE we built.
     pub msg2ie: Msg2Ie,
+    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up. PMKSA reuse only: 2048 keep SAE auth, 4096 also WLC_SET_WSEC_PMK with the PMK, 8192 also put the PMKID in the wpaie (the default leaves it out).
+    pub sae: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,7 +514,7 @@ pub fn parse_ap_rsn(ie: &[u8]) -> Option<ApRsn> {
 impl Default for JoinOpts {
     fn default() -> Self {
         JoinOpts { method: JoinMethod::Auto, sup: SupMode::Auto, pmk: PmkForm::Auto, sec: SecPath::Auto, mfp: None, wpaie: true, wpaie_late: true,
-                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto }
+                   akm: None, mfpc: None, mfpr: None, msg2ie: Msg2Ie::Auto, sae: 0 }
     }
 }
 
@@ -495,6 +548,8 @@ impl JoinOpts {
                 ("akm", "auto") => { self.akm = None; true }
                 ("akm", "2") => { self.akm = Some(2); true }
                 ("akm", "6") => { self.akm = Some(6); true }
+                ("akm", "8") => { self.akm = Some(8); true }
+                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 32768 => { self.sae = n; true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -520,9 +575,57 @@ impl JoinOpts {
         let ob = |v: Option<bool>| match v { None => "auto", Some(true) => "1", Some(false) => "0" };
         let a = match self.akm { None => alloc::string::String::from("auto"), Some(n) => alloc::format!("{}", n) };
         let i = match self.msg2ie { Msg2Ie::Auto => "auto", Msg2Ie::Ours => "ours", Msg2Ie::Fw => "fw" };
-        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={}",
-                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i)
+        alloc::format!("method={} supwpa={} pmk={} sec={} mfp={} wpaie={} akm={} mfpc={} mfpr={} msg2ie={} sae={}",
+                       m, s, p, c, f, if self.wpaie_late { "late" } else if self.wpaie { "early" } else { "0" }, a, ob(self.mfpc), ob(self.mfpr), i, self.sae)
     }
+}
+
+/// `BRCMF_VNDR_IE_ASSOCREQ_FLAG`: the element goes into every (re)association request.
+pub const VNDR_IE_ASSOCREQ_FLAG: u32 = 0x20;
+/// The RSN Extension element the station sends when it uses SAE hash-to-element:
+/// id 244, length 1, bit 5 (SAE H2E).
+pub const STA_RSNXE_H2E: [u8; 3] = [244, 1, 0x20];
+/// `brcmf_pmk_list_le`: npmk then BRCMF_MAXPMKID (16) entries of bssid[6] + pmkid[16].
+pub const PMK_LIST_LEN: usize = 4 + 16 * 22;
+
+/// "vndr_ie" iovar payload as Linux `brcmf_vif_set_mgmt_ie`: the verb (`add`/`del`,
+/// NUL terminated), the element count, then per element the packet flag and the raw
+/// element (id, length, body).
+pub fn vndr_ie_params(verb: &str, flags: u32, ies: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(verb.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&(ies.len() as u32).to_le_bytes());
+    for ie in ies {
+        v.extend_from_slice(&flags.to_le_bytes());
+        v.extend_from_slice(ie);
+    }
+    v
+}
+
+/// "pmkid_info" payload with no entries: flushes the firmware's PMKSA list (Linux
+/// `brcmf_cfg80211_flush_pmksa`, done at the start of every connect).
+pub fn pmkid_flush_params() -> Vec<u8> { alloc::vec![0u8; PMK_LIST_LEN] }
+
+/// "pmkid_info" payload with one entry (Linux `brcmf_cfg80211_set_pmksa`: npmk, then bssid + PMKID).
+pub fn pmkid_set_params(bssid: &[u8; 6], pmkid: &[u8; 16]) -> Vec<u8> {
+    let mut v = alloc::vec![0u8; PMK_LIST_LEN];
+    v[..4].copy_from_slice(&1u32.to_le_bytes());
+    v[4..10].copy_from_slice(bssid);
+    v[10..26].copy_from_slice(pmkid);
+    v
+}
+
+/// One host PMKSA: what the SAE exchange with `bssid` produced. The firmware keeps the
+/// PMKID and may reuse it to associate without a new exchange; the PMK stays here.
+struct Pmksa {
+    bssid: [u8; 6],
+    pmkid: [u8; 16],
+    pmk: [u8; 32],
+}
+
+impl Drop for Pmksa {
+    fn drop(&mut self) { for b in self.pmk.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } } }
 }
 
 /// Host 4-way handshake state for one join (sup_wpa 0).
@@ -570,13 +673,15 @@ pub enum Key {
     Passphrase(Vec<u8>),
     /// A precomputed PMK (also how a 64-hex-digit PSK arrives).
     Pmk([u8; 32]),
+    /// WPA3-Personal: the SAE password, run on the host (external auth).
+    Sae(Vec<u8>),
 }
 
 impl Key {
     /// The 32-byte PSK (PBKDF2 of a passphrase over the SSID); None if open.
     pub fn psk(&self, ssid: &[u8]) -> Option<[u8; 32]> {
         match self {
-            Key::Open => None,
+            Key::Open | Key::Sae(_) => None,
             Key::Passphrase(p) => Some(crate::wifi_crypto::wpa_psk(p, ssid)),
             Key::Pmk(k) => Some(*k),
         }
@@ -588,6 +693,7 @@ impl Key {
         match self {
             Key::Open => "open".into(),
             Key::Pmk(_) => "pmk (64 hex digits)".into(),
+            Key::Sae(p) => alloc::format!("sae password len={}", p.len()),
             Key::Passphrase(p) => {
                 let ws = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_whitespace() || *c < 0x20);
                 alloc::format!("passphrase len={} edge_whitespace={} non_ascii={}", p.len(),
@@ -613,7 +719,7 @@ impl Drop for Key {
     fn drop(&mut self) {
         match self {
             Key::Open => {}
-            Key::Passphrase(v) => for b in v.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } },
+            Key::Passphrase(v) | Key::Sae(v) => for b in v.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } },
             Key::Pmk(k) => for b in k.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } },
         }
     }
@@ -621,7 +727,7 @@ impl Drop for Key {
 
 impl core::fmt::Debug for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self { Key::Open => "Open", Key::Passphrase(_) => "Passphrase(<redacted>)", Key::Pmk(_) => "Pmk(<redacted>)" })
+        f.write_str(match self { Key::Open => "Open", Key::Passphrase(_) => "Passphrase(<redacted>)", Key::Pmk(_) => "Pmk(<redacted>)", Key::Sae(_) => "Sae(<redacted>)" })
     }
 }
 
@@ -701,12 +807,26 @@ pub struct Rx {
     pub bssid: [u8; 6],
     pub rx: VecDeque<Vec<u8>>,
     pub rx_dropped: u64,
+    /// The firmware asked for the SAE exchange (EXT_AUTH_REQ) and it is not done.
+    pub ext_auth_req: bool,
+    /// An SAE join is waiting for EXT_AUTH_REQ: our own DISASSOC/DEAUTH before it is the stale
+    /// leave of the previous AP, not an outcome of this join.
+    pub sae_join: bool,
+    /// A stale own DISASSOC/DEAUTH was swallowed (the firmware dropped the pending join with it).
+    pub stale_leave: bool,
+    pub ext_peer: [u8; 6],
+    /// Authentication frames from the AP (whole 802.11 frames) for the SAE exchange.
+    pub auth_rx: VecDeque<Vec<u8>>,
+    /// MGMT_FRAME_TXSTATUS (189) results: (packet_id, status), status 0 = ACKed.
+    pub tx_status: Vec<(u32, u32)>,
     pub rx_frames: u64,
     pub events: u64,
     pub bad_events: u64,
     pub if_events: u32,
     /// The last 16 events (type, status, reason).
     pub recent: VecDeque<(u32, u32, u32)>,
+    /// ESCAN_RESULT events seen since boot (kept out of `recent`).
+    pub escan_total: u32,
 }
 
 impl Rx {
@@ -714,8 +834,8 @@ impl Rx {
         Rx {
             escan_sync: 0, escan_active: false, escan_done: None, results: Vec::new(),
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
-            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, rx_frames: 0,
-            events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(),
+            sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, stale_leave: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
+            events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(), escan_total: 0,
         }
     }
 
@@ -728,6 +848,11 @@ impl Rx {
         self.sup_done = false;
         self.sup_max = 0;
         self.down = None;
+        self.ext_auth_req = false;
+        self.sae_join = false;
+        self.stale_leave = false;
+        self.auth_rx.clear();
+        self.tx_status.clear();
     }
 
     /// The join finished: link up and, if keyed, the supplicant done.
@@ -742,8 +867,10 @@ impl RxSink for Rx {
     fn on_event(&mut self, frame: &[u8]) {
         let e = match event::parse(frame) { Some(e) => e, None => { self.bad_events += 1; return; } };
         self.events += 1;
-        if self.recent.len() == 16 { self.recent.pop_front(); }
-        self.recent.push_back((e.event_type, e.status, e.reason));
+        if e.event_type == ev::ESCAN_RESULT { self.escan_total += 1; } else {
+            if self.recent.len() == 16 { self.recent.pop_front(); }
+            self.recent.push_back((e.event_type, e.status, e.reason));
+        }
         if e.event_type == ev::IF { self.if_events += 1; return; }
         if e.ifidx != 0 { return; }
         match e.event_type {
@@ -771,10 +898,27 @@ impl RxSink for Rx {
                     self.link_seen = true;
                     self.bssid = e.addr;
                 } else {
+                    if self.sae_join && self.joining && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
                     let was = self.link_up || self.joining;
                     self.link_up = false;
                     if was && self.down.is_none() { self.down = Some(Down::LinkLost { reason: e.reason }); }
                 }
+            }
+            ev::EXT_AUTH_REQ => {
+                if self.joining {
+                    self.ext_auth_req = true;
+                    // brcmf_auth_req_status_le: peer_mac at data[2..8]; Linux rejects data < 60 bytes
+                    // (we keep going with the event's address then).
+                    self.ext_peer = if e.data.len() >= 60 { let mut p = [0u8; 6]; p.copy_from_slice(&e.data[2..8]); p } else { e.addr };
+                }
+            }
+            ev::MGMT_FRAME_TXSTATUS => {
+                if e.data.len() >= 4 && self.tx_status.len() < 32 {
+                    self.tx_status.push((u32::from_le_bytes([e.data[0], e.data[1], e.data[2], e.data[3]]), e.status));
+                }
+            }
+            ev::EXT_AUTH_FRAME_RX => {
+                if let Some(f) = rx_mgmt_frame(e.data) { if self.auth_rx.len() < 16 { self.auth_rx.push_back(f.to_vec()); } }
             }
             ev::ROAM => {
                 if e.status == status::SUCCESS && e.addr != [0; 6] { self.bssid = e.addr; }
@@ -797,6 +941,7 @@ impl RxSink for Rx {
             }
             ev::DEAUTH | ev::DEAUTH_IND | ev::DISASSOC | ev::DISASSOC_IND => {
                 let by_ap = matches!(e.event_type, ev::DEAUTH_IND | ev::DISASSOC_IND);
+                if self.sae_join && self.joining && (!by_ap || e.reason == 8) && !self.ext_auth_req && !self.link_seen { self.stale_leave = true; return; }
                 let r = e.reason as u16;
                 let d = if matches!(e.event_type, ev::DEAUTH | ev::DEAUTH_IND) {
                     Down::Deauth { reason: r, by_ap }
@@ -818,6 +963,67 @@ impl RxSink for Rx {
         }
         self.rx.push_back(frame.to_vec());
     }
+}
+
+/// The radio side of `iwl_sae::sae_auth` over the firmware's external-auth path.
+struct SaeLink<'a, F: Fwil> {
+    fw: &'a mut F,
+    rx: &'a mut Rx,
+    obs: &'a mut dyn JoinObserver,
+    now_ms: fn() -> u64,
+    sleep_ms: fn(u64),
+    log_fn: fn(&str),
+    channel: u8,
+    pid: u32,
+}
+
+impl<'a, F: Fwil> crate::iwl_sae::SaeLink<FwError> for SaeLink<'a, F> {
+    fn tx(&mut self, frame: &[u8], _channel: u8) -> Result<(), FwError> {
+        if self.channel == 0 {
+            // Unknown channel: ask the firmware (WLC_GET_CHANNEL, low u16 of hw_channel); never send 0.
+            let mut b = [0u8; 12];
+            if self.fw.cmd_get(29, &mut b).is_ok() { self.channel = b[0]; }
+        }
+        let p = mgmt_frame_params(frame, self.channel as u16, self.pid).ok_or(FwError::TooLong)?;
+        let pid = self.pid;
+        self.pid = self.pid.wrapping_add(1);
+        self.fw.iovar_set("mgmt_frame", &p)?;
+        // Linux waits up to 4.1 s for the tx status (event 189, or 190 off-channel done).
+        // Not fatal when it never comes: log it, the exchange goes on.
+        let t0 = (self.now_ms)();
+        loop {
+            if let Some(&(_, st)) = self.rx.tx_status.iter().find(|(i, _)| *i == pid) {
+                (self.log_fn)(&alloc::format!("mgmt_frame pid {} tx status {} ({}) after {} ms", pid, st, if st == 0 { "ACK" } else { "NOACK" }, (self.now_ms)().saturating_sub(t0)));
+                break;
+            }
+            if (self.now_ms)().saturating_sub(t0) >= 1000 {
+                (self.log_fn)(&alloc::format!("mgmt_frame pid {}: no tx status within 1 s", pid));
+                break;
+            }
+            let before = self.rx.events;
+            self.fw.poll(self.rx, 2_000)?;
+            if self.rx.events == before { (self.sleep_ms)(1); }
+        }
+        Ok(())
+    }
+    fn wait(&mut self, timeout_ms: u64) -> Result<crate::iwl_sae::SaeWait, FwError> {
+        use crate::iwl_sae::SaeWait;
+        let t0 = (self.now_ms)();
+        loop {
+            if let Some(f) = self.rx.auth_rx.pop_front() { return Ok(SaeWait::Frame(f)); }
+            if let Some(d) = self.rx.down.take() {
+                let r = match d { Down::Deauth { reason, .. } | Down::Disassoc { reason, .. } => reason, _ => 0 };
+                return Ok(SaeWait::Deauth(r));
+            }
+            if (self.now_ms)().saturating_sub(t0) >= timeout_ms { return Ok(SaeWait::Timeout); }
+            let before = self.rx.events;
+            self.fw.poll(self.rx, 2_000)?;
+            if self.rx.events == before { (self.sleep_ms)(1); }
+        }
+    }
+    fn now_ms(&self) -> u64 { (self.now_ms)() }
+    fn aborted(&self) -> bool { self.obs.aborted() }
+    fn log(&self, msg: &str) { (self.log_fn)(msg) }
 }
 
 // ── the driver object ──────────────────────────────────────────────────────
@@ -858,6 +1064,12 @@ pub struct Brcmf<F: Fwil> {
     /// Who ran the last keyed join's handshake ("firmware" / "host").
     pub sup_used: &'static str,
     host: Option<HostSup>,
+    /// PMKSAs from SAE exchanges, newest last (host copy of what the firmware may reuse).
+    pmksa: Vec<Pmksa>,
+    /// The BSSID whose cached PMK the current join relies on.
+    pmksa_used: Option<[u8; 6]>,
+    /// The current SAE join uses hash-to-element (the AP's RSNXE says it can).
+    sae_h2e: bool,
     /// BSSs from the last scan (for the AP's RSN element at join time).
     pub last_bss: Vec<BssEntry>,
     /// RSN/EAPOL diagnostics for /proc/net/nic (never key material).
@@ -898,7 +1110,7 @@ impl<F: Fwil> Brcmf<F> {
     pub fn new(fw: F, env: Env) -> Self {
         Brcmf { fw, rx: Rx::new(), env, mac: [0; 6], country: *b"PT", connected: false, radio_on: false,
                 sync_id: 0, last: None, stats: Stats::default(), opts: JoinOpts::default(), caps: None,
-                fail_cmd: alloc::string::String::new(), sup_used: "-", host: None,
+                fail_cmd: alloc::string::String::new(), sup_used: "-", host: None, pmksa: Vec::new(), pmksa_used: None, sae_h2e: false,
                 last_bss: Vec::new(), rsn: RsnDiag::default() }
     }
 
@@ -933,7 +1145,27 @@ impl<F: Fwil> Brcmf<F> {
         }
         if let Err(e) = self.iovar_u32("mpc", 0) { self.log(&alloc::format!("mpc 0 refused: {:?}", e)); }
         if let Err(e) = self.iovar_u32("bus:txglom", 0) { self.log(&alloc::format!("bus:txglom 0 refused: {:?}", e)); }
-        self.fw.iovar_set("event_msgs", EventMask::station().bytes())?;
+        // Linux (CYW vendor ops) programs the event mask through `event_msgs_ext`
+        // (ver 1, SET_MASK, len 25); the legacy `event_msgs` mask is only 16 bytes
+        // there, which would leave 187/188 masked. Legacy is the fallback only.
+        match self.fw.iovar_set("event_msgs_ext", &EventMask::station().ext_payload()) {
+            Ok(()) => {
+                // GET form [ver 1, cmd 0, len 0, maxgetsize 25] is unverified: log the result.
+                let mut b = [0u8; 29];
+                b[..4].copy_from_slice(&[1, 0, 0, event::MASK_LEN as u8]);
+                match self.fw.iovar_get("event_msgs_ext", &mut b) {
+                    Ok(n) => {
+                        let bit = n >= 4 + 24 && b[4 + 187 / 8] & (1 << (187 % 8)) != 0;
+                        self.log(&alloc::format!("event_msgs_ext set ok, get {} bytes, hdr {:02x?}, bit187={}", n, &b[..4], bit));
+                    }
+                    Err(e) => self.log(&alloc::format!("event_msgs_ext set ok, get refused: {:?}", e)),
+                }
+            }
+            Err(e) => {
+                self.log(&alloc::format!("event_msgs_ext refused: {:?}; legacy event_msgs (16 bytes, no SAE events)", e));
+                self.fw.iovar_set("event_msgs", &EventMask::station().bytes()[..16])?;
+            }
+        }
         self.set_u32(cmd::UP, 1)?;
         self.radio_on = true;
         if let Err(e) = self.set_u32(cmd::SET_INFRA, 1) { self.log(&alloc::format!("infra 1 refused: {:?}", e)); }
@@ -1026,12 +1258,29 @@ impl<F: Fwil> Brcmf<F> {
     /// Security for a join. Returns true when the host runs the handshake.
     /// The target AP's RSN element from the last scan (by BSSID, else the
     /// strongest BSS with the SSID).
-    fn ap_rsn(&self, req: &JoinReq) -> Option<ApRsn> {
-        let b = match req.bssid {
+    fn bss_for(&self, req: &JoinReq) -> Option<&BssEntry> {
+        match req.bssid {
             Some(id) => self.last_bss.iter().find(|b| b.bssid == id),
             None => self.last_bss.iter().find(|b| b.ssid == req.ssid),
-        }?;
-        parse_ap_rsn(find_rsn_ie(&b.ies)?)
+        }
+    }
+
+    fn ap_rsn(&self, req: &JoinReq) -> Option<ApRsn> {
+        parse_ap_rsn(find_rsn_ie(&self.bss_for(req)?.ies)?)
+    }
+
+    #[doc(hidden)]
+    pub fn set_connected_for_test(&mut self, v: bool) { self.connected = v; }
+    /// Number of host PMKSAs (tests, diagnostics).
+    pub fn pmksa_count(&self) -> usize { self.pmksa.len() }
+    /// The PMKID cached for `bssid`.
+    pub fn pmksa_id(&self, bssid: &[u8; 6]) -> Option<[u8; 16]> { self.pmksa.iter().find(|p| &p.bssid == bssid).map(|p| p.pmkid) }
+    /// Whether the host supplicant of the current join holds a (non-zero) PMK.
+    pub fn host_has_pmk(&self) -> bool { self.host.as_ref().map(|h| h.pmk != [0; 32]).unwrap_or(false) }
+    fn pmksa_put(&mut self, bssid: [u8; 6], pmkid: [u8; 16], pmk: [u8; 32]) {
+        self.pmksa.retain(|p| p.bssid != bssid);
+        if self.pmksa.len() >= 8 { self.pmksa.remove(0); }
+        self.pmksa.push(Pmksa { bssid, pmkid, pmk });
     }
 
     /// The RSN IE we advertise, the AKM, the "mfp" iovar value (if any) and
@@ -1068,6 +1317,12 @@ impl<F: Fwil> Brcmf<F> {
     /// The RSN IE of the association request the firmware sent ("assoc_info"
     /// lengths, then "assoc_req_ies"), as Linux brcmf_get_assoc_ies reads it.
     fn assoc_req_rsn(&mut self) -> Result<Vec<u8>, alloc::string::String> {
+        let b = self.assoc_req_ies()?;
+        find_rsn_ie(&b).map(|i| i.to_vec()).ok_or_else(|| alloc::format!("no RSN IE in {} bytes", b.len()))
+    }
+
+    /// The information elements of the firmware's last association request.
+    fn assoc_req_ies(&mut self) -> Result<Vec<u8>, alloc::string::String> {
         // Linux queries with WL_ASSOC_INFO_MAX (512); a short buffer makes the
         // firmware answer BCME_BUFTOOSHORT on every join.
         let mut li = alloc::vec![0u8; 512];
@@ -1081,11 +1336,179 @@ impl<F: Fwil> Brcmf<F> {
         // Usually the IEs start at 0 (SSID first); some builds keep the fixed
         // fields (capability + listen interval, + current AP for reassoc).
         for off in [0usize, 4, 10] {
-            if b.get(off) == Some(&0) {
-                if let Some(ie) = find_rsn_ie(&b[off..]) { return Ok(ie.to_vec()); }
-            }
+            if b.get(off) == Some(&0) && find_rsn_ie(&b[off..]).is_some() { return Ok(b[off..].to_vec()); }
         }
         Err(alloc::format!("no RSN IE in {} bytes", req_len))
+    }
+
+    /// WPA3-Personal: the firmware only joins (wpa_auth SAE, MFP required) and asks
+    /// the host for the SAE exchange (EXT_AUTH_REQ); the 4-way handshake that
+    /// follows runs on the host with the SAE PMK (AKM 8).
+    fn configure_sae(&mut self, req: &JoinReq) -> Result<bool, FwError> {
+        use crate::wifi_crypto::{rsn_ie_build, RSN_CAP_MFPC, RSN_CAP_MFPR};
+        let ap = self.ap_rsn(req);
+        self.rsn = RsnDiag::default();
+        self.rsn.ap = ap.as_ref().map(|a| a.describe()).unwrap_or_else(|| "unknown (BSS not in the last scan)".into());
+        self.rsn.secret = req.key.describe_shape();
+        if let Some(a) = ap.as_ref() {
+            if !a.has_akm(8) { self.log(&alloc::format!("join: AKM 8 (SAE) not offered by the AP (akm list {:?})", a.akm)); }
+        }
+        if !self.has_cap("sae_ext") { self.log("join: the firmware does not list sae_ext in its caps; trying anyway"); }
+        // PMKSA: a cached PMK for this AP lets the firmware reuse its PMKID (no exchange);
+        // otherwise drop the firmware's list so it cannot reuse one the host has no PMK for.
+        let target = req.bssid.or_else(|| self.bss_for(req).map(|b| b.bssid));
+        let cached = target.and_then(|t| self.pmksa.iter().find(|p| p.bssid == t).map(|p| (p.pmkid, p.pmk)));
+        self.pmksa_used = None;
+        // The firmware adds the PMKID from its pmkid_info list to the association request itself;
+        // a second one from the wpaie makes the AP refuse it (Pi 5: SET_SSID status 1).
+        let want_id = cached.as_ref().filter(|_| self.opts.sae & 8192 != 0).map(|c| &c.0);
+        let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, want_id);
+        if let (Some(c), Some(t)) = (cached.as_ref(), target) {
+            self.pmksa_used = target;
+            // The firmware reuses only a PMKID it was given (set_pmksa), so install it.
+            let r = self.fw.iovar_set("pmkid_info", &pmkid_set_params(&t, &c.0));
+            let _ = self.step("iovar pmkid_info (set)", r);
+        } else {
+            let r = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+            let _ = self.step("iovar pmkid_info (flush)", r);
+        }
+        // H2E when the AP's RSNXE says so; then the station's RSNXE goes into the association request.
+        self.sae_h2e = self.opts.sae & 1024 == 0 && self.bss_for(req).map(|b| crate::wifi_frame::rsnx_h2e(&b.ies)).unwrap_or(false);
+        let _ = self.fw.iovar_set("vndr_ie", &vndr_ie_params("del", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
+        if self.sae_h2e {
+            let r = self.fw.iovar_set("vndr_ie", &vndr_ie_params("add", VNDR_IE_ASSOCREQ_FLAG, &[&STA_RSNXE_H2E]));
+            let _ = self.step("iovar vndr_ie (assoc req RSNXE)", r);
+        }
+        let x = self.opts.sae;
+        self.rsn.assoc_ours = hex(&ie);
+        self.rsn.chosen = alloc::format!("akm=8 mfpc=1 mfpr=1 mfp_iovar=2 group=ccmp wpa_auth=0x{:x} sae_knob={}", WPA3_AUTH_SAE_PSK, x);
+        if x & 4 != 0 {
+            let mut m = [0u8; 64];
+            m[..EventMask::station().bytes().len()].copy_from_slice(EventMask::station().bytes());
+            let r = self.fw.iovar_set("event_msgs", &m);
+            let _ = self.step("iovar event_msgs (64 bytes)", r);
+        }
+        let mut wie = ie.clone();
+        if self.sae_h2e && x & 128 != 0 { wie.extend_from_slice(&STA_RSNXE_H2E); }
+        if x & 32 == 0 {
+            let r = self.fw.iovar_set("wpaie", &wie);
+            let _ = self.step("iovar wpaie (RSN SAE AKM 8)", r);
+        }
+        let wa = if x & 8 != 0 { WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK } else { WPA3_AUTH_SAE_PSK };
+        self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
+        // A cached PMKSA is joined with open-system auth, as wpa_supplicant/Linux do (SAE
+        // auth would make the firmware wait for an exchange it has no PMKID path for).
+        let auth = if x & 1 != 0 || (self.pmksa_used.is_some() && x & 2048 == 0) { 0 } else { AUTH_SAE };
+        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", auth)?;
+        if x & 4096 != 0 {
+            if let Some(c) = cached.as_ref() {
+                // brcmf_wsec_pmk_le: key_len u16, flags u16 (0 = raw PMK), key[64]
+                let mut p = [0u8; PMK_STRUCT_LEN];
+                p[0..2].copy_from_slice(&32u16.to_le_bytes());
+                p[4..36].copy_from_slice(&c.1);
+                let r = self.fw.cmd_set(cmd::SET_WSEC_PMK, &p);
+                for b in p.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } }
+                let _ = self.step("WLC_SET_WSEC_PMK (cached SAE PMK)", r);
+            }
+        }
+        self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES)?;
+        // MFP required; a firmware that refuses that value gets 1 (capable), then none:
+        // the RSN IE we send still carries MFPC|MFPR.
+        if x & 2 == 0 {
+            let mut r = self.iovar_u32("mfp", 2);
+            if r.is_err() && x & 64 != 0 {
+                // BCME_NOTDOWN (-5): this setting may only change while the radio is down.
+                // sae=64: down, mfp 2, up, then the security iovars once more (down may reset them).
+                let _ = self.step("iovar mfp=2", r);
+                let _ = self.set_u32(cmd::DOWN, 0);
+                r = self.iovar_u32("mfp", 2);
+                let _ = self.set_u32(cmd::UP, 1);
+                let _ = self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", if x & 1 != 0 { 0 } else { AUTH_SAE });
+                let _ = self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES);
+            }
+            if self.step("iovar mfp=2", r).is_err() {
+                let r = self.iovar_u32("mfp", 1);
+                let _ = self.step("iovar mfp=1", r);
+            }
+        }
+        if x & 16 != 0 {
+            if let Key::Sae(pw) = &req.key {
+                let mut s = [0u8; 130];
+                let n = pw.len().min(128);
+                s[0..2].copy_from_slice(&(n as u16).to_le_bytes());
+                s[2..2 + n].copy_from_slice(&pw[..n]);
+                let r = self.fw.iovar_set("sae_password", &s);
+                for b in s.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } }
+                let _ = self.step("iovar sae_password", r);
+            }
+        }
+        // Linux (brcmf_set_key_mgmt) re-sends wpa_auth after the mfp step, then join_pref
+        // (RSSI) precedes the join. No second wpaie, no sup_wpa without the idsup cap.
+        self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
+        let r = self.fw.iovar_set("join_pref", &[1, 2, 0, 0]);
+        let _ = self.step("iovar join_pref (rssi)", r);
+        self.host = Some(HostSup { pmk: cached.map(|c| c.1).unwrap_or([0; 32]), rsn_ie: ie, akm: 8, group_tkip: false, sup: None, ap: req.bssid.unwrap_or([0; 6]) });
+        self.sup_used = "host";
+        Ok(true)
+    }
+
+    /// The SAE exchange the firmware asked for (EXT_AUTH_REQ), as Authentication
+    /// frames through the "mgmt_frame" iovar and EXT_AUTH_FRAME_RX events, then
+    /// the verdict through "auth_status". Leaves the SAE PMK in the host supplicant.
+    fn run_sae(&mut self, req: &JoinReq, obs: &mut dyn JoinObserver) -> Result<(), JoinFail> {
+        use crate::iwl_sae::{sae_auth, SaeFail};
+        use crate::wifi_sae as sae;
+        let Key::Sae(pw) = &req.key else { return Err(JoinFail::Aborted) };
+        let bssid = req.bssid.unwrap_or(self.rx.ext_peer);
+        let channel = if req.channel != 0 { req.channel }
+            else { self.last_bss.iter().find(|b| b.bssid == bssid).map(|b| b.channel).unwrap_or(0) };
+        let own = self.mac;
+        let rnd = self.env.random;
+        let mut rng = |b: &mut [u8]| rnd(b);
+        let t0 = (self.env.now_ms)();
+        let h2e = self.sae_h2e;
+        let pwe = if h2e {
+            sae::pt_h2e(&req.ssid, pw, None).and_then(|mut pt| { let r = sae::pwe_from_pt(&pt, &own, &bssid); pt.wipe(); r })
+        } else { sae::pwe_hunt_and_peck(pw, &own, &bssid, None, &mut rng) };
+        let mut pwe = pwe.map_err(|_| JoinFail::Fw(FwError::Status(-1)))?;
+        let st = sae::Sae::new(pwe, &mut rng);
+        pwe.wipe();
+        let mut st = st.map_err(|_| JoinFail::Fw(FwError::Status(-1)))?;
+        self.log(&alloc::format!("SAE: external auth requested by the firmware for {}; password element ({}) and commit in {} ms",
+                                 fmt_mac6(&bssid), if h2e { "hash-to-element" } else { "hunt-and-peck" }, (self.env.now_ms)() - t0));
+        self.rx.ext_auth_req = false;
+        let res = {
+            let mut link = SaeLink { fw: &mut self.fw, rx: &mut self.rx, obs, now_ms: self.env.now_ms, sleep_ms: self.env.sleep_ms,
+                                     log_fn: self.env.log, channel, pid: 1 };
+            sae_auth(&mut link, &mut st, &bssid, channel, &own, h2e)
+        };
+        match res {
+            Ok((pmk, pmkid)) => {
+                self.log(&alloc::format!("SAE: authenticated with {}", fmt_mac6(&bssid)));
+                let ie = crate::wifi_crypto::rsn_ie_build(0x000f_ac04, 8,
+                    crate::wifi_crypto::RSN_CAP_MFPC | crate::wifi_crypto::RSN_CAP_MFPR, Some(&pmkid));
+                if let Some(h) = self.host.as_mut() { h.pmk = pmk.0; h.rsn_ie = ie.clone(); }
+                self.pmksa_put(bssid, pmkid, pmk.0);
+                self.rsn.assoc_ours = hex(&ie);
+                let mut wie = ie.clone();
+                if self.sae_h2e && self.opts.sae & 128 != 0 { wie.extend_from_slice(&STA_RSNXE_H2E); }
+                let r = self.fw.iovar_set("wpaie", &wie);
+                let _ = self.step("iovar wpaie (with PMKID)", r);
+                let r = self.fw.iovar_set("auth_status", &auth_status(EXTAUTH_SUCCESS, bssid, &req.ssid, &pmkid));
+                self.step("iovar auth_status (success)", r).map_err(JoinFail::Fw)
+            }
+            Err(e) => {
+                let _ = self.fw.iovar_set("auth_status", &auth_status(EXTAUTH_FAIL, bssid, &req.ssid, &[0; 16]));
+                Err(match e {
+                    SaeFail::Superseded => JoinFail::Aborted,
+                    SaeFail::Rejected(m, s) => { self.log(&alloc::format!("SAE: {}", m)); JoinFail::Assoc { status: status::FAIL, reason: s as u32 } }
+                    SaeFail::Deauthed(r) => JoinFail::Assoc { status: status::FAIL, reason: r as u32 },
+                    SaeFail::WrongKey => { self.log("SAE: the AP's confirm does not verify (wrong password?)"); JoinFail::Handshake { msg2: true, reason: None } }
+                    SaeFail::Timeout { msg, .. } => { self.log(&alloc::format!("SAE: {}", msg)); JoinFail::Timeout }
+                    SaeFail::Link(e) => JoinFail::Fw(e),
+                })
+            }
+        }
     }
 
     fn configure_security(&mut self, req: &JoinReq) -> Result<bool, FwError> {
@@ -1098,6 +1521,7 @@ impl<F: Fwil> Brcmf<F> {
             let _ = self.iovar_u32("sup_wpa", 0);
             return Ok(false);
         }
+        if matches!(key, Key::Sae(_)) { return self.configure_sae(req); }
         // Linux brcmf_cfg80211_connect order: wpaie, wpa_auth, auth, wsec,
         // key mgmt (+ mfp), sup_wpa, PMK, join.
         // The AP's RSN element (scan) decides the AKM and MFP bits we advertise.
@@ -1207,6 +1631,18 @@ impl<F: Fwil> Brcmf<F> {
                 let mut sup = crate::wifi_crypto::Supplicant::new(h.pmk, self.mac, h.ap, ie, snonce);
                 sup.set_akm(akm);
                 sup.set_group_tkip(h.group_tkip);
+                if self.sae_h2e {
+                    // Message 2 repeats the association request's RSNXE; take what the firmware sent
+                    // (knob sae=256: our own f4 01 20; sae=512: none).
+                    let ids = self.assoc_req_ies().ok();
+                    if let Some(i) = ids.as_ref() { self.log(&alloc::format!("join: association request elements {}", ie_list(i))); }
+                    let fw_x = ids.as_ref().and_then(|i| crate::wifi_crypto::find_element(i, 244).map(|x| x.to_vec()));
+                    let own_x = if self.opts.sae & 256 != 0 { Some(STA_RSNXE_H2E.to_vec()) } else if self.opts.sae & 512 != 0 { None } else { fw_x };
+                    let ap_ies = self.last_bss.iter().find(|b| b.bssid == h.ap)
+                        .and_then(|b| crate::wifi_crypto::find_element(&b.ies, 48).map(|r| (r.to_vec(), crate::wifi_crypto::find_element(&b.ies, 244).map(|x| x.to_vec()))));
+                    self.log(&alloc::format!("join: message 2 RSNXE {}", own_x.as_ref().map(|x| hex(x)).unwrap_or_else(|| "none".into())));
+                    if let Some((r, ax)) = ap_ies { sup.set_ap_ies(r, ax, own_x); }
+                }
                 h.sup = Some(sup);
             }
             if let Some(k) = crate::wifi_crypto::parse_eapol_key(&f[14..]) {
@@ -1251,6 +1687,12 @@ impl<F: Fwil> Brcmf<F> {
                     }
                     HsEvent::Complete => {
                         if !self.rx.sup_done { self.log("host supplicant: 4-way handshake complete"); }
+                        if !self.rx.sup_done {
+                            // No idsup: the firmware keeps the 802.1X port closed (data frames dropped)
+                            // until the host authorizes the peer, as Linux change_station AUTHORIZED.
+                            let r = self.fw.cmd_set(cmd::SET_SCB_AUTHORIZE, &h.ap);
+                            let _ = self.step("WLC_SET_SCB_AUTHORIZE", r);
+                        }
                         self.rx.sup_done = true;
                     }
                     HsEvent::Error(m) | HsEvent::Downgrade(m) => {
@@ -1275,13 +1717,44 @@ impl<F: Fwil> Brcmf<F> {
     }
 
     pub fn join(&mut self, req: JoinReq, obs: &mut dyn JoinObserver, timeout_ms: u64) -> Result<(), JoinFail> {
+        // Joining while still associated elsewhere: the firmware disassociates first and the
+        // SAE exchange is never requested. Leave and let the DISASSOC event pass before the join.
+        if self.connected || self.rx.link_up {
+            let _ = self.disconnect();
+            let _ = self.wait(400, obs, |r| r.down.is_some(), |_, _| {});
+            self.rx.down = None;
+        }
         self.connected = false;
         self.stats.joins += 1;
         let keyed = req.key != Key::Open;
         self.rx.begin_join(keyed);
+        self.rx.sae_join = matches!(req.key, Key::Sae(_));
+        let esc0 = self.rx.escan_total;
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }
+        if let Err(JoinFail::Assoc { status, reason }) = &r {
+            // Diagnostics for a refused association (first join after boot): the last firmware
+            // events as type/status/reason, and whether the SAE exchange had completed.
+            let ev: Vec<alloc::string::String> = self.rx.recent.iter().map(|(t, s, r)| alloc::format!("{}/{}/{}", t, s, r)).collect();
+            self.log(&alloc::format!("join: association refused status={} reason={} sae_join={} pmksa={} escan_events={} events(type/status/reason)=[{}]",
+                status, reason, self.rx.sae_join, self.pmksa_used.is_some(), self.rx.escan_total - esc0, ev.join(" ")));
+        }
+        if let (Err(JoinFail::Assoc { .. }), Some(b)) = (&r, self.pmksa_used) {
+            // The firmware's PMKID association was refused: forget the PMKSA and join again with a
+            // full SAE exchange (pmksa_used is cleared, so this recursion happens once).
+            self.pmksa.retain(|p| p.bssid != b);
+            self.pmksa_used = None;
+            let _ = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+            self.log("join: PMKSA association refused; joining again with a full SAE exchange");
+            self.host = None;
+            return self.join(req, obs, timeout_ms);
+        }
+        if let (Err(JoinFail::Handshake { .. }), Some(b)) = (&r, self.pmksa_used) {
+            // The cached PMK did not carry the handshake: forget it and the firmware's PMKID.
+            self.pmksa.retain(|p| p.bssid != b);
+            let _ = self.fw.iovar_set("pmkid_info", &pmkid_flush_params());
+        }
         match r {
             Ok(()) => {
                 self.connected = true;
@@ -1293,6 +1766,23 @@ impl<F: Fwil> Brcmf<F> {
                 if self.sup_used == "host" {
                     self.log(&alloc::format!("host supplicant: join ended without keys: eapol rx {} tx {} (this join), message 1 after message 2: {}, data frames rx {} dropped {} (since boot)",
                         self.rsn.eapol_rx_join, self.rsn.eapol_sent, self.rsn.msg1_after_msg2, self.rx.rx_frames, self.rx.rx_dropped));
+                }
+                if matches!(req.key, Key::Sae(_)) {
+                    let ev: Vec<alloc::string::String> = self.rx.recent.iter().filter(|r| r.0 != 69).map(|r| alloc::format!("{}/{}/{}", r.0, r.1, r.2)).collect();
+                    self.log(&alloc::format!("SAE join ended: ext_auth_req {} auth frames queued {} events(type/status/reason) {}",
+                                             self.rx.ext_auth_req as u8, self.rx.auth_rx.len(), ev.join(" ")));
+                    // What the firmware really put in its association request, and what it holds.
+                    match self.assoc_req_rsn() {
+                        Ok(ie) => self.log(&alloc::format!("SAE diag: assoc request RSN IE {}", hex(&ie))),
+                        Err(e) => self.log(&alloc::format!("SAE diag: assoc request RSN IE unavailable: {}", e)),
+                    }
+                    for name in ["mfp", "wpaie"] {
+                        let mut b = [0u8; 64];
+                        match self.fw.iovar_get(name, &mut b) {
+                            Ok(n) => self.log(&alloc::format!("SAE diag: {} = {}", name, hex(&b[..n.min(64)]))),
+                            Err(e) => self.log(&alloc::format!("SAE diag: {} get refused: {:?}", name, e)),
+                        }
+                    }
                 }
                 let _ = self.fw.cmd_set(cmd::DISASSOC, &scb_val(REASON_LEAVING, [0; 6]));
                 self.rx.link_up = false;
@@ -1327,9 +1817,30 @@ impl<F: Fwil> Brcmf<F> {
         }
         let keyed = self.rx.keyed;
         let mut stepped = false;
-        let w = self.wait(timeout_ms, obs, |r| r.joined() || r.down.is_some(), |r, o| {
-            if keyed && r.link_seen && !stepped { stepped = true; o.step(Step::Handshake); }
-        }).map_err(JoinFail::Fw)?;
+        let t_join = (self.env.now_ms)();
+        let sae = matches!(req.key, Key::Sae(_));
+        let mut w;
+        let mut rejoined = false;
+        loop {
+            let left = timeout_ms.saturating_sub((self.env.now_ms)().saturating_sub(t_join)).max(1);
+            w = self.wait(left, obs, |r| r.joined() || r.down.is_some() || r.ext_auth_req || r.stale_leave, |r, o| {
+                if keyed && r.link_seen && !stepped { stepped = true; o.step(Step::Handshake); }
+            }).map_err(JoinFail::Fw)?;
+            if sae && self.rx.stale_leave && !self.rx.ext_auth_req && self.rx.down.is_none() {
+                // The leave of the previous AP cancelled our join: issue it once more.
+                self.rx.stale_leave = false;
+                if !rejoined {
+                    rejoined = true;
+                    self.log("join: stale leave of the previous AP swallowed; joining again");
+                    let r = if joined { self.fw.iovar_set("join", &ext_join_params(&req.ssid, req.bssid, req.channel)) }
+                            else { self.fw.cmd_set(cmd::SET_SSID, &join_params(&req.ssid, req.bssid, req.channel)) };
+                    self.step("join again after the stale leave", r).map_err(JoinFail::Fw)?;
+                }
+                continue;
+            }
+            if sae && self.rx.ext_auth_req && self.rx.down.is_none() { self.run_sae(req, obs)?; continue; }
+            break;
+        }
         if self.rx.joined() && self.rx.down.is_none() { return Ok(()); }
         let msg2 = self.rx.link_seen && keyed;
         match (w, self.rx.down) {
@@ -1619,4 +2130,16 @@ mod dp_tests {
         assert_eq!(parse_dp("seq=4.9 dp rx yield"), Some((Some(DP_RX), Some(true))));
         assert_eq!(parse_dp("seq=5.1 diag"), None);
     }
+}
+
+/// "id:len" of each element, for logs.
+fn ie_list(b: &[u8]) -> alloc::string::String {
+    let mut o = alloc::string::String::new();
+    let mut i = 0;
+    while i + 2 <= b.len() {
+        let n = b[i + 1] as usize;
+        o.push_str(&alloc::format!("{}:{} ", b[i], n));
+        i += 2 + n;
+    }
+    o
 }

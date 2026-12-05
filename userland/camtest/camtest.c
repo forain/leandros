@@ -82,17 +82,36 @@ static int describe(int fd) {
     return 0;
 }
 
+// /sys/class/video4linux/video0 and /sys/dev/char/81:0 exist exactly while a camera does.
+static int sysfs_node(int present) {
+    char buf[128] = "", link[128] = "";
+    int fd = open("/sys/class/video4linux/video0/dev", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    ssize_t l = readlink("/sys/dev/char/81:0", link, sizeof link - 1);
+    if (l >= 0) link[l] = 0;
+    if (!present) return n < 0 && l < 0 ? 0 : 1;
+    if (n <= 0 || strcmp(buf, "81:0\n") || l <= 0 || strcmp(link, "../../class/video4linux/video0")) return 1;
+    fd = open("/sys/class/video4linux/video0/name", O_RDONLY);
+    n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n > 0) buf[n] = 0;
+    return n <= 0 || strncmp(buf, "UVC Camera", 10) != 0;
+}
+
 static int probe(void) {
     int fd = open("/dev/video0", O_RDWR);
     if (fd < 0) {
         if (errno == ENODEV || errno == ENOENT || errno == ENXIO) {
-            printf("camtest: probe: no camera (%s) PASS\n", strerror(errno));
-            return 0;
+            int sb = sysfs_node(0);
+            printf("camtest: probe: no camera (%s), sysfs %s\n", strerror(errno), sb ? "FAIL" : "PASS");
+            return sb;
         }
         printf("camtest: probe: open failed unexpectedly: %s FAIL\n", strerror(errno));
         return 1;
     }
     int bad = describe(fd) < 0;
+    if (sysfs_node(1)) { printf("camtest: probe: sysfs video0 node wrong\n"); bad = 1; }
     struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
     if (xioctl(fd, VIDIOC_G_FMT, &f) < 0 || f.fmt.pix.width == 0) bad = 1;
     struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };

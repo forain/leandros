@@ -401,6 +401,10 @@ pub struct KmsPipe {
     pub vblank_enable: Option<fn(on: bool) -> bool>,
     /// The console owns the scanout again: turn the pipe off. Lock-free.
     pub console_restore: Option<fn()>,
+    /// Pre-check of a flip `queue` would accept: an `Ok` here means `queue` with the same arguments
+    /// cannot fail (the core calls it for every touched pipe before queueing any, so a multi-CRTC
+    /// commit is all-or-nothing). `None`: nothing to check beyond what the core already does.
+    pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError>>,
 }
 
 /// Historic name (the second pipe only).
@@ -565,6 +569,12 @@ pub struct KmsOverlay {
 }
 
 static OVERLAY: AtomicPtr<KmsOverlay> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Bit per CRTC whose overlay planes take a changeable zpos (default: all fixed).
+static ZPOS_MUT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn set_zpos_mutable(crtc: usize) { ZPOS_MUT.fetch_or(1 << crtc, Ordering::Release); }
+pub fn zpos_mutable(crtc: usize) -> bool { ZPOS_MUT.load(Ordering::Acquire) & (1 << crtc) != 0 }
+pub fn zpos_mutable_any() -> bool { ZPOS_MUT.load(Ordering::Acquire) != 0 }
 
 pub fn register_overlay(o: &'static KmsOverlay) { OVERLAY.store(o as *const KmsOverlay as *mut KmsOverlay, Ordering::Release); }
 

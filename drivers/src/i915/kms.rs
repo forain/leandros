@@ -40,11 +40,12 @@
 //! only). On the fake device (`i915.fake=2 i915.kms=1`, QEMU) the registers
 //! are RAM: the whole ioctl path runs, nothing reaches a screen.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::kenv::kms::{KmsBackend, KmsFbReq};
 use crate::DriverError;
 
+use super::flipq::{async_check, Geom};
 use super::hw::{self, reg};
 use super::uapi_abi::{EINVAL, ENOSPC, ETIME};
 use super::{ilog, log, opt, uapi, BootEnv, Device, Mmio};
@@ -243,6 +244,8 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
     let Some(mut wm) = wm else { return false };
     let mut cur: Option<[u32; 9]> = None;
     if let (Some((_, clk, htot)), Some(lat)) = (a_geom(&m), skl_wm_latency(&m)) {
+        super::cursor::set_timing(clk as u64, htot);
+        for (i, &l) in lat.iter().enumerate() { WM_LAT[i].store(l, Ordering::Relaxed); }
         let c = skl_plane_wm(&lat, clk as u64, htot, 64, cursor.1 - cursor.0);
         let n = |w: &[u32; 9]| (0..8).take_while(|&i| w[i] >> 31 != 0).count();
         let top = n(&wm).min(n(&c));
@@ -251,16 +254,20 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
         for i in top..8 { wm[i] = 0; c[i] = 0; }
         cur = Some(c);
     }
-    let surf = m.r(preg(reg::PLANE_SURF_1_A));
-    let curbase = m.r(0x70084);
     DDB_PLANE.store(ddb_entry(plane.0, plane.1), Ordering::Relaxed);
     DDB_PLANE_BLOCKS.store(plane.1 - plane.0, Ordering::Relaxed);
     DDB_PENDING.store(false, Ordering::Release);
     if NAT_WM_SET.load(Ordering::Relaxed) { for i in 0..9 { NAT_WM[i].store(wm[i], Ordering::Relaxed); } }
+    let mut surf = 0u32;
     super::cursor::with_cur(|| {
         super::cursor::set_ddb(ddb_entry(cursor.0, cursor.1));
         if let Some(c) = &cur { super::cursor::set_wm(c); }
         let f = evade_and_cli();
+        // vblank::STATE against a concurrent pipe-A flip (flipq / the vblank ISR
+        // arm PLANE_SURF under it): the live surface is read and re-armed inside it.
+        let _st = super::vblank::state_guard();
+        surf = m.r(preg(reg::PLANE_SURF_1_A));
+        let curbase = m.r(0x70084);
         m.w(preg(PLANE_BUF_CFG_1_A), ddb_entry(plane.0, plane.1));
         for i in 0..WM_LEVELS { m.w(preg(PLANE_WM_1_A) + 4 * i as u32, wm[i]); }
         m.w(preg(PLANE_WM_TRANS_1_A), wm[8]);
@@ -268,6 +275,7 @@ pub(super) fn ddb_reconfigure(plane: (u32, u32), cursor: (u32, u32), wm: Option<
         if let Some(c) = &cur { for i in 0..8 { m.w(0x70140 + 4 * i as u32, c[i]); } m.w(0x70168, c[8]); }
         if curbase != 0 { m.w(0x70084, curbase); }
         m.w(preg(reg::PLANE_SURF_1_A), surf);
+        drop(_st);
         irq_restore(f);
     });
     let t0 = super::now_ns();
@@ -307,6 +315,8 @@ const NSLOT: usize = 16;
 /// The hardware cursor's two image buffers (`cursor.rs`): right above the
 /// scanout window.
 pub(super) const CURSOR_GGTT: u64 = WIN_BASE + NSLOT as u64 * SLOT;
+/// GGTT bytes the scanout slots and the cursor images reach (checked in `init`).
+const GGTT_NEEDED: u64 = CURSOR_GGTT + 2 * super::cursor::BYTES as u64;
 
 const WM_LEVELS: usize = 8;
 
@@ -400,6 +410,7 @@ struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32
 
 static FBS: spin::Mutex<[Option<Fb>; NSLOT]> = spin::Mutex::new([None; NSLOT]);
 
+pub(super) fn fake() -> bool { FAKE.load(Ordering::Relaxed) }
 pub(super) fn mmio() -> Mmio { Mmio { va: MMIO.load(Ordering::Acquire) } }
 pub(super) fn preg(a: u32) -> u32 { reg::plane(a, PIPE, PL) }
 
@@ -610,6 +621,7 @@ fn fb_destroy(token: u32) {
     // A real-vblank flip of (or away from) it still in flight: dropped if
     // not armed yet, waited out if armed (the plane may still read it).
     super::vblank::quiesce(token);
+    super::pipeb::real_fb_destroy(token);
     if ON_SCREEN.load(Ordering::Acquire) == token {
         // Never unbind what the plane is reading: back to the GOP surface,
         // and wait for that flip to latch.
@@ -687,12 +699,17 @@ const PLANE_CTL_ASYNC_FLIP: u32 = 1 << 9;
 /// buffer with the same format/stride/tiling as the one on screen (the
 /// hardware latches PLANE_SURF alone; CTL/STRIDE changes need a vblank).
 pub(super) fn make_async(r: &mut FlipRegs) -> Result<(), DriverError> {
-    let cur = ON_SCREEN.load(Ordering::Acquire);
-    let Some(c) = fb_info(cur) else { return Err(err(EINVAL)) };
-    if c.pitch != r.fb.pitch || c.width != r.fb.width || c.height != r.fb.height { return Err(err(EINVAL)); }
+    let cur = if ON_SCREEN.load(Ordering::Acquire) == 0 { None } else { Geom::unpack(ON_GEOM.load(Ordering::Acquire)) };
+    let new = Geom { pitch: r.fb.pitch, width: r.fb.width, height: r.fb.height };
+    if !async_check(cur, new) { return Err(err(EINVAL)); }
     r.ctl |= PLANE_CTL_ASYNC_FLIP;
     Ok(())
 }
+
+/// Pitch and size of the framebuffer the last armed flip put on screen
+/// (`flipq::Geom::pack`), kept so an async flip does not depend on a
+/// framebuffer id RMFB may have retired.
+static ON_GEOM: AtomicU64 = AtomicU64::new(0);
 
 /// Has the frame's rendering finished (implicit sync), without waiting?
 pub(super) fn fence_ready(r: &FlipRegs) -> bool { uapi::kms_bo_wait(r.obj, 0) }
@@ -723,6 +740,7 @@ pub(super) fn arm(r: &FlipRegs, wait: bool) -> Armed {
     let native = NATIVE_W.load(Ordering::Relaxed) != 0;
     let was_native = NATIVE_ON.load(Ordering::Acquire);
     let latched = program(r.ctl, r.stride, r.offset, r.surf, wait, native);
+    ON_GEOM.store(Geom { pitch: r.fb.pitch, width: r.fb.width, height: r.fb.height }.pack(), Ordering::Release);
     Armed { prev, was_native, latched }
 }
 
@@ -883,6 +901,7 @@ fn native_setup(m: &Mmio, gw: u32, gh: u32) -> Option<(u32, u32)> {
     let lat = if FAKE_PROBE.load(Ordering::Relaxed) || opt("i915.native_wm") == Some(2) { None } else { skl_wm_latency(m) };
     if let Some(lat) = lat {
         let mut nat = skl_plane_wm(&lat, clk, htot, hact, ddb);
+        super::cursor::set_timing(clk, htot);
         // The cursor's own levels against its fixed DDB (64 px ARGB, linear);
         // Linux enables a level for the pipe only if every plane fits it, so
         // both stop at the lower of the two counts.
@@ -984,42 +1003,7 @@ pub(super) fn skl_wm_latency(m: &Mmio) -> Option<[u32; 8]> {
     Some(w)
 }
 
-/// skl_compute_plane_wm + skl_allocate_plane_ddb's level check, for one
-/// linear (not X/Y-tiled, not rotated, unscaled) 4-byte-per-pixel plane on
-/// display version 9 without IPC: levels 0..7 then WM_TRANS (off: gen9 has
-/// a transition WM only with IPC). `clk` pixel rate kHz, `ddb` the plane's
-/// DDB blocks. Fixed16 math as Linux's (values * 65536).
-pub(super) fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
-    const CPP: u64 = 4;
-    const BLK: u64 = 512;
-    let mut out = [0u32; 9];
-    if clk == 0 || htot == 0 || ddb == 0 { return out; }
-    let htot = htot as u64;
-    let bytes_per_line = width as u64 * CPP;
-    // Linear: DIV_ROUND_UP(bytes, 512) + 1.
-    let pbpl = (bytes_per_line + BLK - 1) / BLK + 1;
-    let linetime_us = (htot * 1000 + clk - 1) / clk;
-    for level in 0..8 {
-        let latency = lat[level] as u64;
-        if latency == 0 { break; }
-        // skl_wm_method1: latency * rate * cpp / (1000 * 512), fixed16.
-        let m1 = (latency * clk * CPP << 16) / (1000 * BLK);
-        // skl_wm_method2: DIV_ROUND_UP(latency * rate, htotal * 1000) * pbpl.
-        let m2 = ((latency * clk + htot * 1000 - 1) / (htot * 1000)) * (pbpl << 16);
-        let sel = if CPP * htot / BLK < 1 && bytes_per_line / BLK < 1 { m2 }
-                  else if latency >= linetime_us { m1.min(m2) } // display version 9
-                  else { m1 };
-        let mut blocks = ((sel + 0xFFFF) >> 16) + 1;
-        if level >= 1 { blocks += 1; } // Display WA #1126 (not Y-tiled)
-        let lines = (sel + (pbpl << 16) - 1) / (pbpl << 16);
-        let min_ddb = blocks + (blocks + 9) / 10;
-        // Bspec: lines <= 31; a level must fit the DDB (else it and every
-        // level above are disabled).
-        if lines > 31 || min_ddb > ddb as u64 || blocks > 0x3FF { break; }
-        out[level] = 1 << 31 | (lines as u32) << 14 | blocks as u32;
-    }
-    out
-}
+pub(super) use super::ddb::skl_plane_wm;
 
 /// skl_can_enable_sagv (display version 9): SAGV may stay on only if the
 /// highest enabled level's latency covers the 30 us SAGV block time; else
@@ -1047,7 +1031,12 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     if opt("i915.kms") != Some(1) { return; }
     FAKE_PROBE.store(d.fake, Ordering::Relaxed);
     let g = match d.gsm { Some(g) => g, None => { log("kms: no GGTT mapping; KMS not registered"); return; } };
-    if d.gmch.ggtt_size < WIN_BASE + NSLOT as u64 * SLOT { log("kms: GGTT too small; KMS not registered"); return; }
+    // The whole window: NSLOT scanout slots plus the two cursor images above them.
+    if d.gmch.ggtt_size < GGTT_NEEDED {
+        ilog!("kms: GGTT {} MiB < the {} MiB the {} scanout slots + cursor images need; KMS not registered", d.gmch.ggtt_size >> 20, GGTT_NEEDED >> 20, NSLOT);
+        return;
+    }
+    ilog!("kms: GGTT {} MiB, scanout window needs {} MiB ({} slots)", d.gmch.ggtt_size >> 20, GGTT_NEEDED >> 20, NSLOT);
     let m = &d.mmio;
     let (w, h) = (env.fb_width, env.fb_height);
     if d.fake {

@@ -596,7 +596,7 @@ impl<F: Fwil> BrcmfRadio<F> {
             *JOIN_INFO.lock() = alloc::format!("ctl join '{}': not found in scan", name);
             return;
         };
-        let key = if p.secret().is_empty() { Key::Open } else { Key::from_secret(p.secret()) };
+        let key = if p.secret().is_empty() { Key::Open } else if self.dev.opts.akm == Some(8) { Key::Sae(p.secret().to_vec()) } else { Key::from_secret(p.secret()) };
         let req = JoinReq { ssid: ssid.clone(), bssid: Some(best.bss.bssid), channel: best.bss.channel, key };
         log(&alloc::format!("ctl: join '{}' via {} ch {} {} dBm", name, wm::fmt_mac(&best.bss.bssid), best.bss.channel, best.rssi));
         let r = self.dev.join(req, &mut Obs { cx: None }, JOIN_TIMEOUT_MS);
@@ -697,7 +697,10 @@ impl<F: Fwil> BrcmfRadio<F> {
 }
 
 impl<F: Fwil> Radio for BrcmfRadio<F> {
-    fn caps(&self) -> u32 { CAPS }
+    fn caps(&self) -> u32 {
+        // WPA3-Personal: the host runs SAE when the firmware offers external auth and MFP.
+        if self.dev.has_cap("sae_ext") && self.dev.has_cap("mfp") { CAPS | wifi_caps::SAE | wifi_caps::PMF } else { CAPS }
+    }
 
     fn scan(&mut self, ssids: &[Vec<u8>], _connected: bool) -> Result<Vec<ScanHit>, Fail> {
         let list: Vec<&[u8]> = ssids.iter().map(|s| s.as_slice()).collect();
@@ -720,11 +723,11 @@ impl<F: Fwil> Radio for BrcmfRadio<F> {
     }
 
     fn connect(&mut self, hit: &ScanHit, ssid: &[u8], akm_: u8, secret: &[u8], cx: &ConnCtx) -> Result<(), Fail> {
-        if akm_ != akm::NONE && akm_ != akm::PSK {
-            return Err(Fail::new(reason::UNSUPPORTED_SECURITY, "brcmf joins open and WPA2-PSK networks only"));
+        if akm_ != akm::NONE && akm_ != akm::PSK && akm_ != akm::SAE {
+            return Err(Fail::new(reason::UNSUPPORTED_SECURITY, "brcmf joins open, WPA2-PSK and WPA3-SAE networks only"));
         }
-        if akm_ == akm::PSK && secret.is_empty() { return Err(Fail::new(reason::NO_SECRET, "WPA2-PSK needs a passphrase")); }
-        let key = if akm_ == akm::NONE { Key::Open } else { Key::from_secret(secret) };
+        if akm_ != akm::NONE && secret.is_empty() { return Err(Fail::new(reason::NO_SECRET, "the network needs a passphrase")); }
+        let key = if akm_ == akm::NONE { Key::Open } else if akm_ == akm::SAE { Key::Sae(secret.to_vec()) } else { Key::from_secret(secret) };
         let req = JoinReq { ssid: ssid.to_vec(), bssid: Some(hit.bss.bssid), channel: hit.bss.channel, key };
         let timeout = cx.left_ms().clamp(1_000, JOIN_TIMEOUT_MS);
         let name = wf::ssid_display(ssid);

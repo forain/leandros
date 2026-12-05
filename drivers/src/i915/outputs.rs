@@ -62,18 +62,21 @@ struct Port {
     hdmi: bool,
     /// VBT hdmi_level_shifter (child byte 7 bits 4:0), None without a VBT.
     level: Option<u8>,
+    /// VBT lane reversal and HDMI iboost (`extpipe::vbt_child_phy`).
+    lane_rev: bool,
+    iboost: Option<u32>,
     /// VBT hdmi_max_data_rate in kHz TMDS (0 = the platform's).
     max_tmds: u32,
 }
 
 /// What the extra-pipe sequencer needs to know about a DDI (lane lapmulti-hdmi).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PortInfo { pub ddi: u8, pub aux: u8, pub dp: bool, pub hdmi: bool, pub level: Option<u32>, pub max_tmds_khz: u32 }
+pub(super) struct PortInfo { pub ddi: u8, pub aux: u8, pub dp: bool, pub hdmi: bool, pub level: Option<u32>, pub max_tmds_khz: u32, pub lane_rev: bool, pub iboost: Option<u32> }
 
 /// The VBT-described port of DDI `ddi` (1 = B, 2 = C).
 pub(super) fn port_info(ddi: u8) -> Option<PortInfo> {
     PORTS.lock().iter().find(|p| p.ddi == ddi)
-        .map(|p| PortInfo { ddi: p.ddi, aux: p.aux, dp: p.dp, hdmi: p.hdmi, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds })
+        .map(|p| PortInfo { ddi: p.ddi, aux: p.aux, dp: p.dp, hdmi: p.hdmi, level: p.level.map(|l| l as u32), max_tmds_khz: p.max_tmds, lane_rev: p.lane_rev, iboost: p.iboost })
 }
 
 /// The first connected HDMI-capable connector's (index, info) on DDI `ddi`.
@@ -222,8 +225,9 @@ pub(super) fn set_vbt(vbt: &[u8]) {
                     if let Some(q) = out.iter_mut().find(|q: &&mut Port| q.ddi == ddi) {
                         q.dp |= dp; q.hdmi |= hdmi;
                     } else {
+                        let (lane_rev, iboost) = super::extpipe::vbt_child_phy(c);
                         let rate = match c[7] >> 5 { 1 => 297_000, 2 => 165_000, 3 => 594_000, 4 => 340_000, 5 => 300_000, _ => 0 };
-                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate });
+                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate, lane_rev, iboost });
                     }
                 }
             }
@@ -250,7 +254,7 @@ pub(super) fn init(d: &Device) {
         // SFUSE_STRAP bit 2/1/0 = DDI B/C/D present; SKL default GMBUS pins.
         let s = if d.fake { 0b110 } else { m.r(SFUSE_STRAP) };
         for (bit, ddi, pin) in [(2u32, 1u8, 5u8), (1, 2, 4), (0, 3, 6)] {
-            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0 }); }
+            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0, lane_rev: false, iboost: None }); }
         }
         if d.fake { "fake device" } else { "SFUSE_STRAP" }
     };
@@ -657,6 +661,7 @@ fn hpd_thread(debounce_ms: u64) {
     while !crate::kenv::sched::kthread::should_stop() {
         let woke = HPD_WAKE.down_timeout(2_000_000_000);
         HPD_WAKES.fetch_add(1, Ordering::Relaxed);
+        super::pipeb::watch_underruns();
         let pend = HPD_PENDING.swap(0, Ordering::AcqRel);
         let live = live_bits(&m);
         let mut ddis = 0u32;

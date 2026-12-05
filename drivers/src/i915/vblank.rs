@@ -112,6 +112,8 @@ struct Pending {
 pub(super) const MAX_IN_FENCES: usize = 8;
 
 static STATE: KSpinLock<Option<Pending>> = KSpinLock::new(None);
+/// Hold `STATE` (no flip arms or completes meanwhile): `kms::ddb_reconfigure`.
+pub(super) fn state_guard() -> impl Sized { STATE.lock() }
 static GEN: AtomicU32 = AtomicU32::new(0);
 static JOB: AtomicU64 = AtomicU64::new(0);
 static WORK: KSemaphore = KSemaphore::new(0);

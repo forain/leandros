@@ -58,7 +58,7 @@ const PIPECONF_A: u32 = 0x70008;
 /// Largest cursor gen9 scans out: 256x256 ARGB (Linux's DRM_CAP_CURSOR_WIDTH
 /// on skl+). 64 and 128 are the other square sizes the hardware has.
 const SIZE: u32 = 256;
-const BYTES: usize = (SIZE * SIZE * 4) as usize;
+pub(super) const BYTES: usize = (SIZE * SIZE * 4) as usize;
 /// MCURSOR_MODE_{64,128,256}_ARGB_AX.
 fn mode_for(size: u32) -> u32 { match size { 64 => 0x27, 128 => 0x22, _ => 0x23 } }
 /// gen9: 896 blocks, the last 4 reserved.
@@ -144,7 +144,19 @@ fn write_wm(m: &super::Mmio, size: u32) {
     // needs more blocks per line, so it takes plane 1A's (bounds it above,
     // capped at the cursor's DDB) instead.
     let own = PLAN_WM_SET.load(Ordering::Acquire) && size == 64;
+    // Wider cursors: their own skl_compute_wm against the cursor's DDB, with
+    // the plane's level count as the ceiling, when the pipe timing is known.
+    let (clk, htot) = (WM_CLK.load(Ordering::Relaxed), WM_HTOT.load(Ordering::Relaxed));
+    let lat: [u32; 8] = core::array::from_fn(|i| kms::WM_LAT[i].load(Ordering::Relaxed));
+    let wide = !own && clk != 0 && htot != 0 && lat[0] != 0;
+    if wide {
+        let plane_levels = (0..8u32)
+            .take_while(|&i| m.r(kms::preg(kms::PLANE_WM_1_A) + 4 * i) >> 31 != 0).count();
+        let c = super::ddb::cursor_wm(&lat, clk, htot, size, blocks_ddb, plane_levels);
+        wm.copy_from_slice(&c[..8]);
+    }
     for (i, w) in wm.iter_mut().enumerate() {
+        if wide { break; }
         if own { *w = PLAN_WM[i].load(Ordering::Relaxed); continue; }
         let v = m.r(kms::preg(kms::PLANE_WM_1_A) + 4 * i as u32);
         if off || v >> 31 == 0 { off = true; continue; }
@@ -297,6 +309,16 @@ pub(super) fn with_cur<R>(f: impl FnOnce() -> R) -> R {
 pub(super) fn ddb_blocks() -> Option<u32> {
     let v = PLAN_DDB.load(Ordering::Relaxed);
     ddb_range(v).map(|(s, e)| e - s + 1)
+}
+
+/// Pixel clock (kHz) and htotal the watermarks are computed for.
+static WM_CLK: AtomicU64 = AtomicU64::new(0);
+static WM_HTOT: AtomicU32 = AtomicU32::new(0);
+
+/// Pipe A's timing, for the wide cursors' own watermarks (`write_wm`).
+pub(super) fn set_timing(clk: u64, htot: u32) {
+    WM_CLK.store(clk, Ordering::Relaxed);
+    WM_HTOT.store(htot, Ordering::Relaxed);
 }
 
 pub(super) fn set_wm(w: &[u32; 9]) {

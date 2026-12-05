@@ -25,6 +25,9 @@ pub static OVL_SETS: AtomicU64 = AtomicU64::new(0);
 pub static CURSOR_SETS: AtomicU64 = AtomicU64::new(0);
 pub static CURSOR_MOVES: AtomicU64 = AtomicU64::new(0);
 pub static CURSOR_REBUILDS: AtomicU64 = AtomicU64::new(0);
+/// Slot order (bottom first, digits) of the last overlay-bearing list built for CRTC A, and zpos changes that reordered it.
+pub static LIST_ORDER: AtomicU32 = AtomicU32::new(0);
+pub static ZPOS_REORDERS: AtomicU64 = AtomicU64::new(0);
 pub static DLIST_USED: AtomicU32 = AtomicU32::new(0);
 pub static DLIST_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// EDID mode list (names), modeset count, and whether NOTIFY_DISPLAY_DONE is sent before the first modeset.
@@ -48,8 +51,8 @@ pub fn text(out: &mut String) {
         let _ = writeln!(out, "pikms: modesets={} modes: {}", MODESETS.load(Relaxed), MODES.lock().as_str());
     }
     if LEVEL.load(Relaxed) >= 2 { super::hotplug::text(out); super::crtcb::text(out); }
-    let _ = writeln!(out, "pikms: planes: lists={} overlay_sets={} cursor_sets={} cursor_moves_pos0={} cursor_rebuilds={} upm_units_used={}/{}",
-        PLANE_LISTS.load(Relaxed), OVL_SETS.load(Relaxed), CURSOR_SETS.load(Relaxed), CURSOR_MOVES.load(Relaxed), CURSOR_REBUILDS.load(Relaxed), UPM_USED.load(Relaxed), 1024);
+    let _ = writeln!(out, "pikms: planes: lists={} overlay_sets={} cursor_sets={} cursor_moves_pos0={} cursor_rebuilds={} upm_units_used={}/{} list_order={:03} zpos_reorders={}",
+        PLANE_LISTS.load(Relaxed), OVL_SETS.load(Relaxed), CURSOR_SETS.load(Relaxed), CURSOR_MOVES.load(Relaxed), CURSOR_REBUILDS.load(Relaxed), UPM_USED.load(Relaxed), 1024, LIST_ORDER.load(Relaxed), ZPOS_REORDERS.load(Relaxed));
     let _ = writeln!(out, "pikms: dlist_words_used={}/{} last_error={}", DLIST_USED.load(Relaxed), DLIST_TOTAL.load(Relaxed),
         match LAST_ERR.lock().as_str() { "" => "none", e => e });
 }
