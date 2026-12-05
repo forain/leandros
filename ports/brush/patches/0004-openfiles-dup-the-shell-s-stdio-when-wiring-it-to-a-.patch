@@ -1,7 +1,7 @@
-From b2e1f292a6145e572152eaeae45006df68728199 Mon Sep 17 00:00:00 2001
+From a8cdc2dce38e17e78d7767f46806eb7ba1771983 Mon Sep 17 00:00:00 2001
 From: Leandro Forain <leandro.forain@instructure.com>
 Date: Thu, 1 Oct 2026 15:30:35 -0300
-Subject: [PATCH 4/4] openfiles: dup the shell's stdio when wiring it to a
+Subject: [PATCH 4/6] openfiles: dup the shell's stdio when wiring it to a
  different child slot
 
 TryFrom<OpenFile> for Stdio used Stdio::inherit() for Stdin/Stdout/Stderr,
@@ -13,7 +13,7 @@ Duplicate the descriptor with try_clone_to_owned instead.
  1 file changed, 8 insertions(+)
 
 diff --git a/brush-core/src/openfiles.rs b/brush-core/src/openfiles.rs
-index f51ece0..257facf 100644
+index f51ece0d..257facff 100644
 --- a/brush-core/src/openfiles.rs
 +++ b/brush-core/src/openfiles.rs
 @@ -237,6 +237,14 @@ impl TryFrom<OpenFile> for Stdio {

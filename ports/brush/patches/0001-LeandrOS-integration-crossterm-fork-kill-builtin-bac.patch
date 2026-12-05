@@ -1,7 +1,7 @@
-From e89196e8b4c5527271077e490d018bd035375c3d Mon Sep 17 00:00:00 2001
+From 78302b5050c7c6ac62393bb536a7a4b93292b7ab Mon Sep 17 00:00:00 2001
 From: Leandro Forain <leandro.forain@instructure.com>
 Date: Fri, 18 Sep 2026 00:55:50 -0300
-Subject: [PATCH 1/4] LeandrOS integration: crossterm fork, kill builtin,
+Subject: [PATCH 1/6] LeandrOS integration: crossterm fork, kill builtin,
  background job pids
 
 - Cargo.toml: [patch.crates-io] crossterm = ../crossterm, the 0.29.0 fork
@@ -20,7 +20,7 @@ Subject: [PATCH 1/4] LeandrOS integration: crossterm fork, kill builtin,
  6 files changed, 83 insertions(+), 14 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 53a37f8..1947c3d 100644
+index 53a37f82..1947c3d5 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1209,8 +1209,6 @@ checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
@@ -33,7 +33,7 @@ index 53a37f8..1947c3d 100644
   "bitflags 2.13.0",
   "crossterm_winapi",
 diff --git a/Cargo.toml b/Cargo.toml
-index b759572..7cb6a8c 100644
+index b759572c..7cb6a8c1 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -117,3 +117,14 @@ panic = "abort"
@@ -52,7 +52,7 @@ index b759572..7cb6a8c 100644
 +[patch.crates-io]
 +crossterm = { path = "../crossterm" }
 diff --git a/brush-builtins/src/kill.rs b/brush-builtins/src/kill.rs
-index f69b9fa..1ccf73c 100644
+index f69b9fa8..1ccf73c0 100644
 --- a/brush-builtins/src/kill.rs
 +++ b/brush-builtins/src/kill.rs
 @@ -33,12 +33,14 @@ impl builtins::Command for KillCommand {
@@ -75,7 +75,7 @@ index f69b9fa..1ccf73c 100644
              } else {
                  writeln!(
 diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
-index ddf637f..134fc95 100644
+index ddf637f1..134fc95d 100644
 --- a/brush-core/src/interp.rs
 +++ b/brush-core/src/interp.rs
 @@ -38,6 +38,10 @@ pub struct ExecutionParameters {
@@ -137,7 +137,7 @@ index ddf637f..134fc95 100644
  
          spawn_results.push_back(spawn_result);
 diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
-index a549c92..ebd6ee2 100644
+index a549c92c..ebd6ee20 100644
 --- a/brush-core/src/jobs.rs
 +++ b/brush-core/src/jobs.rs
 @@ -3,6 +3,7 @@
@@ -211,7 +211,7 @@ index a549c92..ebd6ee2 100644
      }
  
 diff --git a/brush-core/src/sys/unix/signal.rs b/brush-core/src/sys/unix/signal.rs
-index 36830d6..1e9cb2b 100644
+index 36830d6a..1e9cb2b4 100644
 --- a/brush-core/src/sys/unix/signal.rs
 +++ b/brush-core/src/sys/unix/signal.rs
 @@ -19,12 +19,14 @@ pub fn kill_process(

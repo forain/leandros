@@ -1,0 +1,115 @@
+From 8d208c7d56b912fcf895e204d9346bc702727afb Mon Sep 17 00:00:00 2001
+From: Leandro Forain <leandro.forain@instructure.com>
+Date: Fri, 4 Dec 2026 18:40:06 -0300
+Subject: [PATCH 6/6] export: assign and export NAME=value words that came out
+ of an expansion
+
+---
+ brush-builtins/src/export.rs                  | 58 +++++++++++++++++++
+ .../tests/cases/compat/builtins/export.yaml   | 20 +++++++
+ 2 files changed, 78 insertions(+)
+
+diff --git a/brush-builtins/src/export.rs b/brush-builtins/src/export.rs
+index 5e906bd2..5caf0907 100644
+--- a/brush-builtins/src/export.rs
++++ b/brush-builtins/src/export.rs
+@@ -85,6 +85,11 @@ impl ExportCommand {
+                         return Ok(ExecutionExitCode::InvalidUsage.into());
+                     }
+                 }
++                // A word `NAME=value` / `NAME+=value` that came out of an expansion
++                // (`export $(cat env)`, `export "A=b"`) is an assignment, as in bash.
++                else if let Some((name, value, append)) = split_scalar_assignment(s) {
++                    return export_plain_assignment(context, self.unexport, name, value, append);
++                }
+                 // Try to find the variable already present; if we find it, then mark it
+                 // exported.
+                 else if let Some((_, variable)) = context.shell.env_mut().get_mut(s) {
+@@ -155,6 +160,59 @@ impl ExportCommand {
+     }
+ }
+ 
++/// Splits a plain word `name=value` / `name+=value` whose name is a valid
++/// identifier; `None` for anything else (a bare name, `a-b=c`, `=x`).
++fn split_scalar_assignment(s: &str) -> Option<(&str, &str, bool)> {
++    let eq = s.find('=')?;
++    let (lhs, value) = (&s[..eq], &s[eq + 1..]);
++    let (name, append) = match lhs.strip_suffix('+') {
++        Some(n) => (n, true),
++        None => (lhs, false),
++    };
++    let mut chars = name.chars();
++    let first = chars.next()?;
++    if !(first == '_' || first.is_ascii_alphabetic())
++        || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
++    {
++        return None;
++    }
++    Some((name, value, append))
++}
++
++fn export_plain_assignment(
++    context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
++    unexport: bool,
++    name: &str,
++    value: &str,
++    append: bool,
++) -> Result<ExecutionResult, brush_core::Error> {
++    let value = variables::ShellValueLiteral::Scalar(value.to_owned());
++    if append && let Some((_, variable)) = context.shell.env_mut().get_mut(name) {
++        variable.assign(value, true)?;
++        if unexport {
++            variable.unexport();
++        } else {
++            variable.export();
++        }
++        return Ok(ExecutionResult::success());
++    }
++    context.shell.env_mut().update_or_add(
++        name,
++        value,
++        |var| {
++            if unexport {
++                var.unexport();
++            } else {
++                var.export();
++            }
++            Ok(())
++        },
++        EnvironmentLookup::Anywhere,
++        EnvironmentScope::Global,
++    )?;
++    Ok(ExecutionResult::success())
++}
++
+ fn display_all_exported_vars(
+     context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+ ) -> Result<(), brush_core::Error> {
+diff --git a/brush-shell/tests/cases/compat/builtins/export.yaml b/brush-shell/tests/cases/compat/builtins/export.yaml
+index 1aab4099..60190b17 100644
+--- a/brush-shell/tests/cases/compat/builtins/export.yaml
++++ b/brush-shell/tests/cases/compat/builtins/export.yaml
+@@ -51,3 +51,23 @@ cases:
+     stdin: |
+       export MYVAR+="first"
+       echo "MYVAR: $MYVAR"
++
++  - name: "Export assignment word from quoted expansion"
++    stdin: |
++      export "EXPQ=b c"
++      echo "EXPQ: $EXPQ"
++      env | grep '^EXPQ='
++
++  - name: "Export assignment words from command substitution"
++    stdin: |
++      export $(echo EXPA=1 EXPB=2)
++      echo "EXPA: $EXPA EXPB: $EXPB"
++      env | grep -E '^EXP[AB]=' | sort
++
++  - name: "Export append word from expansion"
++    stdin: |
++      v='EXPC+=y'
++      EXPC=x
++      export $v
++      echo "EXPC: $EXPC"
++      env | grep '^EXPC='

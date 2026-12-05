@@ -1,8 +1,8 @@
-From 920f4c5728b919f92fe016f1a9ba911cf54ef562 Mon Sep 17 00:00:00 2001
+From 46b3d5b2130f5f55c760fe00cae672ee05f0059a Mon Sep 17 00:00:00 2001
 From: Leandro Forain <forain@gmail.com>
 Date: Sat, 17 Oct 2026 12:04:49 -0300
-Subject: [PATCH] commands: chdir a child only when the process is not already
- in the shell's directory
+Subject: [PATCH 5/6] commands: chdir a child only when the process is not
+ already in the shell's directory
 
 ---
  brush-core/src/commands.rs | 12 ++++++++++--
@@ -31,6 +31,3 @@ index 0bd9c3b3..9bcd2b43 100644
  
      // Start with a clear environment.
      cmd.env_clear();
--- 
-2.54.0 (Apple Git-157)
-
