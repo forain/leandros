@@ -19,8 +19,6 @@ use super::mem::Mem;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 
-const T_CAP: u32 = 1;
-const T_OUT: u32 = 2;
 const T_CAP_MP: u32 = 9;
 const T_OUT_MP: u32 = 10;
 
@@ -55,7 +53,6 @@ const VIDIOC_QUERY_EXT_CTRL: usize = 0xC0E8_5667;
 
 const VIDIOC_G_PRIORITY: usize = 0x8004_5643;
 const VIDIOC_S_PRIORITY: usize = 0x4004_5644;
-const CAP_M2M: u32 = 0x0000_8000;
 const CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
 const CTRL_TYPE_CLASS: u32 = 6;
 const EVENT_CTRL: u32 = 3;
@@ -363,7 +360,8 @@ static CTXS: sched::ksync::KMutex<Vec<Ctx>> = sched::ksync::KMutex::new(Vec::new
 fn find(l: &mut Vec<Ctx>, open: u32) -> Option<&mut Ctx> { l.iter_mut().find(|c| c.open == open) }
 
 fn which(ty: u32) -> Option<(bool, bool)> {
-    match ty { T_CAP => Some((false, false)), T_CAP_MP => Some((false, true)), T_OUT => Some((true, false)), T_OUT_MP => Some((true, true)), _ => None }
+    // MPLANE only: Linux forbids M2M and M2M_MPLANE together and vicodec-style nodes reject single-plane types.
+    match ty { T_CAP_MP => Some((false, true)), T_OUT_MP => Some((true, true)), _ => None }
 }
 
 /// (plane 0 bytes, plane 1 bytes, planes) of an image of `total` bytes in format `fcc`.
@@ -940,8 +938,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             pstr(&mut b, 16, 32, c.drv.card());
             pstr(&mut b, 48, 32, c.drv.bus());
             p32(&mut b, 80, (6 << 16) | (12 << 8));
-            p32(&mut b, 84, CAP_M2M | CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT | CAP_DEVICE_CAPS);
-            p32(&mut b, 88, CAP_M2M | CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT);
+            p32(&mut b, 84, CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT | CAP_DEVICE_CAPS);
+            p32(&mut b, 88, CAP_M2M_MPLANE | CAP_STREAMING | CAP_EXT_PIX_FORMAT);
             wr(arg, &b)
         }
         VIDIOC_ENUM_FMT => {
@@ -1031,7 +1029,12 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             } else {
                 if c.q(out).mp != mp && !c.q(out).bufs.is_empty() { return EINVAL; }
                 if !c.q(out).bufs.is_empty() && c.q(out).memory != memory { return EINVAL; }
-                if g32(&b, 44) < c.q(out).size && g32(&b, 44) != 0 { return EINVAL; }
+                // Plane sizes: zero or smaller than the queue's format is EINVAL (vb2 queue_setup).
+                // The plane count must be exactly the queue format's (0, fewer and more are EINVAL).
+                if b[204] as u32 != c.q(out).nplanes { return EINVAL; }
+                let (s0, s1) = (g32(&b, 44), g32(&b, 64));
+                if s0 == 0 || s0 < c.q(out).size { return EINVAL; }
+                if c.q(out).size2 != 0 && b[204] >= 2 && s1 < c.q(out).size2 { return EINVAL; }
                 c.q(out).memory = memory;
                 first = c.q(out).bufs.len();
             }

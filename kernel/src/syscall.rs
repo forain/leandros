@@ -16941,14 +16941,15 @@ fn poll_fds_mask(pid: u32, fds_ptr: usize, nfds: usize) -> Option<sched::PollSet
 /// OR of the tags of every fd a `select` set names (read or write side).
 /// `None` when it names none (`select(0, ...)`, exceptfds only): see
 /// `poll_block`.
-fn select_fds_mask(pid: u32, nfds: usize, rfds: usize, wfds: usize,
-                    has_r: bool, has_w: bool) -> Option<sched::PollSet> {
+fn select_fds_mask(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize,
+                    has_r: bool, has_w: bool, has_e: bool) -> Option<sched::PollSet> {
     let mut mask = sched::PollSet::new();
     let mut named = false;
     for fd in 0..nfds {
         let want_r = has_r && user_fdset_bit(rfds, fd);
         let want_w = has_w && user_fdset_bit(wfds, fd);
-        if !want_r && !want_w { continue; }
+        let want_e = has_e && user_fdset_bit(efds, fd);
+        if !want_r && !want_w && !want_e { continue; }
         named = true;
         poll_set_add(&mut mask, pid, &poll_fd_tag(pid, fd), 0);
     }
@@ -16971,17 +16972,19 @@ fn poll_any_ready(pid: u32, fds_ptr: usize, nfds: usize) -> bool {
 }
 
 /// Read-only "any fd ready" scan for the select re-probe.
-fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize,
-                    has_r: bool, has_w: bool) -> bool {
+fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize,
+                    has_r: bool, has_w: bool, has_e: bool) -> bool {
     const POLLIN:  u32 = 0x0001;
+    const POLLPRI: u32 = 0x0002;
     const POLLOUT: u32 = 0x0004;
     for fd in 0..nfds {
         let want_r = has_r && user_fdset_bit(rfds, fd);
         let want_w = has_w && user_fdset_bit(wfds, fd);
-        if !want_r && !want_w { continue; }
-        let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 });
+        let want_e = has_e && user_fdset_bit(efds, fd);
+        if !want_r && !want_w && !want_e { continue; }
+        let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
         let ev = probe_fd_events(pid, fd, requested);
-        if (want_r && ev & POLLIN != 0) || (want_w && ev & POLLOUT != 0) { return true; }
+        if (want_r && ev & POLLIN != 0) || (want_w && ev & POLLOUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
     }
     false
 }
@@ -17755,6 +17758,7 @@ fn select_masked(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u
 /// over an expired deadline. `mask`/`wb` only travel into the restart block.
 fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64, mask: u64, wb: u64) -> isize {
     const POLLIN:  u32 = 0x0001;
+    const POLLPRI: u32 = 0x0002; // exceptfds = POLLPRI (Linux POLLEX_SET)
     const POLLOUT: u32 = 0x0004;
 
     if nfds > 1024 { return -22; }
@@ -17778,16 +17782,19 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
         // always covers `bytes`.
         let mut out_r = [0u8; 128];
         let mut out_w = [0u8; 128];
+        let mut out_e = [0u8; 128];
         let mut nready = 0isize;
 
         for fd in 0..nfds {
             let want_r = has_r && user_fdset_bit(rfds, fd);
             let want_w = has_w && user_fdset_bit(wfds, fd);
-            if !want_r && !want_w { continue; }
-            let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 });
+            let want_e = has_e && user_fdset_bit(efds, fd);
+            if !want_r && !want_w && !want_e { continue; }
+            let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
             let ev = probe_fd_events(pid, fd, requested);
             if want_r && ev & POLLIN  != 0 { out_r[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_w && ev & POLLOUT != 0 { out_w[fd / 8] |= 1 << (fd % 8); nready += 1; }
+            if want_e && ev & POLLPRI != 0 { out_e[fd / 8] |= 1 << (fd % 8); nready += 1; }
         }
 
         if nready == 0 && interrupted() {
@@ -17795,16 +17802,15 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
             return ERESTART_RESTARTBLOCK;
         }
         if nready > 0 || (!infinite && monotonic_ns() >= deadline) {
-            let zero = [0u8; 128];
             if (has_r && unsafe { ua::copy_to_user(rfds, out_r.as_ptr(), bytes) } != 0)
                 || (has_w && unsafe { ua::copy_to_user(wfds, out_w.as_ptr(), bytes) } != 0)
-                || (has_e && unsafe { ua::copy_to_user(efds, zero.as_ptr(), bytes) } != 0) {
+                || (has_e && unsafe { ua::copy_to_user(efds, out_e.as_ptr(), bytes) } != 0) {
                 return -14;
             }
             return nready;
         }
 
-        poll_block(infinite, deadline, select_fds_mask(pid, nfds, rfds, wfds, has_r, has_w), gen0, || select_any_ready(pid, nfds, rfds, wfds, has_r, has_w));
+        poll_block(infinite, deadline, select_fds_mask(pid, nfds, rfds, wfds, efds, has_r, has_w, has_e), gen0, || select_any_ready(pid, nfds, rfds, wfds, efds, has_r, has_w, has_e));
     }
 }
 

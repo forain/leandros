@@ -472,23 +472,14 @@ static void test_stateful(void) {
     CHECK(reqbufs(fd, OUTMP, 0, NULL) == 0 && reqbufs(fd, CAPMP, 0, NULL) == 0, "REQBUFS 0 frees");
     close(fd);
 
-    // A second open: the single-plane buffer types.
-    SECTION("stateful decoder (single-plane types)");
+    // Single-plane buffer types are not offered: the node is M2M_MPLANE only (as vicodec).
+    SECTION("stateful decoder (single-plane types rejected)");
     fd = open("/dev/video10", O_RDWR | O_NONBLOCK);
     CHECK(fd >= 0, "second open");
     if (fd < 0) return;
-    CHECK(set_fmt(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, PF_VDT1, 64, 48, &f) == 0 && f.fmt.pix.pixelformat == PF_VDT1 && f.fmt.pix.sizeimage >= 4096, "S_FMT single-plane OUTPUT");
-    CHECK(reqbufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1, NULL) == 1, "REQBUFS");
-    struct bufmap sm[1], sc[2];
-    CHECK(map_bufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1, sm) == 0, "mmap OUTPUT");
-    hdr(sm[0].p, 64, 48, 3);
-    CHECK(qbuf(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 0, 16, -1, NULL) == 0 && stream(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1) == 0, "QBUF + STREAMON");
-    CHECK(get_fmt(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &f) == 0 && f.fmt.pix.width == 64 && f.fmt.pix.height == 48 && f.fmt.pix.bytesperline == 64
-          && f.fmt.pix.sizeimage == 64 * 48 * 3 / 2, "G_FMT single-plane CAPTURE");
-    CHECK(reqbufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 2, NULL) == 2 && map_bufs(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 2, sc) == 0, "CAPTURE buffers");
-    CHECK(qbuf(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, -1, NULL) == 0 && stream(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, 1) == 0, "QBUF + STREAMON CAPTURE");
-    i = dqbuf(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &b, &used);
-    CHECK(i == 0 && used == 64 * 48 * 3 / 2 && verify_nv12(sc[0].p, 64, 48, 3), "single-plane frame decodes");
+    CHECK(set_fmt(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, PF_VDT1, 64, 48, &f) < 0, "S_FMT single-plane OUTPUT rejected");
+    CHECK(get_fmt(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, &f) < 0, "G_FMT single-plane CAPTURE rejected");
+    CHECK(reqbufs(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, 1, NULL) < 0, "REQBUFS single-plane OUTPUT rejected");
     close(fd);
 }
 
@@ -1177,17 +1168,11 @@ static void test_nv12m(void) {
         if (fdsc.pixelformat == V4L2_PIX_FMT_NV12) got_nv12 = 1;
     }
     CHECK(n == 2 && got_nm12 && got_nv12, "ENUM_FMT CAPTURE_MPLANE: %u formats", n);
-    n = 0;
-    for (;; n++) {
-        memset(&fdsc, 0, sizeof fdsc);
-        fdsc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; fdsc.index = n;
-        if (ioc(a, VIDIOC_ENUM_FMT, &fdsc) < 0) break;
-        CHECK(fdsc.pixelformat != PF_NM12, "single-plane type does not list NV12M");
-    }
-    CHECK(n == 1, "ENUM_FMT CAPTURE (single-plane): %u formats", n);
+    memset(&fdsc, 0, sizeof fdsc);
+    fdsc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    CHECK(ioc(a, VIDIOC_ENUM_FMT, &fdsc) < 0, "single-plane type lists no formats");
     struct v4l2_format f;
-    // A multi-planar fourcc on the single-plane type falls back to NV12.
-    CHECK(set_fmt(c, V4L2_BUF_TYPE_VIDEO_CAPTURE, PF_NM12, 0, 0, &f) == 0 && f.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12, "single-plane S_FMT NV12M -> NV12 (%x)", f.fmt.pix.pixelformat);
+    CHECK(set_fmt(c, V4L2_BUF_TYPE_VIDEO_CAPTURE, PF_NM12, 0, 0, &f) < 0, "single-plane S_FMT rejected");
     close(c);
 
     CHECK(set_fmt(a, OUTMP, PF_VDT1, 100, 60, &f) == 0, "S_FMT OUTPUT 100x60");
