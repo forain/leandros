@@ -815,23 +815,25 @@ mod crtcb {
     #[test]
     fn big_modes_refused_only_above_client_cap() {
         let boot = cea(16); // 1920x1080
-        assert!(refused_big(&cea(95), &boot, false)); // 3840x2160@30
-        assert!(!refused_big(&cea(95), &boot, true)); // pi.kms.big=1
+        assert!(!refused_big(&cea(95), &boot, false)); // 3840x2160@30 fits the 7680 cap
         let mut qhd = boot; qhd.hdisplay = 2560; qhd.vdisplay = 1440;
-        assert!(refused_big(&qhd, &boot, false));
+        assert!(!refused_big(&qhd, &boot, false));
+        let mut huge = boot; huge.hdisplay = 7681; huge.vdisplay = 4320;
+        assert!(refused_big(&huge, &boot, false));
+        assert!(!refused_big(&huge, &boot, true)); // pi.kms.big=1
         // smaller or equal: never refused
         assert!(!refused_big(&cea(4), &boot, false));
         assert!(!refused_big(&boot, &boot, false));
-        // larger than a 720p boot but inside the 2048 cap: allowed (the old guard refused 1080p here)
+        // larger than a 720p boot but inside the cap: allowed (the old guard refused 1080p here)
         let hd = cea(4);
         assert!(larger_than_boot(&boot, &hd));
         assert!(!refused_big(&boot, &hd, false));
-        let mut wide = boot; wide.hdisplay = 2048;
+        let mut wide = boot; wide.hdisplay = 7680;
         assert!(!refused_big(&wide, &hd, false));
-        wide.hdisplay = 2049;
+        wide.hdisplay = 7681;
         assert!(refused_big(&wide, &hd, false));
         // a boot mode that already exceeds the cap stays reachable
-        assert!(!refused_big(&qhd, &qhd, false));
+        assert!(!refused_big(&huge, &huge, false));
     }
 
     #[test]
