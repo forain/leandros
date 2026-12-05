@@ -191,7 +191,8 @@ fn log_wm_once() {
 fn set(src: &KmsCursorSrc, x: i32, y: i32) -> bool {
     let (phys, pitch, w, h) = if src.token != 0 {
         match kms::fb_info(src.token) {
-            Some(f) => (f.phys + f.offset as u64, f.pitch, f.width, f.height),
+            Some(f) if !f.tiled => (f.phys + f.offset as u64, f.pitch, f.width, f.height),
+            Some(_) => return false, // a cursor image is linear
             None => return false,
         }
     } else {

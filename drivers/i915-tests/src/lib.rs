@@ -1478,3 +1478,40 @@ pub mod flipq;
 
 #[cfg(test)]
 mod wm_tests;
+
+#[cfg(test)]
+mod xtiled_tests {
+    use crate::hw::*;
+
+    #[test]
+    fn ctl_tiling_bits() {
+        assert_eq!(plane_ctl_tiling_bits(Tiling::Linear), 0);
+        assert_eq!(plane_ctl_tiling_bits(Tiling::X), 0x400);
+        assert_eq!(plane_tiling(plane_ctl_tiling_bits(Tiling::X) | 1 << 31), Tiling::X);
+    }
+
+    #[test]
+    fn stride_units() {
+        assert_eq!(plane_stride_reg(10240, Tiling::Linear), Some(160));
+        assert_eq!(plane_stride_reg(10240, Tiling::X), Some(20));
+        assert_eq!(plane_stride_reg(10304, Tiling::X), None); // 64-aligned only
+        assert_eq!(plane_stride_reg(10304, Tiling::Linear), Some(161));
+        assert_eq!(plane_stride_reg(32768, Tiling::X), Some(64));
+        assert_eq!(plane_stride_reg(0, Tiling::X), None);
+        assert_eq!(plane_stride_reg(0x400 * 512, Tiling::X), None);
+        assert_eq!(plane_stride_bytes(plane_stride_reg(10240, Tiling::X).unwrap(), Tiling::X), 10240);
+    }
+
+    #[test]
+    fn offsets_and_sizes() {
+        assert_eq!(plane_offset_reg(5, 7), 7 << 16 | 5);
+        assert_eq!(fb_bytes(10240, 1600, Tiling::X), 10240 * 1600);
+        assert_eq!(fb_bytes(10240, 1601, Tiling::X), 10240 * 1608);
+        assert_eq!(fb_bytes(10240, 1601, Tiling::Linear), 10240 * 1601);
+        assert_eq!(x_tiled_pixel_offset(10240, 0, 0), 0);
+        assert_eq!(x_tiled_pixel_offset(10240, 1, 0), 4);
+        assert_eq!(x_tiled_pixel_offset(10240, 0, 1), 512);
+        assert_eq!(x_tiled_pixel_offset(10240, 128, 0), 4096);
+        assert_eq!(x_tiled_pixel_offset(10240, 0, 8), 20 * 4096);
+    }
+}
