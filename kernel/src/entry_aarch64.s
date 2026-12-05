@@ -249,8 +249,14 @@ el2_drop_nvhe_regs:
     msr     sctlr_el2, x4
     isb
     // 3. EL1 may use the physical/virtual counters and timers; no offset.
+    // A CPU without FEAT_E2H0 (ID_AA64MMFR4_EL1.E2H0 != 0) has HCR_EL2.E2H
+    // RES1: the write above cannot clear it, so read E2H back and use the
+    // E2H register layouts then (CNTHCTL EL1PCTEN|EL1PTEN = bits 10,11).
+    mrs     x6, hcr_el2
     mov     x4, #3
-    msr     cnthctl_el2, x4
+    tbz     x6, #34, 8f
+    mov     x4, #0xc00
+8:  msr     cnthctl_el2, x4
     msr     cntvoff_el2, xzr
     // 3b. Leftover EL2/guest state from a KVM parent: stop the EL2 and EL1
     // timers, fix CNTKCTL_EL1 (EL0VCTEN), drop stale guest TLB entries and
@@ -288,7 +294,9 @@ el2_drop_nvhe_regs:
     ubfx    x5, x5, #24, #4
     cbz     x5, 1f
     bic     x4, x4, #0x1000
-1:  msr     cptr_el2, x4
+1:  tbz     x6, #34, 9f             // E2H RES1 (no FEAT_E2H0): E2H CPTR_EL2 layout
+    movz    x4, #0x0333, lsl #16    // FPEN|ZEN|SMEN, no traps
+9:  msr     cptr_el2, x4
     // 5. MDCR_EL2.HPMN = PMCR_EL0.N (no debug/PMU traps), HSTR = 0, VTTBR = 0.
     mov     x4, xzr
     mrs     x5, id_aa64dfr0_el1
