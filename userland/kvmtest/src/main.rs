@@ -57,6 +57,7 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, opts: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
 }
 
 #[panic_handler]
@@ -2247,6 +2248,29 @@ unsafe fn ph_excmte() -> bool {
     }
     let Some(v) = expect_mmio(n, &c, b"matching access after a same-frame re-pin (a tag check fault would exit at +8)", MMIO_GPA + 28, true, 4) else { return false; };
     if !want(n, b"re-pin report", v, 0x66) { return false; }
+    // (4b) Tags follow a frame the host replaces: fork a child that keeps the tagged page CoW-shared, let the guest
+    // write it (stage-2 write fault -> CoW break onto a new frame; Linux copy_highpage copies the tags) and access it
+    // with the matching tag again. Fork-based path (not the re-pin path). The child must still see the old data.
+    let mut pfd = [0 as c_int; 2];
+    if pipe(pfd.as_mut_ptr()) != 0 { return fail(n, b"pipe errno", errno() as u64); }
+    let Some(_) = expect_mmio(n, &c, b"CoW sync", MMIO_GPA + 32, true, 4) else { return false; };
+    let pid = fork();
+    if pid < 0 { return fail(n, b"fork errno", errno() as u64); }
+    if pid == 0 {
+        let mut b = 0u8;
+        read(pfd[0], &mut b as *mut u8, 1);
+        coherent(c.ram.add(0xc000));
+        let v = core::ptr::read_volatile(c.ram.add(0xc000) as *const u32);
+        _exit(if v == 0x77 { 0 } else { 1 });
+    }
+    let r = expect_mmio(n, &c, b"matching access after a host CoW break (a tag check fault would exit at +8)", MMIO_GPA + 36, true, 4);
+    let b = 1u8;
+    write(pfd[1], &b as *const u8, 1);
+    let mut st = 0 as c_int;
+    let w = waitpid(pid, &mut st, 0);
+    let Some(v) = r else { return false; };
+    if !want(n, b"CoW report", v, 0x88) { return false; }
+    if w != pid || st != 0 { return fail(n, b"CoW child saw the guest's write (no CoW break), status", st as u64); }
     // (5) KVM_GET_REG_LIST lists the four MTE registers and they round-trip.
     REGBUF[0] = 512;
     if ioctl(c.vcpu, KVM_GET_REG_LIST, REGBUF.as_mut_ptr()) != 0 { return fail(n, b"REG_LIST (MTE VM) errno", errno() as u64); }
@@ -2293,7 +2317,7 @@ unsafe fn ph_excmte() -> bool {
     let a = ct(RAM_GPA + 0xf000, 0x2000, two.as_mut_ptr(), KVM_ARM_TAGS_FROM_GUEST, 0);
     let rc = ioctl(c.vm, KVM_ARM_MTE_COPY_TAGS, &a as *const CopyTags);
     if rc != 0x1000 { return fail(n, b"COPY_TAGS across the end of the slot (want 4096 bytes done)", if rc < 0 { errno() as u64 } else { rc as u64 }); }
-    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin; file-backed slot EINVAL; no-cap VM hides MTE; REG_LIST lists GCR/RGSR/TFSR/TFSRE0 and they round-trip; KVM_ARM_MTE_COPY_TAGS validates, round-trips and copies partially")
+    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin and a host CoW break after fork; file-backed slot EINVAL; no-cap VM hides MTE; REG_LIST lists GCR/RGSR/TFSR/TFSRE0 and they round-trip; KVM_ARM_MTE_COPY_TAGS validates, round-trips and copies partially")
 }
 
 // ---- driver -----------------------------------------------------------------------------------

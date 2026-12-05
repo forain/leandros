@@ -6,6 +6,7 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::mem::transmute;
 use spin::Mutex;
 
 /// Chunk (2 MiB of frames) -> 512-bit bitmap. Leaf lock: nothing is called while it is held.
@@ -14,6 +15,12 @@ static MARKS: Mutex<BTreeMap<usize, [u64; 8]>> = Mutex::new(BTreeMap::new());
 static PREP: Mutex<()> = Mutex::new(());
 /// Number of marked frames: the fast path of `forget` in `buddy::free`.
 static NMARKED: AtomicUsize = AtomicUsize::new(0);
+
+/// Copies the allocation tags of one frame to another (src, dst); installed by the KVM driver, 0 = none.
+static COPY_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the tag copier used by [`copy_tags`] (`drv-kvm` registers it when the first MTE VM is enabled).
+pub fn set_copy_hook(f: fn(usize, usize) -> bool) { COPY_HOOK.store(f as usize, Ordering::Release); }
 
 fn split(pa: usize) -> (usize, usize) { (pa >> 21, (pa >> 12) & 511) }
 
@@ -64,5 +71,38 @@ pub fn forget(pa: usize, len: usize) {
             if e[b / 64] >> (b % 64) & 1 != 0 { e[b / 64] &= !(1u64 << (b % 64)); NMARKED.fetch_sub(1, Ordering::Relaxed); }
         }
         if e.iter().all(|w| *w == 0) { m.remove(&k); }
+    }
+}
+
+/// The host replaced frame `src` by `dst` and copied the data (CoW break after fork, `copy_highpage`): when `src`
+/// carries tags (marked) copy them and mark `dst` (Linux `copy_highpage` -> `mte_copy_page_tags` +
+/// `set_page_mte_tagged`). A failed copy leaves `dst` unmarked, so it is cleared on its first guest mapping.
+/// Cheap no-op while no frame is marked.
+pub fn copy_tags(src: usize, dst: usize) {
+    if NMARKED.load(Ordering::Relaxed) == 0 || !is_marked(src) { return; }
+    let h = COPY_HOOK.load(Ordering::Acquire);
+    if h == 0 { return; }
+    let f: fn(usize, usize) -> bool = unsafe { transmute(h) };
+    set_tagged(dst, || f(src, dst));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicBool;
+    static COPIED: AtomicBool = AtomicBool::new(false);
+    fn hook(_s: usize, _d: usize) -> bool { COPIED.store(true, Ordering::SeqCst); true }
+
+    #[test]
+    fn copy_follows_the_mark() {
+        let (src, dst, other) = (0x4000_0000usize, 0x4000_1000usize, 0x4000_2000usize);
+        set_copy_hook(hook);
+        copy_tags(other, dst); // unmarked source: nothing
+        assert!(!COPIED.load(Ordering::SeqCst) && !is_marked(dst));
+        assert!(prepare(src, || true));
+        copy_tags(src, dst);
+        assert!(COPIED.load(Ordering::SeqCst) && is_marked(dst));
+        forget(src, 0x2000);
+        assert!(!is_marked(src) && !is_marked(dst));
     }
 }

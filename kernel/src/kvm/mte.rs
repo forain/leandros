@@ -13,8 +13,10 @@
 //!   later.
 //! * `KVM_ARM_MTE_COPY_TAGS` (VM fd, Linux `kvm_vm_ioctl_mte_copy_tags`): one tag byte per 16-byte granule
 //!   between a userspace buffer and guest memory; `KVM_GET_REG_LIST` of such a VM lists the four registers.
-//! * Not done (see TODO.md): the tags do not follow a frame the host copies or migrates (CoW after fork,
-//!   a re-pin that draws a different frame gets it cleared).
+//! * Tags follow a frame the host replaces (Linux `copy_highpage` -> `mte_copy_page_tags`): the CoW break in
+//!   `mm::vmm` calls `mm::mtetag::copy_tags`, which copies the tags of a marked frame (`copy_frame_tags`) and marks
+//!   the copy. A re-pin onto a different frame only happens after such a copy (or after the old frame was freed,
+//!   when zero data and cleared tags are right), so the CoW hook covers it; there is no page migration/compaction.
 use super::*;
 
 /// ID_AA64PFR1_EL1.MTE >= 2: the host implements allocation tags (FEAT_MTE2 or later).
@@ -111,6 +113,12 @@ fn write_page_tags(pa: u64, tags: &[u8; GRANULES]) -> bool {
     })
 }
 
+/// `mm::mtetag` copy hook: the host replaced frame `src` by `dst` (CoW break); carry the allocation tags over.
+fn copy_frame_tags(src: usize, dst: usize) -> bool {
+    let mut tags = [0u8; GRANULES];
+    read_page_tags(src as u64, &mut tags) && write_page_tags(dst as u64, &tags)
+}
+
 impl Vm {
     /// `KVM_ARM_MTE_COPY_TAGS` (Linux `kvm_vm_ioctl_mte_copy_tags`): bytes of guest memory covered, or -errno when
     /// nothing was copied.
@@ -165,6 +173,7 @@ impl Vm {
         if t.iter().any(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)) { return -22; }
         // Slots made earlier must already be MTE-capable.
         if !self.slots_mte_ok() { return -22; }
+        mm::mtetag::set_copy_hook(copy_frame_tags);
         self.mte.store(true, Ordering::Release);
         drop(t);
         0
