@@ -86,6 +86,28 @@ struct Registry {
 static REG: Mutex<Registry> = Mutex::new(Registry { e: [None; MAX_ENTRIES], n: 0 });
 /// Published entry count; an index below it always names a filled slot.
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-entry I/O accounting for `/proc/diskstats`: [read ios, read sectors,
+/// write ios, write sectors], sectors in 512-byte units. Counted on success.
+static IO_STATS: [[core::sync::atomic::AtomicU64; 4]; MAX_ENTRIES] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; MAX_ENTRIES];
+
+fn io_account(dev_idx: usize, write: bool, bytes: usize) {
+    if let Some(s) = IO_STATS.get(dev_idx) {
+        let k = if write { 2 } else { 0 };
+        s[k].fetch_add(1, Ordering::Relaxed);
+        s[k + 1].fetch_add((bytes / 512) as u64, Ordering::Relaxed);
+    }
+}
+
+/// `[read ios, read sectors, write ios, write sectors]` of entry `dev_idx`.
+pub fn io_stats(dev_idx: usize) -> [u64; 4] {
+    match IO_STATS.get(dev_idx) {
+        Some(s) => [s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed),
+                    s[2].load(Ordering::Relaxed), s[3].load(Ordering::Relaxed)],
+        None => [0; 4],
+    }
+}
 /// Serializes whole registrations (a disk plus its partition scan). `REG`
 /// alone only makes each `push` atomic: two disks registering at once (an
 /// NVMe namespace and a USB stick, each from its own probe thread) used to
@@ -472,7 +494,11 @@ pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
     // page-cache hit (sched::page_fault).
     sched::note_block_read();
     match locate(&e, blk, buf.len()) {
-        Some(lba) => e.dev.read_sectors(lba, buf).is_ok(),
+        Some(lba) => {
+            let ok = e.dev.read_sectors(lba, buf).is_ok();
+            if ok { io_account(dev_idx, false, buf.len()); }
+            ok
+        }
         None => false,
     }
 }
@@ -554,7 +580,11 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; BLOCK]) -> bool {
     let e = match get(dev_idx) { Some(e) => e, None => return false };
     if entry_ro(dev_idx, &e) { return false; }
     match locate(&e, blk, BLOCK) {
-        Some(lba) => e.dev.write_sectors(lba, buf).is_ok(),
+        Some(lba) => {
+            let ok = e.dev.write_sectors(lba, buf).is_ok();
+            if ok { io_account(dev_idx, true, buf.len()); }
+            ok
+        }
         None => false,
     }
 }
@@ -569,7 +599,11 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     let e = match get(dev_idx) { Some(e) => e, None => return false };
     if entry_ro(dev_idx, &e) { return false; }
     match locate(&e, blk, buf.len()) {
-        Some(lba) => e.dev.write_sectors(lba, buf).is_ok(),
+        Some(lba) => {
+            let ok = e.dev.write_sectors(lba, buf).is_ok();
+            if ok { io_account(dev_idx, true, buf.len()); }
+            ok
+        }
         None => false,
     }
 }

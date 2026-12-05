@@ -861,7 +861,41 @@ unsafe fn test_proc_diskstats() -> bool {
         if !found { return report(name, false); }
         seen += 1;
     }
-    report(name, seen > 0)
+    if seen == 0 { return report(name, false); }
+    // Real counters: a file written and fsynced under F2FS_DIR must raise the
+    // summed write sectors (field 7 after the name; whole disks include their
+    // partitions, so only whole-disk-and-partition sums are compared as a total).
+    let before = diskstats_wsectors();
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, b"/home/.vfstest/dstat", b"");
+    unlink(path);
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    let chunk = [0x5au8; 4096];
+    let mut ok = true;
+    for _ in 0..64 { if write(fd, chunk.as_ptr(), chunk.len()) != chunk.len() as isize { ok = false; break; } }
+    close(fd);
+    syscall1(leandros_libc::syscall::nr::SYNC, 0);
+    unlink(path);
+    let after = diskstats_wsectors();
+    report(name, ok && after > before)
+}
+
+/// Sum of the "sectors written" column (7th counter) over /proc/diskstats.
+unsafe fn diskstats_wsectors() -> u64 {
+    let dn = read_proc(b"/proc/diskstats\0", core::ptr::addr_of_mut!(DS_BUF) as *mut u8, 4096);
+    let stats = core::slice::from_raw_parts(core::ptr::addr_of!(DS_BUF) as *const u8, dn);
+    let mut tot = 0u64;
+    for sl in stats.split(|&c| c == b'\n') {
+        let mut g = sl.split(|&c| c == b' ').filter(|x| !x.is_empty()).skip(3);
+        // reads, merges, sectors, ticks, writes, merges, sectors
+        if let Some(v) = g.nth(6) {
+            let mut n = 0u64;
+            for &d in v { if d.is_ascii_digit() { n = n * 10 + (d - b'0') as u64; } }
+            tot += n;
+        }
+    }
+    tot
 }
 
 #[no_mangle]

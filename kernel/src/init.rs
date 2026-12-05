@@ -263,6 +263,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
         write_blocks: |i, blk, buf| drivers::blkdev::write_blocks(i, blk, buf),
         flush: |i| drivers::blkdev::flush(i),
+        io_stats: |i| drivers::blkdev::io_stats(i),
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
