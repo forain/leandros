@@ -3,7 +3,7 @@
 
 virgl boot, greeter login as leandro, flathub remote + appstream refresh (network: dl.flathub.org only), then
 `cosmic-store appstream:com.github.tchx84.Flatseal` as the session user, a real pointer click on the page's
-Install button (QMP absolute pointer; STORE_CLICK=x,y overrides the default), and the gate: Flatseal appears in
+Install button (QMP absolute pointer; STORE_CLICK=x,y;x,y;... are the clicks after the name search (result card, Install)), and the gate: Flatseal appears in
 `flatpak --user list` (installed by the store's own FlatpakTransaction), then it runs in the sandbox.
 Env: STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
 Output: <outdir>/store.out. Exit 0 iff installed through the click."""
@@ -86,13 +86,20 @@ log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BAC
 if not gate:
     sh("tail -n 12 /tmp/store.log | cut -c1-200; for p in /proc/[0-9]*; do echo $p $(cat $p/comm 2>&1) $(tr '\\0' ' ' < $p/cmdline 2>&1 | cut -c1-60); done | grep -i 'store\\|timeout\\|store.sh'; date; ls -la --time-style=full-iso /tmp/store.log; cut -c1-90 /tmp/env.txt", 30); ok()
     print("storeclick FAIL: GPU gate"); sys.exit(2)
-ppm = g.shot(f"{out}/probe-1.ppm")
+# the CLI argument is only a search string; wait for the appstream cache, then search by name through the UI
+ser.pump(30 * scale)
+ppm = g.shot(f"{out}/probe-0.ppm")
 w, h = g.ppm_size(ppm)
-cx, cy = (int(v) for v in os.environ.get("STORE_CLICK", f"{w // 2},{h // 2}").split(","))
-log("click at", cx, cy, "of", w, h)
-g.click(cx, cy, w, h)
+g.click(w * 323 // 1000, h * 163 // 1000, w, h)
+g.key("ctrl-a"); g.typ("Flatseal"); g.key("ret")
 ser.pump(20 * scale)
-g.shot(f"{out}/probe-2.ppm")
+g.shot(f"{out}/probe-1.ppm")
+clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "").split(";") if c]
+for i, (cx, cy) in enumerate(clicks, 2):
+    log("click at", cx, cy, "of", w, h)
+    g.click(cx, cy, w, h)
+    ser.pump(15 * scale)
+    g.shot(f"{out}/probe-{i}.ppm")
 if os.environ.get("STORE_PROBE"):
     sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
 done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 900)
