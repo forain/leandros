@@ -1604,7 +1604,7 @@ mod ytiled_tests {
         // the merged scanout wm is the Y one here (Y dominates linear); level 0
         // keeps the linear function's line count, which the hardware ignores
         let m = skl_plane_wm_scanout(&LAT, EDP.0, EDP.1, EDP.2, 446);
-        assert_eq!(m[0] & 0x3FF, 121);
+        assert_eq!(m[0] & 0x3FF, 121 + 120); // + y_tile_minimum: WA #1125 for a CCS plane
         assert_eq!(m[1..], w[1..]);
     }
 
@@ -1641,7 +1641,7 @@ mod ytiled_tests {
             for ddb in [300u32, 446, 578, 892] {
                 let m = skl_plane_wm_scanout(&LAT, clk, htot, width, ddb);
                 let l = skl_plane_wm(&LAT, clk, htot, width, ddb);
-                let y = skl_plane_wm_y(&LAT, clk, htot, width, ddb);
+                let y = crate::ddb::skl_plane_wm_y_rc(&LAT, clk, htot, width, ddb, true);
                 if y[0] == 0 { assert_eq!(m, l); continue; }
                 for i in 0..8 {
                     if m[i] >> 31 == 0 { assert!(m[i..8].iter().all(|&v| v == 0)); break; }
@@ -1723,5 +1723,32 @@ mod ytiled_tests {
         assert_eq!(plane_aux_dist(main, 0, 256), None); // aux before main
         assert_eq!(plane_aux_dist(0, main + 64, 256), None);
         assert_eq!(plane_aux_dist(0, main, 100), None);
+    }
+
+    #[test]
+    fn ccs_wa1125_level0() {
+        use crate::ddb::skl_plane_wm_y_rc;
+        let a = skl_plane_wm_y(&LAT, EDP.0, EDP.1, EDP.2, 1000);
+        let b = skl_plane_wm_y_rc(&LAT, EDP.0, EDP.1, EDP.2, 1000, true);
+        // level 0 gains y_tile_minimum blocks (8 rows x ceil(7680*8/512)/8 blocks = 120); higher levels unchanged
+        assert_eq!((b[0] & 0x3FF) - (a[0] & 0x3FF), 120);
+        for i in 1..8 { assert_eq!(a[i], b[i]); }
+        // the scanout watermarks are at least the rc ones
+        let s = skl_plane_wm_scanout(&LAT, EDP.0, EDP.1, EDP.2, 1000);
+        assert!(s[0] & 0x3FF >= b[0] & 0x3FF);
+    }
+
+    #[test]
+    fn ccs_fb2_plane1_needs_modifiers() {
+        assert_eq!(fb2_plane1(true, 5, 256, 4096), (5, 256, 4096));
+        assert_eq!(fb2_plane1(false, 0xdead, 0xbeef, 0xf00d), (0, 0, 0));
+    }
+
+    #[test]
+    fn ccs_in_formats_pipe_c() {
+        assert!(modifier_listed(MOD_Y_TILED_CCS, false));
+        assert!(!modifier_listed(MOD_Y_TILED_CCS, true));
+        assert!(modifier_listed(0x0100_0000_0000_0002, true));
+        assert!(modifier_listed(0, true));
     }
 }
