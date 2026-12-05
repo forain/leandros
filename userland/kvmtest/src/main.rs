@@ -2222,7 +2222,15 @@ unsafe fn ph_excmte() -> bool {
     if !want(n, b"done report", v, 0x5a) { return false; }
     let Some(g) = get_u64(c.vcpu, REG_GCR_EL1) else { return fail(n, b"GET GCR_EL1 errno", errno() as u64); };
     if !want(n, b"GCR_EL1 written by the guest, read back through ONE_REG", g, 0x102) { return false; }
-    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched; file-backed slot EINVAL; no-cap VM hides MTE")
+    // (4) Tags belong to the frame: unmap the tagged page from stage 2 (mm invalidate hook through mprotect)
+    // and let the guest fault it back in on the SAME host frame; its tag must survive (no re-clear).
+    let Some(_) = expect_mmio(n, &c, b"re-pin sync", MMIO_GPA + 24, true, 4) else { return false; };
+    for prot in [1, 3] {
+        if mprotect(c.ram.add(0xc000) as *mut c_void, 0x1000, prot) != 0 { return fail(n, b"mprotect errno", errno() as u64); }
+    }
+    let Some(v) = expect_mmio(n, &c, b"matching access after a same-frame re-pin (a tag check fault would exit at +8)", MMIO_GPA + 28, true, 4) else { return false; };
+    if !want(n, b"re-pin report", v, 0x66) { return false; }
+    pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin; file-backed slot EINVAL; no-cap VM hides MTE")
 }
 
 // ---- driver -----------------------------------------------------------------------------------

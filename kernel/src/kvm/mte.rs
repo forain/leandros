@@ -12,7 +12,7 @@
 //!   (Linux: `VM_MTE_ALLOWED`): a file-backed slot is EINVAL at `KVM_SET_USER_MEMORY_REGION` and a bad fault
 //!   later.
 //! * Not done (see TODO.md): the tags do not follow a frame the host copies or migrates (CoW after fork,
-//!   a re-pin after unmap draws a fresh frame whose tags are cleared), `KVM_ARM_MTE_COPY_TAGS`, the four
+//!   a re-pin that draws a different frame gets it cleared), `KVM_ARM_MTE_COPY_TAGS`, the four
 //!   registers in `KVM_GET_REG_LIST`.
 use super::*;
 
@@ -62,11 +62,17 @@ impl Vm {
     /// `KVM_ENABLE_CAP(KVM_CAP_ARM_MTE)` (Linux `kvm_vm_ioctl_enable_cap`).
     pub(super) fn enable_mte(&self, c: &KvmEnableCap) -> isize {
         if c.flags != 0 || !host_has_mte() { return -22; }
+        // Lock order: slots_lock -> vcpus -> (slots, address space). No holder of the address-space lock (the
+        // fault path, the mm invalidate hook) ever takes slots_lock, so there is no inversion with the
+        // `range_mte_ok` walk below. `vcpus` is held to the store: `vcpu::create` re-reads `mte` under it, so a
+        // vCPU cannot be created with a stale `en` (Linux: kvm->lock + created_vcpus).
         let _g = self.slots_lock.lock();
-        if (0..KVM_MAX_VCPUS as usize).any(|i| self.vcpu(i).is_some()) { return -22; }
+        let t = self.vcpus.lock();
+        if t.iter().any(|w| w.as_ref().map_or(false, |w| w.strong_count() > 0)) { return -22; }
         // Slots made earlier must already be MTE-capable.
         if !self.slots_mte_ok() { return -22; }
         self.mte.store(true, Ordering::Release);
+        drop(t);
         0
     }
 
@@ -96,32 +102,10 @@ impl Vm {
         }).unwrap_or(true)
     }
 
-    /// Before stage 2 maps frame `pa` at `ipa`: clear its allocation tags once (the frame is "initialised" until
-    /// the mapping is dropped, `mte_forget`). The lock is held across the clear so a racing vCPU cannot map a
-    /// page whose tags are still being wiped.
-    pub(super) fn mte_prepare(&self, ipa: u64, pa: u64) -> bool {
-        let (chunk, bit) = (ipa >> 21, ((ipa >> 12) & 511) as usize);
-        let mut m = self.mte_init.lock();
-        let e = m.entry(chunk).or_insert([0; 8]);
-        if e[bit / 64] >> (bit % 64) & 1 != 0 { return true; }
-        if !clear_page_tags(pa) { return false; }
-        e[bit / 64] |= 1 << (bit % 64);
-        true
-    }
-
-    /// The stage-2 mappings of `[ipa, ipa+len)` are gone: their frames may be replaced, so tags are redone.
-    pub(super) fn mte_forget(&self, ipa: u64, len: u64) {
-        if !self.mte() || len == 0 { return; }
-        let mut m = self.mte_init.lock();
-        let (first, last) = (ipa >> 12, (ipa + len - 1) >> 12);
-        let (c0, c1) = (first >> 9, last >> 9);
-        let keys: Vec<u64> = m.range(c0..=c1).map(|(k, _)| *k).collect();
-        for k in keys {
-            let lo = first.max(k << 9) - (k << 9);
-            let hi = last.min((k << 9) + 511) - (k << 9);
-            let e = m.get_mut(&k).unwrap();
-            for b in lo..=hi { e[(b / 64) as usize] &= !(1u64 << (b % 64)); }
-            if e.iter().all(|w| *w == 0) { m.remove(&k); }
-        }
+    /// Before stage 2 maps frame `pa`: clear its allocation tags once (`mm::mtetag`, Linux `PG_mte_tagged`). The
+    /// mark belongs to the physical frame, so unmapping and re-pinning the same frame keeps the guest's tags;
+    /// it is dropped only when the frame is freed. A racing vCPU cannot map a half-cleared page (`PREP` lock).
+    pub(super) fn mte_prepare(&self, pa: u64) -> bool {
+        mm::mtetag::prepare(pa as usize, || clear_page_tags(pa))
     }
 }

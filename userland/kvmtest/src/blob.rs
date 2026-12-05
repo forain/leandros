@@ -332,8 +332,8 @@ pub static S1PTWRO_VEC: [u32; 3] = [
     0xb9000122, // str w2, [x9]
     0x14000000, // b .
 ];
-/// excmte guest (MMU on, Tagged RAM, x9 = MMIO base from S1PTWRO_PRE): report ID_AA64PFR1.MTE, enable ATA + sync tag checks, set GCR_EL1, tag a granule with STG, matching access, mismatched access (tag check fault handled by EXCMTE_VEC), TCO suppresses it, then an injected UNDEF (TIDCP trap)
-pub static EXCMTE: [u32; 34] = [
+/// excmte guest (MMU on, Tagged RAM, x9 = MMIO base from S1PTWRO_PRE): report ID_AA64PFR1.MTE, enable ATA + sync tag checks, set GCR_EL1, tag a granule with STG, matching access, mismatched access (tag check fault handled by EXCMTE_VEC), TCO suppresses it, then an injected UNDEF (TIDCP trap), then (after the host re-pinned the same frame) a matching access again
+pub static EXCMTE: [u32; 39] = [
     0xd5380420, // mrs x0, ID_AA64PFR1_EL1
     0xd3482c00, // ubfx x0, x0, #8, #4
     0xb9000120, // str w0, [x9]
@@ -367,6 +367,11 @@ pub static EXCMTE: [u32; 34] = [
     0xd538f005, // mrs x5, S3_0_C15_C0_0
     0x52800b42, // mov w2, #0x5a
     0xb9001522, // str w2, [x9, #20]
+    0x52800662, // mov w2, #0x33
+    0xb9001922, // str w2, [x9, #24]
+    0xb9400003, // ldr w3, [x0]
+    0x52800cc2, // mov w2, #0x66
+    0xb9001d22, // str w2, [x9, #28]
     0x14000000, // b .
 ];
 

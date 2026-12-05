@@ -124,7 +124,7 @@ impl Vm {
                 if self.mte() && as_.vma_mte_allowed(hva as usize) == Some(false) { return Some(Err(FaultErr::Bad)); }
                 let pa = as_.pin_user_page(hva as usize, write)?;
                 // MTE VM: strip stale allocation tags before the guest can see the frame (`mte.rs`).
-                if self.mte() && !self.mte_prepare(page, pa as u64) {
+                if self.mte() && !self.mte_prepare(pa as u64) {
                     mm::vmm::unpin_user_page(pa);
                     return Some(Err(FaultErr::Bad));
                 }

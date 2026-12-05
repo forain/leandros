@@ -15,6 +15,7 @@ pub mod dma_cache;
 pub mod gap2;
 pub mod kmodwin;
 pub mod kva;
+pub mod mtetag;
 pub mod pagecache;
 pub mod pageref;
 pub mod shmem;
