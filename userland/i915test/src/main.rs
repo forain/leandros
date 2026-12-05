@@ -758,16 +758,18 @@ unsafe fn kms_xtilescan() -> i32 {
     let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
     let size = pitch as usize * hgt as usize;
     let pat = |x: u32, y: u32| -> u32 { (x & 255) << 16 | (y & 255) << 8 | ((x ^ y) & 255) };
-    let mut ids = [0u32; 2];
-    for k in 0..2 {
-        let tiled = k == 1;
+    let mut ids = [0u32; 3];
+    for k in 0..3 {
+        // k = 2: negative control, declared X-tiled but holding the linear layout (its CRC must differ).
+        let tiled = k >= 1;
+        let lay_tiled = k == 1;
         let h = gem_create(cfd, size as u64);
         let p = map(cfd, h, size);
         report(if tiled { b"xtile_map_tiled" } else { b"xtile_map_linear" }, h != 0 && !p.is_null());
         if p.is_null() { return 1; }
         for y in 0..hgt {
             for x in 0..w {
-                let idx = if tiled { (((y / 8) * (pitch / 512) + (x * 4) / 512) * 4096 + (y % 8) * 512 + (x * 4) % 512) as usize / 4 } else { (y * (pitch / 4) + x) as usize };
+                let idx = if lay_tiled { (((y / 8) * (pitch / 512) + (x * 4) / 512) * 4096 + (y % 8) * 512 + (x * 4) % 512) as usize / 4 } else { (y * (pitch / 4) + x) as usize };
                 core::ptr::write_volatile(p.add(idx), pat(x, y));
             }
         }
@@ -781,7 +783,7 @@ unsafe fn kms_xtilescan() -> i32 {
         ids[k] = fc.fb_id;
     }
     let mut fails = 0;
-    for (i, &k) in [0usize, 1, 0].iter().enumerate() {
+    for (i, &k) in [0usize, 1, 0, 2, 0].iter().enumerate() {
         let prim = [(P_FB_ID, ids[k] as u64), (P_CRTC_ID, 1)];
         let a = atomic(cfd, PLANE_PRIMARY, &prim, FLIP_EVENT, 0xB0 + i as u64).is_ok();
         let ev = read_event(cfd, 1000);
