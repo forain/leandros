@@ -221,6 +221,8 @@ pub mod v3d {
 
     pub mod mm { pub use ::mm::{buddy, kva, phys_to_virt}; }
     pub mod sched { pub use ::sched::monotonic_ns; }
+    /// Unmap a `kva::ioremap` mapping.
+    pub fn iounmap(va: usize, _len: usize) { let _ = ::mm::kva::iounmap(va); }
 
     /// One firmware property-tag call (`kapi_mbox_property`).
     ///
@@ -245,6 +247,10 @@ pub mod v3d {
     }
     /// Hand the driver's `KV3dOps` table to core (`kapi_v3d_register`).
     pub fn register_ops(t: &'static crate::v3d_class::KV3dOps) { crate::v3d_class::register(t); }
+    pub fn irq_line_disable(id: u32) {
+        extern "C" { fn arch_irq_line_disable(id: u32); }
+        unsafe { arch_irq_line_disable(id) }
+    }
     /// GIC line state for the IRQ self-test / poll fallback (`kapi_irq_line_state`).
     pub fn irq_line_state(id: u32) -> u32 {
         extern "C" { fn arch_irq_line_state(id: u32) -> u32; }

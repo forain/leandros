@@ -2282,6 +2282,8 @@ pub fn drm_release_open(open_id: u32) {
     // EBUSY for the next one, and nothing short of a reboot can present again.
     drm_master_clear(open_id);
     master_forget(open_id);
+    // The open's GPU page-table context (zombified until its last job is reaped).
+    if let Some(v) = crate::v3d_class::registered() { (v.close_open)(open_id); }
     // A GPU backend's per-open state (its RM client, channels, buffers).
     // First, before the syncobj sweep: tearing a channel down retires its
     // fences, and nothing below can depend on the backend's objects.
@@ -3774,7 +3776,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
         // here, unconditionally, from the one place the object dies.
         if o.v3d_va != 0 {
             // PTEs go before the span is reusable and before the pages go back below.
-            if let Some(v) = crate::v3d_class::registered() { (v.unmap_bo)(o.v3d_va, o.size as u64); }
+            if let Some(v) = crate::v3d_class::registered() { (v.free_obj)(obj, o.v3d_va, o.size as u64); }
             v3d_va_free(o.v3d_va);
             // The 2D scanout resource ADDFB2 put over this BO's pages, if any:
             // released before the pages go back, so the host never holds a
@@ -4352,6 +4354,18 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
     }
     let handle = NEXT_BLOB_HANDLE.fetch_add(1, Ordering::Relaxed);
     BLOB_BUFFERS.lock().insert(handle, BlobHandle { obj, owner: open_id, ctx });
+    // A v3d BO: the importer's GPU page table gets the mapping (a handle = access). On failure
+    // (no memory for the importer's table) the import is undone: fail closed.
+    let v3d_info = BLOB_OBJS.lock().get(&obj).filter(|o| o.v3d_va != 0).map(|o| (o.v3d_va, o.phys, o.size));
+    if let Some((va, phys, size)) = v3d_info {
+        if let Some(v) = crate::v3d_class::registered() {
+            if (v.map_bo)(open_id, obj, va, phys as u64, size) < 0 {
+                BLOB_BUFFERS.lock().remove(&handle);
+                blob_unref(obj, 0);
+                return None;
+            }
+        }
+    }
     Some(handle)
 }
 
@@ -5266,30 +5280,34 @@ static V3D_DUMB_VA: Mutex<BTreeMap<u32, (u64, u64)>> = Mutex::new(BTreeMap::new(
 
 /// Map a contiguous dumb buffer into the GPU address space (once per object).
 /// Returns (va, phys, bytes).
-fn v3d_dumb_va(handle: u32) -> Option<(u64, usize, u64)> {
+fn v3d_dumb_va(handle: u32, open_id: u32) -> Option<(u64, usize, u64)> {
     let b = dumb_lookup(handle)?;
     if b.sg || b.phys == 0 { return None; }
     let bytes = ((1usize << b.order) * 4096) as u64;
-    if let Some(&(va, _)) = V3D_DUMB_VA.lock().get(&b.obj) { return Some((va, b.phys, bytes)); }
-    let va = v3d_va_alloc(bytes)?;
+    // One VA per object (global namespace); the object is mapped into the CALLER's page table
+    // (idempotent per (object, open) in the driver).
+    let existing = V3D_DUMB_VA.lock().get(&b.obj).map(|&(va, _)| va);
+    let va = match existing {
+        Some(va) => va,
+        None => {
+            let nva = v3d_va_alloc(bytes)?;
+            let mut m = V3D_DUMB_VA.lock();
+            match m.get(&b.obj) {
+                Some(&(va2, _)) => { drop(m); v3d_va_free(nva); va2 }
+                None => { m.insert(b.obj, (nva, bytes)); nva }
+            }
+        }
+    };
     if let Some(v) = crate::v3d_class::registered() {
-        if (v.map_bo)(va, b.phys as u64, bytes) < 0 { v3d_va_free(va); return None; }
+        if (v.map_bo)(open_id, b.obj, va, b.phys as u64, bytes) < 0 { return None; }
     }
-    let mut m = V3D_DUMB_VA.lock();
-    if let Some(&(va2, _)) = m.get(&b.obj) {
-        drop(m);
-        if let Some(v) = crate::v3d_class::registered() { (v.unmap_bo)(va, bytes); }
-        v3d_va_free(va);
-        return Some((va2, b.phys, bytes));
-    }
-    m.insert(b.obj, (va, bytes));
     Some((va, b.phys, bytes))
 }
 
 fn v3d_dumb_va_release(obj: u32) {
     let e = V3D_DUMB_VA.lock().remove(&obj);
     if let Some((va, bytes)) = e {
-        if let Some(v) = crate::v3d_class::registered() { (v.unmap_bo)(va, bytes); }
+        if let Some(v) = crate::v3d_class::registered() { (v.free_obj)(obj, va, bytes); }
         v3d_va_free(va);
     }
 }
@@ -11879,20 +11897,23 @@ impl DrmDeviceInterface {
             }
         };
 
-        // Real V3D (Pi 5, probed): back the GPU address with PTEs. Inactive (QEMU, stub, failed
-        // probe) leaves this path exactly as it was.
+        // Real V3D (Pi 5, probed): back the GPU address with PTEs in THIS open's page table
+        // (per-client contexts). Inactive (QEMU, stub, failed probe) leaves this path exactly as
+        // it was.
+        let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
         if let Some(v) = crate::v3d_class::registered() {
-            // 0 mapped, 1 driver inactive (leave the path as it was), < 0 failed.
-            if (v.map_bo)(va, phys as u64, alloc_bytes as u64) < 0 {
+            // 0 mapped, 1 driver inactive (leave the path as it was), -12 no memory for this
+            // client's table (fail closed), < 0 failed.
+            let r = (v.map_bo)(open_id, obj, va, phys as u64, alloc_bytes as u64);
+            if r < 0 {
                 v3d_va_free(va);
                 mm::buddy::free(phys, order);
-                return Err(DriverError::Io);
+                return Err(if r == -12 { DriverError::Errno(12) } else { DriverError::Io });
             }
         }
 
         // Object then handle, exactly as RESOURCE_CREATE_BLOB does it: the
         // handle IS the object's one initial reference (`BO LIFETIME`).
-        let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
         BLOB_OBJS.lock().insert(
             obj,
             BlobObj {
@@ -11947,7 +11968,7 @@ impl DrmDeviceInterface {
 
         let (phys, size) = match blob_lookup(handle, open_id).filter(|b| b.v3d_va != 0 && b.phys != 0) {
             Some(b) => (b.phys as u64, b.size),
-            None => match v3d_dumb_va(handle) {
+            None => match v3d_dumb_va(handle, open_id) {
                 Some((_, p, n)) => (p as u64, n),
                 None => return Err(DriverError::NotFound),
             },
@@ -11972,7 +11993,7 @@ impl DrmDeviceInterface {
         let va = match blob {
             Some(b) => b.v3d_va,
             // A PRIME-imported dumb buffer (v3dv WSI swapchain image).
-            None => v3d_dumb_va(handle).ok_or(DriverError::NotFound)?.0,
+            None => v3d_dumb_va(handle, open_id).ok_or(DriverError::NotFound)?.0,
         };
         unsafe { (arg as *mut u8).add(4).cast::<u32>().write_unaligned(va as u32) };
         Ok(0)

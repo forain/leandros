@@ -209,6 +209,7 @@ const _: kmod_abi::plat::sys_dma40::Dma40PollFn = kapi_dma40_poll;
 const _: kmod_abi::plat::sys_dma40::Dma40PolledFn = kapi_dma40_polled;
 const _: kmod_abi::plat::sys_dma40::HdmiSinkInfoFn = kapi_hdmi_sink_info;
 const _: kmod_abi::plat::sys_v3d::BoHoldFn = kapi_v3d_bo_hold;
+const _: kmod_abi::plat::sys_v3d::BoSpanFn = kapi_v3d_bo_span;
 const _: kmod_abi::plat::sys_v3d::BoUnrefFn = kapi_v3d_bo_unref;
 const _: kmod_abi::plat::sys_v3d::BoFenceFn = kapi_v3d_bo_fence;
 const _: kmod_abi::plat::sys_v3d::QueueWaitFn = kapi_v3d_queue_wait;
@@ -223,6 +224,7 @@ const _: kmod_abi::plat::sys_v3d::MboxPropertyFn = kapi_mbox_property;
 const _: kmod_abi::plat::sys_v3d::PmBaseFn = kapi_pm_base;
 const _: kmod_abi::plat::sys_v3d::IrqRequestSpiFn = kapi_irq_request_spi;
 const _: kmod_abi::plat::sys_v3d::IrqLineStateFn = kapi_irq_line_state;
+const _: extern "C" fn(u32) = kapi_irq_line_disable;
 const _: kmod_abi::plat::sys_plat::Rp1IrqRequestFn = kapi_rp1_irq_request;
 const _: kmod_abi::plat::sys_plat::Rp1IrqFreeFn = kapi_rp1_irq_free;
 const _: kmod_abi::plat::sys_plat::IrqRequestSpiAnyFn = kapi_irq_request_spi_any;
@@ -233,7 +235,7 @@ const _: () = {
 
 macro_rules! sym { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
 
-pub const NEXPORTS: usize = 217;
+pub const NEXPORTS: usize = 219;
 
 #[used]
 #[link_section = ".ksymtab"]
@@ -432,6 +434,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_dma40_poll", kapi_dma40_poll),
     sym!("kapi_dma40_polled", kapi_dma40_polled),
     sym!("kapi_v3d_bo_hold", kapi_v3d_bo_hold),
+    sym!("kapi_v3d_bo_span", kapi_v3d_bo_span),
     sym!("kapi_v3d_bo_unref", kapi_v3d_bo_unref),
     sym!("kapi_v3d_bo_fence", kapi_v3d_bo_fence),
     sym!("kapi_v3d_queue_wait", kapi_v3d_queue_wait),
@@ -446,6 +449,7 @@ static KSYMTAB: [KSym; NEXPORTS] = [
     sym!("kapi_pm_base", kapi_pm_base),
     sym!("kapi_irq_request_spi", kapi_irq_request_spi),
     sym!("kapi_irq_line_state", kapi_irq_line_state),
+    sym!("kapi_irq_line_disable", kapi_irq_line_disable),
     sym!("kapi_hdmi_sink_info", kapi_hdmi_sink_info),
     sym!("kapi_rp1_irq_request", kapi_rp1_irq_request),
     sym!("kapi_rp1_irq_free", kapi_rp1_irq_free),

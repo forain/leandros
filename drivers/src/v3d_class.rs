@@ -7,7 +7,7 @@
 //!
 //! The table is `repr(C)` and size-gated. `V3D=y` registers it statically at probe; `V3D=m`
 //! (`v3d.kmod`) registers the same table through `kapi_v3d_register`; `V3D=n` registers nothing.
-//! Codes: `submit` returns `>= 0` or `-errno` and its `arg` is a KERNEL pointer to a copy of the ioctl struct; `map_bo` 0 mapped, 1 driver inactive (skip), `< 0` failure.
+//! Codes: `submit` returns `>= 0` or `-errno` and its `arg` is a KERNEL pointer to a copy of the ioctl struct; `map_bo` 0 mapped, 1 driver inactive (skip), -12 no memory for the open's table, other `< 0` failure.
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 

@@ -103,6 +103,12 @@ pub struct MmuFault {
 /// Hub handler body: read and ack `HUB_INT_STS`; on an MMU fault read the violation registers
 /// and write `MMU_CTL` back to itself, which acks its sticky fault bits.
 pub fn handle_hub(regs: &dyn V3dRegs, va_width: u32) -> (u32, Option<MmuFault>) {
+    handle_hub_ex(regs, va_width, true)
+}
+
+/// [`handle_hub`] with the `MMU_CTL` fault-bit write-back optional: the kernel does it under the
+/// MMU lock (`mmu::ack_faults`) and defers it to the tick when the lock is busy.
+pub fn handle_hub_ex(regs: &dyn V3dRegs, va_width: u32, ack_mmu: bool) -> (u32, Option<MmuFault>) {
     use super::mmu::{MMU_CTL, MMU_VIO_ADDR, MMU_VIO_ID};
     let s = regs.hub_r(INT_STS);
     if s == 0 {
@@ -113,7 +119,7 @@ pub fn handle_hub(regs: &dyn V3dRegs, va_width: u32) -> (u32, Option<MmuFault>) 
     if s & HUB_INT_MMU_ANY != 0 {
         let axi_id = regs.hub_r(MMU_VIO_ID);
         let addr = (regs.hub_r(MMU_VIO_ADDR) as u64) << va_width.saturating_sub(32).min(31);
-        regs.hub_w(MMU_CTL, regs.hub_r(MMU_CTL));
+        if ack_mmu { regs.hub_w(MMU_CTL, regs.hub_r(MMU_CTL)); }
         fault = Some(MmuFault { bits: s & HUB_INT_MMU_ANY, axi_id, addr });
     }
     (s, fault)
@@ -246,6 +252,10 @@ mod hw {
     pub static HUB_DELIVERED: AtomicU64 = AtomicU64::new(0);
     pub static CORE_DELIVERED: AtomicU64 = AtomicU64::new(0);
     pub static MMU_FAULTS: AtomicU64 = AtomicU64::new(0);
+    /// Faulting GPU VA of the most recent MMU fault.
+    pub static LAST_FAULT_VA: AtomicU64 = AtomicU64::new(0);
+    /// A fault's `MMU_CTL` ack found the MMU lock busy: the tick retries it.
+    pub static ACK_PENDING: AtomicBool = AtomicBool::new(false);
     static CORE_HOOK: AtomicUsize = AtomicUsize::new(0);
     static HUB_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -276,10 +286,12 @@ mod hw {
     }
 
     fn service_hub(r: &dyn V3dRegs) -> bool {
-        let (s, fault) = handle_hub(r, VA_WIDTH.load(Ordering::Relaxed));
+        let (s, fault) = handle_hub_ex(r, VA_WIDTH.load(Ordering::Relaxed), false);
         if s == 0 { return false; }
         HUB_DELIVERED.fetch_add(1, Ordering::Relaxed);
         if let Some(f) = fault {
+            LAST_FAULT_VA.store(f.addr, Ordering::Relaxed);
+            if !super::super::mmu::ack_faults(r) { ACK_PENDING.store(true, Ordering::Release); }
             if MMU_FAULTS.fetch_add(1, Ordering::Relaxed) < 8 {
                 let mut l = super::super::mmu::LineBuf::new();
                 let _ = write!(l, "[v3d] mmu fault bits={:#x} axi={:#x} va={:#x}\n", f.bits, f.axi_id, f.addr);
@@ -328,7 +340,7 @@ mod hw {
 
     struct StuckEnv(u32);
     impl LineStuckEnv for StuckEnv {
-        fn disable_line(&self) { extern "C" { fn arch_irq_line_disable(id: u32); } unsafe { arch_irq_line_disable(self.0); } }
+        fn disable_line(&self) { crate::kenv::v3d::irq_line_disable(self.0) }
         fn gic_state(&self) -> u32 { crate::kenv::v3d::irq_line_state(self.0) }
     }
 

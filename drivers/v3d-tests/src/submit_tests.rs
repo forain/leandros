@@ -275,3 +275,30 @@ fn auto_arm_only_with_mmu_and_not_opted_out() {
     assert!(!auto_arm_decision(true, "quiet v3d.arm=0"));
     assert!(auto_arm_decision(true, "v3d.arm=1"));
 }
+
+// ── CSD address check (lane v3dmmu) ──────────────────────────────────────────────────────────
+
+fn csd(shader: u32, uniforms: u32) -> CsdArgs {
+    let mut a = CsdArgs::default();
+    a.cfg[0] = 1 << 16; a.cfg[1] = 1 << 16; a.cfg[2] = 1 << 16;
+    a.cfg[5] = shader; a.cfg[6] = uniforms;
+    a
+}
+
+#[test]
+fn csd_check_shader_and_uniforms_inside_listed_bos() {
+    let spans = [(0x10000u64, 0x4000u64), (0x20000, 0x1000)];
+    assert_eq!(csd(0x10040 | 0x3, 0x20010).check(&spans), Ok(())); // flag bits ignored
+    assert_eq!(csd(0x10000, 0).check(&spans), Ok(()), "no uniforms");
+    assert_eq!(csd(0x30000, 0).check(&spans), Err(SubmitError::Inval), "shader outside");
+    assert_eq!(csd(0x10000, 0x30000).check(&spans), Err(SubmitError::Inval), "uniforms outside");
+    assert_eq!(csd(0x10000, 0x20002).check(&spans), Err(SubmitError::Inval), "uniforms misaligned");
+    assert_eq!(csd(0x10000, 0).check(&[]), Err(SubmitError::Inval), "no BOs listed");
+}
+
+#[test]
+fn csd_check_ignores_empty_dispatch() {
+    let mut a = CsdArgs::default();
+    a.cfg[5] = 0x1234_5000;
+    assert_eq!(a.check(&[]), Ok(()));
+}

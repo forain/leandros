@@ -409,3 +409,132 @@ fn csd_hang_check_uses_batch_counter_and_tfu_resets() {
     assert_eq!(q.stats.resets, 2);
     assert!(!q.take_retired().unwrap().ok && !q.take_retired().unwrap().ok);
 }
+
+// ── per-client page tables (lane v3dmmu) ────────────────────────────────────────────────────────
+
+use crate::v3d::ctx::CtxRef;
+use crate::v3d::mmu;
+
+const KPA: u64 = 0x0100_0000;
+const PA_A: u64 = 0x0110_0000;
+const PA_B: u64 = 0x0120_0000;
+
+/// `Env` plus the job-start switch the kernel does through `mmu::switch_to`.
+struct SwEnv { inner: Env, busy: Cell<bool>, fail: Cell<bool>, switches: RefCell<Vec<u64>> }
+impl SwEnv {
+    fn new() -> Self { SwEnv { inner: Env::new(), busy: Cell::new(false), fail: Cell::new(false), switches: RefCell::new(vec![]) } }
+}
+impl QueueEnv for SwEnv {
+    fn now_ns(&self) -> u64 { self.inner.now_ns() }
+    fn fence_done(&self, f: u64) -> bool { self.inner.fence_done(f) }
+    fn signal(&self, f: u64) { self.inner.signal(f) }
+    fn reinit(&self, r: &dyn V3dRegs) -> bool { self.inner.reinit(r) }
+    fn switch_pt(&self, regs: &dyn V3dRegs, pt_pa: u64) -> Switch {
+        if self.busy.get() { return Switch::Busy; }
+        if self.fail.get() { return Switch::Failed; }
+        let clock = crate::mock::FakeClock::new();
+        match mmu::switch_to(regs, if pt_pa == 0 { KPA } else { pt_pa }, &clock) {
+            Ok(()) => { self.switches.borrow_mut().push(pt_pa); Switch::Done }
+            Err(_) => Switch::Failed,
+        }
+    }
+}
+
+fn cjob(fence: u64, pa: u64) -> ClJob {
+    let mut j = job(fence, false);
+    j.ctx = CtxRef { slot: if pa == 0 { 0 } else { 1 }, gen: 1, pt_pa: pa };
+    j
+}
+
+/// Index in the write log of the n-th write to `off` (any block).
+fn nth_write(g: &Gpu, off: u32, n: usize) -> Option<usize> {
+    g.log.borrow().iter().enumerate().filter(|(_, w)| w.1 == off).map(|(i, _)| i).nth(n)
+}
+fn base_writes(g: &Gpu) -> Vec<u32> {
+    g.log.borrow().iter().filter(|w| w.0 == B::Hub && w.1 == mmu::MMU_PT_PA_BASE).map(|w| w.2).collect()
+}
+
+#[test]
+fn page_table_switches_only_when_the_client_changes() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    // [A, A, B, kernel, B]
+    for (f, pa) in [(1, PA_A), (2, PA_A), (3, PA_B), (4, 0), (5, PA_B)] { q.push(cjob(f, pa)).unwrap(); }
+    q.service(&g, &e, 0);
+    for _ in 0..5 { q.service(&g, &e, INT_FRDONE); }
+    assert_eq!(q.stats.completed, 5);
+    // Kernel -> A (job 1), A -> B (job 3), B -> kernel (job 4), kernel -> B (job 5): never before job 2.
+    assert_eq!(base_writes(&g), vec![(PA_A >> 12) as u32, (PA_B >> 12) as u32, (KPA >> 12) as u32, (PA_B >> 12) as u32]);
+    assert_eq!(q.stats.switches, 4);
+    // Every switch is barrier + base + MMUC flush + TLB clear, and happens before the job's render start.
+    for (n, jobno) in [(0usize, 0usize), (1, 2), (2, 3), (3, 4)] {
+        let sw = nth_write(&g, mmu::MMU_PT_PA_BASE, n).unwrap();
+        let start = nth_write(&g, CLE_CT1QBA, jobno).unwrap();
+        assert!(sw < start, "switch {} before job {}", n, jobno + 1);
+        let after: Vec<(B, u32, u32)> = g.log.borrow()[sw + 1..start].iter().filter(|w| w.0 == B::Hub).cloned().collect();
+        assert!(after.iter().any(|w| w.1 == mmu::MMUC_CONTROL && w.2 & mmu::MMUC_CONTROL_FLUSH != 0), "MMUC flush");
+        assert!(after.iter().any(|w| w.1 == mmu::MMU_CTL && w.2 & mmu::MMU_CTL_TLB_CLEAR != 0), "TLB clear");
+    }
+}
+
+#[test]
+fn no_switch_between_bin_and_render_of_one_job() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    let mut j = job(1, true);
+    j.ctx = CtxRef { slot: 1, gen: 1, pt_pa: PA_A };
+    q.push(j).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_FLDONE);
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!(base_writes(&g).len(), 1);
+    let sw = nth_write(&g, mmu::MMU_PT_PA_BASE, 0).unwrap();
+    assert!(sw < nth_write(&g, CLE_CT0QBA, 0).unwrap());
+}
+
+#[test]
+fn busy_mmu_lock_leaves_the_job_pending_until_the_next_service() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    q.push(cjob(1, PA_A)).unwrap();
+    e.busy.set(true);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), None);
+    assert!(!g.wrote(B::Core, CLE_CT1QBA));
+    e.busy.set(false);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Render));
+}
+
+#[test]
+fn switch_failure_does_not_start_the_job_and_resets_to_the_kernel_table() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    q.push(cjob(9, PA_A)).unwrap();
+    e.fail.set(true);
+    q.service(&g, &e, 0);
+    assert!(!g.wrote(B::Core, CLE_CT0QBA) && !g.wrote(B::Core, CLE_CT1QBA) && !g.wrote(B::Core, CSD_QUEUED_CFG0),
+            "the job must never start on an unknown table");
+    assert!(e.inner.signalled.borrow().contains(&9), "fence signalled");
+    let j = q.take_retired().unwrap();
+    assert!(!j.ok, "failed, not run");
+    assert_eq!(q.stats.switch_fail, 1);
+    assert_eq!(q.stats.resets, 1);
+    assert_eq!(e.inner.reinits.get(), 1, "reset re-programs the kernel table");
+    assert_eq!(q.cur_pt(), 0);
+    // The next job (switch works again) runs.
+    e.fail.set(false);
+    q.push(cjob(10, PA_A)).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Render));
+}
+
+#[test]
+fn reset_during_a_client_job_returns_to_the_kernel_table_then_next_job_switches() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    q.push(cjob(1, PA_B)).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.cur_pt(), PA_B);
+    q.reset(&g, &e);
+    assert_eq!(q.cur_pt(), 0);
+    q.push(cjob(2, PA_A)).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(*e.switches.borrow(), vec![PA_B, PA_A]);
+    assert_eq!(q.cur_pt(), PA_A);
+}

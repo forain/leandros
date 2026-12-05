@@ -76,4 +76,6 @@ print('pub const IMG_OFF: usize = 0x%x;\npub const BO_SIZE: usize = 0x%x;' % (IM
 print('pub const RCL: [u8; %d] = [\n%s,\n];' % (len(rcl), arr(rcl)))
 print('pub const GTL: [u8; %d] = [\n%s,\n];' % (len(gtl), arr(gtl)))
 pp = p1 + p2
+assert len(p1) == 1  # the GTL's only address word is the tile store
+print('/// The tile store address word inside the BO (GTL): patching it aims the store anywhere.\npub const STORE_PATCH: usize = 0x%x;' % p1[0])
 print('pub const PATCHES: [usize; %d] = [%s];' % (len(pp), ', '.join('0x%x' % p for p in sorted(pp))))

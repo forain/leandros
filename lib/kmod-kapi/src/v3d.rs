@@ -2,6 +2,10 @@
 use kmod_abi::plat::sys_v3d as sys;
 
 pub fn bo_hold(h: u32, open_id: u32) -> i64 { unsafe { sys::kapi_v3d_bo_hold(h, open_id) } }
+pub fn bo_span(h: u32, open_id: u32) -> Option<(u64, u64)> {
+    let mut o = [0u64; 2];
+    if unsafe { sys::kapi_v3d_bo_span(h, open_id, o.as_mut_ptr()) } == 1 { Some((o[0], o[1])) } else { None }
+}
 pub fn bo_unref(obj: u32) { unsafe { sys::kapi_v3d_bo_unref(obj) } }
 pub fn bo_fence(h: u32, open_id: u32, f: u64) { unsafe { sys::kapi_v3d_bo_fence(h, open_id, f) } }
 /// True: a signal is pending, give up.
@@ -22,4 +26,5 @@ pub fn pm_base() -> Option<usize> { match unsafe { sys::kapi_pm_base() } { 0 => 
 pub fn irq_request_spi(intid: u32, h: kmod_abi::KIrqHandler, ctx: usize) -> Result<u32, i64> {
     match unsafe { sys::kapi_irq_request_spi(crate::owner(), intid, h, ctx) } { l if l >= 0 => Ok(l as u32), e => Err(e) }
 }
+pub fn irq_line_disable(id: u32) { unsafe { sys::kapi_irq_line_disable(id) } }
 pub fn irq_line_state(id: u32) -> u32 { unsafe { sys::kapi_irq_line_state(id) } }

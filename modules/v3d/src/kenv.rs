@@ -1,4 +1,6 @@
 //! The `kenv::v3d` names the shared driver source expects, over kmod-kapi.
+/// Timed park (module side of `drivers::kenv::sleep_until`).
+pub fn sleep_until(ns: u64) { kmod_kapi::sys_common::sleep_until(ns) }
 pub mod v3d {
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
@@ -11,6 +13,8 @@ pub mod v3d {
     pub const MBOX_BASE_PHYS: usize = 0x10_7C01_3880;
     pub mod mm { pub use kmod_kapi::mm::{buddy, kva, phys_to_virt}; }
     pub mod sched { pub use kmod_kapi::sched::monotonic_ns; }
+    /// Unmap a `kva::ioremap` mapping.
+    pub fn iounmap(va: usize, len: usize) { kmod_kapi::sys_common::iounmap(va, len) }
 
     #[derive(Debug, Clone, Copy)]
     pub enum MboxError { Err(i64) }
@@ -48,6 +52,7 @@ pub mod v3d {
     pub fn register_ops(t: &'static crate::v3d_class::KV3dOps) {
         let _ = sys::register(t as *const _ as *const u8, core::mem::size_of::<crate::v3d_class::KV3dOps>());
     }
+    pub fn irq_line_disable(id: u32) { sys::irq_line_disable(id) }
     pub fn irq_line_state(id: u32) -> u32 { sys::irq_line_state(id) }
     pub fn alloc_fence_id() -> u64 { sys::fence_alloc() }
     pub fn fence_signalled(f: u64) -> bool { sys::fence_done(f) }
@@ -80,6 +85,7 @@ pub mod v3d {
     pub fn syncobj_exists(h: u32, open_id: u32) -> bool { kmod_kapi::drm::syncobj_exists(h, open_id) }
     pub fn syncobj_install(h: u32, open_id: u32, fence: u64) { let _ = kmod_kapi::drm::syncobj_install(h, open_id, 0, fence); }
     pub fn bo_hold(h: u32, open_id: u32) -> i64 { sys::bo_hold(h, open_id) }
+    pub fn bo_span(h: u32, open_id: u32) -> Option<(u64, u64)> { sys::bo_span(h, open_id) }
     pub fn bo_unref(obj: u32) { sys::bo_unref(obj) }
     pub fn bo_fence(h: u32, open_id: u32, f: u64) { sys::bo_fence(h, open_id, f) }
     pub fn queue_wait(deadline: u64) -> bool { sys::queue_wait(deadline) }

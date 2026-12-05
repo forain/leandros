@@ -4263,11 +4263,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // `v3d_perfcntrs_init` failing is a hard `goto fail` in screen creation.
         // MULTISYNC == 0 keeps submits on the flat sync fields instead of an
         // extension chain.
+        // The stub answers [TFU=1, CSD=0, PERFMON=0, MULTISYNC=0, MAX_PERF=0]; the Pi's real V3D
+        // answers CSD=1 and MULTISYNC_EXT=1 (submit.rs `param()` 8 and 11).
+        let want_csd = if v3d_hw { 1 } else { 0 };
+        let want_multisync = if v3d_hw { 1 } else { 0 };
         let feat_ok = feat_read
             && feat[0] == 1  // TFU
-            && feat[1] == 0  // CSD
+            && feat[1] == want_csd  // CSD
             && feat[2] == 0  // PERFMON
-            && feat[3] == 0  // MULTISYNC_EXT
+            && feat[3] == want_multisync  // MULTISYNC_EXT
             && feat[4] == 0; // MAX_PERF_COUNTERS
         if !report(b"V3D_GET_PARAM_FEATURE_BITS", feat_ok) { failures += 1; }
 
@@ -4424,9 +4428,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         sub_ext.bo_handle_count = 0;
         sub_ext.bo_handles = 0;
         sub_ext.flags = 0x02; // DRM_V3D_SUBMIT_EXTENSION
-        let ext_einval = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, &mut sub_ext as *mut _) == -1
-            && errno() == EINVAL;
-        if !report(b"V3D_SUBMIT_CL_EXTENSION_EINVAL", ext_einval) { failures += 1; }
+        if v3d_hw {
+            // The hardware accepts MULTI_SYNC extensions.
+            report_skip(b"V3D_SUBMIT_CL_EXTENSION_EINVAL");
+        } else {
+            let ext_einval = ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, &mut sub_ext as *mut _) == -1
+                && errno() == EINVAL;
+            if !report(b"V3D_SUBMIT_CL_EXTENSION_EINVAL", ext_einval) { failures += 1; }
+        }
 
         // ── WAIT_BO ─────────────────────────────────────────────────────────
         // Same two-phase property as the syncobj checks, on the per-BO fence

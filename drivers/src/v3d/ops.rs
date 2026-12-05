@@ -10,6 +10,7 @@ use crate::kenv::v3d as kenv;
 use crate::kenv::v3d::DriverError;
 use crate::v3d::submit::{self, plan_syncs, plan_syncs_single, ClArgs, CsdArgs, SubmitError, TfuArgs,
                          SUBMIT_CL_FLUSH_CACHE, SUBMIT_CSD_SIZE, SUBMIT_TFU_SIZE};
+use crate::v3d::ctx::CtxError;
 use crate::v3d::{mmu, queue};
 use crate::v3d_class::KV3dOps;
 
@@ -76,6 +77,15 @@ fn reap() { submit::reap(&mut |obj| kenv::bo_unref(obj)); }
 
 /// Queue the job (waiting up to 2 s for room), then attach the fence everywhere.
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
+    // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
+    // submit, it never falls back to a shared table.
+    job.ctx = match mmu::ctx_acquire(open_id) {
+        Ok(c) => c,
+        Err(e) => {
+            for &o in job.bos.iter() { kenv::bo_unref(o); }
+            return Err(match e { CtxError::NoMemory | CtxError::TooMany => DriverError::Errno(12), _ => DriverError::Errno(5) });
+        }
+    };
     let t0 = kenv::sched::monotonic_ns();
     let fence = loop {
         match submit::submit(job, &mut || kenv::alloc_fence_id()) {
@@ -86,6 +96,7 @@ fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) ->
         let now = kenv::sched::monotonic_ns();
         if now - t0 > 2_000_000_000 || kenv::queue_wait(now + 1_000_000) {
             for &o in job.bos.iter() { kenv::bo_unref(o); }
+            mmu::ctx_release(job.ctx);
             return Err(DriverError::Busy);
         }
     };
@@ -153,16 +164,31 @@ fn submit_csd(arg: usize, open_id: u32) -> Result<usize, DriverError> {
     let plan = plan_syncs_single(a.flags, a.extensions, a.in_sync, a.out_sync, &mut |p, buf| copy_in(p, buf))
         .map_err(map_submit_err)?;
     let handles = if a.bo_handle_count == 0 { Vec::new() } else { read_handles(a.bo_handles, a.bo_handle_count)? };
+    // The shader and uniforms must sit in BOs this open listed (hygiene: the per-client page
+    // table is the boundary). `v3d.csdcheck=0` switches it off.
+    if submit::csd_check_enabled() {
+        let spans: Vec<(u64, u64)> = handles.iter().filter_map(|&h| kenv::bo_span(h, open_id)).collect();
+        a.check(&spans).map_err(map_submit_err)?;
+    }
     let job = queue::ClJob { kind: queue::JobKind::Csd(a.cfg), ..Default::default() };
     enqueue_single(job, &plan, &handles, open_id)
 }
 
 extern "C" fn active() -> bool { submit::active() }
-extern "C" fn map_bo(va: u64, phys: u64, bytes: u64) -> i32 {
+extern "C" fn map_bo(open_id: u32, obj: u32, va: u64, phys: u64, bytes: u64) -> i32 {
     if !mmu::active() { return 1; }
-    if mmu::map_bo(va, phys, bytes).is_err() { -5 } else { 0 }
+    match mmu::client_map(open_id, obj, va, phys, bytes) {
+        Ok(()) => 0,
+        Err(CtxError::NoMemory) | Err(CtxError::TooMany) => -12,
+        Err(_) => -5,
+    }
 }
-extern "C" fn unmap_bo(va: u64, bytes: u64) { mmu::unmap_bo(va, bytes) }
+extern "C" fn free_obj(obj: u32, _va: u64, _bytes: u64) { mmu::client_free_obj(obj) }
+extern "C" fn close_open(open_id: u32) {
+    if !mmu::active() { return; }
+    mmu::client_close(open_id);
+    submit::sweep_ctxs();
+}
 extern "C" fn param(p: u32, out: *mut u64) -> bool {
     match submit::param(p) { Some(v) => { unsafe { out.write_unaligned(v) }; true } None => false }
 }
@@ -191,5 +217,5 @@ extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
 
 pub static TABLE: KV3dOps = KV3dOps {
     size: core::mem::size_of::<KV3dOps>(),
-    active, map_bo, unmap_bo, param, submit: submit_, reap: reap_, tick, wait_bo,
+    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo,
 };
