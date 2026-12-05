@@ -136,6 +136,13 @@ pub fn skl_plane_wm(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -
 /// blocks + 10 % <= `ddb`, the same bound the linear function uses (stricter
 /// than Linux's blocks + 1), else it and every level above stay disabled.
 pub fn skl_plane_wm_y(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
+    skl_plane_wm_y_rc(lat, clk, htot, width, ddb, false)
+}
+
+/// `skl_plane_wm_y`; with `rc` (a render-compressed, Y_TILED_CCS surface) level 0
+/// also adds y_tile_minimum blocks (Display WA #1125, Linux skl_compute_plane_wm
+/// `level == 0 && rc_surface`).
+pub fn skl_plane_wm_y_rc(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32, rc: bool) -> [u32; 9] {
     const CPP: u64 = 4;
     const BLK: u64 = 512;
     const YMIN: u64 = 8;
@@ -155,6 +162,7 @@ pub fn skl_plane_wm_y(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32)
         let sel = m2.max(ytmin);
         let mut blocks = up16(sel) + 1;
         if level >= 1 { blocks = blocks.max(up16(pbl)); }
+        if level == 0 && rc { blocks += up16(ytmin); }
         let mut lines = (sel + pbl - 1) / pbl;
         if level >= 1 {
             blocks += up16(ytmin);
@@ -177,7 +185,8 @@ pub fn skl_plane_wm_y(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32)
 /// linear and X-tiled pay with possibly fewer enabled levels, never an underrun.
 pub fn skl_plane_wm_scanout(lat: &[u32; 8], clk: u64, htot: u32, width: u32, ddb: u32) -> [u32; 9] {
     let l = skl_plane_wm(lat, clk, htot, width, ddb);
-    let y = skl_plane_wm_y(lat, clk, htot, width, ddb);
+    // Render-compressed Y (CCS) is among the modifiers a later flip may use.
+    let y = skl_plane_wm_y_rc(lat, clk, htot, width, ddb, true);
     // Y level 0 does not fit (only a very wide pipe with a tiny DDB share):
     // keep the linear levels so the modeset still works.
     if y[0] >> 31 == 0 { return l; }

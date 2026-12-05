@@ -634,8 +634,13 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     // `token` is the backend framebuffer token (1-based slot), not an address: program the
     // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
     // then PLANE_SURF last, which arms the others.
-    let Some((surf, pitch, fw, fh, t)) = super::kms::ext_flip_prep(token) else { return };
-        let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
+    let Some((surf, pitch, fw, fh, t, aux)) = super::kms::ext_flip_prep(token) else { return };
+    // Render decompression only on pipes A and B (skl_plane_has_ccs: not pipe C).
+    if t == super::hw::Tiling::YCcs && !super::hw::skl_plane_has_ccs(pipe, 0) {
+        ilog!("drm: extpipe: pipe {} fb {}: Y_TILED_CCS not supported on this pipe; flip dropped", pipe + 1, token);
+        return;
+    }
+    let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
     let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
     let (w, h) = (fw.min(mw), fh.min(mh));
     if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
@@ -643,7 +648,9 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     m.w(base + 0x188, stride);
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
     m.w(base + 0x1A4, 0);
-    m.w(base + 0x180, (m.r(base + 0x180) & !(7 << 10)) | super::hw::plane_ctl_tiling_bits(t));
+    m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), aux);
+    m.w(base + (super::hw::PLANE_AUX_OFFSET_1_A - 0x70000), 0);
+    m.w(base + 0x180, (m.r(base + 0x180) & !super::hw::PLANE_CTL_TILING_MASK) | super::hw::plane_ctl_tiling_bits(t));
     m.w(base + 0x19C, surf);
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
     super::kms::crc_log_ext(pipe, token, t, fw, fh, pitch);
@@ -669,6 +676,9 @@ pub(super) fn real_fb_destroy(token: u32) {
         let h = ((size >> 16) & 0x1FFF) as u64 + 1;
         let tr = super::hw::tile_rows(super::hw::plane_tiling(m.r(base + 0x180))) as u64;
         let Some(surf) = black_surf(stride * ((h + tr - 1) / tr * tr)) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
+        // The black buffer has no aux surface: render decompression off first.
+        m.w(base + 0x180, m.r(base + 0x180) & !super::hw::PLANE_CTL_RENDER_DECOMP);
+        m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), 0);
         m.w(base + 0x19C, surf);
         crate::kenv::sched::kthread::msleep(40);
         ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);

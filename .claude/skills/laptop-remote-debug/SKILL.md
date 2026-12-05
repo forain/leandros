@@ -71,6 +71,20 @@ never comes back, print what to do. The rules:
 Ask the user for the physical steps (power button, menu choice, re-flash); say
 exactly which entry to pick.
 
+## DRM-master tests (stopping the compositor)
+
+`i915test yt|ytb|ytc|ytcb` and similar need DRM master, so the compositor must
+be paused first. On the laptop (from lane ytiled):
+
+- The shell's `kill` builtin does not work there: always use `/bin/kill`.
+- Pause, do not kill: `/bin/kill -STOP <cosmic-comp pid> <greetd-session pid>`
+  (find them with `pgrep`; e.g. 20 and 556 on one boot). Killing makes init
+  respawn greetd. Run the test, then `/bin/kill -CONT` the same pids.
+- greetd's socket is `/run/user/990/greetd-<pid>.sock`: pass it to
+  `greetd-login` as `GREETD_SOCK=...` to log the desktop in again when needed.
+- Boot the trial with `i915.kmscrc=1` to get the per-flip pipe CRC lines
+  (`kms: crc ...`); compare linear vs tiled CRCs of the same image.
+
 ## QEMU stand-in
 
 ```sh

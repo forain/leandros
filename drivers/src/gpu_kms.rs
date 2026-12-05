@@ -51,6 +51,10 @@ pub struct KmsFbReq {
     pub fourcc: u32,
     /// `Some` when the caller passed DRM_MODE_FB_MODIFIERS.
     pub modifier: Option<u64>,
+    /// ADDFB2's plane 1 (a CCS aux plane): handle, pitch, offset; 0 when absent.
+    pub handle1: u32,
+    pub pitch1: u32,
+    pub offset1: u32,
 }
 
 pub struct KmsBackend {

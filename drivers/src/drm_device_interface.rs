@@ -3554,6 +3554,8 @@ fn mode_refused(w: u32, h: u32, what: &str) -> bool {
 /// IN_FORMATS blob (struct drm_format_modifier_blob) for the primary plane,
 /// created on first use while a KMS backend is registered; 0 otherwise.
 static IN_FORMATS_BLOB: AtomicU32 = AtomicU32::new(0);
+/// The same without I915_FORMAT_MOD_Y_TILED_CCS, for planes that cannot render-decompress (pipe C).
+static IN_FORMATS_BLOB_NOCCS: AtomicU32 = AtomicU32::new(0);
 
 /// Blob id of the primary connector's `EDID` property (the bytes sysfs `edid`
 /// serves); created on first use, 0 when the host gave no EDID.
@@ -3608,12 +3610,13 @@ fn edid_blob() -> u32 {
     }
 }
 
-fn in_formats_blob() -> u32 {
+fn in_formats_blob(no_ccs: bool) -> u32 {
     let Some(b) = crate::gpu_kms::backend() else { return 0 };
-    let id = IN_FORMATS_BLOB.load(Ordering::Acquire);
+    let cache = if no_ccs { &IN_FORMATS_BLOB_NOCCS } else { &IN_FORMATS_BLOB };
+    let id = cache.load(Ordering::Acquire);
     if id != 0 { return id; }
     const FORMATS: [u32; 2] = [0x3432_5258 /* XR24 */, 0x3432_5241 /* AR24 */];
-    let mods = &b.modifiers[..b.modifiers.len().min(8)];
+    let mods: Vec<u64> = b.modifiers.iter().copied().filter(|&m| crate::i915::hw::modifier_listed(m, no_ccs)).take(8).collect();
     // Header: version, flags, count_formats, formats_offset, count_modifiers,
     // modifiers_offset (6 x u32 = 24 bytes); then the formats; then 8-aligned
     // struct drm_format_modifier { u64 formats; u32 offset; u32 pad; u64 modifier; }.
@@ -3639,7 +3642,7 @@ fn in_formats_blob() -> u32 {
     }
     let new = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
     BLOBS.lock().insert(new, buf);
-    match IN_FORMATS_BLOB.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+    match cache.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => new,
         Err(cur) => {
             BLOBS.lock().remove(&new);
@@ -7970,6 +7973,7 @@ impl DrmDeviceInterface {
         let req = crate::gpu_kms::KmsFbReq {
             handle: add.handle, width: add.width, height: add.height, pitch: add.pitch, offset: 0,
             fourcc: if add.depth == 32 { 0x3432_5241 } else { 0x3432_5258 }, modifier: None,
+            handle1: 0, pitch1: 0, offset1: 0,
         };
         if add.bpp != 32 { return None; }
         let fb = match ext_framebuffer(&req, open_id)? {
@@ -8389,7 +8393,8 @@ impl DrmDeviceInterface {
                 _ if ov_index(obj_id).is_some() => DRM_PLANE_TYPE_OVERLAY as u64,
                 _ => DRM_PLANE_TYPE_PRIMARY as u64,
             },
-            PROP_IN_FORMATS => in_formats_blob() as u64,
+            // Pipe C (extra pipe 2) cannot render-decompress on gen9: no CCS modifier there.
+            PROP_IN_FORMATS => in_formats_blob(plane_xi(obj_id).map_or(false, |(xi, _)| xi == 2)) as u64,
             PROP_CONN_EDID => match crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE) {
                 Some(i) => ext_edid_blob(i) as u64,
                 None => edid_blob() as u64,
@@ -9596,10 +9601,13 @@ impl DrmDeviceInterface {
         // lookup below, so the BO maps never nest inside it.
         const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
         let modifier = if cmd2.flags & DRM_MODE_FB_MODIFIERS != 0 { cmd2.modifier[0] } else { 0 };
+        let p1 = crate::i915::hw::fb2_plane1(cmd2.flags & DRM_MODE_FB_MODIFIERS != 0, cmd2.handles[1], cmd2.pitches[1], cmd2.offsets[1]);
         // A KMS backend's own GEM handle (gpu_kms): see "Backend framebuffers".
         let ext_req = crate::gpu_kms::KmsFbReq {
             handle, width, height, pitch, offset: cmd2.offsets[0], fourcc: cmd2.pixel_format,
             modifier: if cmd2.flags & DRM_MODE_FB_MODIFIERS != 0 { Some(cmd2.modifier[0]) } else { None },
+            // Plane 1 only means something with DRM_MODE_FB_MODIFIERS; older callers leave it unset.
+            handle1: p1.0, pitch1: p1.1, offset1: p1.2,
         };
         if let Some(r) = ext_framebuffer(&ext_req, open_id) {
             let fb = r?;

@@ -438,7 +438,7 @@ pub(super) fn underruns() -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32, height: u32, tiled: bool, tiling: hw::Tiling }
+struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32, height: u32, tiled: bool, tiling: hw::Tiling, aux_off: u32, aux_pitch: u32 }
 
 static FBS: spin::Mutex<[Option<Fb>; NSLOT]> = spin::Mutex::new([None; NSLOT]);
 
@@ -496,7 +496,7 @@ pub(super) fn flush_for_display(phys: u64, len: u64) {
 /// differs from the current one the transition (PIPESRC, pipe scaler, plane
 /// size/position/watermarks) is written in the same vblank-evaded window,
 /// before PLANE_SURF.
-fn program(ctl: u32, stride: u32, offset: u32, surf: u32, wait: bool, native: bool) -> bool {
+fn program(ctl: u32, stride: u32, offset: u32, surf: u32, aux: u32, wait: bool, native: bool) -> bool {
     let m = mmio();
     if m.va == 0 { return true; }
     let switch = NATIVE_ON.load(Ordering::Acquire) != native && NATIVE_W.load(Ordering::Relaxed) != 0;
@@ -522,13 +522,16 @@ fn program(ctl: u32, stride: u32, offset: u32, surf: u32, wait: bool, native: bo
             if NAT_WM_SET.load(Ordering::Relaxed) { write_wm(&ORIG_WM); }
         }
     }
-    m.w(preg(reg::PLANE_CTL_1_A), ctl);
     m.w(preg(reg::PLANE_STRIDE_1_A), stride);
     m.w(preg(reg::PLANE_OFFSET_1_A), offset);
+    m.w(preg(hw::PLANE_AUX_DIST_1_A), aux);
+    m.w(preg(hw::PLANE_AUX_OFFSET_1_A), 0);
     // Whole-pipe DDB: double-buffered, armed by this PLANE_SURF together with
     // the watermarks computed against it (the cursor's range never moves and
     // the new plane range only grows into blocks no live plane uses).
     if DDB_PENDING.swap(false, Ordering::AcqRel) { m.w(preg(PLANE_BUF_CFG_1_A), DDB_PLANE.load(Ordering::Relaxed)); }
+    // PLANE_CTL (tiling, render decompression) last before PLANE_SURF, as Linux.
+    m.w(preg(reg::PLANE_CTL_1_A), ctl);
     m.w(preg(reg::PLANE_SURF_1_A), surf);
     if switch {
         irq_restore(flags);
@@ -599,7 +602,7 @@ pub fn console_restore() {
     // A counter only (lock-free, panic-safe); kmsdebug's flip lines report it.
     RESTORES.fetch_add(1, Ordering::Relaxed);
     let _ = program(ORIG_CTL.load(Ordering::Relaxed), ORIG_STRIDE.load(Ordering::Relaxed),
-            ORIG_OFFSET.load(Ordering::Relaxed), ORIG_SURF.load(Ordering::Relaxed), false, false);
+            ORIG_OFFSET.load(Ordering::Relaxed), ORIG_SURF.load(Ordering::Relaxed), 0, false, false);
 }
 
 pub(super) fn mode() -> (u32, u32, u32) { (MODE_W.load(Ordering::Acquire), MODE_H.load(Ordering::Acquire), REFRESH.load(Ordering::Relaxed)) }
@@ -625,6 +628,7 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
         Some(0) => hw::Tiling::Linear,
         Some(MOD_X_TILED) => hw::Tiling::X,
         Some(MOD_Y_TILED) => hw::Tiling::Y,
+        Some(MOD_Y_TILED_CCS) => hw::Tiling::YCcs,
         None if bo.tiling == 0 => hw::Tiling::Linear,
         None if bo.tiling == 1 => hw::Tiling::X,
         _ => return Err(EINVAL), // IN_FORMATS offers LINEAR, X_TILED and Y_TILED; a Y GEM tiling needs the explicit modifier
@@ -636,7 +640,21 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
     // gen9: stride in 64-byte (linear) or 512-byte (X-tiled) units, at most
     // 32 KiB; the surface offset is 4 KiB aligned (a whole tile).
     if req.pitch < req.width * 4 || hw::plane_stride_reg(req.pitch, t).is_none() || req.pitch > 32768 || req.offset % hw::plane_offset_align(t) != 0 { return Err(EINVAL); }
-    let need = req.offset as u64 + hw::fb_bytes(req.pitch, req.height, t);
+    let mut need = req.offset as u64 + hw::fb_bytes(req.pitch, req.height, t);
+    let (mut aux_off, mut aux_pitch) = (0, 0);
+    if t == hw::Tiling::YCcs {
+        // The aux plane (ADDFB2 plane 1) lives in the same object, after the main surface.
+        if req.handle1 != req.handle || req.fourcc != FOURCC_XR24 && req.fourcc != FOURCC_AR24 { return Err(EINVAL); }
+        if let Err(why) = hw::ccs_check_layout(req.width, req.height, req.pitch, req.offset, req.pitch1, req.offset1) {
+            ilog!("kms: addfb Y_TILED_CCS refused: {}", why);
+            return Err(EINVAL);
+        }
+        if hw::plane_aux_dist(req.offset, req.offset1, req.pitch1).is_none() { return Err(EINVAL); }
+        (aux_off, aux_pitch) = (req.offset1, req.pitch1);
+        need = need.max(aux_off as u64 + hw::ccs_aux_bytes(aux_pitch, req.height));
+    } else if req.handle1 != 0 || req.pitch1 != 0 || req.offset1 != 0 {
+        return Err(EINVAL); // a second plane only means a CCS aux surface
+    }
     if need > bo.size || need > SLOT { return Err(EINVAL); }
     let pages = (need + 4095) / 4096;
     let mut fbs = FBS.lock();
@@ -652,9 +670,9 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
     }
     static FB_LOGS: AtomicU32 = AtomicU32::new(0);
     if (req.width >= 640 || tiled) && FB_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
-        ilog!("kms: addfb fb {} {}x{} pitch {} modifier {}", slot + 1, req.width, req.height, req.pitch, match t { hw::Tiling::X => "X_TILED", hw::Tiling::Y => "Y_TILED", _ => "LINEAR" });
+        ilog!("kms: addfb fb {} {}x{} pitch {} modifier {}", slot + 1, req.width, req.height, req.pitch, match t { hw::Tiling::X => "X_TILED", hw::Tiling::Y => "Y_TILED", hw::Tiling::YCcs => "Y_TILED_CCS", _ => "LINEAR" });
     }
-    fbs[slot] = Some(Fb { obj: bo.obj, phys: bo.phys, pages, pitch: req.pitch, offset: req.offset, width: req.width, height: req.height, tiled, tiling: t });
+    fbs[slot] = Some(Fb { obj: bo.obj, phys: bo.phys, pages, pitch: req.pitch, offset: req.offset, width: req.width, height: req.height, tiled, tiling: t, aux_off, aux_pitch });
     Ok(slot as u32 + 1)
 }
 
@@ -671,7 +689,7 @@ fn fb_destroy(token: u32) {
         ON_SCREEN.store(0, Ordering::Release);
         if debug() { ilog!("kms: RMFB of the on-screen fb {}: back to the GOP surface", token); }
         let _ = program(ORIG_CTL.load(Ordering::Relaxed), ORIG_STRIDE.load(Ordering::Relaxed),
-                ORIG_OFFSET.load(Ordering::Relaxed), ORIG_SURF.load(Ordering::Relaxed), true, false);
+                ORIG_OFFSET.load(Ordering::Relaxed), ORIG_SURF.load(Ordering::Relaxed), 0, true, false);
     }
     let fb = FBS.lock()[slot].take();
     let Some(fb) = fb else { return };
@@ -695,6 +713,8 @@ pub(super) struct FlipRegs {
     pub stride: u32,
     pub offset: u32,
     pub surf: u32,
+    /// PLANE_AUX_DIST (0: no aux surface).
+    pub aux: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -715,25 +735,30 @@ pub(super) fn prepare(token: u32, src_x: u32, src_y: u32) -> Result<FlipRegs, Dr
     let (mw, mh, _) = mode();
     if src_x + mw > fb.width || src_y + mh > fb.height { return Err(err(EINVAL)); }
     let t = fb.tiling;
-    let ctl = (ORIG_CTL.load(Ordering::Relaxed) & !(0xF << 24 | 0x7 << 10)) | 1 << 31 | 0x4 << 24 | hw::plane_ctl_tiling_bits(t); // RGB 8888
+    // Render decompression: no panning (the aux surface is addressed from the main surface's origin).
+    if t == hw::Tiling::YCcs && (src_x != 0 || src_y != 0 || !hw::skl_plane_has_ccs(0, 0)) { return Err(err(EINVAL)); }
+    let aux = if t == hw::Tiling::YCcs { hw::plane_aux_dist(fb.offset, fb.aux_off, fb.aux_pitch).ok_or(err(EINVAL))? } else { 0 };
+    let ctl = (ORIG_CTL.load(Ordering::Relaxed) & !(0xF << 24 | hw::PLANE_CTL_TILING_MASK)) | 1 << 31 | 0x4 << 24 | hw::plane_ctl_tiling_bits(t); // RGB 8888
     let surf = (ggtt_of(slot) + fb.offset as u64) as u32;
     Ok(FlipRegs {
         token, obj: fb.obj,
         fb: FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height, tiled: fb.tiled, tiling: fb.tiling },
-        src_x, src_y, ctl, stride: hw::plane_stride_reg(fb.pitch, t).ok_or(err(EINVAL))?, offset: hw::plane_offset_reg(src_x, src_y), surf,
+        src_x, src_y, ctl, stride: hw::plane_stride_reg(fb.pitch, t).ok_or(err(EINVAL))?, offset: hw::plane_offset_reg(src_x, src_y), surf, aux,
     })
 }
 
 /// A client framebuffer scanned out by an external pipe: (PLANE_SURF GGTT address,
 /// pitch, width, height). Flushes the dirty rows for the display engine.
-pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32, hw::Tiling)> {
+pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32, hw::Tiling, u32)> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
     if uapi::kms_bo_needs_clflush(fb.obj) {
         uapi::kms_bo_take_dirty(fb.obj);
-        flush_for_display(fb.phys + fb.offset as u64, fb.height as u64 * fb.pitch as u64);
+        flush_for_display(fb.phys + fb.offset as u64, hw::fb_bytes(fb.pitch, fb.height, fb.tiling));
+        if fb.tiling == hw::Tiling::YCcs { flush_for_display(fb.phys + fb.aux_off as u64, hw::ccs_aux_bytes(fb.aux_pitch, fb.height)); }
     }
-    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height, fb.tiling))
+    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height, fb.tiling,
+        if fb.tiling == hw::Tiling::YCcs { hw::plane_aux_dist(fb.offset, fb.aux_off, fb.aux_pitch)? } else { 0 }))
 }
 
 /// PLANE_CTL async-flip bit (skl..kbl, bit 9).
@@ -745,6 +770,8 @@ const PLANE_CTL_ASYNC_FLIP: u32 = 1 << 9;
 pub(super) fn make_async(r: &mut FlipRegs) -> Result<(), DriverError> {
     let cur = if ON_SCREEN.load(Ordering::Acquire) == 0 { None } else { Geom::unpack(ON_GEOM.load(Ordering::Acquire)) };
     let new = Geom { pitch: r.fb.pitch | geom_tiling_bits(r.fb.tiling), width: r.fb.width, height: r.fb.height };
+    // PLANE_AUX_DIST is armed by a synchronous flip only.
+    if r.aux != 0 { return Err(err(EINVAL)); }
     if !async_check(cur, new) { return Err(err(EINVAL)); }
     r.ctl |= PLANE_CTL_ASYNC_FLIP;
     Ok(())
@@ -773,6 +800,10 @@ pub(super) fn flush(r: &FlipRegs) {
         let tr = hw::tile_rows(r.fb.tiling);
         let rows = (r.src_y + mh + tr - 1) / tr * tr;
         flush_for_display(r.fb.phys + r.fb.offset as u64, rows as u64 * r.fb.pitch as u64);
+        if r.fb.tiling == hw::Tiling::YCcs {
+            let fb = FBS.lock().get(r.token.wrapping_sub(1) as usize).copied().flatten();
+            if let Some(fb) = fb { flush_for_display(fb.phys + fb.aux_off as u64, hw::ccs_aux_bytes(fb.aux_pitch, fb.height)); }
+        }
         return;
     }
     let first = r.fb.offset as u64 + r.src_y as u64 * r.fb.pitch as u64;
@@ -790,7 +821,7 @@ pub(super) fn arm(r: &FlipRegs, wait: bool) -> Armed {
     let prev = ON_SCREEN.swap(r.token, Ordering::AcqRel);
     let native = NATIVE_W.load(Ordering::Relaxed) != 0;
     let was_native = NATIVE_ON.load(Ordering::Acquire);
-    let latched = program(r.ctl, r.stride, r.offset, r.surf, wait, native);
+    let latched = program(r.ctl, r.stride, r.offset, r.surf, r.aux, wait, native);
     ON_GEOM.store(Geom { pitch: r.fb.pitch | geom_tiling_bits(r.fb.tiling), width: r.fb.width, height: r.fb.height }.pack(), Ordering::Release);
     Armed { prev, was_native, latched }
 }
@@ -887,15 +918,31 @@ const MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
 /// I915_FORMAT_MOD_Y_TILED (fourcc_mod_code(INTEL, 2)).
 const MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
 
-/// Geom pitch tag: bit 31 X-tiled, bit 30 Y-tiled (pitch is at most 32 KiB).
-fn geom_tiling_bits(t: hw::Tiling) -> u32 { match t { hw::Tiling::X => 1 << 31, hw::Tiling::Y => 1 << 30, _ => 0 } }
+/// I915_FORMAT_MOD_Y_TILED_CCS (fourcc_mod_code(INTEL, 4)): Y tiles + a CCS aux plane.
+const MOD_Y_TILED_CCS: u64 = hw::MOD_Y_TILED_CCS;
 
-static MODIFIERS: [u64; 3] = [0 /* DRM_FORMAT_MOD_LINEAR */, MOD_X_TILED, MOD_Y_TILED];
+/// Geom pitch tag: bit 31 X-tiled, bit 30 Y-tiled (pitch is at most 32 KiB).
+fn geom_tiling_bits(t: hw::Tiling) -> u32 { match t { hw::Tiling::X => 1 << 31, hw::Tiling::Y => 1 << 30, hw::Tiling::YCcs => 1 << 29, _ => 0 } }
+
+static MODIFIERS: [u64; 4] = [0 /* DRM_FORMAT_MOD_LINEAR */, MOD_X_TILED, MOD_Y_TILED, MOD_Y_TILED_CCS];
+
+static MODIFIERS_NOCCS: [u64; 3] = [0, MOD_X_TILED, MOD_Y_TILED];
 
 static BACKEND: KmsBackend = KmsBackend {
     name: "i915-plane",
     mode,
     modifiers: &MODIFIERS,
+    fb_create,
+    fb_destroy,
+    present,
+    console_restore: Some(console_restore),
+};
+
+/// `i915.ccs=0`: the same without I915_FORMAT_MOD_Y_TILED_CCS in IN_FORMATS.
+static BACKEND_NOCCS: KmsBackend = KmsBackend {
+    name: "i915-plane",
+    mode,
+    modifiers: &MODIFIERS_NOCCS,
     fb_create,
     fb_destroy,
     present,
@@ -1204,7 +1251,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     }
     super::pipeb_stub::init(d);
     super::pipeb::init(d);
-    crate::kenv::kms::register(&BACKEND);
+    crate::kenv::kms::register(if opt("i915.ccs") == Some(0) { &BACKEND_NOCCS } else { &BACKEND });
     ilog!("kms: flips {}; hardware cursor {}",
           if vbl { "on real vblank (queued, armed after the render fence, event at the latching vblank; i915.vblank=0: synchronous + 60 Hz synthetic events)" }
           else { "synchronous, events on the 60 Hz synthetic vblank" },
@@ -1213,7 +1260,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
         ilog!("kms: reporting the panel's native {}x{}@{} (GOP mode {}x{}): the first flip fastsets pipe A (PIPESRC, scaler off); console_restore returns to the GOP state (i915.native=0 keeps the GOP mode)",
               mw, mh, REFRESH.load(Ordering::Relaxed), w, h);
     }
-    ilog!("==== G4a KMS registered: card0 scans out {}x{} on pipe A plane 1A (the GOP mode, no modeset; the pipe scaler keeps the panel mode) by PLANE_SURF flips from a {}x{} MiB GGTT window at 0x{:x}; modifiers LINEAR+X_TILED+Y_TILED{}; kms_uncached={} kms_clflush={} ppat_cached={} kms_psr={} kmsdebug={} kmsdump={}/{} ====",
+    ilog!("==== G4a KMS registered: card0 scans out {}x{} on pipe A plane 1A (the GOP mode, no modeset; the pipe scaler keeps the panel mode) by PLANE_SURF flips from a {}x{} MiB GGTT window at 0x{:x}; modifiers LINEAR+X_TILED+Y_TILED+Y_TILED_CCS{}; kms_uncached={} kms_clflush={} ppat_cached={} kms_psr={} kmsdebug={} kmsdump={}/{} ====",
           w, h, NSLOT, SLOT >> 20, WIN_BASE, if d.fake { " (fake device: nothing reaches a screen)" } else { "" },
           opt("i915.kms_uncached").unwrap_or(1), opt("i915.kms_clflush").unwrap_or(2), opt("i915.ppat_cached").unwrap_or(4),
           opt("i915.kms_psr").unwrap_or(0), debug() as u8,

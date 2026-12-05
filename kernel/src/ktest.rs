@@ -2296,7 +2296,7 @@ fn kmodkapi_k2a(t: &mut T) {
     t.check(seen, "k2a: KMS registration kind recorded");
     let b = gpu_kms::backend().unwrap();
     t.check(b.name == "ktest-kms" && (b.mode)() == (640, 480, 60) && b.modifiers == &[0, 0x1234], "k2a: backend name/mode/modifiers");
-    let rq = |h: u32, pitch: u32, m: Option<u64>| gpu_kms::KmsFbReq { handle: h, width: 1, height: 1, pitch, offset: 0, fourcc: 0, modifier: m };
+    let rq = |h: u32, pitch: u32, m: Option<u64>| gpu_kms::KmsFbReq { handle: h, width: 1, height: 1, pitch, offset: 0, fourcc: 0, modifier: m, handle1: 0, pitch1: 0, offset1: 0 };
     t.check(matches!((b.fb_create)(&rq(1, 8, None), 1), Some(Ok(0x48))), "k2a: fb_create token");
     t.check(matches!((b.fb_create)(&rq(1, 8, Some(0x1234)), 1), Some(Ok(77))), "k2a: fb_create modifier flattened");
     t.check((b.fb_create)(&rq(99, 8, None), 1).is_none(), "k2a: fb_create NOT_MINE = None");
