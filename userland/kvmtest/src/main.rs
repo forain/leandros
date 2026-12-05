@@ -2115,6 +2115,9 @@ unsafe fn ph_s1ptwro_one(n: &[u8], ha: bool) -> bool {
     put_words(code as *mut u8, &blob::S1PTW_EXEC);
     let rg = MemRegion { slot: 1, flags: 0, gpa: S1_CODE_VA, size: 0x1000, hva: code as u64 };
     if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(code) errno", errno() as u64); }
+    // Linux: READONLY cannot change on an existing slot, so delete slot 0 and create it again.
+    let del = MemRegion { slot: 0, flags: 0, gpa: RAM_GPA, size: 0, hva: c.ram as u64 };
+    if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &del as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(delete) errno", errno() as u64); }
     let ro = MemRegion { slot: 0, flags: MEM_READONLY, gpa: RAM_GPA, size: RAM_SIZE as u64, hva: c.ram as u64 };
     if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &ro as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(READONLY) errno", errno() as u64); }
     let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32) | if ha { 1u64 << 39 } else { 0 };
