@@ -207,11 +207,19 @@ unsafe fn session_main(master: c_int, slave: c_int) -> i32 {
     signal(SIGTTOU, SIG_IGN);
     let me = getpid();
 
+    // A failed case can bail out with the terminal handed to its (killed)
+    // child; take it back so one failure cannot cascade into the next cases'
+    // `tcgetpgrp == me` precondition.
     if !test_tstp_stops_foreground(master, slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_background_read_sigttin(master, slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_background_read_ignored_eio(slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_tcsetpgrp_from_background_sigttou(slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_background_write_tostop(slave, me) { failures += 1; }
+    tcsetpgrp(slave, me);
     if !test_orphaned_pgrp_gets_sighup(slave, me) { failures += 1; }
     if !test_orphaned_child_pgrp_gets_sighup() { failures += 1; }
 
@@ -249,6 +257,23 @@ unsafe fn fail_at(name: &[u8], step: u8) -> bool {
 }
 
 unsafe fn errno() -> c_int { *__errno_location() }
+
+/// Print `label=<decimal>` (diagnostics for an unexplained failure).
+unsafe fn diag(label: &[u8], v: i64) {
+    let mut buf = [0u8; 48];
+    let mut n = 0;
+    for &c in &label[..label.len() - 1] { buf[n] = c; n += 1; }
+    buf[n] = b'='; n += 1;
+    let neg = v < 0;
+    let mut u = if neg { (-v) as u64 } else { v as u64 };
+    let mut tmp = [0u8; 20];
+    let mut t = 0;
+    loop { tmp[t] = b'0' + (u % 10) as u8; t += 1; u /= 10; if u == 0 { break; } }
+    if neg { buf[n] = b'-'; n += 1; }
+    while t > 0 { t -= 1; buf[n] = tmp[t]; n += 1; }
+    buf[n] = 0;
+    puts(buf.as_ptr());
+}
 
 /// ~10 ms (one tick).
 unsafe fn nap() {
@@ -476,8 +501,20 @@ unsafe fn test_background_read_sigttin(master: c_int, slave: c_int, me: pid_t) -
     // Hand it the terminal, continue it, then type — the read completes.
     if tcsetpgrp(slave, child) != 0 { kill_reap(child); return fail_at(name, 6); }
     if kill(child, SIGCONT) != 0 { kill_reap(child); return fail_at(name, 7); }
+    // The continue is reported at SIGCONT time, but the report is collected
+    // with a bounded poll (EINTR retried) rather than one blocking wait, and
+    // a failure says what came back.
     let mut st: c_int = 0;
-    if waitpid(child, &mut st, WCONTINUED) != child || !wifcontinued(st) {
+    let mut got: pid_t = 0;
+    for _ in 0..300 {
+        got = waitpid(child, &mut st, WCONTINUED | WNOHANG);
+        if got == child || (got < 0 && errno() != 4 /* EINTR */) { break; }
+        nap();
+    }
+    if got != child || !wifcontinued(st) {
+        diag(b"waitpid_ret\0", got as i64);
+        diag(b"waitpid_errno\0", errno() as i64);
+        diag(b"waitpid_status\0", st as i64);
         kill_reap(child); return fail_at(name, 8);
     }
     // Still alive and still waiting for input.
