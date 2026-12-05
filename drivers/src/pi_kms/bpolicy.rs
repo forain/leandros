@@ -85,9 +85,23 @@ pub fn match_drm(modes: &[Mode], clock_khz: u32, h: [u16; 4], v: [u16; 4], flags
     modes.iter().find(|m| to_drm(m) == (clock_khz, h, v, flags)).copied()
 }
 
-/// True when `m` is larger than the boot (adopted) mode in either dimension. Such a mode is refused
-/// (TODO pibigmode: the COSMIC greeter's wgpu dies after a modeset above the boot mode).
+/// True when `m` is larger than the boot (adopted) mode in either dimension.
 pub fn larger_than_boot(m: &Mode, boot: &Mode) -> bool { m.hdisplay > boot.hdisplay || m.vdisplay > boot.vdisplay }
+
+/// Largest surface dimension the COSMIC wgpu clients (greeter, panel, applets) can configure on the
+/// V3D Vulkan driver. Root cause of the old "bigger than boot" guard (lane pibigmode): V3D's
+/// `maxImageDimension2D` is 4096, below wgpu's `Limits::default()` (8192), so iced_wgpu's device
+/// request falls back to `Limits::downlevel_defaults()` whose `max_texture_dimension_2d` is 2048;
+/// `Surface::configure` for a wider/taller surface is a fatal validation error ("maximum extent
+/// for either dimension is 2048") and the greeter restart-loops. 1920x1080 only fits by luck.
+pub const CLIENT_MAX_DIM: u32 = 2048;
+
+/// A mode the HDMI0 pipe must not switch to: it exceeds `CLIENT_MAX_DIM` in a dimension AND is larger
+/// than the boot mode (a boot mode that already exceeds it is kept, it exists anyway). `allow_big`
+/// (`pi.kms.big=1`) disables the refusal for stacks whose clients do not hit the cap.
+pub fn refused_big(m: &Mode, boot: &Mode, allow_big: bool) -> bool {
+    !allow_big && (m.hdisplay > CLIENT_MAX_DIM || m.vdisplay > CLIENT_MAX_DIM) && larger_than_boot(m, boot)
+}
 
 // ---- IN_FENCE_FD fast path (`queue_fenced`) and the console hand-off ----
 

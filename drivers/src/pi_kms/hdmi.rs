@@ -97,6 +97,8 @@ pub fn map_port(n: usize, hd: usize) -> Option<Port> {
 
 impl Port {
     pub fn sched(&self) -> u32 { rd(self.hdmi, SCHED) }
+    /// `HDMI_RM_OFFSET` readback (the PHY PLL ratio actually programmed).
+    pub fn rm_offset_reg(&self) -> u32 { rd(self.rm, hdmi_phy::RM_OFFSET) }
     pub fn active(&self) -> bool { self.sched() & SCHED_HDMI_ACTIVE != 0 }
     pub fn connected(&self) -> bool { rd(self.hdmi, HOTPLUG) & 1 != 0 }
     pub fn frames(&self) -> u32 { rd(self.hd, HD_FRAME_COUNT[self.n]) }

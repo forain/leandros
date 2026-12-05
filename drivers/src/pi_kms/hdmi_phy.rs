@@ -46,6 +46,18 @@ pub fn rm_offset(vco_hz: u64) -> u32 {
     (off >> 2) as u32
 }
 
+/// Inverse of `rm_offset`: the VCO frequency a `HDMI_RM_OFFSET` register value makes the PLL run at.
+pub fn rm_reg_vco_hz(reg: u32) -> u64 { ((reg & 0x7fff_ffff) as u64 * OSCILLATOR_HZ) >> 21 }
+
+/// The TMDS clock (Hz) a readback of `HDMI_RM_OFFSET` produces for `want_hz` (same divider choice as
+/// `vco_freq`), and its error against `want_hz` in parts per billion (signed).
+pub fn rm_reg_tmds(reg: u32, want_hz: u64) -> (u64, i64) {
+    let (_, div) = vco_freq(want_hz);
+    if div == 0 { return (0, 0); }
+    let tmds = rm_reg_vco_hz(reg) / (div as u64 * 10);
+    (tmds, ((tmds as i64 - want_hz as i64) * 1_000_000_000) / want_hz.max(1) as i64)
+}
+
 /// `HDMI_RM_OFFSET` register value (`VC4_HDMI_RM_OFFSET_ONLY` | offset).
 pub fn rm_offset_reg(vco_hz: u64) -> u32 { (1 << 31) | (rm_offset(vco_hz) & 0x7fff_ffff) }
 

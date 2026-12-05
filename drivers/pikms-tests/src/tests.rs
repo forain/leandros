@@ -272,6 +272,18 @@ mod modeset {
     fn all() -> Vec<Mode> { timing::CEA.iter().chain(timing::DMT.iter()).copied().collect() }
 
     #[test]
+    fn rm_readback_reproduces_the_pixel_clock() {
+        // The firmware's own HDMI_RM_OFFSET at 148.5 MHz reads back exactly 148.5 MHz.
+        let (t, ppb) = phy::rm_reg_tmds(0x9810_0000, 148_500_000);
+        assert_eq!(t, 148_500_000, "ppb {}", ppb);
+        for m in all() {
+            let hz = m.tmds_hz();
+            let (got, ppb) = phy::rm_reg_tmds(phy::rm_offset_reg(phy::vco_freq(hz).0), hz);
+            assert!(ppb.abs() <= 1000, "{}x{}@{} kHz: {} Hz ({} ppb)", m.hdisplay, m.vdisplay, m.clock_khz, got, ppb);
+        }
+    }
+
+    #[test]
     fn refresh_rates() {
         let c = |vic| timing::CEA.iter().find(|m| m.vic == vic).unwrap().refresh_mhz();
         assert_eq!(c(16), 60_000);
@@ -798,6 +810,28 @@ mod crtcb {
         assert!(larger_than_boot(&wide, &boot));
         let mut tall = boot; tall.vdisplay = 1200;
         assert!(larger_than_boot(&tall, &boot));
+    }
+
+    #[test]
+    fn big_modes_refused_only_above_client_cap() {
+        let boot = cea(16); // 1920x1080
+        assert!(refused_big(&cea(95), &boot, false)); // 3840x2160@30
+        assert!(!refused_big(&cea(95), &boot, true)); // pi.kms.big=1
+        let mut qhd = boot; qhd.hdisplay = 2560; qhd.vdisplay = 1440;
+        assert!(refused_big(&qhd, &boot, false));
+        // smaller or equal: never refused
+        assert!(!refused_big(&cea(4), &boot, false));
+        assert!(!refused_big(&boot, &boot, false));
+        // larger than a 720p boot but inside the 2048 cap: allowed (the old guard refused 1080p here)
+        let hd = cea(4);
+        assert!(larger_than_boot(&boot, &hd));
+        assert!(!refused_big(&boot, &hd, false));
+        let mut wide = boot; wide.hdisplay = 2048;
+        assert!(!refused_big(&wide, &hd, false));
+        wide.hdisplay = 2049;
+        assert!(refused_big(&wide, &hd, false));
+        // a boot mode that already exceeds the cap stays reachable
+        assert!(!refused_big(&qhd, &qhd, false));
     }
 
     #[test]
