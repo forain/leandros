@@ -788,7 +788,8 @@ pub(super) fn after_arm(r: &FlipRegs, a: &Armed, t: (u64, u64, u64)) {
               m.r(reg::PS_WIN_SZ_1A), m.r(preg(reg::PLANE_SIZE_1_A)), a.latched, underruns());
     }
     super::rps::flip_stat(t.0, t.1, t.2, super::now_ns(), a.latched);
-    if CRC_ON.load(Ordering::Relaxed) && !FAKE.load(Ordering::Relaxed) { crc_log(r); }
+    // Only the xtilescan test's 2560x1600 framebuffers (the msleep must not slow the compositor's flips).
+    if CRC_ON.load(Ordering::Relaxed) && !FAKE.load(Ordering::Relaxed) && r.fb.width == 2560 && r.fb.height == 1600 { crc_log(r); }
     if debug() {
         let t3 = super::now_ns();
         let ur = underruns();
