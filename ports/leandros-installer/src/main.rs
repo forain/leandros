@@ -88,6 +88,8 @@ pub enum Message {
     Back,
     KeyEnter,
     KeyEsc,
+    /// Re-request maximize once the window exists (the request made in init is dropped).
+    Maximize,
     /// Jump from the Confirm summary to a page; Next returns to Confirm.
     Change(Page),
     Password(String),
@@ -491,7 +493,18 @@ impl Application for App {
         let app = App::new(core);
         let t = if backend::is_root() { start(backend::shrink_status_args(), None) } else { Task::none() };
         let f = app.focus_task();
-        (app, Task::batch([t, f, max]))
+        // The maximize task from init runs before the toplevel exists and is dropped
+        // (no xdg_toplevel.set_maximized on the wire), so ask again shortly after.
+        let again = cosmic::task::future(async {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+            cosmic::Action::App(Message::Maximize)
+        });
+        (app, Task::batch([t, f, max, again]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -845,6 +858,7 @@ impl Application for App {
 impl App {
     fn update_inner(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Maximize => return self.core.maximize(None, true),
             Message::Password(p) => self.password = p,
             Message::Select(i) => {
                 if self.disks.get(i).is_some_and(|d| d.eligible) {
