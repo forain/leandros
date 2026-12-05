@@ -747,6 +747,102 @@ unsafe fn wakebench(fd: c_int, n: u32) {
     let _ = gem_close(fd, bh);
 }
 
+/// X-tiled scanout: the same image in a linear and an X-tiled framebuffer is
+/// flipped linear, tiled, linear; the kernel (`i915.kmscrc=1`) logs the pipe
+/// CRC after each flip and the two linear CRCs must equal the tiled one.
+unsafe fn kms_xtilescan(ext: bool) -> i32 {
+    let cfd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    if cfd < 0 { return 1; }
+    let mut dummy = 0u64;
+    if io(cfd, DRM_IOCTL_SET_MASTER, &mut dummy).is_err() { out(b"    (card0 has another master: stop the compositor)\n"); return 1; }
+    // ext: the external pipe B (CRTC 2, plane 32, already lit); 3840x2168 fbs, cropped to the mode.
+    let (w, hgt, pitch) = if ext { (3840u32, 2168u32, 15360u32) } else { (2560u32, 1600u32, 10240u32) };
+    let size = pitch as usize * hgt as usize;
+    let pat = |x: u32, y: u32| -> u32 { (x & 255) << 16 | (y & 255) << 8 | ((x ^ y) & 255) };
+    let mut ids = [0u32; 3];
+    for k in 0..3 {
+        // k = 2: negative control, declared X-tiled but holding the linear layout (its CRC must differ).
+        let tiled = k >= 1;
+        let lay_tiled = k == 1;
+        let h = gem_create(cfd, size as u64);
+        let p = map(cfd, h, size);
+        report(if tiled { b"xtile_map_tiled" } else { b"xtile_map_linear" }, h != 0 && !p.is_null());
+        if p.is_null() { return 1; }
+        for y in 0..hgt {
+            for x in 0..w {
+                let idx = if lay_tiled { (((y / 8) * (pitch / 512) + (x * 4) / 512) * 4096 + (y % 8) * 512 + (x * 4) % 512) as usize / 4 } else { (y * (pitch / 4) + x) as usize };
+                core::ptr::write_volatile(p.add(idx), pat(x, y));
+            }
+        }
+        let mut fc = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fc.handles[0] = h;
+        fc.pitches[0] = pitch;
+        if tiled { fc.modifier[0] = 0x0100_0000_0000_0001; }
+        let ok = io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() && fc.fb_id != 0;
+        report(if tiled { b"xtile_addfb_tiled" } else { b"xtile_addfb_linear" }, ok);
+        if !ok { return 1; }
+        ids[k] = fc.fb_id;
+    }
+    let mut fails = 0;
+    if ext {
+        // Light pipe B (CRTC 2, connector 0x101) in 3840x2160@30 (CEA 297 MHz), the external
+        // monitor's mode on the laptop; the greeter's exit leaves the pipe dark.
+        let mut mi = [0u8; 68];
+        let put16 = |m: &mut [u8; 68], o: usize, v: u16| { m[o..o + 2].copy_from_slice(&v.to_le_bytes()); };
+        mi[0..4].copy_from_slice(&297000u32.to_le_bytes());
+        put16(&mut mi, 4, 3840); put16(&mut mi, 6, 4016); put16(&mut mi, 8, 4104); put16(&mut mi, 10, 4400);
+        put16(&mut mi, 14, 2160); put16(&mut mi, 16, 2168); put16(&mut mi, 18, 2178); put16(&mut mi, 20, 2250);
+        mi[24..28].copy_from_slice(&30u32.to_le_bytes());
+        mi[32..32 + 8].copy_from_slice(b"3840x216");
+        let mut pb = PropBlob { data: mi.as_ptr() as u64, length: 68, blob_id: 0 };
+        if io(cfd, DRM_IOCTL_MODE_CREATEPROPBLOB, &mut pb).is_err() { out(b"    (no mode blob)\n"); return 1; }
+        let light = [(70u32, 2u64)];
+        let crtc = [(60u32, 1u64), (61u32, pb.blob_id as u64)];
+        let st = plane_state(2, ids[0], 3840, 2160, -1);
+        let r = atomic_objs(cfd, &[(0x101, &light), (2, &crtc), (32, &st[..10])], ATOMIC_ALLOW_MODESET | FLIP_EVENT, 0xB9);
+        let okm = r.is_ok() && matches!(read_event(cfd, 3000), Some((2, 0xB9, _)));
+        report(b"xtile_b_modeset", okm);
+        if !okm { return 1; }
+        sleep_ms(500);
+    }
+    for (i, &k) in [0usize, 1, 0, 2, 0].iter().enumerate() {
+        let a = if ext {
+            let st = plane_state(2, ids[k], 3840, 2160, -1);
+            atomic_objs(cfd, &[(32, &st[..10])], FLIP_EVENT, 0xB0 + i as u64).is_ok()
+        } else {
+            let prim = [(P_FB_ID, ids[k] as u64), (P_CRTC_ID, 1)];
+            atomic(cfd, PLANE_PRIMARY, &prim, FLIP_EVENT, 0xB0 + i as u64).is_ok()
+        };
+        let ev = read_event(cfd, 1000);
+        let okf = a && matches!(ev, Some((2, _, _)));
+        report(b"xtile_flip", okf);
+        if !okf { fails += 1; }
+        sleep_ms(400);
+    }
+    if !ext {
+        // The cursor plane over a scanned-out X-tiled primary: image, then moves, each commit's event.
+        let st = [(P_FB_ID, ids[1] as u64), (P_CRTC_ID, 1)];
+        let t_ok = atomic(cfd, PLANE_PRIMARY, &st, FLIP_EVENT, 0xD0).is_ok() && matches!(read_event(cfd, 1000), Some((2, 0xD0, _)));
+        let mut cd = CreateDumb { width: 64, height: 64, bpp: 32, ..Default::default() };
+        let dumb = io(cfd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd).is_ok() && cd.handle != 0;
+        let mut cf = FbCmd2 { width: 64, height: 64, pixel_format: 0x3432_5241, ..Default::default() };
+        cf.handles[0] = cd.handle;
+        cf.pitches[0] = cd.pitch;
+        let cadded = dumb && io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut cf).is_ok() && cf.fb_id != 0;
+        let cur = [(P_CRTC_ID, 1u64), (P_FB_ID, cf.fb_id as u64), (P_CRTC_X, 100), (P_CRTC_Y, 100),
+            (P_CRTC_W, 64), (P_CRTC_H, 64), (P_SRC_X, 0), (P_SRC_Y, 0), (P_SRC_W, 64 << 16), (P_SRC_H, 64 << 16)];
+        let mut cok = t_ok && cadded && atomic(cfd, PLANE_CURSOR, &cur, FLIP_EVENT, 0xD1).is_ok() && matches!(read_event(cfd, 1000), Some((2, 0xD1, _)));
+        for (i, x) in [300u64, 700, 1100].iter().enumerate() {
+            cok = cok && atomic(cfd, PLANE_CURSOR, &[(P_CRTC_X, *x), (P_CRTC_Y, 100 + 200 * i as u64)], FLIP_EVENT, 0xD2 + i as u64).is_ok()
+                && matches!(read_event(cfd, 1000), Some((2, u, _)) if u == 0xD2 + i as u64);
+            sleep_ms(100);
+        }
+        report(b"xtile_cursor_moves_over_tiled_primary", cok);
+        if !cok { fails += 1; }
+    }
+    fails
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -755,6 +851,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let mut vblrate_only = 0u32;
     let mut infence_only = false;
     let mut hw = false;
+    let mut xtile_only = false;
+    let mut xtile_ext = false;
     for i in 1..argc.max(1) as usize {
         if argv.is_null() { break; }
         let a = *argv.add(i);
@@ -763,6 +861,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if *a == b'i' && *a.add(1) == b'n' && *a.add(2) == b'f' { infence_only = true; }
         // `i915test infence hw`: the real-hardware latency measurement (needs DRM master: stop the compositor).
         if *a == b'h' && *a.add(1) == b'w' { hw = true; }
+        // `i915test xtilescan`: flip a linear, an X-tiled and a linear fb of one image (needs DRM master and i915.kmscrc=1).
+        if *a == b'x' && *a.add(1) == b't' { xtile_only = true; }
+        // `i915test xtb`: the same on the lit external pipe B (needs i915.kmscrc=1, DRM master).
+        if *a == b'x' && *a.add(1) == b't' && *a.add(2) == b'b' { xtile_ext = true; }
         if *a == b'-' && *a.add(1) == b'v' { VERBOSE = true; }
         if *a == b'c' && *a.add(1) == b'o' && *a.add(2) == b'h' { COH_ONLY = true; }
         // `i915test churn [N]`: only the BO-lifetime churn, N iterations.
@@ -791,6 +893,14 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let ok = io(fd, DRM_IOCTL_VERSION, &mut v).is_ok() && &name[..v.name_len.min(32)] == b"i915";
     report(b"version_name_i915", ok);
     if !ok { out(b"    (not an i915 node: boot with i915.fake=2 in QEMU, i915.uapi=1 on the laptop)\n"); return 1; }
+    if xtile_only {
+        let fl = kms_xtilescan(xtile_ext);
+        close(fd);
+        out(b"--- i915test xtilescan done, failures = ");
+        out_num(fl as u64, false);
+        out(b"\n");
+        return fl;
+    }
     if infence_only {
         INFENCE_HW = hw;
         let fl = kms_infence(fd);
@@ -1103,7 +1213,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // ── KMS (G4a, only when the i915 KMS backend registered: i915.kms=1) ─────
     // ADDFB2 of an i915 object (LINEAR XR24, larger than any GOP mode the
     // laptop or QEMU boots with) binds it into the scanout GGTT window; an
-    // X-tiled modifier is refused (IN_FORMATS offers LINEAR only); RMFB
+    // X-tiled modifier is accepted at a 512-byte pitch (IN_FORMATS offers LINEAR and X_TILED); RMFB
     // unbinds and drops the framebuffer's reference.
     let mut cap = GetCap { capability: 0x10 /* ADDFB2_MODIFIERS */, value: 0 };
     if io(fd, DRM_IOCTL_GET_CAP, &mut cap).is_ok() && cap.value == 1 {
@@ -1118,7 +1228,12 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         ft.handles[0] = fbh;
         ft.pitches[0] = pitch;
         ft.modifier[0] = 0x0100_0000_0000_0001; // I915_FORMAT_MOD_X_TILED
-        report(b"kms_addfb2_xtiled_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut ft) == Err(EINVAL));
+        report(b"kms_addfb2_xtiled", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut ft).is_ok() && ft.fb_id != 0);
+        let mut tid = ft.fb_id;
+        report(b"kms_rmfb_xtiled", tid != 0 && io(fd, DRM_IOCTL_MODE_RMFB, &mut tid).is_ok());
+        ft.fb_id = 0;
+        ft.pitches[0] = pitch + 64; // not a 512-byte multiple: refused for X-tiled
+        report(b"kms_addfb2_xtiled_pitch_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut ft) == Err(EINVAL));
         let mut id = fc.fb_id;
         report(b"kms_rmfb", added && io(fd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
         let _ = gem_close(fd, fbh);

@@ -382,6 +382,37 @@ static DBG_LINES: AtomicU32 = AtomicU32::new(0);
 static DUMP_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static DUMP_DIV: AtomicU32 = AtomicU32::new(4);
 
+/// `i915.kmscrc=1` (hardware only): after every flip, enable the pipe A CRC
+/// (source `i915.kmscrc_src`, bits 30:28 of PIPE_CRC_CTL, default 0 = plane
+/// 1), wait three frames and log the five result registers, so a tiled and a
+/// linear framebuffer of the same image can be compared by their CRC.
+static CRC_ON: AtomicBool = AtomicBool::new(false);
+static CRC_SRC: AtomicU32 = AtomicU32::new(0);
+const PIPE_CRC_CTL_A: u32 = 0x60050;
+const PIPE_CRC_RES_A: u32 = 0x60060;
+
+/// Pipe B/C (`pipe` 1/2) CRC after a flip of the `xtb` test framebuffers
+/// (3840x2168, taller than any mode, so the compositor's are never logged).
+pub(super) fn crc_log_ext(pipe: u32, token: u32, tiled: bool, w: u32, h: u32, pitch: u32) {
+    if !CRC_ON.load(Ordering::Relaxed) || w != 3840 || h != 2168 { return; }
+    let m = mmio();
+    let o = 0x1000 * pipe;
+    m.w(PIPE_CRC_CTL_A + o, 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);
+    crate::kenv::sched::kthread::msleep(80);
+    let v: [u32; 6] = core::array::from_fn(|i| m.r(PIPE_CRC_RES_A + o + 4 * i as u32));
+    ilog!("kms: crc pipe {} fb {} tiled={} {}x{} pitch {}: CTL 0x{:08x} RES {:08x?}",
+          ['A', 'B', 'C'][pipe as usize], token, tiled, w, h, pitch, m.r(PIPE_CRC_CTL_A + o), v);
+}
+
+fn crc_log(r: &FlipRegs) {
+    let m = mmio();
+    m.w(reg::pipe(PIPE_CRC_CTL_A, PIPE), 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);
+    crate::kenv::sched::kthread::msleep(60);
+    let v: [u32; 6] = core::array::from_fn(|i| m.r(reg::pipe(PIPE_CRC_RES_A, PIPE) + 4 * i as u32));
+    ilog!("kms: crc fb {} tiled={} {}x{} pitch {} ctl 0x{:08x} stride 0x{:x}: CTL 0x{:08x} RES {:08x?} underruns {}",
+          r.token, r.fb.tiled, r.fb.width, r.fb.height, r.fb.pitch, r.ctl, r.stride, m.r(reg::pipe(PIPE_CRC_CTL_A, PIPE)), v, underruns());
+}
+
 pub(super) fn debug() -> bool { DEBUG.load(Ordering::Relaxed) }
 
 /// Rate limit for debug lines: the first 64, then one in 256.
@@ -407,7 +438,7 @@ pub(super) fn underruns() -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32, height: u32 }
+struct Fb { obj: u32, phys: u64, pages: u64, pitch: u32, offset: u32, width: u32, height: u32, tiled: bool }
 
 static FBS: spin::Mutex<[Option<Fb>; NSLOT]> = spin::Mutex::new([None; NSLOT]);
 
@@ -588,17 +619,23 @@ fn fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
 
 fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
     if req.fourcc != FOURCC_XR24 && req.fourcc != FOURCC_AR24 { return Err(EINVAL); }
-    match req.modifier {
-        Some(0) => {}
-        None if bo.tiling == 0 => {}
-        _ => return Err(EINVAL), // IN_FORMATS offers LINEAR only
-    }
+    // As Linux's intel_framebuffer_init: an explicit modifier wins; without
+    // one the object's GEM tiling decides (X or none; Y is not offered).
+    let tiled = match req.modifier {
+        Some(0) => false,
+        Some(MOD_X_TILED) => true,
+        None if bo.tiling == 0 => false,
+        None if bo.tiling == 1 => true,
+        _ => return Err(EINVAL), // IN_FORMATS offers LINEAR and X_TILED only
+    };
     // Smaller than the mode is fine (a cursor image); a flip checks that the
     // framebuffer covers the mode.
     if req.width == 0 || req.height == 0 || req.width > 8192 || req.height > 8192 { return Err(EINVAL); }
-    // gen9 linear: stride in 64-byte units, at most 32 KiB.
-    if req.pitch < req.width * 4 || req.pitch % 64 != 0 || req.pitch > 32768 || req.offset % 4096 != 0 { return Err(EINVAL); }
-    let need = req.offset as u64 + req.pitch as u64 * req.height as u64;
+    // gen9: stride in 64-byte (linear) or 512-byte (X-tiled) units, at most
+    // 32 KiB; the surface offset is 4 KiB aligned (a whole tile).
+    let t = if tiled { hw::Tiling::X } else { hw::Tiling::Linear };
+    if req.pitch < req.width * 4 || hw::plane_stride_reg(req.pitch, t).is_none() || req.pitch > 32768 || req.offset % 4096 != 0 { return Err(EINVAL); }
+    let need = req.offset as u64 + hw::fb_bytes(req.pitch, req.height, t);
     if need > bo.size || need > SLOT { return Err(EINVAL); }
     let pages = (need + 4095) / 4096;
     let mut fbs = FBS.lock();
@@ -612,7 +649,11 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
         ilog!("kms: ADDFB fb {} obj {} phys 0x{:x} {}x{} pitch {} -> GGTT 0x{:08x} ({} pages, PTE0 0x{:x})",
               slot + 1, bo.obj, bo.phys, req.width, req.height, req.pitch, ggtt_of(slot), pages, pte0);
     }
-    fbs[slot] = Some(Fb { obj: bo.obj, phys: bo.phys, pages, pitch: req.pitch, offset: req.offset, width: req.width, height: req.height });
+    static FB_LOGS: AtomicU32 = AtomicU32::new(0);
+    if (req.width >= 640 || tiled) && FB_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+        ilog!("kms: addfb fb {} {}x{} pitch {} modifier {}", slot + 1, req.width, req.height, req.pitch, if tiled { "X_TILED" } else { "LINEAR" });
+    }
+    fbs[slot] = Some(Fb { obj: bo.obj, phys: bo.phys, pages, pitch: req.pitch, offset: req.offset, width: req.width, height: req.height, tiled });
     Ok(slot as u32 + 1)
 }
 
@@ -656,14 +697,14 @@ pub(super) struct FlipRegs {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FbInfo { pub phys: u64, pub pitch: u32, pub offset: u32, pub width: u32, pub height: u32 }
+pub(super) struct FbInfo { pub phys: u64, pub pitch: u32, pub offset: u32, pub width: u32, pub height: u32, pub tiled: bool }
 
 /// (phys of byte 0 of the framebuffer, pitch, width, height) of a backend
 /// framebuffer (the cursor's image source).
 pub(super) fn fb_info(token: u32) -> Option<FbInfo> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
-    Some(FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height })
+    Some(FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height, tiled: fb.tiled })
 }
 
 /// Validate a flip of `token` from (src_x, src_y) and compute its registers.
@@ -672,25 +713,26 @@ pub(super) fn prepare(token: u32, src_x: u32, src_y: u32) -> Result<FlipRegs, Dr
     let fb = FBS.lock().get(slot).copied().flatten().ok_or(err(EINVAL))?;
     let (mw, mh, _) = mode();
     if src_x + mw > fb.width || src_y + mh > fb.height { return Err(err(EINVAL)); }
-    let ctl = (ORIG_CTL.load(Ordering::Relaxed) & !(0xF << 24 | 0x7 << 10)) | 1 << 31 | 0x4 << 24; // RGB 8888, linear
+    let t = if fb.tiled { hw::Tiling::X } else { hw::Tiling::Linear };
+    let ctl = (ORIG_CTL.load(Ordering::Relaxed) & !(0xF << 24 | 0x7 << 10)) | 1 << 31 | 0x4 << 24 | hw::plane_ctl_tiling_bits(t); // RGB 8888
     let surf = (ggtt_of(slot) + fb.offset as u64) as u32;
     Ok(FlipRegs {
         token, obj: fb.obj,
-        fb: FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height },
-        src_x, src_y, ctl, stride: fb.pitch / 64, offset: src_y << 16 | src_x, surf,
+        fb: FbInfo { phys: fb.phys, pitch: fb.pitch, offset: fb.offset, width: fb.width, height: fb.height, tiled: fb.tiled },
+        src_x, src_y, ctl, stride: hw::plane_stride_reg(fb.pitch, t).ok_or(err(EINVAL))?, offset: hw::plane_offset_reg(src_x, src_y), surf,
     })
 }
 
 /// A client framebuffer scanned out by an external pipe: (PLANE_SURF GGTT address,
 /// pitch, width, height). Flushes the dirty rows for the display engine.
-pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32)> {
+pub(super) fn ext_flip_prep(token: u32) -> Option<(u32, u32, u32, u32, bool)> {
     let slot = token.wrapping_sub(1) as usize;
     let fb = FBS.lock().get(slot).copied().flatten()?;
     if uapi::kms_bo_needs_clflush(fb.obj) {
         uapi::kms_bo_take_dirty(fb.obj);
         flush_for_display(fb.phys + fb.offset as u64, fb.height as u64 * fb.pitch as u64);
     }
-    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height))
+    Some(((ggtt_of(slot) + fb.offset as u64) as u32, fb.pitch, fb.width, fb.height, fb.tiled))
 }
 
 /// PLANE_CTL async-flip bit (skl..kbl, bit 9).
@@ -701,7 +743,7 @@ const PLANE_CTL_ASYNC_FLIP: u32 = 1 << 9;
 /// hardware latches PLANE_SURF alone; CTL/STRIDE changes need a vblank).
 pub(super) fn make_async(r: &mut FlipRegs) -> Result<(), DriverError> {
     let cur = if ON_SCREEN.load(Ordering::Acquire) == 0 { None } else { Geom::unpack(ON_GEOM.load(Ordering::Acquire)) };
-    let new = Geom { pitch: r.fb.pitch, width: r.fb.width, height: r.fb.height };
+    let new = Geom { pitch: r.fb.pitch | (r.fb.tiled as u32) << 31, width: r.fb.width, height: r.fb.height };
     if !async_check(cur, new) { return Err(err(EINVAL)); }
     r.ctl |= PLANE_CTL_ASYNC_FLIP;
     Ok(())
@@ -725,6 +767,12 @@ pub(super) fn flush(r: &FlipRegs) {
     uapi::kms_bo_take_dirty(r.obj);
     FLUSHED_FLIPS.fetch_add(1, Ordering::Relaxed);
     let (_, mh, _) = mode();
+    if r.fb.tiled {
+        // Tiles are not row-contiguous: flush every tile row the plane reads.
+        let rows = (r.src_y + mh + hw::X_TILE_ROWS - 1) / hw::X_TILE_ROWS * hw::X_TILE_ROWS;
+        flush_for_display(r.fb.phys + r.fb.offset as u64, rows as u64 * r.fb.pitch as u64);
+        return;
+    }
     let first = r.fb.offset as u64 + r.src_y as u64 * r.fb.pitch as u64;
     flush_for_display(r.fb.phys + first, mh as u64 * r.fb.pitch as u64);
 }
@@ -741,7 +789,7 @@ pub(super) fn arm(r: &FlipRegs, wait: bool) -> Armed {
     let native = NATIVE_W.load(Ordering::Relaxed) != 0;
     let was_native = NATIVE_ON.load(Ordering::Acquire);
     let latched = program(r.ctl, r.stride, r.offset, r.surf, wait, native);
-    ON_GEOM.store(Geom { pitch: r.fb.pitch, width: r.fb.width, height: r.fb.height }.pack(), Ordering::Release);
+    ON_GEOM.store(Geom { pitch: r.fb.pitch | (r.fb.tiled as u32) << 31, width: r.fb.width, height: r.fb.height }.pack(), Ordering::Release);
     Armed { prev, was_native, latched }
 }
 
@@ -757,6 +805,8 @@ pub(super) fn after_arm(r: &FlipRegs, a: &Armed, t: (u64, u64, u64)) {
               m.r(reg::PS_WIN_SZ_1A), m.r(preg(reg::PLANE_SIZE_1_A)), a.latched, underruns());
     }
     super::rps::flip_stat(t.0, t.1, t.2, super::now_ns(), a.latched);
+    // Only the xtilescan test's 2560x1600 framebuffers (the msleep must not slow the compositor's flips).
+    if CRC_ON.load(Ordering::Relaxed) && !FAKE.load(Ordering::Relaxed) && r.fb.width == 2560 && r.fb.height == 1600 { crc_log(r); }
     if debug() {
         let t3 = super::now_ns();
         let ur = underruns();
@@ -801,6 +851,7 @@ fn present(token: u32, src_x: u32, src_y: u32, _rects: Option<&[(i32, i32, i32, 
 /// `i915.kmsdump`: flip `n`'s scanout as a binary PPM (P6), base64, between
 /// `kmsdump begin`/`kmsdump end` lines (`scripts/kmsdump-extract.py`).
 fn dump(n: u32, token: u32, fb: &Fb, src_x: u32, src_y: u32, mw: u32, mh: u32) {
+    if fb.tiled { ilog!("kmsdump: flip {} fb {} is X-tiled: no CPU linear view, skipped", n, token); return; }
     let div = DUMP_DIV.load(Ordering::Relaxed).clamp(1, 16);
     let (ow, oh) = (mw / div, mh / div);
     let hdr = alloc::format!("P6\n{} {}\n255\n", ow, oh);
@@ -828,7 +879,10 @@ fn dump(n: u32, token: u32, fb: &Fb, src_x: u32, src_y: u32, mw: u32, mh: u32) {
     ilog!("kmsdump end flip {}", n);
 }
 
-static MODIFIERS: [u64; 1] = [0 /* DRM_FORMAT_MOD_LINEAR */];
+/// I915_FORMAT_MOD_X_TILED (fourcc_mod_code(INTEL, 1)).
+const MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
+
+static MODIFIERS: [u64; 2] = [0 /* DRM_FORMAT_MOD_LINEAR */, MOD_X_TILED];
 
 static BACKEND: KmsBackend = KmsBackend {
     name: "i915-plane",
@@ -1092,6 +1146,8 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
         }
     }
     DEBUG.store(opt("i915.kmsdebug") == Some(1), Ordering::Relaxed);
+    CRC_ON.store(opt("i915.kmscrc") == Some(1), Ordering::Relaxed);
+    CRC_SRC.store(opt("i915.kmscrc_src").unwrap_or(0) as u32, Ordering::Relaxed);
     MMIO.store(m.va, Ordering::Release);
     GSM_VA.store(g.va, Ordering::Release);
     GSM_ENTRIES.store(g.entries as usize, Ordering::Release);
@@ -1149,7 +1205,7 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
         ilog!("kms: reporting the panel's native {}x{}@{} (GOP mode {}x{}): the first flip fastsets pipe A (PIPESRC, scaler off); console_restore returns to the GOP state (i915.native=0 keeps the GOP mode)",
               mw, mh, REFRESH.load(Ordering::Relaxed), w, h);
     }
-    ilog!("==== G4a KMS registered: card0 scans out {}x{} on pipe A plane 1A (the GOP mode, no modeset; the pipe scaler keeps the panel mode) by PLANE_SURF flips from a {}x{} MiB GGTT window at 0x{:x}; modifiers LINEAR{}; kms_uncached={} kms_clflush={} ppat_cached={} kms_psr={} kmsdebug={} kmsdump={}/{} ====",
+    ilog!("==== G4a KMS registered: card0 scans out {}x{} on pipe A plane 1A (the GOP mode, no modeset; the pipe scaler keeps the panel mode) by PLANE_SURF flips from a {}x{} MiB GGTT window at 0x{:x}; modifiers LINEAR+X_TILED{}; kms_uncached={} kms_clflush={} ppat_cached={} kms_psr={} kmsdebug={} kmsdump={}/{} ====",
           w, h, NSLOT, SLOT >> 20, WIN_BASE, if d.fake { " (fake device: nothing reaches a screen)" } else { "" },
           opt("i915.kms_uncached").unwrap_or(1), opt("i915.kms_clflush").unwrap_or(2), opt("i915.ppat_cached").unwrap_or(4),
           opt("i915.kms_psr").unwrap_or(0), debug() as u8,

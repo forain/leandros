@@ -634,16 +634,20 @@ pub(super) fn real_flip(pipe: u32, token: u32) {
     // `token` is the backend framebuffer token (1-based slot), not an address: program the
     // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
     // then PLANE_SURF last, which arms the others.
-    let Some((surf, pitch, fw, fh)) = super::kms::ext_flip_prep(token) else { return };
+    let Some((surf, pitch, fw, fh, tiled)) = super::kms::ext_flip_prep(token) else { return };
+    let t = if tiled { super::hw::Tiling::X } else { super::hw::Tiling::Linear };
+    let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
     let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
     let (w, h) = (fw.min(mw), fh.min(mh));
     if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
     let base = 0x70000 + 0x1000 * pipe;
-    m.w(base + 0x188, pitch / 64);
+    m.w(base + 0x188, stride);
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
     m.w(base + 0x1A4, 0);
+    m.w(base + 0x180, (m.r(base + 0x180) & !(7 << 10)) | super::hw::plane_ctl_tiling_bits(t));
     m.w(base + 0x19C, surf);
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
+    super::kms::crc_log_ext(pipe, token, tiled, fw, fh, pitch);
 }
 
 /// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
@@ -662,7 +666,8 @@ pub(super) fn real_fb_destroy(token: u32) {
         if m.va == 0 { continue; }
         let base = 0x70000 + 0x1000 * (i as u32 + 1);
         // The plane's current extent: stride (64 B units) x height lines.
-        let (stride, size) = (m.r(base + 0x188) as u64 * 64, m.r(base + 0x190));
+        let unit = if super::hw::plane_tiling(m.r(base + 0x180)) == super::hw::Tiling::X { 512 } else { 64 };
+        let (stride, size) = (m.r(base + 0x188) as u64 * unit, m.r(base + 0x190));
         let h = ((size >> 16) & 0x1FFF) as u64 + 1;
         let Some(surf) = black_surf(stride * h) else { ilog!("drm: extpipe: pipe {} fb {} destroyed: no black buffer", i + 2, token); continue };
         m.w(base + 0x19C, surf);

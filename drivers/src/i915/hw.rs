@@ -1585,6 +1585,46 @@ pub fn plane_stride_bytes(stride_reg: u32, tiling: Tiling) -> u32 {
     }
 }
 
+/// PLANE_CTL tiling field (bits 12:10) for a scanout surface, as Linux's
+/// skl_plane_ctl_tiling (only linear and X are scanned out here).
+pub fn plane_ctl_tiling_bits(t: Tiling) -> u32 {
+    match t { Tiling::Linear => 0, Tiling::X => 1 << 10, Tiling::Y => 4 << 10, Tiling::Yf => 5 << 10, Tiling::Other(v) => (v as u32 & 7) << 10 }
+}
+
+/// PLANE_STRIDE register value for a pitch in bytes, as Linux's
+/// skl_plane_stride: linear in 64-byte units, X-tiled in 512-byte units (one
+/// tile row), Y/Yf in 128-byte units. None when the pitch is not a multiple
+/// of the unit or does not fit the 10-bit field.
+pub fn plane_stride_reg(pitch: u32, t: Tiling) -> Option<u32> {
+    let unit = match t { Tiling::Linear => 64, Tiling::X => 512, Tiling::Y | Tiling::Yf => 128, Tiling::Other(_) => return None };
+    if pitch == 0 || pitch % unit != 0 || pitch / unit > 0x3FF { return None; }
+    Some(pitch / unit)
+}
+
+/// PLANE_OFFSET: y in bits 28:16, x in bits 12:0, both in pixels (the same
+/// for linear and X-tiled; the 4 KiB-aligned PLANE_SURF carries the rest).
+pub fn plane_offset_reg(x: u32, y: u32) -> u32 { (y & 0x1FFF) << 16 | (x & 0x1FFF) }
+
+/// X tile geometry: 512 bytes wide, 8 rows (4 KiB).
+pub const X_TILE_ROWS: u32 = 8;
+
+/// Bytes a framebuffer of `height` rows at `pitch` occupies: X-tiled
+/// surfaces are whole tile rows.
+pub fn fb_bytes(pitch: u32, height: u32, t: Tiling) -> u64 {
+    let rows = if t == Tiling::X { (height + X_TILE_ROWS - 1) / X_TILE_ROWS * X_TILE_ROWS } else { height };
+    pitch as u64 * rows as u64
+}
+
+/// Byte offset of pixel (x, y) (4 bytes per pixel) in an X-tiled surface of
+/// `pitch` bytes: tiles row-major, each 512 B x 8 rows, rows within a tile
+/// contiguous.
+pub fn x_tiled_pixel_offset(pitch: u32, x: u32, y: u32) -> u64 {
+    let bx = x as u64 * 4;
+    let (tx, ox) = (bx / 512, bx % 512);
+    let (ty, oy) = (y as u64 / 8, y as u64 % 8);
+    (ty * (pitch as u64 / 512) + tx) * 4096 + oy * 512 + ox
+}
+
 /// TRANS_DDI_FUNC_CTL decode: (enabled, port letter, mode, bpc, eDP input
 /// pipe for the eDP transcoder, lane count).
 pub struct DdiFunc {
