@@ -227,8 +227,23 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let fd_a = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
     let fd_b = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
     if fd_a < 0 || fd_b < 0 { write(1, b"v3dmmutest: no renderD128\n".as_ptr() as *const c_void, 26); return 1; }
+    if arg_val(argc, argv, b"--stats").is_some() {
+        note(b"faults=", param(fd_a, PARAM_MMU_FAULTS).unwrap_or(0));
+        note(b"switches=", param(fd_a, 19).unwrap_or(0));
+        note(b"switch_fail=", param(fd_a, 20).unwrap_or(0));
+        note(b"ctx_live=", param(fd_a, 21).unwrap_or(0));
+        note(b"resets=", param(fd_a, 15).unwrap_or(0));
+        return 0;
+    }
     if param(fd_a, PARAM_SUPPORTS_CSD) != Some(1) {
         skip(b"V3DMMU (no real V3D hardware)");
+        return 0;
+    }
+    if arg_val(argc, argv, b"--stats").is_some() {
+        note(b"faults=", param(fd_a, 17).unwrap_or(0));
+        note(b"switches=", param(fd_a, 19).unwrap_or(0));
+        note(b"switch_fail=", param(fd_a, 20).unwrap_or(0));
+        note(b"live_ctx=", param(fd_a, 21).unwrap_or(0));
         return 0;
     }
     let fault_ctr = faults(fd_a).is_some();
