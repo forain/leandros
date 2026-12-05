@@ -3,7 +3,7 @@
 
 virgl boot, greeter login as leandro, flathub remote + appstream refresh (network: dl.flathub.org only), then
 `cosmic-store appstream:com.github.tchx84.Flatseal` as the session user, a real pointer click on the page's
-Install button (QMP absolute pointer; STORE_CLICK=x,y overrides the default), and the gate: Flatseal appears in
+Install button (QMP absolute pointer; STORE_CLICK=x,y;x,y;... are the clicks after the name search (result card, Install)), and the gate: Flatseal appears in
 `flatpak --user list` (installed by the store's own FlatpakTransaction), then it runs in the sandbox.
 Env: STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
 Output: <outdir>/store.out. Exit 0 iff installed through the click."""
@@ -63,27 +63,46 @@ wait_for("greeter", lambda: have("cosmic-greeter"), 150)
 ser.pump(4 * scale); typ("leandro"); key("ret")
 wait_for("panel", lambda: have("cosmic-panel"), 150)
 ser.pump(10 * scale)
+GPUENV = "" if os.environ.get("STORE_OLDENV") else "|WGPU_BACKEND|ICED_BACKEND|VK_ICD_FILENAMES|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|LEANDROS_[A-Z_]*|GBM_[A-Z_]*|LIBGL_[A-Z_]*"  # STORE_OLDENV=1: the pre-fix narrow copy, the GPU gate must go RED
 put("/tmp/cap.sh", ["#!/bin/sh", ": > /tmp/env.txt",
     "for n in cosmic-session cosmic-comp cosmic-panel; do for c in /proc/[0-9]*/comm; do",
     "  [ \"$(cat $c 2>/dev/null)\" = \"$n\" ] || continue; d=${c%/comm}",
     "  if tr '\\0' '\\n' < $d/environ 2>/dev/null | grep -q '^DBUS_SESSION_BUS_ADDRESS=.'; then",
-    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY)=' > /tmp/env.txt; break 2; fi",
+    "    tr '\\0' '\\n' < $d/environ | grep -E '^(XDG_RUNTIME_DIR|HOME|USER|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_[A-Z]*|XDG_CURRENT_DESKTOP|LANG|WAYLAND_DISPLAY" + GPUENV + ")=' | grep -v ' ' > /tmp/env.txt; break 2; fi",
     "done; done", "[ -s /tmp/env.txt ] && echo CAPTURED || echo CAPTURE-FAILED", "chmod 644 /tmp/env.txt"])
 sh("/tmp/cap.sh 2>&1", 90)
-put("/tmp/store.sh", ["#!/bin/sh", "set -a; . /tmp/env.txt; set +a", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
-    "RUST_LOG=cosmic_store=debug,warn timeout 400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
+put("/tmp/store.sh", ["#!/bin/sh", "export $(cat /tmp/env.txt)", "export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}",
+    "RUST_LOG=cosmic_store=debug,warn timeout 2400 /bin/cosmic-store appstream:" + FA + " > /tmp/store.log 2>&1; echo EXIT=$? >> /tmp/store.log"])
 sh("chmod 1777 /tmp; su leandro -c '/tmp/store.sh &'; sleep 1; echo started", 30)
 ser.pump(60 * scale)
-ppm = g.shot(f"{out}/probe-1.ppm")
+# GPU-only gate: the store must be on the GL/wgpu path (no software/tiny-skia rendering; wgpu_hal::vulkan enumerate_adapters errors from the venus-less ICD are benign)
+put("/tmp/gate.sh", ["#!/bin/sh", "for p in /proc/[0-9]*; do",
+    "  tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q 'cosmic-store appstream' || continue",
+    "  echo STORE_ALIVE pid=${p#/proc/}; tr '\\0' '\\n' < $p/environ | grep -E '^(WGPU_BACKEND|ICED_BACKEND)='; break; done",
+    "echo GATEVK=$(grep -ciE 'tiny.?skia|llvmpipe|softpipe|swrast' /tmp/store.log)"])
+go = sh("/tmp/gate.sh 2>&1", 60)
+gate = "STORE_ALIVE" in go and "\nWGPU_BACKEND=gl" in "\n" + go and "\nICED_BACKEND=wgpu" in "\n" + go and "GATEVK=0" in go
+log("GPU gate:", "GREEN" if gate else "RED (store lacks WGPU_BACKEND=gl/ICED_BACKEND=wgpu or store.log names a software renderer)")
+if not gate:
+    sh("tail -n 12 /tmp/store.log | cut -c1-200; for p in /proc/[0-9]*; do echo $p $(cat $p/comm 2>&1) $(tr '\\0' ' ' < $p/cmdline 2>&1 | cut -c1-60); done | grep -i 'store\\|timeout\\|store.sh'; date; ls -la --time-style=full-iso /tmp/store.log; cut -c1-90 /tmp/env.txt", 30); ok()
+    print("storeclick FAIL: GPU gate"); sys.exit(2)
+# the CLI argument is only a search string; wait for the appstream cache, then search by name through the UI
+ser.pump(30 * scale)
+ppm = g.shot(f"{out}/probe-0.ppm")
 w, h = g.ppm_size(ppm)
-cx, cy = (int(v) for v in os.environ.get("STORE_CLICK", f"{w // 2},{h // 2}").split(","))
-log("click at", cx, cy, "of", w, h)
-g.click(cx, cy, w, h)
+g.click(w * 323 // 1000, h * 163 // 1000, w, h)
+g.key("ctrl-a"); g.typ("Flatseal"); g.key("ret")
 ser.pump(20 * scale)
-g.shot(f"{out}/probe-2.ppm")
+g.shot(f"{out}/probe-1.ppm")
+clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "890,232;945,358").split(";") if c]
+for i, (cx, cy) in enumerate(clicks, 2):
+    log("click at", cx, cy, "of", w, h)
+    g.click(cx, cy, w, h)
+    ser.pump(15 * scale)
+    g.shot(f"{out}/probe-{i}.ppm")
 if os.environ.get("STORE_PROBE"):
     sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
-done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 900)
+done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 1500)
 sh("tail -n 25 /tmp/store.log | cut -c1-220", 30)
 sh("su leandro -c 'flatpak run --command=sh " + FA + " -c \"echo STORE_APP_RUN_OK; id -u\" 2>&1 | tail -n 3'", 300)
 ok()
