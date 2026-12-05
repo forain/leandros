@@ -267,14 +267,23 @@ aarch64_ap_entry:
     // The fixed drop sequence of the EL2 stub design; identical to the BSP's
     // (kernel/src/entry_aarch64.s). PSCI hands APs over with the MMU off.
     movz  x4, #0x8000, lsl #16    // HCR_EL2 = RW first: clears E2H/TGE
-    msr   hcr_el2, x4
+    mrs   x6, S3_0_C0_C7_4        // ID_AA64MMFR4_EL1.E2H0 negative: E2H RES1
+    tbz   x6, #27, 5f
+    mov   x6, #1
+    orr   x4, x4, x6, lsl #34     // HCR_EL2.E2H
+5:  msr   hcr_el2, x4
     isb
     movz  x4, #0x0830             // SCTLR_EL2: RES1, M=C=I=0
     movk  x4, #0x30c5, lsl #16
     msr   sctlr_el2, x4
     isb
+    // No FEAT_E2H0: HCR_EL2.E2H is RES1 and the RW write above cannot clear
+    // it, so read E2H back and use the E2H layouts then.
+    mrs   x6, hcr_el2
     mov   x4, #3                  // CNTHCTL: EL1PCTEN | EL1PCEN
-    msr   cnthctl_el2, x4
+    tbz   x6, #34, 8f
+    mov   x4, #0xc00              // E2H layout: EL1PCTEN | EL1PTEN
+8:  msr   cnthctl_el2, x4
     msr   cntvoff_el2, xzr
     // 3b. Leftover EL2/guest state from a KVM parent: stop the EL2 and EL1
     // timers, fix CNTKCTL_EL1 (EL0VCTEN), drop stale guest TLB entries and
@@ -310,7 +319,10 @@ aarch64_ap_entry:
     ubfx  x5, x5, #24, #4
     cbz   x5, 5f
     bic   x4, x4, #0x1000         // SME: TSM clear
-5:  msr   cptr_el2, x4
+5:  mrs   x6, hcr_el2
+    tbz   x6, #34, 9f             // E2H RES1: E2H CPTR_EL2 layout
+    movz  x4, #0x0333, lsl #16    // FPEN|ZEN|SMEN
+9:  msr   cptr_el2, x4
     mov   x4, xzr                 // MDCR_EL2.HPMN = PMCR_EL0.N
     mrs   x5, id_aa64dfr0_el1
     ubfx  x5, x5, #8, #4
