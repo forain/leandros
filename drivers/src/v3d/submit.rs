@@ -636,7 +636,6 @@ mod hw {
             if ct & CTRUN == 0 && csd & CSD_ACTIVE == 0 { idle = true; break; }
             core::hint::spin_loop();
         }
-        crate::kenv::v3d::serial_debug(&alloc::format!("[v3d] kexec idle={} ct0={:x} ct1={:x} csd={:x} ree={:x}\n", idle, r.core_r(super::super::regs::CLE_CT0CS), r.core_r(super::super::regs::CLE_CT1CS), r.core_r(super::super::regs::CSD_STATUS), r.sms_r(super::super::regs::SMS_REE_CS)));
         if idle { r.hub_w(mmu::MMU_CTL, 0); }
         idle
     }
