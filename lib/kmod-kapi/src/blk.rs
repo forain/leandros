@@ -63,7 +63,7 @@ pub mod env {
 
         fn conv(k: &KPciDev) -> PciDevice {
             PciDevice {
-                bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
+                segment: 0, bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
                 vendor_id: k.vendor, device_id: k.device,
                 class: (k.class >> 16) as u8, subclass: (k.class >> 8) as u8, prog_if: k.class as u8, bars: k.bars,
             }

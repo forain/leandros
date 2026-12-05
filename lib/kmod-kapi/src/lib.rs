@@ -26,6 +26,9 @@ pub mod pci {
 
     #[derive(Clone, Copy, Debug)]
     pub struct PciDevice {
+        /// PCI segment; always 0 here: the kmod ABI's `bdf` (bus<<16|dev<<8|func) carries no segment,
+        /// so modules only ever address segment 0 (same as the kernel's `pci::scan()`).
+        pub segment: u16,
         pub bus: u8,
         pub dev: u8,
         pub func: u8,
@@ -40,7 +43,7 @@ pub mod pci {
     fn bdf(bus: u8, dev: u8, func: u8) -> u32 { (bus as u32) << 16 | (dev as u32) << 8 | func as u32 }
 
     impl PciDevice {
-        pub fn function(&self) -> PciFunction { PciFunction { bus: self.bus, dev: self.dev, func: self.func } }
+        pub fn function(&self) -> PciFunction { PciFunction { segment: self.segment, bus: self.bus, dev: self.dev, func: self.func } }
     }
 
     /// One decoded BAR (same shape as the kernel's `pci::BarInfo`).
@@ -61,14 +64,14 @@ pub mod pci {
     /// A PCI function addressed by bdf: the module-side twin of the kernel's `pci::PciFunction`
     /// over `kapi_pci_cfg_*`, `kapi_pci_enable`, `kapi_pci_find_cap` and `kapi_map_device`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct PciFunction { pub bus: u8, pub dev: u8, pub func: u8 }
+    pub struct PciFunction { pub segment: u16, pub bus: u8, pub dev: u8, pub func: u8 }
 
     impl From<PciFunction> for u32 {
         fn from(f: PciFunction) -> u32 { f.bdf() }
     }
 
     impl PciFunction {
-        pub const fn new(bus: u8, dev: u8, func: u8) -> Self { Self { bus, dev, func } }
+        pub const fn new(bus: u8, dev: u8, func: u8) -> Self { Self { segment: 0, bus, dev, func } }
         pub fn bdf(&self) -> u32 { bdf(self.bus, self.dev, self.func) }
         fn rd(&self, off: u16, w: u8) -> u32 { unsafe { sys::kapi_pci_cfg_read(self.bdf(), off, w) } }
         fn wr(&self, off: u16, w: u8, v: u32) { unsafe { sys::kapi_pci_cfg_write(self.bdf(), off, w, v) } }
@@ -159,6 +162,7 @@ pub mod pci {
         let mut k = KPciDev::default();
         if unsafe { sys::kapi_pci_find(vendor_id, device_id, 0, &mut k) } != 0 { return None; }
         Some(PciDevice {
+            segment: 0,
             bus: (k.bdf >> 16) as u8,
             dev: (k.bdf >> 8) as u8,
             func: k.bdf as u8,
@@ -178,7 +182,7 @@ pub mod pci {
         let mut i = 0u32;
         while let Some(k) = super::sys_common::pci_scan(i) {
             v.push(PciDevice {
-                bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
+                segment: 0, bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
                 vendor_id: k.vendor, device_id: k.device,
                 class: (k.class >> 16) as u8, subclass: (k.class >> 8) as u8, prog_if: k.class as u8,
                 bars: k.bars,
@@ -194,7 +198,7 @@ pub mod pci {
             let mut k = KPciDev::default();
             if unsafe { sys::kapi_pci_find(vendor_id, device_id, index, &mut k) } != 0 { break; }
             v.push(PciDevice {
-                bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
+                segment: 0, bus: (k.bdf >> 16) as u8, dev: (k.bdf >> 8) as u8, func: k.bdf as u8,
                 vendor_id: k.vendor, device_id: k.device,
                 class: (k.class >> 16) as u8, subclass: (k.class >> 8) as u8, prog_if: k.class as u8,
                 bars: k.bars,

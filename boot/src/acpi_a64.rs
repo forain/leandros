@@ -176,6 +176,17 @@ pub fn ecam_config_phys(regions: &[EcamRegion], segment: u16, bus: u8, devfn: u8
         .map(|r| r.base + (((bus - r.start_bus) as u64) << 20) + ((devfn as u64) << 12))
 }
 
+/// The MCFG records of segments other than 0, in table order (the ones PCI
+/// enumeration reaches only through ECAM, never legacy 0xCF8 access).
+pub fn extra_segment_regions(regions: &[EcamRegion]) -> impl Iterator<Item = &EcamRegion> {
+    regions.iter().filter(|r| r.segment != 0)
+}
+
+/// Unique key of a function across segments: `segment << 16 | bus << 8 | devfn`.
+pub const fn function_key(segment: u16, bus: u8, devfn: u8) -> u32 {
+    ((segment as u32) << 16) | ((bus as u32) << 8) | devfn as u32
+}
+
 /// Last bus segment 0 reaches (highest `end_bus` over its records).
 pub fn segment0_end_bus(regions: &[EcamRegion]) -> Option<u8> {
     regions.iter().filter(|r| r.segment == 0).map(|r| r.end_bus).max()

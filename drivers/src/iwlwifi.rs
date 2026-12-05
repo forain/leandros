@@ -1524,7 +1524,7 @@ pub fn init(cmdline: &str) {
     t.disable_interrupts();
     if IRQ_KNOB.load(Ordering::Relaxed) {
         IRQ_BASE.store(va, Ordering::SeqCst);
-        match crate::irq::request_msi(PciFunction { bus: func.bus, dev: func.dev, func: func.func }, isr, 0) {
+        match crate::irq::request_msi(PciFunction { segment: 0, bus: func.bus, dev: func.dev, func: func.func }, isr, 0) {
             Ok(h) => {
                 IRQ_VECTOR.store(h.vector().map_or(0, |v| v as u32), Ordering::Relaxed);
                 core::mem::forget(h);
@@ -2125,7 +2125,7 @@ fn driver_thread(opts: Opts, path: String) {
     if let Some(i) = INFO.lock().as_mut() {
         i.fw = format!("{} (API {}, {})", path, fw.info.api_major(), fw.info.human);
     }
-    let func = with_dev(|d| PciFunction { bus: d.func.bus, dev: d.func.dev, func: d.func.func }).unwrap();
+    let func = with_dev(|d| PciFunction { segment: d.func.segment, bus: d.func.bus, dev: d.func.dev, func: d.func.func }).unwrap();
     let mut attempt = 0;
     let mut hw = loop {
         attempt += 1;

@@ -12,6 +12,8 @@ pub const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PciDevice {
+    /// PCI segment (domain); 0 for everything `scan()` returns.
+    pub segment: u16,
     pub bus: u8,
     pub dev: u8,
     pub func: u8,
@@ -530,13 +532,60 @@ fn probe_function(c: &mut ScanCtx, bus: u8, dev: u8, func: u8, recurse: bool) {
             }
         }
         c.devices.push(PciDevice {
-            bus, dev, func,
+            segment: 0, bus, dev, func,
             vendor_id, device_id, class, subclass, prog_if, bars,
         });
         if recurse && htype == 1 {
             scan_bridge(c, bus, dev, func);
         }
 }
+
+/// Devices on PCI segments other than 0, found through the ACPI MCFG records
+/// (x86_64; ECAM only, flat probe of every bus the record covers, no bridge
+/// walk). Kept apart from [`scan`] so segment-0 users never see them: the
+/// legacy-addressed free functions here cannot reach another segment. Use
+/// [`PciDevice::function`] for access. Empty without such records. Task context.
+pub fn scan_extra_segments() -> Vec<PciDevice> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(d) = EXTRA_DEVICES.lock().as_ref() { return d.clone(); }
+        let mut out = Vec::new();
+        for r in boot::acpi_a64::extra_segment_regions(boot::acpi::mcfg_regions()) {
+            for bus in r.start_bus..=r.end_bus {
+                // One 1 MiB mapping per bus; devices found are re-mapped per page on first access.
+                let phys = r.base + (((bus - r.start_bus) as u64) << 20);
+                let va = match mm::kva::ioremap(phys, 1 << 20, mm::kva::CacheMode::Uncached) { Some(v) => v, None => continue };
+                for devfn in 0..=255u8 {
+                    let id = unsafe { leandros_lib::mmio::read((va + ((devfn as usize) << 12)) as *const u32) };
+                    if id == 0xFFFF_FFFF || id == 0 { continue; }
+                    let (dev, func) = (devfn >> 3, devfn & 7);
+                    let f = PciFunction::new_seg(r.segment, bus, dev, func);
+                    let page = va + ((devfn as usize) << 12);
+                    let rd = |o: usize| unsafe { leandros_lib::mmio::read((page + o) as *const u32) };
+                    let class_rev = rd(0x08);
+                    let htype = (rd(0x0C) >> 16) as u8 & 0x7f;
+                    let nbars = match htype { 0 => 6, 1 => 2, _ => 0 };
+                    let mut bars = [0u32; 6];
+                    for i in 0..nbars { bars[i] = rd(0x10 + i * 4); }
+                    out.push(PciDevice {
+                        segment: f.segment, bus, dev, func,
+                        vendor_id: id as u16, device_id: (id >> 16) as u16,
+                        class: (class_rev >> 24) as u8, subclass: (class_rev >> 16) as u8,
+                        prog_if: (class_rev >> 8) as u8, bars,
+                    });
+                }
+                mm::kva::iounmap(va);
+            }
+        }
+        *EXTRA_DEVICES.lock() = Some(out.clone());
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    Vec::new()
+}
+
+#[cfg(target_arch = "x86_64")]
+static EXTRA_DEVICES: Mutex<Option<Vec<PciDevice>>> = Mutex::new(None);
 
 pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
     scan().into_iter().find(|d| d.vendor_id == vendor_id && d.device_id == device_id)
@@ -565,7 +614,7 @@ static LEGACY_CFG: sched::ksync::KSpinLock<()> = sched::ksync::KSpinLock::new(()
 
 /// Mapped ECAM pages (x86_64): (bdf, va), mapped on first use, never unmapped.
 #[cfg(target_arch = "x86_64")]
-static ECAM_PAGES: Mutex<Vec<(u16, usize)>> = Mutex::new(Vec::new());
+static ECAM_PAGES: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
 
 /// Record the ACPI MCFG ECAM window (x86_64; called once from kernel init).
 /// aarch64 already has its ECAM mapped (`init_pci`).
@@ -591,6 +640,9 @@ pub fn init_ecam_from_acpi(rsdp_phys: u64, hhdm: u64) {
 /// extended space once from task context first (`has_extended_config`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciFunction {
+    /// PCI segment (domain). Segment 0 is reached by legacy 0xCF8 access
+    /// (first 256 bytes, x86_64) and ECAM; other segments by ECAM only.
+    pub segment: u16,
     pub bus: u8,
     pub dev: u8,
     pub func: u8,
@@ -637,11 +689,18 @@ pub const CMD_BUS_MASTER: u16 = 1 << 2;
 
 impl PciDevice {
     /// The function address of a scanned device.
-    pub fn function(&self) -> PciFunction { PciFunction { bus: self.bus, dev: self.dev, func: self.func } }
+    pub fn function(&self) -> PciFunction { PciFunction { segment: self.segment, bus: self.bus, dev: self.dev, func: self.func } }
 }
 
 impl PciFunction {
-    pub const fn new(bus: u8, dev: u8, func: u8) -> Self { Self { bus, dev, func } }
+    pub const fn new(bus: u8, dev: u8, func: u8) -> Self { Self { segment: 0, bus, dev, func } }
+
+    /// A function on PCI segment `segment` (config access via that segment's MCFG ECAM window).
+    pub const fn new_seg(segment: u16, bus: u8, dev: u8, func: u8) -> Self { Self { segment, bus, dev, func } }
+
+    /// Cache key across segments.
+    #[cfg(target_arch = "x86_64")]
+    fn ecam_key(&self) -> u32 { boot::acpi_a64::function_key(self.segment, self.bus, (self.dev << 3) | self.func) }
 
     #[inline]
     fn bdf(&self) -> u16 { ((self.bus as u16) << 8) | ((self.dev as u16) << 3) | self.func as u16 }
@@ -652,10 +711,10 @@ impl PciFunction {
         #[cfg(target_arch = "x86_64")]
         {
             let devfn = (self.dev << 3) | self.func;
-            let phys = match boot::acpi::mcfg_config_phys(0, self.bus, devfn) { Some(p) => p, None => return 0 };
+            let phys = match boot::acpi::mcfg_config_phys(self.segment, self.bus, devfn) { Some(p) => p, None => return 0 };
             let cached = self.ecam_page_cached();
             if cached != 0 || sched::irqctx::in_interrupt() { return cached; }
-            let key = self.bdf();
+            let key = self.ecam_key();
             let va = match mm::kva::ioremap(phys, 4096, mm::kva::CacheMode::Uncached) { Some(v) => v, None => return 0 };
             let mut g = ECAM_PAGES.lock();
             if let Some(&(_, old)) = g.iter().find(|(k, _)| *k == key) {
@@ -669,7 +728,7 @@ impl PciFunction {
         #[cfg(target_arch = "aarch64")]
         {
             let base = unsafe { PCI_ECAM_BASE };
-            if base == 0 { return 0; }
+            if base == 0 || self.segment != 0 { return 0; }
             base + ((self.bdf() as usize) << 12)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -679,7 +738,7 @@ impl PciFunction {
     /// Already-mapped ECAM page, never mapping (safe in IRQ context).
     #[cfg(target_arch = "x86_64")]
     fn ecam_page_cached(&self) -> usize {
-        let key = self.bdf();
+        let key = self.ecam_key();
         ECAM_PAGES.try_lock().and_then(|g| g.iter().find(|(k, _)| *k == key).map(|&(_, v)| v)).unwrap_or(0)
     }
 
@@ -712,7 +771,7 @@ impl PciFunction {
         // x86_64: legacy for the first 256 bytes (always present; the path
         // every existing driver uses), ECAM above. aarch64: ECAM always.
         #[cfg(target_arch = "x86_64")]
-        if off < 0x100 { return self.legacy(off, size, write); }
+        if off < 0x100 && self.segment == 0 { return self.legacy(off, size, write); }
         #[cfg(target_arch = "aarch64")]
         if let Some(f) = cfg_backend() { return f(self.bus, self.dev, self.func, off, size, write); }
         // aarch64 maps only buses 0..=PCI_MAX_BUS of the ECAM window: a config access to a bus beyond it (a
