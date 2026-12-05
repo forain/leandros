@@ -1229,6 +1229,11 @@ def main():
             m4_share_dirs.add(d)
         m4_share_files.append(("/usr/share/vulkan/icd.d",
                                f"broadcom_icd.{arch}.json", _v3dv_json))
+        # v3d GL: 7680 px non-MSAA textures for cosmic-comp (blur at 3840x2160 asks for 4140x2460).
+        _drirc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "mesa", "data", "01-leandros-v3d.conf")
+        if os.path.isfile(_drirc):
+            m4_share_dirs.add("/usr/share/drirc.d")
+            m4_share_files.append(("/usr/share/drirc.d", "01-leandros-v3d.conf", os.path.normpath(_drirc)))
     elif os.environ.get("LEANDROS_BOARD") == "rpi5":
         print(f"⚠️  LEANDROS_BOARD=rpi5 but {gpu_stage} lacks libvulkan_broadcom.so + broadcom ICD json: "
               f"no Vulkan on the Pi (rebuild: ports/mesa/build-gpu-stack.sh aarch64)")
