@@ -1361,6 +1361,8 @@ for arch in "${ARCHS[@]}"; do
     phase create_disk_image create_disk_image "$arch" "$LIMINE_DIR"
     [[ "${KMOD_ONLY:-}" == "1" ]] && continue
     echo "💾 Creating populated F2FS images for $arch..."
+    # target dirs created by this build carry no stamp yet: they were linked with the current sysroot
+    python3 -I ./scripts/toolchain/sysroot_guard.py stamp "$arch" "$ROOT_DIR" || exit 1
     phase mkfs_f2fs_populated python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a
     # build. Created when missing (8 GiB sparse), replaced once when it is an

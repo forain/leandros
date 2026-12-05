@@ -9,6 +9,7 @@ the old binary (the aarch64 sshd of 2026-11-29 survived two later sysroot/toolch
   sysroot_guard.py hash <arch>      print the input hash
   sysroot_guard.py wipe <arch> [root]   drop every <crate>/target/<triple> whose stamp
                                         (.leandros-sysroot) differs, then write the stamp
+  sysroot_guard.py stamp <arch> [root]  stamp dirs without one (new this build)
   sysroot_guard.py check <binary>   exit 1 + message when the binary's target dir stamp differs
 
 stale_check.py imports stale(). Not stamped (never built through build-all) counts as stale.
@@ -100,6 +101,15 @@ def wipe(arch, repo=REPO):
     print("sysroot_guard %s: %s, %d target dir(s) wiped" % (arch, want, n))
 
 
+def stamp(arch, repo=REPO):
+    """Stamp target dirs that have none (created by this build, so linked with the current sysroot)."""
+    want = sysroot_hash(arch, repo)
+    for t in _triple_dirs(repo, arch):
+        sp = os.path.join(t, STAMP)
+        if not os.path.isfile(sp):
+            open(sp, "w").write(want + "\n")
+
+
 def stale(binpath):
     """None when fine or not a musl crate binary, else a message."""
     p = os.path.abspath(binpath)
@@ -126,6 +136,8 @@ if __name__ == "__main__":
         print(sysroot_hash(sys.argv[2]))
     elif c == "wipe":
         wipe(sys.argv[2], os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else REPO)
+    elif c == "stamp":
+        stamp(sys.argv[2], os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else REPO)
     elif c == "check":
         m = stale(sys.argv[2])
         if m:
