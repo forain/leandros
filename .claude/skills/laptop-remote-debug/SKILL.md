@@ -74,12 +74,19 @@ exactly which entry to pick.
 ## DRM-master tests (stopping the compositor)
 
 `i915test yt|ytb|ytc|ytcb` and similar need DRM master, so the compositor must
-be paused first. On the laptop (from lane ytiled):
+be gone first. On the laptop (from lanes ytiled and ccs):
 
 - The shell's `kill` builtin does not work there: always use `/bin/kill`.
-- Pause, do not kill: `/bin/kill -STOP <cosmic-comp pid> <greetd-session pid>`
-  (find them with `pgrep`; e.g. 20 and 556 on one boot). Killing makes init
-  respawn greetd. Run the test, then `/bin/kill -CONT` the same pids.
+- SIGSTOP of the compositor alone is NOT enough: a stopped cosmic-comp (and the
+  greeter and greetd above it) still holds DRM master, so the test cannot take it.
+  What works is to freeze init and then kill the holders:
+  1. `/bin/kill -STOP 20` (init, pid 20, so it does not respawn greetd);
+  2. `/bin/kill -KILL` the cosmic-comp, greeter and greetd pids (find them with
+     `pgrep`);
+  3. run the test;
+  4. `/bin/kill -CONT 20`.
+- Killing the holders without stopping init first makes init respawn greetd and
+  the greeter, which take DRM master again.
 - greetd's socket is `/run/user/990/greetd-<pid>.sock`: pass it to
   `greetd-login` as `GREETD_SOCK=...` to log the desktop in again when needed.
 - Boot the trial with `i915.kmscrc=1` to get the per-flip pipe CRC lines
