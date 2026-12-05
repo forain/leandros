@@ -436,7 +436,7 @@ pub struct JoinOpts {
     /// RSN IE put in message 2: the firmware's association request IE
     /// ("assoc_req_ies") when it reports one (auto/fw), or the IE we built.
     pub msg2ie: Msg2Ie,
-    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up.
+    /// WPA3 experiments (brcmfctl `sae=N`): 1 auth 0, 2 no mfp, 4 64-byte event_msgs, 8 wpa_auth SAE|PSK, 16 sae_password iovar, 32 no wpaie, 64 mfp 2 via down/up. PMKSA reuse only: 2048 keep SAE auth, 4096 also WLC_SET_WSEC_PMK with the PMK, 8192 also put the PMKID in the wpaie (the default leaves it out).
     pub sae: u32,
 }
 
@@ -549,7 +549,7 @@ impl JoinOpts {
                 ("akm", "2") => { self.akm = Some(2); true }
                 ("akm", "6") => { self.akm = Some(6); true }
                 ("akm", "8") => { self.akm = Some(8); true }
-                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 2048 => { self.sae = n; true } _ => false },
+                ("sae", n) => match n.parse::<u32>() { Ok(n) if n < 32768 => { self.sae = n; true } _ => false },
                 ("mfpc", "auto") => { self.mfpc = None; true }
                 ("mfpc", "0") => { self.mfpc = Some(false); true }
                 ("mfpc", "1") => { self.mfpc = Some(true); true }
@@ -825,6 +825,8 @@ pub struct Rx {
     pub if_events: u32,
     /// The last 16 events (type, status, reason).
     pub recent: VecDeque<(u32, u32, u32)>,
+    /// ESCAN_RESULT events seen since boot (kept out of `recent`).
+    pub escan_total: u32,
 }
 
 impl Rx {
@@ -833,7 +835,7 @@ impl Rx {
             escan_sync: 0, escan_active: false, escan_done: None, results: Vec::new(),
             joining: false, assoc_status: None, link_up: false, link_seen: false, keyed: false, sup_done: false,
             sup_max: 0, down: None, bssid: [0; 6], rx: VecDeque::new(), rx_dropped: 0, ext_auth_req: false, sae_join: false, stale_leave: false, ext_peer: [0; 6], auth_rx: VecDeque::new(), tx_status: Vec::new(), rx_frames: 0,
-            events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(),
+            events: 0, bad_events: 0, if_events: 0, recent: VecDeque::new(), escan_total: 0,
         }
     }
 
@@ -865,8 +867,10 @@ impl RxSink for Rx {
     fn on_event(&mut self, frame: &[u8]) {
         let e = match event::parse(frame) { Some(e) => e, None => { self.bad_events += 1; return; } };
         self.events += 1;
-        if self.recent.len() == 16 { self.recent.pop_front(); }
-        self.recent.push_back((e.event_type, e.status, e.reason));
+        if e.event_type == ev::ESCAN_RESULT { self.escan_total += 1; } else {
+            if self.recent.len() == 16 { self.recent.pop_front(); }
+            self.recent.push_back((e.event_type, e.status, e.reason));
+        }
         if e.event_type == ev::IF { self.if_events += 1; return; }
         if e.ifidx != 0 { return; }
         match e.event_type {
@@ -1355,7 +1359,10 @@ impl<F: Fwil> Brcmf<F> {
         let target = req.bssid.or_else(|| self.bss_for(req).map(|b| b.bssid));
         let cached = target.and_then(|t| self.pmksa.iter().find(|p| p.bssid == t).map(|p| (p.pmkid, p.pmk)));
         self.pmksa_used = None;
-        let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, cached.as_ref().map(|c| &c.0));
+        // The firmware adds the PMKID from its pmkid_info list to the association request itself;
+        // a second one from the wpaie makes the AP refuse it (Pi 5: SET_SSID status 1).
+        let want_id = cached.as_ref().filter(|_| self.opts.sae & 8192 != 0).map(|c| &c.0);
+        let ie = rsn_ie_build(0x000f_ac04, 8, RSN_CAP_MFPC | RSN_CAP_MFPR, want_id);
         if let (Some(c), Some(t)) = (cached.as_ref(), target) {
             self.pmksa_used = target;
             // The firmware reuses only a PMKID it was given (set_pmksa), so install it.
@@ -1389,7 +1396,21 @@ impl<F: Fwil> Brcmf<F> {
         }
         let wa = if x & 8 != 0 { WPA3_AUTH_SAE_PSK | WPA2_AUTH_PSK } else { WPA3_AUTH_SAE_PSK };
         self.set_sec(cmd::SET_WPA_AUTH, "WLC_SET_WPA_AUTH", "wpa_auth", wa)?;
-        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", if x & 1 != 0 { 0 } else { AUTH_SAE })?;
+        // A cached PMKSA is joined with open-system auth, as wpa_supplicant/Linux do (SAE
+        // auth would make the firmware wait for an exchange it has no PMKID path for).
+        let auth = if x & 1 != 0 || (self.pmksa_used.is_some() && x & 2048 == 0) { 0 } else { AUTH_SAE };
+        self.set_sec(cmd::SET_AUTH, "WLC_SET_AUTH", "auth", auth)?;
+        if x & 4096 != 0 {
+            if let Some(c) = cached.as_ref() {
+                // brcmf_wsec_pmk_le: key_len u16, flags u16 (0 = raw PMK), key[64]
+                let mut p = [0u8; PMK_STRUCT_LEN];
+                p[0..2].copy_from_slice(&32u16.to_le_bytes());
+                p[4..36].copy_from_slice(&c.1);
+                let r = self.fw.cmd_set(cmd::SET_WSEC_PMK, &p);
+                for b in p.iter_mut() { unsafe { core::ptr::write_volatile(b, 0) } }
+                let _ = self.step("WLC_SET_WSEC_PMK (cached SAE PMK)", r);
+            }
+        }
         self.set_sec(cmd::SET_WSEC, "WLC_SET_WSEC", "wsec", WSEC_AES)?;
         // MFP required; a firmware that refuses that value gets 1 (capable), then none:
         // the RSN IE we send still carries MFPC|MFPR.
@@ -1708,9 +1729,17 @@ impl<F: Fwil> Brcmf<F> {
         let keyed = req.key != Key::Open;
         self.rx.begin_join(keyed);
         self.rx.sae_join = matches!(req.key, Key::Sae(_));
+        let esc0 = self.rx.escan_total;
         let r = self.join_inner(&req, obs, timeout_ms);
         self.rx.joining = false;
         if r.is_err() { self.host = None; }
+        if let Err(JoinFail::Assoc { status, reason }) = &r {
+            // Diagnostics for a refused association (first join after boot): the last firmware
+            // events as type/status/reason, and whether the SAE exchange had completed.
+            let ev: Vec<alloc::string::String> = self.rx.recent.iter().map(|(t, s, r)| alloc::format!("{}/{}/{}", t, s, r)).collect();
+            self.log(&alloc::format!("join: association refused status={} reason={} sae_join={} pmksa={} escan_events={} events(type/status/reason)=[{}]",
+                status, reason, self.rx.sae_join, self.pmksa_used.is_some(), self.rx.escan_total - esc0, ev.join(" ")));
+        }
         if let (Err(JoinFail::Assoc { .. }), Some(b)) = (&r, self.pmksa_used) {
             // The firmware's PMKID association was refused: forget the PMKSA and join again with a
             // full SAE exchange (pmksa_used is cleared, so this recursion happens once).

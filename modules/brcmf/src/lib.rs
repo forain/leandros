@@ -133,6 +133,10 @@ pub mod wifi_frame;
 pub mod wifi_ht;
 #[path = "../../../drivers/src/wifi_crypto.rs"]
 pub mod wifi_crypto;
+#[path = "../../../drivers/src/wifi_sae.rs"]
+pub mod wifi_sae;
+#[path = "../../../drivers/src/iwl_sae.rs"]
+pub mod iwl_sae;
 #[path = "../../../drivers/src/brcmf/mod.rs"]
 pub mod brcmf;
 #[path = "../../../drivers/src/brcmf_boot.rs"]
