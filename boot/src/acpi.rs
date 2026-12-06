@@ -544,3 +544,24 @@ pub unsafe fn for_each_table(rsdp_phys: u64, hhdm_offset: u64, f: &mut dyn FnMut
         }
     }
 }
+
+/// Call `f(iommu_mmio_base, pci_segment)` for every AMD-Vi IOMMU an IVRS
+/// table lists: the IVHD blocks (types 0x10, 0x11, 0x40), whose layout is
+/// `type, flags, length u16, devid u16, cap offset u16, base u64, segment u16`
+/// (Linux drivers/iommu/amd/init.c `init_iommu_all`, `struct ivhd_header`).
+/// `ivrs` is the whole table, header included.
+pub fn ivrs_for_each_iommu(ivrs: &[u8], f: &mut dyn FnMut(u64, u16)) {
+    if ivrs.len() < 48 || &ivrs[0..4] != b"IVRS" { return; }
+    let len = (u32::from_le_bytes([ivrs[4], ivrs[5], ivrs[6], ivrs[7]]) as usize).min(ivrs.len());
+    let mut off = 48; // 36-byte header + IVinfo (4) + reserved (8)
+    while off + 4 <= len {
+        let elen = u16::from_le_bytes([ivrs[off + 2], ivrs[off + 3]]) as usize;
+        if elen < 4 || off + elen > len { break; }
+        if matches!(ivrs[off], 0x10 | 0x11 | 0x40) && elen >= 24 {
+            let b = &ivrs[off..];
+            let base = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            f(base, u16::from_le_bytes([b[16], b[17]]));
+        }
+        off += elen;
+    }
+}
