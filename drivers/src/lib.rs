@@ -249,6 +249,10 @@ pub mod rpi_mailbox;
 /// Pi 5 SoC housekeeping: RNG, firmware RTC, PM watchdog, thermal, ARM clock (lane pimisc).
 pub mod rpi_misc_logic;
 pub mod flush_logic;
+/// AMD FCH hardware watchdog (Linux sp5100_tco, EFCH-MMIO): register sequence + policy, host-testable (lane fchwdt).
+pub mod fch_wdt_logic;
+#[cfg(target_arch = "x86_64")]
+pub mod fch_wdt;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 pub mod rpi_misc;
 /// Shared BCM2712 PM block accessor (V3D power + watchdog/reset).

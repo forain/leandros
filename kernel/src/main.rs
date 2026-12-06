@@ -2155,6 +2155,8 @@ fn kfacil_init(hhdm_offset: u64) {
 fn fatal_begin() {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
+    #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::panic_begin();
 }
 
 /// After the fatal message is on serial: rpi5 resets the board after
