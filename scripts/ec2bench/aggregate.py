@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aggregate ec2bench raw.jsonl (+ boot.jsonl) into a markdown table.
 
-usage: aggregate.py raw.jsonl boot.jsonl <arch> <type>
+usage: aggregate.py raw.jsonl boot.jsonl <arch> <type> [brief]
 Per (benchmark, metric): median and interquartile range of the repetitions on
 AL2023 and on LeandrOS, and score = LeandrOS/AL2023 for throughput metrics or
 AL2023/LeandrOS for latency/time metrics (> 1.0: LeandrOS wins).
@@ -14,6 +14,20 @@ from collections import defaultdict
 HIGHER = ("gbit_per_s", "gb_per_s", "iops", "mb_per_s", "mpps", "rate_per_s")
 LOWER = ("ns_per", "us_per", "p50_us", "p99_us", "p999_us", "s_to_")
 SKIP = {"rep", "os", "case", "bench", "size", "n", "direct", "errno", "errors", "packets", "sent", "role", "type", "cpu_pct", "lost", "send_errors"}
+
+
+BRIEF = [
+    ("syscall_getppid", "ns_per_op"), ("ctxsw_pipe_pinned", "ns_per_switch"), ("ctxsw_pipe_unpinned", "ns_per_switch"),
+    ("futex_pingpong", "ns_per_roundtrip"), ("fork_exit_wait", "us_per_op"), ("fork_exec_wait", "us_per_op"),
+    ("mmap_munmap_4k", "ns_per_op"), ("page_fault", "ns_per_page"), ("clock_gettime_monotonic", "ns_per_call"),
+    ("clock_gettime_syscall", "ns_per_call"), ("sleep_overshoot_50us", "p50_us"), ("sleep_overshoot_1000us", "p99_us"),
+    ("memcpy_65536k", "gb_per_s"), ("stream_triad_1t", "gb_per_s"), ("stream_triad_2t", "gb_per_s"),
+    ("tcp_tx_P1", "gbit_per_s"), ("tcp_rx_P1", "gbit_per_s"), ("tcp_tx_P4", "gbit_per_s"),
+    ("udprr_64", "p50_us"), ("udprr_64", "p99_us"), ("tcprr_64", "p50_us"), ("tcprr_64", "p99_us"),
+    ("udp_tx", "mpps"), ("udp_rx", "mpps"),
+] + [(f"blk_{m}", k) for m, k in [
+    ("randread_4k_j1", "iops"), ("randread_4k_j1", "clat_p50_us"), ("randread_4k_j16", "iops"), ("randread_4k_j16", "clat_p50_us"),
+    ("randwrite_4k_j1", "iops"), ("randwrite_4k_j16", "iops"), ("seqread_128k_j4", "mb_per_s"), ("seqwrite_128k_j4", "mb_per_s")]]
 
 
 def quart(v):
@@ -61,7 +75,10 @@ def main():
             print(f"| {b['os']} ({b['role']}) | {b['s_to_running']} | {b['s_to_ssh_banner']} | {b['s_to_ssh_command']} |")
         print()
     print("| benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |\n|---|---|---|---|---|")
+    brief = len(sys.argv) > 5 and sys.argv[5] == "brief"
     for (name, k), per in sorted(data.items()):
+        if brief and (name.split("/")[-1], k) not in BRIEF:
+            continue
         cells, med = [], {}
         for os_ in ("al2023", "leandros"):
             v = per.get(os_)

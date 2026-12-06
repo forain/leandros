@@ -303,8 +303,10 @@ do_down() {
         local snap; snap="$(awsq snap-DRY ec2 describe-images --image-ids "$ami" --query 'Images[0].BlockDeviceMappings[0].Ebs.SnapshotId' --output text)"
         LEANDROS_EC2_REAL=1 EC2_AMI_ID="$ami" EC2_SNAPSHOT_ID="$snap" "$SCRIPT_DIR/../ec2-ami.sh" $( ((DRY)) && echo --dry-run ) teardown "$ARCH" >&2
     done
-    aws_ ec2 delete-placement-group --group-name "$PG"
-    aws_ ec2 revoke-security-group-ingress --group-id "$EC2_SG_ID" --protocol=-1 --source-group "$EC2_SG_ID" >/dev/null
+    if (( ! NOPEER )); then
+        aws_ ec2 delete-placement-group --group-name "$PG"
+        aws_ ec2 revoke-security-group-ingress --group-id "$EC2_SG_ID" --protocol=-1 --source-group "$EC2_SG_ID" >/dev/null
+    fi
     verify_clean
 }
 verify_clean() {

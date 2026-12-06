@@ -227,8 +227,6 @@ ami: ami-DRYRUN
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
 + aws ec2 delete-snapshot --region us-east-1 --snapshot-id snap-DRY
-+ aws ec2 delete-placement-group --group-name ec2bench-x86_64
-+ aws ec2 revoke-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY
 == verify: tagged leftovers (all must be empty)
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=instance-state-name\,Values=pending\,running\,stopping\,stopped\,shutting-down --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 describe-volumes --filters Name=tag:Project\,Values=leandros-test --query Volumes\[\].VolumeId --output text
@@ -465,8 +463,6 @@ ami: ami-DRYRUN
 + aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
 + aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
 + aws ec2 delete-snapshot --region us-east-1 --snapshot-id snap-DRY
-+ aws ec2 delete-placement-group --group-name ec2bench-aarch64
-+ aws ec2 revoke-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY
 == verify: tagged leftovers (all must be empty)
 + aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=instance-state-name\,Values=pending\,running\,stopping\,stopped\,shutting-down --query Reservations\[\].Instances\[\].InstanceId --output text
 + aws ec2 describe-volumes --filters Name=tag:Project\,Values=leandros-test --query Volumes\[\].VolumeId --output text
