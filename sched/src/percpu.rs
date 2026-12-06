@@ -51,6 +51,7 @@ impl core::fmt::Display for SchedStatsLine {
             l(&DEADLINE_PASS), l(&DEADLINE_SKIP), l(&DEADLINE_AGAIN),
             l(&PEXIT_FAST), l(&PEXIT_SLOW), l(&PEXIT_MISS),
             l(&SYNC_DEFER), l(&SYNC_DROP), l(&SYNC_FLUSH), l(&ZOMB_BLOCKED))?;
+        crate::fmt_ipi_sites(f)?;
         crate::slot::fmt_stats(f)
     }
 }
@@ -187,6 +188,26 @@ pub fn flush_sync_kick() {
         bump(&SYNC_FLUSH);
         crate::wake_up_an_idle_cpu();
     }
+}
+
+/// How long a task may have been on the CPU, at a syscall return, for its
+/// deferred kick to still be held back: a waker that has run this briefly since
+/// its dispatch is in a request/reply exchange (pipe, socket, futex, wait) and
+/// blocks next, so the wakee should not pay an IPI (two APIC exits on a VM, plus
+/// the target CPU's wake-up) for work this CPU runs itself in a few µs. A waker
+/// that has run longer pays at its next syscall return, as before. The 100 Hz
+/// tick bounds the deferral either way.
+const SYNC_GRACE_NS: u64 = 50_000;
+
+/// `flush_sync_kick` for the syscall-return site: honours `SYNC_GRACE_NS`.
+#[inline]
+pub fn flush_sync_kick_syscall() {
+    let me = unsafe { crate::cpu_id() };
+    if me >= MAX_CPUS { return; }
+    if SYNC_KICK[me].load(Ordering::Relaxed) == 0 { return; }
+    let since = crate::DISPATCH_NS[me].load(Ordering::Relaxed);
+    if unsafe { crate::arch_monotonic_ns() }.saturating_sub(since) < SYNC_GRACE_NS { return; }
+    flush_sync_kick();
 }
 
 /// The waker left the CPU Blocked: this CPU picks next, so a single deferred

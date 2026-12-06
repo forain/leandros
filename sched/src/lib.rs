@@ -506,8 +506,12 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
     // Keyed (lane panelwake): the WAIT park and the pidfd answer name these
     // objects by bits only (never refined) or by this exact key, so the key
     // reaches every real waiter and skips pollers that merely share the bit.
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent_tgid));
-    if is_process { request_poll_wake_key(poll_key(poll_class::PIDFD, pid)); }
+    // Immediate, not deferred to the tick (lane wakeup): the run queue is held
+    // here, so wake the parked waiter in this very hold. `place_woken` queues
+    // it (and kicks its CPU if idle) when the guard is released; deferring this
+    // to the 100 Hz tick made every fork+wait cost a full tick (9.8 ms).
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::WAIT, parent_tgid));
+    if is_process { rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::PIDFD, pid)); }
 }
 
 /// What a pidfd for process `tgid` reports: `(exited, reaped)`. Exited means
@@ -695,7 +699,7 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
 /// Send a settled process's SIGCHLD and wake its waiters (no locks held).
 fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
     let (parent, status, uid, exit_sig) = n;
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
+    wake_poll_key(poll_key(poll_class::WAIT, parent));
     wake_poll_key(poll_key(poll_class::PIDFD, tgid));
     // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
     // 0 for none at all.
@@ -995,6 +999,10 @@ fn current_block_reads() -> u64 {
     with_current_slot(|s| s.io_rd.load(Ordering::Relaxed)).unwrap_or(0)
 }
 
+/// `monotonic_ns` at which each CPU last dispatched a task (the sync-wake
+/// grace window of `percpu::flush_sync_kick_syscall` counts from it).
+pub(crate) static DISPATCH_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// A user task (one with an address space) is dispatched on `cpu` — the
 /// caller, from task context on `cpu`, is that task inside a syscall or
 /// fault, which leaves through a syscall return or a switch-out.
@@ -1102,12 +1110,58 @@ pub fn active_cpu_count() -> usize {
 /// Mark `cpu` as needing a reschedule and, if it is a remote CPU, kick it
 /// with a reschedule IPI so it acts on the flag promptly (an idle CPU is
 /// sitting in `hlt`/`wfi`; a busy one preempts at the IPI return path).
+#[track_caller]
 pub fn trigger_preempt(cpu: usize) {
     if cpu >= MAX_CPUS { return; }
     PREEMPT_NEEDED[cpu].store(true, Ordering::Release);
     if cpu != unsafe { cpu_id() } {
+        ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
     }
+}
+
+/// Resched IPIs by call site (the `#[track_caller]` chain of `trigger_preempt`
+/// / `wake_up_an_idle_cpu`): `/proc/rqhold` `ipi_sites`. Which wake path pays
+/// an IPI is what a VM-exit profile of a ping-pong cannot tell.
+const IPI_SITES: usize = 24;
+static IPI_SITE_LOC: [AtomicUsize; IPI_SITES] = [const { AtomicUsize::new(0) }; IPI_SITES];
+static IPI_SITE_N: [AtomicU64; IPI_SITES] = [const { AtomicU64::new(0) }; IPI_SITES];
+
+fn ipi_note(loc: &'static core::panic::Location<'static>) {
+    let a = loc as *const _ as usize;
+    for i in 0..IPI_SITES {
+        let cur = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if cur == a || (cur == 0 && IPI_SITE_LOC[i].compare_exchange(0, a, Ordering::Relaxed, Ordering::Relaxed)
+            .map_or_else(|c| c == a, |_| true)) {
+            IPI_SITE_N[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+pub fn fmt_ipi_sites(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(f, "\n# ipi_sites")?;
+    for i in 0..IPI_SITES {
+        let a = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if a == 0 { break; }
+        let loc = unsafe { &*(a as *const core::panic::Location<'static>) };
+        write!(f, " {}:{}={}", loc.file().rsplit('/').next().unwrap_or(""), loc.line(), IPI_SITE_N[i].load(Ordering::Relaxed))?;
+    }
+    Ok(())
+}
+
+/// Sync wake (lane wakeup): a user task in a syscall that has just made one
+/// task Ready in this RUN_QUEUE hold queues it on its own CPU, as futex wake
+/// does. The waker usually blocks next (pipe ping-pong, wait/exit, signal
+/// hand-off) and this CPU then picks the wakee directly: no idle-CPU kick,
+/// no steal, no IPI (each IPI is two APIC exits plus the target's wake-up on a
+/// VM). A waker that keeps running pays the kick deferred by
+/// `wake_up_an_idle_cpu_sync` at its syscall return, as before. Call under the
+/// RUN_QUEUE hold, before releasing it; task context only.
+#[inline]
+fn sync_flush(rq: &mut runqueue::RunQueue) {
+    let me = unsafe { cpu_id() };
+    if current_is_user_task(me) { rq.flush_woken_sync(Some(me)); }
 }
 
 /// Find an idle CPU and send it a reschedule IPI.  Called whenever new work
@@ -1124,6 +1178,7 @@ pub fn trigger_preempt(cpu: usize) {
 /// lands on an unused physical core before doubling up on the hyperthread
 /// sibling of a busy one — SMT siblings share execution resources, so two
 /// tasks on one core run slower than two tasks on two cores.
+#[track_caller]
 pub fn wake_up_an_idle_cpu() {
     let n = unsafe { arch_active_cpu_count() }.min(MAX_CPUS);
     if n <= 1 { return; }
@@ -1491,7 +1546,7 @@ fn reparent_children(dead_tgid: Pid) {
             EXIT_LOG.lock().for_each_pending(|rec| {
                 if rec.parent_tgid == dead_tgid { rec.parent_tgid = init; handed = true; }
             });
-            if handed { request_poll_wake_key(poll_key(poll_class::WAIT, init)); }
+            if handed { wake_poll_key_soon(poll_key(poll_class::WAIT, init)); }
         }
         let mut pdeath = [(0 as Pid, 0u8); BATCH];
         let mut npd = 0usize;
@@ -2201,8 +2256,13 @@ pub fn clock_ts() -> (i64, i64) {
 /// behaviour — a zeroed payload — is indistinguishable from a genuine
 /// `SI_USER` `kill()` and silently misreports every other origin.
 pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize {
-    let (ret, woke, resumed) = post_signal_thread(&mut RUN_QUEUE.lock(), pid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_thread(&mut rq, pid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
@@ -2532,8 +2592,13 @@ fn notify_continued(tgid: Pid, ppid: Pid, uid: u32) {
 /// until some thread unblocks it — again exactly POSIX.
 pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize {
     if signo == 0 || signo > 64 { return -22; }
-    let (ret, woke, resumed) = post_signal_process(&mut RUN_QUEUE.lock(), tgid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_process(&mut rq, tgid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // Wake any signalfd poller / sigwaiter in the target tgid (RUN_QUEUE
     // released above). Tagged, see `signal_wake_tag`.
@@ -4608,6 +4673,7 @@ pub fn wake_poll_tagged(tag: u64) {
         let mut rq = RUN_QUEUE.lock();
         gdwake::set_site(core::panic::Location::caller());
         let w = rq.unblock_port_tagged(POLL_WAIT_CHANNEL, tag);
+        if w == 1 { sync_flush(&mut rq); }
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
@@ -4615,7 +4681,7 @@ pub fn wake_poll_tagged(tag: u64) {
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
 }
 
 /// Keyed `wake_poll_tagged`: wake the pollers whose interest set names the
@@ -4627,6 +4693,7 @@ pub fn wake_poll_key(key: u64) {
         let mut rq = RUN_QUEUE.lock();
         gdwake::set_site(core::panic::Location::caller());
         let w = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, key);
+        if w == 1 { sync_flush(&mut rq); }
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
@@ -4634,7 +4701,16 @@ pub fn wake_poll_key(key: u64) {
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
+}
+
+/// Wake the pollers of `key` right now when RUN_QUEUE is free (bounded
+/// try-lock), and only fall back to the tick-paid `request_poll_wake_key` when
+/// it is contended. For wake sites that run with no lock held but must not
+/// block: a waiter must see its event at once, not at the next 100 Hz tick.
+#[track_caller]
+pub fn wake_poll_key_soon(key: u64) {
+    if !try_wake_poll_key(key) { request_poll_wake_key(key); }
 }
 
 /// Non-blocking `wake_poll_key` for IRQ / tick context; false = RUN_QUEUE was
@@ -8166,6 +8242,7 @@ fn scheduler_run_loop() -> ! {
             CURRENT_SLOT[id].store(idx, Ordering::Relaxed);
             IDLE_SINCE[id].store(0, Ordering::Relaxed);
             let dispatched_ns = unsafe { arch_monotonic_ns() };
+            DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
@@ -8523,15 +8600,15 @@ fn scheduler_run_loop() -> ! {
                     // Also when there is no notice (the parent ignores
                     // SIGCHLD, the exit was auto-reaped): its wait4 must
                     // look again.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                 }
                 if let Some((tgid, n)) = late_notice.take() {
                     // SIGCHLD needs task context (it takes RUN_QUEUE and may
                     // wake the parent's threads): a worker sends it. The wait
                     // channel is lock-free and goes now.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, n.0));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, n.0));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                     if let Some(wq) = workqueue::system() {
                         let _ = wq.queue_fn(move || send_group_exit_notice(tgid, n));
                     }
