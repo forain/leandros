@@ -7,8 +7,8 @@ ENA device (`1d0f:ec20`, device version 0.10) comes up with MSI-X (x86_64), DHCP
 (key for root and the login user, hostname `ip-<addr>`), ssh in, `nettest` 29/0 on x86_64, AENQ keep-alives
 every second, no drift of the guest clock against the host over 60+ s on both architectures. The ENA
 register, admin queue, CREATE_CQ/CREATE_SQ and AENQ layouts held; the first real run found two bugs (below).
-Still open: LLQ (the t3a and t4g nano types do not offer it, see below), aarch64 ITS MSI-X delivery on
-Graviton (no interrupt arrived: polled completions carry the traffic), real EBS beyond the first
+Still open: LLQ (the t3a and t4g nano types do not offer it, see below), aarch64 ITS interrupt delivery on
+Graviton (see "Graviton ITS investigation": no LPI ever reaches the guest; the boot-time INT selftest now turns the ITS off so the drivers poll), real EBS beyond the first
 instance, and PCI segments other than the first ECAM one. The design is in `orch/designs/design-ec2.md`.
 
 ## Real-instance results and ENA findings (2026-12-06)
@@ -32,6 +32,41 @@ instance, and PCI segments other than the first ECAM one. The design is in `orch
 * aarch64 (t4g.nano): ACPI-only boot works (MCFG ECAM, PSCI over HVC, GICv3 + ITS found, PL011 console as
   seen in the get-console-output), ENA works polled. The ITS MSI-X vectors are allocated but
   `/proc/net/nic` `irqs_*` stay 0.
+
+## Graviton ITS investigation (lane ec2its, 2026-12-06)
+
+Symptom: on t4g.nano the ENA MSI-X vectors are programmed (LPIs 8192/8193, DeviceID 0x28 = RID of 00:05.0,
+doorbell ITS+0x10040), every ITS command completes, but `/proc/interrupts` and `irqs_*` stay 0. Worse, the
+driver believed MSI-X was active, so the network daemon slept up to its 1 s safety timer between polls:
+**ping RTT 1000 ms, 50 KB/s download**.
+
+What the real instance shows (boot log `[ITS]`/`[IORT]` lines, `/proc/net/nic msix_dbg`):
+
+* GITS_TYPER 0x1ef71 is exactly the KVM vITS value (physical LPIs, 8-byte ITT entries, 16 ID bits, 16 DeviceID
+  bits, PTA 0). The MADT lists one ITS (id 0); the IORT has one PCI root complex with an identity mapping
+  0..0xFFFF straight to that ITS group (no SMMU hop), so DeviceID = RID is right. The parser now also follows
+  one SMMU hop, picks the MADT ITS whose id matches the IORT ITS group and dumps the IORT at boot.
+* GITS_BASER (64 KiB pages forced by the vITS, inner-shareable WB), CBASER, PROPBASER, PENDBASER all read back
+  as written; GICR_CTLR.EnableLPIs reads 1, GICD_CTLR 0x52 (ARE_NS, EnableGrp1NS, DS), ICC_PMR 0xF8 (5 priority
+  bits), IGRPEN1 1, RPR idle. The MSI-X table reads back the doorbell and EventID, vector unmasked, PBA clear.
+* The boot-time **ITS selftest** (`INT` for a scratch DeviceID/EventID/LPI, observed both in ICC_HPPIR1_EL1 with
+  the PPIs parked and as a real taken IRQ) never delivers on Graviton and always does on QEMU virt+ITS. The
+  `its.lab` matrix (43 variants: DeviceID 0x28/0/0xFFFF, EventID 0/1, INV/INVALL/none, priority, collection 1,
+  ITT size 4/7/10, MAPI, HPPIR and IRQ observation) delivers none; the `its.sweep` DeviceID sweep
+  (DeviceIDs 0..0x7FF, EventID 0/1, one LPI each) sees nothing from the ENA either. So this is not the DeviceID,
+  the doorbell address, cache maintenance or the ENA: no LPI reaches the guest CPU interface at all with this
+  programming. Root cause still open; the next experiment is booting Amazon Linux 2023 arm64 on a t4g and
+  comparing its ITS register programming and `/proc/interrupts` with ours.
+
+Result of the fix that is in: a failed selftest turns the ITS off (`[ITS] selftest failed: ITS not used`), so
+ENA and NVMe poll (`irq_mode: polled`). t4g.nano, same AMI otherwise: ping to 8.8.8.8 1000 ms -> 1-2 ms,
+HTTPS download of a 2.5 MB file 50 KB/s -> 43-54 MB/s, nettest 29 passed 0 failed. A two-instance iperf was
+not possible: the test security group only admits ssh from the operator address (the restricted IAM user
+cannot add a self-referencing rule).
+
+Knobs: `gic.its=0` (no ITS), `gic.its.force=1` (keep the ITS although the selftest fails), `its.lab=1` and
+`its.sweep=1` (diagnostics, switched on by `ec2=1`; the ITS is still turned off afterwards when the selftest
+failed). `a64itstest.py` checks the selftest, the sweep and net/NVMe MSI-X on QEMU.
 
 ## Building the image
 
