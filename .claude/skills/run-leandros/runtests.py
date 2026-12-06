@@ -348,6 +348,8 @@ SUITES = {
     "ffreq": [FFREQ_CHECK],
     "e2fs": [E2FS_CHECK],
     "devmem": ["/bin/devmemtest"],
+    # lane jobrepro: terminal job control alone (also part of regress).
+    "job": ["/bin/jobtest"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
@@ -468,7 +470,7 @@ SUITES = {
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
                 "host:kmodsuitetest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
-                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:reboottest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py",
+                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
                 "host:usbunplugtest.py", "host:f2fscptest.py", "host:powerctltest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
@@ -633,6 +635,10 @@ SUITES = {
     "f2fsgc": ["host:f2fsgctest.py"],
     "a64acpi": ["host:a64acpitest.py"],
     "blank": ["host:blanktest.py"],
+    # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
+    "taskmax": ["/bin/taskmaxtest"],
+    # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
+    "oomtest": ["/bin/oomtest"],
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -672,6 +678,8 @@ SUITES = {
     "pagecache-crash": ["host:pagecache-crashtest.py"],
     "powerctl": ["host:powerctltest.py"],
     "reboot": ["host:reboottest.py"],
+    # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
+    "wdt": ["host:wdttest.py"],
     "conloss": ["host:conlosstest.py"],
     "conlossnoise": ["host:conlossnoisetest.py"],
     "uartgap": ["host:uartgaptest.py"],
@@ -816,7 +824,7 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500,
+HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
@@ -1498,6 +1506,10 @@ def main(argv):
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
+    if "taskmax" in suites:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
+    if "oomtest" in suites:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:

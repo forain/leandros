@@ -73,7 +73,14 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCu
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
-    dst.regions.resize(src.regions.len(), None);
+    // Only as many slots as the parent really uses: its table is index-keyed and
+    // keeps its trailing holes after munmap churn (1500 joined threads left a
+    // 1 MiB table, copied into every child), and `AddressSpace::new` starts at
+    // 128 slots of 320 bytes (40 KiB) that a typical child never fills.
+    let used = src.regions.iter().rposition(|r| r.is_some()).map_or(0, |i| i + 1);
+    dst.regions = alloc::vec::Vec::new();
+    dst.regions.reserve_exact(used);
+    dst.regions.resize(used, None);
     CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0,
                   private_rw_pages: 0, new_root: new_page_table_root, steps: 0 }
 }
@@ -130,6 +137,22 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
     let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
+    // First step of a clone: close the holes in the parent's index-keyed table
+    // (stable, so order is kept) and size the child's to match. 1500 joined
+    // threads left ~3000 slots (1 MiB, 320 B each) for a handful of live VMAs, and
+    // every forked child copied the whole table. Nothing holds a slot index
+    // across this: the clone holds the address-space lock, siblings are
+    // quiesced, and `find_hint` re-checks what it names.
+    if c.steps == 0 && c.region == 0 && c.page == 0 {
+        let mut w = 0;
+        for r in 0..src.regions.len() {
+            if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
+        }
+        src.regions.truncate(w);
+        src.regions.shrink_to_fit();
+        c.dst.regions.truncate(w);
+        c.dst.regions.resize(w, None);
+    }
     if src.regions.len() != c.dst.regions.len() { return Err(()); }
     c.steps += 1;
     let src_root = src.root();

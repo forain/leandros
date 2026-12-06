@@ -23,6 +23,8 @@ use core::sync::atomic::Ordering;
 /// third terminal ("[SCHED] task table FULL") and its thread spawn failed.
 /// 512 -> 1024 (lane procpool, 2026-09-27): on x86_64/KVM Venus a cosmic-term
 /// runs ~18 threads over a ~220-thread session, so 512 filled at 16 terminals.
+/// 4096 -> 32768 (lane taskmax, 2026-12-06): a 32-core farm host (parallel builds,
+/// 10 concurrent QEMU guests, podman); see orch/designs/farmhost.md.
 /// 1024 -> 4096 (lane procmax, 2026-10-12): an in-guest parallel `cargo build`
 /// (cargo, its jobserver, N rustc with their own thread pools) on top of the
 /// desktop. Raising it is cheap only because nothing walks `0..MAX_TASKS` any
@@ -30,7 +32,7 @@ use core::sync::atomic::Ordering;
 /// the authoritative pid index, `min_vruntime` through the runnable hint set,
 /// and futex wakes through per-address buckets — so costs follow the live
 /// (or runnable) task count, not this constant.
-pub const MAX_TASKS: usize = 4096;
+pub const MAX_TASKS: usize = 32768;
 
 /// Processes (thread groups), as opposed to threads. The per-process tables in
 /// the servers and the kernel (vfs fd tables, net socket tables, tty termios and
@@ -40,7 +42,7 @@ pub const MAX_TASKS: usize = 4096;
 /// below MAX_TASKS because a process costs ~20 KiB of fd table in .bss while a
 /// thread costs a pointer here, and a desktop runs ~18 threads per process.
 /// 512 -> 2048 with MAX_TASKS (lane procmax).
-pub const MAX_PROCESSES: usize = 2048;
+pub const MAX_PROCESSES: usize = 16384;
 const _: () = assert!(MAX_PROCESSES <= MAX_TASKS);
 
 use alloc::boxed::Box;

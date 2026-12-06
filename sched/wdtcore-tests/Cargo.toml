@@ -1,0 +1,13 @@
+# Host unit tests for the /dev/watchdog state machine (sched/src/wdtcore.rs).
+#
+#   cd sched/wdtcore-tests && cargo test
+[package]
+name = "wdtcore-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

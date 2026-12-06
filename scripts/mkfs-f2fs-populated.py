@@ -486,7 +486,7 @@ def main():
         "pthreadtest", "timertest", "sigtest", "polltest", "fdmaxtest", "mqtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
-        "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "netcheck", "ec2init", "fsbench", "pcachetest",
+        "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
         "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "blkpgtest", "execdev", "chroottest", "nstest", "leakns", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "mnttest", "seccomptest", "bpftest", "preadtest", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
     ]
     for b in bins:
@@ -1977,6 +1977,16 @@ def main():
     p = f"userland/procmax/target/{_musl_triple}/release/procmax"
     if os.path.exists(p):
         bin_files.append(("procmax", p, 0o100755))
+
+    # taskmaxtest: limits beyond the old desktop sizes (threads, processes, loops, mounts, ptys).
+    p = f"userland/taskmaxtest/target/{_musl_triple}/release/taskmaxtest"
+    if os.path.exists(p):
+        bin_files.append(("taskmaxtest", p, 0o100755))
+
+    # oomtest: memory exhaustion (fork bomb, mmap hog, thread bomb) must not panic the kernel.
+    p = f"userland/oomtest/target/{_musl_triple}/release/oomtest"
+    if os.path.exists(p):
+        bin_files.append(("oomtest", p, 0o100755))
 
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its

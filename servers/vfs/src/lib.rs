@@ -1833,6 +1833,8 @@ pub enum VnodeKind {
     DevFull,
     /// /dev/mem (1:1) — physical memory, STRICT_DEVMEM: non-RAM only, CAP_SYS_RAWIO at open.
     DevMem { pos: u64 },
+    /// /dev/watchdog (10:130): the Linux watchdog uapi, state in `sched::wdtdev`; the last close of the description releases it.
+    DevWatchdog,
     /// One end of a pipe.
     Pipe { ring: usize, is_write: bool },
     /// One end of a pseudo-terminal pair (`/dev/ptmx` or `/dev/pts/N`).
@@ -2371,7 +2373,7 @@ pub fn fd_epoll_eperm(pid: u32, fd: usize) -> bool {
         }
     };
     match kind {
-        VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
+        VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => true,
         VnodeKind::RamFile { is_dir, .. } => is_dir,
         VnodeKind::TmpFile { idx, .. } => {
@@ -2700,7 +2702,7 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
-const MAX_MOUNTS: usize = 8;
+const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -3018,7 +3020,7 @@ pub const PIPE_BUF: usize = 4096;
 // grows one ring at a time, and a ring's 16 KiB buffer exists only while the
 // pipe has an end open, so the cost is the pipes in use. The cap bounds
 // what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
-const MAX_PIPES:      usize = 16384;
+const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
 struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
@@ -4480,6 +4482,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/dev/mem",     data: b"" },
     RamEntry { path: b"/dev/urandom", data: b"" },
     RamEntry { path: b"/dev/random",  data: b"" },
+    RamEntry { path: b"/dev/watchdog", data: b"" },
+    RamEntry { path: b"/dev/watchdog0", data: b"" },
     RamEntry { path: b"/dev/stdin",   data: b"" },
     RamEntry { path: b"/dev/stdout",  data: b"" },
     RamEntry { path: b"/dev/stderr",  data: b"" },
@@ -4585,7 +4589,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_default", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_default", data: b"8192\n" },
-    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
+    RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
@@ -4596,7 +4601,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/cap_last_cap", data: b"40\n" },
     // Supplementary-group limit (sched::task::NGROUPS_MAX, asserted below).
     RamEntry { path: b"/proc/sys/kernel/ngroups_max", data: b"32\n" },
-    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/net/core/rmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/core/wmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_forward", data: b"0\n" },
@@ -4643,7 +4648,7 @@ static RAMFS: &[RamEntry] = &[
 ];
 const _: () = assert!(sched::caps::CAP_LAST == 40, "update /proc/sys/kernel/cap_last_cap");
 const _: () = assert!(sched::task::NGROUPS_MAX == 32, "update /proc/sys/kernel/ngroups_max");
-const _: () = assert!(sched::runqueue::MAX_TASKS == 4096, "update /proc/sys/kernel/threads-max");
+const _: () = assert!(sched::runqueue::MAX_TASKS == 32768, "update /proc/sys/kernel/threads-max");
 
 /// Known directories for getdents64.
 static RAMFS_DIRS: &[&[u8]] = &[
@@ -6525,6 +6530,7 @@ fn tmp_fdref_inc(kind: &VnodeKind) {
         VnodeKind::BlockDev { dev, .. } => {
             if let Some(c) = BLK_FDREFS.get(dev as usize) { c.fetch_add(1, atomic::Ordering::AcqRel); }
         }
+        VnodeKind::DevWatchdog => { WDT_FDREFS.fetch_add(1, atomic::Ordering::AcqRel); }
         _ => {}
     }
 }
@@ -6545,7 +6551,42 @@ fn tmp_fdref_dec(kind: &VnodeKind) {
                                        |n| Some(n.saturating_sub(1)));
             }
         }
+        // The last descriptor on /dev/watchdog (close, exit, dup2 over it): release the device.
+        VnodeKind::DevWatchdog => {
+            if WDT_FDREFS.fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
+                                       |n| Some(n.saturating_sub(1))) == Ok(1) {
+                sched::wdtdev::release();
+            }
+        }
         _ => {}
+    }
+}
+
+/// Descriptors (fd-table entries and queued SCM_RIGHTS copies) on /dev/watchdog.
+static WDT_FDREFS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+
+/// Linux watchdog uapi ioctls on /dev/watchdog (include/uapi/linux/watchdog.h).
+fn wdt_ioctl(cmd: usize, arg: usize) -> Message {
+    use sched::wdtdev as w;
+    let put = |v: i32| if sched::uaccess::write_user(arg, v) { ok_reply() } else { err_reply(-14) };
+    match cmd as u32 {
+        w::WDIOC_GETSUPPORT => {
+            let info = w::support(w::identity());
+            if sched::uaccess::write_user(arg, info) { ok_reply() } else { err_reply(-14) }
+        }
+        w::WDIOC_GETSTATUS | w::WDIOC_GETBOOTSTATUS => put(0),
+        w::WDIOC_KEEPALIVE => { w::keepalive(); ok_reply() }
+        w::WDIOC_SETTIMEOUT => {
+            let Some(v) = sched::uaccess::read_user::<i32>(arg) else { return err_reply(-14) };
+            match w::set_timeout(v) { Ok(t) => put(t as i32), Err(e) => err_reply(-e) }
+        }
+        w::WDIOC_GETTIMEOUT => put(w::get_timeout() as i32),
+        w::WDIOC_GETTIMELEFT => put(w::time_left() as i32),
+        w::WDIOC_SETOPTIONS => {
+            let Some(v) = sched::uaccess::read_user::<i32>(arg) else { return err_reply(-14) };
+            match w::options(v) { Ok(()) => ok_reply(), Err(e) => err_reply(-e) }
+        }
+        _ => err_reply(-25), // ENOTTY
     }
 }
 
@@ -6567,7 +6608,7 @@ fn tmp_fd_open(idx: usize) -> bool {
 /// Take an in-flight reference if `kind` is a tmpfs fd. No-op otherwise.
 fn tmp_inflight_inc(kind: &VnodeKind) {
     // A queued copy is one more reference (same counters as fd-table entries).
-    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. }) { tmp_fdref_inc(kind); }
+    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog) { tmp_fdref_inc(kind); }
     if let VnodeKind::TmpFile { idx, .. } = *kind {
         if idx < MAX_TMP_FILES {
             let mut f = TMP_INFLIGHT.lock();
@@ -6582,7 +6623,7 @@ fn tmp_inflight_inc(kind: &VnodeKind) {
 /// must run *after* the descriptor is installed in the receiver's table, so the
 /// slot is never unreferenced for even an instant.
 fn tmp_inflight_dec(kind: &VnodeKind) {
-    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. }) { tmp_fdref_dec(kind); }
+    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog) { tmp_fdref_dec(kind); }
     if let VnodeKind::TmpFile { idx, .. } = *kind {
         if idx < MAX_TMP_FILES {
             let mut f = TMP_INFLIGHT.lock();
@@ -7303,7 +7344,11 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
-    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
+    w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
+    w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
+    w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
     let (hits, fills, reclaimed) = mm::pagecache::legacy_stats();
     w.s("\npagecache_pages "); w.i(mm::pagecache::cached_pages() as isize);
@@ -9899,6 +9944,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             VnodeKind::DevMem { pos: 0 }
         } else if lookup_path == b"/dev/urandom" || lookup_path == b"/dev/random" {
             VnodeKind::DevUrandom
+        } else if lookup_path == b"/dev/watchdog" || lookup_path == b"/dev/watchdog0" {
+            // Linux: root-only (0600). One opener (EBUSY); opening starts the watchdog.
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return err_reply(-13); }
+            if let Err(e) = sched::wdtdev::open() { return err_reply(-e); }
+            VnodeKind::DevWatchdog
         } else if lookup_path == b"/dev/stdin" {
             VnodeKind::DevStdio { target_fd: 0 }
         } else if lookup_path == b"/dev/stdout" {
@@ -10891,6 +10941,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
             if r > 0 { *pos += r as u64; }
             if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
         }
+        VnodeKind::DevWatchdog => err_reply(-22), // Linux watchdog_dev has no read(2)
         VnodeKind::DevUrandom => {
             // /dev/urandom and /dev/random: the kernel CSPRNG, the same one
             // getrandom(2) uses (sched::random). Never blocks — it is seeded
@@ -11298,6 +11349,26 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
         }
         VnodeKind::DevUrandom | VnodeKind::DevNull | VnodeKind::DevZero =>
             val_reply(count as u64),
+        // Any write is a keepalive; a 'V' in it arms the magic close (softdog's expect_close).
+        VnodeKind::DevWatchdog => {
+            drop(tbls);
+            if count == 0 { return val_reply(0); }
+            let n = count.min(4096);
+            let mut chunk = [0u8; 256];
+            let (mut done, mut magic) = (0usize, false);
+            while done < n {
+                let k = (n - done).min(chunk.len());
+                if unsafe { sched::uaccess::copy_from_user(chunk.as_mut_ptr(), buf as usize + done, k) } != 0 {
+                    if done == 0 { return err_reply(-14); }
+                    break;
+                }
+                if chunk[..k].contains(&b'V') { magic = true; }
+                done += k;
+            }
+            // `magic` = a 'V' anywhere in what was copied; feed it as one write.
+            sched::wdtdev::write(if magic { b"V" } else { b"\0" });
+            val_reply(count as u64)
+        }
         // fanotify permission verdict: struct fanotify_response { s32 fd; u32 response }.
         VnodeKind::Inotify { inst } if inotify::is_perm_group(*inst) => {
             let inst = *inst;
@@ -13569,13 +13640,15 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         for (n, &alive) in live.iter().enumerate() {
             if !alive { continue; }
             if virtual_idx >= pos {
-                // Two decimal digits cover MAX_PTYS with room to spare.
-                let mut name = [0u8; 3];
-                let nlen = if n < 10 {
-                    name[0] = b'0' + n as u8; 1
-                } else {
-                    name[0] = b'0' + (n / 10) as u8; name[1] = b'0' + (n % 10) as u8; 2
-                };
+                // Up to four decimal digits (MAX_PTYS is 4096).
+                let mut name = [0u8; 4];
+                let mut nlen = 0;
+                {
+                    let mut dg = [0u8; 4];
+                    let (mut v, mut k) = (n, 0);
+                    loop { dg[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+                    while k > 0 { k -= 1; name[nlen] = dg[k]; nlen += 1; }
+                }
                 if let Some(r) = write_dirent(buf, off, count, pty_ino(n as u16, false),
                                               &name[..nlen], 2 /* DT_CHR */) {
                     off += r; pos += 1;
@@ -15106,6 +15179,11 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         return reply;
     }
 
+    if let VnodeKind::DevWatchdog = tbl.fds[fd].kind {
+        drop(tbls);
+        return wdt_ioctl(cmd, arg);
+    }
+
     if cmd == FBIOGET_VSCREENINFO {
         if let VnodeKind::DevFb { .. } = &tbl.fds[fd].kind {
             let width  = FB_WIDTH.load(atomic::Ordering::SeqCst);
@@ -15236,7 +15314,7 @@ fn poll_vnode_foreign(kind: &VnodeKind) -> bool {
         | VnodeKind::DynamicDevice { .. }
         // The static kinds (`static_poll_tag`): no producer at all.
         | VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
-        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. })
 }
 
@@ -15318,7 +15396,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
              sched::poll_tag(sched::poll_class::PTY, p as u32))
         }
         VnodeKind::RamFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }
-        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
         | VnodeKind::BlockDev { .. } | VnodeKind::SysBlock { .. } => {
             // Always ready and never changing: a poller parks on these only
             // under EPOLLET after the first edge, or for bits they never
@@ -18279,6 +18357,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom
         | VnodeKind::DevFb { .. } => (S_IFCHR | 0o666, 0, 0),
         VnodeKind::DevMem { .. } => (S_IFCHR | 0o640, 0, 0),
+        VnodeKind::DevWatchdog => (S_IFCHR | 0o600, 0, 0),
         // DynamicDevice is handled by the early return above (it needs st_rdev);
         // this arm exists only for match exhaustiveness.
         VnodeKind::DynamicDevice { .. } => return err_reply(-9),
@@ -18376,6 +18455,7 @@ fn char_dev_rdev(kind: &VnodeKind) -> u64 {
         VnodeKind::DevZero => makedev(1, 5),
         VnodeKind::DevFull => makedev(1, 7),
         VnodeKind::DevMem { .. } => makedev(1, 1),
+        VnodeKind::DevWatchdog => makedev(10, 130),
         VnodeKind::DevUrandom => makedev(1, 9),
         VnodeKind::DevFb { .. } => makedev(29, 0),
         _ => 0,
@@ -18394,6 +18474,7 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
         b"/dev/zero" => makedev(1, 5),
         b"/dev/full" => makedev(1, 7),
         b"/dev/mem" => makedev(1, 1),
+        b"/dev/watchdog" | b"/dev/watchdog0" => makedev(10, 130),
         b"/dev/random" => makedev(1, 8),
         b"/dev/urandom" => makedev(1, 9),
         b"/dev/tty" => makedev(5, 0),
@@ -18577,6 +18658,10 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
         if lookup_path == b"/dev/null" || lookup_path == b"/dev/zero" || lookup_path == b"/dev/full" || lookup_path == b"/dev/urandom"
            || lookup_path == b"/dev/random" {
             write_stat_full_rdev(stat_ptr, 0o020666, 1, 0, 2, 0, 0, dev_node_rdev(lookup_path));
+            return ok_reply();
+        }
+        if lookup_path == b"/dev/watchdog" || lookup_path == b"/dev/watchdog0" {
+            write_stat_full_rdev(stat_ptr, 0o020600, 1, 0, 2, 0, 0, dev_node_rdev(lookup_path));
             return ok_reply();
         }
         if lookup_path == b"/dev/mem" {
@@ -18800,6 +18885,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
             VnodeKind::DevZero => FdInfo::Static(b"/dev/zero"),
             VnodeKind::DevFull => FdInfo::Static(b"/dev/full"),
             VnodeKind::DevMem { .. } => FdInfo::Static(b"/dev/mem"),
+            VnodeKind::DevWatchdog => FdInfo::Static(b"/dev/watchdog"),
             VnodeKind::Pipe { ring, .. } => FdInfo::Pipe(*ring),
             // ptsname(3) in some libcs is a readlink of /proc/self/fd/N on the
             // *master*, and ttyname(3) on the slave is the same readlink — so

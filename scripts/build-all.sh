@@ -983,6 +983,22 @@ build_procmax() {
     "$ROOT_DIR/userland/procmax/build.sh" "$arch"
 }
 
+# Function to build taskmaxtest -- kernel limits past the old desktop sizes
+# (userland/taskmaxtest). Same shape as procmax.
+build_taskmaxtest() {
+    local arch="$1"
+    echo "Building $arch taskmaxtest..."
+    "$ROOT_DIR/userland/taskmaxtest/build.sh" "$arch"
+}
+
+# Function to build oomtest -- memory exhaustion must not panic the kernel
+# (userland/oomtest). Same shape as taskmaxtest.
+build_oomtest() {
+    local arch="$1"
+    echo "Building $arch oomtest..."
+    "$ROOT_DIR/userland/oomtest/build.sh" "$arch"
+}
+
 # Function to build greetd-login -- start a desktop session from a root
 # shell over greetd IPC (userland/greetdlogin). Same shape as procmax.
 build_greetdlogin() {
@@ -1309,6 +1325,8 @@ for arch in "${ARCHS[@]}"; do
     phase build_schedstress build_schedstress "$arch"
     phase build_nmtest build_nmtest "$arch"
     phase build_procmax build_procmax "$arch"
+    phase build_taskmaxtest build_taskmaxtest "$arch"
+    phase build_oomtest build_oomtest "$arch"
     phase build_blanktest build_blanktest "$arch"
     phase build_mintest build_mintest "$arch"
     phase build_greetdlogin build_greetdlogin "$arch"

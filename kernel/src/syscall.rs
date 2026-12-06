@@ -2201,6 +2201,14 @@ fn dispatch_inner(
 ) -> isize {
     let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
+    // Calls that make the kernel allocate on a user's behalf without bound
+    // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
+    // reserve is left, instead of draining it: the kernel heap cannot fail soft.
+    if matches!(number, PIPE | PIPE2 | SOCKET | SOCKETPAIR | EVENTFD2 | EPOLL_CREATE1
+                      | INOTIFY_INIT1 | FANOTIFY_INIT | MEMFD_CREATE | TIMERFD_CREATE | SIGNALFD4)
+        && mm::buddy::below_reserve(0) {
+        return enomem_site("syscall/below-reserve");
+    }
     match number {
         // ── Leandros-private IPC syscalls ───────────────────────────────────────
         SYS_IPC_SEND => sys_send(a0, a1, a2),
@@ -13673,6 +13681,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 return vfs_reply_val(&vfs::handle(&msg, pid));
             }
         }
+    }
+
+    // /dev/watchdog ('W', include/uapi/linux/watchdog.h): answered by the VFS, only on its own fd kind.
+    if ioctl_type == 0x57 && matches!(vfs::vfs_get_node_kind(pid, fd), Some(vfs::VnodeKind::DevWatchdog)) {
+        let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+        return vfs_reply_val(&vfs::handle(&msg, pid));
     }
 
     if cmd == FIONREAD || cmd == FBIOGET_VSCREENINFO ||
