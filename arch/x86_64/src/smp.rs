@@ -434,6 +434,7 @@ pub unsafe extern "C" fn sched_ap_entry() -> ! {
     // Before ACTIVE_CPUS: the BSP waits for it, so the APs' boot lines
     // come out one at a time.
     super::cpufreq::init_cpu(arch_cpu_id());
+    super::svm::init_cpu(arch_cpu_id());
 
     ACTIVE_CPUS.fetch_add(1, Ordering::AcqRel);
 

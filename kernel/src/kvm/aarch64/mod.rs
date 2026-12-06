@@ -75,6 +75,8 @@ fn gicv2_discover() {
 }
 
 /// /dev/kvm exists only on a VHE host (kernel at EL2, E2H=1).
+/// Nothing to report before the host check on arm64.
+pub(super) fn early() {}
 pub(super) fn host_ready() -> bool { arch_aarch64::hyp::vhe() }
 
 pub(super) fn install_backends() {

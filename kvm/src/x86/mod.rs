@@ -1,0 +1,9 @@
+//! x86 (AMD SVM) pure logic: VMCB layout, intercepts, exit codes, event injection codecs, segment
+//! conversion, XSAVE UABI, SVM feature parsing. No hardware access; host-tested.
+//! Source of truth: AMD APM Vol. 2 ch. 15 and appendix B "Layout of VMCB".
+pub mod abi;
+pub mod caps;
+pub mod events;
+pub mod seg;
+pub mod vmcb;
+pub mod xsave;

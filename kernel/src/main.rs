@@ -1665,6 +1665,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         let k = |n: &str| cmdline_knob(n).and_then(parse_num);
         arch_x86_64::cpufreq::configure(k("cpu.pstate"), k("cpu.hwp"), k("cpu.turbo"), k("cpu.perf"), k("cpu.epp"));
         arch_x86_64::cpufreq::set_msrtest(k("cpu.msrtest").unwrap_or(0) != 0);
+        // `svm.probe=0`: skip the AMD SVM probe and per-CPU enable self-test.
+        arch_x86_64::svm::configure(k("svm.probe"));
     }
     if boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "idmap=off")) { sched::ns::set_idmap_off(); }
     if boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "pidns.zaptest=1")) { sched::pidns::set_zaptest(); }

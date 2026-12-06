@@ -109,6 +109,7 @@ pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 {
 /// Boot: /dev/kvm exists only where the backend says the host can run guests (aarch64: a VHE host,
 /// kernel at EL2 with E2H=1; x86: not yet).
 pub(crate) fn init() {
+    archm::early();
     if !archm::host_ready() { return; }
     let Some(port) = ipc::port::create(0) else { return };
     if !ipc::port::register_kernel_handler(port, dev::handle) { return; }

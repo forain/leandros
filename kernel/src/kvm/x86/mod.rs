@@ -17,6 +17,28 @@ pub struct RunState { pub total_exits: u64 }
 /// This backend cannot create VMs yet: KVM_CREATE_VM answers ENODEV.
 pub(super) const HAS_VM: bool = false;
 
+/// Boot report of the SVM probe (arch_x86_64::svm ran on every CPU already): the parsed capabilities of
+/// the BSP and the per-CPU enable self-test result. Silent without SVM (Intel, TCG).
+pub(super) fn early() {
+    use ::kvm::x86::caps::{SvmCaps, SvmRaw, SvmUnavail};
+    let r = arch_x86_64::svm::raw();
+    if r.ext1_ecx & (1 << 2) == 0 { return; }
+    let raw = SvmRaw { max_ext_leaf: r.max_ext_leaf, ext1_ecx: r.ext1_ecx, eax: r.eax, ebx: r.ebx, edx: r.edx, vm_cr: r.vm_cr };
+    match SvmCaps::parse(&raw) {
+        Ok(c) => {
+            let mut s = alloc::string::String::new();
+            for n in c.names() { s.push(' '); s.push_str(n); }
+            let (ok, bad) = arch_x86_64::svm::selftest_counts();
+            serial_print_str(&alloc::format!(
+                "[KVM] SVM rev {} asids {} (guest 1..{}) features {:#010x}:{}\n[KVM] SVM per-CPU enable: {} ok, {} failed\n",
+                c.revision, c.nasid, c.max_guest_asid(), c.features, s, ok, bad));
+        }
+        Err(SvmUnavail::DisabledByFirmware { locked }) =>
+            serial_print_str(&alloc::format!("[KVM] SVM disabled by firmware (VM_CR.SVMDIS, locked={})\n", locked)),
+        Err(e) => serial_print_str(&alloc::format!("[KVM] SVM unusable: {:?}\n", e)),
+    }
+}
+
 pub(super) fn host_ready() -> bool { false }
 pub(super) fn install_backends() {}
 pub(super) fn post_init() {}
