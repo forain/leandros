@@ -14,7 +14,7 @@ pub struct VmArch {
 }
 
 impl VmArch {
-    pub(in super::super) fn new(s2: &Stage2<vm::KFrames>) -> VmArch {
+    pub(in super::super) fn new(s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
         // Linux: no VMID is taken at creation. Each vCPU entry takes one from the current
         // generation (`vmid_enter`); running out rolls the generation over with a full TLB
         // flush, so any number of VMs can exist.

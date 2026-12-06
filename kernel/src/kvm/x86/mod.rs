@@ -2,12 +2,24 @@
 //! never "ready", so /dev/kvm is not registered (open = ENOENT) and KVM_CREATE_VM can not be reached
 //! (it answers ENODEV if it ever is). Nothing here runs at boot on x86.
 use super::*;
-use ::kvm::s2::Stage2;
+use ::kvm::s2::{Npf, Npt4, Stage2};
+use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
+
+/// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves, GPAs capped at 48 bits.
+pub type S2Fmt = Npt4;
 
 /// Per-VM architecture state (filled in by the svm lanes).
-pub struct VmArch;
+pub struct VmArch {
+    /// NPT flush generation (`kvm::x86::flush`): bumped by every table write that removes or
+    /// downgrades a mapping; the run loop calls `flush_enter`/`flush_exit` around VMRUN.
+    pub flush_gen: FlushGen,
+    /// Indexed by vCPU id.
+    pub flush: [VcpuFlush; KVM_MAX_VCPUS as usize],
+}
 impl VmArch {
-    pub(super) fn new(_s2: &Stage2<vm::KFrames>) -> VmArch { VmArch }
+    pub(super) fn new(_s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
+        VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize] }
+    }
 }
 
 /// Per-vCPU run-loop state (filled in by the svm lanes).
@@ -49,8 +61,30 @@ pub(super) fn sync_icache() {}
 pub(super) fn is_gicv_pa(_pa: u64) -> bool { false }
 
 impl Vm {
-    pub(super) fn tlb_ipa(&self, _page: u64) {}
-    pub(super) fn tlb_range(&self, _ipa: u64, _len: u64) {}
+    /// Right before VMRUN of vCPU `id` (interrupts off): true = set the VMCB TLB_CONTROL flush
+    /// (the guest's ASID) for this entry.
+    pub fn flush_enter(&self, id: usize) -> bool { self.arch.flush[id].enter(&self.arch.flush_gen) }
+    /// After #VMEXIT of vCPU `id`.
+    pub fn flush_exit(&self, id: usize) { self.arch.flush[id].exit(); }
+
+    /// NPT flush after table writes that removed or downgraded mappings: generation + kick + wait.
+    /// Returns once no vCPU can still use an old translation, so the caller may unpin frames.
+    /// A nested translation is cached by (ASID, GPA): the whole guest is flushed on the next entry
+    /// (no per-GPA INVLPGA for nested entries), which is also why range and page share this.
+    fn npt_flush(&self) {
+        let vcpus: Vec<Option<Arc<Vcpu>>> = (0..KVM_MAX_VCPUS as usize).map(|i| self.vcpu(i)).collect();
+        let flush: Vec<&VcpuFlush> = self.arch.flush.iter().collect();
+        flush_all(&self.arch.flush_gen, &flush, |i| { if let Some(v) = &vcpus[i] { (kick_fn())(v); } }, core::hint::spin_loop);
+    }
+    pub(super) fn tlb_ipa(&self, _page: u64) { self.npt_flush(); }
+    pub(super) fn tlb_range(&self, _ipa: u64, _len: u64) { self.npt_flush(); }
+
+    /// #NPF (exit 0x400): EXITINFO1/EXITINFO2 -> the shared fault path (memslots, read-only slots,
+    /// dirty logging, pinning). `Err(NoSlot | ReadOnly)` = MMIO exit to userspace.
+    pub fn npf(&self, v: Option<&Vcpu>, info1: u64, info2: u64) -> Result<(), memslot::FaultErr> {
+        let n = Npf::decode(info1, info2);
+        self.fault(v, n.gpa, n.write, n.exec, n.s1ptw())
+    }
     pub(super) fn arch_release(&mut self) {}
     // MTE is an arm64 feature: never enabled here.
     pub fn mte(&self) -> bool { false }

@@ -3,6 +3,7 @@
 use super::*;
 
 mod arch;
+pub type S2Fmt = ::kvm::s2::Arm64S2;
 mod kick;
 mod mte;
 mod run;
