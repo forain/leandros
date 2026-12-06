@@ -394,7 +394,8 @@ const PIPE_CRC_RES_A: u32 = 0x60060;
 /// Pipe B/C (`pipe` 1/2) CRC after a flip of the `xtb` test framebuffers
 /// (3840x2168, or 2176 for Y tiles, taller than any mode, so the compositor's are never logged).
 pub(super) fn crc_log_ext(pipe: u32, token: u32, tiled: hw::Tiling, w: u32, h: u32, pitch: u32) {
-    if !CRC_ON.load(Ordering::Relaxed) || w != 3840 || (h != 2168 && h != 2176) { return; }
+    if !CRC_ON.load(Ordering::Relaxed) { return; }
+    if w != 3840 || (h != 2168 && h != 2176) { crc_real(pipe, token, tiled, w, h, pitch); return; }
     let m = mmio();
     let o = 0x1000 * pipe;
     m.w(PIPE_CRC_CTL_A + o, 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);
@@ -402,6 +403,32 @@ pub(super) fn crc_log_ext(pipe: u32, token: u32, tiled: hw::Tiling, w: u32, h: u
     let v: [u32; 6] = core::array::from_fn(|i| m.r(PIPE_CRC_RES_A + o + 4 * i as u32));
     ilog!("kms: crc pipe {} fb {} tiling={:?} {}x{} pitch {}: CTL 0x{:08x} RES {:08x?}",
           ['A', 'B', 'C'][pipe as usize], token, tiled, w, h, pitch, m.r(PIPE_CRC_CTL_A + o), v);
+}
+
+/// Rate-limited CRC of a real (compositor) framebuffer: measured at most once
+/// per second per pipe (the 60 ms wait must not slow the flips), logged when
+/// the CRC changed since the last measurement or every 10th measurement, so a
+/// static scene shows one stable value and the log stays bounded.
+fn crc_real(pipe: u32, token: u32, tiled: hw::Tiling, w: u32, h: u32, pitch: u32) {
+    static LAST_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST_CRC: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    static COUNT: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    let pi = (pipe as usize).min(2);
+    let now = super::now_ns();
+    if now.wrapping_sub(LAST_NS[pi].load(Ordering::Relaxed)) < 1_000_000_000 { return; }
+    LAST_NS[pi].store(now, Ordering::Relaxed);
+    let m = mmio();
+    let o = 0x1000 * pipe;
+    m.w(PIPE_CRC_CTL_A + o, 1 << 31 | (CRC_SRC.load(Ordering::Relaxed) & 7) << 28);
+    crate::kenv::sched::kthread::msleep(60);
+    let v: [u32; 6] = core::array::from_fn(|i| m.r(PIPE_CRC_RES_A + o + 4 * i as u32));
+    let n = COUNT[pi].fetch_add(1, Ordering::Relaxed);
+    let fold = v.iter().fold(0u32, |a, &x| a.rotate_left(5) ^ x); // the CRC lands in a different RES word per pipe/source
+    let changed = LAST_CRC[pi].swap(fold, Ordering::Relaxed) != fold;
+    if changed || n % 10 == 0 {
+        ilog!("kms: crc real pipe {} fb {} tiling={:?} {}x{} pitch {} {}: RES {:08x?}",
+              ['A', 'B', 'C'][pipe as usize], token, tiled, w, h, pitch, if changed { "changed" } else { "stable" }, v);
+    }
 }
 
 fn crc_log(r: &FlipRegs) {
@@ -849,7 +876,10 @@ pub(super) fn after_arm(r: &FlipRegs, a: &Armed, t: (u64, u64, u64)) {
     }
     super::rps::flip_stat(t.0, t.1, t.2, super::now_ns(), a.latched);
     // Only the xtilescan test's 2560x1600 framebuffers (the msleep must not slow the compositor's flips).
-    if CRC_ON.load(Ordering::Relaxed) && !FAKE.load(Ordering::Relaxed) && r.fb.width == 2560 && r.fb.height == 1600 { crc_log(r); }
+    if CRC_ON.load(Ordering::Relaxed) && !FAKE.load(Ordering::Relaxed) {
+        if r.fb.width == 2560 && r.fb.height == 1600 { crc_log(r); }
+        else { crc_real(PIPE, r.token, r.fb.tiling, r.fb.width, r.fb.height, r.fb.pitch); }
+    }
     if debug() {
         let t3 = super::now_ns();
         let ur = underruns();
