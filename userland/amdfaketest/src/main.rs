@@ -378,8 +378,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         let s = submit(fd, ctx, 0, VA1 + 0x4000, (sd.len() * 4) as u32, AMDGPU_HW_IP_DMA, 0, 0);
         let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
         report(b"softcp_sdma_cs_wait", s == Ok(2) && io(fd, IOCTL_WAIT_CS, &mut w).is_ok());
-        let copied = (0..16).all(|i| unsafe { (at(DATA + 0x201) as *const u8).add(i).read_volatile() } == i as u8 ^ 0x5A)
-            && unsafe { (at(DATA + 0x200) as *const u8).read_volatile() } == 0;
+        let copied = (0..16).all(|i| unsafe { (ibp as *const u8).add(DATA + 0x201 + i).read_volatile() } == i as u8 ^ 0x5A)
+            && unsafe { (ibp as *const u8).add(DATA + 0x200).read_volatile() } == 0;
         report(b"softcp_sdma_copy_bytes", copied);
         report(b"softcp_sdma_fill_dwords", (0..16).all(|i| get(DATA + 0x300 + i * 4) == 0xA1B2_C3D4) && get(DATA + 0x340) == 0);
         report(b"softcp_sdma_fence", get(DATA + 0x3F0) == 0x5D3A);
