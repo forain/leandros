@@ -504,8 +504,12 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
     // Keyed (lane panelwake): the WAIT park and the pidfd answer name these
     // objects by bits only (never refined) or by this exact key, so the key
     // reaches every real waiter and skips pollers that merely share the bit.
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent_tgid));
-    if is_process { request_poll_wake_key(poll_key(poll_class::PIDFD, pid)); }
+    // Immediate, not deferred to the tick (lane wakeup): the run queue is held
+    // here, so wake the parked waiter in this very hold. `place_woken` queues
+    // it (and kicks its CPU if idle) when the guard is released; deferring this
+    // to the 100 Hz tick made every fork+wait cost a full tick (9.8 ms).
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::WAIT, parent_tgid));
+    if is_process { rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::PIDFD, pid)); }
 }
 
 /// What a pidfd for process `tgid` reports: `(exited, reaped)`. Exited means
@@ -693,7 +697,7 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
 /// Send a settled process's SIGCHLD and wake its waiters (no locks held).
 fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
     let (parent, status, uid, exit_sig) = n;
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
+    wake_poll_key(poll_key(poll_class::WAIT, parent));
     wake_poll_key(poll_key(poll_class::PIDFD, tgid));
     // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
     // 0 for none at all.
@@ -1489,7 +1493,7 @@ fn reparent_children(dead_tgid: Pid) {
             EXIT_LOG.lock().for_each_pending(|rec| {
                 if rec.parent_tgid == dead_tgid { rec.parent_tgid = init; handed = true; }
             });
-            if handed { request_poll_wake_key(poll_key(poll_class::WAIT, init)); }
+            if handed { wake_poll_key_soon(poll_key(poll_class::WAIT, init)); }
         }
         let mut pdeath = [(0 as Pid, 0u8); BATCH];
         let mut npd = 0usize;
@@ -4633,6 +4637,15 @@ pub fn wake_poll_key(key: u64) {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
     if woken > 0 { wake_up_an_idle_cpu(); }
+}
+
+/// Wake the pollers of `key` right now when RUN_QUEUE is free (bounded
+/// try-lock), and only fall back to the tick-paid `request_poll_wake_key` when
+/// it is contended. For wake sites that run with no lock held but must not
+/// block: a waiter must see its event at once, not at the next 100 Hz tick.
+#[track_caller]
+pub fn wake_poll_key_soon(key: u64) {
+    if !try_wake_poll_key(key) { request_poll_wake_key(key); }
 }
 
 /// Non-blocking `wake_poll_key` for IRQ / tick context; false = RUN_QUEUE was
@@ -8490,15 +8503,15 @@ fn scheduler_run_loop() -> ! {
                     // Also when there is no notice (the parent ignores
                     // SIGCHLD, the exit was auto-reaped): its wait4 must
                     // look again.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                 }
                 if let Some((tgid, n)) = late_notice.take() {
                     // SIGCHLD needs task context (it takes RUN_QUEUE and may
                     // wake the parent's threads): a worker sends it. The wait
                     // channel is lock-free and goes now.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, n.0));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, n.0));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                     if let Some(wq) = workqueue::system() {
                         let _ = wq.queue_fn(move || send_group_exit_notice(tgid, n));
                     }

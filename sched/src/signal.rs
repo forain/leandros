@@ -1086,7 +1086,7 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
     // A parent parked in wait4/waitid(WUNTRACED/WCONTINUED) sleeps on its
     // WAIT-class tag, which only exits used to wake: without this the stop
     // report waited out the 1 s park backstop.
-    super::request_poll_wake_key(super::poll_key(super::poll_class::WAIT, parent_tgid));
+    super::wake_poll_key_soon(super::poll_key(super::poll_class::WAIT, parent_tgid));
     let suppressed = {
         let rq = super::RUN_QUEUE.lock();
         rq.find_pid(parent_tgid)
