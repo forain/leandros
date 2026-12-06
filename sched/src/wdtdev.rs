@@ -1,0 +1,117 @@
+//! /dev/watchdog (lane piwdt): the kernel side of the Linux watchdog uapi.
+//! The state machine is `wdtcore`; this wraps it in a lock, publishes the
+//! facts the feeders need as atomics (the Pi 5 PM-watchdog tick hook runs in
+//! IRQ context and takes no lock), and logs the transitions.
+//!
+//! Backends: the Pi 5 PM watchdog (`drivers::rpi_misc`) registers itself with
+//! [`set_hw`]; its tick hook feeds the hardware only while [`kernel_may_feed`].
+//! Everywhere else (QEMU x86_64 / aarch64, or `wdt.off=1` on the Pi) the device
+//! is a softdog: the `softdog` kthread (kernel/src/softdog.rs) restarts the
+//! machine when [`soft_expired`].
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use spin::Mutex;
+use crate::wdtcore::{self, Dog, Release};
+
+static DOG: Mutex<Dog> = Mutex::new(Dog::new());
+/// Mirrors of the dog's `armed` / `deadline` for the lock-free feeder hook.
+static ARMED: AtomicBool = AtomicBool::new(false);
+static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+/// `wdt.user=0`: no device (open fails ENODEV), the kernel always feeds.
+static DISABLED: AtomicBool = AtomicBool::new(false);
+/// A hardware watchdog backs the device (else: softdog).
+static HW: AtomicBool = AtomicBool::new(false);
+static HW_NAME: Mutex<&'static [u8]> = Mutex::new(b"Software Watchdog");
+
+fn now_ms() -> u64 { crate::monotonic_ns() / 1_000_000 }
+
+fn publish(d: &Dog) {
+    DEADLINE_MS.store(d.deadline_ms(), Ordering::Release);
+    ARMED.store(d.is_armed(), Ordering::Release);
+}
+
+/// Boot configuration (`wdt.user=0` disables the device).
+pub fn configure(user_enabled: bool) { DISABLED.store(!user_enabled, Ordering::Release); }
+pub fn user_enabled() -> bool { !DISABLED.load(Ordering::Acquire) }
+/// A hardware watchdog (named `identity`) feeds from the tick hook.
+pub fn set_hw(identity: &'static [u8]) {
+    *HW_NAME.lock() = identity;
+    HW.store(true, Ordering::Release);
+}
+pub fn has_hw() -> bool { HW.load(Ordering::Acquire) }
+pub fn identity() -> &'static [u8] { *HW_NAME.lock() }
+
+/// open(2) of /dev/watchdog: Err(errno).
+pub fn open() -> Result<(), i32> {
+    if DISABLED.load(Ordering::Acquire) { return Err(19); } // ENODEV
+    let mut d = DOG.lock();
+    d.open(now_ms())?;
+    publish(&d);
+    let t = d.timeout_s;
+    drop(d);
+    crate::klog_line(format_args!("[WDT] /dev/watchdog opened: userspace feeds, timeout {} s ({})",
+        t, if has_hw() { "hardware" } else { "softdog" }));
+    Ok(())
+}
+
+pub fn write(data: &[u8]) {
+    let mut d = DOG.lock();
+    d.write(data, now_ms());
+    publish(&d);
+}
+
+pub fn keepalive() {
+    let mut d = DOG.lock();
+    d.ping(now_ms());
+    publish(&d);
+}
+
+pub fn set_timeout(v: i32) -> Result<u32, i32> {
+    let mut d = DOG.lock();
+    let r = d.set_timeout(v, now_ms());
+    publish(&d);
+    r
+}
+pub fn get_timeout() -> u32 { DOG.lock().timeout_s }
+pub fn time_left() -> u32 { DOG.lock().time_left_s(now_ms()) }
+pub fn options(v: i32) -> Result<(), i32> {
+    let mut d = DOG.lock();
+    let r = d.options(v, now_ms());
+    publish(&d);
+    r
+}
+
+/// The last descriptor on /dev/watchdog went away.
+pub fn release() {
+    let mut d = DOG.lock();
+    let r = d.release(now_ms());
+    publish(&d);
+    let t = d.timeout_s;
+    drop(d);
+    match r {
+        Release::Stopped => crate::klog_line(format_args!("[WDT] /dev/watchdog closed (magic close): kernel feeding resumes")),
+        Release::Unclean => crate::klog_line(format_args!(
+            "[WDT] /dev/watchdog closed WITHOUT the magic close: not stopping, reset in {} s unless reopened and fed", t)),
+    }
+}
+
+/// Shutdown / restart began (the feeder is about to be killed): give the
+/// slow sync + quiesce path 5 minutes instead of the feeder's own timeout.
+pub fn shutdown_grace() {
+    if !ARMED.load(Ordering::Acquire) { return; }
+    DEADLINE_MS.store(now_ms() + 300_000, Ordering::Release);
+}
+
+/// False once userspace owns the watchdog and has missed its timeout: the
+/// hardware feeder must stop. Lock-free, safe from the timer IRQ.
+pub fn kernel_may_feed() -> bool {
+    !(ARMED.load(Ordering::Acquire) && now_ms() >= DEADLINE_MS.load(Ordering::Acquire))
+}
+/// Userspace owns the watchdog (opened, not magic-closed).
+pub fn user_armed() -> bool { ARMED.load(Ordering::Acquire) }
+/// Softdog expiry (no hardware backend): the kthread restarts the machine.
+pub fn soft_expired() -> bool { !has_hw() && !kernel_may_feed() }
+pub fn deadline_secs_left() -> u64 { DEADLINE_MS.load(Ordering::Acquire).saturating_sub(now_ms()) / 1000 }
+
+pub use wdtcore::{support, WDIOC_GETBOOTSTATUS, WDIOC_GETSTATUS, WDIOC_GETSUPPORT, WDIOC_GETTIMELEFT, WDIOC_GETTIMEOUT,
+                  WDIOC_KEEPALIVE, WDIOC_SETOPTIONS, WDIOC_SETTIMEOUT};

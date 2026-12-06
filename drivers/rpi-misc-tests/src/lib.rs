@@ -163,6 +163,16 @@ mod tests {
     }
 
     #[test]
+    fn wdt_stop_reason_priority() {
+        use wdt::Stop;
+        assert_eq!(wdt::stop_reason(None, true, true), None);
+        assert_eq!(wdt::stop_reason(None, false, true), Some(Stop::User));
+        assert_eq!(wdt::stop_reason(None, true, false), Some(Stop::Trial));
+        assert_eq!(wdt::stop_reason(None, false, false), Some(Stop::User));
+        assert_eq!(wdt::stop_reason(Some((2, 50)), false, false), Some(Stop::Cpu(2, 50)));
+    }
+
+    #[test]
     fn wdt_feeds_only_while_every_busy_cpu_ticks() {
         use super::logic::wdt::*;
         assert_eq!(stuck_cpu([(1, 0, false), (2, 3, false), (3, 44, false)].into_iter(), STUCK_SECS), None);
