@@ -11,6 +11,12 @@ if ! rustc $PLUS -vV >/dev/null 2>&1; then
     exit 0
 fi
 HOST="$(rustc $PLUS -vV | sed -n 's/^host: //p')"
+# A musl host (the self-host guest) is its own native toolchain: the repo's static clang wrapper cannot
+# link proc-macro dylibs, so link this host-side test with the system cc (scoped to this script).
+case "$HOST" in
+    *-unknown-linux-musl) if command -v gcc >/dev/null 2>&1; then
+        _v=CARGO_TARGET_$(printf %s "$HOST" | tr 'a-z-' 'A-Z_')_LINKER; export "$_v=gcc"; fi ;;
+esac
 # Per-checkout target dir: a dir shared by several worktrees/lanes is rebuilt under
 # each other (path deps embed the checkout path) and broke the test with E0463.
 TREE_ID="$(printf %s "$ROOT_DIR" | cksum | cut -d' ' -f1)"
