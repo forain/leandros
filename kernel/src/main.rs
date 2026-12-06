@@ -3024,7 +3024,7 @@ fn a64_its_init() {
     }
     if base == 0 { return; }
     if arch_aarch64::its::init(base) && (cmdline_knob("its.sweep") == Some("1") || (cmdline_knob("ec2") == Some("1") && cmdline_knob("its.sweep") != Some("0"))) {
-        arch_aarch64::its::sweep(0, 256);
+        arch_aarch64::its::sweep(0, 2048);
     }
 }
 

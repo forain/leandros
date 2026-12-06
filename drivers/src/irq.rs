@@ -303,7 +303,7 @@ static LPIS: [LpiSlot; NUM_LPIS] = [const { LpiSlot {
 /// belong to no driver; the ITS maps them for a range of DeviceIDs so the one a
 /// device's MSI really arrives as shows up in `/proc/interrupts` as `ITS-SWEEP`.
 pub const STRAY_BASE: u32 = LPI_BASE + 1024;
-const STRAY_N: usize = 512;
+const STRAY_N: usize = 4096;
 static STRAY: [AtomicU32; STRAY_N] = [const { AtomicU32::new(0) }; STRAY_N];
 
 /// Deliver an LPI to its handler. False if nobody owns it.
@@ -698,6 +698,20 @@ impl MsixTable {
         if entry >= self.entries { return false; }
         let w = unsafe { ((self.pba + (entry as usize / 64) * 8) as *const u64).mmio_read() };
         w & (1u64 << (entry % 64)) != 0
+    }
+
+    /// Diagnostic read-back: the first two table entries (addr lo/hi, data,
+    /// vector control each), the MSI-X message control word and the first PBA word.
+    pub fn debug(&self) -> ([u32; 8], u16, u64) {
+        let mut w = [0u32; 8];
+        for i in 0..8usize {
+            if i / 4 < self.entries as usize {
+                w[i] = unsafe { ((self.table + i * 4) as *const u32).mmio_read() };
+            }
+        }
+        let c = self.func.read16(self.cap + 2);
+        let p = unsafe { (self.pba as *const u64).mmio_read() };
+        (w, c, p)
     }
 
     /// Function-wide mask (any context).

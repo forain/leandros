@@ -417,14 +417,23 @@ fn selftest() {
             ok = cmd_inv(st, devid, 0) && cmd_sync(st);
         }
         let mut seen = 0u32;
+        // The virtual timer PPI (27) is usually pending and outranks the LPI
+        // in HPPIR: park this redistributor's SGI/PPI enables while we look.
+        let sgi_frame = LPI_RD.load(Ordering::Acquire) + 0x1_0000;
+        let en0 = gicr_r32(sgi_frame, 0x100);
+        gicr_w32(sgi_frame, 0x180, 0xFFFF_FFFF);
+        gic::gicr_wait_rwp(LPI_RD.load(Ordering::Acquire));
         if ok {
             ok = submit(st, [0x03 | ((devid as u64) << 32), 0, 0, 0]) && cmd_sync(st);
-            for _ in 0..2_000_000 {
+            for _ in 0..4_000_000 {
                 core::arch::asm!("isb", options(nomem, nostack));
                 seen = hppir1();
                 if seen == lpi { break; }
             }
+            say("[ITS] selftest: PPI/SGI enables parked, were "); hex(en0 as usize); say("\n");
         }
+        gicr_w32(sgi_frame, 0x100, en0);
+        gic::gicr_wait_rwp(LPI_RD.load(Ordering::Acquire));
         let pt = PEND_VA.load(Ordering::Acquire) + (lpi as usize / 8);
         let pbyte = ((pt) as *const u8).read_volatile();
         say("[ITS] selftest: INT devid="); hex(devid as usize); say(" lpi="); hex(lpi as usize);

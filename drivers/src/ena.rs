@@ -331,6 +331,11 @@ pub fn info_lines(out: &mut String) {
                       if e.msix_active() { "MSI-X" } else { "polled" });
     let _ = writeln!(out, "irq_mode: {}", if e.msix_active() { "msix" } else { "polled" });
     let _ = writeln!(out, "irqs_mgmt: {}\nirqs_io: {}", MGMT_IRQS.load(Ordering::Relaxed), IO_IRQS.load(Ordering::Relaxed));
+    if let Some((tab, _)) = MSIX.lock().as_ref() {
+        let (w, c, p) = tab.debug();
+        let _ = writeln!(out, "msix_dbg: ctrl {:#06x} pba {:#x} e0 {:08x} {:08x} {:08x} {:08x} e1 {:08x} {:08x} {:08x} {:08x}",
+            c, p, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
     if let Some(c) = i.llq_cfg { let _ = writeln!(out, "llq: {} B entries, {} descs before header", c.entry_size, c.before); }
     let _ = writeln!(out, "llq_offered: {}", if i.llq.is_some() { "yes" } else { "no" });
     let _ = writeln!(out, "tx_pkts: {}\ntx_bytes: {}\ntx_full: {}", s.tx_pkts, s.tx_bytes, s.tx_full);

@@ -7,7 +7,7 @@ a virtio-net NIC and an extra NVMe disk:
   boot 1 (ITS on, `nvme.msix=1`):
     its_ready    `[ITS] ready` in the serial log
     its_selftest `ITS selftest: LPI delivered` (INT command, no device)
-    its_sweep    the DeviceID sweep diagnostic (`its.sweep=1`) mapped 0x100 devids
+    its_sweep    the DeviceID sweep diagnostic (`its.sweep=1`) mapped 0x800 devids
     net_msix     `[NET] MSI-X armed` (virtio-net RX queue on an LPI)
     nvme_msix    `MSI-X vector 0 -> LPI` (NVMe admin + I/O CQ on an LPI)
     proc_irq     /proc/interrupts lists >= 2 `ITS-MSI` LPIs (INTID >= 8192)
@@ -105,7 +105,7 @@ def main(argv):
         lg = log()
         verdict("its_ready", re.search(r"\[ITS\] ready", lg) is not None)
         verdict("its_selftest", "ITS selftest: LPI delivered" in lg)
-        verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0+\+0*100 mapped", lg) is not None)
+        verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0+\+0*800 mapped", lg) is not None)
         verdict("net_msix", re.search(r"\[NET\] MSI-X armed", lg) is not None)
         verdict("nvme_msix", re.search(r"MSI-X vector 0 -> LPI", lg) is not None)
 
