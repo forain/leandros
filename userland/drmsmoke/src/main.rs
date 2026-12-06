@@ -1670,6 +1670,8 @@ const DRM_IOCTL_SET_MASTER_T: c_ulong = 0x641E;
 const DRM_IOCTL_DROP_MASTER_T: c_ulong = 0x641F;
 const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB: c_ulong = 0xC030644A;
 const DRM_IOCTL_VIRTGPU_CONTEXT_INIT: c_ulong = 0xC010644B;
+// Newer Mesa's struct drm_virtgpu_resource_create_blob: blob_hints + pad2 -> 56 bytes.
+const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB56: c_ulong = 0xC038644A;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -1686,6 +1688,10 @@ struct VgCreateBlob {
     blob_mem: u32, blob_flags: u32, bo_handle: u32, res_handle: u32,
     size: u64, pad: u32, cmd_size: u32, cmd: u64, blob_id: u64,
 }
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VgCreateBlob56 { b: VgCreateBlob, blob_hints: u32, pad2: u32 }
 
 unsafe fn map_at(fd: c_int, len: usize, off: u64) -> *mut c_void {
     mmap(core::ptr::null_mut(), len as size_t, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off as i64)
@@ -1799,6 +1805,21 @@ unsafe fn hostvis_cases(fd: c_int) -> i32 {
     let rc = ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &mut b as *mut _);
     if rc != 0 { print_dec(b"  create_blob rc=", rc as i64 as u64); }
     if !report(b"HOSTVIS_CREATE", rc == 0 && b.bo_handle != 0) { return fails + 1; }
+    // 56-byte variant (Mesa 26.3): the kernel must take min(user, kernel) bytes,
+    // fill bo_handle, and leave blob_hints/pad2 untouched.
+    {
+        let mut b56 = VgCreateBlob56 {
+            b: VgCreateBlob { blob_mem: 1, blob_flags: 1, size: 4096, ..Default::default() },
+            blob_hints: 0xA5A5_5A5A, pad2: 0x5A5A_A5A5,
+        };
+        let rc = ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB56, &mut b56 as *mut _);
+        let ok = rc == 0 && b56.b.bo_handle != 0 && b56.blob_hints == 0xA5A5_5A5A && b56.pad2 == 0x5A5A_A5A5;
+        if !report(b"BLOB56_CREATE", ok) { fails += 1; }
+        if rc == 0 {
+            let mut h = [b56.b.bo_handle, 0u32];
+            ioctl(fd, DRM_IOCTL_GEM_CLOSE_FF, h.as_mut_ptr());
+        }
+    }
     let mut mp = VirtgpuMap { handle: b.bo_handle, ..Default::default() };
     let mrc = ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &mut mp as *mut _);
     if !report(b"HOSTVIS_MAP_OPAQUE", mrc == 0 && opaque(mp.offset)) { fails += 1; }

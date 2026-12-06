@@ -84,12 +84,30 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
     fi
     unset _gpu_nvf _gpu_nvs
 
+    # gpuprobe under a 20 s timeout: a probe hung on the device must fall back
+    # instead of blocking the session (cosmic-comp never starting). Uses the
+    # image's timeout when present, else a background watchdog.
+    _gpu_probe() {
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 20 /bin/gpuprobe "$@"
+        else
+            /bin/gpuprobe "$@" &
+            _gp_pid=$!
+            ( sleep 20; kill -9 "$_gp_pid" ) >/dev/null 2>&1 &
+            _gp_wd=$!
+            wait "$_gp_pid"
+            _gp_rc=$?
+            kill "$_gp_wd" >/dev/null 2>&1
+            return "$_gp_rc"
+        fi
+    }
+
     GPU_VENUS=0
     GPU_VIRGL=0
     GPU_DRM_NAME=
     GPU_CAPSETS=0x0
     if [ -x /bin/gpuprobe ]; then
-        eval "$(/bin/gpuprobe caps 2>/dev/null)"
+        eval "$(_gpu_probe caps 2>/dev/null)"
     else
         echo "gpu-env: /bin/gpuprobe missing from this image" >&2
     fi
@@ -115,7 +133,7 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
             GALLIUM_DRIVER=zink
             export VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
             GL_RENDERER=
-            _gpu_out=$(/bin/gpuprobe gl 2>/dev/null)
+            _gpu_out=$(_gpu_probe gl 2>/dev/null)
             _gpu_rc=$?
             eval "$_gpu_out"
             if [ "$_gpu_rc" = 0 ]; then
@@ -168,7 +186,7 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
             VK_ICD_FILENAMES=$_gpu_nvicd
             export VK_ICD_FILENAMES
             GL_RENDERER=
-            _gpu_out=$(/bin/gpuprobe gl 2>/dev/null)
+            _gpu_out=$(_gpu_probe gl 2>/dev/null)
             _gpu_rc=$?
             eval "$_gpu_out"
             if [ "$_gpu_rc" = 0 ]; then
@@ -232,7 +250,7 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
             GL_WGPU=
             GL_WGPU_ERR=
             GL_ES_VERSION=
-            _gpu_out=$(/bin/gpuprobe gl 2>/dev/null)
+            _gpu_out=$(_gpu_probe gl 2>/dev/null)
             _gpu_rc=$?
             eval "$_gpu_out"
             case $GL_RENDERER in
@@ -265,7 +283,7 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
             VK_ICD_FILENAMES=$_gpu_icd
             export VK_ICD_FILENAMES
             GL_RENDERER=
-            _gpu_out=$(/bin/gpuprobe gl 2>/dev/null)
+            _gpu_out=$(_gpu_probe gl 2>/dev/null)
             _gpu_rc=$?
             eval "$_gpu_out"
             case "$GL_RENDERER" in
@@ -300,7 +318,7 @@ if [ "${LEANDROS_RENDERER_DECIDED:-0}" != 1 ]; then
         GL_ES_VERSION=
         GL_SSBO_VS=
         GL_SSBO_FS=
-        _gpu_out=$(/bin/gpuprobe gl 2>/dev/null)
+        _gpu_out=$(_gpu_probe gl 2>/dev/null)
         _gpu_rc=$?
         eval "$_gpu_out"
         if [ "$_gpu_rc" = 0 ]; then
