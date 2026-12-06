@@ -3610,36 +3610,113 @@ fn edid_blob() -> u32 {
     }
 }
 
+/// The plane `plane_id` names, by role (what a backend's `KmsPlaneFmts` is asked about).
+fn plane_sel(plane_id: u32) -> Option<crate::gpu_kms::KmsPlaneSel> {
+    use crate::gpu_kms::{KmsPlaneKind as K, KmsPlaneSel as S};
+    match plane_id {
+        DRM_PLANE_ID => return Some(S { kind: K::Primary, crtc: 0, index: 0 }),
+        DRM_CURSOR_PLANE_ID => return Some(S { kind: K::Cursor, crtc: 0, index: 0 }),
+        _ => {}
+    }
+    if let Some((xi, cur)) = plane_xi(plane_id) {
+        return Some(S { kind: if cur { K::Cursor } else { K::Primary }, crtc: xi, index: 0 });
+    }
+    let oi = ov_index(plane_id)?;
+    Some(S { kind: K::Overlay, crtc: ov_crtc_index(oi), index: oi % crate::gpu_kms::OVERLAY_MAX })
+}
+
+/// Formats and format x modifier table of a plane whose table differs from the
+/// legacy one: a registered backend's per-plane table, or the `drm.testfmts=1`
+/// test table (NV12/P030 LINEAR on every non-cursor plane, so ADDFB2 of two-plane
+/// framebuffers is testable without a YUV backend). `None`: the legacy list
+/// (and its byte-identical blob) applies.
+fn plane_table(plane_id: u32) -> Option<(Vec<u32>, Vec<(u64, u64)>)> {
+    use crate::drm_fmt::{NV12, P030, XR24, AR24, MOD_LINEAR};
+    let sel = plane_sel(plane_id)?;
+    if let Some(h) = crate::gpu_kms::plane_fmts() {
+        if let Some(t) = (h.table)(sel) { return Some((t.formats.to_vec(), t.mods.to_vec())); }
+    }
+    if sel.kind == crate::gpu_kms::KmsPlaneKind::Cursor || crate::nvidia_probe::cmdline_opt("drm.testfmts") != Some(1) {
+        return None;
+    }
+    let mut mods: Vec<(u64, u64)> = match crate::gpu_kms::backend() {
+        Some(b) => b.modifiers.iter().copied().take(8).map(|m| (m, 0b11)).collect(),
+        None => alloc::vec![(MOD_LINEAR, 0b11)],
+    };
+    match mods.iter_mut().find(|e| e.0 == MOD_LINEAR) {
+        Some(e) => e.1 |= 0b1100,
+        None => mods.push((MOD_LINEAR, 0b1100)),
+    }
+    Some((alloc::vec![XR24, AR24, NV12, P030], mods))
+}
+
+/// Does plane `sel` take (fourcc, modifier)? Linux `drm_plane_check_pixel_format`
+/// + `format_mod_supported`.
+fn plane_supports(plane_id: u32, fourcc: u32, modifier: u64) -> bool {
+    let Some(sel) = plane_sel(plane_id) else { return false };
+    if let Some(f) = crate::gpu_kms::plane_fmts().and_then(|h| h.format_mod_supported) {
+        return f(sel, fourcc, modifier);
+    }
+    match plane_table(plane_id) {
+        Some((fmts, mods)) => fmts.iter().position(|&f| f == fourcc)
+            .map_or(false, |i| i < 64 && mods.iter().any(|&(m, mask)| m == modifier && (mask >> i) & 1 != 0)),
+        None => {
+            let fmts: &[u32] = if sel.kind == crate::gpu_kms::KmsPlaneKind::Cursor { &[crate::drm_fmt::AR24] }
+                               else { &[crate::drm_fmt::XR24, crate::drm_fmt::AR24] };
+            fmts.contains(&fourcc) && match crate::gpu_kms::backend() {
+                Some(b) => b.modifiers.contains(&modifier),
+                None => modifier == crate::drm_fmt::MOD_LINEAR,
+            }
+        }
+    }
+}
+
+/// Linux `drm_any_plane_has_format`.
+fn any_plane_has_format(fourcc: u32, modifier: u64) -> bool {
+    let planes = 1 + crate::gpu_kms::extra_crtcs();
+    for crtc in 0..planes {
+        let ids: [Option<u32>; 2] = match crtc {
+            0 => [Some(DRM_PLANE_ID), None],
+            1 => [Some(DRM_PLANE2_ID), None],
+            _ => [Some(DRM_PLANE3_ID), None],
+        };
+        for id in ids.into_iter().flatten() {
+            if plane_supports(id, fourcc, modifier) { return true; }
+        }
+        for k in 0..crate::gpu_kms::overlay_count(crtc) {
+            if plane_supports(OVERLAY_BASE + (crtc * crate::gpu_kms::OVERLAY_MAX + k) as u32, fourcc, modifier) { return true; }
+        }
+    }
+    false
+}
+
+/// IN_FORMATS blobs of per-plane tables, one per distinct encoding.
+static PLANE_FMT_BLOBS: Mutex<BTreeMap<Vec<u8>, u32>> = Mutex::new(BTreeMap::new());
+
+/// IN_FORMATS blob id for `plane_id`: the plane's own table when it has one, else
+/// the legacy blob (byte-identical to before).
+fn plane_in_formats_blob(plane_id: u32) -> u32 {
+    let Some((fmts, mods)) = plane_table(plane_id) else {
+        return in_formats_blob(plane_xi(plane_id).map_or(false, |(xi, _)| xi == 2));
+    };
+    let buf = crate::drm_fmt::encode_in_formats(&fmts, &mods);
+    let mut m = PLANE_FMT_BLOBS.lock();
+    if let Some(&id) = m.get(&buf) { return id; }
+    let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+    BLOBS.lock().insert(id, buf.clone());
+    m.insert(buf, id);
+    id
+}
+
 fn in_formats_blob(no_ccs: bool) -> u32 {
     let Some(b) = crate::gpu_kms::backend() else { return 0 };
     let cache = if no_ccs { &IN_FORMATS_BLOB_NOCCS } else { &IN_FORMATS_BLOB };
     let id = cache.load(Ordering::Acquire);
     if id != 0 { return id; }
-    const FORMATS: [u32; 2] = [0x3432_5258 /* XR24 */, 0x3432_5241 /* AR24 */];
-    let mods: Vec<u64> = b.modifiers.iter().copied().filter(|&m| crate::i915::hw::modifier_listed(m, no_ccs)).take(8).collect();
-    // Header: version, flags, count_formats, formats_offset, count_modifiers,
-    // modifiers_offset (6 x u32 = 24 bytes); then the formats; then 8-aligned
-    // struct drm_format_modifier { u64 formats; u32 offset; u32 pad; u64 modifier; }.
-    let fmt_off = 24usize;
-    let mod_off = (fmt_off + FORMATS.len() * 4 + 7) & !7;
-    let len = mod_off + mods.len() * 24;
-    let mut buf = vec![0u8; len];
-    let put32 = |buf: &mut Vec<u8>, at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    put32(&mut buf, 0, 1);
-    put32(&mut buf, 4, 0);
-    put32(&mut buf, 8, FORMATS.len() as u32);
-    put32(&mut buf, 12, fmt_off as u32);
-    put32(&mut buf, 16, mods.len() as u32);
-    put32(&mut buf, 20, mod_off as u32);
-    for (i, f) in FORMATS.iter().enumerate() {
-        put32(&mut buf, fmt_off + i * 4, *f);
-    }
-    for (i, m) in mods.iter().enumerate() {
-        let at = mod_off + i * 24;
-        buf[at..at + 8].copy_from_slice(&((1u64 << FORMATS.len()) - 1).to_le_bytes());
-        // offset 0: the format bitmask covers formats[0..]
-        buf[at + 16..at + 24].copy_from_slice(&m.to_le_bytes());
-    }
+    const FORMATS: [u32; 2] = [crate::drm_fmt::XR24, crate::drm_fmt::AR24];
+    let mods: Vec<(u64, u64)> = b.modifiers.iter().copied().filter(|&m| crate::i915::hw::modifier_listed(m, no_ccs)).take(8)
+        .map(|m| (m, (1u64 << FORMATS.len()) - 1)).collect();
+    let buf = crate::drm_fmt::encode_in_formats(&FORMATS, &mods);
     let new = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
     BLOBS.lock().insert(new, buf);
     match cache.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -8410,7 +8487,7 @@ impl DrmDeviceInterface {
                 _ => DRM_PLANE_TYPE_PRIMARY as u64,
             },
             // Pipe C (extra pipe 2) cannot render-decompress on gen9: no CCS modifier there.
-            PROP_IN_FORMATS => in_formats_blob(plane_xi(obj_id).map_or(false, |(xi, _)| xi == 2)) as u64,
+            PROP_IN_FORMATS => plane_in_formats_blob(obj_id) as u64,
             PROP_CONN_EDID => match crate::gpu_kms::ext_index(obj_id, crate::gpu_kms::EXT_CONN_BASE) {
                 Some(i) => ext_edid_blob(i) as u64,
                 None => edid_blob() as u64,
@@ -8499,6 +8576,9 @@ impl DrmDeviceInterface {
             _ if ov_index(plane_id).is_some() => &PRIMARY_FORMATS,
             _ => return Err(DriverError::NotFound),
         };
+        // A plane with its own table (backend hook / drm.testfmts) lists that.
+        let own = plane_table(plane_id).map(|t| t.0);
+        let formats: &[u32] = own.as_deref().unwrap_or(formats);
         let possible: u32 = match plane_xi(plane_id) {
             Some((xi, _)) => 1 << xi,
             None => ov_index(plane_id).map_or(1, |oi| 1 << ov_crtc_index(oi)),
@@ -9602,10 +9682,72 @@ impl DrmDeviceInterface {
         Ok(0)
     }
 
+    /// ADDFB2 of a multi-plane format (NV12, P030, ...): Linux
+    /// `drm_internal_framebuffer_create`. `framebuffer_check` first (-EINVAL /
+    /// -ERANGE as Linux), then some plane must list (format, modifier) (the
+    /// `drm_any_plane_has_format` check), then every handle must be a BO this
+    /// open reaches. The backend sees plane 0 and plane 1 through `KmsFbReq`;
+    /// without one that claims the handle, a metadata-only framebuffer is
+    /// recorded (planes, pitches, offsets, modifier) for the plane commit to
+    /// judge. Only two-plane formats go further than the check.
+    fn addfb2_multiplane(arg: usize, cmd2: &mut drm_mode_fb_cmd2, open_id: u32) -> Result<usize, DriverError> {
+        use crate::drm_fmt as f;
+        let r = f::Fb2 {
+            width: cmd2.width, height: cmd2.height, pixel_format: cmd2.pixel_format, flags: cmd2.flags,
+            handles: cmd2.handles, pitches: cmd2.pitches, offsets: cmd2.offsets, modifier: cmd2.modifier,
+        };
+        let info = f::framebuffer_check(&r, 16384, 16384).map_err(|_| DriverError::InvalidParameter)?;
+        let modifier = if cmd2.flags & f::FB_MODIFIERS != 0 { cmd2.modifier[0] } else { f::MOD_LINEAR };
+        if info.num_planes > 2 || !any_plane_has_format(cmd2.pixel_format, modifier) {
+            return Err(DriverError::InvalidParameter);
+        }
+        for i in 0..info.num_planes as usize {
+            if !bo_exists(cmd2.handles[i], open_id) { return Err(DriverError::NotFound); }
+        }
+        let mods = cmd2.flags & f::FB_MODIFIERS != 0;
+        let req = crate::gpu_kms::KmsFbReq {
+            handle: cmd2.handles[0], width: cmd2.width, height: cmd2.height, pitch: cmd2.pitches[0],
+            offset: cmd2.offsets[0], fourcc: cmd2.pixel_format,
+            modifier: if mods { Some(cmd2.modifier[0]) } else { None },
+            handle1: cmd2.handles[1], pitch1: cmd2.pitches[1], offset1: cmd2.offsets[1],
+        };
+        let mut fb = match ext_framebuffer(&req, open_id) {
+            Some(r) => r?,
+            None => {
+                let mut fb = DrmFramebuffer::new(cmd2.width, cmd2.height, DrmFormat::Xrgb8888, cmd2.handles[0], cmd2.pitches[0]);
+                fb.modifier = modifier;
+                fb.bo_obj = fb_bo_ref(cmd2.handles[0], open_id).ok_or(DriverError::NotFound)?;
+                fb.owner = open_id;
+                if let Some(b) = dumb_lookup(cmd2.handles[0]) { fb.physical_addresses[0] = b.phys as u64; }
+                fb
+            }
+        };
+        for i in 0..info.num_planes as usize {
+            fb.handles[i] = cmd2.handles[i];
+            fb.pitches[i] = cmd2.pitches[i];
+            fb.offsets[i] = cmd2.offsets[i];
+        }
+        let fb_id = fb.id().0;
+        {
+            let dev = get_drm_device();
+            let mut g = dev.lock();
+            g.framebuffers.insert(fb.id(), fb);
+        }
+        cmd2.fb_id = fb_id;
+        uwrite(arg, cmd2)?;
+        Ok(0)
+    }
+
     /// DRM_IOCTL_MODE_ADDFB2 — LINEAR only, plane 0. Same internal path as ADDFB.
     fn std_handle_addfb2(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let mut cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
+
+        // Multi-plane (YUV) formats: validated the way Linux does, then handed
+        // to the backend with plane 1. Single-plane formats keep the path below.
+        if crate::drm_fmt::format_info(cmd2.pixel_format).map_or(false, |i| i.num_planes > 1) {
+            return Self::addfb2_multiplane(arg, &mut cmd2, open_id);
+        }
 
         let handle = cmd2.handles[0];
         let width = cmd2.width;

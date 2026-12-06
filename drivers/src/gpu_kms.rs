@@ -154,6 +154,45 @@ pub struct KmsCursor {
 static FLIP: AtomicPtr<KmsFlip> = AtomicPtr::new(core::ptr::null_mut());
 static CURSOR: AtomicPtr<KmsCursor> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Which plane a per-plane format query is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmsPlaneKind { Primary, Overlay, Cursor }
+
+/// A plane by role: its CRTC index (0 = the first pipe) and, for an overlay,
+/// its index on that CRTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KmsPlaneSel {
+    pub kind: KmsPlaneKind,
+    pub crtc: usize,
+    pub index: usize,
+}
+
+/// Per-plane format tables (Linux `drm_universal_plane_init` formats +
+/// `format_mod_supported`). Optional: with none registered every plane keeps
+/// the legacy list (XR24/AR24, `KmsBackend::modifiers` for every format), so
+/// the existing backends are unchanged. A backend that wants planes with
+/// different formats (YUV on overlays, say) registers this next to `register`.
+pub struct KmsPlaneFmts {
+    /// The plane's formats and format x modifier table (`PlaneFmts`: bit i of a
+    /// modifier's mask = formats[i]). `None`: the legacy list for that plane.
+    pub table: fn(sel: KmsPlaneSel) -> Option<crate::drm_fmt::PlaneFmts>,
+    /// Linux `drm_plane_funcs.format_mod_supported`: sees the full modifier
+    /// (parameter bits included). `None`: answer from `table`.
+    pub format_mod_supported: Option<fn(sel: KmsPlaneSel, fourcc: u32, modifier: u64) -> bool>,
+}
+
+static PLANE_FMTS: AtomicPtr<KmsPlaneFmts> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn register_plane_fmts(f: &'static KmsPlaneFmts) {
+    PLANE_FMTS.store(f as *const KmsPlaneFmts as *mut KmsPlaneFmts, Ordering::Release);
+}
+
+#[inline]
+pub fn plane_fmts() -> Option<&'static KmsPlaneFmts> {
+    let p = PLANE_FMTS.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
 /// Install the real-vblank flip half (before `register`).
 pub fn register_flip(f: &'static KmsFlip) {
     FLIP.store(f as *const KmsFlip as *mut KmsFlip, Ordering::Release);
