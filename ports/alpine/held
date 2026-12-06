@@ -6,6 +6,7 @@
 /bin/sh
 cmd:sh
 so:libdrm.so.2
+so:libdrm_amdgpu.so.1
 so:libudev.so.1
 so:libseat.so.1
 mesa-gl

@@ -811,7 +811,7 @@ def main():
             print(f"  (no /bin/{_smoke}: ports/gputests/build.sh {arch})")
     gbm_files = []
     # libEGL/libGLESv2/libgbm/libgallium, libzstd, libstdc++, libgcc_s, libvulkan: from the locked packages.
-    for so in ("libdrm.so.2", "libexpat.so.1", "libz.so.1",
+    for so in ("libdrm.so.2", "libdrm_amdgpu.so.1", "libexpat.so.1", "libz.so.1",
                "libwayland-client.so.0", "libwayland-server.so.0",
                # libwayland-egl.so.1 is dlopen()ed at runtime by wayland-sys
                # (wayland-egl.rs egl.rs:25 tries "libwayland-egl.so.1" then
