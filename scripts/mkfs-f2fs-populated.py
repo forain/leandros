@@ -2930,7 +2930,8 @@ def main():
                  "real PAM cannot verify a non-root caller without it")
     if not any(p.endswith("/pam_unix.so") for p in _ap_owned):
         sys.exit("mkfs: pam_unix.so missing from the Alpine set (linux-pam)")
-    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libdrm|libpipewire|libgst|libext2fs")
+    # libdrm is not in the deny list: x86_64 takes Alpine's libdrm (libdrm_amdgpu for radeonsi/RADV), same 2.4.134 ABI as the base copy it shadows.
+    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libpipewire|libgst|libext2fs")
     _sh = {"n": 0, "diff": 0}
     def _shadow(d, n, h):
         e = _ap_owned.get(("" if d == "/" else d) + "/" + n)
