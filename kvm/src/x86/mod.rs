@@ -4,9 +4,11 @@
 pub mod abi;
 pub mod caps;
 pub mod cpuid;
+pub mod emul;
 pub mod events;
 pub mod flush;
 pub mod msr;
 pub mod seg;
 pub mod vmcb;
+pub mod walk;
 pub mod xsave;
