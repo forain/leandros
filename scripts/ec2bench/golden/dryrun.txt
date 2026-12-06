@@ -1,0 +1,246 @@
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text
+== LeandrOS AMI
++ coldsnap --region us-east-1 upload build/ec2-x86_64.img
++ coldsnap --region us-east-1 wait snap-DRYRUN
++ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
++ aws ec2 register-image --region us-east-1 --name ec2bench-x86_64-leandros --architecture x86_64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
+ami: ami-DRYRUN
++ aws ec2 create-placement-group --group-name ec2bench-x86_64 --strategy cluster --tag-specifications ResourceType=placement-group\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
++ aws ec2 authorize-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY --tag-specifications ResourceType=security-group-rule\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
++ aws ec2 run-instances --image-id ami-LEANDROS --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-x86_64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
++ aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-x86_64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ aws ec2 run-instances --image-id ami-AL2023 --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-x86_64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-P\}\] --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ boot probes for L A P (running, ssh banner, ssh command)
+== push the benchmark binary
++ ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
++ ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
++ ssh P: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
+== peer servers
++ ssh P: nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
++ ssh L/A: discover EBS data volume and instance-store NVMe
+== metadata
++ ssh L: uname -srm; clocksource; ena version; nproc
++ ssh A: uname -srm; clocksource; ena version; nproc
++ ssh P: uname -srm; clocksource; ena version; nproc
+== rep 1/1: LeandrOS
++ ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
++ ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
++ ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
++ ssh L:  /tmp/ec2bench fork 1  [case fork rep 1 os leandros]
++ ssh L:  /tmp/ec2bench mmap 1  [case mmap rep 1 os leandros]
++ ssh L:  /tmp/ec2bench clock 1  [case clock rep 1 os leandros]
++ ssh L:  /tmp/ec2bench fault  [case fault rep 1 os leandros]
++ ssh L:  /tmp/ec2bench sleepjitter  [case sleepjitter rep 1 os leandros]
++ ssh L:  /tmp/ec2bench memcpy  [case memcpy rep 1 os leandros]
++ ssh L:  /tmp/ec2bench stream 1  [case stream1 rep 1 os leandros]
++ ssh L:  /tmp/ec2bench stream 2  [case stream2 rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 4 R  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench udprr PEER 5202 64 8  [case udprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench udprr PEER 5202 1400 8  [case udprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcprr PEER 5203 64 8  [case tcprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcprr PEER 5203 1400 8  [case tcprr rep 1 os leandros]
++ ssh P: nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh L:  /tmp/ec2bench udpblast PEER 5204 64 8  [case udp_tx rep 1 os leandros]
++ ssh P: cat /tmp/sink.out  [case udp_tx_rx_at_peer]
++ ssh L:  nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
++ ssh L: cat /tmp/sink.out  [case udp_rx rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
+== rep 1/1: AL2023
++ ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench fork 1  [case fork rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench mmap 1  [case mmap rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench clock 1  [case clock rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench fault  [case fault rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench sleepjitter  [case sleepjitter rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 R  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench udprr PEER 5202 64 8  [case udprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench udprr PEER 5202 1400 8  [case udprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcprr PEER 5203 64 8  [case tcprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcprr PEER 5203 1400 8  [case tcprr rep 1 os al2023]
++ ssh P: nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh A: sudo /tmp/ec2bench udpblast PEER 5204 64 8  [case udp_tx rep 1 os al2023]
++ ssh P: cat /tmp/sink.out  [case udp_tx_rx_at_peer]
++ ssh A: sudo nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
++ ssh A: cat /tmp/sink.out  [case udp_rx rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
+### x86_64 (c6id.large)
+
+| benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
+|---|---|---|---|---|
+== teardown (ec2bench-x86_64-*)
++ aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-x86_64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
++ aws ec2 terminate-instances --instance-ids i-DRY
++ aws ec2 wait instance-terminated --instance-ids i-DRY
++ aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-x86_64-\* --query Images\[\].ImageId --output text
++ aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
++ aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
++ aws ec2 delete-snapshot --region us-east-1 --snapshot-id snap-DRY
++ aws ec2 delete-placement-group --group-name ec2bench-x86_64
++ aws ec2 revoke-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY
+== verify: tagged leftovers (all must be empty)
++ aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=instance-state-name\,Values=pending\,running\,stopping\,stopped\,shutting-down --query Reservations\[\].Instances\[\].InstanceId --output text
++ aws ec2 describe-volumes --filters Name=tag:Project\,Values=leandros-test --query Volumes\[\].VolumeId --output text
++ aws ec2 describe-snapshots --owner-ids self --filters Name=tag:Project\,Values=leandros-test --query Snapshots\[\].SnapshotId --output text
++ aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test --query Images\[\].ImageId --output text
++ aws ec2 describe-spot-instance-requests --filters Name=tag:Project\,Values=leandros-test Name=state\,Values=open\,active --query SpotInstanceRequests\[\].SpotInstanceRequestId --output text
++ aws ec2 describe-placement-groups --filters Name=tag:Project\,Values=leandros-test --query PlacementGroups\[\].GroupName --output text
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text
+== LeandrOS AMI
++ coldsnap --region us-east-1 upload build/ec2-aarch64.img
++ coldsnap --region us-east-1 wait snap-DRYRUN
++ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
++ aws ec2 register-image --region us-east-1 --name ec2bench-aarch64-leandros --architecture arm64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
+ami: ami-DRYRUN
++ aws ec2 create-placement-group --group-name ec2bench-aarch64 --strategy cluster --tag-specifications ResourceType=placement-group\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
++ aws ec2 authorize-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY --tag-specifications ResourceType=security-group-rule\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
++ aws ec2 run-instances --image-id ami-LEANDROS --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-aarch64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
++ aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-aarch64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-A\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ aws ec2 run-instances --image-id ami-AL2023 --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --placement GroupName=ec2bench-aarch64 --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-P\}\] --user-data file://al2023-userdata.sh --query Instances\[0\].InstanceId --output text
++ boot probes for L A P (running, ssh banner, ssh command)
+== push the benchmark binary
++ ssh L: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
++ ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
++ ssh P: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
+== peer servers
++ ssh P: nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
++ ssh L/A: discover EBS data volume and instance-store NVMe
+== metadata
++ ssh L: uname -srm; clocksource; ena version; nproc
++ ssh A: uname -srm; clocksource; ena version; nproc
++ ssh P: uname -srm; clocksource; ena version; nproc
+== rep 1/1: LeandrOS
++ ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
++ ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
++ ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
++ ssh L:  /tmp/ec2bench fork 1  [case fork rep 1 os leandros]
++ ssh L:  /tmp/ec2bench mmap 1  [case mmap rep 1 os leandros]
++ ssh L:  /tmp/ec2bench clock 1  [case clock rep 1 os leandros]
++ ssh L:  /tmp/ec2bench fault  [case fault rep 1 os leandros]
++ ssh L:  /tmp/ec2bench sleepjitter  [case sleepjitter rep 1 os leandros]
++ ssh L:  /tmp/ec2bench memcpy  [case memcpy rep 1 os leandros]
++ ssh L:  /tmp/ec2bench stream 1  [case stream1 rep 1 os leandros]
++ ssh L:  /tmp/ec2bench stream 2  [case stream2 rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcp PEER 5201 8 4 R  [case tcp rep 1 os leandros]
++ ssh L:  /tmp/ec2bench udprr PEER 5202 64 8  [case udprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench udprr PEER 5202 1400 8  [case udprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcprr PEER 5203 64 8  [case tcprr rep 1 os leandros]
++ ssh L:  /tmp/ec2bench tcprr PEER 5203 1400 8  [case tcprr rep 1 os leandros]
++ ssh P: nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh L:  /tmp/ec2bench udpblast PEER 5204 64 8  [case udp_tx rep 1 os leandros]
++ ssh P: cat /tmp/sink.out  [case udp_tx_rx_at_peer]
++ ssh L:  nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
++ ssh L: cat /tmp/sink.out  [case udp_rx rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_ebs rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
++ ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
+== rep 1/1: AL2023
++ ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench fork 1  [case fork rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench mmap 1  [case mmap rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench clock 1  [case clock rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench fault  [case fault rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench sleepjitter  [case sleepjitter rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench memcpy  [case memcpy rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench stream 1  [case stream1 rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench stream 2  [case stream2 rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 S  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 1 R  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 S  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcp PEER 5201 8 4 R  [case tcp rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench udprr PEER 5202 64 8  [case udprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench udprr PEER 5202 1400 8  [case udprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcprr PEER 5203 64 8  [case tcprr rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench tcprr PEER 5203 1400 8  [case tcprr rep 1 os al2023]
++ ssh P: nohup /tmp/ec2bench udpsink 5204 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh A: sudo /tmp/ec2bench udpblast PEER 5204 64 8  [case udp_tx rep 1 os al2023]
++ ssh P: cat /tmp/sink.out  [case udp_tx_rx_at_peer]
++ ssh A: sudo nohup /tmp/ec2bench udpsink 5205 8 > /tmp/sink.out 2>&1 </dev/null &
++ ssh P: /tmp/ec2bench udpblast SUT 5205 64 8
++ ssh A: cat /tmp/sink.out  [case udp_rx rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_ebs rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 1 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  randread 4096 16 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 1 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os al2023]
++ ssh A: sudo env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os al2023]
+### aarch64 (c7gd.large)
+
+| benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
+|---|---|---|---|---|
+== teardown (ec2bench-aarch64-*)
++ aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=tag:Name\,Values=ec2bench-aarch64-\* Name=instance-state-name\,Values=pending\,running\,stopping\,stopped --query Reservations\[\].Instances\[\].InstanceId --output text
++ aws ec2 terminate-instances --instance-ids i-DRY
++ aws ec2 wait instance-terminated --instance-ids i-DRY
++ aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test Name=name\,Values=ec2bench-aarch64-\* --query Images\[\].ImageId --output text
++ aws ec2 describe-images --image-ids ami-DRY --query Images\[0\].BlockDeviceMappings\[0\].Ebs.SnapshotId --output text
++ aws ec2 deregister-image --region us-east-1 --image-id ami-DRY
++ aws ec2 delete-snapshot --region us-east-1 --snapshot-id snap-DRY
++ aws ec2 delete-placement-group --group-name ec2bench-aarch64
++ aws ec2 revoke-security-group-ingress --group-id sg-DRY --protocol=-1 --source-group sg-DRY
+== verify: tagged leftovers (all must be empty)
++ aws ec2 describe-instances --filters Name=tag:Project\,Values=leandros-test Name=instance-state-name\,Values=pending\,running\,stopping\,stopped\,shutting-down --query Reservations\[\].Instances\[\].InstanceId --output text
++ aws ec2 describe-volumes --filters Name=tag:Project\,Values=leandros-test --query Volumes\[\].VolumeId --output text
++ aws ec2 describe-snapshots --owner-ids self --filters Name=tag:Project\,Values=leandros-test --query Snapshots\[\].SnapshotId --output text
++ aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test --query Images\[\].ImageId --output text
++ aws ec2 describe-spot-instance-requests --filters Name=tag:Project\,Values=leandros-test Name=state\,Values=open\,active --query SpotInstanceRequests\[\].SpotInstanceRequestId --output text
++ aws ec2 describe-placement-groups --filters Name=tag:Project\,Values=leandros-test --query PlacementGroups\[\].GroupName --output text
