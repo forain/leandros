@@ -242,7 +242,7 @@ static void b_memcpy(void) {
         memset(a, 1, sz[k]); memset(b, 2, sz[k]);
         uint64_t t0 = now_ns(), bytes = 0;
         while (now_ns() - t0 < 300000000ull) {
-            for (int i = 0; i < 8; i++) { memcpy(b, a, sz[k]); __asm__ volatile("" ::: "memory"); }
+            for (int i = 0; i < 8; i++) { a[i] = (char)(bytes >> 12); memcpy(b, a, sz[k]); __asm__ volatile("" :: "r"(a), "r"(b) : "memory"); }
             bytes += 8 * sz[k];
         }
         double s = (double)(now_ns() - t0) / 1e9;
