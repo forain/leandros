@@ -6,6 +6,8 @@
 //! stops feeding past the deadline, so the machine resets into Linux; a
 //! `tryboot-commit` confirm disarms it, `tryboot_state::HOLD_UNTIL` defers it).
 //!
+//! `wdt.fch.hang=<s>` is the window-test hang (cpu0 `cli; hlt` after that many seconds).
+//!
 //! The probe reads PCI 00:14.0 (the FCH SMBus function, where Linux finds it)
 //! and is inert on anything else: QEMU and Intel boards print one line.
 //! Fed from `sched::set_hw_watchdog_hook` (every 0.5 s on cpu0, IRQ context),
@@ -24,6 +26,9 @@ static TRIAL_MIN: AtomicU32 = AtomicU32::new(0);
 static PANICKED: AtomicBool = AtomicBool::new(false);
 static FED: AtomicBool = AtomicBool::new(false);
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// `wdt.fch.hang=<s>` (window test only): cpu0 does `cli; hlt` from the feed hook
+/// that many seconds after boot; the hardware must reset the machine. 0 = off.
+static HANG_AT_S: AtomicU32 = AtomicU32::new(0);
 
 /// Registration seam for the /dev/watchdog framework (lane piwdt:
 /// `sched::wdtdev::set_hw`). Until it is merged nothing implements this.
@@ -60,6 +65,11 @@ fn feed_hook() {
     use sched::tryboot_state::{CONFIRMED, HOLD_UNTIL};
     let va = WDT_VA.load(Ordering::Acquire);
     if va == 0 { return; }
+    let h = HANG_AT_S.load(Ordering::Relaxed);
+    if h != 0 && sched::monotonic_ns() >= h as u64 * 1_000_000_000 {
+        serial_debug("[WDT] fch: wdt.fch.hang: cpu0 cli; hlt now\n");
+        loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) } }
+    }
     let ok = l::may_feed(PANICKED.load(Ordering::Acquire), TRIAL_MIN.load(Ordering::Relaxed),
                          CONFIRMED.load(Ordering::Acquire), sched::monotonic_ns(), HOLD_UNTIL.load(Ordering::Acquire));
     if ok {
@@ -102,6 +112,8 @@ pub fn init(cmdline: &str) {
     mm::kva::iounmap(pm_va);
     match r {
         Ok(fired) => {
+            let hang = cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("wdt.fch.hang=")).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            HANG_AT_S.store(hang, Ordering::Relaxed);
             TRIAL_MIN.store(cfg.trial_deadline_min, Ordering::Relaxed);
             WDT_VA.store(base, Ordering::Release);
             ARMED.store(true, Ordering::Release);
