@@ -68,6 +68,22 @@ Knobs: `gic.its=0` (no ITS), `gic.its.force=1` (keep the ITS although the selfte
 `its.sweep=1` (diagnostics, off by default; the ITS is still turned off afterwards when the selftest
 failed). `a64itstest.py` checks the selftest, the sweep and net/NVMe MSI-X on QEMU.
 
+### Staged experiment `its.diag2=1` (lane ec2its2, 2026-12-06)
+
+One boot runs every hypothesis of orch/designs/its-graviton.md and prints one line per stage:
+`ITS diag2 C0|S1|S2|S3|S4: delivered|NO`, after an S0 dump (`[ITS2] S0 ...`: GITS_IIDR, GITS_TYPER, GICD_IIDR,
+GICD_TYPER/TYPER2 and, for both redistributors, IIDR, TYPER, CTLR, PROPBASER, PENDBASER, WAKER, read before any
+ITS or GICR write of ours). C0 pends the last SPI through GICD_ISPENDR (non-ITS delivery control); S1 is the
+baseline selftest; S2 writes PROPBASER with IDbits = GICD_TYPER.IDbits (15) through RD1 (its LPIs still off), reads
+both redistributors back (`global=` says whether RD0 followed) and reruns the selftest on RD0 with the 64 KiB
+table; S3 enables RD1 in the Linux order (ITS already on, own pending table + PTZ, EnableLPIs, then MAPC ICID 1 +
+INVALL + SYNC) with the first AP observing ICC_HPPIR1_EL1; S4 re-maps collection 0 with INVALL once both
+redistributors are LPI-enabled and reruns the selftest. The ITS stays on while diagnostics run; the usual gate
+turns it off afterwards when the baseline failed. QEMU virt+ITS (TCG): every stage delivers (S2 reports
+`PROPBASER is per redistributor` there, so IDbits 15 is only proven on RD1 by S3). `a64itstest.py` boot 2 checks
+the five lines. Not yet run on Graviton: the AMI upload is blocked, because the test IAM user may not tag a
+snapshot made by `coldsnap` (StartSnapshot), neither with `--tag` nor afterwards.
+
 ## Building the image
 
 ```bash
