@@ -73,7 +73,14 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCu
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
-    dst.regions.resize(src.regions.len(), None);
+    // Only as many slots as the parent really uses: its table is index-keyed and
+    // keeps its trailing holes after munmap churn (1500 joined threads left a
+    // 1 MiB table, copied into every child), and `AddressSpace::new` starts at
+    // 128 slots of 320 bytes (40 KiB) that a typical child never fills.
+    let used = src.regions.iter().rposition(|r| r.is_some()).map_or(0, |i| i + 1);
+    dst.regions = alloc::vec::Vec::new();
+    dst.regions.reserve_exact(used);
+    dst.regions.resize(used, None);
     CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0,
                   private_rw_pages: 0, new_root: new_page_table_root, steps: 0 }
 }
@@ -130,6 +137,12 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
     let _cow_guard = COW_LOCK.lock();
+    // The child table is trimmed to the parent's last used slot (clone_as_begin);
+    // the parent's own trailing holes are dropped to match.
+    if src.regions.len() > c.dst.regions.len() && src.regions[c.dst.regions.len()..].iter().all(|r| r.is_none()) {
+        src.regions.truncate(c.dst.regions.len());
+        src.regions.shrink_to_fit();
+    }
     if src.regions.len() != c.dst.regions.len() { return Err(()); }
     c.steps += 1;
     let src_root = src.root();

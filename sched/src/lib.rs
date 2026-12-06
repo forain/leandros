@@ -23,6 +23,7 @@
 extern crate alloc;
 
 pub mod clone;
+pub mod oom;
 pub mod asfree;
 pub mod wedge;
 pub mod wdtcore;
@@ -7214,6 +7215,15 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(true, Ordering::Relaxed);
             false
         }
+        mm::vmm::Fault::Oom => {
+            // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
+            // the access. Nothing left to kill: pid 1 waits for memory to come
+            // back; anyone else dies of the fault, as before.
+            if oom::on_fault_oom() { return true; }
+            if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
+            if !quiet { report_segv(pid, addr, is_write); }
+            false
+        }
         mm::vmm::Fault::Segv => {
             // A fault inside a fault-tolerant uaccess copy is an expected
             // EFAULT the arch handler resumes from, not a crash: say nothing
@@ -7845,6 +7855,10 @@ pub fn task_census() -> (usize, usize) {
 /// (`admit_locked`), which is what makes them exact; this early pass only
 /// spares a doomed fork its stack and address-space copy.
 pub fn fork_admission(new_process: bool) -> isize {
+    // Memory first: a fork/thread that cannot be paid for from outside the
+    // reserve is ENOMEM, not a panic in a later kernel allocation. Room for the
+    // kernel stack, page tables and the first heap objects of a few forks racing.
+    if mm::buddy::refuse_for_memory(KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE * 8) { return -12; }
     let pid = current_pid();
     let rq = RUN_QUEUE.lock();
     if admit_locked(&rq, new_process) != 0 { return -11; }

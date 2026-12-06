@@ -637,6 +637,8 @@ SUITES = {
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
+    # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
+    "oomtest": ["/bin/oomtest"],
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
     "flatpak": ["host:flatpaktest.py"],
@@ -1506,6 +1508,8 @@ def main(argv):
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
+    if "oomtest" in suites:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "1G")  # small on purpose: the test exhausts it
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:

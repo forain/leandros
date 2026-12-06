@@ -7344,7 +7344,11 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
-    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
+    w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
+    w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
+    w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
     let (hits, fills, reclaimed) = mm::pagecache::legacy_stats();
     w.s("\npagecache_pages "); w.i(mm::pagecache::cached_pages() as isize);

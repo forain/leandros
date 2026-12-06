@@ -136,6 +136,59 @@ pub fn total_pages() -> usize { TOTAL_PAGES.load(Ordering::Relaxed) }
 /// Return approximate number of free pages.
 pub fn free_pages()  -> usize { FREE_PAGES.load(Ordering::Relaxed) }
 
+/// Pages the kernel keeps back from user-driven allocations (anonymous and
+/// copy-on-write faults, page tables), like Linux's min watermark: 1/32 of
+/// RAM, at least 8 MiB and at most 256 MiB (never more than a quarter of RAM).
+/// Kernel-internal allocations (heap, kernel stacks, exit paths, the OOM
+/// killer's own bookkeeping) may still use it, so the allocations a dying or
+/// forking task needs keep succeeding while user memory is exhausted; the
+/// kernel heap cannot fail soft (`Vec` aborts), the user side can.
+pub fn reserve_pages() -> usize {
+    (total_pages() / 32).clamp(2048, 65536).min(total_pages() / 4)
+}
+
+/// True when fewer than `reserve_pages() + extra` frames are free.
+pub fn below_reserve(extra: usize) -> bool {
+    free_pages() < reserve_pages() + extra
+}
+
+static ADMIT_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// How many fork/clone/thread creations were refused for lack of memory.
+pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
+
+/// Admission test for work that allocates kernel memory on a user's behalf
+/// (fork, clone, thread creation): true (and counted) when `extra` frames
+/// beyond the reserve are not free, after giving back unmapped page cache.
+pub fn refuse_for_memory(extra: usize) -> bool {
+    let need = reserve_pages() + extra;
+    if free_pages() >= need { return false; }
+    crate::pagecache::emergency_reclaim(need.min(4096));
+    if free_pages() >= need { return false; }
+    ADMIT_REFUSED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
+/// How many user-driven allocations were refused by the reserve.
+pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
+
+/// [`alloc`] for memory a user process drives (faults, page tables): refused
+/// with `None` (silently) once it would dip into the reserve, after one
+/// attempt to give back unmapped page-cache frames. The caller reports ENOMEM
+/// or starts the OOM killer.
+#[track_caller]
+pub fn alloc_user(order: usize) -> Option<usize> {
+    let need = reserve_pages() + (1usize << order);
+    if free_pages() < need {
+        crate::pagecache::emergency_reclaim(need.min(4096));
+        if free_pages() < need {
+            USER_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
+    alloc(order)
+}
+
 /// A free list for one order level.
 ///
 /// Doubly-linked: each free block stores its own `next` pointer at byte

@@ -14,7 +14,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use crate::paging::{PageFlags, map_page, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
-use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, free as buddy_free};
+use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, alloc_user as buddy_alloc_user, free as buddy_free};
 
 // ── POSIX mmap/mprotect protection flags ─────────────────────────────────────
 pub const PROT_NONE:  u32 = 0;
@@ -364,6 +364,9 @@ pub enum Fault {
     Segv,
     /// A file page past end of file, or a read error: SIGBUS.
     Bus,
+    /// No frame (or page table) left for a user page: the caller runs the OOM
+    /// killer and retries; it is never a bad access.
+    Oom,
 }
 
 /// A file-backed fault whose read the caller performs with the address
@@ -712,7 +715,7 @@ impl AddressSpace {
         const NONE: Option<VmaRegion> = None;
         Self {
             page_table_root,
-            regions: alloc::vec![NONE; 128],
+            regions: alloc::vec![NONE; 24],
             heap_start: 0,
             heap_end: 0,
             busy: core::sync::atomic::AtomicBool::new(false),
@@ -1275,7 +1278,7 @@ impl AddressSpace {
             let va = p.win_va + i * PAGE_SIZE;
             if !unsafe { map_page(page_table_root, va, phys, install) } {
                 crate::pageref::unref_or_free(phys, 0);
-                if i == first { release_all(i + 1); return Fault::Segv; }
+                if i == first { release_all(i + 1); return Fault::Oom; }
                 release_all(i + 1);
                 break;
             }
@@ -1385,9 +1388,9 @@ impl AddressSpace {
                 crate::paging::tlbstat::COW_REUSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return FaultPlan::Done(Fault::Handled);
             }
-            let new_phys = match buddy_alloc(0) {
+            let new_phys = match buddy_alloc_user(0) {
                 Some(p) => p,
-                None    => return FaultPlan::Done(Fault::Segv), // OOM
+                None    => return FaultPlan::Done(Fault::Oom), // OOM
             };
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -1415,7 +1418,7 @@ impl AddressSpace {
             tlb_flush_range(page_table_root, page_va, 1);
             if !unsafe { map_page(page_table_root, page_va, new_phys, region.flags) } {
                 buddy_free(new_phys, 0);
-                return FaultPlan::Done(Fault::Segv);
+                return FaultPlan::Done(Fault::Oom);
             }
             region.lazy_pages[page_idx] = new_phys;
             region.set_written(page_idx, true);
@@ -1531,7 +1534,7 @@ impl AddressSpace {
         if let Some(obj) = region.shm.as_ref() {
             let phys = match obj.get_or_alloc(region.shm_pgoff + page_idx) {
                 Some(p) => p,
-                None    => return FaultPlan::Done(Fault::Segv), // OOM
+                None    => return FaultPlan::Done(Fault::Oom),
             };
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
@@ -1544,14 +1547,14 @@ impl AddressSpace {
             region.lazy_count += 1;
             return FaultPlan::Done(Fault::Handled);
         }
-        let phys = match buddy_alloc(0) {
+        let phys = match buddy_alloc_user(0) {
             Some(p) => p,
-            None    => return FaultPlan::Done(Fault::Segv), // OOM
+            None    => return FaultPlan::Done(Fault::Oom), // OOM
         };
         unsafe { (crate::phys_to_virt(phys) as *mut u8).write_bytes(0, PAGE_SIZE); }
         if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
             buddy_free(phys, 0);
-            return FaultPlan::Done(Fault::Segv);
+            return FaultPlan::Done(Fault::Oom);
         }
         if region.lazy_pages.len() <= page_idx {
             region.lazy_pages.resize(page_idx + 1, 0);
@@ -1643,11 +1646,11 @@ impl AddressSpace {
             // read did not leave in the cache (evicted meanwhile, or changed
             // under it) is read again by the retried access.
             if shared && p.key != 0 { if i == 0 { return Fault::Handled; } continue; }
-            let phys = match buddy_alloc(0) {
+            let phys = match buddy_alloc_user(0) {
                 Some(p) => p,
                 // OOM on a fault-around page is not a failure as long as the
                 // faulting page itself (i == 0) was populated.
-                None => return if i > 0 { Fault::Handled } else { Fault::Segv },
+                None => return if i > 0 { Fault::Handled } else { Fault::Oom },
             };
             let dst = crate::phys_to_virt(phys) as *mut u8;
             unsafe { dst.write_bytes(0, PAGE_SIZE); }
@@ -1680,7 +1683,7 @@ impl AddressSpace {
             };
             if !mapped {
                 crate::pageref::unref_or_free(phys, 0);
-                return if i > 0 { Fault::Handled } else { Fault::Segv };
+                return if i > 0 { Fault::Handled } else { Fault::Oom };
             }
             region.lazy_pages[idx] = phys;
             region.lazy_count += 1;

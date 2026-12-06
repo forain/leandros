@@ -2201,6 +2201,14 @@ fn dispatch_inner(
 ) -> isize {
     let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
+    // Calls that make the kernel allocate on a user's behalf without bound
+    // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
+    // reserve is left, instead of draining it: the kernel heap cannot fail soft.
+    if matches!(number, PIPE | PIPE2 | SOCKET | SOCKETPAIR | EVENTFD2 | EPOLL_CREATE1
+                      | INOTIFY_INIT1 | FANOTIFY_INIT | MEMFD_CREATE | TIMERFD_CREATE | SIGNALFD4)
+        && mm::buddy::below_reserve(0) {
+        return enomem_site("syscall/below-reserve");
+    }
     match number {
         // ── Leandros-private IPC syscalls ───────────────────────────────────────
         SYS_IPC_SEND => sys_send(a0, a1, a2),

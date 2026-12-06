@@ -1983,6 +1983,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("taskmaxtest", p, 0o100755))
 
+    # oomtest: memory exhaustion (fork bomb, mmap hog, thread bomb) must not panic the kernel.
+    p = f"userland/oomtest/target/{_musl_triple}/release/oomtest"
+    if os.path.exists(p):
+        bin_files.append(("oomtest", p, 0o100755))
+
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its
     # first one) without the compositor turning the output back on.
