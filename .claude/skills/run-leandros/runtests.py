@@ -348,6 +348,8 @@ SUITES = {
     "ffreq": [FFREQ_CHECK],
     "e2fs": [E2FS_CHECK],
     "devmem": ["/bin/devmemtest"],
+    # lane jobrepro: terminal job control alone (also part of regress).
+    "job": ["/bin/jobtest"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
