@@ -1027,7 +1027,22 @@ fn poll_lost_wake_run(drop_one: bool) -> bool {
         }
     }
     let mut hung = false;
-    for h in hs { if !join_deadline(h, t0, 120) { hung = true; } }
+    // Progress-based, not a fixed total budget: a slow host (load 23: ~800 trips/s, 95k of 128k
+    // trips in 120 s) must still finish, while a lost wake never completes (the waiter's own
+    // 1 s/2 s check counts it as lost) and a wedged run stops advancing `trips`.
+    {
+        let (mut last, mut last_at) = (trips.load(SeqCst), Instant::now());
+        while !hs.iter().all(|h| h.is_finished()) {
+            let now = trips.load(SeqCst);
+            if now != last { last = now; last_at = Instant::now(); }
+            if last_at.elapsed() > Duration::from_secs(30) || t0.elapsed() > Duration::from_secs(1800) {
+                hung = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !hung { for h in hs { let _ = h.join(); } }
     for f in fds { unsafe { close(f); } }
     let (l, t, d) = (lost.load(SeqCst), trips.load(SeqCst), delayed.load(SeqCst));
     let want = N * pairs.len() as u64;
