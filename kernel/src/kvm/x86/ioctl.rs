@@ -5,11 +5,12 @@ use super::*;
 use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::msr;
+use ::kvm::abi::ioctl::{KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK};
 
 fn host_msrs() -> msr::HostMsrs { msr::HostMsrs::default() }
 
-fn ent_bytes(v: &[Entry]) -> &[u8] {
-    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, core::mem::size_of_val(v)) }
+fn to_k(v: &[Entry]) -> Vec<KvmCpuidEntry2> {
+    v.iter().map(|e| KvmCpuidEntry2 { function: e.function, index: e.index, flags: e.flags, eax: e.eax, ebx: e.ebx, ecx: e.ecx, edx: e.edx, padding: [0; 3] }).collect()
 }
 
 /// struct kvm_cpuid2 { u32 nent; u32 padding; entries[] }: E2BIG protocol (nent is written back).
@@ -18,7 +19,8 @@ fn cpuid_out(arg: usize, list: &[Entry]) -> isize {
     let n = list.len() as u32;
     if wr(arg, &n) != 0 { return -EFAULT; }
     if nent < n { return -7; }
-    if unsafe { ua::copy_to_user(arg + 8, ent_bytes(list).as_ptr(), core::mem::size_of_val(list)) } != 0 { return -EFAULT; }
+    let k = to_k(list);
+    if n != 0 && unsafe { ua::copy_to_user(arg + 8, k.as_ptr() as *const u8, k.len() * core::mem::size_of::<KvmCpuidEntry2>()) } != 0 { return -EFAULT; }
     0
 }
 
@@ -167,8 +169,9 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         KVM_SET_CPUID2 => {
             let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return Some(e) };
             if n > 256 { return Some(-EINVAL); }
-            let mut t = alloc::vec![Entry::default(); n as usize];
-            if n != 0 && unsafe { ua::copy_from_user(t.as_mut_ptr() as *mut u8, arg + 8, n as usize * 32) } != 0 { return Some(-EFAULT); }
+            let mut k = alloc::vec![KvmCpuidEntry2::default(); n as usize];
+            if n != 0 && unsafe { ua::copy_from_user(k.as_mut_ptr() as *mut u8, arg + 8, n as usize * core::mem::size_of::<KvmCpuidEntry2>()) } != 0 { return Some(-EFAULT); }
+            let t: Vec<Entry> = k.iter().map(|e| Entry { function: e.function, index: e.index, flags: e.flags, eax: e.eax, ebx: e.ebx, ecx: e.ecx, edx: e.edx }).collect();
             st.mf = msr::MsrFeatures::from_cpuid(&t);
             st.cpuid = t;
             0
@@ -251,7 +254,7 @@ pub fn host_tsc_khz() -> u32 {
     let t0 = rdtsc(); let n0 = sched::monotonic_ns();
     while sched::monotonic_ns() - n0 < 5_000_000 { core::hint::spin_loop(); }
     let (t1, n1) = (rdtsc(), sched::monotonic_ns());
-    let khz = ((t1 - t0) as u128 * 1_000_000 / (n1 - n0) as u128 / 1000) as u32;
+    let khz = ((t1 - t0) as u128 * 1_000_000 / (n1 - n0) as u128) as u32;
     // Round to the nearest 10 kHz: a kHz-exact value from a noisy calibration would only be a coin flip.
     let khz = (khz + 5) / 10 * 10;
     CACHE.store(khz, Ordering::Relaxed);

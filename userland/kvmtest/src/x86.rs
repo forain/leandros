@@ -545,7 +545,7 @@ unsafe fn long_regs(x: &X) -> bool {
     let code = Seg { base: 0, limit: 0xffff_ffff, selector: 8, type_: 11, present: 1, dpl: 0, db: 0, s: 1, l: 1, g: 1, avl: 0, unusable: 0, pad: 0 };
     let data = Seg { base: 0, limit: 0xffff_ffff, selector: 16, type_: 3, present: 1, dpl: 0, db: 1, s: 1, l: 0, g: 1, avl: 0, unusable: 0, pad: 0 };
     s.cs = code; s.ds = data; s.es = data; s.fs = data; s.gs = data; s.ss = data;
-    s.cr0 = 0x8000_0033; s.cr3 = 0x3000; s.cr4 = 0x20; s.efer = 0x500;
+    s.cr0 = 0x8000_0033; s.cr3 = 0x3000; s.cr4 = 0x620; s.efer = 0x500; // PAE + OSFXSR + OSXMMEXCPT
     if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return false; }
     let mut r = Regs::default(); r.rip = CODE; r.rflags = 2; r.rsp = 0x7f00;
     ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs) == 0
@@ -757,14 +757,14 @@ unsafe fn ph_memslot() -> bool {
     let Some(x) = setup_x(n, kvm, code!(g_basic_s, g_basic_e)) else { return false };
     let Some(r2) = guest_ram(n, 0x10000) else { return false };
     if set_slot(x.vm, 1, 0, 0x100000, 0x10000, r2) != 0 { return fail(n, b"second slot errno", errno() as u64); }
-    if set_slot(x.vm, 2, 0, 0x108000, 0x10000, r2) != -1 || errno() != EINVAL_ { return fail(n, b"overlapping slot (want EINVAL)", errno() as u64); }
+    if set_slot(x.vm, 2, 0, 0x108000, 0x10000, r2) != -1 || errno() != 17 { return fail(n, b"overlapping slot (want EEXIST)", errno() as u64); }
     if set_slot(x.vm, 3, 0, 0x300001, 0x1000, r2) != -1 || errno() != EINVAL_ { return fail(n, b"unaligned gpa (want EINVAL)", errno() as u64); }
     if set_slot(x.vm, 1, 0, 0x100000, 0, r2) != 0 { return fail(n, b"delete slot errno", errno() as u64); }
     if set_slot(x.vm, 1, 0, 0x100000, 0x10000, r2) != 0 { return fail(n, b"re-add slot errno", errno() as u64); }
     if !expect_io(n, &x, b"run", 0x80, true, 1) { return false; }
     if !expect(n, &x, b"hlt", X_HLT) { return false; }
     if mem16(&x, 0x2000) != 0xBEEF { return fail(n, b"store into slot 0", mem16(&x, 0x2000) as u64); }
-    pass(n, b"memslots: add, overlap/unaligned EINVAL, delete, re-add; guest store lands in the host mapping")
+    pass(n, b"memslots: add, overlap EEXIST, unaligned EINVAL, delete, re-add; guest store lands in the host mapping")
 }
 
 unsafe fn ph_rofault() -> bool {
