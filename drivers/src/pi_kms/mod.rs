@@ -42,6 +42,7 @@ pub mod proc;
 pub mod pv;
 pub mod regs;
 pub mod timing;
+pub mod yuv;
 
 pub use modeset::{big_allowed, boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
 
