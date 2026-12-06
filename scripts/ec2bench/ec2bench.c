@@ -252,7 +252,7 @@ static void b_memcpy(void) {
         free(a); free(b);
     }
 }
-#define STN (16u << 20)  // doubles per array: 128 MiB each
+#define STN (8u << 20)  // doubles per array: 64 MiB each (fits 1 GiB instances, > LLC share)
 static double *sa, *sb, *sc;
 struct stj { int id, nt, op; };
 static void *st_thread(void *x) {
@@ -531,6 +531,7 @@ static void blk_bench(int argc, char **argv) {
     if (fd < 0) { used_direct = 0; fd = open(path, fl); }
     if (fd < 0) { emit("blk", "\"error\":\"open %s\"", strerror(errno)); return; }
     uint64_t size = argc > 8 ? (uint64_t)atol(argv[8]) << 20 : (uint64_t)lseek(fd, 0, SEEK_END);
+    uint64_t real_mib = size >> 20;
     if (size > (4ull << 30)) size = 4ull << 30;
     if (size < bs * 16) { emit("blk", "\"error\":\"size unknown or too small (%llu)\"", (unsigned long long)size); return; }
     if (nt > 64) nt = 64;
@@ -557,8 +558,8 @@ static void blk_bench(int argc, char **argv) {
     qsort(all, k, sizeof *all, cmp64);
     char nm[64];
     snprintf(nm, sizeof nm, "blk_%s_%zuk_j%d", mode, bs >> 10, nt);
-    emit(nm, "\"iops\":%.0f,\"mb_per_s\":%.1f,\"clat_p50_us\":%.1f,\"clat_p99_us\":%.1f,\"direct\":%d,\"cpu_pct\":%.1f,\"errno\":%d",
-         (double)ops / e, (double)bytes / e / 1e6, pct(all, k, .5) / 1e3, pct(all, k, .99) / 1e3, used_direct, cpu, err);
+    emit(nm, "\"size_mib\":%llu,\"iops\":%.0f,\"mb_per_s\":%.1f,\"clat_p50_us\":%.1f,\"clat_p99_us\":%.1f,\"direct\":%d,\"cpu_pct\":%.1f,\"errno\":%d",
+         (unsigned long long)real_mib, (double)ops / e, (double)bytes / e / 1e6, pct(all, k, .5) / 1e3, pct(all, k, .99) / 1e3, used_direct, cpu, err);
 }
 
 int main(int argc, char **argv) {

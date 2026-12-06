@@ -26,13 +26,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 die() { echo "ec2-bench: $*" >&2; exit 1; }
 
-DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""; NOPEER=0; PG_OK=1
+DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""; NOPEER=0; PG_OK=1; ROLES="L A"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY=1; shift ;;
         --arch) ARCH="${2:?}"; shift 2 ;;
         --type) TYPE="${2:?}"; shift 2 ;;
         --spot) SPOT=1; shift ;;
+        --roles) ROLES="${2:?}"; shift 2 ;;   # e.g. "A" to run only the AL2023 SUT
         --no-peer) NOPEER=1; shift ;;   # loopback network cases on the SUT, no peer instance, no placement group
         --reps) REPS="${2:?}"; shift 2 ;;
         --out) OUT="${2:?}"; shift 2 ;;
@@ -190,13 +191,13 @@ DISCOVER='for d in /sys/block/nvme*n1; do n=$(basename $d); m=$(cat $d/device/mo
  parts=$(ls $d 2>/dev/null | grep -c "^${n}p"); echo "$n model=$m gib=$s parts=$parts"; done'
 discover_disks() {
     if (( DRY )); then echo "+ ssh L/A: discover EBS data volume and instance-store NVMe" >&2; return; fi
-    for r in A L; do
+    for r in $ROLES; do
         local out; out="$(rssh "$r" "$DISCOVER" 2>/dev/null)"
         echo "$out" | sed "s/^/disks $r: /" >&2
         local ebs nvme
         ebs="$(echo "$out" | awk '/model=AmazonElasticBlockStore/ && /gib=8 / && /parts=0/ {print "/dev/"$1; exit}')"
         nvme="$(echo "$out" | awk '/model=AmazonEC2NVMeInstanceStorage/ {print "/dev/"$1; exit}')"
-        if [[ $r == A ]]; then EBS_DEV_A="$ebs"; NVME_DEV_A="$nvme"; else EBS_DEV_L="${LEANDROS_EBS_DEV:-$ebs}"; NVME_DEV_L="${LEANDROS_NVME_DEV:-$nvme}"; fi
+        if [[ $r == A ]]; then EBS_DEV_A="$ebs"; NVME_DEV_A="$nvme"; else EBS_DEV_L="${LEANDROS_EBS_DEV:-/dev/nvme1n1}"; NVME_DEV_L="${LEANDROS_NVME_DEV:-/dev/nvme2n1}"; fi
     done
 }
 
@@ -247,6 +248,10 @@ emit_cases() {  # emit_cases <role> <rep> : runs the suite on SUT <role>, one JS
     for pair in "ebs:$ebs" "nvme:$nvme"; do
         label="${pair%%:*}"; dev="${pair#*:}"
         [[ -n "$dev" || $DRY == 1 ]] || { say "no $label device on $os, skipping"; continue; }
+        if (( ! DRY )); then   # write tests only on the 8 GiB scratch volume / the large instance-store disk
+            local sz; sz="$(rssh "$r" "$su $B blk $dev randread 4096 1 0.2 1" 2>/dev/null | sed -n 's/.*"size_mib":\([0-9]*\).*/\1/p' | head -1)"
+            if [[ "$label" == ebs && "$sz" != 8192 ]] || [[ "$label" == nvme && "${sz:-0}" -lt 51200 ]]; then say "$label $dev on $os has size '${sz:-?}' MiB, not the scratch device: skipped"; continue; fi
+        fi
         local w="env EC2BENCH_ALLOW_WRITE=1"
         run1 "blk_$label" "$r" "$su $B blk $dev randread 4096 1 $d 1"
         run1 "blk_$label" "$r" "$su $B blk $dev randread 4096 16 $d 1"
@@ -263,19 +268,26 @@ run_peer_sink() {  # fetch the peer-side sink result of the tx test (the receive
 }
 collect_meta() {
     say "== metadata"
-    for r in L A P; do
+    for r in $ROLES P; do
         (( NOPEER )) && [[ $r == P ]] && continue
         if (( DRY )); then echo "+ ssh $r: uname -srm; clocksource; ena version; nproc" >&2; continue; fi
         { echo "## $r"; rssh "$r" 'uname -srm; nproc; cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>&1; cat /sys/module/ena/version 2>&1; cat /proc/net/nic 2>&1 | head -20'; } >> "$OUT/meta.txt"
     done
 }
+ensure_binary() {  # push the binary to the SUTs that lack it (idempotent)
+    (( DRY )) && return
+    for r in $ROLES; do
+        rssh "$r" "test -x $B" 2>/dev/null || ssh "${SSHO[@]}" -i "$EC2_KEY_FILE" "$(user_of "$r")@$(addr_of "$r")" "cat > $B && chmod +x $B" < "$OUT/bin/ec2bench-$ARCH" || die "push to $r failed"
+    done
+}
 do_run() {
     load_state
+    ensure_binary
+    [[ -n "${EBS_DEV_A:-}${EBS_DEV_L:-}" ]] || discover_disks
     collect_meta
     local rep
     for ((rep = 1; rep <= REPS; rep++)); do
-        say "== rep $rep/$REPS: LeandrOS"; emit_cases L "$rep"
-        say "== rep $rep/$REPS: AL2023";  emit_cases A "$rep"
+        for r in $ROLES; do say "== rep $rep/$REPS: $r"; emit_cases "$r" "$rep"; done
     done
 }
 

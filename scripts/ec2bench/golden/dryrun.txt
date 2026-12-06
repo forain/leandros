@@ -20,11 +20,12 @@ ami: ami-DRYRUN
 == peer servers
 + ssh P: nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
 + ssh L/A: discover EBS data volume and instance-store NVMe
++ ssh L/A: discover EBS data volume and instance-store NVMe
 == metadata
 + ssh L: uname -srm; clocksource; ena version; nproc
 + ssh A: uname -srm; clocksource; ena version; nproc
 + ssh P: uname -srm; clocksource; ena version; nproc
-== rep 1/1: LeandrOS
+== rep 1/1: L
 + ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
 + ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
 + ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
@@ -62,7 +63,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
-== rep 1/1: AL2023
+== rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
@@ -138,10 +139,11 @@ ami: ami-DRYRUN
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-x86_64
 == peer servers
 + ssh L/A: discover EBS data volume and instance-store NVMe
++ ssh L/A: discover EBS data volume and instance-store NVMe
 == metadata
 + ssh L: uname -srm; clocksource; ena version; nproc
 + ssh A: uname -srm; clocksource; ena version; nproc
-== rep 1/1: LeandrOS
+== rep 1/1: L
 + ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
 + ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
 + ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
@@ -177,7 +179,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
-== rep 1/1: AL2023
+== rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
@@ -256,11 +258,12 @@ ami: ami-DRYRUN
 == peer servers
 + ssh P: nohup /tmp/ec2bench tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup /tmp/ec2bench tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1
 + ssh L/A: discover EBS data volume and instance-store NVMe
++ ssh L/A: discover EBS data volume and instance-store NVMe
 == metadata
 + ssh L: uname -srm; clocksource; ena version; nproc
 + ssh A: uname -srm; clocksource; ena version; nproc
 + ssh P: uname -srm; clocksource; ena version; nproc
-== rep 1/1: LeandrOS
+== rep 1/1: L
 + ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
 + ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
 + ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
@@ -298,7 +301,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
-== rep 1/1: AL2023
+== rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
@@ -374,10 +377,11 @@ ami: ami-DRYRUN
 + ssh A: cat > /tmp/ec2bench  <  OUT/bin/ec2bench-aarch64
 == peer servers
 + ssh L/A: discover EBS data volume and instance-store NVMe
++ ssh L/A: discover EBS data volume and instance-store NVMe
 == metadata
 + ssh L: uname -srm; clocksource; ena version; nproc
 + ssh A: uname -srm; clocksource; ena version; nproc
-== rep 1/1: LeandrOS
+== rep 1/1: L
 + ssh L:  /tmp/ec2bench syscall 1  [case syscall rep 1 os leandros]
 + ssh L:  /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os leandros]
 + ssh L:  /tmp/ec2bench futex 1  [case futex rep 1 os leandros]
@@ -413,7 +417,7 @@ ami: ami-DRYRUN
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  randwrite 4096 16 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  /tmp/ec2bench blk  seqread 131072 4 6 1  [case blk_nvme rep 1 os leandros]
 + ssh L:  env EC2BENCH_ALLOW_WRITE=1 /tmp/ec2bench blk  seqwrite 131072 4 6 1  [case blk_nvme rep 1 os leandros]
-== rep 1/1: AL2023
+== rep 1/1: A
 + ssh A: sudo /tmp/ec2bench syscall 1  [case syscall rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench ctxsw 1  [case ctxsw rep 1 os al2023]
 + ssh A: sudo /tmp/ec2bench futex 1  [case futex rep 1 os al2023]
