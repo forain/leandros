@@ -326,9 +326,10 @@ impl M2mDriver for HevcDec {
     fn coded_fourcc(&self) -> u32 { u32::from_le_bytes(*b"HEVC") }
     fn coded_desc(&self) -> &'static str { "HEVC" }
     fn ctrls(&self) -> &'static [CtrlDef] { &CTRLS }
-    // Room for a whole high-bitrate access unit: FFmpeg's hevc_v4l2m2m truncates a packet to one buffer
-    // (s1080hi's 1.1 MB intra picture lost its last slices in the old 1 MiB buffers).
-    fn out_size(&self, w: u32, h: u32) -> u32 { (w.saturating_mul(h) / 2 * 3).clamp(1 << 20, 8 << 20) }
+    // Room for a whole high-bitrate access unit, scaled for the maximum resolution like Linux stateful decoders
+    // (a client that opens at 16x16 and never resizes, rpi-ffmpeg9, still sends 1.1 MB intra pictures: it must not
+    // be limited to 1 MiB). A larger client sizeimage is honoured in S_FMT.
+    fn out_size(&self, w: u32, h: u32) -> u32 { (w.saturating_mul(h) / 2 * 3).clamp(4 << 20, 16 << 20) }
     fn cap_layout(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
         let (bpl, ah) = (align(w, 64), align(h, 16));
         (bpl, bpl.saturating_mul(ah).saturating_mul(3) / 2, align(w, 16), ah)

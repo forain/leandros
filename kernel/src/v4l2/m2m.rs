@@ -372,6 +372,7 @@ fn split_planes(fcc: u32, bpl: u32, h: u32, total: u32) -> (u32, u32, u32) {
     } else { (total, 0, 1) }
 }
 
+const MAX_OUT_SIZE: u32 = 32 << 20;
 fn clamp_dim(v: u32) -> u32 { v.clamp(16, MAX_DIM) }
 
 impl Ctx {
@@ -386,11 +387,11 @@ impl Ctx {
         (self.cap.size, self.cap.size2, self.cap.nplanes) = split_planes(self.cap.fourcc, bpl, ah, size);
     }
 
-    fn set_out_dims(&mut self, w: u32, h: u32) {
+    fn set_out_dims(&mut self, w: u32, h: u32, req: u32) {
         self.out.w = w;
         self.out.h = h;
         self.out.bpl = 0;
-        self.out.size = self.drv.out_size(w, h);
+        self.out.size = out_sizeimage(self.drv.out_size(w, h), req);
     }
 
     fn poll(&self) -> u32 {
@@ -427,7 +428,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
                 pending_last: false, eos_after_last: false, cur: Vec::new(),
                 compose: None, running: None, job_seq: 0,
             };
-            c.set_out_dims(640, 480);
+            c.set_out_dims(640, 480, 0);
             c.set_cap_dims();
             CTXS.lock().push(c);
             reply(0)
@@ -836,10 +837,12 @@ fn fmt_read(b: &[u8], mp: bool) -> (u32, u32, u32, u32) {
 }
 
 /// Reset the dimensions/decoder state for a new OUTPUT format.
-fn set_out_fmt(c: &mut Ctx, w: u32, h: u32) {
+/// Coded OUTPUT sizeimage: the driver's minimum, or a larger one the client asked for in S_FMT (Linux decoders honour it).
+fn out_sizeimage(min: u32, req: u32) -> u32 { min.max(req.min(MAX_OUT_SIZE)) }
+fn set_out_fmt(c: &mut Ctx, w: u32, h: u32, req: u32) {
     c.compose = None;
     if let Some(sd) = c.sd.as_mut() { sd.reset(true); c.reconf = None; }
-    c.set_out_dims(w, h);
+    c.set_out_dims(w, h, req);
     c.vis_w = w;
     c.vis_h = h;
     c.known = c.drv.stateless();
@@ -978,7 +981,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 fmt_write(&mut b, c.q(out), !out, &csp);
                 return wr(arg, &b);
             }
-            let (w, h, _fc, _) = fmt_read(&b, mp);
+            let (w, h, _fc, req_size) = fmt_read(&b, mp);
             if cmd == VIDIOC_S_FMT && c.q(out).busy_bufs() { return EBUSY; }
             if cmd == VIDIOC_S_FMT && !c.q(out).bufs.is_empty() { return EBUSY; }
             // The result is what the device would accept; TRY leaves the context alone.
@@ -992,8 +995,8 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 if cmd == VIDIOC_S_FMT { c.csp = csp; }
                 let (w, h) = (clamp_dim(w), clamp_dim(h));
                 t.fourcc = c.drv.coded_fourcc();
-                t.w = w; t.h = h; t.bpl = 0; t.size = c.drv.out_size(w, h);
-                if cmd == VIDIOC_S_FMT { c.out.mp = mp; set_out_fmt(c, w, h); }
+                t.w = w; t.h = h; t.bpl = 0; t.size = out_sizeimage(c.drv.out_size(w, h), req_size);
+                if cmd == VIDIOC_S_FMT { c.out.mp = mp; set_out_fmt(c, w, h, req_size); }
             } else {
                 let mut fcc = c.drv.cap_formats().iter().map(|f| f.0).find(|&f| f == _fc).unwrap_or(c.cap.fourcc);
                 if is_mplane(fcc) && !mp {
