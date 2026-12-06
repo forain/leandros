@@ -13627,13 +13627,15 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         for (n, &alive) in live.iter().enumerate() {
             if !alive { continue; }
             if virtual_idx >= pos {
-                // Two decimal digits cover MAX_PTYS with room to spare.
-                let mut name = [0u8; 3];
-                let nlen = if n < 10 {
-                    name[0] = b'0' + n as u8; 1
-                } else {
-                    name[0] = b'0' + (n / 10) as u8; name[1] = b'0' + (n % 10) as u8; 2
-                };
+                // Up to four decimal digits (MAX_PTYS is 4096).
+                let mut name = [0u8; 4];
+                let mut nlen = 0;
+                {
+                    let mut dg = [0u8; 4];
+                    let (mut v, mut k) = (n, 0);
+                    loop { dg[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+                    while k > 0 { k -= 1; name[nlen] = dg[k]; nlen += 1; }
+                }
                 if let Some(r) = write_dirent(buf, off, count, pty_ino(n as u16, false),
                                               &name[..nlen], 2 /* DT_CHR */) {
                     off += r; pos += 1;

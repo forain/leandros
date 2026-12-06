@@ -1504,6 +1504,8 @@ def main(argv):
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
+    if "taskmax" in suites:
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "8G")  # 5000 threads + 3000 processes at once (~4 GiB+ of kernel stacks and page tables)
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:
