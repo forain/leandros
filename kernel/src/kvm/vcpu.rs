@@ -9,6 +9,8 @@ pub struct Vcpu {
     pub vm: Arc<Vm>,
     /// The `kvm_run` page (one kernel frame, mapped into QEMU by mmap of the vCPU fd).
     pub run_pa: usize,
+    /// x86: the PIO data page (second page of the vCPU mmap, KVM_PIO_PAGE_OFFSET = 1); 0 elsewhere.
+    pub pio_pa: usize,
     pub arch: Mutex<Box<dyn ArchVcpu>>,
     /// Features from KVM_ARM_VCPU_INIT (None until then; KVM_RUN needs it).
     pub init: Mutex<Option<KvmVcpuInit>>,
@@ -39,6 +41,7 @@ impl Drop for Vcpu {
     fn drop(&mut self) {
         // The frame may still back a user mapping (the VMA holds its own reference).
         mm::pageref::unref_or_free(self.run_pa, 0);
+        if self.pio_pa != 0 { mm::pageref::unref_or_free(self.pio_pa, 0); }
     }
 }
 
@@ -48,8 +51,13 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     let ring = match vm.ring_bytes.load(Ordering::Acquire) { 0 => None, b => match ring::DirtyRing::new(b as usize) { Some(r) => Some(r), None => return -12 } };
     let Some(run_pa) = mm::buddy::alloc(0) else { return -12 };
     unsafe { core::ptr::write(mm::phys_to_virt(run_pa) as *mut KvmRun, KvmRun::zeroed()); }
+    let pio_pa = if cfg!(target_arch = "x86_64") {
+        let Some(p) = mm::buddy::alloc(0) else { mm::buddy::free(run_pa, 0); return -12 };
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096); }
+        p
+    } else { 0 };
     let v = Arc::new(Vcpu {
-        id: id as u32, vm: vm.clone(), run_pa, arch: Mutex::new(arch), init: Mutex::new(None),
+        id: id as u32, vm: vm.clone(), run_pa, pio_pa, arch: Mutex::new(arch), init: Mutex::new(if cfg!(target_arch = "x86_64") { Some(KvmVcpuInit::default()) } else { None }),
         irq_lines: AtomicU8::new(0), mp_state: AtomicU32::new(KVM_MP_STATE_UNINITIALIZED),
         run: Mutex::new(archm::RunState::default()), req: AtomicU32::new(0),
         in_guest: AtomicBool::new(false), guest_cpu: AtomicUsize::new(0),
@@ -68,6 +76,8 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
 pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
     if sched::tgid_of(pid) != v.vm.tgid { return -5; }
+    #[cfg(target_arch = "x86_64")]
+    if cmd != KVM_RUN { if let Some(r) = archm::vcpu_ioctl(v, cmd, arg) { return r; } }
     match cmd {
         KVM_RUN => {
             if !v.initialized() { return -8; } // ENOEXEC

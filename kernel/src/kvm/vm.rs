@@ -117,6 +117,8 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
 pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
     if sched::tgid_of(pid) != vm.tgid { return -5; } // EIO, as on Linux
+    #[cfg(target_arch = "x86_64")]
+    if let Some(r) = archm::vm_ioctl(vm, cmd, arg) { return r; }
     match cmd {
         KVM_CHECK_EXTENSION => check_extension(arg as u32, vgic().is_some()) as isize,
         KVM_SET_USER_MEMORY_REGION => match rd::<KvmUserspaceMemoryRegion>(arg) {

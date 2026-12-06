@@ -129,3 +129,4 @@ fn log_bhb(m: ::kvm::bhb::Mitigation) {
         M::Unmitigated => "[KVM] Spectre-BHB: WARNING affected core, no mitigation available\n",
     });
 }
+pub(super) fn mmap_size() -> usize { KVM_VCPU_MMAP_SIZE }

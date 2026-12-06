@@ -1,0 +1,259 @@
+//! x86 ioctls: /dev/kvm system fd, VM fd and vCPU fd (svm-A.md 2.1).
+use super::state::*;
+use super::uapi::*;
+use super::*;
+use ::kvm::x86::abi::*;
+use ::kvm::x86::cpuid::{self, Entry};
+use ::kvm::x86::msr;
+
+fn host_msrs() -> msr::HostMsrs { msr::HostMsrs::default() }
+
+fn ent_bytes(v: &[Entry]) -> &[u8] {
+    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, core::mem::size_of_val(v)) }
+}
+
+/// struct kvm_cpuid2 { u32 nent; u32 padding; entries[] }: E2BIG protocol (nent is written back).
+fn cpuid_out(arg: usize, list: &[Entry]) -> isize {
+    let nent: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return e };
+    let n = list.len() as u32;
+    if wr(arg, &n) != 0 { return -EFAULT; }
+    if nent < n { return -7; }
+    if unsafe { ua::copy_to_user(arg + 8, ent_bytes(list).as_ptr(), core::mem::size_of_val(list)) } != 0 { return -EFAULT; }
+    0
+}
+
+fn u32_list_out(arg: usize, list: &[u32]) -> isize {
+    let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return e };
+    let c = list.len() as u32;
+    if wr(arg, &c) != 0 { return -EFAULT; }
+    if n < c { return -7; }
+    if unsafe { ua::copy_to_user(arg + 4, list.as_ptr() as *const u8, list.len() * 4) } != 0 { -EFAULT } else { 0 }
+}
+
+/// System-fd ioctls. None = not an x86 system ioctl.
+pub fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> {
+    Some(match cmd {
+        KVM_GET_SUPPORTED_CPUID => cpuid_out(arg, &cpuid::supported_cpuid(&host_cpuid, &cpuid::Opts { lapic_in_kernel: false })),
+        KVM_GET_EMULATED_CPUID => cpuid_out(arg, &cpuid::emulated_cpuid()),
+        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: false })),
+        KVM_GET_MSR_FEATURE_INDEX_LIST => u32_list_out(arg, &msr::msr_feature_list()),
+        KVM_X86_GET_MCE_CAP_SUPPORTED => wr(arg, &msr::MsrFile::mce_cap_supported()),
+        KVM_GET_MSRS => msrs_io(None, arg),
+        _ => return None,
+    })
+}
+
+/// KVM_GET_MSRS / KVM_SET_MSRS: struct kvm_msrs { u32 nmsrs; u32 pad; entries[] }; returns the count processed.
+fn msrs_io(v: Option<(&mut XState, bool)>, arg: usize) -> isize {
+    let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return e };
+    if n > 256 { return -EINVAL; }
+    let mut ents = alloc::vec![KvmMsrEntry::default(); n as usize];
+    if n != 0 && unsafe { ua::copy_from_user(ents.as_mut_ptr() as *mut u8, arg + 8, n as usize * 16) } != 0 { return -EFAULT; }
+    let mut done = 0usize;
+    match v {
+        None => {
+            for e in ents.iter_mut() {
+                match msr::feature_msr(e.index, &host_msrs()) { Some(x) => e.data = x, None => break }
+                done += 1;
+            }
+        }
+        Some((st, set)) => {
+            for e in ents.iter_mut() {
+                if set { if st.msr_write(e.index, e.data, true).is_err() { break; } }
+                else { match st.msr_read(e.index) { Ok(x) => e.data = x, Err(()) => break } }
+                done += 1;
+            }
+        }
+    }
+    if done != 0 && unsafe { ua::copy_to_user(arg + 8, ents.as_ptr() as *const u8, n as usize * 16) } != 0 { return -EFAULT; }
+    done as isize
+}
+
+/// VM-fd ioctls. None = not an x86 VM ioctl.
+pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
+    Some(match cmd {
+        KVM_SET_TSS_ADDR | KVM_SET_IDENTITY_MAP_ADDR => 0,
+        KVM_GET_CLOCK => {
+            let c = KvmClockData { clock: sched::monotonic_ns().wrapping_add(*CLOCK_OFF.lock()), flags: 0, ..Default::default() };
+            let _ = vm;
+            wr(arg, &c)
+        }
+        KVM_SET_CLOCK => match rd::<KvmClockData>(arg) {
+            Ok(c) => { *CLOCK_OFF.lock() = c.clock.wrapping_sub(sched::monotonic_ns()); 0 }
+            Err(e) => e,
+        },
+        _ => return None,
+    })
+}
+static CLOCK_OFF: Mutex<u64> = Mutex::new(0);
+
+fn st_of<'a>(g: &'a mut spin::MutexGuard<'_, RunState>, vm: &Vm, id: u32) -> Result<&'a mut XState, isize> {
+    if g.st.is_none() { g.st = Some(XState::new(vm, id)?); }
+    Ok(g.st.as_mut().unwrap())
+}
+
+fn fpu_get(st: &XState) -> KvmFpu {
+    let b = unsafe { core::slice::from_raw_parts(st.fp_guest.va(), 512) };
+    let mut f = KvmFpu { fpr: [[0; 16]; 8], fcw: 0, fsw: 0, ftwx: 0, pad1: 0, last_opcode: 0, last_ip: 0, last_dp: 0, xmm: [[0; 16]; 16], mxcsr: 0, pad2: 0 };
+    f.fcw = u16::from_le_bytes([b[0], b[1]]);
+    f.fsw = u16::from_le_bytes([b[2], b[3]]);
+    f.ftwx = b[4];
+    f.last_opcode = u16::from_le_bytes([b[6], b[7]]);
+    f.last_ip = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    f.last_dp = u64::from_le_bytes(b[16..24].try_into().unwrap());
+    f.mxcsr = u32::from_le_bytes(b[24..28].try_into().unwrap());
+    for i in 0..8 { f.fpr[i].copy_from_slice(&b[32 + i * 16..48 + i * 16]); }
+    for i in 0..16 { f.xmm[i].copy_from_slice(&b[160 + i * 16..176 + i * 16]); }
+    f
+}
+fn fpu_set(st: &XState, f: &KvmFpu) {
+    let b = unsafe { core::slice::from_raw_parts_mut(st.fp_guest.va(), 512) };
+    b[0..2].copy_from_slice(&f.fcw.to_le_bytes());
+    b[2..4].copy_from_slice(&f.fsw.to_le_bytes());
+    b[4] = f.ftwx;
+    b[6..8].copy_from_slice(&f.last_opcode.to_le_bytes());
+    b[8..16].copy_from_slice(&f.last_ip.to_le_bytes());
+    b[16..24].copy_from_slice(&f.last_dp.to_le_bytes());
+    b[24..28].copy_from_slice(&(f.mxcsr & 0xffbf).to_le_bytes());
+    for i in 0..8 { b[32 + i * 16..48 + i * 16].copy_from_slice(&f.fpr[i]); }
+    for i in 0..16 { b[160 + i * 16..176 + i * 16].copy_from_slice(&f.xmm[i]); }
+    // x87 and SSE state is now live in the area.
+    let bv = unsafe { &mut *(st.fp_guest.va().add(512) as *mut u64) };
+    *bv |= 3;
+}
+
+/// vCPU-fd ioctls. None = not an x86 vCPU ioctl (the common code handles it).
+pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
+    let mut g = v.run.lock();
+    let st = match st_of(&mut g, &v.vm, v.id) { Ok(s) => s, Err(e) => return Some(e) };
+    Some(match cmd {
+        KVM_GET_REGS => wr(arg, &st.get_regs()),
+        KVM_SET_REGS => match rd::<KvmRegs>(arg) { Ok(r) => { st.set_regs(&r); 0 } Err(e) => e },
+        KVM_GET_SREGS => wr(arg, &st.get_sregs()),
+        KVM_SET_SREGS => match rd::<KvmSregs>(arg) { Ok(s) => { st.set_sregs(&s); 0 } Err(e) => e },
+        KVM_GET_FPU => wr(arg, &fpu_get(st)),
+        KVM_SET_FPU => match rd::<KvmFpu>(arg) { Ok(f) => { fpu_set(st, &f); 0 } Err(e) => e },
+        KVM_GET_XSAVE => {
+            let n = 4096;
+            if unsafe { ua::copy_to_user(arg, st.fp_guest.va(), n) } != 0 { -EFAULT } else { 0 }
+        }
+        KVM_SET_XSAVE => {
+            let mut buf = [0u8; 4096];
+            if unsafe { ua::copy_from_user(buf.as_mut_ptr(), arg, 4096) } != 0 { return Some(-EFAULT); }
+            let bv = u64::from_le_bytes(buf[512..520].try_into().unwrap());
+            if bv & !::kvm::x86::xsave::SUPPORTED_XFEATURES != 0 { return Some(-EINVAL); }
+            buf[520..576].fill(0); // XCOMP_BV and the reserved header: standard format only
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), st.fp_guest.va(), 4096); }
+            0
+        }
+        KVM_GET_XCRS => {
+            let mut x = KvmXcrs { nr_xcrs: 1, flags: 0, xcrs: [KvmXcr::default(); 16], padding: [0; 16] };
+            x.xcrs[0] = KvmXcr { xcr: 0, reserved: 0, value: st.xcr0 };
+            wr(arg, &x)
+        }
+        KVM_SET_XCRS => match rd::<KvmXcrs>(arg) {
+            Ok(x) => {
+                for e in x.xcrs.iter().take(x.nr_xcrs.min(16) as usize) {
+                    if e.xcr != 0 || e.value & !cpuid::XCR0_SUPPORTED != 0 || e.value & 1 == 0 || (e.value & 4 != 0 && e.value & 2 == 0) { return Some(-EINVAL); }
+                    st.xcr0 = e.value;
+                    if st.hw.0.xcr0 != 0 { st.hw.0.xcr0 = e.value; }
+                }
+                0
+            }
+            Err(e) => e,
+        },
+        KVM_GET_MSRS => msrs_io(Some((st, false)), arg),
+        KVM_SET_MSRS => msrs_io(Some((st, true)), arg),
+        KVM_SET_CPUID2 => {
+            let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return Some(e) };
+            if n > 256 { return Some(-EINVAL); }
+            let mut t = alloc::vec![Entry::default(); n as usize];
+            if n != 0 && unsafe { ua::copy_from_user(t.as_mut_ptr() as *mut u8, arg + 8, n as usize * 32) } != 0 { return Some(-EFAULT); }
+            st.mf = msr::MsrFeatures::from_cpuid(&t);
+            st.cpuid = t;
+            0
+        }
+        KVM_GET_CPUID2 => cpuid_out(arg, &st.cpuid),
+        KVM_GET_DEBUGREGS => {
+            let s = &st.vmcb().save;
+            wr(arg, &KvmDebugregs { db: st.dr, dr6: s.dr6, dr7: s.dr7, flags: 0, reserved: [0; 9] })
+        }
+        KVM_SET_DEBUGREGS => match rd::<KvmDebugregs>(arg) {
+            Ok(d) => { st.dr = d.db; let s = &mut st.vmcb().save; s.dr6 = d.dr6; s.dr7 = d.dr7; 0 }
+            Err(e) => e,
+        },
+        KVM_GET_VCPU_EVENTS => {
+            let mut e = st.ev;
+            let c = &st.vmcb().control;
+            e.interrupt.shadow = (c.int_state & 1) as u8;
+            e.nmi.pending = (st.nmi_pending != 0) as u8;
+            e.nmi.masked = st.nmi_masked as u8;
+            e.flags = KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SHADOW;
+            wr(arg, &e)
+        }
+        KVM_SET_VCPU_EVENTS => match rd::<KvmVcpuEvents>(arg) {
+            Ok(e) => {
+                if e.flags & !(KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SIPI_VECTOR | KVM_VCPUEVENT_VALID_SHADOW) != 0 { return Some(-EINVAL); }
+                st.ev.exception = e.exception;
+                st.ev.interrupt = e.interrupt;
+                st.ev.nmi.injected = e.nmi.injected;
+                if e.flags & KVM_VCPUEVENT_VALID_NMI_PENDING != 0 { st.nmi_pending = e.nmi.pending as u32; }
+                st.nmi_masked = e.nmi.masked != 0;
+                if e.flags & KVM_VCPUEVENT_VALID_SHADOW != 0 {
+                    let c = &mut st.vmcb().control;
+                    c.int_state = (c.int_state & !1) | (e.interrupt.shadow & 1) as u32;
+                }
+                0
+            }
+            Err(e) => e,
+        },
+        KVM_GET_MP_STATE => wr(arg, &KvmMpState { mp_state: st.mp_state }),
+        KVM_SET_MP_STATE => match rd::<KvmMpState>(arg) {
+            Ok(s) if s.mp_state <= 4 => { st.mp_state = s.mp_state; 0 }
+            Ok(_) => -EINVAL,
+            Err(e) => e,
+        },
+        KVM_INTERRUPT => match rd::<u32>(arg) {
+            Ok(irq) if irq < 256 => { if st.irq_pending.is_some() { -11 } else { st.irq_pending = Some(irq as u8); 0 } }
+            Ok(_) => -EINVAL,
+            Err(e) => e,
+        },
+        KVM_NMI => { st.nmi_pending = (st.nmi_pending + 1).min(2); 0 }
+        KVM_X86_SETUP_MCE => match rd::<u64>(arg) {
+            Ok(c) => if st.msrs.setup_mce(c).is_ok() { st.mce_cap = c; 0 } else { -EINVAL },
+            Err(e) => e,
+        },
+        KVM_X86_SET_MCE => -EINVAL,
+        KVM_GET_TSC_KHZ => {
+            let k = if st.tsc_khz != 0 { st.tsc_khz } else { host_tsc_khz() };
+            k as isize
+        }
+        KVM_SET_TSC_KHZ => {
+            let want = arg as u32;
+            let host = host_tsc_khz();
+            // No TSC scaling in M1 (TscRate is off under nesting): the host rate within 250 ppm, else EINVAL.
+            let d = if want > host { want - host } else { host - want };
+            if host == 0 || (d as u64) * 1_000_000 > (host as u64) * 250 { -EINVAL } else { st.tsc_khz = want; 0 }
+        }
+        KVM_KVMCLOCK_CTRL => 0,
+        KVM_SET_SIGNAL_MASK => 0,
+        KVM_GET_STATS_FD => -ENOTTY,
+        KVM_ENABLE_CAP => -EINVAL,
+        _ => return None,
+    })
+}
+
+/// Host TSC frequency in kHz: CPUID 0x15 where present, else a 2 ms calibration against the monotonic clock.
+pub fn host_tsc_khz() -> u32 {
+    static CACHE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let c = CACHE.load(Ordering::Relaxed);
+    if c != 0 { return c; }
+    let t0 = rdtsc(); let n0 = sched::monotonic_ns();
+    while sched::monotonic_ns() - n0 < 5_000_000 { core::hint::spin_loop(); }
+    let (t1, n1) = (rdtsc(), sched::monotonic_ns());
+    let khz = ((t1 - t0) as u128 * 1_000_000 / (n1 - n0) as u128 / 1000) as u32;
+    // Round to the nearest 10 kHz: a kHz-exact value from a noisy calibration would only be a coin flip.
+    let khz = (khz + 5) / 10 * 10;
+    CACHE.store(khz, Ordering::Relaxed);
+    khz
+}

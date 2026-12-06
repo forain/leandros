@@ -5,6 +5,13 @@ use super::*;
 use ::kvm::s2::{Npf, Npt4, Stage2};
 use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
 
+mod ioctl;
+mod run;
+mod state;
+pub(super) mod uapi;
+
+pub(super) use state::{Pending, XState};
+
 /// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves, GPAs capped at 48 bits.
 pub type S2Fmt = Npt4;
 
@@ -22,12 +29,12 @@ impl VmArch {
     }
 }
 
-/// Per-vCPU run-loop state (filled in by the svm lanes).
+/// Per-vCPU state: the whole x86 vCPU (VMCB, registers, tables) behind the `Vcpu::run` mutex, which KVM_RUN holds
+/// for its whole duration like Linux's vcpu->mutex.
 #[derive(Default)]
-pub struct RunState { pub total_exits: u64 }
+pub struct RunState { pub total_exits: u64, pub st: Option<Box<XState>> }
 
-/// This backend cannot create VMs yet: KVM_CREATE_VM answers ENODEV.
-pub(super) const HAS_VM: bool = false;
+pub(super) const HAS_VM: bool = true;
 
 /// Boot report of the SVM probe (arch_x86_64::svm ran on every CPU already): the parsed capabilities of
 /// the BSP and the per-CPU enable self-test result. Silent without SVM (Intel, TCG).
@@ -51,14 +58,47 @@ pub(super) fn early() {
     }
 }
 
-pub(super) fn host_ready() -> bool { false }
-pub(super) fn install_backends() {}
+/// /dev/kvm exists on a host whose SVM probe found NPT and next-RIP save (every AMD CPU since Zen has both).
+pub(super) fn host_ready() -> bool {
+    arch_x86_64::kvm::svm::caps().map_or(false, |c| c.npt && c.nrips)
+}
+pub(super) fn install_backends() {
+    set_run_fn(run::run);
+    set_kick_fn(run::kick);
+    sched::set_kvm_kick_hook(run::kick_cpu);
+}
 pub(super) fn post_init() {}
 pub(super) fn ipa_max_bits() -> u32 { 48 }
-pub(super) fn check_extension(_c: u32) -> Option<i32> { None }
+pub(super) fn mmap_size() -> usize { 8192 }
+/// KVM_CHECK_EXTENSION on x86 (svm-A.md 2.1 "Caps nonzero in M1"); everything not listed answers 0.
+pub(super) fn check_extension(c: u32) -> Option<i32> {
+    use uapi::*;
+    use ::kvm::abi::cap::*;
+    let c = c as usize;
+    Some(match c {
+        x if x == KVM_CAP_USER_MEMORY as usize || x == KVM_CAP_IOEVENTFD as usize || x == KVM_CAP_IMMEDIATE_EXIT as usize
+            || x == KVM_CAP_READONLY_MEM as usize || x == KVM_CAP_INTERNAL_ERROR_DATA as usize || x == KVM_CAP_MP_STATE as usize
+            || x == KVM_CAP_DESTROY_MEMORY_REGION_WORKS as usize || x == KVM_CAP_JOIN_MEMORY_REGIONS_WORKS as usize
+            || x == KVM_CAP_ENABLE_CAP_VM as usize || x == KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 as usize
+            || x == KVM_CAP_IOEVENTFD_ANY_LENGTH as usize || x == KVM_CAP_VCPU_EVENTS as usize => 1,
+        x if x == KVM_CAP_NR_VCPUS as usize || x == KVM_CAP_MAX_VCPUS as usize || x == KVM_CAP_MAX_VCPU_ID => KVM_MAX_VCPUS as i32,
+        x if x == KVM_CAP_NR_MEMSLOTS as usize => KVM_NR_MEMSLOTS as i32,
+        KVM_CAP_EXT_CPUID | KVM_CAP_SET_TSS_ADDR | KVM_CAP_SET_IDENTITY_MAP_ADDR | KVM_CAP_ADJUST_CLOCK | KVM_CAP_DEBUGREGS
+        | KVM_CAP_XSAVE | KVM_CAP_XCRS | KVM_CAP_GET_TSC_KHZ | KVM_CAP_KVMCLOCK_CTRL | KVM_CAP_GET_MSR_FEATURES | KVM_CAP_NOP_IO_DELAY
+        | KVM_CAP_USER_NMI | KVM_CAP_X86_ROBUST_SINGLESTEP => 1,
+        KVM_CAP_MCE => ::kvm::x86::msr::MsrFile::mce_cap_supported() as i32,
+        KVM_CAP_VM_TYPES => 1,
+        KVM_CAP_TSC_CONTROL => 0,
+        _ => 0,
+    })
+}
 pub(super) fn clean_to_poc(_pa: usize) {}
 pub(super) fn sync_icache() {}
 pub(super) fn is_gicv_pa(_pa: u64) -> bool { false }
+
+pub(super) fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> { ioctl::dev_ioctl(cmd, arg) }
+pub(super) fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> { ioctl::vm_ioctl(vm, cmd, arg) }
+pub(super) fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> { ioctl::vcpu_ioctl(v, cmd, arg) }
 
 impl Vm {
     /// Right before VMRUN of vCPU `id` (interrupts off): true = set the VMCB TLB_CONTROL flush

@@ -43,6 +43,7 @@ Options:
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
                              kvmmte   kvmtest excmte alone (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
+                             kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
@@ -604,6 +605,9 @@ SUITES = {
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
     "kvm": ["/bin/kvmtest all"],
     "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
+    # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
+    # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.
+    "kvmx86": ["/bin/kvmtest all"],
     "kvmgate": [],  # meta-suite, see KVMGATE / run_meta (kvmcfgq)
     "kvmv2": ["/bin/kvmtest all"],
     # lane el2drop: a NON-KVM kernel entered at EL2 with E2H=1 + MMU on (Limine + virtualization=on) must boot and drop to EL1.
@@ -1224,7 +1228,7 @@ def partition(cmds, k, dur):
 
 
 # kvmcfgq: suites that need a CONFIG_KVM=y kernel, and the merge-queue KVM gate (one runtests process each).
-KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig"}
+KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig", "kvmx86"}
 KVMGATE = ["kvm", "kvmv2", "kvmmte", "kvmvhe"]
 
 
@@ -1478,6 +1482,16 @@ def main(argv):
             os.environ["LEANDROS_VIRT_MTE"] = "1"  # driver.py: ,mte=on and -cpu max (MTE) instead of cortex-a76
         if "kvmv2" in suites:
             os.environ["LEANDROS_GIC"] = "2"  # GICv2 virt machine (Pi 5 shape)
+    if "kvmx86" in suites:
+        if arch != "x86_64":
+            print("SKIP kvmx86: x86_64 only")
+            return 0
+        os.environ["LEANDROS_X86_SVM"] = "1"  # driver.py: -cpu host,+svm (nested under KVM; TCG max has SVM)
+        if not kernel_has(arch, "KVM"):
+            print("=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 ['kvmx86'] need CONFIG_KVM=y "
+                  "(target/kconfig-x86_64/.config lacks it; farm: RG_KCFG=kvm regress3.sh <ref> x86_64 --suite kvmx86; local: build-all.sh --kconfig kvm)")
+            print("boots failed: 0/0; overall: FAIL")
+            return 1
     if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and not kernel_has(arch, "KVM"):
         _fl = driver._accel_flags(arch, mode)
         if "-accel" in _fl and _fl[_fl.index("-accel") + 1].startswith("tcg"):

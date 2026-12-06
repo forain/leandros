@@ -153,8 +153,8 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
     // Offset 0: the kvm_run page. Offset KVM_DIRTY_LOG_PAGE_OFFSET pages: the dirty ring (needs the
     // ring enabled before the vCPU was created; writable, userspace sets the RESET flags).
     let frames: Vec<usize> = if off == 0 {
-        if len > KVM_VCPU_MMAP_SIZE { return Some(-22); }
-        alloc::vec![v.run_pa]
+        if len > archm::mmap_size() { return Some(-22); }
+        if v.pio_pa != 0 { alloc::vec![v.run_pa, v.pio_pa] } else { alloc::vec![v.run_pa] }
     } else if off == KVM_DIRTY_LOG_PAGE_OFFSET << 12 {
         let Some(r) = v.ring.as_ref() else { return Some(-22) };
         if len == 0 || (len + 4095) / 4096 > r.pages().len() { return Some(-22); }
