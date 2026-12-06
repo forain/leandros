@@ -79,6 +79,10 @@ def one_boot(run_id, tag, cmdline, mode, check):
         check(re.search(r"^\s*32\s*$", out, re.M), f"{tag}: nproc = 32", out)
         rc, out = drv("run", "grep -c ^processor /proc/cpuinfo", "30", timeout=90)
         check(re.search(r"^\s*32\s*$", out, re.M), f"{tag}: /proc/cpuinfo lists 32 processors", out)
+        rc, out = drv("run", "grep -c '^cpu[0-9]' /proc/stat", "30", timeout=90)
+        check(re.search(r"^\s*32\s*$", out, re.M), f"{tag}: /proc/stat has 32 cpuN lines", out)
+        rc, out = drv("run", "cat /sys/devices/system/cpu/online", "30", timeout=90)
+        check(re.search(r"^0-31\s*$", out, re.M), f"{tag}: sysfs cpu/online is 0-31", out)
         drv("run", "poweroff", "10", timeout=60)
         time.sleep(5)
     finally:
