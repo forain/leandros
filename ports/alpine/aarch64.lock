@@ -16,6 +16,7 @@ pkg ca-certificates-bundle 20261020-r0 main Q1aBKfNNh3rvkqGkksdsyLXQ1x7vQ= 7a13e
 pkg cairo 1.18.4-r1 main Q1/lsQjdLlDVRlAKw0iiWXnk/SWd4= c334e3c9bc67777ca6956a9ffb7d0c57b0081a9603cec8d8191ba5e6adafa747 -
 pkg cairo-gobject 1.18.4-r1 main Q1Z4YI3CUmWXYcR/ESemaRCF9RbkE= 4a0702f574a94d8abc74fc49939817974df2da5b4233fc0b6491cc6e44b3a54e -
 pkg catatonit 0.2.1-r0 community Q1+zvWi8LGd+DBVJn9LswVW44l/Hs= 859a3e89521d2e77bdc4d2cf50f7cf61a154d0cb348a4ef7e6886cd494418762 -
+pkg cjson 1.7.19-r1 main Q1DTslcWVbbm+2AdHs1BszURlAfLU= 683a8dc3551c01d514671f6433baab965b14282b219eaabaae4a2c7843270ca0 -
 pkg conmon 2.2.1-r0 community Q1iLNmlUrVd2i/z3i1dBmwQM9dosM= d891a465c023d986145af05e52cb001ccba571bd8d1d92cf84a53388d0ec7154 -
 pkg container-libs 0.69.2-r0 community Q1fhXssuzR05Fuc7Lz/hhmrgYHgM0= f4d34a74f7a29d314220673d0a4f84fc9f0de2d28dda6d18b6dfe32e8691adf0 -
 pkg crun 1.31-r0 community Q17sd+lvraBU+VSw/jygJpPCz5dhY= 470206da7b1f0cdc2baedc8b6e4c65b3be8c6c10783f5c31ec7ef4f6e73d16fa -
@@ -26,9 +27,6 @@ pkg e2fsprogs-leandros 1.47.4-r0 leandros Q1OIErzhl27g5Yw1fyqazpntQC9V4= 9018970
 pkg e2fsprogs-leandros-extra 1.47.4-r0 leandros Q1Oq8luAeJZdwkmR4Th1GB6FOEs9U= c7e35cad0994955d6d97a408908d6d07973681820a675e3118776c65739c2ca5 -
 pkg e2fsprogs-leandros-libs 1.47.4-r0 leandros Q1GZAVntc5go5PwPDcIiykj0mMySQ= 7e3f8f036bda4bf8cfe123ab872a19cab9a3f7ce84049c96fe81f213c78c6734 -
 pkg encodings 1.1.0-r0 main Q1PxTFMUDy30EszcNcr+pD40QmsEk= a9eaff4f1c46ffbdd6f501b1112dc262898795347b66d09eb1468a3f6076ba56 -
-pkg ffmpeg-libavcodec 9.1-r0 community Q1Xvr91sWnDSTHU2jSM16Sc9fv0WU= 0bf37e5c9d0329b57d3c4ff68b54816cea639d13ca31ac7f6f3cb6d361bf3a97 -
-pkg ffmpeg-libavutil 9.1-r0 community Q1EnTaBqd62ZuVz1PRUPgxnRQUh5s= f22ea3616c01040c991ef7acfd7aa64a3e67159caf2147f79336e028c1c937d3 -
-pkg ffmpeg-libswresample 9.1-r0 community Q1QSwTiBDkGxfe5pzCpUJWsLJwcYM= 6d8ee633f0db1e8c261105211a026256913bbe100ccc19a8c9c9fecceb2cc11a -
 pkg firefox 161.0-r0 community Q1ShCPfYfHe/3XL5CHfiwVtgqAyAQ= 89f8065e2cb2b8e9e2919d32cf0f5a49a81e779474271b6fb8bd7f1655177da1 -
 pkg font-dejavu 2.37-r6 main Q1DvM+6EZjOYWVlIUK9BvMYfZcA0I= e3f234eaf55ca878d40ddc3b79630e8e92bbd638b6040e0b82df9ba995431fb1 -
 pkg fontconfig 2.18.4-r0 main Q1t87iGRJBoV7YHNKR3sJ0NCUgb3Y= df9a3fda3ea3565b61dee92b6c40b03eda7d10026c01d33cc5bbffa2caec70c9 trigger
@@ -43,6 +41,7 @@ pkg gdk-pixbuf 2.44.8-r0 community Q1Ul4nxGru/xLqp0BnPRIOtPs1oP8= 8d93967b11b614
 pkg git 2.56.1-r0 main Q1kPgCKC+V2Tccw62YT2nZyH0WyPY= 2c08558bc118437fedbb23fb81f516dcc1f2903d3436d522d2aa700929ce7f7b -
 pkg git-init-template 2.56.1-r0 main Q1fcGe8ixXNNijdCvc+WPsxZW5+bA= 46c39cd0462b649695ba95e665962e0e93ee0130f33999e315e2243cd54f8f24 -
 pkg glib 2.90.2-r0 main Q11Iev4vPPLiLbt81UkHEs4/9c5hc= 19ff4cf795bdbb7f590877a04ee5537ade8b6af36bfe8a5fb9238f52341078f0 trigger
+pkg glslang-libs 1.4.341.0-r0 main Q1xkW3sPRwk2ePOlGL3ZET+3lwHAI= cfd47ce795b73191ccb9ee632ff41bcb0087885a40bb33e125ba84c5237f7cb0 -
 pkg glycin-image-rs 2.2.6-r0 community Q1dRWZd8VR0TTysnqr8cRbkaJDmFU= fecacd1e889577cb8a2dc924a4a1f9c1794d814331e2fad8898ea53e5940d8cb -
 pkg glycin-svg 2.2.6-r0 community Q1hDrGB+pAHxPxVHw2LpmH+WqbjyQ= d26569de1593c767de1b854e09f3de6b5a38299c662808d85dbb81e118f22ee1 -
 pkg gmp 6.3.0-r4 main Q1mhRhkw4ijDKrS0kIbUBApMY8ykA= 223b843090bac692afdb54b1fe3125f18e7d1b911fcd020357301c8a10c4f112 -
@@ -70,11 +69,13 @@ pkg lame-libs 3.100-r5 main Q12xBo4Rzg7Vdvxvi7j60uIqyazZs= 723230a3bd18614e66e38
 pkg lcms2 2.19.1-r0 main Q1ot0IOWBg0WPZNpG5InlacnpkkHI= bc26f51270ea94e32d07029104233c3d4cae18f286ba4053e6a54e6e8620d1d4 -
 pkg less 710-r0 main Q1YQaNNS/qJ+UjtAlwh4YCTNA/R/E= de05c292ade1459933a19a80aff030c974924bccc120cc98eaf7606fd950a1a5 -
 pkg libSvtAv1Enc 4.3.1-r0 community Q1tiMtL1dErbq9ozI+ZBZliqS0y9w= 44dd1d670eb59d4b27a8d68a4b30f173842e15b7dfa4b2e2100b3c2bb8b08ae6 -
+pkg libass 0.17.5-r0 community Q1sOY3C5/ELU1EWGWt3wm2jpGFR+E= 3e6b667b6ecdba59434531d6078ec6fbdbf4f55c86298d2304333444e2126d0d -
 pkg libassuan 3.0.2-r0 main Q1yXxrsPgOa4ypV7Xqavza7kjXVeE= 6ae25a77b9271c79a2d92c937f0a0f4ba1be1f1c1bf4946cafed31a2db92942d -
 pkg libasyncns 0.8-r5 community Q1+lOMHVg8HqZFEOYl8tzWX3dDG7U= b32eb3ebe86ee3912f0c50980653c46bc3bede4a9fa7d7a57bb85ac48974a4e2 -
 pkg libatk-1.0 2.62.2-r0 main Q1GsEEu/lJFXYRYmDCEe6+d1AGaSU= a7378e8d0d5cdc92cc452f946af82b71a85741ca9b8ed1abd61169cb01b2ae94 -
 pkg libatk-bridge-2.0 2.62.2-r0 main Q1gp+iufZx7A68/N+DNY95wDbGOU0= 46376c0e241f90884a385dffa5efafc2d68b534ade6b85c059b3c7778a8c51a5 -
 pkg libblkid 2.42.4-r3 main Q1RABIO2bhZ6wrdVhxxPdSfDFd3vQ= 0a01844c07c3ae1ba0388a83316466ef2b41c6ccd46efff19bbcfdfbcaac78a5 -
+pkg libbluray 1.5.0-r0 community Q1qnVngDTUSnVX9PfX86Dlse+jZpo= 8d02f10c65de4402cd19c22ef249c7b9771b970995793721f8ddcee51170bc81 -
 pkg libbsd 0.12.2-r0 main Q15EMYWwcG8h4uWaYqUA2HVR2scAM= 2cf4afa2b9da7d16227ec1d2d70d73a5ba45a67e8fb4f5c6f3f61210e491ddb8 -
 pkg libbz2 1.0.8-r6 main Q1+ff94+klSZECTsgNO1xBgZ+ym7E= 387613963132acce64d6210bf5a88b0c1522740d13e80060404f091260088038 -
 pkg libcap2 2.78-r1 main Q1+5euWaGzlxbCBkQeov+SSo3+qm8= 0e2064f53b779f6b9ef08e6a35bf0b39c5cff1da796c1e9d74ce7acfa2ee5d59 -
@@ -83,6 +84,10 @@ pkg libcrypto3 3.5.9-r1 main Q1YjXsHoVYKfwtNfDNqwnSMfYRFCs= 3bcef04cd969bc16029c
 pkg libcurl 8.23.0-r0 main Q1VXrTJVa5bsTZb9V2I1G5On57NB0= 270a44c2b69463e910f13225c289d478242b86a92d0d570d0839a74549e82cd5 -
 pkg libdav1d 1.5.5-r0 main Q1j9KredDtZNoqvu1LAgQ+l9yBQtY= 1fac6717002aeb2ac0c3b176df8078749a27e794cfb6515d1be35fc612606bdd -
 pkg libdisplay-info 0.3.0-r1 main Q1nOoPsbT9Z7wgAjZl/7tWkSdI3Dw= cc792a5b9331272ee66362366ec4960c50232a2fe017f5265129b72f19b6ee78 -
+pkg libdovi 3.3.2-r0 community Q1abloLckoUMOwcrxBHEHNVgMcYsk= f67d1d5b2032e77da437f429eb4cba2bc21b728a8cca3064f260f7fd9f103d2d -
+pkg libdvdcss 1.4.3-r0 community Q1Zlshz1dHnRZMl7SU9zPBQ8s3lKA= 7ff537eed6449d31be8115a219d0e00de1df02286a89d6ebad11dfb9f0eb96bd -
+pkg libdvdnav 6.1.1-r1 community Q1xsZr2k6nREW8ZrZ3jzEILiGR7kk= 82099d96e21e1c6175bad899a5a9a4ce78eda159e60f9b127542e12426850b4c -
+pkg libdvdread 6.1.3-r2 community Q1Q1nkCedtJNNBOZR+aVLtjN7A0tg= 0dc2c6974d52b70715cf5c4245462677eae826cc870cc9fb83475e14fd576a70 -
 pkg libeconf 0.8.8-r0 main Q1GGjEjDqFiUoHXOgtaPgQfK0IimY= ec715547894ef36441bd0839ff2551ea4b6dabc0fcbcfeaf8feaf3e1ee22740a -
 pkg libepoxy 1.5.10-r1 main Q1QJHeLolnD7fJlerugfI3KrVFcv0= ec24c227c1bb420695ad135fa4fc1bd09334847a22e066687588c81247d2030a -
 pkg libevdev 1.13.6-r0 community Q1MnLGPU5iuYQ7KQfd88Pj21vIHD0= b7e085636e1d1abc78effe43fc7b29184b09060d32c64f182493278b5dc12ea2 -
@@ -111,19 +116,27 @@ pkg libmount 2.42.4-r3 main Q1R8rJnT6IhOHuPFLRfXDDIprpggY= e069fad37fabac0f861cb
 pkg libncursesw 6.6_p20261114-r0 main Q1r18iKGz6BjaVjT0tHgSXggvOMUs= 2ec6b3d87f12b013115f644d5d391c4b1b40ed71b0740ee27fcdb8c43ca87b80 -
 pkg libnftnl 1.3.2-r0 main Q1yjmc2o89wGS9xS1SZ+w7GuW0TfA= dd230b8f94d740d0f6d38d1793920f1af75c2561fd853d3d503be293e98c9a68 -
 pkg libogg 1.3.6-r0 main Q1tG8qUl68sa8GiWPehsstdPUdUPY= abe3c029ae29f49a47518fa7290bc5cd9a600b841ade9acba64751d1461b2fa1 -
+pkg libopenmpt 0.8.10-r0 community Q1/XrRylatMWAYcH1xeJMcJgJtb5I= 5d7383d193d4047ef14ba7c232d54aa2fff559bb0378394a6c2791af59357ecd -
+pkg libplacebo 7.387.0-r0 community Q1KpwpjsC75j9D+9TsG2gKmPV+No0= 991405e1b784521c956fcddd5778f77b1a8d5d07a21d338b3e9b15d8d3995f62 -
 pkg libpng 1.6.59-r0 main Q1lN4q3OUmrXRjo38yUH2wrXJ9h9s= 3311b31e9d49060a2c7f3f4a5718175a4ab284af1c23ef1b059fc5f1736f1f51 -
 pkg libpsl 0.21.5-r3 main Q1Nvt2FD2wTUaXGvwIz1iFw+ARa7g= 6758fc2b54987b260855e95ede93e7a5aefdf5955a5915aba25ea172fbc301ca -
 pkg libpulse 17.0-r10 community Q1Hm82BQ5sQn+TeTzsHOytZqmtqo8= 1c330ab746f5c4a582e89840419df5c18b95e99d9e4d58af78dbd909fa35cd49 -
+pkg librist 0.2.15-r0 community Q1qcR2qFdQfZbcr9+9JoHCo5dUWXg= 8e262caa7e67ac15d8778d92cb692b269282a419d6354b89cd0d2f801326407f -
 pkg librsvg 2.63.4-r0 community Q1EMQ/WeaEp+yUjIpObGVVTv91/IY= bbc4210ce9c7a4e26fd6abcd1b3597e816b756255607f91e83146a3d69450950 post-upgrade
 pkg libsasl 2.1.28-r9 main Q1Q/PTWCFsmuMTYxLapNF3cd3qpk8= a8efc732da1e70c81f7e148df8d313b70c0eabe1fcaf1aad39a8d52568749ba6 -
 pkg libseccomp 2.6.1-r0 main Q1D8g2S//VPUPUuMANgRx6oNh4lD4= b442e33a8ad0f971261ed7253c341961f2386c6437d6ae940e7473ba072c3ecc -
 pkg libsharpyuv 1.6.0-r0 main Q1tIW9iW7yEd9idrfR+BHAiVmNmhA= bdff77dc4fec8bf2a5c7c80a0e877b2f6f77dcfadb23296f4b63e731393eac7d -
 pkg libslirp 4.9.7-r0 community Q1jsj1nxr/prS/IFdRkf4FEoWI8Mk= e9a27c4ac7a1ec41e66067ca4e30427554bf1b6bc1567980826071289454548a -
 pkg libsndfile 1.2.2-r3 main Q1WSxrFDsQh5U617/bOiMsjdjoYws= 71926b2c1801f41a2a9cb040d963c50930c741ab5cca89bd776f738ccb7d3cfc -
+pkg libsodium 1.0.22-r0 main Q16paE9D+bXT88RUkjEqNhc3hyUHE= 6c3965c248a8f57e990480194ea9d79ed2ad0e05b8b823fe0f80086371363bec -
+pkg libsrt 1.5.5-r0 community Q1WbUADR3uYVWV1IQJo9jak7ayJng= 974381eeb2c304d5b41dc75be33a2d9b666d9b5807ddf64dc483b7125c98c9ad -
+pkg libssh 0.12.2-r0 community Q1QyV64QkoiO4UdZ7QsQclR0wWTIA= 5735fa63c2a389982012b1170b0ec1965133e9f645d3fa1a36b0b51b0fcf1991 -
 pkg libssl3 3.5.9-r1 main Q113hIsVGzqIAMRLab2NqcUgT5UQ8= 76ccacd5cfef948b1a5d19b67cf79968554d0cf48ff064d7ec4b6a07b5437d8c -
 pkg libstdc++ 15.2.0-r9 main Q1E7P5gTguWspC84S5Z61N/+brlho= 36e8a2cee1ee14df5180c1f5737f0ffb59004ef92dd4f0bedff425968c4855ae -
 pkg libtasn1 4.21.0-r0 main Q1GLj1tV4Psr/uUBV3kBlkud8ymh0= 0d26ec98db730cebc1ba291aaf213bcaa63e0b9f31b561490777896220b80b07 -
 pkg libtheora 1.2.0-r1 main Q1GMCtV8ZVzFs8hxOgJh5SHX0aVbk= e6da9499db4437b2e1725eaa97e6d607101d65cf11b11fa3c0bbdea251f6122f -
+pkg libudfread 1.2.0-r1 community Q18FJyP3HAiLq0gGh/SsAoFzMws68= e60544574228073d5bb842880712a79dd953841cdc4a939de652032007e5abb2 -
+pkg libunibreak 6.1-r0 community Q1bmjWnm5JV/60KyaFnpDfVDBdLV0= c8bbf98f41f0b1c14f9171ca5a40f1a8b5e16b17eb2b822518a2776f50946769 -
 pkg libunistring 1.4.2-r0 main Q1qi9eSXubd2LhfxtSNHp+X782HpA= 2c2a871d7cf19eae35e3a6a57d74fd194bd3d68742d78d7b54b698f62fcdde0e -
 pkg libuuid 2.42.4-r3 main Q1TnkLui9+tQjcR4Hh8OSAEbbvcBs= 61844afc7b573f6b21cb6c644ba485ea1597c9969219b5ad8c8e9f5f0dc2590b -
 pkg libva 2.24.1-r0 main Q1cgNOz+uWU1K2vD/YjWpnlXjZca0= 38ad98cf82b14b39d4ef4730a1bf51a8252cbd860fb07cc89fd302fb307eaebc -
@@ -150,7 +163,10 @@ pkg libxml2 2.13.9-r5 main Q1xcXsQplyx22sNIVr21p7P49bY68= 62fd70ef501adaae4353d3
 pkg libxrandr 1.5.5-r0 main Q1jWh9qm5q0J8vMY/nTAuffkJYsPQ= efda8fa516d3e94f8d44f83e22ede555e73652a3d5bc9ebaaddde30269f284d5 -
 pkg libxrender 0.9.13-r0 main Q1AQY2Zhatwl3sy4elysMwECv32JI= 8c35678bf19cdeb11b19c173bc11284545a77581c84d8e523d9d9c10706e794f -
 pkg libxtst 1.2.6-r0 main Q11aPWI9U2togtQ87pkJlhqMaQyIo= f465e68b9d85e3cb24381fa87037814033eb43916b68adabaff51567682d7cb5 -
+pkg libzmq 4.3.5-r2 main Q1ecuIVBH9Ec2AnPW78fGVU3xdtDo= 4d825382f4d44fdcf944d6c3822bfc6e8496824c4771120f091131ea49fe249d -
+pkg lilv-libs 0.28.0-r0 community Q1ox/BRBEncEw7/xGUiAvqoEci2cs= f4136fc15125a0b25fe3c5b569ab5bea7e1c2bb496496a3af4005040e11015ad -
 pkg linux-pam 1.7.3-r0 main Q1uQzS8ag7YNX4kBJpuWLLtkCoxc0= 1409ddd96cc6145ffbfc1506d4d78668dcab49e89b06210424c4d4f94a986f48 -
+pkg mbedtls3 3.6.8-r0 community Q1CZnJ+q/0Rh8YX/DfPPxRsH0Gzuk= 18ab3b0d57098a45c9c6407a753f5c5e91ca1d764b33bb637f27ae2e80eb6f48 -
 pkg mkfontscale 1.2.4-r0 main Q1tBXME3hhGikRN+qkjMo00w/qM5Y= adb212dcf25f903f4ea86e493ee136672e585e6da9d63f07b1d030f9b70583b5 trigger
 pkg mpg123-libs 1.33.7-r0 main Q1sA+Y7bNbhF2kPXtzCnhSmDKcW/U= 1f482e48f2bd8c405b0738506654508dabf00c984e35ed75a76b58790636fd5f -
 pkg mtdev 1.1.7-r0 community Q1Rb3IRN3ddB9NygnLgxXHba1sTto= 76d9ecb155fe4813fc0a3f042d50a1fa7856dd391b06b73b1cb2d0634f58a436 -
@@ -180,23 +196,30 @@ pkg podman 6.1.4-r1 community Q1UPscW1rLp4VV6wT9fe6b46wFzTM= 2477de53fe08d102d60
 pkg rav1e-libs 0.8.1-r0 community Q1RiucukLoAB4RS2HL9cg2AKKsqPc= c236c1372a8a8c9d9ea87919f39ba0aa525e3a40258d999b9478ec1d1e10227c -
 pkg readline 8.3.3-r1 main Q1QCfXo0vQv4/OwHnLmOG2hyxew5Y= ef3339d5a240b3501b57b21b48da192b429780af9e8a1ba3def629a72810dfbf -
 pkg ripgrep 16.0.0-r0 community Q1S2Vw3s3QJQMuSOJ6NDKCLi0aNGU= bceac6b0797694ea1289d75c51ecce0476a765bc71eb411c17217605b9ea9712 -
-pkg rpi-ffmpeg-libs 8.1_git20260512-r3 leandros Q1mA1g0ChGWE13h4Tu49FuONKGPTY= 1687fc44acd7cd9fbcdb3c7297e392be190d40b3b14c75062401436b556cea3c -
-pkg rpi-ffmpeg-tools 8.1_git20260512-r3 leandros Q1q6gVWJJUnTdAuj7dErUqsFHOGvQ= 20d75bea7d4b3939bcaf3eb8a5803c2350fdb314754fa08cbe14ca0f8afa6fc8 -
+pkg rpi-ffmpeg9-libs 9.1_git20261201-r0 leandros Q1wby7L8GFWqtISLZYk6bXPO3B8KA= 7dcfa73eff7eabc4692ac9566c9d87acf4ad1d9dd9fb2cf66ff1adae4e753f69 -
+pkg rpi-ffmpeg9-tools 9.1_git20261201-r0 leandros Q1DHhJ/Pm7I7pQDRgK0bbycUuT1bA= da7db6275fc50f6505f435b0afe96d6277c974be4e462648d01c5956cf6baca7 -
 pkg scudo-malloc 23.1.6-r0 main Q1WKHRb9yI26a+wJGtyZlb/WWLgl4= 1a5eaef472903dd22814f18aabc4e1e6198468fb5fd9c7f02e184f8bcd6e4dc0 -
+pkg serd-libs 0.32.10-r0 community Q1eLvpmece9yXKXhNLP/Fn+sWxSxo= e84864cc3e7480f3f13d75f040a2d8931063b666a3335892313cbdf662c61a8b -
+pkg shaderc 2026.1-r0 community Q1y/Ele13uYi58uoINRCaScwYNuDg= 83136291526a438ba6f87b7ecfd0de1b0f847556d27bda1af9cc85ea64782c50 -
 pkg shadow-libs 4.20.4-r1 community Q1kJV2w0PKFvW7AbzWOiXDF0Kjtc4= d12a1b3e6ffb0cc5e415374a800e15db12f9798c4ca86129fa17493fa91e9773 -
 pkg shadow-subids 4.20.4-r1 community Q1OPQ+XW+od2KNTr7l5Z5MIOxA+so= 66054ee3d4a12bc6b4dc5978add39fd889e5a71bc2bb852be49d39e10aef5da5 -
 pkg shared-mime-info 2.4-r7 main Q1x3rGE4wRH+JViNgsi/AiSZrqgB8= 7840058c014d5e349ff292b4224aab810302ba9abfed15d91acfc89d59d7cf6b post-deinstall,trigger
 pkg skalibs-libs 2.16.0.0-r0 main Q1cVeHk3Pj1yNI8ed3E6MFk1A4i5o= 2b8cfda265b0a37bba6809806bf5b8fff6fc2dcc14745cf754bf5e93b7411ac9 -
 pkg slirp4netns 1.3.7-r0 community Q1HI4dlNEsSDNLV8AtvsbVQEcsMYc= b54808d8a26be63f3fac798c16b0f7c6734615ee116bb7278ccf688d3c39bbc5 post-install
+pkg sndio-libs 1.11.0-r0 community Q1THVNJldfgtELLRjYRSVwPqax190= 624a3f89cfbe7faac629b2c9c2d53f539eda596732f84e10728fd70224c9fd3c -
+pkg sord-libs 0.16.22-r0 community Q1Fe2SB9QDdLry8Qz8HKy0jKyGX5E= a08caef2d9a6d4330cbc1ab194ba491bdad6c0a20a2d9219c21f1d0958fe7ee6 -
 pkg soxr 0.1.3-r7 community Q1tPHotOh/o1COgxgAFn3TrPCNjIY= 837cba34f5aa5a1a0bf03655dba6d2b250cde5503be27d25327492d1db7180aa -
 pkg speexdsp 1.2.1-r2 main Q1vbC0iyMHtOin1Ml7H5rniK/Tq2E= 98ba500eb1e9239222d430ac0bbe03a3ea988a12be83f674d1bd811989701365 -
+pkg spirv-tools 1.4.357.0-r0 main Q1fFZvPyPU4GcOmfSTVslhKjseRl4= e43ca5cd475f20d420fffcc8c066bbd8eee36adfe7a397210fad2064f6995990 -
 pkg sqlite-libs 3.54.1-r0 main Q1InHJnYoBW+Px7eDF9iLuRiTsTLI= e92861972b07c848fbf7e2e5ed20ca872c00f3a87550d01a5f7820d4d02df526 -
+pkg sratom 0.6.22-r0 community Q104OaKLFsIip6vqtd/eXDp3OOcfk= 5d623df8e88caf05b564c708458972cdf5e7d6557818bfeb9e525add05c3e908 -
 pkg tdb-libs 1.4.15-r1 main Q13WI7L3TcK1dJjOYoBo72Gfv1TwI= aedc39799d5f80de660f090e340ac194383ce3f6905c5ecf502326c1a2087aa9 -
 pkg tzdata 2026f-r0 main Q1JzZRnBPEGt14rIQs6bAQ1KB6/0g= b7d06e9b1f8fba015d1a1fe29cad800feca509cba787335caff7e6114a98ef90 -
 pkg userspace-rcu 0.15.3-r0 main Q1e0WI8Mfcbj262dk1H3MfIrvxo18= 38f49cbe573e5bcbbea248b134ffc27e3f648baaedc762407795916a64939776 -
 pkg utmps-libs 0.1.3.4-r1 main Q1uU9BAmIzNTjDmXTW6BcPEOrgJLI= cbedd95dd5cef9e58250cc9042ab0d0e0508a799e7649a855fa12f25ba18ee1f -
 pkg v4l-utils 1.32.0-r1 community Q1KtakfjQS1irLWGP7GwFSdSiNGUk= 4bc669d24453024e9cc16503fdad598f5e855fc352fe061218ef8f65c66b77a7 -
 pkg v4l-utils-libs 1.32.0-r1 community Q1Tdy3L8C8pyUgxewyhT5phLfk5vE= 16a5e929f61cb47d85cddb76b6be96a0c59596dd2efe634aa52048b4e88506a9 -
+pkg vidstab 1.1.2-r0 community Q1KxKLBdpeZORg/BYmcashHB75tCM= bf9ab9977e88a6fbad62728eff4811c8695eb6b103d503ce583b373e8c678ce1 -
 pkg wayland-libs-client 1.26.0-r0 main Q1xYKAzSE0AqgWNdlsZ+qgg5PpCQc= 8a31a094b379198ca621ff6f62be2faba0d000b715e5b634154e3ff326d4114a -
 pkg wayland-libs-cursor 1.26.0-r0 main Q1C8m8AiaHQTS5S136SnKqYZSvxvg= 16846b9383e7f0fa4abb986c860d8acf44f40bac9d763e52beb2992f30234397 -
 pkg wayland-libs-egl 1.26.0-r0 main Q1prhQMfDPgz+BOveNNUVVF3EyUS4= 650338ca2517897f2d30ef298d5d27167db665df5009313e3d03990bbc4e4acb -
@@ -207,6 +230,8 @@ pkg xfsprogs 7.3.0-r0 main Q19o3Mw7AFdrZA7zhMceY0paGdMeE= 50a6f4278db03ff9b61ef1
 pkg xkeyboard-config 2.49-r0 main Q1oDshe/0LDEEMzQNwiqjhLnp/72k= 2741eb2b9da5b816f8a5fb8d4eddbbdadcd095f2a0c0d91b44c34d813414187c -
 pkg xvidcore 1.3.7-r2 community Q1y/m/FUqcjCKA1pg+odzr0ISRTEg= aef7e2349ef0b527f1bbc810a1584c06fa03967ee419760719e4bccd2cd6ec4d -
 pkg xz-libs 5.8.4-r0 main Q1okeKpflF+UtsyyG3k6zV0DB6QnU= 54de3f3b3bc26b341f39fcda09e762a22fad10a1d185a1096cc95b4a09bdd4ef -
+pkg zimg 3.0.6-r0 community Q1gNuhtcN7yAx23WGQ3EclS8yujto= d8c775745c9a3f1b2bced9ea7d35b5cfad6f89d598ded32f71e4288763e1dd3e -
+pkg zix-libs 0.8.2-r0 community Q1lKigJbAO1KwhveAVM7kD6V9uJk0= e85778f71db69957e53b903662cc0b3a17ac84e1dbda357ed09f501f475c4d72 -
 pkg zlib 1.4-r0 main Q1KmB8FOHCIgq7jAwzCHL0QKj96Ik= 64c790260fc28ba0296d78550908f19cf11eabbd3e2f6ec9c7109a166912d216 -
 pkg zstd-libs 1.6.0-r1 main Q1mi859i1Vu3HCyMG3myTJEBWLd20= de0cec0533363bb53f3b225de8aeb31466c107e993490b1fc3ad0a7dcd84e416 -
 held /bin/sh fontconfig
@@ -228,13 +253,13 @@ held so:libEGL.so.1 firefox
 held so:libEGL.so.1 kmscube
 held so:libGL.so.1 firefox
 held so:libGLESv2.so.2 kmscube
-held so:libdrm.so.2 ffmpeg-libavutil
 held so:libdrm.so.2 kmscube
 held so:libdrm.so.2 libva
-held so:libdrm.so.2 rpi-ffmpeg-libs
+held so:libdrm.so.2 rpi-ffmpeg9-libs
 held so:libgbm.so.1 kmscube
 held so:libpipewire-0.3.so.0 firefox
 held so:libudev.so.1 libinput-libs
-held so:libudev.so.1 rpi-ffmpeg-libs
+held so:libudev.so.1 rpi-ffmpeg9-libs
 held so:libudev.so.1 v4l-utils
+held so:libvulkan.so.1 libplacebo
 generated 4d65de5fd9373b5ba82ef0d4a3e2bf823ef4c18851aef326f7bc299c6eac6937
