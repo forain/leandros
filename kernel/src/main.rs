@@ -3012,7 +3012,7 @@ fn a64_its_init() {
         return;
     }
     if !arch_aarch64::gic::is_v3() { return; }
-    let mut base = arch_aarch64::its::acpi_base(0);
+    let mut base = arch_aarch64::its::acpi_pick();
     if base == 0 {
         unsafe {
             boot::device_tree::for_each_compatible(&mut |n| {
@@ -3078,8 +3078,46 @@ fn a64_platform_init(hhdm: u64) {
             serial_print_str("\n");
         }
         arch_aarch64::gic::set_platform(&gic);
-        if let Some(m) = p.madt { arch_aarch64::its::set_acpi_bases(&m.its[..m.its_n]); }
-        for m in &p.iort[..p.iort_n] { arch_aarch64::its::set_rid_map(m.input, m.count, m.output); }
+        if let Some(m) = p.madt {
+            arch_aarch64::its::set_acpi_bases(&m.its[..m.its_n], &m.its_id[..m.its_n]);
+            for i in 0..m.its_n {
+                serial_print_str("[ACPI] ITS["); serial_print_hex(i);
+                serial_print_str("] id="); serial_print_hex(m.its_id[i] as usize);
+                serial_print_str(" base="); serial_print_hex(m.its[i] as usize);
+                serial_print_str("\n");
+            }
+        }
+        for m in &p.iort[..p.iort_n] {
+            arch_aarch64::its::set_rid_map(m.input, m.count, m.output);
+            arch_aarch64::its::set_iort_its_id(m.its_id);
+        }
+        // Compact IORT dump: type/offset/length, then every ID mapping
+        // (input count output -> target node offset, flags) and ITS group ids.
+        boot::acpi_a64::iort_nodes(p.iort_raw, &mut |ty, off, b| {
+            let w = |o: usize| -> usize { if o + 4 <= b.len() { u32::from_le_bytes([b[o], b[o+1], b[o+2], b[o+3]]) as usize } else { 0 } };
+            serial_print_str("[IORT] node ty="); serial_print_hex(ty as usize);
+            serial_print_str(" off="); serial_print_hex(off);
+            serial_print_str(" len="); serial_print_hex(b.len());
+            if ty == 0 {
+                serial_print_str(" its_n="); serial_print_hex(w(16));
+                serial_print_str(" id0="); serial_print_hex(w(20));
+            } else if ty == 2 {
+                serial_print_str(" seg="); serial_print_hex(w(28));
+            }
+            serial_print_str("\n");
+            if ty != 0 && ty != 1 {
+                let (cnt, moff) = (w(8), w(12));
+                for i in 0..cnt.min(8) {
+                    let e = moff + i * 20;
+                    serial_print_str("[IORT]   map in="); serial_print_hex(w(e));
+                    serial_print_str(" n="); serial_print_hex(w(e + 4));
+                    serial_print_str(" out="); serial_print_hex(w(e + 8));
+                    serial_print_str(" ->"); serial_print_hex(w(e + 12));
+                    serial_print_str(" fl="); serial_print_hex(w(e + 16));
+                    serial_print_str("\n");
+                }
+            }
+        });
         if let Some(u) = p.spcr {
             let ns = u.kind == UartKind::Ns16550;
             let moved = arch_aarch64::uart::phys_base() != u.base as usize;

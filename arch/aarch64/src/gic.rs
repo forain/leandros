@@ -293,6 +293,9 @@ unsafe fn gicd_r32(off: usize) -> u32 {
     let base = mm::phys_to_virt(gicd_base());
     ((base + off) as *const u32).mmio_read()
 }
+
+/// GICD_CTLR for boot logs.
+pub(crate) fn gicd_ctlr_for_log() -> u32 { unsafe { gicd_r32(GICD_CTLR) } }
 unsafe fn gicd_w32(off: usize, v: u32) {
     let base = mm::phys_to_virt(gicd_base());
     ((base + off) as *mut u32).mmio_write(v)

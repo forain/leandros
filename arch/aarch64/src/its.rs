@@ -30,7 +30,7 @@
 //! the redistributor still has LPIs enabled (the pre-existing tables cannot be
 //! trusted), in which case drivers keep INTx.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use leandros_lib::mmio::{MmioRd, MmioWr};
 use sched::ksync::KSpinLock;
 
@@ -68,9 +68,12 @@ const MAX_ITS: usize = 4;
 const MAX_MAP: usize = 8;
 
 static ACPI_BASES: [AtomicU64; MAX_ITS] = [const { AtomicU64::new(0) }; MAX_ITS];
+static ACPI_IDS: [AtomicU32; MAX_ITS] = [const { AtomicU32::new(u32::MAX) }; MAX_ITS];
+static IORT_ITS_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 static READY: AtomicBool = AtomicBool::new(false);
 static TRANSLATER_PA: AtomicU64 = AtomicU64::new(0);
 /// Virtual base of the redistributor with LPIs enabled (for `quiesce`).
+static PEND_VA: AtomicUsize = AtomicUsize::new(0);
 static LPI_RD: AtomicUsize = AtomicUsize::new(0);
 /// ITS control frame VA (for `quiesce`).
 static ITS_VA: AtomicUsize = AtomicUsize::new(0);
@@ -105,10 +108,28 @@ struct State {
 static ST: KSpinLock<Option<State>> = KSpinLock::new(None);
 
 /// Record the ITS bases the firmware's MADT listed (ACPI path).
-pub fn set_acpi_bases(b: &[u64]) {
+pub fn set_acpi_bases(b: &[u64], ids: &[u32]) {
     for (i, &v) in b.iter().take(MAX_ITS).enumerate() {
         ACPI_BASES[i].store(v, Ordering::Relaxed);
+        ACPI_IDS[i].store(ids.get(i).copied().unwrap_or(u32::MAX), Ordering::Relaxed);
     }
+}
+
+/// ITS identifier the IORT ITS group of the PCI root complex names.
+pub fn set_iort_its_id(id: u32) { IORT_ITS_ID.store(id, Ordering::Relaxed); }
+
+/// The ITS frame the PCI root complex's IORT mapping points at (the MADT entry
+/// whose `GIC ITS ID` matches the IORT ITS group), else the first one.
+pub fn acpi_pick() -> u64 {
+    let want = IORT_ITS_ID.load(Ordering::Relaxed);
+    if want != u32::MAX {
+        for i in 0..MAX_ITS {
+            if ACPI_BASES[i].load(Ordering::Relaxed) != 0 && ACPI_IDS[i].load(Ordering::Relaxed) == want {
+                return ACPI_BASES[i].load(Ordering::Relaxed);
+            }
+        }
+    }
+    acpi_base(0)
 }
 
 /// ITS frames recorded by [`set_acpi_bases`] (0 = unused slot).
@@ -204,6 +225,9 @@ unsafe fn setup_baser(b: usize, idx: usize, typer: u64, devbits: u32) -> bool {
         w64(b, off, val);
     }
     let _ = typer;
+    say("[ITS] BASER"); hex(idx); say(" type="); hex(ty as usize); say(" esz="); hex(esz);
+    say(" psz="); hex(psize); say(" bytes="); hex(bytes);
+    say(" -> "); hex(r64(b, off) as usize); say("\n");
     r64(b, off) >> 63 != 0
 }
 
@@ -261,6 +285,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
         w64(b, GITS_CBASER, cb);
     }
     w64(b, GITS_CWRITER, 0);
+    say("[ITS] CBASER="); hex(r64(b, GITS_CBASER) as usize); say("\n");
 
     // LPI tables for this redistributor.
     let Some((conf_pa, conf_va)) = alloc_zeroed(order_for(CONF_BYTES)) else { return false; };
@@ -281,9 +306,15 @@ unsafe fn init_inner(its_pa: u64) -> bool {
         pend = (pend & !(7 << 7) & !(3 << 10)) | (1 << 7);
         gicr_w64(rd, GICR_PENDBASER, pend);
     }
+    say("[ITS] PROPBASER="); hex(gicr_r64(rd, GICR_PROPBASER) as usize);
+    say(" PENDBASER="); hex(gicr_r64(rd, GICR_PENDBASER) as usize);
+    say(" GICR_TYPER="); hex(gicr_r64(rd, 0x008) as usize); say("\n");
     gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) | 1);
     gic::gicr_wait_rwp(rd);
+    say("[ITS] GICR_CTLR="); hex(gicr_r32(rd, GICR_CTLR) as usize);
+    say(" GICD_CTLR="); hex(gic::gicd_ctlr_for_log() as usize); say("\n");
     LPI_RD.store(rd, Ordering::Release);
+    PEND_VA.store(mm::phys_to_virt(pend_pa), Ordering::Release);
 
     // RDbase field of MAPC / SYNC.
     let rdbase = if pta {
@@ -314,7 +345,69 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     READY.store(true, Ordering::Release);
     say("[ITS] ready: LPIs "); hex(LPI_BASE as usize); say("+"); hex(LPI_COUNT);
     say(" collection 0 -> redistributor RDbase="); hex(rdbase as usize); say("\n");
+    selftest();
     true
+}
+
+/// ICC_HPPIR1_EL1: highest priority pending Group 1 INTID.
+unsafe fn hppir1() -> u32 {
+    let v: u64;
+    core::arch::asm!("mrs {}, S3_0_C12_C12_2", out(reg) v, options(nomem, nostack));
+    (v & 0xFF_FFFF) as u32
+}
+
+/// ITS selftest: map a scratch device/event to the last LPI, raise it with
+/// the INT command (no PCI device involved) and see whether the CPU
+/// interface reports it as the highest priority pending interrupt. Separates
+/// "ITS -> redistributor -> CPU" (this test) from "device -> ITS" (DeviceID,
+/// doorbell address). IRQs stay masked so the LPI is observed, not taken.
+fn selftest() {
+    let mut g = ST.lock();
+    let Some(st) = g.as_mut() else { return };
+    let devid = st.devid_max;
+    let idx = LPI_COUNT - 1;
+    let lpi = LPI_BASE + idx as u32;
+    let bytes = (EVENTS_PER_DEV as usize * st.itt_esz).max(256);
+    let Some((itt_pa, _)) = alloc_zeroed(order_for(bytes)) else { return };
+    let daif: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+        core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+        let mut ok = cmd_mapd(st, devid, itt_pa, 4, true) && cmd_sync(st)
+            && cmd_mapti(st, devid, 0, lpi);
+        if ok {
+            let c = st.conf + idx;
+            (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2 | 1);
+            clean(c, 1);
+            ok = cmd_inv(st, devid, 0) && cmd_sync(st);
+        }
+        let mut seen = 0u32;
+        if ok {
+            ok = submit(st, [0x03 | ((devid as u64) << 32), 0, 0, 0]) && cmd_sync(st);
+            for _ in 0..2_000_000 {
+                core::arch::asm!("isb", options(nomem, nostack));
+                seen = hppir1();
+                if seen == lpi { break; }
+            }
+        }
+        let pt = PEND_VA.load(Ordering::Acquire) + (lpi as usize / 8);
+        let pbyte = ((pt) as *const u8).read_volatile();
+        say("[ITS] selftest: INT devid="); hex(devid as usize); say(" lpi="); hex(lpi as usize);
+        say(" HPPIR="); hex(seen as usize);
+        say(" pend_byte="); hex(pbyte as usize);
+        say(if seen == lpi { " -> ITS selftest: LPI delivered\n" } else if ok { " -> ITS selftest: LPI NOT delivered\n" } else { " -> ITS selftest: command failed\n" });
+        // Clean up: CLEAR the pending state, unmap.
+        let _ = submit(st, [0x04 | ((devid as u64) << 32), 0, 0, 0]);
+        let c = st.conf + idx;
+        (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2);
+        clean(c, 1);
+        let _ = cmd_inv(st, devid, 0);
+        let _ = cmd_discard(st, devid, 0);
+        let _ = cmd_mapd(st, devid, itt_pa, 4, false);
+        let _ = cmd_sync(st);
+        if daif & 0x80 == 0 { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)); }
+    }
+    mm::buddy::free(itt_pa, order_for(bytes));
 }
 
 /// Leave the ITS and the redistributor as a fresh boot would find them
