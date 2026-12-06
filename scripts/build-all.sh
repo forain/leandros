@@ -1220,7 +1220,8 @@ LIMINE_DIR="$LIMINE_CACHE_DIR/limine-$LIMINE_VERSION-binary"
 # The clang/lld musl toolchain (scripts/toolchain) backs the linker-*/cc-*/ar-musl
 # wrappers every Rust port uses. mk-sysroot.sh is idempotent ("up to date" when
 # the stamp matches), so a fresh host (the regress box) bootstraps itself here.
-for _tc_arch in aarch64 x86_64; do
+_tc_arches="aarch64 x86_64"; [[ "$ARCH" == "both" ]] || _tc_arches="$ARCH"
+for _tc_arch in $_tc_arches; do
     ./scripts/toolchain/mk-sysroot.sh "$_tc_arch" || { echo "❌ musl toolchain setup failed for $_tc_arch" >&2; exit 1; }
 done
 
