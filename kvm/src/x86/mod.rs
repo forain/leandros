@@ -8,6 +8,7 @@ pub mod emul;
 pub mod events;
 pub mod flush;
 pub mod msr;
+pub mod lapic;
 pub mod seg;
 pub mod vmcb;
 pub mod walk;
