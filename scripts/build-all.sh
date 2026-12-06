@@ -119,6 +119,8 @@ export LEANDROS_TC_SRC="$ROOT_DIR/scripts/toolchain"
 # "can't find crate for `core`". Pass the pinned toolchain explicitly, read from
 # the toolchain file so the pin stays in one place.
 PINNED_TOOLCHAIN="+$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT_DIR/rust-toolchain.toml" | head -1)"
+# No rustup (a plain toolchain tarball, e.g. the self-host guest): there is no "+toolchain" syntax.
+command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 
 # Host-side sshd userauth unit tests (fails the build on a test failure).
 "$ROOT_DIR/scripts/sshd-unit.sh" || { echo "sshd-unit tests failed"; exit 1; }
