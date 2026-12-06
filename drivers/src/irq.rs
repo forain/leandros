@@ -306,6 +306,12 @@ pub const STRAY_BASE: u32 = LPI_BASE + 1024;
 const STRAY_N: usize = 4096;
 static STRAY: [AtomicU32; STRAY_N] = [const { AtomicU32::new(0) }; STRAY_N];
 
+/// Deliveries counted on a sweep-range LPI (see [`STRAY_BASE`]).
+pub fn stray_count(lpi: u32) -> u32 {
+    let i = lpi.wrapping_sub(STRAY_BASE) as usize;
+    if i < STRAY_N { STRAY[i].load(Ordering::Relaxed) } else { 0 }
+}
+
 /// Deliver an LPI to its handler. False if nobody owns it.
 pub fn dispatch_lpi(id: u32) -> bool {
     let i = id.wrapping_sub(LPI_BASE) as usize;

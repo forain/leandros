@@ -3030,6 +3030,7 @@ fn a64_its_init() {
     if arch_aarch64::its::init(base) {
         if lab { arch_aarch64::its::lab(); }
         if sweep { arch_aarch64::its::sweep(0, 2048); }
+        arch_aarch64::its::gate(cmdline_knob("gic.its.force") == Some("1"));
     }
 }
 
