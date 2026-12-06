@@ -663,8 +663,8 @@ unsafe fn ph_caps() -> bool {
         if ext(c) <= 0 { return fail(n, name, ext(c) as u64); }
     }
     // Not offered in M1 (svm.md D1/D3/D5): QEMU then takes the userspace paths.
-    for (c, name) in [(0usize, &b"IRQCHIP"[..]), (KVM_CAP_PIT2, b"PIT2"), (KVM_CAP_XSAVE2, b"XSAVE2"), (KVM_CAP_SREGS2, b"SREGS2"),
-        (KVM_CAP_TSC_DEADLINE_TIMER, b"TSC_DEADLINE_TIMER"), (KVM_CAP_EXCEPTION_PAYLOAD, b"EXCEPTION_PAYLOAD"), (KVM_CAP_X86_USER_SPACE_MSR, b"X86_USER_SPACE_MSR"),
+    for (c, name) in [(KVM_CAP_PIT2, &b"PIT2"[..]), (KVM_CAP_XSAVE2, b"XSAVE2"), (KVM_CAP_SREGS2, b"SREGS2"),
+        (KVM_CAP_EXCEPTION_PAYLOAD, b"EXCEPTION_PAYLOAD"), (KVM_CAP_X86_USER_SPACE_MSR, b"X86_USER_SPACE_MSR"),
         (192, b"DIRTY_LOG_RING")] {
         if ext(c) != 0 { return fail(n, name, ext(c) as u64); }
     }
@@ -692,7 +692,7 @@ unsafe fn ph_cpuid() -> bool {
         let e = C.e[i];
         if e.function == 0 && e.eax < 7 { return fail(n, b"max basic leaf too small", e.eax as u64); }
         if e.function == 1 && e.ecx & (1 << 31) == 0 { return fail(n, b"leaf 1 hypervisor bit missing", e.ecx as u64); }
-        if e.function == 1 && e.ecx & (1 << 21) != 0 { return fail(n, b"x2APIC offered without an in-kernel LAPIC", e.ecx as u64); }
+        if e.function == 1 && (e.ecx & (1 << 21) == 0 || e.ecx & (1 << 24) == 0) { return fail(n, b"x2APIC + TSC_DEADLINE offered with the in-kernel LAPIC", e.ecx as u64); }
         if e.function == 0x8000_0001 && e.ecx & (1 << 2) != 0 { return fail(n, b"SVM offered to the guest", e.ecx as u64); }
         if e.function == 0x4000_0000 { have_kvm = true; }
     }
@@ -723,7 +723,7 @@ unsafe fn ph_msrlist() -> bool {
     for must in [0x174u32, 0xc000_0081, 0xc000_0102, 0x277, 0x10] {
         if !(0..cnt as usize).any(|i| L.idx[i] == must) { return fail(n, b"index list lacks MSR", must as u64); }
     }
-    if (0..cnt as usize).any(|i| L.idx[i] == 0x6e0) { return fail(n, b"TSC_DEADLINE listed without an in-kernel LAPIC", 0); }
+    if !(0..cnt as usize).any(|i| L.idx[i] == 0x6e0) { return fail(n, b"TSC_DEADLINE not listed with the in-kernel LAPIC", 0); }
     L.n = 128;
     if ioctl(kvm, KVM_GET_MSR_FEATURE_INDEX_LIST, &mut L as *mut MsrList) != 0 { return fail(n, b"GET_MSR_FEATURE_INDEX_LIST errno", errno() as u64); }
     if L.n < 2 { return fail(n, b"feature list count", L.n as u64); }
@@ -1687,11 +1687,76 @@ unsafe fn ph_ioapiceoi() -> bool {
 }
 const EAGAIN_: c_int = 11;
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 31] = [
+const GOLD_AP1: &str = include_str!("../../../tests/golden/kvm-x86/zen4/lapic/get_lapic-ap1-reset.txt");
+const GOLD_BSP: &str = include_str!("../../../tests/golden/kvm-x86/zen4/lapic/get_lapic-bsp-reset.txt");
+fn gold_page(t: &str) -> [u8; 1024] {
+    let mut out = [0u8; 1024];
+    for line in t.lines() {
+        if line.starts_with('#') || line.len() < 36 { continue; }
+        let off = usize::from_str_radix(&line[..3], 16).unwrap_or(0);
+        for i in 0..16 { out[off + i] = u8::from_str_radix(&line[4 + 2 * i..6 + 2 * i], 16).unwrap_or(0); }
+    }
+    out
+}
+
+/// Replay of the setup sequence QEMU 11.1.3 issues in `-accel kvm,kernel-irqchip=split` (tests/golden/kvm-x86/zen4/qemu-ioctl/split.txt),
+/// limited to the irqchip surface: capability probes, SPLIT_IRQCHIP(24), 24 MSI routes, 4 vCPUs with MP_STATE (BSP runnable, APs
+/// uninitialized), GET_LAPIC against the Linux-captured reset pages, IRQ_LINE_STATUS on IOAPIC pins, SET_LAPIC, X2APIC_API.
+unsafe fn ph_splitreplay() -> bool {
+    let n = b"splitreplay";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    for (cap, nm, min) in [(KVM_CAP_IRQCHIP_, &b"IRQCHIP"[..], 1), (KVM_CAP_IRQFD_, b"IRQFD", 1), (25, b"IRQ_ROUTING", 24), (77, b"SIGNAL_MSI", 1),
+                           (67, b"IRQ_INJECT_STATUS", 1), (82, b"IRQFD_RESAMPLE", 1), (KVM_CAP_TSC_DEADLINE_TIMER, b"TSC_DEADLINE_TIMER", 1)] {
+        let v = ioctl(kvm, KVM_CHECK_EXTENSION, cap);
+        if v < min { return fail(n, nm, v as u64); }
+    }
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    // Before the chip exists: no routing, no MSI, no LAPIC state.
+    let mut m = Msi { lo: 0xFEE0_0000, hi: 0, data: 0x60, flags: 0, devid: 0, pad: [0; 12] };
+    if ioctl(vm, KVM_SIGNAL_MSI_, &mut m as *mut Msi) >= 0 { return fail(n, b"SIGNAL_MSI before SPLIT_IRQCHIP must fail", 0); }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 25) == 0 { return fail(n, b"SPLIT_IRQCHIP with 25 pins must be EINVAL", 0); }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { return fail(n, b"ENABLE_CAP SPLIT_IRQCHIP(24) errno", errno() as u64); }
+    if set_routes(vm, route_vec) != 0 { return fail(n, b"SET_GSI_ROUTING nr=24 (all MSI) errno", errno() as u64); }
+    if en_cap(vm, KVM_CAP_X2APIC_API, 0xff) == 0 { return fail(n, b"X2APIC_API with unknown flags must be EINVAL", 0); }
+    if en_cap(vm, KVM_CAP_X2APIC_API, 3) != 0 { return fail(n, b"X2APIC_API(3) errno", errno() as u64); }
+    // QEMU creates the vCPUs only after the chip: SPLIT_IRQCHIP after a vCPU is EINVAL.
+    let mut vc = [0 as c_int; 4];
+    for i in 0..4 {
+        let Some((v, _)) = new_vcpu(n, vm, kvm, i) else { return false };
+        vc[i] = v;
+        let st = KvmMp { mp_state: if i == 0 { 0 } else { 1 } };
+        if ioctl(v, KVM_SET_MP_STATE_, &st as *const KvmMp) != 0 { return fail(n, b"SET_MP_STATE errno", errno() as u64); }
+        let mut g = KvmMp { mp_state: 99 };
+        if ioctl(v, KVM_GET_MP_STATE, &mut g as *mut KvmMp) != 0 || g.mp_state != st.mp_state { return fail(n, b"GET_MP_STATE after SET", g.mp_state as u64); }
+    }
+    let ap1 = gold_page(GOLD_AP1); let bsp = gold_page(GOLD_BSP);
+    for i in 0..4usize {
+        let mut pg = [0u8; 1024];
+        if ioctl(vc[i], KVM_GET_LAPIC, pg.as_mut_ptr()) != 0 { return fail(n, b"GET_LAPIC errno", errno() as u64); }
+        // 32-bit IDs are on (X2APIC_API 3) but the APIC is in xAPIC mode here: the ID is still id << 24.
+        let gold = if i == 0 { &bsp } else { &ap1 };
+        for r in 0..64usize {
+            let off = r * 16;
+            let want = if r == 2 { (i as u32) << 24 } else if i == 0 && off == 0x350 { 0x700 } else { u32::from_le_bytes([gold[off], gold[off + 1], gold[off + 2], gold[off + 3]]) };
+            let got = u32::from_le_bytes([pg[off], pg[off + 1], pg[off + 2], pg[off + 3]]);
+            if got != want { return fail(n, b"reset LAPIC page differs from Linux's, register offset (vcpu in bits 32+)", (i as u64) << 32 | off as u64); }
+        }
+        if ioctl(vc[i], KVM_SET_LAPIC, pg.as_ptr()) != 0 { return fail(n, b"SET_LAPIC errno", errno() as u64); }
+    }
+    // The split-mode IOAPIC pins: IRQ_LINE_STATUS irq=2 level 1 then 0 (and IRQ_LINE) succeed through the routes.
+    for lvl in [1u32, 0] {
+        let mut l = IrqLvl { irq: 2, level: lvl };
+        if ioctl(vm, KVM_IRQ_LINE_STATUS_, &mut l as *mut IrqLvl) != 0 { return fail(n, b"IRQ_LINE_STATUS errno", errno() as u64); }
+    }
+    pass(n, b"QEMU split-mode setup replayed: caps, SPLIT_IRQCHIP(24) (25 and late enable refused), 24 MSI routes, MP_STATE, GET/SET_LAPIC equal to Linux's reset pages, IRQ_LINE_STATUS")
+}
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 32] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
-    (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi),
+    (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
 ];
 

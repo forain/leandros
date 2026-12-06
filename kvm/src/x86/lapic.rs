@@ -201,7 +201,7 @@ impl Lapic {
         self.regs[ri(VERSION)] = VER_VALUE;
         self.regs[ri(DFR)] = 0xFFFF_FFFF;
         self.regs[ri(SVR)] = 0xFF;
-        for l in [LVT_CMCI, LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
+        for l in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
             self.regs[ri(l)] = LVT_MASKED;
         }
         self.expiry_ns = None;
@@ -545,7 +545,8 @@ impl Lapic {
     }
 
     fn is_lvt(off: u32) -> bool {
-        matches!(off, LVT_CMCI | LVT_TIMER | LVT_THERMAL | LVT_PERF | LVT_LINT0 | LVT_LINT1 | LVT_ERROR)
+        // No CMCI entry: VERSION advertises 6 LVT entries, and Linux KVM's page reads 0 there (golden).
+        matches!(off, LVT_TIMER | LVT_THERMAL | LVT_PERF | LVT_LINT0 | LVT_LINT1 | LVT_ERROR)
     }
 
     fn read_internal(&self, off: u32, now: Now) -> u32 {
@@ -617,7 +618,7 @@ impl Lapic {
                 self.regs[ri(SVR)] = val & 0x13FF;
                 if val & SVR_ENABLE == 0 {
                     // software disable forces every LVT mask bit
-                    for l in [LVT_CMCI, LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
+                    for l in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
                         self.regs[ri(l)] |= LVT_MASKED;
                     }
                 }

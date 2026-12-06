@@ -186,6 +186,9 @@ fn advance(st: &mut XState) {
     let c = &st.vmcb().control;
     let n = c.next_rip;
     st.vmcb().save.rip = n;
+    // The emulated instruction retired: the STI / MOV SS shadow that covered it ends (a HLT right after STI would
+    // otherwise keep the interrupt window closed forever).
+    st.vmcb().control.int_state &= !1;
 }
 
 /// Event injection and interrupt windows (userspace irqchip): see svm-A.md 2.2 "Event delivery".

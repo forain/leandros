@@ -27,7 +27,7 @@ fn reset_values() {
     assert_eq!(rd(&l, LDR), 0);
     assert_eq!(rd(&l, PPR), 0);
     assert_eq!(rd(&l, ESR), 0);
-    for lvt in [LVT_CMCI, LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
+    for lvt in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
         assert_eq!(rd(&l, lvt), 0x10000, "{lvt:#x}");
     }
     for r in (0..8).map(|i| i * 0x10) {
@@ -92,7 +92,7 @@ fn lvt_write_masks() {
     assert_eq!(rd(&l, LVT_LINT1), 0x1_A7FF);
     wr(&mut l, LVT_ERROR, 0xFFFF_FFFF);
     assert_eq!(rd(&l, LVT_ERROR), 0x1_00FF);
-    for o in [LVT_CMCI, LVT_THERMAL, LVT_PERF] {
+    for o in [LVT_THERMAL, LVT_PERF] {
         wr(&mut l, o, 0xFFFF_FFFF);
         assert_eq!(rd(&l, o), 0x1_07FF, "{o:#x}");
     }
