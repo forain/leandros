@@ -6,6 +6,7 @@ D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 got="$(mktemp)"; trap 'rm -f "$got"' EXIT
 for a in x86_64 aarch64; do
     EC2_IMAGE=build/ec2-$a.img "$D/ec2-bench.sh" --dry-run --arch "$a" --reps 1 --out /nonexistent/out all 2>&1
+    EC2_IMAGE=build/ec2-$a.img "$D/ec2-bench.sh" --dry-run --no-peer --arch "$a" --reps 1 --out /nonexistent/out all 2>&1
 done | sed 's#/nonexistent/out#OUT#g' > "$got"
 if [[ "${1:-}" == --update ]]; then cp "$got" "$D/golden/dryrun.txt"; echo updated; exit 0; fi
 diff -u "$D/golden/dryrun.txt" "$got" && echo "ec2bench dry-run golden: ok"

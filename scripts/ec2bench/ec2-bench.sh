@@ -26,13 +26,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 die() { echo "ec2-bench: $*" >&2; exit 1; }
 
-DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""
+DRY=0; ARCH=x86_64; TYPE=""; SPOT=0; REPS=3; OUT=""; NOPEER=0; PG_OK=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY=1; shift ;;
         --arch) ARCH="${2:?}"; shift 2 ;;
         --type) TYPE="${2:?}"; shift 2 ;;
         --spot) SPOT=1; shift ;;
+        --no-peer) NOPEER=1; shift ;;   # loopback network cases on the SUT, no peer instance, no placement group
         --reps) REPS="${2:?}"; shift 2 ;;
         --out) OUT="${2:?}"; shift 2 ;;
         -h|--help) sed -n 2,26p "$0"; exit 0 ;;
@@ -108,9 +109,10 @@ launch() {  # launch <role> <ami> <extra volume 0|1> <userdata-file|""> -> insta
         "ResourceType=volume,Tags=[{Key=$TAGK,Value=$TAGV},{Key=Name,Value=$NAMEP-$role}]")
     (( SPOT )) && ts+=("ResourceType=spot-instances-request,Tags=[{Key=$TAGK,Value=$TAGV}]")
     local args=(ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --count 1 --key-name "$EC2_KEY_NAME"
-        --security-group-ids "$EC2_SG_ID" --placement "GroupName=$PG"
+        --security-group-ids "$EC2_SG_ID"
         --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required,HttpPutResponseHopLimit=2
         --tag-specifications "${ts[@]}")
+    (( PG_OK && ! NOPEER )) && args+=(--placement "GroupName=$PG")
     (( vol )) && args+=(--block-device-mappings "DeviceName=/dev/sdf,Ebs={VolumeSize=8,VolumeType=gp3,DeleteOnTermination=true}")
     (( SPOT )) && args+=(--instance-market-options "MarketType=spot,SpotOptions={SpotInstanceType=one-time}")
     [[ -n "$ud" ]] && args+=(--user-data "file://$ud")
@@ -153,28 +155,31 @@ do_up() {
         LAMI="$(LEANDROS_EC2_REAL=1 "$SCRIPT_DIR/../ec2-ami.sh" --image "$EC2_IMAGE" --name "$NAMEP-$(git -C "$ROOT" rev-parse --short HEAD)-$$" all "$ARCH" | sed -n 's/^ami: //p')"
         [[ -n "$LAMI" ]] || die "AMI registration failed"
     fi
-    aws_ ec2 create-placement-group --group-name "$PG" --strategy cluster \
-        --tag-specifications "ResourceType=placement-group,Tags=[{Key=$TAGK,Value=$TAGV}]"
-    aws_ ec2 authorize-security-group-ingress --group-id "$EC2_SG_ID" --protocol=-1 --source-group "$EC2_SG_ID" \
-        --tag-specifications "ResourceType=security-group-rule,Tags=[{Key=$TAGK,Value=$TAGV}]"
+    if (( ! NOPEER )); then
+        aws_ ec2 create-placement-group --group-name "$PG" --strategy cluster \
+            --tag-specifications "ResourceType=placement-group,Tags=[{Key=$TAGK,Value=$TAGV}]" || { say "WARN: placement group refused (IAM)"; PG_OK=0; }
+        aws_ ec2 authorize-security-group-ingress --group-id "$EC2_SG_ID" --protocol=-1 --source-group "$EC2_SG_ID" \
+            --tag-specifications "ResourceType=security-group-rule,Tags=[{Key=$TAGK,Value=$TAGV}]" || say "WARN: security group self rule refused (IAM): peer traffic will not flow"
+    fi
     local ud="$OUT/al2023-userdata.sh"
     if (( ! DRY )); then printf '#!/bin/sh\nshutdown -P +%s\n' "$EC2_MAX_MINUTES" > "$ud"; else ud=al2023-userdata.sh; fi
     local t0L t0A t0P
-    t0L="$(now)"; L_ID="$(launch L "$LAMI" 1 "")"; t0A="$(now)"; A_ID="$(launch A "$AAMI" 1 "$ud")"; t0P="$(now)"; P_ID="$(launch P "$AAMI" 0 "$ud")"
+    t0L="$(now)"; L_ID="$(launch L "$LAMI" 1 "")"; t0A="$(now)"; A_ID="$(launch A "$AAMI" 1 "$ud")"; t0P="$(now)"; (( NOPEER )) || P_ID="$(launch P "$AAMI" 0 "$ud")"
     save_state
     if (( DRY )); then say "+ boot probes for L A P (running, ssh banner, ssh command)"; else
-        boot_probe L "$t0L" > "$OUT/.boot-L" & boot_probe A "$t0A" > "$OUT/.boot-A" & boot_probe P "$t0P" > "$OUT/.boot-P" & wait
-        cat "$OUT"/.boot-? > "$OUT/boot.jsonl"; cat "$OUT/boot.jsonl"
-        for r in L A P; do printf -v "${r}_PUB" %s "$(<"$OUT/.pub-$r")"; printf -v "${r}_PRIV" %s "$(<"$OUT/.priv-$r")"; done
+        boot_probe L "$t0L" > "$OUT/.boot-L" & boot_probe A "$t0A" > "$OUT/.boot-A" & { (( NOPEER )) || boot_probe P "$t0P" > "$OUT/.boot-P"; } & wait
+        cat "$OUT"/.boot-? > "$OUT/boot.jsonl" 2>/dev/null; cat "$OUT/boot.jsonl"
+        for r in L A P; do [[ -f "$OUT/.pub-$r" ]] || continue; printf -v "${r}_PUB" %s "$(<"$OUT/.pub-$r")"; printf -v "${r}_PRIV" %s "$(<"$OUT/.priv-$r")"; done
         save_state
     fi
     say "== push the benchmark binary"
     for r in L A P; do
+        (( NOPEER )) && [[ $r == P ]] && continue
         if (( DRY )); then echo "+ ssh $r: cat > $B  <  $OUT/bin/ec2bench-$ARCH" >&2; else
             ssh "${SSHO[@]}" -i "$EC2_KEY_FILE" "$(user_of "$r")@$(addr_of "$r")" "cat > $B && chmod +x $B" < "$OUT/bin/ec2bench-$ARCH" || die "push to $r failed"; fi
     done
     say "== peer servers"
-    rssh P "nohup $B tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup $B udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup $B tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1"
+    (( NOPEER )) || rssh P "nohup $B tcpsrv 5201 >/dev/null 2>&1 </dev/null & nohup $B udprr-server 5202 >/dev/null 2>&1 </dev/null & nohup $B tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1"
     discover_disks
     save_state
 }
@@ -214,19 +219,29 @@ emit_cases() {  # emit_cases <role> <rep> : runs the suite on SUT <role>, one JS
     for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$r" "$su $B $c $m"; done
     run1 fault "$r" "$su $B fault"; run1 sleepjitter "$r" "$su $B sleepjitter"
     run1 memcpy "$r" "$su $B memcpy"; run1 stream1 "$r" "$su $B stream 1"; run1 stream2 "$r" "$su $B stream 2"
-    # B2: TCP throughput, SUT is the client (tx = S, rx = R)
-    run1 tcp "$r" "$su $B tcp $peer 5201 $n 1 S"; run1 tcp "$r" "$su $B tcp $peer 5201 $n 1 R"
-    run1 tcp "$r" "$su $B tcp $peer 5201 $n 4 S"; run1 tcp "$r" "$su $B tcp $peer 5201 $n 4 R"
-    # B3: round-trip latency
-    run1 udprr "$r" "$su $B udprr $peer 5202 64 $n"; run1 udprr "$r" "$su $B udprr $peer 5202 1400 $n"
-    run1 tcprr "$r" "$su $B tcprr $peer 5203 64 $n"; run1 tcprr "$r" "$su $B tcprr $peer 5203 1400 $n"
-    # B4: packet rate. tx: sink on the peer; rx: sink on the SUT
-    rssh P "nohup $B udpsink 5204 $n > /tmp/sink.out 2>&1 </dev/null &"; sleep 1
-    run1 udp_tx "$r" "$su $B udpblast $peer 5204 64 $n"; sleep 3
-    run_peer_sink "$os"
-    rssh "$r" "$su nohup $B udpsink 5205 $n > /tmp/sink.out 2>&1 </dev/null &"; sleep 1
-    rssh P "$B udpblast $sut 5205 64 $n" >/dev/null; sleep 3
-    run1 udp_rx "$r" "cat /tmp/sink.out"
+    # B2-B4 network. Peer mode: SUT is the client, the AL2023 peer the server. Loopback mode
+    # (--no-peer): server and client both on the SUT, so only the stack is measured, not the NIC.
+    local pf=""
+    if (( NOPEER )); then
+        peer=127.0.0.1; pf=lo_
+        rssh "$r" "$su nohup $B tcpsrv 5201 >/dev/null 2>&1 </dev/null & $su nohup $B udprr-server 5202 >/dev/null 2>&1 </dev/null & $su nohup $B tcprr-server 5203 >/dev/null 2>&1 </dev/null & sleep 1"
+    fi
+    run1 ${pf}tcp "$r" "$su $B tcp $peer 5201 $n 1 S"; run1 ${pf}tcp "$r" "$su $B tcp $peer 5201 $n 1 R"
+    run1 ${pf}tcp "$r" "$su $B tcp $peer 5201 $n 4 S"; run1 ${pf}tcp "$r" "$su $B tcp $peer 5201 $n 4 R"
+    run1 ${pf}udprr "$r" "$su $B udprr $peer 5202 64 $n"; run1 ${pf}udprr "$r" "$su $B udprr $peer 5202 1400 $n"
+    run1 ${pf}tcprr "$r" "$su $B tcprr $peer 5203 64 $n"; run1 ${pf}tcprr "$r" "$su $B tcprr $peer 5203 1400 $n"
+    if (( NOPEER )); then
+        rssh "$r" "$su nohup $B udpsink 5204 $n > /tmp/sink.out 2>&1 </dev/null &"; sleep 1
+        run1 udp_lo_tx "$r" "$su $B udpblast 127.0.0.1 5204 64 $n"; sleep 3
+        run1 udp_lo_rx "$r" "cat /tmp/sink.out"
+    else
+        rssh P "nohup $B udpsink 5204 $n > /tmp/sink.out 2>&1 </dev/null &"; sleep 1
+        run1 udp_tx "$r" "$su $B udpblast $peer 5204 64 $n"; sleep 3
+        run_peer_sink "$os"
+        rssh "$r" "$su nohup $B udpsink 5205 $n > /tmp/sink.out 2>&1 </dev/null &"; sleep 1
+        rssh P "$B udpblast $sut 5205 64 $n" >/dev/null; sleep 3
+        run1 udp_rx "$r" "cat /tmp/sink.out"
+    fi
     # B5: storage (raw scratch devices only)
     local dev label
     for pair in "ebs:$ebs" "nvme:$nvme"; do
@@ -249,6 +264,7 @@ run_peer_sink() {  # fetch the peer-side sink result of the tx test (the receive
 collect_meta() {
     say "== metadata"
     for r in L A P; do
+        (( NOPEER )) && [[ $r == P ]] && continue
         if (( DRY )); then echo "+ ssh $r: uname -srm; clocksource; ena version; nproc" >&2; continue; fi
         { echo "## $r"; rssh "$r" 'uname -srm; nproc; cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>&1; cat /sys/module/ena/version 2>&1; cat /proc/net/nic 2>&1 | head -20'; } >> "$OUT/meta.txt"
     done
