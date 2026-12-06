@@ -3366,7 +3366,7 @@ def main():
         _held_explicit = set(alpinepkgs.lk.read_list(os.path.join(alpinepkgs.lk.ADIR, "held")))
         for _h in alpinepkgs.lk._held_provides(arch):
             if _h.startswith("so:") and _h.split("=")[0] in _held_explicit:
-                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop):
+                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop) and _h.split("=")[0] not in _lock_names:
                     sys.exit(f"apk: held dependency {_h.split('=')[0]} is provided by no base library")
             else:
                 _provs.append(_h)
