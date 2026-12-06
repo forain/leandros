@@ -24,7 +24,7 @@
 # script ever writes or deletes on the ESP:
 #   /EFI/leandros/BOOTX64.EFI        Limine (revision >= 6 boot protocol;
 #                                    never use an older Limine)
-#   /EFI/leandros/limine.conf        only with --conf
+#   /EFI/leandros/limine.conf        from --conf (two entries: current + previous)
 #   /EFI/leandros/.leandros-owned    ownership marker
 #   /loader/entries/leandros.conf    BLS entry, sort-key after Arch
 # It never touches /EFI/BOOT, /EFI/systemd, loader.conf, NVRAM or any other
@@ -143,6 +143,22 @@ do_install() {
     atomic_write "$efi" "$DIR/BOOTX64.EFI"
     local t; t=$(mktemp)
     if [[ -n "$BOOT_GUID" ]]; then sed "s/boot():/guid($BOOT_GUID):/g" "$CONF_SRC" > "$t"; else cp "$CONF_SRC" "$t"; fi
+    # Second entry "LeandrOS (previous)": the same entry on kernel.good.elf /
+    # initrd.good.gz (amdwindow.sh start copies the old kernel there before it
+    # overwrites kernel.elf). A 3 s menu makes it selectable.
+    python3 -I - "$t" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+i = s.find("\n/")
+if i < 0:
+    sys.exit("limine.conf has no entry")
+head, entry = s[:i + 1], s[i + 1:]
+prev = entry.replace("kernel.elf", "kernel.good.elf").replace("initrd.gz", "initrd.good.gz")
+prev = re.sub(r"^/.*$", "/LeandrOS (previous)", prev, count=1, flags=re.M)
+head = re.sub(r"^timeout:.*$", "timeout: 3", head, flags=re.M)
+open(p, "w").write(head + entry.rstrip("\n") + "\n\n" + prev)
+PY
     atomic_write "$t" "$DIR/limine.conf"
     printf '%s\n' "$MARK_TEXT" > "$t"; atomic_write "$t" "$MARK"
     printf '%s\ntitle   LeandrOS (one-shot)\nsort-key %s\nefi     /EFI/leandros/BOOTX64.EFI\n' "$BLS_MARK" "$SORT_KEY" > "$t"
