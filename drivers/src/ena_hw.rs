@@ -407,14 +407,16 @@ pub struct Ena<B: EnaBus> {
     /// CREATE_CQ compatibility ladder, advanced by `init` when the device answers a CREATE_CQ with
     /// an error: 0 plain; 1 + SET_FEATURE HOST_ATTR_CONFIG (host info) before the queues; 2 + the
     /// interrupt-mode bit (as Linux always sets it) even when polled; 3 + host placement (no LLQ);
-    /// 4 + small rings and polled. Kept across watchdog re-inits so a working variant sticks.
+    /// 4 + small rings and polled; 5 host info + double-size CQ entries (16 B TX, 32 B RX). Kept across watchdog re-inits so a working variant sticks.
     cq_variant: u8,
+    /// CQ entry sizes in bytes (TX, RX); variant 5 uses 16/32.
+    cdesc: (usize, usize),
     hostinfo: Option<DmaBuf>,
     /// Bring-up diagnostics (feature words, failing commands) for the console.
     pub notes: Vec<String>,
 }
 
-pub const CQ_VARIANTS: u8 = 4;
+pub const CQ_VARIANTS: u8 = 5;
 
 fn page_bytes(p: &DmaBuf, off: usize, n: usize) -> Vec<u8> {
     let mut v = alloc::vec![0u8; n];
@@ -470,7 +472,7 @@ impl<B: EnaBus> Ena<B> {
             stats: Stats::default(), link_up: false, link_gen: 0, keepalive_ms: 0,
             admin_failed: false, fatal_event: false, running: false, down_since: 0,
             next_reason: reset_reason::NORMAL, llq_allowed: true, keepalive_check: true, llq_refused: false, llq: None, llq_off: 0,
-            msix_allowed: false, msix_refused: false, msix: false, cq_variant: 0, hostinfo: None, notes: Vec::new(),
+            msix_allowed: false, msix_refused: false, msix: false, cq_variant: 0, cdesc: (TX_CDESC, RX_CDESC), hostinfo: None, notes: Vec::new(),
         })
     }
 
@@ -691,9 +693,9 @@ impl<B: EnaBus> Ena<B> {
         hi.w16(184, 0x200); // ena_spec_version 2.0
         hi.w16(188, 1); // num_cpus
         let mut p = [0u8; 20];
-        // debug_ba stays 0 (no debug area); os_info_ba = the page above.
-        p[8..12].copy_from_slice(&(hi.pa as u32).to_le_bytes());
-        p[12..14].copy_from_slice(&((hi.pa >> 32) as u16).to_le_bytes());
+        // struct ena_admin_feature_host_attr_config: os_info_ba first, then debug_ba (0: no debug area).
+        p[0..4].copy_from_slice(&(hi.pa as u32).to_le_bytes());
+        p[4..6].copy_from_slice(&((hi.pa >> 32) as u16).to_le_bytes());
         if let Err(e) = self.set_feature(feat::HOST_ATTR_CONFIG, &p) { self.note(format!("host info refused: {:?}", e)); }
     }
 
@@ -790,9 +792,11 @@ impl<B: EnaBus> Ena<B> {
         self.info.max_tx_depth = txd;
         self.info.max_rx_depth = rxd;
         self.info.max_header = hdr;
-        let small = self.cq_variant >= 4;
+        let small = self.cq_variant == 4;
+        self.cdesc = if self.cq_variant >= 5 { (TX_CDESC * 2, RX_CDESC * 2) } else { (TX_CDESC, RX_CDESC) };
         self.info.tx_depth = pow2(if small { 32 } else { TX_DEPTH }, txd);
-        self.info.rx_depth = pow2(if small { 64 } else { RX_DEPTH }, rxd);
+        // A 32-byte RX CQ entry only fits 128 of them in the one page the DMA allocator hands out.
+        self.info.rx_depth = pow2(if small { 64 } else if self.cq_variant >= 5 { 128 } else { RX_DEPTH }, rxd);
         self.info.cq_variant = self.cq_variant;
 
         // LLQ: parse the caps; use device placement when a layout fits, BAR2
@@ -865,15 +869,15 @@ impl<B: EnaBus> Ena<B> {
         self.rx.reset_state();
         for dir in 0..2 {
             let (words, n, cq_pa, sq_pa) = if dir == 0 {
-                ((TX_CDESC / 4) as u8, tx_n, self.tx.cq.pa, self.tx.sq.pa)
+                ((self.cdesc.0 / 4) as u8, tx_n, self.tx.cq.pa, self.tx.sq.pa)
             } else {
-                ((RX_CDESC / 4) as u8, rx_n, self.rx.cq.pa, self.rx.sq.pa)
+                ((self.cdesc.1 / 4) as u8, rx_n, self.rx.cq.pa, self.rx.sq.pa)
             };
             // CREATE_CQ: polled (interrupt_mode_enabled = 0), or interrupt mode
             // (bit 5 of cq_caps_1) with the MSI-X table entry of the queue pair.
             let irq = self.irq_mode();
             // Variant 2+: set the interrupt-mode bit (and a vector) even when polled, as Linux always does.
-            let flag = irq || self.cq_variant == 2 || self.cq_variant == 3;
+            let flag = irq || matches!(self.cq_variant, 2 | 3 | 5);
             let mut cmd = [0u8; ADMIN_ENTRY];
             cmd[4] = if flag { 1 << 5 } else { 0 };
             cmd[5] = words & 0x1f;
@@ -970,8 +974,9 @@ impl<B: EnaBus> Ena<B> {
     fn reap_tx(&mut self) {
         let mut n = 0;
         loop {
+            let cd = self.cdesc.0;
             let q = &mut self.tx;
-            let slot = (q.cq_head & q.mask()) as usize * TX_CDESC;
+            let slot = (q.cq_head & q.mask()) as usize * cd;
             if q.cq.r8(slot + 3) & 1 != q.cq_phase as u8 { break; }
             fence(Ordering::Acquire);
             let id = q.cq.r16(slot);
@@ -1077,8 +1082,9 @@ impl<B: EnaBus> Ena<B> {
     pub fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
         if !self.running { return None; }
         loop {
+            let cd = self.cdesc.1;
             let q = &mut self.rx;
-            let c = (q.cq_head & q.mask()) as usize * RX_CDESC;
+            let c = (q.cq_head & q.mask()) as usize * cd;
             let w0 = q.cq.r32(c);
             if (w0 >> 24) & 1 != q.cq_phase as u32 { return None; }
             fence(Ordering::Acquire);
@@ -1121,8 +1127,9 @@ impl<B: EnaBus> Ena<B> {
 
     /// A completion is waiting (no side effects).
     pub fn rx_pending(&self) -> bool {
+        let cd = self.cdesc.1;
         let q = &self.rx;
-        let c = (q.cq_head & q.mask()) as usize * RX_CDESC;
+        let c = (q.cq_head & q.mask()) as usize * cd;
         (q.cq.r32(c) >> 24) & 1 == q.cq_phase as u32
     }
 

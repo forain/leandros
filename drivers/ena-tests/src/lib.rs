@@ -134,7 +134,7 @@ mod mock {
         /// Max SQ depth the device reports (tx and rx).
         pub sq_depth_max: u32,
         /// CREATE_CQ answers UNKNOWN_ERROR (6) when: 1 depth > cq_depth_max, 2 no host info was set,
-        /// 3 the interrupt-mode bit is clear, 4 LLQ was configured, 5 depth > 64, 6 always.
+        /// 3 the interrupt-mode bit is clear, 4 LLQ was configured, 5 depth > 64, 6 always, 7 CQ entries smaller than 16 B.
         pub cq_reject: u8,
         pub host_info_set: bool,
         pub host_info_os: u32,
@@ -303,7 +303,7 @@ mod mock {
                         }
                         if feat == feat::HOST_ATTR_CONFIG {
                             self.host_info_set = true;
-                            let pa = unsafe { r32(b, slot + 28) } as u64 | (unsafe { r16(b, slot + 32) } as u64) << 32;
+                            let pa = unsafe { r32(b, slot + 20) } as u64 | (unsafe { r16(b, slot + 24) } as u64) << 32;
                             self.host_info_os = unsafe { r32(pa, 0) };
                         }
                         if feat == feat::MTU { self.mtu = unsafe { r32(b, slot + 20) }; }
@@ -329,7 +329,7 @@ mod mock {
                         if fail_irq && q.irq_mode { status = 3; q.created = false; }
                         let (rej, dmax, hi, llq) = (self.cq_reject, self.cq_depth_max, self.host_info_set, self.llq_set.is_some());
                         let (qd, qi) = (q.depth as u32, q.irq_mode);
-                        let bad = match rej { 1 => qd > dmax, 2 => !hi, 3 => !qi, 4 => llq, 5 => qd > 64, 6 => true, _ => false };
+                        let bad = match rej { 1 => qd > dmax, 2 => !hi, 3 => !qi, 4 => llq, 5 => qd > 64, 6 => true, 7 => q.cq_words < 4, _ => false };
                         if bad { status = 6; q.created = false; }
                         let ub = if idx == 0 { TX_CQ_UNMASK } else { RX_CQ_UNMASK } as u32;
                         if !no_unm { resp[20..24].copy_from_slice(&ub.to_le_bytes()); }
@@ -391,7 +391,7 @@ mod mock {
                 unsafe { std::ptr::copy_nonoverlapping(pa as *const u8, f.as_mut_ptr(), len); }
                 q.proc = q.proc.wrapping_add(1);
                 if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-                let c = (q.cq_tail & (q.depth - 1)) as usize * 8;
+                let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
                 unsafe {
                     w16(q.cq_ba, c, req as u16);
                     w8(q.cq_ba, c + 2, 0);
@@ -441,7 +441,7 @@ mod mock {
             if len > hl { unsafe { std::ptr::copy_nonoverlapping(pa as *const u8, f.as_mut_ptr().add(hl), len - hl); } }
             q.proc = q.proc.wrapping_add(1);
             if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-            let c = (q.cq_tail & (q.depth - 1)) as usize * 8;
+            let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
             unsafe {
                 w16(q.cq_ba, c, req as u16);
                 w8(q.cq_ba, c + 2, 0);
@@ -467,7 +467,7 @@ mod mock {
             unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), pa as *mut u8, frame.len()); }
             q.proc = q.proc.wrapping_add(1);
             if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-            let c = (q.cq_tail & (q.depth - 1)) as usize * 16;
+            let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
             unsafe {
                 w16(q.cq_ba, c + 4, frame.len() as u16);
                 w16(q.cq_ba, c + 6, id);
@@ -1345,10 +1345,19 @@ mod tests {
     fn unfixable_cq_error_surfaces_after_the_ladder_with_notes() {
         let (bus, mut ena) = large(6);
         assert_eq!(ena.init(), Err(Error::Admin { opcode: op::CREATE_CQ, status: 6 }));
-        assert_eq!(ena.cq_variant(), 4);
+        assert_eq!(ena.cq_variant(), 5);
         assert!(ena.notes.iter().any(|n| n.starts_with("MAX_QUEUES")));
         assert!(ena.notes.iter().any(|n| n.starts_with("DEVICE_ATTRIBUTES")));
-        assert!(bus.st().resets >= 5);
+        assert!(bus.st().resets >= 6);
+    }
+
+    #[test]
+    fn cq_needing_big_entries_works_from_variant_five() {
+        let (bus, mut ena) = large(7);
+        ena.init().expect("variant 5 doubles the CQ entry sizes");
+        assert_eq!(ena.cq_variant(), 5);
+        { let s = bus.st(); assert_eq!((s.tx.cq_words, s.rx.cq_words), (4, 8)); assert_eq!(s.rx.depth, 128); }
+        passes_traffic(&mut ena);
     }
 
     #[test]
