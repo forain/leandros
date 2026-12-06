@@ -30,6 +30,7 @@ use crate::kenv::uapi::{UapiBackend, UapiPrime};
 use crate::DriverError;
 
 use super::abi::*;
+use super::softcp;
 use super::table;
 use super::{dump, log};
 
