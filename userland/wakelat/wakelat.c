@@ -276,19 +276,27 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 20000; i++) syscall(SYS_getppid);
         fast = (now_ns() - t0) / 20000 < 1500;
     }
-    int n = quick ? 100 : 300;
+    // `wakelat only <id> [n]`: one case, for profiling (e.g. KVM exit counts); no final verdict line.
+    const char *only = argc > 2 && !strcmp(argv[1], "only") ? argv[2] : 0;
+    int n = only && argc > 3 ? atoi(argv[3]) : quick ? 100 : 300;
     printf("wakelat: start fast=%d cpus=%d\n", fast, ncpu);
-    t_forkwait("fork_wait", n / 3, 0);
-    t_forkwait("fork_wait_pinned", n / 3, 1);
-    t_waitid(n / 3);
-    for (int m = 0; m <= M_SIG; m++) t_rtt(m, n, 0);
-    t_rtt(M_PIPE, n, 1);
-    t_futex(n, 0);
-    t_futex(n, 1);
-    t_ctxsw(n, 0);
-    t_ctxsw(n, 1);
-    t_nanosleep(n / 3);
-    t_affinity();
+#define RUN(id, stmt) if (!only || !strcmp(only, id)) { stmt; }
+    RUN("forkwait", t_forkwait("fork_wait", n / 3 ? n / 3 : 1, 0));
+    RUN("forkwait_pinned", t_forkwait("fork_wait_pinned", n / 3 ? n / 3 : 1, 1));
+    RUN("waitid", t_waitid(n / 3 ? n / 3 : 1));
+    RUN("pipe", t_rtt(M_PIPE, n, 0));
+    RUN("sock", t_rtt(M_SOCK, n, 0));
+    RUN("poll", t_rtt(M_POLL, n, 0));
+    RUN("epoll", t_rtt(M_EPOLL, n, 0));
+    RUN("sig", t_rtt(M_SIG, n, 0));
+    RUN("pipe_pinned", t_rtt(M_PIPE, n, 1));
+    RUN("futex", t_futex(n, 0));
+    RUN("futex_pinned", t_futex(n, 1));
+    RUN("ctxsw", t_ctxsw(n, 0));
+    RUN("ctxsw_pinned", t_ctxsw(n, 1));
+    RUN("nanosleep", t_nanosleep(n / 3 ? n / 3 : 1));
+    RUN("affinity", t_affinity());
+    if (only) return failures != 0;
     printf("wakelat: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

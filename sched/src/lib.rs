@@ -1112,6 +1112,20 @@ pub fn trigger_preempt(cpu: usize) {
     }
 }
 
+/// Sync wake (lane wakeup): a user task in a syscall that has just made one
+/// task Ready in this RUN_QUEUE hold queues it on its own CPU, as futex wake
+/// does. The waker usually blocks next (pipe ping-pong, wait/exit, signal
+/// hand-off) and this CPU then picks the wakee directly: no idle-CPU kick,
+/// no steal, no IPI (each IPI is two APIC exits plus the target's wake-up on a
+/// VM). A waker that keeps running pays the kick deferred by
+/// `wake_up_an_idle_cpu_sync` at its syscall return, as before. Call under the
+/// RUN_QUEUE hold, before releasing it; task context only.
+#[inline]
+fn sync_flush(rq: &mut runqueue::RunQueue) {
+    let me = unsafe { cpu_id() };
+    if current_is_user_task(me) { rq.flush_woken_sync(Some(me)); }
+}
+
 /// Find an idle CPU and send it a reschedule IPI.  Called whenever new work
 /// becomes runnable (spawn, fork/clone, port unblock, futex wake, signal).
 ///
@@ -2203,8 +2217,13 @@ pub fn clock_ts() -> (i64, i64) {
 /// behaviour — a zeroed payload — is indistinguishable from a genuine
 /// `SI_USER` `kill()` and silently misreports every other origin.
 pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize {
-    let (ret, woke, resumed) = post_signal_thread(&mut RUN_QUEUE.lock(), pid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_thread(&mut rq, pid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
@@ -2534,8 +2553,13 @@ fn notify_continued(tgid: Pid, ppid: Pid, uid: u32) {
 /// until some thread unblocks it — again exactly POSIX.
 pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize {
     if signo == 0 || signo > 64 { return -22; }
-    let (ret, woke, resumed) = post_signal_process(&mut RUN_QUEUE.lock(), tgid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_process(&mut rq, tgid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // Wake any signalfd poller / sigwaiter in the target tgid (RUN_QUEUE
     // released above). Tagged, see `signal_wake_tag`.
@@ -4610,6 +4634,7 @@ pub fn wake_poll_tagged(tag: u64) {
         let mut rq = RUN_QUEUE.lock();
         gdwake::set_site(core::panic::Location::caller());
         let w = rq.unblock_port_tagged(POLL_WAIT_CHANNEL, tag);
+        if w == 1 { sync_flush(&mut rq); }
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
@@ -4617,7 +4642,7 @@ pub fn wake_poll_tagged(tag: u64) {
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
 }
 
 /// Keyed `wake_poll_tagged`: wake the pollers whose interest set names the
@@ -4629,6 +4654,7 @@ pub fn wake_poll_key(key: u64) {
         let mut rq = RUN_QUEUE.lock();
         gdwake::set_site(core::panic::Location::caller());
         let w = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, key);
+        if w == 1 { sync_flush(&mut rq); }
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
@@ -4636,7 +4662,7 @@ pub fn wake_poll_key(key: u64) {
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
 }
 
 /// Wake the pollers of `key` right now when RUN_QUEUE is free (bounded
