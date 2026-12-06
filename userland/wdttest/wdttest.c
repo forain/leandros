@@ -179,7 +179,7 @@ static void wdtd_case(int fail)
     pid_t p = fork();
     if (p == 0) {
         execl("/bin/wdtd", "wdtd", "-f", "-t", "6", "-i", "1", "-c", "2", "-p",
-              fail ? "/proc/wdtd-alive" : "/var/lib/wdtd/alive-test", (char *)NULL);
+              fail ? "/nonexistent-wdtd-dir/alive" : "/var/lib/wdtd/alive-test", (char *)NULL);
         _exit(127);
     }
     if (!fail) {
