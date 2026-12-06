@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod caps;
 pub mod events;
+pub mod lapic;
 pub mod seg;
 pub mod vmcb;
 pub mod xsave;
