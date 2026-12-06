@@ -5,6 +5,7 @@ use super::*;
 use ::kvm::s2::{Npf, Npt4, Stage2};
 use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
 
+pub(super) mod apic;
 mod ioctl;
 mod run;
 mod state;
@@ -26,11 +27,13 @@ pub struct VmArch {
     /// Masterclock and TSC write sync (`time.rs`); `time_gen` is bumped by KVM_SET_CLOCK so every vCPU republishes its kvmclock record.
     pub time: Mutex<time::VmTime>,
     pub time_gen: AtomicU32,
+    /// Split-irqchip state (`apic.rs`).
+    pub apic: apic::VmApic,
 }
 impl VmArch {
     pub(super) fn new(_s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
         VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize],
-                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0) }
+                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0), apic: apic::VmApic::new() }
     }
 }
 
@@ -85,7 +88,11 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
             || x == KVM_CAP_READONLY_MEM as usize || x == KVM_CAP_INTERNAL_ERROR_DATA as usize || x == KVM_CAP_MP_STATE as usize
             || x == KVM_CAP_DESTROY_MEMORY_REGION_WORKS as usize || x == KVM_CAP_JOIN_MEMORY_REGIONS_WORKS as usize
             || x == KVM_CAP_ENABLE_CAP_VM as usize || x == KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 as usize
-            || x == KVM_CAP_IOEVENTFD_ANY_LENGTH as usize || x == KVM_CAP_VCPU_EVENTS as usize => 1,
+            || x == KVM_CAP_IOEVENTFD_ANY_LENGTH as usize || x == KVM_CAP_VCPU_EVENTS as usize
+            || x == KVM_CAP_IRQCHIP as usize || x == KVM_CAP_IRQFD as usize || x == KVM_CAP_SIGNAL_MSI as usize => 1,
+        x if x == KVM_CAP_IRQ_ROUTING as usize => KVM_MAX_IRQ_ROUTES as i32,
+        KVM_CAP_IRQ_INJECT_STATUS | KVM_CAP_IRQFD_RESAMPLE | KVM_CAP_SPLIT_IRQCHIP | KVM_CAP_TSC_DEADLINE_TIMER => 1,
+        KVM_CAP_X2APIC_API => apic::X2APIC_API_VALID as i32,
         x if x == KVM_CAP_NR_VCPUS as usize || x == KVM_CAP_MAX_VCPUS as usize || x == KVM_CAP_MAX_VCPU_ID => KVM_MAX_VCPUS as i32,
         x if x == KVM_CAP_NR_MEMSLOTS as usize => KVM_NR_MEMSLOTS as i32,
         KVM_CAP_EXT_CPUID | KVM_CAP_SET_TSS_ADDR | KVM_CAP_SET_IDENTITY_MAP_ADDR | KVM_CAP_ADJUST_CLOCK | KVM_CAP_DEBUGREGS

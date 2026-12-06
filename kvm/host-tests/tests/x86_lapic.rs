@@ -20,7 +20,7 @@ fn reset_values() {
     assert_eq!(l.base(), 0xFEE0_0800);
     assert_eq!(Lapic::new(0, true).base(), 0xFEE0_0900);
     assert_eq!(rd(&l, ID), 3 << 24);
-    assert_eq!(rd(&l, VERSION), 0x0005_0014);
+    assert_eq!(rd(&l, VERSION), 0x0105_0014);
     assert_eq!(rd(&l, TPR), 0);
     assert_eq!(rd(&l, DFR), 0xFFFF_FFFF);
     assert_eq!(rd(&l, SVR), 0xFF);
@@ -67,7 +67,7 @@ fn xapic_register_access_rules() {
     wr(&mut l, DFR, 0x0FFF_FFFF);
     assert_eq!(rd(&l, DFR), 0x0FFF_FFFF);
     wr(&mut l, SVR, 0xFFFF_FFFF);
-    assert_eq!(rd(&l, SVR), 0x3FF);
+    assert_eq!(rd(&l, SVR), 0x13FF);
     wr(&mut l, ICR_HI, 0x0300_0001);
     assert_eq!(rd(&l, ICR_HI), 0x0300_0000);
     wr(&mut l, TDCR, 0xFF);
@@ -349,7 +349,7 @@ fn x2apic_msrs() {
     let mut l = x2apic(0x105);
     let n = t(0);
     assert_eq!(l.msr_read(msr_of(ID), n), Ok(0x105));
-    assert_eq!(l.msr_read(msr_of(VERSION), n), Ok(0x50014));
+    assert_eq!(l.msr_read(msr_of(VERSION), n), Ok(0x1050014));
     assert_eq!(l.msr_read(msr_of(LDR), n), Ok(x2apic_ldr(0x105) as u64));
     // not readable: APR, RRD, DFR, ICR2, EOI, SELF_IPI
     for o in [APR, RRD, DFR, ICR_HI, EOI, SELF_IPI, 0x40] {
@@ -522,7 +522,7 @@ fn get_set_layout_and_roundtrip() {
     let w = |off: usize| u32::from_le_bytes(st[off..off + 4].try_into().unwrap());
     // Linux layout: one dword at each 16-byte register slot, padding zero
     assert_eq!(w(0x20), 0x1234); // x2APIC mode: full ID
-    assert_eq!(w(0x30), 0x50014);
+    assert_eq!(w(0x30), 0x1050014);
     assert_eq!(w(0x80), 0x20);
     assert_eq!(w(0xA0), 0xD0); // PPR from ISR 0xD2
     assert_eq!(w(0xD0), x2apic_ldr(0x1234));
@@ -580,4 +580,100 @@ fn set_state_oneshot_idle_and_one_shot_resume() {
     let mut m = Lapic::new(0, true);
     m.set_state(&st, t(1000));
     assert_eq!(m.timer_deadline(), None);
+}
+
+// ---- GET/SET_LAPIC layout against real Linux KVM dumps (tests/golden/kvm-x86/zen4/lapic) ----
+fn golden_page(name: &str) -> [u8; STATE_SIZE] {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/kvm-x86/zen4/lapic").join(name);
+    let mut out = [0u8; STATE_SIZE];
+    for line in std::fs::read_to_string(p).unwrap().lines().filter(|l| !l.starts_with('#')) {
+        let (off, hex) = line.split_once(' ').unwrap();
+        let off = usize::from_str_radix(off, 16).unwrap();
+        for i in 0..16 { out[off + i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap(); }
+    }
+    out
+}
+fn dw(p: &[u8; STATE_SIZE], off: u32) -> u32 { u32::from_le_bytes(p[off as usize..off as usize + 4].try_into().unwrap()) }
+
+/// Registers whose model value legitimately differs from Linux's page: none (VERSION includes bit 24 like Linux).
+const GOLD_SKIP: [u32; 0] = [];
+
+#[test]
+fn golden_linux_get_lapic_roundtrip() {
+    for name in ["get_lapic-bsp-running.txt", "get_lapic-bsp-reset.txt", "get_lapic-ap1-reset.txt"] {
+        let g = golden_page(name);
+        let mut l = Lapic::new(0, false);
+        l.set_state(&g, t(1_000_000));
+        let o = l.get_state(t(1_000_000));
+        for i in 0..64u32 {
+            let off = i * 16;
+            if GOLD_SKIP.contains(&off) { continue; }
+            assert_eq!(dw(&o, off), dw(&g, off), "{name}: register {off:#x}");
+        }
+        // Everything between the 16-byte strided registers is zero in Linux's page too.
+        for (i, b) in g.iter().enumerate() { if i % 16 >= 4 { assert_eq!(*b, 0, "{name}: byte {i:#x}"); } }
+        for (i, b) in o.iter().enumerate() { if i % 16 >= 4 { assert_eq!(*b, 0, "{name}: ours byte {i:#x}"); } }
+    }
+}
+
+#[test]
+fn golden_linux_running_bsp_decodes() {
+    let g = golden_page("get_lapic-bsp-running.txt");
+    let mut l = Lapic::new(0, true);
+    l.set_state(&g, t(5_000_000));
+    // Periodic timer, vector 0x20, divide-by-16 (TDCR 0xb), initial count 0x989680; the remaining count resumes from the page.
+    assert_eq!(l.timer_mode(), TIMER_PERIODIC);
+    assert!(l.sw_enabled());
+    assert_eq!(l.ccr(t(5_000_000)), dw(&g, TMCCT));
+    assert!(l.timer_deadline().is_some());
+    // The page's version dword is the Linux one.
+    assert_eq!(dw(&g, VERSION) & 0xFFFF, 0x14);
+    assert_eq!((dw(&g, VERSION) >> 16) & 0xFF, 5);
+}
+
+#[test]
+fn directed_eoi_suppresses_broadcast() {
+    let mut l = xapic(0);
+    assert!(l.deliver(DM_FIXED, 0x41, true, true));
+    assert_eq!(l.ack(), Some(0x41));
+    assert_eq!(l.eoi(), Some(0x41)); // broadcast: forwarded to the IOAPIC
+    assert!(l.deliver(DM_FIXED, 0x41, true, true));
+    l.ack();
+    wr(&mut l, SVR, 0x1FF | SVR_EOI_SUPPRESS);
+    assert_eq!(l.eoi(), None); // directed EOI: the guest writes the IOAPIC itself
+    assert!(!l.isr(0x41));
+}
+
+#[test]
+fn esr_error_fires_error_lvt() {
+    let mut l = xapic(0);
+    wr(&mut l, LVT_ERROR, 0x00FE); // unmasked, fixed, vector 0xFE
+    assert!(!l.deliver(DM_FIXED, 3, false, true)); // illegal receive vector
+    assert_eq!(rd(&l, ESR) & ESR_RECV_ILLEGAL_VECTOR, ESR_RECV_ILLEGAL_VECTOR);
+    assert!(l.irr(0xFE));
+    // Same error again: no new bit, no second interrupt.
+    assert_eq!(l.ack(), Some(0xFE));
+    l.eoi();
+    assert!(!l.deliver(DM_FIXED, 3, false, true));
+    assert!(!l.irr(0xFE));
+    // After ESR is cleared the error is new again.
+    wr(&mut l, ESR, 0);
+    assert!(!l.deliver(DM_FIXED, 3, false, true));
+    assert!(l.irr(0xFE));
+    // Masked error LVT: ESR only.
+    let mut m = xapic(1);
+    assert!(!m.deliver(DM_FIXED, 3, false, true));
+    assert_eq!(m.highest_irr(), None);
+}
+
+#[test]
+fn lowest_priority_arbitration() {
+    assert_eq!(pick_lowest(&[], 0), None);
+    assert_eq!(pick_lowest(&[(0, 0x50), (1, 0x20), (2, 0x30)], 0), Some(1));
+    // Equal classes (low nibble ignored): rotate from the cursor, wrapping.
+    let c = [(0, 0x20), (1, 0x2F), (2, 0x20), (3, 0x70)];
+    assert_eq!(pick_lowest(&c, 0), Some(0));
+    assert_eq!(pick_lowest(&c, 1), Some(1));
+    assert_eq!(pick_lowest(&c, 3), Some(0));
+    assert_eq!(pick_lowest(&c, 9), Some(0));
 }

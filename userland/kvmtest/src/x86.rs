@@ -305,6 +305,229 @@ g_long_s:
   hlt
 .globl g_long_e
 g_long_e:
+
+.code16
+.macro HV vec
+  push %eax
+  push %ecx
+  push %edx
+  mov $0x80b,%ecx
+  xor %eax,%eax
+  xor %edx,%edx
+  wrmsr
+  pop %edx
+  pop %ecx
+  pop %eax
+  movw $\vec, 0x2300+2*\vec
+  iret
+.balign 64
+.endm
+.macro X2ON
+  mov $0x1b,%ecx
+  rdmsr
+  or $0xc00,%eax
+  wrmsr
+  mov $0x80f,%ecx
+  mov $0x1ff,%eax
+  xor %edx,%edx
+  wrmsr
+.endm
+.macro WAITV v1, v2
+  X2ON
+  mov $0x80,%dx
+  mov $1,%al
+  out %al,%dx
+  sti
+1:
+  hlt
+  cmpw $0, 0x2300+2*\v1
+  je 1b
+  cmpw $0, 0x2300+2*\v2
+  je 1b
+  mov $0x82,%dx
+  out %al,%dx
+  hlt
+.endm
+.balign 64
+.globl g_hv_s
+g_hv_s:
+  HV 0x30
+  HV 0x40
+  HV 0x41
+  HV 0x50
+  HV 0x60
+  HV 0x63
+  HV 0x64
+  HV 0x65
+  HV 0x66
+  HV 0x67
+.globl g_hv_e
+g_hv_e:
+.globl g_x2_s
+g_x2_s:
+  X2ON
+  mov $0x802,%ecx
+  rdmsr
+  mov %eax,0x2000
+  mov $0x803,%ecx
+  rdmsr
+  mov %eax,0x2004
+  mov $0x808,%ecx
+  mov $0x40,%eax
+  xor %edx,%edx
+  wrmsr
+  rdmsr
+  mov %eax,0x2008
+  mov $0x83f,%ecx
+  mov $0x30,%eax
+  xor %edx,%edx
+  wrmsr
+  mov $0x821,%ecx
+  rdmsr
+  mov %eax,0x200c
+  sti
+  nop
+  nop
+  mov $0x80,%dx
+  mov $1,%al
+  out %al,%dx
+  mov $0x808,%ecx
+  xor %eax,%eax
+  xor %edx,%edx
+  wrmsr
+  nop
+  nop
+  mov $0x80,%dx
+  mov $2,%al
+  out %al,%dx
+  hlt
+.globl g_x2_e
+g_x2_e:
+.globl g_td_s
+g_td_s:
+  X2ON
+  mov $0x832,%ecx
+  mov $0x40040,%eax
+  xor %edx,%edx
+  wrmsr
+  rdtsc
+  mov %eax,0x2000
+  mov %edx,0x2004
+  add $30000000,%eax
+  adc $0,%edx
+  mov $0x6e0,%ecx
+  wrmsr
+  sti
+  hlt
+  rdtsc
+  mov %eax,0x2008
+  mov %edx,0x200c
+  mov $0x80,%dx
+  mov $1,%al
+  out %al,%dx
+  mov $0x832,%ecx
+  mov $0x41,%eax
+  xor %edx,%edx
+  wrmsr
+  mov $0x83e,%ecx
+  mov $0xb,%eax
+  wrmsr
+  mov $0x838,%ecx
+  mov $2000000,%eax
+  wrmsr
+  hlt
+  mov $0x80,%dx
+  mov $2,%al
+  out %al,%dx
+  hlt
+.globl g_td_e
+g_td_e:
+.globl g_ip0_s
+g_ip0_s:
+  X2ON
+  mov $0x830,%ecx
+  mov $0x4500,%eax
+  mov $1,%edx
+  wrmsr
+  mov $0x4607,%eax
+  wrmsr
+1:
+  pause
+  cmpw $1, 0x2100
+  jne 1b
+  mov $0x4050,%eax
+  wrmsr
+2:
+  pause
+  cmpw $0x50, 0x2300+2*0x50
+  jne 2b
+  mov $0x80,%dx
+  out %al,%dx
+  hlt
+.globl g_ip0_e
+g_ip0_e:
+.globl g_ip1_s
+g_ip1_s:
+  X2ON
+  movw $1, 0x2100
+  sti
+3:
+  hlt
+  cmpw $0x50, 0x2300+2*0x50
+  jne 3b
+  mov $0x81,%dx
+  out %al,%dx
+  hlt
+.globl g_ip1_e
+g_ip1_e:
+.globl g_wm_s
+g_wm_s:
+  WAITV 0x60, 0x63
+.globl g_wm_e
+g_wm_e:
+.globl g_wf_s
+g_wf_s:
+  WAITV 0x65, 0x66
+.globl g_wf_e
+g_wf_e:
+.globl g_we_s
+g_we_s:
+  WAITV 0x64, 0x67
+.globl g_we_e
+g_we_e:
+.code64
+.globl g_la_s
+g_la_s:
+  mov $0xfee00000,%ebx
+  mov 0x20(%rbx),%eax
+  mov %eax,0x2000
+  mov 0x30(%rbx),%eax
+  mov %eax,0x2004
+  movl $0x1ff,0xf0(%rbx)
+  mov 0xf0(%rbx),%eax
+  mov %eax,0x2008
+  movl $0x30,0x80(%rbx)
+  mov 0x80(%rbx),%eax
+  mov %eax,0x200c
+  movl $0x40031,0x300(%rbx)
+  mov 0x210(%rbx),%eax
+  mov %eax,0x2010
+  movl $0xb,0x3e0(%rbx)
+  movl $0x41,0x320(%rbx)
+  movl $0x10000000,0x380(%rbx)
+  mov 0x390(%rbx),%eax
+  mov %eax,0x2014
+  mov 0x380(%rbx),%eax
+  mov %eax,0x2018
+  movl $0x40,0x30(%rbx)
+  mov 0x30(%rbx),%eax
+  mov %eax,0x201c
+  mov $0x80,%dx
+  out %al,%dx
+  hlt
+.globl g_la_e
+g_la_e:
+.code64
 .text
 "#, options(att_syntax));
 
@@ -314,6 +537,9 @@ extern "C" {
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
     static g_ro_s: u8; static g_ro_e: u8; static g_dirty_s: u8; static g_dirty_e: u8; static g_long_s: u8; static g_long_e: u8;
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8;
+    static g_hv_s: u8; static g_hv_e: u8; static g_x2_s: u8; static g_x2_e: u8; static g_td_s: u8; static g_td_e: u8;
+    static g_ip0_s: u8; static g_ip0_e: u8; static g_ip1_s: u8; static g_ip1_e: u8; static g_wm_s: u8; static g_wm_e: u8;
+    static g_wf_s: u8; static g_wf_e: u8; static g_we_s: u8; static g_we_e: u8; static g_la_s: u8; static g_la_e: u8;
 }
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
 macro_rules! code { ($s:ident, $e:ident) => { blob(&$s as *const u8, &$e as *const u8) } }
@@ -1168,10 +1394,304 @@ unsafe fn ph_kicklat() -> bool {
     pass(n, b"40 kicks at 0-2 ms offsets: KVM_RUN returns EINTR immediately each time (median < 2 ms, worst < one host tick)")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 24] = [
+// ---- in-kernel LAPIC (split irqchip, lane svmsplit) ---------------------------------------------------------------
+const KVM_ENABLE_CAP_: usize = 0x4068_AEA3;
+const KVM_SET_GSI_ROUTING_: usize = 0x4008_AE6A;
+const KVM_SIGNAL_MSI_: usize = 0x4020_AEA5;
+const KVM_IRQ_LINE_: usize = 0x4008_AE61;
+const KVM_IRQ_LINE_STATUS_: usize = 0xC008_AE67;
+const KVM_IRQFD_: usize = 0x4020_AE76;
+const KVM_GET_LAPIC: usize = 0x8400_AE8E;
+const KVM_SET_LAPIC: usize = 0x4400_AE8F;
+const KVM_SET_MP_STATE_: usize = 0x4004_AE99;
+const KVM_CAP_IRQCHIP_: usize = 0;
+const KVM_CAP_IRQFD_: usize = 32;
+const KVM_CAP_SPLIT_IRQCHIP: usize = 121;
+const KVM_CAP_X2APIC_API: usize = 129;
+const X_IOAPIC_EOI: u32 = 26;
+const HV_BASE: u64 = 0x7800;
+const HV_VECS: [u8; 10] = [0x30, 0x40, 0x41, 0x50, 0x60, 0x63, 0x64, 0x65, 0x66, 0x67];
+#[repr(C)] struct EnCap { cap: u32, flags: u32, args: [u64; 4], pad: [u8; 64] }
+#[repr(C)] #[derive(Clone, Copy)] struct IrqLvl { irq: u32, level: u32 }
+#[repr(C)] struct Msi { lo: u32, hi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
+#[repr(C)] struct IrqfdArg { fd: u32, gsi: u32, flags: u32, resample: u32, pad: [u8; 16] }
+#[repr(C)] struct Routing { nr: u32, flags: u32, e: [[u32; 12]; 24] }
+
+unsafe fn en_cap(vm: c_int, cap: usize, a0: u64) -> c_int {
+    let c = EnCap { cap: cap as u32, flags: 0, args: [a0, 0, 0, 0], pad: [0; 64] };
+    ioctl(vm, KVM_ENABLE_CAP_, &c as *const EnCap)
+}
+
+/// 24 MSI routes: GSI g -> vector `vec_of(g)` to APIC 0 (physical, fixed), bit 15 of data = level.
+unsafe fn set_routes(vm: c_int, f: fn(u32) -> u32) -> c_int {
+    let mut r: Routing = core::mem::zeroed();
+    r.nr = 24;
+    for g in 0..24u32 { r.e[g as usize] = [g, 2, 0, 0, 0xFEE0_0000, 0, f(g), 0, 0, 0, 0, 0]; }
+    ioctl(vm, KVM_SET_GSI_ROUTING_, &r as *const Routing)
+}
+fn route_vec(g: u32) -> u32 { match g { 3 => 0x63, 4 => 0x64, 5 => 0x65, 6 => 0x66 | 0x8000, 7 => 0x67 | 0x8000, _ => 0x80 + g } }
+
+/// Split-irqchip VM: SPLIT_IRQCHIP(24), RAM, the handler blob + IVT, `code` (and optionally `code1`), `nv` vCPUs in real mode.
+unsafe fn split_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize) -> Option<(c_int, *mut u8, [Option<X>; 2])> {
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    if vm < 0 { fail(n, b"CREATE_VM errno", errno() as u64); return None; }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { fail(n, b"ENABLE_CAP SPLIT_IRQCHIP errno", errno() as u64); return None; }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) == 0 { fail(n, b"second SPLIT_IRQCHIP must fail", 0); return None; }
+    let ram = guest_ram(n, RAM)?;
+    core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
+    let hv = code!(g_hv_s, g_hv_e);
+    core::ptr::copy_nonoverlapping(hv.as_ptr(), ram.add(HV_BASE as usize), hv.len());
+    for (i, v) in HV_VECS.iter().enumerate() { *(ram.add(*v as usize * 4) as *mut u32) = (HV_BASE as u32) + 64 * i as u32; }
+    if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); return None; }
+    let mut xs: [Option<X>; 2] = [None, None];
+    for i in 0..nv {
+        let (vcpu, run) = new_vcpu(n, vm, kvm, i)?;
+        let x = X { kvm, vm, vcpu, run, ram };
+        if i == 0 {
+            if !real_regs(&x, CODE) { fail(n, b"set real-mode regs errno", errno() as u64); return None; }
+        } else {
+            let st = KvmMp { mp_state: 1 };
+            if ioctl(vcpu, KVM_SET_MP_STATE_, &st as *const KvmMp) != 0 { fail(n, b"SET_MP_STATE errno", errno() as u64); return None; }
+        }
+        xs[i] = Some(x);
+    }
+    Some((vm, ram, xs))
+}
+#[repr(C)] struct KvmMp { mp_state: u32 }
+
+/// Run until a non-IOAPIC_EOI exit; counts and records the EOI exits.
+unsafe fn run_eoi(x: &X, eois: &mut [u8; 8], ne: &mut usize) -> (c_int, u32) {
+    loop {
+        let (rc, _) = xrun(x);
+        let r = exit_reason(x);
+        if rc == 0 && r == X_IOAPIC_EOI { if *ne < 8 { eois[*ne] = x.run.add(32).read_volatile(); } *ne += 1; continue; }
+        return (rc, r);
+    }
+}
+fn tsc_now() -> u64 { let (lo, hi): (u32, u32); unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)); } ((hi as u64) << 32) | lo as u64 }
+
+unsafe fn ph_lapic() -> bool {
+    let n = b"lapic";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    for (cap, nm) in [(KVM_CAP_IRQCHIP_, &b"CAP_IRQCHIP"[..]), (KVM_CAP_IRQFD_, b"CAP_IRQFD"), (KVM_CAP_SPLIT_IRQCHIP, b"CAP_SPLIT_IRQCHIP"), (KVM_CAP_X2APIC_API, b"CAP_X2APIC_API")] {
+        if ioctl(kvm, KVM_CHECK_EXTENSION, cap) <= 0 { return fail(n, nm, 0); }
+    }
+    // The in-kernel LAPIC makes x2APIC and TSC-deadline available.
+    let mut c: Cpuid2 = core::mem::zeroed(); c.nent = 128;
+    if ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &mut c as *mut Cpuid2) != 0 { return fail(n, b"GET_SUPPORTED_CPUID errno", errno() as u64); }
+    let l1 = c.e.iter().take(c.nent as usize).find(|e| e.function == 1).map(|e| e.ecx).unwrap_or(0);
+    if l1 & (1 << 21) == 0 || l1 & (1 << 24) == 0 { return fail(n, b"CPUID.1:ECX x2APIC/TSC_DEADLINE", l1 as u64); }
+    // GET_LAPIC / SET_LAPIC without an in-kernel chip are ENXIO.
+    let vm0 = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    let (v0, _) = match new_vcpu(n, vm0, kvm, 0) { Some(v) => v, None => return false };
+    let mut page = [0u8; 1024];
+    if ioctl(v0, KVM_GET_LAPIC, page.as_mut_ptr()) >= 0 || errno() != 6 { return fail(n, b"GET_LAPIC without split must be ENXIO", errno() as u64); }
+    // Split VM, long-mode guest touching the xAPIC page.
+    let Some((_vm, ram, xs)) = split_vm(n, kvm, code!(g_la_s, g_la_e), 1) else { return false };
+    let x = xs[0].as_ref().unwrap();
+    let p = ram as *mut u64;
+    p.add(0x6000 / 8 + 0x1f7).write(0xFEE0_0000 | 0x93);   // PD3[0x1f7] = 2 MiB at 0xFEE00000 (P|W|PCD|PS)
+    for i in 0..512 { if i != 0x1f7 { p.add(0x6000 / 8 + i).write(0); } }
+    if !long_regs(x) { return fail(n, b"long-mode sregs errno", errno() as u64); }
+    p.add(0x4000 / 8 + 3).write(0x6000 | 3);                // PDPT[3] -> PD3
+    if !expect_io(n, x, b"xAPIC MMIO guest", 0x80, true, 1) { return false; }
+    let m = |o: usize| mem32(x, o);
+    if m(0x2000) != 0 { return fail(n, b"xAPIC ID", m(0x2000) as u64); }
+    if m(0x2004) != 0x0105_0014 { return fail(n, b"xAPIC version", m(0x2004) as u64); }
+    if m(0x2008) != 0x1ff { return fail(n, b"SVR readback", m(0x2008) as u64); }
+    if m(0x200c) != 0x30 { return fail(n, b"TPR readback", m(0x200c) as u64); }
+    if m(0x2010) & (1 << 17) == 0 { return fail(n, b"self-IPI 0x31 in IRR (via ICR MMIO)", m(0x2010) as u64); }
+    if m(0x2018) != 0x1000_0000 { return fail(n, b"TMICT readback", m(0x2018) as u64); }
+    let cc = m(0x2014);
+    if cc == 0 || cc > 0x1000_0000 { return fail(n, b"TMCCT counting down", cc as u64); }
+    if m(0x201c) != 0x0105_0014 { return fail(n, b"write to read-only VERSION ignored", m(0x201c) as u64); }
+    // GET_LAPIC reflects the guest's register writes in Linux's layout; SET_LAPIC of that page is a no-op.
+    if ioctl(x.vcpu, KVM_GET_LAPIC, page.as_mut_ptr()) != 0 { return fail(n, b"GET_LAPIC errno", errno() as u64); }
+    let r = |o: usize| u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
+    if r(0xf0) != 0x1ff || r(0x80) != 0x30 || r(0x320) != 0x41 || r(0x380) != 0x1000_0000 || r(0x3e0) != 0xb || r(0x210) & (1 << 17) == 0 {
+        return fail(n, b"GET_LAPIC page contents svr/tpr/lvt/ticr/tdcr/irr", (r(0xf0) as u64) << 32 | r(0x80) as u64);
+    }
+    for i in 0..64 { for b in 4..16 { if page[i * 16 + b] != 0 { return fail(n, b"GET_LAPIC padding non-zero", (i * 16 + b) as u64); } } }
+    if ioctl(x.vcpu, KVM_SET_LAPIC, page.as_ptr()) != 0 { return fail(n, b"SET_LAPIC errno", errno() as u64); }
+    let mut p2 = [0u8; 1024];
+    ioctl(x.vcpu, KVM_GET_LAPIC, p2.as_mut_ptr());
+    for i in 0..64 { if i != 0x39 && page[i * 16..i * 16 + 4] != p2[i * 16..i * 16 + 4] { return fail(n, b"GET/SET/GET round trip, register", (i * 16) as u64); } }
+    pass(n, b"caps IRQCHIP/IRQFD/SPLIT/X2APIC_API, CPUID x2APIC+TSC_DEADLINE, xAPIC MMIO through the emulator (ID/VERSION/SVR/TPR/ICR self-IPI/timer), GET/SET_LAPIC layout and round trip")
+}
+
+unsafe fn ph_x2apic() -> bool {
+    let n = b"x2apic";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some((_vm, _ram, xs)) = split_vm(n, kvm, code!(g_x2_s, g_x2_e), 1) else { return false };
+    let x = xs[0].as_ref().unwrap();
+    if !expect_io(n, x, b"stop 1 (TPR blocks the IPI)", 0x80, true, 1) { return false; }
+    if mem32(x, 0x2000) != 0 { return fail(n, b"x2APIC ID", mem32(x, 0x2000) as u64); }
+    if mem32(x, 0x2004) != 0x0105_0014 { return fail(n, b"x2APIC version", mem32(x, 0x2004) as u64); }
+    if mem32(x, 0x2008) != 0x40 { return fail(n, b"x2APIC TPR readback", mem32(x, 0x2008) as u64); }
+    if mem32(x, 0x200c) != 1 << 16 { return fail(n, b"IRR word 1 after SELF_IPI 0x30", mem32(x, 0x200c) as u64); }
+    if mem16(x, 0x2300 + 2 * 0x30) != 0 { return fail(n, b"vector 0x30 delivered through TPR 0x40", 1); }
+    if !expect_io(n, x, b"stop 2 (TPR lowered)", 0x80, true, 1) { return false; }
+    if mem16(x, 0x2300 + 2 * 0x30) != 0x30 { return fail(n, b"handler for self-IPI 0x30 did not run", 0); }
+    let mut s: Sregs = core::mem::zeroed();
+    ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs);
+    if s.apic_base & 0xd00 != 0xd00 && s.apic_base & 0xc00 != 0xc00 { return fail(n, b"apic_base EN|EXTD in sregs", s.apic_base); }
+    pass(n, b"x2APIC via MSRs: ID/VERSION/TPR, SELF_IPI held by TPR then injected after the TPR write, EOI via MSR, apic_base in sregs")
+}
+
+unsafe fn ph_tscdeadline() -> bool {
+    let n = b"tscdeadline";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some((_vm, _ram, xs)) = split_vm(n, kvm, code!(g_td_s, g_td_e), 1) else { return false };
+    let x = xs[0].as_ref().unwrap();
+    let h0 = tsc_now();
+    if !expect_io(n, x, b"stop 1 (after TSC-deadline wake from HLT)", 0x80, true, 1) { return false; }
+    let h1 = tsc_now();
+    let (t0, t1) = (mem64(x, 0x2000) & 0xffff_ffff_ffff_ffff, mem64(x, 0x2008));
+    if mem16(x, 0x2300 + 2 * 0x40) != 0x40 { return fail(n, b"deadline handler (vector 0x40) did not run", 0); }
+    if t1.wrapping_sub(t0) < 30_000_000 { return fail(n, b"deadline fired early, guest TSC delta", t1.wrapping_sub(t0)); }
+    if h1 - h0 < 20_000_000 { return fail(n, b"HLT did not block until the deadline (host TSC delta)", h1 - h0); }
+    if t1.wrapping_sub(t0) > 3_000_000_000 { return fail(n, b"deadline fired very late", t1.wrapping_sub(t0)); }
+    if !expect_io(n, x, b"stop 2 (one-shot APIC timer wake from HLT)", 0x80, true, 1) { return false; }
+    if mem16(x, 0x2300 + 2 * 0x41) != 0x41 { return fail(n, b"one-shot handler (vector 0x41) did not run", 0); }
+    pass(n, b"HLT blocks in the kernel; TSC-deadline and one-shot LAPIC timers wake it, delivered on time (not early) to the right vector")
+}
+
+struct IpiT { x: X, stop: u16, ok: u32 }
+extern "C" fn ipi_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let s = &mut *(a as *mut IpiT);
+        let (rc, _) = xrun(&s.x);
+        if rc == 0 && exit_reason(&s.x) == X_IO && io_info(&s.x).2 == s.stop { s.ok = 1; }
+    }
+    null_mut()
+}
+unsafe fn ph_ipi() -> bool {
+    let n = b"ipi";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some((_vm, ram, mut xs)) = split_vm(n, kvm, code!(g_ip0_s, g_ip0_e), 2) else { return false };
+    let ap = code!(g_ip1_s, g_ip1_e);
+    core::ptr::copy_nonoverlapping(ap.as_ptr(), ram.add(0x7000), ap.len());
+    let mut t0 = IpiT { x: xs[0].take().unwrap(), stop: 0x80, ok: 0 };
+    let mut t1 = IpiT { x: xs[1].take().unwrap(), stop: 0x81, ok: 0 };
+    let (mut a, mut b) = (0usize, 0usize);
+    // The AP is started first and must sleep in the kernel until INIT+SIPI arrive from vCPU 0.
+    pthread_create(&mut b, null(), ipi_thread, &mut t1 as *mut IpiT as *mut c_void);
+    usleep(30_000);
+    pthread_create(&mut a, null(), ipi_thread, &mut t0 as *mut IpiT as *mut c_void);
+    pthread_join(a, null_mut()); pthread_join(b, null_mut());
+    if t0.ok != 1 { return fail(n, b"BSP did not reach its stop", exit_reason(&t0.x) as u64); }
+    if t1.ok != 1 { return fail(n, b"AP did not reach its stop", exit_reason(&t1.x) as u64); }
+    if mem16(&t1.x, 0x2100) != 1 { return fail(n, b"AP start flag (INIT+SIPI start at 0x7000)", mem16(&t1.x, 0x2100) as u64); }
+    if mem16(&t1.x, 0x2300 + 2 * 0x50) != 0x50 { return fail(n, b"fixed IPI 0x50 handler on the AP", 0); }
+    pass(n, b"INIT+SIPI over x2APIC ICR starts a sleeping AP at the SIPI vector; a fixed IPI wakes its HLT and runs the handler")
+}
+
+struct Inj { vm: c_int, mode: u32, fds: [c_int; 4] }
+extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let j = &*(a as *const Inj);
+        usleep(30_000);
+        match j.mode {
+            0 => {
+                let m = Msi { lo: 0xFEE0_0000, hi: 0, data: 0x60, flags: 0, devid: 0, pad: [0; 12] };
+                let r = ioctl(j.vm, KVM_SIGNAL_MSI_, &m as *const Msi);
+                if r != 1 { FAIL += 1; Line::new().s(b"KVMTEST msi FAIL SIGNAL_MSI returned ").d(r as u64).flush(); }
+                usleep(20_000);
+                let mut l = IrqLvl { irq: 3, level: 1 };
+                let r = ioctl(j.vm, KVM_IRQ_LINE_STATUS_, &mut l as *mut IrqLvl);
+                if r != 0 || l.irq != 1 { FAIL += 1; Line::new().s(b"KVMTEST msi FAIL IRQ_LINE_STATUS status ").d(l.irq as u64).flush(); }
+                let mut d = IrqLvl { irq: 3, level: 0 };
+                ioctl(j.vm, KVM_IRQ_LINE_STATUS_, &mut d as *mut IrqLvl);
+                if d.irq as i32 != -1 { FAIL += 1; Line::new().s(b"KVMTEST msi FAIL deassert status ").d(d.irq as u64).flush(); }
+            }
+            1 => {
+                let one: u64 = 1;
+                write(j.fds[0], &one as *const u64 as *const u8, 8);
+                usleep(20_000);
+                write(j.fds[1], &one as *const u64 as *const u8, 8);
+            }
+            _ => {
+                let mut l = IrqLvl { irq: 4, level: 1 };
+                ioctl(j.vm, KVM_IRQ_LINE_, &mut l as *mut IrqLvl);
+                usleep(20_000);
+                let mut l = IrqLvl { irq: 7, level: 1 };
+                ioctl(j.vm, KVM_IRQ_LINE_, &mut l as *mut IrqLvl);
+            }
+        }
+    }
+    null_mut()
+}
+
+/// Shared body of msi/irqfd/ioapiceoi: guest sets up and stops (0x80), the helper thread injects while the vCPU sleeps in HLT.
+unsafe fn inject_case(n: &[u8], code: &[u8], mode: u32) -> Option<(X, [u8; 8], usize, [c_int; 4])> {
+    let kvm = open_kvm();
+    if kvm < 0 { fail(n, b"open errno", errno() as u64); return None; }
+    let (vm, _ram, mut xs) = split_vm(n, kvm, code, 1)?;
+    if ioctl(vm, KVM_SET_GSI_ROUTING_, &Routing { nr: 1, flags: 1, e: [[0; 12]; 24] } as *const Routing) == 0 { fail(n, b"routing with flags must fail", 0); return None; }
+    if set_routes(vm, route_vec) != 0 { fail(n, b"SET_GSI_ROUTING (24 MSI) errno", errno() as u64); return None; }
+    let mut fds = [-1; 4];
+    if mode == 1 {
+        fds = [eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), -1];
+        let a = IrqfdArg { fd: fds[0] as u32, gsi: 5, flags: 0, resample: 0, pad: [0; 16] };
+        if ioctl(vm, KVM_IRQFD_, &a as *const IrqfdArg) != 0 { fail(n, b"KVM_IRQFD edge errno", errno() as u64); return None; }
+        let b = IrqfdArg { fd: fds[1] as u32, gsi: 6, flags: IRQFD_RESAMPLE, resample: fds[2] as u32, pad: [0; 16] };
+        if ioctl(vm, KVM_IRQFD_, &b as *const IrqfdArg) != 0 { fail(n, b"KVM_IRQFD resample errno", errno() as u64); return None; }
+    }
+    let x = xs[0].take().unwrap();
+    let mut eois = [0u8; 8]; let mut ne = 0usize;
+    let (rc, r) = run_eoi(&x, &mut eois, &mut ne);
+    if rc != 0 || r != X_IO || io_info(&x).2 != 0x80 { fail(n, b"guest setup stop, exit", r as u64); return None; }
+    let j = Inj { vm, mode, fds };
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), inj_thread, &j as *const Inj as *mut c_void);
+    let (rc, r) = run_eoi(&x, &mut eois, &mut ne);
+    pthread_join(t, null_mut());
+    if rc != 0 || r != X_IO || io_info(&x).2 != 0x82 { fail(n, b"guest final stop, exit", r as u64); return None; }
+    Some((x, eois, ne, fds))
+}
+
+unsafe fn ph_msi() -> bool {
+    let n = b"msi";
+    let Some((x, _e, _ne, _)) = inject_case(n, code!(g_wm_s, g_wm_e), 0) else { return false };
+    if mem16(&x, 0x2300 + 2 * 0x60) != 0x60 { return fail(n, b"KVM_SIGNAL_MSI vector 0x60 handler", 0); }
+    if mem16(&x, 0x2300 + 2 * 0x63) != 0x63 { return fail(n, b"KVM_IRQ_LINE_STATUS gsi 3 -> MSI route vector 0x63 handler", 0); }
+    pass(n, b"KVM_SET_GSI_ROUTING (24 MSI), SIGNAL_MSI (returns 1) and IRQ_LINE_STATUS (status 1, deassert -1) wake an HLT-ed guest")
+}
+
+unsafe fn ph_irqfd() -> bool {
+    let n = b"irqfd";
+    let Some((x, _e, ne, fds)) = inject_case(n, code!(g_wf_s, g_wf_e), 1) else { return false };
+    if mem16(&x, 0x2300 + 2 * 0x65) != 0x65 { return fail(n, b"edge irqfd -> MSI vector 0x65 handler", 0); }
+    if mem16(&x, 0x2300 + 2 * 0x66) != 0x66 { return fail(n, b"level irqfd -> MSI vector 0x66 handler", 0); }
+    let mut c: u64 = 0;
+    if read(fds[0], &mut c as *mut u64 as *mut u8, 8) >= 0 || errno() != EAGAIN_ { return fail(n, b"irqfd eventfd must be drained", c); }
+    if read(fds[2], &mut c as *mut u64 as *mut u8, 8) != 8 || c == 0 { return fail(n, b"resamplefd not signalled by the guest EOI", c); }
+    if ne != 1 { return fail(n, b"IOAPIC_EOI exits (level vector only)", ne as u64); }
+    // Deassign works; a second deassign is ENOENT.
+    let a = IrqfdArg { fd: fds[0] as u32, gsi: 5, flags: 1, resample: 0, pad: [0; 16] };
+    if ioctl(x.vm, KVM_IRQFD_, &a as *const IrqfdArg) != 0 { return fail(n, b"KVM_IRQFD deassign errno", errno() as u64); }
+    if ioctl(x.vm, KVM_IRQFD_, &a as *const IrqfdArg) == 0 { return fail(n, b"second deassign must fail", 0); }
+    pass(n, b"irqfd edge + level(resample) over MSI routes: eventfd drained, both vectors taken, EOI of the level one signals the resamplefd, deassign")
+}
+
+unsafe fn ph_ioapiceoi() -> bool {
+    let n = b"ioapiceoi";
+    let Some((x, e, ne, _)) = inject_case(n, code!(g_we_s, g_we_e), 2) else { return false };
+    if mem16(&x, 0x2300 + 2 * 0x64) != 0x64 || mem16(&x, 0x2300 + 2 * 0x67) != 0x67 { return fail(n, b"vectors 0x64/0x67 handlers", 0); }
+    if ne != 1 || e[0] != 0x67 { return fail(n, b"exactly one IOAPIC_EOI exit for vector 0x67, got exits", ne as u64); }
+    pass(n, b"KVM_EXIT_IOAPIC_EOI only for the level-triggered route (vector 0x67); the edge vector 0x64 EOI stays in the kernel")
+}
+const EAGAIN_: c_int = 11;
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 31] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
+    (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi),
 ];
 

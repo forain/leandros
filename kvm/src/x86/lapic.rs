@@ -46,7 +46,9 @@ pub const BASE_EN: u64 = 1 << 11;
 pub const BASE_DEFAULT_ADDR: u64 = 0xFEE0_0000;
 
 /// Version 0x14 (integrated APIC), max LVT entry 5 (six LVTs). No directed-EOI bit.
-pub const VER_VALUE: u32 = 0x0005_0014;
+/// Version 0x14, 6 LVT entries, bit 24 = EOI-broadcast suppression supported (SVR bit 12; what Linux KVM reports).
+pub const VER_VALUE: u32 = 0x0105_0014;
+pub const SVR_EOI_SUPPRESS: u32 = 1 << 12;
 pub const SVR_ENABLE: u32 = 1 << 8;
 pub const LVT_MASKED: u32 = 1 << 16;
 pub const ESR_SEND_ILLEGAL_VECTOR: u32 = 1 << 5;
@@ -316,11 +318,27 @@ impl Lapic {
     pub fn eoi(&mut self) -> Option<u8> {
         let v = self.highest_isr()?;
         self.set_vec(ISR, v, false);
-        if self.test_vec(TMR, v) { Some(v) } else { None }
+        // Directed EOI (SVR bit 12): no broadcast, the guest writes the IOAPIC's EOI register itself.
+        if self.test_vec(TMR, v) && self.regs[ri(SVR)] & SVR_EOI_SUPPRESS == 0 { Some(v) } else { None }
     }
 
     // ---- delivery ----
-    fn raise_error(&mut self, bits: u32) { self.regs[ri(ESR)] |= bits; }
+    /// Latch error bits in ESR and, when an error bit is new, deliver the (unmasked) error LVT vector (SDM 11.5.3).
+    fn raise_error(&mut self, bits: u32) {
+        let new = bits & !self.regs[ri(ESR)];
+        self.regs[ri(ESR)] |= bits;
+        if new == 0 { return; }
+        let l = self.regs[ri(LVT_ERROR)];
+        if l & LVT_MASKED != 0 || !self.enabled() || (l >> 8) & 7 != DM_FIXED as u32 { return; }
+        let vec = l as u8;
+        if vec < 16 {
+            // The error vector itself is illegal: only the send-illegal bit is latched, no recursion.
+            self.regs[ri(ESR)] |= ESR_SEND_ILLEGAL_VECTOR;
+            return;
+        }
+        self.set_vec(TMR, vec, false);
+        self.set_vec(IRR, vec, true);
+    }
 
     /// Accept an interrupt message. Returns false if it was dropped (APIC off, illegal vector, ...).
     /// Lowest-priority is treated as fixed (arbitration is the router's business; see `ppr`).
@@ -596,7 +614,7 @@ impl Lapic {
                 return Ok(match self.eoi() { Some(v) => Effect::IoapicEoi(v), None => Effect::None });
             }
             SVR => {
-                self.regs[ri(SVR)] = val & 0x3FF;
+                self.regs[ri(SVR)] = val & 0x13FF;
                 if val & SVR_ENABLE == 0 {
                     // software disable forces every LVT mask bit
                     for l in [LVT_CMCI, LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
@@ -744,4 +762,13 @@ fn mode_of(base: u64) -> ApicMode {
         (true, false) => ApicMode::XApic,
         (true, true) => ApicMode::X2Apic,
     }
+}
+
+/// Lowest-priority arbitration for a routed interrupt (SDM 11.6.2.4 lets the platform pick): among candidate
+/// (index, PPR) pairs choose the lowest processor priority class; ties go to the first candidate at or after `rr`
+/// (a rotating cursor kept by the router), wrapping around.
+pub fn pick_lowest(cands: &[(usize, u8)], rr: usize) -> Option<usize> {
+    let min = cands.iter().map(|c| c.1 & 0xF0).min()?;
+    let tied = cands.iter().filter(|c| c.1 & 0xF0 == min);
+    tied.clone().find(|c| c.0 >= rr).or_else(|| tied.clone().next()).map(|c| c.0)
 }

@@ -5,7 +5,7 @@ use super::*;
 use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::msr;
-use ::kvm::abi::ioctl::{KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK};
+use ::kvm::abi::ioctl::{KVM_SET_GSI_ROUTING, KVM_SIGNAL_MSI, KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK};
 
 fn host_msrs() -> msr::HostMsrs { msr::HostMsrs::default() }
 
@@ -35,9 +35,9 @@ fn u32_list_out(arg: usize, list: &[u32]) -> isize {
 /// System-fd ioctls. None = not an x86 system ioctl.
 pub fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
-        KVM_GET_SUPPORTED_CPUID => cpuid_out(arg, &cpuid::supported_cpuid(&host_cpuid, &cpuid::Opts { lapic_in_kernel: false })),
+        KVM_GET_SUPPORTED_CPUID => cpuid_out(arg, &cpuid::supported_cpuid(&host_cpuid, &cpuid::Opts { lapic_in_kernel: true })),
         KVM_GET_EMULATED_CPUID => cpuid_out(arg, &cpuid::emulated_cpuid()),
-        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: false })),
+        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: true })),
         KVM_GET_MSR_FEATURE_INDEX_LIST => u32_list_out(arg, &msr::msr_feature_list()),
         KVM_X86_GET_MCE_CAP_SUPPORTED => wr(arg, &msr::MsrFile::mce_cap_supported()),
         KVM_GET_MSRS => msrs_io(None, arg),
@@ -62,7 +62,7 @@ fn msrs_io(v: Option<(&Vm, &mut XState, bool)>, arg: usize) -> isize {
         Some((vm, st, set)) => {
             for e in ents.iter_mut() {
                 if set { if st.msr_write(vm, e.index, e.data, true).is_err() { break; } }
-                else { match st.msr_read(e.index) { Ok(x) => e.data = x, Err(()) => break } }
+                else { match st.msr_read(vm, e.index) { Ok(x) => e.data = x, Err(()) => break } }
                 done += 1;
             }
         }
@@ -75,6 +75,34 @@ fn msrs_io(v: Option<(&Vm, &mut XState, bool)>, arg: usize) -> isize {
 pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_SET_TSS_ADDR | KVM_SET_IDENTITY_MAP_ADDR => 0,
+        KVM_ENABLE_CAP => match rd::<KvmEnableCap>(arg) {
+            Ok(c) if c.cap as usize == KVM_CAP_SPLIT_IRQCHIP => {
+                // Linux: once, before any vCPU, at most 24 reserved IOAPIC pins.
+                if c.flags != 0 || c.args[0] > apic::MAX_IOAPIC_PINS || apic::on(vm) || (0..KVM_MAX_VCPUS as usize).any(|i| vm.vcpu(i).is_some()) { -EINVAL }
+                else { vm.arch.apic.pins.store(c.args[0] as u32, Ordering::Relaxed); vm.arch.apic.split.store(true, Ordering::Release); 0 }
+            }
+            Ok(c) if c.cap as usize == KVM_CAP_X2APIC_API => {
+                if c.flags != 0 || c.args[0] & !(apic::X2APIC_API_VALID as u64) != 0 { -EINVAL }
+                else { vm.arch.apic.x2api.store(c.args[0] as u32, Ordering::Relaxed); 0 }
+            }
+            Ok(_) => return None,
+            Err(e) => e,
+        },
+        KVM_SET_GSI_ROUTING => apic::set_routing(vm, arg),
+        KVM_SIGNAL_MSI => match rd::<KvmMsi>(arg) {
+            Ok(m) if m.flags & !KVM_MSI_VALID_DEVID != 0 => -EINVAL,
+            Ok(_) if !apic::on(vm) => -6,
+            Ok(m) => apic::signal_msi(vm, m.address_lo as u64 | (m.address_hi as u64) << 32, m.data),
+            Err(e) => e,
+        },
+        KVM_IRQ_LINE | KVM_IRQ_LINE_STATUS => match rd::<KvmIrqLevel>(arg) {
+            Ok(_) if !apic::on(vm) => -6,
+            Ok(l) => {
+                let status = apic::route_gsi(vm, l.irq, l.level != 0);
+                if cmd == KVM_IRQ_LINE_STATUS { wr(arg, &KvmIrqLevel { irq: status as u32, level: l.level }) } else { 0 }
+            }
+            Err(e) => e,
+        },
         KVM_GET_CLOCK => wr(arg, &time::get_clock(vm)),
         KVM_SET_CLOCK => match rd::<KvmClockData>(arg) { Ok(c) => time::set_clock(vm, &c), Err(e) => e },
         _ => return None,
@@ -123,8 +151,27 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_GET_REGS => wr(arg, &st.get_regs()),
         KVM_SET_REGS => match rd::<KvmRegs>(arg) { Ok(r) => { st.set_regs(&r); 0 } Err(e) => e },
-        KVM_GET_SREGS => wr(arg, &st.get_sregs()),
-        KVM_SET_SREGS => match rd::<KvmSregs>(arg) { Ok(s) => { st.set_sregs(&s); 0 } Err(e) => e },
+        KVM_GET_SREGS => {
+            let mut s = st.get_sregs();
+            if let Some(b) = apic::with(&v.vm, v.id as usize, |l| l.base()) { s.apic_base = b; }
+            wr(arg, &s)
+        }
+        KVM_SET_SREGS => match rd::<KvmSregs>(arg) {
+            Ok(s) => {
+                st.set_sregs(&s);
+                apic::with(&v.vm, v.id as usize, |l| { l.set_base_host(s.apic_base); if l.cr8() != s.cr8 as u8 & 0xf { l.set_cr8(s.cr8 as u8); } });
+                0
+            }
+            Err(e) => e,
+        },
+        KVM_GET_LAPIC => match apic::get_lapic(&v.vm, v.id as usize, st.vmcb().control.tsc_offset) { Some(b) => wr(arg, &b), None => -6 },
+        KVM_SET_LAPIC => {
+            let mut b = [0u8; ::kvm::x86::lapic::STATE_SIZE];
+            if !apic::on(&v.vm) { return Some(-6); }
+            if unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, b.len()) } != 0 { return Some(-EFAULT); }
+            apic::set_lapic(&v.vm, v.id as usize, st.vmcb().control.tsc_offset, &mut b);
+            0
+        }
         KVM_GET_FPU => wr(arg, &fpu_get(st)),
         KVM_SET_FPU => match rd::<KvmFpu>(arg) { Ok(f) => { fpu_set(st, &f); 0 } Err(e) => e },
         KVM_GET_XSAVE => {
@@ -204,7 +251,15 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         },
         KVM_GET_MP_STATE => wr(arg, &KvmMpState { mp_state: st.mp_state }),
         KVM_SET_MP_STATE => match rd::<KvmMpState>(arg) {
-            Ok(s) if s.mp_state <= 4 => { st.mp_state = s.mp_state; 0 }
+            Ok(s) if s.mp_state <= 4 => {
+                use ::kvm::x86::lapic::MpState;
+                st.mp_state = s.mp_state;
+                st.halted = s.mp_state == KVM_MP_STATE_HALTED;
+                apic::with(&v.vm, v.id as usize, |l| l.set_mp_state(match s.mp_state {
+                    KVM_MP_STATE_UNINITIALIZED => MpState::Uninitialized, KVM_MP_STATE_INIT_RECEIVED => MpState::InitReceived,
+                    KVM_MP_STATE_HALTED => MpState::Halted, _ => MpState::Runnable }));
+                0
+            }
             Ok(_) => -EINVAL,
             Err(e) => e,
         },

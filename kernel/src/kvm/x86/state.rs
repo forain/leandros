@@ -81,9 +81,17 @@ pub struct XState {
     pub fault_once: bool,
     /// The CPU saves the next RIP on instruction intercepts (NRIPS).
     pub nrips: bool,
+    /// vCPU index (LAPIC lookup).
+    pub id: u32,
+    /// HLT executed with an in-kernel LAPIC: the run loop blocks until an event.
+    pub halted: bool,
+    /// A level-triggered vector was EOI'd and userspace's IOAPIC has to see it (KVM_EXIT_IOAPIC_EOI).
+    pub eoi_exit: Option<u8>,
 }
 
 pub const FP_MASK_ALL: u64 = 7;
+/// Pause-loop exiting: PAUSEs the guest may execute before the VMEXIT (host yields to the sibling vCPUs).
+pub const PAUSE_FILTER_COUNT: u16 = 3000;
 
 pub fn host_cpuid(f: u32, i: u32) -> [u32; 4] {
     let r = unsafe { core::arch::x86_64::__cpuid_count(f, i) };
@@ -129,7 +137,7 @@ impl XState {
             mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
             tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
-            mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true,
+            mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
         });
         if let Some(c) = svm::caps() {
             st.nrips = c.nrips;
@@ -144,6 +152,11 @@ impl XState {
         }
         st.reset_vmcb(vm.s2.lock().root_pa());
         time::init_vcpu(vm, &mut st);
+        if let Some(b) = apic::with(vm, id as usize, |l| l.base()) {
+            st.apic_base = b;
+            // Linux: with an in-kernel LAPIC only the BSP starts runnable, the APs wait for INIT/SIPI.
+            if id != 0 { st.mp_state = KVM_MP_STATE_UNINITIALIZED; }
+        }
         Ok(st)
     }
 
@@ -153,13 +166,16 @@ impl XState {
     pub fn reset_vmcb(&mut self, npt_root: u64) {
         let (iopm, msrpm) = (self.iopm.pa as u64, self.msrpm.pa as u64);
         let v = self.vmcb();
+        let tsc_offset = v.control.tsc_offset;
         unsafe { core::ptr::write_bytes(v as *mut Vmcb as *mut u8, 0, core::mem::size_of::<Vmcb>()); }
         let c = &mut v.control;
+        c.tsc_offset = tsc_offset;
         c.intercepts[vmcb::W_EXC] = (1 << 1) | (1 << 17) | (1 << 18); // #DB #AC #MC
         c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::CPUID | w3::HLT | w3::IOIO_PROT | w3::MSR_PROT | w3::SHUTDOWN
             | w3::INVD | w3::PAUSE;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
+        if svm::caps().map_or(false, |k| k.pause_filter) { c.pause_filter_count = PAUSE_FILTER_COUNT; }
         c.iopm_base_pa = iopm;
         c.msrpm_base_pa = msrpm;
         c.int_ctl = int_ctl::V_INTR_MASKING;
@@ -298,8 +314,18 @@ impl XState {
     }
 
     // ---- MSRs --------------------------------------------------------------------------------
-    pub fn msr_read(&mut self, idx: u32) -> Result<u64, ()> {
+    /// Reads of the LAPIC's MSRs (APIC base, TSC deadline, x2APIC range) with an in-kernel irqchip.
+    fn apic_msr(idx: u32) -> bool {
+        idx == ::kvm::x86::lapic::MSR_APIC_BASE || idx == ::kvm::x86::lapic::MSR_TSC_DEADLINE
+            || (::kvm::x86::lapic::MSR_X2APIC_BASE..=::kvm::x86::lapic::MSR_X2APIC_LAST).contains(&idx)
+    }
+
+    pub fn msr_read(&mut self, vm: &Vm, idx: u32) -> Result<u64, ()> {
         use ::kvm::x86::msr::{MsrErr, Route};
+        if Self::apic_msr(idx) && apic::on(vm) {
+            let n = apic::now(self.vmcb().control.tsc_offset);
+            return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
+        }
         match self.msrs.read(idx, &self.mf) {
             Ok(v) => return Ok(v),
             Err(MsrErr::Gp) => return Err(()),
@@ -328,6 +354,17 @@ impl XState {
 
     pub fn msr_write(&mut self, vm: &Vm, idx: u32, val: u64, host: bool) -> Result<(), ()> {
         use ::kvm::x86::msr::{Effect, MsrErr, Route};
+        if Self::apic_msr(idx) && apic::on(vm) {
+            let n = apic::now(self.vmcb().control.tsc_offset);
+            let id = self.id as usize;
+            let r = if host && idx == ::kvm::x86::lapic::MSR_APIC_BASE {
+                apic::with(vm, id, |l| { l.set_base_host(val); Ok(la_effect_none()) }).unwrap()
+            } else { apic::with(vm, id, |l| l.msr_write(idx, val, n)).unwrap() };
+            return match r {
+                Ok(e) => { self.apic_base = apic::with(vm, id, |l| l.base()).unwrap(); self.apic_effect(vm, e); Ok(()) }
+                Err(_) => Err(()),
+            };
+        }
         match self.msrs.write(idx, val, host, &self.mf) {
             Ok(Effect::Ibpb) => { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } return Ok(()); }
             Ok(Effect::None) => {
@@ -373,6 +410,16 @@ impl XState {
         Ok(())
     }
 
+    /// Route the side effect of a LAPIC register write: an IPI to its destinations, a level EOI to the IOAPIC consumers.
+    pub fn apic_effect(&mut self, vm: &Vm, e: ::kvm::x86::lapic::Effect) {
+        use ::kvm::x86::lapic::Effect;
+        match e {
+            Effect::None => {}
+            Effect::Ipi(i) => { apic::send_ipi(vm, Some(self.id as usize), &i); }
+            Effect::IoapicEoi(v) => { if apic::eoi(vm, v) { self.eoi_exit = Some(v); } }
+        }
+    }
+
     // ---- events ------------------------------------------------------------------------------
     pub fn queue_exception(&mut self, nr: u8, err: Option<u32>) {
         self.ev.exception.injected = 1;
@@ -386,3 +433,5 @@ impl XState {
                      apic_enabled: self.apic_base & (1 << 11) != 0, xcr0: self.xcr0 }
     }
 }
+
+fn la_effect_none() -> ::kvm::x86::lapic::Effect { ::kvm::x86::lapic::Effect::None }
