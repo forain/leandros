@@ -52,8 +52,10 @@ def one_boot(run_id, tag, cmdline, mode, check):
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
     env["LEANDROS_SMP"] = SMP
+    # An AMD host needs topoext for threads=2; a later -cpu replaces the driver's.
+    topo = "-cpu host,topoext=on " if os.uname().machine == "x86_64" and "AuthenticAMD" in open("/proc/cpuinfo").read() else ""
     env["LEANDROS_QEMU_EXTRA"] = (
-        f"-drive if=none,id=zn,format=raw,file={nvm} -device nvme,id=znc,serial=zen4boot "
+        topo + f"-drive if=none,id=zn,format=raw,file={nvm} -device nvme,id=znc,serial=zen4boot "
         "-device nvme-ns,bus=znc,drive=zn,nsid=1 "
         "-device qemu-xhci,id=zxhci -device usb-kbd,bus=zxhci.0 "
         "-device intel-hda,id=zhda -device hda-duplex,bus=zhda.0")
