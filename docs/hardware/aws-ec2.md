@@ -81,8 +81,19 @@ INVALL + SYNC) with the first AP observing ICC_HPPIR1_EL1; S4 re-maps collection
 redistributors are LPI-enabled and reruns the selftest. The ITS stays on while diagnostics run; the usual gate
 turns it off afterwards when the baseline failed. QEMU virt+ITS (TCG): every stage delivers (S2 reports
 `PROPBASER is per redistributor` there, so IDbits 15 is only proven on RD1 by S3). `a64itstest.py` boot 2 checks
-the five lines. Not yet run on Graviton: the AMI upload is blocked, because the test IAM user may not tag a
-snapshot made by `coldsnap` (StartSnapshot), neither with `--tag` nor afterwards.
+the five lines. 
+Real t4g.nano result (2 boots, IAM v7 allows `coldsnap upload --tag`, now used by `ec2-ami.sh`): **C0 delivered, S1..S4 all NO**.
+S0: GITS_IIDR 0x4b00043b, GICD_IIDR 0x4b00143b (product 0x4b, not the KVM vITS product), GICD_TYPER 0x7a3003
+(IDbits 15, LPIs supported, **num_LPIs field 6 = only 128 LPIs, INTID 8192..8319**), both redistributors read
+PROPBASER = PENDBASER = 0x580 before our writes (hypervisor leftovers, CTLR 0). S2: RD1's PROPBASER write is global (RD0
+followed). So IDbits 15, Linux order, MAPC+INVALL, per-AP enable and an in-range LPI (the code now honours
+num_LPIs, `usable LPIs=0x80`) all still fail; this ruled out H1/H2/H3 of orch/designs/its-graviton.md.
+Positive control, Amazon Linux 2023 6.18 arm64 on t4g.nano: ENA and NVMe MSI-X work, per-CPU counts rise
+(`ITS-PCI-MSIX`). Its dmesg: `ITS@0x10080000: allocated 8192 Devices (indirect, esz 8, psz 64K, shr 1)`, `allocated
+8192 Interrupt Collections (flat, esz 8, psz 64K)`, `GICv3: using LPI property table`, `ITS: Using hypervisor restricted
+LPI range [128]`, per-CPU pending tables. The remaining differences to ours are the flat 512 KiB device table
+(Linux: indirect), 4 KiB command queue (Linux 64 KiB), selftest DeviceID 0xFFFF (not a real device; the lab's
+0x28 also failed) and cache/shareability details: next steps, all in one boot with `its.diag2`-style stages.
 
 ## Building the image
 

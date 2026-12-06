@@ -109,6 +109,10 @@ struct State {
     owner: [(u8, u8); LPI_COUNT],
 }
 
+/// LPIs the GIC supports above `LPI_BASE`: GICD_TYPER.num_LPIs (bits 15:11, 2^(n+1)) when non-zero,
+/// else all of ours. Graviton (Nitro) reports 128; an LPI beyond that is never delivered.
+static LPI_LIMIT: AtomicUsize = AtomicUsize::new(LPI_COUNT);
+
 static ST: KSpinLock<Option<State>> = KSpinLock::new(None);
 
 /// Record the ITS bases the firmware's MADT listed (ACPI path).
@@ -259,6 +263,10 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     say(" itt_esz="); hex(itt_esz);
     say(if pta { " pta=1\n" } else { " pta=0\n" });
     let devbits = devbits.min(MAX_DEVID_BITS);
+    let numlpis = 1usize << (((gic::gicd_r32(0x4) >> 11) & 0x1F) + 1);
+    let numlpis = if (gic::gicd_r32(0x4) >> 11) & 0x1F != 0 { numlpis } else { LPI_COUNT };
+    LPI_LIMIT.store(numlpis.min(LPI_COUNT), Ordering::Relaxed);
+    say("[ITS] GICD_TYPER num_LPIs="); hex(numlpis); say(" usable LPIs="); hex(LPI_LIMIT.load(Ordering::Relaxed)); say("\n");
 
     // Redistributor of this CPU: LPIs off before we start.
     let Some(rd) = gic::own_redistributor() else { say("[ITS] no redistributor\n"); return false; };
@@ -500,7 +508,7 @@ fn selftest() -> bool {
         core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
         core::arch::asm!("msr daifset, #2", options(nomem, nostack));
         let en0 = park_ppis();
-        hp = probe(st, devid, 0, LPI_BASE + (LPI_COUNT - 1) as u32, LPI_PRIORITY, 0, 0, 4_000_000, false, 4, false);
+        hp = probe(st, devid, 0, LPI_BASE + (LPI_LIMIT.load(Ordering::Relaxed) - 1) as u32, LPI_PRIORITY, 0, 0, 4_000_000, false, 4, false);
         ir = probe(st, devid, 0, TEST_LPI, LPI_PRIORITY, 0, 0, 4_000_000, true, 4, false);
         unpark_ppis(en0);
         say("[ITS] selftest: INT devid="); hex(devid as usize);
@@ -651,7 +659,7 @@ pub fn alloc_msi(rid: u32) -> Option<Msi> {
         slot = free;
     }
     let ev = (0..EVENTS_PER_DEV).find(|&e| st.devs[slot].events & (1 << e) == 0)?;
-    let idx = (0..LPI_COUNT).find(|&i| st.lpis[i / 64] & (1 << (i % 64)) == 0)?;
+    let idx = (0..LPI_LIMIT.load(Ordering::Relaxed)).find(|&i| st.lpis[i / 64] & (1 << (i % 64)) == 0)?;
     let lpi = LPI_BASE + idx as u32;
     unsafe {
         if !cmd_mapti(st, devid, ev, lpi) { return None; }
@@ -896,7 +904,7 @@ pub fn diag2_run() {
             let rdb1 = if typer & (1 << 19) != 0 { (mm::virt_to_phys(r1) as u64) >> 16 } else { (gicr_r64(r1, 0x8) >> 8) & 0xFFFF };
             say("[ITS2] S3 rd1 ctlr="); hex(D2_CTLR.load(Ordering::Acquire) as usize);
             kv("its.ctlr", r32(st.base, GITS_CTLR) as usize); kv("rdbase", rdb1 as usize); say("\n");
-            let lpi = TEST_LPI;
+            let lpi = LPI_BASE + (LPI_LIMIT.load(Ordering::Relaxed) - 1) as u32;
             let devid = st.devid_max;
             let Some((itt_pa, _)) = alloc_zeroed(order_for(256 * 8)) else { break 'one false; };
             let mut ok = submit(st, [0x09, 0, 1 | (rdb1 << 16) | (1u64 << 63), 0])
