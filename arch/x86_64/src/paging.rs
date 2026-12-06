@@ -677,6 +677,16 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
     if root != 0 {
         // Before the CR3 write: see "Targeted TLB shootdown" above.
         publish_root(root);
+        // The CR3 write below is a full flush: ack a pending shootdown request now
+        // (generation first, as service_flush does) so a sibling that sleeps
+        // mid-syscall acks at the switch, not at its next user return.
+        {
+            let c = this_cpu();
+            if c < TRACK && FLUSH_REQ[c].load(Ordering::Relaxed)
+                && FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
+                FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "mov cr3, {r}",

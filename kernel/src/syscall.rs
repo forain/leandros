@@ -3749,6 +3749,7 @@ fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, s
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    let root = with_current_address_space_mut(|as_| as_.root()).unwrap_or(0);
     if size > chunk {
         let end = virt.saturating_add(size);
         let mut at = virt & !(page - 1);
@@ -3761,7 +3762,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
-            mm::vmm::drain_deferred(true);
+            mm::vmm::drain_deferred_own(root);
             irq_window();
             at += n;
         }
@@ -3775,7 +3776,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
     });
-    mm::vmm::drain_deferred(true);
+    mm::vmm::drain_deferred_own(root);
 }
 
 /// mremap(2), Linux semantics.

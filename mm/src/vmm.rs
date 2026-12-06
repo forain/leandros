@@ -113,6 +113,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 // here, and the wait happens after the lock is dropped ([`drain_deferred`]).
 // A timed-out wait never frees: the entry stays queued until the ack arrives.
 struct Deferred {
+    /// Page-table root of the address space whose unmap queued this entry.
+    owner: usize,
     tickets: Vec<crate::paging::FlushTicket>,
     frames: Vec<usize>,
     blocks: Vec<(usize, usize)>,
@@ -148,17 +150,26 @@ fn free_after_flush(mut d: Deferred) {
 
 /// Release queued entries whose shootdowns completed. `wait`: bounded wait
 /// for the others (call with no address-space lock held).
-pub fn drain_deferred(wait: bool) {
+pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None)); }
+
+/// Like `drain_deferred(true)` but waits only for the entries queued by
+/// address space `owner` (the caller's own unmaps); every other entry is only
+/// polled, so one munmap no longer convoys behind another process's slow ack.
+pub fn drain_deferred_own(owner: usize) { drain_deferred_inner(Some(Some(owner))); }
+
+/// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
+fn drain_deferred_inner(wait: Option<Option<usize>>) {
     if DEFERRED_LEN.load(Ordering::Relaxed) == 0 { return; }
     let list = core::mem::take(&mut *DEFERRED.lock());
     DEFERRED_LEN.fetch_sub(list.len(), Ordering::Relaxed);
     let mut keep: Vec<Deferred> = Vec::new();
     for mut d in list {
+        let w = match wait { None => false, Some(None) => true, Some(Some(o)) => d.owner == o };
         d.tickets.retain_mut(|t| {
-            if wait { !crate::paging::flush_wait(t) } else { !crate::paging::flush_poll(t) }
+            if w { !crate::paging::flush_wait(t) } else { !crate::paging::flush_poll(t) }
         });
         if d.tickets.is_empty() { release_deferred(d); } else {
-            if wait { DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
+            if w { DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
             keep.push(d);
         }
     }
@@ -1425,7 +1436,9 @@ impl AddressSpace {
             // Drop our reference to the shared frame only now that no CPU can
             // still reach it through this address space: the other owner may
             // reuse it in place (and write it) as soon as it is sole owner.
-            crate::pageref::dec(lazy_phys);
+            // `unref_or_free`, not `dec`: if the other owner already dropped its reference
+            // (exit/unmap) the entry is gone and we are the last owner, and `dec` leaked the frame.
+            crate::pageref::unref_or_free(lazy_phys, 0);
             {
                 use crate::paging::tlbstat as ts;
                 ts::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2057,7 +2070,7 @@ impl AddressSpace {
         unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
         let mut tickets = Vec::new();
         if did_unmap || !tables.is_empty() { tickets.push(tlb_flush_range_start(pt, virt, len / PAGE_SIZE)); }
-        free_after_flush(Deferred { tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
+        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
     }
 
     /// True if `[start, start+len)` overlaps no VMA and no arch-reserved range.
@@ -2178,7 +2191,7 @@ impl AddressSpace {
         }
         if !released.is_empty() {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
         }
         covered == len
     }
@@ -2218,7 +2231,7 @@ impl AddressSpace {
         let n = released.len();
         if n != 0 {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
         }
         n
     }
@@ -2574,7 +2587,7 @@ impl AddressSpace {
         }
         let n = released.len();
         let tickets: Vec<_> = flush.into_iter().map(|(va, k)| tlb_flush_range_start(pt, va, k)).collect();
-        free_after_flush(Deferred { tickets, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
         n
     }
 

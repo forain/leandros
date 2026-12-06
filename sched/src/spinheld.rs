@@ -46,6 +46,9 @@ pub fn account(acquired: bool) {
 /// Install the hook. Called once, early in boot (before any task runs).
 pub fn init() {
     spin::held::set_hook(account);
+    // x86_64: a spinner with IRQs masked cannot take the shootdown IPI; ack from the relax loop.
+    #[cfg(target_arch = "x86_64")]
+    spin::held::set_relax_hook(mm::paging::tlb_service_pending);
     // Self-check, one boot line: the count must read 1 under a held lock and
     // return to where it was after the drop.
     static PROBE: spin::Mutex<()> = spin::Mutex::new(());
