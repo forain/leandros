@@ -4,25 +4,52 @@
 //! memory writes, fence writes, copies and fills. Draws and dispatches are skipped by length,
 //! so a real Mesa radeonsi/RADV submission runs to its end without rendering anything.
 //!
-//! PM4 (GFX/MEC rings). Packet formats:
-//!   * header: Linux `amd/amdgpu/soc15d.h` / `nvd.h` `PACKET_TYPE0/2/3`, `PACKET3(op, n)`
-//!     = `3<<30 | (n & 0x3FFF) << 16 | op << 8`; Mesa `amd/common/sid.h` `PKT3`, `PKT_COUNT_G`,
-//!     `PKT3_IT_OPCODE_G`. A type-3 packet is `count + 2` dwords. `PACKET3(NOP, 0x3FFF)` is the
-//!     header-only pad (Mesa `PKT3_NOP_PAD`, Linux `ring->funcs->nop`).
-//!   * WRITE_DATA 0x37: `gfx_v10_0.c` `gfx_v10_0_ring_emit_*` / `nvd.h` `WRITE_DATA_DST_SEL`,
-//!     `WR_ONE_ADDR`, `WR_CONFIRM`; Mesa `sid.h` `PKT3_WRITE_DATA`, `V_370_*`.
-//!   * COPY_DATA 0x40: `nvd.h` `COPY_DATA_SRC_SEL/DST_SEL/COUNT_SEL`; Mesa `sid.h` `COPY_DATA_*`.
-//!   * WAIT_REG_MEM 0x3C: `nvd.h` `WAIT_REG_MEM_FUNCTION/MEM_SPACE/OPERATION`;
-//!     `gfx_v10_0_wait_reg_mem`; Mesa `sid.h` `WAIT_REG_MEM_*`.
-//!   * RELEASE_MEM 0x49 (`gfx_v10_0_ring_emit_fence`: `PACKET3_RELEASE_MEM_DATA_SEL(x) = x << 29`,
-//!     `INT_SEL = x << 24`, `DST_SEL = x << 16`) and EVENT_WRITE_EOP 0x47 (`gfx_v8_0.c`
-//!     `gfx_v8_0_ring_emit_fence_gfx`; Mesa `sid.h` `EOP_DATA_SEL`, `EOP_INT_SEL`).
-//!   * INDIRECT_BUFFER 0x3F / _CNST 0x33: `nvd.h`; dword 3 = `IB_SIZE[19:0]` (dwords), `CHAIN` bit 20.
-//!   * SET_*_REG (0x68 config, 0x69 context, 0x76 SH, 0x79 uconfig, 0x9B ...): accepted, ignored.
+//! Every layout below was checked against the Linux v6.12 sources (git.kernel.org, tag v6.12, all
+//! under drivers/gpu/drm/amd/amdgpu/) and, where Linux defines no field, Mesa's `sid.h` /
+//! `amd/registers/pkt3.json` / `radv_queue.c` (the checked tree is the llvmpipe-lane Mesa checkout).
 //!
-//! SDMA 5.2: `sdma_v5_2.c` (`sdma_v5_2_ring_emit_fence`, `sdma_v5_2_emit_copy_buffer`,
-//! `sdma_v5_2_emit_fill_buffer`, `sdma_v5_2_ring_insert_nop`) and `navi10_sdma_pkt_open.h`
-//! (`SDMA_OP_*`, `SDMA_SUBOP_*`, `SDMA_PKT_*_HEADER`): header = op[7:0] | sub_op[15:8] | extra[31:16].
+//! PM4 (GFX/MEC rings):
+//!   * headers: nvd.h:30-33 `PACKET_TYPE*`, :35-38 `CP_PACKET_GET_*`, :42 `CP_PACKET2` = 0x80000000,
+//!     :48 `PACKET3(op, n)` = `3<<30 | op << 8 | n << 16`; a type-3 packet is `count + 2` dwords.
+//!     `gfx_v10_0.c:9725` `.nop = PACKET3(PACKET3_NOP, 0x3FFF)` is the one-dword pad;
+//!     `gfx_v10_ring_insert_nop` (:9403) writes a NOP header with `min(num_nop - 2, 0x3ffe)` covering the pads.
+//!   * WRITE_DATA 0x37 (nvd.h:88): `WRITE_DATA_DST_SEL` << 8 (0 reg, 1 mem via GRBM, 2 gl2, 3 gds,
+//!     5 mem direct; nvd.h:89-96), `WR_ONE_ADDR` bit 16 (:97), `WR_CONFIRM` bit 20; dw2/3 address, data follows.
+//!   * COPY_DATA 0x40 (nvd.h:148, no field macros there): `gfx_v10_0_ring_emit_rreg` (gfx_v10_0.c:8878)
+//!     emits `src 0 (register) | 5 << 8 (dst memory) | 1 << 20 (write confirm)`, then src lo, src hi,
+//!     dst lo, dst hi (6 dwords). The remaining selectors (SRC 1/2 mem, 5 imm, 9 timestamp; DST 1/2/5
+//!     mem; COUNT_SEL bit 16 = 64-bit) are Mesa `sid.h:128-145` `COPY_DATA_*`.
+//!   * WAIT_REG_MEM 0x3C (nvd.h:116-137): FUNCTION [2:0] (0 always, 1 <, 2 <=, 3 ==, 4 !=, 5 >=, 6 >),
+//!     MEM_SPACE [5:4] (0 reg, 1 mem), OPERATION [7:6], ENGINE [9:8]; 7 dwords: dw2/3 address (or reg),
+//!     dw4 reference, dw5 mask, dw6 poll interval (`gfx_v10_0_wait_reg_mem`, gfx_v10_0.c:3923). Linux
+//!     never uses a function other than 3, so the comparison direction is Mesa's: `radv_queue.c:1470`
+//!     waits `WAIT_REG_MEM_GREATER_OR_EQUAL` with reference 1 on a semaphore that starts at 0, i.e.
+//!     the condition is `(mem & mask) FUNC reference`.
+//!   * RELEASE_MEM 0x49 (nvd.h:165-203): dw1 event/GCR bits, dw2 `DATA_SEL << 29` (0 discard, 1 low
+//!     32 bit, 2 64 bit, 3 GPU counter, 4 sys counter), `INT_SEL << 24`, `DST_SEL << 16`; dw3/4
+//!     address, dw5/6 data, dw7 interrupt context; 8 dwords (`gfx_v10_0_ring_emit_fence`, gfx_v10_0.c:8604).
+//!   * EVENT_WRITE_EOP 0x47 (nvd.h:163; layout `gfx_v8_0_ring_emit_fence_gfx`, gfx_v8_0.c:6147, with
+//!     vid.h:250/257 `DATA_SEL << 29`, `INT_SEL << 24`): dw1 event, dw2 `addr & ~3`, dw3 `addr_hi[15:0]
+//!     | DATA_SEL | INT_SEL`, dw4/5 data; 6 dwords.
+//!   * INDIRECT_BUFFER 0x3F / INDIRECT_BUFFER_CNST 0x33 (nvd.h:83, :138): `gfx_v10_0_ring_emit_ib_gfx`
+//!     (gfx_v10_0.c:8532) writes header, addr lo, addr hi, control = `length_dw | vmid << 24`;
+//!     `INDIRECT_BUFFER_VALID` bit 23 (nvd.h:139), `INDIRECT_BUFFER_PRE_ENB` bit 21 (nvd.h:145). The CHAIN bit is not a Linux
+//!     define (Linux never chains IBs): it is bit 20 of Mesa's `IB_CONTROL` (amd/registers/pkt3.json,
+//!     fields IB_SIZE [19:0], CHAIN [20], PRE_ENA [21], VALID [23]; used by radv_amdgpu_cs.c).
+//!   * SET_*_REG (0x68 config, 0x69 context, 0x76 SH, 0x79 uconfig; soc15d.h:293-305): accepted, ignored.
+//!
+//! SDMA 5.2 (navi10_sdma_pkt_open.h, sdma_v5_2.c): header = `op [7:0] | sub_op [15:8]`
+//! (navi10_sdma_pkt_open.h:93-102); ops :26-43 (NOP 0, COPY 1, FENCE 5, TRAP 6, CONST_FILL 11).
+//!   * COPY_LINEAR (`sdma_v5_2_emit_copy_buffer`, sdma_v5_2.c:1879): 7 dwords: header (COPY, sub 0),
+//!     `COUNT = byte_count - 1` (22 bits, :148), parameter 0, src lo/hi, dst lo/hi.
+//!   * CONSTANT_FILL (`sdma_v5_2_emit_fill_buffer`, sdma_v5_2.c:1906): 5 dwords: header (OP only,
+//!     FILLSIZE [31:30] = 0, :3676), dst lo/hi, `src_data`, `COUNT = byte_count - 1` (:3703). Linux
+//!     always emits FILLSIZE 0 with a dword pattern; no other FILLSIZE is defined in any Linux file,
+//!     so it is the only one executed (the dword pattern repeats over the byte count).
+//!   * FENCE (`sdma_v5_2_ring_emit_fence`, sdma_v5_2.c:371): header (FENCE | MTYPE 3 << 16), addr lo
+//!     (4-aligned), addr hi, 32-bit seq; a 64-bit fence is a second FENCE packet at addr + 4.
+//!   * TRAP: header + `INT_CONTEXT` dword (:4238), 2 dwords. NOP: header with `COUNT [29:16]` further
+//!     dwords (`sdma_v5_2_ring_insert_nop`, sdma_v5_2.c:253; navi10_sdma_pkt_open.h:4452).
 //!
 //! Pure: the host tests in drivers/amdgpu-tests drive it over a sparse byte map.
 
@@ -223,7 +250,7 @@ pub fn run_pm4(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcome
                 match sel {
                     1 => { let v = rd!(lo); wr!(a, v); st.fences += 1; }
                     2 => { let v = rd!(lo) as u64 | (rd!(hi) as u64) << 32; wr64!(a, v); st.fences += 1; }
-                    3 => { let t = mem.timestamp(); wr64!(a, t); st.fences += 1; }
+                    3 | 4 => { let t = mem.timestamp(); wr64!(a, t); st.fences += 1; } // GPU / sys counter
                     _ => st.skipped += 1, // DISCARD, perf counter, GDS
                 }
             }
@@ -274,7 +301,7 @@ pub const SDMA_SUBOP_COPY_LINEAR: u32 = 0;
 
 /// `SDMA_PKT_COPY_LINEAR`: 7 dwords (`sdma_v5_2_emit_copy_buffer`), COUNT = bytes - 1.
 pub const SDMA_COPY_LINEAR_DW: u32 = 7;
-/// `SDMA_PKT_CONSTANT_FILL`: 5 dwords (`sdma_v5_2_emit_fill_buffer`), SIZE field [31:30], COUNT = bytes - 1.
+/// `SDMA_PKT_CONSTANT_FILL`: 5 dwords (`sdma_v5_2_emit_fill_buffer`), FILLSIZE [31:30] = 0, COUNT = bytes - 1.
 pub const SDMA_CONST_FILL_DW: u32 = 5;
 /// `SDMA_PKT_FENCE`: 4 dwords (`sdma_v5_2_ring_emit_fence`).
 pub const SDMA_FENCE_DW: u32 = 4;
@@ -297,13 +324,13 @@ fn copy_bytes(mem: &mut dyn GpuMem, src: u64, dst: u64, n: u64) -> Result<(), u6
     Ok(())
 }
 
-fn fill_bytes(mem: &mut dyn GpuMem, dst: u64, n: u64, pat: [u8; 4], unit: u64) -> Result<(), u64> {
+fn fill_bytes(mem: &mut dyn GpuMem, dst: u64, n: u64, pat: [u8; 4]) -> Result<(), u64> {
     let mut buf = [0u8; 1024];
-    for (i, b) in buf.iter_mut().enumerate() { *b = pat[i % unit as usize]; }
+    for (i, b) in buf.iter_mut().enumerate() { *b = pat[i % 4]; }
     let mut done = 0u64;
     while done < n {
         let c = core::cmp::min(buf.len() as u64, n - done);
-        // 1024 is a multiple of every unit (1, 2, 4), so the pattern phase restarts cleanly.
+        // 1024 is a multiple of 4, so the dword pattern phase restarts cleanly.
         if !mem.write(dst + done, &buf[..c as usize]) { return Err(dst + done); }
         done += c;
     }
@@ -342,11 +369,11 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
                 st.stores += 1;
             }
             SDMA_OP_CONST_FILL => {
-                let unit = match h >> 30 { 0 => 1u64, 1 => 2, 2 => 4, _ => bad!(pc, h) };
+                if h >> 30 != 0 { bad!(pc, h); } // FILLSIZE: only the value Linux emits (0) is defined
                 let dst = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
                 let pat = rd!(pc + 12).to_le_bytes();
                 let n = (rd!(pc + 16) & 0x3F_FFFF) as u64 + 1;
-                if let Err(a) = fill_bytes(mem, dst, n, pat, unit) { return Outcome::Fault { va: a, stats: st }; }
+                if let Err(a) = fill_bytes(mem, dst, n, pat) { return Outcome::Fault { va: a, stats: st }; }
                 st.stores += 1;
             }
             SDMA_OP_FENCE => {

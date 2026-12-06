@@ -227,9 +227,9 @@ fn sdma_copy_fill_fence_trap_nop() {
     for i in 0..64u8 { assert!(vm.write(BUF + i as u64, &[i ^ 0x5A])); }
     let mut ib = vec![sdma_hdr(SDMA_OP_NOP, 0, 0)];
     ib.extend(copy_pkt(BUF, BUF + 0x1000 + 3, 61)); // odd length and destination
-    // sdma_v5_2_emit_fill_buffer: HEADER(CONST_FILL) | SIZE(2) << 30, dst lo/hi, data, COUNT = bytes - 1
+    // sdma_v5_2_emit_fill_buffer (sdma_v5_2.c:1906): HEADER(CONST_FILL) with FILLSIZE 0, dst lo/hi, data, COUNT = bytes - 1
     let a = BUF + 0x100;
-    ib.extend([sdma_hdr(SDMA_OP_CONST_FILL, 0, 0) | 2 << 30, a as u32, 0, 0xA1B2_C3D4, 4096 - 0x100 - 1]);
+    ib.extend([sdma_hdr(SDMA_OP_CONST_FILL, 0, 0), a as u32, 0, 0xA1B2_C3D4, 4096 - 0x100 - 1]);
     ib.extend([sdma_hdr(SDMA_OP_NOP, 0, 2), 0, 0]); // NOP with COUNT=2 -> 3 dwords
     // sdma_v5_2_ring_emit_fence: HEADER(FENCE) | MTYPE(3) << 16, addr lo, addr hi, seq (32-bit)
     let f = BUF + 0x1F00;
@@ -245,16 +245,16 @@ fn sdma_copy_fill_fence_trap_nop() {
 }
 
 #[test]
-fn sdma_fill_byte_and_short_and_overlapping_copy() {
+fn sdma_fill_unaligned_tail_and_overlapping_copy() {
     let mut vm = Vm::default();
     vm.map(IB, 1); vm.map(BUF, 1);
-    let ib = [sdma_hdr(SDMA_OP_CONST_FILL, 0, 0), BUF as u32, 0, 0x1234_56AB, 9,       // 10 bytes of 0xAB
-              sdma_hdr(SDMA_OP_CONST_FILL, 0, 0) | 1 << 30, BUF as u32 + 16, 0, 0x1234_BEEF, 5]; // 6 bytes of EF BE ...
+    // 10 bytes of a dword pattern: the third dword is cut after two bytes (COUNT = 9).
+    let ib = [sdma_hdr(SDMA_OP_CONST_FILL, 0, 0), BUF as u32, 0, 0x1234_56AB, 9];
     assert!(srun(&mut vm, &ib).is_done());
-    let mut b = [0u8; 10];
-    assert!(vm.read(BUF, &mut b)); assert_eq!(b, [0xAB; 10]);
-    let mut s = [0u8; 7];
-    assert!(vm.read(BUF + 16, &mut s)); assert_eq!(s, [0xEF, 0xBE, 0xEF, 0xBE, 0xEF, 0xBE, 0]);
+    let mut b = [0u8; 12];
+    assert!(vm.read(BUF, &mut b)); assert_eq!(b, [0xAB, 0x56, 0x34, 0x12, 0xAB, 0x56, 0x34, 0x12, 0xAB, 0x56, 0, 0]);
+    // FILLSIZE != 0 has no definition in Linux: refused, not guessed.
+    assert!(matches!(srun(&mut vm, &[sdma_hdr(SDMA_OP_CONST_FILL, 0, 0) | 2 << 30, BUF as u32, 0, 0, 3]), Outcome::Bad { .. }));
     // memmove: copy [0..10) to [4..14) must read the original bytes
     let src: Vec<u8> = (1..=10).collect();
     assert!(vm.write(BUF + 0x200, &src));
@@ -278,4 +278,144 @@ fn sdma_errors() {
     assert!(matches!(srun(&mut vm, &copy_pkt(BUF, BUF + 64, 16)[..5]), Outcome::Bad { .. }));
     // a NOP count that runs past the IB (what the PM4 header-only NOP pad looks like to SDMA)
     assert!(matches!(srun(&mut vm, &[0xFFFF_1000]), Outcome::Bad { .. }));
+}
+
+// ── byte sequences derived by hand from Linux v6.12's own emit functions ─────────────────────
+
+const PM4_NOP_PAD: u32 = 0xFFFF_1000; // gfx_v10_0.c:9725 .nop = PACKET3(PACKET3_NOP, 0x3FFF) = 3<<30 | 0x10<<8 | 0x3FFF<<16
+
+#[test]
+fn linux_gfx_v10_emit_fence_32_and_64_bit() {
+    // gfx_v10_0_ring_emit_fence (gfx_v10_0.c:8604), addr = BUF + 8, seq = 0x0000_0007_0000_0009.
+    //   dw0  PACKET3(PACKET3_RELEASE_MEM, 6)  = 3<<30 | 0x49<<8 | 6<<16 = 0xC0064900
+    //   dw1  GCR_SEQ (1<<22) | GL2_WB (1<<21) | GLM_INV (1<<13) | GLM_WB (1<<12) | CACHE_POLICY(3) (3<<25)
+    //        | EVENT_TYPE(CACHE_FLUSH_AND_INV_TS_EVENT = 0x14) | EVENT_INDEX(5) (5<<8)
+    //        = 0x00400000 | 0x00200000 | 0x2000 | 0x1000 | 0x06000000 | 0x14 | 0x500 = 0x06603514
+    //   dw2  DATA_SEL(write64bit ? 2 : 1) << 29 | INT_SEL(int ? 2 : 0) << 24
+    //        32-bit with interrupt: 0x20000000 | 0x02000000 = 0x22000000; 64-bit without: 0x40000000
+    //   dw3  lower_32_bits(addr), dw4 upper_32_bits(addr), dw5 lower(seq), dw6 upper(seq), dw7 0
+    assert_eq!(pkt3(PKT3_RELEASE_MEM, 6), 0xC006_4900);
+    let (gcr, ev) = ((1u32 << 22) | (1 << 21) | (1 << 13) | (1 << 12) | (3 << 25), 0x14u32 | 5 << 8);
+    assert_eq!(gcr | ev, 0x0660_3514);
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let a = BUF + 8;
+    let f32b = [0xC006_4900, 0x0660_3514, 0x2200_0000, a as u32, 0, 0x9, 0x7, 0];
+    assert!(run(&mut vm, &f32b).is_done());
+    assert_eq!((vm.r32(a), vm.r32(a + 4)), (9, 0)); // 32-bit: the high dword is discarded
+    let f64b = [0xC006_4900, 0x0660_3514, 0x4000_0000, a as u32, 0, 0x9, 0x7, 0];
+    assert!(run(&mut vm, &f64b).is_done());
+    assert_eq!(vm.r64(a), 0x0000_0007_0000_0009);
+}
+
+#[test]
+fn linux_gfx_v10_wait_reg_mem_pipeline_sync() {
+    // gfx_v10_0_ring_emit_pipeline_sync (gfx_v10_0.c:8637) -> gfx_v10_0_wait_reg_mem(ring, usepfp, 1, 0, lo(addr), hi(addr), seq, 0xffffffff, 4):
+    //   dw0  PACKET3(PACKET3_WAIT_REG_MEM, 5) = 3<<30 | 0x3C<<8 | 5<<16 = 0xC005_3C00
+    //   dw1  MEM_SPACE(1) = 1<<4 | OPERATION(0) | FUNCTION(3) | ENGINE(usepfp=1) = 1<<8  -> 0x113
+    //   dw2  addr lo, dw3 addr hi, dw4 seq, dw5 0xffffffff, dw6 poll interval 4
+    assert_eq!(pkt3(PKT3_WAIT_REG_MEM, 5), 0xC005_3C00);
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    vm.dw(BUF, &[0x55]);
+    assert!(run(&mut vm, &[0xC005_3C00, 0x113, BUF as u32, 0, 0x55, 0xFFFF_FFFF, 4]).is_done());
+    assert!(matches!(run(&mut vm, &[0xC005_3C00, 0x113, BUF as u32, 0, 0x56, 0xFFFF_FFFF, 4]), Outcome::Timeout { .. }));
+}
+
+#[test]
+fn mesa_semaphore_wait_direction_greater_or_equal() {
+    // radv_queue.c:1470: radv_cp_wait_mem(WAIT_REG_MEM_GREATER_OR_EQUAL, va, 1, 0xffffffff) on a
+    // semaphore that is 0 until signalled: the wait must hold at mem == 0 and pass at mem >= 1.
+    // dw1 = WAIT_REG_MEM_MEM_SPACE(1) | WAIT_REG_MEM_GREATER_OR_EQUAL (5) = 0x15
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let w = [0xC005_3C00, 0x15, BUF as u32, 0, 1, 0xFFFF_FFFF, 4];
+    assert!(matches!(run(&mut vm, &w), Outcome::Timeout { .. })); // mem = 0 < ref
+    vm.dw(BUF, &[1]);
+    assert!(run(&mut vm, &w).is_done());
+    vm.dw(BUF, &[7]);
+    assert!(run(&mut vm, &w).is_done());
+}
+
+#[test]
+fn linux_gfx_v10_emit_ib_and_rreg_copy_data() {
+    // gfx_v10_0_ring_emit_ib_gfx (gfx_v10_0.c:8532): header PACKET3(PACKET3_INDIRECT_BUFFER, 2) = 0xC0023F00,
+    // addr lo, addr hi, control = ib->length_dw | vmid << 24 (vmid 1, 4 dwords: 0x0100_0004).
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let inner = IB + 0x100;
+    vm.dw(inner, &[0xC003_3700, 5 << 8, BUF as u32, 0, 0x4242]); // WRITE_DATA 1 dword
+    let r = run(&mut vm, &[0xC002_3F00, inner as u32, 0, 0x0100_0005]);
+    assert!(r.is_done(), "{r:?}");
+    assert_eq!(vm.r32(BUF), 0x4242);
+    // gfx_v10_0_ring_emit_rreg (gfx_v10_0.c:8878): PACKET3(COPY_DATA, 4) = 0xC0044000, dw1 = 0 | 5<<8 | 1<<20 = 0x100500,
+    // reg, 0, dst lo, dst hi. The register source reads as 0 here, the destination dword is written.
+    vm.dw(BUF + 4, &[0xFFFF_FFFF]);
+    assert!(run(&mut vm, &[0xC004_4000, 0x0010_0500, 0x2000, 0, BUF as u32 + 4, 0]).is_done());
+    assert_eq!(vm.r32(BUF + 4), 0);
+}
+
+#[test]
+fn linux_gfx_v8_emit_fence_gfx_eop() {
+    // gfx_v8_0_ring_emit_fence_gfx (gfx_v8_0.c:6147): PACKET3(PACKET3_EVENT_WRITE_EOP, 4) = 3<<30 | 0x47<<8 | 4<<16 = 0xC0044700,
+    // dw1 cache actions | EVENT_TYPE(0x14) | EVENT_INDEX(5), dw2 addr & ~3, dw3 addr_hi & 0xffff | DATA_SEL(2) | INT_SEL(2) = 0x42000000,
+    // seq lo, seq hi.
+    assert_eq!(pkt3(PKT3_EVENT_WRITE_EOP, 4), 0xC004_4700);
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    assert!(run(&mut vm, &[0xC004_4700, 0x14 | 5 << 8, BUF as u32, 0x4200_0000, 0x0A0B_0C0D, 0x0E0F_1011]).is_done());
+    assert_eq!(vm.r64(BUF), 0x0E0F_1011_0A0B_0C0D);
+}
+
+#[test]
+fn linux_gfx_v10_insert_nop_padding() {
+    // gfx_v10_ring_insert_nop (gfx_v10_0.c:9403), num_nop = 5: header PACKET3(NOP, min(5 - 2, 0x3ffe)) = 0xC0031000, then
+    // num_nop - 1 = 4 pads of ring->funcs->nop (0xFFFF1000). The header covers 3 + 1 following dwords: 5 total.
+    // A WRITE_DATA right behind them must run, which only holds if both NOP forms are sized right.
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let ib = [0xC003_1000, PM4_NOP_PAD, PM4_NOP_PAD, PM4_NOP_PAD, PM4_NOP_PAD, 0xC003_3700, 5 << 8, BUF as u32, 0, 0x77];
+    let r = run(&mut vm, &ib);
+    assert!(matches!(r, Outcome::Done(s) if s.stores == 1 && s.packets == 2), "{r:?}"); // the NOP header swallows its 4 pads
+    assert_eq!(vm.r32(BUF), 0x77);
+}
+
+#[test]
+fn linux_sdma_v5_2_emit_copy_fill_fence_nop() {
+    // sdma_v5_2_emit_copy_buffer (sdma_v5_2.c:1879), 20 bytes: header OP(1) | SUB_OP(0) << 8 = 0x1,
+    // COUNT = byte_count - 1 = 19, 0 (parameter), src lo/hi, dst lo/hi  -> 7 dwords.
+    // sdma_v5_2_emit_fill_buffer (sdma_v5_2.c:1906), 8 bytes: header OP(11) = 0xB, dst lo/hi, src_data, 8 - 1 = 7 -> 5 dwords.
+    // sdma_v5_2_ring_emit_fence (sdma_v5_2.c:371), 64-bit seq 0x2_0000_0003: header OP(5) | MTYPE(3) << 16 = 0x30005, lo(addr), hi(addr),
+    //   lo(seq) = 3; then a second FENCE packet at addr + 4 carrying hi(seq) = 2.
+    // sdma_v5_2_ring_insert_nop (sdma_v5_2.c:253), count 3 with burst_nop: first dword 0 | COUNT(2) << 16 = 0x20000, then two plain NOPs 0.
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 2);
+    for i in 0..20u8 { assert!(vm.write(BUF + i as u64, &[0xC0 + i])); }
+    let (src, dst, fl, fe) = (BUF, BUF + 0x100, BUF + 0x200, BUF + 0x300);
+    let ib = [
+        0x1, 19, 0, src as u32, 0, dst as u32, 0,
+        0xB, fl as u32, 0, 0xDEAD_BEEF, 7,
+        0x30005, fe as u32, 0, 3,
+        0x30005, fe as u32 + 4, 0, 2,
+        0x2_0000, 0, 0,
+    ];
+    let r = srun(&mut vm, &ib);
+    assert!(matches!(r, Outcome::Done(s) if s.packets == 5 && s.fences == 2 && s.dwords == 23), "{r:?}");
+    let mut d = [0u8; 20];
+    assert!(vm.read(dst, &mut d));
+    assert_eq!(d.to_vec(), (0..20u8).map(|i| 0xC0 + i).collect::<Vec<_>>());
+    assert_eq!(vm.r64(fl), 0xDEAD_BEEF_DEAD_BEEF);
+    assert_eq!(vm.r64(fe), 0x2_0000_0003);
+    assert_eq!(vm.r32(dst + 20), 0); // COUNT = bytes - 1: exactly 20 bytes
+}
+
+#[test]
+fn linux_sdma_v5_2_fence_with_interrupt_trap() {
+    // After the fence packet(s), sdma_v5_2_ring_emit_fence adds, for AMDGPU_FENCE_FLAG_INT:
+    //   header OP(6) = 0x6, SDMA_PKT_TRAP_INT_CONTEXT(ctx) = 0 (ctx 0 without MES queues).
+    let mut vm = Vm::default();
+    vm.map(IB, 1); vm.map(BUF, 1);
+    let r = srun(&mut vm, &[0x30005, BUF as u32, 0, 0x99, 0x6, 0]);
+    assert!(matches!(r, Outcome::Done(s) if s.fences == 1 && s.packets == 2), "{r:?}");
+    assert_eq!(vm.r32(BUF), 0x99);
 }

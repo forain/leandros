@@ -370,7 +370,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         for i in 0..16 { unsafe { (at(DATA + 0x100) as *mut u8).add(i).write_volatile(i as u8 ^ 0x5A) }; }
         let (src, dst, fl, fe) = (VA1 + (DATA + 0x100) as u64, VA1 + (DATA + 0x201) as u64, VA1 + (DATA + 0x300) as u64, VA1 + (DATA + 0x3F0) as u64);
         let sd = [sdma_hdr(1, 0, 0), 15, 0, src as u32, 0, dst as u32, 0,
-                  sdma_hdr(11, 0, 0) | 2 << 30, fl as u32, 0, 0xA1B2_C3D4, 63,
+                  sdma_hdr(11, 0, 0), fl as u32, 0, 0xA1B2_C3D4, 63,
                   sdma_hdr(0, 0, 1), 0,
                   5 | 3 << 16, fe as u32, 0, 0x5D3A,
                   6, 0];
