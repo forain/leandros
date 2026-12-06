@@ -47,6 +47,7 @@ SKIP_PREFIXES = ("/boot/", "/proc/", "/dev/", "/tmp/", "/run/user/", "/mnt/", "/
 SKIP_EXACT = {"/boot", "/proc", "/dev", "/tmp", "/run/user", "/mnt", "/old_root", "/sys", "/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-"}
 KEEP_PREFIXES = ("/etc/leandros/", "/home/", "/root/", "/var/")
 MERGE = {"/etc/passwd", "/etc/group"}
+XFIX = False   # non-aarch64 targets: last duplicate manifest path wins; chown before chmod (keeps setuid)
 
 
 def guarded(path):
@@ -96,13 +97,22 @@ def q(s):
 
 # ── 1. manifest ─────────────────────────────────────────────────────────────
 
-def build_manifest(out_dir, board, log, allow_missing=False):
+def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
     env = dict(os.environ)
     for k in ("LEANDROS_WIFI_CONF", "LEANDROS_AUTHORIZED_KEYS"):
         env.pop(k, None)          # never stage credentials into the manifest
     home = os.path.expanduser("~")
+    if arch != "aarch64" and not env.get("LEANDROS_M5_SHIP"):
+        # same per-worktree ship tree as build-all.sh, else a lane slot reads the shared (stale) one
+        main_ship = os.path.join(home, "code/leandros-artifacts/m5-session-ship")
+        gc = subprocess.run(["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True).stdout.strip()
+        if gc and os.path.realpath(REPO) != os.path.realpath(os.path.dirname(gc)) and os.path.isdir(main_ship):
+            wt = f"{main_ship}-{os.path.basename(REPO)}"
+            if os.path.isdir(wt):
+                env["LEANDROS_M5_SHIP"] = wt
     with open(log, "w") as lf:
-        for fetch in (["scripts/alpine_firmware.py", "fetch", "aarch64"],):
+        for fetch in (["scripts/alpine_firmware.py", "fetch", arch],):
             r = subprocess.run([sys.executable, os.path.join(REPO, fetch[0])] + fetch[1:], cwd=REPO, env=env, stdout=lf, stderr=lf)
             if r.returncode != 0:
                 print(f"WARNING: {fetch[0]} failed (rc {r.returncode}); firmware may be missing, see {log}")
@@ -119,7 +129,7 @@ def build_manifest(out_dir, board, log, allow_missing=False):
         else:
             env["LEANDROS_REQUIRE"] = REQUIRED_BINS
         r = subprocess.run([sys.executable, "scripts/mkfs-f2fs-populated.py",
-                            os.path.join(out_dir, "unused.img"), "aarch64"],
+                            os.path.join(out_dir, "unused.img"), arch],
                            cwd=REPO, env=env, stdout=lf, stderr=lf)
     mf = os.path.join(out_dir, "manifest.json")
     if r.returncode != 0 or not os.path.exists(mf):
@@ -127,7 +137,7 @@ def build_manifest(out_dir, board, log, allow_missing=False):
         if miss:
             print("\n".join(miss[-8:]))
         sys.exit(f"manifest generation failed (rc {r.returncode}); see {log} "
-                 f"(run ./scripts/build-all.sh --arch aarch64 first)")
+                 f"(run ./scripts/build-all.sh --arch {arch} first)")
     return json.load(open(mf))
 
 
@@ -262,8 +272,14 @@ def merge_db(remote_text, build_text, is_group):
 
 def plan(t, R, man, blobdir):
     entries = []      # (path, entry)
+    last = {}
     for e in man["files"]:
         for p in e["paths"]:
+            last[p] = id(e)
+    for e in man["files"]:
+        for p in e["paths"]:
+            if XFIX and last[p] != id(e):
+                continue    # the image writes the later entry over this path
             entries.append((p, e))
     paths = [p for p, e in entries if classify(p) != "skip"]
     dirs = [d for d in man["dirs"] if classify(d["path"]) != "skip" and d["path"] != "/"]
@@ -289,6 +305,8 @@ def plan(t, R, man, blobdir):
         primary = None    # first name of this inode that already has (or will get) the content
         need = []
         for p in e["paths"]:
+            if XFIX and last[p] != id(e):
+                continue
             c = classify(p)
             if c == "skip":
                 continue
@@ -376,8 +394,12 @@ def apply(t, R, acts):
         pre.append(f"mkdir -p {q(d['path'])} && chmod {d['mode'] & 0o7777:o} {q(d['path'])} && "
                    f"chown {d['uid']}:{d['gid']} {q(d['path'])} || echo 'FAIL mkdir {d['path']}'")
     for p, e in acts["meta"]:
-        pre.append(f"chmod {e['mode'] & 0o7777:o} {q(p)} && chown {e['uid']}:{e['gid']} {q(p)} "
-                   f"|| echo 'FAIL meta {p}'")
+        if XFIX:
+            pre.append(f"chown {e['uid']}:{e['gid']} {q(p)} && chmod {e['mode'] & 0o7777:o} {q(p)} "
+                       f"|| echo 'FAIL meta {p}'")
+        else:
+            pre.append(f"chmod {e['mode'] & 0o7777:o} {q(p)} && chown {e['uid']}:{e['gid']} {q(p)} "
+                       f"|| echo 'FAIL meta {p}'")
     pre.append("echo PISYNC-END")
     out = run_script(t, R, "pre.sh", "\n".join(pre) + "\n", timeout=600)
     fails = [l for l in out.splitlines() if l.startswith("FAIL")]
@@ -412,8 +434,10 @@ def apply(t, R, acts):
                     cut = f"head -c {n} $B > {x}"
                 else:
                     cut = f"tail -c +{off + 1} $B | head -c {n} > {x}"
+                own = (f"chown {e['uid']}:{e['gid']} {x} && chmod {e['mode'] & 0o7777:o} {x}" if XFIX else
+                       f"chmod {e['mode'] & 0o7777:o} {x} && chown {e['uid']}:{e['gid']} {x}")
                 lines.append(f"{cut} && set -- $(sha256sum {x}) && [ \"$1\" = {e['sha256']} ] && "
-                             f"chmod {e['mode'] & 0o7777:o} {x} && chown {e['uid']}:{e['gid']} {x} && "
+                             f"{own} && "
                              f"mv -f {x} {q(p)} || {{ rm -f {x}; echo 'FAIL {p}'; }}")
                 off += n
             lines.append(f"rm -f $B\necho PISYNC-END")
@@ -446,17 +470,65 @@ def apply(t, R, acts):
     return fails
 
 
+def _last_commit(paths):
+    r = subprocess.run(["git", "-C", REPO, "log", "-1", "--format=%ct", "--"] + paths, capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def stale_guard(man, arch):
+    """Refuse a manifest built from stale output (a stale per-checkout target dir
+    shipped a broken sshd to the Pi on 2026-12-05): /usr/sbin/sshd must be newer
+    than the last commit touching userland/sshd's sources, the userland-built
+    files newer than the last commit touching userland/ (minus sshd), and the Mesa
+    files must come from mesa-leandros APKs recorded in the staged
+    /lib/apk/db/installed. Returns a list of problems (empty = fine)."""
+    bad, have_sshd, have_mesa, db = [], False, False, None
+    sshd_t = _last_commit(["userland/sshd/src", "userland/sshd/Cargo.toml", "userland/sshd/Cargo.lock",
+                           "userland/sshd/vendor"])
+    for e in man["files"]:
+        for p in e["paths"]:
+            if p == "/usr/sbin/sshd":
+                have_sshd = True
+                if os.path.getmtime(e["src"]) < sshd_t:
+                    bad.append(f"{p}: {e['src']} predates the last commit touching userland/sshd")
+            elif p.startswith("/usr/lib/libgallium"):
+                have_mesa = True
+            elif p == "/lib/apk/db/installed":
+                db = e["src"]
+    if not have_sshd:
+        bad.append("no /usr/sbin/sshd in the manifest")
+    if arch == "x86_64":
+        if not have_mesa:
+            bad.append("no /usr/lib/libgallium-*.so in the manifest")
+        if db is None or "P:mesa-leandros" not in open(db, errors="replace").read():
+            bad.append("staged /lib/apk/db/installed has no mesa-leandros package")
+    return bad
+
+
 def main(t, R, a):
     t0 = time.time()
+    arch = getattr(a, "arch", None) or "aarch64"
+    global XFIX
+    XFIX = arch != "aarch64"
     work = tempfile.mkdtemp(prefix="pisync-")
     try:
         if a.manifest:
             man = json.load(open(a.manifest))
         else:
             print("building root manifest (mkfs-f2fs-populated.py, board "
-                  f"{a.board or 'virt'}) ...", flush=True)
+                  f"{a.board or 'virt'}{'' if arch == 'aarch64' else ', ' + arch}) ...", flush=True)
             man = build_manifest(work, a.board, os.path.join(work, "mkfs.log"),
-                                 getattr(a, "allow_missing", False))
+                                 getattr(a, "allow_missing", False), arch)
+        if arch != "aarch64" or getattr(a, "guard", False):
+            if not getattr(a, "no_guard", False):
+                bad = stale_guard(man, arch)
+                if bad:
+                    print("REFUSED: stale build output:\n  " + "\n  ".join(bad[:10]) +
+                          f"\n(rebuild: ./scripts/build-all.sh --arch {arch}; --no-guard overrides)")
+                    return 1
         print(f"manifest: {len(man['files'])} inodes, {len(man['dirs'])} dirs; probing {t.label()} ...",
               flush=True)
         R.rrun(t, f"mkdir -p {RTMP}", what="mkdir")
