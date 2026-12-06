@@ -162,7 +162,27 @@ snapshots, public IPv4; Cost Explorer lags about 24 h, so this is an estimate fr
   architectures: `[ena] bring-up failed: Admin { opcode: 3, status: 6 }` (CREATE_CQ, `UNKNOWN_ERROR`),
   right after `found 1d0f:ec20`; so no DHCP, no IMDS key, no SSH. The same images boot and work on t3a/t4g nano and micro. This is a 6th-gen/Graviton3 device
   difference (LLQ-capable types) and is the first thing lane L7 (enallq) must fix before any .large
-  comparison exists. NVMe works on those types (EBS root, EBS data volume and the 110 GiB instance store
+  comparison exists.
+  **Lane ec2enalarge (2026-12-06, host-side fix, real-EC2 proof pending):** status 6 is `UNKNOWN_ERROR`
+  (completion statuses: 1 resource allocation, 2 bad opcode, 3 unsupported opcode, 4 malformed request,
+  5 illegal parameter, 6 unknown, 7 resource busy), so the device gives no reason. Audit of the CREATE_CQ
+  command against the Linux field layout (`cq_caps_1` bit 5 interrupt mode, `cq_caps_2` entry size in
+  words, depth, MSI-X vector, address low/high) found it correct; the one deviation from Linux was the
+  ring depth: it was bounded by the device's max SQ depth only, Linux takes the minimum of the SQ and CQ
+  limits (`max_tx_cq_depth`/`max_rx_cq_depth` of `MAX_QUEUES_EXT`), and a device with a smaller CQ limit
+  would refuse a deeper CQ. That is now fixed, and a limit of 0 means "not reported". Because the real
+  cause is unproven, `init` also walks a CREATE_CQ compatibility ladder when the device answers CREATE_CQ
+  with an error (each step is a full reset + re-init; a working step sticks across watchdog resets): 1 adds
+  `SET_FEATURE HOST_ATTR_CONFIG` (host info, as Linux sends before queues), 2 also sets the interrupt-mode
+  bit with a vector even when polled (Linux always sets it), 3 also skips LLQ (host placement), 4 also
+  uses small rings (32/64) and polled CQs. The console now logs `DEVICE_ATTRIBUTES` and `MAX_QUEUES` raw
+  words, the LLQ feature words, every failing CREATE_CQ command and one `device limits:` line (SQ/CQ
+  counts, max CQ and ring depth, max header, LLQ state, ladder step used). Host tests
+  (`drivers/ena-tests`, 55 pass) model devices that refuse CREATE_CQ for each of those reasons.
+  **Not yet run on a c6id/c7gd:** the lane's IAM user was refused `ec2:CreateTags` on snapshots
+  (coldsnap tags the snapshot at `StartSnapshot`), so no AMI could be created; after the tag-hole fix
+  (policy v6) snapshot tag-on-create needs an allow for `ec2:CreateAction=CreateSnapshot` (or the EBS direct
+  API's equivalent) before any image upload works. NVMe works on those types (EBS root, EBS data volume and the 110 GiB instance store
   all enumerate and become ready).
 * **No inter-instance network numbers (B2-B4 against a peer).** The `leandros-ec2-test` IAM user cannot
   create a placement group (`ec2:CreateTags` on `placement-group` is not allowed at creation) and cannot
