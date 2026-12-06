@@ -1978,6 +1978,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("procmax", p, 0o100755))
 
+    # taskmaxtest: limits beyond the old desktop sizes (threads, processes, loops, mounts, ptys).
+    p = f"userland/taskmaxtest/target/{_musl_triple}/release/taskmaxtest"
+    if os.path.exists(p):
+        bin_files.append(("taskmaxtest", p, 0o100755))
+
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its
     # first one) without the compositor turning the output back on.

@@ -97,7 +97,7 @@ fn case_limits() -> u32 {
     let tm = read_file("/proc/sys/kernel/threads-max");
     let pm = read_file("/proc/sys/kernel/pid_max");
     match (tm.as_deref().and_then(|s| s.parse::<u64>().ok()), pm.as_deref().and_then(|s| s.parse::<u64>().ok())) {
-        (Some(t), Some(p)) if t >= 4096 && p > 0 =>
+        (Some(t), Some(p)) if t >= 32768 && p > 0 =>
             pass("limits", format!("RLIMIT_NPROC={} threads-max={} pid_max={}", r[0], t, p)),
         _ => fail("limits", format!("threads-max={:?} pid_max={:?}", tm, pm)),
     }
@@ -148,7 +148,10 @@ fn case_procs() -> u32 {
     let (ok, bad) = reap_all(&pids);
     let msg = format!("forked={} stop_errno={} again_errno={} reaped={} bad={} fork={:.1}s reap={:.1}s",
                       forked, stop_errno, again, ok, bad, fork_s, t1.elapsed().as_secs_f32());
-    if forked >= MIN_PROCS && forked < PROC_CAP && stop_errno == EAGAIN && again == EAGAIN
+    // The wall is 16384 processes now (lane taskmax); the guest RAM cannot fill it,
+    // so reaching PROC_CAP without a failure is a pass too.
+    let wall_ok = (forked < PROC_CAP && stop_errno == EAGAIN && again == EAGAIN) || (forked == PROC_CAP && stop_errno == 0);
+    if forked >= MIN_PROCS && wall_ok
         && ok == pids.len() && bad == 0 {
         pass("procs", msg)
     } else {
@@ -182,7 +185,8 @@ fn case_threads() -> u32 {
     for h in hs { if h.join().is_ok() { joined += 1; } }
     let msg = format!("threads={} stop_errno={} joined={} spawn={:.1}s total={:.1}s",
                       n, stop_errno, joined, spawn_s, t0.elapsed().as_secs_f32());
-    if n >= MIN_THREADS && n < THREAD_CAP && stop_errno == EAGAIN && joined == n {
+    // threads-max is 32768 now (lane taskmax): reaching THREAD_CAP is a pass too.
+    if n >= MIN_THREADS && ((n < THREAD_CAP && stop_errno == EAGAIN) || (n == THREAD_CAP && stop_errno == 0)) && joined == n {
         pass("threads", msg)
     } else {
         fail("threads", msg)

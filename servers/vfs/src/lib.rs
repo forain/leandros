@@ -2702,7 +2702,7 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
-const MAX_MOUNTS: usize = 8;
+const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -3020,7 +3020,7 @@ pub const PIPE_BUF: usize = 4096;
 // grows one ring at a time, and a ring's 16 KiB buffer exists only while the
 // pipe has an end open, so the cost is the pipes in use. The cap bounds
 // what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
-const MAX_PIPES:      usize = 16384;
+const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
 struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
@@ -4589,7 +4589,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_default", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_default", data: b"8192\n" },
-    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
+    RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
@@ -4600,7 +4601,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/cap_last_cap", data: b"40\n" },
     // Supplementary-group limit (sched::task::NGROUPS_MAX, asserted below).
     RamEntry { path: b"/proc/sys/kernel/ngroups_max", data: b"32\n" },
-    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/net/core/rmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/core/wmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_forward", data: b"0\n" },
@@ -4647,7 +4648,7 @@ static RAMFS: &[RamEntry] = &[
 ];
 const _: () = assert!(sched::caps::CAP_LAST == 40, "update /proc/sys/kernel/cap_last_cap");
 const _: () = assert!(sched::task::NGROUPS_MAX == 32, "update /proc/sys/kernel/ngroups_max");
-const _: () = assert!(sched::runqueue::MAX_TASKS == 4096, "update /proc/sys/kernel/threads-max");
+const _: () = assert!(sched::runqueue::MAX_TASKS == 32768, "update /proc/sys/kernel/threads-max");
 
 /// Known directories for getdents64.
 static RAMFS_DIRS: &[&[u8]] = &[

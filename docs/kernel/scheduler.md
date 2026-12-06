@@ -8,7 +8,7 @@ The `sched` crate runs every task in the system — user threads, the kernel's o
 |---|---|---|
 | Policy | EEVDF (Earliest Eligible Virtual Deadline First), nice −20..19 → Linux's weight table | [sched/src/runqueue.rs](../../sched/src/runqueue.rs), [sched/src/task.rs](../../sched/src/task.rs) |
 | Run queue | One, shared by all CPUs, under the `RUN_QUEUE` `TrackedMutex` | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| Tasks (threads) | `MAX_TASKS` = 4096 (processes: `MAX_PROCESSES` = 2048) | `runqueue.rs` |
+| Tasks (threads) | `MAX_TASKS` = 32768 (processes: `MAX_PROCESSES` = 16384) | `runqueue.rs` |
 | Processes (thread groups) | `MAX_PROCESSES` = 512 | `runqueue.rs` |
 | CPUs | `MAX_CPUS` = 64 (dense logical index 0 = BSP) | `sched/src/lib.rs` |
 | Tick | 100 Hz per CPU, on an absolute grid, plus a per-CPU one-shot deadline timer | arch timers, [time.md](time.md) |
