@@ -30,18 +30,19 @@ one() {
     RESULT*)
       res2="$(LOGCMP_X=1 "$XFS_HERE/logcmp.sh" "$img" "$d" 2>&1 | tail -1)"
       case "$res2" in RESULT*" diff 0 "*) st=PASSX; res="$res2";; *) st=FAILX; res="$res2";; esac;;
-    *"linux replay mount failed"*) st=SKIP;;
+    REFUSED-BOTH*) st=PASSR;;
+    LINUX-REFUSED*) st=FAIL;;
     *) st=ERR;;
   esac
   # our transaction/item listing must equal xfs_logprint -t on the same image
   # (not on torn images: logprint does not stop at the torn record the way log recovery does)
   if [ "$tear" = none ]; then ld="$(python3 -I "$XFS_HERE/logdump-cmp.py" "$XLOG" "$img" 2>&1 | tail -1)"; else ld="LOGDUMP OK (torn: not compared)"; fi
-  case "$ld" in "LOGDUMP OK"*) ;; *) case "$st" in PASS|PASSX) st=FAIL;; esac;; esac
+  case "$ld" in "LOGDUMP OK"*) ;; *) case "$st" in PASS|PASSX|PASSR) st=FAIL;; esac;; esac
   echo "$st seed=$seed tear=$tear $ld $res | $info" >> "$OUT"
-  if [ "$st" = PASS ] || [ "$st" = PASSX ]; then rm -f "$img"; else mv -f "$img" "$FAIL/" 2>/dev/null; fi
+  if [ "$st" = PASS ] || [ "$st" = PASSX ] || [ "$st" = PASSR ]; then rm -f "$img"; else mv -f "$img" "$FAIL/" 2>/dev/null; fi
   rm -rf "$d"
 }
 export -f one
 seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
-echo "summary: $(grep -c '^PASS ' "$OUT") pass, $(grep -c '^PASSX' "$OUT") passx (unlinked-inode lenient), $(grep -c '^FAIL' "$OUT") fail(x), $(grep -c '^SKIP' "$OUT") skip, $(grep -c '^ERR' "$OUT") err (of $N)"
+echo "summary: $(grep -c '^PASS ' "$OUT") pass, $(grep -c '^PASSX' "$OUT") passx (AG metadata not compared), $(grep -c '^PASSR' "$OUT") passr (both refuse), $(grep -c '^FAIL' "$OUT") fail(x), $(grep -c '^SKIP' "$OUT") skip, $(grep -c '^ERR' "$OUT") err (of $N)"
 ! grep -q -E '^(FAIL|ERR)' "$OUT"

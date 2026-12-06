@@ -19,9 +19,15 @@ def ours():
         m = re.match(r"\s+(INTENT|DONE) (0x[0-9a-f]+) id (0x[0-9a-f]+)", l)
         if m: out.append("%s %s" % (NAMES[int(m[2], 16)], m[3]))
     return out
+early = False
 def theirs():
+    global early
     out = []
-    t = subprocess.run(["xfs_logprint", "-t", img], capture_output=True, text=True).stdout
+    t = subprocess.run(["xfs_logprint", "-t", img], capture_output=True, text=True)
+    # xfs_logprint itself fails on some wrapped logs ("failed in xfs_do_recovery_pass"): then only
+    # the part it printed is a reference.
+    early = t.returncode != 0 or "failed in xfs_do_recovery_pass" in t.stderr + t.stdout
+    t = t.stdout
     for l in t.splitlines():
         m = re.match(r"TRANS: tid:(0x[0-9a-f]+)\s+#items:(\d+)", l)
         if m: out.append("T %s %s" % (m[1], m[2])); continue
@@ -34,6 +40,11 @@ def theirs():
         if m: out.append("%s %s" % (m[1], m[2]))
     return out
 a, b = ours(), theirs()
+if early and b:
+    while b and not b[-1].startswith("T "):
+        b.pop()
+    b.pop()          # the last transaction may be cut off
+    a = a[:len(b)]
 if a == b:
     print("LOGDUMP OK lines %d" % len(a)); sys.exit(0)
 for i, (x, y) in enumerate(zip(a, b)):

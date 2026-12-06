@@ -11,7 +11,12 @@ X="${XLOG:-$XFS_HERE/../../target/$host/release/examples/xlog}"
 before="$(sha256sum "$img" | cut -c1-64)"
 cp --sparse=always "$img" "$w/ref.img"
 m="$(mktemp -d "${TMPDIR:-/tmp}/xfsmnt.XXXXXX")"
-sudo mount -o loop "$w/ref.img" "$m" || xfs_die "linux replay mount failed"
+if ! sudo mount -o loop "$w/ref.img" "$m" 2>/dev/null; then
+  # Linux refuses this log: we must refuse it too (never replay what Linux will not).
+  rmdir "$m"; rm -f "$w/ref.img"
+  if r="$("$X" refuses "$img")"; then echo "REFUSED-BOTH linux=mount-failed ours=$r"; exit 0; fi
+  echo "LINUX-REFUSED-WE-ACCEPT"; exit 1
+fi
 for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
 mountpoint -q "$m" && xfs_die "could not unmount replay copy $m"
 rmdir "$m"

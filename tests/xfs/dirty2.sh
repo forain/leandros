@@ -70,12 +70,15 @@ worker() { # worker ID OPS
 }
 PUSH=0; [ $((RANDOM % 2)) = 0 ] && PUSH=1
 if [ "$PUSH" = 1 ]; then # forces log checkpoints at arbitrary points so intents and dones split
-  setsid bash -c 'while :; do xfs_io -f -c "pwrite 0 4096" -c fsync "$1/push" >/dev/null 2>&1; sleep 0.00$((RANDOM%5)); done' _ "$mnt" &
+  pidf="$(mktemp "${TMPDIR:-/tmp}/xfspush.XXXXXX")"
+  bash -c 'echo $$ > "$2"; while :; do xfs_io -f -c "pwrite 0 4096" -c fsync "$1/push" >/dev/null 2>&1; sleep 0.00$((RANDOM%5)); done' _ "$mnt" "$pidf" &
   pusher=$!
 fi
 [ "$WRAP" -gt 0 ] && python3 -I "$XFS_HERE/wrapload.py" "$mnt" "$seed" "$WRAP"
 for id in $(seq 1 "$WORKERS"); do worker "$id" "$OPS" & done
-[ -n "${pusher:-}" ] && { kill -- -"$pusher" 2>/dev/null; wait "$pusher" 2>/dev/null; }
+if [ -n "${pusher:-}" ]; then # stop the pusher and its children, then reap it
+  pkill -9 -P "$pusher" 2>/dev/null; kill -9 "$pusher" 2>/dev/null; wait "$pusher" 2>/dev/null; rm -f "$pidf"
+fi
 wait
 if [ "$SETTLE" = 1 ]; then sleep 4; NOUNLINK=1; for id in 1 2; do worker "$id" 25 & done; wait; fi
 if [ "$SHUT" = 3 ]; then sudo xfs_io -x -c "shutdown" "$mnt" >/dev/null 2>&1

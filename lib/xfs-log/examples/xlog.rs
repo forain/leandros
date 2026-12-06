@@ -38,6 +38,13 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("dump") => dump(&a[2]),
+        Some("refuses") => std::process::exit(match recover_err(&a[2]) {
+            Some(e) => {
+                println!("REFUSED {e}");
+                0
+            }
+            None => 1,
+        }),
         Some("tear") => tear(&a[2], &a[3], a.get(4).map_or(1, |k| k.parse().unwrap())),
         Some("ops") => ops_dump(&a[2], 99),
         Some("cmp") => std::process::exit(cmp(&a[2], &a[3], a[4..].iter().any(|x| x == "-v"), a[4..].iter().any(|x| x == "-x"))),
@@ -167,4 +174,13 @@ fn tear(p: &str, how: &str, k: u32) {
         }
     }
     println!("tear: {how} on record at blk {}", last.blk);
+}
+
+/// Our verdict on an image Linux refuses to mount: Some(error text) when recovery refuses too.
+fn recover_err(p: &str) -> Option<String> {
+    let (d, sb) = open(p);
+    match recover(&d, &sb) {
+        Err(e) => Some(format!("{e:?}")),
+        Ok(_) => None,
+    }
 }
