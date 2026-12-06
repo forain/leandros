@@ -555,8 +555,9 @@ impl<B: EnaBus> Ena<B> {
         self.wr(reg::AENQ_CAPS, AENQ_DEPTH as u32 | (AENQ_ENTRY as u32) << 16);
         // Polled: mask the admin interrupt; MSI-X: vector 0 carries AENQ events.
         self.wr(reg::INTR_MASK, if self.msix_wanted() { 0 } else { INTR_MASK_ADMIN });
-        // Hand the device the whole AENQ.
-        self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32);
+        // The head doorbell is written only after SET_FEATURE AENQ_CONFIG
+        // (ena_com_admin_aenq_enable); real EC2: written here, the device
+        // delivered no event at all.
     }
 
     /// Submit one admin command and wait (polling) for its completion. `cmd`
@@ -754,6 +755,8 @@ impl<B: EnaBus> Ena<B> {
         let mut p = [0u8; 8];
         p[4..8].copy_from_slice(&en.to_le_bytes());
         self.set_feature(feat::AENQ_CONFIG, &p)?;
+        // ena_com_admin_aenq_enable: mark every AENQ entry available.
+        self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32);
 
         // MTU 1500; a device that refuses keeps its default.
         match self.set_mtu(1500) { Ok(()) | Err(Error::Admin { .. }) => {} Err(e) => return Err(e) }

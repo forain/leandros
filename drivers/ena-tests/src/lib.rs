@@ -538,8 +538,8 @@ mod tests {
         assert_eq!(st.reg_writes[1], (reg::DEV_CTL, 0));
         assert!(pos(reg::DEV_CTL) < pos(reg::AQ_BASE_LO));
         assert!(pos(reg::AQ_CAPS) < pos(reg::ACQ_CAPS) && pos(reg::ACQ_CAPS) < pos(reg::AENQ_CAPS));
-        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AENQ_HEAD_DB));
-        assert!(pos(reg::AENQ_HEAD_DB) < pos(reg::AQ_DB));
+        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AQ_DB));
+        assert!(pos(reg::AQ_DB) < pos(reg::AENQ_HEAD_DB)); // ena_com_admin_aenq_enable: after SET_FEATURE AENQ_CONFIG
         assert_eq!(st.intr_mask, INTR_MASK_ADMIN);
         let aenq_db = st.reg_writes.iter().find(|w| w.0 == reg::AENQ_HEAD_DB).unwrap().1;
         assert_eq!(aenq_db, AENQ_DEPTH as u32);
