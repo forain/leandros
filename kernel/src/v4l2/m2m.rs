@@ -364,6 +364,10 @@ fn which(ty: u32) -> Option<(bool, bool)> {
     match ty { T_CAP_MP => Some((false, true)), T_OUT_MP => Some((true, true)), _ => None }
 }
 
+/// Buffer type of a selection ioctl: Linux accepts the single-plane CAPTURE/OUTPUT types on an MPLANE
+/// node here (rpi-ffmpeg's `get_default_selection` always asks with `V4L2_BUF_TYPE_VIDEO_CAPTURE`).
+fn sel_type(ty: u32) -> u32 { match ty { 1 => T_CAP_MP, 2 => T_OUT_MP, t => t } }
+
 /// (plane 0 bytes, plane 1 bytes, planes) of an image of `total` bytes in format `fcc`.
 fn split_planes(fcc: u32, bpl: u32, h: u32, total: u32) -> (u32, u32, u32) {
     if is_mplane(fcc) {
@@ -1137,7 +1141,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let sel = cmd == VIDIOC_G_SELECTION;
             let mut b = [0u8; 64];
             match rd_vec(arg, if sel { 64 } else { 20 }) { Ok(v) => b[..v.len()].copy_from_slice(&v), Err(e) => return e }
-            let Some((out, _)) = which(g32(&b, 0)) else { return EINVAL };
+            let Some((out, _)) = which(sel_type(g32(&b, 0))) else { return EINVAL };
             if out { return EINVAL; }
             let (l, t, w, h);
             if sel {
@@ -1159,7 +1163,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
         }
         VIDIOC_S_SELECTION => {
             let mut b = match rd::<64>(arg) { Ok(b) => b, Err(e) => return e };
-            let Some((out, _)) = which(g32(&b, 0)) else { return EINVAL };
+            let Some((out, _)) = which(sel_type(g32(&b, 0))) else { return EINVAL };
             // Only the COMPOSE rectangle of the CAPTURE queue is settable (the others are read-only).
             if out || g32(&b, 4) != 0x100 { return EINVAL; }
             let flags = g32(&b, 8);

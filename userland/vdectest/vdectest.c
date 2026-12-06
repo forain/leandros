@@ -956,6 +956,9 @@ static void test_selection(void) {
     CHECK(set_fmt(fd, OUTMP, PF_VDT1, 100, 60, &f) == 0, "S_FMT OUTPUT 100x60");
     struct v4l2_selection s;
     CHECK(sel_op(fd, VIDIOC_G_SELECTION, CAPMP, V4L2_SEL_TGT_COMPOSE, 0, 0, 0, 0, 0, &s) == 0 && s.r.width == 100 && s.r.height == 60, "G COMPOSE = visible");
+    // rpi-ffmpeg asks with the single-plane CAPTURE type even on an MPLANE node (Linux accepts it).
+    CHECK(sel_op(fd, VIDIOC_G_SELECTION, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_SEL_TGT_COMPOSE, 0, 0, 0, 0, 0, &s) == 0 && s.r.width == 100 && s.r.height == 60, "G COMPOSE with the single-plane CAPTURE type");
+    CHECK(sel_op(fd, VIDIOC_G_SELECTION, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_SEL_TGT_COMPOSE, 0, 0, 0, 0, 0, &s) < 0 && errno == EINVAL, "G COMPOSE on the single-plane OUTPUT type -> EINVAL");
     CHECK(sel_op(fd, VIDIOC_S_SELECTION, CAPMP, V4L2_SEL_TGT_COMPOSE, 0, 8, 4, 64, 32, &s) == 0
           && s.r.left == 8 && s.r.top == 4 && s.r.width == 64 && s.r.height == 32, "S COMPOSE 8,4 64x32 -> %d,%d %ux%u", s.r.left, s.r.top, s.r.width, s.r.height);
     CHECK(sel_op(fd, VIDIOC_G_SELECTION, CAPMP, V4L2_SEL_TGT_COMPOSE, 0, 0, 0, 0, 0, &s) == 0
