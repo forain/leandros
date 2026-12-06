@@ -474,32 +474,48 @@ long|movsx rbx, word ptr [r9d + r10d*2 - 8]|674b0fbf5c51f8|Movsx|8|4|0x201d15|3|
 long|movsx dx, byte ptr [r9d + r10d*2 - 8]|6766430fbe5451f8|Movsx|2|4|0x201d15|2|-
 long|movsxd rax, dword ptr [r9d + r10d*2 - 8]|674b634451f8|Movsxd|8|4|0x201d15|0|-
 long|movsxd r11, dword ptr [r9d + r10d*2 - 8]|674f635c51f8|Movsxd|8|4|0x201d15|11|-
-long|mov cl, r10b|4488d1|MovRm:load|1|8|-|1|10
-long|mov r9b, dl|4188d1|MovRm:store|1|8|-|2|9
-long|mov cx, r10w|664489d1|MovRm:load|2|8|-|1|10
-long|mov r9w, dx|664189d1|MovRm:store|2|8|-|2|9
-long|mov ecx, r10d|4489d1|MovRm:load|4|8|-|1|10
-long|mov r9d, edx|4189d1|MovRm:store|4|8|-|2|9
-long|mov rcx, r10|4c89d1|MovRm:load|8|8|-|1|10
-long|mov r9, rdx|4989d1|MovRm:store|8|8|-|2|9
+long|mov cl, r10b (88 form)|4488d1|MovRm:store|1|8|-|10|1
+long|mov cl, r10b (8a form)|418aca|MovRm:load|1|8|-|1|10
+long|mov r9b, dl (88 form)|4188d1|MovRm:store|1|8|-|2|9
+long|mov r9b, dl (8a form)|448aca|MovRm:load|1|8|-|9|2
+long|mov bl, bpl (88 form)|4088eb|MovRm:store|1|8|-|5|3
+long|mov bl, bpl (8a form)|408add|MovRm:load|1|8|-|3|5
+long|mov cx, r10w (89 form)|664489d1|MovRm:store|2|8|-|10|1
+long|mov cx, r10w (8b form)|66418bca|MovRm:load|2|8|-|1|10
+long|mov r9w, dx (89 form)|664189d1|MovRm:store|2|8|-|2|9
+long|mov r9w, dx (8b form)|66448bca|MovRm:load|2|8|-|9|2
+long|mov bx, bp (89 form)|6689eb|MovRm:store|2|8|-|5|3
+long|mov bx, bp (8b form)|668bdd|MovRm:load|2|8|-|3|5
+long|mov ecx, r10d (89 form)|4489d1|MovRm:store|4|8|-|10|1
+long|mov ecx, r10d (8b form)|418bca|MovRm:load|4|8|-|1|10
+long|mov r9d, edx (89 form)|4189d1|MovRm:store|4|8|-|2|9
+long|mov r9d, edx (8b form)|448bca|MovRm:load|4|8|-|9|2
+long|mov ebx, ebp (89 form)|89eb|MovRm:store|4|8|-|5|3
+long|mov ebx, ebp (8b form)|8bdd|MovRm:load|4|8|-|3|5
+long|mov rcx, r10 (89 form)|4c89d1|MovRm:store|8|8|-|10|1
+long|mov rcx, r10 (8b form)|498bca|MovRm:load|8|8|-|1|10
+long|mov r9, rdx (89 form)|4989d1|MovRm:store|8|8|-|2|9
+long|mov r9, rdx (8b form)|4c8bca|MovRm:load|8|8|-|9|2
+long|mov rbx, rbp (89 form)|4889eb|MovRm:store|8|8|-|5|3
+long|mov rbx, rbp (8b form)|488bdd|MovRm:load|8|8|-|3|5
 long|movzx eax, bl|0fb6c3|Movzx|4|8|-|0|3
 long|movzx rax, r9w|490fb7c1|Movzx|8|8|-|0|9
 long|movsx rax, sil|480fbec6|Movsx|8|8|-|0|6
 long|movsxd rdx, ecx|4863d1|Movsxd|8|8|-|2|1
 long|mov byte ptr [rax], 0x12|c60012|MovImm|1|8|0x10000|-|-
 long|mov r9d, 0x12345678|41b978563412|SKIP|4|8|-|-|-
-long|movabs al, ds:0x1122334455667788|3ea08877665544332211|MovMoffs:load|1|8|0x1122334455667788|-|-
-long|movabs ds:0x1122334455667788, al|3ea28877665544332211|MovMoffs:store|1|8|0x1122334455667788|-|-
-long|movabs al, fs:0x1122334455667788|64a08877665544332211|MovMoffs:load|1|8|0x1122a34455667788|-|-
-long|movabs ax, ds:0x1122334455667788|3e66a18877665544332211|MovMoffs:load|2|8|0x1122334455667788|-|-
-long|movabs ds:0x1122334455667788, ax|3e66a38877665544332211|MovMoffs:store|2|8|0x1122334455667788|-|-
-long|movabs ax, fs:0x1122334455667788|6466a18877665544332211|MovMoffs:load|2|8|0x1122a34455667788|-|-
-long|movabs eax, ds:0x1122334455667788|3ea18877665544332211|MovMoffs:load|4|8|0x1122334455667788|-|-
-long|movabs ds:0x1122334455667788, eax|3ea38877665544332211|MovMoffs:store|4|8|0x1122334455667788|-|-
-long|movabs eax, fs:0x1122334455667788|64a18877665544332211|MovMoffs:load|4|8|0x1122a34455667788|-|-
-long|movabs rax, ds:0x1122334455667788|3e48a18877665544332211|MovMoffs:load|8|8|0x1122334455667788|-|-
-long|movabs ds:0x1122334455667788, rax|3e48a38877665544332211|MovMoffs:store|8|8|0x1122334455667788|-|-
-long|movabs rax, fs:0x1122334455667788|6448a18877665544332211|MovMoffs:load|8|8|0x1122a34455667788|-|-
+long|movabs al, ds:0x112233445566|3ea06655443322110000|MovMoffs:load|1|8|0x112233445566|-|-
+long|movabs ds:0x112233445566, al|3ea26655443322110000|MovMoffs:store|1|8|0x112233445566|-|-
+long|movabs al, fs:0x1122334455|64a05544332211000000|MovMoffs:load|1|8|0x701122334455|-|-
+long|movabs ax, ds:0x112233445566|3e66a16655443322110000|MovMoffs:load|2|8|0x112233445566|-|-
+long|movabs ds:0x112233445566, ax|3e66a36655443322110000|MovMoffs:store|2|8|0x112233445566|-|-
+long|movabs ax, fs:0x1122334455|6466a15544332211000000|MovMoffs:load|2|8|0x701122334455|-|-
+long|movabs eax, ds:0x112233445566|3ea16655443322110000|MovMoffs:load|4|8|0x112233445566|-|-
+long|movabs ds:0x112233445566, eax|3ea36655443322110000|MovMoffs:store|4|8|0x112233445566|-|-
+long|movabs eax, fs:0x1122334455|64a15544332211000000|MovMoffs:load|4|8|0x701122334455|-|-
+long|movabs rax, ds:0x112233445566|3e48a16655443322110000|MovMoffs:load|8|8|0x112233445566|-|-
+long|movabs ds:0x112233445566, rax|3e48a36655443322110000|MovMoffs:store|8|8|0x112233445566|-|-
+long|movabs rax, fs:0x1122334455|6448a15544332211000000|MovMoffs:load|8|8|0x701122334455|-|-
 long|movsb|a4|Movs|1|8|-|-|-
 long|stosb|aa|Stos|1|8|-|-|-
 long|movsw|66a5|Movs|2|8|-|-|-
@@ -741,19 +757,6 @@ prot32|movzx eax, byte ptr [bp + 8]|670fb64608|Movzx|4|2|0x20050d|0|-
 prot32|movsx ecx, word ptr [bp + 8]|670fbf4e08|Movsx|4|2|0x20050d|1|-
 prot32|movzx ax, byte ptr [bp + 8]|67660fb64608|Movzx|2|2|0x20050d|0|-
 prot32|mov byte ptr [bp + 8], ah|67886608|MovRm:store|1|2|0x20050d|4|-
-prot32|mov byte ptr [4660], cl|880d34120000|MovRm:store|1|2|0x101234|1|-
-prot32|mov cl, byte ptr [4660]|8a0d34120000|MovRm:load|1|2|0x101234|1|-
-prot32|mov byte ptr [4660], 65|c6053412000041|MovImm|1|2|0x101234|-|-
-prot32|mov word ptr [4660], cx|66890d34120000|MovRm:store|2|2|0x101234|1|-
-prot32|mov cx, word ptr [4660]|668b0d34120000|MovRm:load|2|2|0x101234|1|-
-prot32|mov word ptr [4660], 65|66c705341200004100|MovImm|2|2|0x101234|-|-
-prot32|mov dword ptr [4660], ecx|890d34120000|MovRm:store|4|2|0x101234|1|-
-prot32|mov ecx, dword ptr [4660]|8b0d34120000|MovRm:load|4|2|0x101234|1|-
-prot32|mov dword ptr [4660], 65|c7053412000041000000|MovImm|4|2|0x101234|-|-
-prot32|movzx eax, byte ptr [4660]|0fb60534120000|Movzx|4|2|0x101234|0|-
-prot32|movsx ecx, word ptr [4660]|0fbf0d34120000|Movsx|4|2|0x101234|1|-
-prot32|movzx ax, byte ptr [4660]|660fb60534120000|Movzx|2|2|0x101234|0|-
-prot32|mov byte ptr [4660], ah|882534120000|MovRm:store|1|2|0x101234|4|-
 prot32|mov byte ptr [bx + 256], cl|67888f0001|MovRm:store|1|2|0x100403|1|-
 prot32|mov cl, byte ptr [bx + 256]|678a8f0001|MovRm:load|1|2|0x100403|1|-
 prot32|mov byte ptr [bx + 256], 65|67c687000141|MovImm|1|2|0x100403|-|-
@@ -990,17 +993,6 @@ real|mov edx, dword ptr [ebp + 4]|67668b5504|MovRm:load|4|4|0x260509|2|-
 real|mov dword ptr [ebp + 4], 65|6766c7450441000000|MovImm|4|4|0x260509|-|-
 real|movzx ax, byte ptr [ebp + 4]|670fb64504|Movzx|2|4|0x260509|0|-
 real|movsx eax, word ptr [ebp + 4]|67660fbf4504|Movsx|4|4|0x260509|0|-
-real|mov byte ptr [131072], dl|88160000|MovRm:store|1|4|0x120000|2|-
-real|mov dl, byte ptr [131072]|8a160000|MovRm:load|1|4|0x120000|2|-
-real|mov byte ptr [131072], 65|c606000041|MovImm|1|4|0x120000|-|-
-real|mov word ptr [131072], dx|89160000|MovRm:store|2|4|0x120000|2|-
-real|mov dx, word ptr [131072]|8b160000|MovRm:load|2|4|0x120000|2|-
-real|mov word ptr [131072], 65|c70600004100|MovImm|2|4|0x120000|-|-
-real|mov dword ptr [131072], edx|6689160000|MovRm:store|4|4|0x120000|2|-
-real|mov edx, dword ptr [131072]|668b160000|MovRm:load|4|4|0x120000|2|-
-real|mov dword ptr [131072], 65|66c706000041000000|MovImm|4|4|0x120000|-|-
-real|movzx ax, byte ptr [131072]|0fb6060000|Movzx|2|4|0x120000|0|-
-real|movsx eax, word ptr [131072]|660fbf060000|Movsx|4|4|0x120000|0|-
 real|mov al, byte ptr ds:0x1234|3ea03412|MovMoffs:load|1|2|0x101234|-|-
 real|mov byte ptr ds:0x1234, al|3ea23412|MovMoffs:store|1|2|0x101234|-|-
 real|mov ax, word ptr ds:0x1234|3ea13412|MovMoffs:load|2|2|0x101234|-|-

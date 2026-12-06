@@ -163,13 +163,7 @@ fn svmgold_emulated_instruction_bytes() {
             Err(x) => missing.push((b.clone(), *cnt, x)),
         }
     }
-    // Known gaps (svm.md D4: "added only when svmgold traces show them"): the guest ran TEST r/m,imm (f6/f7 /0) and
-    // CMP r/m,r (39) on MMIO 3 times each in 83k exits. They need flag computation and are left as a follow-up; any
-    // other gap, or a growth of these, fails here.
-    let known: [&[u8]; 3] = [&[0xf7, 0x43, 0x04, 1, 0, 0, 0], &[0xf6, 0x43, 0x14, 8], &[0x66, 0x39, 0x43, 0x1a]];
-    for (b, cnt, x) in &missing {
-        assert!(known.contains(&b.as_slice()) && *cnt <= 3 && *x == DecErr::Unsupported, "unexpected D4 gap {b:02x?} x{cnt}: {x:?}");
-    }
+    assert!(missing.is_empty(), "D4 gaps in the golden traces: {missing:02x?}");
     assert!(covered * 10_000 >= total * 9_990, "covered {covered}/{total}");
 }
 

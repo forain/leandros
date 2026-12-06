@@ -1,6 +1,7 @@
 //! Minimal x86 instruction emulator for MMIO / string-PIO exits (svm.md D4). Table-free decoder for exactly:
 //! MOV 88/89/8A/8B/C6/C7/A0-A3, MOVZX 0F B6/B7, MOVSX 0F BE/BF, MOVSXD 63, MOVS A4/A5, STOS AA/AB, INS 6C/6D,
-//! OUTS 6E/6F (all with REP). All legacy prefixes, REX, 16/32/64-bit modes, 16/32/64-bit addressing, RIP-relative.
+//! OUTS 6E/6F (all with REP), and the flag-only compares CMP 38-3B / 80,81,83 /7 and TEST 84/85 / F6,F7 /0 (r/m forms:
+//! RFLAGS CF PF AF ZF SF OF are computed, nothing is written back; the guests' MMIO accesses do `test [mem], imm`). All legacy prefixes, REX, 16/32/64-bit modes, 16/32/64-bit addressing, RIP-relative.
 //! Anything else decodes to [`DecErr::Unsupported`] (the caller logs the bytes and injects #UD / fails the exit).
 //!
 //! Pure. Memory goes through [`Env`], which translates and classifies (RAM vs MMIO). An access that must leave the
@@ -25,7 +26,15 @@ pub const RBP: usize = 5;
 pub const RSI: usize = 6;
 pub const RDI: usize = 7;
 
+pub const RFLAGS_CF: u64 = 1;
+pub const RFLAGS_PF: u64 = 1 << 2;
+pub const RFLAGS_AF: u64 = 1 << 4;
+pub const RFLAGS_ZF: u64 = 1 << 6;
+pub const RFLAGS_SF: u64 = 1 << 7;
 pub const RFLAGS_DF: u64 = 1 << 10;
+pub const RFLAGS_OF: u64 = 1 << 11;
+/// The six arithmetic status flags.
+pub const RFLAGS_ARITH: u64 = RFLAGS_CF | RFLAGS_PF | RFLAGS_AF | RFLAGS_ZF | RFLAGS_SF | RFLAGS_OF;
 /// Iterations of one REP string op per [`Emul::run`] before it yields [`Outcome::Restart`].
 pub const REP_BATCH: u32 = 1024;
 
@@ -143,6 +152,14 @@ pub enum Kind {
     Stos,
     Ins,
     Outs,
+    /// 38/39 (`rm_dest`: flags of r/m - reg) and 3A/3B (reg - r/m).
+    CmpRm { rm_dest: bool },
+    /// 80/81/83 /7: flags of r/m - imm.
+    CmpImm,
+    /// 84/85: flags of r/m & reg.
+    TestRm,
+    /// F6/F7 /0 (and the /1 alias): flags of r/m & imm.
+    TestImm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +314,34 @@ impl Insn {
                 i.kind = Kind::MovRm { store: op == 0x89 };
                 want_modrm = true;
             }
+            0x38..=0x3b => {
+                i.kind = Kind::CmpRm { rm_dest: op < 0x3a };
+                if op & 1 == 0 {
+                    opsz = 1;
+                }
+                want_modrm = true;
+            }
+            0x84 | 0x85 => {
+                i.kind = Kind::TestRm;
+                if op == 0x84 {
+                    opsz = 1;
+                }
+                want_modrm = true;
+            }
+            0x80 | 0x81 | 0x83 => {
+                i.kind = Kind::CmpImm;
+                if op == 0x80 {
+                    opsz = 1;
+                }
+                want_modrm = true;
+            }
+            0xf6 | 0xf7 => {
+                i.kind = Kind::TestImm;
+                if op == 0xf6 {
+                    opsz = 1;
+                }
+                want_modrm = true;
+            }
             0xc6 | 0xc7 => {
                 i.kind = Kind::MovImm;
                 if op == 0xc6 {
@@ -354,6 +399,12 @@ impl Insn {
             if matches!(i.kind, Kind::MovImm) && (m >> 3) & 7 != 0 {
                 return Err(DecErr::Unsupported); // C6/C7 /1-7 (XABORT/XBEGIN at F8 included)
             }
+            let ext = (m >> 3) & 7;
+            match i.kind {
+                Kind::CmpImm if ext != 7 => return Err(DecErr::Unsupported), // ADD/OR/ADC/SBB/AND/SUB/XOR
+                Kind::TestImm if ext > 1 => return Err(DecErr::Unsupported), // NOT/NEG/MUL/IMUL/DIV/IDIV
+                _ => {}
+            }
             if md != 3 {
                 if adsz == 2 {
                     decode_ea16(&mut c, &mut i, md, m & 7)?;
@@ -364,6 +415,17 @@ impl Insn {
         }
         if i.kind == Kind::MovImm {
             let n = if opsz == 1 {
+                1
+            } else if opsz == 2 {
+                2
+            } else {
+                4
+            };
+            i.imm = c.sint(n)? as u64;
+        }
+        if matches!(i.kind, Kind::CmpImm | Kind::TestImm) {
+            // 83 takes a sign-extended imm8; the others imm8 / imm16 / imm32 (sign-extended for 64-bit operands)
+            let n = if op == 0x83 || opsz == 1 {
                 1
             } else if opsz == 2 {
                 2
@@ -457,6 +519,8 @@ enum Pend {
     InsPort,
     /// OUTS memory read done; write the port next.
     OutsMem,
+    /// Read completion for a compare / test: compute the flags.
+    Flags,
     /// The access finished; step / retire.
     Retire,
 }
@@ -580,6 +644,10 @@ impl Emul {
                 self.load_complete(r, data);
                 None
             }
+            Pend::Flags => {
+                self.flags_complete(r, data);
+                None
+            }
             Pend::Retire => None,
             Pend::MovsSrc | Pend::InsPort => match self.lin(r, ES, r.gpr[RDI]) {
                 Ok(dst) => self.put(env, dst, data & mask(i.opsz)),
@@ -627,6 +695,42 @@ impl Emul {
             _ => (i.modrm.unwrap().reg, data & mask(i.opsz)),
         };
         set_reg(r, dst, i.opsz, i.rex, v);
+    }
+
+    /// Compute RFLAGS for a compare / test given the r/m operand value (the other operand is a register or imm).
+    fn flags_complete(&self, r: &mut Regs, rmval: u64) {
+        let i = self.insn;
+        let sz = i.opsz;
+        let m = i.modrm.unwrap();
+        let regv = get_reg(r, m.reg, sz, i.rex);
+        let rm = rmval & mask(sz);
+        let imm = i.imm & mask(sz);
+        let (a, b, sub) = match i.kind {
+            Kind::CmpRm { rm_dest: true } => (rm, regv, true),
+            Kind::CmpRm { rm_dest: false } => (regv, rm, true),
+            Kind::CmpImm => (rm, imm, true),
+            Kind::TestRm => (rm, regv, false),
+            _ => (rm, imm, false),
+        };
+        let msb = 1u64 << (8 * sz as u32 - 1);
+        let (res, cf, af, of);
+        if sub {
+            res = a.wrapping_sub(b) & mask(sz);
+            cf = a < b;
+            af = (a ^ b ^ res) & 0x10 != 0;
+            of = (a ^ b) & (a ^ res) & msb != 0;
+        } else {
+            res = a & b;
+            (cf, af, of) = (false, false, false);
+        }
+        let mut f = 0u64;
+        f |= cf as u64 * RFLAGS_CF;
+        f |= ((res as u8).count_ones() & 1 == 0) as u64 * RFLAGS_PF;
+        f |= af as u64 * RFLAGS_AF;
+        f |= (res == 0) as u64 * RFLAGS_ZF;
+        f |= (res & msb != 0) as u64 * RFLAGS_SF;
+        f |= of as u64 * RFLAGS_OF;
+        r.rflags = (r.rflags & !RFLAGS_ARITH) | f;
     }
 
     /// Memory write; `None` = done, `Some` = I/O or exception.
@@ -703,6 +807,22 @@ impl Emul {
                     }
                 };
                 self.load_complete(r, v);
+                None
+            }
+            Kind::CmpRm { .. } | Kind::CmpImm | Kind::TestRm | Kind::TestImm => {
+                let v = if regform {
+                    get_reg(r, m.unwrap().rm, i.opsz, i.rex)
+                } else {
+                    let l = match self.mem_lin(r) {
+                        Ok(l) => l,
+                        Err(e) => return Some(Outcome::Exception(e)),
+                    };
+                    match self.get(env, l, i.opsz, Pend::Flags) {
+                        Ok(v) => v,
+                        Err(o) => return Some(o),
+                    }
+                };
+                self.flags_complete(r, v);
                 None
             }
             Kind::Movs => {
