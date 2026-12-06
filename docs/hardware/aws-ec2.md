@@ -1,16 +1,37 @@
 # AWS EC2
 
-Status: **image and AMI tooling, plus the EC2-specific kernel pieces, all verified in QEMU or against a
-mock device only; no real EC2 instance has been booted yet** (the gated real-instance runs need AWS
-credentials and explicit approval). Done: the disk image boots as a plain UEFI NVMe disk on both
-architectures; Amazon EBS NVMe quirks; the ENA network driver with LLQ and MSI-X (mock device);
-Nitro x86_64 timing without a PIT (PIT-absent detection, kvmclock-derived TSC rate, APIC timer
-calibration, the `nitrox86` suite); ACPI-only aarch64 boot (`acpi=force`, `a64acpitest`); aarch64
-MSI/MSI-X through the GICv3 ITS; and IMDSv2 first-boot setup (`ec2init`, see
-[programs.md](../userland/programs.md#ec2init-ec2-first-boot)). Still open: proof of the ENA/LLQ
-register layouts on a real instance (they were written from the public headers, and the mock encodes
-the same reading), real EBS verification (QEMU cannot set the EBS model string), and PCI segments
-other than the first ECAM one. The design is in `orch/designs/design-ec2.md`.
+Status: **booted on real EC2, both architectures (2026-12-06, lane ec2real; t3a.nano x86_64 and t4g.nano
+aarch64, us-east-1).** Proven on real instances: the UEFI disk image boots (Limine), the Amazon EBS NVMe root
+mounts read-write (`Amazon Elastic Block Store`, 48-bit DMA / 300 s quirks applied, `xvda` name decoded), the
+ENA device (`1d0f:ec20`, device version 0.10) comes up with MSI-X (x86_64), DHCP lease, IMDSv2 `ec2init`
+(key for root and the login user, hostname `ip-<addr>`), ssh in, `nettest` 29/0 on x86_64, AENQ keep-alives
+every second, no drift of the guest clock against the host over 60+ s on both architectures. The ENA
+register, admin queue, CREATE_CQ/CREATE_SQ and AENQ layouts held; the first real run found two bugs (below).
+Still open: LLQ (the t3a and t4g nano types do not offer it, see below), aarch64 ITS MSI-X delivery on
+Graviton (no interrupt arrived: polled completions carry the traffic), real EBS beyond the first
+instance, and PCI segments other than the first ECAM one. The design is in `orch/designs/design-ec2.md`.
+
+## Real-instance results and ENA findings (2026-12-06)
+
+* `GET_FEATURE` answers are in the completion entry (`struct ena_admin_get_feat_resp`, the union at +8),
+  not in a control buffer: the first boot read all zeros (max MTU 0, depth 2/2, MAC 00:00:00:00:00:00, no
+  AENQ groups) because the driver and its mock both assumed a control buffer. Fixed in `ena_hw.rs`.
+* The AENQ head doorbell must be written after `SET_FEATURE AENQ_CONFIG`
+  (`ena_com_admin_aenq_enable` in Linux `drivers/net/ethernet/amazon/ena/ena_com.c`) and then counts from
+  `q_depth`; written early the device posted no event, so every 6 s the keep-alive watchdog reset the device.
+  Fixed; keep-alives now arrive (about 1 per second). `ena.keepalive=0` disables the reset, and a
+  keep-alive timeout logs the raw AENQ words and registers (`aenq diag:`).
+* Confirmed against the Linux headers (`ena_regs_defs.h`, `ena_admin_defs.h`, `ena_eth_io_defs.h`): all BAR0
+  register offsets, the admin command and completion headers, CREATE_CQ / CREATE_SQ command and response
+  fields, the AENQ entry and the device attribute and max-queue descriptors.
+* Instance types: nano is enough on both architectures (the root is 8.5 GiB sparse; boot to login in
+  about 10 s, ssh at about 15 s).
+* LLQ: `GET_FEATURE LLQ` is refused on t3a.nano and t4g.nano (`LLQ not offered; host placement`), so the
+  LLQ entry layouts are still unexercised on real hardware; they need a type that offers it (6th gen and
+  newer x86, most Graviton sizes).
+* aarch64 (t4g.nano): ACPI-only boot works (MCFG ECAM, PSCI over HVC, GICv3 + ITS found, PL011 console as
+  seen in the get-console-output), ENA works polled. The ITS MSI-X vectors are allocated but
+  `/proc/net/nic` `irqs_*` stay 0.
 
 ## Building the image
 
@@ -50,6 +71,10 @@ instance, IMDSv2 required, needs `EC2_MAX_MINUTES`, `EC2_KEY_NAME`, `EC2_SG_ID`)
 (`get-console-output`) and `teardown` (terminate, deregister, delete snapshot).
 Instance types must be Nitro (`t3`, `m5`, `c6i`, `t4g`, `m7g`...); `t2`/`m4`/`c4` are Xen and
 use neither NVMe nor ENA.
+
+Everything `ec2-ami.sh` creates (snapshot, image, instance, volumes, spot request) is tagged
+`Project=leandros-test`, and `teardown` only touches resources carrying that tag (the account may hold
+unrelated instances and images). The default instance types are `t3a.nano` / `t4g.nano`.
 
 ## What you must provide for a real run
 
@@ -97,11 +122,12 @@ interrupt cannot hang I/O. The boot log shows `MSI-X vector 0 -> IDT vector ...`
 statistics print `MSI-X interrupts since boot`. Test: `python3 .claude/skills/run-leandros/nvmemsixtest.py`
 (QEMU `-device nvme`, x86_64).
 
-**Caveat: unproven on real hardware.** There is no QEMU ENA model. The register, admin command,
+**Caveat: only the non-LLQ path is proven on real hardware.** There is no QEMU ENA model. The register, admin command,
 descriptor and LLQ entry layouts (including the meta descriptor, the header-length field and the
 SET_FEATURE LLQ body) were written from memory of the public Linux/DPDK ENA headers, and the mock
-device in `drivers/ena-tests` encodes the same reading, so a misreading passes the tests. A real EC2
-instance (gate G1) is the only proof.
+device in `drivers/ena-tests` encodes the same reading, so a misreading passes the tests. The first real
+instance (2026-12-06) proved the register, admin and queue-creation layouts (see above) after two fixes;
+the LLQ entry layout and the SET_FEATURE LLQ body are still unchecked.
 
 Without a working ENA an instance has no network: use `get-console-output` or the EC2 Serial
 Console to observe it.
