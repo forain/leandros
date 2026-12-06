@@ -299,9 +299,18 @@ static LPIS: [LpiSlot; NUM_LPIS] = [const { LpiSlot {
     handler: AtomicUsize::new(0), ctx: AtomicUsize::new(0), count: AtomicU64::new(0),
 } }; NUM_LPIS];
 
+/// DeviceID sweep diagnostic (`its.sweep=1`): LPIs `STRAY_BASE + devid*2 + event`
+/// belong to no driver; the ITS maps them for a range of DeviceIDs so the one a
+/// device's MSI really arrives as shows up in `/proc/interrupts` as `ITS-SWEEP`.
+pub const STRAY_BASE: u32 = LPI_BASE + 1024;
+const STRAY_N: usize = 512;
+static STRAY: [AtomicU32; STRAY_N] = [const { AtomicU32::new(0) }; STRAY_N];
+
 /// Deliver an LPI to its handler. False if nobody owns it.
 pub fn dispatch_lpi(id: u32) -> bool {
     let i = id.wrapping_sub(LPI_BASE) as usize;
+    let sw = id.wrapping_sub(STRAY_BASE) as usize;
+    if sw < STRAY_N { STRAY[sw].fetch_add(1, Ordering::Relaxed); return true; }
     if i >= NUM_LPIS { return false; }
     let l = &LPIS[i];
     let h = l.handler.load(Ordering::Acquire);
@@ -341,6 +350,12 @@ pub extern "C" fn drivers_irq_report(buf: *mut u8, cap: usize) -> usize {
     for (i, l) in LPIS.iter().enumerate() {
         if l.handler.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(w, "{:>5}: {:>10}  ITS-MSI", LPI_BASE as usize + i, l.count.load(Ordering::Relaxed));
+        }
+    }
+    for (i, c) in STRAY.iter().enumerate() {
+        let n = c.load(Ordering::Relaxed);
+        if n != 0 {
+            let _ = writeln!(w, "{:>5}: {:>10}  ITS-SWEEP devid={:#x} event={}", STRAY_BASE as usize + i, n, i / 2, i % 2);
         }
     }
     for (v, s) in VECTORS.iter().enumerate() {

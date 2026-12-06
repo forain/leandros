@@ -63,6 +63,8 @@ const MAX_DEVS: usize = 16;
 /// EventIDs per device (the ITT is sized for this many).
 const EVENTS_PER_DEV: u32 = 32;
 const LPI_PRIORITY: u8 = 0xA0;
+/// First sweep-diagnostic LPI (`drivers::irq::STRAY_BASE`).
+const SWEEP_BASE: u32 = LPI_BASE + 1024;
 
 const MAX_ITS: usize = 4;
 const MAX_MAP: usize = 8;
@@ -347,6 +349,39 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     say(" collection 0 -> redistributor RDbase="); hex(rdbase as usize); say("\n");
     selftest();
     true
+}
+
+/// Diagnostic (`its.sweep=1`): map EventIDs 0 and 1 of DeviceIDs
+/// `first..first+n` to LPIs `STRAY_BASE + (devid-first)*2 + event` (counted by
+/// `drivers::irq`, owned by no driver). If a device's MSI arrives under a
+/// DeviceID other than the one the IORT says, one of these fires.
+pub fn sweep(first: u32, n: u32) {
+    let mut g = ST.lock();
+    let Some(st) = g.as_mut() else { return };
+    let mut done = 0u32;
+    for d in first..first + n {
+        if d > st.devid_max { break; }
+        let Some((itt_pa, _)) = alloc_zeroed(0) else { break };
+        let mut ok = unsafe { cmd_mapd(st, d, itt_pa, 4, true) };
+        for ev in 0..2u32 {
+            let lpi = SWEEP_BASE + (d - first) * 2 + ev;
+            if !ok { break; }
+            ok = unsafe { cmd_mapti(st, d, ev, lpi) };
+            if ok {
+                unsafe {
+                    let c = st.conf + (lpi - LPI_BASE) as usize;
+                    (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2 | 1);
+                    clean(c, 1);
+                    ok = cmd_inv(st, d, ev);
+                }
+            }
+        }
+        if !ok { break; }
+        done += 1;
+    }
+    let _ = unsafe { cmd_sync(st) };
+    say("[ITS] sweep: devids "); hex(first as usize); say("+"); hex(done as usize);
+    say(" mapped, LPIs "); hex(SWEEP_BASE as usize); say("..\n");
 }
 
 /// ICC_HPPIR1_EL1: highest priority pending Group 1 INTID.
