@@ -38,7 +38,7 @@ nftables
 tzdata
 # Desktop input/GL userland that used to be cross-built (ports/input-stack, ports/gl-stack/build-kmscube.sh):
 # libinput's libevdev/mtdev/pixman/libxkbcommon/libdisplay-info (+ XKB data, libinput quirks) and kmscube.
-# libdrm and Mesa's EGL/GLES/gbm are held (ours); libudev/libseat are the LeandrOS shims.
+# libdrm is held (ours); libudev/libseat are the LeandrOS shims. Mesa comes from the mesa-leandros APKs below.
 libxkbcommon
 xkeyboard-config
 libinput-libs
@@ -53,3 +53,14 @@ e2fsprogs-leandros
 e2fsprogs-leandros-libs
 e2fsprogs-leandros-extra
 v4l-utils
+# Mesa (forain/leandros-apk, repository `leandros`): megadriver libgallium (zink, virgl, softpipe + v3d or iris), EGL/GLES/gbm, the
+# Venus ICD, drirc.d defaults. Provides Alpine's mesa-* names; listing ours here is the resolver's tie-breaker (mesa-gl stays held).
+# Per-arch Vulkan ICDs are in world.<arch>. libvulkan.so.1 (zink dlopen) and libzstd come from Alpine.
+mesa-leandros
+mesa-leandros-dri-gallium
+mesa-leandros-egl
+mesa-leandros-gles
+mesa-leandros-gbm
+mesa-leandros-vulkan-virtio
+vulkan-loader
+zstd-libs

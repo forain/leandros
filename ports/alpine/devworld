@@ -9,3 +9,6 @@ libevdev-dev
 mtdev-dev
 pixman-dev
 libdisplay-info-dev
+mesa-leandros-dev
+vulkan-headers
+vulkan-loader-dev

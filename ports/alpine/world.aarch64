@@ -3,3 +3,5 @@
 # (libavcodec.so.63 family: Firefox's `ffmpeg-libavcodec` dependency resolves to it), -tools gives /usr/bin/ffmpeg, ffprobe.
 rpi-ffmpeg9-libs
 rpi-ffmpeg9-tools
+# Mesa v3dv (Raspberry Pi 5 V3D Vulkan)
+mesa-leandros-vulkan-broadcom

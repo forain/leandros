@@ -278,8 +278,9 @@ serial, and `start-cosmic-leandros` exits 78. The serial login is unaffected,
 so **`driver.py start` without `--venus` is the headless-test path** (plain
 virtio-gpu, no greeter burning CPU). softpipe is explicit opt-in only:
 `touch /etc/leandros/allow-software-render` (or `LEANDROS_RENDERER=software`).
-The Mesa ship-set comes from `ports/mesa/build-gpu-stack.sh <arch>`
-(→ `leandros-artifacts/m3-gl-stack/gpu-stage-<arch>`); mkfs warns if it is absent.
+The Mesa ship-set is the `mesa-leandros-*` APKs of the Alpine lock (`ports/alpine/world*`, built by
+forain/leandros-apk); mkfs refuses an image whose lock lacks libgallium. /bin/gpuprobe, es31test and vkprobe are
+cross-built by `ports/gputests/build.sh <arch>`.
 
 ## Build
 
