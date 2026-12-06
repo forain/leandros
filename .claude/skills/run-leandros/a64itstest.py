@@ -87,7 +87,7 @@ def main(argv):
                   f"-drive if=none,id=nvm0,format=raw,file={nvme} -device nvme,drive=nvm0,serial=a64its")
     try:
         # ── boot 1: ITS on
-        b = boot("on", "nvme.msix=1 its.sweep=1", nvme_extra)
+        b = boot("on", "nvme.msix=1 its.sweep=1 its.lab=1", nvme_extra)
         if b is None:
             return 1
         driver, env, scale, ok = b

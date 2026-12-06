@@ -347,9 +347,19 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     READY.store(true, Ordering::Release);
     say("[ITS] ready: LPIs "); hex(LPI_BASE as usize); say("+"); hex(LPI_COUNT);
     say(" collection 0 -> redistributor RDbase="); hex(rdbase as usize); say("\n");
-    selftest();
+    let ok = selftest();
+    if !ok && !DIAG.load(Ordering::Relaxed) {
+        say("[ITS] selftest failed: ITS not used (interrupts would never arrive; drivers poll). gic.its.force=1 keeps it\n");
+        quiesce();
+        return false;
+    }
     true
 }
+
+/// Diagnostic mode (`ec2=1`, `its.lab=1`, `gic.its.force=1`): keep the ITS
+/// enabled even when its INT selftest fails.
+static DIAG: AtomicBool = AtomicBool::new(false);
+pub fn set_diag(on: bool) { DIAG.store(on, Ordering::Relaxed); }
 
 /// Diagnostic (`its.sweep=1`): map EventIDs 0 and 1 of DeviceIDs
 /// `first..first+n` to LPIs `STRAY_BASE + (devid-first)*2 + event` (counted by
@@ -391,67 +401,117 @@ unsafe fn hppir1() -> u32 {
     (v & 0xFF_FFFF) as u32
 }
 
-/// ITS selftest: map a scratch device/event to the last LPI, raise it with
-/// the INT command (no PCI device involved) and see whether the CPU
-/// interface reports it as the highest priority pending interrupt. Separates
+/// Park / restore this redistributor's SGI+PPI enables (the virtual timer PPI
+/// is usually pending and outranks a test LPI in HPPIR).
+unsafe fn park_ppis() -> u32 {
+    let rd = LPI_RD.load(Ordering::Acquire);
+    let sgi = rd + 0x1_0000;
+    let en0 = gicr_r32(sgi, 0x100);
+    gicr_w32(sgi, 0x180, 0xFFFF_FFFF);
+    gic::gicr_wait_rwp(rd);
+    en0
+}
+unsafe fn unpark_ppis(en0: u32) {
+    let rd = LPI_RD.load(Ordering::Acquire);
+    gicr_w32(rd + 0x1_0000, 0x100, en0);
+    gic::gicr_wait_rwp(rd);
+}
+
+/// One INT probe: map (devid, event) -> `lpi` in collection `icid`, enable the
+/// LPI with `prio`, invalidate (`inv`: 0 = INV, 1 = INVALL, 2 = nothing), raise
+/// it with the INT command and report whether it shows up in ICC_HPPIR1_EL1.
+/// PPIs must be parked and IRQs masked by the caller.
+unsafe fn probe(st: &mut State, devid: u32, event: u32, lpi: u32, prio: u8, inv: u8, icid: u64, spins: u32) -> bool {
+    let bytes = (EVENTS_PER_DEV as usize * st.itt_esz).max(256);
+    let Some((itt_pa, _)) = alloc_zeroed(order_for(bytes)) else { return false };
+    let idx = (lpi - LPI_BASE) as usize;
+    if icid != 0 { let rd = st.rdbase; let _ = submit(st, [0x09, 0, icid | (rd << 16) | (1u64 << 63), 0]); }
+    let mut ok = cmd_mapd(st, devid, itt_pa, 4, true) && cmd_sync(st)
+        && submit(st, [0x0A | ((devid as u64) << 32), event as u64 | ((lpi as u64) << 32), icid, 0]);
+    let c = st.conf + idx;
+    (c as *mut u8).write_volatile((prio & 0xFC) | 2 | 1);
+    clean(c, 1);
+    if ok {
+        ok = match inv {
+            0 => cmd_inv(st, devid, event),
+            1 => submit(st, [0x0D, 0, icid, 0]),
+            _ => true,
+        } && cmd_sync(st);
+    }
+    let mut seen = 0u32;
+    if ok {
+        ok = submit(st, [0x03 | ((devid as u64) << 32), event as u64, 0, 0]) && cmd_sync(st);
+        for _ in 0..spins {
+            core::arch::asm!("isb", options(nomem, nostack));
+            seen = hppir1();
+            if seen == lpi { break; }
+        }
+    }
+    let _ = submit(st, [0x04 | ((devid as u64) << 32), event as u64, 0, 0]); // CLEAR
+    (c as *mut u8).write_volatile((prio & 0xFC) | 2);
+    clean(c, 1);
+    let _ = cmd_inv(st, devid, event);
+    let _ = cmd_discard(st, devid, event);
+    let _ = cmd_mapd(st, devid, itt_pa, 4, false);
+    if icid != 0 { let rd = st.rdbase; let _ = submit(st, [0x09, 0, icid | (rd << 16), 0]); }
+    let _ = cmd_sync(st);
+    mm::buddy::free(itt_pa, order_for(bytes));
+    ok && seen == lpi
+}
+
+/// ITS selftest: raise a scratch LPI with the INT command (no PCI device
+/// involved) and see whether the CPU interface reports it. Separates
 /// "ITS -> redistributor -> CPU" (this test) from "device -> ITS" (DeviceID,
-/// doorbell address). IRQs stay masked so the LPI is observed, not taken.
-fn selftest() {
+/// doorbell address). Returns true when the LPI arrived.
+fn selftest() -> bool {
+    let mut g = ST.lock();
+    let Some(st) = g.as_mut() else { return false };
+    let devid = st.devid_max;
+    let lpi = LPI_BASE + (LPI_COUNT - 1) as u32;
+    let daif: u64;
+    let ok;
+    unsafe {
+        core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+        core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+        let en0 = park_ppis();
+        ok = probe(st, devid, 0, lpi, LPI_PRIORITY, 0, 0, 4_000_000);
+        unpark_ppis(en0);
+        say("[ITS] selftest: INT devid="); hex(devid as usize); say(" lpi="); hex(lpi as usize);
+        say(if ok { " -> ITS selftest: LPI delivered\n" } else { " -> ITS selftest: LPI NOT delivered\n" });
+        if daif & 0x80 == 0 { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)); }
+    }
+    ok
+}
+
+/// Diagnostic matrix (`its.lab=1`): INT probes over DeviceID, EventID, LPI,
+/// priority, invalidation style and collection, one line per variant. Used to
+/// find which parameter the emulated ITS on Graviton honours.
+pub fn lab() {
     let mut g = ST.lock();
     let Some(st) = g.as_mut() else { return };
-    let devid = st.devid_max;
-    let idx = LPI_COUNT - 1;
-    let lpi = LPI_BASE + idx as u32;
-    let bytes = (EVENTS_PER_DEV as usize * st.itt_esz).max(256);
-    let Some((itt_pa, _)) = alloc_zeroed(order_for(bytes)) else { return };
     let daif: u64;
     unsafe {
         core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
         core::arch::asm!("msr daifset, #2", options(nomem, nostack));
-        let mut ok = cmd_mapd(st, devid, itt_pa, 4, true) && cmd_sync(st)
-            && cmd_mapti(st, devid, 0, lpi);
-        if ok {
-            let c = st.conf + idx;
-            (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2 | 1);
-            clean(c, 1);
-            ok = cmd_inv(st, devid, 0) && cmd_sync(st);
-        }
-        let mut seen = 0u32;
-        // The virtual timer PPI (27) is usually pending and outranks the LPI
-        // in HPPIR: park this redistributor's SGI/PPI enables while we look.
-        let sgi_frame = LPI_RD.load(Ordering::Acquire) + 0x1_0000;
-        let en0 = gicr_r32(sgi_frame, 0x100);
-        gicr_w32(sgi_frame, 0x180, 0xFFFF_FFFF);
-        gic::gicr_wait_rwp(LPI_RD.load(Ordering::Acquire));
-        if ok {
-            ok = submit(st, [0x03 | ((devid as u64) << 32), 0, 0, 0]) && cmd_sync(st);
-            for _ in 0..4_000_000 {
-                core::arch::asm!("isb", options(nomem, nostack));
-                seen = hppir1();
-                if seen == lpi { break; }
+        let en0 = park_ppis();
+        let devs = [0x28u32, 0, 0xFFFF];
+        let mut n = 0u32; let mut hit = 0u32;
+        for &d in &devs { for &ev in &[0u32, 1, 3] { for &(lpi, prio, inv, icid) in &[
+                (8192u32, 0xA0u8, 0u8, 0u64), (8192, 0xA0, 1, 0), (8192, 0xA0, 2, 0), (8200, 0xA0, 0, 0),
+                (8192, 0x00, 0, 0), (8192, 0x80, 0, 0), (8192, 0xA0, 0, 1)] {
+            let ok = probe(st, d, ev, lpi, prio, inv, icid, 200_000);
+            n += 1; if ok { hit += 1; }
+            if ok || (ev == 0 && lpi == 8192 && prio == 0xA0 && inv == 0 && icid == 0) {
+                say("[ITS] lab: devid="); hex(d as usize); say(" ev="); hex(ev as usize);
+                say(" lpi="); hex(lpi as usize); say(" prio="); hex(prio as usize);
+                say(" inv="); hex(inv as usize); say(" icid="); hex(icid as usize);
+                say(if ok { " -> delivered\n" } else { " -> no\n" });
             }
-            say("[ITS] selftest: PPI/SGI enables parked, were "); hex(en0 as usize); say("\n");
-        }
-        gicr_w32(sgi_frame, 0x100, en0);
-        gic::gicr_wait_rwp(LPI_RD.load(Ordering::Acquire));
-        let pt = PEND_VA.load(Ordering::Acquire) + (lpi as usize / 8);
-        let pbyte = ((pt) as *const u8).read_volatile();
-        say("[ITS] selftest: INT devid="); hex(devid as usize); say(" lpi="); hex(lpi as usize);
-        say(" HPPIR="); hex(seen as usize);
-        say(" pend_byte="); hex(pbyte as usize);
-        say(if seen == lpi { " -> ITS selftest: LPI delivered\n" } else if ok { " -> ITS selftest: LPI NOT delivered\n" } else { " -> ITS selftest: command failed\n" });
-        // Clean up: CLEAR the pending state, unmap.
-        let _ = submit(st, [0x04 | ((devid as u64) << 32), 0, 0, 0]);
-        let c = st.conf + idx;
-        (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2);
-        clean(c, 1);
-        let _ = cmd_inv(st, devid, 0);
-        let _ = cmd_discard(st, devid, 0);
-        let _ = cmd_mapd(st, devid, itt_pa, 4, false);
-        let _ = cmd_sync(st);
+        }}}
+        unpark_ppis(en0);
+        say("[ITS] lab: "); hex(hit as usize); say("/"); hex(n as usize); say(" variants delivered\n");
         if daif & 0x80 == 0 { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)); }
     }
-    mm::buddy::free(itt_pa, order_for(bytes));
 }
 
 /// Leave the ITS and the redistributor as a fresh boot would find them
