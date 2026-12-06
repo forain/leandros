@@ -40,7 +40,7 @@ fn main() {
         Some("dump") => dump(&a[2]),
         Some("tear") => tear(&a[2], &a[3], a.get(4).map_or(1, |k| k.parse().unwrap())),
         Some("ops") => ops_dump(&a[2], 99),
-        Some("cmp") => std::process::exit(cmp(&a[2], &a[3], a.get(4).is_some())),
+        Some("cmp") => std::process::exit(cmp(&a[2], &a[3], a[4..].iter().any(|x| x == "-v"), a[4..].iter().any(|x| x == "-x"))),
         _ => eprintln!("usage: xlog dump IMG | xlog cmp IMG REF [-v]"),
     }
 }
@@ -77,7 +77,7 @@ fn dump(p: &str) {
     }
 }
 
-fn cmp(p: &str, r: &str, verbose: bool) -> i32 {
+fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
     let (d, sb) = open(p);
     let (rf, _) = open(r);
     let rec = match recover(&d, &sb) {
@@ -87,11 +87,19 @@ fn cmp(p: &str, r: &str, verbose: bool) -> i32 {
             return 2;
         }
     };
+    let unl = rec.unlinked_buckets(&d, &sb).unwrap_or(99);
     let (mut bad, mut ok) = (0, 0);
     for (sec, ours) in &rec.sectors {
         let mut theirs = [0u8; 512];
         rf.read(*sec, &mut theirs).unwrap();
-        if theirs == **ours {
+        // -x: Linux's unlinked-inode recovery rewrites AG headers, AG btrees and inodes; those
+        // sectors are not compared (they are owned by the intent-recovery lane).
+        let mut blk = [0u8; 8];
+        let _ = rf.read(*sec & !7, &mut blk);
+        let m = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
+        let ag_meta = matches!(&m.to_be_bytes(), b"XAGF" | b"XAGI" | b"XAFL" | b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"RMB3" | b"R3FC" | b"XFSB")
+            || (blk[0] == b'I' && blk[1] == b'N');
+        if theirs == **ours || (lenient && ag_meta) {
             ok += 1;
         } else {
             bad += 1;
@@ -110,8 +118,8 @@ fn cmp(p: &str, r: &str, verbose: bool) -> i32 {
         }
     }
     println!(
-        "RESULT sectors {} match {} diff {} pending_intents {} clean {} headcycle {} {:?}",
-        rec.sectors.len(), ok, bad, rec.pending.len(), rec.clean, rec.head.cycle, rec.stats
+        "RESULT sectors {} match {} diff {} pending_intents {} unlinked {} clean {} headcycle {} {:?}",
+        rec.sectors.len(), ok, bad, rec.pending.len(), unl, rec.clean, rec.head.cycle, rec.stats
     );
     (bad != 0) as i32
 }

@@ -28,7 +28,10 @@ worker() { # worker ID OPS
   mkdir -p "$mnt/w$id"; cd "$mnt/w$id" || return
   for i in $(seq 1 "$nops"); do
     n=$((RANDOM % 40)); m=$((RANDOM % 40))
-    case $((RANDOM % 22)) in
+    op=$((RANDOM % 25))
+    # after the settle sleep only ops that never unlink or replace an inode (strict comparisons)
+    [ "${NOUNLINK:-0}" = 1 ] && case $op in 3|4|6|9|19) op=1;; esac
+    case $op in
       0) : > "f$n";;
       1|2) xfs_io -f -c "pwrite -S $((RANDOM%250+1)) $((RANDOM%64*4096)) $((RANDOM%16*4096+1))" "f$n" >/dev/null 2>&1;;
       3) [ "${NOUNLINK:-0}" = 1 ] || rm -f "f$n";;
@@ -49,16 +52,31 @@ worker() { # worker ID OPS
       18) xfs_io -c fsync "f$n" >/dev/null 2>&1;;
       19) mv -f "d$n" "d$m" 2>/dev/null;;
       20) xfs_io -c "pwrite -S 7 0 200000" "f$n" >/dev/null 2>&1; xfs_io -c "reflink f$n 0 4096 65536" "g$n" >/dev/null 2>&1;;
+      22) # many-extent file then truncate: multi-transaction extent frees (EFI/EFD, RUI/RUD)
+          xfs_io -f -c "pwrite -S 3 0 1m" "f$n" >/dev/null 2>&1
+          for k in 1 3 5 7 9 11 13 15 17 19 21; do xfs_io -c "fpunch $((k*4096*4)) 8192" "f$n" >/dev/null 2>&1; done
+          xfs_io -c "truncate 0" "f$n" >/dev/null 2>&1;;
+      23) # reflink then overwrite (CoW): CUI/CUD, BUI/BUD, RUI/RUD
+          xfs_io -f -c "pwrite -S 5 0 256k" "f$n" >/dev/null 2>&1; xfs_io -c "reflink f$n" "g$n" >/dev/null 2>&1
+          xfs_io -c "pwrite -S 6 $((RANDOM%32*4096)) 8192" -c fsync "g$n" >/dev/null 2>&1;;
+      24) xfs_io -f -c "pwrite -S 8 0 65536" "e$n" >/dev/null 2>&1; xfs_io -f -c "pwrite -S 9 0 65536" "e$m" >/dev/null 2>&1
+          xfs_io -c "exchangerange e$m" "e$n" >/dev/null 2>&1;;
       21) setfattr -x "user.k$((RANDOM%20))" "f$n" 2>/dev/null;;
     esac
     if [ "$id" = 1 ] && [ "$SYNCS" -gt 0 ] && [ $((i % (nops / (SYNCS+1) + 1))) = 0 ]; then sudo xfs_io -c syncfs "$mnt" >/dev/null 2>&1; fi
   done
 }
+PUSH=0; [ $((RANDOM % 2)) = 0 ] && PUSH=1
+if [ "$PUSH" = 1 ]; then # forces log checkpoints at arbitrary points so intents and dones split
+  ( while :; do xfs_io -f -c "pwrite 0 4096" -c fsync "$mnt/push" >/dev/null 2>&1; sleep 0.0$((RANDOM%5)); done ) &
+  pusher=$!
+fi
 [ "$WRAP" -gt 0 ] && python3 -I "$XFS_HERE/wrapload.py" "$mnt" "$seed" "$WRAP"
 for id in $(seq 1 "$WORKERS"); do worker "$id" "$OPS" & done
+[ -n "${pusher:-}" ] && { kill "$pusher" 2>/dev/null; }
 wait
-if [ "$SETTLE" = 1 ]; then sleep 2; NOUNLINK=1; for id in 1 2; do worker "$id" 25 & done; wait; fi
+if [ "$SETTLE" = 1 ]; then sleep 4; NOUNLINK=1; for id in 1 2; do worker "$id" 25 & done; wait; fi
 if [ "$SHUT" = 3 ]; then sudo xfs_io -x -c "shutdown" "$mnt" >/dev/null 2>&1
 else sudo xfs_io -x -c "shutdown -f" "$mnt" >/dev/null 2>&1; fi
 sudo umount "$mnt" 2>/dev/null; trap - EXIT; rmdir "$mnt"
-echo "dirty2 $img seed=$seed wrap=$WRAP logbsize=$LBS ags=$AGS workers=$WORKERS ops=$OPS syncs=$SYNCS settle=$SETTLE shut=$SHUT"
+echo "dirty2 $img seed=$seed wrap=$WRAP logbsize=$LBS ags=$AGS workers=$WORKERS ops=$OPS syncs=$SYNCS settle=$SETTLE push=$PUSH shut=$SHUT"

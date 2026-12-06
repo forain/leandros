@@ -59,6 +59,26 @@ pub struct Recovered {
 }
 
 impl Recovered {
+    /// Number of non-empty unlinked-inode hash buckets in the AGIs after the replay. Recovery
+    /// (lane xfsintent) still has to process those inodes; Linux does so at mount time, which
+    /// also changes blocks this replay does not touch.
+    pub fn unlinked_buckets<D: BlockDev>(&self, dev: &D, sb: &Superblock) -> Result<u32> {
+        let mut n = 0;
+        for ag in 0..sb.agcount {
+            let mut b = [0u8; BB];
+            self.read(dev, sb.agb_daddr(ag, 0) + 2, &mut b)?;
+            if be32(&b, 0) != AGI_MAGIC {
+                continue;
+            }
+            for k in 0..AGI_UNLINKED_BUCKETS {
+                if be32(&b, 40 + 4 * k) != 0xffff_ffff {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// Bytes of a block range through the overlay, falling back to `dev`.
     pub fn read<D: BlockDev>(&self, dev: &D, daddr: u64, buf: &mut [u8]) -> Result<()> {
         dev.read(daddr, buf)?;
@@ -113,12 +133,16 @@ pub fn recover<D: BlockDev>(dev: &D, sb: &Superblock) -> Result<Recovered> {
         for (t, items) in trans.iter().zip(parsed.iter()) {
             let lsn = if USE_COMMIT_LSN { t.commit_lsn } else { t.start_lsn };
             let mut order: Vec<&Item> = items.iter().collect();
+            // derived: within one checkpoint the cancel records are applied last (a chunk created
+            // and freed in the same checkpoint must not replay), after inode buffers, inode chunk
+            // creation, other buffers, inode items, intents.
             order.sort_by_key(|i| match i {
-                Item::Buf(b) if b.flags & BLF_INODE_BUF != 0 => 0,
-                Item::Icreate(_) => 1,
-                Item::Buf(_) => 2,
-                Item::Inode(_) => 3,
-                _ => 4,
+                Item::Buf(b) if b.flags & BLF_CANCEL != 0 => 9,
+                Item::Buf(b) if b.flags & BLF_INODE_BUF != 0 => 1,
+                Item::Icreate(_) => 2,
+                Item::Buf(_) => 3,
+                Item::Inode(_) => 4,
+                _ => 5,
             });
             ctx.stats.items += items.len() as u32;
             for i in items {
@@ -228,6 +252,14 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         self.cancel.get(&(blkno, len)).map_or(false, |c| *c > 0)
     }
 
+    /// True when any open cancel record covers sector `sec`. Inode items and inode chunk creation
+    /// are cancelled per inode cluster buffer, whose size differs from the item's own buffer, so
+    /// those two check sector coverage rather than an exact (blkno, len) match. derived: logs
+    /// show 32-block cancels for the two clusters of a chunk whose ICREATE spans 64 blocks.
+    fn sector_cancelled(&self, sec: u64) -> bool {
+        self.cancel.iter().any(|((b, l), c)| *c > 0 && sec >= *b && sec < *b + *l as u64)
+    }
+
     fn replay_buf(&mut self, b: &BufItem, lsn: u64) -> Result<()> {
         self.stats.bufs += 1;
         if b.flags & BLF_CANCEL != 0 {
@@ -309,13 +341,11 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         let bpb = sb.blocksize / BB as u32;
         let daddr = sb.agb_daddr(c.ag, c.agbno);
         let nbb = c.length * bpb;
-        if self.cancelled(daddr, nbb) {
-            return Ok(());
-        }
         if c.isize != sb.inodesize as u32 || c.count * c.isize != c.length * sb.blocksize {
             return Err(LogError::Corrupt("icreate geometry"));
         }
         let mut buf = self.read(daddr, nbb)?;
+        let orig = buf.clone();
         let isz = c.isize as usize;
         // Do not zero inodes that already carry a newer LSN (guard against a stale ICREATE).
         if be16(&buf, 0) == DINODE_MAGIC && be64(&buf, 112) >= lsn {
@@ -333,6 +363,12 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             ino[160..176].copy_from_slice(&sb.block_uuid());
             update_cksum(ino, DINODE_CRC_OFF);
         }
+        // Sectors of cancelled cluster buffers keep what is on disk.
+        for i in 0..nbb as usize {
+            if self.sector_cancelled(daddr + i as u64) {
+                buf[i * BB..(i + 1) * BB].copy_from_slice(&orig[i * BB..(i + 1) * BB]);
+            }
+        }
         self.write(daddr, &buf);
         Ok(())
     }
@@ -342,11 +378,11 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         if it.fields & (ILOG_DOWNER | ILOG_AOWNER) != 0 {
             return Err(LogError::Unsupported("inode fork owner change"));
         }
-        if self.cancelled(it.blkno, it.len) {
-            return Ok(());
-        }
         let sb = self.sb;
         let isz = sb.inodesize as usize;
+        if self.sector_cancelled(it.blkno + (it.boff as u64) / BB as u64) {
+            return Ok(());
+        }
         let mut buf = self.read(it.blkno, it.len)?;
         let off = it.boff as usize;
         if off + isz > buf.len() {

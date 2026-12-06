@@ -13,7 +13,7 @@ cp --sparse=always "$img" "$w/ref.img"
 m="$(mktemp -d "${TMPDIR:-/tmp}/xfsmnt.XXXXXX")"
 sudo mount -o loop "$w/ref.img" "$m" || xfs_die "linux replay mount failed"
 sudo umount "$m"; rmdir "$m"
-"$X" cmp "$img" "$w/ref.img" ${LOGCMP_V:+-v}; rc=$?
+"$X" cmp "$img" "$w/ref.img" ${LOGCMP_V:+-v} ${LOGCMP_X:+-x}; rc=$?
 [ "$(sha256sum "$img" | cut -c1-64)" = "$before" ] || { echo "IMAGE MODIFIED"; rc=3; }
 [ -n "${KEEP:-}" ] || rm -f "$w/ref.img"
 exit $rc

@@ -209,7 +209,14 @@ impl<'a, D: BlockDev> Log<'a, D> {
         }
         cov.extend_from_slice(&raw[hb as usize * BB..hb as usize * BB + hdr.len as usize]);
         if xfs_core::crc::cksum(&cov, REC_CRC_OFF) != hdr.crc {
-            return Err(LogError::BadCrc { blk });
+            // derived: the record mkfs writes (an unmount record) has h_crc 0 and Linux mounts
+            // such logs; a zero CRC is accepted only on a lone unmount-op record.
+            let mkfs_form = hdr.crc == 0
+                && hdr.num_logops == 1
+                && raw.get(hb as usize * BB + 9).map_or(false, |f| f & OP_UNMOUNT != 0);
+            if !mkfs_form {
+                return Err(LogError::BadCrc { blk });
+            }
         }
         // Put the original first word of every data block back from the cycle data.
         let mut data = raw[hb as usize * BB..].to_vec();
@@ -272,10 +279,21 @@ impl<'a, D: BlockDev> Log<'a, D> {
                 break;
             }
         }
-        let last = match found {
+        let mut last = match found {
             Some(r) => r,
             None => return Err(LogError::BadRecord("no valid record near head")),
         };
+        // The bisection assumes cycle numbers are monotone, which a torn write can break:
+        // follow valid records forward from the one found until none verifies.
+        loop {
+            let end = last.blk + last.total_bb;
+            let (nb, wrapped) = if end >= n { (end - n, true) } else { (end, false) };
+            let want = if wrapped { last.hdr.cycle + 1 } else { last.hdr.cycle };
+            match self.read_record(nb) {
+                Ok(r) if r.hdr.cycle == want && r.hdr.lsn == ((want as u64) << 32 | nb as u64) => last = r,
+                _ => break,
+            }
+        }
         let end = last.blk + last.total_bb;
         let head = if end >= n {
             Pos { cycle: last.hdr.cycle + 1, blk: end - n }
