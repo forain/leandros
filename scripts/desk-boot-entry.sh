@@ -10,9 +10,14 @@
 #               mount point is only accepted when given explicitly (tests).
 #   --efi FILE  Limine BOOTX64.EFI to install (default: the newest
 #               .limine-cache/limine-*-binary/BOOTX64.EFI of this checkout).
-#   --conf FILE optional limine.conf to place next to the EFI binary. The
-#               normal setup keeps limine.conf on the LeandrOS boot partition
-#               (Limine scans every volume), so this is usually not needed.
+#   --conf FILE the limine.conf to install as /EFI/leandros/limine.conf.
+#               Limine reads only the config of its OWN volume (tested in OVMF
+#               with systemd-boot chaining it: a limine.conf on another
+#               partition is NOT found), and its volume here is the ESP.
+#               Required for a working boot entry.
+#   --boot-guid UUID  PARTUUID of the LeandrOS boot partition holding the
+#               kernel: every `boot():` in the config is rewritten to
+#               `guid(UUID):` so Limine loads kernel and initrd from there.
 #   --yes       required by install and remove.
 #
 # Follows docs/design/dualboot-methodology.md principle 8. The only paths this
@@ -39,12 +44,13 @@ BLS_MARK="# leandros-owned: desk-boot-entry v1"
 SORT_KEY="zz-leandros"
 
 CMD="${1:-}"; [[ $# -gt 0 ]] && shift
-ESP=/efi; ESP_EXPLICIT=0; EFI_SRC=""; CONF_SRC=""; YES=0
+ESP=/efi; ESP_EXPLICIT=0; EFI_SRC=""; CONF_SRC=""; BOOT_GUID=""; YES=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --esp) [[ $# -ge 2 ]] || usage; ESP="$2"; ESP_EXPLICIT=1; shift 2 ;;
         --efi) [[ $# -ge 2 ]] || usage; EFI_SRC="$2"; shift 2 ;;
         --conf) [[ $# -ge 2 ]] || usage; CONF_SRC="$2"; shift 2 ;;
+        --boot-guid) [[ $# -ge 2 ]] || usage; BOOT_GUID="$2"; shift 2 ;;
         --yes) YES=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "unknown option: $1" >&2; usage ;;
@@ -123,15 +129,21 @@ do_install() {
     if [[ -e "$BLS" ]] && ! bls_marked; then die "$BLS exists and is not ours, refusing"; fi
     local efi; efi=$(find_efi || true)
     [[ -n "$efi" && -f "$efi" ]] || die "no Limine BOOTX64.EFI (pass --efi FILE)"
-    [[ -z "$CONF_SRC" || -f "$CONF_SRC" ]] || die "no such file: $CONF_SRC"
+    [[ -f "$CONF_SRC" ]] || die "--conf FILE is required (Limine reads the config from its own volume, the ESP)"
+    if [[ -n "$BOOT_GUID" ]]; then
+        [[ "$BOOT_GUID" =~ ^[0-9A-Fa-f-]{36}$ ]] || die "--boot-guid is not a PARTUUID"
+    elif grep -q 'boot():' "$CONF_SRC"; then
+        die "$CONF_SRC uses boot(): that would mean the ESP; pass --boot-guid PARTUUID of the LeandrOS boot partition"
+    fi
     local need=$(( ($(stat -c %s "$efi") + 8191) / 1024 + 64 )) free
     free=$(df -Pk "$ESP" | awk 'NR==2 {print $4}')
     [[ "${free:-0}" -ge "$need" ]] || die "ESP has ${free:-0} KiB free, need $need KiB"
     mkdir -p "$DIR"
     echo "installing Limine ($(stat -c %s "$efi") bytes) from $efi"
     atomic_write "$efi" "$DIR/BOOTX64.EFI"
-    [[ -n "$CONF_SRC" ]] && atomic_write "$CONF_SRC" "$DIR/limine.conf"
     local t; t=$(mktemp)
+    if [[ -n "$BOOT_GUID" ]]; then sed "s/boot():/guid($BOOT_GUID):/g" "$CONF_SRC" > "$t"; else cp "$CONF_SRC" "$t"; fi
+    atomic_write "$t" "$DIR/limine.conf"
     printf '%s\n' "$MARK_TEXT" > "$t"; atomic_write "$t" "$MARK"
     printf '%s\ntitle   LeandrOS (one-shot)\nsort-key %s\nefi     /EFI/leandros/BOOTX64.EFI\n' "$BLS_MARK" "$SORT_KEY" > "$t"
     atomic_write "$t" "$BLS"
