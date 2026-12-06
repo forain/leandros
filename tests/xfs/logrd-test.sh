@@ -33,7 +33,11 @@ one() {
     *"linux replay mount failed"*) st=SKIP;;
     *) st=ERR;;
   esac
-  echo "$st seed=$seed tear=$tear $res | $info" >> "$OUT"
+  # our transaction/item listing must equal xfs_logprint -t on the same image
+  # (not on torn images: logprint does not stop at the torn record the way log recovery does)
+  if [ "$tear" = none ]; then ld="$(python3 -I "$XFS_HERE/logdump-cmp.py" "$XLOG" "$img" 2>&1 | tail -1)"; else ld="LOGDUMP OK (torn: not compared)"; fi
+  case "$ld" in "LOGDUMP OK"*) ;; *) case "$st" in PASS|PASSX) st=FAIL;; esac;; esac
+  echo "$st seed=$seed tear=$tear $ld $res | $info" >> "$OUT"
   if [ "$st" = PASS ] || [ "$st" = PASSX ]; then rm -f "$img"; else mv -f "$img" "$FAIL/" 2>/dev/null; fi
   rm -rf "$d"
 }

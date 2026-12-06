@@ -13,6 +13,7 @@ lbs=(32k 32k 64k 128k 256k)
 LBS=${lbs[$((RANDOM % ${#lbs[@]}))]}
 WRAP=0; [ $((RANDOM % 3)) = 0 ] && WRAP=$((70 + RANDOM % 230))   # MiB of log traffic first (log is >= 64 MiB)
 AGS=$((2 + RANDOM % 3)); WORKERS=$((2 + RANDOM % 4)); OPS=$((40 + RANDOM % 260))
+PPTR=0; [ $((seed % 5)) = 0 ] && PPTR=1   # namespace-op storm (parent pointer ATTRI intents)
 SYNCS=$((RANDOM % 3)); SETTLE=$((RANDOM % 2)); SHUT=$((RANDOM % 4))   # 0..2 flushed, 3 unflushed
 rm -f "$img"; truncate -s 1G "$img"
 mkfs.xfs -q -f -m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 \
@@ -29,6 +30,7 @@ worker() { # worker ID OPS
   for i in $(seq 1 "$nops"); do
     n=$((RANDOM % 40)); m=$((RANDOM % 40))
     op=$((RANDOM % 25))
+    [ "$PPTR" = 1 ] && { pp=(0 4 9 19 5 3 4 9 0 13); op=${pp[$((RANDOM % 10))]}; }
     # after the settle sleep only ops that never unlink or replace an inode (strict comparisons)
     [ "${NOUNLINK:-0}" = 1 ] && case $op in 3|4|6|9|19) op=1;; esac
     case $op in
@@ -68,15 +70,17 @@ worker() { # worker ID OPS
 }
 PUSH=0; [ $((RANDOM % 2)) = 0 ] && PUSH=1
 if [ "$PUSH" = 1 ]; then # forces log checkpoints at arbitrary points so intents and dones split
-  ( while :; do xfs_io -f -c "pwrite 0 4096" -c fsync "$mnt/push" >/dev/null 2>&1; sleep 0.0$((RANDOM%5)); done ) &
+  setsid bash -c 'while :; do xfs_io -f -c "pwrite 0 4096" -c fsync "$1/push" >/dev/null 2>&1; sleep 0.00$((RANDOM%5)); done' _ "$mnt" &
   pusher=$!
 fi
 [ "$WRAP" -gt 0 ] && python3 -I "$XFS_HERE/wrapload.py" "$mnt" "$seed" "$WRAP"
 for id in $(seq 1 "$WORKERS"); do worker "$id" "$OPS" & done
-[ -n "${pusher:-}" ] && { kill "$pusher" 2>/dev/null; }
+[ -n "${pusher:-}" ] && { kill -- -"$pusher" 2>/dev/null; wait "$pusher" 2>/dev/null; }
 wait
 if [ "$SETTLE" = 1 ]; then sleep 4; NOUNLINK=1; for id in 1 2; do worker "$id" 25 & done; wait; fi
 if [ "$SHUT" = 3 ]; then sudo xfs_io -x -c "shutdown" "$mnt" >/dev/null 2>&1
 else sudo xfs_io -x -c "shutdown -f" "$mnt" >/dev/null 2>&1; fi
-sudo umount "$mnt" 2>/dev/null; trap - EXIT; rmdir "$mnt"
-echo "dirty2 $img seed=$seed wrap=$WRAP logbsize=$LBS ags=$AGS workers=$WORKERS ops=$OPS syncs=$SYNCS settle=$SETTLE push=$PUSH shut=$SHUT"
+cd /; for i in 1 2 3 4 5 6; do sudo umount "$mnt" 2>/dev/null && break; sleep 1; done
+mountpoint -q "$mnt" && xfs_die "could not unmount $mnt"
+trap - EXIT; rmdir "$mnt"
+echo "dirty2 $img seed=$seed wrap=$WRAP logbsize=$LBS ags=$AGS workers=$WORKERS ops=$OPS syncs=$SYNCS settle=$SETTLE push=$PUSH pptr=$PPTR shut=$SHUT"
