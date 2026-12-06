@@ -52,13 +52,13 @@ def one_boot(run_id, tag, cmdline, mode, check):
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
     env["LEANDROS_SMP"] = SMP
+    env["LEANDROS_SND"] = "hda-duplex"
     # An AMD host needs topoext for threads=2; a later -cpu replaces the driver's.
     topo = "-cpu host,topoext=on " if os.uname().machine == "x86_64" and "AuthenticAMD" in open("/proc/cpuinfo").read() else ""
     env["LEANDROS_QEMU_EXTRA"] = (
         topo + f"-drive if=none,id=zn,format=raw,file={nvm} -device nvme,id=znc,serial=zen4boot "
         "-device nvme-ns,bus=znc,drive=zn,nsid=1 "
-        "-device qemu-xhci,id=zxhci -device usb-kbd,bus=zxhci.0 "
-        "-device intel-hda,id=zhda -device hda-duplex,bus=zhda.0")
+        "-device qemu-xhci,id=zxhci -device usb-kbd,bus=zxhci.0")
     try:
         drv("stop", timeout=60)
         rc, out = drv("start", "x86_64", timeout=400, env=env)
@@ -74,7 +74,7 @@ def one_boot(run_id, tag, cmdline, mode, check):
         check(not re.search(r"(?i)panic|double fault|unhandled exception", log), f"{tag}: no panic/fault in the log")
         check(re.search(r"\[NVME\]|nvme\d+: PCI", log), f"{tag}: NVMe probed")
         check("[XHCI]" in log and re.search(r"(?i)xhci.*(port|controller|HCIVERSION|bar)|\[XHCI\].*BAR", log), f"{tag}: xHCI probed")
-        check(re.search(r"\[HDA\] controller 8086:2668", log), f"{tag}: HDA probed")
+        check(re.search(r"\[HDA\] controller 8086:", log), f"{tag}: HDA probed")
         rc, out = drv("run", "nproc", "30", timeout=90)
         check(re.search(r"^\s*32\s*$", out, re.M), f"{tag}: nproc = 32", out)
         rc, out = drv("run", "grep -c ^processor /proc/cpuinfo", "30", timeout=90)
