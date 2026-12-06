@@ -1,0 +1,2 @@
+{"bench":"boot","os":"al2023","role":"A","type":"t3a.micro","s_to_running":15.7,"s_to_ssh_banner":23.1,"s_to_ssh_command":25.2}
+{"bench":"boot","os":"leandros","role":"L","type":"t3a.micro","s_to_running":16.1,"s_to_ssh_banner":22.2,"s_to_ssh_command":24.1}
