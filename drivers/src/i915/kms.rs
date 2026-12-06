@@ -423,7 +423,8 @@ fn crc_real(pipe: u32, token: u32, tiled: hw::Tiling, w: u32, h: u32, pitch: u32
     crate::kenv::sched::kthread::msleep(60);
     let v: [u32; 6] = core::array::from_fn(|i| m.r(PIPE_CRC_RES_A + o + 4 * i as u32));
     let n = COUNT[pi].fetch_add(1, Ordering::Relaxed);
-    let changed = LAST_CRC[pi].swap(v[0], Ordering::Relaxed) != v[0];
+    let fold = v.iter().fold(0u32, |a, &x| a.rotate_left(5) ^ x); // the CRC lands in a different RES word per pipe/source
+    let changed = LAST_CRC[pi].swap(fold, Ordering::Relaxed) != fold;
     if changed || n % 10 == 0 {
         ilog!("kms: crc real pipe {} fb {} tiling={:?} {}x{} pitch {} {}: RES {:08x?}",
               ['A', 'B', 'C'][pipe as usize], token, tiled, w, h, pitch, if changed { "changed" } else { "stable" }, v);
