@@ -179,10 +179,27 @@ snapshots, public IPv4; Cost Explorer lags about 24 h, so this is an estimate fr
   words, the LLQ feature words, every failing CREATE_CQ command and one `device limits:` line (SQ/CQ
   counts, max CQ and ring depth, max header, LLQ state, ladder step used). Host tests
   (`drivers/ena-tests`, 55 pass) model devices that refuse CREATE_CQ for each of those reasons.
-  **Not yet run on a c6id/c7gd:** the lane's IAM user was refused `ec2:CreateTags` on snapshots
-  (coldsnap tags the snapshot at `StartSnapshot`), so no AMI could be created; after the tag-hole fix
-  (policy v6) snapshot tag-on-create needs an allow for `ec2:CreateAction=CreateSnapshot` (or the EBS direct
-  API's equivalent) before any image upload works. NVMe works on those types (EBS root, EBS data volume and the 110 GiB instance store
+  **Real result (2026-12-06, c6id.large x86_64 and c7gd.large aarch64, us-east-1, spot, 4 launches
+  incl. 2 diagnostic ones):** the CQ depth was NOT the cause. Both types answer the same limits: SQs and
+  CQs 2 tx / 2 rx, max SQ and CQ depth 1024, max header 128, per-packet descriptors 17 tx / 12 rx, max MTU
+  9216, 48-bit DMA, device v0.10, and **LLQ is not offered** (feature bit 4 absent from the supported
+  features word), so no LLQ layout is exercised on these types either. CREATE_CQ (8-byte TX CQ entries,
+  depth 128 or 32, polled, with or without host info, with real MSI-X) stays at status 6 UNTIL BOTH the
+  host info is set (`SET_FEATURE HOST_ATTR_CONFIG`; payload order `os_info_ba`, `debug_ba`,
+  `debug_area_size`; the first attempt with the two addresses swapped was refused with status 5) AND the
+  interrupt-mode bit is set with a vector: that is ladder step 2, and it brings ENA up on both types.
+  What is still open: which of the two alone is enough (step 1, host info + polled, failed with a valid
+  host info; host info + real MSI-X was never tried because the interrupt attempt ran before it, so the
+  next change should try host info first then MSI-X mode, which would restore interrupt-driven
+  completions; today the type runs polled).
+  Results with the fixed images (ladder step 2): ENA up, DHCP, ec2init key, ssh as root and leandro;
+  **nettest 29/0** as root on both types (27/0 as the unprivileged user); ICMP RTT to an Internet host
+  (1.1.1.1) 2-3 ms on both, to the VPC DNS address the ping times out (no reply from it); a 200 MB
+  `ssh root@... head -c` stream to the desktop took 115 s (1.7 MB/s) on c6id, which is the desktop
+  uplink and ssh cost, not an ENA limit (no wget/curl in the image, so no HTTP download; a proper
+  throughput number needs the peer path of `ec2-bench.sh`). Console lines for the next lanes:
+  `[ena] DEVICE_ATTRIBUTES`, `[ena] MAX_QUEUES`, `[ena] device limits: ...` and the failing CREATE_CQ
+  commands with the ladder steps. NVMe works on those types (EBS root, EBS data volume and the 110 GiB instance store
   all enumerate and become ready).
 * **No inter-instance network numbers (B2-B4 against a peer).** The `leandros-ec2-test` IAM user cannot
   create a placement group (`ec2:CreateTags` on `placement-group` is not allowed at creation) and cannot
