@@ -193,33 +193,165 @@ impl TfuArgs {
         Ok(())
     }
 
-    /// The TFU takes raw GPU virtual addresses in IIA and IOA and writes through them with the
-    /// V3D MMU of the whole (shared) address space, so nothing but this check keeps a client's
-    /// job inside its own BOs. `dst` is the span (va, size) of `bo_handles[0]`, `src` that of
-    /// `bo_handles[1]` (`None` when the list has one entry, source == destination).
+    /// The TFU takes raw GPU virtual addresses in IIA and IOA. Each client's jobs run in its own
+    /// MMU context (the job's `ctx`, switched in before the TFU is armed, like CL/CSD), so a stray
+    /// access cannot reach another client; this check keeps a job inside the BOs it lists and
+    /// turns a would-be MMU fault into an early EINVAL (defence in depth).
     ///
-    /// Rejected (EINVAL): zero width or height (`ios`), no destination BO, `ioa`'s page outside
-    /// the destination BO, `iia`'s page outside both BOs, and a destination whose written extent
-    /// cannot fit: the TFU writes at least one byte per pixel, so `width * height` bytes from
-    /// the `ioa` page must end inside the BO. The low 12 bits of IOA/IIA are format flags
-    /// (V3D 4.2 DIMTW/FORMAT) and are ignored for the range. The exact extent depends on the
-    /// texel size, tiling and UIF padding, which are not worth re-deriving here; the one-byte
-    /// bound is the part no real Mesa job can violate.
+    /// `dst` is the span (va, size) of `bo_handles[0]`, `src` that of `bo_handles[1]` (`None`
+    /// when the list has one entry, source == destination). The written extent is derived from the
+    /// register fields (see `tfu_dst_extent`: output type -> texel size, IOC tiling + stride,
+    /// UIF/UB padding, mip chain below IOA) and must lie inside `dst`; the source extent
+    /// (`tfu_src_extent`: IFORMAT tiling, IIS stride) inside the BO that holds IIA. Unsupported
+    /// formats (sand, YCbCr, unknown output types) are EINVAL: Mesa never emits them.
     pub fn check(&self, dst: Option<(u64, u64)>, src: Option<(u64, u64)>) -> Result<(), SubmitError> {
-        let (w, h) = ((self.regs.ios & 0xffff) as u64, (self.regs.ios >> 16) as u64);
-        if w == 0 || h == 0 { return Err(SubmitError::Inval); }
         let (dva, dsz) = dst.ok_or(SubmitError::Inval)?;
-        let inside = |a: u64, (va, sz): (u64, u64)| a >= va && a - va < sz;
-        let ioa = (self.regs.ioa & !0xfff) as u64;
-        if !inside(ioa, (dva, dsz)) { return Err(SubmitError::Inval); }
-        if ioa - dva + w * h > dsz { return Err(SubmitError::Inval); }
-        let iia = (self.regs.iia & !0xfff) as u64;
-        if !inside(iia, (dva, dsz)) && !src.map_or(false, |s| inside(iia, s)) { return Err(SubmitError::Inval); }
+        let (lo, hi) = tfu_dst_extent(&self.regs).ok_or(SubmitError::Inval)?;
+        // Only the low 6 bits of the addresses can be ignored by the hardware; start from the
+        // aligned-down address, end from the raw one.
+        let ioa = self.regs.ioa as u64;
+        let start = (ioa & !0x3f).checked_sub(lo).ok_or(SubmitError::Inval)?;
+        if start < dva || ioa + hi > dva + dsz { return Err(SubmitError::Inval); }
+        let (sbytes, _) = tfu_src_extent(&self.regs).ok_or(SubmitError::Inval)?;
+        let iia = self.regs.iia as u64;
+        let fits = |(va, sz): (u64, u64)| (iia & !0x3f) >= va && iia + sbytes <= va + sz;
+        if !fits((dva, dsz)) && !src.map_or(false, fits) { return Err(SubmitError::Inval); }
         Ok(())
     }
 
     /// The BO handles up to the first 0 (Linux `v3d_submit_tfu_ioctl`).
     pub fn handles(&self) -> Vec<u32> { self.bo_handles.iter().copied().take_while(|&h| h != 0).collect() }
+}
+
+// ── TFU extents (V3D 7.1 register fields; Mesa `v3dX(tfu)` / `v3dX(meta_emit_tfu_job)`) ──
+
+const TFU_ICFG_OTYPE_SHIFT: u32 = 16; // [22:16] output texture type
+const TFU_ICFG_IFORMAT_SHIFT: u32 = 23; // [27:23] input layout
+const TFU_IOC_DIMTW: u32 = 1; // do not write level 0, only the levels below
+const TFU_IOC_NUMMM_SHIFT: u32 = 4; // [7:4] mip levels after the first
+const TFU_IOC_FORMAT_SHIFT: u32 = 12; // [14:12] output layout
+const TFU_IOC_STRIDE_SHIFT: u32 = 16; // [31:16] UIF: blocks per column; raster: pixels per row
+/// Hardware layout of an image (the only ones the TFU reads or writes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TfuTiling { Raster, Linear, Ub1, Ub2, Uif }
+
+/// Bytes per texel (per block for the compressed ETC2/EAC types, whose size is given in blocks)
+/// of the TFU output types Mesa's `tfu_supports_tex_format` accepts. `None` = unsupported.
+pub fn tfu_texel_bytes(otype: u32) -> Option<u64> {
+    Some(match otype {
+        0 | 1 | 25 => 1,
+        2 | 3 | 6 | 7 | 8 | 10 | 11 | 16 => 2,
+        4 | 5 | 9 | 12 | 13 | 17 | 19 | 20 | 29 => 4,
+        14 | 15 | 18 | 30 | 32..=35 => 8,
+        31 | 36..=38 => 16,
+        _ => return None,
+    })
+}
+
+/// (utile width, utile height) in texels: a utile is 64 bytes.
+fn utile(cpp: u64) -> (u64, u64) {
+    match cpp { 1 => (8, 8), 2 => (8, 4), 4 => (4, 4), 8 => (4, 2), _ => (2, 2) }
+}
+fn align_up(v: u64, a: u64) -> u64 { (v + a - 1) / a * a }
+fn minify(v: u64, l: u32) -> u64 { (v >> l).max(1) }
+
+/// Bytes a w x h image occupies in `t` (the allocation Mesa makes: UIF width padded to a
+/// 4-block column group, `stride` = UIF blocks per column / raster texels per row).
+fn tfu_image_bytes(t: TfuTiling, w: u64, h: u64, cpp: u64, stride: u64) -> Option<u64> {
+    let (uw, uh) = utile(cpp);
+    Some(match t {
+        TfuTiling::Raster => ((h - 1) * stride + w) * cpp,
+        TfuTiling::Linear => align_up(w, uw) * align_up(h, uh) * cpp,
+        TfuTiling::Ub1 => align_up(w, 2 * uw) * align_up(h, 2 * uh) * cpp,
+        TfuTiling::Ub2 => align_up(w, 4 * uw) * align_up(h, 2 * uh) * cpp,
+        TfuTiling::Uif => {
+            if stride * 2 * uh < h { return None; } // column shorter than the image
+            align_up(w, 8 * uw) * stride * 2 * uh * cpp
+        }
+    })
+}
+
+/// Bytes of levels `n ..= 1` in Mesa's `v3d_setup_slices` layout of an image with level-0 size
+/// `w0` x `h0` (levels laid out from the smallest up, 2D, one layer) = the distance from the base
+/// of level `n` to level 0: the TFU writes levels `1 ..= n` below IOA.
+fn mesa_chain_below(w0: u64, h0: u64, cpp: u64, n: u32) -> u64 {
+    let (uw, uh) = utile(cpp);
+    let (ubw, ubh) = (2 * uw, 2 * uh);
+    let pw = 2 * (minify(w0, 1)).next_power_of_two();
+    let ph = 2 * (minify(h0, 1)).next_power_of_two();
+    let mut offset = 0u64;
+    for i in (1..=n).rev() {
+        let (lw, lh) = if i < 2 { (minify(w0, i), minify(h0, i)) } else { (minify(pw, i), minify(ph, i)) };
+        let (lw, lh) = if lw <= uw || lh <= uh {
+            (align_up(lw, uw), align_up(lh, uh))
+        } else if lw <= ubw {
+            (align_up(lw, ubw), align_up(lh, ubh))
+        } else if lw <= 2 * ubw {
+            (align_up(lw, 2 * ubw), align_up(lh, ubh))
+        } else {
+            let lw = align_up(lw, 4 * ubw);
+            let lh = align_up(lh, ubh);
+            // v3d_get_ub_pad: rows of UIF blocks, page-cache = 32 rows, page = 4 rows.
+            let hub = lh / ubh;
+            let off = hub % 32;
+            let pad = if off == 0 { 0 }
+                else if off < 6 { if hub < 32 { 0 } else { 6 - off } }
+                else if off > 26 { 32 - off } else { 0 };
+            (lw, lh + pad * ubh)
+        };
+        let mut total = lh * lw * cpp;
+        if i == 1 && lw > 4 * ubw && lh > 26 * ubh { total = align_up(total, 4096); }
+        offset += total;
+    }
+    offset
+}
+
+/// Input layout of ICFG IFORMAT (V3D 7.1): raster or the tiled layouts, no sand.
+fn tfu_iformat(icfg: u32) -> Option<TfuTiling> {
+    Some(match (icfg >> TFU_ICFG_IFORMAT_SHIFT) & 0x1f {
+        0 => TfuTiling::Raster,
+        11 => TfuTiling::Linear,
+        12 => TfuTiling::Ub1,
+        13 => TfuTiling::Ub2,
+        14 | 15 => TfuTiling::Uif,
+        _ => return None,
+    })
+}
+
+/// Source extent: (bytes read from IIA, texel size).
+pub fn tfu_src_extent(r: &super::queue::TfuRegs) -> Option<(u64, u64)> {
+    let (w, h) = ((r.ios & 0xffff) as u64, (r.ios >> 16) as u64);
+    if w == 0 || h == 0 { return None; }
+    let cpp = tfu_texel_bytes((r.icfg >> TFU_ICFG_OTYPE_SHIFT) & 0x7f)?;
+    let t = tfu_iformat(r.icfg)?;
+    // IIS: raster = row stride in texels, UIF = blocks per column.
+    let stride = (r.iis & 0xffff) as u64;
+    Some((tfu_image_bytes(t, w, h, cpp, stride)?, cpp))
+}
+
+/// Destination extent as (bytes written below IOA, bytes written from IOA up). Level 0 goes at
+/// IOA unless DIMTW; the `NUMMM` levels after it sit below it (Mesa lays levels out smallest
+/// first).
+pub fn tfu_dst_extent(r: &super::queue::TfuRegs) -> Option<(u64, u64)> {
+    let (w, h) = ((r.ios & 0xffff) as u64, (r.ios >> 16) as u64);
+    if w == 0 || h == 0 { return None; }
+    let cpp = tfu_texel_bytes((r.icfg >> TFU_ICFG_OTYPE_SHIFT) & 0x7f)?;
+    let t = match (r.ioc >> TFU_IOC_FORMAT_SHIFT) & 7 {
+        0 => TfuTiling::Raster,
+        3 => TfuTiling::Linear,
+        4 => TfuTiling::Ub1,
+        5 => TfuTiling::Ub2,
+        6 | 7 => TfuTiling::Uif,
+        _ => return None,
+    };
+    let stride = (r.ioc >> TFU_IOC_STRIDE_SHIFT) as u64;
+    let n = (r.ioc >> TFU_IOC_NUMMM_SHIFT) & 0xf;
+    let dimtw = r.ioc & TFU_IOC_DIMTW != 0;
+    let above = if dimtw { 0 } else { tfu_image_bytes(t, w, h, cpp, stride)? };
+    // The hardware only knows IOS, so it lays the chain out as that of a level-0 image of IOS size
+    // (with or without writing level 0).
+    let below = if n == 0 { 0 } else { mesa_chain_below(w, h, cpp, n) };
+    Some((below, above))
 }
 
 /// `struct drm_v3d_submit_csd` (88 bytes; 4 bytes of padding after `coef[4]`).
