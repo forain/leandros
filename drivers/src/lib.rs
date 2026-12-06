@@ -36,6 +36,8 @@ pub mod i915;
 #[cfg(not(feature = "i915"))]
 #[path = "i915_stub.rs"]
 pub mod i915;
+/// AMD GPU: the fake UAPI backend (`amdgpu.fake=1`, QEMU testing); no hardware driver yet.
+pub mod amdgpu;
 pub mod acpi_power;
 /// HID report-descriptor parser (pure logic, host-tested; lane lapi2c).
 pub mod hid_desc;

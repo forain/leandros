@@ -1,0 +1,356 @@
+//! amdfaketest — the amdgpu UAPI fake backend (`amdgpu.fake=1`), end to end, the way
+//! libdrm_amdgpu 2.4.134 / Mesa radeonsi drive it (the guest has no libdrm_amdgpu yet, so the
+//! ioctl sequence of `amdgpu_device_initialize`, `amdgpu_query_gpu_info`, `amdgpu_bo_alloc`,
+//! `amdgpu_bo_cpu_map`, `amdgpu_bo_va_op`, `amdgpu_cs_ctx_create`, `amdgpu_cs_submit_raw2` and
+//! `amdgpu_cs_query_fence_status` is replayed raw).
+//!
+//! Asserted: identity (VERSION amdgpu 3.x, sysfs 1002:164e), the INFO queries against the table
+//! committed in drivers/src/amdgpu/table.rs, GEM create/mmap with CPU read-back, GEM_VA argument
+//! checks, contexts, BO lists, an empty IB submitted with a syncobj output, WAIT_CS /
+//! WAIT_FENCES / SYNCOBJ_WAIT on it, and the error answers for bad submissions.
+//!
+//! Prints "<name>: PASS/FAIL"; exit code = failures. `amdfaketest -v` adds detail.
+
+#![no_std]
+#![no_main]
+#![feature(c_variadic)]
+#![allow(non_camel_case_types, dead_code)]
+
+#[path = "../../muslrt/rt.rs"]
+mod rt;
+#[allow(unused_imports)]
+use rt::syscall;
+
+// The same files the kernel runs (and the host tests check against amdgpu_drm.h).
+#[path = "../../../drivers/src/amdgpu/abi.rs"]
+mod abi;
+#[path = "../../../drivers/src/amdgpu/table.rs"]
+mod table;
+
+use abi::*;
+use core::ffi::c_void;
+
+type c_int = i32;
+type c_ulong = u64;
+
+const O_RDWR: c_int = 0o2;
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const MAP_SHARED: c_int = 1;
+const ENOENT: i32 = 2;
+const EINVAL: i32 = 22;
+
+extern "C" {
+    pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    pub fn open(path: *const u8, oflag: c_int, ...) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
+    pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    pub fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+    pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    pub fn __errno_location() -> *mut c_int;
+}
+
+static mut VERBOSE: bool = false;
+static mut FAILS: i32 = 0;
+
+fn out(s: &[u8]) { unsafe { write(1, s.as_ptr() as *const c_void, s.len()); } }
+fn out_num(v: u64, hex: bool) {
+    let mut b = [0u8; 20];
+    let mut i = b.len();
+    let mut v = v;
+    let base = if hex { 16 } else { 10 };
+    if v == 0 { out(b"0"); return; }
+    while v > 0 { i -= 1; b[i] = b"0123456789abcdef"[(v % base) as usize]; v /= base; }
+    if hex { out(b"0x"); }
+    out(&b[i..]);
+}
+fn note(what: &[u8], v: u64) {
+    if unsafe { VERBOSE } { out(b"    "); out(what); out(b" = "); out_num(v, true); out(b"\n"); }
+}
+fn report(name: &[u8], ok: bool) {
+    let mut line = [0u8; 160];
+    let n = name.len().min(140);
+    line[..n].copy_from_slice(&name[..n]);
+    let suf: &[u8] = if ok { b": PASS\n" } else { b": FAIL\n" };
+    line[n..n + 7].copy_from_slice(suf);
+    out(&line[..n + 7]);
+    if !ok { unsafe { FAILS += 1; } }
+}
+fn errno() -> i32 { unsafe { *__errno_location() } }
+
+fn io<T>(fd: c_int, req: u32, arg: &mut T) -> Result<(), i32> {
+    let r = unsafe { ioctl(fd, req as c_ulong, arg as *mut T) };
+    if r == 0 { Ok(()) } else { Err(errno()) }
+}
+/// Expect the ioctl to fail with exactly `want`.
+fn fails_with<T>(fd: c_int, req: u32, arg: &mut T, want: i32) -> bool { io(fd, req, arg) == Err(want) }
+
+const DRM_IOCTL_VERSION: u32 = 0xC040_6400;
+const DRM_IOCTL_GEM_CLOSE: u32 = 0x4008_6409;
+const DRM_IOCTL_SYNCOBJ_CREATE: u32 = 0xC008_64BF;
+const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = 0xC008_64C0;
+const DRM_IOCTL_SYNCOBJ_WAIT: u32 = 0xC020_64C3;
+
+const fn amd(dir: u32, nr: u32, size: usize) -> u32 { drm_ioc(dir, DRM_COMMAND_BASE + nr, size as u32) }
+const RW: u32 = IOC_READ | IOC_WRITE;
+const IOCTL_GEM_CREATE: u32 = amd(RW, NR_GEM_CREATE, GEM_CREATE_UNION_SIZE);
+const IOCTL_GEM_MMAP: u32 = amd(RW, NR_GEM_MMAP, GEM_MMAP_UNION_SIZE);
+const IOCTL_CTX: u32 = amd(RW, NR_CTX, CTX_UNION_SIZE);
+const IOCTL_BO_LIST: u32 = amd(RW, NR_BO_LIST, BO_LIST_UNION_SIZE);
+const IOCTL_CS: u32 = amd(RW, NR_CS, CS_UNION_SIZE);
+const IOCTL_INFO: u32 = amd(IOC_WRITE, NR_INFO, core::mem::size_of::<Info>());
+const IOCTL_GEM_WAIT_IDLE: u32 = amd(RW, NR_GEM_WAIT_IDLE, GEM_WAIT_IDLE_UNION_SIZE);
+const IOCTL_GEM_VA: u32 = amd(IOC_WRITE, NR_GEM_VA, core::mem::size_of::<GemVa>());
+const IOCTL_WAIT_CS: u32 = amd(RW, NR_WAIT_CS, WAIT_CS_UNION_SIZE);
+const IOCTL_GEM_OP: u32 = amd(RW, NR_GEM_OP, core::mem::size_of::<GemOp>());
+const IOCTL_WAIT_FENCES: u32 = amd(RW, NR_WAIT_FENCES, WAIT_FENCES_UNION_SIZE);
+
+/// `drmCommandWrite(DRM_AMDGPU_INFO)` with `query` and the 16 union bytes `u`.
+fn info(fd: c_int, query: u32, u: [u32; 4], buf: *mut u8, len: usize) -> Result<(), i32> {
+    let mut r = Info { return_pointer: buf as u64, return_size: len as u32, query, u };
+    io(fd, IOCTL_INFO, &mut r)
+}
+fn info_t<T: Copy + Default>(fd: c_int, query: u32, u: [u32; 4]) -> Result<T, i32> {
+    let mut v = T::default();
+    info(fd, query, u, &mut v as *mut T as *mut u8, core::mem::size_of::<T>())?;
+    Ok(v)
+}
+
+fn gem_create(fd: c_int, size: u64, domains: u64, flags: u64) -> Result<u32, i32> {
+    let mut a = [size, 4096, domains, flags];
+    io(fd, IOCTL_GEM_CREATE, &mut a)?;
+    Ok(a[0] as u32)
+}
+fn va_op(fd: c_int, handle: u32, op: u32, va: u64, off: u64, size: u64, flags: u32) -> Result<(), i32> {
+    let mut v = GemVa { handle, operation: op, flags, va_address: va, offset_in_bo: off, map_size: size, ..Default::default() };
+    io(fd, IOCTL_GEM_VA, &mut v)
+}
+
+const RW_FLAGS: u32 = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE;
+
+/// One CS with an IB (+ optional syncobj-out chunk). Returns the sequence number.
+fn submit(fd: c_int, ctx: u32, list: u32, ib_va: u64, ib_bytes: u32, ip: u32, ring: u32, syncobj_out: u32) -> Result<u64, i32> {
+    let ib = CsChunkIb { pad: 0, flags: 0, va_start: ib_va, ib_bytes, ip_type: ip, ip_instance: 0, ring };
+    let sem = CsChunkSem { handle: syncobj_out };
+    let mut chunks = [
+        CsChunk { chunk_id: AMDGPU_CHUNK_ID_IB, length_dw: (core::mem::size_of::<CsChunkIb>() / 4) as u32, chunk_data: &ib as *const _ as u64 },
+        CsChunk { chunk_id: AMDGPU_CHUNK_ID_SYNCOBJ_OUT, length_dw: 1, chunk_data: &sem as *const _ as u64 },
+    ];
+    let ptrs = [&mut chunks[0] as *mut CsChunk as u64, &mut chunks[1] as *mut CsChunk as u64];
+    let n = if syncobj_out != 0 { 2 } else { 1 };
+    let mut c = [0u64; 3];
+    // struct drm_amdgpu_cs_in: ctx_id, bo_list_handle, num_chunks, flags, chunks
+    c[0] = ctx as u64 | (list as u64) << 32;
+    c[1] = n as u64;
+    c[2] = ptrs.as_ptr() as u64;
+    io(fd, IOCTL_CS, &mut c)?;
+    Ok(c[0])
+}
+
+fn bytes_eq<T>(a: &T, b: &T) -> bool {
+    let n = core::mem::size_of::<T>();
+    unsafe { core::slice::from_raw_parts(a as *const T as *const u8, n) == core::slice::from_raw_parts(b as *const T as *const u8, n) }
+}
+
+fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
+    unsafe {
+        let fd = open(path.as_ptr(), 0);
+        if fd < 0 { return 0; }
+        let n = read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+        close(fd);
+        if n < 0 { 0 } else { n as usize }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    for i in 1..argc.max(1) as usize {
+        let a = *argv.add(i);
+        if !a.is_null() && *a == b'-' && *a.add(1) == b'v' { VERBOSE = true; }
+    }
+    out(b"--- amdfaketest: amdgpu fake UAPI ---\n");
+    let fd = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    report(b"open_render_node", fd >= 0);
+    if fd < 0 { return 1; }
+
+    // ── identity (amdgpu_device_initialize: drmGetVersion, drmGetDevice2) ────
+    let mut name = [0u8; 32];
+    let mut v = [0u64; 5];
+    // struct drm_version: major, minor, patch (i32 x3), pad, name_len, name, date_len, date, desc_len, desc
+    #[repr(C)] #[derive(Default)]
+    struct DrmVersion { major: i32, minor: i32, patch: i32, _pad: i32, name_len: usize, name: u64, date_len: usize, date: u64, desc_len: usize, desc: u64 }
+    let _ = &mut v;
+    let mut ver = DrmVersion { name_len: name.len(), name: name.as_mut_ptr() as u64, ..Default::default() };
+    let ok = io(fd, DRM_IOCTL_VERSION, &mut ver).is_ok() && &name[..ver.name_len.min(32)] == b"amdgpu";
+    report(b"version_name_amdgpu", ok);
+    if !ok { out(b"    (not an amdgpu node: boot with amdgpu.fake=1)\n"); return 1; }
+    note(b"version", (ver.major as u64) << 16 | (ver.minor as u64) << 8 | ver.patch as u64);
+    report(b"version_3_x", ver.major == 3 && ver.minor >= 49);
+    let mut b = [0u8; 16];
+    let n = read_file(b"/sys/class/drm/renderD128/device/vendor\0", &mut b);
+    let mut c = [0u8; 16];
+    let m = read_file(b"/sys/class/drm/renderD128/device/device\0", &mut c);
+    report(b"sysfs_pci_id_1002_164e", &b[..n] == b"0x1002\n" && &c[..m] == b"0x164e\n");
+
+    // ── AMDGPU_INFO (amdgpu_query_gpu_info_init and what Mesa ac_query_gpu_info asks) ─
+    report(b"info_accel_working", info_t::<u32>(fd, AMDGPU_INFO_ACCEL_WORKING, [0; 4]) == Ok(1));
+    let di = info_t::<DevInfo>(fd, AMDGPU_INFO_DEV_INFO, [0; 4]);
+    report(b"info_dev_info_matches_table", di.as_ref().map_or(false, |d| bytes_eq(d, &table::DEV_INFO)));
+    // A smaller buffer is truncated, not refused (libdrm 2.4.x asks with its own sizeof).
+    let mut small = [0u8; 40];
+    report(b"info_dev_info_truncates", info(fd, AMDGPU_INFO_DEV_INFO, [0; 4], small.as_mut_ptr(), 40).is_ok() && small[..4] == 0x164eu32.to_ne_bytes());
+    report(b"info_vram_gtt", info_t::<VramGtt>(fd, AMDGPU_INFO_VRAM_GTT, [0; 4]).map_or(false, |v| v.vram_size == table::VRAM_GTT.vram_size && v.gtt_size == table::VRAM_GTT.gtt_size));
+    let mem = info_t::<MemoryInfo>(fd, AMDGPU_INFO_MEMORY, [0; 4]);
+    report(b"info_memory", mem.map_or(false, |m| m.vram.total_heap_size == table::MEM_VRAM_TOTAL && m.gtt.usable_heap_size == table::MEM_GTT_USABLE));
+    let mut allok = true;
+    for t in 0..AMDGPU_HW_IP_NUM {
+        let cnt = info_t::<u32>(fd, AMDGPU_INFO_HW_IP_COUNT, [t, 0, 0, 0]);
+        let hw = info_t::<HwIp>(fd, AMDGPU_INFO_HW_IP_INFO, [t, 0, 0, 0]);
+        let want = table::HW_IP_COUNT[t as usize];
+        allok &= if want < 0 { cnt == Err(EINVAL) } else { cnt == Ok(want as u32) };
+        allok &= hw.map_or(false, |h| h.available_rings == table::HW_IP_INFO[t as usize].available_rings);
+    }
+    report(b"info_hw_ip_count_info", allok);
+    let fw = |t: u32| info_t::<Firmware>(fd, AMDGPU_INFO_FW_VERSION, [t, 0, 0, 0]);
+    report(b"info_fw_version", fw(4).map_or(false, |f| f.ver == 0xe && f.feature == 38) && fw(10).map_or(false, |f| f.ver == 0x544fdd) && fw(0x77).is_err());
+    let mmr = |off: u32| info_t::<u32>(fd, AMDGPU_INFO_READ_MMR_REG, [off, 1, 0xffff_ffff, 0]);
+    report(b"info_read_mmr_gb_addr_config", mmr(0x263e) == Ok(0x42) && mmr(0x1234) == Err(EINVAL));
+    let vc = info_t::<VideoCaps>(fd, AMDGPU_INFO_VIDEO_CAPS, [0, 0, 0, 0]);
+    report(b"info_video_caps_decode", vc.map_or(false, |c| c.codec_info[3].valid == 1 && c.codec_info[4].valid == 1));
+    let t0 = info_t::<u64>(fd, AMDGPU_INFO_TIMESTAMP, [0; 4]).unwrap_or(0);
+    let t1 = info_t::<u64>(fd, AMDGPU_INFO_TIMESTAMP, [0; 4]).unwrap_or(0);
+    report(b"info_timestamp_monotonic", t0 != 0 && t1 >= t0);
+    report(b"info_unknown_query_einval", info_t::<u32>(fd, 0x7f, [0; 4]) == Err(EINVAL));
+
+    // ── contexts ─────────────────────────────────────────────────────────────
+    let mut cx = [0u32; 4]; // drm_amdgpu_ctx_in: op, flags, ctx_id, priority
+    cx[0] = AMDGPU_CTX_OP_ALLOC_CTX;
+    let ctx_ok = io(fd, IOCTL_CTX, &mut cx).is_ok();
+    let ctx = cx[0];
+    report(b"ctx_alloc", ctx_ok && ctx != 0);
+    let mut q = [AMDGPU_CTX_OP_QUERY_STATE2, 0, ctx, 0];
+    report(b"ctx_query_state2_no_reset", io(fd, IOCTL_CTX, &mut q).is_ok() && q[0] == 0 && q[1] == 0);
+    let mut badc = [AMDGPU_CTX_OP_QUERY_STATE2, 0, 999, 0];
+    report(b"ctx_query_unknown_einval", fails_with(fd, IOCTL_CTX, &mut badc, EINVAL));
+
+    // ── memory: GEM_CREATE (VRAM + GTT), GEM_MMAP, CPU access, GEM_VA ─────────
+    let flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+    let vram = gem_create(fd, 1 << 20, AMDGPU_GEM_DOMAIN_VRAM, flags);
+    let gtt = gem_create(fd, 64 << 10, AMDGPU_GEM_DOMAIN_GTT, 0);
+    report(b"gem_create_vram_gtt", vram.is_ok() && gtt.is_ok());
+    let (vram, gtt) = (vram.unwrap_or(0), gtt.unwrap_or(0));
+    report(b"gem_create_bad_domain_einval", gem_create(fd, 4096, 0x80, 0) == Err(EINVAL) && gem_create(fd, 4096, AMDGPU_GEM_DOMAIN_GDS, 0) == Err(EINVAL));
+    report(b"gem_create_zero_einval", gem_create(fd, 0, AMDGPU_GEM_DOMAIN_GTT, 0) == Err(EINVAL));
+    let mem2 = info_t::<MemoryInfo>(fd, AMDGPU_INFO_MEMORY, [0; 4]).unwrap_or_default();
+    report(b"memory_usage_accounts_vram_gtt", mem2.vram.heap_usage == 1 << 20 && mem2.gtt.heap_usage == 64 << 10);
+    let mut mm = [vram as u64, 0u64];
+    let mmok = io(fd, IOCTL_GEM_MMAP, &mut mm).is_ok();
+    let p = if mmok { mmap(core::ptr::null_mut(), 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mm[0] as i64) } else { core::ptr::null_mut() };
+    let mapped = !p.is_null() && p as usize != usize::MAX;
+    report(b"gem_mmap_cpu_map", mapped);
+    if mapped {
+        let w = p as *mut u32;
+        let zero = w.read_volatile() == 0;
+        for i in 0..1024 { w.add(i * 256).write_volatile(0xA5A5_0000 ^ i as u32); }
+        let ok = zero && (0..1024).all(|i| w.add(i * 256).read_volatile() == 0xA5A5_0000 ^ i as u32);
+        report(b"gem_cpu_write_readback", ok);
+        munmap(p, 1 << 20);
+    }
+    let mut wi = [vram as u64, 0u64];
+    report(b"gem_wait_idle", io(fd, IOCTL_GEM_WAIT_IDLE, &mut wi).is_ok() && wi[0] == 0);
+    let mut cinfo = [0u64; 4];
+    let mut gop = GemOp { handle: vram, op: AMDGPU_GEM_OP_GET_GEM_CREATE_INFO, value: cinfo.as_mut_ptr() as u64 };
+    report(b"gem_op_get_create_info", io(fd, IOCTL_GEM_OP, &mut gop).is_ok() && cinfo[0] == 1 << 20 && cinfo[2] == AMDGPU_GEM_DOMAIN_VRAM);
+
+    // GEM_VA (amdgpu_bo_va_op): map the VRAM BO at 1 GiB and the GTT BO at 2 GiB.
+    const VA0: u64 = 0x4000_0000;
+    const VA1: u64 = 0x8000_0000;
+    report(b"gem_va_map", va_op(fd, vram, AMDGPU_VA_OP_MAP, VA0, 0, 1 << 20, RW_FLAGS).is_ok() && va_op(fd, gtt, AMDGPU_VA_OP_MAP, VA1, 0, 64 << 10, RW_FLAGS).is_ok());
+    report(b"gem_va_overlap_einval", va_op(fd, gtt, AMDGPU_VA_OP_MAP, VA0 + 0x1000, 0, 4096, RW_FLAGS) == Err(EINVAL));
+    report(b"gem_va_misaligned_einval", va_op(fd, gtt, AMDGPU_VA_OP_MAP, VA1 + 0x100000 + 1, 0, 4096, RW_FLAGS) == Err(EINVAL));
+    report(b"gem_va_below_window_einval", va_op(fd, gtt, AMDGPU_VA_OP_MAP, 0x1000, 0, 4096, RW_FLAGS) == Err(EINVAL));
+    report(b"gem_va_past_bo_einval", va_op(fd, gtt, AMDGPU_VA_OP_MAP, VA1 + 0x200000, 0, 128 << 10, RW_FLAGS) == Err(EINVAL));
+    report(b"gem_va_bad_flags_einval", va_op(fd, gtt, AMDGPU_VA_OP_MAP, VA1 + 0x200000, 0, 4096, 1 << 20) == Err(EINVAL));
+    report(b"gem_va_high_half_map", va_op(fd, gtt, AMDGPU_VA_OP_MAP, table::DEV_INFO.high_va_offset + 0x10000, 0, 4096, RW_FLAGS).is_ok());
+    report(b"gem_va_unmap_unmap", va_op(fd, gtt, AMDGPU_VA_OP_UNMAP, table::DEV_INFO.high_va_offset + 0x10000, 0, 4096, 0).is_ok()
+        && va_op(fd, gtt, AMDGPU_VA_OP_UNMAP, table::DEV_INFO.high_va_offset + 0x10000, 0, 4096, 0) == Err(ENOENT));
+
+    // ── BO list (amdgpu_bo_list_create_raw) ──────────────────────────────────
+    let entries = [BoListEntry { bo_handle: vram, bo_priority: 0 }, BoListEntry { bo_handle: gtt, bo_priority: 0 }];
+    let mut bl = BoListIn { operation: AMDGPU_BO_LIST_OP_CREATE, list_handle: 0, bo_number: 2, bo_info_size: 8, bo_info_ptr: entries.as_ptr() as u64 };
+    let blok = io(fd, IOCTL_BO_LIST, &mut bl).is_ok();
+    // out.list_handle overwrites the first u32 of the in struct (the operation field).
+    let list = bl.operation;
+    report(b"bo_list_create", blok && list != 0);
+    let bad = [BoListEntry { bo_handle: 777, bo_priority: 0 }];
+    let mut bl2 = BoListIn { operation: AMDGPU_BO_LIST_OP_CREATE, list_handle: 0, bo_number: 1, bo_info_size: 8, bo_info_ptr: bad.as_ptr() as u64 };
+    report(b"bo_list_bad_handle_enoent", fails_with(fd, IOCTL_BO_LIST, &mut bl2, ENOENT));
+
+    // ── command submission: an empty IB, a syncobj output, the fence waits ────
+    let ib = gtt; // the IB lives in the GTT BO mapped at VA1: map it CPU-side and write NOPs
+    let mut ibmm = [ib as u64, 0u64];
+    let ibp = if io(fd, IOCTL_GEM_MMAP, &mut ibmm).is_ok() { mmap(core::ptr::null_mut(), 64 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ibmm[0] as i64) } else { core::ptr::null_mut() };
+    if !ibp.is_null() && ibp as usize != usize::MAX {
+        for i in 0..8 { (ibp as *mut u32).add(i).write_volatile(0xffff_1000); } // PACKET3 NOPs
+        munmap(ibp, 64 << 10);
+    }
+    let mut so = [0u32; 2];
+    report(b"syncobj_create", io(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut so).is_ok() && so[0] != 0);
+    let sync = so[0];
+    let s1 = submit(fd, ctx, list, VA1, 32, AMDGPU_HW_IP_GFX, 0, sync);
+    report(b"cs_gfx_empty_ib_seq1", s1 == Ok(1));
+    let s2 = submit(fd, ctx, list, VA1, 32, AMDGPU_HW_IP_GFX, 0, 0);
+    report(b"cs_gfx_second_seq2", s2 == Ok(2));
+    report(b"cs_compute_and_dma", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_COMPUTE, 0, 0) == Ok(1) && submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_DMA, 0, 0) == Ok(1));
+    // amdgpu_cs_query_fence_status -> DRM_AMDGPU_WAIT_CS
+    let mut wc = WaitCsIn { handle: 2, timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+    report(b"wait_cs_signalled", io(fd, IOCTL_WAIT_CS, &mut wc).is_ok() && wc.handle == 0);
+    let mut wc2 = WaitCsIn { handle: 99, timeout: 0, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+    report(b"wait_cs_future_seq_einval", fails_with(fd, IOCTL_WAIT_CS, &mut wc2, EINVAL));
+    let fences = [Fence { ctx_id: ctx, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, seq_no: 1 }, Fence { ctx_id: ctx, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, seq_no: 2 }];
+    let mut wf = [fences.as_ptr() as u64, 2u64 | 1u64 << 32, 1_000_000_000u64];
+    report(b"wait_fences_all_signalled", io(fd, IOCTL_WAIT_FENCES, &mut wf).is_ok() && wf[0] as u32 == 1);
+    // The syncobj output carries the (signalled) fence: SYNCOBJ_WAIT returns at once.
+    let h = [sync];
+    let mut sw = [h.as_ptr() as u64, 0, 0, 0u64]; // handles, timeout_nsec, count|flags<<32, first_signaled|pad<<32
+    sw[2] = 1;
+    report(b"syncobj_out_signalled", io(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut sw).is_ok());
+
+    // ── submission errors (amdgpu_cs_ioctl / amdgpu_cs_pass1) ────────────────
+    report(b"cs_ib_outside_mapping_einval", submit(fd, ctx, 0, 0x1_0000_0000, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
+    report(b"cs_ib_past_mapping_einval", submit(fd, ctx, 0, VA1 + (64 << 10) - 32, 64, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
+    report(b"cs_unknown_ctx_einval", submit(fd, 4242, 0, VA1, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
+    report(b"cs_absent_ip_einval", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_UVD, 0, 0) == Err(EINVAL));
+    report(b"cs_bad_ring_einval", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_GFX, 5, 0) == Err(EINVAL));
+    report(b"cs_unknown_bo_list_enoent", submit(fd, ctx, 31337, VA1, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(ENOENT));
+    report(b"cs_unaligned_ib_einval", submit(fd, ctx, 0, VA1 + 4, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
+
+    // ── teardown ─────────────────────────────────────────────────────────────
+    let mut hs = [sync, 0u32];
+    let _ = io(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut hs);
+    let mut fr = [ctx, 0, 0, 0];
+    fr[0] = AMDGPU_CTX_OP_FREE_CTX; fr[2] = ctx;
+    report(b"ctx_free_then_unknown", io(fd, IOCTL_CTX, &mut fr).is_ok() && { let mut f2 = [AMDGPU_CTX_OP_FREE_CTX, 0, ctx, 0]; fails_with(fd, IOCTL_CTX, &mut f2, EINVAL) });
+    let mut cl = [vram, 0u32];
+    let mut cl2 = [vram, 0u32];
+    report(b"gem_close_vram", io(fd, DRM_IOCTL_GEM_CLOSE, &mut cl).is_ok() && io(fd, DRM_IOCTL_GEM_CLOSE, &mut cl2).is_err());
+    let mem3 = info_t::<MemoryInfo>(fd, AMDGPU_INFO_MEMORY, [0; 4]).unwrap_or_default();
+    report(b"memory_usage_released", mem3.vram.heap_usage == 0);
+    close(fd);
+    // Reopen: a fresh VM has none of the old mappings and a fresh context counter.
+    let fd2 = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    let mut cx2 = [AMDGPU_CTX_OP_ALLOC_CTX, 0, 0, 0];
+    report(b"reopen_fresh_ctx_ids", fd2 >= 0 && io(fd2, IOCTL_CTX, &mut cx2).is_ok() && cx2[0] == 1);
+    if fd2 >= 0 { close(fd2); }
+    out(b"--- amdfaketest done, failures = ");
+    out_num(FAILS as u64, false);
+    out(b"\n");
+    FAILS
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    out(b"amdfaketest: PANIC\n");
+    loop {}
+}
