@@ -240,6 +240,8 @@ struct Buf {
     fds: [i32; 2],
     /// USERPTR addresses the application passed, per plane (the kernel copies through its own bounce memory).
     uptr: [u64; 2],
+    /// Length of each plane as created (CREATE_BUFS may ask for more than the format; QUERYBUF reports this).
+    len: [u32; 2],
     st: BState,
     used: u32,
     flags: u32,
@@ -876,7 +878,7 @@ fn buf_fill(b: &mut [u8; 88], q: &Queue, idx: usize, out: bool, mp: bool, user_p
         p32(b, 8, 0);
         p32(b, 72, np as u32);
         let mut pl = alloc::vec![0u8; 64 * np];
-        for (k, sz) in [q.size, q.size2].iter().enumerate().take(np) {
+        for (k, sz) in bf.len.iter().enumerate().take(np) {
             let o = k * 64;
             p32(&mut pl, o, if k == 0 { bf.used } else if bf.used != 0 { *sz } else { 0 });
             p32(&mut pl, o + 4, *sz);
@@ -888,7 +890,7 @@ fn buf_fill(b: &mut [u8; 88], q: &Queue, idx: usize, out: bool, mp: bool, user_p
     } else {
         p32(b, 8, bf.used);
         if userptr { p64(b, 64, bf.uptr[0]); } else { p32(b, 64, if dmabuf { bf.fds[0] as u32 } else { off }); }
-        p32(b, 72, q.size);
+        p32(b, 72, bf.len[0]);
     }
     0
 }
@@ -1043,8 +1045,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 first = c.q(out).bufs.len();
             }
             let n = count.min(MAX_BUFS - first);
-            let size = c.q(out).size as usize;
-            let size2 = c.q(out).size2 as usize;
+            let (size, size2) = if create { (g32(&b, 44).max(c.q(out).size) as usize, if c.q(out).size2 != 0 { g32(&b, 64).max(c.q(out).size2) as usize } else { 0 }) } else { (c.q(out).size as usize, c.q(out).size2 as usize) };
             let mut got = 0;
             for _ in 0..n {
                 let mems = if memory == MEMORY_DMABUF { Ok((Mem::empty(), Mem::empty())) } else {
@@ -1055,7 +1056,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 };
                 match mems {
                     Ok((mem, mem2)) => {
-                        c.q(out).bufs.push(Buf { mem, mem2, fds: [-1; 2], uptr: [0; 2], st: BState::Dequeued, used: 0, flags: 0, seq: 0, ts_sec: 0, ts_usec: 0, req: 0 });
+                        c.q(out).bufs.push(Buf { mem, mem2, fds: [-1; 2], uptr: [0; 2], len: [size as u32, size2 as u32], st: BState::Dequeued, used: 0, flags: 0, seq: 0, ts_sec: 0, ts_usec: 0, req: 0 });
                         got += 1;
                     }
                     Err(e) => {
