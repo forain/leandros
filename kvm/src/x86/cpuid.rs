@@ -59,7 +59,9 @@ pub mod mask {
     pub const L1_EDX_APIC: u32 = 1 << 9;
 
     /// Fn0000_0007_0 EBX: FSGSBASE, BMI1, AVX2, SMEP, BMI2, ERMS, INVPCID, RDSEED, ADX, SMAP, CLFLUSHOPT, CLWB,
-    /// SHA. Hidden: TSC_ADJUST (1, MSR not emulated), PQM/PQE (12, 15), AVX-512 F/DQ/IFMA/CD/BW/VL (D5).
+    /// SHA. Hidden: PQM/PQE (12, 15), AVX-512 F/DQ/IFMA/CD/BW/VL (D5).
+    /// TSC_ADJUST (bit 1) is always offered: the MSR is emulated in software (svmtime), like Linux KVM does.
+    pub const L7_EBX_TSC_ADJUST: u32 = 1 << 1;
     pub const L7_EBX: u32 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
         | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 24) | (1 << 29);
     /// Fn0000_0007_0 ECX: UMIP, GFNI, VAES, VPCLMULQDQ, RDPID. Hidden: AVX-512 VBMI/VBMI2/VNNI/BITALG/
@@ -128,7 +130,7 @@ fn mask_leaf(function: u32, index: u32, h: [u32; 4], hostf: &dyn Fn(u32, u32) ->
             if e8 & E8_EBX_STIBP != 0 { edx |= L7_EDX_STIBP; }
             if e8 & E8_EBX_SSBD != 0 { edx |= L7_EDX_SSBD; }
             edx |= L7_EDX_ARCH_CAP;
-            [h[0], h[1] & L7_EBX, h[2] & L7_ECX, edx]
+            [h[0], (h[1] & L7_EBX) | L7_EBX_TSC_ADJUST, h[2] & L7_ECX, edx]
         }
         (7, 1) => [h[0] & L7_1_EAX, 0, 0, 0],
         (0xb, _) => [0, 0, 0, 0], // topology is userspace's; edx (x2APIC id) is filled per vCPU

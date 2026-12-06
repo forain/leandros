@@ -369,6 +369,8 @@ pub struct RunOut {
     pub abi_bad: u64,
     /// check mode: host state differed after the exit.
     pub state_changed: bool,
+    /// The abort check inside the CLGI window fired: no guest code ran, the VMCB is untouched.
+    pub aborted: bool,
 }
 
 static LAST_VM: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -376,16 +378,31 @@ static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS
 
 /// Enter the guest once and return at the next #VMEXIT (exit code and info are in the VMCB). The
 /// caller has filled the VMCB (intercepts incl. VMRUN, INTR and NMI, V_INTR_MASKING, guest state).
-/// `check` adds the ABI canary and the host-state comparison. Preemption is off for the entry and
+/// `check` adds the ABI canary and the host-state comparison. `abort` is evaluated once more with interrupts and GIF off
+/// (after the caller's own pre-entry check): true = return `aborted` without entering. Preemption is off for the entry and
 /// restored (with a possible reschedule) on return; the vCPU may be on another CPU next time.
 ///
 /// # Safety
 /// `hw.vmcb` is a valid VMCB page that no other CPU is running; ring 0.
-pub unsafe fn run(hw: &mut HwVcpu, check: bool) -> Result<RunOut, RunErr> {
+pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<RunOut, RunErr> {
     let c = caps().ok_or(RunErr::NoSvm)?;
     sched::preempt_disable();
     let cpu = crate::smp::arch_cpu_id().min(MAX_CPUS - 1);
     if let Err(e) = ensure_enabled(cpu) { sched::preempt_enable(); return Err(RunErr::Enable(e)); }
+
+    // Close the window first: a kick IPI sent after the caller's pre-entry check stays pending behind IF=0/GIF=0 and makes
+    // the guest exit the moment VMRUN sets GIF; the abort check below sees every request published before the IPI.
+    let mut flags: u64;
+    asm!("pushfq", "pop {}", "cli", out(reg) flags);
+    asm!("clgi", options(nomem, nostack));
+    if let Some(a) = abort {
+        if a() {
+            asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
+            if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
+            sched::preempt_enable();
+            return Ok(RunOut { cpu, abi_bad: 0, state_changed: false, aborted: true });
+        }
+    }
 
     // ASID generation and TLB control, VMCB clean bits, IBPB on a switch to another VM.
     let (slot, tlb) = asid_assign(&ASIDS[cpu], cpu, hw.asid, c.nasid, c.flush_by_asid, hw.flush);
@@ -401,10 +418,6 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool) -> Result<RunOut, RunErr> {
     let swap = c.spec_ctrl && !c.v_spec_ctrl;
     let mut ctx = VmrunCtx { vmcb_pa: hw.vmcb_pa, host_vmcb_pa: HOST_PAGE[cpu].load(Ordering::Relaxed), gpr: hw.gpr,
                              spec_swap: swap as u64, guest_spec: hw.spec_ctrl, host_spec: 0 };
-    let mut flags: u64;
-    asm!("pushfq", "pop {}", "cli", out(reg) flags);
-    asm!("clgi", options(nomem, nostack));
-
     let before = if check { Some(host_snapshot(&c)) } else { None };
     let host_xcr0 = if hw.xcr0 != 0 && c.xsave { let h = xgetbv0(); if h != hw.xcr0 { xsetbv0(hw.xcr0); } h } else { 0 };
     let host_aux = if hw.switch_tsc_aux && c.rdtscp { let h = rdmsr_raw(MSR_TSC_AUX); wrmsr_raw(MSR_TSC_AUX, hw.tsc_aux); h } else { 0 };
@@ -425,5 +438,5 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool) -> Result<RunOut, RunErr> {
     asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
     if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
     sched::preempt_enable();
-    Ok(RunOut { cpu, abi_bad, state_changed })
+    Ok(RunOut { cpu, abi_bad, state_changed, aborted: false })
 }

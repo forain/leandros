@@ -46,7 +46,7 @@ pub fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> {
 }
 
 /// KVM_GET_MSRS / KVM_SET_MSRS: struct kvm_msrs { u32 nmsrs; u32 pad; entries[] }; returns the count processed.
-fn msrs_io(v: Option<(&mut XState, bool)>, arg: usize) -> isize {
+fn msrs_io(v: Option<(&Vm, &mut XState, bool)>, arg: usize) -> isize {
     let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return e };
     if n > 256 { return -EINVAL; }
     let mut ents = alloc::vec![KvmMsrEntry::default(); n as usize];
@@ -59,9 +59,9 @@ fn msrs_io(v: Option<(&mut XState, bool)>, arg: usize) -> isize {
                 done += 1;
             }
         }
-        Some((st, set)) => {
+        Some((vm, st, set)) => {
             for e in ents.iter_mut() {
-                if set { if st.msr_write(e.index, e.data, true).is_err() { break; } }
+                if set { if st.msr_write(vm, e.index, e.data, true).is_err() { break; } }
                 else { match st.msr_read(e.index) { Ok(x) => e.data = x, Err(()) => break } }
                 done += 1;
             }
@@ -75,19 +75,11 @@ fn msrs_io(v: Option<(&mut XState, bool)>, arg: usize) -> isize {
 pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_SET_TSS_ADDR | KVM_SET_IDENTITY_MAP_ADDR => 0,
-        KVM_GET_CLOCK => {
-            let c = KvmClockData { clock: sched::monotonic_ns().wrapping_add(*CLOCK_OFF.lock()), flags: 0, ..Default::default() };
-            let _ = vm;
-            wr(arg, &c)
-        }
-        KVM_SET_CLOCK => match rd::<KvmClockData>(arg) {
-            Ok(c) => { *CLOCK_OFF.lock() = c.clock.wrapping_sub(sched::monotonic_ns()); 0 }
-            Err(e) => e,
-        },
+        KVM_GET_CLOCK => wr(arg, &time::get_clock(vm)),
+        KVM_SET_CLOCK => match rd::<KvmClockData>(arg) { Ok(c) => time::set_clock(vm, &c), Err(e) => e },
         _ => return None,
     })
 }
-static CLOCK_OFF: Mutex<u64> = Mutex::new(0);
 
 fn st_of<'a>(g: &'a mut spin::MutexGuard<'_, RunState>, vm: &Vm, id: u32) -> Result<&'a mut XState, isize> {
     if g.st.is_none() { g.st = Some(XState::new(vm, id)?); }
@@ -164,8 +156,8 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             }
             Err(e) => e,
         },
-        KVM_GET_MSRS => msrs_io(Some((st, false)), arg),
-        KVM_SET_MSRS => msrs_io(Some((st, true)), arg),
+        KVM_GET_MSRS => msrs_io(Some((&v.vm, st, false)), arg),
+        KVM_SET_MSRS => msrs_io(Some((&v.vm, st, true)), arg),
         KVM_SET_CPUID2 => {
             let n: u32 = match rd::<u32>(arg) { Ok(n) => n, Err(e) => return Some(e) };
             if n > 256 { return Some(-EINVAL); }
@@ -233,12 +225,11 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         }
         KVM_SET_TSC_KHZ => {
             let want = arg as u32;
-            let host = host_tsc_khz();
-            // No TSC scaling in M1 (TscRate is off under nesting): the host rate within 250 ppm, else EINVAL.
-            let d = if want > host { want - host } else { host - want };
-            if host == 0 || (d as u64) * 1_000_000 > (host as u64) * 250 { -EINVAL } else { st.tsc_khz = want; 0 }
+            // No TSC scaling (TscRate is off under nesting): the host rate within 250 ppm, else EINVAL. The guest TSC keeps
+            // running at the host rate; kvmclock is computed from the host rate, so it stays exact.
+            if ::kvm::x86::pvclock::tsc_khz_ok(want, host_tsc_khz()) { st.tsc_khz = want; 0 } else { -EINVAL }
         }
-        KVM_KVMCLOCK_CTRL => 0,
+        KVM_KVMCLOCK_CTRL => time::kvmclock_ctrl(st),
         KVM_SET_SIGNAL_MASK => 0,
         KVM_GET_STATS_FD => -ENOTTY,
         KVM_ENABLE_CAP => -EINVAL,

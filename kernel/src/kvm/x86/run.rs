@@ -33,7 +33,7 @@ fn internal_error(run: *mut KvmRun, sub: u32, data: &[u64]) -> Flow {
 }
 
 /// Guest physical memory through the memslots (the VMM's address space is current).
-struct VmMem<'a> { vm: &'a Vm, v: &'a Vcpu }
+pub(super) struct VmMem<'a> { pub(super) vm: &'a Vm, pub(super) v: &'a Vcpu }
 impl GuestPhys for VmMem<'_> {
     fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
         let Some((hva, _)) = self.vm.slots.lock().gpa_to_hva(gpa) else { return false };
@@ -219,17 +219,20 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
             return -EINTR;
         }
         v.req.swap(0, Ordering::SeqCst);
+        super::time::pv_update(vm, v, st);
         prepare_entry(st, run);
         v.guest_cpu.store(unsafe { sched::cpu_id() }, Ordering::Relaxed);
         v.in_guest.store(true, Ordering::SeqCst);
         sched::set_current_vcpu_mode(sched::task::VCPU_IN_GUEST);
         core::sync::atomic::fence(Ordering::SeqCst);
-        let abort = v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || sched::signal::has_deliverable_signal();
+        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || sched::signal::has_deliverable_signal();
         let mut ran = false;
         let mut err = None;
-        if !abort {
+        if !abort_now() {
             if vm.flush_enter(v.id as usize) { st.hw.0.flush = true; }
-            match unsafe { svm::run(&mut st.hw.0, false) } { Ok(_) => ran = true, Err(e) => err = Some(e) }
+            // The same check runs again inside svm::run after CLGI: a kick IPI landing after the check above is either seen
+            // there or stays pending behind GIF and exits the guest at once (no wait for the next host tick).
+            match unsafe { svm::run(&mut st.hw.0, false, Some(&abort_now)) } { Ok(o) => ran = !o.aborted, Err(e) => err = Some(e) }
             vm.flush_exit(v.id as usize);
         }
         sched::set_current_vcpu_mode(sched::task::VCPU_OUTSIDE);
@@ -319,7 +322,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
                 }
             } else {
                 let val = (st.gpr(2) << 32) | (st.gpr(0) & 0xffff_ffff);
-                match st.msr_write(idx, val, false) { Ok(()) => advance(st), Err(()) => msr_gp(st, idx, true) }
+                match st.msr_write(vm, idx, val, false) { Ok(()) => advance(st), Err(()) => msr_gp(st, idx, true) }
             }
             Flow::Resume
         }

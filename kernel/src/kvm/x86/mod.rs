@@ -8,6 +8,7 @@ use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
 mod ioctl;
 mod run;
 mod state;
+mod time;
 pub(super) mod uapi;
 
 pub(super) use state::{Pending, XState};
@@ -22,10 +23,14 @@ pub struct VmArch {
     pub flush_gen: FlushGen,
     /// Indexed by vCPU id.
     pub flush: [VcpuFlush; KVM_MAX_VCPUS as usize],
+    /// Masterclock and TSC write sync (`time.rs`); `time_gen` is bumped by KVM_SET_CLOCK so every vCPU republishes its kvmclock record.
+    pub time: Mutex<time::VmTime>,
+    pub time_gen: AtomicU32,
 }
 impl VmArch {
     pub(super) fn new(_s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
-        VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize] }
+        VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize],
+                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0) }
     }
 }
 

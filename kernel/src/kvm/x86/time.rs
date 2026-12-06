@@ -1,0 +1,144 @@
+//! Guest time (svm.md lane 11): TSC offset sync, TSC_ADJUST, the kvmclock masterclock, the wall clock, KVM_GET/SET_CLOCK and
+//! KVM_KVMCLOCK_CTRL. No TSC scaling (TSC_RATIO #GPs under nesting): the guest TSC runs at the host rate, offset only.
+//!
+//! The masterclock is `kvm::x86::pvclock::Master`: a linear host-TSC -> nanosecond base of our own (not `monotonic_ns`), so
+//! every vCPU's record derives from the same line and a record published at any time agrees with every other one. The
+//! records carry PVCLOCK_TSC_STABLE_BIT: the offsets are synchronised (`TscSync`), the host TSC is one clock.
+use super::ioctl::host_tsc_khz;
+use super::run::VmMem;
+use super::state::*;
+use super::*;
+use ::kvm::x86::abi::KvmClockData;
+use ::kvm::x86::msr;
+use ::kvm::x86::pvclock::*;
+use ::kvm::x86::walk::GuestPhys;
+
+/// VM-wide clock state (`VmArch::time`).
+pub struct VmTime { pub master: Master, pub sync: TscSync }
+
+impl VmTime {
+    pub fn new() -> VmTime {
+        // The guest TSC reads 0 here and kvmclock reads 0 here, on every vCPU.
+        VmTime { master: Master { tsc0: rdtsc(), ns0: 0, khz: host_tsc_khz() }, sync: TscSync::default() }
+    }
+}
+
+/// KVM_CLOCK_* flags of `struct kvm_clock_data`.
+pub const KVM_CLOCK_TSC_STABLE: u32 = 2;
+pub const KVM_CLOCK_REALTIME: u32 = 4;
+pub const KVM_CLOCK_HOST_TSC: u32 = 8;
+
+/// A new vCPU: guest TSC 0 at VM creation, the same offset on every vCPU of the VM (synchronised).
+pub fn init_vcpu(vm: &Vm, st: &mut XState) {
+    let t = vm.arch.time.lock();
+    st.vmcb().control.tsc_offset = 0u64.wrapping_sub(t.master.tsc0);
+    st.tsc_adjust = 0;
+    st.pv_gen = vm.arch.time_gen.load(Ordering::Relaxed);
+}
+
+/// WRMSR / KVM_SET_MSRS of IA32_TSC. Writes that agree with the previous write of any vCPU within a second share its offset.
+pub fn tsc_write(vm: &Vm, st: &mut XState, val: u64, host: bool) {
+    let now = sched::monotonic_ns();
+    let host_tsc = rdtsc();
+    let khz = host_tsc_khz();
+    let (off, _) = vm.arch.time.lock().sync.write(val, now, host_tsc, khz);
+    let old = st.vmcb().control.tsc_offset;
+    st.vmcb().control.tsc_offset = off;
+    // A guest write moves TSC_ADJUST by the same amount; userspace restoring state sets TSC_ADJUST itself.
+    if !host { st.tsc_adjust = st.tsc_adjust.wrapping_add(off.wrapping_sub(old)); }
+    st.pv_dirty = true;
+}
+
+/// WRMSR / KVM_SET_MSRS of IA32_TSC_ADJUST: a guest write adds the difference to the offset (the TSC moves), a host write
+/// only restores the value.
+pub fn tsc_adjust_write(st: &mut XState, val: u64, host: bool) {
+    if !host {
+        let c = &mut st.vmcb().control;
+        c.tsc_offset = c.tsc_offset.wrapping_add(val.wrapping_sub(st.tsc_adjust));
+        st.pv_dirty = true;
+    }
+    st.tsc_adjust = val;
+}
+
+/// MSR_KVM_SYSTEM_TIME(_NEW) and MSR_KVM_WALL_CLOCK(_NEW). The records are written on the next entry (`pv_update`).
+pub fn pv_msr_write(st: &mut XState, idx: u32, val: u64) {
+    match idx {
+        msr::MSR_KVM_WALL_CLOCK | msr::MSR_KVM_WALL_CLOCK_NEW => { st.wall_gpa = val; st.wall_dirty = true; }
+        _ => {
+            // A record must lie within one page; one that does not leaves the clock disabled.
+            let gpa = val & !1;
+            st.pv_time = if val & 1 != 0 && (gpa & 0xfff) as usize + TIME_INFO_SIZE <= 4096 { val } else { gpa };
+            st.pv_dirty = true;
+        }
+    }
+}
+
+/// Publish the pvclock records that changed (called before every entry, on the vCPU's own thread, VMM address space).
+pub fn pv_update(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
+    if st.wall_dirty {
+        st.wall_dirty = false;
+        write_wall_clock(vm, v, st);
+    }
+    if st.pv_time & 1 == 0 { st.pv_dirty = false; return; }
+    let gen = vm.arch.time_gen.load(Ordering::Acquire);
+    let now = rdtsc();
+    let khz = host_tsc_khz() as u64;
+    // Refresh about every 2 s of TSC too: the record is exact to 2^-31 per tick, a fresh base keeps that error tiny.
+    let stale = now.wrapping_sub(st.pv_stamp) > khz * 2000;
+    if !st.pv_dirty && st.pv_gen == gen && !stale { return; }
+    let master = vm.arch.time.lock().master;
+    let mut flags = PVCLOCK_TSC_STABLE_BIT;
+    if st.guest_stopped { flags |= PVCLOCK_GUEST_STOPPED; st.guest_stopped = false; }
+    let off = st.vmcb().control.tsc_offset;
+    let begun = version_begin(st.pv_ver);
+    let Some(rec) = master.record(now, off, flags, begun) else { return };
+    let gpa = st.pv_time & !1;
+    let mut mem = VmMem { vm, v };
+    // Odd version + body, then the even version: a reader that raced with this retries.
+    if !mem.write(gpa, &rec.to_bytes()) { return; }
+    let end = version_end(begun);
+    if !mem.write(gpa, &end.to_le_bytes()) { return; }
+    st.pv_ver = end;
+    st.pv_stamp = now;
+    st.pv_gen = gen;
+    st.pv_dirty = false;
+}
+
+/// pvclock_wall_clock: the real time at kvmclock = 0 (boot time of the guest clock), under the odd/even version protocol.
+fn write_wall_clock(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
+    let gpa = st.wall_gpa;
+    if gpa == 0 || (gpa & 0xfff) as usize + WALL_CLOCK_SIZE > 4096 { return; }
+    let master = vm.arch.time.lock().master;
+    let boot = sched::realtime_ns().wrapping_sub(master.ns_at(rdtsc()));
+    let mut mem = VmMem { vm, v };
+    let mut vb = [0u8; 4];
+    let ver = if mem.read(gpa, &mut vb) { u32::from_le_bytes(vb) } else { 0 };
+    let begun = version_begin(ver);
+    if !mem.write(gpa, &wall_clock_bytes(begun, (boot / 1_000_000_000) as u32, (boot % 1_000_000_000) as u32)) { return; }
+    let _ = mem.write(gpa, &version_end(begun).to_le_bytes());
+}
+
+/// KVM_GET_CLOCK.
+pub fn get_clock(vm: &Vm) -> KvmClockData {
+    let host_tsc = rdtsc();
+    let ns = vm.arch.time.lock().master.ns_at(host_tsc);
+    KvmClockData { clock: ns, flags: KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC, pad0: 0,
+                   realtime: sched::realtime_ns(), host_tsc, pad: [0; 4] }
+}
+
+/// KVM_SET_CLOCK: the clock reads `c.clock` now; every vCPU republishes on its next entry.
+pub fn set_clock(vm: &Vm, c: &KvmClockData) -> isize {
+    if c.flags & !(KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC) != 0 { return -EINVAL; }
+    vm.arch.time.lock().master.set(c.clock, rdtsc());
+    vm.arch.time_gen.fetch_add(1, Ordering::AcqRel);
+    0
+}
+
+/// KVM_KVMCLOCK_CTRL: the guest was paused by the host; its next record carries PVCLOCK_GUEST_STOPPED. EINVAL while the guest
+/// has not enabled kvmclock.
+pub fn kvmclock_ctrl(st: &mut XState) -> isize {
+    if st.pv_time & 1 == 0 { return -EINVAL; }
+    st.guest_stopped = true;
+    st.pv_dirty = true;
+    0
+}

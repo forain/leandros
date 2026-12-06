@@ -55,7 +55,20 @@ pub struct XState {
     pub xcr0: u64,
     pub dr: [u64; 4],
     pub tsc_khz: u32,
-    pub tsc_off: u64,
+    /// IA32_TSC_ADJUST (the TSC offset itself lives in the VMCB).
+    pub tsc_adjust: u64,
+    /// kvmclock: MSR_KVM_SYSTEM_TIME value as written (bit 0 = enabled), the version counter of the page, the host TSC
+    /// of the last publish, the VM clock generation it matches, and whether the record must be rewritten on next entry.
+    pub pv_time: u64,
+    pub pv_ver: u32,
+    pub pv_stamp: u64,
+    pub pv_gen: u32,
+    pub pv_dirty: bool,
+    /// KVM_KVMCLOCK_CTRL: report PVCLOCK_GUEST_STOPPED in the next record.
+    pub guest_stopped: bool,
+    /// MSR_KVM_WALL_CLOCK value (guest physical address of the wall-clock record) and a pending (re)write of it.
+    pub wall_gpa: u64,
+    pub wall_dirty: bool,
     /// Event state: injected parts come from EXITINTINFO / SET_VCPU_EVENTS, applied on the next entry.
     pub ev: KvmVcpuEvents,
     pub nmi_pending: u32,
@@ -114,7 +127,7 @@ impl XState {
         let mut st = Box::new(XState {
             vmcb, iopm, msrpm, fp_guest, fp_host, hw: Hw(hw), cpuid: Vec::new(), msrs: MsrFile::new(&HostMsrs::default()),
             mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
-            tsc_khz: 0, tsc_off: 0, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
+            tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true,
         });
@@ -130,6 +143,7 @@ impl XState {
             (p.add(24) as *mut u32).write(0x1f80);
         }
         st.reset_vmcb(vm.s2.lock().root_pa());
+        time::init_vcpu(vm, &mut st);
         Ok(st)
     }
 
@@ -297,6 +311,8 @@ impl XState {
             Some(Route::Pat) => s.g_pat,
             Some(Route::ApicBase) => self.apic_base,
             Some(Route::Tsc) => rdtsc().wrapping_add(self.vmcb().control.tsc_offset),
+            Some(Route::TscAdjust) => self.tsc_adjust,
+            Some(Route::PvClock) => match idx { msr::MSR_KVM_WALL_CLOCK | msr::MSR_KVM_WALL_CLOCK_NEW => self.wall_gpa, _ => self.pv_time },
             Some(Route::Vmcb) => match idx {
                 msr::MSR_STAR => s.star, msr::MSR_LSTAR => s.lstar, msr::MSR_CSTAR => s.cstar, msr::MSR_SFMASK => s.sfmask,
                 msr::MSR_FS_BASE => s.fs.base, msr::MSR_GS_BASE => s.gs.base, msr::MSR_KERNEL_GS_BASE => s.kernel_gs_base,
@@ -310,7 +326,7 @@ impl XState {
         })
     }
 
-    pub fn msr_write(&mut self, idx: u32, val: u64, host: bool) -> Result<(), ()> {
+    pub fn msr_write(&mut self, vm: &Vm, idx: u32, val: u64, host: bool) -> Result<(), ()> {
         use ::kvm::x86::msr::{Effect, MsrErr, Route};
         match self.msrs.write(idx, val, host, &self.mf) {
             Ok(Effect::Ibpb) => { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } return Ok(()); }
@@ -330,7 +346,9 @@ impl XState {
             }
             Some(Route::Pat) => { if !msr::validate_pat(val) { return Err(()); } self.vmcb().save.g_pat = val; }
             Some(Route::ApicBase) => self.apic_base = val,
-            Some(Route::Tsc) => { self.vmcb().control.tsc_offset = val.wrapping_sub(rdtsc()); }
+            Some(Route::Tsc) => time::tsc_write(vm, self, val, host),
+            Some(Route::TscAdjust) => time::tsc_adjust_write(self, val, host),
+            Some(Route::PvClock) => time::pv_msr_write(self, idx, val),
             Some(Route::Vmcb) => {
                 let canon = |v: u64| ((v << 16) as i64 >> 16) as u64 == v;
                 let s = &mut self.vmcb().save;

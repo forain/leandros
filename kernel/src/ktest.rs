@@ -349,7 +349,7 @@ fn t_svmswitch() -> T {
             while let Some(code) = expect {
                 let mut tries = 0;
                 loop {
-                    let out = match unsafe { svm::run(&mut hw, true) } { Ok(o) => o, Err(e) => { t.check(false, &format!("run failed: {:?}", e)); break 'iter; } };
+                    let out = match unsafe { svm::run(&mut hw, true, None) } { Ok(o) => o, Err(e) => { t.check(false, &format!("run failed: {:?}", e)); break 'iter; } };
                     entries += 1;
                     if out.cpu != last_cpu { if last_cpu != usize::MAX { migrations += 1; } last_cpu = out.cpu; SVM_RUN_CPU.store(out.cpu, Ordering::Release); }
                     if out.abi_bad != 0 { abi_bad += 1; }
@@ -393,7 +393,7 @@ fn t_svmswitch() -> T {
         let mut kicked = false;
         let k0: u64 = (0..ncpu.max(1)).map(svm::kick_count).sum();
         for _ in 0..20_000 {
-            let out = match unsafe { svm::run(&mut hw, false) } { Ok(o) => o, Err(_) => break };
+            let out = match unsafe { svm::run(&mut hw, false, None) } { Ok(o) => o, Err(_) => break };
             SVM_RUN_CPU.store(out.cpu, Ordering::Release);
             if rd!(control.exit_code) == exit::INTR { kicked = true; }
             let k1: u64 = (0..ncpu.max(1)).map(svm::kick_count).sum();

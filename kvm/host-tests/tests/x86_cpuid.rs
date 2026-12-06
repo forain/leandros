@@ -34,7 +34,7 @@ fn ours(opts: &Opts) -> Vec<Entry> {
 /// this table exactly: a new difference fails, and so does a stale row.
 const ALLOWED: &[(u32, u32, usize, u32, &str)] = &[
     (1, 0, 1, 0x0400_0000, "EBX[31:24] initial APIC id: per vCPU, set by userspace/guest filter; the golden captured CPU 4"),
-    (7, 0, 1, 0xd023_0002, "TSC_ADJUST (1, MSR not emulated); AVX-512 F/DQ/IFMA/BW/VL/CD (16, 17, 21, 28, 30, 31) hidden by the XCR0<=7 cap (D5)"),
+    (7, 0, 1, 0xd023_0000, "AVX-512 F/DQ/IFMA/BW/VL/CD (16, 17, 21, 28, 30, 31) hidden by the XCR0<=7 cap (D5)"),
     (7, 0, 2, 0x0000_58ca, "AVX-512 VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ (1, 6, 11, 12, 14), PKU (3), CET_SS (7): hidden (D5)"),
     (7, 0, 3, 0x1000_0000, "bit 28 (L1D_FLUSH): the IA32_FLUSH_CMD MSR is not emulated"),
     (7, 1, 0, 0x0000_0020, "AVX512_BF16: hidden (D5)"),

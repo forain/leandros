@@ -28,6 +28,14 @@ const KVM_INTERRUPT: usize = 0x4004ae86;
 const KVM_NMI: usize = 0xae9a;
 const KVM_GET_TSC_KHZ: usize = 0xaea3;
 const KVM_SET_TSC_KHZ: usize = 0xaea2;
+const KVM_GET_CLOCK_: usize = 0x8030ae7c;
+const KVM_SET_CLOCK_: usize = 0x4030ae7b;
+const KVM_KVMCLOCK_CTRL_: usize = 0xaead;
+const KVM_GET_XSAVE_: usize = 0x9000aea4;
+const KVM_SET_XSAVE_: usize = 0x5000aea5;
+const KVM_CAP_TSC_CONTROL: usize = 0x3c;
+const KVM_CAP_GET_TSC_KHZ: usize = 0x3d;
+const KVM_CAP_KVMCLOCK_CTRL: usize = 0x4c;
 const KVM_CAP_EXT_CPUID: usize = 0x7;
 const KVM_CAP_ADJUST_CLOCK: usize = 0x27;
 const KVM_CAP_DEBUGREGS: usize = 0x32;
@@ -237,6 +245,54 @@ g_dirty_s:
   hlt
 .globl g_dirty_e
 g_dirty_e:
+.globl g_pv_s
+g_pv_s:
+  mov $0x4b564d01, %ecx
+  mov $0x3001, %eax
+  xor %edx, %edx
+  wrmsr
+  mov $0x4b564d00, %ecx
+  mov $0x3100, %eax
+  wrmsr
+  mov $0x80, %dx
+  out %al, %dx
+  out %al, %dx
+  hlt
+.globl g_pv_e
+g_pv_e:
+.globl g_tsc_s
+g_tsc_s:
+  rdtsc
+  mov %eax, 0x2000
+  mov %edx, 0x2004
+  mov $0x80, %dx
+  out %al, %dx
+  rdtsc
+  mov %eax, 0x2008
+  mov %edx, 0x200c
+  hlt
+.globl g_tsc_e
+g_tsc_e:
+.globl g_adj_s
+g_adj_s:
+  mov $0x3b, %ecx
+  mov $0x10000000, %eax
+  xor %edx, %edx
+  wrmsr
+  mov $0x80, %dx
+  out %al, %dx
+  rdmsr
+  mov %eax, 0x2000
+  mov %edx, 0x2004
+  mov $0x10, %ecx
+  xor %eax, %eax
+  mov $2, %edx
+  wrmsr
+  mov $0x80, %dx
+  out %al, %dx
+  hlt
+.globl g_adj_e
+g_adj_e:
 .code64
 .globl g_long_s
 g_long_s:
@@ -257,6 +313,7 @@ extern "C" {
     static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
     static g_ro_s: u8; static g_ro_e: u8; static g_dirty_s: u8; static g_dirty_e: u8; static g_long_s: u8; static g_long_e: u8;
+    static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8;
 }
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
 macro_rules! code { ($s:ident, $e:ident) => { blob(&$s as *const u8, &$e as *const u8) } }
@@ -859,10 +916,262 @@ unsafe fn madvise_dontfork(p: *mut u8) {
     madvise(p as *mut c_void, RAM, 10 /* MADV_DONTFORK */);
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 19] = [
+// ---- time (svm.md lane 11): kvmclock, TSC sync/adjust/khz, XSAVE state, kick latency ---------------------------------
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ClockData { clock: u64, flags: u32, pad0: u32, realtime: u64, host_tsc: u64, pad: [u32; 4] }
+const MSR_TSC_: u32 = 0x10;
+const MSR_TSC_ADJUST_: u32 = 0x3b;
+
+unsafe fn get_msr(vcpu: c_int, idx: u32) -> Option<u64> {
+    let mut m: Msrs = core::mem::zeroed();
+    m.n = 1; m.e[0].index = idx;
+    if ioctl(vcpu, KVM_GET_MSRS, &mut m as *mut Msrs) != 1 { return None; }
+    Some(m.e[0].data)
+}
+unsafe fn set_msr(vcpu: c_int, idx: u32, val: u64) -> bool {
+    let mut m: Msrs = core::mem::zeroed();
+    m.n = 1; m.e[0].index = idx; m.e[0].data = val;
+    ioctl(vcpu, KVM_SET_MSRS, &m as *const Msrs) == 1
+}
+unsafe fn ram_bytes<const N: usize>(x: &X, off: usize) -> [u8; N] {
+    let mut b = [0u8; N];
+    for i in 0..N { b[i] = x.ram.add(off + i).read_volatile(); }
+    b
+}
+fn le32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+fn le64(b: &[u8]) -> u64 { u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) }
+/// What a guest computes from a pvclock record at guest TSC `tsc`.
+fn pv_ns(r: &[u8; 32], tsc: u64) -> u64 {
+    let (ts, st, mul, sh) = (le64(&r[8..]), le64(&r[16..]), le32(&r[24..]) as u128, r[28] as i8);
+    let d = tsc.wrapping_sub(ts) as u128;
+    let d = if sh >= 0 { d << sh as u32 } else { d >> (-(sh as i32)) as u32 };
+    st.wrapping_add(((d * mul) >> 32) as u64)
+}
+fn absdiff(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+unsafe fn ph_kvmclock() -> bool {
+    let n = b"kvmclock";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    // KVM CPUID leaves: signature, and clocksource as the only PV feature (svm.md D5).
+    {
+        static mut C: Cpuid2 = Cpuid2 { nent: 0, pad: 0, e: [CpuidEnt { function: 0, index: 0, flags: 0, eax: 0, ebx: 0, ecx: 0, edx: 0, pad: [0; 3] }; 128] };
+        C.nent = 128;
+        if ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &mut C as *mut Cpuid2) != 0 { return fail(n, b"GET_SUPPORTED_CPUID errno", errno() as u64); }
+        let (mut sig, mut feat) = (None, None);
+        for i in 0..C.nent as usize { let e = C.e[i]; if e.function == 0x4000_0000 { sig = Some(e); } if e.function == 0x4000_0001 { feat = Some(e); } }
+        let Some(sg) = sig else { return fail(n, b"no 0x40000000 leaf", 0) };
+        if (sg.ebx, sg.ecx, sg.edx) != (0x4b4d_564b, 0x564b_4d56, 0x0000_004d) { return fail(n, b"KVMKVMKVM signature", sg.ebx as u64); }
+        if sg.eax < 0x4000_0001 { return fail(n, b"max KVM leaf", sg.eax as u64); }
+        let Some(ft) = feat else { return fail(n, b"no 0x40000001 leaf", 0) };
+        if ft.eax != (1 << 0) | (1 << 3) | (1 << 24) { return fail(n, b"KVM features (want CLOCKSOURCE|CLOCKSOURCE2|STABLE only)", ft.eax as u64); }
+    }
+    for (c, name) in [(KVM_CAP_ADJUST_CLOCK, &b"ADJUST_CLOCK"[..]), (KVM_CAP_GET_TSC_KHZ, b"GET_TSC_KHZ"), (KVM_CAP_KVMCLOCK_CTRL, b"KVMCLOCK_CTRL")] {
+        if ioctl(kvm, KVM_CHECK_EXTENSION, c) <= 0 { return fail(n, name, 0); }
+    }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) != 0 { return fail(n, b"TSC_CONTROL must be 0 (no scaling)", 0); }
+    let Some(x) = setup_x(n, kvm, code!(g_pv_s, g_pv_e)) else { return false };
+    if ioctl(x.vcpu, KVM_KVMCLOCK_CTRL_, 0usize) != -1 || errno() != EINVAL_ { return fail(n, b"KVMCLOCK_CTRL before the guest enabled kvmclock (want EINVAL)", errno() as u64); }
+    if !expect_io(n, &x, b"guest enables kvmclock + wall clock", 0x80, true, 1) { return false; }
+    let rec: [u8; 32] = ram_bytes(&x, 0x3000);
+    let ver = le32(&rec[0..]);
+    if ver == 0 || ver & 1 != 0 { return fail(n, b"record version (want even, nonzero)", ver as u64); }
+    if rec[29] & 1 == 0 || rec[29] & 2 != 0 { return fail(n, b"record flags (want TSC_STABLE only)", rec[29] as u64); }
+    if le32(&rec[24..]) < (1 << 31) { return fail(n, b"tsc_to_system_mul not normalised", le32(&rec[24..]) as u64); }
+    let Some(tsc) = get_msr(x.vcpu, MSR_TSC_) else { return fail(n, b"GET_MSRS TSC errno", errno() as u64) };
+    let mut clk = ClockData::default();
+    if ioctl(x.vm, KVM_GET_CLOCK_, &mut clk as *mut ClockData) != 0 { return fail(n, b"GET_CLOCK errno", errno() as u64); }
+    if clk.flags & 2 == 0 { return fail(n, b"GET_CLOCK flags without TSC_STABLE", clk.flags as u64); }
+    let ns = pv_ns(&rec, tsc);
+    if absdiff(ns, clk.clock) > 50_000_000 { return fail(n, b"record and GET_CLOCK disagree by ns", absdiff(ns, clk.clock)); }
+    let wall: [u8; 12] = ram_bytes(&x, 0x3100);
+    let wv = le32(&wall[0..]);
+    if wv == 0 || wv & 1 != 0 { return fail(n, b"wall clock version", wv as u64); }
+    let boot = le32(&wall[4..]) as u64 * 1_000_000_000 + le32(&wall[8..]) as u64;
+    if absdiff(boot + clk.clock, clk.realtime) > 50_000_000 { return fail(n, b"wall clock + kvmclock vs realtime by ns", absdiff(boot + clk.clock, clk.realtime)); }
+    // SET_CLOCK moves the clock, every record follows on the next entry.
+    let bad = ClockData { clock: 0, flags: 0x80, ..Default::default() };
+    if ioctl(x.vm, KVM_SET_CLOCK_, &bad as *const ClockData) != -1 || errno() != EINVAL_ { return fail(n, b"SET_CLOCK with unknown flags (want EINVAL)", errno() as u64); }
+    let target = clk.clock + 5_000_000_000;
+    let set = ClockData { clock: target, ..Default::default() };
+    if ioctl(x.vm, KVM_SET_CLOCK_, &set as *const ClockData) != 0 { return fail(n, b"SET_CLOCK errno", errno() as u64); }
+    if !expect_io(n, &x, b"second out", 0x80, true, 1) { return false; }
+    let rec2: [u8; 32] = ram_bytes(&x, 0x3000);
+    if le32(&rec2[0..]) == ver || le32(&rec2[0..]) & 1 != 0 { return fail(n, b"record not republished after SET_CLOCK, version", le32(&rec2[0..]) as u64); }
+    let tsc2 = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    let mut clk2 = ClockData::default();
+    ioctl(x.vm, KVM_GET_CLOCK_, &mut clk2 as *mut ClockData);
+    if clk2.clock < target { return fail(n, b"GET_CLOCK after SET_CLOCK went backwards, ns short", target - clk2.clock); }
+    if absdiff(pv_ns(&rec2, tsc2), clk2.clock) > 50_000_000 { return fail(n, b"record after SET_CLOCK vs GET_CLOCK by ns", absdiff(pv_ns(&rec2, tsc2), clk2.clock)); }
+    // KVMCLOCK_CTRL: the next record carries GUEST_STOPPED.
+    if ioctl(x.vcpu, KVM_KVMCLOCK_CTRL_, 0usize) != 0 { return fail(n, b"KVMCLOCK_CTRL errno", errno() as u64); }
+    if !expect(n, &x, b"hlt", X_HLT) { return false; }
+    let rec3: [u8; 32] = ram_bytes(&x, 0x3000);
+    if rec3[29] & 2 == 0 { return fail(n, b"GUEST_STOPPED not set after KVMCLOCK_CTRL, flags", rec3[29] as u64); }
+    pass(n, b"KVM leaves, record/wall clock published and consistent with GET_CLOCK, SET_CLOCK republishes, KVMCLOCK_CTRL sets GUEST_STOPPED")
+}
+
+unsafe fn ph_tsc() -> bool {
+    let n = b"tsc";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    // Guest RDTSC follows the offset (set by SET_MSRS on the vCPU).
+    let Some(x) = setup_x(n, kvm, code!(g_tsc_s, g_tsc_e)) else { return false };
+    let khz = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
+    if khz < 100_000 { return fail(n, b"GET_TSC_KHZ", khz as u64); }
+    let khz = khz as u64;
+    let base: u64 = 5_000_000_000_000;
+    if !set_msr(x.vcpu, MSR_TSC_, base) { return fail(n, b"SET_MSRS TSC errno", errno() as u64); }
+    if !expect_io(n, &x, b"first rdtsc", 0x80, true, 1) { return false; }
+    let g1 = mem64(&x, 0x2000);
+    if g1 < base || g1 > base + khz * 20_000 { return fail(n, b"guest RDTSC after SET TSC=5e12 (ticks above base)", g1.wrapping_sub(base)); }
+    if !expect(n, &x, b"hlt", X_HLT) { return false; }
+    let g2 = mem64(&x, 0x2008);
+    if g2 < g1 || g2 > g1 + khz * 20_000 { return fail(n, b"second guest RDTSC not monotonic/close, delta", g2.wrapping_sub(g1)); }
+    // SET_TSC_KHZ: the host rate within 250 ppm, no scaling.
+    let host = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
+    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, host as usize + (host as usize) / 5000) != 0 { return fail(n, b"SET_TSC_KHZ +200 ppm errno", errno() as u64); }
+    if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != host + host / 5000 { return fail(n, b"GET_TSC_KHZ after SET", 0); }
+    for (bad, name) in [(host as usize + (host as usize) / 2000, &b"+500 ppm"[..]), (host as usize - (host as usize) / 2000, b"-500 ppm"), (host as usize / 2, b"half"), (0usize, b"zero")] {
+        if ioctl(x.vcpu, KVM_SET_TSC_KHZ, bad) != -1 || errno() != EINVAL_ { return fail(n, name, errno() as u64); }
+    }
+    // Offset sync across vCPUs: both start at guest TSC 0 at VM creation, one clock.
+    let Some((v1, _)) = new_vcpu(n, x.vm, kvm, 1) else { return false };
+    let (a, b) = (get_msr(x.vcpu, MSR_TSC_), get_msr(v1, MSR_TSC_));
+    let (Some(a), Some(b)) = (a, b) else { return fail(n, b"GET_MSRS TSC of vCPU 0/1", 0) };
+    // vCPU 0 was moved to 5e12 above; vCPU 1 is untouched: they must differ by about that.
+    if a < base { return fail(n, b"vCPU0 TSC", a); }
+    if b > khz * 600_000 { return fail(n, b"vCPU1 TSC at VM start (want ~0: since VM creation)", b); }
+    // Two writes of the same value within a second share an offset.
+    let v: u64 = 1_000_000_000_000;
+    if !set_msr(x.vcpu, MSR_TSC_, v) || !set_msr(v1, MSR_TSC_, v) { return fail(n, b"SET TSC both errno", errno() as u64); }
+    let (a, b) = (get_msr(x.vcpu, MSR_TSC_).unwrap_or(0), get_msr(v1, MSR_TSC_).unwrap_or(0));
+    if absdiff(a, b) > khz * 100 { return fail(n, b"synchronised vCPU TSCs differ by ticks", absdiff(a, b)); }
+    // A far-away value starts a new base: they diverge.
+    if !set_msr(x.vcpu, MSR_TSC_, v + 7_000_000_000_000) { return fail(n, b"SET TSC far errno", errno() as u64); }
+    let (a, b) = (get_msr(x.vcpu, MSR_TSC_).unwrap_or(0), get_msr(v1, MSR_TSC_).unwrap_or(0));
+    if a < b || a - b < 6_000_000_000_000 { return fail(n, b"unsynchronised vCPU TSCs should differ", a.wrapping_sub(b)); }
+    pass(n, b"guest RDTSC follows SET TSC, SET_TSC_KHZ window +-250 ppm (EINVAL outside), vCPUs start synchronised and matched writes share an offset")
+}
+
+unsafe fn ph_tscadj() -> bool {
+    let n = b"tscadj";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_adj_s, g_adj_e)) else { return false };
+    let khz = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) as u64;
+    if get_msr(x.vcpu, MSR_TSC_ADJUST_) != Some(0) { return fail(n, b"TSC_ADJUST initial value", 1); }
+    // A host write only restores the value, the TSC does not move.
+    let t0 = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    if !set_msr(x.vcpu, MSR_TSC_ADJUST_, 0x1234) { return fail(n, b"SET_MSRS TSC_ADJUST errno", errno() as u64); }
+    let t1 = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    if get_msr(x.vcpu, MSR_TSC_ADJUST_) != Some(0x1234) { return fail(n, b"TSC_ADJUST readback", 2); }
+    if t1.wrapping_sub(t0) > khz * 100 { return fail(n, b"host TSC_ADJUST write moved the TSC by ticks", t1.wrapping_sub(t0)); }
+    if !set_msr(x.vcpu, MSR_TSC_ADJUST_, 0) { return fail(n, b"restore TSC_ADJUST", 0); }
+    // A guest write adds the difference to the TSC.
+    let before = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    if !expect_io(n, &x, b"guest wrmsr TSC_ADJUST", 0x80, true, 1) { return false; }
+    let after = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    if after.wrapping_sub(before) < 0x1000_0000 || after.wrapping_sub(before) > 0x1000_0000 + khz * 20_000 { return fail(n, b"TSC delta after guest TSC_ADJUST=0x10000000", after.wrapping_sub(before)); }
+    if get_msr(x.vcpu, MSR_TSC_ADJUST_) != Some(0x1000_0000) { return fail(n, b"TSC_ADJUST after guest write", 3); }
+    // A guest write of the TSC moves TSC_ADJUST by the same amount (guest writes 2<<32).
+    if !expect_io(n, &x, b"guest wrmsr TSC", 0x80, true, 1) { return false; }
+    if mem64(&x, 0x2000) != 0x1000_0000 { return fail(n, b"guest rdmsr TSC_ADJUST", mem64(&x, 0x2000)); }
+    let t = get_msr(x.vcpu, MSR_TSC_).unwrap_or(0);
+    if t < 2u64 << 32 || t > (2u64 << 32) + khz * 20_000 { return fail(n, b"TSC after guest write of 2<<32, ticks above", t.wrapping_sub(2u64 << 32)); }
+    let adj = get_msr(x.vcpu, MSR_TSC_ADJUST_).unwrap_or(0);
+    let want = 0x1000_0000u64.wrapping_add((2u64 << 32).wrapping_sub(after));
+    if absdiff(adj, want) > khz * 20_000 { return fail(n, b"TSC_ADJUST after guest TSC write, off by", absdiff(adj, want)); }
+    pass(n, b"TSC_ADJUST: host write restores only, guest write moves the TSC, guest TSC write moves TSC_ADJUST")
+}
+
+unsafe fn ph_xsave() -> bool {
+    let n = b"xsave";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_basic_s, g_basic_e)) else { return false };
+    static mut BUF: [u32; 1024] = [0; 1024];
+    if ioctl(x.vcpu, KVM_GET_XSAVE_, core::ptr::addr_of_mut!(BUF)) != 0 { return fail(n, b"GET_XSAVE errno", errno() as u64); }
+    let b = core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(BUF) as *mut u8, 4096);
+    if u16::from_le_bytes([b[0], b[1]]) != 0x37f || le32(&b[24..]) != 0x1f80 { return fail(n, b"init FCW/MXCSR", le32(&b[24..]) as u64); }
+    // Pattern into xmm2 (legacy area) and YMM_Hi128 of ymm2, XSTATE_BV = x87|SSE|AVX.
+    for i in 0..16 { b[160 + 32 + i] = 0xA0 + i as u8; b[576 + 32 + i] = 0x50 + i as u8; }
+    b[512] = 7;
+    if ioctl(x.vcpu, KVM_SET_XSAVE_, core::ptr::addr_of!(BUF)) != 0 { return fail(n, b"SET_XSAVE errno", errno() as u64); }
+    for v in b.iter_mut() { *v = 0; }
+    if ioctl(x.vcpu, KVM_GET_XSAVE_, core::ptr::addr_of_mut!(BUF)) != 0 { return fail(n, b"GET_XSAVE 2 errno", errno() as u64); }
+    for i in 0..16 {
+        if b[160 + 32 + i] != 0xA0 + i as u8 { return fail(n, b"xmm2 byte after round trip", i as u64); }
+        if b[576 + 32 + i] != 0x50 + i as u8 { return fail(n, b"ymm_hi2 byte after round trip", i as u64); }
+    }
+    if b[512] & 7 != 7 { return fail(n, b"XSTATE_BV after round trip", b[512] as u64); }
+    // The FXSAVE view (GET_FPU) shows the same xmm2.
+    let mut f: Fpu = core::mem::zeroed();
+    if ioctl(x.vcpu, KVM_GET_FPU, &mut f as *mut Fpu) != 0 { return fail(n, b"GET_FPU errno", errno() as u64); }
+    if f.xmm[2][0] != 0xA0 || f.xmm[2][15] != 0xAF { return fail(n, b"GET_FPU xmm2", f.xmm[2][0] as u64); }
+    // Components outside x87/SSE/AVX are refused.
+    b[512] = 0x0f;
+    if ioctl(x.vcpu, KVM_SET_XSAVE_, core::ptr::addr_of!(BUF)) != -1 || errno() != EINVAL_ { return fail(n, b"SET_XSAVE with XSTATE_BV bit 3 (want EINVAL)", errno() as u64); }
+    // XCR0: only legal combinations of x87/SSE/AVX.
+    let mut xc: Xcrs = core::mem::zeroed();
+    if ioctl(x.vcpu, KVM_GET_XCRS, &mut xc as *mut Xcrs) != 0 || xc.n != 1 || xc.x[0].value != 1 { return fail(n, b"GET_XCRS initial (want XCR0=1)", xc.x[0].value); }
+    for (v, ok) in [(7u64, true), (0xf, false), (4, false), (2, false), (3, true), (1, true), (0, false)] {
+        xc.n = 1; xc.x[0] = Xcr { xcr: 0, res: 0, value: v };
+        let r = ioctl(x.vcpu, KVM_SET_XCRS, &xc as *const Xcrs);
+        if ok != (r == 0) { return fail(n, b"SET_XCRS acceptance for XCR0 value", v); }
+    }
+    pass(n, b"XSAVE round trip incl. YMM_Hi128 and the FXSAVE view, unsupported XSTATE_BV and XCR0 combinations refused")
+}
+
+struct KickLat { target: usize, delay_us: u32, t_kick: u64, run: *mut u8 }
+extern "C" fn kicklat_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let k = &mut *(a as *mut KickLat);
+        usleep(k.delay_us);
+        wr8(k.run, R_IMM, 1);
+        k.t_kick = now_ns();
+        pthread_kill(k.target, SIGUSR1);
+    }
+    null_mut()
+}
+unsafe fn ph_kicklat() -> bool {
+    let n = b"kicklat";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_spin_s, g_spin_e)) else { return false };
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    const ROUNDS: usize = 40;
+    let mut lat = [0u64; ROUNDS];
+    for i in 0..ROUNDS {
+        // Delays from 0 to ~2 ms: some kicks land while the vCPU thread is between the checks and VMRUN.
+        let mut k = KickLat { target: pthread_self(), delay_us: (i as u32) * 53, t_kick: 0, run: x.run };
+        let mut t = 0usize;
+        wr8(x.run, R_IMM, 0);
+        pthread_create(&mut t, null(), kicklat_thread, &mut k as *mut KickLat as *mut c_void);
+        let (rc, e) = xrun(&x);
+        let t_ret = now_ns();
+        pthread_join(t, null_mut());
+        if rc != -1 || e != EINTR_ { return fail(n, b"KVM_RUN after the kick (want -1/EINTR), round", i as u64); }
+        lat[i] = t_ret.saturating_sub(k.t_kick);
+    }
+    wr8(x.run, R_IMM, 0);
+    // Insertion sort: median and worst case in microseconds.
+    for i in 1..ROUNDS { let mut j = i; while j > 0 && lat[j - 1] > lat[j] { lat.swap(j - 1, j); j -= 1; } }
+    let (med, max) = (lat[ROUNDS / 2] / 1000, lat[ROUNDS - 1] / 1000);
+    let mut l = Line::new();
+    l.s(b"kick latency us: median ").d(med).s(b" max ").d(max);
+    Line::new().s(b"KVMTEST kicklat INFO ").s(&l.b[..l.n]).flush();
+    // The old behaviour (an IPI between the pre-entry check and VMRUN waited for the next host tick) shows up as a 10 ms
+    // outlier; the median is the stable number, the worst case must stay below one tick.
+    if med > 2_000 { return fail(n, b"median kick latency us", med); }
+    if max > 9_000 { return fail(n, b"worst kick latency us (a missed kick waits for the next host tick)", max); }
+    pass(n, b"40 kicks at 0-2 ms offsets: KVM_RUN returns EINTR immediately each time (median < 2 ms, worst < one host tick)")
+}
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 24] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
-    (b"forkvm", ph_forkvm),
+    (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
 ];
 

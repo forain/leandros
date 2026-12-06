@@ -39,7 +39,6 @@ fn hidden_reason(m: u32) -> Option<&'static str> {
         0x1a0 => "IA32_MISC_ENABLE: Intel only",
         0x34 => "MSR_SMI_COUNT: no SMM (D5)",
         0x9e => "IA32_SMBASE: no SMM (D5)",
-        0x3b => "IA32_TSC_ADJUST: not emulated, CPUID bit hidden",
         0xce | 0x140 | 0x345 | 0x1fc => "Intel-only MSR (PLATFORM_INFO / MISC_FEATURES_ENABLES / PERF_CAPABILITIES / POWER_CTL)",
         0x1db..=0x1de => "LBR stack MSRs: LBR virtualisation not offered",
         0xda0 | 0x6a0..=0x6a8 => "XSS / CET MSRs: XSAVES and CET hidden (D5)",

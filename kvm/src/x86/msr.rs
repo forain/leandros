@@ -9,6 +9,7 @@ use super::cpuid::{Entry, FLAG_SIGNIFICANT_INDEX};
 use alloc::vec::Vec;
 
 pub const MSR_TSC: u32 = 0x10;
+pub const MSR_TSC_ADJUST: u32 = 0x3b;
 pub const MSR_APIC_BASE: u32 = 0x1b;
 pub const MSR_PATCH_LEVEL: u32 = 0x8b;
 pub const MSR_SPEC_CTRL: u32 = 0x48;
@@ -87,6 +88,7 @@ pub enum Route {
     X2Apic,
     TscDeadline,
     Tsc,
+    TscAdjust,
     PvClock,
 }
 
@@ -101,6 +103,7 @@ pub fn route(idx: u32) -> Option<Route> {
         0x800..=0x8ff => Route::X2Apic,
         MSR_TSC_DEADLINE => Route::TscDeadline,
         MSR_TSC => Route::Tsc,
+        MSR_TSC_ADJUST => Route::TscAdjust,
         MSR_KVM_WALL_CLOCK | MSR_KVM_SYSTEM_TIME | MSR_KVM_WALL_CLOCK_NEW | MSR_KVM_SYSTEM_TIME_NEW => Route::PvClock,
         _ => return None,
     })
@@ -362,7 +365,7 @@ pub struct IndexOpts {
 pub fn msr_index_list(o: &IndexOpts) -> Vec<u32> {
     let mut v: Vec<u32> = [
         MSR_SYSENTER_CS, MSR_SYSENTER_ESP, MSR_SYSENTER_EIP, MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK, MSR_KERNEL_GS_BASE,
-        MSR_TSC, MSR_PAT, MSR_TSC_AUX, MSR_SPEC_CTRL, MSR_DEBUGCTL, MSR_HWCR, MSR_PATCH_LEVEL, MSR_ARCH_CAPABILITIES,
+        MSR_TSC, MSR_TSC_ADJUST, MSR_PAT, MSR_TSC_AUX, MSR_SPEC_CTRL, MSR_DEBUGCTL, MSR_HWCR, MSR_PATCH_LEVEL, MSR_ARCH_CAPABILITIES,
         MSR_MCG_STATUS, MSR_MCG_CTL, MSR_KVM_WALL_CLOCK, MSR_KVM_SYSTEM_TIME, MSR_KVM_WALL_CLOCK_NEW, MSR_KVM_SYSTEM_TIME_NEW,
     ].to_vec();
     v.extend(0xc001_0000..=0xc001_0007u32);
