@@ -6,6 +6,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Host-side unit tests for sshd modules that do not need Linux (userauth.rs): cd userland/sshd/unit && cargo test"
 
+[lib]
+# The lib only re-includes sshd modules for host tests; doctests add a second rustdoc
+# build that needs the dependency rlibs of the exact --target/target dir and fails with
+# E0463 when that dir is shared or being rebuilt. Nothing here is a doctest.
+doctest = false
+
 [dependencies]
 russh = { path = "../vendor/russh", default-features = false, features = ["ring", "flate2", "rsa"] }
 signature = "3"
