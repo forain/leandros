@@ -141,7 +141,7 @@ boot_probe() {  # boot_probe <role> <t0> -> JSON line on stdout
 }
 
 do_up() {
-    (( DRY )) || [[ -f "$EC2_IMAGE" ]] || die "EC2_IMAGE ($EC2_IMAGE) missing: scripts/ec2-image.sh $ARCH"
+    (( DRY )) || [[ -n "${EC2_LEANDROS_AMI:-}" ]] || [[ -f "$EC2_IMAGE" ]] || die "EC2_IMAGE ($EC2_IMAGE) missing: scripts/ec2-image.sh $ARCH"
     AAMI="$(awsq ami-AL2023 ssm get-parameter --name "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-$SSMARCH" --query Parameter.Value --output text)"
     say "== LeandrOS AMI"
     if [[ -n "${EC2_LEANDROS_AMI:-}" ]]; then
