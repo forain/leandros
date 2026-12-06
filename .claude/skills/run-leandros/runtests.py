@@ -533,6 +533,9 @@ SUITES = {
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
     "udp": ["/bin/udptest"],
     "vfs": ["/bin/vfstest"],
+    # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
+    # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
+    "wakelat": ["/bin/wakelat"],
     # Narrow poll parks of blocked /dev/netctl and console readers.
     "pollnarrow": ["host:pollnarrowtest.py"],
     # Narrow poll parks of TCP listeners, and their accept latency.

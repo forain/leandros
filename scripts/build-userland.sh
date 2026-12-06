@@ -121,6 +121,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # udptest: UDP semantics, EPOLLET edges of UDP/ICMP/listeners (checked against a host kernel).
     echo "[userland] Building udptest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/udptest" userland/udptest/udptest.c
+    # wakelat: wakeup latency of wait4/waitid/pipe/socket/poll/epoll/futex/signal/nanosleep, affinity.
+    echo "[userland] Building wakelat (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/wakelat" userland/wakelat/wakelat.c -lpthread
     # pollnarrow: blocked /dev/netctl and console readers park on a narrow poll tag.
     echo "[userland] Building pollnarrow (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/pollnarrow" userland/pollnarrow/pollnarrow.c
