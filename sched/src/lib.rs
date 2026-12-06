@@ -1108,12 +1108,44 @@ pub fn active_cpu_count() -> usize {
 /// Mark `cpu` as needing a reschedule and, if it is a remote CPU, kick it
 /// with a reschedule IPI so it acts on the flag promptly (an idle CPU is
 /// sitting in `hlt`/`wfi`; a busy one preempts at the IPI return path).
+#[track_caller]
 pub fn trigger_preempt(cpu: usize) {
     if cpu >= MAX_CPUS { return; }
     PREEMPT_NEEDED[cpu].store(true, Ordering::Release);
     if cpu != unsafe { cpu_id() } {
+        ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
     }
+}
+
+/// Resched IPIs by call site (the `#[track_caller]` chain of `trigger_preempt`
+/// / `wake_up_an_idle_cpu`): `/proc/rqhold` `ipi_sites`. Which wake path pays
+/// an IPI is what a VM-exit profile of a ping-pong cannot tell.
+const IPI_SITES: usize = 24;
+static IPI_SITE_LOC: [AtomicUsize; IPI_SITES] = [const { AtomicUsize::new(0) }; IPI_SITES];
+static IPI_SITE_N: [AtomicU64; IPI_SITES] = [const { AtomicU64::new(0) }; IPI_SITES];
+
+fn ipi_note(loc: &'static core::panic::Location<'static>) {
+    let a = loc as *const _ as usize;
+    for i in 0..IPI_SITES {
+        let cur = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if cur == a || (cur == 0 && IPI_SITE_LOC[i].compare_exchange(0, a, Ordering::Relaxed, Ordering::Relaxed)
+            .map_or_else(|c| c == a, |_| true)) {
+            IPI_SITE_N[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+pub fn fmt_ipi_sites(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(f, "\n# ipi_sites")?;
+    for i in 0..IPI_SITES {
+        let a = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if a == 0 { break; }
+        let loc = unsafe { &*(a as *const core::panic::Location<'static>) };
+        write!(f, " {}:{}={}", loc.file().rsplit('/').next().unwrap_or(""), loc.line(), IPI_SITE_N[i].load(Ordering::Relaxed))?;
+    }
+    Ok(())
 }
 
 /// Sync wake (lane wakeup): a user task in a syscall that has just made one
@@ -1144,6 +1176,7 @@ fn sync_flush(rq: &mut runqueue::RunQueue) {
 /// lands on an unused physical core before doubling up on the hyperthread
 /// sibling of a busy one — SMT siblings share execution resources, so two
 /// tasks on one core run slower than two tasks on two cores.
+#[track_caller]
 pub fn wake_up_an_idle_cpu() {
     let n = unsafe { arch_active_cpu_count() }.min(MAX_CPUS);
     if n <= 1 { return; }

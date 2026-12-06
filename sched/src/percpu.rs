@@ -51,6 +51,7 @@ impl core::fmt::Display for SchedStatsLine {
             l(&DEADLINE_PASS), l(&DEADLINE_SKIP), l(&DEADLINE_AGAIN),
             l(&PEXIT_FAST), l(&PEXIT_SLOW), l(&PEXIT_MISS),
             l(&SYNC_DEFER), l(&SYNC_DROP), l(&SYNC_FLUSH), l(&ZOMB_BLOCKED))?;
+        crate::fmt_ipi_sites(f)?;
         crate::slot::fmt_stats(f)
     }
 }

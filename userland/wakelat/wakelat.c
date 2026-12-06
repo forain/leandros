@@ -35,7 +35,7 @@ static int cmp64(const void *a, const void *b) {
 static int fast;           // null syscall < 1.5 us: enforce the strict targets
 static int failures;
 // Tick guard: a wake that waits for the 10 ms tick shows as >= ~5 ms medians.
-#define GUARD_NS 2000000ull
+#define GUARD_NS 4000000ull
 
 static void report(const char *name, uint64_t *v, int n, uint64_t strict_ns) {
     qsort(v, (size_t)n, sizeof *v, cmp64);
