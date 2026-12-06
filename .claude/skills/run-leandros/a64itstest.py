@@ -15,7 +15,8 @@ a virtio-net NIC and an extra NVMe disk:
     disk_smoke   a read from /dev/nvme0n1 works and the NVMe LPI was delivered (count > 0:
                  admin completions; the polled I/O path often consumes a CQE before
                  QEMU's post-time irq check, so I/O reads need not raise it)
-  boot 2 (`gic.its=0`):
+  boot 2 (`its.diag2=1`): the staged experiment, each stage prints `ITS diag2 Sx: delivered`
+  boot 3 (`gic.its=0`):
     its_off      `[ITS] disabled by gic.its=0`, no `[ITS] ready`
     intx_net     `[NET] INTx armed` and the ping still works
 Exit 0 iff all PASS. Fail-first: before lane a64its none of the `[ITS]` lines
@@ -133,7 +134,20 @@ def main(argv):
             pass
         stop(env)
 
-        # ── boot 2: ITS forced off
+        # ── boot 2: the staged ITS experiment (its.diag2=1): every stage delivers under QEMU
+        b = boot("diag2", "its.diag2=1", nvme_extra)
+        if b is None:
+            return 1
+        driver, env, scale, ok = b
+        lg = log()
+        for st_ in ("C0", "S1", "S2", "S3", "S4"):
+            verdict(f"diag2_{st_}", f"ITS diag2 {st_}: delivered" in lg)
+        try:
+            shutil.copyfile(driver.SERIAL_FULL_LOG, f"/tmp/a64its-{arch}-diag2-serial.log")
+        except Exception:  # noqa: BLE001
+            pass
+        stop(env)
+        # ── boot 3: ITS forced off
         b = boot("off", "gic.its=0", nvme_extra)
         if b is None:
             return 1

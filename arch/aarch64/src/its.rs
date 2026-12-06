@@ -97,6 +97,8 @@ struct State {
     cmd_phys: usize,
     wr: usize,
     conf: usize,
+    /// Second LPI configuration table mirrored by `probe` (its.diag2 only; 0 = none).
+    alt: usize,
     /// GICR_TYPER-derived RDbase field for MAPC / SYNC.
     rdbase: u64,
     itt_esz: usize,
@@ -328,7 +330,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     w32(b, GITS_CTLR, r32(b, GITS_CTLR) | 1);
 
     let mut st = State {
-        base: b, cmd: cq_va, cmd_phys: cq_pa, wr: 0, conf: conf_va, rdbase, itt_esz,
+        base: b, cmd: cq_va, cmd_phys: cq_pa, wr: 0, conf: conf_va, alt: 0, rdbase, itt_esz,
         devid_max: (1u32 << devbits) - 1,
         devs: [Dev { devid: 0, used: false, itt_phys: 0, events: 0 }; MAX_DEVS],
         lpis: [0; LPI_COUNT / 64],
@@ -447,6 +449,7 @@ unsafe fn probe(st: &mut State, devid: u32, event: u32, lpi: u32, prio: u8, inv:
     let c = st.conf + idx;
     (c as *mut u8).write_volatile((prio & 0xFC) | 2 | 1);
     clean(c, 1);
+    if st.alt != 0 { let a = st.alt + idx; (a as *mut u8).write_volatile((prio & 0xFC) | 2 | 1); clean(a, 1); }
     if ok {
         ok = match inv {
             0 => cmd_inv(st, devid, event),
@@ -469,6 +472,7 @@ unsafe fn probe(st: &mut State, devid: u32, event: u32, lpi: u32, prio: u8, inv:
     let _ = submit(st, [0x04 | ((devid as u64) << 32), event as u64, 0, 0]); // CLEAR
     (c as *mut u8).write_volatile((prio & 0xFC) | 2);
     clean(c, 1);
+    if st.alt != 0 { let a = st.alt + idx; (a as *mut u8).write_volatile((prio & 0xFC) | 2); clean(a, 1); }
     let _ = cmd_inv(st, devid, event);
     let _ = cmd_discard(st, devid, event);
     let _ = cmd_mapd(st, devid, itt_pa, ittbits, false);
@@ -708,3 +712,226 @@ pub unsafe extern "C" fn arch_its_alloc_msi(rid: u32, addr: *mut u64, data: *mut
 
 #[no_mangle]
 pub extern "C" fn arch_its_free_msi(lpi: u32) { free_msi(lpi) }
+
+// ── its.diag2: single-boot staged experiment (lane ec2its2) ────────────────
+//
+// S0 register dump, C0 SPI control, S1 baseline, S2 PROPBASER.IDbits =
+// GICD_TYPER.IDbits through RD1, S3 Linux order on RD1 (ITS enabled before
+// EnableLPIs, MAPC + INVALL) observed on the AP, S4 both redistributors
+// LPI-enabled. Each stage prints one `ITS diag2 Sx: delivered|NO` line.
+
+static D2_ARM: AtomicBool = AtomicBool::new(false);
+/// 0 idle, 1 AP waiting, 2 enable LPIs, 3 enabled, 4 poll, 5 delivered, 6 not, 9 done.
+static D2_STATE: AtomicU32 = AtomicU32::new(0);
+static D2_PROP: AtomicU64 = AtomicU64::new(0);
+static D2_PEND: AtomicU64 = AtomicU64::new(0);
+static D2_LPI: AtomicU32 = AtomicU32::new(0);
+static D2_CTLR: AtomicU32 = AtomicU32::new(0);
+
+pub fn diag2_arm(on: bool) { D2_ARM.store(on, Ordering::Release); }
+pub fn diag2_done() { D2_STATE.store(9, Ordering::Release); }
+
+fn ticks() -> u64 {
+    let t: u64;
+    unsafe { core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)); }
+    t
+}
+fn tick_hz() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack)); }
+    f.max(1)
+}
+fn d2_wait(want: &[u32], secs: u64) -> u32 {
+    let end = ticks() + secs * tick_hz();
+    loop {
+        let s = D2_STATE.load(Ordering::Acquire);
+        if want.contains(&s) || ticks() > end { return s; }
+        core::hint::spin_loop();
+    }
+}
+fn d2_line(stage: &str, ok: bool, note: &str) {
+    say("ITS diag2 "); say(stage); say(if ok { ": delivered" } else { ": NO" });
+    if !note.is_empty() { say(" ("); say(note); say(")"); }
+    say("\n");
+}
+fn kv(k: &str, v: usize) { say(" "); say(k); say("="); hex(v); }
+
+/// AP side (runs on the first secondary CPU, IRQs masked, before the scheduler).
+pub fn diag2_ap() {
+    if !D2_ARM.load(Ordering::Acquire) { return; }
+    if D2_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    unsafe {
+        let Some(rd) = gic::own_redistributor() else { return; };
+        let end = ticks() + 60 * tick_hz();
+        loop {
+            match D2_STATE.load(Ordering::Acquire) {
+                2 => {
+                    gicr_w64(rd, GICR_PROPBASER, D2_PROP.load(Ordering::Acquire));
+                    gicr_w64(rd, GICR_PENDBASER, D2_PEND.load(Ordering::Acquire));
+                    gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) | 1);
+                    gic::gicr_wait_rwp(rd);
+                    D2_CTLR.store(gicr_r32(rd, GICR_CTLR), Ordering::Release);
+                    D2_STATE.store(3, Ordering::Release);
+                }
+                4 => {
+                    let sgi = rd + 0x1_0000;
+                    let en0 = gicr_r32(sgi, 0x100);
+                    gicr_w32(sgi, 0x180, 0xFFFF_FFFF);
+                    gic::gicr_wait_rwp(rd);
+                    let lpi = D2_LPI.load(Ordering::Acquire);
+                    let stop = ticks() + 2 * tick_hz();
+                    let mut got = false;
+                    while ticks() < stop {
+                        if hppir1() == lpi { got = true; break; }
+                    }
+                    gicr_w32(sgi, 0x100, en0);
+                    D2_STATE.store(if got { 5 } else { 6 }, Ordering::Release);
+                }
+                9 => return,
+                _ => {}
+            }
+            if ticks() > end { return; }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// S0: register readbacks before any ITS / redistributor write of ours.
+pub fn diag2_s0(its_pa: u64) {
+    unsafe {
+        let Some(b) = mm::kva::ioremap(its_pa, 0x2_0000, mm::kva::CacheMode::Uncached) else { return; };
+        say("[ITS2] S0"); kv("GITS_IIDR", r32(b, 0x4) as usize); kv("GITS_TYPER", r64(b, GITS_TYPER) as usize);
+        kv("GICD_IIDR", gic::gicd_r32(0x8) as usize); kv("GICD_TYPER", gic::gicd_r32(0x4) as usize);
+        kv("GICD_TYPER2", gic::gicd_r32(0xC) as usize); say("\n");
+        for i in 0..2 {
+            let Some(rd) = gic::gicr_virt(i) else { break; };
+            say("[ITS2] S0 rd"); hex(i);
+            kv("IIDR", gicr_r32(rd, 0x4) as usize); kv("TYPER", gicr_r64(rd, 0x8) as usize);
+            kv("CTLR", gicr_r32(rd, GICR_CTLR) as usize); kv("PROPBASER", gicr_r64(rd, GICR_PROPBASER) as usize);
+            kv("PENDBASER", gicr_r64(rd, GICR_PENDBASER) as usize); kv("WAKER", gicr_r32(rd, 0x14) as usize);
+            say("\n");
+        }
+    }
+}
+
+/// Write a PROPBASER with the cacheability fallback `init` uses.
+unsafe fn write_prop(rd: usize, mut prop: u64) -> u64 {
+    gicr_w64(rd, GICR_PROPBASER, prop);
+    if (gicr_r64(rd, GICR_PROPBASER) >> 10) & 3 == 0 {
+        prop = (prop & !(7 << 7) & !(3 << 10)) | (1 << 7);
+        gicr_w64(rd, GICR_PROPBASER, prop);
+    }
+    prop
+}
+
+/// C0, S1..S4 (after `init` brought the ITS up; the selftest result is S1).
+pub fn diag2_run() {
+    // C0: SPI control.
+    unsafe {
+        let id = (gic::num_irqs_implemented() - 1).min(gic::NUM_IRQS as u32 - 1);
+        let ok = if id >= 64 {
+            let daif: u64;
+            core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+            core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+            let en0 = park_ppis();
+            gic::enable_spi_edge(id);
+            gic::gicd_w32(0x200 + (id as usize / 32) * 4, 1 << (id % 32));
+            let mut got = false;
+            for _ in 0..4_000_000 {
+                core::arch::asm!("isb", options(nomem, nostack));
+                if hppir1() == id { got = true; break; }
+            }
+            gic::gicd_w32(0x280 + (id as usize / 32) * 4, 1 << (id % 32));
+            gic::disable_spi(id);
+            unpark_ppis(en0);
+            if daif & 0x80 == 0 { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)); }
+            got
+        } else { false };
+        say("[ITS2] C0 spi="); hex(id as usize); say("\n");
+        d2_line("C0", ok, "SPI control");
+    }
+    d2_line("S1", SELFTEST_OK.load(Ordering::Relaxed), "baseline");
+
+    unsafe {
+        let Some(rd0) = gic::gicr_virt(0) else { return; };
+        let rd1 = gic::gicr_virt(1);
+        let idbits = (((gic::gicd_r32(0x4) >> 19) & 0x1F) as u64).min(15);
+
+        // S2: IDbits = GICD_TYPER.IDbits through RD1 (its LPIs are off).
+        let (conf_pa, conf_va, prop2) = match (alloc_zeroed(4), rd1) {
+            (Some((pa, va)), Some(r1)) => {
+                for i in 0..65536usize { ((va + i) as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2); }
+                clean(va, 65536);
+                let before = gicr_r64(rd0, GICR_PROPBASER);
+                let p = write_prop(r1, (pa as u64 & 0x000F_FFFF_FFFF_F000) | idbits | (7 << 7) | (1 << 10));
+                let (a0, a1) = (gicr_r64(rd0, GICR_PROPBASER), gicr_r64(r1, GICR_PROPBASER));
+                say("[ITS2] S2 idbits="); hex(idbits as usize); kv("rd0.prop", a0 as usize); kv("rd1.prop", a1 as usize);
+                kv("global", (a0 != before) as usize); say("\n");
+                (pa, va, Some((p, a0 != before)))
+            }
+            _ => (0, 0, None),
+        };
+        let Some((prop2, global)) = prop2 else {
+            d2_line("S2", false, "no second redistributor");
+            d2_line("S3", false, "no second redistributor");
+            d2_line("S4", false, "no second redistributor");
+            return;
+        };
+        let old_conf = { let mut g = ST.lock(); let st = g.as_mut().unwrap(); let o = st.conf; st.alt = if global { 0 } else { o }; st.conf = conf_va; o };
+        let ok2 = selftest();
+        d2_line("S2", ok2, if global { "IDbits 15, PROPBASER global" } else { "PROPBASER is per redistributor: RD0 kept IDbits 13, tables mirrored, IDbits 15 untested on RD0" });
+
+        // S3: Linux order on RD1, observed on the AP.
+        let r1 = rd1.unwrap();
+        let ok3 = 'one: {
+            if d2_wait(&[1, 9], 5) != 1 { say("[ITS2] S3 no AP\n"); break 'one false; }
+            let Some((pend_pa, _)) = alloc_zeroed(PEND_ORDER) else { break 'one false; };
+            D2_PROP.store(prop2, Ordering::Release);
+            D2_PEND.store((pend_pa as u64 & 0x000F_FFFF_FFFF_0000) | (7 << 7) | (1 << 10) | (1 << 62), Ordering::Release);
+            D2_STATE.store(2, Ordering::Release);
+            if d2_wait(&[3], 3) != 3 { say("[ITS2] S3 AP never enabled LPIs\n"); break 'one false; }
+            let mut g = ST.lock();
+            let Some(st) = g.as_mut() else { break 'one false; };
+            let typer = r64(st.base, GITS_TYPER);
+            let rdb1 = if typer & (1 << 19) != 0 { (mm::virt_to_phys(r1) as u64) >> 16 } else { (gicr_r64(r1, 0x8) >> 8) & 0xFFFF };
+            say("[ITS2] S3 rd1 ctlr="); hex(D2_CTLR.load(Ordering::Acquire) as usize);
+            kv("its.ctlr", r32(st.base, GITS_CTLR) as usize); kv("rdbase", rdb1 as usize); say("\n");
+            let lpi = TEST_LPI;
+            let devid = st.devid_max;
+            let Some((itt_pa, _)) = alloc_zeroed(order_for(256 * 8)) else { break 'one false; };
+            let mut ok = submit(st, [0x09, 0, 1 | (rdb1 << 16) | (1u64 << 63), 0])
+                && submit(st, [0x0D, 0, 1, 0]) && submit(st, [0x05, 0, rdb1 << 16, 0])
+                && cmd_mapd(st, devid, itt_pa, 4, true) && cmd_sync(st)
+                && submit(st, [0x0A | ((devid as u64) << 32), (lpi as u64) << 32, 1, 0]);
+            let c = st.conf + (lpi - LPI_BASE) as usize;
+            (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2 | 1);
+            clean(c, 1);
+            if ok { ok = cmd_inv(st, devid, 0) && submit(st, [0x0D, 0, 1, 0]) && submit(st, [0x05, 0, rdb1 << 16, 0]); }
+            if !ok { say("[ITS2] S3 command failed\n"); break 'one false; }
+            D2_LPI.store(lpi, Ordering::Release);
+            D2_STATE.store(4, Ordering::Release);
+            ok = submit(st, [0x03 | ((devid as u64) << 32), 0, 0, 0]) && submit(st, [0x05, 0, rdb1 << 16, 0]);
+            let s = d2_wait(&[5, 6], 4);
+            let _ = submit(st, [0x04 | ((devid as u64) << 32), 0, 0, 0]);
+            (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2);
+            clean(c, 1);
+            let _ = cmd_inv(st, devid, 0);
+            let _ = cmd_discard(st, devid, 0);
+            let _ = cmd_mapd(st, devid, itt_pa, 4, false);
+            let _ = submit(st, [0x09, 0, 1 | (rdb1 << 16), 0]);
+            let _ = cmd_sync(st);
+            ok && s == 5
+        };
+        d2_line("S3", ok3, "RD1 Linux order, IDbits 15, MAPC+INVALL, seen on cpu1");
+
+        // S4: both redistributors LPI-enabled, collection 0 re-mapped + INVALL.
+        { let mut g = ST.lock();
+          if let Some(st) = g.as_mut() { let _ = cmd_mapc(st, 0, true); let _ = submit(st, [0x0D, 0, 0, 0]); let _ = cmd_sync(st); } }
+        let ok4 = selftest();
+        d2_line("S4", ok4, "all redistributors LPI-enabled, MAPC+INVALL");
+        let _ = conf_pa;
+        // Leave RD0 with the table it really uses.
+        { let mut g = ST.lock();
+          if let Some(st) = g.as_mut() { if !global { st.conf = old_conf; } st.alt = 0; } }
+    }
+}

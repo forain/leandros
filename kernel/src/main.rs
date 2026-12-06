@@ -1727,6 +1727,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         Some("strict") => sched::uaccess::PAN_STRICT,
         _ => sched::uaccess::PAN_STRICT,
     }, Ordering::Relaxed);
+    #[cfg(target_arch = "aarch64")] arch_aarch64::its::diag2_arm(cmdline_knob("its.diag2") == Some("1"));
     #[cfg(target_arch = "aarch64")] { arch_aarch64::init(unsafe { &*core::ptr::addr_of!(BOOT_INFO) }); }
     #[cfg(target_arch = "aarch64")] kexec::return_boot_fdt();
 
@@ -3007,6 +3008,12 @@ fn acpi_forced() -> bool { cmdline_knob("acpi") == Some("force") }
 /// it off; any failure leaves every driver on INTx / polling.
 #[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
 fn a64_its_init() {
+    a64_its_init_inner();
+    arch_aarch64::its::diag2_done();
+}
+
+#[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
+fn a64_its_init_inner() {
     if cmdline_knob("gic.its") == Some("0") {
         serial_print_str("[ITS] disabled by gic.its=0\n");
         return;
@@ -3025,8 +3032,11 @@ fn a64_its_init() {
     if base == 0 { return; }
     let lab = cmdline_knob("its.lab") == Some("1");
     let sweep = cmdline_knob("its.sweep") == Some("1");
-    arch_aarch64::its::set_diag(lab || sweep || cmdline_knob("gic.its.force") == Some("1"));
+    let diag2 = cmdline_knob("its.diag2") == Some("1");
+    arch_aarch64::its::set_diag(lab || sweep || diag2 || cmdline_knob("gic.its.force") == Some("1"));
+    if diag2 { arch_aarch64::its::diag2_s0(base); }
     if arch_aarch64::its::init(base) {
+        if diag2 { arch_aarch64::its::diag2_run(); }
         if lab { arch_aarch64::its::lab(); }
         if sweep { arch_aarch64::its::sweep(0, 2048); }
         arch_aarch64::its::gate(cmdline_knob("gic.its.force") == Some("1"));
