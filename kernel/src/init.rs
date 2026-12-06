@@ -43,6 +43,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::early_wdt(crate::boot_cmdline().unwrap_or(""), boot_info.hhdm_offset);
+    // AMD FCH hardware watchdog (lane fchwdt): `wdt.fch=<s>` / `trial.deadline=<min>`; inert on QEMU and Intel.
+    #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::init(crate::boot_cmdline().unwrap_or(""));
 
     // Registers the task-exit hook that releases a dying process's IPC reply
     // ports (ipc::port::release_by_owner). Without this, every process that
