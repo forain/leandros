@@ -604,15 +604,19 @@ impl<B: EnaBus> Ena<B> {
         cmd[12..14].copy_from_slice(&((pa >> 32) as u16).to_le_bytes());
     }
 
-    /// GET_FEATURE with the answer in the control buffer (`self.ctrl`).
+    /// GET_FEATURE. The answer is the union of `struct ena_admin_get_feat_resp`
+    /// (Linux drivers/net/ethernet/amazon/ena/ena_admin_defs.h): it follows
+    /// the 8-byte completion header, no control buffer is used (real EC2,
+    /// 2026-12: a control buffer stays zero). It is copied into `self.ctrl`
+    /// so the callers index it from the start of the descriptor.
     fn get_feature(&mut self, id: u8, version: u8) -> Result<(), Error> {
         self.ctrl.zero();
         let mut cmd = [0u8; ADMIN_ENTRY];
-        Self::ctrl_fill(&mut cmd, self.ctrl.pa, 128);
-        cmd[16] = 1; // select: current value
+        cmd[16] = 1; // flags: select 0x1 = current value
         cmd[17] = id;
         cmd[18] = version;
-        self.admin(op::GET_FEATURE, 1 << 1, cmd)?;
+        let resp = self.admin(op::GET_FEATURE, 0, cmd)?;
+        self.ctrl.copy_in(0, &resp[8..]);
         Ok(())
     }
 

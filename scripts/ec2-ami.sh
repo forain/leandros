@@ -87,7 +87,7 @@ do_register() {
     AMI="$(cap ami-DRYRUN aws ec2 register-image --region "$REGION" --name "$NAME" \
         --architecture "$EC2ARCH" --boot-mode uefi --ena-support --sriov-net-support simple \
         --virtualization-type hvm --imds-support v2.0 --root-device-name "$ROOTDEV" \
-        --tag-specifications "ResourceType=image,Tags=[$TAGSPEC]" "ResourceType=snapshot,Tags=[$TAGSPEC]" \
+        --tag-specifications "ResourceType=image,Tags=[$TAGSPEC]" \
         --block-device-mappings "DeviceName=$ROOTDEV,Ebs={SnapshotId=$SNAP,VolumeType=gp3,DeleteOnTermination=true}" \
         --query ImageId --output text)"
     echo "ami: $AMI"
