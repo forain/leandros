@@ -1204,7 +1204,8 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
             has(pl, NV12, 0) == knob && has(pl, P030, 0) == knob && !has(pl, NV12, SAND128)
                 && !has(&ce[..cn], NV12, 0) && (pn == 0 || has(pl, XR24, 0))
         }
-        _ => false,
+        // No IN_FORMATS property at all (virtio without a backend): fine unless the test table is on.
+        (None, _) => !knob,
     };
     if !report(b"FMTS_IN_FORMATS_PER_PLANE", in_ok) { failures += 1; }
 

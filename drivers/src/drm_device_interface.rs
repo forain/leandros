@@ -471,6 +471,12 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
         PROP_CRTC_H,
         PROP_FB_DAMAGE_CLIPS,
     ];
+    // drm.testfmts=1 (no backend): the primary plane also lists IN_FORMATS (its test table).
+    const PLANE_COMMON_FMTS: &[u32] = &[
+        PROP_TYPE, PROP_PLANE_CRTC_ID, PROP_FB_ID, PROP_SRC_X, PROP_SRC_Y, PROP_SRC_W, PROP_SRC_H,
+        PROP_CRTC_X, PROP_CRTC_Y, PROP_CRTC_W, PROP_CRTC_H, PROP_FB_DAMAGE_CLIPS, PROP_IN_FORMATS,
+    ];
+    let plane_common: &[u32] = if crate::nvidia_probe::cmdline_opt("drm.testfmts") == Some(1) { PLANE_COMMON_FMTS } else { PLANE_COMMON };
     // The cursor plane omits FB_DAMAGE_CLIPS: it is always uploaded whole.
     const CURSOR_PLANE: &[u32] = &[
         PROP_TYPE,
@@ -527,7 +533,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
 
     match obj_type {
         DRM_MODE_OBJECT_PLANE => match obj_id {
-            DRM_PLANE_ID => PLANE_COMMON,
+            DRM_PLANE_ID => plane_common,
             DRM_CURSOR_PLANE_ID => CURSOR_PLANE,
             _ => &[],
         },
@@ -541,7 +547,7 @@ fn object_props(obj_id: u32, obj_type: u32) -> &'static [u32] {
         // obj_type 0 (DRM_MODE_OBJECT_ANY) or an unrecognised type: fall back
         // to the plane ids, which are the only unambiguous ones.
         _ => match obj_id {
-            DRM_PLANE_ID => PLANE_COMMON,
+            DRM_PLANE_ID => plane_common,
             DRM_CURSOR_PLANE_ID => CURSOR_PLANE,
             _ => &[],
         },
