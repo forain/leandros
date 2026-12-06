@@ -1239,12 +1239,18 @@ def main():
     p.add_argument("--arch", default="aarch64", choices=["aarch64", "x86_64"])
     p.add_argument("--guard", action="store_true", help="refuse build output older than HEAD (always on for x86_64)")
     p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--prune-owned", action="store_true", help="also delete files the target's old apk db owned that the new image no longer ships (never keep/skip paths); --dry-run --list shows them")
+    p.add_argument("--old-db", help="with --prune-owned: an older /lib/apk/db/installed to take ownership from (default: the target's current one)")
+    p.add_argument("--prune-only", action="append", metavar="GLOB", help="with --prune-owned: only prune paths matching GLOB (repeatable)")
     p = sub.add_parser("dev-sync", help="update the target's root fs in place from the current x86_64 build (laptop); same engine as pi-sync")
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--list", action="store_true")
     p.add_argument("--plan-out"); p.add_argument("--manifest")
     p.add_argument("--board", default="", help="LEANDROS_BOARD for the manifest (default none)")
     p.add_argument("--arch", default="x86_64", choices=["aarch64", "x86_64"])
     p.add_argument("--guard", action="store_true"); p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--prune-owned", action="store_true", help="also delete files the target's old apk db owned that the new image no longer ships (never keep/skip paths)")
+    p.add_argument("--old-db", help="with --prune-owned: an older apk db text to take ownership from")
+    p.add_argument("--prune-only", action="append", metavar="GLOB", help="with --prune-owned: only prune paths matching GLOB (repeatable)")
     a = ap.parse_args()
 
     if a.cmd == "keygen":
