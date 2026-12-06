@@ -4,7 +4,9 @@
 intel-media-driver
 intel-gmmlib
 libva-utils
-# libavcodec.so.62 compat libs for Firefox (aarch64 gets them from the rpi-ffmpeg-libs APK, ports/alpine/world.aarch64).
+# Firefox's libavcodec: Alpine's ffmpeg 9.1 (.63). aarch64 gets the same names from rpi-ffmpeg9-libs (ports/alpine/world.aarch64).
+ffmpeg-libavcodec
+# libavcodec.so.62 compat libs for Firefox.
 ffmpeg8-libavcodec
 # The leandros repo also carries x86_64 rpi-ffmpeg-libs (provider_priority 100, same so: names as ffmpeg8-lib*): name the Alpine
 # libs the .62 family needs so the resolver keeps Alpine's on x86_64 instead of switching to rpi-ffmpeg-libs.

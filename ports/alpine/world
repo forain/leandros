@@ -6,9 +6,6 @@ ca-certificates-bundle
 busybox-static
 musl
 firefox
-ffmpeg-libavcodec
-# Firefox dlopens libavcodec.so.<=62 only; edge's ffmpeg is .63. The .62 libs come from ffmpeg8-libavcodec on x86_64
-# (ports/alpine/world.x86_64) and from the rpi-ffmpeg-libs APK on aarch64 (ports/alpine/world.aarch64; FFmpeg 8.1 + V4L2 Request HEVC hwaccel).
 libpulse
 font-dejavu
 git
