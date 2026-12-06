@@ -48,6 +48,13 @@ static void report(const char *name, uint64_t *v, int n, uint64_t strict_ns) {
     fflush(stdout);
 }
 
+static int ncpu = 1;
+static void unpin(void) {
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    for (int c = 0; c < ncpu && c < CPU_SETSIZE; c++) CPU_SET(c, &all);
+    sched_setaffinity(0, sizeof all, &all);
+}
 static void pin(int cpu) {
     cpu_set_t s;
     CPU_ZERO(&s);
@@ -67,6 +74,7 @@ static void t_forkwait(const char *name, int n, int pinned) {
         waitpid(p, &st, 0);
         v[i] = now_ns() - t0;
     }
+    if (pinned) unpin();
     report(name, v, n, 500000);
     free(v);
 }
@@ -158,6 +166,7 @@ static void t_rtt(int mode, int n, int pinned) {
     snprintf(nm, sizeof nm, "%s%s", mname[mode], pinned ? "_pinned" : "");
     report(nm, v, n, mode == M_PIPE ? 20000 : 0);
     free(v);
+    if (pinned) unpin();
     if (mode == M_SIG) sigprocmask(SIG_SETMASK, &old, 0);
 }
 
@@ -192,6 +201,7 @@ static void t_futex(int n, int pinned) {
     fx_stop = 1; fx_turn = 1;
     fx_wake(&fx_turn);
     pthread_join(t, 0);
+    if (pinned) unpin();
     report(pinned ? "futex_rtt_pinned" : "futex_rtt", v, n, 0);
     free(v);
 }
@@ -222,6 +232,7 @@ static void t_ctxsw(int n, int pinned) {
     }
     close(a[1]);
     pthread_join(t, 0);
+    if (pinned) unpin();
     report(pinned ? "ctxsw_pipe_threads_pinned" : "ctxsw_pipe_threads", v, n, 40000);
     free(v);
 }
@@ -241,7 +252,6 @@ static void t_nanosleep(int n) {
 
 // sched_setaffinity is honoured: the task runs where it was pinned.
 static void t_affinity(void) {
-    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
     int bad = 0, tried = 0;
     for (int c = 0; c < ncpu && c < 8; c++) {
         pin(c);
@@ -254,14 +264,12 @@ static void t_affinity(void) {
     int ok = bad == 0;
     if (!ok) failures++;
     printf("wakelat: affinity: %s mismatches=%d/%d cpus=%d\n", ok ? "PASS" : "FAIL", bad, tried, ncpu);
-    pin(0);
-    cpu_set_t all;
-    CPU_ZERO(&all);
-    for (int c = 0; c < ncpu; c++) CPU_SET(c, &all);
-    sched_setaffinity(0, sizeof all, &all);
+    unpin();
 }
 
 int main(int argc, char **argv) {
+    ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
     int quick = argc > 1 && !strcmp(argv[1], "quick");
     {
         uint64_t t0 = now_ns();
@@ -269,7 +277,7 @@ int main(int argc, char **argv) {
         fast = (now_ns() - t0) / 20000 < 1500;
     }
     int n = quick ? 100 : 300;
-    printf("wakelat: start fast=%d\n", fast);
+    printf("wakelat: start fast=%d cpus=%d\n", fast, ncpu);
     t_forkwait("fork_wait", n / 3, 0);
     t_forkwait("fork_wait_pinned", n / 3, 1);
     t_waitid(n / 3);
