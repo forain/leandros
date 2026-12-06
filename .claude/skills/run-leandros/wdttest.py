@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""wdttest.py [aarch64|x86_64] [--keep] -- /dev/watchdog uapi and softdog reboot in QEMU (lane piwdt).
+
+Linux tools/testing/selftests/watchdog style, in its own boot (run id `<caller>-wdt`):
+
+  boot1     boot + root login
+  uapi      /bin/wdttest: open/EBUSY, GETSUPPORT, SETTIMEOUT range, GETTIMEOUT/TIMELEFT, KEEPALIVE,
+            write ping, magic close, dup ordering; the machine survives magic-closed short timeouts
+  feed      /bin/wdttest feed: a 3 s watchdog fed every second for 9 s does not reset
+  starve    /bin/wdttest starve: opened, timeout 2 s, never fed -> `[WDT] softdog: ... restarting`,
+            the guest resets inside the same QEMU and a fresh login works (uptime small)
+  unclean   /bin/wdttest unclean: closed without the magic char -> the dog keeps running and resets
+  hostlogic cargo test of sched/wdtcore-tests (state machine + tryboot backstop policy)
+
+Exit 0 iff all PASS.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DRV = os.path.join(HERE, "driver.py")
+REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
+
+
+def main(argv):
+    arch, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), False
+    for a in argv:
+        if a in ("aarch64", "x86_64"):
+            arch = a
+        elif a == "--keep":
+            keep = True
+    caller = os.environ.get("LEANDROS_RUN_ID", "")
+    run_id = f"{caller}-wdt" if caller else "wdt"
+    env = dict(os.environ, LEANDROS_RUN_ID=run_id)
+    env.pop("LEANDROS_NO_REBOOT", None)
+    os.environ.update({"LEANDROS_RUN_ID": run_id})
+    os.environ.pop("LEANDROS_NO_REBOOT", None)
+    sys.path.insert(0, HERE)
+    import driver  # noqa: E402
+    scale = driver.wait_scale(arch, "uefi")
+    results = {}
+
+    def verdict(name, ok, detail=""):
+        results[name] = ok
+        print(f"{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+
+    def login():
+        lg = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(120 * scale))],
+                            env=env, capture_output=True, text=True, timeout=1200)
+        return lg.returncode == 0
+
+    def log_since(mark):
+        try:
+            with open(driver.SERIAL_FULL_LOG, "rb") as f:
+                f.seek(mark)
+                return f.read().decode(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def log_size():
+        try:
+            return os.path.getsize(driver.SERIAL_FULL_LOG)
+        except FileNotFoundError:
+            return 0
+
+    def reset_case(name, arg, pid1):
+        mark = log_size()
+        try:
+            driver.serial_run(f"/bin/wdttest {arg}", timeout=15 * scale, arch=arch)
+        except Exception:  # noqa: BLE001  (the shell dies with the system)
+            pass
+        t1 = time.time()
+        text = ""
+        while time.time() - t1 < 120 * scale:
+            text = log_since(mark)
+            if "softdog: userspace did not feed" in text and re.search(r"login:", text.split("softdog: userspace did not feed", 1)[1]):
+                break
+            if driver._qemu_pid() is None:
+                break
+            time.sleep(2)
+        hit = "softdog: userspace did not feed" in text
+        alive = driver._qemu_pid() is not None and driver._qemu_pid() == pid1
+        verdict(name, hit and alive, ("softdog line seen" if hit else "NO softdog line") + ("" if alive else ", QEMU EXITED"))
+        if not (hit and alive):
+            return False
+        ok = login()
+        up = None
+        if ok:
+            rr = driver.serial_run("cat /proc/uptime", timeout=30 * scale, arch=arch)
+            m = re.search(r"^(\d+)\.", rr.get("output", ""), re.M)
+            up = int(m.group(1)) if m else None
+        verdict(name + "-boot2", ok and up is not None and up < 600 * scale, f"uptime {up}")
+        return ok
+
+    try:
+        # Host logic first: no boot needed.
+        r = subprocess.run(["cargo", "test", "--release", "--target", "x86_64-unknown-linux-gnu"],
+                           cwd=os.path.join(REPO, "sched/wdtcore-tests"), capture_output=True, text=True)
+        verdict("hostlogic", r.returncode == 0, "" if r.returncode == 0 else (r.stdout[-1500:] + r.stderr[-800:]))
+
+        if driver._qemu_pid() is not None:
+            subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+        t0 = time.time()
+        r = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True, timeout=900)
+        ok = r.returncode == 0 and login()
+        verdict("boot1", ok, f"{time.time() - t0:.0f} s")
+        if not ok:
+            print(r.stdout[-400:], r.stderr[-400:])
+            return 1
+        pid1 = driver._qemu_pid()
+
+        rr = driver.serial_run("/bin/wdttest", timeout=120 * scale, arch=arch)
+        out = rr.get("output", "")
+        verdict("uapi", "wdttest: PASS" in out and "FAIL" not in out, out[-300:].replace("\n", " | ") if "wdttest: PASS" not in out else "")
+
+        rr = driver.serial_run("/bin/wdttest feed", timeout=60 * scale, arch=arch)
+        out = rr.get("output", "")
+        verdict("feed", "wdttest: PASS" in out and "alive" in out, "" if "wdttest: PASS" in out else out[-300:].replace("\n", " | "))
+
+        if reset_case("starve", "starve", pid1):
+            reset_case("unclean", "unclean", pid1)
+    finally:
+        if not keep:
+            subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+    ok = bool(results) and all(results.values())
+    print(f"wdttest: {'PASS' if ok else 'FAIL'} " + " ".join(f"{k}={'ok' if v else 'FAIL'}" for k, v in results.items()))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

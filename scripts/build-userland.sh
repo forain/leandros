@@ -173,6 +173,10 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/mnttest" userland/mnttest/mnttest.c -lpthread
     echo "[userland] Building blkpgtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/blkpgtest" userland/blkpgtest/blkpgtest.c
+    # wdtd: the /dev/watchdog feeder init supervises; wdttest: the watchdog uapi test (lane piwdt).
+    echo "[userland] Building wdtd + wdttest..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/wdtd" userland/wdtd/wdtd.c
+    "$CCT" -O2 -s -Wall -o "${OUT}/wdttest" userland/wdttest/wdttest.c
     echo "[userland] Building devmemtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/devmemtest" userland/devmemtest/devmemtest.c
     echo "[userland] Building captest..."
