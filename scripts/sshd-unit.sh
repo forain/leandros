@@ -10,7 +10,10 @@ if ! rustc "+$TC" -vV >/dev/null 2>&1; then
     exit 0
 fi
 HOST="$(rustc "+$TC" -vV | sed -n 's/^host: //p')"
-export CARGO_TARGET_DIR="${SSHD_UNIT_TARGET_DIR:-${TMPDIR:-/tmp}/leandros-sshd-unit-target-$(id -u)}"
+# Per-checkout target dir: a dir shared by several worktrees/lanes is rebuilt under
+# each other (path deps embed the checkout path) and broke the test with E0463.
+TREE_ID="$(printf %s "$ROOT_DIR" | cksum | cut -d' ' -f1)"
+export CARGO_TARGET_DIR="${SSHD_UNIT_TARGET_DIR:-${TMPDIR:-/tmp}/leandros-sshd-unit-target-$(id -u)-$TREE_ID}"
 echo "sshd-unit: cargo +$TC test --release --target $HOST"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
