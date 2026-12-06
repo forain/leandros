@@ -66,6 +66,8 @@ pub struct XState {
     pub unknown_msr_logged: u32,
     pub mp_state: u32,
     pub fault_once: bool,
+    /// The CPU saves the next RIP on instruction intercepts (NRIPS).
+    pub nrips: bool,
 }
 
 pub const FP_MASK_ALL: u64 = 7;
@@ -114,9 +116,10 @@ impl XState {
             mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
             tsc_khz: 0, tsc_off: 0, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
-            mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false,
+            mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true,
         });
         if let Some(c) = svm::caps() {
+            st.nrips = c.nrips;
             st.hw.0.switch_tsc_aux = c.rdtscp;
             st.hw.0.xcr0 = if c.xsave && host_osxsave() { 1 } else { 0 };
         }

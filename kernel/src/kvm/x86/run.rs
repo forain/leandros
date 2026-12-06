@@ -254,8 +254,46 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
 
 fn internal_error_ret(run: *mut KvmRun, d: &[u64]) -> isize { match internal_error(run, 0, d) { Flow::User(r) => r, Flow::Resume => 0 } }
 
+/// Length of the intercepted instructions that need NRIP (CPUID, HLT, RDMSR/WRMSR, XSETBV, VMMCALL, WBINVD, INVD, PAUSE).
+fn simple_len(b: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    while i < b.len() && matches!(b[i], 0x66 | 0x67 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0xf0) { i += 1; }
+    if i < b.len() && b[i] & 0xf0 == 0x40 { i += 1; }
+    Some(match *b.get(i)? {
+        0xf4 | 0x90 => i + 1,
+        0x0f => match *b.get(i + 1)? {
+            0xa2 | 0x30 | 0x32 | 0x09 | 0x08 | 0x31 => i + 2,
+            0x01 => { match *b.get(i + 2)? { 0xd1 | 0xd9 | 0xd0 | 0xf9 => i + 3, _ => return None } }
+            _ => return None,
+        },
+        _ => return None,
+    } as u64)
+}
+
+/// Without NRIP save (TCG): compute NEXT_RIP for the instruction that caused the intercept.
+fn fix_next_rip(vm: &Vm, v: &Vcpu, st: &mut XState) {
+    let regs = st.emul_regs();
+    let cfg = st.walk_cfg(st.maxphys());
+    let lin = if regs.mode == CpuMode::Long { regs.rip } else { regs.seg_base[1].wrapping_add(regs.rip) & 0xffff_ffff };
+    let mut mem = VmMem { vm, v };
+    let mut buf = [0u8; 15];
+    let mut have = 0;
+    while have < 15 {
+        let a = lin.wrapping_add(have as u64);
+        let Ok(t) = ::kvm::x86::walk::walk(&mut mem, &cfg, a, ::kvm::x86::walk::Access::FETCH) else { break };
+        let n = (15 - have).min(0x1000 - (t.gpa & 0xfff) as usize);
+        if !mem.read(t.gpa, &mut buf[have..have + n]) { break; }
+        have += n;
+        if simple_len(&buf[..have]).is_some() { break; }
+    }
+    let len = simple_len(&buf[..have]).unwrap_or(1);
+    let rip = st.vmcb().save.rip;
+    st.vmcb().control.next_rip = rip.wrapping_add(len);
+}
+
 fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Flow {
     let (code, i1, i2) = { let c = &st.vmcb().control; (c.exit_code, c.exit_info_1, c.exit_info_2) };
+    if !st.nrips && matches!(code, xc::CPUID | xc::HLT | xc::MSR | xc::XSETBV | xc::VMMCALL | xc::WBINVD | xc::INVD | xc::PAUSE) { fix_next_rip(vm, v, st); }
     match code {
         xc::INTR | xc::NMI | 0x52 => Flow::Resume,
         xc::CPUID => {

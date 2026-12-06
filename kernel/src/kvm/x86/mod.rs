@@ -58,9 +58,9 @@ pub(super) fn early() {
     }
 }
 
-/// /dev/kvm exists on a host whose SVM probe found NPT and next-RIP save (every AMD CPU since Zen has both).
+/// /dev/kvm exists on a host whose SVM probe found NPT. Without NRIP save (TCG) the run loop decodes instruction lengths itself.
 pub(super) fn host_ready() -> bool {
-    arch_x86_64::kvm::svm::caps().map_or(false, |c| c.npt && c.nrips)
+    arch_x86_64::kvm::svm::caps().map_or(false, |c| c.npt)
 }
 pub(super) fn install_backends() {
     set_run_fn(run::run);
