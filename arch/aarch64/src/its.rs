@@ -57,7 +57,7 @@ pub const LPI_COUNT: usize = 256;
 const IDBITS: u64 = 13;
 const CONF_BYTES: usize = 8192; // 2^(IDBITS+1) - 8192
 const PEND_ORDER: usize = 4; // 64 KiB, the PENDBASER alignment
-const CMDQ_BYTES: usize = 4096;
+const CMDQ_BYTES: usize = 65536; // Linux's size (ITS_CMD_QUEUE_SZ = 64K)
 const MAX_DEVID_BITS: u32 = 16;
 const MAX_DEVS: usize = 16;
 /// EventIDs per device (the ITT is sized for this many).
@@ -206,6 +206,26 @@ unsafe fn wait_quiescent(b: usize) -> bool {
     false
 }
 
+/// Two-level (GITS_BASER.Indirect) Device table state: L1 table VA, page size, entry size.
+static DEV_L1: AtomicUsize = AtomicUsize::new(0);
+static DEV_PSIZE: AtomicUsize = AtomicUsize::new(0);
+static DEV_ESZ: AtomicUsize = AtomicUsize::new(0);
+
+/// Indirect Device table: make sure the L2 page covering `devid` exists and is
+/// linked from L1 (valid bit 63). No-op for a flat table.
+unsafe fn ensure_l2(devid: u32) -> bool {
+    let l1 = DEV_L1.load(Ordering::Acquire);
+    if l1 == 0 { return true; }
+    let (psize, esz) = (DEV_PSIZE.load(Ordering::Relaxed), DEV_ESZ.load(Ordering::Relaxed));
+    let idx = devid as usize / (psize / esz);
+    let ent = (l1 + idx * 8) as *mut u64;
+    if ent.read_volatile() >> 63 != 0 { return true; }
+    let Some((pa, _)) = alloc_zeroed(order_for(psize)) else { say("[ITS] L2 alloc failed\n"); return false; };
+    ent.write_volatile((1u64 << 63) | (pa as u64 & 0x0000_FFFF_FFFF_F000));
+    clean(ent as usize, 8);
+    true
+}
+
 /// Program one GITS_BASER for `Devices` (type 1) or `Collections` (type 4).
 unsafe fn setup_baser(b: usize, idx: usize, typer: u64, devbits: u32) -> bool {
     let off = GITS_BASER + idx * 8;
@@ -220,13 +240,35 @@ unsafe fn setup_baser(b: usize, idx: usize, typer: u64, devbits: u32) -> bool {
     w64(b, off, psz_code << 8);
     psz_code = (r64(b, off) >> 8) & 3;
     let psize: usize = match psz_code { 0 => 4096, 1 => 16384, _ => 65536 };
+    // Collections: 64 KiB flat like Linux. Devices: indirect when the flat table
+    // would exceed two pages and the ITS lets the Indirect bit stick (Linux).
+    let mut bytes = if ty == 4 { 65536 } else { bytes };
+    let mut indirect = false;
+    if ty == 1 && bytes > 2 * psize && (v >> 62) & 1 == 0 {
+        // Indirect is read-only 0 when unsupported; probe by writing it.
+        w64(b, off, (psz_code << 8) | (1u64 << 62));
+        indirect = (r64(b, off) >> 62) & 1 != 0;
+        w64(b, off, psz_code << 8);
+    } else if ty == 1 && (v >> 62) & 1 != 0 {
+        indirect = bytes > 2 * psize;
+    }
+    if indirect {
+        let nl1 = (bytes + psize - 1) / psize;
+        bytes = nl1 * 8;
+    }
     let order = order_for(bytes.max(psize));
     let pages = (4096usize << order) / psize;
     if pages > 256 { say("[ITS] table too large for BASER\n"); return false; }
-    let Some((pa, _)) = alloc_zeroed(order) else { say("[ITS] table alloc failed\n"); return false; };
+    let Some((pa, va)) = alloc_zeroed(order) else { say("[ITS] table alloc failed\n"); return false; };
     let mut val = (1u64 << 63) | (7 << 59) | (1 << 10) | (psz_code << 8) | (pages as u64 - 1)
-        | (pa as u64 & 0x0000_FFFF_FFFF_F000);
+        | (pa as u64 & 0x0000_FFFF_FFFF_F000) | ((indirect as u64) << 62);
     w64(b, off, val);
+    if indirect && (r64(b, off) >> 62) & 1 == 0 { say("[ITS] Indirect did not stick\n"); return false; }
+    if indirect {
+        DEV_PSIZE.store(psize, Ordering::Relaxed);
+        DEV_ESZ.store(esz, Ordering::Relaxed);
+        DEV_L1.store(va, Ordering::Release);
+    }
     if (r64(b, off) >> 10) & 3 == 0 {
         // Non-shareable ITS: non-cacheable table attributes.
         val = (val & !(7 << 59) & !(3 << 10)) | (1 << 59);
@@ -234,7 +276,7 @@ unsafe fn setup_baser(b: usize, idx: usize, typer: u64, devbits: u32) -> bool {
     }
     let _ = typer;
     say("[ITS] BASER"); hex(idx); say(" type="); hex(ty as usize); say(" esz="); hex(esz);
-    say(" psz="); hex(psize); say(" bytes="); hex(bytes);
+    say(" psz="); hex(psize); say(" bytes="); hex(bytes); say(" indirect="); hex(indirect as usize);
     say(" -> "); hex(r64(b, off) as usize); say("\n");
     r64(b, off) >> 63 != 0
 }
@@ -291,6 +333,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     // Command queue.
     let Some((cq_pa, cq_va)) = alloc_zeroed(order_for(CMDQ_BYTES)) else { return false; };
     let mut cb = (1u64 << 63) | (7 << 59) | (1 << 10) | (cq_pa as u64 & 0x000F_FFFF_FFFF_F000) | ((CMDQ_BYTES / 4096) as u64 - 1);
+    say("[ITS] cmdq bytes="); hex(CMDQ_BYTES); say("\n");
     w64(b, GITS_CBASER, cb);
     if (r64(b, GITS_CBASER) >> 10) & 3 == 0 {
         cb = (cb & !(7 << 59) & !(3 << 10)) | (1 << 59);
@@ -501,7 +544,8 @@ const TEST_LPI: u32 = SWEEP_BASE + 4000;
 fn selftest() -> bool {
     let mut g = ST.lock();
     let Some(st) = g.as_mut() else { return false };
-    let devid = st.devid_max;
+    // A real DeviceID (the ENA's 0x28, as Linux uses), not the top of the range.
+    let devid = 0x28u32.min(st.devid_max);
     let (mut hp, mut ir) = (false, false);
     let daif: u64;
     unsafe {
@@ -617,6 +661,7 @@ unsafe fn cmd_sync(st: &mut State) -> bool {
     submit(st, [0x05, 0, rd << 16, 0])
 }
 unsafe fn cmd_mapd(st: &mut State, devid: u32, itt_pa: usize, size_bits: u64, valid: bool) -> bool {
+    if valid && !ensure_l2(devid) { return false; }
     submit(st, [0x08 | ((devid as u64) << 32), size_bits,
         (itt_pa as u64 & 0x000F_FFFF_FFFF_FF00) | ((valid as u64) << 63), 0])
 }
