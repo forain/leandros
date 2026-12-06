@@ -1505,7 +1505,7 @@ def main(argv):
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
     if "taskmax" in suites:
-        os.environ.setdefault("LEANDROS_QEMU_MEM", "8G")  # 5000 threads + 3000 processes at once (~4 GiB+ of kernel stacks and page tables)
+        os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
     if "nitrox86" in suites or "nitrolevel" in suites:
         os.environ["LEANDROS_NITRO"] = "1"  # x86_64: no PIT/HPET/i8042/display device
     if "nitrolevel" in suites:

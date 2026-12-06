@@ -13,7 +13,7 @@
 //!   devpts   -- 40 devpts instances (old MAX_INST: 16)
 //!
 //! Prints `<case>: PASS|FAIL ...` and `TASKMAXTEST: PASS` or `TASKMAXTEST: FAIL n`;
-//! the exit status is the failure count. Needs root and ~2 GiB of guest RAM.
+//! the exit status is the failure count. Needs root and ~16 GiB of guest RAM (a forked process costs ~2.5 MiB).
 //!
 //! usage: taskmaxtest [case]    (default: all cases)
 
