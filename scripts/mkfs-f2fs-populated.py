@@ -803,7 +803,7 @@ def main():
     # lock is staged (search "GPU ship-set"). The GPU test tools are cross-built in-tree (ports/gputests).
     def gl_lib(name):
         return f"{gl_lib_dir}/{name}"
-    for _smoke in ("gpuprobe", "es31test", "vkprobe"):
+    for _smoke in ("gpuprobe", "es31test", "vkprobe", "vkquery"):
         _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "gputests", "out", arch, _smoke)
         if os.path.exists(_sp):
             bin_files.append((_smoke, os.path.normpath(_sp), 0o100755))
