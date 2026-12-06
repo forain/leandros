@@ -185,6 +185,8 @@ pub mod wifi_api;
 #[cfg(feature = "wifi-stack")] pub mod wifi_class;
 /// Broadcom/Cypress FullMAC Wi-Fi (CYW43455, Raspberry Pi 5).
 #[cfg(feature = "brcmf")] pub mod brcmf;
+/// MediaTek MT7921 (mt76 connac2; BSD-3-Clause-Clear parts, see mt76/LICENSE.mt76).
+#[cfg(feature = "mt7921")] pub mod mt76;
 pub mod bcm2712_id;
 /// BCM2712 GPIO (gio/gio_aon), pin mux (C0/D0) and l2 interrupt controllers.
 pub mod bcm2712_gpio;
