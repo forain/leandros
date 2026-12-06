@@ -131,3 +131,268 @@ the LLQ entry layout and the SET_FEATURE LLQ body are still unchecked.
 
 Without a working ENA an instance has no network: use `get-console-output` or the EC2 Serial
 Console to observe it.
+
+
+## Performance baseline: AL2023 vs LeandrOS (lane ec2bench, 2026-12-06)
+
+Harness: `scripts/ec2bench/` (`ec2bench.c`: one static musl binary, identical on both OSes, built with
+`zig cc -target <arch>-linux-musl`; `ec2-bench.sh`: launch, boot probe, push, interleaved reps, report,
+teardown; `aggregate.py`: median and IQR per metric, score = LeandrOS/AL2023 for throughput and
+AL2023/LeandrOS for latency/time, so below 1.0 means LeandrOS is behind; `test-dryrun.sh`: golden of every
+aws/ssh command, no AWS call). Raw JSON lines: `artifacts/ec2perf/20261206-<type>/`.
+
+```bash
+scripts/ec2bench/test-dryrun.sh                       # golden, no credentials
+LEANDROS_EC2_REAL=1 EC2_KEY_NAME=... EC2_KEY_FILE=... EC2_SG_ID=... EC2_MAX_MINUTES=45 \
+  EC2_IMAGE=build/ec2-x86_64.img scripts/ec2bench/ec2-bench.sh --no-peer --type t3a.micro --reps 5 --arch x86_64 all
+```
+
+Method: same instance type, same AZ, same session; LeandrOS (the `lane/ec2real` f038d67af images: x86_64
+build 15:03, aarch64 build 15:37 that day) and the latest AL2023 AMI (kernel 6.18.65-130.183.amzn2023,
+clocksource `tsc` on x86_64 and `arch_sys_counter` on aarch64, ENA driver 2.17.4g) booted side by side;
+one SSH-driven suite per OS, repetitions interleaved (L, A, L, A, ...). The root EBS volume is never
+written: write tests run on an 8 GiB scratch gp3 volume (and the instance-store disk where present),
+verified by size before every write test. On-demand instances; the AL2023-only c6id/c7gd reference runs
+were spot. Spend for the whole lane: about $0.5 (4 + 4 short on-demand micro/large instance sessions,
+snapshots, public IPv4; Cost Explorer lags about 24 h, so this is an estimate from run times).
+
+**What could not be measured, and why (needs a decision):**
+
+* **LeandrOS on c6id.large and c7gd.large has no network.** The ENA bring-up fails on both types, on both
+  architectures: `[ena] bring-up failed: Admin { opcode: 3, status: 6 }` (CREATE_CQ, `UNKNOWN_ERROR`),
+  right after `found 1d0f:ec20`; so no DHCP, no IMDS key, no SSH. The same images boot and work on t3a/t4g nano and micro. This is a 6th-gen/Graviton3 device
+  difference (LLQ-capable types) and is the first thing lane L7 (enallq) must fix before any .large
+  comparison exists. NVMe works on those types (EBS root, EBS data volume and the 110 GiB instance store
+  all enumerate and become ready).
+* **No inter-instance network numbers (B2-B4 against a peer).** The `leandros-ec2-test` IAM user cannot
+  create a placement group (`ec2:CreateTags` on `placement-group` is not allowed at creation) and cannot
+  edit security groups (`AuthorizeSecurityGroupIngress` denied), and the only security group allows port 22
+  from the desktop. A self-referencing all-traffic rule on that group (one `authorize-security-group-ingress
+  --source-group` by an admin) plus `CreateTags` for `ec2:CreateAction=CreatePlacementGroup` would unlock
+  `ec2-bench.sh` without `--no-peer` (the peer path is implemented and dry-run tested, not run). Until then
+  the network rows are **loopback on the SUT** (`lo_*`): they measure the TCP/UDP stack and the scheduler
+  and syscall path, not ENA.
+* Single boot sample per OS per type (no repetition of B1).
+
+Caveats on individual rows: `memcpy_4k` of LeandrOS is dominated by its 1 us `clock_gettime` (one clock
+read per eight 4 KiB copies); read it as a clock cost, not memory speed. The c6id/c7gd AL2023 runs have 3
+repetitions and no `memcpy` (the first build of that case was optimised away; fixed afterwards). The
+aarch64 micro run has 3 complete AL2023 repetitions and 4 LeandrOS ones (the AL2023 instance hit its
+45 minute shutdown cap). T instances ran in the default unlimited credit mode: CPU is not throttled, but
+numbers are not those of a non-burstable type.
+
+### LeandrOS vs AL2023, t3a.micro (x86_64)
+
+| boot (s) | to running | to ssh banner | to first command |
+|---|---|---|---|
+| al2023 (A) | 15.7 | 23.1 | 25.2 |
+| leandros (L) | 16.1 | 22.2 | 24.1 |
+
+| benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
+|---|---|---|---|---|
+| blk_ebs/blk_randread_4k_j1 | clat_p50_us | 558.1 (558.0-560.2) | 629.5 (628.5-629.6) | 0.89 |
+| blk_ebs/blk_randread_4k_j1 | iops | 2062 (2054-2063) | 1596 (1589-1596) | 0.77 |
+| blk_ebs/blk_randread_4k_j16 | clat_p50_us | 5326 (5326-5327) | 10150 (10145-10169) | 0.52 |
+| blk_ebs/blk_randread_4k_j16 | iops | 3748 (3748-3748) | 1574 (1572-1575) | 0.42 |
+| blk_ebs/blk_randwrite_4k_j1 | iops | 1128 (1127-1130) | 1055 (1053-1055) | 0.94 |
+| blk_ebs/blk_randwrite_4k_j16 | iops | 3748 (3748-3748) | 1048 (1047-1048) | 0.28 |
+| blk_ebs/blk_seqread_128k_j4 | mb_per_s | 164.0 (164.0-164.0) | 120.5 (120.4-120.5) | 0.73 |
+| blk_ebs/blk_seqwrite_128k_j4 | mb_per_s | 164.0 (164.0-164.0) | 64.1 (64.1-64.2) | 0.39 |
+| clock_gettime_monotonic | ns_per_call | 33.9 (33.8-34.0) | 966.6 (966.3-971.8) | 0.04 |
+| clock_gettime_syscall | ns_per_call | 371.1 (369.5-371.2) | 971.7 (966.9-977.1) | 0.38 |
+| ctxsw_pipe_pinned | ns_per_switch | 4410 (4410-4425) | 29456 (29355-29500) | 0.15 |
+| ctxsw_pipe_unpinned | ns_per_switch | 16143 (15790-16238) | 28197 (28191-28663) | 0.57 |
+| fork_exec_wait | us_per_op | 293.1 (292.9-294.5) | 9806 (9806-9902) | 0.03 |
+| fork_exit_wait | us_per_op | 156.8 (155.9-157.5) | 9807 (9749-9837) | 0.02 |
+| futex_pingpong | ns_per_roundtrip | 17717 (15935-18647) | 28069 (27842-28099) | 0.63 |
+| lo_tcp/tcp_rx_P1 | gbit_per_s | 19.4 (19.3-19.4) | 3.28 (3.28-3.29) | 0.17 |
+| lo_tcp/tcp_tx_P1 | gbit_per_s | 19.6 (19.5-19.8) | 3.17 (3.15-3.17) | 0.16 |
+| lo_tcp/tcp_tx_P4 | gbit_per_s | 33.1 (32.9-33.1) | 2.96 (2.95-2.96) | 0.09 |
+| lo_tcprr/tcprr_64 | p50_us | 56.5 (56.5-56.7) | 118.3 (117.7-118.9) | 0.48 |
+| lo_tcprr/tcprr_64 | p99_us | 72.6 (72.1-72.7) | 152.9 (151.7-154.3) | 0.47 |
+| lo_udprr/udprr_64 | p50_us | 51.0 (50.9-51.0) | 164.6 (162.2-165.4) | 0.31 |
+| lo_udprr/udprr_64 | p99_us | 66.4 (66.4-66.7) | 196.0 (195.8-196.2) | 0.34 |
+| memcpy_65536k | gb_per_s | 6.55 (6.44-6.57) | 6.84 (6.83-6.86) | 1.04 |
+| mmap_munmap_4k | ns_per_op | 4402 (4381-4411) | 4375 (4370-4379) | 1.01 |
+| page_fault | ns_per_page | 2498 (2479-2506) | 1783 (1781-1795) | 1.40 |
+| sleep_overshoot_1000us | p99_us | 95.2 (95.1-96.6) | 58.4 (57.7-63.7) | 1.63 |
+| sleep_overshoot_50us | p50_us | 66.9 (66.8-66.9) | 32.4 (32.4-32.4) | 2.06 |
+| stream_triad_1t | gb_per_s | 15.5 (15.4-15.5) | 15.9 (15.8-16.0) | 1.03 |
+| stream_triad_2t | gb_per_s | 17.4 (17.4-17.5) | 17.7 (17.6-17.8) | 1.02 |
+| syscall_getppid | ns_per_op | 239.1 (239.1-239.3) | 1146 (1145-1154) | 0.21 |
+| udp_lo_rx/udp_rx | mpps | 0.14 (0.14-0.14) | 0.04 (0.04-0.04) | 0.31 |
+| udp_lo_tx/udp_tx | mpps | 0.14 (0.14-0.14) | 0.20 (0.20-0.21) | 1.45 |
+
+### LeandrOS vs AL2023, t4g.micro (aarch64)
+
+| boot (s) | to running | to ssh banner | to first command |
+|---|---|---|---|
+| al2023 (A) | 11.8 | 20.9 | 23.0 |
+| leandros (L) | 15.9 | 23.9 | 35.7 |
+
+| benchmark | metric | AL2023 median (IQR) | LeandrOS median (IQR) | score |
+|---|---|---|---|---|
+| blk_ebs/blk_randread_4k_j1 | clat_p50_us | 546.1 (538.0-562.0) | 611.0 (610.1-614.1) | 0.89 |
+| blk_ebs/blk_randread_4k_j1 | iops | 2055 (1883-2071) | 1606 (1598-1615) | 0.78 |
+| blk_ebs/blk_randread_4k_j16 | clat_p50_us | 5316 (5314-5317) | 9884 (9861-9914) | 0.54 |
+| blk_ebs/blk_randread_4k_j16 | iops | 3749 (3749-3749) | 1608 (1602-1614) | 0.43 |
+| blk_ebs/blk_randwrite_4k_j1 | iops | 1126 (1124-1126) | 1067 (1066-1068) | 0.95 |
+| blk_ebs/blk_randwrite_4k_j16 | iops | 3748 (3748-3748) | 1068 (1060-1068) | 0.28 |
+| blk_ebs/blk_seqread_128k_j4 | mb_per_s | 164.0 (164.0-164.0) | 121.3 (121.3-121.3) | 0.74 |
+| blk_ebs/blk_seqwrite_128k_j4 | mb_per_s | 164.0 (164.0-164.0) | 63.5 (63.5-63.5) | 0.39 |
+| clock_gettime_monotonic | ns_per_call | 161.3 (161.2-175.2) | 1517 (1508-1532) | 0.11 |
+| clock_gettime_syscall | ns_per_call | 172.8 (172.8-189.8) | 1479 (1462-1491) | 0.12 |
+| ctxsw_pipe_pinned | ns_per_switch | 1407 (1406-1435) | 15654 (15455-15975) | 0.09 |
+| ctxsw_pipe_unpinned | ns_per_switch | 9137 (5284-9446) | 16647 (16560-16723) | 0.55 |
+| fork_exec_wait | us_per_op | 193.2 (173.8-194.1) | 9758 (9711-9854) | 0.02 |
+| fork_exit_wait | us_per_op | 103.1 (84.8-108.4) | 9808 (9722-9869) | 0.01 |
+| futex_pingpong | ns_per_roundtrip | 16482 (9571-17353) | 18169 (18042-19257) | 0.91 |
+| lo_tcp/tcp_rx_P1 | gbit_per_s | 51.7 (50.9-52.3) | 4.64 (4.61-4.67) | 0.09 |
+| lo_tcp/tcp_tx_P1 | gbit_per_s | 50.7 (50.5-51.0) | 2.81 (2.75-3.04) | 0.06 |
+| lo_tcp/tcp_tx_P4 | gbit_per_s | 71.8 (69.3-74.7) | 4.20 (4.18-4.21) | 0.06 |
+| lo_tcprr/tcprr_64 | p50_us | 30.2 (30.1-30.2) | 83.7 (83.5-83.8) | 0.36 |
+| lo_tcprr/tcprr_64 | p99_us | 44.5 (44.4-46.5) | 115.2 (114.2-115.9) | 0.39 |
+| lo_udprr/udprr_64 | p50_us | 26.9 (26.8-27.0) | 109.8 (108.2-110.0) | 0.24 |
+| lo_udprr/udprr_64 | p99_us | 42.4 (41.5-42.7) | 142.4 (140.9-143.9) | 0.30 |
+| memcpy_65536k | gb_per_s | 15.1 (14.9-15.2) | 15.2 (15.0-15.3) | 1.01 |
+| mmap_munmap_4k | ns_per_op | 1998 (1988-2123) | 4771 (4755-4944) | 0.42 |
+| page_fault | ns_per_page | 1082 (1080-1339) | 2227 (2196-2251) | 0.49 |
+| sleep_overshoot_1000us | p99_us | 103.3 (99.0-112.8) | 53.7 (49.1-57.9) | 1.92 |
+| sleep_overshoot_50us | p50_us | 59.8 (59.6-60.0) | 16.0 (15.9-16.1) | 3.74 |
+| stream_triad_1t | gb_per_s | 23.1 (23.0-23.5) | 24.1 (23.9-24.3) | 1.05 |
+| stream_triad_2t | gb_per_s | 44.5 (44.0-44.8) | 45.3 (44.4-46.3) | 1.02 |
+| syscall_getppid | ns_per_op | 129.2 (128.8-130.2) | 1660 (1655-1708) | 0.08 |
+| udp_lo_rx/udp_rx | mpps | 0.52 (0.51-0.52) | 0.04 (0.04-0.04) | 0.07 |
+| udp_lo_tx/udp_tx | mpps | 0.52 (0.51-0.52) | 0.14 (0.14-0.15) | 0.27 |
+
+### AL2023 reference only, c6id.large (x86_64), 3 reps; LeandrOS has no network on this type (see above)
+
+| boot (s) | to running | to ssh banner  |
+|---|---|--- |
+| al2023 (A) | 6.6 | 14.3  |
+| leandros (L) | 6.9 | -1.0  |
+ |
+| benchmark | metric | AL2023 median (IQR)  |
+|---|---|--- |
+| blk_ebs/blk_randread_4k_j1 | clat_p50_us | 540.6 (540.1-545.0)  |
+| blk_ebs/blk_randread_4k_j1 | iops | 1986 (1872-1987)  |
+| blk_ebs/blk_randread_4k_j16 | clat_p50_us | 5329 (5329-5330)  |
+| blk_ebs/blk_randread_4k_j16 | iops | 3499 (3499-3499)  |
+| blk_ebs/blk_randwrite_4k_j1 | iops | 1152 (1152-1162)  |
+| blk_ebs/blk_randwrite_4k_j16 | iops | 3499 (3499-3499)  |
+| blk_ebs/blk_seqread_128k_j4 | mb_per_s | 153.0 (153.0-153.0)  |
+| blk_ebs/blk_seqwrite_128k_j4 | mb_per_s | 153.0 (153.0-153.0)  |
+| blk_nvme/blk_randread_4k_j1 | clat_p50_us | 75.7 (51.9-75.8)  |
+| blk_nvme/blk_randread_4k_j1 | iops | 12670 (12666-24052)  |
+| blk_nvme/blk_randread_4k_j16 | clat_p50_us | 473.8 (473.8-475.1)  |
+| blk_nvme/blk_randread_4k_j16 | iops | 40752 (40741-40944)  |
+| blk_nvme/blk_randwrite_4k_j1 | iops | 20675 (20665-20854)  |
+| blk_nvme/blk_randwrite_4k_j16 | iops | 19565 (19565-19565)  |
+| blk_nvme/blk_seqread_128k_j4 | mb_per_s | 204.8 (202.3-205.1)  |
+| blk_nvme/blk_seqwrite_128k_j4 | mb_per_s | 90.2 (89.7-92.2)  |
+| clock_gettime_monotonic | ns_per_call | 18.5 (18.5-18.6)  |
+| clock_gettime_syscall | ns_per_call | 132.3 (132.3-132.3)  |
+| ctxsw_pipe_pinned | ns_per_switch | 1084 (1082-1085)  |
+| ctxsw_pipe_unpinned | ns_per_switch | 5987 (5981-6013)  |
+| fork_exec_wait | us_per_op | 95.0 (94.7-95.6)  |
+| fork_exit_wait | us_per_op | 49.5 (49.5-50.1)  |
+| futex_pingpong | ns_per_roundtrip | 10591 (10279-11162)  |
+| lo_tcp/tcp_rx_P1 | gbit_per_s | 63.0 (63.0-63.0)  |
+| lo_tcp/tcp_tx_P1 | gbit_per_s | 63.2 (63.1-63.2)  |
+| lo_tcp/tcp_tx_P4 | gbit_per_s | 76.0 (76.0-76.3)  |
+| lo_tcprr/tcprr_64 | p50_us | 19.8 (15.2-19.8)  |
+| lo_tcprr/tcprr_64 | p99_us | 20.5 (17.9-20.5)  |
+| lo_udprr/udprr_64 | p50_us | 17.4 (17.4-17.4)  |
+| lo_udprr/udprr_64 | p99_us | 18.3 (18.2-18.3)  |
+| mmap_munmap_4k | ns_per_op | 1291 (1286-1294)  |
+| page_fault | ns_per_page | 1211 (1211-1215)  |
+| sleep_overshoot_1000us | p99_us | 60.2 (60.1-60.2)  |
+| sleep_overshoot_50us | p50_us | 55.9 (55.9-55.9)  |
+| stream_triad_1t | gb_per_s | 14.9 (14.9-15.0)  |
+| stream_triad_2t | gb_per_s | 17.3 (17.2-17.3)  |
+| syscall_getppid | ns_per_op | 98.6 (98.6-98.6)  |
+| udp_lo_rx/udp_rx | mpps | 0.34 (0.34-0.34)  |
+| udp_lo_tx/udp_tx | mpps | 0.35 (0.35-0.35)  |
+
+### AL2023 reference only, c7gd.large (aarch64), 3 reps; LeandrOS has no network on this type (see above)
+
+| boot (s) | to running | to ssh banner  |
+|---|---|--- |
+| al2023 (A) | 8.9 | 12.8  |
+| leandros (L) | 6.9 | -1.0  |
+ |
+| benchmark | metric | AL2023 median (IQR)  |
+|---|---|--- |
+| blk_ebs/blk_randread_4k_j1 | clat_p50_us | 531.1 (529.8-539.8)  |
+| blk_ebs/blk_randread_4k_j1 | iops | 2030 (1902-2031)  |
+| blk_ebs/blk_randread_4k_j16 | clat_p50_us | 5328 (5324-5329)  |
+| blk_ebs/blk_randread_4k_j16 | iops | 3499 (3499-3499)  |
+| blk_ebs/blk_randwrite_4k_j1 | iops | 1157 (1156-1157)  |
+| blk_ebs/blk_randwrite_4k_j16 | iops | 3499 (3499-3499)  |
+| blk_ebs/blk_seqread_128k_j4 | mb_per_s | 153.0 (152.9-153.0)  |
+| blk_ebs/blk_seqwrite_128k_j4 | mb_per_s | 153.0 (153.0-153.0)  |
+| blk_nvme/blk_randread_4k_j1 | clat_p50_us | 72.0 (48.2-72.2)  |
+| blk_nvme/blk_randread_4k_j1 | iops | 12282 (11952-25652)  |
+| blk_nvme/blk_randread_4k_j16 | clat_p50_us | 450.5 (449.2-463.2)  |
+| blk_nvme/blk_randread_4k_j16 | iops | 41247 (40287-41538)  |
+| blk_nvme/blk_randwrite_4k_j1 | iops | 20805 (20774-21009)  |
+| blk_nvme/blk_randwrite_4k_j16 | iops | 19565 (19565-19565)  |
+| blk_nvme/blk_seqread_128k_j4 | mb_per_s | 190.1 (187.0-198.4)  |
+| blk_nvme/blk_seqwrite_128k_j4 | mb_per_s | 92.9 (91.4-94.2)  |
+| clock_gettime_monotonic | ns_per_call | 189.2 (189.1-189.2)  |
+| clock_gettime_syscall | ns_per_call | 196.3 (195.9-196.4)  |
+| ctxsw_pipe_pinned | ns_per_switch | 1268 (1265-1269)  |
+| ctxsw_pipe_unpinned | ns_per_switch | 2899 (2899-2933)  |
+| fork_exec_wait | us_per_op | 158.4 (158.1-160.7)  |
+| fork_exit_wait | us_per_op | 73.3 (72.9-75.8)  |
+| futex_pingpong | ns_per_roundtrip | 3971 (3842-4541)  |
+| lo_tcp/tcp_rx_P1 | gbit_per_s | 69.5 (69.3-70.2)  |
+| lo_tcp/tcp_tx_P1 | gbit_per_s | 71.1 (70.3-72.0)  |
+| lo_tcp/tcp_tx_P4 | gbit_per_s | 111.5 (106.0-111.7)  |
+| lo_tcprr/tcprr_64 | p50_us | 11.7 (11.6-11.8)  |
+| lo_tcprr/tcprr_64 | p99_us | 12.0 (12.0-12.1)  |
+| lo_udprr/udprr_64 | p50_us | 10.0 (10.0-10.0)  |
+| lo_udprr/udprr_64 | p99_us | 10.6 (10.6-10.6)  |
+| mmap_munmap_4k | ns_per_op | 1597 (1594-1601)  |
+| page_fault | ns_per_page | 868.3 (867.5-871.5)  |
+| sleep_overshoot_1000us | p99_us | 54.6 (54.5-55.0)  |
+| sleep_overshoot_50us | p50_us | 53.0 (53.0-53.0)  |
+| stream_triad_1t | gb_per_s | 45.9 (45.9-46.0)  |
+| stream_triad_2t | gb_per_s | 86.3 (85.9-86.5)  |
+| syscall_getppid | ns_per_op | 148.2 (148.1-148.6)  |
+| udp_lo_rx/udp_rx | mpps | 0.54 (0.53-0.54)  |
+| udp_lo_tx/udp_tx | mpps | 0.54 (0.54-0.54)  |
+
+### What the baseline says (replaces the estimates in orch/designs/ec2perf.md section 3)
+
+Scores below 1.0 mean LeandrOS is behind. All numbers are medians of the tables above (t3a.micro x86_64 /
+t4g.micro aarch64).
+
+| Area | x86_64 | aarch64 | Reading |
+|---|---|---|---|
+| Boot to first ssh command | 24.1 s vs 25.2 s (1.05) | 35.7 s vs 23.0 s (0.64) | parity on x86; on aarch64 the banner is at 23.9 s and the first command only at 35.7 s: about 12 s of sshd/ec2init/login work after the banner |
+| Raw syscall (`getppid`) | 1146 ns vs 239 ns (0.21) | 1660 ns vs 129 ns (0.08) | the syscall entry/exit path itself is 5-13x slower than Linux; every other gap below sits on top of it |
+| `clock_gettime` | 967 ns vs 34 ns (0.04) | 1517 ns vs 161 ns (0.11) | the vDSO (L4) is worth 28x on x86 and 9x on aarch64 to reach Linux; the syscall floor (row above) decides the rest |
+| Context switch (pipe, pinned / unpinned) | 29.5 / 28.2 us vs 4.4 / 16.1 us (0.15 / 0.57) | 15.7 / 16.6 us vs 1.4 / 9.1 us (0.09 / 0.55) | `sched_setaffinity` is ignored (pinned equals unpinned) and a cross-CPU wake costs about 28 us on x86 |
+| `fork`+`exit`+`wait` | 9.8 ms vs 157 us (0.02) | 9.8 ms vs 103 us (0.01) | both architectures sit at 9.8 ms, i.e. one 100 Hz tick: the parent's `waitpid` (or the child's start) is woken by the tick, not by the exit. Highest-value single fix for shells, build tools and servers that fork |
+| `mmap`+`munmap` 4 KiB | 4.4 us vs 4.4 us (1.01) | 4.8 us vs 2.0 us (0.42) | |
+| Page fault (touch) | 1.8 us vs 2.5 us (1.40) | 2.2 us vs 1.1 us (0.49) | |
+| Sleep overshoot (50 us nanosleep, p50) | 32 us vs 67 us (2.06) | 16 us vs 60 us (3.74) | LeandrOS wins; no timer work needed (design: "measure only") |
+| Memory bandwidth (STREAM triad 1 / 2 threads) | 15.9 / 17.7 vs 15.5 / 17.4 GB/s (1.03 / 1.02) | 24.1 / 45.3 vs 23.1 / 44.5 GB/s (1.05 / 1.02) | parity; nothing to do |
+| Loopback TCP, 1 flow / 4 flows (CPU-bound stack) | 3.2 / 3.0 vs 19.6 / 33.1 Gbit/s (0.16 / 0.09) | 2.8 / 4.2 vs 50.7 / 71.8 Gbit/s (0.06 / 0.06) | the stack (smoltcp in a daemon, copies, wakeups) is 6-18x slower per byte even with no NIC; jumbo MTU and checksum offload (L3, L5) cannot close this alone |
+| Loopback UDP / TCP round trip p50 (64 B) | 165 / 118 us vs 51 / 57 us (0.31 / 0.48) | 110 / 84 us vs 27 / 30 us (0.24 / 0.36) | 3-4x per-round-trip cost in the stack and scheduler, before any NIC |
+| UDP 64 B loopback pps, tx / rx | 0.20 / 0.04 vs 0.14 / 0.14 Mpps (1.45 / 0.31) | 0.14 / 0.04 vs 0.52 / 0.52 Mpps (0.27 / 0.07) | receive path is the slow side |
+| EBS gp3 4 KiB randread, 1 thread | 1596 IOPS, p50 630 us vs 2062 IOPS, p50 558 us (0.77) | 1606 vs 2055 IOPS (0.78) | QD1 latency is 13 % above Linux |
+| EBS 4 KiB randread / randwrite, 16 threads | 1574 / 1048 IOPS vs 3748 / 3748 (0.42 / 0.28) | 1608 / 1068 vs 3749 / 3748 (0.43 / 0.28) | IOPS do not scale with threads (16 threads = 1 thread, latency x16): the one-command-at-a-time NVMe path (L2) is confirmed and costs 2.4-3.5x up to the 3000-IOPS volume cap |
+| EBS 128 KiB sequential read / write, 4 threads | 121 / 64 MB/s vs 164 / 164 (0.73 / 0.39) | 121 / 64 vs 164 / 164 (0.74 / 0.39) | raw writes are 2.6x slower than raw reads on LeandrOS but equal on Linux (unexplained; one command at a time plus a 128 KiB MDTS) |
+
+Instance-store NVMe (c6id.large / c7gd.large, AL2023 only, LeandrOS unreachable): 4 KiB randread 12.7k IOPS
+at 1 thread and 40.7k at 16 threads (p50 76 us / 474 us), randwrite about 20k, 128 KiB sequential read 205
+MB/s. The QD1-versus-QD16 spread on Linux (3.2x) is the headroom L2/L10 can claim there.
+
+Order of the next lanes by measured gap per effort, from this baseline: (1) ENA on c6id/c7gd (without it no
+.large measurement and no real-world use of those types exists), (2) the 9.8 ms `fork`/`wait` wake-up and
+the syscall entry cost (5-13x, under every other number), (3) L2 NVMe queue depth (2.4-3.5x on EBS), (4) the
+network stack cost per byte and per round trip on loopback (6-18x), (5) L4 vDSO, (6) aarch64 boot tail after
+the SSH banner (12 s). L1 (ITS MSI-X) cannot be judged from loopback numbers; its before/after needs the peer
+setup above. Timers, memory bandwidth, `mmap` and (on x86) boot time are already at parity or better.
