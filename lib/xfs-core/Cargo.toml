@@ -1,0 +1,19 @@
+# XFS on-disk format structures (V5 only): superblock, AG headers, btree blocks, inodes,
+# extent formats, dir2 and attr forms, parent pointers, CRC32c, feature gate.
+# no_std, no alloc, panic-free parsing over caller-supplied byte slices.
+#
+# Written from the public "XFS Algorithms & Data Structures" book (CC BY-SA, xfs-documentation)
+# and from observed behaviour on test images (xfs_db as a black-box oracle). Linux fs/xfs and
+# xfsprogs (GPL-2.0-only) were NOT read; nothing here is copied from them.
+#
+# No dependencies and no workspace inheritance on purpose.
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   tests/xfs/fmt-test.sh   (makes the images, then runs cargo test -p xfs-core on the host)
+[package]
+name = "xfs-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

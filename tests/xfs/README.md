@@ -14,3 +14,8 @@ own images only; never a device, never the real /data). Linux and xfsprogs are o
 
 Images go to `$XFS_IMG_DIR` (default `~/xfsimg`), never into the repo. Not done here:
 aged images, Linux KVM guest and XFS_DEBUG kernel, `xmeta` (needs the user's OK for the freeze).
+
+`fmt-test.sh` runs the `lib/xfs-core` host tests (on-disk format crate, lane xfsfmt): every
+structure of `xs`/`xm`/xdirty parsed and CRC-verified, fields cross-checked against `xfs_db`
+print output, the whole directory tree/attrs/symlinks/parent pointers/rmap against the Linux
+mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals.
