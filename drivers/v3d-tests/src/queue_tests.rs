@@ -477,6 +477,30 @@ fn page_table_switches_only_when_the_client_changes() {
 }
 
 #[test]
+fn tfu_job_runs_under_its_clients_page_table() {
+    let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
+    // [client A TFU, client B TFU]: each switches to its own table before ICFG starts the unit.
+    for (f, pa, slot) in [(1, PA_A, 1), (2, PA_B, 2)] {
+        let mut j = tfu_job(f);
+        j.ctx = CtxRef { slot, gen: 1, pt_pa: pa };
+        q.push(j).unwrap();
+    }
+    q.service(&g, &e, 0);
+    q.service(&g, &e, EV_TFU_DONE);
+    q.service(&g, &e, EV_TFU_DONE);
+    assert_eq!(q.stats.tfu_done, 2);
+    assert_eq!(base_writes(&g), vec![(PA_A >> 12) as u32, (PA_B >> 12) as u32]);
+    for n in 0..2 {
+        let sw = nth_write(&g, mmu::MMU_PT_PA_BASE, n).unwrap();
+        let start = nth_write(&g, 0x708, n).unwrap(); // TFU_ICFG
+        assert!(sw < start, "switch {} before TFU start {}", n, n);
+        let after: Vec<(B, u32, u32)> = g.log.borrow()[sw + 1..start].iter().filter(|w| w.0 == B::Hub).cloned().collect();
+        assert!(after.iter().any(|w| w.1 == mmu::MMUC_CONTROL && w.2 & mmu::MMUC_CONTROL_FLUSH != 0), "MMUC flush");
+        assert!(after.iter().any(|w| w.1 == mmu::MMU_CTL && w.2 & mmu::MMU_CTL_TLB_CLEAR != 0), "TLB clear");
+    }
+}
+
+#[test]
 fn no_switch_between_bin_and_render_of_one_job() {
     let (g, e, mut q) = (Gpu::new(), SwEnv::new(), q());
     let mut j = job(1, true);
