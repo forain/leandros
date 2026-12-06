@@ -234,11 +234,10 @@ unsafe fn setup_baser(b: usize, idx: usize, typer: u64, devbits: u32) -> bool {
     if ty != 1 && ty != 4 { return true; } // unused / vPE tables: leave alone
     let esz = (((v >> 48) & 0x1F) + 1) as usize;
     let bytes = if ty == 1 { esz << devbits } else { 4096 };
-    // Page size: ask for 4 KiB, take whatever the ITS settles on.
-    w64(b, off, 0);
-    let mut psz_code = 0u64;
-    w64(b, off, psz_code << 8);
-    psz_code = (r64(b, off) >> 8) & 3;
+        w64(b, off, 0);
+    // Linux asks for 64 KiB first and falls back to what sticks.
+    w64(b, off, 2u64 << 8);
+    let psz_code = (r64(b, off) >> 8) & 3;
     let psize: usize = match psz_code { 0 => 4096, 1 => 16384, _ => 65536 };
     // Collections: 64 KiB flat like Linux. Devices: indirect when the flat table
     // would exceed two pages and the ITS lets the Indirect bit stick (Linux).
