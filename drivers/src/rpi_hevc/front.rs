@@ -462,14 +462,47 @@ impl Front {
 
 enum Peek { Bad, Unsupported, Geom(Geom) }
 
+/// Position (x, y) of entry `i` of the up-right diagonal scan of a `side` x `side` block (6.5.3).
+fn diag_pos(side: usize, i: usize) -> (usize, usize) {
+    let (mut x, mut y, mut n) = (0usize, 0usize, 0usize);
+    loop {
+        // One anti-diagonal runs from the bottom-left (x = 0, y = d) up to the top-right.
+        let d = x + y;
+        let (mut cx, mut cy) = (0usize, d);
+        loop {
+            if cx < side && cy < side {
+                if n == i { return (cx, cy); }
+                n += 1;
+            }
+            if cy == 0 { break; }
+            cx += 1;
+            cy -= 1;
+        }
+        x = 0;
+        y = d + 1;
+        if y > 2 * side { return (0, 0); }
+    }
+}
+
+/// `ScalingList` stores the coefficients in diagonal scan order (the spec's ScalingList[][][i]); the core wants them in
+/// raster order, as the stateless V4L2 control carries them.
+fn raster(side: usize, src: &[u8], dst: &mut [u8]) {
+    for (i, v) in src.iter().enumerate().take(side * side) {
+        let (x, y) = diag_pos(side, i);
+        if let Some(d) = dst.get_mut(y * side + x) { *d = *v; }
+    }
+}
+
 fn scaling_matrix(sl: &hevcparse::scaling::ScalingList) -> ScalingMatrix {
     let mut m = ScalingMatrix { l4: [[16; 16]; 6], l8: [[16; 64]; 6], l16: [[16; 64]; 6], dc16: [16; 6], l32: [[16; 64]; 6], dc32: [16; 6] };
-    for (i, d) in m.l4.iter_mut().enumerate() { let s = sl.list(0, i); if s.len() == 16 { d.copy_from_slice(s); } }
-    for (i, d) in m.l8.iter_mut().enumerate() { let s = sl.list(1, i); if s.len() == 64 { d.copy_from_slice(s); } }
-    for (i, d) in m.l16.iter_mut().enumerate() { let s = sl.list(2, i); if s.len() == 64 { d.copy_from_slice(s); } }
-    for (i, d) in m.l32.iter_mut().enumerate() { let s = sl.list(3, i); if s.len() == 64 { d.copy_from_slice(s); } }
+    for (i, d) in m.l4.iter_mut().enumerate() { raster(4, sl.list(0, i), d); }
+    for (i, d) in m.l8.iter_mut().enumerate() { raster(8, sl.list(1, i), d); }
+    for (i, d) in m.l16.iter_mut().enumerate() { raster(8, sl.list(2, i), d); }
+    // 32x32 has two matrices (intra, inter); scaling_list_data() stores them as matrixId 0 and 3 (spec 7.3.4, step 3), the
+    // core and the stateless V4L2 control index them 0 and 1.
+    for (i, d) in m.l32.iter_mut().take(2).enumerate() { raster(8, sl.list(3, i * 3), d); }
     for (i, d) in m.dc16.iter_mut().enumerate() { *d = sl.dc(2, i); }
-    for (i, d) in m.dc32.iter_mut().enumerate() { *d = sl.dc(3, i); }
+    for (i, d) in m.dc32.iter_mut().take(2).enumerate() { *d = sl.dc(3, i * 3); }
     m
 }
 

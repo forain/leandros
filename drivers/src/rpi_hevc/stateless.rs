@@ -203,11 +203,16 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     let need_mv = jsps.temporal_mvp;
     // Slices: chunk i of `src` is [start code][NAL]; copy NALs 64-byte aligned into a DMA buffer.
     let ns = f.slices.len() / SLICE_SIZE;
+    let col128 = matches!(out, Out::Col128(_));
     let mut chunks: Vec<(usize, usize, usize)> = Vec::new(); // (nal offset in src, nal len, start-code len)
     let mut off = 0usize;
     for i in 0..ns {
         let sl = &f.slices[i * SLICE_SIZE..(i + 1) * SLICE_SIZE];
+        // `bit_size`: with NC12 capture the rpi-ffmpeg fork (and Linux rpivid) send the END offset of this slice from the
+        // start of the first slice's start code (a cumulative size, `bit_size_is_offset`); other formats send the
+        // slice's own size.
         let mut len = ((le32(sl, 0) as usize) + 7) / 8;
+        if col128 { len = len.saturating_sub(off); }
         if len == 0 || off + len > f.src.len() { len = f.src.len().saturating_sub(off); }
         let sc = start_code_len(&f.src[off..off + len]);
         if len <= sc { return Err("empty slice"); }
@@ -219,7 +224,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     let mut guard = HW.lock();
     let hw = guard.as_mut().ok_or("no hardware")?;
     let mut src = DmaBuf::alloc_named(total + 64, DMA_LIMIT, "src").ok_or("out of DMA memory")?;
-    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns);
+    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128);
     if hw.leak { sess.leak(); core::mem::forget(src); } else { src.free(); }
     r?;
     // Hand the frame back.
@@ -240,7 +245,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
 
 #[allow(clippy::too_many_arguments)]
 fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb: &[DpbEntry], dpb_cap: &[Option<usize>; 16],
-       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize) -> Result<(), &'static str> {
+       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool) -> Result<(), &'static str> {
     let (w, h) = (jsps.width, jsps.height);
     if !sess.ensure(f.cap_idx, w, h, need_mv) { return Err("out of DMA memory"); }
     let mut offs = Vec::new();
@@ -260,7 +265,8 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
         let fl = le64(sl, 272);
         let st = sl[14] as u32;
         if i == 0 { nal_type = sl[12] as u32; tid1 = sl[13] as u32; }
-        let dbo = (le32(sl, 4) as usize).checked_sub(chunks[i].2).ok_or("data offset")?;
+        // `data_byte_offset` counts from the start of the first slice's start code with NC12 capture.
+        let dbo = (le32(sl, 4) as usize).checked_sub(if col128 { chunks[i].0 } else { chunks[i].2 }).ok_or("data offset")?;
         if dbo >= chunks[i].1 { return Err("data offset"); }
         let mut js = Slice {
             slice_type: st, segment_addr: le32(sl, 36),
