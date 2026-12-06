@@ -144,7 +144,9 @@ do_up() {
     (( DRY )) || [[ -f "$EC2_IMAGE" ]] || die "EC2_IMAGE ($EC2_IMAGE) missing: scripts/ec2-image.sh $ARCH"
     AAMI="$(awsq ami-AL2023 ssm get-parameter --name "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-$SSMARCH" --query Parameter.Value --output text)"
     say "== LeandrOS AMI"
-    if (( DRY )); then
+    if [[ -n "${EC2_LEANDROS_AMI:-}" ]]; then
+        LAMI="$EC2_LEANDROS_AMI"   # reuse an AMI registered by an earlier session (skips the upload)
+    elif (( DRY )); then
         "$SCRIPT_DIR/../ec2-ami.sh" --dry-run --image "$EC2_IMAGE" --name "$NAMEP-leandros" all "$ARCH" >&2 || true
         LAMI=ami-LEANDROS
     else
