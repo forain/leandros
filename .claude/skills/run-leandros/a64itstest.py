@@ -105,7 +105,7 @@ def main(argv):
         lg = log()
         verdict("its_ready", re.search(r"\[ITS\] ready", lg) is not None)
         verdict("its_selftest", "ITS selftest: LPI delivered" in lg)
-        verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0x0*0\+0x0*100 mapped", lg) is not None)
+        verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0+\+0*100 mapped", lg) is not None)
         verdict("net_msix", re.search(r"\[NET\] MSI-X armed", lg) is not None)
         verdict("nvme_msix", re.search(r"MSI-X vector 0 -> LPI", lg) is not None)
 
