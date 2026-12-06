@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 11] = ["irqctx", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 10] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch"];
+const EXTRA: [&str; 11] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -103,6 +103,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "spinfw" => t_spinfw(fw.as_deref()),
             "elcheck" => t_elcheck(),
             "kvmswitch" => t_kvmswitch(),
+            "svmswitch" => t_svmswitch(),
             _ => continue,
         };
         if t.skipped && t.fails == 0 { say!("{} SKIP", t.name); skip += 1; }
@@ -196,6 +197,231 @@ fn t_kvmswitch() -> T {
         t.check(hw.gp[5] == 0x1234_5678, "guest x5 survived the round trip");
         t.check(hyp::host_hcr() == hcr_before && hyp::vhe(), "host HCR_EL2 restored (TGE/E2H)");
         for p in pages { mm::buddy::free(p, 0); }
+    }
+    t
+}
+
+// ── svmswitch (x86 SVM world switch, lane svmhost) ─────────────────────────
+
+static SVM_STOP: AtomicBool = AtomicBool::new(false);
+static SVM_RUN_CPU: AtomicUsize = AtomicUsize::new(0);
+static SVM_NMI_SENT: AtomicU64 = AtomicU64::new(0);
+static SVM_KICK_SENT: AtomicU64 = AtomicU64::new(0);
+static SVM_HELPERS: AtomicU32 = AtomicU32::new(0);
+
+/// Real-mode guest without nested paging (guest physical = host physical): `mov dx,0x80; mov al,0x42;
+/// out dx,al; vmmcall; hlt` at 0, `jmp $` at 16. Every entry must leave the host's CPU state untouched,
+/// with NMIs and kick IPIs aimed at the CPU that runs the guest and spinner threads that preempt and
+/// migrate the test thread between entries. Needs an SVM host (nested: QEMU `-cpu host,+svm` or TCG
+/// `-cpu max`) and a `drv-kvm` build, otherwise SKIP.
+fn t_svmswitch() -> T {
+    let mut t = T::new("svmswitch");
+    #[cfg(not(all(target_arch = "x86_64", feature = "drv-kvm")))]
+    { t.skip("needs x86_64 + drv-kvm"); }
+    #[cfg(all(target_arch = "x86_64", feature = "drv-kvm"))]
+    {
+        use ::kvm::x86::vmcb::{self, Vmcb, w3, w4, exit, int_ctl};
+        use arch_x86_64::kvm::svm;
+        let caps = match svm::caps() { Some(c) => c, None => { t.skip("no usable SVM on this CPU"); return t; } };
+        say!("svmswitch: caps {:?}", caps);
+        // Pure ASID generation logic: 3 guest ASIDs of nasid=4, then the generation advances with a full flush.
+        {
+            let st = svm::AsidCpu::new();
+            let mut slot = svm::AsidSlot::default();
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (s, tlb) = svm::asid_assign(&st, 0, svm::AsidSlot::default(), 4, true, false);
+                seen.push((s.asid, s.gen, tlb));
+            }
+            t.check(seen == [(1, 1, 0), (2, 1, 0), (3, 1, 0)], &format!("asids 1,2,3 in generation 1 ({:?})", seen));
+            let (s, tlb) = svm::asid_assign(&st, 0, svm::AsidSlot::default(), 4, true, false);
+            slot = s;
+            t.check(slot.asid == 1 && slot.gen == 2 && tlb == 1, &format!("exhaustion: generation 2, asid 1, flush all ({:?} tlb {})", slot, tlb));
+            let (s2, tlb2) = svm::asid_assign(&st, 0, slot, 4, true, false);
+            t.check(s2 == slot && tlb2 == 0, "same CPU and generation keeps the asid, no flush");
+            let (_, tlb3) = svm::asid_assign(&st, 0, slot, 4, true, true);
+            t.check(tlb3 == 3, "flush request with FlushByAsid is TLB_CTL 3");
+            let (s4, _) = svm::asid_assign(&st, 1, slot, 4, false, false);
+            t.check(s4.cpu == 1 && s4 != slot, "a vCPU on another CPU gets a fresh asid there");
+        }
+        let al = |order: usize| -> Option<usize> { let p = mm::buddy::alloc(order)?; unsafe { core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096usize << order); } Some(p) };
+        let (vm_pa, code_pa, iopm_pa, msrpm_pa) = match (al(0), al(0), al(2), al(1)) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => { t.check(false, "allocate guest pages"); return t; }
+        };
+        unsafe {
+            core::ptr::write_bytes(mm::phys_to_virt(iopm_pa) as *mut u8, 0xFF, 3 * 4096);
+            let code = core::slice::from_raw_parts_mut(mm::phys_to_virt(code_pa) as *mut u8, 4096);
+            code[..10].copy_from_slice(&[0xBA, 0x80, 0x00, 0xB0, 0x42, 0xEE, 0x0F, 0x01, 0xD9, 0xF4]);
+            code[16] = 0xEB; code[17] = 0xFE;
+            let v = &mut *(mm::phys_to_virt(vm_pa) as *mut Vmcb);
+            let c = &mut v.control;
+            c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::HLT | w3::IOIO_PROT;
+            c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL;
+            c.iopm_base_pa = iopm_pa as u64;
+            c.msrpm_base_pa = msrpm_pa as u64;
+            c.int_ctl = int_ctl::V_INTR_MASKING;
+            let s = &mut v.save;
+            let seg = |attr: u16| vmcb::VmcbSeg { selector: 0, attrib: attr, limit: 0xFFFF, base: 0 };
+            s.es = seg(0x93); s.ss = seg(0x93); s.ds = seg(0x93); s.fs = seg(0x93); s.gs = seg(0x93);
+            s.cs = vmcb::VmcbSeg { selector: (code_pa >> 4) as u16, attrib: 0x9B, limit: 0xFFFF, base: code_pa as u64 };
+            s.gdtr = vmcb::VmcbSeg { selector: 0, attrib: 0, limit: 0xFFFF, base: 0 };
+            s.idtr = s.gdtr;
+            s.ldtr = seg(0x82);
+            s.tr = seg(0x8B);
+            s.efer = 1 << 12;
+            s.cr0 = 0x10;
+            s.rflags = 2;
+            s.dr6 = 0xFFFF_0FF0;
+            s.dr7 = 0x400;
+            s.g_pat = 0x0007_0406_0007_0406;
+            s.rsp = 0x1000;
+            let mut chk = *v;
+            chk.control.asid = 1;
+            if let Err(e) = vmcb::check(&chk, 48, caps.nasid) { t.check(false, &format!("vmcb::check: {:?}", e)); return t; }
+        }
+        // The VMCB is written by hardware behind the compiler's back: all later access is volatile.
+        let vp = mm::phys_to_virt(vm_pa) as *mut Vmcb;
+        macro_rules! rd { ($($f:tt)+) => { unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vp).$($f)+)) } }; }
+        let mut hw = svm::HwVcpu::new(vp as *mut u8, vm_pa as u64, 1);
+        hw.switch_tsc_aux = caps.rdtscp;
+        hw.tsc_aux = 0x5A5A;
+        let host_xcr0 = {
+            let (lo, hi): (u32, u32);
+            let cr4: u64;
+            unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack)); }
+            if cr4 & (1 << 18) != 0 && caps.xsave {
+                unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nomem, nostack)); }
+                ((hi as u64) << 32) | lo as u64
+            } else { 0 }
+        };
+
+        // First entry: the instruction stream and its three exits.
+        let ncpu = sched::active_cpu_count();
+        svm::nmi_capture(true);
+        SVM_STOP.store(false, Ordering::Release);
+        SVM_HELPERS.store(0, Ordering::Release);
+        let mut spawned = 0;
+        for i in 0..ncpu + 1 {
+            let ok = kthread::spawn("svmspin", move || {
+                let mut x = i as u64;
+                while !SVM_STOP.load(Ordering::Acquire) { for _ in 0..20_000 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1); } core::hint::black_box(x); kthread::yield_now(); }
+                SVM_HELPERS.fetch_add(1, Ordering::AcqRel);
+            }).is_some();
+            if ok { spawned += 1; }
+        }
+        let sender = kthread::spawn("svmipi", || {
+            while !SVM_STOP.load(Ordering::Acquire) {
+                let cpu = SVM_RUN_CPU.load(Ordering::Acquire);
+                for _ in 0..3 {
+                    unsafe { arch_x86_64::smp::arch_send_nmi(cpu); }
+                    SVM_NMI_SENT.fetch_add(1, Ordering::Relaxed);
+                    let t0 = now(); while now() - t0 < 50_000 { core::hint::spin_loop(); }
+                }
+                svm::kick(cpu);
+                SVM_KICK_SENT.fetch_add(1, Ordering::Relaxed);
+                kthread::msleep(1);
+            }
+            SVM_HELPERS.fetch_add(1, Ordering::AcqRel);
+        }).is_some();
+        let helpers = spawned + sender as u32;
+
+        let if0: u64; unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) if0); }
+        let ic0: Vec<u32> = (0..ncpu).map(irqctx::irq_count).collect();
+        say!("svmswitch: thread RFLAGS.IF={} ncpu={}", (if0 >> 9) & 1, ncpu);
+        const ITERS: u32 = 3400;
+        let (mut entries, mut async_exits, mut nmi_exits, mut abi_bad, mut changed, mut bad_exit) = (0u64, 0u64, 0u64, 0u32, 0u32, 0u32);
+        let (mut migrations, mut last_cpu) = (0u32, usize::MAX);
+        let mut gpr_ok = true;
+        let mut asid_ok = true;
+        let nasid = caps.nasid;
+        let t0 = now();
+        'iter: for i in 0..ITERS {
+            // Per-iteration guest-visible knobs: SPEC_CTRL (MSR swap mode) and XCR0 alternate.
+            hw.spec_ctrl = (i & 1) as u64 * (caps.spec_ctrl && !caps.v_spec_ctrl) as u64;
+            hw.xcr0 = if i & 2 != 0 && host_xcr0 > 1 { 1 } else { 0 };
+            hw.gpr = [0; 14];
+            hw.gpr[2] = 0xAAAA_BBBB_CCCC_0000; // rdx upper bits survive `mov dx, imm16`
+            hw.gpr[1] = 0x1357_9BDF_1357_9BDF; // rcx: must not leak back into host
+            unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), 0); core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rax), 0); }
+            let mut want = [exit::IOIO, exit::VMMCALL, exit::HLT].into_iter();
+            let mut expect = want.next();
+            while let Some(code) = expect {
+                let mut tries = 0;
+                loop {
+                    let out = match unsafe { svm::run(&mut hw, true) } { Ok(o) => o, Err(e) => { t.check(false, &format!("run failed: {:?}", e)); break 'iter; } };
+                    entries += 1;
+                    if out.cpu != last_cpu { if last_cpu != usize::MAX { migrations += 1; } last_cpu = out.cpu; SVM_RUN_CPU.store(out.cpu, Ordering::Release); }
+                    if out.abi_bad != 0 { abi_bad += 1; }
+                    if out.state_changed { changed += 1; }
+                    if hw.asid.asid == 0 || hw.asid.asid >= nasid { asid_ok = false; }
+                    let ec = rd!(control.exit_code);
+                    if ec == exit::INTR || ec == exit::NMI {
+                        async_exits += 1; if ec == exit::NMI { nmi_exits += 1; }
+                        tries += 1;
+                        if tries > 100_000 { bad_exit += 1; break 'iter; }
+                        continue;
+                    }
+                    if ec != code { bad_exit += 1; say!("svmswitch: iter {} expected exit {:#x}, got {:#x} info1 {:#x} rip {:#x}", i, code, ec, rd!(control.exit_info_1), rd!(save.rip)); break 'iter; }
+                    break;
+                }
+                match code {
+                    exit::IOIO => {
+                        if rd!(control.exit_info_1) >> 16 != 0x80 || rd!(control.exit_info_1) & 1 != 0 || rd!(control.exit_info_2) != 6 || rd!(save.rax) & 0xFF != 0x42 { bad_exit += 1; break 'iter; }
+                        if hw.gpr[2] != 0xAAAA_BBBB_CCCC_0080 { gpr_ok = false; }
+                        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), rd!(control.exit_info_2)); }
+                    }
+                    exit::VMMCALL => { if rd!(save.rip) != 6 { bad_exit += 1; break 'iter; } unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), 9); } }
+                    _ => {}
+                }
+                expect = want.next();
+            }
+            if i % 512 == 0 { kthread::yield_now(); } // let the spinners take the CPU between entries
+        }
+        let dt = now() - t0;
+        say!("svmswitch: host irq counts per cpu {:?} -> {:?}", ic0, (0..ncpu).map(irqctx::irq_count).collect::<Vec<_>>());
+        say!("svmswitch: last exit {:#x} info1 {:#x} info2 {:#x} intr_state {:#x} int_ctl {:#x}", rd!(control.exit_code), rd!(control.exit_info_1), rd!(control.exit_info_2), rd!(control.int_state), rd!(control.int_ctl));
+        say!("svmswitch: {} entries in {} ms, {} async exits ({} NMI), {} migrations, last asid {} gen {}", entries, dt / 1_000_000, async_exits, nmi_exits, migrations, hw.asid.asid, hw.asid.gen);
+        t.check(entries >= 10_000 && bad_exit == 0, &format!("{} entries, every exit as expected (bad {})", entries, bad_exit));
+        t.check(abi_bad == 0, &format!("callee-saved registers preserved and guest GPRs cleared on every entry (bad {})", abi_bad));
+        t.check(changed == 0, &format!("host CPU state identical after every entry (changed {})", changed));
+        t.check(gpr_ok, "guest GPRs round-trip through the context");
+        t.check(asid_ok, "asid stayed in 1..nasid");
+
+        // Kick exits a spinning guest.
+        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*vp).save.rip), 16); }
+        let mut kicked = false;
+        let k0: u64 = (0..ncpu.max(1)).map(svm::kick_count).sum();
+        for _ in 0..20_000 {
+            let out = match unsafe { svm::run(&mut hw, false) } { Ok(o) => o, Err(_) => break };
+            SVM_RUN_CPU.store(out.cpu, Ordering::Release);
+            if rd!(control.exit_code) == exit::INTR { kicked = true; }
+            let k1: u64 = (0..ncpu.max(1)).map(svm::kick_count).sum();
+            if kicked && k1 > k0 { break; }
+        }
+        let k1: u64 = (0..ncpu.max(1)).map(svm::kick_count).sum();
+        t.check(kicked && k1 > k0, &format!("kick vector 0xFC reaches a spinning guest (exit INTR, kicks {} -> {})", k0, k1));
+
+        SVM_STOP.store(true, Ordering::Release);
+        let t1 = now();
+        while SVM_HELPERS.load(Ordering::Acquire) < helpers && now() - t1 < 2_000_000_000 { kthread::msleep(2); }
+        let sent = SVM_NMI_SENT.load(Ordering::Relaxed);
+        let got: u64 = (0..ncpu.max(1)).map(svm::nmi_count).sum();
+        svm::nmi_capture(false);
+        say!("svmswitch: NMIs sent {} seen by the host {}, kicks sent {}", sent, got, SVM_KICK_SENT.load(Ordering::Relaxed));
+        t.check(got > 0 && got <= sent + 16, "host NMI handler ran under load (and saw no more than were sent, a few probe NMIs aside)");
+        if ncpu > 1 { say!("svmswitch: cpu migrations during the run: {}", migrations); }
+        if caps.auto_ibrs {
+            let e = unsafe { arch_x86_64::apic::rdmsr(0xC000_0080) };
+            t.check(e & (1 << 21) != 0, "EFER.AIBRSE set on the CPU that ran the guest");
+        }
+        t.check(svm::caps() == Some(caps), "capabilities are stable");
+        sched::preempt_disable();
+        svm::emergency_disable();
+        let efer_off = unsafe { arch_x86_64::apic::rdmsr(0xC000_0080) } & (1 << 12) == 0;
+        sched::preempt_enable();
+        t.check(efer_off, "emergency_disable clears EFER.SVME");
+        mm::buddy::free(vm_pa, 0); mm::buddy::free(code_pa, 0); mm::buddy::free(iopm_pa, 2); mm::buddy::free(msrpm_pa, 1);
     }
     t
 }

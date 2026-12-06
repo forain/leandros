@@ -298,6 +298,7 @@ pub unsafe fn prepare_wake(beep: bool) -> Result<(), &'static str> {
 
 /// Snapshot the BSP control state (IF must be off).
 pub unsafe fn save_ctx() {
+    super::kvm::svm::suspend_prepare();
     let c = &mut *addr_of_mut!(S3_CTX);
     asm!("mov {}, cr0", out(reg) c.cr0, options(nomem, nostack));
     asm!("mov {}, cr3", out(reg) c.cr3, options(nomem, nostack));
@@ -321,6 +322,7 @@ pub unsafe fn save_ctx() {
 /// already back (assembly above); this redoes everything the per-CPU init does.
 #[no_mangle]
 pub unsafe extern "C" fn s3_restore_cpu() {
+    super::kvm::svm::resume_note();
     super::enable_sse(false);
     paging::init_pat_ap();
     gdt::init_cpu(0); // rewrites the TSS descriptor as available: ltr cannot #GP on BUSY

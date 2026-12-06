@@ -2180,6 +2180,9 @@ pub extern "C" fn kernel_fatal_halt() -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     fatal_begin();
+    // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
+    #[cfg(target_arch = "x86_64")]
+    arch_x86_64::kvm::svm::emergency_disable();
     // Before the console exists the only way out is the early framebuffer
     // text (boot/src/earlyfb.rs): paint the message there, knob or not. This
     // path allocates nothing and takes no lock it could deadlock on.

@@ -18,6 +18,8 @@ pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod svm;
 #[cfg(target_arch = "x86_64")]
+pub mod kvm;
+#[cfg(target_arch = "x86_64")]
 pub mod cpus;
 #[cfg(target_arch = "x86_64")]
 pub mod pic;

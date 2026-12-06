@@ -103,6 +103,8 @@ pub fn init() {
         IDT.0[0x40] = IdtEntry::new(irq_stub_64 as *const () as usize, 0x08, 0, 0x8E);
         // Vector 0xFD = TLB shootdown IPI (remote TLB invalidation).
         IDT.0[0xFD] = IdtEntry::new(tlb_shootdown_irq as *const () as usize, 0x08, 0, 0x8E);
+        // Vector 0xFC = KVM vCPU kick (svm lane): forces a guest out through the INTR intercept.
+        IDT.0[0xFC] = IdtEntry::new(svm_kick_irq as *const () as usize, 0x08, 0, 0x8E);
 
         load();
     }
@@ -365,11 +367,14 @@ extern "x86-interrupt" fn exc_nmi(frame: InterruptStackFrame) {
     unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp_here, options(nomem, nostack, preserves_flags)); }
     let divert = NMI_DIVERT.load(Ordering::Acquire);
     if divert != 0 {
+        // A CPU leaving for good (kexec, reboot, panic stop) must not keep SVM on or GIF clear.
+        super::kvm::svm::emergency_disable();
         // SAFETY: only ever set from a `fn() -> !`.
         let f: fn() -> ! = unsafe { core::mem::transmute::<usize, fn() -> !>(divert) };
         f();
     }
     let cpu = unsafe { crate::smp::arch_cpu_id() };
+    if super::kvm::svm::nmi_hook(cpu) { return; }
     if sched::nmi_probe_take(cpu) {
         let mut bt = [0u64; 8];
         let n = nmi_walk_interrupted(cpu, &frame, rbp_here, &mut bt);
@@ -850,6 +855,27 @@ extern "x86-interrupt" fn tlb_shootdown_irq(frame: InterruptStackFrame) {
 
 #[cfg(not(target_arch = "x86_64"))]
 extern "C" fn tlb_shootdown_irq(_frame: InterruptStackFrame) {}
+
+/// KVM vCPU kick IPI handler -- vector 0xFC. In a guest it only exists as the physical interrupt that
+/// forces the INTR exit (taken after STGI); the handler counts and EOIs, the run loop checks its
+/// own request flags. Never reschedules.
+#[cfg(target_arch = "x86_64")]
+extern "x86-interrupt" fn svm_kick_irq(frame: InterruptStackFrame) {
+    let from_user = (frame.cs & 3) != 0;
+    if from_user {
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags)); }
+    }
+    sched::irqctx::irq_enter();
+    super::kvm::svm::kick_note(unsafe { crate::smp::arch_cpu_id() });
+    super::apic::eoi();
+    sched::irqctx::irq_exit();
+    if from_user {
+        unsafe { super::syscall::restore_user_gs(); }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn svm_kick_irq(_frame: InterruptStackFrame) {}
 
 /// PS/2 keyboard, legacy IRQ1 (vector 33), through the dynamic dispatcher.
 #[cfg(target_arch = "x86_64")]
