@@ -45,3 +45,5 @@ glxinfo -B > userspace/glxinfo-B.txt 2>&1
 eglinfo -B > userspace/eglinfo-B.txt 2>&1
 uname -r > userspace/kernel.txt; pacman -Q mesa vulkan-radeon libdrm linux-firmware-amdgpu libva-mesa-driver 2>/dev/null > userspace/packages.txt
 $SU journalctl -k -b | grep -E 'amdgpu|\[drm\]' | sed 's/^[A-Za-z]* [0-9]* [0-9:]* [^ ]* //' > userspace/kernel-amdgpu-init.log
+# 8. umr register READS of the DCN 3.1.5 display pipeline (HUBP/HUBPREQ DCSURF, OTG timing, MPC, DIG, DCHUBBUB...), read-only
+./umr-capture.sh idle

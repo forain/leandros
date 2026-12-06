@@ -20,6 +20,7 @@ PSP 13.0.5, SMU 13.0.5, DCN 3.1.5, NBIO/MMHUB per `sysfs/ip_discovery-tree.txt`.
 | `sysfs/device-attrs.txt`, `lspci-vvnn.txt`, `pci-config-first256.hex` | PCI identity, BARs, link, clocks | sysfs and `lspci -vvnn` (serial-number lines filtered) |
 | `sysfs/ip_discovery-tree.txt` | the kernel's parsed view of the discovery table (per-IP versions, bases) | walk of `/sys/class/drm/card1/device/ip_discovery` |
 | `sysfs/drm-planes-modetest.txt` | planes, `IN_FORMATS` modifier lists per plane, plane/CRTC properties | `modetest -M amdgpu -p`; gamma LUT hex dropped; no connector/EDID output captured |
+| `umr/idle/regs.txt`, `hubp-dcsurf.txt`, `otg-timing.txt`, `kernel.txt` | 1854 DCN 3.1.5 display registers (HUBP, HUBPREQ, HUBPRET, OTG, ODM, OPPBUF, MPC_OUT, MPCC, CNVC, CURSOR, DPP_TOP, DSCL, FMT, DP_STREAM_ENC, DIG, DCHUBBUB, DC_) as `regNAME => 0xVALUE`, `hubp-dcsurf.txt`/`otg-timing.txt` are filtered subsets | `umr-capture.sh idle` (`sudo umr -r amd164e.dcn315.reg<NAME>`, read mode only, umr 1.0.11). **Caveat:** at capture time both connectors were `connected` but `disabled` (no DRM master scanning out on card1, tty1 session only), so the HUBP/DPP/CNVC/DSCL/CURSOR blocks read 0 (idle pipes, no surface programmed); OTG0/OTG1 hold the GOP/firmware-left timing (OTG0 4400x2250 total, OTG1 4000x2222 total, see `otg-timing.txt`). No DCC surface was live, and no video capture exists. Re-run `umr-capture.sh <tag>` while a compositor scans out to get surface address, pitch, swizzle and DCC meta registers |
 | `userspace/` | `vulkaninfo`, `vainfo`, `glxinfo -B`, `eglinfo -B`, package versions, amdgpu lines of the boot kernel log | the commands named |
 
 ## Licence of the firmware
@@ -40,6 +41,6 @@ Per-process debugfs files (`amdgpu_gem_info`, `amdgpu_vm_info`) were excluded be
 - LD_PRELOAD ioctl logs of `vainfo`, `vkcube`, `es2gears`, `ffmpeg -hwaccel vaapi` (A0e item, separate step; `vkcube`,
   `ffmpeg` present, `es2gears` not checked).
 - Init register trace (`trace_event=amdgpu:amdgpu_device_wreg/rreg`): needs a reboot and a user-approved boot.
-- `umr` HUBP/DCSURF dumps during a DCC scanout: `umr` is not installed (needs the orchestrator to approve a package install).
+- `umr` HUBP/DCSURF dumps during a live DCC scanout: umr is installed now and the idle dump is in `umr/`, but nothing scanned out on card1 (see the `umr/` row); the video-playing capture is missing.
 - `amdgpu_regs*`, `amdgpu_wave`, `amdgpu_gpr`, `amdgpu_test_ib`, `amdgpu_benchmark`, `gpu_recover`: skipped as not read-only-safe.
 - `AMDGPU_INFO_FW_VERSION` for TA (needs per-TA index) and `AMDGPU_INFO_NUM_HANDLES` returned EINVAL.
