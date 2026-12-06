@@ -239,7 +239,8 @@ fn init_sipi_sequence() {
 
 #[test]
 fn extint_and_lint() {
-    let mut l = xapic(0);
+    assert!(xapic(0).accepts_extint()); // the BSP resets with LINT0 = unmasked ExtINT (Linux)
+    let mut l = xapic(1);
     assert!(!l.accepts_extint()); // enabled, LINT0 masked
     wr(&mut l, LVT_LINT0, 0x700);
     assert!(l.accepts_extint());

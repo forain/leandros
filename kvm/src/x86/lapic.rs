@@ -204,6 +204,8 @@ impl Lapic {
         for l in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
             self.regs[ri(l)] = LVT_MASKED;
         }
+        // The BSP's LINT0 comes out of reset as an unmasked ExtINT (Linux KVM's LINT0_REENABLED quirk): the PIC reaches it.
+        if self.base & BASE_BSP != 0 { self.regs[ri(LVT_LINT0)] = (DM_EXTINT as u32) << 8; }
         self.expiry_ns = None;
         self.period_ns = 0;
         self.tsc_deadline = 0;
