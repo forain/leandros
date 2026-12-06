@@ -19,3 +19,26 @@ aged images, Linux KVM guest and XFS_DEBUG kernel, `xmeta` (needs the user's OK 
 structure of `xs`/`xm`/xdirty parsed and CRC-verified, fields cross-checked against `xfs_db`
 print output, the whole directory tree/attrs/symlinks/parent pointers/rmap against the Linux
 mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals.
+
+## Log parser and in-memory replay (lane xfslogrd, `lib/xfs-log`)
+
+`lib/xfs-log` (no_std + alloc, forbid unsafe, device read through a `BlockDev` trait and never
+written) parses the V5 log: record headers + cycle data + CRC (`h_crc` covers the 328-byte header,
+the used extended headers and the on-disk body), head/tail search by cycle-number bisection with
+torn-tail fallback, transactions across records, and every item type (buf, inode, icreate, EFI/EFD,
+RUI/RUD, CUI/CUD, BUI/BUD, ATTRI/ATTRD, XMI/XMD). Unknown item types, realtime/quota items,
+inode-fork owner changes and unknown `features_log_incompat` bits are refused, never skipped.
+`recover()` runs pass 1 (cancel table) and pass 2 (buf, inode, icreate replay with the LSN rules)
+into a sector overlay; unmatched intents are returned as `pending` for the intent-recovery lane.
+
+- `xlog dump IMG` lists transactions/items; `logdump-cmp.py` checks it equals `xfs_logprint -t`.
+- `logcmp.sh IMG` lets Linux mount-replay a COPY and compares every sector our replay touches;
+  the image hash is checked unchanged.
+- `dirty2.sh OUT SEED` fresh image + seeded dirty-log profile (log wrap via `wrapload.py`,
+  logbsize 32k..256k incl. extended headers, intents, CoW, exchange, punch/collapse, syncfs, log
+  pusher, flushed/unflushed shutdown); `xlog tear` damages the newest record (torn write).
+- `logrd-test.sh [N] [JOBS] [SEED]` is the soak: PASS = all touched sectors equal Linux's;
+  PASSX = equal except AG headers/btrees/inode sectors, which Linux rewrites after replay when the
+  mount has more to do (unlinked inodes, intents, CoW staging cleanup: lane xfsintent's job).
+- `cargo test -p xfs-log` (XFS_TEST_IMG=xs.img): hand-built logs for wrap, torn tail, continued
+  ops, extended headers, cancels, uncommitted transactions, refusals.
