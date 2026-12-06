@@ -7,9 +7,9 @@ linked into the kernel — boots the GPU's GSP firmware, a nouveau-compatible DR
 upstream Mesa NVK and Zink render on it, KMS scans out by copy-engine blits, and the COSMIC desktop
 runs with Firefox playing YouTube with sound over a Realtek Ethernet NIC and Intel HD Audio. The
 remaining work on the PC is performance and robustness, not bring-up (see [Limitations](#limitations-and-open-work)).
-A second machine, an all-Intel HP EliteBook 840 G5 laptop, boots from the same kind of stick and has its own
-section, [HP EliteBook 840 G5](#hp-elitebook-840-g5-laptop): i915 graphics and external outputs, ACPI power,
-suspend, an I2C touchpad, a webcam and a microphone.
+A second machine, an all-Intel HP EliteBook 840 G5 laptop, boots from the same kind of stick (or from its NVMe next to Linux) and has its own
+section, [HP EliteBook 840 G5](#hp-elitebook-840-g5-laptop): i915 graphics, ACPI power,
+suspend, an I2C touchpad, a webcam and a microphone; the display stack, Wi-Fi and dual boot are on [laptop.md](laptop.md).
 
 ## Status (desktop PC 2026-10-11; laptop rows 2026-10-30)
 
@@ -30,7 +30,7 @@ suspend, an I2C touchpad, a webcam and a microphone.
 | Desktop, Firefox playing YouTube with sound on the GPU | **Works** | boot 11-12 |
 | USB hubs and hot-plug | **Work** (USB 2 and SuperSpeed hubs, mass-storage and HID unplug/re-plug) | lanes `usbhot2`, `usbstick`, `usbunplug` |
 | Wi-Fi | Intel 8265 `iwlwifi` on the laptop; none on the desktop PC (see [drivers.md](drivers.md#wi-fi)) | — |
-| HP EliteBook 840 G5 | Boots, COSMIC on i915; ACPI battery/AC/backlight, webcam, microphone work; external outputs and S3 are opt-in or unresolved | [below](#hp-elitebook-840-g5-laptop) |
+| HP EliteBook 840 G5 | Boots, COSMIC on i915 with X/Y-tiled scanout; ACPI battery/AC/backlight, webcam, microphone, Wi-Fi with WPA3 work; external HDMI works (opt-in), DP is unverified and S3 unresolved | [below](#hp-elitebook-840-g5-laptop), [laptop.md](laptop.md) |
 
 The test machine is an Intel Kaby Lake desktop (4 cores, 4 threads, APIC IDs 0,2,4,6, no integrated
 GPU in use), a Sunrise Point PCH, a Realtek RTL8111 NIC, an ASMedia PCIe bridge, and an ASUS RTX 3070
@@ -503,6 +503,17 @@ Boots 14 and 15 lost KMS: the surface probe read `0 of 8192 words equal`, BAR1 r
 
 The month's slowest lessons were not about the GPU. With root on a USB 2.0 stick the system froze in ways QEMU never shows, each traced to a lock held across device I/O. In order: boot 6, 61 `[WDOG]` stalls from CPUs spinning IRQs-off on the F2FS lock behind USB-stick reads (`nvstall`: a fair ticket lock whose IRQ-masked waiters open interrupt windows and service TLB shootdowns, plus read-only shared mmaps demand-paged instead of copied whole per process); boot 7, the same lock held across synchronous small writes with its waiters spinning with preemption off, so up to 3 of 4 CPUs burned while one task waited on the stick (`fsio`: a sleeping lock, bulk reads with the lock dropped, write-back batching); boot 10, a thread parked in filesystem I/O reaped by `exit_group` while it held the (now sleeping) lock, which froze every later login (`loginhang`); boot 11, an exit-time stall of tens of seconds on a machine with more than 16 GiB of RAM (`buddyhigh`, [memory.md](../kernel/memory.md#buddy-allocator)); boot 12, the filesystem lock held 93-99% of wall time once Firefox started (`f2fsperf`, `quietio`); boot 13, metadata reads under the lock queued behind 0.5 s write commands (`nostall`, `readfirst`); boots 14 to 17, the console hold above, the stick's allocation-unit write latencies (`readfirst`), then fsync cost (`fsyncbatch`: per-file and grouped fsync), a page cache for file data (`pagecache`) and Firefox's certificate churn (`ffchurn`). Each is described, with its numbers, in [Performance on slow media](../servers/filesystems.md#performance-on-slow-media), [the page cache](../kernel/memory.md#the-unified-page-cache), [Reads before writes](#reads-before-writes-and-the-slow-stick-emulation) and [Firefox's prefs](../userland/ports.md#firefox). By boot 12 YouTube played with sound on the GPU; by boot 13 the filesystem lock was held 9.9% of the time and the long stalls were gone.
 
+### NVIDIA as a module
+
+`NVIDIA` is a `tristate` in Kconfig (x86_64 only, `n` in every defconfig; the laptop and Pi configs stay `n`). `=y`, or `build-all.sh --nvidia`, links OpenRM into the kernel as above. `=m`
+builds `nvidia.kmod` (about 10 MiB, module slots 384-447) from `modules/nvidia` and `libnvrm.a` ([kernel/modules.md](../kernel/modules.md#nvidia-openrm-as-nvidiakmod) has the build and test
+details). The pieces that made it possible are worth knowing because they are also the rules for any module with a long-lived thread: OpenRM reaches the scheduler, memory manager and driver
+internals only through one `crate::kenv` seam (`scripts/nvidia/seamcheck.sh` enforces it), the late-start and kexec-unload hooks are registries in `drivers::gpu_hooks`, the module gets 37
+owner-checked `kapi_*` exports, and `init` returns `ENODEV` with nothing registered when no `10de` display function exists. `rmmod nvidia` works while no GPU has registered DRM/KMS, and
+answers `EBUSY` once DRM/KMS is up or while the GPU bring-up is running; after that the module is permanent until reboot, as for i915. The loadable build passes `nvmodtest` in QEMU (load and unload
+three times against QEMU's `edu` device) but has **not been run on the RTX 3070** (GSP `INIT_DONE` from a module, the copy-engine self-test and NVK are still to be re-verified on the PC). Separately,
+the kernel virtual-address window now reuses a freed range once its unmap flush is acknowledged (first fit, neighbours merged; un-acknowledged ranges still wait for the cursor to wrap), so repeated module loads no longer consume fresh address space and page-table pages.
+
 ## Ethernet (Realtek r8169)
 
 `drivers/src/r8169.rs` (lane r8169) drives the RTL8111/8168 family (PCI ids `10ec:8168/8161/8136/8169/8167`; the 2.5G 8125/8126 are not supported). Probe: D3 to D0, ASPM off, memory and bus master, the first memory BAR mapped uncached, `TxConfig` XID read into a MAC version (Linux's `RTL_GIGA_MAC_VER_xx` numbering so reports compare with the reference tables), the 8168g+ MAC hand-over from the OOB firmware, chip reset, the MAC address from ERI/IDR, 256 + 256 descriptor rings with 2 KiB buffers all below 4 GiB, and MSI on x86_64. A `[r8169]` thread loads the optional PHY patch `/lib/firmware/rtl_nic/<chip>.fw` (Alpine's `linux-firmware-rtl_nic` (`ports/alpine/firmware.list`) stages it; the firmware parser and interpreter are host-tested in `drivers/r8169-tests`), applies per-chip MAC tables (8168b through 8168h/ep) and PHY tables (8168g/gu/h; other revisions use the generic path and the log says so), turns EEE off, autonegotiates, and then polls the PHY status every 250 ms: link lines, register dumps at 10, 30 and 120 s without link, and a TX watchdog (frames in flight with no completion for 5 s reset the chip). `drivers/src/netdev.rs` dispatches: `eth0` is virtio-net if present, else r8169; the net server restarts DHCP on link up and serves `/proc/net/nic`.
@@ -552,12 +563,12 @@ Remote deployment and logs: [development/remote.md](../development/remote.md). `
 Thunderbolt NHI state (firmware connection manager) and the Intel SMBus; the inventory and its gap table are in
 `artifacts/notes/laptop-device-inventory-2026-10-27.md`.
 
-Several drivers here are loadable modules (e1000e, HDA, iwlwifi, UVC, USB HID, USB storage, NVMe, USB Bluetooth);
+Several drivers here are loadable modules (e1000e, HDA, iwlwifi, i915, UVC, USB HID, USB storage, NVMe, virtio-blk, virtio-keyboard, USB Bluetooth);
 see [kernel/modules.md](../kernel/modules.md) for how they are built, aliased and autoloaded.
 
 ### Updating the laptop kernel
 
-`scripts/device-update.sh laptop <expected-tag> --via-linux USER@HOST` ([scripts/device-update.sh](../../scripts/device-update.sh), lanes devdeploy1 and devupdfix, 2026-11-27) does the whole trial cycle inside **one** device lock, so the check that the booted kernel is the one just deployed and the promote cannot be separated. It needs a build newer than HEAD's commit and `LEANDROS_REMOTE` set to the laptop. Steps: `remote.py deploy-kernel --reboot` (the laptop's firmware default is Linux, so the trial reboot must hop through Linux with `--via-linux`; see [development/remote.md](../development/remote.md#trial-kernels)); ssh works; `booted_slot` is `trial` and `booted_kid` equals the deployed id; `uname -v` contains the tag; the `espctl klog` has no panic, WDOG or oops line; then a **netwatch window** (default 180 s, `DEVUPDATE_NETWATCH_WAIT` overrides) in which the trial must stay up, proven by a marker file the script writes on *this* boot (the marker `remote.py` writes is created before the reboot, so it cannot serve; the first version used it and could never promote); finally `remote.py promote`, and the new `good` id must equal the deployed one. Any failure exits 1, prints the recovery (a power cycle boots the old good, or pick it in the Limine menu) and leaves the previous good in place. It never changes the default boot entry and never prints a command line or secret. The Pi form is in [raspberry-pi-5.md](raspberry-pi-5.md#scriptsdevice-updatesh).
+`scripts/device-update.sh laptop <expected-tag> --via-linux USER@HOST [--trial-only] [--append ARGS] [--persist ARGS]` ([scripts/device-update.sh](../../scripts/device-update.sh), lanes devdeploy1 and devupdfix, 2026-11-27) does the whole trial cycle inside **one** device lock, so the check that the booted kernel is the one just deployed and the promote cannot be separated. It needs a build newer than HEAD's commit and `LEANDROS_REMOTE` set to the laptop. Steps: `remote.py deploy-kernel --reboot` (the laptop's firmware default is Linux, so the trial reboot must hop through Linux with `--via-linux`; see [development/remote.md](../development/remote.md#trial-kernels)); ssh works; `booted_slot` is `trial` and `booted_kid` equals the deployed id; `uname -v` contains the tag; the `espctl klog` has no panic, WDOG or oops line; then a **netwatch window** (default 180 s, `DEVUPDATE_NETWATCH_WAIT` overrides) in which the trial must stay up, proven by a marker file the script writes on *this* boot (the marker `remote.py` writes is created before the reboot, so it cannot serve; the first version used it and could never promote); finally `remote.py promote`, and the new `good` id must equal the deployed one. Any failure exits 1, prints the recovery (a power cycle boots the old good, or pick it in the Limine menu) and leaves the previous good in place. `--trial-only` runs every step except the promote (the trial boots once, the previous good stays); `--append` puts arguments on the trial entry only, `--persist` is `--append` whose arguments the promote keeps on the good entry (otherwise a promote leaves the good entry's arguments as they were, so trial knobs never become defaults). It never changes the default boot entry and never prints a command line or secret. The Pi form is in [raspberry-pi-5.md](raspberry-pi-5.md#scriptsdevice-updatesh).
 
 ### ACPI power, battery, backlight and hotkeys
 
@@ -633,11 +644,12 @@ part proven on hardware paths.
 
 ### Graphics outputs
 
-See [graphics/drm-kms.md](../graphics/drm-kms.md#the-i915-backend) for the connector, second-CRTC, hot-plug and power-well work. In short:
-the eDP panel is the only lit output by default; HDMI and the two DP++ ports (DDI-B and DDI-C, both routed to USB-C/dock)
-are probed and reported as extra connectors only with `i915.extout=1`, and no external display has been lit yet. A connector that probed a valid EDID (checksum and header checked) carries the 128-byte block in `KmsConnInfo`, so the extra connectors serve it through sysfs `edid` and the `EDID` blob property, as the virtio-gpu connector does (lane i915edid).
+See [graphics/drm-kms.md](../graphics/drm-kms.md#the-i915-backend) for the DRM side. In short: the eDP panel is the only lit output by default (its EDID is read over AUX and its preferred timing is the mode).
+HDMI and the two DP++ ports (DDI-B and DDI-C, both routed to USB-C/dock) are opt-in: `i915.extout=1` reports them as connectors with EDID, and `i915.extout=1 i915.extpipe=1` lights them on real second
+and third pipes. External **HDMI works** on the laptop (3840x2160@30 beside the eDP panel); DP is written but unverified. Scanout may be linear, X-tiled or Y-tiled (render-compressed `Y_TILED_CCS` is
+`i915.ccs=1`, opt-in). All of it, with the knobs, is on [laptop.md](laptop.md#display). A connector that probed a valid EDID (checksum and header checked) carries it in `KmsConnInfo`, so the extra connectors serve it through sysfs `edid` and the `EDID` blob property, as the virtio-gpu connector does (lane i915edid).
 
-**KMS features beyond the basics (lane i915feat).** Cursor planes take 64, 128 and 256 pixel ARGB images (`CAP_CURSOR_W/H` 256, `/proc/i915` `cursor_size`). Async page flips (`PLANE_CTL` bit 9, the atomic and legacy flip flags) are accepted when the framebuffer matches the plane's pitch and size and refused with `EINVAL` together with `ALLOW_MODESET`. `WAIT_VBLANK` and `CRTC_GET_SEQUENCE` read the pipe frame counter, and `IN_FENCE_FD` is honoured as a CPU wait before the commit. Limits: the vblank wait polls the counter every 500 us rather than taking the interrupt, `DRM_VBLANK_EVENT`/`SIGNAL` return `EINVAL`, a non-blocking commit blocks on an unsignalled in-fence, and wide cursors use the capped plane-1A watermark. Verified on the laptop (23 new `kms_*` cases pass, no FIFO underruns).
+**KMS features beyond the basics (lane i915feat, extended by vblcore, i915infence and i915nbfence).** Cursor planes take 64, 128 and 256 pixel ARGB images (`CAP_CURSOR_W/H` 256, `/proc/i915` `cursor_size`), with watermarks computed for the wide cursor. Async page flips (`PLANE_CTL` bit 9, the atomic and legacy flip flags) are accepted when the framebuffer matches the plane's pitch and size and refused with `EINVAL` together with `ALLOW_MODESET`. `WAIT_VBLANK` is interrupt-driven on a refcounted vblank core (`DRM_VBLANK_EVENT` is delivered; `SIGNAL` stays `EINVAL`, as in Linux), `CRTC_GET_SEQUENCE` and `CRTC_QUEUE_SEQUENCE` read and arm the pipe frame counter, and `IN_FENCE_FD` is waited by the flip worker: a `NONBLOCK` commit returns at once and the next one is `EBUSY` while the fence is pending. Verified on the laptop (the `kms_*` cases pass, no FIFO underruns).
 
 **CPU vector state and graphics speed (lane lapfps).** Until 2026-11-14 CPUID's OSXSAVE bit was never set, so all userland ran SSE-only. The kernel now sets `CR4.OSXSAVE` and `XCR0 = 7` (x87, SSE, AVX), saves the upper YMM halves on every context switch and in signal frames, and `sigtest` guards both. On the UHD 620 Firefox is proven on the iris driver: a canvas animation runs at 60 FPS and WebGL2 at 60 FPS at 720p; a 1080p heavy shader reaches 35 FPS with the render engine 100% busy, so GPU-bound work has no software bottleneck. Canvas-2D (CPU Skia) is slow (about 5 FPS on a gradient-heavy page) and AVX did not change it; it matches Linux arm64 running the same Alpine Firefox, so it is not an OS gap.
 
@@ -696,8 +708,7 @@ Microphone capture, jack sense and the display codec are in [audio.md](../audio.
 
 ### Open items on the laptop
 
-- External displays: HDMI/DP are detected and described but not lit; `i915.extout` stays off by default because compositor health with the
-  extra connectors is unverified on hardware.
+- External displays: HDMI lights and runs the desktop (`i915.extout=1 i915.extpipe=1`, still opt-in); DP and USB-C DP-in are unverified on the hardware ([laptop.md](laptop.md#external-outputs-and-multi-monitor)).
 - S3: see above. Thunderbolt is only inventoried (read-only), not driven.
 - This unit has no ambient-light sensor and no ST accelerometer; the Synaptics/Validity fingerprint reader (`138a:00ab`) is not driven (vendor class, judged not feasible). The inventory note has the full gap table.
 - Brightness keys and the touchpad finger test need a person at the keyboard; automated checks only prove the plumbing.
