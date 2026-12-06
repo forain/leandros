@@ -2,7 +2,7 @@
 + zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text
 == LeandrOS AMI
-+ coldsnap --region us-east-1 upload build/ec2-x86_64.img
++ coldsnap --region us-east-1 upload --omit-zero-blocks --tag Project=leandros-test build/ec2-x86_64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
 + aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-x86_64-leandros --architecture x86_64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
@@ -125,7 +125,7 @@ ami: ami-DRYRUN
 + zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text
 == LeandrOS AMI
-+ coldsnap --region us-east-1 upload build/ec2-aarch64.img
++ coldsnap --region us-east-1 upload --omit-zero-blocks --tag Project=leandros-test build/ec2-aarch64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
 + aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-aarch64-leandros --architecture arm64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
