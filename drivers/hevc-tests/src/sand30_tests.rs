@@ -1,0 +1,75 @@
+use super::sand30::*;
+
+fn pattern(w: u32, h: u32) -> (Vec<u16>, usize, usize) {
+    let stride = ((w as usize + 1) & !1) + 6;
+    let uv = stride * h as usize;
+    let mut v = vec![0u16; uv + stride * ((h as usize + 1) / 2)];
+    let mut s = 0x1234_5678u32;
+    for p in v.iter_mut() { s = s.wrapping_mul(1664525).wrapping_add(1013904223); *p = ((s >> 16) as u16 & 0x3ff) << 6; }
+    (v, stride, uv)
+}
+
+fn roundtrip(w: u32, h: u32) {
+    let (src, stride, uv) = pattern(w, h);
+    let mut sand = vec![0xa5u8; frame_bytes(w, h)];
+    assert!(p010_to_sand30(&src, w, h, stride, uv, &mut sand));
+    let mut out = vec![0u16; src.len()];
+    assert!(sand30_to_p010(&sand, w, h, &mut out, stride, uv));
+    let cw = (w as usize + 1) & !1;
+    for y in 0..h as usize { assert_eq!(&out[y * stride..y * stride + w as usize], &src[y * stride..y * stride + w as usize], "luma {w}x{h} y{y}"); }
+    for r in 0..(h as usize + 1) / 2 { assert_eq!(&out[uv + r * stride..uv + r * stride + cw], &src[uv + r * stride..uv + r * stride + cw], "chroma {w}x{h} r{r}"); }
+}
+
+#[test]
+fn roundtrip_sizes() {
+    for &(w, h) in &[(16, 16), (96, 64), (97, 65), (200, 70), (208, 120), (1280, 720), (1920, 1080), (333, 177), (3840, 2160)] { roundtrip(w, h); }
+}
+
+#[test]
+fn word_packing_known() {
+    // sample i of a row: word i/3, bits 10*(i%3); P010 value is the 10-bit sample << 6.
+    let (w, h) = (96u32, 8u32);
+    let stride = 96usize;
+    let uv = stride * h as usize;
+    let mut p = vec![0u16; uv + stride * 4];
+    p[0] = 1 << 6; p[1] = 2 << 6; p[2] = 3 << 6; p[3] = 0x3ff << 6;
+    let mut sand = vec![0u8; frame_bytes(w, h)];
+    assert!(p010_to_sand30(&p, w, h, stride, uv, &mut sand));
+    assert_eq!(u32::from_le_bytes(sand[0..4].try_into().unwrap()), 1 | 2 << 10 | 3 << 20);
+    assert_eq!(u32::from_le_bytes(sand[4..8].try_into().unwrap()), 0x3ff);
+}
+
+#[test]
+fn too_small_buffers_refused() {
+    let (src, stride, uv) = pattern(100, 40);
+    let mut sand = vec![0u8; frame_bytes(100, 40)];
+    assert!(!p010_to_sand30(&src[..10], 100, 40, stride, uv, &mut sand));
+    assert!(!p010_to_sand30(&src, 100, 40, stride, uv, &mut sand[..100]));
+    let mut out = vec![0u16; src.len()];
+    assert!(!sand30_to_p010(&sand[..100], 100, 40, &mut out, stride, uv));
+    assert!(!sand30_to_p010(&sand, 100, 40, &mut out[..10], stride, uv));
+}
+
+#[test]
+fn sizes() {
+    // our layout
+    assert_eq!(cols(1920), 20); assert_eq!(cols(3840), 40); assert_eq!(cols(1280), 14); assert_eq!(cols(4096), 43);
+    assert_eq!(luma_rows(1080), 1088); assert_eq!(col_rows(1080), 1632);
+    assert_eq!(frame_bytes(1920, 1080), 20 * 1632 * 128);
+    assert_eq!(frame_bytes(3840, 2160), 40 * (2176 * 3 / 2) * 128);
+    assert_eq!(frame_bytes(97, 65), 2 * (128 * 3 / 2) * 128);
+    // Linux formulas
+    assert_eq!(linux_width(1920), 1920); assert_eq!(linux_width(1280), 1344); assert_eq!(linux_width(4096), 4128);
+    assert_eq!(linux_width(3840), 3840); assert_eq!(linux_width(1), 96); assert_eq!(linux_width(97), 192);
+    assert_eq!(linux_col_rows(1080), 1620); assert_eq!(linux_col_rows(720), 1080); assert_eq!(linux_col_rows(2160), 3240);
+    assert_eq!(linux_sizeimage(1920, 1080, 1620), 1620 * 1920 * 4 / 3);
+    assert_eq!(linux_sizeimage(1920, 1080, 0), 1620 * 1920 * 4 / 3);
+    assert_eq!(linux_sizeimage(3840, 2160, 3240), 3240 * 3840 * 4 / 3);
+    // sizeimage == cols * col_rows * 128 when the column height is the Linux minimum
+    for &(w, h) in &[(1280u32, 720u32), (1920, 1080), (3840, 2160), (4096, 2160), (333, 177)] {
+        assert_eq!(linux_sizeimage(w, h, linux_col_rows(h)), cols(w) as usize * linux_col_rows(h) as usize * 128);
+        assert!(frame_bytes(w, h) >= linux_sizeimage(w, h, linux_col_rows(h)));
+    }
+    assert_eq!(p010_layout(1920, 1080), (3840, 3840 * 1080, 3840 * 1080 * 3 / 2));
+    assert_eq!(p010_layout(101, 51).2, 202 * 51 + 202 * 26);
+}
