@@ -36,6 +36,7 @@ pub mod cred;
 pub mod futex;
 pub mod robust;
 pub mod lockwatch;
+pub mod prof;
 pub mod idlestat;
 pub mod gdwake;
 pub mod wakestat;
@@ -7017,6 +7018,19 @@ pub(crate) unsafe fn unlock_address_space(as_ptr: *mut mm::vmm::AddressSpace) {
 }
 
 pub fn handle_page_fault(addr: usize, is_write: bool) -> bool {
+    if prof::on() {
+        let t0 = unsafe { arch_monotonic_ns() };
+        let kern = CUR_SYSCALL[unsafe { cpu_id() }.min(MAX_CPUS - 1)].load(Ordering::Relaxed) != NO_SYSCALL;
+        let r = handle_page_fault_inner(addr, is_write);
+        let dt = unsafe { arch_monotonic_ns() }.saturating_sub(t0);
+        prof::fault(if kern { prof::F_KERN } else { prof::F_USER }, dt);
+        if !r { prof::fault(prof::F_FAIL, dt); }
+        return r;
+    }
+    handle_page_fault_inner(addr, is_write)
+}
+
+fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     // Faults taken from user mode (not inside a syscall) are charged as user
     // time; the census row `sysacct::NR_UFAULT` makes their cost visible.
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
@@ -7074,6 +7088,8 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
         }
     }
 
+    let pt0 = if prof::on() { unsafe { arch_monotonic_ns() } } else { 0 };
+    let mut pk = prof::F_ANON;
     let pid = current_pid();
     FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(false, Ordering::Relaxed);
     if pid == 0 { return false; }
@@ -7125,6 +7141,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             f
         }
         mm::vmm::FaultPlan::Read(p) => {
+            pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
             let mut bounce: alloc::vec::Vec<u8> = alloc::vec![0u8; p.len];
@@ -7165,6 +7182,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             f
         }
         mm::vmm::FaultPlan::Vmo(p) => {
+            pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
@@ -7189,6 +7207,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             }
         }
     };
+    if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }
     match outcome {
         mm::vmm::Fault::Handled => true,
         mm::vmm::Fault::Bus => {

@@ -657,7 +657,7 @@ pub fn alloc_below(order: usize, limit: usize) -> Option<usize> {
 fn alloc_below_untracked(order: usize, limit: usize) -> Option<usize> {
     if order >= MAX_ORDER { return None; }
     let size = PAGE_SIZE << order;
-    let mut lists = FREE_LISTS.lock();
+    let mut lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
     for o in order..MAX_ORDER {
         let mut cur = lists[o].head;
         while let Some(addr) = cur {
@@ -681,7 +681,7 @@ fn alloc_below_untracked(order: usize, limit: usize) -> Option<usize> {
 
 fn alloc_untracked(order: usize) -> Option<usize> {
     if order >= MAX_ORDER { return None; }
-    let mut lists = FREE_LISTS.lock();
+    let mut lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
     // Walk up from requested order looking for a free block.
     for o in order..MAX_ORDER {
         if let Some(addr) = lists[o].head.take() {
@@ -736,7 +736,7 @@ pub fn free(addr: usize, order: usize) {
         if overlaps_reserved(addr, size) { report_bad_free(addr, order, b"reserved", loc); return; }
     }
     crate::mtetag::forget(addr, PAGE_SIZE << order);
-    let mut lists = FREE_LISTS.lock();
+    let mut lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
     if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
         drop(lists);
         report_bad_free(addr, order, b"double free", loc); return;

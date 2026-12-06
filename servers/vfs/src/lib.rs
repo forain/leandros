@@ -7365,6 +7365,15 @@ fn gen_lockstat() -> Option<VnodeKind> {
     // CPU look atomic for good, so every wait on it spun).
     let _ = writeln!(s, "spin_held {} {} {}", sched::spinheld::held_total(),
                      sched::spinheld::switch_violations(), sched::irqctx::sleep_violations());
+    {
+        use mm::paging::tlbstat as ts;
+        use core::sync::atomic::Ordering::Relaxed;
+        let _ = writeln!(s, "tlb flushes {} remote {} ipis {} wait_us {} timeouts {} serviced {} cow_copy {} cow_us {} cow_reuse {}",
+            ts::FLUSHES.load(Relaxed), ts::REMOTE_FLUSHES.load(Relaxed), ts::IPIS.load(Relaxed), ts::WAIT_NS.load(Relaxed) / 1000,
+            ts::TIMEOUTS.load(Relaxed), ts::SERVICED.load(Relaxed), ts::COW_COPY.load(Relaxed), ts::COW_COPY_NS.load(Relaxed) / 1000,
+            ts::COW_REUSE.load(Relaxed));
+    }
+    sched::prof::fmt(&mut s);
     proc_snapshot(b"/tmp/.lockstat", s.as_bytes(), false)
 }
 

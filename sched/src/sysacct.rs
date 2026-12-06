@@ -81,6 +81,7 @@ pub(crate) fn exit(cpu: usize, tgid: u32, nr: u32, ret: isize) {
     PENDING[cpu].fetch_add(seg, Relaxed);
     let total = SC_ACC[cpu].load(Relaxed) + seg;
     let wall = t.saturating_sub(SC_T0[cpu].load(Relaxed)).max(total);
+    if crate::prof::on() { crate::prof::sys(nr & 0xffff, total); }
     record(tgid, nr & 0xffff, total, wall, ret == 0);
     let sub = nr >> 16;
     if sub != 0 { record(tgid, NR_SUB_BASE | (sub & 0xfff), total, wall, ret == 0); }

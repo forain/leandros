@@ -129,7 +129,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// installed in `dst` up front (retain, `cow`, zeroed page vector) and filled in
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
-    let _cow_guard = COW_LOCK.lock();
+    let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
     if src.regions.len() != c.dst.regions.len() { return Err(()); }
     c.steps += 1;
     let src_root = src.root();

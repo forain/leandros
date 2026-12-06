@@ -1370,7 +1370,7 @@ impl AddressSpace {
             // against promotions in the sibling address space — see
             // cow::COW_LOCK's doc comment.
             let t_promo = crate::paging::tlbstat::now_ns();
-            let _cow_guard = crate::cow::COW_LOCK.lock();
+            let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
             let refcount = crate::pageref::get(lazy_phys);
             if refcount <= 1 {
                 // Sole remaining owner: same frame, read-only → writable. A
@@ -2279,6 +2279,49 @@ impl AddressSpace {
         {
             r.prot = prot;
         }
+    }
+
+    /// Fold the private anonymous VMA starting at `virt` (just made by
+    /// [`map_lazy`](Self::map_lazy) and tagged by [`set_prot`](Self::set_prot))
+    /// into the VMA that ends exactly where it starts, when the two differ in
+    /// nothing but their extent (Linux's `vma_merge`). Without this an
+    /// allocator that maps one page at a time (musl's mallocng under rustc)
+    /// ends with ~25 000 adjacent identical VMAs in one process, and every
+    /// mmap/munmap/fork then walks, sorts and copies the whole table (lane
+    /// lockprof: mmap 413 us and munmap 194 us on average in a `cargo build`).
+    ///
+    /// A predecessor's `lazy_pages` may be shorter than its extent (it grows on
+    /// demand), so extending `end` needs no other change. The main stack, the
+    /// heap and anything file-, shared- or CoW-backed are left alone.
+    /// Returns true if a merge happened (the region at `virt` is gone).
+    pub fn merge_anon_prev(&mut self, virt: usize) -> bool {
+        fn plain(r: &VmaRegion) -> bool {
+            r.lazy && r.phys == 0 && r.file_cap == 0 && r.file_off == 0 && r.file_len == 0
+                && !r.cow && r.shm.is_none() && r.vmo == 0 && r.written.is_empty()
+                && r.map_flags & MAP_SHARED == 0
+        }
+        let virt = virt & !(PAGE_SIZE - 1);
+        let mut cur = None;
+        let mut prev = None;
+        for (i, r) in self.regions.iter().enumerate() {
+            if let Some(r) = r {
+                if r.start == virt { cur = Some(i); }
+                else if r.end == virt { prev = Some(i); }
+            }
+        }
+        let (ci, pi) = match (cur, prev) { (Some(c), Some(p)) => (c, p), _ => return false };
+        let (c_end, ok) = {
+            let c = self.regions[ci].as_ref().unwrap();
+            let p = self.regions[pi].as_ref().unwrap();
+            let stack = self.stack_top != 0 && p.start < self.stack_top && self.stack_top <= p.end;
+            let heap = self.heap_start != 0 && p.start <= self.heap_start && self.heap_start < p.end;
+            (c.end, plain(c) && plain(p) && p.flags.bits() == c.flags.bits() && p.prot == c.prot
+                && p.map_flags == c.map_flags && c.lazy_count == 0 && !stack && !heap)
+        };
+        if !ok { return false; }
+        self.regions[pi].as_mut().unwrap().end = c_end;
+        self.regions[ci] = None;
+        true
     }
 
     /// Tag the tmpfs/memfd VMA starting at `virt` (just made by
