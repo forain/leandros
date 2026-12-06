@@ -1,7 +1,6 @@
 //! The VM object: stage 2, VMID, vCPU table, VM-fd ioctls.
 use super::*;
 use ::kvm::s2::{FrameAlloc, Stage2};
-use ::kvm::vmid::{VmidAlloc, VmidSlot};
 use ::kvm::ioevent::IoEvent;
 use ::kvm::memslot::SlotTable;
 
@@ -25,9 +24,6 @@ impl FrameAlloc for KFrames {
     fn free_pages(&mut self, pa: u64, n: usize) { mm::buddy::free(pa as usize, n.trailing_zeros() as usize); }
 }
 
-/// 8-bit VMIDs: valid on every CPU (ID_AA64MMFR1_EL1.VMIDBits >= 8).
-static VMIDS: Mutex<VmidAlloc> = Mutex::new(VmidAlloc::new(8));
-
 pub struct Vm {
     pub id: u32,
     /// Thread group that created the VM; its ioctls from another group are EIO.
@@ -50,10 +46,8 @@ pub struct Vm {
     /// `KVM_CAP_ARM_MTE` enabled (`mte.rs`).
     pub mte: AtomicBool,
     pub s2: Mutex<Stage2<KFrames>>,
-    pub vmid: Mutex<VmidSlot>,
-    pub vttbr: AtomicU64,
-    /// VTCR_EL2 for this VM (8-bit VMIDs, so VS=0), loaded on every entry.
-    pub vtcr: u64,
+    /// Architecture-specific VM state (aarch64: VMID, VTTBR, VTCR; x86: empty until the svm lanes).
+    pub arch: archm::VmArch,
     pub vcpus: Mutex<[Option<Weak<Vcpu>>; KVM_MAX_VCPUS as usize]>,
     pub ioevents: Mutex<Vec<IoEvent>>,
     pub irqfds: Mutex<::kvm::irqfd::IrqfdTable>,
@@ -67,31 +61,6 @@ pub struct Vm {
 
 impl Vm {
     pub fn has_vgic(&self) -> bool { self.vgic_dev.load(Ordering::Acquire) != 0 }
-    pub fn vttbr(&self) -> u64 { self.vttbr.load(Ordering::Acquire) }
-    /// VTTBR for a stage-2 TLBI after table writes: order the writes before the VMID read
-    /// (as Linux __kvm_tlb_flush_vmid_ipa), so a concurrent vmid_enter cannot hand us a stale VMID.
-    pub fn vttbr_fenced(&self) -> u64 {
-        core::sync::atomic::fence(Ordering::SeqCst);
-        self.vttbr.load(Ordering::SeqCst)
-    }
-
-    /// A vCPU is about to enter the guest: make sure the VM owns a VMID of the current
-    /// generation (rolling over with a TLB flush when the space is full), mark it running
-    /// and return it with the VTTBR value to load. Pair with `vmid_exit`.
-    pub fn vmid_enter(&self) -> (u16, u64) {
-        let mut al = VMIDS.lock();
-        let mut slot = self.vmid.lock();
-        let (vmid, flush) = al.get(&mut slot).expect("kvm: every VMID is running");
-        al.enter(vmid);
-        // The flush runs under the allocator lock: no vCPU can use a new VMID before it.
-        if flush { unsafe { arch_aarch64::kvm::tlb::tlbi_all(); } }
-        let vt = (self.vttbr.load(Ordering::Relaxed) & !(0xffffu64 << 48)) | (vmid as u64) << 48;
-        self.vttbr.store(vt, Ordering::Release);
-        (vmid, vt)
-    }
-
-    pub fn vmid_exit(&self, vmid: u16) { VMIDS.lock().exit(vmid); }
-
     pub fn vcpu(&self, i: usize) -> Option<Arc<Vcpu>> {
         self.vcpus.lock().get(i).and_then(|w| w.as_ref()).and_then(|w| w.upgrade())
     }
@@ -101,25 +70,19 @@ impl Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
-        unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); }
-        for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
+        self.tlb_range(ipa, len);
+        for pa in pas { if !archm::is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
     }
 }
 
-/// A frame of the host's GICV (GICv2 vGIC CPU interface) that stage 2 maps as Device memory: not a pinned page.
-fn is_gicv_pa(pa: u64) -> bool {
-    let b = arch_aarch64::gic::gicv_base() as u64;
-    b != 0 && pa >= b && pa < b + GICV_SIZE
-}
 pub(super) const GICV_SIZE: u64 = 0x1000;
 
 impl Drop for Vm {
     fn drop(&mut self) {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.get_mut().unmap_all(|pa| pas.push(pa));
-        unsafe { arch_aarch64::kvm::tlb::tlbi_vmid(self.vttbr.load(Ordering::Relaxed)); }
-        for pa in pas { if !is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
-        VMIDS.lock().release(self.vmid.get_mut());
+        self.arch_release();
+        for pa in pas { if !archm::is_gicv_pa(pa) { mm::vmm::unpin_user_page(pa as usize); } }
         self.drop_ioevents();
         self.drop_irqfds();
         NVMS.fetch_sub(1, Ordering::AcqRel);
@@ -132,22 +95,18 @@ pub(super) static NVMS: AtomicUsize = AtomicUsize::new(0);
 
 /// KVM_CREATE_VM: `arg` bits 7:0 = IPA size (0 = default 40).
 pub(super) fn create(pid: u32, arg: usize) -> isize {
-    let max = ipa_max_bits();
+    if !archm::HAS_VM { return -19; } // ENODEV: no backend for this architecture yet
+    let max = archm::ipa_max_bits();
     let want = match (arg & 0xff) as u32 { 0 => 40u32.min(max), b => b };
     if want < 32 || want > max { return -22; }
     let Some(as_root) = sched::with_current_address_space(|a| a.root()) else { return -22 };
     let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
-    // Linux: no VMID is taken at creation. Each vCPU entry takes one from the current
-    // generation (`vmid_enter`); running out rolls the generation over with a full TLB
-    // flush, so any number of VMs can exist.
-    let slot = VmidSlot::default();
-    let vttbr = s2.vttbr(0);
-    let vtcr = s2.vtcr_with(super::parange(), false);
+    let arch = archm::VmArch::new(&s2);
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: sched::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2), vmid: Mutex::new(slot),
-        vttbr: AtomicU64::new(vttbr), vtcr, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
+        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2),
+        arch, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
     NVMS.fetch_add(1, Ordering::AcqRel);

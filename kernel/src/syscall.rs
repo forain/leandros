@@ -34,7 +34,7 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
-#[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+#[cfg(feature = "drv-kvm")]
 #[path = "kvm/mod.rs"]
 pub(crate) mod kvm_dev;
 use net_server;
@@ -3094,7 +3094,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
 
     // KVM vCPU fd: the kvm_run page (drv-kvm; inert for every other fd).
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if flags & MAP_ANONYMOUS == 0 {
         if let Some(r) = kvm_dev::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
@@ -13152,7 +13152,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // gate in drivers::sync_file is open and the fd/flags are ones it handles.
     if let Some(r) = syncfile_ioctl::intercept(pid, fd, cmd, arg) { return r; }
     if let Some(r) = v4l2::intercept(pid, fd, cmd, arg) { return r; }
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if let Some(r) = kvm_dev::intercept(pid, fd, cmd, arg) { return r; }
 
     // ── PRIME / dmabuf export+import (intercepted here, not in the DRM server) ──

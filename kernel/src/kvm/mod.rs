@@ -1,11 +1,12 @@
 //! KVM-compatible hypervisor, kernel glue (kvm-plan D2/D3; lane kvm-dev).
 //!
-//! Built only with `drv-kvm` on aarch64, and active only when the kernel runs
-//! at EL2 with VHE. Files: `dev.rs` (/dev/kvm system ioctls), `vm.rs` (VM,
+//! Built with `drv-kvm`. The core (ioctl dispatch, memslots, dirty log/ring, irqfd, ioeventfd,
+//! vCPU plumbing, kvm_run page) is architecture-neutral; the backend is `aarch64/` (active only
+//! when the kernel runs at EL2 with VHE) or `x86/` (stub until the svm lanes: /dev/kvm absent). Files: `dev.rs` (/dev/kvm system ioctls), `vm.rs` (VM,
 //! stage 2, VM ioctls), `vcpu.rs` (vCPU ioctls, kvm_run page), `memslot.rs`
 //! (memslots, stage-2 fault, invalidate hook), `eventfd.rs` (IOEVENTFD),
 //! `device.rs` (CREATE_DEVICE), `iface.rs` (seams to kvm-switch/-sysreg/-vgic/-run),
-//! `arch.rs` (arch backend), `vgicdev.rs` (vGIC backend), `run.rs`/`timer.rs`/`kick.rs` (KVM_RUN).
+//! `aarch64/{arch,vgicdev,run,timer,kick,mte,vmarch}.rs` (arm64 backend: vCPU state, vGIC, KVM_RUN, VMID/TLB).
 use super::*;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -16,25 +17,27 @@ use spin::Mutex;
 use ::kvm::abi::*;
 use ::kvm::abi::cap;
 
-mod arch;
 mod dev;
 mod device;
 mod dirty;
 mod eventfd;
 mod iface;
 mod irqfd;
-mod kick;
 mod memslot;
-mod mte;
 mod ring;
-mod run;
-mod timer;
 mod vcpu;
-mod vgicdev;
 mod vm;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "aarch64/mod.rs"]
+mod archm;
+#[cfg(target_arch = "x86_64")]
+#[path = "x86/mod.rs"]
+mod archm;
 
 pub use device::Device;
 pub use iface::*;
+#[allow(unused_imports)]
 pub use memslot::FaultErr;
 pub use vcpu::Vcpu;
 pub use vm::Vm;
@@ -98,80 +101,24 @@ pub(crate) fn wr<T>(arg: usize, v: &T) -> isize {
     if unsafe { ua::copy_to_user(arg, v as *const T as *const u8, core::mem::size_of::<T>()) } != 0 { -14 } else { 0 }
 }
 
-/// Host IPA limit: min(ID_AA64MMFR0_EL1.PARange, 44).
-pub(crate) fn parange() -> u64 {
-    let r: u64;
-    unsafe { core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) r, options(nomem, nostack)); }
-    r & 0xf
-}
-
-pub(crate) fn ipa_max_bits() -> u32 {
-    let pa = match parange() { 0 => 32, 1 => 36, 2 => 40, 3 => 42, 4 => 44, _ => 48 };
-    pa.min(44)
-}
-
 pub(crate) fn check_extension(c: u32, vgic: bool) -> i32 {
-    if c == cap::KVM_CAP_ARM_MTE { return mte::host_has_mte() as i32; }
-    cap::answer(c, ipa_max_bits(), vgic)
+    if let Some(r) = archm::check_extension(c) { return r; }
+    cap::answer(c, archm::ipa_max_bits(), vgic)
 }
 
-/// GICv2 host: find GICH/GICV/maintenance (ACPI MADT already filled `gic::*_base`; else the DT
-/// GIC node's `reg` entries 3/4 and `interrupts`), map GICH and publish it to the vGIC code.
-/// Leaves the v2 vGIC unoffered (`gich_va() == 0`) when anything is missing.
-fn gicv2_discover() {
-    use arch_aarch64::gic;
-    if gic::is_v3() { return; }
-    if gic::gich_base() == 0 {
-        let mut found: Option<(usize, usize, u32)> = None;
-        unsafe {
-            boot::device_tree::for_each_compatible(&mut |n| {
-                let c = n.compat;
-                let is_gic = c.split(|&b| b == 0).any(|x| x == b"arm,gic-400" || x == b"arm,cortex-a15-gic" || x == b"arm,cortex-a7-gic");
-                if found.is_some() || !is_gic || n.regs_n < 4 { return; }
-                let mut maint = 0u32;
-                if n.interrupts.len() >= 12 {
-                    let w = |i: usize| u32::from_be_bytes([n.interrupts[i], n.interrupts[i + 1], n.interrupts[i + 2], n.interrupts[i + 3]]);
-                    maint = match w(0) { 1 => 16 + w(4), 0 => 32 + w(4), _ => 0 };
-                }
-                found = Some((n.regs[2].0 as usize, n.regs[3].0 as usize, maint));
-            });
-        }
-        if let Some((h, v, m)) = found {
-            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: h, gicv: v, maint: m });
-        } else if cfg!(feature = "rpi5") {
-            // Standard GIC-400 layout when the firmware DT omits the virtualization frames.
-            let d = gic::gicd_base();
-            gic::set_platform(&gic::PlatformGic { gicd: 0, gicc: 0, gicr: &[], ppi_virt: 0, ppi_phys: 0, gich: d + 0x3000, gicv: d + 0x5000, maint: 25 });
-        }
-    }
-    let (h, v, m) = (gic::gich_base(), gic::gicv_base(), gic::maint_intid());
-    if h == 0 || v == 0 { return; }
-    if m != 0 && m != gic::PPI_KVM_MAINT {
-        serial_print_str("[KVM] GICv2: unexpected maintenance INTID, v2 vGIC off\n");
-        return;
-    }
-    let Some(va) = mm::kva::ioremap(h as u64, 0x1000, mm::kva::CacheMode::Uncached) else { return };
-    arch_aarch64::kvm::vgic_hw::set_gich_va(va);
-    serial_print_str(&alloc::format!("[KVM] GICv2 vGIC: GICH={:#x} GICV={:#x} maint={}\n", h, v, m));
-}
-
-/// Boot: /dev/kvm exists only on a VHE host (kernel at EL2, E2H=1).
+/// Boot: /dev/kvm exists only where the backend says the host can run guests (aarch64: a VHE host,
+/// kernel at EL2 with E2H=1; x86: not yet).
 pub(crate) fn init() {
-    if !arch_aarch64::hyp::vhe() { return; }
+    if !archm::host_ready() { return; }
     let Some(port) = ipc::port::create(0) else { return };
     if !ipc::port::register_kernel_handler(port, dev::handle) { return; }
     KVM_PORT.store(port, Ordering::Release);
-    set_arch_backend(&arch::BACKEND);
-    set_vgic_backend(&vgicdev::BACKEND);
-    gicv2_discover();
-    set_run_fn(run::run);
-    set_kick_fn(kick::kick);
-    kick::init();
+    archm::install_backends();
     vfs::set_kvm_hooks(obj_get, obj_put);
     mm::vmm::set_range_invalidate_hook(memslot::invalidate);
     vfs::register_device("/dev/kvm", port, 0, 10, 232);
     serial_print_str("[KVM] /dev/kvm registered (EL2/VHE host)\n");
-    log_bhb(arch_aarch64::kvm::bhb::init());
+    archm::post_init();
 }
 
 /// sys_ioctl hook (next to `syncfile_ioctl::intercept`): every `0xAE` ioctl on
@@ -224,17 +171,4 @@ pub(super) fn mmap_vcpu(pid: u32, fd: usize, len: usize, off: usize, flags: usiz
         Some(Some((true, at))) => at as isize,
         _ => { if !consumed { for &pa in &frames { mm::pageref::unref_or_free(pa, 0); } } -12 }
     })
-}
-
-fn log_bhb(m: ::kvm::bhb::Mitigation) {
-    use ::kvm::bhb::Mitigation as M;
-    serial_print_str(match m {
-        M::None => "[KVM] Spectre-BHB: not affected (CSV2=3/ECBHB)\n",
-        M::Clrbhb => "[KVM] Spectre-BHB: CLRBHB on guest exit\n",
-        M::Loop(24) => "[KVM] Spectre-BHB: branch loop k=24 on guest exit\n",
-        M::Loop(32) => "[KVM] Spectre-BHB: branch loop k=32 on guest exit\n",
-        M::Loop(_) => "[KVM] Spectre-BHB: branch loop on guest exit\n",
-        M::Smc => "[KVM] Spectre-BHB: SMCCC_ARCH_WORKAROUND_3 on guest exit\n",
-        M::Unmitigated => "[KVM] Spectre-BHB: WARNING affected core, no mitigation available\n",
-    });
 }

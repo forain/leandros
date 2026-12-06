@@ -16,7 +16,7 @@ pub struct Vcpu {
     pub irq_lines: AtomicU8,
     pub mp_state: AtomicU32,
     /// KVM_RUN loop state (only the vCPU's own thread locks it; see `run.rs`).
-    pub run: Mutex<run::RunState>,
+    pub run: Mutex<archm::RunState>,
     /// Request bits (`kick.rs`): set by kick(), consumed by the run loop.
     pub req: AtomicU32,
     /// True while the thread executes guest code; `guest_cpu` is where.
@@ -51,7 +51,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     let v = Arc::new(Vcpu {
         id: id as u32, vm: vm.clone(), run_pa, arch: Mutex::new(arch), init: Mutex::new(None),
         irq_lines: AtomicU8::new(0), mp_state: AtomicU32::new(KVM_MP_STATE_UNINITIALIZED),
-        run: Mutex::new(run::RunState::default()), req: AtomicU32::new(0),
+        run: Mutex::new(archm::RunState::default()), req: AtomicU32::new(0),
         in_guest: AtomicBool::new(false), guest_cpu: AtomicUsize::new(0),
         wait_tag: 1u64 << (next_serial() & 63), boot: Mutex::new(None), ring,
     });
