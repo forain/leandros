@@ -997,6 +997,10 @@ fn current_block_reads() -> u64 {
     with_current_slot(|s| s.io_rd.load(Ordering::Relaxed)).unwrap_or(0)
 }
 
+/// `monotonic_ns` at which each CPU last dispatched a task (the sync-wake
+/// grace window of `percpu::flush_sync_kick_syscall` counts from it).
+pub(crate) static DISPATCH_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// A user task (one with an address space) is dispatched on `cpu` — the
 /// caller, from task context on `cpu`, is that task inside a syscall or
 /// fault, which leaves through a syscall return or a switch-out.
@@ -8172,6 +8176,7 @@ fn scheduler_run_loop() -> ! {
             CURRENT_SLOT[id].store(idx, Ordering::Relaxed);
             IDLE_SINCE[id].store(0, Ordering::Relaxed);
             let dispatched_ns = unsafe { arch_monotonic_ns() };
+            DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
