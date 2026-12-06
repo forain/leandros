@@ -137,11 +137,21 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
     let _cow_guard = COW_LOCK.lock();
-    // The child table is trimmed to the parent's last used slot (clone_as_begin);
-    // the parent's own trailing holes are dropped to match.
-    if src.regions.len() > c.dst.regions.len() && src.regions[c.dst.regions.len()..].iter().all(|r| r.is_none()) {
-        src.regions.truncate(c.dst.regions.len());
+    // First step of a clone: close the holes in the parent's index-keyed table
+    // (stable, so order is kept) and size the child's to match. 1500 joined
+    // threads left ~3000 slots (1 MiB, 320 B each) for a handful of live VMAs, and
+    // every forked child copied the whole table. Nothing holds a slot index
+    // across this: the clone holds the address-space lock, siblings are
+    // quiesced, and `find_hint` re-checks what it names.
+    if c.steps == 0 && c.region == 0 && c.page == 0 {
+        let mut w = 0;
+        for r in 0..src.regions.len() {
+            if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
+        }
+        src.regions.truncate(w);
         src.regions.shrink_to_fit();
+        c.dst.regions.truncate(w);
+        c.dst.regions.resize(w, None);
     }
     if src.regions.len() != c.dst.regions.len() { return Err(()); }
     c.steps += 1;

@@ -53,15 +53,16 @@ fn pass(c: &str, m: String) -> u32 { println!("{c}: PASS {m}"); 0 }
 fn fail(c: &str, m: String) -> u32 { println!("{c}: FAIL {m}"); 1 }
 
 /// `/proc/kmemstat`: (free_pages, total_pages, sites, counters).
-struct Kmem { free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
+struct Kmem { heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
 fn kmem() -> Kmem {
     let s = std::fs::read_to_string("/proc/kmemstat").unwrap_or_default();
-    let mut k = Kmem { free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
+    let mut k = Kmem { heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
     for l in s.lines() {
         let f: Vec<&str> = l.split_whitespace().collect();
         match f.as_slice() {
             ["free_pages", v] => k.free = v.parse().unwrap_or(0),
             ["total_pages", v] => k.total = v.parse().unwrap_or(0),
+            ["heap", sz, n] => { k.heap.insert(sz.parse().unwrap_or(0), n.parse().unwrap_or(0)); }
             ["site", n, live, _] => { k.sites.insert(n.to_string(), live.parse().unwrap_or(0)); }
             [n, v] if n.starts_with("oom_") || n.starts_with("fork_nomem") => { k.ctr.insert(n.to_string(), v.parse().unwrap_or(0)); }
             _ => {}
@@ -173,6 +174,10 @@ fn case_meas(name: &str) -> u32 {
     d.sort_by(|x, y| y.0.cmp(&x.0));
     for (pages, site) in d.iter().take(8) {
         println!("  site {site}: {} B/proc", pages * 4096 / n);
+    }
+    for (sz, cnt) in &b.heap {
+        let d = cnt - a.heap.get(sz).copied().unwrap_or(0);
+        if *sz >= 65536 && d > 0 { println!("  heap objs of {sz} B: +{d}"); }
     }
     println!("  MemFree {} kB MemAvailable {} kB", meminfo("MemFree:"), meminfo("MemAvailable:"));
     unsafe { close(fds[1]); close(fds[0]); }
