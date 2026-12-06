@@ -3023,9 +3023,8 @@ fn a64_its_init() {
         }
     }
     if base == 0 { return; }
-    let ec2 = cmdline_knob("ec2") == Some("1");
-    let lab = cmdline_knob("its.lab") == Some("1") || (ec2 && cmdline_knob("its.lab") != Some("0"));
-    let sweep = cmdline_knob("its.sweep") == Some("1") || (ec2 && cmdline_knob("its.sweep") != Some("0"));
+    let lab = cmdline_knob("its.lab") == Some("1");
+    let sweep = cmdline_knob("its.sweep") == Some("1");
     arch_aarch64::its::set_diag(lab || sweep || cmdline_knob("gic.its.force") == Some("1"));
     if arch_aarch64::its::init(base) {
         if lab { arch_aarch64::its::lab(); }

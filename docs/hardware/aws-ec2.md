@@ -65,7 +65,7 @@ not possible: the test security group only admits ssh from the operator address 
 cannot add a self-referencing rule).
 
 Knobs: `gic.its=0` (no ITS), `gic.its.force=1` (keep the ITS although the selftest fails), `its.lab=1` and
-`its.sweep=1` (diagnostics, switched on by `ec2=1`; the ITS is still turned off afterwards when the selftest
+`its.sweep=1` (diagnostics, off by default; the ITS is still turned off afterwards when the selftest
 failed). `a64itstest.py` checks the selftest, the sweep and net/NVMe MSI-X on QEMU.
 
 ## Building the image

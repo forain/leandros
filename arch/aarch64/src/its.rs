@@ -357,7 +357,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     true
 }
 
-/// Diagnostic mode (`ec2=1`, `its.lab=1`, `gic.its.force=1`): keep the ITS
+/// Diagnostic mode (`its.lab=1`, `its.sweep=1`, `gic.its.force=1`): keep the ITS
 /// enabled even when its INT selftest fails.
 static DIAG: AtomicBool = AtomicBool::new(false);
 static SELFTEST_OK: AtomicBool = AtomicBool::new(false);
