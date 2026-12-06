@@ -734,7 +734,7 @@ mod tests {
         // The head doorbell follows consumption.
         let db = bus.st().aenq_head_db;
         let tail = bus.st().aenq_tail as u32;
-        assert_eq!(db, tail);
+        assert_eq!(db, 32 + tail); // Linux: the doorbell counts from q_depth
     }
 
     #[test]
@@ -745,7 +745,7 @@ mod tests {
             assert_eq!(ena.poll_aenq(), 1, "event {}", i);
         }
         assert_eq!(ena.stats.aenq_events, 150);
-        assert_eq!(bus.st().aenq_head_db, 150);
+        assert_eq!(bus.st().aenq_head_db, 32 + 150);
     }
 
     #[test]

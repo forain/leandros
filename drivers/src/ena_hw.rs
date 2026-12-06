@@ -360,6 +360,9 @@ pub struct Ena<B: EnaBus> {
     acq_phase: bool,
     aenq: DmaBuf,
     aenq_head: u16,
+    aenq_total: u32,
+    /// Raw AENQ ring words and registers captured at the last keep-alive timeout.
+    pub diag: [u32; 14],
     aenq_phase: bool,
     cmd_id: u16,
     admin_timeout_ms: u64,
@@ -381,6 +384,7 @@ pub struct Ena<B: EnaBus> {
     /// DEV_CTL reason for the reset the next `init` performs.
     next_reason: u32,
     llq_allowed: bool,
+    keepalive_check: bool,
     /// The device refused a DEV-placement SQ: stay on host placement.
     llq_refused: bool,
     llq: Option<LlqCfg>,
@@ -429,12 +433,12 @@ impl<B: EnaBus> Ena<B> {
         let rx = mk_q(&bus, RX_DEPTH, RX_DESC, RX_CDESC).ok_or(nomem)?;
         Ok(Ena {
             bus, readless, resp, read_seq: 0, ctrl, aq, aq_tail: 0, aq_phase: true, acq,
-            acq_head: 0, acq_phase: true, aenq, aenq_head: 0, aenq_phase: true, cmd_id: 0,
+            acq_head: 0, acq_phase: true, aenq, aenq_head: 0, aenq_total: 0, diag: [0; 14], aenq_phase: true, cmd_id: 0,
             admin_timeout_ms: ADMIN_TIMEOUT_MS_DEFAULT, tx, rx, rx_acc: 0,
             rx_acc_buf: alloc::vec![0u8; SLOT * 2], mac: [0; 6], info: DevInfo::default(),
             stats: Stats::default(), link_up: false, link_gen: 0, keepalive_ms: 0,
             admin_failed: false, fatal_event: false, running: false, down_since: 0,
-            next_reason: reset_reason::NORMAL, llq_allowed: true, llq_refused: false, llq: None, llq_off: 0,
+            next_reason: reset_reason::NORMAL, llq_allowed: true, keepalive_check: true, llq_refused: false, llq: None, llq_off: 0,
             msix_allowed: false, msix_refused: false, msix: false,
         })
     }
@@ -534,6 +538,7 @@ impl<B: EnaBus> Ena<B> {
         self.acq_head = 0;
         self.acq_phase = true;
         self.aenq_head = 0;
+        self.aenq_total = 0;
         self.aenq_phase = true;
     }
 
@@ -857,10 +862,12 @@ impl<B: EnaBus> Ena<B> {
             }
             self.stats.aenq_events += 1;
             n += 1;
+            self.aenq_total = self.aenq_total.wrapping_add(1);
             self.aenq_head = self.aenq_head.wrapping_add(1);
             if self.aenq_head & (AENQ_DEPTH - 1) == 0 { self.aenq_phase = !self.aenq_phase; }
         }
-        if n > 0 { self.wr(reg::AENQ_HEAD_DB, self.aenq_head as u32); }
+        // Linux (ena_com_aenq_intr_handler): the head doorbell counts from q_depth.
+        if n > 0 { self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32 + self.aenq_total as u32); }
         n
     }
 
@@ -1052,7 +1059,14 @@ impl<B: EnaBus> Ena<B> {
             ("fatal error", reset_reason::GENERIC)
         } else if self.admin_failed {
             ("admin queue timeout", reset_reason::ADMIN_TO)
-        } else if now.saturating_sub(self.keepalive_ms) > KEEPALIVE_TIMEOUT_MS {
+        } else if self.keepalive_check && now.saturating_sub(self.keepalive_ms) > KEEPALIVE_TIMEOUT_MS {
+            for i in 0..4 { self.diag[i] = self.aenq.r32(i * 4); self.diag[4 + i] = self.aenq.r32(AENQ_ENTRY + i * 4); }
+            self.diag[8] = self.rd(reg::AENQ_CAPS);
+            self.diag[9] = self.rd(0x44);
+            self.diag[10] = self.rd(reg::DEV_STS);
+            self.diag[11] = self.rd(reg::INTR_MASK);
+            self.diag[12] = self.aenq_head as u32 | (self.aenq_phase as u32) << 16;
+            self.diag[13] = self.stats.aenq_events as u32;
             ("keep-alive timeout", reset_reason::KEEP_ALIVE_TO)
         } else {
             return Watchdog::Ok;
@@ -1065,6 +1079,9 @@ impl<B: EnaBus> Ena<B> {
         self.link_gen = self.link_gen.wrapping_add(1);
         Watchdog::Reset(why)
     }
+
+    /// `ena.keepalive=0`: never reset the device for missing keep-alive events.
+    pub fn set_keepalive_check(&mut self, on: bool) { self.keepalive_check = on; }
 
     /// Stop the device (poweroff / kexec): reset it so it stops DMA.
     pub fn shutdown(&mut self) -> Result<(), Error> {
