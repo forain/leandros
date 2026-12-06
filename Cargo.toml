@@ -25,6 +25,7 @@ members = [
     "lib/bt-host",
     "lib/hevcparse",
     "lib/xfs-core",
+    "lib/xfs-log",
     "lib/instsetup",
     "lib/kmod-abi",
     "lib/seccomp-bpf",
