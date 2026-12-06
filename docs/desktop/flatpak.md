@@ -18,6 +18,16 @@ Why Alpine's build: Flatpak is a large C and GLib stack. Alpine already builds i
 
 Running a sandboxed application needs kernel behaviour that bubblewrap and xdg-dbus-proxy rely on (mount propagation shapes, `/proc/<pid>/root` across mount namespaces, `/proc/<pid>/ns`, `statx` mount ids, `/dev/dri` inside the sandbox). Those are kernel and VFS work and are described in [session.md](session.md) and the server pages. A network-free `flatpaktest` suite (in the `regress` suite) installs from a local OSTree repository, runs a sandboxed app and uninstalls it.
 
+## Flathub apps and the store
+
+A real Flathub application installs and runs sandboxed: `flatpak install` pulls from `dl.flathub.org` (appstream refresh, OSTree pull, GPG verification, extraction), and `flatpak run` starts the app under bubblewrap with `xdg-dbus-proxy` in front of the session bus. The Flathub test (suite `flathub`, uses the network) installs Flatseal that way on both architectures, runs it, and checks the kernel log for a portal fault. Details that make it work:
+
+- `flatpak run` binds the host's `/sys/dev` and `/sys/devices` into the sandbox (besides `/dev/dri`), so libdrm and Mesa can enumerate the GPU; GTK apps render on the GPU with dmabuf (iris on the laptop, virgl in QEMU).
+- The xdg-dbus-proxy Wayland socket is visible inside the sandbox.
+- The click path is tested too: the opt-in suite `storeclick` drives the COSMIC Store UI (search by name, open the card, Install, wait for the runtime download) and then runs the app sandboxed. It also checks that the Store process really has its GPU environment (`WGPU_BACKEND`, `ICED_BACKEND`, read from its `/proc/<pid>/environ`) and logs no CPU-renderer lines. That environment reaches the Store through the launcher shell: brush's `export NAME=value` and `NAME+=value` words that come from expansion (`export $(cat file)`) are assigned and exported, which they once were not, so the Store ran without its GPU variables.
+
+The portal frontend is the patched `xdg-desktop-portal-leandros` package; see [session.md](session.md#the-desktop-portal).
+
 ## The PackageKit facade
 
 LeandrOS has no system bus and no PackageKit daemon. cosmic-store's `packagekit` feature still expects `org.freedesktop.PackageKit`, so [`ports/sysbus`](../../ports/sysbus/) provides a small facade, `leandros-sysbus packagekit` (`src/packagekit.rs`), that translates PackageKit transactions into `apk` operations.
@@ -42,4 +52,4 @@ Activation is lazy because a session that never opens the store should not pay f
 
 - Only the files present at busd's start are activatable; a `.service` file dropped into a running session is not seen.
 - PackageKit writes need root or `wheel`; there are no repository operations and no polkit prompts.
-- Flatpak installs and sandboxes work on both architectures, but anything that needs a real system bus or logind-backed policy does not.
+- Flatpak installs and sandboxes work on both architectures (the Flathub and click-to-install tests need network and a GPU path), but anything that needs a real system bus or logind-backed policy does not.
