@@ -599,6 +599,12 @@ static long pp_measure(struct pp_ping *g, int ms, long *rounds, int *ok) {
     *ok = 1;
     return (long)((p1 - p0) * 100 / (c1 - c0));
 }
+static long med5(const long *v) {
+    long t[5];
+    for (int i = 0; i < 5; i++) t[i] = v[i];
+    for (int i = 1; i < 5; i++) for (int j = i; j > 0 && t[j-1] > t[j]; j--) { long x = t[j]; t[j] = t[j-1]; t[j-1] = x; }
+    return t[2];
+}
 static void ppoll_ctl_churn_case(void) {
     const char *n = "ppoll_ctl_churn";
     if (skipped(n)) { skip(n, "(-x)"); return; }
@@ -614,36 +620,61 @@ static void ppoll_ctl_churn_case(void) {
     if (c.ep < 0 || c.fd < 0 || epoll_ctl(c.ep, EPOLL_CTL_ADD, c.fd, &e) < 0) { fail(n, "epoll setup"); return; }
     pthread_t pt, ct;
     if (pthread_create(&pt, NULL, pp_ponger, &g) != 0) { fail(n, "pthread_create"); return; }
-    long r0 = 0, r1 = 0, r2 = 0; int ok0, ok1, ok2;
+    /* Each round measures, back to back: spin control (a thread that makes a
+     * syscall but no epoll_ctl), then the same ppoll ping-pong with the
+     * epoll_ctl churner, then the idle baseline again. The probes/call figure
+     * saturates (~2 passes over nfd fds) whenever a second thread competes
+     * for a CPU, whatever it does, so the idle baseline alone is a noisy
+     * reference and a single sample of any phase is load-sensitive (baseline
+     * and control differed by 21% in a loaded merge-queue run). Interleaving
+     * the phases puts the same load on all three; the median over PC_ROUNDS
+     * rounds drops the rounds a competing process distorted. */
+    enum { PC_ROUNDS = 5 };
+    long vb[PC_ROUNDS], vc[PC_ROUNDS], vh[PC_ROUNDS], rr = 0, nmods = 0;
+    int ok = 1;
     msleep(50);
-    long base = pp_measure(&g, 700, &r0, &ok0);
-    /* Control: a spinning thread that makes a syscall but no epoll_ctl. The
-     * probes/call figure saturates (~2 passes over nfd fds) whenever a second
-     * thread competes for a CPU, whatever it does, so the baseline alone is a
-     * noisy reference; the assertion compares against the control. */
-    c.ctl = 0; c.n = 0;
-    if (pthread_create(&ct, NULL, ctl_churner, &c) != 0) { fail(n, "pthread_create"); return; }
-    msleep(20);
-    long ctrl = pp_measure(&g, 700, &r2, &ok2);
-    __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
-    pthread_join(ct, NULL);
-    c.stop = 0; c.ctl = 1; c.n = 0;
-    if (pthread_create(&ct, NULL, ctl_churner, &c) != 0) { fail(n, "pthread_create"); return; }
-    msleep(20);
-    long churn = pp_measure(&g, 700, &r1, &ok1);
-    __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
-    pthread_join(ct, NULL);
+    for (int i = 0; i < PC_ROUNDS && ok; i++) {
+        int o1, o2, o3;
+        long q;
+        c.ctl = 0; c.n = 0; c.stop = 0;
+        if (pthread_create(&ct, NULL, ctl_churner, &c) != 0) { fail(n, "pthread_create"); return; }
+        msleep(20);
+        vc[i] = pp_measure(&g, 400, &q, &o1); rr += q;
+        __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(ct, NULL);
+        c.stop = 0; c.ctl = 1; c.n = 0;
+        if (pthread_create(&ct, NULL, ctl_churner, &c) != 0) { fail(n, "pthread_create"); return; }
+        msleep(20);
+        vh[i] = pp_measure(&g, 400, &q, &o2); rr += q;
+        __atomic_store_n(&c.stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(ct, NULL);
+        nmods += c.n;
+        if (c.n < 200) { fail(n, "churn thread made only %ld MODs in a round", c.n); ok = 0; break; }
+        vb[i] = pp_measure(&g, 400, &q, &o3); rr += q;
+        if (!o1 || !o2 || !o3 || vb[i] < 0 || vc[i] < 0 || vh[i] < 0) { fail(n, "measurement failed"); ok = 0; }
+    }
     __atomic_store_n(&g.stop, 1, __ATOMIC_SEQ_CST);
     (void)!write(g.peer, "q", 1);
     pthread_join(pt, NULL);
-    printf("%s: nfd %d, baseline %ld.%02ld probes/call (%ld rounds), spin control %ld.%02ld (%ld rounds), with %ld epoll_ctl MODs %ld.%02ld probes/call (%ld rounds)\n",
-           n, g.w.nfd, base / 100, base % 100, r0, ctrl / 100, ctrl % 100, r2, c.n, churn / 100, churn % 100, r1);
-    if (ctrl > base) base = ctrl;
-    if (!ok0 || !ok1 || !ok2 || base < 0 || churn < 0) fail(n, "measurement failed");
-    else if (c.n < 1000) fail(n, "churn thread made only %ld MODs", c.n);
-    else if (churn > base * 11 / 10 + 50) fail(n, "unrelated epoll_ctl churn raised ppoll probes/call %ld.%02ld -> %ld.%02ld",
-                                                base / 100, base % 100, churn / 100, churn % 100);
-    else pass(n);
+    if (ok) {
+        long base = med5(vb), ctrl = med5(vc), churn = med5(vh);
+        long ref = ctrl > base ? ctrl : base;
+        printf("%s: nfd %d, rounds %d (%ld ping-pongs), median probes/call: idle baseline %ld.%02ld, spin control %ld.%02ld, with %ld epoll_ctl MODs %ld.%02ld\n",
+               n, g.w.nfd, PC_ROUNDS, rr, base / 100, base % 100, ctrl / 100, ctrl % 100, nmods, churn / 100, churn % 100);
+        /* Two bounds. (1) Relative: churn may not exceed the larger of the
+         * control and the baseline measured right after it by more than 25% +
+         * 1.00 probe; that is the noise the same load puts on the control
+         * itself. (2) Absolute: a ppoll call never needs more than a few
+         * passes over its fds (the saturation point is ~2 x nfd probes). If
+         * every unrelated epoll_ctl MOD (thousands per round) re-scanned the
+         * poll set, probes/call would grow with the MOD count, far past
+         * 3 x nfd; the cap catches that whatever the load did to (1). */
+        long cap = 3L * g.w.nfd * 100;
+        if (churn > ref * 125 / 100 + 100) fail(n, "unrelated epoll_ctl churn raised ppoll probes/call %ld.%02ld -> %ld.%02ld",
+                                                ref / 100, ref % 100, churn / 100, churn % 100);
+        else if (churn > cap) fail(n, "ppoll probes/call %ld.%02ld exceeds 3 x nfd under epoll_ctl churn", churn / 100, churn % 100);
+        else pass(n);
+    }
     close(c.ep); close(c.fd);
     for (int i = 0; i < g.w.nfd; i++) close(g.w.fds[i]);
     for (int i = 0; i < nkeep; i++) close(keep[i]);
