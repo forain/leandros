@@ -459,6 +459,8 @@ SUITES = {
                 "host:flatpaktest.py",
                 # Link flap/watch (own boot, ~110 s on both arches; lane suiteharness).
                 "host:netwatchtest.py",
+                # V4L2 compliance of the vdec-test node /dev/video13 (~21 s on both arches; needs vdec.test=1, set below for regress; lane hevccrop).
+                "/usr/bin/v4l2-compliance -d /dev/video13",
                 # Hung virtio-blk backend: slow-request warning, system alive, completes on resume (~40 s; lane blkhang).
                 "host:blkhangtest.py",
                 # Virtio-blk I/O error completion (blkdebug inject-error): mapped fault = SIGBUS, read() = EIO, system alive (~22 s; lane blkfaultfix).
@@ -1516,7 +1518,7 @@ def main(argv):
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
-    if ("vdec" in suites or "v4l2comp" in suites) and "vdec.test" not in (cmdline or ""):
+    if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
