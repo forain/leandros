@@ -95,6 +95,18 @@ LPI range [128]`, per-CPU pending tables. The remaining differences to ours are 
 (Linux: indirect), 4 KiB command queue (Linux 64 KiB), selftest DeviceID 0xFFFF (not a real device; the lab's
 0x28 also failed) and cache/shareability details: next steps, all in one boot with `its.diag2`-style stages.
 
+### Graviton ITS fixed (lane ec2its3, 2026-12-06)
+
+Implemented the three remaining differences to Linux from the AL2023 control: a two-level Device table
+(`GITS_BASER.Indirect` probed by writing the bit; L1 entries 8 bytes with valid bit 63, one 64 KiB L2 page per
+`psz/esz` DeviceIDs, allocated in `cmd_mapd` before the MAPD), 64 KiB BASER pages requested first (Linux order,
+read back what stuck), a 64 KiB flat collection table, a 64 KiB command queue, and a selftest on DeviceID 0x28.
+Real t4g.nano (one launch, `its.diag2=1`): BASER0 `indirect=1 psz=64K`, CBASER size 16 pages; selftest
+`LPI delivered`, `ITS diag2 C0 S1 S2 S3 S4: delivered`. The ITS stays on: ENA MSI-X shows `ITS-MSI` counts rising in
+/proc/interrupts, ping 8.8.8.8 1 ms, nettest 29 passed 0 failed. The root cause was therefore the flat 512 KiB
+device table (the emulated ITS on Nitro does not take it); command queue size and DeviceID were not individually
+isolated. QEMU virt+ITS (TCG): a64itstest 15/15 with the indirect table.
+
 ## Building the image
 
 ```bash
