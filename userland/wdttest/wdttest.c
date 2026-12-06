@@ -6,6 +6,9 @@
  *                      Returns 0 iff every check passed. The machine must survive it.
  *   wdttest feed       open, timeout 3 s, feed every second for 9 s, magic close: still alive.
  *   wdttest starve     open, timeout 2 s, never feed: softdog must reset the machine (never returns).
+ *   wdttest wdtd-ok    /bin/wdtd -f with a working alive file for 12 s (timeout 6 s): no reset, SIGTERM stops it.
+ *   wdttest wdtd-fail  /bin/wdtd -f whose alive file cannot be written (a stalled / failing fs):
+ *                      no ping is sent, the softdog resets the machine (never returns).
  *   wdttest unclean    open, timeout 2 s, close WITHOUT the magic char: the dog keeps running and
  *                      resets the machine (never returns).
  */
@@ -168,12 +171,41 @@ static void starve(int unclean)
     fails++;
 }
 
+#include <signal.h>
+#include <sys/wait.h>
+
+static void wdtd_case(int fail)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        execl("/bin/wdtd", "wdtd", "-f", "-t", "6", "-i", "1", "-c", "2", "-p",
+              fail ? "/proc/wdtd-alive" : "/var/lib/wdtd/alive-test", (char *)NULL);
+        _exit(127);
+    }
+    if (!fail) {
+        int st;
+        sleep(12);
+        CHECK(waitpid(p, &st, WNOHANG) == 0); /* still running, not reset */
+        kill(p, SIGTERM);
+        CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        printf("wdttest: wdtd with a working disk check kept a 6 s watchdog fed for 12 s: alive\n");
+        return;
+    }
+    printf("wdttest: wdtd with a failing storage check: expecting a softdog reset\n");
+    fflush(stdout);
+    sleep(60);
+    printf("wdttest: FAIL not reset after 60 s\n");
+    fails++;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "feed")) feed();
     else if (argc > 1 && !strcmp(argv[1], "starve")) starve(0);
     else if (argc > 1 && !strcmp(argv[1], "unclean")) starve(1);
+    else if (argc > 1 && !strcmp(argv[1], "wdtd-ok")) wdtd_case(0);
+    else if (argc > 1 && !strcmp(argv[1], "wdtd-fail")) wdtd_case(1);
     else uapi();
     printf("wdttest: %s (%d failure%s)\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;

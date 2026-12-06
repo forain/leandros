@@ -10,6 +10,7 @@ Linux tools/testing/selftests/watchdog style, in its own boot (run id `<caller>-
   starve    /bin/wdttest starve: opened, timeout 2 s, never fed -> `[WDT] softdog: ... restarting`,
             the guest resets inside the same QEMU and a fresh login works (uptime small)
   unclean   /bin/wdttest unclean: closed without the magic char -> the dog keeps running and resets
+  wdtd-disk-ok / wdtd-disk-fail  /bin/wdtd -f with a working / unwritable alive file: fed vs. no ping -> reset
   hostlogic cargo test of sched/wdtcore-tests (state machine + tryboot backstop policy)
 
 Exit 0 iff all PASS.
@@ -120,8 +121,13 @@ def main(argv):
         out = rr.get("output", "")
         verdict("feed", "wdttest: PASS" in out and "alive" in out, "" if "wdttest: PASS" in out else out[-300:].replace("\n", " | "))
 
-        if reset_case("starve", "starve", pid1):
-            reset_case("unclean", "unclean", pid1)
+        rr = driver.serial_run("/bin/wdttest wdtd-ok", timeout=60 * scale, arch=arch)
+        out = rr.get("output", "")
+        verdict("wdtd-disk-ok", "wdttest: PASS" in out, "" if "wdttest: PASS" in out else out[-300:].replace("\n", " | "))
+
+        if reset_case("starve", "starve", pid1) and reset_case("unclean", "unclean", pid1):
+            # wdtd with a failing storage check withholds its pings: the softdog resets
+            reset_case("wdtd-disk-fail", "wdtd-fail", pid1)
     finally:
         if not keep:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
