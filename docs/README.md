@@ -58,6 +58,7 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [C libraries](userland/libc.md) — leandros-libc, musl
 - [Programs](userland/programs.md) — init, login, shells, utilities
 - [Containers](userland/containers.md) — podman, crun, pasta on the namespace stack
+- [Installer](userland/installer.md) — `leandros-install` and the installer GUI: layout, account setup, dual boot
 - [Ports](userland/ports.md) — third-party software and how it is built
 
 ### 8. [Hardware](hardware/README.md)
