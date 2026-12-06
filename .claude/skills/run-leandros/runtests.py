@@ -171,17 +171,20 @@ LONGLINE_CHECK = (
     + "echo \"longline: $__n steps: PASS\"; test $__n = 80"
 )
 
-# lane ffreq: libavcodec.so.62 family present on both arches (Firefox dlopens it); on aarch64 it is the rpi-ffmpeg-libs APK (leandros repo)
-# (FFmpeg 8.1 + V4L2 Request HEVC hwaccel): the ffmpeg CLI loads it, has the hevc_v4l2request hwaccel (device type drm) and the hevc/sand pieces, and decodes.
+# lane ffreq: libavcodec family present on both arches (.62 on x86_64; .63 on aarch64, Firefox loads it); on aarch64 it is the rpi-ffmpeg9-libs APK (leandros repo)
+# (FFmpeg 9.1 + V4L2 Request HEVC hwaccel): the ffmpeg CLI loads it, has the hevc_v4l2request hwaccel (device type drm) and the hevc/sand pieces, and decodes.
 FFREQ_CHECK = (
     "__f=0; t() { eval \"$2\" >/dev/null 2>&1 && echo \"ffreq: $1: PASS\" || { echo \"ffreq: $1: FAIL\"; __f=1; }; }; "
-    "t libs 'test -e /usr/lib/libavcodec.so.62 && test -e /usr/lib/libavutil.so.60 && test -e /usr/lib/libswresample.so.6'; "
+    "if [ \"$(uname -m)\" = aarch64 ]; then "
+    "t libs 'test -e /usr/lib/libavcodec.so.63 && test -e /usr/lib/libavutil.so.61 && test -e /usr/lib/libswresample.so.7'; "
+    "else t libs 'test -e /usr/lib/libavcodec.so.62 && test -e /usr/lib/libavutil.so.60 && test -e /usr/lib/libswresample.so.6'; fi; "
     "t apk_repo 'grep -qx https://forain.github.io/leandros-apk/edge/leandros /etc/apk/repositories && test -s /etc/apk/keys/leandros-apk-20261201.rsa.pub'; "
     "if [ \"$(uname -m)\" = aarch64 ]; then "
-    "t apkdb_libs 'grep -qx P:rpi-ffmpeg-libs /lib/apk/db/installed && grep -qx P:rpi-ffmpeg-tools /lib/apk/db/installed'; "
+    "t apkdb_libs 'grep -qx P:rpi-ffmpeg9-libs /lib/apk/db/installed && grep -qx P:rpi-ffmpeg9-tools /lib/apk/db/installed'; "
     "t ffmpeg_version '/usr/bin/ffmpeg -hide_banner -version | grep -q \"^ffmpeg version\"'; "
     "t hwaccel_drm '/usr/bin/ffmpeg -hide_banner -hwaccels | grep -qx drm'; "
-    "t hevc_v4l2request 'grep -q hevc_v4l2request /usr/lib/libavcodec.so.62'; "
+    "t hevc_v4l2request 'grep -q hevc_v4l2request /usr/lib/libavcodec.so.63'; "
+    "t hevc_v4l2m2m '/usr/bin/ffmpeg -hide_banner -decoders | grep -q hevc_v4l2m2m'; "
     "t hevc_decoder '/usr/bin/ffmpeg -hide_banner -decoders | grep -q \" hevc \"'; "
     "t sand_unsand '/usr/bin/ffmpeg -hide_banner -filters | grep -q unsand'; "
     "t sw_decode '/usr/bin/ffmpeg -nostdin -v error -i /usr/share/sounds/leandros/clip-mpeg4-vorbis.mkv -f null -'; "
