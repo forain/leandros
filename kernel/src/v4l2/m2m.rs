@@ -999,7 +999,11 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 if is_mplane(fcc) && !mp {
                     fcc = c.drv.cap_formats().iter().map(|f| f.0).find(|&f| !is_mplane(f)).unwrap_or(FOURCC_NV12);
                 }
-                let (bpl, size, aw, ah) = c.drv.cap_layout_for(fcc, c.vis_w, c.vis_h);
+                // TRY_FMT never answers with less than the asked size (Linux decoders clamp the request, they do not
+                // report the stale current one): rpi-ffmpeg's check_size rejects a TRY_FMT result smaller than the
+                // stream and then finds no usable CAPTURE format ("No such file or directory" opening hevc_v4l2m2m).
+                let (lw, lh) = if cmd == VIDIOC_TRY_FMT && w != 0 && h != 0 { (clamp_dim(w).max(c.vis_w), clamp_dim(h).max(c.vis_h)) } else { (c.vis_w, c.vis_h) };
+                let (bpl, size, aw, ah) = c.drv.cap_layout_for(fcc, lw, lh);
                 t.fourcc = fcc;
                 t.w = aw; t.h = ah; t.bpl = bpl;
                 (t.size, t.size2, t.nplanes) = split_planes(fcc, bpl, ah, size);
