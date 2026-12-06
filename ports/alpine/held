@@ -8,10 +8,6 @@ cmd:sh
 so:libdrm.so.2
 so:libudev.so.1
 so:libseat.so.1
-mesa-egl
 mesa-gl
-mesa-gles
-mesa-gbm
 # edge: libpipewire-0.3 is staged by ports/pipewire (the real Alpine build, patchelf-adjusted); some package now depends on it
 pipewire-libs
-vulkan-loader

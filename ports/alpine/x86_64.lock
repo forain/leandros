@@ -89,6 +89,7 @@ pkg libcurl 8.23.0-r0 main Q1l1qgjBco+LOuqJkhJO2DNs+/REM= 8a7602f4625610c858a458
 pkg libdav1d 1.5.5-r0 main Q1OMtH5+m9wXhDvroex6dEIVOaewM= 42f092bba0a4f53809f7e254ce611ef80e344888b03b92f4fcf30b08839cad9f -
 pkg libdisplay-info 0.3.0-r1 main Q1b+QS5ONmmchj9iOj+bejTPayCUA= 755896e8b03299bccd0dab11dd680ed399fd7a19bfd1276c5e49cbd8a76162f2 -
 pkg libeconf 0.8.8-r0 main Q1C9+Z4wp+z06qBauvLiCudLuSMHY= fc55659af035ee48370ec45d60e14d4c5d4aa332fd9836663216e96663fce587 -
+pkg libelf 0.195-r0 main Q1fbTFIm9GZ5AJZ+6hTa9o9ir3Wpc= 89b7d57b10325371cd4045571bcc6228bd25588b911a1042616348fba9d3bdac -
 pkg libepoxy 1.5.10-r1 main Q1zZKPG4QNYfg1sZaq7ILl6IldBn0= 33d0faac7552de2de47e3af9cb75c69637b39a41fdec7ece8b51820fa3147714 -
 pkg libevdev 1.13.6-r0 community Q1+QBiXK/zbVbs79vvtX4Mc5qBR4g= 14c33361b177d1bf51389bb8bdf73e577aaa655bf0ab7c61a85effa9130d75d9 -
 pkg libevent 2.1.13-r0 main Q1+5R48yfp2EeQxRpmIAuX76Afgls= ca1fbc3a032d69b8b7376631fca7f0ae4ee8a5685239a0d5bbf7e46ab9916548 -
@@ -158,6 +159,14 @@ pkg libxrandr 1.5.5-r0 main Q1w2erGZkeZg5IwUREqu8SShRloPM= 63fe97e25f99d232beb94
 pkg libxrender 0.9.13-r0 main Q1O2NWUDnLYJeq7Mwd5+8vG+LgT9k= ef3ca637ecc00b6956a5e34d85e39bbbfe435c668f555a00ce7180952edaacaf -
 pkg libxtst 1.2.6-r0 main Q1nla4pL4wAe3n7jSKhvYwwrI+xBY= 395f72ec79dc526dd1368f68f6054e86e1b77c2270842d13597ffdc7fbc38dc6 -
 pkg linux-pam 1.7.3-r0 main Q1gElDKqfQUKJoUMPrL5nC+dJjS2w= 4d6df64d6449b7fd13f618a9781641c71d746df1dd13f1f9635769383db00ce8 -
+pkg mesa-leandros 26.3.1-r0 leandros Q1isD+YdG80t0BM/zq2Dh49Nqh8gA= bd354510efc61606a4a9f8159fdbf69336ae4ee25286a36fade5933a7d8a72e4 -
+pkg mesa-leandros-dri-gallium 26.3.1-r0 leandros Q1Jv7HTRSWN6L/PEljmx+UJZH0yCc= 2b69d639f9eb48a35c54e01332a4770ff25547655f5547b5f47129aba7fe36ae -
+pkg mesa-leandros-egl 26.3.1-r0 leandros Q1xHW/++2kNKGaj/s2uMEMkt13n50= 8a4101bad6945e97f3c6088592f8a14a84f6a9f151d8119366ff21967cfc936a -
+pkg mesa-leandros-gbm 26.3.1-r0 leandros Q1njAV7gLCDW7TupbE5+SFoudCPUs= fbc179ed2f2197d8f8f3d063b90f8f0122fe644ed4e42e7eb401b2095ab6cb9a -
+pkg mesa-leandros-gles 26.3.1-r0 leandros Q1gqkAlfnTdd8ygpHDu5QevrxTX08= aab69b897184c140e989c5b9bf06b2d20b9342acf0c871c281fb3948d4b1d2a6 -
+pkg mesa-leandros-vulkan-intel 26.3.1-r0 leandros Q1iPG/Twsd21ZjXABKhGeL3QiKgzY= 0ebd6ffcc02fefcea4b6c716dadd77d955132f34cdd3ba3ae3b0f8540ae12abf -
+pkg mesa-leandros-vulkan-nouveau 26.3.1-r0 leandros Q1yJvJTRAPfclDD+pJ5OYgZEGkM0A= 2dace31e7b56cf7649da2ac5fda0fb7ddfe4e3b4f3d344bc31191fe147818e52 -
+pkg mesa-leandros-vulkan-virtio 26.3.1-r0 leandros Q1VYMBbOmkiU6bPMhm7UTjvlxNBeE= 0ec6d6ed145105094859d420b4534b47f69c6f366a7045015e687a2d2b4847c1 -
 pkg mkfontscale 1.2.4-r0 main Q1eYhEMNF4E0skcMSmFiiY9Ifte6g= c476c315108889c30e48e21f26b1744394193eaa0bb591f9012a91f25e5833eb trigger
 pkg mpg123-libs 1.33.7-r0 main Q1U4VGp6WbAJ8yCcmNZwhxn2FQJa0= 185639799bee6fa0b8494660b9189ed952e930f74d10c940e88230e7776e11cb -
 pkg mtdev 1.1.7-r0 community Q1YbTVNHwhJgmPff/Zdh1t7+ZnpEw= b12a0ff2e163227f093c7803111fce6eb3bd1dad2a398c2890239689f617b85e -
@@ -202,6 +211,7 @@ pkg userspace-rcu 0.15.3-r0 main Q1Xg1LRjHDwomvKIuQI+WdPufolhc= 43c2e4197dc1b2ab
 pkg utmps-libs 0.1.3.4-r1 main Q1gewh+ZmmvUwm7LzSrCYIL8VN0mg= 84a4cf01527cc6101ab9a20fb22f4667d7b0f25e00d93b139a5713cf04cac94d -
 pkg v4l-utils 1.32.0-r1 community Q1D7lzSI3KemHu65k4jnAKmaEx12g= 1ab5198591108b89fa74c390d2dda06e61451a9b913b09cdffe6aee42a46506d -
 pkg v4l-utils-libs 1.32.0-r1 community Q12AaFBr88Ekt4iIfWlS5mPszY4i0= 63112984a4e69707302ce7487556fb0cb77ddce4838f0024467cabdd353f45b3 -
+pkg vulkan-loader 1.4.360-r0 main Q1dn/CtwP8vj+vCmxAV1aEjXgUFyQ= b3344e483341030ff7e3fa996faeee2e9856e75dab51c5515208bb635abc47e5 -
 pkg wayland-libs-client 1.26.0-r0 main Q1UbtBtsf+5fQ59dixSQiCpmmLz1Q= b525c3bf12b50564140ab8db86237f630e084082e1f7bd5c02aa4206d55c75b8 -
 pkg wayland-libs-cursor 1.26.0-r0 main Q1GZQus77r+VbWPK7mtqB4akJ1Sq4= 8acf3d69cbe3b88fd5ff915da815ed9fb03e8e16d74079c2d27a3beca2fb07ad -
 pkg wayland-libs-egl 1.26.0-r0 main Q1ZRxwl+YqTJ5UOGHgKHKhLe6h8ng= 625d6e25278d8f6e29487abaf089820ad818c26fd3c955bba508031b7f9e6fc5 -
@@ -229,16 +239,18 @@ held /bin/sh pinentry
 held /bin/sh podman
 held /bin/sh shared-mime-info
 held /bin/sh slirp4netns
-held so:libEGL.so.1 firefox
-held so:libEGL.so.1 kmscube
 held so:libGL.so.1 firefox
-held so:libGLESv2.so.2 kmscube
 held so:libdrm.so.2 ffmpeg-libavutil
 held so:libdrm.so.2 ffmpeg8-libavutil
 held so:libdrm.so.2 kmscube
 held so:libdrm.so.2 libva
 held so:libdrm.so.2 libva-utils
-held so:libgbm.so.1 kmscube
+held so:libdrm.so.2 mesa-leandros-dri-gallium
+held so:libdrm.so.2 mesa-leandros-egl
+held so:libdrm.so.2 mesa-leandros-gbm
+held so:libdrm.so.2 mesa-leandros-vulkan-intel
+held so:libdrm.so.2 mesa-leandros-vulkan-nouveau
+held so:libdrm.so.2 mesa-leandros-vulkan-virtio
 held so:libpipewire-0.3.so.0 firefox
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 v4l-utils

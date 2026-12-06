@@ -12,3 +12,6 @@ ffmpeg8-libavcodec
 # libs the .62 family needs so the resolver keeps Alpine's on x86_64 instead of switching to rpi-ffmpeg-libs.
 ffmpeg8-libavutil
 ffmpeg8-libswresample
+# Mesa ANV (Intel Vulkan) and NVK (NVIDIA Vulkan)
+mesa-leandros-vulkan-intel
+mesa-leandros-vulkan-nouveau

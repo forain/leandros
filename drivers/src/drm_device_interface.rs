@@ -6868,16 +6868,26 @@ impl DrmDeviceInterface {
         if dir == 0 || size == 0 || arg == 0 || backend_takes_user_arg(cmd) {
             return self.handle_ioctl_inner(cmd, arg, open_id);
         }
+        // Linux drm_ioctl(): dispatch on the NR, copy min(user, kernel) bytes
+        // in (rest zero-filled) and min(user, kernel) back out, so a struct
+        // that grew in newer userspace (virtgpu RESOURCE_CREATE_BLOB 48 -> 56
+        // with blob_hints) or an older shorter one both work.
+        let user_size = size;
+        let (cmd, size) = match canon_drm_cmd(cmd) {
+            Some(c) => (c, ((c >> 16) & 0x3fff) as usize),
+            None => (cmd, size),
+        };
+        let copy_len = ::core::cmp::min(user_size, size);
         let mut kbuf = vec![0u64; (size + 7) / 8 + 1];
         let kp = kbuf.as_mut_ptr() as *mut u8;
         if dir & 1 != 0 || dir == 3 {
-            if unsafe { sched::uaccess::copy_from_user(kp, arg, size) } != 0 {
+            if unsafe { sched::uaccess::copy_from_user(kp, arg, copy_len) } != 0 {
                 return Err(DriverError::InvalidParameter);
             }
         }
         let r = self.handle_ioctl_inner(cmd, kp as usize, open_id);
         if dir & 2 != 0 {
-            if unsafe { sched::uaccess::copy_to_user(arg, kp, size) } != 0 && r.is_ok() {
+            if unsafe { sched::uaccess::copy_to_user(arg, kp, copy_len) } != 0 && r.is_ok() {
                 return Err(DriverError::InvalidParameter);
             }
         }
@@ -12449,6 +12459,41 @@ fn legacy_arg_size(cmd: u32) -> Option<usize> {
         0x1009 | 0x100A => 8,     // one u64, swapped
         _ => return None,
     })
+}
+
+/// Kernel-side `_IOWR` command for each size-tolerant driver ioctl NR, indexed
+/// by NR - DRM_COMMAND_BASE: virtgpu, or v3d while its backend is armed (their
+/// NRs overlap, `v3d_dispatch` runs first).
+const VIRTGPU_CANON: [u32; 12] = [
+    0, DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_IOCTL_VIRTGPU_GETPARAM,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
+    DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,
+    DRM_IOCTL_VIRTGPU_WAIT, DRM_IOCTL_VIRTGPU_GET_CAPS,
+    DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, DRM_IOCTL_VIRTGPU_CONTEXT_INIT,
+];
+const V3D_CANON: [u32; 14] = [
+    DRM_IOCTL_V3D_SUBMIT_CL, DRM_IOCTL_V3D_WAIT_BO, DRM_IOCTL_V3D_CREATE_BO,
+    DRM_IOCTL_V3D_MMAP_BO, DRM_IOCTL_V3D_GET_PARAM, DRM_IOCTL_V3D_GET_BO_OFFSET,
+    DRM_IOCTL_V3D_SUBMIT_TFU, DRM_IOCTL_V3D_SUBMIT_CSD, DRM_IOCTL_V3D_PERFMON_CREATE,
+    DRM_IOCTL_V3D_PERFMON_DESTROY, DRM_IOCTL_V3D_PERFMON_GET_VALUES,
+    DRM_IOCTL_V3D_SUBMIT_CPU, DRM_IOCTL_V3D_PERFMON_GET_COUNTER, DRM_IOCTL_V3D_PERFMON_SET_GLOBAL,
+];
+
+/// Pure helper: the canonical cmd for `cmd` out of `table` (NR-indexed from
+/// DRM_COMMAND_BASE), only when type, NR and direction match and the size
+/// differs. None means "dispatch cmd as is".
+fn canon_in(cmd: u32, table: &[u32]) -> Option<u32> {
+    let nr = cmd & 0xFF;
+    if (cmd >> 8) & 0xFF != 0x64 || nr < DRM_COMMAND_BASE { return None; }
+    let c = *table.get((nr - DRM_COMMAND_BASE) as usize)?;
+    if c == 0 || c == cmd || (c >> 30) != (cmd >> 30) || (cmd >> 16) & 0x3fff == 0 { return None; }
+    Some(c)
+}
+
+fn canon_drm_cmd(cmd: u32) -> Option<u32> {
+    if v3d_active() { canon_in(cmd, &V3D_CANON) } else if crate::gpu_uapi::backend().is_none() {
+        canon_in(cmd, &VIRTGPU_CANON)
+    } else { None }
 }
 
 fn backend_takes_user_arg(cmd: u32) -> bool {

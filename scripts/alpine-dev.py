@@ -77,6 +77,8 @@ def trees(arch):
     """[(pkg, extracted dir)] : the -dev packages and the locked runtime packages they pair with."""
     lock, dev = read_devlock(arch)
     idx = lk.load_index(arch, True)
+    if any(n not in idx for n in dev):   # a cached index older than the devlock (new package published since)
+        idx = lk.load_index(arch, False)
     want = {}
     for n, p in dev.items():
         f = lk.apk_path(arch, p)

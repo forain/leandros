@@ -203,7 +203,9 @@ static int gl(void)
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "caps")) return caps();
-	if (argc == 2 && !strcmp(argv[1], "gl")) return gl();
+	/* A probe wedged in the driver must not block the session: SIGALRM kills
+	 * it, gpu-env sees a non-zero rc and falls back. */
+	if (argc == 2 && !strcmp(argv[1], "gl")) { alarm(20); return gl(); }
 	fprintf(stderr, "usage: gpuprobe caps|gl\n");
 	return 64;
 }
