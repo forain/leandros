@@ -3,8 +3,10 @@
 //! Source of truth: AMD APM Vol. 2 ch. 15 and appendix B "Layout of VMCB".
 pub mod abi;
 pub mod caps;
+pub mod cpuid;
 pub mod events;
 pub mod flush;
+pub mod msr;
 pub mod seg;
 pub mod vmcb;
 pub mod xsave;
