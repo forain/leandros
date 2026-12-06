@@ -9,6 +9,9 @@ use alloc::vec::Vec;
 pub const SUBMIT_CL_FLUSH_CACHE: u32 = 0x01;
 pub const SUBMIT_EXTENSION: u32 = 0x02;
 pub const EXT_ID_MULTI_SYNC: u32 = 1;
+/// `DRM_V3D_EXT_ID_CPU_INDIRECT_CSD` .. `DRM_V3D_EXT_ID_CPU_COPY_PERFORMANCE_QUERY`.
+pub const EXT_ID_CPU_FIRST: u32 = 2;
+pub const EXT_ID_CPU_LAST: u32 = 7;
 /// `drm_v3d_queue` values used as MULTI_SYNC `wait_stage`.
 pub const QUEUE_BIN: u32 = 0;
 pub const QUEUE_RENDER: u32 = 1;
@@ -94,7 +97,7 @@ pub struct SyncPlan {
 pub fn plan_syncs(a: &ClArgs, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Result<SyncPlan, SubmitError> {
     let mut plan = SyncPlan::default();
     let ext = if a.flags & SUBMIT_EXTENSION != 0 { a.extensions } else { 0 };
-    if let Some((ins, outs, stage)) = walk_multisync(ext, read)? {
+    if let Some((ins, outs, stage)) = walk_multisync(ext, read, false)? {
         plan.out = outs;
         match stage {
             QUEUE_BIN => plan.bin_in = ins,
@@ -119,7 +122,7 @@ pub fn plan_syncs_single(flags: u32, extensions: u64, in_sync: u32, out_sync: u3
                          read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Result<SyncPlan, SubmitError> {
     let mut plan = SyncPlan::default();
     let ext = if flags & SUBMIT_EXTENSION != 0 { extensions } else { 0 };
-    if let Some((ins, outs, _stage)) = walk_multisync(ext, read)? {
+    if let Some((ins, outs, _stage)) = walk_multisync(ext, read, false)? {
         plan.bin_in = ins;
         plan.out = outs;
         plan.multisync = true;
@@ -130,8 +133,24 @@ pub fn plan_syncs_single(flags: u32, extensions: u64, in_sync: u32, out_sync: u3
     Ok(plan)
 }
 
+/// The CSD half of an indirect-CSD CPU job (`SUBMIT_CPU` + `DRM_V3D_EXT_ID_CPU_INDIRECT_CSD`):
+/// the core hands over the user's own extension chain, which is `MULTI_SYNC -> CPU_INDIRECT_CSD`
+/// (any order; Linux `v3d_get_extensions`). The CPU extensions (ids 2..=7) are skipped here, the
+/// core already parsed them; only the MULTI_SYNC out-syncs matter, they receive the CSD fence
+/// (Linux gives them to the cache-clean job that follows the CSD, which is part of our CSD job).
+pub fn plan_syncs_csd_cpu(extensions: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool)
+    -> Result<SyncPlan, SubmitError> {
+    let mut plan = SyncPlan::default();
+    if let Some((ins, outs, _stage)) = walk_multisync(extensions, read, true)? {
+        plan.bin_in = ins;
+        plan.out = outs;
+        plan.multisync = true;
+    }
+    Ok(plan)
+}
+
 /// Walks the extension chain; `Some((in_syncs, out_syncs, wait_stage))` when MULTI_SYNC is present.
-fn walk_multisync(ext: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool)
+fn walk_multisync(ext: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool, cpu_tail: bool)
     -> Result<Option<(Vec<u32>, Vec<u32>, u32)>, SubmitError> {
     let mut found = None;
     let mut next = ext;
@@ -143,6 +162,10 @@ fn walk_multisync(ext: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool)
         if !read(next, &mut hdr) { return Err(SubmitError::Fault); }
         let id = u32_at(&hdr, 8);
         let flags = u32_at(&hdr, 12);
+        if cpu_tail && flags == 0 && (EXT_ID_CPU_FIRST..=EXT_ID_CPU_LAST).contains(&id) {
+            next = u64_at(&hdr, 0);
+            continue;
+        }
         if id != EXT_ID_MULTI_SYNC || flags != 0 || found.is_some() { return Err(SubmitError::Inval); }
         let mut ms = [0u8; MULTI_SYNC_SIZE];
         if !read(next, &mut ms) { return Err(SubmitError::Fault); }
@@ -595,7 +618,7 @@ mod hw {
             9 => 1,  // CACHE_FLUSH
             10 => 0, // PERFMON
             11 => 1, // MULTISYNC_EXT
-            12 => 0, // CPU_QUEUE
+            12 => 1, // CPU_QUEUE (SUBMIT_CPU is handled in core: drivers/src/v3d_cpu.rs)
             13 => 0, // MAX_PERF_COUNTERS
             14 => 0, // SUPER_PAGES
             15 => QUEUE.lock().stats.resets,
