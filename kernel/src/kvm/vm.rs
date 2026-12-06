@@ -45,7 +45,7 @@ pub struct Vm {
     pub dstats: dirty::Stats,
     /// `KVM_CAP_ARM_MTE` enabled (`mte.rs`).
     pub mte: AtomicBool,
-    pub s2: Mutex<Stage2<KFrames>>,
+    pub s2: Mutex<Stage2<KFrames, archm::S2Fmt>>,
     /// Architecture-specific VM state (aarch64: VMID, VTTBR, VTCR; x86: empty until the svm lanes).
     pub arch: archm::VmArch,
     pub vcpus: Mutex<[Option<Weak<Vcpu>>; KVM_MAX_VCPUS as usize]>,
