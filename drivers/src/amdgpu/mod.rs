@@ -10,6 +10,7 @@
 //!                         3 every ioctl on the console too
 
 pub mod abi;
+pub mod softcp;
 pub mod table;
 mod uapi;
 

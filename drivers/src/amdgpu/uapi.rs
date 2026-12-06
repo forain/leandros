@@ -12,12 +12,14 @@
 //! * VRAM and GTT objects are both zeroed cached system memory (one buddy block each). A VRAM
 //!   request is accounted against the 512 MiB carve-out and falls back to GTT when it is full
 //!   and GTT is allowed (Linux evicts; this layer has no eviction).
-//! * Each open has one GPU VM: a map of VA ranges to (object, offset, size, flags). The soft
-//!   PM4 walker of the next lane (amdfake2) will walk IBs through it.
+//! * Each open has one GPU VM: a map of VA ranges to (object, offset, size, flags). The soft CP
+//!   (`softcp.rs`) walks IBs through it.
 //! * CS validates its chunks like Linux, checks every IB lies in a mapping, bumps the per
-//!   (ctx, ip, ring) sequence number and returns it; the fence is already signalled, so
-//!   syncobj outputs get fence 0 (= signalled) and every wait returns at once. Nothing
-//!   executes: the IB contents are ignored until amdfake2.
+//!   (ctx, ip, ring) sequence number, then runs each IB on the soft CP (PM4 for GFX/compute,
+//!   SDMA 5.2 for DMA; VCN/JPEG complete without effect) before it returns, so the fence is
+//!   signalled when it exists: syncobj outputs are installed after the walk. A walk that faults,
+//!   hangs or hits an unsizable packet leaves an errno on the fence that WAIT_CS/WAIT_FENCES
+//!   return. FENCE_TO_HANDLE mints a signalled syncobj.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -133,6 +135,9 @@ struct Open {
     va: BTreeMap<u64, Mapping>,
     /// Last sequence number per (ctx, ip_type, ip_instance, ring).
     seq: BTreeMap<(u32, u32, u32, u32), u64>,
+    /// Fences of submissions the soft CP could not run to the end: (ctx, ip, inst, ring, seq) -> errno
+    /// (Linux: the scheduler fence's `error`; the waits return it).
+    failed: BTreeMap<(u32, u32, u32, u32, u64), i32>,
 }
 
 struct State {
@@ -149,7 +154,7 @@ impl State {
         Ok(self.opens.entry(open_id).or_insert_with(|| {
             ulog!(2, "open {}: first amdgpu ioctl", open_id);
             Open { handles: BTreeMap::new(), ctxs: BTreeMap::new(), next_ctx: 1, bo_lists: BTreeMap::new(), next_list: 1,
-                   va: BTreeMap::new(), seq: BTreeMap::new() }
+                   va: BTreeMap::new(), seq: BTreeMap::new(), failed: BTreeMap::new() }
         }))
     }
 
@@ -469,6 +474,7 @@ fn ctx_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
         AMDGPU_CTX_OP_FREE_CTX => {
             o.ctxs.remove(&c.ctx_id).ok_or(EINVAL)?;
             o.seq.retain(|k, _| k.0 != c.ctx_id);
+            o.failed.retain(|k, _| k.0 != c.ctx_id);
         }
         AMDGPU_CTX_OP_QUERY_STATE | AMDGPU_CTX_OP_QUERY_STATE2 => {
             if !o.ctxs.contains_key(&c.ctx_id) { return Err(EINVAL); }
@@ -530,6 +536,60 @@ fn bo_list_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
         _ => return Err(EINVAL),
     }
     Ok(0)
+}
+
+// ── the soft CP's view of memory ─────────────────────────────────────────────
+
+/// A context's VM as `softcp::GpuMem`: VA -> mapping -> BO -> physical page (the GEM objects are
+/// contiguous system memory). Reads need PAGE_READABLE, writes PAGE_WRITEABLE, as the GPU's PTEs.
+struct VmMem<'a> {
+    va: &'a BTreeMap<u64, Mapping>,
+    bos: &'a BTreeMap<u32, Bo>,
+}
+
+impl VmMem<'_> {
+    /// Visit the physical chunks of [va, va+len); false when part of it is unmapped or lacks `need`.
+    fn walk(&self, mut va: u64, mut len: usize, need: u32, mut f: impl FnMut(*mut u8, usize, usize)) -> bool {
+        let mut done = 0usize;
+        while len > 0 {
+            let Some((&s, m)) = self.va.range(..=va).next_back() else { return false };
+            if m.end <= va || m.flags & need == 0 { return false; }
+            let Some(b) = self.bos.get(&m.obj) else { return false };
+            let off = m.offset + (va - s);
+            let n = core::cmp::min(len as u64, m.end - va).min(b.size.saturating_sub(off)) as usize;
+            if n == 0 { return false; }
+            f(crate::kenv::mm::phys_to_virt((b.phys + off) as usize) as *mut u8, done, n);
+            va += n as u64;
+            done += n;
+            len -= n;
+        }
+        true
+    }
+}
+
+static UNKNOWN_SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+impl softcp::GpuMem for VmMem<'_> {
+    fn read(&self, va: u64, out: &mut [u8]) -> bool {
+        let dst = out.as_mut_ptr();
+        self.walk(va, out.len(), AMDGPU_VM_PAGE_READABLE, |p, at, n| unsafe { core::ptr::copy_nonoverlapping(p as *const u8, dst.add(at), n) })
+    }
+    fn write(&mut self, va: u64, data: &[u8]) -> bool {
+        let src = data.as_ptr();
+        self.walk(va, data.len(), AMDGPU_VM_PAGE_WRITEABLE, |p, at, n| unsafe { core::ptr::copy_nonoverlapping(src.add(at), p, n) })
+    }
+    fn timestamp(&self) -> u64 {
+        (crate::kenv::now_ns() as u128 * table::DEV_INFO.gpu_counter_freq as u128 / 1_000_000) as u64
+    }
+    fn relax(&mut self) { core::hint::spin_loop(); }
+    /// Log each unknown PM4 opcode (0..255) or SDMA op (0x100 + op | sub << 8) once per boot.
+    fn unknown(&mut self, sdma: bool, op: u32) {
+        let bit = if sdma { 256 + (op as usize & 0xFF) } else { op as usize & 0xFF };
+        let (w, m) = (bit / 64, 1u64 << (bit % 64));
+        if UNKNOWN_SEEN[w].fetch_or(m, Ordering::Relaxed) & m == 0 {
+            log(&alloc::format!("soft CP: {} {:#x} not executed (skipped by length / stopped)", if sdma { "SDMA op" } else { "PM4 opcode" }, op));
+        }
+    }
 }
 
 // ── command submission ───────────────────────────────────────────────────────
@@ -598,7 +658,8 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
     }
     // amdgpu_cs_pass1: a submission needs at least one IB; a gang is IBs of one context.
     if ibs.is_empty() { return Err(EINVAL); }
-    let seq;
+    let mut seq = 0;
+    let mut seqs: Vec<((u32, u32, u32, u32), u64)> = Vec::new();
     {
         let mut st = STATE.lock();
         let o = st.open(open_id)?;
@@ -616,15 +677,39 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
                 _ => return Err(EINVAL),
             }
         }
-        let first = &ibs[0];
-        let s = o.seq.entry((c.ctx_id, first.ip, first.inst, first.ring)).or_insert(0);
-        *s += 1;
-        seq = *s;
-        for ib in &ibs[1..] { *o.seq.entry((c.ctx_id, ib.ip, ib.inst, ib.ring)).or_insert(0) += 1; }
+        for (i, ib) in ibs.iter().enumerate() {
+            let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
+            let s = o.seq.entry(key).or_insert(0);
+            *s += 1;
+            if i == 0 { seq = *s; }
+            seqs.push((key, *s));
+        }
     }
     for (h, pt) in ins { wait_in_syncobj(h, open_id, pt)?; }
     for (h, _) in &outs { if !crate::kenv::drm::syncobj_exists(*h, open_id) { return Err(ENOENT); } }
-    // Fence 0 = already signalled: the soft CP of amdfake2 will replace this with real execution.
+    // The soft CP runs every IB to completion inside this ioctl, so a fence is signalled the moment
+    // the walk returns. An IB it could not finish leaves its error on the fence (WAIT_CS returns it).
+    {
+        let mut st = STATE.lock();
+        let State { opens, bos, .. } = &mut *st;
+        let o = opens.get_mut(&open_id).ok_or(EINVAL)?;
+        for (ib, (key, s)) in ibs.iter().zip(seqs.iter()) {
+            let mut mem = VmMem { va: &o.va, bos };
+            let limit = 1 << 22;
+            let r = match ib.ip {
+                AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => softcp::run_pm4(&mut mem, ib.va, ib.bytes, limit),
+                AMDGPU_HW_IP_DMA => softcp::run_sdma(&mut mem, ib.va, ib.bytes, limit),
+                _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN/JPEG: complete, no pixels
+            };
+            if let softcp::Outcome::Done(stt) = r {
+                ulog!(2, "open {}: soft CP ip {} ring {}: {} dwords, {} stores, {} fences, {} chains, {} skipped", open_id, ib.ip, ib.ring, stt.dwords, stt.stores, stt.fences, stt.chains, stt.skipped);
+            } else {
+                ulog!(1, "open {}: soft CP ip {} ring {} seq {}: {:?} -> fence error {}", open_id, ib.ip, ib.ring, s, r, r.fence_error());
+                if o.failed.len() >= 256 { let k = *o.failed.keys().next().unwrap(); o.failed.remove(&k); }
+                o.failed.insert((key.0, key.1, key.2, key.3, *s), r.fence_error());
+            }
+        }
+    }
     for (h, pt) in outs { let _ = crate::kenv::drm::syncobj_install(h, open_id, pt, 0); }
     write_user::<u64>(a, seq)?;
     ulog!(2, "open {}: CS ctx {} {} IB(s) first {:#x}+{} -> seq {}", open_id, c.ctx_id, ibs.len(), ibs[0].va, ibs[0].bytes, seq);
@@ -641,8 +726,32 @@ fn fence_valid(o: &Open, f: &Fence) -> Result<(), i32> {
 fn wait_cs(a: u64, open_id: u32) -> Result<usize, i32> {
     let w: WaitCsIn = read_user(a)?;
     let f = Fence { ctx_id: w.ctx_id, ip_type: w.ip_type, ip_instance: w.ip_instance, ring: w.ring, seq_no: w.handle };
-    fence_valid(STATE.lock().open(open_id)?, &f)?;
+    {
+        let mut st = STATE.lock();
+        let o = st.open(open_id)?;
+        fence_valid(o, &f)?;
+        // amdgpu_cs_wait_ioctl: a signalled fence that carries an error returns it.
+        if let Some(&e) = o.failed.get(&(f.ctx_id, f.ip_type, f.ip_instance, f.ring, f.seq_no)) { return Err(e); }
+    }
     write_user::<u64>(a, 0)?; // out.status 0: signalled
+    Ok(0)
+}
+
+/// `amdgpu_cs_fence_to_handle_ioctl`: a syncobj holding the CS fence. A fence is always signalled
+/// by the time it exists here (the soft CP ran the IB inside CS), so the syncobj is minted
+/// signalled. The fd flavours need the syscall layer's fd table (like PRIME and the syncobj fd
+/// ioctls, see `syncobj_fd_stub`): ENOSYS.
+fn fence_to_handle(a: u64, open_id: u32) -> Result<usize, i32> {
+    let r: FenceToHandleIn = read_user(a)?;
+    match r.what {
+        AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ => {}
+        AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD | AMDGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD => return Err(ENOSYS),
+        _ => return Err(EINVAL),
+    }
+    fence_valid(STATE.lock().open(open_id)?, &r.fence)?;
+    let h = crate::kenv::drm::syncobj_create(open_id, true).ok_or(ENOMEM)?;
+    write_user::<u32>(a, h)?; // out.handle
+    write_user::<u32>(a + 4, 0)?;
     Ok(0)
 }
 
@@ -654,6 +763,9 @@ fn wait_fences(a: u64, open_id: u32) -> Result<usize, i32> {
         let mut st = STATE.lock();
         let o = st.open(open_id)?;
         for f in &fences { fence_valid(o, f)?; }
+        for f in &fences {
+            if let Some(&e) = o.failed.get(&(f.ctx_id, f.ip_type, f.ip_instance, f.ring, f.seq_no)) { return Err(e); }
+        }
     }
     write_user::<[u32; 2]>(a, [1, 0])?; // status 1 = signalled, first_signaled 0
     Ok(0)
@@ -689,8 +801,7 @@ fn ioctl(cmd: u32, arg: usize, open_id: u32) -> Option<Result<usize, DriverError
             write_user::<u64>(a, 0)?;
             Ok(0)
         }),
-        // Needs a syncobj minted from a fence: amdfake2/A6b.
-        NR_FENCE_TO_HANDLE => Err(ENOSYS),
+        NR_FENCE_TO_HANDLE => need(FENCE_TO_HANDLE_UNION_SIZE).and_then(|_| fence_to_handle(a, open_id)),
         NR_SCHED => need(core::mem::size_of::<SchedIn>()).and_then(|_| {
             let s: SchedIn = read_user(a)?;
             if s.op != 1 && s.op != 2 { return Err(EINVAL); }
@@ -829,7 +940,7 @@ pub(super) fn register_fake() {
     crate::kenv::uapi::set_mmap_pin(mmap_pin);
     log(&alloc::format!(
         "==== fake UAPI registered: /dev/dri/card0 + renderD128 answer 'amdgpu' {}.{}.{} for {:04x}:{:04x} rev {:02x} (GC 10.3.6, {} CUs, VRAM {} MiB, GTT {} MiB); \
-         execution: none yet (CS returns a signalled fence) ====",
+         execution: soft CP (PM4 + SDMA walkers, softcp.rs) ====",
         VERSION.0, VERSION.1, VERSION.2, PCI_VENDOR, PCI_DEVICE, PCI_REVISION, table::DEV_INFO.cu_active_number,
         table::VRAM_GTT.vram_size >> 20, table::VRAM_GTT.gtt_size >> 20));
 }

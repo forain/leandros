@@ -7,7 +7,10 @@
 //! Asserted: identity (VERSION amdgpu 3.x, sysfs 1002:164e), the INFO queries against the table
 //! committed in drivers/src/amdgpu/table.rs, GEM create/mmap with CPU read-back, GEM_VA argument
 //! checks, contexts, BO lists, an empty IB submitted with a syncobj output, WAIT_CS /
-//! WAIT_FENCES / SYNCOBJ_WAIT on it, and the error answers for bad submissions.
+//! WAIT_FENCES / SYNCOBJ_WAIT on it, and the error answers for bad submissions. The soft CP
+//! (drivers/src/amdgpu/softcp.rs) is checked by what it leaves in memory: a PM4 IB with
+//! WRITE_DATA / COPY_DATA / WAIT_REG_MEM / RELEASE_MEM and a chained IB, an SDMA copy, fill and
+//! fence, a hung wait that fails its fence, and FENCE_TO_HANDLE.
 //!
 //! Prints "<name>: PASS/FAIL"; exit code = failures. `amdfaketest -v` adds detail.
 
@@ -26,6 +29,8 @@ use rt::syscall;
 mod abi;
 #[path = "../../../drivers/src/amdgpu/table.rs"]
 mod table;
+#[path = "../../../drivers/src/amdgpu/softcp.rs"]
+mod softcp;
 
 use abi::*;
 use core::ffi::c_void;
@@ -105,6 +110,7 @@ const IOCTL_GEM_VA: u32 = amd(IOC_WRITE, NR_GEM_VA, core::mem::size_of::<GemVa>(
 const IOCTL_WAIT_CS: u32 = amd(RW, NR_WAIT_CS, WAIT_CS_UNION_SIZE);
 const IOCTL_GEM_OP: u32 = amd(RW, NR_GEM_OP, core::mem::size_of::<GemOp>());
 const IOCTL_WAIT_FENCES: u32 = amd(RW, NR_WAIT_FENCES, WAIT_FENCES_UNION_SIZE);
+const IOCTL_FENCE_TO_HANDLE: u32 = amd(RW, NR_FENCE_TO_HANDLE, FENCE_TO_HANDLE_UNION_SIZE);
 
 /// `drmCommandWrite(DRM_AMDGPU_INFO)` with `query` and the 16 union bytes `u`.
 fn info(fd: c_int, query: u32, u: [u32; 4], buf: *mut u8, len: usize) -> Result<(), i32> {
@@ -288,12 +294,15 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     report(b"bo_list_bad_handle_enoent", fails_with(fd, IOCTL_BO_LIST, &mut bl2, ENOENT));
 
     // ── command submission: an empty IB, a syncobj output, the fence waits ────
-    let ib = gtt; // the IB lives in the GTT BO mapped at VA1: map it CPU-side and write NOPs
+    let ib = gtt; // the IB lives in the GTT BO mapped at VA1: map it CPU-side and keep it for the soft CP checks
     let mut ibmm = [ib as u64, 0u64];
-    let ibp = if io(fd, IOCTL_GEM_MMAP, &mut ibmm).is_ok() { mmap(core::ptr::null_mut(), 64 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ibmm[0] as i64) } else { core::ptr::null_mut() };
-    if !ibp.is_null() && ibp as usize != usize::MAX {
-        for i in 0..8 { (ibp as *mut u32).add(i).write_volatile(0xffff_1000); } // PACKET3 NOPs
-        munmap(ibp, 64 << 10);
+    let ibp = if io(fd, IOCTL_GEM_MMAP, &mut ibmm).is_ok() { mmap(core::ptr::null_mut(), 64 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ibmm[0] as i64) as *mut u32 } else { core::ptr::null_mut() };
+    let ibok = !ibp.is_null() && ibp as usize != usize::MAX;
+    // dword index of byte offset `o` in the BO
+    let at = |o: usize| unsafe { ibp.add(o / 4) };
+    if ibok {
+        for i in 0..8 { unsafe { at(0).add(i).write_volatile(0xffff_1000) }; } // PACKET3 NOPs (header-only pad)
+        // 0x1000: an SDMA IB of eight NOP dwords (zeros) for the DMA ring
     }
     let mut so = [0u32; 2];
     report(b"syncobj_create", io(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut so).is_ok() && so[0] != 0);
@@ -302,7 +311,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     report(b"cs_gfx_empty_ib_seq1", s1 == Ok(1));
     let s2 = submit(fd, ctx, list, VA1, 32, AMDGPU_HW_IP_GFX, 0, 0);
     report(b"cs_gfx_second_seq2", s2 == Ok(2));
-    report(b"cs_compute_and_dma", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_COMPUTE, 0, 0) == Ok(1) && submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_DMA, 0, 0) == Ok(1));
+    report(b"cs_compute_and_dma", submit(fd, ctx, 0, VA1, 32, AMDGPU_HW_IP_COMPUTE, 0, 0) == Ok(1) && submit(fd, ctx, 0, VA1 + 0x1000, 32, AMDGPU_HW_IP_DMA, 0, 0) == Ok(1));
     // amdgpu_cs_query_fence_status -> DRM_AMDGPU_WAIT_CS
     let mut wc = WaitCsIn { handle: 2, timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
     report(b"wait_cs_signalled", io(fd, IOCTL_WAIT_CS, &mut wc).is_ok() && wc.handle == 0);
@@ -316,6 +325,101 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     let mut sw = [h.as_ptr() as u64, 0, 0, 0u64]; // handles, timeout_nsec, count|flags<<32, first_signaled|pad<<32
     sw[2] = 1;
     report(b"syncobj_out_signalled", io(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut sw).is_ok());
+
+    // ── the soft CP: what a PM4 / SDMA IB leaves in memory ───────────────────
+    if ibok {
+        use softcp::{pkt3, sdma_hdr};
+        let put = |o: usize, d: &[u32]| for (i, x) in d.iter().enumerate() { unsafe { at(o).add(i).write_volatile(*x) }; };
+        // A PM4 IB padded with NOPs to the GFX ib_size_alignment (32 bytes); returns its byte size.
+        let put_pm4 = |o: usize, d: &[u32]| -> u32 {
+            put(o, d);
+            let n = (d.len() + 7) & !7;
+            for i in d.len()..n { unsafe { at(o).add(i).write_volatile(0xffff_1000) }; }
+            (n * 4) as u32
+        };
+        let get = |o: usize| unsafe { at(o).read_volatile() };
+        const DATA: usize = 0x2000; // result area, VA1 + DATA
+        let da = |o: usize| (VA1 + (DATA + o) as u64) as u32; // low dword of a data address (VA1 < 4 GiB * 2: hi = 0)
+        let (ib2, ib3) = (0x3800usize, 0x3C00usize);
+        // PM4 IB 3 (the chain target): WRITE_DATA 0x33 -> DATA+8
+        put(ib3, &[pkt3(0x37, 3), 5 << 8, da(8), 0, 0x33]);
+        // PM4 IB 2: WRITE_DATA 0x22 -> DATA+4, CHAIN -> IB 3 (the write after it must never run)
+        put(ib2, &[pkt3(0x37, 3), 5 << 8, da(4), 0, 0x22,
+                   pkt3(0x3F, 2), (VA1 + ib3 as u64) as u32, 0, 5 | 1 << 20,
+                   pkt3(0x37, 3), 5 << 8, da(12), 0, 0xBAD]);
+        // PM4 IB 1: NOP pad, WRITE_DATA 0x11 -> DATA, COPY_DATA imm -> DATA+16, WAIT_REG_MEM (==0x11), call IB 2, RELEASE_MEM fence 0x1234 -> DATA+32
+        let ib1 = [pkt3(0x10, 0x3FFF),
+                   pkt3(0x37, 3), 5 << 8 | 1 << 20, da(0), 0, 0x11,
+                   pkt3(0x40, 4), 5 | 5 << 8 | 1 << 20, 0xC0DE_0001, 0, da(16), 0,
+                   pkt3(0x3C, 5), 3 | 1 << 4, da(0), 0, 0x11, !0, 4,
+                   pkt3(0x3F, 2), (VA1 + ib2 as u64) as u32, 0, 9,
+                   pkt3(0x49, 6), 0x14 | 5 << 8, 2 << 29, da(32), 0, 0x1234, 0xABCD, 0];
+        let ib1_bytes = put_pm4(0x3000, &ib1);
+        let sync2 = { let mut x = [0u32; 2]; if io(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut x).is_ok() { x[0] } else { 0 } };
+        let s = submit(fd, ctx, list, VA1 + 0x3000, ib1_bytes, AMDGPU_HW_IP_GFX, 0, sync2);
+        let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+        report(b"softcp_pm4_cs_wait", s == Ok(3) && io(fd, IOCTL_WAIT_CS, &mut w).is_ok() && w.handle == 0);
+        report(b"softcp_pm4_write_data_copy_data", get(DATA) == 0x11 && get(DATA + 16) == 0xC0DE_0001);
+        report(b"softcp_pm4_chained_ib", get(DATA + 4) == 0x22 && get(DATA + 8) == 0x33 && get(DATA + 12) == 0);
+        report(b"softcp_pm4_release_mem_fence64", get(DATA + 32) == 0x1234 && get(DATA + 36) == 0xABCD);
+        let hs = [sync2];
+        let mut sw2 = [hs.as_ptr() as u64, 0, 1u64, 0u64];
+        report(b"softcp_syncobj_out_signalled", sync2 != 0 && io(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut sw2).is_ok());
+
+        // SDMA: copy 61 bytes (odd size and destination), fill dwords, fence.
+        for i in 0..16 { unsafe { (at(DATA + 0x100) as *mut u8).add(i).write_volatile(i as u8 ^ 0x5A) }; }
+        let (src, dst, fl, fe) = (VA1 + (DATA + 0x100) as u64, VA1 + (DATA + 0x201) as u64, VA1 + (DATA + 0x300) as u64, VA1 + (DATA + 0x3F0) as u64);
+        let sd = [sdma_hdr(1, 0, 0), 15, 0, src as u32, 0, dst as u32, 0,
+                  sdma_hdr(11, 0, 0) | 2 << 30, fl as u32, 0, 0xA1B2_C3D4, 63,
+                  sdma_hdr(0, 0, 1), 0,
+                  5 | 3 << 16, fe as u32, 0, 0x5D3A,
+                  6, 0];
+        put(0x4000, &sd);
+        let s = submit(fd, ctx, 0, VA1 + 0x4000, (sd.len() * 4) as u32, AMDGPU_HW_IP_DMA, 0, 0);
+        let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
+        report(b"softcp_sdma_cs_wait", s == Ok(2) && io(fd, IOCTL_WAIT_CS, &mut w).is_ok());
+        let copied = (0..16).all(|i| unsafe { (at(DATA + 0x201) as *const u8).add(i).read_volatile() } == i as u8 ^ 0x5A)
+            && unsafe { (at(DATA + 0x200) as *const u8).read_volatile() } == 0;
+        report(b"softcp_sdma_copy_bytes", copied);
+        report(b"softcp_sdma_fill_dwords", (0..16).all(|i| get(DATA + 0x300 + i * 4) == 0xA1B2_C3D4) && get(DATA + 0x340) == 0);
+        report(b"softcp_sdma_fence", get(DATA + 0x3F0) == 0x5D3A);
+
+        // A WAIT_REG_MEM that can never be satisfied hangs the submission: the fence carries -ETIME.
+        let hang = [pkt3(0x3C, 5), 3 | 1 << 4, da(0x40), 0, 0x7777, !0, 4];
+        let hang_bytes = put_pm4(0x5000, &hang);
+        let s = submit(fd, ctx, 0, VA1 + 0x5000, hang_bytes, AMDGPU_HW_IP_GFX, 0, 0);
+        let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+        report(b"softcp_hung_wait_fence_etime", s == Ok(4) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 62));
+        // ... and a write through an unmapped address is a VM fault: -EFAULT.
+        let flt = [pkt3(0x37, 3), 5 << 8, 0x1000_0000, 0, 1];
+        let flt_bytes = put_pm4(0x5100, &flt);
+        let s = submit(fd, ctx, 0, VA1 + 0x5100, flt_bytes, AMDGPU_HW_IP_GFX, 0, 0);
+        let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+        report(b"softcp_vm_fault_fence_efault", s == Ok(5) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 14));
+        // The earlier fences are unaffected.
+        let mut w = WaitCsIn { handle: 3, timeout: 0, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
+        report(b"softcp_earlier_fence_still_ok", io(fd, IOCTL_WAIT_CS, &mut w).is_ok());
+
+        // FENCE_TO_HANDLE (amdgpu_cs_fence_to_handle): a syncobj for seq 3 of the GFX ring.
+        let mk = |seq: u64, what: u32| FenceToHandleIn { fence: Fence { ctx_id: ctx, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, seq_no: seq }, what, pad: 0 };
+        let mut f2h = mk(3, AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ);
+        let r = io(fd, IOCTL_FENCE_TO_HANDLE, &mut f2h);
+        let nh = unsafe { *(&f2h as *const FenceToHandleIn as *const u32) };
+        let hs = [nh];
+        let mut sw3 = [hs.as_ptr() as u64, 0, 1u64, 0u64];
+        report(b"fence_to_handle_syncobj_waitable", r.is_ok() && nh != 0 && io(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut sw3).is_ok());
+        let mut fut = mk(99, AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ);
+        report(b"fence_to_handle_future_einval", fails_with(fd, IOCTL_FENCE_TO_HANDLE, &mut fut, EINVAL));
+        let mut badk = mk(3, 7);
+        report(b"fence_to_handle_bad_kind_einval", fails_with(fd, IOCTL_FENCE_TO_HANDLE, &mut badk, EINVAL));
+        let mut fdk = mk(3, AMDGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD);
+        report(b"fence_to_handle_fd_kinds_enosys", fails_with(fd, IOCTL_FENCE_TO_HANDLE, &mut fdk, 38));
+        let mut hd = [nh, 0u32];
+        let _ = io(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut hd);
+        let mut hd2 = [sync2, 0u32];
+        let _ = io(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut hd2);
+        munmap(ibp as *mut c_void, 64 << 10);
+    }
 
     // ── submission errors (amdgpu_cs_ioctl / amdgpu_cs_pass1) ────────────────
     report(b"cs_ib_outside_mapping_einval", submit(fd, ctx, 0, 0x1_0000_0000, 32, AMDGPU_HW_IP_GFX, 0, 0) == Err(EINVAL));
