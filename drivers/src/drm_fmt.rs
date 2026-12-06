@@ -121,19 +121,32 @@ impl FormatInfo {
 }
 
 /// Smallest BO plane `plane` of `r` may sit in. Linear: Linux
-/// `drm_gem_fb_init_with_funcs`, `offset + (rows-1)*pitch + min_pitch`. SAND
-/// (vc4): the plane is `ceil(plane width in bytes / column width)` columns of
-/// one column each: `param` lines (the modifier's column height; the chroma
-/// plane has `param / vsub`) of the column width, or the plane's pitch (the
-/// column height, as `framebuffer_check` treats it) when `param` is 0.
+/// `drm_gem_fb_init_with_funcs`, `offset + (rows-1)*pitch + min_pitch`.
+///
+/// Broadcom SAND, as the scanout engine reads it (raspberrypi/linux rpi-6.12.y
+/// drivers/gpu/drm/vc4/vc4_plane.c, `vc4_plane_mode_set` and `vc6_plane_mode_set`,
+/// the `DRM_FORMAT_MOD_BROADCOM_SAND*` case; `vc4_plane_format_mod_supported`
+/// for the format x modifier table): the plane is `ncols = ceil(row bytes /
+/// column width)` columns of `col_w` bytes per line. The distance between two
+/// columns is `col_lines * col_w` where `col_lines = param` (the modifier's
+/// column height) for EVERY plane, chroma included (no division by the
+/// subsampling), or `fb->pitches[plane]` when `param` is 0 (`pitch[i] = param ?
+/// VC4_SET_FIELD(param, SCALER_TILE_HEIGHT) : fb->pitches[i]`; the plane's
+/// start is `offsets[i] + pitch[i] * tile * tile_width + y * tile_width`). The
+/// engine reads `plane rows` lines of each column, so the last byte is
+/// `offset + (ncols-1) * col_lines * col_w + rows * col_w`. This is the tight
+/// bound: a chroma plane that shares its columns with luma (the rpi-ffmpeg
+/// layout, `offsets[1] = luma lines * col_w`) must not be asked for a whole
+/// extra column height.
 pub fn plane_min_bo_size(info: &FormatInfo, r: &Fb2, plane: usize) -> u64 {
     let mods = r.flags & FB_MODIFIERS != 0;
     if mods {
         if let Some(cw) = sand_col_width(r.modifier[plane]) {
             let ncols = (info.min_pitch(plane, r.width) + cw - 1) / cw;
             let param = sand_param(r.modifier[plane]);
-            let lines = if param != 0 { if plane == 0 { param } else { (param / info.vsub as u64).max(1) } } else { r.pitches[plane] as u64 };
-            return r.offsets[plane] as u64 + ncols * lines * cw;
+            let lines = if param != 0 { param } else { r.pitches[plane] as u64 };
+            let rows = info.plane_height(r.height, plane) as u64;
+            return r.offsets[plane] as u64 + ncols.saturating_sub(1) * lines * cw + rows * cw;
         }
     }
     info.plane_min_size(plane, r.width, r.height, r.pitches[plane], r.offsets[plane])

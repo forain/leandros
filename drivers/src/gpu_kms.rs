@@ -82,6 +82,13 @@ pub struct KmsBackend {
     /// Must be lock-free (called from the panic path). `None`: the console's
     /// surface is always the one on screen (copy backends).
     pub console_restore: Option<fn()>,
+    /// Byte size of the backend's own GEM object `handle` of `open_id` (no
+    /// reference taken), `None` when it is not one of the backend's handles.
+    /// What ADDFB2 checks every plane against (Linux `drm_gem_fb_size_check`).
+    /// Handles the DRM layer's own dumb/blob BOs cover need no hook. A backend
+    /// with `bo_size: None` cannot have multi-plane framebuffers on its handles:
+    /// the DRM layer refuses them rather than skipping the check.
+    pub bo_size: Option<fn(handle: u32, open_id: u32) -> Option<u64>>,
 }
 
 static KMS: AtomicPtr<KmsBackend> = AtomicPtr::new(core::ptr::null_mut());

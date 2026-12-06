@@ -1299,6 +1299,26 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     let mut x = DrmModeFbCmd2::default();
     x.width = 128; x.height = 128; x.pixel_format = XR24; x.handles[0] = h; x.pitches[0] = cd.pitch;
     if !report(b"FMTS_ADDFB2_XRGB_UNCHANGED", try_add(x)) { failures += 1; }
+    // Single-plane framebuffers are size-checked too (and record their format): a 128x128
+    // XRGB8888 framebuffer in a one-page BO is refused.
+    let mut sd2 = DrmModeCreateDumb::default();
+    sd2.width = 16; sd2.height = 16; sd2.bpp = 32;
+    if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd2 as *mut _) == 0 && sd2.handle != 0 {
+        let mut x2 = DrmModeFbCmd2::default();
+        x2.width = 128; x2.height = 128; x2.pixel_format = XR24; x2.handles[0] = sd2.handle; x2.pitches[0] = 512;
+        if !report(b"FMTS_ADDFB2_XRGB_SMALL_BO_REFUSED", !try_add(x2)) { failures += 1; }
+        let mut sh = sd2.handle;
+        let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut sh as *mut u32);
+    } else { report_skip(b"FMTS_ADDFB2_XRGB_SMALL_BO_REFUSED"); }
+    // The cursor plane lists AR24 only: an atomic commit giving it an XR24 framebuffer is EINVAL.
+    let mut xf = DrmModeFbCmd2::default();
+    xf.width = 128; xf.height = 128; xf.pixel_format = XR24; xf.handles[0] = h; xf.pitches[0] = cd.pitch;
+    if ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut xf as *mut _) == 0 && xf.fb_id != 0 {
+        let r = c2_atomic(fd, DRM_MODE_ATOMIC_TEST_ONLY, &[31u32], &[2u32], &[PROP_PLANE_CRTC_ID, PROP_FB_ID],
+                          &[DRM_OBJ_CRTC as u64, xf.fb_id as u64]);
+        if !report(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED", r != 0 && errno() == EINVAL) { failures += 1; }
+        rmfb(fd, xf.fb_id);
+    } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
     let mut dh = h;
     let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
     failures

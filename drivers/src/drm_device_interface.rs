@@ -3752,7 +3752,18 @@ fn bo_exists(handle: u32, open_id: u32) -> bool {
 fn bo_size(handle: u32, open_id: u32) -> Option<u64> {
     if let Some(b) = blob_lookup(handle, open_id) { return Some(b.size); }
     let b = dumb_lookup(handle)?;
-    Some(dumb_token(&b).map_or(0, |(_, sz)| sz))
+    dumb_token(&b).map(|(_, sz)| sz)
+}
+
+/// Size of any BO `handle` can name for `open_id`: the registered KMS backend's
+/// own GEM object first (as `ext_framebuffer` resolves it), then the DRM
+/// layer's blob/dumb BOs. `None`: unknown, or a backend that cannot report a
+/// size (its multi-plane framebuffers are refused, never unchecked).
+fn any_bo_size(handle: u32, open_id: u32) -> Option<u64> {
+    if let Some(f) = crate::gpu_kms::backend().and_then(|b| b.bo_size) {
+        if let Some(sz) = f(handle, open_id) { return Some(sz); }
+    }
+    bo_size(handle, open_id)
 }
 
 /// Linux `drm_atomic_plane_check` -> `drm_plane_has_format`: the framebuffer
@@ -3763,6 +3774,8 @@ fn fb_fits_plane(plane_id: u32, fb_id: u32) -> bool {
         let g = d.lock();
         match g.get_framebuffer(DrmObjectId(fb_id)) { Some(f) => (f.fourcc, f.modifier), None => return true }
     };
+    // DRM_FORMAT_MOD_INVALID on an ADDFB2 means "implicit modifier": linear here.
+    let modifier = if modifier == crate::drm_fmt::MOD_INVALID { crate::drm_fmt::MOD_LINEAR } else { modifier };
     fourcc == 0 || plane_supports(plane_id, fourcc, modifier)
 }
 
@@ -9735,13 +9748,12 @@ impl DrmDeviceInterface {
         if info.num_planes > 2 || !any_plane_has_format(cmd2.pixel_format, modifier) {
             return Err(DriverError::InvalidParameter);
         }
-        for i in 0..info.num_planes as usize {
-            if !bo_exists(cmd2.handles[i], open_id) { return Err(DriverError::NotFound); }
-        }
-        // Linux drm_gem_fb_size_check: no plane may reach past its BO.
+        // Linux drm_gem_fb_size_check: no plane may reach past its BO, whichever driver owns
+        // it. A handle with no reportable size (unknown, or a backend without `bo_size`) is
+        // refused, not skipped.
         let mut sizes = [0u64; 4];
         for i in 0..info.num_planes as usize {
-            sizes[i] = bo_size(cmd2.handles[i], open_id).ok_or(DriverError::NotFound)?;
+            sizes[i] = any_bo_size(cmd2.handles[i], open_id).ok_or(DriverError::NotFound)?;
         }
         f::fb_size_check(info, &r, &sizes).map_err(|_| DriverError::InvalidParameter)?;
         let mods = cmd2.flags & f::FB_MODIFIERS != 0;
@@ -9780,8 +9792,22 @@ impl DrmDeviceInterface {
         Ok(0)
     }
 
-    /// DRM_IOCTL_MODE_ADDFB2 — LINEAR only, plane 0. Same internal path as ADDFB.
+    /// DRM_IOCTL_MODE_ADDFB2. Every framebuffer records its fourcc and modifier (Linux
+    /// `drm_framebuffer.format`/`modifier`), which the plane commit checks against the plane's
+    /// table.
     fn std_handle_addfb2(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
+        let r = self.std_handle_addfb2_inner(arg, open_id)?;
+        let cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
+        let modifier = if cmd2.flags & crate::drm_fmt::FB_MODIFIERS != 0 { cmd2.modifier[0] } else { 0 };
+        if let Some(fb) = get_drm_device().lock().framebuffers.get_mut(&DrmObjectId(cmd2.fb_id)) {
+            fb.fourcc = cmd2.pixel_format;
+            fb.modifier = modifier;
+        }
+        Ok(r)
+    }
+
+    /// ADDFB2 — LINEAR only, plane 0. Same internal path as ADDFB.
+    fn std_handle_addfb2_inner(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let mut cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
 
@@ -9795,6 +9821,19 @@ impl DrmDeviceInterface {
         let width = cmd2.width;
         let height = cmd2.height;
         let pitch = if cmd2.pitches[0] != 0 { cmd2.pitches[0] } else { width * 4 };
+
+        // Linux drm_gem_fb_size_check for a single-plane framebuffer: the plane must fit its BO
+        // (the linear size is a lower bound for every tiling). Skipped only for a handle whose
+        // size is unknown here; the paths below then resolve or refuse it.
+        if let (Some(info), Some(sz)) = (crate::drm_fmt::format_info(cmd2.pixel_format), any_bo_size(handle, open_id)) {
+            let r = crate::drm_fmt::Fb2 {
+                width, height, pixel_format: cmd2.pixel_format, flags: cmd2.flags & crate::drm_fmt::FB_MODIFIERS,
+                handles: cmd2.handles, pitches: [pitch, 0, 0, 0], offsets: cmd2.offsets, modifier: cmd2.modifier,
+            };
+            if width != 0 && height != 0 && crate::drm_fmt::plane_min_bo_size(info, &r, 0) > sz {
+                return Err(DriverError::InvalidParameter);
+            }
+        }
 
         // A blob BO keeps the host resource it already has; see "Blob
         // framebuffers". Resolved before VIRTIO_GPU is taken, like the dumb

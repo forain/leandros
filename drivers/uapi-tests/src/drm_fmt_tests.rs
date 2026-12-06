@@ -202,7 +202,8 @@ fn size_p030() {
 
 #[test]
 fn size_sand128_column_height() {
-    // 256 px wide NV12 = 2 columns of 128 bytes; column height 64 lines.
+    // 256 px wide NV12 = 2 columns of 128 bytes; column height 64 lines (vc4: the same
+    // `param` is the column stride of EVERY plane, chroma included).
     let m = mod_sand128(64);
     let mut r = nv12(256, 64);
     r.modifier = [m; 4];
@@ -210,11 +211,13 @@ fn size_sand128_column_height() {
     r.offsets = [0, 0, 0, 0];
     let info = format_info(NV12).unwrap();
     assert_eq!(sand_col_width(m), Some(128));
-    assert_eq!(plane_min_bo_size(info, &r, 0), 2 * 64 * 128);
-    // chroma plane: 256 bytes wide (2 columns), param/vsub = 32 lines
-    assert_eq!(plane_min_bo_size(info, &r, 1), 2 * 32 * 128);
-    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128, 2 * 32 * 128, 0, 0]), Ok(()));
-    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128 - 1, 2 * 32 * 128, 0, 0]), Err(FbErr::Inval));
+    // plane 0: (2-1) column strides + 64 lines
+    assert_eq!(plane_min_bo_size(info, &r, 0), 64 * 128 + 64 * 128);
+    // chroma: 32 lines read per column, column stride still 64 lines
+    assert_eq!(plane_min_bo_size(info, &r, 1), 64 * 128 + 32 * 128);
+    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128, 64 * 128 + 32 * 128, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128 - 1, 64 * 128 + 32 * 128, 0, 0]), Err(FbErr::Inval));
+    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128, 64 * 128 + 32 * 128 - 1, 0, 0]), Err(FbErr::Inval));
     // A 129-byte-wide plane needs a second column.
     let mut r2 = r;
     r2.width = 130;
@@ -227,12 +230,45 @@ fn size_sand128_column_height() {
 }
 
 #[test]
+fn size_sand_ffmpeg_layout_fits_exactly() {
+    // rpi-ffmpeg: column height 1.5 * H lines, luma then chroma in each column,
+    // plane 1 at offset H * col_w. The whole frame is ncols * lines * col_w and must fit.
+    let m = mod_sand128(96);
+    let mut r = nv12(256, 64);
+    r.modifier = [m; 4];
+    r.pitches = [96, 96, 0, 0];
+    r.offsets = [0, 64 * 128, 0, 0];
+    let info = format_info(NV12).unwrap();
+    assert_eq!(plane_min_bo_size(info, &r, 0), 96 * 128 + 64 * 128);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 64 * 128 + 96 * 128 + 32 * 128);
+    let total = 2 * 96 * 128;
+    assert_eq!(plane_min_bo_size(info, &r, 1), total);
+    assert_eq!(fb_size_check(info, &r, &[total, total, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[total, total - 1, 0, 0]), Err(FbErr::Inval));
+}
+
+#[test]
 fn size_sand_param_zero_uses_pitch() {
+    // param 0: pitches[i] is the plane's own column height in lines.
     let mut r = nv12(128, 16);
     r.modifier = [MOD_SAND128; 4];
     r.pitches = [48, 24, 0, 0];
     r.offsets = [0; 4];
     let info = format_info(NV12).unwrap();
-    assert_eq!(plane_min_bo_size(info, &r, 0), 48 * 128);
-    assert_eq!(plane_min_bo_size(info, &r, 1), 24 * 128);
+    assert_eq!(plane_min_bo_size(info, &r, 0), 16 * 128); // one column: only the 16 lines read
+    assert_eq!(plane_min_bo_size(info, &r, 1), 8 * 128);
+    r.width = 256; // two columns: the second starts one column stride in
+    assert_eq!(plane_min_bo_size(info, &r, 0), 48 * 128 + 16 * 128);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 24 * 128 + 8 * 128);
+}
+
+#[test]
+fn size_sand_p030() {
+    // P030 SAND128: a 128-byte column holds 96 pixels; 192 px = 2 columns.
+    let m = mod_sand128(32);
+    let mut r = p030(192, 16, 0);
+    r.modifier = [m; 4];
+    let info = format_info(P030).unwrap();
+    assert_eq!(plane_min_bo_size(info, &r, 0), 32 * 128 + 16 * 128);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 32 * 128 + 8 * 128);
 }
