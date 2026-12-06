@@ -186,8 +186,10 @@ pub fn init(cmdline: &str) {
     ena.set_llq_allowed(!llq_off);
     ena.set_keepalive_check(cmdline_val(cmdline, "ena.keepalive") != Some("0"));
     ena.set_msix_allowed(msix.is_some());
-    if let Err(e) = ena.init() {
-        elog!("bring-up failed: {:?}", e);
+    let r = ena.init();
+    for n in &ena.notes { elog!("{}", n); }
+    if let Err(e) = r {
+        elog!("bring-up failed: {:?} (CREATE_CQ variant {})", e, ena.cq_variant());
         if let Some((tab, hs)) = msix { for h in hs { irq::free_irq(h); } tab.disable(); }
         return;
     }
@@ -210,6 +212,9 @@ pub fn init(cmdline: &str) {
     elog!("BAR0 {} KiB; device v{}.{} ctrl {:08x}, DMA {} bit, max MTU {}, TX/RX depth {}/{}, AENQ groups {:#x}",
           size / 1024, (i.version >> 8) & 0xff, i.version & 0xff, i.controller_version, i.dma_width, i.max_mtu,
           i.tx_depth, i.rx_depth, i.enabled_groups);
+    elog!("device limits: SQs tx/rx {}/{}, CQs tx/rx {}/{}, max CQ depth tx/rx {}/{}, max ring depth tx/rx {}/{}, max header {}, LLQ {}, CREATE_CQ variant {}",
+          i.max_q[0], i.max_q[2], i.max_q[1], i.max_q[3], i.max_cq_depth[0], i.max_cq_depth[1], i.max_tx_depth, i.max_rx_depth, i.max_header,
+          match (i.llq, i.llq_cfg) { (_, Some(_)) => "active", (Some(_), None) => "offered, unused", (None, _) => "not offered" }, i.cq_variant);
     match (i.llq, i.llq_cfg) {
         (_, Some(c)) => elog!("LLQ active: {} B entries, {} descs before header, {} stride, BAR2 {} KiB write-combining",
                               c.entry_size, c.before, if c.stride_multi { "multi" } else { "single" }, llq_len / 1024),
