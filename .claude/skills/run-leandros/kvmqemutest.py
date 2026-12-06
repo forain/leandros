@@ -141,14 +141,14 @@ GREP = ("grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GICv3\\|ITS\\|arch_t
 
 # Case 1: no ITS, one CPU, no devices.
 RUNQ = ("cd /root/n; " + COMMON + "-M virt,gic-version=3,its=off -smp 1 -initrd initrd.gz "
-        "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q.log 2>&1; "
+        "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > q.log 2>&1; "
         "echo QEMU_RC=$?; grep -a -c . q.log; " + GREP)
 
 # Case 2: the default machine (ITS on), -smp 2, virtio-blk + virtio-net over PCI (MSI-X through the ITS).
 RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2.gz "
          "-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 "
          "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 "
-         "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q2.log 2>&1; "
+         "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > q2.log 2>&1; "
          "echo QEMU_RC=$?; grep -a -c . q2.log; head -n 4 q2.log | cut -c1-200; "
          "grep -a 'Booting Linux\\|NESTED-\\|GICv3\\|ITS\\|SMP:\\|CPU1\\|virtio\\|rror\\|nitramfs\\|panic' q2.log | tail -n 60; "
          "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14); "
@@ -158,7 +158,7 @@ RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2
 # GICv2 case (LEANDROS_GIC=2: the outer LeandrOS runs on a gic-version=2 virtualization=on machine, the Pi 5 shape):
 # unmodified QEMU `-M virt,gic-version=2` with the in-kernel GICv2 vGIC (GICH/GICV, GICV mapped at the CPU interface).
 RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd.gz "
-          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > qv2.log 2>&1; "
+          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > qv2.log 2>&1; "
           "echo QEMU_RC=$?; grep -a -c . qv2.log; "
           "grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GIC\\|arch_timer\\|rror\\|SMP:\\|nitramfs\\|panic' qv2.log | tail -n 30")
 
@@ -172,7 +172,7 @@ ITS=$1; SMP=$2; ROUNDS=$3; ACC=$4
 cd /root/n
 runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm$ACC -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
   -display none -no-reboot -kernel Image -initrd initrd3.gz \
-  -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' \
+  -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' \
   -drive file=ext4.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
@@ -185,9 +185,9 @@ runq s0.log & P=$!
 waitn s0.log 4 500 || echo MIG_BOOT_TIMEOUT
 grep -a 'NESTED-' s0.log | head -n 8
 grep -a '^TICK' s0.log | tail -n 1
-prev=s0.log; r=1
+prev=s0.log; r=1; MIGBASE=
 while [ $r -le $ROUNDS ]; do
-  base=$(lastn $prev)
+  base=$(lastn $prev); [ -z "$MIGBASE" ] && MIGBASE=$base
   echo "ROUND $r: migrating at tick $base"
   mon "migrate \"exec:cat > mig$r.bin\"" >/dev/null
   i=0; st=; while [ $i -lt 600 ]; do st=$(mon "info migrate" | grep -a -i 'status' | head -n 1); case "$st" in *completed*|*failed*|*cancel*) break;; esac; i=$((i+4)); done
@@ -223,8 +223,17 @@ while [ $r -le $ROUNDS ]; do
 done
 mon quit >/dev/null; wait
 echo "ERRS: $(cat s*.log.err | grep -a -i 'error\|fail' | head -n 5 | tr '\n' '|')"
-cat s*.log | grep -a 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
-echo "KMSG_N: $(cat s*.log | grep -a -c 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
+# Faults, MSI errors, RCU stalls and panics always fail. A soft lockup fails only when it falls in or after the migration window
+# (kernel time >= the uptime of the tick the first migration started at, or any lockup in a restored log): a nested guest under
+# TCG load can lose 20+ s of vCPU time while it boots, and the soft-lockup detector measures wall time (watchdog_thresh=60 above).
+PAT='Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI\|rcu.*stall\|Kernel panic'
+UP0=$(grep -a '^TICK [0-9]* up=' s0.log | awk -v n=$MIGBASE '$2==n' | head -n 1 | sed 's/.* up=\([0-9]*\).*/\1/')
+grep -a "$PAT" s*.log | grep -a -v 'soft lockup' > kmsg.hits
+grep -a 'soft lockup' s[1-9]*.log >> kmsg.hits
+grep -a 'soft lockup' s0.log | awk -v u=${UP0:-999999} '{t=$0; sub(/^\[ */,"",t); sub(/\].*/,"",t); if (t+0 >= u+0) print}' >> kmsg.hits
+grep -a 'soft lockup' s*.log | head -n 2 | cut -c1-160 | while read l; do echo "SOFTLOCKUP-SEEN: $l"; done
+head -n 3 kmsg.hits | cut -c1-160 | while read l; do echo "KMSG: $l"; done
+echo "KMSG_N: $(grep -a -c . kmsg.hits)"
 echo MIG_DONE
 """
 
