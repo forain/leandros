@@ -3746,6 +3746,26 @@ fn bo_exists(handle: u32, open_id: u32) -> bool {
     dumb_lookup(handle).is_some()
 }
 
+/// Byte size of the BO `handle` names for `open_id` (page-rounded allocation
+/// for dumb buffers, the blob size for blobs), or None if it names none. 0 for
+/// a BO with no guest backing.
+fn bo_size(handle: u32, open_id: u32) -> Option<u64> {
+    if let Some(b) = blob_lookup(handle, open_id) { return Some(b.size); }
+    let b = dumb_lookup(handle)?;
+    Some(dumb_token(&b).map_or(0, |(_, sz)| sz))
+}
+
+/// Linux `drm_atomic_plane_check` -> `drm_plane_has_format`: the framebuffer
+/// `fb_id` (when ADDFB2 recorded its fourcc) must be in plane `plane_id`'s table.
+fn fb_fits_plane(plane_id: u32, fb_id: u32) -> bool {
+    let (fourcc, modifier) = {
+        let d = get_drm_device();
+        let g = d.lock();
+        match g.get_framebuffer(DrmObjectId(fb_id)) { Some(f) => (f.fourcc, f.modifier), None => return true }
+    };
+    fourcc == 0 || plane_supports(plane_id, fourcc, modifier)
+}
+
 /// The fence of the work most recently submitted against `handle`, or None if
 /// the handle names no BO this open may reach. `Some(0)` is the meaningful
 /// answer "this BO exists and nothing has ever been submitted against it".
@@ -7497,6 +7517,11 @@ impl DrmDeviceInterface {
         let src_w = plane_data[9];
         let src_h = plane_data[10];
 
+        if let Some(f) = fb_id {
+            if device.get_framebuffer(f).map_or(false, |fb| fb.fourcc != 0 && !plane_supports(plane_id.0, fb.fourcc, fb.modifier)) {
+                return Err(DriverError::InvalidParameter);
+            }
+        }
         let mut atomic_state = AtomicModeSet::begin();
 
         AtomicModeSet::set_plane(
@@ -8922,7 +8947,10 @@ impl DrmDeviceInterface {
                                 return Err(DriverError::InvalidParameter);
                             }
                             PROP_PLANE_CRTC_ID => p.crtc_id = Some(val as u32),
-                            PROP_FB_ID => p.fb_id = Some(val as u32),
+                            PROP_FB_ID => {
+                                if val != 0 && !fb_fits_plane(obj, val as u32) { return Err(DriverError::InvalidParameter); }
+                                p.fb_id = Some(val as u32)
+                            }
                             // SRC_* are 16.16 fixed point.
                             PROP_SRC_X => p.src_x = Some((val >> 16) as u32),
                             PROP_SRC_Y => p.src_y = Some((val >> 16) as u32),
@@ -9710,6 +9738,12 @@ impl DrmDeviceInterface {
         for i in 0..info.num_planes as usize {
             if !bo_exists(cmd2.handles[i], open_id) { return Err(DriverError::NotFound); }
         }
+        // Linux drm_gem_fb_size_check: no plane may reach past its BO.
+        let mut sizes = [0u64; 4];
+        for i in 0..info.num_planes as usize {
+            sizes[i] = bo_size(cmd2.handles[i], open_id).ok_or(DriverError::NotFound)?;
+        }
+        f::fb_size_check(info, &r, &sizes).map_err(|_| DriverError::InvalidParameter)?;
         let mods = cmd2.flags & f::FB_MODIFIERS != 0;
         let req = crate::gpu_kms::KmsFbReq {
             handle: cmd2.handles[0], width: cmd2.width, height: cmd2.height, pitch: cmd2.pitches[0],
@@ -9733,6 +9767,8 @@ impl DrmDeviceInterface {
             fb.pitches[i] = cmd2.pitches[i];
             fb.offsets[i] = cmd2.offsets[i];
         }
+        fb.fourcc = cmd2.pixel_format;
+        fb.modifier = modifier;
         let fb_id = fb.id().0;
         {
             let dev = get_drm_device();

@@ -48,6 +48,14 @@ pub fn is_broadcom_sand(m: u64) -> bool {
     (m >> 56) == MOD_VENDOR_BROADCOM && matches!((m & SAND_VAL_MASK) >> 12, 1..=4)
 }
 
+/// Column width in bytes of a Broadcom SAND modifier (SAND32/64/128/256 = 1..=4).
+pub fn sand_col_width(m: u64) -> Option<u64> {
+    if is_broadcom_sand(m) { Some(16u64 << ((m & SAND_VAL_MASK) >> 12)) } else { None }
+}
+
+/// The column height parameter (lines) of a SAND modifier.
+pub fn sand_param(m: u64) -> u64 { m & 0xfff }
+
 pub const FB_INTERLACED: u32 = 1 << 0;
 pub const FB_MODIFIERS: u32 = 1 << 1;
 
@@ -110,6 +118,34 @@ impl FormatInfo {
         let rows = self.plane_height(height, plane) as u64;
         offset as u64 + rows.saturating_sub(1) * pitch as u64 + self.min_pitch(plane, width)
     }
+}
+
+/// Smallest BO plane `plane` of `r` may sit in. Linear: Linux
+/// `drm_gem_fb_init_with_funcs`, `offset + (rows-1)*pitch + min_pitch`. SAND
+/// (vc4): the plane is `ceil(plane width in bytes / column width)` columns of
+/// one column each: `param` lines (the modifier's column height; the chroma
+/// plane has `param / vsub`) of the column width, or the plane's pitch (the
+/// column height, as `framebuffer_check` treats it) when `param` is 0.
+pub fn plane_min_bo_size(info: &FormatInfo, r: &Fb2, plane: usize) -> u64 {
+    let mods = r.flags & FB_MODIFIERS != 0;
+    if mods {
+        if let Some(cw) = sand_col_width(r.modifier[plane]) {
+            let ncols = (info.min_pitch(plane, r.width) + cw - 1) / cw;
+            let param = sand_param(r.modifier[plane]);
+            let lines = if param != 0 { if plane == 0 { param } else { (param / info.vsub as u64).max(1) } } else { r.pitches[plane] as u64 };
+            return r.offsets[plane] as u64 + ncols * lines * cw;
+        }
+    }
+    info.plane_min_size(plane, r.width, r.height, r.pitches[plane], r.offsets[plane])
+}
+
+/// Linux `drm_gem_fb_size_check`: every plane must fit its BO (`sizes[i]` =
+/// byte size of plane i's GEM object), else -EINVAL.
+pub fn fb_size_check(info: &FormatInfo, r: &Fb2, sizes: &[u64; 4]) -> Result<(), FbErr> {
+    for i in 0..info.num_planes as usize {
+        if plane_min_bo_size(info, r, i) > sizes[i] { return Err(FbErr::Inval); }
+    }
+    Ok(())
 }
 
 /// The ADDFB2 command (`struct drm_mode_fb_cmd2` minus fb_id).

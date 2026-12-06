@@ -141,3 +141,98 @@ fn per_plane_tables_differ() {
     assert_ne!(a, b);
     assert_eq!(decode_in_formats(&b).unwrap(), vec![(AR24, 0)]);
 }
+
+// ---- BO size check (Linux drm_gem_fb_size_check) ----
+
+fn p030(w: u32, h: u32, pitch: u32) -> Fb2 {
+    Fb2 { width: w, height: h, pixel_format: P030, flags: FB_MODIFIERS,
+          handles: [1, 2, 0, 0], pitches: [pitch, pitch, 0, 0], offsets: [0, 0, 0, 0], modifier: [0; 4] }
+}
+
+#[test]
+fn size_nv12_exact_and_off_by_one() {
+    let r = nv12(64, 64);
+    let info = format_info(NV12).unwrap();
+    // plane 0: 64 rows x 64; plane 1: offset 4096 + 31 rows x 64 + 64 bytes
+    assert_eq!(plane_min_bo_size(info, &r, 0), 4096);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 4096 + 31 * 64 + 64);
+    assert_eq!(fb_size_check(info, &r, &[4096, 6144, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[4095, 6144, 0, 0]), Err(FbErr::Inval));
+    assert_eq!(fb_size_check(info, &r, &[4096, 6143, 0, 0]), Err(FbErr::Inval));
+}
+
+#[test]
+fn size_nv12_pitch_larger_than_row() {
+    // The last row only needs the row's bytes, not a full pitch.
+    let mut r = nv12(30, 20);
+    r.pitches = [64, 64, 0, 0];
+    r.offsets = [0, 64 * 20, 0, 0];
+    let info = format_info(NV12).unwrap();
+    assert_eq!(plane_min_bo_size(info, &r, 0), 19 * 64 + 30);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 64 * 20 + 9 * 64 + 30);
+}
+
+#[test]
+fn size_odd_sizes() {
+    // 2x2 NV12: 2 rows of 2, then one row of one 2-byte chroma pair.
+    let mut r = nv12(2, 2);
+    r.pitches = [2, 2, 0, 0];
+    r.offsets = [0, 4, 0, 0];
+    let info = format_info(NV12).unwrap();
+    assert_eq!(plane_min_bo_size(info, &r, 0), 4);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 4 + 2);
+    assert_eq!(fb_size_check(info, &r, &[4, 6, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[4, 5, 0, 0]), Err(FbErr::Inval));
+}
+
+#[test]
+fn size_p030() {
+    // 96 px wide: 32 words of 4 bytes = 128 bytes on plane 0.
+    let r = p030(96, 8, 128);
+    let info = format_info(P030).unwrap();
+    assert_eq!(info.min_pitch(0, 96), 128);
+    assert_eq!(plane_min_bo_size(info, &r, 0), 7 * 128 + 128);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 3 * 128 + info.min_pitch(1, 96));
+    let need0 = plane_min_bo_size(info, &r, 0);
+    let need1 = plane_min_bo_size(info, &r, 1);
+    assert_eq!(fb_size_check(info, &r, &[need0, need1, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[need0 - 1, need1, 0, 0]), Err(FbErr::Inval));
+    assert_eq!(fb_size_check(info, &r, &[need0, need1 - 1, 0, 0]), Err(FbErr::Inval));
+}
+
+#[test]
+fn size_sand128_column_height() {
+    // 256 px wide NV12 = 2 columns of 128 bytes; column height 64 lines.
+    let m = mod_sand128(64);
+    let mut r = nv12(256, 64);
+    r.modifier = [m; 4];
+    r.pitches = [64, 64, 0, 0];
+    r.offsets = [0, 0, 0, 0];
+    let info = format_info(NV12).unwrap();
+    assert_eq!(sand_col_width(m), Some(128));
+    assert_eq!(plane_min_bo_size(info, &r, 0), 2 * 64 * 128);
+    // chroma plane: 256 bytes wide (2 columns), param/vsub = 32 lines
+    assert_eq!(plane_min_bo_size(info, &r, 1), 2 * 32 * 128);
+    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128, 2 * 32 * 128, 0, 0]), Ok(()));
+    assert_eq!(fb_size_check(info, &r, &[2 * 64 * 128 - 1, 2 * 32 * 128, 0, 0]), Err(FbErr::Inval));
+    // A 129-byte-wide plane needs a second column.
+    let mut r2 = r;
+    r2.width = 130;
+    assert_eq!(plane_min_bo_size(info, &r2, 0), 2 * 64 * 128);
+    r2.width = 128;
+    assert_eq!(plane_min_bo_size(info, &r2, 0), 64 * 128);
+    // Offsets add on top.
+    r2.offsets[0] = 4096;
+    assert_eq!(plane_min_bo_size(info, &r2, 0), 4096 + 64 * 128);
+}
+
+#[test]
+fn size_sand_param_zero_uses_pitch() {
+    let mut r = nv12(128, 16);
+    r.modifier = [MOD_SAND128; 4];
+    r.pitches = [48, 24, 0, 0];
+    r.offsets = [0; 4];
+    let info = format_info(NV12).unwrap();
+    assert_eq!(plane_min_bo_size(info, &r, 0), 48 * 128);
+    assert_eq!(plane_min_bo_size(info, &r, 1), 24 * 128);
+}

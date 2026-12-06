@@ -1259,6 +1259,42 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     let mut r = nv12(64); r.handles = [h + 1000, h + 1000, 0, 0];
     if !report(b"FMTS_ADDFB2_UNKNOWN_HANDLE_REFUSED", !try_add(r)) { failures += 1; }
 
+    // Linux drm_gem_fb_size_check: a plane may not reach past its BO. Needs two-plane
+    // framebuffers to exist at all, so with the test table off it only checks refusal.
+    let mut sd = DrmModeCreateDumb::default();
+    sd.width = 16; sd.height = 16; sd.bpp = 32; // one 4 KiB page; NV12 64x64 needs 6 KiB
+    let small_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0 && sd.handle != 0;
+    if small_ok {
+        let mut r = nv12(64); r.handles = [sd.handle, sd.handle, 0, 0];
+        if !report(b"FMTS_ADDFB2_SMALL_BO_REFUSED", !try_add(r)) { failures += 1; }
+        let mut sh = sd.handle;
+        let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut sh as *mut u32);
+    } else { report_skip(b"FMTS_ADDFB2_SMALL_BO_REFUSED"); }
+    // Off-by-one at the end of the 64 KiB BO: plane 1 ends at offset + 31*64 + 64.
+    let mut e = nv12(64); e.offsets[1] = 65536 - 2048;
+    let mut e1 = nv12(64); e1.offsets[1] = 65536 - 2048 + 1;
+    let (ea, eb) = (try_add(e), try_add(e1));
+    if !report(b"FMTS_ADDFB2_BO_END_EXACT_FITS", ea == knob) { failures += 1; }
+    if !report(b"FMTS_ADDFB2_BO_END_PLUS_ONE_REFUSED", !eb) { failures += 1; }
+
+    // Linux drm_atomic_plane_check: (format, modifier) must be in the target plane's table.
+    // The cursor plane never lists NV12, so an atomic commit giving it an NV12 fb is EINVAL.
+    if knob {
+        let mut f = nv12(64);
+        let added = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) == 0 && f.fb_id != 0;
+        if added {
+            let objs = [31u32];
+            let counts = [2u32];
+            let props = [PROP_PLANE_CRTC_ID, PROP_FB_ID];
+            let vals = [DRM_OBJ_CRTC as u64, f.fb_id as u64];
+            let r = c2_atomic(fd, DRM_MODE_ATOMIC_TEST_ONLY, &objs, &counts, &props, &vals);
+            if !report(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED", r != 0 && errno() == EINVAL) { failures += 1; }
+            rmfb(fd, f.fb_id);
+        } else { report_skip(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED"); }
+    } else {
+        report_skip(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED");
+    }
+
     // ordinary XRGB8888 is untouched
     let mut x = DrmModeFbCmd2::default();
     x.width = 128; x.height = 128; x.pixel_format = XR24; x.handles[0] = h; x.pitches[0] = cd.pitch;
