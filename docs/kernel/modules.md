@@ -50,7 +50,7 @@ kmod_rt::module! { name: "virtio_rng", init: init,
 
 ## 3. The kapi export table
 
-The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../../kernel/src/kmod/exports) (one file per group, assembled by `mod.rs`). **It is the only kernel surface a module can reach**; there is no general symbol export as in Linux. The table currently has **`NEXPORTS = 118`** entries. Groups:
+The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../../kernel/src/kmod/exports) (one file per group, assembled by `mod.rs`). **It is the only kernel surface a module can reach**; there is no general symbol export as in Linux. The table is built by the `ksymtab!` macro in `exports/mod.rs`, which counts its own entries at compile time (`NEXPORTS`, 222 today; there is no hand-kept count to bump). Groups:
 
 | Group | File | Contents |
 |---|---|---|
@@ -64,7 +64,8 @@ The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../.
 | USB | `usbfn.rs` | interrupt pipes (`usb_intr_open/poll/out/close`), bulk pipes (`usb_bulk_*`), control and isochronous transfers, class registry (19 `usb_*` entries in all) |
 | HCI / Bluetooth | `hci.rs` | HCI transport registration plus `usb_bt_open/poll/send/close` |
 | V4L2 / UVC | `v4l2.rs` | camera ops table, frame delivery |
-| DRM | `drm.rs` | `KDrmOps`, offset, fence and syncobj exports (the class API; no GPU module uses it yet) |
+| DRM | `drm.rs` | `KDrmOps`, offset, fence and syncobj exports, `kapi_kms_register`/`kapi_drm_register`, `kapi_kms_register_fake_hpd` (the class API; used by `i915` and `nvidia`) |
+| NVIDIA | `nvrm.rs` | owner-checked work queues, scanout hold, GPU hooks, `kapi_nv_bringup`, `nvrm_state` (gated to the module named `nvidia`) |
 
 **Registration kinds.** Anything a module hands to the kernel is recorded against its owner id with a `RegKind` ([lib/kmod-abi](../../lib/kmod-abi/src/lib.rs)): `KTHREAD`, `NETDEV`, `HWRNG`, `USB_CLASS`, `V4L2`, `IRQ`, `PCI`, `TICK`, `PM`, `SND`, `BLK`, `INPUT`, `DRM`. `RegKind` is a newtype over `u16`, not an `enum`, so an out-of-range value from a buggy module is an error, not undefined behaviour. **Per-owner release:** if a module's `init` fails, the loader walks that owner's registrations (callbacks, IRQs, tick and PM hooks, devices) and removes them before the slot is freed, so a failed load leaves no dangling function pointer into freed pages. This was a review requirement of the wave and has a ktest for every callback kind.
 
@@ -120,6 +121,8 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `E1000E` | `e1000e` | netdev, irq, wait, pm |
 | `ENA` | `ena` | netdev, MSI-X, pm; PCI 1d0f:ec20/ec21/0ec2/1ec2 |
 | `R8169` | `r8169` | netdev, MSI, firmware request, pm; PCI 10ec:8168/8161/8136/8169/8167 |
+| `I915` | `i915` | DRM/KMS tables, backlight, pm; PCI alias `8086:* class 030000` |
+| `NVIDIA` | `nvidia` | DRM/KMS and GPU uapi backends, PCI alias `10de:* class 03xxxx`; x86_64, default `n` |
 | `USB_VIDEO_CLASS` | `uvc` | v4l2 camera, USB ctrl/isoch pipes |
 | `NVME` | `nvme` | block kapi, in BOOT |
 | `VIRTIO_BLK` | `virtio-blk` | block kapi, first in BOOT |
@@ -130,9 +133,13 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `BT` | `bt` | HCI over USB (Intel), `usb_bt_*` pipes |
 | `SDHCI` | `sdhci` | SD/eMMC host, block kapi, `of:` aliases `brcm,bcm2712-sdhci` and `brcm,bcm2711-emmc2`, in BOOT; fixed 256 GiB capacity (no C_SIZE) |
 
-**Y-only (bool) drivers:** `VIRTIO_GPU`, `R8169`, `I915`, plus the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). Several already have reserved SLOTS entries (i915, virtio_gpu, r8169) but **no module crate**, so they cannot be set to `m`. The DRM class kapi (`KDrmOps`) is merged; i915 is the intended first user but first needs a `kenv` seam over its direct kernel dependencies. `VIRTIO_GPU` and `V3D` were deliberately kept `bool`.
+**Y-only (bool) drivers:** `VIRTIO_GPU` and the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). `VIRTIO_GPU` has a reserved SLOTS entry but no module crate; `RPI_HEVC` is a `bool` that defaults to `n`.
 
-**`NVIDIA` stays `bool` (analysis, lane kmodnv 2026-11-29; nothing built).** `drivers/nvidia` (nvidia-rm, ~12k lines) plus `libnvrm.a` (OpenRM + glue, ~14 MB archive, ~9 MB text, 350 undefined symbols the Rust side must supply) can be linked at a slot (`-mcmodel=kernel -fno-pic -msoft-float`, no SSE, so no loader relocation work; it would need ~40 slots, e.g. a new SLOTS line, plus a `kmod-build.sh` hook to add extra archives to the lld line). The blocker is the kernel surface it uses directly (`sched::{kthread, workqueue, ksync, irqctx, uaccess, nvrm_state, hrtimer}`, `mm::{kva, buddy, pageref}`, `drivers::{gpu_uapi, gpu_kms, drm_device_interface, drm_offset, framebuffer, pci, firmware}`): none of it is behind kapi yet, the module dependency guard forbids `sched`/`mm`/`drivers`, and `gpu_uapi::UapiBackend` / `gpu_kms::KmsBackend` are Rust-ABI function tables registered once with no unregister. Prerequisites: kapi (C-ABI, owner-checked) for those calls and for backend/KMS/mmap-pin registration with unload teardown, an `nvrm_state`/boot-probe seam (`nvidia_rm::init` runs from `kernel/src/init.rs` and `power.rs` calls `kexec_unload`), and a `kenv` seam as for i915. Until then use `CONFIG_NVIDIA=y` (`build-all.sh --nvidia`); `configs/x86_64_defconfig` and the laptop/Pi defconfigs keep `NVIDIA=n` (OpenRM fetch+build is not part of the default build).
+**`I915` (tristate).** `modules/i915` compiles the same `drivers/src/i915/mod.rs` as the built-in over a module-side `kenv`. The KMS and DRM uapi tables the driver registers are handed to the kernel as `extern "C"` tables (`kapi_kms_register`, `kapi_drm_register`), the backlight and power hooks go through `kapi_backlight_register` and `kapi_pm_register2`, and the DRM/KMS shims live in the shared `lib/kmod-gpu` crate (driver-specific uapi calls behind `set_hooks`), which `nvidia` reuses. Those tables cannot be unregistered, so the module is permanent once anything is registered: `init` returns -19 only before the first registration (`i915.off=1`, no Intel display function, a function the driver does not know), then always 0. It autoloads by the PCI alias `8086:* class 030000`.
+
+**`VIRTIO_BLK` and `VIRTIO_KEYBOARD`** also build as modules (kmodcrates), which needed the `kapi_softlockup_touch` export and shims for `preempt_enable`, `note_virtio_node` and `IoMutex::lock` in `kmod-kapi`.
+
+**`NVIDIA` is a tristate** since the six-step NVIDIA lane (seam, hooks, kapi, shared GPU shims, build, module); see [NVIDIA (OpenRM) as nvidia.kmod](#nvidia-openrm-as-nvidiakmod) below. The earlier analysis (why it stayed `bool`: OpenRM calling `sched`/`mm`/`drivers` internals and Rust-ABI backend tables with no unregister) is what the seam work answered: `drivers/nvidia` now reaches the kernel only through `crate::kenv` (`scripts/nvidia/seamcheck.sh` proves it), late-start and kexec-unload registries (`drivers::gpu_hooks`) replace direct calls, and the module is unloadable only while no GPU registered DRM/KMS.
 
 **`V3D` (tristate, Pi 5 only):** `modules/v3d` includes `drivers/src/v3d/*` (power, MMU, queue, IRQ, selftests, ioctl ops). Core DRM keeps the BO table, VA allocator, PRIME and syncobjs and reaches the driver through the `KV3dOps` table (`drivers/src/v3d_class.rs`); the module registers it with `kapi_v3d_register`, claims `of brcm,2712-v3d`, and gets the SPI, MMIO, mailbox and queue-wait services from `kapi_*` (`kapi_irq_request_spi`, `kapi_irq_line_state`, `kapi_v3d_queue_wait`, `kapi_v3d_bo_hold/_fence`). The scanout sink (`v3d_scanout`) stays in the kernel in all three modes. `=y` links the driver in and registers the same table statically; `=n` leaves the stub path (no `v3d_real`, no `ClQueue` in the kernel). The module is permanently resident (`RegKind::V3D` is busy forever), so `kmodctl unload v3d` refuses; `modules.blacklist=v3d` plus a late `kmodctl load v3d` brings card0 up after boot. Success shows `[v3d] mmu irq mode=irq` (`poll` means the SPI export is wrong) and `/proc/modules` lists `v3d Live`.
 
@@ -145,7 +152,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 - **Tied to one kernel build.** Build-id lock and addresses linked into the image (section 2). You cannot copy a `.kmod` from another kernel, or update the kernel and keep the old initrd.
 - **Slot limits.** A module must fit its SLOTS allocation (e.g. 8 x 256 KiB for nvme). Growing a driver may mean a new SLOTS line (check the file's "next free" comment).
-- **Only the kapi is reachable.** A driver that needs a kernel facility not in the 212 exports needs a new export, and an exported function becomes ABI the module crates compile against (`KMOD_ABI_VERSION = 1`).
+- **Only the kapi is reachable.** A driver that needs a kernel facility not in the exports needs a new export, and an exported function becomes ABI the module crates compile against (`KMOD_ABI_VERSION = 2`).
 - **Unload only with an `exit`.** A module without one (see "Unloading modules") cannot be removed; a module that registered a thread, IRQ or device cannot be torn down safely. A failed `init` is the only path that releases a slot. For example, with a radio present the iwlwifi radio thread pins the module, so unloading it would only ever be clean with no device.
 - **Crash-time and boot-critical paths stay in the kernel.** Panic output, the persistent kernel log, kexec's device quiesce, and the console cannot depend on a loadable driver. Where such a hook is needed from a module (shutdown, suspend, kexec quiesce), it is registered through the kapi power-management table and ordered by phase.
 - **Per-driver reductions**, to keep the first versions simple:
@@ -196,7 +203,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 All of this is in the regression/ktest tooling, none on real hardware:
 
-- **`ktest=kmodkapi`** ([kernel/src/ktest.rs](../../kernel/src/ktest.rs)) exercises the 212 exports and per-callback-kind failed-init release, on both arches.
+- **`ktest=kmodkapi`** ([kernel/src/ktest.rs](../../kernel/src/ktest.rs)) exercises the exports and per-callback-kind failed-init release, on both arches.
 - **`scripts/kmod/selftest.sh <arch>`** is the module pipeline self-test; **`scripts/kmod/autoloadtest.sh <mod>`** builds a kernel with that driver `=m` and asserts the device works through alias autoload, and that blacklisting it removes the device. Cases: e1000e, virtio_rng, virtio_net (via `nettest`), virtio_keyboard, virtio_snd, hda, iwlwifi, usb_hid, bt, virtio_blk/nvme (negative cases), and `of`.
 - **`scripts/kmod/rootmodtest.sh <nvme|usb_storage|sdhci>`** (bus chosen by `LEANDROS_ROOTFS_BUS`) builds a kernel with that storage driver `=m`, boots with the root on that bus and asserts the root mounts through the initrd module path. aarch64 results: nvme PASS, usb_storage PASS, sdhci PASS (`-M raspi4b`). `sdhci` is aarch64 only. The sdhci module reports a fixed 256 GiB capacity because it does not decode C_SIZE, so other card sizes are not reported correctly.
 - **`kmodsuitetest.py`** (in the default regress list) makes a private `=m` variant of the tree and, in a QEMU guest with an extra NVMe disk, runs real `kmodctl` load/unload cycles: virtio_net three times (eth0 gone after `rmmod`, back after load, DHCP and a gateway ping each time), nvme (read a known block, `rmmod` refused while an fd is open, accepted after close, three cycles), and load-only smoke for iwlwifi, brcmf and sdhci; the console log must show no panic, oops, data abort or Zombie. These five drivers build as modules again since lane kmodport added the kapi exports they needed (irq free, MSI-X disable with owner checks, `kdiag`, DMA cache, `ksync`, park/poll points) and a Pi 5 SD-only pin ABI (`kapi_pi5_pins`: SD power and 1.8 V requests follow the built-in driver's policy; the kernel whitelist covers the SD lines only).
@@ -209,7 +216,7 @@ All of this is in the regression/ktest tooling, none on real hardware:
 1. Make the Kconfig symbol `tristate` in [drivers/Kconfig](../../drivers/Kconfig) (default `y`) and add a stub in `drivers/src/stubs/` with the entry points other code calls.
 2. Put the driver behind a `kenv` seam so no `use crate::...` reaches past it.
 3. Add `modules/<dash-name>/` (a `staticlib`, `kmod_rt::module!`, the driver via `#[path]`, `kenv` re-exporting `kmod_kapi`) and a [modules/SLOTS](../../modules/SLOTS) line (underscore name, first slot, count; keep slots clear of 1022-1023).
-4. Add any missing `kapi_*` exports in `kernel/src/kmod/exports/` (and bump `NEXPORTS`), with a `RegKind` if a new registration needs per-owner release.
+4. Add any missing `kapi_*` exports in `kernel/src/kmod/exports/` (add the `sym!` line to the `ksymtab!` list; `NEXPORTS` follows by itself), with a `RegKind` if a new registration needs per-owner release.
 5. Declare the device ids in the `module!` macro so `modules.alias` is generated; if the module must exist before root, add its name to [modules/BOOT](../../modules/BOOT).
 6. Build with the symbol `=m` for both architectures; read the `kmodpost:` guard messages if the build fails.
 7. Add an `autoloadtest.sh` case and, if relevant, extend `kmodkapi`; run `bidcheck.py`.
