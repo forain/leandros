@@ -815,7 +815,7 @@ build_bottom() {
     (
         cd "$bottom_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release
     )
 
 }
@@ -854,7 +854,7 @@ build_coreutils() {
         env "$cc_var=$TOOLS_DIR/cc-$arch-musl.sh" \
             "$ar_var=$TOOLS_DIR/ar-musl.sh" \
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build --target "$target_triple" --release \
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
             --no-default-features --features feat_os_unix_musl
     )
 }
@@ -898,7 +898,7 @@ build_brush() {
     (
         cd "$brush_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build -p brush-shell --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release
     )
 }
 
@@ -1143,7 +1143,7 @@ build_disktester() {
     (
         cd "$disks_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build -p disktester --target "$target_triple" --release --locked
+        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked
     )
 }
 
