@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 use crate::partscan::{self, PartType, PartUuid, Table};
 use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
@@ -762,6 +762,21 @@ pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
         Some(lba) => e.dev.read_sectors(lba, buf).is_ok(),
         None => false,
     }
+}
+
+/// Read several `(byte_off, buf)` ranges of entry `idx` with all of them in flight at once on
+/// a device that supports it (NVMe); true when every range was read.
+pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
+    let _io = io_enter();
+    let e = match get(idx) { Some(e) => e, None => return false };
+    let mut b: alloc::vec::Vec<BlkReq<'_>> = alloc::vec::Vec::with_capacity(reqs.len());
+    for (off, buf) in reqs.iter_mut() {
+        match raw_locate(&e, *off, buf.len()) {
+            Some(lba) => b.push(BlkReq { write: false, lba, buf: &mut **buf }),
+            None => return false,
+        }
+    }
+    e.dev.submit_batch(&mut b).iter().all(|r| r.is_ok())
 }
 
 /// Write `buf` at `byte_off` within entry `idx`. `panic_path` selects the

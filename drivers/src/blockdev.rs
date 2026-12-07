@@ -29,6 +29,18 @@ pub trait BlockDevice: Send + Sync {
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         self.write_sectors(lba, buf)
     }
+    /// Write that is on stable media when it returns (Force Unit Access): shorthand for
+    /// `write_sectors_flags(.., WRITE_FUA)`.
+    fn write_sectors_fua(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
+        self.write_sectors_flags(lba, buf, WRITE_FUA)
+    }
+    /// Run several requests; a device that can keep many in flight queues them all at
+    /// once and the completions come back in any order. The order of the requests among
+    /// themselves is unspecified (like a Linux block plug); the default runs them one by
+    /// one. One result per request.
+    fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> alloc::vec::Vec<Result<(), BlkErr>> {
+        reqs.iter_mut().map(|r| if r.write { self.write_sectors(r.lba, r.buf) } else { self.read_sectors(r.lba, r.buf) }).collect()
+    }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
     /// COMPLETED (its `write_sectors` returned) before `flush` was called is
@@ -80,6 +92,13 @@ pub trait BlockDevice: Send + Sync {
 pub const WRITE_FUA: u32 = 1;
 /// `write_sectors_flags`: all previously completed writes are durable first.
 pub const WRITE_PREFLUSH: u32 = 2;
+/// One request of [`BlockDevice::submit_batch`]: `buf` is read into (`write == false`) or
+/// written from; its length is a non-zero multiple of the sector size.
+pub struct BlkReq<'a> {
+    pub write: bool,
+    pub lba: u64,
+    pub buf: &'a mut [u8],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlkErr {

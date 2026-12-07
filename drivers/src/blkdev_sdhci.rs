@@ -37,7 +37,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 
 const PATHS: [&str; 8] = [

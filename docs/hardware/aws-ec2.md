@@ -96,13 +96,32 @@ QEMU TCG only) the same code takes the vectors as LPIs, subject to the driver's 
 of the driver (`drivers/ena-tests`: vector assignment, unmask doorbells, completion-driven wakeups,
 10k-frame loopback without a lost wakeup, both fallbacks, reset recovery).
 
-**NVMe interrupts.** The NVMe driver also supports one MSI-X vector (admin + I/O CQ) on x86_64. It
-is opt-in with `nvme.msix=1` (polling stays the default: on QEMU, with and without an IOPS
-throttle, the interrupt path used no less CPU than the polled slices; real EBS latency is unmeasured). The first 200 us of a command still spin; after that a
-sleeping waiter parks until the interrupt, with a 2 ms safety wake that re-checks the CQ so a lost
-interrupt cannot hang I/O. The boot log shows `MSI-X vector 0 -> IDT vector ...` and the power-off
-statistics print `MSI-X interrupts since boot`. Test: `python3 .claude/skills/run-leandros/nvmemsixtest.py`
-(QEMU `-device nvme`, x86_64).
+**NVMe queueing and interrupts.** The NVMe driver (`drivers/src/nvme.rs`) keeps many commands in flight.
+Every controller gets up to four I/O queue pairs (`nvme.queues=N`), as many as it offers; a request runs
+on the queue of the CPU it was made on. Each queue has 32 command slots: the slot index is the command
+id, each slot owns a 64 KiB bounce buffer and its PRP list, and a completion table is filled by whoever
+reaps the CQ first (a waiting thread, or the MSI-X handler), so commands finish in any order. A request
+larger than 64 KiB splits into commands that are queued together under one doorbell; `submit_batch`
+(trait `BlockDevice`, `blkdev::raw_read_batch`) queues several requests the same way. Queue-full is
+backpressure: a thread with no free slot parks until one frees. Completion is interrupt-driven wherever
+the platform has MSI-X (x86_64, and aarch64 with the GICv3 ITS): vector 0 serves the admin queue, vectors
+1.. the I/O CQs (they share when the table is small); the first 200 us of a command still spin, a
+sleeping waiter parks on its own slot, and a 2 ms safety wake re-checks the CQ so a lost interrupt cannot
+hang I/O. `nvme.msix=0` forces polling (the fallback when there is no MSI-X). `nvme.serial=1` goes back to
+one request at a time per controller (A/B baseline, escape hatch).
+
+Correctness: a Flush is queued after every write the caller already saw complete (a write in flight
+on another queue is unordered, as on Linux); `write_sectors_fua` sets Force Unit Access when the
+controller has a volatile write cache. A command that gets no completion for the I/O timeout (30 s,
+300 s on Amazon) is aborted with the NVMe Abort command; if it still does not complete within 10 s, or
+the controller reports a fatal status, the controller is reset: new commands wait, CC.EN drops, every
+command in flight is thrown away and its owner resubmits it after the queues are re-created (three
+resets per command, then EIO). The boot log shows `N I/O queue pair(s) created` and the power-off
+statistics print `most commands in flight on a queue`, per-queue interrupt counts and the number of
+resets. Tests: `python3 .claude/skills/run-leandros/nvmeqtest.py` (QEMU `-device nvme`, both arches:
+tagged parallel verify, IOPS at 1/4/16 threads with the serial and polled variants, and a
+timeout/abort/reset-with-I/O-in-flight boot on a 2-IOPS disk; `userland/nvmebench` is the in-guest
+fio-like tool, `nvmebench DEV -t 16 -m read`); `nvmemsixtest.py` still covers the interrupt path.
 
 **Caveat: unproven on real hardware.** There is no QEMU ENA model. The register, admin command,
 descriptor and LLQ entry layouts (including the meta descriptor, the header-length field and the
