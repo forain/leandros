@@ -7073,7 +7073,8 @@ pub fn handle_page_fault(addr: usize, is_write: bool) -> bool {
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
     let r = page_fault(addr, is_write, false);
-    sysacct::note_ns(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0));
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
+                       1 + mm::vmm::fault_extra() as u64);
     r
 }
 
@@ -7163,9 +7164,10 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
         mm::vmm::FaultPlan::Done(f) => {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
+                let n = 1 + mm::vmm::fault_extra() as u64;
                 let _ = with_current_slot(|s| {
-                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(1, Ordering::Relaxed); } }
-                    s.minflt.fetch_add(1, Ordering::Relaxed)
+                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
+                    s.minflt.fetch_add(n, Ordering::Relaxed)
                 });
             }
             unsafe { unlock_address_space(as_ptr); }

@@ -456,6 +456,17 @@ pub fn file_release(file_cap: usize) {
 
 /// Pages a file-backed fault reads ahead in one go (64 KiB).
 const FAULT_AROUND_PAGES: usize = 16;
+/// Pages a batched anonymous fault mapped beyond the faulting one, per CPU:
+/// set by [`AddressSpace::plan_user_page_fault`] (0 at its entry), read by the
+/// fault entry to count minor faults per page mapped (the fault counters and
+/// `rusage` keep meaning "pages first touched", as before the batching).
+static FAULT_EXTRA: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+extern "C" { fn arch_cpu_id() -> usize; }
+/// Extra pages the fault just handled on this CPU mapped (see `FAULT_EXTRA`).
+pub fn fault_extra() -> usize {
+    let c = unsafe { arch_cpu_id() };
+    if c < 64 { FAULT_EXTRA[c].load(Ordering::Relaxed) } else { 0 }
+}
 /// Anonymous fault-around window (pages) for sequential first touches.
 const ANON_AROUND: usize = 64;
 
@@ -1303,6 +1314,10 @@ impl AddressSpace {
     pub fn plan_user_page_fault(&mut self, fault_va: usize, is_write: bool) -> FaultPlan {
         let page_va = fault_va & !(PAGE_SIZE - 1);
         let page_table_root = self.page_table_root;
+        {
+            let c = unsafe { arch_cpu_id() };
+            if c < 64 { FAULT_EXTRA[c].store(0, Ordering::Relaxed); }
+        }
 
         // Find the VMA that covers the faulting address.
         let region = match self.regions.iter_mut().filter_map(|r| r.as_mut()).find(
@@ -1575,6 +1590,10 @@ impl AddressSpace {
                     if done == 0 { return FaultPlan::Done(Fault::Segv); }
                     region.lazy_pages.set_run(page_idx, blk, done);
                     region.lazy_count += done;
+                    {
+                        let c = unsafe { arch_cpu_id() };
+                        if c < 64 { FAULT_EXTRA[c].store(done - 1, Ordering::Relaxed); }
+                    }
                     return FaultPlan::Done(Fault::Handled);
                 }
                 order -= 1;
