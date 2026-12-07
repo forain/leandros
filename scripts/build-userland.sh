@@ -104,6 +104,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/privtest" userland/privtest/privtest.c
     # memcpybench-musl: memcpybench built against the static musl (Alpine musl mem*), to compare with the libc/musl-dynamic mem* (lane relibcmem).
     "$CCT" -O2 -fno-builtin -s -o "${OUT}/memcpybench-musl" userland/memcpybench-c/memcpybench.c
+    # sysbench: null-syscall (getppid) ns/call, median of 5 (lane a64ret).
+    "$CCT" -O2 -s -o "${OUT}/sysbench" userland/sysbench-c/sysbench.c
     # nettest: same idea (ICMP/UDP/TCP basics, checked against a host kernel).
     echo "[userland] Building nettest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c

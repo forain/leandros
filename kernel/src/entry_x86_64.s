@@ -280,6 +280,14 @@ _start_common:
     // ── Set up stack ─────────────────────────────────────────────────────────
     lea rsp, [rip + EARLY_STACK + 0x10000]
 
+    // BSP per-CPU base: GS_BASE = LEANDROS_PERCPU[0] (cpu index 0 at gs:[16], zero
+    // from the BSS clear), so arch_cpu_id() is valid from the first Rust call.
+    lea rax, [rip + LEANDROS_PERCPU]
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xC0000101
+    wrmsr
+
     // Limine/PVH detection
     // Record the protocol (MB2 / MB1 / "PVH!" tag / other) for kernel_main.
     mov dword ptr [rip + BOOT_PROTO], r8d

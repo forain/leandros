@@ -399,8 +399,10 @@ static void sysstat_whole(void) {
     const char *n = "sysstat_whole";
     size_t cap = 16 << 20;
     char *buf = malloc(cap + 1);
+    /* The per-syscall census is opt-in: the first read arms it, the second sees our rows. */
     ssize_t len = read_whole("/proc/sysstat", buf, cap);
     if (len == -1) { free(buf); skip(n, "(no /proc/sysstat: not LeandrOS)"); return; }
+    len = read_whole("/proc/sysstat", buf, cap);
     struct stat sst;
     if (access("/proc/sysstat", F_OK) != 0) { fail(n, "access F_OK: %s", strerror(errno)); free(buf); return; }
     if (access("/proc/sysstat", R_OK) != 0) { fail(n, "access R_OK: %s", strerror(errno)); free(buf); return; }
