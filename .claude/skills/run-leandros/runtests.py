@@ -354,6 +354,12 @@ SUITES = {
     "job": ["/bin/jobtest"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
+    # lane x86exit: sysretq syscall exit (x86_64; fine on aarch64 too, the sysret-edge case is x86-only). Run once with
+    # and once with `--cmdline x86.sysret=0` to compare; "x86exitnull" is the getppid ns bench alone.
+    "x86exit": ["/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/sigtest", "/bin/sigtest2",
+                "/bin/forktest", "/bin/exectest", "/bin/pthreadtest", "/bin/futextest", "/bin/smpwaketest",
+                "/bin/kexectest", "/bin/suspendtest"],
+    "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
     # lane faultvma: an unhandled user fault's kill line names pid/comm/VMA (dmesg).

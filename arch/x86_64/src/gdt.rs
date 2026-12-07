@@ -4,14 +4,14 @@
 //!   0x00  null
 //!   0x08  kernel code64  DPL 0   ← STAR[47:32] = 0x08 (SYSCALL sets CS=0x08)
 //!   0x10  kernel data    DPL 0   ← SYSCALL sets SS = 0x08+8 = 0x10
-//!   0x18  user data      DPL 3   ← SYSRET sets SS = STAR[63:48]+8 = 0x10+8
-//!   0x20  user code64    DPL 3   ← SYSRET sets CS = STAR[63:48]+16 = 0x10+16
+//!   0x18  user data      DPL 3   ← SYSRET sets SS = STAR[63:48]+8 = 0x13+8
+//!   0x20  user code64    DPL 3   ← SYSRET sets CS = STAR[63:48]+16 = 0x13+16
 //!   0x28  TSS low                ← 16-byte TSS descriptor (two consecutive slots)
 //!   0x30  TSS high
 //!
-//! STAR MSR: bits[47:32] = 0x08, bits[63:48] = 0x10
+//! STAR MSR: bits[47:32] = 0x08, bits[63:48] = 0x13 (RPL 3 included)
 //!   → SYSCALL: CS=0x08, SS=0x10
-//!   → SYSRET64: SS=0x18|3, CS=0x20|3
+//!   → SYSRET64: SS=0x13+8=0x1B, CS=0x13+16=0x23 (user data 0x18|3, user code64 0x20|3)
 
 use core::mem::size_of;
 
