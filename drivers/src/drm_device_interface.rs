@@ -4846,6 +4846,19 @@ pub fn syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> Res
     Ok(())
 }
 
+/// Mint a syncobj owned by `open_id` (`drm_syncobj_create` + `drm_syncobj_get_handle`), holding
+/// the signalled fence when `signaled`, else the NULL fence. Handles are never reused in a boot.
+pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
+    let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
+    if handle == 0 { return None; }
+    SYNCOBJS.lock().insert(handle, SyncObj {
+        owner: open_id,
+        payload: if signaled { Payload::signaled() } else { Payload::null() },
+        refs: 1,
+    });
+    Some(handle)
+}
+
 /// Block on a whole `syncobj_core::Fence` (an EXECBUFFER FENCE_FD_IN
 /// in-fence); same contract as [`wait_fences`].
 pub fn wait_fence_obj(f: &Fence, deadline_ns: u64) -> Result<(), DriverError> {

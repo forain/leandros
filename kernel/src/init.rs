@@ -370,6 +370,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     }
     crate::kmod::exports::set_boot_fb(boot_info.framebuffer_base, boot_info.framebuffer_width, boot_info.framebuffer_height, boot_info.framebuffer_pitch_bytes() as u32);
     drivers::i915::run(&drivers::i915::BootEnv { fb_phys: boot_info.framebuffer_base, fb_width: boot_info.framebuffer_width, fb_height: boot_info.framebuffer_height, fb_pitch: boot_info.framebuffer_pitch_bytes() as u32 }); // Intel Gen9 GPU probe (+ `i915.*` bring-up)
+    drivers::amdgpu::run(); // `amdgpu.fake=1`: the fake amdgpu UAPI node (QEMU testing)
     #[cfg(target_arch = "aarch64")] arch_aarch64::exception::SERROR_ERRREC.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "serror.errrec=1")), core::sync::atomic::Ordering::Relaxed);
     // V3D probe (opt-in v3d.probe=1), bracketed by SError checkpoints: one before, so an
     // abort left by an earlier probe is not pinned on V3D, and the probe's own after

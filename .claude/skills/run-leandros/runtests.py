@@ -11,7 +11,7 @@ Options:
   --virgl / --venus        same as --gpu virgl / --gpu venus
   --cmdline "ARGS"         boot a copy of the image with this kernel command line
                            (scripts/set-image-cmdline.sh; suite i915crtc2 = two-CRTC stub pipe; suite i915fake implies
-                           "i915.fake=2 i915.kms=1")
+                           "i915.fake=2 i915.kms=1"; suite amdfake implies "amdgpu.fake=1")
   --suite NAME             add a named list of commands (repeatable):
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
@@ -774,6 +774,9 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
+    # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
+    "amdfake": ["/bin/amdfaketest"],
     # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
     # atomic/legacy round trips (lane vrrcore).
     "vrr": ["/bin/drmsmoke --vrr"],
@@ -1514,6 +1517,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
+    if "amdfake" in suites and cmdline is None:
+        cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
     if "i915multi" in suites and cmdline is None:
