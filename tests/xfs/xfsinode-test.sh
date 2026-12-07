@@ -60,7 +60,10 @@ runcase() { # seed base vt k mode tag
   img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"
   [ "$vt" = sparse ] && export XFSINODE_SCEN=sparse
   [ "$vt" = tiny ] && export XFSINODE_SCEN=tiny
-  "$T/xfsinode" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>&1 || { echo "ERR $tag crash-gen" >> "$OUT"; return; }
+  "$T/xfsinode" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || {
+    # the allocator's own post-commit structure check refusing a broken variant is a verdict
+    if grep -q -E 'ialloc: Corrupt\(|Check\(' "$W/$tag.err"; then echo "FAIL-selfcheck $tag allocator self-check: $(grep -m1 -A1 panicked "$W/$tag.err" | tail -1 | cut -c1-120)" >> "$OUT"
+    else echo "ERR $tag crash-gen: $(grep -m1 -E 'panicked|error' "$W/$tag.err" | cut -c1-160)" >> "$OUT"; fi; return; }
   ours="$("$T/xfsinode" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
@@ -126,8 +129,19 @@ for sc in clean sparse tiny; do
 done
 echo "inode crash matrix: Linux replays ours, repair -n clean, counters == xfs_db $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/4"
 if [ "${XFSINODE_BREAK_CHECK:-0}" = 1 ] && [ -z "${XFSINODE_BREAK:-}" ]; then
+  # Each deliberately broken allocator must fail with ITS expected class (first word of the result
+  # line) and with no other class: a generator crash (ERR), a build, sudo or loop failure is not
+  # "caught". 1 stale finobt and 4 agi freecount: the allocator's own structure check refuses (FAIL-selfcheck);
+  # 2 no icreate: Linux refuses the log; 3 unlinked pointer not logged: Linux refuses or the allocated set
+  # differs; 5 no bigtime/nrext64: our reader or the Linux mount of the clean image. The nested run's own results file is what is judged, never its exit status.
+  declare -A BREAKEXP=( [1]='FAIL-selfcheck' [2]='FAIL' [3]='FAIL|FAIL-linux' [4]='FAIL-selfcheck' [5]='FAIL-ours|FAIL-notclean-mount' )
   for b in 1 2 3 4 5; do
-    if XFSINODE_BREAK=$b XFS_WORK="$W/break$b" SWEEP_K=6 XFSINODE_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >/dev/null 2>&1; then echo "break $b: NOT CAUGHT"; touch "$W/not-caught"; else echo "break $b: caught"; fi
+    bw="$W/break$b"; XFSINODE_BREAK=$b XFS_WORK="$bw" OUT="$bw/results.txt" SWEEP_K=6 XFSINODE_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >"$W/break$b.log" 2>&1
+    exp="${BREAKEXP[$b]}"; r="$bw/results.txt"
+    good=$(grep -c -E "^($exp)[ ]" "$r" 2>/dev/null || echo 0)
+    other=$(grep -E '^(FAIL|ERR)' "$r" 2>/dev/null | grep -v -E "^($exp)[ ]" | head -2 | cut -c1-200)
+    echo "break $b: expected $exp: $good cases; classes: $(awk '{print $1}' "$r" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
+    if [ "$good" -eq 0 ] || [ -n "$other" ]; then echo "break $b: NOT CAUGHT AS EXPECTED ${other:+(other class: $other)}"; touch "$W/not-caught"; fi
   done
   [ ! -e "$W/not-caught" ] || exit 1
 fi

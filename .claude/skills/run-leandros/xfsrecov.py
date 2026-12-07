@@ -15,6 +15,17 @@ The image set comes from $XFSRECOV_IMG (default ./xfsrecov-img, made by recovimg
 needs sudo for loop mounts of copies and the Linux xfs tools). Images share uuids, so the guest
 picks each one by its position among the XFS disks (XFSRO_NTH).
 
+Checks beyond the tree compare (lane xfsharden):
+  * the image set must hold XFSRECOV_MIN (default 11) images; recovimg.sh drops images silently
+    (log not dirty, oracle failed) and a thin set must fail, not pass;
+  * the console must show the in-memory replay line once more after EACH image's run;
+  * parent pointers (not visible through the VFS) are compared on the host: `xlog pptrs` reads them
+    from our in-memory replay of each image and must list exactly what Linux's replayed copy
+    reports (oracle pptrs.txt); at least one pointer must have been compared in total;
+  * negative control: every image is mounted again with the mount option `norecovery`
+    (XFSRO_DATA) and the tree compare must then FAIL on every image, with the mount itself
+    succeeding: an image whose replay changes nothing visible proves nothing.
+
 Usage: LEANDROS_RUN_ID=<lane> python3 xfsrecov.py [aarch64|x86_64]
 """
 import glob, hashlib, os, re, shutil, subprocess, sys
@@ -71,18 +82,49 @@ def main():
                   if os.path.exists(f"{src}/{os.path.basename(d)[7:]}.img"))
     if not IMGS:
         print("FAIL xfsrecov: no dirty images"); return 1
+    need = int(os.environ.get("XFSRECOV_MIN", "11"))
+    if len(IMGS) < need:
+        print(f"FAIL xfsrecov: only {len(IMGS)} images ({' '.join(IMGS)}), need {need} (recovimg.sh dropped some)"); return 1
+    # parent pointers: host-side compare of our in-memory replay with the oracle's listing
+    host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout
+    host = re.search(r"^host: (.*)$", host, re.M).group(1)
+    xlog = os.path.join(REPO, "target", host, "release", "examples", "xlog")
+    subprocess.run(["cargo", "build", "-p", "xfs-log", "--example", "xlog", "--release", "--target", host, "-q"], cwd=REPO, check=True)
+    npp, ppbad = 0, False
+    for n in IMGS:
+        pp = f"{src}/oracle-{n}/pptrs.txt"
+        if not os.path.exists(pp):
+            print(f"FAIL xfsrecov pptrs {n}: oracle has no pptrs.txt"); ppbad = True; continue
+        r = subprocess.run([xlog, "pptrs", f"{src}/{n}.img", pp], capture_output=True, text=True)
+        m = re.search(r"PPTRS paths (\d+) pointers (\d+) diff (\d+)", r.stdout)
+        good = r.returncode == 0 and m is not None and m.group(3) == "0"
+        print(f"{'PASS' if good else 'FAIL'} xfsrecov parent pointers {n}: {(m.group(0) if m else r.stdout.strip()[-200:])}")
+        ppbad |= not good
+        npp += int(m.group(2)) if m else 0
+    if ppbad or npp == 0:
+        print(f"FAIL xfsrecov: parent pointer compare ({npp} pointers compared)"); return 1
     tmp = os.path.join(REPO, f"xfsrecov-{rid}")
     os.makedirs(tmp, exist_ok=True)
     ok = False
+    CRAFT = ["forkoff", "icreate", "blf"]
     try:
         for n in IMGS:
             subprocess.run(["cp", "--sparse=always", f"{src}/{n}.img", f"{tmp}/{n}.img"], check=True)
+        # hostile logs of the xfsint review (inode forkoff=255, wrapping ICREATE, blf_len=65535): the
+        # server runs in the kernel, so each must be refused (EUCLEAN) without taking the guest down
+        for k in CRAFT:
+            subprocess.run(["cp", "--sparse=always", f"{src}/{IMGS[0]}.img", f"{tmp}/craft-{k}.img"], check=True)
+            r = subprocess.run([xlog, "craft", f"{tmp}/craft-{k}.img", k], capture_output=True, text=True)
+            r2 = subprocess.run([xlog, "refuses", f"{tmp}/craft-{k}.img"], capture_output=True, text=True)
+            if r.returncode != 0 or r2.returncode != 0:
+                print(f"FAIL xfsrecov: host does not refuse crafted {k}: {r.stderr[-200:]} {r2.stdout}"); return 1
         man = os.path.join(tmp, "manifest.img")
         subprocess.run([sys.executable, os.path.join(REPO, "tests", "xfs", "mkmanifest.py"), man]
                        + [f"{n}={src}/oracle-{n}:{tmp}/{n}.img" for n in IMGS], check=True)
-        before = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS}
+        ALL = IMGS + [f"craft-{k}" for k in CRAFT]
+        before = {n: sparse_hash(f"{tmp}/{n}.img") for n in ALL}
         extra = []
-        for i, f in enumerate([f"{tmp}/{n}.img" for n in IMGS] + [man]):
+        for i, f in enumerate([f"{tmp}/{n}.img" for n in ALL] + [man]):
             extra.append(f"-drive if=none,id=xf{i},format=raw,file={f} -device virtio-blk-pci,drive=xf{i},disable-legacy=on")
         env = dict(os.environ)
         env["LEANDROS_QEMU_EXTRA"] = " ".join(extra)
@@ -93,22 +135,58 @@ def main():
         if rc != 0:
             print("FAIL: login\n" + out[-800:]); return 1
         allpass = True
+
+        def dmesg_count(pat):
+            rc, o = drv("run", f"dmesg | grep -c '{pat}'", "60", timeout=120)
+            m = re.findall(r"^\s*(\d+)\s*$", o, re.M)
+            return int(m[-1]) if m else -1
+
+        replay_pat = "dirty log replayed in memory"
+        seen = dmesg_count(replay_pat)
         for i, n in enumerate(IMGS):
             rc, out = drv("run", f"XFSRO_NTH={i} /bin/xfsrotest {n}", "1500", timeout=1600)
             print(out.strip()[-1500:])
             good = f"xfsrotest {n}: PASS" in out
             print(f"{'PASS' if good else 'FAIL'} xfsrecov guest {n}")
             allpass &= good
-        rc, out = drv("run", "dmesg | grep 'dirty log replayed in memory' | wc -l", "60", timeout=120)
-        m = re.findall(r"^\s*(\d+)\s*$", out, re.M)
-        replayed = int(m[-1]) if m else 0
-        good = replayed >= len(IMGS)
-        print(f"{'PASS' if good else 'FAIL'} xfsrecov server replayed {replayed} dirty logs in memory ({len(IMGS)} images)")
+            now = dmesg_count(replay_pat)
+            g2 = seen >= 0 and now > seen
+            print(f"{'PASS' if g2 else 'FAIL'} xfsrecov server replayed {n} in memory (replay lines {seen} -> {now})")
+            allpass &= g2
+            seen = now
+        # negative control: without replay the tree of a dirty image must differ from Linux's
+        # recovered view, on every image (and the mount itself must work)
+        nor_pat = "reading the on-disk state as it lies"
+        seen = dmesg_count(nor_pat)
+        for i, n in enumerate(IMGS):
+            rc, out = drv("run", f"XFSRO_DATA=norecovery XFSRO_NTH={i} /bin/xfsrotest {n}", "1500", timeout=1600)
+            mounted = "mount_ro: PASS" in out
+            differs = re.search(r"^(tree|hashes|symlinks|xattrs): FAIL", out, re.M) is not None
+            now = dmesg_count(nor_pat)
+            used = seen >= 0 and now > seen
+            seen = now
+            good = mounted and differs and used and f"xfsrotest {n}: FAIL" in out
+            print(f"{'PASS' if good else 'FAIL'} xfsrecov norecovery control {n} (mounted {mounted}, tree differs {differs}, norecovery path used {used})")
+            if not good:
+                print(out.strip()[-600:])
+            allpass &= good
+        # hostile logs: refused, guest alive afterwards
+        for j, k in enumerate(CRAFT):
+            n = f"craft-{k}"
+            rc, out = drv("run", f"XFSRO_EXPECT_REFUSE=1 XFSRO_NTH={len(IMGS) + j} /bin/xfsrotest {n}", "300", timeout=400)
+            good = f"xfsrotest {n}: PASS" in out
+            print(f"{'PASS' if good else 'FAIL'} xfsrecov hostile log {k} refused with EUCLEAN, no panic")
+            if not good:
+                print(out.strip()[-600:])
+            allpass &= good
+        rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -ci 'panic'", "60", timeout=120)
+        good = "guest-alive-42" in out and not re.search(r"^\s*[1-9]\d*\s*$", out.split("guest-alive-42")[-1], re.M)
+        print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
         allpass &= good
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
-        after = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS}
-        for n in IMGS:
+        after = {n: sparse_hash(f"{tmp}/{n}.img") for n in ALL}
+        for n in ALL:
             same = before[n] == after[n]
             print(f"{'PASS' if same else 'FAIL'} xfsrecov image {n} unchanged (sha256 {before[n][:16]} -> {after[n][:16]})")
             allpass &= same

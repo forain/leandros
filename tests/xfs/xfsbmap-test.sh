@@ -63,7 +63,10 @@ runcase() { # SCEN seed k mode
   tag="$sc-$s-$k-$mode"; [ "$sc" = mix ] && sc=""
   export XFSBMAP_SCEN="$sc"
   img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"; dd="$W/D$tag"
-  "$T/xfsbmap" crash "$xa" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || { echo "ERR $tag crash-gen: $(tail -1 "$W/$tag.err")" >> "$OUT"; return; }
+  "$T/xfsbmap" crash "$xa" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || {
+    # the library's own refusal to fsync an extent that is not converted is a verdict, not a crash
+    if grep -q 'fsync: Corrupt("INTENT' "$W/$tag.err"; then echo "FAIL-intent $tag fsync refused by the library's intent check" >> "$OUT"
+    else echo "ERR $tag crash-gen: $(grep -m1 -E 'panicked|error' "$W/$tag.err" | cut -c1-160)" >> "$OUT"; fi; return; }
   ours="$("$T/xfsbmap" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   st=PASS
@@ -107,9 +110,16 @@ cleancase() { # SCEN seed: clean unmount: Linux mounts without replay, repair cl
 export -f runcase cleancase
 export xa
 if [ "$MODE" = broken ]; then
-  # every variant must be caught by at least one case of its scenario
-  for v in "written stale" "convfirst stale" "noconv mix" "noroot deep" "normap btree" "nobud bui"; do
-    set -- $v; var="$1"; sc="$2"; : > "$OUT"
+  # every variant must be caught by at least one case of its scenario, AS ITS EXPECTED FAILURE CLASS
+  # (the first word of the result line), and by no other class: a generator crash (ERR), a build,
+  # sudo or loop failure must not read as "caught".
+  #   written, convfirst  FAIL-ours   our reader finds stale/foreign content in a written extent
+  #   noconv              FAIL-intent the library refuses to fsync an extent that is not converted
+  #   noroot              FAIL-dump   our reader refuses the unlogged btree root (or FAIL-repair: Linux)
+  #   normap              FAIL-repair xfs_repair -n finds the missing rmap records of bmbt blocks
+  #   nobud               FAIL        Linux refuses the log (it repeats a finished remap)
+  for v in "written stale FAIL-ours" "convfirst stale FAIL-ours" "noconv mix FAIL-intent" "noroot deep FAIL-dump|FAIL-repair" "normap btree FAIL-repair" "nobud bui FAIL"; do
+    set -- $v; var="$1"; sc="$2"; exp="$3"; : > "$OUT"
     export XFSBMAP_BREAK="$var"
     for sd in 5 8; do
       export XFSBMAP_SCEN="$([ "$sc" = mix ] && echo || echo "$sc")"
@@ -117,9 +127,11 @@ if [ "$MODE" = broken ]; then
       { for i in $(seq 1 "${SWEEP_K:-12}"); do echo "$sc $sd $((ev * i / ${SWEEP_K:-12})) $((i % 3))"; done
         for i in $(seq 1 "${DATA_K:-12}"); do echo "$sc $sd $((1000000 + nm * i / ${DATA_K:-12})) $((i % 2))"; done; } | awk '!seen[$0]++' | xargs -P "$JOBS" -L1 bash -c 'runcase "$@"' _
     done
-    bad=$(grep -c -E '^(FAIL|ERR)' "$OUT"); tot=$(wc -l < "$OUT")
-    echo "variant $var on $sc: caught by $bad of $tot cases"; grep -E '^(FAIL|ERR)' "$OUT" | head -2 | cut -c1-240
-    [ "$bad" -gt 0 ] || { echo "NOT CAUGHT: $var"; exit 1; }
+    tot=$(wc -l < "$OUT"); good=$(grep -c -E "^($exp) " "$OUT"); other=$(grep -E '^(FAIL|ERR)' "$OUT" | grep -v -E "^($exp) " | cut -c1-200)
+    echo "variant $var on $sc: caught as $exp by $good of $tot cases; classes: $(awk '{print $1}' "$OUT" | sort | uniq -c | tr '\n' ' ')"
+    grep -E "^($exp) " "$OUT" | head -2 | cut -c1-240
+    [ "$good" -gt 0 ] || { echo "NOT CAUGHT as $exp: $var"; exit 1; }
+    [ -z "$other" ] || { echo "UNEXPECTED failure class for $var (expected $exp):"; echo "$other" | head -3; exit 1; }
   done
   exit 0
 fi

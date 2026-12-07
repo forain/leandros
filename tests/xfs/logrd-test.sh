@@ -4,7 +4,11 @@
 # compare every sector our in-memory replay (lib/xfs-log) touches against Linux's result
 # (logcmp.sh). Passing images are deleted, failing ones kept in $XFS_IMG_DIR/logrd-fail.
 # Prints one RESULT line per image to $OUT (default $XFS_IMG_DIR/logrd-results.txt) and a summary.
-# Linux mount refusing the image (e.g. after a tear) is counted SKIP: no oracle, not a pass.
+# Both directions are compared (what we touched differs from Linux, or Linux changed a sector we left
+# alone: OMIT). PASSX (AG headers, AG btrees, inode sectors not compared) is only allowed when the
+# image has unlinked inodes or pending intents; xlog refuses -x otherwise. An image Linux refuses
+# is PASSR only when we refuse it too with a log-damage error (BadCrc/BadRecord/Corrupt/Unsupported/
+# UnknownItem/UnknownLogIncompat), never with Io/NoMemory/LimitExceeded; us accepting it is FAIL.
 . "$(dirname "$0")/lib.sh"
 N="${1:-20}"; JOBS="${2:-8}"; BASE="${3:-1000}"
 OUT="${OUT:-$XFS_IMG_DIR/logrd-results.txt}"; W="${XFS_WORK:-$XFS_IMG_DIR/logrd-work}"; FAIL="$XFS_IMG_DIR/logrd-fail"
@@ -30,7 +34,8 @@ one() {
     RESULT*)
       res2="$(LOGCMP_X=1 "$XFS_HERE/logcmp.sh" "$img" "$d" 2>&1 | tail -1)"
       case "$res2" in RESULT*" diff 0 "*) st=PASSX; res="$res2";; *) st=FAILX; res="$res2";; esac;;
-    REFUSED-BOTH*) st=PASSR;;
+    REFUSED-BOTH*"ours=REFUSED BadCrc"*|REFUSED-BOTH*"ours=REFUSED BadRecord"*|REFUSED-BOTH*"ours=REFUSED Corrupt"*|REFUSED-BOTH*"ours=REFUSED Unsupported"*|REFUSED-BOTH*"ours=REFUSED UnknownItem"*|REFUSED-BOTH*"ours=REFUSED UnknownLogIncompat"*) st=PASSR;;
+    REFUSED-BOTH*) st=FAIL;;
     LINUX-REFUSED*) st=FAIL;;
     *) st=ERR;;
   esac
