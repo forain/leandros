@@ -194,21 +194,17 @@ def main():
             if not good:
                 print(out.strip()[-600:])
             allpass &= good
-        # The driver can lose a command typed right after a long run (status=lost, only the prompt
-        # comes back: a harness artefact, not a guest fault). Re-ask up to 3 times; a guest that never
-        # answers, or one whose dmesg shows a panic, still fails.
+        # Alive = the shell answers a plain command (the same shape as the dmesg counts that work all run;
+        # the earlier one-liner with `$((6*7))` and two greps came back status=lost every time), and the
+        # panic count read the same way is 0. A guest that never answers, or shows a panic line, fails.
         good = False
         for attempt in range(3):
-            rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e '[p]anicked at' -e 'KERNEL [P]ANIC'", "120", timeout=200)
-            out = kclean(out)
-            if "guest-alive-42" not in out.replace("$((6*7))", ""):
-                print(f"alive check attempt {attempt + 1}: no answer, status line {out.strip()[-120:]!r}")
-                continue
-            good = re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
-            break
+            rc, out = drv("run", "echo guest-is-alive-ok", "120", timeout=200)
+            if re.search(r"^guest-is-alive-ok\s*$", kclean(out), re.M):
+                good = dmesg_count("[p]anicked at") == 0 and dmesg_count("KERNEL [P]ANIC") == 0
+                break
+            print(f"alive check attempt {attempt + 1}: no answer: {kclean(out).strip()[-120:]!r}")
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
-        if not good:
-            print("alive check output (kernel lines stripped):", repr(out[-400:]))
         allpass &= good
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
