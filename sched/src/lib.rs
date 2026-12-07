@@ -8038,6 +8038,8 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
 }
 
 pub fn run() -> ! {
+    // Every CPU's id is valid from here on: per-CPU page lists may be used.
+    mm::buddy::pcp_enable();
     // Release any parked APs — kernel init is complete.
     SCHED_ONLINE.store(true, Ordering::Release);
     scheduler_run_loop()

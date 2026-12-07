@@ -3,7 +3,7 @@
 //! See: linux/mm/page_alloc.c
 
 use spin::Mutex;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_ORDER: usize = 19; // 2^18 pages = 1 GiB max contiguous block.
@@ -133,8 +133,28 @@ pub fn phys_end() -> usize { PHYS_END.load(Ordering::Relaxed) }
 
 /// Return total pages registered with the buddy allocator.
 pub fn total_pages() -> usize { TOTAL_PAGES.load(Ordering::Relaxed) }
+/// Mark/unmark `phys` as tracked by pageref. False: not covered (callers then
+/// keep using the lock for everything).
+pub fn track_set(phys: usize, on: bool) {
+    let base = TRACK_PTR.load(Ordering::Relaxed);
+    if base == 0 || !covered(phys) { return; }
+    let pfn = phys / PAGE_SIZE;
+    let w = unsafe { &*((base + (pfn / 64) * 8) as *const AtomicU64) };
+    if on { w.fetch_or(1u64 << (pfn % 64), Ordering::AcqRel); }
+    else { w.fetch_and(!(1u64 << (pfn % 64)), Ordering::AcqRel); }
+}
+/// True if `phys` MAY be tracked (set bit, or no bitmap covers it).
+#[inline]
+pub fn track_maybe(phys: usize) -> bool {
+    let base = TRACK_PTR.load(Ordering::Relaxed);
+    if base == 0 || !covered(phys) { return true; }
+    let pfn = phys / PAGE_SIZE;
+    let w = unsafe { &*((base + (pfn / 64) * 8) as *const AtomicU64) };
+    w.load(Ordering::Acquire) & (1u64 << (pfn % 64)) != 0
+}
+
 /// Return approximate number of free pages.
-pub fn free_pages()  -> usize { FREE_PAGES.load(Ordering::Relaxed) }
+pub fn free_pages()  -> usize { FREE_PAGES.load(Ordering::Relaxed) + pcp_pages() }
 
 /// A free list for one order level.
 ///
@@ -177,6 +197,9 @@ static FREE_LISTS: Mutex<[FreeList; MAX_ORDER]> = Mutex::new([const { FreeList::
 /// carve failed) fall back to the list walk, so coverage is a speed bound, not
 /// a correctness one. Accessed only with `FREE_LISTS` held.
 static FREE_HEAD_PTR: AtomicUsize = AtomicUsize::new(0); // virtual address of the u64 array
+/// One bit per physical page, set while `pageref` tracks the frame (it has
+/// more than one owner). Lets the single-owner free path skip pageref's lock.
+static TRACK_PTR: AtomicUsize = AtomicUsize::new(0);
 static COVER_END: AtomicUsize = AtomicUsize::new(0);     // bytes of phys space covered, from 0
 static BITMAP_PHYS: AtomicUsize = AtomicUsize::new(0);   // carved [start, end)
 static BITMAP_PHYS_END: AtomicUsize = AtomicUsize::new(0);
@@ -270,17 +293,27 @@ const MAX_RESERVED: usize = 64;
 static RESERVE_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
 static RESERVED: Mutex<[(usize, usize); MAX_RESERVED]> =
     Mutex::new([(0, 0); MAX_RESERVED]);
+/// Lock-free mirror of `RESERVED` for the free path (`overlaps_reserved` runs
+/// on every free; taking the RESERVED lock there made every page free a
+/// second global lock). Written only under the `RESERVED` lock; `RES_N` is
+/// the highest slot ever used + 1.
+static RES_S: [AtomicUsize; MAX_RESERVED] = [const { AtomicUsize::new(0) }; MAX_RESERVED];
+static RES_E: [AtomicUsize; MAX_RESERVED] = [const { AtomicUsize::new(0) }; MAX_RESERVED];
+static RES_N: AtomicUsize = AtomicUsize::new(0);
 
 /// Record a physical [start, end) range to exclude from the free pool.
 /// Must be called before `init_from_map`.
 pub fn reserve_range(start: usize, end: usize) {
     if start >= end { return; }
     let mut r = RESERVED.lock();
-    for slot in r.iter_mut() {
+    for (i, slot) in r.iter_mut().enumerate() {
         if slot.0 == slot.1 { // empty slot
             *slot = (leandros_lib::align_down(start, PAGE_SIZE),
                      end.checked_add(PAGE_SIZE - 1).map_or(usize::MAX & !(PAGE_SIZE - 1),
                                                            |e| e & !(PAGE_SIZE - 1)));
+            RES_S[i].store(slot.0, Ordering::Relaxed);
+            RES_E[i].store(slot.1, Ordering::Release);
+            if RES_N.load(Ordering::Relaxed) < i + 1 { RES_N.store(i + 1, Ordering::Release); }
             return;
         }
     }
@@ -299,8 +332,10 @@ pub fn release_reserved(start: usize, end: usize) -> usize {
     let e = match end.checked_add(PAGE_SIZE - 1) { Some(v) => v & !(PAGE_SIZE - 1), None => return 0 };
     {
         let mut r = RESERVED.lock();
-        let Some(slot) = r.iter_mut().find(|x| x.0 == s && x.1 == e && s != e) else { return 0 };
-        *slot = (0, 0);
+        let Some(i) = r.iter().position(|x| x.0 == s && x.1 == e && s != e) else { return 0 };
+        r[i] = (0, 0);
+        RES_E[i].store(0, Ordering::Release);
+        RES_S[i].store(0, Ordering::Relaxed);
     }
     let mut a = s.max(LOW_RESERVED_END);
     let mut n = 0;
@@ -349,8 +384,10 @@ fn region_start(r: &boot::MemoryRegion) -> usize {
 fn overlaps_reserved(addr: usize, size: usize) -> bool {
     let (bs, be) = (BITMAP_PHYS.load(Ordering::Relaxed), BITMAP_PHYS_END.load(Ordering::Relaxed));
     if bs != be && addr < be && bs < addr + size { return true; }
-    let r = RESERVED.lock();
-    for &(s, e) in r.iter() {
+    let n = RES_N.load(Ordering::Acquire);
+    for i in 0..n {
+        let e = RES_E[i].load(Ordering::Acquire);
+        let s = RES_S[i].load(Ordering::Relaxed);
         if s == e { continue; }
         if addr < e && s < addr + size { return true; }
     }
@@ -384,8 +421,10 @@ fn setup_free_head_bitmap(regions: &[boot::MemoryRegion]) {
         if end > top { top = end; }
     }
     let pages = top / PAGE_SIZE;
-    let bytes = leandros_lib::align_up(pages.div_ceil(64) * 8, PAGE_SIZE);
-    if bytes == 0 { return; }
+    let one = leandros_lib::align_up(pages.div_ceil(64) * 8, PAGE_SIZE);
+    // Two bitmaps in one carve: free heads, then pageref's "shared" bits.
+    let bytes = one * 2;
+    if one == 0 { return; }
     // First region (lowest address, at or above 1 MiB) that fits. A top-down
     // placement was tried in lane fbmm and faulted on the HP with Fast Boot
     // OFF: the bootloader's HHDM did not map the top of RAM there (the
@@ -418,6 +457,7 @@ fn setup_free_head_bitmap(regions: &[boot::MemoryRegion]) {
         BITMAP_PHYS.store(cand, Ordering::Relaxed);
         BITMAP_PHYS_END.store(cand + bytes, Ordering::Relaxed);
         FREE_HEAD_PTR.store(crate::phys_to_virt(cand) as usize, Ordering::Relaxed);
+        TRACK_PTR.store(crate::phys_to_virt(cand + one) as usize, Ordering::Relaxed);
         COVER_END.store(top, Ordering::Relaxed);
         return;
     }
@@ -596,7 +636,7 @@ pub fn site_census(emit: &mut dyn FnMut(&str, u32, isize, isize)) {
 #[track_caller]
 pub fn alloc(order: usize) -> Option<usize> {
     let loc = core::panic::Location::caller();
-    let addr = match alloc_untracked(order) {
+    let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) }) {
         Some(a) => a,
         None => {
             // Out of blocks of this order: give back page-cache frames no one
@@ -627,7 +667,11 @@ pub fn alloc(order: usize) -> Option<usize> {
 #[track_caller]
 pub fn try_alloc(order: usize) -> Option<usize> {
     let loc = core::panic::Location::caller();
-    let addr = alloc_untracked(order)?;
+    let addr = match alloc_untracked(order) {
+        Some(a) => a,
+        None if order > 0 => { pcp_drain_all(); alloc_untracked(order)? }
+        None => return None,
+    };
     if TAGS.load(Ordering::Relaxed) != 0 {
         let slot = site_slot(loc);
         charge(slot, 1isize << order);
@@ -645,7 +689,10 @@ pub fn try_alloc(order: usize) -> Option<usize> {
 #[track_caller]
 pub fn alloc_below(order: usize, limit: usize) -> Option<usize> {
     let loc = core::panic::Location::caller();
-    let addr = alloc_below_untracked(order, limit)?;
+    let addr = match alloc_below_untracked(order, limit) {
+        Some(a) => a,
+        None => { pcp_drain_all(); alloc_below_untracked(order, limit)? }
+    };
     if TAGS.load(Ordering::Relaxed) != 0 {
         let slot = site_slot(loc);
         charge(slot, 1isize << order);
@@ -681,7 +728,15 @@ fn alloc_below_untracked(order: usize, limit: usize) -> Option<usize> {
 
 fn alloc_untracked(order: usize) -> Option<usize> {
     if order >= MAX_ORDER { return None; }
+    if order == 0 {
+        if let Some(a) = pcp_alloc() { return Some(a); }
+    }
     let mut lists = FREE_LISTS.lock();
+    alloc_locked(&mut lists, order)
+}
+
+/// Pop a 2^order block with the free-list lock held.
+fn alloc_locked(lists: &mut [FreeList; MAX_ORDER], order: usize) -> Option<usize> {
     // Walk up from requested order looking for a free block.
     for o in order..MAX_ORDER {
         if let Some(addr) = lists[o].head.take() {
@@ -703,13 +758,129 @@ fn alloc_untracked(order: usize) -> Option<usize> {
             // its own order's free list.
             for split in (order..o).rev() {
                 let buddy = addr + (PAGE_SIZE << split);
-                push_front(&mut lists, split, buddy);
+                push_front(lists, split, buddy);
             }
             FREE_PAGES.fetch_sub(1 << order, Ordering::Relaxed);
             return Some(addr);
         }
     }
     None
+}
+
+// ── Per-CPU order-0 page lists (pcp) ─────────────────────────────────────────
+//
+// Order-0 allocations and frees (page faults, munmap, exit) used to take the
+// one global free-list lock per page. Each CPU now keeps up to `PCP_HIGH`
+// free pages; it refills `PCP_BATCH` at a time from the buddy lists and
+// drains `PCP_BATCH` back (with coalescing) when full, so the global lock is
+// taken once per batch. A slot is guarded by its own `busy` flag, taken with
+// a try-lock: an interrupt that allocates while the interrupted code holds
+// the slot, or a thread that migrated mid-operation, simply uses the global
+// path. Pages held here are counted by `free_pages()`; a failed allocation
+// drains every CPU's list (`pcp_drain_all`) before giving up.
+
+extern "C" { fn arch_cpu_id() -> usize; }
+
+const PCP_CPUS: usize = 64;
+const PCP_HIGH: usize = 64;
+const PCP_BATCH: usize = 32;
+
+#[repr(align(128))]
+struct Pcp {
+    busy: core::sync::atomic::AtomicBool,
+    n: AtomicUsize,
+    pages: core::cell::UnsafeCell<[usize; PCP_HIGH]>,
+}
+unsafe impl Sync for Pcp {}
+
+static PCP: [Pcp; PCP_CPUS] = [const { Pcp {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    n: AtomicUsize::new(0),
+    pages: core::cell::UnsafeCell::new([0; PCP_HIGH]),
+} }; PCP_CPUS];
+/// Set once every CPU's id is valid (the scheduler is online); until then the
+/// per-CPU lists are not used (`arch_cpu_id` reads GS on x86_64).
+static PCP_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PCP_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Start using the per-CPU lists. Call once, when the scheduler goes online.
+pub fn pcp_enable() { PCP_READY.store(true, Ordering::Release); }
+/// `mm.pcp=0`: back to the global lists only (A/B switch).
+pub fn pcp_disable() { PCP_OFF.store(true, Ordering::Release); pcp_drain_all(); }
+
+fn pcp_pages() -> usize {
+    let mut t = 0;
+    for p in PCP.iter() { t += p.n.load(Ordering::Relaxed); }
+    t
+}
+
+#[inline]
+fn pcp_take() -> Option<&'static Pcp> {
+    if !PCP_READY.load(Ordering::Relaxed) || PCP_OFF.load(Ordering::Relaxed) { return None; }
+    let c = unsafe { arch_cpu_id() };
+    if c >= PCP_CPUS { return None; }
+    let p = &PCP[c];
+    if p.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() { Some(p) } else { None }
+}
+
+#[inline]
+fn pcp_put(p: &Pcp) { p.busy.store(false, Ordering::Release); }
+
+fn pcp_alloc() -> Option<usize> {
+    let p = pcp_take()?;
+    let pages = unsafe { &mut *p.pages.get() };
+    let mut n = p.n.load(Ordering::Relaxed);
+    if n == 0 {
+        let mut lists = FREE_LISTS.lock();
+        while n < PCP_BATCH {
+            match alloc_locked(&mut lists, 0) {
+                Some(a) => { pages[n] = a; n += 1; }
+                None => break,
+            }
+        }
+        drop(lists);
+        if n == 0 { pcp_put(p); return None; }
+    }
+    n -= 1;
+    let a = pages[n];
+    p.n.store(n, Ordering::Relaxed);
+    pcp_put(p);
+    Some(a)
+}
+
+/// Try to park a free order-0 page on this CPU's list. False: use the global path.
+fn pcp_free(addr: usize) -> bool {
+    let Some(p) = pcp_take() else { return false };
+    let pages = unsafe { &mut *p.pages.get() };
+    let mut n = p.n.load(Ordering::Relaxed);
+    if n >= PCP_HIGH {
+        let mut lists = FREE_LISTS.lock();
+        while n > PCP_HIGH - PCP_BATCH {
+            n -= 1;
+            free_locked(&mut lists, pages[n], 0);
+        }
+    }
+    pages[n] = addr;
+    p.n.store(n + 1, Ordering::Relaxed);
+    pcp_put(p);
+    true
+}
+
+/// Return every CPU's cached pages to the global lists (those whose slot is
+/// not in use right now).
+pub fn pcp_drain_all() {
+    for p in PCP.iter() {
+        if p.n.load(Ordering::Relaxed) == 0 { continue; }
+        if p.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+        let pages = unsafe { &mut *p.pages.get() };
+        let mut n = p.n.load(Ordering::Relaxed);
+        if n != 0 {
+            let mut lists = FREE_LISTS.lock();
+            while n > 0 { n -= 1; free_locked(&mut lists, pages[n], 0); }
+            p.n.store(0, Ordering::Relaxed);
+        }
+        pcp_put(p);
+    }
 }
 
 /// Free 2^order contiguous pages starting at `addr`.
@@ -736,26 +907,37 @@ pub fn free(addr: usize, order: usize) {
         if overlaps_reserved(addr, size) { report_bad_free(addr, order, b"reserved", loc); return; }
     }
     crate::mtetag::forget(addr, PAGE_SIZE << order);
+    if order == 0 {
+        if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
+            report_bad_free(addr, order, b"double free", loc); return;
+        }
+        // The block is ours (untagging needs no lock) until it is parked.
+        untag_block(addr, 0);
+        if pcp_free(addr) { return; }
+    }
     let mut lists = FREE_LISTS.lock();
     if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
         drop(lists);
         report_bad_free(addr, order, b"double free", loc); return;
     }
-    // Under FREE_LISTS: the block is still ours until it is pushed below, and
-    // a racing double free has just been refused above.
-    untag_block(addr, order);
-    FREE_PAGES.fetch_add(1 << order, Ordering::Relaxed);
+    if order != 0 { untag_block(addr, order); }
+    free_locked(&mut lists, addr, order);
+}
 
+/// Insert a free block, coalescing with its buddies, with the lock held.
+fn free_locked(lists: &mut [FreeList; MAX_ORDER], addr: usize, order: usize) {
+    FREE_PAGES.fetch_add(1 << order, Ordering::Relaxed);
+    let lists = lists;
     let mut addr = addr;
     let mut order = order;
     while order + 1 < MAX_ORDER {
         let buddy = addr ^ (PAGE_SIZE << order);
         if overlaps_reserved(buddy, PAGE_SIZE << order) { break; }
-        if !try_remove(&mut lists, order, buddy) { break; }
+        if !try_remove(lists, order, buddy) { break; }
         addr = addr.min(buddy);
         order += 1;
     }
-    push_front(&mut lists, order, addr);
+    push_front(lists, order, addr);
 }
 
 /// The highest order with a free block (the largest contiguous allocation

@@ -13,6 +13,7 @@ static PAGE_REFS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
 
 /// Current reference count for `phys`. `1` if untracked (sole owner).
 pub fn get(phys: usize) -> u32 {
+    if !crate::buddy::track_maybe(phys) { return 1; }
     PAGE_REFS.lock().get(&phys).copied().unwrap_or(1)
 }
 
@@ -22,6 +23,7 @@ pub fn inc(phys: usize) {
     let mut refs = PAGE_REFS.lock();
     let count = refs.entry(phys).or_insert(1);
     *count += 1;
+    crate::buddy::track_set(phys, true);
 }
 
 /// [`inc`] for every frame of `frames`, under one acquisition of the table.
@@ -30,12 +32,14 @@ pub fn inc_many(frames: &[usize]) {
     let mut refs = PAGE_REFS.lock();
     for &phys in frames {
         *refs.entry(phys).or_insert(1) += 1;
+        crate::buddy::track_set(phys, true);
     }
 }
 
 /// [`get`] that never waits: None when the table is busy (the page cache's
 /// emergency reclaim, which may run under any lock, including this one).
 pub fn try_get(phys: usize) -> Option<u32> {
+    if !crate::buddy::track_maybe(phys) { return Some(1); }
     PAGE_REFS.try_lock().map(|r| r.get(&phys).copied().unwrap_or(1))
 }
 
@@ -49,10 +53,11 @@ pub fn any_tracked(phys: usize, len: usize) -> bool {
 /// Drop one reference to `phys` without freeing it. Removes the tracking
 /// entry once the count returns to 1 (back to sole ownership, untracked).
 pub fn dec(phys: usize) {
+    if !crate::buddy::track_maybe(phys) { return; }
     let mut refs = PAGE_REFS.lock();
     if let Some(count) = refs.get_mut(&phys) {
         if *count > 1 { *count -= 1; }
-        if *count <= 1 { refs.remove(&phys); }
+        if *count <= 1 { refs.remove(&phys); crate::buddy::track_set(phys, false); }
     }
 }
 
@@ -60,15 +65,21 @@ pub fn dec(phys: usize) {
 /// buddy allocator only if this was the last reference.
 /// Returns true when this was the last reference and the block was freed.
 pub fn unref_or_free(phys: usize, order: usize) -> bool {
+    // Never shared by fork: sole owner, no table lookup, no lock.
+    if !crate::buddy::track_maybe(phys) {
+        crate::buddy::free(phys, order);
+        return true;
+    }
     let mut refs = PAGE_REFS.lock();
     match refs.get_mut(&phys) {
         Some(count) if *count > 1 => {
             *count -= 1;
-            if *count <= 1 { refs.remove(&phys); }
+            if *count <= 1 { refs.remove(&phys); crate::buddy::track_set(phys, false); }
             false
         }
         _ => {
             refs.remove(&phys);
+            crate::buddy::track_set(phys, false);
             drop(refs);
             crate::buddy::free(phys, order);
             true
