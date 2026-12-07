@@ -99,10 +99,27 @@ impl BlockDev for OvR {
     }
 }
 
+static BSZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1024);
 fn open_sb(f: &File) -> Superblock {
     let mut b = vec![0u8; 4096];
     f.read_at(&mut b, 0).unwrap();
-    Superblock::open(&b).expect("superblock").0
+    let sb = Superblock::open(&b).expect("superblock").0;
+    BSZ.store(sb.blocksize as u64, std::sync::atomic::Ordering::Relaxed);
+    sb
+}
+
+/// An op that ran out of space is not a failure in the scenarios that fill the fs: the dirty
+/// pages of the file are dropped (its mapped part stays).
+fn nsp<T>(r: Result<T>, fs: &mut Files, xl: &XLog<SimDev>, ino: u64, hits: &mut u32) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(LogError::NoSpace) => {
+            *hits += 1;
+            fs.drop_dirty(xl, ino).expect("drop_dirty");
+            None
+        }
+        Err(e) => panic!("{:?}", e),
+    }
 }
 
 
@@ -114,7 +131,7 @@ fn snap_lines(s: &Snap) -> Vec<String> {
     s.files
         .iter()
         .map(|(i, (sz, fl, es))| {
-            let bs = 1024u64;
+            let bs = BSZ.load(std::sync::atomic::Ordering::Relaxed);
             let es: Vec<&Ext> = es.iter().filter(|e| !(e.unw && fl & DIFLAG_PREALLOC == 0 && e.off * bs >= *sz)).collect();
             format!("F {} {} {} {}", i, sz, fl & DIFLAG_PREALLOC, es.iter().map(|e| format!("{}:{}:{}:{}", e.off, e.fsb, e.len, e.unw as u8)).collect::<Vec<_>>().join(","))
         })
@@ -163,6 +180,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut dev = SimDev::new(f);
     dev.fail_write = None;
     let mut xl = XLog::open(dev, sb.clone()).expect("open log");
+    xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let b = std::env::var("XFSBMAP_BREAK").unwrap_or_default();
     BROKEN_NO_ROOT.store(b == "noroot", std::sync::atomic::Ordering::Relaxed);
     BROKEN_NO_BMBT_RMAP.store(b == "normap", std::sync::atomic::Ordering::Relaxed);
@@ -171,6 +189,11 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         xl.iclog_bytes = 2048;
     }
     let sc = scen();
+    let dn: u64 = std::env::var("XFSBMAP_DEEP_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1400);
+    let mut nospace = 0u32;
+    if sc == "multiag" {
+        ALLOC_PREF.store(ALLOC_DESCEND, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut fs = Files::new(&mut xl, &inos, pat).expect("files");
     fs.brk = brk();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -180,15 +203,19 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     // blocks of file offsets the ops draw from
     let range: u64 = match sc.as_str() {
         "btree" => 1500,
-        "deep" => 4400,
+        "deep" => 3 * dn + 200,
         "unwr" => 160,
+        "multiag" => 400,
+        "full" => 300,
         "bui" => 24,
         _ => 48,
     };
     let steps: usize = match sc.as_str() {
         "btree" => 420,
-        "deep" => 1750,
+        "deep" => dn as usize + 350,
         "stale" => 220,
+        "multiag" => 260,
+        "full" => 200,
         "bui" => 200,
         _ => 160,
     };
@@ -207,9 +234,9 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         // scenario drivers
         let op = match sc.as_str() {
             "deep" => {
-                if step < 1400 {
+                if step < dn as usize {
                     10 // isolated single blocks, every third block: one extent each
-                } else if step < 1500 {
+                } else if step < dn as usize + 100 {
                     60
                 } else {
                     r
@@ -228,6 +255,24 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 73..=90 => 201,
                 _ => r,
             },
+            "multiag" => match r {
+                0..=59 => 10,
+                60..=64 => 60,
+                _ => r,
+            },
+            "full" => {
+                if step == 0 {
+                    300
+                } else if step < 6 {
+                    60
+                } else {
+                    match r {
+                        0..=69 => 10,
+                        70..=79 => 60,
+                        _ => r,
+                    }
+                }
+            }
             "unwr" => match r {
                 0..=29 => 75, // fallocate
                 30..=69 => 10,
@@ -247,28 +292,49 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             _ => r,
         };
         let _ = phase_stale;
-        let (fb, len) = if sc == "deep" && step < 1400 { (3 * step as u64, 1) } else { (fb, len) };
+        let (fb, len) = if sc == "deep" && step < dn as usize { (3 * step as u64, 1) } else { (fb, len) };
         match op {
             0..=39 => {
                 for k in 0..len {
                     gen += 1;
                     fs.write(ino, (fb + k) % range, gen);
                 }
-                if (sc == "deep" && step < 1400 && step % 20 == 19) || (sc != "deep" && rng.below(3) == 0) {
-                    fs.writeback(&mut xl, ino).expect("writeback");
+                if (sc == "deep" && step < dn as usize && step % 20 == 19) || (sc != "deep" && rng.below(3) == 0) {
+                    let r = fs.writeback(&mut xl, ino);
+                    nsp(r, &mut fs, &xl, ino, &mut nospace);
                 }
             }
             40..=54 => {
-                fs.fsync(&mut xl, ino).expect("fsync");
-                ack(&xl, &fs, &mut acks);
+                let r = fs.fsync(&mut xl, ino);
+                if nsp(r, &mut fs, &xl, ino, &mut nospace).is_some() {
+                    ack(&xl, &fs, &mut acks);
+                }
             }
             55..=64 => fs.punch(&mut xl, ino, fb, len * 2).expect("punch"),
             65..=71 => {
                 let cur = fs.size[&ino];
                 fs.truncate(&mut xl, ino, if cur == 0 { 0 } else { rng.below(cur + 1) }).expect("truncate");
             }
-            72..=81 => fs.fallocate(&mut xl, ino, fb, len * 3, rng.below(2) == 0).expect("fallocate"),
-            82..=87 => fs.writeback(&mut xl, ino).expect("writeback"),
+            72..=81 => {
+                let r = fs.fallocate(&mut xl, ino, fb, len * 3, rng.below(2) == 0);
+                nsp(r, &mut fs, &xl, ino, &mut nospace);
+            }
+            82..=87 => {
+                let r = fs.writeback(&mut xl, ino);
+                nsp(r, &mut fs, &xl, ino, &mut nospace);
+            }
+            300 => {
+                // fill the file system: one file takes all but a few blocks
+                let mut tp = xl.trans_alloc(512).unwrap();
+                let mut free = 0u64;
+                for ag in 0..sb.agcount {
+                    free += Alloc::new(&mut xl, &mut tp).agf_get(ag, 52).unwrap() as u64;
+                }
+                xl.trans_cancel(tp).unwrap();
+                let want = free.saturating_sub(300 + 8 * sb.agcount as u64);
+                let r = fs.fallocate(&mut xl, inos[0], 0, want, true);
+                nsp(r, &mut fs, &xl, inos[0], &mut nospace);
+            }
             88..=91 => {
                 xl.log_force().expect("force");
                 ack(&xl, &fs, &mut acks);
@@ -308,7 +374,8 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     }
     // every file synced at the end: the device holds exactly what the page cache has
     for &i in &inos {
-        fs.fsync(&mut xl, i).expect("final fsync");
+        let r = fs.fsync(&mut xl, i);
+        nsp(r, &mut fs, &xl, i, &mut nospace);
     }
     fs.verify(&xl).expect("verify");
     ack(&xl, &fs, &mut acks);
@@ -349,6 +416,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     {
         use std::sync::atomic::Ordering::Relaxed;
         let st = &xfs_log::STATS;
+        eprintln!("nospace {}", nospace);
         eprintln!("bmap max_extents {} max_levels {} tree_stores {} tree_to_extents {}", st[0].load(Relaxed), st[1].load(Relaxed), st[2].load(Relaxed), st[3].load(Relaxed));
     }
     eprintln!("stats {:?} head {:?} tail {:?}", xl.stats, xl.head(), xl.tail());

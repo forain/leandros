@@ -170,11 +170,16 @@ impl Files {
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
         lock_fork_ags(&mut a, ino, &fk, &[])?;
-        let (mut added, mut any) = (0, false);
+        let (mut added, mut any, mut short) = (0, false, false);
         for &(s, l) in rs {
             if !fk.holes(s, l).is_empty() {
                 any = true;
-                added += alloc_range(&mut a, &mut d, ino, &mut fk, s, l, !self.brk.written)?;
+                let (n, sh) = alloc_range_p(&mut a, &mut d, ino, &mut fk, s, l, !self.brk.written)?;
+                added += n;
+                if sh {
+                    short = true;
+                    break;
+                }
             }
         }
         if !any {
@@ -185,7 +190,18 @@ impl Files {
         a.finish(&mut d)?;
         drop(a);
         xl.trans_commit(tp)?;
-        self.record(xl)
+        self.record(xl)?;
+        // what was mapped stays (unwritten, harmless); the rest of the range has no space
+        if short { Err(LogError::NoSpace) } else { Ok(()) }
+    }
+
+    /// Forget the dirty pages of `ino` (a failed writeback: ENOSPC): the in-core size goes back
+    /// to di_size.
+    pub fn drop_dirty<D: LogDev>(&mut self, xl: &XLog<D>, ino: u64) -> Result<()> {
+        self.drop_pages(ino, 0, u64::MAX);
+        let (_, sz) = load_ro(xl, ino)?;
+        self.size.insert(ino, sz / self.bs as u64);
+        Ok(())
     }
 
     fn step_data<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, dirty: &[u64]) -> Result<()> {
@@ -321,9 +337,14 @@ impl Files {
     }
 
     fn unmap<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
-        let res = res_for(xl, ino, 4)?;
+        // the intents of the chain carry one EFI and one RUI record per extent taken out
+        let (f0, _) = load_ro(xl, ino)?;
+        let gone = f0.exts.iter().filter(|e| e.end() > off && e.off < off.saturating_add(len)).count() as u32;
+        let res = res_for(xl, ino, 4)?.saturating_add(gone.saturating_mul(96));
         let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
+        // every work transaction logs the intents of what is left again
+        d.roll_bytes = RES.saturating_add(gone.saturating_mul(96));
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
         if fk.exts.iter().all(|e| e.end() <= off || e.off >= off.saturating_add(len)) {
@@ -354,7 +375,8 @@ impl Files {
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
         lock_fork_ags(&mut a, ino, &fk, &[])?;
-        let added = alloc_range(&mut a, &mut d, ino, &mut fk, off, len, true)?;
+        let (added, short) = alloc_range_p(&mut a, &mut d, ino, &mut fk, off, len, true)?;
+        let keep = keep || short;
         let mut size_up = false;
         if !keep && (off + len) * self.bs as u64 > self.size[&ino] * self.bs as u64 {
             self.size.insert(ino, off + len);
@@ -373,7 +395,8 @@ impl Files {
         }
         if added == 0 && !size_up {
             drop(a);
-            return xl.trans_cancel(tp);
+            xl.trans_cancel(tp)?;
+            return if short { Err(LogError::NoSpace) } else { Ok(()) };
         }
         if added != 0 {
             store(&mut a, &mut d, ino, &mut fk, added)?;
@@ -383,7 +406,8 @@ impl Files {
         }
         drop(a);
         xl.trans_commit(tp)?;
-        self.record(xl)
+        self.record(xl)?;
+        if short { Err(LogError::NoSpace) } else { Ok(()) }
     }
 }
 

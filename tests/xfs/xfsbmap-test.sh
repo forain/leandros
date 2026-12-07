@@ -24,13 +24,17 @@
 . "$(dirname "$0")/lib.sh"
 MODE=run; [ "${1:-}" = broken ] && { MODE=broken; shift; }
 N="${1:-12}"; JOBS="${2:-4}"; BASE="${3:-1}"
-W="${XFS_WORK:-$XFS_IMG_DIR/xfsbmap-work}"; mkdir -p "$W"
+# XFS_KIND=xs runs on the 4 KiB-block image (/data's block size; XFSBMAP_DEEP_N=6000 for a tree of
+# 24 leaves), XFS_KIND=xa (default) on the 1 KiB one; SCENS selects scenarios (multiag, full: wr-fix lane)
+KIND="${XFS_KIND:-xa}"
+W="${XFS_WORK:-$XFS_IMG_DIR/xfsbmap-work${XFS_KIND:+-$XFS_KIND}}"; mkdir -p "$W"
 OUT="${OUT:-$W/results.txt}"; : > "$OUT"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 ( cd "$XFS_HERE/../.." && cargo build -p xfs-log --example xfsbmap --example xfsalloc --example xlog --release --target "$host" -q ) || xfs_die "build failed"
 T="$XFS_HERE/../../target/$host/release/examples"
 export T W OUT XFS_HERE XFS_IMG_DIR
-xa="$XFS_IMG_DIR/xa.img"; [ -f "$xa" ] || "$XFS_HERE/allocimg.sh" "$xa" >/dev/null
+export XFSBMAP_DEEP_N="${XFSBMAP_DEEP_N:-1400}" XFSWR_BREAK="${XFSWR_BREAK:-0}"
+xa="$XFS_IMG_DIR/$KIND.img"; [ -f "$xa" ] || "$XFS_HERE/allocimg.sh" "$xa" "$KIND" >/dev/null
 linux_replay() { # IMG [MANIFEST DIR]: mount (replays), compare file contents with DIR/<ino>, umount; plain files under $W only
   local img="$1" man="${2:-}" dd="${3:-}" m rc=0 ino p
   xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
@@ -139,8 +143,8 @@ done
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'runcase "$@"' _ < "$SC"
-for sc in ${SCENS:-mix btree deep unwr stale bui}; do for sd in 1 2; do cleancase $sc $sd; done; done
+ncl=0; for sc in ${SCENS:-mix btree deep unwr stale bui}; do for sd in 1 2; do cleancase $sc $sd; ncl=$((ncl + 1)); done; done
 np=$(grep -c '^PASS [a-z]*-[0-9]' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
-for sc in mix btree deep unwr stale bui; do t=$(grep -c "^[A-Z-]* $sc-" "$OUT"); p=$(grep -c "^PASS $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"; done
-echo "bmap crash matrix: Linux replays ours, repair -n clean, content = what the blocks ever held, linux read = ours: $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/12"
+for sc in mix btree deep unwr stale bui multiag full; do t=$(grep -c "^[A-Z-]* $sc-" "$OUT"); p=$(grep -c "^PASS $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"; done
+echo "bmap crash matrix: Linux replays ours, repair -n clean, content = what the blocks ever held, linux read = ours: $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/$ncl ($KIND, ${XFSWR_BREAK:+break $XFSWR_BREAK})"
 ! grep -q -E '^(FAIL|ERR)' "$OUT"

@@ -282,6 +282,12 @@ fn ext_of(a: &Alloc<impl LogDev>, fsb: u64, len: u32) -> Extent {
 /// stores as extents of a fork that was a tree, tree levels built (sum)].
 pub static STATS: [core::sync::atomic::AtomicU32; 5] = [const { core::sync::atomic::AtomicU32::new(0) }; 5];
 
+/// Tests: the AG every `alloc_range` starts in (u32::MAX: the inode's own AG), to spread a file's
+/// data over several AGs in a chosen order.
+pub const ALLOC_DESCEND: u32 = u32::MAX - 1;
+static ALLOC_ROT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static ALLOC_PREF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
 pub static BROKEN_NO_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static BROKEN_NO_BMBT_RMAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -415,6 +421,9 @@ fn plan_rebuild(n: usize, counts: &[usize]) -> Vec<Vec<Grp>> {
 /// inode's AG (where new blocks are tried first). Later work then never asks for a lower AG than
 /// one already held (the lock order), whatever AGs the data of a multi-AG file sits in.
 pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &[(u64, u64)]) -> Result<()> {
+    if a.xl.wr_break & WR_BREAK_LOCKS != 0 {
+        return Ok(());
+    }
     let sb = a.xl.sb.clone();
     let mut ags: Vec<u32> = fk.bmbt.iter().map(|&b| sb.fsb_agno(b)).collect();
     ags.push(sb.ino_agno(ino));
@@ -435,6 +444,9 @@ pub fn lock_fork_ags<D: LogDev>(a: &mut Alloc<D>, ino: u64, fk: &Fork, ranges: &
 /// Log reservation (bytes) for a transaction that changes the fork of `ino`: the base plus every
 /// block of its tree (a rebuild logs them all), with slack for growth.
 pub fn fork_res<D: LogDev>(xl: &XLog<D>, ino: u64, base: u32, extra: usize) -> Result<u32> {
+    if xl.wr_break & WR_BREAK_REBUILD != 0 {
+        return Ok(base);
+    }
     let (fk, _) = load_ro(xl, ino)?;
     Ok(base + ((fk.bmbt.len() + 8 + extra) * (xl.sb.blocksize as usize + 256)) as u32)
 }
@@ -461,7 +473,8 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     let mut freed: Vec<u64> = Vec::new();
     let mut plan: Vec<Vec<Grp>> = Vec::new();
     if !as_extents {
-        match plan_stable(fk, maxb, rootmax, &mut freed) {
+        let stable = if a.xl.wr_break & WR_BREAK_REBUILD != 0 { None } else { plan_stable(fk, maxb, rootmax, &mut freed) };
+        match stable {
             Some(p) => plan = p,
             None => {
                 freed.clear();
@@ -606,6 +619,16 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
 /// queued in `d`. Returns the blocks added. Out of space leaves what was mapped so far in `fk`:
 /// the caller stores it (or cancels, before anything is dirty).
 pub fn alloc_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, off: u64, len: u64, unw: bool) -> Result<i64> {
+    match alloc_range_p(a, d, ino, fk, off, len, unw)? {
+        (added, false) => Ok(added),
+        _ => Err(LogError::NoSpace),
+    }
+}
+
+/// Like `alloc_range`, but running out of space is not an error here: returns the blocks added
+/// and whether the range is only partly mapped (the caller stores the fork and commits what is
+/// there, then reports ENOSPC).
+pub fn alloc_range_p<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, off: u64, len: u64, unw: bool) -> Result<(i64, bool)> {
     let sb = a.xl.sb.clone();
     let mut added = 0i64;
     for (ho, hl) in fk.holes(off, len) {
@@ -625,9 +648,15 @@ pub fn alloc_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mu
             }
             if got.is_none() {
                 let req = Req { minlen: 1, maxlen: want, near: None, exact: false, owner };
-                got = a.alloc_vextent(d, sb.ino_agno(ino), &req)?;
+                let pref = match ALLOC_PREF.load(core::sync::atomic::Ordering::Relaxed) {
+                    u32::MAX => sb.ino_agno(ino),
+                    // rotate downwards: consecutive allocations land in descending AGs
+                    ALLOC_DESCEND => sb.agcount - 1 - ALLOC_ROT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % sb.agcount,
+                    p => p % sb.agcount,
+                };
+                got = a.alloc_vextent(d, pref, &req)?;
             }
-            let e = got.ok_or(LogError::NoSpace)?;
+            let Some(e) = got else { return Ok((added, true)) };
             let fsb = ((e.agno as u64) << sb.agblklog) | e.agbno as u64;
             fk.insert(Ext { off: cur, fsb, len: e.len, unw })?;
             added += e.len as i64;
@@ -635,7 +664,7 @@ pub fn alloc_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mu
             left -= e.len;
         }
     }
-    Ok(added)
+    Ok((added, false))
 }
 
 /// Remove [off, off + len) from the fork: the freed blocks and their rmap records are queued in

@@ -347,6 +347,20 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         self.store(agno, a, &b)
     }
 
+    /// Blocks inserting a record at `probe` can take from the free space: one per full block on
+    /// the way from the leaf up (a split), one more when the root splits too.
+    pub(crate) fn insert_needs(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<u32> {
+        let steps = self.path_to(agno, t, probe)?;
+        let mut need = 0;
+        for s in steps.iter().rev() {
+            if numrecs(&s.b) < max_entries(t, &s.b) {
+                return Ok(need);
+            }
+            need += 1;
+        }
+        Ok(need + 1)
+    }
+
     /// Insert a record.
     pub fn bt_insert(&mut self, agno: u32, t: Tree, rec: &[u8]) -> Result<()> {
         let key = t.lowkey(rec);
@@ -907,7 +921,8 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 }
                 let longest = self.agf_get(agno, AGF_LONGEST)?;
                 // the free-inode btree's reserve is not for files (see `fino_reserve`)
-                let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(self.fino_reserve(agno)?);
+                let resv = if self.xl.wr_break & WR_BREAK_INOSPACE != 0 { 0 } else { self.fino_reserve(agno)? };
+                let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(resv);
                 if longest < req.minlen || free < req.minlen {
                     if !had {
                         self.xl.unlock_ag(self.tp, agno);

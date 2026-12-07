@@ -264,7 +264,18 @@ pub struct XLog<D: LogDev> {
     pub unmount_reserve: bool,
     /// Tests: a deliberately broken variant of the inode allocator (0 = none), see `ialloc.rs`.
     pub ino_break: u32,
+    /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
+    pub wr_break: u32,
 }
+
+/// `wr_break`: the buffer cache keeps dead overlapping buffers (a reused cluster start aliases).
+pub const WR_BREAK_EVICT: u32 = 1;
+/// `wr_break`: the bmbt is rebuilt and relogged whole against the old fixed reservation.
+pub const WR_BREAK_REBUILD: u32 = 2;
+/// `wr_break`: AG locks are not taken up front (a lower AG after a higher one fails the order).
+pub const WR_BREAK_LOCKS: u32 = 4;
+/// `wr_break`: no space check or reserve for inode btree growth.
+pub const WR_BREAK_INOSPACE: u32 = 8;
 
 fn round_up(v: usize, to: usize) -> usize {
     (v + to - 1) / to * to
@@ -377,6 +388,7 @@ impl<D: LogDev> XLog<D> {
             space_limit_bb: log_bb,
             unmount_reserve: true,
             ino_break: 0,
+            wr_break: 0,
         })
     }
 
@@ -551,6 +563,9 @@ impl<D: LogDev> XLog<D> {
     /// without being the same buffer is dead and is dropped (the push tolerates its missing
     /// buffer); a live one overlapping is a bug of the caller.
     fn buf_evict(&mut self, daddr: u64, len_bb: u32) -> Result<()> {
+        if self.wr_break & WR_BREAK_EVICT != 0 {
+            return Ok(());
+        }
         let end = daddr + len_bb as u64;
         let mut dead: Vec<u64> = Vec::new();
         for (d, b) in self.bufs.range(daddr.saturating_sub(MAX_BUF_BB)..end) {

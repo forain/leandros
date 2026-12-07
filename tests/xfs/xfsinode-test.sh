@@ -22,15 +22,20 @@
 # Only image FILES made here are ever mounted (guarded). Passing cases delete their images.
 . "$(dirname "$0")/lib.sh"
 N="${1:-24}"; JOBS="${2:-4}"; BASE="${3:-1}"
-W="${XFS_WORK:-$XFS_IMG_DIR/xfsinode-work}"; mkdir -p "$W"
+# XFS_KIND=xs runs on the 4 KiB-block image (/data's block size; no sparse image there), xa (default) on the
+# 1 KiB one. Scenarios big (inobt + finobt splits, collapse, regrow into freed space) and full (the AG fills
+# up at the edge of a split): lane xfswrfix.
+KIND="${XFS_KIND:-xa}"
+W="${XFS_WORK:-$XFS_IMG_DIR/xfsinode-work${XFS_KIND:+-$XFS_KIND}}"; mkdir -p "$W"
 OUT="${OUT:-$W/results.txt}"; : > "$OUT"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 ( cd "$XFS_HERE/../.." && cargo build -p xfs-log --example xfsinode --example xlog --release --target "$host" -q ) || xfs_die "build failed"
 T="$XFS_HERE/../../target/$host/release/examples"
 export T W OUT XFS_HERE XFS_IMG_DIR
-xa="$XFS_IMG_DIR/xa.img"; [ -f "$xa" ] || "$XFS_HERE/allocimg.sh" "$xa" >/dev/null
-xp="$XFS_IMG_DIR/xp.img"; [ -f "$xp" ] || "$XFS_HERE/sparseimg.sh" "$xp" >/dev/null
+xa="$XFS_IMG_DIR/$KIND.img"; [ -f "$xa" ] || "$XFS_HERE/allocimg.sh" "$xa" "$KIND" >/dev/null
+xp="$XFS_IMG_DIR/xp.img"; [ "$KIND" != xa ] && xp="$xa"; [ -f "$xp" ] || "$XFS_HERE/sparseimg.sh" "$xp" >/dev/null
 xfs_normalize_img "$xa" "$XFS_IMG_DIR"; xfs_normalize_img "$xp" "$XFS_IMG_DIR"
+export XFSWR_BREAK="${XFSWR_BREAK:-0}"
 linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a plain file of ours
   local img="$1" m
   xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
@@ -58,8 +63,7 @@ export -f linux_replay xfs_guard_image xfs_die counts_eq
 runcase() { # seed base vt k mode tag
   s="$1"; base="$2"; vt="$3"; k="$4"; mode="$5"; tag="$6"
   img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"
-  [ "$vt" = sparse ] && export XFSINODE_SCEN=sparse
-  [ "$vt" = tiny ] && export XFSINODE_SCEN=tiny
+  case "$vt" in sparse|tiny|big|full) export XFSINODE_SCEN="$vt";; esac
   "$T/xfsinode" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>&1 || { echo "ERR $tag crash-gen" >> "$OUT"; return; }
   ours="$("$T/xfsinode" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
@@ -75,7 +79,7 @@ runcase() { # seed base vt k mode tag
   if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$tag.repair.txt"; fi
 }
 one() {
-  s="$1"; base="$xa"; vt=clean; [ $((s % 3)) = 0 ] && { base="$xp"; vt=sparse; }
+  s="$1"; base="$xa"; vt=clean; [ $((s % 3)) = 0 ] && [ "$xp" != "$xa" ] && { base="$xp"; vt=sparse; }
   XFSINODE_SCEN=; [ $vt = sparse ] && export XFSINODE_SCEN=sparse
   ev="$("$T/xfsinode" events "$base" "$s" 2>/dev/null | awk '{print $2}')"
   k=$(( (s * 7919 + 13) % (ev + 1) )); [ $((s % 5)) = 0 ] && k=$ev
@@ -86,7 +90,7 @@ scencase() { # SCEN BASEKIND SEED K MODE
   runcase "$3" "$b" "$1" "$4" "$5" "$1-$3-$4"
 }
 cleanone() {
-  s="$1"; f="$W/f$s.img"; base="$xa"; export XFSINODE_SCEN=; [ $((s % 2)) = 0 ] && { base="$xp"; export XFSINODE_SCEN=sparse; }
+  s="$1"; f="$W/f$s.img"; base="$xa"; export XFSINODE_SCEN=; [ $((s % 2)) = 0 ] && [ "$xp" != "$xa" ] && { base="$xp"; export XFSINODE_SCEN=sparse; }
   "$T/xfsinode" final "$base" "$f" "$s" >/dev/null 2>&1 || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
   st=PASS
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
@@ -109,10 +113,12 @@ seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
 # scenarios: evenly spaced crash points of two seeds (every mode) on both images, and a small log
 # space (the AIL is pushed constantly, the tail moves)
 SC="$W/scen.txt"; : > "$SC"
-for spec in "mix xa 2 clean" "mix xp 6 sparse" "tiny xa 5 tiny"; do
+SPECS=("mix xa 2 clean" "mix xp 6 sparse" "tiny xa 5 tiny" "big xa 2 big" "big xa 3 big" "full xa 2 full" "full xa 4 full")
+[ "$xp" = "$xa" ] && SPECS=("mix xa 2 clean" "tiny xa 5 tiny" "big xa 2 big" "big xa 3 big" "full xa 2 full" "full xa 4 full")
+for spec in "${SPECS[@]}"; do
   read -r sc bk sd vt <<< "$spec"
   b="$xa"; [ $bk = xp ] && b="$xp"
-  XFSINODE_SCEN=; [ $vt = sparse ] && export XFSINODE_SCEN=sparse; [ $vt = tiny ] && export XFSINODE_SCEN=tiny
+  XFSINODE_SCEN=; case "$vt" in sparse|tiny|big|full) export XFSINODE_SCEN="$vt";; esac
   ev="$("$T/xfsinode" events "$b" $sd 2>/dev/null | awk '{print $2}')"
   for i in $(seq 1 "${SWEEP_K:-24}"); do echo "$vt $bk $sd $((ev * i / ${SWEEP_K:-24})) $((i % 3))" >> "$SC"; done
 done
@@ -121,7 +127,7 @@ awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
-for sc in clean sparse tiny; do
+for sc in clean sparse tiny big full; do
   t=$(grep -c " $sc-" "$OUT"); p=$(grep -c "^PASS .* $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"
 done
 echo "inode crash matrix: Linux replays ours, repair -n clean, counters == xfs_db $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/4"

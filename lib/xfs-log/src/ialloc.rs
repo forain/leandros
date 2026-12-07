@@ -175,12 +175,17 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(self.agi_get(agno, AGI_FREE_LEVEL)? + 1)
     }
 
-    /// Whether the AG can take `nblocks` more blocks of inode chunk and still split both inode
-    /// btrees to the root (and keep the free-inode btree's reserve). Checked before anything of
-    /// the chunk is dirtied: a full AG answers "no space" instead of failing half way. A log
-    /// force makes freed blocks usable first when that is what is missing.
-    fn ino_space_ok(&mut self, agno: u32, nblocks: u32) -> Result<bool> {
-        let need = nblocks as u64 + (self.agi_get(agno, AGI_LEVEL)? + 1 + self.agi_get(agno, AGI_FREE_LEVEL)? + 1) as u64 + self.fino_reserve(agno)? as u64;
+    /// Whether the AG can take `nblocks` more blocks of inode chunk (whose first inode is
+    /// `startino`) and still split what the record inserts split in both inode btrees (and keep
+    /// the free-inode btree's reserve). Checked before anything of the chunk is dirtied: a full AG
+    /// answers "no space" instead of failing half way. A log force makes freed blocks usable
+    /// first when that is what is missing.
+    fn ino_space_ok(&mut self, agno: u32, nblocks: u32, startino: u32) -> Result<bool> {
+        if self.xl.wr_break & WR_BREAK_INOSPACE != 0 {
+            return Ok(true);
+        }
+        let p = Self::probe(startino);
+        let need = nblocks as u64 + (self.insert_needs(agno, Tree::Ino, &p)? + self.insert_needs(agno, Tree::Fino, &p)? + self.fino_reserve(agno)?) as u64;
         for attempt in 0..2 {
             if self.spare_blocks(agno)? >= need {
                 return Ok(true);
@@ -236,7 +241,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let sparse = self.xl.sb.features_incompat & INCOMPAT_SPINODES != 0;
         let ag_blocks = self.xl.sb.ag_blocks(agno);
         if let Some(start) = self.find_aligned(agno, g.chunk_blocks, &|a| a >= g.chunk_blocks)? {
-            if !self.ino_space_ok(agno, g.chunk_blocks)? {
+            if !self.ino_space_ok(agno, g.chunk_blocks, start * g.inopb)? {
                 return Ok(false);
             }
             let rec = InobtRec { startino: start * g.inopb, holemask: 0, count: 64, freecount: 64, free: ALL_FREE };
@@ -272,10 +277,10 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             Some(c) => c,
             None => return Ok(false),
         };
-        if !self.ino_space_ok(agno, g.gran_blocks)? {
+        let base = a - a % g.chunk_blocks;
+        if !self.ino_space_ok(agno, g.gran_blocks, base * g.inopb)? {
             return Ok(false);
         }
-        let base = a - a % g.chunk_blocks;
         let slot = (a - base) * g.inopb;
         let nino = g.gran_blocks * g.inopb;
         let newrec = match rec {
@@ -413,8 +418,8 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         }
         // the last allocated inode of a full chunk goes back into the free-inode btree, which may
         // need blocks: fail before anything is dirtied when the AG cannot give them
-        if rec.freecount == 0 && (rec.free | (1u64 << slot)) != ALL_FREE {
-            let need = self.fino_reserve(agno)? as u64;
+        if rec.freecount == 0 && (rec.free | (1u64 << slot)) != ALL_FREE && self.xl.wr_break & WR_BREAK_INOSPACE == 0 {
+            let need = self.insert_needs(agno, Tree::Fino, &Self::probe(rec.startino))? as u64;
             let mut ok = self.spare_blocks(agno)? >= need;
             if !ok && self.xl.has_committed_busy(agno) {
                 self.xl.log_force()?;
