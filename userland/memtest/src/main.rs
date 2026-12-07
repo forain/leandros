@@ -1079,10 +1079,13 @@ unsafe fn test_slab_reclaims_empty_pages() -> bool {
     let (p0, r0) = slab_figures(512);
     let pid = fork();
     if pid == 0 {
-        for _ in 0..REGIONS {
-            let p = mmap(core::ptr::null_mut(), REGION, PROT_READ | PROT_WRITE,
+        for i in 0..REGIONS {
+            // Alternate the protection (RW / RWX): adjacent identical anonymous VMAs are
+            // merged on mmap (lane lockprof), which would leave one VMA and no slab growth.
+            let prot = if i % 2 == 0 { PROT_READ | PROT_WRITE } else { PROT_READ | PROT_WRITE | 4 };
+            let p = mmap(core::ptr::null_mut(), REGION, prot,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if p as isize == -1 { exit(0); }
+            if p as isize == -1 { say_kb(b"  DBG mmap failed at i=", i); write(STDOUT_FILENO, b"\n".as_ptr(), 1); exit(0); }
             *p.add(REGION - PAGE) = 1;
         }
         let (peak, _) = slab_figures(512);
