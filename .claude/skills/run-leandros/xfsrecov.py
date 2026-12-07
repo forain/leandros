@@ -198,6 +198,8 @@ def main():
         out = kclean(out)
         good = "guest-alive-42" in out and re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
+        if not good:
+            print("alive check output (kernel lines stripped):", repr(out[-400:]))
         allpass &= good
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
