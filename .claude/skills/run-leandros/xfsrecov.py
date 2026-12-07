@@ -149,7 +149,7 @@ def main():
             m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
             return int(m[-1]) if m else -1
 
-        replay_pat = "dirty log replayed in memory"
+        replay_pat = "[d]irty log replayed in memory"
         seen = dmesg_count(replay_pat)
         for i, n in enumerate(IMGS):
             rc, out = drv("run", f"XFSRO_NTH={i} /bin/xfsrotest {n}", "1500", timeout=1600)
@@ -164,7 +164,7 @@ def main():
             seen = now
         # negative control: without replay the tree of a dirty image must differ from Linux's
         # recovered view, on every image (and the mount itself must work)
-        nor_pat = "reading the on-disk state as it lies"
+        nor_pat = "[r]eading the on-disk state as it lies"
         seen = dmesg_count(nor_pat)
         for i, n in enumerate(IMGS):
             rc, out = drv("run", f"XFSRO_DATA=norecovery XFSRO_NTH={i} /bin/xfsrotest {n}", "1500", timeout=1600)
@@ -194,7 +194,7 @@ def main():
             if not good:
                 print(out.strip()[-600:])
             allpass &= good
-        rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e 'panicked at' -e 'KERNEL PANIC'", "60", timeout=120)
+        rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e '[p]anicked at' -e 'KERNEL [P]ANIC'", "60", timeout=120)
         out = kclean(out)
         good = "guest-alive-42" in out and re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
