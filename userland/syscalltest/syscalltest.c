@@ -2959,7 +2959,6 @@ static void sysret_edge(void) {
     unsigned char *code = (unsigned char *)(top + 4096 - sizeof canon);
     memcpy(code, canon, sizeof canon);
     unsigned char *nc = (unsigned char *)(top + 4096 - 2);
-    nc[0] = 0x0f; nc[1] = 0x05;   /* last two bytes: syscall; the next RIP is non-canonical */
     if (mprotect(m, 4096, PROT_READ | PROT_EXEC)) { skip(n, "mprotect RX failed (W^X)"); munmap(m, 4096); return; }
     long (*f)(void) = (long (*)(void))(void *)code;
     long want = getppid();
@@ -2967,6 +2966,10 @@ static void sysret_edge(void) {
     for (int i = 0; i < 1000; i++) if (f() != want) { ok = 0; break; }
     if (ok) pass("sysret_edge_canon"); else fail("sysret_edge_canon", "ret != getppid()");
 
+    /* last two bytes: syscall; the next RIP (0x800000000000) is non-canonical */
+    if (mprotect(m, 4096, PROT_READ | PROT_WRITE)) { skip("sysret_edge_noncanon", "mprotect RW failed"); munmap(m, 4096); return; }
+    nc[0] = 0x0f; nc[1] = 0x05;
+    if (mprotect(m, 4096, PROT_READ | PROT_EXEC)) { skip("sysret_edge_noncanon", "mprotect RX failed"); munmap(m, 4096); return; }
     fflush(stdout);
     pid_t c = fork();
     if (c == 0) {
