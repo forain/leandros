@@ -94,7 +94,9 @@ scencase() { # SCEN BASEKIND SEED K MODE
 }
 cleanone() {
   s="$1"; f="$W/f$s.img"; base="$xa"; export XFSINODE_SCEN=; [ $((s % 2)) = 0 ] && [ "$xp" != "$xa" ] && { base="$xp"; export XFSINODE_SCEN=sparse; }
-  "$T/xfsinode" final "$base" "$f" "$s" >/dev/null 2>&1 || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
+  "$T/xfsinode" final "$base" "$f" "$s" >/dev/null 2>"$W/f$s.err" || {
+    if grep -q -E 'ialloc: Corrupt\(|Check\(' "$W/f$s.err"; then echo "FAIL-selfcheck clean seed=$s allocator self-check" >> "$OUT"; else echo "ERR clean seed=$s gen" >> "$OUT"; fi; return; }
+  rm -f "$W/f$s.err"
   st=PASS
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
   ce="$(counts_eq "$f")" || st=FAIL-counts-before

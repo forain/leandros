@@ -69,7 +69,7 @@ runcase() { # SCEN seed k mode
   img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"; dd="$W/D$tag"
   "$T/xfsbmap" crash "$xa" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>"$W/$tag.err" || {
     # the library's own refusal to fsync an extent that is not converted is a verdict, not a crash
-    if grep -q 'fsync: Corrupt("INTENT' "$W/$tag.err"; then echo "FAIL-intent $tag fsync refused by the library's intent check" >> "$OUT"
+    if grep -q 'Corrupt("INTENT: fsync' "$W/$tag.err"; then echo "FAIL-intent $tag fsync refused by the library's intent check" >> "$OUT"
     else echo "ERR $tag crash-gen: $(grep -m1 -E 'panicked|error' "$W/$tag.err" | cut -c1-160)" >> "$OUT"; fi; return; }
   ours="$("$T/xfsbmap" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
