@@ -160,6 +160,15 @@ impl XState {
         Ok(st)
     }
 
+    /// MSRPM bits of IA32_SPEC_CTRL (MSR 0x48): 2 bits per MSR, read then write, from byte 0.
+    fn spec_passthrough(&mut self, on: bool) {
+        const BYTE: usize = 0x48 * 2 / 8;
+        let p = (self.msrpm.va() as *mut u8).wrapping_add(BYTE);
+        // SAFETY: the MSRPM is an 8 KiB page of ours; this byte holds MSRs 0x48..0x4b.
+        unsafe { let b = p.read_volatile(); p.write_volatile(if on { b & !0b11 } else { b | 0b11 }); }
+        self.hw.0.spec_pass = on;
+    }
+
     pub fn vmcb(&self) -> &mut Vmcb { unsafe { &mut *(self.vmcb.va() as *mut Vmcb) } }
 
     /// Power-on state and intercept setup (VMCB init/reset). `npt_root` = nested CR3.
@@ -200,6 +209,8 @@ impl XState {
         self.xcr0 = 1;
         self.hw.0.gpr = [0; 14];
         self.hw.0.spec_ctrl = 0;
+        self.hw.0.virt_ssbd = false;
+        self.spec_passthrough(false);
         self.hw.0.tsc_aux = 0;
         self.hw.0.flush = true;
         self.ev = KvmVcpuEvents::default();
@@ -327,6 +338,8 @@ impl XState {
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
         match self.msrs.read(idx, &self.mf) {
+            // Under passthrough the MSR store is stale: the live value is the one read back at the last exit.
+            Ok(_) if idx == msr::MSR_SPEC_CTRL && self.hw.0.spec_pass => return Ok(self.hw.0.spec_ctrl),
             Ok(v) => return Ok(v),
             Err(MsrErr::Gp) => return Err(()),
             Err(MsrErr::Elsewhere(_)) => {}
@@ -368,7 +381,14 @@ impl XState {
         match self.msrs.write(idx, val, host, &self.mf) {
             Ok(Effect::Ibpb) => { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } return Ok(()); }
             Ok(Effect::None) => {
-                if idx == msr::MSR_SPEC_CTRL { self.hw.0.spec_ctrl = val; }
+                if idx == msr::MSR_SPEC_CTRL {
+                    self.hw.0.spec_ctrl = val;
+                    // After the guest's first non-zero write it owns the MSR: no more exits for it (the world switch
+                    // saves and restores it around VMRUN).
+                    if val != 0 && !host && !self.hw.0.spec_pass && svm::caps().map_or(false, |c| c.spec_ctrl) { self.spec_passthrough(true); }
+                } else if idx == msr::MSR_VIRT_SPEC_CTRL {
+                    self.hw.0.virt_ssbd = val & 4 != 0;
+                }
                 return Ok(());
             }
             Err(MsrErr::Gp) => return Err(()),

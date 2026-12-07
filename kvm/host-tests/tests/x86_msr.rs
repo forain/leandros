@@ -44,7 +44,6 @@ fn hidden_reason(m: u32) -> Option<&'static str> {
         0xda0 | 0x6a0..=0x6a8 => "XSS / CET MSRs: XSAVES and CET hidden (D5)",
         0xc000_0104 => "TSC_RATIO: TSC scaling is never used (D5), CPUID TscRateMsr hidden with SVM",
         0xc001_0117 => "VM_HSAVE_PA: SVM hidden, no nested SVM (D5)",
-        0xc001_011f => "VIRT_SPEC_CTRL: VIRT_SSBD not emulated",
         0x4000_0000..=0x4000_01ff => "Hyper-V synthetic MSRs: no Hyper-V enlightenments (D5)",
         0x4b56_4d02..=0x4b56_4d07 => "KVM PV async-PF/steal/EOI/poll MSRs: all PV features except clocksource hidden (D5)",
         _ => return None,
@@ -53,7 +52,7 @@ fn hidden_reason(m: u32) -> Option<&'static str> {
 
 #[test]
 fn index_list_is_a_subset_of_linuxs_and_every_gap_has_a_reason() {
-    let o: BTreeSet<u32> = msr_index_list(&IndexOpts { lapic_in_kernel: true }).into_iter().collect();
+    let o: BTreeSet<u32> = msr_index_list(&IndexOpts { lapic_in_kernel: true, virt_ssbd: true }).into_iter().collect();
     let g = index_golden();
     assert_eq!(g.len(), 104);
     let extra: Vec<u32> = o.difference(&g).cloned().collect();
@@ -62,9 +61,9 @@ fn index_list_is_a_subset_of_linuxs_and_every_gap_has_a_reason() {
         assert!(hidden_reason(*m).is_some(), "{m:#x} is in Linux's index list, we do not offer it, and no reason is recorded");
     }
     for m in &o { assert!(hidden_reason(*m).is_none(), "{m:#x} is both offered and hidden"); }
-    let no_lapic = msr_index_list(&IndexOpts { lapic_in_kernel: false });
-    assert!(!no_lapic.contains(&MSR_TSC_DEADLINE) && msr_index_list(&IndexOpts { lapic_in_kernel: true }).contains(&MSR_TSC_DEADLINE));
-    let mut s = msr_index_list(&IndexOpts { lapic_in_kernel: true });
+    let no_lapic = msr_index_list(&IndexOpts { lapic_in_kernel: false, virt_ssbd: true });
+    assert!(!no_lapic.contains(&MSR_TSC_DEADLINE) && msr_index_list(&IndexOpts { lapic_in_kernel: true, virt_ssbd: true }).contains(&MSR_TSC_DEADLINE));
+    let mut s = msr_index_list(&IndexOpts { lapic_in_kernel: true, virt_ssbd: true });
     s.dedup();
     assert_eq!(s.len(), o.len(), "no duplicates");
 }
@@ -143,7 +142,7 @@ fn every_golden_set_msrs_entry_is_accepted_or_has_a_hide_reason() {
 fn every_offered_msr_is_readable_and_writable_somewhere() {
     let f = features();
     let mut file = MsrFile::new(&HOST);
-    for m in msr_index_list(&IndexOpts { lapic_in_kernel: true }) {
+    for m in msr_index_list(&IndexOpts { lapic_in_kernel: true, virt_ssbd: true }) {
         match file.read(m, &f) {
             Ok(_) | Err(MsrErr::Elsewhere(_)) => {}
             Err(MsrErr::Gp) => panic!("offered MSR {m:#x} reads as #GP"),
@@ -366,4 +365,20 @@ fn feature_derivation_from_the_golden_table() {
     let f = features();
     assert_eq!(f.phys_bits, 48);
     assert!(f.rdtscp && f.osvw && f.psfd);
+}
+
+#[test]
+fn virt_spec_ctrl_msr() {
+    let f = MsrFeatures { virt_ssbd: true, ..features() };
+    let mut m = MsrFile::new(&HOST);
+    assert_eq!(m.read(MSR_VIRT_SPEC_CTRL, &f), Ok(0));
+    assert_eq!(m.write(MSR_VIRT_SPEC_CTRL, SPEC_CTRL_SSBD, false, &f), Ok(Effect::None));
+    assert_eq!(m.read(MSR_VIRT_SPEC_CTRL, &f), Ok(4));
+    // only bit 2 exists
+    assert_eq!(m.write(MSR_VIRT_SPEC_CTRL, 1, false, &f), Err(MsrErr::Gp));
+    assert_eq!(m.write(MSR_VIRT_SPEC_CTRL, 8, false, &f), Err(MsrErr::Gp));
+    // absent without the CPUID bit
+    let off = MsrFeatures { virt_ssbd: false, ..f };
+    assert_eq!(m.read(MSR_VIRT_SPEC_CTRL, &off), Err(MsrErr::Gp));
+    assert_eq!(m.write(MSR_VIRT_SPEC_CTRL, 0, false, &off), Err(MsrErr::Gp));
 }

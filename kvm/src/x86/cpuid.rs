@@ -86,13 +86,15 @@ pub mod mask {
     /// Fn8000_0007 EDX: invariant TSC only (bit 8).
     pub const E7_EDX: u32 = 1 << 8;
     /// Fn8000_0008 EBX: CLZERO, RstrFpErrPtrs, WBNOINVD, IBPB, IBRS, STIBP, always-on/preferred/same-mode IBRS bits, SSBD,
-    /// SSB_NO, PSFD, BTC_NO. Hidden: InstRetCntMsr (1), RDPRU (4), MCOMMIT, VIRT_SSBD (25, MSR not emulated), IBPB_RET.
+    /// SSB_NO, PSFD, BTC_NO. Hidden: InstRetCntMsr (1), RDPRU (4), MCOMMIT, IBPB_RET. VIRT_SSBD (25) is added by `mask_leaf` when the host has SSBD.
     pub const E8_EBX: u32 = (1 << 0) | (1 << 2) | (1 << 9) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17)
         | (1 << 18) | (1 << 19) | (1 << 24) | (1 << 26) | (1 << 28) | (1 << 29);
     pub const E8_EBX_IBPB: u32 = 1 << 12;
     pub const E8_EBX_IBRS: u32 = 1 << 14;
     pub const E8_EBX_STIBP: u32 = 1 << 15;
     pub const E8_EBX_SSBD: u32 = 1 << 24;
+    /// VIRT_SSBD: offered whenever the host can set SPEC_CTRL.SSBD (the MSR is emulated, `msr::MSR_VIRT_SPEC_CTRL`).
+    pub const E8_EBX_VIRT_SSBD: u32 = 1 << 25;
     /// Fn8000_0021 EAX: NoNestedDataBp, FsGsKernelGsBaseNonSerializing, LFenceAlwaysSerializing, NullSelectClearsBase,
     /// NoSmmCtlMSR. Hidden: UpperAddressIgnore (6), AutomaticIBRS (8): the guest EFER bits are not accepted by `msr::validate_efer`.
     pub const E21_EAX: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 9);
@@ -154,7 +156,8 @@ fn mask_leaf(function: u32, index: u32, h: [u32; 4], hostf: &dyn Fn(u32, u32) ->
             // eax: host phys/linear widths plus GuestPhysAddrSize = phys width capped at 48 (NPT is 4-level).
             let phys = h[0] & 0xff;
             let gp = if phys > 48 { 48 } else { phys };
-            [(h[0] & 0xffff) | (gp << 16), h[1] & E8_EBX, h[2], 0]
+            let virt = if h[1] & E8_EBX_SSBD != 0 { E8_EBX_VIRT_SSBD } else { 0 };
+            [(h[0] & 0xffff) | (gp << 16), (h[1] & E8_EBX) | virt, h[2], 0]
         }
         (0x8000_001d, _) => h,
         (0x8000_0021, _) => [h[0] & E21_EAX, 0, 0, 0],

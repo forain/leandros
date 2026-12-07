@@ -40,7 +40,6 @@ const VMCB_ASID: usize = 0x58;
 const VMCB_TLB_CTL: usize = 0x5C;
 const VMCB_CLEAN: usize = 0xC0;
 /// With V_SPEC_CTRL the guest value is the VMCB save-area field at this offset (hardware swaps it).
-#[allow(dead_code)]
 pub const VMCB_SPEC_CTRL: usize = 0x400 + 0x2E0;
 const TLB_FLUSH_ALL_ASID: u8 = 1;
 const TLB_FLUSH_ASID: u8 = 3;
@@ -63,6 +62,8 @@ pub struct HostCaps {
     pub v_spec_ctrl: bool,
     pub spec_ctrl: bool,
     pub ibpb: bool,
+    /// SPEC_CTRL.SSBD exists on the host (Fn8000_0008 EBX[24]): VIRT_SSBD is emulated through it.
+    pub ssbd: bool,
     pub auto_ibrs: bool,
     pub rdtscp: bool,
     pub xsave: bool,
@@ -75,7 +76,7 @@ static CAPS_NASID: AtomicU32 = AtomicU32::new(0);
 const B_NPT: u32 = 1; const B_NRIPS: u32 = 2; const B_CLEAN: u32 = 4; const B_FBA: u32 = 8;
 const B_DA: u32 = 16; const B_PF: u32 = 32; const B_TSCR: u32 = 64; const B_VSPEC: u32 = 128;
 const B_SPEC: u32 = 256; const B_IBPB: u32 = 512; const B_AIBRS: u32 = 1024; const B_RDTSCP: u32 = 2048;
-const B_XSAVE: u32 = 4096; const B_OK: u32 = 1 << 31;
+const B_XSAVE: u32 = 4096; const B_SSBD: u32 = 8192; const B_OK: u32 = 1 << 31;
 
 fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };
@@ -99,6 +100,7 @@ pub fn decode_caps(svm_eax: u32, svm_ebx: u32, svm_edx: u32, ext1_edx: u32, ext8
         v_spec_ctrl: svm_edx & (1 << 20) != 0 && ibrs,
         spec_ctrl: ibrs,
         ibpb: (ext8_ebx >> 12) & 1 != 0 || (l7_edx >> 26) & 1 != 0,
+        ssbd: ibrs && (ext8_ebx >> 24) & 1 != 0,
         auto_ibrs: ext21_eax & (1 << 8) != 0,
         rdtscp: ext1_edx & (1 << 27) != 0,
         xsave: l1_ecx & (1 << 26) != 0 && svm_eax != u32::MAX,
@@ -127,7 +129,7 @@ pub fn caps() -> Option<HostCaps> {
                 for (f, b) in [(c.npt, B_NPT), (c.nrips, B_NRIPS), (c.vmcb_clean, B_CLEAN), (c.flush_by_asid, B_FBA),
                                (c.decode_assists, B_DA), (c.pause_filter, B_PF), (c.tsc_rate, B_TSCR),
                                (c.v_spec_ctrl, B_VSPEC), (c.spec_ctrl, B_SPEC), (c.ibpb, B_IBPB),
-                               (c.auto_ibrs, B_AIBRS), (c.rdtscp, B_RDTSCP), (c.xsave, B_XSAVE)] {
+                               (c.auto_ibrs, B_AIBRS), (c.rdtscp, B_RDTSCP), (c.xsave, B_XSAVE), (c.ssbd, B_SSBD)] {
                     if f { bits |= b; }
                 }
                 bits |= B_OK;
@@ -146,7 +148,7 @@ pub fn caps() -> Option<HostCaps> {
         npt: b & B_NPT != 0, nrips: b & B_NRIPS != 0, vmcb_clean: b & B_CLEAN != 0,
         flush_by_asid: b & B_FBA != 0, decode_assists: b & B_DA != 0, pause_filter: b & B_PF != 0,
         tsc_rate: b & B_TSCR != 0, v_spec_ctrl: b & B_VSPEC != 0, spec_ctrl: b & B_SPEC != 0,
-        ibpb: b & B_IBPB != 0, auto_ibrs: b & B_AIBRS != 0, rdtscp: b & B_RDTSCP != 0, xsave: b & B_XSAVE != 0,
+        ibpb: b & B_IBPB != 0, ssbd: b & B_SSBD != 0, auto_ibrs: b & B_AIBRS != 0, rdtscp: b & B_RDTSCP != 0, xsave: b & B_XSAVE != 0,
     })
 }
 
@@ -284,8 +286,11 @@ pub struct VmrunCtx {
     pub spec_swap: u64,
     pub guest_spec: u64,
     pub host_spec: u64,
+    /// Nonzero: IBPB right after the exit (kvm.srso=ibpb_exit), before any host branch runs.
+    pub ibpb_exit: u64,
 }
-const _: () = assert!(core::mem::offset_of!(VmrunCtx, spec_swap) == 128 && core::mem::offset_of!(VmrunCtx, host_spec) == 144);
+const _: () = assert!(core::mem::offset_of!(VmrunCtx, spec_swap) == 128 && core::mem::offset_of!(VmrunCtx, host_spec) == 144
+    && core::mem::offset_of!(VmrunCtx, ibpb_exit) == 152);
 
 /// One vCPU's hardware-facing state for `run`.
 pub struct HwVcpu {
@@ -301,13 +306,17 @@ pub struct HwVcpu {
     pub tsc_aux: u64,
     /// Guest SPEC_CTRL for the MSR-swap mode (with V_SPEC_CTRL it lives in the VMCB save area).
     pub spec_ctrl: u64,
+    /// The guest owns SPEC_CTRL directly (MSRPM bit clear): its value is live in the MSR / VMCB and read back after each exit.
+    pub spec_pass: bool,
+    /// Guest VIRT_SPEC_CTRL.SSBD: ORed into the SPEC_CTRL the guest runs with (never visible in `spec_ctrl`).
+    pub virt_ssbd: bool,
     /// Ask for a TLB flush of this vCPU's ASID on the next entry (NPT change, flush protocol).
     pub flush: bool,
     pub asid: AsidSlot,
 }
 impl HwVcpu {
     pub fn new(vmcb: *mut u8, vmcb_pa: u64, vm_id: u64) -> HwVcpu {
-        HwVcpu { vmcb, vmcb_pa, vm_id, gpr: [0; 14], xcr0: 0, switch_tsc_aux: false, tsc_aux: 0, spec_ctrl: 0, flush: false,
+        HwVcpu { vmcb, vmcb_pa, vm_id, gpr: [0; 14], xcr0: 0, switch_tsc_aux: false, tsc_aux: 0, spec_ctrl: 0, spec_pass: false, virt_ssbd: false, flush: false,
                  asid: AsidSlot::default() }
     }
 }
@@ -373,6 +382,16 @@ pub struct RunOut {
     pub aborted: bool,
 }
 
+/// kvm.srso: IBPB on every #VMEXIT (default; protects the host from guest-trained predictors, SRSO included).
+/// Off assumes trusted guests. Set once at boot by the kernel from the command line.
+static IBPB_EXIT: AtomicBool = AtomicBool::new(true);
+pub fn set_ibpb_exit(on: bool) { IBPB_EXIT.store(on, Ordering::Relaxed); }
+pub fn ibpb_exit() -> bool { IBPB_EXIT.load(Ordering::Relaxed) }
+static IBPB_EXITS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// IBPBs issued on the exit path since boot (all CPUs).
+pub fn ibpb_exit_count() -> u64 { IBPB_EXITS.iter().map(|a| a.load(Ordering::Relaxed)).sum() }
+/// Host SPEC_CTRL as first seen (u64::MAX = not read yet); the kernel never writes it, so the swap is skipped while both sides are 0.
+static HOST_SPEC: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_VM: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -406,6 +425,7 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
 
     // ASID generation and TLB control, VMCB clean bits, IBPB on a switch to another VM.
     let (slot, tlb) = asid_assign(&ASIDS[cpu], cpu, hw.asid, c.nasid, c.flush_by_asid, hw.flush);
+    let moved_vmcb = LAST_VMCB[cpu].load(Ordering::Relaxed) != hw.vmcb_pa;
     let moved = hw.asid.cpu != cpu || hw.asid.asid == 0 || LAST_VMCB[cpu].load(Ordering::Relaxed) != hw.vmcb_pa;
     hw.asid = slot;
     hw.flush = false;
@@ -413,17 +433,28 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     hw.vmcb.add(VMCB_TLB_CTL).write_volatile(tlb);
     if moved && c.vmcb_clean { (hw.vmcb.add(VMCB_CLEAN) as *mut u32).write_volatile(0); }
     LAST_VMCB[cpu].store(hw.vmcb_pa, Ordering::Relaxed);
-    if LAST_VM[cpu].swap(hw.vm_id, Ordering::Relaxed) != hw.vm_id && c.ibpb { wrmsr_raw(MSR_PRED_CMD, 1); }
+    // A different VMCB (another vCPU or VM) on this CPU: the previous guest's predictions must not steer this one. With
+    // ibpb_exit the barrier already ran at the previous exit, so it is not repeated here.
+    let switched = LAST_VM[cpu].swap(hw.vm_id, Ordering::Relaxed) != hw.vm_id || moved_vmcb;
+    let ibpb_exit = c.ibpb && IBPB_EXIT.load(Ordering::Relaxed);
+    if switched && c.ibpb && !ibpb_exit { wrmsr_raw(MSR_PRED_CMD, 1); }
 
-    let swap = c.spec_ctrl && !c.v_spec_ctrl;
+    // Guest SPEC_CTRL as it must be while the guest runs: its own value plus VIRT_SSBD's bit.
+    let virt = if hw.virt_ssbd && c.ssbd { 4u64 } else { 0 };
+    let eff = hw.spec_ctrl | virt;
+    if c.spec_ctrl && HOST_SPEC.load(Ordering::Relaxed) == u64::MAX { HOST_SPEC.store(rdmsr_raw(MSR_SPEC_CTRL), Ordering::Relaxed); }
+    let host_nz = c.spec_ctrl && HOST_SPEC.load(Ordering::Relaxed) != 0;
+    // MSR swap only while the guest or the host has something in SPEC_CTRL; with V_SPEC_CTRL the hardware swaps it.
+    let swap = c.spec_ctrl && !c.v_spec_ctrl && (hw.spec_pass || eff != 0 || host_nz);
+    if c.v_spec_ctrl { (hw.vmcb.add(VMCB_SPEC_CTRL) as *mut u64).write_volatile(eff); }
     let mut ctx = VmrunCtx { vmcb_pa: hw.vmcb_pa, host_vmcb_pa: HOST_PAGE[cpu].load(Ordering::Relaxed), gpr: hw.gpr,
-                             spec_swap: swap as u64, guest_spec: hw.spec_ctrl, host_spec: 0 };
+                             spec_swap: swap as u64, guest_spec: eff, host_spec: 0, ibpb_exit: ibpb_exit as u64 };
     let before = if check { Some(host_snapshot(&c)) } else { None };
     let host_xcr0 = if hw.xcr0 != 0 && c.xsave { let h = xgetbv0(); if h != hw.xcr0 { xsetbv0(hw.xcr0); } h } else { 0 };
     let host_aux = if hw.switch_tsc_aux && c.rdtscp { let h = rdmsr_raw(MSR_TSC_AUX); wrmsr_raw(MSR_TSC_AUX, hw.tsc_aux); h } else { 0 };
     if swap {
         ctx.host_spec = rdmsr_raw(MSR_SPEC_CTRL);
-        if ctx.host_spec != hw.spec_ctrl { wrmsr_raw(MSR_SPEC_CTRL, hw.spec_ctrl); }
+        if ctx.host_spec != eff { wrmsr_raw(MSR_SPEC_CTRL, eff); }
     }
 
     let abi_bad = if check { svm_vmrun_canary(&mut ctx) } else { svm_vmrun_asm(&mut ctx); 0 };
@@ -432,7 +463,12 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     if hw.xcr0 != 0 && c.xsave && host_xcr0 != 0 && host_xcr0 != hw.xcr0 { xsetbv0(host_xcr0); }
     let state_changed = match before { Some(b) => host_snapshot(&c) != b, None => false };
     hw.gpr = ctx.gpr;
-    if swap { hw.spec_ctrl = ctx.guest_spec; }
+    if ibpb_exit { IBPB_EXITS[cpu].fetch_add(1, Ordering::Relaxed); }
+    // Read the guest's value back only when it can have changed it itself (direct access); else the intercept path owns it.
+    if hw.spec_pass {
+        let v = if c.v_spec_ctrl { (hw.vmcb.add(VMCB_SPEC_CTRL) as *const u64).read_volatile() } else if swap { ctx.guest_spec } else { hw.spec_ctrl | virt };
+        hw.spec_ctrl = v & !virt;
+    }
     // STGI, then always one interrupt window (also for a caller that runs with IF=0): whatever made
     // the guest exit through INTR is pending and must be taken now, or the next entry exits again.
     asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));

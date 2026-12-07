@@ -37,7 +37,7 @@ pub fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_GET_SUPPORTED_CPUID => cpuid_out(arg, &cpuid::supported_cpuid(&host_cpuid, &cpuid::Opts { lapic_in_kernel: true })),
         KVM_GET_EMULATED_CPUID => cpuid_out(arg, &cpuid::emulated_cpuid()),
-        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: true })),
+        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: true, virt_ssbd: arch_x86_64::kvm::svm::caps().map_or(false, |c| c.ssbd) })),
         KVM_GET_MSR_FEATURE_INDEX_LIST => u32_list_out(arg, &msr::msr_feature_list()),
         KVM_X86_GET_MCE_CAP_SUPPORTED => wr(arg, &msr::MsrFile::mce_cap_supported()),
         KVM_GET_MSRS => msrs_io(None, arg),

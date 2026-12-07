@@ -3,7 +3,7 @@
 // extern "C" fn svm_vmrun_asm(ctx: *mut VmrunCtx)    rdi = ctx
 // VmrunCtx (kvm/svm.rs, repr(C)):
 //   +0 vmcb_pa  +8 host_vmcb_pa  +16.. gpr[14] = rbx rcx rdx rsi rdi rbp r8 r9 r10 r11 r12 r13 r14 r15
-//   +128 spec_swap  +136 guest_spec  +144 host_spec
+//   +128 spec_swap  +136 guest_spec  +144 host_spec  +152 ibpb_exit
 //
 // Called with IF=0 and GIF=0 (CLGI) by the Rust caller, which has already switched XCR0, TSC_AUX and
 // written the guest SPEC_CTRL. Host state outside the VMRUN world (FS/GS/KernelGSbase/TR/LDTR/STAR/
@@ -69,6 +69,13 @@ svm_vmrun_asm:
     .byte 0x0f, 0x01, 0xdb        // vmsave: guest FS/GS/TR/LDTR/KernelGSbase/STAR/... -> guest VMCB
     mov  rax, [rbx + 8]
     .byte 0x0f, 0x01, 0xda        // vmload: host state back
+    cmp  qword ptr [rbx + 152], 0
+    je   8f
+    mov  ecx, 0x49                // IA32_PRED_CMD.IBPB: drop what the guest trained, before any host return runs on it
+    mov  eax, 1
+    xor  edx, edx
+    wrmsr
+8:
     cmp  qword ptr [rbx + 128], 0
     je   2f
     mov  ecx, 0x48                // IA32_SPEC_CTRL: keep the guest's value, put the host's back

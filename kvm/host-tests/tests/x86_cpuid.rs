@@ -47,7 +47,7 @@ const ALLOWED: &[(u32, u32, usize, u32, &str)] = &[
     (0xd, 1, 2, 0x0000_1800, "XSS supported bits (CET_U/CET_S) hidden (D5): XSS = 0"),
     (0x4000_0001, 0, 0, 0x0000_7ef2, "KVM PV features: only CLOCKSOURCE, CLOCKSOURCE2, CLOCKSOURCE_STABLE_BIT offered (D5)"),
     (0x8000_0001, 0, 2, 0x0080_0004, "SVM hidden (no nested SVM, D5); PerfCtrExtCore hidden (no guest PMU)"),
-    (0x8000_0008, 0, 1, 0x6214_0000, "bits 18 (IBRS_PREFERRED) and 29 (BTC_NO) are host hints we pass through (Linux hides them); bits 20, 25 (VIRT_SSBD, MSR not emulated) and 30 (IBPB_RET) are not claimed"),
+    (0x8000_0008, 0, 1, 0x6014_0000, "bits 18 (IBRS_PREFERRED) and 29 (BTC_NO) are host hints we pass through (Linux hides them); bits 20 and 30 (IBPB_RET) are not claimed; VIRT_SSBD (25) matches Linux"),
     (0x8000_000a, 0, 0, 0x0000_0001, "SVM revision: SVM hidden (D5)"),
     (0x8000_000a, 0, 1, 0x0000_0008, "SVM ASIDs: SVM hidden (D5)"),
     (0x8000_000a, 0, 3, 0x1203_147b, "SVM features: SVM hidden (D5)"),

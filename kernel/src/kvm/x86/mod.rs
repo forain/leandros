@@ -70,7 +70,21 @@ pub(super) fn early() {
 pub(super) fn host_ready() -> bool {
     arch_x86_64::kvm::svm::caps().map_or(false, |c| c.npt)
 }
+/// `kvm.srso=ibpb_exit|off` (default ibpb_exit): IBPB on every #VMEXIT. `off` is for hosts that only run trusted guests.
+fn srso_knob() {
+    let v = crate::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix("kvm.srso=")).last());
+    let on = match v { None | Some("ibpb_exit") => true, Some("off") => false, Some(_) => {
+        serial_print_str("[KVM] kvm.srso: unknown value, using ibpb_exit (valid: ibpb_exit, off)\n"); true } };
+    arch_x86_64::kvm::svm::set_ibpb_exit(on);
+    if arch_x86_64::kvm::svm::caps().map_or(false, |c| !c.ibpb) && on {
+        serial_print_str("[KVM] kvm.srso=ibpb_exit but the CPU has no IBPB: nothing to issue\n");
+    } else {
+        serial_print_str(if on { "[KVM] kvm.srso=ibpb_exit: IBPB on every VM exit (guests are untrusted)\n" }
+                         else { "[KVM] kvm.srso=off: no IBPB on VM exit (trusted guests only)\n" });
+    }
+}
 pub(super) fn install_backends() {
+    srso_knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
     sched::set_kvm_kick_hook(run::kick_cpu);
@@ -78,6 +92,8 @@ pub(super) fn install_backends() {
 pub(super) fn post_init() {}
 pub(super) fn ipa_max_bits() -> u32 { 48 }
 pub(super) fn mmap_size() -> usize { 8192 }
+pub const CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
+pub const CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
 /// KVM_CHECK_EXTENSION on x86 (svm-A.md 2.1 "Caps nonzero in M1"); everything not listed answers 0.
 pub(super) fn check_extension(c: u32) -> Option<i32> {
     use uapi::*;
@@ -101,6 +117,9 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         KVM_CAP_MCE => ::kvm::x86::msr::MsrFile::mce_cap_supported() as i32,
         KVM_CAP_VM_TYPES => 1,
         KVM_CAP_TSC_CONTROL => 0,
+        // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
+        CAP_LEANDROS_SRSO => arch_x86_64::kvm::svm::ibpb_exit() as i32,
+        CAP_LEANDROS_IBPB_EXITS => (arch_x86_64::kvm::svm::ibpb_exit_count() & 0x7fff_ffff) as i32,
         _ => 0,
     })
 }

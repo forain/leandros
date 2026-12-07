@@ -273,6 +273,59 @@ g_tsc_s:
   hlt
 .globl g_tsc_e
 g_tsc_e:
+.globl g_spec_s
+g_spec_s:
+  mov $0x48, %ecx
+  rdmsr
+  mov %eax, 0x2000
+  mov $0x48, %ecx
+  mov $1, %eax
+  xor %edx, %edx
+  wrmsr
+  mov $0x48, %ecx
+  rdmsr
+  mov %eax, 0x2004
+  mov $0x80, %dx
+  out %al, %dx
+  mov 0x2040, %edi
+  rdtsc
+  mov %eax, 0x2020
+  mov %edx, 0x2024
+1:
+  xor %eax, %eax
+  cpuid
+  dec %edi
+  jnz 1b
+  rdtsc
+  mov %eax, 0x2028
+  mov %edx, 0x202c
+  mov $0x48, %ecx
+  rdmsr
+  mov %eax, 0x200c
+  mov $0x80000008, %eax
+  xor %ecx, %ecx
+  cpuid
+  mov %ebx, 0x2010
+  test $0x2000000, %ebx
+  jz 2f
+  mov $0xc001011f, %ecx
+  mov $4, %eax
+  xor %edx, %edx
+  wrmsr
+  rdmsr
+  mov %eax, 0x2014
+2:
+  mov $0x48, %ecx
+  xor %eax, %eax
+  xor %edx, %edx
+  wrmsr
+  rdmsr
+  mov %eax, 0x2018
+  mov $0x80, %dx
+  out %al, %dx
+  hlt
+.globl g_spec_e
+g_spec_e:
 .globl g_adj_s
 g_adj_s:
   mov $0x3b, %ecx
@@ -536,7 +589,7 @@ extern "C" {
     static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
     static g_ro_s: u8; static g_ro_e: u8; static g_dirty_s: u8; static g_dirty_e: u8; static g_long_s: u8; static g_long_e: u8;
-    static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8;
+    static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
     static g_hv_s: u8; static g_hv_e: u8; static g_x2_s: u8; static g_x2_e: u8; static g_td_s: u8; static g_td_e: u8;
     static g_ip0_s: u8; static g_ip0_e: u8; static g_ip1_s: u8; static g_ip1_e: u8; static g_wm_s: u8; static g_wm_e: u8;
     static g_wf_s: u8; static g_wf_e: u8; static g_we_s: u8; static g_we_e: u8; static g_la_s: u8; static g_la_e: u8;
@@ -1311,6 +1364,62 @@ unsafe fn ph_tscadj() -> bool {
     pass(n, b"TSC_ADJUST: host write restores only, guest write moves the TSC, guest TSC write moves TSC_ADJUST")
 }
 
+const KVM_CHECK_EXTENSION_: usize = 0xAE03;
+/// LeandrOS private read-only caps: kvm.srso mode (1 = IBPB on every exit) and the exit-IBPB count.
+const KVM_CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
+const KVM_CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
+
+/// Guest SPEC_CTRL (dynamic passthrough after the first non-zero write), VIRT_SSBD, and the kvm.srso knob: with
+/// ibpb_exit every exit issues an IBPB (the count follows the exits), with off none does. Also prints the round-trip
+/// cost of a CPUID exit (INFO line, compare the two modes by booting with kvm.srso=off).
+unsafe fn ph_specctrl() -> bool {
+    let n = b"specctrl";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    static mut C: Cpuid2 = Cpuid2 { nent: 0, pad: 0, e: [CpuidEnt { function: 0, index: 0, flags: 0, eax: 0, ebx: 0, ecx: 0, edx: 0, pad: [0; 3] }; 128] };
+    C.nent = 128;
+    if ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &mut C as *mut Cpuid2) != 0 { return fail(n, b"GET_SUPPORTED_CPUID errno", errno() as u64); }
+    let nent = C.nent as usize;
+    let e8 = (0..nent).map(|i| C.e[i]).find(|e| e.function == 0x8000_0008).map_or(0, |e| e.ebx);
+    if e8 & (1 << 14) == 0 { return skip(n, b"host has no IBRS: SPEC_CTRL is not offered to guests"); }
+    let virt = e8 & (1 << 25) != 0;
+    let mode = ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_SRSO) as u64;
+    let Some(x) = setup_x(n, kvm, code!(g_spec_s, g_spec_e)) else { return false };
+    if ioctl(x.vcpu, KVM_SET_CPUID2, &mut C as *mut Cpuid2) != 0 { return fail(n, b"SET_CPUID2 errno", errno() as u64); }
+    const LOOP: u32 = 4000;
+    (x.ram.add(0x2040) as *mut u32).write_volatile(LOOP);
+    let c0 = ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_IBPB_EXITS) as u64;
+    if !expect_io(n, &x, b"after first SPEC_CTRL write", 0x80, true, 1) { return false; }
+    if mem32(&x, 0x2000) != 0 { return fail(n, b"SPEC_CTRL reset value", mem32(&x, 0x2000) as u64); }
+    if mem32(&x, 0x2004) != 1 { return fail(n, b"guest rdmsr SPEC_CTRL after wrmsr 1", mem32(&x, 0x2004) as u64); }
+    if get_msr(x.vcpu, 0x48) != Some(1) { return fail(n, b"GET_MSRS SPEC_CTRL after guest write", get_msr(x.vcpu, 0x48).unwrap_or(99)); }
+    if !expect_io(n, &x, b"after the CPUID loop", 0x80, true, 1) { return false; }
+    if mem32(&x, 0x200c) != 1 { return fail(n, b"SPEC_CTRL after 4000 exits", mem32(&x, 0x200c) as u64); }
+    if virt {
+        if mem32(&x, 0x2014) != 4 { return fail(n, b"guest rdmsr VIRT_SPEC_CTRL after wrmsr 4", mem32(&x, 0x2014) as u64); }
+        if set_msr(x.vcpu, 0xc001_011f, 8) { return fail(n, b"VIRT_SPEC_CTRL accepted a reserved bit", 8); }
+        if get_msr(x.vcpu, 0xc001_011f) != Some(4) { return fail(n, b"GET_MSRS VIRT_SPEC_CTRL", 0); }
+    } else if set_msr(x.vcpu, 0xc001_011f, 4) {
+        return fail(n, b"VIRT_SPEC_CTRL accepted without the CPUID bit", 0);
+    }
+    if !expect(n, &x, b"hlt", X_HLT) { return false; }
+    if mem32(&x, 0x2018) != 0 { return fail(n, b"SPEC_CTRL after guest wrmsr 0", mem32(&x, 0x2018) as u64); }
+    if get_msr(x.vcpu, 0x48) != Some(0) { return fail(n, b"GET_MSRS SPEC_CTRL after clear", get_msr(x.vcpu, 0x48).unwrap_or(99)); }
+    // The knob: every exit of this run issued an IBPB (>= the loop), or none did.
+    let d = (ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_IBPB_EXITS) as u64).wrapping_sub(c0) & 0x7fff_ffff;
+    if mode == 1 && d < LOOP as u64 { return fail(n, b"kvm.srso=ibpb_exit but exit IBPBs issued", d); }
+    if mode == 0 && d != 0 { return fail(n, b"kvm.srso=off but exit IBPBs issued", d); }
+    let t0 = mem64(&x, 0x2020);
+    let t1 = mem64(&x, 0x2028);
+    let khz = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize).max(1) as u64;
+    let cyc = t1.wrapping_sub(t0) / LOOP as u64;
+    let mut l = Line::new();
+    l.s(b"kvm.srso=").s(if mode == 1 { &b"ibpb_exit"[..] } else { &b"off"[..] }).s(b" cpuid exit round trip: ").d(cyc).s(b" cycles = ").d(cyc * 1_000_000 / khz).s(b" ns, exit IBPBs ").d(d);
+    Line::new().s(b"KVMTEST specctrl INFO ").s(&l.b[..l.n]).flush();
+    pass(n, if virt { &b"SPEC_CTRL direct after the first non-zero write (survives 4000 exits, reads back, clears), VIRT_SSBD MSR, kvm.srso honoured"[..] }
+            else { &b"SPEC_CTRL direct after the first non-zero write (survives 4000 exits, reads back, clears), kvm.srso honoured (no VIRT_SSBD on this host)"[..] })
+}
+
 unsafe fn ph_xsave() -> bool {
     let n = b"xsave";
     let kvm = open_kvm();
@@ -1752,11 +1861,12 @@ unsafe fn ph_splitreplay() -> bool {
     pass(n, b"QEMU split-mode setup replayed: caps, SPLIT_IRQCHIP(24) (25 and late enable refused), 24 MSI routes, MP_STATE, GET/SET_LAPIC equal to Linux's reset pages, IRQ_LINE_STATUS")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 32] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 33] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
+    (b"specctrl", ph_specctrl),
 ];
 

@@ -39,6 +39,8 @@ pub const MSR_HWCR: u32 = 0xc001_0015;
 pub const MSR_OSVW_ID_LENGTH: u32 = 0xc001_0140;
 pub const MSR_OSVW_STATUS: u32 = 0xc001_0141;
 pub const MSR_DE_CFG: u32 = 0xc001_1029;
+/// AMD VIRT_SPEC_CTRL (hypervisor-emulated SSBD for guests without SPEC_CTRL.SSBD): bit 2 only.
+pub const MSR_VIRT_SPEC_CTRL: u32 = 0xc001_011f;
 /// Old and new KVM paravirtual clock MSRs.
 pub const MSR_KVM_WALL_CLOCK: u32 = 0x11;
 pub const MSR_KVM_SYSTEM_TIME: u32 = 0x12;
@@ -130,6 +132,7 @@ pub struct MsrFeatures {
     pub stibp: bool,
     pub ssbd: bool,
     pub psfd: bool,
+    pub virt_ssbd: bool,
     pub arch_cap: bool,
     pub rdtscp: bool,
     /// MAXPHYADDR the guest sees (Fn8000_0008 EAX[7:0]).
@@ -156,6 +159,7 @@ impl MsrFeatures {
             m.stibp = e.ebx & (1 << 15) != 0;
             m.ssbd = e.ebx & (1 << 24) != 0;
             m.psfd = e.ebx & (1 << 28) != 0;
+            m.virt_ssbd = e.ebx & (1 << 25) != 0;
         }
         m
     }
@@ -222,6 +226,7 @@ pub struct MsrFile {
     pub osvw_status: u64,
     pub patch_level: u64,
     pub spec_ctrl: u64,
+    pub virt_spec_ctrl: u64,
     pub arch_cap: u64,
 }
 
@@ -230,7 +235,7 @@ impl MsrFile {
         let mut m = MsrFile {
             mtrr_def_type: 0, mtrr_fixed: [0; 11], mtrr_var: [[0; 2]; 8], mcg_cap: 0, mcg_status: 0, mcg_ctl: !0,
             banks: Vec::new(), hwcr: 0, de_cfg: DE_CFG_LFENCE_SERIALIZE, osvw_length: h.osvw_length,
-            osvw_status: h.osvw_status, patch_level: h.patch_level, spec_ctrl: 0, arch_cap: ARCH_CAP_SUPPORTED,
+            osvw_status: h.osvw_status, patch_level: h.patch_level, spec_ctrl: 0, virt_spec_ctrl: 0, arch_cap: ARCH_CAP_SUPPORTED,
         };
         let _ = m.setup_mce(MCG_CTL_P | DEFAULT_MCE_BANKS);
         m
@@ -258,6 +263,7 @@ impl MsrFile {
         match idx {
             MSR_PATCH_LEVEL => Ok(self.patch_level),
             MSR_SPEC_CTRL if f.spec_ctrl_mask() != 0 => Ok(self.spec_ctrl),
+            MSR_VIRT_SPEC_CTRL if f.virt_ssbd => Ok(self.virt_spec_ctrl),
             MSR_ARCH_CAPABILITIES if f.arch_cap => Ok(self.arch_cap),
             MSR_HWCR => Ok(self.hwcr),
             MSR_DE_CFG => Ok(self.de_cfg),
@@ -288,6 +294,10 @@ impl MsrFile {
             MSR_SPEC_CTRL if f.spec_ctrl_mask() != 0 => {
                 if v & !f.spec_ctrl_mask() != 0 { return Err(MsrErr::Gp); }
                 self.spec_ctrl = v;
+            }
+            MSR_VIRT_SPEC_CTRL if f.virt_ssbd => {
+                if v & !SPEC_CTRL_SSBD != 0 { return Err(MsrErr::Gp); }
+                self.virt_spec_ctrl = v;
             }
             MSR_PRED_CMD if f.ibpb => {
                 if v & !PRED_CMD_IBPB != 0 { return Err(MsrErr::Gp); }
@@ -359,6 +369,8 @@ impl MsrFile {
 pub struct IndexOpts {
     /// In-kernel LAPIC: TSC_DEADLINE is offered.
     pub lapic_in_kernel: bool,
+    /// The host can set SPEC_CTRL.SSBD: VIRT_SPEC_CTRL is emulated and listed.
+    pub virt_ssbd: bool,
 }
 
 /// `KVM_GET_MSR_INDEX_LIST`: MSRs userspace saves/restores (and so may set). Everything here is accepted by
@@ -373,6 +385,7 @@ pub fn msr_index_list(o: &IndexOpts) -> Vec<u32> {
     v.extend(0xc001_0200..=0xc001_020bu32);
     v.extend(0xc000_0300..=0xc000_0303u32);
     if o.lapic_in_kernel { v.push(MSR_TSC_DEADLINE); }
+    if o.virt_ssbd { v.push(MSR_VIRT_SPEC_CTRL); }
     v.sort_unstable();
     v
 }
