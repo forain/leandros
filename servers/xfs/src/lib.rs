@@ -192,7 +192,8 @@ impl BlockDev for RoBlk {
 impl xfs_log::BlockDev for RoBlk {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> xfs_log::Result<()> {
         // Log records are read in 512-byte multiples straight from the device (no metadata cache).
-        self.raw(daddr * 512, buf).map_err(|_| xfs_log::LogError::Io)
+        let byte = daddr.checked_mul(512).ok_or(xfs_log::LogError::Io)?;
+        self.raw(byte, buf).map_err(|_| xfs_log::LogError::Io)
     }
 }
 

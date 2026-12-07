@@ -59,6 +59,10 @@ pub enum LogError {
     Busy,
     /// A lock request out of AG order (it could deadlock).
     LockOrder,
+    /// An allocation sized from on-disk data failed.
+    NoMemory,
+    /// A bound on replay work or memory was hit; the log is refused (hostile or enormous).
+    LimitExceeded(&'static str),
     /// The write side stopped after an error; nothing more is written (the log on disk stays
     /// recoverable).
     Shutdown(&'static str),
