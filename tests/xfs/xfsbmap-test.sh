@@ -72,9 +72,11 @@ runcase() { # SCEN seed k mode
   rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfsbmap" state "$lx" "$man" 2>&1 | tail -1)"
   [ $rrc = 0 ] || st=FAIL-repair
-  case "$ours" in STATE*OK) ;; *) st=FAIL-ours;; esac
   case "$lin" in STATE*OK) ;; *) st=FAIL-linux;; esac
-  [ "${ours%% j=*}" = "${lin%% j=*}" ] || st=FAIL-differ
+  # (bui: our replay collects intents but does not finish them, only Linux shows their effect)
+  case "$tag" in bui-*) ;; *)
+    case "$ours" in STATE*OK) ;; *) st=FAIL-ours;; esac
+    [ "${ours%% j=*}" = "${lin%% j=*}" ] || st=FAIL-differ;; esac
   fe="$(freesp_eq "$lx")" || st=FAIL-freesp
   # Linux's own read of the same image (a second replay of the crash image) equals ours
   mkdir -p "$dd"
@@ -106,7 +108,7 @@ export -f runcase cleancase
 export xa
 if [ "$MODE" = broken ]; then
   # every variant must be caught by at least one case of its scenario
-  for v in "written stale" "convfirst stale" "noconv mix" "noroot deep" "normap btree"; do
+  for v in "written stale" "convfirst stale" "noconv mix" "noroot deep" "normap btree" "nobud bui"; do
     set -- $v; var="$1"; sc="$2"; : > "$OUT"
     export XFSBMAP_BREAK="$var"
     for sd in 5 8; do
@@ -126,7 +128,7 @@ one() { local ev; ev="$("$T/xfsbmap" events "$xa" "$1" 2>/dev/null | awk '{print
 export -f one
 seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
 SC="$W/scen.txt"; : > "$SC"
-for sc in btree deep unwr stale mix; do
+for sc in ${SCENS:-btree deep unwr stale bui mix}; do
   for sd in 5 8; do
     export XFSBMAP_SCEN="$([ "$sc" = mix ] && echo || echo "$sc")"
     read -r ev nm < <("$T/xfsbmap" events "$xa" $sd 2>/dev/null | awk '{print $2, $6}')
@@ -137,8 +139,8 @@ done
 awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'runcase "$@"' _ < "$SC"
-for sc in mix btree deep unwr stale; do for sd in 1 2; do cleancase $sc $sd; done; done
+for sc in ${SCENS:-mix btree deep unwr stale bui}; do for sd in 1 2; do cleancase $sc $sd; done; done
 np=$(grep -c '^PASS [a-z]*-[0-9]' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
-for sc in mix btree deep unwr stale; do t=$(grep -c "^[A-Z-]* $sc-" "$OUT"); p=$(grep -c "^PASS $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"; done
-echo "bmap crash matrix: Linux replays ours, repair -n clean, content = what the blocks ever held, linux read = ours: $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/10"
+for sc in mix btree deep unwr stale bui; do t=$(grep -c "^[A-Z-]* $sc-" "$OUT"); p=$(grep -c "^PASS $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"; done
+echo "bmap crash matrix: Linux replays ours, repair -n clean, content = what the blocks ever held, linux read = ours: $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/12"
 ! grep -q -E '^(FAIL|ERR)' "$OUT"

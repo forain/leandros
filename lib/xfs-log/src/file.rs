@@ -49,6 +49,9 @@ pub struct WRec {
     pub gen: u64,
     /// Number of snapshots taken before the write: it precedes snapshot `w` (and is after `w - 1`).
     pub w: usize,
+    /// The block's content is the pattern of (pino, pfb): the block itself unless it was moved here.
+    pub pino: u64,
+    pub pfb: u64,
 }
 
 /// Deliberate bugs for the matrix (each scenario must fail on its variant first).
@@ -192,7 +195,7 @@ impl Files {
             for (k, &fb) in dirty[i..j].iter().enumerate() {
                 let (gen, data) = &self.pages[&(ino, fb)];
                 buf.extend_from_slice(data);
-                self.writes.push(WRec { ino, fb, fsb: fsb + k as u64, gen: *gen, w: self.snaps.len() });
+                self.writes.push(WRec { ino, fb, fsb: fsb + k as u64, gen: *gen, w: self.snaps.len(), pino: ino, pfb: fb });
             }
             xl.dev.write(xl.sb.fsb_daddr(fsb), &buf, false, false)?;
             i = j;
@@ -391,5 +394,82 @@ impl Files {
             }
         }
         Ok(())
+    }
+}
+
+fn ext_at(sb: &xfs_core::sb::Superblock, fsb: u64, len: u32) -> Extent {
+    Extent { agno: sb.fsb_agno(fsb), agbno: sb.fsb_agbno(fsb), len }
+}
+
+impl Files {
+    /// Punch through mapping intents: one BUI (unmap) and one EFI (free) per extent. The blocks are
+    /// freed by the EFI, not by the unmap (a BUI never frees), and the unmap's rmap change is queued
+    /// by the BUI's own work.
+    pub fn punch_bui<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
+        self.drop_pages(ino, off, off + len);
+        let mut tp = xl.trans_alloc(RES)?;
+        let mut d = Dfops::new();
+        d.force_after_intents = self.force_intents;
+        let fk = load(xl, &mut tp, ino)?;
+        let mut any = false;
+        let sb = xl.sb.clone();
+        for e in &fk.exts {
+            let (s, t) = (e.off.max(off), e.end().min(off + len));
+            if s >= t {
+                continue;
+            }
+            any = true;
+            let p = ext_at(&sb, e.fsb + (s - e.off), (t - s) as u32);
+            d.bui(BuiWork { map: false, ino, off: s, e: p, unw: e.unw });
+            d.free(p);
+        }
+        if !any {
+            return xl.trans_cancel(tp);
+        }
+        Alloc::new(xl, &mut tp).finish(&mut d)?;
+        xl.trans_commit(tp)?;
+        self.record(xl)
+    }
+
+    /// Move the block at `soff` of `src` to the hole at `doff` of `dst`: a BUI unmap of the source
+    /// and a BUI map of the destination, no allocation or free. Returns false when the source is a
+    /// hole or the destination is mapped.
+    pub fn move_bui<D: LogDev>(&mut self, xl: &mut XLog<D>, src: u64, soff: u64, dst: u64, doff: u64) -> Result<bool> {
+        self.writeback(xl, src)?;
+        self.writeback(xl, dst)?;
+        let mut tp = xl.trans_alloc(RES)?;
+        let mut d = Dfops::new();
+        d.force_after_intents = self.force_intents;
+        let fs_ = load(xl, &mut tp, src)?;
+        let fd_ = load(xl, &mut tp, dst)?;
+        let sb = xl.sb.clone();
+        let (Some(se), None) = (fs_.lookup(soff), fd_.lookup(doff)) else {
+            xl.trans_cancel(tp)?;
+            return Ok(false);
+        };
+        let fsb = se.fsb + (soff - se.off);
+        let p = ext_at(&sb, fsb, 1);
+        d.bui(BuiWork { map: false, ino: src, off: soff, e: p, unw: se.unw });
+        d.bui(BuiWork { map: true, ino: dst, off: doff, e: p, unw: se.unw });
+        if !se.unw {
+            // the block carries the source's pattern to its new place
+            if let Some(w) = self.writes.iter().rev().find(|w| w.ino == src && w.fb == soff && w.fsb == fsb).copied() {
+                self.writes.push(WRec { ino: dst, fb: doff, fsb, gen: w.gen, w: self.snaps.len(), pino: w.pino, pfb: w.pfb });
+            }
+        }
+        self.drop_pages(src, soff, soff + 1);
+        // the destination grows to cover the block, in the transaction that logs the intents
+        let want = (doff + 1) * self.bs as u64;
+        let ip = xl.inode_mut(&mut tp, dst)?;
+        if be64(ip, 56) < want {
+            ip[56..64].copy_from_slice(&want.to_be_bytes());
+            xl.log_inode(&mut tp, dst)?;
+            let c = self.size.entry(dst).or_insert(0);
+            *c = (*c).max(doff + 1);
+        }
+        Alloc::new(xl, &mut tp).finish(&mut d)?;
+        xl.trans_commit(tp)?;
+        self.record(xl)?;
+        Ok(true)
     }
 }

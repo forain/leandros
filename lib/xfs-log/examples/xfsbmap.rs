@@ -11,7 +11,10 @@
 //!   xfsbmap selftest BASE SEED               workload that verifies every AG and the files after every op
 //! Env XFSBMAP_SCEN: "" mixed, "btree" sparse writes (extent list <-> btree), "deep" two-level tree,
 //! "unwr" preallocation and conversion, "stale" free then reuse of blocks that hold other files' data.
-//! Env XFSBMAP_BREAK: written | convfirst | noconv | noroot | normap (deliberate bugs, see xfs_log::Brk).
+//! Env XFSBMAP_BUI (scenario "bui"): move (default) = block moves between files by BUI unmap + BUI map;
+//! punch | both add punches by BUI unmap + EFI free, which Linux's recovery refuses in a few crash states
+//! (open, see tests/xfs/README.md).
+//! Env XFSBMAP_BREAK: written | convfirst | noconv | noroot | normap | nobud (deliberate bugs, see xfs_log::Brk).
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -163,6 +166,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let b = std::env::var("XFSBMAP_BREAK").unwrap_or_default();
     BROKEN_NO_ROOT.store(b == "noroot", std::sync::atomic::Ordering::Relaxed);
     BROKEN_NO_BMBT_RMAP.store(b == "normap", std::sync::atomic::Ordering::Relaxed);
+    BROKEN_NO_BUD.store(b == "nobud", std::sync::atomic::Ordering::Relaxed);
     if seed % 4 == 3 {
         xl.iclog_bytes = 2048;
     }
@@ -178,12 +182,14 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         "btree" => 1500,
         "deep" => 4400,
         "unwr" => 160,
+        "bui" => 24,
         _ => 48,
     };
     let steps: usize = match sc.as_str() {
         "btree" => 420,
         "deep" => 1750,
         "stale" => 220,
+        "bui" => 200,
         _ => 160,
     };
     let ack = |xl: &XLog<SimDev>, fs: &Files, acks: &mut Vec<(usize, usize)>| acks.push((xl.dev.journal.len(), fs.snaps.len() - 1));
@@ -191,7 +197,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         let c0 = fs.snaps.len() - 1;
         let ino = match sc.as_str() {
             "deep" => inos[0],
-            "btree" => inos[rng.below(3) as usize],
+            "btree" | "bui" => inos[rng.below(3) as usize],
             _ => inos[rng.below(inos.len() as u64) as usize],
         };
         fs.force_intents = rng.below(4) == 0;
@@ -214,6 +220,12 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 60..=69 => 45,
                 70..=79 => 60,
                 80..=84 => 70,
+                _ => r,
+            },
+            "bui" => match r {
+                0..=39 => 10,
+                55..=72 => 200,
+                73..=90 => 201,
                 _ => r,
             },
             "unwr" => match r {
@@ -266,6 +278,14 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 ack(&xl, &fs, &mut acks);
                 xl.ail_push_all().expect("ail");
             }
+            200 if std::env::var("XFSBMAP_BUI").map_or(false, |v| v == "punch" || v == "both") => fs.punch_bui(&mut xl, ino, fb, len).expect("punch_bui"),
+            201 if std::env::var("XFSBMAP_BUI").map_or(true, |v| v != "punch") => {
+                let dst = inos[rng.below(3) as usize];
+                if dst != ino {
+                    fs.move_bui(&mut xl, ino, fb, dst, rng.below(range)).expect("move_bui");
+                }
+            }
+            200 | 201 => {}
             _ => {
                 let c = fs.size[&ino];
                 fs.truncate(&mut xl, ino, c / 2).expect("truncate");
@@ -359,7 +379,7 @@ fn write_manifest(path: &str, r: &Run, acked: usize, all: bool) {
         }
     }
     for w in &r.files.writes {
-        writeln!(m, "W {} {} {} {} {}", w.ino, w.fb, w.fsb, w.gen, w.w).unwrap();
+        writeln!(m, "W {} {} {} {} {} {} {}", w.ino, w.fb, w.fsb, w.gen, w.w, w.pino, w.pfb).unwrap();
     }
 }
 
@@ -446,7 +466,7 @@ fn main() {
             let mut inos: Vec<u64> = Vec::new();
             let mut acked = 0usize;
             let mut snaps: Vec<(usize, Vec<String>)> = Vec::new();
-            let mut writes: Vec<(u64, u64, u64, u64, usize)> = Vec::new();
+            let mut writes: Vec<(u64, u64, u64, u64, usize, u64, u64)> = Vec::new();
             for l in txt.lines() {
                 if let Some(n) = l.strip_prefix("snap ") {
                     snaps.push((n.parse().unwrap(), Vec::new()));
@@ -456,7 +476,7 @@ fn main() {
                     acked = n.parse().unwrap();
                 } else if let Some(w) = l.strip_prefix("W ") {
                     let v: Vec<u64> = w.split_whitespace().map(|x| x.parse().unwrap()).collect();
-                    writes.push((v[0], v[1], v[2], v[3], v[4] as usize));
+                    writes.push((v[0], v[1], v[2], v[3], v[4] as usize, v[5], v[6]));
                 } else {
                     snaps.last_mut().unwrap().1.push(l.to_string());
                 }
@@ -483,9 +503,9 @@ fn main() {
             let dfile = File::open(&a[2]).unwrap();
             let sb = open_sb(&dfile);
             let bs = sb.blocksize as usize;
-            let mut by_loc: BTreeMap<(u64, u64, u64), Vec<(u64, usize)>> = BTreeMap::new();
-            for &(ino, fb, fsb, gen, w) in &writes {
-                by_loc.entry((ino, fb, fsb)).or_default().push((gen, w));
+            let mut by_loc: BTreeMap<(u64, u64, u64), Vec<(u64, usize, u64, u64)>> = BTreeMap::new();
+            for &(ino, fb, fsb, gen, w, pino, pfb) in &writes {
+                by_loc.entry((ino, fb, fsb)).or_default().push((gen, w, pino, pfb));
             }
             for (ino, (_, _, es)) in &gs.files {
                 for e in es.iter().filter(|e| !e.unw) {
@@ -495,8 +515,8 @@ fn main() {
                         dfile.read_at(&mut buf, sb.fsb_daddr(fsb) * 512).expect("data read");
                         let ws = by_loc.get(&(*ino, fb, fsb)).cloned().unwrap_or_default();
                         // the last write issued before this snapshot, and every later one
-                        let last = ws.iter().rev().find(|(_, w)| *w <= *j).map(|x| x.0);
-                        let ok = ws.iter().any(|&(g, w)| (Some(g) == last || w > *j) && buf == pat(*ino, fb, g, bs));
+                        let last = ws.iter().rev().find(|x| x.1 <= *j).copied();
+                        let ok = ws.iter().any(|&(g, w, pi, pf)| (Some((g, w, pi, pf)) == last || w > *j) && buf == pat(pi, pf, g, bs));
                         if !ok {
                             let kind = if buf.iter().all(|&x| x == 0) {
                                 "zeros".to_string()
