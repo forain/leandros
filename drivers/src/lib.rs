@@ -173,6 +173,11 @@ pub mod cmdline_secrets;
 /// WMM, HT and Block Ack (incl. the RX reorder buffer), shared by iwlwifi
 /// and wifi_sim (host-tested in drivers/iwlwifi-tests).
 #[cfg(feature = "wifi-stack")] pub mod wifi_ht;
+/// HE (802.11ax) elements and the MT7921 STA_REC/BSS_INFO HE mapping
+/// (host-tested in drivers/mt7921-tests).
+#[cfg(feature = "wifi-stack")] pub mod wifi_he;
+/// Station-mode connection rules (auth/assoc/handshake/PMF/teardown) behind the `StaHw` trait; host-tested in drivers/mt7921-tests.
+#[cfg(feature = "wifi-stack")] pub mod wifi_sta;
 #[cfg(feature = "wifi-stack")] pub mod wifi_crypto;
 /// Wrong-passphrase block policy of the manager (host-tested in drivers/brcmf-tests).
 #[cfg(feature = "wifi-stack")] pub mod wifi_wrongkey;

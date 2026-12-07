@@ -13,8 +13,26 @@ pub mod mcu;
 #[path = "../../src/mt76/sim.rs"]
 pub mod sim;
 
+#[path = "../../src/wifi_he.rs"]
+pub mod wifi_he;
+
+#[path = "../../src/wifi_crypto.rs"]
+pub mod wifi_crypto;
+#[path = "../../src/wifi_frame.rs"]
+pub mod wifi_frame;
+#[path = "../../src/wifi_sae.rs"]
+pub mod wifi_sae;
+#[path = "../../src/iwl_sae.rs"]
+pub mod iwl_sae;
+#[path = "../../src/wifi_sta.rs"]
+pub mod wifi_sta;
+
 #[cfg(test)]
 mod fw_tests;
+#[cfg(test)]
+mod sta_tests;
+#[cfg(test)]
+mod he_tests;
 #[cfg(test)]
 mod mcu_tests;
 #[cfg(test)]
