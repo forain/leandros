@@ -192,12 +192,11 @@ unsafe fn test_fallback_clocks() -> bool {
 static LAST: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicI32 = AtomicI32::new(0);
 static WORST: AtomicU64 = AtomicU64::new(0);
-/// Allowed backwards step between readings on different CPUs. A KVM guest's
-/// per-vCPU TSCs are not coherent: measured here, the offset between two vCPUs
-/// wanders by +-1 us over a second and readings can be up to ~12 us behind, even
-/// after the kernel's boot-time sync (smp.rs tsc_sync). Bare metal and Nitro
-/// keep them within ~100 ns. Same-CPU readings are checked with no tolerance.
-const SKEW_TOL: u64 = 25_000;
+/// Allowed backwards step between readings on different CPUs: none. Every
+/// clock source must be one timeline across CPUs: aligned TSCs (KVM pvclock
+/// reference or invariant TSC, smp.rs/pvclock.rs) read from user mode, or the
+/// syscall path with its global last-value clamp (timer.rs `MONO_CLAMP`).
+const SKEW_TOL: u64 = 0;
 static TOL: AtomicU64 = AtomicU64::new(SKEW_TOL);
 static PIN: AtomicI32 = AtomicI32::new(0);
 static GO: AtomicI32 = AtomicI32::new(0);
@@ -224,7 +223,7 @@ extern "C" fn mono_worker(arg: *mut c_void) -> *mut c_void {
 unsafe fn test_monotonic_threads(pinned: bool) -> bool {
     let mut ok = true;
     PIN.store(pinned as i32, Ordering::Relaxed);
-    TOL.store(if pinned { 0 } else { SKEW_TOL }, Ordering::Relaxed);
+    TOL.store(SKEW_TOL, Ordering::Relaxed);
     for &clk in &[1usize, 7, 0] {
         BAD.store(0, Ordering::Relaxed); GO.store(0, Ordering::Relaxed); LAST.store(0, Ordering::Relaxed);
         let mut th = [core::ptr::null_mut::<c_void>(); 4];

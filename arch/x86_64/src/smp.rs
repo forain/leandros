@@ -445,6 +445,7 @@ unsafe fn tsc_sync_source() {
         for r in 1..=SYNC_ROUNDS {
             let give_up = tsc().wrapping_add(khz * 150); // 150 ms
             while SYNC_REQ.load(Ordering::Acquire) != r + pass * SYNC_ROUNDS {
+                if SYNC_PASS.load(Ordering::Acquire) >= 99 { return; }
                 if tsc().wrapping_sub(give_up) as i64 > 0 { return; }
                 core::hint::spin_loop();
             }
@@ -467,6 +468,15 @@ unsafe fn tsc_sync_target() {
     if khz == 0 { return; }
     let has_adjust = core::arch::x86_64::__cpuid(0).eax >= 7
         && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 1) != 0;
+    // KVM: the hypervisor's pvclock is a far better reference than a ping-pong
+    // measured through its own scheduling jitter.
+    if super::pvclock::active() {
+        let idx = cpus::index_of(cpus::own_apic_id()).unwrap_or(usize::MAX);
+        if super::pvclock::sync_ap(idx, has_adjust, khz) {
+            SYNC_PASS.store(99, Ordering::Release);
+            return;
+        }
+    }
     let thresh = (khz / 20_000).max(8) as i64; // ~50 ns
     let mut total = 0i64;
     let mut first_off = i64::MIN;

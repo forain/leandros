@@ -22,7 +22,8 @@
 //! monotonic reading (as in the syscall); REALTIME adds the offset. The CPU-time
 //! clocks and anything unknown go to the real syscall, as does every call when
 //! the fast path is off: `vdso.tsc=0` on the command line, or (x86) a TSC that
-//! is not architecturally invariant unless `vdso.tsc=1` forces it. `vdso=0`
+//! is neither architecturally invariant nor aligned through the KVM pvclock
+//! (`arch_x86_64::pvclock`) unless `vdso.tsc=1` forces it. `vdso=0`
 //! leaves the image out of the auxiliary vector entirely.
 //!
 //! The image is synthesised at boot: an ELF header, one PT_LOAD, PT_DYNAMIC, a

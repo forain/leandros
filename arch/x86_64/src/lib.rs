@@ -32,6 +32,7 @@ pub mod s3;
 pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
+pub mod pvclock;
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_flush_cache_range(_addr: usize, _len: usize) {
@@ -162,6 +163,7 @@ pub fn init(info: &boot::BootInfo) {
             cpus::log("[SMP] nosmp: application processors NOT started (1 CPU)\n");
         } else if ok {
             unsafe { smp::smp_init(); }
+            timer::update_coherence();
         } else {
             cpus::log("[SMP] trampoline page 0x7000 is not usable RAM in the firmware memory map; application processors NOT started (1 CPU)\n");
         }
@@ -634,7 +636,7 @@ pub extern "C" fn arch_clock_params(out: *mut u64) -> u32 {
         None => 0,
         Some((e, m, s)) => {
             unsafe { out.write(e); out.add(1).write(m); out.add(2).write(s as u64); }
-            1 | if timer::tsc_invariant() { 2 } else { 0 }
+            1 | if timer::tsc_coherent() { 2 } else { 0 }
         }
     }
 }

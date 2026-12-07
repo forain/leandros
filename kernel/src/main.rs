@@ -1679,6 +1679,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         let v = cmdline_knob("apic.x2apic");
         arch_x86_64::apic::set_force_x2apic(v.map_or(false, |v| v != "0"));
         arch_x86_64::apic::set_disable_x2apic(v.map_or(false, |v| v == "0"));
+        arch_x86_64::pvclock::set_allowed(cmdline_knob("pvclock").map_or(true, |v| v != "0"));
         arch_x86_64::timer::set_tscdeadline_allowed(cmdline_knob("timer.tscdeadline").map_or(true, |v| v != "0"));
     }
     // `pan=strict|audit|off` on x86_64 drives SMAP (see the aarch64 knob below):
