@@ -52,6 +52,8 @@ wifi-stack = []
 iwlwifi = ["wifi-stack"]
 wifi-sim = ["wifi-stack", "virtio-net"]
 brcmf = ["wifi-stack"]
+# MediaTek MT7921 (mt76 connac2), orch/designs/mt7921.md; only the firmware parsers so far.
+mt7921 = ["wifi-stack"]
 
 [dependencies]
 hevcparse = { path = "../lib/hevcparse", optional = true }
