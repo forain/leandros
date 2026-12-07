@@ -145,9 +145,14 @@ def main():
         allpass = True
 
         def dmesg_count(pat):
-            rc, o = drv("run", f"dmesg | grep -c '{pat}'", "60", timeout=120)
-            m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
-            return int(m[-1]) if m else -1
+            # a periodic kernel line (the 5 s fslock report) can land in the middle of the typed command
+            # and the driver then loses it (status=lost): ask again, a count of -1 only after 3 tries
+            for _ in range(3):
+                rc, o = drv("run", f"dmesg | grep -c '{pat}'", "60", timeout=120)
+                m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
+                if m:
+                    return int(m[-1])
+            return -1
 
         replay_pat = "[d]irty log replayed in memory"
         seen = dmesg_count(replay_pat)
