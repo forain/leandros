@@ -5670,9 +5670,16 @@ fn sys_kill(pid_raw: usize, sig_raw: usize) -> isize {
 /// non-main thread records that thread; report the leader's parent, as a
 /// thread group id.
 fn sys_getppid() -> isize {
-    let leader_ppid = sched::task_ppid(sched::current_tgid()).unwrap_or_else(|| current_ppid());
     let n = sched::pidns::cur();
-    let p = sched::tgid_of(leader_ppid);
+    // Lock-free for a thread-group leader (the common case): the mirror holds
+    // the parent's tgid already. Others take the RUN_QUEUE path.
+    let p = match sched::current_leader_ppid_fast() {
+        Some(p) => p,
+        None => {
+            let leader_ppid = sched::task_ppid(sched::current_tgid()).unwrap_or_else(|| current_ppid());
+            sched::tgid_of(leader_ppid)
+        }
+    };
     // Outside the namespace (or the init's parent) -> 0, as Linux.
     (if n == 0 { p } else { sched::pidns::to_v(n, p) }) as isize
 }
