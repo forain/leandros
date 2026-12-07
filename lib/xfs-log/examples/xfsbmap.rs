@@ -278,7 +278,6 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 ack(&xl, &fs, &mut acks);
                 xl.ail_push_all().expect("ail");
             }
-            200 if std::env::var("XFSBMAP_BUI").map_or(false, |v| v == "punch" || v == "both") => fs.punch_bui(&mut xl, ino, fb, len).expect("punch_bui"),
             201 if std::env::var("XFSBMAP_BUI").map_or(true, |v| v != "punch") => {
                 let dst = inos[rng.below(3) as usize];
                 if dst != ino {

@@ -40,7 +40,7 @@ const AGF_LEVEL: usize = 28;
 const AGF_FLFIRST: usize = 40;
 const AGF_FLLAST: usize = 44;
 const AGF_FLCOUNT: usize = 48;
-const AGF_FREEBLKS: usize = 52;
+pub(crate) const AGF_FREEBLKS: usize = 52;
 const AGF_LONGEST: usize = 56;
 const AGF_BTREEBLKS: usize = 60;
 const AGF_RMAPBLKS: usize = 80;
@@ -906,14 +906,16 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                     continue;
                 }
                 let longest = self.agf_get(agno, AGF_LONGEST)?;
-                let free = self.agf_get(agno, AGF_FREEBLKS)?;
+                // the free-inode btree's reserve is not for files (see `fino_reserve`)
+                let free = self.agf_get(agno, AGF_FREEBLKS)?.saturating_sub(self.fino_reserve(agno)?);
                 if longest < req.minlen || free < req.minlen {
                     if !had {
                         self.xl.unlock_ag(self.tp, agno);
                     }
                     continue;
                 }
-                match self.alloc_in_ag(agno, req) {
+                let capped = Req { maxlen: req.maxlen.min(free), ..*req };
+                match self.alloc_in_ag(agno, &capped) {
                     Ok(Some(e)) => {
                         if let Some((owner, off)) = req.owner.parts() {
                             if off & RMAP_BMBT_BLOCK != 0 {

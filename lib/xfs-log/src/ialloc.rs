@@ -157,6 +157,42 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(None)
     }
 
+    // ---- space for the inode btrees ----
+
+    /// Free blocks of the AG that are not busy (the most an allocation can count on).
+    fn spare_blocks(&mut self, agno: u32) -> Result<u64> {
+        let free = self.agf_get(agno, AGF_FREEBLKS)? as u64;
+        let busy: u64 = self.xl.busy_ranges(self.tp, agno).iter().map(|(s, e)| (*e - *s) as u64).sum();
+        Ok(free.saturating_sub(busy))
+    }
+
+    /// Blocks the free-inode btree may need for one more record (every level splits, plus a new
+    /// root): kept free in every AG so that freeing the last inode of a full chunk cannot run out.
+    pub(crate) fn fino_reserve(&mut self, agno: u32) -> Result<u32> {
+        if self.xl.sb.features_ro_compat & RO_COMPAT_FINOBT == 0 {
+            return Ok(0);
+        }
+        Ok(self.agi_get(agno, AGI_FREE_LEVEL)? + 1)
+    }
+
+    /// Whether the AG can take `nblocks` more blocks of inode chunk and still split both inode
+    /// btrees to the root (and keep the free-inode btree's reserve). Checked before anything of
+    /// the chunk is dirtied: a full AG answers "no space" instead of failing half way. A log
+    /// force makes freed blocks usable first when that is what is missing.
+    fn ino_space_ok(&mut self, agno: u32, nblocks: u32) -> Result<bool> {
+        let need = nblocks as u64 + (self.agi_get(agno, AGI_LEVEL)? + 1 + self.agi_get(agno, AGI_FREE_LEVEL)? + 1) as u64 + self.fino_reserve(agno)? as u64;
+        for attempt in 0..2 {
+            if self.spare_blocks(agno)? >= need {
+                return Ok(true);
+            }
+            if attempt == 0 && self.xl.has_committed_busy(agno) {
+                self.xl.log_force()?;
+                continue;
+            }
+        }
+        Ok(false)
+    }
+
     // ---- chunk creation ----
 
     /// First aligned range of `len` blocks in the free space of `agno` that is not busy and
@@ -200,6 +236,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let sparse = self.xl.sb.features_incompat & INCOMPAT_SPINODES != 0;
         let ag_blocks = self.xl.sb.ag_blocks(agno);
         if let Some(start) = self.find_aligned(agno, g.chunk_blocks, &|a| a >= g.chunk_blocks)? {
+            if !self.ino_space_ok(agno, g.chunk_blocks)? {
+                return Ok(false);
+            }
             let rec = InobtRec { startino: start * g.inopb, holemask: 0, count: 64, freecount: 64, free: ALL_FREE };
             self.make_chunk(agno, &g, start, g.chunk_blocks, None, rec)?;
             return Ok(true);
@@ -233,6 +272,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             Some(c) => c,
             None => return Ok(false),
         };
+        if !self.ino_space_ok(agno, g.gran_blocks)? {
+            return Ok(false);
+        }
         let base = a - a % g.chunk_blocks;
         let slot = (a - base) * g.inopb;
         let nino = g.gran_blocks * g.inopb;
@@ -368,6 +410,19 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let slot = agino - rec.startino;
         if !rec.slot_present(slot) || rec.slot_free(slot) {
             return Err(LogError::Corrupt("ifree: inode is not allocated"));
+        }
+        // the last allocated inode of a full chunk goes back into the free-inode btree, which may
+        // need blocks: fail before anything is dirtied when the AG cannot give them
+        if rec.freecount == 0 && (rec.free | (1u64 << slot)) != ALL_FREE {
+            let need = self.fino_reserve(agno)? as u64;
+            let mut ok = self.spare_blocks(agno)? >= need;
+            if !ok && self.xl.has_committed_busy(agno) {
+                self.xl.log_force()?;
+                ok = self.spare_blocks(agno)? >= need;
+            }
+            if !ok {
+                return Err(LogError::NoSpace);
+            }
         }
         let sb = self.xl.sb.clone();
         {

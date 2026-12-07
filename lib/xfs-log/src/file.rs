@@ -31,6 +31,11 @@ use alloc::vec::Vec;
 use xfs_core::util::{be16, be64};
 
 const RES: u32 = 65536;
+
+/// Reservation of a transaction that edits the fork of `ino`: the base plus the tree's blocks.
+fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
+    fork_res(xl, ino, RES, extra)
+}
 /// di_flags: preallocated extents (set by fallocate, cleared by truncate to zero).
 pub const DIFLAG_PREALLOC: u16 = 1 << 1;
 
@@ -158,11 +163,13 @@ impl Files {
     }
 
     fn step_alloc<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
-        let mut tp = xl.trans_alloc(RES)?;
+        let res = res_for(xl, ino, rs.len())?;
+        let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[])?;
         let (mut added, mut any) = (0, false);
         for &(s, l) in rs {
             if !fk.holes(s, l).is_empty() {
@@ -210,10 +217,12 @@ impl Files {
     /// One transaction: convert the ranges to written (unless broken) and bring di_size up to the
     /// in-core size.
     fn step_convert<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
-        let mut tp = xl.trans_alloc(RES)?;
+        let res = res_for(xl, ino, rs.len())?;
+        let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, rs)?;
         let mut changed = false;
         if !self.brk.noconv {
             for &(s, l) in rs {
@@ -312,7 +321,8 @@ impl Files {
     }
 
     fn unmap<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
-        let mut tp = xl.trans_alloc(RES)?;
+        let res = res_for(xl, ino, 4)?;
+        let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
@@ -320,6 +330,7 @@ impl Files {
             return xl.trans_cancel(tp);
         }
         let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[(off, len)])?;
         let delta = unmap_range(&mut a, &mut d, ino, &mut fk, off, len)?;
         store(&mut a, &mut d, ino, &mut fk, delta)?;
         a.finish(&mut d)?;
@@ -336,11 +347,13 @@ impl Files {
 
     /// fallocate(0 or KEEP_SIZE): unwritten blocks over the holes; the size follows unless `keep`.
     pub fn fallocate<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64, keep: bool) -> Result<()> {
-        let mut tp = xl.trans_alloc(RES)?;
+        let res = res_for(xl, ino, 4)?;
+        let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let mut fk = load(xl, &mut tp, ino)?;
         let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[])?;
         let added = alloc_range(&mut a, &mut d, ino, &mut fk, off, len, true)?;
         let mut size_up = false;
         if !keep && (off + len) * self.bs as u64 > self.size[&ino] * self.bs as u64 {
@@ -402,42 +415,14 @@ fn ext_at(sb: &xfs_core::sb::Superblock, fsb: u64, len: u32) -> Extent {
 }
 
 impl Files {
-    /// Punch through mapping intents: one BUI (unmap) and one EFI (free) per extent. The blocks are
-    /// freed by the EFI, not by the unmap (a BUI never frees), and the unmap's rmap change is queued
-    /// by the BUI's own work.
-    pub fn punch_bui<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
-        self.drop_pages(ino, off, off + len);
-        let mut tp = xl.trans_alloc(RES)?;
-        let mut d = Dfops::new();
-        d.force_after_intents = self.force_intents;
-        let fk = load(xl, &mut tp, ino)?;
-        let mut any = false;
-        let sb = xl.sb.clone();
-        for e in &fk.exts {
-            let (s, t) = (e.off.max(off), e.end().min(off + len));
-            if s >= t {
-                continue;
-            }
-            any = true;
-            let p = ext_at(&sb, e.fsb + (s - e.off), (t - s) as u32);
-            d.bui(BuiWork { map: false, ino, off: s, e: p, unw: e.unw });
-            d.free(p);
-        }
-        if !any {
-            return xl.trans_cancel(tp);
-        }
-        Alloc::new(xl, &mut tp).finish(&mut d)?;
-        xl.trans_commit(tp)?;
-        self.record(xl)
-    }
-
     /// Move the block at `soff` of `src` to the hole at `doff` of `dst`: a BUI unmap of the source
     /// and a BUI map of the destination, no allocation or free. Returns false when the source is a
     /// hole or the destination is mapped.
     pub fn move_bui<D: LogDev>(&mut self, xl: &mut XLog<D>, src: u64, soff: u64, dst: u64, doff: u64) -> Result<bool> {
         self.writeback(xl, src)?;
         self.writeback(xl, dst)?;
-        let mut tp = xl.trans_alloc(RES)?;
+        let res = fork_res(xl, src, res_for(xl, dst, 4)?, 4)?;
+        let mut tp = xl.trans_alloc(res)?;
         let mut d = Dfops::new();
         d.force_after_intents = self.force_intents;
         let fs_ = load(xl, &mut tp, src)?;

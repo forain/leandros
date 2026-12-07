@@ -112,6 +112,9 @@ pub enum Key {
     Done(u64),
 }
 
+/// Longest cached buffer, in basic blocks (an inode cluster is far below it).
+const MAX_BUF_BB: u64 = 1024;
+
 struct Buf {
     len_bb: u32,
     data: Vec<u8>,
@@ -541,9 +544,34 @@ impl<D: LogDev> XLog<D> {
         }
     }
 
+    /// Make room in the cache for the buffer (`daddr`, `len_bb`). The cache is keyed by start
+    /// address, but blocks change their use: a freed inode cluster stays cached (cancelled) until
+    /// its AIL entry is pushed, and its first block may meanwhile become a btree block of another
+    /// length, or a block inside the cluster one. A cancelled entry that overlaps the range
+    /// without being the same buffer is dead and is dropped (the push tolerates its missing
+    /// buffer); a live one overlapping is a bug of the caller.
+    fn buf_evict(&mut self, daddr: u64, len_bb: u32) -> Result<()> {
+        let end = daddr + len_bb as u64;
+        let mut dead: Vec<u64> = Vec::new();
+        for (d, b) in self.bufs.range(daddr.saturating_sub(MAX_BUF_BB)..end) {
+            if *d + b.len_bb as u64 <= daddr || (*d == daddr && b.len_bb == len_bb) {
+                continue;
+            }
+            if !b.cancelled {
+                return Err(LogError::Corrupt("buffer overlaps a live cached buffer of another extent"));
+            }
+            dead.push(*d);
+        }
+        for d in dead {
+            self.bufs.remove(&d);
+        }
+        Ok(())
+    }
+
     /// Load the buffer at `daddr` into the cache (read on first use). `tag` is the blf type tag.
     fn buf_load(&mut self, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut Buf> {
         self.check()?;
+        self.buf_evict(daddr, len_bb)?;
         if !self.bufs.contains_key(&daddr) {
             let mut d = vec![0u8; len_bb as usize * BB];
             let r = self.dev.read(daddr, &mut d);
@@ -652,9 +680,10 @@ impl<D: LogDev> XLog<D> {
         self.dev.read(daddr, buf)?;
         for (i, c) in buf.chunks_mut(BB).enumerate() {
             let s = daddr + i as u64;
-            if let Some((d, b)) = self.bufs.range(..=s).next_back() {
-                let end = *d + b.len_bb as u64;
-                if s < end {
+            // every cached buffer that covers the sector (a cancelled one is dead: the device
+            // holds what the block is now)
+            for (d, b) in self.bufs.range(s.saturating_sub(MAX_BUF_BB)..=s) {
+                if !b.cancelled && s < *d + b.len_bb as u64 {
                     let o = (s - *d) as usize * BB;
                     c.copy_from_slice(&b.data[o..o + c.len()]);
                 }
@@ -752,6 +781,7 @@ impl<D: LogDev> XLog<D> {
         if data.len() != len_bb as usize * BB {
             return Err(LogError::Corrupt("buf_init length"));
         }
+        self.buf_evict(daddr, len_bb)?;
         let words = (data.len() / BLF_CHUNK + 31) / 32;
         self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map: vec![0; words], cancelled: false, ordered: true });
         self.hold(tp, Key::Buf(daddr));
@@ -1260,7 +1290,8 @@ impl<D: LogDev> XLog<D> {
                     dirty_bufs.entry(daddr).or_insert(0);
                 }
                 Key::Buf(d) => {
-                    if self.bufs.get(&d).map_or(false, |b| b.cancelled) {
+                    // a cancelled buffer, or one dropped when its blocks were reused, goes nowhere
+                    if self.bufs.get(&d).map_or(true, |b| b.cancelled) {
                         continue;
                     }
                     let e = dirty_bufs.entry(d).or_insert(0);

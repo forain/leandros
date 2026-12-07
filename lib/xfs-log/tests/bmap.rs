@@ -15,7 +15,7 @@ fn merge_only_when_both_files_and_disk_continue_with_equal_state() {
 
 #[test]
 fn holes_cut_and_convert() {
-    let mut f = Fork { exts: vec![e(2, 50, 4, false), e(10, 70, 2, true)], bmbt: vec![] };
+    let mut f = Fork { exts: vec![e(2, 50, 4, false), e(10, 70, 2, true)], ..Default::default() };
     assert_eq!(f.holes(0, 14), vec![(0, 2), (6, 4), (12, 2)]);
     assert_eq!(f.lookup(5), Some(e(2, 50, 4, false)));
     assert_eq!(f.lookup(6), None);
