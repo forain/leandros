@@ -239,11 +239,10 @@ exists to finish them. Unlinked-inode lists are not processed (those inodes are 
   an EFI for its freed blocks in that transaction. A BUI never frees blocks (Linux finishes it as a remap), so an unmap
   is paired with an EFI when blocks must go, and a MAP/UNMAP pair moves a block between files with no allocation.
   `Files::move_bui` (crash-matrix scenario `bui`, 28/28 and in the full run) works against Linux's recovery.
-  OPEN: `Files::punch_bui` (BUI unmap + EFI free) is refused by Linux's recovery in a few crash states (mount fails
-  "Structure needs cleaning", `log mount finish failed`; ~5 of 64 cases, always a crash right after the checkpoint with the
-  intents, e.g. `XFSBMAP_BUI=punch`). Cause not found (candidates: the unmap splitting an extent when the fork is at its
-  capacity, so Linux must convert to a btree inside the recovery transaction; the EFI/BUI pairing). truncate/punch do not
-  use it: they edit the fork in the transaction and queue EFI + RUI like Linux's own unmap path (matrix-proven).
+  `Files::punch_bui` (BUI unmap + EFI free) is REMOVED (lane xfswrfix, MF2): its EFI sat ahead of the RUI of the rmap
+  removal in log order, which Linux's recovery cannot finish (it frees by EFI and the captured unmap then finds no record).
+  Linux never pairs a REMAP-style BUI unmap with a sibling EFI. The BUI chain now logs its RUI before any EFI too.
+  truncate/punch do not use it: they edit the fork in the transaction and queue EFI + RUI like Linux's own unmap path (matrix-proven).
 - `lib/xfs-log/src/file.rs` (`Files`): host page-cache model (a page is a block; sizes are block multiples, no partial
   block to zero), `write`, `writeback`, `fsync`, `truncate`, `punch`, `fallocate`, snapshots after every committed chain.
   **Ordering choice: allocate unwritten, write the data, convert + set di_size.** Writeback of a range without blocks is
@@ -294,3 +293,32 @@ replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block L
   (224). Linux's post-replay write, non-semantic. xd2-4 (dirty2.sh is not deterministic): AG metadata Linux rewrites after
   replay (CoW staging cleanup: refcountbt numrecs 5 vs 3 plus bnobt/cntbt/rmapbt, AGF, sb copy), the PASSX class;
   nothing a file sees.
+
+## Write-path fixes (lane xfswrfix, review MF2-MF6)
+- MF2: `punch_bui` deleted (above). MF3: the buffer cache is keyed by start address; `buf_load`/`buf_init` now drop cancelled
+  entries that overlap the requested range (a freed inode cluster whose first block became a btree block, or the reverse), a
+  live overlapping one is `Corrupt`, `read_cached` skips cancelled entries and overlays every covering one, the AIL push
+  tolerates a vanished buffer. MF4: `bmap::store` edits an existing tree locally (`Fork::shape` = the tree as read; extents
+  stay in the leaf whose key range holds them, over/underfull blocks are split/merged level by level with the parents
+  following, freed blocks feed new ones); only a change of the tree height, an overflowing root or the first conversion from
+  extents format rebuilds. The log reservation of a fork transaction is the base + every block of the tree (`fork_res`), and
+  of an unmap + 96 bytes per extent taken out (also the roll reservation: each work transaction relogs the remaining
+  intents). MF5: `lock_fork_ags` takes the AGs of the inode, the bmbt blocks and the mapped pieces of the ranges in ascending
+  order before anything is dirtied (step_alloc/convert/unmap/fallocate). MF6: a chunk allocation checks, before it dirties
+  anything, that the AG has the chunk plus the blocks the inobt and finobt inserts can split (`insert_needs`: full blocks up
+  the path, plus a root) plus the finobt reserve, else the AG answers "no space"; `ifree` of the last allocated inode of a
+  full chunk checks the finobt insert first (ENOSPC before dirtying); file allocations leave the finobt reserve
+  (levels + 1) free in every AG. File ops that run out of space (`alloc_range_p`) store and commit what was mapped and return
+  `NoSpace` (`Files::drop_dirty` forgets the failed pages). Still open: ENOSPC for bmbt block allocation inside a store
+  (needs a per-transaction block reservation), and the per-AG finobt reservation is a free-block floor, not accounted in sb fdblocks.
+- Test hooks: `XFSWR_BREAK` (env, bit mask: 1 buffer evict off, 2 rebuild whole + fixed reservation, 4 no AG pre-locking,
+  8 no inode btree space checks); `bmap::ALLOC_PREF` spreads a file's data over AGs (scenario `multiag` allocates in
+  descending AGs, so a writeback converts runs in AG 3,2,1,0).
+- New scenarios: xfsinode `big` (more chunk records than an inobt/finobt leaf holds in one AG: splits, root growth, collapse
+  on drain, log force, regrow into the freed space = chunk free then reuse as btree block) and `full` (AG filled to one chunk
+  by a file at the moment the trees are at the edge of a split); xfsbmap `multiag`, `full` (one file takes all free blocks but
+  a few, writes get ENOSPC cleanly) and `deep` with `XFSBMAP_DEEP_N=6000` (6000 extents, 24 leaves of 4 KiB). Both matrices run
+  on the 4 KiB-block image with /data's feature set: `XFS_KIND=xs tests/xfs/xfsinode-test.sh`, `XFS_KIND=xs XFSBMAP_DEEP_N=6000
+  SCENS="btree deep unwr stale bui mix multiag full" tests/xfs/xfsbmap-test.sh`. `tests/xfs/xfswrfix-break.sh` runs each break
+  on its scenario and requires the expected error (and a pass unbroken). Big inode scenarios keep a hash per commit instead of
+  the live sets (`snaph` lines of the manifest).

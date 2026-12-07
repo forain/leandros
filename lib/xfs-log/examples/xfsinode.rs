@@ -259,6 +259,7 @@ fn g_keep(sb: &Superblock) -> u32 {
 /// transaction chain: mapped extents with their rmap records), so that the AG is full.
 fn consume(xl: &mut XLog<SimDev>, sb: &Superblock, base: &[u64], agno: u32, keep: u32) {
     let ino = *base.iter().find(|&&i| {
+        if i <= sb.rsumino { return false; }
         let v = xl.inode_view(i).unwrap();
         v[2] >> 4 == 0o10 && v[5] == 2 && be64(&v, 56) == 0 && be32(&v, 76) == 0
     }).expect("an empty regular file");
