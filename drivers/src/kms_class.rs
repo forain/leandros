@@ -392,6 +392,8 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
                 modifiers: if o.modifiers.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(o.modifiers, o.n_modifiers) } },
                 fb_create: b_fb_create, fb_destroy: b_fb_destroy, present: b_present,
                 console_restore: if o.console_restore.is_some() { Some(b_console_restore) } else { None },
+                // The C ABI table has no size query: multi-plane framebuffers on its handles are refused.
+                bo_size: None,
             });
             gpu_kms::register(b);
         }
