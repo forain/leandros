@@ -155,8 +155,11 @@ unsafe fn init_msrs() {
 
     // STAR segments:
     //   bits[47:32] = 0x08  → SYSCALL CS = 0x08, SS = 0x10
-    //   bits[63:48] = 0x10  → SYSRET64 CS = 0x10+16 = 0x20|3, SS = 0x10+8 = 0x18|3
-    wrmsr(MSR_STAR, (0x0008u64 << 32) | (0x0010u64 << 48));
+    //   bits[63:48] = 0x13  → SYSRET64 CS = 0x13+16 = 0x23, SS = 0x13+8 = 0x1B.
+    //   The RPL (3) is part of the STAR value as in Linux: AMD hardware (and
+    //   KVM on it) does not force it, and a user SS of 0x18 makes the next
+    //   iretq to user mode #GP(0x18).
+    wrmsr(MSR_STAR, (0x0008u64 << 32) | (0x0013u64 << 48));
 
     // LSTAR: entry point for 64-bit SYSCALL.
     wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
