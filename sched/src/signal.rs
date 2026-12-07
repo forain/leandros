@@ -362,24 +362,31 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
 
 // ── Syscall restart (SA_RESTART) ─────────────────────────────────────────────
 
-/// Per-CPU `(nr + 1, a0)` of the syscall that just returned -ERESTARTSYS,
-/// set by the dispatcher and consumed by the `check_and_deliver_signals` call
-/// that immediately follows on the same CPU (IRQs are masked in between, so
-/// neither a migration nor another return path can interleave).
-static RESTART_NR: [core::sync::atomic::AtomicU64; super::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::MAX_CPUS];
-static RESTART_A0: [core::sync::atomic::AtomicU64; super::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::MAX_CPUS];
+/// Per-TASK `(nr + 1, a0)` of the syscall that just returned -ERESTARTSYS,
+/// indexed by the task's run-queue slot (lane scwork, irqsys review M4): set by
+/// the dispatcher, consumed by the `check_and_deliver_signals` call that
+/// follows for the same task. Per task rather than per CPU so that a
+/// reschedule (and migration) between the two cannot hand the record to
+/// another task or lose it.
+static RESTART_NR: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
+static RESTART_A0: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
+
+/// A new task in slot `i` starts with no pending restart.
+pub(crate) fn clear_restart(i: usize) {
+    RESTART_NR[i].store(0, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Record that the syscall being returned from on this CPU may be restarted
 /// (the dispatcher reports EINTR to the frame; see
 /// [`check_and_deliver_signals`]).
 pub fn note_syscall_restart(nr: usize, a0: usize, sa_restart_ok: bool) {
     use core::sync::atomic::Ordering::Relaxed;
-    let cpu = unsafe { super::cpu_id() };
-    RESTART_A0[cpu].store(a0 as u64, Relaxed);
+    let Some(i) = super::current_slot_idx() else { return };
+    RESTART_A0[i].store(a0 as u64, Relaxed);
     let nohand = if sa_restart_ok { 0 } else { RESTART_NOHAND };
-    RESTART_NR[cpu].store((nr as u64 + 1) | nohand, Relaxed);
+    RESTART_NR[i].store((nr as u64 + 1) | nohand, Relaxed);
 }
 
 /// Set in the `RESTART_NR` record for -ERESTARTNOHAND: restart only if no
@@ -389,10 +396,10 @@ const RESTART_NOHAND: u64 = 1 << 63;
 
 fn take_syscall_restart() -> Option<(u64, u64)> {
     use core::sync::atomic::Ordering::Relaxed;
-    let cpu = unsafe { super::cpu_id() };
-    let nr = RESTART_NR[cpu].swap(0, Relaxed);
+    let i = super::current_slot_idx()?;
+    let nr = RESTART_NR[i].swap(0, Relaxed);
     if nr == 0 { return None; }
-    Some(((nr & !RESTART_NOHAND) - 1 | (nr & RESTART_NOHAND), RESTART_A0[cpu].load(Relaxed)))
+    Some(((nr & !RESTART_NOHAND) - 1 | (nr & RESTART_NOHAND), RESTART_A0[i].load(Relaxed)))
 }
 
 /// Point the user frame back at the syscall instruction with its original

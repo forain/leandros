@@ -192,6 +192,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         .find_map(|t| t.strip_prefix("sched.check=")?.parse::<u64>().ok())) {
         sched::set_percpu_check_ticks(n);
     }
+    // `sched.sysacct=1`: per-syscall census rows from boot (else the first
+    // /proc/sysstat read turns them on).
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "sched.sysacct=1")) {
+        sched::sysacct::set_census(true);
+    }
     if let Some(c) = crate::boot_cmdline() {
         serial_print_str("[BLK] kernel cmdline: ");
         vfs_server::cmdline_redact::redact(c, serial_print_str); // never echo wifi.psk= etc.
