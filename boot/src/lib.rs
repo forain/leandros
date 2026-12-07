@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod acpi;
+pub mod ioapic_map;
 pub mod acpi_a64;
 pub mod acpi_pages;
 pub mod earlyfb;

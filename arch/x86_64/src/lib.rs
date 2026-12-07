@@ -8,6 +8,7 @@ pub mod idt;
 #[cfg(target_arch = "x86_64")]
 pub mod early_idt;
 pub mod ioapic;
+pub mod amdvi;
 pub mod keyboard;
 pub mod psmouse;
 pub mod paging;
@@ -117,8 +118,8 @@ pub fn init(info: &boot::BootInfo) {
 
         apic::init();
 
-        ioapic::init(info.hhdm_offset, root);
-        ioapic::load_overrides(info.rsdp_addr, info.hhdm_offset);
+        ioapic::init(info.hhdm_offset, root, info.rsdp_addr);
+        amdvi::init(info.hhdm_offset, root, info.rsdp_addr, info.cmdline());
         // Route IRQ 1 (keyboard) -> the BSP, Vector 33, through the MADT
         // overrides. (The BSP's APIC ID is usually but not necessarily 0.)
         ioapic::set_isa_irq(1, cpus::bsp_apic_id().min(0xFF) as u8, 33);
