@@ -2,11 +2,13 @@
 # Print the kernel log that LeandrOS keeps on its USB stick.
 #
 # Usage:
-#   ./scripts/read-usb-log.sh <device|image> [--all]
+#   ./scripts/read-usb-log.sh <device|image> [--all] [--partition]
 #
 #   <device|image>  macOS: /dev/rdiskN (needs sudo; unmount first with
 #                   `diskutil unmountDisk /dev/diskN`), Linux: /dev/sdX (sudo),
 #                   or a raw disk image (e.g. one made by write-usb.sh --image).
+#   --partition     the file is a bare klog partition (e.g. a `dd` of it made by
+#                   read-desk-log.sh), not a whole disk: skip the table lookup.
 #   --all           print every slot that holds a log, oldest boot first, each
 #                   under a banner; the default prints the latest boot only.
 #
@@ -40,9 +42,11 @@ usage() { sed -n '2,/^set -e/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit "${
 
 DEV=""
 ALL=0
+PART=0
 for a in "$@"; do
     case "$a" in
         --all) ALL=1 ;;
+        --partition) PART=1 ;;
         -h|--help) usage 0 ;;
         -*) echo "unknown option: $a" >&2; usage ;;
         *) [[ -z "$DEV" ]] || usage; DEV="$a" ;;
@@ -51,11 +55,12 @@ done
 [[ -n "$DEV" ]] || usage
 [[ -e "$DEV" ]] || { echo "no such device or image: $DEV" >&2; exit 1; }
 
-exec python3 - "$DEV" "$ALL" <<'PY'
+exec python3 - "$DEV" "$ALL" "$PART" <<'PY'
 import os, struct, sys, uuid, zlib
 
-path, show_all = sys.argv[1], sys.argv[2] == "1"
+path, show_all, bare = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
 LOG_GUID = uuid.UUID("042B7470-1302-4E61-9347-A0130B276754").bytes_le
+LOG_GUID2 = uuid.UUID("3EC8FA02-816A-4D04-8718-64C3771C5187").bytes_le  # installer / kernel partscan type
 SLOTS, PAGE, MAX_SLOT = 4, 4096, 16 << 20
 FLAGS = ((1, "FULL (slot filled, later output not stored)"),
          (2, "PANIC (kernel panicked; this is its last flush)"),
@@ -80,12 +85,20 @@ def rd(off, n):
         pos += len(chunk)
     return bytes(out[off - a: off - a + n])
 
-mbr = rd(0, 512)
-if mbr[510:512] != b"\x55\xaa":
-    sys.exit("no partition table (no MBR signature)")
-ents = [struct.unpack("<B3sB3sII", mbr[446 + 16 * i: 462 + 16 * i]) for i in range(4)]
 start = size = None
-if any(e[2] == 0xEE for e in ents):
+if bare:
+    start, size = 0, os.fstat(fd).st_size
+    if size == 0:
+        sys.exit("empty partition image")
+    ents = []
+else:
+    mbr = rd(0, 512)
+    if mbr[510:512] != b"\x55\xaa":
+        sys.exit("no partition table (no MBR signature)")
+    ents = [struct.unpack("<B3sB3sII", mbr[446 + 16 * i: 462 + 16 * i]) for i in range(4)]
+if bare:
+    pass
+elif any(e[2] == 0xEE for e in ents):
     hdr = rd(512, 512)
     if hdr[:8] != b"EFI PART":
         sys.exit("protective MBR but no GPT header")
@@ -93,7 +106,7 @@ if any(e[2] == 0xEE for e in ents):
     table = rd(eslba * 512, n * esz)
     for i in range(n):
         e = table[i * esz:(i + 1) * esz]
-        if e[:16] == LOG_GUID:
+        if e[:16] in (LOG_GUID, LOG_GUID2):
             first, last = struct.unpack("<QQ", e[32:48])
             start, size = first * 512, (last - first + 1) * 512
             break
