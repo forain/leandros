@@ -25,6 +25,7 @@ mod direct_hhdm;
 mod netwatch;
 mod tryboot;
 mod syscall;
+mod vdso;
 mod bpf;
 mod mem;
 mod firmware;
@@ -2227,6 +2228,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// CLOCK_REALTIME deadline agree by construction. `clock_settime` and
 /// `settimeofday` can step it later.
 fn time_init() {
+    vdso::init();
     #[cfg(target_arch = "x86_64")]
     let secs = arch_x86_64::rtc::epoch_secs();
     #[cfg(target_arch = "aarch64")]

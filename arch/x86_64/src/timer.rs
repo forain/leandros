@@ -42,6 +42,10 @@ static TICKS_PER_IRQ: AtomicU32 = AtomicU32::new(0);
 static TSC_PER_TICK:  AtomicU64 = AtomicU64::new(0);
 /// The resolved TSC frequency in kHz (0 until `init`). See `resolve_tsc_khz`.
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
+/// TSC cycles -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
+/// `sched::clock_mult_shift`). Shared bit for bit with the vDSO.
+static MONO_MULT: AtomicU64 = AtomicU64::new(0);
+static MONO_SHIFT: AtomicU32 = AtomicU32::new(0);
 /// Where `TSC_KHZ` came from (a `TscSource` discriminant), for `/proc/cpuinfo`
 /// readers and the boot line.
 static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
@@ -99,13 +103,28 @@ fn rdtsc() -> u64 {
 /// not the tick count with a clamped fraction, which inherited every lost tick
 /// (see `on_tick`). Falls back to the tick count until `init` has run.
 pub fn monotonic_ns() -> u64 {
-    let per = TSC_PER_TICK.load(Ordering::Relaxed);
+    let m = MONO_MULT.load(Ordering::Relaxed);
     let e = EPOCH_TSC.load(Ordering::Relaxed);
-    if per == 0 || e == 0 {
+    if m == 0 || e == 0 {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
     }
     let d = rdtsc().wrapping_sub(e);
-    ((d as u128) * 10_000_000u128 / per as u128) as u64
+    (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64
+}
+
+/// `(epoch TSC, mult, shift)` of the monotonic clock, or `None` before `init`.
+pub fn clock_params() -> Option<(u64, u64, u32)> {
+    let m = MONO_MULT.load(Ordering::Acquire);
+    let e = EPOCH_TSC.load(Ordering::Acquire);
+    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
+}
+
+/// The TSC is architecturally invariant (CPUID.80000007H:EDX[8]).
+pub fn tsc_invariant() -> bool {
+    unsafe {
+        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
+            && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
+    }
 }
 
 /// Ticks the BSP has had to account without their own interrupt (diagnostic).
@@ -471,6 +490,9 @@ pub unsafe fn init() {
     let (khz, src) = resolve_tsc_khz(stated, measured_khz);
     TSC_KHZ.store(khz, Ordering::Release);
     TSC_PER_TICK.store(khz * 10, Ordering::Release);
+    let (mm_, ms_) = sched::clock_mult_shift(khz * 1000);
+    MONO_SHIFT.store(ms_, Ordering::Relaxed);
+    MONO_MULT.store(mm_, Ordering::Release);
     TSC_SOURCE.store(src as u32, Ordering::Release);
     log_tsc(khz, src, stated, measured_khz);
 

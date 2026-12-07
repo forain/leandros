@@ -622,3 +622,19 @@ pub unsafe extern "C" fn arch_msi_message(vector: u32, addr: *mut u64, data: *mu
     *data = vector & 0xFF;
     true
 }
+
+
+/// vDSO feed: writes `[epoch cycles, mult, shift]` of the monotonic clock to
+/// `out` and returns 0 when the clock is not running yet, 1 when it is, 3 when
+/// it is also safe for userspace to read the counter itself (x86: invariant
+/// TSC; aarch64: the architected counter).
+#[no_mangle]
+pub extern "C" fn arch_clock_params(out: *mut u64) -> u32 {
+    match timer::clock_params() {
+        None => 0,
+        Some((e, m, s)) => {
+            unsafe { out.write(e); out.add(1).write(m); out.add(2).write(s as u64); }
+            1 | if timer::tsc_invariant() { 2 } else { 0 }
+        }
+    }
+}
