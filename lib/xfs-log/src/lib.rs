@@ -9,7 +9,9 @@ extern crate alloc;
 #[cfg(feature = "dbg")]
 extern crate std;
 
+pub mod bmap;
 pub mod defer;
+pub mod file;
 pub mod items;
 pub mod log;
 pub mod replay;
@@ -21,6 +23,8 @@ pub use log::*;
 pub use replay::*;
 pub use space::*;
 pub use defer::*;
+pub use bmap::*;
+pub use file::*;
 pub use write::*;
 
 use xfs_core::Error as CoreError;

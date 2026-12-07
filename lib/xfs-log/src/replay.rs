@@ -411,10 +411,29 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         let dfork_end = if forkoff != 0 { DINODE_CORE_SIZE + forkoff * 8 } else { isz };
         if it.fields & (ILOG_DDATA | ILOG_DEXT | ILOG_DBROOT) != 0 {
             let r = ri.next().ok_or(LogError::Corrupt("data fork region"))?;
-            if DINODE_CORE_SIZE + r.len() > dfork_end {
+            if it.fields & ILOG_DBROOT == 0 && DINODE_CORE_SIZE + r.len() > dfork_end {
                 return Err(LogError::Corrupt("data fork too big"));
             }
-            dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + r.len()].copy_from_slice(r);
+            if it.fields & ILOG_DBROOT != 0 {
+                // in-core root block (72 byte long header, packed keys then pointers) back to the
+                // inode's root layout (keys and pointers spaced for the fork's record capacity)
+                if r.len() < 72 {
+                    return Err(LogError::Corrupt("bmbt root region"));
+                }
+                let dsz = dfork_end - DINODE_CORE_SIZE;
+                let nr = u16::from_be_bytes([r[6], r[7]]) as usize;
+                let maxr = (dsz - 4) / 16;
+                if nr > maxr || r.len() != 72 + nr * 16 {
+                    return Err(LogError::Corrupt("bmbt root record count"));
+                }
+                let fk = &mut dip[DINODE_CORE_SIZE..dfork_end];
+                fk.fill(0);
+                fk[0..4].copy_from_slice(&r[4..8]);
+                fk[4..4 + nr * 8].copy_from_slice(&r[72..72 + nr * 8]);
+                fk[4 + maxr * 8..4 + maxr * 8 + nr * 8].copy_from_slice(&r[72 + nr * 8..]);
+            } else {
+                dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + r.len()].copy_from_slice(r);
+            }
         } else if it.fields & ILOG_DEV != 0 {
             let dev = rd32(&it.rdev_or_uuid, 0);
             dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 4].copy_from_slice(&dev.to_be_bytes());

@@ -23,11 +23,13 @@ pub struct SimDev {
     /// Fail the n-th write (0 based) with an I/O error.
     pub fail_write: Option<usize>,
     pub nwrites: usize,
+    /// Journal positions right after the data writes of a new extent (lane xfsbmap).
+    pub marks: Vec<usize>,
 }
 
 impl SimDev {
     pub fn new(base: File) -> SimDev {
-        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, nwrites: 0 }
+        SimDev { base, ov: BTreeMap::new(), journal: Vec::new(), fail_write: None, nwrites: 0, marks: Vec::new() }
     }
 }
 
@@ -63,6 +65,9 @@ impl LogDev for SimDev {
     fn flush(&mut self) -> Result<()> {
         self.journal.push(Ev::F);
         Ok(())
+    }
+    fn mark(&mut self) {
+        self.marks.push(self.journal.len());
     }
 }
 
