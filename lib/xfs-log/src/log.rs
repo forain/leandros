@@ -283,6 +283,56 @@ impl<'a, D: BlockDev> Log<'a, D> {
             Some(r) => r,
             None => return Err(LogError::BadRecord("no valid record near head")),
         };
+        // A record written without ordering against its predecessors (the middle records of a
+        // checkpoint carry no flush) can land while an earlier one is lost: the bisection sees
+        // only the newest cycle and misses the hole. derived: Linux recovers such a log to the
+        // end of the last record before the hole. Walk the prev-block chain back (at most 8
+        // records, the number of iclogs in flight); at the first link that does not verify, the
+        // newest records are beyond a hole: restart from the nearest valid record before it.
+        {
+            let mut cur = last.clone();
+            let mut broken = false;
+            for _ in 0..8 {
+                if cur.hdr.prev_block >= n || cur.hdr.prev_block == cur.blk {
+                    break;
+                }
+                match self.read_record(cur.hdr.prev_block) {
+                    Ok(p) => {
+                        let end = p.blk + p.total_bb;
+                        let adj = end == cur.blk || (end >= n && end - n == cur.blk);
+                        if !adj {
+                            broken = true;
+                            break;
+                        }
+                        cur = p;
+                    }
+                    Err(_) => {
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            if broken {
+                let mut b = cur.blk;
+                for _ in 0..8 * 70 {
+                    b = if b == 0 { n - 1 } else { b - 1 };
+                    let mut h = [0u8; BB];
+                    self.read_bb(b, 1, &mut h)?;
+                    if be32(&h, 0) != REC_MAGIC {
+                        continue;
+                    }
+                    if let Ok(r) = self.read_record(b) {
+                        let end = r.blk + r.total_bb;
+                        let fits = (r.blk < cur.blk && end <= cur.blk && r.hdr.cycle == cur.hdr.cycle)
+                            || (r.blk > cur.blk && end >= n && end - n <= cur.blk && r.hdr.cycle + 1 == cur.hdr.cycle);
+                        if fits {
+                            last = r;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // The bisection assumes cycle numbers are monotone, which a torn write can break:
         // follow valid records forward from the one found until none verifies.
         loop {
@@ -414,7 +464,12 @@ pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
                 open.insert(op.tid, Build { start_lsn: lsn, regions: Vec::new(), cont: None });
                 continue;
             }
-            let b = open.get_mut(&op.tid).ok_or(LogError::Corrupt("op without start"))?;
+            // derived: Linux skips ops of a transaction whose START is before the tail (the tail
+            // may fall inside a checkpoint spanning several records; its items are already home).
+            let b = match open.get_mut(&op.tid) {
+                Some(b) => b,
+                None => continue,
+            };
             if op.flags & OP_COMMIT != 0 {
                 let b = open.remove(&op.tid).unwrap();
                 done.push(finish(op.tid, b, lsn)?);

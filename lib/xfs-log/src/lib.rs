@@ -10,10 +10,12 @@ extern crate alloc;
 pub mod items;
 pub mod log;
 pub mod replay;
+pub mod write;
 
 pub use items::*;
 pub use log::*;
 pub use replay::*;
+pub use write::*;
 
 use xfs_core::Error as CoreError;
 
@@ -35,6 +37,11 @@ pub enum LogError {
     UnknownItem(u16),
     /// features_log_incompat has bits we do not know.
     UnknownLogIncompat(u32),
+    /// The log is out of space for this reservation even after pushing the CIL and the AIL.
+    LogFull,
+    /// The write side stopped after an error; nothing more is written (the log on disk stays
+    /// recoverable).
+    Shutdown(&'static str),
 }
 
 impl From<CoreError> for LogError {

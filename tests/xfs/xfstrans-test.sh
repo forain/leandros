@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# xfstrans-test.sh [N] [JOBS] [BASE_SEED] -- lane xfstrans crash matrix. For each seed: run the
+# seeded workload of lib/xfs-log (examples/xfstrans) on an image (clean xs, or xs with the log
+# formatted clean close to the wrap point), rebuild the disk as it is after a crash at a random
+# journal event with a volatile-cache model (cached writes dropped or torn, see tests/common/sim.rs),
+# then
+#   ours  : our in-memory replay of the log (xfs-log recover) gives state S_o
+#   linux : mount -o loop (replays), umount, xfs_repair -n must be clean, state S_l
+# and require S_o == S_l, S_l == the model after j commits with acked <= j <= total (nothing the
+# log acknowledged is lost, nothing out of order), and our touched sectors equal Linux's.
+# Also: seeds with CLEAN=1 end in a clean unmount: Linux must mount without replay, repair -n clean.
+# Only image FILES made here are ever mounted (guarded). Images are deleted when a case passes.
+. "$(dirname "$0")/lib.sh"
+N="${1:-30}"; JOBS="${2:-4}"; BASE="${3:-1}"
+W="${XFS_WORK:-$XFS_IMG_DIR/xfstrans-work}"; mkdir -p "$W"
+OUT="${OUT:-$W/results.txt}"; : > "$OUT"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+( cd "$XFS_HERE/../.." && cargo build -p xfs-log --example xfstrans --example xlog --release --target "$host" -q ) || xfs_die "build failed"
+T="$XFS_HERE/../../target/$host/release/examples"
+[ -f "$XFS_IMG_DIR/xs.img" ] && ( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$XFS_IMG_DIR/xs.img" cargo test -p xfs-log --release --target "$host" -q 2>&1 | grep -E 'test result|FAILED|panicked' | sort | uniq -c ) 
+export T W OUT XFS_HERE XFS_IMG_DIR
+xs="$XFS_IMG_DIR/xs.img"; [ -f "$xs" ] || "$XFS_HERE/mkimg.sh" xs "$xs" >/dev/null
+# the wrap base: log formatted clean at cycle 7, 12 blocks before the end (a record straddles the wrap)
+wb="$W/wrapbase.img"
+if [ ! -f "$wb" ]; then
+  cp --sparse=always "$xs" "$wb"
+  nlog=$(xfs_db -r -c 'sb 0' -c 'p logblocks' -c 'p blocksize' "$wb" | awk '/logblocks/{l=$3}/blocksize/{b=$3}END{print l*b/512}')
+  "$T/xfstrans" prep "$wb" 7 $((nlog - 12)) >/dev/null
+fi
+linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a plain file of ours
+  local img="$1" m
+  xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
+  m="$(mktemp -d "$W/mnt.XXXXXX")"
+  sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
+  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
+  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
+}
+export -f linux_replay xfs_guard_image xfs_die
+one() {
+  s="$1"; v=$((s % 4)); base="$xs"; vt=clean; [ $((s % 2)) = 1 ] && { base="$wb"; vt=wrap; }
+  img="$W/c$s.img"; lx="$W/l$s.img"; man="$img.manifest"
+  ev="$("$T/xfstrans" events "$base" "$s" | awk '{print $2}')"
+  k=$(( (s * 7919 + 13) % (ev + 1) )); [ $((s % 5)) = 0 ] && k=$ev
+  mode=$((s % 3))
+  "$T/xfstrans" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7)) >/dev/null || { echo "ERR seed=$s crash-gen" >> "$OUT"; return; }
+  ours="$("$T/xfstrans" state "$img" "$man" replay 2>&1 | tail -1)"
+  rm -f "$lx"; cp --sparse=always "$img" "$lx"
+  if ! linux_replay "$lx"; then echo "FAIL seed=$s $vt k=$k/$ev mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
+  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  lin="$("$T/xfstrans" state "$lx" "$man" 2>&1 | tail -1)"
+  cmp="$("$T/xlog" cmp "$img" "$lx" 2>&1 | tail -1)"
+  st=PASS
+  [ $rrc = 0 ] || st=FAIL-repair
+  case "$ours" in STATE*OK) ;; *) st=FAIL-ours;; esac
+  case "$lin" in STATE*OK) ;; *) st=FAIL-linux;; esac
+  [ "${ours%% j=*}" = "${lin%% j=*}" ] || st=FAIL-differ
+  case "$cmp" in
+    RESULT*" diff 0 "*) ;;
+    *) # Linux logs the superblock again at unmount (new sb_lsn, new CRC): only those bytes of
+       # sector 0 may differ, everything else (inode sectors, the replayed label) must be equal.
+       if "$T/xlog" cmp "$img" "$lx" -v 2>&1 | awk '/^DIFF/{n++; if ($3!="0x0") bad=1; s=$0; sub(/.*first \[/,"",s); sub(/\].*/,"",s); m=split(s,a,", "); for(i=1;i<=m;i++) if (!((a[i]>=224&&a[i]<=227)||(a[i]>=240&&a[i]<=247))) bad=1} END{exit (bad||n!=1)}'; then cmp="$cmp (sb lsn/crc only)"; else st="FAIL-cmp"; fi;;
+  esac
+  echo "$st seed=$s $vt k=$k/$ev mode=$mode | ours: $ours | linux: $lin | $cmp" >> "$OUT"
+  if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$s.repair.txt"; fi
+}
+cleanone() {
+  s="$1"; f="$W/f$s.img"; base="$xs"; [ $((s % 2)) = 1 ] && base="$wb"
+  "$T/xfstrans" final "$base" "$f" "$s" >/dev/null || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
+  st=PASS
+  "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
+  # Linux must mount it without replaying: take the dmesg line count before/after
+  b="$(sudo dmesg | grep -c 'Ending clean mount')"
+  linux_replay "$f" || st=FAIL-mount
+  a="$(sudo dmesg | grep -c 'Ending clean mount')"
+  [ "$a" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  echo "$st clean seed=$s" >> "$OUT"
+  [ $st = PASS ] && rm -f "$f"
+}
+export -f one cleanone
+export xs wb
+seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
+seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
+np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
+echo "crash matrix: Linux replays ours $np/$N, clean unmount mounts clean + repair -n clean $nc/4"
+! grep -q -E '^(FAIL|ERR)' "$OUT"

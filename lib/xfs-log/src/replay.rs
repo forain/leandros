@@ -208,7 +208,7 @@ pub fn lsn_off(b: &[u8]) -> Option<usize> {
 }
 
 /// CRC field offset of a recognised self-describing block.
-fn crc_off(b: &[u8]) -> Option<usize> {
+pub fn crc_off(b: &[u8]) -> Option<usize> {
     if b.len() < 16 {
         return None;
     }
