@@ -2944,7 +2944,16 @@ static void sysret_edge(void) {
     const unsigned long top = 0x00007ffffffff000UL;
     void *m = mmap((void *)top, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (m != (void *)top) { skip(n, "cannot map the last canonical user page"); return; }
+    if (m != (void *)top) {
+        char why[512] = "cannot map the last canonical user page", last[200] = "";
+        int e = errno;
+        FILE *mf = fopen("/proc/self/maps", "r");
+        if (mf) { char l[200]; while (fgets(l, sizeof l, mf)) strcpy(last, l); fclose(mf); }
+        last[strcspn(last, "\n")] = 0;
+        snprintf(why + strlen(why), sizeof why - strlen(why), " (%s; top map: %s)", strerror(e), last);
+        skip(n, why);
+        return;
+    }
     /* mov eax, 110 (getppid); syscall; ret  — ret is the very last byte. */
     static const unsigned char canon[] = { 0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05, 0xc3 };
     unsigned char *code = (unsigned char *)(top + 4096 - sizeof canon);
