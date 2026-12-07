@@ -982,16 +982,19 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         // a immediately before b, same owner and flags, contiguous in the file for inode owners
         let (ao, bo) = (be64(a, 8), be64(b, 8));
         let (af, bf) = (be64(a, 16), be64(b, 16));
-        if ao != bo || (af & RMAP_FLAGS) != (bf & RMAP_FLAGS) || af & RMAP_BMBT_BLOCK != 0 {
+        if ao != bo || (af & RMAP_FLAGS) != (bf & RMAP_FLAGS) {
             return false;
         }
+        // blocks of a file's extent btree have no file offset: neighbours of one owner merge (what
+        // `xfs_repair` expects of the rmapbt)
+        let bmbt = af & RMAP_BMBT_BLOCK != 0;
         if rec_start(a) as u64 + rec_len(a) as u64 != rec_start(b) as u64 {
             return false;
         }
         if rec_len(a) as u64 + rec_len(b) as u64 > u32::MAX as u64 {
             return false;
         }
-        special_owner(ao) || (af & RMAP_OFF_MASK) + rec_len(a) as u64 == (bf & RMAP_OFF_MASK)
+        bmbt || special_owner(ao) || (af & RMAP_OFF_MASK) + rec_len(a) as u64 == (bf & RMAP_OFF_MASK)
     }
 
     /// Record that `len` blocks at `start` belong to (`owner`, packed offset `off`).
@@ -1032,7 +1035,8 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             return Err(LogError::Corrupt("rmap: unmap does not match a record"));
         }
         let delta = (start - cs) as u64;
-        if !special_owner(owner) && (cf & RMAP_OFF_MASK) + delta != (off & RMAP_OFF_MASK) {
+        let nooff = special_owner(owner) || cf & RMAP_BMBT_BLOCK != 0;
+        if !nooff && (cf & RMAP_OFF_MASK) + delta != (off & RMAP_OFF_MASK) {
             return Err(LogError::Corrupt("rmap: unmap offset mismatch"));
         }
         self.bt_delete(agno, Tree::Rmap, &c)?;
@@ -1040,7 +1044,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             self.bt_insert(agno, Tree::Rmap, &rmap_rec(cs, start - cs, co, cf))?;
         }
         if end < cs as u64 + cl as u64 {
-            let roff = if special_owner(co) { cf } else { (cf & RMAP_FLAGS) | ((cf & RMAP_OFF_MASK) + (end - cs as u64)) };
+            let roff = if nooff { cf } else { (cf & RMAP_FLAGS) | ((cf & RMAP_OFF_MASK) + (end - cs as u64)) };
             self.bt_insert(agno, Tree::Rmap, &rmap_rec(end as u32, (cs as u64 + cl as u64 - end) as u32, co, roff))?;
         }
         Ok(())

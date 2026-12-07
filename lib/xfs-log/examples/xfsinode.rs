@@ -183,7 +183,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         }
         if !consumed && live.len() > ((leaf_max - 1) * 64) as usize {
             consumed = true;
-            consume(&mut xl, &sb, &base_alloc, 0, g_keep(&sb) + (seed % 2) as u32 * 4);
+            consume(&mut xl, &sb, &base_alloc, 0, g_keep(&sb) + if sb.blocksize >= 4096 { 3000 } else { (seed % 2) as u32 * 4 });
         }
         let create = match phase {
             0 => true,
