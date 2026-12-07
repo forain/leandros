@@ -5,6 +5,9 @@ x86_64 linux-firmware-intel lib/firmware/intel/iwlwifi/iwlwifi-8265-36.ucode.zst
 # btusb + btintel (drivers/src/bt/usb.rs, btintel.rs)
 x86_64 linux-firmware-intel lib/firmware/intel/ibt-12-16.sfi.zst intel/ibt-12-16.sfi
 x86_64 linux-firmware-intel lib/firmware/intel/ibt-12-16.ddc.zst intel/ibt-12-16.ddc
+# btusb + btmtk, MT7921K Bluetooth (drivers/src/bt/btmtk.rs): the patch for the ROM version read at run time
+x86_64 linux-firmware-mediatek lib/firmware/mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin.zst mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin
+x86_64 linux-firmware-mediatek lib/firmware/mediatek/BT_RAM_CODE_MT7961_1a_2_hdr.bin.zst mediatek/BT_RAM_CODE_MT7961_1a_2_hdr.bin
 # i915 Gen9 display microcontroller (DMC)
 x86_64 linux-firmware-i915 lib/firmware/i915/kbl_dmc_ver1_04.bin.zst i915/kbl_dmc_ver1_04.bin
 # r8169 PHY/MAC patches

@@ -35,7 +35,8 @@ use crate::task::TaskState;
 use crate::MAX_CPUS;
 
 const OCC_WORDS: usize = MAX_TASKS / 64;
-const _: () = assert!(OCC_WORDS <= 64);
+/// Words of the summary bitmap (bit `w` of word `w / 64` <=> `queued[w] != 0`).
+const SUM_WORDS: usize = (OCC_WORDS + 63) / 64;
 
 /// The tick balance moves a task when another queue lags ours by this much
 /// virtual time (2 ticks of nice-0 CPU).
@@ -57,7 +58,7 @@ fn me() -> usize { unsafe { crate::cpu_id() }.min(MAX_CPUS - 1) }
 pub struct CpuQueue {
     queued: [u64; OCC_WORDS],
     /// Bit `w` set ⇔ `queued[w] != 0`: scans visit only non-empty words.
-    summary: u64,
+    summary: [u64; SUM_WORDS],
     pub nr: u32,
     pub min_vr: u64,
     pub curr: u32,
@@ -67,7 +68,7 @@ pub struct CpuQueue {
 }
 
 impl CpuQueue {
-    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: 0, nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
+    const fn new() -> Self { Self { queued: [0; OCC_WORDS], summary: [0; SUM_WORDS], nr: 0, min_vr: 0, curr: 0, last_pick_cands: 0 } }
 
     #[inline]
     pub fn is_queued(&self, idx: usize) -> bool { self.queued[idx / 64] & (1u64 << (idx % 64)) != 0 }
@@ -91,8 +92,8 @@ pub static RQ: [RqLock; MAX_CPUS] = [const { RqLock::new() }; MAX_CPUS];
 /// Lock-free peeks (written under `RQ[c]`): queue length, the slot running
 /// there (+1), the queue's monotonic minimum vruntime and its current
 /// minimum (`VT`, non-monotonic: what the tick balance compares).
-pub static NR_QUEUED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
-pub static CURR: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+pub static NR_QUEUED: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+pub static CURR: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 pub static MIN_VR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub static VT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Largest queue minimum seen (monotonic): the leading edge of virtual time.
@@ -100,7 +101,7 @@ pub static GVT: AtomicU64 = AtomicU64::new(0);
 /// Set by each CPU's tick: its next pick runs the balance.
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// RQ locks each CPU holds (lock-order assertions).
-static HELD: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 
 pub static STEALS: AtomicU64 = AtomicU64::new(0);
 pub static CNT_PULLS: AtomicU64 = AtomicU64::new(0);
@@ -221,7 +222,7 @@ impl RqGuard {
         let c = self.c;
         let q = &mut **self;
         q.queued[idx / 64] |= 1u64 << (idx % 64);
-        q.summary |= 1u64 << (idx / 64);
+        q.summary[idx / 4096] |= 1u64 << ((idx / 64) % 64);
         q.nr += 1;
         NR_QUEUED[c].store(q.nr, Ordering::Relaxed);
         s.cpu.store(c as u32, Ordering::Release);
@@ -240,7 +241,7 @@ impl RqGuard {
         let b = 1u64 << (idx % 64);
         if q.queued[idx / 64] & b != 0 {
             q.queued[idx / 64] &= !b;
-            if q.queued[idx / 64] == 0 { q.summary &= !(1u64 << (idx / 64)); }
+            if q.queued[idx / 64] == 0 { q.summary[idx / 4096] &= !(1u64 << ((idx / 64) % 64)); }
             q.nr -= 1;
             NR_QUEUED[c].store(q.nr, Ordering::Relaxed);
         } else {
@@ -265,9 +266,10 @@ impl RqGuard {
         let mut sum_wv: u128 = 0;
         let mut vmin = u64::MAX;
         let mut only = 0usize;
-        let mut sw = self.summary;
+        for sx in 0..SUM_WORDS {
+        let mut sw = self.summary[sx];
         while sw != 0 {
-            let w = sw.trailing_zeros() as usize;
+            let w = sx * 64 + sw.trailing_zeros() as usize;
             sw &= sw - 1;
             let mut bits = self.queued[w];
             while bits != 0 {
@@ -299,6 +301,7 @@ impl RqGuard {
                 only = i;
             }
         }
+        }
         if self.curr != 0 {
             let v = slot::vr(self.curr as usize - 1);
             if v < vmin { vmin = v; }
@@ -315,9 +318,10 @@ impl RqGuard {
         if n == 1 { return (Some(only), 1); }
         let mut best: Option<(usize, u64)> = None;
         let mut fallback: Option<(usize, u64)> = None;
-        let mut sw = self.summary;
+        for sx in 0..SUM_WORDS {
+        let mut sw = self.summary[sx];
         while sw != 0 {
-            let w = sw.trailing_zeros() as usize;
+            let w = sx * 64 + sw.trailing_zeros() as usize;
             sw &= sw - 1;
             let mut bits = self.queued[w];
             while bits != 0 {
@@ -331,15 +335,17 @@ impl RqGuard {
                 if fallback.map_or(true, |(_, b)| v < b) { fallback = Some((i, v)); }
             }
         }
+        }
         (best.or(fallback).map(|(i, _)| i), n)
     }
 
     /// The pickable, unfiltered queued task with the lowest vruntime.
     fn most_lagging(&self, dst: usize) -> Option<usize> {
         let mut pick: Option<(usize, u64)> = None;
-        let mut sw = self.summary;
+        for sx in 0..SUM_WORDS {
+        let mut sw = self.summary[sx];
         while sw != 0 {
-            let w = sw.trailing_zeros() as usize;
+            let w = sx * 64 + sw.trailing_zeros() as usize;
             sw &= sw - 1;
             let mut bits = self.queued[w];
             while bits != 0 {
@@ -349,6 +355,7 @@ impl RqGuard {
                 let v = slot::vr(i);
                 if pick.map_or(true, |(_, b)| v < b) { pick = Some((i, v)); }
             }
+        }
         }
         pick.map(|(i, _)| i)
     }

@@ -269,11 +269,14 @@ const WOKEN_WORDS: usize = MAX_TASKS / 64;
 /// Written and drained under RUN_QUEUE only (atomics because `Task::set_state`
 /// reaches it through `&mut Task`, without the `RunQueue`).
 static WOKEN: [AtomicU64; WOKEN_WORDS] = [const { AtomicU64::new(0) }; WOKEN_WORDS];
+/// Which `WOKEN` words may hold a bit (bit `w % 64` of word `w / 64`), see `drain_woken`.
+static WOKEN_SUM: [AtomicU64; WOKEN_WORDS / 64] = [const { AtomicU64::new(0) }; WOKEN_WORDS / 64];
 static WOKEN_ANY: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 pub(crate) fn mark_woken(i: usize) {
     WOKEN[i / 64].fetch_or(1u64 << (i % 64), Ordering::Relaxed);
+    WOKEN_SUM[i / 4096].fetch_or(1u64 << ((i / 64) % 64), Ordering::Relaxed);
     WOKEN_ANY.store(1, Ordering::Relaxed);
 }
 
@@ -285,13 +288,21 @@ pub(crate) fn woken_any() -> bool { WOKEN_ANY.load(Ordering::Relaxed) != 0 }
 pub(crate) fn drain_woken(mut f: impl FnMut(usize)) {
     if WOKEN_ANY.load(Ordering::Relaxed) == 0 { return; }
     WOKEN_ANY.store(0, Ordering::Relaxed);
-    for w in 0..WOKEN_WORDS {
-        if WOKEN[w].load(Ordering::Relaxed) == 0 { continue; }
-        let mut bits = WOKEN[w].swap(0, Ordering::Relaxed);
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            f(w * 64 + b);
+    // Summary words (lane ctxsw): visit only the WOKEN words marked since the
+    // last drain, not all 512. A mark sets WOKEN then WOKEN_SUM, so a bit
+    // either is seen now or leaves its summary bit for the next drain.
+    for sw in 0..WOKEN_WORDS / 64 {
+        let mut sm = WOKEN_SUM[sw].swap(0, Ordering::Relaxed);
+        while sm != 0 {
+            let w = sw * 64 + sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            if WOKEN[w].load(Ordering::Relaxed) == 0 { continue; }
+            let mut bits = WOKEN[w].swap(0, Ordering::Relaxed);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                f(w * 64 + b);
+            }
         }
     }
 }

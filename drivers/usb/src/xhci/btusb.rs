@@ -229,6 +229,13 @@ impl BtUsb {
         control(&self.hc, self.slot, 0x20, 0, 0, self.eps.iface as u16, CtrlData::Out(pkt), CMD_TIMEOUT_MS).map(|_| ())
     }
 
+    /// A vendor control IN on EP0 (device recipient): MediaTek register reads
+    /// (bRequest 0x63) and WMT answers (bRequest 1, wValue 0x30).
+    pub fn vendor_in(&mut self, req: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
+        if self.dead { return Err(UsbErr::Disconnected); }
+        control(&self.hc, self.slot, 0xC0, req, value, index, CtrlData::In(buf), CMD_TIMEOUT_MS)
+    }
+
     /// One packet on the bulk OUT endpoint (ACL data; secure-send commands in
     /// the Intel bootloader).
     pub fn send_bulk(&mut self, pkt: &[u8]) -> Result<(), UsbErr> {

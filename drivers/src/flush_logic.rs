@@ -44,3 +44,23 @@ impl FlushTally {
 pub fn slot_flush_result(present: bool, flush_ok: bool) -> Option<FlushResult> {
     if !present { None } else if flush_ok { Some(FlushResult::Ok) } else { Some(FlushResult::Failed) }
 }
+
+/// SD/MMC R1 card status: CURRENT_STATE (bits 12:9) and READY_FOR_DATA (bit 8).
+pub const SD_ST_STATE_SHIFT: u32 = 9;
+pub const SD_ST_STATE_TRAN: u32 = 4;
+pub const SD_ST_READY_FOR_DATA: u32 = 1 << 8;
+/// R1 error bits that make a flush fail (OUT_OF_RANGE, ..., ERROR; spec table 4-42).
+pub const SD_ST_ERR_MASK: u32 = 0xFFF9_8008;
+
+/// What one CMD13 answer says about a flush wait.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SdProg { Done, Busy, Error }
+
+/// The card is done programming when it is back in `tran` and READY_FOR_DATA
+/// is set; `prg` (7) or a cleared READY bit means the last write is still
+/// being programmed. Error bits fail the flush.
+pub fn sd_prog_state(r1: u32) -> SdProg {
+    if r1 & SD_ST_ERR_MASK != 0 { return SdProg::Error; }
+    let st = (r1 >> SD_ST_STATE_SHIFT) & 0xF;
+    if st == SD_ST_STATE_TRAN && r1 & SD_ST_READY_FOR_DATA != 0 { SdProg::Done } else { SdProg::Busy }
+}

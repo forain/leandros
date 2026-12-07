@@ -15,7 +15,7 @@
 //! logs one line.
 //!
 //! Cmdline: `ena.disable=1` skips the probe; `ena.llq=0` forces host placement;
-//! `ena.msix=0` forces polled completions.
+//! `ena.msix=0` forces polled completions; `ena.keepalive=0` disables the keep-alive reset.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -184,9 +184,12 @@ pub fn init(cmdline: &str) {
         Err(e) => { elog!("out of DMA memory ({:?}); giving up", e); return; }
     };
     ena.set_llq_allowed(!llq_off);
+    ena.set_keepalive_check(cmdline_val(cmdline, "ena.keepalive") != Some("0"));
     ena.set_msix_allowed(msix.is_some());
-    if let Err(e) = ena.init() {
-        elog!("bring-up failed: {:?}", e);
+    let r = ena.init();
+    for n in &ena.notes { elog!("{}", n); }
+    if let Err(e) = r {
+        elog!("bring-up failed: {:?} (CREATE_CQ variant {})", e, ena.cq_variant());
         if let Some((tab, hs)) = msix { for h in hs { irq::free_irq(h); } tab.disable(); }
         return;
     }
@@ -209,6 +212,9 @@ pub fn init(cmdline: &str) {
     elog!("BAR0 {} KiB; device v{}.{} ctrl {:08x}, DMA {} bit, max MTU {}, TX/RX depth {}/{}, AENQ groups {:#x}",
           size / 1024, (i.version >> 8) & 0xff, i.version & 0xff, i.controller_version, i.dma_width, i.max_mtu,
           i.tx_depth, i.rx_depth, i.enabled_groups);
+    elog!("device limits: SQs tx/rx {}/{}, CQs tx/rx {}/{}, max CQ depth tx/rx {}/{}, max ring depth tx/rx {}/{}, max header {}, LLQ {}, CREATE_CQ variant {}",
+          i.max_q[0], i.max_q[2], i.max_q[1], i.max_q[3], i.max_cq_depth[0], i.max_cq_depth[1], i.max_tx_depth, i.max_rx_depth, i.max_header,
+          match (i.llq, i.llq_cfg) { (_, Some(_)) => "active", (Some(_), None) => "offered, unused", (None, _) => "not offered" }, i.cq_variant);
     match (i.llq, i.llq_cfg) {
         (_, Some(c)) => elog!("LLQ active: {} B entries, {} descs before header, {} stride, BAR2 {} KiB write-combining",
                               c.entry_size, c.before, if c.stride_multi { "multi" } else { "single" }, llq_len / 1024),
@@ -242,7 +248,13 @@ fn watchdog_thread() {
         drop(g);
         match w {
             Watchdog::Ok => {}
-            Watchdog::Reset(why) => elog!("device reset ({}), queues rebuilt", why),
+            Watchdog::Reset(why) => {
+                elog!("device reset ({}), queues rebuilt", why);
+                if why == "keep-alive timeout" {
+                    let d = DEV.lock().as_ref().map(|e| e.diag);
+                    if let Some(d) = d { elog!("aenq diag: slot0 {:08x} {:08x} {:08x} {:08x} slot1 {:08x} {:08x} {:08x} {:08x} caps {:08x} tail {:08x} sts {:08x} imask {:08x} head/phase {:08x} events {}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]); }
+                }
+            }
             Watchdog::ResetFailed(why) => elog!("device reset ({}) FAILED; retrying", why),
         }
         if w != Watchdog::Ok { netdev::kick(); }
@@ -324,6 +336,11 @@ pub fn info_lines(out: &mut String) {
                       if e.msix_active() { "MSI-X" } else { "polled" });
     let _ = writeln!(out, "irq_mode: {}", if e.msix_active() { "msix" } else { "polled" });
     let _ = writeln!(out, "irqs_mgmt: {}\nirqs_io: {}", MGMT_IRQS.load(Ordering::Relaxed), IO_IRQS.load(Ordering::Relaxed));
+    if let Some((tab, _)) = MSIX.lock().as_ref() {
+        let (w, c, p) = tab.debug();
+        let _ = writeln!(out, "msix_dbg: ctrl {:#06x} pba {:#x} e0 {:08x} {:08x} {:08x} {:08x} e1 {:08x} {:08x} {:08x} {:08x}",
+            c, p, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
     if let Some(c) = i.llq_cfg { let _ = writeln!(out, "llq: {} B entries, {} descs before header", c.entry_size, c.before); }
     let _ = writeln!(out, "llq_offered: {}", if i.llq.is_some() { "yes" } else { "no" });
     let _ = writeln!(out, "tx_pkts: {}\ntx_bytes: {}\ntx_full: {}", s.tx_pkts, s.tx_bytes, s.tx_full);

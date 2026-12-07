@@ -16,6 +16,13 @@ W="${SELFHOST_WORK:-/build}"
 RUST=/opt/rust
 export CARGO_HOME=/root/.cargo
 export PATH="$RUST/bin:$PATH"
+# The repo's .cargo/config points the musl host linker at scripts/linker-*-musl.sh
+# (clang/lld from leandros-artifacts, absent here). Build scripts and proc macros
+# link with the chroot's Alpine gcc instead; the env var beats the config file.
+case "$ARCH" in
+    x86_64) export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=gcc ;;
+    aarch64) export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=gcc ;;
+esac
 # rustc/cargo find librustc_driver through RUNPATH $ORIGIN/../lib, and musl
 # computes the main program's $ORIGIN from readlink("/proc/self/exe"): the
 # chroot needs /proc. Mount it from outside before entering the chroot
@@ -63,11 +70,12 @@ rustc -Vv | tee -a "$LOG"
 cargo -V | tee -a "$LOG"
 
 SRC="$W/leandros"
+KFEAT=$(cat "$W/dl/kernel-features" 2>/dev/null || true)
 TD="$W/target"
 cd "$SRC"
 say "cargo build -j$JOBS (source $(cat "$W/dl/leandros-src.rev" | cut -c1-12))"
 set +e
-KERNEL_CARGO_FLAGS=--offline "$SRC/scripts/selfhost/kernel-cargo.sh" "$SRC" "$TD" "$ARCH" "$JOBS" >> "$LOG" 2>&1
+KERNEL_CARGO_FLAGS="--offline ${KFEAT:+--features $KFEAT}" "$SRC/scripts/selfhost/kernel-cargo.sh" "$SRC" "$TD" "$ARCH" "$JOBS" >> "$LOG" 2>&1
 RC=$?
 set -e
 T3=$(now)

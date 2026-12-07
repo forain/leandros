@@ -1244,6 +1244,7 @@ pub extern "C" fn syscall_dispatch(
     // IF=0 here on x86: answer a pending TLB shootdown now rather than
     // leaving its initiator spinning for the length of this syscall.
     mm::paging::tlb_service_pending();
+    sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
     if sched::current_seccomp().is_some() {
         let ip = if frame_ptr == 0 { 0 } else {
@@ -1256,6 +1257,7 @@ pub extern "C" fn syscall_dispatch(
         }
     }
     let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
         errtrace_log(number, ret, a0, a1, a2);
@@ -2201,6 +2203,14 @@ fn dispatch_inner(
 ) -> isize {
     let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
+    // Calls that make the kernel allocate on a user's behalf without bound
+    // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
+    // reserve is left, instead of draining it: the kernel heap cannot fail soft.
+    if matches!(number, PIPE | PIPE2 | SOCKET | SOCKETPAIR | EVENTFD2 | EPOLL_CREATE1
+                      | INOTIFY_INIT1 | FANOTIFY_INIT | MEMFD_CREATE | TIMERFD_CREATE | SIGNALFD4)
+        && mm::buddy::below_reserve(0) {
+        return enomem_site("syscall/below-reserve");
+    }
     match number {
         // ── Leandros-private IPC syscalls ───────────────────────────────────────
         SYS_IPC_SEND => sys_send(a0, a1, a2),
@@ -3005,7 +3015,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -3741,24 +3751,28 @@ fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, s
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
+    let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
             let _ = with_current_address_space_mut(|as_| {
+                root = as_.root();
                 let t0 = sched::monotonic_ns();
                 let r = as_.strip_range(at, n);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
-            mm::vmm::drain_deferred(true);
+            mm::vmm::drain_deferred_own(root);
             irq_window();
             at += n;
         }
     }
     with_current_address_space_mut(|as_| {
+        root = as_.root();
         let t0 = sched::monotonic_ns();
         as_.unmap(virt, size);
         if reserve {
@@ -3767,7 +3781,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
     });
-    mm::vmm::drain_deferred(true);
+    mm::vmm::drain_deferred_own(root);
 }
 
 /// mremap(2), Linux semantics.
@@ -4646,6 +4660,8 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
         const O_PATH: u32 = 0o10000000;
         if flags & O_PATH != 0 { return -9; }
+        #[cfg(feature = "drv-xfs-fs")]
+        if xfs_server::owns_port(port) { return xfs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64); }
         return f2fs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
     }
     // A block-device node: positional in the VFS itself, so threads sharing
@@ -10048,7 +10064,8 @@ fn sys_mount(
     if fstype_str == "fuse" || fstype_str.starts_with("fuse.") {
         return sys_mount_fuse(source_str, target_path.bytes(), fstype_str, flags, data_ptr);
     }
-    if fstype_str != "f2fs" {
+    let is_xfs = cfg!(feature = "drv-xfs-fs") && fstype_str == "xfs";
+    if fstype_str != "f2fs" && !is_xfs {
         return -22; // EINVAL
     }
 
@@ -10098,7 +10115,9 @@ fn sys_mount(
         return -6; // ENXIO
     }
 
-    if !drivers::blkdev::has_f2fs(dev_idx) {
+    if is_xfs {
+        if !drivers::blkdev::has_xfs(dev_idx) { return -22; } // EINVAL
+    } else if !drivers::blkdev::has_f2fs(dev_idx) {
         return -22; // EINVAL
     }
 
@@ -10132,6 +10151,16 @@ fn sys_mount(
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
+    #[cfg(feature = "drv-xfs-fs")]
+    if is_xfs {
+        let data = if data_ptr == 0 { Vec::new() } else { match read_user_short_str(data_ptr) { Ok(v) => v, Err(e) => return e } };
+        let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
+            .with_options(core::str::from_utf8(&data).unwrap_or(""));
+        return match xfs_server::mount_with(dev_idx, mount_point, read_only, knobs) {
+            Ok(_) => { vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0); 0 }
+            Err(e) => e as isize,
+        };
+    }
     if let Some(_port) = f2fs_server::mount_with(dev_idx, mount_point, 0, read_only) {
         vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0);
         0
@@ -10492,6 +10521,11 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
         if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         return r;
+    }
+    #[cfg(feature = "drv-xfs-fs")]
+    if xfs_server::unmount(target_str) {
+        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+        return 0;
     }
     if f2fs_server::unmount(target_str) {
         if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
@@ -14101,13 +14135,17 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
 /// spin.
 fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
     loop {
+        sched::prof::stamp(22);
         let n = op();
+        sched::prof::stamp(23);
         if n != -11 || nonblock { return n; }
         if interrupted() { return ERESTARTSYS; }
         let gen0 = sched::poll_retag_gen();
         let (tag, deadline) = hint();
         // Keyed / foreign answers park refined, as poll() on the fd would.
+        sched::prof::stamp(1);
         sched::block_on_poll_prepare_tag(deadline, &tag);
+        sched::prof::stamp(2);
         let n = op();
         if n != -11 { sched::block_on_poll_cancel(); return n; }
         if interrupted() { sched::block_on_poll_cancel(); return ERESTARTSYS; }
@@ -14115,6 +14153,7 @@ fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl F
         // connected by another thread): the mask may name only the old keys,
         // already woken. Take the new tag instead of parking on a stale one.
         if sched::poll_retag_gen() != gen0 { sched::block_on_poll_cancel(); continue; }
+        sched::prof::stamp(3);
         sched::block_on_poll_commit();
     }
 }

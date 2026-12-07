@@ -595,6 +595,8 @@ int main(int argc, char **argv) {
     if (IS("nop")) return 0;
     else if (IS("syscall")) b_syscall(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("ctxsw")) { double d = dur_arg(argc > 2 ? argv[2] : 0); ctxsw(d, 0); ctxsw(d, 1); }
+    else if (IS("ctxsw_unpinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 0);
+    else if (IS("ctxsw_pinned")) ctxsw(dur_arg(argc > 2 ? argv[2] : 0), 1);
     else if (IS("futex")) b_futex(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); }
     else if (IS("mmap")) b_mmap(dur_arg(argc > 2 ? argv[2] : 0));
