@@ -17,3 +17,8 @@ license = "GPL-3.0"
 publish = false
 
 [dependencies]
+
+# The host walk test also reads dirty images through the log replay of xfs-log (which depends on
+# this crate: a dev-dependency cycle is fine for integration tests).
+[dev-dependencies]
+xfs-log = { path = "../xfs-log" }

@@ -4,6 +4,8 @@
 pub enum Error {
     /// Buffer shorter than the structure needs.
     Short,
+    /// The block device failed a read.
+    Io,
     BadMagic,
     BadCrc,
     BadUuid,

@@ -23,8 +23,14 @@ tree() { # tree IMG OUT  (ro mount; works for clean logs, or use -o norecovery f
   sudo mount -o loop,ro,norecovery,noatime "$1" "$m" || xfs_die "ro mount failed"
   ( cd "$m" && sudo find . -mindepth 1 -printf '%p\t%y\t%m\t%U:%G\t%s\t%n\t%T@\n' | LC_ALL=C sort > "$2/tree.txt"
     sudo find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sudo sha256sum > "$2/hashes.txt"
-    sudo getfattr -R -d -m - -e hex --absolute-names . 2>/dev/null | LC_ALL=C sort > "$2/xattrs.txt" || true
-    sudo find . -type l -printf '%p -> %l\n' | LC_ALL=C sort > "$2/symlinks.txt" )
+    sudo getfattr -h -R -d -m - -e hex --absolute-names . 2>/dev/null | LC_ALL=C sort > "$2/xattrs.txt" || true
+    sudo find . -type l -printf '%p -> %l\n' | LC_ALL=C sort > "$2/symlinks.txt"
+    # parent pointers as Linux reports them (xfs_io parent): every multi-link file, every
+    # 25th path of the rest. path <TAB> parent-ino:parent-gen:name
+    { sudo find . -type f -links +1 -print; sudo find . -mindepth 1 ! -type l -print | awk 'NR%25==0'; } | LC_ALL=C sort -u |
+      while IFS= read -r p; do
+        sudo xfs_io -r -c parent "$p" 2>/dev/null | awk -v p="$p" '/^p_ino/{i=$3} /^p_gen/{g=$3} /^p_name /{sub(/^p_name *= *"/,""); sub(/"$/,""); print p "\t" i ":" g ":" $0}'
+      done | LC_ALL=C sort > "$2/pptrs.txt" )
   sudo umount "$m"; rmdir "$m"
 }
 

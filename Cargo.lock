@@ -888,6 +888,9 @@ version = "0.1.0"
 [[package]]
 name = "xfs-core"
 version = "0.1.0"
+dependencies = [
+ "xfs-log",
+]
 
 [[package]]
 name = "xfs-log"

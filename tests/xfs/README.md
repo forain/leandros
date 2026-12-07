@@ -42,3 +42,13 @@ into a sector overlay; unmatched intents are returned as `pending` for the inten
   mount has more to do (unlinked inodes, intents, CoW staging cleanup: lane xfsintent's job).
 - `cargo test -p xfs-log` (XFS_TEST_IMG=xs.img): hand-built logs for wrap, torn tail, continued
   ops, extended headers, cancels, uncommitted transactions, refusals.
+
+## Read path (lane xfsread, `lib/xfs-core/src/read.rs`)
+
+`Fs<D: BlockDev>` reads inodes (inobt-checked, sparse chunk holes refused), extent maps (extents/btree,
+nrext64), file data, symlinks, the four dir2 forms (readdir + hash lookup), attrs (sf/leaf/node/bmbt
+fork, remote values, hash get) and parent pointers. `read-test.sh` walks xs, xr, xsp, the three
+Linux-replayed xdirty images and the raw xdirty images (through the xfs-log in-memory replay) and
+compares with the Linux manifests (`oracle.sh tree`: tree/hashes/xattrs/symlinks/pptrs) and
+`xfs_db bmap`. `readimg.sh xsp|xr` builds the extra images (sparse inode chunks; bmbt height 2,
+attr fork in btree form, odd names, 300 hard links).
