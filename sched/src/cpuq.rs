@@ -92,8 +92,8 @@ pub static RQ: [RqLock; MAX_CPUS] = [const { RqLock::new() }; MAX_CPUS];
 /// Lock-free peeks (written under `RQ[c]`): queue length, the slot running
 /// there (+1), the queue's monotonic minimum vruntime and its current
 /// minimum (`VT`, non-monotonic: what the tick balance compares).
-pub static NR_QUEUED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
-pub static CURR: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+pub static NR_QUEUED: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+pub static CURR: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 pub static MIN_VR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub static VT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Largest queue minimum seen (monotonic): the leading edge of virtual time.
@@ -101,7 +101,7 @@ pub static GVT: AtomicU64 = AtomicU64::new(0);
 /// Set by each CPU's tick: its next pick runs the balance.
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// RQ locks each CPU holds (lock-order assertions).
-static HELD: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 
 pub static STEALS: AtomicU64 = AtomicU64::new(0);
 pub static CNT_PULLS: AtomicU64 = AtomicU64::new(0);

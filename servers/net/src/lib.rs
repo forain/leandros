@@ -2194,6 +2194,22 @@ pub fn fd_wake_tag(pid: u32, fd: usize) -> Option<sched::PollTag> {
     match e.state {
         SockState::UnixConnected { conn_idx, is_a } => Some(unix_end_keys(conn_idx, is_a, 0)),
         SockState::UnixPendingAccept { conn_idx, .. } => Some(unix_end_keys(conn_idx, true, 0)),
+        // A stream listener parked in accept(): the tag its poll answer uses
+        // (`handle_poll`), woken bit-only by connect(). It used to fall to
+        // `sock_keys` = None = broadcast, so a listener's accept() thread
+        // (utmpd) was made Ready by EVERY poll-channel wake in the system,
+        // i.e. by every pipe write and futex-free wake, and re-parked each
+        // time (lane ctxsw: 397k spurious wakes in one 2 s pipe ping-pong,
+        // each one an idle-CPU kick).
+        SockState::UnixListening { bound_idx } if e.domain as usize == AF_UNIX => {
+            let id = {
+                let bound = BOUND_PATHS.lock();
+                if bound_idx < MAX_BOUND && bound[bound_idx].in_use { bound[bound_idx].sock_id } else { 0 }
+            };
+            if id != 0 {
+                Some(sched::PollTag::foreign(sched::poll_tag(sched::poll_class::UNIX, id as u32)))
+            } else { None }
+        }
         // Every inet socket (and an AF_UNIX one with no object yet): the keys
         // its poll answers (`sock_keys`). A blocking recv/send/connect used
         // to park broadcast here, woken by every poll wake in the system plus

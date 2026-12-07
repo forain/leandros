@@ -28,9 +28,9 @@
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::MAX_CPUS;
 
-static SEG_START: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static SC_ACC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static SEG_START: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static SC_ACC: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static PENDING: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
 /// Wall-clock entry time of the syscall the CPU is servicing.
 static SC_T0: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 

@@ -23,7 +23,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::MAX_CPUS;
 
-static HELD: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// Voluntary switches made while a `spin::Mutex` was held (all reasons).
 static SWITCH_VIOLATIONS: AtomicU32 = AtomicU32::new(0);
 

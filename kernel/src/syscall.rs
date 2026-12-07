@@ -1244,6 +1244,7 @@ pub extern "C" fn syscall_dispatch(
     // IF=0 here on x86: answer a pending TLB shootdown now rather than
     // leaving its initiator spinning for the length of this syscall.
     mm::paging::tlb_service_pending();
+    sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
     if sched::current_seccomp().is_some() {
         let ip = if frame_ptr == 0 { 0 } else {
@@ -1256,6 +1257,7 @@ pub extern "C" fn syscall_dispatch(
         }
     }
     let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
         errtrace_log(number, ret, a0, a1, a2);
@@ -14113,13 +14115,17 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
 /// spin.
 fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
     loop {
+        sched::prof::stamp(22);
         let n = op();
+        sched::prof::stamp(23);
         if n != -11 || nonblock { return n; }
         if interrupted() { return ERESTARTSYS; }
         let gen0 = sched::poll_retag_gen();
         let (tag, deadline) = hint();
         // Keyed / foreign answers park refined, as poll() on the fd would.
+        sched::prof::stamp(1);
         sched::block_on_poll_prepare_tag(deadline, &tag);
+        sched::prof::stamp(2);
         let n = op();
         if n != -11 { sched::block_on_poll_cancel(); return n; }
         if interrupted() { sched::block_on_poll_cancel(); return ERESTARTSYS; }
@@ -14127,6 +14133,7 @@ fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl F
         // connected by another thread): the mask may name only the old keys,
         // already woken. Take the new tag instead of parking on a stale one.
         if sched::poll_retag_gen() != gen0 { sched::block_on_poll_cancel(); continue; }
+        sched::prof::stamp(3);
         sched::block_on_poll_commit();
     }
 }

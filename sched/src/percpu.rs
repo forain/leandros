@@ -161,19 +161,24 @@ pub(crate) fn pexit_check(fast: (bool, bool), locked: (bool, bool), gen_then: u3
 // ── Sync wake ───────────────────────────────────────────────────────────────
 
 /// Per CPU: idle-CPU kicks deferred by a waker still running on this CPU.
-static SYNC_KICK: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static SYNC_KICK: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 
 /// A task-context wake made one task Ready. If the caller is a user task in a
 /// syscall on this CPU (it returns to user space, or blocks, soon), defer the
 /// idle-CPU kick: the flush at its syscall return pays it, and a switch-out
 /// that leaves this CPU free to pick the wakee drops it. Else kick now.
 pub fn wake_up_an_idle_cpu_sync() {
+    crate::prof::stamp(29);
     let me = unsafe { crate::cpu_id() };
     if me < MAX_CPUS && crate::current_is_user_task(me) {
+        crate::prof::stamp(30);
         SYNC_KICK[me].fetch_add(1, Ordering::Relaxed);
+        crate::prof::stamp(31);
         bump(&SYNC_DEFER);
+        crate::prof::ctr(7);
         return;
     }
+    crate::prof::ctr(8);
     crate::wake_up_an_idle_cpu();
 }
 

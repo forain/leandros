@@ -139,6 +139,18 @@ pub struct RunQueue {
     /// when its task is no longer parked, and repaired by `pick_next`'s
     /// once-per-tick full scan, which counts a repair as a hint miss.
     parked: [u64; OCC_WORDS],
+    /// Summary of `parked | listening` (lane ctxsw): bit `w % 64` of word
+    /// `w / 64` is set whenever word `w` of either may hold a bit. Set at
+    /// every site that sets one, cleared lazily by the wake scan when it finds
+    /// both words empty, so a wake visits the few busy words instead of all
+    /// `OCC_WORDS` (512 at 32768 tasks, ~2k cycles of loads per wake).
+    pw_sum: [u64; OCC_WORDS / 64],
+    /// Set by a waker that places the wake itself (`sync_flush`): the unblock
+    /// scan then leaves the woken task to the caller's `flush_woken_sync`,
+    /// so a single-wakee hand-off lands on the waker's CPU, not on an idle
+    /// one behind an IPI (lane ctxsw: the scan's own `flush_woken()` ran first
+    /// and made the sync hand-off a no-op).
+    pub defer_flush: bool,
     /// Park mirror (lane deskbusy2): the `blocked_on` port, `poll_mask` and
     /// `poll_deadline` each slot's task registered at its LAST park
     /// (`block_on_port_until*`, `widen_port_masks`, `note_timed_wait` — the
@@ -262,6 +274,8 @@ impl RunQueue {
             nproc: 0,
             occupied: [0; OCC_WORDS],
             parked: [0; OCC_WORDS],
+            pw_sum: [0; OCC_WORDS / 64],
+            defer_flush: false,
             pk_port: [u32::MAX; MAX_TASKS],
             pk_mask: [0; MAX_TASKS],
             pk_deadline: [u64::MAX; MAX_TASKS],
@@ -524,8 +538,11 @@ impl RunQueue {
             _ => return,
         }
         let s = &crate::slot::SCHED[idx];
+        crate::prof::stamp(24);
         let mut g = crate::cpuq::lock_slot(idx);
+        crate::prof::stamp(25);
         if s.on_cpu.load(Ordering::Acquire) != 0 || s.on_rq.load(Ordering::Relaxed) != 0 {
+            crate::prof::ctr(3);
             crate::slot::place(idx, g.place_floor());
             return;
         }
@@ -542,9 +559,14 @@ impl RunQueue {
             g = crate::cpuq::lock(target);
         }
         crate::slot::place(idx, g.place_floor());
+        crate::prof::stamp(26);
         g.insert(idx);
+        crate::prof::stamp(27);
         drop(g);
+        crate::prof::stamp(28);
+        crate::prof::ctr(if prefer.is_some() { if target == unsafe { crate::cpu_id() } { 0 } else { 1 } } else { 2 });
         if target != unsafe { crate::cpu_id() } && crate::cpu_is_idle(target) {
+            crate::prof::ctr(4);
             *kicks |= 1u64 << target;
         }
     }
@@ -651,7 +673,7 @@ impl RunQueue {
                 let t = match &self.tasks[i] { Some(t) => t, None => continue };
                 crate::slot::scan_check(i, t, scan_ns, idle_cpu, super::quiesce_filtered(t.tgid, t.pid));
                 if self.parked[w] & bit == 0 && wake_scannable(t) {
-                    self.parked[w] |= bit;
+                    self.parked[w] |= bit; self.pw_sum[w / 64] |= 1u64 << (w % 64);
                     crate::lockwatch::note_ready_hint_miss();
                 }
                 let s = &crate::slot::SCHED[i];
@@ -751,7 +773,7 @@ impl RunQueue {
     /// visible with a stale `poll_mask`.
     pub fn block_on_port_until(&mut self, pid: Pid, port: u32, deadline: u64, mask: u64) {
         let Some(idx) = self.find_pid_idx(pid) else { return };
-        self.parked[idx / 64] |= 1u64 << (idx % 64);
+        { self.parked[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
         self.pk_port[idx] = port;
         self.pk_mask[idx] = mask;
         self.pk_deadline[idx] = deadline;
@@ -780,7 +802,7 @@ impl RunQueue {
         // This park overwrites `poll_fps`, which a listener's filter shares:
         // a poll()/select()/other-instance park ends the listener.
         self.listening[idx / 64] &= !(1u64 << (idx % 64));
-        self.parked[idx / 64] |= 1u64 << (idx % 64);
+        { self.parked[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
         self.pk_port[idx] = port;
         self.pk_mask[idx] = mask;
         self.pk_deadline[idx] = deadline;
@@ -817,7 +839,7 @@ impl RunQueue {
     pub fn listen_begin(&mut self, pid: Pid, mask: u64, kbits: u64, fps: &[u16], fks: &[u64], xk: &[u64]) -> u32 {
         let Some(idx) = self.find_pid_idx(pid) else { return 0 };
         let mask = if mask == 0 { crate::POLL_TAG_ALL } else { mask };
-        self.listening[idx / 64] |= 1u64 << (idx % 64);
+        { self.listening[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
         self.ls_mask[idx] = mask;
         self.ls_install_mirror(idx, mask, kbits, fps);
         match self.tasks[idx].as_deref_mut() {
@@ -971,7 +993,7 @@ impl RunQueue {
         // No mailbox survives into this park (lane percpu4): the owner runs,
         // so no Blocked -> Ready writer can race this clear.
         crate::slot::listen_mail_clear(idx);
-        self.parked[idx / 64] |= 1u64 << (idx % 64);
+        { self.parked[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
         self.pk_port[idx] = port;
         self.pk_mask[idx] = mask;
         self.pk_deadline[idx] = deadline;
@@ -1063,7 +1085,7 @@ impl RunQueue {
     /// already looked up (futex commit, lane playcost6).
     pub fn note_timed_wait_idx(&mut self, idx: usize) {
         {
-            self.parked[idx / 64] |= 1u64 << (idx % 64);
+            { self.parked[idx / 64] |= 1u64 << (idx % 64); self.pw_sum[idx / 4096] |= 1u64 << ((idx / 64) % 64); }
             self.wd_mask[idx / 64] |= self.pk_mask[idx];
             if let Some(t) = self.tasks[idx].as_deref() {
                 let d = t.poll_deadline;
@@ -1136,10 +1158,17 @@ impl RunQueue {
         // Keyed: one bloom bit (`poll_key_bit`), the narrower keyed index.
         let kidx = match kfp { Some(fp) if narrow && tag.count_ones() == 1 => Some((tag.trailing_zeros() as usize, fp)), _ => None };
         let (mut visited, mut derefs, mut mskip, mut misses) = (0u32, 0u32, 0u32, 0u32);
-        for w in 0..OCC_WORDS {
+        for sw in 0..OCC_WORDS / 64 {
+         let mut sm = self.pw_sum[sw];
+         while sm != 0 {
+          let w = sw * 64 + sm.trailing_zeros() as usize;
+          sm &= sm - 1;
           let lwords = if poll_port { self.listening[w] } else { 0 };
           let mut bits = (self.parked[w] | lwords) & self.occupied[w];
-          if bits == 0 { continue; }
+          if bits == 0 {
+              if self.parked[w] | self.listening[w] == 0 { self.pw_sum[sw] &= !(1u64 << (w % 64)); }
+              continue;
+          }
           let cand = if !(use_idx || verify) { !0 } else if let Some((k, fp)) = kidx {
               self.kx_cand(w, k, fp)
           } else {
@@ -1236,7 +1265,9 @@ impl RunQueue {
                 }
             }
           }
+         }
         }
+        crate::prof::stamp(18);
         if poll_port && tag != crate::POLL_TAG_ALL {
             crate::wakestat::note_scan(use_idx, visited, derefs, woken as u32, mskip, misses);
         }
@@ -1251,7 +1282,8 @@ impl RunQueue {
             crate::gdwake::SITE.store(crate::gdwake::UNATTRIBUTED, core::sync::atomic::Ordering::Relaxed);
         }
         crate::wakestat::LAST_ALLMASK.store(allmask, core::sync::atomic::Ordering::Relaxed);
-        if woken > 0 { self.flush_woken(); }
+        if woken > 0 && !self.defer_flush { self.flush_woken(); }
+        crate::prof::stamp(19);
         woken
     }
 

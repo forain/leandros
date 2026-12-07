@@ -71,9 +71,68 @@ pub fn sys(nr: u32, ns: u64) {
     SNS[c][n].fetch_add(ns, Relaxed);
 }
 
+
+// ── Stamp profile of the switch path (lane ctxsw) ───────────────────────────
+//
+// `stamp(label)` charges the cycles since this CPU's previous stamp to the
+// pair (previous label, label). Labels sit along the block/wake/switch path;
+// the table shows where one context switch spends its time. Needs
+// `sched.prof=1`; off it is one relaxed load.
+pub const NSL: usize = 32;
+pub static SL_NAMES: [&str; NSL] = [
+    "sys_enter", "bu_prep", "bu_prepd", "bu_commit", "yield_out", "sched_in", "sched_kpt",
+    "sb_locked", "sb_done", "pick_locked", "picked", "pre_switch", "yield_in", "wake_in",
+    "wake_locked", "wake_done", "wake_kicked", "sys_exit", "scan_done", "flush_done", "note_done", "l21", "op_in", "op_out",
+    "pw_in", "pw_locked", "pw_placed", "pw_inserted", "pw_dropped", "sk_in", "sk_done", "sk_bump",
+];
+static SL_LAST: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
+static SL_LBL: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
+static SL_N: [[AtomicU64; NSL * NSL]; MC] = [const { [const { AtomicU64::new(0) }; NSL * NSL] }; MC];
+static SL_C: [[AtomicU64; NSL * NSL]; MC] = [const { [const { AtomicU64::new(0) }; NSL * NSL] }; MC];
+
+#[inline(always)]
+fn cyc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(target_arch = "aarch64")]
+    { let v: u64; unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v); } v }
+}
+
+#[inline(always)]
+pub fn stamp(l: usize) {
+    if !on() { return; }
+    let c = unsafe { super::cpu_id() }.min(MC - 1);
+    let now = cyc();
+    let pl = SL_LBL[c].load(Relaxed) as usize;
+    let pt = SL_LAST[c].load(Relaxed);
+    if pt != 0 && now.wrapping_sub(pt) < 200_000 {
+        let i = pl * NSL + l;
+        SL_N[c][i].fetch_add(1, Relaxed);
+        SL_C[c][i].fetch_add(now - pt, Relaxed);
+    }
+    SL_LBL[c].store(l as u64, Relaxed);
+    SL_LAST[c].store(now, Relaxed);
+}
+
+pub static CTR: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+#[inline(always)]
+pub fn ctr(i: usize) { if on() { CTR[i].fetch_add(1, Relaxed); } }
+
+pub fn fmt_stamps(s: &mut alloc::string::String) {
+    for i in 0..16 { let v = CTR[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_ctr {} {}", i, v); } }
+    let _ = writeln!(s, "# prof_stamp cpu from to count cycles");
+    for c in 0..MC { for i in 0..NSL * NSL {
+        let n = SL_N[c][i].load(Relaxed);
+        if n != 0 {
+            let _ = writeln!(s, "prof_stamp {} {} {} {} {}", c, SL_NAMES[i / NSL], SL_NAMES[i % NSL], n, SL_C[c][i].load(Relaxed));
+        }
+    } }
+}
+
 /// Append the profile lines to `s` (empty when never enabled).
 pub fn fmt(s: &mut alloc::string::String) {
     let _ = writeln!(s, "prof {}", if on() { "on" } else { "off" });
+    fmt_stamps(s);
     for i in 0..mm::lockprof::N {
         let (c, ns) = (mm::lockprof::CONT[i].load(Relaxed), mm::lockprof::CONT_NS[i].load(Relaxed));
         let _ = writeln!(s, "prof_mmlock {} contended {} spin_us {}", mm::lockprof::NAMES[i], c, ns / 1000);
