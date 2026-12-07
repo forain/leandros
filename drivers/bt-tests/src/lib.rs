@@ -18,6 +18,9 @@ pub mod hcidev_core;
 #[path = "../../src/bt/btintel.rs"]
 pub mod btintel;
 #[allow(dead_code)]
+#[path = "../../src/bt/btmtk.rs"]
+pub mod btmtk;
+#[allow(dead_code)]
 #[path = "../../src/bt/usb_reasm.rs"]
 pub mod usb_reasm;
 
@@ -25,3 +28,5 @@ pub mod usb_reasm;
 mod tests;
 #[cfg(test)]
 mod usb_tests;
+#[cfg(test)]
+mod btmtk_tests;

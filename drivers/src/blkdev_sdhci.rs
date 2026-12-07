@@ -248,3 +248,8 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 
 /// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
+
+// XFS read-only server hooks (lane xfsrosrv): the SD-card build has no raw reads and no XFS.
+pub fn has_xfs(_dev_idx: usize) -> bool { false }
+pub fn fence_ro(_idx: usize) {}
+pub fn unfence(_idx: usize) {}

@@ -19,8 +19,14 @@ case "$HOST" in
 esac
 # Per-checkout target dir: a dir shared by several worktrees/lanes is rebuilt under
 # each other (path deps embed the checkout path) and broke the test with E0463.
-TREE_ID="$(printf %s "$ROOT_DIR" | cksum | cut -d' ' -f1)"
-export CARGO_TARGET_DIR="${SSHD_UNIT_TARGET_DIR:-${TMPDIR:-/tmp}/leandros-sshd-unit-target-$(id -u)-$TREE_ID}"
+# It lives under the tree (target/ is git-ignored, on disk) so it is reused by
+# every run in this tree and removed with the worktree. It used to live in the
+# RAM-backed /tmp, one ~250 MB dir per tree, and filled it.
+export CARGO_TARGET_DIR="${SSHD_UNIT_TARGET_DIR:-$ROOT_DIR/target/sshd-unit}"
+# Reap the legacy /tmp dirs of earlier versions. By age only (a running script
+# keeps touching its dir via cargo), so a dir in use is never removed.
+find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name "leandros-sshd-unit-target-$(id -u)-*" \
+    -mmin +360 -exec rm -rf {} + 2>/dev/null || true
 echo "sshd-unit: cargo $PLUS test --release --target $HOST"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT

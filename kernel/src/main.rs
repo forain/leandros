@@ -1639,6 +1639,12 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // `sched.wakestat=1`: per-thread wake census and the useful/spurious
     // table of `/proc/wakestat` (sched::gdwake). The per-site wake counts
     // there are always on.
+    // `x86.sysret=0`: syscall exits use iretq only (sysretq fast path off).
+    #[cfg(target_arch = "x86_64")]
+    {
+        extern "C" { fn arch_set_sysret(on: bool); }
+        unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
+    }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));

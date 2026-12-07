@@ -2929,6 +2929,98 @@ static void affinity_placement(void) {
     close(pfd[1]); close(rfd[0]);
 }
 
+#ifdef __x86_64__
+/* x86exit: the syscall exit takes sysretq only for a canonical user RIP. A
+ * SYSCALL whose next instruction lies on the non-canonical side of the user
+ * address space leaves a non-canonical RCX; SYSRET to it would #GP in ring 0.
+ *   sysret_edge_canon   code ending at the last canonical byte (RIP after the
+ *                       syscall = 0x7fffffffffff): returns the right value
+ *   sysret_edge_noncanon  `syscall` as the last two canonical bytes (RIP after
+ *                       = 0x800000000000): the process dies by a signal, the
+ *                       kernel and its siblings keep running
+ *   gs_base_syscall     ARCH_SET_GS survives syscalls (exit path rewrites GS) */
+static void forge_rip_handler(int sig, siginfo_t *si, void *uc_) {
+    (void)sig; (void)si;
+    ucontext_t *uc = uc_;
+    uc->uc_mcontext.gregs[16] = (greg_t)0x800000000000UL;   /* REG_RIP */
+}
+static void sysret_edge(void) {
+    const char *n = "sysret_edge";
+    const unsigned long top = 0x00007ffffffff000UL;
+    void *m = mmap((void *)top, 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (m != (void *)top) {
+        char why[512] = "cannot map the last canonical user page", last[200] = "";
+        int e = errno;
+        FILE *mf = fopen("/proc/self/maps", "r");
+        if (mf) { char l[200]; while (fgets(l, sizeof l, mf)) strcpy(last, l); fclose(mf); }
+        last[strcspn(last, "\n")] = 0;
+        snprintf(why + strlen(why), sizeof why - strlen(why), " (%s; top map: %s)", strerror(e), last);
+        skip(n, why);
+        return;
+    }
+    /* mov eax, 110 (getppid); syscall; ret  — ret is the very last byte. */
+    static const unsigned char canon[] = { 0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05, 0xc3 };
+    unsigned char *code = (unsigned char *)(top + 4096 - sizeof canon);
+    memcpy(code, canon, sizeof canon);
+    unsigned char *nc = (unsigned char *)(top + 4096 - 2);
+    if (mprotect(m, 4096, PROT_READ | PROT_EXEC)) { skip(n, "mprotect RX failed (W^X)"); munmap(m, 4096); return; }
+    long (*f)(void) = (long (*)(void))(void *)code;
+    long want = getppid();
+    int ok = 1;
+    for (int i = 0; i < 1000; i++) if (f() != want) { ok = 0; break; }
+    if (ok) pass("sysret_edge_canon"); else fail("sysret_edge_canon", "ret != getppid()");
+
+    /* last two bytes: syscall; the next RIP (0x800000000000) is non-canonical */
+    if (mprotect(m, 4096, PROT_READ | PROT_WRITE)) { skip("sysret_edge_noncanon", "mprotect RW failed"); munmap(m, 4096); return; }
+    nc[0] = 0x0f; nc[1] = 0x05;
+    if (mprotect(m, 4096, PROT_READ | PROT_EXEC)) { skip("sysret_edge_noncanon", "mprotect RX failed"); munmap(m, 4096); return; }
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        long r = 110;
+        __asm__ volatile("call *%1" : "+a"(r) : "r"(nc) : "rcx", "r11", "memory", "cc");
+        _exit(77);   /* must not come back */
+    }
+    int st = 0;
+    if (c < 0 || waitpid(c, &st, 0) != c) fail("sysret_edge_noncanon", "fork/wait failed");
+    else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) pass("sysret_edge_noncanon");
+    else fail("sysret_edge_noncanon", "child not killed by SIGSEGV (status 0x%x)", st);
+    /* sigreturn with a forged non-canonical RIP in the ucontext: SIGSEGV,
+     * never an iretq #GP in ring 0. */
+    fflush(stdout);
+    c = fork();
+    if (c == 0) {
+        struct sigaction sa; memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = forge_rip_handler; sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, 0);
+        raise(SIGUSR1);
+        _exit(77);   /* must not come back */
+    }
+    st = 0;
+    if (c < 0 || waitpid(c, &st, 0) != c) fail("sigreturn_noncanon", "fork/wait failed");
+    else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) pass("sigreturn_noncanon");
+    else fail("sigreturn_noncanon", "child not killed by SIGSEGV (status 0x%x)", st);
+    /* the parent is unharmed */
+    if (getppid() == want) pass("sysret_edge_after_kill"); else fail("sysret_edge_after_kill", "getppid changed");
+    munmap(m, 4096);
+
+    /* GS base set by ARCH_SET_GS is intact after syscalls (sysret path). */
+    static unsigned long gsbuf[2] = { 0x1122334455667788UL, 0 };
+    if (syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, (unsigned long)gsbuf) != 0) {
+        skip("gs_base_syscall", "ARCH_SET_GS unsupported");
+        return;
+    }
+    unsigned long v = 0; ok = 1;
+    for (int i = 0; i < 1000; i++) {
+        syscall(SYS_getppid);
+        __asm__ volatile("mov %%gs:0, %0" : "=r"(v));
+        if (v != gsbuf[0]) { ok = 0; break; }
+    }
+    syscall(SYS_arch_prctl, 0x1001, 0UL);
+    if (ok) pass("gs_base_syscall"); else fail("gs_base_syscall", "gs:0 = %#lx", v);
+}
+#endif
 /* F4 scwork: a signal interrupts a restartable read() (SA_RESTART handler),
  * and the task is migrated between CPUs around the interruption. The restart
  * record must follow the task: the read restarts (no EINTR, no lost restart)
@@ -2981,6 +3073,14 @@ int main(int argc, char **argv) {
         printf("null-bench: getppid %.0f ns/call (median of %d, min %.0f max %.0f)\n", r[rounds/2], rounds, r[0], r[rounds-1]);
         return 0;
     }
+#ifdef __x86_64__
+    if (argc > 1 && (!strcmp(argv[1], "--sysret-edge") || !strcmp(argv[1], "--sysret-edge-noncanon"))) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        sysret_edge();
+        printf("syscalltest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
+        return nfail ? 1 : 0;
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--rseq-exec-check")) return rseq_exec_check();
     if (argc > 1 && !strcmp(argv[1], "--exec-count-check")) return exec_count_check(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--comm-check")) return comm_check();

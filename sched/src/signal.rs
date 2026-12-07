@@ -287,6 +287,36 @@ pub(crate) fn has_deliverable_signal_locked(
     false
 }
 
+/// True when the frame's user RIP is canonical (lower half). `iretq`/`sysretq`
+/// to a non-canonical RIP raise #GP in ring 0 (Intel): the kernel would hang.
+#[cfg(target_arch = "x86_64")]
+pub fn user_rip_ok(frame_ptr: usize) -> bool {
+    if frame_ptr == 0 { return true; }
+    let f = unsafe { &*(frame_ptr as *const crate::context::UserFrame) };
+    f.rip < (1u64 << 47)
+}
+
+/// Linux `force_sig(SIGSEGV)` for a non-canonical return RIP: queue SIGSEGV
+/// (si_addr = the bad RIP) and deliver it; if it is fatal, or the handler
+/// address itself is non-canonical, kill the group.
+#[cfg(target_arch = "x86_64")]
+pub fn force_noncanonical_sigsegv(frame_ptr: usize) {
+    const SIGSEGV: u32 = 11;
+    let bad = unsafe { (*(frame_ptr as *const crate::context::UserFrame)).rip };
+    if !fault_signal(SIGSEGV, crate::task::SEGV_MAPERR, bad as usize) {
+        super::exit_group_signal(SIGSEGV);
+    }
+    deliver_pending_signals(frame_ptr, &mut None);
+    if !user_rip_ok(frame_ptr) { super::exit_group_signal(SIGSEGV); }
+}
+
+/// Called by `fork_ret_to_user` (a child copies its parent's frame).
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
+    if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
+}
+
 /// Check for pending signals on the currently-running task and deliver the
 /// first pending, unmasked signal.
 ///
@@ -316,6 +346,12 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     super::cpu_timer_check();
     deliver_pending_signals(frame_ptr, &mut restart);
     if let Some(r) = restart { rewind_syscall(frame_ptr, r); }
+    // x86-64: a non-canonical user RIP (syscall at 0x7ffffffffffe, forged
+    // sigcontext) must never reach iretq/sysretq: it #GPs in ring 0.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
+    }
     // The delivery loop can park a stopped thread and resume it on another
     // CPU; the dispatch re-armed the flag, so honour it before user space.
     if super::rseq::resume_pending() {
