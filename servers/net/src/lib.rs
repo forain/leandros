@@ -2784,6 +2784,7 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.cadence_us") { NET_CADENCE_NS.store(v.clamp(50, 100_000) * 1000, Ordering::Relaxed); }
 }
 const TCP_RX_BUF_SMALL: usize = 256 * 1024;
@@ -3991,6 +3992,7 @@ pub fn net_daemon() -> ! {
     read_net_knobs();
     let (mut prev_tx, mut prev_rx) = (0u64, 0u64);
     loop {
+        NETD_PLANNED_NS.store(0, Ordering::Release);
         vif::daemon_pass();
         nlsock::poll_notify();
         // This task runs with IRQs masked between parks: let the tick in on
@@ -4284,6 +4286,7 @@ pub fn net_daemon() -> ! {
         busy_marked = false;
         sched::wedge::mark(sched::wedge::SLOT_NETD, 0, 0);
         let deadline = sched::monotonic_ns() + sleep_ns;
+        NETD_PLANNED_NS.store(deadline, Ordering::Release);
         sched::block_on_poll_prepare_tag(deadline, &NETD_PARK);
         if drivers::netdev::kicked() {
             sched::block_on_poll_cancel();
@@ -6191,9 +6194,10 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     // The segment leaves on the daemon's next pass: kick it
                     // now (with the stack lock released) instead of waiting.
                     let r = socket.send_slice(&data);
+                    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) && matches!(r, Ok(n) if n > 0) { lo_inline_poll(s) } else { None };
                     drop(stack);
                     match r {
-                        Ok(n) => { if n > 0 { drivers::netdev::kick(); } val_reply(n as u64) }
+                        Ok(n) => { if n > 0 { lo_inline_finish_or_kick(inl); } val_reply(n as u64) }
                         Err(_) => err_reply(-104),
                     }
                 } else {
@@ -6254,10 +6258,11 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     } else { None };
                     // TTL 0 multicast never leaves the host.
                     let r = if mcast && (opts.mc_ttl == 0 || v6lo) { Ok(()) } else { s.socket_set.get_mut::<udp::Socket>(socket_handle).send_slice(&data, meta) };
+                    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s) } else { None };
                     drop(stack);
                     if let (Ok(()), Some(f)) = (&r, looped) { inject_frame(sid, f); }
                     match r {
-                        Ok(()) => { drivers::netdev::kick(); val_reply(len as u64) }
+                        Ok(()) => { lo_inline_finish_or_kick(inl); val_reply(len as u64) }
                         // A full send queue is EAGAIN (a blocking sender
                         // waits for the daemon to drain it; poll reports it
                         // not writable until then), as a full socket buffer
@@ -6836,9 +6841,10 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
                     match r {
                         Ok(n) => {
+                            let inl = if pressure && n > 0 && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
                             // Out to the caller with the stack lock released.
                             drop(stack);
-                            if pressure && n > 0 { drivers::netdev::kick(); }
+                            if pressure && n > 0 { lo_inline_finish_or_kick(inl); }
                             if !ucopy_out(buf_ptr, &data[..n]) { return err_reply(-14); }
                             val_reply(n as u64)
                         }
@@ -6951,6 +6957,52 @@ pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
     // SAFETY: u8 has no invalid bit patterns; callers fill all n bytes (checked by their length results).
     unsafe { v.set_len(n); }
     v
+}
+
+/// Loopback inline polling (`net.lopoll=0` turns it off): a send or a window-
+/// reopening read on the default namespace's lo runs the stack poll in the
+/// caller's own context, so a loopback segment needs no daemon wake, no
+/// context switch and no second CPU: Linux's lo does its work in the sender's
+/// softirq too. The daemon is kicked only when the poll left a timer due
+/// before the one the daemon is parked on.
+static LO_INLINE: AtomicBool = AtomicBool::new(true);
+/// The deadline the daemon is parked until (monotonic ns); 0 while it runs.
+static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
+static INLINE_SIGS: spin::Mutex<alloc::vec::Vec<Sig>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
+struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
+
+/// Poll the loopback stack now. The caller holds the stack lock.
+fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
+    let mut dev = s.loopback_dev.take()?;
+    let mut keys = sched::WakeKeys::new();
+    let mask = {
+        let mut sigs = INLINE_SIGS.lock();
+        let ts = stack_now();
+        let (_changed, mask) = poll_stack(s, &mut dev, ts, &mut sigs, LO, &mut keys);
+        mask
+    };
+    s.loopback_dev = Some(dev);
+    reap_orphans(s);
+    let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
+    Some(InlinePoll { mask, keys, delay })
+}
+
+/// Publish an inline poll's wakes (no lock held) and wake the daemon only if
+/// its parked deadline is later than the stack's next timer.
+fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
+    let Some(p) = p else { drivers::netdev::kick(); return };
+    if p.mask != 0 {
+        match p.keys.exact() {
+            Some(ks) => for &k in ks { sched::wake_poll_key(k); },
+            None => sched::wake_poll_tagged(p.mask),
+        }
+    }
+    if let Some(d) = p.delay {
+        let due = sched::monotonic_ns() + d.total_micros() * 1000;
+        if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
+    }
 }
 
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {

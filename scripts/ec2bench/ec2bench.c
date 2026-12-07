@@ -562,6 +562,29 @@ static void blk_bench(int argc, char **argv) {
          (unsigned long long)real_mib, (double)ops / e, (double)bytes / e / 1e6, pct(all, k, .5) / 1e3, pct(all, k, .99) / 1e3, used_direct, cpu, err);
 }
 
+// sockcost: ns per call of the socket syscalls the UDP sink/blast loops use (lane tcpperf).
+static void sockcost(void) {
+    int s = listen_sock(SOCK_DGRAM, 5299), c = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a; mk_addr(&a, "127.0.0.1", 5299);
+    char buf[64] = {0};
+    struct pollfd p = {s, POLLIN, 0};
+    const int N = 100000;
+    uint64_t t0 = now_ns();
+    for (int i = 0; i < N; i++) poll(&p, 1, 0);
+    uint64_t t1 = now_ns();
+    for (int i = 0; i < N; i++) recv(s, buf, sizeof buf, MSG_DONTWAIT);
+    uint64_t t2 = now_ns();
+    for (int i = 0; i < 400; i++) sendto(c, buf, 64, 0, (void *)&a, sizeof a);
+    uint64_t t3 = now_ns();
+    usleep(20000);
+    uint64_t t4 = now_ns();
+    int got = 0;
+    for (int i = 0; i < 400; i++) if (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0) got++;
+    uint64_t t5 = now_ns();
+    emit("sockcost", "\"poll0_ns\":%.0f,\"recv_eagain_ns\":%.0f,\"sendto_ns\":%.0f,\"recv_hit_ns\":%.0f,\"got\":%d",
+         (double)(t1 - t0) / N, (double)(t2 - t1) / N, (double)(t3 - t2) / 400, got ? (double)(t5 - t4) / got : 0.0, got);
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -588,6 +611,7 @@ int main(int argc, char **argv) {
     else if (IS("tcp")) tcp_bench(A(2), atoi(A(3)), atof(A(4)), atoi(A(5)), A(6)[0] == 'R' ? 'R' : 'S');
     else if (IS("udpsink")) udpsink(atoi(A(2)), atof(A(3)));
     else if (IS("udpblast")) udpblast(A(2), atoi(A(3)), atoi(A(4)), atof(A(5)));
+    else if (IS("sockcost")) sockcost();
     else if (IS("blk")) blk_bench(argc, argv);
     else { fprintf(stderr, "unknown command %s\n", c); return 2; }
     return 0;

@@ -40,7 +40,7 @@ def main(argv):
         cmds = [f"{B} tcp 127.0.0.1 5201 {secs} 1 S", f"{B} tcp 127.0.0.1 5201 {secs} 1 R",
                 f"{B} tcp 127.0.0.1 5201 {secs} 4 S", f"{B} tcp 127.0.0.1 5201 {secs} 4 R",
                 f"{B} tcprr 127.0.0.1 5203 64 {secs}", f"{B} udprr 127.0.0.1 5202 64 {secs}",
-                f"({B} udpsink 5204 {secs} > /tmp/sink.out 2>&1 &) ; sleep 1; {B} udpblast 127.0.0.1 5204 64 {secs}; sleep 3; cat /tmp/sink.out"]
+                f"{B} sockcost", f"({B} udpsink 5204 {secs} > /tmp/sink.out 2>&1 &) ; sleep 1; {B} udpblast 127.0.0.1 5204 64 {secs}; sleep 3; cat /tmp/sink.out"]
         rows = {}
         for c in cmds:
             out = sh(c, int(float(secs)) * 3 + 60)
@@ -50,7 +50,7 @@ def main(argv):
                     print(line, flush=True)
                     m = re.search(r'"bench":"([^"]+)"', line)
                     if m: rows[m.group(1)] = line
-        ok = lg.returncode == 0 and len(rows) >= 6
+        ok = lg.returncode == 0 and len(rows) >= 7
         for k, (f, mn) in BOUNDS.items():
             m = re.search(rf'"{f}":([0-9.]+)', rows.get(k, ""))
             if not m or float(m.group(1)) < mn:
