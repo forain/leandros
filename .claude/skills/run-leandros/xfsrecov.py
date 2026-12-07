@@ -152,6 +152,7 @@ def main():
                 m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
                 if m:
                     return int(m[-1])
+            print(f"dmesg_count({pat!r}) unreadable, last output: {o.strip()[-300:]!r}")
             return -1
 
         replay_pat = "[d]irty log replayed in memory"
