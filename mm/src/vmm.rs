@@ -2884,6 +2884,13 @@ impl AddressSpace {
         self.find(va).map(|r| r.file_cap == 0 || r.vmo != 0)
     }
 
+    /// True when a device may DMA *into* the frame behind `va` without anybody noticing: an
+    /// anonymous, shared-anonymous or tmpfs/memfd mapping (never a file or device mapping, whose
+    /// pages need dirty tracking). `pin_user_page` already refuses device mappings.
+    pub fn vma_dma_ok(&self, va: usize) -> bool {
+        self.find(va).map_or(false, |r| r.file_cap == 0 || r.vmo != 0)
+    }
+
     /// End (exclusive) of the VMA containing `va`.
     pub fn vma_end(&self, va: usize) -> Option<usize> { self.find(va).map(|r| r.end) }
 

@@ -149,6 +149,10 @@ const MAX_SLOTS: usize = 32;
 const SLOT_BYTES: usize = 64 * 1024;
 /// PRP list bytes per slot inside the queue's list page.
 const PRP_LIST_STRIDE: usize = 128;
+/// Zero-copy: largest command (pages straight from the caller), bounded by MDTS.
+const ZC_BYTES: usize = 512 * 1024;
+/// PRP list bytes per slot for a zero-copy command: 127 entries after PRP1 (1016 bytes).
+const ZC_LIST_STRIDE: usize = 1024;
 /// I/O queue pairs per controller at most (per-CPU, modulo).
 const MAX_IOQ: usize = 4;
 /// After an Abort, how long the command gets to complete before the controller is reset.
@@ -194,6 +198,8 @@ static DBBUF_OK: AtomicBool = AtomicBool::new(true);
 /// `nvme.irqaff=1`: vector v (I/O queue v-1) interrupts CPU v-1 instead of the boot CPU. Off by default:
 /// measured on a 2-vCPU KVM guest it lifts randwrite j16 20 % but costs the 128k rows 15-25 %.
 static AFFINITY: AtomicBool = AtomicBool::new(false);
+/// `nvme.zc=0`: no zero-copy DMA to pinned user pages (always bounce through the slot buffers).
+static ZC_OK: AtomicBool = AtomicBool::new(true);
 /// `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour; A/B baseline and escape hatch).
 static SERIAL: AtomicBool = AtomicBool::new(false);
 /// `nvme.io_timeout=<seconds>`: I/O command timeout override (0 = default).
@@ -219,6 +225,7 @@ fn parse_cmdline(cmdline: &str) {
             w if w.starts_with("nvme.spin=") => { if let Ok(v) = w[10..].parse::<u64>() { SPIN_IRQ_NS.store(v, Ordering::Relaxed); } }
             "nvme.irqaff=1" => AFFINITY.store(true, Ordering::Relaxed),
             "nvme.irqaff=0" => AFFINITY.store(false, Ordering::Relaxed),
+            "nvme.zc=0" => ZC_OK.store(false, Ordering::Relaxed),
             "nvme.dbbuf=0" => DBBUF_OK.store(false, Ordering::Relaxed),
             "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
             "nvme.apst=keep" => APST_KEEP.store(true, Ordering::Relaxed),
@@ -623,6 +630,8 @@ struct Slot {
     data_phys: usize,
     /// PRP list for pages 1..N of `data`.
     prp_phys: usize,
+    /// PRP list for a zero-copy command (pages 1..N of the caller's buffer).
+    zc_list_phys: usize,
     state: AtomicU32,
     status: AtomicU32,
     dw0: AtomicU32,
@@ -679,6 +688,10 @@ impl IoQ {
         }
         let prp_phys = mm::buddy::alloc(page_order)?;
         if !ok(prp_phys, page) { return None; }
+        let zc_bytes = MAX_SLOTS * ZC_LIST_STRIDE;
+        let zc_phys = mm::buddy::alloc(order(zc_bytes))?;
+        if !ok(zc_phys, zc_bytes) { return None; }
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(zc_phys) as *mut u8, 0, zc_bytes); }
         unsafe { core::ptr::write_bytes(mm::phys_to_virt(prp_phys) as *mut u8, 0, page); }
         let mut slots = Vec::with_capacity(MAX_SLOTS);
         let slot_pages = SLOT_BYTES / page;
@@ -694,6 +707,7 @@ impl IoQ {
                 data: mm::phys_to_virt(data_phys) as *mut u8,
                 data_phys,
                 prp_phys: list_phys,
+                zc_list_phys: zc_phys + i * ZC_LIST_STRIDE,
                 state: AtomicU32::new(SLOT_FREE),
                 status: AtomicU32::new(0),
                 dw0: AtomicU32::new(0),
@@ -1013,6 +1027,10 @@ struct Ctrl {
     pci: PciFunction,
     /// Largest data transfer per command, bytes.
     max_xfer: usize,
+    /// Largest zero-copy command, bytes (0: zero-copy off).
+    max_zc: usize,
+    /// DMA ceiling for the caller's pages.
+    dma_limit: u64,
     rtd3e_us: u32,
     timeout_ms: u64,
     vwc: bool,
@@ -1218,7 +1236,8 @@ impl CtrlState {
 // ── Controller I/O: submit, wait, retry, recover ─────────────────────────────
 
 /// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
-struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, err: Option<CmdErr> }
+/// `pages` (non-null) names `len / 4096` pinned pages by physical address: the data goes there with no bounce copy.
+struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr> }
 
 /// One command's worth of a request.
 struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
@@ -1349,10 +1368,11 @@ impl Ctrl {
         let page = self.page;
         let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
         for (i, r) in reqs.iter().enumerate() {
-            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(self.max_xfer) };
+            let mx = if r.pages.is_null() { self.max_xfer } else { self.max_zc };
+            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
             for k in 0..n {
-                let off = k * self.max_xfer;
-                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(self.max_xfer) };
+                let off = k * mx;
+                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) };
                 ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false });
             }
         }
@@ -1385,18 +1405,34 @@ impl Ctrl {
                     let cmd = if r.op == IO_FLUSH {
                         Cmd::new(IO_FLUSH, nsid)
                     } else {
-                        if r.op == IO_WRITE {
-                            unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
-                        }
+                        let (prp1, p2) = if r.pages.is_null() {
+                            if r.op == IO_WRITE {
+                                unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
+                            }
+                            (slot.data_phys as u64, match c.len.div_ceil(page) {
+                                0 | 1 => 0,
+                                2 => (slot.data_phys + page) as u64,
+                                _ => slot.prp_phys as u64,
+                            })
+                        } else {
+                            // Zero-copy: PRP1 = first page, PRP2 = second page or the list of the rest.
+                            let np = c.len / 4096;
+                            let pg = unsafe { core::slice::from_raw_parts(r.pages.add(c.off / 4096), np) };
+                            let p2 = match np {
+                                0 | 1 => 0,
+                                2 => pg[1],
+                                _ => unsafe {
+                                    let l = mm::phys_to_virt(slot.zc_list_phys) as *mut u64;
+                                    for (j, &p) in pg[1..].iter().enumerate() { l.add(j).write_volatile(p); }
+                                    slot.zc_list_phys as u64
+                                },
+                            };
+                            (pg[0], p2)
+                        };
                         let slba = r.lba + (c.off / ss) as u64;
                         let nlb = (c.len / ss) as u32;
-                        let p2 = match c.len.div_ceil(page) {
-                            0 | 1 => 0,
-                            2 => (slot.data_phys + page) as u64,
-                            _ => slot.prp_phys as u64,
-                        };
                         Cmd::new(r.op, nsid)
-                            .prp(slot.data_phys as u64, p2)
+                            .prp(prp1, p2)
                             .dw(10, slba as u32)
                             .dw(11, (slba >> 32) as u32)
                             .dw(12, (nlb - 1) | if r.fua { 1 << 30 } else { 0 })
@@ -1430,7 +1466,9 @@ impl Ctrl {
                 match self.wait_slot(q, s, c.t0, c.limit) {
                     Wait::Done(status) => {
                         let (op, ptr) = (reqs[c.r].op, reqs[c.r].ptr);
-                        if status == 0 && op == IO_READ {
+                        if status == 0 && op == IO_READ && !reqs[c.r].pages.is_null() {
+                            // Zero-copy: the data is already in the caller's pages.
+                        } else if status == 0 && op == IO_READ {
                             unsafe { core::ptr::copy_nonoverlapping(q.slots[s].data, ptr.add(c.off), c.len); }
                         }
                         q.release(s);
@@ -1525,7 +1563,7 @@ impl Ns {
     fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         let c = self.ctrl;
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1552,6 +1590,20 @@ impl BlockDevice for Ns {
     }
     /// VWC=0: a completed write is already on media (flush is not sent).
     fn has_volatile_cache(&self) -> bool { self.ctrl.vwc }
+    /// Zero-copy: the controller DMAs to/from the caller's pinned pages (PRP list from their physical
+    /// addresses), up to `max_zc` per command (MDTS-bounded, larger requests are split).
+    fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<Result<(), BlkErr>> {
+        let c = self.ctrl;
+        if c.max_zc == 0 || pages.is_empty() || self.ss() > 4096 { return None; }
+        if pages.iter().any(|&p| p & 4095 != 0 || p.saturating_add(4096) > c.dma_limit) { return None; }
+        if write && c.read_only.load(Ordering::Relaxed) { return Some(Err(self.refuse_write())); }
+        let len = pages.len() * 4096;
+        if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None }];
+        c.exec_reqs(self.nsid, self.ss(), &mut r, false);
+        if r[0].err.is_some() { self.log_fail(&r[0]); return Some(Err(BlkErr::Io)); }
+        Some(Ok(()))
+    }
     /// FUA only matters with a volatile cache; Linux likewise uses it iff VWC is present.
     fn supports_fua(&self) -> bool { self.ctrl.vwc }
     /// REQ_PREFLUSH: Flush first (every write that COMPLETED before this call is a finished
@@ -1585,7 +1637,7 @@ impl BlockDevice for Ns {
             let pre = if r.write && ro { Err(self.refuse_write()) } else { self.check(r.lba, r.buf.len()) };
             out.push(pre);
             if pre.is_ok() {
-                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, err: None });
+                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, pages: core::ptr::null(), err: None });
                 idx.push(i);
             }
         }
@@ -1606,7 +1658,7 @@ impl BlockDevice for Ns {
             _ => return Ok(()),
         }
         if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
-        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, err: None }];
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1831,6 +1883,7 @@ fn probe(dev: &PciDevice, index: usize) {
         ver >> 16, (ver >> 8) & 0xFF, ver & 0xFF);
     let mdts_bytes = if mdts == 0 { usize::MAX } else { page.saturating_mul(1usize << mdts.min(20)) };
     let max_xfer = SLOT_BYTES.min(mdts_bytes).max(page);
+    let max_zc = if page == 4096 && ZC_OK.load(Ordering::Relaxed) { (ZC_BYTES.min(mdts_bytes) & !4095).max(4096) } else { 0 };
     nlog!("nvme{}: MDTS {} ({}) -> {} KiB per command; NN {} OACS {:#x} ONCS {:#x} VWC {} FRMW {:#x} LPA {:#x} SQES {:#x} CQES {:#x} SGLS {:#x}",
         index, mdts, if mdts == 0 { String::from("unlimited") } else { human(mdts_bytes as u64) },
         max_xfer / 1024, nn, oacs, oncs, vwc as u8, frmw, lpa, sqes, cqes, sgls);
@@ -2077,6 +2130,8 @@ fn probe(dev: &PciDevice, index: usize) {
         index,
         pci: f,
         max_xfer,
+        max_zc,
+        dma_limit,
         rtd3e_us: rtd3e,
         timeout_ms: to_ms,
         vwc,

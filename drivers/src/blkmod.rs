@@ -35,11 +35,15 @@ extern "C" fn try_write(ctx: usize, lba: u64, buf: *mut u8, nblk: u32) -> i32 {
     let n = nblk as usize * d.sector_size() as usize;
     code(d.try_write_sectors(lba, unsafe { core::slice::from_raw_parts(buf, n) }))
 }
+extern "C" fn rw_pages(ctx: usize, write: u32, lba: u64, pages: *const u64, npages: u32) -> i32 {
+    let p = unsafe { core::slice::from_raw_parts(pages, npages as usize) };
+    match dev(ctx).rw_pages(write != 0, lba, p) { None => kmod_abi::KBLK_NOZC, Some(r) => code(r) }
+}
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
 
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
-    read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None,
+    read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
 };
 
 fn put(dst: &mut [u8], s: &str) {

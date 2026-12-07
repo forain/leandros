@@ -41,6 +41,11 @@ pub trait BlockDevice: Send + Sync {
     fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> alloc::vec::Vec<Result<(), BlkErr>> {
         reqs.iter_mut().map(|r| if r.write { self.write_sectors(r.lba, r.buf) } else { self.read_sectors(r.lba, r.buf) }).collect()
     }
+    /// Zero-copy transfer straight to/from pinned 4096-byte pages (`pages` holds their physical
+    /// addresses, `pages.len() * 4096` bytes from `lba`). `None`: this device cannot (bounce
+    /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
+    /// may still be a DMA target then, so the caller must not release them.
+    fn rw_pages(&self, _write: bool, _lba: u64, _pages: &[u64]) -> Option<Result<(), BlkErr>> { None }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
     /// COMPLETED (its `write_sectors` returned) before `flush` was called is

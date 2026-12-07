@@ -7085,6 +7085,47 @@ pub fn prefault_user_page(addr: usize) -> bool {
     page_fault(addr, false, true)
 }
 
+/// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
+/// process for device DMA: each frame gets an extra `pageref` reference (it survives munmap and
+/// exit until [`unpin_user_pages`]) and its physical address is stored in `out`. `write` means the
+/// device will write into the pages: they must be private (copy-on-write broken) and in an
+/// anonymous or tmpfs mapping. On failure nothing stays pinned and the caller falls back to the
+/// bounce path (or reports the bad pointer through its own access).
+pub fn pin_user_pages(ptr: usize, write: bool, out: &mut [u64]) -> bool {
+    let ps = mm::buddy::PAGE_SIZE;
+    if ptr & (ps - 1) != 0 || out.is_empty() { return false; }
+    let mut done = 0usize;
+    let mut retries = 0usize;
+    while done < out.len() {
+        let r = with_current_address_space_mut(|as_| {
+            while done < out.len() {
+                let va = ptr + done * ps;
+                if write && !as_.vma_dma_ok(va) { return Err(None); }
+                match as_.pin_user_page(va, write) {
+                    Some(p) => { out[done] = p as u64; done += 1; }
+                    None => return Err(Some(va)),
+                }
+            }
+            Ok(())
+        });
+        match r {
+            Some(Ok(())) => return true,
+            Some(Err(Some(va))) if retries < 4 => {
+                // An absent file page: fault it in with the address space unlocked, then resume.
+                retries += 1;
+                let _ = prefault_user_page(va);
+            }
+            _ => { unpin_user_pages(&out[..done]); return false; }
+        }
+    }
+    true
+}
+
+/// Drop the references taken by [`pin_user_pages`].
+pub fn unpin_user_pages(pages: &[u64]) {
+    for &p in pages { mm::vmm::unpin_user_page(p as usize); }
+}
+
 /// Make `[ptr, ptr+len)` of the current process safe for a kernel access:
 /// every page present, and (unless `read_only`) no page still shared
 /// copy-on-write. File-backed pages are read with the address space

@@ -595,6 +595,23 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     }
 }
 
+/// Zero-copy read or write of `pages.len()` 4096-byte pages (physical addresses, pinned by the
+/// caller) at logical block `blk`. `None`: the device cannot do it (use `read_blocks`/`write_blocks`).
+/// `Some(false)` is a failure after which the pages may still be a DMA target.
+pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> Option<bool> {
+    if pages.is_empty() { return None; }
+    let _io = io_enter();
+    let e = get(dev_idx)?;
+    if write && entry_ro(dev_idx, &e) { return Some(false); }
+    let len = pages.len() * BLOCK;
+    let Some(lba) = locate(&e, blk, len) else { return Some(false) };
+    if !write { sched::note_block_read(); }
+    let r = e.dev.rw_pages(write, lba, pages)?;
+    let ok = r.is_ok();
+    if ok { io_account(dev_idx, write, len); }
+    Some(ok)
+}
+
 /// Like `write_blocks` with durability flags (`blockdev::WRITE_FUA` /
 /// `WRITE_PREFLUSH`): the device honours them natively or the trait default
 /// emulates them with flush.
