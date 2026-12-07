@@ -418,6 +418,15 @@ pub fn alloc_msi(rid: u32) -> Option<Msi> {
     st.devs[slot].events |= 1 << ev;
     st.lpis[idx / 64] |= 1 << (idx % 64);
     st.owner[idx] = (slot as u8, ev as u8);
+    unsafe {
+        say("[ITS] msi rid="); hex(rid as usize); say(" devid="); hex(devid as usize);
+        say(" event="); hex(ev as usize); say(" lpi="); hex(lpi as usize);
+        say(" doorbell="); hex(TRANSLATER_PA.load(Ordering::Acquire) as usize);
+        say(" GITS_CTLR="); hex(r32(st.base, GITS_CTLR) as usize);
+        say(" CREADR="); hex(r64(st.base, GITS_CREADR) as usize);
+        say(" CWRITER="); hex(r64(st.base, GITS_CWRITER) as usize);
+        say(" idmap="); hex(MAP.lock().1); say("\n");
+    }
     Some(Msi { addr: TRANSLATER_PA.load(Ordering::Acquire), data: ev, lpi })
 }
 

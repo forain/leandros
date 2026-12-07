@@ -255,26 +255,29 @@ mod mock {
                 let b = self.aq_base;
                 let feat = unsafe { *p8(b, slot + 17) };
                 self.cmds.push((opcode, if opcode == op::GET_FEATURE || opcode == op::SET_FEATURE { feat } else { 0 }));
-                let ctrl = unsafe { r32(b, slot + 8) as u64 | (r16(b, slot + 12) as u64) << 32 };
                 match opcode {
                     op::GET_FEATURE => {
+                        // The feature descriptor is the union of `ena_admin_get_feat_resp`
+                        // (drivers/net/ethernet/amazon/ena/ena_admin_defs.h): it follows the 8-byte
+                        // completion header, never the control buffer.
+                        let mut put = |o: usize, v: &[u8]| resp[8 + o..8 + o + v.len()].copy_from_slice(v);
                         if self.fail_feature == Some(feat) { status = 4; }
                         else if feat == feat::DEVICE_ATTRIBUTES {
-                            unsafe {
-                                w32(ctrl, 0, 0x77); w32(ctrl, 16, 48);
-                                for (i, m) in MAC.iter().enumerate() { w8(ctrl, 24 + i, *m); }
-                                w32(ctrl, 32, 9001);
+                            {
+                                put(0, &(0x77 as u32).to_le_bytes()); put(16, &(48 as u32).to_le_bytes());
+                                for (i, m) in MAC.iter().enumerate() { put(24 + i, &[*m]); }
+                                put(32, &(9001 as u32).to_le_bytes());
                             }
                         } else if feat == feat::MAX_QUEUES_EXT {
-                            unsafe { w32(ctrl, 0, 1); w32(ctrl, 20, 1024); w32(ctrl, 28, 1024); w32(ctrl, 36, 96); }
+                            { put(0, &(1 as u32).to_le_bytes()); put(20, &(1024 as u32).to_le_bytes()); put(28, &(1024 as u32).to_le_bytes()); put(36, &(96 as u32).to_le_bytes()); }
                         } else if feat == feat::AENQ_CONFIG {
-                            unsafe { w32(ctrl, 0, 0x1f); }
+                            { put(0, &(0x1f as u32).to_le_bytes()); }
                         } else if feat == feat::LLQ {
                             if !self.llq_offered { status = 4; } else {
-                                unsafe {
-                                    w32(ctrl, 0, self.llq_max_queues); w32(ctrl, 4, self.llq_max_depth);
-                                    w16(ctrl, 8, self.llq_loc); w16(ctrl, 12, self.llq_entry_sup);
-                                    w16(ctrl, 16, self.llq_before_sup); w16(ctrl, 20, self.llq_stride_sup);
+                                {
+                                    put(0, &(self.llq_max_queues as u32).to_le_bytes()); put(4, &(self.llq_max_depth as u32).to_le_bytes());
+                                    put(8, &(self.llq_loc as u16).to_le_bytes()); put(12, &(self.llq_entry_sup as u16).to_le_bytes());
+                                    put(16, &(self.llq_before_sup as u16).to_le_bytes()); put(20, &(self.llq_stride_sup as u16).to_le_bytes());
                                 }
                             }
                         } else if feat != feat::MAX_QUEUES_NUM { status = 4; }
@@ -535,8 +538,8 @@ mod tests {
         assert_eq!(st.reg_writes[1], (reg::DEV_CTL, 0));
         assert!(pos(reg::DEV_CTL) < pos(reg::AQ_BASE_LO));
         assert!(pos(reg::AQ_CAPS) < pos(reg::ACQ_CAPS) && pos(reg::ACQ_CAPS) < pos(reg::AENQ_CAPS));
-        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AENQ_HEAD_DB));
-        assert!(pos(reg::AENQ_HEAD_DB) < pos(reg::AQ_DB));
+        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AQ_DB));
+        assert!(pos(reg::AQ_DB) < pos(reg::AENQ_HEAD_DB)); // ena_com_admin_aenq_enable: after SET_FEATURE AENQ_CONFIG
         assert_eq!(st.intr_mask, INTR_MASK_ADMIN);
         let aenq_db = st.reg_writes.iter().find(|w| w.0 == reg::AENQ_HEAD_DB).unwrap().1;
         assert_eq!(aenq_db, AENQ_DEPTH as u32);
@@ -731,7 +734,7 @@ mod tests {
         // The head doorbell follows consumption.
         let db = bus.st().aenq_head_db;
         let tail = bus.st().aenq_tail as u32;
-        assert_eq!(db, tail);
+        assert_eq!(db, 32 + tail); // Linux: the doorbell counts from q_depth
     }
 
     #[test]
@@ -742,7 +745,7 @@ mod tests {
             assert_eq!(ena.poll_aenq(), 1, "event {}", i);
         }
         assert_eq!(ena.stats.aenq_events, 150);
-        assert_eq!(bus.st().aenq_head_db, 150);
+        assert_eq!(bus.st().aenq_head_db, 32 + 150);
     }
 
     #[test]

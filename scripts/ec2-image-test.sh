@@ -36,7 +36,7 @@ test_dryrun() {
                EC2_MAX_MINUTES=5 EC2_KEY_NAME=k EC2_SG_ID=sg-1 sh -c "
                '$SCRIPT_DIR/ec2-ami.sh' --dry-run run $a; '$SCRIPT_DIR/ec2-ami.sh' --dry-run console $a;
                '$SCRIPT_DIR/ec2-ami.sh' --dry-run teardown $a" 2>&1)"
-        for want in "ec2 run-instances" "MarketType=spot" "HttpTokens=required" "get-console-output" \
+        for want in "ec2 run-instances" "MarketType=spot" "Key=Project\\,Value=leandros-test" "ResourceType=volume" "ResourceType=spot-instances-request" "HttpTokens=required" "get-console-output" \
                     "terminate-instances" "deregister-image" "delete-snapshot"; do
             grep -qF -- "$want" <<<"$out" && ok "$a: '$want'" || bad "$a: missing '$want'"
         done
