@@ -283,6 +283,8 @@ fn fatal_exception(frame: &InterruptStackFrame, vector: u64, error_code: u64) ->
 /// over at the top. A machine check is fatal here (no MCE recovery).
 #[cfg(target_arch = "x86_64")]
 fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
+    // May have landed in a ring-0 window with user GS: the printer calls cpu_id().
+    unsafe { super::syscall::set_cpu_gs(crate::smp::arch_cpu_id_paranoid()); }
     print_exception(frame, vector, error_code);
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
 }
@@ -363,6 +365,9 @@ extern "x86-interrupt" fn exc_nmi(frame: InterruptStackFrame) {
     // target builds with frame pointers everywhere). Read before any call.
     let rbp_here: u64;
     unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp_here, options(nomem, nostack, preserves_flags)); }
+    // The NMI can land in a ring-0 window that runs with the user's GS: make GS_BASE
+    // this CPU's block for the whole handler (restored on every exit).
+    let _gs = super::syscall::NmiGs::enter();
     let divert = NMI_DIVERT.load(Ordering::Acquire);
     if divert != 0 {
         // SAFETY: only ever set from a `fn() -> !`.

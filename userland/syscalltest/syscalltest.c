@@ -2930,6 +2930,21 @@ static void affinity_placement(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--null-bench")) {
+        /* --null-bench [iters] [rounds]: getppid() ns/call, median of the rounds. */
+        long iters = argc > 2 ? atol(argv[2]) : 200000; int rounds = argc > 3 ? atoi(argv[3]) : 5;
+        if (rounds > 15) rounds = 15;
+        double r[15];
+        for (int k = 0; k < rounds; k++) {
+            struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+            for (long i = 0; i < iters; i++) syscall(SYS_getppid);
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            r[k] = ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / iters;
+        }
+        for (int i = 1; i < rounds; i++) for (int j = i; j > 0 && r[j-1] > r[j]; j--) { double t = r[j]; r[j] = r[j-1]; r[j-1] = t; }
+        printf("null-bench: getppid %.0f ns/call (median of %d, min %.0f max %.0f)\n", r[rounds/2], rounds, r[0], r[rounds-1]);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--rseq-exec-check")) return rseq_exec_check();
     if (argc > 1 && !strcmp(argv[1], "--exec-count-check")) return exec_count_check(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--comm-check")) return comm_check();

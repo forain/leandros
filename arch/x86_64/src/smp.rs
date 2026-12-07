@@ -367,6 +367,7 @@ pub unsafe fn seed_cpu_id_fastpath() -> Option<usize> {
         apic::wrmsr(MSR_TSC_AUX, idx as u64);
         if idx == 0 { CPU_ID_VIA_TSC_AUX.store(true, Ordering::Release); }
     }
+    super::syscall::set_cpu_gs(idx);
     Some(idx)
 }
 
@@ -379,6 +380,18 @@ pub unsafe fn seed_cpu_id_fastpath() -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub unsafe extern "C" fn arch_cpu_id() -> usize {
+    let c: usize;
+    // GS_BASE is this CPU's PER_CPU block in all of ring 0 (see syscall.rs).
+    core::arch::asm!("mov {}, gs:[16]", out(reg) c, options(nostack, preserves_flags, readonly));
+    c
+}
+
+/// `arch_cpu_id` that does not trust GS: for NMI, #MC and #DF, which can land in
+/// the ring-0 windows that run with the user's GS, and for the boot path before
+/// GS is set. `RDTSCP`/`IA32_TSC_AUX`, else the LAPIC ID.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub unsafe extern "C" fn arch_cpu_id_paranoid() -> usize {
     if CPU_ID_VIA_TSC_AUX.load(Ordering::Acquire) {
         let mut aux: u32 = 0;
         // RDTSCP returns IA32_TSC_AUX in ECX; the timestamp itself is ignored.
