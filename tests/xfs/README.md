@@ -210,3 +210,14 @@ exists to finish them. Unlinked-inode lists are not processed (those inodes are 
   image `/bin/xfsrotest` (ro mount, full tree/hashes/xattrs/symlinks vs the oracle, write fence),
   the guest console must show the in-memory replay line per image, and the host hash of every image
   is unchanged afterwards. `XFSRO_NTH=k` selects the k-th XFS disk (the images share a uuid).
+
+## Inode matrix (lane xfsinode)
+- `xfsinode-test.sh [seeds] [cases] [jobs]`: inode create/remove (inobt + finobt, sparse chunks, icreate item, unlinked
+  lists, bigtime/nrext64 flags) on `xa.img`, the sparse image `xp.img` (`sparseimg.sh`: no free extent of a chunk size, so
+  only sparse granules fit) and a tiny-AG image. Linux must replay our crash images, `xfs_repair -n` clean, our agi/sb
+  counters equal `xfs_db`; tmpfile-style inodes sit on the unlinked list, so the post-Linux state equals the base.
+- `XFSINODE_BREAK_CHECK=1` runs breaks 1..5 (stale finobt, no icreate, unlinked pointer not logged, agi freecount,
+  no bigtime/nrext64) and requires each to be caught.
+- Observed with tracefs on Linux (oracle only): the cluster buffer is `spino_align` blocks with sparse inodes; replay order
+  per transaction is ICREATE, plain bufs, inode items, inode bufs (unlinked pointers only); the AGI verifier refuses unlinked
+  entries below the first chunk, so no chunk is placed in the first chunk span of an AG.

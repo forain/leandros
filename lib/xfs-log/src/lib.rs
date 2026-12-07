@@ -10,6 +10,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod defer;
+pub mod ialloc;
 pub mod items;
 pub mod log;
 pub mod replay;
@@ -21,6 +22,7 @@ pub use log::*;
 pub use replay::*;
 pub use space::*;
 pub use defer::*;
+pub use ialloc::*;
 pub use write::*;
 
 use xfs_core::Error as CoreError;

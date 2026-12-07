@@ -192,6 +192,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     // ---- btree blocks ----
 
     fn root_info(&mut self, agno: u32, t: Tree) -> Result<(u32, u32)> {
+        if matches!(t, Tree::Ino | Tree::Fino) {
+            return self.agi_root_info(agno, t);
+        }
         let r = self.agf_get(agno, AGF_ROOT + 4 * t.idx())?;
         let l = self.agf_get(agno, AGF_LEVEL + 4 * t.idx())?;
         Ok((r, l))
@@ -236,6 +239,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// A block for a tree, from the AGFL.
     fn get_block(&mut self, agno: u32, t: Tree) -> Result<u32> {
+        if matches!(t, Tree::Ino | Tree::Fino) {
+            return self.ino_get_block(agno, t);
+        }
         let blk = self.agfl_pop(agno)?;
         self.agf_add(agno, AGF_BTREEBLKS, 1)?;
         if t == Tree::Rmap {
@@ -246,6 +252,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// A tree block that is no longer needed goes back on the AGFL, and its buffer is cancelled.
     fn free_block(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<()> {
+        if matches!(t, Tree::Ino | Tree::Fino) {
+            return self.ino_free_block(agno, t, agbno);
+        }
         self.agfl_push(agno, agbno)?;
         self.agf_add(agno, AGF_BTREEBLKS, -1)?;
         if t == Tree::Rmap {
@@ -315,8 +324,27 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     }
 
     fn set_root(&mut self, agno: u32, t: Tree, root: u32, levels: u32) -> Result<()> {
+        if matches!(t, Tree::Ino | Tree::Fino) {
+            return self.agi_set_root(agno, t, root, levels);
+        }
         self.agf_set(agno, AGF_ROOT + 4 * t.idx(), root)?;
         self.agf_set(agno, AGF_LEVEL + 4 * t.idx(), levels)
+    }
+
+    /// Replace the record `old` by `new`, which has the same key.
+    pub fn rec_replace(&mut self, agno: u32, t: Tree, old: &[u8], new: &[u8]) -> Result<()> {
+        let key = t.lowkey(old);
+        let mut steps = self.path_to(agno, t, &key)?;
+        let lvl = steps.len() - 1;
+        let s = &mut steps[lvl];
+        if s.idx >= numrecs(&s.b) || rec_at(t, &s.b, s.idx) != old || t.lowkey(new) != key {
+            return Err(LogError::Corrupt("btree: record to replace not found"));
+        }
+        let mut e = entry_get(t, &s.b, s.idx);
+        e.data = new.to_vec();
+        entry_set(t, &mut s.b, s.idx, &e);
+        let (a, b) = (s.agbno, s.b.clone());
+        self.store(agno, a, &b)
     }
 
     /// Insert a record.
@@ -638,7 +666,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// The first sub-range of [`s`, `s + l`) without busy blocks that holds `minlen` blocks, cut
     /// to `maxlen`. With `exact` the range must start at `s`.
-    fn trim_busy(&self, agno: u32, s: u32, l: u32, minlen: u32, maxlen: u32, exact: bool) -> Option<(u32, u32)> {
+    pub(crate) fn trim_busy(&self, agno: u32, s: u32, l: u32, minlen: u32, maxlen: u32, exact: bool) -> Option<(u32, u32)> {
         let end = s as u64 + l as u64;
         let mut cur = s as u64;
         let mut gaps: Vec<(u64, u64)> = Vec::new();
@@ -695,7 +723,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     }
 
     /// Remove `a_len` blocks at `a_start` from the free record `rec` (they must lie inside it).
-    fn carve(&mut self, agno: u32, rec: &[u8], a_start: u32, a_len: u32) -> Result<()> {
+    pub(crate) fn carve(&mut self, agno: u32, rec: &[u8], a_start: u32, a_len: u32) -> Result<()> {
         let (rs, rl) = (rec_start(rec), rec_len(rec));
         let (re, ae) = (rs as u64 + rl as u64, a_start as u64 + a_len as u64);
         if a_start < rs || ae > re || a_len == 0 {
@@ -1085,6 +1113,7 @@ impl AgView {
                 Tree::Bno => v.bno = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Cnt => v.cnt = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Rmap => v.rmap = recs,
+                Tree::Ino | Tree::Fino => unreachable!(),
             }
         }
         Ok(v)

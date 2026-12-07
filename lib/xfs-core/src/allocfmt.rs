@@ -49,6 +49,10 @@ pub enum Tree {
     Cnt,
     /// Reverse mappings, overlapped-interval keys.
     Rmap,
+    /// Inode chunk records by start inode (root in the AGI).
+    Ino,
+    /// Chunks with free inodes only (root in the AGI).
+    Fino,
 }
 
 /// Block header offsets of a short format block (book: "Short Format Btree Block").
@@ -69,6 +73,8 @@ impl Tree {
             Tree::Bno => BtKind::Bno,
             Tree::Cnt => BtKind::Cnt,
             Tree::Rmap => BtKind::Rmap,
+            Tree::Ino => BtKind::Ino,
+            Tree::Fino => BtKind::Fino,
         }
     }
     /// Index into the AGF root and level arrays.
@@ -77,6 +83,9 @@ impl Tree {
             Tree::Bno => 0,
             Tree::Cnt => 1,
             Tree::Rmap => 2,
+            // not in the AGF: the AGI holds these roots
+            Tree::Ino => 3,
+            Tree::Fino => 4,
         }
     }
     pub fn magic(self) -> u32 {
@@ -106,6 +115,7 @@ impl Tree {
     pub fn lowkey(self, rec: &[u8]) -> Vec<u8> {
         match self {
             Tree::Bno | Tree::Cnt => rec[..8].to_vec(),
+            Tree::Ino | Tree::Fino => rec[..4].to_vec(),
             Tree::Rmap => {
                 let mut k = Vec::with_capacity(20);
                 k.extend_from_slice(&rec[0..4]);
@@ -122,6 +132,7 @@ impl Tree {
     pub fn highkey(self, rec: &[u8]) -> Vec<u8> {
         match self {
             Tree::Bno | Tree::Cnt => rec[..8].to_vec(),
+            Tree::Ino | Tree::Fino => rec[..4].to_vec(),
             Tree::Rmap => {
                 let start = be32(rec, 0);
                 let len = be32(rec, 4);
@@ -143,7 +154,7 @@ impl Tree {
     /// Order of two low keys (also of two records, through `lowkey`).
     pub fn cmp_low(self, a: &[u8], b: &[u8]) -> Ordering {
         match self {
-            Tree::Bno => a[0..4].cmp(&b[0..4]),
+            Tree::Bno | Tree::Ino | Tree::Fino => a[0..4].cmp(&b[0..4]),
             Tree::Cnt => a[4..8].cmp(&b[4..8]).then_with(|| a[0..4].cmp(&b[0..4])),
             Tree::Rmap => a[..20].cmp(&b[..20]),
         }
@@ -290,6 +301,13 @@ pub fn node_entry_for(t: Tree, b: &[u8]) -> Vec<u8> {
         Tree::Bno | Tree::Cnt => {
             if level(b) == 0 {
                 rec_at(t, b, 0).to_vec()
+            } else {
+                key_at(t, b, 0).to_vec()
+            }
+        }
+        Tree::Ino | Tree::Fino => {
+            if level(b) == 0 {
+                rec_at(t, b, 0)[..4].to_vec()
             } else {
                 key_at(t, b, 0).to_vec()
             }
