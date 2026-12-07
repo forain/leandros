@@ -3,8 +3,17 @@
 //! plainly after `tryboot.deadline=<seconds>` (default 900) unless the trial is
 //! confirmed with `reboot(LEANDROS_REBOOT_CMD_TRYBOOT_CONFIRM)` (`reboot
 //! tryboot-commit`). A plain reboot consumes no tryboot flag, so the firmware
-//! then reads `config.txt` and boots the good slot. A kexec'd kernel never arms (the marker is inherited, not a firmware trial). Only the token is checked;
+//! then reads `config.txt` and boots the good slot. A kexec'd kernel never arms
+//! from the inherited marker (it is not a firmware trial), but an explicit
+//! `tryboot.arm=<secs>` arms it (lane piwdt): the deadline then resets the machine
+//! (the firmware boots the card's kernel.img), so pi-remote can kexec suspect
+//! kernels safely (`remote.py pi-deploy --safe`). Only the tokens are checked;
 //! the command line is never printed.
+//!
+//! Backstop (lane piwdt): the deadline is a kthread, which a starved scheduler
+//! never runs. `sched::tryboot_state::BACKSTOP_S` = deadline + 60 s makes the
+//! Pi 5 PM-watchdog tick hook stop feeding for an unconfirmed trial, so the
+//! hardware resets it anyway.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{boot_cmdline, serial_print_str};
@@ -40,13 +49,20 @@ pub fn confirm() {
     }
 }
 
-fn watch() -> ! {
-    let secs = boot_cmdline()
-        .and_then(|c| c.split_ascii_whitespace().find_map(|t| t.strip_prefix("tryboot.deadline=")))
+fn knob(name: &str) -> Option<u64> {
+    boot_cmdline()
+        .and_then(|c| c.split_ascii_whitespace().find_map(|t| t.strip_prefix(name)))
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_DEADLINE_S);
-    DEADLINE_S.store(secs, Ordering::Release);
+}
+
+/// `tryboot.arm=` wins over `tryboot.deadline=`, then the default.
+fn deadline_secs() -> u64 {
+    knob("tryboot.arm=").or_else(|| knob("tryboot.deadline=")).unwrap_or(DEFAULT_DEADLINE_S)
+}
+
+fn watch() -> ! {
+    let secs = DEADLINE_S.load(Ordering::Acquire);
     loop {
         if CONFIRMED.load(Ordering::Acquire) {
             loop { sched::kthread::sleep_ns(3600 * S); }
@@ -62,18 +78,24 @@ fn watch() -> ! {
 
 pub fn init() {
     let on = boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "leandros.tryboot=1"));
-    if !on { return; }
+    let explicit = knob("tryboot.arm=").is_some();
+    if !on && !explicit { return; }
     // A kexec'd kernel inherits the running kernel's args, trial marker
-    // included, but no firmware tryboot flag is pending for it: arming would
-    // reset into the good slot (a different OS on a dual-boot card) at the deadline.
-    if boot::kexec_prevlog().is_some() {
+    // included, but no firmware tryboot flag is pending for it: arming from
+    // the marker would reset into the good slot (a different OS on a dual-boot
+    // card) at the deadline. Only an explicit `tryboot.arm=` arms it.
+    let kexec = boot::kexec_prevlog().is_some();
+    if kexec && !explicit {
         serial_print_str("[tryboot] ignoring inherited trial marker (kexec boot)\n");
         return;
     }
+    let secs = deadline_secs();
+    DEADLINE_S.store(secs, Ordering::Release);
+    sched::tryboot_state::BACKSTOP_S.store(secs + sched::tryboot_state::BACKSTOP_GRACE_S, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-    drivers::rpi_misc::set_trial_boot(true);
-    serial_print_str("[tryboot] trial boot: deadline armed\n");
+    if !kexec { drivers::rpi_misc::set_trial_boot(true); }
+    serial_print_str(if kexec { "[tryboot] kexec trial (tryboot.arm): deadline armed\n" } else { "[tryboot] trial boot: deadline armed\n" });
     if sched::spawn(watch, 0).map(|p| sched::set_comm(p, b"tryboot")).is_none() {
         serial_print_str("[tryboot] could not start the deadline task\n");
     }

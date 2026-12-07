@@ -95,7 +95,7 @@ A timed waiter's deadline lives in its own `Task::poll_deadline` (the authority)
 
 ### poll and select
 
-`poll_wait`/`select_wait` probe each fd through the same `probe_fd_events` and park through the same `poll_block`. Negative `pollfd.fd` entries are skipped with `revents = 0`; `poll(NULL, 0, ms)` is a real sleep. `ppoll` and `pselect6` honour their signal mask (installed for the wait, restored on return, with the sigsuspend mechanism when a handler runs; `sigsetsize` must be 8), and `ppoll`/`pselect6`/`select` write the remaining time back, except for a zero timeout. With nothing ready, a deliverable signal wins over an expired deadline, as in Linux's `do_poll`/`do_select`. Timeouts: `NULL` blocks forever, `{0,0}` checks once.
+`poll_wait`/`select_wait` probe each fd through the same `probe_fd_events` and park through the same `poll_block`. Negative `pollfd.fd` entries are skipped with `revents = 0`; `poll(NULL, 0, ms)` is a real sleep. `ppoll` and `pselect6` honour their signal mask (installed for the wait, restored on return, with the sigsuspend mechanism when a handler runs; `sigsetsize` must be 8), and `ppoll`/`pselect6`/`select` write the remaining time back, except for a zero timeout. With nothing ready, a deliverable signal wins over an expired deadline, as in Linux's `do_poll`/`do_select`. Timeouts: `NULL` blocks forever, `{0,0}` checks once. `select`'s `exceptfds` bit is `POLLPRI`: an fd in it is ready when it reports a priority event, which in practice only V4L2 memory-to-memory and media nodes do (their events), so a decoder client that waits for V4L2 events in `exceptfds` is woken, and every other fd type never fires there.
 
 ### eventfd, timerfd, signalfd, inotify
 

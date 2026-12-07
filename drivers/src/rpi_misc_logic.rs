@@ -463,6 +463,26 @@ pub mod wdt {
         worst
     }
 
+    /// Why the tick hook stopped feeding the hardware watchdog.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Stop {
+        /// A CPU took no timer tick for `STUCK_SECS`.
+        Cpu(usize, u32),
+        /// Userspace opened /dev/watchdog and missed its timeout.
+        User,
+        /// An unconfirmed trial boot ran past its backstop.
+        Trial,
+    }
+
+    /// The whole feed decision: feed unless a CPU is stuck, userspace owns
+    /// the watchdog and let it expire, or a trial boot was never confirmed.
+    pub fn stop_reason(stuck: Option<(usize, u32)>, user_ok: bool, trial_ok: bool) -> Option<Stop> {
+        if let Some((c, s)) = stuck { return Some(Stop::Cpu(c, s)); }
+        if !user_ok { return Some(Stop::User); }
+        if !trial_ok { return Some(Stop::Trial); }
+        None
+    }
+
     /// Serial magic matcher: `MAGIC_COUNT` consecutive Ctrl-] within
     /// `MAGIC_WINDOW_MS`, or a BREAK followed by 'b' within the window.
     /// Pure state machine; the caller supplies a monotonic millisecond clock.

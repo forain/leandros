@@ -610,6 +610,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     spawn_netctl_stamper();
     spawn_dhcp6_duid();
     if daemon_wanted(4) { daemon_start(4); }
+    if daemon_wanted(5) { daemon_start(5); }
     start_bthid_early();
 
     // 5. Graphical login, when the image carries one and nothing opted out.
@@ -1033,8 +1034,8 @@ unsafe fn start_bthid_early() {
 /// sshd backoff when they exit.
 #[derive(Clone, Copy)]
 struct Daemon { pid: i32, started: u64, quick: u32, respawn_at: u64 }
-const DAEMON_NAMES: [&str; 5] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist"];
-static mut DAEMONS: [Daemon; 5] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 5];
+const DAEMON_NAMES: [&str; 6] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist", "wdtd"];
+static mut DAEMONS: [Daemon; 6] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 6];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
     match k {
@@ -1042,6 +1043,8 @@ unsafe fn daemon_wanted(k: usize) -> bool {
         1 => exists(BTHID_PATH) && !cmdline_has(b"bt=0") && !cmdline_has(b"bthid=0"),
         3 => exists(b"/bin/utmpd\0"),
         4 => exists(b"/bin/klogpersist\0") && !cmdline_has(b"klog.persist=0"),
+        // /dev/watchdog feeder (lane piwdt): wdtd itself decides (Pi 5 hardware yes, softdog no) and exits 0.
+        5 => exists(b"/bin/wdtd\0") && !cmdline_has(b"wdt.user=0"), // never open /dev/watchdog here: opening arms it
         _ => exists(b"/dev/netctl\0"),
     }
 }
@@ -1052,6 +1055,7 @@ unsafe fn daemon_start(k: usize) {
         1 => spawn_daemon(BTHID_PATH),
         3 => spawn_daemon(b"/bin/utmpd\0"),
         4 => spawn_daemon(b"/bin/klogpersist\0"),
+        5 => spawn_daemon(b"/bin/wdtd\0"),
         _ => spawn_netctl_watch(),
     };
     DAEMONS[k].pid = if pid > 0 { pid } else { 0 };
@@ -1073,7 +1077,7 @@ unsafe fn daemon_index(pid: i32) -> Option<usize> {
 unsafe fn daemon_exited(k: usize, status: i32) {
     DAEMONS[k].pid = 0;
     // klogpersist exits 0 when disabled by its gating (a log partition exists): not a failure.
-    if k == 4 && status == 0 { return; }
+    if (k == 4 || k == 5) && status == 0 { return; }
     let ran = monotonic_secs().saturating_sub(DAEMONS[k].started);
     if ran >= SSHD_STABLE_SECS { DAEMONS[k].quick = 0; }
     DAEMONS[k].quick += 1;

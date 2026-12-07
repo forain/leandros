@@ -39,7 +39,28 @@ Mesa patches live in [`ports/mesa/patches`](../../ports/mesa/patches) and are ap
 
 - `0003-v3dv-single-device-display-fd` — on the Raspberry Pi 5 there is one v3d device with a primary and a render node and no separate display device. `v3dv` normally opens the display device of the pair (`vc4`) as its display fd, and the Wayland WSI needs a DRM fd to initialise and to compare against; the patch opens the v3d primary node as the display fd when no other display device was found. `libvulkan_broadcom.so` (`v3dv`, built with `VKDRV=...,broadcom` on aarch64, no LLVM) is the Pi's Vulkan ICD.
 
+- `0004-v3d-7680-framebuffer-and-webgpu-override` — backport of upstream `0ae28c9056` and `519f631e6b`: V3D 7.1 framebuffers up to 7680 px (`max_framebuffer_size` in the device info) and `V3D_WEBGPU_OVERRIDE`, which makes `v3dv` report the limits and features Dawn/wgpu require (`maxImageDimension2D` 8192). Without it iced's wgpu falls back to its downlevel limits (2048) and panics on bigger surfaces. `/bin/gpu-env` exports `V3D_WEBGPU_OVERRIDE=1` once the v3d probe passes.
+- `0005-v3d-driconf-cosmic-comp-nonmsaa-texture-limit` — adds a `v3d_nonmsaa_texture_size_limit` entry for `cosmic-comp` to `00-mesa-defaults.conf` (the same shape as upstream's labwc entry). See [drirc](#drirc) for why that alone does nothing here.
+
 The first two are scoped to the hosts that need them; the request still fails, or the fan is still drawn, everywhere else.
+
+### Where Mesa comes from
+
+Mesa is **built from source**, not installed from a package: `build-gpu-stack.sh` mounts a Mesa 25.3.6 tree (`MESA_SRC`, defaulting to a checkout under the artifacts directory), applies [`ports/mesa/patches`](../../ports/mesa/patches) to a private copy and builds the ship-set in an Alpine container of the target architecture. The staged `gpu-stage-<arch>` directory is packed into the image by `mkfs-f2fs-populated.py`; the Alpine packages the image does install (libdrm, libinput, ffmpeg, vulkan-loader and so on, see [Ports](../userland/ports.md)) come from the apk world files in `ports/alpine`. Mesa itself is not an apk.
+
+### drirc
+
+Mesa reads per-application driver options (driconf) at run time. This build has xmlconfig (expat) enabled but the image ships none of Mesa's own `drirc.d` defaults, so a patch to `00-mesa-defaults.conf` (patch 0005) is never read. The option the Pi needs is therefore shipped as [`ports/mesa/data/01-leandros-v3d.conf`](../../ports/mesa/data/01-leandros-v3d.conf), which `mkfs-f2fs-populated.py` installs as `/usr/share/drirc.d/01-leandros-v3d.conf` when the v3d stage is present:
+
+```xml
+<device driver="v3d">
+    <application name="cosmic-comp" executable="cosmic-comp">
+        <option name="v3d_nonmsaa_texture_size_limit" value="true" />
+    </application>
+</device>
+```
+
+Why: at 4K, cosmic-comp's blur capture asks GL for a non-multisampled texture of 4140x2460 (150 px of padding). v3d GL caps textures at 4096 unless this option raises the cap to 7680, so every frame failed and smithay reset its swapchain, allocating a 33 MB BO and a framebuffer per retry. With the entry the idle desktop does no allocation and the compositor's CPU time halves. It applies to the `cosmic-comp` executable only; no COSMIC source is patched. To add another per-application option, add a `<application>` block to the same file (or another `drirc.d/*.conf`) rather than patching Mesa.
 
 ### Where it started: cross-compiling on a Mac
 
@@ -73,7 +94,7 @@ The Pi 5's GPU (V3D 7.1) is a `v3d` DRM device. Before 2026-08-20 every checked-
 
 **Single-device design.** Upstream Raspberry Pi OS splits display (`vc4`) and render (`v3d`) into two DRM devices joined by a `renderonly` object. LeandrOS reports `v3d` on both card0 and the render node instead. `ro == NULL` is upstream's primary path, not an edge case: the plain pipe-loader entry `v3d_drm_screen_create()` passes NULL, and the renderonly variant is called from exactly one place. `PIPE_BIND_SCANOUT` forces linear allocation regardless of `ro`, which is what a firmware framebuffer needs, and a KMS handle is the v3d GEM handle directly — valid for `ADDFB2` on the same device.
 
-**The kernel contract v3d imposes** (all satisfied by the stub backend described in [drm-kms.md](drm-kms.md#the-v3d-backend)):
+**The kernel contract v3d imposes** (all satisfied by the stub backend described in [drm-kms.md](drm-kms.md#the-v3d-backend)) and now by the real driver ([pi-kms.md](pi-kms.md#v3d-kernel-rules)):
 
 1. The DRM driver name must be exactly `v3d` — the loader plain-`strcmp`s it; anything else silently falls back to software, the same failure the virgl path hit with `leandros-drm`.
 2. `DRM_IOCTL_V3D_GET_PARAM` is probed first and hard-fails screen creation if `CORE0_IDENT0`/`IDENT1` error. The version decodes as `major*10 + minor`, so V3D 7.1 reports 7 and 1. `MAX_PERF_COUNTERS` must be **0**: a non-zero count makes Mesa issue `PERFMON_GET_COUNTER`, and a failing perf-counter init fails screen creation.
@@ -91,7 +112,7 @@ The `drm_version` string-length convention elsewhere in the tree counts the trai
 ## Limitations and open work
 
 - The ship-set is built outside the repository's build (`build-all.sh` consumes a staged directory); a new machine needs the stage built or copied.
-- v3d: the kernel backend is real on the Pi (see [drm-kms.md](drm-kms.md#the-v3d-backend)) and COSMIC renders on it on a real monitor, but its frame rate has not been measured. wgpu's GLES backend cannot run on v3d (no vertex-stage storage buffers), so `gpu-env` runs libcosmic clients on `v3dv` Vulkan there.
+- v3d: the kernel backend is real on the Pi (see [drm-kms.md](drm-kms.md#the-v3d-backend) and [pi-kms.md](pi-kms.md)) and COSMIC renders on it on a real monitor, at 4K@30 too. wgpu's GLES backend cannot run on v3d (no vertex-stage storage buffers), so `gpu-env` runs libcosmic clients on `v3dv` Vulkan there.
 - NVK is built but only meaningful with the NVIDIA kernel bring-up (see [PC hardware](../hardware/pc.md)).
 
 ## Code and tests
@@ -100,9 +121,10 @@ The `drm_version` string-length convention elsewhere in the tree counts the trai
 - [`ports/gl-stack/`](../../ports/gl-stack) — kmscube and the dynamic-musl Rust recipe ([`NOTES.md`](../../ports/gl-stack/NOTES.md)).
 - [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env) — runtime driver selection.
 - `drmsmoke --arm-v3d` exercises the v3d UAPI.
+- [`ports/mesa/data/`](../../ports/mesa/data) — the drirc file.
 
 ## See also
 
-- [zink-and-virgl.md](zink-and-virgl.md), [vulkan-venus.md](vulkan-venus.md).
+- [zink-and-virgl.md](zink-and-virgl.md), [vulkan-venus.md](vulkan-venus.md), [pi-kms.md](pi-kms.md).
 - [Ports](../userland/ports.md) — every third-party port.
 - [Raspberry Pi 5](../hardware/raspberry-pi-5.md), [PC hardware](../hardware/pc.md).

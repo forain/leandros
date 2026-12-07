@@ -44,7 +44,7 @@ New here? Read [Overview](overview/README.md), then [Getting started](getting-st
 - [Users and security](servers/security.md) — accounts, login, permission enforcement
 
 ### 5. Devices and media
-- [Graphics](graphics/README.md) — [DRM/KMS](graphics/drm-kms.md), [virtio-gpu](graphics/virtio-gpu.md), [console](graphics/console.md), [Vulkan via Venus](graphics/vulkan-venus.md), [Zink and virgl](graphics/zink-and-virgl.md), [Mesa](graphics/mesa.md)
+- [Graphics](graphics/README.md) — [DRM/KMS](graphics/drm-kms.md), [virtio-gpu](graphics/virtio-gpu.md), [console](graphics/console.md), [Vulkan via Venus](graphics/vulkan-venus.md), [Zink and virgl](graphics/zink-and-virgl.md), [Mesa](graphics/mesa.md), [Pi 5 display and V3D](graphics/pi-kms.md), [V4L2 and HEVC](graphics/v4l2-hevc.md)
 - [Audio](audio.md) — virtio-snd, Intel HD Audio, the PipeWire server, `aplay`
 - [Input](input.md) — evdev, virtio-input, libinput and the seat/udev shims
 
