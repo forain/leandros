@@ -117,15 +117,15 @@ def main():
             o2 = run("cat /proc/net/nic | grep -a -A1 -B3 mt7921 | head -n 12; echo NIC2_END")
             check(f"load #{i}: wifi netif of driver mt7921 in /proc/net/nic", "mt7921_state: sim" in o2, o2.strip()[-300:])
             o = run("kmodctl rmmod mt7921; echo RM_RC=$?; n=$(grep '^mt7921 ' /proc/modules | wc -l); echo LISTED=$((n)); "
-                    "grep -a -c '^mt7921:' /proc/net/wifi; dmesg | grep -a 'mt7921: shutdown'; echo RM_END", 150)
+                    "grep -a -c '^mt7921:' /proc/net/wifi; echo RM_END", 150)
             check(f"unload #{i}: rmmod rc 0", "RM_RC=0" in o, o.strip()[-200:])
             check(f"unload #{i}: not listed any more", "LISTED=0" in o)
-            check(f"unload #{i}: console reports a clean shutdown (own, DMA cleanup, WFSYS reset, firmware-own)",
-                  "mt7921: shutdown clean (driver-own, DMA cleanup, WFSYS reset, firmware-own)" in o, o.strip()[-300:])
             check(f"unload #{i}: the /proc/net/wifi line is gone", re.search(r"^0\s*$", o, re.M) is not None)
         log = d("log", timeout=60)[1]
         for l in [l for l in log.splitlines() if "mt7921" in l][-14:]:
             print("    mt7921-log: " + l.strip()[:200])
+        n_clean = len(re.findall(r"mt7921: shutdown clean \(driver-own, DMA cleanup, WFSYS reset, firmware-own\)", log))
+        check("console reports a clean shutdown (own, DMA cleanup, WFSYS reset, firmware-own) per unload", n_clean >= 2, f"seen {n_clean}")
         bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
         check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
     finally:
