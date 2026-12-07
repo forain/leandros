@@ -6916,7 +6916,7 @@ fn write_lit(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, s: &[u8]) -> usize {
 /// Room for one generated /proc or /sys file. A process status with
 /// NGROUPS_MAX supplementary groups of 10 digits runs past 700 bytes (it was
 /// cut at 512 with about 20 groups: no VmRSS, no Threads line).
-const TMP_BUF_SIZE: usize = 2048;
+const TMP_BUF_SIZE: usize = 8192;
 
 fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
     let mut tmp = [0u8; 20];

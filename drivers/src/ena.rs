@@ -15,7 +15,7 @@
 //! logs one line.
 //!
 //! Cmdline: `ena.disable=1` skips the probe; `ena.llq=0` forces host placement;
-//! `ena.msix=0` forces polled completions.
+//! `ena.msix=0` forces polled completions; `ena.keepalive=0` disables the keep-alive reset.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -184,6 +184,7 @@ pub fn init(cmdline: &str) {
         Err(e) => { elog!("out of DMA memory ({:?}); giving up", e); return; }
     };
     ena.set_llq_allowed(!llq_off);
+    ena.set_keepalive_check(cmdline_val(cmdline, "ena.keepalive") != Some("0"));
     ena.set_msix_allowed(msix.is_some());
     if let Err(e) = ena.init() {
         elog!("bring-up failed: {:?}", e);
@@ -242,7 +243,13 @@ fn watchdog_thread() {
         drop(g);
         match w {
             Watchdog::Ok => {}
-            Watchdog::Reset(why) => elog!("device reset ({}), queues rebuilt", why),
+            Watchdog::Reset(why) => {
+                elog!("device reset ({}), queues rebuilt", why);
+                if why == "keep-alive timeout" {
+                    let d = DEV.lock().as_ref().map(|e| e.diag);
+                    if let Some(d) = d { elog!("aenq diag: slot0 {:08x} {:08x} {:08x} {:08x} slot1 {:08x} {:08x} {:08x} {:08x} caps {:08x} tail {:08x} sts {:08x} imask {:08x} head/phase {:08x} events {}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]); }
+                }
+            }
             Watchdog::ResetFailed(why) => elog!("device reset ({}) FAILED; retrying", why),
         }
         if w != Watchdog::Ok { netdev::kick(); }

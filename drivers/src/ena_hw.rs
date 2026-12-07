@@ -360,6 +360,9 @@ pub struct Ena<B: EnaBus> {
     acq_phase: bool,
     aenq: DmaBuf,
     aenq_head: u16,
+    aenq_total: u32,
+    /// Raw AENQ ring words and registers captured at the last keep-alive timeout.
+    pub diag: [u32; 14],
     aenq_phase: bool,
     cmd_id: u16,
     admin_timeout_ms: u64,
@@ -381,6 +384,7 @@ pub struct Ena<B: EnaBus> {
     /// DEV_CTL reason for the reset the next `init` performs.
     next_reason: u32,
     llq_allowed: bool,
+    keepalive_check: bool,
     /// The device refused a DEV-placement SQ: stay on host placement.
     llq_refused: bool,
     llq: Option<LlqCfg>,
@@ -429,12 +433,12 @@ impl<B: EnaBus> Ena<B> {
         let rx = mk_q(&bus, RX_DEPTH, RX_DESC, RX_CDESC).ok_or(nomem)?;
         Ok(Ena {
             bus, readless, resp, read_seq: 0, ctrl, aq, aq_tail: 0, aq_phase: true, acq,
-            acq_head: 0, acq_phase: true, aenq, aenq_head: 0, aenq_phase: true, cmd_id: 0,
+            acq_head: 0, acq_phase: true, aenq, aenq_head: 0, aenq_total: 0, diag: [0; 14], aenq_phase: true, cmd_id: 0,
             admin_timeout_ms: ADMIN_TIMEOUT_MS_DEFAULT, tx, rx, rx_acc: 0,
             rx_acc_buf: alloc::vec![0u8; SLOT * 2], mac: [0; 6], info: DevInfo::default(),
             stats: Stats::default(), link_up: false, link_gen: 0, keepalive_ms: 0,
             admin_failed: false, fatal_event: false, running: false, down_since: 0,
-            next_reason: reset_reason::NORMAL, llq_allowed: true, llq_refused: false, llq: None, llq_off: 0,
+            next_reason: reset_reason::NORMAL, llq_allowed: true, keepalive_check: true, llq_refused: false, llq: None, llq_off: 0,
             msix_allowed: false, msix_refused: false, msix: false,
         })
     }
@@ -534,6 +538,7 @@ impl<B: EnaBus> Ena<B> {
         self.acq_head = 0;
         self.acq_phase = true;
         self.aenq_head = 0;
+        self.aenq_total = 0;
         self.aenq_phase = true;
     }
 
@@ -550,8 +555,9 @@ impl<B: EnaBus> Ena<B> {
         self.wr(reg::AENQ_CAPS, AENQ_DEPTH as u32 | (AENQ_ENTRY as u32) << 16);
         // Polled: mask the admin interrupt; MSI-X: vector 0 carries AENQ events.
         self.wr(reg::INTR_MASK, if self.msix_wanted() { 0 } else { INTR_MASK_ADMIN });
-        // Hand the device the whole AENQ.
-        self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32);
+        // The head doorbell is written only after SET_FEATURE AENQ_CONFIG
+        // (ena_com_admin_aenq_enable); real EC2: written here, the device
+        // delivered no event at all.
     }
 
     /// Submit one admin command and wait (polling) for its completion. `cmd`
@@ -604,15 +610,19 @@ impl<B: EnaBus> Ena<B> {
         cmd[12..14].copy_from_slice(&((pa >> 32) as u16).to_le_bytes());
     }
 
-    /// GET_FEATURE with the answer in the control buffer (`self.ctrl`).
+    /// GET_FEATURE. The answer is the union of `struct ena_admin_get_feat_resp`
+    /// (Linux drivers/net/ethernet/amazon/ena/ena_admin_defs.h): it follows
+    /// the 8-byte completion header, no control buffer is used (real EC2,
+    /// 2026-12: a control buffer stays zero). It is copied into `self.ctrl`
+    /// so the callers index it from the start of the descriptor.
     fn get_feature(&mut self, id: u8, version: u8) -> Result<(), Error> {
         self.ctrl.zero();
         let mut cmd = [0u8; ADMIN_ENTRY];
-        Self::ctrl_fill(&mut cmd, self.ctrl.pa, 128);
-        cmd[16] = 1; // select: current value
+        cmd[16] = 1; // flags: select 0x1 = current value
         cmd[17] = id;
         cmd[18] = version;
-        self.admin(op::GET_FEATURE, 1 << 1, cmd)?;
+        let resp = self.admin(op::GET_FEATURE, 0, cmd)?;
+        self.ctrl.copy_in(0, &resp[8..]);
         Ok(())
     }
 
@@ -745,6 +755,8 @@ impl<B: EnaBus> Ena<B> {
         let mut p = [0u8; 8];
         p[4..8].copy_from_slice(&en.to_le_bytes());
         self.set_feature(feat::AENQ_CONFIG, &p)?;
+        // ena_com_admin_aenq_enable: mark every AENQ entry available.
+        self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32);
 
         // MTU 1500; a device that refuses keeps its default.
         match self.set_mtu(1500) { Ok(()) | Err(Error::Admin { .. }) => {} Err(e) => return Err(e) }
@@ -853,10 +865,12 @@ impl<B: EnaBus> Ena<B> {
             }
             self.stats.aenq_events += 1;
             n += 1;
+            self.aenq_total = self.aenq_total.wrapping_add(1);
             self.aenq_head = self.aenq_head.wrapping_add(1);
             if self.aenq_head & (AENQ_DEPTH - 1) == 0 { self.aenq_phase = !self.aenq_phase; }
         }
-        if n > 0 { self.wr(reg::AENQ_HEAD_DB, self.aenq_head as u32); }
+        // Linux (ena_com_aenq_intr_handler): the head doorbell counts from q_depth.
+        if n > 0 { self.wr(reg::AENQ_HEAD_DB, AENQ_DEPTH as u32 + self.aenq_total as u32); }
         n
     }
 
@@ -1048,7 +1062,14 @@ impl<B: EnaBus> Ena<B> {
             ("fatal error", reset_reason::GENERIC)
         } else if self.admin_failed {
             ("admin queue timeout", reset_reason::ADMIN_TO)
-        } else if now.saturating_sub(self.keepalive_ms) > KEEPALIVE_TIMEOUT_MS {
+        } else if self.keepalive_check && now.saturating_sub(self.keepalive_ms) > KEEPALIVE_TIMEOUT_MS {
+            for i in 0..4 { self.diag[i] = self.aenq.r32(i * 4); self.diag[4 + i] = self.aenq.r32(AENQ_ENTRY + i * 4); }
+            self.diag[8] = self.rd(reg::AENQ_CAPS);
+            self.diag[9] = self.rd(0x44);
+            self.diag[10] = self.rd(reg::DEV_STS);
+            self.diag[11] = self.rd(reg::INTR_MASK);
+            self.diag[12] = self.aenq_head as u32 | (self.aenq_phase as u32) << 16;
+            self.diag[13] = self.stats.aenq_events as u32;
             ("keep-alive timeout", reset_reason::KEEP_ALIVE_TO)
         } else {
             return Watchdog::Ok;
@@ -1061,6 +1082,9 @@ impl<B: EnaBus> Ena<B> {
         self.link_gen = self.link_gen.wrapping_add(1);
         Watchdog::Reset(why)
     }
+
+    /// `ena.keepalive=0`: never reset the device for missing keep-alive events.
+    pub fn set_keepalive_check(&mut self, on: bool) { self.keepalive_check = on; }
 
     /// Stop the device (poweroff / kexec): reset it so it stops DMA.
     pub fn shutdown(&mut self) -> Result<(), Error> {

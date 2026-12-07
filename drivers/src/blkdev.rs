@@ -544,6 +544,53 @@ fn policy_ro(idx: usize) -> bool {
     }
 }
 
+// ── Write fence for read-only filesystem servers (lane xfsrosrv) ─────────────
+
+/// Entries a read-only filesystem server has mounted (`fence_ro`). Every write entry point of this
+/// module refuses them, whoever asks (a raw block node, f2fs, klog): the server itself has no write
+/// path, and nothing else can reach the bytes either while the mount is alive.
+static FENCED: Mutex<alloc::vec::Vec<usize>> = Mutex::new(alloc::vec::Vec::new());
+
+/// Fence entry `idx` against writes (a counted reference: nested mounts of one device unfence in pairs).
+pub fn fence_ro(idx: usize) { FENCED.lock().push(idx); }
+
+/// Drop one reference taken by [`fence_ro`].
+pub fn unfence(idx: usize) {
+    let mut f = FENCED.lock();
+    if let Some(i) = f.iter().position(|&x| x == idx) { f.swap_remove(i); }
+}
+
+/// True while `idx` itself is fenced.
+pub fn is_fenced(idx: usize) -> bool { FENCED.lock().contains(&idx) }
+
+/// Byte range (absolute on whole disk `idx`, or the whole of `idx` for the fenced entry itself) that a
+/// fence covers, for entry `idx`: `(start, len)`, the largest one when several apply.
+pub fn fenced_range(idx: usize) -> Option<(u64, u64)> {
+    let f: alloc::vec::Vec<usize> = FENCED.lock().clone();
+    if f.is_empty() { return None; }
+    let me = get_any(idx)?;
+    let mut best: Option<(u64, u64)> = None;
+    let mut add = |r: (u64, u64)| { if best.map_or(true, |b| r.1 > b.1) { best = Some(r); } };
+    for x in f {
+        if x == idx || me.parent.map_or(false, |p| p as usize == x) { add((0, u64::MAX / 2)); continue; }
+        if let Some(fe) = get_any(x) {
+            if fe.parent.map_or(false, |p| p as usize == idx) {
+                let len = if fe.nsectors != 0 { fe.nsectors.saturating_mul(fe.ss as u64) } else { u64::MAX / 2 };
+                add((fe.start.saturating_mul(fe.ss as u64), len));
+            }
+        }
+    }
+    best
+}
+
+/// Would a write of `len` bytes at `byte_off` of entry `idx` land in fenced bytes?
+fn fence_hits(idx: usize, byte_off: u64, len: usize) -> bool {
+    match fenced_range(idx) {
+        Some((s, l)) => byte_off < s.saturating_add(l) && s < byte_off.saturating_add(len as u64),
+        None => false,
+    }
+}
+
 /// Entry `idx` refuses writes: the driver says so, or `blk.rw=` does.
 ///
 /// The registry gates only partition entries: the VFS writes every node
@@ -551,7 +598,8 @@ fn policy_ro(idx: usize) -> bool {
 /// per-node policy itself (`DiskDesc::read_only` below carries the full
 /// answer, whole disks included).
 fn entry_ro(idx: usize, e: &Entry) -> bool {
-    e.dev.read_only() || (e.parent.is_some() && policy_ro(idx))
+    e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) || is_fenced(idx)
+        || e.parent.map_or(false, |p| is_fenced(p as usize))
 }
 
 /// True when entry `dev_idx` (or the disk it is a partition of) refuses
@@ -599,6 +647,13 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
 pub fn flush(dev_idx: usize) -> bool {
     let _io = io_enter();
     get(dev_idx).map_or(false, |e| e.dev.flush().is_ok())
+}
+
+/// True if entry `dev_idx` starts with an XFS superblock (magic "XFSB", big endian 0x58465342).
+pub fn has_xfs(dev_idx: usize) -> bool {
+    if get(dev_idx).is_none() { return false; }
+    let mut b = alloc::vec![0u8; 512];
+    raw_read(dev_idx, 0, &mut b) && &b[0..4] == b"XFSB"
 }
 
 /// True if entry `dev_idx` holds an f2fs volume (magic at byte 1024 of block
@@ -758,6 +813,7 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     };
     let _io = if panic_path { None } else { Some(io_enter()) };
     if e.dev.read_only() || (!panic_path && e.parent.is_some() && policy_ro(idx)) { return false; }
+    if !panic_path && fence_hits(idx, byte_off, buf.len()) { return false; }
     match raw_locate(&e, byte_off, buf.len()) {
         Some(lba) => if panic_path {
             e.dev.try_write_sectors(lba, buf).is_ok()
@@ -974,6 +1030,7 @@ static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 /// filesystem owns those bytes. `[0, fs)` for a root on a whole disk,
 /// `[partition start, + fs)` on the parent disk of a root partition.
 pub fn busy_range(idx: usize) -> Option<(u64, u64)> {
+    if let Some(r) = fenced_range(idx) { return Some(r); }
     let r = ROOT_IDX.load(Ordering::Acquire);
     let e = get(r)?;
     let base = match e.parent {
