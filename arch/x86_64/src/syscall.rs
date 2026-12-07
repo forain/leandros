@@ -156,9 +156,17 @@ unsafe fn init_msrs() {
     // STAR segments:
     //   bits[47:32] = 0x08  → SYSCALL CS = 0x08, SS = 0x10
     //   bits[63:48] = 0x13  → SYSRET64 CS = 0x13+16 = 0x23, SS = 0x13+8 = 0x1B.
-    //   The RPL (3) is part of the STAR value as in Linux: AMD hardware (and
-    //   KVM on it) does not force it, and a user SS of 0x18 makes the next
-    //   iretq to user mode #GP(0x18).
+    //   The RPL (3) is part of the STAR value as in Linux.  GDT: 0x18 user
+    //   data (DPL 3), 0x20 user code64 (DPL 3), so base+8 = 0x1B and base+16
+    //   = 0x23 (0x13 + 8 = 0x1B, + 16 = 0x23) land on exactly those two
+    //   descriptors with RPL 3.  Intel SYSRET ORs 3 into both selectors (a
+    //   no-op here); AMD (and KVM on it) loads the STAR-derived selector
+    //   as is, so with base 0x10 SS would be 0x18 (RPL 0) and the next iretq
+    //   to user mode would #GP(0x18).  The 32-bit SYSRET form (CS = base
+    //   = 0x13) is never executed: there is no compat descriptor and
+    //   user code always runs with CS=0x23 (REX.W SYSRET).  FS/GS bases
+    //   (ARCH_SET_FS/GS, wrfsbase/wrgsbase, MSRs) are not selector-based and
+    //   unaffected; the exit path never loads DS/ES/FS/GS selectors.
     wrmsr(MSR_STAR, (0x0008u64 << 32) | (0x0013u64 << 48));
 
     // LSTAR: entry point for 64-bit SYSCALL.
@@ -444,6 +452,14 @@ syscall_entry:
 .global fork_ret_to_user
 .type   fork_ret_to_user, @function
 fork_ret_to_user:
+    // A child copies its parent's frame: reject a non-canonical RIP (SIGSEGV)
+    // before the iretq below can #GP in ring 0.  rsp = frame base; keep the
+    // call 16-byte aligned and the frame intact.
+    mov   rdi, rsp
+    mov   rbx, rsp
+    and   rsp, -16
+    call  user_rip_fixup
+    mov   rsp, rbx
     // Establish this CPU's user-mode GS invariant before touching the frame
     // (restore_user_gs clobbers caller-saved registers, so it must run
     // before the register pops below).

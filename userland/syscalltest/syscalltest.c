@@ -2939,7 +2939,11 @@ static void affinity_placement(void) {
  *                       = 0x800000000000): the process dies by a signal, the
  *                       kernel and its siblings keep running
  *   gs_base_syscall     ARCH_SET_GS survives syscalls (exit path rewrites GS) */
-static int sysret_noncanon;   /* --sysret-edge-noncanon: today this HANGS the guest (iretq #GP in ring 0) */
+static void forge_rip_handler(int sig, siginfo_t *si, void *uc_) {
+    (void)sig; (void)si;
+    ucontext_t *uc = uc_;
+    uc->uc_mcontext.gregs[16] = (greg_t)0x800000000000UL;   /* REG_RIP */
+}
 static void sysret_edge(void) {
     const char *n = "sysret_edge";
     const unsigned long top = 0x00007ffffffff000UL;
@@ -2967,7 +2971,6 @@ static void sysret_edge(void) {
     for (int i = 0; i < 1000; i++) if (f() != want) { ok = 0; break; }
     if (ok) pass("sysret_edge_canon"); else fail("sysret_edge_canon", "ret != getppid()");
 
-    if (!sysret_noncanon) { skip("sysret_edge_noncanon", "opt-in: --sysret-edge-noncanon (kernel hang, see TODO)"); goto gs; }
     /* last two bytes: syscall; the next RIP (0x800000000000) is non-canonical */
     if (mprotect(m, 4096, PROT_READ | PROT_WRITE)) { skip("sysret_edge_noncanon", "mprotect RW failed"); munmap(m, 4096); return; }
     nc[0] = 0x0f; nc[1] = 0x05;
@@ -2981,9 +2984,25 @@ static void sysret_edge(void) {
     }
     int st = 0;
     if (c < 0 || waitpid(c, &st, 0) != c) fail("sysret_edge_noncanon", "fork/wait failed");
-    else if (WIFSIGNALED(st)) pass("sysret_edge_noncanon");
-    else fail("sysret_edge_noncanon", "child not killed by a signal (status 0x%x)", st);
-gs:
+    else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) pass("sysret_edge_noncanon");
+    else fail("sysret_edge_noncanon", "child not killed by SIGSEGV (status 0x%x)", st);
+    /* sigreturn with a forged non-canonical RIP in the ucontext: SIGSEGV,
+     * never an iretq #GP in ring 0. */
+    fflush(stdout);
+    c = fork();
+    if (c == 0) {
+        struct sigaction sa; memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = forge_rip_handler; sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, 0);
+        raise(SIGUSR1);
+        _exit(77);   /* must not come back */
+    }
+    st = 0;
+    if (c < 0 || waitpid(c, &st, 0) != c) fail("sigreturn_noncanon", "fork/wait failed");
+    else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) pass("sigreturn_noncanon");
+    else fail("sigreturn_noncanon", "child not killed by SIGSEGV (status 0x%x)", st);
+    /* the parent is unharmed */
+    if (getppid() == want) pass("sysret_edge_after_kill"); else fail("sysret_edge_after_kill", "getppid changed");
     munmap(m, 4096);
 
     /* GS base set by ARCH_SET_GS is intact after syscalls (sysret path). */
@@ -3021,7 +3040,6 @@ int main(int argc, char **argv) {
     }
 #ifdef __x86_64__
     if (argc > 1 && (!strcmp(argv[1], "--sysret-edge") || !strcmp(argv[1], "--sysret-edge-noncanon"))) {
-        sysret_noncanon = !strcmp(argv[1], "--sysret-edge-noncanon");
         setvbuf(stdout, NULL, _IOLBF, 0);
         sysret_edge();
         printf("syscalltest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
