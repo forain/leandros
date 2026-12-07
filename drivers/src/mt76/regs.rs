@@ -16,11 +16,17 @@
 //! the 64 KiB `MT_HIF_REMAP_L1` window (the register at BAR0 0xfe24c selects
 //! which 64 KiB of chip space the window at BAR0 0x40000 shows).
 //!
-//! One deliberate difference from Linux: Linux's table walk accepts
-//! `offset == size` (`ofs > size` continues), so an address one past the end
-//! of a window (for example 0x820e0000, `WF_CFG`, right after the 0x10000
-//! long `WF_WTBLON` window) lands in the wrong window. We use `offset >=
-//! size`, so the next table row (or the L1 window) wins.
+//! The table walk is Linux's, boundary case included: `__mt7921_reg_addr`
+//! skips a row only when `ofs > size`, so an address exactly one past the end
+//! of a window still matches it. For the chip addresses Linux's mt7921 code
+//! uses this is harmless (the next window starts at the matching BAR0 offset),
+//! with six exceptions (0x74040000, 0x7c010000, 0x7c030000, 0x7c070000,
+//! 0x820ce000 and 0x820e0000; the last is `WF_CFG`, directly after the 0x10000
+//! long `WF_WTBLON` window, and resolves to BAR0 0x40000, the L1 window). None
+//! is a register this driver or Linux's mt7921 is known to use, and Linux
+//! works on real hardware, so we do the same rather than guess;
+//! `reg_addr_strict` (the `>=` form) is kept for host tests and for finding
+//! such accesses (a host test pins the list).
 
 use super::bus::Mmio;
 
@@ -210,8 +216,18 @@ pub enum RegAddr {
     Unsupported,
 }
 
-/// `__mt7921_reg_addr` without touching the device.
+/// `__mt7921_reg_addr` without touching the device (Linux's `ofs > size`).
 pub fn reg_addr(addr: u32) -> RegAddr {
+    reg_addr_with(addr, false)
+}
+
+/// The same walk with `ofs >= size` (an address one past a window is not in
+/// it). Not used by the driver; see the module comment.
+pub fn reg_addr_strict(addr: u32) -> RegAddr {
+    reg_addr_with(addr, true)
+}
+
+fn reg_addr_with(addr: u32, strict: bool) -> RegAddr {
     if addr < 0x10_0000 {
         return RegAddr::Bar(addr);
     }
@@ -220,7 +236,7 @@ pub fn reg_addr(addr: u32) -> RegAddr {
             continue;
         }
         let ofs = addr - r.phys;
-        if ofs >= r.size {
+        if ofs > r.size || (strict && ofs == r.size) {
             continue;
         }
         return RegAddr::Bar(r.maps + ofs);

@@ -19,6 +19,9 @@ pub mod mcu;
 #[path = "../../src/mt76/sim.rs"]
 pub mod sim;
 
+#[path = "../../src/mt76/op.rs"]
+pub mod op;
+
 #[path = "../../src/wifi_he.rs"]
 pub mod wifi_he;
 
@@ -45,3 +48,5 @@ mod mcu_tests;
 mod sim_tests;
 #[cfg(test)]
 mod dma_tests;
+#[cfg(test)]
+mod op_tests;

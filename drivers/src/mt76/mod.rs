@@ -4,5 +4,6 @@ pub mod bus;
 pub mod dma;
 pub mod fw;
 pub mod mcu;
+pub mod op;
 pub mod regs;
 pub mod sim;

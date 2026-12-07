@@ -100,8 +100,8 @@ fn remap_table_is_the_linux_one_and_consistent() {
     assert_eq!(FIXED_MAP.len(), 44);
     for r in FIXED_MAP {
         // the first and last byte of every window map inside [maps, maps + size)
-        assert_eq!(reg_addr(r.phys), RegAddr::Bar(r.maps), "{:08x}", r.phys);
-        assert_eq!(reg_addr(r.phys + r.size - 4), RegAddr::Bar(r.maps + r.size - 4));
+        assert_eq!(reg_addr_strict(r.phys), RegAddr::Bar(r.maps), "{:08x}", r.phys);
+        assert_eq!(reg_addr_strict(r.phys + r.size - 4), RegAddr::Bar(r.maps + r.size - 4));
         // BAR windows never overlap each other
         for s in FIXED_MAP {
             if s.phys != r.phys {
@@ -112,11 +112,43 @@ fn remap_table_is_the_linux_one_and_consistent() {
 }
 
 #[test]
-fn remap_one_past_a_window_is_not_swallowed() {
-    // Linux's `ofs > size` lets 0x820e0000 fall into the 0x10000-long WTBLON
-    // window (BAR 0x40000, the L1 window); the table row for WF_CFG must win.
-    assert_eq!(reg_addr(0x820e_0000), RegAddr::Bar(0x20000));
+fn remap_one_past_a_window_follows_linux() {
+    // Linux skips a table row only for `ofs > size`: an address exactly one
+    // past a window still matches it. For 0x820e0000 (WF_CFG, right after the
+    // 0x10000-long WF_WTBLON window) that is BAR0 0x40000, the L1 window.
+    assert_eq!(reg_addr(0x820e_0000), RegAddr::Bar(0x40000));
+    assert_eq!(reg_addr_strict(0x820e_0000), RegAddr::Bar(0x20000));
     assert_eq!(reg_addr(0x820d_ffff), RegAddr::Bar(0x3ffff));
+}
+
+#[test]
+fn remap_boundary_differs_from_strict_only_at_known_addresses() {
+    // The first address past each window: where Linux's walk (`ofs > size`)
+    // and the strict one disagree and the strict one has a real mapping. These
+    // are the only chip addresses where this driver follows Linux into a
+    // neighbouring window or the L1 window instead of the table row below.
+    // None is a register mt7921 uses (checked by hand against regs.rs); if a
+    // new register constant lands on one, this list is where it shows up.
+    let mut got: Vec<u32> = Vec::new();
+    for r in FIXED_MAP {
+        let a = r.phys + r.size;
+        let (l, s) = (reg_addr(a), reg_addr_strict(a));
+        if l != s && s != RegAddr::Unsupported {
+            got.push(a);
+        }
+    }
+    got.sort();
+    assert_eq!(got, vec![0x7404_0000, 0x7c01_0000, 0x7c03_0000, 0x7c07_0000, 0x820c_e000, 0x820e_0000]);
+    // the case lane mtdma found: WF_CFG lands in the L1 window, as in Linux
+    assert_eq!(reg_addr(0x820e_0000), RegAddr::Bar(0x40000));
+    assert_eq!(reg_addr_strict(0x820e_0000), RegAddr::Bar(0x20000));
+    // and no register constant of regs.rs sits on one of them
+    let used = [
+        TOP_LPCR_HOST_BAND0, WFSYS_SW_RST_B_REG, HW_CHIPID, HW_REV, CONN_ON_LPCTL, CONN_ON_MISC, WFDMA_DUMMY_CR, DMASHDL_SW_CONTROL,
+    ];
+    for u in used {
+        assert!(!got.contains(&u), "{u:08x}");
+    }
 }
 
 // ---- ownership, reset, chip id ------------------------------------------------------------------

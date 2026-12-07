@@ -69,6 +69,18 @@ config IWLWIFI
 	select WIFI_STACK
 	default y
 
+config MT7921
+	tristate "MediaTek MT7921K (RZ608) Wi-Fi"
+	depends on PCI
+	select WIFI_STACK
+	default n
+	help
+	  Module only (=y is accepted and ignored: there is no built-in form). Loaded by the PCI alias
+	  14c3:0608 / 14c3:7961. Without mt7921.sim=1 it stays dormant on a real card (identifies it, logs,
+	  touches nothing). mt7921.sim=1 runs the operational-mode bring-up against the in-kernel mock, which
+	  needs the MT7961 firmware files from ports/alpine/firmware.list on the root. Bare-metal bring-up is not
+	  enabled yet (TODO.md, MT7921).
+
 config WIFI_SIM
 	bool "Simulated Wi-Fi device (testing)"
 	depends on VIRTIO_NET=y
