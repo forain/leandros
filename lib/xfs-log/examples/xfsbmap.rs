@@ -331,7 +331,12 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                     free += Alloc::new(&mut xl, &mut tp).agf_get(ag, 52).unwrap() as u64;
                 }
                 xl.trans_cancel(tp).unwrap();
-                let want = free.saturating_sub(300 + 8 * sb.agcount as u64);
+                // Linux refuses to mount (ENOSPC) a filesystem whose AGs have less free space than their
+                // metadata reserve (rmapbt, refcountbt: ~3000 blocks per 256 MiB AG at 4 KiB, which the
+                // writer does not account yet), so the oracle could not replay a crash image taken after
+                // the fill: leave that reserve free on the 4 KiB-block image.
+                let margin = if sb.blocksize >= 4096 { 4000 * sb.agcount as u64 } else { 0 };
+                let want = free.saturating_sub(300 + 8 * sb.agcount as u64 + margin);
                 let r = fs.fallocate(&mut xl, inos[0], 0, want, true);
                 nsp(r, &mut fs, &xl, inos[0], &mut nospace);
             }
