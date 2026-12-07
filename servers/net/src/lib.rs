@@ -6113,7 +6113,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let data = match kdata {
                 Some(d) => d,
                 None => {
-                    let mut data = alloc::vec![0u8; len];
+                    // Not zeroed: ucopy_in fills every byte or the call fails.
+                    let mut data = uninit_vec(len);
                     if len > 0 && !ucopy_in(&mut data, buf_ptr) { return err_reply(-14); }
                     data
                 }
@@ -6826,7 +6827,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     }
                     // Sized to what is queued: a 64 KiB read() of a socket
                     // holding one segment does not zero 64 KiB.
-                    let mut data = alloc::vec![0u8; len.min(socket.recv_queue())];
+                    let mut data = uninit_vec(len.min(socket.recv_queue()));
                     // A reader draining a buffer that was more than half full
                     // reopens the window: have the daemon advertise it now.
                     let pressure = !peek && socket.recv_queue() * 2 >= socket.recv_capacity();
@@ -6941,6 +6942,17 @@ fn wr_user<T: Copy>(p: usize, v: T) -> bool { sched::uaccess::write_user(p, v) }
 
 /// Fault-tolerant copy of a caller buffer (user, or a kernel buffer from an
 /// in-kernel caller) into `dst`; false if it could not all be read.
+/// A `Vec<u8>` of length `n` with unspecified contents, for a buffer that is
+/// overwritten in full before anything reads it (a 128 KiB memset per segment
+/// was a visible share of loopback TCP).
+#[inline]
+pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec::Vec::with_capacity(n);
+    // SAFETY: u8 has no invalid bit patterns; callers fill all n bytes (checked by their length results).
+    unsafe { v.set_len(n); }
+    v
+}
+
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {
     unsafe { sched::uaccess::copy_raw(dst.as_mut_ptr(), src as *const u8, dst.len()) == 0 }
 }

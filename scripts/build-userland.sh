@@ -109,6 +109,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # nettest: same idea (ICMP/UDP/TCP basics, checked against a host kernel).
     echo "[userland] Building nettest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c
+    # ec2bench: TCP/UDP loopback benchmarks shared with the EC2 perf comparison (lane tcpperf).
+    "$CCT" -O2 -s -o "${OUT}/ec2bench" scripts/ec2bench/ec2bench.c -lpthread
     # netlinktest: NETLINK_ROUTE dumps, getifaddrs, if_nameindex, SIOCGIF* (nICEr / Firefox WebRTC ICE gathering).
     echo "[userland] Building netlinktest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/netlinktest" userland/netlinktest/netlinktest.c
