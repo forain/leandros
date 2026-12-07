@@ -74,6 +74,19 @@ impl xfs_core::read::BlockDev for View {
     }
 }
 
+struct OvR {
+    f: File,
+    rec: Option<std::rc::Rc<Recovered>>,
+}
+impl BlockDev for OvR {
+    fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        match &self.rec {
+            Some(r) => r.read(&Raw(&self.f), daddr, buf),
+            None => Raw(&self.f).read(daddr, buf),
+        }
+    }
+}
+
 fn open_sb(f: &File) -> Superblock {
     let mut b = vec![0u8; 4096];
     f.read_at(&mut b, 0).unwrap();
@@ -394,7 +407,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 es.sort();
                 let e = Extent { agno: (fsb >> agblklog) as u32, agbno: (fsb & ((1 << agblklog) - 1)) as u32 + fo, len: fl };
                 set_fork(&mut xl, &mut tp, ino, es, -(fl as i64));
-                Alloc::new(&mut xl, &mut tp).free_extent(&mut d, e, Owner::File { ino, off: off + fo as u64, flags: 0 });
+                Alloc::new(&mut xl, &mut tp).free_extent(&mut d, e, Owner::File { ino, off: off + fo as u64, flags: 0 }).unwrap();
                 last_free = Some((e.agno, e.len));
                 changed = true;
                 if step >= fault_at && !faulted {
@@ -636,7 +649,7 @@ fn enospc(base: &str, seed: u64, cfg: &Cfg) -> Run {
             es.sort();
             set_fork(xl, tp, ino, es, -1);
             let e = Extent { agno: 0, agbno: (fsb & ((1 << sb.agblklog) - 1)) as u32 + 1, len: 1 };
-            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off: off + 1, flags: 0 });
+            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off: off + 1, flags: 0 }).unwrap();
             true
         });
         st.op(|(xl, tp, d, m, no, sb)| {
@@ -726,7 +739,7 @@ fn flags(base: &str, seed: u64, cfg: &Cfg) -> Run {
             es.remove(k);
             set_fork(xl, tp, ino, es, -(e.len as i64));
             let _ = sb;
-            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off, flags: RMAP_UNWRITTEN });
+            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off, flags: RMAP_UNWRITTEN }).unwrap();
             true
         });
     }
@@ -743,7 +756,7 @@ fn flags(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 m.phantoms.remove(&(e.agno, e.agbno, e.len, owner, packed));
                 m.phantoms.insert((e.agno, e.agbno, 1, owner, packed));
                 m.phantoms.insert((e.agno, e.agbno + 2, 1, owner, rmap_pack(off + 2, fl)));
-                Alloc::new(xl, tp).free_extent(d, Extent { agbno: e.agbno + 1, len: 1, ..e }, Owner::File { ino: owner, off: off + 1, flags: fl });
+                Alloc::new(xl, tp).free_extent(d, Extent { agbno: e.agbno + 1, len: 1, ..e }, Owner::File { ino: owner, off: off + 1, flags: fl }).unwrap();
                 true
             });
         }
@@ -752,7 +765,7 @@ fn flags(base: &str, seed: u64, cfg: &Cfg) -> Run {
             st.op(|(xl, tp, d, m, _no, _sb)| {
                 let key = if hole { (x.agno, x.agbno, 1, owner, rmap_pack(po, fl)) } else { (e.agno, e.agbno, e.len, owner, packed) };
                 m.phantoms.remove(&key);
-                Alloc::new(xl, tp).free_extent(d, x, Owner::File { ino: owner, off: po, flags: fl });
+                Alloc::new(xl, tp).free_extent(d, x, Owner::File { ino: owner, off: po, flags: fl }).unwrap();
                 true
             });
         }
@@ -884,6 +897,22 @@ fn main() {
             println!("final events {} commits {}", r.journal.len(), r.snaps.len() - 1);
         }
         Some("freesp") => print_freesp(&a[2]),
+        Some("rmaps") => {
+            // rmaps IMG [replay] [AG]: the rmap records (start len owner packed-offset) of the image, with our replay applied
+            let f = File::open(&a[2]).unwrap();
+            let sb = open_sb(&f);
+            let rec = if a.get(3).map(String::as_str) == Some("replay") { Some(std::rc::Rc::new(recover(&Raw(&f), &sb).expect("our replay"))) } else { None };
+            let dev = OvR { f: f.try_clone().unwrap(), rec };
+            for ag in 0..sb.agcount {
+                if a.get(4).map_or(false, |x| x.parse::<u32>().unwrap() != ag) {
+                    continue;
+                }
+                let v = AgView::read(&dev, &sb, ag).expect("view");
+                for r in &v.rmap {
+                    println!("ag {} start {} len {} owner {} off {:#x}", ag, u32::from_be_bytes(r[0..4].try_into().unwrap()), u32::from_be_bytes(r[4..8].try_into().unwrap()), u64::from_be_bytes(r[8..16].try_into().unwrap()), u64::from_be_bytes(r[16..24].try_into().unwrap()));
+                }
+            }
+        }
         Some("state") => {
             let txt = std::fs::read_to_string(&a[3]).unwrap();
             let mut lines = txt.lines();

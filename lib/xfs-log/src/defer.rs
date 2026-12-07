@@ -164,7 +164,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// A short AGFL is tolerated here: work that frees space must not fail because the AG is out
     /// of it; the freed blocks refill the AGFL afterwards.
-    fn agfl_fix_soft(&mut self, agno: u32) -> Result<()> {
+    pub(crate) fn agfl_fix_soft(&mut self, agno: u32) -> Result<()> {
         match self.agfl_fix(agno) {
             Err(LogError::NoSpace) => Ok(()),
             r => r,

@@ -888,7 +888,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 match self.alloc_in_ag(agno, req) {
                     Ok(Some(e)) => {
                         if let Some((owner, off)) = req.owner.parts() {
-                            d.rmap(RmapOp::Map, e, owner, off);
+                            if off & RMAP_BMBT_BLOCK != 0 {
+                                self.rmap_map(agno, e.agbno, e.len, owner, off)?;
+                            } else {
+                                d.rmap(RmapOp::Map, e, owner, off);
+                            }
                         }
                         return Ok(Some(e));
                     }
@@ -903,11 +907,20 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Free an extent through the deferred-operation queue: an EFI for the free-space change and
     /// an RUI for the rmap record, finished by `finish` in rolled transactions.
-    pub fn free_extent(&mut self, d: &mut Dfops, e: Extent, owner: Owner) {
+    pub fn free_extent(&mut self, d: &mut Dfops, e: Extent, owner: Owner) -> Result<()> {
         d.free(e);
         if let Some((o, off)) = owner.parts() {
-            d.rmap(RmapOp::Unmap, e, o, off);
+            if off & RMAP_BMBT_BLOCK != 0 {
+                // a bmbt-block mapping cannot be carried by an RUI (Linux's recovery drops the flag),
+                // so its record goes in the transaction that logs the EFI
+                self.xl.lock_ag(self.tp, e.agno)?;
+                self.agfl_fix_soft(e.agno)?;
+                self.rmap_unmap(e.agno, e.agbno, e.len, o, off)?;
+            } else {
+                d.rmap(RmapOp::Unmap, e, o, off);
+            }
         }
+        Ok(())
     }
 
     // ---- reverse mappings ----

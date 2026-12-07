@@ -66,7 +66,7 @@ fn alloc_and_free_many_extents_restores_the_free_space() {
         let mut d = Dfops::new();
         for (i, (e, ino, off)) in got.iter().enumerate() {
             if i % 2 == pass {
-                Alloc::new(&mut xl, &mut tp).free_extent(&mut d, *e, Owner::File { ino: *ino, off: *off, flags: 0 });
+                Alloc::new(&mut xl, &mut tp).free_extent(&mut d, *e, Owner::File { ino: *ino, off: *off, flags: 0 }).unwrap();
             }
         }
         Alloc::new(&mut xl, &mut tp).finish(&mut d).unwrap();
@@ -145,7 +145,7 @@ fn intents_and_cancel_items_reach_the_log() {
     let mut tp = xl.trans_alloc(262144).unwrap();
     let mut d = Dfops::new();
     for (e, off) in &got {
-        Alloc::new(&mut xl, &mut tp).free_extent(&mut d, *e, Owner::File { ino: 31, off: *off, flags: 0 });
+        Alloc::new(&mut xl, &mut tp).free_extent(&mut d, *e, Owner::File { ino: 31, off: *off, flags: 0 }).unwrap();
     }
     d.force_after_intents = true;
     Alloc::new(&mut xl, &mut tp).finish(&mut d).unwrap();
