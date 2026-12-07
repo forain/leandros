@@ -50,7 +50,7 @@ Writing `rmtp` is not a nicety: `std::thread::sleep` passes the *same* timespec 
 
 `timer_create`/`timer_settime`/`timer_gettime`/`timer_delete`/`timer_getoverrun`, `setitimer`/`getitimer` and `alarm` are backed by a per-process timer table in [servers/tty/src/lib.rs](../../servers/tty/src/lib.rs) (`TIMER_TABLES`, keyed by TGID, `MAX_TIMERS` = 8 per process, one table per process up to `MAX_PROCESSES`).
 
-- **Handle encoding** — `timer_t` values are handed out as `slot + 1`, never the bare index, since a raw `0` cast to a pointer is indistinguishable from `NULL` and relibc rejects a `NULL` `timer_t` with `EFAULT`.
+- **Handle encoding** — `timer_t` values are handed out as `slot + 1`, never the bare index, since a raw `0` cast to a pointer is indistinguishable from `NULL` and musl rejects a `NULL` `timer_t` with `EFAULT`.
 - **Nanoseconds, never ticks** — `it_value`/`it_interval` are kept in ns against `monotonic_ns()`. With 100 Hz ticks a 5 ms `it_value` floored to 0 ticks and silently *disarmed* the timer, and sub-tick remainders fired early. Invalid fields are `EINVAL`.
 - **Overrun accounting** — a timer descheduled across more than one period has its deadline caught up in a single step; the skipped periods accumulate in a per-timer counter read (and reset) by `timer_getoverrun()`. An expiry that coalesces into an instance of the signal still pending in the group also counts as an overrun.
 - **`alarm()`/`setitimer(ITIMER_REAL)`** share one reserved, idempotently re-armed slot (slot 0) rather than allocating a fresh one per call, so repeated use cannot exhaust the table. `ITIMER_VIRTUAL` and `ITIMER_PROF` are accepted and do nothing.

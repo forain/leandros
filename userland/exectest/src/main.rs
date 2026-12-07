@@ -27,7 +27,7 @@
 //!     redirect, `/dev/console` while stdin is redirected, and the same
 //!     shapes feeding a pipeline. Each on tmpfs (/tmp) and f2fs (/home, the home volume).
 //!
-//! Shape as sigtest2: relibc_start_v1 entry, "<name>: PASS"/"<name>: FAIL at
+//! Shape as sigtest2: musl crt1 -> main entry, "<name>: PASS"/"<name>: FAIL at
 //! step N" per check, "EXECTEST: PASS"/"EXECTEST: FAIL <n>" summary, exit
 //! code = failure count.
 

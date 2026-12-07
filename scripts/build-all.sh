@@ -902,7 +902,7 @@ build_brush() {
 
 # Function to build spawnwedge — the musl thread/fork lock-handoff regression
 # test (userland/spawnwedge). It cannot live in the userland workspace: that
-# builds relibc-linked no_std binaries, and this test must run musl's own
+# builds musl-linked no_std binaries, and this test must run musl's own
 # pthread_create/fork/pthread_exit protocol, so it is a std/musl crate with
 # its own build.sh, in the mold of ports/mkfs-fat. In-tree Rust, so a failure
 # is fatal.

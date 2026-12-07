@@ -3,22 +3,22 @@
 //! (process-group) reaping, and the WIFSIGNALED/WIFEXITED split in the
 //! packed wait status.
 //!
-//! Modeled on forktest (fork()/waitpid() through real relibc, plain exit
+//! Modeled on forktest (fork()/waitpid() through real musl, plain exit
 //! codes as the parent/child synchronization signal) and exercises the
 //! wait4-specific surface forktest doesn't: WNOHANG polling loops, blocking
 //! wait4(-1, ...), the ECHILD boundary, and wait4(-pgid, ...) after
 //! setpgid().
 //!
-//! relibc does not export a standalone wait4(); its waitpid(pid, stat_loc,
-//! options) issues the WAIT4 syscall directly (see relibc's
+//! the libc does not export a standalone wait4(); its waitpid(pid, stat_loc,
+//! options) issues the WAIT4 syscall directly (see musl's
 //! header/sys_wait/mod.rs and platform/linux/mod.rs), including support for
 //! pid < -1 meaning "any child whose process group equals |pid|" — exactly
 //! wait4's negative-pid contract, and pid == -1 meaning "any child" — so
 //! every "wait4(...)" call this suite's spec calls for is made through
-//! relibc's waitpid(), which issues the identical syscall under a POSIX
+//! musl's waitpid(), which issues the identical syscall under a POSIX
 //! name (no rusage out-param, which nothing here needs).
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest/
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest/
 //! polltest/forktest/racetest) so TLS is set up — errno and the allocator
 //! both need it.
 //!
@@ -112,7 +112,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_normal_exit_not_signalled() { failures += 1; failed_cases[6] = true; }
     if !test_segfault_reports_sigsegv() { failures += 1; failed_cases[7] = true; }
     if !test_bad_opcode_reports_sigill() { failures += 1; failed_cases[8] = true; }
-    if !test_relibc_waitid_getcpu() { failures += 1; failed_cases[9] = true; }
+    if !test_musl_waitid_getcpu() { failures += 1; failed_cases[9] = true; }
 
     puts(b"--- waittest done ---\n\0".as_ptr());
 
@@ -388,9 +388,9 @@ unsafe fn test_bad_opcode_reports_sigill() -> bool {
     faulted_with(b"bad_opcode_reports_sigill\0", SIGILL, bad_opcode)
 }
 
-// relibc wrappers: waitid(P_PID, WEXITED), sched_getcpu, sched_setaffinity /
+// musl wrappers: waitid(P_PID, WEXITED), sched_getcpu, sched_setaffinity /
 // sched_getaffinity (the child pins itself to CPU 0 and must then report 0).
-unsafe fn test_relibc_waitid_getcpu() -> bool {
+unsafe fn test_musl_waitid_getcpu() -> bool {
     let cpu = sched_getcpu();
     let mut all: u64 = 0;
     let ga = sched_getaffinity(0, 8, &mut all as *mut u64 as *mut c_void);
@@ -412,5 +412,5 @@ unsafe fn test_relibc_waitid_getcpu() -> bool {
     let status = i32::from_ne_bytes([si[24], si[25], si[26], si[27]]);
     let ok = cpu >= 0 && ga == 0 && all != 0 && pid > 0 && r == 0
         && signo == 17 && code == 1 && spid == pid && status == 7;
-    report(b"relibc_waitid_getcpu\0", ok)
+    report(b"musl_waitid_getcpu\0", ok)
 }

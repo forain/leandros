@@ -115,7 +115,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { _exit(134); }
 }
 
-// ── Raw syscalls (calls relibc may not export) ───────────────────────────────
+// ── Raw syscalls (calls musl may not export) ───────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn sys(n: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {

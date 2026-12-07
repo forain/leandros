@@ -4,8 +4,8 @@
 //! epoll fds in their own number ranges above it. It is now one growable,
 //! per-process namespace bounded by RLIMIT_NOFILE (soft 1024, hard 524288,
 //! /proc/sys/fs/nr_open 1048576). Every case here runs on raw syscalls so it
-//! tests the kernel, not a libc's emulation of it — except `relibc_poll_*`,
-//! which goes through relibc's poll() (built on epoll) on purpose.
+//! tests the kernel, not a libc's emulation of it — except `musl_poll_*`,
+//! which goes through musl's poll() (built on epoll) on purpose.
 //!
 //! `fdmaxtest` runs every case and exits with the number of failures.
 //! `fdmaxtest bench` prints per-syscall costs for a few hot fd paths, with a
@@ -222,7 +222,7 @@ unsafe fn t_limits() {
     let txt_ok = n > 0 && b[..n as usize].starts_with(b"1048576");
     if !txt_ok { puts(b"  /proc/sys/fs/nr_open: read "); puti(n); puts(b"\n"); }
     ok &= txt_ok;
-    // libc's view of the same limit (relibc `leandros/fdlimits` branch).
+    // libc's view of the same limit (musl `leandros/fdlimits` branch).
     ok &= expect(b"getdtablesize()", getdtablesize() as isize, cur as isize);
     ok &= expect(b"sysconf(_SC_OPEN_MAX)", sysconf(4 /* _SC_OPEN_MAX */) as isize, cur as isize);
     report(b"limits_default_and_nr_open", ok);
@@ -399,7 +399,7 @@ unsafe fn t_close_range() {
     report(b"close_range_all_kinds", ok);
 }
 
-/// 500 pipes (1000 fds): readiness through ppoll, relibc poll(), epoll and
+/// 500 pipes (1000 fds): readiness through ppoll, musl poll(), epoll and
 /// select reports exactly the pipes that hold data.
 unsafe fn t_500_pipes_poll() {
     closefrom(3);
@@ -422,13 +422,13 @@ unsafe fn t_500_pipes_poll() {
         if ready != (i % 7 == 0) { ok &= expect(b"ppoll pipe index", i as isize, -1); break; }
     }
     for e in p.iter_mut() { e.revents = 0; }
-    // relibc's poll() over all 500 pollfds reports every ready one (needs the
-    // relibc `leandros/fdlimits` branch: poll used to stop at 32 events).
+    // musl's poll() over all 500 pollfds reports every ready one (needs the
+    // musl `leandros/fdlimits` branch: poll used to stop at 32 events).
     let n2 = poll(p.as_mut_ptr(), 500, 0) as isize;
-    ok &= expect(b"relibc poll ready count", n2, want);
+    ok &= expect(b"musl poll ready count", n2, want);
     for i in 0..500 {
         let ready = p[i].revents & POLLIN != 0;
-        if ready != (i % 7 == 0) { ok &= expect(b"relibc poll pipe index", i as isize, -1); break; }
+        if ready != (i % 7 == 0) { ok &= expect(b"musl poll pipe index", i as isize, -1); break; }
     }
     // POLLNVAL for a closed number in the middle of a big set.
     let mut bad = [PollFd { fd: 999_999, events: POLLIN, revents: 0 }];

@@ -172,7 +172,7 @@ impl ExitStatus {
 
     /// The POSIX packed wait status written through `wait4`'s `status` pointer.
     ///
-    /// musl/Linux layout (relibc's `<sys/wait.h>` macros are the consumers):
+    /// musl/Linux layout (musl's `<sys/wait.h>` macros are the consumers):
     /// a normal termination is `(code & 0xff) << 8` with the low 7 bits zero,
     /// and a signal death puts `signo` in those low 7 bits — so
     /// `WIFEXITED(s)` is `(s & 0x7f) == 0` and `WIFSIGNALED(s)` is

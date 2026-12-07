@@ -9,6 +9,6 @@ name = "sigtest2"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc: links directly against librelibc.a like sigtest, because
-# sigaction()/sigsetjmp()/pthread_create()/waitpid() need relibc's real TLS
-# and the SA_RESTORER trampoline that relibc_start_v1 sets up.
+# No leandros-libc: links directly against static musl (userland/muslrt) like sigtest, because
+# sigaction()/sigsetjmp()/pthread_create()/waitpid() need musl's real TLS
+# and the SA_RESTORER trampoline that musl crt1 -> main sets up.

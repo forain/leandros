@@ -77,7 +77,7 @@ pub fn nice_to_weight(nice: i8) -> u32 {
 /// Per-signal disposition. `sys_sigaction` (`sched/src/signal.rs`) reads/
 /// writes this directly via `core::ptr::read`/`write` against whatever the
 /// caller passed as `struct sigaction*`, so the field order here must match
-/// the real POSIX/relibc/Linux layout byte-for-byte, not just by name.
+/// the real POSIX/musl/Linux layout byte-for-byte, not just by name.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct SigAction {
@@ -91,7 +91,7 @@ pub struct SigAction {
     /// 0 = use the kernel's built-in trampoline page. aarch64 delivery
     /// ignores this field (the kernel always returns through
     /// `SIGRET_TRAMPOLINE_VA`, matching Linux-aarch64), but it is preserved
-    /// byte-for-byte so `sigaction(oldact)` round-trips relibc's struct.
+    /// byte-for-byte so `sigaction(oldact)` round-trips musl's struct.
     pub restorer: usize,
 
     /// Signal mask to apply during handler execution.

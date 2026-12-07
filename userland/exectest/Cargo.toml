@@ -9,5 +9,5 @@ name = "exectest"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc: links directly against librelibc.a like sigtest2, for
+# No leandros-libc: links directly against static musl (userland/muslrt) like sigtest2, for
 # fork()/waitpid()/sigaction() with real TLS and the SA_RESTORER trampoline.

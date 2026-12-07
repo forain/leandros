@@ -2723,7 +2723,7 @@ static void faccessat_legacy_a3(void) {
 
 /* L10.8: Linux-visible process facts: AT_HWCAP, uname release, the stored
  * per-thread affinity mask (round trip + fork inheritance), getsid on a
- * zombie. Raw syscalls for affinity: relibc has no wrappers. */
+ * zombie. Raw syscalls for affinity: the libc had no wrappers. */
 #include <sys/auxv.h>
 #include <sys/utsname.h>
 #ifndef AT_HWCAP
@@ -2770,7 +2770,7 @@ static void linux_compat_facts(void) {
     if (z < 0) { fail("getsid_zombie", "fork errno=%d\n", errno); return; }
     siginfo_t si;
     memset(&si, 0, sizeof si);
-    /* Raw waitid: relibc's wrapper does not honor WNOWAIT. */
+    /* Raw waitid: the old libc wrapper did not honor WNOWAIT. */
     long wr = syscall(SYS_waitid, P_PID, z, &si, WEXITED | WNOWAIT, NULL);
     if (wr != 0) { printf("  waitid(WNOWAIT) r=%ld errno=%d\n", wr, errno); usleep(300000); }
     pid_t zs = getsid(z), me = getsid(0);
@@ -2851,7 +2851,7 @@ static void kaddr_sendmsg(void) {
         struct iovec v = { (void *)kaddrs[i], 64 };
         struct msghdr m = { 0 }; m.msg_iov = &v; m.msg_iovlen = 1;
         errno = 0;
-        ssize_t r = syscall(SYS_sendmsg, sv[0], &m, MSG_DONTWAIT); /* raw: relibc gathers iovs in user space */
+        ssize_t r = syscall(SYS_sendmsg, sv[0], &m, MSG_DONTWAIT); /* raw: the old libc gathered iovs in user space */
         if (!(r < 0 && errno == EFAULT)) {
             fail(n, "iov_base=%#lx r=%zd errno=%s (want EFAULT)", kaddrs[i], r, strerror(errno)); ok = 0;
         }
@@ -2861,7 +2861,7 @@ static void kaddr_sendmsg(void) {
         struct msghdr m = { 0 }; m.msg_iov = &v; m.msg_iovlen = 1;
         m.msg_control = (void *)kaddrs[i]; m.msg_controllen = 64;
         errno = 0;
-        ssize_t r = syscall(SYS_sendmsg, sv[0], &m, MSG_DONTWAIT); /* raw: relibc gathers iovs in user space */
+        ssize_t r = syscall(SYS_sendmsg, sv[0], &m, MSG_DONTWAIT); /* raw: the old libc gathered iovs in user space */
         if (!(r < 0 && errno == EFAULT)) {
             fail("kaddr_sendmsg_control", "msg_control=%#lx r=%zd errno=%s (want EFAULT)", kaddrs[i], r, strerror(errno)); ok = 0;
         }

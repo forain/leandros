@@ -1,6 +1,6 @@
 //! leandros-libc — minimal C runtime for Leandros user-space programs.
 //!
-//! Provides the symbols that relibc (Stage 2) will eventually supply.
+//! Provides the symbols that a C library would otherwise supply.
 //! Every function makes raw Linux-ABI syscalls (SVC #0 on AArch64) using
 //! the same syscall numbers Leandros's kernel already implements.
 //!

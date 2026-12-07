@@ -30,7 +30,7 @@
 //!      lock were wrong, and the multi-process storm exercises fault
 //!      storms concurrent with fork/munmap shootdowns.
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest/
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest/
 //! polltest/forktest) so TLS is set up.  Each check prints "<name>: PASS"
 //! or "<name>: FAIL"; `race_main` returns the number of failures.
 
@@ -152,7 +152,7 @@ unsafe fn ipc_recv(port: u32, msg: &mut Message) -> isize {
     syscall2(SYS_IPC_RECV, port as usize, msg as *mut Message as usize)
 }
 
-// ── libc externs (relibc) ────────────────────────────────────────────────────
+// ── libc externs (musl) ────────────────────────────────────────────────────
 
 extern "C" {
 

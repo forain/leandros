@@ -14,7 +14,7 @@
 //! promptly on the edge" (elapsed ~= stimulus delay). PASS if the wait
 //! returned events at ~STIMULUS_MS; FAIL if it slept the whole WINDOW.
 //!
-//! Initializes via relibc_start_v1 (TLS) exactly like epolltest/pthreadtest.
+//! Initializes via musl crt1 -> main (TLS) exactly like epolltest/pthreadtest.
 //! Each check prints "<name>: PASS" / "<name>: FAIL (...)"; wake_main returns
 //! the failure count and prints a final SUMMARY line.
 
@@ -373,7 +373,7 @@ unsafe fn test_xthread_futex_timed_wake() -> bool {
 
 // ── 2c. FUTEX_WAIT_BITSET takes an ABSOLUTE deadline ───────────────────────
 //    Rust std's `futex_wait` (under every Condvar::wait_timeout /
-//    thread::park_timeout / mpsc::recv_timeout) and relibc's Pal::futex_wait
+//    thread::park_timeout / mpsc::recv_timeout) and musl's Pal::futex_wait
 //    both issue FUTEX_WAIT_BITSET with `now + timeout` on CLOCK_MONOTONIC, as
 //    Linux defines it. A kernel that reads that timespec as a RELATIVE interval
 //    sleeps for "uptime + timeout": invisible in the first seconds after boot,
@@ -431,10 +431,10 @@ unsafe fn test_futex_bitset_abs_deadline() -> bool {
 unsafe fn test_xthread_pipe_level() -> bool {
     let name = b"xthread_pipe_level";
     let mut fds = [0i32; 2];
-    // pipe2 via raw is avoided; use socketpair-free pipe through relibc? relibc
+    // pipe2 via raw is avoided; use socketpair-free pipe through musl? musl
     // pipe2 is a C fn but not imported — use the raw pipe2 syscall number is
     // arch-specific; instead reuse eventfd-style path with a UNIX socketpair in
-    // test 4. For the pipe, use the standard pipe2 relibc symbol.
+    // test 4. For the pipe, use the standard pipe2 musl symbol.
     extern "C" { fn pipe2(fildes: *mut c_int, flags: c_int) -> c_int; }
     if pipe2(fds.as_mut_ptr(), 0) != 0 { return report(name, false, 0); }
     let (rfd, wfd) = (fds[0], fds[1]);
@@ -594,7 +594,7 @@ unsafe fn connect_abstract(tag: &[u8]) -> c_int {
 // accept() on LeandrOS is non-blocking at the syscall layer (returns EAGAIN
 // when no connect is pending); the listener's "blocking" semantics are a
 // userspace retry. Retry accept for up to ~1.5s so the connector thread has
-// landed its connect, mirroring how relibc/tokio drive accept.
+// landed its connect, mirroring how musl/tokio drive accept.
 unsafe fn accept_retry(sfd: c_int, flags: c_long) -> c_int {
     let nr_accept = if flags == 0 { nr::ACCEPT } else { nr::ACCEPT4 };
     let mut tries = 0;
