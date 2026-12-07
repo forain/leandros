@@ -21,16 +21,23 @@ logstate() { # clean / dirty from the log header state; anything else is corrupt
 tree() { # tree IMG OUT  (ro mount; works for clean logs, or use -o norecovery for dirty)
   local m; m="$(mktemp -d "${TMPDIR:-/tmp}/xfsmnt.XXXXXX")"
   sudo mount -o loop,ro,norecovery,noatime "$1" "$m" || xfs_die "ro mount failed"
-  ( cd "$m" && sudo find . -mindepth 1 -printf '%p\t%y\t%m\t%U:%G\t%s\t%n\t%T@\n' | LC_ALL=C sort > "$2/tree.txt"
-    sudo find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sudo sha256sum > "$2/hashes.txt"
-    sudo getfattr -h -R -d -m - -e hex --absolute-names . 2>/dev/null | LC_ALL=C sort > "$2/xattrs.txt" || true
-    sudo find . -type l -printf '%p -> %l\n' | LC_ALL=C sort > "$2/symlinks.txt"
+  # the whole walk runs as root in one shell: a crash/recovery image may legitimately leave the root
+  # directory mode unreadable for the unprivileged user (xfstrans chmods random inodes, root included),
+  # and a failed cd must never let the walk run in the caller's directory
+  sudo MNT="$m" OUT="$2" bash -s <<'WALK'
+  cd "$MNT" || exit 1
+  find . -mindepth 1 -printf '%p\t%y\t%m\t%U:%G\t%s\t%n\t%T@\n' | LC_ALL=C sort > "$OUT/tree.txt"
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > "$OUT/hashes.txt"
+    getfattr -h -R -d -m - -e hex --absolute-names . 2>/dev/null | LC_ALL=C sort > "$OUT/xattrs.txt" || true
+    find . -type l -printf '%p -> %l\n' | LC_ALL=C sort > "$OUT/symlinks.txt"
     # parent pointers as Linux reports them (xfs_io parent): every multi-link file, every
     # 25th path of the rest. path <TAB> parent-ino:parent-gen:name
-    { sudo find . -type f -links +1 -print; sudo find . -mindepth 1 ! -type l -print | awk 'NR%25==0'; } | LC_ALL=C sort -u |
+    { find . -type f -links +1 -print; find . -mindepth 1 ! -type l -print | awk 'NR%25==0'; } | LC_ALL=C sort -u |
       while IFS= read -r p; do
-        sudo xfs_io -r -c parent "$p" 2>/dev/null | awk -v p="$p" '/^p_ino/{i=$3} /^p_gen/{g=$3} /^p_name /{sub(/^p_name *= *"/,""); sub(/"$/,""); print p "\t" i ":" g ":" $0}'
-      done | LC_ALL=C sort > "$2/pptrs.txt" )
+        xfs_io -r -c parent "$p" 2>/dev/null | awk -v p="$p" '/^p_ino/{i=$3} /^p_gen/{g=$3} /^p_name /{sub(/^p_name *= *"/,""); sub(/"$/,""); print p "\t" i ":" g ":" $0}'
+      done | LC_ALL=C sort > "$OUT/pptrs.txt"
+  chown "$SUDO_UID:$SUDO_GID" "$OUT"/tree.txt "$OUT"/hashes.txt "$OUT"/xattrs.txt "$OUT"/symlinks.txt "$OUT"/pptrs.txt
+WALK
   sudo umount "$m"; rmdir "$m"
 }
 

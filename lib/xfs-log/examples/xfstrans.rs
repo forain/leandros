@@ -328,7 +328,8 @@ fn workload(base: &str, seed: u64, unmount: bool, fail: Option<usize>) -> Run {
         if r < 8 {
             // lap: big transactions (500..1500 inodes) burn the 64 MiB log in a few hundred checkpoints
             let n = if scen == "lap" { 500 + rng.below(1000) } else { 1 + rng.below(3) };
-            let mut tp = xl.trans_alloc(1024).expect("alloc");
+            // reserve honestly: every inode item logs its item headers + the 176-byte core (~250 bytes)
+            let mut tp = xl.trans_alloc(1024 + 272 * n as u32).expect("alloc");
             for _ in 0..n {
                 let ino = inos[rng.below(inos.len() as u64) as usize];
                 clock += 1 + rng.below(50) as i64;

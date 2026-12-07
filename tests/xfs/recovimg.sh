@@ -2,7 +2,7 @@
 # recovimg.sh OUTDIR -- the dirty-log image set of the xfsrecov suite (gate G2) with Linux's
 # recovered result for each as the oracle (OUTDIR/oracle-NAME/{tree,hashes,symlinks,xattrs}.txt).
 #   xdirty-1..3  copies of the factory's dirty images (factory.sh), when present
-#   xcr-1..3     crash images of the lib/xfs-log writer (xfstrans-test.sh generator): clean xs base,
+#   xcr-1..6     crash images of the lib/xfs-log writer (xfstrans-test.sh generator): clean xs base,
 #                crash at a journal event with the volatile-cache model (dropped/torn writes)
 #   xd2-1..4     dirty2.sh profiles (log wrap, big logbsize, intents, shutdown flavours)
 # Own image files only (guarded); sudo only for loop mounts of COPIES (oracle.sh replay).
