@@ -175,3 +175,17 @@ whether a device has a volatile cache at all.
   (unmap before free, in the work transaction and in the intents' log order); the AGFL window needs
   hysteresis (tree levels flip at the leaf boundary).
 
+
+## Matrix baseline and rmap flags (lane xfscmp)
+- Crash bases are in the state Linux leaves after one mount. A pristine mkfs image has the quota inode numbers 0; the first
+  mount rewrites them to NULLFSINO and logs the sb again, so replay cases on a fresh image showed `FAIL-cmp` (sector 0, bytes
+  160..175 and 232..235 besides the sb LSN/CRC). `xfstrans-test.sh` copies `xs.img` to `$W/xs.base.img` and runs
+  `xfs_normalize_img` (lib.sh: guarded loop mount + umount of that copy). Check a suspicious baseline with
+  `xfs_db -r -c 'sb 0' -c 'p uquotino' IMG` (0 = pristine, null = normalised).
+- Scenario lists are de-duplicated (equal lines raced on the same image files) and the alloc matrix runs with its own
+  `OUT` (it used to truncate the trans matrix results).
+- bmbt-block rmap records (flags BMBT) are never carried by an RUI: Linux's recovery drops the bit (trace events
+  `xfs_rmap_deferred`/`xfs_rmap_lookup_le_range_result` show `data ... flags 0`) and its unmap hits another record or none
+  (`rm_startblock > bno || ...` corruption, mount refused). Their map/unmap runs directly in the allocating / EFI-logging
+  transaction. Attr-fork and unwritten flags survive the RUI round trip (checked by `flags`).
+- `xfsalloc rmaps IMG [replay [AG]]` lists the rmap records (our replay applied with `replay`).
