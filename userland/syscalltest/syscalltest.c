@@ -2929,6 +2929,65 @@ static void affinity_placement(void) {
     close(pfd[1]); close(rfd[0]);
 }
 
+#ifdef __x86_64__
+/* x86exit: the syscall exit takes sysretq only for a canonical user RIP. A
+ * SYSCALL whose next instruction lies on the non-canonical side of the user
+ * address space leaves a non-canonical RCX; SYSRET to it would #GP in ring 0.
+ *   sysret_edge_canon   code ending at the last canonical byte (RIP after the
+ *                       syscall = 0x7fffffffffff): returns the right value
+ *   sysret_edge_noncanon  `syscall` as the last two canonical bytes (RIP after
+ *                       = 0x800000000000): the process dies by a signal, the
+ *                       kernel and its siblings keep running
+ *   gs_base_syscall     ARCH_SET_GS survives syscalls (exit path rewrites GS) */
+static void sysret_edge(void) {
+    const char *n = "sysret_edge";
+    const unsigned long top = 0x00007ffffffff000UL;
+    void *m = mmap((void *)top, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (m != (void *)top) { skip(n, "cannot map the last canonical user page"); return; }
+    /* mov eax, 110 (getppid); syscall; ret  — ret is the very last byte. */
+    static const unsigned char canon[] = { 0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05, 0xc3 };
+    unsigned char *code = (unsigned char *)(top + 4096 - sizeof canon);
+    memcpy(code, canon, sizeof canon);
+    long (*f)(void) = (long (*)(void))(void *)code;
+    long want = getppid();
+    int ok = 1;
+    for (int i = 0; i < 1000; i++) if (f() != want) { ok = 0; break; }
+    if (ok) pass("sysret_edge_canon"); else fail("sysret_edge_canon", "ret != getppid()");
+
+    /* last two bytes: 0f 05 (syscall); the next RIP is non-canonical */
+    unsigned char *nc = (unsigned char *)(top + 4096 - 2);
+    nc[0] = 0x0f; nc[1] = 0x05;
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        long r = 110;
+        __asm__ volatile("call *%1" : "+a"(r) : "r"(nc) : "rcx", "r11", "memory", "cc");
+        _exit(77);   /* must not come back */
+    }
+    int st = 0;
+    if (c < 0 || waitpid(c, &st, 0) != c) fail("sysret_edge_noncanon", "fork/wait failed");
+    else if (WIFSIGNALED(st)) pass("sysret_edge_noncanon");
+    else fail("sysret_edge_noncanon", "child not killed by a signal (status 0x%x)", st);
+    munmap(m, 4096);
+
+    /* GS base set by ARCH_SET_GS is intact after syscalls (sysret path). */
+    static unsigned long gsbuf[2] = { 0x1122334455667788UL, 0 };
+    if (syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, (unsigned long)gsbuf) != 0) {
+        skip("gs_base_syscall", "ARCH_SET_GS unsupported");
+        return;
+    }
+    unsigned long v = 0; ok = 1;
+    for (int i = 0; i < 1000; i++) {
+        syscall(SYS_getppid);
+        __asm__ volatile("mov %%gs:0, %0" : "=r"(v));
+        if (v != gsbuf[0]) { ok = 0; break; }
+    }
+    syscall(SYS_arch_prctl, 0x1001, 0UL);
+    if (ok) pass("gs_base_syscall"); else fail("gs_base_syscall", "gs:0 = %#lx", v);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--null-bench")) {
         /* --null-bench [iters] [rounds]: getppid() ns/call, median of the rounds. */
@@ -2945,6 +3004,14 @@ int main(int argc, char **argv) {
         printf("null-bench: getppid %.0f ns/call (median of %d, min %.0f max %.0f)\n", r[rounds/2], rounds, r[0], r[rounds-1]);
         return 0;
     }
+#ifdef __x86_64__
+    if (argc > 1 && !strcmp(argv[1], "--sysret-edge")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        sysret_edge();
+        printf("syscalltest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
+        return nfail ? 1 : 0;
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--rseq-exec-check")) return rseq_exec_check();
     if (argc > 1 && !strcmp(argv[1], "--exec-count-check")) return exec_count_check(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--comm-check")) return comm_check();
@@ -3060,6 +3127,9 @@ int main(int argc, char **argv) {
     linux_compat_facts();
     affinity_placement();
     kaddr_efault();
+#ifdef __x86_64__
+    sysret_edge();
+#endif
 
     printf("syscalltest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail > 100 ? 100 : nfail;
