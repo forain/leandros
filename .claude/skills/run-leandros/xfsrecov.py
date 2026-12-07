@@ -206,11 +206,11 @@ def main():
         for attempt in range(3):
             rc, out = drv("run", "echo guest-is-alive-ok", "120", timeout=200)
             if re.search(r"^guest-is-alive-ok\s*$", kclean(out), re.M):
-                c1, c2 = dmesg_count("[p]anicked at"), dmesg_count("KERNEL [P]ANIC")
+                c1, c2 = dmesg_count("[p]anicked"), dmesg_count("[P]ANIC")
                 good = c1 == 0 and c2 == 0
                 print(f"panic line counts: 'panicked at' {c1}, 'KERNEL PANIC' {c2}")
                 if not good:
-                    print(drv("run", "dmesg | grep -e '[p]anicked at' -e 'KERNEL [P]ANIC' | tail -5", "60", timeout=120)[1][-1200:])
+                    print(drv("run", "dmesg | grep -e '[p]anicked' -e '[P]ANIC' | tail -5", "60", timeout=120)[1][-1200:])
                 break
             print(f"alive check attempt {attempt + 1}: no answer: {kclean(out).strip()[-120:]!r}")
             try:
