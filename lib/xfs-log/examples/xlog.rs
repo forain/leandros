@@ -153,6 +153,37 @@ fn inode_equiv(sb: &Superblock, ours: &[u8], theirs: &[u8]) -> bool {
     true
 }
 
+/// True when a refcount btree leaf of the recovered image holds a CoW staging record (start block
+/// with the high bit set): Linux frees those at every mount of a reflink filesystem. Scans the
+/// whole data device through the overlay for leaf blocks ("R3FC", level 0); a stale freed block
+/// can only make this true, which at worst allows -x on an image that did not need it.
+fn cow_staging(d: &FileDev, rec: &Recovered, sb: &Superblock) -> bool {
+    let bpb = sb.blocksize as usize / 512;
+    let total = sb.dblocks * bpb as u64;
+    let step = 2048u64;
+    let mut buf = vec![0u8; step as usize * 512];
+    let mut s0 = 0u64;
+    while s0 < total {
+        let n = step.min(total - s0) as usize;
+        if rec.read(d, s0, &mut buf[..n * 512]).is_err() {
+            return false;
+        }
+        for blk in buf[..n * 512].chunks(sb.blocksize as usize) {
+            if blk.len() == sb.blocksize as usize && &blk[0..4] == b"R3FC" && u16::from_be_bytes([blk[4], blk[5]]) == 0 {
+                let nr = u16::from_be_bytes([blk[6], blk[7]]) as usize;
+                for k in 0..nr.min((blk.len() - 56) / 12) {
+                    let o = 56 + 12 * k;
+                    if blk[o] & 0x80 != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        s0 += n as u64;
+    }
+    false
+}
+
 fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
     let (d, sb) = open(p);
     let (rf, _) = open(r);
@@ -165,10 +196,12 @@ fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
     };
     let unl = rec.unlinked_buckets(&d, &sb).unwrap_or(99);
     // -x ignores the AG headers, AG btrees and inode sectors. Linux rewrites those only when the
-    // mount does more than replay the log: it frees unlinked inodes (AGI buckets) or finishes
-    // intents (EFI/RUI/CUI/BUI/XMI/ATTRI, CoW staging). Without one of them the flag is refused.
-    if lenient && unl == 0 && rec.pending.is_empty() {
-        println!("RESULT -x not justified: no unlinked inodes and no pending intents (strict comparison required)");
+    // mount does more than replay the log: it frees unlinked inodes (AGI buckets), finishes
+    // intents (EFI/RUI/CUI/BUI/XMI/ATTRI) or frees CoW staging extents left in the refcount btree
+    // (every mount of a reflink filesystem does). Without one of them the flag is refused.
+    let cow = cow_staging(&d, &rec, &sb);
+    if lenient && unl == 0 && rec.pending.is_empty() && !cow {
+        println!("RESULT -x not justified: no unlinked inodes, no pending intents, no CoW staging records (strict comparison required)");
         return 4;
     }
     let (mut bad, mut ok, mut exempt, mut omit) = (0, 0, 0, 0);
@@ -178,7 +211,14 @@ fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
         let mut blk = [0u8; 8];
         let _ = rf.read(sec & !7, &mut blk);
         let m = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
-        matches!(&m.to_be_bytes(), b"XAGF" | b"XAGI" | b"XAFL" | b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"RMB3" | b"R3FC")
+        // the AGF, AGI and AGFL sectors sit behind the superblock sector of each AG, whatever block
+        // magic the block starts with
+        let ag_hdr = (0..sb.agcount).any(|ag| {
+            let b0 = sb.agb_daddr(ag, 0);
+            sec > b0 && sec <= b0 + 3
+        });
+        ag_hdr
+            || matches!(&m.to_be_bytes(), b"XAGF" | b"XAGI" | b"XAFL" | b"AB3B" | b"AB3C" | b"IAB3" | b"FIB3" | b"RMB3" | b"R3FC")
             || (blk[0] == b'I' && blk[1] == b'N')
     };
     for (sec, ours) in &rec.sectors {

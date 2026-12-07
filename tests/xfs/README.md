@@ -294,3 +294,56 @@ replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block L
   (224). Linux's post-replay write, non-semantic. xd2-4 (dirty2.sh is not deterministic): AG metadata Linux rewrites after
   replay (CoW staging cleanup: refcountbt numrecs 5 vs 3 plus bnobt/cntbt/rmapbt, AGF, sb copy), the PASSX class;
   nothing a file sees.
+
+## Hostile input (lane xfsharden)
+
+`servers/xfs` is linked into the kernel (panic = abort) and `xfs.dirty=recover` is the default, so every field of a
+dirty log is untrusted input. Review: `orch/designs/xfsint-review2.md` (M1-M5, T1-T7) and `xfsint-review.md` (MF1).
+
+What the recovery now guarantees (`lib/xfs-log`: log.rs, items.rs, replay.rs):
+- Record headers: `h_len` and `h_size` <= 256 KiB, sizes in u64 math, fallible allocation, the log must lie inside the
+  data device; the head-repair loop of `locate` is capped (1024 rounds).
+- Items: `blf_len` 1..=128 BB, data map <= 17 words, `ilf_len` 1..=128 BB and holding the inode at `ilf_boffset`, every
+  buffer inside the data device, ICREATE validated in u64 against the superblock (count 1..=64, `count*isize ==
+  length*blocksize`, AG and AG block in range, inode numbers fit u32), inode fork offsets (`forkoff*8+176 <= isize`)
+  checked before any fork copy (M1: was an out-of-range slice, a kernel panic).
+- Bounded work and memory (`Limits`, default: 256 MiB of open transactions, 1 GiB of overlay + cancel table + pending
+  intents, 2^27 work units): a log beyond them is refused with `LimitExceeded`/`NoMemory` (mount EUCLEAN), never
+  an OOM. The kernel server uses the defaults; size them from free memory when that is known.
+- Cancel lookups are a bounded range query over an ordered map (a buffer is <= 128 BB long), intent matching is a
+  map keyed (type, id): no list scans (M4). A 100k-cancel x 100k-inode-item x 100k-unmatched-done log replays in ~0.6 s.
+- The log is streamed twice (pass 1 cancels, pass 2 replay) through `TransAsm`; only open transactions, the overlay
+  and the pending intents are held, never the whole log (M5). A 692 MiB log of overwrites (xm geometry, 3181 records)
+  recovers with a measured peak RSS growth of ~1 MiB (the old reader held the records, the transactions, the parsed
+  items and the overlay: several times the log).
+- MF1: the attribute-fork btree root (ILOG_ABROOT) is converted like the data fork's (`bmbt_root_to_disk`), the
+  pointer offset taken from the logged region's own length (`(len-72)/16`), packed or with spare capacity.
+
+Tests:
+- `hostile-test.sh [ITERS] [SEED]` -> `cargo test -p xfs-log --test hostile` (needs xs, xm, xdirty-1..3):
+  the reviewer's three crafted logs (forkoff=255 in DDATA/DBROOT/ABROOT, wrapping and huge ICREATE, `blf_len`
+  65535 x 6, oversized map, `ilf_len` 2^31, buffer beyond the device, forged `h_len`/`h_size`) are each refused with an
+  error and bounded peak RSS (asserted from `VmHWM`, reset through `clear_refs`); the attr-root conversion; the
+  quadratic probe; the 692 MiB memory probe; and a CRC-recomputing mutation fuzzer over the factory dirty images
+  (record header bytes, op headers and the first bytes of every op, interesting values, both byte orders; the record is
+  re-encoded with cycle words and CRC so only the semantic checks can refuse it): no panic (`catch_unwind`), no hang
+  (per-iteration 20 s bound + a watchdog that aborts after 90 s without progress), RSS growth asserted. Default 500
+  iterations under plain `cargo test`; the script runs 10000.
+- `xlog craft IMG forkoff|icreate|blf` writes the crafted logs into an own image; suite `xfsrecov` mounts them in the
+  guest (`XFSRO_EXPECT_REFUSE`): EUCLEAN, refused again on a second try, guest alive, no panic in dmesg.
+
+Harness tightening (review2 T1-T5):
+- `xlog cmp` compares both directions: also every sector Linux changed (REF vs the original image) that we did not
+  replay is an OMIT diff, except the log itself and the superblock copies; inodes are compared field-aware (core minus
+  CRC, the fork bytes the format and counts make meaningful), so unused fork bytes no longer need PASSX. `-x` (AG headers,
+  AG btrees, inode sectors not compared) is refused unless the image has unlinked inodes or pending intents.
+- `logrd-test.sh`: REFUSED-BOTH is PASSR only when our error is a log-damage class (BadCrc, BadRecord, Corrupt,
+  Unsupported, UnknownItem, UnknownLogIncompat); Linux refusing while we accept is FAIL.
+- Broken variants must fail with their EXPECTED class and no other: `xfsbmap-test.sh broken` (written, convfirst:
+  FAIL-ours; noconv: FAIL-intent, the library's own fsync check; noroot: FAIL-dump or FAIL-repair; normap: FAIL-repair; nobud:
+  FAIL = Linux refuses the log) and `XFSINODE_BREAK_CHECK=1` (1, 4: FAIL-selfcheck; 2: FAIL; 3: FAIL or FAIL-linux; 5: FAIL-ours or
+  FAIL-notclean-mount). A generator crash (ERR) is never "caught"; the nested run's results file is judged, not its exit status.
+- `xfsrecov`: at least 11 images (`XFSRECOV_MIN`), one replay line per image, the `norecovery` negative control (every
+  image mounted with `XFSRO_DATA=norecovery` must show a tree that differs from Linux's recovered view), parent
+  pointers compared on the host (`xlog pptrs IMG oracle/pptrs.txt`: our replay's pointers == `xfs_io parent` of Linux's
+  copy; they are not visible through the VFS).
