@@ -2930,7 +2930,8 @@ def main():
                  "real PAM cannot verify a non-root caller without it")
     if not any(p.endswith("/pam_unix.so") for p in _ap_owned):
         sys.exit("mkfs: pam_unix.so missing from the Alpine set (linux-pam)")
-    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libdrm|libpipewire|libgst|libext2fs")
+    # libdrm is not in the deny list: x86_64 takes Alpine's libdrm (libdrm_amdgpu for radeonsi/RADV), same 2.4.134 ABI as the base copy it shadows.
+    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libpipewire|libgst|libext2fs")
     _sh = {"n": 0, "diff": 0}
     def _shadow(d, n, h):
         e = _ap_owned.get(("" if d == "/" else d) + "/" + n)
@@ -3365,7 +3366,7 @@ def main():
         _held_explicit = set(alpinepkgs.lk.read_list(os.path.join(alpinepkgs.lk.ADIR, "held")))
         for _h in alpinepkgs.lk._held_provides(arch):
             if _h.startswith("so:") and _h.split("=")[0] in _held_explicit:
-                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop):
+                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop) and _h.split("=")[0] not in _lock_names:
                     sys.exit(f"apk: held dependency {_h.split('=')[0]} is provided by no base library")
             else:
                 _provs.append(_h)
