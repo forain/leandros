@@ -7430,6 +7430,7 @@ const EPOLL_WAIT_NRS: [u32; 2] = [22, 441];
 /// except `w`; diff two reads.
 fn gen_sysstat() -> Option<VnodeKind> {
     use core::fmt::Write;
+    sched::sysacct::enable_census(); // per-syscall rows are opt-in (lane scwork)
     let mut tasks = alloc::vec::Vec::with_capacity(4096);
     sched::task_times(&mut tasks);
     let mut s = alloc::string::String::new();

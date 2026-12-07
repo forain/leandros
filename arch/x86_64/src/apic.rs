@@ -67,6 +67,20 @@ pub fn set_force_x2apic(on: bool) {
     FORCE_X2APIC.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// `apic.x2apic=0`: never switch to x2APIC on our own (firmware or kexec
+/// hand-over in x2APIC, or APIC IDs above 254, still win: no way back).
+static DISABLE_X2APIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Set the `apic.x2apic=0` knob. Before [`init`] on the BSP.
+pub fn set_disable_x2apic(on: bool) {
+    DISABLE_X2APIC.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// CPUID.1:ECX[31]: running under a hypervisor.
+pub fn under_hypervisor() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
+}
+
 /// The local APICs run in x2APIC mode.
 #[inline]
 pub fn is_x2apic() -> bool { X2APIC.load(core::sync::atomic::Ordering::Relaxed) }
@@ -204,13 +218,18 @@ pub unsafe fn init() {
     if !MODE_DECIDED.swap(true, Ordering::AcqRel) {
         let forced = FORCE_X2APIC.load(Ordering::Relaxed);
         let can = super::cpus::x2apic_supported();
+        // Under a hypervisor every xAPIC MMIO access is an EPT/NPT exit; the
+        // x2APIC MSR form needs no decode (Linux enables it the same way).
+        let paravirt = !DISABLE_X2APIC.load(Ordering::Relaxed) && under_hypervisor();
         let x2 = apic_msr & APIC_EXTD != 0
-            || ((super::cpus::need_x2apic() || forced) && can);
+            || ((super::cpus::need_x2apic() || forced || paravirt) && can);
         X2APIC.store(x2, Ordering::Relaxed);
         super::cpus::log(if apic_msr & APIC_EXTD != 0 {
             "[CPUS] x2APIC mode (already enabled at entry: firmware or kexec)\n"
         } else if x2 && super::cpus::need_x2apic() {
             "[CPUS] x2APIC mode (APIC IDs above 254)\n"
+        } else if x2 && !forced {
+            "[CPUS] x2APIC mode (hypervisor guest)\n"
         } else if x2 {
             "[CPUS] x2APIC mode (apic.x2apic=1)\n"
         } else if forced {

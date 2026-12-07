@@ -565,13 +565,24 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
 
 /// Check and fire expired POSIX timers for `pid`.  Called on syscall return.
 pub fn check_timers(pid: u32) {
+    // Lock-free fast path: nothing armed anywhere is due yet. Every arm lowers
+    // the hints (`fetch_min`) before it returns, so a due timer is never
+    // hidden by a stale-high value; stale-low only costs one slow pass.
+    // SIGCONT parent-notify timers are kept out of NEXT_TIMER_DEADLINE (the
+    // IRQ service skips them), so they have their own hint.
+    if NEXT_TIMER_DEADLINE.load(Ordering::Relaxed) == u64::MAX
+        && NEXT_TASKCTX_DEADLINE.load(Ordering::Relaxed) == u64::MAX { return; }
+    let now = sched::monotonic_ns();
+    if NEXT_TIMER_DEADLINE.load(Ordering::Relaxed) > now
+        && NEXT_TASKCTX_DEADLINE.load(Ordering::Relaxed) > now { return; }
     let pid = sched::tgid_of(pid); // TIMER_TABLES is per-process; called on every
     // syscall return under the running thread's raw tid — a worker-thread-armed
     // timer would otherwise be checked by nobody.
-    let now = sched::monotonic_ns();
     let mut tbls = TIMER_TABLES.lock();
+    let sc_due = NEXT_TASKCTX_DEADLINE.load(Ordering::Relaxed) <= now;
     let tbl = match tbls[..timer_hwm()].iter_mut().find(|t| t.in_use && t.pid == pid) {
-        Some(t) => t, None => return,
+        Some(t) => t,
+        None => { if sc_due { refresh_taskctx_hint(&tbls); } return }
     };
     for (idx, timer) in tbl.timers.iter_mut().enumerate() {
         if !timer.in_use || timer.deadline == 0 || timer.clock != CK_MONO { continue; }
@@ -612,12 +623,29 @@ pub fn check_timers(pid: u32) {
             }
         }
     }
+    if sc_due { refresh_taskctx_hint(&tbls); }
+}
+
+/// Exact recompute of [`NEXT_TASKCTX_DEADLINE`]; caller holds TIMER_TABLES.
+fn refresh_taskctx_hint(tbls: &[ProcTimerTable]) {
+    let mut n = u64::MAX;
+    for tbl in tbls[..timer_hwm()].iter().filter(|t| t.in_use) {
+        for t in tbl.timers.iter() {
+            if t.in_use && t.deadline != 0 && t.clock == CK_MONO && t.signo == 18 {
+                n = n.min(t.deadline);
+            }
+        }
+    }
+    NEXT_TASKCTX_DEADLINE.store(n, Ordering::Relaxed);
 }
 
 /// Lock-free hint: the earliest armed POSIX-timer/itimer deadline
 /// (`u64::MAX` = none). Lowered by every arm (`fetch_min`), recomputed exactly
 /// by [`service_timers_irq`]; a stale-low value only costs one extra pass.
 static NEXT_TIMER_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Same, for SIGCONT parent-notification timers (`signo == 18`), which only
+/// the syscall-return path fires. Lowered by arms, recomputed by `check_timers`.
+static NEXT_TASKCTX_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Earliest pending timer deadline, for the deadline IRQ's re-arm.
 pub fn earliest_timer_deadline() -> u64 { NEXT_TIMER_DEADLINE.load(Ordering::Relaxed) }
@@ -941,7 +969,7 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
     } else {
         now.saturating_add(value_ns)
     };
-    let (deadline, clock) = (t.deadline, t.clock);
+    let (deadline, clock, signo) = (t.deadline, t.clock, t.signo);
     if clock != CK_MONO {
         let armed = tbl.cpu_armed();
         sched::cpu_timers_note(pid, armed);
@@ -950,6 +978,7 @@ fn arm_timer(pid: u32, timerid: usize, interval_ns: u64, value_ns: u64, abs: boo
         // under the same lock, so this cannot be clobbered), then arm this
         // CPU's one-shot timer for it.
         NEXT_TIMER_DEADLINE.fetch_min(deadline, Ordering::Relaxed);
+        if signo == 18 { NEXT_TASKCTX_DEADLINE.fetch_min(deadline, Ordering::Relaxed); }
         drop(tbls);
         sched::register_poll_deadline(deadline);
     }

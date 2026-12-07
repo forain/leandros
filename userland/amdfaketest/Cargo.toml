@@ -1,0 +1,12 @@
+[package]
+name = "amdfaketest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "amdfaketest"
+path = "src/main.rs"
+
+[dependencies]
+# Links directly against librelibc.a (like i915test): real open/ioctl/mmap.

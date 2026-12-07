@@ -34,6 +34,16 @@ static PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Wall-clock entry time of the syscall the CPU is servicing.
 static SC_T0: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// Per-syscall census rows (`record` in `exit`): off until `sched.sysacct=1`
+/// or the first `/proc/sysstat` read. The rows are shared by every thread of a
+/// tgid, so recording is 4 contended atomic RMWs per syscall (lane scwork).
+/// The user/kernel split (`PENDING`, `sys_ns`) is always on.
+static CENSUS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_census(on: bool) { CENSUS.store(on, Relaxed); }
+/// Called by `/proc/sysstat` generation: from now on syscalls are counted.
+#[inline]
+pub fn enable_census() { if !CENSUS.load(Relaxed) { CENSUS.store(true, Relaxed); } }
+
 const SLOTS: usize = 16384;
 static KEY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 static CALLS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -79,6 +89,7 @@ pub(crate) fn exit(cpu: usize, tgid: u32, nr: u32, ret: isize) {
     let t = now();
     let seg = t.saturating_sub(s);
     PENDING[cpu].fetch_add(seg, Relaxed);
+    if !CENSUS.load(Relaxed) { return; }
     let total = SC_ACC[cpu].load(Relaxed) + seg;
     let wall = t.saturating_sub(SC_T0[cpu].load(Relaxed)).max(total);
     record(tgid, nr & 0xffff, total, wall, ret == 0);

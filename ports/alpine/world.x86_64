@@ -15,3 +15,7 @@ ffmpeg8-libswresample
 # Mesa ANV (Intel Vulkan) and NVK (NVIDIA Vulkan)
 mesa-leandros-vulkan-intel
 mesa-leandros-vulkan-nouveau
+# AMD: RADV (Vulkan), radeonsi (OpenGL, in the megadriver; pulls libLLVM) and its VA-API driver; libdrm_amdgpu comes from the base libdrm
+mesa-leandros-vulkan-radeon
+mesa-leandros-dri-radeonsi
+mesa-leandros-va-radeonsi

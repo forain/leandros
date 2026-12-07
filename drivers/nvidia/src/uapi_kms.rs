@@ -563,7 +563,13 @@ static KMS_BACKEND: KmsBackend = KmsBackend {
     fb_destroy,
     present,
     console_restore: None,
+    bo_size: Some(bo_size),
 };
+
+fn bo_size(handle: u32, open_id: u32) -> Option<u64> {
+    if !crate::uapi::kms_is_handle(handle) { return None; }
+    crate::uapi::kms_bo(open_id, handle).map(|b| b.size as u64)
+}
 
 fn mode() -> (u32, u32, u32) {
     let m = MODE.load(Ordering::Acquire);
