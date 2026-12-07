@@ -186,6 +186,9 @@ static RW_FORCED_RO: AtomicBool = AtomicBool::new(false);
 static MSIX_MODE: AtomicU8 = AtomicU8::new(2);
 /// `nvme.queues=<n>`: I/O queue pairs to ask for (1..=MAX_IOQ).
 static WANT_QUEUES: AtomicU8 = AtomicU8::new(MAX_IOQ as u8);
+/// `nvme.spin=N`: ns an I/O waiter on an interrupt-driven queue spins before it parks (default 0: the completion
+/// interrupt wakes it; spinning on a CPU that has other runnable threads delays the very thread whose I/O finished).
+static SPIN_IRQ_NS: AtomicU64 = AtomicU64::new(0);
 /// `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour; A/B baseline and escape hatch).
 static SERIAL: AtomicBool = AtomicBool::new(false);
 /// `nvme.io_timeout=<seconds>`: I/O command timeout override (0 = default).
@@ -208,6 +211,7 @@ fn parse_cmdline(cmdline: &str) {
             t if t.starts_with("nvme.queues=") => {
                 if let Ok(v) = t[12..].parse::<u8>() { WANT_QUEUES.store(v.clamp(1, MAX_IOQ as u8), Ordering::Relaxed); }
             }
+            w if w.starts_with("nvme.spin=") => { if let Ok(v) = w[10..].parse::<u64>() { SPIN_IRQ_NS.store(v, Ordering::Relaxed); } }
             "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
             "nvme.apst=keep" => APST_KEEP.store(true, Ordering::Relaxed),
             "nvme.shutdown=0" => SHUTDOWN_ON.store(false, Ordering::Relaxed),
@@ -1107,7 +1111,7 @@ impl Ctrl {
                 nlog!("nvme{}: command cid {} on queue {} TIMED OUT after {} ms (CSTS {:#x})", self.index, s, q.qid, waited / 1_000_000, csts);
                 return Wait::Timeout;
             }
-            if w.sleepable && waited > 200_000 {
+            if w.sleepable && waited > if q.is_irq() { SPIN_IRQ_NS.load(Ordering::Relaxed) } else { 200_000 } {
                 if now.saturating_sub(last_csts) > 100_000_000 {
                     last_csts = now;
                     let csts = mmio_rd32(self.regs + REG_CSTS);
