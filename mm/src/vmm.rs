@@ -155,7 +155,10 @@ pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None)); 
 /// Like `drain_deferred(true)` but waits only for the entries queued by
 /// address space `owner` (the caller's own unmaps); every other entry is only
 /// polled, so one munmap no longer convoys behind another process's slow ack.
-pub fn drain_deferred_own(owner: usize) { drain_deferred_inner(Some(Some(owner))); }
+pub fn drain_deferred_own(owner: usize) {
+    if crate::paging::TLB_OFF.load(Ordering::Relaxed) & 8 != 0 { return drain_deferred_inner(Some(None)); }
+    drain_deferred_inner(Some(Some(owner)));
+}
 
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
 fn drain_deferred_inner(wait: Option<Option<usize>>) {

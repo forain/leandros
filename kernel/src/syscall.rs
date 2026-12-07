@@ -3749,13 +3749,15 @@ fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, s
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
-    let root = with_current_address_space_mut(|as_| as_.root()).unwrap_or(0);
+    // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
+    let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
             let _ = with_current_address_space_mut(|as_| {
+                root = as_.root();
                 let t0 = sched::monotonic_ns();
                 let r = as_.strip_range(at, n);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
@@ -3768,6 +3770,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         }
     }
     with_current_address_space_mut(|as_| {
+        root = as_.root();
         let t0 = sched::monotonic_ns();
         as_.unmap(virt, size);
         if reserve {

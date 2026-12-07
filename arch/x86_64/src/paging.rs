@@ -682,7 +682,7 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
         // mid-syscall acks at the switch, not at its next user return.
         {
             let c = this_cpu();
-            if c < TRACK && FLUSH_REQ[c].load(Ordering::Relaxed)
+            if c < TRACK && mm::paging::TLB_OFF.load(Ordering::Relaxed) & 4 == 0 && FLUSH_REQ[c].load(Ordering::Relaxed)
                 && FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
                 FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
             }
