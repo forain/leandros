@@ -3003,6 +3003,23 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize, t
     true
 }
 
+/// The boot-FAT device is always read-only (writable only inside a BLKWRWIN window).
+pub fn read_only(dev_idx: usize) -> bool {
+    matches!(dev_at(dev_idx), Some(d) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
+}
+
+/// True when the card is LeandrOS's own (write grant given). Only then may the
+/// VFS accept a BLKWRWIN window on the whole-card node; a foreign/locked card
+/// never gets one (the driver would refuse the writes anyway).
+pub fn window_grantable() -> bool { SD_STATE.load(Ordering::Relaxed) == 1 }
+
+pub fn is_boot_fat(dev_idx: usize) -> bool {
+    matches!(dev_at(dev_idx), Some(d) if d.boot_fat)
+}
+
+/// True when slot `dev_idx` of the (sparse) device table holds a device.
+pub fn device_present(dev_idx: usize) -> bool { dev_at(dev_idx).is_some() }
+
 /// Commit `dev_idx`'s writes to stable storage.
 ///
 /// SD has no FLUSH command (eMMC has CMD6 FLUSH_CACHE; SD 6.0 cards have an optional
