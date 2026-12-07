@@ -6,7 +6,7 @@ Boots x86_64 with `-cpu host -smp 32,sockets=1,cores=16,threads=2` (the Ryzen 9
 the devices the desktop has: an NVMe namespace, a qemu-xhci controller and an
 intel-hda codec. Two boots:
 
-  * default: the kernel picks xAPIC (APIC IDs <= 254, x2APIC not needed);
+  * `apic.x2apic=0`: xAPIC (APIC IDs <= 254; under a hypervisor the default is now x2APIC);
   * `apic.x2apic=1`: x2APIC MSR mode, as when firmware hands over in x2APIC.
 
 Each must report `[SMP] 32 CPUs online`, no CPU failed or parked, reach the
@@ -106,7 +106,7 @@ def main():
         print(("ok   " if cond else "FAIL ") + what + ("" if cond else "  " + str(detail).strip()[-200:]))
         ok = ok and bool(cond)
 
-    one_boot(run_id, "xapic", "", "xAPIC", check)
+    one_boot(run_id, "xapic", "apic.x2apic=0", "xAPIC", check)
     one_boot(run_id, "x2apic", "apic.x2apic=1", "x2APIC", check)
     print("PASS zen4boot" if ok else "FAIL zen4boot")
     return 0 if ok else 1
