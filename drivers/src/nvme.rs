@@ -902,6 +902,8 @@ struct Ctrl {
     wr_cmds: AtomicU64,
     wr_bytes: AtomicU64,
     flushes: AtomicU64,
+    fua_logged: AtomicBool,
+    flush_logged: AtomicBool,
     max_ns: AtomicU64,
     errors: AtomicU64,
     /// The controller runs on MSI-X (statistics line).
@@ -1393,11 +1395,22 @@ impl BlockDevice for Ns {
         // `exec_reqs` only reads from the pointer for a write.
         self.rw(true, false, lba, buf.as_ptr() as *mut u8, buf.len(), false)
     }
-    /// Force Unit Access: the data is on stable media when this returns (a controller
-    /// without a volatile write cache needs no bit: every write already is).
-    fn write_sectors_fua(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
+    /// VWC=0: a completed write is already on media (flush is not sent).
+    fn has_volatile_cache(&self) -> bool { self.ctrl.vwc }
+    /// FUA only matters with a volatile cache; Linux likewise uses it iff VWC is present.
+    fn supports_fua(&self) -> bool { self.ctrl.vwc }
+    /// REQ_PREFLUSH: Flush first (every write that COMPLETED before this call is a finished
+    /// command, so the Flush that follows covers it); REQ_FUA: the FUA bit on this write.
+    /// With VWC=0 a completed write is durable and both are no-ops.
+    fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
         if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
-        self.rw(true, self.ctrl.vwc, lba, buf.as_ptr() as *mut u8, buf.len(), false)
+        let vwc = self.ctrl.vwc;
+        if flags & crate::blockdev::WRITE_PREFLUSH != 0 && vwc { self.flush()?; }
+        let fua = vwc && flags & crate::blockdev::WRITE_FUA != 0;
+        if fua && !self.ctrl.fua_logged.swap(true, Ordering::Relaxed) {
+            nlog!("{}: first FUA write (CDW12 bit 30 set; VWC=1)", self.name);
+        }
+        self.rw(true, fua, lba, buf.as_ptr() as *mut u8, buf.len(), false)
     }
     /// Panic path: never wait for a queue lock.
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
@@ -1437,6 +1450,7 @@ impl BlockDevice for Ns {
             // CC.SHN already committed the cache (shutdown_all in the prepare phase).
             _ => return Ok(()),
         }
+        if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
         let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, err: None }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
@@ -1899,6 +1913,8 @@ fn probe(dev: &PciDevice, index: usize) {
         wr_cmds: AtomicU64::new(0),
         wr_bytes: AtomicU64::new(0),
         flushes: AtomicU64::new(0),
+        fua_logged: AtomicBool::new(false),
+        flush_logged: AtomicBool::new(false),
         max_ns: AtomicU64::new(0),
         errors: AtomicU64::new(0),
     }));

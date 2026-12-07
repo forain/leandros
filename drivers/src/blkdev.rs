@@ -595,7 +595,26 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     }
 }
 
-/// Commit `dev_idx`'s (or its disk's) volatile write cache.
+/// Like `write_blocks` with durability flags (`blockdev::WRITE_FUA` /
+/// `WRITE_PREFLUSH`): the device honours them natively or the trait default
+/// emulates them with flush.
+pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
+    let _io = io_enter();
+    let e = match get(dev_idx) { Some(e) => e, None => return false };
+    if entry_ro(dev_idx, &e) { return false; }
+    match locate(&e, blk, buf.len()) {
+        Some(lba) => {
+            let ok = e.dev.write_sectors_flags(lba, buf, flags).is_ok();
+            if ok { io_account(dev_idx, true, buf.len()); }
+            ok
+        }
+        None => false,
+    }
+}
+
+/// Commit `dev_idx`'s (or its disk's) volatile write cache: every write that
+/// completed before this call is durable when it returns true.
 pub fn flush(dev_idx: usize) -> bool {
     let _io = io_enter();
     get(dev_idx).map_or(false, |e| e.dev.flush().is_ok())
