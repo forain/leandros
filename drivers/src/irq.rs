@@ -299,9 +299,24 @@ static LPIS: [LpiSlot; NUM_LPIS] = [const { LpiSlot {
     handler: AtomicUsize::new(0), ctx: AtomicUsize::new(0), count: AtomicU64::new(0),
 } }; NUM_LPIS];
 
+/// DeviceID sweep diagnostic (`its.sweep=1`): LPIs `STRAY_BASE + devid*2 + event`
+/// belong to no driver; the ITS maps them for a range of DeviceIDs so the one a
+/// device's MSI really arrives as shows up in `/proc/interrupts` as `ITS-SWEEP`.
+pub const STRAY_BASE: u32 = LPI_BASE + 1024;
+const STRAY_N: usize = 4096;
+static STRAY: [AtomicU32; STRAY_N] = [const { AtomicU32::new(0) }; STRAY_N];
+
+/// Deliveries counted on a sweep-range LPI (see [`STRAY_BASE`]).
+pub fn stray_count(lpi: u32) -> u32 {
+    let i = lpi.wrapping_sub(STRAY_BASE) as usize;
+    if i < STRAY_N { STRAY[i].load(Ordering::Relaxed) } else { 0 }
+}
+
 /// Deliver an LPI to its handler. False if nobody owns it.
 pub fn dispatch_lpi(id: u32) -> bool {
     let i = id.wrapping_sub(LPI_BASE) as usize;
+    let sw = id.wrapping_sub(STRAY_BASE) as usize;
+    if sw < STRAY_N { STRAY[sw].fetch_add(1, Ordering::Relaxed); return true; }
     if i >= NUM_LPIS { return false; }
     let l = &LPIS[i];
     let h = l.handler.load(Ordering::Acquire);
@@ -341,6 +356,12 @@ pub extern "C" fn drivers_irq_report(buf: *mut u8, cap: usize) -> usize {
     for (i, l) in LPIS.iter().enumerate() {
         if l.handler.load(Ordering::Relaxed) != 0 {
             let _ = writeln!(w, "{:>5}: {:>10}  ITS-MSI", LPI_BASE as usize + i, l.count.load(Ordering::Relaxed));
+        }
+    }
+    for (i, c) in STRAY.iter().enumerate() {
+        let n = c.load(Ordering::Relaxed);
+        if n != 0 {
+            let _ = writeln!(w, "{:>5}: {:>10}  ITS-SWEEP devid={:#x} event={}", STRAY_BASE as usize + i, n, i / 2, i % 2);
         }
     }
     for (v, s) in VECTORS.iter().enumerate() {
@@ -683,6 +704,20 @@ impl MsixTable {
         if entry >= self.entries { return false; }
         let w = unsafe { ((self.pba + (entry as usize / 64) * 8) as *const u64).mmio_read() };
         w & (1u64 << (entry % 64)) != 0
+    }
+
+    /// Diagnostic read-back: the first two table entries (addr lo/hi, data,
+    /// vector control each), the MSI-X message control word and the first PBA word.
+    pub fn debug(&self) -> ([u32; 8], u16, u64) {
+        let mut w = [0u32; 8];
+        for i in 0..8usize {
+            if i / 4 < self.entries as usize {
+                w[i] = unsafe { ((self.table + i * 4) as *const u32).mmio_read() };
+            }
+        }
+        let c = self.func.read16(self.cap + 2);
+        let p = unsafe { (self.pba as *const u64).mmio_read() };
+        (w, c, p)
     }
 
     /// Function-wide mask (any context).

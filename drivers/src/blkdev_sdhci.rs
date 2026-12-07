@@ -37,7 +37,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 
 const PATHS: [&str; 8] = [
@@ -155,6 +155,15 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// The SD card is fixed and USB disks never register on this build, so
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
+
+/// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
+/// first, FUA = flush after (a flush is a real CMD13 program-done wait).
+pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if flags & crate::blockdev::WRITE_PREFLUSH != 0 && !flush(dev_idx) { return false; }
+    if !write_blocks(dev_idx, blk, buf) { return false; }
+    if flags & crate::blockdev::WRITE_FUA != 0 { return flush(dev_idx); }
+    true
+}
 
 /// Multi-block write: the controller is driven one block at a time (PIO),
 /// so this is a loop over `write_block`. `false` on a short buffer or the
