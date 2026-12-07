@@ -263,6 +263,7 @@ dependencies = [
  "vfs-server",
  "wifi",
  "xattr",
+ "xfs-server",
 ]
 
 [[package]]
@@ -897,4 +898,19 @@ name = "xfs-log"
 version = "0.1.0"
 dependencies = [
  "xfs-core",
+]
+
+[[package]]
+name = "xfs-server"
+version = "0.1.0"
+dependencies = [
+ "drivers",
+ "ipc",
+ "mm",
+ "sched",
+ "spin",
+ "vfs-server",
+ "xattr",
+ "xfs-core",
+ "xfs-log",
 ]
