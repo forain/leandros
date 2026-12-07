@@ -321,6 +321,7 @@ pub unsafe fn save_ctx() {
 /// already back (assembly above); this redoes everything the per-CPU init does.
 #[no_mangle]
 pub unsafe extern "C" fn s3_restore_cpu() {
+    syscall::set_cpu_gs(0); // GS_BASE is 0 after resume; arch_cpu_id() below reads gs:[16]
     super::enable_sse(false);
     paging::init_pat_ap();
     gdt::init_cpu(0); // rewrites the TSS descriptor as available: ltr cannot #GP on BUSY
