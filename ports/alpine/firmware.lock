@@ -4,4 +4,5 @@ fw aarch64 linux-firmware-brcm 20261124-r0 main 775ce7f04f5d3221900b98860e25c13c
 fw aarch64 linux-firmware-cypress 20261124-r0 main bccc9ca552f4a81831f269e79dcdc4708e6a59cfd218014c00187aec7bc2504b
 fw x86_64 linux-firmware-i915 20261124-r0 main a1201bdcef620526cd8b34201a728f1d46b26e6db180e2c25dab1b5a7d357191
 fw x86_64 linux-firmware-intel 20261124-r0 main 9c468cfebef2b9b8a905889ea9adc0cd8d48082cd05976a508cecf2fc2e9e788
+fw x86_64 linux-firmware-mediatek 20261124-r1 main 9a66cd7c0cd250ab4b7ef3c439d9c2f08cf71c71ebbea14e439d5f2e4aaedc64
 fw x86_64 linux-firmware-rtl_nic 20261124-r0 main afe91561f560827980c43e27d10815019fcbe18ea1402e2c055ba8568cc05e98
