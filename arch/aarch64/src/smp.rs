@@ -519,6 +519,7 @@ pub extern "C" fn aarch64_sched_ap_entry() -> ! {
     if sched::uaccess::pan_mode() != 0 {
         unsafe { core::arch::asm!(".inst 0xd500419f", options(nostack)); } // msr pan, #1
     }
+    super::its::diag2_ap(); // its.diag2=1 only: no-op otherwise, IRQs still masked
     super::timer::init();
     ACTIVE_CPUS.fetch_add(1, Ordering::AcqRel);
     sched::ap_entry()

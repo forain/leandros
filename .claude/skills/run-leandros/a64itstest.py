@@ -6,6 +6,8 @@ a virtio-net NIC and an extra NVMe disk:
 
   boot 1 (ITS on, `nvme.msix=1`):
     its_ready    `[ITS] ready` in the serial log
+    its_selftest `ITS selftest: LPI delivered` (INT command, no device)
+    its_sweep    the DeviceID sweep diagnostic (`its.sweep=1`) mapped 0x800 devids
     net_msix     `[NET] MSI-X armed` (virtio-net RX queue on an LPI)
     nvme_msix    `MSI-X vector 0 -> LPI` (NVMe admin + I/O CQ on an LPI)
     proc_irq     /proc/interrupts lists >= 2 `ITS-MSI` LPIs (INTID >= 8192)
@@ -13,7 +15,8 @@ a virtio-net NIC and an extra NVMe disk:
     disk_smoke   a read from /dev/nvme0n1 works and the NVMe LPI was delivered (count > 0:
                  admin completions; the polled I/O path often consumes a CQE before
                  QEMU's post-time irq check, so I/O reads need not raise it)
-  boot 2 (`gic.its=0`):
+  boot 2 (`its.diag2=1`): the staged experiment, each stage prints `ITS diag2 Sx: delivered`
+  boot 3 (`gic.its=0`):
     its_off      `[ITS] disabled by gic.its=0`, no `[ITS] ready`
     intx_net     `[NET] INTx armed` and the ping still works
 Exit 0 iff all PASS. Fail-first: before lane a64its none of the `[ITS]` lines
@@ -85,7 +88,7 @@ def main(argv):
                   f"-drive if=none,id=nvm0,format=raw,file={nvme} -device nvme,drive=nvm0,serial=a64its")
     try:
         # ── boot 1: ITS on
-        b = boot("on", "nvme.msix=1", nvme_extra)
+        b = boot("on", "nvme.msix=1 its.sweep=1 its.lab=1", nvme_extra)
         if b is None:
             return 1
         driver, env, scale, ok = b
@@ -102,6 +105,8 @@ def main(argv):
 
         lg = log()
         verdict("its_ready", re.search(r"\[ITS\] ready", lg) is not None)
+        verdict("its_selftest", "ITS selftest: LPI delivered" in lg)
+        verdict("its_sweep", re.search(r"\[ITS\] sweep: devids 0+\+0*800 mapped", lg) is not None)
         verdict("net_msix", re.search(r"\[NET\] MSI-X armed", lg) is not None)
         verdict("nvme_msix", re.search(r"MSI-X vector 0 -> LPI", lg) is not None)
 
@@ -129,7 +134,20 @@ def main(argv):
             pass
         stop(env)
 
-        # ── boot 2: ITS forced off
+        # ── boot 2: the staged ITS experiment (its.diag2=1): every stage delivers under QEMU
+        b = boot("diag2", "its.diag2=1", nvme_extra)
+        if b is None:
+            return 1
+        driver, env, scale, ok = b
+        lg = log()
+        for st_ in ("C0", "S1", "S2", "S3", "S4"):
+            verdict(f"diag2_{st_}", f"ITS diag2 {st_}: delivered" in lg)
+        try:
+            shutil.copyfile(driver.SERIAL_FULL_LOG, f"/tmp/a64its-{arch}-diag2-serial.log")
+        except Exception:  # noqa: BLE001
+            pass
+        stop(env)
+        # ── boot 3: ITS forced off
         b = boot("off", "gic.its=0", nvme_extra)
         if b is None:
             return 1

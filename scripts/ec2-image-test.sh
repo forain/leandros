@@ -26,7 +26,7 @@ test_dryrun() {
     for a in x86_64 aarch64; do
         [[ $a == x86_64 ]] && ec2arch=x86_64 || ec2arch=arm64
         out="$(env -i PATH="$tmp:$PATH" HOME="$tmp" "$SCRIPT_DIR/ec2-ami.sh" --dry-run --region eu-west-1 --name t-$a all $a 2>&1)"
-        grep -qF "+ coldsnap --region eu-west-1 upload build/ec2-$a.img" <<<"$out" && ok "$a: coldsnap upload" || bad "$a: coldsnap upload"
+        grep -qF "+ coldsnap --region eu-west-1 upload --omit-zero-blocks --workers 16 --tag Key=Project\,Value=leandros-test build/ec2-$a.img" <<<"$out" && ok "$a: coldsnap upload" || bad "$a: coldsnap upload"
         grep -qF "+ coldsnap --region eu-west-1 wait snap-DRYRUN" <<<"$out" && ok "$a: coldsnap wait" || bad "$a: coldsnap wait"
         for want in "ec2 register-image" "--name t-$a" "--architecture $ec2arch" "--boot-mode uefi" "--ena-support" \
                     "--root-device-name /dev/xvda" "SnapshotId=snap-DRYRUN" "--imds-support v2.0"; do
@@ -36,7 +36,7 @@ test_dryrun() {
                EC2_MAX_MINUTES=5 EC2_KEY_NAME=k EC2_SG_ID=sg-1 sh -c "
                '$SCRIPT_DIR/ec2-ami.sh' --dry-run run $a; '$SCRIPT_DIR/ec2-ami.sh' --dry-run console $a;
                '$SCRIPT_DIR/ec2-ami.sh' --dry-run teardown $a" 2>&1)"
-        for want in "ec2 run-instances" "MarketType=spot" "HttpTokens=required" "get-console-output" \
+        for want in "ec2 run-instances" "MarketType=spot" "Key=Project\\,Value=leandros-test" "ResourceType=volume" "ResourceType=spot-instances-request" "HttpTokens=required" "get-console-output" \
                     "terminate-instances" "deregister-image" "delete-snapshot"; do
             grep -qF -- "$want" <<<"$out" && ok "$a: '$want'" || bad "$a: missing '$want'"
         done

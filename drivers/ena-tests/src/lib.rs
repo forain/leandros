@@ -128,6 +128,16 @@ mod mock {
         /// Interrupts delivered on table entry 0 (AENQ / admin).
         pub mgmt_irqs: u32,
         pub unmask_writes: u32,
+        // ── large-type (c6id/c7gd) behaviours ──
+        /// Max CQ depth the device reports (tx and rx).
+        pub cq_depth_max: u32,
+        /// Max SQ depth the device reports (tx and rx).
+        pub sq_depth_max: u32,
+        /// CREATE_CQ answers UNKNOWN_ERROR (6) when: 1 depth > cq_depth_max, 2 no host info was set,
+        /// 3 the interrupt-mode bit is clear, 4 LLQ was configured, 5 depth > 64, 6 always, 7 CQ entries smaller than 16 B.
+        pub cq_reject: u8,
+        pub host_info_set: bool,
+        pub host_info_os: u32,
     }
 
     pub const LLQ_DESC_OFF: usize = 0x2000;
@@ -149,6 +159,7 @@ mod mock {
                 bar2: vec![0u8; 0x2000 + 256 * 1024], bar2_present: true, unfenced: false, llq_frames: 0,
                 host_sq_frames: 0, sq_placements: vec![], last_llq_off: 0,
                 fail_irq_cq: false, no_unmask_reg: false, mgmt_irqs: 0, unmask_writes: 0,
+                cq_depth_max: 1024, sq_depth_max: 1024, cq_reject: 0, host_info_set: false, host_info_os: 0,
             }
         }
 
@@ -175,6 +186,7 @@ mod mock {
 
         fn device_reset(&mut self) {
             self.resets += 1;
+            self.host_info_set = false;
             self.sts = STS_RESET_IN_PROGRESS;
             // MMIO_RESP survives a reset (Linux programs it once per probe).
             self.aq_base = 0;
@@ -255,26 +267,29 @@ mod mock {
                 let b = self.aq_base;
                 let feat = unsafe { *p8(b, slot + 17) };
                 self.cmds.push((opcode, if opcode == op::GET_FEATURE || opcode == op::SET_FEATURE { feat } else { 0 }));
-                let ctrl = unsafe { r32(b, slot + 8) as u64 | (r16(b, slot + 12) as u64) << 32 };
                 match opcode {
                     op::GET_FEATURE => {
+                        // The feature descriptor is the union of `ena_admin_get_feat_resp`
+                        // (drivers/net/ethernet/amazon/ena/ena_admin_defs.h): it follows the 8-byte
+                        // completion header, never the control buffer.
+                        let mut put = |o: usize, v: &[u8]| resp[8 + o..8 + o + v.len()].copy_from_slice(v);
                         if self.fail_feature == Some(feat) { status = 4; }
                         else if feat == feat::DEVICE_ATTRIBUTES {
-                            unsafe {
-                                w32(ctrl, 0, 0x77); w32(ctrl, 16, 48);
-                                for (i, m) in MAC.iter().enumerate() { w8(ctrl, 24 + i, *m); }
-                                w32(ctrl, 32, 9001);
+                            {
+                                put(0, &(0x77 as u32).to_le_bytes()); put(16, &(48 as u32).to_le_bytes());
+                                for (i, m) in MAC.iter().enumerate() { put(24 + i, &[*m]); }
+                                put(32, &(9001 as u32).to_le_bytes());
                             }
                         } else if feat == feat::MAX_QUEUES_EXT {
-                            unsafe { w32(ctrl, 0, 1); w32(ctrl, 20, 1024); w32(ctrl, 28, 1024); w32(ctrl, 36, 96); }
+                            { put(0, &(1 as u32).to_le_bytes()); put(4, &1u32.to_le_bytes()); put(8, &1u32.to_le_bytes()); put(12, &1u32.to_le_bytes()); put(16, &1u32.to_le_bytes()); put(20, &self.sq_depth_max.to_le_bytes()); put(24, &self.cq_depth_max.to_le_bytes()); put(28, &self.sq_depth_max.to_le_bytes()); put(32, &self.cq_depth_max.to_le_bytes()); put(36, &(96 as u32).to_le_bytes()); }
                         } else if feat == feat::AENQ_CONFIG {
-                            unsafe { w32(ctrl, 0, 0x1f); }
+                            { put(0, &(0x1f as u32).to_le_bytes()); }
                         } else if feat == feat::LLQ {
                             if !self.llq_offered { status = 4; } else {
-                                unsafe {
-                                    w32(ctrl, 0, self.llq_max_queues); w32(ctrl, 4, self.llq_max_depth);
-                                    w16(ctrl, 8, self.llq_loc); w16(ctrl, 12, self.llq_entry_sup);
-                                    w16(ctrl, 16, self.llq_before_sup); w16(ctrl, 20, self.llq_stride_sup);
+                                {
+                                    put(0, &(self.llq_max_queues as u32).to_le_bytes()); put(4, &(self.llq_max_depth as u32).to_le_bytes());
+                                    put(8, &(self.llq_loc as u16).to_le_bytes()); put(12, &(self.llq_entry_sup as u16).to_le_bytes());
+                                    put(16, &(self.llq_before_sup as u16).to_le_bytes()); put(20, &(self.llq_stride_sup as u16).to_le_bytes());
                                 }
                             }
                         } else if feat != feat::MAX_QUEUES_NUM { status = 4; }
@@ -285,6 +300,11 @@ mod mock {
                         if feat == feat::LLQ {
                             let h = |o: usize| unsafe { r16(b, slot + 20 + o) };
                             self.llq_set = Some([h(10), h(14), h(18), h(22)]);
+                        }
+                        if feat == feat::HOST_ATTR_CONFIG {
+                            self.host_info_set = true;
+                            let pa = unsafe { r32(b, slot + 20) } as u64 | (unsafe { r16(b, slot + 24) } as u64) << 32;
+                            self.host_info_os = unsafe { r32(pa, 0) };
                         }
                         if feat == feat::MTU { self.mtu = unsafe { r32(b, slot + 20) }; }
                     }
@@ -307,6 +327,10 @@ mod mock {
                         let db = if idx == 0 { TX_CQ_DB } else { RX_CQ_DB } as u32;
                         resp[16..20].copy_from_slice(&db.to_le_bytes());
                         if fail_irq && q.irq_mode { status = 3; q.created = false; }
+                        let (rej, dmax, hi, llq) = (self.cq_reject, self.cq_depth_max, self.host_info_set, self.llq_set.is_some());
+                        let (qd, qi) = (q.depth as u32, q.irq_mode);
+                        let bad = match rej { 1 => qd > dmax, 2 => !hi, 3 => !qi, 4 => llq, 5 => qd > 64, 6 => true, 7 => q.cq_words < 4, _ => false };
+                        if bad { status = 6; q.created = false; }
                         let ub = if idx == 0 { TX_CQ_UNMASK } else { RX_CQ_UNMASK } as u32;
                         if !no_unm { resp[20..24].copy_from_slice(&ub.to_le_bytes()); }
                     }
@@ -367,7 +391,7 @@ mod mock {
                 unsafe { std::ptr::copy_nonoverlapping(pa as *const u8, f.as_mut_ptr(), len); }
                 q.proc = q.proc.wrapping_add(1);
                 if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-                let c = (q.cq_tail & (q.depth - 1)) as usize * 8;
+                let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
                 unsafe {
                     w16(q.cq_ba, c, req as u16);
                     w8(q.cq_ba, c + 2, 0);
@@ -417,7 +441,7 @@ mod mock {
             if len > hl { unsafe { std::ptr::copy_nonoverlapping(pa as *const u8, f.as_mut_ptr().add(hl), len - hl); } }
             q.proc = q.proc.wrapping_add(1);
             if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-            let c = (q.cq_tail & (q.depth - 1)) as usize * 8;
+            let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
             unsafe {
                 w16(q.cq_ba, c, req as u16);
                 w8(q.cq_ba, c + 2, 0);
@@ -443,7 +467,7 @@ mod mock {
             unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), pa as *mut u8, frame.len()); }
             q.proc = q.proc.wrapping_add(1);
             if q.proc & (q.depth - 1) == 0 { q.sq_phase = !q.sq_phase; }
-            let c = (q.cq_tail & (q.depth - 1)) as usize * 16;
+            let c = (q.cq_tail & (q.depth - 1)) as usize * (q.cq_words as usize * 4);
             unsafe {
                 w16(q.cq_ba, c + 4, frame.len() as u16);
                 w16(q.cq_ba, c + 6, id);
@@ -535,8 +559,8 @@ mod tests {
         assert_eq!(st.reg_writes[1], (reg::DEV_CTL, 0));
         assert!(pos(reg::DEV_CTL) < pos(reg::AQ_BASE_LO));
         assert!(pos(reg::AQ_CAPS) < pos(reg::ACQ_CAPS) && pos(reg::ACQ_CAPS) < pos(reg::AENQ_CAPS));
-        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AENQ_HEAD_DB));
-        assert!(pos(reg::AENQ_HEAD_DB) < pos(reg::AQ_DB));
+        assert!(pos(reg::AENQ_CAPS) < pos(reg::INTR_MASK) && pos(reg::INTR_MASK) < pos(reg::AQ_DB));
+        assert!(pos(reg::AQ_DB) < pos(reg::AENQ_HEAD_DB)); // ena_com_admin_aenq_enable: after SET_FEATURE AENQ_CONFIG
         assert_eq!(st.intr_mask, INTR_MASK_ADMIN);
         let aenq_db = st.reg_writes.iter().find(|w| w.0 == reg::AENQ_HEAD_DB).unwrap().1;
         assert_eq!(aenq_db, AENQ_DEPTH as u32);
@@ -731,7 +755,7 @@ mod tests {
         // The head doorbell follows consumption.
         let db = bus.st().aenq_head_db;
         let tail = bus.st().aenq_tail as u32;
-        assert_eq!(db, tail);
+        assert_eq!(db, 32 + tail); // Linux: the doorbell counts from q_depth
     }
 
     #[test]
@@ -742,7 +766,7 @@ mod tests {
             assert_eq!(ena.poll_aenq(), 1, "event {}", i);
         }
         assert_eq!(ena.stats.aenq_events, 150);
-        assert_eq!(bus.st().aenq_head_db, 150);
+        assert_eq!(bus.st().aenq_head_db, 32 + 150);
     }
 
     #[test]
@@ -1237,5 +1261,120 @@ mod tests {
         assert!(ena.send(&frame(1, 2)));
         assert_eq!(bus.st().rx.irqs, irqs + 1);
         assert!(ena.recv(&mut buf).is_some());
+    }
+
+    // ── c6id / c7gd class devices: CREATE_CQ answers UNKNOWN_ERROR (status 6) ──
+
+    fn large(reject: u8) -> (MockBus, Ena<MockBus>) {
+        let bus = MockBus::new(false);
+        bus.st().cq_reject = reject;
+        let ena = Ena::new(bus.clone(), false).unwrap();
+        (bus, ena)
+    }
+
+    fn passes_traffic(ena: &mut Ena<MockBus>) {
+        let mut buf = vec![0u8; 2048];
+        for n in 0..300 { let f = frame(n, 3); assert!(ena.send(&f)); assert_eq!(ena.recv(&mut buf).map(|l| buf[..l].to_vec()), Some(f)); }
+    }
+
+    #[test]
+    fn ring_depth_is_bounded_by_the_cq_limit() {
+        // A device whose CQ limit is below the SQ limit: Linux uses the minimum of both.
+        let (bus, mut ena) = large(1);
+        bus.st().cq_depth_max = 64;
+        ena.init().expect("depth must follow the CQ limit, no ladder needed");
+        assert_eq!(ena.cq_variant(), 0);
+        let s = bus.st();
+        assert_eq!((s.tx.depth, s.rx.depth), (64, 64));
+        assert_eq!(ena.info.max_cq_depth, [64, 64]);
+        assert_eq!(ena.info.max_q, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn zero_cq_limit_means_unreported() {
+        let (bus, mut ena) = large(0);
+        bus.st().cq_depth_max = 0;
+        ena.init().expect("init");
+        { let s = bus.st(); assert_eq!((s.tx.depth, s.rx.depth), (TX_DEPTH, RX_DEPTH)); }
+    }
+
+    #[test]
+    fn cq_needing_host_info_walks_to_variant_one() {
+        let (bus, mut ena) = large(2);
+        ena.init().expect("variant 1 sets host info first");
+        assert_eq!(ena.cq_variant(), 1);
+        assert!(bus.st().host_info_set);
+        assert_eq!(bus.st().host_info_os, 1);
+        assert!(ena.notes.iter().any(|n| n.contains("CREATE_CQ dir 0 failed")), "{:?}", ena.notes);
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn cq_needing_interrupt_bit_works_polled_from_variant_two() {
+        let (bus, mut ena) = large(3);
+        ena.init().expect("variant 2 sets the interrupt-mode bit");
+        assert_eq!(ena.cq_variant(), 2);
+        assert!(bus.st().tx.irq_mode && bus.st().rx.irq_mode);
+        assert!(!ena.msix_active());
+        assert_eq!(bus.st().tx.msix_vector, MSIX_IO0 as u32);
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn cq_refused_with_llq_configured_falls_back_to_host_placement() {
+        let (bus, mut ena) = large(4);
+        ena.init().expect("variant 3 skips LLQ");
+        assert_eq!(ena.cq_variant(), 3);
+        assert!(!ena.llq_active());
+        assert!(bus.st().llq_set.is_none());
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn small_rings_variant_is_the_last_resort() {
+        let (bus, mut ena) = large(5);
+        bus.st().cq_depth_max = 4096;
+        bus.st().sq_depth_max = 4096;
+        ena.init().expect("variant 4 uses small rings");
+        assert_eq!(ena.cq_variant(), 4);
+        { let s = bus.st(); assert_eq!((s.tx.depth, s.rx.depth), (32, 64)); }
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn unfixable_cq_error_surfaces_after_the_ladder_with_notes() {
+        let (bus, mut ena) = large(6);
+        assert_eq!(ena.init(), Err(Error::Admin { opcode: op::CREATE_CQ, status: 6 }));
+        assert_eq!(ena.cq_variant(), 5);
+        assert!(ena.notes.iter().any(|n| n.starts_with("MAX_QUEUES")));
+        assert!(ena.notes.iter().any(|n| n.starts_with("DEVICE_ATTRIBUTES")));
+        assert!(bus.st().resets >= 6);
+    }
+
+    #[test]
+    fn cq_needing_big_entries_works_from_variant_five() {
+        let (bus, mut ena) = large(7);
+        ena.init().expect("variant 5 doubles the CQ entry sizes");
+        assert_eq!(ena.cq_variant(), 5);
+        { let s = bus.st(); assert_eq!((s.tx.cq_words, s.rx.cq_words), (4, 8)); assert_eq!(s.rx.depth, 128); }
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn working_variant_sticks_across_a_watchdog_reset() {
+        let (bus, mut ena) = large(2);
+        ena.init().unwrap();
+        bus.advance_ms(7000);
+        assert_eq!(ena.watchdog(), Watchdog::Reset("keep-alive timeout"));
+        assert_eq!(ena.cq_variant(), 1);
+        passes_traffic(&mut ena);
+    }
+
+    #[test]
+    fn plain_device_never_leaves_variant_zero() {
+        let (bus, ena) = up(false);
+        assert_eq!(ena.cq_variant(), 0);
+        assert!(!bus.st().host_info_set);
+        assert!(ena.notes.iter().any(|n| n.starts_with("MAX_QUEUES")));
     }
 }
