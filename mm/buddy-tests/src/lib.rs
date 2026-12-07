@@ -165,5 +165,23 @@ mod tests {
         assert_eq!(b, a, "pcp is LIFO");
         buddy::free(b, 0);
         assert_eq!(buddy::bad_frees(), before + 1);
+
+        // Two threads race to free the same order-0 frame: exactly one free
+        // may succeed, the other must be reported, and the frame must not
+        // come back from alloc twice.
+        for round in 0..2000 {
+            let a = buddy::try_alloc(0).expect("order-0 page");
+            let before = buddy::bad_frees();
+            let bar = std::sync::Barrier::new(2);
+            std::thread::scope(|sc| {
+                for _ in 0..2 { sc.spawn(|| { bar.wait(); buddy::free(a, 0); }); }
+            });
+            assert_eq!(buddy::bad_frees(), before + 1, "round {round}: exactly one racing free refused");
+            let x = buddy::try_alloc(0).expect("page");
+            let y = buddy::try_alloc(0).expect("page");
+            assert_ne!(x, y, "round {round}: frame handed out twice");
+            buddy::free(x, 0);
+            buddy::free(y, 0);
+        }
     }
 }

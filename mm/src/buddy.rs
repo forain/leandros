@@ -391,8 +391,9 @@ pub fn release_reserved(start: usize, end: usize) -> usize {
         let mut r = RESERVED.lock();
         let Some(i) = r.iter().position(|x| x.0 == s && x.1 == e && s != e) else { return 0 };
         r[i] = (0, 0);
+        // E first, S last: a reader that sees S == 0 then also sees E == 0.
         RES_E[i].store(0, Ordering::Release);
-        RES_S[i].store(0, Ordering::Relaxed);
+        RES_S[i].store(0, Ordering::Release);
     }
     let mut a = s.max(LOW_RESERVED_END);
     let mut n = 0;
@@ -443,8 +444,15 @@ fn overlaps_reserved(addr: usize, size: usize) -> bool {
     if bs != be && addr < be && bs < addr + size { return true; }
     let n = RES_N.load(Ordering::Acquire);
     for i in 0..n {
-        let e = RES_E[i].load(Ordering::Acquire);
-        let s = RES_S[i].load(Ordering::Relaxed);
+        // Torn-read guard: release_reserved zeroes E first, then S; a new
+        // reservation writes S then E. Read S, E, S again and retry on a
+        // mismatch, so a pair from two different reservations is never used.
+        let (mut s, mut e);
+        loop {
+            s = RES_S[i].load(Ordering::Acquire);
+            e = RES_E[i].load(Ordering::Acquire);
+            if RES_S[i].load(Ordering::Acquire) == s { break; }
+        }
         if s == e { continue; }
         if addr < e && s < addr + size { return true; }
     }
@@ -738,6 +746,20 @@ pub fn try_alloc(order: usize) -> Option<usize> {
     Some(addr)
 }
 
+/// [`try_alloc`] that never drains the per-CPU lists: for opportunistic
+/// allocations (fault-around) where failure just means a smaller order.
+#[track_caller]
+pub fn try_alloc_nodrain(order: usize) -> Option<usize> {
+    let loc = core::panic::Location::caller();
+    let addr = alloc_untracked(order)?;
+    if TAGS.load(Ordering::Relaxed) != 0 {
+        let slot = site_slot(loc);
+        charge(slot, 1isize << order);
+        tag_block(addr, order, slot as u8);
+    }
+    Some(addr)
+}
+
 /// Allocate 2^order contiguous pages that end at or below physical address
 /// `limit` — DMA memory for devices that address only part of RAM (an xHCI
 /// controller with AC64=0 reaches only the low 4 GiB). Walks the free lists
@@ -852,6 +874,20 @@ fn pcpbit_set(phys: usize, on: bool) {
         if on { w.fetch_or(m, Ordering::AcqRel); } else { w.fetch_and(!m, Ordering::AcqRel); }
     }
 }
+/// Atomically set the pcp bit of `phys`; true if it was already set (another
+/// free of the same frame, or the frame is parked on a pcp list).
+#[inline]
+fn pcpbit_try_claim(phys: usize) -> bool {
+    match pcpbit_word(phys) {
+        Some(w) => { let m = 1u64 << (phys / PAGE_SIZE % 64); w.fetch_or(m, Ordering::AcqRel) & m != 0 }
+        None => false,
+    }
+}
+/// True if any frame of the order-`order` block at `addr` is parked on a pcp list.
+fn block_has_pcp_frame(addr: usize, order: usize) -> bool {
+    if !covered(addr) { return false; }
+    (0..1usize << order).any(|i| pcpbit_test(addr + i * PAGE_SIZE))
+}
 /// True if `phys` is currently parked on a per-CPU list.
 #[inline]
 fn pcpbit_test(phys: usize) -> bool {
@@ -939,8 +975,7 @@ fn pcp_free(addr: usize) -> bool {
             free_locked(&mut lists, pages[n], 0);
         }
     }
-    pcpbit_set(addr, true);
-    pages[n] = addr;
+    pages[n] = addr; // pcp bit already set by `free`
     p.n.store(n + 1, Ordering::Relaxed);
     pcp_put(p);
     true
@@ -988,20 +1023,38 @@ pub fn free(addr: usize, order: usize) {
     }
     crate::mtetag::forget(addr, PAGE_SIZE << order);
     if order == 0 {
-        if CHECKS && covered(addr) && (unsafe { head_bit(addr) } || pcpbit_test(addr)) {
-            report_bad_free(addr, order, b"double free", loc); return;
+        // Claim the frame with an atomic test-and-set of its pcp bit: of two
+        // racing frees of the same frame exactly one wins, the other is refused.
+        // The bit stays set until the frame is off the pcp lists (alloc/drain)
+        // or on the global lists (cleared below, under FREE_LISTS).
+        if covered(addr) {
+            if pcpbit_try_claim(addr) {
+                report_bad_free(addr, order, b"double free", loc); return;
+            }
+            if CHECKS && unsafe { head_bit(addr) } {
+                pcpbit_set(addr, false);
+                report_bad_free(addr, order, b"double free", loc); return;
+            }
         }
         // The block is ours (untagging needs no lock) until it is parked.
         untag_block(addr, 0);
         if pcp_free(addr) { return; }
+    } else if CHECKS && block_has_pcp_frame(addr, order) {
+        report_bad_free(addr, order, b"double free", loc); return;
     }
     let mut lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
     if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
         drop(lists);
+        if order == 0 { pcpbit_set(addr, false); }
         report_bad_free(addr, order, b"double free", loc); return;
     }
+    // Under FREE_LISTS: the block is still ours until it is pushed below, and
+    // a racing double free has just been refused above (order 0: by the pcp
+    // bit claimed in this call, which stays set until the frame is listed;
+    // order > 0: by the head bit).
     if order != 0 { untag_block(addr, order); }
     free_locked(&mut lists, addr, order);
+    if order == 0 { pcpbit_set(addr, false); }
 }
 
 /// Insert a free block, coalescing with its buddies, with the lock held.

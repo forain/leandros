@@ -1597,7 +1597,7 @@ impl AddressSpace {
             let mut order = (usize::BITS - 1 - run.leading_zeros()) as usize;
             while order > 0 {
                 if crate::buddy::below_reserve(1usize << order) { order -= 1; continue; }
-                if let Some(blk) = crate::buddy::try_alloc(order) {
+                if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
                     let n = 1usize << order;
                     unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
                     let mut done = 0usize;

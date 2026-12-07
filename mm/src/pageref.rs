@@ -21,9 +21,8 @@ pub fn get(phys: usize) -> u32 {
 /// once per sibling created by `clone_as`).
 pub fn inc(phys: usize) {
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
-    let count = refs.entry(phys).or_insert(1);
-    *count += 1;
     crate::buddy::track_set(phys, true);
+    *refs.entry(phys).or_insert(1) += 1;
 }
 
 /// [`inc`] for every frame of `frames`, under one acquisition of the table.
@@ -31,8 +30,8 @@ pub fn inc_many(frames: &[usize]) {
     if frames.is_empty() { return; }
     let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     for &phys in frames {
-        *refs.entry(phys).or_insert(1) += 1;
         crate::buddy::track_set(phys, true);
+        *refs.entry(phys).or_insert(1) += 1;
     }
 }
 
