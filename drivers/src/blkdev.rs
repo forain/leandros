@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 use crate::partscan::{self, PartType, PartUuid, Table};
 use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
@@ -595,7 +595,26 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
     }
 }
 
-/// Commit `dev_idx`'s (or its disk's) volatile write cache.
+/// Like `write_blocks` with durability flags (`blockdev::WRITE_FUA` /
+/// `WRITE_PREFLUSH`): the device honours them natively or the trait default
+/// emulates them with flush.
+pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if buf.is_empty() || buf.len() % BLOCK != 0 { return false; }
+    let _io = io_enter();
+    let e = match get(dev_idx) { Some(e) => e, None => return false };
+    if entry_ro(dev_idx, &e) { return false; }
+    match locate(&e, blk, buf.len()) {
+        Some(lba) => {
+            let ok = e.dev.write_sectors_flags(lba, buf, flags).is_ok();
+            if ok { io_account(dev_idx, true, buf.len()); }
+            ok
+        }
+        None => false,
+    }
+}
+
+/// Commit `dev_idx`'s (or its disk's) volatile write cache: every write that
+/// completed before this call is durable when it returns true.
 pub fn flush(dev_idx: usize) -> bool {
     let _io = io_enter();
     get(dev_idx).map_or(false, |e| e.dev.flush().is_ok())
@@ -743,6 +762,21 @@ pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool {
         Some(lba) => e.dev.read_sectors(lba, buf).is_ok(),
         None => false,
     }
+}
+
+/// Read several `(byte_off, buf)` ranges of entry `idx` with all of them in flight at once on
+/// a device that supports it (NVMe); true when every range was read.
+pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
+    let _io = io_enter();
+    let e = match get(idx) { Some(e) => e, None => return false };
+    let mut b: alloc::vec::Vec<BlkReq<'_>> = alloc::vec::Vec::with_capacity(reqs.len());
+    for (off, buf) in reqs.iter_mut() {
+        match raw_locate(&e, *off, buf.len()) {
+            Some(lba) => b.push(BlkReq { write: false, lba, buf: &mut **buf }),
+            None => return false,
+        }
+    }
+    e.dev.submit_batch(&mut b).iter().all(|r| r.is_ok())
 }
 
 /// Write `buf` at `byte_off` within entry `idx`. `panic_path` selects the

@@ -39,6 +39,8 @@ pub struct Madt {
     pub vgic_maint: u32,
     /// GIC ITS bases (type 0x0F).
     pub its: [u64; MAX_ITS],
+    /// GIC ITS identifiers (MADT `GIC ITS ID`, matched against the IORT ITS group).
+    pub its_id: [u32; MAX_ITS],
     pub its_n: usize,
     /// Number of enabled GICC entries (CPUs).
     pub cpus: usize,
@@ -75,6 +77,7 @@ pub fn parse_madt(t: &[u8]) -> Option<Madt> {
             }
             0x0F if elen >= 20 && m.its_n < MAX_ITS => {
                 m.its[m.its_n] = u64_at(e, 8);
+                m.its_id[m.its_n] = u32_at(e, 4);
                 m.its_n += 1;
             }
             _ => {}
@@ -217,13 +220,20 @@ pub fn parse_fadt_psci(t: &[u8]) -> Psci {
 pub const MAX_IORT_MAP: usize = 8;
 
 /// One IORT ID mapping: RIDs `[input, input+count)` -> DeviceIDs from `output`.
+/// `its_id` is the first ITS identifier of the target ITS group (matches the
+/// MADT `GIC ITS ID`), `u32::MAX` when unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IortMap { pub input: u32, pub count: u32, pub output: u32 }
+pub struct IortMap { pub input: u32, pub count: u32, pub output: u32, pub its_id: u32 }
 
-/// Collect the ID mappings of the first PCI root complex (segment 0) whose
-/// target is an ITS group node (type 0). Mappings that go through an SMMU
-/// (type 3/4) are skipped: the SMMU stream-ID chain is not followed.
-/// Returns how many were stored in `out`.
+fn iort_its_id(t: &[u8], node: usize) -> u32 {
+    // ITS group: header 16, ITS count @16, identifiers @20...
+    if node + 24 <= t.len() && u32_at(t, node + 16) > 0 { u32_at(t, node + 20) } else { u32::MAX }
+}
+
+/// Collect the ID mappings of the first PCI root complex (segment 0) that end
+/// at an ITS group node (type 0), directly or through one SMMU node (type 3
+/// SMMUv1/2 or 4 SMMUv3): the RC's output (a stream ID) is then translated by
+/// the SMMU's own ID mapping to the DeviceID. Returns how many were stored.
 pub fn parse_iort(t: &[u8], out: &mut [IortMap]) -> usize {
     if t.len() < 48 || &t[0..4] != b"IORT" { return 0; }
     let nodes = u32_at(t, 36) as usize;
@@ -241,17 +251,55 @@ pub fn parse_iort(t: &[u8], out: &mut [IortMap]) -> usize {
                 let e = off + moff + i * 20;
                 if e + 20 > t.len() || n >= out.len() { break; }
                 let target = u32_at(t, e + 12) as usize;
-                if target >= t.len() || t[target] != 0 { continue; }
+                if target + 16 > t.len() { continue; }
                 let single = u32_at(t, e + 16) & 1 != 0;
                 let count = if single { 1 } else { u32_at(t, e + 4).saturating_add(1) };
-                out[n] = IortMap { input: u32_at(t, e), count, output: u32_at(t, e + 8) };
-                n += 1;
+                let (input, rc_out) = (u32_at(t, e), u32_at(t, e + 8));
+                match t[target] {
+                    0 => {
+                        out[n] = IortMap { input, count, output: rc_out, its_id: iort_its_id(t, target) };
+                        n += 1;
+                    }
+                    3 | 4 => {
+                        // One SMMU hop: find the SMMU mapping covering the stream IDs.
+                        let scnt = u32_at(t, target + 8) as usize;
+                        let smoff = u32_at(t, target + 12) as usize;
+                        for j in 0..scnt {
+                            let se = target + smoff + j * 20;
+                            if se + 20 > t.len() || n >= out.len() { break; }
+                            if u32_at(t, se + 16) & 1 != 0 { continue; } // single: SMMU's own MSIs
+                            let st = u32_at(t, se + 12) as usize;
+                            if st + 16 > t.len() || t[st] != 0 { continue; }
+                            let (sin, sc, sout) = (u32_at(t, se), u32_at(t, se + 4).saturating_add(1), u32_at(t, se + 8));
+                            if rc_out >= sin && (rc_out - sin) < sc {
+                                out[n] = IortMap { input, count, output: sout + (rc_out - sin), its_id: iort_its_id(t, st) };
+                                n += 1;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             break;
         }
         off += len;
     }
     n
+}
+
+/// Walk every IORT node; `f(type, node offset, node bytes)`.
+pub fn iort_nodes(t: &[u8], f: &mut dyn FnMut(u8, usize, &[u8])) {
+    if t.len() < 48 || &t[0..4] != b"IORT" { return; }
+    let nodes = u32_at(t, 36) as usize;
+    let mut off = u32_at(t, 40) as usize;
+    for _ in 0..nodes {
+        if off + 16 > t.len() { break; }
+        let len = u16_at(t, off + 1) as usize;
+        if len < 16 || off + len > t.len() { break; }
+        f(t[off], off, &t[off..off + len]);
+        off += len;
+    }
 }
 
 // ── Whole platform ───────────────────────────────────────────────────────────
@@ -266,6 +314,8 @@ pub struct Platform {
     pub psci: Psci,
     pub iort: [IortMap; MAX_IORT_MAP],
     pub iort_n: usize,
+    /// The raw IORT (for the boot-time dump), empty when absent.
+    pub iort_raw: &'static [u8],
 }
 
 unsafe fn table<'a>(rsdp: u64, hhdm: u64, sig: &[u8; 4]) -> Option<&'a [u8]> {
@@ -293,6 +343,7 @@ pub unsafe fn discover(rsdp: u64, hhdm: u64) -> Platform {
         psci: table(rsdp, hhdm, b"FACP").map_or(Psci::None, parse_fadt_psci),
         iort,
         iort_n,
+        iort_raw: table(rsdp, hhdm, b"IORT").unwrap_or(&[]),
     }
 }
 

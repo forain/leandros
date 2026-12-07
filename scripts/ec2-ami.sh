@@ -17,7 +17,7 @@
 # spends money on the caller's AWS account); see docs/hardware/aws-ec2.md.
 #
 # Environment: AWS_REGION (or --region), EC2_AMI_NAME, EC2_KEY_NAME, EC2_SG_ID,
-#   EC2_INSTANCE_TYPE (t3.micro | t4g.small), EC2_MAX_MINUTES (required for
+#   EC2_INSTANCE_TYPE (t3a.nano | t4g.nano), EC2_MAX_MINUTES (required for
 #   run), EC2_SNAPSHOT_ID / EC2_AMI_ID / EC2_INSTANCE_ID (steps after upload).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,8 +39,8 @@ done
 CMD="${1:-}"; ARCH="${2:-}"
 case "$CMD" in upload|register|all|run|console|teardown) ;; *) die "usage: $0 [--dry-run] <upload|register|all|run|console|teardown> <x86_64|aarch64>" ;; esac
 case "$ARCH" in
-    x86_64)  EC2ARCH=x86_64; ITYPE="${EC2_INSTANCE_TYPE:-t3.micro}" ;;
-    aarch64) EC2ARCH=arm64;  ITYPE="${EC2_INSTANCE_TYPE:-t4g.small}" ;;
+    x86_64)  EC2ARCH=x86_64; ITYPE="${EC2_INSTANCE_TYPE:-t3a.nano}" ;;
+    aarch64) EC2ARCH=arm64;  ITYPE="${EC2_INSTANCE_TYPE:-t4g.nano}" ;;
     *) die "arch must be x86_64 or aarch64" ;;
 esac
 [[ -n "$IMAGE" ]] || IMAGE="build/ec2-$ARCH.img"
@@ -65,6 +65,11 @@ cap() {  # cap <placeholder> cmd...
     if (( DRY )); then { printf '+'; printf ' %q' "$@"; printf '\n'; } >&3; echo "$ph"; else "$@"; fi
 }
 
+# Everything this script creates carries this tag, and teardown deletes only
+# resources that carry it (the account may hold unrelated instances/images).
+TAGKEY=Project; TAGVAL=leandros-test
+TAGSPEC="{Key=$TAGKEY,Value=$TAGVAL}"
+
 SNAP="${EC2_SNAPSHOT_ID:-}"
 INST="${EC2_INSTANCE_ID:-}"
 
@@ -73,7 +78,7 @@ do_upload() {
         command -v coldsnap >/dev/null || die "coldsnap not found (cargo install coldsnap)"
         [[ -f "$IMAGE" ]] || die "missing $IMAGE - run scripts/ec2-image.sh $ARCH"
     fi
-    SNAP="$(cap snap-DRYRUN coldsnap --region "$REGION" upload "$IMAGE")"
+    SNAP="$(cap snap-DRYRUN coldsnap --region "$REGION" upload --omit-zero-blocks --workers "${EC2_UPLOAD_WORKERS:-16}" --tag "Key=$TAGKEY,Value=$TAGVAL" "$IMAGE")"
     run coldsnap --region "$REGION" wait "$SNAP"
 }
 do_register() {
@@ -81,6 +86,7 @@ do_register() {
     AMI="$(cap ami-DRYRUN aws ec2 register-image --region "$REGION" --name "$NAME" \
         --architecture "$EC2ARCH" --boot-mode uefi --ena-support --sriov-net-support simple \
         --virtualization-type hvm --imds-support v2.0 --root-device-name "$ROOTDEV" \
+        --tag-specifications "ResourceType=image,Tags=[$TAGSPEC]" \
         --block-device-mappings "DeviceName=$ROOTDEV,Ebs={SnapshotId=$SNAP,VolumeType=gp3,DeleteOnTermination=true}" \
         --query ImageId --output text)"
     echo "ami: $AMI"
@@ -94,7 +100,8 @@ do_run() {
         --instance-initiated-shutdown-behavior terminate \
         --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1 \
         --key-name "$EC2_KEY_NAME" --security-group-ids "$EC2_SG_ID" \
-        --tag-specifications "ResourceType=instance,Tags=[{Key=lane,Value=ec2}]" \
+        --tag-specifications "ResourceType=instance,Tags=[$TAGSPEC]" \
+        "ResourceType=volume,Tags=[$TAGSPEC]" "ResourceType=spot-instances-request,Tags=[$TAGSPEC]" \
         --query 'Instances[0].InstanceId' --output text)"
     echo "instance: $INST"
 }
@@ -102,10 +109,28 @@ do_console() {
     [[ -n "$INST" ]] || die "no instance: set EC2_INSTANCE_ID"
     run aws ec2 get-console-output --region "$REGION" --instance-id "$INST" --latest --output text
 }
+# True when resource $1 carries the Project=leandros-test tag (dry run: yes).
+tagged() {
+    (( DRY )) && return 0
+    local n
+    n="$(aws ec2 describe-tags --region "$REGION" \
+        --filters "Name=resource-id,Values=$1" "Name=key,Values=$TAGKEY" "Name=value,Values=$TAGVAL" \
+        --query 'length(Tags)' --output text)"
+    [[ "$n" == 1 ]]
+}
 do_teardown() {
-    [[ -n "$INST" ]] && run aws ec2 terminate-instances --region "$REGION" --instance-ids "$INST"
-    [[ -n "$AMI" ]] && run aws ec2 deregister-image --region "$REGION" --image-id "$AMI"
-    [[ -n "$SNAP" ]] && run aws ec2 delete-snapshot --region "$REGION" --snapshot-id "$SNAP"
+    if [[ -n "$INST" ]]; then
+        if tagged "$INST"; then run aws ec2 terminate-instances --region "$REGION" --instance-ids "$INST"
+        else echo "ec2-ami: $INST is not tagged $TAGKEY=$TAGVAL, left alone" >&2; fi
+    fi
+    if [[ -n "$AMI" ]]; then
+        if tagged "$AMI"; then run aws ec2 deregister-image --region "$REGION" --image-id "$AMI"
+        else echo "ec2-ami: $AMI is not tagged $TAGKEY=$TAGVAL, left alone" >&2; fi
+    fi
+    if [[ -n "$SNAP" ]]; then
+        if tagged "$SNAP"; then run aws ec2 delete-snapshot --region "$REGION" --snapshot-id "$SNAP"
+        else echo "ec2-ami: $SNAP is not tagged $TAGKEY=$TAGVAL, left alone" >&2; fi
+    fi
     return 0
 }
 

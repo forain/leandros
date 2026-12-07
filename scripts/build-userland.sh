@@ -198,6 +198,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # preadtest: 8 threads pread/pwrite one shared block-device fd (positional VFS ops).
     echo "[userland] Building preadtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/preadtest" userland/preadtest/preadtest.c -lpthread
+    # nvmebench: fio-like IOPS bench over one block device (lane nvmeq).
+    echo "[userland] Building nvmebench (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/nvmebench" userland/nvmebench/nvmebench.c -lpthread
     # kexectest: kexec_file_load of /boot/kexec (load, re-load, bad flags, unload).
     echo "[userland] Building kexectest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/kexectest" userland/kexectest/kexectest.c

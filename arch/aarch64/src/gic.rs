@@ -194,7 +194,7 @@ pub fn gicr_frames() -> usize {
 }
 
 /// HHDM virtual base of the `i`-th redistributor frame across all ranges.
-unsafe fn gicr_virt(i: usize) -> Option<usize> {
+pub(crate) unsafe fn gicr_virt(i: usize) -> Option<usize> {
     let mut left = i;
     for r in 0..GICR_MAX_RANGES {
         let (b, l) = gicr_ranges(r)?;
@@ -289,11 +289,14 @@ pub const SPURIOUS: u32 = 1023;
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
-unsafe fn gicd_r32(off: usize) -> u32 {
+pub(crate) unsafe fn gicd_r32(off: usize) -> u32 {
     let base = mm::phys_to_virt(gicd_base());
     ((base + off) as *const u32).mmio_read()
 }
-unsafe fn gicd_w32(off: usize, v: u32) {
+
+/// GICD_CTLR for boot logs.
+pub(crate) fn gicd_ctlr_for_log() -> u32 { unsafe { gicd_r32(GICD_CTLR) } }
+pub(crate) unsafe fn gicd_w32(off: usize, v: u32) {
     let base = mm::phys_to_virt(gicd_base());
     ((base + off) as *mut u32).mmio_write(v)
 }
