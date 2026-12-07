@@ -3,7 +3,7 @@
 //! kernel wraps it in its own adapter and runs the normal registry path. Included only by
 //! modules/{nvme,virtio-blk}.
 
-pub use crate::blockdev::{BlkErr, BlockDevice};
+pub use crate::blockdev::{BlkErr, BlkReq, BlockDevice};
 use kmod_abi::{KBlkDesc, KBlkOps};
 
 type Dev = &'static dyn BlockDevice;

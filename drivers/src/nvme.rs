@@ -1,5 +1,5 @@
-//! NVMe (PCI class 01:08:02) block driver: admin queue, Identify, one I/O
-//! queue pair, polled completion, PRP lists, flush, and an orderly CC.SHN
+//! NVMe (PCI class 01:08:02) block driver: admin queue, Identify, per-CPU I/O
+//! queue pairs with many commands in flight, PRP lists, flush, and an orderly CC.SHN
 //! shutdown on power-off/restart. Every active namespace is registered with
 //! the block registry as `nvme<C>n<NSID>`; the registry then scans its
 //! partition table (`nvme0n1p1`, `nvme0n1p2`, ...).
@@ -29,16 +29,16 @@
 //!
 //! # Bring-up (Linux `nvme_pci_configure_admin_queue` + `nvme_init_ctrl`)
 //!
-//! 1. Memory decode + bus master on, INTx disabled (we poll; nothing may
-//!    assert a line), every interrupt vector masked in INTMS.
+//! 1. Memory decode + bus master on, INTx disabled (MSI-X or polling; nothing
+//!    may assert a line), every interrupt vector masked in INTMS.
 //! 2. The controller may be in whatever state the firmware left it: if
 //!    CC.EN=1 but CSTS.RDY=0 we first wait for RDY=1 (changing EN mid
 //!    transition is undefined), then clear EN and wait for RDY=0. All waits
 //!    are bounded by CAP.TO (500 ms units).
 //! 3. Admin queues, CC (MPS = CAP.MPSMIN, IOSQES 6, IOCQES 4, NVM command
 //!    set), EN=1, wait RDY=1. CSTS.CFS at any point fails the controller.
-//! 4. Identify Controller, Set Features Number of Queues (1/1), Create I/O
-//!    CQ then SQ (interrupts disabled on the CQ), Identify active namespace
+//! 4. Identify Controller, Set Features Number of Queues, Create I/O
+//!    CQ then SQ for each pair (interrupts on the CQ with MSI-X), Identify active namespace
 //!    list (or 1..=NN on a 1.0 controller), Identify Namespace for each.
 //! 5. APST (Samsung PM9xx-class drives have a history of falling off the bus
 //!    from their deepest idle states, Linux NVME_QUIRK_NO_DEEPEST_PS /
@@ -48,30 +48,32 @@
 //!
 //! # I/O
 //!
-//! One command at a time per controller (a sleeping `KMutex` around the queue
-//! state): an SSD answers a 4 KiB read in ~100 us, far below the cost of any
-//! queueing we could add, and the root filesystem lives on the USB stick.
-//! Data goes through a 256 KiB physically contiguous bounce buffer whose PRP
-//! list is built once, so a command never needs more than PRP1 + PRP2. The
-//! largest command is min(256 KiB, MDTS).
+//! Many commands in flight (see the I/O queue section below). Up to `MAX_IOQ` queue pairs per
+//! controller, as many as it grants (`nvme.queues=N`); a request runs on the queue of the CPU that
+//! made it. Each queue has `MAX_SLOTS` command slots: the slot index is the command id, and a
+//! slot owns a 64 KiB physically contiguous bounce buffer plus its PRP list, so a command never
+//! needs more than PRP1 + PRP2 (or one list). A request larger than the largest command
+//! (min(64 KiB, MDTS)) is split and all its commands are queued under one doorbell; with no free
+//! slot the caller parks until one frees (queue-full backpressure). `BlockDevice::submit_batch`
+//! queues several requests together the same way.
 //!
-//! Completion is polled: spin for the first 200 us, then — when the caller
-//! may sleep — park in short slices, else keep spinning with interrupt
-//! windows (the `usb_storage` contract). MSI-X (x86_64 only; aarch64 waits for
-//! the ITS) is opt-in (`nvme.msix=1`): on QEMU it measured no CPU win over
-//! the polled slices (see the lane note), so it stays off by default on
-//! hardware we have never booted; `nvme.msix=0` forces polling. One MSI-X vector serves the admin queue and
-//! the I/O CQ (IV 0); the ISR only counts and wakes the waiter, and a sleeping
-//! waiter still re-checks the CQ every 2 ms, so a lost interrupt costs 2 ms,
-//! never a hang. The spin phase (first 200 us) is unchanged.
+//! Completion: the first 200 us of a command spin; then a caller that may sleep parks on its own
+//! slot (interrupt wake-up with MSI-X, timed sleeps when polled), else it keeps spinning with
+//! interrupt windows (the `usb_storage` contract). Any waiter reaps the CQ and files every completion
+//! into its slot, so commands finish in any order. MSI-X (x86_64, and aarch64 with the ITS) is on
+//! unless `nvme.msix=0`: vector 0 serves the admin queue, vectors 1.. the I/O CQs (shared when the
+//! table is small); the handler only reaps and wakes, and a sleeping waiter still re-checks the CQ
+//! every 2 ms, so a lost interrupt costs 2 ms, never a hang. `nvme.serial=1` runs one request at a
+//! time per controller (the old behaviour).
 //!
-//! A command that times out (30 s I/O, 10 s admin), or a controller fatal
-//! status (CSTS.CFS) while waiting, triggers a controller reset like Linux's
-//! `nvme_reset_ctrl`: CC.EN = 0, wait CSTS.RDY = 0, re-initialise the admin
-//! queue, enable, re-create the I/O queue pair, then re-submit the command
-//! (the only one in flight). A command gets `MAX_RESETS` resets; when they
-//! are spent, or a reset itself fails, the controller is marked dead and
-//! every later request fails with EIO.
+//! A command that gets no completion for the I/O timeout (30 s, 300 s on Amazon) is aborted
+//! (admin Abort) and given 10 s more; then, like a controller fatal status (CSTS.CFS), it
+//! triggers a controller reset like Linux's `nvme_reset_ctrl`: new commands wait, CC.EN = 0, wait
+//! CSTS.RDY = 0, every command in flight is thrown away (its owner resubmits it), the admin queue
+//! is re-initialised, the controller enabled and all I/O queue pairs re-created. A command gets
+//! `MAX_RESETS` resets; when they are spent, or a reset itself fails, the controller is marked dead
+//! and every later request fails with EIO. A Flush is queued once the writes the caller saw complete
+//! are done; `write_sectors_fua` sets the FUA bit on a controller with a volatile write cache.
 //!
 //! # Diagnostics
 //!
@@ -86,14 +88,14 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::kenv::{mm, sched};
 use crate::kenv::sched::ksync::KMutex;
 use crate::kenv::irq::{IrqHandler, IrqReturn, MsixTable};
 use crate::kenv::IrqWait;
 
-use crate::blkdev::{self, BlkErr, BlockDevice};
+use crate::blkdev::{self, BlkErr, BlkReq, BlockDevice};
 use crate::partscan;
 use crate::kenv::pci::{serial_debug, PciDevice, PciFunction};
 
@@ -127,6 +129,7 @@ const ADM_CREATE_CQ: u8 = 0x05;
 const ADM_IDENTIFY: u8 = 0x06;
 const ADM_SET_FEATURES: u8 = 0x09;
 const ADM_GET_FEATURES: u8 = 0x0A;
+const ADM_ABORT: u8 = 0x0C;
 
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
@@ -140,9 +143,19 @@ const FEAT_APST: u32 = 0x0C;
 
 const ADMIN_QDEPTH: u16 = 32;
 const IO_QDEPTH: u16 = 64;
+/// Commands in flight per I/O queue (one slot each); at most 64 (bit mask), below `IO_QDEPTH`.
+const MAX_SLOTS: usize = 32;
+/// Bounce buffer per slot = largest command.
+const SLOT_BYTES: usize = 64 * 1024;
+/// PRP list bytes per slot inside the queue's list page.
+const PRP_LIST_STRIDE: usize = 128;
+/// I/O queue pairs per controller at most (per-CPU, modulo).
+const MAX_IOQ: usize = 4;
+/// After an Abort, how long the command gets to complete before the controller is reset.
+const ABORT_GRACE_NS: u64 = 10_000_000_000;
+/// How long the admin Abort command itself may take.
+const ABORT_CMD_NS: u64 = 2_000_000_000;
 /// Bounce buffer: 2^6 pages = 256 KiB, physically contiguous.
-const DATA_ORDER: usize = 6;
-const DATA_BYTES: usize = 4096 << DATA_ORDER;
 const ADMIN_TIMEOUT_NS: u64 = 10_000_000_000;
 const IO_TIMEOUT_NS: u64 = 30_000_000_000;
 /// Controller resets one command may trigger before the controller is dead.
@@ -169,8 +182,12 @@ pub static NS_REGISTERED: core::sync::atomic::AtomicUsize = core::sync::atomic::
 static QUIRK_AMZN: AtomicBool = AtomicBool::new(false);
 /// `nvme.rw=0` was given explicitly: keeps even an Amazon root disk read-only.
 static RW_FORCED_RO: AtomicBool = AtomicBool::new(false);
-/// `nvme.msix=`: 0 = polled, 1 = MSI-X, 2 (unset) = polled (opt-in).
+/// `nvme.msix=`: 0 = polled, 1 or 2 (unset) = MSI-X wherever the platform has it (x86_64, aarch64 with an ITS).
 static MSIX_MODE: AtomicU8 = AtomicU8::new(2);
+/// `nvme.queues=<n>`: I/O queue pairs to ask for (1..=MAX_IOQ).
+static WANT_QUEUES: AtomicU8 = AtomicU8::new(MAX_IOQ as u8);
+/// `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour; A/B baseline and escape hatch).
+static SERIAL: AtomicBool = AtomicBool::new(false);
 /// `nvme.io_timeout=<seconds>`: I/O command timeout override (0 = default).
 static IO_TIMEOUT_S: AtomicU64 = AtomicU64::new(0);
 
@@ -188,6 +205,10 @@ fn parse_cmdline(cmdline: &str) {
             t if t.starts_with("blk.rw=") && t.len() > 7 => RW.store(true, Ordering::Relaxed),
             "nvme.msix=0" => MSIX_MODE.store(0, Ordering::Relaxed),
             "nvme.msix=1" => MSIX_MODE.store(1, Ordering::Relaxed),
+            t if t.starts_with("nvme.queues=") => {
+                if let Ok(v) = t[12..].parse::<u8>() { WANT_QUEUES.store(v.clamp(1, MAX_IOQ as u8), Ordering::Relaxed); }
+            }
+            "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
             "nvme.apst=keep" => APST_KEEP.store(true, Ordering::Relaxed),
             "nvme.shutdown=0" => SHUTDOWN_ON.store(false, Ordering::Relaxed),
             "nvme.disable=1" | "nvme=off" => DISABLED.store(true, Ordering::Relaxed),
@@ -286,10 +307,22 @@ static IRQ_COUNT: [AtomicU64; MAX_CTRLS] = [const { AtomicU64::new(0) }; MAX_CTR
 /// Longest a sleeping waiter goes without re-checking the CQ.
 const IRQ_SLICE_MS: u64 = 2;
 
+/// Queue table the interrupt handler walks: [controller][queue index].
+static QTAB: [[AtomicUsize; MAX_IOQ]; MAX_CTRLS] = [const { [const { AtomicUsize::new(0) }; MAX_IOQ] }; MAX_CTRLS];
+
+/// MSI-X handler; ctx = controller index << 8 | table entry. Reaps the I/O CQs on that
+/// entry (each completion wakes its own waiter) and wakes the admin waiter on entry 0.
 extern "C" fn nvme_irq(ctx: usize) -> IrqReturn {
-    if ctx >= MAX_CTRLS { return IrqReturn::None; }
-    if IRQ_COUNT[ctx].fetch_add(1, Ordering::Relaxed) == 0 { serial_debug("[NVME] first MSI-X interrupt\n"); }
-    IRQ_WAIT[ctx].notify();
+    let (ci, vec) = (ctx >> 8, ctx & 0xFF);
+    if ci >= MAX_CTRLS { return IrqReturn::None; }
+    if IRQ_COUNT[ci].fetch_add(1, Ordering::Relaxed) == 0 { serial_debug("[NVME] first MSI-X interrupt\n"); }
+    for qi in 0..MAX_IOQ {
+        let p = QTAB[ci][qi].load(Ordering::Acquire);
+        if p == 0 { continue; }
+        let q = unsafe { &*(p as *const IoQ) };
+        if q.iv as usize == vec { q.irqs.fetch_add(1, Ordering::Relaxed); q.reap(); }
+    }
+    if vec == 0 { IRQ_WAIT[ci].notify(); }
     IrqReturn::Handled
 }
 
@@ -417,6 +450,280 @@ impl Queue {
     }
 }
 
+// ── I/O queues: many commands in flight ──────────────────────────────────────
+//
+// Every I/O queue pair owns `MAX_SLOTS` command slots. A slot is a command id
+// (the slot index), a 64 KiB bounce buffer with its PRP list, and a completion
+// record. A submitter claims a slot, fills it, writes the SQ entry under the
+// short SQ lock and rings the doorbell. Whoever polls the CQ (a waiter, or the
+// MSI-X handler) writes each completion into the slot named by its command id,
+// so completions arrive in any order. The CQ lock is only ever *tried* by the
+// handler and by waiters; the holder re-checks the phase bit after unlocking, so
+// a completion posted while somebody else reaps is never missed.
+
+/// Spin lock for the short queue sections: preemption off while held, never
+/// slept under. The interrupt handler only `try_lock`s it.
+struct PLock<T> { l: AtomicBool, d: core::cell::UnsafeCell<T> }
+unsafe impl<T: Send> Sync for PLock<T> {}
+unsafe impl<T: Send> Send for PLock<T> {}
+struct PGuard<'a, T> { m: &'a PLock<T> }
+impl<T> PLock<T> {
+    const fn new(v: T) -> Self { PLock { l: AtomicBool::new(false), d: core::cell::UnsafeCell::new(v) } }
+    fn lock(&self) -> PGuard<'_, T> {
+        sched::preempt_disable();
+        while self.l.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+        PGuard { m: self }
+    }
+    fn try_lock(&self) -> Option<PGuard<'_, T>> {
+        sched::preempt_disable();
+        if self.l.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() { Some(PGuard { m: self }) }
+        else { sched::preempt_enable_no_resched(); None }
+    }
+}
+impl<T> core::ops::Deref for PGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.m.d.get() } }
+}
+impl<T> core::ops::DerefMut for PGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.m.d.get() } }
+}
+impl<T> Drop for PGuard<'_, T> {
+    fn drop(&mut self) { self.m.l.store(false, Ordering::Release); sched::preempt_enable_no_resched(); }
+}
+
+const SLOT_FREE: u32 = 0;
+const SLOT_INFLIGHT: u32 = 1;
+const SLOT_DONE: u32 = 2;
+/// A controller reset threw the command away; the owner resubmits it.
+const SLOT_ABORTED: u32 = 3;
+
+/// Controller-wide flags shared by the queues and the control path.
+struct Core {
+    /// A controller reset is running: nothing may be queued.
+    resetting: AtomicBool,
+    /// The controller is gone for good (resets exhausted or failed).
+    dead: AtomicBool,
+    /// Bumped by every completed reset.
+    gen: AtomicU32,
+    /// Shutdown started: new I/O is refused, in-flight I/O drains.
+    closing: AtomicBool,
+    /// CC.SHN done.
+    shut_down: AtomicBool,
+}
+
+struct Slot {
+    data: *mut u8,
+    data_phys: usize,
+    /// PRP list for pages 1..N of `data`.
+    prp_phys: usize,
+    state: AtomicU32,
+    status: AtomicU32,
+    dw0: AtomicU32,
+    wait: IrqWait,
+}
+
+struct SqState { tail: u16, free: u64 }
+
+struct IoQ {
+    qid: u16,
+    /// MSI-X table entry of the completion queue.
+    iv: u16,
+    depth: u16,
+    irq: AtomicBool,
+    sq_phys: usize,
+    cq_phys: usize,
+    sq: *mut u32,
+    cq: *const u32,
+    /// Absolute doorbell addresses.
+    sq_db: usize,
+    cq_db: usize,
+    sqs: PLock<SqState>,
+    cqs: PLock<()>,
+    /// CQ head in bits 15:0, expected phase in bit 16.
+    head: AtomicU32,
+    slots: Vec<Slot>,
+    freewait: IrqWait,
+    free_waiters: AtomicU32,
+    inflight: AtomicU32,
+    /// Completions that named no in-flight command.
+    stale: AtomicU32,
+    /// Interrupt handler runs.
+    irqs: AtomicU64,
+}
+unsafe impl Send for IoQ {}
+unsafe impl Sync for IoQ {}
+
+impl IoQ {
+    /// Allocate rings, slots and PRP lists; `limit` is the DMA ceiling (all of it below).
+    fn new(qid: u16, iv: u16, depth: u16, page: usize, page_order: usize, regs: usize, stride: usize, limit: u64) -> Option<IoQ> {
+        let order = |b: usize| -> usize { let mut o = page_order; while (4096usize << o) < b { o += 1; } o };
+        let ok = |p: usize, n: usize| (p + n) as u64 <= limit;
+        let (sq_b, cq_b) = (depth as usize * 64, depth as usize * 16);
+        let sq_phys = mm::buddy::alloc(order(sq_b))?;
+        let cq_phys = mm::buddy::alloc(order(cq_b))?;
+        if !ok(sq_phys, sq_b) || !ok(cq_phys, cq_b) { return None; }
+        let sq = mm::phys_to_virt(sq_phys) as *mut u32;
+        let cq = mm::phys_to_virt(cq_phys) as *mut u32;
+        unsafe {
+            core::ptr::write_bytes(sq as *mut u8, 0, 4096 << order(sq_b));
+            core::ptr::write_bytes(cq as *mut u8, 0, 4096 << order(cq_b));
+        }
+        let prp_phys = mm::buddy::alloc(page_order)?;
+        if !ok(prp_phys, page) { return None; }
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(prp_phys) as *mut u8, 0, page); }
+        let mut slots = Vec::with_capacity(MAX_SLOTS);
+        let slot_pages = SLOT_BYTES / page;
+        for i in 0..MAX_SLOTS {
+            let data_phys = mm::buddy::alloc(order(SLOT_BYTES))?;
+            if !ok(data_phys, SLOT_BYTES) { return None; }
+            let list_phys = prp_phys + i * PRP_LIST_STRIDE;
+            unsafe {
+                let l = mm::phys_to_virt(list_phys) as *mut u64;
+                for j in 1..slot_pages { l.add(j - 1).write_volatile((data_phys + j * page) as u64); }
+            }
+            slots.push(Slot {
+                data: mm::phys_to_virt(data_phys) as *mut u8,
+                data_phys,
+                prp_phys: list_phys,
+                state: AtomicU32::new(SLOT_FREE),
+                status: AtomicU32::new(0),
+                dw0: AtomicU32::new(0),
+                wait: IrqWait::new(),
+            });
+        }
+        Some(IoQ {
+            qid, iv, depth,
+            irq: AtomicBool::new(false),
+            sq_phys, cq_phys, sq, cq: cq as *const u32,
+            sq_db: regs + DOORBELL_BASE + (2 * qid as usize) * stride,
+            cq_db: regs + DOORBELL_BASE + (2 * qid as usize + 1) * stride,
+            sqs: PLock::new(SqState { tail: 0, free: (1u64 << MAX_SLOTS) - 1 }),
+            cqs: PLock::new(()),
+            head: AtomicU32::new(1 << 16),
+            slots,
+            freewait: IrqWait::new(),
+            free_waiters: AtomicU32::new(0),
+            inflight: AtomicU32::new(0),
+            stale: AtomicU32::new(0),
+            irqs: AtomicU64::new(0),
+        })
+    }
+
+    fn is_irq(&self) -> bool { self.irq.load(Ordering::Relaxed) }
+
+    /// Take a free slot (its bounce buffer is now the caller's).
+    fn claim(&self, nowait: bool) -> Option<usize> {
+        let mut g = if nowait { self.sqs.try_lock()? } else { self.sqs.lock() };
+        if g.free == 0 { return None; }
+        let s = g.free.trailing_zeros() as usize;
+        g.free &= !(1u64 << s);
+        drop(g);
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        Some(s)
+    }
+
+    fn has_free(&self) -> bool { self.sqs.try_lock().map_or(true, |g| g.free != 0) }
+
+    fn release(&self, s: usize) {
+        self.slots[s].state.store(SLOT_FREE, Ordering::Release);
+        { let mut g = self.sqs.lock(); g.free |= 1u64 << s; }
+        self.inflight.fetch_sub(1, Ordering::Relaxed);
+        if self.free_waiters.load(Ordering::Relaxed) != 0 { self.freewait.notify(); }
+    }
+
+    /// Put `cmd` (command id = slot) in the SQ. False when a reset is running or the
+    /// controller is dead (or, with `nowait`, the lock is busy): nothing was queued.
+    fn queue(&self, core: &Core, s: usize, mut cmd: Cmd, ring: bool, nowait: bool) -> bool {
+        let mut g = if nowait { match self.sqs.try_lock() { Some(g) => g, None => return false } } else { self.sqs.lock() };
+        if core.resetting.load(Ordering::SeqCst) || core.dead.load(Ordering::SeqCst) { return false; }
+        cmd.0[0] = (cmd.0[0] & 0xFFFF) | (s as u32) << 16;
+        self.slots[s].state.store(SLOT_INFLIGHT, Ordering::Release);
+        unsafe {
+            let e = self.sq.add(g.tail as usize * 16);
+            for (i, &d) in cmd.0.iter().enumerate() { e.add(i).write_volatile(d); }
+        }
+        g.tail = (g.tail + 1) % self.depth;
+        if ring { wmb(); mmio_wr32(self.sq_db, g.tail as u32); }
+        true
+    }
+
+    /// Doorbell for everything queued so far.
+    fn ring(&self) {
+        let g = self.sqs.lock();
+        wmb();
+        mmio_wr32(self.sq_db, g.tail as u32);
+    }
+
+    /// True when the CQ holds an entry nobody consumed yet.
+    fn pending(&self) -> bool {
+        let h = self.head.load(Ordering::Acquire);
+        let dw3 = unsafe { self.cq.add((h & 0xFFFF) as usize * 4 + 3).read_volatile() };
+        ((dw3 >> 16) & 1 != 0) == ((h >> 16) & 1 != 0)
+    }
+
+    /// Consume every visible completion once (no-op when another CPU holds the CQ).
+    fn reap_once(&self) -> u32 {
+        let Some(_g) = self.cqs.try_lock() else { return 0 };
+        let h = self.head.load(Ordering::Relaxed);
+        let mut head = (h & 0xFFFF) as u16;
+        let mut phase = (h >> 16) & 1 != 0;
+        let mut n = 0u32;
+        loop {
+            let e = unsafe { self.cq.add(head as usize * 4) };
+            let dw3 = unsafe { e.add(3).read_volatile() };
+            if ((dw3 >> 16) & 1 != 0) != phase { break; }
+            rmb();
+            let dw0 = unsafe { e.read_volatile() };
+            let cid = (dw3 & 0xFFFF) as usize;
+            head += 1;
+            if head == self.depth { head = 0; phase = !phase; }
+            n += 1;
+            match self.slots.get(cid) {
+                Some(slot) if slot.state.load(Ordering::Acquire) == SLOT_INFLIGHT => {
+                    slot.dw0.store(dw0, Ordering::Relaxed);
+                    slot.status.store((dw3 >> 17) & 0x7FFF, Ordering::Relaxed);
+                    slot.state.store(SLOT_DONE, Ordering::Release);
+                    slot.wait.notify();
+                }
+                _ => { self.stale.fetch_add(1, Ordering::Relaxed); }
+            }
+        }
+        if n != 0 {
+            self.head.store(head as u32 | (phase as u32) << 16, Ordering::Release);
+            mmio_wr32(self.cq_db, head as u32);
+        }
+        n
+    }
+
+    /// Reap, then look once more after the lock is gone (see the section comment).
+    fn reap(&self) {
+        for _ in 0..8 {
+            self.reap_once();
+            if !self.pending() { break; }
+        }
+    }
+
+    /// A controller reset (hardware disabled): forget the rings and abort every
+    /// command that was in flight; finished-but-unclaimed results stay.
+    fn quiesce(&self) {
+        let mut s = self.sqs.lock();
+        let _c = self.cqs.lock();
+        unsafe {
+            core::ptr::write_bytes(self.sq as *mut u8, 0, self.depth as usize * 64);
+            core::ptr::write_bytes(self.cq as *mut u8, 0, self.depth as usize * 16);
+        }
+        wmb();
+        s.tail = 0;
+        self.head.store(1 << 16, Ordering::Release);
+        for slot in &self.slots {
+            if slot.state.compare_exchange(SLOT_INFLIGHT, SLOT_ABORTED, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                slot.wait.notify();
+            }
+        }
+        self.freewait.notify();
+    }
+}
+
 /// Why a command failed.
 #[derive(Clone, Copy, Debug)]
 enum CmdErr {
@@ -482,17 +789,16 @@ struct CtrlState {
     regs: usize,
     stride: usize,
     admin: Queue,
-    io: Option<Queue>,
+    /// The I/O queue pairs (qid 1..=n) and the flags they share with the control path.
+    ioqs: &'static [IoQ],
+    core: &'static Core,
+    /// Set Features Number of Queues argument, replayed by a reset.
+    nq_dw11: u32,
     cid: u16,
+    /// The admin path timed out or hit a fatal status; a reset may revive it.
     dead: bool,
     /// One page for Identify / log data.
     scratch_phys: usize,
-    /// Bounce buffer and the PRP list describing its pages 1..N.
-    data_phys: usize,
-    prp_list_phys: usize,
-    page: usize,
-    /// Set once the controller has been shut down (power-off path).
-    shut_down: bool,
     /// Bring-up parameters a reset replays.
     index: usize,
     to_ms: u64,
@@ -504,7 +810,7 @@ struct CtrlState {
     /// APST was turned off at bring-up; a reset restores the firmware
     /// default, so it is turned off again.
     apst_off: bool,
-    /// Index into `IRQ_WAIT` when the controller runs on MSI-X.
+    /// Index into `IRQ_WAIT` when the controller runs on MSI-X (admin queue).
     irq: Option<usize>,
 }
 
@@ -568,6 +874,14 @@ pub fn amazon_root_writable(is_boot: &dyn Fn(&str) -> bool) {
 
 struct Ctrl {
     st: KMutex<CtrlState>,
+    core: &'static Core,
+    ioqs: &'static [IoQ],
+    regs: usize,
+    page: usize,
+    /// Held across a whole request with `nvme.serial=1`.
+    serial: KMutex<()>,
+    /// Most commands seen in flight on one queue.
+    max_inflight: AtomicU64,
     index: usize,
     pci: PciFunction,
     /// Largest data transfer per command, bytes.
@@ -605,15 +919,16 @@ impl CtrlState {
     /// Submit `cmd` on the admin queue (`io == false`) or the I/O queue and
     /// poll for its completion. Returns completion DW0. A timeout or a fatal
     /// controller status marks the controller dead.
-    fn exec(&mut self, io: bool, cmd: Cmd, timeout_ns: u64) -> Result<u32, CmdErr> {
+    fn exec(&mut self, cmd: Cmd, timeout_ns: u64) -> Result<u32, CmdErr> {
         let mut attempt = 0u32;
         loop {
-            let r = self.submit(io, cmd, timeout_ns);
+            let r = self.submit(cmd, timeout_ns);
             if !matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) || !self.can_reset { return r; }
             // `submit` marked the controller dead; a reset may revive it.
             if attempt >= MAX_RESETS {
                 nlog!("nvme{}: command opcode {:#04x} failed after {} controller resets; controller marked dead",
                     self.index, cmd.0[0] & 0xFF, attempt);
+                self.kill();
                 return r;
             }
             attempt += 1;
@@ -630,23 +945,41 @@ impl CtrlState {
                     nlog!("nvme{}: controller reset failed: {}; controller marked dead", self.index, why);
                     self.dead = true;
                     self.can_reset = false;
+                    self.kill();
                     return r;
                 }
             }
         }
     }
 
-    /// Controller reset: disable, re-initialise the admin queue, enable,
-    /// re-create I/O queue pair 1 on its existing (zeroed) memory. Admin
-    /// commands here go through `submit`, so a failure never recurses.
+    /// The controller is gone: refuse everything and fail whatever waits.
+    fn kill(&mut self) {
+        self.core.dead.store(true, Ordering::SeqCst);
+        for q in self.ioqs { q.quiesce(); }
+    }
+
+    /// Controller reset: refuse new commands, disable, forget every in-flight one
+    /// (their owners resubmit), re-initialise the admin queue, enable, re-create the
+    /// I/O queue pairs on their existing (zeroed) memory. Admin commands here go
+    /// through `submit`, so a failure never recurses.
     fn reset(&mut self) -> Result<(), &'static str> {
-        self.dead = true; // until the I/O queue is back
+        self.core.resetting.store(true, Ordering::SeqCst);
+        let r = self.reset_hw();
+        if r.is_err() { for q in self.ioqs { q.quiesce(); } }
+        self.core.gen.fetch_add(1, Ordering::SeqCst);
+        self.core.resetting.store(false, Ordering::SeqCst);
+        for q in self.ioqs { q.freewait.notify(); }
+        r
+    }
+
+    fn reset_hw(&mut self) -> Result<(), &'static str> {
+        self.dead = true; // until the I/O queues are back
         let cc = self.r32(REG_CC);
         if cc == 0xFFFF_FFFF { return Err("registers read all-ones"); }
         self.w32(REG_CC, cc & !CC_EN & !CC_SHN_MASK);
         if self.wait_ready(false, self.to_ms).is_err() { return Err("CSTS.RDY did not clear within CAP.TO"); }
         self.admin.reset_ring();
-        if let Some(q) = self.io.as_mut() { q.reset_ring(); }
+        for q in self.ioqs { q.quiesce(); }
         let ad = self.admin.depth as u32;
         self.w32(REG_INTMS, 0xFFFF_FFFF);
         self.w32(REG_AQA, ((ad - 1) << 16) | (ad - 1));
@@ -655,40 +988,43 @@ impl CtrlState {
         self.w32(REG_CC, CC_EN | (self.mpsmin << 7) | (6 << 16) | (4 << 20));
         if self.wait_ready(true, self.to_ms).is_err() { return Err("controller did not become ready within CAP.TO"); }
         self.dead = false;
-        let (cq_phys, sq_phys, depth) = match self.io.as_ref() {
-            Some(q) => (q.cq_phys, q.sq_phys, q.depth),
-            None => return Err("no I/O queue to re-create"),
-        };
+        if self.ioqs.is_empty() { return Err("no I/O queue to re-create"); }
         if self.apst_off {
             unsafe { core::ptr::write_bytes(mm::phys_to_virt(self.scratch_phys) as *mut u8, 0, 4096); }
-            let _ = self.submit(false, Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_APST).dw(11, 0).prp(self.scratch_phys as u64, 0), ADMIN_TIMEOUT_NS);
+            let _ = self.submit(Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_APST).dw(11, 0).prp(self.scratch_phys as u64, 0), ADMIN_TIMEOUT_NS);
         }
-        let _ = self.submit(false, Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_NUM_QUEUES).dw(11, 0), ADMIN_TIMEOUT_NS);
-        let qsz = ((depth as u32 - 1) << 16) | 1;
-        let r = self.submit(false, Cmd::new(ADM_CREATE_CQ, 0).prp(cq_phys as u64, 0).dw(10, qsz).dw(11, if self.irq.is_some() { 3 } else { 1 }), ADMIN_TIMEOUT_NS)
-            .and_then(|_| self.submit(false, Cmd::new(ADM_CREATE_SQ, 0).prp(sq_phys as u64, 0).dw(10, qsz).dw(11, (1 << 16) | 1), ADMIN_TIMEOUT_NS));
-        if r.is_err() { self.dead = true; return Err("re-creating I/O queue pair 1 failed"); }
+        let _ = self.submit(Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_NUM_QUEUES).dw(11, self.nq_dw11), ADMIN_TIMEOUT_NS);
+        let ioqs = self.ioqs;
+        for q in ioqs {
+            if self.create_queue(q).is_err() { self.dead = true; return Err("re-creating an I/O queue pair failed"); }
+        }
         Ok(())
     }
 
-    /// One submission, no reset: a timeout or fatal status marks the
-    /// controller dead.
-    fn submit(&mut self, io: bool, mut cmd: Cmd, timeout_ns: u64) -> Result<u32, CmdErr> {
+    /// Create the CQ then the SQ of `q` (interrupts on the CQ when the queue runs on MSI-X).
+    fn create_queue(&mut self, q: &IoQ) -> Result<(), CmdErr> {
+        let qsz = ((q.depth as u32 - 1) << 16) | q.qid as u32;
+        let ien = if q.is_irq() { 3 } else { 1 };
+        self.submit(Cmd::new(ADM_CREATE_CQ, 0).prp(q.cq_phys as u64, 0).dw(10, qsz).dw(11, (q.iv as u32) << 16 | ien), ADMIN_TIMEOUT_NS)?;
+        self.submit(Cmd::new(ADM_CREATE_SQ, 0).prp(q.sq_phys as u64, 0).dw(10, qsz).dw(11, (q.qid as u32) << 16 | 1), ADMIN_TIMEOUT_NS)?;
+        Ok(())
+    }
+
+    /// One admin submission, no reset: a timeout or fatal status marks the
+    /// admin path dead.
+    fn submit(&mut self, mut cmd: Cmd, timeout_ns: u64) -> Result<u32, CmdErr> {
         if self.dead { return Err(CmdErr::Dead); }
-        if io && self.io.is_none() { return Err(CmdErr::Dead); }
         self.cid = self.cid.wrapping_add(1);
         let cid = self.cid;
         cmd.0[0] = (cmd.0[0] & 0xFFFF) | (cid as u32) << 16;
-        let qid = if io { 1 } else { 0 };
-        let (regs, sq_db, cq_db) = (self.regs, self.sq_doorbell(qid), self.cq_doorbell(qid));
+        let (regs, sq_db, cq_db) = (self.regs, self.sq_doorbell(0), self.cq_doorbell(0));
         let irq = self.irq;
-        let q = if io { self.io.as_mut().unwrap() } else { &mut self.admin };
-        let r = q.run(regs, sq_db, cq_db, &cmd, cid, timeout_ns, irq);
+        let r = self.admin.run(regs, sq_db, cq_db, &cmd, cid, timeout_ns, irq);
         if matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) { self.dead = true; }
         r
     }
 
-    fn admin(&mut self, cmd: Cmd) -> Result<u32, CmdErr> { self.exec(false, cmd, ADMIN_TIMEOUT_NS) }
+    fn admin(&mut self, cmd: Cmd) -> Result<u32, CmdErr> { self.exec(cmd, ADMIN_TIMEOUT_NS) }
 
     /// Identify with CNS `cns` into the scratch page; returns a copy.
     fn identify(&mut self, cns: u32, nsid: u32) -> Result<Vec<u8>, CmdErr> {
@@ -702,18 +1038,6 @@ impl CtrlState {
         let mut v = alloc::vec![0u8; n];
         unsafe { core::ptr::copy_nonoverlapping(mm::phys_to_virt(self.scratch_phys) as *const u8, v.as_mut_ptr(), n); }
         v
-    }
-
-    /// PRP1/PRP2 for a transfer of `len` bytes starting at the bounce buffer.
-    fn prps(&self, len: usize) -> (u64, u64) {
-        let pages = len.div_ceil(self.page);
-        let p1 = self.data_phys as u64;
-        let p2 = match pages {
-            0 | 1 => 0,
-            2 => (self.data_phys + self.page) as u64,
-            _ => self.prp_list_phys as u64,
-        };
-        (p1, p2)
     }
 
     /// Wait for CSTS.RDY == `want`, bounded by `timeout_ms`.
@@ -734,6 +1058,283 @@ impl CtrlState {
     }
 }
 
+// ── Controller I/O: submit, wait, retry, recover ─────────────────────────────
+
+/// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
+struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, err: Option<CmdErr> }
+
+/// One command's worth of a request.
+struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
+
+const NO_SLOT: usize = usize::MAX;
+
+enum Wait { Done(u32), Aborted, Timeout, Fatal }
+
+impl Ctrl {
+    /// The I/O queue of the CPU running this code (queues are per CPU, modulo their number).
+    fn pick_queue(&self) -> &IoQ {
+        &self.ioqs[crate::kenv::ipi::cpu_id() % self.ioqs.len()]
+    }
+
+    /// Wait for slot `s` of `q` to complete. Any waiter reaps the CQ, so
+    /// completions of other commands are filed on the way.
+    fn wait_slot(&self, q: &IoQ, s: usize, t0: u64, limit_ns: u64) -> Wait {
+        let slot = &q.slots[s];
+        let w = IoWindow::new();
+        let mut spins = 0u32;
+        let mut seen = 0u64;
+        let mut warned = false;
+        let mut last_csts = t0;
+        loop {
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_DONE => return Wait::Done(slot.status.load(Ordering::Relaxed)),
+                SLOT_ABORTED => return Wait::Aborted,
+                _ => {}
+            }
+            q.reap();
+            if slot.state.load(Ordering::Acquire) != SLOT_INFLIGHT { continue; }
+            let now = sched::monotonic_ns();
+            let waited = now.saturating_sub(t0);
+            if !warned && limit_ns > IO_WARN_NS && waited > IO_WARN_NS {
+                warned = true;
+                nlog!("nvme{}: command cid {} on queue {} still pending after {} s (abort at {} s)",
+                    self.index, s, q.qid, waited / 1_000_000_000, limit_ns / 1_000_000_000);
+            }
+            if waited > limit_ns {
+                let csts = mmio_rd32(self.regs + REG_CSTS);
+                nlog!("nvme{}: command cid {} on queue {} TIMED OUT after {} ms (CSTS {:#x})", self.index, s, q.qid, waited / 1_000_000, csts);
+                return Wait::Timeout;
+            }
+            if w.sleepable && waited > 200_000 {
+                if now.saturating_sub(last_csts) > 100_000_000 {
+                    last_csts = now;
+                    let csts = mmio_rd32(self.regs + REG_CSTS);
+                    if csts == 0xFFFF_FFFF || csts & CSTS_CFS != 0 {
+                        nlog!("nvme{}: controller fatal status while waiting (CSTS {:#x})", self.index, csts);
+                        return Wait::Fatal;
+                    }
+                }
+                if q.is_irq() {
+                    slot.wait.wait(&mut seen, IRQ_SLICE_MS);
+                } else {
+                    crate::kenv::sleep_until(now + (waited / 8).clamp(50_000, 1_000_000));
+                }
+                continue;
+            }
+            spins = spins.wrapping_add(1);
+            if spins % 256 == 0 {
+                if sched::preempt_disabled() && sched::irqs_masked() { sched::irq_window(); }
+                // A dead controller reads all-ones; do not wait 30 s for it.
+                let csts = mmio_rd32(self.regs + REG_CSTS);
+                if csts == 0xFFFF_FFFF || csts & CSTS_CFS != 0 {
+                    nlog!("nvme{}: controller fatal status while waiting (CSTS {:#x})", self.index, csts);
+                    return Wait::Fatal;
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// No slot to claim (all in use by other threads) or a reset is running:
+    /// park until one frees up (queue-full backpressure).
+    fn wait_idle(&self, q: &IoQ) {
+        let w = IoWindow::new();
+        q.free_waiters.fetch_add(1, Ordering::SeqCst);
+        let t0 = sched::monotonic_ns();
+        let mut seen = 0u64;
+        let mut spins = 0u32;
+        loop {
+            q.reap();
+            if (q.has_free() && !self.core.resetting.load(Ordering::Acquire)) || self.core.dead.load(Ordering::Acquire) { break; }
+            let now = sched::monotonic_ns();
+            if now.saturating_sub(t0) > 10_000_000 { break; }
+            if w.sleepable {
+                if q.is_irq() { q.freewait.wait(&mut seen, 1); } else { crate::kenv::sleep_until(now + 100_000); }
+            } else {
+                spins = spins.wrapping_add(1);
+                if spins % 256 == 0 && sched::preempt_disabled() && sched::irqs_masked() { sched::irq_window(); }
+                core::hint::spin_loop();
+            }
+        }
+        q.free_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Reset the controller unless another thread already did since `gen`.
+    fn recover(&self, gen: u32) {
+        let mut st = self.st.lock();
+        self.recover_locked(&mut st, gen);
+    }
+
+    fn recover_locked(&self, st: &mut CtrlState, gen: u32) {
+        if self.core.gen.load(Ordering::SeqCst) != gen || self.core.dead.load(Ordering::SeqCst) { return; }
+        if !st.can_reset { st.kill(); return; }
+        st.resets += 1;
+        nlog!("nvme{}: controller reset ({} since boot) with I/O in flight", self.index, st.resets);
+        let t = sched::monotonic_ns();
+        match st.reset() {
+            Ok(()) => nlog!("nvme{}: controller reset done in {} us; aborted commands are resubmitted", self.index, us_since(t)),
+            Err(why) => {
+                nlog!("nvme{}: controller reset failed: {}; controller marked dead", self.index, why);
+                st.can_reset = false;
+                st.kill();
+            }
+        }
+    }
+
+    /// Run every request of `reqs`, many commands at once: requests split into
+    /// commands of at most `max_xfer`, each queued as soon as a slot is free, all
+    /// completions collected in any order. Commands aborted by a controller reset
+    /// are resubmitted, a command that times out is aborted and then the controller
+    /// reset. Each request's `err` carries its first failure.
+    fn exec_reqs(&self, nsid: u32, ss: usize, reqs: &mut [Req], nowait: bool) {
+        let _serial = if SERIAL.load(Ordering::Relaxed) { Some(self.serial.lock()) } else { None };
+        let q = self.pick_queue();
+        let page = self.page;
+        let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
+        for (i, r) in reqs.iter().enumerate() {
+            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(self.max_xfer) };
+            for k in 0..n {
+                let off = k * self.max_xfer;
+                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(self.max_xfer) };
+                ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false });
+            }
+        }
+        let mut left = ch.len();
+        let fail = |reqs: &mut [Req], c: &mut Chunk, e: CmdErr, left: &mut usize| {
+            if reqs[c.r].err.is_none() { reqs[c.r].err = Some(e); }
+            c.done = true;
+            *left -= 1;
+        };
+        let t_all = sched::monotonic_ns();
+        while left > 0 {
+            if self.core.dead.load(Ordering::Acquire) {
+                for c in ch.iter_mut().filter(|c| !c.done) { fail(reqs, c, CmdErr::Dead, &mut left); }
+                break;
+            }
+            if self.core.closing.load(Ordering::Acquire) || self.core.shut_down.load(Ordering::Acquire) {
+                for c in ch.iter_mut().filter(|c| !c.done && c.slot == NO_SLOT) { fail(reqs, c, CmdErr::Dead, &mut left); }
+                if left == 0 { break; }
+            }
+            // 1. Queue as many commands as there are free slots; one doorbell.
+            let mut queued = false;
+            let mut blocked = false;
+            if !self.core.resetting.load(Ordering::Acquire) {
+                for c in ch.iter_mut() {
+                    if c.done || c.slot != NO_SLOT { continue; }
+                    if self.core.closing.load(Ordering::Acquire) { break; }
+                    let Some(s) = q.claim(nowait) else { blocked = true; break };
+                    let slot = &q.slots[s];
+                    let r = &reqs[c.r];
+                    let cmd = if r.op == IO_FLUSH {
+                        Cmd::new(IO_FLUSH, nsid)
+                    } else {
+                        if r.op == IO_WRITE {
+                            unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
+                        }
+                        let slba = r.lba + (c.off / ss) as u64;
+                        let nlb = (c.len / ss) as u32;
+                        let p2 = match c.len.div_ceil(page) {
+                            0 | 1 => 0,
+                            2 => (slot.data_phys + page) as u64,
+                            _ => slot.prp_phys as u64,
+                        };
+                        Cmd::new(r.op, nsid)
+                            .prp(slot.data_phys as u64, p2)
+                            .dw(10, slba as u32)
+                            .dw(11, (slba >> 32) as u32)
+                            .dw(12, (nlb - 1) | if r.fua { 1 << 30 } else { 0 })
+                    };
+                    c.gen = self.core.gen.load(Ordering::Acquire);
+                    if q.queue(&self.core, s, cmd, false, nowait) {
+                        c.slot = s;
+                        c.t0 = sched::monotonic_ns();
+                        c.limit = self.io_timeout_ns;
+                        c.aborted = false;
+                        queued = true;
+                    } else {
+                        q.release(s);
+                        blocked = true;
+                        break;
+                    }
+                }
+                if queued {
+                    q.ring();
+                    self.max_inflight.fetch_max(q.inflight.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
+                }
+            } else {
+                blocked = true;
+            }
+            // 2. Collect.
+            let mut waited_any = false;
+            for c in ch.iter_mut() {
+                if c.slot == NO_SLOT { continue; }
+                waited_any = true;
+                let s = c.slot;
+                match self.wait_slot(q, s, c.t0, c.limit) {
+                    Wait::Done(status) => {
+                        let (op, ptr) = (reqs[c.r].op, reqs[c.r].ptr);
+                        if status == 0 && op == IO_READ {
+                            unsafe { core::ptr::copy_nonoverlapping(q.slots[s].data, ptr.add(c.off), c.len); }
+                        }
+                        q.release(s);
+                        c.slot = NO_SLOT;
+                        if status == 0 {
+                            match op {
+                                IO_READ => { self.rd_cmds.fetch_add(1, Ordering::Relaxed); self.rd_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
+                                IO_WRITE => { self.wr_cmds.fetch_add(1, Ordering::Relaxed); self.wr_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
+                                _ => { self.flushes.fetch_add(1, Ordering::Relaxed); }
+                            }
+                            c.done = true;
+                            left -= 1;
+                        } else {
+                            let (sct, sc, dnr) = (((status >> 8) & 7) as u8, (status & 0xFF) as u8, status & (1 << 14) != 0);
+                            // Command Abort Requested / Aborted due to SQ deletion: not the
+                            // command's fault, run it again.
+                            if sct == 0 && (sc == 0x07 || sc == 0x08) && !dnr && c.tries < MAX_RESETS {
+                                c.tries += 1;
+                            } else {
+                                fail(reqs, c, CmdErr::Status { sct, sc, dnr }, &mut left);
+                            }
+                        }
+                    }
+                    Wait::Aborted => {
+                        q.release(s);
+                        c.slot = NO_SLOT;
+                        c.tries += 1;
+                        if c.tries > MAX_RESETS { fail(reqs, c, CmdErr::Timeout, &mut left); }
+                    }
+                    Wait::Timeout => {
+                        if !c.aborted {
+                            // Ask the controller to abort it, then give it a grace period.
+                            c.aborted = true;
+                            c.t0 = sched::monotonic_ns();
+                            c.limit = ABORT_GRACE_NS;
+                            // The Abort is advisory: a controller that cannot answer it in
+                            // a couple of seconds is reset right away.
+                            let mut st = self.st.lock();
+                            let r = st.submit(Cmd::new(ADM_ABORT, 0).dw(10, (s as u32) << 16 | q.qid as u32), ABORT_CMD_NS);
+                            if matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) { st.dead = false; self.recover_locked(&mut st, c.gen); }
+                        } else {
+                            self.recover(c.gen);
+                        }
+                    }
+                    Wait::Fatal => self.recover(c.gen),
+                }
+            }
+            // 3. Nothing of ours in flight and nothing to queue: backpressure.
+            if !waited_any && blocked && left > 0 {
+                // The panic path never waits for a lock or a slot.
+                if nowait {
+                    for c in ch.iter_mut().filter(|c| !c.done) { fail(reqs, c, CmdErr::Dead, &mut left); }
+                    break;
+                }
+                self.wait_idle(q);
+            }
+        }
+        self.max_ns.fetch_max(sched::monotonic_ns().saturating_sub(t_all), Ordering::Relaxed);
+    }
+}
+
 /// One namespace as the block registry sees it.
 struct Ns {
     ctrl: &'static Ctrl,
@@ -746,54 +1347,30 @@ struct Ns {
 impl Ns {
     fn ss(&self) -> usize { 1usize << self.lba_shift }
 
-    /// Read or write `len` bytes at `lba` through the bounce buffer, in
-    /// commands of at most `max_xfer` bytes.
-    fn rw(&self, write: bool, lba: u64, ptr: *mut u8, len: usize) -> Result<(), BlkErr> {
+    fn check(&self, lba: u64, len: usize) -> Result<(), BlkErr> {
         let ss = self.ss();
         if len == 0 || len % ss != 0 { return Err(BlkErr::BadBuffer); }
         let n = (len / ss) as u64;
         if lba.checked_add(n).map_or(true, |e| e > self.sectors) { return Err(BlkErr::OutOfRange); }
-        let c = self.ctrl;
-        let mut st = c.st.lock();
-        if st.shut_down { return Err(BlkErr::Io); }
-        let data = mm::phys_to_virt(st.data_phys) as *mut u8;
-        let mut done = 0usize;
-        while done < len {
-            let chunk = (len - done).min(c.max_xfer);
-            let slba = lba + (done / ss) as u64;
-            let nlb = (chunk / ss) as u32;
-            if write {
-                unsafe { core::ptr::copy_nonoverlapping(ptr.add(done), data, chunk); }
-            }
-            let (p1, p2) = st.prps(chunk);
-            let cmd = Cmd::new(if write { IO_WRITE } else { IO_READ }, self.nsid)
-                .prp(p1, p2)
-                .dw(10, slba as u32)
-                .dw(11, (slba >> 32) as u32)
-                .dw(12, nlb - 1);
-            let t0 = sched::monotonic_ns();
-            let r = st.exec(true, cmd, c.io_timeout_ns);
-            let ns = sched::monotonic_ns().saturating_sub(t0);
-            c.max_ns.fetch_max(ns, Ordering::Relaxed);
-            match r {
-                Ok(_) => {}
-                Err(e) => {
-                    c.errors.fetch_add(1, Ordering::Relaxed);
-                    drop(st);
-                    nlog!("{}: {} lba {} x {} failed: {}", self.name, if write { "WRITE" } else { "READ" }, slba, nlb, e);
-                    return Err(BlkErr::Io);
-                }
-            }
-            if write {
-                c.wr_cmds.fetch_add(1, Ordering::Relaxed);
-                c.wr_bytes.fetch_add(chunk as u64, Ordering::Relaxed);
-            } else {
-                unsafe { core::ptr::copy_nonoverlapping(data, ptr.add(done), chunk); }
-                c.rd_cmds.fetch_add(1, Ordering::Relaxed);
-                c.rd_bytes.fetch_add(chunk as u64, Ordering::Relaxed);
-            }
-            done += chunk;
+        Ok(())
+    }
+
+    fn log_fail(&self, r: &Req) {
+        let op = match r.op { IO_WRITE => "WRITE", IO_READ => "READ", _ => "FLUSH" };
+        if let Some(e) = r.err {
+            self.ctrl.errors.fetch_add(1, Ordering::Relaxed);
+            nlog!("{}: {} lba {} x {} failed: {}", self.name, op, r.lba, r.len / self.ss(), e);
         }
+    }
+
+    /// Read or write `len` bytes at `lba` through the slot bounce buffers, in
+    /// commands of at most `max_xfer` bytes, all in flight together.
+    fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
+        self.check(lba, len)?;
+        let c = self.ctrl;
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, err: None }];
+        c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
+        if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
     }
 
@@ -809,36 +1386,61 @@ impl BlockDevice for Ns {
     fn sector_size(&self) -> u32 { self.ss() as u32 }
     fn capacity_sectors(&self) -> u64 { self.sectors }
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlkErr> {
-        self.rw(false, lba, buf.as_mut_ptr(), buf.len())
+        self.rw(false, false, lba, buf.as_mut_ptr(), buf.len(), false)
     }
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
-        // `rw` only reads from the pointer for a write.
-        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len())
+        // `exec_reqs` only reads from the pointer for a write.
+        self.rw(true, false, lba, buf.as_ptr() as *mut u8, buf.len(), false)
     }
-    /// Panic path: never wait for the controller lock.
+    /// Force Unit Access: the data is on stable media when this returns (a controller
+    /// without a volatile write cache needs no bit: every write already is).
+    fn write_sectors_fua(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
+        if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
+        self.rw(true, self.ctrl.vwc, lba, buf.as_ptr() as *mut u8, buf.len(), false)
+    }
+    /// Panic path: never wait for a queue lock.
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(BlkErr::ReadOnly); }
-        if self.ctrl.st.is_locked() { return Err(BlkErr::Io); }
-        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len())
+        let c = self.ctrl;
+        if c.core.resetting.load(Ordering::Relaxed) || c.core.dead.load(Ordering::Relaxed) { return Err(BlkErr::Io); }
+        self.rw(true, false, lba, buf.as_ptr() as *mut u8, buf.len(), true)
+    }
+    /// Every request of the batch is queued at once (up to the free slots) and the
+    /// completions come back in any order.
+    fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> alloc::vec::Vec<Result<(), BlkErr>> {
+        let mut out: alloc::vec::Vec<Result<(), BlkErr>> = alloc::vec::Vec::with_capacity(reqs.len());
+        let mut rq: alloc::vec::Vec<Req> = alloc::vec::Vec::with_capacity(reqs.len());
+        let mut idx: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(reqs.len());
+        for (i, r) in reqs.iter_mut().enumerate() {
+            let ro = self.ctrl.read_only.load(Ordering::Relaxed);
+            let pre = if r.write && ro { Err(self.refuse_write()) } else { self.check(r.lba, r.buf.len()) };
+            out.push(pre);
+            if pre.is_ok() {
+                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, err: None });
+                idx.push(i);
+            }
+        }
+        if !rq.is_empty() {
+            self.ctrl.exec_reqs(self.nsid, self.ss(), &mut rq, false);
+            for (k, r) in rq.iter().enumerate() {
+                if r.err.is_some() { self.log_fail(r); out[idx[k]] = Err(BlkErr::Io); }
+            }
+        }
+        out
     }
     fn flush(&self) -> Result<(), BlkErr> {
         // Read-only: nothing was written, and Flush is on the never-send list.
-        let mut st = self.ctrl.st.lock();
-        match crate::flush_logic::nvme_flush_plan(self.ctrl.read_only.load(Ordering::Relaxed), self.ctrl.vwc, st.shut_down) {
+        let c = self.ctrl;
+        match crate::flush_logic::nvme_flush_plan(c.read_only.load(Ordering::Relaxed), c.vwc, c.core.shut_down.load(Ordering::Acquire)) {
             crate::flush_logic::NvmeFlushPlan::Send => {}
             // CC.SHN already committed the cache (shutdown_all in the prepare phase).
             _ => return Ok(()),
         }
-        self.ctrl.flushes.fetch_add(1, Ordering::Relaxed);
-        match st.exec(true, Cmd::new(IO_FLUSH, self.nsid), self.ctrl.io_timeout_ns) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                drop(st);
-                nlog!("{}: FLUSH failed: {}", self.name, e);
-                Err(BlkErr::Io)
-            }
-        }
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, err: None }];
+        c.exec_reqs(self.nsid, self.ss(), &mut r, false);
+        if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
+        Ok(())
     }
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "nvme" }
@@ -945,45 +1547,40 @@ fn probe(dev: &PciDevice, index: usize) {
     let admin_depth = (ADMIN_QDEPTH as u32).min(mqes) as u16;
     let io_depth = (IO_QDEPTH as u32).min(mqes) as u16;
     let page_order = { let mut o = 0; while (4096usize << o) < page { o += 1; } o };
-    let alloc = || -> Option<(Queue, usize, usize, usize)> {
+    let alloc = || -> Option<(Queue, usize)> {
         let admin = Queue::new(0, admin_depth, page_order)?;
         let scratch = mm::buddy::alloc(page_order)?;
-        let data = mm::buddy::alloc(DATA_ORDER.max(page_order))?;
-        let prp = mm::buddy::alloc(page_order)?;
-        Some((admin, scratch, data, prp))
+        Some((admin, scratch))
     };
-    let (admin, scratch_phys, data_phys, prp_list_phys) = match alloc() {
+    let (admin, scratch_phys) = match alloc() {
         Some(a) => a,
         None => { nlog!("nvme{}: out of memory for queues; skipped", index); return; }
     };
     if amzn {
         let end = |p: usize, n: usize| (p + n) as u64;
-        if end(scratch_phys, page) > AMZN_DMA_LIMIT || end(data_phys, DATA_BYTES) > AMZN_DMA_LIMIT
-            || end(prp_list_phys, page) > AMZN_DMA_LIMIT || admin.sq_phys as u64 >= AMZN_DMA_LIMIT
+        if end(scratch_phys, page) > AMZN_DMA_LIMIT || admin.sq_phys as u64 >= AMZN_DMA_LIMIT
             || admin.cq_phys as u64 >= AMZN_DMA_LIMIT {
             nlog!("nvme{}: DMA buffer above the 48-bit limit of Amazon controllers; skipped", index);
             return;
         }
     }
-    // PRP list: pages 1..N of the bounce buffer (page 0 is always PRP1).
-    unsafe {
-        let l = mm::phys_to_virt(prp_list_phys) as *mut u64;
-        core::ptr::write_bytes(l as *mut u8, 0, page);
-        for i in 1..DATA_BYTES / page { l.add(i - 1).write_volatile((data_phys + i * page) as u64); }
-    }
-
+    let core: &'static Core = Box::leak(Box::new(Core {
+        resetting: AtomicBool::new(false),
+        dead: AtomicBool::new(false),
+        gen: AtomicU32::new(0),
+        closing: AtomicBool::new(false),
+        shut_down: AtomicBool::new(false),
+    }));
     let mut st = CtrlState {
         regs,
         stride: 4usize << dstrd,
         admin,
-        io: None,
+        ioqs: &[],
+        core,
+        nq_dw11: 0,
         cid: 0,
         dead: false,
         scratch_phys,
-        data_phys,
-        prp_list_phys,
-        page,
-        shut_down: false,
         index,
         to_ms,
         mpsmin,
@@ -1062,7 +1659,7 @@ fn probe(dev: &PciDevice, index: usize) {
         index, us_since(t), model, serial, fw, le16(&idc, 0), le16(&idc, 2), le16(&idc, 78),
         ver >> 16, (ver >> 8) & 0xFF, ver & 0xFF);
     let mdts_bytes = if mdts == 0 { usize::MAX } else { page.saturating_mul(1usize << mdts.min(20)) };
-    let max_xfer = DATA_BYTES.min(mdts_bytes);
+    let max_xfer = SLOT_BYTES.min(mdts_bytes).max(page);
     nlog!("nvme{}: MDTS {} ({}) -> {} KiB per command; NN {} OACS {:#x} ONCS {:#x} VWC {} FRMW {:#x} LPA {:#x} SQES {:#x} CQES {:#x} SGLS {:#x}",
         index, mdts, if mdts == 0 { String::from("unlimited") } else { human(mdts_bytes as u64) },
         max_xfer / 1024, nn, oacs, oncs, vwc as u8, frmw, lpa, sqes, cqes, sgls);
@@ -1137,47 +1734,81 @@ fn probe(dev: &PciDevice, index: usize) {
         Err(e) => nlog!("nvme{}: SMART log unavailable: {}", index, e),
     }
 
-    // ── I/O queue pair.
+    // ── I/O queue pairs.
     let t = sched::monotonic_ns();
-    match st.admin(Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_NUM_QUEUES).dw(11, 0)) {
-        Ok(dw0) => nlog!("nvme{}: Number of Queues: {} SQ / {} CQ allocated", index, (dw0 & 0xFFFF) + 1, (dw0 >> 16) + 1),
-        Err(e) => nlog!("nvme{}: Set Features Number of Queues failed: {} (continuing)", index, e),
+    let want_q = (WANT_QUEUES.load(Ordering::Relaxed) as usize).clamp(1, MAX_IOQ);
+    let dw11 = ((want_q as u32 - 1) << 16) | (want_q as u32 - 1);
+    let mut nq = 1usize;
+    match st.admin(Cmd::new(ADM_SET_FEATURES, 0).dw(10, FEAT_NUM_QUEUES).dw(11, dw11)) {
+        Ok(dw0) => {
+            let (nsq, ncq) = ((dw0 & 0xFFFF) as usize + 1, (dw0 >> 16) as usize + 1);
+            nq = want_q.min(nsq).min(ncq);
+            nlog!("nvme{}: Number of Queues: asked {}, {} SQ / {} CQ allocated -> {} I/O queue pair(s)", index, want_q, nsq, ncq, nq);
+        }
+        Err(e) => nlog!("nvme{}: Set Features Number of Queues failed: {} (continuing with 1)", index, e),
     }
-    let ioq = match Queue::new(1, io_depth, page_order) {
-        Some(q) => q,
-        None => { nlog!("nvme{}: out of memory for the I/O queue; skipped", index); disable(&st, to_ms); return; }
-    };
-    let qsz = ((io_depth as u32 - 1) << 16) | 1;
-    // MSI-X (x86_64 IDT vector / aarch64 ITS LPI): one vector for the admin CQ and the I/O CQ.
-    let want_msix = match MSIX_MODE.load(Ordering::Relaxed) { 0 => false, 1 => true, _ => false };
-    if want_msix && crate::irq::msi_supported() && index < MAX_CTRLS && msix.is_some() {
+    st.nq_dw11 = dw11;
+    // MSI-X table entries: 0 = admin, 1.. = I/O CQs (they share when the table is small).
+    let want_msix = MSIX_MODE.load(Ordering::Relaxed) != 0;
+    let nvec = if want_msix && crate::irq::msi_supported() && index < MAX_CTRLS {
+        msix.map_or(0usize, |e| (e as usize).min(nq + 1))
+    } else { 0 };
+    let dma_limit = if amzn { AMZN_DMA_LIMIT } else { u64::MAX };
+    let mut ioqs: Vec<IoQ> = Vec::with_capacity(nq);
+    for qi in 0..nq {
+        let iv = if nvec >= 2 { 1 + (qi % (nvec - 1)) as u16 } else { 0 };
+        match IoQ::new(qi as u16 + 1, iv, io_depth, page, page_order, regs, st.stride, dma_limit) {
+            Some(q) => ioqs.push(q),
+            None => break,
+        }
+    }
+    if ioqs.is_empty() {
+        nlog!("nvme{}: out of memory (or above the DMA limit) for the I/O queues; skipped", index);
+        disable(&st, to_ms);
+        return;
+    }
+    let nq = ioqs.len();
+    let ioqs: &'static [IoQ] = Box::leak(ioqs.into_boxed_slice());
+    if index < MAX_CTRLS {
+        for e in &QTAB[index] { e.store(0, Ordering::Release); }
+        for (qi, q) in ioqs.iter().enumerate() { QTAB[index][qi].store(q as *const IoQ as usize, Ordering::Release); }
+    }
+    // MSI-X (x86_64 IDT vector / aarch64 ITS LPI).
+    if nvec > 0 && msix.is_some() {
         match MsixTable::enable(f) {
-            Ok(tab) => match tab.request(0, nvme_irq as IrqHandler, index) {
-                Ok(h) => {
-                    nlog!("nvme{}: MSI-X vector 0 -> {} {:#x} (admin + I/O CQ)", index, if h.lpi().is_some() { "LPI" } else { "IDT vector" }, h.vector().map(|v| v as u32).or(h.lpi()).unwrap_or(0));
-                    st.irq = Some(index);
+            Ok(tab) => {
+                let mut all = true;
+                for v in 0..nvec {
+                    match tab.request(v as u16, nvme_irq as IrqHandler, index << 8 | v) {
+                        Ok(h) => {
+                            if v == 0 { nlog!("nvme{}: MSI-X vector 0 -> {} {:#x} (admin{})", index, if h.lpi().is_some() { "LPI" } else { "IDT vector" }, h.vector().map(|v| v as u32).or(h.lpi()).unwrap_or(0), if nvec < 2 { " + I/O CQs" } else { "" }); }
+                        }
+                        Err(_) => { nlog!("nvme{}: MSI-X vector {} request refused; polled", index, v); all = false; break; }
+                    }
                 }
-                Err(_) => nlog!("nvme{}: MSI-X vector request refused; polled", index),
-            },
+                if all {
+                    st.irq = Some(index);
+                    for q in ioqs { q.irq.store(true, Ordering::Release); }
+                    nlog!("nvme{}: {} MSI-X vector(s): admin on 0, {} I/O queue(s) on {}", index, nvec, nq,
+                        if nvec < 2 { String::from("0") } else { alloc::format!("1..{}", nvec - 1) });
+                }
+            }
             Err(_) => nlog!("nvme{}: MSI-X enable failed; polled", index),
         }
     } else if want_msix {
         nlog!("nvme{}: MSI-X not available here; polled", index);
     }
-    // CQ: physically contiguous; IEN set only in MSI-X mode (IV 0).
-    if let Err(e) = st.admin(Cmd::new(ADM_CREATE_CQ, 0).prp(ioq.cq_phys as u64, 0).dw(10, qsz).dw(11, if st.irq.is_some() { 3 } else { 1 })) {
-        nlog!("nvme{}: Create I/O CQ failed: {}; skipped", index, e);
-        disable(&st, to_ms);
-        return;
+    st.ioqs = ioqs;
+    for q in ioqs {
+        if let Err(e) = st.create_queue(q) {
+            nlog!("nvme{}: Create I/O queue {} failed: {}; skipped", index, q.qid, e);
+            disable(&st, to_ms);
+            return;
+        }
     }
-    if let Err(e) = st.admin(Cmd::new(ADM_CREATE_SQ, 0).prp(ioq.sq_phys as u64, 0).dw(10, qsz).dw(11, (1 << 16) | 1)) {
-        nlog!("nvme{}: Create I/O SQ failed: {}; skipped", index, e);
-        disable(&st, to_ms);
-        return;
-    }
-    st.io = Some(ioq);
     st.can_reset = true;
-    nlog!("nvme{}: I/O queue pair 1 created (depth {}, {}) in {} us", index, io_depth, if st.irq.is_some() { "MSI-X" } else { "polled" }, us_since(t));
+    nlog!("nvme{}: {} I/O queue pair(s) created (depth {}, {} commands in flight each, {}) in {} us", index, nq, io_depth, MAX_SLOTS,
+        if st.irq.is_some() { "MSI-X" } else { "polled" }, us_since(t));
 
     // ── Namespaces.
     let mut nsids: Vec<u32> = Vec::new();
@@ -1245,6 +1876,12 @@ fn probe(dev: &PciDevice, index: usize) {
     let msix_on = st.irq.is_some();
     let ctrl: &'static Ctrl = Box::leak(Box::new(Ctrl {
         st: KMutex::new(st),
+        core,
+        ioqs,
+        regs,
+        page,
+        serial: KMutex::new(()),
+        max_inflight: AtomicU64::new(0),
         index,
         pci: f,
         max_xfer,
@@ -1438,7 +2075,7 @@ pub fn kexec_disable() -> Vec<alloc::string::String> {
         }
         out.push(alloc::format!("nvme{}: CC.EN=0, {} in {} us (CSTS {:#x}, CC.SHN {})", c.index,
             if csts & CSTS_RDY == 0 { "RDY cleared" } else { "RDY STILL SET" }, us_since(t), csts,
-            if st.shut_down { "done before" } else { "not done" }));
+            if c.core.shut_down.load(Ordering::Relaxed) { "done before" } else { "not done" }));
     }
     out
 }
@@ -1453,14 +2090,23 @@ pub fn shutdown_all() {
     for c in ctrls {
         let mib = |b: u64| b / (1024 * 1024);
         if c.msix_on.load(Ordering::Relaxed) { nlog!("nvme{}: MSI-X interrupts since boot: {}", c.index, IRQ_COUNT[c.index].load(Ordering::Relaxed)); }
-        nlog!("nvme{}: I/O since boot: {} reads ({} MiB), {} writes ({} MiB), {} flushes, {} errors, slowest command {} us",
+        nlog!("nvme{}: I/O since boot: {} reads ({} MiB), {} writes ({} MiB), {} flushes, {} errors, slowest request {} us, most commands in flight on a queue {}, {} queue pair(s), {} controller resets",
             c.index, c.rd_cmds.load(Ordering::Relaxed), mib(c.rd_bytes.load(Ordering::Relaxed)),
             c.wr_cmds.load(Ordering::Relaxed), mib(c.wr_bytes.load(Ordering::Relaxed)),
             c.flushes.load(Ordering::Relaxed), c.errors.load(Ordering::Relaxed),
-            c.max_ns.load(Ordering::Relaxed) / 1000);
+            c.max_ns.load(Ordering::Relaxed) / 1000, c.max_inflight.load(Ordering::Relaxed), c.ioqs.len(),
+            c.core.gen.load(Ordering::Relaxed));
+        if c.msix_on.load(Ordering::Relaxed) {
+            for q in c.ioqs { nlog!("nvme{}: queue {} on vector {}: {} interrupts, {} stale completions", c.index, q.qid, q.iv, q.irqs.load(Ordering::Relaxed), q.stale.load(Ordering::Relaxed)); }
+        }
         if !SHUTDOWN_ON.load(Ordering::Relaxed) { continue; }
-        // Up to 2 s for an in-flight command to finish.
+        // Refuse new I/O, then up to 2 s for the commands in flight to finish.
+        c.core.closing.store(true, Ordering::SeqCst);
         let deadline = sched::monotonic_ns() + 2_000_000_000;
+        while c.ioqs.iter().any(|q| q.inflight.load(Ordering::Acquire) != 0) && sched::monotonic_ns() < deadline {
+            for q in c.ioqs { q.reap(); }
+            core::hint::spin_loop();
+        }
         let mut g = loop {
             if let Some(g) = c.st.try_lock() { break Some(g); }
             if sched::monotonic_ns() > deadline { break None; }
@@ -1470,12 +2116,15 @@ pub fn shutdown_all() {
             Some(s) => s,
             None => { nlog!("nvme{}: busy; shutting down without waiting for the queue", c.index); continue; }
         };
-        if st.shut_down { continue; }
+        if c.core.shut_down.load(Ordering::Acquire) { continue; }
         st.can_reset = false;
         let t = sched::monotonic_ns();
-        if st.io.is_some() && !st.dead {
-            let _ = st.admin(Cmd::new(ADM_DELETE_SQ, 0).dw(10, 1));
-            let _ = st.admin(Cmd::new(ADM_DELETE_CQ, 0).dw(10, 1));
+        if !st.ioqs.is_empty() && !st.dead {
+            let qs = st.ioqs;
+            for q in qs.iter().rev() {
+                let _ = st.admin(Cmd::new(ADM_DELETE_SQ, 0).dw(10, q.qid as u32));
+                let _ = st.admin(Cmd::new(ADM_DELETE_CQ, 0).dw(10, q.qid as u32));
+            }
         }
         let cc = st.r32(REG_CC);
         st.w32(REG_CC, (cc & !CC_SHN_MASK) | CC_SHN_NORMAL);
@@ -1487,7 +2136,7 @@ pub fn shutdown_all() {
             if sched::monotonic_ns().saturating_sub(t) > limit_ms * 1_000_000 { break; }
             core::hint::spin_loop();
         }
-        st.shut_down = true;
+        c.core.shut_down.store(true, Ordering::SeqCst);
         if csts & CSTS_SHST_MASK == CSTS_SHST_DONE {
             nlog!("nvme{}: shutdown complete in {} us (CC.SHN normal, CSTS {:#x})", c.index, us_since(t), csts);
         } else {
