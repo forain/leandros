@@ -250,6 +250,9 @@ pub fn hotplug(minor: u8) { kmod_kapi::drm::hotplug(minor) }
 #[path = "../../../drivers/src/gpu_kms.rs"]
 #[allow(dead_code)]
 mod gpu_kms;
+#[path = "../../../drivers/src/drm_fmt.rs"]
+#[allow(dead_code)]
+mod drm_fmt;
 #[path = "../../../drivers/src/gpu_uapi.rs"]
 #[allow(dead_code)]
 mod gpu_uapi;

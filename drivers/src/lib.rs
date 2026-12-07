@@ -36,6 +36,8 @@ pub mod i915;
 #[cfg(not(feature = "i915"))]
 #[path = "i915_stub.rs"]
 pub mod i915;
+/// AMD GPU: the fake UAPI backend (`amdgpu.fake=1`, QEMU testing); no hardware driver yet.
+pub mod amdgpu;
 pub mod acpi_power;
 /// HID report-descriptor parser (pure logic, host-tested; lane lapi2c).
 pub mod hid_desc;
@@ -116,10 +118,13 @@ pub mod drm_class;
 pub mod syncobj_core;
 pub mod hostvis_core;
 pub mod v3d_va_core;
+/// V3D `SUBMIT_CPU` parsing and CPU job byte work; host-tested in drivers/v3d-tests.
+pub mod v3d_cpu;
 /// Seam for a GPU driver in another crate answering a driver-private DRM UAPI
 /// (the NVIDIA nouveau-UAPI layer in drivers/nvidia).
 pub mod gpu_uapi;
 pub mod gpu_kms;
+pub mod drm_fmt;
 pub mod kms_class;
 /// Sync files and dma-buf implicit fences (zink on a GPU UAPI backend).
 pub mod sync_file;
@@ -171,6 +176,11 @@ pub mod cmdline_secrets;
 /// WMM, HT and Block Ack (incl. the RX reorder buffer), shared by iwlwifi
 /// and wifi_sim (host-tested in drivers/iwlwifi-tests).
 #[cfg(feature = "wifi-stack")] pub mod wifi_ht;
+/// HE (802.11ax) elements and the MT7921 STA_REC/BSS_INFO HE mapping
+/// (host-tested in drivers/mt7921-tests).
+#[cfg(feature = "wifi-stack")] pub mod wifi_he;
+/// Station-mode connection rules (auth/assoc/handshake/PMF/teardown) behind the `StaHw` trait; host-tested in drivers/mt7921-tests.
+#[cfg(feature = "wifi-stack")] pub mod wifi_sta;
 #[cfg(feature = "wifi-stack")] pub mod wifi_crypto;
 /// Wrong-passphrase block policy of the manager (host-tested in drivers/brcmf-tests).
 #[cfg(feature = "wifi-stack")] pub mod wifi_wrongkey;
@@ -185,6 +195,8 @@ pub mod wifi_api;
 #[cfg(feature = "wifi-stack")] pub mod wifi_class;
 /// Broadcom/Cypress FullMAC Wi-Fi (CYW43455, Raspberry Pi 5).
 #[cfg(feature = "brcmf")] pub mod brcmf;
+/// MediaTek MT7921 (mt76 connac2; BSD-3-Clause-Clear parts, see mt76/LICENSE.mt76).
+#[cfg(feature = "mt7921")] pub mod mt76;
 pub mod bcm2712_id;
 /// BCM2712 GPIO (gio/gio_aon), pin mux (C0/D0) and l2 interrupt controllers.
 pub mod bcm2712_gpio;

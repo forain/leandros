@@ -37,12 +37,18 @@ kernel fault. See [servers/README.md](../servers/README.md) for the server layer
 | [framebuffer.rs](../../drivers/src/framebuffer.rs), [drm_console.rs](../../drivers/src/drm_console.rs), [vector_font.rs](../../drivers/src/vector_font.rs), `console_*.rs` | The framebuffer console | [graphics/console.md](../graphics/console.md) |
 | [serial.rs](../../drivers/src/serial.rs) | Serial port driver | — |
 | [blockdev.rs](../../drivers/src/blockdev.rs), [blkdev.rs](../../drivers/src/blkdev.rs), [partscan.rs](../../drivers/src/partscan.rs) | `BlockDevice` trait, runtime registry, MBR/GPT scanner, `/dev/root` | [block devices](#block-devices) |
-| [sdhci.rs](../../drivers/src/sdhci.rs), [blkdev_sdhci.rs](../../drivers/src/blkdev_sdhci.rs) | SD card on the Raspberry Pi (compile-time `blkdev` on `rpi5`/`raspi4b`) | [raspberry-pi-5.md](raspberry-pi-5.md#sdhci) |
+| [sdhci.rs](../../drivers/src/sdhci.rs), [blkdev_sdhci.rs](../../drivers/src/blkdev_sdhci.rs), [iostats.rs](../../drivers/src/iostats.rs) | SD card on the Raspberry Pi (compile-time `blkdev` on `rpi5`/`raspi4b`; ADMA2, UHS-I, interrupt wait; tristate); per-device counters behind `/proc/diskstats` shared with the generic block layer | [raspberry-pi-5.md](raspberry-pi-5.md#sdhci) |
 | [rpi_mailbox.rs](../../drivers/src/rpi_mailbox.rs) | VideoCore mailbox property interface and framebuffer | [raspberry-pi-5.md](raspberry-pi-5.md#display-the-videocore-mailbox-framebuffer) |
+| [brcmstb_pcie.rs](../../drivers/src/brcmstb_pcie.rs), [rp1.rs](../../drivers/src/rp1.rs), `rp1_*.rs`, [macb.rs](../../drivers/src/macb.rs), [dwc3_hw.rs](../../drivers/src/dwc3_hw.rs) | Pi 5 PCIe root complex, the RP1 south bridge (clocks, GPIO, fan, LEDs), the Cadence GEM Ethernet (`eth0`, tristate) and the two DWC3 USB hosts | [raspberry-pi-5.md](raspberry-pi-5.md#pcie-and-rp1) |
+| [brcmf/](../../drivers/src/brcmf/mod.rs) | Broadcom CYW43455 SDIO Wi-Fi as `wifi0` (tristate; WPA2 and WPA3-SAE with a host handshake) | [raspberry-pi-5.md](raspberry-pi-5.md#wi-fi-cyw43455--brcmf) |
+| [v3d/](../../drivers/src/v3d/mod.rs), [v3d_scanout.rs](../../drivers/src/v3d_scanout.rs), [kms_v3d.rs](../../drivers/src/kms_v3d.rs), [hvs_plane.rs](../../drivers/src/hvs_plane.rs) | Pi 5 V3D 7.1 GPU (tristate; per-client GPU MMU) and the scanout sinks | [raspberry-pi-5.md](raspberry-pi-5.md#v3d-gpu) |
+| [pi_kms/](../../drivers/src/pi_kms/mod.rs) | Pi 5 HVS/pixelvalve/HDMI display driver behind `pi.kms=1` or `pi.kms=2` (modes, hotplug, planes, HDMI1) | [raspberry-pi-5.md](raspberry-pi-5.md#pi-kms-pikms) |
+| [rpi_hevc/](../../drivers/src/rpi_hevc/mod.rs) (`CONFIG_RPI_HEVC`), `kernel/src/v4l2/` | Pi 5 HEVC decoder core and its stateless (`/dev/video19`) and stateful (`/dev/video20`) V4L2 memory-to-memory nodes | [raspberry-pi-5.md](raspberry-pi-5.md#hevc-decoder) |
+| [hdmi_audio/](../../drivers/src/hdmi_audio/mod.rs), `bcm2712_dma40/`, `bcm2712_gpio.rs` | Pi 5 HDMI audio (tristate), the 40-bit DMA engine and GPIO/pinctrl | [raspberry-pi-5.md](raspberry-pi-5.md#dma-gpio-and-hdmi-audio) |
 | [usb_hcd.rs](../../drivers/src/usb_hcd.rs), [usb_storage.rs](../../drivers/src/usb_storage.rs), [usb_hid.rs](../../drivers/src/usb_hid.rs) | Kernel glue for the `usb` crate | [pc.md](pc.md#the-usb-stack) |
-| [iwlwifi.rs](../../drivers/src/iwlwifi.rs), `iwl_*.rs`, [wifi_ht.rs](../../drivers/src/wifi_ht.rs), [wifi_frame.rs](../../drivers/src/wifi_frame.rs), [wifi_mgr.rs](../../drivers/src/wifi_mgr.rs), [wifi_sim.rs](../../drivers/src/wifi_sim.rs) | Intel Wi-Fi (the laptop's 8265) as `wifi0`, the shared 802.11 frame, WMM/HT and Block Ack code, the connection manager, and the simulated AP used in QEMU | [below](#wi-fi), [servers/netctl.md](../servers/netctl.md) |
+| [iwlwifi.rs](../../drivers/src/iwlwifi.rs), `iwl_*.rs` (`iwl_sae.rs`), [wifi_ht.rs](../../drivers/src/wifi_ht.rs), [wifi_frame.rs](../../drivers/src/wifi_frame.rs), [wifi_mgr.rs](../../drivers/src/wifi_mgr.rs), [wifi_sim.rs](../../drivers/src/wifi_sim.rs) | Intel Wi-Fi (the laptop's 8265) as `wifi0`, the shared 802.11 frame, WMM/HT, Block Ack, SAE (`wifi_sae.rs`) and handshake (`wifi_crypto.rs`) code, the connection manager, and the simulated AP used in QEMU | [below](#wi-fi), [servers/netctl.md](../servers/netctl.md) |
 | [netshape.rs](../../drivers/src/netshape.rs) | `netshape=` test knob: a Wi-Fi-shaped link (rate, queues, delay, loss) in front of one netif | [servers/networking.md](../servers/networking.md#netshape-link-emulator) |
-| [i915/](../../drivers/src/i915/mod.rs) | Intel Gen9 GPU: execlists, i915 UAPI, KMS, external outputs, hot-plug, power wells, backlight | [graphics/drm-kms.md](../graphics/drm-kms.md#the-i915-backend) |
+| [i915/](../../drivers/src/i915/mod.rs) | Intel Gen9 GPU (tristate): execlists, i915 UAPI, KMS with linear/X/Y-tiled scanout, external outputs on extra pipes, hot-plug, power wells, backlight | [graphics/drm-kms.md](../graphics/drm-kms.md#the-i915-backend), [laptop.md](laptop.md#display) |
 | [acpi_power/](../../drivers/src/acpi_power/mod.rs) (`aml.rs`, `ec.rs`, `power.rs`, `gl.rs`), [power_sysfs.rs](../../drivers/src/power_sysfs.rs) | AML interpreter, embedded controller, battery/AC/lid, `/sys/class/{power_supply,backlight}`, sleep methods | [pc.md](pc.md#acpi-power-battery-backlight-and-hotkeys) |
 | [dw_i2c.rs](../../drivers/src/dw_i2c.rs), [i2c_acpi.rs](../../drivers/src/i2c_acpi.rs), [i2c_hid.rs](../../drivers/src/i2c_hid.rs), [hid_desc.rs](../../drivers/src/hid_desc.rs), [hid_ptp.rs](../../drivers/src/hid_ptp.rs) | DesignWare I2C master, ACPI I2C enumeration, I2C-HID and Precision Touchpad | [pc.md](pc.md#touchpad-i2c-hid-precision-touchpad) |
 | [pci_pm.rs](../../drivers/src/pci_pm.rs), [lapinv.rs](../../drivers/src/lapinv.rs) | PCI config-space save/restore for suspend; read-only laptop device inventory | [pc.md](pc.md#suspend) |
@@ -57,7 +63,7 @@ Satellite crates:
 | `usb` | [drivers/usb](../../drivers/usb/src/lib.rs) | xHCI host controller (`xhci/`), bulk-only mass storage + SCSI (`msc/`), boot-protocol HID (`hid/`), `DmaBuf`, the `BulkTransport` seam. `descriptor`, `device`, `endpoint`, `transfer`, `hub` and `hcd` are protocol types and an older hub/HCD model that is not wired up. |
 | `nvidia-rm` | [drivers/nvidia](../../drivers/nvidia/src/lib.rs) | NVIDIA OpenRM OS shim and bring-up thread; optional, x86_64 only, feature `nvidia` |
 | `wifi` | [drivers/wifi](../../drivers/wifi/src/lib.rs) | A port of Linux's `cfg80211`/`mac80211`/`nl80211` layering with a simulated driver |
-| [ena.rs](../../drivers/src/ena.rs), [ena_hw.rs](../../drivers/src/ena_hw.rs) | Amazon ENA (AWS EC2 Nitro NIC, PCI 1d0f:ec20): polled admin queue + AENQ, readless MMIO (PCI revision bit 0), one host-placement TX/RX queue pair, keep-alive/fatal/admin-timeout watchdog with reset + re-init, registered as `ethN`; `ena.disable=1` skips the probe. Core is host-tested against a mock device in `drivers/ena-tests`; LLQ and MSI-X are separate work, not tested on real EC2 yet | [design-ec2](../../TODO.md) |
+| [ena.rs](../../drivers/src/ena.rs), [ena_hw.rs](../../drivers/src/ena_hw.rs) | Amazon ENA (AWS EC2 Nitro NIC, PCI 1d0f:ec20; tristate): admin queue + AENQ, readless MMIO (PCI revision bit 0), one TX/RX queue pair (low-latency queue placement when the device offers it), MSI-X or polled completions, keep-alive/fatal/admin-timeout watchdog with reset + re-init, registered as `ethN`; `ena.disable=1` skips the probe. Host-tested against a mock device in `drivers/ena-tests`; not yet tried on real EC2 | [aws-ec2.md](aws-ec2.md#ena-network-driver-and-llq) |
 | host tests | [drivers/partscan-tests](../../drivers/partscan-tests/Cargo.toml), [drivers/usb/msc-tests](../../drivers/usb/msc-tests/Cargo.toml), `drivers/r8169-tests`, `drivers/ena-tests` (mock ENA device), `drivers/uapi-tests` | Host-side unit tests for the partition scanner, the BOT/SCSI layer, the r8169 chip table/ring/firmware interpreter, and the DRM sync-object and VM_BIND bookkeeping |
 
 Cargo features on `drivers`: `rpi5` and `raspi4b` select the SDHCI driver as `drivers::blkdev` instead
@@ -72,9 +78,12 @@ one lookup. Config space is reached through:
 - **x86_64**: port `0xCF8`/`0xCFC` for the first 256 bytes, and the ECAM window from the ACPI **MCFG**
   table (`init_ecam_from_acpi`, `ecam_va()`) for extended capabilities such as Resizable BAR and the
   ones NVIDIA's RM reads. The ECAM page of a function is validated against its legacy vendor/device ID.
-- **aarch64**: the ECAM base from the device tree or ACPI. On `rpi5` it is forced to zero: the
-  BCM2712 PCIe controller needs link training this kernel does not perform, and scanning it produces
-  asynchronous aborts that surface much later as an SError blamed on init
+  Every MCFG record is kept (segment, start and end bus) and a function's page is found per bus range with start-bus-relative offsets. `PciFunction` carries a **segment**:
+  `scan()` returns segment 0 only, and `scan_extra_segments()` enumerates the other MCFG segments separately (no driver binds them yet), because the legacy-addressed free
+  functions cannot reach another segment.
+- **aarch64**: the ECAM base from the device tree or ACPI; a config access to a bus beyond the ECAM window reads as absent instead of faulting. On `rpi5` it is zero (no ECAM): the
+  BCM2712 root complex is brought up and link-trained by `brcmstb_pcie.rs` and RP1 sits behind it ([raspberry-pi-5.md](raspberry-pi-5.md#pcie-and-rp1)); scanning it
+  as ECAM, as the very first bring-up did, produced asynchronous aborts that surfaced much later as an SError blamed on init
   ([raspberry-pi-5.md](raspberry-pi-5.md#bring-up-six-bugs-qemu-could-not-show)).
 
 `PciFunction` offers full 4 KiB config access with typed helpers (`read8/16/32`, `write8/16/32`,
@@ -87,8 +96,7 @@ access; BAR sizing read back from bus 255 and reported a "16-byte BAR". Fixed by
 
 ## Interrupts
 
-Most drivers **poll**. The virtio block, network, input, entropy and sound drivers, the SDHCI driver,
-and xHCI bulk transfers all poll their queues, and the virtio ones set the PCI command register's
+Most drivers **poll**. The virtio network, input, entropy and sound drivers and xHCI bulk transfers poll their queues (virtio-blk and the Pi's SDHCI driver spin briefly and then sleep until the completion interrupt), and the virtio ones set the PCI command register's
 **Interrupt Disable** bit (`PCI_CMD_INTX_DISABLE`). The reason is concrete: a device whose ISR status
 is never read holds its INTx line asserted for good, and on QEMU `virt`'s four shared PCIe lines that
 would storm the GPU's completion interrupt. USB HID reports are harvested from the timer tick rather
@@ -152,6 +160,10 @@ The block layer has a stable seam and two compile-time shapes:
   also renders PARTUUIDs in Linux's text forms.
 - **On `rpi5`/`raspi4b`** `drivers::blkdev` is the SDHCI driver instead, re-exported with the same API;
   runtime registration returns `Unsupported`.
+- **Runtime changes to the registry.** `BLKRRPART` and `BLKPG` add and delete partitions in the registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=`.
+  A raw write to a block node sends its head, body and tail as one `write_blocks` request (only the partial first and last blocks are read first) with the same read-only and bounds checks.
+- **I/O counters.** Each device counts successful reads, writes and 512-byte sectors in the block driver itself (`iostats.rs`, shared by the runtime registry and the SD facade); a whole-disk row includes its
+  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (the discard and flush fields are zero), which `btm` and `iostat`-style tools read.
 
 - **virtio-blk completion wait** is hybrid: the waiter polls the used ring for `virtio_blk.spin_us`
   microseconds (default 50) and only then parks (`wfi`/`hlt`) until the completion interrupt (MSI-X on
@@ -187,7 +199,7 @@ lock and does block I/O.
 
 Every load logs one line, `[FW] <path>: <n> bytes crc32=0x…` (zlib's CRC-32 over the loaded pages), added after two PC boots lost KMS and the cause had to be excluded: the GSP preload reuses the value, and `nv_put_firmware` recomputes it after RM has consumed the image, so corruption of the in-memory copy between load and use (stray DMA, a use-after-free) prints `CHANGED SINCE LOAD`. `scripts/nvidia-test-stick.sh` prints the host-side CRC of every staged file for comparison.
 
-**Where the blobs come from.** Device firmware (iwlwifi, i915, rtl_nic, Intel Bluetooth, brcmfmac/cypress and the BCM4345C0 patch RAM) is taken from pinned Alpine `linux-firmware-*` and `bluez-firmware` packages by [scripts/alpine_firmware.py](../../scripts/alpine_firmware.py) (lane alpfw, 2026-11-23), replacing six per-driver `fetch.sh` ports. `ports/alpine/firmware.list` names `<arch> <package> <member path> <destination>` lines; `refresh` resolves them against the locked Alpine release and writes `firmware.lock` (apk sha256 pins); `stage <arch>` downloads and verifies the apks and materialises **only the listed files**, decompressing the `.zst` Alpine ships (the kernel has no zstd loader, so it sees the same plain files it always requested) and following the symlinks Alpine uses across subpackages. `check` fails when a locked package has a newer version. These files are not part of the image's apk database. The laptop trial that proved it loaded `iwlwifi-8265-36` and associated.
+**Where the blobs come from.** Device firmware (iwlwifi, i915, rtl_nic, Intel Bluetooth, brcmfmac/cypress and the BCM4345C0 patch RAM) is taken from pinned Alpine `linux-firmware-*` and `bluez-firmware` packages by [scripts/alpine_firmware.py](../../scripts/alpine_firmware.py) (lane alpfw, 2026-11-23), replacing six per-driver `fetch.sh` ports. `ports/alpine/firmware.list` names `<arch> <package> <member path> <destination>` lines; `refresh` resolves them against the locked Alpine release and writes `firmware.lock` (apk sha256 pins); `stage <arch>` downloads and verifies the apks and materialises **only the listed files**, decompressing the `.zst` Alpine ships (the kernel has no zstd loader, so it sees the same plain files it always requested) and following the symlinks Alpine uses across subpackages. `check` fails when a locked package has a newer version. These files are not part of the image's apk database. Alpine's subpackages carry no licence text, so `stage` also fetches upstream linux-firmware's `WHENCE` and the `LICENCE.*`/`LICENSE.*` files WHENCE names for each listed blob from the upstream tag equal to the locked package version (sha256-pinned as `lic` lines in `firmware.lock`) and stages them next to the firmware as `/lib/firmware/WHENCE` and `/lib/firmware/LICENCE.*`. MediaTek MT7921 (`mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_1.bin`, x86_64) is staged for the future mt76 driver; its licence forbids linking the blobs into any binary, so they are only ever separate files. The laptop trial that proved it loaded `iwlwifi-8265-36` and associated.
 
 ## Kernel facilities for drivers
 
@@ -210,7 +222,7 @@ and is a loadable module on the kernel-owned Wi-Fi radio class (`kmodwifi`, see 
 The real Wi-Fi driver is `iwlwifi` in the `drivers` crate: Intel's 8265 (the laptop) as `wifi0`, with
 WPA2, scanning, roaming and the connection manager that `/dev/netctl` and the NetworkManager shim drive
 ([servers/netctl.md](../servers/netctl.md)). In QEMU, `wifi_sim` stands in for the radio and an access
-point, running the same station-side code paths. WPA3-Personal (SAE with P-256, hunt-and-peck and hash-to-element, anti-clogging, a PMKSA cache), 802.11w protected management frames (BIP-CMAC, SA Query), WPA3 transition fallback and roaming are implemented in the connection manager and run against `wifi_sim`'s SAE/MFP access points; the real radios (iwlwifi and the Pi 5's brcmf) do not yet report the `SAE`/`PMF`/`ROAM` capabilities, because firmware key install for BIP/IGTK and SAE authentication frames are not done, so WPA3 is unverified against a real AP. On 2.4 GHz the 8265 may use HT40 with the 20/40 coexistence rules (the AP must offer it and no 40 MHz-intolerant BSS may be seen in the span; `iwlwifi.ht40_24=1` enables it, default off since it measured slower on the congested home band).
+point, running the same station-side code paths. WPA3-Personal (SAE with P-256, hunt-and-peck and hash-to-element, anti-clogging, a PMKSA cache, complete branch-free point arithmetic), 802.11w protected management frames (BIP-CMAC, SA Query), WPA3 transition fallback and roaming are implemented in the connection manager and run against `wifi_sim`'s SAE/MFP access points **and against real access points**: the 8265 (the `SAE`/`PMF` capabilities, the IGTK key command in the Linux v1 layout, `iwlwifi.sae=0` to force WPA2) and the Pi 5's CYW43455 (host SAE through the firmware's external-auth events, see [raspberry-pi-5.md](raspberry-pi-5.md#wi-fi-cyw43455--brcmf)). Once SAE has worked for a network, or a Transition Disable indication was seen, WPA2-PSK is refused for it (stored in the profile; `netctl forget-sae` clears it). On 2.4 GHz the 8265 may use HT40 with the 20/40 coexistence rules (the AP must offer it and no 40 MHz-intolerant BSS may be seen in the span; `iwlwifi.ht40_24=1` enables it, default off since it measured two to three times slower on the congested home band; [laptop.md](laptop.md#wi-fi-the-intel-8265)).
 
 ### Wi-Fi: QoS, HT and Block Ack
 
@@ -247,7 +259,7 @@ transmissions:
   stations use it, the AP advertises 20/40, and the NVM allows 40 MHz on both halves. Then the PHY
   context runs 40 MHz (control position from the secondary offset), our HT capabilities advertise 20/40
   and SGI40, the station gets `STA_FLG_FAT_EN_40MHZ`, and rate control uses 40 MHz MCS with rs.c's
-  40 MHz tables. 2.4 GHz stays at 20 MHz (no 20/40 coexistence scanning). The boot log line
+  40 MHz tables. 2.4 GHz stays at 20 MHz unless `iwlwifi.ht40_24=1` (opt-in; the 20/40 coexistence decision is made from the scan and logged). The boot log line
   `BSS width: …` says why a 5 GHz BSS got 20 or 40 MHz.
 - **WMM parameter changes** in later beacons (a new parameter set count, as mac80211 checks) update the
   MAC context's EDCA.
@@ -261,8 +273,8 @@ transmissions:
   aggregation it uses rs.c's A-MPDU throughput columns.
 - **Band preference.** Autoconnect (`wifi_pref.rs`) prefers a usable 5 GHz BSS (at least −80 dBm) to
   2.4 GHz ones of the same priority, unless a network was already connected this boot (then the most
-  recent one wins, as before). On the laptop, 'Anvara 5G' at −76 dBm gave 5× the throughput of 'Anvara'
-  on 2.4 GHz at −73 dBm, with a third of the AP retries (artifacts/notes/lane-wifi2-2026-10-18.md).
+  recent one wins, as before). On the laptop, the 5 GHz network at −76 dBm gave 5× the throughput of the 2.4 GHz one
+  at −73 dBm, with a third of the AP retries (artifacts/notes/lane-wifi2-2026-10-18.md).
   `wifi.prefer5=0` turns it off.
 
 Kernel command-line knobs (`[iwlwifi] QoS/HT: …` in the boot log shows which are active):
@@ -283,6 +295,8 @@ Kernel command-line knobs (`[iwlwifi] QoS/HT: …` in the boot log shows which a
 | `iwlwifi.smps=static\|dynamic` | off | the SM power save we advertise; `static` makes the AP send one stream |
 | `iwlwifi.ldpc=0` | on | do not advertise LDPC receive |
 | `iwlwifi.ht40_24=1` | off | use 40 MHz on 2.4 GHz; then 20/40 is used only when the AP offers it and no 40 MHz-intolerant BSS is seen in the span |
+| `iwlwifi.amsdu=1` | off | TX A-MSDU (single-PN CCMP aggregates; EAPOL and management frames are never aggregated; `tx_amsdu` in `/proc/net/wifi`); off because it measured 155 against 173 Mbit/s on 5 GHz VHT80 |
+| `iwlwifi.sae=0` | on | do not use WPA3-SAE, join WPA2 only |
 | `iwlwifi.txagg=0` | on | no TX aggregation (no ADDBA request from us) |
 | `iwlwifi.ht40=0` | on | 20 MHz only, also on 5 GHz |
 | `iwlwifi.txant=a\|b` | automatic | transmit on one antenna only: no comparison, no toggling |
@@ -318,7 +332,7 @@ default `30:10:0`). The `wifisimtest` self-test includes `ht-addba`, `ht-reorder
 
 ## Loadable drivers
 
-Some drivers no longer live only in the kernel image: e1000e, HDA (and virtio-snd), iwlwifi, UVC, USB HID, USB storage, NVMe (with virtio-blk), virtio-net, USB Bluetooth and virtio-rng build as modules with Y/M/N selection and are bound through kernel-API (`kapi_*`) shims. How modules are built, aliased, autoloaded and unloaded is in [kernel/modules.md](../kernel/modules.md). The module map above still names the source file; the load path is the thing that changed.
+Some drivers no longer live only in the kernel image: e1000e, ENA, r8169, HDA (and virtio-snd), iwlwifi, i915, UVC, USB HID, USB storage, NVMe, virtio-blk, virtio-keyboard, virtio-net, virtio-rng, USB Bluetooth and, on the Pi, brcmf, macb, V3D, HDMI audio and sdhci, plus NVIDIA's OpenRM on x86_64, build as modules with Y/M/N selection (`modules/` holds the crates and their slot table) and are bound through kernel-API (`kapi_*`) shims. How modules are built, aliased, autoloaded and unloaded is in [kernel/modules.md](../kernel/modules.md). The module map above still names the source file; the load path is the thing that changed.
 
 ## Rules every driver follows
 
@@ -356,11 +370,11 @@ These come from bugs, each of which cost days:
 
 - No shared virtio transport; each driver repeats the capability walk.
 - virtio-blk waits are hybrid (spin, then park on the completion interrupt); a slow USB or NVMe device still holds its CPU while polling (the USB disk lock sleeps between polls and spins only 300 us). Network RX is interrupt-driven on r8169 (MSI) and kick-driven on virtio-net.
-- No MSI on aarch64 (needs a GICv3 ITS); no legacy INTx routing on x86_64.
+- MSI on aarch64 needs the GICv3 ITS (not on HVF, and the Pi's GICv2 has none); no legacy INTx routing on x86_64.
 - No IOMMU support; DMA addresses are physical addresses.
 - No UAS (bulk-only transport only). USB hubs and mass-storage/HID hot-plug work; xHCI endpoint recovery disables only the failing slot (`quarantine_slot`), and a controller that disappears (Thunderbolt power-down) is guarded by `usb.tbxhci`. See [pc.md](pc.md#usb-c-and-thunderbolt).
-- Real-hardware drivers: a Realtek wired NIC, Intel e1000e, Intel HD Audio, Intel iwlwifi Wi-Fi and Bluetooth, the NVIDIA GPU (desktop PC) and the Intel i915 GPU (laptop); see [pc.md](pc.md).
-- No interrupt on the I2C touchpad (GPIO not wired; it is polled), no HDMI/DP audio playback, no Thunderbolt driver, and S3 on the laptop is unresolved ([pc.md](pc.md#suspend)).
+- Real-hardware drivers: a Realtek wired NIC, Intel e1000e, Intel HD Audio, Intel iwlwifi Wi-Fi and Bluetooth, the NVIDIA GPU (desktop PC) and the Intel i915 GPU (laptop), see [pc.md](pc.md) and [laptop.md](laptop.md); on the Pi 5 the SD host, PCIe/RP1, the GEM Ethernet, DWC3 USB, brcmf Wi-Fi, V3D, the HVS display, HDMI audio and the HEVC decoder, see [raspberry-pi-5.md](raspberry-pi-5.md).
+- No interrupt on the I2C touchpad (GPIO not wired; it is polled), no HDMI/DP audio on the laptop (the Pi 5 has HDMI audio), no Thunderbolt driver, and S3 on the laptop is unresolved ([pc.md](pc.md#suspend)). DP and USB-C DP-in output on the laptop are written but unverified ([laptop.md](laptop.md#external-outputs-and-multi-monitor)).
 
 ## Code and tests
 
@@ -369,8 +383,9 @@ These come from bugs, each of which cost days:
   [drivers/nvidia/src/lib.rs](../../drivers/nvidia/src/lib.rs),
   [drivers/wifi/src/lib.rs](../../drivers/wifi/src/lib.rs)
 - Host tests: `drivers/partscan-tests` (14 cases), `drivers/usb/msc-tests` (24 cases) and
-  `drivers/iwlwifi-tests` (115 cases: firmware command encodings, rate control, WMM/HT elements, ADDBA,
-  the reorder buffer), run with `cargo test` and an explicit host `--target`.
+  `drivers/iwlwifi-tests` (firmware command encodings, rate control, WMM/HT elements, ADDBA,
+  the reorder buffer), run with `cargo test` and an explicit host `--target`; the Pi and display drivers have `drivers/{brcmf,macb,dwc3,rp1,bcm2712,brcmstb,dma40,hdmi-audio,hdmi-probe,rpi-misc,sdio,v3d,v3d-power,pikms,hevc,iostats,flush}-tests`,
+  and the laptop display has `drivers/i915-tests` (including golden register-write traces for the extra-pipe sequencers).
 - In-guest: `lsblk`, `lsusb`, the `regress` suite (block I/O through every filesystem test), `disktester`
   (loop devices, GPT, BLKPG); `ktest=` boot self-tests for the kernel facilities; `nvrm.testdev=` for
   the NVIDIA shim against QEMU's `edu` device. See [development/testing.md](../development/testing.md).

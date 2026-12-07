@@ -19,6 +19,8 @@ pub mod submit;
 pub mod selftest_cl;
 
 extern crate alloc;
+#[path = "../../src/v3d_cpu.rs"]
+pub mod v3d_cpu;
 #[path = "../../src/kms_v3d.rs"]
 pub mod kms_v3d;
 #[path = "../../src/hvs_plane.rs"]
@@ -41,3 +43,5 @@ mod irq_tests;
 mod queue_tests;
 #[cfg(test)]
 mod submit_tests;
+#[cfg(test)]
+mod cpu_tests;

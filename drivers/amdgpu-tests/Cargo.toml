@@ -1,0 +1,16 @@
+# Host tests for drivers/src/amdgpu (abi.rs byte-exact against amdgpu_drm.h, the captured
+# info table). The module under test is included verbatim. Own workspace, host target:
+#
+#   cd drivers/amdgpu-tests && cargo test --target "$(rustc -vV | sed -n "s/host: //p")"
+#
+# Regenerate the golden C layout with `python3 golden/gen.py` (needs libdrm headers).
+[package]
+name = "amdgpu-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

@@ -976,6 +976,34 @@ static CURRENT_SIGHINT: [core::sync::atomic::AtomicPtr<AtomicU32>; MAX_CPUS] =
 /// index and the slot they read belong together.
 static CURRENT_SLOT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
 
+/// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
+/// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
+/// [`current_leader_ppid_fast`] so `getppid` skips the global lock (lane scwork).
+pub(crate) static SLOT_PPID: [AtomicU32; runqueue::MAX_TASKS] =
+    [const { AtomicU32::new(0) }; runqueue::MAX_TASKS];
+
+/// The running task's parent tgid, when it is a thread-group leader whose
+/// mirror is set; `None` -> take the locked path.
+#[inline]
+pub fn current_leader_ppid_fast() -> Option<Pid> {
+    let fl = ksync::irq_save();
+    let cpu = unsafe { cpu_id() };
+    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
+    let r = if i < runqueue::MAX_TASKS { SLOT_PPID[i].load(Ordering::Relaxed) } else { 0 };
+    ksync::irq_restore(fl);
+    if r != 0 { Some(r) } else { None }
+}
+
+/// The running task's run-queue slot index (stable across migration).
+#[inline]
+pub(crate) fn current_slot_idx() -> Option<usize> {
+    let fl = ksync::irq_save();
+    let cpu = unsafe { cpu_id() };
+    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
+    ksync::irq_restore(fl);
+    if i < runqueue::MAX_TASKS { Some(i) } else { None }
+}
+
 /// Run `f` on the running task's `SchedSlot` (nothing when there is none).
 #[inline]
 fn with_current_slot<R>(f: impl FnOnce(&slot::SchedSlot) -> R) -> Option<R> {

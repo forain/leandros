@@ -421,6 +421,8 @@ static BACKEND: KmsBackend = KmsBackend {
     fb_destroy,
     present,
     console_restore: Some(restore),
+    // Its BOs are the DRM layer's blob BOs, which the core sizes itself.
+    bo_size: None,
 };
 
 /// Choose a sink and register the backend. Called once, when the v3d probe armed the GPU.

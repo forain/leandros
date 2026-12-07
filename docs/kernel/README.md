@@ -38,6 +38,7 @@ The original architecture diagram drew the servers as a separate EL0 layer. That
 | `elf` | [elf/src](../../elf/src) | ELF64 loader (`load`, `load_lazy`), ET_EXEC and ET_DYN with a load bias, PT_INTERP |
 | `arch-x86_64` | [arch/x86_64/src](../../arch/x86_64/src) | GDT/TSS/IDT, LAPIC/x2APIC/IOAPIC, PAT, SYSCALL entry, TSC calibration, SMP trampoline, TLB shootdown, PS/2 keyboard |
 | `arch-aarch64` | [arch/aarch64/src](../../arch/aarch64/src) | Exception vectors, GICv2/GICv3, generic timer, MMU attributes, PSCI SMP, PL011 UART, PL031 RTC |
+| `kvm` | [kvm/src](../../kvm/src) | KVM ABI constants and capability answers, stage-2 tables, VMID allocator, vGIC/ITS model, dirty-ring logic, Spectre-BHB choice: pure logic with host tests. Linked only with Kconfig `KVM` (AArch64, default off); the glue is `kernel/src/kvm/`. See [kvm.md](kvm.md). |
 | `capability` | [capability/src](../../capability/src) | A per-process capability-token table. **Not linked into the kernel**: it is a workspace member with no dependents. File-backed VMAs use their own `file_cap` tokens in `mm::vmm` instead. |
 
 Workspace-wide layout and the sibling repositories are in [overview/workspace-layout.md](../overview/workspace-layout.md).
@@ -63,6 +64,7 @@ Process model (separate pages):
 - [Time and timers](time.md) — the monotonic clock, the tick grid, POSIX timers, `timerfd`, `nanosleep`.
 - [Namespaces, capabilities and sandboxing](namespaces.md) — user/PID/mount/UTS/IPC/cgroup namespaces, id maps, seccomp, cgroup v2, the ptrace gate, the Firefox sandbox.
 - [Loadable kernel modules](modules.md) — Kconfig Y/M/N, the module window and slots, the kapi export table, autoload, root on a module.
+- [KVM on AArch64](kvm.md) — `/dev/kvm` with the Linux ioctl ABI behind Kconfig `KVM`: the VHE host at EL2, stage 2 and S1PTW faults, the in-kernel vGIC and ITS, dirty logging and the dirty ring, guest MTE, migration, the Pi 5, the `kvmgate` suites.
 - [The event loop](event-loop.md) — `poll`/`select`/`epoll`, the poll wait channel, tagged and keyed wakes, the epoll ready list, readiness edges.
 
 ## Execution model in one paragraph

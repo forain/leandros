@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use crate::kenv::v3d as kenv;
 use crate::kenv::v3d::DriverError;
-use crate::v3d::submit::{self, plan_syncs, plan_syncs_single, ClArgs, CsdArgs, SubmitError, TfuArgs,
+use crate::v3d::submit::{self, plan_syncs, plan_syncs_csd_cpu, plan_syncs_single, ClArgs, CsdArgs, SubmitError, TfuArgs,
                          SUBMIT_CL_FLUSH_CACHE, SUBMIT_CSD_SIZE, SUBMIT_TFU_SIZE};
 use crate::v3d::ctx::CtxError;
 use crate::v3d::{mmu, queue};
@@ -18,6 +18,10 @@ use crate::v3d_class::KV3dOps;
 const IOCTL_SUBMIT_CL: u32 = 0xC0486440;
 const IOCTL_SUBMIT_TFU: u32 = 0x40586446;
 const IOCTL_SUBMIT_CSD: u32 = 0x40586447;
+/// Internal only (core's `SUBMIT_CPU` indirect-CSD half): the SUBMIT_CSD layout with the direction
+/// bits set to _IOWR so it cannot collide with the userspace code. Its extension chain may hold
+/// CPU extensions after the MULTI_SYNC one; the core already parsed them.
+const IOCTL_SUBMIT_CSD_CPU: u32 = 0xC0586447;
 
 /// Upper bound on a user handle array (matches the core syncobj limit).
 const SYNCOBJ_MAX_HANDLES: u32 = 4096;
@@ -154,15 +158,23 @@ fn submit_tfu(arg: usize, open_id: u32) -> Result<usize, DriverError> {
     enqueue_single(job, &plan, &a.handles(), open_id)
 }
 
-fn submit_csd(arg: usize, open_id: u32) -> Result<usize, DriverError> {
+fn submit_csd(arg: usize, open_id: u32, from_cpu: bool) -> Result<usize, DriverError> {
     reap();
     if arg == 0 { return Err(DriverError::InvalidParameter); }
     let raw = unsafe { core::ptr::read_unaligned(arg as *const [u8; SUBMIT_CSD_SIZE]) };
     let a = CsdArgs::parse(&raw);
     a.validate().map_err(map_submit_err)?;
     if a.perfmon_id != 0 { return Err(DriverError::NotFound); }
-    let plan = plan_syncs_single(a.flags, a.extensions, a.in_sync, a.out_sync, &mut |p, buf| copy_in(p, buf))
-        .map_err(map_submit_err)?;
+    let plan = if from_cpu {
+        let ext = if a.flags & submit::SUBMIT_EXTENSION != 0 { a.extensions } else { 0 };
+        let mut p = plan_syncs_csd_cpu(ext, &mut |p, buf| copy_in(p, buf)).map_err(map_submit_err)?;
+        // Linux gives this CSD only its legacy `in_sync` (the multisync belongs to the CPU job).
+        if a.in_sync != 0 { p.bin_in.push(a.in_sync); }
+        p
+    } else {
+        plan_syncs_single(a.flags, a.extensions, a.in_sync, a.out_sync, &mut |p, buf| copy_in(p, buf))
+            .map_err(map_submit_err)?
+    };
     let handles = if a.bo_handle_count == 0 { Vec::new() } else { read_handles(a.bo_handles, a.bo_handle_count)? };
     // The shader and uniforms must sit in BOs this open listed (hygiene: the per-client page
     // table is the boundary). `v3d.csdcheck=0` switches it off.
@@ -196,7 +208,8 @@ extern "C" fn submit_(nr: u32, arg: usize, open_id: u32) -> i64 {
     code(match nr {
         IOCTL_SUBMIT_CL => submit_cl(arg, open_id),
         IOCTL_SUBMIT_TFU => submit_tfu(arg, open_id),
-        IOCTL_SUBMIT_CSD => submit_csd(arg, open_id),
+        IOCTL_SUBMIT_CSD => submit_csd(arg, open_id, false),
+        IOCTL_SUBMIT_CSD_CPU => submit_csd(arg, open_id, true),
         _ => Err(DriverError::Unsupported),
     })
 }

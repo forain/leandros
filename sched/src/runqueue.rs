@@ -433,6 +433,7 @@ impl RunQueue {
         task.cgroup = crate::cgroup::adopt(task.cgroup);
         crate::cgroup::charge(task.cgroup);
         self.tasks[i] = Some(task);
+        crate::signal::clear_restart(i);
         self.note_ppid(i);
         self.pk_port[i] = u32::MAX;
         self.pk_mask[i] = 0;
@@ -1609,6 +1610,8 @@ impl RunQueue {
         // Threads are never waitable children: `Pid::MAX` matches no caller.
         self.pt_tgid[i] = if !leader { Pid::MAX }
             else { self.find_pid(pp).map(|p| p.tgid).unwrap_or(pp) };
+        crate::SLOT_PPID[i].store(if leader && self.pt_tgid[i] != Pid::MAX { self.pt_tgid[i] } else { 0 },
+                                  core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Slot `i`'s parent tgid, as last recorded by `note_ppid`.

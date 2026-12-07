@@ -16,7 +16,14 @@ trailing `.zst` is decompressed at stage time, so the kernel (which has no zstd 
 plain files it always requested. Only the listed files are staged: linux-firmware-intel alone is 120 MB.
 These files are not tracked in the apk db of the image (they are not part of the world).
 
-firmware.lock: `# release vX.Y`, then `fw <arch> <name> <ver> <repo> <sha256 of the .apk>`.
+firmware.lock: `# release vX.Y`, then `fw <arch> <name> <ver> <repo> <sha256 of the .apk>` and
+`lic <upstream tag> <file> <sha256>` lines (see below).
+
+Licences: Alpine's linux-firmware-* subpackages ship no licence text, but the redistribution terms of most blobs
+require it to travel with them. So `stage` also materialises upstream linux-firmware's WHENCE and, for every
+listed file, the LICENCE.* / LICENSE.* file its WHENCE block names (SPDX LicenseRef-<file>), from the upstream
+tag equal to the locked package version (20261124-r1 -> tag 20261124), as /lib/firmware/WHENCE and
+/lib/firmware/<LICENCE file>. Each is pinned by sha256 in firmware.lock (`refresh` writes the pins).
 The release is the one of ports/alpine/<arch>.lock; stdlib only (zstd via compression.zstd or the zstd CLI).
 """
 import hashlib
@@ -24,10 +31,13 @@ import importlib.util
 import io
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -59,6 +69,7 @@ def read_list(arch=None):
 
 def read_lock():
     rel, pkgs = "", {}
+    read_lock.lics = {}
     if not os.path.exists(LOCK):
         die("%s missing; run: alpine_firmware.py refresh" % LOCK)
     for line in open(LOCK):
@@ -69,6 +80,8 @@ def read_lock():
             rel = t[2]
         elif t[0] == "fw":
             pkgs[(t[1], t[2])] = {"name": t[2], "ver": t[3], "repo": t[4], "sha256": t[5]}
+        elif t[0] == "lic":
+            read_lock.lics[(t[1], t[2])] = t[3]
     return rel, pkgs
 
 
@@ -82,6 +95,84 @@ def zstd_decompress(b):
     if r.returncode:
         die("zstd -d failed (need python >= 3.14 or the zstd CLI)")
     return r.stdout
+
+
+UPSTREAM = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+LICCACHE = os.path.join(FWCACHE, "upstream")
+
+
+def upstream_tag(pkgs):
+    tags = {p["ver"].rsplit("-r", 1)[0] for p in pkgs.values()}
+    if len(tags) != 1:
+        die("firmware packages span several linux-firmware versions: %s" % sorted(tags))
+    return tags.pop()
+
+
+def upstream_fetch(tag, name, want=None):
+    """Upstream file at <tag> (cached); with `want` the sha256 must match."""
+    f = os.path.join(LICCACHE, tag, name)
+    if os.path.exists(f) and want and lk.sha256_file(f) != want:
+        os.unlink(f)
+    if not os.path.exists(f):
+        path = "WHENCE" if name == "WHENCE" else "LICENSES/" + name
+        url = "%s/%s?h=%s" % (UPSTREAM, urllib.parse.quote(path), tag)
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=60).read()
+        except OSError as ex:
+            die("cannot fetch %s: %s" % (url, ex))
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "wb") as fh:
+            fh.write(data)
+        os.replace(f + ".tmp", f)
+    got = lk.sha256_file(f)
+    if want and got != want:
+        os.unlink(f)
+        die("%s@%s: sha256 %s != lock %s" % (name, tag, got, want))
+    return f
+
+
+def licence_names(whence, ents):
+    """Licence file names WHENCE assigns to the listed files (blocks are split by dashed lines)."""
+    blocks, cur = [], []
+    for line in open(whence, encoding="utf-8", errors="replace").read().split("\n"):
+        if line.startswith("-----"):
+            blocks.append(cur)
+            cur = []
+        else:
+            cur.append(line)
+    blocks.append(cur)
+    out = set()
+    for e in ents:
+        base = posixpath.basename(e["src"][:-4] if e["src"].endswith(".zst") else e["src"])
+        terms = {base, posixpath.basename(e["dest"]) if e["dest"] != "-" else base}
+        terms.add(base.replace("-standard", ""))   # Alpine's cyfmac43455-sdio-standard.bin is WHENCE's cyfmac43455-sdio.bin
+        found = False
+        for b in blocks:
+            refs = [l.replace('"', "") for l in b if l.startswith(("File:", "Link:", "RawFile:"))]
+            if any(t and ("/" + t in l or " " + t in l or "> " + t in l) for l in refs for t in terms):
+                for l in b:
+                    if l.startswith("SPDX-License-Identifier:"):
+                        names = [m.rstrip(".") for m in re.findall(r"LicenseRef-([A-Za-z0-9_.\-]+)", l)]
+                        out.update(names)
+                        found = found or bool(names)
+        if not found and "raspberrypi" in e["src"]:
+            # Alpine's own Pi model links (.bin/.clm_blob/.hcd into cypress/) are not WHENCE names; they are the Cypress files
+            out.add("LICENCE.cypress")
+            found = True
+        if not found:
+            die("WHENCE names no LicenseRef licence for %s (%s)" % (e["dest"], e["src"]))
+    return sorted(out)
+
+
+def licences(arch, ents, pkgs):
+    """-> [(file name, host path)]: WHENCE + the licence files of the listed blobs, sha256-pinned in the lock."""
+    tag = upstream_tag({k: v for k, v in pkgs.items() if k[0] == arch})
+    read_lock()
+    res = []
+    for name in ["WHENCE"] + licence_names(upstream_fetch(tag, "WHENCE"), ents):
+        want = read_lock.lics.get((tag, name)) or die("licence %s@%s not in firmware.lock; run refresh" % (name, tag))
+        res.append((name, upstream_fetch(tag, name, want)))
+    return res
 
 
 def cmd_refresh(cached):
@@ -108,8 +199,18 @@ def cmd_refresh(cached):
             if c != p["C"]:
                 die("%s: control checksum %s != index %s" % (n, c, p["C"]))
             lines.append("fw %s %s %s %s %s" % (arch, n, p["ver"], p["repo"], lk.sha256_file(f)))
+    npk = len(lines) - 2
+    pins = {}
+    for arch in lk.ARCHS:
+        ents = read_list(arch)
+        if not ents:
+            continue
+        tag = upstream_tag({(arch, e["pkg"]): {"ver": l.split()[3]} for e in ents for l in lines if l.startswith("fw %s %s " % (arch, e["pkg"]))})
+        for name in ["WHENCE"] + licence_names(upstream_fetch(tag, "WHENCE"), ents):
+            pins[(tag, name)] = lk.sha256_file(upstream_fetch(tag, name))
+    lines += ["lic %s %s %s" % (t, n, h) for (t, n), h in sorted(pins.items())]
     open(LOCK, "w").write("\n".join(lines) + "\n")
-    print("wrote %s (%d packages)" % (LOCK, len(lines) - 2))
+    print("wrote %s (%d packages, %d licence files)" % (LOCK, npk, len(pins)))
 
 
 def apk_file(arch, p):
@@ -194,6 +295,8 @@ def stage(arch):
         d, name = posixpath.split(e["dest"])
         res.append(("/lib/firmware" + ("/" + d if d else ""), name,
                     os.path.join(root, "lib/firmware", e["dest"]), "%s:%s" % (e["pkg"], e["src"])))
+    for name, host in licences(arch, ents, pkgs):
+        res.append(("/lib/firmware", name, host, "linux-firmware@%s:%s" % (upstream_tag({k: v for k, v in pkgs.items() if k[0] == arch}), name)))
     return res
 
 

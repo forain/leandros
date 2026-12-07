@@ -2929,7 +2929,58 @@ static void affinity_placement(void) {
     close(pfd[1]); close(rfd[0]);
 }
 
+/* F4 scwork: a signal interrupts a restartable read() (SA_RESTART handler),
+ * and the task is migrated between CPUs around the interruption. The restart
+ * record must follow the task: the read restarts (no EINTR, no lost restart)
+ * and returns the byte written afterwards. */
+static volatile int rm_hits;
+static void rm_handler(int sig) { (void)sig; rm_hits++; }
+static void restart_migrate(void) {
+    int pfd[2], rfd[2];
+    if (pipe(pfd) || pipe(rfd)) { fail("restart_migrate", "pipe: %d\n", errno); return; }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    pid_t c = fork();
+    if (c == 0) {
+        struct sigaction sa; memset(&sa, 0, sizeof sa);
+        sa.sa_handler = rm_handler; sa.sa_flags = SA_RESTART;
+        sigaction(SIGUSR1, &sa, NULL);
+        char ready = 1; (void)!write(rfd[1], &ready, 1);
+        char b = 0;
+        ssize_t n = read(pfd[0], &b, 1);
+        int rc = (n == 1 && b == 'x') ? 0 : (n < 0 && errno == EINTR ? 2 : 3);
+        _exit(rc);
+    }
+    char r; (void)!read(rfd[0], &r, 1);
+    for (int i = 0; i < 200 && c > 0; i++) {
+        cpu_set_t m; CPU_ZERO(&m); CPU_SET((int)(i % (ncpu > 0 ? ncpu : 1)), &m);
+        syscall(SYS_sched_setaffinity, c, sizeof m, &m);
+        kill(c, SIGUSR1);
+        if (i % 8 == 0) usleep(200);
+    }
+    char x = 'x'; (void)!write(pfd[1], &x, 1);
+    int st = 0;
+    if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        fail("restart_migrate", "status=%#x (2 = spurious EINTR)\n", st);
+    else pass("restart_migrate");
+    close(pfd[0]); close(pfd[1]); close(rfd[0]); close(rfd[1]);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--null-bench")) {
+        /* --null-bench [iters] [rounds]: getppid() ns/call, median of the rounds. */
+        long iters = argc > 2 ? atol(argv[2]) : 200000; int rounds = argc > 3 ? atoi(argv[3]) : 5;
+        if (rounds > 15) rounds = 15;
+        double r[15];
+        for (int k = 0; k < rounds; k++) {
+            struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+            for (long i = 0; i < iters; i++) syscall(SYS_getppid);
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            r[k] = ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / iters;
+        }
+        for (int i = 1; i < rounds; i++) for (int j = i; j > 0 && r[j-1] > r[j]; j--) { double t = r[j]; r[j] = r[j-1]; r[j-1] = t; }
+        printf("null-bench: getppid %.0f ns/call (median of %d, min %.0f max %.0f)\n", r[rounds/2], rounds, r[0], r[rounds-1]);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--rseq-exec-check")) return rseq_exec_check();
     if (argc > 1 && !strcmp(argv[1], "--exec-count-check")) return exec_count_check(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--comm-check")) return comm_check();
@@ -2973,6 +3024,7 @@ int main(int argc, char **argv) {
     const char *self = strchr(argv[0], '/') ? argv[0] : "/proc/self/exe";
 
     splice_einval(dirs[0]);
+    restart_migrate();
     splice_espipe(dirs[0]);
     for (int i = 0; i < ndirs; i++) {
         char probe[256];

@@ -28,6 +28,7 @@ this page.
 | `tput` | Terminal capability query |
 | `dbusprobe` | A raw-wire D-Bus client for `ListActivatableNames`, `StartServiceByName`, implicit activation and busd's `ServiceUnknown` fast path — there is no `busctl`/`dbus-send` in the image |
 | `hello` | Minimal "Hello, world!" demonstration of leandros-libc |
+| `leandros-install` | The privileged installer backend; the installer GUI drives it through `sudo` ([installer.md](installer.md)) |
 | `sshd` | The SSH server, `/usr/sbin/sshd`, built on [russh](https://github.com/warp-tech/russh) (std + tokio, static musl). Started by init, listens on `0.0.0.0:22` ([below](#sshd)) |
 
 Most link `leandros-libc` and are static `ET_EXEC` images ([libc.md](libc.md)).
@@ -96,7 +97,7 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
 - **Configuration.** `/etc/ssh/sshd_config` uses an OpenSSH keyword subset: `Port`,
   `ListenAddress`, `HostKey`, `PermitRootLogin`, `PasswordAuthentication`,
   `PubkeyAuthentication`, `PermitEmptyPasswords no`, `AuthorizedKeysFile`, `MaxAuthTries`,
-  `LoginGraceTime`, `PermitUserEnvironment` (default `no`), `MaxStartups` (`start:rate:full`, default `10:30:100`: unauthenticated connections beyond `start` are dropped with rising probability, all beyond `full`), `Subsystem sftp`. `sshd -t` checks the file and the key.
+  `LoginGraceTime`, `PermitUserEnvironment` (default `no`), `MaxStartups` (`start:rate:full`, default `10:30:100`: unauthenticated connections beyond `start` are dropped with rising probability, all beyond `full`), `Subsystem sftp`, `SetEnv NAME=value ...` (variables set in every session; the session environment is built in OpenSSH's order: `AcceptEnv` client variables, then a key's `environment=`, then `~/.ssh/environment` (both only with `PermitUserEnvironment yes`), then `SetEnv` wins over all). `sshd -t` checks the file and the key.
   Also `AllowTcpForwarding yes|all|no|local|remote` (`local` = `-L`/`-D`, `remote` = `-R`; combined with
   the key's `no-port-forwarding`, the most restrictive wins), `ForceCommand` (wins over a key's
   `command=`; the client's command goes to `SSH_ORIGINAL_COMMAND`; `internal-sftp` allows only the sftp
@@ -116,7 +117,7 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   login; without the `permit-port-forwarding` / `permit-pty` extensions those are denied. A
   `cert-authority` key itself is never a login key. `AuthorizedPrincipalsFile`, `AuthorizedPrincipalsCommand`
   (+ `AuthorizedPrincipalsCommandUser`, run as that user, tokens `%% %C %D %F %f %h %i %K %k %s %T %t %U %u`),
-  `RevokedKeys` (list or KRL) and unix-socket forwarding (`AllowStreamLocalForwarding`, `StreamLocalBindMask`,
+  `RevokedKeys` (list or KRL; KRL SHA-256 and SHA-1 fingerprint sections are honoured, signature sections are skipped as OpenSSH does) and unix-socket forwarding (`AllowStreamLocalForwarding`, `StreamLocalBindMask`,
   `StreamLocalBindUnlink`) follow OpenSSH.
 - **Authentication.** Passwords are checked against `/etc/shadow` in the system's
   sha512-crypt `$6$` format (legacy `$sha256$` fields still verify and are rewritten to `$6$rounds=65536` on the next successful login, atomically via `/etc/shadow.sshd-new` + rename), as `/bin/login` checks them. `keyboard-interactive` is offered with one hidden `Password:` prompt and the same checks as `password` (sshd implements the conversation itself; it does not load `pam-leandros`). Public keys come from
@@ -172,7 +173,7 @@ discipline already echoes), sets the account's supplementary groups before dropp
 [brush](https://github.com/reubeno/brush) is the bash-compatible Rust shell and the interactive
 default: `/bin/brush`, hardlinked as `/bin/sh`, the login shell of every account, and the
 interpreter for every launcher script. It has working job control (`^Z`, `fg`, `bg`, `jobs`,
-`kill %n`, `cmd &` with a real `$!`). It is upstream `e46b4ae` plus four LeandrOS patches
+`kill %n`, `cmd &` with a real `$!`). It is upstream `e46b4ae` plus six LeandrOS patches
 ([ports.md](ports.md#brush)). Two brush behaviours shape every script in the tree: its exec
 search does not fall through `PATH` entries (`/usr/bin` → `/bin`), so scripts name binaries by
 absolute path; and a background job whose first command is a builtin or a loop has no pid, as
