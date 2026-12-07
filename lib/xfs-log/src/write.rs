@@ -1,0 +1,1297 @@
+//! Log writer (lane xfstrans): transactions with reservations, buffer and inode log items, the
+//! CIL (committed item list), the iclog writer with its flush/FUA ordering, the AIL (active item
+//! list) with tail pushing, log covering, the unmount record and shutdown on error.
+//!
+//! Written from the public XFS book (journaling_log chapter) and from what the Linux tools show
+//! about logs Linux itself wrote (`xfs_logprint`, hex dumps; the constants marked "derived" were
+//! read off such dumps). No Linux or xfsprogs source was read. The test oracle is Linux: it must
+//! replay what is written here (tests/xfs/xfstrans-test.sh).
+//!
+//! Model, simplified against Linux:
+//! * Transactions only reserve and collect items; nothing reaches the log before the CIL is
+//!   pushed. A push writes the whole CIL as ONE checkpoint transaction (type 40): START op,
+//!   transaction header, every item region, COMMIT op. A checkpoint that fits one iclog is a
+//!   single record.
+//! * Ordering on the device (`LogDev`): the first record of a checkpoint carries PREFLUSH, the
+//!   record holding the COMMIT op carries PREFLUSH|FUA, so a commit never becomes durable before
+//!   the records and the earlier checkpoints it follows.
+//! * A checkpoint's items enter the AIL at the LSN of the record holding its START op. The AIL
+//!   writes pinned-free items home (block LSN and CRC stamped as the write verifier does), then
+//!   issues a FLUSH, and only then moves the tail that the NEXT record header carries.
+//! * Any failure (device error, buffer failing verification before its home write, impossible
+//!   state) is a shutdown: no further metadata write happens and every call returns
+//!   `LogError::Shutdown`; the log already on disk stays recoverable.
+//!
+//! Limits (noted for the in-kernel port): one iclog size (32 KiB, so no extended headers),
+//! v3 inodes with the CORE region only (fork data is not re-logged by this crate yet), no
+//! intents, no concurrency, no log stripe unit, internal log only.
+use crate::items::*;
+use crate::log::*;
+use crate::replay::{crc_off, lsn_off};
+use crate::*;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+use alloc::rc::Rc;
+use core::cell::Cell;
+use xfs_core::crc::{cksum, update_cksum};
+use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
+use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
+use xfs_core::allocfmt::{Tree, H_BLKNO, H_LEVEL, H_NUMRECS};
+use xfs_core::sb::{Superblock, SB_MAGIC};
+use xfs_core::util::{be32, be64};
+
+/// Client ids of op headers. derived: logprint shows 105 on transaction ops, 170 on unmount.
+pub const CLIENT_TRANS: u8 = 0x69;
+pub const CLIENT_LOG: u8 = 0xaa;
+/// th_type of a CIL checkpoint. derived: type 40 in every checkpoint's transaction header.
+pub const TRANS_CHECKPOINT: u32 = 40;
+/// Unmount record payload magic (host order). derived: bytes 6e 55 after the unmount op header.
+pub const UNMOUNT_MAGIC: u16 = 0x556e;
+/// Data bytes per record (iclog size, h_size). 32 KiB: the 64 cycle slots of the main header
+/// are enough, so no extended headers are ever needed.
+pub const ICLOG_BYTES: usize = 32768;
+/// Buffer type tags in blf_flags bits 11.. . derived from the flags logprint prints on SB (0x9000
+/// = 18 << 11) and inode cluster buffers (0x4000 = 8 << 11).
+pub const BLFT_SB: u16 = 18;
+pub const BLFT_DINO: u16 = 8;
+/// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
+pub const BLFT_AGF: u16 = 5;
+/// AGI sector tag (flags 0x3800 on the AGI buffer items of a Linux log).
+pub const BLFT_AGI: u16 = 7;
+pub const BLF_TYPE_SHIFT: u16 = 11;
+/// Inode cluster buffer size in bytes the cluster is aligned to (Linux default, derived from the
+/// ilf_len of inode items in logs of 4 KiB-block filesystems: 16 basic blocks).
+pub const CLUSTER_BYTES: u32 = 8192;
+
+/// Block device with the ordering model of a volatile write cache.
+///
+/// `write` may complete in any order relative to other writes and may be torn (sector prefix or
+/// subset) until a later `flush` returned, or unless `fua` is set (durable when the call
+/// returns). `preflush` makes every write that completed before this call durable first.
+///
+/// Completion: both calls are synchronous. `write` returns only when the write has COMPLETED (it
+/// is in the device cache, or on the media with `fua`), and `flush` / `preflush` cover exactly the
+/// writes whose calls have returned. The writer therefore never issues a flush while a write it
+/// wants covered is still in flight; an asynchronous port must keep that rule (wait for the home
+/// writes of an AIL push before the flush that precedes the tail move, and for every earlier
+/// record before the PREFLUSH of a later one).
+pub trait LogDev: BlockDev {
+    fn write(&mut self, daddr: u64, data: &[u8], preflush: bool, fua: bool) -> Result<()>;
+    /// Cache flush: every earlier write is durable when it returns.
+    fn flush(&mut self) -> Result<()>;
+}
+
+/// What a log item is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    /// Buffer at this daddr.
+    Buf(u64),
+    /// Inode number.
+    Inode(u64),
+    /// An intent item (EFI, RUI, ...) by its id: in the AIL until its done item is logged.
+    Intent(u64),
+    /// A done item naming the intent with this id: logged once, never in the AIL.
+    Done(u64),
+}
+
+struct Buf {
+    len_bb: u32,
+    data: Vec<u8>,
+    /// blf_flags: type tag, INODE_BUF.
+    flags: u16,
+    /// Dirty 128-byte chunks since the item entered the CIL.
+    map: Vec<u32>,
+    /// Invalidated (block freed): the next checkpoint carries a cancel item and the buffer is
+    /// never written home.
+    cancelled: bool,
+}
+
+struct CilEntry {
+    /// Formatted regions, the item's format region first.
+    regions: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+/// A running transaction: a reservation plus the items it dirtied.
+#[derive(Debug)]
+pub struct Txn {
+    res_bb: u64,
+    bufs: BTreeMap<u64, Vec<(usize, usize)>>,
+    inodes: BTreeSet<u64>,
+    /// Items this transaction holds (modified in core, not yet committed): the AIL must not
+    /// write them home.
+    held: BTreeSet<Key>,
+    /// Intent and done items (key, regions) to put into the CIL at commit.
+    raw: Vec<(Key, Vec<Vec<u8>>)>,
+    /// Inodes whose data fork (extent list) is logged too.
+    forks: BTreeSet<u64>,
+    /// Buffers freed by this transaction: logged as cancel items at commit.
+    invals: BTreeSet<u64>,
+    /// AGs whose AGF lock this transaction holds.
+    ag_locked: BTreeSet<u32>,
+    /// Extents this transaction freed: busy until a checkpoint holding the free is durable.
+    busy: Vec<BusyExt>,
+    /// Shared with the log: set when the transaction is dropped without commit or cancel.
+    poison: Option<Rc<Cell<bool>>>,
+    done: bool,
+}
+
+/// A freed extent whose free is not durable yet: it must not be handed out again for file data
+/// (the data could overwrite a file that a crash brings back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyExt {
+    pub agno: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Drop for Txn {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Some(p) = &self.poison {
+                p.set(true);
+            }
+        }
+    }
+}
+
+impl Txn {
+    /// A transaction that holds nothing: the placeholder left behind while a transaction is rolled.
+    pub fn null() -> Txn {
+        Txn {
+            res_bb: 0,
+            bufs: BTreeMap::new(),
+            inodes: BTreeSet::new(),
+            held: BTreeSet::new(),
+            raw: Vec::new(),
+            forks: BTreeSet::new(),
+            invals: BTreeSet::new(),
+            ag_locked: BTreeSet::new(),
+            busy: Vec::new(),
+            poison: None,
+            done: true,
+        }
+    }
+    /// AGs this transaction has locked.
+    pub fn locked_ags(&self) -> Vec<u32> {
+        self.ag_locked.iter().copied().collect()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WStats {
+    pub commits: u64,
+    pub checkpoints: u64,
+    pub records: u64,
+    pub flushes: u64,
+    pub fua_writes: u64,
+    pub home_writes: u64,
+    pub ail_pushes: u64,
+    pub covers: u64,
+}
+
+pub struct XLog<D: LogDev> {
+    pub dev: D,
+    pub sb: Superblock,
+    log_start: u64,
+    log_bb: u32,
+    uuid: [u8; 16],
+    cycle: u32,
+    blk: u32,
+    prev_blk: u32,
+    /// Tail LSN the next record header carries (moves only after a FLUSH covered the home writes).
+    tail: u64,
+    /// LSN of the newest record written (the tail when the AIL is empty).
+    last_sync: u64,
+    reserved_bb: u64,
+    cil: BTreeMap<Key, CilEntry>,
+    cil_bytes: usize,
+    ail: BTreeMap<Key, u64>,
+    /// Hold counts of items modified by open transactions.
+    held: BTreeMap<Key, u32>,
+    /// Inodes whose data fork changed and is not home yet: every relog carries the extent list.
+    fork_dirty: BTreeSet<u64>,
+    intent_seq: u64,
+    /// AGF locks (agno): at most one open transaction holds an AG.
+    ag_locks: BTreeSet<u32>,
+    /// Extents freed by committed transactions, not yet durable (cleared by `log_force`).
+    busy: Vec<BusyExt>,
+    poison: Rc<Cell<bool>>,
+    /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
+    pub fault_trans_alloc: Option<u32>,
+    bufs: BTreeMap<u64, Buf>,
+    inodes: BTreeMap<u64, Vec<u8>>,
+    rng: u64,
+    shut: bool,
+    unmounted: bool,
+    pub stats: WStats,
+    /// Data bytes per record actually used (<= ICLOG_BYTES; h_size still says ICLOG_BYTES, like a
+    /// short record of a big iclog). Tests shrink it to force checkpoints over several records.
+    pub iclog_bytes: usize,
+    /// Blocks of the log the space accounting may use (<= the log size). Tests shrink it so the
+    /// tail has to be pushed constantly; the on-disk geometry (wrap point) is unchanged.
+    pub space_limit_bb: u32,
+    /// Keep an eighth of the log free for covering and the unmount record (default). Tests turn
+    /// it off to drive the head up to the tail of the previous record.
+    pub unmount_reserve: bool,
+}
+
+fn round_up(v: usize, to: usize) -> usize {
+    (v + to - 1) / to * to
+}
+
+fn put_op(out: &mut Vec<u8>, tid: u32, len: u32, client: u8, flags: u8) {
+    out.extend_from_slice(&tid.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&[client, flags, 0, 0]);
+}
+
+/// Disk (big endian) v3 inode core to the logged (host little endian) form: the exact inverse of
+/// `log_core_to_disk`, CRC and LSN zero (the replay stamps them).
+pub fn disk_core_to_log(src: &[u8], dst: &mut [u8]) {
+    fn sw(src: &[u8], dst: &mut [u8], o: usize, w: usize) {
+        for k in 0..w {
+            dst[o + k] = src[o + w - 1 - k];
+        }
+    }
+    dst[..DINODE_CORE_SIZE].fill(0);
+    let flags2 = be64(src, 120);
+    let nr64 = flags2 & xfs_core::inode::DIFLAG2_NREXT64 != 0;
+    let big = flags2 & xfs_core::inode::DIFLAG2_BIGTIME != 0;
+    for (o, w) in [(0, 2), (2, 2), (6, 2), (8, 4), (12, 4), (16, 4), (20, 2), (22, 2)] {
+        sw(src, dst, o, w);
+    }
+    dst[4] = src[4];
+    dst[5] = src[5];
+    if nr64 {
+        sw(src, dst, 24, 8);
+    } else {
+        dst[24..30].copy_from_slice(&src[24..30]);
+        sw(src, dst, 30, 2);
+    }
+    for base in [32usize, 40, 48] {
+        if big {
+            sw(src, dst, base, 8);
+        } else {
+            sw(src, dst, base, 4);
+            sw(src, dst, base + 4, 4);
+        }
+    }
+    for (o, w) in [(56, 8), (64, 8), (72, 4), (76, 4), (80, 2)] {
+        sw(src, dst, o, w);
+    }
+    dst[82] = src[82];
+    dst[83] = src[83];
+    for (o, w) in [(84, 4), (88, 2), (90, 2), (92, 4), (96, 4), (104, 8), (120, 8), (128, 4)] {
+        sw(src, dst, o, w);
+    }
+    dst[132..144].copy_from_slice(&src[132..144]);
+    if big {
+        sw(src, dst, 144, 8);
+    } else {
+        sw(src, dst, 144, 4);
+        sw(src, dst, 148, 4);
+    }
+    sw(src, dst, 152, 8);
+    dst[160..176].copy_from_slice(&src[160..176]);
+}
+
+impl<D: LogDev> XLog<D> {
+    /// Open the log of a filesystem whose log is clean (unmounted or empty). A dirty log must be
+    /// replayed to the device first (recovery is the mount path's job, not this crate's).
+    pub fn open(dev: D, sb: Superblock) -> Result<Self> {
+        let (loc, log_start, log_bb, uuid) = {
+            let log = Log::new(&dev, &sb)?;
+            let loc = log.locate()?;
+            (loc, log.start, log.blocks, log.uuid)
+        };
+        if sb.sectsize != 512 || !(sb.logsectsize == 0 || sb.logsectsize == 512) {
+            return Err(LogError::Unsupported("sector size other than 512"));
+        }
+        if !loc.is_clean() {
+            return Err(LogError::Unsupported("dirty log: replay it before writing"));
+        }
+        let (head, prev) = match &loc.last {
+            Some(r) => (loc.head, r.blk),
+            None => (Pos { cycle: 1, blk: 0 }, 0),
+        };
+        Ok(XLog {
+            dev,
+            sb,
+            log_start,
+            log_bb,
+            uuid,
+            cycle: head.cycle,
+            blk: head.blk,
+            prev_blk: prev,
+            tail: head.lsn(),
+            last_sync: head.lsn(),
+            reserved_bb: 0,
+            cil: BTreeMap::new(),
+            cil_bytes: 0,
+            ail: BTreeMap::new(),
+            held: BTreeMap::new(),
+            intent_seq: 0,
+            ag_locks: BTreeSet::new(),
+            busy: Vec::new(),
+            poison: Rc::new(Cell::new(false)),
+            fault_trans_alloc: None,
+            fork_dirty: BTreeSet::new(),
+            bufs: BTreeMap::new(),
+            inodes: BTreeMap::new(),
+            rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
+            shut: false,
+            unmounted: false,
+            stats: WStats::default(),
+            iclog_bytes: ICLOG_BYTES,
+            space_limit_bb: log_bb,
+            unmount_reserve: true,
+        })
+    }
+
+    pub fn head(&self) -> Pos {
+        Pos { cycle: self.cycle, blk: self.blk }
+    }
+    pub fn tail(&self) -> Pos {
+        Pos::from_lsn(self.tail)
+    }
+    pub fn is_shutdown(&self) -> bool {
+        self.shut
+    }
+    pub fn log_blocks(&self) -> u32 {
+        self.log_bb
+    }
+    pub fn ail_len(&self) -> usize {
+        self.ail.len()
+    }
+    pub fn cil_len(&self) -> usize {
+        self.cil.len()
+    }
+
+    /// Stop all metadata writes for good (fail-stop). Returns the error to propagate.
+    pub fn shutdown(&mut self, why: &'static str) -> LogError {
+        self.shut = true;
+        LogError::Shutdown(why)
+    }
+    fn check(&mut self) -> Result<()> {
+        if self.poison.get() {
+            self.shut = true;
+            return Err(LogError::Shutdown("transaction dropped without commit or cancel"));
+        }
+        if self.shut {
+            return Err(LogError::Shutdown("already shut down"));
+        }
+        if self.unmounted {
+            return Err(LogError::Unsupported("unmounted"));
+        }
+        Ok(())
+    }
+    fn io<T>(&mut self, r: Result<T>) -> Result<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.shut = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 16) as u32
+    }
+
+    // ---- space ----
+
+    fn used_bb(&self) -> u64 {
+        let t = Pos::from_lsn(self.tail);
+        let n = self.log_bb as u64;
+        if t.cycle == self.cycle {
+            (self.blk as u64).saturating_sub(t.blk as u64)
+        } else {
+            n - t.blk as u64 + self.blk as u64
+        }
+    }
+
+    /// Blocks of log a transaction of `bytes` of item payload can occupy: payload plus op
+    /// headers (one per ~64 bytes worst case), record headers and the START/COMMIT/header ops.
+    pub fn res_blocks(bytes: u32) -> u64 {
+        let b = bytes as u64 + bytes as u64 / 4 + 256;
+        b.div_ceil(512) + 1 + b / ICLOG_BYTES as u64
+    }
+
+    fn cil_bb(&self) -> u64 {
+        Self::res_blocks(self.cil_bytes as u32)
+    }
+
+    /// Reserve log space for a transaction needing up to `bytes` of logged payload. Pushes the
+    /// CIL and the AIL when the log is short, fails with `LogFull` when that does not help.
+    pub fn trans_alloc(&mut self, bytes: u32) -> Result<Txn> {
+        self.check()?;
+        if let Some(n) = self.fault_trans_alloc {
+            if n == 0 {
+                self.fault_trans_alloc = None;
+                return Err(LogError::LogFull);
+            }
+            self.fault_trans_alloc = Some(n - 1);
+        }
+        let need = Self::res_blocks(bytes);
+        let lim = self.space_limit_bb as u64;
+        let reserve = if self.unmount_reserve { need + lim / 8 + 8 } else { need }; // an eighth stays free for unmount/cover
+        if need * 2 >= lim {
+            return Err(LogError::LogFull);
+        }
+        for pass in 0..3 {
+            if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
+                self.reserved_bb += need;
+                let mut t = Txn::null();
+                t.res_bb = need;
+                t.poison = Some(self.poison.clone());
+                t.done = false;
+                return Ok(t);
+            }
+            match pass {
+                0 => self.ail_push_all()?,
+                _ => {
+                    self.log_force()?;
+                    self.ail_push_all()?;
+                }
+            }
+        }
+        Err(LogError::LogFull)
+    }
+
+    // ---- busy extents ----
+
+    /// Note that `tp` freed `len` blocks at `start`: they stay busy until a checkpoint holding the
+    /// free is durable.
+    pub fn busy_add(&mut self, tp: &mut Txn, agno: u32, start: u32, len: u32) {
+        tp.busy.push(BusyExt { agno, start, len });
+    }
+
+    /// Busy ranges (start, end) of an AG, sorted: this transaction's and the committed ones.
+    pub fn busy_ranges(&self, tp: &Txn, agno: u32) -> Vec<(u32, u32)> {
+        let mut v: Vec<(u32, u32)> =
+            self.busy.iter().chain(tp.busy.iter()).filter(|b| b.agno == agno).map(|b| (b.start, b.start + b.len)).collect();
+        v.sort();
+        v
+    }
+
+    /// Whether committed transactions left busy extents in the AG (a log force clears them).
+    pub fn has_committed_busy(&self, agno: u32) -> bool {
+        self.busy.iter().any(|b| b.agno == agno)
+    }
+
+    /// Extents freed and not yet durable, all AGs (tests).
+    pub fn busy_len(&self) -> usize {
+        self.busy.len()
+    }
+
+    // ---- buffer cache ----
+
+    fn hold(&mut self, tp: &mut Txn, k: Key) {
+        if tp.held.insert(k) {
+            *self.held.entry(k).or_insert(0) += 1;
+        }
+    }
+
+    fn release(&mut self, tp: &mut Txn) {
+        for a in core::mem::take(&mut tp.ag_locked) {
+            self.ag_locks.remove(&a);
+        }
+        for k in core::mem::take(&mut tp.held) {
+            if let Some(n) = self.held.get_mut(&k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.held.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Load the buffer at `daddr` into the cache (read on first use). `tag` is the blf type tag.
+    fn buf_load(&mut self, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut Buf> {
+        self.check()?;
+        if !self.bufs.contains_key(&daddr) {
+            let mut d = vec![0u8; len_bb as usize * BB];
+            let r = self.dev.read(daddr, &mut d);
+            self.io(r)?;
+            let flags = tag << BLF_TYPE_SHIFT;
+            let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
+            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false });
+        }
+        let b = self.bufs.get_mut(&daddr).unwrap();
+        if b.len_bb != len_bb {
+            return Err(LogError::Corrupt("buffer length mismatch"));
+        }
+        Ok(b)
+    }
+
+    /// Bytes of the cached buffer at `daddr` (read on first use) for modification under `tp`: the
+    /// buffer is held by `tp` until it commits or cancels, so the AIL cannot write the in-core
+    /// change home before the transaction's checkpoint is durable. `tag` is the blf type tag.
+    pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
+        self.buf_load(daddr, len_bb, tag)?;
+        self.hold(tp, Key::Buf(daddr));
+        let revived = {
+            let b = self.bufs.get_mut(&daddr).unwrap();
+            let was = b.cancelled;
+            b.cancelled = false;
+            was
+        };
+        if revived {
+            // A freed block taken into use again: log the whole block, so nothing older replays
+            // into it.
+            let n = self.bufs[&daddr].data.len();
+            tp.bufs.entry(daddr).or_default().push((0, n));
+        }
+        tp.invals.remove(&daddr);
+        Ok(&mut self.bufs.get_mut(&daddr).unwrap().data[..])
+    }
+
+    /// Free the buffer at `daddr` (its block was freed): the transaction logs a cancel item, so
+    /// recovery skips every earlier logged change of the block, and the buffer is never written
+    /// home. The block's contents are dead; a later `buf_get` revives it with a full image.
+    pub fn buf_inval(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<()> {
+        self.buf_load(daddr, len_bb, tag)?;
+        self.hold(tp, Key::Buf(daddr));
+        tp.bufs.remove(&daddr);
+        tp.invals.insert(daddr);
+        Ok(())
+    }
+
+    /// Take the AGF lock of `agno` for `tp` without waiting: false when another transaction holds
+    /// it. Always succeeds when `tp` already holds it.
+    pub fn try_lock_ag(&mut self, tp: &mut Txn, agno: u32) -> bool {
+        if tp.ag_locked.contains(&agno) {
+            return true;
+        }
+        if self.ag_locks.contains(&agno) {
+            return false;
+        }
+        self.ag_locks.insert(agno);
+        tp.ag_locked.insert(agno);
+        true
+    }
+
+    /// Drop an AG lock `tp` holds early (the AG was not modified).
+    pub fn unlock_ag(&mut self, tp: &mut Txn, agno: u32) {
+        if tp.ag_locked.remove(&agno) {
+            self.ag_locks.remove(&agno);
+        }
+    }
+
+    /// Lock an AG in lock order: a transaction never takes a lower AG than one it holds (it would
+    /// have to wait, and two transactions doing so deadlock). `Busy` means "would block".
+    pub fn lock_ag(&mut self, tp: &mut Txn, agno: u32) -> Result<()> {
+        if tp.ag_locked.contains(&agno) {
+            return Ok(());
+        }
+        if tp.ag_locked.iter().any(|a| *a > agno) {
+            return Err(LogError::LockOrder);
+        }
+        if !self.try_lock_ag(tp, agno) {
+            return Err(LogError::Busy);
+        }
+        Ok(())
+    }
+
+    /// Log an intent or done item: `regions` start with its format region. Intents stay in the
+    /// AIL until the done item with the same id is logged.
+    pub fn log_raw(&mut self, tp: &mut Txn, key: Key, regions: Vec<Vec<u8>>) {
+        tp.raw.push((key, regions));
+    }
+
+    /// A fresh id for an intent item.
+    pub fn new_intent_id(&mut self) -> u64 {
+        // Increasing: the CIL orders items by key, so intents reach the log, and recovery meets
+        // them, in the order they were created (a base from the rng keeps ids of different mounts
+        // apart).
+        if self.intent_seq == 0 {
+            self.intent_seq = ((self.next_rand() as u64) << 24) | 1;
+        }
+        self.intent_seq += 1;
+        self.intent_seq
+    }
+
+    /// Read `buf` at `daddr` as the buffer cache sees it (uncommitted and unpushed changes
+    /// included), falling back to the device for blocks not cached.
+    pub fn read_cached(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        self.dev.read(daddr, buf)?;
+        for (i, c) in buf.chunks_mut(BB).enumerate() {
+            let s = daddr + i as u64;
+            if let Some((d, b)) = self.bufs.range(..=s).next_back() {
+                let end = *d + b.len_bb as u64;
+                if s < end {
+                    let o = (s - *d) as usize * BB;
+                    c.copy_from_slice(&b.data[o..o + c.len()]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record that `off..off+len` of the buffer was modified by `tp`.
+    pub fn log_buf(&mut self, tp: &mut Txn, daddr: u64, off: usize, len: usize) -> Result<()> {
+        self.check()?;
+        let b = self.bufs.get(&daddr).ok_or(LogError::Corrupt("log_buf: not read"))?;
+        if off + len > b.data.len() || len == 0 {
+            return Err(LogError::Corrupt("log_buf range"));
+        }
+        tp.bufs.entry(daddr).or_default().push((off, len));
+        Ok(())
+    }
+
+    /// (daddr, len in basic blocks, byte offset) of the inode cluster buffer holding `ino`.
+    pub fn inode_cluster(&self, ino: u64) -> (u64, u32, u32) {
+        let sb = &self.sb;
+        let cl_blocks = (CLUSTER_BYTES / sb.blocksize).max(1);
+        let agno = sb.ino_agno(ino);
+        let agbno = sb.ino_agbno(ino);
+        let base = agbno - agbno % cl_blocks;
+        let daddr = sb.agb_daddr(agno, base);
+        let off = (agbno - base) * sb.blocksize + sb.ino_slot(ino) * sb.inodesize as u32;
+        (daddr, cl_blocks * sb.blocksize / BB as u32, off)
+    }
+
+    /// The in-core copy of inode `ino` in its disk (big endian) form, held by `tp` until it
+    /// commits or cancels (see `buf_get`).
+    pub fn inode_mut(&mut self, tp: &mut Txn, ino: u64) -> Result<&mut [u8]> {
+        self.check()?;
+        if !self.inodes.contains_key(&ino) {
+            let (daddr, len, off) = self.inode_cluster(ino);
+            let isz = self.sb.inodesize as usize;
+            let raw = {
+                let b = self.buf_load(daddr, len, BLFT_DINO)?;
+                b.data[off as usize..off as usize + isz].to_vec()
+            };
+            if be16(&raw, 0) != DINODE_MAGIC || raw[4] != 3 || be64(&raw, 152) != ino {
+                return Err(LogError::Corrupt("inode: bad magic/version/number"));
+            }
+            self.inodes.insert(ino, raw);
+        }
+        self.hold(tp, Key::Inode(ino));
+        Ok(&mut self.inodes.get_mut(&ino).unwrap()[..])
+    }
+
+    /// Like `log_inode`, and also log the data fork's extent list (format must be extents).
+    pub fn log_inode_fork(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
+        self.log_inode(tp, ino)?;
+        if self.inodes[&ino][5] != 2 {
+            return Err(LogError::Unsupported("fork logging needs the extents format"));
+        }
+        tp.forks.insert(ino);
+        self.fork_dirty.insert(ino);
+        Ok(())
+    }
+
+    pub fn log_inode(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
+        self.check()?;
+        if !self.inodes.contains_key(&ino) {
+            return Err(LogError::Corrupt("log_inode: not read"));
+        }
+        tp.inodes.insert(ino);
+        Ok(())
+    }
+
+    // ---- commit ----
+
+    fn format_buf(&self, daddr: u64) -> CilEntry {
+        let b = &self.bufs[&daddr];
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let total = b.map.len() * 32;
+        let mut i = 0;
+        while i < total {
+            if b.map[i / 32] >> (i % 32) & 1 == 1 {
+                let s = i;
+                while i < total && b.map[i / 32] >> (i % 32) & 1 == 1 {
+                    i += 1;
+                }
+                runs.push((s, i - s));
+            } else {
+                i += 1;
+            }
+        }
+        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        f.extend_from_slice(&LI_BUF.to_le_bytes());
+        f.extend_from_slice(&((1 + runs.len()) as u16).to_le_bytes());
+        f.extend_from_slice(&b.flags.to_le_bytes());
+        f.extend_from_slice(&(b.len_bb as u16).to_le_bytes());
+        f.extend_from_slice(&daddr.to_le_bytes());
+        f.extend_from_slice(&(b.map.len() as u32).to_le_bytes());
+        for w in &b.map {
+            f.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut bytes = f.len();
+        let mut regions = vec![f];
+        for (s, n) in runs {
+            let lo = s * BLF_CHUNK;
+            let hi = ((s + n) * BLF_CHUNK).min(b.data.len());
+            bytes += hi - lo;
+            regions.push(b.data[lo..hi].to_vec());
+        }
+        CilEntry { regions, bytes }
+    }
+
+    /// Cancel item of a freed buffer: the format region with BLF_CANCEL and an empty dirty map.
+    fn format_cancel(&mut self, daddr: u64) -> CilEntry {
+        let b = self.bufs.get_mut(&daddr).unwrap();
+        b.cancelled = true;
+        b.map.iter_mut().for_each(|w| *w = 0);
+        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        f.extend_from_slice(&LI_BUF.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&(b.flags | BLF_CANCEL).to_le_bytes());
+        f.extend_from_slice(&(b.len_bb as u16).to_le_bytes());
+        f.extend_from_slice(&daddr.to_le_bytes());
+        f.extend_from_slice(&(b.map.len() as u32).to_le_bytes());
+        for w in &b.map {
+            f.extend_from_slice(&w.to_le_bytes());
+        }
+        CilEntry { bytes: f.len(), regions: vec![f] }
+    }
+
+    fn format_inode(&self, ino: u64, fork: bool) -> CilEntry {
+        let (daddr, len, off) = self.inode_cluster(ino);
+        let mut f = vec![0u8; 56];
+        f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
+        f[2..4].copy_from_slice(&2u16.to_le_bytes());
+        f[4..8].copy_from_slice(&ILOG_CORE.to_le_bytes());
+        f[16..24].copy_from_slice(&ino.to_le_bytes());
+        f[40..48].copy_from_slice(&daddr.to_le_bytes());
+        f[48..52].copy_from_slice(&len.to_le_bytes());
+        f[52..56].copy_from_slice(&off.to_le_bytes());
+        let mut core = vec![0u8; DINODE_CORE_SIZE];
+        let ip = &self.inodes[&ino];
+        disk_core_to_log(ip, &mut core);
+        let nr64 = be64(ip, 120) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
+        let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
+        if fork && n > 0 {
+            let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec();
+            f[2..4].copy_from_slice(&3u16.to_le_bytes());
+            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DEXT).to_le_bytes());
+            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
+            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+        }
+        CilEntry { bytes: f.len() + core.len(), regions: vec![f, core] }
+    }
+
+    fn cil_put(&mut self, key: Key, e: CilEntry) {
+        if let Some(old) = self.cil.insert(key, CilEntry { regions: Vec::new(), bytes: 0 }) {
+            self.cil_bytes -= old.bytes;
+        }
+        self.cil_bytes += e.bytes;
+        self.cil.insert(key, e);
+    }
+
+    /// Move the transaction's items into the CIL (formatting the current contents), release the
+    /// reservation. May push the CIL when it grows past an eighth of the log.
+    pub fn trans_commit(&mut self, mut tp: Txn) -> Result<()> {
+        self.check()?;
+        tp.done = true;
+        self.reserved_bb -= tp.res_bb;
+        let cil_before = self.cil_bytes;
+        self.busy.append(&mut tp.busy);
+        for (daddr, ranges) in core::mem::take(&mut tp.bufs) {
+            let b = self.bufs.get_mut(&daddr).unwrap();
+            for (off, len) in ranges {
+                for c in off / BLF_CHUNK..(off + len + BLF_CHUNK - 1) / BLF_CHUNK {
+                    b.map[c / 32] |= 1 << (c % 32);
+                }
+            }
+            let e = self.format_buf(daddr);
+            self.cil_put(Key::Buf(daddr), e);
+        }
+        for daddr in core::mem::take(&mut tp.invals) {
+            let e = self.format_cancel(daddr);
+            self.cil_put(Key::Buf(daddr), e);
+        }
+        for ino in core::mem::take(&mut tp.inodes) {
+            let e = self.format_inode(ino, self.fork_dirty.contains(&ino));
+            self.cil_put(Key::Inode(ino), e);
+        }
+        for (k, regions) in core::mem::take(&mut tp.raw) {
+            let bytes = regions.iter().map(|r| r.len()).sum();
+            self.cil_put(k, CilEntry { regions, bytes });
+        }
+        self.release(&mut tp);
+        self.stats.commits += 1;
+        // the reservation is a promise: a transaction that logged more than it reserved could
+        // squeeze the log out of space for the unmount record
+        if self.cil_bytes.saturating_sub(cil_before) as u64 > tp.res_bb * BB as u64 {
+            return Err(self.shutdown("transaction exceeded its log reservation"));
+        }
+        if self.cil_bytes as u64 > self.space_limit_bb as u64 * BB as u64 / 8 {
+            self.log_force()?;
+        }
+        Ok(())
+    }
+
+    /// Cancel a transaction. A transaction that dirtied anything cannot be undone: shutdown.
+    pub fn trans_cancel(&mut self, mut tp: Txn) -> Result<()> {
+        tp.done = true;
+        self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
+        self.release(&mut tp);
+        if !tp.bufs.is_empty() || !tp.inodes.is_empty() || !tp.invals.is_empty() || !tp.raw.is_empty() {
+            return Err(self.shutdown("cancelled dirty transaction"));
+        }
+        Ok(())
+    }
+
+    // ---- iclog writer ----
+
+    /// Split an op stream into records: (data, number of ops).
+    fn pack(ops: &[(u32, u8, u8, &[u8])], cap: usize) -> Vec<(Vec<u8>, u32)> {
+        let mut recs: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut n = 0u32;
+        for &(tid, client, flags, data) in ops {
+            let mut rest = data;
+            let mut first = true;
+            loop {
+                let room = cap - cur.len();
+                if room < OP_HDR_LEN + 1 && !(rest.is_empty() && room >= OP_HDR_LEN) {
+                    recs.push((core::mem::take(&mut cur), n));
+                    n = 0;
+                    continue;
+                }
+                let avail = room - OP_HDR_LEN;
+                let was = if first { 0 } else { OP_WAS_CONT };
+                if rest.len() <= avail {
+                    put_op(&mut cur, tid, rest.len() as u32, client, flags | was);
+                    cur.extend_from_slice(rest);
+                    n += 1;
+                    break;
+                }
+                // fill this record: the rest continues in the next
+                put_op(&mut cur, tid, avail as u32, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE);
+                cur.extend_from_slice(&rest[..avail]);
+                n += 1;
+                rest = &rest[avail..];
+                first = false;
+                recs.push((core::mem::take(&mut cur), n));
+                n = 0;
+            }
+        }
+        if n > 0 {
+            recs.push((cur, n));
+        }
+        recs
+    }
+
+    /// Write one record at the head. Returns its LSN.
+    fn write_record(&mut self, data: &[u8], nops: u32, preflush: bool, fua: bool) -> Result<u64> {
+        let len = round_up(data.len().max(1), BB);
+        let nblk = len / BB;
+        let total = 1 + nblk as u64;
+        if total + self.used_bb() >= self.log_bb as u64 || total + self.used_bb() > self.space_limit_bb as u64 {
+            return Err(self.shutdown("log overrun"));
+        }
+        let n = self.log_bb;
+        let lsn = Pos { cycle: self.cycle, blk: self.blk }.lsn();
+        let mut raw = vec![0u8; (1 + nblk) * BB];
+        raw[BB..BB + data.len()].copy_from_slice(data);
+        // Header fields. derived layout: see RecHdr::parse.
+        raw[0..4].copy_from_slice(&REC_MAGIC.to_be_bytes());
+        raw[4..8].copy_from_slice(&self.cycle.to_be_bytes());
+        raw[8..12].copy_from_slice(&2u32.to_be_bytes());
+        raw[12..16].copy_from_slice(&(len as u32).to_be_bytes());
+        raw[16..24].copy_from_slice(&lsn.to_be_bytes());
+        raw[24..32].copy_from_slice(&self.tail.to_be_bytes());
+        raw[36..40].copy_from_slice(&self.prev_blk.to_be_bytes());
+        raw[40..44].copy_from_slice(&nops.to_be_bytes());
+        raw[300..304].copy_from_slice(&FMT_LINUX_LE.to_be_bytes());
+        raw[304..320].copy_from_slice(&self.uuid);
+        raw[320..324].copy_from_slice(&(ICLOG_BYTES as u32).to_be_bytes());
+        // Cycle stamping: the first word of every data block moves to h_cycle_data; the block
+        // carries the cycle of where it lands (blocks that wrapped belong to the next cycle).
+        for i in 0..nblk {
+            let w = be32(&raw, BB + i * BB);
+            raw[44 + 4 * i..48 + 4 * i].copy_from_slice(&w.to_be_bytes());
+            let c = if self.blk as usize + 1 + i >= n as usize { self.cycle + 1 } else { self.cycle };
+            raw[BB + i * BB..BB + i * BB + 4].copy_from_slice(&c.to_be_bytes());
+        }
+        let mut cov = Vec::with_capacity(REC_HDR_CRC_LEN + len);
+        cov.extend_from_slice(&raw[..REC_HDR_CRC_LEN]);
+        cov.extend_from_slice(&raw[BB..]);
+        let crc = cksum(&cov, REC_CRC_OFF);
+        raw[REC_CRC_OFF..REC_CRC_OFF + 4].copy_from_slice(&crc.to_le_bytes());
+        // Device writes: split where the log wraps.
+        let first = (n - self.blk) as usize;
+        let r = if (total as usize) <= first {
+            self.dev.write(self.log_start + self.blk as u64, &raw, preflush, fua)
+        } else {
+            let a = self.dev.write(self.log_start + self.blk as u64, &raw[..first * BB], preflush, fua);
+            match a {
+                Ok(()) => self.dev.write(self.log_start, &raw[first * BB..], false, fua),
+                e => e,
+            }
+        };
+        self.io(r)?;
+        if fua {
+            self.stats.fua_writes += 1;
+        }
+        self.stats.records += 1;
+        self.prev_blk = self.blk;
+        let end = self.blk + total as u32;
+        if end >= n {
+            self.cycle += 1;
+            self.blk = end - n;
+        } else {
+            self.blk = end;
+        }
+        self.last_sync = lsn;
+        Ok(lsn)
+    }
+
+    /// Push the whole CIL as one checkpoint and make it durable. After it returns every item
+    /// that was in the CIL is in the AIL at the checkpoint's LSN.
+    pub fn log_force(&mut self) -> Result<()> {
+        self.check()?;
+        if self.cil.is_empty() {
+            self.busy.clear();
+            return Ok(());
+        }
+        let cil = core::mem::take(&mut self.cil);
+        self.cil_bytes = 0;
+        let tid = self.next_rand();
+        let nregs: usize = cil.values().map(|e| e.regions.len()).sum();
+        let mut th = Vec::with_capacity(16);
+        th.extend_from_slice(&TRANS_MAGIC.to_le_bytes());
+        th.extend_from_slice(&TRANS_CHECKPOINT.to_le_bytes());
+        th.extend_from_slice(&tid.to_le_bytes());
+        th.extend_from_slice(&(nregs as u32).to_le_bytes());
+        let mut ops: Vec<(u32, u8, u8, &[u8])> = Vec::with_capacity(nregs + 3);
+        ops.push((tid, CLIENT_TRANS, OP_START, &[]));
+        ops.push((tid, CLIENT_TRANS, 0, &th));
+        for e in cil.values() {
+            for r in &e.regions {
+                ops.push((tid, CLIENT_TRANS, 0, r));
+            }
+        }
+        ops.push((tid, CLIENT_TRANS, OP_COMMIT, &[]));
+        let recs = Self::pack(&ops, self.iclog_bytes.clamp(64, ICLOG_BYTES));
+        let need: u64 = recs.iter().map(|(d, _)| 1 + round_up(d.len().max(1), BB) as u64 / BB as u64).sum();
+        if need + self.used_bb() >= self.log_bb as u64 || need + self.used_bb() > self.space_limit_bb as u64 {
+            return Err(self.shutdown("checkpoint does not fit the log"));
+        }
+        let last = recs.len() - 1;
+        let mut start_lsn = 0;
+        for (i, (d, n)) in recs.iter().enumerate() {
+            // First record: flush what the checkpoint depends on. Commit record: flush the
+            // preceding records and itself FUA, so the commit is never durable before them.
+            // Every 8th record also flushes: a volatile cache can then drop records only inside
+            // the last 8 written, which is what the head search looks back over.
+            let lsn = self.write_record(d, *n, i == 0 || i == last || i % 8 == 0, i == last)?;
+            if i == 0 {
+                start_lsn = lsn;
+            }
+        }
+        self.stats.checkpoints += 1;
+        // the checkpoint is durable (its last record is FUA, the first flushed): every free
+        // committed before it can be handed out again
+        self.busy.clear();
+        let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
+        for (k, _) in cil {
+            if matches!(k, Key::Done(_)) {
+                continue;
+            }
+            // The dirty-chunk map of a buffer item stays until its home write is flushed (AIL
+            // push): a relog carries every chunk that is not on disk, so the tail may pass the
+            // older checkpoint that held the earlier chunks.
+            // Relogged items keep their place in the order by moving to the new LSN.
+            self.ail.insert(k, start_lsn);
+        }
+        // A done item releases its intent from the AIL (the intent no longer pins the tail).
+        for id in dones {
+            self.ail.remove(&Key::Intent(id));
+        }
+        Ok(())
+    }
+
+    // ---- AIL ----
+
+    /// Verifier run before a buffer goes home: false = refuse (shutdown, nothing written).
+    fn verify_home(&self, daddr: u64, b: &Buf) -> bool {
+        match b.flags >> BLF_TYPE_SHIFT {
+            BLFT_SB => be32(&b.data, 0) == SB_MAGIC,
+            BLFT_DINO => {
+                let isz = self.sb.inodesize as usize;
+                b.data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
+            }
+            BLFT_AGF => be32(&b.data, 0) == AGF_MAGIC && be32(&b.data, 4) == 1 && self.crc_ok(b),
+            BLFT_AGFL => be32(&b.data, 0) == AGFL_MAGIC && self.crc_ok(b),
+            BLFT_BTREE => {
+                let d = &b.data;
+                let m = be32(d, 0);
+                let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
+                let t = match t {
+                    Some(t) => t,
+                    // a file's extent btree block (long format header): magic and CRC only
+                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(b),
+                };
+                let bs = self.sb.blocksize as usize;
+                let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
+                let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
+                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b)
+            }
+            _ => true,
+        }
+    }
+
+    fn crc_ok(&self, b: &Buf) -> bool {
+        crc_off(&b.data).map_or(true, |o| xfs_core::crc::verify_cksum(&b.data, o))
+    }
+
+    /// An item may go home when no running transaction holds it and the CIL does not carry a
+    /// newer committed state of it (an inode also needs its cluster buffer free of both).
+    fn pushable(&self, k: &Key) -> bool {
+        let free = |k: &Key| !self.cil.contains_key(k) && !self.held.contains_key(k);
+        match k {
+            Key::Inode(ino) => free(k) && free(&Key::Buf(self.inode_cluster(*ino).0)),
+            Key::Buf(_) => free(k),
+            Key::Intent(_) | Key::Done(_) => false,
+        }
+    }
+
+    fn tail_target(&self) -> u64 {
+        self.ail.values().copied().min().unwrap_or(self.last_sync)
+    }
+
+    /// Write home every AIL item with LSN <= `upto` that is not pinned by the CIL, FLUSH, then
+    /// drop them from the AIL and move the tail.
+    pub fn ail_push(&mut self, upto: u64) -> Result<()> {
+        self.check()?;
+        let mut items: Vec<(Key, u64)> =
+            self.ail.iter().filter(|(k, l)| **l <= upto && self.pushable(k)).map(|(k, l)| (*k, *l)).collect();
+        items.sort_by_key(|(_, l)| *l);
+        if items.is_empty() {
+            return Ok(());
+        }
+        // Inodes first: fold each into its cluster buffer, which then needs a write.
+        let mut dirty_bufs: BTreeMap<u64, u64> = BTreeMap::new(); // daddr -> lsn to stamp
+        for (k, lsn) in &items {
+            match *k {
+                Key::Inode(ino) => {
+                    let (daddr, len, off) = self.inode_cluster(ino);
+                    let isz = self.sb.inodesize as usize;
+                    let mut ip = self.inodes[&ino].clone();
+                    if be16(&ip, 0) != DINODE_MAGIC {
+                        return Err(self.shutdown("inode failed verification before home write"));
+                    }
+                    ip[112..120].copy_from_slice(&lsn.to_be_bytes());
+                    update_cksum(&mut ip, DINODE_CRC_OFF);
+                    self.buf_load(daddr, len, BLFT_DINO)?;
+                    let b = self.bufs.get_mut(&daddr).unwrap();
+                    b.data[off as usize..off as usize + isz].copy_from_slice(&ip);
+                    dirty_bufs.entry(daddr).or_insert(0);
+                }
+                Key::Buf(d) => {
+                    if self.bufs.get(&d).map_or(false, |b| b.cancelled) {
+                        continue;
+                    }
+                    let e = dirty_bufs.entry(d).or_insert(0);
+                    *e = (*e).max(*lsn);
+                }
+                Key::Intent(_) | Key::Done(_) => {}
+            }
+        }
+        for (daddr, lsn) in dirty_bufs {
+            let b = self.bufs.get_mut(&daddr).unwrap();
+            if lsn != 0 {
+                if let Some(o) = lsn_off(&b.data) {
+                    b.data[o..o + 8].copy_from_slice(&lsn.to_be_bytes());
+                }
+                if let Some(o) = crc_off(&b.data) {
+                    update_cksum(&mut b.data, o);
+                }
+            }
+            let b = &self.bufs[&daddr];
+            if !self.verify_home(daddr, b) {
+                return Err(self.shutdown("buffer failed verification before home write"));
+            }
+            let r = self.dev.write(daddr, &b.data, false, false);
+            self.io(r)?;
+            self.stats.home_writes += 1;
+        }
+        let r = self.dev.flush();
+        self.io(r)?;
+        self.stats.flushes += 1;
+        for (k, _) in &items {
+            self.ail.remove(k);
+            if let Key::Inode(i) = k {
+                self.fork_dirty.remove(i);
+            }
+            if let Key::Buf(d) = k {
+                if self.bufs.get(d).map_or(false, |b| b.cancelled) {
+                    self.bufs.remove(d);
+                    continue;
+                }
+            }
+            // Home and flushed: the buffer's logged chunks no longer need to ride along.
+            if let Key::Buf(d) = k {
+                if let Some(b) = self.bufs.get_mut(d) {
+                    b.map.iter_mut().for_each(|w| *w = 0);
+                }
+            }
+        }
+        self.stats.ail_pushes += 1;
+        let t = self.tail_target();
+        if t > self.tail {
+            self.tail = t;
+        }
+        Ok(())
+    }
+
+    pub fn ail_push_all(&mut self) -> Result<()> {
+        self.ail_push(u64::MAX)
+    }
+
+    // ---- covering and unmount ----
+
+    /// Log covering: with everything pushed home, log the superblock twice more (with the AIL
+    /// drained after each), so the only records at and after the tail are dummy ones.
+    pub fn cover(&mut self) -> Result<()> {
+        self.check()?;
+        self.log_force()?;
+        self.refuse_intents()?;
+        self.ail_push_all()?;
+        for _ in 0..2 {
+            let mut tp = self.trans_alloc(512)?;
+            self.buf_get(&mut tp, 0, 1, BLFT_SB)?;
+            self.log_buf(&mut tp, 0, 0, 3 * BLF_CHUNK)?;
+            self.trans_commit(tp)?;
+            self.log_force()?;
+            self.ail_push_all()?;
+        }
+        self.stats.covers += 1;
+        Ok(())
+    }
+
+    /// An intent without its done item must reach recovery: a clean log would hide it.
+    fn refuse_intents(&mut self) -> Result<()> {
+        if self.ail.keys().any(|k| matches!(k, Key::Intent(_))) || self.cil.keys().any(|k| matches!(k, Key::Intent(_))) {
+            return Err(self.shutdown("unfinished intents at unmount"));
+        }
+        Ok(())
+    }
+
+    fn write_unmount_record(&mut self) -> Result<()> {
+        let tid = self.next_rand();
+        let mut d = Vec::with_capacity(20);
+        put_op(&mut d, tid, 0, CLIENT_LOG, OP_UNMOUNT);
+        d.extend_from_slice(&UNMOUNT_MAGIC.to_le_bytes());
+        d.extend_from_slice(&[0u8; 6]);
+        self.write_record(&d, 1, true, true)?;
+        Ok(())
+    }
+
+    /// Bring the lazy superblock counters (icount, ifree, fdblocks) in line with the AG headers,
+    /// which carry the exact values: with lazy-count Linux trusts the superblock counters after a
+    /// clean unmount. Logs the superblock when a counter changes.
+    pub fn sync_sb_counters(&mut self) -> Result<()> {
+        self.check()?;
+        let (mut icount, mut ifree, mut fdblocks) = (0u64, 0u64, 0u64);
+        for ag in 0..self.sb.agcount {
+            let base = self.sb.agb_daddr(ag, 0);
+            let agf = self.buf_load(base + 1, 1, BLFT_AGF)?.data.clone();
+            let agi = self.buf_load(base + 2, 1, BLFT_AGI)?.data.clone();
+            if be32(&agf, 0) != AGF_MAGIC || be32(&agi, 0) != AGI_MAGIC {
+                return Err(self.shutdown("AG header magic at unmount"));
+            }
+            icount += be32(&agi, 16) as u64;
+            ifree += be32(&agi, 28) as u64;
+            fdblocks += be32(&agf, 52) as u64 + be32(&agf, 48) as u64 + be32(&agf, 60) as u64;
+        }
+        let cur = {
+            let b = self.buf_load(0, 1, BLFT_SB)?;
+            [be64(&b.data, 128), be64(&b.data, 136), be64(&b.data, 144)]
+        };
+        if cur == [icount, ifree, fdblocks] {
+            return Ok(());
+        }
+        let mut tp = self.trans_alloc(512)?;
+        let sbuf = self.buf_get(&mut tp, 0, 1, BLFT_SB)?;
+        for (i, v) in [icount, ifree, fdblocks].iter().enumerate() {
+            sbuf[128 + 8 * i..136 + 8 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        self.log_buf(&mut tp, 0, 128, 24)?;
+        self.trans_commit(tp)
+    }
+
+    /// Clean unmount: push, drain, cover, write the unmount record. The log is clean afterwards.
+    pub fn unmount(&mut self) -> Result<()> {
+        self.check()?;
+        if self.reserved_bb != 0 {
+            return Err(LogError::Corrupt("unmount with open transactions"));
+        }
+        self.log_force()?;
+        self.refuse_intents()?;
+        self.ail_push_all()?;
+        self.sync_sb_counters()?;
+        self.cover()?;
+        self.write_unmount_record()?;
+        self.unmounted = true;
+        Ok(())
+    }
+}
+
+/// Format a clean log for tests: every log block stamped (cycle `c` below `blk + 2`, `c - 1`
+/// above, as a wrapped log looks) and one unmount record at `blk`. Used to start a run close
+/// to the end of the log. `c` must be >= 2.
+pub fn format_clean_log<D: LogDev>(dev: &mut D, sb: &Superblock, c: u32, blk: u32) -> Result<()> {
+    let log = Log::new(&*dev, sb)?;
+    let (start, n, uuid) = (log.start, log.blocks, log.uuid);
+    if c < 2 || blk + 2 > n {
+        return Err(LogError::BadRecord("format_clean_log args"));
+    }
+    let mut chunk = vec![0u8; BB * 256];
+    let mut b = 0u32;
+    while b < n {
+        let cnt = (n - b).min(256);
+        for i in 0..cnt {
+            let cy = if b + i < blk + 2 { c } else { c - 1 };
+            chunk[i as usize * BB..i as usize * BB + 4].copy_from_slice(&cy.to_be_bytes());
+            chunk[i as usize * BB + 4..(i as usize + 1) * BB].fill(0);
+        }
+        dev.write(start + b as u64, &chunk[..cnt as usize * BB], false, false)?;
+        b += cnt;
+    }
+    dev.flush()?;
+    // Unmount record at blk (same bytes XLog::write_unmount_record produces).
+    let lsn = Pos { cycle: c, blk }.lsn();
+    let mut raw = vec![0u8; 2 * BB];
+    let mut d = Vec::new();
+    put_op(&mut d, 0x5a5a_0001, 0, CLIENT_LOG, OP_UNMOUNT);
+    d.extend_from_slice(&UNMOUNT_MAGIC.to_le_bytes());
+    d.extend_from_slice(&[0u8; 6]);
+    raw[BB..BB + d.len()].copy_from_slice(&d);
+    raw[0..4].copy_from_slice(&REC_MAGIC.to_be_bytes());
+    raw[4..8].copy_from_slice(&c.to_be_bytes());
+    raw[8..12].copy_from_slice(&2u32.to_be_bytes());
+    raw[12..16].copy_from_slice(&(BB as u32).to_be_bytes());
+    raw[16..24].copy_from_slice(&lsn.to_be_bytes());
+    raw[24..32].copy_from_slice(&lsn.to_be_bytes());
+    raw[36..40].copy_from_slice(&blk.to_be_bytes());
+    raw[40..44].copy_from_slice(&1u32.to_be_bytes());
+    raw[300..304].copy_from_slice(&FMT_LINUX_LE.to_be_bytes());
+    raw[304..320].copy_from_slice(&uuid);
+    raw[320..324].copy_from_slice(&(ICLOG_BYTES as u32).to_be_bytes());
+    let w = be32(&raw, BB);
+    raw[44..48].copy_from_slice(&w.to_be_bytes());
+    raw[BB..BB + 4].copy_from_slice(&c.to_be_bytes());
+    let mut cov = raw[..REC_HDR_CRC_LEN].to_vec();
+    cov.extend_from_slice(&raw[BB..]);
+    let crc = cksum(&cov, REC_CRC_OFF);
+    raw[REC_CRC_OFF..REC_CRC_OFF + 4].copy_from_slice(&crc.to_le_bytes());
+    dev.write(start + blk as u64, &raw, true, true)
+}
+
+fn be16(b: &[u8], o: usize) -> u16 {
+    xfs_core::util::be16(b, o)
+}
