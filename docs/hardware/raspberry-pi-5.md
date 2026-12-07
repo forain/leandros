@@ -3,7 +3,7 @@
 LeandrOS boots on a real Raspberry Pi 5 (BCM2712, Cortex-A76) from its SD card: firmware → kernel →
 init → F2FS root on the card → `pivot_root` → getty → `login:` → an interactive `brush` shell, all
 over the board's debug UART, and since late October 2026 also over the network (Ethernet, Wi-Fi, USB),
-with Bluetooth, HDMI audio, a V3D-rendered GL stack and, since 2026-11-25, the COSMIC desktop on a real monitor. This page covers the `rpi5` build, preparing and
+with Bluetooth, HDMI audio, a V3D-rendered GL stack, the COSMIC desktop on a real monitor (since 2026-11-25), a hardware HEVC decoder and, built with `CONFIG_KVM`, KVM at EL2. This page covers the `rpi5` build, preparing and
 updating a card, the bring-up bugs that only real silicon exposed, the RP1 / Wi-Fi / GPU / board drivers,
 and the network kernel-update flow. Bluetooth has its own page: [servers/bluetooth.md](../servers/bluetooth.md).
 
@@ -12,19 +12,21 @@ and the network kernel-update flow. Bluetooth has its own page: [servers/bluetoo
 | Area | State |
 |---|---|
 | Boot to a shell prompt over serial | **Working** since 2026-08-20 (`bc9de03`..`b328db7`) |
-| SD card (SDHCI) read/write, F2FS root | **Working**; PIO, single-sector by default (see [SDHCI](#sdhci)) |
+| SD card (SDHCI) read/write, F2FS root | **Working**; UHS-I SDR104, ADMA2 multi-block and a sleeping interrupt wait are the defaults (see [SDHCI](#sdhci)) |
 | PCIe (`pcie2`) and RP1 | **On by default** since 2026-10-28; `pcie.rpi5=0` opts out |
 | Ethernet (RP1 Cadence GEM + BCM54213PE, `eth0`) | **Working** (1000M up in the 2026-10-28 matrix); bulk send fixed by CUBIC, see [Ethernet](#ethernet-gem--macb) |
 | USB (RP1 DWC3, two xHCI roots) | Probed and enumerated on hardware (`lsusb` shows two 1d6b:0003 root hubs) |
-| Wi-Fi (CYW43455 over SDIO, `wifi0`) | **Working**: firmware download, WPA2 join with a host 4-way handshake, DHCP; survives kexec |
+| Wi-Fi (CYW43455 over SDIO, `wifi0`) | **Working**: firmware download, WPA2 and WPA3-SAE (H2E) joins with a host 4-way handshake, DHCP; survives kexec |
 | Bluetooth | `/dev/hci0` over uarta, `btd`/`bthid` supervised by init; see [servers/bluetooth.md](../servers/bluetooth.md) |
 | Network kernel updates | **Working**: `remote.py pi-deploy` / `pi-boot` / `pi-promote` / `pi-sync`, wrapped by `scripts/device-update.sh`; serial push as the no-network fallback |
-| Card kernel (tryboot A/B) | **Working** on a real card: `remote.py pi-card`, firmware `tryboot`, a kernel-side trial deadline; see [Card kernel slots](#card-kernel-slots-and-dual-boot) |
+| Card kernel (tryboot A/B) | **Working** on a real card: `remote.py pi-card`, firmware `tryboot`, a kernel-side trial deadline, `/proc/tryboot`; see [Card kernel slots](#card-kernel-slots-and-dual-boot) |
 | SD write safety | A card that is not LeandrOS's own is never written; see [SD write lock](#sd-write-lock) |
-| V3D 7.1 GPU | Ladder green on hardware (`v3d.probe=1`); Mesa `v3d` renders GLES and `v3dv` Vulkan; `V3D` is `y`/`m`/`n`; `scripts/pi-gpu-smoke.sh` 4/5 with a headless sink (the fifth needs a monitor) |
-| Display scanout | **Working on a real monitor** (2026-11-25): firmware-framebuffer copy and HVS zero-copy flip at 59-60 fps; see [V3D scanout and the HVS](#v3d-scanout-and-the-hvs) |
-| COSMIC desktop | **Renders on v3d** on a real monitor (2026-11-25); fps not measured, the monitor must be attached before power-on |
-| HDMI audio | Implemented (IEC958, MAI, dma40 ring) as a PipeWire backend; D0 DREQ cells corrected (2026-11-25); audible output not confirmed (the test monitor has no speakers) |
+| V3D 7.1 GPU | Ladder green on hardware (`v3d.probe=1`); Mesa `v3d` renders GLES and `v3dv` Vulkan; one GPU MMU page table per DRM open; `V3D` is `y`/`m`/`n`; `scripts/pi-gpu-smoke.sh` 4/5 with a headless sink (the fifth needs a monitor) |
+| Display scanout | **Working on a real monitor** (2026-11-25): firmware-framebuffer copy and HVS zero-copy flip at 59-60 fps; with `pi.kms=2` a real KMS driver: EDID modes, modesets, hotplug, planes, and HDMI1 as a second output; see [V3D scanout and the HVS](#v3d-scanout-and-the-hvs) and [Pi KMS](#pi-kms-pikms) |
+| COSMIC desktop | **Renders on v3d** on a real monitor (2026-11-25), also at 2560x1440 and 3840x2160@30 with `pi.kms=2`; a Firefox WebGL page composites at about 24 fps; the monitor must be attached before power-on |
+| HDMI audio | Implemented (IEC958, MAI, dma40 ring) as a PipeWire backend; on D0 the `sndtest` stream plays with no restarts or stalls; audible output not confirmed (the test monitor has no speakers) |
+| HEVC decode | **Working**: `rpi-hevc-dec` as `/dev/video19` (stateless) and `/dev/video20` (stateful) behind `CONFIG_RPI_HEVC=y`; see [HEVC decoder](#hevc-decoder) |
+| KVM | **Working on the real Pi** with a `CONFIG_KVM=y` kernel: EL2 (VHE), GICv2 vGIC, dirty logging and live migration; see [KVM on the Pi](#kvm-on-the-pi) |
 | Watchdog, panic reset, fan, RNG, RTC, thermal | Implemented; fan curve and wedge/panic behaviour confirmed on the Pi where noted below |
 | HDMI console via the VideoCore mailbox | Implemented and proven on QEMU `raspi4b` (`f480fbe`) |
 | SMP | Four cores via PSCI; kexec keeps all four (secondaries are parked, not powered off) |
@@ -222,7 +224,7 @@ helpers (`vdX` names, root = index 1); runtime registration of other disks retur
 ### Bus speed negotiation (`1efd015`)
 
 Identification runs at the slowest clock (about 390 kHz on the Pi), at which `brush` takes around two
-minutes to demand-page in. After `CMD7`/`CMD16`, `negotiate_bus` climbs a **verified ladder**: `CMD9`
+minutes to demand-page in. After `CMD7`/`CMD16`, `negotiate_bus` climbs a **verified ladder** (on the Pi 5 the UHS-I attempt below runs first and this ladder is its 3.3 V high-speed fallback): `CMD9`
 (CSD `TRAN_SPEED`), `ACMD51` (SCR), `ACMD6` to 4-bit, clock rungs, then `CMD6 SWITCH_FUNC` for high
 speed, validated on the **64-byte DAT payload** (`status[16] & 0x0F == 1`), not on R1.
 
@@ -236,25 +238,42 @@ speed, validated on the **64-byte DAT payload** (`status[16] & 0x0F == 1`), not 
 QEMU `raspi4b` result: `width=4 clk=26000kHz hs=1 base=52000kHz tran=25000kHz specver=2`; all four
 degradation paths still boot, including total refusal falling back to the 101 kHz identification
 floor. Expected effect on the Pi: roughly two minutes → about one second for that `brush` load.
-Multi-block transfers were added afterwards and are covered below.
+Multi-block, ADMA2 and the UHS-I rungs on top of this ladder are covered below.
 
-### Multi-block I/O, the tick stall, and the `sdhci.multi` knob
+### Multi-block, ADMA2, UHS-I and the interrupt wait
 
-- **Multi-block (`pisdperf`).** Contiguous spans can go out as one `CMD18`/`CMD25` with Auto-CMD12
-  (Transfer Mode bit 2, multi bit 5), up to 128 sectors = 64 KiB per command, and
-  `blkdev_sdhci::write_blocks` now passes a whole span down instead of 4 KiB calls. Any multi-block
-  failure resets CMD/DAT, aborts with a manual `CMD12`, and redoes the span sector by sector; three such
-  fallbacks disable multi-block for the rest of the boot. There is still no DMA (SDMA/ADMA2 were not
-  attempted); PIO multi-block under 10 MB/s on hardware is the stated trigger for that next step.
-- **It is off by default.** On a Pi build with PCIe/RP1 up, inbound SSH was refused (RST: no listener)
-  although sshd logged ready; the multi-block change was the only difference from the last working
-  kernel, so `lane/pisd-multi` made single-block the default. The root cause was not confirmed on the
-  Pi. `sdhci.multi=1` re-enables the multi-block path; the boot line says which mode is active
-  (`[sdhci] I/O mode: PIO single-sector CMD17/CMD24 (multi-block off; sdhci.multi=1 enables it)`).
-  `sdhci.multitest=1` runs a single-vs-multi read comparison self-test at probe.
-- **Tick stall (`pitickstall`).** The PIO loops used to run with interrupts masked long enough that Pi CPUs
-  went without timer ticks; the driver now opens IRQ windows per sector and every 1024 spins of its polled
-  waits, and takes the DEVICES lock per block on reads.
+Since the October-December 2026 lanes (`pisdperf`, `sduhs`, `sdadma`, `sdsleep2`) the card runs at the speed Linux gets on the same board.
+Every item below is on by default and has a knob to turn it off:
+
+- **Multi-block I/O** (`sdhci.multi=0` opts out). Contiguous spans go out as one `CMD18`/`CMD25` with Auto-CMD12; any multi-block
+  failure resets CMD/DAT, aborts with a manual `CMD12` and redoes the span sector by sector, and three such fallbacks disable
+  multi-block for the rest of the boot. `sdhci.multitest=1` runs a single-vs-multi read comparison at probe. The boot line says which
+  mode is active (`[sdhci] I/O mode: ...`). Multi-block was opt-in for a while (2026-10, after SSH was refused on a PCIe-enabled build, a cause never confirmed on the Pi); the later
+  speed lanes made it the default.
+- **ADMA2** (`sdhci.dma=0` opts out). 32-bit descriptors through one bounce buffer allocated below 4 GiB (the BCM2712 SD host sits behind an
+  identity `dma-ranges`, so descriptors carry physical addresses); a span is up to 1024 sectors = 512 KiB per command, because at SDR104 the
+  per-command overhead (CMD18/25, auto-CMD12, card busy) is what caps 64 KiB spans. The engine is treated as non-coherent (`mm::dma_cache` clean and
+  invalidate around each transfer). A probe-time read-only proof (the first 16 sectors through ADMA2 must match PIO) gates it, and any ADMA error resets
+  the circuits and redoes the span through PIO; three failures turn ADMA off for the boot.
+- **UHS-I SDR104** (`sdhci.uhs=0` opts out; it mirrors Linux's sdhci-brcmstb plus the mmc core): power-cycle the card at 3.3 V, `ACMD41` with S18R,
+  `CMD11` voltage switch with the Pi 5 `vqmmc` GPIO (the SD I/O regulator on `gio_aon` 3, 5 ms settle), `CMD6` SDR104 (or SDR50), `CMD19` tuning,
+  then a verify read. Any failure after `CMD11` power-cycles the card again through `SD_PWR_ON` and re-probes at 3.3 V high speed, exactly the
+  software power cycle Linux does. With 512 KiB spans the raw scratch region measured 72 MB/s write and 89 MB/s read against Linux's 74 and 94.
+- **A sleeping interrupt wait** (`sdhci.irq=0` opts out; `sdhci.sleep=0` keeps the masked `wfi` park instead of sleeping; `sdhci.route=0` keeps SPI 273
+  on the boot CPU; `sdhci.spin_us=N` is the poll window before sleeping, default 50). Command Complete and Transfer Complete spin briefly and then the
+  holder sleeps on a `KSemaphore` that the SPI handler raises (no spin window for ADMA spans of 32 KiB or more). Any registration failure, an IRQ-less
+  completion run or a timeout falls back to polling for good; panic, reboot and kexec flushes never sleep. The first interrupt version only parked
+  in `wfi` and measured slower than polling on the Pi (53/66 against 65/87 MB/s); sleeping the task is what made it a win (`dd` busy time about 30 % to 6 %).
+  With `sdhci` built as a module (`=m`) the same wait is armed through the `kapi_irq_request_spi_any` export.
+- **The tick stall** (`pitickstall`): the PIO loops open interrupt windows per sector and every 1024 spins of the polled waits, and take the
+  `DEVICES` lock per block on reads. Since `sdhost` the controller itself is serialised by a `HOST` `IoMutex` with sleeping waiters (a lock that cannot be taken
+  within 20 s gives `EIO`), while `DEVICES` is a copy-out descriptor table; kexec and reboot flushes wait bounded and panic paths use try-locks.
+
+**Statistics.** `/proc/leandros_sd` carries, besides the write-policy state ([below](#sd-write-lock)), the interrupt counters (`irq=on|off|dead`, `irq_waits`,
+`irqs`, `irq_timeouts`, `irq_misses`), the sleep statistics (`sleeps`, sleep time, spin hits, wake latency average and maximum, atomic polls) and per-phase times
+inside ADMA spans (bounce copy and cache operations, descriptor setup, command send, wait). `/proc/diskstats` counts reads and writes per device in the Linux
+17-field layout (`drivers/src/iostats.rs`, shared with the generic block layer; a whole-disk row includes its partitions): a 64 MiB `dd` moves `mmcblk0` by
+131072 sectors. `btm` in `cosmic-term` reads it.
 
 ## SD write lock
 
@@ -271,6 +290,9 @@ Raspberry Pi OS card). Now:
   re-reads the table; raw writes over the mounted root filesystem are `EBUSY`) are read-only unless a live
   `BLKWRWIN` window covers the write. This is how `espctl pi` changes a card without ever mounting
   the FAT through a filesystem driver.
+- The whole-card node also accepts a `BLKWRWIN` window on the **own** (granted) card, and only then: `set_rw` is true only for it, the read-only check is skipped for
+  mmc disks, and `BLKROGET` and sysfs `ro` report writable while a window is live, so `e2fsprogs` tools (which refuse a read-only node) work through the `blkwin`
+  multi-call of `espctl`. A foreign card never opens a window.
 - `sdhci.trust=` is the explicit override for a card without the label (logged when used).
 - `/proc/leandros_sd` reports `state=` (`granted`, `locked`, `locked-ro-exposed`, `unprobed`), the reason, whether
   the card is `own` or `foreign`, the grant range and `writes_issued` / `writes_refused`. `scripts/device-update.sh`
@@ -306,7 +328,12 @@ second flow built on the firmware's **tryboot** feature:
   `tryboot.txt` lives. On a dual-boot card (`autoboot.txt` pointing at another partition) this lets Linux run
   `reboot 1` to enter LeandrOS and LeandrOS run `reboot 3` to enter Linux; the SD root is chosen as the
   partition with the F2FS magic, not the first `0x83`. Verified on the real Pi 2026-11-21.
-
+- **The deadline belongs to the LeandrOS kernel, not to the flag.** The trial is one firmware flag plus the persistent `tryboot.txt`; the 900 s deadline is a LeandrOS
+  kthread and never runs while Linux is up. An armed, uncommitted trial whose deadline passes while the Pi sits in Raspberry Pi OS needs no special handling: the
+  next `reboot 1` from Pi OS boots the card's good slot (verified on the real Pi 2026-12-05). `/proc/tryboot` shows `state=off|armed|held|confirmed` with `deadline_s`, `left_s` and `holds`.
+- **A kexec-started kernel never arms the deadline.** After `pi-deploy` (kexec) the new kernel inherits `leandros.tryboot=1` in its command line but is not a firmware
+  trial; it ignores the marker, so no reset into the other boot partition fires 15 minutes later. `remote.py` also drops `leandros.tryboot=` and
+  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches).
 ### Other boot media
 
 - `RPI5_USBROOT=1 ./scripts/build-all.sh --arch aarch64 --rpi5` builds the **USB-root profile** (`rpi5_usbroot`
@@ -385,7 +412,7 @@ Mesa's `v3d` is a single-device driver: a GBM scanout surface is a v3d buffer ob
 straight to `ADDFB2`. [drivers/src/v3d_scanout.rs](../../drivers/src/v3d_scanout.rs) is the Pi's `KmsBackend` for such
 buffers and puts them on screen through one of three pluggable sinks. Nothing registers when no sink exists, so an
 `ADDFB2` of a v3d buffer fails instead of looking usable. A present first waits for the buffer's last GPU job
-(the GPU is not coherent with a CPU copy).
+(the GPU is not coherent with a CPU copy). With `pi.kms=1` or `2` ([Pi KMS](#pi-kms-pikms)) the HVS flip goes through `pi_kms` instead of `HvsPlane`, with the same copy-sink fallback.
 
 | Sink | When | What it does |
 |---|---|---|
@@ -434,9 +461,49 @@ a non-software renderer and the Broadcom Vulkan ICD is in the image: GL is nativ
 (`v3dv`), because wgpu's GLES backend cannot run on v3d (it needs vertex-shader storage buffers, which v3d does
 not offer). The `v3dv` WSI needs a DRM display fd, and there is no separate display device, so a Mesa patch
 ([ports/mesa/patches/0003-v3dv-single-device-display-fd.patch](../../ports/mesa/patches/0003-v3dv-single-device-display-fd.patch))
-opens the v3d primary node as the display fd; see [graphics/mesa.md](../graphics/mesa.md). Still open for the desktop: the
-HDMI pixel clock reads 148352 kHz against 148500, PipeWire starts before HDMI audio is ready, and frame rate has
-not been measured.
+opens the v3d primary node as the display fd; see [graphics/mesa.md](../graphics/mesa.md). The 1080p60 pixel clock is
+148500 kHz (lane pidisp: the firmware leaves `VERTA0.VFP` at 0 on the 2712 block, so the porch comes from the alt words). Measured on the card
+kernel (lane pimeasure): over 13154 flip events of an idle desktop none was 8 ms or more late (worst 4.9 ms, `missed` 0); a Firefox WebGL
+`requestAnimationFrame` page composites at 23.9 fps; a 20-minute soak (Firefox WebGL, terminal, files) showed no V3D reset or fault.
+Open: YouTube and scroll frame rates (YouTube serves VP9, AV1 and H.264, none of which the Pi 5 decodes in hardware).
+
+## Pi KMS (`pi.kms`)
+
+[drivers/src/pi_kms/](../../drivers/src/pi_kms/mod.rs) is a real display driver for the BCM2712 HVS, pixelvalves and HDMI encoders, written from Linux
+rpi-6.12 `vc4_*`. It is **off by default** and chosen with `pi.kms=N` on the command line (D0 stepping only; on anything else it logs `adopt refused` and
+the older sinks above stay in charge). `v3d_scanout` routes a flip to it before it considers `hvs_plane`; if the driver dies or the first list does not latch
+within 100 ms, it marks itself dead and the copy sink takes over. The pure parts (register map, display-list words, pixelvalve registers, timings, EDID,
+DDC, clocks, plane and mode policy) are host-tested in `drivers/pikms-tests`. `/proc/leandros_hvs` gains `pikms:` lines (level, state, flips, latches, modes,
+hotplug, CRTC B and plane counters, display-list usage, last error).
+
+| `pi.kms=` | What it does |
+|---|---|
+| `0` (default) | Off: the `hvs_plane` sink above |
+| `1` | **Adopt.** The firmware's timing, PHY, pixelvalve and clocks stay as booted. The driver takes over only the display list of HVS channel 0 (CRTC A = channel 0 / PV0 / HDMI0): a flip writes a fresh list for the buffer (zero copy), points `LPTRS` at it and completes its event when `DL.LACT` shows the list latched, with the PV0 vblank interrupt (SPI 101). The firmware's own list is never overwritten, so `LPTRS := firmware head` is always a lock-free way back (panic, VT switch, kexec) |
+| `2` | **Modeset.** Adds everything below: EDID over the native DDC (`brcmstb-i2c`, E-DDC segment pointer), the sink's mode list, HDMI0 modesets, HDMI hotplug, planes, and HDMI1 as a second output |
+
+What `pi.kms=2` provides:
+
+- **Modes.** HDMI0 is DRM connector `HDMI-A-1`; the EDID modes are its mode list, so `cosmic-randr mode` switches 720p/1080p/1440p in roughly 80-100 ms
+  (a modeset is the Linux sequence: PHY, firmware clocks, pixelvalve, HVS channel re-init; HDMI audio is paused around it and re-programs N/CTS for the new
+  clock; a mode that fails to come up reverts to the previous one and then to the boot mode, which is also what a kexec restores). A mode with a side above 7680
+  (the largest framebuffer V3D 7.1 can render, which the Mesa patch makes `v3dv` report) **and** larger than the boot mode is refused and not listed;
+  `pi.kms.big=1` lifts that. `pi.kms.mode=WxH[@Hz]` makes one EDID mode the preferred one. A 4K@30 desktop runs.
+- **Hotplug.** A `pikms-hpd` thread samples both ports' `HDMI_HOTPLUG` bit every 100 ms (interrupt-driven through the `aon_intr` controller, SPI 239, with the poll as
+  a safety net) with a 200 ms debounce and a storm limit (6 changes in 10 s, then uevents are suppressed). A confirmed change re-reads the port's EDID, updates the connector
+  and sends the `change card0 drm` uevent so `cosmic-comp` rescans. `pi.kms.hpd=off` disables the thread, `pi.kms.hpdirq=0` keeps the pure poll.
+- **Planes.** CRTC A gets two overlay planes (zpos 1 and 2) and a cursor plane on top (up to 256x256 ARGB) after the primary in the same list; a cursor move rewrites
+  only `POS0` of the live list, a geometry change builds a new one. The overlay zpos of CRTC A can be changed (stacking order in the list, cursor fixed on top;
+  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`.
+- **HDMI1 as a second output (CRTC B).** `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
+  the HSM and BVB firmware clocks, which are never retuned under a live HDMI0, so CRTC B runs only a mode of its sink whose pixel clock is the one HDMI0 runs now; every
+  other mode is refused by the atomic check and not offered (at most four are listed). `pi.kms.crtcb=0` (or `pi.kms.hpd=off`) disables it.
+- **The DRM core above it** treats the two CRTCs as one device: per-CRTC events and `OUT_FENCE_PTR`, refcounted vblank, and atomic commits touching both are all-or-nothing
+  (every extra pipe's check, out fence and event is taken before anything is applied).
+
+Display-list flips whose vblank fell past the predicted window are polled every 250 us instead of waiting a whole frame (lane pihvs2).
+Test knobs: `pi.kms.modetest=<list>` (+ `.delay`, `.hold`, `.keep`), `pi.kms.planetest=<s>`, `pi.kms.hdmi1test=<s>`; the DRM-level checks are `drmsmoke --pikms-planes`
+and `drmsmoke vblrate`. Not covered: scaling, tiled or compressed scanout formats, and HDR.
 
 ## GPU acceleration groundwork
 
@@ -464,6 +531,30 @@ lines) is hardware-in-the-loop only: QEMU models no V3D anywhere. It is staged b
 milestones: reading `V3D_HUB_IDENT0` back as ASCII `"V3D"` with tech version 7 (proves discovery,
 mapping, power domain and clock in one register read), then a deliberate MMU fault at VA 0 caught by
 the ISR (proves page tables, MMU enable and the interrupt before any command list exists).
+
+## HEVC decoder
+
+The Pi 5 has one video decoder, for HEVC (no H.264, VP9 or AV1 hardware, so those stay software, and a YouTube page, which serves those codecs, is software
+decode on this board). `CONFIG_RPI_HEVC=y` is set in `configs/rpi5_defconfig` (a `bool`, default `n` elsewhere). The pieces:
+
+- **Core** ([drivers/src/rpi_hevc/](../../drivers/src/rpi_hevc/mod.rs)): the decoder block, its IOMMU and the firmware clock, a panic-free bitstream parser
+  (`lib/hevcparse`), probability tables, SAND (NC12) frame layout and the Linux buffer sizing (`pu_coeff_sizes`, grow-and-rerun on overflow). One completion interrupt
+  (SPI 98) wakes the caller, which sleeps inside the `QBUF` ioctl; one `JOB` lock serialises the core between both front-ends. `hevc.probe=1` runs a read-mostly probe;
+  `hevc.test=intra|ipp|bpyr|all` decodes embedded x265 clips in the kernel.
+- **V4L2 front-ends** on the kernel's memory-to-memory framework (`kernel/src/v4l2/m2m.rs`: multi-planar buffers, `CREATE_BUFS`/`PREPARE_BUF`, `EXPBUF` to dma-buf,
+  `USERPTR` bounce copies, DMABUF import, events, dynamic-array controls with `QUERY_EXT_CTRL`, `/sys/class/{video4linux,media}`):
+
+  | Node | Name | Kind |
+  |---|---|---|
+  | `/dev/video19` + `/dev/media2` | `rpi-hevc-dec` | **Stateless**, exposed exactly like Linux's `rpi-hevc-dec` (V4L2 request API, NC12 capture) |
+  | `/dev/video20` | `rpi-hevc-dec (stateful)` | **Stateful**: HEVC on OUTPUT, NV12 on CAPTURE, the node FFmpeg's `hevc_v4l2m2m` and Firefox open |
+
+  The stateful OUTPUT `sizeimage` scales with the frame (4 to 16 MiB) and honours a larger client request; a 10-bit (Main10) stream is refused at format negotiation
+  (the stateless path answers `EINVAL`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
+- **Userspace.** The aarch64 image carries FFmpeg 9.1 with the Raspberry Pi patches (the `rpi-ffmpeg9` APK from the LeandrOS APK repository provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`; x86_64 stays on Alpine's FFmpeg). `ffmpeg -c:v hevc_v4l2m2m` (stateful) and
+  `-hwaccel drm` (stateless) give frame CRCs identical to software decode across a matrix of streams (CTB 16/32/64, WPP, slices, scaling lists, QP and deblocking offsets,
+  1080p and 2160p). Firefox 161 loads the fork as `libavcodec.so.63`, receives DRM_PRIME frames, and plays HEVC in MP4/MKV with the RDD process near idle (2.4 % of a core against 63 % in
+  software); stock FFmpeg 9.1 does not negotiate DRM_PRIME and makes Firefox fall back after the first frame.
 
 ## PCIe and RP1
 
@@ -590,7 +681,18 @@ How the bring-up works and why it looks the way it does:
 
 **No sleeping under a spin lock, no checkpoint under the radio lock.** The radio used to sit behind a spin mutex that was held across every radio operation, and the `/etc/brcmf.ctl` poll ran inside it; each VFS open then counted as an F2FS writer and could run a locked checkpoint (`F2FS_MOUNTS` holds of 56-200 s). The radio lock is now a sleeping mutex (`SharedRadio` is a `KMutex`), the control-file poll runs on the driver thread outside it (handed over through `CTL_PENDING`), and F2FS counts an open as a writer only with write flags and never runs a locked checkpoint for a caller that may not sleep. Measured on the Pi: bulk sync 0.4 to 0.7 MB/s, `F2FS_MOUNTS` holds 56-87 s down to 13 ms, no `[HUNG]` or `[WDOG]`. `brcmf` also builds as a module (`kmodport`; the `kmodsuite` regress suite loads and unloads it).
 
-Open: one AP rejected with reason 2 on every boot in the last lane note; WPA3 is deferred.
+**WPA3-Personal (SAE).** The firmware (7.45.286) lists `sae_ext` and `mfp` but neither `sae` nor `idsup`, so SAE runs on the host through external authentication
+(`EXT_AUTH_REQ` 187 and `EXT_AUTH_FRAME_RX` 188 events, the `mgmt_frame` and `auth_status` iovars) followed by the same host 4-way handshake with AKM 8. What made the
+firmware answer at all was the event mask (set through `event_msgs_ext`, 25 bytes, as Linux's `brcmf_cyw_activate_events`), then `mgmt_frame` carrying the channel *number*
+with two pad bytes (`packet_id` at 28, body at 32), waiting for each frame's TX status (event 189) and the Linux pre-join order (no `sup_wpa`, one `wpaie`, `wpa_auth`
+twice, `join_pref`). Hash-to-element is what the real AP wants: the PWE is derived from PT, and message 2 of the host 4-way repeats the RSNXE the firmware put into its association
+request (the firmware adds it itself; adding it through `vndr_ie` is refused). After the keys are installed the host authorises the AP (`WLC_SET_SCB_AUTHORIZE`), because without
+`idsup` nobody opens the 802.1X port and the firmware drops all data (DHCP failed until that was added; WPA2 does not need it). A stale leave, `DISASSOC` reason 8 or a link-down
+event before `EXT_AUTH_REQ` is swallowed and the join re-issued once, so a join made while associated to another BSS works. A host PMKSA cache backs firmware PMKSA reuse, but the
+firmware asks for external auth on every reconnect, so a fast reconnect without the SAE exchange does not work on this chip; a join is a clean full exchange of about 280 ms.
+`netctl connect SSID PASS --akm sae` forces it; the point arithmetic is complete and branch-free (masked selects) in `wifi_sae`.
+
+Open: one AP rejected with reason 2 on every boot in the last lane note.
 
 ## DMA, GPIO and HDMI audio
 
@@ -640,10 +742,49 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
   [scanout section above](#v3d-scanout-and-the-hvs); kmscube also runs headless (57 fps, CRC checked).
 - `kexec` quiesces V3D (`pikexecdma2`); `V3D` is a tristate (`y`/`m`/`n`) in the kernel-module work
   ([kernel/modules.md](../kernel/modules.md)). Proven on the Pi: `=y` and `=m` both run kmscube at about 60 fps, `vkprobe` and `es31test` pass; with `=m` the kernel image contains no `v3d_real`/`ClQueue`. `scripts/pi-gpu-smoke.sh` scores 5/5 on `=y` or `=m` with a monitor (run it with no compositor holding card0), 4/5 without one (the kmscube scanout needs a monitor; headless kmscube, `es31test` 4096/4096 and `vkprobe` 16384/16384 pass). The kernel half is a `kenv` seam plus a `KV3dOps` table, so the same driver builds in or as a module.
+- **One GPU address space per DRM open** (lane v3dmmu). Each open of the render node gets its own V3D MMU page table over one global VA allocator; a job start switches the
+  table, flushes the MMU cache and clears the TLB, a flush timeout resets to the kernel table, and an out-of-memory allocation never falls back to the shared table. The compute
+  (`SUBMIT_CSD`) shader and uniform addresses are checked against the job's BOs (`v3d.csdcheck=0` turns it off), and `SUBMIT_TFU` returns `EINVAL` for a zero size, a missing
+  destination BO or an address outside the job's BOs (an all-zero TFU job used to sweep-write the shared space). `v3dmmutest` is the device test.
+- **`CREATE_BO` fails with `ENOMEM`, never `EINTR`.** libdrm retries `EINTR` forever, which once pinned a compositor render thread at 100 % when the 1024-BO table filled. There is
+  no BO cap now (the 4 GiB window is the limit), VA is reserved for the requested size, and `/proc/drm/fence_stats` has a `v3d_va:` line (spans, bytes, peak, `create_bo_nomem`).
+- **Lost interrupts.** A core or hub SPI that is asserted while `INT_STS` is empty is stuck: the driver names it (`core=281 stuck`) and polls from then on. The tick also sweeps
+  `INT_STS` in IRQ mode so a lost done interrupt cannot hang every job (`v3d.sweep=0` disables that, for diagnostics). A kexec under GPU load used to leave `SMS_REE_CS.INTERRUPT` latched;
+  V3D now quiesces GMP AXI traffic before the boot SMS reset and in the kexec shutdown.
+- **Mesa limits for 4K.** `v3dv` reports 8192 and renders up to 7680 with Mesa patch `0004` and `V3D_WEBGPU_OVERRIDE=1`, which `gpu-env` exports on v3d (wgpu clients otherwise fail
+  device creation on the 4096 limit). cosmic-comp's blur capture asks GL for a 4140x2460 texture at 3840x2160, so patch `0005` and `ports/mesa/data/01-leandros-v3d.conf` (a `drirc.d`
+  file) raise the non-MSAA texture limit to 7680 for it; without that, every frame failed and the swapchain was re-created 40 times a second.
+
+## KVM on the Pi
+
+The Cortex-A76 cores of the Pi 5 have the virtualisation extensions and the GIC-400 has the virtual CPU interface, so a LeandrOS built with `CONFIG_KVM=y` is a
+hypervisor on the real board. The kernel is not built that way by default (the KVM variant is a test variant; release images never use it):
+
+```sh
+./scripts/build-all.sh --arch aarch64 --rpi5 --kconfig kvm      # configs/kvm.config = CONFIG_KVM=y
+```
+
+- **EL2.** The firmware enters the kernel at EL2. A kernel without KVM drops to EL1 and installs a small **EL2 stub** (Linux's HVC ABI; boot line
+  `[el] running at EL1 (EL2 stub)`) as `VBAR_EL2`, so a `kexec` can hand EL2 to the next kernel. A `CONFIG_KVM` kernel keeps EL2 with the host in VHE
+  (`[el] running at EL2 (VHE)`) and offers `/dev/kvm`. All three kexec chains work on the real board with four CPUs each: non-KVM to KVM through the stub, KVM to KVM, and KVM
+  to non-KVM (which drops to EL1 and installs the stub again). Constraints: TF-A must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to EL1 when
+  it does not answer; and the first KVM kernel must be the one the firmware enters, that is the card's `kernel.img` or a good slot, because a kernel that was itself kexec'd
+  from an EL1 kernel never reaches EL2. A kernel that was entered at EL2 with `E2H` set and the MMU on (Limine under QEMU `virtualization=on`) is also handled, as are CPUs without
+  `FEAT_E2H0`, and a Limine boot with the host kept in VHE builds a 1 GiB EL2 identity map.
+- **vGIC.** The Pi's GIC-400 is a GICv2: the KVM vGIC model drives its `GICH`/`GICV` frames (taken from the ACPI MADT or the device tree, with an rpi5 GIC-400 fallback; four list
+  registers, maintenance interrupt 25) and maps the `GICV` frame into stage 2. QEMU on the Pi therefore runs guests with `gic-version=2`.
+- **Hardware findings.** A stage-2 permission fault outside a stage-1 walk leaves `HPFAR_EL2` stale on the Cortex-A76, so the fault IPA is resolved with `AT S1E1R` as Linux's
+  `__get_fault_info` does. Spectre-BHB mitigation on guest exit is chosen per CPU from its own `MIDR` and ID registers like Linux (the A76 uses the loop sequence, `[KVM] Spectre-BHB:` in the boot log).
+  Stage-2 dirty logging restores write in place on write-protected leaves, there is a dirty ring, and the vGIC CPU-interface state is saved and restored, so a **live migration with QEMU's
+  `dirty-ring-size=4096`** completes and the destination guest runs.
+- **What runs.** `kvmtest all` passes 22 phases (0 failures, 2 skips); Alpine's QEMU 11.1 with `-accel kvm -cpu host -M virt,gic-version=2` boots the Alpine `linux-virt` kernel, also with
+  `-smp 4`, virtio-blk and virtio-net over GICv2m MSI (disk read and write, DHCP, a 50-packet ping with no loss). A Pi that runs Linux instead is a KVM *host* for LeandrOS guests; that is a different
+  arrangement, described in [virtual-machines.md](virtual-machines.md#aarch64-kvm-on-a-pi-5).
+- **Limits.** No virglrenderer in that QEMU, so tests that need a virgl GPU fail or skip there; `kvmtest` is not in the Pi root and is staged by the test script (`kvmqemutest.py`).
 
 ## Board support: watchdog, panic, fan, identity
 
-- **Watchdog** (`piwdt`). The BCM2712 PM watchdog (`brcm,bcm2712-pm`, `0x10_7d200000`) is armed at boot with
+- **Watchdog** (`piwdt`). The BCM2712 PM watchdog (`brcm,bcm2712-pm`, `0x10_7d200000`) is armed at boot (since lane pisdmisc at the very top of `init_task_main`, before the PCIe, SD, Wi-Fi and V3D bring-ups, and only once) with
   its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking; a CPU stuck with
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
@@ -660,6 +801,9 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
   use `bt.bdaddr=keep`.
 - **Undervoltage and throttling** (lane uvolt). The firmware's `GET_THROTTLED` word is polled from the board
   thread; a change is logged, and `/proc/thermal` has a `power:` line. `power.uvolt=off` disables it.
+- **`/dev/mem`** (char 1:1, Linux `STRICT_DEVMEM` semantics): needs `CAP_SYS_RAWIO`; every range the firmware reports as RAM (the DT `/memory` nodes including reserved low RAM, and
+  Limine's usable, reclaimable and kernel ranges; the kexec FDT carries them as `leandros,fw-ram`) is `EPERM` for read, write and `mmap`; device ranges are read and written
+  through an uncached per-access mapping and mmapped uncached. There is no `/dev/kmem`. On the real Pi it reads `GICD_IIDR` (`devmemtest`).
 - **Misc** (`pimisc`): hardware RNG (`rng200`, boot seed plus reseed source), firmware RTC read at boot and
   written back by `clock_settime`, AVS thermal reading, an `ondemand`-style ARM clock governor, and a device
   inventory (`artifacts/notes/pi5-device-inventory-2026-10-26.md`).
@@ -693,7 +837,9 @@ python3 scripts/remote.py pi-sync          # update the root fs in place from th
   secondaries are **parked in a mailbox loop** instead of `PSCI CPU_OFF`, because the Pi's TF-A never
   restarts a core after `CPU_OFF` (the new kernel saw `1 CPUs online`); and every bus master is stopped
   first (see above). `pi-boot` runs `kexec -e` in the foreground because a backgrounded one died with the
-  SSH channel's SIGHUP.
+  SSH channel's SIGHUP. Before the jump the EL2 state is torn down (hypervisor and guest timers, PMU, `tlbi alle1`, the GICv2 `GICH` registers zeroed, `CNTKCTL` fixed) and V3D
+  quiesces its GMP traffic; firmware property calls drain stale mailbox words before ringing the doorbell and accept only the echo of their own doorbell (a stale word once
+  made the next kernel read the wrong answer), and the rpi mailbox ignores a stale doorbell echo left in flight across the kexec.
 - **Serial fallback** (`piserialxfer`): `scripts/pi-serial-push.py <local> <remote>` pushes a file over the
   console to the in-guest `serrx` (framed, CRC-checked, go-back-N, sha256 verified, atomic rename), and
   `scripts/pi-serial-kexec.sh` pushes a kernel and initrd and kexecs. It refuses a port another process has
@@ -702,6 +848,8 @@ python3 scripts/remote.py pi-sync          # update the root fs in place from th
 ### `scripts/device-update.sh`
 
 `scripts/device-update.sh pi <expected-tag>` (or `laptop`) is the one-command form of build, deploy, verify and promote, run inside **one** device lock so the booted-trial check and the promote cannot be separated (the earlier wrong-promote incident). For the Pi: it refuses a build older than HEAD's commit, then `pi-deploy`, then checks that ssh works, that the booted slot is `trial` and its `info` begins with the current commit, that `uname -v` contains the tag, that the kernel log has no panic, WDOG or oops line, prints `/proc/leandros_sd`, and only then runs `pi-promote` and confirms `good` is the new commit. Any failed check exits 1 and the previous good stays; after a power cycle `pi-boot good` returns to it. It never changes the default boot entry and never prints a command line or secret. Build the Pi kernel with `--rpi5` (never `RPI5_USBROOT`). The laptop form is described in [pc.md](pc.md#updating-the-laptop-kernel).
+
+Options: `--trial-only` runs the same deploy and every check inside the same lock hold but **never promotes** (it prints `TRIAL OK (not promoted)`, checks that `good` did not change, and the trial boots once); `--append ARGS` adds command-line arguments to the trial boot only (a Pi kexec is per boot anyway). `--persist ARGS` and `--via-linux` are laptop-only.
 
 ## Init without a GPU, and background daemons
 
@@ -752,15 +900,15 @@ controller looked healthy and "CMD8 always times out" was blamed on QEMU's block
 
 ## Limitations and open work
 
-- The desktop renders, but its frame rate is unmeasured and a flip event of 8 ms or more still occurs
-  occasionally (see [V3D scanout and the HVS](#v3d-scanout-and-the-hvs)). The monitor must be attached at power-on.
-- HDMI audio output has not been confirmed by ear; D0 uses DREQ 12/13 and the pacing check is the only proof that
-  data flows. The HDMI console is proven on hardware by the colour-bar and desktop runs; the SD speed negotiation
-  is QEMU-proven.
-- A trial deadline that expires while the Pi has booted Linux (dual-boot card) is not exercised.
-- SDHCI is PIO and single-sector by default; `sdhci.multi=1` is unproven on the Pi (see above).
-- Wi-Fi: WPA3 deferred; one AP rejects with reason 2 every boot; weak-signal BSSes still produce handshake
-  timeouts (now back-off, not a blocked profile).
+- The desktop renders; one flip event of 8 ms or more still shows at start-up (probably the takeover flip), and YouTube and scroll frame rates are not measured.
+  The monitor must be attached at power-on. `pi.kms=2` is opt-in and has been exercised with one HDMI0 monitor; HDMI1 as CRTC B has only been
+  checked for no regression on HDMI0, and no scaling or tiled scanout exists.
+- HDMI audio output has not been confirmed by ear; D0 uses DREQ 12/13 and the pacing check plus a clean `sndtest` are the proof that
+  data flows.
+- Wi-Fi: one AP rejects with reason 2 every boot; weak-signal BSSes still produce handshake timeouts (now back-off, not a blocked profile); WPA3 has no
+  PMKSA fast reconnect on the CYW43455.
+- HEVC: Main10 and every other codec decode in software.
+- KVM: the first KVM kernel must be entered by the firmware (see [KVM on the Pi](#kvm-on-the-pi)); a rare live-migration restore hang seen in an early soak was not reproduced in a later 10-round one and is not root-caused.
 - Bluetooth reconnect: the 8BitDo Lite 2 gamepad auto-reconnected on the good kernel `f51a46029ffb` (2026-10-28,
   user-confirmed); other pads are unverified; see
   [servers/bluetooth.md](../servers/bluetooth.md).
@@ -787,7 +935,8 @@ controller looked healthy and "CMD8 always times out" was blamed on QEMU's block
   `bcm2712_dma40/`, `bcm2712_gpio.rs`, `hdmi_audio/`, `v3d/`, `v3d_scanout.rs`, `hvs_plane.rs`, `rpi_misc.rs`, `rpi_pm.rs`, `brcmf/`
   (host tests: `drivers/brcmf-tests`, `macb-tests`, `dwc3-tests`, `rp1-tests`, `bcm2712-tests`),
   `scripts/remote.py` (`pi-*`), `scripts/pi_card.py`, `scripts/device-update.sh`, `scripts/pi-serial-push.py`, `scripts/pi-v3d-sysfs.sh`,
-  `kernel/src/tryboot.rs`, `userland/espctl/src/picard.rs`
+  `kernel/src/tryboot.rs`, `userland/espctl/src/picard.rs`, `drivers/src/pi_kms/` (host tests `drivers/pikms-tests`), `drivers/src/rpi_hevc/` (`drivers/hevc-tests`),
+  `kernel/src/v4l2/`, `arch/aarch64/src/hyp.rs` and `kvm/` (host tests `kvm/host-tests`)
 - Regression: the `raspi4b` boot (`run-qemu.sh --raspi4b`) for SDHCI and the mailbox; the aarch64
   `--direct` QEMU boot, the only QEMU path that exercises the entry stub's cache/TCR/PUD code (Limine
   branches around it). Real-board verification is a serial capture showing the prompt.

@@ -24,6 +24,8 @@ COSMIC session; a wrong one leaves the greeter up with the field cleared. Two ac
 provisioned in `/etc/shadow` and work from every login: `root`/`root` and
 `leandro`/`leandro`.
 
+**Autologin** is off by default (the greeter is shown). The installer can enable it (`leandros-install --autologin`, or the account step of the GUI): `lib/instsetup` writes an `[initial_session]` section into `/etc/greetd/greetd.conf` with `command = "/bin/sh /bin/start-cosmic-leandros"` and the installed user's name, so greetd starts COSMIC as that user with the right `HOME` and XDG environment without asking for a password. The same step renames the default `leandro` account, sets its full name and password hash, can lock root, and sets the time zone and keyboard layout (X11, COSMIC and console). Removing the section restores the greeter. The `autologin` suite checks both states.
+
 Touching `/etc/leandros/text-login` opts out: init checks for that marker before forking
 the greetd chain, so the boot lands on the serial and VT text logins only. Headless kernel
 tests use this, since they log in on the serial getty and never need a compositor.

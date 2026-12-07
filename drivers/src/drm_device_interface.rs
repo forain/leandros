@@ -5550,6 +5550,92 @@ pub fn v3d_bo_unref(obj: u32) { blob_unref(obj, 0); }
 /// Fence a BO by handle (`kapi_v3d_bo_fence`).
 pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_attach_fence(handle, open_id, fence); }
 
+// ── DRM_IOCTL_V3D_SUBMIT_CPU: kernel-side access (parsing + byte work: crate::v3d_cpu) ───────────
+
+/// Longest a CPU job waits for the syncobjs / BO fences it depends on.
+const V3D_CPU_WAIT_NS: u64 = 10_000_000_000;
+
+/// One v3d BO a CPU job reads or writes through the kernel's linear map. Holds an object
+/// reference (`v3d_bo_hold`) until dropped, so GEM_CLOSE in another thread cannot free the pages.
+struct V3dCpuBo { obj: u32, kva: usize, len: usize, handle: u32 }
+
+impl V3dCpuBo {
+    fn hold(handle: u32, open_id: u32) -> Result<V3dCpuBo, DriverError> {
+        let obj = match v3d_bo_hold(handle, open_id) {
+            o if o > 0 => o as u32,
+            0 => return Err(DriverError::InvalidParameter), // a dumb BO: no kernel view
+            _ => return Err(DriverError::NotFound),
+        };
+        let view = {
+            let objs = BLOB_OBJS.lock();
+            objs.get(&obj).filter(|o| o.v3d_va != 0 && o.phys != 0).map(|o| (o.phys, o.size))
+        };
+        match view {
+            Some((phys, size)) => Ok(V3dCpuBo { obj, kva: mm::phys_to_virt(phys) as usize, len: size as usize, handle }),
+            None => { v3d_bo_unref(obj); Err(DriverError::InvalidParameter) }
+        }
+    }
+    /// CPU view of the BO bytes. Caches are maintained by the caller (`sync_in` / `sync_out`).
+    fn bytes(&self) -> &[u8] { unsafe { slice::from_raw_parts(self.kva as *const u8, self.len) } }
+    fn bytes_mut(&mut self) -> &mut [u8] { unsafe { slice::from_raw_parts_mut(self.kva as *mut u8, self.len) } }
+    /// Before reading what the GPU or userspace wrote (both go around the kernel's cacheable alias).
+    fn sync_in(&self) { v3d_cpu_cache_flush(self.kva, self.len); }
+    /// After writing through the linear map, before the GPU or userspace reads it.
+    fn sync_out(&self) { v3d_cpu_cache_flush(self.kva, self.len); }
+}
+
+impl Drop for V3dCpuBo { fn drop(&mut self) { v3d_bo_unref(self.obj); } }
+
+/// `dc civac` over a kernel VA range (clean + invalidate), as `v3d::mmu::dcache_clean_inval`;
+/// nothing on x86, which is cache coherent.
+fn v3d_cpu_cache_flush(va: usize, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut p = va & !63;
+        let end = va + len;
+        while p < end {
+            ::core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        ::core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (va, len); }
+}
+
+fn v3d_cpu_err(e: crate::v3d_cpu::CpuError) -> DriverError {
+    use crate::v3d_cpu::CpuError as C;
+    match e { C::Inval => DriverError::InvalidParameter, C::Fault => DriverError::Errno(14), C::NoEnt => DriverError::NotFound }
+}
+
+/// Has syncobj `h` a fence and has it retired? (`drm_syncobj_fence_get` + `dma_fence_is_signaled`.)
+fn v3d_cpu_sync_available(h: u32, open_id: u32) -> bool {
+    matches!(syncobj_in_fences(h, open_id, 0), Ok(p) if p.is_empty())
+}
+
+/// The fences a CPU job waits for: its multisync in-syncs (only when `wait_stage` is the CPU queue;
+/// a syncobj without a fence yet counts as satisfied, an unknown one is skipped as Linux does for
+/// ENOENT) and the last fence of every BO it touches (Linux's implicit dependencies).
+fn v3d_cpu_wait(ins: &[u32], bos: &[&V3dCpuBo], open_id: u32) -> Result<(), DriverError> {
+    let mut ids: Vec<u64> = Vec::new();
+    for &h in ins {
+        match syncobj_in_fences(h, open_id, 0) {
+            Ok(v) => ids.extend(v),
+            Err(DriverError::InvalidParameter) | Err(DriverError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for b in bos {
+        if let Some(f) = bo_fence(b.handle, open_id) { if f != 0 { ids.push(f); } }
+    }
+    let deadline = sched::monotonic_ns().saturating_add(V3D_CPU_WAIT_NS);
+    wait_fences(&ids, deadline)
+}
+
+fn v3d_cpu_user_read(p: u64, buf: &mut [u8]) -> bool {
+    unsafe { sched::uaccess::copy_from_user(buf.as_mut_ptr(), p as usize, buf.len()) == 0 }
+}
+
 /// Park the submitter for up to 1 ms of queue room (`kapi_v3d_queue_wait`); true when a signal is
 /// pending and the submit must give up.
 pub fn v3d_queue_wait(deadline: u64) -> bool {
@@ -11745,8 +11831,8 @@ impl DrmDeviceInterface {
             DRM_IOCTL_V3D_WAIT_BO => self.v3d_handle_wait_bo(arg, open_id),
             DRM_IOCTL_V3D_SUBMIT_CL => self.v3d_handle_submit_cl(arg, open_id),
             DRM_IOCTL_V3D_SUBMIT_TFU | DRM_IOCTL_V3D_SUBMIT_CSD => self.v3d_handle_submit_tfu_csd(cmd, arg, open_id),
-            DRM_IOCTL_V3D_SUBMIT_CPU
-            | DRM_IOCTL_V3D_PERFMON_CREATE
+            DRM_IOCTL_V3D_SUBMIT_CPU => self.v3d_handle_submit_cpu(arg, open_id),
+            DRM_IOCTL_V3D_PERFMON_CREATE
             | DRM_IOCTL_V3D_PERFMON_DESTROY
             | DRM_IOCTL_V3D_PERFMON_GET_VALUES
             | DRM_IOCTL_V3D_PERFMON_GET_COUNTER
@@ -11794,7 +11880,7 @@ impl DrmDeviceInterface {
     ///     what this stub covers, which is the opposite of its purpose.
     ///   * SUBMIT_CSD — compute. `SUPPORTS_CSD` reports 0, so Mesa never issues
     ///     one; the arm exists so that if it ever does, it is told why.
-    ///   * SUBMIT_CPU — the CPU-job queue. `SUPPORTS_CPU_QUEUE` reports 0.
+    ///   * SUBMIT_CPU — the CPU-job queue. `SUPPORTS_CPU_QUEUE` reports 0 on the stub, 1 on the real Pi 5 queue.
     ///   * PERFMON_* — `SUPPORTS_PERFMON` reports 0 and `MAX_PERF_COUNTERS`
     ///     reports 0, which together keep Mesa on its compiled-in counter table
     ///     and off this family entirely (see `V3D_MAX_PERF_COUNTERS`).
@@ -11809,6 +11895,127 @@ impl DrmDeviceInterface {
         }
         let _ = (arg, open_id);
         Self::v3d_enosys(cmd)
+    }
+
+    /// DRM_IOCTL_V3D_SUBMIT_CPU — `struct drm_v3d_submit_cpu` (24 bytes); Linux `v3d_submit_cpu_ioctl`.
+    ///
+    /// Real Pi 5 queue only (`SUPPORTS_CPU_QUEUE` is 1 there); ENOSYS on the stub. Parsing and the
+    /// byte-level work live in `crate::v3d_cpu`. Unlike Linux's CPU scheduler queue the job runs
+    /// here, on the submitting thread, after a bounded wait (`V3D_CPU_WAIT_NS`) for its dependencies,
+    /// and its out-syncs get an already-signalled fence; the indirect-CSD job then queues its CSD on
+    /// the real queue and the out-syncs follow that job's fence.
+    fn v3d_handle_submit_cpu(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
+        let v = match crate::v3d_class::ops() { Some(v) => v, None => return Self::v3d_enosys(DRM_IOCTL_V3D_SUBMIT_CPU) };
+        (v.reap)();
+        if arg == 0 { return Err(DriverError::InvalidParameter); }
+        let raw: [u8; crate::v3d_cpu::SUBMIT_CPU_SIZE] = uread(arg)?;
+        let a = crate::v3d_cpu::SubmitCpuArgs::parse(&raw);
+        let parsed = crate::v3d_cpu::parse(&a, &mut v3d_cpu_user_read).map_err(v3d_cpu_err)?;
+        Self::v3d_cpu_run(v, &a, parsed, open_id)
+    }
+
+    fn v3d_cpu_run(v: &crate::v3d_class::KV3dOps, a: &crate::v3d_cpu::SubmitCpuArgs, parsed: crate::v3d_cpu::Parsed,
+                   open_id: u32) -> Result<usize, DriverError> {
+        use crate::v3d_cpu::*;
+        let Parsed { multisync, job } = parsed;
+        // BOs of the job (`v3d_lookup_bos`: unknown handle -> ENOENT).
+        let handles = if a.bo_handle_count == 0 { Vec::new() } else { read_u32s(a.bo_handles, a.bo_handle_count, &mut v3d_cpu_user_read).map_err(v3d_cpu_err)? };
+        let mut bos: Vec<V3dCpuBo> = Vec::with_capacity(handles.len());
+        for &h in handles.iter() { bos.push(V3dCpuBo::hold(h, open_id)?); }
+        // Syncobjs: a query's must exist (`drm_syncobj_find` -> ENOENT), a multisync out-sync too
+        // (Linux answers EINVAL there).
+        let query_syncs: Vec<u32> = match &job {
+            CpuJob::TimestampQuery(q) | CpuJob::ResetTimestampQuery(q) => q.iter().map(|q| q.sync).collect(),
+            CpuJob::CopyTimestampQuery { queries, .. } => queries.iter().map(|q| q.sync).collect(),
+            CpuJob::ResetPerformanceQuery { syncs } | CpuJob::CopyPerformanceQuery { syncs, .. } => syncs.clone(),
+            CpuJob::IndirectCsd(_) => Vec::new(),
+        };
+        if query_syncs.iter().any(|&h| !syncobj_exists(h, open_id)) { return Err(DriverError::NotFound); }
+        let outs: &[u32] = multisync.as_ref().map_or(&[], |m| &m.outs);
+        if outs.iter().any(|&h| !syncobj_exists(h, open_id)) { return Err(DriverError::InvalidParameter); }
+        let ins: &[u32] = multisync.as_ref().map_or(&[], |m| m.gating_ins());
+
+        match job {
+            CpuJob::IndirectCsd(ind) => {
+                // `v3d_setup_csd_jobs_and_bos`: the CSD needs BOs, and every one must exist.
+                let csd_count = u32::from_le_bytes([ind.submit[56], ind.submit[57], ind.submit[58], ind.submit[59]]);
+                if csd_count == 0 { return Err(DriverError::InvalidParameter); }
+                let csd_ptr = u64::from_le_bytes(ind.submit[48..56].try_into().unwrap());
+                let csd_handles = read_u32s(csd_ptr, csd_count, &mut v3d_cpu_user_read).map_err(v3d_cpu_err)?;
+                for &h in csd_handles.iter() { drop(V3dCpuBo::hold(h, open_id)?); }
+                let mut uni = V3dCpuBo::hold(ind.indirect, open_id)?;
+                v3d_cpu_wait(ins, &[&bos[0], &uni], open_id)?;
+                // Workgroup counts (`v3d_rewrite_csd_job_wg_counts_from_indirect`).
+                bos[0].sync_in();
+                let src = bos[0].bytes();
+                if !(ind.offset as u64 + 12 <= src.len() as u64) { return Err(DriverError::InvalidParameter); }
+                let o = ind.offset as usize;
+                let wg = [0, 4, 8].map(|k| u32::from_le_bytes([src[o + k], src[o + k + 1], src[o + k + 2], src[o + k + 3]]));
+                let mut submit = ind.submit;
+                if rewrite_csd_cfg(&mut submit, wg, ind.wg_size) {
+                    check_uniform_rewrites(&ind.wg_uniform_offsets, uni.len).map_err(v3d_cpu_err)?;
+                    uni.sync_in();
+                    apply_uniform_rewrites(uni.bytes_mut(), &ind.wg_uniform_offsets, wg);
+                    uni.sync_out();
+                }
+                // Hand the CSD to the queue: the user's chain supplies the out-syncs, which Linux
+                // signals from the cache-clean job after the CSD; `out_sync` of the embedded struct is unused there.
+                let ext = multisync.as_ref().map_or(0, |m| m.ptr);
+                submit[64..68].copy_from_slice(&0u32.to_le_bytes());
+                submit[72..80].copy_from_slice(&ext.to_le_bytes());
+                submit[80..84].copy_from_slice(&(if ext != 0 { SUBMIT_EXTENSION } else { 0 }).to_le_bytes());
+                let mut buf = [0u8; 96];
+                buf[..SUBMIT_CSD_SIZE].copy_from_slice(&submit);
+                return crate::v3d_class::submit_result((v.submit)(0xC058_6447, buf.as_ptr() as usize, open_id));
+            }
+            CpuJob::TimestampQuery(queries) => {
+                let refs: Vec<&V3dCpuBo> = bos.iter().collect();
+                v3d_cpu_wait(ins, &refs, open_id)?;
+                run_timestamp_query(bos[0].bytes_mut(), &queries, sched::monotonic_ns()).map_err(v3d_cpu_err)?;
+                bos[0].sync_out();
+                for q in queries.iter() { let _ = syncobj_install(q.sync, open_id, 0, 0); }
+            }
+            CpuJob::ResetTimestampQuery(queries) => {
+                let refs: Vec<&V3dCpuBo> = bos.iter().collect();
+                v3d_cpu_wait(ins, &refs, open_id)?;
+                run_reset_timestamp_queries(bos[0].bytes_mut(), &queries).map_err(v3d_cpu_err)?;
+                bos[0].sync_out();
+                for q in queries.iter() { syncobj_reset_one(q.sync, open_id); }
+            }
+            CpuJob::CopyTimestampQuery { copy, queries } => {
+                let refs: Vec<&V3dCpuBo> = bos.iter().collect();
+                v3d_cpu_wait(ins, &refs, open_id)?;
+                let avail: Vec<bool> = queries.iter().map(|q| v3d_cpu_sync_available(q.sync, open_id)).collect();
+                // Values first (read-only view of the timestamp BO), then the destination.
+                bos[1].sync_in();
+                let ts = bos[1].bytes();
+                let mut values = Vec::with_capacity(queries.len());
+                for (q, &av) in queries.iter().zip(avail.iter()) {
+                    if !(av || copy.do_partial) { values.push(0); continue; }
+                    let o = q.offset as u64;
+                    if o.checked_add(8).map_or(true, |e| e > ts.len() as u64) { return Err(DriverError::InvalidParameter); }
+                    let o = o as usize;
+                    values.push(u64::from_le_bytes(ts[o..o + 8].try_into().unwrap()));
+                }
+                run_copy_timestamp(bos[0].bytes_mut(), &copy, &values, &avail).map_err(v3d_cpu_err)?;
+                bos[0].sync_out();
+            }
+            CpuJob::ResetPerformanceQuery { syncs } => {
+                // No perfmon can be found (none exists): Linux skips each missing one, then resets the syncobj.
+                v3d_cpu_wait(ins, &[], open_id)?;
+                for &h in syncs.iter() { syncobj_reset_one(h, open_id); }
+            }
+            CpuJob::CopyPerformanceQuery { copy, ncounters, syncs } => {
+                let refs: Vec<&V3dCpuBo> = bos.iter().collect();
+                v3d_cpu_wait(ins, &refs, open_id)?;
+                let avail: Vec<bool> = syncs.iter().map(|&h| v3d_cpu_sync_available(h, open_id)).collect();
+                run_copy_performance(bos[0].bytes_mut(), &copy, ncounters, &avail).map_err(v3d_cpu_err)?;
+                bos[0].sync_out();
+            }
+        }
+        // `drm_syncobj_replace_fence(out, done_fence)`: the job already ran, its fence is signalled.
+        for &h in outs.iter() { let _ = syncobj_install(h, open_id, 0, 0); }
+        Ok(0)
     }
 
     fn v3d_enosys(cmd: u32) -> Result<usize, DriverError> {

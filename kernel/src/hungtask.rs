@@ -21,6 +21,14 @@
 //! staged outbox so a saturated UART cannot drop it) and into the klog ring,
 //! every 10 s while the condition lasts, so it can be photographed off the
 //! screen even when the stick is dead.
+//!
+//! STARVED TASKS (lane piwdt). The ticking-kernel / starved-userspace wedge
+//! (sshd's banner goes out, key exchange never finishes) leaves no D-state
+//! task to name, so the detector also samples every 5 s the tasks that are
+//! runnable but not on a CPU: one whose context-switch count has not moved
+//! for 30 s is reported (pid, exe, state) like Linux's khungtaskd names the
+//! blocked task, and the klog is flushed so the report reaches the stick
+//! before a watchdog reset.
 
 use alloc::string::String;
 use core::fmt::Write;
@@ -114,13 +122,68 @@ fn check(last_report: &mut u64) {
     crate::klog::request_flush();
 }
 
+const STARVE_SAMPLE_NS: u64 = 5_000_000_000;
+const STARVE_NS: u64 = 30_000_000_000;
+const STARVE_REPEAT_NS: u64 = 60_000_000_000;
+
+/// pid -> (context switches at the last sample, ns since it last moved while runnable, last report ns).
+type Starve = alloc::collections::BTreeMap<u32, (u64, u64, u64)>;
+
+/// One sample of the runnable-but-not-running tasks. Pure over `rows` and `csw`
+/// so the policy is the same on every arch; returns the pids to report.
+fn starve_scan(m: &mut Starve, now: u64, rows: &[(u32, u32, bool)], csw: impl Fn(u32) -> Option<u64>) -> alloc::vec::Vec<(u32, u32, u64)> {
+    let mut out = alloc::vec::Vec::new();
+    let mut seen = alloc::collections::BTreeSet::new();
+    for &(pid, tgid, runnable) in rows {
+        if !runnable { continue; }
+        let Some(c) = csw(pid) else { continue };
+        seen.insert(pid);
+        let e = m.entry(pid).or_insert((c, now, 0));
+        if e.0 != c { *e = (c, now, e.2); continue; }
+        let stuck = now.saturating_sub(e.1);
+        if stuck >= STARVE_NS && (e.2 == 0 || now.saturating_sub(e.2) >= STARVE_REPEAT_NS) {
+            e.2 = now;
+            out.push((pid, tgid, stuck));
+        }
+    }
+    m.retain(|k, _| seen.contains(k));
+    out
+}
+
+fn check_starved(m: &mut Starve) {
+    let now = sched::monotonic_ns();
+    let mut rows = alloc::vec![sched::TaskCensusRow::empty(); 512];
+    let n = sched::task_rows(&mut rows);
+    if n == usize::MAX { return; }
+    // task_rows: state 0 = Ready and not on a CPU.
+    let v: alloc::vec::Vec<(u32, u32, bool)> = rows[..n].iter().map(|r| (r.pid, r.tgid, r.state == 0)).collect();
+    let hits = starve_scan(m, now, &v, sched::thread_csw_try);
+    if hits.is_empty() { return; }
+    let mut s = String::new();
+    for (pid, tgid, ns) in hits {
+        let (ss, _) = secs(ns);
+        let _ = write!(s, "\n[HUNG] task starved: runnable, not scheduled for {} s: ", ss);
+        describe_pid(&mut s, pid);
+        if tgid != pid { let _ = write!(s, " (thread of {})", tgid); }
+        s.push('\n');
+    }
+    crate::console_print_urgent(&s);
+    crate::klog::request_flush();
+}
+
 fn task() -> ! {
     let mut last_report = 0u64;
+    let mut starve = Starve::new();
     let mut next = sched::monotonic_ns();
+    let mut next_starve = next + STARVE_SAMPLE_NS;
     loop {
         next += PERIOD_NS;
         sleep_until(next);
         check(&mut last_report);
+        if next >= next_starve {
+            next_starve = next + STARVE_SAMPLE_NS;
+            check_starved(&mut starve);
+        }
     }
 }
 

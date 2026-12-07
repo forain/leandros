@@ -223,6 +223,7 @@ fn shutdown_prepare(state: u8) {
     if SYSTEM_STATE.compare_exchange(SYSTEM_RUNNING, state, Ordering::AcqRel, Ordering::Acquire).is_err() {
         loop { core::hint::spin_loop(); }
     }
+    sched::wdtdev::shutdown_grace();
     phase(PH_PREPARE);
     // Shutdown notifiers: none are registered in this kernel.
     // Device shutdown: the block layer (see the module comment).

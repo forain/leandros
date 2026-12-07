@@ -25,6 +25,8 @@ extern crate alloc;
 pub mod clone;
 pub mod asfree;
 pub mod wedge;
+pub mod wdtcore;
+pub mod wdtdev;
 pub mod fdkey;
 pub mod playstat;
 pub mod context;
@@ -5825,6 +5827,16 @@ pub fn process_faults(pid: Pid) -> (u64, u64) {
     a.map_or((0, 0), |a| (a.min_flt.load(Ordering::Relaxed), a.maj_flt.load(Ordering::Relaxed)))
 }
 
+/// Context switches (voluntary + involuntary) of thread `pid`, taking the run
+/// queue with a try-lock only (the starved-task detector must not wait on the
+/// lock whose starvation it looks for). None: busy or no such thread.
+pub fn thread_csw_try(pid: Pid) -> Option<u64> {
+    let rq = RUN_QUEUE.try_lock()?;
+    let t = rq.find_pid(pid)?;
+    let r = t.thread_rusage();
+    Some(r.0.saturating_add(r.1))
+}
+
 /// `monotonic_ns()` when task `pid` (a thread id) was created.
 pub fn task_start_ns(pid: Pid) -> Option<u64> {
     RUN_QUEUE.lock().find_pid(pid).map(|t| t.start_ns)
@@ -6816,17 +6828,24 @@ fn softlockup_tick(id: usize) {
     if n < SOFTLOCKUP_TICKS || (n - SOFTLOCKUP_TICKS) % SOFTLOCKUP_REPEAT_TICKS != 0 { return; }
     if SYSTEM_DOWN.load(Ordering::Acquire) { return; }
     extern "C" { fn arch_serial_putc(c: u8); fn print_number(n: u32); fn print_hex(n: usize); }
-    fn s(msg: &str) { for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } }
-    s("\n[WDOG] cpu"); unsafe { print_number(id as u32) };
-    s(" soft lockup: one preempt-disabled section for ~"); unsafe { print_number(n / 100) };
-    s(" s (ticks taken, no task switch): pid="); unsafe { print_number(CURRENT_PID[id].load(Ordering::Relaxed)) };
+    // Same sinks as the stall report: serial, plus the klog (flushed below) under `wdog.klog=1`.
+    fn s(msg: &str) { wdog_kl(msg.as_bytes()); for &b in msg.as_bytes() { unsafe { arch_serial_putc(b) } } }
+    fn pn(v: u32) { wdog_kl_num(v as u64, 10); unsafe { print_number(v) } }
+    fn ph(v: usize) { wdog_kl_num(v as u64, 16); unsafe { print_hex(v) } }
+    s("\n[WDOG] cpu"); pn(id as u32);
+    s(" soft lockup: one preempt-disabled section for ~"); pn(n / 100);
+    s(" s (ticks taken, no task switch): pid="); pn(CURRENT_PID[id].load(Ordering::Relaxed));
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     if let Some(t) = EXE_PATHS.try_lock() {
-        if let Some(e) = t.get(tgid) { s(" ("); for &b in e { unsafe { arch_serial_putc(b) } } s(")"); }
+        if let Some(e) = t.get(tgid) { s(" ("); wdog_kl(e); for &b in e { unsafe { arch_serial_putc(b) } } s(")"); }
     }
     let sc = CUR_SYSCALL[id].load(Ordering::Relaxed);
-    if sc == NO_SYSCALL { s(" not in a syscall"); } else { s(" last syscall "); unsafe { print_hex(sc as usize) }; }
+    if sc == NO_SYSCALL { s(" not in a syscall"); } else { s(" last syscall "); ph(sc as usize); }
     s("\n");
+    if WDOG_KLOG.load(Ordering::Relaxed) {
+        extern "C" { fn klog_flush_stall(); }
+        unsafe { klog_flush_stall() }
+    }
 }
 
 /// True while this CPU is inside a `preempt_disable` section (so an
@@ -10061,6 +10080,19 @@ pub mod tryboot_state {
     /// Lease end (monotonic ns) of a commit in progress; 0 = not held.
     pub static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
     pub static HOLDS: AtomicU64 = AtomicU64::new(0);
+    /// Hardware backstop (lane piwdt): the second after which an unconfirmed
+    /// trial stops the tick-fed hardware watchdog, so it resets even when the
+    /// `tryboot` kthread is starved. 0 = no backstop.
+    pub static BACKSTOP_S: AtomicU64 = AtomicU64::new(0);
+
+    /// The tick hook's test: has an armed, unconfirmed trial run past its
+    /// backstop (honouring a commit's `HOLD_UNTIL` lease)? Lock-free.
+    pub fn backstop_expired(now_ns: u64) -> bool {
+        use core::sync::atomic::Ordering::Acquire;
+        let b = BACKSTOP_S.load(Acquire);
+        backstop_due(ACTIVE.load(Acquire), CONFIRMED.load(Acquire), b, HOLD_UNTIL.load(Acquire), now_ns)
+    }
+    pub use crate::wdtcore::{backstop_due, BACKSTOP_GRACE_S};
 }
 
 // ── Kernel log hook ──────────────────────────────────────────────────────────
