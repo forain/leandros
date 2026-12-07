@@ -631,7 +631,67 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         }
         self.fs_ins(agno, s, l)?;
         self.agf_add(agno, AGF_FREEBLKS, len as i64)?;
+        // free in core now, durable only after a log force: not for data until then
+        self.xl.busy_add(self.tp, agno, start, len);
         self.update_longest(agno)
+    }
+
+    /// The first sub-range of [`s`, `s + l`) without busy blocks that holds `minlen` blocks, cut
+    /// to `maxlen`. With `exact` the range must start at `s`.
+    fn trim_busy(&self, agno: u32, s: u32, l: u32, minlen: u32, maxlen: u32, exact: bool) -> Option<(u32, u32)> {
+        let end = s as u64 + l as u64;
+        let mut cur = s as u64;
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        for (bs, be) in self.xl.busy_ranges(self.tp, agno) {
+            let (bs, be) = (bs as u64, be as u64);
+            if be <= cur || bs >= end {
+                continue;
+            }
+            if bs > cur {
+                gaps.push((cur, bs));
+            }
+            cur = cur.max(be);
+        }
+        if cur < end {
+            gaps.push((cur, end));
+        }
+        for (gs, ge) in gaps {
+            if exact && gs != s as u64 {
+                return None;
+            }
+            let gl = (ge - gs).min(maxlen as u64);
+            if gl >= minlen as u64 {
+                return Some((gs as u32, gl as u32));
+            }
+            if exact {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// A free block that is not busy, for the AGFL: the smallest free record that has one.
+    fn take_free_block(&mut self, agno: u32) -> Result<(Vec<u8>, u32)> {
+        for attempt in 0..2 {
+            let mut r = self.rec_ge(agno, Tree::Cnt, &alloc_rec(0, 1))?;
+            let mut steps = 0;
+            while let Some(x) = r {
+                if let Some((gs, _)) = self.trim_busy(agno, rec_start(&x), rec_len(&x), 1, 1, false) {
+                    return Ok((x, gs));
+                }
+                steps += 1;
+                if steps > 512 {
+                    break;
+                }
+                r = self.rec_step(agno, Tree::Cnt, &x, true)?;
+            }
+            if attempt == 0 && self.xl.has_committed_busy(agno) {
+                self.xl.log_force()?;
+                continue;
+            }
+            break;
+        }
+        Err(LogError::NoSpace)
     }
 
     /// Remove `a_len` blocks at `a_start` from the free record `rec` (they must lie inside it).
@@ -668,8 +728,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             #[cfg(feature = "dbg")]
             std::eprintln!("agfl_fix ag {} have {} need {} levels {:?}", agno, have, need, lv);
             if have < need {
-                let r = self.rec_ge(agno, Tree::Cnt, &alloc_rec(0, 1))?.ok_or(LogError::NoSpace)?;
-                let b = rec_start(&r);
+                let (r, b) = self.take_free_block(agno)?;
                 self.carve(agno, &r, b, 1)?;
                 self.rmap_map(agno, b, 1, OWN_AG, 0)?;
                 self.agfl_push(agno, b)?;
@@ -687,7 +746,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     // ---- allocation ----
 
     /// Pick the free range for `req` in AG `agno`: (record, start, len).
-    fn pick(&mut self, agno: u32, req: &Req) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    fn pick_raw(&mut self, agno: u32, req: &Req) -> Result<Option<(Vec<u8>, u32, u32)>> {
         if let (Some(near), true) = (req.near, req.exact) {
             if let Some(r) = self.rec_le(agno, Tree::Bno, &alloc_rec(near, 0))? {
                 let (rs, rl) = (rec_start(&r), rec_len(&r));
@@ -747,11 +806,48 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(None)
     }
 
+    /// `pick_raw` without busy blocks: the candidate record is trimmed to what is not busy. When
+    /// that leaves nothing and committed frees are not durable yet, force the log (the frees
+    /// become durable, not busy) and look again.
+    fn pick(&mut self, agno: u32, req: &Req) -> Result<Option<(Vec<u8>, u32, u32)>> {
+        for attempt in 0..2 {
+            if let Some((rec, start, _len)) = self.pick_raw(agno, req)? {
+                let exact = req.near.is_some() && req.exact;
+                let (rs, rl) = if exact { (start, (rec_start(&rec) as u64 + rec_len(&rec) as u64 - start as u64) as u32) } else { (rec_start(&rec), rec_len(&rec)) };
+                if let Some((gs, gl)) = self.trim_busy(agno, rs, rl, req.minlen, req.maxlen, exact) {
+                    return Ok(Some((rec, gs, gl)));
+                }
+                if exact {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+            if attempt == 0 && self.xl.has_committed_busy(agno) {
+                self.xl.log_force()?;
+                continue;
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
     /// Allocate within AG `agno` (its AGF lock held by the caller): AGFL fixup, choose, carve.
-    /// No rmap record is made here.
+    /// No rmap record is made here. Nothing is dirtied when the answer is `None` without an AGFL
+    /// refill (the candidate is checked first).
     pub fn alloc_in_ag(&mut self, agno: u32, req: &Req) -> Result<Option<Extent>> {
         if req.minlen == 0 || req.maxlen < req.minlen {
             return Err(LogError::Corrupt("alloc: bad length range"));
+        }
+        if self.pick(agno, req)?.is_none() {
+            return Ok(None);
+        }
+        let lv = self.levels(agno)?;
+        let need = agfl_min_free(&self.xl.sb, lv);
+        let have = self.agf_get(agno, AGF_FLCOUNT)? as usize;
+        let free = self.agf_get(agno, AGF_FREEBLKS)? as u64;
+        if need > have && free < (need - have) as u64 + req.minlen as u64 {
+            return Ok(None);
         }
         self.agfl_fix(agno)?;
         match self.pick(agno, req)? {
@@ -767,8 +863,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// order). The rmap record for `req.owner` is queued in `d` (an RUI, finished by `finish`).
     pub fn alloc_vextent(&mut self, d: &mut Dfops, pref: u32, req: &Req) -> Result<Option<Extent>> {
         let n = self.xl.sb.agcount;
+        // an exact request is about the preferred AG only: another AG's block at the same agbno
+        // is not the continuation the caller asked for
+        let only_pref = req.exact && req.near.is_some();
         for pass in 0..2 {
-            for i in 0..n {
+            for i in 0..if only_pref { 1 } else { n } {
                 let agno = (pref + i) % n;
                 let had = self.tp.locked_ags().contains(&agno);
                 if pass == 0 {
@@ -786,12 +885,17 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                     }
                     continue;
                 }
-                if let Some(e) = self.alloc_in_ag(agno, req)? {
-                    if let Some((owner, off)) = req.owner.parts() {
-                        d.rmap(RmapOp::Map, e, owner, off);
+                match self.alloc_in_ag(agno, req) {
+                    Ok(Some(e)) => {
+                        if let Some((owner, off)) = req.owner.parts() {
+                            d.rmap(RmapOp::Map, e, owner, off);
+                        }
+                        return Ok(Some(e));
                     }
-                    return Ok(Some(e));
+                    Ok(None) | Err(LogError::NoSpace) => {}
+                    Err(e) => return Err(e),
                 }
+
             }
         }
         Ok(None)

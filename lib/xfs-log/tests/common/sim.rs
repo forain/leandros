@@ -12,6 +12,10 @@ pub enum Ev {
     F,
 }
 
+/// Model the PREFLUSH of the write in flight at the crash (see `crash_image_unit`); on for the allocator
+/// matrix, whose data writes need it, off for the log writer's older matrix.
+pub static INFLIGHT_PREFLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct SimDev {
     pub base: File,
     pub ov: BTreeMap<u64, [u8; 512]>,
@@ -114,7 +118,17 @@ pub fn crash_image(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &mut Rn
 /// carries the new LSN but whose body is stale would be skipped by replay). Log writes tear per
 /// sector.
 pub fn crash_image_unit(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng, log: (u64, u64), unit: usize) {
-    let (durable, pending) = classify(journal, k);
+    let (mut durable, mut pending) = classify(journal, k);
+    // The write in flight at the crash: when it carries PREFLUSH, any sector of it that landed
+    // proves the flush before it completed, so every earlier cached write is durable then.
+    let mut inflight = k < journal.len();
+    if let (Some(Ev::W { pre: true, .. }), true) = (journal.get(k), INFLIGHT_PREFLUSH.load(std::sync::atomic::Ordering::Relaxed)) {
+        if rng.below(2) == 0 {
+            durable.append(&mut pending);
+        } else {
+            inflight = false;
+        }
+    }
     let put = |i: usize, keep: &mut dyn FnMut(usize) -> bool| {
         if let Ev::W { daddr, data, .. } = &journal[i] {
             let u = if *daddr >= log.0 && *daddr < log.1 { 1 } else { unit.max(1) };
@@ -137,7 +151,7 @@ pub fn crash_image_unit(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &m
             _ => {}
         }
     }
-    if k < journal.len() {
+    if inflight {
         all.push((k, 1));
     }
     all.sort();

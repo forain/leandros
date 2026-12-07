@@ -33,6 +33,8 @@ pub const RMAP_BMBT_BLOCK: u64 = 1 << 62;
 pub const RMAP_UNWRITTEN: u64 = 1 << 61;
 pub const RMAP_FLAGS: u64 = RMAP_ATTR_FORK | RMAP_BMBT_BLOCK | RMAP_UNWRITTEN;
 pub const RMAP_OFF_MASK: u64 = (1 << 54) - 1;
+/// The bits of a packed offset that node keys keep (all but the unwritten bit).
+pub const KEY_OFF_MASK: u64 = RMAP_OFF_MASK | RMAP_ATTR_FORK | RMAP_BMBT_BLOCK;
 
 pub fn special_owner(owner: u64) -> bool {
     owner >> 63 != 0
@@ -108,9 +110,10 @@ impl Tree {
                 let mut k = Vec::with_capacity(20);
                 k.extend_from_slice(&rec[0..4]);
                 k.extend_from_slice(&rec[8..16]);
-                // derived: node keys of images the Linux tools made carry the offset without its
-                // flag bits (an unwritten extent's key shows the plain file offset)
-                k.extend_from_slice(&(be64(rec, 16) & RMAP_OFF_MASK).to_be_bytes());
+                // derived: xfs_db dumps of rmapbt nodes of Linux-made images (xattr leaf and bmbt
+                // block mappings among them): the node keys keep the attr-fork and bmbt-block
+                // bits and drop only the unwritten bit, in the low and the high key
+                k.extend_from_slice(&(be64(rec, 16) & KEY_OFF_MASK).to_be_bytes());
                 k
             }
         }
@@ -132,7 +135,7 @@ impl Tree {
                 let mut k = Vec::with_capacity(20);
                 k.extend_from_slice(&start.wrapping_add(len.saturating_sub(1)).to_be_bytes());
                 k.extend_from_slice(&owner.to_be_bytes());
-                k.extend_from_slice(&hoff.to_be_bytes());
+                k.extend_from_slice(&(hoff | (off & (RMAP_ATTR_FORK | RMAP_BMBT_BLOCK))).to_be_bytes());
                 k
             }
         }

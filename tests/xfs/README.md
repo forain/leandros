@@ -113,13 +113,28 @@ whether a device has a volatile cache at all.
   non-root blocks of all three trees, rmap_blocks = every rmapbt block), the AGFL (refilled from free
   space and trimmed, with hysteresis; every block moved to or from it keeps its OWN_AG rmap record),
   rmapbt map / unmap with merge and split (overlapped-interval keys: low and high key per node entry,
-  keys carry no flag bits), `alloc_vextent` (preferred AG, trylock pass then ordered lock pass, quick
+  node keys keep the attr-fork and bmbt-block bits and drop only the unwritten bit, as in Linux-made images), `alloc_vextent` (preferred AG, trylock pass then ordered lock pass, quick
   reject by AGF longest), exact / near / by-size choice.
 - Deferred operations (`Dfops`, `Alloc::finish`): EFI + RUI intents are logged in the caller's transaction, the
   transaction rolls, the work (rmap first, then free space) and the EFD + RUD done items go into the
   next one. Intent ids increase, so intents reach the log in creation order. An intent holds the AIL
   tail until its done item is checkpointed. `buf_inval` logs cancel items for freed tree blocks;
   `log_inode_fork` logs the data fork extent list (ILOG_DEXT) until the inode is home.
+- Review fixes (lane xfsalloc2, review `orch/designs/xfsalloc-review.md`): MF1 busy extents: `free_now` marks the
+  freed range busy (per transaction, moved to the log at commit, cleared when `log_force` made a checkpoint
+  durable); `pick` trims busy blocks off the candidate record, the AGFL refill skips them, and when that leaves
+  nothing and committed frees are not durable yet the log is forced and the pick retried. MF2: after the intents'
+  commit any error in the work shuts the log down (no unmount record, recovery replays the intents);
+  `unmount`/`cover` refuse while an intent is in the AIL; the free path tolerates a short AGFL (`agfl_fix_soft`,
+  refilled from the freed blocks afterwards); `XLog::fault_trans_alloc` is the test hook. MF3: RUI flag bits
+  ATTR_FORK 1<<31, BMBT 1<<30, UNWRITTEN 1<<29 (host test against `/usr/include/xfs/xfs_log_format.h`). SF1 keys
+  (checked with `xfs_db` on a Linux-made rmapbt: keys keep attrfork/bmbtblock, low and high). SF2 the work runs in
+  transactions of `Dfops::batch` (6) extents, each logging the done items of the intents it replaces and new
+  intents for the rest (relog), and a commit that logs more than its reservation shuts down. SF3 `Txn` has a `Drop`
+  that poisons the log (shutdown at the next call). SF4 an exact request only tries its preferred AG. SF5
+  `alloc_vextent` answers None without dirtying the transaction when nothing fits, and skips an AG whose free
+  space cannot even refill the AGFL. S5 `verify_home` checks AGF/AGFL/btree blocks (magic, level, numrecs, blkno,
+  CRC) before a home write.
 - `lib/xfs-log/tests/alloc.rs` (needs `XFS_TEST_IMG`; works on xs and xa), `lib/xfs-core/tests/allocfmt.rs`.
 - `allocimg.sh`: the `xa` image: 512 MiB, **1 KiB blocks** (bnobt leaf 121 records, rmapbt leaf 40: a few hundred
   extents split every tree), agcount 4, 240 empty files made through a loop mount of the image file.
@@ -136,7 +151,18 @@ whether a device has a volatile cache at all.
   - ours == linux on the extent lists; our view of the Linux-recovered image (`xfsalloc freesp`: structural
     checks, bnobt == cntbt, counters vs records, rmap vs AGFL/free space) equals `xfs_db agf` counters and
     `xfs_db freesp -a N -s` (xfs_db counts each AGFL block as a free extent of 1 block: ours + flcount).
-  Scenarios: evenly spaced crash points of two seeds, `frag` (fill only: deepest trees at the crash), `tiny` (4096
+  Scenarios of lane xfsalloc2 (each failed on cba970f8): `data`, `busy`, `datameta` write a pattern per (inode,
+  file block, generation) into every new extent through the device with no flush and compare the file CONTENT of the
+  recovered image with the model (`busy` strictly alternates free and reallocate-by-size; `datameta` allocates after
+  the drain, when the AGFL returns merged tree blocks; crash points right after the data writes, mode 0/1);
+  `enospc` fills AG 0 to zero free blocks and then frees a middle block and allocates one block 160 times (leaf
+  splits with no free space: the free must work); `fault` makes `trans_alloc` fail right after the intents of a
+  free are durable (the fs must shut down, the unmount must be refused, recovery finishes the free; a clean
+  log leaves the extent neither free nor mapped: `xfs_repair -n` fails); `flags` on image `xf` (no parent pointers,
+  so files have no attribute fork): unwritten extents of real files, attr-fork and bmbt-block rmap mappings owned
+  by unused inodes (freed again by the end; repair is only required at the end state), the mappings of
+  the Linux-recovered image must equal the model. Env `NEWSCEN`, `NEW_K`, `DATA_K` select them.
+  Older scenarios: evenly spaced crash points of two seeds, `frag` (fill only: deepest trees at the crash), `tiny` (4096
   log blocks: the AIL is pushed constantly). Clean-unmount seeds: Linux mounts without replay,
   `xfs_repair -n` clean, freesp equal.
 - Crash model change this lane needed (`tests/common/sim.rs` `crash_image_unit`): writes outside the log tear in

@@ -155,3 +155,30 @@ fn intents_and_cancel_items_reach_the_log() {
     // the AIL holds no intent (the log can be covered and unmounted)
     xl.unmount().unwrap();
 }
+
+
+
+/// The flag bits against the on-disk format header (a reference only), when it is installed.
+#[test]
+fn rui_flag_bits_match_the_format_header() {
+    assert_eq!((RUI_ATTR_FORK, RUI_BMBT, RUI_UNWRITTEN), (0x8000_0000, 0x4000_0000, 0x2000_0000));
+    assert_eq!((RUI_MAP, RUI_UNMAP, RUI_ALLOC, RUI_FREE), (1, 3, 7, 8));
+    if let Ok(h) = std::fs::read_to_string("/usr/include/xfs/xfs_log_format.h") {
+        let val = |name: &str| -> u32 {
+            let l = h.lines().find(|l| l.starts_with(&format!("#define {}", name))).unwrap_or_else(|| panic!("{}", name));
+            let rest = l.split_whitespace().skip(2).collect::<Vec<_>>().join(" ").replace(['(', ')', 'U'], "");
+            match rest.split_once("<<") {
+                Some((x, y)) => x.trim().parse::<u32>().unwrap() << y.trim().parse::<u32>().unwrap(),
+                None => rest.trim().parse().unwrap(),
+            }
+        };
+        assert_eq!(val("XFS_RMAP_EXTENT_ATTR_FORK"), RUI_ATTR_FORK);
+        assert_eq!(val("XFS_RMAP_EXTENT_BMBT_BLOCK"), RUI_BMBT);
+        assert_eq!(val("XFS_RMAP_EXTENT_UNWRITTEN"), RUI_UNWRITTEN);
+        assert_eq!(val("XFS_RMAP_EXTENT_MAP"), RUI_MAP);
+        assert_eq!(val("XFS_RMAP_EXTENT_UNMAP"), RUI_UNMAP);
+        assert_eq!(val("XFS_RMAP_EXTENT_ALLOC"), RUI_ALLOC);
+        assert_eq!(val("XFS_RMAP_EXTENT_FREE"), RUI_FREE);
+    }
+}
+

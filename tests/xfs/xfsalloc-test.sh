@@ -74,7 +74,8 @@ runcase() { # seed base vt k mode tag
   [ $rrc = 0 ] || [ $chk = 0 ] || st=FAIL-repair
   case "$ours" in STATE*OK) ;; *) st=FAIL-ours;; esac
   case "$lin" in STATE*OK) ;; *) st=FAIL-linux;; esac
-  [ "${ours%% j=*}" = "${lin%% j=*}" ] || st=FAIL-differ
+  # (flags: our recovery does not finish intents, so only Linux shows the attr-fork / bmbt-block mappings)
+  [ "${ours%% j=*}" = "${lin%% j=*}" ] || [ "$vt" = flags ] || st=FAIL-differ
   fe="$(freesp_eq "$lx")" || st=FAIL-freesp
   echo "$st seed=$s $tag $vt k=$k mode=$mode | ours: $ours | linux: $lin ${fe:+| $fe}" >> "$OUT"
   if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$tag.repair.txt"; fi

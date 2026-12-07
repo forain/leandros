@@ -31,9 +31,9 @@ pub const RUI_MAP: u32 = 1;
 pub const RUI_UNMAP: u32 = 3;
 pub const RUI_ALLOC: u32 = 7;
 pub const RUI_FREE: u32 = 8;
-pub const RUI_ATTR_FORK: u32 = 0x1000_0000;
-pub const RUI_BMBT: u32 = 0x2000_0000;
-pub const RUI_UNWRITTEN: u32 = 0x4000_0000;
+pub const RUI_ATTR_FORK: u32 = 1 << 31;
+pub const RUI_BMBT: u32 = 1 << 30;
+pub const RUI_UNWRITTEN: u32 = 1 << 29;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmapOp {
@@ -59,11 +59,13 @@ pub struct Dfops {
     pub force_after_intents: bool,
     /// Log reservation (payload bytes) of the rolled transactions.
     pub roll_bytes: u32,
+    /// Extents one work transaction finishes (the rest is carried by new intents).
+    pub batch: usize,
 }
 
 impl Default for Dfops {
     fn default() -> Self {
-        Dfops { frees: Vec::new(), rmaps: Vec::new(), force_after_intents: false, roll_bytes: 65536 }
+        Dfops { frees: Vec::new(), rmaps: Vec::new(), force_after_intents: false, roll_bytes: 65536, batch: 6 }
     }
 }
 
@@ -146,9 +148,39 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(())
     }
 
-    /// Run every queued operation to completion: intents in the running transaction, the work and
-    /// the done items in the transaction it rolls into. The running transaction at return is the
-    /// one holding the last done items, still open for the caller's remaining changes.
+    fn log_rui(&mut self, rmaps: &[RmapWork]) -> u64 {
+        let id = self.xl.new_intent_id();
+        let r = self.rui_region(LI_RUI, id, rmaps);
+        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
+        id
+    }
+
+    fn log_efi(&mut self, frees: &[Extent]) -> u64 {
+        let id = self.xl.new_intent_id();
+        let r = self.ext_region(LI_EFI, id, frees);
+        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
+        id
+    }
+
+    /// A short AGFL is tolerated here: work that frees space must not fail because the AG is out
+    /// of it; the freed blocks refill the AGFL afterwards.
+    fn agfl_fix_soft(&mut self, agno: u32) -> Result<()> {
+        match self.agfl_fix(agno) {
+            Err(LogError::NoSpace) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Run every queued operation to completion. The intents are logged in the running
+    /// transaction, which is committed (the roll); the work then runs in fresh transactions, at
+    /// most `batch` extents each, rmap changes before frees. Each work transaction logs the done
+    /// items of the intents it finishes or replaces, and a new intent for what remains (the
+    /// relog: only the newest intents pin the log tail, and recovery of any crash point finishes
+    /// all of the rest). The running transaction at return is the last work transaction, still
+    /// open for the caller's remaining changes.
+    ///
+    /// Once the intents are committed an error cannot be undone: the filesystem is shut down, so
+    /// that no clean unmount record hides them from recovery.
     pub fn finish(&mut self, d: &mut Dfops) -> Result<()> {
         if d.is_empty() {
             return Ok(());
@@ -159,42 +191,71 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         rmaps.sort_by_key(|r| (r.e.agno, r.e.agbno));
         // the RUI first: recovery finishes the unfinished intents in log order, and the
         // reverse-mapping change must precede the free-space change (see the module comment)
-        let rui = if rmaps.is_empty() { None } else { Some(self.xl.new_intent_id()) };
-        let efi = if frees.is_empty() { None } else { Some(self.xl.new_intent_id()) };
-        if let Some(id) = rui {
-            let r = self.rui_region(LI_RUI, id, &rmaps);
-            self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
+        let rui = if rmaps.is_empty() { None } else { Some(self.log_rui(&rmaps)) };
+        let efi = if frees.is_empty() { None } else { Some(self.log_efi(&frees)) };
+        let old = core::mem::replace(self.tp, Txn::null());
+        self.xl.trans_commit(old)?;
+        let r = self.work(d, rmaps, frees, rui, efi);
+        match r {
+            Err(LogError::Shutdown(w)) => Err(LogError::Shutdown(w)),
+            Err(_) => Err(self.xl.shutdown("deferred work failed after its intents were committed")),
+            Ok(()) => Ok(()),
         }
-        if let Some(id) = efi {
-            let r = self.ext_region(LI_EFI, id, &frees);
-            self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
+    }
+
+    fn work(&mut self, d: &Dfops, mut rmaps: Vec<RmapWork>, mut frees: Vec<Extent>, mut rui: Option<u64>, mut efi: Option<u64>) -> Result<()> {
+        if d.force_after_intents {
+            self.xl.log_force()?;
         }
-        self.roll(d.force_after_intents, d.roll_bytes)?;
-        if let Some(id) = rui {
-            for r in &rmaps {
-                self.xl.lock_ag(self.tp, r.e.agno)?;
-                self.agfl_fix(r.e.agno)?;
-                match r.op {
-                    RmapOp::Map => self.rmap_map(r.e.agno, r.e.agbno, r.e.len, r.owner, r.off)?,
-                    RmapOp::Unmap => self.rmap_unmap(r.e.agno, r.e.agbno, r.e.len, r.owner, r.off)?,
+        let n = d.batch.max(1);
+        *self.tp = self.xl.trans_alloc(d.roll_bytes)?;
+        loop {
+            let efi_list = frees.clone();
+            if !rmaps.is_empty() {
+                let k = n.min(rmaps.len());
+                for r in rmaps.drain(..k).collect::<Vec<_>>() {
+                    self.xl.lock_ag(self.tp, r.e.agno)?;
+                    self.agfl_fix_soft(r.e.agno)?;
+                    match r.op {
+                        RmapOp::Map => self.rmap_map(r.e.agno, r.e.agbno, r.e.len, r.owner, r.off)?,
+                        RmapOp::Unmap => self.rmap_unmap(r.e.agno, r.e.agbno, r.e.len, r.owner, r.off)?,
+                    }
+                }
+            } else {
+                let k = n.min(frees.len());
+                for e in frees.drain(..k).collect::<Vec<_>>() {
+                    self.xl.lock_ag(self.tp, e.agno)?;
+                    self.agfl_fix_soft(e.agno)?;
+                    self.free_now(e.agno, e.agbno, e.len)?;
+                    // the freed blocks make up for a short AGFL
+                    self.agfl_fix_soft(e.agno)?;
                 }
             }
-            let mut v = Vec::with_capacity(16);
-            v.extend_from_slice(&LI_RUD.to_le_bytes());
-            v.extend_from_slice(&1u16.to_le_bytes());
-            v.extend_from_slice(&0u32.to_le_bytes());
-            v.extend_from_slice(&id.to_le_bytes());
-            self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
-        }
-        if let Some(id) = efi {
-            for e in &frees {
-                self.xl.lock_ag(self.tp, e.agno)?;
-                self.agfl_fix(e.agno)?;
-                self.free_now(e.agno, e.agbno, e.len)?;
+            // done items for the intents this transaction replaces, new intents for the rest
+            let (old_rui, old_efi) = (rui.take(), efi.take());
+            if !rmaps.is_empty() {
+                rui = Some(self.log_rui(&rmaps));
             }
-            let r = self.ext_region(LI_EFD, id, &frees);
-            self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![r]);
+            if !frees.is_empty() {
+                efi = Some(self.log_efi(&frees));
+            }
+            if let Some(id) = old_rui {
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(&LI_RUD.to_le_bytes());
+                v.extend_from_slice(&1u16.to_le_bytes());
+                v.extend_from_slice(&0u32.to_le_bytes());
+                v.extend_from_slice(&id.to_le_bytes());
+                self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+            }
+            if let Some(id) = old_efi {
+                // the done item names the extents of the intent it closes
+                let v = self.ext_region(LI_EFD, id, &efi_list);
+                self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+            }
+            if rmaps.is_empty() && frees.is_empty() {
+                return Ok(());
+            }
+            self.roll(false, d.roll_bytes)?;
         }
-        Ok(())
     }
 }

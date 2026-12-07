@@ -32,9 +32,12 @@ use crate::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::rc::Rc;
+use core::cell::Cell;
 use xfs_core::crc::{cksum, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
-use xfs_core::ag::{AGF_MAGIC, AGI_MAGIC};
+use xfs_core::ag::{AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC};
+use xfs_core::allocfmt::{Tree, H_BLKNO, H_LEVEL, H_NUMRECS};
 use xfs_core::sb::{Superblock, SB_MAGIC};
 use xfs_core::util::{be32, be64};
 
@@ -127,7 +130,30 @@ pub struct Txn {
     invals: BTreeSet<u64>,
     /// AGs whose AGF lock this transaction holds.
     ag_locked: BTreeSet<u32>,
+    /// Extents this transaction freed: busy until a checkpoint holding the free is durable.
+    busy: Vec<BusyExt>,
+    /// Shared with the log: set when the transaction is dropped without commit or cancel.
+    poison: Option<Rc<Cell<bool>>>,
     done: bool,
+}
+
+/// A freed extent whose free is not durable yet: it must not be handed out again for file data
+/// (the data could overwrite a file that a crash brings back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyExt {
+    pub agno: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Drop for Txn {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Some(p) = &self.poison {
+                p.set(true);
+            }
+        }
+    }
 }
 
 impl Txn {
@@ -142,6 +168,8 @@ impl Txn {
             forks: BTreeSet::new(),
             invals: BTreeSet::new(),
             ag_locked: BTreeSet::new(),
+            busy: Vec::new(),
+            poison: None,
             done: true,
         }
     }
@@ -187,6 +215,9 @@ pub struct XLog<D: LogDev> {
     intent_seq: u64,
     /// AGF locks (agno): at most one open transaction holds an AG.
     ag_locks: BTreeSet<u32>,
+    /// Extents freed by committed transactions, not yet durable (cleared by `log_force`).
+    busy: Vec<BusyExt>,
+    poison: Rc<Cell<bool>>,
     /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
     pub fault_trans_alloc: Option<u32>,
     bufs: BTreeMap<u64, Buf>,
@@ -303,6 +334,8 @@ impl<D: LogDev> XLog<D> {
             held: BTreeMap::new(),
             intent_seq: 0,
             ag_locks: BTreeSet::new(),
+            busy: Vec::new(),
+            poison: Rc::new(Cell::new(false)),
             fault_trans_alloc: None,
             fork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
@@ -341,7 +374,11 @@ impl<D: LogDev> XLog<D> {
         self.shut = true;
         LogError::Shutdown(why)
     }
-    fn check(&self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
+        if self.poison.get() {
+            self.shut = true;
+            return Err(LogError::Shutdown("transaction dropped without commit or cancel"));
+        }
         if self.shut {
             return Err(LogError::Shutdown("already shut down"));
         }
@@ -414,6 +451,7 @@ impl<D: LogDev> XLog<D> {
                 self.reserved_bb += need;
                 let mut t = Txn::null();
                 t.res_bb = need;
+                t.poison = Some(self.poison.clone());
                 t.done = false;
                 return Ok(t);
             }
@@ -426,6 +464,32 @@ impl<D: LogDev> XLog<D> {
             }
         }
         Err(LogError::LogFull)
+    }
+
+    // ---- busy extents ----
+
+    /// Note that `tp` freed `len` blocks at `start`: they stay busy until a checkpoint holding the
+    /// free is durable.
+    pub fn busy_add(&mut self, tp: &mut Txn, agno: u32, start: u32, len: u32) {
+        tp.busy.push(BusyExt { agno, start, len });
+    }
+
+    /// Busy ranges (start, end) of an AG, sorted: this transaction's and the committed ones.
+    pub fn busy_ranges(&self, tp: &Txn, agno: u32) -> Vec<(u32, u32)> {
+        let mut v: Vec<(u32, u32)> =
+            self.busy.iter().chain(tp.busy.iter()).filter(|b| b.agno == agno).map(|b| (b.start, b.start + b.len)).collect();
+        v.sort();
+        v
+    }
+
+    /// Whether committed transactions left busy extents in the AG (a log force clears them).
+    pub fn has_committed_busy(&self, agno: u32) -> bool {
+        self.busy.iter().any(|b| b.agno == agno)
+    }
+
+    /// Extents freed and not yet durable, all AGs (tests).
+    pub fn busy_len(&self) -> usize {
+        self.busy.len()
     }
 
     // ---- buffer cache ----
@@ -731,6 +795,8 @@ impl<D: LogDev> XLog<D> {
         self.check()?;
         tp.done = true;
         self.reserved_bb -= tp.res_bb;
+        let cil_before = self.cil_bytes;
+        self.busy.append(&mut tp.busy);
         for (daddr, ranges) in core::mem::take(&mut tp.bufs) {
             let b = self.bufs.get_mut(&daddr).unwrap();
             for (off, len) in ranges {
@@ -755,6 +821,11 @@ impl<D: LogDev> XLog<D> {
         }
         self.release(&mut tp);
         self.stats.commits += 1;
+        // the reservation is a promise: a transaction that logged more than it reserved could
+        // squeeze the log out of space for the unmount record
+        if self.cil_bytes.saturating_sub(cil_before) as u64 > tp.res_bb * BB as u64 {
+            return Err(self.shutdown("transaction exceeded its log reservation"));
+        }
         if self.cil_bytes as u64 > self.space_limit_bb as u64 * BB as u64 / 8 {
             self.log_force()?;
         }
@@ -883,6 +954,7 @@ impl<D: LogDev> XLog<D> {
     pub fn log_force(&mut self) -> Result<()> {
         self.check()?;
         if self.cil.is_empty() {
+            self.busy.clear();
             return Ok(());
         }
         let cil = core::mem::take(&mut self.cil);
@@ -921,6 +993,9 @@ impl<D: LogDev> XLog<D> {
             }
         }
         self.stats.checkpoints += 1;
+        // the checkpoint is durable (its last record is FUA, the first flushed): every free
+        // committed before it can be handed out again
+        self.busy.clear();
         let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
         for (k, _) in cil {
             if matches!(k, Key::Done(_)) {
@@ -942,15 +1017,35 @@ impl<D: LogDev> XLog<D> {
     // ---- AIL ----
 
     /// Verifier run before a buffer goes home: false = refuse (shutdown, nothing written).
-    fn verify_home(&self, b: &Buf) -> bool {
+    fn verify_home(&self, daddr: u64, b: &Buf) -> bool {
         match b.flags >> BLF_TYPE_SHIFT {
             BLFT_SB => be32(&b.data, 0) == SB_MAGIC,
             BLFT_DINO => {
                 let isz = self.sb.inodesize as usize;
                 b.data.chunks(isz).all(|i| i.len() == isz && be16(i, 0) == DINODE_MAGIC)
             }
+            BLFT_AGF => be32(&b.data, 0) == AGF_MAGIC && be32(&b.data, 4) == 1 && self.crc_ok(b),
+            BLFT_AGFL => be32(&b.data, 0) == AGFL_MAGIC && self.crc_ok(b),
+            BLFT_BTREE => {
+                let d = &b.data;
+                let m = be32(d, 0);
+                let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
+                let t = match t {
+                    Some(t) => t,
+                    // a file's extent btree block (long format header): magic and CRC only
+                    None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(b),
+                };
+                let bs = self.sb.blocksize as usize;
+                let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
+                let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
+                lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b)
+            }
             _ => true,
         }
+    }
+
+    fn crc_ok(&self, b: &Buf) -> bool {
+        crc_off(&b.data).map_or(true, |o| xfs_core::crc::verify_cksum(&b.data, o))
     }
 
     /// An item may go home when no running transaction holds it and the CIL does not carry a
@@ -1017,7 +1112,7 @@ impl<D: LogDev> XLog<D> {
                 }
             }
             let b = &self.bufs[&daddr];
-            if !self.verify_home(b) {
+            if !self.verify_home(daddr, b) {
                 return Err(self.shutdown("buffer failed verification before home write"));
             }
             let r = self.dev.write(daddr, &b.data, false, false);
@@ -1064,6 +1159,7 @@ impl<D: LogDev> XLog<D> {
     pub fn cover(&mut self) -> Result<()> {
         self.check()?;
         self.log_force()?;
+        self.refuse_intents()?;
         self.ail_push_all()?;
         for _ in 0..2 {
             let mut tp = self.trans_alloc(512)?;
@@ -1074,6 +1170,14 @@ impl<D: LogDev> XLog<D> {
             self.ail_push_all()?;
         }
         self.stats.covers += 1;
+        Ok(())
+    }
+
+    /// An intent without its done item must reach recovery: a clean log would hide it.
+    fn refuse_intents(&mut self) -> Result<()> {
+        if self.ail.keys().any(|k| matches!(k, Key::Intent(_))) || self.cil.keys().any(|k| matches!(k, Key::Intent(_))) {
+            return Err(self.shutdown("unfinished intents at unmount"));
+        }
         Ok(())
     }
 
@@ -1127,6 +1231,7 @@ impl<D: LogDev> XLog<D> {
             return Err(LogError::Corrupt("unmount with open transactions"));
         }
         self.log_force()?;
+        self.refuse_intents()?;
         self.ail_push_all()?;
         self.sync_sb_counters()?;
         self.cover()?;
