@@ -56,18 +56,22 @@ The shipped defconfigs are in [configs/](../../configs) (`x86_64`, `aarch64`, `x
 
 Always build release targets. Debug builds hang or crash early in boot — they need far larger kernel stacks than the release profile, and their symbols desynchronise from the running image. Nothing in the scripts produces or tests a debug kernel, and no result obtained on one should be trusted.
 
-## Container-staged ports
+## Alpine packages and container-staged ports
 
-Firefox, the xdg-desktop-portal frontend and PipeWire/WirePlumber are repackaged from Alpine's prebuilt packages inside a container of the target architecture (Firefox is about 290 MB of image content). The Alpine release is read from one place, the first line of `ports/alpine/toolchain.lock` (via `scripts/lib/alpine-release.sh`), and the per-architecture `ports/alpine/<arch>.lock` files pin every resolved package; the image currently tracks Alpine's rolling `edge`, and `scripts/alpine-lock.py refresh` re-resolves it, so every port follows one bump. Every staging step goes through one retrying helper that keeps per-attempt logs and reports the real error. The first staging takes minutes, because the foreign architecture runs under emulation; afterwards a port is skipped while its `ports/<name>/out/<arch>/.stamp` is newer than the port's scripts.
+Most third-party userland is **vanilla Alpine packages**: Firefox and its closure, git, ripgrep, PipeWire/WirePlumber, FFmpeg, podman and about 150 others. They are not built or repackaged in a container: `ports/alpine/<arch>.lock` pins every resolved package (version and sha256) and `scripts/mkfs-f2fs-populated.py` installs the locked `.apk` files straight into the image on the host, with real `/lib/apk/db` records ([ports.md](../userland/ports.md#how-ports-are-built)). `scripts/alpine-lock.py refresh` re-resolves the lock against Alpine's index (the first line of `ports/alpine/toolchain.lock` names the release; the image tracks the rolling `edge`) and `fetch` fills the cache in `~/.cache/leandros/apk` (`LEANDROS_APK_CACHE`), so a build with a warm cache is offline. Packages with LeandrOS patches come from the public `leandros` repository, [forain/leandros-apk](https://github.com/forain/leandros-apk), whose index is signature-checked against `ports/apk/keys`; `LEANDROS_APK_URL` points a build at a `file://` mirror. A few ports still stage through a container of the target architecture (the portal frontend, PipeWire's session pieces, GStreamer's PipeWire plugin and similar); every such step goes through one retrying helper that keeps per-attempt logs and reports the real error, the first run takes minutes because the foreign architecture runs under emulation, and afterwards a port is skipped while its `ports/<name>/out/<arch>/.stamp` is newer than the port's scripts.
 
 When no container tool answers within `LEANDROS_CT_TIMEOUT` seconds (default 20), or the staging run fails, the build reuses a previously packaged tree: this worktree's `ports/<name>/out/<arch>`, then the main checkout's, then `$LEANDROS_ARTIFACTS/<name>-out/<arch>`. With none of those it stops loudly — an image silently missing its audio stack or portal is worse than a clear error.
 
 | Variable | Effect |
 |---|---|
-| `LEANDROS_SKIP_FIREFOX=1`, `LEANDROS_SKIP_PORTAL=1`, `LEANDROS_SKIP_PIPEWIRE=1` | Build an image without that component |
-| `LEANDROS_FIREFOX_REBUILD=1`, `LEANDROS_PORTAL_REBUILD=1`, `LEANDROS_PIPEWIRE_REBUILD=1` | Force the container run even when up to date |
+| `LEANDROS_SKIP_PORTAL=1`, `LEANDROS_SKIP_PIPEWIRE=1` | Build an image without that component |
+| `LEANDROS_PORTAL_REBUILD=1`, `LEANDROS_PIPEWIRE_REBUILD=1` | Force the container run even when up to date |
 | `LEANDROS_PORTAL_BACKEND=<file>` | Use a prebuilt `xdg-desktop-portal-cosmic` on machines that cannot cross-build it |
 | `LEANDROS_CT_TIMEOUT=<s>` | Container probe timeout |
+| `--kconfig NAME` (repeatable), `LEANDROS_KCONFIG="NAME ..."` | Append `configs/NAME.config` to the kernel config after the defconfig and `.config`: test variants such as `kvm` (`CONFIG_KVM=y`); release builds never pass it. The farm's `RG_KCFG=<name>` does this ([workflow](../development/workflow.md#locks-the-regress-farm-and-lane-discipline)) |
+| `LEANDROS_APK_URL`, `LEANDROS_APK_MIRROR`, `LEANDROS_APK_CACHE` | Where the `leandros` APK repository is read from (default the public one, or a `file://` mirror), where `alpine-lock.py mirror` writes one, and the `.apk` cache |
+| `LEANDROS_F2FS_SIZE_MIB=<n>`, `LEANDROS_OVERLAY=<json>` | Force the exact root image size (a partition-sized image, as the Pi's 16 GiB root) and carry device-specific files into a fresh root |
+| `KMOD_ONLY=1` | Rebuild only the loadable modules; a kernel compile error still fails the build (`scripts/test-build-kernel-error.sh` injects one and checks the exit code) |
 | `LEANDROS_BRUSH_DIR` | Build brush from another checkout |
 | `LEANDROS_BRUSH_UNCHECKED=1` | Build an off-pin brush (local brush development) |
 | `RPI5_USBROOT=1` (with `--rpi5`) | Build the Pi 5 profile without the SD driver (`configs/rpi5_usbroot_defconfig`) for a USB-stick root; the kernel tag gets a `-usbroot` suffix |
