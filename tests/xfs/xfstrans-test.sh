@@ -20,10 +20,12 @@ host="$(rustc -vV | sed -n 's/^host: //p')"
 T="$XFS_HERE/../../target/$host/release/examples"
 [ -f "$XFS_IMG_DIR/xs.img" ] && ( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$XFS_IMG_DIR/xs.img" cargo test -p xfs-log --release --target "$host" -q 2>&1 | grep -E 'test result|FAILED|panicked' | sort | uniq -c ) 
 export T W OUT XFS_HERE XFS_IMG_DIR
-xs="$XFS_IMG_DIR/xs.img"; [ -f "$xs" ] || "$XFS_HERE/mkimg.sh" xs "$xs" >/dev/null
+xs0="$XFS_IMG_DIR/xs.img"; [ -f "$xs0" ] || "$XFS_HERE/mkimg.sh" xs "$xs0" >/dev/null
+# the crash base is a private copy in the Linux-normalised state (see xfs_normalize_img in lib.sh)
+xs="$W/xs.base.img"; cp --sparse=always "$xs0" "$xs"; xfs_normalize_img "$xs" "$W"
 
 # the wrap base: log formatted clean at cycle 7, 12 blocks before the end (a record straddles the wrap)
-wb="$W/wrapbase.img"
+wb="$W/wrapbase.img"; rm -f "$wb"   # always derived from the normalised base
 if [ ! -f "$wb" ]; then
   cp --sparse=always "$xs" "$wb"
   nlog=$(xfs_db -r -c 'sb 0' -c 'p logblocks' -c 'p blocksize' "$wb" | awk '/logblocks/{l=$3}/blocksize/{b=$3}END{print l*b/512}')
