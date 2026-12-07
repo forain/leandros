@@ -92,6 +92,8 @@ pub trait LogDev: BlockDev {
     fn write(&mut self, daddr: u64, data: &[u8], preflush: bool, fua: bool) -> Result<()>;
     /// Cache flush: every earlier write is durable when it returns.
     fn flush(&mut self) -> Result<()>;
+    /// Test hook: the caller just issued the data writes of a new extent (no-op for devices).
+    fn mark(&mut self) {}
 }
 
 /// What a log item is attached to.
@@ -704,11 +706,23 @@ impl<D: LogDev> XLog<D> {
         Ok(&mut self.inodes.get_mut(&ino).unwrap()[..])
     }
 
+    /// The inode as the cache sees it now (a copy of its disk-form bytes), without holding it.
+    pub fn inode_view(&self, ino: u64) -> Result<Vec<u8>> {
+        if let Some(i) = self.inodes.get(&ino) {
+            return Ok(i.clone());
+        }
+        let (daddr, len, off) = self.inode_cluster(ino);
+        let mut b = vec![0u8; len as usize * BB];
+        self.read_cached(daddr, &mut b)?;
+        let isz = self.sb.inodesize as usize;
+        Ok(b[off as usize..off as usize + isz].to_vec())
+    }
+
     /// Like `log_inode`, and also log the data fork's extent list (format must be extents).
     pub fn log_inode_fork(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
         self.log_inode(tp, ino)?;
-        if self.inodes[&ino][5] != 2 {
-            return Err(LogError::Unsupported("fork logging needs the extents format"));
+        if self.inodes[&ino][5] != 2 && self.inodes[&ino][5] != 3 {
+            return Err(LogError::Unsupported("fork logging needs the extents or btree format"));
         }
         tp.forks.insert(ino);
         self.fork_dirty.insert(ino);
@@ -883,6 +897,28 @@ impl<D: LogDev> XLog<D> {
         disk_core_to_log(ip, &mut core);
         let nr64 = be64(ip, 120) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
         let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
+        if fork && ip[5] == 3 {
+            // btree format: the root is logged as an in-core block (long-format header with null
+            // sibling/block fields, then the keys and pointers packed for the record count)
+            let forkoff = ip[82] as usize;
+            let dsize = if forkoff != 0 { forkoff * 8 } else { ip.len() - DINODE_CORE_SIZE };
+            let fk = &ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsize];
+            let (lvl, nr) = (be16(fk, 0), be16(fk, 2) as usize);
+            let maxr = (dsize - 4) / 16;
+            let mut fb = vec![0u8; 72 + nr * 16];
+            fb[0..4].copy_from_slice(&xfs_core::btree::MAGIC_BMBT.to_be_bytes());
+            fb[4..6].copy_from_slice(&lvl.to_be_bytes());
+            fb[6..8].copy_from_slice(&(nr as u16).to_be_bytes());
+            fb[8..32].fill(0xff);
+            fb[40..56].copy_from_slice(&self.sb.block_uuid());
+            fb[56..64].copy_from_slice(&ino.to_be_bytes());
+            fb[72..72 + nr * 8].copy_from_slice(&fk[4..4 + nr * 8]);
+            fb[72 + nr * 8..].copy_from_slice(&fk[4 + maxr * 8..4 + maxr * 8 + nr * 8]);
+            f[2..4].copy_from_slice(&3u16.to_le_bytes());
+            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DBROOT).to_le_bytes());
+            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
+            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+        }
         if fork && n > 0 {
             let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec();
             f[2..4].copy_from_slice(&3u16.to_le_bytes());

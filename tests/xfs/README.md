@@ -221,3 +221,61 @@ exists to finish them. Unlinked-inode lists are not processed (those inodes are 
 - Observed with tracefs on Linux (oracle only): the cluster buffer is `spino_align` blocks with sparse inodes; replay order
   per transaction is ICREATE, plain bufs, inode items, inode bufs (unlinked pointers only); the AGI verifier refuses unlinked
   entries below the first chunk, so no chunk is placed in the first chunk span of an AG.
+## File data path: bmap, writeback, truncate/punch/fallocate (lane xfsbmap)
+- `lib/xfs-log/src/bmap.rs`: the data fork in core (`Fork`: sorted extents merged when file and disk continue with equal
+  state), `load`/`store` (extents format while the list fits the inode's fork, else an inode-rooted bmbt: leaf blocks
+  filled evenly, levels added until the root fits, siblings relinked, blocks reused in order, surplus blocks freed, only
+  blocks whose bytes changed are logged, both directions of the conversion), `alloc_range` (holes -> new blocks,
+  unwritten or written, exact-continuation first), `unmap_range` (EFI + RUI queued), `convert_range` (unwritten <->
+  written: the fork and the rmap record's flag in one transaction, no intent). bmbt blocks: rmap owner = inode, offset 0,
+  BMBT flag, direct in the transaction (an RUI cannot carry the flag); a freed one gets a cancel item.
+- Inode logging: a btree-format fork is logged as ILOG_DBROOT, the root as an in-core block (72-byte long-format header
+  with null siblings/blkno, then keys and pointers packed for the record count; observed in a Linux log with `xfs_logprint`
+  and the raw log bytes); our replay turns it back into the inode's root layout (keys/pointers spaced for the fork
+  capacity). `XLog::inode_view` reads an inode without holding it.
+- Intents BUI/BUD (`defer.rs`: `Dfops::bui`, `BuiWork`): one BUI per extent (type MAP 1 / UNMAP 2, flag 1<<30 unwritten),
+  logged before the RUI/EFI of the chain; the work transaction edits the fork, queues the RUI for the rmap change the
+  mapping change implies (Linux's recovery does the same), logs the BUD and the new RUI; a fork whose tree shrinks logs
+  an EFI for its freed blocks in that transaction. A BUI never frees blocks (Linux finishes it as a remap), so an unmap
+  is paired with an EFI when blocks must go, and a MAP/UNMAP pair moves a block between files with no allocation.
+  `Files::move_bui` (crash-matrix scenario `bui`, 28/28 and in the full run) works against Linux's recovery.
+  OPEN: `Files::punch_bui` (BUI unmap + EFI free) is refused by Linux's recovery in a few crash states (mount fails
+  "Structure needs cleaning", `log mount finish failed`; ~5 of 64 cases, always a crash right after the checkpoint with the
+  intents, e.g. `XFSBMAP_BUI=punch`). Cause not found (candidates: the unmap splitting an extent when the fork is at its
+  capacity, so Linux must convert to a btree inside the recovery transaction; the EFI/BUI pairing). truncate/punch do not
+  use it: they edit the fork in the transaction and queue EFI + RUI like Linux's own unmap path (matrix-proven).
+- `lib/xfs-log/src/file.rs` (`Files`): host page-cache model (a page is a block; sizes are block multiples, no partial
+  block to zero), `write`, `writeback`, `fsync`, `truncate`, `punch`, `fallocate`, snapshots after every committed chain.
+  **Ordering choice: allocate unwritten, write the data, convert + set di_size.** Writeback of a range without blocks is
+  (1) a chain that maps unwritten extents (alloc + bmap + rmap), (2) the data writes, (3) one transaction that converts the
+  range to written and sets di_size. The conversion is in the log only once its checkpoint is, and that checkpoint starts
+  with PREFLUSH, so the data is durable first; a crash before (3) leaves unwritten extents (zeros). Why not "write data,
+  then update the size": it protects only appends, but a hole inside the file, a range rewritten after punch or blocks
+  freed by another file are mapped as written over stale blocks the moment the mapping is logged; unwritten extents cover
+  every case with one rule (Linux's direct I/O path does the same). An in-place overwrite logs nothing: fsync = data, log
+  force (PREFLUSH), device flush. fsync checks its own intent (every user block mapped, written, inside di_size).
+  Shrinking: size first (one transaction), then the blocks; fallocate sets di_flags PREALLOC like Linux (without it Linux
+  trims blocks beyond EOF when it inactivates the inode, a mount of a crash image can do that: the checker leaves
+  unwritten extents beyond EOF of inodes without the flag out of both sides). Not done: ENOSPC reservations at write time,
+  partial-block writes/truncates (tail zeroing), reflink/CoW, data fork of attr-less non-regular files.
+- `examples/xfsbmap.rs` + `xfsbmap-test.sh [N] [JOBS] [SEED]` / `xfsbmap-test.sh broken`: the crash matrix on the xa image
+  (1 KiB blocks, 12 empty files, pattern per (inode, block, generation); data goes through the volatile-cache device model
+  with no flush). Scenarios: `mix`, `btree` (3 files, sparse blocks: extents <-> btree both ways), `deep` (1400 isolated
+  blocks: two-level tree, then punched), `unwr` (fallocate + writes into preallocation: unwritten -> written splits),
+  `stale` (fill, fsync, free, refill: reused blocks hold other files' data), `bui`. Crash points: evenly spaced and right
+  after the data writes of a new extent (before the conversion), modes 0/1/2. Per case: our replay and Linux's replay
+  (mount) give the extents + size of snapshot j >= acked; **every written extent's blocks hold a version of exactly that
+  (inode, block) written at that place (or, for a moved block, its pattern), never zeros, garbage or another file's
+  bytes** (`CONTENT-VIOLATION ino fb fsb holds ...` names what was found); `xfs_repair -n` clean; free space equals
+  `xfs_db`; what a Linux mount reads of each file equals our reader's view (cmp per file); clean-unmount cases mount without
+  replay. Full run (`xfsbmap-test.sh 12 4 1`): 396/396 (12 random + 384 scenario cases), clean unmount 12/12; with `punch_bui`
+  in `bui` it was 391/396 (the 5 refusals above).
+- Deliberately broken variants (`XFSBMAP_BREAK`, `xfsbmap-test.sh broken`; each failed its scenario first): `written`
+  (allocate written, data afterwards: stale/foreign content in written extents, 5/32 cases), `convfirst` (convert before the
+  data, a force between: 12/32), `noconv` (never convert: the fsync intent check fails), `noroot` (btree root not logged:
+  25/32), `normap` (no rmap for bmbt blocks: `xfs_repair -n` fails, 22/32), `nobud` (done item not logged: recovery repeats a
+  finished remap, 21/32).
+- Findings on the way: the logged root of a btree fork is the in-core block, not the inode layout; Linux trims unwritten
+  and written blocks beyond EOF of inodes without PREALLOC (state comparison must allow it, and a remap must extend the
+  destination's size); `read_cached` overlays cancelled buffers, so data must be read from the device (review SF8);
+  the harness' acks must claim only what a mid-step checkpoint can hold (the commits before the step).
