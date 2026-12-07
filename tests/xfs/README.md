@@ -322,3 +322,9 @@ replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block L
   SCENS="btree deep unwr stale bui mix multiag full" tests/xfs/xfsbmap-test.sh`. `tests/xfs/xfswrfix-break.sh` runs each break
   on its scenario and requires the expected error (and a pass unbroken). Big inode scenarios keep a hash per commit instead of
   the live sets (`snaph` lines of the manifest).
+- Results (2026-12-07): inode xa 192/192, inode xs 167/168, bmap xa 396/396, bmap xs 524/524. The one xs miss is `big-3-82545`
+  (mode 1): `xfs_log::recover` returns `BadRecord("magic")` on that torn log image while Linux replays it (log reader, lane xfsharden).
+  The per-AG metadata reserve Linux enforces at mount (about 3000 blocks on a 256 MiB 4 KiB AG; a `full` image with less free
+  space fails mount with EIO) is not accounted by the writer: a gate for the writable mount.
+- bmbt blocks in the rmapbt: adjacent records of one owner with the bmbt flag are merged (and split on partial unmap) without
+  a file offset; `xfs_repair -n` reports "Incorrect reverse-mapping ... len 2" otherwise.
