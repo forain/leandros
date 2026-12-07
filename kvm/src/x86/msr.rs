@@ -293,7 +293,8 @@ impl MsrFile {
                 if v & !PRED_CMD_IBPB != 0 { return Err(MsrErr::Gp); }
                 if v & PRED_CMD_IBPB != 0 { return Ok(Effect::Ibpb); }
             }
-            MSR_ARCH_CAPABILITIES if f.arch_cap => {
+            // Like Linux: userspace may always restore it (QEMU puts it from the feature list whatever CPUID says).
+            MSR_ARCH_CAPABILITIES if f.arch_cap || host_initiated => {
                 if !host_initiated || v & !ARCH_CAP_SUPPORTED != 0 { return Err(MsrErr::Gp); }
                 self.arch_cap = v;
             }

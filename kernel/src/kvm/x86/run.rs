@@ -130,6 +130,14 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 st.queue_exception(e.vector, if e.has_err { Some(e.err) } else { None });
                 return Flow::Resume;
             }
+            Outcome::Io(req) if req.write && vm.try_ioeventfd_bus(req.pio, req.addr, req.size as u32, req.data) => {
+                let cfg = st.walk_cfg(st.maxphys());
+                let mut mem = VmMem { vm, v };
+                let isio = |gpa: u64| is_mmio(vm, gpa);
+                let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
+                o = emul.resume(&mut regs, &mut env, 0);
+                continue;
+            }
             Outcome::Io(req) if !req.pio && apic_mmio(vm, st, req.addr) => {
                 let data = apic_mmio_access(vm, st, &req);
                 let cfg = st.walk_cfg(st.maxphys());
@@ -309,6 +317,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
             let t = (st.vmcb().control.int_ctl & int_ctl::V_TPR_MASK) as u8;
             apic::with(vm, v.id as usize, |l| if l.cr8() != t { l.set_cr8(t) });
         }
+        // EFER.LMA/LME follow the guest's CR0.PG/CR4 sequences in hardware: the shadow (walker, emulator mode, GET_SREGS) re-reads it.
+        st.efer = st.vmcb().save.efer & vmcb::EFER_VALID & !vmcb::EFER_SVME;
         let r = handle_exit(vm, v, st, run);
         if let Some(vec) = st.eoi_exit.take() {
             unsafe { exit_u8(run, 0, vec); set_exit(run, super::uapi::KVM_EXIT_IOAPIC_EOI); }
@@ -519,6 +529,7 @@ fn handle_io(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, i1:
     let port = (i1 >> 16) as u16;
     let size: u8 = if i1 & 0x10 != 0 { 1 } else if i1 & 0x20 != 0 { 2 } else { 4 };
     if string { return emulate(vm, v, st, run); }
+    if !is_in && vm.try_ioeventfd_bus(true, port as u64, size as u32, st.gpr(0) & (u64::MAX >> (64 - 8 * size as u32))) { st.vmcb().save.rip = i2; return Flow::Resume; }
     st.vmcb().save.rip = i2;
     unsafe {
         if !is_in {

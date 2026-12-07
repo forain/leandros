@@ -268,6 +268,8 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             Ok(_) => -EINVAL,
             Err(e) => e,
         },
+        // QEMU's kvmvapic hands the guest-patching TPR page over; TPR is synced through CR8/V_TPR, the page is not used.
+        KVM_SET_VAPIC_ADDR => if apic::on(&v.vm) { 0 } else { -EINVAL },
         KVM_NMI => { st.nmi_pending = (st.nmi_pending + 1).min(2); 0 }
         KVM_X86_SETUP_MCE => match rd::<u64>(arg) {
             Ok(c) => if st.msrs.setup_mce(c).is_ok() { st.mce_cap = c; 0 } else { -EINVAL },

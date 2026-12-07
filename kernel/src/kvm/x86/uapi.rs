@@ -29,6 +29,7 @@ pub const KVM_GET_VCPU_EVENTS: usize = 0x8040ae9f;
 pub const KVM_SET_VCPU_EVENTS: usize = 0x4040aea0;
 pub const KVM_INTERRUPT: usize = 0x4004ae86;
 pub const KVM_NMI: usize = 0xae9a;
+pub const KVM_SET_VAPIC_ADDR: usize = 0x4008ae93;
 pub const KVM_X86_SETUP_MCE: usize = 0x4008ae9c;
 pub const KVM_X86_SET_MCE: usize = 0x4040ae9e;
 pub const KVM_GET_TSC_KHZ: usize = 0xaea3;
