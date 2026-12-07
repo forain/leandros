@@ -187,6 +187,8 @@ pub struct XLog<D: LogDev> {
     intent_seq: u64,
     /// AGF locks (agno): at most one open transaction holds an AG.
     ag_locks: BTreeSet<u32>,
+    /// Tests: the n-th next `trans_alloc` fails with `LogFull` (0 = the very next one).
+    pub fault_trans_alloc: Option<u32>,
     bufs: BTreeMap<u64, Buf>,
     inodes: BTreeMap<u64, Vec<u8>>,
     rng: u64,
@@ -301,6 +303,7 @@ impl<D: LogDev> XLog<D> {
             held: BTreeMap::new(),
             intent_seq: 0,
             ag_locks: BTreeSet::new(),
+            fault_trans_alloc: None,
             fork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
@@ -393,6 +396,13 @@ impl<D: LogDev> XLog<D> {
     /// CIL and the AIL when the log is short, fails with `LogFull` when that does not help.
     pub fn trans_alloc(&mut self, bytes: u32) -> Result<Txn> {
         self.check()?;
+        if let Some(n) = self.fault_trans_alloc {
+            if n == 0 {
+                self.fault_trans_alloc = None;
+                return Err(LogError::LogFull);
+            }
+            self.fault_trans_alloc = Some(n - 1);
+        }
         let need = Self::res_blocks(bytes);
         let lim = self.space_limit_bb as u64;
         let reserve = if self.unmount_reserve { need + lim / 8 + 8 } else { need }; // an eighth stays free for unmount/cover

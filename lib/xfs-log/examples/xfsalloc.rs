@@ -12,10 +12,19 @@
 //! space btrees, the file's extent list, intents for the rmap record) and freed again (partly or
 //! whole), fragmenting the free space until the trees split and merge. Env XFSALLOC_SCEN:
 //! "" mixed, "frag" fill only (no frees), "tiny" small log space (constant AIL pushing).
+//! Scenarios of lane xfsalloc2 (data pattern per (inode, file block, generation) written into every
+//! new extent through the device WITHOUT a flush, content compared after the crash):
+//!   "data"      the mixed workload with data; "datameta" adds an allocate-only phase after the
+//!               drain (blocks freed by tree merges come back as data); "busy" strictly alternates
+//!               free and reallocate by size (the freed extent is the best fit);
+//!   "enospc"    fill AG 0 to zero free blocks, then free and allocate one block at a time there;
+//!   "fault"     one free whose work transaction cannot get log space: shutdown, no clean log;
+//!   "flags"     owners with the unwritten, bmbt-block and attr-fork rmap flags (image xf).
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+use xfs_core::allocfmt::*;
 use xfs_core::read::Fs;
 use xfs_core::sb::Superblock;
 use xfs_log::*;
@@ -50,7 +59,7 @@ impl BlockDev for Raw<'_> {
 }
 struct View {
     f: File,
-    rec: Option<Recovered>,
+    rec: Option<std::rc::Rc<Recovered>>,
 }
 impl xfs_core::read::BlockDev for View {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> xfs_core::Result<()> {
@@ -71,18 +80,46 @@ fn open_sb(f: &File) -> Superblock {
     Superblock::open(&b).expect("superblock").0
 }
 
-/// (file offset, fs block, length)
-type Ext = (u64, u64, u32);
+/// (file offset, fs block, length, data generation (0 without data))
+type Ext = (u64, u64, u32, u64);
+
+fn scen() -> String {
+    std::env::var("XFSALLOC_SCEN").unwrap_or_default()
+}
+fn data_on() -> bool {
+    matches!(scen().as_str(), "data" | "datameta" | "busy")
+}
+
+/// The bytes of block `off` of file `ino` written in generation `gen`.
+fn pat(ino: u64, off: u64, gen: u64, bs: usize) -> Vec<u8> {
+    let mut v = vec![0u8; bs];
+    v[0..8].copy_from_slice(&ino.to_le_bytes());
+    v[8..16].copy_from_slice(&off.to_le_bytes());
+    v[16..24].copy_from_slice(&gen.to_le_bytes());
+    let mut r = Rng((ino ^ off.rotate_left(17) ^ gen.rotate_left(33)) | 1);
+    for c in v[24..].chunks_mut(8) {
+        let x = r.next().to_le_bytes();
+        c.copy_from_slice(&x[..c.len()]);
+    }
+    v
+}
 
 #[derive(Clone, PartialEq)]
 struct Model {
     files: BTreeMap<u64, Vec<Ext>>,
+    /// rmap records without a file behind them (attr-fork and bmbt-block flags): (agno, start,
+    /// len, owner, packed offset).
+    phantoms: std::collections::BTreeSet<(u32, u32, u32, u64, u64)>,
 }
 impl Model {
     fn text(&self) -> Vec<String> {
         let mut v = Vec::new();
         for (i, es) in &self.files {
-            v.push(format!("F {} {}", i, es.iter().map(|(o, b, l)| format!("{}:{}:{}", o, b, l)).collect::<Vec<_>>().join(",")));
+            let d = data_on();
+            v.push(format!("F {} {}", i, es.iter().map(|(o, b, l, g)| if d { format!("{}:{}:{}:{}", o, b, l, g) } else { format!("{}:{}:{}", o, b, l) }).collect::<Vec<_>>().join(",")));
+        }
+        for (ag, s, l, o, off) in &self.phantoms {
+            v.push(format!("P {} {} {} {} {:x}", ag, s, l, o, off));
         }
         v
     }
@@ -90,20 +127,79 @@ impl Model {
 
 fn read_state(img: &str, replay: bool, inos: &[u64]) -> Vec<String> {
     let f = File::open(img).unwrap();
+    let dfile = File::open(img).unwrap();
     let sb = open_sb(&f);
-    let rec = if replay { Some(recover(&Raw(&f), &sb).expect("our replay")) } else { None };
-    let fs = Fs::open(View { f, rec }).expect("fs open");
-    let mut m = Model { files: BTreeMap::new() };
+    let recd = if replay { Some(std::rc::Rc::new(recover(&Raw(&f), &sb).expect("our replay"))) } else { None };
+    let fs = Fs::open(View { f: f.try_clone().unwrap(), rec: recd.clone() }).expect("fs open");
+    let mut m = Model { files: BTreeMap::new(), phantoms: Default::default() };
     for &i in inos {
         let ip = fs.iget(i).expect("iget");
         let map = fs.fork_map(&ip, false).expect("fork map");
-        m.files.insert(i, map.recs.iter().map(|r| (r.startoff, r.startblock, r.blockcount)).collect());
+        m.files.insert(
+            i,
+            map.recs
+                .iter()
+                .map(|r| {
+                    let mut g = 0;
+                    if data_on() {
+                        // the generation the blocks carry; u64::MAX = blocks of mixed or foreign content
+                        let bs = sb.blocksize as usize;
+                        let mut first = None;
+                        g = u64::MAX;
+                        for b in 0..r.blockcount as u64 {
+                            let mut buf = vec![0u8; bs];
+                            dfile.read_at(&mut buf, sb.fsb_daddr(r.startblock + b) * 512).expect("data read");
+                            let gen = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+                            let ok = buf == pat(i, r.startoff + b, gen, bs);
+                            match (first, ok) {
+                                (None, true) => {
+                                    first = Some(gen);
+                                    g = gen;
+                                }
+                                (Some(f), true) if f == gen => {}
+                                _ => {
+                                    g = u64::MAX;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (r.startoff, r.startblock, r.blockcount, g)
+                })
+                .collect(),
+        );
+    }
+    if scen() == "flags" {
+        let f = File::open(img).unwrap();
+        for ag in 0..sb.agcount {
+            let v = match &recd {
+                Some(r) => AgView::read(&Ov { f: &f, rec: r }, &sb, ag),
+                None => AgView::read(&Raw(&f), &sb, ag),
+            }
+            .expect("ag view");
+            for r in &v.rmap {
+                let (o, off) = (u64::from_be_bytes(r[8..16].try_into().unwrap()), u64::from_be_bytes(r[16..24].try_into().unwrap()));
+                if !special_owner(o) && off & (RMAP_ATTR_FORK | RMAP_BMBT_BLOCK) != 0 {
+                    m.phantoms.insert((ag, u32::from_be_bytes(r[0..4].try_into().unwrap()), u32::from_be_bytes(r[4..8].try_into().unwrap()), o, off));
+                }
+            }
+        }
     }
     m.text()
 }
 
-fn bmbt(off: u64, fsb: u64, len: u32) -> [u8; 16] {
-    let l0: u64 = (off << 9) | (fsb >> 43);
+struct Ov<'a> {
+    f: &'a File,
+    rec: &'a Recovered,
+}
+impl BlockDev for Ov<'_> {
+    fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        self.rec.read(&Raw(self.f), daddr, buf)
+    }
+}
+
+fn bmbt(off: u64, fsb: u64, len: u32, unwritten: bool) -> [u8; 16] {
+    let l0: u64 = ((unwritten as u64) << 63) | (off << 9) | (fsb >> 43);
     let l1: u64 = ((fsb & ((1 << 43) - 1)) << 21) | len as u64;
     let mut r = [0u8; 16];
     r[..8].copy_from_slice(&l0.to_be_bytes());
@@ -116,6 +212,8 @@ struct Run {
     snaps: Vec<Model>,
     acks: Vec<(usize, usize)>,
     inos: Vec<u64>,
+    /// Journal positions right after the data writes of a new extent (crash points of interest).
+    marks: Vec<usize>,
 }
 
 struct Cfg {
@@ -127,8 +225,9 @@ struct Cfg {
 fn set_fork(xl: &mut XLog<SimDev>, tp: &mut Txn, ino: u64, es: &[Ext], dblocks: i64) {
     let ip = xl.inode_mut(tp, ino).expect("inode");
     let nr64 = u64::from_be_bytes(ip[120..128].try_into().unwrap()) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
-    for (i, (o, b, l)) in es.iter().enumerate() {
-        ip[176 + 16 * i..192 + 16 * i].copy_from_slice(&bmbt(*o, *b, *l));
+    for (i, (o, b, l, g)) in es.iter().enumerate() {
+        // scenario flags: generation 1 marks an unwritten extent
+        ip[176 + 16 * i..192 + 16 * i].copy_from_slice(&bmbt(*o, *b, *l, scen() == "flags" && *g == 1));
     }
     if nr64 {
         ip[24..32].copy_from_slice(&(es.len() as u64).to_be_bytes());
@@ -140,7 +239,8 @@ fn set_fork(xl: &mut XLog<SimDev>, tp: &mut Txn, ino: u64, es: &[Ext], dblocks: 
     xl.log_inode_fork(tp, ino).expect("log fork");
 }
 
-fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
+/// The base image's empty regular files (the workload's files) and the room of their forks.
+fn prelude(base: &str) -> (File, Superblock, Vec<u64>, BTreeMap<u64, usize>) {
     let f = File::open(base).unwrap();
     let sb = open_sb(&f);
     let fsv = Fs::open(View { f: File::open(base).unwrap(), rec: None }).unwrap();
@@ -156,11 +256,25 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     inos.truncate(240);
     assert!(inos.len() >= 40, "image needs empty regular files (tests/xfs/allocimg.sh)");
     let caps: BTreeMap<u64, usize> = inos.iter().map(|&i| (i, fsv.iget(i).unwrap().d.data_fork_size(&sb) / 16)).collect();
-    let mut model = Model { files: inos.iter().map(|&i| (i, Vec::new())).collect() };
+    (f, sb, inos, caps)
+}
+
+fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
+    match scen().as_str() {
+        "enospc" => return enospc(base, seed, cfg),
+        "flags" => return flags(base, seed, cfg),
+        _ => {}
+    }
+    let (f, sb, inos, caps) = prelude(base);
+    let mut model = Model { files: inos.iter().map(|&i| (i, Vec::new())).collect(), phantoms: Default::default() };
     let mut dev = SimDev::new(f);
     dev.fail_write = None;
     let mut xl = XLog::open(dev, sb.clone()).expect("open log");
-    let scen = std::env::var("XFSALLOC_SCEN").unwrap_or_default();
+    let scen = scen();
+    let mut gen = 0u64;
+    let mut marks: Vec<usize> = Vec::new();
+    let mut fault_at = if scen == "fault" { 30 + (seed * 37 % 200) as usize } else { usize::MAX };
+    let mut faulted = false;
     if seed % 4 == 3 {
         xl.iclog_bytes = 2048;
     }
@@ -183,14 +297,19 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut phase = 0;
     let mut mixleft = nmix;
     let mut step = 0usize;
+    let busy_scen = scen == "busy";
+    let mut left5 = 120usize;
+    let mut last_free: Option<(u32, u32)> = None;
     loop {
         step += 1;
         let cur: usize = model.files.values().map(|v| v.len()).sum();
         match phase {
+            0 if busy_scen && cur * 100 >= capt * 25 => phase = 2,
             0 if cur * 100 >= capt * 85 => phase = 1,
             1 if cur * 100 <= capt * 40 => phase = if frag_only { 4 } else { 2 },
             2 if mixleft == 0 => phase = 3,
-            3 if cur * 100 <= capt * 5 => phase = 4,
+            3 if cur * 100 <= capt * 5 => phase = if scen == "datameta" { 5 } else { 4 },
+            5 if left5 == 0 => phase = 4,
             _ => {}
         }
         if phase == 4 || step > 20000 {
@@ -199,11 +318,16 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         if phase == 2 {
             mixleft -= 1;
         }
+        if phase == 5 {
+            left5 -= 1;
+        }
         let r = rng.below(100);
         let do_alloc = match phase {
             0 => r < 92,
             1 => r < 8,
+            2 if busy_scen => step % 2 == 0,
             2 => r < 50,
+            5 => true,
             _ => r < 8,
         };
         let cp_before = xl.stats.checkpoints;
@@ -215,17 +339,33 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             let cands: Vec<u64> = inos.iter().copied().filter(|i| model.files[i].len() + 2 <= caps[i]).collect();
             if !cands.is_empty() {
                 let ino = cands[rng.below(cands.len() as u64) as usize];
-                let pref = if phase == 0 { rng.below(2) as u32 } else { rng.below(sb.agcount as u64) as u32 };
-                let len = if rng.below(10) == 0 { 1 + rng.below(64) as u32 } else { 1 + rng.below(3) as u32 };
-                let near = if rng.below(3) == 0 { Some(rng.below(sb.ag_blocks(pref) as u64) as u32) } else { None };
+                let mut pref = if phase == 0 { rng.below(2) as u32 } else { rng.below(sb.agcount as u64) as u32 };
+                let mut len = if rng.below(10) == 0 { 1 + rng.below(64) as u32 } else { 1 + rng.below(3) as u32 };
+                let mut near = if rng.below(3) == 0 { Some(rng.below(sb.ag_blocks(pref) as u64) as u32) } else { None };
+                if let (true, Some((a, l))) = (busy_scen && phase == 2, last_free) {
+                    // the extent just freed is the best fit by size
+                    (pref, len, near) = (a, l, None);
+                }
                 let req = Req { minlen: 1, maxlen: len, near, exact: near.is_some() && rng.below(2) == 0, owner: Owner::File { ino, off: next_off, flags: 0 } };
                 let ext = Alloc::new(&mut xl, &mut tp).alloc_vextent(&mut d, pref, &req).expect("alloc");
                 if let Some(e) = ext {
                     let fsb = ((e.agno as u64) << agblklog) | e.agbno as u64;
                     let off = next_off;
                     next_off += 1000;
+                    let mut g = 0;
+                    if data_on() {
+                        // the data goes to the new blocks right away, no flush: only a log force
+                        // (PREFLUSH) makes it durable
+                        gen += 1;
+                        g = gen;
+                        let bs = sb.blocksize as usize;
+                        for b in 0..e.len as u64 {
+                            xl.dev.write(sb.fsb_daddr(fsb + b), &pat(ino, off + b, g, bs), false, false).expect("data write");
+                        }
+                        marks.push(xl.dev.journal.len());
+                    }
                     let es = model.files.get_mut(&ino).unwrap();
-                    es.push((off, fsb, e.len));
+                    es.push((off, fsb, e.len, g));
                     set_fork(&mut xl, &mut tp, ino, es, e.len as i64);
                     changed = true;
                 }
@@ -236,7 +376,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 let ino = cands[rng.below(cands.len() as u64) as usize];
                 let es = model.files.get_mut(&ino).unwrap();
                 let k = rng.below(es.len() as u64) as usize;
-                let (off, fsb, len) = es[k];
+                let (off, fsb, len, g) = es[k];
                 // whole extent, its tail, or a hole in the middle
                 let (fo, fl) = match if len >= 3 { rng.below(3) } else { 0 } {
                     0 => (0u32, len),
@@ -245,18 +385,43 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                 };
                 es.remove(k);
                 if fo > 0 {
-                    es.push((off, fsb, fo));
+                    es.push((off, fsb, fo, g));
                 }
                 let end = fo + fl;
                 if end < len {
-                    es.push((off + end as u64, fsb + end as u64, len - end));
+                    es.push((off + end as u64, fsb + end as u64, len - end, g));
                 }
                 es.sort();
                 let e = Extent { agno: (fsb >> agblklog) as u32, agbno: (fsb & ((1 << agblklog) - 1)) as u32 + fo, len: fl };
                 set_fork(&mut xl, &mut tp, ino, es, -(fl as i64));
                 Alloc::new(&mut xl, &mut tp).free_extent(&mut d, e, Owner::File { ino, off: off + fo as u64, flags: 0 });
+                last_free = Some((e.agno, e.len));
                 changed = true;
+                if step >= fault_at && !faulted {
+                    // the transaction after the intents' commit cannot get log space: whatever the
+                    // fs does next, a clean log must not hide the intents from recovery
+                    faulted = true;
+                    d.force_after_intents = true;
+                    xl.fault_trans_alloc = Some(0);
+                }
             }
+        }
+        if faulted && xl.fault_trans_alloc.is_some() {
+            let r = Alloc::new(&mut xl, &mut tp).finish(&mut d);
+            let _ = xl.trans_cancel(tp);
+            if r.is_ok() {
+                panic!("fault not hit");
+            }
+            commits += 1;
+            snaps.push(model.clone());
+            acks.push((xl.dev.journal.len(), commits));
+            let u = xl.unmount();
+            eprintln!("after the fault: finish {:?}, unmount {:?}", r, u);
+            if u.is_ok() {
+                eprintln!("UNMOUNT-ACCEPTED");
+            }
+            let journal = xl.dev.journal.clone();
+            return Run { journal, snaps, acks, inos, marks };
         }
         Alloc::new(&mut xl, &mut tp).finish(&mut d).expect("finish");
         xl.trans_commit(tp).expect("commit");
@@ -299,7 +464,289 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     }
     eprintln!("stats {:?} head {:?} tail {:?}", xl.stats, xl.head(), xl.tail());
     let journal = xl.dev.journal.clone();
-    Run { journal, snaps, acks, inos }
+    Run { journal, snaps, acks, inos, marks }
+}
+
+/// A workload run in steps: one transaction (plus its deferred work) per `op`.
+struct St {
+    xl: XLog<SimDev>,
+    sb: Superblock,
+    model: Model,
+    snaps: Vec<Model>,
+    acks: Vec<(usize, usize)>,
+    commits: usize,
+    cpseen: u64,
+    rng: Rng,
+    next_off: u64,
+    inos: Vec<u64>,
+}
+
+type OpArgs<'a> = (&'a mut XLog<SimDev>, &'a mut Txn, &'a mut Dfops, &'a mut Model, &'a mut u64, &'a Superblock);
+
+impl St {
+    fn new(base: &str, seed: u64) -> (St, BTreeMap<u64, usize>) {
+        let (f, sb, inos, caps) = prelude(base);
+        let model = Model { files: inos.iter().map(|&i| (i, Vec::new())).collect(), phantoms: Default::default() };
+        let mut xl = XLog::open(SimDev::new(f), sb.clone()).expect("open log");
+        if seed % 4 == 3 {
+            xl.iclog_bytes = 2048;
+        }
+        let st = St {
+            xl,
+            sb,
+            snaps: vec![model.clone()],
+            model,
+            acks: vec![(0, 0)],
+            commits: 0,
+            cpseen: 0,
+            rng: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            next_off: 0,
+            inos,
+        };
+        (st, caps)
+    }
+
+    fn op(&mut self, f: impl FnOnce(OpArgs) -> bool) {
+        let cp_before = self.xl.stats.checkpoints;
+        let mut tp = self.xl.trans_alloc(65536).expect("trans_alloc");
+        let mut d = Dfops::new();
+        d.force_after_intents = self.rng.below(4) == 0;
+        let changed = f((&mut self.xl, &mut tp, &mut d, &mut self.model, &mut self.next_off, &self.sb));
+        Alloc::new(&mut self.xl, &mut tp).finish(&mut d).expect("finish");
+        self.xl.trans_commit(tp).expect("commit");
+        if changed {
+            self.commits += 1;
+            self.snaps.push(self.model.clone());
+        }
+        match self.rng.below(14) {
+            0 => self.xl.log_force().expect("force"),
+            1 => {
+                self.xl.log_force().expect("force");
+                self.xl.ail_push_all().expect("ail");
+            }
+            _ => {}
+        }
+        if self.xl.stats.checkpoints != cp_before || self.cpseen != self.xl.stats.checkpoints {
+            self.cpseen = self.xl.stats.checkpoints;
+            self.acks.push((self.xl.dev.journal.len(), self.commits));
+        }
+    }
+
+    fn done(mut self, cfg: &Cfg) -> Run {
+        if cfg.unmount {
+            self.xl.unmount().expect("unmount");
+        }
+        eprintln!("stats {:?} head {:?} tail {:?}", self.xl.stats, self.xl.head(), self.xl.tail());
+        Run { journal: self.xl.dev.journal.clone(), snaps: self.snaps, acks: self.acks, inos: self.inos, marks: Vec::new() }
+    }
+}
+
+/// Allocate; no space is an answer (the transaction may be dirty then: the caller commits).
+fn alloc1(xl: &mut XLog<SimDev>, tp: &mut Txn, d: &mut Dfops, pref: u32, minlen: u32, maxlen: u32, owner: Owner) -> Option<Extent> {
+    let req = Req { minlen, maxlen, near: None, exact: false, owner };
+    match Alloc::new(xl, tp).alloc_vextent(d, pref, &req) {
+        Ok(e) => e,
+        Err(LogError::NoSpace) => None,
+        Err(e) => panic!("alloc: {:?}", e),
+    }
+}
+
+fn add_ext(xl: &mut XLog<SimDev>, tp: &mut Txn, sb: &Superblock, m: &mut Model, ino: u64, off: u64, e: Extent, g: u64) {
+    let fsb = ((e.agno as u64) << sb.agblklog) | e.agbno as u64;
+    let es = m.files.get_mut(&ino).unwrap();
+    es.push((off, fsb, e.len, g));
+    set_fork(xl, tp, ino, es, e.len as i64);
+}
+
+/// (free blocks, AGFL count) of an AG as the allocator sees it.
+fn ag_free(xl: &mut XLog<SimDev>, ag: u32) -> (u32, u32) {
+    let mut tp = xl.trans_alloc(512).unwrap();
+    let mut a = Alloc::new(xl, &mut tp);
+    let r = (a.agf_get(ag, 52).unwrap(), a.agf_get(ag, 48).unwrap());
+    xl.trans_cancel(tp).unwrap();
+    r
+}
+
+/// MF2: an AG without a free block. Victims of three blocks, everything else of AG 0 taken, then
+/// cycles of "free the middle block of a victim, allocate one block for it" that split the rmapbt
+/// leaves while the AG has no free space. Freeing must work in a full AG.
+fn enospc(base: &str, seed: u64, cfg: &Cfg) -> Run {
+    let (mut st, _caps) = St::new(base, seed);
+    let inos = st.inos.clone();
+    let agblklog = st.sb.agblklog;
+    for &ino in &inos[..160] {
+        st.op(|(xl, tp, d, m, no, sb)| {
+            let off = *no;
+            *no += 1000;
+            match alloc1(xl, tp, d, 0, 3, 3, Owner::File { ino, off, flags: 0 }) {
+                Some(e) => {
+                    add_ext(xl, tp, sb, m, ino, off, e, 0);
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+    let mut fi = 160;
+    while fi < inos.len() && ag_free(&mut st.xl, 0).0 > 0 {
+        let ino = inos[fi];
+        fi += 1;
+        let mut got = false;
+        st.op(|(xl, tp, d, m, no, sb)| {
+            let off = *no;
+            *no += 1000;
+            match alloc1(xl, tp, d, 0, 1, 2_000_000, Owner::File { ino, off, flags: 0 }) {
+                Some(e) => {
+                    add_ext(xl, tp, sb, m, ino, off, e, 0);
+                    got = true;
+                    true
+                }
+                None => false,
+            }
+        });
+        if !got {
+            break;
+        }
+    }
+    eprintln!("ag 0 free/flcount after the fill: {:?}", ag_free(&mut st.xl, 0));
+    for k in 0..160 {
+        let ino = inos[k];
+        let v = st.model.files[&ino].iter().find(|e| e.2 == 3 && (e.1 >> agblklog) == 0).cloned();
+        let (off, fsb, _, g) = match v {
+            Some(v) => v,
+            None => continue,
+        };
+        st.op(|(xl, tp, d, m, _no, sb)| {
+            let es = m.files.get_mut(&ino).unwrap();
+            let k = es.iter().position(|e| e.1 == fsb && e.0 == off).unwrap();
+            es.remove(k);
+            es.push((off, fsb, 1, g));
+            es.push((off + 2, fsb + 2, 1, g));
+            es.sort();
+            set_fork(xl, tp, ino, es, -1);
+            let e = Extent { agno: 0, agbno: (fsb & ((1 << sb.agblklog) - 1)) as u32 + 1, len: 1 };
+            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off: off + 1, flags: 0 });
+            true
+        });
+        st.op(|(xl, tp, d, m, no, sb)| {
+            let off = *no;
+            *no += 1000;
+            match alloc1(xl, tp, d, 0, 1, 1, Owner::File { ino, off, flags: 0 }) {
+                Some(e) => {
+                    add_ext(xl, tp, sb, m, ino, off, e, 0);
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+    eprintln!("ag 0 free/flcount at the end: {:?}", ag_free(&mut st.xl, 0));
+    st.done(cfg)
+}
+
+/// MF3: rmap flags. Unwritten extents of real files; attr-fork and bmbt-block mappings with no
+/// inode behind them (owners are unused inodes), freed again by the end. After a crash the
+/// mappings Linux's replay leaves must be exactly the model's.
+fn flags(base: &str, seed: u64, cfg: &Cfg) -> Run {
+    let (mut st, _caps) = St::new(base, seed);
+    let inos = st.inos.clone();
+    let nag = st.sb.agcount;
+    let pino: Vec<u64> = inos[200..208].to_vec();
+    let mut unwritten: Vec<(u64, u64, Extent)> = Vec::new();
+    let mut phantoms: Vec<(Extent, u64, u64)> = Vec::new(); // extent, owner, packed offset
+    for i in 0..120usize {
+        let nino = inos[40 + i % 160];
+        let pref = (i as u32) % nag;
+        let len = 1 + (st.rng.below(3) as u32);
+        st.op(|(xl, tp, d, m, no, sb)| {
+            let off = *no;
+            *no += 1000;
+            match alloc1(xl, tp, d, pref, 1, len, Owner::File { ino: nino, off, flags: 0 }) {
+                Some(e) => {
+                    add_ext(xl, tp, sb, m, nino, off, e, 0);
+                    true
+                }
+                None => false,
+            }
+        });
+        let owner = pino[i % 8];
+        match i % 3 {
+            0 => {
+                let ino = inos[(i / 3) % 40];
+                let len = 1 + st.rng.below(6) as u32;
+                let mut rec = None;
+                st.op(|(xl, tp, d, m, no, sb)| {
+                    let off = *no;
+                    *no += 1000;
+                    match alloc1(xl, tp, d, pref, 1, len, Owner::File { ino, off, flags: RMAP_UNWRITTEN }) {
+                        Some(e) => {
+                            add_ext(xl, tp, sb, m, ino, off, e, 1);
+                            rec = Some((ino, off, e));
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                unwritten.extend(rec);
+            }
+            k => {
+                let (fl, l, off) = if k == 1 { (RMAP_ATTR_FORK, 3, 1000 * i as u64) } else { (RMAP_BMBT_BLOCK, 1, 0) };
+                let mut rec = None;
+                st.op(|(xl, tp, d, m, _no, _sb)| match alloc1(xl, tp, d, pref, l, l, Owner::File { ino: owner, off, flags: fl }) {
+                    Some(e) => {
+                        m.phantoms.insert((e.agno, e.agbno, e.len, owner, rmap_pack(off, fl)));
+                        rec = Some((e, owner, rmap_pack(off, fl)));
+                        true
+                    }
+                    None => false,
+                });
+                phantoms.extend(rec);
+            }
+        }
+    }
+    // free: every other unwritten extent, then every phantom (the attr ones with a hole in the middle)
+    for (n, (ino, off, e)) in unwritten.into_iter().enumerate() {
+        if n % 2 == 0 {
+            continue;
+        }
+        st.op(|(xl, tp, d, m, _no, sb)| {
+            let es = m.files.get_mut(&ino).unwrap();
+            let k = es.iter().position(|x| x.0 == off).unwrap();
+            es.remove(k);
+            set_fork(xl, tp, ino, es, -(e.len as i64));
+            let _ = sb;
+            Alloc::new(xl, tp).free_extent(d, e, Owner::File { ino, off, flags: RMAP_UNWRITTEN });
+            true
+        });
+    }
+    for (e, owner, packed) in phantoms {
+        let (off, fl) = (packed & RMAP_OFF_MASK, packed & RMAP_FLAGS);
+        let hole = fl == RMAP_ATTR_FORK && e.len == 3;
+        let pieces: Vec<Extent> = if hole {
+            vec![Extent { len: 1, ..e }, Extent { agbno: e.agbno + 2, len: 1, ..e }]
+        } else {
+            vec![e]
+        };
+        if hole {
+            st.op(|(xl, tp, d, m, _no, _sb)| {
+                m.phantoms.remove(&(e.agno, e.agbno, e.len, owner, packed));
+                m.phantoms.insert((e.agno, e.agbno, 1, owner, packed));
+                m.phantoms.insert((e.agno, e.agbno + 2, 1, owner, rmap_pack(off + 2, fl)));
+                Alloc::new(xl, tp).free_extent(d, Extent { agbno: e.agbno + 1, len: 1, ..e }, Owner::File { ino: owner, off: off + 1, flags: fl });
+                true
+            });
+        }
+        for (pi, x) in pieces.into_iter().enumerate() {
+            let po = if hole && pi == 1 { off + 2 } else { off };
+            st.op(|(xl, tp, d, m, _no, _sb)| {
+                let key = if hole { (x.agno, x.agbno, 1, owner, rmap_pack(po, fl)) } else { (e.agno, e.agbno, e.len, owner, packed) };
+                m.phantoms.remove(&key);
+                Alloc::new(xl, tp).free_extent(d, x, Owner::File { ino: owner, off: po, flags: fl });
+                true
+            });
+        }
+    }
+    st.done(cfg)
 }
 
 fn copy_sparse(src: &str, dst: &str) -> File {
@@ -370,7 +817,7 @@ fn main() {
         }
         Some("events") => {
             let r = workload(&a[2], num(3), &Cfg { unmount: num(3) % 3 == 1, verify: false });
-            println!("events {} commits {}", r.journal.len(), r.snaps.len() - 1);
+            println!("events {} commits {} marks {}", r.journal.len(), r.snaps.len() - 1, r.marks.len());
         }
         Some("selftest") => {
             let r = workload(&a[2], num(3), &Cfg { unmount: true, verify: true });
@@ -378,7 +825,8 @@ fn main() {
         }
         Some("crash") => {
             let r = workload(&a[2], num(4), &Cfg { unmount: num(4) % 3 == 1, verify: false });
-            let k = (num(5) as usize).min(r.journal.len());
+            // K >= 1000000: the crash point right after the data writes of the (K - 1000000)-th new extent
+            let k = if num(5) >= 1_000_000 { r.marks[(num(5) - 1_000_000) as usize % r.marks.len().max(1)] } else { (num(5) as usize).min(r.journal.len()) };
             let out = copy_sparse(&a[2], &a[3]);
             let mut rng = Rng(num(7) | 1);
             let sb = open_sb(&out);
