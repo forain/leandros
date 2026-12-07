@@ -130,6 +130,8 @@ const ADM_GET_FEATURES: u8 = 0x0A;
 
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
+/// Read/Write command CDW12 bit 30: Force Unit Access (NVMe base spec, NVM command set).
+const NVME_RW_FUA: u32 = 1 << 30;
 const IO_READ: u8 = 0x02;
 
 const FEAT_POWER_MGMT: u32 = 0x02;
@@ -588,6 +590,7 @@ struct Ctrl {
     wr_cmds: AtomicU64,
     wr_bytes: AtomicU64,
     flushes: AtomicU64,
+    fua_logged: AtomicBool,
     max_ns: AtomicU64,
     errors: AtomicU64,
     /// The controller runs on MSI-X (statistics line).
@@ -748,7 +751,7 @@ impl Ns {
 
     /// Read or write `len` bytes at `lba` through the bounce buffer, in
     /// commands of at most `max_xfer` bytes.
-    fn rw(&self, write: bool, lba: u64, ptr: *mut u8, len: usize) -> Result<(), BlkErr> {
+    fn rw(&self, write: bool, lba: u64, ptr: *mut u8, len: usize, fua: bool) -> Result<(), BlkErr> {
         let ss = self.ss();
         if len == 0 || len % ss != 0 { return Err(BlkErr::BadBuffer); }
         let n = (len / ss) as u64;
@@ -770,7 +773,7 @@ impl Ns {
                 .prp(p1, p2)
                 .dw(10, slba as u32)
                 .dw(11, (slba >> 32) as u32)
-                .dw(12, nlb - 1);
+                .dw(12, (nlb - 1) | if write && fua { NVME_RW_FUA } else { 0 });
             let t0 = sched::monotonic_ns();
             let r = st.exec(true, cmd, c.io_timeout_ns);
             let ns = sched::monotonic_ns().saturating_sub(t0);
@@ -809,18 +812,32 @@ impl BlockDevice for Ns {
     fn sector_size(&self) -> u32 { self.ss() as u32 }
     fn capacity_sectors(&self) -> u64 { self.sectors }
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlkErr> {
-        self.rw(false, lba, buf.as_mut_ptr(), buf.len())
+        self.rw(false, lba, buf.as_mut_ptr(), buf.len(), false)
     }
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
         // `rw` only reads from the pointer for a write.
-        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len())
+        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len(), false)
     }
     /// Panic path: never wait for the controller lock.
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(BlkErr::ReadOnly); }
         if self.ctrl.st.is_locked() { return Err(BlkErr::Io); }
-        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len())
+        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len(), false)
+    }
+    /// VWC=0: a completed write is already on media (flush is not sent).
+    fn has_volatile_cache(&self) -> bool { self.ctrl.vwc }
+    /// FUA only matters with a volatile cache; Linux likewise uses it iff VWC is present.
+    fn supports_fua(&self) -> bool { self.ctrl.vwc }
+    fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
+        if self.ctrl.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
+        let vwc = self.ctrl.vwc;
+        if flags & crate::blockdev::WRITE_PREFLUSH != 0 && vwc { self.flush()?; }
+        // With VWC=0 the write is durable on completion: no FUA bit needed.
+        if vwc && flags & crate::blockdev::WRITE_FUA != 0 && !self.ctrl.fua_logged.swap(true, Ordering::Relaxed) {
+            nlog!("{}: first FUA write (CDW12 bit 30 set; VWC=1)", self.name);
+        }
+        self.rw(true, lba, buf.as_ptr() as *mut u8, buf.len(), vwc && flags & crate::blockdev::WRITE_FUA != 0)
     }
     fn flush(&self) -> Result<(), BlkErr> {
         // Read-only: nothing was written, and Flush is on the never-send list.
@@ -830,7 +847,7 @@ impl BlockDevice for Ns {
             // CC.SHN already committed the cache (shutdown_all in the prepare phase).
             _ => return Ok(()),
         }
-        self.ctrl.flushes.fetch_add(1, Ordering::Relaxed);
+        if self.ctrl.flushes.fetch_add(1, Ordering::Relaxed) == 0 { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
         match st.exec(true, Cmd::new(IO_FLUSH, self.nsid), self.ctrl.io_timeout_ns) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -1262,6 +1279,7 @@ fn probe(dev: &PciDevice, index: usize) {
         wr_cmds: AtomicU64::new(0),
         wr_bytes: AtomicU64::new(0),
         flushes: AtomicU64::new(0),
+        fua_logged: AtomicBool::new(false),
         max_ns: AtomicU64::new(0),
         errors: AtomicU64::new(0),
     }));

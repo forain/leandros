@@ -196,6 +196,9 @@ fn tick_window() {
 
 /// `(NORMAL_INT_STATUS << 16) | ERROR_INT_STATUS` as they stood at the moment
 /// the last transfer gave up, latched before they are cleared.
+/// The probed card's RCA, for CMD13 in `flush`.
+static CARD_RCA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FLUSHES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static LAST_FAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -669,6 +672,7 @@ const CMD_SEND_RELATIVE_ADDR: u8 = 3;
 const CMD_SWITCH_FUNC:        u8 = 6;
 const CMD_SELECT_CARD:        u8 = 7;
 const CMD_SEND_CSD:           u8 = 9;
+const CMD_SEND_STATUS:        u8 = 13;
 const CMD_SET_BLOCKLEN:       u8 = 16;
 const CMD_READ_SINGLE_BLOCK:  u8 = 17;
 const CMD_WRITE_BLOCK:        u8 = 24;
@@ -2632,6 +2636,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
 
     let r = dev.send_command(CMD_SEND_RELATIVE_ADDR, 0, RESP_48, false, true, true)?;
     let rca = (r[0] >> 16) as u32;
+    CARD_RCA.store(rca, Ordering::Relaxed);
 
     // SEND_CSD, deliberately here and not later: CMD9 is only legal while the
     // card is in stand-by, so it has to go out between CMD3 and CMD7. What we
@@ -3000,36 +3005,37 @@ fn span_io(dev_idx: usize, is_write: bool, blk: u64, buf: *mut u8, len: usize, t
 
 /// Commit `dev_idx`'s writes to stable storage.
 ///
-/// The virtio counterpart issues a real `VIRTIO_BLK_T_FLUSH` because the host
-/// backend genuinely holds a writeback cache that `write_block` returning does
-/// not empty. This driver has no such intermediary: writes are single-block
-/// CMD24s driven by programmed I/O straight into the controller's buffer port,
-/// and `do_io_sector` does not return until the controller raises Transfer
-/// Complete — by which point the card has left programming state and the data
-/// is on media. So there is nothing left to commit, and reporting success is
-/// the accurate answer rather than a convenient one.
-///
-/// Still gated on the device existing, so a flush against an absent device
-/// reports failure exactly as virtio_blk does.
-/// The boot-FAT device is always read-only (writable only inside a BLKWRWIN window).
-pub fn read_only(dev_idx: usize) -> bool {
-    matches!(dev_at(dev_idx), Some(d) if d.boot_fat || dev_idx == WHOLE_IDX || LOCKED_RO.load(Ordering::Relaxed))
-}
-
-/// True when the card is LeandrOS's own (write grant given). Only then may the
-/// VFS accept a BLKWRWIN window on the whole-card node; a foreign/locked card
-/// never gets one (the driver would refuse the writes anyway).
-pub fn window_grantable() -> bool { SD_STATE.load(Ordering::Relaxed) == 1 }
-
-pub fn is_boot_fat(dev_idx: usize) -> bool {
-    matches!(dev_at(dev_idx), Some(d) if d.boot_fat)
-}
-
-/// True when slot `dev_idx` of the (sparse) device table holds a device.
-pub fn device_present(dev_idx: usize) -> bool { dev_at(dev_idx).is_some() }
-
+/// SD has no FLUSH command (eMMC has CMD6 FLUSH_CACHE; SD 6.0 cards have an optional
+/// performance-enhancement cache behind CMD48/49 that this driver never enables, so the card
+/// runs uncached from our side). What can still be volatile is the card's internal
+/// programming: a write's Transfer Complete only means the bus phase ended, and some cards
+/// report DAT0 busy released while still in `prg` state. So a flush polls CMD13 until the
+/// card is back in `tran` with READY_FOR_DATA set (every completed write is then programmed)
+/// and fails on a card error or a 5 s timeout. It never reports success without that poll.
 pub fn flush(dev_idx: usize) -> bool {
-    dev_at(dev_idx).is_some()
+    let dev = match dev_at(dev_idx) { Some(d) => d, None => return false };
+    let _host = match host_lock(false) { Some(h) => h, None => return false };
+    FLUSHES.fetch_add(1, Ordering::Relaxed);
+    let rca = CARD_RCA.load(Ordering::Relaxed);
+    if rca == 0 { return false; }
+    let t0 = sched::monotonic_ns();
+    loop {
+        let r = unsafe { dev.send_command(CMD_SEND_STATUS, rca << 16, RESP_48, false, true, true) };
+        match r.map(|r| crate::flush_logic::sd_prog_state(r[0])) {
+            Some(crate::flush_logic::SdProg::Done) => {
+                let n = FLUSHES.load(Ordering::Relaxed);
+                if n <= 4 {
+                    crate::kenv::pci::serial_debug(&alloc::format!("[sdhci] flush #{}: CMD13 tran+ready after {} us\n",
+                        n, sched::monotonic_ns().saturating_sub(t0) / 1000));
+                }
+                return true;
+            }
+            Some(crate::flush_logic::SdProg::Busy) => {}
+            _ => return false,
+        }
+        if sched::monotonic_ns().saturating_sub(t0) > 5_000_000_000 { return false; }
+        core::hint::spin_loop();
+    }
 }
 
 /// Write one 4096-byte block to device `dev_idx` at logical block `blk`.

@@ -29,8 +29,38 @@ pub trait BlockDevice: Send + Sync {
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         self.write_sectors(lba, buf)
     }
-    /// Commit any volatile write cache to stable media.
+    /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
+    /// without data). **Contract:** when this returns `Ok`, every write that
+    /// COMPLETED (its `write_sectors` returned) before `flush` was called is
+    /// durable. Writes still in flight at the time are not covered. A device
+    /// with no volatile cache (`has_volatile_cache() == false`) returns `Ok`
+    /// without doing work: that is accurate, not a shortcut. A device that
+    /// has a cache must never return `Ok` without committing it.
     fn flush(&self) -> Result<(), BlkErr>;
+    /// True when a completed write may still sit in a volatile cache, so
+    /// `flush` has real work to do. Default true (the safe assumption).
+    fn has_volatile_cache(&self) -> bool { true }
+    /// True when the device can make a single write durable by itself
+    /// (Linux `REQ_FUA`: NVMe FUA bit, SCSI FUA). Default false: FUA is
+    /// emulated as write + flush.
+    fn supports_fua(&self) -> bool { false }
+    /// Write with durability flags (`WRITE_PREFLUSH` | `WRITE_FUA`), the
+    /// semantics of Linux `REQ_PREFLUSH` / `REQ_FUA`:
+    ///
+    /// * `WRITE_PREFLUSH`: every write completed before this request is durable
+    ///   before this write starts (flush first, then write).
+    /// * `WRITE_FUA`: when this write completes `Ok`, its own data is durable.
+    ///
+    /// The default emulates both with `flush` around a plain write, and skips
+    /// the flushes on a device with no volatile cache. A device with native
+    /// FUA overrides this and sets the bit on the command.
+    fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
+        let volatile = self.has_volatile_cache();
+        if flags & WRITE_PREFLUSH != 0 && volatile { self.flush()?; }
+        self.write_sectors(lba, buf)?;
+        if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
+        Ok(())
+    }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -45,6 +75,11 @@ pub trait BlockDevice: Send + Sync {
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
 }
+
+/// `write_sectors_flags`: this write's own data is durable on completion.
+pub const WRITE_FUA: u32 = 1;
+/// `write_sectors_flags`: all previously completed writes are durable first.
+pub const WRITE_PREFLUSH: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlkErr {

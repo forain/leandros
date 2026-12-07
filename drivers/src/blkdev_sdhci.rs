@@ -156,6 +156,15 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
 
+/// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
+/// first, FUA = flush after (a flush is a real CMD13 program-done wait).
+pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if flags & crate::blockdev::WRITE_PREFLUSH != 0 && !flush(dev_idx) { return false; }
+    if !write_blocks(dev_idx, blk, buf) { return false; }
+    if flags & crate::blockdev::WRITE_FUA != 0 { return flush(dev_idx); }
+    true
+}
+
 /// Multi-block write: the controller is driven one block at a time (PIO),
 /// so this is a loop over `write_block`. `false` on a short buffer or the
 /// first failing block.
