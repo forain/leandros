@@ -69,6 +69,12 @@ def sparse_hash(path):
     return h.hexdigest()
 
 
+def kclean(o):
+    """Kernel log lines (`[  1.7] [FORK] ...`) are printed on the console while a command runs and can
+    land in the middle of its output, even between the digits of a count: drop them before parsing."""
+    return re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", o)
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     rid = os.environ.get("LEANDROS_RUN_ID", "x")
@@ -140,7 +146,7 @@ def main():
 
         def dmesg_count(pat):
             rc, o = drv("run", f"dmesg | grep -c '{pat}'", "60", timeout=120)
-            m = re.findall(r"^\s*(\d+)\s*$", o, re.M)
+            m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
             return int(m[-1]) if m else -1
 
         replay_pat = "dirty log replayed in memory"
@@ -189,7 +195,8 @@ def main():
                 print(out.strip()[-600:])
             allpass &= good
         rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e 'panicked at' -e 'KERNEL PANIC'", "60", timeout=120)
-        good = "guest-alive-42" in out and not re.search(r"^\s*[1-9]\d*\s*$", out.split("guest-alive-42")[-1], re.M)
+        out = kclean(out)
+        good = "guest-alive-42" in out and re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
         allpass &= good
         try: drv("stop", timeout=60)
