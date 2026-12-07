@@ -126,6 +126,60 @@ fn vd() -> &'static Vdso { unsafe { &*(VD.load(Ordering::Relaxed) as *const Vdso
 
 unsafe fn test_symbols() -> bool { check("vdso_symbols", VD.load(Ordering::Relaxed) != 0) }
 
+fn elf_hash(s: &[u8]) -> u32 {
+    let mut h = 0u32;
+    for &c in s { h = (h << 4).wrapping_add(c as u32); let g = h & 0xf000_0000; if g != 0 { h ^= g >> 24; } h &= !g; }
+    h
+}
+
+/// The Go runtime's lookup (runtime/vdso_linux.go): DT_VERSYM/DT_VERDEF must exist, the version
+/// LINUX_2.6 (x86_64) / LINUX_2.6.39 (arm64) must be found in verdef by name and hash, and the
+/// clock_gettime symbol's versym must name it. A vDSO without these crashed every Go binary (podman).
+unsafe fn test_go_versions() -> bool {
+    let base = vd().base;
+    #[cfg(target_arch = "x86_64")] let (ver, symn) = (&b"LINUX_2.6"[..], &b"__vdso_clock_gettime"[..]);
+    #[cfg(target_arch = "aarch64")] let (ver, symn) = (&b"LINUX_2.6.39"[..], &b"__kernel_clock_gettime"[..]);
+    let phoff: u64 = rd(base + 32);
+    let mut dynp = 0usize;
+    for i in 0..rd::<u16>(base + 56) as usize {
+        let ph = base + phoff as usize + i * 56;
+        if rd::<u32>(ph) == 2 { dynp = base + rd::<u64>(ph + 8) as usize; }
+    }
+    let (mut hash, mut sym, mut strt, mut vsym, mut vdef) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut d = dynp;
+    while dynp != 0 {
+        let tag: u64 = rd(d); let val: u64 = rd(d + 8);
+        match tag { 0 => break, 4 => hash = base + val as usize, 5 => strt = base + val as usize, 6 => sym = base + val as usize,
+                    0x6fff_fff0 => vsym = base + val as usize, 0x6fff_fffc => vdef = base + val as usize, _ => {} }
+        d += 16;
+    }
+    let mut ok = hash != 0 && sym != 0 && strt != 0 && vsym != 0 && vdef != 0;
+    let mut want = 0u16;
+    if ok {
+        let mut v = vdef;
+        loop {
+            let flags: u16 = rd(v + 2); let ndx: u16 = rd(v + 4); let h: u32 = rd(v + 8);
+            let aux = v + rd::<u32>(v + 12) as usize;
+            let np = strt + rd::<u32>(aux) as usize;
+            let mut k = 0; while k < ver.len() && rd::<u8>(np + k) == ver[k] { k += 1; }
+            if flags & 1 == 0 && h == elf_hash(ver) && k == ver.len() && rd::<u8>(np + k) == 0 { want = ndx; break; }
+            let nx: u32 = rd(v + 16);
+            if nx == 0 { break; }
+            v += nx as usize;
+        }
+        ok = want != 0;
+    }
+    if ok {
+        ok = false;
+        for i in 1..rd::<u32>(hash + 4) as usize {
+            let np = strt + rd::<u32>(sym + i * 24) as usize;
+            let mut k = 0; while k < symn.len() && rd::<u8>(np + k) == symn[k] { k += 1; }
+            if k == symn.len() && rd::<u8>(np + k) == 0 { ok = rd::<u16>(vsym + i * 2) & 0x7fff == want; break; }
+        }
+    }
+    check("vdso_go_versions", ok)
+}
+
 unsafe fn fast_path_on() -> bool { rd::<u32>(vd().base - 4096 + 4) & 1 != 0 }
 
 /// vDSO against syscall for each clock: sys-before <= vdso <= sys-after for the
@@ -403,6 +457,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     let mut fails = 0;
     if !test_symbols() { return 1; }
     out(if fast_path_on() { "vdso fast path: ON\n" } else { "vdso fast path: OFF (syscall fallback)\n" });
+    if !test_go_versions() { fails += 1; }
     if !test_crosscheck() { fails += 1; }
     if !test_gtod_time_getres() { fails += 1; }
     if !test_fallback_clocks() { fails += 1; }

@@ -357,10 +357,18 @@ fn build_image(img: &mut [u8; 4096]) {
         ("__kernel_clock_getres", off_of(&vdso_sym_cgr)),
     ] };
     let n = syms.len();
+    // Symbol versioning, as in the kernel's own vDSOs: the Go runtime (podman
+    // and every other Go program) looks `__vdso_clock_gettime` up by version
+    // (LINUX_2.6 on x86_64, LINUX_2.6.39 on arm64) and dereferences versym/verdef.
+    #[cfg(target_arch = "x86_64")] const VER: &str = "LINUX_2.6";
+    #[cfg(target_arch = "aarch64")] const VER: &str = "LINUX_2.6.39";
+    const BASE: &str = "linux-vdso.so.1";
     const DYN: usize = 0x100;
-    const HASH: usize = 0x160;
+    const HASH: usize = 0x1a0;
     let symtab = (HASH + (2 + 1 + (n + 1)) * 4 + 7) & !7;
-    let strtab = symtab + (n + 1) * 24;
+    let versym = symtab + (n + 1) * 24;
+    let verdef = (versym + (n + 1) * 2 + 7) & !7;
+    let strtab = verdef + 2 * 28;
     // dynstr
     let mut so = strtab + 1;
     let mut name_off = [0u32; 16];
@@ -369,8 +377,24 @@ fn build_image(img: &mut [u8; 4096]) {
         img[so..so + name.len()].copy_from_slice(name.as_bytes());
         so += name.len() + 1;
     }
+    let ver_name = (so - strtab) as u32;
+    img[so..so + VER.len()].copy_from_slice(VER.as_bytes());
+    so += VER.len() + 1;
+    let base_name = (so - strtab) as u32;
+    img[so..so + BASE.len()].copy_from_slice(BASE.as_bytes());
+    so += BASE.len() + 1;
     let strsz = so - strtab;
     assert!(so <= BLOB_OFF);
+    fn elf_hash(s: &str) -> u32 {
+        let mut h = 0u32;
+        for c in s.bytes() {
+            h = (h << 4).wrapping_add(c as u32);
+            let g = h & 0xf000_0000;
+            if g != 0 { h ^= g >> 24; }
+            h &= !g;
+        }
+        h
+    }
     // ELF header
     img[0..4].copy_from_slice(b"\x7fELF");
     img[4] = 2; img[5] = 1; img[6] = 1; // 64-bit, LE, version
@@ -391,11 +415,24 @@ fn build_image(img: &mut [u8; 4096]) {
     let p = 64 + 56;
     put32(img, p, 2); put32(img, p + 4, 4);
     put64(img, p + 8, DYN as u64); put64(img, p + 16, DYN as u64);
-    put64(img, p + 32, 96); put64(img, p + 40, 96); put64(img, p + 48, 8);
-    // dynamic: HASH STRTAB SYMTAB STRSZ SYMENT NULL
+    put64(img, p + 32, 144); put64(img, p + 40, 144); put64(img, p + 48, 8);
+    // dynamic: HASH STRTAB SYMTAB STRSZ SYMENT VERSYM VERDEF VERDEFNUM NULL
     for (i, (tag, val)) in [(4u64, HASH as u64), (5, strtab as u64), (6, symtab as u64),
-                            (10, strsz as u64), (11, 24), (0, 0)].iter().enumerate() {
+                            (10, strsz as u64), (11, 24),
+                            (0x6fff_fff0, versym as u64), (0x6fff_fffc, verdef as u64),
+                            (0x6fff_fffd, 2), (0, 0)].iter().enumerate() {
         put64(img, DYN + i * 16, *tag); put64(img, DYN + i * 16 + 8, *val);
+    }
+    // versym: index 0 local, every exported symbol is version 2 (VER).
+    for i in 1..=n { put16(img, versym + i * 2, 2); }
+    // verdef 1: the file itself (VER_FLG_BASE); verdef 2: VER.
+    for (k, (flags, name, nxt)) in [(1u16, base_name, 28u32), (0, ver_name, 0)].iter().enumerate() {
+        let d = verdef + k * 28;
+        let nm = if k == 0 { BASE } else { VER };
+        put16(img, d, 1); put16(img, d + 2, *flags); put16(img, d + 4, (k + 1) as u16);
+        put16(img, d + 6, 1); put32(img, d + 8, elf_hash(nm));
+        put32(img, d + 12, 20); put32(img, d + 16, *nxt);
+        put32(img, d + 20, *name); put32(img, d + 24, 0);
     }
     // SysV hash: one bucket, a single chain through every symbol.
     put32(img, HASH, 1); put32(img, HASH + 4, (n + 1) as u32);
