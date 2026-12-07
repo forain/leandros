@@ -366,7 +366,7 @@ xfsinode (`XFSINODE_BREAK_CHECK=1 XFS_KIND=xa|xs xfsinode-test.sh`, `XFSINODE_BR
 | break | class | meaning |
 |---|---|---|
 | 1 stale finobt | FAIL-selfcheck | the allocator's own post-commit structure check refuses |
-| 2 | FAIL | Linux's replay + `xfs_repair -n` or counters disagree |
+| 2 | FAIL or FAIL-notclean-mount | Linux's replay + `xfs_repair -n` or counters disagree |
 | 3 | FAIL, FAIL-linux or FAIL-notclean-mount | Linux's view of the replayed image is not our manifest |
 | 4 agi freecount | FAIL-selfcheck | same structure check |
 | 5 | FAIL-ours or FAIL-notclean-mount | our replay differs, or the clean image no longer mounts clean |
