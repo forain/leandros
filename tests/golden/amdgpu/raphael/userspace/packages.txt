@@ -1,0 +1,5 @@
+mesa 1:26.3.1-3
+vulkan-radeon 1:26.3.1-3
+libdrm 2.4.134-1
+linux-firmware-amdgpu 20261124-1
+mesa 1:26.3.1-3

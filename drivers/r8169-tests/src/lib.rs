@@ -268,10 +268,215 @@ mod tests {
             // Loops that wait on a PHY bit may not terminate against a mock;
             // only the bound must hold.
             let _ = fw_run(&prog.code, &mut m, 200_000);
+            if name == "rtl8125b-2.fw" {
+                // linux-firmware 20200713: 800 actions, header version string.
+                assert!(prog.version_str().starts_with("rtl8125b-2"), "{}", prog.version_str());
+                assert!(prog.code.len() > 100);
+            }
             eprintln!("{}: version '{}', {} actions, {} writes", name, prog.version_str(), prog.code.len(), m.log.len());
             n += 1;
         }
         eprintln!("{} firmware files parsed", n);
+    }
+
+    // ── RTL8125B (Linux r8169_main.c / r8169_phy_config.c / realtek_main.c) ──
+
+    #[test]
+    fn chip_id_table_8125() {
+        // rtl_chip_infos[]: TxConfig >> 20 & 0xfcf. The desktop's RTL8125B
+        // (10ec:8125 rev 05) reads XID 0x641.
+        let c = identify(0x641, true);
+        assert_eq!((c.ver, c.name, c.fw), (63, "RTL8125B", Some("rtl_nic/rtl8125b-2.fw")));
+        assert_eq!(c.ver, VER_8125B);
+        // The low XID bits that the 0x7cf mask ignores (bits 4..5 hold the
+        // revision-dependent part) do not change the match.
+        assert_eq!(identify(0x641 | 0x030, true).ver, 63);
+        assert_eq!(identify(0x609, true).name, "RTL8125A");
+        assert_eq!(identify(0x609, true).ver, 61);
+        for (x, n) in [(0x688u16, "RTL8125D"), (0x689, "RTL8125D"), (0x68a, "RTL8125K"), (0x68b, "RTL9151A")] {
+            let c = identify(x, true);
+            assert_eq!((c.ver, c.name), (64, n), "xid {:x}", x);
+        }
+        assert_eq!(identify(0x688, true).fw, Some("rtl_nic/rtl8125d-1.fw"));
+        assert_eq!(identify(0x689, true).fw, Some("rtl_nic/rtl8125d-2.fw"));
+        assert_eq!(identify(0x708, true).ver, 65);
+        assert_eq!(identify(0x681, true).ver, 66);
+        // gmii flag does not turn an 8125 into anything else.
+        assert_eq!(identify(0x641, false).ver, 63);
+        // Only the 8125B has a driver path.
+        assert!(is_8125(63) && is_8125(61) && !is_8125(52) && !is_8125(0));
+        assert!(is_8125_supported(63) && !is_8125_supported(61) && !is_8125_supported(64));
+        // New rows must not capture any 8168/8101/8110 XID or unknowns.
+        for x in 0..0x1000u16 {
+            let c = identify(x & 0xfcf, true);
+            if c.ver >= 61 { assert!(matches!(x & 0x7cf, 0x681 | 0x708 | 0x68b | 0x68a | 0x689 | 0x688 | 0x641 | 0x609), "{:x}", x); }
+        }
+        assert_eq!(identify(0x541, true).ver, 46);
+        assert_eq!(identify(0x54b, true).ver, 52);
+        assert_eq!(identify(0x7c8, true).ver, VER_NONE);
+        assert_eq!(identify(0x000, true).ver, VER_NONE);
+        assert!(is_8168g_up(63)); // OCP-mapped PHY and MAC MCU
+        assert!(!is_8168evl_up(63)); // no TXCFG_AUTO_FIFO, no ERI MAC address
+    }
+
+    #[test]
+    fn register_map_8125() {
+        // enum rtl8125_registers
+        assert_eq!((INTR_MASK_8125, INTR_STATUS_8125, TX_POLL_8125), (0x38, 0x3c, 0x90));
+        assert_eq!((INT_CFG0_8125, INT_CFG1_8125), (0x34, 0x7a));
+        assert_eq!((RSS_CTRL_8125, Q_NUM_CTRL_8125, EEE_TXIDLE_TIMER_8125), (0x4500, 0x4800, 0x6048));
+        assert_eq!(MAC0_BKP, 0x19e0);
+        // rtl_init_rxcfg for VER_63: RX_FETCH_DFLT_8125 | RX_DMA_BURST | RX_PAUSE_SLOT_ON.
+        assert_eq!(RX_FETCH_DFLT_8125, 0x4000_0000);
+        assert_eq!(RX_PAUSE_SLOT_ON, 0x800);
+        assert_eq!(RX_VLAN_8125, 0x00c0_0000);
+        assert_eq!(eee_txidle_timer(1500), 1546);
+        // rtl_hw_start_8125_common: VER_63 gets 0x0200 / 0x0000, others 0x0300 / 0x0020.
+        assert_eq!(mac_ocp_8125_variant(63), (0x0200, 0x0000));
+        assert_eq!(mac_ocp_8125_variant(61), (0x0300, 0x0020));
+        assert_eq!(mac_ocp_8125_variant(64), (0x0300, 0x0020));
+        // 0xa00..0xa80 step 4: 32 coalescing registers, not the 0xa00..0xb00 of the later parts.
+        assert_eq!(COALESCE_CLEAR_8125B.step_by(4).count(), 32);
+        assert_eq!(COALESCE_CLEAR_8125B.end, 0xa80);
+    }
+
+    #[test]
+    fn ephy_table_8125b() {
+        // rtl_hw_start_8125b e_info_8125b
+        assert_eq!(EPHY_8125B.len(), 6);
+        assert_eq!(EPHY_8125B[0], (0x0b, 0xffff, 0xa908));
+        assert_eq!(EPHY_8125B[1], (0x1e, 0xffff, 0x20eb));
+        assert_eq!(EPHY_8125B[2], (0x4b, 0xffff, 0xa908));
+        assert_eq!(EPHY_8125B[3], (0x5e, 0xffff, 0x20eb));
+        assert_eq!(EPHY_8125B[4], (0x22, 0x0030, 0x0020));
+        assert_eq!(EPHY_8125B[5], (0x62, 0x0030, 0x0020));
+        // bits never fall outside their mask
+        for &(_, m, b) in EPHY_8125B { assert_eq!(b & !m, 0); }
+    }
+
+    #[derive(Default)]
+    struct PhyRec { ops: Vec<String> }
+    impl PhyOps for PhyRec {
+        fn modify_paged(&mut self, page: u32, reg: u32, mask: u32, set: u32) { self.ops.push(format!("pg {:x}.{:x} &!{:04x} |{:04x}", page, reg, mask, set)); }
+        fn param_g(&mut self, parm: u32, mask: u32, set: u32) { self.ops.push(format!("g {:x} &!{:04x} |{:04x}", parm, mask, set)); }
+        fn param_8125(&mut self, parm: u32, mask: u32, set: u32) { self.ops.push(format!("8125 {:x} &!{:04x} |{:04x}", parm, mask, set)); }
+    }
+
+    #[test]
+    fn phy_table_8125b_matches_linux() {
+        let mut r = PhyRec::default();
+        run_phy_ops(PHY_8125B, &mut r);
+        let want = [
+            "pg a44.11 &!0000 |0800",   // rtl8168g_enable_gphy_10m
+            "pg ac4.13 &!00f0 |0090",
+            "pg ad3.10 &!0003 |0001",
+            "8125 80f5 &!ffff |760e",
+            "8125 8107 &!ffff |360e",
+            "8125 8551 &!ff00 |0800",
+            "pg bf0.10 &!e000 |a000",
+            "pg bf4.13 &!0f00 |0300",
+            "g 8044 &!ffff |2417", "g 804a &!ffff |2417", "g 8050 &!ffff |2417", "g 8056 &!ffff |2417",
+            "g 805c &!ffff |2417", "g 8062 &!ffff |2417", "g 8068 &!ffff |2417", "g 806e &!ffff |2417",
+            "g 8074 &!ffff |2417", "g 807a &!ffff |2417",
+            "pg a4c.15 &!0000 |0040",
+            "pg bf8.12 &!e000 |a000",
+            "pg a5b.12 &!8000 |0000",   // rtl8125_legacy_force_mode
+            "pg a43.10 &!0004 |0000",   // rtl8168g_disable_aldps
+            "pg a43.11 &!0000 |0010",   // rtl8168g_config_eee_phy
+            "pg a6d.14 &!0010 |0000",   // rtl8125_common_config_eee_phy
+            "pg a42.14 &!0080 |0000",
+            "pg a4a.11 &!0200 |0000",
+        ];
+        assert_eq!(r.ops.len(), want.len());
+        for (i, w) in want.iter().enumerate() { assert_eq!(&r.ops[i], w, "step {}", i); }
+    }
+
+    #[test]
+    fn two_point_five_g_advertisement() {
+        // rtl822x_config_aneg: AN_10GBT_CTRL ADV2_5G = bit 7, ADV5G bit 8, ADV10G bit 12.
+        assert_eq!(adv_10gbt(0x0000, true), 0x0080);
+        assert_eq!(adv_10gbt(0x0080, false), 0x0000);
+        assert_eq!(adv_10gbt(0x1180, true), 0x0080);   // 5G/10G bits are cleared
+        assert_eq!(adv_10gbt(0x0e00, true), 0x0e80);   // unrelated bits survive
+        assert_eq!(adv_10gbt(0x0e80, false), 0x0e00);
+        // rtl822x_get_features: PMA_SPEED bit 13 = 2.5G
+        assert!(supports_2_5g(0x2000) && supports_2_5g(0xe000) && !supports_2_5g(0x1fff));
+        // RTL822X_VND2_TO_PAGE / _TO_PAGE_REG for the registers we address
+        let page = |r: u32| r >> 4;
+        let preg = |r: u32| 16 + ((r & 0xf) >> 1);
+        assert_eq!((page(0xa5d4), preg(0xa5d4)), (VND2_PAGE_10GBT, VND2_REG_10GBT_CTRL));
+        assert_eq!((page(0xa5d6), preg(0xa5d6)), (VND2_PAGE_10GBT, VND2_REG_10GBT_STAT));
+        assert_eq!((page(0xa616), preg(0xa616)), (VND2_PAGE_PMA_SPEED, VND2_REG_PMA_SPEED));
+        assert_eq!((page(0xa6d4), preg(0xa6d4)), (VND2_PAGE_EEE_ADV2, VND2_REG_EEE_ADV2));
+        // rtl8125_phy_param: 0xb87c / 0xb87e are page 0xb87 registers 0x16 / 0x17
+        assert_eq!((page(0xb87c), preg(0xb87c)), (0xb87, 0x16));
+        assert_eq!((page(0xb87e), preg(0xb87e)), (0xb87, 0x17));
+    }
+
+    #[test]
+    fn physr_decode_matches_rtlgen_decode_physr() {
+        let d = |v| decode_physr(v);
+        assert_eq!(d(0x0000), PhySr { speed: 10, full: false, master: false });
+        assert_eq!(d(0x0008), PhySr { speed: 10, full: true, master: false });
+        assert_eq!(d(0x0018), PhySr { speed: 100, full: true, master: false });
+        assert_eq!(d(0x0028), PhySr { speed: 1000, full: true, master: false });
+        assert_eq!(d(0x0828), PhySr { speed: 1000, full: true, master: true });
+        assert_eq!(d(0x0218), PhySr { speed: 2500, full: true, master: false });
+        assert_eq!(d(0x0a18), PhySr { speed: 2500, full: true, master: true });
+        assert_eq!(d(0x0228), PhySr { speed: 5000, full: true, master: false });
+        assert_eq!(d(0x0208), PhySr { speed: 10000, full: true, master: false });
+        // master is only reported at >= 1 Gbit/s
+        assert_eq!(d(0x0818), PhySr { speed: 100, full: true, master: false });
+        // bits outside the speed/duplex/master fields are ignored
+        assert_eq!(d(0x0218 | 0x0001 | 0x0002 | 0x0004 | 0xf000).speed, 2500);
+        // the 0x30 and 0x600 bits together (0x0630) are not an assigned encoding
+        assert_eq!(d(0x0630).speed, 0);
+    }
+
+    /// rtl_fw_format_ok / rtl_fw_data_ok on the shape of rtl8125b-2.fw: a
+    /// headered file whose code is the MAC-MCU patch (MDIO_CHG 1 ... 0).
+    #[test]
+    fn firmware_8125_style_file() {
+        let code = vec![
+            act(FW_PHY_WRITE, 0x1f, 0x0000),
+            act(FW_PHY_MDIO_CHG, 0, 1),
+            act(FW_PHY_WRITE, 0x1f, 0x0000),
+            act(FW_PHY_WRITE, 0x13, 0x8000),
+            act(FW_PHY_WRITE, 0x12, 0x0000),
+            act(FW_PHY_MDIO_CHG, 0, 0),
+            act(FW_PHY_WRITE, 0x1f, 0x0a43),
+            act(FW_PHY_DELAY_MS, 0, 2),
+        ];
+        let f = with_header(&code, "rtl8125b-2 synthetic");
+        let p = fw_parse(&f, "rtl_nic/rtl8125b-2.fw").unwrap();
+        assert_eq!(p.version_str(), "rtl8125b-2 synthetic");
+        assert_eq!(p.code, code);
+        let mut m = Mock::default();
+        assert!(fw_run(&p.code, &mut m, 1000));
+        assert_eq!(m.log, ["pw 1f=0", "mw 1f=0", "mw 13=8000", "mw 12=0", "pw 1f=a43"]);
+        assert_eq!(m.slept, 2);
+        // format rules (rtl_fw_format_ok)
+        assert!(fw_parse(&f[..f.len() - 1], "x").is_err());          // checksum
+        assert!(fw_parse(&f[..3], "x").is_err());                    // < FW_OPCODE_SIZE
+        let mut bad = f.clone(); bad[0x30 - 4] = 0xff; assert_eq!(fw_parse(&bad, "x").err(), Some("checksum mismatch"));
+        // start beyond the end, length beyond the end (checksum re-fixed)
+        let fix = |mut v: Vec<u8>| { v[44] = 0; let s = v.iter().fold(0u8, |a, &b| a.wrapping_add(b)); v[44] = 0u8.wrapping_sub(s); v };
+        let mut b = f.clone(); b[36..40].copy_from_slice(&(f.len() as u32 + 1).to_le_bytes());
+        assert_eq!(fw_parse(&fix(b), "x").err(), Some("start beyond end of file"));
+        let mut b = f.clone(); b[40..44].copy_from_slice(&(code.len() as u32 + 1).to_le_bytes());
+        assert_eq!(fw_parse(&fix(b), "x").err(), Some("length beyond end of file"));
+        // headerless: multiple of 4, name used as the version
+        let raw: Vec<u8> = code.iter().flat_map(|c| c.to_le_bytes()).collect();
+        // a raw file starting with a non-zero action (magic != 0)
+        assert_eq!(fw_parse(&raw[..raw.len() - 1], "n").err(), Some("size not a multiple of 4"));
+        let mut raw2 = vec![act(FW_PHY_WRITE, 0x1f, 1)]; raw2.extend_from_slice(&code[1..]);
+        let rb: Vec<u8> = raw2.iter().flat_map(|c| c.to_le_bytes()).collect();
+        assert_eq!(fw_parse(&rb, "rtl_nic/rtl8125b-2.fw").unwrap().version_str(), "rtl_nic/rtl8125b-2.fw");
+        // rtl_fw_data_ok: bad opcode, bad MDIO_CHG operand, jump out of range
+        assert_eq!(fw_validate(&[act(0xf, 0, 0)]), Err("unknown opcode"));
+        assert_eq!(fw_validate(&[act(FW_PHY_MDIO_CHG, 0, 2)]), Err("bad MDIO_CHG"));
+        assert_eq!(fw_validate(&[act(FW_PHY_BJMPN, 1, 0)]), Err("backward jump out of range"));
+        assert_eq!(fw_validate(&[act(FW_PHY_SKIPN, 5, 0)]), Err("skip out of range"));
     }
 
     #[test]

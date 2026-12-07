@@ -1,0 +1,126 @@
+accel_working                      id=0x00 a=0 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_count_gfx                    id=0x03 a=0 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_count_0                      id=0x03 a=0 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_0                       id=0x02 a=0 b=0 c=0 size=32 -> ok  [0a000000000000000000000000000000...]
+hw_ip_count_1                      id=0x03 a=1 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_1                       id=0x02 a=1 b=0 c=0 size=32 -> ok  [0a000000000000000000000000000000...]
+hw_ip_count_2                      id=0x03 a=2 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_2                       id=0x02 a=2 b=0 c=0 size=32 -> ok  [05000000020000000000000000000000...]
+hw_ip_count_3                      id=0x03 a=3 b=0 c=0 size=4 -> Invalid argument
+hw_ip_info_3                       id=0x02 a=3 b=0 c=0 size=32 -> ok  [00000000000000000000000000000000...]
+hw_ip_count_4                      id=0x03 a=4 b=0 c=0 size=4 -> Invalid argument
+hw_ip_info_4                       id=0x02 a=4 b=0 c=0 size=32 -> ok  [00000000000000000000000000000000...]
+hw_ip_count_5                      id=0x03 a=5 b=0 c=0 size=4 -> Invalid argument
+hw_ip_info_5                       id=0x02 a=5 b=0 c=0 size=32 -> ok  [00000000000000000000000000000000...]
+hw_ip_count_6                      id=0x03 a=6 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_6                       id=0x02 a=6 b=0 c=0 size=32 -> ok  [03000000000000000000000000000000...]
+hw_ip_count_7                      id=0x03 a=7 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_7                       id=0x02 a=7 b=0 c=0 size=32 -> ok  [03000000000000000000000000000000...]
+hw_ip_count_8                      id=0x03 a=8 b=0 c=0 size=4 -> ok  [01000000]
+hw_ip_info_8                       id=0x02 a=8 b=0 c=0 size=32 -> ok  [03000000000000000000000000000000...]
+hw_ip_count_9                      id=0x03 a=9 b=0 c=0 size=4 -> Invalid argument
+hw_ip_info_9                       id=0x02 a=9 b=0 c=0 size=32 -> ok  [00000000000000000000000000000000...]
+fw_version_vce                     id=0x0e a=1 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_uvd                     id=0x0e a=2 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_gmc                     id=0x0e a=3 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_gfx_me                  id=0x0e a=4 b=0 c=0 size=8 -> ok  [0e00000026000000]
+fw_version_gfx_pfp                 id=0x0e a=5 b=0 c=0 size=8 -> ok  [1200000026000000]
+fw_version_gfx_ce                  id=0x0e a=6 b=0 c=0 size=8 -> ok  [0300000026000000]
+fw_version_gfx_rlc                 id=0x0e a=7 b=0 c=0 size=8 -> ok  [1f00000001000000]
+fw_version_gfx_mec                 id=0x0e a=8 b=0 c=0 size=8 -> ok  [1c00000026000000]
+fw_version_smc                     id=0x0e a=10 b=0 c=0 size=8 -> ok  [dd4f540000000000]
+fw_version_sdma                    id=0x0e a=11 b=0 c=0 size=8 -> ok  [0900000034000000]
+fw_version_sos                     id=0x0e a=12 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_asd                     id=0x0e a=13 b=0 c=0 size=8 -> ok  [1901002119010021]
+fw_version_vcn                     id=0x0e a=14 b=0 c=0 size=8 -> ok  [2210120400000000]
+fw_version_rlc_restore_cntl        id=0x0e a=15 b=0 c=0 size=8 -> ok  [0100000001000000]
+fw_version_rlc_restore_gpm         id=0x0e a=16 b=0 c=0 size=8 -> ok  [0100000001000000]
+fw_version_rlc_restore_srm         id=0x0e a=17 b=0 c=0 size=8 -> ok  [0100000001000000]
+fw_version_dmcu                    id=0x0e a=18 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_ta                      id=0x0e a=19 b=0 c=0 size=8 -> Invalid argument
+fw_version_dmcub                   id=0x0e a=20 b=0 c=0 size=8 -> ok  [0037000500000000]
+fw_version_toc                     id=0x0e a=21 b=0 c=0 size=8 -> ok  [0700000000000000]
+fw_version_cap                     id=0x0e a=22 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_rlcp                    id=0x0e a=23 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_rlcv                    id=0x0e a=24 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_mes_kiq                 id=0x0e a=25 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_mes                     id=0x0e a=26 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_imu                     id=0x0e a=27 b=0 c=0 size=8 -> ok  [0000000000000000]
+fw_version_vpe                     id=0x0e a=28 b=0 c=0 size=8 -> ok  [0000000000000000]
+dev_info                           id=0x16 a=0 b=0 c=0 size=448 -> ok  [4e1600000100000002000000c1000000...]
+  dev_info.device_id                    = 0x164e (5710)
+  dev_info.chip_rev                     = 0x1 (1)
+  dev_info.external_rev                 = 0x2 (2)
+  dev_info.pci_rev                      = 0xc1 (193)
+  dev_info.family                       = 0x95 (149)
+  dev_info.num_shader_engines           = 0x1 (1)
+  dev_info.num_shader_arrays_per_engine = 0x1 (1)
+  dev_info.gpu_counter_freq             = 0x186a0 (100000)
+  dev_info.max_engine_clock             = 0x2191c0 (2200000)
+  dev_info.max_memory_clock             = 0x1b7740 (1800000)
+  dev_info.cu_active_number             = 0x2 (2)
+  dev_info.cu_ao_mask                   = 0x3 (3)
+  dev_info.cu_bitmap[0][0]              = 0x3 (3)
+  dev_info.enabled_rb_pipes_mask        = 0x1 (1)
+  dev_info.num_rb_pipes                 = 0x1 (1)
+  dev_info.num_hw_gfx_contexts          = 0x8 (8)
+  dev_info.ids_flags                    = 0x11 (17)
+  dev_info.virtual_address_offset       = 0x10000 (65536)
+  dev_info.virtual_address_max          = 0x800000000000 (140737488355328)
+  dev_info.virtual_address_alignment    = 0x1000 (4096)
+  dev_info.pte_fragment_size            = 0x200000 (2097152)
+  dev_info.gart_page_size               = 0x1000 (4096)
+  dev_info.ce_ram_size                  = 0x10000 (65536)
+  dev_info.vram_type                    = 0xa (10)
+  dev_info.vram_bit_width               = 0x80 (128)
+  dev_info.vce_harvest_config           = 0x0 (0)
+  dev_info.gc_double_offchip_lds_buf    = 0x1 (1)
+  dev_info.prim_buf_gpu_addr            = 0x0 (0)
+  dev_info.pos_buf_gpu_addr             = 0x0 (0)
+  dev_info.cntl_sb_buf_gpu_addr         = 0x0 (0)
+  dev_info.param_buf_gpu_addr           = 0x0 (0)
+  dev_info.prim_buf_size                = 0x0 (0)
+  dev_info.pos_buf_size                 = 0x0 (0)
+  dev_info.cntl_sb_buf_size             = 0x0 (0)
+  dev_info.param_buf_size               = 0x0 (0)
+  dev_info.wave_front_size              = 0x20 (32)
+  dev_info.num_shader_visible_vgprs     = 0x400 (1024)
+  dev_info.num_cu_per_sh                = 0x2 (2)
+  dev_info.num_tcc_blocks               = 0x2 (2)
+  dev_info.gs_vgt_table_depth           = 0x20 (32)
+  dev_info.gs_prim_buffer_depth         = 0x700 (1792)
+  dev_info.max_gs_waves_per_vgt         = 0x20 (32)
+  dev_info.pcie_gen                     = 0x4 (4)
+  dev_info.cu_ao_bitmap[0][0]           = 0x3 (3)
+  dev_info.high_va_offset               = 0xffff800000000000 (18446603336221196288)
+  dev_info.high_va_max                  = 0xffffffffffbf0000 (18446744073705291776)
+  dev_info.pa_sc_tile_steering_override = 0x0 (0)
+  dev_info.tcc_disabled_mask            = 0x0 (0)
+  dev_info.min_engine_clock             = 0x61a80 (400000)
+  dev_info.min_memory_clock             = 0x1b7740 (1800000)
+  dev_info.tcp_cache_size               = 0x0 (0)
+  dev_info.vram_type                    = 0xa (10)
+memory                             id=0x19 a=0 b=0 c=0 size=96 -> ok  [00000020000000000080821e00000000...]
+  vram total=536870912 cpu_accessible=536870912 usage=464437248 max_alloc=383901696
+  gtt total=50158993408 usage=2815938560 max_alloc=37609718784
+vram_gtt                           id=0x14 a=0 b=0 c=0 size=24 -> ok  [0080821e000000000080821e00000000...]
+gds_config                         id=0x13 a=0 b=0 c=0 size=32 -> ok  [00000000000001000000010000000000...]
+vbios_size                         id=0x1b a=1 b=0 c=0 size=4 -> ok  [00ae0000]
+vbios_info                         id=0x1b a=3 b=0 c=0 size=200 -> ok  [5261706861656c2047656e6572696320...]
+vbios_image                        id=0x1b a=2 b=0 c=0 size=44544 -> ok  [55aa57e94e2300000000000000000000...]
+num_handles                        id=0x1c a=0 b=0 c=0 size=8 -> Invalid argument
+vce_clock_table                    id=0x1a a=0 b=0 c=0 size=104 -> ok  [00000000000000000000000000000000...]
+sensor_1                           id=0x1d a=1 b=0 c=0 size=4 -> ok  [58020000]
+sensor_2                           id=0x1d a=2 b=0 c=0 size=4 -> ok  [08070000]
+sensor_3                           id=0x1d a=3 b=0 c=0 size=4 -> ok  [c0da0000]
+sensor_4                           id=0x1d a=4 b=0 c=0 size=4 -> ok  [00000000]
+sensor_5                           id=0x1d a=5 b=0 c=0 size=4 -> ok  [3d000000]
+sensor_6                           id=0x1d a=6 b=0 c=0 size=4 -> ok  [b1030000]
+sensor_7                           id=0x1d a=7 b=0 c=0 size=4 -> ok  [d8040000]
+sensor_8                           id=0x1d a=8 b=0 c=0 size=4 -> ok  [00000000]
+sensor_9                           id=0x1d a=9 b=0 c=0 size=4 -> ok  [00000000]
+sensor_10                          id=0x1d a=10 b=0 c=0 size=4 -> ok  [00000000]
+video_caps_decode                  id=0x21 a=0 b=0 c=0 size=192 -> ok  [00000000000000000000000000000000...]
+video_caps_encode                  id=0x21 a=1 b=0 c=0 size=192 -> ok  [00000000000000000000000000000000...]
+max_ibs_gfx                        id=0x22 a=0 b=0 c=0 size=40 -> ok  [c00000007d0000003100000031000000...]
+uq_fw_areas                        id=0x24 a=0 b=0 c=0 size=64 -> Operation not supported

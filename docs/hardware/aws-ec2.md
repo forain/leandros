@@ -9,7 +9,13 @@ every second, no drift of the guest clock against the host over 60+ s on both ar
 register, admin queue, CREATE_CQ/CREATE_SQ and AENQ layouts held; the first real run found two bugs (below).
 Still open: LLQ (the t3a and t4g nano types do not offer it, see below), aarch64 ITS MSI-X delivery on
 Graviton (no interrupt arrived: polled completions carry the traffic), real EBS beyond the first
-instance, and PCI segments other than the first ECAM one. The design is in `orch/designs/design-ec2.md`.
+instance, and a driver for devices on PCI segments other than the first ECAM one (the kernel keeps every ACPI
+MCFG record and enumerates the extra segments with `pci::scan_extra_segments()`, tested on QEMU `q35` with a
+`pxb-pcie` root, but nothing binds a driver to them yet). Before the real run, the image and AMI tooling, ENA with LLQ
+and MSI-X (mock device), Nitro x86_64 timing without a PIT (the `nitrox86` and `nitrolevel` suites), ACPI-only aarch64
+boot (`a64acpitest`), aarch64 GICv3 ITS MSI/MSI-X and IMDSv2 first-boot setup (`ec2init`, see
+[programs.md](../userland/programs.md#ec2init-ec2-first-boot)) were verified in QEMU or against a mock device only.
+The design is in `orch/designs/design-ec2.md`.
 
 ## Real-instance results and ENA findings (2026-12-06)
 
@@ -51,6 +57,11 @@ NVMe is read-only by default; the controller holding the booted root is also mad
 
 ## Testing without AWS
 
+There is no QEMU model of ENA or of the EBS NVMe model string, so the EC2-specific pieces are exercised in parts: the ENA driver against a mock device (`drivers/ena-tests`), the image
+as a plain NVMe disk under OVMF/AAVMF (below), the AWS commands as a golden dry run, and the timing of a Nitro guest with the suite `nitrolevel` (`runtests --suite nitrolevel`): an x86_64 KVM
+guest started with `-cpu host,level=0xd` (`LEANDROS_X86_KVM_LEVEL=0xd`), which hides CPUID leaves `0x15` and `0x16` and has no PIT or HPET as on Nitro, must take its TSC rate from kvmclock and keep the
+clock within 0.1 % of the host (`nitrox86` covers PIT-absent detection and APIC timer calibration).
+
 ```bash
 scripts/ec2-image-test.sh dryrun        # golden test of every aws/coldsnap command; no AWS call
 scripts/ec2-image-test.sh boot x86_64   # q35 + OVMF, NVMe only, no VGA/default devices, to "login:"
@@ -91,7 +102,7 @@ You provide:
 
 ## ENA network driver and LLQ
 
-The ENA driver (`drivers/src/ena.rs`, core in `ena_hw.rs`) brings up one TX and one RX
+The ENA driver (`drivers/src/ena.rs`, core in `ena_hw.rs`; `ENA` is a Kconfig tristate, so it builds in or as a module, and the module unloads cleanly with its queues, DMA and MSI-X torn down) brings up one TX and one RX
 queue pair. If the device offers the **low-latency queue** (`GET_FEATURE LLQ`) and BAR2 maps, TX
 uses device placement: each frame is one 128-byte entry (two descriptors, then up to 96 bytes of
 header) written to BAR2, mapped write-combining (x86_64 PAT WC, aarch64 Normal-NC), followed by a

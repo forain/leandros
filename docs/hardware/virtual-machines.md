@@ -55,6 +55,14 @@ consequences shape how results are read:
 
 A Raspberry Pi 5 running Linux is an aarch64 KVM host, and `run-qemu.sh` supports it (lane macscripts, 2026-11-22). Its GIC is a GICv2, which KVM cannot present as GICv3, so under KVM the machine line mirrors the host (`gic-version=host`) instead of `gic-version=3`; the kernel drives GICv2 or GICv3 by detection, so the same image boots. The harness scripts that cloned images with the macOS-only `cp -c` go through one helper (`imgclone.CPC`: `cp --reflink=auto --sparse=always` on Linux) in 37 scripts, so they run on Linux hosts. This host's QEMU has no virglrenderer, so the tests that need a virgl GPU (`blanktest`, `portalshottest`) fail there for environmental reasons and `powerctl`'s and `usbunplug`'s `emptyhot` cases skip. The `uartgap` transmit-gap bound (1500 us) is enforced only on aarch64 KVM, taking the minimum over up to three boots because the host can deschedule the vCPU while the guest counter keeps running.
 
+### LeandrOS as the hypervisor
+
+The table above is about QEMU as the host. The kernel can also be the KVM host (`CONFIG_KVM`, aarch64): it keeps EL2, runs QEMU `-accel kvm` guests, and is tested the same way on
+QEMU, which then has to provide EL2 itself. `./scripts/build-all.sh --arch aarch64 --kconfig kvm` (the fragment is `configs/kvm.config`, never used by release builds) builds the variant; the farm
+runs it with `RG_KCFG=kvm regress3.sh <ref> aarch64`. The harness starts `virt` with `virtualization=on` (`LEANDROS_VIRT=1`, EL2 with VHE) and, for the GICv2 variant, `LEANDROS_GIC=2`. The meta-suite
+`kvmgate` runs `kvm`, `kvmv2`, `kvmmte` and `kvmvhe` each in its own `runtests` process (they set process-wide environment) and is preceded by a `CONFIG_KVM` preflight. The same kernel on the real Pi 5
+is in [raspberry-pi-5.md](raspberry-pi-5.md#kvm-on-the-pi).
+
 ### HVF and the GICv3 port
 
 QEMU 11.1 refuses to start an HVF guest on a GICv2 machine (`HVF does not support GICv2
@@ -125,10 +133,10 @@ the drivers accept either device ID.
 
 ### Polling, not interrupts
 
-The block, network, input, sound and entropy drivers poll their queues and set the PCI command
+The network, input, sound and entropy drivers poll their queues (virtio-blk polls for 50 us and then parks, see [drivers.md](drivers.md#block-devices)) and set the PCI command
 register's **Interrupt Disable** bit. A device whose ISR status is never read holds its INTx line
 asserted forever, and on `virt` the four shared PCIe INTx lines would then storm the virtio-gpu
-completion interrupt. Only the GPU takes interrupts (MSI-X on x86_64, a shared INTx line on aarch64). Since lane a64its, aarch64 virtio-net and NVMe (opt-in `nvme.msix=1`) can take MSI-X through the GICv3 ITS (see [drivers.md](drivers.md#interrupts)) on QEMU TCG; HVF has no ITS. The rationale and the generic interrupt
+completion interrupt. Only the GPU and virtio-blk take interrupts (MSI-X on x86_64, a shared INTx line on aarch64); virtio-blk additionally spins briefly and then parks until its completion interrupt. Since lane a64its, aarch64 virtio-net and NVMe (opt-in `nvme.msix=1`) can take MSI-X through the GICv3 ITS (see [drivers.md](drivers.md#interrupts)) on QEMU TCG; HVF has no ITS. The rationale and the generic interrupt
 API are in [drivers.md](drivers.md#interrupts).
 
 ### Entropy
@@ -214,7 +222,8 @@ silicon before believing a hardware path works.
   [sched/src/random.rs](../../sched/src/random.rs),
   [kernel/src/power.rs](../../kernel/src/power.rs)
 - The regression suites run on both architectures under each available accelerator; see
-  [development/testing.md](../development/testing.md).
+  [development/testing.md](../development/testing.md). Harness host-forward ports come from 20000-31999 (below the ephemeral range) with a per-tree offset and a bind check, so parallel
+  worktrees do not collide. `LEANDROS_X86_KVM_LEVEL=0xd` caps the guest's CPUID range (`-cpu host,level=0xd`) to imitate an EC2 Nitro guest with no stated TSC frequency (suite `nitrolevel`, [aws-ec2.md](aws-ec2.md#testing-without-aws)).
 
 ## See also
 

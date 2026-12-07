@@ -3,10 +3,17 @@ extern crate alloc;
 
 #[path = "../../src/rpi_hevc/regs.rs"]
 pub mod regs;
+#[path = "../../src/rpi_hevc/sand.rs"]
+pub mod sand;
+#[path = "../../src/rpi_hevc/sand30.rs"]
+pub mod sand30;
 #[path = "../../src/rpi_hevc/sizing.rs"]
 pub mod sizing;
 #[path = "../../src/rpi_hevc/job.rs"]
 pub mod job;
+
+#[cfg(test)]
+mod sand30_tests;
 
 #[cfg(test)]
 mod tests {

@@ -113,6 +113,7 @@ All are read once, from the kernel command line (`/proc/cmdline`, the stick's `l
 | `f2fs.lazy_s=N` | 5 (1..600) | the lazy-fsync checkpoint deadline |
 | `f2fs.fsync_delay_ms=N` | 1000 (max 10000, 0 = off) | cap of the delayed group-commit window |
 | `f2fs.fsyncbatch=0` | on | turns off per-file fsync, delayed group commit, lazy mode and batched miss fetches (a doomed run fetches only its first miss), for an A/B boot |
+| `f2fs.mra=N` | 8 (1 = off) | blocks fetched per metadata miss (a forward window, the analogue of Linux `f2fs_ra_meta_pages`); cut a cold start's device reads by about 64 % |
 | `f2fs.nostall=0` | on | run requests the pre-nostall way: metadata misses read with the lock held, one run, no undo |
 | `f2fs.cache_kib=N` | RAM/32, 4..64 MiB | block cache size (the probes shrink it to force misses) |
 | `f2fs.statfs_check=1` | off | re-run the full SIT scan on every `statfs` and log mismatches |
@@ -178,7 +179,8 @@ The contract was set by disks-rs, which needs no udev, no `/proc` and no `readli
 
 - `/sys/class/block/<name>/{size,partition,start,dev,removable,queue/logical_block_size,device/model,loop/backing_file}` via `read_dir` + `read_to_string`, with partitions listed both at the top level and inside their disk's directory. `size` and `start` are always in 512-byte sectors regardless of the logical block size, because consumers multiply straight back by 512.
 - `/dev/loop-control` with `LOOP_CTL_GET_FREE`, and `/dev/loop0..7` with `LOOP_SET_FD`, `LOOP_SET_STATUS64`, `LOOP_CLR_FD` (eight nodes exist whether or not attached, Linux's `max_loop` default).
-- BLKPG add/delete partition (in bytes), `seek(End(0))` for device size, and `fsync` on the block fd.
+- BLKPG add/delete partition (in bytes), `seek(End(0))` for device size, and `fsync` on the block fd. `BLKRRPART` and BLKPG add/delete also update the block registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=` (`EBUSY` for a mounted one, as Linux; the write policy stays per PARTUUID, so a rescan never widens write access).
+- Raw writes to a block node go to the device as one `write_blocks` request for the head, body and tail (only a partial first and last block is read first), instead of a request per 4 KiB.
 
 Block ioctls are routed by **fd kind**. A loop device takes its **own** open of the backing file, so the backing fd can be closed. Block-device opens require `root:disk 0660` (enforced at `open` and `access`); before that, uid 1000 could read `/dev/vdb` raw.
 

@@ -637,6 +637,8 @@ pub fn console_restore() {
 
 pub(super) fn mode() -> (u32, u32, u32) { (MODE_W.load(Ordering::Acquire), MODE_H.load(Ordering::Acquire), REFRESH.load(Ordering::Relaxed)) }
 
+fn bo_size(handle: u32, open_id: u32) -> Option<u64> { uapi::kms_bo_size(open_id, handle) }
+
 fn err(e: i32) -> DriverError { DriverError::Errno(e) }
 
 fn fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
@@ -976,6 +978,7 @@ static BACKEND: KmsBackend = KmsBackend {
     fb_destroy,
     present,
     console_restore: Some(console_restore),
+    bo_size: Some(bo_size),
 };
 
 /// Default (CCS is opt-in with `i915.ccs=1`): no I915_FORMAT_MOD_Y_TILED_CCS in IN_FORMATS.
@@ -987,6 +990,7 @@ static BACKEND_NOCCS: KmsBackend = KmsBackend {
     fb_destroy,
     present,
     console_restore: Some(console_restore),
+    bo_size: Some(bo_size),
 };
 
 /// Derive the native mode from the transcoder feeding pipe A; store the

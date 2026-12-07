@@ -37,11 +37,28 @@ const fn c(mask: u16, val: u16, ver: u8, name: &'static str, fw: Option<&'static
 
 /// MAC version 0: unknown chip.
 pub const VER_NONE: u8 = 0;
+/// RTL_GIGA_MAC_VER_63, the RTL8125B (10ec:8125 rev 05 on the AMD desktop).
+pub const VER_8125B: u8 = 63;
 
 /// First match wins, so more specific rows come first (same order as the
-/// reference drivers). The RTL8125/8126 rows are absent: those are separate
-/// PCI ids this driver does not claim.
+/// reference drivers). The RTL8125 rows (MAC versions 61..66) are those of
+/// Linux's `rtl_chip_infos[]` in r8169_main.c; only version 63 (RTL8125B) has
+/// a driver path, the others are identified so the log names them. The 8126
+/// and later parts are absent.
 pub static CHIPS: &[ChipInfo] = &[
+    // 8125BP (r8169_main.c rtl_chip_infos)
+    c(0x7cf, 0x681, 66, "RTL8125BP", Some("rtl_nic/rtl8125bp-2.fw")),
+    // 8125CP
+    c(0x7cf, 0x708, 65, "RTL8125CP", Some("rtl_nic/rtl8125cp-1.fw")),
+    // 8125D / 8125K / 9151A
+    c(0x7cf, 0x68b, 64, "RTL9151A", Some("rtl_nic/rtl9151a-1.fw")),
+    c(0x7cf, 0x68a, 64, "RTL8125K", Some("rtl_nic/rtl8125k-1.fw")),
+    c(0x7cf, 0x689, 64, "RTL8125D", Some("rtl_nic/rtl8125d-2.fw")),
+    c(0x7cf, 0x688, 64, "RTL8125D", Some("rtl_nic/rtl8125d-1.fw")),
+    // 8125B
+    c(0x7cf, 0x641, VER_8125B, "RTL8125B", Some("rtl_nic/rtl8125b-2.fw")),
+    // 8125A
+    c(0x7cf, 0x609, 61, "RTL8125A", Some("rtl_nic/rtl8125a-3.fw")),
     // 8168fp / 8117
     c(0x7cf, 0x54b, 52, "RTL8168fp/RTL8117", None),
     c(0x7cf, 0x54a, 52, "RTL8168fp/RTL8117", Some("rtl_nic/rtl8168fp-3.fw")),
@@ -116,10 +133,188 @@ pub fn identify(xid: u16, gmii: bool) -> &'static ChipInfo {
     p
 }
 
+/// Linux `rtl_is_8125()`: MAC version >= 61 (2.5G parts; own interrupt and
+/// doorbell registers).
+pub fn is_8125(ver: u8) -> bool { ver >= 61 }
+/// The 8125 versions this driver can run (Linux `rtl_hw_start_8125b` path).
+pub fn is_8125_supported(ver: u8) -> bool { ver == VER_8125B }
+
 /// Families with the OCP-mapped PHY and MAC MCU (8168g and later).
 pub fn is_8168g_up(ver: u8) -> bool { ver >= 40 }
 /// 8168e-vl .. 8117, minus the 8106e.
 pub fn is_8168evl_up(ver: u8) -> bool { (34..=52).contains(&ver) && ver != 39 }
+
+// ── RTL8125 register map (r8169_main.c enum rtl8125_registers) ──────────────
+
+/// IntrMask_8125 / IntrStatus_8125 are 32-bit and live at 0x38 / 0x3c (the
+/// 8168's 16-bit IntrMask/IntrStatus at 0x3c/0x3e and TxPoll at 0x38 are
+/// gone); the event bits themselves keep their 8168 positions in the low
+/// half.
+pub const INTR_MASK_8125: usize = 0x38;
+pub const INTR_STATUS_8125: usize = 0x3c;
+/// TxPoll_8125 (16-bit; bit 0 = poll the normal-priority queue).
+pub const TX_POLL_8125: usize = 0x90;
+/// MAC0_BKP: backup copy of the MAC address (`rtl_read_mac_address`).
+pub const MAC0_BKP: usize = 0x19e0;
+pub const INT_CFG0_8125: usize = 0x34;
+pub const INT_CFG1_8125: usize = 0x7a;
+pub const RSS_CTRL_8125: usize = 0x4500;
+pub const Q_NUM_CTRL_8125: usize = 0x4800;
+pub const EEE_TXIDLE_TIMER_8125: usize = 0x6048;
+/// RX_FETCH_DFLT_8125 | RX_PAUSE_SLOT_ON (8125b and later) | RX_DMA_BURST
+/// are the RxConfig base (Linux `rtl_init_rxcfg`, VER_63 .. VER_LAST).
+pub const RX_FETCH_DFLT_8125: u32 = 8 << 27;
+pub const RX_PAUSE_SLOT_ON: u32 = 1 << 11;
+pub const RX_VLAN_8125: u32 = (1 << 22) | (1 << 23);
+
+/// Linux `rtl_set_eee_txidle_timer()`: MTU + ETH_HLEN + 0x20.
+pub fn eee_txidle_timer(mtu: u32) -> u16 { (mtu + 14 + 0x20) as u16 }
+
+/// MAC OCP value pair of `rtl_hw_start_8125_common()` that depends on the
+/// MAC version: (0xe614 set bits under mask 0x0700, 0xe63e set bits under
+/// mask 0x0c30).
+pub fn mac_ocp_8125_variant(ver: u8) -> (u32, u32) {
+    let e614 = match ver { 80 => 0x0f00, 70 => 0x0400, 63 => 0x0200, _ => 0x0300 };
+    let e63e = if ver == 63 { 0x0000 } else { 0x0020 };
+    (e614, e63e)
+}
+
+/// `rtl_hw_start_8125b()` EPHY table: (register, mask, bits). The EPHY
+/// register field is 5 bits wide (`EPHYAR_REG_MASK`), so 0x4b/0x5e/0x62 reach
+/// 0x0b/0x1e/0x02 exactly as in Linux.
+pub static EPHY_8125B: &[(u32, u32, u32)] = &[
+    (0x0b, 0xffff, 0xa908),
+    (0x1e, 0xffff, 0x20eb),
+    (0x4b, 0xffff, 0xa908),
+    (0x5e, 0xffff, 0x20eb),
+    (0x22, 0x0030, 0x0020),
+    (0x62, 0x0030, 0x0020),
+];
+
+/// `rtl_hw_start_8125()`: IntrMitigate-area registers cleared at 8125B start
+/// (0xa00..0xa80 step 4, 32-bit writes).
+pub const COALESCE_CLEAR_8125B: core::ops::Range<usize> = 0xa00..0xa80;
+
+// ── RTL8125B PHY configuration (r8169_phy_config.c) ─────────────────────────
+
+/// One PHY configuration step of `rtl8125b_hw_phy_config()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhyOp {
+    /// Linux `phy_modify_paged(phydev, page, reg, mask, set)`.
+    Paged { page: u16, reg: u8, mask: u16, set: u16 },
+    /// `r8168g_phy_param(phydev, parm, mask, set)`: index in page 0xa43 reg
+    /// 0x13, data modified in reg 0x14.
+    ParamG { parm: u16, mask: u16, set: u16 },
+    /// `rtl8125_phy_param(phydev, parm, mask, set)`: MMD VEND2 0xb87c (index)
+    /// / 0xb87e (data), which `rtl822xb_{read,write}_mmd` reach as page 0xb87
+    /// registers 0x16 / 0x17.
+    Param8125 { parm: u16, mask: u16, set: u16 },
+}
+
+const fn pg(page: u16, reg: u8, mask: u16, set: u16) -> PhyOp { PhyOp::Paged { page, reg, mask, set } }
+const fn pg_(parm: u16, mask: u16, set: u16) -> PhyOp { PhyOp::ParamG { parm, mask, set } }
+const fn p8(parm: u16, mask: u16, set: u16) -> PhyOp { PhyOp::Param8125 { parm, mask, set } }
+
+/// `rtl8125b_hw_phy_config()` after `r8169_apply_firmware()`, in Linux's order:
+/// rtl8168g_enable_gphy_10m, the 0xac4/0xad3 tweaks, the 8125 params,
+/// 0xbf0/0xbf4, the ten 0x8044..0x807a r8168g params, 0xa4c/0xbf8,
+/// rtl8125_legacy_force_mode, rtl8168g_disable_aldps and
+/// rtl8125_config_eee_phy (rtl8168g_config_eee_phy + rtl8125_common_config_eee_phy).
+pub static PHY_8125B: &[PhyOp] = &[
+    pg(0x0a44, 0x11, 0x0000, 0x0800),
+    pg(0x0ac4, 0x13, 0x00f0, 0x0090),
+    pg(0x0ad3, 0x10, 0x0003, 0x0001),
+    p8(0x80f5, 0xffff, 0x760e),
+    p8(0x8107, 0xffff, 0x360e),
+    p8(0x8551, 0xff00, 0x0800),
+    pg(0x0bf0, 0x10, 0xe000, 0xa000),
+    pg(0x0bf4, 0x13, 0x0f00, 0x0300),
+    pg_(0x8044, 0xffff, 0x2417),
+    pg_(0x804a, 0xffff, 0x2417),
+    pg_(0x8050, 0xffff, 0x2417),
+    pg_(0x8056, 0xffff, 0x2417),
+    pg_(0x805c, 0xffff, 0x2417),
+    pg_(0x8062, 0xffff, 0x2417),
+    pg_(0x8068, 0xffff, 0x2417),
+    pg_(0x806e, 0xffff, 0x2417),
+    pg_(0x8074, 0xffff, 0x2417),
+    pg_(0x807a, 0xffff, 0x2417),
+    pg(0x0a4c, 0x15, 0x0000, 0x0040),
+    pg(0x0bf8, 0x12, 0xe000, 0xa000),
+    // rtl8125_legacy_force_mode
+    pg(0x0a5b, 0x12, 0x8000, 0x0000),
+    // rtl8168g_disable_aldps
+    pg(0x0a43, 0x10, 0x0004, 0x0000),
+    // rtl8168g_config_eee_phy
+    pg(0x0a43, 0x11, 0x0000, 0x0010),
+    // rtl8125_common_config_eee_phy
+    pg(0x0a6d, 0x14, 0x0010, 0x0000),
+    pg(0x0a42, 0x14, 0x0080, 0x0000),
+    pg(0x0a4a, 0x11, 0x0200, 0x0000),
+];
+
+/// What `run_phy_ops` drives.
+pub trait PhyOps {
+    fn modify_paged(&mut self, page: u32, reg: u32, mask: u32, set: u32);
+    fn param_g(&mut self, parm: u32, mask: u32, set: u32);
+    fn param_8125(&mut self, parm: u32, mask: u32, set: u32);
+}
+
+pub fn run_phy_ops(ops: &[PhyOp], t: &mut dyn PhyOps) {
+    for op in ops {
+        match *op {
+            PhyOp::Paged { page, reg, mask, set } => t.modify_paged(page as u32, reg as u32, mask as u32, set as u32),
+            PhyOp::ParamG { parm, mask, set } => t.param_g(parm as u32, mask as u32, set as u32),
+            PhyOp::Param8125 { parm, mask, set } => t.param_8125(parm as u32, mask as u32, set as u32),
+        }
+    }
+}
+
+// ── 2.5GBASE-T (realtek_main.c rtl822x_*) ───────────────────────────────────
+
+/// MMD VEND2 0xa5d4 (RTL_MDIO_AN_10GBT_CTRL) is C22 page 0xa5d register 0x12
+/// (`RTL822X_VND2_TO_PAGE` / `_TO_PAGE_REG`); 0xa5d6 (AN_10GBT_STAT) is
+/// register 0x13; 0xa616 (RTL_MDIO_PMA_SPEED) is page 0xa61 register 0x13;
+/// 0xa6d4 (RTL_MDIO_AN_EEE_ADV2) is page 0xa6d register 0x12.
+pub const VND2_PAGE_10GBT: u32 = 0x0a5d;
+pub const VND2_REG_10GBT_CTRL: u32 = 0x12;
+pub const VND2_REG_10GBT_STAT: u32 = 0x13;
+pub const VND2_PAGE_PMA_SPEED: u32 = 0x0a61;
+pub const VND2_REG_PMA_SPEED: u32 = 0x13;
+pub const VND2_PAGE_EEE_ADV2: u32 = 0x0a6d;
+pub const VND2_REG_EEE_ADV2: u32 = 0x12;
+pub const MDIO_AN_10GBT_CTRL_ADV2_5G: u32 = 0x0080;
+pub const MDIO_AN_10GBT_CTRL_ADV5G: u32 = 0x0100;
+pub const MDIO_AN_10GBT_CTRL_ADV10G: u32 = 0x1000;
+pub const MDIO_PMA_SPEED_2_5G: u32 = 0x2000;
+
+/// Linux `rtl822x_get_features()`: 2.5G is supported when PMA_SPEED says so.
+pub fn supports_2_5g(pma_speed: u32) -> bool { pma_speed & MDIO_PMA_SPEED_2_5G != 0 }
+
+/// Linux `rtl822x_config_aneg()` for an 8125: the AN_10GBT_CTRL value with
+/// the 2.5G / 5G / 10G advertisement bits replaced (only 2.5G can be set).
+pub fn adv_10gbt(ctrl: u32, adv_2_5g: bool) -> u32 {
+    let clr = MDIO_AN_10GBT_CTRL_ADV2_5G | MDIO_AN_10GBT_CTRL_ADV5G | MDIO_AN_10GBT_CTRL_ADV10G;
+    (ctrl & !clr) | if adv_2_5g { MDIO_AN_10GBT_CTRL_ADV2_5G } else { 0 }
+}
+
+/// Link state decoded from the PHY's RTL_PHYSR (C22 register 0x1a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhySr { pub speed: u32, pub full: bool, pub master: bool }
+
+/// Linux `rtlgen_decode_physr()`. Unknown speed encodings give speed 0.
+pub fn decode_physr(val: u32) -> PhySr {
+    let speed = match val & ((3 << 4) | (3 << 9)) {
+        0x0000 => 10,
+        0x0010 => 100,
+        0x0020 => 1000,
+        0x0200 => 10000,
+        0x0210 => 2500,
+        0x0220 => 5000,
+        _ => 0,
+    };
+    PhySr { speed, full: val & (1 << 3) != 0, master: speed >= 1000 && val & (1 << 11) != 0 }
+}
 
 // ── descriptors ─────────────────────────────────────────────────────────────
 

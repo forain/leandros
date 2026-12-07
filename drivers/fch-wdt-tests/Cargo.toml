@@ -1,0 +1,14 @@
+# Host unit tests for the AMD FCH watchdog register sequence (drivers/src/fch_wdt_logic.rs),
+# checked against Linux drivers/watchdog/sp5100_tco.c (EFCH-MMIO layout).
+#
+#   cd drivers/fch-wdt-tests && cargo test
+[package]
+name = "fch-wdt-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
