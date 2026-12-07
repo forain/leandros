@@ -72,7 +72,12 @@ rm -rf "$CH"
 
 # ── 4. the guest driver ─────────────────────────────────────────────────────
 cp "$ROOT/scripts/selfhost/guest-build-kernel.sh" "$OUT/"
+# kernel cargo features of the arch's defconfig (what build-all.sh passes as --features)
+KC=$(mktemp -d)
+python3 "$ROOT/scripts/kconfig/to-cargo.py" defconfig --arch "$ARCH" --defconfig "$ROOT/configs/${ARCH}_defconfig" --out "$KC/.config" >&2
+python3 "$ROOT/scripts/kconfig/to-cargo.py" features --arch "$ARCH" --config "$KC/.config" --kmod-list "$KC/kmod-list" > "$OUT/kernel-features"
+rm -rf "$KC"
 ( cd "$OUT"; rm -f SHA256SUMS
-  for f in *.tar.xz *.tar.gz guest-build-kernel.sh leandros-src.rev; do echo "$(sha256 "$f")  $f"; done > SHA256SUMS.tmp
+  for f in *.tar.xz *.tar.gz guest-build-kernel.sh leandros-src.rev kernel-features; do echo "$(sha256 "$f")  $f"; done > SHA256SUMS.tmp
   mv SHA256SUMS.tmp SHA256SUMS )
 echo "✅ staged $ARCH self-host inputs in $OUT ($(du -sh "$OUT" | cut -f1)), source $(cut -c1-12 "$OUT/leandros-src.rev")"

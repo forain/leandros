@@ -13,13 +13,13 @@ static PAGE_REFS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
 
 /// Current reference count for `phys`. `1` if untracked (sole owner).
 pub fn get(phys: usize) -> u32 {
-    PAGE_REFS.lock().get(&phys).copied().unwrap_or(1)
+    crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).get(&phys).copied().unwrap_or(1)
 }
 
 /// Record a new reference to `phys` (called once per additional owner, e.g.
 /// once per sibling created by `clone_as`).
 pub fn inc(phys: usize) {
-    let mut refs = PAGE_REFS.lock();
+    let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     let count = refs.entry(phys).or_insert(1);
     *count += 1;
 }
@@ -27,7 +27,7 @@ pub fn inc(phys: usize) {
 /// [`inc`] for every frame of `frames`, under one acquisition of the table.
 pub fn inc_many(frames: &[usize]) {
     if frames.is_empty() { return; }
-    let mut refs = PAGE_REFS.lock();
+    let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     for &phys in frames {
         *refs.entry(phys).or_insert(1) += 1;
     }
@@ -43,13 +43,13 @@ pub fn try_get(phys: usize) -> Option<u32> {
 /// i.e. somebody besides its owner holds it. One acquisition, O(log n).
 pub fn any_tracked(phys: usize, len: usize) -> bool {
     if len == 0 { return false; }
-    PAGE_REFS.lock().range(phys..phys + len).next().is_some()
+    crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).range(phys..phys + len).next().is_some()
 }
 
 /// Drop one reference to `phys` without freeing it. Removes the tracking
 /// entry once the count returns to 1 (back to sole ownership, untracked).
 pub fn dec(phys: usize) {
-    let mut refs = PAGE_REFS.lock();
+    let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     if let Some(count) = refs.get_mut(&phys) {
         if *count > 1 { *count -= 1; }
         if *count <= 1 { refs.remove(&phys); }
@@ -60,7 +60,7 @@ pub fn dec(phys: usize) {
 /// buddy allocator only if this was the last reference.
 /// Returns true when this was the last reference and the block was freed.
 pub fn unref_or_free(phys: usize, order: usize) -> bool {
-    let mut refs = PAGE_REFS.lock();
+    let mut refs = crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS);
     match refs.get_mut(&phys) {
         Some(count) if *count > 1 => {
             *count -= 1;

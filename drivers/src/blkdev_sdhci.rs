@@ -37,7 +37,7 @@ pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
     counted(dev_idx, true, SD_BLOCK, crate::sdhci::write_block(dev_idx, blk, buf))
 }
 pub use crate::blockdev::{
-    is_f2fs_block0, parse_root_arg, BlkErr, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
+    is_f2fs_block0, parse_root_arg, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
 
 const PATHS: [&str; 8] = [
@@ -156,6 +156,15 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
 
+/// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
+/// first, FUA = flush after (a flush is a real CMD13 program-done wait).
+pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if flags & crate::blockdev::WRITE_PREFLUSH != 0 && !flush(dev_idx) { return false; }
+    if !write_blocks(dev_idx, blk, buf) { return false; }
+    if flags & crate::blockdev::WRITE_FUA != 0 { return flush(dev_idx); }
+    true
+}
+
 /// Multi-block write: the controller is driven one block at a time (PIO),
 /// so this is a loop over `write_block`. `false` on a short buffer or the
 /// first failing block.
@@ -239,3 +248,8 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 
 /// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
+
+// XFS read-only server hooks (lane xfsrosrv): the SD-card build has no raw reads and no XFS.
+pub fn has_xfs(_dev_idx: usize) -> bool { false }
+pub fn fence_ro(_idx: usize) {}
+pub fn unfence(_idx: usize) {}

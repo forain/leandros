@@ -9,6 +9,7 @@
 #![no_std]
 
 pub mod atomic_pool;
+pub mod lockprof;
 pub mod buddy;
 pub mod cow;
 pub mod dma_cache;

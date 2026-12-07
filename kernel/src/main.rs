@@ -1639,10 +1639,18 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     // `sched.wakestat=1`: per-thread wake census and the useful/spurious
     // table of `/proc/wakestat` (sched::gdwake). The per-site wake counts
     // there are always on.
+    // `x86.sysret=0`: syscall exits use iretq only (sysretq fast path off).
+    #[cfg(target_arch = "x86_64")]
+    {
+        extern "C" { fn arch_set_sysret(on: bool); }
+        unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
+    }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
+    if let Some(v) = cmdline_knob("tlb.off") { mm::paging::TLB_OFF.store(v.parse().unwrap_or(0), Ordering::Relaxed); }
+    sched::prof::set_enabled(cmdline_knob("sched.prof").map_or(false, |v| v != "0"));
     sched::gdwake::set_enabled(cmdline_knob("sched.wakestat").map_or(false, |v| v != "0"));
     // `sched.wakeidx=0`: poll-channel wake scans walk every parked task (the
     // pre-lane-wakescan scan); `=2`: the same, counting the wake index's
@@ -1735,6 +1743,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         Some("strict") => sched::uaccess::PAN_STRICT,
         _ => sched::uaccess::PAN_STRICT,
     }, Ordering::Relaxed);
+    #[cfg(target_arch = "aarch64")] arch_aarch64::its::diag2_arm(cmdline_knob("its.diag2") == Some("1"));
     #[cfg(target_arch = "aarch64")] { arch_aarch64::init(unsafe { &*core::ptr::addr_of!(BOOT_INFO) }); }
     #[cfg(target_arch = "aarch64")] kexec::return_boot_fdt();
 
@@ -3020,12 +3029,18 @@ fn acpi_forced() -> bool { cmdline_knob("acpi") == Some("force") }
 /// it off; any failure leaves every driver on INTx / polling.
 #[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
 fn a64_its_init() {
+    a64_its_init_inner();
+    arch_aarch64::its::diag2_done();
+}
+
+#[cfg(all(target_arch = "aarch64", not(any(feature = "rpi5", feature = "raspi4b"))))]
+fn a64_its_init_inner() {
     if cmdline_knob("gic.its") == Some("0") {
         serial_print_str("[ITS] disabled by gic.its=0\n");
         return;
     }
     if !arch_aarch64::gic::is_v3() { return; }
-    let mut base = arch_aarch64::its::acpi_base(0);
+    let mut base = arch_aarch64::its::acpi_pick();
     if base == 0 {
         unsafe {
             boot::device_tree::for_each_compatible(&mut |n| {
@@ -3036,7 +3051,17 @@ fn a64_its_init() {
         }
     }
     if base == 0 { return; }
-    arch_aarch64::its::init(base);
+    let lab = cmdline_knob("its.lab") == Some("1");
+    let sweep = cmdline_knob("its.sweep") == Some("1");
+    let diag2 = cmdline_knob("its.diag2") == Some("1");
+    arch_aarch64::its::set_diag(lab || sweep || diag2 || cmdline_knob("gic.its.force") == Some("1"));
+    if diag2 { arch_aarch64::its::diag2_s0(base); }
+    if arch_aarch64::its::init(base) {
+        if diag2 { arch_aarch64::its::diag2_run(); }
+        if lab { arch_aarch64::its::lab(); }
+        if sweep { arch_aarch64::its::sweep(0, 2048); }
+        arch_aarch64::its::gate(cmdline_knob("gic.its.force") == Some("1"));
+    }
 }
 
 /// aarch64 ACPI platform layer (Limine boot). When the firmware gave no DTB,
@@ -3091,8 +3116,46 @@ fn a64_platform_init(hhdm: u64) {
             serial_print_str("\n");
         }
         arch_aarch64::gic::set_platform(&gic);
-        if let Some(m) = p.madt { arch_aarch64::its::set_acpi_bases(&m.its[..m.its_n]); }
-        for m in &p.iort[..p.iort_n] { arch_aarch64::its::set_rid_map(m.input, m.count, m.output); }
+        if let Some(m) = p.madt {
+            arch_aarch64::its::set_acpi_bases(&m.its[..m.its_n], &m.its_id[..m.its_n]);
+            for i in 0..m.its_n {
+                serial_print_str("[ACPI] ITS["); serial_print_hex(i);
+                serial_print_str("] id="); serial_print_hex(m.its_id[i] as usize);
+                serial_print_str(" base="); serial_print_hex(m.its[i] as usize);
+                serial_print_str("\n");
+            }
+        }
+        for m in &p.iort[..p.iort_n] {
+            arch_aarch64::its::set_rid_map(m.input, m.count, m.output);
+            arch_aarch64::its::set_iort_its_id(m.its_id);
+        }
+        // Compact IORT dump: type/offset/length, then every ID mapping
+        // (input count output -> target node offset, flags) and ITS group ids.
+        boot::acpi_a64::iort_nodes(p.iort_raw, &mut |ty, off, b| {
+            let w = |o: usize| -> usize { if o + 4 <= b.len() { u32::from_le_bytes([b[o], b[o+1], b[o+2], b[o+3]]) as usize } else { 0 } };
+            serial_print_str("[IORT] node ty="); serial_print_hex(ty as usize);
+            serial_print_str(" off="); serial_print_hex(off);
+            serial_print_str(" len="); serial_print_hex(b.len());
+            if ty == 0 {
+                serial_print_str(" its_n="); serial_print_hex(w(16));
+                serial_print_str(" id0="); serial_print_hex(w(20));
+            } else if ty == 2 {
+                serial_print_str(" seg="); serial_print_hex(w(28));
+            }
+            serial_print_str("\n");
+            if ty != 0 && ty != 1 {
+                let (cnt, moff) = (w(8), w(12));
+                for i in 0..cnt.min(8) {
+                    let e = moff + i * 20;
+                    serial_print_str("[IORT]   map in="); serial_print_hex(w(e));
+                    serial_print_str(" n="); serial_print_hex(w(e + 4));
+                    serial_print_str(" out="); serial_print_hex(w(e + 8));
+                    serial_print_str(" ->"); serial_print_hex(w(e + 12));
+                    serial_print_str(" fl="); serial_print_hex(w(e + 16));
+                    serial_print_str("\n");
+                }
+            }
+        });
         if let Some(u) = p.spcr {
             let ns = u.kind == UartKind::Ns16550;
             let moved = arch_aarch64::uart::phys_base() != u.base as usize;

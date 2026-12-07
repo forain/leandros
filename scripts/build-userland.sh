@@ -123,6 +123,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # udptest: UDP semantics, EPOLLET edges of UDP/ICMP/listeners (checked against a host kernel).
     echo "[userland] Building udptest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/udptest" userland/udptest/udptest.c
+    # wakelat: wakeup latency of wait4/waitid/pipe/socket/poll/epoll/futex/signal/nanosleep, affinity.
+    echo "[userland] Building wakelat (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/wakelat" userland/wakelat/wakelat.c -lpthread
     # pollnarrow: blocked /dev/netctl and console readers park on a narrow poll tag.
     echo "[userland] Building pollnarrow (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/pollnarrow" userland/pollnarrow/pollnarrow.c
@@ -175,6 +178,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/mnttest" userland/mnttest/mnttest.c -lpthread
     echo "[userland] Building blkpgtest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/blkpgtest" userland/blkpgtest/blkpgtest.c
+    echo "[userland] Building xfsrotest..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/xfsrotest" userland/xfsrotest/xfsrotest.c
     # wdtd: the /dev/watchdog feeder init supervises; wdttest: the watchdog uapi test (lane piwdt).
     echo "[userland] Building wdtd + wdttest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/wdtd" userland/wdtd/wdtd.c
@@ -195,6 +200,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # preadtest: 8 threads pread/pwrite one shared block-device fd (positional VFS ops).
     echo "[userland] Building preadtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/preadtest" userland/preadtest/preadtest.c -lpthread
+    # nvmebench: fio-like IOPS bench over one block device (lane nvmeq).
+    echo "[userland] Building nvmebench (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/nvmebench" userland/nvmebench/nvmebench.c -lpthread
     # kexectest: kexec_file_load of /boot/kexec (load, re-load, bad flags, unload).
     echo "[userland] Building kexectest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/kexectest" userland/kexectest/kexectest.c

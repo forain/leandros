@@ -170,7 +170,7 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize) -> Ensure {
         // Table is already present; extract the physical address.
         return Ensure::Table((entry & 0x0000_FFFF_FFFF_F000) as *mut u64);
     }
-    let table_phys = match mm::buddy::alloc(0) {
+    let table_phys = match mm::buddy::alloc_user(0) {
         Some(p) => p as *mut u64,
         None => return Ensure::Oom,
     };
@@ -478,7 +478,7 @@ pub unsafe extern "C" fn arch_user_reserved_range(_i: usize, _out: *mut usize) -
 /// Called by `sched::spawn_user` via an `extern "C"` declaration.
 #[no_mangle]
 pub unsafe extern "C" fn arch_alloc_page_table_root() -> usize {
-    match mm::buddy::alloc(0) {
+    match mm::buddy::alloc_user(0) {
         Some(phys) => {
             let virt = mm::phys_to_virt(phys) as *mut u8;
             virt.write_bytes(0, mm::buddy::PAGE_SIZE);
