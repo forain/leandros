@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+use xfs_core::allocfmt::rmap_pack;
 use xfs_core::feature::*;
 use xfs_core::inode::*;
 use xfs_core::inofmt::*;
@@ -97,9 +98,23 @@ fn base_info(dev: &OvR, sb: &Superblock, fs: &Fs<View>) -> (Vec<u64>, u64) {
     (alloc, h)
 }
 
+fn mixh(i: u64) -> u64 {
+    let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+/// Order-independent hash of a live set.
+fn set_hash(s: &BTreeSet<u64>) -> u64 {
+    s.iter().fold(0u64, |h, &i| h.wrapping_add(mixh(i)))
+}
+
 struct Run {
     journal: Vec<Ev>,
     snaps: Vec<Vec<u64>>,
+    /// Set hash after every commit (the big scenarios keep these instead of the sets).
+    hsnaps: Vec<u64>,
+    hashonly: bool,
     acks: Vec<(usize, usize)>,
     base: Vec<u64>,
     base_hash: u64,
@@ -117,7 +132,10 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     };
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
     xl.ino_break = brk();
+    xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let scen = scen();
+    let hashonly = scen == "big" || scen == "full";
+    let leaf_max = (sb.blocksize as u64 - 56) / 16;
     if seed % 4 == 3 {
         xl.iclog_bytes = 2048;
     }
@@ -125,10 +143,23 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         xl.space_limit_bb = 4096;
     }
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let nmax = if scen == "sparse" { 70 + rng.below(90) } else { 60 + rng.below(200) } as usize;
-    let mut mixleft = 80 + rng.below(120);
+    let mut nmax = if scen == "sparse" { 70 + rng.below(90) } else { 60 + rng.below(200) } as usize;
+    // big: more chunk records than an inobt (and finobt) leaf holds, in one AG, and then again
+    // after a drain and a log force (the freed space is reused for tree blocks)
+    if scen == "big" {
+        nmax = ((leaf_max + 4) * 64 + rng.below(300)) as usize;
+    }
+    // full: the AG fills up while the trees are at the edge of a split
+    if scen == "full" {
+        nmax = ((leaf_max + 3) * 64 + rng.below(200)) as usize;
+    }
+    let mut round = 0;
+    let mut consumed = scen != "full";
+    let mut mixleft = if hashonly { 300 + rng.below(300) } else { 80 + rng.below(120) };
     let mut live: Vec<u64> = Vec::new();
     let mut snaps = vec![Vec::new()];
+    let mut hsnaps = vec![0u64];
+    let mut hcur = 0u64;
     let mut acks = vec![(0usize, 0usize)];
     let (mut commits, mut cpseen) = (0usize, 0u64);
     let mut phase = 0;
@@ -137,8 +168,22 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         match phase {
             0 if live.len() >= nmax => phase = 1,
             1 if mixleft == 0 => phase = 2,
-            2 if live.is_empty() => break,
+            2 if live.is_empty() => {
+                if scen == "big" && round == 0 {
+                    round = 1;
+                    mixleft = 100;
+                    xl.log_force().expect("force");
+                    phase = 0;
+                    nmax = ((leaf_max + 2) * 64) as usize;
+                    continue;
+                }
+                break;
+            }
             _ => {}
+        }
+        if !consumed && live.len() > ((leaf_max - 1) * 64) as usize {
+            consumed = true;
+            consume(&mut xl, &sb, &base_alloc, 0, g_keep(&sb) + if sb.blocksize >= 4096 { 3000 } else { (seed % 2) as u32 * 4 });
         }
         let create = match phase {
             0 => true,
@@ -150,14 +195,16 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         };
         let mut tp = xl.trans_alloc(65536).expect("trans_alloc");
         if create {
-            let pref = if seed % 2 == 1 { 1 % ags } else { rng.below(ags) } as u32;
+            let pref = if hashonly { 0 } else if seed % 2 == 1 { 1 % ags } else { rng.below(ags) } as u32;
             let now = (1_700_000_000 + commits as i64, rng.below(1_000_000_000) as u32);
             let mut a = Alloc::new(&mut xl, &mut tp);
             let ino = a.ialloc(pref, 0o100600, 1000 + (rng.below(3) as u32), 100, 0, now).expect("ialloc").expect("no inode space");
             a.iunlink_insert(ino).expect("iunlink insert");
             live.push(ino);
+            hcur = hcur.wrapping_add(mixh(ino));
         } else {
             let ino = live.remove(rng.below(live.len() as u64) as usize);
+            hcur = hcur.wrapping_sub(mixh(ino));
             let mut a = Alloc::new(&mut xl, &mut tp);
             a.iunlink_remove(ino).expect("iunlink remove");
             a.ifree(ino).expect("ifree");
@@ -169,12 +216,20 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
         }
         xl.trans_commit(tp).expect("commit");
         commits += 1;
-        let mut s = live.clone();
-        s.sort();
-        snaps.push(s);
+        if commits % 500 == 0 && std::env::var("XFSINODE_PROGRESS").is_ok() {
+            eprintln!("commits {} live {} t {:?}", commits, live.len(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        }
+        if hashonly {
+            snaps.push(Vec::new());
+        } else {
+            let mut s = live.clone();
+            s.sort();
+            snaps.push(s);
+        }
+        hsnaps.push(hcur);
         match rng.below(14) {
             0 => xl.log_force().expect("force"),
-            1 => {
+            1 if !hashonly => {
                 xl.log_force().expect("force");
                 xl.ail_push_all().expect("ail");
             }
@@ -185,11 +240,52 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
             acks.push((xl.dev.journal.len(), commits));
         }
     }
+    if hashonly {
+        eprintln!("rounds {}", round);
+    }
     if cfg.unmount {
         xl.unmount().expect("unmount");
     }
     eprintln!("stats {:?} head {:?} tail {:?}", xl.stats, xl.head(), xl.tail());
-    Run { journal: xl.dev.journal.clone(), snaps, acks, base: base_alloc, base_hash }
+    Run { journal: xl.dev.journal.clone(), snaps, hsnaps, hashonly, acks, base: base_alloc, base_hash }
+}
+
+/// Blocks of one inode chunk.
+fn g_keep(sb: &Superblock) -> u32 {
+    64 * sb.inodesize as u32 / sb.blocksize
+}
+
+/// Give an empty regular file of the base image every block of AG `agno` but `keep` (as one
+/// transaction chain: mapped extents with their rmap records), so that the AG is full.
+fn consume(xl: &mut XLog<SimDev>, sb: &Superblock, base: &[u64], agno: u32, keep: u32) {
+    let ino = *base.iter().find(|&&i| {
+        if i <= sb.rsumino { return false; }
+        let v = xl.inode_view(i).unwrap();
+        v[2] >> 4 == 0o10 && v[5] == 2 && be64(&v, 56) == 0 && be32(&v, 76) == 0
+    }).expect("an empty regular file");
+    let mut tp = xl.trans_alloc(1 << 20).expect("trans_alloc");
+    let mut d = Dfops::new();
+    let mut fk = load(xl, &mut tp, ino).expect("load");
+    let mut a = Alloc::new(xl, &mut tp);
+    a.xl.lock_ag(a.tp, agno).expect("lock");
+    let (mut off, mut added) = (0u64, 0i64);
+    loop {
+        let free = a.agf_get(agno, 52).expect("agf");
+        if free <= keep {
+            break;
+        }
+        let req = Req { minlen: 1, maxlen: (free - keep).min(MAXEXTLEN), near: None, exact: false, owner: Owner::None };
+        let Some(e) = a.alloc_in_ag(agno, &req).expect("alloc") else { break };
+        d.rmap(RmapOp::Map, e, ino, rmap_pack(off, 0));
+        fk.insert(Ext { off, fsb: ((e.agno as u64) << sb.agblklog) | e.agbno as u64, len: e.len, unw: false }).expect("insert");
+        off += e.len as u64;
+        added += e.len as i64;
+    }
+    eprintln!("consumed {} blocks of AG {}, {} extents, {} left", added, agno, fk.exts.len(), a.agf_get(agno, 52).unwrap());
+    store(&mut a, &mut d, ino, &mut fk, added).expect("store");
+    a.finish(&mut d).expect("finish");
+    drop(a);
+    xl.trans_commit(tp).expect("commit");
 }
 
 fn write_manifest(path: &str, r: &Run, acked: usize, all: bool) {
@@ -199,6 +295,12 @@ fn write_manifest(path: &str, r: &Run, acked: usize, all: bool) {
     writeln!(m, "acked {}", acked).unwrap();
     for (j, s) in r.snaps.iter().enumerate() {
         if !all && j + 1 != r.snaps.len() {
+            continue;
+        }
+        if r.hashonly {
+            if j >= acked {
+                writeln!(m, "snaph {} {:016x}", j, r.hsnaps[j]).unwrap();
+            }
             continue;
         }
         writeln!(m, "snap {} {}", j, s.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
@@ -363,12 +465,17 @@ fn main() {
             let mut hash = String::new();
             let mut acked = 0usize;
             let mut snaps: Vec<(usize, BTreeSet<u64>)> = Vec::new();
+            let mut hsn: Vec<(usize, u64)> = Vec::new();
             for l in txt.lines() {
                 let mut w = l.split_whitespace();
                 match w.next() {
                     Some("base") => base = w.map(|x| x.parse().unwrap()).collect(),
                     Some("hash") => hash = w.next().unwrap().to_string(),
                     Some("acked") => acked = w.next().unwrap().parse().unwrap(),
+                    Some("snaph") => {
+                        let j = w.next().unwrap().parse().unwrap();
+                        hsn.push((j, u64::from_str_radix(w.next().unwrap(), 16).unwrap()));
+                    }
                     Some("snap") => {
                         let j = w.next().unwrap().parse().unwrap();
                         snaps.push((j, w.map(|x| x.parse().unwrap()).collect()));
@@ -377,7 +484,7 @@ fn main() {
                 }
             }
             let replay = a.get(4).map(String::as_str) == Some("replay");
-            let total = snaps.last().map_or(0, |s| s.0);
+            let total = snaps.last().map_or(0, |s| s.0).max(hsn.last().map_or(0, |s| s.0));
             let fail = |why: String| -> ! {
                 println!("STATE j=none acked={} total={} MISMATCH {}", acked, total, why);
                 std::process::exit(1)
@@ -398,8 +505,10 @@ fn main() {
                 if live != listed {
                     fail(format!("allocated-not-base {} inodes, listed {}", live.len(), listed.len()));
                 }
-                match snaps.iter().find(|(j, s)| *j >= acked && *s == live) {
-                    Some((j, _)) => println!("STATE j={} acked={} total={} live={} OK", j, acked, total, live.len()),
+                let lh = set_hash(&live);
+                let found = snaps.iter().find(|(j, s)| *j >= acked && *s == live).map(|x| x.0).or_else(|| hsn.iter().find(|(j, h)| *j >= acked && *h == lh).map(|x| x.0));
+                match found {
+                    Some(j) => println!("STATE j={} acked={} total={} live={} OK", j, acked, total, live.len()),
                     None => fail(format!("live set of {} inodes is no state since commit {}", live.len(), acked)),
                 }
             } else {

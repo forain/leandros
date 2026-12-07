@@ -305,6 +305,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             for (_, b) in &buis {
                 self.bui_one(b, &mut nr, &mut extra)?;
             }
+            nr.sort_by_key(|r| (r.e.agno, r.e.agbno));
+            // the reverse-mapping change is logged before any free: recovery finishes intents in log order
+            if !nr.is_empty() {
+                rui = Some(self.log_rui(&nr));
+            }
             if !extra.is_empty() {
                 // one EFI that covers every free of the chain replaces the first one
                 if let Some(old) = efi.take() {
@@ -314,10 +319,6 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 frees.extend(extra);
                 frees.sort_by_key(|e| (e.agno, e.agbno));
                 efi = Some(self.log_efi(&frees));
-            }
-            nr.sort_by_key(|r| (r.e.agno, r.e.agbno));
-            if !nr.is_empty() {
-                rui = Some(self.log_rui(&nr));
             }
             for (id, _) in &buis {
                 self.log_bud(*id);
