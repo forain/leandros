@@ -135,6 +135,8 @@ for sc in ${NEWSCEN-data busy datameta enospc fault flags}; do
     [ "${nm:-0}" -gt 0 ] && for i in $(seq 1 "${DATA_K:-24}"); do echo "$sc $sd $((1000000 + nm * i / ${DATA_K:-24})) $((i % 2))" >> "$SC"; done
   done
 done
+# equal lines (evenly spaced points of a short run) would race on the same image files
+awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")

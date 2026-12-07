@@ -114,11 +114,13 @@ for sd in 1 2; do
 done
 # k=6354 of lap seed 1 was a BadCrc refusal before the head search compared LSNs
 echo "lap 1 6354 1" >> "$SC"
+# equal lines (evenly spaced points of a short run) would race on the same image files
+awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
 NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
 rc=0; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
 # lane xfsalloc: the same matrix over allocate/free workloads (own script, own work dir); XFSALLOC=0 skips
-if [ "${XFSALLOC:-1}" = 1 ]; then "$XFS_HERE/xfsalloc-test.sh" "${XFSALLOC_N:-24}" "$JOBS" "$BASE" || rc=1; fi
+if [ "${XFSALLOC:-1}" = 1 ]; then OUT= "$XFS_HERE/xfsalloc-test.sh" "${XFSALLOC_N:-24}" "$JOBS" "$BASE" || rc=1; fi
 exit $rc
