@@ -30,8 +30,8 @@
 //! `errors()`), never panics: tests assert the list is empty.
 //!
 //! Not modelled yet (later lanes extend it with their own tests): the RXV
-//! rate bits of RX frames (only the P-RXV RCPI group), TX-free notifications,
-//! beacon offload, the 802.11 HT/VHT/HE IEs of an association response, and
+//! rate bits of RX frames (RCPI only; `RxExtra::prxv0` can set them), beacon
+//! offload, TXS (TX status) packets, the 802.11 HT/VHT/HE IEs of an association response, and
 //! the PSK / SAE / EAPOL authenticator side of the air (plug `wifi_sim`'s in
 //! through the `Air` trait in the lane that has the data path, `mtconn`).
 
@@ -142,6 +142,18 @@ const FIXED_MAP: &[(u32, u32, u32)] = &[
     (0x820e_9000, 0x23400, 0x00200),
     (0x820e_a000, 0x24000, 0x00200),
     (0x820e_c000, 0x24600, 0x00200),
+    (0x820f_0000, 0xa0000, 0x00400),
+    (0x820f_1000, 0xa0600, 0x00200),
+    (0x820f_2000, 0xa0800, 0x00400),
+    (0x820f_3000, 0xa0c00, 0x00400),
+    (0x820f_4000, 0xa1000, 0x00400),
+    (0x820f_5000, 0xa1400, 0x00800),
+    (0x820f_7000, 0xa1e00, 0x00200),
+    (0x820f_9000, 0xa3400, 0x00200),
+    (0x820f_a000, 0xa4000, 0x00200),
+    (0x820f_b000, 0xa4200, 0x00400),
+    (0x820f_c000, 0xa4600, 0x00200),
+    (0x820f_d000, 0xa4800, 0x00800),
 ];
 
 pub const CHIP_ID: u32 = 0x7961;
@@ -161,6 +173,8 @@ pub const TXQ_FWDL: usize = 16;
 pub const TXQ_MCU_WM: usize = 17;
 pub const RXQ_MCU: usize = 0;
 pub const RXQ_DATA: usize = 2;
+/// RX ring 4 (`MT_WFDMA0(0x540)`): TX-free notifications.
+pub const RXQ_TXFREE: usize = 4;
 const N_TXQ: usize = 20;
 const N_RXQ: usize = 8;
 
@@ -220,6 +234,12 @@ pub enum SimErr {
     State(&'static str),
     /// A TLV whose length overruns the command or is below its fixed size.
     BadTlv { tag: u16 },
+    /// TX data descriptor not in the connac2 layout: one buffer holding the
+    /// TXD followed by the hardware TXP (`MT_TXD_SIZE + sizeof(hw_txp)`), the
+    /// frame referenced from the TXP with a valid `msdu_id`.
+    BadTxp,
+    /// A TX token reused before its TX-free notification came back.
+    TokenInUse { token: u16 },
 }
 
 /// Fault injection. Command ids are the `mcu::mcu_*_cmd()` values; the query
@@ -238,6 +258,8 @@ pub struct Faults {
     pub roc_never_granted: bool,
     /// Firmware asserts (coredump event, then dead) on this command.
     pub assert_on: Option<u32>,
+    /// Never post TX-free notifications (the host must not leak tokens silently).
+    pub no_tx_free: bool,
 }
 
 #[derive(Clone)]
@@ -610,6 +632,8 @@ pub struct Sim<M: DmaMem> {
     wfsys_rst: u32,
     ev_q: VecDeque<Vec<u8>>,
     rx_q: VecDeque<Vec<u8>>,
+    free_q: VecDeque<Vec<u8>>,
+    tokens: Vec<u16>,
 
     mode: FwMode,
     n9_rdy: bool,
@@ -671,24 +695,125 @@ fn reid(id: u8) -> u8 {
 pub const PKT_TYPE_NORMAL: u32 = 2;
 pub const PKT_TYPE_RX_EVENT: u32 = 7;
 
+/// `MT_MSDU_ID_VALID` and the TXP length bits (`mt76_connac.h`).
+pub const MSDU_ID_VALID: u16 = 1 << 15;
+pub const TXD_LEN_LAST: u16 = 1 << 15;
+pub const TXD_LEN_MASK: u16 = 0x0fff;
+pub const PKT_TYPE_TXRX_NOTIFY: u32 = 6;
+
+/// A TX-free notification (`PKT_TYPE_TXRX_NOTIFY`, `struct mt76_connac_tx_free`
+/// + `MT_TX_FREE_*` words). Each entry is `(wlan_idx, msdu_id, status, count)`;
+/// every entry emits a "pair" word naming the station, then its msdu word.
+pub fn mk_tx_free(entries: &[(u16, u16, u8, u16)]) -> Vec<u8> {
+    let words = entries.len() * 2;
+    let total = 8 + words * 4;
+    let mut b = alloc::vec![0u8; total];
+    b[0..2].copy_from_slice(&(total as u16).to_le_bytes());
+    let ctrl = (entries.len() as u16 & 0x3ff) | ((PKT_TYPE_TXRX_NOTIFY as u16) << 11);
+    b[2..4].copy_from_slice(&ctrl.to_le_bytes());
+    for (i, &(wcid, msdu, status, count)) in entries.iter().enumerate() {
+        let pair = (1u32 << 31) | ((wcid as u32 & 0x3ff) << 14);
+        let m = ((msdu as u32 & 0x7fff) << 16) | ((status as u32 & 3) << 13) | (count as u32 & 0x1fff);
+        b[8 + i * 8..12 + i * 8].copy_from_slice(&pair.to_le_bytes());
+        b[12 + i * 8..16 + i * 8].copy_from_slice(&m.to_le_bytes());
+    }
+    b
+}
+
 /// The RX data-ring encoding of a received 802.11 frame: RXD dwords 0..5, the
 /// P-RXV group (2 dwords, RCPI in every chain byte of the second) and the
-/// frame, 802.11 header intact (no header translation).
+/// frame, 802.11 header intact (no header translation, no pad).
+///
+/// This is a legal subset of what `mt7921_mac_fill_rx` parses (groups are
+/// optional, in the order 4, 1, 2, 3, 5); the real hardware also sends groups
+/// 4 (frame control, seq, QoS), 1 (CCMP PN for decrypted frames) and 2 (TSF).
+/// `RxExtra` below builds those too.
 pub fn mk_rx_frame(frame: &[u8], rssi: i8) -> Vec<u8> {
-    let total = 24 + 8 + frame.len();
-    let mut b = alloc::vec![0u8; total];
-    let rxd0 = (total as u32 & 0xffff) | (PKT_TYPE_NORMAL << 27);
-    let rxd1 = 1u32 << 13; // GROUP_3 (P-RXV); WLAN_IDX 0
-    let hdr_words = 12u32; // 24-byte header, in 2-byte units
-    let rxd2 = hdr_words << 8;
-    b[0..4].copy_from_slice(&rxd0.to_le_bytes());
-    b[4..8].copy_from_slice(&rxd1.to_le_bytes());
-    b[8..12].copy_from_slice(&rxd2.to_le_bytes());
+    mk_rx_frame_ch(frame, rssi, 0)
+}
+
+/// As `mk_rx_frame`, with the channel in `RXD3.CH_FREQ`.
+pub fn mk_rx_frame_ch(frame: &[u8], rssi: i8, chan: u8) -> Vec<u8> {
+    mk_rx_frame_ext(frame, rssi, chan, &RxExtra::default())
+}
+
+/// Optional RXD groups and flags for `mk_rx_frame_ext`.
+#[derive(Clone, Default)]
+pub struct RxExtra {
+    /// GROUP_4: frame control, TA, seq ctrl, QoS control (read from the frame).
+    pub group4: bool,
+    /// GROUP_1: the 16-byte IV/PN block of a decrypted frame; `Some(pn)` sets
+    /// `SEC_MODE` = CCMP and the PN, most significant byte first (the
+    /// hardware block holds it reversed: block byte `i` = `pn[5 - i]`).
+    pub ccmp_pn: Option<[u8; 6]>,
+    /// GROUP_2: TSF timestamp.
+    pub timestamp: Option<u32>,
+    /// Unicast to me (`RXD3.ADDR_TYPE = U2M`).
+    pub u2m: bool,
+    /// `RXD1.WLAN_IDX`.
+    pub wlan_idx: u16,
+    /// P-RXV dword 0 (rate, mode, nsts, ...); 0 = legacy 1M CCK.
+    pub prxv0: u32,
+}
+
+pub const RXD1_GROUP_1: u32 = 1 << 11;
+pub const RXD1_GROUP_2: u32 = 1 << 12;
+pub const RXD1_GROUP_3: u32 = 1 << 13;
+pub const RXD1_GROUP_4: u32 = 1 << 14;
+pub const CIPHER_AES_CCMP: u32 = 4;
+
+pub fn mk_rx_frame_ext(frame: &[u8], rssi: i8, chan: u8, x: &RxExtra) -> Vec<u8> {
+    let mut hdr = alloc::vec![0u8; 24];
+    let mut rxd1 = RXD1_GROUP_3 | (x.wlan_idx as u32 & 0x3ff);
+    if x.group4 {
+        rxd1 |= RXD1_GROUP_4;
+        let fc = if frame.len() >= 2 { u16::from_le_bytes([frame[0], frame[1]]) } else { 0 };
+        // dword 0: FRAME_CONTROL | TA_LO << 16, dword 1: TA_HI,
+        // dword 2: SEQ_CTRL | QOS_CTL << 16, dword 3: HT control
+        let mut g = [0u8; 16];
+        g[0..2].copy_from_slice(&fc.to_le_bytes());
+        if frame.len() >= 16 {
+            g[2..6].copy_from_slice(&frame[10..14]);
+            g[4..8].copy_from_slice(&frame[12..16]);
+        }
+        if frame.len() >= 24 {
+            g[8..10].copy_from_slice(&frame[22..24]);
+        }
+        let qos = if fc & 0x0088 == 0x0088 && frame.len() >= 26 { u16::from_le_bytes([frame[24], frame[25]]) } else { 0 };
+        g[10..12].copy_from_slice(&qos.to_le_bytes());
+        hdr.extend_from_slice(&g);
+    }
+    if let Some(pn) = x.ccmp_pn {
+        rxd1 |= RXD1_GROUP_1 | (CIPHER_AES_CCMP << 16);
+        let mut g = [0u8; 16];
+        for i in 0..6 {
+            g[i] = pn[5 - i];
+        }
+        hdr.extend_from_slice(&g);
+    }
+    if let Some(ts) = x.timestamp {
+        rxd1 |= RXD1_GROUP_2;
+        hdr.extend_from_slice(&ts.to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 4]);
+    }
+    // P-RXV (group 3): dword 0 rate bits, dword 1 the four RCPI bytes;
     // to_rssi(): dBm = rcpi / 2 - 110
     let rcpi = ((rssi as i32 + 110) * 2).clamp(0, 255) as u32;
     let v1 = rcpi | (rcpi << 8) | (rcpi << 16) | (rcpi << 24);
-    b[28..32].copy_from_slice(&v1.to_le_bytes());
-    b[32..].copy_from_slice(frame);
+    hdr.extend_from_slice(&x.prxv0.to_le_bytes());
+    hdr.extend_from_slice(&v1.to_le_bytes());
+
+    let total = hdr.len() + frame.len();
+    let rxd0 = (total as u32 & 0xffff) | (PKT_TYPE_NORMAL << 27);
+    let mac_hdr_words = 12u32; // 24-byte header, in 2-byte units
+    let rxd2 = mac_hdr_words << 8; // HDR_OFFSET (pad) 0, HDR_TRANS 0
+    let rxd3 = ((chan as u32) << 8) | if x.u2m { 1 << 16 } else { 0 };
+    hdr[0..4].copy_from_slice(&rxd0.to_le_bytes());
+    hdr[4..8].copy_from_slice(&rxd1.to_le_bytes());
+    hdr[8..12].copy_from_slice(&rxd2.to_le_bytes());
+    hdr[12..16].copy_from_slice(&rxd3.to_le_bytes());
+    let mut b = hdr;
+    b.extend_from_slice(frame);
     b
 }
 
@@ -719,6 +844,8 @@ impl<M: DmaMem> Sim<M> {
             wfsys_rst: reg::WFSYS_SW_RST_B_BIT | reg::WFSYS_SW_INIT_DONE,
             ev_q: VecDeque::new(),
             rx_q: VecDeque::new(),
+            free_q: VecDeque::new(),
+            tokens: Vec::new(),
             mode: FwMode::Rom,
             n9_rdy: false,
             sem_held: false,
@@ -759,6 +886,25 @@ impl<M: DmaMem> Sim<M> {
     pub fn take_errors(&mut self) -> Vec<SimErr> {
         core::mem::take(&mut self.errors)
     }
+    /// A WFDMA0 register as last written (prefetch / EXT_CTRL, DUMMY_CR, ...),
+    /// no side effects. `ofs` is relative to the WFDMA0 block (0x600 = TX ring 0 EXT_CTRL).
+    pub fn wfdma_reg(&self, ofs: u32) -> u32 {
+        *self.regs.get(&(reg::WFDMA0_CHIP + ofs)).unwrap_or(&0)
+    }
+
+    /// A chip-space register that has no special model, as last written.
+    pub fn chip_reg(&self, chip: u32) -> u32 {
+        *self.regs.get(&chip).unwrap_or(&0)
+    }
+
+    pub fn glo_cfg(&self) -> u32 {
+        self.glo_cfg
+    }
+
+    pub fn int_ena(&self) -> u32 {
+        self.int_ena
+    }
+
     pub fn mode(&self) -> FwMode {
         self.mode
     }
@@ -866,7 +1012,7 @@ impl<M: DmaMem> Sim<M> {
                     job.next += 1;
                     let frames = self.air.on_scan_channel(band, chan);
                     for f in frames {
-                        self.push_frame(mk_rx_frame(&f.frame, f.rssi));
+                        self.push_frame(mk_rx_frame_ch(&f.frame, f.rssi, chan));
                     }
                     let d = self.cfg.scan_dwell;
                     self.schedule(d, Act::Scan(job));
@@ -937,6 +1083,13 @@ impl<M: DmaMem> Sim<M> {
                 break;
             }
             self.rx_q.pop_front();
+        }
+        while let Some(front) = self.free_q.front() {
+            let d = front.clone();
+            if !self.rx_put(RXQ_TXFREE, &d) {
+                break;
+            }
+            self.free_q.pop_front();
         }
     }
 
@@ -1030,25 +1183,65 @@ impl<M: DmaMem> Sim<M> {
         }
     }
 
-    fn tx_data(&mut self, txwi: Vec<u8>, frame: Option<Vec<u8>>) {
-        // Two buffers: TXD + hardware TXP, then the 802.11 frame. A single buffer
-        // is a TXD followed by the frame.
-        let (txd, frame) = match frame {
-            Some(f) => (txwi, f),
-            None => {
-                let n = mcu::TXD_HW_LEN.min(txwi.len());
-                (txwi[..n].to_vec(), txwi[n..].to_vec())
+    /// The connac2 TX data layout, as `mt7921e_tx_prepare_skb` +
+    /// `mt76_connac_write_hw_txp` + `mt76_dma_add_buf` produce it: ONE
+    /// descriptor buffer (`LAST_SEC0`) holding the 32-byte TXD followed by the
+    /// 32-byte hardware TXP (`msdu_id[4]`, two `{buf0,len0,len1,buf1}` pairs);
+    /// the 802.11 frame is NOT a descriptor buffer, it is fetched from the
+    /// addresses in the TXP (`len & 0xfff`, bit 15 marks the last one).
+    fn tx_data(&mut self, txwi: Vec<u8>, extra: Option<Vec<u8>>) {
+        const TXP_LEN: usize = 32;
+        if extra.is_some() || txwi.len() != mcu::TXD_HW_LEN + TXP_LEN {
+            self.errors.push(SimErr::BadTxp);
+            return;
+        }
+        let txd = txwi[..mcu::TXD_HW_LEN].to_vec();
+        let txp = &txwi[mcu::TXD_HW_LEN..];
+        let msdu = le16(txp, 0);
+        if msdu & MSDU_ID_VALID == 0 {
+            self.errors.push(SimErr::BadTxp);
+            return;
+        }
+        let token = msdu & !MSDU_ID_VALID;
+        let mut frame = Vec::new();
+        let mut last = false;
+        'ptrs: for i in 0..2 {
+            let p = &txp[8 + i * 12..8 + (i + 1) * 12];
+            for (addr, len) in [(le32(p, 0), le16(p, 4)), (le32(p, 8), le16(p, 6))] {
+                if len == 0 && addr == 0 {
+                    break 'ptrs;
+                }
+                last = len & TXD_LEN_LAST != 0;
+                match self.read_buf(addr, (len & TXD_LEN_MASK) as usize) {
+                    Some(mut b) => frame.append(&mut b),
+                    None => return,
+                }
+                if last {
+                    break 'ptrs;
+                }
             }
-        };
-        if self.cur_chan == 0 && self.roc.is_none() {
-            // not on a channel: Linux would never get here without a ROC/BSS
+        }
+        if !last || frame.is_empty() {
+            self.errors.push(SimErr::BadTxp);
+            return;
+        }
+        if self.tokens.contains(&token) {
+            self.errors.push(SimErr::TokenInUse { token });
+        } else {
+            self.tokens.push(token);
         }
         let chan = self.cur_chan;
         let resp = self.air.on_tx(&frame, chan);
+        let wcid = le32(&txd, 4) as u16 & 0x3ff;
         self.tx_frames.push(TxFrame { txd, frame });
-        for f in resp {
-            self.push_frame(mk_rx_frame(&f.frame, f.rssi));
+        if !self.faults.no_tx_free {
+            self.tokens.retain(|&t| t != token);
+            self.free_q.push_back(mk_tx_free(&[(wcid, token, 0, 1)]));
         }
+        for f in resp {
+            self.push_frame(mk_rx_frame_ch(&f.frame, f.rssi, chan));
+        }
+        self.deliver();
     }
 
     // ---- WFSYS reset / ROM state -------------------------------------------------------
@@ -1069,6 +1262,8 @@ impl<M: DmaMem> Sim<M> {
         self.timers.clear();
         self.ev_q.clear();
         self.rx_q.clear();
+        self.free_q.clear();
+        self.tokens.clear();
         self.cur_chan = 0;
     }
 

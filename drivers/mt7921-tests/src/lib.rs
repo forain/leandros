@@ -7,6 +7,12 @@ pub mod bus;
 #[path = "../../src/mt76/fw.rs"]
 pub mod fw;
 
+#[path = "../../src/mt76/regs.rs"]
+pub mod regs;
+
+#[path = "../../src/mt76/dma.rs"]
+pub mod dma;
+
 #[path = "../../src/mt76/mcu.rs"]
 pub mod mcu;
 
@@ -37,3 +43,5 @@ mod he_tests;
 mod mcu_tests;
 #[cfg(test)]
 mod sim_tests;
+#[cfg(test)]
+mod dma_tests;

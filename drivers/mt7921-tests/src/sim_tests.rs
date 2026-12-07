@@ -122,15 +122,22 @@ impl Host {
         let b = q.bufs[i];
         let sim = &mut self.sim;
         sim.mem_mut().write(b, data);
-        let mut ctrl = (data.len() as u32) << 16;
-        let mut b1 = 0;
-        match second {
-            Some(s) => {
-                b1 = b + 2048;
-                sim.mem_mut().write(b1, s);
-                ctrl |= s.len() as u32 | (1 << 14);
-            }
-            None => ctrl |= 1 << 30,
+        // Data frames use the connac2 layout: one buffer = TXD + hardware TXP;
+        // the frame sits in its own buffer, named by the TXP (not by buf1).
+        let mut ctrl = (data.len() as u32) << 16 | 1 << 30;
+        let b1 = 0;
+        if let Some(s) = second {
+            let fb = b + 2048;
+            sim.mem_mut().write(fb, s);
+            let mut txwi = data.to_vec();
+            txwi.resize(32, 0);
+            let mut txp = [0u8; 32];
+            txp[0..2].copy_from_slice(&(0x8000u16 | (i as u16)).to_le_bytes());
+            txp[8..12].copy_from_slice(&(fb as u32).to_le_bytes());
+            txp[12..14].copy_from_slice(&((s.len() as u16) | 0x8000).to_le_bytes());
+            txwi.extend_from_slice(&txp);
+            sim.mem_mut().write(b, &txwi);
+            ctrl = (txwi.len() as u32) << 16 | 1 << 30;
         }
         sim.mem_mut().wr32(d, b as u32);
         sim.mem_mut().wr32(d + 4, ctrl);
