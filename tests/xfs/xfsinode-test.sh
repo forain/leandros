@@ -140,9 +140,9 @@ if [ "${XFSINODE_BREAK_CHECK:-0}" = 1 ] && [ -z "${XFSINODE_BREAK:-}" ]; then
   # Each deliberately broken allocator must fail with ITS expected class (first word of the result
   # line) and with no other class: a generator crash (ERR), a build, sudo or loop failure is not
   # "caught". 1 stale finobt and 4 agi freecount: the allocator's own structure check refuses (FAIL-selfcheck);
-  # 2 no icreate: Linux refuses the log; 3 unlinked pointer not logged: Linux refuses or the allocated set
-  # differs; 5 no bigtime/nrext64: our reader or the Linux mount of the clean image. The nested run's own results file is what is judged, never its exit status.
-  declare -A BREAKEXP=( [1]='FAIL-selfcheck' [2]='FAIL' [3]='FAIL|FAIL-linux' [4]='FAIL-selfcheck' [5]='FAIL-ours|FAIL-notclean-mount' )
+  # 2 no icreate: Linux refuses the log; 3 unlinked pointer not logged: Linux refuses, the allocated set
+  # differs, or the clean image does not mount clean; 5 no bigtime/nrext64: our reader or the Linux mount of the clean image. The nested run's own results file is what is judged, never its exit status.
+  declare -A BREAKEXP=( [1]='FAIL-selfcheck' [2]='FAIL' [3]='FAIL|FAIL-linux|FAIL-notclean-mount' [4]='FAIL-selfcheck' [5]='FAIL-ours|FAIL-notclean-mount' )
   for b in 1 2 3 4 5; do
     bw="$W/break$b"; XFSINODE_BREAK=$b XFS_WORK="$bw" OUT="$bw/results.txt" SWEEP_K=6 XFSINODE_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >"$W/break$b.log" 2>&1
     exp="${BREAKEXP[$b]}"; r="$bw/results.txt"
