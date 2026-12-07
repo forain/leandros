@@ -204,7 +204,7 @@ BUI/ATTRI/XMI intents would show a half-done operation and refuse the mount unti
 exists to finish them. Unlinked-inode lists are not processed (those inodes are unreachable by name).
 
 - `recovimg.sh OUTDIR` makes the image set with Linux's recovered view of each as the oracle:
-  the factory's `xdirty-1..3`, `xcr-1..6` (lib/xfs-log writer crash images, dropped/torn writes),
+  the factory's `xdirty-1..3`, `xcr-1..6` (lib/xfs-log writer crash images, dropped/torn writes; xcr-2/5 have a root dir the random chmod of the writer workload made unreadable for the unprivileged user: a harness problem, `oracle.sh tree` now walks as root),
   `xd2-1..4` (dirty2.sh profiles). Images whose log is not dirty are dropped.
 - suite `xfsrecov` (`.claude/skills/run-leandros/xfsrecov.py`): all images as virtio disks, per
   image `/bin/xfsrotest` (ro mount, full tree/hashes/xattrs/symlinks vs the oracle, write fence),
@@ -279,3 +279,18 @@ exists to finish them. Unlinked-inode lists are not processed (those inodes are 
   and written blocks beyond EOF of inodes without PREALLOC (state comparison must allow it, and a remap must extend the
   destination's size); `read_cached` overlays cancelled buffers, so data must be read from the device (review SF8);
   the harness' acks must claim only what a mid-step checkpoint can hold (the commits before the step).
+
+## Integration (lane xfsint)
+
+xfsrecov (with xfsrosrv, xfscmp) + xfsinode + xfsbmap merged; replay.rs kept every intent (inode-buffer
+replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block LSN never wins, bmbt root layout).
+- The `lap` workload reserved `trans_alloc(1024)` for 500..1500 inodes and (rightly) hit "exceeded its log
+  reservation"; it now reserves `1024 + 272 * n`. Enforcement is unchanged; lap cases test the lap/torn-head path again.
+- xcr-2/xcr-5: our writer is fine. The workload's mode change picked a random mode for the root inode
+  (0o5506 after Linux replay), so the unprivileged `cd` of `oracle.sh tree` failed (and the rest of the walk then ran
+  in the caller's cwd: empty manifest). The tree walk now runs as root in one shell; both images are in the G2 set.
+- One-sector diffs vs Linux (`logcmp.sh -v`): xcr-1 = sector 0, the superblock: sb_lsn (offset 240; ours = LSN of the
+  record that logged the sb buffer, Linux's = the LSN of its own sb transaction at umount of the oracle copy) and the CRC
+  (224). Linux's post-replay write, non-semantic. xd2-4 (dirty2.sh is not deterministic): AG metadata Linux rewrites after
+  replay (CoW staging cleanup: refcountbt numrecs 5 vs 3 plus bnobt/cntbt/rmapbt, AGF, sb copy), the PASSX class;
+  nothing a file sees.
