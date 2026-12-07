@@ -237,7 +237,17 @@ ret_to_user:
     msr  spsr_el1, x23
     
     // Switch address space if needed
+    // Skip the write + flush when TTBR0 already holds this root: every TTBR0
+    // write (arch_set_page_table) flushes, so an unchanged root has nothing
+    // stale. a64.retflush=1 restores the unconditional write + flush.
     cbz  x24, 1f
+    adrp x26, A64_RETFLUSH
+    ldrb w26, [x26, :lo12:A64_RETFLUSH]
+    cbnz w26, 2f
+    mrs  x25, ttbr0_el1
+    cmp  x25, x24
+    b.eq 1f
+2:
     msr  ttbr0_el1, x24
     tlbi vmalle1
     dsb  sy
