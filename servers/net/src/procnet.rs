@@ -209,6 +209,16 @@ pub fn generate(name: &[u8], out: &mut Vec<u8>) -> bool {
             let mut t = alloc::string::String::new();
             drivers::iwlwifi::scan_lines(&mut t);
             let _ = w.write_str(&t);
+            // Wi-Fi netifs of a driver with no radio (yet): their `mt7921:` hardware line (chip, rev, firmware, MAC).
+            for nif in drivers::netdev::iter() {
+                if nif.kind == drivers::netdev::Kind::Wifi && nif.driver() == "mt7921" {
+                    let mut l = alloc::string::String::new();
+                    nif.info_lines(&mut l);
+                    for line in l.lines().filter(|x| x.starts_with("mt7921:")) {
+                        let _ = writeln!(w, "{}", line);
+                    }
+                }
+            }
         }
         b"tcp6" => inet6(&mut w, true),
         b"udp6" => inet6(&mut w, false),
