@@ -283,6 +283,68 @@ impl<'a, D: BlockDev> Log<'a, D> {
             Some(r) => r,
             None => return Err(LogError::BadRecord("no valid record near head")),
         };
+        // A record written without ordering against its predecessors (the middle records of a
+        // checkpoint carry no flush) can land while an earlier one is lost: the bisection sees
+        // only the newest cycle and misses the hole. derived: Linux recovers such a log to the
+        // end of the last record before the hole. Walk the prev-block chain back (at most 8
+        // records, the number of iclogs in flight); at the first link that does not verify, the
+        // newest records are beyond a hole: restart from the nearest valid record before it.
+        // Repeat while the chain breaks: the restart point can itself sit behind another lost
+        // record (up to 8 records of a checkpoint are unflushed at any time).
+        loop {
+            let mut cur = last.clone();
+            let mut broken = false;
+            for _ in 0..8 {
+                if cur.hdr.prev_block >= n || cur.hdr.prev_block == cur.blk {
+                    break;
+                }
+                match self.read_record(cur.hdr.prev_block) {
+                    Ok(p) => {
+                        let end = p.blk + p.total_bb;
+                        let adj = end == cur.blk || (end >= n && end - n == cur.blk);
+                        // The predecessor must be the record of THIS lap: its LSN is the cycle
+                        // and block it sits at. A record of the previous lap that survives in
+                        // the blocks of a dropped one is adjacent too, but carries the wrong LSN.
+                        let pc = if p.blk < cur.blk { cur.hdr.cycle } else { cur.hdr.cycle.wrapping_sub(1) };
+                        let fresh = p.hdr.cycle == pc && p.hdr.lsn == ((pc as u64) << 32 | p.blk as u64);
+                        if !adj || !fresh {
+                            broken = true;
+                            break;
+                        }
+                        cur = p;
+                    }
+                    Err(_) => {
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            let mut moved = false;
+            if broken {
+                let mut b = cur.blk;
+                for _ in 0..8 * 70 {
+                    b = if b == 0 { n - 1 } else { b - 1 };
+                    let mut h = [0u8; BB];
+                    self.read_bb(b, 1, &mut h)?;
+                    if be32(&h, 0) != REC_MAGIC {
+                        continue;
+                    }
+                    if let Ok(r) = self.read_record(b) {
+                        let end = r.blk + r.total_bb;
+                        let fits = (r.blk < cur.blk && end <= cur.blk && r.hdr.cycle == cur.hdr.cycle)
+                            || (r.blk > cur.blk && end >= n && end - n <= cur.blk && r.hdr.cycle + 1 == cur.hdr.cycle);
+                        if fits {
+                            last = r;
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !broken || !moved {
+                break;
+            }
+        }
         // The bisection assumes cycle numbers are monotone, which a torn write can break:
         // follow valid records forward from the one found until none verifies.
         loop {
@@ -301,27 +363,68 @@ impl<'a, D: BlockDev> Log<'a, D> {
             Pos { cycle: last.hdr.cycle, blk: end }
         };
         let tail = Pos::from_lsn(last.hdr.tail_lsn);
-        let unmounted = ops(&last.data).take(last.hdr.num_logops as usize).any(|o| o.as_ref().map_or(false, |o| o.flags & OP_UNMOUNT != 0));
+        // derived: Linux calls a log clean only when the last record holds exactly one op, the
+        // unmount op.
+        let unmounted = last.hdr.num_logops == 1 && ops(&last.data).take(1).any(|o| o.as_ref().map_or(false, |o| o.flags & OP_UNMOUNT != 0));
         Ok(Located { head, tail, last: Some(last), unmounted })
     }
 
     /// Records from the tail up to (excluding) the head, each verified; a CRC failure here is an
     /// error because only the final record may be torn and `locate` already excluded it.
+    ///
+    /// Exception, the overwritten tail: when the head record N was torn, the previous record's
+    /// tail pointer can lie in blocks N already overwrote (the writer moves the tail forward
+    /// before it writes into the space that frees, and makes the records it passed durable at home
+    /// first). Records that fail inside the window past the head are skipped up to the next record
+    /// that verifies.
     pub fn records(&self, loc: &Located) -> Result<Vec<Record>> {
         let mut out = Vec::new();
         if loc.last.is_none() {
             return Ok(out);
         }
+        let n = self.blocks;
         let mut p = loc.tail;
+        let step = |q: Pos| if q.blk + 1 >= n { Pos { cycle: q.cycle + 1, blk: 0 } } else { Pos { cycle: q.cycle, blk: q.blk + 1 } };
         while p != loc.head {
-            let r = self.read_record(p.blk)?;
-            if r.hdr.cycle != p.cycle {
-                return Err(LogError::BadRecord("cycle"));
-            }
+            let rec = self.read_record(p.blk).and_then(|r| if r.hdr.cycle == p.cycle { Ok(r) } else { Err(LogError::BadRecord("cycle")) });
+            let r = match rec {
+                Ok(r) => r,
+                Err(e) => {
+                    let ahead = (p.blk + n - loc.head.blk) % n;
+                    if !out.is_empty() || ahead >= TAIL_WINDOW_BB.min(n) {
+                        return Err(e);
+                    }
+                    // skip forward to the next record of this lap that verifies (or the head)
+                    let mut q = p;
+                    let mut found = false;
+                    for _ in 0..TAIL_WINDOW_BB.min(n) {
+                        q = step(q);
+                        if q == loc.head {
+                            found = true;
+                            break;
+                        }
+                        let mut h = [0u8; BB];
+                        self.read_bb(q.blk, 1, &mut h)?;
+                        if be32(&h, 0) == REC_MAGIC {
+                            if let Ok(r) = self.read_record(q.blk) {
+                                if r.hdr.cycle == q.cycle && r.hdr.lsn == q.lsn() {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !found {
+                        return Err(e);
+                    }
+                    p = q;
+                    continue;
+                }
+            };
             let end = p.blk + r.total_bb;
-            p = if end >= self.blocks { Pos { cycle: p.cycle + 1, blk: end - self.blocks } } else { Pos { cycle: p.cycle, blk: end } };
+            p = if end >= n { Pos { cycle: p.cycle + 1, blk: end - n } } else { Pos { cycle: p.cycle, blk: end } };
             out.push(r);
-            if out.len() > self.blocks as usize {
+            if out.len() > n as usize {
                 return Err(LogError::Corrupt("record loop"));
             }
             if p.cycle > loc.head.cycle || (p.cycle == loc.head.cycle && p.blk > loc.head.blk) {
@@ -331,6 +434,10 @@ impl<'a, D: BlockDev> Log<'a, D> {
         Ok(out)
     }
 }
+
+/// How far past the head (in blocks) a torn newest record can have overwritten old records:
+/// the largest record is 256 KiB of data plus its headers.
+const TAIL_WINDOW_BB: u32 = 1100;
 
 /// One operation header and its payload slice inside a record.
 #[derive(Debug, Clone, Copy)]
@@ -414,7 +521,12 @@ pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
                 open.insert(op.tid, Build { start_lsn: lsn, regions: Vec::new(), cont: None });
                 continue;
             }
-            let b = open.get_mut(&op.tid).ok_or(LogError::Corrupt("op without start"))?;
+            // derived: Linux skips ops of a transaction whose START is before the tail (the tail
+            // may fall inside a checkpoint spanning several records; its items are already home).
+            let b = match open.get_mut(&op.tid) {
+                Some(b) => b,
+                None => continue,
+            };
             if op.flags & OP_COMMIT != 0 {
                 let b = open.remove(&op.tid).unwrap();
                 done.push(finish(op.tid, b, lsn)?);

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# mkimg.sh xs|xm|xl [OUT]  -- make a sparse XFS image with /data's exact feature set.
+# mkimg.sh xs|xm|xl|xa|xf [OUT]  -- make a sparse XFS image with /data's exact feature set.
+#   xa  512 MiB, 1 KiB blocks, agcount 4 (small btree blocks: splits with few extents; allocimg.sh)
+#   xf  like xa but without parent pointers (files carry no attribute fork; the rmap flags scenario of
+#       xfsalloc-test.sh; NOT /data's feature set, never used for read tests)
 #   xs  1 GiB,   agcount 4,  default log      (fast unit tests)
 #   xm  32 GiB,  agcount 32, log 177410 blks  (full-fidelity geometry)
 #   xl  1.4 TiB, /data geometry (agsize 11354248, 363335936 blks), sparse
 . "$(dirname "$0")/lib.sh"
-kind="${1:?usage: mkimg.sh xs|xm|xl [OUT]}"
+kind="${1:?usage: mkimg.sh xs|xm|xl|xa|xf [OUT]}"
 out="${2:-$XFS_IMG_DIR/$kind.img}"
 mkdir -p "$(dirname "$out")"
 case "$out" in /dev/*) xfs_die "refusing device path";; esac
@@ -12,6 +15,8 @@ feat=(-m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0
       -i sparse=1,nrext64=1,exchange=1 -n parent=1,ftype=1)
 rm -f "$out"
 case "$kind" in
+  xf) truncate -s 512M "$out"; geo=(-b size=1024 -d agcount=4); feat=("${feat[@]/parent=1/parent=0}");;
+  xa) truncate -s 512M "$out"; geo=(-b size=1024 -d agcount=4);;
   xs) truncate -s 1G "$out"; geo=(-d agcount=4);;
   xm) truncate -s 32G "$out"; geo=(-d agcount=32 -l size=177410b);;
   xl) truncate -s $((363335936*4096)) "$out"
@@ -19,5 +24,5 @@ case "$kind" in
   *) xfs_die "unknown kind $kind";;
 esac
 mkfs.xfs -q -f "${feat[@]}" "${geo[@]}" "$out" || xfs_die "mkfs failed"
-xfs_check_version "$out" || { rm -f "$out"; xfs_die "image rejected: version string differs from /data"; }
+[ "$kind" = xf ] || xfs_check_version "$out" || { rm -f "$out"; xfs_die "image rejected: version string differs from /data"; }
 echo "$out"
