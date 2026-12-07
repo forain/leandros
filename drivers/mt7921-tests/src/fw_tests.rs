@@ -8,7 +8,7 @@ fn put_le32(v: &mut [u8], o: usize, x: u32) {
 }
 
 /// (offs, size, addr, len, sec_info) per section; data is `size` bytes of `0xA0+i`.
-fn patch_file(secs: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+pub(crate) fn patch_file(secs: &[(u32, u32, u32, u32)]) -> Vec<u8> {
     let mut d = vec![0u8; PATCH_HDR_LEN + secs.len() * PATCH_SEC_LEN];
     d[..16].copy_from_slice(b"20260224110909a\0");
     d[16..20].copy_from_slice(b"ALPS");
@@ -36,7 +36,7 @@ fn patch_file(secs: &[(u32, u32, u32, u32)]) -> Vec<u8> {
 }
 
 /// (len, addr, feature_set, type) per region.
-fn ram_file(regs: &[(u32, u32, u8, u8)]) -> Vec<u8> {
+pub(crate) fn ram_file(regs: &[(u32, u32, u8, u8)]) -> Vec<u8> {
     let mut d = Vec::new();
     for (i, &(len, ..)) in regs.iter().enumerate() {
         d.extend(std::iter::repeat(0x10 + i as u8).take(len as usize));
