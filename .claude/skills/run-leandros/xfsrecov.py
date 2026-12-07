@@ -194,9 +194,18 @@ def main():
             if not good:
                 print(out.strip()[-600:])
             allpass &= good
-        rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e '[p]anicked at' -e 'KERNEL [P]ANIC'", "60", timeout=120)
-        out = kclean(out)
-        good = "guest-alive-42" in out and re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
+        # The driver can lose a command typed right after a long run (status=lost, only the prompt
+        # comes back: a harness artefact, not a guest fault). Re-ask up to 3 times; a guest that never
+        # answers, or one whose dmesg shows a panic, still fails.
+        good = False
+        for attempt in range(3):
+            rc, out = drv("run", "echo guest-alive-$((6*7)); dmesg | grep -c -e '[p]anicked at' -e 'KERNEL [P]ANIC'", "120", timeout=200)
+            out = kclean(out)
+            if "guest-alive-42" not in out.replace("$((6*7))", ""):
+                print(f"alive check attempt {attempt + 1}: no answer, status line {out.strip()[-120:]!r}")
+                continue
+            good = re.search(r"^\s*0\s*$", out.split("guest-alive-42")[-1], re.M) is not None
+            break
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
         if not good:
             print("alive check output (kernel lines stripped):", repr(out[-400:]))
