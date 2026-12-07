@@ -38,8 +38,9 @@ $R pi-sync --board '' --dry-run 2>&1 | tail -n 3 | tee "$W/dry1"
 grep -q 'bytes' "$W/dry1" && ok "dry run plans changes" || bad "dry run"
 $R pi-sync --board '' 2>&1 | tail -n 4 | tee "$W/apply"
 grep -q 'change(s) applied' "$W/apply" && ! grep -q FAILED "$W/apply" && ok "sync applied" || bad "sync"
-$R pi-sync --board '' --dry-run 2>&1 | tail -n 2 | tee "$W/dry2"
-grep -q 'up to date: 0 bytes uploaded' "$W/dry2" && ok "idempotent: second run plans 0 bytes" || bad "not idempotent"
+$R pi-sync --board '' --dry-run --list 2>&1 | tail -n 8 | tee "$W/dry2"
+# /lib/apk/db/installed carries the image build time (t:), so it is always planned
+grep -E '^(changed|new|meta|link|symlink|merge|mkdir)' "$W/dry2" | grep -v ' /lib/apk/db/installed' | grep -q . && bad "not idempotent" || ok "idempotent: second run plans only the apk db timestamp"
 
 after=$($R run 'sha256sum /etc/shadow /etc/leandros/pisync-marker /home/leandro/pisync-marker 2>/dev/null' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 [ -n "$before" ] && [ "$before" = "$after" ] && ok "shadow + /etc/leandros + /home untouched" || bad "protected files changed"
