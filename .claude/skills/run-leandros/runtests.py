@@ -1510,7 +1510,7 @@ def main(argv):
     if "nitrolevel" in suites:
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
-        cmdline = "timer.dead_delay=1 timer.fixmask=7"
+        cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
