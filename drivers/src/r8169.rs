@@ -261,6 +261,26 @@ impl Mmio {
     fn w32(&self, o: usize, v: u32) { unsafe { core::ptr::write_volatile((self.0 + o) as *mut u32, v) } }
     fn set8(&self, o: usize, bits: u8) { self.w8(o, self.r8(o) | bits) }
     fn clr8(&self, o: usize, bits: u8) { self.w8(o, self.r8(o) & !bits) }
+    /// IntrStatus: 16-bit at 0x3e, or Linux `IntrStatus_8125` (32-bit at 0x3c)
+    /// on an RTL8125 (`rtl_get_events`). Only the low 16 event bits are used.
+    fn isr(&self) -> u16 {
+        if is_8125_regs() { self.r32(hw::INTR_STATUS_8125) as u16 } else { self.r16(INTR_STATUS) }
+    }
+    /// `rtl_ack_events` (single vector).
+    fn ack_isr(&self, bits: u16) {
+        if is_8125_regs() { self.w32(hw::INTR_STATUS_8125, bits as u32) } else { self.w16(INTR_STATUS, bits) }
+    }
+    /// `rtl_irq_disable` / `rtl_irq_enable` (single vector).
+    fn set_imr(&self, mask: u16) {
+        if is_8125_regs() { self.w32(hw::INTR_MASK_8125, mask as u32) } else { self.w16(INTR_MASK, mask) }
+    }
+    fn imr(&self) -> u16 {
+        if is_8125_regs() { self.r32(hw::INTR_MASK_8125) as u16 } else { self.r16(INTR_MASK) }
+    }
+    /// `rtl8169_doorbell`: TxPoll_8125 bit 0 on an RTL8125, else TxPoll NPQ.
+    fn doorbell(&self) {
+        if is_8125_regs() { self.w16(hw::TX_POLL_8125, 1) } else { self.w8(TX_POLL, TXPOLL_NPQ) }
+    }
     /// Read back to push preceding posted writes to the chip.
     fn commit(&self) { let _ = self.r8(CHIP_CMD); }
     /// Poll `cond` every `us` µs, at most `n` times, until it equals `want`.
@@ -277,6 +297,11 @@ impl Mmio {
 
 // ── shared state (data path, ISR, /proc) ────────────────────────────────────
 
+/// The bound chip is an RTL8125-class MAC (`rtl_is_8125()`): interrupt and
+/// doorbell registers move (see `Mmio::isr`). Set once at probe, before any
+/// interrupt can fire.
+static IS_8125: AtomicBool = AtomicBool::new(false);
+fn is_8125_regs() -> bool { IS_8125.load(Ordering::Relaxed) }
 /// MMIO base for the ISR and the info/tally readers (0 = no NIC).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Data path enabled (set after the first full bring-up; cleared around a
@@ -630,6 +655,15 @@ impl Hw {
             self.m.wait("TXCFG_EMPTY", 100, 42, true, |m| m.r32(TX_CONFIG) & TXCFG_EMPTY != 0);
             self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
                         |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
+        } else if self.ver >= 63 {
+            // Linux rtl_wait_txrx_fifo_empty(), VER_63 .. LAST (rtl_rxtx_empty_cond, _2).
+            self.m.set8(CHIP_CMD, CMD_STOP_REQ);
+            self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
+                        |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
+            self.m.wait("IntrMitigate 0x0103", 100, 42, true, |m| m.r16(INTR_MITIGATE) & 0x0103 == 0x0103);
+        } else if self.ver == 61 {
+            self.m.wait("MCU RXTX_EMPTY", 100, 42, true,
+                        |m| m.r8(MCU) & (MCU_TX_EMPTY | MCU_RX_EMPTY) == (MCU_TX_EMPTY | MCU_RX_EMPTY));
         }
     }
 
@@ -694,8 +728,8 @@ impl Hw {
     // ── chip reset and probe-time init ──
 
     fn irq_mask_and_ack(&self) {
-        self.m.w16(INTR_MASK, 0);
-        self.m.w16(INTR_STATUS, 0xffff);
+        self.m.set_imr(0);
+        if is_8125_regs() { self.m.w32(hw::INTR_STATUS_8125, 0xffff_ffff); } else { self.m.w16(INTR_STATUS, 0xffff); }
         self.m.commit();
     }
 
@@ -709,6 +743,8 @@ impl Hw {
             2..=6 | 10..=17 => RX_FIFO_THRESH | RX_DMA_BURST,
             18..=24 | 34..=36 | 38 => RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST,
             40..=52 => RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST | RX_EARLY_OFF,
+            61 => hw::RX_FETCH_DFLT_8125 | RX_DMA_BURST,
+            v if v >= 63 => hw::RX_FETCH_DFLT_8125 | RX_DMA_BURST | hw::RX_PAUSE_SLOT_ON,
             _ => RX128_INT_EN | RX_DMA_BURST,
         };
         self.m.w32(RX_CONFIG, v);
@@ -717,6 +753,7 @@ impl Hw {
     /// Probe-time MAC bring-up of the 8168g-and-later families: take the
     /// MAC away from the out-of-band firmware and wait for the shared FIFO.
     fn hw_initialize(&self) {
+        if hw::is_8125(self.ver) { return self.hw_init_8125(); }
         if !(40..=52).contains(&self.ver) { return; }
         if self.ver >= 51 { self.ep_stop_cmac(); }
         self.enable_rxdvgate();
@@ -726,6 +763,20 @@ impl Hw {
         self.mac_ocp_modify(0xe8de, 1 << 14, 0);
         self.m.wait("LINK_LIST_RDY", 100, 42, true, |m| m.r8(MCU) & MCU_LINK_LIST_RDY != 0);
         self.mac_ocp_modify(0xe8de, 0, 1 << 15);
+        self.m.wait("LINK_LIST_RDY", 100, 42, true, |m| m.r8(MCU) & MCU_LINK_LIST_RDY != 0);
+    }
+
+    /// Linux `rtl_hw_init_8125()`.
+    fn hw_init_8125(&self) {
+        self.enable_rxdvgate();
+        self.m.clr8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
+        udelay(1000);
+        self.m.clr8(MCU, MCU_NOW_IS_OOB);
+        self.mac_ocp_modify(0xe8de, 1 << 14, 0);
+        self.m.wait("LINK_LIST_RDY", 100, 42, true, |m| m.r8(MCU) & MCU_LINK_LIST_RDY != 0);
+        self.mac_ocp_write(0xc0aa, 0x07d0);
+        self.mac_ocp_write(0xc0a6, 0x0150);
+        self.mac_ocp_write(0xc01e, 0x5555);
         self.m.wait("LINK_LIST_RDY", 100, 42, true, |m| m.r8(MCU) & MCU_LINK_LIST_RDY != 0);
     }
 
@@ -765,6 +816,11 @@ impl Hw {
         let mut m = [0u8; 6];
         for (i, b) in m.iter_mut().enumerate() { *b = self.m.r8(MAC0 + i); }
         if hw::mac_valid(&m) { return (m, "IDR"); }
+        if hw::is_8125(self.ver) {
+            // Linux rtl_read_mac_address(): the 8125's backup copy.
+            for (i, b) in m.iter_mut().enumerate() { *b = self.m.r8(hw::MAC0_BKP + i); }
+            if hw::mac_valid(&m) { return (m, "MAC0_BKP"); }
+        }
         // Locally administered, derived from the clock: unique enough for a LAN.
         let t = sched::monotonic_ns();
         ([0x02, 0x52, (t >> 24) as u8, (t >> 16) as u8, (t >> 8) as u8, t as u8], "random")
@@ -985,14 +1041,80 @@ impl Hw {
                 self.mac_ocp_modify(0xd3e4, 0x00ff, 0x0000);
                 self.mac_ocp_modify(0xe860, 0x0000, 0x0080);
             }
+            63 => {
+                // Linux rtl_hw_start_8125b()
+                self.set_def_aspm_entry_latency();
+                self.ephy_init(hw::EPHY_8125B);
+                self.start_8125_common();
+            }
             _ => return false,
         }
         true
     }
 
+    /// Linux `rtl_hw_start_8125_common()` for the MAC versions this driver
+    /// runs (VER_63; the version-dependent values come from
+    /// `hw::mac_ocp_8125_variant`). RSS, multi-vector mapping and the 8126/8127
+    /// branches do not apply.
+    fn start_8125_common(&mut self) {
+        let (e614, e63e) = hw::mac_ocp_8125_variant(self.ver);
+        self.pcie_state_l2l3_disable();
+        self.m.w16(0x382, 0x221b);
+        self.m.w32(hw::RSS_CTRL_8125, 0);
+        self.m.w16(hw::Q_NUM_CTRL_8125, 0);
+        // disable UPS
+        self.mac_ocp_modify(0xd40a, 0x0010, 0x0000);
+        self.m.clr8(CONFIG1, 0x10);
+        self.mac_ocp_write(0xc140, 0xffff);
+        self.mac_ocp_write(0xc142, 0xffff);
+        self.mac_ocp_modify(0xd3e2, 0x0fff, 0x03a9);
+        self.mac_ocp_modify(0xd3e4, 0x00ff, 0x0000);
+        self.mac_ocp_modify(0xe860, 0x0000, 0x0080);
+        // disable new tx descriptor format
+        self.mac_ocp_modify(0xeb58, 0x0001, 0x0000);
+        self.mac_ocp_modify(0xe614, 0x0700, e614);
+        self.mac_ocp_modify(0xe63e, 0x0c30, e63e);
+        self.mac_ocp_modify(0xc0b4, 0x0000, 0x000c);
+        self.mac_ocp_modify(0xeb6a, 0x00ff, 0x0033);
+        self.mac_ocp_modify(0xeb50, 0x03e0, 0x0040);
+        self.mac_ocp_modify(0xe056, 0x00f0, 0x0000);
+        self.mac_ocp_modify(0xe040, 0x1000, 0x0000);
+        self.mac_ocp_modify(0xea1c, 0x0003, 0x0001);
+        self.mac_ocp_modify(0xea1c, 0x0004, 0x0000);
+        self.mac_ocp_modify(0xe0c0, 0x4f0f, 0x4403);
+        self.mac_ocp_modify(0xe052, 0x0080, 0x0068);
+        self.mac_ocp_modify(0xd430, 0x0fff, 0x047f);
+        self.mac_ocp_modify(0xea1c, 0x0004, 0x0000);
+        self.mac_ocp_modify(0xeb54, 0x0000, 0x0001);
+        udelay(1);
+        self.mac_ocp_modify(0xeb54, 0x0001, 0x0000);
+        self.m.w16(0x1880, self.m.r16(0x1880) & !0x0030);
+        self.mac_ocp_write(0xe098, 0xc302);
+        // rtl_loop_wait_low(rtl_mac_ocp_e00e_cond, 1000, 10)
+        for _ in 0..10 {
+            if self.mac_ocp_read(0xe00e) & (1 << 13) == 0 { break; }
+            udelay(1000);
+        }
+        self.disable_rxdvgate();
+    }
+
+    /// Linux `rtl_hw_start_8125()` up to `rtl_hw_config()`: interrupt
+    /// vector mapping off, interrupt coalescing off (VER_63 range),
+    /// extended tally counter on, then the per-chip table.
+    fn hw_start_8125(&mut self) {
+        self.m.w8(hw::INT_CFG0_8125, 0x00);
+        for i in hw::COALESCE_CLEAR_8125B.step_by(4) { self.m.w32(i, 0); }
+        self.m.w16(hw::INT_CFG1_8125, 0x0000);
+        // enable extended tally counter
+        self.mac_ocp_modify(0xea84, 0, (1 << 1) | (1 << 0));
+        if !self.hw_config() {
+            rlog!("no per-chip MAC table for MAC version {} ({}); generic configuration", self.ver, self.chip.name);
+        }
+    }
+
     fn hw_aspm_clkreq_disable(&self) {
         if self.ver < 32 { return; }
-        if matches!(self.ver, 46 | 48) { self.mac_ocp_modify(0xe092, 0x00ff, 0); }
+        if matches!(self.ver, 46 | 48) || self.ver >= 61 { self.mac_ocp_modify(0xe092, 0x00ff, 0); }
         self.m.clr8(CONFIG2, CFG2_CLKREQ_EN);
         self.m.clr8(CONFIG5, CFG5_ASPM_EN);
     }
@@ -1039,7 +1161,11 @@ impl Hw {
             // EEE TX idle timer = MTU + header + 0x20.
             self.mac_ocp_write(0xe048, 1500 + 14 + 0x20);
         }
-        if self.ver <= 6 {
+        if hw::is_8125(self.ver) {
+            // Linux rtl_set_eee_txidle_timer(): MTU + ETH_HLEN + 0x20.
+            self.m.w16(hw::EEE_TXIDLE_TIMER_8125, hw::eee_txidle_timer(1500));
+            self.hw_start_8125();
+        } else if self.ver <= 6 {
             self.m.w8(MAX_TX_PACKET, 0x3f); // EarlyTxThres: no early TX
         } else {
             self.m.w8(MAX_TX_PACKET, if hw::is_8168evl_up(self.ver) { 0x27 } else { 0x3f });
@@ -1047,7 +1173,7 @@ impl Hw {
                 rlog!("no per-chip MAC table for MAC version {} ({}); generic configuration", self.ver, self.chip.name);
             }
         }
-        self.m.w16(INTR_MITIGATE, 0);
+        if !hw::is_8125(self.ver) { self.m.w16(INTR_MITIGATE, 0); }
         self.enable_exit_l1();
         // ASPM stays off in the chip (the reference drivers only enable it
         // when the platform vouches for it).
@@ -1056,6 +1182,7 @@ impl Hw {
         self.m.w32(TX_DESC_LO, tx_phys as u32);
         self.m.w32(RX_DESC_HI, (rx_phys >> 32) as u32);
         self.m.w32(RX_DESC_LO, rx_phys as u32);
+        if hw::is_8125(self.ver) { self.m.w32(hw::RSS_CTRL_8125, 0); }
         self.lock();
         self.jumbo_off();
         self.m.commit();
@@ -1066,7 +1193,8 @@ impl Hw {
         if hw::is_8168evl_up(self.ver) { txcfg |= TXCFG_AUTO_FIFO; }
         self.m.w32(TX_CONFIG, txcfg);
         // No RXALL, no RX checksum offload, no VLAN stripping.
-        self.m.w32(RX_CONFIG, self.m.r32(RX_CONFIG) & !ACCEPT_ERR_MASK);
+        let rx_vlan = if hw::is_8125(self.ver) { hw::RX_VLAN_8125 } else { 0 };
+        self.m.w32(RX_CONFIG, self.m.r32(RX_CONFIG) & !(ACCEPT_ERR_MASK | rx_vlan));
         self.cp_cmd &= !(CP_RX_CHKSUM | CP_RX_VLAN);
         self.m.w16(CPLUS_CMD, self.cp_cmd);
         self.m.commit();
@@ -1080,7 +1208,11 @@ impl Hw {
             if self.ver != 38 { self.m.clr8(EEE_LED, 0x07); }
             self.eri_clear(0x1b0, 0x0003);
         }
-        if irq_active() { self.m.w16(INTR_MASK, IRQ_EN.load(Ordering::Relaxed)); }
+        if self.ver >= 63 && !self.opts.eee {
+            // Linux rtl_enable_tx_lpi(false), VER_63 .. LAST.
+            self.mac_ocp_modify(0xe040, 0x0003, 0);
+        }
+        if irq_active() { self.m.set_imr(IRQ_EN.load(Ordering::Relaxed)); }
     }
 
     // ── per-chip PHY configuration ──
@@ -1095,6 +1227,16 @@ impl Hw {
             if self.phy_read(MII_BMCR) & BMCR_RESET == 0 { break; }
             msleep(50);
         }
+    }
+
+    /// Linux `rtl8125_phy_param()`: index at MMD VEND2 0xb87c, data at 0xb87e
+    /// (C22 page 0xb87 registers 0x16 / 0x17).
+    fn phy_param_8125(&mut self, parm: u32, mask: u32, set: u32) {
+        let old = self.phy_read(0x1f);
+        self.phy_write(0x1f, 0x0b87);
+        self.phy_write(0x16, parm);
+        self.phy_modify(0x17, mask, set);
+        self.phy_write(0x1f, old);
     }
 
     fn phy_8168g_disable_aldps(&mut self) { self.phy_modify_paged(0x0a43, 0x10, 1 << 2, 0); }
@@ -1135,6 +1277,11 @@ impl Hw {
             42 | 43 | 44 => {
                 self.apply_firmware();
                 self.phy_8168g_config_eee();
+            }
+            63 => {
+                // Linux rtl8125b_hw_phy_config(): firmware first, then the table.
+                self.apply_firmware();
+                hw::run_phy_ops(hw::PHY_8125B, self);
             }
             46 | 48 => {
                 self.apply_firmware();
@@ -1187,9 +1334,30 @@ impl Hw {
         if !self.opts.eee && hw::is_8168g_up(self.ver) {
             // EEE advertisement (MMD 7.60) lives at page 0xa5d reg 0x10.
             self.phy_write_paged(0x0a5d, 0x10, 0);
+            // ... and the 2.5G one (MMD 7.62, RTL_MDIO_AN_EEE_ADV2) at page 0xa6d reg 0x12.
+            if hw::is_8125(self.ver) { self.phy_write_paged(hw::VND2_PAGE_EEE_ADV2, hw::VND2_REG_EEE_ADV2, 0); }
+        }
+        if hw::is_8125(self.ver) {
+            // Linux rtl822x_get_features() + rtl822x_config_aneg(): 2.5GBASE-T
+            // is advertised when the PHY reports it (PMA_SPEED) and gigabit is wanted.
+            let pma = self.phy_read_paged(hw::VND2_PAGE_PMA_SPEED, hw::VND2_REG_PMA_SPEED);
+            let adv = self.opts.gige && hw::supports_2_5g(pma);
+            let ctl = self.phy_read_paged(hw::VND2_PAGE_10GBT, hw::VND2_REG_10GBT_CTRL);
+            self.phy_write_paged(hw::VND2_PAGE_10GBT, hw::VND2_REG_10GBT_CTRL, hw::adv_10gbt(ctl, adv));
         }
         let bmcr = self.phy_read(MII_BMCR);
         self.phy_write(MII_BMCR, (bmcr & !(BMCR_ISOLATE | BMCR_PDOWN)) | BMCR_ANENABLE | BMCR_ANRESTART);
+    }
+
+    /// (link, Mbit/s, full duplex) of an 8125 from the PHY: BMSR link bit
+    /// (latched low, so read twice: `genphy_update_link`) and, with link,
+    /// RTL_PHYSR (C22 reg 0x1a) through `hw::decode_physr`.
+    fn read_link_8125(&mut self) -> (bool, u32, bool) {
+        self.phy_write(0x1f, 0);
+        let _ = self.phy_read(MII_BMSR);
+        if self.phy_read(MII_BMSR) & 0x0004 == 0 { return (false, 0, false); }
+        let sr = hw::decode_physr(self.phy_read(0x1a));
+        (true, sr.speed, sr.full)
     }
 
     fn phy_id(&mut self) -> u32 {
@@ -1211,7 +1379,7 @@ impl Hw {
         format!("ChipCmd={:02x} TxConfig={:08x} RxConfig={:08x} CPlusCmd={:04x} IntrMask={:04x} IntrStatus={:04x} \
                  PHYstatus={:02x} Config1..5={:02x} {:02x} {:02x} {:02x} {:02x} MCU={:02x} MISC={:08x} TxPoll={:02x}",
                 self.m.r8(CHIP_CMD), self.m.r32(TX_CONFIG), self.m.r32(RX_CONFIG), self.m.r16(CPLUS_CMD),
-                self.m.r16(INTR_MASK), self.m.r16(INTR_STATUS), self.m.r8(PHY_STATUS),
+                self.m.imr(), self.m.isr(), self.m.r8(PHY_STATUS),
                 self.m.r8(CONFIG1), self.m.r8(CONFIG2), self.m.r8(CONFIG3), self.m.r8(CONFIG4), self.m.r8(CONFIG5),
                 self.m.r8(MCU), self.m.r32(MISC), self.m.r8(TX_POLL))
     }
@@ -1246,7 +1414,8 @@ impl Hw {
         // Reset the chip, re-arm the rings, program the MAC.
         self.reset_datapath();
         self.start_aneg();
-        rlog!("autonegotiation started ({}); waiting for link", if self.opts.gige { "10/100/1000" } else { "10/100 only" });
+        rlog!("autonegotiation started ({}); waiting for link",
+              match (self.opts.gige, hw::is_8125(self.ver)) { (true, true) => "10/100/1000/2500", (true, false) => "10/100/1000", _ => "10/100 only" });
         if self.opts.debug { rlog!("after up: {} | PHY {}", self.mac_dump(), self.phy_dump()); }
     }
 
@@ -1270,6 +1439,12 @@ impl Hw {
     }
 }
 
+impl hw::PhyOps for Hw {
+    fn modify_paged(&mut self, page: u32, reg: u32, mask: u32, set: u32) { self.phy_modify_paged(page, reg, mask, set) }
+    fn param_g(&mut self, parm: u32, mask: u32, set: u32) { self.phy_param_g(parm, mask, set) }
+    fn param_8125(&mut self, parm: u32, mask: u32, set: u32) { self.phy_param_8125(parm, mask, set) }
+}
+
 impl hw::FwTarget for Hw {
     fn phy_write(&mut self, reg: u32, val: u32) { Hw::phy_write(self, reg, val) }
     fn phy_read(&mut self, reg: u32) -> u32 { Hw::phy_read(self, reg) }
@@ -1287,9 +1462,9 @@ static IRQ_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn irq_active() -> bool { IRQ_ACTIVE.load(Ordering::Relaxed) }
 
 impl hw::IrqRegs for Mmio {
-    fn status(&mut self) -> u16 { self.r16(INTR_STATUS) }
-    fn set_mask(&mut self, mask: u16) { self.w16(INTR_MASK, mask) }
-    fn ack(&mut self, bits: u16) { self.w16(INTR_STATUS, bits) }
+    fn status(&mut self) -> u16 { self.isr() }
+    fn set_mask(&mut self, mask: u16) { self.set_imr(mask) }
+    fn ack(&mut self, bits: u16) { self.ack_isr(bits) }
 }
 
 /// Count what an IntrStatus value says (each latch is acked, so counted, once).
@@ -1326,7 +1501,7 @@ extern "C" fn isr(_ctx: usize) -> irq::IrqReturn {
 
 const REALTEK: u16 = 0x10ec;
 /// (device id, gigabit)
-const IDS: &[(u16, bool)] = &[(0x8168, true), (0x8161, true), (0x8136, false), (0x8169, true), (0x8167, true)];
+const IDS: &[(u16, bool)] = &[(0x8168, true), (0x8161, true), (0x8136, false), (0x8169, true), (0x8167, true), (0x8125, true)];
 
 fn cmdline_val<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     // Last occurrence wins, like the kernel's other options.
@@ -1346,7 +1521,7 @@ pub fn init(cmdline: &str) {
     }
     let (dev, gmii) = match found {
         Some(x) => x,
-        None => { log("no Realtek RTL8168/8111/8101 (10ec:8168/8161/8136/8169) found; driver inert"); return; }
+        None => { log("no Realtek RTL8168/8111/8101/8125 (10ec:8168/8161/8136/8169/8125) found; driver inert"); return; }
     };
     let func = dev.function();
     let opts = Opts {
@@ -1406,10 +1581,16 @@ pub fn init(cmdline: &str) {
     rlog!("BAR{} {:#x} ({} KiB) -> chip {} XID {:03x} MAC version {} (TxConfig {:08x}){}",
           bar_i, bar_phys, bar_size / 1024, chip.name, xid, chip.ver, txconfig,
           if chip.ver == hw::VER_NONE { "; UNKNOWN revision, trying the generic path" } else { "" });
-    if chip.ver >= 61 {
-        log("RTL8125-class MACs are not supported by this driver");
+    if hw::is_8125(chip.ver) && !hw::is_8125_supported(chip.ver) {
+        rlog!("{} (MAC version {}) is an RTL8125-class MAC this driver does not support yet (only the RTL8125B, version {})",
+              chip.name, chip.ver, hw::VER_8125B);
         return;
     }
+    if dev.device_id == 0x8125 && !hw::is_8125(chip.ver) {
+        rlog!("10ec:8125 reports MAC version {} (XID {:03x}), not an RTL8125; giving up", chip.ver, xid);
+        return;
+    }
+    IS_8125.store(hw::is_8125(chip.ver), Ordering::SeqCst);
 
     let dash = match chip.ver { 28 | 31 => Dash::Dp, 51 | 52 => Dash::Ep, _ => Dash::None };
     let mut hwst = Hw {
@@ -1665,9 +1846,9 @@ fn driver_thread(mut hw: Hw) {
                     } else if !matches!(episode, Some((2, _))) {
                         let n = RX_STALL_SOFT.fetch_add(1, Ordering::Relaxed) + 1;
                         let dump = hw.mac_dump();
-                        let st = hw.m.r16(INTR_STATUS);
-                        if st != 0 && st != 0xffff { hw.m.w16(INTR_STATUS, st); note_status(st); }
-                        if irq_active() { hw.m.w16(INTR_MASK, IRQ_EN.load(Ordering::Relaxed)); }
+                        let st = hw.m.isr();
+                        if st != 0 && st != 0xffff { hw.m.ack_isr(st); note_status(st); }
+                        if irq_active() { hw.m.set_imr(IRQ_EN.load(Ordering::Relaxed)); }
                         netdev::kick();
                         rlog!("RX stall: no frame delivered for {} ms while the chip dropped frames: {}; acked IntrStatus {:04x} and re-armed the mask (soft recovery #{}): {}",
                               now - rx_still_since, diag, st, n, dump);
@@ -1696,9 +1877,16 @@ fn driver_thread(mut hw: Hw) {
                 stats_at = now;
             }
         }
-        let ps = hw.m.r8(PHY_STATUS);
+        // 8125: no PHYstatus register worth trusting (2.5G has no bit in it);
+        // like Linux's phylib, BMSR gives the link and the PHY's RTL_PHYSR
+        // the speed/duplex (rtlgen_read_status).
+        let (ps, (up, speed, full)) = if hw::is_8125(hw.ver) {
+            (0u8, hw.read_link_8125())
+        } else {
+            let ps = hw.m.r8(PHY_STATUS);
+            (ps, hw::decode_phystatus(ps))
+        };
         LAST_PHYSTATUS.store(ps, Ordering::Relaxed);
-        let (up, speed, full) = hw::decode_phystatus(ps);
         if up != last_up {
             LINK_CHANGES.fetch_add(1, Ordering::Relaxed);
             if up {
@@ -1707,10 +1895,10 @@ fn driver_thread(mut hw: Hw) {
                 hw.phy_write(0x1f, 0);
                 let lpa = hw.phy_read(MII_LPA);
                 let s1000 = hw.phy_read(MII_STAT1000);
+                let fc = |bit: u8| if hw::is_8125(hw.ver) { "n/a" } else if ps & bit != 0 { "on" } else { "off" };
                 rlog!("eth0: link up {} Mbps {}-duplex, flow control rx {} tx {} ({} ms after autoneg start; partner LPA {:04x} 1000STAT {:04x})",
                       speed, if full { "full" } else { "half" },
-                      if ps & hw::PHYS_RXFLOW != 0 { "on" } else { "off" },
-                      if ps & hw::PHYS_TXFLOW != 0 { "on" } else { "off" },
+                      fc(hw::PHYS_RXFLOW), fc(hw::PHYS_TXFLOW),
                       now_ms() - t_up, lpa, s1000);
                 if hw.ver == 34 || hw.ver == 38 || hw.ver == 35 || hw.ver == 36 { link_chg_patch(&hw, speed); }
             } else {
@@ -1777,8 +1965,8 @@ pub fn shutdown() -> Option<String> {
     RUNNING.store(false, Ordering::SeqCst);
     let m = Mmio(base);
     if m.r32(RX_CONFIG) == !0 { return Some(String::from("r8169: registers read all-ones; left alone")); }
-    m.w16(INTR_MASK, 0);
-    m.w16(INTR_STATUS, 0xffff);
+    m.set_imr(0);
+    if is_8125_regs() { m.w32(hw::INTR_STATUS_8125, 0xffff_ffff); } else { m.w16(INTR_STATUS, 0xffff); }
     m.w32(RX_CONFIG, m.r32(RX_CONFIG) & !ACCEPT_MASK);
     m.clr8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
     m.commit();
@@ -1844,7 +2032,7 @@ pub fn send_packet(buf: &[u8]) -> bool {
         Some(i) => i,
         None => {
             TX_FULL.fetch_add(1, Ordering::Relaxed);
-            Mmio(base).w8(TX_POLL, TXPOLL_NPQ);
+            Mmio(base).doorbell();
             return false;
         }
     };
@@ -1855,7 +2043,7 @@ pub fn send_packet(buf: &[u8]) -> bool {
         if buf.len() < ETH_ZLEN { core::ptr::write_bytes(dst.add(buf.len()), 0, ETH_ZLEN - buf.len()); }
     }
     r.tx.post(idx, len);
-    Mmio(base).w8(TX_POLL, TXPOLL_NPQ);
+    Mmio(base).doorbell();
     TX_PKTS.fetch_add(1, Ordering::Relaxed);
     TX_BYTES.fetch_add(buf.len() as u64, Ordering::Relaxed);
     true
@@ -1871,7 +2059,7 @@ pub fn poll_receive(out: &mut [u8]) -> Option<usize> {
     // anything still pending (the chip can miss a TxPoll written while it is
     // busy).
     r.tx.reclaim();
-    if r.tx.in_flight() > 0 { Mmio(BASE.load(Ordering::Relaxed)).w8(TX_POLL, TXPOLL_NPQ); }
+    if r.tx.in_flight() > 0 { Mmio(BASE.load(Ordering::Relaxed)).doorbell(); }
     for _ in 0..NUM_RX {
         match r.rx.next() {
             RxEvent::Empty => return None,

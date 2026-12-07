@@ -37,7 +37,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test strtest pthreadtest timertest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
+MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -104,6 +104,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/privtest" userland/privtest/privtest.c
     # memcpybench-musl: memcpybench built against the static musl (Alpine musl mem*), to compare with the libc/musl-dynamic mem* (lane relibcmem).
     "$CCT" -O2 -fno-builtin -s -o "${OUT}/memcpybench-musl" userland/memcpybench-c/memcpybench.c
+    # sysbench: null-syscall (getppid) ns/call, median of 5 (lane a64ret).
+    "$CCT" -O2 -s -o "${OUT}/sysbench" userland/sysbench-c/sysbench.c
     # nettest: same idea (ICMP/UDP/TCP basics, checked against a host kernel).
     echo "[userland] Building nettest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c

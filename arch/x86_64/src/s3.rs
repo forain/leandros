@@ -216,6 +216,12 @@ pm_s3_resume64:
     mov   rax, qword ptr [rbx + 16]
     mov   cr3, rax
     mov   rsp, qword ptr [rbx]
+    // GS_BASE is 0 after resume: the BSP's per-CPU block (arch_cpu_id() = gs:[16]).
+    lea   rax, [rip + LEANDROS_PERCPU]
+    mov   rdx, rax
+    shr   rdx, 32
+    mov   ecx, 0xC0000101
+    wrmsr
     call  s3_restore_cpu
     popfq
     pop   r15

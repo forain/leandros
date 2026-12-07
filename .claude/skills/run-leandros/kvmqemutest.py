@@ -141,14 +141,14 @@ GREP = ("grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GICv3\\|ITS\\|arch_t
 
 # Case 1: no ITS, one CPU, no devices.
 RUNQ = ("cd /root/n; " + COMMON + "-M virt,gic-version=3,its=off -smp 1 -initrd initrd.gz "
-        "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q.log 2>&1; "
+        "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > q.log 2>&1; "
         "echo QEMU_RC=$?; grep -a -c . q.log; " + GREP)
 
 # Case 2: the default machine (ITS on), -smp 2, virtio-blk + virtio-net over PCI (MSI-X through the ITS).
 RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2.gz "
          "-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 "
          "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 "
-         "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > q2.log 2>&1; "
+         "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > q2.log 2>&1; "
          "echo QEMU_RC=$?; grep -a -c . q2.log; head -n 4 q2.log | cut -c1-200; "
          "grep -a 'Booting Linux\\|NESTED-\\|GICv3\\|ITS\\|SMP:\\|CPU1\\|virtio\\|rror\\|nitramfs\\|panic' q2.log | tail -n 60; "
          "echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14); "
@@ -158,7 +158,7 @@ RUNQ2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=3 -smp 2 -initrd initrd2
 # GICv2 case (LEANDROS_GIC=2: the outer LeandrOS runs on a gic-version=2 virtualization=on machine, the Pi 5 shape):
 # unmodified QEMU `-M virt,gic-version=2` with the in-kernel GICv2 vGIC (GICH/GICV, GICV mapped at the CPU interface).
 RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd.gz "
-          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' > qv2.log 2>&1; "
+          "-append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' > qv2.log 2>&1; "
           "echo QEMU_RC=$?; grep -a -c . qv2.log; "
           "grep -a 'Booting Linux\\|Linux version\\|NESTED-\\|GIC\\|arch_timer\\|rror\\|SMP:\\|nitramfs\\|panic' qv2.log | tail -n 30")
 
@@ -167,12 +167,28 @@ RUNQV2 = ("cd /root/n; " + COMMON + "-M virt,gic-version=2 -smp 1 -initrd initrd
 # pending tables, GRP_* attrs), a fresh QEMU `-incoming` restores it; the guest must keep ticking (timer),
 # pinging (virtio-net MSI), reading and writing the ext4 root (virtio-blk MSI) after the restore. Two rounds
 # (the second saves a restored VM).
+# Faults, MSI errors, RCU stalls and panics always fail. A soft lockup is excused (with the Call trace that starts within 1 s
+# of kernel time after it, its own report) only when it falls BEFORE the uptime of the tick the first migration started at
+# (arg 2; 0 = excuse nothing, used for every restored log): a nested guest under TCG load can lose 20+ s of vCPU time while it
+# boots, and the soft-lockup detector measures wall time (watchdog_thresh=60 on the nested command lines too). A Call trace that
+# does not follow an excused lockup still fails.
+KMSG_SH = r"""
+kmsg_up0() { grep -a '^TICK [0-9]* up=' "$1" | awk -v n="$2" '$2==n' | head -n 1 | sed 's/.* up=\([0-9.]*\).*/\1/'; }
+kmsg_hits() { awk -v up="${2:-0}" '
+BEGIN { until = -1 }
+{ t = -1; if (match($0, /^\[ *[0-9.]+\]/)) { x = substr($0, RSTART + 1, RLENGTH - 2); gsub(/ /, "", x); t = x + 0 } }
+/soft lockup/ { if (t >= 0 && t < up + 0) { until = t + 1; next } print; next }
+/Oops|BUG:|Call trace|ext4.*error|blk_update_request|Error sending MSI|rcu.*stall|Kernel panic/ { if (/Call trace/ && t >= 0 && t <= until) next; print }
+' "$1"; }
+"""
+
 MIGSH = r"""
+@KMSG_SH@
 ITS=$1; SMP=$2; ROUNDS=$3; ACC=$4
 cd /root/n
 runq() { log=$1; shift; timeout 900 qemu-system-aarch64 -accel kvm$ACC -cpu host -m 256 -smp $SMP -M virt,gic-version=3,its=$ITS \
   -display none -no-reboot -kernel Image -initrd initrd3.gz \
-  -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1' \
+  -append 'console=ttyAMA0 rdinit=/init ignore_loglevel panic=1 watchdog_thresh=60' \
   -drive file=ext4.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -serial file:$log -monitor unix:mon.sock,server,nowait "$@" 2>$log.err; }
@@ -185,9 +201,9 @@ runq s0.log & P=$!
 waitn s0.log 4 500 || echo MIG_BOOT_TIMEOUT
 grep -a 'NESTED-' s0.log | head -n 8
 grep -a '^TICK' s0.log | tail -n 1
-prev=s0.log; r=1
+prev=s0.log; r=1; MIGBASE=
 while [ $r -le $ROUNDS ]; do
-  base=$(lastn $prev)
+  base=$(lastn $prev); [ -z "$MIGBASE" ] && MIGBASE=$base
   echo "ROUND $r: migrating at tick $base"
   mon "migrate \"exec:cat > mig$r.bin\"" >/dev/null
   i=0; st=; while [ $i -lt 600 ]; do st=$(mon "info migrate" | grep -a -i 'status' | head -n 1); case "$st" in *completed*|*failed*|*cancel*) break;; esac; i=$((i+4)); done
@@ -223,10 +239,16 @@ while [ $r -le $ROUNDS ]; do
 done
 mon quit >/dev/null; wait
 echo "ERRS: $(cat s*.log.err | grep -a -i 'error\|fail' | head -n 5 | tr '\n' '|')"
-cat s*.log | grep -a 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI' | head -n 3 | cut -c1-160 | while read l; do echo "KMSG: $l"; done
-echo "KMSG_N: $(cat s*.log | grep -a -c 'Oops\|BUG:\|Call trace\|ext4.*error\|blk_update_request\|Error sending MSI')"
+# kmsg verdict: kmsg_hits (defined above) lists the bad lines of one log.
+UP0=$(kmsg_up0 s0.log $MIGBASE)
+{ kmsg_hits s0.log "${UP0:-0}"; for f in s[1-9]*.log; do [ -f "$f" ] && kmsg_hits $f 0; done; } > kmsg.hits
+grep -a 'soft lockup' s*.log | head -n 2 | cut -c1-160 | while read l; do echo "SOFTLOCKUP-SEEN: $l"; done
+head -n 3 kmsg.hits | cut -c1-160 | while read l; do echo "KMSG: $l"; done
+echo "KMSG_N: $(grep -a -c . kmsg.hits)"
 echo MIG_DONE
 """
+
+MIGSH = MIGSH.replace("@KMSG_SH@", KMSG_SH)
 
 
 def drv(*args, timeout=300, env=None):
@@ -299,6 +321,30 @@ def run_mig_case(check, env):
         check(f"{tag}: no kernel fault / MSI error in the nested guest log", "KMSG_N: 0" in out, "kmsg")
 
 
+
+def selftest_kmsg():
+    """Offline check of the kmsg filter (sh/awk, no VM)."""
+    lock = ["[   24.444606] watchdog: BUG: soft lockup - CPU#0 stuck for 22s! [pr/ttyAMA0:26]",
+            "[   24.463571] Call trace:", "[   24.464000]  console_flush_all+0x1c/0x40"]
+    tick = ["TICK 4 up=55.70 ping=ok blk=ok wr=ok its=3", "TICK 5 up=56.72 ping=ok blk=ok wr=ok its=3"]
+    late = [l.replace("[   24.4", "[   60.4") for l in lock]
+    cases = [("boot lockup before the migration", lock, 0),
+             ("lockup after the migration start", late, 2),
+             ("unrelated Oops", lock + ["[   30.000000] Oops: Internal error: Oops: 96000005"], 1),
+             ("Call trace without an excused lockup", lock + ["[   40.000000] Call trace:"], 1),
+             ("Call trace long after the lockup report", lock + ["[   27.000000] Call trace:"], 1)]
+    bad = 0
+    for name, lines, want in cases:
+        with tempfile.TemporaryDirectory() as d:
+            open(d + "/s0.log", "w").write("\n".join(tick + lines) + "\n")
+            sh = KMSG_SH + 'u=$(kmsg_up0 s0.log 5); echo "up0=$u"; kmsg_hits s0.log "$u"'
+            out = subprocess.run(["sh", "-c", sh], cwd=d, capture_output=True, text=True).stdout.splitlines()
+            n = len([l for l in out if not l.startswith("up0=")])
+            ok = n == want and out and out[0] == "up0=56.72"
+            bad += not ok
+            print(("PASS" if ok else "FAIL"), name, "hits", n, "want", want)
+    return 1 if bad else 0
+
 def main():
     os.environ["LEANDROS_VIRT"] = "1"
     if not driver._virt_on(driver._accel_flags("aarch64", "uefi")):
@@ -352,4 +398,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--selftest-kmsg" in sys.argv:
+        sys.exit(selftest_kmsg())
     sys.exit(main())

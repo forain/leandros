@@ -11,7 +11,7 @@ Options:
   --virgl / --venus        same as --gpu virgl / --gpu venus
   --cmdline "ARGS"         boot a copy of the image with this kernel command line
                            (scripts/set-image-cmdline.sh; suite i915crtc2 = two-CRTC stub pipe; suite i915fake implies
-                           "i915.fake=2 i915.kms=1")
+                           "i915.fake=2 i915.kms=1"; suite amdfake implies "amdgpu.fake=1")
   --suite NAME             add a named list of commands (repeatable):
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
@@ -781,6 +781,9 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
+    # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
+    "amdfake": ["/bin/amdfaketest"],
     # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
     # atomic/legacy round trips (lane vrrcore).
     "vrr": ["/bin/drmsmoke --vrr"],
@@ -799,6 +802,8 @@ SUITES = {
     # every fence for i915.fake_exec_ms (lane i915infence).
     "i915infence": ["/bin/i915test infence"],
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
+    # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
+    "drmfmts": ["/bin/drmsmoke --fmts"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
     "vdec": ["/bin/vdectest", "/bin/camtest --probe"],
     # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
@@ -1524,13 +1529,17 @@ def main(argv):
     if "nitrolevel" in suites:
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
-        cmdline = "timer.dead_delay=1 timer.fixmask=7"
+        cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
+    if "drmfmts" in suites and cmdline is None:
+        cmdline = "drm.testfmts=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
+    if "amdfake" in suites and cmdline is None:
+        cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
     if "i915multi" in suites and cmdline is None:

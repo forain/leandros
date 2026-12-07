@@ -1975,6 +1975,15 @@ pub(super) fn kms_bo_get(open_id: u32, handle: u32) -> Option<KmsBo> {
     Some(KmsBo { obj, phys, size, tiling })
 }
 
+/// Byte size of this open's i915 handle, no reference taken.
+pub(super) fn kms_bo_size(open_id: u32, handle: u32) -> Option<u64> {
+    let mut st = STATE.lock();
+    let obj = st.obj_of(open_id, handle).ok()?;
+    let b = st.bos.get(&obj)?;
+    if b.dead { return None; }
+    Some(b.size as u64)
+}
+
 pub(super) fn kms_bo_put(obj: u32) { let _ = bo_release(obj); }
 
 /// Does a flip of `obj` need the CPU clflush? `i915.kms_clflush`: 1 always,

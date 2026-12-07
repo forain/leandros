@@ -75,7 +75,7 @@ Without the toolchain, `build-all.sh` fails with a fix-it message instead of ski
 
 ## Container tooling
 
-Firefox, the desktop portal frontend and PipeWire/WirePlumber are not compiled: their ports install Alpine's prebuilt packages inside a container of the target architecture and repackage them for the guest. A working **podman** (preferred) or **docker** is needed the first time; [`scripts/container-lib.sh`](../../scripts/container-lib.sh) probes it with a bounded timeout (`LEANDROS_CT_TIMEOUT`, default 20 s) so a hung daemon cannot stall the build. See [Building](building.md#container-staged-ports) for the fallbacks.
+Firefox and the other vanilla Alpine packages are installed from a lock on the host, with no container ([Building](building.md#alpine-packages-and-container-staged-ports)). The desktop portal frontend and PipeWire/WirePlumber ports still stage inside a container of the target architecture. A working **podman** (preferred) or **docker** is needed the first time; [`scripts/container-lib.sh`](../../scripts/container-lib.sh) probes it with a bounded timeout (`LEANDROS_CT_TIMEOUT`, default 20 s) so a hung daemon cannot stall the build. See [Building](building.md#alpine-packages-and-container-staged-ports) for the fallbacks.
 
 ## macOS specifics
 

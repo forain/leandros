@@ -250,6 +250,9 @@ pub fn init(boot_info: &boot::BootInfo) {
 
         // Initialize exception vectors
         exception::init();
+        if boot_info.cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "a64.retflush=1")) {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(exception::A64_RETFLUSH), 1);
+        }
 
         // Initialize GIC (needs virtual addresses; helpers use mm::phys_to_virt)
         // `kexec.el2dump=1`: what the previous kernel left behind (read before

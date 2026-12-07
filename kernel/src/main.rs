@@ -1676,7 +1676,12 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     #[cfg(target_arch = "x86_64")]
     arch_x86_64::smp::set_nosmp(boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "nosmp")));
     #[cfg(target_arch = "x86_64")]
-    arch_x86_64::apic::set_force_x2apic(cmdline_knob("apic.x2apic").map_or(false, |v| v != "0"));
+    {
+        let v = cmdline_knob("apic.x2apic");
+        arch_x86_64::apic::set_force_x2apic(v.map_or(false, |v| v != "0"));
+        arch_x86_64::apic::set_disable_x2apic(v.map_or(false, |v| v == "0"));
+        arch_x86_64::timer::set_tscdeadline_allowed(cmdline_knob("timer.tscdeadline").map_or(true, |v| v != "0"));
+    }
     // `pan=strict|audit|off` on x86_64 drives SMAP (see the aarch64 knob below):
     // read before arch init, which sets CR4.SMAP from it (or drops it to off
     // on a CPU without SMAP).
