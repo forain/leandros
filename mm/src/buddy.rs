@@ -200,6 +200,10 @@ static FREE_HEAD_PTR: AtomicUsize = AtomicUsize::new(0); // virtual address of t
 /// One bit per physical page, set while `pageref` tracks the frame (it has
 /// more than one owner). Lets the single-owner free path skip pageref's lock.
 static TRACK_PTR: AtomicUsize = AtomicUsize::new(0);
+/// One bit per physical page, set while the frame sits on a per-CPU list
+/// (`pcp`). Lets `free` refuse a double free of a pcp-held frame, which the
+/// free-head bit does not see.
+static PCPBIT_PTR: AtomicUsize = AtomicUsize::new(0);
 static COVER_END: AtomicUsize = AtomicUsize::new(0);     // bytes of phys space covered, from 0
 static BITMAP_PHYS: AtomicUsize = AtomicUsize::new(0);   // carved [start, end)
 static BITMAP_PHYS_END: AtomicUsize = AtomicUsize::new(0);
@@ -422,8 +426,8 @@ fn setup_free_head_bitmap(regions: &[boot::MemoryRegion]) {
     }
     let pages = top / PAGE_SIZE;
     let one = leandros_lib::align_up(pages.div_ceil(64) * 8, PAGE_SIZE);
-    // Two bitmaps in one carve: free heads, then pageref's "shared" bits.
-    let bytes = one * 2;
+    // Three bitmaps in one carve: free heads, pageref's "shared" bits, pcp-held frames.
+    let bytes = one * 3;
     if one == 0 { return; }
     // First region (lowest address, at or above 1 MiB) that fits. A top-down
     // placement was tried in lane fbmm and faulted on the HP with Fast Boot
@@ -458,6 +462,7 @@ fn setup_free_head_bitmap(regions: &[boot::MemoryRegion]) {
         BITMAP_PHYS_END.store(cand + bytes, Ordering::Relaxed);
         FREE_HEAD_PTR.store(crate::phys_to_virt(cand) as usize, Ordering::Relaxed);
         TRACK_PTR.store(crate::phys_to_virt(cand + one) as usize, Ordering::Relaxed);
+        PCPBIT_PTR.store(crate::phys_to_virt(cand + 2 * one) as usize, Ordering::Relaxed);
         COVER_END.store(top, Ordering::Relaxed);
         return;
     }
@@ -781,6 +786,25 @@ fn alloc_locked(lists: &mut [FreeList; MAX_ORDER], order: usize) -> Option<usize
 
 extern "C" { fn arch_cpu_id() -> usize; }
 
+#[inline]
+fn pcpbit_word(phys: usize) -> Option<&'static AtomicU64> {
+    let base = PCPBIT_PTR.load(Ordering::Relaxed);
+    if base == 0 || !covered(phys) { return None; }
+    Some(unsafe { &*((base + (phys / PAGE_SIZE / 64) * 8) as *const AtomicU64) })
+}
+#[inline]
+fn pcpbit_set(phys: usize, on: bool) {
+    if let Some(w) = pcpbit_word(phys) {
+        let m = 1u64 << (phys / PAGE_SIZE % 64);
+        if on { w.fetch_or(m, Ordering::AcqRel); } else { w.fetch_and(!m, Ordering::AcqRel); }
+    }
+}
+/// True if `phys` is currently parked on a per-CPU list.
+#[inline]
+fn pcpbit_test(phys: usize) -> bool {
+    pcpbit_word(phys).is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (phys / PAGE_SIZE % 64)) != 0)
+}
+
 const PCP_CPUS: usize = 64;
 const PCP_HIGH: usize = 64;
 const PCP_BATCH: usize = 32;
@@ -834,7 +858,7 @@ fn pcp_alloc() -> Option<usize> {
         let mut lists = FREE_LISTS.lock();
         while n < PCP_BATCH {
             match alloc_locked(&mut lists, 0) {
-                Some(a) => { pages[n] = a; n += 1; }
+                Some(a) => { pcpbit_set(a, true); pages[n] = a; n += 1; }
                 None => break,
             }
         }
@@ -843,6 +867,7 @@ fn pcp_alloc() -> Option<usize> {
     }
     n -= 1;
     let a = pages[n];
+    pcpbit_set(a, false);
     p.n.store(n, Ordering::Relaxed);
     pcp_put(p);
     Some(a)
@@ -857,9 +882,11 @@ fn pcp_free(addr: usize) -> bool {
         let mut lists = FREE_LISTS.lock();
         while n > PCP_HIGH - PCP_BATCH {
             n -= 1;
+            pcpbit_set(pages[n], false);
             free_locked(&mut lists, pages[n], 0);
         }
     }
+    pcpbit_set(addr, true);
     pages[n] = addr;
     p.n.store(n + 1, Ordering::Relaxed);
     pcp_put(p);
@@ -876,7 +903,7 @@ pub fn pcp_drain_all() {
         let mut n = p.n.load(Ordering::Relaxed);
         if n != 0 {
             let mut lists = FREE_LISTS.lock();
-            while n > 0 { n -= 1; free_locked(&mut lists, pages[n], 0); }
+            while n > 0 { n -= 1; pcpbit_set(pages[n], false); free_locked(&mut lists, pages[n], 0); }
             p.n.store(0, Ordering::Relaxed);
         }
         pcp_put(p);
@@ -908,7 +935,7 @@ pub fn free(addr: usize, order: usize) {
     }
     crate::mtetag::forget(addr, PAGE_SIZE << order);
     if order == 0 {
-        if CHECKS && covered(addr) && unsafe { head_bit(addr) } {
+        if CHECKS && covered(addr) && (unsafe { head_bit(addr) } || pcpbit_test(addr)) {
             report_bad_free(addr, order, b"double free", loc); return;
         }
         // The block is ours (untagging needs no lock) until it is parked.

@@ -14,6 +14,10 @@ pub mod buddy;
 static HHDM: AtomicUsize = AtomicUsize::new(0);
 pub fn phys_to_virt(p: usize) -> usize { HHDM.load(Ordering::Relaxed) + p }
 
+pub mod mtetag {
+    pub fn forget(_addr: usize, _len: usize) {}
+}
+
 pub mod pagecache {
     pub fn emergency_reclaim(_pages: usize) -> usize { 0 }
 }
@@ -23,6 +27,9 @@ pub extern "C" fn serial_write_byte_direct(b: u8) {
     use std::io::Write;
     let _ = std::io::stderr().write_all(&[b]);
 }
+
+#[no_mangle]
+pub extern "C" fn arch_cpu_id() -> usize { 0 }
 
 #[cfg(test)]
 mod tests {
@@ -102,7 +109,7 @@ mod tests {
         buddy::set_verbose(false);
         let total = buddy::total_pages() as u64;
         let top = out.iter().filter(|e| e.kind == Available).map(|e| e.base + e.length).max().unwrap();
-        let bitmap_pages = (((top / PAGE).div_ceil(64) * 8 + PAGE - 1) / PAGE) as u64;
+        let bitmap_pages = 3 * (((top / PAGE).div_ceil(64) * 8 + PAGE - 1) / PAGE) as u64;
         assert_eq!(total, expect_pages - bitmap_pages, "pages handed to the buddy");
 
         // Drain everything at order 0 in chunks (via larger orders first so it
@@ -138,5 +145,20 @@ mod tests {
         assert_eq!(buddy::bad_frees(), 0);
         // And it can satisfy a 1 GiB block again (the big ranges re-merged).
         assert!(buddy::try_alloc(buddy::MAX_ORDER - 1).is_some());
+
+        // A frame parked on a per-CPU list is not a free-list head: freeing it
+        // twice must still be refused (and counted), once.
+        buddy::pcp_enable();
+        let a = buddy::try_alloc(0).expect("order-0 page");
+        let before = buddy::bad_frees();
+        buddy::free(a, 0);
+        assert_eq!(buddy::bad_frees(), before, "first free is legal");
+        buddy::free(a, 0);
+        assert_eq!(buddy::bad_frees(), before + 1, "double free of a pcp-held frame refused");
+        // It is still allocatable exactly once afterwards.
+        let b = buddy::try_alloc(0).expect("order-0 page");
+        assert_eq!(b, a, "pcp is LIFO");
+        buddy::free(b, 0);
+        assert_eq!(buddy::bad_frees(), before + 1);
     }
 }
