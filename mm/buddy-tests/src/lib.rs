@@ -18,6 +18,11 @@ pub mod mtetag {
     pub fn forget(_addr: usize, _len: usize) {}
 }
 
+pub mod lockprof {
+    pub const FREE_LISTS: usize = 0;
+    pub fn lock<T>(m: &spin::Mutex<T>, _id: usize) -> spin::MutexGuard<'_, T> { m.lock() }
+}
+
 pub mod pagecache {
     pub fn emergency_reclaim(_pages: usize) -> usize { 0 }
 }
