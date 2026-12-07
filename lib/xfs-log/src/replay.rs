@@ -105,6 +105,20 @@ pub struct Limits {
     /// Work units (sectors or items touched) the replay may perform.
     pub work: u64,
 }
+impl Limits {
+    /// Bounds sized from the memory the host has free (bytes): a quarter of it for the replay, a
+    /// sixteenth for open transactions, never above the defaults (1 GiB / 256 MiB) and never below
+    /// a floor (32 MiB / 8 MiB) that still holds the metadata of any log Linux writes for a
+    /// filesystem of that scale. A log needing more is refused (mount EUCLEAN), not an OOM.
+    pub fn for_free_memory(free_bytes: usize) -> Limits {
+        let d = Limits::default();
+        Limits {
+            txn_bytes: (free_bytes / 16).clamp(8 << 20, d.txn_bytes),
+            replay_bytes: (free_bytes / 4).clamp(32 << 20, d.replay_bytes),
+            work: d.work,
+        }
+    }
+}
 impl Default for Limits {
     fn default() -> Limits {
         Limits { txn_bytes: 256 << 20, replay_bytes: 1 << 30, work: 1 << 27 }

@@ -293,8 +293,16 @@ impl<'a, D: BlockDev> Log<'a, D> {
                 continue;
             }
             if let Ok(r) = self.read_record(b) {
-                found = Some(r);
-                break;
+                // A torn newest write leaves older, intact records of the previous lap right
+                // behind the cycle boundary. Only a record of the newest lap (or one of the lap
+                // before whose tail wraps into it) at the position its own LSN names can be the
+                // last record; a complete record of an older lap is stale data, not the head.
+                let own = Pos { cycle: r.hdr.cycle, blk: r.blk }.lsn() == r.hdr.lsn;
+                let lap = r.hdr.cycle == newest || (r.hdr.cycle.wrapping_add(1) == newest && r.blk + r.total_bb > n);
+                if own && lap {
+                    found = Some(r);
+                    break;
+                }
             }
         }
         let mut last = match found {

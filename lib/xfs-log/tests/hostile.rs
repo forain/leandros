@@ -730,3 +730,72 @@ fn replay_cost_is_not_quadratic() {
     eprintln!("quadratic probe: {:?} in {dt:?}", r.as_ref().map(|r| (r.stats.transactions, r.stats.items)).map_err(|e| e.clone()));
     assert!(dt.as_secs() < 20, "replay took {dt:?}");
 }
+
+/// A torn newest write behind a lap boundary: the blocks of records that were lost still hold
+/// complete, valid records of the previous lap. `locate` must not take such a stale record for the
+/// last one (it did: head in the old lap, tail beyond it, and recovery failed with BadRecord("magic")
+/// where Linux replays up to the hole). The head is the end of the last record before the hole.
+#[test]
+fn torn_newest_lap_does_not_resurrect_stale_records() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut dev, sb)) = img_setup() else { return };
+    let daddr = some_free_daddr(&sb);
+    let rec = |tid: u32| txn(tid, vec![buf_item(tid, daddr, 8, 0, 0, tid as u8, 14)]);
+    let mut b = fresh(&mut dev, &sb);
+    let mut tid = 0x100u32;
+    while b.pos.cycle == 1000 {
+        b.record(&mut dev, &rec(tid), 32768);
+        tid += 1;
+    }
+    let old = dev.log.clone();
+    let new_cycle = b.pos.cycle;
+    let first_new = tid;
+    b.tail = b.pos;
+    let mut starts = vec![];
+    let mut ends = vec![];
+    for _ in 0..64 {
+        starts.push(b.pos);
+        b.record(&mut dev, &rec(tid), 32768);
+        ends.push(b.pos);
+        tid += 1;
+    }
+    // `h`..`h`+5 never reached the disk (their blocks hold the previous lap again, complete old
+    // records among them), the last record (36) is torn: its final block is old. The bisection of
+    // `locate` lands on a different cycle boundary for different hole positions; the hole lies within the last 8 records, the number of iclogs in flight.
+    let written = dev.log.clone();
+    let mut cases = 0;
+    for last in 33..64usize {
+        for h in last - 10..last - 5 {
+            dev.log.copy_from_slice(&written);
+            // nothing past record `last` was written; records h..h+5 and the tail of `last` were lost
+            let (s, e) = (ends[last].blk as usize * 512, ends[63].blk as usize * 512);
+            dev.log[s..e].copy_from_slice(&old[s..e]);
+            let (s, e) = (starts[h].blk as usize * 512, ends[h + 5].blk as usize * 512);
+            dev.log[s..e].copy_from_slice(&old[s..e]);
+            let t = ends[last].blk as usize * 512;
+            dev.log[t - 512..t].copy_from_slice(&old[t - 512..t]);
+            let loc = Log::new(&dev, &sb).unwrap().locate().unwrap_or_else(|e| panic!("last {last} hole {h}: {e:?}"));
+            assert_eq!(loc.head, ends[h - 1], "last {last} hole {h}: head must be the end of the last record before the hole");
+            assert_eq!(loc.head.cycle, new_cycle);
+            assert_eq!(loc.tail, starts[0]);
+            let r = recover(&dev, &sb).unwrap_or_else(|e| panic!("last {last} hole {h}: recover: {e:?}"));
+            let mut sec = vec![0u8; 512];
+            r.read(&dev, daddr, &mut sec).unwrap();
+            // the buffer holds the contents of the last replayed record
+            assert!(sec[..512].iter().all(|x| *x == (first_new + h as u32 - 1) as u8), "last {last} hole {h}: replayed up to the hole");
+            cases += 1;
+        }
+    }
+    assert!(cases > 100);
+}
+
+#[test]
+fn limits_follow_free_memory_within_floors_and_caps() {
+    let d = Limits::default();
+    let z = Limits::for_free_memory(0);
+    assert_eq!((z.txn_bytes, z.replay_bytes), (8 << 20, 32 << 20));
+    let m = Limits::for_free_memory(512 << 20);
+    assert_eq!((m.txn_bytes, m.replay_bytes), (32 << 20, 128 << 20));
+    let h = Limits::for_free_memory(usize::MAX);
+    assert_eq!((h.txn_bytes, h.replay_bytes, h.work), (d.txn_bytes, d.replay_bytes, d.work));
+}

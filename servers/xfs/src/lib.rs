@@ -283,7 +283,8 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
         }
         // Pre-scan, pass 1 and pass 2 into memory. Nothing is written: the log is read through the
         // read-only device and the result lives in the overlay of the final block device handle.
-        let rec = match xfs_log::recover(fs.dev(), &fs.sb) {
+        let lim = xfs_log::Limits::for_free_memory(mm::buddy::free_pages().saturating_mul(4096));
+        let rec = match xfs_log::recover_with(fs.dev(), &fs.sb, &lim) {
             Ok(r) => r,
             Err(_) => { dbg("[XFS] mount refused: the dirty log cannot be replayed (unknown item or damage)\n"); return Err(EUCLEAN); }
         };

@@ -308,7 +308,8 @@ What the recovery now guarantees (`lib/xfs-log`: log.rs, items.rs, replay.rs):
   checked before any fork copy (M1: was an out-of-range slice, a kernel panic).
 - Bounded work and memory (`Limits`, default: 256 MiB of open transactions, 1 GiB of overlay + cancel table + pending
   intents, 2^27 work units): a log beyond them is refused with `LimitExceeded`/`NoMemory` (mount EUCLEAN), never
-  an OOM. The kernel server uses the defaults; size them from free memory when that is known.
+  an OOM. The kernel server sizes them from the free pages at mount (`Limits::for_free_memory`: a quarter of the free
+  memory for the replay, a sixteenth for open transactions, floors 32 MiB / 8 MiB, caps the defaults above).
 - Cancel lookups are a bounded range query over an ordered map (a buffer is <= 128 BB long), intent matching is a
   map keyed (type, id): no list scans (M4). A 100k-cancel x 100k-inode-item x 100k-unmatched-done log replays in ~0.6 s.
 - The log is streamed twice (pass 1 cancels, pass 2 replay) through `TransAsm`; only open transactions, the overlay
@@ -346,6 +347,36 @@ Harness tightening (review2 T1-T5):
   image mounted with `XFSRO_DATA=norecovery` must show a tree that differs from Linux's recovered view), parent
   pointers compared on the host (`xlog pptrs IMG oracle/pptrs.txt`: our replay's pointers == `xfs_io parent` of Linux's
   copy; they are not visible through the VFS).
+
+Head search and torn newest laps (xfsharden, found by the xfswrfix xs matrix, `big-3-82545` mode 1): when the newest
+writes of a lap are torn or lost, the blocks of the lost records still hold complete, valid records of the previous
+lap. `locate` walked back from the cycle boundary and took the first record that verified, which could be such a stale
+one (head in the old lap, tail beyond it, `BadRecord("magic")` at the tail record) where Linux replays up to the hole. The
+head search now accepts only a record of the newest lap (or of the lap before whose tail wraps into it) whose own LSN
+names the block it sits at. Regression: `torn_newest_lap_does_not_resurrect_stale_records` (hostile.rs; a sweep of
+head positions and holes in the last 8 records, fails on the old code with a head in cycle 1000).
+
+## Break classes (what each deliberate bug must produce)
+
+A broken variant is only "caught" when it fails with its expected class. A generator crash (ERR), a failed build, sudo
+or loop error is never a catch, and the nested run's results file is judged, not its exit status.
+
+xfsinode (`XFSINODE_BREAK_CHECK=1 XFS_KIND=xa|xs xfsinode-test.sh`, `XFSINODE_BREAK` in `lib/xfs-log/src/ialloc.rs`):
+
+| break | class | meaning |
+|---|---|---|
+| 1 stale finobt | FAIL-selfcheck | the allocator's own post-commit structure check refuses |
+| 2 | FAIL | Linux's replay + `xfs_repair -n` or counters disagree |
+| 3 | FAIL or FAIL-linux | Linux's view of the replayed image is not our manifest |
+| 4 agi freecount | FAIL-selfcheck | same structure check |
+| 5 | FAIL-ours or FAIL-notclean-mount | our replay differs, or the clean image no longer mounts clean |
+
+xfsbmap (`xfsbmap-test.sh broken`, `XFSBMAP_BREAK`): written, convfirst -> FAIL-ours; noconv -> FAIL-intent (the library's
+own fsync check); noroot -> FAIL-dump or FAIL-repair; normap -> FAIL-repair; nobud -> FAIL (Linux refuses the log).
+
+xfswrfix (`xfswrfix-break.sh`, `XFSWR_BREAK` bit mask: 1 buffer evict off, 2 rebuild whole, 4 no AG pre-locking, 8 no
+inode btree space checks): each break runs on its scenario and must give the expected error, and the scenario must pass
+unbroken.
 
 ## Write-path fixes (lane xfswrfix, review MF2-MF6)
 - MF2: `punch_bui` deleted (above). MF3: the buffer cache is keyed by start address; `buf_load`/`buf_init` now drop cancelled
