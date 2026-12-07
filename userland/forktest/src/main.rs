@@ -426,7 +426,7 @@ unsafe fn free_pages() -> i64 {
 unsafe fn test_cow_leak() -> bool {
     let name = b"cow_leak\0";
     const LEN: size_t = 1 << 20; // 256 pages per iteration
-    const ITERS: usize = 80;
+    const ITERS: usize = 200;
     let sh = shared_page();
     if sh.is_null() { return report(name, false); }
     let flag = sh as *mut u32;
@@ -443,6 +443,10 @@ unsafe fn test_cow_leak() -> bool {
         let pid = fork();
         if pid == 0 {
             while flag.read_volatile() == 0 { }
+            // Odd iterations: exit at once, so the child drops its references while the
+            // parent is mid-sweep and the parent's CoW copy finds the frame already
+            // released by the other owner (the `dec` leak); even: copy the pages too.
+            if it & 1 == 1 { _exit(0); }
             fill(p, LEN, 0x6666_6666);
             _exit(if check(p, LEN, 0x6666_6666) { 0 } else { 1 });
         }
@@ -451,11 +455,23 @@ unsafe fn test_cow_leak() -> bool {
         fill(p, LEN, 0x7777_7777);
         if !check(p, LEN, 0x7777_7777) || wait_exit_code(pid) != 0 { ok = false; break; }
         munmap(p as *mut c_void, LEN);
-        let _ = it;
     }
     munmap(sh as *mut c_void, PAGE);
     usleep(200_000); // deferred TLB-flush frees land
     let after = free_pages();
+    {
+        let mut buf = [0u8; 40];
+        let pre = b"cow_leak: lost pages ";
+        buf[..pre.len()].copy_from_slice(pre);
+        let mut n = pre.len();
+        let mut v = (base - after).max(0) as u64;
+        let mut d = [0u8; 20]; let mut k = 0;
+        if v == 0 { d[0] = b'0'; k = 1; }
+        while v > 0 { d[k] = b'0' + (v % 10) as u8; v /= 10; k += 1; }
+        while k > 0 { k -= 1; buf[n] = d[k]; n += 1; }
+        buf[n] = b'\n'; n += 1;
+        write(1, buf.as_ptr() as *const c_void, n);
+    }
     // A leak is ~128+ pages per iteration; allow slack for unrelated kernel growth.
     let lost = base - after;
     if lost > 512 {

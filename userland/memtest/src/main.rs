@@ -1079,14 +1079,18 @@ unsafe fn test_slab_reclaims_empty_pages() -> bool {
     let (p0, r0) = slab_figures(512);
     let pid = fork();
     if pid == 0 {
-        for i in 0..REGIONS {
-            // Alternate the protection (RW / RWX): adjacent identical anonymous VMAs are
-            // merged on mmap (lane lockprof), which would leave one VMA and no slab growth.
-            let prot = if i % 2 == 0 { PROT_READ | PROT_WRITE } else { PROT_READ | PROT_WRITE | 4 };
-            let p = mmap(core::ptr::null_mut(), REGION, prot,
+        for _ in 0..REGIONS {
+            let p = mmap(core::ptr::null_mut(), REGION, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if p as isize == -1 { say_kb(b"  DBG mmap failed at i=", i); write(STDOUT_FILENO, b"\n".as_ptr(), 1); exit(0); }
+            if p as isize == -1 { exit(0); }
             *p.add(REGION - PAGE) = 1;
+            // A read-only page after each region: adjacent identical private anonymous
+            // VMAs are merged on mmap (lane lockprof, `merge_anon_prev`), which would
+            // fold all the regions into one VMA and one page vector. The guard keeps
+            // them 2000 separate VMAs, each with its own 64-entry vector.
+            let g = mmap(core::ptr::null_mut(), PAGE, PROT_READ,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if g as isize == -1 { exit(0); }
         }
         let (peak, _) = slab_figures(512);
         exit(if peak > 0 { ((peak / 50).min(200)) as i32 } else { 0 });
