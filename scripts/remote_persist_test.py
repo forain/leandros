@@ -8,6 +8,7 @@ class StripTrial(unittest.TestCase):
         self.assertEqual(got, "console=ttyAMA10 a=b")
         self.assertEqual(remote.strip_trial_args("a=b leandros.tryboot=1"), "a=b")
         self.assertEqual(remote.strip_trial_args("a=b"), "a=b")
+        self.assertEqual(remote.strip_trial_args("a=b tryboot.arm=600 c=d"), "a=b c=d")
 
 
 class Persist(unittest.TestCase):

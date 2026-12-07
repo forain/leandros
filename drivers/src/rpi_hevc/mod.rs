@@ -8,6 +8,7 @@ pub mod job;
 #[cfg(feature = "rpi-hevc")]
 pub mod front;
 pub mod sand;
+pub mod sand30;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
 pub mod stateless;
 pub mod sizing;

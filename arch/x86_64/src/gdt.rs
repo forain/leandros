@@ -231,6 +231,8 @@ pub unsafe fn init_cpu(cpu: usize) {
         tmp = lateout(reg) _,
         options(nostack),
     );
+    // `mov gs, ax` above zeroed GS_BASE: put this CPU's per-CPU block back.
+    crate::syscall::set_cpu_gs(cpu);
 }
 
 pub fn init() {

@@ -1,0 +1,73 @@
+kernel: simple-framebuffer simple-framebuffer.0: [drm] Registered 1 planes with drm panic
+kernel: [drm] Initialized simpledrm 1.0.0 for simple-framebuffer.0 on minor 0
+kernel: simple-framebuffer simple-framebuffer.0: [drm] fb0: simpledrmdrmfb frame buffer device
+kernel: amdgpu: Virtual CRAT table created for CPU
+kernel: amdgpu: Topology: Add CPU node
+kernel: amdgpu 0000:10:00.0: enabling device (0006 -> 0007)
+kernel: amdgpu 0000:10:00.0: initializing kernel modesetting (IP DISCOVERY 0x1002:0x164E 0x1043:0x8877 0xC1).
+kernel: amdgpu 0000:10:00.0: register mmio base: 0xFCD00000
+kernel: amdgpu 0000:10:00.0: register mmio size: 524288
+kernel: amdgpu 0000:10:00.0: detected ip block number 0 <common_v1_0_0> (nv_common)
+kernel: amdgpu 0000:10:00.0: detected ip block number 1 <gmc_v10_0_0> (gmc_v10_0)
+kernel: amdgpu 0000:10:00.0: detected ip block number 2 <ih_v5_0_0> (navi10_ih)
+kernel: amdgpu 0000:10:00.0: detected ip block number 3 <psp_v13_0_0> (psp)
+kernel: amdgpu 0000:10:00.0: detected ip block number 4 <smu_v13_0_0> (smu)
+kernel: amdgpu 0000:10:00.0: detected ip block number 5 <dce_v1_0_0> (dm)
+kernel: amdgpu 0000:10:00.0: detected ip block number 6 <gfx_v10_0_0> (gfx_v10_0)
+kernel: amdgpu 0000:10:00.0: detected ip block number 7 <sdma_v5_2_0> (sdma_v5_2)
+kernel: amdgpu 0000:10:00.0: detected ip block number 8 <vcn_v3_0_0> (vcn_v3_0)
+kernel: amdgpu 0000:10:00.0: detected ip block number 9 <jpeg_v3_0_0> (jpeg_v3_0)
+kernel: amdgpu 0000:10:00.0: Fetched VBIOS from VFCT
+kernel: amdgpu 0000:10:00.0: [drm] ATOM BIOS: 102-RAPHAEL-008, build: 612127  , ver: 032.019.000.008.000000, 2022/09/26
+kernel: amdgpu 0000:10:00.0: vgaarb: deactivate vga console
+kernel: amdgpu 0000:10:00.0: Trusted Memory Zone (TMZ) feature disabled as experimental (default)
+kernel: amdgpu 0000:10:00.0: vm size is 262144 GB, 4 levels, block size is 9-bit, fragment size is 9-bit
+kernel: amdgpu 0000:10:00.0: VRAM: 512M 0x000000F400000000 - 0x000000F41FFFFFFF (512M used)
+kernel: amdgpu 0000:10:00.0: GART: 1024M 0x0000000000000000 - 0x000000003FFFFFFF
+kernel: amdgpu 0000:10:00.0: [drm] Detected VRAM RAM=512M, BAR=512M
+kernel: amdgpu 0000:10:00.0: [drm] RAM width 128bits DDR5
+kernel: amdgpu 0000:10:00.0:  512M of VRAM memory ready
+kernel: amdgpu 0000:10:00.0:  47835M of GTT memory ready.
+kernel: amdgpu 0000:10:00.0: [drm] GART: num cpu pages 262144, num gpu pages 262144
+kernel: amdgpu 0000:10:00.0: [drm] PCIE GART of 1024M enabled (table at 0x000000F41FC00000).
+kernel: amdgpu 0000:10:00.0: [drm] Loading DMUB firmware via PSP: version=0x05003700
+kernel: amdgpu 0000:10:00.0: [drm] use_doorbell being set to: [true]
+kernel: amdgpu 0000:10:00.0: [VCN instance 0] Found VCN firmware Version ENC: 1.33 DEC: 4 VEP: 0 Revision: 34
+kernel: amdgpu 0000:10:00.0: reserve 0xa00000 from 0xf41e000000 for PSP TMR
+kernel: amdgpu 0000:10:00.0: RAS: optional ras ta ucode is not available
+kernel: amdgpu 0000:10:00.0: RAP: optional rap ta ucode is not available
+kernel: amdgpu 0000:10:00.0: SECUREDISPLAY: optional securedisplay ta ucode is not available
+kernel: amdgpu 0000:10:00.0: smu driver if version = 0x00000005, smu fw if version = 0x00000005, smu fw program = 0, smu fw version = 0x00544fdd (84.79.221)
+kernel: amdgpu 0000:10:00.0: SMU is initialized successfully!
+kernel: amdgpu 0000:10:00.0: [drm] Display Core v3.2.392 initialized on DCN 3.1.5
+kernel: amdgpu 0000:10:00.0: [drm] DP-HDMI FRL PCON supported
+kernel: amdgpu 0000:10:00.0: [drm] DMUB hardware initialized: version=0x05003700
+kernel: snd_hda_intel 0000:10:00.1: bound 0000:10:00.0 (ops amdgpu_dm_audio_component_bind_ops [amdgpu])
+kernel: amdgpu 0000:10:00.0: [drm] HDMI-A-1: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+kernel: amdgpu 0000:10:00.0: [drm] DP-1: PSR support 0, DC PSR ver -1, sink PSR ver 0 DPCD caps 0x0 su_y_granularity 0
+kernel: amdgpu 0000:10:00.0: kiq ring mec 2 pipe 1 q 0
+kernel: amdgpu: Virtual CRAT table created for GPU
+kernel: amdgpu: Topology: Add GPU node [0x1002:0x164e]
+kernel: amdgpu 0000:10:00.0: SE 1, SH per SE 1, CU per SH 2, active_cu_number 2
+kernel: amdgpu 0000:10:00.0: ring gfx_0.0.0 uses VM inv eng 0 on hub 0
+kernel: amdgpu 0000:10:00.0: ring gfx_0.1.0 uses VM inv eng 1 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.0.0 uses VM inv eng 4 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.1.0 uses VM inv eng 5 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.2.0 uses VM inv eng 6 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.3.0 uses VM inv eng 7 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.0.1 uses VM inv eng 8 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.1.1 uses VM inv eng 9 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.2.1 uses VM inv eng 10 on hub 0
+kernel: amdgpu 0000:10:00.0: ring comp_1.3.1 uses VM inv eng 11 on hub 0
+kernel: amdgpu 0000:10:00.0: ring kiq_0.2.1.0 uses VM inv eng 12 on hub 0
+kernel: amdgpu 0000:10:00.0: ring sdma0 uses VM inv eng 13 on hub 0
+kernel: amdgpu 0000:10:00.0: ring vcn_dec_0 uses VM inv eng 0 on hub 8
+kernel: amdgpu 0000:10:00.0: ring vcn_enc_0.0 uses VM inv eng 1 on hub 8
+kernel: amdgpu 0000:10:00.0: ring vcn_enc_0.1 uses VM inv eng 4 on hub 8
+kernel: amdgpu 0000:10:00.0: ring jpeg_dec uses VM inv eng 5 on hub 8
+kernel: amdgpu 0000:10:00.0: Runtime PM not available
+kernel: amdgpu 0000:10:00.0: [drm] Registered 4 planes with drm panic
+kernel: [drm] Initialized amdgpu 3.64.0 for 0000:10:00.0 on minor 1
+kernel: fbcon: amdgpudrmfb (fb0) is primary device
+kernel: [drm] pre_validate_dsc:1797 MST_DSC dsc precompute is not needed
+kernel: amdgpu 0000:10:00.0: [drm] fb0: amdgpudrmfb frame buffer device

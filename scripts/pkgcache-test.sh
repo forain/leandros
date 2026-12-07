@@ -67,7 +67,7 @@ FAKECALLS=0 OKAT=99; leandros_alpine_stage "$L" -- x 2>"$T/e"; rc=$?
 leandros_alpine_run() { FAKECALLS=$((FAKECALLS+1)); echo "ERROR: unable to select packages: nosuch"; echo "=== rc=99 arch=x ==="; return 0; }
 FAKECALLS=0; leandros_alpine_stage "$L" -- x 2>/dev/null; [ "$FAKECALLS" = 1 ] && ok "stage: deterministic apk error not retried" || bad "stage det calls=$FAKECALLS"
 # the GPU-stack ports stage through the helper too (no bare leandros_alpine_run with a swallowed rc)
-for f in ports/mesa/build-gpu-stack.sh ports/nvk-tests/build.sh; do
+for f in ports/nvk-tests/build.sh; do
   grep -q '^ *leandros_alpine_stage ' "$HERE/../$f" && ! grep -qE '^ *leandros_alpine_run ' "$HERE/../$f" && ok "$f uses leandros_alpine_stage" || bad "$f bypasses leandros_alpine_stage"
 done
 # srchash: lock sensitivity (Alpine-staged ports only)

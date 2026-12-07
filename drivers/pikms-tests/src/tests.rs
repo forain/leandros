@@ -1181,3 +1181,117 @@ mod mode_knob {
         assert_eq!((e.modes[0].hdisplay, e.modes[0].vdisplay), (1280, 720), "untouched on miss");
     }
 }
+
+// ---- yuv.rs: golden words computed independently from Linux vc6_plane_mode_set / vc4_write_ppf ----
+mod yuv_tests {
+    use crate::yuv::*;
+
+    const Y: u64 = 0x1_2000_0000;
+
+    fn req(fb: Fb, sx: u32, sy: u32, w: u32, h: u32, x: u32, y: u32, enc: Encoding, range: Range) -> Req {
+        Req { fb, src_x: sx, src_y: sy, w, h, x, y, alpha: 0xffff, blend: 0, enc, range, plane_end: false }
+    }
+
+    fn sand(fmt: Format, param: u32, pitch: u32, w: u32, h: u32, ch: u64) -> Fb {
+        Fb { fmt, layout: Layout::Sand128 { param }, phys: [Y, Y + ch], pitch: [pitch, pitch], w, h }
+    }
+
+    #[test]
+    fn nv12_sand_1920x1080_col1632_src_x100() {
+        let fb = sand(Format::Nv12, 1632, 0, 1920, 1080, 1632 * 128 * 15);
+        let e = encode(&req(fb, 100, 0, 1820, 1080, 0, 0, Encoding::Bt709, Range::Limited), &Alloc::default()).unwrap();
+        assert_eq!(e.as_slice(), &[
+            0x531c8009, 0x0, 0x2018fff0, 0x437071b, 0xc0c0c0c0,
+            0x1, 0x20000064, 0x380660, 0x1, 0x202fd064, 0x380660,
+            0x0, 0x40800070, 0x40800070, 0xc0c0c0c0, 0, 0, 0, 0]);
+        assert_eq!(e.ptr0, [5, 8]);
+        assert_eq!(e.lbm, 11);
+    }
+
+    #[test]
+    fn nv12_sand_src_x0_with_allocs() {
+        let fb = sand(Format::Nv12, 1632, 0, 1920, 1080, 1632 * 128 * 15);
+        let a = Alloc { upm_base: [10, 10], upm_handle: [3, 3], upm_lines: 0, lbm_base: 0x40, kernel: 0x120 };
+        let e = encode(&req(fb, 0, 0, 1920, 1080, 0, 0, Encoding::Bt709, Range::Limited), &a).unwrap();
+        assert_eq!(e.as_slice(), &[
+            0x531c8009, 0x0, 0x2018fff0, 0x437077f, 0xc0c0c0c0,
+            0xa0c01, 0x20000000, 0x3b0660, 0xa0c01, 0x202fd000, 0x3b0660,
+            0x40, 0x40800070, 0x40800070, 0xc0c0c0c0, 0x120, 0x120, 0x120, 0x120]);
+    }
+
+    #[test]
+    fn p030_sand_src_x50_offset() {
+        // x_off = (50/24)*32 + 50%24 = 66 = 0x42; fetch count = (1000+2+23)/24 = 42
+        let fb = sand(Format::P030, 1632, 0, 1920, 1080, 1632 * 128 * 20);
+        let a = Alloc { upm_base: [0, 0], upm_handle: [1, 1], ..Alloc::default() };
+        let e = encode(&req(fb, 50, 8, 1000, 500, 16, 4, Encoding::Bt2020, Range::Full), &a).unwrap();
+        assert_eq!(e.as_slice(), &[
+            0x531c8011, 0x40010, 0x2058fff0, 0x1f303e7, 0xc0c0c0c0,
+            0x401, 0x20000442, 0x290660, 0x401, 0x203fc242, 0x290660,
+            0x0, 0x40800070, 0x40800070, 0xc0c0c0c0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn nv12_linear_odd_width_and_odd_origin() {
+        let fb = Fb { fmt: Format::Nv12, layout: Layout::Linear, phys: [0x3000_0000, 0x3000_0000 + 1280 * 720],
+                      pitch: [1280, 1280], w: 1279, h: 719 };
+        let e = encode(&req(fb, 3, 5, 1275, 711, 7, 9, Encoding::Bt601, Range::Limited), &Alloc::default()).unwrap();
+        // chroma phase for an odd origin is +16 (even: -16 & 0x7f = 0x70)
+        assert_eq!(e.as_slice(), &[
+            0x530c8009, 0x90007, 0x2008fff0, 0x2c604fa, 0xc0c0c0c0,
+            0x0, 0x30001903, 0x500, 0x0, 0x300e1a02, 0x500,
+            0x0, 0x40800010, 0x40800010, 0xc0c0c0c0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn nv12_sand_param0_uses_pitches_odd_size() {
+        // src_x 130 -> tile 1 (pitch 1700 * 128), x_off 2; chroma x_off 2; fetch (301+2+31)/32 = 10
+        let fb = Fb { fmt: Format::Nv12, layout: Layout::Sand128 { param: 0 }, phys: [0x4000_0000, 0x4000_0000 + 0x10_0000],
+                      pitch: [1700, 1700], w: 1000, h: 400 };
+        let r = req(fb, 130, 3, 301, 200, 0, 0, Encoding::Bt601, Range::Full);
+        let e = encode(&r, &Alloc::default()).unwrap();
+        assert_eq!(e.as_slice(), &[
+            0x531c8009, 0x0, 0x2038fff0, 0xc7012c, 0xc0c0c0c0,
+            0x0, 0x40035382, 0x906a4, 0x0, 0x40135282, 0x906a4,
+            0x0, 0x40800070, 0x40800010, 0xc0c0c0c0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn csc_words_cover_all_modes() {
+        let want = [(Encoding::Bt601, Range::Limited, 0), (Encoding::Bt709, Range::Limited, 1), (Encoding::Bt2020, Range::Limited, 2),
+                    (Encoding::Bt601, Range::Full, 3), (Encoding::Bt709, Range::Full, 4), (Encoding::Bt2020, Range::Full, 5)];
+        for (e, r, v) in want { assert_eq!(csc_word(e, r), (1 << 19) | (v << 20)); }
+    }
+
+    #[test]
+    fn plane_end_counts_in_next() {
+        let fb = sand(Format::Nv12, 1632, 0, 1920, 1080, 1632 * 128 * 15);
+        let mut r = req(fb, 0, 0, 1920, 1080, 0, 0, Encoding::Bt709, Range::Limited);
+        r.plane_end = true;
+        let e = encode(&r, &Alloc::default()).unwrap();
+        assert_eq!(e.len, 20);
+        assert_eq!(e.words[19], 1 << 31);
+        assert_eq!((e.words[0] >> 24) & 0x3f, 20);
+    }
+
+    #[test]
+    fn refusals() {
+        let fb = sand(Format::Nv12, TILE_HEIGHT_MAX + 1, 0, 1920, 1080, 1 << 20);
+        assert!(encode(&req(fb, 0, 0, 64, 64, 0, 0, Encoding::Bt601, Range::Limited), &Alloc::default()).is_err());
+        let fb = sand(Format::Nv12, 1632, 0, 1920, 1080, 1 << 20);
+        assert!(encode(&req(fb, 1900, 0, 64, 64, 0, 0, Encoding::Bt601, Range::Limited), &Alloc::default()).is_err());
+        let lin = Fb { fmt: Format::P030, layout: Layout::Linear, phys: [Y, Y + 4096], pitch: [4096, 4096], w: 64, h: 64 };
+        assert!(encode(&req(lin, 0, 0, 64, 64, 0, 0, Encoding::Bt601, Range::Limited), &Alloc::default()).is_err());
+    }
+
+    #[test]
+    fn upm_and_lbm_sizes() {
+        let fb = sand(Format::Nv12, 1632, 0, 1920, 1080, 0);
+        // stride 1920 -> (1920+62)/32*32 = 1952, x2 lines = 3904 -> 16 units
+        assert_eq!(upm_units(&fb, 0, 0), 16);
+        let p = sand(Format::P030, 1632, 0, 1920, 1080, 0);
+        // stride (1920*4)/3 = 2560 -> 2592 * 2 = 5184 -> 21 units
+        assert_eq!(upm_units(&p, 0, 0), 21);
+        assert_eq!(lbm_words(1920), 15360);
+    }
+}

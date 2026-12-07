@@ -759,6 +759,12 @@ build_alpine_pkgs() {
     python3 "$ROOT_DIR/scripts/alpine_firmware.py" fetch "$arch" || exit 1
 }
 
+# GPU test tools (/bin/gpuprobe, es31test, vkprobe), cross-built against the locked mesa-leandros -dev tree.
+build_gputests() {
+    local arch="$1"
+    ./ports/gputests/build.sh "$arch" || exit 1
+}
+
 # Function to stage apk-tools (ports/apk)
 #
 # Alpine 3.24's statically linked apk.static, the alpine-sysroot wrapper, the
@@ -1288,6 +1294,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_gstreamer build_gstreamer "$arch"
     phase build_libflatpak build_libflatpak "$arch"
     phase build_alpine_pkgs build_alpine_pkgs "$arch"
+    phase build_gputests build_gputests "$arch"
     phase build_apk build_apk "$arch"
     phase build_bottom build_bottom "$arch"
     phase build_brush build_brush "$arch"

@@ -19,3 +19,4 @@ mod tests;
 #[path = "../../src/pi_kms/plane.rs"] pub mod plane;
 #[path = "../../src/pi_kms/hpd.rs"] pub mod hpd;
 #[path = "../../src/pi_kms/bpolicy.rs"] pub mod bpolicy;
+#[path = "../../src/pi_kms/yuv.rs"] pub mod yuv;

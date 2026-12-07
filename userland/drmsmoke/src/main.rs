@@ -1132,6 +1132,198 @@ unsafe fn fill_fd_table(fd: c_int, out: &mut [c_int]) -> (usize, bool) {
     (n, false)
 }
 
+// ── lane kmsfmts: per-plane formats + multi-plane ADDFB2 ──────────────────
+// Adaptive: with kernel cmdline drm.testfmts=1 the primary plane lists NV12/P030 (LINEAR) and
+// two-plane ADDFB2 must be accepted; without it no plane lists them and the same calls must be
+// refused. Argument errors (Linux framebuffer_check) are refused either way.
+unsafe fn fmts_getplane(fd: c_int, id: u32, out: &mut [u32; 16]) -> Option<usize> {
+    let mut g = C2GetPlane { plane_id: id, count_fmt: 16, fmt_ptr: out.as_mut_ptr() as u64, ..Default::default() };
+    if ioctl(fd, DRM_IOCTL_MODE_GETPLANE_C2, &mut g as *mut _) != 0 { return None; }
+    Some((g.count_fmt as usize).min(16))
+}
+
+/// The IN_FORMATS blob (as (fourcc, modifier) pairs) of a plane; Some(empty) when the plane
+/// has the property with no blob, None when it has no such property.
+unsafe fn fmts_in_formats(fd: c_int, plane: u32, out: &mut [(u32, u64); 24]) -> Option<usize> {
+    let (_, _, _, _, blob) = vrr_find(fd, plane, 0xeeee_eeee, b"IN_FORMATS")?;
+    if blob == 0 { return Some(0); }
+    #[repr(C)] #[derive(Default)] struct GetBlob { id: u32, len: u32, data: u64 }
+    let mut buf = [0u8; 512];
+    let mut gb = GetBlob { id: blob as u32, len: 512, data: buf.as_mut_ptr() as u64 };
+    if ioctl(fd, 0xC01064AC, &mut gb as *mut _) != 0 { return None; }
+    let b = &buf[..(gb.len as usize).min(512)];
+    let rd32 = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let rd64 = |at: usize| { let mut a = [0u8; 8]; a.copy_from_slice(&b[at..at + 8]); u64::from_le_bytes(a) };
+    if b.len() < 24 || rd32(0) != 1 { return None; }
+    let (nf, fo, nm, mo) = (rd32(8) as usize, rd32(12) as usize, rd32(16) as usize, rd32(20) as usize);
+    let mut n = 0usize;
+    for k in 0..nm {
+        let at = mo + k * 24;
+        if at + 24 > b.len() { return None; }
+        let (mask, off, m) = (rd64(at), rd32(at + 8) as usize, rd64(at + 16));
+        for bit in 0..64usize {
+            if (mask >> bit) & 1 != 0 && off + bit < nf && n < 24 && fo + (off + bit) * 4 + 4 <= b.len() {
+                out[n] = (rd32(fo + (off + bit) * 4), m);
+                n += 1;
+            }
+        }
+    }
+    Some(n)
+}
+
+unsafe fn fmts_cases(fd: c_int) -> i32 {
+    const NV12: u32 = 0x3231_564E;
+    const P030: u32 = 0x3033_3050;
+    const XR24: u32 = 0x3432_5258;
+    const AR24: u32 = 0x3432_5241;
+    const FB_MODIFIERS: u32 = 2;
+    const SAND128: u64 = (7u64 << 56) | (3 << 12);
+    let mut failures = 0i32;
+
+    let mut prim = [0u32; 16];
+    let pn = fmts_getplane(fd, 30, &mut prim).unwrap_or(0);
+    let knob = prim[..pn].contains(&NV12);
+    if !report(b"FMTS_GETPLANE_PRIMARY", pn >= 2 && prim[..pn].contains(&XR24) && prim[..pn].contains(&AR24)
+        && (prim[..pn].contains(&P030) == knob)) { failures += 1; }
+    let mut cur = [0u32; 16];
+    match fmts_getplane(fd, 31, &mut cur) {
+        Some(cn) => { if !report(b"FMTS_GETPLANE_CURSOR_OWN_LIST", cn == 1 && cur[0] == AR24) { failures += 1; } }
+        None => report_skip(b"FMTS_GETPLANE_CURSOR_OWN_LIST"),
+    }
+
+    let mut pe = [(0u32, 0u64); 24];
+    let mut ce = [(0u32, 0u64); 24];
+    let pin = fmts_in_formats(fd, 30, &mut pe);
+    let cin = fmts_in_formats(fd, 31, &mut ce);
+    let has = |e: &[(u32, u64)], f: u32, m: u64| e.iter().any(|&x| x == (f, m));
+    let in_ok = match (pin, cin) {
+        (Some(pn), cn) => {
+            let cn = cn.unwrap_or(0);
+            let pl = &pe[..pn];
+            // IN_FORMATS agrees with GETPLANE; the cursor never lists YUV.
+            has(pl, NV12, 0) == knob && has(pl, P030, 0) == knob && !has(pl, NV12, SAND128)
+                && !has(&ce[..cn], NV12, 0) && (pn == 0 || has(pl, XR24, 0))
+        }
+        // No IN_FORMATS property at all (virtio without a backend): fine unless the test table is on.
+        (None, _) => !knob,
+    };
+    if !report(b"FMTS_IN_FORMATS_PER_PLANE", in_ok) { failures += 1; }
+
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 128; cd.height = 128; cd.bpp = 32;
+    if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 || cd.handle == 0 {
+        puts(b"fmts: CREATE_DUMB failed\n\0".as_ptr());
+        return failures + 1;
+    }
+    let h = cd.handle;
+    let nv12 = |w: u32| {
+        let mut f = DrmModeFbCmd2::default();
+        f.width = w; f.height = 64; f.pixel_format = NV12; f.flags = FB_MODIFIERS;
+        f.handles = [h, h, 0, 0]; f.pitches = [w, w, 0, 0]; f.offsets = [0, w * 64, 0, 0];
+        f
+    };
+    let try_add = |mut f: DrmModeFbCmd2| -> bool {
+        let ok = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) == 0 && f.fb_id != 0;
+        if ok { rmfb(fd, f.fb_id); }
+        ok
+    };
+
+    if !report(b"FMTS_ADDFB2_NV12_TWO_PLANE", try_add(nv12(64)) == knob) { failures += 1; }
+    let mut p = DrmModeFbCmd2::default();
+    p.width = 96; p.height = 64; p.pixel_format = P030; p.flags = FB_MODIFIERS;
+    p.handles = [h, h, 0, 0]; p.pitches = [128, 128, 0, 0]; p.offsets = [0, 128 * 64, 0, 0];
+    if !report(b"FMTS_ADDFB2_P030_TWO_PLANE", try_add(p) == knob) { failures += 1; }
+    // Not listed by any plane: SAND128 on virtio, and a modifier no table has.
+    let mut m = nv12(64);
+    m.modifier = [SAND128, SAND128, 0, 0];
+    if !report(b"FMTS_ADDFB2_UNLISTED_MODIFIER_REFUSED", !try_add(m)) { failures += 1; }
+
+    let mut r = nv12(64); r.handles[1] = 0;
+    let mut ok = !try_add(r);
+    let mut r = nv12(64); r.pitches[1] = 32;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.width = 63;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.handles[2] = h;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.pitches[3] = 8;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.modifier[1] = SAND128;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.flags = 0; r.modifier[0] = 1;
+    ok &= !try_add(r);
+    let mut r = nv12(64); r.flags = 1 | FB_MODIFIERS; // interlaced
+    ok &= !try_add(r);
+    if !report(b"FMTS_ADDFB2_BAD_ARGS_REFUSED", ok) { failures += 1; }
+    // A handle this open does not own.
+    let mut r = nv12(64); r.handles = [h + 1000, h + 1000, 0, 0];
+    if !report(b"FMTS_ADDFB2_UNKNOWN_HANDLE_REFUSED", !try_add(r)) { failures += 1; }
+
+    // Linux drm_gem_fb_size_check: a plane may not reach past its BO. Needs two-plane
+    // framebuffers to exist at all, so with the test table off it only checks refusal.
+    let mut sd = DrmModeCreateDumb::default();
+    sd.width = 16; sd.height = 16; sd.bpp = 32; // one 4 KiB page; NV12 64x64 needs 6 KiB
+    let small_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0 && sd.handle != 0;
+    if small_ok {
+        let mut r = nv12(64); r.handles = [sd.handle, sd.handle, 0, 0];
+        if !report(b"FMTS_ADDFB2_SMALL_BO_REFUSED", !try_add(r)) { failures += 1; }
+        let mut sh = sd.handle;
+        let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut sh as *mut u32);
+    } else { report_skip(b"FMTS_ADDFB2_SMALL_BO_REFUSED"); }
+    // Off-by-one at the end of the 64 KiB BO: plane 1 ends at offset + 31*64 + 64.
+    let mut e = nv12(64); e.offsets[1] = 65536 - 2048;
+    let mut e1 = nv12(64); e1.offsets[1] = 65536 - 2048 + 1;
+    let (ea, eb) = (try_add(e), try_add(e1));
+    if !report(b"FMTS_ADDFB2_BO_END_EXACT_FITS", ea == knob) { failures += 1; }
+    if !report(b"FMTS_ADDFB2_BO_END_PLUS_ONE_REFUSED", !eb) { failures += 1; }
+
+    // Linux drm_atomic_plane_check: (format, modifier) must be in the target plane's table.
+    // The cursor plane never lists NV12, so an atomic commit giving it an NV12 fb is EINVAL.
+    if knob {
+        let mut f = nv12(64);
+        let added = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) == 0 && f.fb_id != 0;
+        if added {
+            let objs = [31u32];
+            let counts = [2u32];
+            let props = [PROP_PLANE_CRTC_ID, PROP_FB_ID];
+            let vals = [DRM_OBJ_CRTC as u64, f.fb_id as u64];
+            let r = c2_atomic(fd, DRM_MODE_ATOMIC_TEST_ONLY, &objs, &counts, &props, &vals);
+            if !report(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED", r != 0 && errno() == EINVAL) { failures += 1; }
+            rmfb(fd, f.fb_id);
+        } else { report_skip(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED"); }
+    } else {
+        report_skip(b"FMTS_ATOMIC_FORMAT_NOT_IN_PLANE_REFUSED");
+    }
+
+    // ordinary XRGB8888 is untouched
+    let mut x = DrmModeFbCmd2::default();
+    x.width = 128; x.height = 128; x.pixel_format = XR24; x.handles[0] = h; x.pitches[0] = cd.pitch;
+    if !report(b"FMTS_ADDFB2_XRGB_UNCHANGED", try_add(x)) { failures += 1; }
+    // Single-plane framebuffers are size-checked too (and record their format): a 128x128
+    // XRGB8888 framebuffer in a one-page BO is refused.
+    let mut sd2 = DrmModeCreateDumb::default();
+    sd2.width = 16; sd2.height = 16; sd2.bpp = 32;
+    if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd2 as *mut _) == 0 && sd2.handle != 0 {
+        let mut x2 = DrmModeFbCmd2::default();
+        x2.width = 128; x2.height = 128; x2.pixel_format = XR24; x2.handles[0] = sd2.handle; x2.pitches[0] = 512;
+        if !report(b"FMTS_ADDFB2_XRGB_SMALL_BO_REFUSED", !try_add(x2)) { failures += 1; }
+        let mut sh = sd2.handle;
+        let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut sh as *mut u32);
+    } else { report_skip(b"FMTS_ADDFB2_XRGB_SMALL_BO_REFUSED"); }
+    // The cursor plane lists AR24 only: an atomic commit giving it an XR24 framebuffer is EINVAL.
+    let mut xf = DrmModeFbCmd2::default();
+    xf.width = 128; xf.height = 128; xf.pixel_format = XR24; xf.handles[0] = h; xf.pitches[0] = cd.pitch;
+    if ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut xf as *mut _) == 0 && xf.fb_id != 0 {
+        let r = c2_atomic(fd, DRM_MODE_ATOMIC_TEST_ONLY, &[31u32], &[2u32], &[PROP_PLANE_CRTC_ID, PROP_FB_ID],
+                          &[DRM_OBJ_CRTC as u64, xf.fb_id as u64]);
+        if !report(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED", r != 0 && errno() == EINVAL) { failures += 1; }
+        rmfb(fd, xf.fb_id);
+    } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
+    let mut dh = h;
+    let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
+    failures
+}
+
 unsafe fn dumb_fb(fd: c_int, w: u32, h: u32) -> (u32, u32) {
     let mut cd = DrmModeCreateDumb::default();
     cd.width = w; cd.height = h; cd.bpp = 32;
@@ -1670,6 +1862,8 @@ const DRM_IOCTL_SET_MASTER_T: c_ulong = 0x641E;
 const DRM_IOCTL_DROP_MASTER_T: c_ulong = 0x641F;
 const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB: c_ulong = 0xC030644A;
 const DRM_IOCTL_VIRTGPU_CONTEXT_INIT: c_ulong = 0xC010644B;
+// Newer Mesa's struct drm_virtgpu_resource_create_blob: blob_hints + pad2 -> 56 bytes.
+const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB56: c_ulong = 0xC038644A;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -1686,6 +1880,10 @@ struct VgCreateBlob {
     blob_mem: u32, blob_flags: u32, bo_handle: u32, res_handle: u32,
     size: u64, pad: u32, cmd_size: u32, cmd: u64, blob_id: u64,
 }
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct VgCreateBlob56 { b: VgCreateBlob, blob_hints: u32, pad2: u32 }
 
 unsafe fn map_at(fd: c_int, len: usize, off: u64) -> *mut c_void {
     mmap(core::ptr::null_mut(), len as size_t, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off as i64)
@@ -1799,6 +1997,21 @@ unsafe fn hostvis_cases(fd: c_int) -> i32 {
     let rc = ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &mut b as *mut _);
     if rc != 0 { print_dec(b"  create_blob rc=", rc as i64 as u64); }
     if !report(b"HOSTVIS_CREATE", rc == 0 && b.bo_handle != 0) { return fails + 1; }
+    // 56-byte variant (Mesa 26.3): the kernel must take min(user, kernel) bytes,
+    // fill bo_handle, and leave blob_hints/pad2 untouched.
+    {
+        let mut b56 = VgCreateBlob56 {
+            b: VgCreateBlob { blob_mem: 1, blob_flags: 1, size: 4096, ..Default::default() },
+            blob_hints: 0xA5A5_5A5A, pad2: 0x5A5A_A5A5,
+        };
+        let rc = ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB56, &mut b56 as *mut _);
+        let ok = rc == 0 && b56.b.bo_handle != 0 && b56.blob_hints == 0xA5A5_5A5A && b56.pad2 == 0x5A5A_A5A5;
+        if !report(b"BLOB56_CREATE", ok) { fails += 1; }
+        if rc == 0 {
+            let mut h = [b56.b.bo_handle, 0u32];
+            ioctl(fd, DRM_IOCTL_GEM_CLOSE_FF, h.as_mut_ptr());
+        }
+    }
     let mut mp = VirtgpuMap { handle: b.bo_handle, ..Default::default() };
     let mrc = ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &mut mp as *mut _);
     if !report(b"HOSTVIS_MAP_OPAQUE", mrc == 0 && opaque(mp.offset)) { fails += 1; }
@@ -2899,6 +3112,13 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--crtc2") {
         return crtc2_mode();
     }
+    if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--fmts") {
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        if fd < 0 { puts(b"fmts: open failed\n\0".as_ptr()); return 1; }
+        let f = fmts_cases(fd);
+        puts(b"--- drmsmoke done ---\n\0".as_ptr());
+        return f;
+    }
     if argc > 1 && arg_is(*argv.add(1) as *const u8, b"--vrr") {
         // Simulated VRR sink (kernel cmdline drm.vrrsim=1): vrr_capable reads 1.
         let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
@@ -3261,6 +3481,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let addfb_ok = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut fb as *mut _) == 0 && fb.fb_id != 0;
     let addfb_errno = errno();
     if !report_errno(b"ADDFB2", addfb_ok, addfb_errno) { failures += 1; }
+    failures += fmts_cases(fd);
 
     // ── Atomic KMS: present, and the console yield that present must produce ──
     //

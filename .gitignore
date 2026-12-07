@@ -57,3 +57,5 @@ ports/appstream-alpine/out/
 ports/libflatpak/out/
 ports/pam-rundir/out/
 userland/sudotest/.cargo/
+# GPU test tools + staged -dev tree (ports/gputests/build.sh)
+ports/gputests/out/

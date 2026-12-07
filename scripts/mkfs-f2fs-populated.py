@@ -484,9 +484,9 @@ def main():
     bins = [
         "shell", "login", "utmpd", "greeter-launch", "hello", "aplay", "memtest", "vfstest", "permtest", "f2fstest", "tput",
         "pthreadtest", "timertest", "sigtest", "polltest", "fdmaxtest", "mqtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
-        "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test",
+        "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
-        "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "netcheck", "ec2init", "fsbench", "pcachetest",
+        "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
         "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "blkpgtest", "execdev", "chroottest", "nstest", "leakns", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "mnttest", "seccomptest", "bpftest", "preadtest", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
     ]
     for b in bins:
@@ -798,87 +798,20 @@ def main():
     # versioned .so, so the content is stored once under the soname name.
     gl_root = os.path.expanduser("~/code/leandros-artifacts/m3-gl-stack")
     gl_lib_dir = f"{gl_root}/sysroot-{arch}/usr/lib"
-    # The GPU ship-set (ports/mesa/build-gpu-stack.sh): one megadriver with
-    # zink + virgl + softpipe, the Venus ICD, the Vulkan loader zink dlopen()s,
-    # libzstd, and /bin/gpuprobe. Every file it provides WINS over the
-    # softpipe-era sysroot above; everything it does not provide (libdrm,
-    # expat, wayland, ...) still comes from the sysroot. Without it the image
-    # has no GPU renderer and /bin/gpu-env refuses to start COSMIC — say so
-    # here, at build time, rather than on a black screen.
-    gpu_stage = f"{gl_root}/gpu-stage-{arch}"
-    # LEANDROS_GPU_STAGE=<dir> (containing gpu-stage-<arch>/) tests a rebuilt
-    # ship-set without replacing the shared one.
-    # INTEL=1 (or LEANDROS_GPU_INTEL=1) picks the side stage built with
-    # `INTEL=1 OUT_SUFFIX=-intel ports/mesa/build-gpu-stack.sh x86_64`: the
-    # same ship-set plus iris + ANV (laptops with Intel graphics, i915.uapi=1).
-    # x86_64 only; aarch64 keeps the shared stage.
-    if arch == "x86_64" and "1" in (os.environ.get("INTEL"), os.environ.get("LEANDROS_GPU_INTEL")):
-        gpu_stage = f"{gl_root}/gpu-stage-x86_64-intel"
-        print(f"  GPU ship-set: Intel (iris + ANV) stage {gpu_stage}")
-    if os.environ.get("LEANDROS_GPU_STAGE"):
-        gpu_stage = os.path.join(os.path.expanduser(os.environ["LEANDROS_GPU_STAGE"]), f"gpu-stage-{arch}")
-        print(f"  GPU ship-set override: {gpu_stage}")
-    gpu_lib_dir = f"{gpu_stage}/usr/lib"
-    # Intel ship-set check: iris in the megadriver plus ANV and its ICD json.
-    # Requested (INTEL=1) but missing is fatal; otherwise the flavour is
-    # stamped next to the image (<img>.gpu) so write-usb.sh can refuse a
-    # laptop stick built from a generic image.
-    _gal = f"{gpu_lib_dir}/libgallium-25.3.6.so"
-    _has_intel = (os.path.exists(_gal) and b"iris_screen_create" in open(_gal, "rb").read()
-                  and os.path.exists(f"{gpu_lib_dir}/libvulkan_intel.so")
-                  and os.path.exists(f"{gpu_stage}/usr/share/vulkan/icd.d/intel_icd.{arch}.json"))
-    if arch == "x86_64" and "1" in (os.environ.get("INTEL"), os.environ.get("LEANDROS_GPU_INTEL")) and not _has_intel:
-        sys.exit(f"❌ INTEL=1 but {gpu_stage} lacks iris/libvulkan_intel/intel_icd json "
-                 f"(build: INTEL=1 OUT_SUFFIX=-intel ports/mesa/build-gpu-stack.sh x86_64)")
-    GPU_FLAVOR = "intel" if _has_intel else "generic"
-    print(f"  GPU flavour: {GPU_FLAVOR}")
-    if not os.path.exists(f"{gpu_lib_dir}/libgallium-25.3.6.so"):
-        print(f"⚠️  no GPU Mesa ship-set at {gpu_stage} — COSMIC will have NO GPU "
-              f"renderer in this image (build it: ports/mesa/build-gpu-stack.sh {arch})")
+    # Mesa (megadriver libgallium, EGL/GLES/gbm, ICDs, drirc.d) is NOT staged here any more: it arrives as the
+    # mesa-leandros-* APKs of the Alpine lock (ports/alpine/world*, forain/leandros-apk) and is checked after the
+    # lock is staged (search "GPU ship-set"). The GPU test tools are cross-built in-tree (ports/gputests).
     def gl_lib(name):
-        p = f"{gpu_lib_dir}/{name}"
-        return p if os.path.exists(p) else f"{gl_lib_dir}/{name}"
-    _gpuprobe = f"{gpu_stage}/usr/bin/gpuprobe"
-    if os.path.exists(_gpuprobe):
-        bin_files.append(("gpuprobe", _gpuprobe, 0o100755))
-    # Pi GPU smoke tests (scripts/pi-gpu-smoke.sh), built with the stage:
-    # es31test = GLES 3.1 compute (V3D SUBMIT_CSD), vkprobe = Vulkan fill via
-    # the Khronos loader. Absent from older stages: simply not packed.
-    for _smoke in ("es31test", "vkprobe"):
-        _sp = f"{gpu_stage}/usr/bin/{_smoke}"
+        return f"{gl_lib_dir}/{name}"
+    for _smoke in ("gpuprobe", "es31test", "vkprobe", "vkquery"):
+        _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "gputests", "out", arch, _smoke)
         if os.path.exists(_sp):
-            bin_files.append((_smoke, _sp, 0o100755))
-    # Mesa's disk cache dereferences the driver's NT_GNU_BUILD_ID note; a
-    # megadriver/ICD linked without one faults at screen creation with
-    # FAR=0x10 (lane kmscube2, #98 tail). Refuse to pack one.
-    for _bid in ("libgallium-25.3.6.so", "libvulkan_virtio.so", "libvulkan_broadcom.so",
-                 "libvulkan_nouveau.so", "libvulkan_intel.so"):
-        _bp = f"{gpu_lib_dir}/{_bid}"
-        if os.path.exists(_bp) and not elf_has_gnu_build_id(_bp):
-            sys.exit(f"❌ {_bp} has no GNU build-id note (Mesa faults at FAR=0x10 without one); "
-                     f"relink with -Wl,--build-id (ports/mesa/build-gpu-stack.sh {arch})")
+            bin_files.append((_smoke, os.path.normpath(_sp), 0o100755))
+        else:
+            print(f"  (no /bin/{_smoke}: ports/gputests/build.sh {arch})")
     gbm_files = []
-    for so in ("libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1", "libdrm.so.2",
-               "libgallium-25.3.6.so", "libexpat.so.1", "libz.so.1",
-               # New DT_NEEDEDs of the virgl-enabled megadriver. The previous
-               # softpipe-only build (cross-musl) needed only z/expat/drm;
-               # the Alpine-native build that adds virgl pulls in zstd for its
-               # shader cache and the C++ runtime that gallium's C++ sources
-               # require. Missing them is not a soft failure: the Mesa loader
-               # reports "failed to open dri: Error loading shared library
-               # libzstd.so.1", GBM device creation fails, and cosmic-comp
-               # panics in smithay's `Failed to load LibEGL`.
-               "libzstd.so.1", "libstdc++.so.6", "libgcc_s.so.1",
-               # The Khronos Vulkan loader, needed only by Zink (GL-on-Vulkan).
-               # vktest reaches Venus by dlopen()ing libvulkan_virtio.so at an
-               # absolute path and never wanted a loader; zink dlopen()s
-               # "libvulkan.so.1" and has no other way to find an ICD, so
-               # without this the whole GL stack silently falls back.
-               "libvulkan.so.1",
-               # __stack_chk_guard for Alpine's prebuilt loader (aarch64 GCC
-               # reads the global guard; LeandrOS libc.so does not export it).
-               # The stage patchelf-adds it to libvulkan.so.1's DT_NEEDED.
-               "libleandros_ssp.so.1",
+    # libEGL/libGLESv2/libgbm/libgallium, libzstd, libstdc++, libgcc_s, libvulkan: from the locked packages.
+    for so in ("libdrm.so.2", "libexpat.so.1", "libz.so.1",
                "libwayland-client.so.0", "libwayland-server.so.0",
                # libwayland-egl.so.1 is dlopen()ed at runtime by wayland-sys
                # (wayland-egl.rs egl.rs:25 tries "libwayland-egl.so.1" then
@@ -890,10 +823,6 @@ def main():
         p = gl_lib(so)
         if os.path.exists(p):
             usr_lib_files.append((so, p, 0o100755))
-    # GBM backend, dlopened by absolute path /usr/lib/gbm/dri_gbm.so.
-    dri = gl_lib("gbm/dri_gbm.so")
-    if os.path.exists(dri):
-        gbm_files.append(("dri_gbm.so", dri, 0o100755))
     # kmscube is Alpine's package (ports/alpine/world; /bin/kmscube -> /usr/bin/kmscube below).
 
     # ── M4 input/XKB ship set (anvil compositor) ──────────────────────────────
@@ -1159,12 +1088,7 @@ def main():
     # the JSON below exists so anything that does read an ICD manifest finds the
     # same library_path.
     venus_root = os.path.expanduser(f"~/code/leandros-artifacts/venus-lane/stage-{arch}")
-    # The ICD + manifest come from the GPU ship-set when it exists: built in
-    # the same tree as the zink megadriver, so the two are ABI-consistent.
-    _icd_root = gpu_stage if os.path.exists(f"{gpu_stage}/usr/lib/libvulkan_virtio.so") else venus_root
-    _icd_so = f"{_icd_root}/usr/lib/libvulkan_virtio.so"
-    if os.path.exists(_icd_so):
-        usr_lib_files.append(("libvulkan_virtio.so", _icd_so, 0o100755))
+    # The Venus ICD + manifest are the mesa-leandros-vulkan-virtio package's (Alpine lock).
     _vktest = f"{venus_root}/usr/bin/vktest"
     if os.path.exists(_vktest):
         bin_files.append(("vktest", _vktest, 0o100755))
@@ -1184,60 +1108,6 @@ def main():
     _vkwl = f"{venus_root}/usr/bin/vkwl"
     if os.path.exists(_vkwl):
         bin_files.append(("vkwl", _vkwl, 0o100755))
-    # The ICD manifest rides the shared /usr/share tree machinery. EVERY ancestor
-    # has to be in m4_share_dirs — /usr is static (ino 15) but /usr/share only
-    # exists because the M4 walk happens to create it, which is not a dependency
-    # worth having.
-    _icd_json = f"{_icd_root}/usr/share/vulkan/icd.d/virtio_icd.{arch}.json"
-    if os.path.exists(_icd_json):
-        for d in ("/usr/share", "/usr/share/vulkan", "/usr/share/vulkan/icd.d"):
-            m4_share_dirs.add(d)
-        m4_share_files.append(("/usr/share/vulkan/icd.d",
-                               f"virtio_icd.{arch}.json", _icd_json))
-
-    # NVK (NVIDIA Vulkan, nouveau ICD) from the same GPU ship-set. Present so
-    # real-NVIDIA hosts/passthrough work; on a Venus guest there is no nouveau
-    # device, NVK enumerates zero physical devices and the loader moves on to
-    # the virtio ICD. Optional: a stage built with NVK=0 simply lacks it.
-    _nvk_so = f"{gpu_stage}/usr/lib/libvulkan_nouveau.so"
-    _nvk_json = f"{gpu_stage}/usr/share/vulkan/icd.d/nouveau_icd.{arch}.json"
-    if os.path.exists(_nvk_so) and os.path.exists(_nvk_json):
-        usr_lib_files.append(("libvulkan_nouveau.so", _nvk_so, 0o100755))
-        for d in ("/usr/share", "/usr/share/vulkan", "/usr/share/vulkan/icd.d"):
-            m4_share_dirs.add(d)
-        m4_share_files.append(("/usr/share/vulkan/icd.d",
-                               f"nouveau_icd.{arch}.json", _nvk_json))
-
-    # ANV (Intel Vulkan) from the same ship-set (INTEL=1 stages); optional.
-    _anv_so = f"{gpu_stage}/usr/lib/libvulkan_intel.so"
-    _anv_json = f"{gpu_stage}/usr/share/vulkan/icd.d/intel_icd.{arch}.json"
-    if os.path.exists(_anv_so) and os.path.exists(_anv_json):
-        usr_lib_files.append(("libvulkan_intel.so", _anv_so, 0o100755))
-        for d in ("/usr/share", "/usr/share/vulkan", "/usr/share/vulkan/icd.d"):
-            m4_share_dirs.add(d)
-        m4_share_files.append(("/usr/share/vulkan/icd.d",
-                               f"intel_icd.{arch}.json", _anv_json))
-
-    # v3dv (Raspberry Pi 5 V3D 7.1 Vulkan) from the same ship-set; aarch64
-    # stages only. On a non-Pi guest it finds no DRM_BUS_PLATFORM v3d device,
-    # enumerates zero physical devices and the loader moves on.
-    _v3dv_so = f"{gpu_stage}/usr/lib/libvulkan_broadcom.so"
-    _v3dv_json = f"{gpu_stage}/usr/share/vulkan/icd.d/broadcom_icd.{arch}.json"
-    if os.path.exists(_v3dv_so) and os.path.exists(_v3dv_json):
-        usr_lib_files.append(("libvulkan_broadcom.so", _v3dv_so, 0o100755))
-        for d in ("/usr/share", "/usr/share/vulkan", "/usr/share/vulkan/icd.d"):
-            m4_share_dirs.add(d)
-        m4_share_files.append(("/usr/share/vulkan/icd.d",
-                               f"broadcom_icd.{arch}.json", _v3dv_json))
-        # v3d GL: 7680 px non-MSAA textures for cosmic-comp (blur at 3840x2160 asks for 4140x2460).
-        _drirc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "mesa", "data", "01-leandros-v3d.conf")
-        if os.path.isfile(_drirc):
-            m4_share_dirs.add("/usr/share/drirc.d")
-            m4_share_files.append(("/usr/share/drirc.d", "01-leandros-v3d.conf", os.path.normpath(_drirc)))
-    elif os.environ.get("LEANDROS_BOARD") == "rpi5":
-        print(f"⚠️  LEANDROS_BOARD=rpi5 but {gpu_stage} lacks libvulkan_broadcom.so + broadcom ICD json: "
-              f"no Vulkan on the Pi (rebuild: ports/mesa/build-gpu-stack.sh aarch64)")
-
     # nvktest — the NVK bring-up test (ports/nvk-tests/build.sh), dlopen()s
     # /usr/lib/libvulkan_nouveau.so directly like vkrender does the Venus ICD;
     # its DT_NEEDED is libc.so only. /bin/nvk-autotest (from the repo) waits
@@ -1260,14 +1130,14 @@ def main():
     # nvgltest — GLES via GBM/EGL (zink on NVK); links the GPU stage's
     # libEGL/libGLESv2/libgbm, so it is only useful (and only staged) next to them.
     _nvgltest = os.path.join(os.path.dirname(_nvktest), "nvgltest")
-    if os.path.isfile(_nvgltest) and os.path.exists(f"{gpu_lib_dir}/libEGL.so.1"):
+    if os.path.isfile(_nvgltest):
         bin_files.append(("nvgltest", _nvgltest, 0o100755))
         _nvk_staged.append(f"/bin/nvgltest ({os.path.getsize(_nvgltest)} bytes)")
     # i915gltest — deterministic 3D on the real i915 (lane gpuctx); init
     # runs it after `i915test coh` for i915.autotest=1.
     # Built by ports/nvk-tests/build-i915gltest.sh (clang musl wrapper, no container).
     _i915gl = os.path.join(_nvkt_art, "i915gltest", f"stage-{arch}", "i915gltest")
-    if os.path.isfile(_i915gl) and os.path.exists(f"{gpu_lib_dir}/libEGL.so.1"):
+    if os.path.isfile(_i915gl):
         bin_files.append(("i915gltest", _i915gl, 0o100755))
         _nvk_staged.append(f"/bin/i915gltest ({os.path.getsize(_i915gl)} bytes)")
     if os.path.isfile(_nvk_auto):
@@ -2822,6 +2692,12 @@ def main():
     #     0644. A path some earlier ship set already staged wins, again.
     # /bin/firefox (the launcher) and the LeandrOS default prefs come straight
     # from the tracked port sources, so editing them needs no container run.
+    # The locked Alpine packages are staged before the port overlays so a port tree that still carries a copy of a
+    # library an APK owns (an older libvulkan.so.1 in gstreamer's closure, ...) yields to the package.
+    import alpinepkgs, filecmp
+    _ap_entries, _ap_stanzas, _ap_pkgs = alpinepkgs.stage(arch)
+    _ap_usr_lib = {e["path"].rsplit("/", 1)[1] for e in _ap_entries
+                   if e["kind"] != "dir" and e["path"].startswith("/usr/lib/") and e["path"].count("/") == 3}
     def _overlay_port_tree(_root):
         """Overlay a ports/<name>/out/<arch> rootfs-shaped tree (firefox, portal).
 
@@ -2846,7 +2722,7 @@ def main():
                 if os.path.islink(_hp):
                     _hp = os.path.realpath(_hp)
                 if _image_dir == "/usr/lib":
-                    if _fn in _lib_names:
+                    if _fn in _lib_names or _fn in _ap_usr_lib:
                         _won.append(_fn)
                         continue
                     usr_lib_files.append((_fn, _hp, 0o100755))
@@ -2925,8 +2801,6 @@ def main():
     # fetch). They are staged host-side with their own /lib/apk/db records;
     # leandros-base owns everything else. A path some other ship set also
     # staged is dropped in favour of the package's (apk-shadow below).
-    import alpinepkgs, filecmp
-    _ap_entries, _ap_stanzas, _ap_pkgs = alpinepkgs.stage(arch)
     # Recovery copy of Alpine's loader: a distinct host file (own inode, not a hard
     # link to the apk-owned one) so a damaged /lib/ld-musl-<arch>.so.1 can be
     # replaced from busybox.static: cp /lib/ld-musl-<arch>.so.1.recovery ...
@@ -2939,6 +2813,29 @@ def main():
     _rec = os.path.join(_rec_dir, os.path.basename(_ld_path) + ".recovery")
     shutil.copyfile(_ld_ent["host"], _rec)
     lib_files.append((f"ld-musl-{arch}.so.1.recovery", _rec, 0o100755))
+    # GPU ship-set (mesa-leandros-* APKs): the files the old stage block used to check, now on the unpacked lock files.
+    import glob as _glob
+    _ap_by_path = {e["path"]: e for e in _ap_entries if e.get("kind") == "file"}
+    _gal = [pth for pth in _ap_by_path if re.fullmatch(r"/usr/lib/libgallium-[0-9.]+\.so", pth)]
+    if len(_gal) != 1:
+        sys.exit(f"mkfs: expected exactly one /usr/lib/libgallium-<ver>.so from mesa-leandros-dri-gallium, got {_gal}")
+    for _need in ("/usr/lib/libEGL.so.1", "/usr/lib/libGLESv2.so.2", "/usr/lib/libgbm.so.1", "/usr/lib/libvulkan.so.1",
+                  "/usr/lib/libzstd.so.1", "/usr/lib/libstdc++.so.6", "/usr/lib/libgcc_s.so.1",
+                  "/usr/lib/libvulkan_virtio.so", f"/usr/share/vulkan/icd.d/virtio_icd.{arch}.json",
+                  "/usr/share/drirc.d/00-mesa-defaults.conf"):
+        if _need not in _ap_by_path and not any(e["path"] == _need for e in _ap_entries):
+            sys.exit(f"mkfs: {_need} missing from the Alpine set (mesa-leandros-* in ports/alpine/world)")
+    # Mesa's disk cache dereferences the driver's NT_GNU_BUILD_ID note; a megadriver/ICD linked without one faults at
+    # screen creation with FAR=0x10 (lane kmscube2, #98 tail). Defence in depth: mesa-leandros check() enforces it too.
+    for _bp in (_gal[0], "/usr/lib/libvulkan_virtio.so", "/usr/lib/libvulkan_broadcom.so",
+                "/usr/lib/libvulkan_nouveau.so", "/usr/lib/libvulkan_intel.so"):
+        if _bp in _ap_by_path and not elf_has_gnu_build_id(_ap_by_path[_bp]["host"]):
+            sys.exit(f"mkfs: {_bp} has no GNU build-id note (Mesa faults at FAR=0x10 without one)")
+    if os.environ.get("LEANDROS_BOARD") == "rpi5" and "/usr/lib/libvulkan_broadcom.so" not in _ap_by_path:
+        sys.exit("mkfs: LEANDROS_BOARD=rpi5 needs mesa-leandros-vulkan-broadcom (v3dv) in ports/alpine/world.aarch64")
+    # GPU flavour stamp (<img>.gpu, read by write-usb.sh): intel iff the lock carries ANV.
+    GPU_FLAVOR = "intel" if "/usr/lib/libvulkan_intel.so" in _ap_by_path else "generic"
+    print(f"  GPU flavour: {GPU_FLAVOR}; megadriver {_gal[0]}")
     _ap_gen, _ap_gen_dirs = alpinepkgs.generated_entries(arch)
     _apk_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                               "..", "ports", "apk", "out", arch))
@@ -3033,7 +2930,8 @@ def main():
                  "real PAM cannot verify a non-root caller without it")
     if not any(p.endswith("/pam_unix.so") for p in _ap_owned):
         sys.exit("mkfs: pam_unix.so missing from the Alpine set (linux-pam)")
-    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libdrm|libpipewire|libgst|libext2fs")
+    # libdrm is not in the deny list: x86_64 takes Alpine's libdrm (libdrm_amdgpu for radeonsi/RADV), same 2.4.134 ABI as the base copy it shadows.
+    _deny = re.compile(r"libEGL|libGLES|libgbm|libgallium|libvulkan|libpipewire|libgst|libext2fs")
     _sh = {"n": 0, "diff": 0}
     def _shadow(d, n, h):
         e = _ap_owned.get(("" if d == "/" else d) + "/" + n)
@@ -3468,7 +3366,7 @@ def main():
         _held_explicit = set(alpinepkgs.lk.read_list(os.path.join(alpinepkgs.lk.ADIR, "held")))
         for _h in alpinepkgs.lk._held_provides(arch):
             if _h.startswith("so:") and _h.split("=")[0] in _held_explicit:
-                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop):
+                if not any(p.startswith(_h.split("=")[0] + "=") for p in _sop) and _h.split("=")[0] not in _lock_names:
                     sys.exit(f"apk: held dependency {_h.split('=')[0]} is provided by no base library")
             else:
                 _provs.append(_h)

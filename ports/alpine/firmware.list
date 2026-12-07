@@ -26,6 +26,7 @@ x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8402-1.fw.zst rtl_nic/rtl8
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8106e-1.fw.zst rtl_nic/rtl8106e-1.fw
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8106e-2.fw.zst rtl_nic/rtl8106e-2.fw
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8107e-2.fw.zst rtl_nic/rtl8107e-2.fw
+x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8125b-2.fw.zst rtl_nic/rtl8125b-2.fw
 # Raspberry Pi 5 CYW43455: Alpine's own raspberrypi,5-model-b links (they point into linux-firmware-cypress)
 aarch64 linux-firmware-cypress lib/firmware/cypress/cyfmac43455-sdio-standard.bin.zst -
 aarch64 linux-firmware-brcm lib/firmware/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin.zst brcm/cyw43455-sdio.bin

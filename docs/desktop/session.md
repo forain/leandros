@@ -262,10 +262,12 @@ instead of hanging the plugin.
 
 [ports/portal](../../ports/portal/) ships `org.freedesktop.portal.Desktop`:
 
-- **Frontend:** Alpine 3.21's prebuilt `xdg-desktop-portal 1.18.4` and
-  `xdg-permission-store`, built in a container of the target architecture and ELF-fixed like
-  the Firefox port (libc soname rewrite, the `__stack_chk_guard` shim). Its GLib closure is
-  about 9 MB. Repackaging was chosen over cross-building a GLib C stack.
+- **Frontend:** the `xdg-desktop-portal-leandros` package (xdg-desktop-portal 1.22, from the
+  public `forain/leandros-apk` repository: Alpine's build plus a fix for a Camera-teardown crash
+  where a PipeWire loop was freed while the main thread held its recursive mutex) and
+  `xdg-permission-store`, installed in a container of the target architecture (Alpine 3.24) and
+  ELF-fixed like the Firefox port (libc soname rewrite, the `__stack_chk_guard` shim). Its GLib
+  closure is about 9 MB. Repackaging was chosen over cross-building a GLib C stack.
 - **Backend:** `xdg-desktop-portal-cosmic`, cross-built **unmodified** from the pinned
   cosmic-epoch with the same toolchain as the rest of COSMIC (GLib/GIO taken from Alpine's
   `glib-dev`, because the portal hardcodes cosmic-files' `gvfs` feature).
@@ -273,6 +275,12 @@ instead of hanging the plugin.
   only when the real PipeWire port is staged (its `cosmic.portal` overrides the portal
   port's ScreenCast-less copy); with it, a ScreenCast stream delivered 46–47 fps at full
   resolution on both arches.
+- **Activation order:** the frontend's `.service` runs `/usr/libexec/xdg-desktop-portal-launch`, which first
+  activates the cosmic backend with `leandros-sysbus activate org.freedesktop.impl.portal.desktop.cosmic 100`
+  (a 100 s wait) and then execs the frontend. 1.22 makes one synchronous call to the backend at start-up with
+  GDBus's 25 s timeout and, on a miss, never exports Screenshot, camera or location; on aarch64 under TCG the
+  backend needs 18-34 s to claim its name (about half of the boots). If the backend is not up after 100 s the
+  frontend starts anyway, so the other portals still work.
 - **Not shipped:** `xdg-document-portal`, which needs FUSE; host applications get plain
   `file://` URIs.
 

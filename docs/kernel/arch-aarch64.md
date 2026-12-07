@@ -17,7 +17,7 @@ The `arch-aarch64` crate covers the exception vectors and fault decoding, the GI
 | PL011 UART, PL031 RTC, PSCI power-off | `uart.rs`, `rtc.rs`, `power.rs` |
 | Kernel target | [targets/aarch64-unknown-kernel.json](../../targets/aarch64-unknown-kernel.json) |
 
-Interrupts in use: PPI **27** (EL1 virtual timer, the tick), SGI **1** (reschedule IPI), SPI **33** (PL011 receive), and level-triggered SPIs that drivers register through `drivers::irq` (QEMU `virt` PCI INTx is SPIs 3–6 after swizzling). PPI 30 (physical timer) is dispatched but never enabled; firmware can leave it armed. There is **no MSI** on AArch64: that needs a GICv3 ITS, which the kernel does not drive.
+Interrupts in use: PPI **27** (EL1 virtual timer, the tick), SGI **1** (reschedule IPI), SPI **33** (PL011 receive), and level-triggered SPIs that drivers register through `drivers::irq` (QEMU `virt` PCI INTx is SPIs 3–6 after swizzling). PPI 30 (physical timer) is dispatched but never enabled; firmware can leave it armed. MSI needs a GICv3 ITS; the kernel drives one (see [MSI / MSI-X through the GICv3 ITS](#msi--msi-x-through-the-gicv3-its)), and without it PCI devices keep INTx.
 
 ## How it works
 
@@ -146,3 +146,4 @@ Tests: the whole `regress` suite on HVF (GICv3) and on TCG with `LEANDROS_QEMU_E
 - [scheduler.md](scheduler.md) — context switch and FP/SIMD policy
 - [hardware/virtual-machines.md](../hardware/virtual-machines.md) — QEMU machines, HVF, GICv3
 - [hardware/raspberry-pi-5.md](../hardware/raspberry-pi-5.md) — the GIC-400 board
+- [kvm.md](kvm.md) — the EL2/VHE host, `/dev/kvm`, the in-kernel vGIC

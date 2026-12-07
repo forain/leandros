@@ -349,16 +349,29 @@ fn wdt_feed_hook() {
     if PANICKED.load(Ordering::Acquire) { return; }
     let n = sched::active_cpu_count();
     let stuck = wdt::stuck_cpu((1..n).map(|c| (c, sched::wdog_tick_age_secs(c), sched::cpu_idle(c))), wdt::STUCK_SECS);
-    match stuck {
+    // Starved userspace: /dev/watchdog is open (or was closed uncleanly) and
+    // its timeout passed. Unconfirmed trial: past the tryboot backstop, even if
+    // the `tryboot` kthread never ran. Both stop the feed from the tick.
+    let user_ok = sched::wdtdev::kernel_may_feed();
+    let trial_ok = !sched::tryboot_state::backstop_expired(sched::monotonic_ns());
+    match wdt::stop_reason(stuck, user_ok, trial_ok) {
         None => {
             if crate::rpi_pm::wdt_kick_try(wdt::HW_SECS) && !WDT_FED.swap(true, Ordering::Relaxed) {
                 serial_debug("[WDT] all CPUs ticking again: feeding resumed\n");
             }
         }
-        Some((cpu, secs)) => {
+        Some(why) => {
             clear_trial_flag_nonblocking();
             if WDT_FED.swap(false, Ordering::Relaxed) {
-                line(|b| { b.s("[WDT] cpu").u(cpu as u64).s(" stuck ").u(secs as u64).s("s: letting hardware watchdog reset"); });
+                line(|b| match why {
+                    wdt::Stop::Cpu(cpu, secs) => { b.s("[WDT] cpu").u(cpu as u64).s(" stuck ").u(secs as u64).s("s: letting hardware watchdog reset"); }
+                    wdt::Stop::User => { b.s("[WDT] userspace missed its /dev/watchdog timeout: letting hardware watchdog reset"); }
+                    wdt::Stop::Trial => { b.s("[WDT] trial boot not confirmed past its deadline + backstop: letting hardware watchdog reset"); }
+                });
+                // Evidence first: the klog flush (polled, try-lock, the `wdog.klog=1` path) runs
+                // from this IRQ and has the hardware timeout (15 s) to finish.
+                extern "C" { fn klog_flush_stall(); }
+                unsafe { klog_flush_stall() }
             }
         }
     }
@@ -427,6 +440,7 @@ fn wdt_init(cmdline: &str) {
     }
     crate::rpi_pm::wdt_start(wdt::HW_SECS);
     sched::set_hw_watchdog_hook(wdt_feed_hook);
+    sched::wdtdev::set_hw(b"BCM2712 PM Watchdog");
     wdt_countdown_check();
     line(|b| {
         b.s("[WDT] bcm2712-pm armed ").u(wdt::HW_SECS as u64).s(" s, fed while all CPUs tick; reset ~")

@@ -61,6 +61,7 @@ pkg gpgsm 2.5.22-r0 main Q1QyAtQldbZ1UOXWjg/6l9hR/4aoo= e033623f132f49b875fb8926
 pkg graphite2 1.3.15-r0 main Q1txitdBpDNvUcghMr006w09D+bGg= 392cd0f5e331e5777262bc529530b70a3e470f117bd91ec81a658de7a782a7cd -
 pkg gtk+3.0 3.24.52-r0 community Q1874wIlKsgeq8bHQlAhPnBXKKGyw= afe74c02135d6ea3fab0e84bae9a527dac7a8f744475be10b943c5849e4db1d4 post-deinstall,trigger
 pkg harfbuzz 14.2.1-r0 main Q1UWMjG57XlJpK04FJAy7aNQ/Hnsw= 7bbf48d0b3da90e591a308f78a4510fc56520d5a4f1f4bd3f7620d4df4f618fe -
+pkg hwdata-pci 0.413-r0 main Q1Y0/KpjoLdKV933Cvrd7eWVPnwGg= 700b12e557cd85cf27d1862c6029913feca550be448fcb31215f32c84ccc14d0 -
 pkg icu-data-en 78.3-r0 main Q1MbDZNZ9KCCPYhinhK0/6fIrc3bc= db3cbff862a15f1d4c8f6beb63d59cded3fe2c3c17e8533caaff8a94dd6c9ca8 post-install
 pkg icu-libs 78.3-r0 main Q1nDi6sMpeGR7Z75FrTqr8QqsPhwU= dc44561d30ae4a3b67c4b474f41479917a635b065729efe519a3027fafdd4fb0 -
 pkg inih 62-r0 main Q1rTwQtr6BGBQRBqqjOKb8ff0MJj0= ea7f6bf08f645ba838f99aa09b5d2121a999eba3ceddd9cef4e6d2463b188d1d -
@@ -88,7 +89,9 @@ pkg libcrypto3 3.5.9-r1 main Q17FKucG1EZ1HMyAQ+4225kZzmhj4= 9ed3115c674dfca1f01c
 pkg libcurl 8.23.0-r0 main Q1l1qgjBco+LOuqJkhJO2DNs+/REM= 8a7602f4625610c858a4583d9a731cb236a60f9fd0dd972b32dbb63a4eb94f1f -
 pkg libdav1d 1.5.5-r0 main Q1OMtH5+m9wXhDvroex6dEIVOaewM= 42f092bba0a4f53809f7e254ce611ef80e344888b03b92f4fcf30b08839cad9f -
 pkg libdisplay-info 0.3.0-r1 main Q1b+QS5ONmmchj9iOj+bejTPayCUA= 755896e8b03299bccd0dab11dd680ed399fd7a19bfd1276c5e49cbd8a76162f2 -
+pkg libdrm 2.4.134-r0 main Q1JfwxYBbLCtoCCs6kks6MxkdbfP8= 584fd84ad5030040e613fa1816097cd1706ddd542100070852b0eab6e09e12ca -
 pkg libeconf 0.8.8-r0 main Q1C9+Z4wp+z06qBauvLiCudLuSMHY= fc55659af035ee48370ec45d60e14d4c5d4aa332fd9836663216e96663fce587 -
+pkg libelf 0.195-r0 main Q1fbTFIm9GZ5AJZ+6hTa9o9ir3Wpc= 89b7d57b10325371cd4045571bcc6228bd25588b911a1042616348fba9d3bdac -
 pkg libepoxy 1.5.10-r1 main Q1zZKPG4QNYfg1sZaq7ILl6IldBn0= 33d0faac7552de2de47e3af9cb75c69637b39a41fdec7ece8b51820fa3147714 -
 pkg libevdev 1.13.6-r0 community Q1+QBiXK/zbVbs79vvtX4Mc5qBR4g= 14c33361b177d1bf51389bb8bdf73e577aaa655bf0ab7c61a85effa9130d75d9 -
 pkg libevent 2.1.13-r0 main Q1+5R48yfp2EeQxRpmIAuX76Afgls= ca1fbc3a032d69b8b7376631fca7f0ae4ee8a5685239a0d5bbf7e46ab9916548 -
@@ -116,6 +119,7 @@ pkg libmount 2.42.4-r3 main Q1KB0tE8nVDaWDKuwt8nJOYysbP9U= a00a33f48275be8fc5601
 pkg libncursesw 6.6_p20261114-r0 main Q1qMVIefLJLClRbAc2Fl92bQY9P5M= 8b587a65d09ecbd5d83ad02bec88eaacf7c7420539bf4a8597b42c541216dceb -
 pkg libnftnl 1.3.2-r0 main Q1U04jR0c26NZoO1Ia6NPRfH/eZT0= c8d09876f39aeeede09274f6f1de7bfbc668035de73184711c719a9fe5e06e55 -
 pkg libogg 1.3.6-r0 main Q1EjOU14wQEsSC8Ns0DUPeD7+3mKk= 9c0c158b6c5ec4ebfdf182db1d540963abcfacc3a069f8a41763c85b57b5de16 -
+pkg libpciaccess 0.19-r0 main Q1uL2CK0H32JRLgUg9qtWLM2RuDfg= 03fdccd1e2a0825e7f7fabbac67212e05d271d31d2eff44cc92f707e69908ad4 -
 pkg libpng 1.6.59-r0 main Q1W78Un/QmSzCnu4140MIvFptT91Y= 1f0e4584eeca687a910f1ad58ef8c16a4c259313f61559aaed0fe69e1e0c7388 -
 pkg libpsl 0.21.5-r3 main Q1kQOQXvsYkmaML/zSeoh+pDL+tco= 3ae046465bad27dca272347937dd0cad06422a0d7ecaf82838817b7d538c611b -
 pkg libpulse 17.0-r10 community Q1TS2LV4TMKsE4OeIRthMZOaAxKt0= 727ca6c3c2db0e84248a7b421f7579993756f8cd7571f58a867298dae1431c62 -
@@ -158,6 +162,18 @@ pkg libxrandr 1.5.5-r0 main Q1w2erGZkeZg5IwUREqu8SShRloPM= 63fe97e25f99d232beb94
 pkg libxrender 0.9.13-r0 main Q1O2NWUDnLYJeq7Mwd5+8vG+LgT9k= ef3ca637ecc00b6956a5e34d85e39bbbfe435c668f555a00ce7180952edaacaf -
 pkg libxtst 1.2.6-r0 main Q1nla4pL4wAe3n7jSKhvYwwrI+xBY= 395f72ec79dc526dd1368f68f6054e86e1b77c2270842d13597ffdc7fbc38dc6 -
 pkg linux-pam 1.7.3-r0 main Q1gElDKqfQUKJoUMPrL5nC+dJjS2w= 4d6df64d6449b7fd13f618a9781641c71d746df1dd13f1f9635769383db00ce8 -
+pkg llvm23-libs 23.1.7-r0 main Q1FInR1byIrg+ak//tovplA0f2swk= 457f65e0b3784d5c0edbf3df203f79b1b7dda7273bf0efffba9f4a43075e5644 -
+pkg mesa-leandros 26.3.1-r2 leandros Q1ymfOe9egtp34D0qHGIO4zbYWGuQ= 8f65c6333c07a6807f4e1436d967f3d8a49d3d4bc5c42912776b28f424db8223 -
+pkg mesa-leandros-dri-gallium 26.3.1-r2 leandros Q1AntEBoT28a80yxTvJbdLnvoIC7Q= 92560fe2dcbdbc30045e82c0c0a93d90991889cce94bc66a1076634748d45c30 -
+pkg mesa-leandros-dri-radeonsi 26.3.1-r2 leandros Q1LNPcMG7zT8HFPFab1zEfHVZatZw= 01c7a882aad8f1db2e14ceec59c4abbaf396ca7827695588529861a4acf9897c -
+pkg mesa-leandros-egl 26.3.1-r2 leandros Q1rgYmaCpyxjTQPdjwxOHiUKFbALA= b49e981bc0d0b2a5d473962a5003d65f0b73cd35fc0dca99121831b930ada380 -
+pkg mesa-leandros-gbm 26.3.1-r2 leandros Q1wdUUy0dtWSFlRAu6Q8+GujiZf00= 6b76964904169faafa3a9949db79ed848792770b49ca6f4ede3f9cbea84e03ab -
+pkg mesa-leandros-gles 26.3.1-r2 leandros Q12snhIF38sOSakcZKCEslig0elSI= 2511e41a01a7011d3eb65c198296321b46b23a6d3ad72e90764c3d8560c65bfe -
+pkg mesa-leandros-va-radeonsi 26.3.1-r2 leandros Q12dR1w6SJ94KM06u135UxDX2Xn98= 41a0948add39fd210157c0d15879d985cb94ceb5b32e8fa97627263b843d9573 -
+pkg mesa-leandros-vulkan-intel 26.3.1-r2 leandros Q1IX9j8ribaHPVtHeM5UfnAvoAsQE= 4ec7f776af20008e8577a5e4791142449e7277d050e0625dd31389b57a34fa64 -
+pkg mesa-leandros-vulkan-nouveau 26.3.1-r2 leandros Q1fqAehy1PfmlOi1EbkCrP+Gad7Rw= c9544c903d269f9ab1e5d67e661e7434e2863a7525dce8ba1cf529e68d460f07 -
+pkg mesa-leandros-vulkan-radeon 26.3.1-r2 leandros Q1pPtHNTKXSPdLcPlvy6GsKrtCEkc= c7f4cf4fece8095ef9f357b05a7ce389465449814ff037571093080314131502 -
+pkg mesa-leandros-vulkan-virtio 26.3.1-r2 leandros Q1pHRihR6Qu8BVAdGIbTkqGiWBchw= a222225787a6bc7272fc76d8694425525003405b641350ac2feb30d31423dba5 -
 pkg mkfontscale 1.2.4-r0 main Q1eYhEMNF4E0skcMSmFiiY9Ifte6g= c476c315108889c30e48e21f26b1744394193eaa0bb591f9012a91f25e5833eb trigger
 pkg mpg123-libs 1.33.7-r0 main Q1U4VGp6WbAJ8yCcmNZwhxn2FQJa0= 185639799bee6fa0b8494660b9189ed952e930f74d10c940e88230e7776e11cb -
 pkg mtdev 1.1.7-r0 community Q1YbTVNHwhJgmPff/Zdh1t7+ZnpEw= b12a0ff2e163227f093c7803111fce6eb3bd1dad2a398c2890239689f617b85e -
@@ -202,6 +218,7 @@ pkg userspace-rcu 0.15.3-r0 main Q1Xg1LRjHDwomvKIuQI+WdPufolhc= 43c2e4197dc1b2ab
 pkg utmps-libs 0.1.3.4-r1 main Q1gewh+ZmmvUwm7LzSrCYIL8VN0mg= 84a4cf01527cc6101ab9a20fb22f4667d7b0f25e00d93b139a5713cf04cac94d -
 pkg v4l-utils 1.32.0-r1 community Q1D7lzSI3KemHu65k4jnAKmaEx12g= 1ab5198591108b89fa74c390d2dda06e61451a9b913b09cdffe6aee42a46506d -
 pkg v4l-utils-libs 1.32.0-r1 community Q12AaFBr88Ekt4iIfWlS5mPszY4i0= 63112984a4e69707302ce7487556fb0cb77ddce4838f0024467cabdd353f45b3 -
+pkg vulkan-loader 1.4.360-r0 main Q1dn/CtwP8vj+vCmxAV1aEjXgUFyQ= b3344e483341030ff7e3fa996faeee2e9856e75dab51c5515208bb635abc47e5 -
 pkg wayland-libs-client 1.26.0-r0 main Q1UbtBtsf+5fQ59dixSQiCpmmLz1Q= b525c3bf12b50564140ab8db86237f630e084082e1f7bd5c02aa4206d55c75b8 -
 pkg wayland-libs-cursor 1.26.0-r0 main Q1GZQus77r+VbWPK7mtqB4akJ1Sq4= 8acf3d69cbe3b88fd5ff915da815ed9fb03e8e16d74079c2d27a3beca2fb07ad -
 pkg wayland-libs-egl 1.26.0-r0 main Q1ZRxwl+YqTJ5UOGHgKHKhLe6h8ng= 625d6e25278d8f6e29487abaf089820ad818c26fd3c955bba508031b7f9e6fc5 -
@@ -221,7 +238,6 @@ held /bin/sh glib
 held /bin/sh gpgme
 held /bin/sh gtk+3.0
 held /bin/sh icu-data-en
-held /bin/sh libglycin
 held /bin/sh librsvg
 held /bin/sh mkfontscale
 held /bin/sh nftables
@@ -229,16 +245,19 @@ held /bin/sh pinentry
 held /bin/sh podman
 held /bin/sh shared-mime-info
 held /bin/sh slirp4netns
-held so:libEGL.so.1 firefox
-held so:libEGL.so.1 kmscube
 held so:libGL.so.1 firefox
-held so:libGLESv2.so.2 kmscube
 held so:libdrm.so.2 ffmpeg-libavutil
 held so:libdrm.so.2 ffmpeg8-libavutil
 held so:libdrm.so.2 kmscube
 held so:libdrm.so.2 libva
 held so:libdrm.so.2 libva-utils
-held so:libgbm.so.1 kmscube
+held so:libdrm.so.2 mesa-leandros-dri-gallium
+held so:libdrm.so.2 mesa-leandros-egl
+held so:libdrm.so.2 mesa-leandros-gbm
+held so:libdrm.so.2 mesa-leandros-vulkan-intel
+held so:libdrm.so.2 mesa-leandros-vulkan-nouveau
+held so:libdrm.so.2 mesa-leandros-vulkan-radeon
+held so:libdrm.so.2 mesa-leandros-vulkan-virtio
 held so:libpipewire-0.3.so.0 firefox
 held so:libudev.so.1 libinput-libs
 held so:libudev.so.1 v4l-utils

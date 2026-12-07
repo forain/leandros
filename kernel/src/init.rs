@@ -43,6 +43,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::early_wdt(crate::boot_cmdline().unwrap_or(""), boot_info.hhdm_offset);
+    // AMD FCH hardware watchdog (lane fchwdt): `wdt.fch=<s>` / `trial.deadline=<min>`; inert on QEMU and Intel.
+    #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::init(crate::boot_cmdline().unwrap_or(""));
 
     // Registers the task-exit hook that releases a dying process's IPC reply
     // ports (ipc::port::release_by_owner). Without this, every process that
@@ -188,6 +191,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     if let Some(n) = crate::boot_cmdline().and_then(|c| c.split_ascii_whitespace()
         .find_map(|t| t.strip_prefix("sched.check=")?.parse::<u64>().ok())) {
         sched::set_percpu_check_ticks(n);
+    }
+    // `sched.sysacct=1`: per-syscall census rows from boot (else the first
+    // /proc/sysstat read turns them on).
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "sched.sysacct=1")) {
+        sched::sysacct::set_census(true);
     }
     if let Some(c) = crate::boot_cmdline() {
         serial_print_str("[BLK] kernel cmdline: ");
@@ -339,7 +347,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     } else if cl.split_ascii_whitespace().any(|t| t == "wdog.selftest=2") {
         sched::wdog_selftest_arm_forever();
     }
-    if cl.split_ascii_whitespace().any(|t| t == "wdog.klog=1") { sched::wdog_klog_enable(); }
+    // Stall / soft-lockup / watchdog-stop evidence goes to the persistent klog too: default on
+    // for the Pi 5 (no serial port in the field), `wdog.klog=0` opts out, `=1` forces it elsewhere.
+    if cl.split_ascii_whitespace().any(|t| t == "wdog.klog=1")
+        || (cfg!(feature = "rpi5") && !cl.split_ascii_whitespace().any(|t| t == "wdog.klog=0")) { sched::wdog_klog_enable(); }
+    // /dev/watchdog (lane piwdt): `wdt.user=0` removes the device and keeps the kernel feeding.
+    sched::wdtdev::configure(!cl.split_ascii_whitespace().any(|t| t == "wdt.user=0"));
     #[cfg(target_arch = "x86_64")]
     drivers::lapinv::run(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or(""));
     drivers::nvidia_probe::run(
@@ -362,6 +375,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     }
     crate::kmod::exports::set_boot_fb(boot_info.framebuffer_base, boot_info.framebuffer_width, boot_info.framebuffer_height, boot_info.framebuffer_pitch_bytes() as u32);
     drivers::i915::run(&drivers::i915::BootEnv { fb_phys: boot_info.framebuffer_base, fb_width: boot_info.framebuffer_width, fb_height: boot_info.framebuffer_height, fb_pitch: boot_info.framebuffer_pitch_bytes() as u32 }); // Intel Gen9 GPU probe (+ `i915.*` bring-up)
+    drivers::amdgpu::run(); // `amdgpu.fake=1`: the fake amdgpu UAPI node (QEMU testing)
     #[cfg(target_arch = "aarch64")] arch_aarch64::exception::SERROR_ERRREC.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "serror.errrec=1")), core::sync::atomic::Ordering::Relaxed);
     // V3D probe (opt-in v3d.probe=1), bracketed by SError checkpoints: one before, so an
     // abort left by an earlier probe is not pinned on V3D, and the probe's own after
@@ -437,6 +451,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sched::spawn(net_server::net_daemon, 0).map(|p| sched::set_comm(p, b"netd"));
     crate::netwatch::init();
     crate::tryboot::init();
+    crate::softdog::init();
     #[cfg(target_arch = "x86_64")] crate::lappower::init(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or("")); // ACPI power poll + /sys/class/{power_supply,backlight} + lid/power-button evdev
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl

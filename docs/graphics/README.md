@@ -40,8 +40,8 @@ COSMIC's own clients (greeter, settings, terminal and other apps) are built with
 | Linux desktop, AMD iGPU (RADV/radeonsi) | x86_64 KVM | Venus → Zink | ~20–21 fps full desktop; greeter keystroke p50 50 ms |
 | Same | aarch64 TCG | Venus → Zink | works; greeter at 1280×800, key p50 ~79 ms |
 | Linux laptop, Intel UHD 620 | x86_64 KVM | Venus → Zink (ANV) or virgl (iris) | Zink 23.4 fps; Venus needs `vulkan-intel` installed |
-| HP EliteBook 840 G5 (real hardware, Intel UHD 620) | x86_64 bare metal | Native `i915` driver: Mesa iris (GL) and ANV (Vulkan) on the i915 UAPI | COSMIC renders; external outputs are opt-in (`i915.extout=1`), see [drm-kms.md](drm-kms.md#the-i915-backend) |
-| Raspberry Pi 5 (real hardware, V3D 7.1) | aarch64 bare metal | Native `v3d` driver: Mesa `v3d` (GL) and `v3dv` (Vulkan, used by wgpu) on a real V3D UAPI; scanout by HVS zero copy | COSMIC renders on a real monitor (2026-11-25); the monitor must be attached before power-on; see [drm-kms.md](drm-kms.md#the-v3d-backend) and [Raspberry Pi 5](../hardware/raspberry-pi-5.md#v3d-scanout-and-the-hvs) |
+| HP EliteBook 840 G5 (real hardware, Intel UHD 620) | x86_64 bare metal | Native `i915` driver: Mesa iris (GL) and ANV (Vulkan) on the i915 UAPI | COSMIC renders with X-, Y-tiled (and opt-in CCS) scanout; external outputs are opt-in (`i915.extout=1 i915.extpipe=1`), see [drm-kms.md](drm-kms.md#the-i915-backend) |
+| Raspberry Pi 5 (real hardware, V3D 7.1) | aarch64 bare metal | Native `v3d` driver: Mesa `v3d` (GL) and `v3dv` (Vulkan, used by wgpu) on a real V3D UAPI with per-client page tables; scanout by HVS zero copy | COSMIC renders on a real monitor, up to 4K@30 with `pi.kms=2` (modesets, hot-plug, two HDMI outputs); the monitor must be attached before power-on; see [pi-kms.md](pi-kms.md) and [Raspberry Pi 5](../hardware/raspberry-pi-5.md#v3d-scanout-and-the-hvs) |
 | Mac, from-source GPU QEMU (`scripts/mac-qemu-gpu/build.sh --angle-vulkan`) | aarch64 HVF | virgl over ANGLE → Vulkan → MoltenVK | guest GLES 3.1 with SSBOs, so wgpu works |
 | Mac, Homebrew QEMU | aarch64 HVF | none | no virglrenderer; COSMIC refused, serial login only |
 
@@ -49,12 +49,14 @@ Venus is not available on macOS with any QEMU today: upstream virglrenderer's Ve
 
 ## Pages in this section
 
-- [drm-kms.md](drm-kms.md) — the DRM/KMS interface: EDID, modes, atomic commits, planes, damage, PRIME, buffer-object lifetime, fences, syncobj, per-open state, DRM master per VT.
+- [drm-kms.md](drm-kms.md) — the DRM/KMS interface: EDID, modes, atomic commits, several CRTCs, vblank and sequence events, in/out fences, planes, damage, PRIME, buffer-object lifetime, syncobj, per-open state, DRM master per VT, and the i915 backend (tiling, CCS, external outputs).
+- [pi-kms.md](pi-kms.md) — the Raspberry Pi 5 display driver (`pi.kms`: HVS lists, modesets, planes, hot-plug, HDMI1) and the V3D kernel rules (per-client MMU, BO limits, TFU checks).
+- [v4l2-hevc.md](v4l2-hevc.md) — the V4L2 memory-to-memory framework and the Pi 5 HEVC hardware decoder (stateless and stateful), FFmpeg and Firefox on top.
 - [virtio-gpu.md](virtio-gpu.md) — the virtio-gpu driver: asynchronous control queue, MSI-X/INTx completion, cursor queue, blob resources and the host-visible window, `virtio-vga-gl`.
 - [console.md](console.md) — the framebuffer console: bitmap font, VT emulator, atomic writes, write-back shadow, write-combining, and how it arbitrates the scanout with DRM clients.
 - [vulkan-venus.md](vulkan-venus.md) — Vulkan through Venus: capset, render node, the kernel pieces Mesa needed, and how presenting was proven.
 - [zink-and-virgl.md](zink-and-virgl.md) — COSMIC on Zink and on virgl, the Mac GPU path, host-side workarounds, and measured performance.
-- [mesa.md](mesa.md) — the Mesa ports: how they are built, which drivers ship, patches, and the v3d driver for the Raspberry Pi 5.
+- [mesa.md](mesa.md) — the Mesa ports: how they are built and where they come from, which drivers ship, patches, the drirc file, and the v3d driver for the Raspberry Pi 5.
 
 ## See also
 

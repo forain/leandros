@@ -1,0 +1,291 @@
+# kvm_exit histogram, guest = farm command line (-accel kvm,kernel-irqchip=split), one guest (4 vCPU), 34.1 s of traced boot to login + idle
+# total exits 181363  (5322/s whole guest, 1331/s/vCPU); exits per vCPU: {'0': 120938, '1': 19132, '2': 25799, '3': 15494}
+# reason  count  share
+io                        85359  47.07%
+avic_unaccelerated_access    27883  15.37%
+npf                       24475  13.50%
+hlt                       22642  12.48%
+interrupt                  7426   4.09%
+avic_incomplete_ipi        4320   2.38%
+read_cr4                   3815   2.10%
+pause                      3526   1.94%
+cpuid                       927   0.51%
+msr                         834   0.46%
+cr0_sel_write                75   0.04%
+write_cr4                    50   0.03%
+read_dr7                     16   0.01%
+wbinvd                        8   0.00%
+xsetbv                        4   0.00%
+write_dr0                     3   0.00%
+
+# NPF (reason npf, info2 = faulting GPA) by region
+    3326 pci 64-bit bar window (0x3800_0000_0000+) 0x380000000000
+      79 ioapic 0xfec00000 +0x0
+      79 ioapic 0xfec00000 +0x10
+      10 other 0x80849000 (page)
+      10 other 0x80848000 (page)
+      10 other 0x80847000 (page)
+       9 other 0x80842000 (page)
+       7 other 0x80845000 (page)
+       7 other 0x80844000 (page)
+       5 other 0xfed40000 (page)
+       5 other 0x80846000 (page)
+       4 other 0x77849000 (page)
+       3 other 0x78dde000 (page)
+       3 other 0x78f0a000 (page)
+       3 other 0x78f1c000 (page)
+       3 other 0x78f5e000 (page)
+       3 other 0x80715000 (page)
+       3 other 0x789ac000 (page)
+       3 other 0x1db000 (page)
+       3 other 0x1dd000 (page)
+       3 other 0x7c356000 (page)
+       3 other 0x1dbc000 (page)
+       3 other 0x1df000 (page)
+       2 other 0x78dbe000 (page)
+       2 other 0x78dbf000 (page)
+       2 other 0x78dc0000 (page)
+       2 other 0x78dc1000 (page)
+       2 other 0x78dc2000 (page)
+       2 other 0x78dc3000 (page)
+       2 other 0x78dc4000 (page)
+       2 other 0x78dc5000 (page)
+       2 other 0x78dc6000 (page)
+       2 other 0x78dc7000 (page)
+       2 other 0x78dc8000 (page)
+       2 other 0x78dc9000 (page)
+       2 other 0x78dca000 (page)
+       2 other 0x78dcb000 (page)
+       2 other 0x78dcc000 (page)
+       2 other 0x78dcd000 (page)
+       2 other 0x78dce000 (page)
+
+# NPF top 4 KiB GPA pages
+    1037 0x38000000c000
+     716 0x380000007000
+     671 0x380000004000
+     318 0x38000000f000
+     158 0xfec00000
+     111 0x380000008000
+      97 0x38000000b000
+      60 0x380000016000
+      56 0x380000000000
+      44 0x38000001e000
+      43 0x380000018000
+      34 0x38000001c000
+      32 0x38000000d000
+      22 0x380000014000
+      22 0x380000010000
+      22 0x380000003000
+      21 0x380000020000
+      11 0x38000001f000
+      10 0x80849000
+      10 0x80848000
+      10 0x80847000
+       9 0x80842000
+       7 0x80845000
+       7 0x80844000
+       5 0xfed40000
+
+# kvm_mmio (userspace-bound MMIO exits + emulated MMIO that went to QEMU): region, dir, len
+    2543 lapic 0x390 read len=4
+    1026 pci-bar 0x38000000c000 write len=1
+     716 pci-bar 0x380000007000 write len=2
+     647 pci-bar 0x380000004000 unsatisfied-read len=1
+     647 pci-bar 0x380000004000 read len=1
+     318 pci-bar 0x38000000f000 write len=2
+      97 pci-bar 0x38000000b000 write len=2
+      87 pci-bar 0x380000008000 unsatisfied-read len=1
+      87 pci-bar 0x380000008000 read len=1
+      79 ioapic 0x0 write len=4
+      51 ioapic 0x10 unsatisfied-read len=4
+      51 ioapic 0x10 read len=4
+      50 pci-bar 0x380000016000 unsatisfied-read len=1
+      50 pci-bar 0x380000016000 read len=1
+      42 pci-bar 0x38000001e000 unsatisfied-read len=1
+      42 pci-bar 0x38000001e000 read len=1
+      32 pci-bar 0x380000000000 unsatisfied-read len=1
+      32 pci-bar 0x380000000000 read len=1
+      28 ioapic 0x10 write len=4
+      22 pci-bar 0x380000003000 write len=2
+      12 pci-bar 0x380000018000 write len=2
+      12 pci-bar 0x380000018000 write len=8
+      11 pci-bar 0x38000001f000 write len=2
+      10 pci-bar 0x38000000c000 write len=2
+      10 pci-bar 0x380000016000 write len=1
+      10 pflash/other 0x80849000 write len=4
+      10 pflash/other 0x80848000 write len=4
+      10 pflash/other 0x80847000 write len=4
+       9 pci-bar 0x38000001c000 write len=2
+       9 pflash/other 0x80842000 write len=4
+       8 pci-bar 0x380000018000 unsatisfied-read len=2
+       8 pci-bar 0x380000018000 read len=2
+       7 pflash/other 0x80845000 write len=4
+       7 pflash/other 0x80844000 write len=4
+       7 pci-bar 0x38000000d000 write len=2
+       6 pci-bar 0x380000014000 write len=1
+       6 pci-bar 0x380000010000 write len=1
+       6 pci-bar 0x380000020000 write len=1
+       6 pci-bar 0x380000010000 write len=2
+       6 pci-bar 0x380000014000 write len=2
+
+# kvm_pio (port, dir, size)
+   24508 0x3fd read size=1
+   21250 0x3f8 write size=1
+   17416 0xcf8 write size=4
+   17253 0xcfc read size=4
+    2130 0x61 read size=1
+     609 0x608 read size=4
+     237 0x64 read size=1
+     164 0x600 read size=2
+     163 0x620 read size=1
+     163 0x621 read size=1
+     163 0x622 read size=1
+     163 0x623 read size=1
+     163 0x624 read size=1
+     163 0x625 read size=1
+     163 0x626 read size=1
+     163 0x627 read size=1
+      81 0x60 read size=1
+      69 0x64 write size=1
+      61 0x60 write size=1
+      55 0xcfc read size=1
+      36 0xcfd read size=1
+      18 0xcfe read size=2
+      16 0x20 write size=1
+      16 0x70 write size=1
+      16 0x71 read size=1
+      15 0x6110 write size=2
+      15 0xcfc write size=4
+      14 0xcfc read size=2
+      13 0xcfe read size=1
+      12 0xcfe write size=2
+       8 0x3fe read size=1
+       8 0x3fc read size=1
+       8 0xa0 write size=1
+       6 0x42 write size=1
+       5 0xa1 write size=1
+       5 0x21 write size=1
+       3 0x61 write size=1
+       3 0x43 write size=1
+       2 0x3fa read size=1
+       1 0x6112 write size=1
+
+# kvm_msr (MSR accesses that reached the KVM MSR path)
+     203 read 1b
+      81 read fe
+      56 read c0000080
+      27 read 2ff
+      27 read 200
+      27 read 201
+      27 read 202
+      27 read 203
+      27 read 204
+      27 read 205
+      27 read 206
+      27 read 207
+      27 read 208
+      27 read 209
+      27 read 20a
+      27 read 20b
+      27 read 20c
+      27 read 20d
+      27 read 20e
+      27 read 20f
+      15 write c0000080
+       7 write c0000103
+       5 write 277
+       4 write 1b
+       2 read 277
+       2 write 4b564d01
+
+# kvm_cpuid leaves queried by the guest (count)
+     291 func 0 idx 0
+     239 func 1 idx 1
+     124 func 80000000 idx 80000000
+      54 func 8000001f idx 8000001f
+      43 func 80000001 idx 80000001
+      42 func 1 idx 0
+      37 func 7 idx 0
+      27 func 80000008 idx 80000008
+      20 func b idx 0
+      15 func 80000001 idx 0
+       6 func 0 idx c0000080
+       4 func d idx 0
+       4 func 6 idx 0
+       4 func 7 idx 1
+       3 func 80000000 idx 0
+       2 func 40000000 idx 0
+       2 func d idx 1
+       1 func 80000000 idx dbbbf8
+       1 func 80000000 idx 1
+       1 func 80000008 idx 0
+       1 func 0 idx f0
+       1 func 0 idx 807e7200
+       1 func 0 idx f7f83203
+       1 func 80000000 idx 7e010380
+       1 func 0 idx 7747b000
+       1 func 0 idx 2e
+       1 func 40000001 idx 0
+
+# kvm_emulate_insn: instruction bytes the in-kernel emulator was asked to run (MMIO/emulated path); modes: {'prot64': 6090}
+    2537 8b 80 90 03 00 00
+    1029 40 88 3b
+     845 66 c7 04 02 00 00
+     763 8a 40 14
+     319 66 c7 04 08 00 00
+      48 41 89 30
+      48 45 8b 00
+      45 8a 54 0b 08
+      42 8a 40 06
+      24 41 89 31
+      24 45 89 01
+      23 c7 00 01 00 00 00
+      10 66 89 3b
+       6 66 45 89 6f 18
+       6 66 41 c7 47 1c 01 00
+       6 41 c7 44 37 0c 01 00 00 00
+       6 41 89 04 37
+       6 41 89 44 37 04
+       6 41 89 54 37 08
+       6 41 c7 44 37 0c 00 00 00 00
+       5 c7 01 01 00 00 00
+       5 c6 03 11
+       4 0f b6 43 02
+       4 89 41 08
+       4 89 41 0c
+       4 66 45 89 67 16
+       4 45 0f b7 6f 18
+       4 4d 89 77 20
+       4 4d 89 77 28
+       4 49 89 4f 30
+       4 41 0f b7 4f 1e
+       4 c6 40 14 00
+       4 c6 43 14 0f
+       3 8b b0 90 03 00 00
+       3 44 8b 88 90 03 00 00
+       3 48 8b 38
+       3 c6 43 14 01
+       3 c6 43 14 03
+       3 89 13
+       3 8b 43 04
+       3 89 53 08
+       3 89 53 0c
+       3 c7 03 01 00 00 00
+       3 f7 43 04 01 00 00 00
+       3 89 43 08
+       3 89 43 0c
+       3 c6 43 14 0b
+       3 f6 43 14 08
+       3 66 c7 43 16 00 00
+       3 44 0f b7 7b 18
+       3 0f b7 43 1e
+       3 48 89 4b 20
+       3 48 89 53 28
+       3 48 89 73 30
+       3 66 c7 43 1c 01 00
+       3 66 c7 43 10 ff ff
+       3 66 89 43 16
+       3 66 89 43 1a
+       3 66 39 43 1a
+       2 8b 49 10
