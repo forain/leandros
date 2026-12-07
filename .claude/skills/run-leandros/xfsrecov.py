@@ -204,6 +204,12 @@ def main():
                 good = dmesg_count("[p]anicked at") == 0 and dmesg_count("KERNEL [P]ANIC") == 0
                 break
             print(f"alive check attempt {attempt + 1}: no answer: {kclean(out).strip()[-120:]!r}")
+            try:
+                with open(f"/tmp/leandros{os.environ.get('LEANDROS_RUN_ID') and '-' + os.environ['LEANDROS_RUN_ID'] or ''}-serial.log", "rb") as sf:
+                    sf.seek(0, 2); sf.seek(max(0, sf.tell() - 1500))
+                    print("serial tail:", repr(sf.read().decode("utf-8", "replace")[-1500:]))
+            except OSError as e:
+                print("serial tail unavailable:", e)
         print(f"{'PASS' if good else 'FAIL'} xfsrecov guest alive after the hostile logs, no panic in dmesg")
         allpass &= good
         try: drv("stop", timeout=60)
