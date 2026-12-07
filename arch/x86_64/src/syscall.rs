@@ -115,6 +115,24 @@ fn init_per_cpu(cpu_id: usize) {
     unsafe { set_cpu_gs(cpu_id); }
 }
 
+/// NMI-time GS fixup: `enter` points `GS_BASE` at this CPU's block (index from
+/// `arch_cpu_id_paranoid`), dropping restores the interrupted value. KERNEL_GS_BASE
+/// is left alone.
+pub struct NmiGs(u64);
+impl NmiGs {
+    pub fn enter() -> NmiGs {
+        unsafe {
+            let saved = rdmsr(MSR_GSBASE);
+            let idx = crate::smp::arch_cpu_id_paranoid().min(MAX_CPUS - 1);
+            wrmsr(MSR_GSBASE, core::ptr::addr_of!(PER_CPU[idx]) as u64);
+            NmiGs(saved)
+        }
+    }
+}
+impl Drop for NmiGs {
+    fn drop(&mut self) { unsafe { wrmsr(MSR_GSBASE, self.0); } }
+}
+
 /// Make this CPU's `PER_CPU` block current: index at `gs:[16]`, `GS_BASE` (ring 0)
 /// and `KERNEL_GS_BASE` (the next user entry's `swapgs`) both pointing at it.
 /// Called at bring-up on every CPU (BSP asm entry, `seed_cpu_id_fastpath`).

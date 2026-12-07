@@ -216,6 +216,12 @@ pm_s3_resume64:
     mov   rax, qword ptr [rbx + 16]
     mov   cr3, rax
     mov   rsp, qword ptr [rbx]
+    // GS_BASE is 0 after resume: the BSP's per-CPU block (arch_cpu_id() = gs:[16]).
+    lea   rax, [rip + LEANDROS_PERCPU]
+    mov   rdx, rax
+    shr   rdx, 32
+    mov   ecx, 0xC0000101
+    wrmsr
     call  s3_restore_cpu
     popfq
     pop   r15
@@ -321,7 +327,6 @@ pub unsafe fn save_ctx() {
 /// already back (assembly above); this redoes everything the per-CPU init does.
 #[no_mangle]
 pub unsafe extern "C" fn s3_restore_cpu() {
-    syscall::set_cpu_gs(0); // GS_BASE is 0 after resume; arch_cpu_id() below reads gs:[16]
     super::enable_sse(false);
     paging::init_pat_ap();
     gdt::init_cpu(0); // rewrites the TSS descriptor as available: ltr cannot #GP on BUSY

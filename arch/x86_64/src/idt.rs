@@ -365,16 +365,16 @@ extern "x86-interrupt" fn exc_nmi(frame: InterruptStackFrame) {
     // target builds with frame pointers everywhere). Read before any call.
     let rbp_here: u64;
     unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp_here, options(nomem, nostack, preserves_flags)); }
+    // The NMI can land in a ring-0 window that runs with the user's GS: make GS_BASE
+    // this CPU's block for the whole handler (restored on every exit).
+    let _gs = super::syscall::NmiGs::enter();
     let divert = NMI_DIVERT.load(Ordering::Acquire);
     if divert != 0 {
         // SAFETY: only ever set from a `fn() -> !`.
         let f: fn() -> ! = unsafe { core::mem::transmute::<usize, fn() -> !>(divert) };
-        // The diverted code never returns and may call cpu_id(): make GS_BASE ours
-        // (the NMI can have landed in a ring-0 window that runs with user GS).
-        unsafe { super::syscall::set_cpu_gs(crate::smp::arch_cpu_id_paranoid()); }
         f();
     }
-    let cpu = unsafe { crate::smp::arch_cpu_id_paranoid() };
+    let cpu = unsafe { crate::smp::arch_cpu_id() };
     if sched::nmi_probe_take(cpu) {
         let mut bt = [0u64; 8];
         let n = nmi_walk_interrupted(cpu, &frame, rbp_here, &mut bt);
