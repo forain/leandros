@@ -420,23 +420,22 @@ fn torn_head_that_overwrote_the_old_tail() {
     xl.ail_push_all().unwrap(); // everything home: the tail jumps to the newest record
     assert!(xl.tail() > tail0);
     let jn = xl.dev.journal.len();
-    // one big checkpoint reaches over the old tail
-    let mut tp = xl.trans_alloc(512).unwrap();
-    for k in 0..60u64 {
-        let ino = root + k;
+    // checkpoints reach over the old tail: many small transactions (each within its reservation)
+    // that share the CIL; the record that straddles the old tail position is the one torn below
+    for k in 0..400u64 {
+        let ino = root + (k % 60);
+        let mut tp = xl.trans_alloc(512).unwrap();
         if let Ok(ip) = xl.inode_mut(&mut tp, ino) {
-            ip[2..4].copy_from_slice(&0o711u16.to_be_bytes());
+            ip[2..4].copy_from_slice(&(0o700u16 + (k % 8) as u16).to_be_bytes());
             xl.log_inode(&mut tp, ino).unwrap();
         }
+        xl.trans_commit(tp).unwrap();
     }
-    xl.trans_commit(tp).unwrap();
     xl.log_force().unwrap();
-    let big = (jn..xl.dev.journal.len()).filter(|e| matches!(xl.dev.journal[*e], Ev::W { .. })).next().unwrap();
     let tail_bb = Log::new(&xl.dev, &sb).unwrap().start + tail0.blk as u64;
-    match &xl.dev.journal[big] {
-        Ev::W { daddr, data, .. } => assert!(*daddr < tail_bb && tail_bb < *daddr + (data.len() / 512) as u64, "the big record must cover the old tail"),
-        _ => unreachable!(),
-    }
+    let big = (jn..xl.dev.journal.len())
+        .find(|e| matches!(&xl.dev.journal[*e], Ev::W { daddr, data, .. } if *daddr < tail_bb && tail_bb < *daddr + (data.len() / 512) as u64))
+        .expect("a record must cover the old tail");
     let dev2 = rebuild(&base, &xl.dev.journal, &|i, d, v| if i == big { Some((d + 1, v[512..].to_vec())) } else { None });
     let rec = recover(&dev2, &sb).expect("recovery must skip the overwritten tail records");
     assert!(rec.stats.transactions >= 1);
