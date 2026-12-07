@@ -1,3 +1,4 @@
+extern crate alloc;
 #[path = "../../src/flush_logic.rs"]
 pub mod logic;
 #[path = "../../src/blockdev.rs"]
