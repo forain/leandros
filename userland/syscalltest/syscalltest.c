@@ -2942,7 +2942,7 @@ static void affinity_placement(void) {
 static void sysret_edge(void) {
     const char *n = "sysret_edge";
     const unsigned long top = 0x00007ffffffff000UL;
-    void *m = mmap((void *)top, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *m = mmap((void *)top, 4096, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (m != (void *)top) {
         char why[512] = "cannot map the last canonical user page", last[200] = "";
@@ -2958,15 +2958,15 @@ static void sysret_edge(void) {
     static const unsigned char canon[] = { 0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05, 0xc3 };
     unsigned char *code = (unsigned char *)(top + 4096 - sizeof canon);
     memcpy(code, canon, sizeof canon);
+    unsigned char *nc = (unsigned char *)(top + 4096 - 2);
+    nc[0] = 0x0f; nc[1] = 0x05;   /* last two bytes: syscall; the next RIP is non-canonical */
+    if (mprotect(m, 4096, PROT_READ | PROT_EXEC)) { skip(n, "mprotect RX failed (W^X)"); munmap(m, 4096); return; }
     long (*f)(void) = (long (*)(void))(void *)code;
     long want = getppid();
     int ok = 1;
     for (int i = 0; i < 1000; i++) if (f() != want) { ok = 0; break; }
     if (ok) pass("sysret_edge_canon"); else fail("sysret_edge_canon", "ret != getppid()");
 
-    /* last two bytes: 0f 05 (syscall); the next RIP is non-canonical */
-    unsigned char *nc = (unsigned char *)(top + 4096 - 2);
-    nc[0] = 0x0f; nc[1] = 0x05;
     fflush(stdout);
     pid_t c = fork();
     if (c == 0) {
