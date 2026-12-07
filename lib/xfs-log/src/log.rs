@@ -1,0 +1,454 @@
+//! Log geometry, record headers, cycle data and CRC, head/tail search, record iteration and
+//! transaction assembly. Book: journaling_log.asciidoc, "Log Records" and "Log Operations".
+use crate::*;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use xfs_core::sb::Superblock;
+use xfs_core::util::{be32, be64};
+
+/// Basic block: the log is addressed in 512-byte blocks.
+pub const BB: usize = 512;
+/// Record header magic (book: h_magicno 0xfeedbabe).
+pub const REC_MAGIC: u32 = 0xfeed_babe;
+/// h_cycle_data slots: XLOG_HEADER_CYCLE_SIZE (32 KiB) / BBSIZE.
+pub const CYCLE_SLOTS: usize = 64;
+/// Bytes of xlog_rec_header the CRC covers. derived: header CRC matches only when the struct is
+/// taken as 328 bytes (324 of fields padded to 8-byte alignment), not 324 or 512; observed by
+/// recomputing crc32c over images from Linux against h_crc.
+pub const REC_HDR_CRC_LEN: usize = 328;
+/// Bytes of each extended header block the CRC covers (xh_cycle + 64 slots; same derivation).
+pub const EXT_HDR_CRC_LEN: usize = 260;
+/// Offset of h_crc in the header.
+pub const REC_CRC_OFF: usize = 32;
+
+/// derived (xfs_logprint "format: little endian linux" on Linux-made logs): h_fmt of our images.
+pub const FMT_LINUX_LE: u32 = 1;
+
+// Op header flags. derived: xfs_logprint prints START on the first op of a transaction and
+// COMMIT on the last; the numeric values are read off the op headers of those ops, the
+// continuation/unmount values off ops that logprint labels CONTINUE/WAS_CONT/END/UNMOUNT.
+pub const OP_START: u8 = 0x01;
+pub const OP_COMMIT: u8 = 0x02;
+pub const OP_CONTINUE: u8 = 0x04;
+pub const OP_WAS_CONT: u8 = 0x08;
+pub const OP_END: u8 = 0x10;
+pub const OP_UNMOUNT: u8 = 0x20;
+pub const OP_HDR_LEN: usize = 12;
+/// th_magic of a transaction header region, "TRAN", host (little) endian.
+pub const TRANS_MAGIC: u32 = 0x5452_414e;
+
+/// (cycle, block) pair; an LSN is `cycle << 32 | block`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pos {
+    pub cycle: u32,
+    pub blk: u32,
+}
+impl Pos {
+    pub fn lsn(&self) -> u64 {
+        (self.cycle as u64) << 32 | self.blk as u64
+    }
+    pub fn from_lsn(l: u64) -> Pos {
+        Pos { cycle: (l >> 32) as u32, blk: l as u32 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecHdr {
+    pub cycle: u32,
+    pub version: u32,
+    pub len: u32,
+    pub lsn: u64,
+    pub tail_lsn: u64,
+    pub crc: u32,
+    pub prev_block: u32,
+    pub num_logops: u32,
+    pub cycle_data: [u32; CYCLE_SLOTS],
+    pub fmt: u32,
+    pub uuid: [u8; 16],
+    pub size: u32,
+}
+
+impl RecHdr {
+    pub fn parse(b: &[u8]) -> Result<RecHdr> {
+        if b.len() < BB || be32(b, 0) != REC_MAGIC {
+            return Err(LogError::BadRecord("magic"));
+        }
+        let mut cycle_data = [0u32; CYCLE_SLOTS];
+        for (i, c) in cycle_data.iter_mut().enumerate() {
+            *c = be32(b, 44 + 4 * i);
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&b[304..320]);
+        Ok(RecHdr {
+            cycle: be32(b, 4),
+            version: be32(b, 8),
+            len: be32(b, 12),
+            lsn: be64(b, 16),
+            tail_lsn: be64(b, 24),
+            crc: u32::from_le_bytes([b[32], b[33], b[34], b[35]]),
+            prev_block: be32(b, 36),
+            num_logops: be32(b, 40),
+            cycle_data,
+            fmt: be32(b, 300),
+            uuid,
+            size: be32(b, 320),
+        })
+    }
+    /// Data blocks of the record body.
+    pub fn data_bb(&self) -> u32 {
+        (self.len + BB as u32 - 1) / BB as u32
+    }
+    /// Header blocks: the header plus one extended block per further 32 KiB of in-core record
+    /// size (h_size), whether or not the record fills them. derived: xfs_logprint -o prints an
+    /// "extended-header" for a short record whose h_size is 65536, and the next record starts
+    /// after it; also never fewer than the data needs (one slot per data block).
+    pub fn hdr_bb(&self) -> u32 {
+        let d = self.data_bb();
+        let need = 1 + if d > CYCLE_SLOTS as u32 { (d - 1) / CYCLE_SLOTS as u32 } else { 0 };
+        let by_size = (self.size + 32767) / 32768;
+        need.max(by_size).max(1)
+    }
+}
+
+/// One verified record: restored payload bytes (cycle words put back), `h_len` long.
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub blk: u32,
+    pub hdr: RecHdr,
+    pub data: Vec<u8>,
+    /// Blocks the record occupies (headers + data).
+    pub total_bb: u32,
+}
+
+/// Where the log is and what we know about the filesystem.
+pub struct Log<'a, D: BlockDev> {
+    pub dev: &'a D,
+    /// daddr of log block 0.
+    pub start: u64,
+    pub blocks: u32,
+    pub uuid: [u8; 16],
+}
+
+#[derive(Debug, Clone)]
+pub struct Located {
+    pub head: Pos,
+    pub tail: Pos,
+    /// Last valid record (the one whose end is the head), None for an empty log.
+    pub last: Option<Record>,
+    /// Last record carries an unmount op: the log is clean.
+    pub unmounted: bool,
+}
+
+impl Located {
+    pub fn is_clean(&self) -> bool {
+        self.unmounted || self.head == self.tail
+    }
+}
+
+impl<'a, D: BlockDev> Log<'a, D> {
+    /// Internal log only; an external log, realtime or log stripe unit is refused.
+    pub fn new(dev: &'a D, sb: &Superblock) -> Result<Self> {
+        sb.gate()?;
+        if sb.logstart == 0 || sb.logblocks == 0 {
+            return Err(LogError::Unsupported("external log"));
+        }
+        if sb.logsunit > 1 {
+            return Err(LogError::Unsupported("log stripe unit"));
+        }
+        let agno = (sb.logstart >> sb.agblklog) as u32;
+        let agbno = (sb.logstart & ((1u64 << sb.agblklog) - 1)) as u32;
+        let start = sb.agb_daddr(agno, agbno);
+        let bpb = (sb.blocksize / BB as u32) as u64;
+        Ok(Log { dev, start, blocks: (sb.logblocks as u64 * bpb) as u32, uuid: sb.block_uuid() })
+    }
+
+    /// Read `n` log blocks starting at `blk`, wrapping at the end of the log.
+    pub fn read_bb(&self, blk: u32, n: u32, out: &mut [u8]) -> Result<()> {
+        if n > self.blocks || out.len() < n as usize * BB || blk >= self.blocks {
+            return Err(LogError::BadRecord("range"));
+        }
+        let first = n.min(self.blocks - blk);
+        self.dev.read(self.start + blk as u64, &mut out[..first as usize * BB])?;
+        if first < n {
+            self.dev.read(self.start, &mut out[first as usize * BB..n as usize * BB])?;
+        }
+        Ok(())
+    }
+
+    /// Cycle number of a block: h_cycle for a header, else the stamped first word.
+    fn cycle_at(&self, blk: u32) -> Result<u32> {
+        let mut b = [0u8; BB];
+        self.read_bb(blk, 1, &mut b)?;
+        Ok(if be32(&b, 0) == REC_MAGIC { be32(&b, 4) } else { be32(&b, 0) })
+    }
+
+    /// Read and verify the record at `blk`: magic, UUID, version, CRC, cycle words.
+    pub fn read_record(&self, blk: u32) -> Result<Record> {
+        let mut h = [0u8; BB];
+        self.read_bb(blk, 1, &mut h)?;
+        let hdr = RecHdr::parse(&h)?;
+        if hdr.version != 2 || hdr.fmt != FMT_LINUX_LE || hdr.uuid != self.uuid {
+            return Err(LogError::BadRecord("version/format/uuid"));
+        }
+        let (hb, db) = (hdr.hdr_bb(), hdr.data_bb());
+        if hdr.len as usize % 8 != 0 || hb + db > self.blocks {
+            return Err(LogError::BadRecord("length"));
+        }
+        let mut raw = vec![0u8; (hb + db) as usize * BB];
+        self.read_bb(blk, hb + db, &mut raw)?;
+        // CRC: header (328 bytes, crc zeroed) + extended headers (260 bytes each) + data bytes
+        // exactly as on disk (cycle words still stamped), h_len of them.
+        let mut cov = Vec::with_capacity(REC_HDR_CRC_LEN + hb as usize * EXT_HDR_CRC_LEN + hdr.len as usize);
+        cov.extend_from_slice(&raw[..REC_HDR_CRC_LEN]);
+        // derived: only the extended headers that carry cycle slots for this record's data are
+        // covered, not padding header blocks implied by a larger h_size.
+        let used = 1 + if db > CYCLE_SLOTS as u32 { (db - 1) / CYCLE_SLOTS as u32 } else { 0 };
+        for i in 1..used as usize {
+            cov.extend_from_slice(&raw[i * BB..i * BB + EXT_HDR_CRC_LEN]);
+        }
+        cov.extend_from_slice(&raw[hb as usize * BB..hb as usize * BB + hdr.len as usize]);
+        if xfs_core::crc::cksum(&cov, REC_CRC_OFF) != hdr.crc {
+            // derived: the record mkfs writes (an unmount record) has h_crc 0 and Linux mounts
+            // such logs; a zero CRC is accepted only on a lone unmount-op record.
+            let mkfs_form = hdr.crc == 0
+                && hdr.num_logops == 1
+                && raw.get(hb as usize * BB + 9).map_or(false, |f| f & OP_UNMOUNT != 0);
+            if !mkfs_form {
+                return Err(LogError::BadCrc { blk });
+            }
+        }
+        // Put the original first word of every data block back from the cycle data.
+        let mut data = raw[hb as usize * BB..].to_vec();
+        for i in 0..db as usize {
+            let w = if i < CYCLE_SLOTS {
+                hdr.cycle_data[i]
+            } else {
+                let ext = i / CYCLE_SLOTS; // extended header 1.. holds slots 64..
+                be32(&raw, ext * BB + 4 + 4 * (i % CYCLE_SLOTS))
+            };
+            data[i * BB..i * BB + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        data.truncate(hdr.len as usize);
+        Ok(Record { blk, hdr, data, total_bb: hb + db })
+    }
+
+    /// Find head and tail. The head is the end of the last record that passes its CRC; a torn
+    /// record behind it is dropped. Cycle-number bisection finds where the newest data ends.
+    pub fn locate(&self) -> Result<Located> {
+        let n = self.blocks;
+        let (c0, cl) = (self.cycle_at(0)?, self.cycle_at(n - 1)?);
+        // approx = first block past the newest written data, `newest` its cycle.
+        let (approx, newest) = if c0 == cl {
+            (n, c0)
+        } else {
+            // blocks [0, approx) carry cycle c0; the rest an older cycle (or zero).
+            let (mut lo, mut hi) = (0u32, n - 1);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if self.cycle_at(mid)? == c0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (hi, c0)
+        };
+        if newest == 0 {
+            return Ok(Located {
+                head: Pos { cycle: 0, blk: 0 },
+                tail: Pos { cycle: 0, blk: 0 },
+                last: None,
+                unmounted: true,
+            });
+        }
+        // Walk back (circularly) from approx for the last header that verifies. Records are at
+        // most 256 KiB plus extended headers, so look back a bounded distance.
+        let mut found = None;
+        let max_back = (n - 1).min(1100);
+        let mut b = approx % n;
+        for _ in 0..max_back {
+            b = if b == 0 { n - 1 } else { b - 1 };
+            let mut h = [0u8; BB];
+            self.read_bb(b, 1, &mut h)?;
+            if be32(&h, 0) != REC_MAGIC {
+                continue;
+            }
+            if let Ok(r) = self.read_record(b) {
+                found = Some(r);
+                break;
+            }
+        }
+        let mut last = match found {
+            Some(r) => r,
+            None => return Err(LogError::BadRecord("no valid record near head")),
+        };
+        // The bisection assumes cycle numbers are monotone, which a torn write can break:
+        // follow valid records forward from the one found until none verifies.
+        loop {
+            let end = last.blk + last.total_bb;
+            let (nb, wrapped) = if end >= n { (end - n, true) } else { (end, false) };
+            let want = if wrapped { last.hdr.cycle + 1 } else { last.hdr.cycle };
+            match self.read_record(nb) {
+                Ok(r) if r.hdr.cycle == want && r.hdr.lsn == ((want as u64) << 32 | nb as u64) => last = r,
+                _ => break,
+            }
+        }
+        let end = last.blk + last.total_bb;
+        let head = if end >= n {
+            Pos { cycle: last.hdr.cycle + 1, blk: end - n }
+        } else {
+            Pos { cycle: last.hdr.cycle, blk: end }
+        };
+        let tail = Pos::from_lsn(last.hdr.tail_lsn);
+        let unmounted = ops(&last.data).take(last.hdr.num_logops as usize).any(|o| o.as_ref().map_or(false, |o| o.flags & OP_UNMOUNT != 0));
+        Ok(Located { head, tail, last: Some(last), unmounted })
+    }
+
+    /// Records from the tail up to (excluding) the head, each verified; a CRC failure here is an
+    /// error because only the final record may be torn and `locate` already excluded it.
+    pub fn records(&self, loc: &Located) -> Result<Vec<Record>> {
+        let mut out = Vec::new();
+        if loc.last.is_none() {
+            return Ok(out);
+        }
+        let mut p = loc.tail;
+        while p != loc.head {
+            let r = self.read_record(p.blk)?;
+            if r.hdr.cycle != p.cycle {
+                return Err(LogError::BadRecord("cycle"));
+            }
+            let end = p.blk + r.total_bb;
+            p = if end >= self.blocks { Pos { cycle: p.cycle + 1, blk: end - self.blocks } } else { Pos { cycle: p.cycle, blk: end } };
+            out.push(r);
+            if out.len() > self.blocks as usize {
+                return Err(LogError::Corrupt("record loop"));
+            }
+            if p.cycle > loc.head.cycle || (p.cycle == loc.head.cycle && p.blk > loc.head.blk) {
+                return Err(LogError::Corrupt("overshoot head"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One operation header and its payload slice inside a record.
+#[derive(Debug, Clone, Copy)]
+pub struct Op<'a> {
+    pub tid: u32,
+    pub len: u32,
+    pub client: u8,
+    pub flags: u8,
+    pub data: &'a [u8],
+}
+
+/// Iterate the ops of a record payload.
+pub fn ops(data: &[u8]) -> OpIter<'_> {
+    OpIter { d: data, off: 0 }
+}
+pub struct OpIter<'a> {
+    d: &'a [u8],
+    off: usize,
+}
+impl<'a> Iterator for OpIter<'a> {
+    type Item = Result<Op<'a>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.off >= self.d.len() {
+            return None;
+        }
+        let h = match self.d.get(self.off..self.off + OP_HDR_LEN) {
+            Some(h) => h,
+            None => {
+                self.off = self.d.len();
+                return Some(Err(LogError::Corrupt("op header")));
+            }
+        };
+        let len = be32(h, 4);
+        let s = self.off + OP_HDR_LEN;
+        let e = s.checked_add(len as usize).filter(|e| *e <= self.d.len());
+        match e {
+            None => {
+                self.off = self.d.len();
+                Some(Err(LogError::Corrupt("op length")))
+            }
+            Some(e) => {
+                self.off = e;
+                Some(Ok(Op { tid: be32(h, 0), len, client: h[8], flags: h[9], data: &self.d[s..e] }))
+            }
+        }
+    }
+}
+
+/// A committed transaction: the transaction header fields and its raw item regions.
+#[derive(Debug, Clone)]
+pub struct Trans {
+    pub tid: u32,
+    pub ttype: u32,
+    pub num_items: u32,
+    /// LSN of the record holding the START op / the COMMIT op.
+    pub start_lsn: u64,
+    pub commit_lsn: u64,
+    /// All regions after the transaction header, in log order.
+    pub regions: Vec<Vec<u8>>,
+}
+
+struct Build {
+    start_lsn: u64,
+    regions: Vec<Vec<u8>>,
+    cont: Option<Vec<u8>>,
+}
+
+/// Assemble committed transactions from records, in commit order. Transactions without a commit
+/// op at the head are dropped. Unmount ops are skipped.
+pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
+    let mut open: BTreeMap<u32, Build> = BTreeMap::new();
+    let mut done = Vec::new();
+    for r in recs {
+        let lsn = r.hdr.lsn;
+        for op in ops(&r.data).take(r.hdr.num_logops as usize) {
+            let op = op?;
+            if op.flags & OP_UNMOUNT != 0 {
+                continue;
+            }
+            if op.flags & OP_START != 0 {
+                open.insert(op.tid, Build { start_lsn: lsn, regions: Vec::new(), cont: None });
+                continue;
+            }
+            let b = open.get_mut(&op.tid).ok_or(LogError::Corrupt("op without start"))?;
+            if op.flags & OP_COMMIT != 0 {
+                let b = open.remove(&op.tid).unwrap();
+                done.push(finish(op.tid, b, lsn)?);
+                continue;
+            }
+            // Regions may be continued into the next record (CONTINUE / WAS_CONT).
+            let mut piece = b.cont.take().unwrap_or_default();
+            piece.extend_from_slice(op.data);
+            if op.flags & OP_CONTINUE != 0 {
+                b.cont = Some(piece);
+            } else {
+                b.regions.push(piece);
+            }
+        }
+    }
+    Ok(done)
+}
+
+fn finish(tid: u32, b: Build, commit_lsn: u64) -> Result<Trans> {
+    let mut it = b.regions.into_iter();
+    let th = it.next().ok_or(LogError::Corrupt("empty transaction"))?;
+    if th.len() < 16 || rd32(&th, 0) != TRANS_MAGIC {
+        return Err(LogError::Corrupt("transaction header"));
+    }
+    let regions: Vec<Vec<u8>> = it.collect();
+    if regions.len() as u32 != rd32(&th, 12) {
+        return Err(LogError::Corrupt("transaction item count"));
+    }
+    Ok(Trans {
+        tid,
+        ttype: rd32(&th, 4),
+        num_items: rd32(&th, 12),
+        start_lsn: b.start_lsn,
+        commit_lsn,
+        regions,
+    })
+}

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# mkimg.sh xs|xm|xl [OUT]  -- make a sparse XFS image with /data's exact feature set.
+#   xs  1 GiB,   agcount 4,  default log      (fast unit tests)
+#   xm  32 GiB,  agcount 32, log 177410 blks  (full-fidelity geometry)
+#   xl  1.4 TiB, /data geometry (agsize 11354248, 363335936 blks), sparse
+. "$(dirname "$0")/lib.sh"
+kind="${1:?usage: mkimg.sh xs|xm|xl [OUT]}"
+out="${2:-$XFS_IMG_DIR/$kind.img}"
+mkdir -p "$(dirname "$out")"
+case "$out" in /dev/*) xfs_die "refusing device path";; esac
+feat=(-m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0
+      -i sparse=1,nrext64=1,exchange=1 -n parent=1,ftype=1)
+rm -f "$out"
+case "$kind" in
+  xs) truncate -s 1G "$out"; geo=(-d agcount=4);;
+  xm) truncate -s 32G "$out"; geo=(-d agcount=32 -l size=177410b);;
+  xl) truncate -s $((363335936*4096)) "$out"
+      geo=(-d agsize=11354248b -l size=177410b);;
+  *) xfs_die "unknown kind $kind";;
+esac
+mkfs.xfs -q -f "${feat[@]}" "${geo[@]}" "$out" || xfs_die "mkfs failed"
+xfs_check_version "$out" || { rm -f "$out"; xfs_die "image rejected: version string differs from /data"; }
+echo "$out"

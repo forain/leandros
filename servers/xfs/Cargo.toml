@@ -1,0 +1,21 @@
+# Read-only XFS filesystem server (lane xfsrosrv). The server has no write path: it links the
+# read-only `xfs-core` parsers, reads the disk through `drivers::blkdev::raw_read` only, and the
+# mount fences the device against writes from everyone else (`drivers::blkdev::fence_ro`).
+[package]
+name = "xfs-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ipc        = { path = "../../ipc" }
+sched      = { path = "../../sched" }
+mm         = { path = "../../mm" }
+drivers    = { path = "../../drivers" }
+spin       = "0.9"
+vfs-server = { path = "../vfs" }
+xattr      = { path = "../xattr" }
+xfs-core   = { path = "../../lib/xfs-core" }
+xfs-log    = { path = "../../lib/xfs-log" }
