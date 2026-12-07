@@ -1,0 +1,281 @@
+//! oomtest -- memory exhaustion must never take the kernel down (lane procmem).
+//!
+//! Run in a small guest (1-2 GiB). Each hostile case runs in a forked
+//! supervisor so the OOM killer may take it (or anything it forked) without
+//! ending the test:
+//!
+//!   meas2     -- the same after a process churned 1500 threads (fragmented VMAs)
+//!   meas      -- kernel memory per idle forked process (free_pages delta over
+//!                300 sleeping children) and the top allocation sites
+//!   forkbomb  -- fork sleeping children until fork fails (cap 20000)
+//!   hog       -- mmap + touch anonymous memory until killed or ENOMEM
+//!   threads   -- spawn parked threads until spawn fails (cap 40000)
+//!   after     -- init alive, a command still runs, memory came back
+//!
+//! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
+//! SIGSEGV, never a hang) and the system carries on. A kernel panic ends the
+//! boot, which the harness sees as a missing `OOMTEST:` verdict.
+//!
+//! Prints `<case>: PASS|FAIL ...` and `OOMTEST: PASS` or `OOMTEST: FAIL n`.
+//! usage: oomtest [case]    (default: all cases)
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+extern "C" {
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn _exit(code: i32) -> !;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn __errno_location() -> *mut i32;
+}
+
+const ENOMEM: i32 = 12;
+const EAGAIN: i32 = 11;
+const SIGKILL: i32 = 9;
+const SIGSEGV: i32 = 11;
+const FORK_CAP: usize = 20000;
+const THREAD_CAP: usize = 40000;
+const MEAS_PROCS: usize = 300;
+/// Pass ceiling for one idle forked process, in KiB of kernel memory (lane
+/// procmem: it was ~2.5 MiB before the kernel stack went lazy).
+const MAX_PROC_KIB: i64 = 1024;
+
+fn errno() -> i32 { unsafe { *__errno_location() } }
+fn pass(c: &str, m: String) -> u32 { println!("{c}: PASS {m}"); 0 }
+fn fail(c: &str, m: String) -> u32 { println!("{c}: FAIL {m}"); 1 }
+
+/// `/proc/kmemstat`: (free_pages, total_pages, sites, counters).
+struct Kmem { heap: HashMap<i64, i64>, free: i64, total: i64, sites: HashMap<String, i64>, ctr: HashMap<String, i64> }
+fn kmem() -> Kmem {
+    let s = std::fs::read_to_string("/proc/kmemstat").unwrap_or_default();
+    let mut k = Kmem { heap: HashMap::new(), free: 0, total: 0, sites: HashMap::new(), ctr: HashMap::new() };
+    for l in s.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        match f.as_slice() {
+            ["free_pages", v] => k.free = v.parse().unwrap_or(0),
+            ["total_pages", v] => k.total = v.parse().unwrap_or(0),
+            ["heap", sz, n] => { k.heap.insert(sz.parse().unwrap_or(0), n.parse().unwrap_or(0)); }
+            ["site", n, live, _] => { k.sites.insert(n.to_string(), live.parse().unwrap_or(0)); }
+            [n, v] if n.starts_with("oom_") || n.starts_with("fork_nomem") => { k.ctr.insert(n.to_string(), v.parse().unwrap_or(0)); }
+            _ => {}
+        }
+    }
+    k
+}
+fn meminfo(key: &str) -> i64 {
+    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1)
+}
+
+/// Fork a child that blocks reading `rfd` until its write end closes.
+fn sleeper(rfd: i32, wfd: i32) -> i32 {
+    let p = unsafe { fork() };
+    if p == 0 {
+        unsafe {
+            close(wfd);
+            let mut b = 0u8;
+            while read(rfd, &mut b, 1) > 0 {}
+            _exit(0);
+        }
+    }
+    p
+}
+
+fn reap(pid: i32) -> i32 {
+    let mut st = 0;
+    loop {
+        let r = unsafe { waitpid(pid, &mut st, 0) };
+        if r == pid { return st; }
+        if r < 0 && errno() != 4 { return -1; }
+    }
+}
+fn signaled(st: i32) -> Option<i32> { if st >= 0 && (st & 0x7f) != 0 && (st & 0x7f) != 0x7f { Some(st & 0x7f) } else { None } }
+
+/// Run `f` in a supervisor child; it reports `(count, errno)` through a pipe
+/// and exits 0. Returns (wait status, count, errno, seconds).
+fn supervised(f: impl FnOnce() -> (usize, i32)) -> (i32, usize, i32, f32) {
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    let t0 = Instant::now();
+    let p = unsafe { fork() };
+    if p == 0 {
+        unsafe { close(fds[0]); }
+        let (n, e) = f();
+        let s = format!("{n} {e}");
+        unsafe { write(fds[1], s.as_ptr(), s.len()); _exit(0); }
+    }
+    unsafe { close(fds[1]); }
+    let st = reap(p);
+    let mut buf = [0u8; 64];
+    let n = unsafe { read(fds[0], buf.as_mut_ptr(), 64) };
+    unsafe { close(fds[0]); }
+    let txt = String::from_utf8_lossy(&buf[..n.max(0) as usize]).to_string();
+    let mut it = txt.split_whitespace();
+    let cnt = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let er = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    (st, cnt, er, t0.elapsed().as_secs_f32())
+}
+
+fn verdict(name: &str, st: i32, cnt: usize, er: i32, secs: f32, what: &str) -> u32 {
+    let k = kmem();
+    let oomk = k.ctr.get("oom_kills").copied().unwrap_or(-1);
+    let m = format!("{what}={cnt} errno={er} status={st:#x} oom_kills={oomk} {secs:.1}s");
+    match signaled(st) {
+        Some(SIGKILL) => pass(name, format!("{m} (killed)")),
+        Some(SIGSEGV) => fail(name, format!("{m} (SIGSEGV, not an OOM kill)")),
+        Some(s) => fail(name, format!("{m} (signal {s})")),
+        None if st == 0 && (er == ENOMEM || er == EAGAIN) => pass(name, format!("{m} (refused)")),
+        None if st == 0 && er == 0 => fail(name, format!("{m} (hit the cap without ever failing)")),
+        None => fail(name, format!("{m} (bad exit)")),
+    }
+}
+
+fn churn_threads(n: usize) {
+    let gate = Arc::new(std::sync::Mutex::new(false));
+    let cv = Arc::new(std::sync::Condvar::new());
+    let mut hs = Vec::new();
+    for _ in 0..n {
+        let (g, c) = (gate.clone(), cv.clone());
+        match thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+            let mut open = g.lock().unwrap();
+            while !*open { open = c.wait(open).unwrap(); }
+        }) { Ok(h) => hs.push(h), Err(_) => break }
+    }
+    *gate.lock().unwrap() = true;
+    cv.notify_all();
+    for h in hs { let _ = h.join(); }
+}
+
+fn case_meas(name: &str) -> u32 {
+    let mut fds = [0i32; 2];
+    unsafe { pipe(fds.as_mut_ptr()); }
+    std::thread::sleep(Duration::from_millis(300));
+    let a = kmem();
+    let mut pids = Vec::new();
+    for _ in 0..MEAS_PROCS {
+        let p = sleeper(fds[0], fds[1]);
+        if p <= 0 { break; }
+        pids.push(p);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let b = kmem();
+    let n = pids.len().max(1) as i64;
+    let per_kib = (a.free - b.free) * 4 / n;
+    let mut d: Vec<(i64, String)> = b.sites.iter()
+        .map(|(k, v)| (v - a.sites.get(k).copied().unwrap_or(0), k.clone())).filter(|x| x.0 > 0).collect();
+    d.sort_by(|x, y| y.0.cmp(&x.0));
+    for (pages, site) in d.iter().take(8) {
+        println!("  site {site}: {} B/proc", pages * 4096 / n);
+    }
+    for (sz, cnt) in &b.heap {
+        let d = cnt - a.heap.get(sz).copied().unwrap_or(0);
+        if *sz >= 65536 && d > 0 { println!("  heap objs of {sz} B: +{d}"); }
+    }
+    println!("  MemFree {} kB MemAvailable {} kB", meminfo("MemFree:"), meminfo("MemAvailable:"));
+    unsafe { close(fds[1]); close(fds[0]); }
+    for &p in &pids { reap(p); }
+    let m = format!("procs={} per_proc_kib={per_kib}", pids.len());
+    if pids.len() == MEAS_PROCS && per_kib <= MAX_PROC_KIB { pass(name, m) } else { fail(name, m) }
+}
+
+fn case_forkbomb() -> u32 {
+    let (st, cnt, er, secs) = supervised(|| {
+        let mut fds = [0i32; 2];
+        unsafe { pipe(fds.as_mut_ptr()); }
+        let mut pids = Vec::new();
+        let mut e = 0;
+        while pids.len() < FORK_CAP {
+            let p = sleeper(fds[0], fds[1]);
+            if p < 0 { e = errno(); break; }
+            pids.push(p);
+        }
+        let n = pids.len();
+        unsafe { close(fds[1]); close(fds[0]); }
+        for &p in &pids { reap(p); }
+        (n, e)
+    });
+    verdict("forkbomb", st, cnt, er, secs, "forked")
+}
+
+fn case_hog() -> u32 {
+    let (st, cnt, er, secs) = supervised(|| {
+        const CHUNK: usize = 1 << 20;
+        let mut n = 0usize;
+        loop {
+            let p = unsafe { mmap(std::ptr::null_mut(), CHUNK, 3, 0x22, -1, 0) };
+            if p as isize == -1 { return (n, errno()); }
+            let mut o = 0;
+            while o < CHUNK { unsafe { *p.add(o) = 1; } o += 4096; }
+            n += 1;
+            if n > 64 * 1024 { return (n, 0); }
+        }
+    });
+    verdict("hog", st, cnt, er, secs, "MiB")
+}
+
+fn case_threads() -> u32 {
+    let (st, cnt, er, secs) = supervised(|| {
+        let gate = Arc::new(std::sync::Mutex::new(false));
+        let cv = Arc::new(std::sync::Condvar::new());
+        let mut hs = Vec::new();
+        let mut e = 0;
+        while hs.len() < THREAD_CAP {
+            let (g, c) = (gate.clone(), cv.clone());
+            match thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+                let mut open = g.lock().unwrap();
+                while !*open { open = c.wait(open).unwrap(); }
+            }) {
+                Ok(h) => hs.push(h),
+                Err(x) => { e = x.raw_os_error().unwrap_or(-1); break; }
+            }
+        }
+        let n = hs.len();
+        *gate.lock().unwrap() = true;
+        cv.notify_all();
+        for h in hs { let _ = h.join(); }
+        (n, e)
+    });
+    verdict("threads", st, cnt, er, secs, "threads")
+}
+
+fn case_after(base_free: i64) -> u32 {
+    std::thread::sleep(Duration::from_secs(3));
+    let mut bad = Vec::new();
+    if unsafe { kill(1, 0) } != 0 { bad.push("init gone".to_string()); }
+    match std::process::Command::new("/bin/echo").arg("alive").output() {
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"alive") => {}
+        r => bad.push(format!("echo: {:?}", r.map(|o| o.status))),
+    }
+    let k = kmem();
+    // within 2 % of RAM (+16 MiB) of where we started: nothing leaked
+    let slack = k.total / 50 + 4096;
+    let lost = base_free - k.free;
+    if lost > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", lost * 4, slack * 4)); }
+    let m = format!("free_pages {} -> {} oom_kills={:?} {}", base_free, k.free, k.ctr.get("oom_kills"), bad.join("; "));
+    if bad.is_empty() { pass("after", m) } else { fail("after", m) }
+}
+
+fn main() {
+    let want = std::env::args().nth(1);
+    let on = |c: &str| want.as_deref().map_or(true, |w| w == c);
+    let k = kmem();
+    println!("oomtest: total {} MiB, free {} MiB", k.total * 4 / 1024, k.free * 4 / 1024);
+    let mut f = 0;
+    if on("meas") { f += case_meas("meas"); }
+    // the taskmax shape: fork from a process that has churned thousands of threads
+    if on("meas2") { churn_threads(1500); f += case_meas("meas2"); }
+    if on("forkbomb") { f += case_forkbomb(); }
+    if on("hog") { f += case_hog(); }
+    if on("threads") { f += case_threads(); }
+    if on("after") || want.is_none() { f += case_after(k.free); }
+    if f == 0 { println!("OOMTEST: PASS"); } else { println!("OOMTEST: FAIL {f}"); }
+    std::process::exit(f as i32);
+}

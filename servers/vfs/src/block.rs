@@ -43,11 +43,15 @@ use super::*;
 
 /// Registry capacity: up to 32 virtio disks + 8 loop devices + partitions
 /// (the kernel-scanned ones, a hot-plugged USB disk's, and BLKPG-added ones).
-pub const MAX_BDEV: usize = 96;
+pub const MAX_BDEV: usize = 512;
 /// Loop devices created at boot. Linux's `max_loop` default is 8 and every
 /// node exists whether or not a backing file is attached, which is precisely
 /// the contract `LOOP_CTL_GET_FREE` + `open("/dev/loopN")` relies on.
-pub const MAX_LOOPS: usize = 8;
+pub const BOOT_LOOPS: usize = 8;
+/// Highest loop device count (indices 0..MAX_LOOPS). Beyond the boot set
+/// nodes are created on demand by `LOOP_CTL_ADD` / `LOOP_CTL_GET_FREE` and
+/// removed by `LOOP_CTL_REMOVE`, as Linux's loop-control does (lane taskmax).
+pub const MAX_LOOPS: usize = 256;
 /// Longest device name we store inline (`loop0p15` is 8).
 pub const NAME_MAX: usize = 16;
 
@@ -198,7 +202,7 @@ enum Backing {
     /// Loop device `n` (bound or not — the node always exists).
     Loop(u8),
     /// Partition `pno` of registry slot `parent`.
-    Part { parent: u8, pno: u32 },
+    Part { parent: u16, pno: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -290,28 +294,47 @@ pub fn init(disk_ops: &'static DiskOps) {
                    core::sync::atomic::Ordering::Release);
     let mut b = BDEVS.lock();
     sync_disks(&mut b);
-    for l in 0..MAX_LOOPS {
-        let mut name = [0u8; NAME_MAX];
-        name[..4].copy_from_slice(b"loop");
-        name[4] = b'0' + l as u8;
-        let slot = match free_slot(&b) { Some(s) => s, None => break };
-        b[slot] = BDev {
-            in_use: true,
-            name,
-            nlen: 5,
-            backing: Backing::Loop(l as u8),
-            start: 0,
-            size: 0, // unbound: Linux reports 0 sectors, and so do we
-            lbs: 512,
-            major: 7,
-            minor: l as u32,
-            removable: false,
-            ro: false,
-            special: false,
-            private: false,
-            ident: None,
-        };
+    for l in 0..BOOT_LOOPS { if !add_loop_node(&mut b, l) { break; } }
+}
+
+/// Create the registry node of loop device `l` (false: registry full). The
+/// node of an index that already exists is left alone (true).
+fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
+    if b.iter().any(|e| e.in_use && matches!(e.backing, Backing::Loop(n) if n as usize == l)) { return true; }
+    let mut name = [0u8; NAME_MAX];
+    name[..4].copy_from_slice(b"loop");
+    let mut digits = [0u8; 3];
+    let mut nd = 0;
+    let mut v = l;
+    loop { digits[nd] = b'0' + (v % 10) as u8; nd += 1; v /= 10; if v == 0 { break; } }
+    for k in 0..nd { name[4 + k] = digits[nd - 1 - k]; }
+    let slot = match free_slot(b) { Some(s) => s, None => return false };
+    b[slot] = BDev {
+        in_use: true,
+        name,
+        nlen: (4 + nd) as u8,
+        backing: Backing::Loop(l as u8),
+        start: 0,
+        size: 0, // unbound: Linux reports 0 sectors, and so do we
+        lbs: 512,
+        major: 7,
+        minor: l as u32,
+        removable: false,
+        ro: false,
+        special: false,
+        private: false,
+        ident: None,
+    };
+    true
+}
+
+/// Drop the node of an unbound loop device and its partition nodes.
+fn remove_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) {
+    let Some(slot) = b.iter().position(|e| e.in_use && matches!(e.backing, Backing::Loop(n) if n as usize == l)) else { return };
+    for e in b.iter_mut() {
+        if e.in_use && matches!(e.backing, Backing::Part { parent, .. } if parent as usize == slot) { e.in_use = false; }
     }
+    b[slot].in_use = false;
 }
 
 /// Mirror backend entries registered since the last call (boot disks on the
@@ -383,12 +406,12 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
                 // A BLKPG/BLKRRPART node already made for this partition
                 // (the registry entry follows it) is not mirrored twice.
                 .filter(|&ps| !b.iter().any(|e| e.in_use
-                    && e.backing == (Backing::Part { parent: ps as u8, pno: d.pno })))
+                    && e.backing == (Backing::Part { parent: ps as u16, pno: d.pno })))
                 .map(|ps| BDev {
                     in_use: true,
                     name: d.name,
                     nlen: d.nlen,
-                    backing: Backing::Part { parent: ps as u8, pno: d.pno },
+                    backing: Backing::Part { parent: ps as u16, pno: d.pno },
                     start: d.start,
                     size: d.bytes,
                     lbs: d.lbs,
@@ -842,7 +865,7 @@ pub fn sd_policy_text() -> alloc::string::String {
     let b = BDEVS.lock();
     for e in b.iter().filter(|e| e.in_use && e.nlen >= 7 && &e.name[..7] == b"mmcblk0") {
         let name = core::str::from_utf8(&e.name[..e.nlen as usize]).unwrap_or("?");
-        let disk = match e.backing { Backing::Disk(i) => Some((i, e.start)), Backing::Part { parent, .. } => Some((parent, e.start)), _ => None };
+        let disk = match e.backing { Backing::Disk(i) => Some((i, e.start)), Backing::Part { parent, .. } => Some((parent as u8, e.start)), _ => None };
         let busy = disk.and_then(|(i, st)| ops().and_then(|o| (o.busy)(i as usize)).map(|(bs, bl)| (st, bs, bl)))
             .map_or(false, |(st, bs, bl)| st < bs.saturating_add(bl) && bs < st + e.size);
         // Every policy that applies, '+'-joined: a read-only node that overlaps
@@ -1596,24 +1619,35 @@ pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
 fn loop_control_ioctl(cmd: usize, arg: usize) -> isize {
     match cmd {
         LOOP_CTL_GET_FREE => {
+            let mut b = BDEVS.lock();
             let l = LOOPS.lock();
-            match l.iter().position(|s| !s.bound) {
-                Some(n) => n as isize,
-                None => -24, // EMFILE — every loop device is in use
+            // An existing unbound node first, else create the next index.
+            for n in 0..MAX_LOOPS {
+                let exists = b.iter().any(|e| e.in_use && matches!(e.backing, Backing::Loop(x) if x as usize == n));
+                if exists && !l[n].bound { return n as isize; }
+                if !exists {
+                    return if add_loop_node(&mut b, n) { n as isize } else { -28 };
+                }
             }
+            -24 // EMFILE
         }
-        // The node set is fixed at boot (see MAX_LOOPS), so "add" succeeds for
-        // an index that already exists and "remove" for a free one; both are
-        // what Linux reports when the state already matches the request.
+        // Linux: ADD with an index that exists is EEXIST; REMOVE of a bound
+        // device is EBUSY. Existing boot nodes are reported as before (success
+        // for ADD of an unbound node) so old callers keep working.
         LOOP_CTL_ADD => {
             let n = arg as i64;
             if n < 0 || n as usize >= MAX_LOOPS { return -22; }
-            if LOOPS.lock()[n as usize].bound { -16 } else { n as isize } // EBUSY
+            if LOOPS.lock()[n as usize].bound { return -16; } // EBUSY
+            if add_loop_node(&mut BDEVS.lock(), n as usize) { n as isize } else { -28 }
         }
         LOOP_CTL_REMOVE => {
             let n = arg as i64;
             if n < 0 || n as usize >= MAX_LOOPS { return -22; }
-            if LOOPS.lock()[n as usize].bound { -16 } else { n as isize }
+            if LOOPS.lock()[n as usize].bound { return -16; }
+            // The boot set stays (Linux max_loop devices cannot be removed
+            // while open; keeping them is the safe reading).
+            if (n as usize) >= BOOT_LOOPS { remove_loop_node(&mut BDEVS.lock(), n as usize); }
+            n as isize
         }
         _ => ENOTTY,
     }
@@ -1942,7 +1976,7 @@ fn add_partition(dev: u16, pno: u32, start: i64, length: i64) -> isize {
         in_use: true,
         name,
         nlen: nlen as u8,
-        backing: Backing::Part { parent: dev as u8, pno },
+        backing: Backing::Part { parent: dev as u16, pno },
         start,
         size: length,
         lbs,

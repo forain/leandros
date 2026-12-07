@@ -28,9 +28,9 @@
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::MAX_CPUS;
 
-static SEG_START: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static SC_ACC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static SEG_START: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static SC_ACC: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static PENDING: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
 /// Wall-clock entry time of the syscall the CPU is servicing.
 static SC_T0: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -92,6 +92,7 @@ pub(crate) fn exit(cpu: usize, tgid: u32, nr: u32, ret: isize) {
     if !CENSUS.load(Relaxed) { return; }
     let total = SC_ACC[cpu].load(Relaxed) + seg;
     let wall = t.saturating_sub(SC_T0[cpu].load(Relaxed)).max(total);
+    if crate::prof::on() { crate::prof::sys(nr & 0xffff, total); }
     record(tgid, nr & 0xffff, total, wall, ret == 0);
     let sub = nr >> 16;
     if sub != 0 { record(tgid, NR_SUB_BASE | (sub & 0xfff), total, wall, ret == 0); }

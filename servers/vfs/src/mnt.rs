@@ -1218,7 +1218,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Upper bound on alias mounts (one jail typically needs three or four).
-pub const MAX_ALIASES: usize = 64;
+pub const MAX_ALIASES: usize = 100_000; // Linux fs.mount-max (lane taskmax; was 64)
 
 pub struct Alias {
     /// Host-absolute mount point, normalised, no trailing slash.
