@@ -282,7 +282,10 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         let mut buf = self.read(b.blkno, b.len)?;
         if b.flags & BLF_INODE_BUF == 0 {
             if let Some(bl) = block_lsn(&buf) {
-                if bl >= lsn {
+                // derived: a block whose LSN field is all ones (remote attribute value blocks are
+                // written outside the log and carry no LSN) never wins the comparison: Linux replays
+                // over it (xd2-1: a leaf block replayed over a stale remote-value block).
+                if bl != u64::MAX && bl >= lsn {
                     self.stats.bufs_skipped_lsn += 1;
                     return Ok(());
                 }

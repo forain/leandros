@@ -233,6 +233,23 @@ static int autodetect(const char *image, char *dev, char *mdev) {
 	if (!mdev[0]) return 0;
 	size_t n; char *u = find_section(mdev, image, "uuid", &n);
 	if (!u) return 0;
+	/* XFSRO_NTH=k: images made from one base share a uuid; take the k-th XFS disk in device order
+	 * (the host script attaches them in the same order) instead of matching the uuid. */
+	const char *nth = getenv("XFSRO_NTH");
+	if (nth) {
+		int want = atoi(nth), seen = 0;
+		for (char c = 'a'; c <= 'z'; c++) {
+			char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
+			int fd = open(p, O_RDONLY);
+			if (fd < 0) continue;
+			uint8_t b[512];
+			if (pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && !memcmp(b, "XFSB", 4)) {
+				if (seen++ == want) { strcpy(dev, p); close(fd); return 1; }
+			}
+			close(fd);
+		}
+		return 0;
+	}
 	for (char c = 'a'; c <= 'z'; c++) {
 		char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
 		int fd = open(p, O_RDONLY);

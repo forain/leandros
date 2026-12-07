@@ -189,3 +189,24 @@ whether a device has a volatile cache at all.
   (`rm_startblock > bno || ...` corruption, mount refused). Their map/unmap runs directly in the allocating / EFI-logging
   transaction. Attr-fork and unwritten flags survive the RUI round trip (checked by `flags`).
 - `xfsalloc rmaps IMG [replay [AG]]` lists the rmap records (our replay applied with `replay`).
+
+## Read-only recovery of dirty logs (lane xfsrecov, gate G2, `servers/xfs`)
+
+`servers/xfs` mounts a volume with a dirty log read-only by running `xfs_log::recover` (log
+pre-scan, pass 1 cancel table, pass 2 buffer/inode/icreate replay with the LSN rules) and laying
+the replayed 512-byte sectors over the device reads (`RoBlk` overlay; the superblock is gated again
+through it). The overlay lives in memory only: the log is read through the read-only device
+handle, the write fence goes up as before, nothing is ever flushed. Policy: `xfs.dirty=recover`
+(default) / `refuse` (EUCLEAN) / `norecovery` (also the mount option: the stale on-disk state).
+Unknown items, unknown `features_log_incompat` and damaged records refuse the mount (EUCLEAN).
+Unfinished EFI/RUI/CUI intents change no file, directory or xattr and are left (logged); unfinished
+BUI/ATTRI/XMI intents would show a half-done operation and refuse the mount until a writable mount
+exists to finish them. Unlinked-inode lists are not processed (those inodes are unreachable by name).
+
+- `recovimg.sh OUTDIR` makes the image set with Linux's recovered view of each as the oracle:
+  the factory's `xdirty-1..3`, `xcr-1..6` (lib/xfs-log writer crash images, dropped/torn writes),
+  `xd2-1..4` (dirty2.sh profiles). Images whose log is not dirty are dropped.
+- suite `xfsrecov` (`.claude/skills/run-leandros/xfsrecov.py`): all images as virtio disks, per
+  image `/bin/xfsrotest` (ro mount, full tree/hashes/xattrs/symlinks vs the oracle, write fence),
+  the guest console must show the in-memory replay line per image, and the host hash of every image
+  is unchanged afterwards. `XFSRO_NTH=k` selects the k-th XFS disk (the images share a uuid).
