@@ -11,7 +11,7 @@ Options:
   --virgl / --venus        same as --gpu virgl / --gpu venus
   --cmdline "ARGS"         boot a copy of the image with this kernel command line
                            (scripts/set-image-cmdline.sh; suite i915crtc2 = two-CRTC stub pipe; suite i915fake implies
-                           "i915.fake=2 i915.kms=1")
+                           "i915.fake=2 i915.kms=1"; suite amdfake implies "amdgpu.fake=1")
   --suite NAME             add a named list of commands (repeatable):
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
@@ -31,6 +31,7 @@ Options:
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
+                             mt7921sim host:mt7921simtest.py (private CONFIG_MT7921=m build, mt7921.sim=1: /proc/net/wifi chip/rev/fw/MAC line, clean shutdown, re-probe; x86_64, aarch64 build only)
                              nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
                              kmodbuild host:kmodbuildtest.py (every loadable module builds and links against the kernel export table)
                              failevid  host:failevidtest.py (failing suites leave <out>/fail/<NN>-<name>/ evidence)
@@ -627,6 +628,8 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
+    "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
     "harness": ["host:harnesstest.py"],
     "failevid": ["host:failevidtest.py"],
@@ -778,6 +781,9 @@ SUITES = {
     # path Mesa iris takes on the laptop: catches a DRM-layer change that
     # breaks i915 ioctl argument access (lane irisseg).
     "i915fake": ["/bin/i915test"],
+    # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
+    # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
+    "amdfake": ["/bin/amdfaketest"],
     # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
     # atomic/legacy round trips (lane vrrcore).
     "vrr": ["/bin/drmsmoke --vrr"],
@@ -796,6 +802,8 @@ SUITES = {
     # every fence for i915.fake_exec_ms (lane i915infence).
     "i915infence": ["/bin/i915test infence"],
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
+    # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
+    "drmfmts": ["/bin/drmsmoke --fmts"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
     "vdec": ["/bin/vdectest", "/bin/camtest --probe"],
     # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
@@ -826,7 +834,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):
@@ -1511,13 +1519,17 @@ def main(argv):
     if "nitrolevel" in suites:
         os.environ["LEANDROS_X86_KVM_LEVEL"] = "0xd"
     if "deadtimer" in suites and cmdline is None:
-        cmdline = "timer.dead_delay=1 timer.fixmask=7"
+        cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
+    if "drmfmts" in suites and cmdline is None:
+        cmdline = "drm.testfmts=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
+    if "amdfake" in suites and cmdline is None:
+        cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
     if "i915multi" in suites and cmdline is None:

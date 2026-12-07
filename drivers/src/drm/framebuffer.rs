@@ -73,6 +73,10 @@ pub struct DrmFramebuffer {
     /// guest pages and no virtio resource: it is presented and destroyed
     /// through the backend.
     pub ext_fb: u32,
+    /// DRM fourcc ADDFB2 created this framebuffer with, or 0 when not recorded
+    /// (legacy paths); a plane commit checks (fourcc, modifier) against the
+    /// plane's table when set (Linux `drm_plane_has_format`).
+    pub fourcc: u32,
 }
 
 impl DrmFramebuffer {
@@ -107,6 +111,7 @@ impl DrmFramebuffer {
             bo_obj: 0,
             owner: 0,
             ext_fb: 0,
+            fourcc: 0,
         }
     }
 
@@ -129,6 +134,7 @@ impl DrmFramebuffer {
             bo_obj: 0,
             owner: 0,
             ext_fb: 0,
+            fourcc: 0,
         }
     }
 

@@ -110,7 +110,7 @@ pub use crate::kdiag::{emit, emit_logonly, now_ns, delay_us};
 pub mod drm {
     pub use crate::drm_device_interface::{
         ext_event_complete, ext_event_stats, ext_present_stats, gpu_fence_irq_hint, proc_prime,
-        syncobj_exists, syncobj_in_fences, syncobj_install, wait_fences,
+        syncobj_create, syncobj_exists, syncobj_in_fences, syncobj_install, wait_fences,
     };
     pub use crate::drm_vblank::vblank_handle;
     pub use crate::drm_offset::{offset_for, release as offset_release};
