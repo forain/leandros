@@ -6,15 +6,21 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
+#[cfg(feature = "dbg")]
+extern crate std;
 
+pub mod defer;
 pub mod items;
 pub mod log;
 pub mod replay;
+pub mod space;
 pub mod write;
 
 pub use items::*;
 pub use log::*;
 pub use replay::*;
+pub use space::*;
+pub use defer::*;
 pub use write::*;
 
 use xfs_core::Error as CoreError;
@@ -39,6 +45,14 @@ pub enum LogError {
     UnknownLogIncompat(u32),
     /// The log is out of space for this reservation even after pushing the CIL and the AIL.
     LogFull,
+    /// A consistency check of the allocator's structures failed.
+    Check(alloc::string::String),
+    /// An allocation found no free space.
+    NoSpace,
+    /// The AG lock is held by another transaction (a sleeping lock would block here).
+    Busy,
+    /// A lock request out of AG order (it could deadlock).
+    LockOrder,
     /// The write side stopped after an error; nothing more is written (the log on disk stays
     /// recoverable).
     Shutdown(&'static str),

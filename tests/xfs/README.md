@@ -106,3 +106,46 @@ usb-storage has SYNCHRONIZE CACHE; SD (`sdhci::flush`) is a no-op that returns t
 `write_fua`/`write_preflush` (NVMe: FUA bit when ONCS/FUSES allow it, else write + flush; virtio:
 negotiate F_FLUSH and honour WCE; SD: a real cache flush or write-through), and a way to see
 whether a device has a volatile cache at all.
+
+## Allocator (lane xfsalloc, `lib/xfs-log/src/{space,defer}.rs`, `lib/xfs-core/src/allocfmt.rs`)
+- `Alloc { xl, tp }` works inside a log transaction: bnobt and cntbt (insert / delete / split / merge /
+  root growth and collapse, kept equal to each other), AGF counters (freeblks, longest, btreeblks =
+  non-root blocks of all three trees, rmap_blocks = every rmapbt block), the AGFL (refilled from free
+  space and trimmed, with hysteresis; every block moved to or from it keeps its OWN_AG rmap record),
+  rmapbt map / unmap with merge and split (overlapped-interval keys: low and high key per node entry,
+  keys carry no flag bits), `alloc_vextent` (preferred AG, trylock pass then ordered lock pass, quick
+  reject by AGF longest), exact / near / by-size choice.
+- Deferred operations (`Dfops`, `Alloc::finish`): EFI + RUI intents are logged in the caller's transaction, the
+  transaction rolls, the work (rmap first, then free space) and the EFD + RUD done items go into the
+  next one. Intent ids increase, so intents reach the log in creation order. An intent holds the AIL
+  tail until its done item is checkpointed. `buf_inval` logs cancel items for freed tree blocks;
+  `log_inode_fork` logs the data fork extent list (ILOG_DEXT) until the inode is home.
+- `lib/xfs-log/tests/alloc.rs` (needs `XFS_TEST_IMG`; works on xs and xa), `lib/xfs-core/tests/allocfmt.rs`.
+- `allocimg.sh`: the `xa` image: 512 MiB, **1 KiB blocks** (bnobt leaf 121 records, rmapbt leaf 40: a few hundred
+  extents split every tree), agcount 4, 240 empty files made through a loop mount of the image file.
+- `xfsalloc-test.sh [N] [JOBS] [SEED]` (also run at the end of `xfstrans-test.sh`, `XFSALLOC=0` skips): the
+  crash matrix over alloc/free workloads. The workload (`examples/xfsalloc.rs`) fills the files'
+  extent lists to 85 %, frees down to 40 % (every free leaves a hole: >100 free extents per AG,
+  trees reach level 2, the rmapbt level 3), mixes, then drains to 5 % (merges). Each operation is one
+  transaction: AG selection, free-space trees, the file's fork, intents; the rolled transaction does
+  the rmap and free-space work. Frees are whole, tail, or a hole in the middle. Per seed a crash after a
+  random journal event (volatile-cache model, mode 0/1/2; a quarter of the operations force the log
+  between intents and work, so crashes fall there), then
+  - ours: our replay gives the files' extent lists; linux: mount replays the log and finishes the
+    unfinished EFI/RUI, `xfs_repair -n` clean, extent lists equal the state after j commits, acked <= j <= total;
+  - ours == linux on the extent lists; our view of the Linux-recovered image (`xfsalloc freesp`: structural
+    checks, bnobt == cntbt, counters vs records, rmap vs AGFL/free space) equals `xfs_db agf` counters and
+    `xfs_db freesp -a N -s` (xfs_db counts each AGFL block as a free extent of 1 block: ours + flcount).
+  Scenarios: evenly spaced crash points of two seeds, `frag` (fill only: deepest trees at the crash), `tiny` (4096
+  log blocks: the AIL is pushed constantly). Clean-unmount seeds: Linux mounts without replay,
+  `xfs_repair -n` clean, freesp equal.
+- Crash model change this lane needed (`tests/common/sim.rs` `crash_image_unit`): writes outside the log tear in
+  units of one fs block, log writes per sector. A multi-sector btree block torn at a sector (new header
+  LSN, stale body) is skipped by LSN-based replay in Linux too; XFS assumes block-sized atomic writes.
+  `xfstrans-test.sh` keeps the per-sector model.
+- Findings fixed on the way (all were seen as Linux refusing a crash image or `xfs_repair -n` output):
+  `agf_btreeblks` counts the rmapbt's non-root blocks too; rmapbt node keys carry the file offset without
+  its flag bits; a freed extent must not be taken for the AGFL while its file mapping still exists
+  (unmap before free, in the work transaction and in the intents' log order); the AGFL window needs
+  hysteresis (tree levels flip at the leaf boundary).
+

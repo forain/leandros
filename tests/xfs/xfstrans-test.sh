@@ -10,6 +10,7 @@
 # log acknowledged is lost, nothing out of order), and our touched sectors equal Linux's.
 # Also: seeds with CLEAN=1 end in a clean unmount: Linux must mount without replay, repair -n clean.
 # Only image FILES made here are ever mounted (guarded). Images are deleted when a case passes.
+# Ends by running xfsalloc-test.sh (alloc/free workloads, lane xfsalloc) unless XFSALLOC=0.
 . "$(dirname "$0")/lib.sh"
 N="${1:-30}"; JOBS="${2:-4}"; BASE="${3:-1}"
 W="${XFS_WORK:-$XFS_IMG_DIR/xfstrans-work}"; mkdir -p "$W"
@@ -115,4 +116,7 @@ NS=$(wc -l < "$SC")
 xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
 echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
-! grep -q -E '^(FAIL|ERR)' "$OUT"
+rc=0; grep -q -E '^(FAIL|ERR)' "$OUT" && rc=1
+# lane xfsalloc: the same matrix over allocate/free workloads (own script, own work dir); XFSALLOC=0 skips
+if [ "${XFSALLOC:-1}" = 1 ]; then "$XFS_HERE/xfsalloc-test.sh" "${XFSALLOC_N:-24}" "$JOBS" "$BASE" || rc=1; fi
+exit $rc

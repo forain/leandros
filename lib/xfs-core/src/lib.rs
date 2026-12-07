@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod ag;
+pub mod allocfmt;
 pub mod attr;
 pub mod btree;
 pub mod crc;

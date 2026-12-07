@@ -86,6 +86,10 @@ pub enum Key {
     Buf(u64),
     /// Inode number.
     Inode(u64),
+    /// An intent item (EFI, RUI, ...) by its id: in the AIL until its done item is logged.
+    Intent(u64),
+    /// A done item naming the intent with this id: logged once, never in the AIL.
+    Done(u64),
 }
 
 struct Buf {
@@ -95,6 +99,9 @@ struct Buf {
     flags: u16,
     /// Dirty 128-byte chunks since the item entered the CIL.
     map: Vec<u32>,
+    /// Invalidated (block freed): the next checkpoint carries a cancel item and the buffer is
+    /// never written home.
+    cancelled: bool,
 }
 
 struct CilEntry {
@@ -112,7 +119,36 @@ pub struct Txn {
     /// Items this transaction holds (modified in core, not yet committed): the AIL must not
     /// write them home.
     held: BTreeSet<Key>,
+    /// Intent and done items (key, regions) to put into the CIL at commit.
+    raw: Vec<(Key, Vec<Vec<u8>>)>,
+    /// Inodes whose data fork (extent list) is logged too.
+    forks: BTreeSet<u64>,
+    /// Buffers freed by this transaction: logged as cancel items at commit.
+    invals: BTreeSet<u64>,
+    /// AGs whose AGF lock this transaction holds.
+    ag_locked: BTreeSet<u32>,
     done: bool,
+}
+
+impl Txn {
+    /// A transaction that holds nothing: the placeholder left behind while a transaction is rolled.
+    pub fn null() -> Txn {
+        Txn {
+            res_bb: 0,
+            bufs: BTreeMap::new(),
+            inodes: BTreeSet::new(),
+            held: BTreeSet::new(),
+            raw: Vec::new(),
+            forks: BTreeSet::new(),
+            invals: BTreeSet::new(),
+            ag_locked: BTreeSet::new(),
+            done: true,
+        }
+    }
+    /// AGs this transaction has locked.
+    pub fn locked_ags(&self) -> Vec<u32> {
+        self.ag_locked.iter().copied().collect()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -146,6 +182,11 @@ pub struct XLog<D: LogDev> {
     ail: BTreeMap<Key, u64>,
     /// Hold counts of items modified by open transactions.
     held: BTreeMap<Key, u32>,
+    /// Inodes whose data fork changed and is not home yet: every relog carries the extent list.
+    fork_dirty: BTreeSet<u64>,
+    intent_seq: u64,
+    /// AGF locks (agno): at most one open transaction holds an AG.
+    ag_locks: BTreeSet<u32>,
     bufs: BTreeMap<u64, Buf>,
     inodes: BTreeMap<u64, Vec<u8>>,
     rng: u64,
@@ -258,6 +299,9 @@ impl<D: LogDev> XLog<D> {
             cil_bytes: 0,
             ail: BTreeMap::new(),
             held: BTreeMap::new(),
+            intent_seq: 0,
+            ag_locks: BTreeSet::new(),
+            fork_dirty: BTreeSet::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
             rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
@@ -358,7 +402,10 @@ impl<D: LogDev> XLog<D> {
         for pass in 0..3 {
             if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
                 self.reserved_bb += need;
-                return Ok(Txn { res_bb: need, bufs: BTreeMap::new(), inodes: BTreeSet::new(), held: BTreeSet::new(), done: false });
+                let mut t = Txn::null();
+                t.res_bb = need;
+                t.done = false;
+                return Ok(t);
             }
             match pass {
                 0 => self.ail_push_all()?,
@@ -380,6 +427,9 @@ impl<D: LogDev> XLog<D> {
     }
 
     fn release(&mut self, tp: &mut Txn) {
+        for a in core::mem::take(&mut tp.ag_locked) {
+            self.ag_locks.remove(&a);
+        }
         for k in core::mem::take(&mut tp.held) {
             if let Some(n) = self.held.get_mut(&k) {
                 *n -= 1;
@@ -399,7 +449,7 @@ impl<D: LogDev> XLog<D> {
             self.io(r)?;
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
-            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words] });
+            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false });
         }
         let b = self.bufs.get_mut(&daddr).unwrap();
         if b.len_bb != len_bb {
@@ -414,7 +464,102 @@ impl<D: LogDev> XLog<D> {
     pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
         self.buf_load(daddr, len_bb, tag)?;
         self.hold(tp, Key::Buf(daddr));
+        let revived = {
+            let b = self.bufs.get_mut(&daddr).unwrap();
+            let was = b.cancelled;
+            b.cancelled = false;
+            was
+        };
+        if revived {
+            // A freed block taken into use again: log the whole block, so nothing older replays
+            // into it.
+            let n = self.bufs[&daddr].data.len();
+            tp.bufs.entry(daddr).or_default().push((0, n));
+        }
+        tp.invals.remove(&daddr);
         Ok(&mut self.bufs.get_mut(&daddr).unwrap().data[..])
+    }
+
+    /// Free the buffer at `daddr` (its block was freed): the transaction logs a cancel item, so
+    /// recovery skips every earlier logged change of the block, and the buffer is never written
+    /// home. The block's contents are dead; a later `buf_get` revives it with a full image.
+    pub fn buf_inval(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<()> {
+        self.buf_load(daddr, len_bb, tag)?;
+        self.hold(tp, Key::Buf(daddr));
+        tp.bufs.remove(&daddr);
+        tp.invals.insert(daddr);
+        Ok(())
+    }
+
+    /// Take the AGF lock of `agno` for `tp` without waiting: false when another transaction holds
+    /// it. Always succeeds when `tp` already holds it.
+    pub fn try_lock_ag(&mut self, tp: &mut Txn, agno: u32) -> bool {
+        if tp.ag_locked.contains(&agno) {
+            return true;
+        }
+        if self.ag_locks.contains(&agno) {
+            return false;
+        }
+        self.ag_locks.insert(agno);
+        tp.ag_locked.insert(agno);
+        true
+    }
+
+    /// Drop an AG lock `tp` holds early (the AG was not modified).
+    pub fn unlock_ag(&mut self, tp: &mut Txn, agno: u32) {
+        if tp.ag_locked.remove(&agno) {
+            self.ag_locks.remove(&agno);
+        }
+    }
+
+    /// Lock an AG in lock order: a transaction never takes a lower AG than one it holds (it would
+    /// have to wait, and two transactions doing so deadlock). `Busy` means "would block".
+    pub fn lock_ag(&mut self, tp: &mut Txn, agno: u32) -> Result<()> {
+        if tp.ag_locked.contains(&agno) {
+            return Ok(());
+        }
+        if tp.ag_locked.iter().any(|a| *a > agno) {
+            return Err(LogError::LockOrder);
+        }
+        if !self.try_lock_ag(tp, agno) {
+            return Err(LogError::Busy);
+        }
+        Ok(())
+    }
+
+    /// Log an intent or done item: `regions` start with its format region. Intents stay in the
+    /// AIL until the done item with the same id is logged.
+    pub fn log_raw(&mut self, tp: &mut Txn, key: Key, regions: Vec<Vec<u8>>) {
+        tp.raw.push((key, regions));
+    }
+
+    /// A fresh id for an intent item.
+    pub fn new_intent_id(&mut self) -> u64 {
+        // Increasing: the CIL orders items by key, so intents reach the log, and recovery meets
+        // them, in the order they were created (a base from the rng keeps ids of different mounts
+        // apart).
+        if self.intent_seq == 0 {
+            self.intent_seq = ((self.next_rand() as u64) << 24) | 1;
+        }
+        self.intent_seq += 1;
+        self.intent_seq
+    }
+
+    /// Read `buf` at `daddr` as the buffer cache sees it (uncommitted and unpushed changes
+    /// included), falling back to the device for blocks not cached.
+    pub fn read_cached(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        self.dev.read(daddr, buf)?;
+        for (i, c) in buf.chunks_mut(BB).enumerate() {
+            let s = daddr + i as u64;
+            if let Some((d, b)) = self.bufs.range(..=s).next_back() {
+                let end = *d + b.len_bb as u64;
+                if s < end {
+                    let o = (s - *d) as usize * BB;
+                    c.copy_from_slice(&b.data[o..o + c.len()]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Record that `off..off+len` of the buffer was modified by `tp`.
@@ -458,6 +603,17 @@ impl<D: LogDev> XLog<D> {
         }
         self.hold(tp, Key::Inode(ino));
         Ok(&mut self.inodes.get_mut(&ino).unwrap()[..])
+    }
+
+    /// Like `log_inode`, and also log the data fork's extent list (format must be extents).
+    pub fn log_inode_fork(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
+        self.log_inode(tp, ino)?;
+        if self.inodes[&ino][5] != 2 {
+            return Err(LogError::Unsupported("fork logging needs the extents format"));
+        }
+        tp.forks.insert(ino);
+        self.fork_dirty.insert(ino);
+        Ok(())
     }
 
     pub fn log_inode(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
@@ -508,7 +664,25 @@ impl<D: LogDev> XLog<D> {
         CilEntry { regions, bytes }
     }
 
-    fn format_inode(&self, ino: u64) -> CilEntry {
+    /// Cancel item of a freed buffer: the format region with BLF_CANCEL and an empty dirty map.
+    fn format_cancel(&mut self, daddr: u64) -> CilEntry {
+        let b = self.bufs.get_mut(&daddr).unwrap();
+        b.cancelled = true;
+        b.map.iter_mut().for_each(|w| *w = 0);
+        let mut f = Vec::with_capacity(20 + 4 * b.map.len());
+        f.extend_from_slice(&LI_BUF.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&(b.flags | BLF_CANCEL).to_le_bytes());
+        f.extend_from_slice(&(b.len_bb as u16).to_le_bytes());
+        f.extend_from_slice(&daddr.to_le_bytes());
+        f.extend_from_slice(&(b.map.len() as u32).to_le_bytes());
+        for w in &b.map {
+            f.extend_from_slice(&w.to_le_bytes());
+        }
+        CilEntry { bytes: f.len(), regions: vec![f] }
+    }
+
+    fn format_inode(&self, ino: u64, fork: bool) -> CilEntry {
         let (daddr, len, off) = self.inode_cluster(ino);
         let mut f = vec![0u8; 56];
         f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
@@ -519,7 +693,17 @@ impl<D: LogDev> XLog<D> {
         f[48..52].copy_from_slice(&len.to_le_bytes());
         f[52..56].copy_from_slice(&off.to_le_bytes());
         let mut core = vec![0u8; DINODE_CORE_SIZE];
-        disk_core_to_log(&self.inodes[&ino], &mut core);
+        let ip = &self.inodes[&ino];
+        disk_core_to_log(ip, &mut core);
+        let nr64 = be64(ip, 120) & xfs_core::inode::DIFLAG2_NREXT64 != 0;
+        let n = if nr64 { be64(ip, 24) } else { be32(ip, 76) as u64 } as usize;
+        if fork && n > 0 {
+            let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec();
+            f[2..4].copy_from_slice(&3u16.to_le_bytes());
+            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DEXT).to_le_bytes());
+            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
+            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+        }
         CilEntry { bytes: f.len() + core.len(), regions: vec![f, core] }
     }
 
@@ -547,9 +731,17 @@ impl<D: LogDev> XLog<D> {
             let e = self.format_buf(daddr);
             self.cil_put(Key::Buf(daddr), e);
         }
+        for daddr in core::mem::take(&mut tp.invals) {
+            let e = self.format_cancel(daddr);
+            self.cil_put(Key::Buf(daddr), e);
+        }
         for ino in core::mem::take(&mut tp.inodes) {
-            let e = self.format_inode(ino);
+            let e = self.format_inode(ino, self.fork_dirty.contains(&ino));
             self.cil_put(Key::Inode(ino), e);
+        }
+        for (k, regions) in core::mem::take(&mut tp.raw) {
+            let bytes = regions.iter().map(|r| r.len()).sum();
+            self.cil_put(k, CilEntry { regions, bytes });
         }
         self.release(&mut tp);
         self.stats.commits += 1;
@@ -564,7 +756,7 @@ impl<D: LogDev> XLog<D> {
         tp.done = true;
         self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
         self.release(&mut tp);
-        if !tp.bufs.is_empty() || !tp.inodes.is_empty() {
+        if !tp.bufs.is_empty() || !tp.inodes.is_empty() || !tp.invals.is_empty() || !tp.raw.is_empty() {
             return Err(self.shutdown("cancelled dirty transaction"));
         }
         Ok(())
@@ -719,12 +911,20 @@ impl<D: LogDev> XLog<D> {
             }
         }
         self.stats.checkpoints += 1;
+        let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
         for (k, _) in cil {
+            if matches!(k, Key::Done(_)) {
+                continue;
+            }
             // The dirty-chunk map of a buffer item stays until its home write is flushed (AIL
             // push): a relog carries every chunk that is not on disk, so the tail may pass the
             // older checkpoint that held the earlier chunks.
             // Relogged items keep their place in the order by moving to the new LSN.
             self.ail.insert(k, start_lsn);
+        }
+        // A done item releases its intent from the AIL (the intent no longer pins the tail).
+        for id in dones {
+            self.ail.remove(&Key::Intent(id));
         }
         Ok(())
     }
@@ -750,6 +950,7 @@ impl<D: LogDev> XLog<D> {
         match k {
             Key::Inode(ino) => free(k) && free(&Key::Buf(self.inode_cluster(*ino).0)),
             Key::Buf(_) => free(k),
+            Key::Intent(_) | Key::Done(_) => false,
         }
     }
 
@@ -786,9 +987,13 @@ impl<D: LogDev> XLog<D> {
                     dirty_bufs.entry(daddr).or_insert(0);
                 }
                 Key::Buf(d) => {
+                    if self.bufs.get(&d).map_or(false, |b| b.cancelled) {
+                        continue;
+                    }
                     let e = dirty_bufs.entry(d).or_insert(0);
                     *e = (*e).max(*lsn);
                 }
+                Key::Intent(_) | Key::Done(_) => {}
             }
         }
         for (daddr, lsn) in dirty_bufs {
@@ -814,6 +1019,15 @@ impl<D: LogDev> XLog<D> {
         self.stats.flushes += 1;
         for (k, _) in &items {
             self.ail.remove(k);
+            if let Key::Inode(i) = k {
+                self.fork_dirty.remove(i);
+            }
+            if let Key::Buf(d) = k {
+                if self.bufs.get(d).map_or(false, |b| b.cancelled) {
+                    self.bufs.remove(d);
+                    continue;
+                }
+            }
             // Home and flushed: the buffer's logged chunks no longer need to ride along.
             if let Key::Buf(d) = k {
                 if let Some(b) = self.bufs.get_mut(d) {

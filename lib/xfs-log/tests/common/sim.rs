@@ -105,11 +105,21 @@ pub fn classify(journal: &[Ev], k: usize) -> (Vec<usize>, Vec<usize>) {
 /// possibly torn at a sector boundary, 2 = none survive) to `out`, plus a torn in-flight write
 /// k. `out` must already be a copy of the base image.
 pub fn crash_image(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng) {
+    crash_image_unit(out, journal, k, mode, rng, (0, 0), 1)
+}
+
+/// `crash_image` with a tear unit: writes outside the log range `log` = (first daddr, daddr past
+/// the end) land in groups of `unit` sectors, each group whole or not at all (a metadata block is
+/// written atomically, which is what recovery by LSN assumes of the device: a block whose header
+/// carries the new LSN but whose body is stale would be skipped by replay). Log writes tear per
+/// sector.
+pub fn crash_image_unit(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &mut Rng, log: (u64, u64), unit: usize) {
     let (durable, pending) = classify(journal, k);
     let put = |i: usize, keep: &mut dyn FnMut(usize) -> bool| {
         if let Ev::W { daddr, data, .. } = &journal[i] {
+            let u = if *daddr >= log.0 && *daddr < log.1 { 1 } else { unit.max(1) };
             for (s, c) in data.chunks(512).enumerate() {
-                if keep(s) {
+                if keep(s / u) {
                     out.write_all_at(c, (daddr + s as u64) * 512).unwrap();
                 }
             }
@@ -138,7 +148,8 @@ pub fn crash_image(out: &File, journal: &[Ev], k: usize, mode: u32, rng: &mut Rn
             // torn: a random subset of sectors landed
             let seed = rng.next();
             let mut r = Rng(seed | 1);
-            put(i, &mut |_| r.below(2) == 0);
+            let mut dec: BTreeMap<usize, bool> = BTreeMap::new();
+            put(i, &mut |g| *dec.entry(g).or_insert_with(|| r.below(2) == 0));
         }
     }
 }
