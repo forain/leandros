@@ -144,11 +144,11 @@ def main():
             print("FAIL: login\n" + out[-800:]); return 1
         allpass = True
 
-        def dmesg_count(pat):
+        def dmesg_count(pat, flags=""):
             # a periodic kernel line (the 5 s fslock report) can land in the middle of the typed command
             # and the driver then loses it (status=lost): ask again, a count of -1 only after 3 tries
             for _ in range(3):
-                rc, o = drv("run", f"dmesg | grep -c '{pat}'", "60", timeout=120)
+                rc, o = drv("run", f"dmesg | grep -c {flags}'{pat}'", "60", timeout=120)
                 m = re.findall(r"^\s*(\d+)\s*$", kclean(o), re.M)
                 if m:
                     return int(m[-1])
@@ -207,11 +207,12 @@ def main():
         for attempt in range(3):
             rc, out = drv("run", "echo guest-is-alive-ok", "120", timeout=200)
             if re.search(r"^guest-is-alive-ok\s*$", kclean(out), re.M):
-                c1, c2 = dmesg_count("[p]anicked"), dmesg_count("[P]ANIC")
+                # lower-case patterns only: an upper-case bracket pattern ('[P]ANIC') is lost by the driver on both arches
+                c1, c2 = dmesg_count("[p]anicked"), dmesg_count("[k]ernel [p]anic", "-i ")
                 good = c1 == 0 and c2 == 0
                 print(f"panic line counts: 'panicked at' {c1}, 'KERNEL PANIC' {c2}")
                 if not good:
-                    print(drv("run", "dmesg | grep -e '[p]anicked' -e '[P]ANIC' | tail -5", "60", timeout=120)[1][-1200:])
+                    print(drv("run", "dmesg | grep -i -e '[p]anicked' -e '[k]ernel [p]anic' | tail -5", "60", timeout=120)[1][-1200:])
                 break
             print(f"alive check attempt {attempt + 1}: no answer: {kclean(out).strip()[-120:]!r}")
             try:
