@@ -7,7 +7,12 @@ pub mod fw;
 #[path = "../../src/mt76/mcu.rs"]
 pub mod mcu;
 
+#[path = "../../src/wifi_he.rs"]
+pub mod wifi_he;
+
 #[cfg(test)]
 mod fw_tests;
+#[cfg(test)]
+mod he_tests;
 #[cfg(test)]
 mod mcu_tests;
