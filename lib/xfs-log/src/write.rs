@@ -64,6 +64,18 @@ pub const BLF_TYPE_SHIFT: u16 = 11;
 /// ilf_len of inode items in logs of 4 KiB-block filesystems: 16 basic blocks).
 pub const CLUSTER_BYTES: u32 = 8192;
 
+/// Blocks of an inode cluster buffer (the length of the cluster's buffer and of the inode items'
+/// buffer). derived: Linux initialises the cluster buffers of a new chunk in 16 KiB pieces on an
+/// image with 1 KiB blocks and spino_align 16 (trace of its recovery of our ICREATE item); with
+/// sparse inodes the cluster is at least the sparse alignment.
+pub fn cluster_blocks(sb: &Superblock) -> u32 {
+    let mut bytes = CLUSTER_BYTES;
+    if sb.features_incompat & xfs_core::feature::INCOMPAT_SPINODES != 0 {
+        bytes = bytes.max(sb.spino_align * sb.blocksize);
+    }
+    (bytes / sb.blocksize).max(1)
+}
+
 /// Block device with the ordering model of a volatile write cache.
 ///
 /// `write` may complete in any order relative to other writes and may be torn (sector prefix or
@@ -85,6 +97,9 @@ pub trait LogDev: BlockDev {
 /// What a log item is attached to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
+    /// An inode chunk creation (ICREATE item) by its id: logged once, first in its checkpoint
+    /// (before every buffer and inode item that depends on the new chunk), never in the AIL.
+    Icreate(u64),
     /// Buffer at this daddr.
     Buf(u64),
     /// Inode number.
@@ -105,6 +120,10 @@ struct Buf {
     /// Invalidated (block freed): the next checkpoint carries a cancel item and the buffer is
     /// never written home.
     cancelled: bool,
+    /// Initialised in core by a chunk creation: the contents are not logged (the ICREATE item
+    /// recreates them at recovery), the buffer only has to go home. Its AIL position stays at the
+    /// first checkpoint until then, so the tail cannot pass the ICREATE item.
+    ordered: bool,
 }
 
 struct CilEntry {
@@ -128,6 +147,8 @@ pub struct Txn {
     forks: BTreeSet<u64>,
     /// Buffers freed by this transaction: logged as cancel items at commit.
     invals: BTreeSet<u64>,
+    /// Buffers created in core (see `buf_init`): in the CIL without contents.
+    ordered: BTreeSet<u64>,
     /// AGs whose AGF lock this transaction holds.
     ag_locked: BTreeSet<u32>,
     /// Extents this transaction freed: busy until a checkpoint holding the free is durable.
@@ -167,6 +188,7 @@ impl Txn {
             raw: Vec::new(),
             forks: BTreeSet::new(),
             invals: BTreeSet::new(),
+            ordered: BTreeSet::new(),
             ag_locked: BTreeSet::new(),
             busy: Vec::new(),
             poison: None,
@@ -235,6 +257,8 @@ pub struct XLog<D: LogDev> {
     /// Keep an eighth of the log free for covering and the unmount record (default). Tests turn
     /// it off to drive the head up to the tail of the previous record.
     pub unmount_reserve: bool,
+    /// Tests: a deliberately broken variant of the inode allocator (0 = none), see `ialloc.rs`.
+    pub ino_break: u32,
 }
 
 fn round_up(v: usize, to: usize) -> usize {
@@ -347,6 +371,7 @@ impl<D: LogDev> XLog<D> {
             iclog_bytes: ICLOG_BYTES,
             space_limit_bb: log_bb,
             unmount_reserve: true,
+            ino_break: 0,
         })
     }
 
@@ -523,7 +548,7 @@ impl<D: LogDev> XLog<D> {
             self.io(r)?;
             let flags = tag << BLF_TYPE_SHIFT;
             let words = (len_bb as usize * BB / BLF_CHUNK + 31) / 32;
-            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false });
+            self.bufs.insert(daddr, Buf { len_bb, data: d, flags, map: vec![0; words], cancelled: false, ordered: false });
         }
         let b = self.bufs.get_mut(&daddr).unwrap();
         if b.len_bb != len_bb {
@@ -650,7 +675,7 @@ impl<D: LogDev> XLog<D> {
     /// (daddr, len in basic blocks, byte offset) of the inode cluster buffer holding `ino`.
     pub fn inode_cluster(&self, ino: u64) -> (u64, u32, u32) {
         let sb = &self.sb;
-        let cl_blocks = (CLUSTER_BYTES / sb.blocksize).max(1);
+        let cl_blocks = cluster_blocks(sb);
         let agno = sb.ino_agno(ino);
         let agbno = sb.ino_agbno(ino);
         let base = agbno - agbno % cl_blocks;
@@ -697,6 +722,93 @@ impl<D: LogDev> XLog<D> {
         }
         tp.inodes.insert(ino);
         Ok(())
+    }
+
+    // ---- inode chunks and unlinked lists (lane xfsinode) ----
+
+    /// A random 32 bit value (the generation of a new inode chunk).
+    pub fn rand32(&mut self) -> u32 {
+        self.next_rand()
+    }
+
+    /// Put a buffer into the cache with contents made in core (a new inode cluster): held by `tp`,
+    /// in the CIL at commit without contents, so it only has to reach the disk (see `Buf::ordered`).
+    pub fn buf_init(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16, data: Vec<u8>) -> Result<()> {
+        self.check()?;
+        if data.len() != len_bb as usize * BB {
+            return Err(LogError::Corrupt("buf_init length"));
+        }
+        let words = (data.len() / BLF_CHUNK + 31) / 32;
+        self.bufs.insert(daddr, Buf { len_bb, data, flags: tag << BLF_TYPE_SHIFT, map: vec![0; words], cancelled: false, ordered: true });
+        self.hold(tp, Key::Buf(daddr));
+        tp.bufs.remove(&daddr);
+        tp.invals.remove(&daddr);
+        tp.ordered.insert(daddr);
+        Ok(())
+    }
+
+    /// Log the creation of `count` inodes of `isize` bytes in `length` blocks at (`agno`, `agbno`)
+    /// with generation `gen` (the ICREATE item).
+    pub fn log_icreate(&mut self, tp: &mut Txn, agno: u32, agbno: u32, count: u32, length: u32, gen: u32) {
+        let mut r = vec![0u8; 28];
+        r[0..2].copy_from_slice(&LI_ICREATE.to_le_bytes());
+        r[2..4].copy_from_slice(&1u16.to_le_bytes());
+        r[4..8].copy_from_slice(&agno.to_be_bytes());
+        r[8..12].copy_from_slice(&agbno.to_be_bytes());
+        r[12..16].copy_from_slice(&count.to_be_bytes());
+        r[16..20].copy_from_slice(&(self.sb.inodesize as u32).to_be_bytes());
+        r[20..24].copy_from_slice(&length.to_be_bytes());
+        r[24..28].copy_from_slice(&gen.to_be_bytes());
+        let id = self.new_intent_id();
+        tp.raw.push((Key::Icreate(id), vec![r]));
+    }
+
+    /// Set the unlinked-list pointer (di_next_unlinked) of `ino` to `val`: in the in-core inode
+    /// (logged with the inode) and in the cluster buffer, whose dirty chunk is logged as an inode
+    /// buffer item (recovery copies only the pointer fields out of those).
+    pub fn log_inode_unlinked(&mut self, tp: &mut Txn, ino: u64, val: u32) -> Result<()> {
+        let (daddr, len, off) = self.inode_cluster(ino);
+        self.inode_mut(tp, ino)?[96..100].copy_from_slice(&val.to_be_bytes());
+        self.log_inode(tp, ino)?;
+        if self.ino_break == 3 {
+            return Ok(());
+        }
+        let b = self.buf_get(tp, daddr, len, BLFT_DINO)?;
+        b[off as usize + 96..off as usize + 100].copy_from_slice(&val.to_be_bytes());
+        self.bufs.get_mut(&daddr).unwrap().flags |= BLF_INODE_BUF;
+        self.log_buf(tp, daddr, off as usize + 96, 4)
+    }
+
+    /// The unlinked-list pointer of `ino` as the cache sees it.
+    pub fn inode_next_unlinked(&mut self, ino: u64) -> Result<u32> {
+        self.check()?;
+        if let Some(ip) = self.inodes.get(&ino) {
+            return Ok(be32(ip, 96));
+        }
+        let (daddr, len, off) = self.inode_cluster(ino);
+        let b = self.buf_load(daddr, len, BLFT_DINO)?;
+        Ok(be32(&b.data, off as usize + 96))
+    }
+
+    /// Drop the in-core state of an inode whose chunk `tp` frees: no log item for it any more.
+    /// (Its AIL entry stays until the free is durable; the push then writes nothing.)
+    pub fn inode_forget(&mut self, tp: &mut Txn, ino: u64) {
+        let k = Key::Inode(ino);
+        tp.inodes.remove(&ino);
+        tp.forks.remove(&ino);
+        if tp.held.remove(&k) {
+            if let Some(n) = self.held.get_mut(&k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.held.remove(&k);
+                }
+            }
+        }
+        if let Some(e) = self.cil.remove(&k) {
+            self.cil_bytes -= e.bytes;
+        }
+        self.inodes.remove(&ino);
+        self.fork_dirty.remove(&ino);
     }
 
     // ---- commit ----
@@ -797,6 +909,9 @@ impl<D: LogDev> XLog<D> {
         self.reserved_bb -= tp.res_bb;
         let cil_before = self.cil_bytes;
         self.busy.append(&mut tp.busy);
+        for daddr in core::mem::take(&mut tp.ordered) {
+            self.cil_put(Key::Buf(daddr), CilEntry { regions: Vec::new(), bytes: 0 });
+        }
         for (daddr, ranges) in core::mem::take(&mut tp.bufs) {
             let b = self.bufs.get_mut(&daddr).unwrap();
             for (off, len) in ranges {
@@ -837,7 +952,7 @@ impl<D: LogDev> XLog<D> {
         tp.done = true;
         self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
         self.release(&mut tp);
-        if !tp.bufs.is_empty() || !tp.inodes.is_empty() || !tp.invals.is_empty() || !tp.raw.is_empty() {
+        if !tp.bufs.is_empty() || !tp.inodes.is_empty() || !tp.invals.is_empty() || !tp.raw.is_empty() || !tp.ordered.is_empty() {
             return Err(self.shutdown("cancelled dirty transaction"));
         }
         Ok(())
@@ -998,8 +1113,14 @@ impl<D: LogDev> XLog<D> {
         self.busy.clear();
         let dones: Vec<u64> = cil.keys().filter_map(|k| if let Key::Done(id) = k { Some(*id) } else { None }).collect();
         for (k, _) in cil {
-            if matches!(k, Key::Done(_)) {
+            if matches!(k, Key::Done(_) | Key::Icreate(_)) {
                 continue;
+            }
+            if let Key::Buf(d) = k {
+                if self.ail.contains_key(&k) && self.bufs.get(&d).map_or(false, |b| b.ordered) {
+                    // not home yet: keep the position of the checkpoint with the ICREATE item
+                    continue;
+                }
             }
             // The dirty-chunk map of a buffer item stays until its home write is flushed (AIL
             // push): a relog carries every chunk that is not on disk, so the tail may pass the
@@ -1032,6 +1153,13 @@ impl<D: LogDev> XLog<D> {
                 let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
                 let t = match t {
                     Some(t) => t,
+                    None if m == Tree::Ino.magic() || m == Tree::Fino.magic() => {
+                        let bs = self.sb.blocksize as usize;
+                        let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
+                        let t = if m == Tree::Ino.magic() { Tree::Ino } else { Tree::Fino };
+                        let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
+                        return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(b);
+                    }
                     // a file's extent btree block (long format header): magic and CRC only
                     None => return m == xfs_core::btree::MAGIC_BMBT && self.crc_ok(b),
                 };
@@ -1055,7 +1183,7 @@ impl<D: LogDev> XLog<D> {
         match k {
             Key::Inode(ino) => free(k) && free(&Key::Buf(self.inode_cluster(*ino).0)),
             Key::Buf(_) => free(k),
-            Key::Intent(_) | Key::Done(_) => false,
+            Key::Intent(_) | Key::Done(_) | Key::Icreate(_) => false,
         }
     }
 
@@ -1078,6 +1206,10 @@ impl<D: LogDev> XLog<D> {
         for (k, lsn) in &items {
             match *k {
                 Key::Inode(ino) => {
+                    if !self.inodes.contains_key(&ino) {
+                        // the inode was freed with its chunk: nothing to write home
+                        continue;
+                    }
                     let (daddr, len, off) = self.inode_cluster(ino);
                     let isz = self.sb.inodesize as usize;
                     let mut ip = self.inodes[&ino].clone();
@@ -1098,7 +1230,7 @@ impl<D: LogDev> XLog<D> {
                     let e = dirty_bufs.entry(d).or_insert(0);
                     *e = (*e).max(*lsn);
                 }
-                Key::Intent(_) | Key::Done(_) => {}
+                Key::Intent(_) | Key::Done(_) | Key::Icreate(_) => {}
             }
         }
         for (daddr, lsn) in dirty_bufs {
@@ -1137,6 +1269,7 @@ impl<D: LogDev> XLog<D> {
             if let Key::Buf(d) = k {
                 if let Some(b) = self.bufs.get_mut(d) {
                     b.map.iter_mut().for_each(|w| *w = 0);
+                    b.ordered = false;
                 }
             }
         }

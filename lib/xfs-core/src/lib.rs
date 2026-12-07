@@ -23,6 +23,7 @@ pub mod dir;
 pub mod error;
 pub mod feature;
 pub mod inode;
+pub mod inofmt;
 pub mod read;
 pub mod sb;
 pub mod util;

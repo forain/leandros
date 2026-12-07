@@ -138,10 +138,12 @@ pub fn recover<D: BlockDev>(dev: &D, sb: &Superblock) -> Result<Recovered> {
             // creation, other buffers, inode items, intents.
             order.sort_by_key(|i| match i {
                 Item::Buf(b) if b.flags & BLF_CANCEL != 0 => 9,
-                Item::Buf(b) if b.flags & BLF_INODE_BUF != 0 => 1,
-                Item::Icreate(_) => 2,
-                Item::Buf(_) => 3,
-                Item::Inode(_) => 4,
+                Item::Icreate(_) => 1,
+                Item::Buf(b) if b.flags & BLF_INODE_BUF == 0 => 2,
+                Item::Inode(_) => 3,
+                // derived (trace of Linux's recovery of our logs): inode buffers, which only carry
+                // unlinked pointers, come after the inode items
+                Item::Buf(_) => 4,
                 _ => 5,
             });
             ctx.stats.items += items.len() as u32;
@@ -303,11 +305,25 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
                 i += 1;
             }
         }
-        for (off, d) in runs.iter().zip(b.data.iter()) {
-            if off + d.len() > buf.len() {
-                return Err(LogError::Corrupt("buf region beyond buffer"));
+        if b.flags & BLF_INODE_BUF != 0 {
+            // an inode buffer item carries unlinked pointers: only the pointer field of each
+            // inode inside a logged run is taken over (derived: Linux's replay)
+            let isz = self.sb.inodesize as usize;
+            for k in 0..buf.len() / isz {
+                let o = k * isz + 96;
+                for (off, d) in runs.iter().zip(b.data.iter()) {
+                    if o >= *off && o + 4 <= off + d.len() {
+                        buf[o..o + 4].copy_from_slice(&d[o - off..o - off + 4]);
+                    }
+                }
             }
-            buf[*off..*off + d.len()].copy_from_slice(d);
+        } else {
+            for (off, d) in runs.iter().zip(b.data.iter()) {
+                if off + d.len() > buf.len() {
+                    return Err(LogError::Corrupt("buf region beyond buffer"));
+                }
+                buf[*off..*off + d.len()].copy_from_slice(d);
+            }
         }
         self.finish_buf(&mut buf, b.flags & BLF_INODE_BUF != 0, lsn);
         self.write(b.blkno, &buf);
@@ -347,10 +363,9 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         let mut buf = self.read(daddr, nbb)?;
         let orig = buf.clone();
         let isz = c.isize as usize;
-        // Do not zero inodes that already carry a newer LSN (guard against a stale ICREATE).
-        if be16(&buf, 0) == DINODE_MAGIC && be64(&buf, 112) >= lsn {
-            return Ok(());
-        }
+        // No LSN guard: an ICREATE at or after the tail is followed in the log by every later
+        // change of its inodes, and a torn home write of the cluster may carry newer inodes next
+        // to uninitialised ones (found by the inode crash matrix; Linux re-initialises as well).
         let agino0 = c.agbno * sb.inopblock as u32;
         for (k, ino) in buf.chunks_mut(isz).enumerate() {
             ino.fill(0);

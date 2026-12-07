@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# xfsinode-test.sh [N] [JOBS] [BASE_SEED] -- lane xfsinode: create and remove inodes in transactions
+# (lib/xfs-log examples/xfsinode), the crash matrix of xfstrans-test.sh applied to it.
+#
+# The workload creates inodes the way O_TMPFILE does (allocated with link count 0 and put on the AGI
+# unlinked list in the same transaction), removes them again (off the list, freed) in a random
+# order, growing to a peak, mixing, then draining. Chunks are created (ICREATE item, cluster
+# buffers that only go home) and released as the peak rises and falls; on the image xp, whose free
+# space Linux fragmented, the chunks are sparse (holemask records, granules merged into a region).
+# For each seed the disk is rebuilt as it is after a crash at a journal event, under the
+# volatile-cache model of tests/common/sim.rs, then
+#   ours  : our in-memory replay of the log: the live set must be one of the states since the last
+#           durable commit, exactly the inodes of the unlinked lists (bucket, link count 0, regular
+#           file, bigtime + nrext64 flags); inobt, finobt, AGI counters and btree block counts agree
+#   linux : mount -o loop (replays the log and frees every listed inode), umount, `xfs_repair -n`
+#           must be clean, the inode records must be the base's again (nothing leaked), and our own
+#           counters (AGI count/freecount/ino_blocks/fino_blocks, sb icount/ifree) equal `xfs_db`.
+# Seeds with a clean unmount: Linux mounts without replaying, `xfs_repair -n` is clean, our counters
+# are equal to xfs_db's BEFORE Linux touches the image.
+# XFSINODE_BREAK_CHECK=1 runs a small matrix against each deliberately broken allocator variant
+# (XFSINODE_BREAK=1..5, see lib/xfs-log/src/ialloc.rs) and requires every one to be caught.
+# Only image FILES made here are ever mounted (guarded). Passing cases delete their images.
+. "$(dirname "$0")/lib.sh"
+N="${1:-24}"; JOBS="${2:-4}"; BASE="${3:-1}"
+W="${XFS_WORK:-$XFS_IMG_DIR/xfsinode-work}"; mkdir -p "$W"
+OUT="${OUT:-$W/results.txt}"; : > "$OUT"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+( cd "$XFS_HERE/../.." && cargo build -p xfs-log --example xfsinode --example xlog --release --target "$host" -q ) || xfs_die "build failed"
+T="$XFS_HERE/../../target/$host/release/examples"
+export T W OUT XFS_HERE XFS_IMG_DIR
+xa="$XFS_IMG_DIR/xa.img"; [ -f "$xa" ] || "$XFS_HERE/allocimg.sh" "$xa" >/dev/null
+xp="$XFS_IMG_DIR/xp.img"; [ -f "$xp" ] || "$XFS_HERE/sparseimg.sh" "$xp" >/dev/null
+xfs_normalize_img "$xa" "$XFS_IMG_DIR"; xfs_normalize_img "$xp" "$XFS_IMG_DIR"
+linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a plain file of ours
+  local img="$1" m
+  xfs_guard_image "$img"; [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"; case "$(readlink -f "$img")" in "$W"/*) ;; *) xfs_die "not under $W: $img";; esac
+  m="$(mktemp -d "$W/mnt.XXXXXX")"
+  sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
+  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
+  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
+}
+# counts_eq IMG: our per-AG inode counters (also structurally checked) equal xfs_db's, and the
+# superblock's icount/ifree equal their sums.
+counts_eq() {
+  local img="$1" ours a ic fr ib fb lv rt fl fr2 d sic sfr tic tfr
+  ours="$("$T/xfsinode" counts "$img" 2>&1)" || { echo "view: $(echo "$ours" | grep -m1 -E 'FAILED')"; return 1; }
+  while read -r tag a x1 ic x2 fr x3 ib x4 fb x5 lv x6 rt x7 fl x8 fr2 _; do
+    [ "$tag" = AG ] || continue
+    d="$(xfs_db -r -c "agi $a" -c 'p count freecount ino_blocks fino_blocks level root free_level free_root' "$img" | awk '{print $3}' | tr '\n' ' ')"
+    [ "$ic $fr $ib $fb $lv $rt $fl $fr2 " = "$d" ] || { echo "AG $a counters ours $ic $fr $ib $fb $lv $rt $fl $fr2 xfs_db $d"; return 1; }
+  done < <(echo "$ours")
+  read -r _ _ tic _ tfr < <(echo "$ours" | grep ^TOTAL)
+  read -r sic sfr < <(xfs_db -r -c 'sb 0' -c 'p icount ifree' "$img" | awk '{print $3}' | tr '\n' ' ')
+  [ "$tic $tfr" = "$sic $sfr" ] || { echo "sb counters icount $sic ifree $sfr, AGIs $tic $tfr"; return 1; }
+}
+export -f linux_replay xfs_guard_image xfs_die counts_eq
+runcase() { # seed base vt k mode tag
+  s="$1"; base="$2"; vt="$3"; k="$4"; mode="$5"; tag="$6"
+  img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"
+  [ "$vt" = sparse ] && export XFSINODE_SCEN=sparse
+  [ "$vt" = tiny ] && export XFSINODE_SCEN=tiny
+  "$T/xfsinode" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null 2>&1 || { echo "ERR $tag crash-gen" >> "$OUT"; return; }
+  ours="$("$T/xfsinode" state "$img" "$man" replay 2>&1 | tail -1)"
+  rm -f "$lx"; cp --sparse=always "$img" "$lx"
+  if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
+  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  lin="$("$T/xfsinode" state "$lx" "$man" 2>&1 | tail -1)"
+  st=PASS
+  [ $rrc = 0 ] || st=FAIL-repair
+  case "$ours" in STATE*OK) ;; *) st=FAIL-ours;; esac
+  case "$lin" in STATE*OK) ;; *) st=FAIL-linux;; esac
+  ce="$(counts_eq "$lx")" || st=FAIL-counts
+  echo "$st seed=$s $tag $vt k=$k mode=$mode | ours: $ours | linux: $lin ${ce:+| $ce}" >> "$OUT"
+  if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$tag.repair.txt"; fi
+}
+one() {
+  s="$1"; base="$xa"; vt=clean; [ $((s % 3)) = 0 ] && { base="$xp"; vt=sparse; }
+  XFSINODE_SCEN=; [ $vt = sparse ] && export XFSINODE_SCEN=sparse
+  ev="$("$T/xfsinode" events "$base" "$s" 2>/dev/null | awk '{print $2}')"
+  k=$(( (s * 7919 + 13) % (ev + 1) )); [ $((s % 5)) = 0 ] && k=$ev
+  runcase "$s" "$base" "$vt" "$k" $((s % 3)) "i$s"
+}
+scencase() { # SCEN BASEKIND SEED K MODE
+  local b="$xa"; [ "$2" = xp ] && b="$xp"
+  runcase "$3" "$b" "$1" "$4" "$5" "$1-$3-$4"
+}
+cleanone() {
+  s="$1"; f="$W/f$s.img"; base="$xa"; export XFSINODE_SCEN=; [ $((s % 2)) = 0 ] && { base="$xp"; export XFSINODE_SCEN=sparse; }
+  "$T/xfsinode" final "$base" "$f" "$s" >/dev/null 2>&1 || { echo "ERR clean seed=$s gen" >> "$OUT"; return; }
+  st=PASS
+  "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
+  ce="$(counts_eq "$f")" || st=FAIL-counts-before
+  b="$(sudo dmesg | grep -c 'Ending clean mount')"
+  linux_replay "$f" || st=FAIL-mount
+  a="$(sudo dmesg | grep -c 'Ending clean mount')"
+  [ "$a" -gt "$b" ] || st=FAIL-notclean-mount
+  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  lin="$("$T/xfsinode" state "$f" "$f.manifest" 2>&1 | tail -1)"
+  case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
+  ce2="$(counts_eq "$f")" || st=FAIL-counts-after
+  echo "$st clean seed=$s ${XFSINODE_SCEN:-mixed} ${ce:+| $ce }${ce2:+| $ce2}" >> "$OUT"
+  [ $st = PASS ] && rm -f "$f" "$f.manifest"
+}
+export -f one cleanone scencase runcase
+export xa xp
+seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
+seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
+# scenarios: evenly spaced crash points of two seeds (every mode) on both images, and a small log
+# space (the AIL is pushed constantly, the tail moves)
+SC="$W/scen.txt"; : > "$SC"
+for spec in "mix xa 2 clean" "mix xp 6 sparse" "tiny xa 5 tiny"; do
+  read -r sc bk sd vt <<< "$spec"
+  b="$xa"; [ $bk = xp ] && b="$xp"
+  XFSINODE_SCEN=; [ $vt = sparse ] && export XFSINODE_SCEN=sparse; [ $vt = tiny ] && export XFSINODE_SCEN=tiny
+  ev="$("$T/xfsinode" events "$b" $sd 2>/dev/null | awk '{print $2}')"
+  for i in $(seq 1 "${SWEEP_K:-24}"); do echo "$vt $bk $sd $((ev * i / ${SWEEP_K:-24})) $((i % 3))" >> "$SC"; done
+done
+unset XFSINODE_SCEN
+awk '!seen[$0]++' "$SC" > "$SC.u" && mv "$SC.u" "$SC"
+NS=$(wc -l < "$SC")
+xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
+np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
+for sc in clean sparse tiny; do
+  t=$(grep -c " $sc-" "$OUT"); p=$(grep -c "^PASS .* $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"
+done
+echo "inode crash matrix: Linux replays ours, repair -n clean, counters == xfs_db $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/4"
+if [ "${XFSINODE_BREAK_CHECK:-0}" = 1 ] && [ -z "${XFSINODE_BREAK:-}" ]; then
+  for b in 1 2 3 4 5; do
+    if XFSINODE_BREAK=$b XFS_WORK="$W/break$b" SWEEP_K=6 XFSINODE_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >/dev/null 2>&1; then echo "break $b: NOT CAUGHT"; touch "$W/not-caught"; else echo "break $b: caught"; fi
+  done
+  [ ! -e "$W/not-caught" ] || exit 1
+fi
+! grep -q -E '^(FAIL|ERR)' "$OUT"

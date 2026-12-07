@@ -189,3 +189,14 @@ whether a device has a volatile cache at all.
   (`rm_startblock > bno || ...` corruption, mount refused). Their map/unmap runs directly in the allocating / EFI-logging
   transaction. Attr-fork and unwritten flags survive the RUI round trip (checked by `flags`).
 - `xfsalloc rmaps IMG [replay [AG]]` lists the rmap records (our replay applied with `replay`).
+
+## Inode matrix (lane xfsinode)
+- `xfsinode-test.sh [seeds] [cases] [jobs]`: inode create/remove (inobt + finobt, sparse chunks, icreate item, unlinked
+  lists, bigtime/nrext64 flags) on `xa.img`, the sparse image `xp.img` (`sparseimg.sh`: no free extent of a chunk size, so
+  only sparse granules fit) and a tiny-AG image. Linux must replay our crash images, `xfs_repair -n` clean, our agi/sb
+  counters equal `xfs_db`; tmpfile-style inodes sit on the unlinked list, so the post-Linux state equals the base.
+- `XFSINODE_BREAK_CHECK=1` runs breaks 1..5 (stale finobt, no icreate, unlinked pointer not logged, agi freecount,
+  no bigtime/nrext64) and requires each to be caught.
+- Observed with tracefs on Linux (oracle only): the cluster buffer is `spino_align` blocks with sparse inodes; replay order
+  per transaction is ICREATE, plain bufs, inode items, inode bufs (unlinked pointers only); the AGI verifier refuses unlinked
+  entries below the first chunk, so no chunk is placed in the first chunk span of an AG.
