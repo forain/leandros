@@ -65,7 +65,7 @@ sb transactions with the AIL drained after each), `unmount()` (unmount record) a
 error (no later write; the log on disk stays recoverable).
 
 Device contract (`LogDev`): `write(daddr, data, preflush, fua)` + `flush()` over a volatile cache.
-Per checkpoint: first record PREFLUSH, the record holding COMMIT PREFLUSH|FUA, middle records plain.
+Per checkpoint: first record PREFLUSH, the record holding COMMIT PREFLUSH|FUA, every 8th record PREFLUSH, the rest plain. Calls are synchronous: `write` returns when the write completed, a flush covers only completed writes (an async port must wait for completion before each flush).
 
 - `xfstrans-test.sh [N] [JOBS] [SEED]`: cargo tests + the crash matrix. Per seed the workload
   (inode times/mode/uid via inode items, sb label via a buffer item, forces, AIL pushes; some seeds
@@ -78,6 +78,20 @@ Per checkpoint: first record PREFLUSH, the record holding COMMIT PREFLUSH|FUA, m
   acked <= j <= total, and our touched sectors vs Linux's (`xlog cmp`; only sb LSN/CRC may differ,
   Linux re-logs the sb at unmount). Clean unmounts must mount as "clean mount" and repair clean.
   Only image files under `$XFS_IMG_DIR/xfstrans-work` are mounted (guarded, stale-loop check).
+- Scenario matrix (env `XFSTRANS_SCEN`, one review finding each; the random seeds cannot reach them):
+  `m1` three AGF buffer chunks relogged in different checkpoints while the AGF is pinned in the CIL
+  across an AIL push (dirty-chunk map), `m2` an inode modified by an open transaction across an
+  explicit AIL push and across `trans_alloc` pass 0, `m3` checkpoints of 25+ records (64-byte iclogs,
+  mode 1: a random subset of the unflushed records survives; PREFLUSH every 8th record), `lap` big
+  transactions (500..1500 inodes) on xs (its 64 MiB log is mkfs's minimum) for 1.3 laps so the head
+  physically wraps and stale previous-lap records lie ahead. m1/m2 crash at every journal event, m3
+  and lap at evenly spaced events (plus lap seed 1 k=6354, a former BadCrc refusal). AGF spare
+  bytes (100..108 and 132..140) are the two independent chunks: the sb has no free field in chunk 1
+  (padding must stay zero, stripe/log-sector fields fail Linux's verifier).
+- `cargo test -p xfs-log --test write` also pins the findings without Linux: relog chunks (M1),
+  held items across pushes (M2), flush every 8th record (M3), sb counters synced at unmount (S8),
+  stale previous-lap records hiding a hole in 80+ hole/end variants (S1), torn head over the old tail
+  (S2). Held items: `buf_get(tp, ..)`/`inode_mut(tp, ..)` take a hold released at commit/cancel.
 - `examples/xfstrans.rs`: driver (`prep`, `events`, `crash`, `final`, `state`).
 - Reader fixes this lane forced (both seen as Linux recovering what we refused): ops of a
   transaction whose START precedes the tail are skipped (tail inside a checkpoint); `locate()`

@@ -20,6 +20,7 @@ T="$XFS_HERE/../../target/$host/release/examples"
 [ -f "$XFS_IMG_DIR/xs.img" ] && ( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$XFS_IMG_DIR/xs.img" cargo test -p xfs-log --release --target "$host" -q 2>&1 | grep -E 'test result|FAILED|panicked' | sort | uniq -c ) 
 export T W OUT XFS_HERE XFS_IMG_DIR
 xs="$XFS_IMG_DIR/xs.img"; [ -f "$xs" ] || "$XFS_HERE/mkimg.sh" xs "$xs" >/dev/null
+
 # the wrap base: log formatted clean at cycle 7, 12 blocks before the end (a record straddles the wrap)
 wb="$W/wrapbase.img"
 if [ ! -f "$wb" ]; then
@@ -38,15 +39,25 @@ linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a 
 }
 export -f linux_replay xfs_guard_image xfs_die
 one() {
-  s="$1"; v=$((s % 4)); base="$xs"; vt=clean; [ $((s % 2)) = 1 ] && { base="$wb"; vt=wrap; }
-  img="$W/c$s.img"; lx="$W/l$s.img"; man="$img.manifest"
+  s="$1"; base="$xs"; vt=clean; [ $((s % 2)) = 1 ] && { base="$wb"; vt=wrap; }
   ev="$("$T/xfstrans" events "$base" "$s" | awk '{print $2}')"
   k=$(( (s * 7919 + 13) % (ev + 1) )); [ $((s % 5)) = 0 ] && k=$ev
   mode=$((s % 3))
-  "$T/xfstrans" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7)) >/dev/null || { echo "ERR seed=$s crash-gen" >> "$OUT"; return; }
+  runcase "$s" "$base" "$vt" "$k" "$ev" "$mode" "c$s"
+}
+# scenario case: SCEN SEED K MODE (K and MODE chosen by the generator below)
+scencase() {
+  sc="$1"; s="$2"; k="$3"; mode="$4"; base="$xs"
+  export XFSTRANS_SCEN="$sc"
+  runcase "$s" "$base" "$sc" "$k" "-" "$mode" "$sc-$s-$k"
+}
+runcase() { # seed base vt k ev mode tag
+  s="$1"; base="$2"; vt="$3"; k="$4"; ev="$5"; mode="$6"; tag="$7"
+  img="$W/$tag.img"; lx="$W/L$tag.img"; man="$img.manifest"
+  "$T/xfstrans" crash "$base" "$img" "$s" "$k" "$mode" $((s * 31 + 7 + k)) >/dev/null || { echo "ERR $tag crash-gen" >> "$OUT"; return; }
   ours="$("$T/xfstrans" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
-  if ! linux_replay "$lx"; then echo "FAIL seed=$s $vt k=$k/$ev mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
+  if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k/$ev mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
   rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfstrans" state "$lx" "$man" 2>&1 | tail -1)"
   cmp="$("$T/xlog" cmp "$img" "$lx" 2>&1 | tail -1)"
@@ -61,8 +72,8 @@ one() {
        # sector 0 may differ, everything else (inode sectors, the replayed label) must be equal.
        if "$T/xlog" cmp "$img" "$lx" -v 2>&1 | awk '/^DIFF/{n++; if ($3!="0x0") bad=1; s=$0; sub(/.*first \[/,"",s); sub(/\].*/,"",s); m=split(s,a,", "); for(i=1;i<=m;i++) if (!((a[i]>=224&&a[i]<=227)||(a[i]>=240&&a[i]<=247))) bad=1} END{exit (bad||n!=1)}'; then cmp="$cmp (sb lsn/crc only)"; else st="FAIL-cmp"; fi;;
   esac
-  echo "$st seed=$s $vt k=$k/$ev mode=$mode | ours: $ours | linux: $lin | $cmp" >> "$OUT"
-  if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$s.repair.txt"; fi
+  echo "$st seed=$s $tag $vt k=$k/$ev mode=$mode | ours: $ours | linux: $lin | $cmp" >> "$OUT"
+  if [ "$st" = PASS ]; then rm -f "$img" "$lx" "$man"; else echo "$rep" | tail -20 > "$W/fail-$tag.repair.txt"; fi
 }
 cleanone() {
   s="$1"; f="$W/f$s.img"; base="$xs"; [ $((s % 2)) = 1 ] && base="$wb"
@@ -78,10 +89,30 @@ cleanone() {
   echo "$st clean seed=$s" >> "$OUT"
   [ $st = PASS ] && rm -f "$f"
 }
-export -f one cleanone
+export -f one cleanone scencase runcase
 export xs wb
 seq "$BASE" $((BASE + N - 1)) | xargs -P "$JOBS" -I{} bash -c 'one {}'
 seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
+# scenario matrix (one review finding each, see examples/xfstrans.rs): every journal event of the
+# short scripts m1/m2, evenly spaced events of m3 (mode 1: random subset of the unflushed records
+# survives) and lap (xs's log is already the 64 MiB minimum mkfs allows; the head laps it, mode 1)
+SC="$W/scen.txt"; : > "$SC"
+for sc in m1 m2; do
+  ev="$(XFSTRANS_SCEN=$sc "$T/xfstrans" events "$xs" 4 | awk '{print $2}')"
+  for k in $(seq 0 "$ev"); do echo "$sc 4 $k $((k % 3))" >> "$SC"; done
+done
+for sd in 2 4; do
+  ev="$(XFSTRANS_SCEN=m3 "$T/xfstrans" events "$xs" $sd | awk '{print $2}')"
+  for i in $(seq 1 "${M3_K:-40}"); do echo "m3 $sd $((ev * i / ${M3_K:-40})) 1" >> "$SC"; done
+done
+for sd in 1 2; do
+  ev="$(XFSTRANS_SCEN=lap "$T/xfstrans" events "$xs" $sd | awk '{print $2}')"
+  for i in $(seq 1 "${LAP_K:-12}"); do echo "lap $sd $((ev * 11 / 20 + ev * 9 * i / (20 * ${LAP_K:-12}))) 1" >> "$SC"; done
+done
+# k=6354 of lap seed 1 was a BadCrc refusal before the head search compared LSNs
+echo "lap 1 6354 1" >> "$SC"
+NS=$(wc -l < "$SC")
+xargs -P "$JOBS" -L1 bash -c 'scencase "$@"' _ < "$SC"
 np=$(grep -c '^PASS seed' "$OUT"); nc=$(grep -c '^PASS clean' "$OUT")
-echo "crash matrix: Linux replays ours $np/$N, clean unmount mounts clean + repair -n clean $nc/4"
+echo "crash matrix: Linux replays ours $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount mounts clean + repair -n clean $nc/4"
 ! grep -q -E '^(FAIL|ERR)' "$OUT"

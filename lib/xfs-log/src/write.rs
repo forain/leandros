@@ -34,6 +34,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use xfs_core::crc::{cksum, update_cksum};
 use xfs_core::inode::{DINODE_CORE_SIZE, DINODE_CRC_OFF, DINODE_MAGIC};
+use xfs_core::ag::{AGF_MAGIC, AGI_MAGIC};
 use xfs_core::sb::{Superblock, SB_MAGIC};
 use xfs_core::util::{be32, be64};
 
@@ -51,6 +52,10 @@ pub const ICLOG_BYTES: usize = 32768;
 /// = 18 << 11) and inode cluster buffers (0x4000 = 8 << 11).
 pub const BLFT_SB: u16 = 18;
 pub const BLFT_DINO: u16 = 8;
+/// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
+pub const BLFT_AGF: u16 = 5;
+/// AGI sector tag (flags 0x3800 on the AGI buffer items of a Linux log).
+pub const BLFT_AGI: u16 = 7;
 pub const BLF_TYPE_SHIFT: u16 = 11;
 /// Inode cluster buffer size in bytes the cluster is aligned to (Linux default, derived from the
 /// ilf_len of inode items in logs of 4 KiB-block filesystems: 16 basic blocks).
@@ -61,6 +66,13 @@ pub const CLUSTER_BYTES: u32 = 8192;
 /// `write` may complete in any order relative to other writes and may be torn (sector prefix or
 /// subset) until a later `flush` returned, or unless `fua` is set (durable when the call
 /// returns). `preflush` makes every write that completed before this call durable first.
+///
+/// Completion: both calls are synchronous. `write` returns only when the write has COMPLETED (it
+/// is in the device cache, or on the media with `fua`), and `flush` / `preflush` cover exactly the
+/// writes whose calls have returned. The writer therefore never issues a flush while a write it
+/// wants covered is still in flight; an asynchronous port must keep that rule (wait for the home
+/// writes of an AIL push before the flush that precedes the tail move, and for every earlier
+/// record before the PREFLUSH of a later one).
 pub trait LogDev: BlockDev {
     fn write(&mut self, daddr: u64, data: &[u8], preflush: bool, fua: bool) -> Result<()>;
     /// Cache flush: every earlier write is durable when it returns.
@@ -97,6 +109,9 @@ pub struct Txn {
     res_bb: u64,
     bufs: BTreeMap<u64, Vec<(usize, usize)>>,
     inodes: BTreeSet<u64>,
+    /// Items this transaction holds (modified in core, not yet committed): the AIL must not
+    /// write them home.
+    held: BTreeSet<Key>,
     done: bool,
 }
 
@@ -129,6 +144,8 @@ pub struct XLog<D: LogDev> {
     cil: BTreeMap<Key, CilEntry>,
     cil_bytes: usize,
     ail: BTreeMap<Key, u64>,
+    /// Hold counts of items modified by open transactions.
+    held: BTreeMap<Key, u32>,
     bufs: BTreeMap<u64, Buf>,
     inodes: BTreeMap<u64, Vec<u8>>,
     rng: u64,
@@ -141,6 +158,9 @@ pub struct XLog<D: LogDev> {
     /// Blocks of the log the space accounting may use (<= the log size). Tests shrink it so the
     /// tail has to be pushed constantly; the on-disk geometry (wrap point) is unchanged.
     pub space_limit_bb: u32,
+    /// Keep an eighth of the log free for covering and the unmount record (default). Tests turn
+    /// it off to drive the head up to the tail of the previous record.
+    pub unmount_reserve: bool,
 }
 
 fn round_up(v: usize, to: usize) -> usize {
@@ -212,6 +232,9 @@ impl<D: LogDev> XLog<D> {
             let loc = log.locate()?;
             (loc, log.start, log.blocks, log.uuid)
         };
+        if sb.sectsize != 512 || !(sb.logsectsize == 0 || sb.logsectsize == 512) {
+            return Err(LogError::Unsupported("sector size other than 512"));
+        }
         if !loc.is_clean() {
             return Err(LogError::Unsupported("dirty log: replay it before writing"));
         }
@@ -234,6 +257,7 @@ impl<D: LogDev> XLog<D> {
             cil: BTreeMap::new(),
             cil_bytes: 0,
             ail: BTreeMap::new(),
+            held: BTreeMap::new(),
             bufs: BTreeMap::new(),
             inodes: BTreeMap::new(),
             rng: 0x9e37_79b9_7f4a_7c15 ^ u64::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7]]),
@@ -242,6 +266,7 @@ impl<D: LogDev> XLog<D> {
             stats: WStats::default(),
             iclog_bytes: ICLOG_BYTES,
             space_limit_bb: log_bb,
+            unmount_reserve: true,
         })
     }
 
@@ -326,14 +351,14 @@ impl<D: LogDev> XLog<D> {
         self.check()?;
         let need = Self::res_blocks(bytes);
         let lim = self.space_limit_bb as u64;
-        let reserve = need + lim / 8 + 8; // keep an eighth free for unmount/cover
+        let reserve = if self.unmount_reserve { need + lim / 8 + 8 } else { need }; // an eighth stays free for unmount/cover
         if need * 2 >= lim {
             return Err(LogError::LogFull);
         }
         for pass in 0..3 {
             if self.used_bb() + self.reserved_bb + self.cil_bb() + reserve <= lim {
                 self.reserved_bb += need;
-                return Ok(Txn { res_bb: need, bufs: BTreeMap::new(), inodes: BTreeSet::new(), done: false });
+                return Ok(Txn { res_bb: need, bufs: BTreeMap::new(), inodes: BTreeSet::new(), held: BTreeSet::new(), done: false });
             }
             match pass {
                 0 => self.ail_push_all()?,
@@ -348,8 +373,25 @@ impl<D: LogDev> XLog<D> {
 
     // ---- buffer cache ----
 
-    /// Bytes of the cached buffer at `daddr` (read on first use). `tag` is the blf type tag.
-    pub fn buf_get(&mut self, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
+    fn hold(&mut self, tp: &mut Txn, k: Key) {
+        if tp.held.insert(k) {
+            *self.held.entry(k).or_insert(0) += 1;
+        }
+    }
+
+    fn release(&mut self, tp: &mut Txn) {
+        for k in core::mem::take(&mut tp.held) {
+            if let Some(n) = self.held.get_mut(&k) {
+                *n -= 1;
+                if *n == 0 {
+                    self.held.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Load the buffer at `daddr` into the cache (read on first use). `tag` is the blf type tag.
+    fn buf_load(&mut self, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut Buf> {
         self.check()?;
         if !self.bufs.contains_key(&daddr) {
             let mut d = vec![0u8; len_bb as usize * BB];
@@ -363,7 +405,16 @@ impl<D: LogDev> XLog<D> {
         if b.len_bb != len_bb {
             return Err(LogError::Corrupt("buffer length mismatch"));
         }
-        Ok(&mut b.data[..])
+        Ok(b)
+    }
+
+    /// Bytes of the cached buffer at `daddr` (read on first use) for modification under `tp`: the
+    /// buffer is held by `tp` until it commits or cancels, so the AIL cannot write the in-core
+    /// change home before the transaction's checkpoint is durable. `tag` is the blf type tag.
+    pub fn buf_get(&mut self, tp: &mut Txn, daddr: u64, len_bb: u32, tag: u16) -> Result<&mut [u8]> {
+        self.buf_load(daddr, len_bb, tag)?;
+        self.hold(tp, Key::Buf(daddr));
+        Ok(&mut self.bufs.get_mut(&daddr).unwrap().data[..])
     }
 
     /// Record that `off..off+len` of the buffer was modified by `tp`.
@@ -389,21 +440,23 @@ impl<D: LogDev> XLog<D> {
         (daddr, cl_blocks * sb.blocksize / BB as u32, off)
     }
 
-    /// The in-core copy of inode `ino` in its disk (big endian) form.
-    pub fn inode_mut(&mut self, ino: u64) -> Result<&mut [u8]> {
+    /// The in-core copy of inode `ino` in its disk (big endian) form, held by `tp` until it
+    /// commits or cancels (see `buf_get`).
+    pub fn inode_mut(&mut self, tp: &mut Txn, ino: u64) -> Result<&mut [u8]> {
         self.check()?;
         if !self.inodes.contains_key(&ino) {
             let (daddr, len, off) = self.inode_cluster(ino);
             let isz = self.sb.inodesize as usize;
             let raw = {
-                let b = self.buf_get(daddr, len, BLFT_DINO)?;
-                b[off as usize..off as usize + isz].to_vec()
+                let b = self.buf_load(daddr, len, BLFT_DINO)?;
+                b.data[off as usize..off as usize + isz].to_vec()
             };
             if be16(&raw, 0) != DINODE_MAGIC || raw[4] != 3 || be64(&raw, 152) != ino {
                 return Err(LogError::Corrupt("inode: bad magic/version/number"));
             }
             self.inodes.insert(ino, raw);
         }
+        self.hold(tp, Key::Inode(ino));
         Ok(&mut self.inodes.get_mut(&ino).unwrap()[..])
     }
 
@@ -498,6 +551,7 @@ impl<D: LogDev> XLog<D> {
             let e = self.format_inode(ino);
             self.cil_put(Key::Inode(ino), e);
         }
+        self.release(&mut tp);
         self.stats.commits += 1;
         if self.cil_bytes as u64 > self.space_limit_bb as u64 * BB as u64 / 8 {
             self.log_force()?;
@@ -509,6 +563,7 @@ impl<D: LogDev> XLog<D> {
     pub fn trans_cancel(&mut self, mut tp: Txn) -> Result<()> {
         tp.done = true;
         self.reserved_bb = self.reserved_bb.saturating_sub(tp.res_bb);
+        self.release(&mut tp);
         if !tp.bufs.is_empty() || !tp.inodes.is_empty() {
             return Err(self.shutdown("cancelled dirty transaction"));
         }
@@ -656,18 +711,18 @@ impl<D: LogDev> XLog<D> {
         for (i, (d, n)) in recs.iter().enumerate() {
             // First record: flush what the checkpoint depends on. Commit record: flush the
             // preceding records and itself FUA, so the commit is never durable before them.
-            let lsn = self.write_record(d, *n, i == 0 || i == last, i == last)?;
+            // Every 8th record also flushes: a volatile cache can then drop records only inside
+            // the last 8 written, which is what the head search looks back over.
+            let lsn = self.write_record(d, *n, i == 0 || i == last || i % 8 == 0, i == last)?;
             if i == 0 {
                 start_lsn = lsn;
             }
         }
         self.stats.checkpoints += 1;
         for (k, _) in cil {
-            if let Key::Buf(d) = k {
-                if let Some(b) = self.bufs.get_mut(&d) {
-                    b.map.iter_mut().for_each(|w| *w = 0);
-                }
-            }
+            // The dirty-chunk map of a buffer item stays until its home write is flushed (AIL
+            // push): a relog carries every chunk that is not on disk, so the tail may pass the
+            // older checkpoint that held the earlier chunks.
             // Relogged items keep their place in the order by moving to the new LSN.
             self.ail.insert(k, start_lsn);
         }
@@ -688,6 +743,16 @@ impl<D: LogDev> XLog<D> {
         }
     }
 
+    /// An item may go home when no running transaction holds it and the CIL does not carry a
+    /// newer committed state of it (an inode also needs its cluster buffer free of both).
+    fn pushable(&self, k: &Key) -> bool {
+        let free = |k: &Key| !self.cil.contains_key(k) && !self.held.contains_key(k);
+        match k {
+            Key::Inode(ino) => free(k) && free(&Key::Buf(self.inode_cluster(*ino).0)),
+            Key::Buf(_) => free(k),
+        }
+    }
+
     fn tail_target(&self) -> u64 {
         self.ail.values().copied().min().unwrap_or(self.last_sync)
     }
@@ -696,7 +761,8 @@ impl<D: LogDev> XLog<D> {
     /// drop them from the AIL and move the tail.
     pub fn ail_push(&mut self, upto: u64) -> Result<()> {
         self.check()?;
-        let mut items: Vec<(Key, u64)> = self.ail.iter().filter(|(k, l)| **l <= upto && !self.cil.contains_key(k)).map(|(k, l)| (*k, *l)).collect();
+        let mut items: Vec<(Key, u64)> =
+            self.ail.iter().filter(|(k, l)| **l <= upto && self.pushable(k)).map(|(k, l)| (*k, *l)).collect();
         items.sort_by_key(|(_, l)| *l);
         if items.is_empty() {
             return Ok(());
@@ -714,7 +780,7 @@ impl<D: LogDev> XLog<D> {
                     }
                     ip[112..120].copy_from_slice(&lsn.to_be_bytes());
                     update_cksum(&mut ip, DINODE_CRC_OFF);
-                    self.buf_get(daddr, len, BLFT_DINO)?;
+                    self.buf_load(daddr, len, BLFT_DINO)?;
                     let b = self.bufs.get_mut(&daddr).unwrap();
                     b.data[off as usize..off as usize + isz].copy_from_slice(&ip);
                     dirty_bufs.entry(daddr).or_insert(0);
@@ -748,6 +814,12 @@ impl<D: LogDev> XLog<D> {
         self.stats.flushes += 1;
         for (k, _) in &items {
             self.ail.remove(k);
+            // Home and flushed: the buffer's logged chunks no longer need to ride along.
+            if let Key::Buf(d) = k {
+                if let Some(b) = self.bufs.get_mut(d) {
+                    b.map.iter_mut().for_each(|w| *w = 0);
+                }
+            }
         }
         self.stats.ail_pushes += 1;
         let t = self.tail_target();
@@ -771,7 +843,7 @@ impl<D: LogDev> XLog<D> {
         self.ail_push_all()?;
         for _ in 0..2 {
             let mut tp = self.trans_alloc(512)?;
-            self.buf_get(0, 1, BLFT_SB)?;
+            self.buf_get(&mut tp, 0, 1, BLFT_SB)?;
             self.log_buf(&mut tp, 0, 0, 3 * BLF_CHUNK)?;
             self.trans_commit(tp)?;
             self.log_force()?;
@@ -791,6 +863,39 @@ impl<D: LogDev> XLog<D> {
         Ok(())
     }
 
+    /// Bring the lazy superblock counters (icount, ifree, fdblocks) in line with the AG headers,
+    /// which carry the exact values: with lazy-count Linux trusts the superblock counters after a
+    /// clean unmount. Logs the superblock when a counter changes.
+    pub fn sync_sb_counters(&mut self) -> Result<()> {
+        self.check()?;
+        let (mut icount, mut ifree, mut fdblocks) = (0u64, 0u64, 0u64);
+        for ag in 0..self.sb.agcount {
+            let base = self.sb.agb_daddr(ag, 0);
+            let agf = self.buf_load(base + 1, 1, BLFT_AGF)?.data.clone();
+            let agi = self.buf_load(base + 2, 1, BLFT_AGI)?.data.clone();
+            if be32(&agf, 0) != AGF_MAGIC || be32(&agi, 0) != AGI_MAGIC {
+                return Err(self.shutdown("AG header magic at unmount"));
+            }
+            icount += be32(&agi, 16) as u64;
+            ifree += be32(&agi, 28) as u64;
+            fdblocks += be32(&agf, 52) as u64 + be32(&agf, 48) as u64 + be32(&agf, 60) as u64;
+        }
+        let cur = {
+            let b = self.buf_load(0, 1, BLFT_SB)?;
+            [be64(&b.data, 128), be64(&b.data, 136), be64(&b.data, 144)]
+        };
+        if cur == [icount, ifree, fdblocks] {
+            return Ok(());
+        }
+        let mut tp = self.trans_alloc(512)?;
+        let sbuf = self.buf_get(&mut tp, 0, 1, BLFT_SB)?;
+        for (i, v) in [icount, ifree, fdblocks].iter().enumerate() {
+            sbuf[128 + 8 * i..136 + 8 * i].copy_from_slice(&v.to_be_bytes());
+        }
+        self.log_buf(&mut tp, 0, 128, 24)?;
+        self.trans_commit(tp)
+    }
+
     /// Clean unmount: push, drain, cover, write the unmount record. The log is clean afterwards.
     pub fn unmount(&mut self) -> Result<()> {
         self.check()?;
@@ -799,6 +904,7 @@ impl<D: LogDev> XLog<D> {
         }
         self.log_force()?;
         self.ail_push_all()?;
+        self.sync_sb_counters()?;
         self.cover()?;
         self.write_unmount_record()?;
         self.unmounted = true;

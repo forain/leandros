@@ -29,7 +29,7 @@ const ROOT: u64 = 0; // replaced by the sb's root inode
 
 fn set_mode<D: LogDev>(xl: &mut XLog<D>, ino: u64, perm: u16) -> Result<()> {
     let mut tp = xl.trans_alloc(512)?;
-    let ip = xl.inode_mut(ino)?;
+    let ip = xl.inode_mut(&mut tp, ino)?;
     let m = u16::from_be_bytes([ip[2], ip[3]]);
     ip[2..4].copy_from_slice(&((m & 0o170000) | perm).to_be_bytes());
     xl.log_inode(&mut tp, ino)?;
@@ -84,8 +84,9 @@ fn flush_fua_ordering_of_a_checkpoint() {
     let ws: Vec<(bool, bool)> = xl.dev.journal.iter().filter_map(|e| if let Ev::W { pre, fua, .. } = e { Some((*pre, *fua)) } else { None }).collect();
     assert!(ws.len() >= 2, "expected a multi-record checkpoint, got {}", ws.len());
     assert!(ws[0].0 && !ws[0].1, "first record: PREFLUSH only");
-    for w in &ws[1..ws.len() - 1] {
-        assert!(!w.0 && !w.1, "middle records: plain");
+    for (i, w) in ws.iter().enumerate().skip(1).take(ws.len() - 2) {
+        assert!(!w.1, "middle records are never FUA");
+        assert_eq!(w.0, i % 8 == 0, "middle records flush only every 8th");
     }
     assert!(ws[ws.len() - 1].0 && ws[ws.len() - 1].1, "commit record: PREFLUSH|FUA");
     // home writes only after the commit, and the flush that covers them before the tail moves
@@ -117,11 +118,14 @@ fn corrupt_buffer_is_never_written_home() {
     let mut xl = XLog::open(dev, sb.clone()).unwrap();
     // log the superblock buffer, then break its magic in the cache before it goes home
     let mut tp = xl.trans_alloc(512).unwrap();
-    xl.buf_get(0, 1, BLFT_SB).unwrap()[108] = b'x';
+    xl.buf_get(&mut tp, 0, 1, BLFT_SB).unwrap()[108] = b'x';
     xl.log_buf(&mut tp, 0, 108, 1).unwrap();
     xl.trans_commit(tp).unwrap();
     xl.log_force().unwrap();
-    xl.buf_get(0, 1, BLFT_SB).unwrap()[0] = 0;
+    // an in-core change nobody logged (held by a transaction that never logs it, then cancelled)
+    let mut tp2 = xl.trans_alloc(512).unwrap();
+    xl.buf_get(&mut tp2, 0, 1, BLFT_SB).unwrap()[0] = 0;
+    xl.trans_cancel(tp2).unwrap();
     assert!(matches!(xl.ail_push_all(), Err(LogError::Shutdown(_))));
     let home = xl.dev.journal.iter().filter(|e| matches!(e, Ev::W { daddr, .. } if *daddr == 0)).count();
     assert_eq!(home, 0, "a buffer that failed verification must not be written");
@@ -190,4 +194,250 @@ fn wrapped_log_stamps_cycles_and_replays() {
     let rec = recover(&xl.dev, &sb).unwrap();
     assert_eq!(rec.stats.transactions, 1);
     assert_eq!(disk_mode(&xl.dev, &rec, &sb, sb.rootino), 0o744);
+}
+
+fn sector<D: BlockDev>(dev: &D, rec: &Recovered, daddr: u64) -> Vec<u8> {
+    let mut b = vec![0u8; 512];
+    rec.read(dev, daddr, &mut b).unwrap();
+    b
+}
+
+fn agf_put<D: LogDev>(xl: &mut XLog<D>, off: usize, v: [u8; 8]) -> Result<()> {
+    let mut tp = xl.trans_alloc(512)?;
+    xl.buf_get(&mut tp, 1, 1, BLFT_AGF)?[off..off + 8].copy_from_slice(&v);
+    xl.log_buf(&mut tp, 1, off, 8)?;
+    xl.trans_commit(tp)
+}
+
+#[test]
+fn relog_carries_chunks_that_are_not_home_yet() {
+    // M1: chunk 0 of the AGF changes in checkpoint 1, chunk 1 in 2 and 3; an AIL push in between
+    // moves the tail past checkpoint 1 while the AGF is pinned in the CIL and not home.
+    let Some((dev, sb)) = setup() else { return };
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    agf_put(&mut xl, 100, [1; 8]).unwrap();
+    xl.log_force().unwrap();
+    set_mode(&mut xl, sb.rootino, 0o640).unwrap();
+    agf_put(&mut xl, 132, [2; 8]).unwrap();
+    xl.log_force().unwrap();
+    agf_put(&mut xl, 132, [3; 8]).unwrap();
+    xl.ail_push_all().unwrap(); // the root inode goes home, the AGF (in the CIL) does not
+    xl.log_force().unwrap();
+    assert!(xl.tail() > Pos { cycle: 1, blk: 0 });
+    let rec = recover(&xl.dev, &sb).unwrap();
+    // replay from the moved tail: checkpoint 1 is behind it, so checkpoints 2/3 must carry chunk 0
+    let agf = sector(&xl.dev, &rec, 1);
+    assert_eq!(&agf[100..108], &[1; 8], "chunk 0 lost: relog dropped a chunk that was not home");
+    assert_eq!(&agf[132..140], &[3; 8]);
+}
+
+#[test]
+fn open_transaction_items_are_not_written_home() {
+    // M2: an AIL push (explicit and from trans_alloc pass 0) must not write an item that a
+    // running transaction has modified in core.
+    let Some((dev, sb)) = setup() else { return };
+    let root = sb.rootino;
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    set_mode(&mut xl, root, 0o644).unwrap();
+    xl.log_force().unwrap();
+    let (daddr, _, _) = xl.inode_cluster(root);
+    let homes = |xl: &XLog<SimDev>| xl.dev.journal.iter().filter(|e| matches!(e, Ev::W { daddr: d, .. } if *d == daddr)).count();
+    let mut tp = xl.trans_alloc(512).unwrap();
+    let ip = xl.inode_mut(&mut tp, root).unwrap();
+    ip[2..4].copy_from_slice(&0o777u16.to_be_bytes());
+    xl.log_inode(&mut tp, root).unwrap();
+    xl.ail_push_all().unwrap();
+    assert_eq!(homes(&xl), 0, "explicit push wrote an uncommitted inode");
+    let lim = xl.space_limit_bb;
+    xl.space_limit_bb = 9;
+    assert_eq!(xl.trans_alloc(1024).err(), Some(LogError::LogFull));
+    xl.space_limit_bb = lim;
+    assert_eq!(homes(&xl), 0, "trans_alloc pass 0 wrote an uncommitted inode");
+    xl.trans_commit(tp).unwrap();
+    xl.log_force().unwrap();
+    xl.ail_push_all().unwrap();
+    assert_eq!(homes(&xl), 1, "after the commit the push writes it");
+}
+
+#[test]
+fn long_checkpoints_flush_every_eighth_record() {
+    // M3: no more than 8 records of a checkpoint can be unflushed at once.
+    let Some((dev, sb)) = setup() else { return };
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    xl.iclog_bytes = 64;
+    for i in 0..6u64 {
+        let mut tp = xl.trans_alloc(512).unwrap();
+        let ino = sb.rootino + i;
+        if let Ok(ip) = xl.inode_mut(&mut tp, ino) {
+            ip[2..4].copy_from_slice(&0o700u16.to_be_bytes());
+            xl.log_inode(&mut tp, ino).unwrap();
+        }
+        xl.trans_commit(tp).unwrap();
+    }
+    xl.log_force().unwrap();
+    let ws: Vec<(bool, bool)> = xl.dev.journal.iter().filter_map(|e| if let Ev::W { pre, fua, .. } = e { Some((*pre, *fua)) } else { None }).collect();
+    assert!(ws.len() >= 20, "want a checkpoint of 20+ records, got {}", ws.len());
+    for (i, w) in ws.iter().enumerate() {
+        let last = i == ws.len() - 1;
+        assert_eq!(w.0, i == 0 || last || i % 8 == 0, "record {} preflush", i);
+        assert_eq!(w.1, last, "record {} fua", i);
+    }
+}
+
+#[test]
+fn unmount_syncs_the_lazy_counters() {
+    // S8: the superblock counters are brought in line with the AG headers at unmount.
+    let Some((mut dev, sb)) = setup() else { return };
+    let mut s0 = [0u8; 512];
+    dev.read(0, &mut s0).unwrap();
+    let want = u64::from_be_bytes(s0[128..136].try_into().unwrap());
+    let mut bad = s0;
+    bad[128..136].copy_from_slice(&(want + 7).to_be_bytes());
+    dev.ov.insert(0, bad);
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    xl.unmount().unwrap();
+    let rec = recover(&xl.dev, &sb).unwrap();
+    assert!(rec.clean);
+    let mut now = [0u8; 512];
+    xl.dev.read(0, &mut now).unwrap();
+    assert_eq!(u64::from_be_bytes(now[128..136].try_into().unwrap()), want, "icount not synced");
+}
+
+/// Replay every journal write but the ones `skip` rejects into a fresh device over the same base.
+fn rebuild(base: &File, journal: &[Ev], skip: &dyn Fn(usize, u64, &[u8]) -> Option<(u64, Vec<u8>)>) -> SimDev {
+    let mut d = SimDev::new(base.try_clone().unwrap());
+    for (i, e) in journal.iter().enumerate() {
+        if let Ev::W { daddr, data, .. } = e {
+            match skip(i, *daddr, data) {
+                Some((a, v)) => {
+                    if !v.is_empty() {
+                        d.write(a, &v, false, false).unwrap();
+                    }
+                }
+                None => d.write(*daddr, data, false, false).unwrap(),
+            }
+        }
+    }
+    d
+}
+
+#[test]
+fn stale_record_of_the_previous_lap_does_not_hide_a_hole() {
+    // S1: a physically wrapped log; a middle record of the newest lap never landed and its blocks
+    // still hold a valid record of the previous lap with the same length.
+    let Some((mut dev, sb)) = setup() else { return };
+    let n = Log::new(&dev, &sb).unwrap().blocks;
+    let base = File::open(std::env::var("XFS_TEST_IMG").unwrap()).unwrap();
+    format_clean_log(&mut dev, &sb, 3, 100).unwrap();
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    xl.dev.journal.clear();
+    let mut i = 0u16;
+    // every checkpoint is one 2-block record, so the records of two laps line up block for block
+    let mut bump = |xl: &mut XLog<SimDev>| {
+        set_mode(xl, sb.rootino, 0o700 + (i % 8)).unwrap();
+        i += 1;
+        xl.log_force().unwrap();
+    };
+    while xl.head().cycle == 3 {
+        bump(&mut xl);
+    }
+    assert_eq!(xl.head().blk, 0, "laps must line up");
+    while xl.head().blk < 144 {
+        bump(&mut xl);
+    }
+    let cycle = xl.head().cycle;
+    // journal index of the first record of the new lap (block 0), then one write per record
+    let log_start = Log::new(&xl.dev, &sb).unwrap().start;
+    let first = xl.dev.journal.iter().rposition(|e| matches!(e, Ev::W { daddr, .. } if *daddr == log_start)).unwrap();
+    let mut prefix = SimDev::new(base.try_clone().unwrap());
+    for e in &xl.dev.journal[..first] {
+        if let Ev::W { daddr, data, .. } = e {
+            prefix.write(*daddr, data, false, false).unwrap();
+        }
+    }
+    // Variants: the log ends after record `end` of the new lap and record `hole` never landed,
+    // while the blocks of `hole` (block 2 * hole >= 104) hold the valid previous-lap record.
+    // Where the cycle bisection happens to probe the hole it finds it by itself; where it does
+    // not, only the predecessor check of the prev-chain walk does.
+    let mut checked = 0;
+    for end in 54..=70usize {
+        for hole in (end - 7).max(52)..end {
+            let mut d = SimDev::new(base.try_clone().unwrap());
+            d.ov = prefix.ov.clone();
+            for (j, e) in xl.dev.journal[first..=first + end].iter().enumerate() {
+                if let (Ev::W { daddr, data, .. }, true) = (e, j != hole) {
+                    d.write(*daddr, data, false, false).unwrap();
+                }
+            }
+            let loc = Log::new(&d, &sb).unwrap().locate().unwrap();
+            assert_eq!(loc.head, Pos { cycle, blk: 2 * hole as u32 }, "end {} hole {}: head must stop before the hole", end, hole);
+            recover(&d, &sb).unwrap_or_else(|e| panic!("end {} hole {}: {:?}", end, hole, e));
+            checked += 1;
+        }
+    }
+    assert!(checked > 80);
+    let _ = n;
+}
+
+#[test]
+fn torn_head_that_overwrote_the_old_tail() {
+    // S2: the head laps the tail; the newest record is torn (its header sector never landed)
+    // and its blocks overwrote the old tail record that the previous record points to.
+    let Some((dev, sb)) = setup() else { return };
+    let base = File::open(std::env::var("XFS_TEST_IMG").unwrap()).unwrap();
+    let root = sb.rootino;
+    let mut xl = XLog::open(dev, sb.clone()).unwrap();
+    xl.unmount_reserve = false;
+    // an inode of an early checkpoint stays held by an open transaction: the tail cannot move
+    let other = root + 1;
+    let mut t0 = xl.trans_alloc(512).unwrap();
+    xl.inode_mut(&mut t0, other).unwrap()[2..4].copy_from_slice(&0o755u16.to_be_bytes());
+    xl.log_inode(&mut t0, other).unwrap();
+    xl.trans_commit(t0).unwrap();
+    xl.log_force().unwrap();
+    let mut hold = xl.trans_alloc(512).unwrap();
+    xl.inode_mut(&mut hold, other).unwrap()[2..4].copy_from_slice(&0o700u16.to_be_bytes());
+    xl.log_inode(&mut hold, other).unwrap();
+    let tail0 = xl.tail();
+    let mut i = 0u16;
+    loop {
+        match xl.trans_alloc(512) {
+            Ok(mut tp) => {
+                let ip = xl.inode_mut(&mut tp, root).unwrap();
+                ip[2..4].copy_from_slice(&(0o600 + (i % 8)).to_be_bytes());
+                i += 1;
+                xl.log_inode(&mut tp, root).unwrap();
+                xl.trans_commit(tp).unwrap();
+                xl.log_force().unwrap();
+            }
+            Err(LogError::LogFull) => break,
+            Err(e) => panic!("{:?}", e),
+        }
+    }
+    assert_eq!(xl.tail(), tail0, "the held inode pins the tail");
+    xl.trans_commit(hold).unwrap();
+    xl.log_force().unwrap();
+    xl.ail_push_all().unwrap(); // everything home: the tail jumps to the newest record
+    assert!(xl.tail() > tail0);
+    let jn = xl.dev.journal.len();
+    // one big checkpoint reaches over the old tail
+    let mut tp = xl.trans_alloc(512).unwrap();
+    for k in 0..60u64 {
+        let ino = root + k;
+        if let Ok(ip) = xl.inode_mut(&mut tp, ino) {
+            ip[2..4].copy_from_slice(&0o711u16.to_be_bytes());
+            xl.log_inode(&mut tp, ino).unwrap();
+        }
+    }
+    xl.trans_commit(tp).unwrap();
+    xl.log_force().unwrap();
+    let big = (jn..xl.dev.journal.len()).filter(|e| matches!(xl.dev.journal[*e], Ev::W { .. })).next().unwrap();
+    let tail_bb = Log::new(&xl.dev, &sb).unwrap().start + tail0.blk as u64;
+    match &xl.dev.journal[big] {
+        Ev::W { daddr, data, .. } => assert!(*daddr < tail_bb && tail_bb < *daddr + (data.len() / 512) as u64, "the big record must cover the old tail"),
+        _ => unreachable!(),
+    }
+    let dev2 = rebuild(&base, &xl.dev.journal, &|i, d, v| if i == big { Some((d + 1, v[512..].to_vec())) } else { None });
+    let rec = recover(&dev2, &sb).expect("recovery must skip the overwritten tail records");
+    assert!(rec.stats.transactions >= 1);
 }
