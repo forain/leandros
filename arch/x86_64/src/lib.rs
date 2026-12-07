@@ -614,9 +614,21 @@ pub extern "C" fn arch_timer_arm_deadline(deadline_ns: u64) { timer::arm_deadlin
 /// than aim the interrupt at the wrong CPU.
 #[no_mangle]
 pub unsafe extern "C" fn arch_msi_message(vector: u32, addr: *mut u64, data: *mut u32) -> bool {
+    arch_msi_message_cpu(vector, 0, addr, data)
+}
+
+/// [`arch_msi_message`] aimed at CPU index `cpu` (its APIC ID, which is what the destination field
+/// carries in both xAPIC and x2APIC mode: the compatibility format has 8 destination bits, so a CPU
+/// whose x2APIC ID exceeds 255 cannot be targeted without interrupt remapping and is refused).
+/// Index 0 is always accepted (the BSP); any other index must be a CPU that has been assigned.
+#[no_mangle]
+pub unsafe extern "C" fn arch_msi_message_cpu(vector: u32, cpu: u32, addr: *mut u64, data: *mut u32) -> bool {
     if vector < 0x20 || vector > 0xFE { return false; }
     const MSI_ADDR_BASE: u64 = 0xFEE0_0000;
-    let dest_apic_id = cpus::bsp_apic_id() as u64;
+    let dest_apic_id = if cpu == 0 { cpus::bsp_apic_id() } else {
+        if cpu as usize >= cpus::assigned() { return false; }
+        cpus::apic_id_of(cpu as usize)
+    } as u64;
     if dest_apic_id > 0xFF { return false; }
     *addr = MSI_ADDR_BASE | (dest_apic_id << 12);
     *data = vector & 0xFF;
