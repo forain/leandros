@@ -90,7 +90,7 @@ one() {
 }
 scencase() { # SCEN BASEKIND SEED K MODE
   local b="$xa"; [ "$2" = xp ] && b="$xp"
-  runcase "$3" "$b" "$1" "$4" "$5" "$1-$3-$4"
+  runcase "$3" "$b" "$1" "$4" "$5" "$1-$3-$4-$5"
 }
 cleanone() {
   s="$1"; f="$W/f$s.img"; base="$xa"; export XFSINODE_SCEN=; [ $((s % 2)) = 0 ] && [ "$xp" != "$xa" ] && { base="$xp"; export XFSINODE_SCEN=sparse; }
