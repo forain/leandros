@@ -116,6 +116,8 @@ pub mod drm_class;
 pub mod syncobj_core;
 pub mod hostvis_core;
 pub mod v3d_va_core;
+/// V3D `SUBMIT_CPU` parsing and CPU job byte work; host-tested in drivers/v3d-tests.
+pub mod v3d_cpu;
 /// Seam for a GPU driver in another crate answering a driver-private DRM UAPI
 /// (the NVIDIA nouveau-UAPI layer in drivers/nvidia).
 pub mod gpu_uapi;

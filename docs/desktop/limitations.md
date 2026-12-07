@@ -42,8 +42,7 @@ this page is the explanation.
   Access dialog first; without an answer (or a "screenshot" entry in the permission store) the
   non-interactive call returns response 2 after 25 s. With the grant the cosmic backend's
   screencopy capture works (`leandros-sysbus portal screenshot`, 1280x800 PNG).
-- **Firefox is still heavy during YouTube** (about 310 % total CPU on the laptop, Firefox
-  decoding in software unless hardware decode is enabled) and a first greetd login after boot
+- **Firefox video decode is hardware only where a driver exists.** On the laptop, VA-API decodes H.264 and HEVC (the RDD process burns no CPU); on the Pi 5, HEVC goes through the V4L2 decoder ([v4l2-hevc.md](../graphics/v4l2-hevc.md)) at about 2 % CPU. Elsewhere (QEMU guests, other codecs, 10-bit HEVC) it decodes in software and is heavy. A first greetd login after boot
   once failed on the laptop and was not reproduced (diagnostics are in
   [login.md](login.md#login-diagnostics-and-the-greetd-build-cache)).
 
@@ -92,8 +91,8 @@ this page is the explanation.
 
 - **QEMU was the first place the desktop was verified.** COSMIC now also renders on the
   HP EliteBook's Intel graphics, on an NVIDIA RTX 3070 PC and, since 2026-11-25, on a Raspberry Pi 5
-  (v3d, scanned out through the HVS, on a real monitor attached before power-on; its frame rate is
-  unmeasured and HDMI audio is unconfirmed). Low frame rates and software video decode remain open
+  (v3d, scanned out through the HVS, on a real monitor attached before power-on, see
+  [pi-kms.md](../graphics/pi-kms.md)). Low frame rates and software video decode remain open
   ([../hardware/README.md](../hardware/README.md)).
 - **cosmic-comp is never fully idle.** It does an allocate/free cycle per wakeup; the kernel
   side of the idle cost was cut (greeter dispatches roughly halved, host QEMU CPU at idle

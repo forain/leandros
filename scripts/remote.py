@@ -58,10 +58,12 @@ The Pi's boot FAT is not reachable from LeandrOS (the SD driver exposes only
 the f2fs root partition), so kernels live in the root at /boot/pi/<slot>/ and
 are entered by kexec. The card's kernel.img (what the firmware boots after a
 power cycle) is never written: a bad trial is recovered by power-cycling.
-  pi-deploy [--kernel F] [--initrd F] [--append ARGS] [--no-exec] [--timeout S]
+  pi-deploy [--kernel F] [--initrd F] [--append ARGS] [--safe [SECS]] [--no-exec] [--timeout S]
                          upload the rpi5 build (target/final-aarch64/kernel-direct
                          + initrd-aarch64.cpio) to /boot/pi/trial, kexec into it,
-                         wait for sshd and check uname -v changed
+                         wait for sshd and check uname -v changed. --safe arms the trial
+                         (tryboot.arm=SECS, default 600): unconfirmed, the Pi resets itself
+                         to the card's kernel.img; pi-promote confirms it
   pi-boot <good|prev|trial> [--append ARGS]   kexec into a slot (e.g. back to
                          good after a power cycle booted the card's kernel.img)
   pi-promote             trial -> good (old good -> prev), in the root only
@@ -957,7 +959,7 @@ def pi_check_elf(path):
         die(f"{path}: no arm64 Image header")
 
 
-TRIAL_ARGS = ("leandros.tryboot=", "tryboot.deadline=")
+TRIAL_ARGS = ("leandros.tryboot=", "tryboot.deadline=", "tryboot.arm=")
 
 
 def strip_trial_args(cmdline):
@@ -1029,6 +1031,12 @@ def cmd_pi_deploy(t, a):
     i = a.initrd or os.path.join(REPO, "initrd-aarch64.cpio")
     pi_check_elf(k)
     bid_check(k, i)
+    append = a.append
+    if a.safe is not None:
+        # tryboot.arm=<secs>: an unconfirmed kexec trial resets the Pi after <secs> (+60 s hardware backstop),
+        # and the firmware then boots the card's kernel.img. Confirm with pi-promote or `reboot tryboot-commit`.
+        append = ((append + " ") if append else "") + f"tryboot.arm={a.safe}"
+        print(f"--safe: the trial resets the Pi if not confirmed within {a.safe} s (pi-promote confirms it)")
     t.run(f"mkdir -p {PI_DIR}/trial")
     upload(t, [(k, f"{PI_DIR}/trial/kernel", None), (i, f"{PI_DIR}/trial/initrd", None)])
     rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -1036,7 +1044,7 @@ def cmd_pi_deploy(t, a):
     if a.no_exec:
         print(f"staged in {PI_DIR}/trial (not booted)")
         return
-    sys.exit(0 if pi_kexec(t, "trial", a.append, a.timeout) else 1)
+    sys.exit(0 if pi_kexec(t, "trial", append, a.timeout) else 1)
 
 
 def cmd_pi_boot(t, a):
@@ -1053,6 +1061,8 @@ def cmd_pi_promote(t, a):
     t.out(f"cd {PI_DIR} && rm -rf prev.tmp && (test -d good && mv good prev.tmp || true) && "
           f"mkdir good && cp trial/kernel trial/initrd trial/info good/ && sync && "
           f"rm -rf prev && (test -d prev.tmp && mv prev.tmp prev || true) && sync")
+    # A --safe trial (tryboot.arm) is confirmed by promoting it; a no-op on an unarmed kernel.
+    t.run("/bin/reboot tryboot-commit", check=False)
     print(t.out(f"cat {PI_DIR}/good/info").strip() + " is now good. NOTE: the card's kernel.img is unchanged; "
           "after a power cycle run `remote.py pi-boot good`.")
 
@@ -1215,6 +1225,8 @@ def main():
     p = sub.add_parser("wait"); p.add_argument("--timeout", type=int, default=300)
     sub.add_parser("forget-host")
     p = sub.add_parser("pi-deploy"); p.add_argument("--kernel"); p.add_argument("--initrd"); p.add_argument("--append")
+    p.add_argument("--safe", nargs="?", type=int, const=600, default=None, metavar="SECS",
+                   help="arm the trial with tryboot.arm=SECS (default 600): unless pi-promote (or `reboot tryboot-commit`) confirms it in time, the Pi resets itself to the card's kernel.img; the default (no --safe) is unchanged")
     p.add_argument("--no-exec", action="store_true"); p.add_argument("--timeout", type=int, default=240)
     p = sub.add_parser("pi-boot"); p.add_argument("slot", choices=["good", "prev", "trial"]); p.add_argument("--append")
     p.add_argument("--timeout", type=int, default=240)

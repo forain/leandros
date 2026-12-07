@@ -302,3 +302,35 @@ fn csd_check_ignores_empty_dispatch() {
     a.cfg[5] = 0x1234_5000;
     assert_eq!(a.check(&[]), Ok(()));
 }
+
+#[test]
+fn csd_cpu_chain_tolerates_cpu_extensions() {
+    // Mesa's chain for an indirect CSD: MULTI_SYNC -> CPU_INDIRECT_CSD.
+    let mut m = HashMap::new();
+    let mut e = vec![0u8; 16];
+    put32(&mut e, 8, EXT_ID_CPU_FIRST);
+    m.insert(0x200u64, e);
+    m.insert(0x100, ms(0x200, 0x2000, 0x3000, 1, 2, 5));
+    m.insert(0x2000, sems(&[4]));
+    m.insert(0x3000, sems(&[8, 9]));
+    let p = plan_syncs_csd_cpu(0x100, &mut |x, buf| Mem(m.clone()).read(x, buf)).unwrap();
+    assert_eq!((p.bin_in, p.out, p.multisync), (vec![4], vec![8, 9], true));
+    // CPU extension first, multisync later
+    let mut e = vec![0u8; 16];
+    put64(&mut e, 0, 0x100); put32(&mut e, 8, EXT_ID_CPU_LAST);
+    m.insert(0x300, e);
+    m.insert(0x100, ms(0, 0x2000, 0x3000, 1, 2, 5));
+    let p = plan_syncs_csd_cpu(0x300, &mut |x, buf| Mem(m.clone()).read(x, buf)).unwrap();
+    assert_eq!(p.out, vec![8, 9]);
+    // no chain: nothing
+    let p = plan_syncs_csd_cpu(0, &mut |_, _| panic!("no user reads")).unwrap();
+    assert!(!p.multisync && p.out.is_empty());
+    // the strict walker used by SUBMIT_CL/TFU/CSD still refuses a CPU extension id
+    let mut a = ClArgs::default();
+    a.flags = SUBMIT_EXTENSION; a.extensions = 0x200; a.rcl_end = 1;
+    let mut m2 = HashMap::new();
+    let mut e = vec![0u8; 16];
+    put32(&mut e, 8, EXT_ID_CPU_FIRST);
+    m2.insert(0x200u64, e);
+    assert_eq!(plan_syncs(&a, &mut |x, buf| Mem(m2.clone()).read(x, buf)), Err(SubmitError::Inval));
+}

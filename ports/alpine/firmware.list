@@ -26,6 +26,7 @@ x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8402-1.fw.zst rtl_nic/rtl8
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8106e-1.fw.zst rtl_nic/rtl8106e-1.fw
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8106e-2.fw.zst rtl_nic/rtl8106e-2.fw
 x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8107e-2.fw.zst rtl_nic/rtl8107e-2.fw
+x86_64 linux-firmware-rtl_nic lib/firmware/rtl_nic/rtl8125b-2.fw.zst rtl_nic/rtl8125b-2.fw
 # MediaTek MT7921 (lane mtfw, orch/designs/mt7921.md): patch + RAM code, loaded as separate files (licence: never linked into any binary)
 x86_64 linux-firmware-mediatek lib/firmware/mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin.zst mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin
 x86_64 linux-firmware-mediatek lib/firmware/mediatek/WIFI_RAM_CODE_MT7961_1.bin.zst mediatek/WIFI_RAM_CODE_MT7961_1.bin

@@ -342,7 +342,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     } else if cl.split_ascii_whitespace().any(|t| t == "wdog.selftest=2") {
         sched::wdog_selftest_arm_forever();
     }
-    if cl.split_ascii_whitespace().any(|t| t == "wdog.klog=1") { sched::wdog_klog_enable(); }
+    // Stall / soft-lockup / watchdog-stop evidence goes to the persistent klog too: default on
+    // for the Pi 5 (no serial port in the field), `wdog.klog=0` opts out, `=1` forces it elsewhere.
+    if cl.split_ascii_whitespace().any(|t| t == "wdog.klog=1")
+        || (cfg!(feature = "rpi5") && !cl.split_ascii_whitespace().any(|t| t == "wdog.klog=0")) { sched::wdog_klog_enable(); }
+    // /dev/watchdog (lane piwdt): `wdt.user=0` removes the device and keeps the kernel feeding.
+    sched::wdtdev::configure(!cl.split_ascii_whitespace().any(|t| t == "wdt.user=0"));
     #[cfg(target_arch = "x86_64")]
     drivers::lapinv::run(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or(""));
     drivers::nvidia_probe::run(
@@ -440,6 +445,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sched::spawn(net_server::net_daemon, 0).map(|p| sched::set_comm(p, b"netd"));
     crate::netwatch::init();
     crate::tryboot::init();
+    crate::softdog::init();
     #[cfg(target_arch = "x86_64")] crate::lappower::init(boot_info.rsdp_addr, boot_info.hhdm_offset, crate::boot_cmdline().unwrap_or("")); // ACPI power poll + /sys/class/{power_supply,backlight} + lid/power-button evdev
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl

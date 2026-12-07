@@ -27,7 +27,11 @@ build_one() {
     -I"$dev/usr/include" -L"$dev/usr/lib" -Wl,--allow-shlib-undefined -s \
     -o "$out/vkprobe.tmp" "$HERE/vkprobe.c" -l:libvulkan.so.1
   mv "$out/vkprobe.tmp" "$out/vkprobe"
-  echo "built $out/{gpuprobe,es31test,vkprobe}"
+  cc -O2 -std=gnu11 -Wall -Wno-unused-parameter -fno-stack-protector -D_FORTIFY_SOURCE=0 \
+    -I"$dev/usr/include" -L"$dev/usr/lib" -Wl,--allow-shlib-undefined -s \
+    -o "$out/vkquery.tmp" "$HERE/vkquery.c" -l:libvulkan.so.1
+  mv "$out/vkquery.tmp" "$out/vkquery"
+  echo "built $out/{gpuprobe,es31test,vkprobe,vkquery}"
 }
 case "$WHAT" in
   all) build_one x86_64; build_one aarch64 ;;

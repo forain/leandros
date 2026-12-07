@@ -179,7 +179,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
     if leader == 0 {
         let failures = session_main(master, slave);
-        _exit(failures);
+        // exit, not _exit: flush the buffered puts lines (stdout redirected to a file would lose them).
+        exit(failures);
     }
     close(master);
     close(slave);
@@ -415,9 +416,13 @@ unsafe fn own_pgrp() -> bool { setpgid(0, 0) == 0 }
 unsafe fn read_slave_then_exit(slave: c_int, notify: c_int) -> ! {
     if notify >= 0 { write(notify, b"r".as_ptr(), 1); }
     loop {
-        let mut b = 0u8;
-        let r = read(slave, &mut b, 1);
-        if r == 1 { _exit(0); }
+        // A whole line, not one byte: a canonical read of 1 byte from "x\n"
+        // leaves the "\n" queued, and the next case's reader would then take
+        // it the moment it is continued and exit before the parent has
+        // collected its WCONTINUED report (steps 8/9 of background_read_sigttin).
+        let mut b = [0u8; 64];
+        let r = read(slave, b.as_mut_ptr(), b.len());
+        if r >= 1 { _exit(0); }
         if r == 0 { _exit(98); }
         let e = errno();
         if e == EIO { _exit(EIO); }
