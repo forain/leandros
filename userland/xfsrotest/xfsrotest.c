@@ -233,6 +233,23 @@ static int autodetect(const char *image, char *dev, char *mdev) {
 	if (!mdev[0]) return 0;
 	size_t n; char *u = find_section(mdev, image, "uuid", &n);
 	if (!u) return 0;
+	/* XFSRO_NTH=k: images made from one base share a uuid; take the k-th XFS disk in device order
+	 * (the host script attaches them in the same order) instead of matching the uuid. */
+	const char *nth = getenv("XFSRO_NTH");
+	if (nth) {
+		int want = atoi(nth), seen = 0;
+		for (char c = 'a'; c <= 'z'; c++) {
+			char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
+			int fd = open(p, O_RDONLY);
+			if (fd < 0) continue;
+			uint8_t b[512];
+			if (pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && !memcmp(b, "XFSB", 4)) {
+				if (seen++ == want) { strcpy(dev, p); close(fd); return 1; }
+			}
+			close(fd);
+		}
+		return 0;
+	}
 	for (char c = 'a'; c <= 'z'; c++) {
 		char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
 		int fd = open(p, O_RDONLY);
@@ -247,7 +264,37 @@ static int autodetect(const char *image, char *dev, char *mdev) {
 	return 0;
 }
 
+/* XFSRO_EXPECT_REFUSE=1 XFSRO_NTH=k: the k-th XFS disk carries a hostile dirty log; a read-only mount
+ * must be refused (EUCLEAN) and the guest must survive it. No manifest is involved. */
+static int expect_refuse(const char *image) {
+	int want = atoi(getenv("XFSRO_NTH") ? getenv("XFSRO_NTH") : "0"), seen = 0;
+	char dev[32] = "";
+	for (char c = 'a'; c <= 'z' && !dev[0]; c++) {
+		char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
+		int fd = open(p, O_RDONLY);
+		if (fd < 0) continue;
+		uint8_t b[512];
+		if (pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && !memcmp(b, "XFSB", 4) && seen++ == want) strcpy(dev, p);
+		close(fd);
+	}
+	if (!dev[0]) { printf("no XFS disk number %d\n", want); printf("xfsrotest %s: FAIL\n", image); return 1; }
+	snprintf(g_root, sizeof g_root, "/mnt/xfs-%s", image);
+	mkdir("/mnt", 0755); mkdir(g_root, 0755);
+	errno = 0;
+	int r = mount(dev, g_root, "xfs", MS_RDONLY, "");
+	int e = errno;
+	if (r == 0) umount(g_root);
+	printf("hostile log on %s: mount ro -> %d errno %d\n", dev, r, e);
+	rep("hostile_log_refused", r != 0 && e == 117 /* EUCLEAN */);
+	/* the guest is alive and the server still answers: a second attempt gives the same answer */
+	errno = 0;
+	rep("refused_again_not_crashed", mount(dev, g_root, "xfs", MS_RDONLY, "") != 0 && errno == 117);
+	printf("xfsrotest %s: %s\n", image, fails ? "FAIL" : "PASS");
+	return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc >= 2 && getenv("XFSRO_EXPECT_REFUSE")) return expect_refuse(argv[1]);
 	if (argc < 2) { fprintf(stderr, "usage: xfsrotest <image> [<xfs-blockdev> <manifest-blockdev>]\n"); return 2; }
 	char devb[32], mdevb[32];
 	const char *image = argv[1], *dev, *mdev;
@@ -277,7 +324,10 @@ int main(int argc, char **argv) {
 	rep("rw_mount_refused", rw != 0 && errno == EROFS);
 	if (rw == 0) { umount(g_root); }
 
-	if (mount(dev, g_root, "xfs", MS_RDONLY, "") != 0) { printf("mount ro: errno %d\n", errno); rep("mount_ro", 0); printf("xfsrotest %s: FAIL\n", image); return 1; }
+	/* XFSRO_DATA: mount data string of the read-only mount (the negative control of xfsrecov uses
+	 * "norecovery": a dirty log must then NOT show the recovered tree) */
+	const char *mdata = getenv("XFSRO_DATA") ? getenv("XFSRO_DATA") : "";
+	if (mount(dev, g_root, "xfs", MS_RDONLY, mdata) != 0) { printf("mount ro: errno %d\n", errno); rep("mount_ro", 0); printf("xfsrotest %s: FAIL\n", image); return 1; }
 	rep("mount_ro", 1);
 	errno = 0;
 	rep("second_mount_refused", mount(dev, g_root, "xfs", MS_RDONLY, "") != 0);
