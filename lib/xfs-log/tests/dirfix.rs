@@ -136,18 +136,151 @@ fn xattr_survives_short_form_growth() {
     finish(xl, &base, "xattr", true);
 }
 
-#[test]
-fn inactivate_refuses_inodes_with_blocks() {
+/// Unlink and inactivate the inodes that own blocks the data-fork-of-a-regular-file path used to leave
+/// alone (remote symlink, attribute fork extents), then a plain file.
+fn unlink_all(clean: bool, name: &str) {
     let Some((mut xl, root, base)) = open("XFS_FIX_IMG") else { return };
-    for n in [&b"rs"[..], b"fa", b"fb"] {
+    for n in [&b"rs"[..], b"fa", b"fb", b"plain"] {
         let (ino, gone) = unlink(&mut xl, root, n, NOW).unwrap();
         assert!(gone);
-        let r = inactivate(&mut xl, ino);
-        assert!(r.is_err(), "{}: an inode that still owns blocks was freed", String::from_utf8_lossy(n));
+        inactivate(&mut xl, ino).unwrap_or_else(|e| panic!("{}: {:?}", String::from_utf8_lossy(n), e));
+        let ip = xl.inode_view(ino).unwrap();
+        assert_eq!(be64(&ip, 64), 0, "{}: blocks left on a freed inode", String::from_utf8_lossy(n));
     }
-    // a plain file and a directory without blocks are freed
-    let (ino, _) = unlink(&mut xl, root, b"plain", NOW).unwrap();
+    finish(xl, &base, name, clean);
+}
+
+fn be64(b: &[u8], o: usize) -> u64 {
+    u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Linux processes the unlinked lists only in log recovery, so after a CLEAN unmount the blocks of an
+/// inode we left on the list would leak: all of them must be freed by `inactivate` itself.
+#[test]
+fn inactivate_frees_symlink_and_attr_blocks_clean() {
+    unlink_all(true, "unlink");
+}
+
+/// The same, crashed after the force (Linux replays the log).
+#[test]
+fn inactivate_frees_symlink_and_attr_blocks_crash() {
+    unlink_all(false, "unlinkcrash");
+}
+
+/// A directory that grew to the leaf form and shrank back, removed with rmdir, then freed clean.
+#[test]
+fn rmdir_of_a_grown_directory_clean() {
+    let Some((mut xl, root, base)) = open("XFS_FIX_IMG") else { return };
+    let d = create(&mut xl, root, b"bd", 0o040755, 0, 0, None, NOW).unwrap();
+    for i in 0..300 {
+        create(&mut xl, d, format!("bigdir_entry_{:04}_{}", i, "z".repeat(30)).as_bytes(), 0o100644, 0, 0, None, NOW).unwrap();
+    }
+    assert_ne!(Dir::load(&xl, d).unwrap().form, Form::Sf);
+    for i in 0..300 {
+        let (ino, gone) = unlink(&mut xl, d, format!("bigdir_entry_{:04}_{}", i, "z".repeat(30)).as_bytes(), NOW).unwrap();
+        assert!(gone);
+        inactivate(&mut xl, ino).unwrap();
+    }
+    let ino = rmdir(&mut xl, root, b"bd", NOW).unwrap();
     inactivate(&mut xl, ino).unwrap();
-    // crash after the force: Linux replays the log and frees what is on the unlinked lists
-    finish(xl, &base, "unlink", false);
+    assert_eq!(be64(&xl.inode_view(ino).unwrap(), 64), 0);
+    finish(xl, &base, "rmdirclean", true);
+}
+
+/// A 2 KiB-inode image (lane xfsdirfix2): the fork holds ~169 short names, more than a block
+/// directory may have; the writer must go to the block form at the limit of Linux (a directory kept
+/// short past it fails xfs_dir2_sf_verify and cannot be listed).
+#[test]
+fn short_form_respects_block_limit_with_large_inodes() {
+    let Some((mut xl, root, base)) = open("XFS_BIG_IMG") else { return };
+    // (the allocator only does 512 byte inodes: the directory and the file come from the Linux side
+    // of the script, the names are hard links to that file)
+    let d = dir_lookup(&xl, root, b"bigd").unwrap().expect("no bigd").ino;
+    let f = dir_lookup(&xl, root, b"f").unwrap().expect("no f").ino;
+    for i in 0..168 {
+        link(&mut xl, d, format!("{:03}", i).as_bytes(), f, NOW).unwrap();
+    }
+    assert_ne!(Dir::load(&xl, d).unwrap().form, Form::Sf, "168 three-letter names must not stay short form");
+    finish(xl, &base, "bigino", true);
+}
+
+/// Freeing a file with many extents: no EFI carries more than 16, and a crash at any of the log
+/// forces between the intents and the end is recovered by Linux (EFIs replayed) to a clean fs.
+#[test]
+fn efi_chunks_and_crash_recovery() {
+    let Some((mut xl, root, base)) = open("XFS_FIX_IMG") else { return };
+    let f = create(&mut xl, root, b"frag", 0o100644, 0, 0, None, NOW).unwrap();
+    {
+        let n = 90u64;
+        let mut tp = xl.trans_alloc(fork_res(&xl, f, 4096, n as usize).unwrap()).unwrap();
+        let mut d = Dfops::new();
+        let mut fk = load(&mut xl, &mut tp, f).unwrap();
+        let mut a = Alloc::new(&mut xl, &mut tp);
+        lock_fork_ags(&mut a, f, &fk, &[]).unwrap();
+        let mut added = 0;
+        for i in 0..n {
+            added += alloc_range(&mut a, &mut d, f, &mut fk, 2 * i, 1, false).unwrap();
+        }
+        store(&mut a, &mut d, f, &mut fk, added).unwrap();
+        a.finish(&mut d).unwrap();
+        drop(a);
+        xl.trans_commit(tp).unwrap();
+    }
+    assert!(load_ro(&xl, f).unwrap().0.exts.len() >= 64);
+    let (ino, gone) = unlink(&mut xl, root, b"frag", NOW).unwrap();
+    assert!(gone);
+    xl.log_force().unwrap();
+    let j0 = xl.dev.journal.len();
+    // the unmap of inactivate, with the log forced after the intents so that a crash can fall between
+    // the intents and the work, and small work batches (many rolls)
+    {
+        let mut tp = xl.trans_alloc(fork_res(&xl, ino, 4096, 8).unwrap()).unwrap();
+        let mut d = Dfops::new();
+        d.force_after_intents = true;
+        d.batch = 8;
+        let mut fk = load(&mut xl, &mut tp, ino).unwrap();
+        let mut a = Alloc::new(&mut xl, &mut tp);
+        lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]).unwrap();
+        let removed = unmap_range(&mut a, &mut d, ino, &mut fk, 0, u64::MAX >> 1).unwrap();
+        store(&mut a, &mut d, ino, &mut fk, removed).unwrap();
+        a.finish(&mut d).unwrap();
+        drop(a);
+        xl.trans_commit(tp).unwrap();
+    }
+    inactivate(&mut xl, ino).unwrap();
+    xl.log_force().unwrap();
+    // every EFI in what the inactivation logged: [0x1236 LE, size, nextents u32]
+    let (mut efis, mut most) = (0, 0u32);
+    for e in &xl.dev.journal[j0..] {
+        if let Ev::W { data, .. } = e {
+            for w in data.windows(8) {
+                if w[0] == 0x36 && w[1] == 0x12 && w[2] == 1 && w[3] == 0 {
+                    let n = u32::from_le_bytes(w[4..8].try_into().unwrap());
+                    if n <= 4096 {
+                        efis += 1;
+                        most = most.max(n);
+                    }
+                }
+            }
+        }
+    }
+    assert!(efis >= 4, "expected several EFIs, saw {}", efis);
+    assert!(most <= 16, "an EFI with {} extents (limit 16)", most);
+    // crash images: a handful of them (prefixes of the writes) spread over the inactivation
+    let forces: Vec<usize> = (j0..xl.dev.journal.len()).filter(|&i| matches!(xl.dev.journal[i], Ev::W { .. })).collect();
+    assert!(forces.len() >= 4, "too few log writes: {}", forces.len());
+    let out_dir = std::env::var("XFS_FIX_OUT").expect("XFS_FIX_OUT");
+    for (c, k) in (0..5).map(|c| forces[c * (forces.len() - 1) / 4] + 1).enumerate() {
+        let out = format!("{}/efi{}.img", out_dir, c);
+        let _ = std::fs::remove_file(&out);
+        assert!(std::process::Command::new("cp").args(["--sparse=always", &base, &out]).status().unwrap().success());
+        let fo = OpenOptions::new().write(true).open(&out).unwrap();
+        for e in &xl.dev.journal[..k] {
+            if let Ev::W { daddr, data, .. } = e {
+                fo.write_all_at(data, daddr * 512).unwrap();
+            }
+        }
+        fo.sync_all().unwrap();
+    }
+    finish(xl, &base, "efifull", true);
 }

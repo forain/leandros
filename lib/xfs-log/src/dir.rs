@@ -473,7 +473,10 @@ impl Dir {
             let mut o = FIRST0;
             ents.iter().map(|e| { let r = (o as u16, e.clone()); o += entsize(&e.name); r }).collect()
         };
-        if sf_size(&as_sf, self.parent) <= self.g.fork_cap {
+        // Linux converts to the block form as soon as the entries plus leaf table and tail would no longer
+        // be a valid block layout (xfs_dir2_sf_verify), even if the fork could still hold them.
+        let sf_layout_ok = FIRST0 + ents.iter().map(|e| entsize(&e.name)).sum::<usize>() + (ents.len() + 2) * 8 + 8 <= bs;
+        if sf_size(&as_sf, self.parent) <= self.g.fork_cap && sf_layout_ok {
             if self.form != Form::Sf {
                 self.sf = as_sf;
                 self.data.clear();
@@ -838,6 +841,25 @@ mod tests {
         let mut d = sf_dir(100);
         d.add(ent(1, 200)).unwrap();
         assert_eq!(d.sf_bytes()[1], 0);
+    }
+
+    /// A short-form directory must never exceed the block-layout limit, even when the (large inode)
+    /// fork could hold more: Linux's verifier rejects it.
+    #[test]
+    fn sf_stays_within_block_limit_large_fork() {
+        let mut d = sf_dir(100);
+        d.g.fork_cap = 1872;
+        let mut went_block = false;
+        for i in 0..400 {
+            d.add(DEnt { name: alloc::format!("{:03}", i).into_bytes(), ino: 1000 + i as u64, ftype: FT_REG_FILE }).unwrap();
+            if d.form == Form::Sf {
+                let sum: usize = d.sf.iter().map(|(_, e)| entsize(&e.name)).sum();
+                assert!(FIRST0 + sum + (d.sf.len() + 2) * 8 + 8 <= 4096, "sf over block limit at {} sum {} n {}", i, sum, d.sf.len());
+            } else {
+                went_block = true;
+            }
+        }
+        assert!(went_block);
     }
 
     /// Short-form offsets must stay inside the block the directory would have as a block directory

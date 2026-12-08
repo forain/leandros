@@ -61,6 +61,9 @@ pub const BLFT_DINO: u16 = 8;
 pub const BLFT_DIR_BLOCK: u16 = 10;
 pub const BLFT_DIR_DATA: u16 = 11;
 pub const BLFT_DIR_LEAF1: u16 = 13;
+pub const BLFT_SYMLINK: u16 = 9;
+pub const BLFT_DIR_FREE: u16 = 12;
+pub const BLFT_ATTR_LEAF: u16 = 16;
 /// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
 pub const BLFT_AGF: u16 = 5;
 /// AGI sector tag (flags 0x3800 on the AGI buffer items of a Linux log).

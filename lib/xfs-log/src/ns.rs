@@ -13,6 +13,7 @@ use crate::dir::*;
 use crate::*;
 use alloc::vec;
 use alloc::vec::Vec;
+use xfs_core::btree::BmbtRec;
 use xfs_core::dir::*;
 use xfs_core::feature::*;
 use xfs_core::inode::*;
@@ -377,7 +378,10 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     if be32(&ip, 16) != 0 {
         return Err(LogError::Invalid("inactivate: the inode still has links"));
     }
-    if (ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE) && be16(&ip, 2) & S_IFMT == S_IFREG {
+    let mode = be16(&ip, 2) & S_IFMT;
+    let sb = xl.sb.clone();
+    let (bb, bs) = ((sb.blocksize / 512) as u32, sb.blocksize as u64);
+    if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         let (fk0, _) = load_ro(xl, ino)?;
         if !fk0.exts.is_empty() {
             let mut tp = xl.trans_alloc(res_for(xl, ino, 8)?)?;
@@ -385,6 +389,24 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             let mut fk = load(xl, &mut tp, ino)?;
             let mut a = Alloc::new(xl, &mut tp);
             lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)])?;
+            if mode != S_IFREG {
+                // directory and remote symlink blocks are logged metadata: their buffers die with them
+                let (leaf, free) = (DIR2_LEAF_OFFSET / bs, DIR2_FREE_OFFSET / bs);
+                for e in &fk.exts {
+                    for i in 0..e.len as u64 {
+                        let tag = if mode == S_IFLNK {
+                            BLFT_SYMLINK
+                        } else if e.off + i >= free {
+                            BLFT_DIR_FREE
+                        } else if e.off + i >= leaf {
+                            BLFT_DIR_LEAF1
+                        } else {
+                            BLFT_DIR_DATA
+                        };
+                        a.xl.buf_inval(a.tp, sb.fsb_daddr(e.fsb + i), bb, tag)?;
+                    }
+                }
+            }
             let removed = unmap_range(&mut a, &mut d, ino, &mut fk, 0, u64::MAX >> 1)?;
             store(&mut a, &mut d, ino, &mut fk, removed)?;
             a.finish(&mut d)?;
@@ -392,9 +414,34 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             xl.trans_commit(tp)?;
         }
     }
-    // Blocks the forks above could not give back (a remote symlink, attribute fork extents): the
-    // inode stays on the unlinked list, which Linux's mount frees properly; freeing it here would
-    // leak its blocks.
+    // the attribute fork's blocks, in a transaction of their own
+    let ip = xl.inode_view(ino)?;
+    if ip[82] != 0 && ip[83] == FMT_EXTENTS {
+        let nr64 = be64(&ip, 120) & DIFLAG2_NREXT64 != 0;
+        let n = if nr64 { be32(&ip, 76) as usize } else { be16(&ip, 80) as usize };
+        let fo = DINODE_CORE_SIZE + ip[82] as usize * 8;
+        if n * 16 > ip.len() - fo {
+            return Err(LogError::Corrupt("inactivate: attribute extent count exceeds the fork"));
+        }
+        if n > 0 {
+            let exts: Vec<Ext> = (0..n)
+                .map(|i| {
+                    let r = BmbtRec::parse(&ip[fo + i * 16..fo + i * 16 + 16]);
+                    Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
+                })
+                .collect();
+            let mut tp = xl.trans_alloc(res_for(xl, ino, 8)?)?;
+            let mut d = Dfops::new();
+            let mut a = Alloc::new(xl, &mut tp);
+            lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;
+            free_attr_fork(&mut a, &mut d, ino, &exts)?;
+            a.finish(&mut d)?;
+            drop(a);
+            xl.trans_commit(tp)?;
+        }
+    }
+    // Safety net (a btree-format attribute fork): the inode stays on the unlinked list, which Linux
+    // frees at its next log recovery; freeing it here would leak its blocks.
     if be64(&xl.inode_view(ino)?, 64) != 0 {
         return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));
     }
