@@ -16,6 +16,14 @@
 extern crate alloc;
 
 use smoltcp::iface::SocketHandle;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Observers sitting on loopback stacks, across all of them (`NetStack::add_raw` / `remove_socket`).
+static LO_OBSERVERS: AtomicU32 = AtomicU32::new(0);
+pub fn obs_add() { LO_OBSERVERS.fetch_add(1, Ordering::AcqRel); }
+pub fn obs_sub() { LO_OBSERVERS.fetch_sub(1, Ordering::AcqRel); }
+/// Something observes loopback frames: new loopback flows stay on `LO` (never in a shard).
+pub fn lo_observed() -> bool { LO_OBSERVERS.load(Ordering::Acquire) != 0 }
 
 #[derive(Default)]
 pub struct Tap {

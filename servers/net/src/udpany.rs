@@ -36,14 +36,14 @@ fn new_mirror_socket() -> udp::Socket<'static> {
 /// Number of wildcard servers: `of` answers None without the map lock while it is 0.
 static MIRRORS_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-fn mirrors_remove(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
+fn mirrors_remove(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
     let mut m = MIRRORS.lock();
     let r = m.remove(&ofd);
     MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release);
     r
 }
 
-static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MAX_STACKS]>> =
+static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MIRROR_STACKS]>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Port of each wildcard server in MIRRORS, for a stack built after it
@@ -94,7 +94,7 @@ pub(crate) fn adopt(sid: Sid) -> usize {
 
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard
 /// server: one stack only).
-pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
+pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
     if ofd == 0 || MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) == 0 { return None; }
     // A mirror on a stack that was freed (DELLINK / netns reap) names a socket
     // that is gone, or worse a socket of a new stack at the same id: callers
@@ -111,7 +111,7 @@ static SWEPT_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 
 /// Clear every mirror whose stack or socket is gone. Map lock released while the stacks are locked.
 fn sweep(g: u64) {
-    let snap: alloc::vec::Vec<(u32, [Option<SocketHandle>; MAX_STACKS])> =
+    let snap: alloc::vec::Vec<(u32, [Option<SocketHandle>; MIRROR_STACKS])> =
         MIRRORS.lock().iter().map(|(k, v)| (*k, *v)).collect();
     let mut dead = alloc::vec::Vec::new();
     for (ofd, hs) in snap.iter() {
@@ -134,7 +134,7 @@ fn sweep(g: u64) {
 /// port `port`) a socket on every other stack. Caller holds SOCK_TABLES.
 pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: u16, fam: Option<smoltcp::wire::IpVersion>) {
     if ofd == 0 { return; }
-    let mut hs = [None; MAX_STACKS];
+    let mut hs = [None; MIRROR_STACKS];
     hs[psid as usize] = Some(primary);
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
@@ -188,7 +188,7 @@ pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
 }
 
 /// The stack and socket a datagram to `dest` leaves from.
-pub(crate) fn send_via(ns: u16, hs: &[Option<SocketHandle>; MAX_STACKS], primary: (Sid, SocketHandle), dest: IpAddress)
+pub(crate) fn send_via(ns: u16, hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle), dest: IpAddress)
     -> (Sid, SocketHandle)
 {
     match iface::route_select(ns, dest) {
@@ -201,7 +201,7 @@ pub(crate) fn send_via(ns: u16, hs: &[Option<SocketHandle>; MAX_STACKS], primary
 }
 
 /// Every (stack, socket) of a wildcard server, primary first.
-pub(crate) fn order(hs: &[Option<SocketHandle>; MAX_STACKS], primary: (Sid, SocketHandle))
+pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
     -> alloc::vec::Vec<(Sid, SocketHandle)>
 {
     let mut v = alloc::vec![primary];

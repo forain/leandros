@@ -25,10 +25,20 @@ pub(crate) fn k() -> usize { (sched::ns::loshard() as usize).min(iface::MAX_STAC
 #[inline]
 pub(crate) fn sid_of(k: usize) -> Sid { (iface::SHARD_BASE + k) as Sid }
 
+/// True once any shard was built (before that no shard state needs a look).
+#[inline]
+pub(crate) fn any_built() -> bool { BUILT.load(Ordering::Acquire) != 0 }
+
 /// The shards built so far.
 pub(crate) fn built_sids() -> impl Iterator<Item = Sid> {
     let m = BUILT.load(Ordering::Acquire);
     (0..iface::MAX_STACKS - iface::SHARD_BASE).filter(move |i| m >> i & 1 != 0).map(sid_of)
+}
+
+/// A shard that holds no socket and may get no new one (switched off): nothing to poll.
+pub(crate) fn idle(sid: Sid) -> bool {
+    let Some(i) = (sid as usize).checked_sub(iface::SHARD_BASE) else { return false };
+    k() == 0 && SHARD_LOAD[i].load(Ordering::Relaxed) == 0
 }
 
 /// Big (2 MiB) TCP sockets a stack's set may hold: the usual 48, a share of it per shard.
@@ -62,23 +72,31 @@ fn ensure(k: usize) -> bool {
 /// `LO`): switch off, or no registered listener covers `remote`, or a copy could not be made.
 pub(crate) fn place(remote: IpEndpoint) -> Option<Sid> {
     let kk = k();
-    if kk == 0 { return None; }
-    let lids = listen::covering(remote);
-    if lids.is_empty() { return None; }
+    if kk == 0 || lotap::lo_observed() { return None; }
     let start = RR.fetch_add(1, Ordering::Relaxed) as usize;
     let mut best = start % kk;
     for j in 1..kk {
         let c = (start + j) % kk;
         if SHARD_LOAD[c].load(Ordering::Relaxed) < SHARD_LOAD[best].load(Ordering::Relaxed) { best = c; }
     }
-    if !ensure(best) { return None; }
-    let sid = sid_of(best);
-    for (lid, local, v6only) in lids {
-        if !listen::create(sid, lid, local, v6only) { return None; }
-        // The listener may have closed since the snapshot (`destroy_all` ran before the copy
-        // existed): take the copy off again, as `latestack::adopt` does.
-        listen::recheck(sid, lid);
+    let mut placed = false;
+    for _ in 0..4 {
+        let lids = listen::covering(remote);
+        if lids.is_empty() { return None; }
+        if !ensure(best) { return None; }
+        let sid = sid_of(best);
+        let mut stale = false;
+        for (lid, local, v6only) in lids {
+            if !listen::create(sid, lid, local, v6only) { return None; }
+            // The listener may have closed since the snapshot (`destroy_all` ran before the copy
+            // existed): take the copy off again, as `latestack::adopt` does.
+            stale |= listen::recheck(sid, lid);
+        }
+        // A copy was stale: the port may have been listened on again meanwhile; look again.
+        if !stale { placed = true; break; }
     }
+    if !placed { return None; }
+    let sid = sid_of(best);
     SHARD_LOAD[best].fetch_add(1, Ordering::Relaxed);
     Some(sid)
 }

@@ -163,9 +163,17 @@ fn shard_bit(sid: Sid) -> Option<u16> { (sid as usize).checked_sub(iface::SHARD_
 /// The stacks listener `lid` may hold connections on: `all_sids` plus its shard copies.
 pub(crate) fn sids_of(lid: u32) -> impl Iterator<Item = Sid> { all_sids().chain(shard_sids_of(lid)) }
 
+/// When the oldest completed connection waiting on stack `sid` for `lid` left LISTEN. Takes that stack's lock.
+pub(crate) fn oldest_ready(sid: Sid, lid: u32) -> Option<u64> {
+    let stack = stack_for(sid);
+    let s = stack.as_ref()?;
+    let l = s.listens.iter().find(|l| l.lid == lid)?;
+    l.queue.iter().find(|(h, _)| ready_state(s.socket_set.get::<tcp::Socket>(*h).state())).map(|&(_, t)| t)
+}
+
 /// The shards holding a copy of listener `lid`.
 pub(crate) fn shard_sids_of(lid: u32) -> impl Iterator<Item = Sid> {
-    let m = SHARD_MASK.lock().get(&lid).copied().unwrap_or(0);
+    let m = if crate::shard::any_built() { SHARD_MASK.lock().get(&lid).copied().unwrap_or(0) } else { 0 };
     (0..16usize).filter(move |k| m >> k & 1 != 0).map(crate::shard::sid_of)
 }
 
@@ -181,8 +189,11 @@ pub(crate) fn covering(remote: IpEndpoint) -> alloc::vec::Vec<(u32, IpEndpoint, 
 }
 
 /// After a shard copy was made: take it off again when the listener is no longer registered.
-pub(crate) fn recheck(sid: Sid, lid: u32) {
-    if !REGISTRY.lock().contains(lid) { destroy(sid, lid); }
+/// True when it was gone and the copy was removed.
+pub(crate) fn recheck(sid: Sid, lid: u32) -> bool {
+    if REGISTRY.lock().contains(lid) { return false; }
+    destroy(sid, lid);
+    true
 }
 
 /// Every live listener, for stacks built after it (`latestack`).

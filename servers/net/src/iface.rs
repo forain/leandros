@@ -239,6 +239,10 @@ pub(crate) fn weak_host_holder(netif: u8, dst: [u8; 4]) -> Option<Sid> {
 #[inline]
 pub(crate) fn is_lo0(sid: Sid) -> bool { sid == LO || sid as usize >= SHARD_BASE }
 
+/// The ifindex a socket on stack `sid` reports: a loopback shard is lo (1), every other stack is `sid + 1`.
+#[inline]
+pub(crate) fn ifindex(sid: Sid) -> u32 { if sid as usize >= SHARD_BASE { LO as u32 + 1 } else { sid as u32 + 1 } }
+
 /// True when the stack can carry a new flow to `dst` (has an address and
 /// carrier, and `dst` is on-link or it has a default route).
 pub(crate) fn can_route(sid: Sid, dst: IpAddress) -> bool {

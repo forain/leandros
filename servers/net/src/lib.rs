@@ -28,6 +28,8 @@ mod fwd6;
 pub mod netwatch;
 
 use iface::{Sid, LO, MAX_STACKS};
+/// Stacks a UDP/ICMP socket can be mirrored on: shards (sids from `SHARD_BASE`) carry only TCP.
+pub(crate) const MIRROR_STACKS: usize = iface::SHARD_BASE;
 /// Interface state for /dev/netctl: see `iface` (module docs).
 pub use iface::{any_ipv4_address, IfSnapshot, snapshot as iface_snapshot, set_hook as set_iface_hook, set_admin as set_iface_admin};
 
@@ -2281,7 +2283,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize) -> Option<sched::PollTag> {
 /// What `block_info` resolved for the pre-sleep readiness check: the stack and socket of a plain
 /// UDP receive (`None` = not one: the check says "maybe ready").
 #[derive(Clone, Copy)]
-pub struct Plain(Option<(Sid, SocketHandle)>, Option<[Option<SocketHandle>; MAX_STACKS]>);
+pub struct Plain(Option<(Sid, SocketHandle)>, Option<[Option<SocketHandle>; MIRROR_STACKS]>);
 
 /// `(O_NONBLOCK, SO_SNDTIMEO/SO_RCVTIMEO in ns or 0, park tag, plain UDP)` of
 /// `fd` from a single socket lookup (a blocking send/recv used to do three).
@@ -3004,6 +3006,7 @@ impl NetStack {
     pub fn add_raw(&mut self, socket: icmp::Socket<'static>) -> SocketHandle {
         let h = self.socket_set.add(socket);
         self.lo_tap.note_open(h);
+        if self.loopback_dev.is_some() { lotap::obs_add(); }
         h
     }
 
@@ -3012,7 +3015,7 @@ impl NetStack {
     pub fn lo_plain(&self) -> bool { self.loopback_dev.is_some() && self.lo_tap.lo_plain() }
 
     pub fn remove_socket(&mut self, h: SocketHandle) {
-        self.lo_tap.note_close(h);
+        if self.lo_tap.note_close(h) && self.loopback_dev.is_some() { lotap::obs_sub(); }
         sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
     }
 }
@@ -3163,6 +3166,7 @@ fn inet_key(sid: Sid, handle: SocketHandle) -> u64 {
     }
     let mut f = Fnv(0xcbf2_9ce4_8422_2325);
     handle.hash(&mut f);
+    (sid as u32).hash(&mut f);
     sched::poll_key(sched::poll_class::INET, (f.finish() as u32 & 0x1fff_ffff) | (((sid as u32) & 7) << 29))
 }
 
@@ -3330,6 +3334,7 @@ fn reap_orphans(s: &mut NetStack) {
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
     let tap = &mut s.lo_tap;
+    let is_lo = s.loopback_dev.is_some();
     s.orphans.retain(|&(h, deadline)| {
         // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
         // is answered with an RST, as on Linux: the writer must not stay
@@ -3353,7 +3358,7 @@ fn reap_orphans(s: &mut NetStack) {
             },
             None => return false,
         } || now >= deadline;
-        if done { tap.note_close(h); sockfree::remove(set, dead, h); }
+        if done { if tap.note_close(h) && is_lo { lotap::obs_sub(); } sockfree::remove(set, dead, h); }
         !done
     });
 }
@@ -3748,9 +3753,14 @@ fn inject_frame(sid: Sid, frame: alloc::vec::Vec<u8>) {
         // The loopback stack's own device: the frame is received on its next poll.
         // A frame for lo reaches every shard as well: the flow it names (a path-MTU error, say)
         // may live on any of them, and the others ignore it.
-        for sd in core::iter::once(LO).chain(shard::built_sids()) {
+        let mut frame = Some(frame);
+        let mut it = core::iter::once(LO).chain(shard::built_sids()).peekable();
+        while let Some(sd) = it.next() {
+            // The last stack takes the frame itself: with no shard built there is no copy.
+            let f = if it.peek().is_some() { frame.clone() } else { frame.take() };
+            let Some(f) = f else { break };
             let mut st = stack_for(sd);
-            if let Some(d) = st.as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(frame.clone()); }
+            if let Some(d) = st.as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(f); }
         }
         drivers::netdev::kick();
         return;
@@ -4420,6 +4430,7 @@ pub fn net_daemon() -> ! {
         tunbe::poll_all(timestamp, &mut wake_keys, &mut readiness_changed, &mut wake_mask, &mut next_poll);
         // Every other netns's loopback stack, polled the same way.
         for sid in vif::all_dyn_sids().into_iter().chain(shard::built_sids()) {
+            if shard::idle(sid) { continue; }
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
                 if let Some(mut dev) = take_lo_dev(s) {
@@ -5301,9 +5312,15 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             // loopback. `listen::accept` holds one stack lock at a time and
             // hands the connection over (its queue no longer names it).
             let order = iface::nic_sids().chain(core::iter::once(LO)).chain(listen::shard_sids_of(lid)).chain(vif::all_dyn_sids());
-            let Some((from, established)) = order
-                .filter_map(|sid| listen::accept(sid, lid).map(|h| (sid, h)))
-                .next()
+            // With shards the oldest waiting connection across all stacks goes first (stable on ties).
+            let picked = if shard::any_built() {
+                let mut c: alloc::vec::Vec<(u64, Sid)> = order.filter_map(|sid| listen::oldest_ready(sid, lid).map(|t| (t, sid))).collect();
+                c.sort_by_key(|&(t, _)| t);
+                c.into_iter().find_map(|(_, sid)| listen::accept(sid, lid).map(|h| (sid, h)))
+            } else {
+                order.filter_map(|sid| listen::accept(sid, lid).map(|h| (sid, h))).next()
+            };
+            let Some((from, established)) = picked
             else {
                 return err_reply(-11); // EAGAIN: no completed handshake yet
             };
@@ -5916,7 +5933,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
 
         // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
         // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
-        let sid = if sid == LO && cns == 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
+        let sid = if sid == LO && cns == 0 && shard::k() > 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
             shard::place(remote_endpoint).unwrap_or(sid)
         } else { sid };
 
@@ -8063,7 +8080,7 @@ fn udp_cmsgs(recv: u8, recv6: u8, m: &RxMeta) -> alloc::vec::Vec<u8> {
     }
     if recv & RECV_PKTINFO != 0 && m.dst.is_some() {
         let mut d = [0u8; 12];
-        d[0..4].copy_from_slice(&((m.sid as i32) + 1).to_ne_bytes());
+        d[0..4].copy_from_slice(&(iface::ifindex(m.sid) as i32).to_ne_bytes());
         d[4..8].copy_from_slice(&v4(m.spec_dst));
         d[8..12].copy_from_slice(&v4(m.dst));
         put(IPPROTO_IP, IP_PKTINFO, &d);
@@ -8085,7 +8102,7 @@ fn udp_cmsgs(recv: u8, recv6: u8, m: &RxMeta) -> alloc::vec::Vec<u8> {
                 None => [0; 16],
             };
             d[0..16].copy_from_slice(&a);
-            d[16..20].copy_from_slice(&((m.sid as u32) + 1).to_ne_bytes());
+            d[16..20].copy_from_slice(&iface::ifindex(m.sid).to_ne_bytes());
             put(IPPROTO_IPV6 as i32, IPV6_PKTINFO as i32, &d);
         }
         if recv6 & RECV6_HOPLIMIT != 0 {
@@ -8925,7 +8942,7 @@ fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optle
             if v == 0 { o.mc_if = 0; o.mc_addr = [0; 4]; }
             else {
                 let sid = v - 1;
-                if v < 0 || sid as usize >= MAX_STACKS || stack_for(sid as Sid).is_none() { return err_reply(-19); }
+                if v < 0 || sid as usize >= iface::SHARD_BASE || stack_for(sid as Sid).is_none() { return err_reply(-19); }
                 o.mc_if = sid as u8 + 1;
             }
         }
@@ -9026,7 +9043,7 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
             } else {
                 let sid = if ifindex > 0 {
                     let s = (ifindex - 1) as usize;
-                    if s >= MAX_STACKS || stack_for(s as Sid).is_none() { return err_reply(-19); } // ENODEV
+                    if s >= iface::SHARD_BASE || stack_for(s as Sid).is_none() { return err_reply(-19); } // ENODEV
                     s as Sid
                 } else {
                     let a = IpAddress::Ipv4(smoltcp::wire::Ipv4Address(addr));
@@ -10206,7 +10223,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
         {
             drop(tbls);
             let shut = sock_opts(ofd).shut;
-            let hs = udpany::of(ofd).unwrap_or([None; MAX_STACKS]);
+            let hs = udpany::of(ofd).unwrap_or([None; MIRROR_STACKS]);
             let (mut readable, mut writable, mut seq) = (false, false, 0u64);
             let socks = udpany::order(&hs, (sid, socket_handle));
             for &(sd, h) in socks.iter() {
