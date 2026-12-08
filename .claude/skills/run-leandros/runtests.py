@@ -629,6 +629,7 @@ SUITES = {
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
     "nvmeq": ["host:nvmeqtest.py"],
+    "blkzc": ["host:blkzctest.py"],
     "blkpgreg": ["host:blkpgregtest.py"],
     "xfsro": ["host:xfsrotest.py"],
     # --features rpi5 kernel compile-check (cargo check, no boot; integ lanes run it).
