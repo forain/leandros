@@ -32,3 +32,14 @@ Options of `start`: `--smp N` (even; the guest sees N/2 cores x 2 threads),
   `LEANDROS_REMOTE=qemu:farmvm`.
 - Never point `--dir` at a device; the script only creates and opens that one
   regular file.
+
+## Measured 2026-12-08 (desktop 7950X, KVM, images of main f71bebfc)
+
+| guest | ssh up | nproc / online | MemTotal | kernel reserve | f2fs /farm | shutdown |
+|---|---|---|---|---|---|---|
+| 8 CPU / 24 GB | ~2 s | 8 / 0-7 | 25070300 kB | ~93 MB | rw, 1T, write+sha256 readback ok | ~4 s |
+| 32 CPU / 64 GB | ~2 s | 32 / 0-31 | 67009644 kB | ~97 MB | rw, 1T, write+sha256 readback ok | ~4 s |
+
+At both sizes dmesg (cmdline lines dropped) showed no warning, panic or lockup;
+only the known headless-VM gpu-env notices. Not yet exercised: load at 32 CPUs
+(that is `taskmax`, `lockprof`, `selfbuild32`).
