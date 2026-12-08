@@ -6851,7 +6851,10 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     let mut data = uninit_vec(len.min(socket.recv_queue()));
                     // A reader draining a buffer that was more than half full
                     // reopens the window: have the daemon advertise it now.
-                    let pressure = !peek && socket.recv_queue() * 2 >= socket.recv_capacity();
+                    // On the loopback stack a bulk read (16 KiB or more queued) polls, so the window update (and the ACK
+                    // of a segment that is still waiting out its delay) leaves with the read, not on
+                    // a later daemon pass: a sender parked on a full window resumes at once.
+                    let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (sid == LO && socket.recv_queue() >= 16 * 1024));
                     // MSG_PEEK copies without dequeuing. It used to be ignored,
                     // so a peek consumed the bytes it reported.
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
