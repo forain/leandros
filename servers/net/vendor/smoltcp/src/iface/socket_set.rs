@@ -204,6 +204,19 @@ impl<'a> SocketSet<'a> {
         if let Some(k) = kind_of(&it.socket) {
             self.kinds[k as usize].retain(|&x| x != i as u32);
         }
+        // A reused slot starts with fresh flags: drop this slot from the
+        // work lists so it is not processed twice.
+        let i32_ = i as u32;
+        if it.sched.in_dirty {
+            self.dirty.retain(|&x| x != i32_);
+        }
+        if it.sched.in_touched {
+            self.touched.retain(|&x| x != i32_);
+        }
+        if it.sched.in_stale {
+            self.stale.retain(|&x| x != i32_);
+        }
+        self.added.retain(|&x| x != i32_);
         Some(it.socket)
     }
 
@@ -531,6 +544,8 @@ impl<'a> SocketSet<'a> {
     pub fn swap_touched(&mut self, out: &mut alloc::vec::Vec<u32>) {
         out.clear();
         core::mem::swap(out, &mut self.touched);
+        out.sort_unstable();
+        out.dedup();
         for &i in out.iter() {
             if let Some(it) = self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
                 it.sched.in_touched = false;
