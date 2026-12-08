@@ -232,3 +232,14 @@ uses `target_addr`.
   ACK; immediate ACKs slowed tcprr by 3 us). With the 10 ms delay a loopback sender
   stalled whenever its buffer filled on an odd segment, and half the CPU time
   of a loopback TCP stream was idle waiting for that timer.
+
+## Ring reserve/commit (lane ringresv, 2026-12-07)
+
+API only, unused until the txresv/rxresv lanes: `RingBuffer::{reserve_tail,
+commit_tail, reserve_head, commit_head}` (raw `RingSpan`s, the empty-ring
+`read_at = 0` reset happens at reserve time) and `tcp::Socket::{send_reserve,
+send_commit, recv_reserve, recv_commit, buf_gen, pins}`. `reset()` bumps the
+generation; a commit with a stale generation, or a send commit when sending is
+no longer allowed, drops the bytes. One writer and one reader reservation at a
+time (`ReserveError::Busy`). `pins` counts outstanding reservations; the owner
+must not free the socket while it is non-zero. No behaviour change.

@@ -2745,6 +2745,9 @@ pub struct NetStack {
     /// tick after which it is dropped regardless. `reap_orphans` removes
     /// them once smoltcp reaches Closed or TimeWait.
     pub orphans: alloc::vec::Vec<(SocketHandle, u64)>,
+    /// Sockets freed by their owner while pinned by a ring reservation:
+    /// aborted and kept until the pin drops (see `sockfree`).
+    pub pinned_dead: alloc::vec::Vec<SocketHandle>,
     /// One datagram per ICMP socket that a MSG_PEEK (or FIONREAD) took out of
     /// smoltcp, which has no peek for `icmp::Socket`. Every read, poll and
     /// FIONREAD of that socket consults it first; a non-peek read hands it
@@ -2826,6 +2829,14 @@ fn alloc_net_buf(want: usize, min: usize) -> alloc::vec::Vec<u8> {
 }
 
 /// A new TCP socket for `set`, with buffers sized as above.
+impl NetStack {
+    /// Free a socket: now, or once its last ring reservation commits when it
+    /// is pinned. The only way to remove one (see `sockfree`).
+    pub fn remove_socket(&mut self, h: SocketHandle) {
+        sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
+    }
+}
+
 fn new_tcp_socket(set: &SocketSet<'static>) -> tcp::Socket<'static> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < TCP_BIG_SOCKETS { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
@@ -3023,7 +3034,7 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
         s.orphans.push((handle, sched::ticks() + ORPHAN_TICKS));
     } else {
         s.icmp_peeked.remove(&handle);
-        s.socket_set.remove(handle);
+        s.remove_socket(handle);
     }
 }
 
@@ -3133,9 +3144,11 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 /// daemon poll, so an abort's RST has already been sent.
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
+    sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
     if s.orphans.is_empty() { return; }
     let now = sched::ticks();
     let set = &mut s.socket_set;
+    let dead = &mut s.pinned_dead;
     s.orphans.retain(|&(h, deadline)| {
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
@@ -3147,7 +3160,7 @@ fn reap_orphans(s: &mut NetStack) {
             },
             None => return false,
         } || now >= deadline;
-        if done { set.remove(h); }
+        if done { sockfree::remove(set, dead, h); }
         !done
     });
 }
@@ -3579,6 +3592,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
 }
 
 mod listen;
+mod sockfree;
 mod unixdg;
 pub mod rxpolicy;
 pub mod latestack;
@@ -3647,6 +3661,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
         dhcp_handle: Some(dhcp_handle),
         loopback_dev: None,
         orphans: alloc::vec::Vec::new(),
+        pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
@@ -3709,6 +3724,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         dhcp_handle: None,
         loopback_dev: Some(device),
         orphans: alloc::vec::Vec::new(),
+        pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
@@ -4799,7 +4815,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
 
             if let Some((sid, h)) = released {
                 let mut stack = stack_for(sid);
-                if let Some(s) = stack.as_mut() { s.socket_set.remove(h); }
+                if let Some(s) = stack.as_mut() { s.remove_socket(h); }
             }
             tbl.socks[slot].state = SockState::InetBound {
                 domain: me.domain,
@@ -5305,7 +5321,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     };
     {
         let mut old = stack_for(from);
-        if let Some(s) = old.as_mut() { s.socket_set.remove(handle); }
+        if let Some(s) = old.as_mut() { s.remove_socket(handle); }
     }
     let old_keys = [inet_key(from, handle), sock_state_key(tbl.socks[slot].ofd)];
     tbl.socks[slot].state = SockState::InetConnected { socket_handle: new_handle, remote_endpoint: remote, sid: to };
@@ -5485,7 +5501,7 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
                     local = t.local_endpoint();
                     if matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait) {
                         s.icmp_peeked.remove(&socket_handle);
-                        s.socket_set.remove(socket_handle);
+                        s.remove_socket(socket_handle);
                     } else {
                         // The RST leaves on the daemon's next pass; the
                         // orphan is reaped after it (`reap_orphans`).
@@ -5716,7 +5732,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                         // Moving between stacks: drop the old socket and fall
                         // through to create one on the new stack.
                         let mut old = stack_for(was);
-                        if let Some(ref mut s) = *old { s.socket_set.remove(socket_handle); }
+                        if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
                     }
                 }
             }
