@@ -20,6 +20,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::rpc::{self, Frame, R, W};
+/// Queued channel-data chunks per channel before `data()` blocks (backpressure).
+const INPUT_QUEUE: usize = 16;
+
 use crate::session::{sig_from_number, sig_number, write_all_fd, DupFd, Input, PtyReq};
 use crate::{log, Config};
 
@@ -242,7 +245,7 @@ struct NChan {
     no: u32,
     pty: Option<PtyReq>,
     env: Vec<(String, String)>,
-    input: Option<mpsc::UnboundedSender<Input>>,
+    input: Option<mpsc::Sender<Input>>,
     master: Option<Arc<OwnedFd>>,
     started: bool,
 }
@@ -369,7 +372,9 @@ impl Net {
         }
         let ch = self.chans.get_mut(&id).ok_or("no such channel")?;
         ch.started = true;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Input>();
+        // Bounded: a slow writer (f2fs stall, full pipe) must stall `data()` so russh
+        // withholds the window adjust; unbounded queued the whole stream in RAM.
+        let (tx, mut rx) = mpsc::channel::<Input>(INPUT_QUEUE);
         ch.input = Some(tx);
         if fds.len() == 1 {
             let afd = reg(fds[0])?;
@@ -721,15 +726,15 @@ impl russh::server::Handler for Net {
     }
 
     async fn channel_eof(&mut self, id: ChannelId, _session: &mut Session) -> Result<(), Self::Error> {
-        if let Some(tx) = self.chans.get(&id).and_then(|c| c.input.as_ref()) {
-            let _ = tx.send(Input::Eof);
+        if let Some(tx) = self.chans.get(&id).and_then(|c| c.input.clone()) {
+            let _ = tx.send(Input::Eof).await;
         }
         Ok(())
     }
 
     async fn data(&mut self, id: ChannelId, data: &[u8], _session: &mut Session) -> Result<(), Self::Error> {
-        if let Some(tx) = self.chans.get(&id).and_then(|c| c.input.as_ref()) {
-            let _ = tx.send(Input::Data(data.to_vec()));
+        if let Some(tx) = self.chans.get(&id).and_then(|c| c.input.clone()) {
+            let _ = tx.send(Input::Data(data.to_vec())).await;
         }
         Ok(())
     }

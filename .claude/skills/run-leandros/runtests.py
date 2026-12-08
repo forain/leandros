@@ -339,7 +339,7 @@ SPLIT_PARTS = [
         (SSHP + "sshdcfg --sections revoked,env,rehash", 0.133),
         (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.175),
         (SSHP + "sshdcfg2 --sections stream", 0.177),
-        (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_crash,privsep_count", 0.123)]),
+        (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_bulk,privsep_crash,privsep_count", 0.123)]),
     ("host:trialwatchtest.py", [
         ("host:trialwatchtest.py --cases blip", 0.29),
         ("host:trialwatchtest.py --cases loss", 0.76),
