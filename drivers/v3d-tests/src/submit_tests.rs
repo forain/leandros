@@ -210,7 +210,7 @@ fn tfu_zero_args_rejected() {
 fn tfu_unsupported_formats_rejected() {
     let ok = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };
     assert!(ok.run(1 << 20, 1 << 20).is_ok());
-    for otype in [26, 27, 28, 39, 40, 48, 64, 96, 127] { // R1, S8, S16, YCbCr, BC, ASTC, int formats
+    for otype in [26, 27, 28, 39, 40, 48, 64, 116, 127] { // R1, S8, S16, YCbCr, BC, ASTC, unknown
         assert_eq!(J { otype, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "otype {otype}");
     }
     for ifmt in [1, 2, 3, 10, 16, 31] { // sand, reserved
@@ -230,6 +230,9 @@ const TYPES: &[(u32, u64)] = &[
     (4, 4), (5, 4), (9, 4), (12, 4), (13, 4), (17, 4), (19, 4), (20, 4), (29, 4),
     (14, 8), (15, 8), (18, 8), (30, 8), (32, 8), (33, 8), (34, 8), (35, 8),
     (31, 16), (36, 16), (37, 16), (38, 16),
+    // V3D 7.1 integer formats: v3dv copies use the UINT type of the texel size (RGBA8UI = 101).
+    (96, 1), (97, 1), (98, 2), (99, 2), (100, 4), (101, 4), (102, 2), (103, 2), (104, 4), (105, 4),
+    (106, 8), (107, 8), (108, 4), (109, 4), (110, 8), (111, 8), (112, 16), (113, 16), (114, 4), (115, 2),
 ];
 
 /// Independent (utile w, h) for a texel size, from the 64-byte utile.
@@ -511,4 +514,14 @@ fn csd_cpu_chain_tolerates_cpu_extensions() {
     put32(&mut e, 8, EXT_ID_CPU_FIRST);
     m2.insert(0x200u64, e);
     assert_eq!(plan_syncs(&a, &mut |x, buf| Mem(m2.clone()).read(x, buf)), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_v71_uint_buffer_fill_from_stride_zero_source() {
+    // Captured from the Pi 5 (vkprobe fill): RGBA8UI raster copy, IIS = 0 (one row repeated), IOC
+    // stride 0x4000 texels, 16384 x 8; destination BO 4 MiB, source BO 64 KiB.
+    let j = J { iis: 0, ostride: 0x4000, ..J::new(101, 0, 0, 0x4000, 8) };
+    assert_eq!(j.run(4 << 20, 65536), Ok(()));
+    assert_eq!(j.run(0x4000 * 7 * 4 + 0x4000 * 4 - 1, 65536), Err(SubmitError::Inval), "dst 1 byte short");
+    assert_eq!(j.run(4 << 20, 65535), Err(SubmitError::Inval), "src 1 byte short");
 }

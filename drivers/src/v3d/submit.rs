@@ -262,11 +262,13 @@ pub enum TfuTiling { Raster, Linear, Ub1, Ub2, Uif }
 /// of the TFU output types Mesa's `tfu_supports_tex_format` accepts. `None` = unsupported.
 pub fn tfu_texel_bytes(otype: u32) -> Option<u64> {
     Some(match otype {
-        0 | 1 | 25 => 1,
-        2 | 3 | 6 | 7 | 8 | 10 | 11 | 16 => 2,
-        4 | 5 | 9 | 12 | 13 | 17 | 19 | 20 | 29 => 4,
-        14 | 15 | 18 | 30 | 32..=35 => 8,
-        31 | 36..=38 => 16,
+        // 96..=115: the V3D 7.1 integer formats (v3dv copies go through the UINT type of the
+        // right size) and A1_RGB5.
+        0 | 1 | 25 | 96 | 97 => 1,
+        2 | 3 | 6 | 7 | 8 | 10 | 11 | 16 | 98 | 99 | 102 | 103 | 115 => 2,
+        4 | 5 | 9 | 12 | 13 | 17 | 19 | 20 | 29 | 100 | 101 | 104 | 105 | 108 | 109 | 114 => 4,
+        14 | 15 | 18 | 30 | 32..=35 | 106 | 107 | 110 | 111 => 8,
+        31 | 36..=38 | 112 | 113 => 16,
         _ => return None,
     })
 }
