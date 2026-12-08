@@ -195,6 +195,7 @@ pub fn generate(name: &[u8], out: &mut Vec<u8>) -> bool {
         b"nic"   => nic(&mut w),
         b"tcpsnd" => tcpsnd(&mut w),
         b"listen" => super::listen::proc_listen(&mut w),
+        b"loshard" => crate::shard::proc_loshard(&mut w),
         b"igmp"  => {
             let mut t = alloc::string::String::new();
             crate::mcast::proc_igmp(&mut t);

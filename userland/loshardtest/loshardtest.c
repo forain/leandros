@@ -1,0 +1,243 @@
+// loshardtest: loopback shard leak / lifecycle checks (lane loshardC). Run as root; writes
+// /proc/sys/net/core/loshard (K, default 4) and restores it at exit.
+//   loshardtest [K [iters]]
+// Cases: leak (iters x connect + up to 1 MiB sent before accept, then close | shutdown(WR) |
+// SO_LINGER{1,0}; /proc/net/loshard TCP counts return to baseline), forkfd (a shard socket shared
+// by a forked child), procnet (/proc/net/tcp lists the shard sockets with our uid), rawicmp (raw
+// ICMP echo to 127.0.0.1 while a stream runs; the stream stays byte-exact), lrace (listen/close
+// race loop; no listener copy left in /proc/net/listen).
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void sysctl_set(int k) {
+    int fd = open("/proc/sys/net/core/loshard", O_WRONLY);
+    if (fd < 0) { printf("FAIL open loshard sysctl: %d\n", errno); fails++; return; }
+    char b[16]; int n = snprintf(b, sizeof b, "%d\n", k);
+    if (write(fd, b, n) != n) { printf("FAIL write loshard: %d\n", errno); fails++; }
+    close(fd);
+}
+static int sysctl_get(void) {
+    char b[16] = {0}; int fd = open("/proc/sys/net/core/loshard", O_RDONLY);
+    if (fd < 0) return -1;
+    if (read(fd, b, sizeof b - 1) < 0) b[0] = 0;
+    close(fd); return atoi(b);
+}
+static char big[1 << 17];
+static int read_file(const char *p, char *buf, int cap) {
+    int fd = open(p, O_RDONLY); if (fd < 0) return -1;
+    int n = 0, r;
+    while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
+    buf[n] = 0; close(fd); return n;
+}
+static int count_in(const char *p, const char *needle) {
+    int n = read_file(p, big, sizeof big); if (n < 0) return -1;
+    int c = 0; for (char *q = big; (q = strstr(q, needle)); q++) c++;
+    return c;
+}
+// Sum of the per-shard TCP socket counts and of the listener copies in /proc/net/loshard.
+static void shard_counts(int *tcp, int *listens) {
+    *tcp = *listens = 0;
+    if (read_file("/proc/net/loshard", big, sizeof big) < 0) { printf("FAIL: no /proc/net/loshard\n"); fails++; return; }
+    for (char *l = strtok(big, "\n"); l; l = strtok(0, "\n")) {
+        int sh, sid, t, ld, li;
+        if (sscanf(l, "shard %d sid %d tcp %d load %d listens %d", &sh, &sid, &t, &ld, &li) == 5) { *tcp += t; *listens += li; }
+    }
+}
+// Wait until the shard TCP count is back at `base`.
+static int settle(int base, int secs) {
+    int t, l;
+    for (int i = 0; i < secs * 10; i++) { shard_counts(&t, &l); if (t <= base) return t; usleep(100000); }
+    shard_counts(&t, &l); return t;
+}
+
+static int mk_listener(int *port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t sl = sizeof a;
+    if (bind(s, (void *)&a, sl) || listen(s, 64)) { printf("FAIL bind/listen %d\n", errno); fails++; return -1; }
+    getsockname(s, (void *)&a, &sl); *port = ntohs(a.sin_port);
+    return s;
+}
+static int connect_to(int port, int nb) {
+    int c = socket(AF_INET, SOCK_STREAM | (nb ? SOCK_NONBLOCK : 0), 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (connect(c, (void *)&a, sizeof a) && errno != EINPROGRESS) { close(c); return -1; }
+    return c;
+}
+static int accept_wait(int l, int ms) {
+    struct pollfd p = {l, POLLIN, 0};
+    if (poll(&p, 1, ms) != 1) return -1;
+    return accept(l, 0, 0);
+}
+
+static char sbuf[1 << 20];
+static void case_leak(int iters) {
+    int port, l = mk_listener(&port); if (l < 0) return;
+    int t0, li; shard_counts(&t0, &li);
+    // Warm up so any shard the loop needs exists; the baseline is taken with only the listener copies live.
+    double t_start = now(); int done = 0;
+    for (int i = 0; i < iters && now() - t_start < 150; i++, done++) {
+        int c = connect_to(port, 0); if (c < 0) { CHECK(0, "leak %d: connect errno %d", i, errno); break; }
+        // Send as much as fits (up to 1 MiB) before the server accepts.
+        size_t off = 0; int fl = fcntl(c, F_GETFL); fcntl(c, F_SETFL, fl | O_NONBLOCK);
+        while (off < sizeof sbuf) { ssize_t w = write(c, sbuf + off, sizeof sbuf - off); if (w <= 0) break; off += w; }
+        fcntl(c, F_SETFL, fl);
+        int s = accept_wait(l, 3000); if (s < 0) { CHECK(0, "leak %d: accept errno %d", i, errno); close(c); break; }
+        switch (i % 3) {
+        case 0: close(c); close(s); break;
+        case 1: shutdown(c, SHUT_WR); { char b[4096]; fcntl(s, F_SETFL, O_NONBLOCK); for (int k = 0; k < 4000; k++) { ssize_t r = read(s, b, sizeof b); if (r == 0) break; if (r < 0 && errno == EAGAIN) usleep(100); } } close(c); close(s); break;
+        default: { struct linger lg = {1, 0}; setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg); close(c); close(s); }
+        }
+    }
+    printf("leak: %d iterations\n", done);
+    CHECK(done >= 100, "leak: only %d iterations", done);
+    close(l);
+    int t1 = settle(t0, 90);
+    int t, ln; shard_counts(&t, &ln);
+    printf("leak: shard tcp baseline %d, after %d, listener copies %d\n", t0, t1, ln);
+    CHECK(t1 <= t0, "leak: shard TCP sockets %d > baseline %d", t1, t0);
+    CHECK(ln == 0, "leak: %d shard listener copies remain", ln);
+}
+
+static void case_forkfd(void) {
+    int port, l = mk_listener(&port); if (l < 0) return;
+    int c = connect_to(port, 0), s = accept_wait(l, 3000);
+    CHECK(c >= 0 && s >= 0, "forkfd: connect/accept");
+    if (c < 0 || s < 0) return;
+    static char a[1000], r[2100]; memset(a, 'x', sizeof a);
+    pid_t p = fork();
+    if (p == 0) { close(c); close(l); int ok = write(s, a, sizeof a) == sizeof a; close(s); _exit(ok ? 0 : 1); }
+    CHECK(write(s, a, sizeof a) == (ssize_t)sizeof a, "forkfd: parent write");
+    int st = 0; waitpid(p, &st, 0); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "forkfd: child status %x", st);
+    size_t got = 0; double t = now();
+    while (got < 2000 && now() - t < 5) { ssize_t n = recv(c, r + got, sizeof r - got, MSG_DONTWAIT); if (n > 0) got += n; else if (n == 0 || errno != EAGAIN) break; else usleep(1000); }
+    CHECK(got == 2000, "forkfd: client read %zu of 2000", got);
+    // The child closed its copy; the parent still holds the connection: no EOF yet.
+    char b; ssize_t n = recv(c, &b, 1, MSG_DONTWAIT);
+    CHECK(n < 0 && errno == EAGAIN, "forkfd: EOF/data (n=%zd errno=%d) while the parent still holds the fd", n, errno);
+    close(s);
+    n = -1; t = now();
+    while (now() - t < 5) { n = recv(c, &b, 1, MSG_DONTWAIT); if (n >= 0 || errno != EAGAIN) break; usleep(1000); }
+    CHECK(n == 0, "forkfd: no EOF after the last holder closed (n=%zd errno=%d)", n, errno);
+    close(c); close(l);
+}
+
+static void case_procnet(void) {
+    int port, l = mk_listener(&port); if (l < 0) return;
+    int t0, li; shard_counts(&t0, &li);
+    enum { N = 6 }; int cs[N], ss[N], n = 0;
+    for (int i = 0; i < N; i++) { int c = connect_to(port, 0); if (c < 0) break; int s = accept_wait(l, 3000); if (s < 0) { close(c); break; } cs[n] = c; ss[n++] = s; }
+    CHECK(n == N, "procnet: %d of %d pairs", n, N);
+    int t1, l1; shard_counts(&t1, &l1);
+    CHECK(t1 >= t0 + 2 * N, "procnet: shard TCP count %d -> %d for %d pairs (not placed in shards?)", t0, t1, N);
+    int rows = 0, est = 0, uidbad = 0;
+    int len = read_file("/proc/net/tcp", big, sizeof big); (void)len;
+    for (char *ln = strtok(big, "\n"); ln; ln = strtok(0, "\n")) {
+        unsigned lp, rp, st; int uid; unsigned long ino;
+        if (sscanf(ln, " %*d: %*8[0-9A-Fa-f]:%x %*8[0-9A-Fa-f]:%x %x %*x:%*x %*x:%*x %*x %d %*d %lu", &lp, &rp, &st, &uid, &ino) != 5) continue;
+        if (lp != (unsigned)port && rp != (unsigned)port) continue;
+        rows++; if (st == 1) est++; if (uid != (int)getuid()) uidbad++;
+    }
+    CHECK(est == 2 * N, "procnet: %d established rows for port %d, want %d", est, port, 2 * N);
+    CHECK(uidbad == 0, "procnet: %d rows with a wrong uid", uidbad);
+    printf("procnet: %d rows (%d established), shard tcp %d -> %d\n", rows, est, t0, t1);
+    for (int i = 0; i < n; i++) { close(cs[i]); close(ss[i]); }
+    close(l);
+}
+
+// Raw ICMP echo to 127.0.0.1; true if a reply (type 0) arrives within 2 s.
+static int ping_once(int seq) {
+    int r = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP); if (r < 0) return -errno;
+    unsigned char p[16] = {8, 0, 0, 0, 0x4c, 0x53, seq >> 8, seq & 255, 'l', 'o', 's', 'h', 'a', 'r', 'd', 0};
+    uint32_t sum = 0; for (int i = 0; i < 16; i += 2) sum += p[i] << 8 | p[i + 1];
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    sum = ~sum; p[2] = sum >> 8; p[3] = sum;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int ok = 0;
+    if (sendto(r, p, sizeof p, 0, (void *)&a, sizeof a) == sizeof p) {
+        double t = now();
+        while (now() - t < 2.0) {
+            struct pollfd pf = {r, POLLIN, 0}; if (poll(&pf, 1, 200) != 1) continue;
+            unsigned char b[128]; ssize_t n = recv(r, b, sizeof b, 0);
+            int ih = n > 0 ? (b[0] & 15) * 4 : 0;
+            if (n > ih + 7 && b[ih] == 0 && b[ih + 6] == (seq >> 8) && b[ih + 7] == (seq & 255)) { ok = 1; break; }
+        }
+    }
+    close(r); return ok;
+}
+#define STREAM_BYTES (24u << 20)
+struct sj { int fd; long got; };
+static void *drain(void *a) { struct sj *j = a; static char b[65536]; ssize_t r; while ((r = read(j->fd, b, sizeof b)) > 0) j->got += r; return 0; }
+static void *feed(void *a) { struct sj *j = a; static char b[65536]; memset(b, 7, sizeof b); for (long s = 0; s < STREAM_BYTES; ) { ssize_t w = write(j->fd, b, sizeof b); if (w <= 0) break; s += w; } shutdown(j->fd, SHUT_WR); return 0; }
+static void case_rawicmp(void) {
+    int port, l = mk_listener(&port); if (l < 0) return;
+    int c = connect_to(port, 0), s = accept_wait(l, 3000);
+    CHECK(c >= 0 && s >= 0, "rawicmp: connect/accept");
+    if (c < 0 || s < 0) return;
+    struct sj fj = {c, 0}, dj = {s, 0}; pthread_t tf, td;
+    pthread_create(&td, 0, drain, &dj); pthread_create(&tf, 0, feed, &fj);
+    int ok = 0;
+    for (int i = 0; i < 3; i++) { int r = ping_once(1 + i); if (r < 0) { CHECK(0, "rawicmp: raw socket errno %d", -r); break; } ok += r; }
+    CHECK(ok == 3, "rawicmp: %d of 3 echo replies mid-stream", ok);
+    pthread_join(tf, 0); close(c); pthread_join(td, 0); close(s); close(l);
+    CHECK(dj.got == STREAM_BYTES, "rawicmp: stream got %ld of %u", dj.got, STREAM_BYTES);
+    // Streams started after the raw socket closed are placed again (the observer gate is off).
+    int ok2 = 0; for (int i = 0; i < 3; i++) ok2 += ping_once(10 + i) > 0;
+    CHECK(ok2 == 3, "rawicmp: %d of 3 echo replies on an idle lo", ok2);
+    printf("rawicmp: %d+%d replies, stream %ld bytes\n", ok, ok2, dj.got);
+}
+
+static void *racer(void *a) {
+    int port = (int)(long)a;
+    for (int i = 0; i < 4; i++) { int c = connect_to(port, 1); if (c >= 0) { usleep(100 * (i + 1)); close(c); } }
+    return 0;
+}
+static void case_lrace(int iters) {
+    unsigned x = 12345;
+    for (int i = 0; i < iters; i++) {
+        int port, l = mk_listener(&port); if (l < 0) return;
+        pthread_t t; pthread_create(&t, 0, racer, (void *)(long)port);
+        x = x * 1103515245 + 12345; usleep((x >> 16) % 600);
+        if (i % 4 == 0) { int s = accept_wait(l, 0); if (s >= 0) close(s); }
+        close(l);
+        pthread_join(t, 0);
+    }
+    usleep(300000);
+    int t, ln; shard_counts(&t, &ln);
+    CHECK(ln == 0, "lrace: %d shard listener copies remain after %d iterations", ln, iters);
+    int base = 0; int t1 = settle(base, 90);
+    CHECK(t1 <= base, "lrace: %d shard TCP sockets remain", t1);
+    printf("lrace: %d iterations, copies %d, sockets left %d\n", iters, ln, t1);
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    int k = argc > 1 ? atoi(argv[1]) : 4, iters = argc > 2 ? atoi(argv[2]) : 10000, old = sysctl_get();
+    alarm(560);
+    if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
+    sysctl_set(k);
+    memset(sbuf, 'a', sizeof sbuf);
+    case_forkfd(); case_procnet(); case_rawicmp();
+    case_lrace(300);
+    case_leak(iters);
+    sysctl_set(old);
+    printf(fails ? "loshardtest: %d FAILED\n" : "loshardtest: PASS\n", fails);
+    return fails != 0;
+}

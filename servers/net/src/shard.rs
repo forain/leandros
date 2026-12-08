@@ -9,6 +9,7 @@
 //! when first picked and never freed; lowering K only stops new placements.
 
 use super::*;
+use core::fmt::Write as _;
 use core::sync::atomic::AtomicU32;
 
 /// Bit k: shard k is built (its `STACKS` slot holds a stack).
@@ -99,4 +100,22 @@ pub(crate) fn place(remote: IpEndpoint) -> Option<Sid> {
     let sid = sid_of(best);
     SHARD_LOAD[best].fetch_add(1, Ordering::Relaxed);
     Some(sid)
+}
+
+/// `/proc/net/loshard`: the switch, then one line per built shard with its live TCP socket count
+/// (what the leak check in `loshardtest` compares), the placement load and its listener copies.
+pub(crate) fn proc_loshard(w: &mut dyn core::fmt::Write) {
+    let _ = writeln!(w, "k {}", k());
+    let _ = writeln!(w, "observed {}", lotap::lo_observed() as u8);
+    for sid in built_sids() {
+        let i = sid as usize - iface::SHARD_BASE;
+        let (tcp, listens) = {
+            let st = stack_for(sid);
+            match st.as_ref() {
+                Some(s) => (s.socket_set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count(), s.listens.len()),
+                None => (0, 0),
+            }
+        };
+        let _ = writeln!(w, "shard {} sid {} tcp {} load {} listens {}", i, sid, tcp, SHARD_LOAD[i].load(Ordering::Relaxed), listens);
+    }
 }
