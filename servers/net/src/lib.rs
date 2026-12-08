@@ -4092,7 +4092,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     let (mut changed, mut mask) = (false, 0u64);
     let mut repolls = 0;
     loop {
-        readiness_sigs(&mut s.socket_set, sg);
+        readiness_sigs(&mut s.socket_set, sg, sid);
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
         mask |= readiness_moved(&s.socket_set, &mut s.inet_seq, sg, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
@@ -4517,16 +4517,31 @@ fn rx_waker(i: usize) -> core::task::Waker {
 /// lock as the poll and the comparison after it, so a reader's recv between
 /// passes can never hide a change; a poll adds and removes no sockets, so the
 /// order matches.
-fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>) {
+/// Per stack: the socket handle at each position of the set when its wakers were last registered.
+static WK_LAYOUT: Mutex<[alloc::vec::Vec<SocketHandle>; MAX_STACKS]> = Mutex::new([const { alloc::vec::Vec::new() }; MAX_STACKS]);
+
+fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>, sid: Sid) {
     use smoltcp::socket::Socket;
     out.clear();
-    for (i, (_, sk)) in set.iter_mut().enumerate() {
+    // The wakers are registered once per socket (a fired waker stays registered, see the
+    // vendored smoltcp's WakerRegistration::wake) and again only when the set's layout
+    // (handle at each position) differs from the one they were registered for.
+    let mut lay = WK_LAYOUT.lock();
+    let lay = &mut lay[sid as usize];
+    let mut same = true;
+    for (i, (h, sk)) in set.iter_mut().enumerate() {
         out.push(sig_of(sk));
-        // Re-registering the same waker is a compare, not a clone.
-        match sk {
-            Socket::Udp(u) => { u.register_recv_waker(&rx_waker(i)); u.register_send_waker(&rx_waker(i)); }
-            Socket::Icmp(c) => { c.register_recv_waker(&rx_waker(i)); c.register_send_waker(&rx_waker(i)); }
-            _ => {}
+        if lay.get(i) != Some(&h) { same = false; }
+    }
+    if !same || lay.len() != out.len() {
+        lay.clear();
+        for (i, (h, sk)) in set.iter_mut().enumerate() {
+            lay.push(h);
+            match sk {
+                Socket::Udp(u) => { u.register_recv_waker(&rx_waker(i)); u.register_send_waker(&rx_waker(i)); }
+                Socket::Icmp(c) => { c.register_recv_waker(&rx_waker(i)); c.register_send_waker(&rx_waker(i)); }
+                _ => {}
+            }
         }
     }
     let mut f = RX_FIRED.lock();

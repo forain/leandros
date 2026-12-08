@@ -306,6 +306,16 @@ static int listen_sock(int type, int port) {
     if (bind(s, (void *)&a, sizeof a) || (type == SOCK_STREAM && listen(s, 64))) { perror("bind"); exit(1); }
     return s;
 }
+/* idle N PORT: hold N bound, idle UDP sockets (PORT..PORT+N-1) for the stack-scan cost of a busy host. */
+static void idle_socks(int n, int port) {
+    for (int i = 0; i < n; i++) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in a;
+        mk_addr(&a, "127.0.0.1", port + i);
+        if (s < 0 || bind(s, (void *)&a, sizeof a)) { perror("idle"); exit(1); }
+    }
+    for (;;) pause();
+}
 static int wait_in(int fd, int ms) {
     struct pollfd p = {fd, POLLIN, 0};
     return poll(&p, 1, ms) > 0;
@@ -613,6 +623,7 @@ int main(int argc, char **argv) {
     else if (IS("tcp")) tcp_bench(A(2), atoi(A(3)), atof(A(4)), atoi(A(5)), A(6)[0] == 'R' ? 'R' : 'S');
     else if (IS("udpsink")) udpsink(atoi(A(2)), atof(A(3)));
     else if (IS("udpblast")) udpblast(A(2), atoi(A(3)), atoi(A(4)), atof(A(5)));
+    else if (IS("idle")) idle_socks(atoi(A(2)), atoi(A(3)));
     else if (IS("sockcost")) sockcost();
     else if (IS("blk")) blk_bench(argc, argv);
     else { fprintf(stderr, "unknown command %s\n", c); return 2; }

@@ -28,6 +28,8 @@ impl WakerRegistration {
 
     /// Wake the registered waker, if any.
     pub fn wake(&mut self) {
-        self.waker.take().map(|w| w.wake());
+        // LeandrOS: the registration stays (wake_by_ref), so the net server registers a
+        // socket's waker once instead of before every poll.
+        if let Some(w) = &self.waker { w.wake_by_ref(); }
     }
 }

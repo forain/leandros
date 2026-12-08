@@ -175,7 +175,7 @@ l_nvme() {
 one_rep() {  # one_rep <rep> <L|A>
     local rep="$1" who="$2" os cmd out c0 c1 sib
     local cpus; read -ra cpus < "$RUN/cpus.txt"
-    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES'"
+    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0}"
     if [[ $who == L ]]; then os=leandros; sib="$(cat /sys/devices/system/cpu/cpu${cpus[3]}/topology/thread_siblings_list)"
         cmd="$pre sh /tmp/perfab-guest.sh $os $rep /tmp/ec2bench $(l_nvme) $GROUPS_"
     else os=linux; sib="$(cat /sys/devices/system/cpu/cpu${cpus[0]}/topology/thread_siblings_list)"
