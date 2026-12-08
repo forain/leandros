@@ -490,8 +490,9 @@ impl InterfaceInner {
                     if flags.contains(NdiscNeighborFlags::OVERRIDE)
                         || !self.neighbor_cache.lookup(&ip_addr, self.now).found()
                     {
-                        self.epoch = self.epoch.wrapping_add(1);
-                        self.neighbor_cache.fill(ip_addr, lladdr, self.now)
+                        if self.neighbor_cache.fill(ip_addr, lladdr, self.now) {
+                            self.epoch = self.epoch.wrapping_add(1);
+                        }
                     }
                 }
                 None
@@ -506,9 +507,12 @@ impl InterfaceInner {
                     if !lladdr.is_unicast() || !target_addr.is_unicast() {
                         return None;
                     }
-                    self.epoch = self.epoch.wrapping_add(1);
-                    self.neighbor_cache
-                        .fill(ip_repr.src_addr.into(), lladdr, self.now);
+                    if self
+                        .neighbor_cache
+                        .fill(ip_repr.src_addr.into(), lladdr, self.now)
+                    {
+                        self.epoch = self.epoch.wrapping_add(1);
+                    }
                 }
 
                 if self.has_solicited_node(ip_repr.dst_addr) && self.has_ip_addr(target_addr) {

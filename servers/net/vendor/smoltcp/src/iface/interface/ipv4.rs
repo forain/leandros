@@ -221,12 +221,13 @@ impl InterfaceInner {
                 // We fill from requests too because if someone is requesting our address they
                 // are probably going to talk to us, so we avoid having to request their address
                 // when we later reply to them.
-                self.epoch = self.epoch.wrapping_add(1);
-                self.neighbor_cache.fill(
+                if self.neighbor_cache.fill(
                     source_protocol_addr.into(),
                     source_hardware_addr.into(),
                     timestamp,
-                );
+                ) {
+                    self.epoch = self.epoch.wrapping_add(1);
+                }
 
                 if operation == ArpOperation::Request {
                     let src_hardware_addr = self.hardware_addr.ethernet_or_panic();
