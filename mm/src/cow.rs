@@ -69,6 +69,10 @@ pub struct CloneCursor {
 }
 
 /// First part of a clone: the child AddressSpace shell around `new_page_table_root`.
+/// Why [`clone_as_step`] gave up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloneErr { Shape, Oom }
+
 pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCursor {
     let mut dst = AddressSpace::new(new_page_table_root);
     dst.heap_start = src.heap_start;
@@ -118,11 +122,12 @@ pub fn clone_as_finish(src: &AddressSpace, c: CloneCursor) -> AddressSpace {
 /// Returns `None` if `src.regions` changed shape (cannot happen in a single call).
 /// Linux `page_maybe_dma_pinned` at fork: a DMA-pinned private frame is not
 /// shared copy-on-write. Returns a fresh copy for the child (parent keeps the
-/// pinned original writable), or None when the frame is not pinned (or on OOM,
-/// where it falls back to sharing). Called with `COW_LOCK` held.
-fn copy_if_pinned(phys: usize) -> Option<usize> {
-    if !pageref::is_pinned(phys) { return None; }
-    let new_phys = crate::buddy::alloc(0)?;
+/// pinned original writable), `Ok(None)` when the frame is not pinned, and
+/// `Err` on OOM: sharing a pinned frame would let the device write into the
+/// child's memory, so fork must fail instead. Called with `COW_LOCK` held.
+fn copy_if_pinned(phys: usize) -> Result<Option<usize>, ()> {
+    if !pageref::is_pinned(phys) { return Ok(None); }
+    let new_phys = crate::buddy::alloc(0).ok_or(())?;
     unsafe {
         core::ptr::copy_nonoverlapping(
             crate::phys_to_virt(phys) as *const u8,
@@ -131,7 +136,7 @@ fn copy_if_pinned(phys: usize) -> Option<usize> {
         );
     }
     crate::mtetag::copy_tags(phys, new_phys);
-    Some(new_phys)
+    Ok(Some(new_phys))
 }
 
 pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<AddressSpace> {
@@ -140,7 +145,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
         match clone_as_step(src, &mut c, usize::MAX) {
             Ok(true) => break,
             Ok(false) => {}
-            Err(()) => return None,
+            Err(_) => return None,
         }
     }
     Some(clone_as_finish(src, c))
@@ -148,13 +153,14 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 
 /// Clone up to `budget_pages` more pages. `Ok(true)` = done, `Ok(false)` = budget
 /// spent (the caller may drop the AS lock, then call again with the lock
-/// re-taken and `lock_epoch` unchanged), `Err(())` = `src.regions` changed shape.
+/// re-taken and `lock_epoch` unchanged), `Err(Shape)` = `src.regions` changed shape,
+/// `Err(Oom)` = no frame for a pinned page's copy (the caller fails the fork).
 ///
 /// `COW_LOCK` is taken per step: it guards the per-frame inc+downgrade
 /// transaction, and each page's is complete inside one step. Lazy regions are
 /// installed in `dst` up front (retain, `cow`, zeroed page vector) and filled in
 /// place, so `dst` is always droppable.
-pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
+pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, CloneErr> {
     let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
     // First step of a clone: close the holes in the parent's index-keyed table
     // (stable, so order is kept) and size the child's to match. 1500 joined
@@ -172,7 +178,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }
-    if src.regions.len() != c.dst.regions.len() { return Err(()); }
+    if src.regions.len() != c.dst.regions.len() { return Err(CloneErr::Shape); }
     c.steps += 1;
     let src_root = src.root();
     let new_page_table_root = c.new_root;
@@ -312,7 +318,18 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 let phys = region.phys + i * PAGE_SIZE;
                 src_lazy_pages[i] = phys;
                 if !is_shared {
-                    if let Some(cp) = copy_if_pinned(phys) {
+                    let pinned_copy = match copy_if_pinned(phys) {
+                        Ok(v) => v,
+                        Err(()) => {
+                            // Undo this block's work so far; the parent's region is untouched.
+                            for j in 0..i {
+                                let (d, o) = (dst_lazy_pages[j], src_lazy_pages[j]);
+                                if d != o { crate::buddy::free(d, 0); } else { pageref::dec(o); }
+                            }
+                            return Err(CloneErr::Oom);
+                        }
+                    };
+                    if let Some(cp) = pinned_copy {
                         dst_lazy_pages[i] = cp;
                         dst_lazy_count += 1;
                         c.copied_pinned += 1;
@@ -398,7 +415,11 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 if !is_shared {
                     // DMA-pinned private page: the parent keeps the frame and
                     // its mapping untouched; the child gets an eager copy.
-                    if let Some(cp) = copy_if_pinned(phys) {
+                    let pinned_copy = match copy_if_pinned(phys) {
+                        Ok(v) => v,
+                        Err(()) => return Err(CloneErr::Oom),
+                    };
+                    if let Some(cp) = pinned_copy {
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
                         spent += 1;

@@ -301,7 +301,10 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                         break 'outer Some(unsafe { mm::cow::clone_as_finish(&*as_raw_ptr, cur) });
                     }
                     Ok(false) => {}
-                    Err(()) => { holds += cur.steps; drop(cur); restarts += 1; break; }
+                    // A pinned page had no frame to be copied into: fail the fork (ENOMEM);
+                    // dropping the half-built child undoes its references and frees its root.
+                    Err(mm::cow::CloneErr::Oom) => { drop(cur); break 'outer None; }
+                    Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; drop(cur); restarts += 1; break; }
                 }
                 let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
                 unsafe { super::unlock_address_space(as_raw_ptr); }
