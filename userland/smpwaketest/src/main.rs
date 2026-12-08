@@ -1,5 +1,5 @@
 //! smpwaketest — cross-thread wake LATENCY measurement, modelled on
-//! wakepolltest's harness shape (relibc_start_v1 entry, raw `syscall(nr::…)`
+//! wakepolltest's harness shape (musl crt1 -> main entry, raw `syscall(nr::…)`
 //! futex/eventfd calls, PASS/FAIL report lines) but reporting a number
 //! instead of a boolean: how long does a blocked thread take to return once
 //! a peer thread (likely on another CPU) issues the wake?

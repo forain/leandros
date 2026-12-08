@@ -9,4 +9,4 @@ name = "pthreadtest"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc! We link directly against librelibc.a.
+# No leandros-libc! We link directly against static musl (userland/muslrt).

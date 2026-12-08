@@ -24,7 +24,7 @@
 //! The x86-64 SYSCALL entry builds a full `UserFrame` on the kernel stack
 //! and passes it through to `syscall_dispatch` exactly like AArch64. The
 //! frame layout mirrors the Linux/glibc `rt_sigframe` (`pretcode` + SysV
-//! `ucontext`/`mcontext`), matching the struct layouts in relibc's
+//! `ucontext`/`mcontext`), matching the struct layouts in musl's
 //! `src/header/signal/linux.rs` so a signal handler reading `ucontext_t`
 //! fields sees what it expects.
 
@@ -41,7 +41,7 @@ const SA_RESETHAND: u32 = 0x80000000;
 const SA_RESTART:   u32 = 0x10000000;
 const SA_ONSTACK:   u32 = 0x08000000;
 
-// ── sigaltstack() ss_flags bits (Linux values; relibc's
+// ── sigaltstack() ss_flags bits (Linux values; musl's
 // `header::signal::linux` is the source of truth, not generic Linux docs —
 // it previously diverged here: an earlier draft of this stub used 4). ──────
 const SS_ONSTACK:  u32 = 1;
@@ -53,7 +53,7 @@ const MINSIGSTKSZ: usize = 2048;
 ///
 /// Linux aarch64 has no SA_RESTORER convention — libcs (musl in particular)
 /// install handlers *without* a restorer and rely on the kernel pointing the
-/// handler's return address at a vDSO `rt_sigreturn` trampoline. relibc
+/// handler's return address at a vDSO `rt_sigreturn` trampoline. musl
 /// happens to always pass SA_RESTORER, which is why this gap stayed hidden
 /// until the first musl binary (brush) took a signal: its handler returned
 /// through LR = 0 and the process died at PC 0.
@@ -743,7 +743,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 #[cfg(target_arch = "aarch64")]
                 let restorer = SIGRET_TRAMPOLINE_VA;
                 // x86_64: honor the userspace-supplied sa_restorer when
-                // SA_RESTORER is set (relibc always sets it), else 0.
+                // SA_RESTORER is set (musl always sets it), else 0.
                 #[cfg(not(target_arch = "aarch64"))]
                 let restorer = if action.get_flags() & SA_RESTORER != 0 {
                     action.get_restorer()
@@ -1522,7 +1522,7 @@ fn arch_prepare_signal_frame(
 /// three-`int` header (`si_signo`, `si_errno`, `si_code`) followed by the
 /// `_sifields` union at 16, whose `_kill` and `_sigchld` members start with
 /// `si_pid` then `si_uid`, and whose `_sigchld` continues with `si_status`.
-/// relibc's `header::signal::linux` mirrors it, so a handler taking
+/// musl's `header::signal::linux` mirrors it, so a handler taking
 /// `siginfo_t *` reads exactly these offsets on both.
 mod si_off {
     pub const SIGNO:  usize = 0;
@@ -1840,7 +1840,7 @@ mod x86_64 {
     // frame). This is not exposed to user code as a named type — only the
     // `siginfo_t`/`ucontext_t` sub-regions are, via pointers handed to the
     // handler in rsi/rdx — but it is laid out to match the field offsets of
-    // relibc's `ucontext`/`mcontext`/`siginfo` (src/header/signal/linux.rs),
+    // musl's `ucontext`/`mcontext`/`siginfo` (src/header/signal/linux.rs),
     // which mirror the real Linux/glibc x86-64 ABI.
     //
     // [  0 ..   8)  pretcode                  (popped by the handler's `ret`)

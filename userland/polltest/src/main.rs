@@ -1,11 +1,11 @@
 //! polltest — regression coverage for TODO.md Phase 9 (poll/select/epoll):
 //! real per-fd readiness (not the "always ready" stub this phase replaced),
 //! real epoll_wait blocking-until-ready-or-timeout, and the `epoll_event`
-//! ABI mismatch between the kernel and relibc's userspace poll()/select()
+//! ABI mismatch between the kernel and musl's userspace poll()/select()
 //! emulation (both of which are implemented atop epoll — see
-//! userland/relibc/src/header/poll/mod.rs and sys_select/mod.rs).
+//! musl src/header/poll/mod.rs and sys_select/mod.rs).
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest)
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest)
 //! so TLS is set up — errno and the real poll()/select()/epoll_*() Pal
 //! calls all need it.
 //!
@@ -63,7 +63,7 @@ pub union epoll_data {
     pub u64: c_ulonglong,
 }
 
-/// Must match `userland/relibc/src/header/sys_epoll/mod.rs`'s `epoll_event`
+/// Must match `musl src/header/sys_epoll/mod.rs`'s `epoll_event`
 /// exactly (see that struct's doc comment): packed to 12 bytes (data at
 /// offset 4) on x86_64 only; natural 16-byte layout everywhere else.
 #[cfg(target_arch = "x86_64")]
@@ -81,7 +81,7 @@ pub struct epoll_event {
     pub data: epoll_data,
 }
 
-/// A 1024-bit (FD_SETSIZE) fd_set. Binary-compatible with relibc's
+/// A 1024-bit (FD_SETSIZE) fd_set. Binary-compatible with musl's
 /// `cbitset`-backed `fd_set`: both are just a flat little-endian bitmap, so
 /// a raw byte array manipulated with `fd/8`/`fd%8` indexing matches
 /// regardless of the internal Rust wrapper type on either side.
@@ -322,7 +322,7 @@ unsafe fn test_pipe_epoll_pollout_reflects_ring_full() -> bool {
         && n_rest_drained > 0 && writable_again)
 }
 
-// ── 3. Real poll()/select() (layered on epoll in relibc) see real readiness ─
+// ── 3. Real poll()/select() (layered on epoll in musl) see real readiness ─
 
 unsafe fn test_poll_and_select_match_real_pipe_readiness() -> bool {
     let name = b"poll_and_select_match_real_pipe_readiness\0";
@@ -651,7 +651,7 @@ unsafe fn test_close_range_cloexec_and_all_kinds() -> bool {
     let bad_flag = syscall(SYS_CLOSE_RANGE, 3i64, 4i64, 1i64 << 7);
     print_nums(b"  close_range: rc marked rc2 closed bad_order bad_flag =",
         &[rc, marked as i64, rc2, closed as i64, bad_order, bad_flag]);
-    // relibc's syscall() returns the raw -errno: EINVAL is -22.
+    // musl's syscall() returns the raw -errno: EINVAL is -22.
     report(name, rc == 0 && marked == 5 && rc2 == 0 && closed == 5 && bad_order == -22 && bad_flag == -22)
 }
 
@@ -944,7 +944,7 @@ unsafe fn test_poll_timeout_wake_latency() -> bool {
 
 // ── poll() Linux semantics over epoll's Linux errors ───────────────────────
 //
-// relibc's poll() is epoll-backed. epoll_ctl now fails EPERM for regular
+// musl's poll() is epoll-backed. epoll_ctl now fails EPERM for regular
 // files and EEXIST for a repeated fd; poll() must still behave like Linux:
 // regular files are always ready, duplicate entries each get their own
 // masked copy of the result, negative fds are ignored (revents 0).

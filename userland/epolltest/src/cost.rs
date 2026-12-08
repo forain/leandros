@@ -135,7 +135,7 @@ extern "C" fn client_thread(arg: *mut c_void) -> *mut c_void {
 
 /// Unrelated traffic from another process: AF_UNIX ping-pong on sockets
 /// nobody here watches, and epoll_ctl re-arms on a private instance (what
-/// calloop's ONESHOT re-arms and relibc's poll() do all over the desktop;
+/// calloop's ONESHOT re-arms and musl's poll() do all over the desktop;
 /// each one moves the kernel's global epoll_ctl generation).
 unsafe fn noise_child() -> ! {
     let mut t = [[-1 as c_int; 2]; 8];

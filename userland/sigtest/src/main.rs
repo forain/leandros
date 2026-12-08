@@ -7,7 +7,7 @@
 //! and `sa_mask` (0) landed in `restorer` — any handler that actually ran
 //! crashed the process on return through a NULL trampoline.
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest) so TLS
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest) so TLS
 //! is set up properly — errno and the sigaction SA_RESTORER trampoline
 //! both need it.
 //!
@@ -148,7 +148,7 @@ extern "C" {
     pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> c_int;
     pub fn dup(fd: c_int) -> c_int;
 
-    // signalfd4 has no relibc C wrapper — go straight through the raw syscall
+    // signalfd4 has no libc C wrapper — go straight through the raw syscall
     // entry point, exactly as epolltest does.
 }
 
@@ -196,7 +196,7 @@ unsafe fn reap(child: pid_t) {
     }
 }
 
-/// relibc's own `SIG_IGN` sentinel (`header/signal/mod.rs`) is `pub(crate)`
+/// musl's own `SIG_IGN` sentinel (`header/signal/mod.rs`) is `pub(crate)`
 /// and not exported, but its value (1, matching the kernel's
 /// `sched::task::SigAction.handler == 1` convention) is part of the public
 /// POSIX ABI, so hardcoding it here is legitimate rather than guessing.
@@ -363,7 +363,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 // Reads a disposition back via `sigaction(sig, NULL, &old)` and checks that
 // `sa_mask` comes back as the exact bitmask we set, not some other field's
 // bytes. If `mask`/`restorer` were still swapped in the kernel, `old.sa_mask`
-// would read back as relibc's `__restore_rt` trampoline address instead —
+// would read back as musl's `__restore_rt` trampoline address instead —
 // a large, non-power-of-two pointer value, trivially distinguishable from
 // our deliberately small, known mask.
 

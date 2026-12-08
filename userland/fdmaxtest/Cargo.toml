@@ -9,4 +9,4 @@ name = "fdmaxtest"
 path = "src/main.rs"
 
 [dependencies]
-# Linked against librelibc.a like polltest (relibc_start_v1, fork, poll).
+# Linked against static musl (userland/muslrt) like polltest (musl crt1 -> main, fork, poll).

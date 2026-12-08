@@ -61,7 +61,7 @@ pub fn probe(dest: [u8; 4]) -> bool {
     let mut pg = PROBE.lock();
     if let Some(p) = pg.as_ref() {
         if p.sid != sid {
-            if let Some(s) = crate::stack_for(p.sid).as_mut() { s.socket_set.remove(p.h); }
+            if let Some(s) = crate::stack_for(p.sid).as_mut() { s.remove_socket(p.h); }
             *pg = None;
         }
     }

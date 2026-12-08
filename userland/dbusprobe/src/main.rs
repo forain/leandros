@@ -9,7 +9,7 @@
 //! AF_UNIX stream socket, the `EXTERNAL` SASL handshake, and hand-rolled
 //! D-Bus marshalling for exactly the messages this probe needs. Follows
 //! `userland/scmtest/src/main.rs`'s conventions — plain `leandros-libc` (no
-//! relibc/TLS needed), syscalls `leandros-libc` doesn't wrap yet
+//! musl/TLS needed), syscalls `leandros-libc` doesn't wrap yet
 //! (socket/connect) made directly via `syscall3`, matching the
 //! `SYS_SOCKET`/`SYS_CONNECT` numbers and `sockaddr_un` shape scmtest
 //! already uses for its AF_UNIX socket-node tests.

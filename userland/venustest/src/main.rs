@@ -247,7 +247,7 @@ extern "C" {
     pub fn clock_gettime(clk: c_int, ts: *mut [i64; 2]) -> c_int;
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 
-    // Used only by phase 2 (multi-fd context isolation); same relibc-linked
+    // Used only by phase 2 (multi-fd context isolation); same musl-linked
     // idiom as forktest/polltest (fork/waitpid, dup) rather than raw syscalls.
     pub fn dup(fildes: c_int) -> c_int;
     pub fn fork() -> pid_t;

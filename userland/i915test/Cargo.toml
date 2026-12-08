@@ -9,4 +9,4 @@ name = "i915test"
 path = "src/main.rs"
 
 [dependencies]
-# Links directly against librelibc.a (like venustest): real open/ioctl/mmap.
+# Links directly against static musl (userland/muslrt) (like venustest): real open/ioctl/mmap.

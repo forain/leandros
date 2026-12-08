@@ -235,3 +235,21 @@ uses `target_addr`.
 - `socket::waker::WakerRegistration::wake` wakes by reference and keeps the
   registration (upstream takes it): the net server registers a datagram
   socket's waker once, not before every poll (`readiness_sigs`).
+
+## Ring reserve/commit (lane ringresv, 2026-12-07)
+
+API only, unused until the txresv/rxresv lanes: `RingBuffer::{reserve_tail,
+commit_tail, reserve_head, commit_head}` (raw `RingSpan`s, the empty-ring
+`read_at = 0` reset happens at reserve time) and `tcp::Socket::{send_reserve,
+send_commit, recv_reserve, recv_commit, buf_gen, pins}`. `reset()` bumps the
+generation; a commit with a stale generation, or a send commit when sending is
+no longer allowed, drops the bytes. One writer and one reader reservation at a
+time (`ReserveError::Busy`). `pins` counts outstanding reservations; the owner
+must not free the socket while it is non-zero. No behaviour change.
+
+## Merge note (lane txresv2, 2026-12-08)
+
+The udpfast (waker registered once, stack-staged sends) and txresv/ringresv
+(TCP reserve/commit) sections are both kept. In `handle_send_k` the TCP
+reserve path is tried first (stream, no kdata, len >= TXRESV_MIN); every other
+send uses udpfast's stack-staged buffer.

@@ -242,7 +242,7 @@ impl RxAutotune {
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer};
+use crate::storage::{Assembler, RingBuffer, RingSpan};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, TcpControl, TcpRepr, TcpSeqNumber,
@@ -310,6 +310,30 @@ impl Display for SendError {
 
 #[cfg(feature = "std")]
 impl std::error::Error for SendError {}
+
+/// LEANDROS: error returned by [`Socket::send_reserve`] / [`Socket::recv_reserve`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ReserveError {
+    /// The direction cannot be used (see `SendError::InvalidState`).
+    InvalidState,
+    /// Receive half gracefully closed and drained of the FIN (`RecvError::Finished`).
+    Finished,
+    /// Another reservation on the same direction is outstanding.
+    Busy,
+}
+
+/// LEANDROS: a reservation on a socket ring: up to two raw spans plus the
+/// buffer generation to hand back to the matching commit.
+#[derive(Debug, Clone, Copy)]
+pub struct Reservation {
+    pub spans: (RingSpan<u8>, RingSpan<u8>),
+    pub gen: u32,
+}
+
+/// LEANDROS: the commit did not apply (the socket was reset, or sending is no
+/// longer allowed); the bytes are dropped / nothing was dequeued.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct StaleCommit;
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -643,6 +667,17 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    /// LEANDROS: ring generation, bumped by `reset()`. A reservation taken
+    /// under an older generation must not touch the rings on commit.
+    buf_gen: u32,
+    /// LEANDROS: a send / receive reservation is outstanding (single writer,
+    /// single reader). Not cleared by `reset()`; only the matching commit
+    /// clears it, so a stale commit cannot release a newer reservation.
+    tx_resv: bool,
+    rx_resv: bool,
+    /// LEANDROS: number of outstanding reservations; while non-zero the owner
+    /// must not free the socket (`NetStack::remove_socket` defers).
+    pins: u8,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -762,6 +797,10 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            buf_gen: 0,
+            tx_resv: false,
+            rx_resv: false,
+            pins: 0,
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
@@ -1122,6 +1161,7 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        self.buf_gen = self.buf_gen.wrapping_add(1);
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1458,6 +1498,86 @@ impl<'a> Socket<'a> {
         }
 
         !self.rx_buffer.is_empty()
+    }
+
+    /// LEANDROS: ring generation (see `send_reserve`).
+    pub fn buf_gen(&self) -> u32 {
+        self.buf_gen
+    }
+
+    /// LEANDROS: outstanding reservations; non-zero means the socket must not be freed.
+    pub fn pins(&self) -> u8 {
+        self.pins
+    }
+
+    /// LEANDROS: reserve up to `max` bytes of the transmit ring for a copy
+    /// done outside the stack lock. Same preconditions as `send`. The caller
+    /// must pair it with exactly one `send_commit`.
+    pub fn send_reserve(&mut self, max: usize) -> Result<Reservation, ReserveError> {
+        if !self.may_send() {
+            return Err(ReserveError::InvalidState);
+        }
+        if self.tx_resv {
+            return Err(ReserveError::Busy);
+        }
+        if self.tx_buffer.is_empty() {
+            self.remote_last_ts = None
+        }
+        let spans = self.tx_buffer.reserve_tail(max);
+        self.tx_resv = true;
+        self.pins += 1;
+        Ok(Reservation { spans, gen: self.buf_gen })
+    }
+
+    /// LEANDROS: finish a `send_reserve` with `n` bytes written. If the socket
+    /// was reset meanwhile, or sending is no longer allowed (shutdown / close
+    /// / RST: the FIN sequence was fixed at the old tx length), the bytes are
+    /// dropped and `Err(StaleCommit)` is returned.
+    pub fn send_commit(&mut self, gen: u32, n: usize) -> Result<(), StaleCommit> {
+        debug_assert!(self.tx_resv && self.pins > 0);
+        self.tx_resv = false;
+        self.pins = self.pins.saturating_sub(1);
+        if gen != self.buf_gen || !self.may_send() {
+            return Err(StaleCommit);
+        }
+        self.tx_buffer.commit_tail(n);
+        Ok(())
+    }
+
+    /// LEANDROS: reserve up to `max` received bytes for a copy done outside
+    /// the stack lock. Same preconditions as `recv`.
+    pub fn recv_reserve(&mut self, max: usize) -> Result<Reservation, ReserveError> {
+        self.recv_error_check().map_err(|e| match e {
+            RecvError::InvalidState => ReserveError::InvalidState,
+            RecvError::Finished => ReserveError::Finished,
+        })?;
+        if self.rx_resv {
+            return Err(ReserveError::Busy);
+        }
+        let spans = self.rx_buffer.reserve_head(max);
+        self.rx_resv = true;
+        self.pins += 1;
+        Ok(Reservation { spans, gen: self.buf_gen })
+    }
+
+    /// LEANDROS: finish a `recv_reserve`. With `peek` nothing is dequeued.
+    /// Otherwise `n` bytes are dequeued (as `recv` does, advancing
+    /// `remote_seq_no`), unless the socket was reset meanwhile, in which case
+    /// nothing is dequeued and `Err(StaleCommit)` is returned (the caller
+    /// still holds the bytes it copied).
+    pub fn recv_commit(&mut self, gen: u32, n: usize, peek: bool) -> Result<(), StaleCommit> {
+        debug_assert!(self.rx_resv && self.pins > 0);
+        self.rx_resv = false;
+        self.pins = self.pins.saturating_sub(1);
+        if peek {
+            return Ok(());
+        }
+        if gen != self.buf_gen {
+            return Err(StaleCommit);
+        }
+        self.rx_buffer.commit_head(n);
+        self.remote_seq_no += n;
+        Ok(())
     }
 
     fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
@@ -8425,5 +8545,137 @@ mod test {
             }
         }
         assert!(s.rx_autotune_clamp().unwrap() <= 128 * 1024);
+    }
+
+    // LEANDROS: reserve/commit API
+
+    #[allow(unsafe_code)]
+    fn resv_write(r: &Reservation, data: &[u8]) {
+        let (a, b) = r.spans;
+        assert!(a.len + b.len >= data.len());
+        let k = core::cmp::min(a.len, data.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), a.ptr, k);
+            if data.len() > k {
+                core::ptr::copy_nonoverlapping(data[k..].as_ptr(), b.ptr, data.len() - k);
+            }
+        }
+    }
+
+    #[test]
+    fn test_send_reserve_commit() {
+        let mut s = socket_established();
+        let r = s.send_reserve(10).unwrap();
+        assert_eq!(s.pins(), 1);
+        assert_eq!(r.spans.0.len + r.spans.1.len, 10);
+        resv_write(&r, b"0123456789");
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(s.send_commit(r.gen, 10), Ok(()));
+        assert_eq!(s.pins(), 0);
+        assert_eq!(s.send_queue(), 10);
+        assert_eq!(s.tx_buffer.get_allocated(0, 10), b"0123456789");
+    }
+
+    #[test]
+    fn test_send_reserve_reset_commit_dropped() {
+        let mut s = socket_established();
+        let r = s.send_reserve(10).unwrap();
+        resv_write(&r, b"0123456789");
+        s.reset();
+        assert_ne!(s.buf_gen(), r.gen);
+        assert_eq!(s.pins(), 1); // reset does not release the pin
+        assert_eq!(s.send_commit(r.gen, 10), Err(StaleCommit));
+        assert_eq!(s.pins(), 0);
+        assert_eq!(s.tx_buffer.len(), 0);
+    }
+
+    #[test]
+    fn test_send_reserve_busy() {
+        let mut s = socket_established();
+        let r = s.send_reserve(4).unwrap();
+        assert_eq!(s.send_reserve(4).err(), Some(ReserveError::Busy));
+        assert_eq!(s.pins(), 1);
+        assert_eq!(s.send_commit(r.gen, 0), Ok(()));
+        assert!(s.send_reserve(4).is_ok());
+    }
+
+    #[test]
+    fn test_recv_reserve_busy() {
+        let mut s = socket_established();
+        s.rx_buffer.enqueue_slice(b"abcd");
+        let r = s.recv_reserve(4).unwrap();
+        assert_eq!(s.recv_reserve(4).err(), Some(ReserveError::Busy));
+        assert_eq!(s.recv_commit(r.gen, 4, false), Ok(()));
+        // Send and receive reservations are independent.
+        let w = s.send_reserve(1).unwrap();
+        let r2 = s.recv_reserve(1).unwrap();
+        assert_eq!(s.pins(), 2);
+        s.send_commit(w.gen, 0).unwrap();
+        s.recv_commit(r2.gen, 0, true).unwrap();
+        assert_eq!(s.pins(), 0);
+    }
+
+    #[test]
+    fn test_send_reserve_wrap_around() {
+        let mut s = socket_established_with_buffer_sizes(8, 64);
+        assert_eq!(s.send_slice(b"abcdef"), Ok(6));
+        s.tx_buffer.dequeue_allocated(5); // 1 byte left, read_at = 5
+        let r = s.send_reserve(100).unwrap();
+        assert_eq!(r.spans.0.len + r.spans.1.len, 7);
+        assert!(r.spans.1.len > 0);
+        resv_write(&r, b"1234567");
+        assert_eq!(s.send_commit(r.gen, 7), Ok(()));
+        let mut out = [0u8; 8];
+        assert_eq!(s.tx_buffer.dequeue_slice(&mut out), 8);
+        assert_eq!(&out, b"f1234567");
+    }
+
+    #[test]
+    fn test_recv_reserve_commit_and_peek() {
+        let mut s = socket_established();
+        s.rx_buffer.enqueue_slice(b"hello");
+        let seq = s.remote_seq_no;
+        let r = s.recv_reserve(100).unwrap();
+        assert_eq!(r.spans.0.len + r.spans.1.len, 5);
+        assert_eq!(s.recv_commit(r.gen, 5, true), Ok(()));
+        assert_eq!(s.rx_buffer.len(), 5);
+        assert_eq!(s.remote_seq_no, seq);
+        let r = s.recv_reserve(3).unwrap();
+        assert_eq!(s.recv_commit(r.gen, 3, false), Ok(()));
+        assert_eq!(s.rx_buffer.len(), 2);
+        assert_eq!(s.remote_seq_no, seq + 3);
+    }
+
+    #[test]
+    fn test_recv_reserve_reset_commit_dequeues_nothing() {
+        let mut s = socket_established();
+        s.rx_buffer.enqueue_slice(b"hello");
+        let r = s.recv_reserve(5).unwrap();
+        s.reset();
+        assert_eq!(s.recv_commit(r.gen, 5, false), Err(StaleCommit));
+        assert_eq!(s.pins(), 0);
+    }
+
+    #[test]
+    fn test_send_commit_after_close_dropped() {
+        let mut s = socket_established();
+        assert_eq!(s.send_slice(b"abc"), Ok(3));
+        let r = s.send_reserve(5).unwrap();
+        resv_write(&r, b"defgh");
+        s.close(); // FIN sequence fixed at tx length 3
+        assert!(!s.may_send());
+        assert_eq!(s.send_commit(r.gen, 5), Err(StaleCommit));
+        assert_eq!(s.tx_buffer.len(), 3);
+        assert_eq!(s.pins(), 0);
+        assert_eq!(s.send_reserve(1).err(), Some(ReserveError::InvalidState));
+    }
+
+    #[test]
+    fn test_send_commit_after_abort_dropped() {
+        let mut s = socket_established();
+        let r = s.send_reserve(5).unwrap();
+        s.abort();
+        assert_eq!(s.send_commit(r.gen, 5), Err(StaleCommit));
+        assert_eq!(s.tx_buffer.len(), 0);
     }
 }

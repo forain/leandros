@@ -9,4 +9,4 @@ name = "v3dmmutest"
 path = "src/main.rs"
 
 [dependencies]
-# Links against librelibc.a like drmsmoke.
+# Links against static musl (userland/muslrt) like drmsmoke.

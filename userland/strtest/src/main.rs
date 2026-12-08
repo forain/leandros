@@ -1,4 +1,4 @@
-//! strtest — relibc string-to-number and environment conformance, the
+//! strtest — musl string-to-number and environment conformance, the
 //! calls Mesa makes while parsing MESA_DEBUG, V3D_DEBUG, MESA_GLSL_VERSION_OVERRIDE
 //! and /proc, /sys text (lane kmscube, openbugs L11.8). Semantics are glibc/musl's.
 //! Prints "<name>: PASS|FAIL"; returns the number of failures.

@@ -903,7 +903,7 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
         // timer_settime()/timer_delete() call could pass back a garbage
         // 64-bit value that no longer matches the small in-table index.
         //
-        // Handed out as `slot + 1`, never the bare table index: relibc's
+        // Handed out as `slot + 1`, never the bare table index: musl's
         // timer_delete/settime/gettime/getoverrun all reject a NULL
         // `timer_t` as EFAULT, and a raw index of 0 (this process's very
         // first timer) *is* NULL once cast to `*mut c_void`. See
