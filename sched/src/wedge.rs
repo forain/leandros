@@ -125,6 +125,8 @@ fn me() -> usize {
 static LAST_IRQ: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
 static IRQ_N: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_ELR: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// `monotonic_ns / 1e6` at the last IRQ taken on the CPU (0 = none yet).
+static LAST_MS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Last SPI on this CPU, how many times in a row, and the counter value when
 /// the run started.
 static RUN_ID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
@@ -142,15 +144,24 @@ pub static STORMS: AtomicU32 = AtomicU32::new(0);
 /// storming: the caller masks it, and this has printed the one line for it.
 #[inline]
 pub fn irq_note(cpu: usize, id: u32, elr: u64, now: u64, per_s: u64) -> bool {
-    if !enabled() { return false; }
     let c = cpu.min(MAX_CPUS - 1);
-    LAST_IRQ[c].store(id, Relaxed);
-    IRQ_N[c].fetch_add(1, Relaxed);
-    LAST_ELR[c].store(elr, Relaxed);
+    irq_trail(c, id, elr);
+    if !enabled() { return false; }
     // Timer PPIs and IPIs neither count nor break a run: the GIC keeps
     // delivering the (lower-numbered) timer in the middle of an SPI storm.
     if id < 32 || id >= 1020 { return false; }
     storm_step(c, id, now, per_s)
+}
+
+/// Always-on part of the IRQ trail (per-CPU words, plain load+store: only
+/// the owning CPU writes): last INTID, count, interrupted PC, time. It is what
+/// lets the tick watchdog say where a CPU was and when it last took any IRQ.
+#[inline]
+pub fn irq_trail(c: usize, id: u32, elr: u64) {
+    LAST_IRQ[c].store(id, Relaxed);
+    IRQ_N[c].store(IRQ_N[c].load(Relaxed).wrapping_add(1), Relaxed);
+    LAST_ELR[c].store(elr, Relaxed);
+    LAST_MS[c].store(now_ms().max(1), Relaxed);
 }
 
 fn storm_step(c: usize, id: u32, now: u64, per_s: u64) -> bool {
@@ -277,9 +288,14 @@ pub fn trail(cpu: usize) -> (u32, u64, u64) {
 
 /// Extra fields for the watchdog's `[WDOG] cpuN took no timer tick` line.
 pub fn wdog_extra(cpu: usize) {
-    if !enabled() { return; }
     let o = Out { held: false };
     cpu_into(&o, cpu);
+    // How long ago this CPU last took ANY interrupt (timer, IPI, device): old
+    // = masked or not scheduled by the host; recent = IRQs open, timer dead.
+    let t = LAST_MS[cpu.min(MAX_CPUS - 1)].load(Relaxed);
+    o.s(" last_irq_ago_ms=");
+    if t == 0 { o.s("never"); } else { o.n(now_ms().saturating_sub(t)); }
+    if !enabled() { return; }
     marks_into(&o);
 }
 

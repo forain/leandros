@@ -168,11 +168,12 @@ fn handle_irq(frame: *mut UserFrame) {
 
     // Wedge trail (rpi5 default, wedge=1 elsewhere): last INTID / count / PC
     // per CPU, and mask an SPI that storms.
-    let storm = sched::wedge::enabled() && irq_id != super::gic::SPURIOUS && {
+    let storm = irq_id != super::gic::SPURIOUS && {
         let f = unsafe { &*frame };
         let now: u64;
         unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack)); }
         let cpu = unsafe { super::smp::arch_cpu_id() };
+        // The trail is always kept; the storm detector only when armed.
         sched::wedge::irq_note(cpu, irq_id, f.elr_el1, now, super::timer::freq())
     };
 
