@@ -1,0 +1,375 @@
+//! Namespace operations (lane xfsdir): create, mkdir, link, unlink, rmdir, rename and the
+//! inactivation of an unlinked inode, each one transaction (inactivation: two, the way Linux does
+//! it: blocks first while the inode is still on the unlinked list, then off the list and freed).
+//!
+//! Every operation first plans on in-core copies of the directories (`Dir`), so that a refusal
+//! (name exists, directory not empty, a directory that outgrew the leaf form) happens before the
+//! transaction dirties anything. Lock order: every AG the operation can touch (the AGs of the
+//! directories' blocks and of the inodes) is taken in ascending order before any change.
+//! Link counts follow Linux: a directory has 2 + its subdirectories, an unlinked inode goes onto the
+//! AGI unlinked list in the transaction that drops its last link. Not done here (lane xfsattr): parent
+//! pointers, so the operations refuse a filesystem that has the feature.
+use crate::dir::*;
+use crate::*;
+use alloc::vec;
+use alloc::vec::Vec;
+use xfs_core::dir::*;
+use xfs_core::feature::*;
+use xfs_core::inode::*;
+use xfs_core::util::*;
+
+pub type Now = (i64, u32);
+
+const RES_BASE: u32 = 1 << 17;
+
+fn res_for<D: LogDev>(xl: &XLog<D>, ino: u64, extra: usize) -> Result<u32> {
+    let ip = xl.inode_view(ino)?;
+    if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
+        fork_res(xl, ino, RES_BASE, extra)
+    } else {
+        Ok(RES_BASE)
+    }
+}
+
+/// AGs a directory operation on `ino` may lock: its own and those of its mapped blocks.
+fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
+    let sb = &xl.sb;
+    let mut v = vec![sb.ino_agno(ino)];
+    let ip = xl.inode_view(ino)?;
+    if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
+        let (fk, _) = load_ro(xl, ino)?;
+        for b in &fk.bmbt {
+            v.push(sb.fsb_agno(*b));
+        }
+        for e in &fk.exts {
+            v.push(sb.fsb_agno(e.fsb));
+            v.push(sb.fsb_agno(e.fsb + e.len as u64 - 1));
+        }
+    }
+    Ok(v)
+}
+
+fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
+    ags.sort();
+    ags.dedup();
+    for ag in ags {
+        a.xl.lock_ag(a.tp, ag)?;
+    }
+    Ok(())
+}
+
+/// Set the given time fields (byte offsets of the inode core: 32 atime, 40 mtime, 48 ctime) and
+/// bump the change count, and log the inode core.
+fn stamp<D: LogDev>(a: &mut Alloc<D>, ino: u64, now: Now, fields: &[usize]) -> Result<()> {
+    let big = a.xl.sb.features_incompat & INCOMPAT_BIGTIME != 0;
+    let ts = Timestamp { sec: now.0, nsec: now.1 }.encode(big).to_be_bytes();
+    let ip = a.xl.inode_mut(a.tp, ino)?;
+    for &o in fields {
+        ip[o..o + 8].copy_from_slice(&ts);
+    }
+    let cc = be64(ip, 104).wrapping_add(1);
+    ip[104..112].copy_from_slice(&cc.to_be_bytes());
+    a.xl.log_inode(a.tp, ino)
+}
+
+fn nlink_add<D: LogDev>(a: &mut Alloc<D>, ino: u64, delta: i64) -> Result<u32> {
+    let ip = a.xl.inode_mut(a.tp, ino)?;
+    let n = be32(ip, 16) as i64 + delta;
+    if !(0..=u32::MAX as i64).contains(&n) {
+        return Err(LogError::Corrupt("link count out of range"));
+    }
+    ip[16..20].copy_from_slice(&(n as u32).to_be_bytes());
+    a.xl.log_inode(a.tp, ino)?;
+    Ok(n as u32)
+}
+
+fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result<()> {
+    let ip = a.xl.inode_mut(a.tp, ino)?;
+    ip[16..20].copy_from_slice(&n.to_be_bytes());
+    a.xl.log_inode(a.tp, ino)
+}
+
+fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
+    if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
+        return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
+    }
+    Ok(())
+}
+
+/// A wide inode number: the planning of a new entry assumes the largest short-form entry.
+const WIDE: u64 = 1 << 33;
+
+pub fn readdir<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<Vec<DEnt>> {
+    Ok(Dir::load(xl, dp)?.list())
+}
+
+/// Create a regular file or directory `name` in `dp`; the new inode number. `agpref`: the AG the inode
+/// is tried in first (None: the directory's).
+pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid: u32, gid: u32, agpref: Option<u32>, now: Now) -> Result<u64> {
+    refuse_parent(xl)?;
+    check_name(name)?;
+    let kind = mode & S_IFMT;
+    if kind != S_IFREG && kind != S_IFDIR {
+        return Err(LogError::Unsupported("create: only regular files and directories"));
+    }
+    let is_dir = kind == S_IFDIR;
+    let dir = Dir::load(xl, dp)?;
+    let ft = ftype_of_mode(mode);
+    dir.clone().add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
+    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut d = Dfops::new();
+    let ags = ags_of(xl, dp)?;
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_all(&mut a, ags)?;
+    let agno = agpref.map_or(a.xl.sb.ino_agno(dp), |p| p % a.xl.sb.agcount);
+    let ino = match a.ialloc(agno, mode, uid, gid, if is_dir { 2 } else { 1 }, now)? {
+        Some(i) => i,
+        None => {
+            drop(a);
+            xl.trans_cancel(tp)?;
+            return Err(LogError::NoSpace);
+        }
+    };
+    let mut nd = dir.clone();
+    nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
+    if is_dir {
+        let empty = Dir::new_empty(a.xl, ino, dp)?;
+        dir_store(&mut a, &mut d, &empty, &empty)?;
+        nlink_add(&mut a, dp, 1)?;
+    }
+    dir_store(&mut a, &mut d, &dir, &nd)?;
+    stamp(&mut a, dp, now, &[40, 48])?;
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(ino)
+}
+
+/// Add another name `name` in `dp` for the non-directory `ino`.
+pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: Now) -> Result<()> {
+    refuse_parent(xl)?;
+    check_name(name)?;
+    let ip = xl.inode_view(ino)?;
+    let mode = be16(&ip, 2);
+    if mode & S_IFMT == S_IFDIR {
+        return Err(LogError::IsDir);
+    }
+    if be32(&ip, 16) == 0 {
+        return Err(LogError::NotFound);
+    }
+    let dir = Dir::load(xl, dp)?;
+    let mut nd = dir.clone();
+    nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
+    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut d = Dfops::new();
+    let mut ags = ags_of(xl, dp)?;
+    ags.push(xl.sb.ino_agno(ino));
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_all(&mut a, ags)?;
+    dir_store(&mut a, &mut d, &dir, &nd)?;
+    nlink_add(&mut a, ino, 1)?;
+    stamp(&mut a, ino, now, &[48])?;
+    stamp(&mut a, dp, now, &[40, 48])?;
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(())
+}
+
+/// Remove the non-directory `name` from `dp`. Returns the inode and whether it lost its last link
+/// (it is then on the unlinked list, to be freed by `inactivate`).
+pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Result<(u64, bool)> {
+    refuse_parent(xl)?;
+    let dir = Dir::load(xl, dp)?;
+    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    if e.ftype == FT_DIR {
+        return Err(LogError::IsDir);
+    }
+    let mut nd = dir.clone();
+    nd.remove(name)?;
+    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut d = Dfops::new();
+    let mut ags = ags_of(xl, dp)?;
+    ags.push(xl.sb.ino_agno(e.ino));
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_all(&mut a, ags)?;
+    dir_store(&mut a, &mut d, &dir, &nd)?;
+    let left = nlink_add(&mut a, e.ino, -1)?;
+    stamp(&mut a, e.ino, now, &[48])?;
+    stamp(&mut a, dp, now, &[40, 48])?;
+    if left == 0 {
+        a.iunlink_insert(e.ino)?;
+    }
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok((e.ino, left == 0))
+}
+
+/// Remove the empty directory `name` from `dp` (the directory goes onto the unlinked list).
+pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Result<u64> {
+    refuse_parent(xl)?;
+    let dir = Dir::load(xl, dp)?;
+    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    if e.ftype != FT_DIR {
+        return Err(LogError::NotDir);
+    }
+    if !Dir::load(xl, e.ino)?.is_empty() {
+        return Err(LogError::NotEmpty);
+    }
+    let mut nd = dir.clone();
+    nd.remove(name)?;
+    let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
+    let mut d = Dfops::new();
+    let mut ags = ags_of(xl, dp)?;
+    ags.push(xl.sb.ino_agno(e.ino));
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_all(&mut a, ags)?;
+    dir_store(&mut a, &mut d, &dir, &nd)?;
+    nlink_add(&mut a, dp, -1)?;
+    nlink_set(&mut a, e.ino, 0)?;
+    stamp(&mut a, e.ino, now, &[48])?;
+    stamp(&mut a, dp, now, &[40, 48])?;
+    a.iunlink_insert(e.ino)?;
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(e.ino)
+}
+
+/// Rename `oname` of `odp` to `nname` of `ndp`, replacing an existing target unless `noreplace`.
+pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nname: &[u8], noreplace: bool, now: Now) -> Result<()> {
+    refuse_parent(xl)?;
+    check_name(oname)?;
+    check_name(nname)?;
+    let same = odp == ndp;
+    let od = Dir::load(xl, odp)?;
+    let src = od.lookup(oname).ok_or(LogError::NotFound)?;
+    let nd0 = if same { od.clone() } else { Dir::load(xl, ndp)? };
+    let dst = nd0.lookup(nname);
+    if same && oname == nname {
+        return Ok(());
+    }
+    let src_dir = src.ftype == FT_DIR;
+    if let Some(t) = &dst {
+        if noreplace {
+            return Err(LogError::Exists);
+        }
+        if t.ino == src.ino {
+            return Ok(());
+        }
+        if src_dir {
+            if t.ftype != FT_DIR {
+                return Err(LogError::NotDir);
+            }
+            if !Dir::load(xl, t.ino)?.is_empty() {
+                return Err(LogError::NotEmpty);
+            }
+        } else if t.ftype == FT_DIR {
+            return Err(LogError::IsDir);
+        }
+    }
+    if src_dir && !same {
+        // a directory cannot move below itself
+        let mut cur = ndp;
+        loop {
+            if cur == src.ino {
+                return Err(LogError::Invalid("rename into its own subtree"));
+            }
+            if cur == xl.sb.rootino {
+                break;
+            }
+            cur = Dir::load(xl, cur)?.parent;
+        }
+    }
+    // plan every directory before the transaction dirties anything
+    let mut od1 = od.clone();
+    od1.remove(oname)?;
+    let mut nd1 = if same { od1.clone() } else { nd0.clone() };
+    if dst.is_some() {
+        nd1.remove(nname)?;
+    }
+    nd1.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
+    let moved = if src_dir && !same {
+        let s0 = Dir::load(xl, src.ino)?;
+        let mut s1 = s0.clone();
+        s1.set_parent(ndp)?;
+        Some((s0, s1))
+    } else {
+        None
+    };
+    let mut tp = xl.trans_alloc(res_for(xl, odp, 12)?.max(res_for(xl, ndp, 12)?))?;
+    let mut d = Dfops::new();
+    let mut ags = ags_of(xl, odp)?;
+    ags.extend(ags_of(xl, ndp)?);
+    ags.push(xl.sb.ino_agno(src.ino));
+    if let Some(t) = &dst {
+        ags.push(xl.sb.ino_agno(t.ino));
+    }
+    if moved.is_some() {
+        ags.extend(ags_of(xl, src.ino)?);
+    }
+    let mut a = Alloc::new(xl, &mut tp);
+    lock_all(&mut a, ags)?;
+    if same {
+        dir_store(&mut a, &mut d, &od, &nd1)?;
+    } else {
+        dir_store(&mut a, &mut d, &od, &od1)?;
+        dir_store(&mut a, &mut d, &nd0, &nd1)?;
+    }
+    if let Some((s0, s1)) = &moved {
+        dir_store(&mut a, &mut d, s0, s1)?;
+        nlink_add(&mut a, odp, -1)?;
+        nlink_add(&mut a, ndp, 1)?;
+    }
+    if let Some(t) = &dst {
+        if src_dir {
+            nlink_add(&mut a, ndp, -1)?;
+            nlink_set(&mut a, t.ino, 0)?;
+            a.iunlink_insert(t.ino)?;
+        } else if nlink_add(&mut a, t.ino, -1)? == 0 {
+            a.iunlink_insert(t.ino)?;
+        }
+        stamp(&mut a, t.ino, now, &[48])?;
+    }
+    stamp(&mut a, src.ino, now, &[48])?;
+    stamp(&mut a, odp, now, &[40, 48])?;
+    if !same {
+        stamp(&mut a, ndp, now, &[40, 48])?;
+    }
+    a.finish(&mut d)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(())
+}
+
+/// Free an inode that lost its last link (and is on the unlinked list): first its blocks in a
+/// transaction of their own, then, in the next one, off the list and back to the free inodes.
+pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+    let ip = xl.inode_view(ino)?;
+    if be32(&ip, 16) != 0 {
+        return Err(LogError::Invalid("inactivate: the inode still has links"));
+    }
+    if (ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE) && be16(&ip, 2) & S_IFMT == S_IFREG {
+        let (fk0, _) = load_ro(xl, ino)?;
+        if !fk0.exts.is_empty() {
+            let mut tp = xl.trans_alloc(res_for(xl, ino, 8)?)?;
+            let mut d = Dfops::new();
+            let mut fk = load(xl, &mut tp, ino)?;
+            let mut a = Alloc::new(xl, &mut tp);
+            lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)])?;
+            let removed = unmap_range(&mut a, &mut d, ino, &mut fk, 0, u64::MAX >> 1)?;
+            store(&mut a, &mut d, ino, &mut fk, removed)?;
+            a.finish(&mut d)?;
+            drop(a);
+            xl.trans_commit(tp)?;
+        }
+    }
+    let mut tp = xl.trans_alloc(RES_BASE)?;
+    let mut a = Alloc::new(xl, &mut tp);
+    a.iunlink_remove(ino)?;
+    a.ifree(ino)?;
+    drop(a);
+    xl.trans_commit(tp)?;
+    Ok(())
+}

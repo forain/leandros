@@ -42,6 +42,8 @@ use xfs_core::sb::{Superblock, SB_MAGIC};
 use xfs_core::util::{be32, be64};
 
 /// Client ids of op headers. derived: logprint shows 105 on transaction ops, 170 on unmount.
+/// Regions up to this size are never split across records (see `pack`).
+pub const UNSPLIT_BYTES: usize = 512;
 pub const CLIENT_TRANS: u8 = 0x69;
 pub const CLIENT_LOG: u8 = 0xaa;
 /// th_type of a CIL checkpoint. derived: type 40 in every checkpoint's transaction header.
@@ -55,6 +57,10 @@ pub const ICLOG_BYTES: usize = 32768;
 /// = 18 << 11) and inode cluster buffers (0x4000 = 8 << 11).
 pub const BLFT_SB: u16 = 18;
 pub const BLFT_DINO: u16 = 8;
+/// Directory buffer type tags (lane xfsdir): single-block dir, data block, free-index block, leaf1 block.
+pub const BLFT_DIR_BLOCK: u16 = 10;
+pub const BLFT_DIR_DATA: u16 = 11;
+pub const BLFT_DIR_LEAF1: u16 = 13;
 /// AGF sector tag (flags 0x2800 on the AGF buffer items of a Linux log).
 pub const BLFT_AGF: u16 = 5;
 /// AGI sector tag (flags 0x3800 on the AGI buffer items of a Linux log).
@@ -773,6 +779,18 @@ impl<D: LogDev> XLog<D> {
         Ok(())
     }
 
+    /// Like `log_inode`, and also log the data fork bytes of a local-format inode (a short-form
+    /// directory; di_size bytes of the fork).
+    pub fn log_inode_local(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
+        self.log_inode(tp, ino)?;
+        if self.inodes[&ino][5] != 1 {
+            return Err(LogError::Unsupported("local fork logging needs the local format"));
+        }
+        tp.forks.insert(ino);
+        self.fork_dirty.insert(ino);
+        Ok(())
+    }
+
     pub fn log_inode(&mut self, tp: &mut Txn, ino: u64) -> Result<()> {
         self.check()?;
         if !self.inodes.contains_key(&ino) {
@@ -964,6 +982,15 @@ impl<D: LogDev> XLog<D> {
             f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
             return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
         }
+        if fork && ip[5] == 1 {
+            // local format (a short-form directory): the fork bytes in use (di_size of them)
+            let sz = (be64(ip, 56) as usize).min(ip.len() - DINODE_CORE_SIZE);
+            let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + sz].to_vec();
+            f[2..4].copy_from_slice(&3u16.to_le_bytes());
+            f[4..8].copy_from_slice(&(ILOG_CORE | ILOG_DDATA).to_le_bytes());
+            f[10..12].copy_from_slice(&(fb.len() as u16).to_le_bytes());
+            return CilEntry { bytes: f.len() + core.len() + fb.len(), regions: vec![f, core, fb] };
+        }
         if fork && n > 0 {
             let fb = ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16 * n].to_vec();
             f[2..4].copy_from_slice(&3u16.to_le_bytes());
@@ -1063,6 +1090,16 @@ impl<D: LogDev> XLog<D> {
                     cur.extend_from_slice(rest);
                     n += 1;
                     break;
+                }
+                // A small region is never split across records: it may be the first region of a log
+                // item, whose header Linux's recovery reads when it meets the item (a fragment of 1
+                // byte there makes it read past the region: "bad number of regions"). Found by lane
+                // xfsdir (4 KiB directory blocks over a 2 KiB iclog); Linux's own writer keeps item
+                // headers whole.
+                if first && data.len() <= UNSPLIT_BYTES && !cur.is_empty() {
+                    recs.push((core::mem::take(&mut cur), n));
+                    n = 0;
+                    continue;
                 }
                 // fill this record: the rest continues in the next
                 put_op(&mut cur, tid, avail as u32, client, (flags & !(OP_START | OP_COMMIT)) | was | OP_CONTINUE);

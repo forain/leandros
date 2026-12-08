@@ -18,6 +18,8 @@ pub mod log;
 pub mod replay;
 pub mod space;
 pub mod write;
+pub mod dir;
+pub mod ns;
 
 pub use items::*;
 pub use log::*;
@@ -27,6 +29,8 @@ pub use defer::*;
 pub use ialloc::*;
 pub use bmap::*;
 pub use file::*;
+pub use dir::*;
+pub use ns::*;
 pub use write::*;
 
 use xfs_core::Error as CoreError;
@@ -66,6 +70,13 @@ pub enum LogError {
     /// The write side stopped after an error; nothing more is written (the log on disk stays
     /// recoverable).
     Shutdown(&'static str),
+    /// Namespace errors (lane xfsdir): EEXIST, ENOENT, ENOTEMPTY, ENOTDIR, EISDIR, EINVAL / ENAMETOOLONG.
+    Exists,
+    NotFound,
+    NotEmpty,
+    NotDir,
+    IsDir,
+    Invalid(&'static str),
 }
 
 impl From<CoreError> for LogError {
