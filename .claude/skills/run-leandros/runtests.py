@@ -536,6 +536,7 @@ SUITES = {
     "net": ["/bin/nettest"],
     "netlink": ["/bin/netlinktest"],
     "nft": ["/bin/nfttest"],
+    "tun": ["/bin/tuntest"],
     "bridge": ["/bin/brtest"],
     # socket_vmnet head-of-line guard (L5.13): wedges the shared bridge with a
     # client that never reads, checks driver.py's probe sees it and that it
