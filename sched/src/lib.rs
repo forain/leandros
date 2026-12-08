@@ -9227,8 +9227,10 @@ pub fn dethread_current_group() {
         GroupExitClaim::Owner { tgid } => tgid,
         GroupExitClaim::AlreadyDying => exit_dying_thread(0),
     };
+    prof::stamp(51);
     if pid == tgid {
         run_group_kill(0);
+        prof::stamp(52);
         {
             let mut rq = RUN_QUEUE.lock();
             if let Some(t) = rq.find_pid_mut(pid) {
@@ -10132,14 +10134,16 @@ pub fn replace_address_space(
             Some(me) => match me.address_space.as_ref() {
                 Some(a) => {
                     let (p, my_tgid) = (alloc::sync::Arc::as_ptr(a), me.tgid);
+                    // Every holder of a space is an Arc clone in some task: one
+                    // strong reference is this task's own, nobody to scan for.
                     let mut shared = false;
-                    for i in rq.live_slots() {
+                    if alloc::sync::Arc::strong_count(a) > 1 { for i in rq.live_slots() {
                         if let Some(o) = rq.get(i) {
                             if o.tgid != my_tgid && o.address_space.as_ref()
                                 .map_or(false, |x| alloc::sync::Arc::as_ptr(x) == p)
                             { shared = true; break; }
                         }
-                    }
+                    } }
                     shared
                 }
                 None => false,
@@ -10200,7 +10204,8 @@ pub fn replace_address_space(
         let sole = match displaced.as_ref() {
             Some(d) => {
                 let mine = alloc::sync::Arc::as_ptr(d);
-                !rq.live_slots().any(|i| rq.get(i).map_or(false, |o| o.address_space.as_ref()
+                // The displaced Arc is the only strong reference: no slot holds it.
+                alloc::sync::Arc::strong_count(d) == 1 || !rq.live_slots().any(|i| rq.get(i).map_or(false, |o| o.address_space.as_ref()
                     .map_or(false, |x| core::ptr::eq(alloc::sync::Arc::as_ptr(x), mine))))
             }
             None => false,
@@ -10216,6 +10221,7 @@ pub fn replace_address_space(
         // Switch to the new root BEFORE dropping the old address space:
         // its Drop frees the old page tables, and this CPU must not be
         // executing on a freed root even briefly.
+        prof::stamp(53);
         arch_set_page_table(pt_root);
 
         // Drop the displaced address space outside the run-queue lock —
@@ -10242,6 +10248,7 @@ pub fn replace_address_space(
             }
             drop(old);
         }
+        prof::stamp(54);
 
         // A non-canonical ELF entry would #GP the iretq in ring 0.
         #[cfg(target_arch = "x86_64")]
