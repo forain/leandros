@@ -24,18 +24,19 @@
 static unsigned char *buf;
 static volatile int reading;
 static long forks;
+static int notouch, nofork;
 
 static unsigned char pat(size_t i) { return (unsigned char)((i * 2654435761u >> 13) ^ (i >> 9) ^ 0x5a); }
 
 static void *forker(void *a)
 {
     (void)a;
-    while (reading) {
+    while (reading && !nofork) {
         pid_t p = fork();
         if (p == 0) { usleep(300); _exit(0); }
         if (p < 0) { usleep(1000); continue; }
         forks++;
-        for (size_t off = 0; off < LEN; off += 4096) {
+        for (size_t off = 0; !notouch && off < LEN; off += 4096) {
             /* compare-exchange of the value just read: a write access (CoW fault) that never
              * changes the byte (clang folds fetch_or(0) into a plain load, so no RMW op here) */
             volatile unsigned char *q = buf + off + 4095;
@@ -50,6 +51,8 @@ static void *forker(void *a)
 int main(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: blkzctest dev\n"); return 2; }
+    notouch = argc > 2 && strchr(argv[2], 't');
+    nofork = argc > 2 && strchr(argv[2], 'f');
     int fd = open(argv[1], O_RDWR);
     if (fd < 0) { perror("open"); return 2; }
     buf = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -69,6 +72,16 @@ int main(int argc, char **argv)
         size_t miss = 0, first = (size_t)-1;
         for (size_t i = 0; i < LEN; i++)
             if (buf[i] != pat(i)) { miss++; if (first == (size_t)-1) first = i; }
+        if (miss) {
+            size_t pg = 0, n = 0;
+            while (pg < LEN / 4096 && n < 6) {
+                while (pg < LEN / 4096 && buf[pg * 4096] == pat(pg * 4096) && buf[pg * 4096 + 4095] == pat(pg * 4096 + 4095)) pg++;
+                if (pg >= LEN / 4096) break;
+                size_t e = pg;
+                while (e < LEN / 4096 && (buf[e * 4096] != pat(e * 4096) || buf[e * 4096 + 4095] != pat(e * 4096 + 4095))) e++;
+                printf("  bad pages %zu..%zu\n", pg, e - 1); pg = e; n++;
+            }
+        }
         if (miss) { printf("pass %d: forks=%ld missing_bytes=%zu first bad offset %zu FAIL\n", pass, forks, miss, first); bad++; }
         if (bad >= 3) break;
     }

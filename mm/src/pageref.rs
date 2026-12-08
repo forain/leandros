@@ -108,6 +108,18 @@ pub fn pin(phys: usize) {
     PIN_TOTAL.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Owners of `phys` other than device pins: the count the copy-on-write
+/// decisions compare against 1. A pin adds a `PAGE_REFS` reference but is not
+/// another mapping, so a pinned sole-owner frame must be reused in place — never
+/// copied away from the DMA that is filling it. Called with `COW_LOCK` held
+/// where the answer decides a copy (pin/unpin also run under it).
+pub fn sharers(phys: usize) -> u32 {
+    let refs = get(phys);
+    if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 { return refs; }
+    let pins = PINS.lock().get(&phys).copied().unwrap_or(0);
+    refs.saturating_sub(pins).max(1)
+}
+
 /// True when `phys` holds at least one live pin.
 pub fn is_pinned(phys: usize) -> bool {
     if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 { return false; }

@@ -61,6 +61,7 @@ pub struct CloneCursor {
     page: usize,
     started: bool,
     shared_pages: usize,
+    copied_pinned: usize,
     private_rw_pages: usize,
     new_root: usize,
     /// Number of `clone_as_step` calls so far (the `holds=` of `[FORK]`).
@@ -81,7 +82,7 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCu
     dst.regions = alloc::vec::Vec::new();
     dst.regions.reserve_exact(used);
     dst.regions.resize(used, None);
-    CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0,
+    CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0, copied_pinned: 0,
                   private_rw_pages: 0, new_root: new_page_table_root, steps: 0 }
 }
 
@@ -103,7 +104,7 @@ pub fn clone_as_finish(src: &AddressSpace, c: CloneCursor) -> AddressSpace {
 
     use core::sync::atomic::Ordering;
     LAST_SHARED_PAGES.store(c.shared_pages, Ordering::Relaxed);
-    LAST_COPIED_PAGES.store(0, Ordering::Relaxed);
+    LAST_COPIED_PAGES.store(c.copied_pinned, Ordering::Relaxed);
     LAST_PRIVATE_RW_PAGES.store(c.private_rw_pages, Ordering::Relaxed);
     c.dst
 }
@@ -303,12 +304,18 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             let mut dst_lazy_pages = crate::pagevec::PageVec::new();
             let mut dst_lazy_count = 0usize;
             dst_lazy_pages.resize(n_pages, 0);
+            // The parent keeps the original frame of every page; the child's copy of a
+            // DMA-pinned page differs from it, so the two vectors can no longer be one.
+            let mut src_lazy_pages = crate::pagevec::PageVec::new();
+            src_lazy_pages.resize(n_pages, 0);
             for i in 0..n_pages {
                 let phys = region.phys + i * PAGE_SIZE;
+                src_lazy_pages[i] = phys;
                 if !is_shared {
                     if let Some(cp) = copy_if_pinned(phys) {
                         dst_lazy_pages[i] = cp;
                         dst_lazy_count += 1;
+                        c.copied_pinned += 1;
                         if !no_access { unsafe {
                             map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
                         } }
@@ -329,8 +336,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             crate::vmm::free_eager_tail(region.phys, n_pages);
             region.lazy = true;
             region.phys = 0;
-            region.lazy_pages = dst_lazy_pages.clone();
-            region.lazy_count = dst_lazy_count;
+            region.lazy_pages = src_lazy_pages;
+            region.lazy_count = n_pages;
             region.cow = !is_shared;
             if crate::vmm::is_file_backed(region.file_cap) {
                 crate::vmm::file_retain(region.file_cap);
@@ -395,6 +402,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
                         spent += 1;
+                        c.copied_pinned += 1;
                                                 if !no_access { unsafe {
                             map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
                         } }

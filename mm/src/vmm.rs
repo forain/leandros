@@ -1388,7 +1388,7 @@ impl AddressSpace {
             // cow::COW_LOCK's doc comment.
             let t_promo = crate::paging::tlbstat::now_ns();
             let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
-            let refcount = crate::pageref::get(lazy_phys);
+            let refcount = crate::pageref::sharers(lazy_phys);
             if refcount <= 1 {
                 // Sole remaining owner: same frame, read-only → writable. A
                 // permission upgrade needs no break-before-make and no remote
@@ -1737,7 +1737,7 @@ impl AddressSpace {
             .map_or(false, |r| {
                 let phys = r.lazy_pages.get((va - r.start) / PAGE_SIZE).copied().unwrap_or(0);
                 r.lazy && is_file_backed(r.file_cap) && !r.flags.contains(PageFlags::WRITABLE)
-                    && phys != 0 && crate::pageref::get(phys) > 1
+                    && phys != 0 && crate::pageref::sharers(phys) > 1
             })
     }
 
@@ -1856,7 +1856,7 @@ impl AddressSpace {
                 // Refcount 1 cannot rise under us: only a fork of an address
                 // space mapping this frame could raise it, and the only such
                 // space is this one, whose busy lock the caller holds.
-                phys != 0 && crate::pageref::get(phys) > 1
+                phys != 0 && crate::pageref::sharers(phys) > 1
             }
             _ => false,
         };
@@ -2522,7 +2522,7 @@ impl AddressSpace {
                 // A frame still shared copy-on-write stays read-only; a
                 // clean file page too (`install_flags`).
                 let mut f = r.install_flags(i, r.flags);
-                if r.cow && crate::pageref::get(phys) > 1 { f = f & !PageFlags::WRITABLE; }
+                if r.cow && crate::pageref::sharers(phys) > 1 { f = f & !PageFlags::WRITABLE; }
                 if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost.push(i); }
             }
             // No page table for the destination (out of memory): such a
@@ -2882,7 +2882,7 @@ impl AddressSpace {
                         // records the real target permission, so the CoW
                         // promotion fault handler applies it in full once this
                         // page is no longer shared.
-                        let install = if is_cow && crate::pageref::get(phys) > 1 {
+                        let install = if is_cow && crate::pageref::sharers(phys) > 1 {
                             new_flags & !PageFlags::WRITABLE
                         } else {
                             region.install_flags(i, new_flags)
@@ -3596,5 +3596,8 @@ pub struct CensusCursor {
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the
 /// frame when the pin was the last holder (its mapping already gone).
 pub fn unpin_user_page(phys: usize) {
+    // Under COW_LOCK like the pin: a copy-on-write decision never sees the pin
+    // count and the reference count out of step.
+    let _cow_guard = crate::cow::COW_LOCK.lock();
     crate::pageref::unpin(phys);
 }

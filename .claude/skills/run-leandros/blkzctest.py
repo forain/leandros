@@ -39,7 +39,7 @@ def main():
         if rc != 0: print("FAIL boot", out[-300:]); return 1
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
         if rc != 0: print("FAIL login", out[-300:]); return 1
-        rc, out = drv("run", "blkzctest /dev/nvme1n1; echo BLKZC_RC=$?", "240", timeout=400)
+        rc, out = drv("run", f"blkzctest /dev/nvme1n1 {os.environ.get('BLKZC_MODE', '')}; echo BLKZC_RC=$?", "240", timeout=400)
         print(out[-1500:])
         ok = "PASS blkzctest" in out and "BLKZC_RC=0" in out
         drv("run", "poweroff", "10", timeout=60)
