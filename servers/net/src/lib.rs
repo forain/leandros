@@ -7332,6 +7332,7 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         total += done;
         let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
         let mut next = None;
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
         if inl.is_some() && !faulted && total < len && socket.can_send() {
             if let Ok(r) = socket.send_reserve(len - total) {
                 if r.spans.0.len + r.spans.1.len > 0 { next = Some(r); } else { let _ = socket.send_commit(r.gen, 0); }
@@ -7395,6 +7396,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         total += done;
         let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
         let mut next = None;
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
         if inl.is_some() && !peek && !faulted && total < len && socket.can_recv() {
             let pr = socket.recv_queue() * 2 >= socket.recv_capacity() || socket.recv_queue() >= 16 * 1024;
             if let Ok(r) = socket.recv_reserve((len - total).min(socket.recv_queue())) {
