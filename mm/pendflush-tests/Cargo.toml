@@ -1,0 +1,13 @@
+# Host unit tests for mm/src/pendflush.rs (the pending TLB-shootdown range table):
+#
+#   cd mm/pendflush-tests && cargo test --release
+[package]
+name = "pendflush-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

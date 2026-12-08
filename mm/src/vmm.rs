@@ -124,10 +124,21 @@ struct Deferred {
 
 static DEFERRED: spin::Mutex<Vec<Deferred>> = spin::Mutex::new(Vec::new());
 static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Frames (blocks weighted by 2^order, page-table pages) held in `DEFERRED`
+/// (`/proc/meminfo` TlbDeferred, `/proc/lockstat`).
+pub static DEFERRED_PAGES: AtomicUsize = AtomicUsize::new(0);
 /// Frees postponed because a shootdown ack was not yet in.
 pub static DEFERRED_FREES: AtomicUsize = AtomicUsize::new(0);
 /// Waits that timed out (entry kept, nothing freed).
 pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+/// PTE installs that had to wait for a pending flush of their VA (I-C3).
+pub static GUARD_WAITS: AtomicUsize = AtomicUsize::new(0);
+/// ... and those whose wait timed out and installed anyway (today's behaviour).
+pub static GUARD_BYPASS: AtomicUsize = AtomicUsize::new(0);
+
+fn pages_of(d: &Deferred) -> usize {
+    d.frames.len() + d.tables.len() + d.blocks.iter().map(|&(_, o)| 1usize << o).sum::<usize>()
+}
 
 fn release_deferred(d: Deferred) {
     for phys in d.frames { crate::pageref::unref_or_free(phys, 0); }
@@ -139,31 +150,140 @@ fn release_deferred(d: Deferred) {
     }
 }
 
-/// Free `d` now if every flush it waits for is already acknowledged, else queue it.
-fn free_after_flush(mut d: Deferred) {
+// ── Pending flush ranges: the VA-reuse guard (I-C3, see `pendflush`) ───────
+//
+// `munmap`/`madvise`/`strip`/`zap` return after STARTING the shootdown. Until
+// every target CPU acks, it may still hold the old translation, so the range is
+// recorded here, per root, and `guard_install` (called by `paging::map_page`,
+// the one place every PTE install goes through) waits for it, bounded, before a
+// new PTE is installed in it. On timeout it installs anyway (the pre-tlbdefer
+// behaviour for madvise) and counts `GUARD_BYPASS`: it never retries forever,
+// because the target may be spinning on a lock this very waiter holds.
+static PEND: spin::Mutex<crate::pendflush::Table> = spin::Mutex::new(crate::pendflush::Table::new());
+static PEND_N: AtomicUsize = AtomicUsize::new(0);
+
+fn ticket_of(p: &crate::pendflush::Pend) -> crate::paging::FlushTicket {
+    crate::paging::FlushTicket { mask: p.mask, root: p.root, gens: p.gens }
+}
+
+fn pend_done(p: &mut crate::pendflush::Pend) -> bool {
+    let mut t = ticket_of(p);
+    let d = crate::paging::flush_poll(&mut t);
+    p.mask = t.mask;
+    d
+}
+
+fn record_pending(root: usize, start: usize, end: usize, t: &crate::paging::FlushTicket) {
+    if t.mask == 0 { return; }
+    let p = crate::pendflush::Pend { root, start, end, mask: t.mask, gens: t.gens };
+    let evicted = {
+        let mut g = PEND.lock();
+        let ev = g.record(p, &mut pend_done);
+        PEND_N.store(g.len(), Ordering::Release);
+        ev
+    };
+    // Table full of other roots: wait for the one that lost its slot (the
+    // lock is released; the caller holds only its own address-space lock, as
+    // the old synchronous munmap path did). Timeout: dropped, as bypass.
+    if let Some(e) = evicted {
+        let mut t = ticket_of(&e);
+        if !crate::paging::flush_wait(&mut t) { GUARD_BYPASS.fetch_add(1, Ordering::Relaxed); }
+    }
+}
+
+/// Forget the pending ranges of a dead address space `root`.
+fn forget_pending(root: usize) {
+    if PEND_N.load(Ordering::Acquire) == 0 { return; }
+    let mut g = PEND.lock();
+    g.forget(root);
+    PEND_N.store(g.len(), Ordering::Release);
+}
+
+/// I-C3: called before a PTE for `va` is installed in root `root`. One relaxed
+/// load when nothing is pending (always the case on AArch64).
+#[inline]
+pub fn guard_install(root: usize, va: usize) {
+    if PEND_N.load(Ordering::Relaxed) != 0 { guard_install_slow(root, va); }
+}
+
+#[cold]
+fn guard_install_slow(root: usize, va: usize) {
+    let end = va.saturating_add(PAGE_SIZE);
+    let mut counted = false;
+    for _ in 0..8 {
+        let mut t = {
+            let mut g = PEND.lock();
+            let Some(i) = g.find(root, va, end) else { return };
+            let p = g.get(i).unwrap();
+            if pend_done(p) { g.remove(i); PEND_N.store(g.len(), Ordering::Release); return; }
+            ticket_of(p)
+        };
+        if !counted { GUARD_WAITS.fetch_add(1, Ordering::Relaxed); counted = true; }
+        let ok = crate::paging::flush_wait(&mut t);
+        let mut g = PEND.lock();
+        if let Some(i) = g.find(root, va, end) {
+            let p = g.get(i).unwrap();
+            if pend_done(p) { g.remove(i); }
+            else if !ok { g.remove(i); GUARD_BYPASS.fetch_add(1, Ordering::Relaxed); PEND_N.store(g.len(), Ordering::Release); return; }
+            PEND_N.store(g.len(), Ordering::Release);
+        }
+        if ok && g.find(root, va, end).is_none() { return; }
+    }
+    GUARD_BYPASS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Free `d` now if every flush it waits for is already acknowledged, else queue
+/// it and record `[start, end)` of `d.owner` as pending (I-C3). Callers hold the
+/// owner's address-space lock.
+fn free_after_flush(mut d: Deferred, start: usize, end: usize) {
     d.tickets.retain_mut(|t| !crate::paging::flush_poll(t));
     if d.tickets.is_empty() { release_deferred(d); return; }
+    for t in d.tickets.iter() { record_pending(d.owner, start, end, t); }
     DEFERRED_FREES.fetch_add(1, Ordering::Relaxed);
     DEFERRED_LEN.fetch_add(1, Ordering::Relaxed);
+    DEFERRED_PAGES.fetch_add(pages_of(&d), Ordering::Relaxed);
     DEFERRED.lock().push(d);
 }
 
 /// Release queued entries whose shootdowns completed. `wait`: bounded wait
 /// for the others (call with no address-space lock held).
-pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None)); }
+pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None), true); }
+
+/// Poll-only drain for contexts that may run under arbitrary locks (the
+/// allocator's slow path): `try_lock`, never waits, never touches a list this
+/// CPU is in the middle of pushing to.
+pub fn drain_deferred_try() { drain_deferred_inner(None, false); }
+
+/// True when the queued frames exceed 1/64 of RAM: the caller (no lock held)
+/// must do a blocking drain (the self-throttle against a CPU that never acks).
+pub fn deferred_throttled() -> bool {
+    DEFERRED_PAGES.load(Ordering::Relaxed) > crate::buddy::total_pages() / 64
+}
 
 /// Like `drain_deferred(true)` but waits only for the entries queued by
 /// address space `owner` (the caller's own unmaps); every other entry is only
 /// polled, so one munmap no longer convoys behind another process's slow ack.
 pub fn drain_deferred_own(owner: usize) {
-    if crate::paging::TLB_OFF.load(Ordering::Relaxed) & 8 != 0 { return drain_deferred_inner(Some(None)); }
-    drain_deferred_inner(Some(Some(owner)));
+    if crate::paging::TLB_OFF.load(Ordering::Relaxed) & 8 != 0 { return drain_deferred_inner(Some(None), true); }
+    drain_deferred_inner(Some(Some(owner)), true);
+}
+
+/// What munmap does after its hold: the frames wait for the acks in the
+/// background (`tlbdefer`), unless `tlb.off` bit 16 restores the C0 wait, or
+/// the deferral outgrew its budget.
+pub fn drain_deferred_after_unmap(owner: usize) {
+    if crate::paging::TLB_OFF.load(Ordering::Relaxed) & 16 != 0 || deferred_throttled() {
+        return drain_deferred_own(owner);
+    }
+    drain_deferred_inner(None, true);
 }
 
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
-fn drain_deferred_inner(wait: Option<Option<usize>>) {
+fn drain_deferred_inner(wait: Option<Option<usize>>, may_block_lock: bool) {
     if DEFERRED_LEN.load(Ordering::Relaxed) == 0 { return; }
-    let list = core::mem::take(&mut *DEFERRED.lock());
+    let list = if may_block_lock { core::mem::take(&mut *DEFERRED.lock()) } else {
+        match DEFERRED.try_lock() { Some(mut g) => core::mem::take(&mut *g), None => return }
+    };
     DEFERRED_LEN.fetch_sub(list.len(), Ordering::Relaxed);
     let mut keep: Vec<Deferred> = Vec::new();
     for mut d in list {
@@ -171,7 +291,10 @@ fn drain_deferred_inner(wait: Option<Option<usize>>) {
         d.tickets.retain_mut(|t| {
             if w { !crate::paging::flush_wait(t) } else { !crate::paging::flush_poll(t) }
         });
-        if d.tickets.is_empty() { release_deferred(d); } else {
+        if d.tickets.is_empty() {
+            DEFERRED_PAGES.fetch_sub(pages_of(&d), Ordering::Relaxed);
+            release_deferred(d);
+        } else {
             if w { DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
             keep.push(d);
         }
@@ -729,6 +852,7 @@ impl AddressSpace {
             // root before its table pages are returned (normally none: a
             // dying address space is loaded nowhere).
             tlb_flush_as(self.page_table_root);
+            forget_pending(self.page_table_root);
             pt_freed = unsafe { crate::paging::free_user_page_tables(self.page_table_root) };
             buddy_free(self.page_table_root, 0);
             self.page_table_root = 0;
@@ -2129,7 +2253,7 @@ impl AddressSpace {
         unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
         let mut tickets = Vec::new();
         if did_unmap || !tables.is_empty() { tickets.push(tlb_flush_range_start(pt, virt, len / PAGE_SIZE)); }
-        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
+        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables }, virt, end);
     }
 
     /// True if `[start, start+len)` overlaps no VMA and no arch-reserved range.
@@ -2278,7 +2402,7 @@ impl AddressSpace {
         }
         if !released.is_empty() {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() }, virt, end);
         }
         covered == len
     }
@@ -2318,7 +2442,7 @@ impl AddressSpace {
         let n = released.len();
         if n != 0 {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() }, virt, end);
         }
         n
     }
@@ -2643,6 +2767,7 @@ impl AddressSpace {
         let pt = self.page_table_root;
         let mut released: Vec<usize> = Vec::new();
         let mut flush: Vec<(usize, usize)> = Vec::new();
+        let mut hull = (usize::MAX, 0usize);
         let mut peak_noted = false;
         for i in 0..self.regions.len() {
             let hit = match self.regions[i].as_ref() {
@@ -2670,11 +2795,15 @@ impl AddressSpace {
                 released.push(phys);
                 dropped = true;
             }
-            if dropped { flush.push((r.start, r.pages())); }
+            if dropped {
+                flush.push((r.start, r.pages()));
+                hull = (hull.0.min(r.start), hull.1.max(r.end));
+            }
         }
         let n = released.len();
         let tickets: Vec<_> = flush.into_iter().map(|(va, k)| tlb_flush_range_start(pt, va, k)).collect();
-        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
+        let (lo, hi) = hull;
+        free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() }, lo, hi);
         n
     }
 

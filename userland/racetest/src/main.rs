@@ -882,6 +882,98 @@ unsafe fn test_munmap_eager_256m() -> bool {
     report(name, okn == 3 && bad == 0 && hold < EAGER_BIG_MAX_HOLD_US)
 }
 
+// ── tlbdefer: munmap/madvise return before remote TLBs ack ───────────────────
+//
+// `tlb_reuse`: spinner threads sit in long IRQ-masked syscalls (write of
+// 1 MiB to /dev/null) so shootdown acks arrive late and munmap returns before
+// them (tlbdefer). The main thread then reuses the VA at once: munmap ->
+// mmap (first fit gives the same VA back) -> read must be zero, and
+// fill -> madvise(DONTNEED) -> read must be zero (scudo/mallocng pattern). A
+// stale frame or a missed VA-reuse guard shows up as a non-zero byte.
+
+extern "C" { fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int; }
+const MADV_DONTNEED: c_int = 4;
+static TR_STOP: AtomicU32 = AtomicU32::new(0);
+static mut TR_BUF: [u8; 1 << 20] = [0; 1 << 20];
+
+extern "C" fn tr_spinner(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let fd = open(b"/dev/null\0".as_ptr(), 1, 0);
+        while TR_STOP.load(Ordering::Relaxed) == 0 {
+            write(fd, core::ptr::addr_of!(TR_BUF) as *const c_void, 1 << 20);
+        }
+        close(fd);
+    }
+    core::ptr::null_mut()
+}
+
+unsafe fn tr_lockstat_line() {
+    let fd = open(b"/proc/lockstat\0".as_ptr(), 0, 0);
+    if fd < 0 { return; }
+    static mut B: [u8; 32768] = [0; 32768];
+    let n = read(fd, core::ptr::addr_of_mut!(B) as *mut c_void, 32768);
+    close(fd);
+    if n <= 0 { return; }
+    let b = &*core::ptr::addr_of!(B);
+    let key = b"tlbdefer ";
+    let mut i = 0usize;
+    while i + key.len() < n as usize {
+        if &b[i..i + key.len()] == key {
+            let mut j = i; while j < n as usize && b[j] != b'\n' { j += 1; }
+            write(1, b[i..j].as_ptr() as *const c_void, j - i);
+            write(1, b"\n".as_ptr() as *const c_void, 1);
+            return;
+        }
+        i += 1;
+    }
+}
+
+unsafe fn test_tlb_reuse() -> bool {
+    let name = b"tlb_reuse";
+    const PAGES: usize = 16;
+    const SPINNERS: usize = 4;
+    TR_STOP.store(0, Ordering::SeqCst);
+    let mut th: [pthread_t; SPINNERS] = [core::ptr::null_mut(); SPINNERS];
+    for t in th.iter_mut() {
+        pthread_create(t, core::ptr::null(), tr_spinner, core::ptr::null_mut());
+    }
+    let mut bad = 0u32;
+    let mut rounds = 0u32;
+    let mut t0 = timespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &mut t0);
+    loop {
+        let mut now = timespec { tv_sec: 0, tv_nsec: 0 };
+        clock_gettime(1, &mut now);
+        if now.tv_sec - t0.tv_sec >= 8 { break; }
+        for it in 0..64usize {
+            let len = PAGES * PAGE;
+            let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+            if p as isize == -1 { bad += 1; continue; }
+            let mark = 0xA5u8 ^ (it as u8);
+            for k in 0..len { *p.add(k) = mark; }
+            if it & 1 == 0 {
+                // munmap, then take the (likely identical) VA again.
+                munmap(p as *mut c_void, len);
+                let q = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+                if q as isize == -1 { bad += 1; continue; }
+                for k in (0..len).step_by(64) { if *q.add(k) != 0 { bad += 1; break; } }
+                munmap(q as *mut c_void, len);
+            } else {
+                madvise(p as *mut c_void, len, MADV_DONTNEED);
+                for k in (0..len).step_by(64) { if *p.add(k) != 0 { bad += 1; break; } }
+                munmap(p as *mut c_void, len);
+            }
+            rounds += 1;
+        }
+    }
+    TR_STOP.store(1, Ordering::SeqCst);
+    for t in th.iter() { pthread_join(*t, core::ptr::null_mut()); }
+    print_val(b"  rounds=", rounds as u64);
+    print_val(b"  bad=", bad as u64);
+    tr_lockstat_line();
+    report(name, bad == 0 && rounds > 0)
+}
+
 // ── Entry ────────────────────────────────────────────────────────────────────
 
 #[no_mangle]
@@ -898,6 +990,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_pf_storm_threads()    { failures += 1; }
     if !test_munmap_during_eager_read() { failures += 1; }
     if !test_munmap_eager_256m() { failures += 1; }
+    if !test_tlb_reuse() { failures += 1; }
 
     DONE.store(1, Ordering::SeqCst);
     puts(b"--- racetest done ---\n\0".as_ptr());

@@ -8750,6 +8750,8 @@ fn scheduler_run_loop() -> ! {
             if IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
                 IDLE_SINCE[id].store(monotonic_ns().max(1), Ordering::Relaxed);
             }
+            // tlbdefer: an idle CPU releases frames whose shootdown was acked.
+            mm::vmm::drain_deferred_try();
             unsafe {
                 #[cfg(target_arch = "x86_64")]
                 core::arch::asm!("sti; hlt; cli");

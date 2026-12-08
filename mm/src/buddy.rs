@@ -190,6 +190,10 @@ pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
 pub fn refuse_for_memory(extra: usize) -> bool {
     let need = reserve_pages() + extra;
     if free_pages() >= need { return false; }
+    // Frames parked behind a TLB shootdown count as free (tlbdefer). Called
+    // at the top of a syscall with no lock held, so the bounded wait is safe.
+    crate::vmm::drain_deferred(true);
+    if free_pages() >= need { return false; }
     crate::pagecache::emergency_reclaim(need.min(4096));
     if free_pages() >= need { return false; }
     ADMIT_REFUSED.fetch_add(1, Ordering::Relaxed);
@@ -208,6 +212,9 @@ pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
 pub fn alloc_user(order: usize) -> Option<usize> {
     let need = reserve_pages() + (1usize << order);
     if free_pages() < need {
+        // Poll-only (try_lock, no wait): runs under the address-space lock.
+        crate::vmm::drain_deferred_try();
+        if free_pages() >= need { return alloc(order); }
         crate::pagecache::emergency_reclaim(need.min(4096));
         if free_pages() < need {
             USER_REFUSED.fetch_add(1, Ordering::Relaxed);

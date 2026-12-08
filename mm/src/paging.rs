@@ -128,6 +128,9 @@ pub unsafe fn map_page(
     phys: usize,
     flags: PageFlags,
 ) -> bool {
+    // I-C3: never install over a VA whose old translation may still be cached
+    // by a CPU that has not acked a pending shootdown (see `pendflush`).
+    crate::vmm::guard_install(page_table_root, virt);
     arch_map_page(page_table_root, virt, phys, flags.bits())
 }
 
