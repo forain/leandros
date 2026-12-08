@@ -690,7 +690,7 @@ impl AddressSpace {
         let mut pt_freed = 0usize;
         // TDINSTR
         let t_start = crate::paging::tlbstat::now_ns();
-        let mut t_last = t_start; let mut max_batch = 0u64; let mut max_rs = 0u64; let mut max_region = 0u64;
+        let mut t_last = t_start; let mut max_batch = 0u64; let mut max_rs = 0u64; let mut max_region = 0u64; let mut sum_rs = 0u64; let mut n_rs = 0u64;
         // Free all VMA backing pages.
         for slot in self.regions.iter_mut() {
             if let Some(region) = slot.take() {
@@ -705,7 +705,7 @@ impl AddressSpace {
                             max_batch = max_batch.max(t1 - t_last);
                             teardown_resched();
                             let t2 = crate::paging::tlbstat::now_ns();
-                            max_rs = max_rs.max(t2 - t1); t_last = t2;
+                            max_rs = max_rs.max(t2 - t1); sum_rs += t2 - t1; if t2 - t1 > 1_000_000 { n_rs += 1; } t_last = t2;
                         }
                     }
                 } else if region.file_cap == usize::MAX {
@@ -745,7 +745,7 @@ impl AddressSpace {
         asfree_record(self.owner_tgid.load(Ordering::Relaxed), freed, pt_freed);
         // TDINSTR
         let t_end = crate::paging::tlbstat::now_ns();
-        if t_end - t_start > 100_000_000 {
+        if t_end - t_start > 20_000_000 {
             extern "C" { fn serial_print_str_raw(s: *const u8, len: usize); }
             let mut b = [0u8; 160]; let mut n = 0;
             let mut put = |s: &[u8]| { for &c in s { b[n] = c; n += 1; } };
@@ -754,6 +754,7 @@ impl AddressSpace {
             put(b" max_batch_us="); num(max_batch / 1000, &mut put);
             put(b" max_resched_us="); num(max_rs / 1000, &mut put);
             put(b" max_region_tail_us="); num(max_region / 1000, &mut put);
+            put(b" sum_rs_us="); num(sum_rs / 1000, &mut put); put(b" n_rs_gt1ms="); num(n_rs, &mut put);
             put(b" pt_us="); num((t_end - t_pt0) / 1000, &mut put);
             put(b"\n");
             unsafe { serial_print_str_raw(b.as_ptr(), n); }
