@@ -1091,7 +1091,7 @@ int main(int argc, char **argv) {
     udp_pmtud();
     udp_pmtud_notconn();
     udp_pmtud_netns();
-    udp_pmtud_want_frag();
+    { const char *rp = getenv("UDPTEST_REPEAT"); int nrep = rp ? atoi(rp) : 1; for (int ri = 0; ri < nrep; ri++) udp_pmtud_want_frag(); }
     tcp_pmtud_clamp();
     udp6_pmtud();
     udp6_pmtud_expiry();

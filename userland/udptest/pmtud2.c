@@ -335,7 +335,15 @@ static void pmtud_want_child(int wfd, int tun) {
     errno = 0;
     if (send(s, d, 3000, 0) != -1 || errno != EMSGSIZE) { snprintf(why, sizeof why, "DO send of 3000: %s, want EMSGSIZE", strerror(errno)); goto out; }
     msleep(100);
-    if (read(tun, pk, sizeof pk) > 0) snprintf(why, sizeof why, "DO refused send still put a packet on the wire");
+    /* the tun also carries the namespace's own IPv6 chatter (MLD reports,
+     * router solicitations): only a UDP datagram from this socket's port to
+     * the peer's port 9000 counts as the refused send reaching the wire */
+    for (ssize_t n; (n = read(tun, pk, sizeof pk)) > 0;) {
+        if (n >= 28 && (pk[0] >> 4) == 4 && pk[9] == 17 && !memcmp(pk + 20, &la.sin_port, 2) && !memcmp(pk + 22, &pa.sin_port, 2)) {
+            snprintf(why, sizeof why, "DO refused send still put a packet on the wire");
+            break;
+        }
+    }
 out:
     close(s);
     write(wfd, why, strlen(why) + 1);
