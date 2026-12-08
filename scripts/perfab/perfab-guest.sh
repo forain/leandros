@@ -5,7 +5,7 @@
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
 #   groups: micro (syscall..stream), net (loopback tcp/udp), blk (raw NVMe scratch); default: all three
-# Env: CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none)
+# Env: IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
 n="${NETSECS:-5}"; d="${DISKSECS:-5}"; m="${MICROSECS:-1}"
@@ -27,6 +27,9 @@ for g in $GROUPS_; do
         run1 memcpy "$B" memcpy; run1 stream1 "$B" stream 1; run1 stream2 "$B" stream 2
         ;;
     net)
+        # IDLE_SOCKS=N: N idle UDP sockets on lo (the stack walks every socket on every poll).
+        pi=""
+        if [ "${IDLE_SOCKS:-0}" -gt 0 ] 2>/dev/null; then "$B" idle "$IDLE_SOCKS" $((PB + 100)) >/dev/null 2>&1 & pi=$!; fi
         "$B" tcpsrv "$PB" >/dev/null 2>&1 &
         p1=$!
         "$B" udprr-server $((PB + 1)) >/dev/null 2>&1 &
@@ -39,7 +42,7 @@ for g in $GROUPS_; do
         run1 lo_tcp "$B" tcp $h "$PB" "$n" 4 S; run1 lo_tcp "$B" tcp $h "$PB" "$n" 4 R
         run1 lo_udprr "$B" udprr $h $((PB + 1)) 64 "$n"; run1 lo_udprr "$B" udprr $h $((PB + 1)) 1400 "$n"
         run1 lo_tcprr "$B" tcprr $h $((PB + 2)) 64 "$n"; run1 lo_tcprr "$B" tcprr $h $((PB + 2)) 1400 "$n"
-        kill $p1 $p2 $p3 2>/dev/null
+        kill $p1 $p2 $p3 $pi 2>/dev/null
         "$B" udpsink $((PB + 3)) "$n" >/tmp/sink.out 2>&1 &
         p4=$!
         sleep 1

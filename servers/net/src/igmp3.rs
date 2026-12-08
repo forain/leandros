@@ -47,6 +47,9 @@ struct IfState {
     replies: Vec<Reply>,
 }
 
+/// A change or reply was queued on lo: only then does `tick` have anything to clear there.
+static LO_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 static V3: Mutex<BTreeMap<Sid, IfState>> = Mutex::new(BTreeMap::new());
 /// The stack being polled (set by `poll_stack`), so the query hook knows
 /// which interface heard the query.
@@ -111,6 +114,7 @@ pub(crate) fn changed(sid: Sid, group: A4, new: Option<State>) {
         let n = recs.len();
         for r in recs { st.changes.push(Change { rec: r, left: ROBUSTNESS }); }
         if n != 0 { st.next_change = 0; }
+        if sid == crate::LO { LO_DIRTY.store(true, core::sync::atomic::Ordering::Release); }
         n
     };
     if recs != 0 { drivers::netdev::kick(); }
@@ -163,6 +167,7 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
             None => st.replies.push(Reply { due, group: Some(group), srcs }),
         }
     }
+    if sid == crate::LO { LO_DIRTY.store(true, core::sync::atomic::Ordering::Release); }
     true
 }
 
@@ -250,6 +255,8 @@ pub(crate) fn tick<D: Device>(s: &mut NetStack, dev: &mut D, sid: Sid, ts: Insta
     // Linux runs no IGMP on loopback: it reports V3 in /proc/net/igmp but
     // nothing is ever queued or sent there.
     let lo = matches!(s.interface.hardware_addr(), HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])));
+    // Nothing queued on lo since the last tick: nothing to clear, no lock.
+    if lo && sid == crate::LO && !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel) { return; }
     let v3 = s.interface.igmp_version(ts) == 3 && !lo;
     let mut recs: Vec<Rec> = Vec::new();
     let (mut chg, mut rep) = (false, 0usize);

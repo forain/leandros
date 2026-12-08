@@ -148,7 +148,9 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     let mut st = crate::make_loopback_stack();
     st.interface.set_pmtu_scope(sid as u16);
     smoltcp::pmtu::clear_scope(sid as u16);
+    crate::bump_stack_gen();
     *crate::STACKS[sid as usize].lock() = Some(st);
+    crate::bump_stack_gen();
     // A raw ICMP socket made before the namespace had any stack binds to this first one.
     let _ = crate::icmpany::adopt(sid);
 }
@@ -183,7 +185,7 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     }
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
-    for &(_, sid) in list { *crate::STACKS[sid as usize].lock() = None; }
+    for &(_, sid) in list { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
     // The VIFS slot (the sid allocator's "taken" mark) is released only after
     // the stack is gone: freeing it first let a new veth reuse the sid and have
     // its fresh stack wiped by this late `= None`.
@@ -343,7 +345,7 @@ fn finish_dying(force: bool) {
         free_vifs(&x.peers);
         for &sid in x.sids.iter() { crate::l2::forget(sid); }
         // No stack lock is held here (VIFS/NETNS are released).
-        for &sid in x.sids.iter() { *crate::STACKS[sid as usize].lock() = None; }
+        for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
         // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
         let mut gone: Vec<(u16, [u8; 16])> = Vec::new();
         {
