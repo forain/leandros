@@ -3,7 +3,7 @@
  *
  * Usage: blkzctest /dev/nvmeXnY   (scratch disk; first 8 MiB are overwritten)
  * One thread preads 8 MiB into a page-aligned buffer (zero-copy, 512 KiB commands) while
- * another forks and, with the child still alive, does a value-preserving atomic write to
+ * another forks and, with the child still alive, does a value-preserving compare-exchange to
  * every page of the buffer: a CoW fault on a page the DMA is about to fill. If that fault
  * copies the pinned frame away from the parent the data lands in a frame the parent no
  * longer maps and the buffer misses it. */
@@ -35,8 +35,13 @@ static void *forker(void *a)
         if (p == 0) { usleep(300); _exit(0); }
         if (p < 0) { usleep(1000); continue; }
         forks++;
-        for (size_t off = 0; off < LEN; off += 4096)
-            __atomic_fetch_or(buf + off + 4095, 0, __ATOMIC_RELAXED);
+        for (size_t off = 0; off < LEN; off += 4096) {
+            /* compare-exchange of the value just read: a write access (CoW fault) that never
+             * changes the byte (clang folds fetch_or(0) into a plain load, so no RMW op here) */
+            volatile unsigned char *q = buf + off + 4095;
+            unsigned char e = *q;
+            __atomic_compare_exchange_n((unsigned char *)q, &e, e, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        }
         waitpid(p, NULL, 0);
     }
     return NULL;
