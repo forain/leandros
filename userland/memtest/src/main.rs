@@ -3929,7 +3929,6 @@ unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
         prev = t;
         if core::ptr::read_volatile(shared.add(1)) != 0 && gap > core::ptr::read_volatile(shared.add(2 + slot)) {
             core::ptr::write_volatile(shared.add(2 + slot), gap);
-            core::ptr::write_volatile(shared.add(16 + slot), t - gap); // TDINSTR gap start
         }
     }
 }
@@ -3973,15 +3972,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
     let teardown = if t_exit == 0 { 0 } else { t_reaped.saturating_sub(t_exit) };
     let mut worst = 0u64;
     for i in 0..SPIN { worst = worst.max(core::ptr::read_volatile(shared.add(2 + i))); }
-    let mut wi = 0; for i in 0..SPIN { if core::ptr::read_volatile(shared.add(2 + i)) == worst { wi = i; } }
-    let gs = core::ptr::read_volatile(shared.add(16 + wi));
     munmap(shared as *mut u8, PAGE);
-    { // TDINSTR
-        let rel = if gs >= t_exit { (gs - t_exit) / 1_000_000 } else { (t_exit - gs) / 1_000_000 };
-        say_kb(b"  TDINSTR gap_start_ms_", rel as usize);
-        say_kb(if gs >= t_exit { &b" after_exit slot="[..] } else { &b" before_exit slot="[..] }, wi);
-        write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    }
     say_kb(b"  teardown mib=", chunks * 256);
     say_kb(b" exit_to_reap_ms=", (teardown / 1_000_000) as usize);
     say_kb(b" worst_spinner_gap_ms=", (worst / 1_000_000) as usize);
