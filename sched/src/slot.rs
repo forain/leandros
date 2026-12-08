@@ -509,6 +509,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     let s = &SCHED[idx];
     s.on_cpu.store(0, Ordering::Relaxed);
     s.on_rq.store(0, Ordering::Relaxed);
+    crate::cpuq::LAST_PULL[idx].store(0, Ordering::Relaxed);
     s.sb_slow.store(0, Ordering::Relaxed);
     s.weight.store(t.weight.max(1), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
@@ -636,6 +637,7 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
         if now_ns.saturating_sub(since) > 1_000_000_000 {
             HUNG_READY.fetch_add(1, Ordering::Relaxed);
             HUNG_READY_PID.store(t.pid, Ordering::Relaxed);
+            crate::cpuq::READY_WAIT_MAX_NS.fetch_max(now_ns.saturating_sub(since), Ordering::Relaxed);
             s.ready_since.store(now_ns, Ordering::Relaxed); // once per second per task
             // At most one console line a second in all: this runs under
             // every scheduler lock and a serial line is slow (TCG).

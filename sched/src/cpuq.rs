@@ -20,11 +20,15 @@
 //!   switch-back, which sees the Ready state under the same `RQ[cpu]`.
 //! - Others moving a task out of Ready hold TASKS + `RQ[cpu]`
 //!   (`slot::note_state`): off-CPU → dequeued, on-CPU → `sb_slow`.
-//! - Virtual time is global: vruntime is charged in real ns and is NOT
-//!   renormalised when a task changes queue, so the tick balance can compare
-//!   queues (`VT`) and move the most lagging task to a CPU whose tasks are
-//!   ahead — that is what keeps CPU hogs fair across CPUs. `GVT` (the
-//!   largest queue minimum) bounds how far behind any placement may start.
+//! - Virtual time is charged in real ns and is comparable across queues
+//!   (the tick balance compares `VT`), but a task's position is only
+//!   meaningful against ITS queue: when it changes queue (`rebase`) it keeps
+//!   its lag against the old queue's own reference, clamped to one slice of
+//!   its weight (`slice_vt`), and is re-anchored on the new queue's
+//!   reference (`place_floor`: the queue's real minimum when it has tasks,
+//!   `GVT - LAG_MAX` only when it is empty). A stale or lagging queue so
+//!   cannot hand out a large head start. `GVT` (the largest queue minimum)
+//!   bounds how far behind any placement may start.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -41,9 +45,14 @@ const SUM_WORDS: usize = (OCC_WORDS + 63) / 64;
 /// The tick balance moves a task when another queue lags ours by this much
 /// virtual time (2 ticks of nice-0 CPU).
 const VT_PULL_THRESH: u64 = 2 * crate::task::VT_PER_TICK;
-/// No queue minimum (and so no placement) trails `GVT` by more than this
-/// (32 ticks); a migrated task keeps at most this much lag.
-const LAG_MAX: u64 = 32 * crate::task::VT_PER_TICK;
+/// An EMPTY queue's placement reference trails `GVT` by at most this (a
+/// non-empty queue is never pegged to `GVT - LAG_MAX`: its real tasks may
+/// trail GVT by far more, e.g. two hogs pinned to one CPU against one on
+/// another, and a newcomer pegged above them would never be eligible).
+/// One nice-0 slice (`BASE_SLICE_TICKS` = 4 ticks, as Linux bounds
+/// `place_entity` lag to about a slice). It was 32 ticks (320 ms): a task imported from a lagging
+/// queue then ran ahead of every incumbent for up to 320 ms (lane starvefix).
+const LAG_MAX: u64 = 4 * crate::task::VT_PER_TICK;
 
 extern "C" { fn arch_monotonic_ns() -> u64; }
 
@@ -106,6 +115,18 @@ static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::
 pub static STEALS: AtomicU64 = AtomicU64::new(0);
 pub static CNT_PULLS: AtomicU64 = AtomicU64::new(0);
 pub static VT_PULLS: AtomicU64 = AtomicU64::new(0);
+/// Starvation diagnostics (lane starvefix), reset on every `/proc/rqhold`
+/// read: the largest credit (destination reference minus task vruntime)
+/// a migration imported, how many imports exceeded 4 ticks, and the longest
+/// ready-to-picked wait (ns).
+pub static MIG_CREDIT_MAX: AtomicU64 = AtomicU64::new(0);
+pub static MIG_CREDIT_BIG: AtomicU64 = AtomicU64::new(0);
+pub static READY_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+/// Anti-churn (lane starvefix2): tick of the last balance pull of each slot;
+/// the tick balance does not pull the same task again within `PULL_HOLD_TICKS`.
+pub(crate) static LAST_PULL: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
+const PULL_HOLD_TICKS: u64 = 4;
+
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
 /// RQ locks the calling CPU holds.
@@ -195,9 +216,9 @@ pub fn lock_all(out: &mut [Option<RqGuard>; MAX_CPUS]) {
     for c in 0..crate::active_cpus() { out[c] = Some(lock(c)); }
 }
 
-/// `min_vr` floored to trail the leading edge by at most `LAG_MAX`.
+/// An empty queue's `min_vr` floored to trail the leading edge by at most `LAG_MAX`.
 #[inline]
-fn floor(min_vr: u64) -> u64 { min_vr.max(GVT.load(Ordering::Relaxed).saturating_sub(LAG_MAX)) }
+fn floor_empty(min_vr: u64) -> u64 { min_vr.max(GVT.load(Ordering::Relaxed).saturating_sub(LAG_MAX)) }
 
 #[inline]
 fn pickable(i: usize) -> bool {
@@ -220,6 +241,13 @@ impl RqGuard {
     /// Queue slot `idx` here (no-op if it is queued already).
     pub fn insert(&mut self, idx: usize) {
         let s = &SCHED[idx];
+        // Empty -> non-empty: store the GVT lift so later placements and
+        // the next eevdf see it, not the stale min_vr.
+        // Never lift above the inserted task itself (switch_back requeues the
+        // CPU's only task with curr already cleared).
+        if self.nr == 0 && self.curr == 0 {
+            self.min_vr = self.min_vr.max(floor_empty(self.min_vr).min(s.vr.load(Ordering::Relaxed)));
+        }
         let r = s.on_rq.load(Ordering::Relaxed);
         if r != 0 {
             if r as usize != self.c + 1 { slot::RQ_BAD.fetch_add(1, Ordering::Relaxed); }
@@ -259,7 +287,14 @@ impl RqGuard {
 
     /// Placement floor for a task joining this queue.
     #[inline]
-    pub fn place_floor(&self) -> u64 { floor(self.min_vr) }
+    pub fn place_floor(&self) -> u64 {
+        if self.nr == 0 && self.curr == 0 { floor_empty(self.min_vr) } else { self.min_vr }
+    }
+
+    /// The queue's own reference for the lag of a task leaving it (never
+    /// GVT-based: the task's vruntime is relative to this queue).
+    #[inline]
+    pub fn own_ref(&self) -> u64 { self.min_vr }
 
     /// EEVDF over this queue: the eligible candidate with the earliest
     /// virtual deadline. Drops stale entries; skips quiesce-filtered tasks
@@ -316,8 +351,10 @@ impl RqGuard {
             VT[c].store(vmin, Ordering::Relaxed);
             if vmin > self.min_vr { self.min_vr = vmin; }
         }
-        let m = floor(self.min_vr);
-        if m != self.min_vr { self.min_vr = m; }
+        if vmin == u64::MAX {
+            let m = floor_empty(self.min_vr);
+            if m != self.min_vr { self.min_vr = m; }
+        }
         MIN_VR[c].store(self.min_vr, Ordering::Relaxed);
         GVT.fetch_max(self.min_vr, Ordering::Relaxed);
         if sum_w == 0 { return (None, 0); }
@@ -346,7 +383,12 @@ impl RqGuard {
     }
 
     /// The pickable, unfiltered queued task with the lowest vruntime.
-    fn most_lagging(&self, dst: usize) -> Option<usize> {
+    fn most_lagging(&self, dst: usize) -> Option<usize> { self.most_lagging_f(dst, false) }
+
+    /// As `most_lagging`; `bal` skips tasks pulled by a tick balance within
+    /// `PULL_HOLD_TICKS` (so the count and VT pulls cannot bounce a task).
+    fn most_lagging_f(&self, dst: usize, bal: bool) -> Option<usize> {
+        let tk = crate::ticks();
         let mut pick: Option<(usize, u64)> = None;
         for sx in 0..SUM_WORDS {
         let mut sw = self.summary[sx];
@@ -358,6 +400,7 @@ impl RqGuard {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 if !pickable(i) || filtered(i) || !slot::allowed(i, dst) { continue; }
+                if bal && tk.wrapping_sub(LAST_PULL[i].load(Ordering::Relaxed)) < PULL_HOLD_TICKS { continue; }
                 let v = slot::vr(i);
                 if pick.map_or(true, |(_, b)| v < b) { pick = Some((i, v)); }
             }
@@ -367,32 +410,57 @@ impl RqGuard {
     }
 }
 
-/// Move queued slot `idx` from `src` to `dst`. Virtual time is global, so
-/// the vruntime moves as is, only clamped to trail `dst` by at most
-/// `LAG_MAX`.
-fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
-    src.remove(idx);
-    let lo = dst.place_floor().saturating_sub(LAG_MAX);
+/// Re-anchor slot `idx`'s vruntime from the queue reference `src_ref` to
+/// `dst_ref`, keeping its lag `v - src_ref` clamped to `[-slice, slice]` of its weight
+/// (invariant: after a queue change a task leads/trails the destination's
+/// reference by at most one slice, whatever the two queues' absolute
+/// positions were). It gets a fresh deadline from the new position.
+fn rebase(idx: usize, src_ref: u64, dst_ref: u64) {
     let s = &SCHED[idx];
     let v = s.vr.load(Ordering::Relaxed);
-    if v < lo {
-        s.vr.store(lo, Ordering::Relaxed);
-        s.vd.store(lo + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
-    }
+    // One slice of the task's own weight (a heavy task's virtual slice is
+    // short, so a fixed virtual bound would be a multi-second real burst).
+    let lim = crate::task::Task::slice_vt(slot::weight(idx));
+    let nv = if v >= src_ref { dst_ref.saturating_add((v - src_ref).min(lim)) }
+             else { dst_ref.saturating_sub((src_ref - v).min(lim)) };
+    note_credit(idx, dst_ref.saturating_sub(nv));
+    s.vr.store(nv, Ordering::Relaxed);
+    s.vd.store(nv + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
+}
+
+/// Rebase for a task leaving the queue of `src_ref` for `dst`.
+#[inline]
+pub(crate) fn rebase_to(idx: usize, src_ref: u64, dst: &RqGuard) { rebase(idx, src_ref, dst.place_floor()); }
+
+/// Move queued slot `idx` from `src` to `dst`, keeping its (clamped) lag
+/// against `src` (`rebase`).
+fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
+    let sr = src.own_ref();
+    src.remove(idx);
+    rebase_to(idx, sr, dst);
     dst.insert(idx);
+}
+
+#[inline]
+fn note_credit(idx: usize, c: u64) {
+    MIG_CREDIT_MAX.fetch_max(c, Ordering::Relaxed);
+    if c > 4 * crate::task::VT_PER_TICK * crate::task::NICE0_WEIGHT / (slot::weight(idx) as u64).max(1) { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
 }
 
 /// Tick balance (once per tick per CPU, at its first pick after the tick):
 /// - count: some CPU's load (queued + running) is ≥ 2 above our queue
 ///   length (our previous task is already requeued) → take its most
 ///   lagging task;
-/// - virtual time: some queue's current minimum vruntime trails ours by
+/// - virtual time (only from a queue strictly more loaded than ours; levels
+///   of equally loaded queues are per-queue references and never converge):
+///   some queue's current minimum vruntime trails ours by
 ///   more than `VT_PULL_THRESH` → its tasks are getting less CPU than ours:
 ///   take its most lagging task, which then catches up here.
 fn tick_balance(g: &mut RqGuard, me: usize) {
     let n = crate::active_cpus();
     if n <= 1 { return; }
     let my_nr = g.nr;
+    let my_load = my_nr + (CURR[me].load(Ordering::Relaxed) != 0) as u32;
     let my_vt = match g.most_lagging(me) { Some(i) => slot::vr(i), None => return };
     let mut cnt: Option<(usize, u32)> = None;
     let mut lag: Option<(usize, u64)> = None;
@@ -403,14 +471,15 @@ fn tick_balance(g: &mut RqGuard, me: usize) {
         let load = nr + (CURR[c].load(Ordering::Relaxed) != 0) as u32;
         if load >= my_nr + 2 && cnt.map_or(true, |(_, b)| load > b) { cnt = Some((c, load)); }
         let vt = VT[c].load(Ordering::Relaxed);
-        if my_vt > vt.saturating_add(VT_PULL_THRESH) && lag.map_or(true, |(_, b)| my_vt - vt > b) {
+        if load > my_load && my_vt > vt.saturating_add(VT_PULL_THRESH) && lag.map_or(true, |(_, b)| my_vt - vt > b) {
             lag = Some((c, my_vt - vt));
         }
     }
     if let Some((c, _)) = cnt {
         match try_lock(c) {
-            Some(mut v) => if let Some(i) = v.most_lagging(me) {
+            Some(mut v) => if let Some(i) = v.most_lagging_f(me, true) {
                 migrate(&mut v, g, i);
+                LAST_PULL[i].store(crate::ticks(), Ordering::Relaxed);
                 CNT_PULLS.fetch_add(1, Ordering::Relaxed);
                 return;
             },
@@ -419,9 +488,10 @@ fn tick_balance(g: &mut RqGuard, me: usize) {
     }
     if let Some((c, _)) = lag {
         match try_lock(c) {
-            Some(mut v) => if let Some(i) = v.most_lagging(me) {
+            Some(mut v) => if let Some(i) = v.most_lagging_f(me, true) {
                 if my_vt > slot::vr(i).saturating_add(VT_PULL_THRESH) {
                     migrate(&mut v, g, i);
+                    LAST_PULL[i].store(crate::ticks(), Ordering::Relaxed);
                     VT_PULLS.fetch_add(1, Ordering::Relaxed);
                 }
             },
@@ -486,6 +556,8 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
         pick = g.eevdf().0;
     }
     if let Some(i) = pick {
+        let rs = SCHED[i].ready_since.load(Ordering::Relaxed);
+        if rs != 0 { READY_WAIT_MAX_NS.fetch_max(now().saturating_sub(rs), Ordering::Relaxed); }
         g.remove(i);
         g.curr = i as u32 + 1;
         CURR[me].store(i as u32 + 1, Ordering::Relaxed);
@@ -514,12 +586,7 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
             for c in 0..n {
                 if c == me || !slot::allowed(idx, c) { continue; }
                 if let Some(mut d) = try_lock(c) {
-                    let v = SCHED[idx].vr.load(Ordering::Relaxed);
-                    let lo = d.place_floor().saturating_sub(LAG_MAX);
-                    if v < lo {
-                        SCHED[idx].vr.store(lo, Ordering::Relaxed);
-                        SCHED[idx].vd.store(lo + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
-                    }
+                    rebase_to(idx, g.own_ref(), &d);
                     d.insert(idx);
                     drop(d);
                     if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }
@@ -555,7 +622,9 @@ pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
     write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {}",
         l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL))?;
-    write!(f, "\n# cq gvt {}", GVT.load(Ordering::Relaxed))?;
+    write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
+        MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
+        READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
     for c in 0..crate::active_cpus().min(8) {
         write!(f, " cpu{}:nr={},vt={},min={}", c, NR_QUEUED[c].load(Ordering::Relaxed),
             VT[c].load(Ordering::Relaxed), MIN_VR[c].load(Ordering::Relaxed))?;
