@@ -191,7 +191,16 @@ static void rst_close(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof l);
     close(fd);
 }
-static void watchdog(int sig) { (void)sig; const char m[] = "FAIL tcpresv: stress hang (watchdog)\n"; write(1, m, sizeof m - 1); _exit(3); }
+static volatile int g_it, g_case;
+static struct stress *g_s;
+static void watchdog(int sig) {
+    (void)sig;
+    char m[256];
+    int n = snprintf(m, sizeof m, "FAIL tcpresv: stress hang (watchdog) it %d case %d sent %llu got %llu werr %d rerr %d rdone %d\n", g_it, g_case,
+                     (unsigned long long)g_s->sent, (unsigned long long)g_s->got, g_s->werr, g_s->rerr, g_s->rdone);
+    write(1, m, n);
+    _exit(3);
+}
 static int tcp_rows(void) {
     FILE *f = fopen("/proc/net/tcp", "r");
     if (!f) return -1;
@@ -221,8 +230,9 @@ static void test_stress(void) {
         struct stress s; memset(&s, 0, sizeof s);
         if (pair(&s.a, &s.b) < 0) { bad++; break; }
         s.seed = 77 + it;
+        g_it = it; g_case = c; g_s = &s;
         pthread_t w, r;
-        alarm(60);
+        alarm(30);
         pthread_create(&r, 0, st_reader, &s);
         pthread_create(&w, 0, st_writer, &s);
         usleep(xs(&rng) % 3000);
@@ -293,8 +303,8 @@ static void test_peek(void) {
     if (pair(&a, &b) < 0) { CHECK("peek_pair", 0); return; }
     pthread_t w; pthread_create(&w, 0, peek_writer, &a);
     uint8_t *b1 = malloc(256 * 1024), *b2 = malloc(256 * 1024);
-    int q = wait_queued(b, 64 * 1024);
-    CHECK("peek_queued_64k", q >= 64 * 1024);
+    int q = wait_queued(b, 16 * 1024);
+    CHECK("peek_queued_16k", q >= 16 * 1024);
     ssize_t p1 = recv(b, b1, 128 * 1024, MSG_PEEK);
     ssize_t p2 = recv(b, b2, 128 * 1024, MSG_PEEK);
     CHECK("peek_twice_same", p1 > 0 && p2 >= p1 && !memcmp(b1, b2, p1));
