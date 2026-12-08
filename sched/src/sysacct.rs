@@ -104,7 +104,9 @@ const PROBE: usize = 256;
 #[inline]
 fn home(tgid: u32) -> usize { ((tgid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize }
 
-fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
+fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) { record_n(tgid, nr, ns, wall, zero, 1) }
+
+fn record_n(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool, calls: u64) {
     let key = ((tgid as u64) << 32) | (nr as u64 & 0xffff) | (1 << 31);
     let mut h = home(tgid);
     let mut tomb: Option<usize> = None;
@@ -124,7 +126,7 @@ fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
             if slot.is_none() { tomb = None; continue; } // lost a race: re-read this slot
         }
         if let Some(i) = slot {
-            CALLS[i].fetch_add(1, Relaxed);
+            CALLS[i].fetch_add(calls, Relaxed);
             NS[i].fetch_add(ns, Relaxed);
             WALL[i].fetch_add(wall, Relaxed);
             if zero { ZERO[i].fetch_add(1, Relaxed); }
@@ -136,7 +138,7 @@ fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
     // the key is absent, so claim the first tombstone.
     if let Some(i) = tomb {
         if KEY[i].compare_exchange(TOMB, key, Relaxed, Relaxed).is_ok() {
-            CALLS[i].fetch_add(1, Relaxed);
+            CALLS[i].fetch_add(calls, Relaxed);
             NS[i].fetch_add(ns, Relaxed);
             WALL[i].fetch_add(wall, Relaxed);
             if zero { ZERO[i].fetch_add(1, Relaxed); }
@@ -223,6 +225,9 @@ pub const NR_UFAULT: u32 = 0xfffb;
 /// Count one event of pseudo syscall `nr` for `tgid` taking `ns`.
 #[inline]
 pub fn note_ns(tgid: u32, nr: u32, ns: u64) { record(tgid, nr, ns, ns, false); }
+/// [`note_ns`] for `calls` events handled in one go (a batched page fault).
+#[inline]
+pub fn note_ns_n(tgid: u32, nr: u32, ns: u64, calls: u64) { record_n(tgid, nr, ns, ns, false, calls); }
 
 /// Count one event of pseudo syscall `nr` for `tgid` (no time).
 #[inline]

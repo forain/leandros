@@ -473,6 +473,19 @@ pub fn file_release(file_cap: usize) {
 
 /// Pages a file-backed fault reads ahead in one go (64 KiB).
 const FAULT_AROUND_PAGES: usize = 16;
+/// Pages a batched anonymous fault mapped beyond the faulting one, per CPU:
+/// set by [`AddressSpace::plan_user_page_fault`] (0 at its entry), read by the
+/// fault entry to count minor faults per page mapped (the fault counters and
+/// `rusage` keep meaning "pages first touched", as before the batching).
+static FAULT_EXTRA: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+extern "C" { fn arch_cpu_id() -> usize; }
+/// Extra pages the fault just handled on this CPU mapped (see `FAULT_EXTRA`).
+pub fn fault_extra() -> usize {
+    let c = unsafe { arch_cpu_id() };
+    if c < 64 { FAULT_EXTRA[c].load(Ordering::Relaxed) } else { 0 }
+}
+/// Anonymous fault-around window (pages) for sequential first touches.
+const ANON_AROUND: usize = 64;
 
 /// Bottom of the window mmap places unhinted, non-MAP_FIXED mappings in (the
 /// old bump cursor's start: 256 MiB above the dynamic loader at 768 MiB).
@@ -1318,6 +1331,10 @@ impl AddressSpace {
     pub fn plan_user_page_fault(&mut self, fault_va: usize, is_write: bool) -> FaultPlan {
         let page_va = fault_va & !(PAGE_SIZE - 1);
         let page_table_root = self.page_table_root;
+        {
+            let c = unsafe { arch_cpu_id() };
+            if c < 64 { FAULT_EXTRA[c].store(0, Ordering::Relaxed); }
+        }
 
         // Find the VMA that covers the faulting address.
         let region = match self.regions.iter_mut().filter_map(|r| r.as_mut()).find(
@@ -1562,6 +1579,45 @@ impl AddressSpace {
             region.lazy_pages[page_idx] = phys;
             region.lazy_count += 1;
             return FaultPlan::Done(Fault::Handled);
+        }
+        // Sequential first touches (the previous page is already resident):
+        // take a whole naturally aligned block, zero it in one go and map it
+        // in this one fault, as a huge-page kernel would. One exception and
+        // one allocator hit then pay for up to ANON_AROUND pages. Isolated
+        // touches (sparse use, stack guards, malloc metadata) never trigger
+        // it; if no block is free it falls back to a single page.
+        if page_idx > 0 && region.lazy_pages.get(page_idx - 1).copied().unwrap_or(0) != 0 {
+            let region_pages = (region.end - region.start) / PAGE_SIZE;
+            let mut run = 1usize;
+            while run < ANON_AROUND && page_idx + run < region_pages
+                && region.lazy_pages.get(page_idx + run).copied().unwrap_or(0) == 0
+            {
+                run += 1;
+            }
+            let mut order = (usize::BITS - 1 - run.leading_zeros()) as usize;
+            while order > 0 {
+                if crate::buddy::below_reserve(1usize << order) { order -= 1; continue; }
+                if let Some(blk) = crate::buddy::try_alloc_nodrain(order) {
+                    let n = 1usize << order;
+                    unsafe { (crate::phys_to_virt(blk) as *mut u8).write_bytes(0, n * PAGE_SIZE); }
+                    let mut done = 0usize;
+                    while done < n {
+                        if !unsafe { map_page(page_table_root, page_va + done * PAGE_SIZE,
+                                              blk + done * PAGE_SIZE, region.flags) } { break; }
+                        done += 1;
+                    }
+                    for k in done..n { buddy_free(blk + k * PAGE_SIZE, 0); }
+                    if done == 0 { return FaultPlan::Done(Fault::Oom); }
+                    region.lazy_pages.set_run(page_idx, blk, done);
+                    region.lazy_count += done;
+                    {
+                        let c = unsafe { arch_cpu_id() };
+                        if c < 64 { FAULT_EXTRA[c].store(done - 1, Ordering::Relaxed); }
+                    }
+                    return FaultPlan::Done(Fault::Handled);
+                }
+                order -= 1;
+            }
         }
         let phys = match buddy_alloc_user(0) {
             Some(p) => p,
@@ -2104,6 +2160,34 @@ impl AddressSpace {
     pub fn find_free_range(&self, len: usize) -> Option<usize> {
         let len = len.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
         if len == 0 || len > MMAP_TOP - MMAP_BASE { return None; }
+        // Fast path without allocating or sorting: bump a candidate address
+        // past every span it overlaps until none does (the same first fit as
+        // the sorted walk below). A few passes cover the usual small map;
+        // a heavily fragmented one falls through to the sort.
+        {
+            let heap = if self.heap_start != 0 {
+                let brk = self.heap_end.max(self.heap_start);
+                Some((self.heap_start, brk.saturating_add(BRK_ROOM)))
+            } else { None };
+            let mut cur = MMAP_BASE;
+            for _ in 0..4 {
+                let end = cur + len;
+                let mut bumped = false;
+                let mut bump = |s: usize, e: usize| {
+                    if s < end && e > cur && e > MMAP_BASE { if e > cur { cur = e; } bumped = true; }
+                };
+                for r in self.regions.iter().filter_map(|r| r.as_ref()) {
+                    if r.end > MMAP_BASE && r.start < MMAP_TOP { bump(r.start, r.end); }
+                }
+                let mut i = 0;
+                while let Some((s, e)) = crate::paging::user_reserved_range(i) { bump(s, e); i += 1; }
+                if let Some((s, e)) = heap { bump(s, e); }
+                if !bumped {
+                    return if end <= MMAP_TOP && end > cur { Some(cur) } else { None };
+                }
+                if cur >= MMAP_TOP || MMAP_TOP - cur < len { return None; }
+            }
+        }
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.regions.len() + 4);
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             if r.end > MMAP_BASE && r.start < MMAP_TOP { spans.push((r.start, r.end)); }
