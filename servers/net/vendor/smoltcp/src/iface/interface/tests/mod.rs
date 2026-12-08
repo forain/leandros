@@ -1,5 +1,7 @@
 #[cfg(all(feature = "proto-ipv4", feature = "medium-ethernet", feature = "socket-udp", feature = "socket-tcp"))]
 mod leandros;
+#[cfg(all(feature = "proto-ipv4", feature = "medium-ip", feature = "socket-udp", feature = "socket-tcp"))]
+mod pollscale;
 #[cfg(feature = "proto-ipv4")]
 mod ipv4;
 #[cfg(feature = "proto-ipv6")]

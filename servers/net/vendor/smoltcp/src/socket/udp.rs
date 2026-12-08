@@ -660,6 +660,11 @@ impl<'a> Socket<'a> {
     /// socket bound to an address only hears datagrams sent to that address
     /// (not broadcast or multicast, as on Linux); a connected one only its
     /// peer's.
+    /// LEANDROS: the local port `score` matches on (0: none).
+    pub(crate) fn demux_port(&self) -> u16 {
+        self.endpoint.port
+    }
+
     pub(crate) fn score(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> Option<u32> {
         if self.endpoint.port == 0 || self.endpoint.port != repr.dst_port {
             return None;

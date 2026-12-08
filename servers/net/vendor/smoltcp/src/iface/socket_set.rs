@@ -20,11 +20,70 @@ impl<'a> SocketStorage<'a> {
     pub const EMPTY: Self = Self { inner: None, gen: 0 };
 }
 
+/// LEANDROS: lets an `impl Trait` return type capture a lifetime it does not outlive.
+pub(crate) trait Captures<'a> {}
+impl<'a, T: ?Sized> Captures<'a> for T {}
+
 /// An item of a socket set.
 #[derive(Debug)]
 pub(crate) struct Item<'a> {
     pub(crate) meta: Meta,
     pub(crate) socket: Socket<'a>,
+    /// LEANDROS: bookkeeping of the change set (see `SocketSet`).
+    pub(crate) sched: Sched,
+}
+
+/// LEANDROS: per-socket flags of the dirty set and the timer index.
+#[derive(Debug, Default)]
+pub(crate) struct Sched {
+    /// Listed in `SocketSet::dirty`.
+    in_dirty: bool,
+    /// Listed in `SocketSet::touched`.
+    in_touched: bool,
+    /// The entry this socket has in `SocketSet::timers` (microseconds).
+    timer: Option<i64>,
+    /// Listed in `SocketSet::stale` (its port index entry may be out of date).
+    in_stale: bool,
+    /// The port this socket is filed under in `SocketSet::ports` (0: none).
+    port: u16,
+}
+
+/// LEANDROS: socket kinds that are demultiplexed by a short per-kind list
+/// instead of a walk over the whole set.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Raw = 0,
+    Icmp = 1,
+    Dns = 2,
+    Dhcp = 3,
+}
+const KINDS: usize = 4;
+
+fn kind_of(s: &Socket<'_>) -> Option<Kind> {
+    match s {
+        #[cfg(feature = "socket-raw")]
+        Socket::Raw(_) => Some(Kind::Raw),
+        #[cfg(feature = "socket-icmp")]
+        Socket::Icmp(_) => Some(Kind::Icmp),
+        #[cfg(feature = "socket-dns")]
+        Socket::Dns(_) => Some(Kind::Dns),
+        #[cfg(feature = "socket-dhcpv4")]
+        Socket::Dhcpv4(_) => Some(Kind::Dhcp),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// The local port TCP and UDP sockets are matched on (0: none).
+fn demux_port(s: &Socket<'_>) -> u16 {
+    match s {
+        #[cfg(feature = "socket-tcp")]
+        Socket::Tcp(t) => t.demux_port(),
+        #[cfg(feature = "socket-udp")]
+        Socket::Udp(u) => u.demux_port(),
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    }
 }
 
 /// A handle, identifying a socket in an Interface.
@@ -51,6 +110,28 @@ pub struct SocketSet<'a> {
     set_gen: u16,
     /// Inert stand-ins handed out for a stale handle (see `get_mut`).
     tomb: alloc::vec::Vec<Socket<'a>>,
+    /// LEANDROS: slots whose socket may have something to do: it was
+    /// mutated (`get_mut` and friends), added, handed a packet, or reports
+    /// `PollAt::Now`. `Interface::poll` egresses only these plus the sockets
+    /// whose timer is due, instead of walking the whole set. May hold the
+    /// index of a slot that has since been emptied.
+    dirty: alloc::vec::Vec<u32>,
+    /// Slots whose socket the last poll(s) processed or was handed a packet:
+    /// the only sockets whose state a poll can have changed. Drained by the
+    /// owner (`swap_touched`).
+    touched: alloc::vec::Vec<u32>,
+    /// Sockets with a future deadline: (poll_at in microseconds, slot).
+    timers: alloc::collections::BTreeSet<(i64, u32)>,
+    /// Slots added since the owner last drained them (`take_added`).
+    added: alloc::vec::Vec<u32>,
+    /// TCP and UDP sockets by local port, slots ascending: the unicast
+    /// demultiplexer looks at the sockets of one port, not at every socket.
+    ports: alloc::collections::BTreeMap<u16, alloc::vec::Vec<u32>>,
+    /// Slots a handler may have given a different port since `ports` was
+    /// last brought up to date (`refresh_ports`).
+    stale: alloc::vec::Vec<u32>,
+    /// Slots of the raw, ICMP, DNS and DHCP sockets.
+    kinds: [alloc::vec::Vec<u32>; KINDS],
 }
 
 /// How many times a stale handle was resolved to a stand-in (diagnostics).
@@ -70,7 +151,18 @@ impl<'a> SocketSet<'a> {
     {
         let sockets = sockets.into();
         let set_gen = SET_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u16;
-        SocketSet { sockets, set_gen, tomb: Self::make_tombs() }
+        SocketSet {
+            sockets,
+            set_gen,
+            tomb: Self::make_tombs(),
+            dirty: alloc::vec::Vec::new(),
+            touched: alloc::vec::Vec::new(),
+            timers: alloc::collections::BTreeSet::new(),
+            added: alloc::vec::Vec::new(),
+            ports: alloc::collections::BTreeMap::new(),
+            stale: alloc::vec::Vec::new(),
+            kinds: Default::default(),
+        }
     }
 
     /// Slot index of `handle` if it names a live socket of this set.
@@ -97,13 +189,22 @@ impl<'a> SocketSet<'a> {
     /// Like `get_mut`, but None for a stale handle or a wrong type.
     pub fn try_get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> Option<&mut T> {
         let i = self.live_index(handle)?;
+        self.mark_user(i);
         T::downcast_mut(&mut self.sockets[i].inner.as_mut()?.socket)
     }
 
     /// Like `remove`, but None for a stale handle.
     pub fn try_remove(&mut self, handle: SocketHandle) -> Option<Socket<'a>> {
         let i = self.live_index(handle)?;
-        self.sockets[i].inner.take().map(|it| it.socket)
+        let it = self.sockets[i].inner.take()?;
+        if let Some(t) = it.sched.timer {
+            self.timers.remove(&(t, i as u32));
+        }
+        self.unfile_port(i as u32, it.sched.port);
+        if let Some(k) = kind_of(&it.socket) {
+            self.kinds[k as usize].retain(|&x| x != i as u32);
+        }
+        Some(it.socket)
     }
 
     /// Add a socket to the set, and return its handle.
@@ -117,7 +218,7 @@ impl<'a> SocketSet<'a> {
             let handle = SocketHandle(((set_gen as usize) << 48) | ((slot.gen as usize) << 32) | index);
             let mut meta = Meta::default();
             meta.handle = handle;
-            slot.inner = Some(Item { meta, socket });
+            slot.inner = Some(Item { meta, socket, sched: Sched::default() });
             handle
         }
         let set_gen = self.set_gen;
@@ -126,7 +227,14 @@ impl<'a> SocketSet<'a> {
 
         for (index, slot) in self.sockets.iter_mut().enumerate() {
             if slot.inner.is_none() {
-                return put(set_gen, index, slot, socket);
+                let kind = kind_of(&socket);
+                let h = put(set_gen, index, slot, socket);
+                self.mark_user(index);
+                self.added.push(index as u32);
+                if let Some(k) = kind {
+                    self.kinds[k as usize].push(index as u32);
+                }
+                return h;
             }
         }
 
@@ -136,7 +244,14 @@ impl<'a> SocketSet<'a> {
             ManagedSlice::Owned(sockets) => {
                 sockets.push(SocketStorage { inner: None, gen: 0 });
                 let index = sockets.len() - 1;
-                put(set_gen, index, &mut sockets[index], socket)
+                let kind = kind_of(&socket);
+                let h = put(set_gen, index, &mut sockets[index], socket);
+                self.mark_user(index);
+                self.added.push(index as u32);
+                if let Some(k) = kind {
+                    self.kinds[k as usize].push(index as u32);
+                }
+                h
             }
         }
     }
@@ -194,8 +309,11 @@ impl<'a> SocketSet<'a> {
     /// resolves to an inert stand-in (see `get`).
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
         match self.live_index(handle) {
-            Some(i) => T::downcast_mut(&mut self.sockets[i].inner.as_mut().expect("live").socket)
-                .expect("handle refers to a socket of a wrong type"),
+            Some(i) => {
+                self.mark_user(i);
+                T::downcast_mut(&mut self.sockets[i].inner.as_mut().expect("live").socket)
+                    .expect("handle refers to a socket of a wrong type")
+            }
             None => self.tombstone::<T>(),
         }
     }
@@ -213,7 +331,13 @@ impl<'a> SocketSet<'a> {
     }
 
     /// Get a mutable iterator to the inner sockets.
+    ///
+    /// LEANDROS: every socket may be changed through it, so all of them
+    /// become dirty. Prefer `socket_mut` / `get_mut` for one socket.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
+        for i in 0..self.sockets.len() {
+            self.mark_user(i);
+        }
         self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
     }
 
@@ -225,5 +349,255 @@ impl<'a> SocketSet<'a> {
     /// Iterate every socket in this set.
     pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
         self.sockets.iter_mut().filter_map(|x| x.inner.as_mut())
+    }
+
+    // ── LEANDROS: change set and timer index ────────────────────────────────
+
+    /// The slot index a handle names (live or not).
+    pub fn slot_of(handle: SocketHandle) -> usize {
+        handle.0 & IDX_MASK
+    }
+
+    /// Number of slots (live or empty).
+    pub fn slot_count(&self) -> usize {
+        self.sockets.len()
+    }
+
+    /// The live socket in slot `i`.
+    pub fn slot(&self, i: usize) -> Option<(SocketHandle, &Socket<'a>)> {
+        self.sockets.get(i)?.inner.as_ref().map(|it| (it.meta.handle, &it.socket))
+    }
+
+    pub(crate) fn item_ref(&self, i: usize) -> Option<&Item<'a>> {
+        self.sockets.get(i)?.inner.as_ref()
+    }
+
+    pub(crate) fn item_mut(&mut self, i: usize) -> Option<&mut Item<'a>> {
+        self.sockets.get_mut(i)?.inner.as_mut()
+    }
+
+    /// Mutable access to one socket of any kind (None for a stale handle);
+    /// marks it dirty.
+    pub fn socket_mut(&mut self, handle: SocketHandle) -> Option<&mut Socket<'a>> {
+        let i = self.live_index(handle)?;
+        self.mark_user(i);
+        Some(&mut self.sockets[i].inner.as_mut()?.socket)
+    }
+
+    /// Swap the contents of two live sockets (the handles keep their slots).
+    pub fn swap_sockets(&mut self, a: SocketHandle, b: SocketHandle) {
+        let (Some(i), Some(j)) = (self.live_index(a), self.live_index(b)) else { return };
+        if i == j {
+            return;
+        }
+        self.mark_user(i);
+        self.mark_user(j);
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        let (x, y) = self.sockets.split_at_mut(hi);
+        if let (Some(p), Some(q)) = (x[lo].inner.as_mut(), y[0].inner.as_mut()) {
+            core::mem::swap(&mut p.socket, &mut q.socket);
+        }
+    }
+
+    /// Iterate the live sockets of one type, mutably, with their slot index.
+    /// Does not mark anything: the caller reports the ones it changed.
+    pub(crate) fn typed_mut<'s, T: AnySocket<'a> + 's>(
+        &'s mut self,
+    ) -> impl Iterator<Item = (u32, &'s mut T)> + 's + Captures<'a> {
+        self.sockets.iter_mut().enumerate().filter_map(|(i, x)| {
+            let it = x.inner.as_mut()?;
+            T::downcast_mut(&mut it.socket).map(|s| (i as u32, s))
+        })
+    }
+
+    /// A handler may have changed the socket in slot `i`: dirty, and its
+    /// port entry is re-read before the next demultiplexing.
+    pub(crate) fn mark_user(&mut self, i: usize) {
+        self.mark_idx(i);
+        if let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) {
+            if !it.sched.in_stale {
+                it.sched.in_stale = true;
+                self.stale.push(i as u32);
+            }
+        }
+    }
+
+    fn unfile_port(&mut self, i: u32, port: u16) {
+        if port == 0 {
+            return;
+        }
+        if let Some(v) = self.ports.get_mut(&port) {
+            if let Ok(p) = v.binary_search(&i) {
+                v.remove(p);
+            }
+            if v.is_empty() {
+                self.ports.remove(&port);
+            }
+        }
+    }
+
+    /// Bring the port index up to date with what handlers did since the last call.
+    pub(crate) fn refresh_ports(&mut self) {
+        if self.stale.is_empty() {
+            return;
+        }
+        let mut stale = core::mem::take(&mut self.stale);
+        for &i in stale.iter() {
+            let (old, new) = match self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
+                Some(it) => {
+                    it.sched.in_stale = false;
+                    let new = demux_port(&it.socket);
+                    let old = it.sched.port;
+                    it.sched.port = new;
+                    (old, new)
+                }
+                None => continue,
+            };
+            if old != new {
+                self.unfile_port(i, old);
+                if new != 0 {
+                    let v = self.ports.entry(new).or_default();
+                    if let Err(p) = v.binary_search(&i) {
+                        v.insert(p, i);
+                    }
+                }
+            }
+        }
+        stale.clear();
+        self.stale = stale;
+    }
+
+    /// Number of TCP/UDP sockets filed under `port`.
+    pub(crate) fn bucket_len(&self, port: u16) -> usize {
+        self.ports.get(&port).map_or(0, |v| v.len())
+    }
+
+    /// The `k`-th slot filed under `port` (ascending).
+    pub(crate) fn bucket_at(&self, port: u16, k: usize) -> Option<u32> {
+        self.ports.get(&port)?.get(k).copied()
+    }
+
+    /// The `k`-th slot of a kind (raw, icmp, dns, dhcp).
+    pub(crate) fn kind_at(&self, kind: Kind, k: usize) -> Option<u32> {
+        self.kinds[kind as usize].get(k).copied()
+    }
+
+    /// The socket in slot `i` if it is of type `T`.
+    pub(crate) fn typed_at<T: AnySocket<'a>>(&mut self, i: u32) -> Option<&mut T> {
+        let it = self.sockets.get_mut(i as usize)?.inner.as_mut()?;
+        T::downcast_mut(&mut it.socket)
+    }
+
+    /// Mark the socket in slot `i` dirty.
+    pub(crate) fn mark_idx(&mut self, i: usize) {
+        if let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) {
+            if !it.sched.in_dirty {
+                it.sched.in_dirty = true;
+                self.dirty.push(i as u32);
+            }
+        }
+    }
+
+    /// Mark every socket dirty (an interface-wide change: addresses, routes,
+    /// neighbors).
+    pub fn mark_all(&mut self) {
+        for i in 0..self.sockets.len() {
+            self.mark_idx(i);
+        }
+    }
+
+    /// A packet reached the socket in slot `i`: dirty (it may owe an answer)
+    /// and touched (its state may have changed).
+    pub(crate) fn hit(&mut self, i: usize) {
+        self.mark_idx(i);
+        self.touch(i);
+    }
+
+    pub(crate) fn touch(&mut self, i: usize) {
+        if let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) {
+            if !it.sched.in_touched {
+                it.sched.in_touched = true;
+                self.touched.push(i as u32);
+            }
+        }
+    }
+
+    /// Slots currently dirty (may include emptied slots).
+    pub fn dirty_slots(&self) -> &[u32] {
+        &self.dirty
+    }
+
+    /// Hand over the slots touched since the last call (replacing `out`).
+    pub fn swap_touched(&mut self, out: &mut alloc::vec::Vec<u32>) {
+        out.clear();
+        core::mem::swap(out, &mut self.touched);
+        for &i in out.iter() {
+            if let Some(it) = self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
+                it.sched.in_touched = false;
+            }
+        }
+    }
+
+    /// Hand over the slots added since the last call (replacing `out`).
+    pub fn take_added(&mut self, out: &mut alloc::vec::Vec<u32>) {
+        out.clear();
+        core::mem::swap(out, &mut self.added);
+    }
+
+    /// Move the dirty slots into `out` (sorted, deduplicated) and clear them.
+    pub(crate) fn take_dirty(&mut self, out: &mut alloc::vec::Vec<u32>) {
+        out.clear();
+        core::mem::swap(out, &mut self.dirty);
+        out.sort_unstable();
+        out.dedup();
+        for &i in out.iter() {
+            if let Some(it) = self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
+                it.sched.in_dirty = false;
+            }
+        }
+    }
+
+    /// Give the socket in slot `i` the timer `at` (None: no timer).
+    pub(crate) fn schedule(&mut self, i: usize, at: Option<crate::time::Instant>) {
+        let new = at.map(|t| t.total_micros());
+        if let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) {
+            if it.sched.timer == new {
+                return;
+            }
+            if let Some(t) = it.sched.timer {
+                self.timers.remove(&(t, i as u32));
+            }
+            it.sched.timer = new;
+            if let Some(t) = new {
+                self.timers.insert((t, i as u32));
+            }
+        }
+    }
+
+    /// The earliest timer.
+    pub(crate) fn first_timer(&self) -> Option<crate::time::Instant> {
+        self.timers.iter().next().map(|&(t, _)| crate::time::Instant::from_micros(t))
+    }
+
+    /// Mark the sockets whose timer is due at `now` dirty.
+    pub(crate) fn pop_due(&mut self, now: crate::time::Instant) {
+        let now = now.total_micros();
+        while let Some(&(t, i)) = self.timers.iter().next() {
+            if t > now {
+                break;
+            }
+            self.timers.remove(&(t, i));
+            if let Some(it) = self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
+                if it.sched.timer == Some(t) {
+                    it.sched.timer = None;
+                }
+            }
+            self.mark_idx(i as usize);
+        }
+    }
+
+    /// Timers outstanding (tests).
+    pub fn timer_count(&self) -> usize {
+        self.timers.len()
     }
 }

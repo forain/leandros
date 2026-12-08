@@ -204,12 +204,7 @@ fn ready_state(st: tcp::State) -> bool { matches!(st, tcp::State::Established | 
 /// Swap two sockets' contents in `set` (`a != b`): the handles keep their
 /// slots, the sockets trade places.
 fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) {
-    let mut ra = None;
-    let mut rb = None;
-    for (h, sk) in set.iter_mut() {
-        if h == a { ra = Some(sk); } else if h == b { rb = Some(sk); }
-    }
-    if let (Some(x), Some(y)) = (ra, rb) { core::mem::swap(x, y); }
+    set.swap_sockets(a, b);
 }
 
 /// Bring one listener up to date after a poll (see the module docs). True

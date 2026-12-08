@@ -299,7 +299,7 @@ impl InterfaceInner {
         let dport = u16::from_be_bytes([data[2], data[3]]);
         let local = IpAddress::Ipv6(header.src_addr);
         let remote = IpEndpoint::new(IpAddress::Ipv6(header.dst_addr), dport);
-        for u in sockets.items_mut().filter_map(|i| crate::socket::udp::Socket::downcast_mut(&mut i.socket)) {
+        for (hid, u) in sockets.typed_mut::<crate::socket::udp::Socket>() {
             let ep = u.endpoint();
             if u.recverr()
                 && ep.port == sport
@@ -317,6 +317,7 @@ impl InterfaceInner {
                     payload: data[8..].to_vec(),
                 });
                 u.set_error(errno);
+                self.hits.push(hid);
             }
         }
     }
@@ -333,10 +334,11 @@ impl InterfaceInner {
         let dport = u16::from_be_bytes([data[2], data[3]]);
         let local = IpAddress::Ipv6(header.src_addr);
         let remote = IpEndpoint::new(IpAddress::Ipv6(header.dst_addr), dport);
-        for u in sockets.items_mut().filter_map(|i| crate::socket::udp::Socket::downcast_mut(&mut i.socket)) {
+        for (hid, u) in sockets.typed_mut::<crate::socket::udp::Socket>() {
             let ep = u.endpoint();
             if ep.port == sport && ep.addr.map_or(true, |a| a == local) && u.peer() == Some(remote) {
                 u.set_error(errno);
+                self.hits.push(hid);
             }
         }
     }
@@ -373,12 +375,13 @@ impl InterfaceInner {
         let mut handled_by_icmp_socket = false;
 
         #[cfg(feature = "socket-icmp")]
-        for icmp_socket in _sockets
-            .items_mut()
-            .filter_map(|i| icmp::Socket::downcast_mut(&mut i.socket))
-        {
+        let mut k = 0;
+        while let Some(hid) = _sockets.kind_at(Kind::Icmp, k) {
+            k += 1;
+            let Some(icmp_socket) = _sockets.typed_at::<icmp::Socket>(hid) else { continue };
             if icmp_socket.accepts(self, &ip_repr, &icmp_repr.into()) {
                 icmp_socket.process(self, &ip_repr, &icmp_repr.into());
+                self.hits.push(hid);
                 handled_by_icmp_socket = true;
             }
         }
@@ -487,6 +490,7 @@ impl InterfaceInner {
                     if flags.contains(NdiscNeighborFlags::OVERRIDE)
                         || !self.neighbor_cache.lookup(&ip_addr, self.now).found()
                     {
+                        self.epoch = self.epoch.wrapping_add(1);
                         self.neighbor_cache.fill(ip_addr, lladdr, self.now)
                     }
                 }
@@ -502,6 +506,7 @@ impl InterfaceInner {
                     if !lladdr.is_unicast() || !target_addr.is_unicast() {
                         return None;
                     }
+                    self.epoch = self.epoch.wrapping_add(1);
                     self.neighbor_cache
                         .fill(ip_repr.src_addr.into(), lladdr, self.now);
                 }
