@@ -96,6 +96,10 @@ Options:
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke + /bin/gpuprobe gl (needs --gpu virgl|venus)
                            no commands and no --suite = regress
+  --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
+  --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
+  --skip FILE              drop the commands listed in FILE (same format). Suite environment (cmdline knobs) stays that of the
+                           named suites, so a regress split into --only/--skip halves runs every command exactly once
   --repeat N               boot N times, run the whole list each time
   A command `host:<script> [args]` runs that script of this directory on the
   host instead of in the guest (FAIL lines and exit status as for guest ones).
@@ -1467,22 +1471,47 @@ def print_skips(rows_by_cmd):
     print(f"skipped (not runnable here, not passes): {len(sk)}" + (": " + ", ".join(sk) if sk else ""))
 
 
+def read_cmd_list(path):
+    """One command per line; blank lines and lines starting with # are ignored."""
+    with open(path) as f:
+        return [l.rstrip("\n") for l in f if l.strip() and not l.lstrip().startswith("#")]
+
+
+def filter_cmds(cmds, only_f=None, skip_f=None):
+    """--only keeps listed commands, --skip drops listed commands; order and duplicates of the rest are kept."""
+    if only_f is not None:
+        keep = set(read_cmd_list(only_f))
+        cmds = [c for c in cmds if c in keep]
+    if skip_f is not None:
+        drop = set(read_cmd_list(skip_f))
+        cmds = [c for c in cmds if c not in drop]
+    return cmds
+
+
 def main(argv):
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
     arch, tag = argv[0], argv[1]
     rest = argv[2:]
-    driver.claim_run_id("runtests.py " + tag)
+    if "--list" not in rest:
+        driver.claim_run_id("runtests.py " + tag)
     gpu = "virgl" if os.environ.get("RUNTESTS_VIRGL") else "none"
     repeat, base_timeout, mode, keep = 1, 300.0, "uefi", False
     shards = int(os.environ.get("RUNTESTS_SHARDS", "1"))
     cmds, suites = [], []
     cmdline = None
+    list_only, only_f, skip_f = False, None, None
     i = 0
     while i < len(rest):
         a = rest[i]
-        if a == "--gpu":
+        if a == "--list":
+            list_only = True; i += 1
+        elif a == "--only":
+            only_f = rest[i + 1]; i += 2
+        elif a == "--skip":
+            skip_f = rest[i + 1]; i += 2
+        elif a == "--gpu":
             gpu = rest[i + 1]; i += 2
         elif a in ("--virgl", "--venus"):
             gpu = a[2:]; i += 1
@@ -1518,6 +1547,14 @@ def main(argv):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
+    cmds = filter_cmds(cmds, only_f, skip_f)
+    if list_only:
+        print("\n".join(cmds))
+        return 0
+    if not cmds:
+        print("runtests: --only/--skip left no commands")
+        print("boots failed: 0/0; overall: PASS")
+        return 0
     if "kvm" in suites or "kvmv2" in suites or "kvmmte" in suites:
         # EL2 for the guest kernel exists only under TCG (virtualization=on); HVF/KVM
         # hosts SKIP (A76 has no FEAT_NV, so nested KVM is unavailable there too).
