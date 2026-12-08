@@ -353,6 +353,9 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 SUITES = {
     "ffreq": [FFREQ_CHECK],
     "e2fs": [E2FS_CHECK],
+    "memtest5": ["/bin/memtest"] * 5,
+    "memtest25": ["/bin/memtest"] * 25,
+    "timertest5": ["/bin/timertest"] * 5,
     "devmem": ["/bin/devmemtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
