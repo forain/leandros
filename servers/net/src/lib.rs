@@ -2804,6 +2804,8 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.txresv") { TXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.rxresv") { RXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.cadence_us") { NET_CADENCE_NS.store(v.clamp(50, 100_000) * 1000, Ordering::Relaxed); }
 }
 const TCP_RX_BUF_SMALL: usize = 256 * 1024;
@@ -6145,6 +6147,12 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // read_user_buf is deliberately NOT used here: it does not fault a page
             // in, and sys_sendto only validates the range, so a first-touch .rodata
             // send buffer would spuriously EFAULT. Same idiom as the ICMP arm below.
+            // Large TCP sends: reserve ring space under the lock, copy from the
+            // caller with the lock released, commit (net.txresv=0 turns it off).
+            if sock_type == SOCK_STREAM as u8 && kdata.is_none() {
+                let min = TXRESV_MIN.load(Ordering::Relaxed);
+                if min != 0 && len >= min { return tcp_send_resv(pid, fd, sid, socket_handle, buf_ptr, len); }
+            }
             let data = match kdata {
                 Some(d) => d,
                 None => {
@@ -6864,6 +6872,11 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     }
                     // Sized to what is queued: a 64 KiB read() of a socket
                     // holding one segment does not zero 64 KiB.
+                    let rmin = RXRESV_MIN.load(Ordering::Relaxed);
+                    if rmin != 0 && len >= rmin && socket.recv_queue() >= rmin {
+                        drop(stack);
+                        return tcp_recv_resv(pid, fd, sid, socket_handle, buf_ptr, len, peek);
+                    }
                     let mut data = uninit_vec(len.min(socket.recv_queue()));
                     // A reader draining a buffer that was more than half full
                     // reopens the window: have the daemon advertise it now.
@@ -7038,6 +7051,106 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
         if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
     }
+}
+
+/// Threshold (bytes) from which a TCP send/recv copies outside the stack lock
+/// through a ring reservation; 0 = off (`net.txresv=` / `net.rxresv=`).
+static TXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(4096);
+static RXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(4096);
+
+/// Large TCP send: reserve under the stack lock (socket pinned), copy the
+/// caller's bytes into the ring with the lock released, then commit only the
+/// bytes actually copied. Mirrors the small-send arm's errors.
+fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize) -> Message {
+    let rsv = loop {
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        if !socket.can_send() {
+            if socket.may_send() || matches!(socket.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                return err_reply(-11);
+            }
+            drop(stack);
+            let e = tcp_connect_status(pid, fd);
+            return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 });
+        }
+        match socket.send_reserve(len) {
+            Ok(r) => break r,
+            Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("tx-resv"); }
+            Err(_) => return err_reply(-104),
+        }
+    };
+    let mut done = 0usize;
+    let mut faulted = false;
+    for sp in [rsv.spans.0, rsv.spans.1] {
+        if sp.len == 0 || done >= len { continue; }
+        let n = sp.len.min(len - done);
+        let left = unsafe { sched::uaccess::copy_raw(sp.ptr, (buf_ptr + done) as *const u8, n) };
+        done += n - left;
+        if left != 0 { faulted = true; break; }
+    }
+    let mut stack = stack_for(sid);
+    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+    if socket.send_commit(rsv.gen, done).is_err() {
+        let reset = socket.buf_gen() != rsv.gen;
+        drop(stack);
+        return err_reply(if reset { -104 } else { -32 });
+    }
+    if done == 0 {
+        drop(stack);
+        return err_reply(if faulted { -14 } else { -11 });
+    }
+    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    drop(stack);
+    lo_inline_finish_or_kick(inl);
+    val_reply(done as u64)
+}
+
+/// Large TCP recv (and MSG_PEEK): the mirror of `tcp_send_resv`. Commits only
+/// the bytes copied out; a peek dequeues nothing.
+fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize, peek: bool) -> Message {
+    let (rsv, pressure) = loop {
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        if !socket.can_recv() {
+            if tcp_rx_eof(socket) {
+                drop(stack);
+                let e = tcp_connect_status(pid, fd);
+                return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+            }
+            return err_reply(-11);
+        }
+        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (sid == LO && socket.recv_queue() >= 16 * 1024));
+        match socket.recv_reserve(len.min(socket.recv_queue())) {
+            Ok(r) => break (r, pressure),
+            Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("rx-resv"); }
+            Err(_) => return err_reply(-104),
+        }
+    };
+    let mut done = 0usize;
+    let mut faulted = false;
+    for sp in [rsv.spans.0, rsv.spans.1] {
+        if sp.len == 0 || done >= len { continue; }
+        let n = sp.len.min(len - done);
+        let left = unsafe { sched::uaccess::copy_raw((buf_ptr + done) as *mut u8, sp.ptr as *const u8, n) };
+        done += n - left;
+        if left != 0 { faulted = true; break; }
+    }
+    let mut stack = stack_for(sid);
+    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+    // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
+    let _ = socket.recv_commit(rsv.gen, done, peek);
+    if done == 0 {
+        drop(stack);
+        return err_reply(if faulted { -14 } else { -11 });
+    }
+    let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    drop(stack);
+    if pressure { lo_inline_finish_or_kick(inl); }
+    val_reply(done as u64)
 }
 
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {
