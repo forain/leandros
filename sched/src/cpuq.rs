@@ -125,7 +125,7 @@ pub static READY_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
 /// Anti-churn (lane starvefix2): tick of the last balance pull of each slot;
 /// the tick balance does not pull the same task again within `PULL_HOLD_TICKS`.
 static LAST_PULL: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-const PULL_HOLD_TICKS: u64 = 20;
+const PULL_HOLD_TICKS: u64 = 4;
 
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
