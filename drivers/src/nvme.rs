@@ -286,6 +286,16 @@ fn wmb() {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// Full barrier (Linux `mb()`): a store before it is visible before a load after it. On aarch64
+/// `fence(SeqCst)` is only `dmb ish`, which does not order the shadow-doorbell store against the
+/// EventIdx load for a device observing through the interconnect: use `dsb sy`.
+#[inline(always)]
+fn mb() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// Order a completion's phase-bit read before reading the rest of it.
 #[inline(always)]
 fn rmb() {
@@ -576,7 +586,7 @@ impl Db {
                 let need = if sh != 0 {
                     unsafe { (sh as *mut u32).write_volatile(v as u32); }
                     // The shadow store must be visible before the EventIdx is read (full barrier).
-                    core::sync::atomic::fence(Ordering::SeqCst);
+                    mb();
                     let ei = unsafe { (self.ei.load(Ordering::Acquire) as *const u32).read_volatile() } as u16;
                     need_event(ei, v, old)
                 } else { true };
