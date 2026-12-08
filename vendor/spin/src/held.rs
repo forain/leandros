@@ -39,6 +39,14 @@ pub fn set_park_hook(f: fn()) {
     PARK.store(f as usize, Ordering::Release);
 }
 
+static RELAX: AtomicUsize = AtomicUsize::new(0);
+
+/// Install a hook run on every relax of a spinning waiter (x86_64 TLB
+/// shootdown ack: a CPU spinning with IRQs masked can never take the IPI).
+pub fn set_relax_hook(f: fn()) {
+    RELAX.store(f as usize, Ordering::Release);
+}
+
 /// One relaxed load; calls the park hook if set. Lets a CPU spinning on a
 /// lock whose holder already parked reach a park point.
 #[inline]
@@ -46,6 +54,11 @@ pub fn park_poll() {
     let h = PARK.load(Ordering::Relaxed);
     if h != 0 {
         let f: fn() = unsafe { core::mem::transmute(h) };
+        f();
+    }
+    let r = RELAX.load(Ordering::Relaxed);
+    if r != 0 {
+        let f: fn() = unsafe { core::mem::transmute(r) };
         f();
     }
 }

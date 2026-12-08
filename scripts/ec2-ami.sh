@@ -78,9 +78,8 @@ do_upload() {
         command -v coldsnap >/dev/null || die "coldsnap not found (cargo install coldsnap)"
         [[ -f "$IMAGE" ]] || die "missing $IMAGE - run scripts/ec2-image.sh $ARCH"
     fi
-    SNAP="$(cap snap-DRYRUN coldsnap --region "$REGION" upload "$IMAGE")"
+    SNAP="$(cap snap-DRYRUN coldsnap --region "$REGION" upload --omit-zero-blocks --workers "${EC2_UPLOAD_WORKERS:-16}" --tag "Key=$TAGKEY,Value=$TAGVAL" "$IMAGE")"
     run coldsnap --region "$REGION" wait "$SNAP"
-    run aws ec2 create-tags --region "$REGION" --resources "$SNAP" --tags "Key=$TAGKEY,Value=$TAGVAL"
 }
 do_register() {
     [[ -n "$SNAP" ]] || die "no snapshot: run upload first or set EC2_SNAPSHOT_ID"

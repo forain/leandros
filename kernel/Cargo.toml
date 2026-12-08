@@ -94,6 +94,8 @@ limine = "0.6.3"
 miniz_oxide = { version = "0.7", default-features = false, features = ["with-alloc"] }
 bitflags.workspace = true
 spin.workspace = true
+# KVM core (arch-neutral ABI and pure logic); gated by Kconfig KVM / feature drv-kvm.
+kvm = { path = "../kvm", optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 arch-x86_64 = { path = "../arch/x86_64" }
@@ -101,4 +103,3 @@ nvidia-rm = { path = "../drivers/nvidia", optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 arch-aarch64 = { path = "../arch/aarch64" }
-kvm = { path = "../kvm", optional = true }

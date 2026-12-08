@@ -34,7 +34,7 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
-#[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+#[cfg(feature = "drv-kvm")]
 #[path = "kvm/mod.rs"]
 pub(crate) mod kvm_dev;
 use net_server;
@@ -1244,6 +1244,7 @@ pub extern "C" fn syscall_dispatch(
     // IF=0 here on x86: answer a pending TLB shootdown now rather than
     // leaving its initiator spinning for the length of this syscall.
     mm::paging::tlb_service_pending();
+    sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
     if sched::current_seccomp().is_some() {
         let ip = if frame_ptr == 0 { 0 } else {
@@ -1256,6 +1257,7 @@ pub extern "C" fn syscall_dispatch(
         }
     }
     let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
         errtrace_log(number, ret, a0, a1, a2);
@@ -2201,6 +2203,14 @@ fn dispatch_inner(
 ) -> isize {
     let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
+    // Calls that make the kernel allocate on a user's behalf without bound
+    // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
+    // reserve is left, instead of draining it: the kernel heap cannot fail soft.
+    if matches!(number, PIPE | PIPE2 | SOCKET | SOCKETPAIR | EVENTFD2 | EPOLL_CREATE1
+                      | INOTIFY_INIT1 | FANOTIFY_INIT | MEMFD_CREATE | TIMERFD_CREATE | SIGNALFD4)
+        && mm::buddy::below_reserve(0) {
+        return enomem_site("syscall/below-reserve");
+    }
     match number {
         // ── Leandros-private IPC syscalls ───────────────────────────────────────
         SYS_IPC_SEND => sys_send(a0, a1, a2),
@@ -3005,7 +3015,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -3094,7 +3104,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
 
     // KVM vCPU fd: the kvm_run page (drv-kvm; inert for every other fd).
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if flags & MAP_ANONYMOUS == 0 {
         if let Some(r) = kvm_dev::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
@@ -3741,24 +3751,28 @@ fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, s
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
+    let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
             let _ = with_current_address_space_mut(|as_| {
+                root = as_.root();
                 let t0 = sched::monotonic_ns();
                 let r = as_.strip_range(at, n);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
-            mm::vmm::drain_deferred(true);
+            mm::vmm::drain_deferred_own(root);
             irq_window();
             at += n;
         }
     }
     with_current_address_space_mut(|as_| {
+        root = as_.root();
         let t0 = sched::monotonic_ns();
         as_.unmap(virt, size);
         if reserve {
@@ -3767,7 +3781,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
     });
-    mm::vmm::drain_deferred(true);
+    mm::vmm::drain_deferred_own(root);
 }
 
 /// mremap(2), Linux semantics.
@@ -13179,7 +13193,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // gate in drivers::sync_file is open and the fd/flags are ones it handles.
     if let Some(r) = syncfile_ioctl::intercept(pid, fd, cmd, arg) { return r; }
     if let Some(r) = v4l2::intercept(pid, fd, cmd, arg) { return r; }
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if let Some(r) = kvm_dev::intercept(pid, fd, cmd, arg) { return r; }
 
     // ── PRIME / dmabuf export+import (intercepted here, not in the DRM server) ──
@@ -14121,13 +14135,17 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
 /// spin.
 fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
     loop {
+        sched::prof::stamp(22);
         let n = op();
+        sched::prof::stamp(23);
         if n != -11 || nonblock { return n; }
         if interrupted() { return ERESTARTSYS; }
         let gen0 = sched::poll_retag_gen();
         let (tag, deadline) = hint();
         // Keyed / foreign answers park refined, as poll() on the fd would.
+        sched::prof::stamp(1);
         sched::block_on_poll_prepare_tag(deadline, &tag);
+        sched::prof::stamp(2);
         let n = op();
         if n != -11 { sched::block_on_poll_cancel(); return n; }
         if interrupted() { sched::block_on_poll_cancel(); return ERESTARTSYS; }
@@ -14135,6 +14153,7 @@ fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl F
         // connected by another thread): the mask may name only the old keys,
         // already woken. Take the new tag instead of parking on a stale one.
         if sched::poll_retag_gen() != gen0 { sched::block_on_poll_cancel(); continue; }
+        sched::prof::stamp(3);
         sched::block_on_poll_commit();
     }
 }

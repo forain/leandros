@@ -17,6 +17,10 @@ pub mod apic;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
+pub mod svm;
+#[cfg(target_arch = "x86_64")]
+pub mod kvm;
+#[cfg(target_arch = "x86_64")]
 pub mod cpus;
 #[cfg(target_arch = "x86_64")]
 pub mod pic;
@@ -136,6 +140,8 @@ pub fn init(info: &boot::BootInfo) {
     // halt. The APs do the same in smp::sched_ap_entry.
     #[cfg(target_arch = "x86_64")]
     cpufreq::init_cpu(0);
+    #[cfg(target_arch = "x86_64")]
+    svm::init_cpu(0);
 
     // Remember the boot CR3 as the canonical kernel page table.  The
     // scheduler resets every CPU to it after running a task so a freed task

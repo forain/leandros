@@ -48,10 +48,13 @@ impl FrameAlloc for VecAlloc {
     }
 }
 
+fn mk_with<F: PteFormat>(a: VecAlloc, bits: u32) -> Stage2<VecAlloc, F> {
+    Stage2::new(a, bits).ok().unwrap()
+}
+
 fn mk(bits: u32) -> (Stage2<VecAlloc>, VecAlloc) {
     let a = VecAlloc::new();
-    let s = Stage2::new(a.clone(), bits).ok().unwrap();
-    (s, a)
+    (mk_with(a.clone(), bits), a)
 }
 
 #[test]
@@ -126,41 +129,6 @@ fn descriptor_bits_device_ro_exec() {
 }
 
 #[test]
-fn map_errors() {
-    let (mut s, _) = mk(40);
-    let w = Perm { read: false, write: true, exec: false };
-    assert_eq!(s.map(0x1001, 0x2000, Perm::RW, Attr::Normal), Err(S2Err::Unaligned));
-    assert_eq!(s.map(0x1000, 0x2001, Perm::RW, Attr::Normal), Err(S2Err::Unaligned));
-    assert_eq!(s.map(1 << 40, 0x2000, Perm::RW, Attr::Normal), Err(S2Err::IpaRange));
-    assert_eq!(s.map(0x1000, 1 << 48, Perm::RW, Attr::Normal), Err(S2Err::PaRange));
-    assert_eq!(s.map(0x1000, 0x2000, w, Attr::Normal), Err(S2Err::BadPerm));
-    assert_eq!(s.map(0x1000, 0x2000, Perm::RWX, Attr::Device), Err(S2Err::BadPerm));
-    s.map(0x1000, 0x2000, Perm::RW, Attr::Normal).unwrap();
-    assert_eq!(s.map(0x1000, 0x3000, Perm::RW, Attr::Normal), Err(S2Err::Exists));
-    // same pa: permission update
-    s.map(0x1000, 0x2000, Perm::RO, Attr::Normal).unwrap();
-    assert_eq!(s.walk(0x1000).unwrap().1, Perm::RO);
-    assert_eq!(s.leaf_count(), 1);
-}
-
-#[test]
-fn roots_32_40_44_48_bit() {
-    for (bits, top) in [(32u32, (1u64 << 32) - 4096), (40, (1 << 40) - 4096),
-                        (44, (1 << 44) - 4096), (48, (1 << 48) - 4096)] {
-        let (mut s, _) = mk(bits);
-        s.map(0, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
-        s.map(top, 0x8000_1000, Perm::RW, Attr::Normal).unwrap();
-        s.map(top / 2 & !0xFFF, 0x8000_2000, Perm::RX, Attr::Normal).unwrap();
-        assert_eq!(s.walk(0).unwrap().0, 0x8000_0000, "{bits}");
-        assert_eq!(s.walk(top).unwrap().0, 0x8000_1000, "{bits}");
-        assert_eq!(s.walk(top / 2 & !0xFFF).unwrap().1, Perm::RX, "{bits}");
-        assert_eq!(s.walk(0x1000), None);
-        assert_eq!(s.map(1u64 << bits, 0x8000_0000, Perm::RW, Attr::Normal), Err(S2Err::IpaRange));
-        assert_eq!(s.walk(1u64 << bits), None);
-    }
-}
-
-#[test]
 fn concatenated_root_second_half() {
     // 40-bit: IPAs >= 2^39 land in the second concatenated root page.
     let (mut s, _) = mk(40);
@@ -169,155 +137,294 @@ fn concatenated_root_second_half() {
     assert_eq!(s.walk(0), None);
 }
 
-#[test]
-fn unmap_reports_and_frees_tables() {
-    let (mut s, a) = mk(40);
-    let base_live = a.live(); // root pages
-    assert_eq!(base_live, 2);
-    for i in 0..8u64 { s.map(0x4000_0000 + i * 4096, 0x9000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
-    assert_eq!(a.live(), base_live + 2); // L2 + L3
-    let mut got = vec![];
-    let n = s.unmap(0x4000_0000, 8 * 4096, |pa| got.push(pa));
-    assert_eq!(n, 8);
-    got.sort();
-    assert_eq!(got, (0..8).map(|i| 0x9000_0000 + i * 4096).collect::<Vec<_>>());
-    assert_eq!(a.live(), base_live, "empty tables freed");
-    assert_eq!(s.leaf_count(), 0);
-    assert_eq!(s.walk(0x4000_0000), None);
+macro_rules! shared_s2_tests {
+    ($m:ident, $fmt:ty, $roots:expr, $tables:expr, $swwp:expr) => {
+        mod $m {
+            use super::*;
+            type F = $fmt;
+            fn mk(bits: u32) -> (Stage2<VecAlloc, F>, VecAlloc) {
+                let a = VecAlloc::new();
+                (mk_with::<F>(a.clone(), bits), a)
+            }
+            #[test]
+            fn map_errors() {
+                let (mut s, _) = mk(40);
+                let w = Perm { read: false, write: true, exec: false };
+                assert_eq!(s.map(0x1001, 0x2000, Perm::RW, Attr::Normal), Err(S2Err::Unaligned));
+                assert_eq!(s.map(0x1000, 0x2001, Perm::RW, Attr::Normal), Err(S2Err::Unaligned));
+                assert_eq!(s.map(1 << 40, 0x2000, Perm::RW, Attr::Normal), Err(S2Err::IpaRange));
+                assert_eq!(s.map(0x1000, 1u64 << F::PA_BITS, Perm::RW, Attr::Normal), Err(S2Err::PaRange));
+                assert_eq!(s.map(0x1000, 0x2000, w, Attr::Normal), Err(S2Err::BadPerm));
+                assert_eq!(s.map(0x1000, 0x2000, Perm::RWX, Attr::Device), Err(S2Err::BadPerm));
+                s.map(0x1000, 0x2000, Perm::RW, Attr::Normal).unwrap();
+                assert_eq!(s.map(0x1000, 0x3000, Perm::RW, Attr::Normal), Err(S2Err::Exists));
+                // same pa: permission update
+                s.map(0x1000, 0x2000, Perm::RO, Attr::Normal).unwrap();
+                assert_eq!(s.walk(0x1000).unwrap().1, Perm::RO);
+                assert_eq!(s.leaf_count(), 1);
+            }
+
+            #[test]
+            fn roots_32_40_44_48_bit() {
+                for (bits, top) in [(32u32, (1u64 << 32) - 4096), (40, (1 << 40) - 4096),
+                                    (44, (1 << 44) - 4096), (48, (1 << 48) - 4096)] {
+                    let (mut s, _) = mk(bits);
+                    s.map(0, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
+                    s.map(top, 0x8000_1000, Perm::RW, Attr::Normal).unwrap();
+                    s.map(top / 2 & !0xFFF, 0x8000_2000, Perm::RX, Attr::Normal).unwrap();
+                    assert_eq!(s.walk(0).unwrap().0, 0x8000_0000, "{bits}");
+                    assert_eq!(s.walk(top).unwrap().0, 0x8000_1000, "{bits}");
+                    assert_eq!(s.walk(top / 2 & !0xFFF).unwrap().1, Perm::RX, "{bits}");
+                    assert_eq!(s.walk(0x1000), None);
+                    assert_eq!(s.map(1u64 << bits, 0x8000_0000, Perm::RW, Attr::Normal), Err(S2Err::IpaRange));
+                    assert_eq!(s.walk(1u64 << bits), None);
+                }
+            }
+
+            #[test]
+            fn unmap_reports_and_frees_tables() {
+                let (mut s, a) = mk(40);
+                let base_live = a.live(); // root pages
+                assert_eq!(base_live, $roots);
+                for i in 0..8u64 { s.map(0x4000_0000 + i * 4096, 0x9000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
+                assert_eq!(a.live(), base_live + $tables); // intermediate tables below the root
+                let mut got = vec![];
+                let n = s.unmap(0x4000_0000, 8 * 4096, |pa| got.push(pa));
+                assert_eq!(n, 8);
+                got.sort();
+                assert_eq!(got, (0..8).map(|i| 0x9000_0000 + i * 4096).collect::<Vec<_>>());
+                assert_eq!(a.live(), base_live, "empty tables freed");
+                assert_eq!(s.leaf_count(), 0);
+                assert_eq!(s.walk(0x4000_0000), None);
+            }
+
+            #[test]
+            fn unmap_partial_keeps_neighbours() {
+                let (mut s, a) = mk(40);
+                for i in 0..4u64 { s.map(0x4000_0000 + i * 4096, 0x9000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
+                let live = a.live();
+                let mut got = vec![];
+                assert_eq!(s.unmap(0x4000_1000, 2 * 4096, |pa| got.push(pa)), 2);
+                assert_eq!(got.len(), 2);
+                assert!(s.walk(0x4000_0000).is_some() && s.walk(0x4000_3000).is_some());
+                assert!(s.walk(0x4000_1000).is_none() && s.walk(0x4000_2000).is_none());
+                assert_eq!(a.live(), live, "tables still in use");
+                // unmapping holes is a no-op
+                assert_eq!(s.unmap(0x4000_1000, 2 * 4096, |_| panic!()), 0);
+                assert_eq!(s.leaf_count(), 2);
+            }
+
+            #[test]
+            fn unmap_huge_sparse_range_is_fast_and_clamped() {
+                let (mut s, _) = mk(48);
+                s.map(0x10_0000_0000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
+                s.map((1 << 48) - 4096, 0x8000_1000, Perm::RW, Attr::Normal).unwrap();
+                let mut n = 0;
+                assert_eq!(s.unmap(0, u64::MAX, |_| n += 1), 2);
+                assert_eq!(n, 2);
+                assert_eq!(s.leaf_count(), 0);
+            }
+
+            #[test]
+            fn unmap_zero_len_and_unaligned() {
+                let (mut s, _) = mk(40);
+                s.map(0x1000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
+                assert_eq!(s.unmap(0x1000, 0, |_| panic!()), 0);
+                assert_eq!(s.unmap(0x1001, 4096, |_| panic!()), 0);
+                // unaligned length rounds up
+                assert_eq!(s.unmap(0x1000, 1, |_| ()), 1);
+            }
+
+            #[test]
+            fn protect_grants_exec_lazily() {
+                let (mut s, _) = mk(40);
+                s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal).unwrap();
+                assert!(s.protect(0x4000_0000, Perm::RX));
+                assert_eq!(s.walk(0x4000_0000).unwrap().1, Perm::RX);
+                assert!(!s.protect(0x4000_1000, Perm::RX), "unmapped");
+                s.map(0x0900_0000, 0x0900_0000, Perm::RW, Attr::Device).unwrap();
+                assert!(!s.protect(0x0900_0000, Perm::RX), "no exec on device");
+                assert!(!s.protect(0x4000_0000, Perm { read: false, write: true, exec: false }));
+            }
+
+            #[test]
+            fn drop_frees_everything() {
+                let a = VecAlloc::new();
+                {
+                    let mut s = mk_with::<F>(a.clone(), 44);
+                    for i in 0..1000u64 { s.map(i * 0x20_0000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap(); }
+                    assert!(a.live() > 1000);
+                }
+                assert_eq!(a.live(), 0);
+            }
+
+            #[test]
+            fn unmap_all_unpins() {
+                let (mut s, a) = mk(40);
+                for i in 0..600u64 { s.map(i * 4096, 0x8000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
+                let mut n = 0;
+                assert_eq!(s.unmap_all(|_| n += 1), 600);
+                assert_eq!(n, 600);
+                assert_eq!(a.live(), $roots);
+            }
+
+            #[test]
+            fn nomem_is_reported_and_leaves_state_usable() {
+                let a = VecAlloc::new();
+                let mut s = mk_with::<F>(a.clone(), 40);
+                // exhaust
+                let mut hog = a.clone();
+                while hog.alloc_zeroed().is_some() {}
+                assert_eq!(s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal), Err(S2Err::NoMem));
+                assert_eq!(s.walk(0x4000_0000), None);
+            }
+
+            #[test]
+            fn write_protect_range_downgrades_only_writable() {
+                let mut s = mk(40).0;
+                s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+                s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
+                s.map(0x4000_2000, BASE + 0x12000, Perm::RWX, Attr::Normal).unwrap();
+                assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 2);
+                assert_eq!(s.walk(0x4000_0000).unwrap().1, Perm::RO);
+                assert_eq!(s.walk(0x4000_2000).unwrap().1, Perm::RX);
+                assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 0);
+            }
+
+            #[test]
+            fn write_protect_tags_and_relax_restores_in_place() {
+                let mut s = mk(40).0;
+                s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+                s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
+                assert_eq!(s.write_protect_range(0x4000_0000, 0x2000), 1);
+                assert_ne!(s.walk_desc(0x4000_0000).unwrap() & $swwp, 0);
+                assert_eq!(s.walk_desc(0x4000_1000).unwrap() & $swwp, 0, "a read-only leaf is not tagged");
+                // never writable: no in-place upgrade (the frame may be CoW-shared)
+                assert!(!s.relax_write(0x4000_1000));
+                assert!(!s.relax_write(0x5000_0000), "unmapped");
+                let pa = s.walk(0x4000_0000).unwrap().0;
+                assert!(s.relax_write(0x4000_0000));
+                assert_eq!(s.walk(0x4000_0000).unwrap(), (pa, Perm::RW), "same frame, writable again");
+                assert_eq!(s.walk_desc(0x4000_0000).unwrap() & $swwp, 0);
+                assert!(!s.relax_write(0x4000_0000), "tag is consumed");
+                // protect() granting write also drops the tag
+                s.write_protect_range(0x4000_0000, 0x1000);
+                assert!(s.protect(0x4000_0000, Perm::RW));
+                assert_eq!(s.walk_desc(0x4000_0000).unwrap() & $swwp, 0);
+            }
+
+            #[test]
+            fn write_protect_range_walks_sparse_ranges_and_edges() {
+                let mut s = mk(40).0;
+                // pages around a 2 MiB table boundary and one far away
+                for ipa in [0x401f_f000u64, 0x4020_0000, 0x4020_1000, 0x8000_0000, 0x10_0000_0000] {
+                    s.map(ipa, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+                }
+                // a range that starts and ends mid-table covers exactly the pages inside it
+                assert_eq!(s.write_protect_range(0x4020_0000, 0x1000), 1);
+                assert_eq!(s.walk(0x401f_f000).unwrap().1, Perm::RW);
+                assert_eq!(s.walk(0x4020_0000).unwrap().1, Perm::RO);
+                assert_eq!(s.walk(0x4020_1000).unwrap().1, Perm::RW);
+                // an unaligned start rounds down to its page
+                assert_eq!(s.write_protect_range(0x4020_1800, 1), 1);
+                // a huge range hits the rest, clamped to the IPA space, skipping empty subtrees
+                assert_eq!(s.write_protect_range(0, u64::MAX), 3);
+                assert_eq!(s.write_protect_range(0, u64::MAX), 0);
+                assert_eq!(s.write_protect_range(0x4000_0000, 0), 0);
+            }
+
+        }
+    };
 }
 
-#[test]
-fn unmap_partial_keeps_neighbours() {
-    let (mut s, a) = mk(40);
-    for i in 0..4u64 { s.map(0x4000_0000 + i * 4096, 0x9000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
-    let live = a.live();
-    let mut got = vec![];
-    assert_eq!(s.unmap(0x4000_1000, 2 * 4096, |pa| got.push(pa)), 2);
-    assert_eq!(got.len(), 2);
-    assert!(s.walk(0x4000_0000).is_some() && s.walk(0x4000_3000).is_some());
-    assert!(s.walk(0x4000_1000).is_none() && s.walk(0x4000_2000).is_none());
-    assert_eq!(a.live(), live, "tables still in use");
-    // unmapping holes is a no-op
-    assert_eq!(s.unmap(0x4000_1000, 2 * 4096, |_| panic!()), 0);
-    assert_eq!(s.leaf_count(), 2);
-}
+shared_s2_tests!(arm64, Arm64S2, 2, 2, DESC_SW_WP);
+shared_s2_tests!(npt4, Npt4, 1, 3, NPT_SW_WP);
 
-#[test]
-fn unmap_huge_sparse_range_is_fast_and_clamped() {
-    let (mut s, _) = mk(48);
-    s.map(0x10_0000_0000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
-    s.map((1 << 48) - 4096, 0x8000_1000, Perm::RW, Attr::Normal).unwrap();
-    let mut n = 0;
-    assert_eq!(s.unmap(0, u64::MAX, |_| n += 1), 2);
-    assert_eq!(n, 2);
-    assert_eq!(s.leaf_count(), 0);
-}
+mod npt_only {
+    use super::*;
 
-#[test]
-fn unmap_zero_len_and_unaligned() {
-    let (mut s, _) = mk(40);
-    s.map(0x1000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
-    assert_eq!(s.unmap(0x1000, 0, |_| panic!()), 0);
-    assert_eq!(s.unmap(0x1001, 4096, |_| panic!()), 0);
-    // unaligned length rounds up
-    assert_eq!(s.unmap(0x1000, 1, |_| ()), 1);
-}
-
-#[test]
-fn protect_grants_exec_lazily() {
-    let (mut s, _) = mk(40);
-    s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal).unwrap();
-    assert!(s.protect(0x4000_0000, Perm::RX));
-    assert_eq!(s.walk(0x4000_0000).unwrap().1, Perm::RX);
-    assert!(!s.protect(0x4000_1000, Perm::RX), "unmapped");
-    s.map(0x0900_0000, 0x0900_0000, Perm::RW, Attr::Device).unwrap();
-    assert!(!s.protect(0x0900_0000, Perm::RX), "no exec on device");
-    assert!(!s.protect(0x4000_0000, Perm { read: false, write: true, exec: false }));
-}
-
-#[test]
-fn drop_frees_everything() {
-    let a = VecAlloc::new();
-    {
-        let mut s = Stage2::new(a.clone(), 44).ok().unwrap();
-        for i in 0..1000u64 { s.map(i * 0x20_0000, 0x8000_0000, Perm::RW, Attr::Normal).unwrap(); }
-        assert!(a.live() > 1000);
+    fn mkn(bits: u32) -> (Stage2<VecAlloc, Npt4>, VecAlloc) {
+        let a = VecAlloc::new();
+        (mk_with::<Npt4>(a.clone(), bits), a)
     }
-    assert_eq!(a.live(), 0);
-}
 
-#[test]
-fn unmap_all_unpins() {
-    let (mut s, a) = mk(40);
-    for i in 0..600u64 { s.map(i * 4096, 0x8000_0000 + i * 4096, Perm::RW, Attr::Normal).unwrap(); }
-    let mut n = 0;
-    assert_eq!(s.unmap_all(|_| n += 1), 600);
-    assert_eq!(n, 600);
-    assert_eq!(a.live(), 2);
-}
-
-#[test]
-fn nomem_is_reported_and_leaves_state_usable() {
-    let a = VecAlloc::new();
-    let mut s = Stage2::new(a.clone(), 40).ok().unwrap();
-    // exhaust
-    let mut hog = a.clone();
-    while hog.alloc_zeroed().is_some() {}
-    assert_eq!(s.map(0x4000_0000, 0x9000_0000, Perm::RW, Attr::Normal), Err(S2Err::NoMem));
-    assert_eq!(s.walk(0x4000_0000), None);
-}
-
-#[test]
-fn write_protect_range_downgrades_only_writable() {
-    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
-    s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
-    s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
-    s.map(0x4000_2000, BASE + 0x12000, Perm::RWX, Attr::Normal).unwrap();
-    assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 2);
-    assert_eq!(s.walk(0x4000_0000).unwrap().1, Perm::RO);
-    assert_eq!(s.walk(0x4000_2000).unwrap().1, Perm::RX);
-    assert_eq!(s.write_protect_range(0x4000_0000, 0x4000), 0);
-}
-
-#[test]
-fn write_protect_tags_and_relax_restores_in_place() {
-    use kvm::s2::DESC_SW_WP;
-    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
-    s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
-    s.map(0x4000_1000, BASE + 0x11000, Perm::RO, Attr::Normal).unwrap();
-    assert_eq!(s.write_protect_range(0x4000_0000, 0x2000), 1);
-    assert_ne!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
-    assert_eq!(s.walk_desc(0x4000_1000).unwrap() & DESC_SW_WP, 0, "a read-only leaf is not tagged");
-    // never writable: no in-place upgrade (the frame may be CoW-shared)
-    assert!(!s.relax_write(0x4000_1000));
-    assert!(!s.relax_write(0x5000_0000), "unmapped");
-    let pa = s.walk(0x4000_0000).unwrap().0;
-    assert!(s.relax_write(0x4000_0000));
-    assert_eq!(s.walk(0x4000_0000).unwrap(), (pa, Perm::RW), "same frame, writable again");
-    assert_eq!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
-    assert!(!s.relax_write(0x4000_0000), "tag is consumed");
-    // protect() granting write also drops the tag
-    s.write_protect_range(0x4000_0000, 0x1000);
-    assert!(s.protect(0x4000_0000, Perm::RW));
-    assert_eq!(s.walk_desc(0x4000_0000).unwrap() & DESC_SW_WP, 0);
-}
-
-#[test]
-fn write_protect_range_walks_sparse_ranges_and_edges() {
-    let mut s = Stage2::new(VecAlloc::new(), 40).ok().unwrap();
-    // pages around a 2 MiB table boundary and one far away
-    for ipa in [0x401f_f000u64, 0x4020_0000, 0x4020_1000, 0x8000_0000, 0x10_0000_0000] {
-        s.map(ipa, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();
+    #[test]
+    fn geometry_is_always_four_levels_one_root() {
+        for b in [32u32, 36, 39, 40, 47, 48] {
+            let g = Npt4::geometry(b).unwrap();
+            assert_eq!((g.start_level, g.root_pages), (0, 1), "{b}");
+        }
+        assert_eq!(Npt4::geometry(31), Err(S2Err::BadIpaBits));
+        assert_eq!(Npt4::geometry(49), Err(S2Err::BadIpaBits), "48-bit GPA cap");
+        assert!(Stage2::<VecAlloc, Npt4>::new(VecAlloc::new(), 52).is_err());
     }
-    // a range that starts and ends mid-table covers exactly the pages inside it
-    assert_eq!(s.write_protect_range(0x4020_0000, 0x1000), 1);
-    assert_eq!(s.walk(0x401f_f000).unwrap().1, Perm::RW);
-    assert_eq!(s.walk(0x4020_0000).unwrap().1, Perm::RO);
-    assert_eq!(s.walk(0x4020_1000).unwrap().1, Perm::RW);
-    // an unaligned start rounds down to its page
-    assert_eq!(s.write_protect_range(0x4020_1800, 1), 1);
-    // a huge range hits the rest, clamped to the IPA space, skipping empty subtrees
-    assert_eq!(s.write_protect_range(0, u64::MAX), 3);
-    assert_eq!(s.write_protect_range(0, u64::MAX), 0);
-    assert_eq!(s.write_protect_range(0x4000_0000, 0), 0);
+
+    #[test]
+    fn gpa_cap_48_bits() {
+        let (mut s, _) = mkn(48);
+        assert_eq!(s.map(1 << 48, 0x8000_0000, Perm::RW, Attr::Normal), Err(S2Err::IpaRange));
+        s.map((1 << 48) - 4096, 0x8000_0000, Perm::RW, Attr::Normal).unwrap();
+        assert_eq!(s.walk(1 << 48), None);
+        assert!(s.walk((1 << 48) - 4096).is_some());
+        // a 52-bit host PA is a valid NPT target, 53 bits is not
+        s.map(0, (1 << 52) - 4096, Perm::RW, Attr::Normal).unwrap();
+        assert_eq!(s.map(0x1000, 1 << 52, Perm::RW, Attr::Normal), Err(S2Err::PaRange));
+    }
+
+    #[test]
+    fn entry_bits_follow_the_apm() {
+        let (mut s, _) = mkn(40);
+        // RW, no exec: P|RW|US|A, NX, write-back
+        s.map(0x4000_0000, 0x9000_1000, Perm::RW, Attr::Normal).unwrap();
+        let d = s.walk_desc(0x4000_0000).unwrap();
+        assert_eq!(d & 0xFFF, NPT_P | NPT_RW | NPT_US | NPT_A);
+        assert_eq!(d >> 63, 1, "NX");
+        assert_eq!(d & 0x000F_FFFF_FFFF_F000, 0x9000_1000);
+        assert_eq!(s.walk(0x4000_0123), Some((0x9000_1123, Perm::RW)));
+        // read-only exec
+        s.map(0x4000_1000, 0x9000_2000, Perm::RX, Attr::Normal).unwrap();
+        let d = s.walk_desc(0x4000_1000).unwrap();
+        assert_eq!(d & NPT_RW, 0);
+        assert_eq!(d >> 63, 0);
+        assert_eq!(s.walk(0x4000_1000).unwrap().1, Perm::RX);
+        // device: uncached
+        s.map(0x0900_0000, 0x0900_0000, Perm::RW, Attr::Device).unwrap();
+        let d = s.walk_desc(0x0900_0000).unwrap();
+        assert_eq!(d & (NPT_PWT | NPT_PCD), NPT_PWT | NPT_PCD);
+        assert!(!s.protect(0x0900_0000, Perm::RX));
+        // every table entry on the path is fully permissive: P|RW|US and no NX
+        let root = s.root_pa();
+        assert_eq!(root % 4096, 0);
+        let p = s.allocator().ptr(root);
+        let e = unsafe { p.add(0).read() };
+        assert_eq!(e & 0xFFF & !NPT_A, NPT_P | NPT_RW | NPT_US);
+        assert_eq!(e >> 63, 0);
+    }
+
+    #[test]
+    fn read_only_slot_mapping_never_writable() {
+        let (mut s, _) = mkn(40);
+        s.map(0x1000, 0x8000_0000, Perm::RO, Attr::Normal).unwrap();
+        assert_eq!(s.walk(0x1000).unwrap().1, Perm::RO);
+        assert_eq!(s.write_protect_range(0, 0x10000), 0);
+        assert!(!s.relax_write(0x1000));
+    }
+
+    #[test]
+    fn npf_decode() {
+        // not-present write at GPA 0x1234 during the final translation
+        let n = Npf::decode(0b10 | (1 << 32), 0x1234);
+        assert_eq!((n.gpa, n.write, n.exec, n.present, n.rsvd), (0x1234, true, false, false, false));
+        assert_eq!(n.s1ptw(), None);
+        // fetch permission violation
+        let n = Npf::decode(0b1 | (1 << 4) | (1 << 32), 0x5000);
+        assert!(n.exec && n.present && !n.write);
+        // MMIO misconfig
+        assert!(Npf::decode(0b1000, 0).rsvd);
+        // the guest's own table walk: not present = translation fault, present = permission
+        let n = Npf::decode(1 << 33, 0x9000);
+        assert_eq!(n.s1ptw(), Some(true));
+        let n = Npf::decode(0b11 | (1 << 33), 0x9000);
+        assert_eq!(n.s1ptw(), Some(false));
+    }
 }

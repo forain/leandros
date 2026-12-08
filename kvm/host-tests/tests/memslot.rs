@@ -71,8 +71,11 @@ fn ioevent_rules() {
     a.len = 4; a.flags = KVM_IOEVENTFD_FLAG_DATAMATCH; a.datamatch = 9;
     let dm = IoEvent::from_abi(&a, 7).unwrap();
     assert!(dm.matches(0xa00_0050, 4, 9) && !dm.matches(0xa00_0050, 4, 8));
-    a.flags = KVM_IOEVENTFD_FLAG_PIO;
-    assert_eq!(IoEvent::from_abi(&a, 7), Err(22));
+    // port I/O bus: only matches port writes (the aarch64 kernel rejects it at registration)
+    a.flags = KVM_IOEVENTFD_FLAG_PIO; a.addr = 0xc050;
+    let pio = IoEvent::from_abi(&a, 7).unwrap();
+    assert!(pio.pio && pio.matches_bus(true, 0xc050, 4, 1) && !pio.matches(0xc050, 4, 1) && !e.matches_bus(true, 0xa00_0050, 4, 1));
+    a.addr = 0xa00_0050;
     a.flags = 0; a.len = 3;
     assert_eq!(IoEvent::from_abi(&a, 7), Err(22));
 }

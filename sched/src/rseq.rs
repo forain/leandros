@@ -75,11 +75,11 @@ const OFF_NODE_ID: usize = 20;
 /// signature; the length is only needed by the syscall, which reads the
 /// task). Written at dispatch under RUN_QUEUE, read lock-free by the CPU's
 /// own return path.
-static CUR_ADDR: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
-static CUR_SIG: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static CUR_ADDR: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(0)) }; MAX_CPUS];
+static CUR_SIG: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// "Refresh cpu_id and check for an interrupted critical section before the
 /// next return to user space" (Linux TIF_NOTIFY_RESUME, rseq part).
-static RESUME: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static RESUME: [crate::Pad<AtomicBool>; MAX_CPUS] = [const { crate::Pad(AtomicBool::new(false)) }; MAX_CPUS];
 
 #[inline]
 fn cpu() -> usize { unsafe { crate::cpu_id() }.min(MAX_CPUS - 1) }
@@ -105,8 +105,8 @@ const CID_FALLBACK: u32 = 32;
 static CID_TAB: [AtomicU64; CID_SLOTS] = [const { AtomicU64::new(0) }; CID_SLOTS];
 /// The id the thread on each CPU holds (u32::MAX = none) and the `CID_TAB`
 /// entry it came from (usize::MAX = a fallback id, nothing to give back).
-static CUR_CID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
-static CUR_CID_SLOT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
+static CUR_CID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(u32::MAX)) }; MAX_CPUS];
+static CUR_CID_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(usize::MAX)) }; MAX_CPUS];
 
 /// A registered thread of `tgid` is dispatched on `cpu`: take its group's
 /// lowest free concurrency id (see the section comment).

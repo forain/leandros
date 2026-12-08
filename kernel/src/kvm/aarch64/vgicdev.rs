@@ -157,7 +157,7 @@ fn map_gicv(vm: &Arc<Vm>, cpu: u64) -> Result<(), i32> {
     let v = arch_aarch64::gic::gicv_base() as u64;
     if v == 0 || cpu & 0xfff != 0 { return Err(22); }
     let mut s2 = vm.s2.lock();
-    for off in (0..super::vm::GICV_SIZE).step_by(4096) {
+    for off in (0..super::super::vm::GICV_SIZE).step_by(4096) {
         match s2.map(cpu + off, v + off, Perm { read: true, write: true, exec: false }, Attr::Device) {
             Ok(()) => {}
             Err(_) => return Err(16),

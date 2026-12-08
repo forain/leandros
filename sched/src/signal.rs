@@ -432,7 +432,7 @@ pub(crate) fn park_for_group_exit() -> ! {
 fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // Lane percpu sync wake: a wake this syscall deferred is paid on the way
     // out to user space (the task did not block, so this CPU stays busy).
-    super::percpu::flush_sync_kick();
+    super::percpu::flush_sync_kick_syscall();
     if frame_ptr == 0 { return; }
 
     let pid = super::current_pid();
@@ -1129,7 +1129,7 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
     // A parent parked in wait4/waitid(WUNTRACED/WCONTINUED) sleeps on its
     // WAIT-class tag, which only exits used to wake: without this the stop
     // report waited out the 1 s park backstop.
-    super::request_poll_wake_key(super::poll_key(super::poll_class::WAIT, parent_tgid));
+    super::wake_poll_key_soon(super::poll_key(super::poll_class::WAIT, parent_tgid));
     let suppressed = {
         let rq = super::RUN_QUEUE.lock();
         rq.find_pid(parent_tgid)

@@ -18,3 +18,8 @@ Lane pikexec5 (2026-10-31): `held::set_park_hook` / `held::park_poll`, called
 first in `RelaxStrategy for Spin::relax`, so a CPU spinning (IRQs masked) on a
 `spin::Mutex` whose holder already parked for kexec reaches a park point. One
 relaxed load when unset.
+
+Lane tlbc0 (2026-12-06): `held::set_relax_hook`, also called from
+`held::park_poll`. The kernel installs the x86_64 TLB-shootdown ack there so
+every `spin::Mutex` spinner (IRQs masked) acks pending flushes. One relaxed
+load when unset.

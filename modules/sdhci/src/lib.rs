@@ -36,6 +36,8 @@ mod bcm2712_gpio {
 mod blockdev;
 #[path = "../../../drivers/src/partscan.rs"]
 mod partscan;
+#[path = "../../../drivers/src/flush_logic.rs"]
+mod flush_logic;
 #[path = "../../../drivers/src/blkmod.rs"]
 mod blkdev;
 #[path = "../../../drivers/src/rpi_misc_logic.rs"]

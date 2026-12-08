@@ -390,6 +390,8 @@ pub fn user_range_ok(ptr: usize, len: usize) -> bool {
 #[inline]
 pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize {
     if len == 0 { return 0; }
+    // Free shootdown ack at every user copy (one relaxed load when idle).
+    mm::paging::tlb_ack_copy();
     __uaccess_copy(dst, src, len)
 }
 
