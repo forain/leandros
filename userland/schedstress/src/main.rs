@@ -820,6 +820,97 @@ fn case_pullchurn(c: &Ctx) -> bool {
     true
 }
 
+/// Pin the calling thread to the CPUs in `mask`.
+fn pin_mask(mask: u64) -> bool {
+    let mut m = [0u64; 16];
+    m[0] = mask;
+    unsafe { sched_setaffinity(0, 128, m.as_ptr()) == 0 }
+}
+
+/// 2N nice-0 hogs, all with affinity limited to N=2 CPUs: the tick balance
+/// must settle (per-queue VT levels of equally loaded queues never converge,
+/// so a VT pull between them would churn forever) and shares stay within +-10%.
+fn case_pullchurn2(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  pullchurn2: skipped (1 CPU)"); return true; }
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(4);
+    let gap = counters(4);
+    let mut hs: Vec<_> = (0..4).map(|k| {
+        let (s, ct, gp) = (stop.clone(), ctr.clone(), gap.clone());
+        thread::spawn(move || {
+            pin_mask(0b11);
+            let mut last = Instant::now();
+            while !s.load(Ordering::Relaxed) {
+                for _ in 0..2000 { core::hint::spin_loop(); }
+                ct[k].fetch_add(1, Ordering::Relaxed);
+                let n = Instant::now();
+                let g = n.duration_since(last).as_millis() as u64;
+                if g > gp[k].load(Ordering::Relaxed) { gp[k].store(g, Ordering::Relaxed); }
+                last = n;
+            }
+        })
+    }).collect();
+    sleep_ms(500);
+    let a = pulls();
+    let c0: Vec<u64> = (0..4).map(|k| ctr[k].load(Ordering::Relaxed)).collect();
+    let t0 = Instant::now();
+    sleep_ms(if c.short { 4000 } else { 8000 });
+    let secs = t0.elapsed().as_secs_f64();
+    let b = pulls();
+    let sh: Vec<f64> = (0..4).map(|k| (ctr[k].load(Ordering::Relaxed) - c0[k]) as f64).collect();
+    stop.store(true, Ordering::Release);
+    for h in hs.drain(..) { let _ = h.join(); }
+    let (Some(a), Some(b)) = (a, b) else { println!("pullchurn2: FAIL cannot read /proc/rqhold"); return false; };
+    let rate = ((b.0 - a.0) + (b.1 - a.1)) as f64 / secs;
+    let mean = sh.iter().sum::<f64>() / 4.0;
+    let dev = sh.iter().map(|x| (x - mean).abs() / mean.max(1.0)).fold(0.0, f64::max);
+    println!("  pullchurn2: cnt_pulls +{} vt_pulls +{} = {:.1}/s, shares {:?}, max dev {:.1}%", b.0 - a.0, b.1 - a.1, rate, sh, dev * 100.0);
+    let mut ok = true;
+    if rate > 5.0 { ok = false; println!("pullchurn2_rate: FAIL {:.1} balance pulls/s (> 5)", rate); }
+    if dev > 0.10 { ok = false; println!("pullchurn2_share: FAIL max share deviation {:.1}% (> 10%)", dev * 100.0); }
+    ok
+}
+
+/// Two tasks blocked on a futex, pinned to an idle CPU, woken together: both
+/// must run within ~2 slices (a stale empty-queue min_vr put the second far
+/// behind GVT-lifted first).
+fn case_twowake(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  twowake: skipped (1 CPU)"); return true; }
+    let mut worst = 0u64;
+    for round in 0..(if c.short { 5 } else { 15 }) {
+        let flag = Arc::new(AtomicU32::new(0));
+        let ran = Arc::new(Vec::from_iter((0..2).map(|_| AtomicU64::new(0))));
+        let t0 = Arc::new(AtomicU64::new(0));
+        let base = Instant::now();
+        let hs: Vec<_> = (0..2).map(|k| {
+            let (f, r, t) = (flag.clone(), ran.clone(), t0.clone());
+            thread::spawn(move || {
+                pin_self(Some(1));
+                while f.load(Ordering::Acquire) == 0 { futex_wait(&f, 0, 2000); }
+                // Spin so the other must share the CPU, noting when we first ran.
+                r[k].store(base.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+                let st = Instant::now();
+                while st.elapsed() < Duration::from_millis(30) { core::hint::spin_loop(); }
+                let _ = t;
+            })
+        }).collect();
+        sleep_ms(100 + round as u64 * 7); // CPU 1 idle, both blocked
+        pin_self(Some(0));
+        let w = base.elapsed().as_micros() as u64;
+        flag.store(1, Ordering::Release);
+        futex_wake(&flag, 2);
+        for h in hs { let _ = h.join(); }
+        for k in 0..2 {
+            let r = ran[k].load(Ordering::Relaxed);
+            let d = if r > w { (r - w) / 1000 } else { 0 };
+            if d > worst { worst = d; }
+        }
+    }
+    println!("  twowake: worst wake-to-first-run {} ms", worst);
+    if worst > 100 { println!("twowake_latency: FAIL {} ms (> 100)", worst); return false; }
+    true
+}
+
 // ── 8. reap ─────────────────────────────────────────────────────────────────
 
 fn case_reap(c: &Ctx) -> bool {
@@ -887,11 +978,12 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 11] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 13] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
         ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
+        ("pullchurn2", case_pullchurn2), ("twowake", case_twowake),
     ];
     let mut failures = 0;
     for (name, f) in cases {

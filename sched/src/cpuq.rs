@@ -124,7 +124,7 @@ pub static MIG_CREDIT_BIG: AtomicU64 = AtomicU64::new(0);
 pub static READY_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
 /// Anti-churn (lane starvefix2): tick of the last balance pull of each slot;
 /// the tick balance does not pull the same task again within `PULL_HOLD_TICKS`.
-static LAST_PULL: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
+pub(crate) static LAST_PULL: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 const PULL_HOLD_TICKS: u64 = 4;
 
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
@@ -235,6 +235,9 @@ impl RqGuard {
     /// Queue slot `idx` here (no-op if it is queued already).
     pub fn insert(&mut self, idx: usize) {
         let s = &SCHED[idx];
+        // Empty -> non-empty: store the GVT lift so later placements and
+        // the next eevdf see it, not the stale min_vr.
+        if self.nr == 0 && self.curr == 0 { self.min_vr = floor_empty(self.min_vr); }
         let r = s.on_rq.load(Ordering::Relaxed);
         if r != 0 {
             if r as usize != self.c + 1 { slot::RQ_BAD.fetch_add(1, Ordering::Relaxed); }
@@ -431,20 +434,23 @@ fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
 #[inline]
 fn note_credit(c: u64) {
     MIG_CREDIT_MAX.fetch_max(c, Ordering::Relaxed);
-    if c > 4 * crate::task::VT_PER_TICK { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
+    if c > 4 * crate::task::VT_PER_TICK * crate::task::NICE0_WEIGHT { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
 }
 
 /// Tick balance (once per tick per CPU, at its first pick after the tick):
 /// - count: some CPU's load (queued + running) is ≥ 2 above our queue
 ///   length (our previous task is already requeued) → take its most
 ///   lagging task;
-/// - virtual time: some queue's current minimum vruntime trails ours by
+/// - virtual time (only from a queue strictly more loaded than ours; levels
+///   of equally loaded queues are per-queue references and never converge):
+///   some queue's current minimum vruntime trails ours by
 ///   more than `VT_PULL_THRESH` → its tasks are getting less CPU than ours:
 ///   take its most lagging task, which then catches up here.
 fn tick_balance(g: &mut RqGuard, me: usize) {
     let n = crate::active_cpus();
     if n <= 1 { return; }
     let my_nr = g.nr;
+    let my_load = my_nr + (CURR[me].load(Ordering::Relaxed) != 0) as u32;
     let my_vt = match g.most_lagging(me) { Some(i) => slot::vr(i), None => return };
     let mut cnt: Option<(usize, u32)> = None;
     let mut lag: Option<(usize, u64)> = None;
@@ -455,7 +461,7 @@ fn tick_balance(g: &mut RqGuard, me: usize) {
         let load = nr + (CURR[c].load(Ordering::Relaxed) != 0) as u32;
         if load >= my_nr + 2 && cnt.map_or(true, |(_, b)| load > b) { cnt = Some((c, load)); }
         let vt = VT[c].load(Ordering::Relaxed);
-        if my_vt > vt.saturating_add(VT_PULL_THRESH) && lag.map_or(true, |(_, b)| my_vt - vt > b) {
+        if load > my_load && my_vt > vt.saturating_add(VT_PULL_THRESH) && lag.map_or(true, |(_, b)| my_vt - vt > b) {
             lag = Some((c, my_vt - vt));
         }
     }
