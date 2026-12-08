@@ -2186,7 +2186,39 @@ fn inet_remote_endpoint(pid: u32, fd: usize) -> Option<IpEndpoint> {
 /// per key), which is what made nettag2 fail 2 runs in 3 with a different
 /// case each boot (the bit follows the socket's key).
 pub fn fd_wake_tag(pid: u32, fd: usize) -> Option<sched::PollTag> {
-    let e = sock_entry(sched::tgid_of(pid), fd)?;
+    wake_tag_of(&sock_entry(sched::tgid_of(pid), fd)?)
+}
+
+/// `(O_NONBLOCK, SO_SNDTIMEO/SO_RCVTIMEO in ns or 0, park tag, plain UDP)` of
+/// `fd` from a single socket lookup (a blocking send/recv used to do three).
+/// `plain UDP`: a connected/bound AF_INET UDP socket that is not a wildcard
+/// server and has no SHUT_RD, the one kind `udp_recv_maybe_ready` can judge.
+pub fn block_info(pid: u32, fd: usize, send: bool) -> (bool, u64, Option<sched::PollTag>, bool) {
+    let Some(e) = sock_entry(sched::tgid_of(pid), fd) else { return (false, 0, None, false) };
+    let o = sock_opts(e.ofd);
+    let plain = !send && matches!(e.state, SockState::InetConnected { .. })
+        && e.sock_type == SOCK_DGRAM as u8 && o.shut & SHUT_RD_BIT == 0 && udpany::of(e.ofd).is_none();
+    (e.nonblock, if send { o.sndtimeo } else { o.rcvtimeo }, wake_tag_of(&e), plain)
+}
+
+/// Conservative "could a receive on `fd` succeed now", for a socket
+/// `block_info` called plain UDP: false only when it has no datagram and no
+/// pending ICMP error, i.e. its receive answers EAGAIN. Anything else (and
+/// any lookup failure) answers true, which makes the caller run the real
+/// receive. A shutdown/rebind after `block_info` is not seen here, but it
+/// wakes the socket's tag, and the caller's waker is registered before this
+/// runs, so the next pass runs the real receive.
+pub fn udp_recv_maybe_ready(pid: u32, fd: usize, plain: bool) -> bool {
+    if !plain { return true; }
+    let Some((SockState::InetConnected { socket_handle, sid, .. }, _, _)) = inet_sock_info(pid, fd) else { return true };
+    let mut stack = stack_for(sid);
+    let Some(s) = stack.as_mut() else { return true };
+    let u = s.socket_set.get_mut::<udp::Socket>(socket_handle);
+    u.can_recv() || u.error() != 0
+}
+
+fn wake_tag_of(e: &SockEntry) -> Option<sched::PollTag> {
+    let e = e.clone();
     if e.domain as usize == AF_UNIX && e.sock_type & 0xf == SOCK_DGRAM as u8
         && matches!(e.state, SockState::Unbound { .. } | SockState::UnixListening { .. }) {
         return Some(unixdg::wake_tag(&e));
