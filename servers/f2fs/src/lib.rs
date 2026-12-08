@@ -333,6 +333,8 @@ const S_IFSOCK: u16 = 0o140000;
 /// Open of a device node answers `-(DEVNODE_BASE + (is_blk << 32 | rdev))`;
 /// the VFS finds the driver (see `devnode_open` there).
 const DEVNODE_BASE: i64 = 1 << 40;
+/// Open of a FIFO inode answers `-(FIFO_BASE + ino)`: the VFS serves it from a shared pipe ring.
+const FIFO_BASE: i64 = 1 << 41;
 
 /// Symlink traversals allowed in one path resolution before the walk gives up.
 /// Matches Linux's MAXSYMLINKS and the VFS server's `SYMLINK_MAX_HOPS`; the
@@ -7316,6 +7318,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
             }
+            if fmt == S_IFIFO { return make_reply(-(FIFO_BASE + ino as i64)); }
         }
         if flags & O_TRUNC != 0 {
             // Truncate to zero: free the data blocks, not just the size field.

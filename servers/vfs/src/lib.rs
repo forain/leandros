@@ -3046,6 +3046,9 @@ struct PipeRing {
     /// ([`pipe_reserve`]): free space no other writer may take, so every
     /// byte such a splice consumed from a socket or console has room here.
     reserved:    usize,
+    /// Non-zero while this ring is a named FIFO (key: mount port, inode); 0 for an anonymous pipe.
+    /// Cleared with the last end, so a ring slot reused by pipe(2) never answers a FIFO open.
+    fifo:        u64,
 }
 
 impl PipeRing {
@@ -3056,6 +3059,7 @@ impl PipeRing {
             readers: 0, writers: 0,
             seq: 0,
             reserved: 0,
+            fifo: 0,
         }
     }
 
@@ -3168,6 +3172,7 @@ fn pipe_drop_ref(ring: usize, is_write: bool) {
             rings[ring].read_pos  = 0;
             rings[ring].write_pos = 0;
             rings[ring].count     = 0;
+            rings[ring].fifo      = 0;
             // The buffer goes with the last end; a new pipe allocates its own.
             rings[ring].buf       = alloc::vec::Vec::new();
         }
@@ -10743,6 +10748,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
                     let reply = call_port(port, proxy);
                     let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+                    if file_id_raw <= -FIFO_BASE {
+                        match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                            Ok(k) => { found = Some(k); }
+                            Err(e) => return err_reply(e),
+                        }
+                    } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
                         return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
@@ -10751,6 +10762,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                         return make_reply(file_id_raw);
                     }
                     found = Some(VnodeKind::MountedFile { port, file_id: file_id_raw as u32 });
+                    }
                 }
             }
             match found { Some(v) => v, None => return err_reply(-2) }
@@ -10766,6 +10778,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
             let reply = call_port(port, proxy);
             let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+            if file_id_raw <= -FIFO_BASE {
+                match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                    Ok(k) => k,
+                    Err(e) => return err_reply(e),
+                }
+            } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
                 return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
@@ -10774,6 +10792,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 return make_reply(file_id_raw);
             }
             VnodeKind::MountedFile { port, file_id: file_id_raw as u32 }
+            }
         } else {
             return err_reply(-2);
         }
@@ -10889,6 +10908,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                     let _ = call_port(port, proxy);
                 }
+                // A named FIFO end: `fifo_open` took its reference.
+                VnodeKind::Pipe { ring, is_write } => pipe_drop_ref(ring, is_write),
                 // No fd owns the description (or, for a /proc snapshot, the
                 // ephemeral slot) this open claimed.
                 VnodeKind::TmpFile { idx, ofd, .. } => {
@@ -16250,6 +16271,50 @@ fn open_dev_identity(path: &[u8]) -> Option<(bool, u32, u32)> {
         }
     }
     None
+}
+
+/// A mounted filesystem answers the open of a FIFO inode with `-(FIFO_BASE + ino)` (see `servers/f2fs`):
+/// the VFS then hands out one end of the FIFO's pipe ring, shared by every open of that inode, instead of a
+/// plain-file view (which polled always-ready: runit's runsv spun on its control FIFO). Semantics: a
+/// read-only open never blocks for a writer (reads give EOF until one arrives); a write-only open without a
+/// reader is ENXIO whatever O_NONBLOCK says (no blocking open); O_RDWR is EINVAL (not supported yet).
+const FIFO_BASE: i64 = 1 << 41;
+fn fifo_open(port: u32, ino: u64, flags: u32) -> Result<VnodeKind, i32> {
+    let acc = flags & 3;
+    if acc == 2 { return Err(-22); }
+    let is_write = acc == 1;
+    let key = (1u64 << 63) | ((port as u64) << 32) | (ino & 0xffff_ffff);
+    let mut buf = alloc::vec::Vec::new();
+    if !is_write {
+        if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return Err(-23); }
+        buf.resize(PIPE_RING_SIZE, 0u8);
+    }
+    let mut rings = PIPE_RINGS.lock();
+    let ring = match rings.iter().position(|r| r.fifo == key) {
+        Some(i) => i,
+        None => {
+            if is_write { return Err(-6); } // ENXIO: nobody reads it
+            let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
+            let i = match found {
+                Some(i) => i,
+                None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
+                    rings.push(PipeRing::new());
+                    rings.len() - 1
+                }
+                None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
+            };
+            rings[i].buf = buf;
+            rings[i].fifo = key;
+            i
+        }
+    };
+    if is_write {
+        if rings[ring].readers == 0 { return Err(-6); }
+        rings[ring].writers += 1;
+    } else {
+        rings[ring].readers += 1;
+    }
+    Ok(VnodeKind::Pipe { ring, is_write })
 }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
