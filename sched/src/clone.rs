@@ -217,7 +217,10 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         };
         let stack_size = super::KERNEL_STACK_SIZE;
         let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
+        // Only the top page (the UserFrame and the first kernel frames) starts
+        // zeroed: zeroing all of the 128 KiB stack was ~10k cycles per fork, and
+        // nothing reads a kernel stack's untouched depth.
+        unsafe { (stack_base_virt as *mut u8).add(stack_size - 4096).write_bytes(0, 4096); }
         super::arm_kernel_stack(stack_base_phys);
 
         // ── Step 2: allocate child page-table root ────────────────────────────
@@ -412,15 +415,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // ── Step 6: gather parent credentials ────────────────────────────────
         let mut rlimits = crate::task::RLIMIT_DEFAULTS;
         let mut affinity = 0u64;
-        let pmm = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mm_userns.id()).unwrap_or(0);
-        let (caps, puser) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.caps, t.userns.id())).unwrap_or((crate::caps::ROOT_CAPS, 0));
-        let (oom_adj, persona) = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| (t.oom_score_adj, t.persona)).unwrap_or((0, 0));
-        let (pnet, pipc) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.netns.id(), t.ipcns.id())).unwrap_or((0, 0));
-        let pmnt = { let m = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mntns.id()).unwrap_or(0);
-                     if opts.mntns != 0 { opts.mntns } else { m } };
-        let putsns = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.utsns.id()).unwrap_or(0);
+        // One run-queue hold for all the inherited ids (this used to be nine).
+        let (pmm, caps, puser, oom_adj, persona, pnet, pipc, pmnt, putsns) = {
+            let rq = super::RUN_QUEUE.lock();
+            match rq.find_pid(parent_pid) {
+                Some(t) => (t.mm_userns.id(), t.caps, t.userns.id(), t.oom_score_adj, t.persona,
+                            t.netns.id(), t.ipcns.id(), t.mntns.id(), t.utsns.id()),
+                None => (0, crate::caps::ROOT_CAPS, 0, 0, 0, 0, 0, 0, 0),
+            }
+        };
+        let pmnt = if opts.mntns != 0 { opts.mntns } else { pmnt };
         let putsns = if opts.utsns != 0 { opts.utsns } else { putsns };
         let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
@@ -721,7 +725,10 @@ pub fn clone_thread(
         };
         let stack_size = super::KERNEL_STACK_SIZE;
         let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
+        // Only the top page (the UserFrame and the first kernel frames) starts
+        // zeroed: zeroing all of the 128 KiB stack was ~10k cycles per fork, and
+        // nothing reads a kernel stack's untouched depth.
+        unsafe { (stack_base_virt as *mut u8).add(stack_size - 4096).write_bytes(0, 4096); }
         super::arm_kernel_stack(stack_base_phys);
 
         // ── Copy parent's UserFrame to top of child kernel stack ──────────────
