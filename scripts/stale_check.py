@@ -10,6 +10,7 @@ for the manifest, both stop). Host test: scripts/stale_check_test.py.
 """
 import os
 import re
+import sys
 
 _PATH_DEP = re.compile(r'path\s*=\s*"([^"]+)"')
 
@@ -67,8 +68,23 @@ def _newest(root, seen):
     return best
 
 
+def _sysroot_stale(binpath):
+    """musl binary whose target dir was not stamped with the current sysroot hash."""
+    if os.environ.get("LEANDROS_STALE_NO_SYSROOT") == "1":
+        return None
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "toolchain"))
+    try:
+        import sysroot_guard
+    except ImportError:
+        return None
+    return sysroot_guard.stale(binpath)
+
+
 def stale(binpath):
     """None when fine (or not a crate binary), else a message."""
+    m = _sysroot_stale(binpath)
+    if m:
+        return m
     root = crate_root(binpath)
     if root is None or not os.path.exists(binpath):
         return None

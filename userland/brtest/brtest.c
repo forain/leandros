@@ -2715,6 +2715,48 @@ static int want(const char *name) {
         if ((p == g_only || p[-1] == ',') && (p[l] == 0 || p[l] == ',')) return 1;
     return 0;
 }
+/* A listener owned by a process (and inherited by forked children, one of them in a
+ * new netns, killed or not) must be released when the owner exits (lane brtcpflow). */
+static int lk_bindable(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    int r = bind(fd, (struct sockaddr *)&a, sizeof a);
+    close(fd);
+    return r == 0;
+}
+static void lk_variant(const char *name, int port, int child, int newns, int kill_it) {
+    char msg[160];
+    pid_t p = fork();
+    if (p == 0) {
+        int hl = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in ha = { .sin_family = AF_INET, .sin_port = htons(port) };
+        if (bind(hl, (struct sockaddr *)&ha, sizeof ha) || listen(hl, 4)) _exit(80);
+        if (child) {
+            int pp[2]; if (pipe(pp)) _exit(81);
+            pid_t c = fork();
+            if (c == 0) {
+                if (newns && unshare(CLONE_NEWNET)) _exit(90);
+                char ch = 'r'; write(pp[1], &ch, 1);
+                sleep(kill_it ? 30 : 0);
+                _exit(0);
+            }
+            char ch; if (read(pp[0], &ch, 1) != 1) _exit(82);
+            if (kill_it) kill(c, SIGKILL);
+            waitpid(c, NULL, 0);
+        }
+        _exit(0); /* the listener closes only by process exit */
+    }
+    waitpid(p, NULL, 0);
+    usleep(200000);
+    snprintf(msg, sizeof msg, "%s: listener port %d is bindable after its owner exited", name, port);
+    CHECK(msg, lk_bindable(port));
+}
+static void listener_leak(void) {
+    lk_variant("listener_leak_plain", 7791, 0, 0, 0);
+    lk_variant("listener_leak_child", 7792, 1, 0, 0);
+    lk_variant("listener_leak_childns", 7793, 1, 1, 0);
+    lk_variant("listener_leak_childns_killed", 7794, 1, 1, 1);
+}
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") && i + 1 < argc) g_http = argv[++i];
@@ -2781,6 +2823,7 @@ int main(int argc, char **argv) {
     if (want("hostlisten_not_in_ns")) hostlisten_not_in_ns();
     if (want("stale_stack")) stale_stack();
     if (want("stale_race")) stale_race();
+    if (want("listener_leak")) listener_leak();
     printf("brtest: %d passed, %d failed\n", npass, nfail);
     return nfail ? 1 : 0;
 }

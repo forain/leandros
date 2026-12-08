@@ -310,6 +310,35 @@ static int tcp_frame(unsigned char *f, int sport, int dport, uint32_t seq, uint3
     return 14 + 20 + tl;
 }
 
+
+/* pasta-style SYN-ACK: MSS 4096, NOP, WS 0 (data offset 7), no payload. */
+static int tcp_synack_opts(unsigned char *f, int sport, int dport, uint32_t seq, uint32_t ack)
+{
+    int n = tcp_frame(f, sport, dport, seq, ack, 0x12, NULL, 0);
+    unsigned char *ip = f + 14, *t = ip + 20;
+    static const unsigned char opt[8] = { 2, 4, 0x10, 0x00, 1, 3, 3, 0 };
+    memcpy(t + 20, opt, 8);
+    t[12] = 7 << 4;
+    int tl = 28;
+    ip[2] = (20 + tl) >> 8; ip[3] = (20 + tl) & 0xff; ip[10] = ip[11] = 0;
+    uint16_t c = csum16(ip, 20); ip[10] = c >> 8; ip[11] = c & 0xff;
+    t[16] = t[17] = 0;
+    c = tcp_csum(P_IP, T_IP, t, tl); t[16] = c >> 8; t[17] = c & 0xff;
+    return n + 8;
+}
+
+static int set_mtu(const char *ifn, int mtu)
+{
+    struct ifreq r;
+    int s = socket(AF_INET, SOCK_DGRAM, 0), rc;
+    memset(&r, 0, sizeof r);
+    strncpy(r.ifr_name, ifn, IFNAMSIZ - 1);
+    r.ifr_mtu = mtu;
+    rc = ioctl(s, SIOCSIFMTU, &r);
+    close(s);
+    return rc;
+}
+
 /* Next TCP frame the ns sends (ARP requests for the peer are answered on
  * the way). Returns the frame length or -1 on timeout. */
 static int next_tcp(int fd, unsigned char *b, int ms)
@@ -411,6 +440,29 @@ static int tcp_cases(void)
         char rb[16]; struct pollfd pr = { a, POLLIN, 0 };
         int g = poll(&pr, 1, 3000) == 1 ? read(a, rb, sizeof rb) : -1;
         CHECK("tcp_in_recv", g == 4 && memcmp(rb, "ping", 4) == 0);
+    }
+    /* tcp_pasta: MTU 65520 as pasta sets it, SYN-ACK with MSS 4096 + WS 0 options */
+    CHECK("tcp_pasta_mtu", set_mtu(name, 65520) == 0);
+    {
+        int s2 = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(s2, F_SETFL, O_NONBLOCK);
+        struct sockaddr_in p2 = { .sin_family = AF_INET, .sin_port = htons(8099) };
+        memcpy(&p2.sin_addr, P_IP, 4);
+        while (rd_timeout(fd, b, sizeof b, 50) > 0) ;
+        connect(s2, (struct sockaddr *)&p2, sizeof p2);
+        n = next_tcp(fd, b, 3000);
+        int ok = n > 0 && TFLAGS(b) == 0x02;
+        CHECK("tcp_pasta_syn_frame", ok);
+        if (ok) {
+            uint32_t i3 = TSEQ(b);
+            n = tcp_synack_opts(f, 8099, TSPORT(b), 7000, i3 + 1);
+            write(fd, f, n);
+            struct pollfd p3 = { s2, POLLOUT, 0 };
+            int e3 = -1; socklen_t l3 = sizeof e3;
+            CHECK("tcp_pasta_established", poll(&p3, 1, 3000) == 1 && (p3.revents & POLLOUT) &&
+                  getsockopt(s2, SOL_SOCKET, SO_ERROR, &e3, &l3) == 0 && e3 == 0);
+        }
+        close(s2);
     }
     close(a); close(l); close(fd);
     printf("tcp_cases: %d passed, %d failed\n", npass, nfail);

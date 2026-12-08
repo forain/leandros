@@ -1240,6 +1240,11 @@ _tc_arches="aarch64 x86_64"; [[ "$ARCH" == "both" ]] || _tc_arches="$ARCH"
 for _tc_arch in $_tc_arches; do
     ./scripts/toolchain/mk-sysroot.sh "$_tc_arch" || { echo "❌ musl toolchain setup failed for $_tc_arch" >&2; exit 1; }
 done
+# Cargo does not fingerprint libc.a/crt*.o/the linker wrappers: a changed sysroot leaves old musl
+# binaries "Fresh". Drop the target/<triple> dirs whose stamp differs (scripts/toolchain/sysroot_guard.py).
+for _tc_arch in aarch64 x86_64; do
+    python3 -I ./scripts/toolchain/sysroot_guard.py wipe "$_tc_arch" "$ROOT_DIR" || { echo "❌ sysroot guard failed for $_tc_arch" >&2; exit 1; }
+done
 
 # --- per-phase timing; BUILD_JOBS>1 runs the independent per-arch builds concurrently (see par_run) ---
 BUILD_T0=$SECONDS
@@ -1356,6 +1361,8 @@ for arch in "${ARCHS[@]}"; do
     phase create_disk_image create_disk_image "$arch" "$LIMINE_DIR"
     [[ "${KMOD_ONLY:-}" == "1" ]] && continue
     echo "💾 Creating populated F2FS images for $arch..."
+    # target dirs created by this build carry no stamp yet: they were linked with the current sysroot
+    python3 -I ./scripts/toolchain/sysroot_guard.py stamp "$arch" "$ROOT_DIR" || exit 1
     phase mkfs_f2fs_populated python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a
     # build. Created when missing (8 GiB sparse), replaced once when it is an

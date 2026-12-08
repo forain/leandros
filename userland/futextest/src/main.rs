@@ -1324,6 +1324,82 @@ fn futex_lost_wake_stress() -> bool {
     report("futex_lost_wake_stress", fail.is_empty(), fail.join("; "))
 }
 
+// ── Contended shm lock, as libpod_lock does it ───────────────────────────────
+
+/// N processes map the SAME /dev/shm file at DIFFERENT addresses and contend
+/// on one process-shared robust mutex guarding a non-atomic counter (lane
+/// shmlock). `kill_holder` SIGKILLs one holder mid-critical-section: the next
+/// locker must see EOWNERDEAD, and no increment may be lost otherwise.
+fn shm_lock_contend(name: &str, kill_holder: bool) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const N: usize = 4;
+    const ITERS: u32 = 1500;
+    let path = format!("/dev/shm/futextest_shmlock_{}", unsafe { geteuid() });
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+        .open(&path).expect("open shm file");
+    let fd = f.as_raw_fd();
+    unsafe { ftruncate(fd, 4096); }
+    let init = map_at(0, fd);
+    let m = init as *mut Mutex;
+    let mut a = MutexAttr(0);
+    unsafe {
+        pthread_mutexattr_init(&mut a);
+        pthread_mutexattr_setpshared(&mut a, 1);
+        pthread_mutexattr_setrobust(&mut a, 1);
+        pthread_mutex_init(m, &a);
+    }
+    let counter_off = 128usize;
+    let mut pids = Vec::new();
+    for i in 0..N {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            // A distinct address per process (hint), plus a distinct anon pad.
+            let base = map_at(0x40_0000_0000usize + i * 0x10_0000_0000, fd);
+            let pad = map(4096 * (i + 1), MAP_PRIVATE | MAP_ANON, -1);
+            let _ = pad;
+            let m = base as *mut Mutex;
+            let c = unsafe { base.add(counter_off) } as *mut u32;
+            let mut dead_seen = 0;
+            for n in 0..ITERS {
+                let r = unsafe { pthread_mutex_timedlock(m, &realtime_plus(20000)) };
+                if r == EOWNERDEAD { unsafe { pthread_mutex_consistent(m); } dead_seen += 1; }
+                else if r != 0 { unsafe { _exit(100 + (r & 0x1f)); } } // timeout = hang/lost wake
+                unsafe {
+                    let v = core::ptr::read_volatile(c);
+                    if kill_holder && i == 0 && n == 200 { loop { thread::sleep(Duration::from_secs(10)); } }
+                    if n % 64 == 0 { thread::yield_now(); }
+                    core::ptr::write_volatile(c, v + 1);
+                    pthread_mutex_unlock(m);
+                }
+            }
+            unsafe { _exit(if dead_seen > 255 { 255 } else { 0 }); }
+        }
+        pids.push(pid);
+    }
+    if kill_holder {
+        thread::sleep(Duration::from_millis(500));
+        unsafe { kill(pids[0], SIGKILL); }
+    }
+    let mut bad = Vec::new();
+    for (i, pid) in pids.iter().enumerate() {
+        let st = wait_child(*pid);
+        let expect = if kill_holder && i == 0 { 128 + SIGKILL } else { 0 };
+        if st != expect { bad.push(format!("p{} st={}", i, st)); }
+    }
+    let total = unsafe { core::ptr::read_volatile(init.add(counter_off) as *const u32) };
+    let want = if kill_holder { (N as u32 - 1) * ITERS + 200 } else { N as u32 * ITERS };
+    unsafe { munmap(init, 4096); }
+    let _ = std::fs::remove_file(&path);
+    report(name, bad.is_empty() && total == want,
+           format!("counter={} want={} bad={:?}", total, want, bad))
+}
+
+fn map_at(hint: usize, fd: i32) -> *mut u8 {
+    let p = unsafe { mmap(hint as *mut u8, 4096, PROT_RW, MAP_SHARED, fd, 0) };
+    if p as isize == -1 { panic!("mmap failed: errno {}", errno()); }
+    p
+}
+
 fn main() {
     let only = std::env::args().nth(1);
     let tests: &[(&str, fn() -> bool)] = &[
@@ -1351,6 +1427,8 @@ fn main() {
         ("pi_handoff", pi_handoff),
         ("pi_dead_owner", pi_dead_owner),
         ("realtime_restart", realtime_restart),
+        ("shm_lock_contend", || shm_lock_contend("shm_lock_contend", false)),
+        ("shm_lock_contend_killed", || shm_lock_contend("shm_lock_contend_killed", true)),
     ];
     let mut failures = 0;
     if only.as_deref() == Some("poll_lost_wake_proof") {
