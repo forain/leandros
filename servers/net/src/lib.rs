@@ -1399,7 +1399,7 @@ const BIND_PORT_LOCK: u8 = 2;
 /// "fragmentation needed" / ICMPv6 "packet too big" taught the cache (scoped
 /// to the stack, hence the network namespace), if smaller.
 fn path_mtu_ip(sid: Sid, d: IpAddress) -> u32 {
-    let link: u32 = if sid == iface::LO { 65536 } else {
+    let link: u32 = if iface::is_lo0(sid) { 65536 } else {
         // A namespace's own loopback (a dynamic sid) is as big as lo.
         match vif::VIFS.lock().get(sid as usize).and_then(|x| x.as_ref()) {
             Some(x) if matches!(x.kind, vif::VifKind::Lo) => x.mtu as u32,
@@ -1407,14 +1407,14 @@ fn path_mtu_ip(sid: Sid, d: IpAddress) -> u32 {
         }
     };
     // An RA's MTU option (ip6::ra_mtu) caps the IPv6 MTU of that NIC.
-    let link = match d { IpAddress::Ipv6(_) if sid != iface::LO => ip6::ra_mtu(sid).map_or(link, |m| link.min(m)), _ => link };
+    let link = match d { IpAddress::Ipv6(_) if !iface::is_lo0(sid) => ip6::ra_mtu(sid).map_or(link, |m| link.min(m)), _ => link };
     let now = sched::monotonic_ns() / 1_000_000;
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
     let key = match d {
         IpAddress::Ipv4(a) => smoltcp::pmtu::v4(a.0),
         IpAddress::Ipv6(a) => a.0,
     };
-    match smoltcp::pmtu::lookup(sid as u16, key, now) {
+    match smoltcp::pmtu::lookup(if iface::is_lo0(sid) { LO as u16 } else { sid as u16 }, key, now) {
         Some(m) => link.min(m as u32),
         None => link,
     }
