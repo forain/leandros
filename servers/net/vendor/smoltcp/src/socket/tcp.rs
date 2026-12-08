@@ -13,6 +13,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering as AtomicOrder
 /// retransmits, duplicate ACKs received.
 pub static RECOVERY_STATS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 fn stat(i: usize) { RECOVERY_STATS[i].fetch_add(1, AtomicOrdering::Relaxed); }
+/// LEANDROS: `tcp.sack=` boot knob (A/B and escape hatch). 0 = no SACK at all
+/// (no sackOK in our SYN, no SACK blocks), 1 = offer sackOK on active opens but
+/// send SACK blocks only on passive ones (the behaviour before active-open SACK
+/// was recorded), 2 = full SACK (default).
+pub static SACK_MODE: AtomicU8 = AtomicU8::new(2);
+fn sack_mode() -> u8 { SACK_MODE.load(AtomicOrdering::Relaxed) }
 /// LEANDROS: congestion-control knobs, set once by netd from the kernel
 /// command line: `tcp.cc=none|reno|cubic` (0/1/2, default 2), `tcp.iw` (segments),
 /// `tcp.rto_min_ms`.
@@ -2250,7 +2256,7 @@ impl<'a> Socket<'a> {
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
-                self.remote_has_sack = repr.sack_permitted;
+                self.remote_has_sack = repr.sack_permitted && sack_mode() != 0;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
@@ -2295,7 +2301,7 @@ impl<'a> Socket<'a> {
                 // offered sackOK in its SYN and then never sent a SACK block:
                 // a sender facing a burst of losses could repair one hole per
                 // RTO (lane shapedl: 0.6 Mbit/s on a 20 Mbit/s lossy link).
-                self.remote_has_sack = repr.sack_permitted;
+                self.remote_has_sack = repr.sack_permitted && sack_mode() == 2;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
@@ -2887,7 +2893,7 @@ impl<'a> Socket<'a> {
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
-                    repr.sack_permitted = true;
+                    repr.sack_permitted = sack_mode() != 0;
                 } else {
                     repr.sack_permitted = self.remote_has_sack;
                     repr.window_scale = self.remote_win_scale.map(|_| self.remote_win_shift);
