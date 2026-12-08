@@ -15,6 +15,8 @@ pub mod rxpolicy;
 pub mod dhcp6time;
 #[path = "../../src/latestack.rs"]
 pub mod latestack;
+#[path = "../../src/lotap.rs"]
+pub(crate) mod lotap;
 #[path = "../../src/sockfree.rs"]
 pub(crate) mod sockfree;
 
@@ -26,6 +28,8 @@ mod latestack_tests;
 mod dhcp6time_tests;
 #[cfg(test)]
 mod sockpin_tests;
+#[cfg(test)]
+mod lotap_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

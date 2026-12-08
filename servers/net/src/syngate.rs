@@ -81,6 +81,8 @@ impl<'a> smoltcp::phy::TxToken for LoopTx<'a> {
         // smoltcp's emit writes the whole frame: no zeroing.
         let mut buf = frame_pool::take(len);
         let r = f(&mut buf);
+        sched::prof::nadd(10, 1);
+        sched::prof::nadd(11, len as u64);
         self.queue.push_back(buf);
         r
     }
