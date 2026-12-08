@@ -410,6 +410,22 @@ impl<'a> SocketSet<'a> {
         if let (Some(p), Some(q)) = (x[lo].inner.as_mut(), y[0].inner.as_mut()) {
             core::mem::swap(&mut p.socket, &mut q.socket);
         }
+        // Re-file the per-kind lists when the two sockets differ in kind.
+        let (ki, kj) = (
+            self.sockets[i].inner.as_ref().and_then(|x| kind_of(&x.socket)),
+            self.sockets[j].inner.as_ref().and_then(|x| kind_of(&x.socket)),
+        );
+        if ki.map(|k| k as usize) != kj.map(|k| k as usize) {
+            // After the swap slot i holds what j held (kind ki) and vice versa.
+            if let Some(k) = kj {
+                self.kinds[k as usize].retain(|&x| x != i as u32);
+                self.kinds[k as usize].push(j as u32);
+            }
+            if let Some(k) = ki {
+                self.kinds[k as usize].retain(|&x| x != j as u32);
+                self.kinds[k as usize].push(i as u32);
+            }
+        }
     }
 
     /// Iterate the live sockets of one type, mutably, with their slot index.
