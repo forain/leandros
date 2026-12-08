@@ -618,6 +618,12 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
+        // LEANDROS: an address/route/neighbor change or a packet handed to a
+        // socket since the last poll: poll now, do not wait for an old timer.
+        if self.seen_epoch != self.inner.epoch || !self.inner.hits.is_empty() {
+            return Some(Instant::from_millis(0));
+        }
+
         let inner = &mut self.inner;
 
         // LEANDROS: the earliest timer, and the sockets marked since the last
