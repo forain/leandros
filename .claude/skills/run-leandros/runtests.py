@@ -223,7 +223,7 @@ E2FS_CHECK = (
 SVC_CHECK = (
     "__f=0; D=/etc/service; t() { eval \"$2\" >/dev/null 2>&1 && echo \"svc: $1: PASS\" || { echo \"svc: $1: FAIL\"; __f=1; }; }; "
     "wup() { __i=0; while [ $__i -lt $2 ]; do sv status $D/$1 2>/dev/null | grep -q '^run:' && return 0; sleep 1; __i=$((__i+1)); done; return 1; }; "
-    "t runsvdir 'pidof runsvdir'; "
+    "t runsvdir 'grep -lx runsvdir /proc/[0-9]*/comm'; "
     "t sshd_up 'wup sshd 20'; "
     "old=$(cat $D/sshd/supervise/pid 2>/dev/null); "
     "t sshd_pid 'test -n \"$old\" && test -d /proc/$old'; "
@@ -232,12 +232,12 @@ SVC_CHECK = (
     "if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ] && [ -d /proc/$new ]; then __r=1; break; fi; done; "
     "t sshd_restart_within_6s 'test $__r = 1'; echo \"svc: sshd restarted after ${__i}s (pid $old -> $new)\"; "
     "t sshd_listening 'wup sshd 5'; "
-    "rm -rf $D/svctest-flap; rm -f /tmp/svctest.starts; mkdir -p $D/svctest-flap; "
-    "printf '#!/bin/sh\\necho x >> /tmp/svctest.starts\\nexit 1\\n' > $D/svctest-flap/run; chmod 755 $D/svctest-flap/run; "
-    "__i=0; while [ $__i -lt 12 ] && [ ! -s /tmp/svctest.starts ]; do sleep 1; __i=$((__i+1)); done; "
-    "t flap_started 'test -s /tmp/svctest.starts'; sleep 10; n=$(wc -l < /tmp/svctest.starts 2>/dev/null); echo \"svc: crash loop: $n starts in ~10 s\"; "
+    "rm -rf $D/svctest-flap; rm -f $D/svctest-flap/starts; mkdir -p $D/svctest-flap; "
+    "printf '#!/bin/sh\\necho x >> /etc/service/svctest-flap/starts\\nexit 1\\n' > $D/svctest-flap/run; chmod 755 $D/svctest-flap/run; "
+    "__i=0; while [ $__i -lt 12 ] && [ ! -s $D/svctest-flap/starts ]; do sleep 1; __i=$((__i+1)); done; "
+    "t flap_started 'test -s $D/svctest-flap/starts'; sleep 10; n=$(wc -l < $D/svctest-flap/starts 2>/dev/null); echo \"svc: crash loop: $n starts in ~10 s\"; "
     "t flap_restarted 'test ${n:-0} -ge 3'; t flap_rate_limited 'test ${n:-0} -le 14'; "
-    "sv force-exit $D/svctest-flap >/dev/null 2>&1; rm -rf $D/svctest-flap /tmp/svctest.starts; "
+    "sv force-exit $D/svctest-flap >/dev/null 2>&1; rm -rf $D/svctest-flap $D/svctest-flap/starts; "
     "test $__f = 0"
 )
 
