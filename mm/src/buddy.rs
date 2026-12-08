@@ -143,6 +143,14 @@ pub fn track_set(phys: usize, on: bool) {
     if on { w.fetch_or(1u64 << (pfn % 64), Ordering::AcqRel); }
     else { w.fetch_and(!(1u64 << (pfn % 64)), Ordering::AcqRel); }
 }
+/// True if the track bit of `phys` is definitely set (false when no bitmap covers it).
+pub fn track_is_set(phys: usize) -> bool {
+    let base = TRACK_PTR.load(Ordering::Relaxed);
+    if base == 0 || !covered(phys) { return false; }
+    let pfn = phys / PAGE_SIZE;
+    let w = unsafe { &*((base + (pfn / 64) * 8) as *const AtomicU64) };
+    w.load(Ordering::Acquire) & (1u64 << (pfn % 64)) != 0
+}
 /// True if `phys` MAY be tracked (set bit, or no bitmap covers it).
 #[inline]
 pub fn track_maybe(phys: usize) -> bool {
@@ -1011,6 +1019,12 @@ pub fn pcp_drain_all() {
 pub fn free(addr: usize, order: usize) {
     let loc = core::panic::Location::caller();
     if order >= MAX_ORDER { report_bad_free(addr, order, b"order", loc); return; }
+    // A frame handed back to the allocator is no longer shared and no longer pinned: whoever
+    // freed it dropped the last reference first (`pageref::unref_or_free`/`unpin`), which clears
+    // the track bit. A set bit means a still-shared (or pinned, i.e. DMA-writable) frame is being
+    // reused.
+    debug_assert!(!(0..1usize << order).any(|i| track_is_set(addr + i * PAGE_SIZE)), "buddy::free of a pageref-tracked frame");
+    debug_assert!(!crate::pageref::any_pinned(addr, PAGE_SIZE << order), "buddy::free of a pinned frame");
     if CHECKS {
         let size = PAGE_SIZE << order;
         let end = PHYS_END.load(Ordering::Relaxed);

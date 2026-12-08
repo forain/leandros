@@ -41,6 +41,15 @@ pub trait BlockDevice: Send + Sync {
     fn submit_batch(&self, reqs: &mut [BlkReq<'_>]) -> alloc::vec::Vec<Result<(), BlkErr>> {
         reqs.iter_mut().map(|r| if r.write { self.write_sectors(r.lba, r.buf) } else { self.read_sectors(r.lba, r.buf) }).collect()
     }
+    /// Zero-copy transfer straight to/from pinned 4096-byte pages (`pages` holds their physical
+    /// addresses, `pages.len() * 4096` bytes from `lba`). `None`: this device cannot (bounce
+    /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
+    /// may still be a DMA target then, so the caller must not release them.
+    fn rw_pages(&self, _write: bool, _lba: u64, _pages: &[u64]) -> Option<Result<(), BlkErr>> { None }
+    /// Count of resets that confirmed the controller stopped (CC.EN = 0, RDY clear). A zero-copy
+    /// request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the value read
+    /// before it was submitted. Devices without such a reset never advance it (pages stay pinned).
+    fn dma_epoch(&self) -> u64 { 0 }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
     /// COMPLETED (its `write_sectors` returned) before `flush` was called is
@@ -116,6 +125,9 @@ pub enum BlkErr {
     Full,
     /// The device is read-only (`BlockDevice::read_only`).
     ReadOnly,
+    /// A zero-copy request timed out with no completion and the controller was not confirmed
+    /// disabled since: the device may still DMA into the caller's pages (`BlockDevice::dma_epoch`).
+    Hung,
 }
 
 /// Longest registry name (`sdz15` and `mmcblk0p15` fit).

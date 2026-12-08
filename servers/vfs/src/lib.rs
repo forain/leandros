@@ -8636,7 +8636,10 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         // frames held by live `mm::shmem` objects.
         p = write_lit(buf, p, b" kB\nShmem:          ");
         p = write_u32(buf, p, (mm::shmem::pages() * 4) as u32);
-        p = write_lit(buf, p, b" kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");
+        // Frames held by DMA/hypervisor pins (`pin_user_page`), in pages (diagnostic: blkzctest).
+        p = write_lit(buf, p, b" kB\nPinnedPages:    ");
+        p = write_u32(buf, p, mm::pageref::pinned_total() as u32);
+        p = write_lit(buf, p, b"\nSwapTotal:      0 kB\nSwapFree:       0 kB\n");
         return Some(p);
     }
 

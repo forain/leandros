@@ -459,6 +459,22 @@ pub(crate) unsafe fn own_redistributor() -> Option<usize> {
 #[cfg(any(feature = "rpi5", feature = "raspi4b"))]
 pub(crate) unsafe fn own_redistributor() -> Option<usize> { None }
 
+/// Redistributor frame (virtual base, GICR_TYPER) whose affinity matches `mpidr`, for CPUs other
+/// than the caller (the ITS enables LPIs on a target CPU's redistributor from the requesting CPU).
+#[cfg(not(any(feature = "rpi5", feature = "raspi4b")))]
+pub(crate) unsafe fn redistributor_of(mpidr: u64) -> Option<(usize, u64)> {
+    let want = mpidr_to_typer_affinity(mpidr);
+    for i in 0..gicr_frames() {
+        let Some(rd) = gicr_virt(i) else { break; };
+        let typer = gicr_r64(rd, GICR_TYPER);
+        if (typer >> 32) as u32 == want { return Some((rd, typer)); }
+        if typer & (1 << 4) != 0 { break; }
+    }
+    None
+}
+#[cfg(any(feature = "rpi5", feature = "raspi4b"))]
+pub(crate) unsafe fn redistributor_of(_mpidr: u64) -> Option<(usize, u64)> { None }
+
 /// GICv3 per-CPU bring-up: wake this CPU's redistributor, enable its PPI 27 and
 /// SGI 1 there, then switch on the system-register CPU interface. Run by the
 /// BSP from `init` and by every AP from `init_cpu_interface`.

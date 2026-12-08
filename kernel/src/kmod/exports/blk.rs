@@ -31,6 +31,7 @@ fn err(r: i32) -> Result<(), BlkErr> {
         -34 => Err(BlkErr::OutOfRange),
         -22 => Err(BlkErr::BadBuffer),
         -19 => Err(BlkErr::NoDevice),
+        -110 => Err(BlkErr::Hung),
         _ => Err(BlkErr::Io),
     }
 }
@@ -57,6 +58,13 @@ impl BlockDevice for ModDisk {
     fn try_write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlkErr> {
         self.io(self.ops.try_write.unwrap_or(self.ops.write), lba, buf.as_ptr() as *mut u8, buf.len())
     }
+    fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<Result<(), BlkErr>> {
+        let f = self.ops.rw_pages?;
+        match self.up(|| f(self.ctx, write as u32, lba, pages.as_ptr(), pages.len() as u32)) {
+            kmod_abi::KBLK_NOZC => None,
+            r => Some(err(r)),
+        }
+    }
     fn flush(&self) -> Result<(), BlkErr> { err(self.up(|| (self.ops.flush)(self.ctx))) }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { self.class }
@@ -68,8 +76,18 @@ impl BlockDevice for ModDisk {
 #[no_mangle]
 pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *const KBlkOps, ctx: usize) -> i64 {
     if desc.is_null() || ops.is_null() { return -22; }
-    let (d, o) = unsafe { (*desc, *ops) };
-    if (d.size as usize) < core::mem::size_of::<KBlkDesc>() || (o.size as usize) < core::mem::size_of::<KBlkOps>() { return -22; }
+    let d = unsafe { *desc };
+    if (d.size as usize) < core::mem::size_of::<KBlkDesc>() || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
+    // A table from before `rw_pages` is shorter: read the rest of it only when `size` says it is there.
+    // Copy only the `size` bytes the module's (older, shorter) table has; the fields it lacks are None.
+    let o = {
+        let n = unsafe { (*ops).size as usize }.min(core::mem::size_of::<KBlkOps>());
+        let mut m = core::mem::MaybeUninit::<KBlkOps>::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(ops as *const u8, m.as_mut_ptr() as *mut u8, n); }
+        // All-zero is a valid `None` for every optional field; the required fn pointers lie within
+        // the V0 prefix checked above.
+        unsafe { m.assume_init() }
+    };
     let Some(class) = leak_str(&d.class) else { return -22 };
     let owner = crate::kmod::gate::owner(owner);
     let Some(gate) = crate::kmod::gate::get(owner) else {

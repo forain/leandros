@@ -1405,7 +1405,7 @@ impl AddressSpace {
             // cow::COW_LOCK's doc comment.
             let t_promo = crate::paging::tlbstat::now_ns();
             let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
-            let refcount = crate::pageref::get(lazy_phys);
+            let refcount = crate::pageref::sharers(lazy_phys);
             if refcount <= 1 {
                 // Sole remaining owner: same frame, read-only → writable. A
                 // permission upgrade needs no break-before-make and no remote
@@ -1793,7 +1793,7 @@ impl AddressSpace {
             .map_or(false, |r| {
                 let phys = r.lazy_pages.get((va - r.start) / PAGE_SIZE).copied().unwrap_or(0);
                 r.lazy && is_file_backed(r.file_cap) && !r.flags.contains(PageFlags::WRITABLE)
-                    && phys != 0 && crate::pageref::get(phys) > 1
+                    && phys != 0 && crate::pageref::sharers(phys) > 1
             })
     }
 
@@ -1912,7 +1912,7 @@ impl AddressSpace {
                 // Refcount 1 cannot rise under us: only a fork of an address
                 // space mapping this frame could raise it, and the only such
                 // space is this one, whose busy lock the caller holds.
-                phys != 0 && crate::pageref::get(phys) > 1
+                phys != 0 && crate::pageref::sharers(phys) > 1
             }
             _ => false,
         };
@@ -2606,7 +2606,7 @@ impl AddressSpace {
                 // A frame still shared copy-on-write stays read-only; a
                 // clean file page too (`install_flags`).
                 let mut f = r.install_flags(i, r.flags);
-                if r.cow && crate::pageref::get(phys) > 1 { f = f & !PageFlags::WRITABLE; }
+                if r.cow && crate::pageref::sharers(phys) > 1 { f = f & !PageFlags::WRITABLE; }
                 if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost.push(i); }
             }
             // No page table for the destination (out of memory): such a
@@ -2966,7 +2966,7 @@ impl AddressSpace {
                         // records the real target permission, so the CoW
                         // promotion fault handler applies it in full once this
                         // page is no longer shared.
-                        let install = if is_cow && crate::pageref::get(phys) > 1 {
+                        let install = if is_cow && crate::pageref::sharers(phys) > 1 {
                             new_flags & !PageFlags::WRITABLE
                         } else {
                             region.install_flags(i, new_flags)
@@ -3009,18 +3009,46 @@ impl AddressSpace {
     /// (the caller faults it in unlocked, via `sched::prefault_user_page`, and
     /// retries).
     pub fn pin_user_page(&mut self, hva: usize, write: bool) -> Option<usize> {
+        self.pin_user_page_inner(hva, write, false)
+    }
+
+    /// [`pin_user_page`] for a device that only reads (`write == false`) from a frame the process
+    /// may still share copy-on-write: also breaks the sharing of a private anonymous frame, so the
+    /// pin never outlives the sharing (the CVE-2020-29374 class). Not for the hypervisor: breaking
+    /// copy-on-write invalidates stage-2 mappings, which re-enters the memslot fault handler's locks.
+    pub fn pin_user_page_dma(&mut self, hva: usize, write: bool) -> Option<usize> {
+        self.pin_user_page_inner(hva, write, true)
+    }
+
+    fn pin_user_page_inner(&mut self, hva: usize, write: bool, break_cow: bool) -> Option<usize> {
         let hva = hva & !(PAGE_SIZE - 1);
-        {
+        // A private anonymous frame still shared copy-on-write is un-shared before ANY pin, a
+        // device read (write(2)) included: a pin on the shared frame outlives the sharing, and
+        // whichever side then writes first would copy away or scribble over what the device
+        // reads (the CVE-2020-29374 class). Needs a writable VMA to break the sharing.
+        let write = {
             let r = self.find(hva)?;
             if r.file_cap == usize::MAX { return None; }
             if r.prot & PROT_READ == 0 && r.prot & PROT_WRITE == 0 { return None; }
             if write && r.prot & PROT_WRITE == 0 { return None; }
-        }
+            let private_anon = r.file_cap == 0 && r.map_flags & MAP_SHARED == 0 && r.vmo == 0;
+            write || (break_cow && private_anon && r.prot & PROT_WRITE != 0)
+        };
         let missing = if write { self.prefault_range(hva, PAGE_SIZE) }
                       else { self.prefault_range_ro(hva, PAGE_SIZE) };
         if missing.is_some() { return None; }
+        // Under COW_LOCK: a concurrent fork's share decision (clone_as_step)
+        // either sees this pin (and copies for the child) or ran first (and
+        // the write prefault below re-checks the mapping).
+        let _cow_guard = crate::cow::COW_LOCK.lock();
+        // An eager (contiguous buddy block) VMA frees its frames whole at
+        // munmap/exit, never looking at pins: convert it to per-page frames,
+        // whose release goes through the reference counts.
+        if let Some(r) = self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
+            r.make_lazy();
+        }
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
-        crate::pageref::inc(phys);
+        crate::pageref::pin(phys);
         Some(phys)
     }
 
@@ -3028,6 +3056,13 @@ impl AddressSpace {
     /// not a file or device mapping). None: no VMA there.
     pub fn vma_mte_allowed(&self, va: usize) -> Option<bool> {
         self.find(va).map(|r| r.file_cap == 0 || r.vmo != 0)
+    }
+
+    /// True when a device may DMA *into* the frame behind `va` without anybody noticing: an
+    /// anonymous, shared-anonymous or tmpfs/memfd mapping (never a file or device mapping, whose
+    /// pages need dirty tracking). `pin_user_page` already refuses device mappings.
+    pub fn vma_dma_ok(&self, va: usize) -> bool {
+        self.find(va).map_or(false, |r| r.file_cap == 0 || r.vmo != 0)
     }
 
     /// End (exclusive) of the VMA containing `va`.
@@ -3669,5 +3704,22 @@ pub struct CensusCursor {
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the
 /// frame when the pin was the last holder (its mapping already gone).
 pub fn unpin_user_page(phys: usize) {
-    crate::pageref::unref_or_free(phys, 0);
+    // No COW_LOCK: the pin and reference counts live in one PAGE_REFS entry, so a copy-on-write
+    // decision never sees them out of step. Taking it here deadlocked fork: `clone_as_step`
+    // holds COW_LOCK while its range-invalidate notification makes KVM drop its stage-2 pins
+    // (kvmtest forkvm hung with IRQs masked).
+    //
+    // Why that is safe: `pageref::unpin` drops the pin count (e.1) and its reference (e.0) in ONE
+    // PAGE_REFS critical section, and every reader takes the same lock, so no one sees them apart.
+    // - `sharers()` is `e.0 - e.1`: an unpin lowers both, the difference is unchanged, so a CoW
+    //   promotion or a fork share decision gets the same answer before and after it.
+    // - `copy_if_pinned()` (fork) reads `e.1` once under that lock. Seeing the pin means an extra
+    //   private copy for the child (the parent keeps the original), which is always correct. Seeing it
+    //   gone means the DMA/KVM user finished (unpin is called only after that), so sharing the frame
+    //   copy-on-write is correct. A stale "pinned" can never free the frame under the copy: the
+    //   owner's mapping holds its own reference (e.0 >= 2 with the pin), so unpin cannot be the last holder.
+    // - The last-holder free happens after the lock is dropped, as in `unref_or_free`.
+    // `pin()` still runs under COW_LOCK (the share decision must not miss a pin being taken); only the
+    // release is lock-free, and releasing can only make a concurrent decision more conservative.
+    crate::pageref::unpin(phys);
 }

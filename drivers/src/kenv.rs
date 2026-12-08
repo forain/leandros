@@ -86,6 +86,7 @@ pub mod input {
 pub mod ipi {
     extern "C" { fn arch_send_resched_ipi(cpu: usize); }
     pub fn cpu_id() -> usize { unsafe { ::sched::cpu_id() } }
+    pub fn cpu_count() -> usize { ::sched::active_cpu_count() }
     /// Reschedule-IPI every CPU in `mask` except the caller's.
     pub fn kick_cpus(mut mask: u64) {
         let me = cpu_id();

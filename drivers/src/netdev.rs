@@ -539,7 +539,13 @@ impl LinkMon {
     /// Returns true when woken by an event.
     pub fn wait(&self, seen: &mut u64, timeout_ms: u64) -> bool {
         let s = *seen;
+        // The wait queue links a node that lives on this task's kernel stack. A group kill (exit_group
+        // of a sibling) must not reap the task off-CPU while it is parked here: the freed stack would
+        // stay linked and the next notify (nvme_irq -> KWaitQueue::wake_all) would walk garbage, spinning
+        // for ever. Counted like a held sleeping lock the reap is deferred until the (bounded) wait ends.
+        sched::ksync::must_finish_begin();
         let hit = self.wq.wait_event_timeout(|| self.events.load(Ordering::Acquire) != s, timeout_ms * 1_000_000);
+        sched::ksync::must_finish_end();
         *seen = self.events.load(Ordering::Acquire);
         if hit { self.irq_wakes.fetch_add(1, Ordering::Relaxed); } else { self.timer_wakes.fetch_add(1, Ordering::Relaxed); }
         hit
