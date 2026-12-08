@@ -150,6 +150,10 @@ fn unlink_all(clean: bool, name: &str) {
     finish(xl, &base, name, clean);
 }
 
+fn be32_set(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_be_bytes());
+}
+
 fn be64(b: &[u8], o: usize) -> u64 {
     u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
 }
@@ -284,4 +288,109 @@ fn efi_chunks_and_crash_recovery() {
         fo.sync_all().unwrap();
     }
     finish(xl, &base, "efifull", true);
+}
+
+/// A file of `n` one-block extents (every other block of its range): btree format once n is large.
+fn fragmented(xl: &mut XLog<SimDev>, root: u64, name: &[u8], n: u64) -> u64 {
+    let f = create(xl, root, name, 0o100644, 0, 0, None, NOW).unwrap();
+    let mut i = 0;
+    while i < n {
+        let k = (n - i).min(100);
+        let mut tp = xl.trans_alloc(fork_res(xl, f, 4096, k as usize).unwrap()).unwrap();
+        let mut d = Dfops::new();
+        let mut fk = load(xl, &mut tp, f).unwrap();
+        let mut a = Alloc::new(xl, &mut tp);
+        lock_fork_ags(&mut a, f, &fk, &[]).unwrap();
+        let mut added = 0;
+        for j in i..i + k {
+            added += alloc_range(&mut a, &mut d, f, &mut fk, 2 * j, 1, false).unwrap();
+        }
+        store(&mut a, &mut d, f, &mut fk, added).unwrap();
+        a.finish(&mut d).unwrap();
+        drop(a);
+        xl.trans_commit(tp).unwrap();
+        i += k;
+    }
+    f
+}
+
+/// Unlinking and inactivating a file with 2000 extents in a btree format fork: the intents of the
+/// chain are logged again at every roll and must fit the reservation (lane xfsdirfix3).
+fn many_extents(clean: bool, name: &str) {
+    let Some((mut xl, root, base)) = open("XFS_FIX_IMG") else { return };
+    let f = fragmented(&mut xl, root, b"manyext", 2000);
+    assert_eq!(xl.inode_view(f).unwrap()[5], 3, "the fork is not in btree format");
+    assert!(load_ro(&xl, f).unwrap().0.exts.len() >= 700);
+    let (ino, gone) = unlink(&mut xl, root, b"manyext", NOW).unwrap();
+    assert!(gone);
+    inactivate(&mut xl, ino).unwrap();
+    let ip = xl.inode_view(ino).unwrap();
+    assert_eq!(be64(&ip, 64), 0, "blocks left on a freed inode");
+    finish(xl, &base, name, clean);
+}
+
+#[test]
+fn inactivate_many_extents_clean() {
+    many_extents(true, "manyext");
+}
+
+#[test]
+fn inactivate_many_extents_crash() {
+    many_extents(false, "manyextcrash");
+}
+
+/// A remote symlink of two blocks on a 1 KiB image: its buffers are cancelled as one extent of
+/// BTOBB(blockcount) = 4 basic blocks, as Linux logs them. Directories of a 1 KiB image have 4 KiB
+/// blocks (mkfs offers no smaller), which the dir2 writer refuses, so the last link is dropped by hand
+/// (nlink 0, onto the unlinked list); the directory entry is left behind, so xfs_repair is not run on
+/// these two, Linux has to mount (and replay) them.
+fn remote_symlink_1k(clean: bool, name: &str) {
+    let Some((mut xl, root, base)) = open("XFS_K1_IMG") else { return };
+    let _ = root;
+    let ino: u64 = std::env::var("XFS_K1_INO").unwrap().parse().unwrap();
+    {
+        let mut tp = xl.trans_alloc(1 << 17).unwrap();
+        xl.lock_ag(&mut tp, xl.sb.ino_agno(ino)).unwrap();
+        be32_set(xl.inode_mut(&mut tp, ino).unwrap(), 16, 0);
+        let mut a = Alloc::new(&mut xl, &mut tp);
+        a.iunlink_insert(ino).unwrap();
+        drop(a);
+        xl.trans_commit(tp).unwrap();
+    }
+    let exts = load_ro(&xl, ino).unwrap().0.exts.clone();
+    assert_eq!(exts.len(), 1);
+    assert_eq!(exts[0].len, 2);
+    let j0 = xl.dev.journal.len();
+    inactivate(&mut xl, ino).unwrap();
+    xl.log_force().unwrap();
+    // buf log format items: [0x123c LE, size, flags (2), len (2), blkno (8)]; XFS_BLF_CANCEL = 2
+    let daddr = xl.sb.fsb_daddr(exts[0].fsb);
+    let mut seen = false;
+    for e in &xl.dev.journal[j0..] {
+        if let Ev::W { data, .. } = e {
+            for w in data.windows(16) {
+                if w[0] == 0x3c && w[1] == 0x12 {
+                    let flags = u16::from_le_bytes([w[4], w[5]]);
+                    let len = u16::from_le_bytes([w[6], w[7]]);
+                    let blk = u64::from_le_bytes(w[8..16].try_into().unwrap());
+                    if flags & 2 != 0 && blk == daddr {
+                        assert_eq!(len, 4, "the cancel of the symlink extent is {} BBs", len);
+                        seen = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen, "no buffer cancel item for the symlink extent at {}", daddr);
+    finish(xl, &base, name, clean);
+}
+
+#[test]
+fn remote_symlink_1k_clean() {
+    remote_symlink_1k(true, "sym1k");
+}
+
+#[test]
+fn remote_symlink_1k_crash() {
+    remote_symlink_1k(false, "sym1kcrash");
 }

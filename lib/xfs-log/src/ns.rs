@@ -384,19 +384,30 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
         let (fk0, _) = load_ro(xl, ino)?;
         if !fk0.exts.is_empty() {
-            let mut tp = xl.trans_alloc(res_for(xl, ino, 8)?)?;
+            // the intents of the chain carry one EFI and one RUI record per extent, and every roll
+            // logs those of what is left again (as in File::unmap)
+            let gone = fk0.exts.len() as u32;
+            let res = res_for(xl, ino, 8)?.saturating_add(gone.saturating_mul(96));
+            let mut tp = xl.trans_alloc(res)?;
             let mut d = Dfops::new();
+            d.roll_bytes = 65536u32.saturating_add(gone.saturating_mul(96));
             let mut fk = load(xl, &mut tp, ino)?;
             let mut a = Alloc::new(xl, &mut tp);
             lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)])?;
             if mode != S_IFREG {
+                if mode != S_IFLNK && sb.dirblklog != 0 {
+                    return Err(LogError::Unsupported("directory blocks larger than one fs block"));
+                }
                 // directory and remote symlink blocks are logged metadata: their buffers die with them
                 let (leaf, free) = (DIR2_LEAF_OFFSET / bs, DIR2_FREE_OFFSET / bs);
                 for e in &fk.exts {
+                    if mode == S_IFLNK {
+                        // a remote symlink's buffers are logged per extent, as Linux does
+                        a.xl.buf_inval(a.tp, sb.fsb_daddr(e.fsb), bb * e.len as u32, BLFT_SYMLINK)?;
+                        continue;
+                    }
                     for i in 0..e.len as u64 {
-                        let tag = if mode == S_IFLNK {
-                            BLFT_SYMLINK
-                        } else if e.off + i >= free {
+                        let tag = if e.off + i >= free {
                             BLFT_DIR_FREE
                         } else if e.off + i >= leaf {
                             BLFT_DIR_LEAF1
