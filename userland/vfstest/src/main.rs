@@ -952,6 +952,22 @@ unsafe fn chk(n: u8, c: bool) -> bool {
     c
 }
 
+/// Regression (f2fsabssym): a link on the pivoted ROOT volume (its mount prefix
+/// is the stale pre-pivot "/mnt") into a VFS-served tree must still redirect
+/// from the task's own "/", not from a phantom "/mnt" view.
+unsafe fn test_root_link_to_vfs_tree(name: &[u8]) -> bool {
+    unlink(b"/vfstest_rl_run\0".as_ptr());
+    let mut r = raw_symlink(b"/run\0".as_ptr(), b"/vfstest_rl_run\0".as_ptr()) == 0;
+    let m = xstat_mode(b"/vfstest_rl_run\0".as_ptr(), false);
+    r &= chk(1, m >= 0 && (m & 0o170000) == 0o040000);
+    let m = xstat_mode(b"/vfstest_rl_run/.\0".as_ptr(), false);
+    r &= chk(2, m >= 0 && (m & 0o170000) == 0o040000);
+    let m = xstat_mode(b"/var/run\0".as_ptr(), false);
+    r &= chk(3, m >= 0 && (m & 0o170000) == 0o040000);
+    unlink(b"/vfstest_rl_run\0".as_ptr());
+    report(name, r)
+}
+
 unsafe fn test_f2fs_abs_symlink_escape(name: &[u8]) -> bool {
     for l in [&b"/home/.vfstest/xs_af\0"[..], b"/home/.vfstest/xs_ad\0", b"/home/.vfstest/xs_rf\0",
               b"/home/.vfstest/xs_rd\0", b"/home/.vfstest/xs_la\0", b"/home/.vfstest/xs_lb\0",
@@ -1090,6 +1106,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_access_real_vs_effective(b"/home/.vfstest", b"access_real_vs_effective_f2fs\0") { failures += 1; }
     if !test_chroot_confines_symlink_resolution() { failures += 1; }
     if !test_f2fs_abs_symlink_escape(b"f2fs_abs_symlink_escape\0") { failures += 1; }
+    if !test_root_link_to_vfs_tree(b"root_link_to_vfs_tree\0") { failures += 1; }
     if !test_f2fs_chroot_abs_symlink(b"f2fs_chroot_abs_symlink\0") { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends

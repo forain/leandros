@@ -1564,6 +1564,10 @@ struct MountState {
     dev:          usize,
     port:         u32,
     mount_prefix: &'static str,
+    /// Whether the path last mapped by `get_relative_path` carried this mount's
+    /// prefix. The root volume keeps its pre-pivot_root prefix here ("/mnt"), but
+    /// its callers address it without one: that is how a task's view is told apart.
+    rel_prefixed: core::sync::atomic::AtomicBool,
     sb:           SbInfo,
     cp:           CpInfo,
     dirty_writes: u32,
@@ -6916,7 +6920,7 @@ fn normalize_volume_path_floor(src: &[u8], floor: usize) -> alloc::vec::Vec<u8> 
 /// names the right task without any protocol change.
 fn caller_jail_rel(ms: &MountState) -> alloc::vec::Vec<u8> {
     let host = match sched::current_root_arc() { Some(h) if h.len() > 1 => h, _ => return alloc::vec::Vec::new() };
-    match get_relative_path(ms, &host) {
+    match get_relative_path_quiet(ms, &host) {
         Some(rel) if rel.len() > 1 => rel.to_vec(),
         _ => alloc::vec::Vec::new(), // jail is "/" of this volume, or on another mount → no prefix
     }
@@ -6931,6 +6935,8 @@ fn caller_jail_rel(ms: &MountState) -> alloc::vec::Vec<u8> {
 fn caller_view_prefix(ms: &MountState) -> Option<alloc::vec::Vec<u8>> {
     let mp = ms.mount_prefix.as_bytes();
     if mp.len() <= 1 { return None; } // volume mounted at "/"
+    // Addressed without its prefix: the pivoted root (stale "/mnt"), i.e. the task's own "/".
+    if !ms.rel_prefixed.load(core::sync::atomic::Ordering::Relaxed) { return None; }
     match sched::current_root_arc() {
         Some(h) if h.len() > 1 => {
             // Jail inside (or exactly at) this volume: confined in-volume.
@@ -7190,7 +7196,7 @@ fn resolve_path_ex(ms: &mut MountState, path: &[u8], follow_final: bool) -> u32 
                         // cross-mount targets out of f2fs are the documented
                         // limitation above.
                         let rel = if chrooted { &target[..tlen] } else {
-                            get_relative_path(ms, &target[..tlen]).unwrap_or(&target[..tlen])
+                            get_relative_path_quiet(ms, &target[..tlen]).unwrap_or(&target[..tlen])
                         };
                         push(rel, &mut n);
                     }
@@ -7248,9 +7254,15 @@ fn strip_prefix<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn get_relative_path<'a>(ms: &MountState, path: &'a [u8]) -> Option<&'a [u8]> {
-    if let Some(r) = strip_prefix(path, ms.mount_prefix.as_bytes()) {
-        return Some(r);
-    }
+    let hit = strip_prefix(path, ms.mount_prefix.as_bytes());
+    ms.rel_prefixed.store(hit.is_some() && ms.mount_prefix.len() > 1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(r) = hit { return Some(r); }
+    strip_prefix(path, b"/")
+}
+
+/// `get_relative_path` without noting the prefix (jail roots and link bodies).
+fn get_relative_path_quiet<'a>(ms: &MountState, path: &'a [u8]) -> Option<&'a [u8]> {
+    if let Some(r) = strip_prefix(path, ms.mount_prefix.as_bytes()) { return Some(r); }
     strip_prefix(path, b"/")
 }
 
@@ -9832,6 +9844,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).dev).write(dev_idx);
         core::ptr::addr_of_mut!((*p).port).write(port);
         core::ptr::addr_of_mut!((*p).mount_prefix).write(mount_point);
+        core::ptr::addr_of_mut!((*p).rel_prefixed).write(core::sync::atomic::AtomicBool::new(false));
         core::ptr::addr_of_mut!((*p).sb).write(sb);
         core::ptr::addr_of_mut!((*p).cp).write(cp);
         core::ptr::addr_of_mut!((*p).dirty_writes).write(0);
