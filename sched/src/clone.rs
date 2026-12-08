@@ -200,6 +200,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         if frame_ptr == 0 { return -38; }
 
+        crate::prof::stamp(45);
         let parent_pid = super::current_pid();
         if parent_pid == 0 { return -38; }
         let pidns_target = match crate::pidns::fork_target(parent_pid, false, opts.pidns) { Ok(t) => t, Err(e) => return e };
@@ -279,6 +280,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 }
             };
 
+        crate::prof::stamp(46);
         let clone_t0 = super::monotonic_ns();
         // Chunked: drop the AS lock (and open an IRQ window) every
         // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
@@ -352,6 +354,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             }
         };
 
+        crate::prof::stamp(47);
+        if crate::prof::on() { crate::prof::CTR[13].fetch_add(mm::cow::LAST_SHARED_PAGES.load(core::sync::atomic::Ordering::Relaxed) as u64, core::sync::atomic::Ordering::Relaxed); crate::prof::CTR[14].fetch_add(holds as u64, core::sync::atomic::Ordering::Relaxed); }
         // ── Step 4: copy UserFrame to top of child kernel stack ───────────────
         // The frame base becomes the child's kernel SP (ctx.sp on aarch64),
         // so it must stay 16-byte aligned: with SCTLR_EL1.SA=1 real hardware
@@ -477,6 +481,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         { child_ctx.tpidr_el0 = opts.tls.unwrap_or_else(crate::context::current_tls_base); }
         let tls_base = opts.tls.unwrap_or(tls_base);
 
+        crate::prof::stamp(48);
         // ── Step 7: build and enqueue child task ──────────────────────────────
         let child_pid = opts.set_tid.unwrap_or_else(super::alloc_pid);
 
@@ -571,6 +576,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // fd table) while the child is still invisible to other CPUs.
         before_enqueue(child_pid);
 
+        crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
         let mut rq = super::RUN_QUEUE.lock();
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
@@ -614,6 +620,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         }
         drop(rq);
         super::wake_up_an_idle_cpu();
+        crate::prof::stamp(50);
 
         // CLONE_VFORK without CLONE_VM: the child has its own copy of the
         // memory, but the parent still waits for its exec or exit (Linux).

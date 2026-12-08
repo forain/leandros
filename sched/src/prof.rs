@@ -78,13 +78,16 @@ pub fn sys(nr: u32, ns: u64) {
 // pair (previous label, label). Labels sit along the block/wake/switch path;
 // the table shows where one context switch spends its time. Needs
 // `sched.prof=1`; off it is one relaxed load.
-pub const NSL: usize = 40;
+pub const NSL: usize = 60;
 pub static SL_NAMES: [&str; NSL] = [
     "sys_enter", "bu_prep", "bu_prepd", "bu_commit", "yield_out", "sched_in", "sched_kpt",
     "sb_locked", "sb_done", "pick_locked", "picked", "pre_switch", "yield_in", "wake_in",
-    "wake_locked", "wake_done", "wake_kicked", "sys_exit", "scan_done", "flush_done", "note_done", "l21", "op_in", "op_out",
+    "wake_locked", "wake_done", "wake_kicked", "sys_exit", "scan_done", "flush_done", "note_done", "ex_in", "op_in", "op_out",
     "pw_in", "pw_locked", "pw_placed", "pw_inserted", "pw_dropped", "sk_in", "sk_done", "sk_bump",
-    "nb_in", "nb_first", "nb_info", "l35_rc_in", "l36_rc_out", "l37", "l38", "l39",
+    "nb_in", "nb_first", "nb_info", "ex_hdr", "ex_load", "ex_args", "ex_stack", "ex_sweep",
+    "ex_commit", "ex_deth", "ex_fd", "ex_vfsc", "ex_epc", "fk_in", "fk_as", "fk_tabs",
+    "fk_task", "fk_enq", "fk_ret", "dt_claim", "dt_kill", "ra_rq", "ra_close", "ex_ids",
+    "ex_rob", "ex_pre_as", "ex_as_new", "ex_lazy",
 ];
 static SL_LAST: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
 static SL_LBL: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
