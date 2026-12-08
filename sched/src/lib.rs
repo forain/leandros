@@ -7112,6 +7112,7 @@ pub(crate) fn lock_leader_address_space(pid: Pid) -> Option<*mut mm::vmm::Addres
     // See `CURRENT_AS` for why the pointer is live here.
     let t0 = lockwatch::as_clock();
     let cpu = unsafe { cpu_id() };
+    let tp0 = if prof::on() { unsafe { arch_monotonic_ns() } } else { 0 };
     if pid != 0 && CURRENT_PID[cpu].load(Ordering::Relaxed) == pid {
         let p = CURRENT_AS[cpu].load(Ordering::Acquire);
         if !p.is_null() {
@@ -7122,6 +7123,12 @@ pub(crate) fn lock_leader_address_space(pid: Pid) -> Option<*mut mm::vmm::Addres
                     lockwatch::note_wait(0);
                     lockwatch::note_hold(lockwatch::L_AS_BUSY, true);
                     lockwatch::note_as_acquired(t0, spins != 0);
+                    if prof::on() {
+                        let now = unsafe { arch_monotonic_ns() };
+                        prof::asc(0, 1);
+                        if spins != 0 { prof::asc(1, 1); prof::asc(2, now.saturating_sub(tp0)); }
+                        prof::AS_T0[cpu.min(MAX_CPUS - 1)].store(now, Ordering::Relaxed);
+                    }
                     return Some(p);
                 }
                 spins = spins.wrapping_add(1);
@@ -7179,6 +7186,11 @@ pub(crate) fn lock_leader_address_space(pid: Pid) -> Option<*mut mm::vmm::Addres
 
 /// Release exclusive access taken by `lock_leader_address_space`.
 pub(crate) unsafe fn unlock_address_space(as_ptr: *mut mm::vmm::AddressSpace) {
+    if prof::on() {
+        let c = cpu_id().min(MAX_CPUS - 1);
+        let t = prof::AS_T0[c].load(Ordering::Relaxed);
+        if t != 0 { prof::asc(3, arch_monotonic_ns().saturating_sub(t)); }
+    }
     lockwatch::note_hold(lockwatch::L_AS_BUSY, false);
     lockwatch::note_as_released();
     (*as_ptr).lock_epoch.fetch_add(1, Ordering::Relaxed);
@@ -7348,6 +7360,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                     s.minflt.fetch_add(n, Ordering::Relaxed)
                 });
             }
+            if pt0 != 0 { prof::asc(4, unsafe { arch_monotonic_ns() }.saturating_sub(prof::AS_T0[unsafe { cpu_id() }.min(MAX_CPUS - 1)].load(Ordering::Relaxed))); }
             unsafe { unlock_address_space(as_ptr); }
             f
         }

@@ -3780,8 +3780,11 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
             if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
+        if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
     });
+    let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
     mm::vmm::drain_deferred_own(root);
+    if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
 }
 
 /// mremap(2), Linux semantics.

@@ -27,3 +27,8 @@ pub fn lock<T>(m: &spin::Mutex<T>, id: usize) -> spin::MutexGuard<'_, T> {
     CONT_NS[id].fetch_add(crate::paging::tlbstat::now_ns().saturating_sub(t0), Relaxed);
     g
 }
+
+/// mmapmt lane: per-segment ns counters (temporary instrumentation).
+pub static SEG: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+#[inline] pub fn t() -> u64 { if ON.load(Relaxed) { crate::paging::tlbstat::now_ns() } else { 0 } }
+#[inline] pub fn seg(i: usize, t0: u64) { if t0 != 0 { SEG[i].fetch_add(crate::paging::tlbstat::now_ns().saturating_sub(t0), Relaxed); } }

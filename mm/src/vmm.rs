@@ -2052,6 +2052,7 @@ impl AddressSpace {
         let end  = match virt.checked_add(len) { Some(e) => e, None => return };
 
         // Resident and mapped totals are about to drop: record the peaks.
+        let q0 = crate::lockprof::t();
         self.update_hiwater();
 
         // After splitting at both boundaries, any VMA overlapping [virt,end) is
@@ -2059,6 +2060,8 @@ impl AddressSpace {
         self.split_at(virt);
         self.split_at(end);
         notify_range_invalidate(self.page_table_root, virt, end - virt);
+        crate::lockprof::seg(0, q0);
+        let q1 = crate::lockprof::t();
 
         let pt = self.page_table_root;
         let mut did_unmap = false;
@@ -2125,11 +2128,18 @@ impl AddressSpace {
         // every VA they translated within the range: until then a walk cache
         // may still point into them (x86 `invlpg`/CR3 reload and AArch64
         // `tlbi vaae1is`/`vmalle1is` drop the non-leaf entries too).
+        crate::lockprof::seg(1, q1);
+        let q2 = crate::lockprof::t();
         let mut tables: Vec<usize> = Vec::new();
         unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
+        crate::lockprof::seg(2, q2);
+        let q3 = crate::lockprof::t();
         let mut tickets = Vec::new();
         if did_unmap || !tables.is_empty() { tickets.push(tlb_flush_range_start(pt, virt, len / PAGE_SIZE)); }
+        crate::lockprof::seg(3, q3);
+        let q4 = crate::lockprof::t();
         free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
+        crate::lockprof::seg(4, q4);
     }
 
     /// True if `[start, start+len)` overlaps no VMA and no arch-reserved range.

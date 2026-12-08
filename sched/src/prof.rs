@@ -130,8 +130,16 @@ pub fn fmt_stamps(s: &mut alloc::string::String) {
     } }
 }
 
+/// mmapmt lane: address-space lock census. rows: 0 acquires, 1 contended, 2 spin ns, 3 hold ns,
+/// 4 fault hold ns, 5 unmap hold ns, 6 munmap calls, 7 strip/pre-unmap hold ns, 8 mmap hold ns, 9 mmap calls
+pub static ASC: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub static AS_T0: [AtomicU64; MC] = [const { AtomicU64::new(0) }; MC];
+#[inline] pub fn asc(i: usize, v: u64) { ASC[i].fetch_add(v, Relaxed); }
+
 /// Append the profile lines to `s` (empty when never enabled).
 pub fn fmt(s: &mut alloc::string::String) {
+    for i in 0..16 { let v = ASC[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_asc {} {}", i, v); } }
+    for i in 0..16 { let v = mm::lockprof::SEG[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_seg {} {}", i, v); } }
     let _ = writeln!(s, "prof {}", if on() { "on" } else { "off" });
     fmt_stamps(s);
     for i in 0..mm::lockprof::N {
