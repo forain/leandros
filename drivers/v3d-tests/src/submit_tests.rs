@@ -162,50 +162,300 @@ fn tfu(ios: u32, ioa: u32, iia: u32, h0: u32, h1: u32) -> TfuArgs {
     TfuArgs::parse(&b)
 }
 
+/// V3D 7.1 TFU job as Mesa programs it: `otype` output type, `ifmt` ICFG IFORMAT (0 raster, 11 LT,
+/// 12 UB1, 13 UB2, 14/15 UIF), `ofmt` IOC FORMAT (3 LT .. 7 UIF XOR), `iis`/`ostride` the IIS and
+/// IOC strides, `mm` = NUMMM, `dimtw`.
+#[derive(Clone, Copy)]
+struct J { otype: u32, ifmt: u32, ofmt: u32, w: u32, h: u32, iis: u32, ostride: u32, mm: u32, dimtw: bool, ioa: u32, iia: u32 }
+impl J {
+    fn new(otype: u32, ifmt: u32, ofmt: u32, w: u32, h: u32) -> J {
+        J { otype, ifmt, ofmt, w, h, iis: 0, ostride: 0, mm: 0, dimtw: false, ioa: DB, iia: SB }
+    }
+    fn args(&self) -> TfuArgs {
+        let mut b = [0u8; SUBMIT_TFU_SIZE];
+        le(&mut b, 0, (self.ifmt << 23) | (self.otype << 16));
+        le(&mut b, 4, self.iia);
+        le(&mut b, 8, self.iis);
+        le(&mut b, 20, self.ioa);
+        le(&mut b, 24, (self.h << 16) | self.w);
+        le(&mut b, 80, (self.ostride << 16) | (self.ofmt << 12) | (self.mm << 4) | self.dimtw as u32);
+        le(&mut b, 44, 1); le(&mut b, 48, 2);
+        TfuArgs::parse(&b)
+    }
+    /// Check against a destination BO of `dsz` bytes at `DB` and a source BO of `ssz` bytes at `SB`.
+    fn run(&self, dsz: u64, ssz: u64) -> Result<(), SubmitError> {
+        self.args().check(Some((DB as u64, dsz)), Some((SB as u64, ssz)))
+    }
+}
+const DB: u32 = 0x1000_0000;
+const SB: u32 = 0x3000_0000;
+
 #[test]
 fn tfu_zero_args_rejected() {
     let a = tfu(0, 0, 0, 1, 2);
     assert_eq!(a.check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero ios");
     let a = tfu(0, 0, 0, 0, 0);
     assert_eq!(a.check(None, None), Err(SubmitError::Inval), "no BO at all");
-    // Non-zero size but handle 0: no destination BO.
-    let a = tfu((16 << 16) | 16, 0x10_0000, 0x20_0000, 0, 0);
-    assert_eq!(a.check(None, None), Err(SubmitError::Inval), "no dst BO");
-    assert_eq!(tfu(16 << 16, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero width");
-    assert_eq!(tfu(16, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "zero height");
+    let j = J::new(4, 0, 6, 16, 16);
+    assert_eq!(j.args().check(None, None), Err(SubmitError::Inval), "no dst BO");
+    for (w, h) in [(0, 16), (16, 0)] {
+        let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, w, h) };
+        assert_eq!(j.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "{w}x{h}");
+    }
+    // The all-zero job that once swept the shared address space.
+    assert_eq!(tfu(0, 0, 0, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_unsupported_formats_rejected() {
+    let ok = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };
+    assert!(ok.run(1 << 20, 1 << 20).is_ok());
+    for otype in [26, 27, 28, 39, 40, 48, 64, 116, 127] { // R1, S8, S16, YCbCr, BC, ASTC, unknown
+        assert_eq!(J { otype, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "otype {otype}");
+    }
+    for ifmt in [1, 2, 3, 10, 16, 31] { // sand, reserved
+        assert_eq!(J { ifmt, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "ifmt {ifmt}");
+    }
+    for ofmt in [1, 2] {
+        assert_eq!(J { ofmt, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval), "ofmt {ofmt}");
+    }
+    // A UIF column shorter than the image.
+    assert_eq!(J { ostride: 1, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval));
+    assert_eq!(J { iis: 1, ifmt: 14, ..ok }.run(1 << 20, 1 << 20), Err(SubmitError::Inval));
+}
+
+/// (otype, bytes per texel) of every supported output type.
+const TYPES: &[(u32, u64)] = &[
+    (0, 1), (1, 1), (25, 1), (2, 2), (3, 2), (6, 2), (7, 2), (8, 2), (10, 2), (11, 2), (16, 2),
+    (4, 4), (5, 4), (9, 4), (12, 4), (13, 4), (17, 4), (19, 4), (20, 4), (29, 4),
+    (14, 8), (15, 8), (18, 8), (30, 8), (32, 8), (33, 8), (34, 8), (35, 8),
+    (31, 16), (36, 16), (37, 16), (38, 16),
+    // V3D 7.1 integer formats: v3dv copies use the UINT type of the texel size (RGBA8UI = 101).
+    (96, 1), (97, 1), (98, 2), (99, 2), (100, 4), (101, 4), (102, 2), (103, 2), (104, 4), (105, 4),
+    (106, 8), (107, 8), (108, 4), (109, 4), (110, 8), (111, 8), (112, 16), (113, 16), (114, 4), (115, 2),
+];
+
+/// Independent (utile w, h) for a texel size, from the 64-byte utile.
+fn ut(cpp: u64) -> (u64, u64) { match cpp { 1 => (8, 8), 2 => (8, 4), 4 => (4, 4), 8 => (4, 2), _ => (2, 2) } }
+fn up(v: u64, a: u64) -> u64 { (v + a - 1) / a * a }
+
+#[test]
+fn tfu_every_format_and_tiling_dst_extent() {
+    for &(otype, cpp) in TYPES {
+        let (uw, uh) = ut(cpp);
+        let (w, h) = (45u64, 37u64);
+        // (IOC format, stride field, exact bytes the image allocation takes)
+        let uif_rows = up(h, 2 * uh) / (2 * uh);
+        let cases: [(u32, u32, u64); 5] = [
+            (3, 0, up(w, uw) * up(h, uh) * cpp),
+            (4, 0, up(w, 2 * uw) * up(h, 2 * uh) * cpp),
+            (5, 0, up(w, 4 * uw) * up(h, 2 * uh) * cpp),
+            (6, uif_rows as u32, up(w, 8 * uw) * uif_rows * 2 * uh * cpp),
+            (7, uif_rows as u32 + 1, up(w, 8 * uw) * (uif_rows + 1) * 2 * uh * cpp), // padded column
+        ];
+        for (ofmt, stride, bytes) in cases {
+            let j = J { ostride: stride, iis: 64, ..J::new(otype, 0, ofmt, w as u32, h as u32) };
+            // The source is a raster image of the same texels (stride 64).
+            let ssz = ((h - 1) * 64 + w) * cpp;
+            assert_eq!(j.run(bytes, ssz), Ok(()), "otype {otype} ofmt {ofmt} exact");
+            assert_eq!(j.run(bytes - 1, ssz), Err(SubmitError::Inval), "otype {otype} ofmt {ofmt} dst one byte short");
+            assert_eq!(j.run(bytes + 4096, ssz), Ok(()), "otype {otype} ofmt {ofmt} larger BO");
+            assert_eq!(j.run(bytes, ssz - 1), Err(SubmitError::Inval), "otype {otype} ofmt {ofmt} src one byte short");
+            // Starting one 64-byte unit late pushes the end past the BO.
+            let late = J { ioa: DB + 64, ..j };
+            assert_eq!(late.run(bytes, ssz), Err(SubmitError::Inval), "otype {otype} ofmt {ofmt} shifted");
+            // Starting before the BO.
+            let early = J { ioa: DB - 64, ..j };
+            assert_eq!(early.run(bytes + 64, ssz), Err(SubmitError::Inval), "otype {otype} ofmt {ofmt} before BO");
+        }
+    }
+}
+
+#[test]
+fn tfu_every_source_tiling_extent() {
+    // RGBA8 (cpp 4: utile 4x4, UIF block 8x8) 45x37 read in every layout, written LINEARTILE.
+    let (w, h, cpp) = (45u64, 37u64, 4u64);
+    let uif_rows = up(h, 8) / 8;
+    let cases: [(u32, u32, u64); 6] = [
+        (0, 50, ((h - 1) * 50 + w) * cpp),
+        (11, 0, up(w, 4) * up(h, 4) * cpp),
+        (12, 0, up(w, 8) * up(h, 8) * cpp),
+        (13, 0, up(w, 16) * up(h, 8) * cpp),
+        (14, uif_rows as u32, up(w, 32) * uif_rows * 8 * cpp),
+        (15, uif_rows as u32 + 2, up(w, 32) * (uif_rows + 2) * 8 * cpp),
+    ];
+    let dbytes = up(w, 4) * up(h, 4) * cpp;
+    for (ifmt, iis, bytes) in cases {
+        let j = J { iis, ..J::new(4, ifmt, 3, w as u32, h as u32) };
+        assert_eq!(j.run(dbytes, bytes), Ok(()), "ifmt {ifmt} exact");
+        assert_eq!(j.run(dbytes, bytes - 1), Err(SubmitError::Inval), "ifmt {ifmt} one byte short");
+        let late = J { iia: SB + 64, ..j };
+        assert_eq!(late.run(dbytes, bytes), Err(SubmitError::Inval), "ifmt {ifmt} shifted");
+        let early = J { iia: SB - 64, ..j };
+        assert_eq!(early.run(dbytes, bytes + 64), Err(SubmitError::Inval), "ifmt {ifmt} before BO");
+    }
+    // A raster stride far beyond the BO.
+    let j = J { iis: 0xffff, ..J::new(4, 0, 3, w as u32, h as u32) };
+    assert_eq!(j.run(dbytes, 1 << 20), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_source_in_other_bo_or_nowhere() {
+    let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };
+    let dsz = 4 * 2 * 256u64; // 16x16 RGBA8 UIF: width padded to 4 columns of 2 blocks
+    assert_eq!(j.run(dsz, 16 * 16 * 4), Ok(()));
+    // IIA in neither BO.
+    for iia in [0u32, SB - 4096, SB + 0x10_0000, 0x7000_0000] {
+        assert_eq!(J { iia, ..j }.run(dsz, 16 * 16 * 4), Err(SubmitError::Inval), "iia {iia:#x}");
+    }
+    // One handle only: the source must be inside the destination BO (mipmap generation).
+    let same = J { iia: DB, ..j };
+    assert_eq!(same.args().check(Some((DB as u64, 1 << 16)), None), Ok(()));
+    assert_eq!(j.args().check(Some((DB as u64, 1 << 16)), None), Err(SubmitError::Inval));
+    // IIA near the end of the destination BO: runs past it.
+    let tail = J { iia: DB + (1 << 16) - 64, ..j };
+    assert_eq!(tail.args().check(Some((DB as u64, 1 << 16)), None), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_legit_mesa_uploads_pass() {
+    // gallium glTexSubImage2D 256x256 RGBA8 raster -> UIF level 0, tight BOs (alloc = 256 x 256 x 4).
+    let j = J { iis: 256, ostride: 32, ..J::new(4, 0, 6, 256, 256) };
+    assert_eq!(j.run(256 * 256 * 4, 256 * 256 * 4), Ok(()));
+    // 100x60 RGBA8: UIF column = 8 blocks, width padded to 128.
+    let j = J { iis: 100, ostride: 8, ..J::new(4, 0, 6, 100, 60) };
+    assert_eq!(j.run(128 * 64 * 4, 100 * 60 * 4), Ok(()));
+    assert_eq!(j.run(128 * 64 * 4 - 1, 100 * 60 * 4), Err(SubmitError::Inval));
+    // UIF -> UIF copy with a padded source column (v3dv image-to-image).
+    let j = J { iis: 12, ostride: 8, ..J::new(4, 14, 6, 100, 60) };
+    assert_eq!(j.run(128 * 64 * 4, 128 * 96 * 4), Ok(()));
+    // Small image: 8x8 R8 into LINEARTILE (one utile).
+    let j = J { iis: 8, ..J::new(0, 0, 3, 8, 8) };
+    assert_eq!(j.run(64, 64), Ok(()));
+    // Tail of a larger BO: the image sits at the very end.
+    let j = J { iis: 256, ostride: 32, ioa: DB + 0x10_0000, ..J::new(4, 0, 6, 256, 256) };
+    assert_eq!(j.run(0x10_0000 + 256 * 256 * 4, 256 * 256 * 4), Ok(()));
+    assert_eq!(j.run(0x10_0000 + 256 * 256 * 4 - 1, 256 * 256 * 4), Err(SubmitError::Inval));
+    // ETC2 RGB8 (8-byte blocks): 64x64 texels = 16x16 blocks.
+    let j = J { iis: 16, ostride: 4, ..J::new(32, 0, 6, 16, 16) };
+    // 8-byte blocks: utile 4x2, UIF block 8x4: 4 block rows per column, width padded to 32.
+    let bytes = 32 * 16 * 8;
+    assert_eq!(j.run(bytes, 16 * 16 * 8), Ok(()));
+    assert_eq!(j.run(bytes - 1, 16 * 16 * 8), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_mipmapped_chain_below_ioa() {
+    // 1024x1024 RGBA8 full chain (11 levels), Mesa layout: level 0 at the top, levels 10..1 below
+    // it (4 MiB at the top, 1398208 bytes of smaller levels, level 0 page aligned to 1400832).
+    let below = 1398208u64;
+    let top = 4u64 << 20;
+    let mk = |dimtw: bool, ioa: u64| J { iis: 1024, ostride: 128, mm: 10, dimtw, ioa: (DB as u64 + ioa) as u32, ..J::new(4, 0, 6, 1024, 1024) };
+    // !DIMTW: level 0 at IOA, the chain below it, in a BO laid out as Mesa does.
+    let j = mk(false, 1400832);
+    assert_eq!(j.run(1400832 + top, 1 << 22), Ok(()));
+    assert_eq!(j.run(1400832 + top - 1, 1 << 22), Err(SubmitError::Inval), "BO one byte short at the end");
+    // A gap of zero is the tightest legal layout; 64 bytes less cannot hold the chain.
+    assert_eq!(mk(false, below).run(below + top, 1 << 22), Ok(()));
+    assert_eq!(mk(false, below - 64).run(below + top, 1 << 22), Err(SubmitError::Inval), "chain starts before the BO");
+    assert_eq!(mk(false, 0).run(top, 1 << 22), Err(SubmitError::Inval), "chain below a BO that starts at IOA");
+    // The same chain written without level 0 (mipmap generation, level 0 is the source in the
+    // same BO): only the levels below are written.
+    let g = J { iia: DB + 1400832, ..mk(true, 1400832) };
+    assert_eq!(g.args().check(Some((DB as u64, 1400832 + top)), None), Ok(()));
+    assert_eq!(J { ioa: DB + 0x1000, ..g }.args().check(Some((DB as u64, 1400832 + top)), None), Err(SubmitError::Inval));
+    // Fewer levels need less room below.
+    let two = J { mm: 1, ..mk(false, 1048576) };
+    assert_eq!(two.run(1048576 + top, 1 << 22), Ok(()));
+    assert_eq!(J { ioa: DB + 1048576 - 64, ..two }.run(1048576 + top, 1 << 22), Err(SubmitError::Inval));
+    // A non-power-of-two chain (600x400 R8): levels below fit what Mesa allocates.
+    let j = J { iis: 600, ostride: 25, mm: 9, ioa: DB + 0x20_0000, ..J::new(0, 0, 6, 600, 400) };
+    assert_eq!(j.run(0x20_0000 + 640 * 400, 600 * 400), Ok(()));
+    assert_eq!(J { ioa: DB, ..j }.run(0x20_0000 + 640 * 400, 600 * 400), Err(SubmitError::Inval));
+    // mip generation of a non-power-of-two chain, generous BO below
+    let g = J { iis: 0, ostride: 0, mm: 9, dimtw: true, ioa: DB + 0x20_0000, iia: DB + 0x20_0000, ..J::new(0, 14, 6, 600, 400) };
+    let g = J { iis: 25, ostride: 25, ..g };
+    assert_eq!(g.args().check(Some((DB as u64, 0x20_0000 + 640 * 400)), None), Ok(()));
+    assert_eq!(J { ioa: DB + 0x1000, ..g }.args().check(Some((DB as u64, 0x20_0000 + 640 * 400)), None), Err(SubmitError::Inval));
+}
+
+/// Independent model of Mesa's `v3d_setup_slices` for a 2D single-layer image of `cpp` bytes per
+/// texel: (offset, size) of every level, levels laid out smallest first, level 0 4 KiB aligned.
+fn mesa_slices(w0: u64, h0: u64, cpp: u64, levels: u32) -> Vec<(u64, u64)> {
+    let (uw, uh) = match cpp { 1 => (8, 8), 2 => (8, 4), 4 => (4, 4), _ => (4, 2) };
+    let (ubw, ubh) = (2 * uw, 2 * uh);
+    let mn = |v: u64, l: u32| (v >> l).max(1);
+    let al = |v: u64, a: u64| (v + a - 1) / a * a;
+    let pw = 2 * mn(w0, 1).next_power_of_two();
+    let ph = 2 * mn(h0, 1).next_power_of_two();
+    let mut sizes = vec![0u64; levels as usize];
+    let mut strides = vec![0u64; levels as usize];
+    for i in 0..levels {
+        let (lw, lh) = if i < 2 { (mn(w0, i), mn(h0, i)) } else { (mn(pw, i), mn(ph, i)) };
+        let (lw, lh) = if lw <= uw || lh <= uh { (al(lw, uw), al(lh, uh)) }
+            else if lw <= ubw { (al(lw, ubw), al(lh, ubh)) }
+            else if lw <= 2 * ubw { (al(lw, 2 * ubw), al(lh, ubh)) }
+            else {
+                let (lw, lh) = (al(lw, 4 * ubw), al(lh, ubh));
+                let hub = lh / ubh; let off = hub % 32;
+                let pad = if off == 0 { 0 } else if off < 6 { if hub < 32 { 0 } else { 6 - off } } else if off > 26 { 32 - off } else { 0 };
+                (lw, lh + pad * ubh)
+            };
+        let mut t = lw * lh * cpp;
+        if i == 1 && lw > 4 * ubw && lh > 26 * ubh { t = al(t, 4096); }
+        sizes[i as usize] = t; strides[i as usize] = lw;
+    }
+    let mut out = vec![(0, 0); levels as usize];
+    let mut off = 0;
+    for i in (0..levels as usize).rev() {
+        if i == 0 { off = al(off, 4096); }
+        out[i] = (off, sizes[i]);
+        off += sizes[i];
+    }
+    out
+}
+
+#[test]
+fn tfu_nonzero_base_level_never_rejected() {
+    // GL path (`v3dX(tfu)`): base level b > 0, IOA = that level's slice, IOS = its size, NUMMM =
+    // levels after it, with and without writing the base level (glGenerateMipmap = DIMTW).
+    for &(w0, h0, cpp, otype) in &[(1024u64, 1024u64, 4u64, 4u32), (600, 400, 1, 0), (300, 300, 4, 4), (1920, 1080, 4, 4), (511, 257, 2, 2), (33, 1000, 4, 4)] {
+        let levels = 64 - w0.max(h0).leading_zeros();
+        let sl = mesa_slices(w0, h0, cpp, levels);
+        let total = sl[0].0 + sl[0].1;
+        for b in 1..levels {
+            let (w, h) = ((w0 >> b).max(1), (h0 >> b).max(1));
+            for last in b + 1..levels {
+                let uw = match cpp { 1 => 8, 2 => 8, _ => 4 };
+                let _ = uw;
+                for dimtw in [false, true] {
+                    // UIF stride (blocks per column) as Mesa allocates the level: only meaningful
+                    // for UIF levels; use the generous raster-free bound by picking the exact
+                    // number of 2-utile block rows.
+                    let uh = match cpp { 1 => 8, 2 => 4, 4 => 4, _ => 2 };
+                    let rows = (h + 2 * uh - 1) / (2 * uh);
+                    let ioa = DB + sl[b as usize].0 as u32;
+                    let j = J { iis: rows as u32, ostride: rows as u32, mm: last - b, dimtw, ioa, iia: SB, ..J::new(otype, 0, 6, w as u32, h as u32) };
+                    let j = if dimtw { J { iia: ioa, ..j } } else { j };
+                    // Only UIF-sized levels are meaningful here: skip when the stride cannot cover h.
+                    if rows * 2 * uh < h { continue; }
+                    let dst = (DB as u64, total);
+                    let r = j.args().check(Some(dst), if dimtw { None } else { Some((SB as u64, 1 << 26)) });
+                    assert_eq!(r, Ok(()), "{w0}x{h0} cpp{cpp} base {b} last {last} dimtw {dimtw}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn tfu_ioa_outside_dst_rejected() {
-    let ios = (16 << 16) | 16;
-    for ioa in [0u32, 0x0f_f000, 0x11_0000, 0x20_0000, 0xffff_f000] {
-        assert_eq!(tfu(ios, ioa, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "ioa {ioa:#x}");
+    let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };
+    let sz = 4 * 2 * 256u64;
+    for ioa in [0u32, DB - 0x1000, DB + sz as u32, 0x3000_0000, 0xffff_f000] {
+        assert_eq!(J { ioa, ..j }.run(sz, 1 << 12), Err(SubmitError::Inval), "ioa {ioa:#x}");
     }
-    // The written extent must stay inside the BO as well: 256x256 bytes at the last page.
-    assert_eq!(tfu((256 << 16) | 256, 0x10_f000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval));
-}
-
-#[test]
-fn tfu_iia_outside_both_rejected() {
-    let ios = (16 << 16) | 16;
-    for iia in [0u32, 0x0f_f000, 0x28_0000, 0x30_0000] {
-        assert_eq!(tfu(ios, 0x10_0000, iia, 1, 2).check(Some(DST), Some(SRC)), Err(SubmitError::Inval), "iia {iia:#x}");
-    }
-    // With no second handle the source must be inside the destination BO.
-    assert_eq!(tfu(ios, 0x10_0000, 0x20_0000, 1, 0).check(Some(DST), None), Err(SubmitError::Inval));
-}
-
-#[test]
-fn tfu_mesa_shaped_args_accepted() {
-    // v3dX(tfu): ios = height << 16 | width, ioa/iia = bo offset + layer offset, src in the
-    // second BO; flag bits live in the low 12 bits of ioa (V3D 4.2) and are ignored.
-    let ios = (64 << 16) | 64;
-    assert!(tfu(ios, 0x10_0000, 0x20_0000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
-    assert!(tfu(ios, 0x10_4000 | 0x19, 0x20_4000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
-    // src == dst (single handle): a mipmap generation reads and writes one BO.
-    assert!(tfu(ios, 0x10_8000, 0x10_0000, 1, 0).check(Some(DST), None).is_ok());
-    // A 4 KiB-aligned base page inside the BO whose extent fills it exactly.
-    assert!(tfu((64 << 16) | 64, 0x10_f000, 0x20_7000, 1, 2).check(Some(DST), Some(SRC)).is_ok());
+    assert_eq!(j.run(sz, 1 << 12), Ok(()));
 }
 
 #[test]
@@ -333,4 +583,14 @@ fn csd_cpu_chain_tolerates_cpu_extensions() {
     put32(&mut e, 8, EXT_ID_CPU_FIRST);
     m2.insert(0x200u64, e);
     assert_eq!(plan_syncs(&a, &mut |x, buf| Mem(m2.clone()).read(x, buf)), Err(SubmitError::Inval));
+}
+
+#[test]
+fn tfu_v71_uint_buffer_fill_from_stride_zero_source() {
+    // Captured from the Pi 5 (vkprobe fill): RGBA8UI raster copy, IIS = 0 (one row repeated), IOC
+    // stride 0x4000 texels, 16384 x 8; destination BO 4 MiB, source BO 64 KiB.
+    let j = J { iis: 0, ostride: 0x4000, ..J::new(101, 0, 0, 0x4000, 8) };
+    assert_eq!(j.run(4 << 20, 65536), Ok(()));
+    assert_eq!(j.run(0x4000 * 7 * 4 + 0x4000 * 4 - 1, 65536), Err(SubmitError::Inval), "dst 1 byte short");
+    assert_eq!(j.run(4 << 20, 65535), Err(SubmitError::Inval), "src 1 byte short");
 }
