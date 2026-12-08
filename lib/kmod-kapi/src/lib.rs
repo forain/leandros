@@ -568,6 +568,8 @@ pub mod irq {
             if cpu != 0 { return Err(IrqError::NotFound); }
             self.request(entry, h, ctx)
         }
+        /// Diagnostic read-back of the first table entries: modules cannot map the table, so zeros.
+        pub fn debug(&self) -> ([u32; 8], u16, u64) { ([0; 8], 0, 0) }
         /// Disable MSI-X and unmap the table. Free every `request`ed handle first.
         pub fn disable(self) { unsafe { sys::kapi_msix_disable(self.bdf); } }
         /// Table size from the MSI-X capability (message control bits 10:0, N-1 encoded).
