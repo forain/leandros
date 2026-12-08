@@ -237,7 +237,11 @@ impl RqGuard {
         let s = &SCHED[idx];
         // Empty -> non-empty: store the GVT lift so later placements and
         // the next eevdf see it, not the stale min_vr.
-        if self.nr == 0 && self.curr == 0 { self.min_vr = floor_empty(self.min_vr); }
+        // Never lift above the inserted task itself (switch_back requeues the
+        // CPU's only task with curr already cleared).
+        if self.nr == 0 && self.curr == 0 {
+            self.min_vr = self.min_vr.max(floor_empty(self.min_vr).min(s.vr.load(Ordering::Relaxed)));
+        }
         let r = s.on_rq.load(Ordering::Relaxed);
         if r != 0 {
             if r as usize != self.c + 1 { slot::RQ_BAD.fetch_add(1, Ordering::Relaxed); }
@@ -413,7 +417,7 @@ fn rebase(idx: usize, src_ref: u64, dst_ref: u64) {
     let lim = crate::task::Task::slice_vt(slot::weight(idx));
     let nv = if v >= src_ref { dst_ref.saturating_add((v - src_ref).min(lim)) }
              else { dst_ref.saturating_sub((src_ref - v).min(lim)) };
-    note_credit(dst_ref.saturating_sub(nv));
+    note_credit(idx, dst_ref.saturating_sub(nv));
     s.vr.store(nv, Ordering::Relaxed);
     s.vd.store(nv + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
 }
@@ -432,9 +436,9 @@ fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
 }
 
 #[inline]
-fn note_credit(c: u64) {
+fn note_credit(idx: usize, c: u64) {
     MIG_CREDIT_MAX.fetch_max(c, Ordering::Relaxed);
-    if c > 4 * crate::task::VT_PER_TICK * crate::task::NICE0_WEIGHT { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
+    if c > 4 * crate::task::VT_PER_TICK * crate::task::NICE0_WEIGHT / (slot::weight(idx) as u64).max(1) { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
 }
 
 /// Tick balance (once per tick per CPU, at its first pick after the tick):

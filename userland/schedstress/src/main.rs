@@ -911,6 +911,44 @@ fn case_twowake(c: &Ctx) -> bool {
     true
 }
 
+fn case_heavylone(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  heavylone: skipped (1 CPU)"); return true; }
+    let mut worst = 0u64;
+    for round in 0..(if c.short { 2 } else { 4 }) {
+        let flag = Arc::new(AtomicU32::new(0));
+        let ran = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let base = Instant::now();
+        let (s2, b2) = (stop.clone(), base);
+        let hog = thread::spawn(move || {
+            pin_self(Some(1));
+            unsafe { setpriority(0, gettid(), -10); }
+            while !s2.load(Ordering::Relaxed) { core::hint::spin_loop(); }
+            let _ = b2;
+        });
+        let (f, r) = (flag.clone(), ran.clone());
+        let waker = thread::spawn(move || {
+            pin_self(Some(1));
+            while f.load(Ordering::Acquire) == 0 { futex_wait(&f, 0, 2000); }
+            r.store(base.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+        });
+        sleep_ms(1000 + round as u64 * 13); // lone nice -10 hog owns CPU 1
+        pin_self(Some(0));
+        let w = base.elapsed().as_micros() as u64;
+        flag.store(1, Ordering::Release);
+        futex_wake(&flag, 1);
+        let _ = waker.join();
+        let r = ran.load(Ordering::Relaxed);
+        let d = if r > w { (r - w) / 1000 } else { 0 };
+        if d > worst { worst = d; }
+        stop.store(true, Ordering::Relaxed);
+        let _ = hog.join();
+    }
+    println!("  heavylone: worst wake-to-first-run {} ms", worst);
+    if worst > 100 { println!("heavylone_latency: FAIL {} ms (> 100)", worst); return false; }
+    true
+}
+
 // ── 8. reap ─────────────────────────────────────────────────────────────────
 
 fn case_reap(c: &Ctx) -> bool {
@@ -978,12 +1016,12 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 13] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 14] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
         ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
-        ("pullchurn2", case_pullchurn2), ("twowake", case_twowake),
+        ("pullchurn2", case_pullchurn2), ("twowake", case_twowake), ("heavylone", case_heavylone),
     ];
     let mut failures = 0;
     for (name, f) in cases {
