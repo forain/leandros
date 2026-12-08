@@ -193,6 +193,8 @@ pub struct SenderSnapshot {
 /// segments kept, segments dropped for too many holes, data segments outside
 /// the window (already received: retransmissions).
 pub static RX_STATS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// LEANDROS (loplace): placed frames dropped because the frame length disagreed with the span.
+pub static PLACED_BAD_LEN: AtomicU64 = AtomicU64::new(0);
 fn rx_stat(i: usize) { RX_STATS[i].fetch_add(1, AtomicOrdering::Relaxed); }
 
 /// LEANDROS: receive-window autotuning counters: [window grows, largest window
@@ -656,6 +658,27 @@ impl Display for Tuple {
     }
 }
 
+/// LeandrOS profiling hooks (lane lolock): `begin` returns a timestamp or 0
+/// when off, `end` adds the elapsed cycles. 0 = unset.
+/// LEANDROS (loplace): smallest TCP payload handed over without a copy into the frame.
+pub(crate) const PLACED_MIN: usize = 1024;
+
+pub static PROF_BEGIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static PROF_END: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prof_begin() -> u64 {
+    let f = PROF_BEGIN.load(core::sync::atomic::Ordering::Relaxed);
+    if f == 0 { 0 } else { unsafe { core::mem::transmute::<usize, fn() -> u64>(f)() } }
+}
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prof_end(t: u64) {
+    if t == 0 { return; }
+    let f = PROF_END.load(core::sync::atomic::Ordering::Relaxed);
+    if f != 0 { unsafe { core::mem::transmute::<usize, fn(u64)>(f)(t) } }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -683,7 +706,7 @@ pub struct Socket<'a> {
     rx_resv: bool,
     /// LEANDROS: number of outstanding reservations; while non-zero the owner
     /// must not free the socket (`NetStack::remove_socket` defers).
-    pins: u8,
+    pins: u32,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -1512,8 +1535,26 @@ impl<'a> Socket<'a> {
     }
 
     /// LEANDROS: outstanding reservations; non-zero means the socket must not be freed.
-    pub fn pins(&self) -> u8 {
+    pub fn pins(&self) -> u32 {
         self.pins
+    }
+
+    /// LEANDROS (loplace): a placed segment pointing into the transmit ring is in flight.
+    pub(crate) fn placed_pin(&mut self) {
+        self.pins += 1;
+    }
+
+    /// LEANDROS (loplace): the placed segment was received (or dropped).
+    pub(crate) fn placed_unpin(&mut self) {
+        debug_assert!(self.pins > 0);
+        self.pins = self.pins.saturating_sub(1);
+    }
+
+    /// LEANDROS (loplace): the placed span is still entirely inside this socket's
+    /// allocated (unacknowledged) transmit ring. A duplicate delivered after its ACK
+    /// is not: those bytes are writable again and must never be viewed as `&[u8]`.
+    pub(crate) fn placed_span_live(&self, addr: usize, len: usize) -> bool {
+        self.tx_buffer.allocated_contains(addr, len)
     }
 
     /// LEANDROS: reserve up to `max` bytes of the transmit ring for a copy
@@ -1968,6 +2009,28 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+
+        // LEANDROS (loplace): a placed segment's payload lives in the sender's transmit
+        // ring (pinned and generation-checked by the interface), not in the frame.
+        let mut placed_repr = *repr;
+        let repr = match cx.placed_rx.take() {
+            // The frame's payload room is unwritten: a length mismatch means it cannot
+            // be trusted, so drop the frame rather than read it.
+            Some((_, len)) if repr.payload.len() != len => {
+                PLACED_BAD_LEN.fetch_add(1, AtomicOrdering::Relaxed);
+                return None;
+            }
+            Some((addr, len)) => {
+                // SAFETY: see `Interface::socket_ingress`; the bytes are in the sender's
+                // allocated (not writable) ring region and stay put during this call.
+                #[allow(unsafe_code)]
+                {
+                    placed_repr.payload = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+                }
+                &placed_repr
+            }
+            _ => repr,
+        };
 
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
@@ -2571,7 +2634,9 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
+        let pt = prof_begin();
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+        prof_end(pt);
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {
@@ -3014,6 +3079,12 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
+        // LEANDROS (loplace): offer a data payload for placement (no copy into the frame).
+        cx.placed_tx = if repr.payload.len() >= PLACED_MIN {
+            Some((repr.payload.as_ptr() as usize, repr.payload.len(), self.buf_gen))
+        } else {
+            None
+        };
         if let Err(e) = emit(cx, (ip_repr, repr)) {
             if let Some(resume) = resume_seq {
                 // Not sent (the timer is still FastRetransmit): the next
@@ -8588,6 +8659,20 @@ mod test {
         assert_eq!(s.pins(), 0);
         assert_eq!(s.send_queue(), 10);
         assert_eq!(s.tx_buffer.get_allocated(0, 10), b"0123456789");
+    }
+
+    #[test]
+    fn test_placed_span_live_bounds() {
+        let mut s = socket_established();
+        assert_eq!(s.send_slice(b"0123456789"), Ok(10));
+        let base = s.tx_buffer.get_allocated(0, 10).as_ptr() as usize;
+        assert!(s.placed_span_live(base, 10));
+        assert!(s.placed_span_live(base + 4, 6));
+        assert!(!s.placed_span_live(base + 4, 7)); // past the allocated tail
+        s.tx_buffer.dequeue_allocated(4); // acked: the front is writable again
+        assert!(!s.placed_span_live(base, 10));
+        assert!(!s.placed_span_live(base, 4));
+        assert!(s.placed_span_live(base + 4, 6));
     }
 
     #[test]

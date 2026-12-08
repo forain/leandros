@@ -429,6 +429,24 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.length += count;
     }
 
+    /// LEANDROS (loplace): true when the `len` elements at address `addr` lie
+    /// entirely inside the currently allocated (not writable) region.
+    pub fn allocated_contains(&self, addr: usize, len: usize) -> bool {
+        let sz = core::mem::size_of::<T>();
+        let base = self.storage.as_ptr() as usize;
+        let cap = self.capacity();
+        if sz == 0 || cap == 0 || addr < base || (addr - base) % sz != 0 {
+            return false;
+        }
+        let idx = (addr - base) / sz;
+        if idx >= cap || len > cap - idx {
+            return false;
+        }
+        // Distance from the first allocated element, wrapping around the storage.
+        let off = if idx >= self.read_at { idx - self.read_at } else { idx + cap - self.read_at };
+        off <= self.length && len <= self.length - off
+    }
+
     /// Return the largest contiguous slice of allocated buffer elements starting
     /// at the given offset past the first allocated element, and up to the given size.
     #[must_use]

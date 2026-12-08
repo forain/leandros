@@ -17,7 +17,14 @@ tag() {  # tag <case>: prefix every JSON line of stdin with rep/os/case
     done
 }
 want() { [ -z "$CASES" ] && return 0; case " $CASES " in *" $1 "*) return 0 ;; esac; return 1; }
-run1() { name="$1"; shift; want "$name" || return 0; "$@" 2>&1 | tag "$name"; }
+# STATS=1: per run, one "STAT <case> <before> | <after>" line on stderr: per-CPU /proc/stat rows and, on
+# LeandrOS with sched.prof=1, the /proc/lockstat prof_net counters (lane lop4prof).
+snap() { { grep '^cpu[0-9]' /proc/stat | tr '\n' ';'; grep '^prof_net' /proc/lockstat 2>/dev/null | tr '\n' ';'; } 2>/dev/null; }
+run1() {
+    name="$1"; shift; want "$name" || return 0
+    if [ -n "$STATS" ]; then s0="$(snap)"; "$@" 2>&1 | tag "$name"; echo "STAT $name $* :: $s0 | $(snap)" >&2
+    else "$@" 2>&1 | tag "$name"; fi
+}
 
 for g in $GROUPS_; do
     case "$g" in
