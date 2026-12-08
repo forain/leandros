@@ -16,7 +16,7 @@ def drv(*args, timeout=200, env=None):
     return p.returncode, p.stdout + p.stderr
 
 
-def phase(arch, run_id, name, drive_fmt, cmds, expect):
+def phase(arch, run_id, name, drive_fmt, cmds, expect, cmdline=""):
     """One boot with a scratch NVMe disk; `cmds` run in order, every `expect` marker must appear.
     drive_fmt: `-drive` arguments for the disk (with {img} and {cfg} placeholders)."""
     img = os.path.join(REPO, f"blkzc-{run_id}-{name}.img")
@@ -29,7 +29,7 @@ def phase(arch, run_id, name, drive_fmt, cmds, expect):
     boot_img = os.path.join(REPO, f"blkzc-{run_id}-{name}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
-    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img, "nvme.quirks=amzn nvme.rw=1"],
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img, ("nvme.quirks=amzn nvme.rw=1 " + cmdline).strip()],
                    check=True, stdout=subprocess.DEVNULL)
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
@@ -73,6 +73,11 @@ def main():
         phase(arch, run_id, "err",
               "-drive if=none,id=nv,driver=raw,file.driver=blkdebug,file.config={cfg},file.image.driver=file,file.image.filename={img}",
               ["blkzctest /dev/nvme1n1 err; echo BLKZC_RC=$?"], ["PASS blkzctest err", "BLKZC_RC=0"]),
+        # exit_group while a sibling thread is blocked in a zero-copy read (hung nvme_irq before), and on the bounce path.
+        phase(arch, run_id, "xit", slow, ["blkzctest /dev/nvme1n1 xit; echo BLKZC_RC=$?", "echo ALIVE_AFTER_XIT"],
+              ["PASS blkzctest xit", "BLKZC_RC=0", "ALIVE_AFTER_XIT"]),
+        phase(arch, run_id, "xitb", slow, ["blkzctest /dev/nvme1n1 xit; echo BLKZC_RC=$?", "echo ALIVE_AFTER_XIT"],
+              ["PASS blkzctest xit", "BLKZC_RC=0", "ALIVE_AFTER_XIT"], cmdline="nvme.zc=0"),
     ]
     print("PASS blkzc" if all(results) else "FAIL blkzc")
     return 0 if all(results) else 1

@@ -57,6 +57,41 @@ static int mode_err(int fd)
     return fail;
 }
 
+/* Mode `xit`: a process calls exit_group while a sibling thread is blocked in a zero-copy
+ * (or, with nvme.zc=0, bounce) read of a throttled disk. Each round runs in a child; the
+ * parent checks it was reaped and the machine keeps working (the kernel used to spin forever
+ * in nvme_irq -> KWaitQueue::wake_all after the stack of the dying waiter was freed). */
+static int xit_fd;
+static void *xit_reader(void *a)
+{
+    (void)a;
+    unsigned char *b = mmap(NULL, 16u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pread(xit_fd, b, 16u << 20, 0);
+    return NULL;
+}
+static int mode_xit(int fd)
+{
+    xit_fd = fd;
+    int bad = 0;
+    for (int round = 0; round < 6; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            pthread_create(&t, NULL, xit_reader, NULL);
+            usleep(50000 + round * 40000);
+            _exit(0);
+        }
+        int st = 0;
+        if (waitpid(p, &st, 0) != p) bad++;
+        usleep(300000);
+    }
+    /* The disk still works after the killed reads. */
+    unsigned char *b = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pread(fd, b, 1 << 20, 0) != 1 << 20) bad++;
+    puts(bad ? "FAIL blkzctest xit" : "PASS blkzctest xit");
+    return bad;
+}
+
 static unsigned char pat(size_t i) { return (unsigned char)((i * 2654435761u >> 13) ^ (i >> 9) ^ 0x5a); }
 
 static void *forker(void *a)
@@ -89,6 +124,7 @@ int main(int argc, char **argv)
     buf = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED) { perror("mmap"); return 2; }
     if (argc > 2 && !strcmp(argv[2], "err")) return mode_err(fd);
+    if (argc > 2 && !strcmp(argv[2], "xit")) return mode_xit(fd);
     for (size_t i = 0; i < LEN; i++) buf[i] = pat(i);
     for (size_t off = 0; off < LEN; off += 512 * 1024)
         if (pwrite(fd, buf + off, 512 * 1024, off) != 512 * 1024) { perror("pwrite"); return 2; }
