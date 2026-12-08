@@ -20,7 +20,7 @@ KT = os.environ.get("KTEST_NAME", "kmodkapi")
 
 
 def drv(*args, timeout=200, env=None):
-    p = subprocess.run(DRV + list(args), capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
+    p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
 
 
