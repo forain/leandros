@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -87,6 +88,53 @@ static int accept_wait(int l, int ms) {
     return accept(l, 0, 0);
 }
 
+static int ping_id = 0x4c53;
+static double ping_wait = 2.0, ping_lat;
+static int ping_slice = 200; /* ms per poll() call */
+static int ping_once(int seq);
+// The nettest sequence that used to lose the first echo: a TCP pair on 127.0.0.3 and a UDP pair on
+// 127.0.0.5, a holder killed with an accepted shard socket, then an echo with a pid-derived ident.
+static void case_nettestlike(void) {
+    for (int round = 0; round < 6; round++) {
+        int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000003)}; socklen_t sl = sizeof a;
+        if (bind(l, (void *)&a, sl) || listen(l, 4)) { CHECK(0, "nettestlike bind"); return; }
+        getsockname(l, (void *)&a, &sl);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(c, (void *)&a, sl)) { CHECK(0, "nettestlike connect %d", errno); close(l); close(c); return; }
+        int s = accept_wait(l, 3000);
+        pid_t p = fork();
+        if (p == 0) { close(c); close(l); for (;;) sleep(1000); }
+        usleep(100000); kill(p, SIGKILL); waitpid(p, 0, 0);
+        char b[4]; send(c, "hi", 2, 0); if (s >= 0) { recv(s, b, 2, 0); close(s); }
+        close(c); close(l);
+        ping_id = (getpid() ^ 0x5a00) & 0xffff;
+        int ok = ping_once(0x5a5a);
+        if (ok != 1) printf("NOTE nettestlike %d: first echo after TCP + kill got no reply (%d)\n", round, ok);
+    }
+}
+// Echo replies for a spread of idents after shards exist (the pid-derived ident of nettest).
+static void case_identscan(void) {
+    int port, l = mk_listener(&port); if (l < 0) return;
+    int c = connect_to(port, 0), s = accept_wait(l, 3000); if (c >= 0) close(c); if (s >= 0) close(s); close(l);
+    ping_wait = 6.0; ping_slice = 10;
+    char before[4096], after[4096]; read_file("/proc/net/nic", before, sizeof before);
+    int r1 = ping_once(1);
+    read_file("/proc/net/nic", after, sizeof after);
+    printf("identscan: first echo after the pair: %d, %.3f s\n", r1, ping_lat);
+    if (r1 != 1 || ping_lat > 0.1) {
+        for (char *q = strtok(after, "\n"); q; q = strtok(0, "\n")) if (strstr(q, "netd")) printf("  after: %s\n", q);
+        for (char *q = strtok(before, "\n"); q; q = strtok(0, "\n")) if (strstr(q, "netd")) printf("  before: %s\n", q);
+    }
+    ping_slice = 200; ping_wait = 0.4; int bad = 0, first = -1;
+    for (int id = 1; id < 1200; id++) {
+        ping_id = id ^ 0x5a00;
+        if (ping_once(id) != 1) { if (first < 0) first = id; if (bad++ < 8) printf("identscan: no reply for ident 0x%x (seq %d)\n", ping_id, id); }
+    }
+    ping_wait = 2.0; ping_id = 0x4c53;
+    if (bad) printf("NOTE identscan: %d idents without a reply, first %d (open: first raw echo after a shard pair can be late, see TODO)\n", bad, first);
+}
 static char sbuf[1 << 20];
 static void case_leak(int iters) {
     int port, l = mk_listener(&port); if (l < 0) return;
@@ -165,7 +213,7 @@ static void case_procnet(void) {
 // Raw ICMP echo to 127.0.0.1; true if a reply (type 0) arrives within 2 s.
 static int ping_once(int seq) {
     int r = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP); if (r < 0) return -errno;
-    unsigned char p[16] = {8, 0, 0, 0, 0x4c, 0x53, seq >> 8, seq & 255, 'l', 'o', 's', 'h', 'a', 'r', 'd', 0};
+    unsigned char p[16] = {8, 0, 0, 0, ping_id >> 8, ping_id & 255, seq >> 8, seq & 255, 'l', 'o', 's', 'h', 'a', 'r', 'd', 0};
     uint32_t sum = 0; for (int i = 0; i < 16; i += 2) sum += p[i] << 8 | p[i + 1];
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     sum = ~sum; p[2] = sum >> 8; p[3] = sum;
@@ -173,8 +221,8 @@ static int ping_once(int seq) {
     int ok = 0;
     if (sendto(r, p, sizeof p, 0, (void *)&a, sizeof a) == sizeof p) {
         double t = now();
-        while (now() - t < 2.0) {
-            struct pollfd pf = {r, POLLIN, 0}; if (poll(&pf, 1, 200) != 1) continue;
+        while ((ping_lat = now() - t) < ping_wait) {
+            struct pollfd pf = {r, POLLIN, 0}; if (poll(&pf, 1, ping_slice) != 1) continue;
             unsigned char b[128]; ssize_t n = recv(r, b, sizeof b, 0);
             int ih = n > 0 ? (b[0] & 15) * 4 : 0;
             if (n > ih + 7 && b[ih] == 0 && b[ih + 6] == (seq >> 8) && b[ih + 7] == (seq & 255)) { ok = 1; break; }
@@ -185,7 +233,7 @@ static int ping_once(int seq) {
 #define STREAM_BYTES (24u << 20)
 struct sj { int fd; long got; };
 static void *drain(void *a) { struct sj *j = a; static char b[65536]; ssize_t r; while ((r = read(j->fd, b, sizeof b)) > 0) j->got += r; return 0; }
-static void *feed(void *a) { struct sj *j = a; static char b[65536]; memset(b, 7, sizeof b); for (long s = 0; s < STREAM_BYTES; ) { ssize_t w = write(j->fd, b, sizeof b); if (w <= 0) break; s += w; } shutdown(j->fd, SHUT_WR); return 0; }
+static void *feed(void *a) { struct sj *j = a; static char b[65536]; memset(b, 7, sizeof b); for (long s = 0; s < STREAM_BYTES; ) { ssize_t w = write(j->fd, b, sizeof b); if (w <= 0) break; s += w; j->got = s; } shutdown(j->fd, SHUT_WR); return 0; }
 static void case_rawicmp(void) {
     int port, l = mk_listener(&port); if (l < 0) return;
     int c = connect_to(port, 0), s = accept_wait(l, 3000);
@@ -197,7 +245,7 @@ static void case_rawicmp(void) {
     for (int i = 0; i < 3; i++) { int r = ping_once(1 + i); if (r < 0) { CHECK(0, "rawicmp: raw socket errno %d", -r); break; } ok += r; }
     CHECK(ok == 3, "rawicmp: %d of 3 echo replies mid-stream", ok);
     pthread_join(tf, 0); close(c); pthread_join(td, 0); close(s); close(l);
-    CHECK(dj.got == STREAM_BYTES, "rawicmp: stream got %ld of %u", dj.got, STREAM_BYTES);
+    CHECK(dj.got == fj.got && fj.got >= STREAM_BYTES, "rawicmp: stream got %ld of %ld", dj.got, fj.got);
     // Streams started after the raw socket closed are placed again (the observer gate is off).
     int ok2 = 0; for (int i = 0; i < 3; i++) ok2 += ping_once(10 + i) > 0;
     CHECK(ok2 == 3, "rawicmp: %d of 3 echo replies on an idle lo", ok2);
@@ -234,7 +282,7 @@ int main(int argc, char **argv) {
     if (old < 0) { printf("FAIL: no /proc/sys/net/core/loshard\n"); return 1; }
     sysctl_set(k);
     memset(sbuf, 'a', sizeof sbuf);
-    case_forkfd(); case_procnet(); case_rawicmp();
+    case_identscan(); case_nettestlike(); case_forkfd(); case_procnet(); case_rawicmp();
     case_lrace(300);
     case_leak(iters);
     sysctl_set(old);

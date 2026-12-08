@@ -1248,6 +1248,12 @@ static void connect_unspec(void) {
     pass(N);
 }
 
+/* NETTEST_ONLY=name,name: run just those groups (a bisection aid); unset runs all. */
+static int want(const char *name) {
+    const char *o = getenv("NETTEST_ONLY");
+    return !o || strstr(o, name) != NULL;
+}
+
 int main(int argc, char **argv) {
     const char *gw = NULL, *name = "example.com", *http = NULL;
     char dns[64] = "";
@@ -1272,29 +1278,29 @@ int main(int argc, char **argv) {
 
     proc_net_route(rgw, rif, have_route);
     long long tx0 = have_route ? dev_tx_packets(rif) : -1;
-    icmp_echo_case("icmp_raw", SOCK_RAW, gw);
-    icmp_echo_case("icmp_dgram", SOCK_DGRAM, gw);
-    icmp_timeout_cases();
-    icmp_peek_cases(gw);
-    ping_tool(gw);
-    udp_dns_raw(dns, name);
-    udp_getaddrinfo(name);
-    tcp_dns(dns, name);
-    tcp_http(http);
-    tcp_shutdown();
-    tcp_kill_closes();
-    lo_slash8();
-    raw_close_delivers();
-    icmp_sockopt();
-    tcp_nodelay();
-    tcp_nodelay_latency(dns, rif);
-    tcp_keepalive();
-    tcp_keepalive_probes(dns, rif);
-    proc_net_dev(rif, tx0);
-    proc_net_tcp();
-    proc_net_udp();
-    proc_net_unix();
-    connect_unspec();
+    if (want("icmp_echo_case_icmp_raw")) icmp_echo_case("icmp_raw", SOCK_RAW, gw);
+    if (want("icmp_echo_case_icmp_dgram")) icmp_echo_case("icmp_dgram", SOCK_DGRAM, gw);
+    if (want("icmp_timeout_cases")) icmp_timeout_cases();
+    if (want("icmp_peek_cases")) icmp_peek_cases(gw);
+    if (want("ping_tool")) ping_tool(gw);
+    if (want("udp_dns_raw")) udp_dns_raw(dns, name);
+    if (want("udp_getaddrinfo")) udp_getaddrinfo(name);
+    if (want("tcp_dns")) tcp_dns(dns, name);
+    if (want("tcp_http")) tcp_http(http);
+    if (want("tcp_shutdown")) tcp_shutdown();
+    if (want("tcp_kill_closes")) tcp_kill_closes();
+    if (want("lo_slash8")) lo_slash8();
+    if (want("raw_close_delivers")) raw_close_delivers();
+    if (want("icmp_sockopt")) icmp_sockopt();
+    if (want("tcp_nodelay")) tcp_nodelay();
+    if (want("tcp_nodelay_latency")) tcp_nodelay_latency(dns, rif);
+    if (want("tcp_keepalive")) tcp_keepalive();
+    if (want("tcp_keepalive_probes")) tcp_keepalive_probes(dns, rif);
+    if (want("proc_net_dev")) proc_net_dev(rif, tx0);
+    if (want("proc_net_tcp")) proc_net_tcp();
+    if (want("proc_net_udp")) proc_net_udp();
+    if (want("proc_net_unix")) proc_net_unix();
+    if (want("connect_unspec")) connect_unspec();
 
     printf("nettest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail > 100 ? 100 : nfail;
