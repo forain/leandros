@@ -61,11 +61,20 @@ pub type IrqFlags = usize;
 
 /// Mask interrupts on this CPU and return the previous state.
 #[inline(always)]
-pub fn irq_save() -> IrqFlags { unsafe { arch_interrupt_save() } }
+#[track_caller]
+pub fn irq_save() -> IrqFlags {
+    let f = unsafe { arch_interrupt_save() };
+    if crate::lockdep::on() { crate::lockdep::note_save(f, core::panic::Location::caller()); }
+    f
+}
 
 /// Restore the interrupt state saved by [`irq_save`].
 #[inline(always)]
-pub fn irq_restore(f: IrqFlags) { unsafe { arch_interrupt_restore(f) } }
+#[track_caller]
+pub fn irq_restore(f: IrqFlags) {
+    if crate::lockdep::on() { crate::lockdep::note_restore(f, core::panic::Location::caller()); }
+    unsafe { arch_interrupt_restore(f) }
+}
 
 // ── RawSpinLock / KSpinLock ──────────────────────────────────────────────────
 
@@ -84,9 +93,11 @@ impl RawSpinLock {
     /// Acquire with IRQs masked. Returns the IRQ state to pass to
     /// [`Self::unlock_irqrestore`].
     #[inline]
+    #[track_caller]
     pub fn lock_irqsave(&self) -> IrqFlags {
         let f = irq_save();
         irqctx::atomic_inc();
+        if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(self as *const _ as usize, true); }
         self.lock_raw();
         f
     }
@@ -95,6 +106,7 @@ impl RawSpinLock {
     #[inline]
     pub fn unlock_irqrestore(&self, f: IrqFlags) {
         self.unlock_raw();
+        if crate::lockdep::on() { crate::lockdep::release(self as *const _ as usize); }
         irqctx::atomic_dec();
         irq_restore(f);
     }
@@ -102,10 +114,12 @@ impl RawSpinLock {
     /// Try to acquire (IRQs masked on success; on failure the IRQ state is
     /// unchanged).
     #[inline]
+    #[track_caller]
     pub fn try_lock_irqsave(&self) -> Option<IrqFlags> {
         let f = irq_save();
         if self.locked.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             irqctx::atomic_inc();
+            if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(self as *const _ as usize, false); }
             Some(f)
         } else {
             irq_restore(f);
@@ -150,11 +164,13 @@ pub struct KSpinGuard<'a, T> {
 impl<T> KSpinLock<T> {
     pub const fn new(v: T) -> Self { Self { raw: RawSpinLock::new(), data: UnsafeCell::new(v) } }
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> KSpinGuard<'_, T> {
         let flags = self.raw.lock_irqsave();
         KSpinGuard { lock: self, flags }
     }
     #[inline]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<KSpinGuard<'_, T>> {
         self.raw.try_lock_irqsave().map(|flags| KSpinGuard { lock: self, flags })
     }

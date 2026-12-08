@@ -502,6 +502,51 @@ static void unbound_recv_case(void) {
     if (!bad) pass(n);
 }
 
+/* A burst of datagrams to 40 other sockets lands in ONE daemon pass: more
+ * changed sockets than the pass's exact key array holds. The pass used to
+ * fall back to waking by bloom bit, which wakes a waiter parked on an
+ * unrelated UDP socket whose bit one of them shares (lane bitsonly). */
+static void udp_burst_case(void) {
+    const char *n = "udp_burst";
+    if (skipped(n)) return;
+    enum { N = 40, ROUNDS = 30 };
+    int s = socket(AF_INET, SOCK_DGRAM, 0), src = socket(AF_INET, SOCK_DGRAM, 0);
+    int d[N];
+    if (s < 0 || src < 0) { fail(n, "socket: errno %d", errno); return; }
+    struct sockaddr_in to[N];
+    for (int i = 0; i < N; i++) {
+        d[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        if (d[i] < 0) { fail(n, "socket: errno %d", errno); return; }
+        to[i] = bind_lo(d[i]);
+    }
+    struct sockaddr_in me = bind_lo(s);
+    struct waiter w = { .op = OP_RECV, .fd = s };
+    pthread_t th;
+    if (start(&w, &th)) { fail(n, "pthread_create"); return; }
+    struct sysw p = wait_parked(&w.tid);
+    if (w.returned || !p.found || p.state != 'S' || !p.mask || p.mask == ~0ULL) {
+        fail(n, "waiter not parked narrow (mask %llx)", p.mask); return;
+    }
+    struct sysw a = sysstat_w(w.tid);
+    char b[64];
+    for (int r = 0; r < ROUNDS; r++) {
+        for (int i = 0; i < N; i++) sendto(src, "x", 1, 0, (struct sockaddr *)&to[i], sizeof to[i]);
+        msleep(15);
+        for (int i = 0; i < N; i++) while (recv(d[i], b, sizeof b, 0) > 0) {}
+    }
+    struct sysw e = sysstat_w(w.tid);
+    unsigned long long dw = e.pwakes - a.pwakes;
+    printf("%s: %d rounds x %d sockets, %llu wakes\n", n, ROUNDS, N, dw);
+    int bad = 0;
+    if (w.returned) { fail(n, "the waiter returned with no event"); bad = 1; }
+    else if (dw != 0) { fail(n, "unrelated UDP burst woke the waiter %llu times", dw); bad = 1; }
+    if (!w.returned) { sendto(src, "x", 1, 0, (struct sockaddr *)&me, sizeof me); }
+    pthread_join(th, NULL);
+    for (int i = 0; i < N; i++) close(d[i]);
+    close(s); close(src);
+    if (!bad) pass(n);
+}
+
 static void unbound_epollet_case(void) {
     const char *n = "unbound_epollet";
     if (skipped(n)) return;
@@ -671,7 +716,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-x") && i + 1 < argc && n_skips < 16) skips[n_skips++] = argv[++i];
     setvbuf(stdout, NULL, _IOLBF, 0);
-    static const char *all[] = { "tcp_recv", "udp_recv", "udpany_recv", "unbound_recv", "unbound_epollet",
+    static const char *all[] = { "tcp_recv", "udp_recv", "udpany_recv", "unbound_recv", "udp_burst", "unbound_epollet",
                                  "icmp_recv", "icmp_unbound", "connect_pending", "connect_lo" };
     int sfd = open("/proc/sysstat", O_RDONLY);
     if (sfd < 0) {
@@ -683,6 +728,7 @@ int main(int argc, char **argv) {
         udp_recv_case("udp_recv", INADDR_LOOPBACK);
         udp_recv_case("udpany_recv", INADDR_ANY);
         unbound_recv_case();
+        udp_burst_case();
         unbound_epollet_case();
         icmp_recv_case();
         icmp_unbound_case();

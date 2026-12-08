@@ -174,7 +174,9 @@ impl<T: ?Sized, R: RelaxStrategy> SpinMutex<T, R> {
     /// }
     /// ```
     #[inline(always)]
+    #[track_caller]
     pub fn lock(&self) -> SpinMutexGuard<T> {
+        crate::held::ld(crate::held::LD_ENTER, &self.lock as *const _ as usize, Some(core::panic::Location::caller()));
         // Can fail to lock even if the spinlock is not locked. May be more efficient than `try_lock`
         // when called in a loop.
         while self
@@ -220,6 +222,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
         // LeandrOS: the release half of a forgotten guard (lock_api's
         // try_lock+forget / unlock, a guard re-taken around a section):
         // without it every forget/force_unlock pair leaked one count.
+        crate::held::ld(crate::held::LD_EXIT, &self.lock as *const _ as usize, None);
         crate::held::released();
         self.lock.store(false, Ordering::Release);
     }
@@ -239,6 +242,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
     /// assert!(maybe_guard2.is_none());
     /// ```
     #[inline(always)]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SpinMutexGuard<T>> {
         // The reason for using a strong compare_exchange is explained here:
         // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
@@ -248,6 +252,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
             .is_ok()
         {
             crate::held::acquired();
+            crate::held::ld(crate::held::LD_TRY, &self.lock as *const _ as usize, Some(core::panic::Location::caller()));
             Some(SpinMutexGuard {
                 lock: &self.lock,
                 data: unsafe { &mut *self.data.get() },
@@ -353,6 +358,7 @@ impl<'a, T: ?Sized> DerefMut for SpinMutexGuard<'a, T> {
 impl<'a, T: ?Sized> Drop for SpinMutexGuard<'a, T> {
     /// The dropping of the MutexGuard will release the lock it was created from.
     fn drop(&mut self) {
+        crate::held::ld(crate::held::LD_EXIT, self.lock as *const _ as usize, None);
         self.lock.store(false, Ordering::Release);
         crate::held::released();
     }

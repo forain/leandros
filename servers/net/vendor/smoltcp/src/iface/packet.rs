@@ -75,6 +75,7 @@ impl<'p> Packet<'p> {
         _ip_repr: &IpRepr,
         payload: &mut [u8],
         caps: &DeviceCapabilities,
+        skip_tcp_payload: bool,
     ) {
         match self.payload() {
             #[cfg(feature = "proto-ipv4")]
@@ -121,6 +122,10 @@ impl<'p> Packet<'p> {
                     }
                 }
 
+                // LEANDROS (loplace): a placed payload travels out of band.
+                if skip_tcp_payload {
+                    tcp_repr.payload = &[];
+                }
                 tcp_repr.emit(
                     &mut TcpPacket::new_unchecked(payload),
                     &_ip_repr.src_addr(),

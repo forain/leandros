@@ -383,10 +383,48 @@ pub trait RxToken {
     fn meta(&self) -> PacketMeta {
         PacketMeta::default()
     }
+
+    /// LEANDROS: the placed span this frame carries, if any.
+    fn placed(&self) -> Option<PlacedSpan> {
+        None
+    }
+}
+
+/// LEANDROS (lane loplace): a TCP data segment whose payload was not copied
+/// into the frame. `addr`/`len` name the bytes in the sender's transmit ring;
+/// the frame carries the headers and `len` bytes of unwritten (unspecified)
+/// payload room. `src` and `gen` name the sender socket and its ring
+/// generation; the receiver checks both and drops the frame if the sender
+/// was reset or freed meanwhile.
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedSpan {
+    pub addr: usize,
+    pub len: usize,
+    pub gen: u32,
+    pub src: crate::iface::SocketHandle,
+    /// Set by the device when the frame is received: copy the span into the
+    /// frame instead of handing it to the socket (an observer is present).
+    pub materialize: bool,
 }
 
 /// A token to transmit a single network packet.
 pub trait TxToken {
+    /// LEANDROS: the device accepts placed segments right now.
+    fn placed_ok(&self) -> bool {
+        false
+    }
+
+    /// LEANDROS: as `consume`, for a frame whose TCP payload `f` did not write;
+    /// the device must deliver `span` with the frame.
+    #[allow(unused_variables)]
+    fn consume_placed<R, F>(self, len: usize, span: PlacedSpan, f: F) -> R
+    where
+        Self: Sized,
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        self.consume(len, f)
+    }
+
     /// Consumes the token to send a single network packet.
     ///
     /// This method constructs a transmit buffer of size `len` and calls the passed

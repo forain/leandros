@@ -289,3 +289,6 @@ The udpfast (waker registered once, stack-staged sends) and txresv/ringresv
 (TCP reserve/commit) sections are both kept. In `handle_send_k` the TCP
 reserve path is tried first (stream, no kdata, len >= TXRESV_MIN); every other
 send uses udpfast's stack-staged buffer.
+
+Lane lolock (2026-12-08): `socket::tcp::PROF_BEGIN/PROF_END` fn-pointer hooks around the rx payload copy
+(`write_unallocated` in `process`); the net server installs them (profiling counter n15). Unset = no-op.

@@ -1,0 +1,14 @@
+# Pure lockdep-lite checker core (class table, IRQ-safety rules, lock-order
+# edges, held stacks). No kernel integration and no dependencies; the kernel
+# glue is sched/src/lockdep.rs.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p lockdep-core --target x86_64-unknown-linux-gnu
+[package]
+name = "lockdep-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

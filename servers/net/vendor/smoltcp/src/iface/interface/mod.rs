@@ -97,6 +97,15 @@ pub struct Interface {
 /// methods on the `Interface` in this time (since its `device` field is borrowed
 /// exclusively). However, it is still possible to call methods on its `inner` field.
 pub struct InterfaceInner {
+    /// LEANDROS (loplace): a TCP socket's dispatch offers its payload (addr, len, ring gen)
+    /// to be handed over without a copy; consumed by `dispatch_ip`.
+    pub(crate) placed_tx: Option<(usize, usize, u32)>,
+    /// Handle of the socket being dispatched (set by `socket_egress` for TCP).
+    pub(crate) placed_src: Option<crate::iface::SocketHandle>,
+    /// `dispatch_ip` queued a placed segment; `socket_egress` pins the sender.
+    pub(crate) placed_sent: bool,
+    /// The payload of the TCP segment being processed (`socket_ingress`).
+    pub(crate) placed_rx: Option<(usize, usize)>,
     /// LEANDROS: slots of the sockets the packet being processed was handed
     /// to; moved into the socket set's change set after each packet.
     pub(crate) hits: alloc::vec::Vec<u32>,
@@ -251,6 +260,10 @@ impl Interface {
             egress_work: alloc::vec::Vec::new(),
             seen_epoch: 0,
             inner: InterfaceInner {
+                placed_tx: None,
+                placed_src: None,
+                placed_sent: false,
+                placed_rx: None,
                 hits: alloc::vec::Vec::new(),
                 epoch: 0,
                 now,
@@ -674,9 +687,36 @@ impl Interface {
 
         while let Some((rx_token, tx_token)) = device.receive(self.inner.now) {
             let rx_meta = rx_token.meta();
+            // LEANDROS (loplace): a placed segment. The sender must still be the
+            // socket (and ring generation) that emitted it; else the frame is lost
+            // (as on a wire, the sender was reset). The pin is released here.
+            let mut placed_rx = None;
+            let mut materialize = None;
+            if let Some(sp) = rx_token.placed() {
+                let mut live = false;
+                #[cfg(feature = "socket-tcp")]
+                if let Some(s) = sockets.try_get_mut::<crate::socket::tcp::Socket>(sp.src) {
+                    live = s.buf_gen() == sp.gen && s.placed_span_live(sp.addr, sp.len);
+                    s.placed_unpin();
+                }
+                if !live {
+                    processed_any = true;
+                    continue;
+                }
+                if sp.materialize { materialize = Some(sp); } else { placed_rx = Some((sp.addr, sp.len)); }
+            }
+            self.inner.placed_rx = placed_rx;
             rx_token.consume(|frame| {
                 if frame.is_empty() {
                     return;
+                }
+                if let Some(sp) = materialize {
+                    // SAFETY: the sender's ring generation matched and its pin was held
+                    // until now; the span is in its allocated (unwritable) region.
+                    #[allow(unsafe_code)]
+                    let src = unsafe { core::slice::from_raw_parts(sp.addr as *const u8, sp.len) };
+                    let n = frame.len();
+                    frame[n - sp.len..].copy_from_slice(src);
                 }
 
                 match self.inner.caps.medium {
@@ -732,6 +772,7 @@ impl Interface {
                 }
                 processed_any = true;
             });
+            self.inner.placed_rx = None;
             // LEANDROS: the sockets that packet reached change state.
             while let Some(i) = self.inner.hits.pop() {
                 sockets.hit(i as usize);
@@ -877,13 +918,24 @@ impl Interface {
                     })
                 }
                 #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Tcp(tcp)),
-                    )
-                }),
+                Socket::Tcp(socket) => {
+                    self.inner.placed_src = Some(item.meta.handle);
+                    self.inner.placed_tx = None;
+                    let r = socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
+                        respond(
+                            inner,
+                            PacketMeta::default(),
+                            Packet::new(ip, IpPayload::Tcp(tcp)),
+                        )
+                    });
+                    self.inner.placed_tx = None;
+                    // LEANDROS (loplace): a placed segment is in flight: the sender's
+                    // ring must outlive it (released at ingress).
+                    if core::mem::take(&mut self.inner.placed_sent) {
+                        socket.placed_pin();
+                    }
+                    r
+                }
                 #[cfg(feature = "socket-dhcpv4")]
                 Socket::Dhcpv4(socket) => {
                     socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
@@ -1940,12 +1992,25 @@ impl InterfaceInner {
             Ok(())
         };
 
-        // Emit function for the IP header and payload.
-        let emit_ip = |repr: &IpRepr, mut tx_buffer: &mut [u8]| {
+        // LEANDROS (loplace): a TCP data segment offered for placement, if the
+        // device takes it and the packet is exactly the offered span.
+        let placed_span = match self.placed_tx.take() {
+            Some((addr, len, gen)) if tx_token.placed_ok() => match (packet.payload(), self.placed_src) {
+                #[cfg(feature = "socket-tcp")]
+                (IpPayload::Tcp(t), Some(src)) if t.payload.as_ptr() as usize == addr && t.payload.len() == len => {
+                    Some(crate::phy::PlacedSpan { addr, len, gen, src, materialize: false })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+
+        // Emit function for the IP header and payload (`skip`: the TCP payload is placed).
+        let emit_ip = |repr: &IpRepr, mut tx_buffer: &mut [u8], skip: bool| {
             repr.emit(&mut tx_buffer, &self.caps.checksum);
 
             let payload = &mut tx_buffer[repr.header_len()..];
-            packet.emit_payload(repr, payload, &caps)
+            packet.emit_payload(repr, payload, &caps, skip)
         };
 
         let total_ip_len = ip_repr.buffer_len();
@@ -2015,7 +2080,7 @@ impl InterfaceInner {
                         repr.payload_len = first_frag_ip_len - repr.buffer_len();
 
                         // Emit the IP header to the buffer.
-                        emit_ip(&ip_repr, &mut frag.buffer);
+                        emit_ip(&ip_repr, &mut frag.buffer, false);
 
                         let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut frag.buffer[..]);
                         frag.ipv4.ident = ipv4_id;
@@ -2061,14 +2126,15 @@ impl InterfaceInner {
                     tx_token.set_meta(meta);
 
                     // No fragmentation is required.
-                    tx_token.consume(total_len, |mut tx_buffer| {
+                    let skip = placed_span.is_some();
+                    let f = |mut tx_buffer: &mut [u8]| -> Result<(), DispatchError> {
                         #[cfg(feature = "medium-ethernet")]
                         if matches!(self.caps.medium, Medium::Ethernet) {
                             emit_ethernet(&ip_repr, tx_buffer)?;
                             tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
                         }
 
-                        emit_ip(&ip_repr, tx_buffer);
+                        emit_ip(&ip_repr, tx_buffer, skip);
                         // LEANDROS: IP_TOS.
                         if meta.tos != 0 || meta.nodf {
                             let mut p = Ipv4Packet::new_unchecked(&mut tx_buffer[..]);
@@ -2080,7 +2146,14 @@ impl InterfaceInner {
                             }
                         }
                         Ok(())
-                    })
+                    };
+                    match placed_span {
+                        Some(sp) => {
+                            self.placed_sent = true;
+                            tx_token.consume_placed(total_len, sp, f)
+                        }
+                        None => tx_token.consume(total_len, f),
+                    }
                 }
             }
             #[cfg(feature = "proto-ipv6")]
@@ -2116,7 +2189,7 @@ impl InterfaceInner {
                             frag.ipv6.dst_hardware_addr = dst_hardware_addr;
                         }
                         // The whole packet: header, then payload.
-                        emit_ip(&ip_repr, &mut frag.buffer);
+                        emit_ip(&ip_repr, &mut frag.buffer, false);
                         let repr = match &ip_repr { IpRepr::Ipv6(r) => *r, _ => unreachable!() };
                         frag.is_v6 = true;
                         frag.packet_len = total_ip_len;
@@ -2140,20 +2213,28 @@ impl InterfaceInner {
                         Ok(())
                     }
                 } else {
-                    tx_token.consume(total_len, |mut tx_buffer| {
+                    let skip = placed_span.is_some();
+                    let f = |mut tx_buffer: &mut [u8]| -> Result<(), DispatchError> {
                         #[cfg(feature = "medium-ethernet")]
                         if matches!(self.caps.medium, Medium::Ethernet) {
                             emit_ethernet(&ip_repr, tx_buffer)?;
                             tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
                         }
 
-                        emit_ip(&ip_repr, tx_buffer);
+                        emit_ip(&ip_repr, tx_buffer, skip);
                         // LEANDROS: IPV6_TCLASS.
                         if meta.tos != 0 {
                             Ipv6Packet::new_unchecked(&mut tx_buffer[..]).set_traffic_class(meta.tos);
                         }
                         Ok(())
-                    })
+                    };
+                    match placed_span {
+                        Some(sp) => {
+                            self.placed_sent = true;
+                            tx_token.consume_placed(total_len, sp, f)
+                        }
+                        None => tx_token.consume(total_len, f),
+                    }
                 }
             }
         }

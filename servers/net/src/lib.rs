@@ -1971,8 +1971,25 @@ pub(crate) fn bump_stack_gen() { STACK_GEN.fetch_add(1, Ordering::AcqRel); }
 /// id; see `iface`). No two stacks are ever locked at the same time — every
 /// caller takes one, finishes with it, and only then takes another.
 #[inline]
-fn stack_for(sid: Sid) -> spin::MutexGuard<'static, Option<NetStack>> {
-    STACKS[(sid as usize).min(MAX_STACKS - 1)].lock()
+fn stack_for(sid: Sid) -> StackGuard {
+    let m = &STACKS[(sid as usize).min(MAX_STACKS - 1)];
+    if sid != LO || !sched::prof::on() { return StackGuard { g: m.lock(), t0: 0 }; }
+    // Profiled loopback lock (lane lop4prof): spin and hold cycles.
+    let t = sched::prof::cyc();
+    let (g, cont) = match m.try_lock() { Some(g) => (g, false), None => (m.lock(), true) };
+    let t1 = sched::prof::cyc();
+    sched::prof::nadd(0, 1);
+    if cont { sched::prof::nadd(1, 1); sched::prof::nadd(2, t1.wrapping_sub(t)); }
+    StackGuard { g, t0: t1 }
+}
+
+/// A stack lock guard; `t0 != 0` only for a profiled `STACKS[LO]` hold.
+struct StackGuard { g: spin::MutexGuard<'static, Option<NetStack>>, t0: u64 }
+impl core::ops::Deref for StackGuard { type Target = Option<NetStack>; #[inline(always)] fn deref(&self) -> &Self::Target { &self.g } }
+impl core::ops::DerefMut for StackGuard { #[inline(always)] fn deref_mut(&mut self) -> &mut Option<NetStack> { &mut self.g } }
+impl Drop for StackGuard {
+    #[inline(always)]
+    fn drop(&mut self) { if self.t0 != 0 { sched::prof::nadd(3, sched::prof::cyc().wrapping_sub(self.t0)); } }
 }
 
 /// A socket whose smoltcp socket is gone (its stack was freed by a link
@@ -2908,6 +2925,8 @@ pub struct NetStack {
     /// every epoll_wait while the socket stays writable. A socket that never
     /// moved reports 0. Listeners keep theirs in `listen::Listen::seq`.
     pub inet_seq: alloc::collections::BTreeMap<SocketHandle, u64>,
+    /// Raw observer sockets on this stack (see `lotap`).
+    pub lo_tap: lotap::Tap,
 }
 
 /// Source of `NetStack::inet_seq` values: global and monotonic, never
@@ -2944,6 +2963,7 @@ fn read_net_knobs() {
             for &b in b"netd: unknown tcp.cc= value (want none|reno|cubic), using cubic\n" { unsafe { arch_serial_putc(b); } }
         }
     }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sack") { t::SACK_MODE.store(v.min(2) as u8, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
@@ -2978,7 +2998,19 @@ fn alloc_net_buf(want: usize, min: usize) -> alloc::vec::Vec<u8> {
 impl NetStack {
     /// Free a socket: now, or once its last ring reservation commits when it
     /// is pinned. The only way to remove one (see `sockfree`).
+    /// Add a raw ICMP socket: an observer of this stack's frames (`lotap`).
+    pub fn add_raw(&mut self, socket: icmp::Socket<'static>) -> SocketHandle {
+        let h = self.socket_set.add(socket);
+        self.lo_tap.note_open(h);
+        h
+    }
+
+    /// No raw socket or tap observes this loopback stack's frames (the gate for placed segments).
+    #[allow(dead_code)]
+    pub fn lo_plain(&self) -> bool { self.loopback_dev.is_some() && self.lo_tap.lo_plain() }
+
     pub fn remove_socket(&mut self, h: SocketHandle) {
+        self.lo_tap.note_close(h);
         sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
     }
 }
@@ -3295,6 +3327,7 @@ fn reap_orphans(s: &mut NetStack) {
     let now = sched::ticks();
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
+    let tap = &mut s.lo_tap;
     s.orphans.retain(|&(h, deadline)| {
         // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
         // is answered with an RST, as on Linux: the writer must not stay
@@ -3318,7 +3351,7 @@ fn reap_orphans(s: &mut NetStack) {
             },
             None => return false,
         } || now >= deadline;
-        if done { sockfree::remove(set, dead, h); }
+        if done { tap.note_close(h); sockfree::remove(set, dead, h); }
         !done
     });
 }
@@ -3760,9 +3793,14 @@ mod mld2;
 mod udpany;
 mod icmpany;
 mod syngate;
+mod lotap;
 mod sa;
 
 pub fn init() {
+    fn pb() -> u64 { if sched::prof::on() { sched::prof::cyc() } else { 0 } }
+    fn pe(t: u64) { sched::prof::nadd(15, sched::prof::cyc().wrapping_sub(t)); }
+    smoltcp::socket::tcp::PROF_BEGIN.store(pb as fn() -> u64 as usize, Ordering::Relaxed);
+    smoltcp::socket::tcp::PROF_END.store(pe as fn(u64) as usize, Ordering::Relaxed);
     mcast::init();
     sched::register_dump_hook(dump_sockets);
     vfs::set_proc_net_gen(procnet::generate);
@@ -3824,6 +3862,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
+        lo_tap: lotap::Tap::new(),
     };
     let sid = iface::sid_of(nif.id);
     let mut stack = stack;
@@ -3890,6 +3929,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
+        lo_tap: lotap::Tap::new(),
     }
 }
 
@@ -4351,7 +4391,7 @@ pub fn net_daemon() -> ! {
             if let Some(ref mut s) = *lo {
                 // Out of the stack for the poll (`poll_stack` takes the whole
                 // stack); the stack lock stays held, so nobody sees it gone.
-                if let Some(mut dev) = s.loopback_dev.take() {
+                if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, LO, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
@@ -4370,7 +4410,7 @@ pub fn net_daemon() -> ! {
         for sid in vif::all_dyn_sids() {
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
-                if let Some(mut dev) = s.loopback_dev.take() {
+                if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, sid, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
@@ -4848,7 +4888,7 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                 let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                 let mut socket = icmp::Socket::new(rx_buffer, tx_buffer);
-                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s.socket_set.add(socket)); }
+                if socket.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s.add_raw(socket)); }
             }
             drop(stack);
             if let Some(socket_handle) = made {
@@ -6636,7 +6676,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             let rx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
                             let tx_buffer = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
                             let mut ns2 = icmp::Socket::new(rx_buffer, tx_buffer);
-                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s2.socket_set.add(ns2)); }
+                            if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = Some(s2.add_raw(ns2)); }
                         }
                         drop(st2);
                         if let Some(h2) = made {
@@ -7214,10 +7254,20 @@ static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
 
+/// Take the loopback device out of the stack for a poll, with placed segments allowed
+/// exactly while nothing but smoltcp's own sockets can see lo frames (lane loplace).
+fn take_lo_dev(s: &mut NetStack) -> Option<syngate::LoopDev> {
+    let ok = s.lo_tap.lo_plain();
+    let mut dev = s.loopback_dev.take()?;
+    dev.set_placed_ok(ok);
+    Some(dev)
+}
+
 /// Poll the loopback stack now. The caller holds the stack lock.
 fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
-    let mut dev = s.loopback_dev.take()?;
+    let mut dev = take_lo_dev(s)?;
     let mut keys = sched::WakeKeys::new();
+    let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
     let mask = {
         let ts = stack_now();
         let (_changed, mask) = poll_stack(s, &mut dev, ts, LO, &mut keys);
@@ -7225,6 +7275,7 @@ fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
     };
     s.loopback_dev = Some(dev);
     reap_orphans(s);
+    if pt != 0 { sched::prof::nadd(8, sched::prof::cyc().wrapping_sub(pt)); sched::prof::nadd(9, 1); }
     let delay = s.interface.poll_delay(stack_now(), &s.socket_set);
     Some(InlinePoll { mask, keys, delay })
 }
@@ -7235,8 +7286,8 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
     let Some(p) = p else { drivers::netdev::kick(); return };
     if p.mask != 0 {
         match p.keys.exact() {
-            Some(ks) => for &k in ks { sched::wake_poll_key(k); },
-            None => sched::wake_poll_tagged(p.mask),
+            Some(ks) => { sched::prof::nadd(12, ks.len() as u64); for &k in ks { sched::wake_poll_key(k); } },
+            None => { sched::prof::nadd(13, 1); sched::wake_poll_tagged(p.mask) },
         }
     }
     if let Some(d) = p.delay {
@@ -7277,7 +7328,9 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     for sp in [rsv.spans.0, rsv.spans.1] {
         if sp.len == 0 || done >= len { continue; }
         let n = sp.len.min(len - done);
+        let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
         let left = unsafe { sched::uaccess::copy_raw(sp.ptr, (buf_ptr + done) as *const u8, n) };
+        if ct != 0 { sched::prof::nadd(4, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(5, (n - left) as u64); }
         done += n - left;
         if left != 0 { faulted = true; break; }
     }
@@ -7326,7 +7379,9 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     for sp in [rsv.spans.0, rsv.spans.1] {
         if sp.len == 0 || done >= len { continue; }
         let n = sp.len.min(len - done);
+        let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
         let left = unsafe { sched::uaccess::copy_raw((buf_ptr + done) as *mut u8, sp.ptr as *const u8, n) };
+        if ct != 0 { sched::prof::nadd(6, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(7, (n - left) as u64); }
         done += n - left;
         if left != 0 { faulted = true; break; }
     }

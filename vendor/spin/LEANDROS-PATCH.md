@@ -23,3 +23,10 @@ Lane tlbc0 (2026-12-06): `held::set_relax_hook`, also called from
 `held::park_poll`. The kernel installs the x86_64 TLB-shootdown ack there so
 every `spin::Mutex` spinner (IRQs masked) acks pending flushes. One relaxed
 load when unset.
+
+Lane lockdep (2026-12-08): `held::set_lockdep_hook` (event, lock-word address,
+call-site `Location`), called by `SpinMutex::lock` (before the CAS, `LD_ENTER`),
+a successful `try_lock` (`LD_TRY`), the guard drop and `force_unlock`
+(`LD_EXIT`). `lock`/`try_lock` (and `Mutex::lock`/`try_lock`) are
+`#[track_caller]`. One relaxed load when unset; the kernel installs it only
+with `lockdep=1|strict` (sched/src/lockdep.rs).

@@ -92,7 +92,7 @@ static SL_N: [[AtomicU64; NSL * NSL]; MC] = [const { [const { AtomicU64::new(0) 
 static SL_C: [[AtomicU64; NSL * NSL]; MC] = [const { [const { AtomicU64::new(0) }; NSL * NSL] }; MC];
 
 #[inline(always)]
-fn cyc() -> u64 {
+pub fn cyc() -> u64 {
     #[cfg(target_arch = "x86_64")]
     unsafe { core::arch::x86_64::_rdtsc() }
     #[cfg(target_arch = "aarch64")]
@@ -119,8 +119,23 @@ pub static CTR: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 #[inline(always)]
 pub fn ctr(i: usize) { if on() { CTR[i].fetch_add(1, Relaxed); } }
 
+/// Network lo-path counters (lane lop4prof), global, `sched.prof=1` only.
+pub const NN: usize = 16;
+pub static NET_NAMES: [&str; NN] = [
+    "stk_lo_acq", "stk_lo_cont", "stk_lo_spin_cyc", "stk_lo_hold_cyc", "tx_copy_cyc", "tx_copy_bytes",
+    "rx_copy_cyc", "rx_copy_bytes", "lo_poll_cyc", "lo_poll_n", "lo_frames", "lo_frame_bytes",
+    "wake_keys", "wake_tagged", "emit_copy_cyc", "ingress_copy_cyc",
+];
+pub static NET: [AtomicU64; NN] = [const { AtomicU64::new(0) }; NN];
+#[inline(always)]
+pub fn nadd(i: usize, v: u64) { if on() { NET[i].fetch_add(v, Relaxed); } }
+
 pub fn fmt_stamps(s: &mut alloc::string::String) {
     for i in 0..16 { let v = CTR[i].load(Relaxed); if v != 0 { let _ = writeln!(s, "prof_ctr {} {}", i, v); } }
+    if on() {
+        for i in 0..NN { let _ = writeln!(s, "prof_net {} {}", NET_NAMES[i], NET[i].load(Relaxed)); }
+        let _ = writeln!(s, "prof_net tsc {}", cyc());
+    }
     let _ = writeln!(s, "# prof_stamp cpu from to count cycles");
     for c in 0..MC { for i in 0..NSL * NSL {
         let n = SL_N[c][i].load(Relaxed);

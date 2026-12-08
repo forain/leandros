@@ -36,7 +36,7 @@ def sibling(c):
     return out
 
 
-def pick():
+def pick(n=6):
     a = stat()
     time.sleep(1.5)
     b = stat()
@@ -46,9 +46,9 @@ def pick():
         key = tuple(sibling(c))
         cores[key] = cores.get(key, 0.0) + busy[c]
     ranked = sorted((load, key) for key, load in cores.items() if 0 not in key)
-    chosen = [min(k) for _, k in ranked[:6]]
-    if len(chosen) < 6:
-        sys.exit("perfab-host: fewer than 6 usable physical cores")
+    chosen = [min(k) for _, k in ranked[:n]]
+    if len(chosen) < n:
+        sys.exit(f"perfab-host: fewer than {n} usable physical cores")
     print(" ".join(map(str, chosen)))
 
 
@@ -65,9 +65,10 @@ def qmp(sock_path, cmd):
             return r["return"]
 
 
-def pin(sock_path, pid, v0, v1, aux):
+def pin(sock_path, pid, *cores):  # cores: one per vCPU, then the aux core
+    *vs, aux = cores
     vc = {c["cpu-index"]: c["thread-id"] for c in qmp(sock_path, "query-cpus-fast")}
-    want = {vc[0]: int(v0), vc[1]: int(v1)}
+    want = {vc[i]: int(v) for i, v in enumerate(vs)}
     for tid in os.listdir(f"/proc/{pid}/task"):
         tid = int(tid)
         os.sched_setaffinity(tid, {want.get(tid, int(aux))})
@@ -82,9 +83,9 @@ def snap(cpus):
 if __name__ == "__main__":
     c = sys.argv[1]
     if c == "pick":
-        pick()
+        pick(int(sys.argv[2]) if len(sys.argv) > 2 else 6)
     elif c == "pin":
-        pin(*sys.argv[2:7])
+        pin(*sys.argv[2:])
     elif c == "snap":
         snap([int(x) for x in sys.argv[2:]])
     elif c == "busy":

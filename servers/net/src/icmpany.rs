@@ -67,7 +67,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle) {
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
         let Some(socket) = new_socket() else { continue };
-        hs[sid as usize] = Some(s.socket_set.add(socket));
+        hs[sid as usize] = Some(s.add_raw(socket));
     }
     MIRRORS.lock().insert(ofd, hs);
     NSES.lock().register(ofd, ns);
@@ -89,7 +89,7 @@ pub(crate) fn socket_on(ofd: u32, sid: Sid) -> Option<SocketHandle> {
     let h = {
         let mut stack = stack_for(sid);
         let s = stack.as_mut()?;
-        s.socket_set.add(new_socket()?)
+        s.add_raw(new_socket()?)
     };
     let kept = match MIRRORS.lock().get_mut(&ofd) {
         Some(hs) if hs[sid as usize].is_none() => { hs[sid as usize] = Some(h); true }
