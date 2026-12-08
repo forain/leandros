@@ -46,7 +46,8 @@ pub struct LoopTx<'a> {
 
 impl<'a> smoltcp::phy::TxToken for LoopTx<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
-        let mut buf = alloc::vec![0u8; len];
+        // smoltcp's emit writes the whole frame: no zeroing.
+        let mut buf = crate::uninit_vec(len);
         let r = f(&mut buf);
         self.queue.push_back(buf);
         r
@@ -67,6 +68,8 @@ impl smoltcp::phy::Device for LoopDev {
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();
         caps.max_transmission_unit = 65535;
+        // Loopback frames never leave memory: no checksum to fill or verify (Linux's lo does the same).
+        caps.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
         caps.medium = smoltcp::phy::Medium::Ethernet;
         caps
     }

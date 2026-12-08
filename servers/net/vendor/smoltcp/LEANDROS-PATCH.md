@@ -224,3 +224,11 @@ uses `target_addr`.
 - `raw::Socket::send_pending` / `icmp::Socket::send_pending` (like udp), so the
   net server keeps a closed raw/ICMP socket as an orphan until its queued
   packet left.
+
+## lane tcpperf2 (2026-12-07)
+
+- `tcp::Socket::process`: the delayed-ACK timer is capped at 100 us when the
+  remote address is loopback (a request/response pair still piggybacks the
+  ACK; immediate ACKs slowed tcprr by 3 us). With the 10 ms delay a loopback sender
+  stalled whenever its buffer filled on an odd segment, and half the CPU time
+  of a loopback TCP stream was idle waiting for that timer.
