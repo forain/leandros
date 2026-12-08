@@ -768,6 +768,15 @@ impl Interface {
         }
 
         let mut emitted_any = false;
+        // LEANDROS: an ARP/NDP reply handled by this very poll may have
+        // unblocked a socket that waits for its neighbor.
+        while let Some(i) = self.inner.hits.pop() {
+            sockets.hit(i as usize);
+        }
+        if self.seen_epoch != self.inner.epoch {
+            self.seen_epoch = self.inner.epoch;
+            sockets.mark_all();
+        }
         // LEANDROS: only the sockets marked dirty and those with a due timer.
         sockets.pop_due(self.inner.now);
         let mut work = core::mem::take(&mut self.egress_work);
