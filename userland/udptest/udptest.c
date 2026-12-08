@@ -129,6 +129,7 @@ static void fail(const char *n, const char *fmt, ...) {
     va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
     printf("\n"); nfail++; fflush(stdout);
 }
+static int repeat_n = 1;
 static int skipped(const char *n) {
     if (only && strncmp(n, only, strlen(only))) return 1;
     for (int i = 0; i < nskips; i++) if (!strcmp(skips[i], n)) { skip(n, "(-x)"); return 1; }
@@ -1063,10 +1064,11 @@ int main(int argc, char **argv) {
         signal(SIGPIPE, SIG_IGN);
         return peer_main(argc - 1, argv + 1);
     }
-    while ((o = getopt(argc, argv, "x:o:")) != -1) {
+    while ((o = getopt(argc, argv, "x:o:n:")) != -1) {
         if (o == 'x' && nskips < 32) skips[nskips++] = optarg;
         else if (o == 'o') only = optarg;
-        else { fprintf(stderr, "usage: udptest [-x case]... [-o prefix]\n"); return 2; }
+        else if (o == 'n') repeat_n = atoi(optarg);
+        else { fprintf(stderr, "usage: udptest [-x case]... [-o prefix] [-n repeats of udp_pmtud_want_frag]\n"); return 2; }
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -1091,7 +1093,7 @@ int main(int argc, char **argv) {
     udp_pmtud();
     udp_pmtud_notconn();
     udp_pmtud_netns();
-    { const char *rp = getenv("UDPTEST_REPEAT"); int nrep = rp ? atoi(rp) : 1; for (int ri = 0; ri < nrep; ri++) udp_pmtud_want_frag(); }
+    for (int ri = 0; ri < repeat_n; ri++) udp_pmtud_want_frag();
     tcp_pmtud_clamp();
     udp6_pmtud();
     udp6_pmtud_expiry();
