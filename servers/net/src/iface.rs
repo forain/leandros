@@ -235,10 +235,14 @@ pub(crate) fn weak_host_holder(netif: u8, dst: [u8; 4]) -> Option<Sid> {
     (0..n).find(|&i| i != netif as usize && t[i].cfg.map_or(false, |c| c.addr == dst)).map(|i| sid_of(i as u8))
 }
 
+/// True for the netns-0 loopback stack (and, later, its shards): the stacks that carry only lo traffic.
+#[inline]
+pub(crate) fn is_lo0(sid: Sid) -> bool { sid == LO }
+
 /// True when the stack can carry a new flow to `dst` (has an address and
 /// carrier, and `dst` is on-link or it has a default route).
 pub(crate) fn can_route(sid: Sid, dst: IpAddress) -> bool {
-    if sid == LO { return is_loopback(dst); }
+    if is_lo0(sid) { return is_loopback(dst); }
     // A dynamic sid is a netns's lo or a tun/tap stack chosen by the netns's own route table.
     if sid >= FIRST_DYN {
         let lo = crate::vif::VIFS.lock()[sid as usize].as_ref().map_or(false, |v| v.kind == crate::vifsel::VifKind::Lo);
