@@ -397,3 +397,8 @@ fn test_tcp_dup_syn_prefers_connection_over_listener() {
     assert_eq!(sockets.get::<tcp::Socket>(l).state(), tcp::State::Listen);
     assert_eq!(sockets.get::<tcp::Socket>(c).state(), tcp::State::SynReceived);
 }
+
+/// Hand a datagram for `dport` (from a fixed peer) to the demultiplexer.
+pub(super) fn deliver_to(iface: &mut Interface, sockets: &mut SocketSet, dport: u16, payload: &[u8]) {
+    deliver(iface, sockets, PEER, 7, ME, dport, payload);
+}

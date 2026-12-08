@@ -40,7 +40,7 @@ use super::fragmentation::{Fragmenter, FragmentsBuffer};
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{neighbor_stat, NS_PENDING, NS_PROBE, NS_STALE};
-use super::socket_set::SocketSet;
+use super::socket_set::{Kind, SocketSet};
 use crate::config::{
     IFACE_MAX_ADDR_COUNT, IFACE_MAX_MULTICAST_GROUP_COUNT,
     IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT,
@@ -82,6 +82,11 @@ pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
+    /// LEANDROS: scratch list of the slots one egress pass works through.
+    egress_work: alloc::vec::Vec<u32>,
+    /// LEANDROS: the `InterfaceInner::epoch` the socket set was last
+    /// fully marked dirty for.
+    seen_epoch: u32,
 }
 
 /// The device independent part of an Ethernet network interface.
@@ -92,6 +97,13 @@ pub struct Interface {
 /// methods on the `Interface` in this time (since its `device` field is borrowed
 /// exclusively). However, it is still possible to call methods on its `inner` field.
 pub struct InterfaceInner {
+    /// LEANDROS: slots of the sockets the packet being processed was handed
+    /// to; moved into the socket set's change set after each packet.
+    pub(crate) hits: alloc::vec::Vec<u32>,
+    /// LEANDROS: bumped by anything that changes what every socket may send
+    /// (addresses, routes, hardware address, multicast groups, neighbors).
+    /// `poll` marks all sockets dirty when it moved.
+    pub(crate) epoch: u32,
     caps: DeviceCapabilities,
     now: Instant,
     rand: Rand,
@@ -236,7 +248,11 @@ impl Interface {
                 reassembly_timeout: Duration::from_secs(60),
             },
             fragmenter: Fragmenter::new(),
+            egress_work: alloc::vec::Vec::new(),
+            seen_epoch: 0,
             inner: InterfaceInner {
+                hits: alloc::vec::Vec::new(),
+                epoch: 0,
                 now,
                 caps,
                 hardware_addr: config.hardware_addr,
@@ -309,6 +325,7 @@ impl Interface {
     /// Ieee802154.
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     pub fn set_hardware_addr(&mut self, addr: HardwareAddress) {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         #[cfg(all(feature = "medium-ethernet", not(feature = "medium-ieee802154")))]
         assert!(self.inner.caps.medium == Medium::Ethernet);
         #[cfg(all(feature = "medium-ieee802154", not(feature = "medium-ethernet")))]
@@ -367,6 +384,7 @@ impl Interface {
     /// # Panics
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         f(&mut self.inner.ip_addrs);
         InterfaceInner::flush_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs)
@@ -382,6 +400,7 @@ impl Interface {
     }
 
     pub fn routes_mut(&mut self) -> &mut Routes {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         &mut self.inner.routes
     }
 
@@ -404,6 +423,7 @@ impl Interface {
     }
 
     pub fn set_any_ip(&mut self, any_ip: bool) {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         self.inner.any_ip = any_ip;
     }
 
@@ -474,6 +494,15 @@ impl Interface {
         D: Device + ?Sized,
     {
         self.inner.now = timestamp;
+        // LEANDROS: packets handed to sockets outside `socket_ingress`.
+        while let Some(i) = self.inner.hits.pop() {
+            sockets.hit(i as usize);
+        }
+        // LEANDROS: an interface-wide change may unblock any socket.
+        if self.seen_epoch != self.inner.epoch {
+            self.seen_epoch = self.inner.epoch;
+            sockets.mark_all();
+        }
 
         #[cfg(feature = "_proto-fragmentation")]
         self.fragments.assembler.remove_expired(timestamp);
@@ -589,22 +618,36 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
+        // LEANDROS: an address/route/neighbor change or a packet handed to a
+        // socket since the last poll: poll now, do not wait for an old timer.
+        if self.seen_epoch != self.inner.epoch || !self.inner.hits.is_empty() {
+            return Some(Instant::from_millis(0));
+        }
+
         let inner = &mut self.inner;
 
-        sockets
-            .items()
-            .filter_map(move |item| {
+        // LEANDROS: the earliest timer, and the sockets marked since the last
+        // poll (evaluated one by one: a mutated socket may have nothing to do).
+        let mut best = sockets.first_timer();
+        for &i in sockets.dirty_slots() {
+            if let Some(item) = sockets.item_ref(i as usize) {
                 let socket_poll_at = item.socket.poll_at(inner);
-                match item
+                let at = match item
                     .meta
                     .poll_at(socket_poll_at, |ip_addr| inner.has_neighbor(&ip_addr))
                 {
                     PollAt::Ingress => None,
                     PollAt::Time(instant) => Some(instant),
                     PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min()
+                };
+                best = match (best, at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, None) => a,
+                    (None, b) => b,
+                };
+            }
+        }
+        best
     }
 
     /// Return an _advisory wait time_ for calling [poll] the next time.
@@ -689,9 +732,34 @@ impl Interface {
                 }
                 processed_any = true;
             });
+            // LEANDROS: the sockets that packet reached change state.
+            while let Some(i) = self.inner.hits.pop() {
+                sockets.hit(i as usize);
+            }
         }
 
         processed_any
+    }
+
+    /// LEANDROS: file the socket in slot `idx` where its next deadline says:
+    /// the dirty list (`PollAt::Now`), the timer index, or nowhere.
+    fn reschedule(inner: &mut InterfaceInner, sockets: &mut SocketSet<'_>, idx: usize) {
+        let at = match sockets.item_mut(idx) {
+            Some(item) => {
+                let socket_poll_at = item.socket.poll_at(inner);
+                item.meta
+                    .poll_at(socket_poll_at, |ip_addr| inner.has_neighbor(&ip_addr))
+            }
+            None => return,
+        };
+        match at {
+            PollAt::Now => {
+                sockets.schedule(idx, None);
+                sockets.mark_idx(idx);
+            }
+            PollAt::Time(t) => sockets.schedule(idx, Some(t)),
+            PollAt::Ingress => sockets.schedule(idx, None),
+        }
     }
 
     fn socket_egress<D>(&mut self, device: &mut D, sockets: &mut SocketSet<'_>) -> bool
@@ -706,11 +774,33 @@ impl Interface {
         }
 
         let mut emitted_any = false;
-        for item in sockets.items_mut() {
+        // LEANDROS: an ARP/NDP reply handled by this very poll may have
+        // unblocked a socket that waits for its neighbor.
+        while let Some(i) = self.inner.hits.pop() {
+            sockets.hit(i as usize);
+        }
+        if self.seen_epoch != self.inner.epoch {
+            self.seen_epoch = self.inner.epoch;
+            sockets.mark_all();
+        }
+        // LEANDROS: only the sockets marked dirty and those with a due timer.
+        sockets.pop_due(self.inner.now);
+        let mut work = core::mem::take(&mut self.egress_work);
+        sockets.take_dirty(&mut work);
+        let mut k = 0;
+        while k < work.len() {
+            let idx = work[k] as usize;
+            k += 1;
+            let item = match sockets.item_mut(idx) {
+                Some(item) => item,
+                None => continue,
+            };
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
+                sockets.touch(idx);
+                Self::reschedule(&mut self.inner, sockets, idx);
                 continue;
             }
 
@@ -815,7 +905,15 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    // Device buffer full: this socket and the rest of the
+                    // pass stay dirty for the next one.
+                    k -= 1;
+                    for &i in &work[k..] {
+                        sockets.mark_idx(i as usize);
+                    }
+                    break;
+                }
                 Err(EgressError::Dispatch(_)) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -828,7 +926,11 @@ impl Interface {
                 }
                 Ok(()) => {}
             }
+            sockets.touch(idx);
+            Self::reschedule(&mut self.inner, sockets, idx);
         }
+        work.clear();
+        self.egress_work = work;
         emitted_any
     }
 
@@ -1256,12 +1358,13 @@ impl InterfaceInner {
         let mut handled_by_raw_socket = false;
 
         // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
+        let mut k = 0;
+        while let Some(hid) = sockets.kind_at(Kind::Raw, k) {
+            k += 1;
+            let Some(raw_socket) = sockets.typed_at::<raw::Socket>(hid) else { continue };
             if raw_socket.accepts(ip_repr) {
                 raw_socket.process(self, ip_repr, ip_payload);
+                self.hits.push(hid);
                 handled_by_raw_socket = true;
             }
         }
@@ -1327,12 +1430,10 @@ impl InterfaceInner {
             let dst = ip_repr.dst_addr();
             if dst.is_multicast() || self.is_broadcast(&dst) {
                 let mut delivered = false;
-                for udp_socket in sockets
-                    .items_mut()
-                    .filter_map(|i| udp::Socket::downcast_mut(&mut i.socket))
-                {
+                for (hid, udp_socket) in sockets.typed_mut::<udp::Socket>() {
                     if udp_socket.accepts(self, &ip_repr, &udp_repr) {
                         udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_payload);
+                        self.hits.push(hid);
                         delivered = true;
                     }
                 }
@@ -1341,10 +1442,16 @@ impl InterfaceInner {
                 }
             } else {
                 let (mut best, mut best_seq, mut best_rp, mut n_rp) = (0u32, 0u64, false, 0usize);
-                for udp_socket in sockets
-                    .items()
-                    .filter_map(|i| udp::Socket::downcast(&i.socket))
-                {
+                sockets.refresh_ports();
+                let nb = sockets.bucket_len(udp_repr.dst_port);
+                for k in 0..nb {
+                    let Some(udp_socket) = sockets
+                        .bucket_at(udp_repr.dst_port, k)
+                        .and_then(|i| sockets.item_ref(i as usize))
+                        .and_then(|it| udp::Socket::downcast(&it.socket))
+                    else {
+                        continue;
+                    };
                     if let Some(sc) = udp_socket.score(self, &ip_repr, &udp_repr) {
                         if sc > best {
                             n_rp = 0;
@@ -1380,10 +1487,9 @@ impl InterfaceInner {
                         None
                     };
                     let mut k = 0usize;
-                    for udp_socket in sockets
-                        .items_mut()
-                        .filter_map(|i| udp::Socket::downcast_mut(&mut i.socket))
-                    {
+                    for bk in 0..nb {
+                        let Some(hid) = sockets.bucket_at(udp_repr.dst_port, bk) else { continue };
+                        let Some(udp_socket) = sockets.typed_at::<udp::Socket>(hid) else { continue };
                         if udp_socket.score(self, &ip_repr, &udp_repr) != Some(best) {
                             continue;
                         }
@@ -1397,6 +1503,7 @@ impl InterfaceInner {
                         };
                         if chosen {
                             udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_payload);
+                            self.hits.push(hid);
                             return None;
                         }
                     }
@@ -1405,14 +1512,17 @@ impl InterfaceInner {
         }
 
         #[cfg(feature = "socket-dns")]
-        for dns_socket in sockets
-            .items_mut()
-            .filter_map(|i| dns::Socket::downcast_mut(&mut i.socket))
         {
+        let mut k = 0;
+        while let Some(hid) = sockets.kind_at(Kind::Dns, k) {
+            k += 1;
+            let Some(dns_socket) = sockets.typed_at::<dns::Socket>(hid) else { continue };
             if dns_socket.accepts(&ip_repr, &udp_repr) {
                 dns_socket.process(self, &ip_repr, &udp_repr, udp_payload);
+                self.hits.push(hid);
                 return None;
             }
+        }
         }
 
         // The packet wasn't handled by a socket, send an ICMP port unreachable packet.
@@ -1470,18 +1580,21 @@ impl InterfaceInner {
         // established started a second, conflicting handshake on a listener
         // that happened to sit in a lower slot, instead of reaching the
         // connection (which answers it with a challenge ACK, RFC 5961).
+        sockets.refresh_ports();
+        let nb = sockets.bucket_len(tcp_repr.dst_port);
         for listening in [false, true] {
-            for tcp_socket in sockets
-                .items_mut()
-                .filter_map(|i| tcp::Socket::downcast_mut(&mut i.socket))
-            {
+            for bk in 0..nb {
+                let Some(hid) = sockets.bucket_at(tcp_repr.dst_port, bk) else { continue };
+                let Some(tcp_socket) = sockets.typed_at::<tcp::Socket>(hid) else { continue };
                 if (tcp_socket.state() == tcp::State::Listen) != listening {
                     continue;
                 }
                 if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                    return tcp_socket
+                    let reply = tcp_socket
                         .process(self, &ip_repr, &tcp_repr)
                         .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                    self.hits.push(hid);
+                    return reply;
                 }
             }
         }

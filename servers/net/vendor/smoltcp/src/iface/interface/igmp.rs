@@ -89,6 +89,7 @@ impl Interface {
     where
         D: Device + ?Sized,
     {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         self.inner.now = timestamp;
 
         match addr.into() {
@@ -147,6 +148,7 @@ impl Interface {
     where
         D: Device + ?Sized,
     {
+        self.inner.epoch = self.inner.epoch.wrapping_add(1);
         self.inner.now = timestamp;
 
         match addr.into() {
