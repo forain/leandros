@@ -357,6 +357,7 @@ SUITES = {
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
     "timertest5": ["/bin/timertest"] * 5,
+    "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
