@@ -3708,5 +3708,18 @@ pub fn unpin_user_page(phys: usize) {
     // decision never sees them out of step. Taking it here deadlocked fork: `clone_as_step`
     // holds COW_LOCK while its range-invalidate notification makes KVM drop its stage-2 pins
     // (kvmtest forkvm hung with IRQs masked).
+    //
+    // Why that is safe: `pageref::unpin` drops the pin count (e.1) and its reference (e.0) in ONE
+    // PAGE_REFS critical section, and every reader takes the same lock, so no one sees them apart.
+    // - `sharers()` is `e.0 - e.1`: an unpin lowers both, the difference is unchanged, so a CoW
+    //   promotion or a fork share decision gets the same answer before and after it.
+    // - `copy_if_pinned()` (fork) reads `e.1` once under that lock. Seeing the pin means an extra
+    //   private copy for the child (the parent keeps the original), which is always correct. Seeing it
+    //   gone means the DMA/KVM user finished (unpin is called only after that), so sharing the frame
+    //   copy-on-write is correct. A stale "pinned" can never free the frame under the copy: the
+    //   owner's mapping holds its own reference (e.0 >= 2 with the pin), so unpin cannot be the last holder.
+    // - The last-holder free happens after the lock is dropped, as in `unref_or_free`.
+    // `pin()` still runs under COW_LOCK (the share decision must not miss a pin being taken); only the
+    // release is lock-free, and releasing can only make a concurrent decision more conservative.
     crate::pageref::unpin(phys);
 }
