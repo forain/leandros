@@ -136,13 +136,14 @@ start_a() {
 }
 do_up() {
     [[ -n "$RUN" && -d "$RUN" && "${PERFAB_REUSE:-0}" == 1 ]] || { RUN="$W/runs/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$RUN"; echo "$RUN" > "$W/current"; }
-    local cpus=(${PERFAB_CPUS:-$("${HOSTPY[@]}" pick)}); [[ ${#cpus[@]} == 6 ]] || die "core choice failed"
-    echo "${cpus[*]}" > "$RUN/cpus.txt"; say "run dir $RUN; host cores A=${cpus[0]},${cpus[1]} (aux ${cpus[2]}) L=${cpus[3]},${cpus[4]} (aux ${cpus[5]})"
+    # core list: A vCPU cores (VCPUS), A aux, L vCPU cores (VCPUS), L aux
+    local cpus=(${PERFAB_CPUS:-$("${HOSTPY[@]}" pick $((2 * VCPUS + 2)))}); [[ ${#cpus[@]} == $((2 * VCPUS + 2)) ]] || die "core choice failed"
+    echo "${cpus[*]}" > "$RUN/cpus.txt"; say "run dir $RUN; host cores A=${cpus[*]:0:VCPUS} (aux ${cpus[VCPUS]}) L=${cpus[*]:VCPUS+1:VCPUS} (aux ${cpus[2*VCPUS+1]})"
     (( NO_L )) || start_l
     (( NO_A )) || start_a
     sleep 1
-    (( NO_L )) || "${HOSTPY[@]}" pin "$RUN/L.qmp" "$(cat "$RUN/L.pid")" "${cpus[3]}" "${cpus[4]}" "${cpus[5]}"
-    (( NO_A )) || "${HOSTPY[@]}" pin "$RUN/A.qmp" "$(cat "$RUN/A.pid")" "${cpus[0]}" "${cpus[1]}" "${cpus[2]}"
+    (( NO_L )) || "${HOSTPY[@]}" pin "$RUN/L.qmp" "$(cat "$RUN/L.pid")" "${cpus[2*VCPUS+1]}" "${cpus[@]:VCPUS+1:VCPUS}"
+    (( NO_A )) || "${HOSTPY[@]}" pin "$RUN/A.qmp" "$(cat "$RUN/A.pid")" "${cpus[VCPUS]}" "${cpus[@]:0:VCPUS}"
     local t
     if (( ! NO_A )); then
         for ((t = 0; t < 60; t++)); do grep -q PERFAB-A-READY "$RUN/A-serial.log" 2>/dev/null && break; sleep 1; done
@@ -176,7 +177,7 @@ one_rep() {  # one_rep <rep> <L|A>
     local rep="$1" who="$2" os cmd out c0 c1 sib
     local cpus; read -ra cpus < "$RUN/cpus.txt"
     local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0}"
-    if [[ $who == L ]]; then os=leandros; sib="$(cat /sys/devices/system/cpu/cpu${cpus[3]}/topology/thread_siblings_list)"
+    if [[ $who == L ]]; then os=leandros; sib="$(cat /sys/devices/system/cpu/cpu${cpus[VCPUS+1]}/topology/thread_siblings_list)"
         cmd="$pre sh /tmp/perfab-guest.sh $os $rep /tmp/ec2bench $(l_nvme) $GROUPS_"
     else os=linux; sib="$(cat /sys/devices/system/cpu/cpu${cpus[0]}/topology/thread_siblings_list)"
         cmd="$pre sh /perfab-guest.sh $os $rep /ec2bench /dev/nvme0n1 $GROUPS_"; fi

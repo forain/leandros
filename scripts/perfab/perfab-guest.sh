@@ -23,6 +23,7 @@ for g in $GROUPS_; do
     case "$g" in
     micro)
         for c in syscall ctxsw futex fork mmap clock; do run1 "$c" "$B" "$c" "$m"; done
+        run1 mmapmt "$B" mmapmt "$m"
         run1 fault "$B" fault; run1 sleepjitter "$B" sleepjitter
         run1 memcpy "$B" memcpy; run1 stream1 "$B" stream 1; run1 stream2 "$B" stream 2
         ;;

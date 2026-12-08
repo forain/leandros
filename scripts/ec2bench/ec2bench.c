@@ -193,6 +193,38 @@ static void b_mmap(double d) {
     LOOP(d, ns, { void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); munmap(p, 4096); });
     emit("mmap_munmap_4k", "\"ns_per_op\":%.1f", ns);
 }
+// mmapmt: N threads (default = online CPUs) share one mm; each loops mmap 64 KiB anon -> touch every page -> munmap.
+// Reports the mean ns of the munmap call alone and the total mmap+touch+munmap cycles per second.
+struct mmj { double secs; uint64_t ops, munmap_ns; };
+static void *mmapmt_thread(void *a) {
+    struct mmj *j = a;
+    const size_t len = 64 * 1024;
+    uint64_t t0 = now_ns(), end = t0 + (uint64_t)(j->secs * 1e9), n = 0, mu = 0;
+    while (now_ns() < end) {
+        char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        for (size_t o = 0; o < len; o += 4096) p[o] = 1;
+        uint64_t a0 = now_ns();
+        munmap(p, len);
+        mu += now_ns() - a0;
+        n++;
+    }
+    j->ops = n; j->munmap_ns = mu;
+    return 0;
+}
+static void b_mmapmt(double d, int nt) {
+    if (nt <= 0) nt = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nt > 64) nt = 64;
+    pthread_t t[64]; struct mmj j[64];
+    uint64_t t0 = now_ns();
+    for (int i = 0; i < nt; i++) { j[i] = (struct mmj){d, 0, 0}; pthread_create(&t[i], 0, mmapmt_thread, &j[i]); }
+    for (int i = 0; i < nt; i++) pthread_join(t[i], 0);
+    double el = (double)(now_ns() - t0) / 1e9;
+    uint64_t ops = 0, mu = 0;
+    for (int i = 0; i < nt; i++) { ops += j[i].ops; mu += j[i].munmap_ns; }
+    if (!ops) { emit("mmapmt_64k", "\"error\":\"mmap\""); return; }
+    emit("mmapmt_64k", "\"threads\":%d,\"ns_per_munmap\":%.1f,\"rate_per_s\":%.0f", nt, (double)mu / (double)ops, (double)ops / el);
+}
 static void b_fault(void) {
     size_t len = 256ul << 20, pg = 4096;
     char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -610,6 +642,7 @@ int main(int argc, char **argv) {
     else if (IS("futex")) b_futex(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("fork")) { b_fork(dur_arg(argc > 2 ? argv[2] : 0), 0); b_fork(dur_arg(argc > 2 ? argv[2] : 0), 1); }
     else if (IS("mmap")) b_mmap(dur_arg(argc > 2 ? argv[2] : 0));
+    else if (IS("mmapmt")) b_mmapmt(dur_arg(argc > 2 ? argv[2] : 0), argc > 3 ? atoi(argv[3]) : 0);
     else if (IS("fault")) b_fault();
     else if (IS("clock")) b_clock(dur_arg(argc > 2 ? argv[2] : 0));
     else if (IS("sleepjitter")) b_sleepjitter();

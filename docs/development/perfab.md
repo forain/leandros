@@ -39,9 +39,9 @@ scripts/perfab/perfab.sh report                    # table, also saved as runs/<
 scripts/perfab/perfab.sh down
 ```
 
-* `--groups`: `micro` (syscall, ctxsw, futex, fork/exec, mmap, clock, fault, sleepjitter, memcpy, stream),
+* `--groups`: `micro` (syscall, ctxsw, futex, fork/exec, mmap, mmapmt (N threads x mmap 64k+touch+munmap), clock, fault, sleepjitter, memcpy, stream),
   `net` (loopback tcp/udp/rr, udp tx/rx), `blk` (the NVMe scratch disk: 4k rand r/w at 1 and 16 jobs, 128k
-  seq). `--cases` takes case names: `syscall ctxsw futex fork mmap clock fault sleepjitter memcpy stream1
+  seq). `--cases` takes case names: `syscall ctxsw futex fork mmap mmapmt clock fault sleepjitter memcpy stream1
   stream2 lo_tcp lo_udprr lo_tcprr udp_lo_tx udp_lo_rx blk_nvme`.
 * Test two builds against the same Linux: boot only one side with `--no-a` / `--no-l`, or use
   `PERFAB_REPO=<other checkout>` for L. Extra kernel words: `PERFAB_L_CMDLINE="nvme.msix=1"`,
