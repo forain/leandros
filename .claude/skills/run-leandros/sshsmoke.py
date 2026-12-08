@@ -2037,12 +2037,12 @@ def privsep_bulk(ssh, user, pw, tmp):
     rc_, out, _ = sudo_sh(ssh, user, pw, "sh /tmp/sshrss.sh")
     rows = [ln.split("|") for ln in out.splitlines() if ln.count("|") == 3]
     peak = max([int(r[3].split()[0]) for r in rows if r[2] == "sshd-net" and r[3].split()] or [0])
+    th.join(1800)  # the feeder owns stdin; communicate() would close it under the feeder's feet
     try:
-        so, se = p.communicate(timeout=1800)
+        p.wait(timeout=600)
     except subprocess.TimeoutExpired:
         p.kill()
-        so, se = p.communicate()
-    th.join(5)
+    so, se = p.stdout.read(), p.stderr.read()
     got = so.decode(errors="replace").strip()
     step("bulk_stream_complete", p.returncode == 0 and got == str(mb << 20),
          f"rc={p.returncode} got={got!r} want={mb << 20} err={se.decode(errors='replace')[-200:]!r}")
