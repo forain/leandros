@@ -2702,7 +2702,7 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
-const MAX_MOUNTS: usize = 8;
+const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -3020,7 +3020,7 @@ pub const PIPE_BUF: usize = 4096;
 // grows one ring at a time, and a ring's 16 KiB buffer exists only while the
 // pipe has an end open, so the cost is the pipes in use. The cap bounds
 // what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
-const MAX_PIPES:      usize = 16384;
+const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
 struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
@@ -4589,7 +4589,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/fs/mqueue/queues_max", data: b"256\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msg_default", data: b"10\n" },
     RamEntry { path: b"/proc/sys/fs/mqueue/msgsize_default", data: b"8192\n" },
-    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/kernel/threads-max", data: b"32768\n" },
+    RamEntry { path: b"/proc/sys/fs/mount-max", data: b"100000\n" },
     RamEntry { path: b"/proc/sys/vm/overcommit_memory", data: b"0\n" },
     // Id the kernel shows for an unmapped uid/gid (ns::OVERFLOW_ID), and the
     // user-namespace limit (ns::NS_MAX - 1 usable). Read-only.
@@ -4600,7 +4601,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/kernel/cap_last_cap", data: b"40\n" },
     // Supplementary-group limit (sched::task::NGROUPS_MAX, asserted below).
     RamEntry { path: b"/proc/sys/kernel/ngroups_max", data: b"32\n" },
-    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"4096\n" },
+    RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"32768\n" },
     RamEntry { path: b"/proc/sys/net/core/rmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/core/wmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_forward", data: b"0\n" },
@@ -4647,7 +4648,7 @@ static RAMFS: &[RamEntry] = &[
 ];
 const _: () = assert!(sched::caps::CAP_LAST == 40, "update /proc/sys/kernel/cap_last_cap");
 const _: () = assert!(sched::task::NGROUPS_MAX == 32, "update /proc/sys/kernel/ngroups_max");
-const _: () = assert!(sched::runqueue::MAX_TASKS == 4096, "update /proc/sys/kernel/threads-max");
+const _: () = assert!(sched::runqueue::MAX_TASKS == 32768, "update /proc/sys/kernel/threads-max");
 
 /// Known directories for getdents64.
 static RAMFS_DIRS: &[&[u8]] = &[
@@ -7343,7 +7344,11 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("total_pages "); w.i(mm::buddy::total_pages() as isize);
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
-    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
+    w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
+    w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
+    w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
+    w.s("\nreserve_pages "); w.i(mm::buddy::reserve_pages() as isize);    w.s("\ntmpfs_pages "); w.i(tmpfs_used_pages() as isize);
     w.s("\ntmpfs_budget_pages "); w.i(tmpfs_budget_pages() as isize);
     let (hits, fills, reclaimed) = mm::pagecache::legacy_stats();
     w.s("\npagecache_pages "); w.i(mm::pagecache::cached_pages() as isize);
@@ -7405,6 +7410,15 @@ fn gen_lockstat() -> Option<VnodeKind> {
     // CPU look atomic for good, so every wait on it spun).
     let _ = writeln!(s, "spin_held {} {} {}", sched::spinheld::held_total(),
                      sched::spinheld::switch_violations(), sched::irqctx::sleep_violations());
+    {
+        use mm::paging::tlbstat as ts;
+        use core::sync::atomic::Ordering::Relaxed;
+        let _ = writeln!(s, "tlb flushes {} remote {} ipis {} wait_us {} timeouts {} serviced {} cow_copy {} cow_us {} cow_reuse {}",
+            ts::FLUSHES.load(Relaxed), ts::REMOTE_FLUSHES.load(Relaxed), ts::IPIS.load(Relaxed), ts::WAIT_NS.load(Relaxed) / 1000,
+            ts::TIMEOUTS.load(Relaxed), ts::SERVICED.load(Relaxed), ts::COW_COPY.load(Relaxed), ts::COW_COPY_NS.load(Relaxed) / 1000,
+            ts::COW_REUSE.load(Relaxed));
+    }
+    sched::prof::fmt(&mut s);
     proc_snapshot(b"/tmp/.lockstat", s.as_bytes(), false)
 }
 
@@ -13627,13 +13641,15 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         for (n, &alive) in live.iter().enumerate() {
             if !alive { continue; }
             if virtual_idx >= pos {
-                // Two decimal digits cover MAX_PTYS with room to spare.
-                let mut name = [0u8; 3];
-                let nlen = if n < 10 {
-                    name[0] = b'0' + n as u8; 1
-                } else {
-                    name[0] = b'0' + (n / 10) as u8; name[1] = b'0' + (n % 10) as u8; 2
-                };
+                // Up to four decimal digits (MAX_PTYS is 4096).
+                let mut name = [0u8; 4];
+                let mut nlen = 0;
+                {
+                    let mut dg = [0u8; 4];
+                    let (mut v, mut k) = (n, 0);
+                    loop { dg[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+                    while k > 0 { k -= 1; name[nlen] = dg[k]; nlen += 1; }
+                }
                 if let Some(r) = write_dirent(buf, off, count, pty_ino(n as u16, false),
                                               &name[..nlen], 2 /* DT_CHR */) {
                     off += r; pos += 1;

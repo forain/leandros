@@ -1,0 +1,4 @@
+# /data (read-only, 2026-12-06); every factory image must reproduce this
+V5,NLINK,DIRV2,ATTR,ALIGN,LOGV2,EXTFLG,MOREBITS,LAZYSBCOUNT,PROJID32BIT,CRC,FTYPE,FINOBT,SPARSE_INODES,RMAPBT,REFLINK,INOBTCNT,BIGTIME,NREXT64,EXCHANGE,PARENT
+features_compat=0 features_ro_compat=0xf features_incompat=0xeb features_log_incompat=0
+xl geometry: agcount=32 agblocks=11354248 dblocks=363335936 logblocks=177410

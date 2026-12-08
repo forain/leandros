@@ -1,0 +1,180 @@
+//! KVM paravirtual clock (pvclock), used as the cross-CPU time reference.
+//!
+//! Under KVM the hypervisor publishes, per vCPU, a `pvclock_vcpu_time_info`
+//! (Documentation/virt/kvm/x86/msr.rst, MSR_KVM_SYSTEM_TIME_NEW): a version
+//! (odd while the host rewrites it), the guest TSC value `tsc_timestamp` at
+//! which `system_time` (ns on one host-wide timeline) was sampled, the
+//! `tsc_to_system_mul` / `tsc_shift` scale, and flags. Bit 0 of the flags
+//! (`PVCLOCK_TSC_STABLE_BIT`, advertised by KVM_FEATURE_CLOCKSOURCE_STABLE_BIT)
+//! says the host keeps all vCPUs on one master clock, so
+//!
+//! ```text
+//!   ns_i(tsc) = system_time_i + scale(tsc - tsc_timestamp_i)
+//! ```
+//!
+//! gives the same answer on every vCPU whatever offset each vCPU's TSC has.
+//!
+//! The kernel clock is the TSC (`timer::monotonic_ns`, the vDSO, every timer
+//! deadline), so what matters is that all vCPUs' TSCs agree. A ping-pong over a
+//! cache line (smp.rs `tsc_sync_*`) cannot do that better than the hypervisor's
+//! scheduling jitter (microseconds under KVM). The pvclock pages can: with one
+//! system_time, two vCPUs' TSCs differ by exactly
+//! `tsc_timestamp_0 - tsc_timestamp_i + scale^-1(system_time_i - system_time_0)`,
+//! so each AP reads its own page and the BSP's, removes the difference through
+//! `IA32_TSC_ADJUST`, and re-reads to confirm. Afterwards all TSCs tick on one
+//! timeline to within a few cycles, and userspace may read it directly.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use super::apic;
+
+/// MSR_KVM_SYSTEM_TIME_NEW (KVM_FEATURE_CLOCKSOURCE2).
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+const MSR_TSC_ADJUST: u32 = 0x3B;
+const MSR_IA32_TSC: u32 = 0x10;
+/// Bytes between consecutive vCPUs' records (one cache line each).
+const STRIDE: usize = 64;
+const MAX: usize = 4096 / STRIDE;
+const FLAG_STABLE: u8 = 1;
+/// Residual (TSC cycles) above which a CPU is considered unaligned.
+const FAIL_CYCLES: i64 = 2_000;
+
+static ALLOWED: AtomicBool = AtomicBool::new(true);
+/// Physical page of the per-CPU records; 0 = pvclock not in use.
+static PHYS: AtomicUsize = AtomicUsize::new(0);
+/// APs whose TSC could not be aligned (or whose clock is not stable).
+static FAILED: AtomicU32 = AtomicU32::new(0);
+/// Largest residual seen on any AP, in TSC cycles (diagnostic).
+static WORST: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
+
+/// A consistent copy of one vCPU's record.
+#[derive(Clone, Copy)]
+struct Snap { ts: u64, st: u64, mul: u32, shift: i8, flags: u8, ver: u32 }
+
+fn page() -> Option<*const u8> {
+    let p = PHYS.load(Ordering::Acquire);
+    if p == 0 { None } else { Some(mm::phys_to_virt(p) as *const u8) }
+}
+
+fn snap(cpu: usize) -> Option<Snap> {
+    if cpu >= MAX { return None; }
+    let rec = unsafe { page()?.add(cpu * STRIDE) };
+    for _ in 0..1_000_000 {
+        unsafe {
+            let v0 = core::ptr::read_volatile(rec as *const u32);
+            if v0 & 1 != 0 || v0 == 0 { core::hint::spin_loop(); continue; }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s = Snap {
+                ts: core::ptr::read_volatile(rec.add(8) as *const u64),
+                st: core::ptr::read_volatile(rec.add(16) as *const u64),
+                mul: core::ptr::read_volatile(rec.add(24) as *const u32),
+                shift: core::ptr::read_volatile(rec.add(28) as *const i8),
+                flags: core::ptr::read_volatile(rec.add(29)),
+                ver: v0,
+            };
+            core::sync::atomic::fence(Ordering::Acquire);
+            if core::ptr::read_volatile(rec as *const u32) == v0 { return Some(s); }
+        }
+    }
+    None
+}
+
+/// TSC cycles for a signed nanosecond span at this record's scale (inverse of
+/// `ns = ((cycles << shift) * mul) >> 32`).
+fn ns_to_cycles(ns: i128, s: &Snap) -> i128 {
+    if s.mul == 0 { return 0; }
+    let c = (ns << 32) / s.mul as i128;
+    if s.shift >= 0 { c >> s.shift } else { c << (-s.shift) }
+}
+
+/// KVM with the paravirtual clock and its stability promise.
+pub fn available() -> bool {
+    use core::arch::x86_64::__cpuid;
+    unsafe {
+        if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
+        let hv = __cpuid(0x4000_0000);
+        if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
+        if hv.eax < 0x4000_0001 { return false; }
+        let f = __cpuid(0x4000_0001).eax;
+        f & (1 << 3) != 0 && f & (1 << 24) != 0
+    }
+}
+
+fn register(cpu: usize) {
+    let p = PHYS.load(Ordering::Acquire);
+    unsafe { apic::wrmsr(MSR_KVM_SYSTEM_TIME_NEW, (p + cpu * STRIDE) as u64 | 1); }
+}
+
+/// BSP: register its record and check the host calls the clock stable. After
+/// this `aligned()` is true until an AP fails to line up. Needs the buddy
+/// allocator.
+pub unsafe fn bsp_init() -> bool {
+    if !ALLOWED.load(Ordering::Relaxed) || !available() { return false; }
+    let Some(phys) = mm::buddy::alloc(0) else { return false };
+    core::ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, 4096);
+    PHYS.store(phys, Ordering::Release);
+    register(0);
+    match snap(0) {
+        Some(s) if s.flags & FLAG_STABLE != 0 => true,
+        _ => {
+            apic::wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
+            PHYS.store(0, Ordering::Release);
+            mm::buddy::free(phys, 0);
+            false
+        }
+    }
+}
+
+/// Every vCPU's TSC is on the one pvclock timeline.
+pub fn aligned() -> bool { PHYS.load(Ordering::Acquire) != 0 && FAILED.load(Ordering::Acquire) == 0 }
+/// pvclock is the reference at all (BSP registered and stable).
+pub fn active() -> bool { PHYS.load(Ordering::Acquire) != 0 }
+/// Largest AP residual in TSC cycles (diagnostic).
+pub fn worst_residual() -> u32 { WORST.load(Ordering::Relaxed) }
+
+/// `tsc(cpu0) - tsc(cpu)` at one instant, in cycles, or `None`.
+fn delta_to_bsp(cpu: usize) -> Option<(i64, Snap)> {
+    let (s0, si) = (snap(0)?, snap(cpu)?);
+    if s0.flags & si.flags & FLAG_STABLE == 0 { return None; }
+    let d = (s0.ts.wrapping_sub(si.ts) as i64) as i128
+        + ns_to_cycles(si.st.wrapping_sub(s0.st) as i64 as i128, &s0);
+    Some((d.clamp(i64::MIN as i128, i64::MAX as i128) as i64, si))
+}
+
+/// AP, early (before it has a CPU slot elsewhere): register `idx`'s record and
+/// shift this CPU's TSC onto the BSP's timeline. Returns false when pvclock is
+/// not in use (caller falls back to the ping-pong); a CPU that is in use but
+/// could not be aligned counts against `aligned()`.
+pub unsafe fn sync_ap(idx: usize, has_adjust: bool, khz: u64) -> bool {
+    if !active() { return false; }
+    if idx >= MAX { FAILED.fetch_add(1, Ordering::AcqRel); return true; }
+    register(idx);
+    let mut resid = i64::MAX;
+    for pass in 0..4 {
+        let Some((d, si)) = delta_to_bsp(idx) else { break };
+        resid = d;
+        if d.abs() <= 3 { break; }
+        if pass == 3 { break; }
+        if has_adjust {
+            let cur = apic::rdmsr(MSR_TSC_ADJUST);
+            apic::wrmsr(MSR_TSC_ADJUST, cur.wrapping_add(d as u64));
+        } else {
+            apic::wrmsr(MSR_IA32_TSC, core::arch::x86_64::_rdtsc().wrapping_add(d as u64));
+        }
+        // The host rewrites the record on the next VM entry: wait for it.
+        for _ in 0..2_000_000 {
+            match snap(idx) { Some(n) if n.ver != si.ver => break, _ => core::hint::spin_loop() }
+        }
+    }
+    let ok = resid.abs() <= FAIL_CYCLES;
+    WORST.fetch_max(resid.unsigned_abs().min(u32::MAX as u64) as u32, Ordering::Relaxed);
+    if !ok { FAILED.fetch_add(1, Ordering::AcqRel); }
+    let ns = if khz != 0 { (resid.unsigned_abs() as u128 * 1_000_000 / khz as u128) as u64 } else { 0 };
+    super::cpus::log("[TSCSYNC] cpu ");
+    super::cpus::log_dec(idx as u64);
+    super::cpus::log(if ok { " pvclock-aligned, residual " } else { " pvclock-UNALIGNED, residual " });
+    super::cpus::log_dec(ns);
+    super::cpus::log(" ns\n");
+    true
+}

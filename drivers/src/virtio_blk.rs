@@ -95,6 +95,8 @@ const VIRTIO_BLK_T_OUT: u32 = 1; // write to device
 /// Commit the device's own volatile write cache. Carries no data buffer —
 /// header and status descriptors only.
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
+/// Feature bit 9: the device has a writeback cache and supports T_FLUSH.
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
 const VIRTQ_DESC_F_NEXT:  u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -621,6 +623,9 @@ struct VirtioBlkDevice {
     /// Device capacity in 512-byte sectors, from VIRTIO_PCI_CAP_DEVICE_CFG.
     /// 0 if the device-config capability wasn't found (capacity unknown).
     capacity_sectors: u64,
+    /// VIRTIO_BLK_F_FLUSH negotiated: the host caches writes and T_FLUSH commits them.
+    /// False = write-through: completed writes are durable, flush is a no-op.
+    has_flush: bool,
     /// Set when a request failed to complete (timeout or device failure);
     /// every later request fails fast with `BlkErr::Io`.
     dead: bool,
@@ -753,11 +758,22 @@ impl VirtioBlkDevice {
         ds.mmio_write(VIRTIO_STATUS_ACKNOWLEDGE);
         ds.mmio_write(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-        // Feature bits 0-31: no optional features needed.
+        // Feature bits 0-31: only VIRTIO_BLK_F_FLUSH (bit 9). Offered = the host backend
+        // has a volatile (writeback) cache and honours T_FLUSH. Not offered = write-through:
+        // a completed write is durable and flush is a documented no-op (Linux virtio_blk
+        // does the same: no F_FLUSH -> no flush requests are ever sent).
+        // VIRTIO_BLK_F_CONFIG_WCE (bit 11) is deliberately not negotiated: we leave the
+        // host's chosen cache mode alone and always flush when F_FLUSH is on.
         core::ptr::addr_of_mut!((*common_cfg).device_feature_select).mmio_write(0u32);
-        let _ = core::ptr::addr_of!((*common_cfg).device_feature).mmio_read();
+        let dev_feat_lo = core::ptr::addr_of!((*common_cfg).device_feature).mmio_read();
+        let has_flush = dev_feat_lo & VIRTIO_BLK_F_FLUSH != 0;
         core::ptr::addr_of_mut!((*common_cfg).driver_feature_select).mmio_write(0u32);
-        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(0u32);
+        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 });
+        crate::kenv::pci::serial_debug(if has_flush {
+            "[VIRTIO-BLK] F_FLUSH negotiated: writeback cache, flush sends T_FLUSH\n"
+        } else {
+            "[VIRTIO-BLK] no F_FLUSH: write-through device, flush is a no-op\n"
+        });
 
         // Feature bit 32 = VIRTIO_F_VERSION_1: mandatory for the modern PCI
         // transport.  Without it, transitional devices (0x1001) stay in legacy
@@ -804,6 +820,7 @@ impl VirtioBlkDevice {
             req_phys,
             data_phys,
             capacity_sectors,
+            has_flush,
             dead: false,
             irq_armed: false,
             isr_cfg,
@@ -988,12 +1005,17 @@ impl crate::blockdev::BlockDevice for VirtioDisk {
     /// `fsync` that flushed every kernel-side buffer would still be making a
     /// promise it could not keep.
     fn flush(&self) -> Result<(), crate::blockdev::BlkErr> {
-        if self.dev.lock().do_io(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0) {
+        let mut d = self.dev.lock();
+        // Without F_FLUSH the device is write-through (and sending T_FLUSH would be a spec violation).
+        if !d.has_flush { return Ok(()); }
+        if d.do_io(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0) {
             Ok(())
         } else {
             Err(crate::blockdev::BlkErr::Io)
         }
     }
+    fn has_volatile_cache(&self) -> bool { self.dev.lock().has_flush }
+    // virtio-blk has no FUA: the default write + flush emulation applies.
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }
 }

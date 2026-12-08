@@ -57,6 +57,9 @@ impl IrqfdTable {
         self.list.iter().filter(|x| x.slot == slot).map(|x| x.gsi).collect()
     }
 
+    /// Every registration (x86 EOI matching).
+    pub fn all(&self) -> Vec<Irqfd> { self.list.clone() }
+
     /// Does any registration trigger on `slot`?
     pub fn has_slot(&self, slot: usize) -> bool { self.list.iter().any(|x| x.slot == slot) }
 

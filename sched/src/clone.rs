@@ -206,7 +206,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(true);
-        if adm != 0 { report_limit_hit(); return adm; }
+        if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
 
         // ── Step 1: allocate child kernel stack ───────────────────────────────
         let stack_pages = super::KERNEL_STACK_ORDER;
@@ -701,7 +701,7 @@ pub fn clone_thread(
 
         // Task, process and RLIMIT_NPROC limits: EAGAIN before any work.
         let adm = super::fork_admission(flags & CLONE_THREAD == 0);
-        if adm != 0 { report_limit_hit(); return adm; }
+        if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
 
         // ── Allocate child kernel stack ───────────────────────────────────────
         let stack_pages = super::KERNEL_STACK_ORDER;

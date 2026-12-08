@@ -60,7 +60,7 @@ impl Vm {
         let n = self.s2.lock().write_protect_range(ipa, len);
         self.dstats.wp_batches.fetch_add(1, Ordering::Relaxed);
         self.dstats.wp_pages.fetch_add(n as u64, Ordering::Relaxed);
-        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), ipa, len); } }
+        if n != 0 { self.tlb_range(ipa, len); }
     }
 
     /// Called by `fault` after a successful write fault at `ipa`.
@@ -160,7 +160,7 @@ impl Vm {
         }
         self.dstats.wp_batches.fetch_add(runs.len() as u64, Ordering::Relaxed);
         self.dstats.wp_pages.fetch_add(n as u64, Ordering::Relaxed);
-        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), s.gpa + (first << 12), num << 12); } }
+        if n != 0 { self.tlb_range(s.gpa + (first << 12), num << 12); }
         0
     }
 
@@ -196,7 +196,7 @@ impl Vm {
         self.dstats.wp_batches.fetch_add(ranges.len() as u64, Ordering::Relaxed);
         self.dstats.wp_pages.fetch_add(n as u64, Ordering::Relaxed);
         self.dstats.ring_resets.fetch_add(cleared as u64, Ordering::Relaxed);
-        if n != 0 { unsafe { arch_aarch64::kvm::tlb::tlbi_range(self.vttbr_fenced(), lo, hi - lo); } }
+        if n != 0 { self.tlb_range(lo, hi - lo); }
         cleared
     }
 

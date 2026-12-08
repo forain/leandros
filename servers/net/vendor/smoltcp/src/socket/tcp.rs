@@ -2460,8 +2460,15 @@ impl<'a> Socket<'a> {
             tcp_trace!("assembler: {}", self.assembler);
         }
 
-        // Handle delayed acks
-        if let Some(ack_delay) = self.ack_delay {
+        // Handle delayed acks. A loopback peer gets a 100 us delay at most:
+        // long enough that a request/response pair still piggybacks the ACK
+        // on the response, short enough that a sender whose buffer filled on
+        // an odd segment is not stalled behind the 10 ms timer.
+        let lo_peer = match self.tuple { Some(t) => match t.remote.addr {
+            IpAddress::Ipv4(a) => a.is_loopback(),
+            IpAddress::Ipv6(a) => a.is_loopback(),
+        }, None => false };
+        if let Some(ack_delay) = self.ack_delay.map(|d| if lo_peer { d.min(Duration::from_micros(100)) } else { d }) {
             if self.ack_to_transmit() || self.window_to_update() {
                 self.ack_delay_timer = match self.ack_delay_timer {
                     AckDelayTimer::Idle => {

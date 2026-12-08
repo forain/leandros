@@ -5,6 +5,11 @@
 
 use alloc::string::String;
 
+/// Pure display-register maths: no hardware access, shared with the DRM ioctl
+/// layer (modifier lists, FB2 plane-1 fields), so it exists with the driver off.
+#[path = "i915/hw.rs"]
+pub mod hw;
+
 /// What the kernel knows about the boot framebuffer.
 pub struct BootEnv {
     pub fb_phys: u64,

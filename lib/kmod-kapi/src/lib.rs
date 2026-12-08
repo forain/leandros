@@ -564,6 +564,13 @@ pub mod irq {
         }
         /// Disable MSI-X and unmap the table. Free every `request`ed handle first.
         pub fn disable(self) { unsafe { sys::kapi_msix_disable(self.bdf); } }
+        /// Diagnostic read-back for /proc/net/nic: the message control word only; modules cannot reach the
+        /// table or the PBA, so those read back as zero (the built-in driver reads them).
+        pub fn debug(&self) -> ([u32; 8], u16, u64) {
+            let f = super::pci::PciFunction::new((self.bdf >> 16) as u8, (self.bdf >> 8) as u8, self.bdf as u8);
+            let c = match f.find_capability(super::pci::cap::MSIX) { Some(c) => f.read16(c + 2), None => 0 };
+            ([0; 8], c, 0)
+        }
         /// Table size from the MSI-X capability (message control bits 10:0, N-1 encoded).
         pub fn entries(&self) -> u16 {
             let f = super::pci::PciFunction::new((self.bdf >> 16) as u8, (self.bdf >> 8) as u8, self.bdf as u8);

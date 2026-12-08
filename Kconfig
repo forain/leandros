@@ -37,6 +37,17 @@ config MODULES
 	  Modules are built by scripts/kmod/kmod-build.sh and loaded from the
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
+config XFS_FS
+	bool "XFS read-only filesystem server (xfs-server)"
+	default y
+	help
+	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by construction: the
+	  server has no write path and fences the block device against every writer while mounted
+	  (write fence, design orch/designs/xfs.md section 2.6). Knobs on the kernel command line:
+	  xfs.mountro=1 (downgrade a rw mount instead of EROFS), xfs.dirty=norecovery (read a volume
+	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). Y or N only: the
+	  module form needs an fs-server kapi group (see TODO.md).
+
 config PCI
 	def_bool y
 
@@ -75,12 +86,26 @@ config NVIDIA
 	  Both need NVIDIA's libnvrm.a (ports/openrm/build.sh).
 
 config KVM
-	bool "KVM host support (EL2/VHE; /dev/kvm, Linux KVM ioctl ABI)"
-	depends on ARCH_ARM64
+	bool "KVM host support (/dev/kvm, Linux KVM ioctl ABI)"
+	depends on ARCH_ARM64 || ARCH_X86_64
 	default n
 	help
 	  Keep the kernel at EL2 with VHE (HCR_EL2.E2H=TGE=1) instead of
 	  dropping to EL1 at boot. Off: every entry path drops to EL1 exactly
 	  as before. Cargo feature drv-kvm.
+	  On x86_64 the AMD SVM backend is used: /dev/kvm exists on a host with
+	  nested page tables, nothing else changes at boot.
+
+	  Trust model (x86_64, kernel command line kvm.srso=ibpb_exit|off):
+	  the default, ibpb_exit, issues an IBPB (indirect branch predictor
+	  barrier) on every VM exit, and the world switch also fills the return
+	  stack buffer, switches SPEC_CTRL and issues an IBPB when a CPU moves to
+	  another guest's VMCB. That protects the host (and the other guests)
+	  from branch predictor state a guest trained, including Zen SRSO, whose
+	  host-side fix (safe-RET return thunks) this kernel does not have.
+	  kvm.srso=off drops the per-exit IBPB for throughput and ASSUMES TRUSTED
+	  GUESTS: use it only where every guest is code you would run on the host
+	  anyway, never for guests of other users. docs/kernel/kvm.md has the
+	  measured cost of the default.
 
 source "drivers/Kconfig"

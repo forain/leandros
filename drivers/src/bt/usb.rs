@@ -1,7 +1,8 @@
 //! Bluetooth over USB (btusb): the laptop's Intel 8265 (8087:0a2b) and any
 //! other USB HCI controller. A kernel thread claims the function the xHCI
 //! enumeration registered (usb::xhci::btusb), runs the Intel firmware
-//! set-up (btintel.rs) for Intel controllers, then registers `/dev/hci0`
+//! set-up (btintel.rs) for Intel controllers, the WMT firmware download (btmtk.rs) for
+//! MediaTek ones (0e8d:*), then registers `/dev/hci0`
 //! (hcidev.rs, the same node and semantics as the Pi's UART transport) and
 //! becomes the pump: events from the interrupt endpoint and ACL from bulk IN
 //! are reassembled (usb_reasm.rs) into H4 packets for btd; btd's commands go
@@ -9,7 +10,8 @@
 //!
 //! Firmware: /lib/firmware/intel/ibt-<variant>-<revid>.{sfi,ddc}
 //! (Alpine linux-firmware-intel, ports/alpine/firmware.list). Command line: `bt=0` skips the driver,
-//! `btusb.fw=0` skips the Intel download (controller used as found).
+//! `btusb.fw=0` skips the Intel/MediaTek download (controller used as found).
+//! MediaTek firmware: /lib/firmware/mediatek/BT_RAM_CODE_MT7961_1[a]_2_hdr.bin.
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -18,6 +20,7 @@ use alloc::vec::Vec;
 use usb::xhci::btusb::{self, BtPoll, BtUsb};
 
 use super::btintel;
+use super::btmtk;
 use super::hcidev;
 use super::usb_reasm::{Reasm, H4_ACL, H4_EVENT};
 
@@ -38,14 +41,17 @@ fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
 }
 
 const FW_DIR: &str = "/lib/firmware/intel/";
+const FW_DIR_MTK: &str = "/lib/firmware/mediatek/";
 
-fn load_fw(name: &str) -> Option<Vec<u8>> {
+fn load_fw(name: &str) -> Option<Vec<u8>> { load_fw_in(FW_DIR, name) }
+
+fn load_fw_in(dir: &str, name: &str) -> Option<Vec<u8>> {
     let t0 = now_ms();
     while !crate::firmware::root_ready() {
         if now_ms() - t0 > 120_000 { log("root filesystem not mounted within 120 s"); return None; }
         sched::kthread::msleep(250);
     }
-    let path = format!("{}{}", FW_DIR, name);
+    let path = format!("{}{}", dir, name);
     let mut f = crate::firmware::request_firmware(&path, 4 << 20).ok()?;
     let va = f.map()?;
     let v = unsafe { core::slice::from_raw_parts(va as *const u8, f.len()) }.to_vec();
@@ -107,6 +113,28 @@ impl btintel::Link for Link<'_> {
     fn log(&mut self, msg: &str) { log(msg) }
 }
 
+impl btmtk::Link for Link<'_> {
+    fn reg_read(&mut self, reg: u32) -> Option<u32> {
+        let mut b = [0u8; 4];
+        match self.d.vendor_in(0x63, (reg >> 16) as u16, reg as u16, &mut b) {
+            Ok(4) => Some(u32::from_le_bytes(b)),
+            _ => None,
+        }
+    }
+    fn send_cmd(&mut self, pkt: &[u8]) -> bool { btintel::Link::send_cmd(self, pkt, false) }
+    fn wmt_recv(&mut self) -> Option<Vec<u8>> {
+        let mut b = [0u8; 64];
+        match self.d.vendor_in(1, 0x30, 0, &mut b) {
+            Ok(n) if n > 0 => Some(b[..n].to_vec()),
+            _ => None,
+        }
+    }
+    fn event(&mut self, timeout_ms: u32) -> Option<Vec<u8>> { btintel::Link::event(self, timeout_ms) }
+    fn now_ms(&mut self) -> u64 { now_ms() }
+    fn sleep_ms(&mut self, ms: u32) { sched::kthread::msleep(ms as u64) }
+    fn log(&mut self, msg: &str) { log(msg) }
+}
+
 /// Starts the probe thread (kernel init, after the USB enumeration).
 /// `on_ready(port)` registers `/dev/hci0` once the controller is set up.
 pub fn start(cmdline: &str, on_ready: fn(port: u32)) {
@@ -139,6 +167,15 @@ fn run(f: usb::xhci::isoch::UsbFunction, fw: bool, on_ready: fn(port: u32)) {
             Ok(r) => log(&format!("intel set-up done in {} ms ({}{} DDC records)", now_ms() - t,
                                   if r.already_operational { "firmware already running, " } else { "" }, r.ddc_records)),
             Err(e) => return log(&format!("fail stage=intel {}", e.describe())),
+        }
+    }
+    if vid == 0x0e8d && fw {
+        link.boot = false; // MediaTek answers on EP0/interrupt, never on bulk IN
+        let t = now_ms();
+        match btmtk::setup(&mut link, &mut |n| load_fw_in(FW_DIR_MTK, n)) {
+            Ok(r) => log(&format!("mediatek set-up done in {} ms ({}: {} sections, {} already in the chip, {} bytes in {} chunks)",
+                                  now_ms() - t, r.fw, r.sections, r.already_done, r.downloaded_bytes, r.chunks)),
+            Err(e) => return log(&format!("fail stage=mediatek {}", e.describe())),
         }
     }
     let leftover = link.q.len();

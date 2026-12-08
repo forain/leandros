@@ -23,6 +23,7 @@
 extern crate alloc;
 
 pub mod clone;
+pub mod oom;
 pub mod asfree;
 pub mod wedge;
 pub mod wdtcore;
@@ -38,6 +39,7 @@ pub mod cred;
 pub mod futex;
 pub mod robust;
 pub mod lockwatch;
+pub mod prof;
 pub mod idlestat;
 pub mod gdwake;
 pub mod wakestat;
@@ -104,8 +106,7 @@ pub fn get_audio_port() -> u32 { SYS_AUDIO_PORT.load(Ordering::Relaxed) }
 /// Per-CPU preemption flags: set by the CPU's own timer tick or by a remote
 /// CPU via `trigger_preempt`; cleared and acted on by `preempt_check` on the
 /// owning CPU.
-static PREEMPT_NEEDED: [AtomicBool; MAX_CPUS] =
-    [const { AtomicBool::new(false) }; MAX_CPUS];
+static PREEMPT_NEEDED: [crate::Pad<AtomicBool>; MAX_CPUS] = [const { crate::Pad(AtomicBool::new(false)) }; MAX_CPUS];
 
 /// Per-CPU preemption-disable nesting depth.  Non-zero means `preempt_check`
 /// must leave `PREEMPT_NEEDED` SET and return without switching: the tick is
@@ -120,8 +121,7 @@ static PREEMPT_NEEDED: [AtomicBool; MAX_CPUS] =
 /// and yields parks that mutex, and every other acquirer of it spins with IRQs
 /// masked in syscall context and can never be descheduled — a hard hang on a
 /// 1-vCPU guest.  `virtio_gpu::submit` is the first user.
-static PREEMPT_DISABLE: [AtomicU32; MAX_CPUS] =
-    [const { AtomicU32::new(0) }; MAX_CPUS];
+static PREEMPT_DISABLE: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 
 /// Opened by `run()` on the BSP once kernel init is complete.  APs spin on
 /// this in `ap_entry()` so no task can run on a secondary CPU while the BSP
@@ -504,8 +504,12 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
     // Keyed (lane panelwake): the WAIT park and the pidfd answer name these
     // objects by bits only (never refined) or by this exact key, so the key
     // reaches every real waiter and skips pollers that merely share the bit.
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent_tgid));
-    if is_process { request_poll_wake_key(poll_key(poll_class::PIDFD, pid)); }
+    // Immediate, not deferred to the tick (lane wakeup): the run queue is held
+    // here, so wake the parked waiter in this very hold. `place_woken` queues
+    // it (and kicks its CPU if idle) when the guard is released; deferring this
+    // to the 100 Hz tick made every fork+wait cost a full tick (9.8 ms).
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::WAIT, parent_tgid));
+    if is_process { rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::PIDFD, pid)); }
 }
 
 /// What a pidfd for process `tgid` reports: `(exited, reaped)`. Exited means
@@ -693,7 +697,7 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
 /// Send a settled process's SIGCHLD and wake its waiters (no locks held).
 fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
     let (parent, status, uid, exit_sig) = n;
-    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
+    wake_poll_key(poll_key(poll_class::WAIT, parent));
     wake_poll_key(poll_key(poll_class::PIDFD, tgid));
     // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
     // 0 for none at all.
@@ -882,12 +886,22 @@ pub fn report_stack_overflow(pid: u32, syscall_no: usize) {
 /// mask (a `u64`). Per-CPU static cost is a few KiB per slot (dominated by
 /// the x86 double-fault stack and the scheduler context).
 pub const MAX_CPUS: usize = 64;
+
+/// A per-CPU slot on its own cache line (lane ctxsw): the per-CPU atomics
+/// written on every switch used to sit eight to sixteen to a line, so two busy
+/// vCPUs bounced the line on every dispatch, wake and syscall.
+#[repr(align(64))]
+pub struct Pad<T>(pub T);
+impl<T> core::ops::Deref for Pad<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T { &self.0 }
+}
 static mut SCHEDULER_CTX: [CpuContext; MAX_CPUS] = [const { CpuContext::zeroed() }; MAX_CPUS];
 static mut CURRENT_CTX:   [*mut CpuContext; MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
 /// PID running on each CPU (0 = idle / in scheduler).  Atomic because
 /// `wake_up_an_idle_cpu` reads other CPUs' slots to find an idle target.
-static CURRENT_PID: [AtomicU32; MAX_CPUS] =
-    [const { AtomicU32::new(0) }; MAX_CPUS];
+static CURRENT_PID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// TGID of the task running on each CPU (0 = idle / in scheduler), published
 /// by the dispatch path alongside [`CURRENT_PID`].
 ///
@@ -904,12 +918,10 @@ static CURRENT_PID: [AtomicU32; MAX_CPUS] =
 /// already gone, promoted in `take_over_leader` — re-publishes both this
 /// slot and the side table in the same `RUN_QUEUE` hold. (The ordinary
 /// non-leader `execve` changes the thread's *pid*, never its tgid.)
-static CURRENT_TGID: [AtomicU32; MAX_CPUS] =
-    [const { AtomicU32::new(0) }; MAX_CPUS];
+static CURRENT_TGID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// Active pid namespace of the task running on each CPU (0 = initial). Safe to
 /// cache: `Task.pidns` is immutable after creation.
-pub(crate) static CURRENT_PIDNS: [AtomicU16; MAX_CPUS] =
-    [const { AtomicU16::new(0) }; MAX_CPUS];
+pub(crate) static CURRENT_PIDNS: [crate::Pad<AtomicU16>; MAX_CPUS] = [const { crate::Pad(AtomicU16::new(0)) }; MAX_CPUS];
 /// Address space of the task running on each CPU (its own `Arc`'s pointee;
 /// null = none / not dispatched), published at dispatch, cleared at
 /// switch-back and re-published by `replace_address_space` (execve). Lets
@@ -932,8 +944,7 @@ static CURRENT_AS: [core::sync::atomic::AtomicPtr<mm::vmm::AddressSpace>; MAX_CP
 /// does not take `RUN_QUEUE` and scan for its own task. Safe for the same
 /// reason as [`CURRENT_TGID`]: only the task itself ever changes its
 /// `reply_port`, and it does so through `set_current_reply_port`.
-static CURRENT_REPLY_PORT: [AtomicU32; MAX_CPUS] =
-    [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
+static CURRENT_REPLY_PORT: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(u32::MAX)) }; MAX_CPUS];
 /// `&Task::sig_hint` of the task running on each CPU (null = none),
 /// published at dispatch and cleared at switch-back, so the signal checks on
 /// every syscall return and in every `interrupted()` can test "nothing to do"
@@ -968,7 +979,7 @@ static CURRENT_SIGHINT: [core::sync::atomic::AtomicPtr<AtomicU32>; MAX_CPUS] =
 /// without RUN_QUEUE. The slot array is static, so a stale index can at
 /// worst miscount, never touch freed memory; readers mask IRQs so the CPU
 /// index and the slot they read belong together.
-static CURRENT_SLOT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
+static CURRENT_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(AtomicUsize::new(usize::MAX)) }; MAX_CPUS];
 
 /// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
 /// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
@@ -1021,6 +1032,10 @@ fn current_block_reads() -> u64 {
     with_current_slot(|s| s.io_rd.load(Ordering::Relaxed)).unwrap_or(0)
 }
 
+/// `monotonic_ns` at which each CPU last dispatched a task (the sync-wake
+/// grace window of `percpu::flush_sync_kick_syscall` counts from it).
+pub(crate) static DISPATCH_NS: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+
 /// A user task (one with an address space) is dispatched on `cpu` — the
 /// caller, from task context on `cpu`, is that task inside a syscall or
 /// fault, which leaves through a syscall return or a switch-out.
@@ -1072,7 +1087,7 @@ pub(crate) fn some_other_cpu_idle() -> bool {
 /// Per CPU: `monotonic_ns()` when it last found nothing to run after
 /// running something (0 = it is running tasks). Set by the idle branch of
 /// `scheduler_run_loop`, cleared at every dispatch.
-static IDLE_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
 
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
@@ -1128,12 +1143,58 @@ pub fn active_cpu_count() -> usize {
 /// Mark `cpu` as needing a reschedule and, if it is a remote CPU, kick it
 /// with a reschedule IPI so it acts on the flag promptly (an idle CPU is
 /// sitting in `hlt`/`wfi`; a busy one preempts at the IPI return path).
+#[track_caller]
 pub fn trigger_preempt(cpu: usize) {
     if cpu >= MAX_CPUS { return; }
     PREEMPT_NEEDED[cpu].store(true, Ordering::Release);
     if cpu != unsafe { cpu_id() } {
+        ipi_note(core::panic::Location::caller());
         unsafe { arch_send_resched_ipi(cpu); }
     }
+}
+
+/// Resched IPIs by call site (the `#[track_caller]` chain of `trigger_preempt`
+/// / `wake_up_an_idle_cpu`): `/proc/rqhold` `ipi_sites`. Which wake path pays
+/// an IPI is what a VM-exit profile of a ping-pong cannot tell.
+const IPI_SITES: usize = 24;
+static IPI_SITE_LOC: [AtomicUsize; IPI_SITES] = [const { AtomicUsize::new(0) }; IPI_SITES];
+static IPI_SITE_N: [AtomicU64; IPI_SITES] = [const { AtomicU64::new(0) }; IPI_SITES];
+
+fn ipi_note(loc: &'static core::panic::Location<'static>) {
+    let a = loc as *const _ as usize;
+    for i in 0..IPI_SITES {
+        let cur = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if cur == a || (cur == 0 && IPI_SITE_LOC[i].compare_exchange(0, a, Ordering::Relaxed, Ordering::Relaxed)
+            .map_or_else(|c| c == a, |_| true)) {
+            IPI_SITE_N[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+pub fn fmt_ipi_sites(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    write!(f, "\n# ipi_sites")?;
+    for i in 0..IPI_SITES {
+        let a = IPI_SITE_LOC[i].load(Ordering::Relaxed);
+        if a == 0 { break; }
+        let loc = unsafe { &*(a as *const core::panic::Location<'static>) };
+        write!(f, " {}:{}={}", loc.file().rsplit('/').next().unwrap_or(""), loc.line(), IPI_SITE_N[i].load(Ordering::Relaxed))?;
+    }
+    Ok(())
+}
+
+/// Sync wake (lane wakeup): a user task in a syscall that has just made one
+/// task Ready in this RUN_QUEUE hold queues it on its own CPU, as futex wake
+/// does. The waker usually blocks next (pipe ping-pong, wait/exit, signal
+/// hand-off) and this CPU then picks the wakee directly: no idle-CPU kick,
+/// no steal, no IPI (each IPI is two APIC exits plus the target's wake-up on a
+/// VM). A waker that keeps running pays the kick deferred by
+/// `wake_up_an_idle_cpu_sync` at its syscall return, as before. Call under the
+/// RUN_QUEUE hold, before releasing it; task context only.
+#[inline]
+fn sync_flush(rq: &mut runqueue::RunQueue) {
+    let me = unsafe { cpu_id() };
+    if current_is_user_task(me) { prof::ctr(5); rq.flush_woken_sync(Some(me)); } else { prof::ctr(6); }
 }
 
 /// Find an idle CPU and send it a reschedule IPI.  Called whenever new work
@@ -1150,6 +1211,7 @@ pub fn trigger_preempt(cpu: usize) {
 /// lands on an unused physical core before doubling up on the hyperthread
 /// sibling of a busy one — SMT siblings share execution resources, so two
 /// tasks on one core run slower than two tasks on two cores.
+#[track_caller]
 pub fn wake_up_an_idle_cpu() {
     let n = unsafe { arch_active_cpu_count() }.min(MAX_CPUS);
     if n <= 1 { return; }
@@ -1517,7 +1579,7 @@ fn reparent_children(dead_tgid: Pid) {
             EXIT_LOG.lock().for_each_pending(|rec| {
                 if rec.parent_tgid == dead_tgid { rec.parent_tgid = init; handed = true; }
             });
-            if handed { request_poll_wake_key(poll_key(poll_class::WAIT, init)); }
+            if handed { wake_poll_key_soon(poll_key(poll_class::WAIT, init)); }
         }
         let mut pdeath = [(0 as Pid, 0u8); BATCH];
         let mut npd = 0usize;
@@ -2137,6 +2199,32 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
+/// `(mult, shift)` turning counter cycles into nanoseconds as
+/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
+/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
+/// nanosecond deadline up converts back to at least that deadline. The shift
+/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
+/// `monotonic_ns` and the vDSO use this same pair, so both read identical
+/// values from one counter reading.
+pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
+    let f = freq_hz.max(1) as u128;
+    let mut s = 63u32;
+    loop {
+        let m = (((1_000_000_000u128) << s) + f - 1) / f;
+        if m < (1u128 << 64) { return (m as u64, s); }
+        s -= 1;
+    }
+}
+
+/// Publication hook: the kernel's vDSO data page refreshes itself when the
+/// wall-clock offset steps.
+static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
+pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish() {
+    let f = CLOCK_PUBLISH.load(Ordering::Acquire);
+    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+}
+
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
 /// TSC-derived clock on x86_64). Formerly `drivers::snd::monotonic_us`.
 pub fn monotonic_us() -> u64 {
@@ -2178,6 +2266,7 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
 }
 
 /// Convert an absolute CLOCK_REALTIME instant into the monotonic reading the
@@ -2227,8 +2316,13 @@ pub fn clock_ts() -> (i64, i64) {
 /// behaviour — a zeroed payload — is indistinguishable from a genuine
 /// `SI_USER` `kill()` and silently misreports every other origin.
 pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize {
-    let (ret, woke, resumed) = post_signal_thread(&mut RUN_QUEUE.lock(), pid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_thread(&mut rq, pid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // A signalfd registered in this tgid may be parked in epoll_wait, and a
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
@@ -2558,8 +2652,13 @@ fn notify_continued(tgid: Pid, ppid: Pid, uid: u32) {
 /// until some thread unblocks it — again exactly POSIX.
 pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize {
     if signo == 0 || signo > 64 { return -22; }
-    let (ret, woke, resumed) = post_signal_process(&mut RUN_QUEUE.lock(), tgid, signo, info);
-    if woke { wake_up_an_idle_cpu(); }
+    let (ret, woke, resumed) = {
+        let mut rq = RUN_QUEUE.lock();
+        let r = post_signal_process(&mut rq, tgid, signo, info);
+        if r.1 { sync_flush(&mut rq); }
+        r
+    };
+    if woke { wake_up_an_idle_cpu_sync(); }
     if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     // Wake any signalfd poller / sigwaiter in the target tgid (RUN_QUEUE
     // released above). Tagged, see `signal_wake_tag`.
@@ -4633,7 +4732,10 @@ pub fn wake_poll_tagged(tag: u64) {
     let woken = {
         let mut rq = RUN_QUEUE.lock();
         gdwake::set_site(core::panic::Location::caller());
+        rq.defer_flush = true;
         let w = rq.unblock_port_tagged(POLL_WAIT_CHANNEL, tag);
+        rq.defer_flush = false;
+        if w == 1 { sync_flush(&mut rq); } else if w > 1 { rq.flush_woken(); }
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
@@ -4641,7 +4743,7 @@ pub fn wake_poll_tagged(tag: u64) {
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), tag == POLL_TAG_ALL, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
 }
 
 /// Keyed `wake_poll_tagged`: wake the pollers whose interest set names the
@@ -4649,18 +4751,36 @@ pub fn wake_poll_tagged(tag: u64) {
 /// collides with its bit (see `PollSet`). Same lock / context contract.
 #[track_caller]
 pub fn wake_poll_key(key: u64) {
+    prof::stamp(13);
     let woken = {
         let mut rq = RUN_QUEUE.lock();
+        prof::stamp(14);
         gdwake::set_site(core::panic::Location::caller());
+        rq.defer_flush = true;
         let w = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, key);
+        rq.defer_flush = false;
+        prof::ctr(if w == 0 { 9 } else if w == 1 { 10 } else { 11 });
+        if w == 1 { sync_flush(&mut rq); } else if w > 1 { rq.flush_woken(); }
+        prof::stamp(15);
         (w, wakestat::LAST_ALLMASK.load(Ordering::Relaxed))
     };
     let (woken, allmask) = woken;
     wakestat::note(core::panic::Location::caller(), true, woken, allmask as usize);
+    prof::stamp(20);
     if idlestat::ENABLED {
         idlestat::note_wake(core::panic::Location::caller(), false, woken);
     }
-    if woken > 0 { wake_up_an_idle_cpu(); }
+    if woken == 1 { wake_up_an_idle_cpu_sync(); } else if woken > 1 { wake_up_an_idle_cpu(); }
+    prof::stamp(16);
+}
+
+/// Wake the pollers of `key` right now when RUN_QUEUE is free (bounded
+/// try-lock), and only fall back to the tick-paid `request_poll_wake_key` when
+/// it is contended. For wake sites that run with no lock held but must not
+/// block: a waiter must see its event at once, not at the next 100 Hz tick.
+#[track_caller]
+pub fn wake_poll_key_soon(key: u64) {
+    if !try_wake_poll_key(key) { request_poll_wake_key(key); }
 }
 
 /// Non-blocking `wake_poll_key` for IRQ / tick context; false = RUN_QUEUE was
@@ -6043,10 +6163,12 @@ pub fn yield_now(reason: &str) {
             // the count with the task (see `spinheld`).
             let held = spinheld::switch_out(reason);
             let kg = kmodgen::switch_out();
-            context::cpu_switch_to(
+            prof::stamp(4);
+            context::cpu_switch_to_sched(
                 ctx_ptr,
                 core::ptr::addr_of!(SCHEDULER_CTX[id]),
             );
+            prof::stamp(12);
             kmodgen::switch_in(kg);
             spinheld::switch_in(held);
         }
@@ -6268,7 +6390,7 @@ const WD_REPEAT_SCANS: u32 = 20; // then every 10 s while it lasts
 /// Published by the dispatcher so the watchdog can name what a stuck CPU was
 /// doing; two relaxed stores per syscall.
 pub const NO_SYSCALL: u32 = u32::MAX;
-static CUR_SYSCALL: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(NO_SYSCALL) }; MAX_CPUS];
+static CUR_SYSCALL: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(NO_SYSCALL)) }; MAX_CPUS];
 /// Syscall number `cpu` is servicing (`NO_SYSCALL` outside one). For lockwatch.
 pub fn syscall_on_cpu(cpu: usize) -> u32 { CUR_SYSCALL[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 /// PID running on `cpu` (0 = idle / in scheduler). For lockwatch.
@@ -7064,6 +7186,19 @@ pub(crate) unsafe fn unlock_address_space(as_ptr: *mut mm::vmm::AddressSpace) {
 }
 
 pub fn handle_page_fault(addr: usize, is_write: bool) -> bool {
+    if prof::on() {
+        let t0 = unsafe { arch_monotonic_ns() };
+        let kern = CUR_SYSCALL[unsafe { cpu_id() }.min(MAX_CPUS - 1)].load(Ordering::Relaxed) != NO_SYSCALL;
+        let r = handle_page_fault_inner(addr, is_write);
+        let dt = unsafe { arch_monotonic_ns() }.saturating_sub(t0);
+        prof::fault(if kern { prof::F_KERN } else { prof::F_USER }, dt);
+        if !r { prof::fault(prof::F_FAIL, dt); }
+        return r;
+    }
+    handle_page_fault_inner(addr, is_write)
+}
+
+fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     // Faults taken from user mode (not inside a syscall) are charged as user
     // time; the census row `sysacct::NR_UFAULT` makes their cost visible.
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
@@ -7073,7 +7208,8 @@ pub fn handle_page_fault(addr: usize, is_write: bool) -> bool {
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
     let r = page_fault(addr, is_write, false);
-    sysacct::note_ns(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0));
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
+                       1 + mm::vmm::fault_extra() as u64);
     r
 }
 
@@ -7121,6 +7257,8 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
         }
     }
 
+    let pt0 = if prof::on() { unsafe { arch_monotonic_ns() } } else { 0 };
+    let mut pk = prof::F_ANON;
     let pid = current_pid();
     FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(false, Ordering::Relaxed);
     if pid == 0 { return false; }
@@ -7163,15 +7301,17 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
         mm::vmm::FaultPlan::Done(f) => {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
+                let n = 1 + mm::vmm::fault_extra() as u64;
                 let _ = with_current_slot(|s| {
-                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(1, Ordering::Relaxed); } }
-                    s.minflt.fetch_add(1, Ordering::Relaxed)
+                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
+                    s.minflt.fetch_add(n, Ordering::Relaxed)
                 });
             }
             unsafe { unlock_address_space(as_ptr); }
             f
         }
         mm::vmm::FaultPlan::Read(p) => {
+            pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
             let mut bounce: alloc::vec::Vec<u8> = alloc::vec![0u8; p.len];
@@ -7212,6 +7352,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             f
         }
         mm::vmm::FaultPlan::Vmo(p) => {
+            pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
@@ -7236,10 +7377,20 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             }
         }
     };
+    if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }
     match outcome {
         mm::vmm::Fault::Handled => true,
         mm::vmm::Fault::Bus => {
             FAULT_SIGBUS[unsafe { cpu_id() } % MAX_CPUS].store(true, Ordering::Relaxed);
+            false
+        }
+        mm::vmm::Fault::Oom => {
+            // No frame for a user page: OOM policy (sched/src/oom.rs), then retry
+            // the access. Nothing left to kill: pid 1 waits for memory to come
+            // back; anyone else dies of the fault, as before.
+            if oom::on_fault_oom() { return true; }
+            if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
+            if !quiet { report_segv(pid, addr, is_write); }
             false
         }
         mm::vmm::Fault::Segv => {
@@ -7873,6 +8024,10 @@ pub fn task_census() -> (usize, usize) {
 /// (`admit_locked`), which is what makes them exact; this early pass only
 /// spares a doomed fork its stack and address-space copy.
 pub fn fork_admission(new_process: bool) -> isize {
+    // Memory first: a fork/thread that cannot be paid for from outside the
+    // reserve is ENOMEM, not a panic in a later kernel allocation. Room for the
+    // kernel stack, page tables and the first heap objects of a few forks racing.
+    if mm::buddy::refuse_for_memory(KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE * 8) { return -12; }
     let pid = current_pid();
     let rq = RUN_QUEUE.lock();
     if admit_locked(&rq, new_process) != 0 { return -11; }
@@ -8038,6 +8193,8 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
 }
 
 pub fn run() -> ! {
+    // Every CPU's id is valid from here on: per-CPU page lists may be used.
+    mm::buddy::pcp_enable();
     // Release any parked APs — kernel init is complete.
     SCHED_ONLINE.store(true, Ordering::Release);
     scheduler_run_loop()
@@ -8131,7 +8288,9 @@ fn scheduler_run_loop() -> ! {
         // and claim (it is off every queue once picked).
         let picked = {
             let mut q = match held.take() { Some(g) => g, None => cpuq::lock(id) };
+            prof::stamp(9);
             let pick = cpuq::pick_next(&mut q, id);
+            prof::stamp(10);
             if sync_dropped {
                 sync_dropped = false;
                 if pick.is_some() && q.last_pick_cands > 1 { wake_up_an_idle_cpu(); }
@@ -8161,6 +8320,7 @@ fn scheduler_run_loop() -> ! {
             CURRENT_SLOT[id].store(idx, Ordering::Relaxed);
             IDLE_SINCE[id].store(0, Ordering::Relaxed);
             let dispatched_ns = unsafe { arch_monotonic_ns() };
+            DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
@@ -8188,10 +8348,12 @@ fn scheduler_run_loop() -> ! {
                     arch_set_page_table(page_table);
                 }
 
-                context::cpu_switch_to(
+                prof::stamp(11);
+                context::cpu_switch_from_sched(
                     core::ptr::addr_of_mut!(SCHEDULER_CTX[id]),
                     ctx_ptr,
                 );
+                prof::stamp(5);
 
                 // When we return here, we are in the scheduler context.
                 // The task's pid is re-read from the per-CPU slot rather
@@ -8218,6 +8380,7 @@ fn scheduler_run_loop() -> ! {
                 // x86_64 only: on aarch64 this is empty and TTBR0 stays stale
                 // until the next user dispatch (see `reap_close_space`).
                 arch_load_kernel_page_table();
+                prof::stamp(6);
             }
 
             // This cycle's IRQ window (see the top of the loop), opened
@@ -8259,6 +8422,7 @@ fn scheduler_run_loop() -> ! {
             // (and queues it itself).
             let s = slot::slot(idx);
             let mut q = cpuq::lock(id);
+            prof::stamp(7);
             slot::charge(idx, run_ns);
             let st = s.state.load(Ordering::Acquire);
             let ready = st == slot::state_code(TaskState::Ready);
@@ -8278,6 +8442,7 @@ fn scheduler_run_loop() -> ! {
                     sync_dropped = true;
                     percpu::bump(&percpu::SYNC_DROP);
                 }
+                prof::stamp(8);
                 held = Some(q);
                 continue;
             }
@@ -8518,15 +8683,15 @@ fn scheduler_run_loop() -> ! {
                     // Also when there is no notice (the parent ignores
                     // SIGCHLD, the exit was auto-reaped): its wait4 must
                     // look again.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, parent));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                 }
                 if let Some((tgid, n)) = late_notice.take() {
                     // SIGCHLD needs task context (it takes RUN_QUEUE and may
                     // wake the parent's threads): a worker sends it. The wait
                     // channel is lock-free and goes now.
-                    request_poll_wake_key(poll_key(poll_class::WAIT, n.0));
-                    request_poll_wake_key(poll_key(poll_class::PIDFD, tgid));
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, n.0));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                     if let Some(wq) = workqueue::system() {
                         let _ = wq.queue_fn(move || send_group_exit_notice(tgid, n));
                     }
@@ -9891,6 +10056,9 @@ pub fn replace_address_space(
             drop(old);
         }
 
+        // A non-canonical ELF entry would #GP the iretq in ring 0.
+        #[cfg(target_arch = "x86_64")]
+        if entry as u64 >= (1u64 << 47) { exit_group_signal(11); }
         arch_execve_return(entry, user_sp);
     }
 }

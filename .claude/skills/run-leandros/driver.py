@@ -582,7 +582,8 @@ def _accel_flags(guest_arch: str, mode: str):
     if _kvm_usable(guest_arch):
         # LEANDROS_X86_KVM_LEVEL=0xd caps the max basic CPUID leaf (hides 0x15/0x16: EC2-like, no stated TSC frequency).
         lvl = os.environ.get("LEANDROS_X86_KVM_LEVEL")
-        return ["-cpu", "host" + (f",level={lvl}" if lvl and guest_arch == "x86_64" else ""), "-accel", "kvm"]
+        svm = ",+svm" if os.environ.get("LEANDROS_X86_SVM") and guest_arch == "x86_64" else ""  # lane svmrun: nested SVM for kvmx86
+        return ["-cpu", "host" + svm + (f",level={lvl}" if lvl and guest_arch == "x86_64" else ""), "-accel", "kvm"]
     return ["-cpu", tcg_cpu, "-accel", tcg]
 
 # VT100/ANSI escape sequence pattern — strips monitor line-editing noise

@@ -34,7 +34,7 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
-#[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+#[cfg(feature = "drv-kvm")]
 #[path = "kvm/mod.rs"]
 pub(crate) mod kvm_dev;
 use net_server;
@@ -1244,6 +1244,7 @@ pub extern "C" fn syscall_dispatch(
     // IF=0 here on x86: answer a pending TLB shootdown now rather than
     // leaving its initiator spinning for the length of this syscall.
     mm::paging::tlb_service_pending();
+    sched::prof::stamp(0);
     // seccomp: per-CPU pointer + one Acquire load when the thread has no filter.
     if sched::current_seccomp().is_some() {
         let ip = if frame_ptr == 0 { 0 } else {
@@ -1256,6 +1257,7 @@ pub extern "C" fn syscall_dispatch(
         }
     }
     let ret = dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
         errtrace_log(number, ret, a0, a1, a2);
@@ -2201,6 +2203,14 @@ fn dispatch_inner(
 ) -> isize {
     let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
+    // Calls that make the kernel allocate on a user's behalf without bound
+    // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
+    // reserve is left, instead of draining it: the kernel heap cannot fail soft.
+    if matches!(number, PIPE | PIPE2 | SOCKET | SOCKETPAIR | EVENTFD2 | EPOLL_CREATE1
+                      | INOTIFY_INIT1 | FANOTIFY_INIT | MEMFD_CREATE | TIMERFD_CREATE | SIGNALFD4)
+        && mm::buddy::below_reserve(0) {
+        return enomem_site("syscall/below-reserve");
+    }
     match number {
         // ── Leandros-private IPC syscalls ───────────────────────────────────────
         SYS_IPC_SEND => sys_send(a0, a1, a2),
@@ -3005,7 +3015,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -3094,7 +3104,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
 
     // KVM vCPU fd: the kvm_run page (drv-kvm; inert for every other fd).
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if flags & MAP_ANONYMOUS == 0 {
         if let Some(r) = kvm_dev::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
@@ -3741,24 +3751,28 @@ fn unmap_chunked_reserve(virt: usize, size: usize) { unmap_chunked_inner(virt, s
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
+    let mut root = 0usize;
     if size > chunk {
         let end = virt.saturating_add(size);
         let mut at = virt & !(page - 1);
         while at < end {
             let n = (end - at).min(chunk);
             let _ = with_current_address_space_mut(|as_| {
+                root = as_.root();
                 let t0 = sched::monotonic_ns();
                 let r = as_.strip_range(at, n);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
-            mm::vmm::drain_deferred(true);
+            mm::vmm::drain_deferred_own(root);
             irq_window();
             at += n;
         }
     }
     with_current_address_space_mut(|as_| {
+        root = as_.root();
         let t0 = sched::monotonic_ns();
         as_.unmap(virt, size);
         if reserve {
@@ -3767,7 +3781,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
     });
-    mm::vmm::drain_deferred(true);
+    mm::vmm::drain_deferred_own(root);
 }
 
 /// mremap(2), Linux semantics.
@@ -4602,7 +4616,7 @@ fn sys_seccomp(op: usize, flags: usize, args: usize) -> isize {
 
 /// Resolution of the clock `sys_clock_gettime` reports, in nanoseconds.
 #[inline]
-fn clock_resolution_ns() -> u64 {
+pub(crate) fn clock_resolution_ns() -> u64 {
     #[cfg(target_arch = "x86_64")]
     { arch_x86_64::timer::resolution_ns() }
     #[cfg(target_arch = "aarch64")]
@@ -4646,6 +4660,8 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
         const O_PATH: u32 = 0o10000000;
         if flags & O_PATH != 0 { return -9; }
+        #[cfg(feature = "drv-xfs-fs")]
+        if xfs_server::owns_port(port) { return xfs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64); }
         return f2fs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
     }
     // A block-device node: positional in the VFS itself, so threads sharing
@@ -7041,6 +7057,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         drop(new_as); return r;
     }
     new_as.stack_top = USER_STACK_TOP;
+    let vdso_base = crate::vdso::map_into(&mut new_as).unwrap_or(0);
 
     // Map the sigreturn trampoline page (read+exec) and fill in the
     // rt_sigreturn stub. Signal delivery points a handler's return address
@@ -7108,7 +7125,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // RSEQ_FEATURE_SIZE + RSEQ_ALIGN + NULL = 20 pairs. ENTRY..EXECFN are
     // mandatory for the dynamic (PT_INTERP) path and harmless standard tags
     // for static binaries.
-    let auxv_words = 20 * 2;
+    let auxv_words = 21 * 2;
     let total_words = ptr_words + auxv_words;
     let total_ptr_bytes = total_words * W;
     // Align string section to 16 bytes.
@@ -7188,6 +7205,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // rseq(2): glibc sizes and aligns each thread's area from these.
         (27, sched::rseq::RSEQ_FEATURE_SIZE as u64), // AT_RSEQ_FEATURE_SIZE
         (28, sched::rseq::RSEQ_ALIGN as u64),        // AT_RSEQ_ALIGN
+        // AT_SYSINFO_EHDR: the vDSO (0 when disabled; an AT_NULL-equivalent
+        // value that every libc ignores).
+        (33, vdso_base as u64),
         (0,  0),                                    // AT_NULL
     ];
     for &(k, v) in auxv {
@@ -10048,7 +10068,8 @@ fn sys_mount(
     if fstype_str == "fuse" || fstype_str.starts_with("fuse.") {
         return sys_mount_fuse(source_str, target_path.bytes(), fstype_str, flags, data_ptr);
     }
-    if fstype_str != "f2fs" {
+    let is_xfs = cfg!(feature = "drv-xfs-fs") && fstype_str == "xfs";
+    if fstype_str != "f2fs" && !is_xfs {
         return -22; // EINVAL
     }
 
@@ -10098,7 +10119,9 @@ fn sys_mount(
         return -6; // ENXIO
     }
 
-    if !drivers::blkdev::has_f2fs(dev_idx) {
+    if is_xfs {
+        if !drivers::blkdev::has_xfs(dev_idx) { return -22; } // EINVAL
+    } else if !drivers::blkdev::has_f2fs(dev_idx) {
         return -22; // EINVAL
     }
 
@@ -10132,6 +10155,16 @@ fn sys_mount(
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
+    #[cfg(feature = "drv-xfs-fs")]
+    if is_xfs {
+        let data = if data_ptr == 0 { Vec::new() } else { match read_user_short_str(data_ptr) { Ok(v) => v, Err(e) => return e } };
+        let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
+            .with_options(core::str::from_utf8(&data).unwrap_or(""));
+        return match xfs_server::mount_with(dev_idx, mount_point, read_only, knobs) {
+            Ok(_) => { vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0); 0 }
+            Err(e) => e as isize,
+        };
+    }
     if let Some(_port) = f2fs_server::mount_with(dev_idx, mount_point, 0, read_only) {
         vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0);
         0
@@ -10492,6 +10525,11 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
         if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         return r;
+    }
+    #[cfg(feature = "drv-xfs-fs")]
+    if xfs_server::unmount(target_str) {
+        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+        return 0;
     }
     if f2fs_server::unmount(target_str) {
         if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
@@ -13159,7 +13197,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // gate in drivers::sync_file is open and the fd/flags are ones it handles.
     if let Some(r) = syncfile_ioctl::intercept(pid, fd, cmd, arg) { return r; }
     if let Some(r) = v4l2::intercept(pid, fd, cmd, arg) { return r; }
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if let Some(r) = kvm_dev::intercept(pid, fd, cmd, arg) { return r; }
 
     // ── PRIME / dmabuf export+import (intercepted here, not in the DRM server) ──
@@ -14099,22 +14137,51 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
 /// producers are trusted parks on its tag with no deadline; one without parks
 /// on the broadcast mask with a one-tick deadline — a 100 Hz re-probe, never a
 /// spin.
-fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
+fn block_until_ready(nonblock: bool, op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
+    block_until_ready_ex(nonblock, false, None, op, hint, None)
+}
+
+/// `block_until_ready` with the three socket-path savings:
+/// `first_done`: the caller already ran `op` once and got EAGAIN, so the first
+/// loop pass does not run it again; `pre`: a `(poll_retag_gen, hint)` pair the
+/// caller read (the generation BEFORE the hint) for the first pass, saving a
+/// second socket-table lookup; `quick`: a cheap "might `op` succeed" check for
+/// the re-check between registering the waker and sleeping. `false` means
+/// certainly not, so the full operation is skipped; `true` runs `op` as
+/// before. The waker is registered before `quick` runs, so a producer that
+/// changes the level after it is seen by the sleep commit (its wake finds us
+/// Blocked), exactly as for the full re-check.
+fn block_until_ready_ex(nonblock: bool, first_done: bool, mut pre: Option<(u64, (sched::PollTag, u64))>,
+                        mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64),
+                        quick: Option<&dyn Fn() -> bool>) -> isize {
+    let mut skip = first_done;
     loop {
-        let n = op();
-        if n != -11 || nonblock { return n; }
+        if !skip {
+            sched::prof::stamp(22);
+            let n = op();
+            sched::prof::stamp(23);
+            if n != -11 || nonblock { return n; }
+        }
+        skip = false;
         if interrupted() { return ERESTARTSYS; }
-        let gen0 = sched::poll_retag_gen();
-        let (tag, deadline) = hint();
+        let (gen0, (tag, deadline)) = match pre.take() {
+            Some(p) => p,
+            None => { let g = sched::poll_retag_gen(); (g, hint()) }
+        };
         // Keyed / foreign answers park refined, as poll() on the fd would.
+        sched::prof::stamp(1);
         sched::block_on_poll_prepare_tag(deadline, &tag);
-        let n = op();
+        sched::prof::stamp(2);
+        sched::prof::stamp(35);
+        let n = match quick { Some(q) if !q() => -11, _ => op() };
+        sched::prof::stamp(36);
         if n != -11 { sched::block_on_poll_cancel(); return n; }
         if interrupted() { sched::block_on_poll_cancel(); return ERESTARTSYS; }
         // The fd's tag moved with its state since `hint` (a socket bound or
         // connected by another thread): the mask may name only the old keys,
         // already woken. Take the new tag instead of parking on a stale one.
         if sched::poll_retag_gen() != gen0 { sched::block_on_poll_cancel(); continue; }
+        sched::prof::stamp(3);
         sched::block_on_poll_commit();
     }
 }
@@ -14147,19 +14214,46 @@ const SOCK_TIMED_OUT: isize = -0x1_0000;
 /// signal is ERESTARTSYS, which SA_RESTART restarts. The timeout is looked up
 /// only once the operation has answered EAGAIN, so a call that never waits
 /// pays nothing for it.
-fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, mut op: impl FnMut() -> isize) -> isize {
-    let n = op();
-    if n != -11 || nonblock { return n; }
-    let timeo = net_server::sock_timeo(pid, fd, send);
-    if timeo == 0 { return block_until_ready(false, op, || net_block_hint(pid, fd)); }
+fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, op: impl FnMut() -> isize) -> isize {
+    net_block_timeo_q(pid, fd, nonblock, send, None, false, op)
+}
+
+/// `net_block_timeo` with `quick`, the cheap readiness check of
+/// `block_until_ready_ex`. The socket is resolved once for the timeout and the
+/// park tag, and the first EAGAIN is not retried.
+///
+/// `tried`: the caller's own first attempt already answered EAGAIN (so none
+/// is run here) and the fd's O_NONBLOCK is still unknown: it comes from the
+/// same socket lookup as the timeout and the park tag.
+fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
+                     tried: bool, mut op: impl FnMut() -> isize) -> isize {
+    sched::prof::stamp(32);
+    if !tried {
+        let n = op();
+        sched::prof::stamp(33);
+        if n != -11 || nonblock { return n; }
+    }
+    let g0 = sched::poll_retag_gen();
+    let (nb, timeo, tag, plain) = net_server::block_info(pid, fd, send);
+    let qc = quick.map(|f| move || f(plain));
+    let quick: Option<&dyn Fn() -> bool> = qc.as_ref().map(|c| c as &dyn Fn() -> bool);
+    sched::prof::stamp(34);
+    if tried && nb { return -11; }
+    let (tag, d0) = match tag {
+        Some(t) => (t, u64::MAX),
+        None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
+    };
+    if timeo == 0 {
+        return block_until_ready_ex(false, true, Some((g0, (tag, d0))), op, || net_block_hint(pid, fd), quick);
+    }
     let deadline = sched::monotonic_ns().saturating_add(timeo);
-    let r = block_until_ready(false, || {
+    let r = block_until_ready_ex(false, true, Some((g0, (tag, d0.min(deadline)))), || {
         let n = op();
         if n == -11 && sched::monotonic_ns() >= deadline { SOCK_TIMED_OUT } else { n }
     }, || {
         let (tag, d) = net_block_hint(pid, fd);
         (tag, d.min(deadline))
-    });
+    }, quick);
     match r {
         SOCK_TIMED_OUT => -11,
         ERESTARTSYS => -4,
@@ -14173,7 +14267,12 @@ fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, mut op: impl
 /// MSG_DONTWAIT in `flags` — returns it straight through.
 fn net_blocking_op(pid: u32, sockfd: usize, flags: usize, send: bool, msg: &Message) -> isize {
     const MSG_DONTWAIT: usize = 0x40;
-    net_block_lazy(pid, sockfd, flags & MSG_DONTWAIT != 0, send, || net_reply_val(&net_server::handle(msg, pid)))
+    // The cheap pre-sleep readiness check is only for a plain receive: an
+    // error-queue read (MSG_ERRQUEUE) is ready without a queued datagram.
+    const MSG_ERRQUEUE: usize = 0x2000;
+    let quick = |plain: net_server::Plain| net_server::udp_recv_maybe_ready(plain);
+    let q: Option<&dyn Fn(net_server::Plain) -> bool> = if send || flags & MSG_ERRQUEUE != 0 { None } else { Some(&quick) };
+    net_block_lazy_q(pid, sockfd, flags & MSG_DONTWAIT != 0, send, q, || net_reply_val(&net_server::handle(msg, pid)))
 }
 
 /// `net_block_timeo` that asks for the fd's O_NONBLOCK (a whole NET_GETFL
@@ -14181,10 +14280,15 @@ fn net_blocking_op(pid: u32, sockfd: usize, flags: usize, send: bool, msg: &Mess
 /// attempt would block: an op that completes at once never needs it (lane
 /// ipcfast: one GETFL per send/recv was a third of a 64 B round trip's
 /// lock traffic). `dontwait`: MSG_DONTWAIT or the like, known up front.
-fn net_block_lazy(pid: u32, fd: usize, dontwait: bool, send: bool, mut op: impl FnMut() -> isize) -> isize {
+fn net_block_lazy(pid: u32, fd: usize, dontwait: bool, send: bool, op: impl FnMut() -> isize) -> isize {
+    net_block_lazy_q(pid, fd, dontwait, send, None, op)
+}
+
+fn net_block_lazy_q(pid: u32, fd: usize, dontwait: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
+                    mut op: impl FnMut() -> isize) -> isize {
     let n = op();
-    if n != -11 || dontwait || net_fd_nonblock(pid, fd) { return n; }
-    net_block_timeo(pid, fd, false, send, op)
+    if n != -11 || dontwait { return n; }
+    net_block_timeo_q(pid, fd, false, send, quick, true, op)
 }
 
 /// M4/M5 unix-socket exchange trace. Prints one line per connect/accept and

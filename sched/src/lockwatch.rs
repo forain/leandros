@@ -705,7 +705,7 @@ impl<'a, T> Drop for TrackedGuard<'a, T> {
             // SAFETY: the only TrackedMutex with id L_RUN_QUEUE is
             // `RUN_QUEUE: TrackedMutex<RunQueue>`.
             let rq = (&mut *self.guard) as *mut T as *mut super::runqueue::RunQueue;
-            unsafe { (*rq).flush_woken(); }
+            crate::prof::ctr(12); unsafe { (*rq).flush_woken(); }
         }
         // Clear the holder BEFORE the inner guard releases the lock (fields
         // drop after this body), so a new holder's store can never be wiped
