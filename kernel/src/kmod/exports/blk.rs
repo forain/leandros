@@ -79,8 +79,15 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
     let d = unsafe { *desc };
     if (d.size as usize) < core::mem::size_of::<KBlkDesc>() || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
     // A table from before `rw_pages` is shorter: read the rest of it only when `size` says it is there.
-    let mut o = unsafe { *ops };
-    if (o.size as usize) < core::mem::size_of::<KBlkOps>() { o.rw_pages = None; }
+    // Copy only the `size` bytes the module's (older, shorter) table has; the fields it lacks are None.
+    let o = {
+        let n = unsafe { (*ops).size as usize }.min(core::mem::size_of::<KBlkOps>());
+        let mut m = core::mem::MaybeUninit::<KBlkOps>::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(ops as *const u8, m.as_mut_ptr() as *mut u8, n); }
+        // All-zero is a valid `None` for every optional field; the required fn pointers lie within
+        // the V0 prefix checked above.
+        unsafe { m.assume_init() }
+    };
     let Some(class) = leak_str(&d.class) else { return -22 };
     let owner = crate::kmod::gate::owner(owner);
     let Some(gate) = crate::kmod::gate::get(owner) else {
