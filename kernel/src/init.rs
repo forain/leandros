@@ -595,6 +595,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::ktest::maybe_start();
     drivers::gpu_hooks::run_late_start(); // GPU driver threads ([nvrm]), after init took its pid; one line, see above
     serial_print_str("[INIT] Starting scheduler loop...\n");
+    crate::early_stack_report();
     crate::console_staging_enable();
     sched::run();
 }

@@ -40,6 +40,27 @@ def pad_line(total, marker):
     return " ".join(toks)
 
 
+def probe_check(out, line, check):
+    """Every read path of /proc/cmdline agrees: md5 of pipe/file reads, and each console copy."""
+    import hashlib
+    md5s = re.findall(r"^P[123]:([0-9a-f]{32})\s*$", out, re.M)
+    check("probe ran (24 md5 lines)", len(md5s) == 24, str(len(md5s)))
+    if not md5s:
+        return
+    good = max(set(md5s), key=md5s.count)
+    check("all read-path md5s agree (read side clean)", all(m == good for m in md5s),
+          "md5s=" + ",".join(sorted(set(md5s))))
+    # Console copies: the lines between C1/C2 and C2/C3 markers.
+    bad = 0
+    for m in re.finditer(r"^C[12]\n(.*?)^(?=C[23]$)", out, re.M | re.S):
+        body = re.sub(r"^\[ *\d+\.\d+\] .*\n", "", m.group(1), flags=re.M)  # interleaved kernel log lines
+        if hashlib.md5(body.encode("latin1", "replace")).hexdigest() != good:
+            bad += 1
+            print("[probe] head=%r tail=%r" % (body[:40], body[-40:]))
+            print("[probe] bad console copy, len %d, nonprint=%r" % (len(body), re.findall(r"[^\x20-\x7e\n]+", body)[:6]))
+    check("every console copy matches the md5 (TX side clean)", bad == 0, f"{bad} bad of 16")
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
@@ -50,6 +71,8 @@ def main():
         print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" ({detail})" if detail and not cond else ""))
         if not cond:
             fails.append(name)
+
+    self_probe = []
 
     def boot_with(line, tag):
         img = os.path.join(tmp, f"boot-{tag}.img")
@@ -75,6 +98,16 @@ def main():
             _, log = drv("log", timeout=60, env=env)
             # `run` output carries the echoed command and prompt: keep the longest line.
             cl = max(cl.replace("\r", "").splitlines() or [""], key=len)
+            # lane cmdlinegarb: a farm failure (1 run in 3) showed 40-200 byte stretches of
+            # kernel data in the console copy. Read the same file 8 ways so the next failure
+            # says which path is corrupt: pipe md5 / file md5 / console cat of the pipe, of the file.
+            if tag == "a":
+                probe = ("for i in 1 2 3 4 5 6 7 8; do echo P1:$(cat /proc/cmdline | md5sum | cut -c1-32); "
+                         "cat /proc/cmdline > /tmp/cg$i; echo P2:$(md5sum < /tmp/cg$i | cut -c1-32); "
+                         "echo P3:$(cat /tmp/cg$i | md5sum | cut -c1-32); echo C1; cat /proc/cmdline; "
+                         "echo C2; cat /tmp/cg$i; echo C3; done; rm -f /tmp/cg?")
+                _, pr = drv("run", probe, "120", timeout=200, env=env)
+                self_probe.append(pr.replace("\r", ""))
             return cl, log, ""
         finally:
             try: drv("stop", timeout=60, env=env)
@@ -93,6 +126,8 @@ def main():
             check("/proc/cmdline carries the last token", f"test.cmdline_tail={m1}" in cl, cl[-120:])
             check("/proc/cmdline is long", cl.count("test.pad") > 50, str(len(cl)))
             check("no truncation warning", "cmdline truncated" not in log)
+            if self_probe:
+                probe_check(self_probe[0], line, check)
         m2 = "TAILGONE"
         line = pad_line(2300, m2)
         cl, log, err = boot_with(line, "b")
