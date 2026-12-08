@@ -9932,6 +9932,9 @@ pub fn replace_address_space(
             drop(old);
         }
 
+        // A non-canonical ELF entry would #GP the iretq in ring 0.
+        #[cfg(target_arch = "x86_64")]
+        if entry as u64 >= (1u64 << 47) { exit_group_signal(11); }
         arch_execve_return(entry, user_sp);
     }
 }

@@ -1,0 +1,22 @@
+# XFS V5 log: record headers, cycle/CRC checks, head/tail search, transaction + item parsing,
+# in-memory (overlay) replay of pass 1/2. no_std + alloc; the device is read through a trait
+# and never written.
+#
+# Written from the public "XFS Algorithms & Data Structures" book (CC BY-SA, xfs-documentation)
+# and from black-box observation: xfs_logprint / xfs_db output and the result of Linux mount
+# replay on our own test images. Linux fs/xfs and xfsprogs (GPL-2.0-only) were NOT read and
+# nothing is copied from them. Constants the book lacks are marked "derived:" at the use site.
+#
+# Host tests: tests/xfs/logrd-test.sh
+[package]
+name = "xfs-log"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+xfs-core = { path = "../xfs-core" }
+
+[features]
+dbg = []

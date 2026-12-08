@@ -4646,6 +4646,8 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
         const O_PATH: u32 = 0o10000000;
         if flags & O_PATH != 0 { return -9; }
+        #[cfg(feature = "drv-xfs-fs")]
+        if xfs_server::owns_port(port) { return xfs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64); }
         return f2fs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
     }
     // A block-device node: positional in the VFS itself, so threads sharing
@@ -10048,7 +10050,8 @@ fn sys_mount(
     if fstype_str == "fuse" || fstype_str.starts_with("fuse.") {
         return sys_mount_fuse(source_str, target_path.bytes(), fstype_str, flags, data_ptr);
     }
-    if fstype_str != "f2fs" {
+    let is_xfs = cfg!(feature = "drv-xfs-fs") && fstype_str == "xfs";
+    if fstype_str != "f2fs" && !is_xfs {
         return -22; // EINVAL
     }
 
@@ -10098,7 +10101,9 @@ fn sys_mount(
         return -6; // ENXIO
     }
 
-    if !drivers::blkdev::has_f2fs(dev_idx) {
+    if is_xfs {
+        if !drivers::blkdev::has_xfs(dev_idx) { return -22; } // EINVAL
+    } else if !drivers::blkdev::has_f2fs(dev_idx) {
         return -22; // EINVAL
     }
 
@@ -10132,6 +10137,16 @@ fn sys_mount(
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
+    #[cfg(feature = "drv-xfs-fs")]
+    if is_xfs {
+        let data = if data_ptr == 0 { Vec::new() } else { match read_user_short_str(data_ptr) { Ok(v) => v, Err(e) => return e } };
+        let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
+            .with_options(core::str::from_utf8(&data).unwrap_or(""));
+        return match xfs_server::mount_with(dev_idx, mount_point, read_only, knobs) {
+            Ok(_) => { vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0); 0 }
+            Err(e) => e as isize,
+        };
+    }
     if let Some(_port) = f2fs_server::mount_with(dev_idx, mount_point, 0, read_only) {
         vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0);
         0
@@ -10492,6 +10507,11 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
         if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         return r;
+    }
+    #[cfg(feature = "drv-xfs-fs")]
+    if xfs_server::unmount(target_str) {
+        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+        return 0;
     }
     if f2fs_server::unmount(target_str) {
         if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
