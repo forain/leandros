@@ -7282,7 +7282,7 @@ static RXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 /// caller's bytes into the ring with the lock released, then commit only the
 /// bytes actually copied. Mirrors the small-send arm's errors.
 fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize) -> Message {
-    let rsv = loop {
+    let mut rsv = loop {
         let mut stack = stack_for(sid);
         let Some(ref mut s) = *stack else { return err_reply(-100) };
         let socket = s.socket_set.get_mut::<tcp::Socket>(h);
@@ -7300,39 +7300,56 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
             Err(_) => return err_reply(-104),
         }
     };
-    let mut done = 0usize;
-    let mut faulted = false;
-    for sp in [rsv.spans.0, rsv.spans.1] {
-        if sp.len == 0 || done >= len { continue; }
-        let n = sp.len.min(len - done);
-        let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
-        let left = unsafe { sched::uaccess::copy_raw(sp.ptr, (buf_ptr + done) as *const u8, n) };
-        if ct != 0 { sched::prof::nadd(4, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(5, (n - left) as u64); }
-        done += n - left;
-        if left != 0 { faulted = true; break; }
-    }
-    let mut stack = stack_for(sid);
-    let Some(ref mut s) = *stack else { return err_reply(-100) };
-    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
-    if socket.send_commit(rsv.gen, done).is_err() {
-        let reset = socket.buf_gen() != rsv.gen;
+    // R3 lobatch: on lo, commit + inline poll + the next reservation share ONE
+    // stack-lock acquisition, so a write spanning several reservations costs
+    // one lock round per chunk instead of two.
+    let mut total = 0usize;
+    loop {
+        let rem = len - total;
+        let mut done = 0usize;
+        let mut faulted = false;
+        for sp in [rsv.spans.0, rsv.spans.1] {
+            if sp.len == 0 || done >= rem { continue; }
+            let n = sp.len.min(rem - done);
+            let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
+            let left = unsafe { sched::uaccess::copy_raw(sp.ptr, (buf_ptr + total + done) as *const u8, n) };
+            if ct != 0 { sched::prof::nadd(4, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(5, (n - left) as u64); }
+            done += n - left;
+            if left != 0 { faulted = true; break; }
+        }
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return if total > 0 { val_reply(total as u64) } else { err_reply(-100) } };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        if socket.send_commit(rsv.gen, done).is_err() {
+            let reset = socket.buf_gen() != rsv.gen;
+            drop(stack);
+            return if total > 0 { val_reply(total as u64) } else { err_reply(if reset { -104 } else { -32 }) };
+        }
+        if done == 0 {
+            drop(stack);
+            return if total > 0 { val_reply(total as u64) } else { err_reply(if faulted { -14 } else { -11 }) };
+        }
+        total += done;
+        let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+        let mut next = None;
+        if inl.is_some() && !faulted && total < len && socket.can_send() {
+            if let Ok(r) = socket.send_reserve(len - total) {
+                if r.spans.0.len + r.spans.1.len > 0 { next = Some(r); } else { let _ = socket.send_commit(r.gen, 0); }
+            }
+        }
         drop(stack);
-        return err_reply(if reset { -104 } else { -32 });
+        lo_inline_finish_or_kick(inl);
+        match next {
+            Some(r) => rsv = r,
+            None => return val_reply(total as u64),
+        }
     }
-    if done == 0 {
-        drop(stack);
-        return err_reply(if faulted { -14 } else { -11 });
-    }
-    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
-    drop(stack);
-    lo_inline_finish_or_kick(inl);
-    val_reply(done as u64)
 }
 
 /// Large TCP recv (and MSG_PEEK): the mirror of `tcp_send_resv`. Commits only
 /// the bytes copied out; a peek dequeues nothing.
 fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize, peek: bool) -> Message {
-    let (rsv, pressure) = loop {
+    let (mut rsv, mut pressure) = loop {
         let mut stack = stack_for(sid);
         let Some(ref mut s) = *stack else { return err_reply(-100) };
         let socket = s.socket_set.get_mut::<tcp::Socket>(h);
@@ -7351,30 +7368,46 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
             Err(_) => return err_reply(-104),
         }
     };
-    let mut done = 0usize;
-    let mut faulted = false;
-    for sp in [rsv.spans.0, rsv.spans.1] {
-        if sp.len == 0 || done >= len { continue; }
-        let n = sp.len.min(len - done);
-        let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
-        let left = unsafe { sched::uaccess::copy_raw((buf_ptr + done) as *mut u8, sp.ptr as *const u8, n) };
-        if ct != 0 { sched::prof::nadd(6, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(7, (n - left) as u64); }
-        done += n - left;
-        if left != 0 { faulted = true; break; }
-    }
-    let mut stack = stack_for(sid);
-    let Some(ref mut s) = *stack else { return err_reply(-100) };
-    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
-    // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
-    let _ = socket.recv_commit(rsv.gen, done, peek);
-    if done == 0 {
+    // R3 lobatch: commit + inline poll + the next reservation in one lock hold (lo only).
+    let mut total = 0usize;
+    loop {
+        let rem = len - total;
+        let mut done = 0usize;
+        let mut faulted = false;
+        for sp in [rsv.spans.0, rsv.spans.1] {
+            if sp.len == 0 || done >= rem { continue; }
+            let n = sp.len.min(rem - done);
+            let ct = if sched::prof::on() { sched::prof::cyc() } else { 0 };
+            let left = unsafe { sched::uaccess::copy_raw((buf_ptr + total + done) as *mut u8, sp.ptr as *const u8, n) };
+            if ct != 0 { sched::prof::nadd(6, sched::prof::cyc().wrapping_sub(ct)); sched::prof::nadd(7, (n - left) as u64); }
+            done += n - left;
+            if left != 0 { faulted = true; break; }
+        }
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return if total > 0 { val_reply(total as u64) } else { err_reply(-100) } };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
+        let _ = socket.recv_commit(rsv.gen, done, peek);
+        if done == 0 {
+            drop(stack);
+            return if total > 0 { val_reply(total as u64) } else { err_reply(if faulted { -14 } else { -11 }) };
+        }
+        total += done;
+        let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+        let mut next = None;
+        if inl.is_some() && !peek && !faulted && total < len && socket.can_recv() {
+            let pr = socket.recv_queue() * 2 >= socket.recv_capacity() || socket.recv_queue() >= 16 * 1024;
+            if let Ok(r) = socket.recv_reserve((len - total).min(socket.recv_queue())) {
+                if r.spans.0.len + r.spans.1.len > 0 { next = Some((r, pr)); } else { let _ = socket.recv_commit(r.gen, 0, false); }
+            }
+        }
         drop(stack);
-        return err_reply(if faulted { -14 } else { -11 });
+        if pressure { lo_inline_finish_or_kick(inl); }
+        match next {
+            Some((r, pr)) => { rsv = r; pressure = pr; }
+            None => return val_reply(total as u64),
+        }
     }
-    let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
-    drop(stack);
-    if pressure { lo_inline_finish_or_kick(inl); }
-    val_reply(done as u64)
 }
 
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {
