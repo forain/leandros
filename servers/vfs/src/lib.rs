@@ -5307,7 +5307,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             // other still names an f2fs path through a link into one: the mismatch reads as
             // EXDEV. Resolve the other operand's parent the same way, then retry.
             if reply_val(&r) == -18 && p1.is_some() && matches!(msg.tag, VFS_RENAME | VFS_LINK)
-                && redir.iter().any(|x| x.is_some()) && redirects < 8
+                && redir.iter().any(|x| x.is_some()) && redirects < 40
             {
                 let mut moved = false;
                 for (k, sp) in [p0, p1].iter().enumerate() {
@@ -5331,7 +5331,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                 let taken = sched::link_redirect_take();
                 redirects += 1;
                 let mut moved = false;
-                if let (Some(t), true) = (taken, redirects <= 8) {
+                if let (Some(t), true) = (taken, redirects <= 40) {
                     // Which argument did the walk belong to? The first whose current
                     // path carries the walked prefix (a one-path op has only one).
                     for (k, sp) in [p0, p1].iter().enumerate() {
@@ -5344,8 +5344,17 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                                 None => continue,
                             },
                         };
-                        sched::link_redirect_set(&t.0, &t.1);
-                        if let Some(mut n) = link_redirect_next(&cur) {
+                        // The walk may have run on a path rewritten after `cur` (a
+                        // tmpfs link already resolved): try that dispatched form too.
+                        let sent: &Vec<u8> = if k == 0 { &b0 } else { &b1 };
+                        let mut cands: [Vec<u8>; 2] = [cur, Vec::new()];
+                        if sent.len() > 1 { cands[1] = sent[..sent.len() - 1].to_vec(); }
+                        let mut found: Option<Vec<u8>> = None;
+                        for c in cands.iter().filter(|c| !c.is_empty()) {
+                            sched::link_redirect_set(&t.0, &t.1);
+                            if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
+                        }
+                        if let Some(mut n) = found {
                             n.push(0);
                             redir[k] = Some(n);
                             moved = true;
@@ -5354,7 +5363,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     }
                 }
                 if moved { continue; }
-                r = err_reply(if redirects > 8 { -40 } else { -2 });
+                r = err_reply(if redirects > 40 { -40 } else { -2 });
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
                 attempt += 1;

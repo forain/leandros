@@ -6922,6 +6922,36 @@ fn caller_jail_rel(ms: &MountState) -> alloc::vec::Vec<u8> {
     }
 }
 
+/// Where the calling task sees this volume's root, when that differs from "/"
+/// and the volume is not wholly below the task's root. `Some(prefix)` means a
+/// symlink that leaves the volume (an absolute body, or `..` above its root)
+/// must be handed back to the VFS to continue in the task's namespace; `None`
+/// means the volume is the task's whole view (root mount, or a jail inside it),
+/// where resolution stays in-volume.
+fn caller_view_prefix(ms: &MountState) -> Option<alloc::vec::Vec<u8>> {
+    let mp = ms.mount_prefix.as_bytes();
+    if mp.len() <= 1 { return None; } // volume mounted at "/"
+    match sched::current_root_arc() {
+        Some(h) if h.len() > 1 => {
+            // Jail inside (or exactly at) this volume: confined in-volume.
+            if strip_prefix(&h, mp).is_some() { return None; }
+            // Jail above the mount: the volume appears at mount_prefix - jail.
+            strip_prefix(mp, &h).map(|r| r.to_vec())
+        }
+        _ => Some(mp.to_vec()),
+    }
+}
+
+/// True when lexically normalising `src` would pop above its first component.
+fn path_climbs_above_root(src: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for comp in src.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." { continue; }
+        if comp == b".." { depth -= 1; if depth < 0 { return true; } } else { depth += 1; }
+    }
+    false
+}
+
 /// Read a symlink inode's body (the target path), at most LINK_MAX bytes.
 /// Empty for an empty or unreadable link.
 fn read_link_target(ms: &mut MountState, ino: u32) -> alloc::vec::Vec<u8> {
@@ -7040,12 +7070,13 @@ impl MountState {
 /// (`buf[..comp_start]`), never against anything caller-derived — resolving it
 /// against the process cwd is the classic way to get this wrong.
 ///
-/// LIMITATION: an absolute target is re-rooted at this volume's root. Since
-/// this filesystem is mounted at "/" after pivot_root that is right for
-/// everything the volume can reach, but a link into a namespace the VFS
-/// intercepts ahead of the mount table (/tmp, /dev, /proc) resolves to 0 =
-/// ENOENT rather than crossing over. Links the other way (a tmpfs symlink
-/// naming an f2fs path) do work, because the VFS re-routes the resolved path.
+/// A link that leaves the volume — an absolute body when the volume is not
+/// mounted at the task's root, a relative body climbing above the volume root,
+/// or an absolute body into a tree the VFS serves itself (/run, /tmp, /dev,
+/// /proc) — is handed back: the server parks the spliced absolute path
+/// (`sched::link_redirect_set`) and answers `LINK_REDIRECT_ERR`; the VFS then
+/// restarts lookup from the task's root (crossing mounts, 40-redirect ELOOP
+/// cap). Inside a chroot on this volume, absolute bodies stay in the jail.
 /// Absolute path inside a tree the VFS intercepts ahead of the mount table.
 fn vfs_served_tree(p: &[u8]) -> bool {
     [&b"/run"[..], b"/tmp", b"/dev", b"/proc"].iter()
@@ -7056,9 +7087,12 @@ fn resolve_path_ex(ms: &mut MountState, path: &[u8], follow_final: bool) -> u32 
     // Jail root in this volume's coordinates (empty = not confined here). An
     // absolute symlink target must re-anchor here, not at the volume root, or
     // a link inside a jail that sits below the mount point can climb out.
-    let jail = caller_jail_rel(ms);
+    // Non-root mount: links leaving the volume continue in the task's namespace.
+    let view = caller_view_prefix(ms);
+    let jail = if view.is_some() { alloc::vec::Vec::new() } else { caller_jail_rel(ms) };
     let jlen = jail.len();
     let floor = if jlen > 1 { jlen } else { 1 };
+    let chrooted = sched::current_root_arc().map_or(false, |h| h.len() > 1);
 
     let mut buf = normalize_volume_path_floor(path, floor);
     let mut len = buf.len();
@@ -7120,13 +7154,18 @@ fn resolve_path_ex(ms: &mut MountState, path: &[u8], follow_final: bool) -> u32 
                     spliced.extend_from_slice(bytes);
                     *n += bytes.len();
                 };
-                if target[0] == b'/' && jlen <= 1 && vfs_served_tree(&target[..tlen]) {
-                    // The target lies in a tree the VFS serves itself: hand the
-                    // spliced absolute path back for re-dispatch instead of
-                    // resolving it (wrongly) inside this volume.
+                if target[0] == b'/' && (view.is_some() || (jlen <= 1 && vfs_served_tree(&target[..tlen]))) {
+                    // The target lies outside this volume: in a tree the VFS
+                    // serves itself, or (volume not at the task's root) anywhere
+                    // in the task's namespace. Hand the spliced absolute path
+                    // back for the VFS to restart lookup from the task's root,
+                    // crossing mounts; the VFS counts these hops (ELOOP).
                     let mut full = target[..tlen].to_vec();
                     full.extend_from_slice(&buf[comp_end..len]);
-                    sched::link_redirect_set(&normalize_volume_path_floor(path, floor), &full);
+                    let mut walked = view.clone().unwrap_or_default();
+                    walked.extend_from_slice(&normalize_volume_path_floor(path, floor));
+                    let walked = normalize_volume_path_floor(&walked, 1);
+                    sched::link_redirect_set(&walked, &full);
                     ms.walk_err = sched::LINK_REDIRECT_ERR;
                     return 0;
                 }
@@ -7150,8 +7189,9 @@ fn resolve_path_ex(ms: &mut MountState, path: &[u8], follow_final: bool) -> u32 
                         // and resolves within it (ENOENT), never an escape:
                         // cross-mount targets out of f2fs are the documented
                         // limitation above.
-                        let rel = get_relative_path(ms, &target[..tlen])
-                            .unwrap_or(&target[..tlen]);
+                        let rel = if chrooted { &target[..tlen] } else {
+                            get_relative_path(ms, &target[..tlen]).unwrap_or(&target[..tlen])
+                        };
                         push(rel, &mut n);
                     }
                 } else {
@@ -7163,6 +7203,22 @@ fn resolve_path_ex(ms: &mut MountState, path: &[u8], follow_final: bool) -> u32 
                 drop(push);
 
                 if n >= HOST_PATH_MAX { ms.walk_err = -36; return 0; } // ENAMETOOLONG
+                if let Some(vp) = &view {
+                    if path_climbs_above_root(&spliced[..n]) {
+                        // A relative link climbs above the volume root: the walk
+                        // continues in the parent filesystem, via the VFS.
+                        let mut full = vp.clone();
+                        full.push(b'/');
+                        full.extend_from_slice(&spliced[..n]);
+                        let full = normalize_volume_path_floor(&full, 1);
+                        let mut walked = vp.clone();
+                        walked.extend_from_slice(&normalize_volume_path_floor(path, floor));
+                        let walked = normalize_volume_path_floor(&walked, 1);
+                        sched::link_redirect_set(&walked, &full);
+                        ms.walk_err = sched::LINK_REDIRECT_ERR;
+                        return 0;
+                    }
+                }
                 buf = normalize_volume_path_floor(&spliced[..n], floor);
                 len = buf.len();
                 continue 'restart;
