@@ -149,6 +149,10 @@ const MAX_SLOTS: usize = 32;
 const SLOT_BYTES: usize = 64 * 1024;
 /// PRP list bytes per slot inside the queue's list page.
 const PRP_LIST_STRIDE: usize = 128;
+/// Zero-copy: largest command (pages straight from the caller), bounded by MDTS.
+const ZC_BYTES: usize = 512 * 1024;
+/// PRP list bytes per slot for a zero-copy command: 127 entries after PRP1 (1016 bytes).
+const ZC_LIST_STRIDE: usize = 1024;
 /// I/O queue pairs per controller at most (per-CPU, modulo).
 const MAX_IOQ: usize = 4;
 /// After an Abort, how long the command gets to complete before the controller is reset.
@@ -186,6 +190,16 @@ static RW_FORCED_RO: AtomicBool = AtomicBool::new(false);
 static MSIX_MODE: AtomicU8 = AtomicU8::new(2);
 /// `nvme.queues=<n>`: I/O queue pairs to ask for (1..=MAX_IOQ).
 static WANT_QUEUES: AtomicU8 = AtomicU8::new(MAX_IOQ as u8);
+/// `nvme.spin=N`: ns an I/O waiter on an interrupt-driven queue spins before it parks (default 0: the completion
+/// interrupt wakes it; spinning on a CPU that has other runnable threads delays the very thread whose I/O finished).
+static SPIN_IRQ_NS: AtomicU64 = AtomicU64::new(0);
+/// `nvme.dbbuf=0`: never use shadow doorbells even when the controller offers them.
+static DBBUF_OK: AtomicBool = AtomicBool::new(true);
+/// `nvme.irqaff=1`: vector v (I/O queue v-1) interrupts CPU v-1 instead of the boot CPU. Off by default:
+/// measured on a 2-vCPU KVM guest it lifts randwrite j16 20 % but costs the 128k rows 15-25 %.
+static AFFINITY: AtomicBool = AtomicBool::new(false);
+/// `nvme.zc=0`: no zero-copy DMA to pinned user pages (always bounce through the slot buffers).
+static ZC_OK: AtomicBool = AtomicBool::new(true);
 /// `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour; A/B baseline and escape hatch).
 static SERIAL: AtomicBool = AtomicBool::new(false);
 /// `nvme.io_timeout=<seconds>`: I/O command timeout override (0 = default).
@@ -208,6 +222,11 @@ fn parse_cmdline(cmdline: &str) {
             t if t.starts_with("nvme.queues=") => {
                 if let Ok(v) = t[12..].parse::<u8>() { WANT_QUEUES.store(v.clamp(1, MAX_IOQ as u8), Ordering::Relaxed); }
             }
+            w if w.starts_with("nvme.spin=") => { if let Ok(v) = w[10..].parse::<u64>() { SPIN_IRQ_NS.store(v, Ordering::Relaxed); } }
+            "nvme.irqaff=1" => AFFINITY.store(true, Ordering::Relaxed),
+            "nvme.irqaff=0" => AFFINITY.store(false, Ordering::Relaxed),
+            "nvme.zc=0" => ZC_OK.store(false, Ordering::Relaxed),
+            "nvme.dbbuf=0" => DBBUF_OK.store(false, Ordering::Relaxed),
             "nvme.serial=1" => SERIAL.store(true, Ordering::Relaxed),
             "nvme.apst=keep" => APST_KEEP.store(true, Ordering::Relaxed),
             "nvme.shutdown=0" => SHUTDOWN_ON.store(false, Ordering::Relaxed),
@@ -264,6 +283,16 @@ fn human(bytes: u64) -> String {
 fn wmb() {
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Full barrier (Linux `mb()`): a store before it is visible before a load after it. On aarch64
+/// `fence(SeqCst)` is only `dmb ish`, which does not order the shadow-doorbell store against the
+/// EventIdx load for a device observing through the interconnect: use `dsb sy`.
+#[inline(always)]
+fn mb() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
@@ -491,6 +520,101 @@ impl<T> Drop for PGuard<'_, T> {
     fn drop(&mut self) { self.m.l.store(false, Ordering::Release); sched::preempt_enable_no_resched(); }
 }
 
+/// Doorbell Buffer Config (admin opcode 0x7C, OACS bit 8).
+const ADM_DBBUF: u8 = 0x7C;
+
+/// Shadow doorbell rule (NVMe base spec, Doorbell Buffer Config): a doorbell moved from `old` to `new`
+/// needs a real register write only if the controller's EventIdx lies in `[old, new)`, in modulo-2^16
+/// arithmetic: the controller promised to look at the shadow again by itself until it reaches EventIdx.
+#[inline]
+fn need_event(ei: u16, new: u16, old: u16) -> bool { new.wrapping_sub(ei).wrapping_sub(1) < new.wrapping_sub(old) }
+
+/// One queue doorbell (an SQ tail or a CQ head). The owner stores the value it wants the controller to
+/// see in `val` (under its own queue lock), then calls [`Db::ring`] after dropping that lock, so the
+/// register write, a trapped VM exit of tens of microseconds on an emulated controller, never stalls
+/// another CPU that only wants to queue or reap. Writers are serialised by `st` and always publish the
+/// newest `val`, so the controller never sees a value go backwards; a ringer that finds the lock
+/// busy leaves; the holder re-checks `val` after it unlocks and rings again if it moved.
+///
+/// With shadow doorbells (`shadow`/`ei` non-zero: virtual addresses of this doorbell's dword in the
+/// shadow and EventIdx buffers) the value is stored to memory and the register is written only when
+/// the controller's EventIdx asks for it.
+struct Db {
+    mmio: usize,
+    val: AtomicU32,
+    /// Value last published (register or shadow); the lock also serialises the writers.
+    st: PLock<u16>,
+    shadow: AtomicUsize,
+    ei: AtomicUsize,
+    /// Rings that reached the register.
+    mmio_writes: AtomicU64,
+    /// Rings that moved the value (register or shadow).
+    rings: AtomicU64,
+}
+
+impl Db {
+    fn new(mmio: usize) -> Db {
+        Db { mmio, val: AtomicU32::new(0), st: PLock::new(0), shadow: AtomicUsize::new(0), ei: AtomicUsize::new(0),
+             mmio_writes: AtomicU64::new(0), rings: AtomicU64::new(0) }
+    }
+
+    /// Publish `val`. `force` (the panic path) never gives up on a busy lock: after a bounded wait it
+    /// writes the register directly.
+    fn ring(&self, force: bool) {
+        loop {
+            let g = if force {
+                let mut n = 0u32;
+                loop {
+                    if let Some(g) = self.st.try_lock() { break Some(g); }
+                    n += 1;
+                    if n > 2_000_000 { break None; }
+                    core::hint::spin_loop();
+                }
+            } else { self.st.try_lock() };
+            let Some(mut g) = g else {
+                if force { wmb(); mmio_wr32(self.mmio, self.val.load(Ordering::SeqCst)); }
+                return;
+            };
+            // Queue entries first, then the doorbell.
+            wmb();
+            let v = self.val.load(Ordering::SeqCst) as u16;
+            let old = *g;
+            if v != old {
+                *g = v;
+                self.rings.fetch_add(1, Ordering::Relaxed);
+                let sh = self.shadow.load(Ordering::Acquire);
+                let need = if sh != 0 {
+                    unsafe { (sh as *mut u32).write_volatile(v as u32); }
+                    // The shadow store must be visible before the EventIdx is read (full barrier).
+                    mb();
+                    let ei = unsafe { (self.ei.load(Ordering::Acquire) as *const u32).read_volatile() } as u16;
+                    need_event(ei, v, old)
+                } else { true };
+                if need { mmio_wr32(self.mmio, v as u32); self.mmio_writes.fetch_add(1, Ordering::Relaxed); }
+            }
+            drop(g);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.val.load(Ordering::SeqCst) as u16 == v { return; }
+        }
+    }
+
+    /// Back to a fresh queue (controller reset): value 0, shadow off until `enable` runs again.
+    fn reset(&self) {
+        let mut g = self.st.lock();
+        self.shadow.store(0, Ordering::Release);
+        self.ei.store(0, Ordering::Release);
+        self.val.store(0, Ordering::SeqCst);
+        *g = 0;
+    }
+
+    /// Switch to shadow doorbells (the buffers are zero and the controller has accepted them).
+    fn enable(&self, shadow: usize, ei: usize) {
+        let _g = self.st.lock();
+        self.ei.store(ei, Ordering::Release);
+        self.shadow.store(shadow, Ordering::Release);
+    }
+}
+
 const SLOT_FREE: u32 = 0;
 const SLOT_INFLIGHT: u32 = 1;
 const SLOT_DONE: u32 = 2;
@@ -505,6 +629,9 @@ struct Core {
     dead: AtomicBool,
     /// Bumped by every completed reset.
     gen: AtomicU32,
+    /// Bumped each time a reset saw CC.EN = 0 take effect (CSTS.RDY clear): no command of an
+    /// earlier generation can still be DMAing afterwards.
+    disabled: AtomicU64,
     /// Shutdown started: new I/O is refused, in-flight I/O drains.
     closing: AtomicBool,
     /// CC.SHN done.
@@ -516,13 +643,15 @@ struct Slot {
     data_phys: usize,
     /// PRP list for pages 1..N of `data`.
     prp_phys: usize,
+    /// PRP list for a zero-copy command (pages 1..N of the caller's buffer).
+    zc_list_phys: usize,
     state: AtomicU32,
     status: AtomicU32,
     dw0: AtomicU32,
     wait: IrqWait,
 }
 
-struct SqState { tail: u16, free: u64 }
+struct SqState { tail: u16 }
 
 struct IoQ {
     qid: u16,
@@ -534,9 +663,11 @@ struct IoQ {
     cq_phys: usize,
     sq: *mut u32,
     cq: *const u32,
-    /// Absolute doorbell addresses.
-    sq_db: usize,
-    cq_db: usize,
+    /// The two doorbells.
+    sqdb: Db,
+    cqdb: Db,
+    /// Free command slots (bit per slot); claimed and released without a lock.
+    free: AtomicU64,
     sqs: PLock<SqState>,
     cqs: PLock<()>,
     /// CQ head in bits 15:0, expected phase in bit 16.
@@ -570,6 +701,10 @@ impl IoQ {
         }
         let prp_phys = mm::buddy::alloc(page_order)?;
         if !ok(prp_phys, page) { return None; }
+        let zc_bytes = MAX_SLOTS * ZC_LIST_STRIDE;
+        let zc_phys = mm::buddy::alloc(order(zc_bytes))?;
+        if !ok(zc_phys, zc_bytes) { return None; }
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(zc_phys) as *mut u8, 0, zc_bytes); }
         unsafe { core::ptr::write_bytes(mm::phys_to_virt(prp_phys) as *mut u8, 0, page); }
         let mut slots = Vec::with_capacity(MAX_SLOTS);
         let slot_pages = SLOT_BYTES / page;
@@ -585,6 +720,7 @@ impl IoQ {
                 data: mm::phys_to_virt(data_phys) as *mut u8,
                 data_phys,
                 prp_phys: list_phys,
+                zc_list_phys: zc_phys + i * ZC_LIST_STRIDE,
                 state: AtomicU32::new(SLOT_FREE),
                 status: AtomicU32::new(0),
                 dw0: AtomicU32::new(0),
@@ -595,9 +731,10 @@ impl IoQ {
             qid, iv, depth,
             irq: AtomicBool::new(false),
             sq_phys, cq_phys, sq, cq: cq as *const u32,
-            sq_db: regs + DOORBELL_BASE + (2 * qid as usize) * stride,
-            cq_db: regs + DOORBELL_BASE + (2 * qid as usize + 1) * stride,
-            sqs: PLock::new(SqState { tail: 0, free: (1u64 << MAX_SLOTS) - 1 }),
+            sqdb: Db::new(regs + DOORBELL_BASE + (2 * qid as usize) * stride),
+            cqdb: Db::new(regs + DOORBELL_BASE + (2 * qid as usize + 1) * stride),
+            free: AtomicU64::new((1u64 << MAX_SLOTS) - 1),
+            sqs: PLock::new(SqState { tail: 0 }),
             cqs: PLock::new(()),
             head: AtomicU32::new(1 << 16),
             slots,
@@ -611,29 +748,40 @@ impl IoQ {
 
     fn is_irq(&self) -> bool { self.irq.load(Ordering::Relaxed) }
 
-    /// Take a free slot (its bounce buffer is now the caller's).
-    fn claim(&self, nowait: bool) -> Option<usize> {
-        let mut g = if nowait { self.sqs.try_lock()? } else { self.sqs.lock() };
-        if g.free == 0 { return None; }
-        let s = g.free.trailing_zeros() as usize;
-        g.free &= !(1u64 << s);
-        drop(g);
-        self.inflight.fetch_add(1, Ordering::Relaxed);
-        Some(s)
+    /// `q1 sqdb N cqdb N irq N`: doorbell register writes (and doorbell updates, `/N`) and interrupts.
+    fn db_line(&self) -> String {
+        alloc::format!("q{} sqdb {}/{} cqdb {}/{} irq {}{}", self.qid,
+            self.sqdb.mmio_writes.load(Ordering::Relaxed), self.sqdb.rings.load(Ordering::Relaxed),
+            self.cqdb.mmio_writes.load(Ordering::Relaxed), self.cqdb.rings.load(Ordering::Relaxed),
+            self.irqs.load(Ordering::Relaxed), if self.sqdb.shadow.load(Ordering::Relaxed) != 0 { " shadow" } else { "" })
     }
 
-    fn has_free(&self) -> bool { self.sqs.try_lock().map_or(true, |g| g.free != 0) }
+    /// Take a free slot (its bounce buffer is now the caller's). Lock-free; never waits.
+    fn claim(&self, _nowait: bool) -> Option<usize> {
+        let mut f = self.free.load(Ordering::Acquire);
+        loop {
+            if f == 0 { return None; }
+            let s = f.trailing_zeros() as usize;
+            match self.free.compare_exchange_weak(f, f & !(1u64 << s), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => { self.inflight.fetch_add(1, Ordering::Relaxed); return Some(s); }
+                Err(x) => f = x,
+            }
+        }
+    }
+
+    fn has_free(&self) -> bool { self.free.load(Ordering::Acquire) != 0 }
 
     fn release(&self, s: usize) {
         self.slots[s].state.store(SLOT_FREE, Ordering::Release);
-        { let mut g = self.sqs.lock(); g.free |= 1u64 << s; }
         self.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.free.fetch_or(1u64 << s, Ordering::AcqRel);
         if self.free_waiters.load(Ordering::Relaxed) != 0 { self.freewait.notify(); }
     }
 
-    /// Put `cmd` (command id = slot) in the SQ. False when a reset is running or the
-    /// controller is dead (or, with `nowait`, the lock is busy): nothing was queued.
-    fn queue(&self, core: &Core, s: usize, mut cmd: Cmd, ring: bool, nowait: bool) -> bool {
+    /// Put `cmd` (command id = slot) in the SQ and record the new tail; [`IoQ::ring`] tells the
+    /// controller. False when a reset is running or the controller is dead (or, with `nowait`, the
+    /// lock is busy): nothing was queued.
+    fn queue(&self, core: &Core, s: usize, mut cmd: Cmd, nowait: bool) -> bool {
         let mut g = if nowait { match self.sqs.try_lock() { Some(g) => g, None => return false } } else { self.sqs.lock() };
         if core.resetting.load(Ordering::SeqCst) || core.dead.load(Ordering::SeqCst) { return false; }
         cmd.0[0] = (cmd.0[0] & 0xFFFF) | (s as u32) << 16;
@@ -643,16 +791,12 @@ impl IoQ {
             for (i, &d) in cmd.0.iter().enumerate() { e.add(i).write_volatile(d); }
         }
         g.tail = (g.tail + 1) % self.depth;
-        if ring { wmb(); mmio_wr32(self.sq_db, g.tail as u32); }
+        self.sqdb.val.store(g.tail as u32, Ordering::SeqCst);
         true
     }
 
-    /// Doorbell for everything queued so far.
-    fn ring(&self) {
-        let g = self.sqs.lock();
-        wmb();
-        mmio_wr32(self.sq_db, g.tail as u32);
-    }
+    /// Doorbell for everything queued so far; takes no queue lock.
+    fn ring(&self, force: bool) { self.sqdb.ring(force); }
 
     /// True when the CQ holds an entry nobody consumed yet.
     fn pending(&self) -> bool {
@@ -663,7 +807,7 @@ impl IoQ {
 
     /// Consume every visible completion once (no-op when another CPU holds the CQ).
     fn reap_once(&self) -> u32 {
-        let Some(_g) = self.cqs.try_lock() else { return 0 };
+        let Some(g) = self.cqs.try_lock() else { return 0 };
         let h = self.head.load(Ordering::Relaxed);
         let mut head = (h & 0xFFFF) as u16;
         let mut phase = (h >> 16) & 1 != 0;
@@ -690,8 +834,11 @@ impl IoQ {
         }
         if n != 0 {
             self.head.store(head as u32 | (phase as u32) << 16, Ordering::Release);
-            mmio_wr32(self.cq_db, head as u32);
+            self.cqdb.val.store(head as u32, Ordering::SeqCst);
         }
+        drop(g);
+        // One CQ doorbell per batch, written without the CQ lock held.
+        if n != 0 { self.cqdb.ring(false); }
         n
     }
 
@@ -714,6 +861,8 @@ impl IoQ {
         }
         wmb();
         s.tail = 0;
+        self.sqdb.reset();
+        self.cqdb.reset();
         self.head.store(1 << 16, Ordering::Release);
         for slot in &self.slots {
             if slot.state.compare_exchange(SLOT_INFLIGHT, SLOT_ABORTED, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
@@ -812,6 +961,11 @@ struct CtrlState {
     apst_off: bool,
     /// Index into `IRQ_WAIT` when the controller runs on MSI-X (admin queue).
     irq: Option<usize>,
+    /// Physical pages of the shadow doorbell and EventIdx buffers (zeroed, one controller page each)
+    /// when the controller advertises Doorbell Buffer Config and `nvme.dbbuf=0` was not given.
+    dbbuf: Option<(usize, usize)>,
+    /// The controller accepted them (the I/O queues use shadow doorbells).
+    dbbuf_on: bool,
 }
 
 unsafe impl Send for CtrlState {}
@@ -886,6 +1040,10 @@ struct Ctrl {
     pci: PciFunction,
     /// Largest data transfer per command, bytes.
     max_xfer: usize,
+    /// Largest zero-copy command, bytes (0: zero-copy off).
+    max_zc: usize,
+    /// DMA ceiling for the caller's pages.
+    dma_limit: u64,
     rtd3e_us: u32,
     timeout_ms: u64,
     vwc: bool,
@@ -980,6 +1138,7 @@ impl CtrlState {
         if cc == 0xFFFF_FFFF { return Err("registers read all-ones"); }
         self.w32(REG_CC, cc & !CC_EN & !CC_SHN_MASK);
         if self.wait_ready(false, self.to_ms).is_err() { return Err("CSTS.RDY did not clear within CAP.TO"); }
+        self.core.disabled.fetch_add(1, Ordering::SeqCst);
         self.admin.reset_ring();
         for q in self.ioqs { q.quiesce(); }
         let ad = self.admin.depth as u32;
@@ -1000,6 +1159,7 @@ impl CtrlState {
         for q in ioqs {
             if self.create_queue(q).is_err() { self.dead = true; return Err("re-creating an I/O queue pair failed"); }
         }
+        self.setup_dbbuf();
         Ok(())
     }
 
@@ -1027,6 +1187,33 @@ impl CtrlState {
     }
 
     fn admin(&mut self, cmd: Cmd) -> Result<u32, CmdErr> { self.exec(cmd, ADMIN_TIMEOUT_NS) }
+
+    /// Hand the controller the shadow doorbell and EventIdx buffers (Doorbell Buffer Config) and, once it
+    /// accepts, switch every I/O queue to them. Both pages are zeroed first, matching queues that start
+    /// empty. The configuration lives only until the controller is disabled, so a reset calls this again.
+    /// Any failure leaves the plain doorbells in use. Admin queue doorbells always stay registers.
+    fn setup_dbbuf(&mut self) {
+        let Some((sp, ep)) = self.dbbuf else { return };
+        self.dbbuf_on = false;
+        let (sv, ev) = (mm::phys_to_virt(sp), mm::phys_to_virt(ep));
+        unsafe {
+            core::ptr::write_bytes(sv as *mut u8, 0, 4096);
+            core::ptr::write_bytes(ev as *mut u8, 0, 4096);
+        }
+        wmb();
+        match self.submit(Cmd::new(ADM_DBBUF, 0).prp(sp as u64, ep as u64), ADMIN_TIMEOUT_NS) {
+            Ok(_) => {
+                for q in self.ioqs {
+                    let (so, co) = ((2 * q.qid as usize) * self.stride, (2 * q.qid as usize + 1) * self.stride);
+                    q.sqdb.enable(sv + so, ev + so);
+                    q.cqdb.enable(sv + co, ev + co);
+                }
+                self.dbbuf_on = true;
+                nlog!("nvme{}: shadow doorbells on (Doorbell Buffer Config)", self.index);
+            }
+            Err(e) => nlog!("nvme{}: Doorbell Buffer Config failed: {}; register doorbells", self.index, e),
+        }
+    }
 
     /// Identify with CNS `cns` into the scratch page; returns a copy.
     fn identify(&mut self, cns: u32, nsid: u32) -> Result<Vec<u8>, CmdErr> {
@@ -1063,7 +1250,8 @@ impl CtrlState {
 // ── Controller I/O: submit, wait, retry, recover ─────────────────────────────
 
 /// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
-struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, err: Option<CmdErr> }
+/// `pages` (non-null) names `len / 4096` pinned pages by physical address: the data goes there with no bounce copy.
+struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr> }
 
 /// One command's worth of a request.
 struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
@@ -1107,7 +1295,7 @@ impl Ctrl {
                 nlog!("nvme{}: command cid {} on queue {} TIMED OUT after {} ms (CSTS {:#x})", self.index, s, q.qid, waited / 1_000_000, csts);
                 return Wait::Timeout;
             }
-            if w.sleepable && waited > 200_000 {
+            if w.sleepable && waited > if q.is_irq() { SPIN_IRQ_NS.load(Ordering::Relaxed) } else { 200_000 } {
                 if now.saturating_sub(last_csts) > 100_000_000 {
                     last_csts = now;
                     let csts = mmio_rd32(self.regs + REG_CSTS);
@@ -1194,10 +1382,11 @@ impl Ctrl {
         let page = self.page;
         let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
         for (i, r) in reqs.iter().enumerate() {
-            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(self.max_xfer) };
+            let mx = if r.pages.is_null() { self.max_xfer } else { self.max_zc };
+            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
             for k in 0..n {
-                let off = k * self.max_xfer;
-                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(self.max_xfer) };
+                let off = k * mx;
+                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) };
                 ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false });
             }
         }
@@ -1230,24 +1419,40 @@ impl Ctrl {
                     let cmd = if r.op == IO_FLUSH {
                         Cmd::new(IO_FLUSH, nsid)
                     } else {
-                        if r.op == IO_WRITE {
-                            unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
-                        }
+                        let (prp1, p2) = if r.pages.is_null() {
+                            if r.op == IO_WRITE {
+                                unsafe { core::ptr::copy_nonoverlapping(r.ptr.add(c.off), slot.data, c.len); }
+                            }
+                            (slot.data_phys as u64, match c.len.div_ceil(page) {
+                                0 | 1 => 0,
+                                2 => (slot.data_phys + page) as u64,
+                                _ => slot.prp_phys as u64,
+                            })
+                        } else {
+                            // Zero-copy: PRP1 = first page, PRP2 = second page or the list of the rest.
+                            let np = c.len / 4096;
+                            let pg = unsafe { core::slice::from_raw_parts(r.pages.add(c.off / 4096), np) };
+                            let p2 = match np {
+                                0 | 1 => 0,
+                                2 => pg[1],
+                                _ => unsafe {
+                                    let l = mm::phys_to_virt(slot.zc_list_phys) as *mut u64;
+                                    for (j, &p) in pg[1..].iter().enumerate() { l.add(j).write_volatile(p); }
+                                    slot.zc_list_phys as u64
+                                },
+                            };
+                            (pg[0], p2)
+                        };
                         let slba = r.lba + (c.off / ss) as u64;
                         let nlb = (c.len / ss) as u32;
-                        let p2 = match c.len.div_ceil(page) {
-                            0 | 1 => 0,
-                            2 => (slot.data_phys + page) as u64,
-                            _ => slot.prp_phys as u64,
-                        };
                         Cmd::new(r.op, nsid)
-                            .prp(slot.data_phys as u64, p2)
+                            .prp(prp1, p2)
                             .dw(10, slba as u32)
                             .dw(11, (slba >> 32) as u32)
                             .dw(12, (nlb - 1) | if r.fua { 1 << 30 } else { 0 })
                     };
                     c.gen = self.core.gen.load(Ordering::Acquire);
-                    if q.queue(&self.core, s, cmd, false, nowait) {
+                    if q.queue(&self.core, s, cmd, nowait) {
                         c.slot = s;
                         c.t0 = sched::monotonic_ns();
                         c.limit = self.io_timeout_ns;
@@ -1260,7 +1465,7 @@ impl Ctrl {
                     }
                 }
                 if queued {
-                    q.ring();
+                    q.ring(nowait);
                     self.max_inflight.fetch_max(q.inflight.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
                 }
             } else {
@@ -1275,7 +1480,9 @@ impl Ctrl {
                 match self.wait_slot(q, s, c.t0, c.limit) {
                     Wait::Done(status) => {
                         let (op, ptr) = (reqs[c.r].op, reqs[c.r].ptr);
-                        if status == 0 && op == IO_READ {
+                        if status == 0 && op == IO_READ && !reqs[c.r].pages.is_null() {
+                            // Zero-copy: the data is already in the caller's pages.
+                        } else if status == 0 && op == IO_READ {
                             unsafe { core::ptr::copy_nonoverlapping(q.slots[s].data, ptr.add(c.off), c.len); }
                         }
                         q.release(s);
@@ -1370,7 +1577,7 @@ impl Ns {
     fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         let c = self.ctrl;
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, err: None }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1397,6 +1604,31 @@ impl BlockDevice for Ns {
     }
     /// VWC=0: a completed write is already on media (flush is not sent).
     fn has_volatile_cache(&self) -> bool { self.ctrl.vwc }
+    /// Zero-copy: the controller DMAs to/from the caller's pinned pages (PRP list from their physical
+    /// addresses), up to `max_zc` per command (MDTS-bounded, larger requests are split).
+    fn dma_epoch(&self) -> u64 { self.ctrl.core.disabled.load(Ordering::SeqCst) }
+    fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<Result<(), BlkErr>> {
+        let c = self.ctrl;
+        if c.max_zc == 0 || pages.is_empty() || self.ss() > 4096 { return None; }
+        if pages.iter().any(|&p| p & 4095 != 0 || p.saturating_add(4096) > c.dma_limit) { return None; }
+        if write && c.read_only.load(Ordering::Relaxed) { return Some(Err(self.refuse_write())); }
+        let len = pages.len() * 4096;
+        if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None }];
+        let epoch = c.core.disabled.load(Ordering::SeqCst);
+        c.exec_reqs(self.nsid, self.ss(), &mut r, false);
+        if let Some(e) = r[0].err {
+            self.log_fail(&r[0]);
+            // No completion at all, and no reset has confirmed the controller stopped since the
+            // submit: it may still be writing into the caller's pages. A completion with an error
+            // status means the command is finished.
+            if matches!(e, CmdErr::Timeout | CmdErr::Dead) && c.core.disabled.load(Ordering::SeqCst) == epoch {
+                return Some(Err(BlkErr::Hung));
+            }
+            return Some(Err(BlkErr::Io));
+        }
+        Some(Ok(()))
+    }
     /// FUA only matters with a volatile cache; Linux likewise uses it iff VWC is present.
     fn supports_fua(&self) -> bool { self.ctrl.vwc }
     /// REQ_PREFLUSH: Flush first (every write that COMPLETED before this call is a finished
@@ -1430,7 +1662,7 @@ impl BlockDevice for Ns {
             let pre = if r.write && ro { Err(self.refuse_write()) } else { self.check(r.lba, r.buf.len()) };
             out.push(pre);
             if pre.is_ok() {
-                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, err: None });
+                rq.push(Req { op: if r.write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr: r.buf.as_mut_ptr(), len: r.buf.len(), fua: false, pages: core::ptr::null(), err: None });
                 idx.push(i);
             }
         }
@@ -1451,7 +1683,7 @@ impl BlockDevice for Ns {
             _ => return Ok(()),
         }
         if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
-        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, err: None }];
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1582,6 +1814,7 @@ fn probe(dev: &PciDevice, index: usize) {
         resetting: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         gen: AtomicU32::new(0),
+        disabled: AtomicU64::new(0),
         closing: AtomicBool::new(false),
         shut_down: AtomicBool::new(false),
     }));
@@ -1602,6 +1835,8 @@ fn probe(dev: &PciDevice, index: usize) {
         resets: 0,
         apst_off: false,
         irq: None,
+        dbbuf: None,
+        dbbuf_on: false,
     };
 
     // Mask every vector (pin-based / single MSI): we poll.
@@ -1674,6 +1909,7 @@ fn probe(dev: &PciDevice, index: usize) {
         ver >> 16, (ver >> 8) & 0xFF, ver & 0xFF);
     let mdts_bytes = if mdts == 0 { usize::MAX } else { page.saturating_mul(1usize << mdts.min(20)) };
     let max_xfer = SLOT_BYTES.min(mdts_bytes).max(page);
+    let max_zc = if page == 4096 && ZC_OK.load(Ordering::Relaxed) { (ZC_BYTES.min(mdts_bytes) & !4095).max(4096) } else { 0 };
     nlog!("nvme{}: MDTS {} ({}) -> {} KiB per command; NN {} OACS {:#x} ONCS {:#x} VWC {} FRMW {:#x} LPA {:#x} SQES {:#x} CQES {:#x} SGLS {:#x}",
         index, mdts, if mdts == 0 { String::from("unlimited") } else { human(mdts_bytes as u64) },
         max_xfer / 1024, nn, oacs, oncs, vwc as u8, frmw, lpa, sqes, cqes, sgls);
@@ -1793,7 +2029,16 @@ fn probe(dev: &PciDevice, index: usize) {
             Ok(tab) => {
                 let mut all = true;
                 for v in 0..nvec {
-                    match tab.request(v as u16, nvme_irq as IrqHandler, index << 8 | v) {
+                    // Vector v serves queue v-1 (shared vectors: the first of its queues): aim it at the
+                    // CPU that queue serves, so the completion lands where its submitter and waiter run.
+                    // No CPU hotplug in this kernel, so the placement is fixed for the boot. Vector 0 (admin) stays on the BSP.
+                    let ncpu = crate::kenv::ipi::cpu_count();
+                    let cpu = if v == 0 || !AFFINITY.load(Ordering::Relaxed) { 0 } else { (v - 1) % ncpu };
+                    let req = match tab.request_on(v as u16, nvme_irq as IrqHandler, index << 8 | v, cpu) {
+                        Err(_) if cpu != 0 => tab.request(v as u16, nvme_irq as IrqHandler, index << 8 | v),
+                        r => r,
+                    };
+                    match req {
                         Ok(h) => {
                             if v == 0 { nlog!("nvme{}: MSI-X vector 0 -> {} {:#x} (admin{})", index, if h.lpi().is_some() { "LPI" } else { "IDT vector" }, h.vector().map(|v| v as u32).or(h.lpi()).unwrap_or(0), if nvec < 2 { " + I/O CQs" } else { "" }); }
                         }
@@ -1819,6 +2064,18 @@ fn probe(dev: &PciDevice, index: usize) {
             disable(&st, to_ms);
             return;
         }
+    }
+    // Shadow doorbells: Doorbell Buffer Config, advertised in OACS bit 8. Plain register doorbells otherwise.
+    if oacs & (1 << 8) != 0 && DBBUF_OK.load(Ordering::Relaxed) && (2 * nq + 2) * st.stride <= 4096 && page == 4096 {
+        let (a, b) = (mm::buddy::alloc(page_order), mm::buddy::alloc(page_order));
+        match (a, b) {
+            (Some(a), Some(b)) if (a + page) as u64 <= dma_limit && (b + page) as u64 <= dma_limit => st.dbbuf = Some((a, b)),
+            (a, b) => {
+                if let Some(a) = a { mm::buddy::free(a, page_order); }
+                if let Some(b) = b { mm::buddy::free(b, page_order); }
+            }
+        }
+        st.setup_dbbuf();
     }
     st.can_reset = true;
     nlog!("nvme{}: {} I/O queue pair(s) created (depth {}, {} commands in flight each, {}) in {} us", index, nq, io_depth, MAX_SLOTS,
@@ -1899,6 +2156,8 @@ fn probe(dev: &PciDevice, index: usize) {
         index,
         pci: f,
         max_xfer,
+        max_zc,
+        dma_limit,
         rtd3e_us: rtd3e,
         timeout_ms: to_ms,
         vwc,
@@ -2115,6 +2374,7 @@ pub fn shutdown_all() {
         if c.msix_on.load(Ordering::Relaxed) {
             for q in c.ioqs { nlog!("nvme{}: queue {} on vector {}: {} interrupts, {} stale completions", c.index, q.qid, q.iv, q.irqs.load(Ordering::Relaxed), q.stale.load(Ordering::Relaxed)); }
         }
+        for q in c.ioqs { nlog!("nvme{}: {}", c.index, q.db_line()); }
         if !SHUTDOWN_ON.load(Ordering::Relaxed) { continue; }
         // Refuse new I/O, then up to 2 s for the commands in flight to finish.
         c.core.closing.store(true, Ordering::SeqCst);

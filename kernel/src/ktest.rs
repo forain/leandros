@@ -2858,6 +2858,18 @@ fn t_kvmmem() -> T {
     t.check(p1 != 0 && mm::pageref::get(p1) == 1, "pinned frame still referenced (not freed) after unmap");
     mm::vmm::unpin_user_page(p1); // last reference: frame goes back to the buddy
 
+    // an EAGER (contiguous buddy block) VMA: a pin converts it to per-page frames, so unmap_range
+    // drops the owner's reference and the pinned frame survives until the unpin (it used to free
+    // the whole block under the pin: the device then wrote into reallocated memory)
+    let eb = 0x6000_0000usize;
+    t.check(as_.map(eb, 4 * 4096, flags), "map 4 eager pages");
+    let pe = as_.pin_user_page(eb + 4096, true).unwrap_or(0);
+    t.check(pe != 0 && mm::pageref::is_pinned(pe), "pin in an eager VMA");
+    as_.unmap_range(eb, 4 * 4096);
+    t.check(pe != 0 && mm::pageref::is_pinned(pe) && mm::pageref::get(pe) == 1, "pinned frame of an eager VMA survives unmap (only the pin holds it)");
+    mm::vmm::unpin_user_page(pe);
+    t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
+
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, true) == 0, "set_dontfork on the middle pages");

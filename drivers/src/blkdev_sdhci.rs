@@ -249,6 +249,16 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 /// `[read ios, read sectors, write ios, write sectors]` of device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; 4] { IO_STATS.get(dev_idx) }
 
+/// Outcome of [`rw_pages`] (mirrors `blkdev::ZcRes`; the SD path has no zero-copy transfer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZcRes { Done, NoZc, Failed, Hung(u64) }
+
+/// Zero-copy page I/O is not offered on the SD path: the caller bounces through `read_blocks`/`write_blocks`.
+pub fn rw_pages(_dev_idx: usize, _write: bool, _blk: u64, _pages: &[u64]) -> ZcRes { ZcRes::NoZc }
+
+/// No device DMA outlives a request on the SD path.
+pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
+
 // XFS read-only server hooks (lane xfsrosrv): the SD-card build has no raw reads and no XFS.
 pub fn has_xfs(_dev_idx: usize) -> bool { false }
 pub fn fence_ro(_idx: usize) {}

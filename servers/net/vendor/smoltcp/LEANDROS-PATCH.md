@@ -236,6 +236,42 @@ uses `target_addr`.
   registration (upstream takes it): the net server registers a datagram
   socket's waker once, not before every poll (`readiness_sigs`).
 
+## lane lopollscale (2026-12-07)
+
+`Interface::poll` no longer walks every socket; its cost is proportional to the
+sockets that changed (loopback round trips used to grow ~90 ns per idle socket).
+
+- `SocketSet` keeps a **dirty list** (slots that may have something to do:
+  added, mutated through `get_mut` / `try_get_mut` / `socket_mut` / `iter_mut`,
+  handed a packet, or still `PollAt::Now`), a **timer index** (`BTreeSet` of
+  (poll_at in us, slot): the sockets with a future deadline, so TCP
+  retransmit / keepalive / TIME_WAIT / delayed-ACK, DHCP and neighbor-silence
+  timers still fire) and a **touched list** (sockets a poll processed or a
+  packet reached: the only ones whose state can have changed).
+- `socket_egress` pops the due timers into the dirty list, then dispatches
+  only the dirty sockets (slot order). After each one it re-files the socket
+  from its `poll_at`: dirty again (`Now`), a timer (`Time`), or neither
+  (`Ingress`). A full device leaves the rest of the pass dirty.
+- `poll_at` is the earliest timer, min the `poll_at` of the dirty sockets
+  (a handler's `recv` marks a socket dirty; it may owe nothing, so it is
+  evaluated, not assumed `Now`).
+- Ingress demux loops (`raw`, `udp`, `dns`, `dhcpv4`, `tcp`, `icmp` and the
+  ICMP-error paths) report the sockets they hand a packet to through
+  `InterfaceInner::hits`; `socket_ingress` moves them into the set after each
+  frame (`typed_mut`). The demux walks themselves are unchanged.
+- `InterfaceInner::epoch` is bumped by address, route, hardware-address,
+  AnyIP, multicast-group and neighbor-cache changes; `poll` marks every socket
+  dirty when it moved (a socket parked on a missing neighbor, a new source
+  address), so nothing waits for a timer it no longer needs.
+- The net server (`servers/net/src/lib.rs`, `Rdy`) keeps each stack's last
+  readiness `Sig` per slot: `readiness_sigs` re-reads only the dirty slots
+  (and registers the datagram wakers of newly added slots), `readiness_moved`
+  compares only the touched ones. The UDP/ICMP waker data is the slot index.
+- Tests: `iface/interface/tests/pollscale.rs` (dirty set, idle poll touches
+  nothing, packet marks one socket, timer index, TCP SYN retransmit fires
+  with no new data, epoch marks all). Run on a scratch copy with dev
+  dependencies and `medium-ip` (the test device is an IP sink).
+
 ## Ring reserve/commit (lane ringresv, 2026-12-07)
 
 API only, unused until the txresv/rxresv lanes: `RingBuffer::{reserve_tail,

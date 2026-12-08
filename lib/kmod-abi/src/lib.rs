@@ -381,7 +381,7 @@ pub mod alias;
 pub mod blk;
 pub mod input;
 pub mod plat;
-pub use blk::{KBlkDesc, KBlkOps};
+pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
 /// Export-table entry; `name` is NUL-terminated.

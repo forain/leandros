@@ -7,6 +7,8 @@ The root file system is on NVMe (controller 0) and a scratch disk sits on a seco
   queued   default driver: I/O queue pairs per CPU, MSI-X where the platform has it
   serial   `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour)
   polled   `nvme.msix=0`: queued but polled completion
+  nodbbuf  `nvme.dbbuf=0`: plain register doorbells (what a bare-metal drive gets); no "shadow doorbells on"
+  irqaff   `nvme.irqaff=1`: queue i's vector interrupts CPU i; more than one queue must see interrupts
   timeout  the disk throttled to 2 IOPS with `nvme.io_timeout=1`: commands time out, get aborted
            and the controller is reset with commands in flight; nothing hangs, data stays right
 
@@ -31,6 +33,8 @@ MODES = {
     "queued":  dict(cmdline="", throttle=""),
     "serial":  dict(cmdline="nvme.serial=1", throttle=""),
     "polled":  dict(cmdline="nvme.msix=0", throttle=""),
+    "nodbbuf": dict(cmdline="nvme.dbbuf=0", throttle=""),
+    "irqaff":  dict(cmdline="nvme.irqaff=1", throttle=""),
     "timeout": dict(cmdline="nvme.io_timeout=1", throttle=",throttling.iops-total=2"),
 }
 
@@ -117,7 +121,15 @@ def one_mode(arch, run_id, name, img, base, check, results):
         drv("run", "poweroff", "10", timeout=60)
         time.sleep(10 if arch == "x86_64" else 20)
         log = serial_log(run_id)
-        if name in ("queued", "polled"):
+        if name == "queued":
+            if "shadow doorbells on" in log: print("info: queued: shadow doorbells (Doorbell Buffer Config) in use")
+            else: print("info: queued: no shadow doorbells (controller does not advertise OACS bit 8)")
+        if name == "nodbbuf":
+            check("shadow doorbells on" not in log, "nodbbuf: register doorbells (nvme.dbbuf=0 honoured)")
+        if name == "irqaff":
+            irqs = [int(x) for x in re.findall(r"queue \d+ on vector \d+: (\d+) interrupts", log)]
+            check(sum(1 for x in irqs if x > 0) >= 2, "irqaff: interrupts reached more than one queue", str(irqs))
+        if name in ("queued", "polled", "nodbbuf", "irqaff"):
             mq = re.findall(r"nvme\d+: (\d+) I/O queue pair\(s\) created", log)
             check(mq and max(int(x) for x in mq) >= 2, f"{name}: several I/O queue pairs", str(mq))
         if name == "queued":
@@ -126,7 +138,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
             else:
                 print("info: queued: platform has no MSI-X here, polled")
         mf = re.findall(r"most commands in flight on a queue (\d+)", log)
-        if name in ("queued", "polled"):
+        if name in ("queued", "polled", "nodbbuf", "irqaff"):
             check(mf and max(int(x) for x in mf) > 1, f"{name}: more than one command in flight on a queue", str(mf))
         if name == "serial":
             r = results.get("serial", {})
@@ -146,7 +158,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
 
 def main():
     arch = os.environ.get("LEANDROS_TEST_ARCH") or (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("x86_64", "aarch64") else "x86_64")
-    names = [a for a in sys.argv[1:] if a in MODES] or ["queued", "serial", "polled", "timeout"]
+    names = [a for a in sys.argv[1:] if a in MODES] or ["queued", "serial", "polled", "nodbbuf", "irqaff", "timeout"]
     run_id = os.environ.get("LEANDROS_RUN_ID", "x")
     img = os.path.join(REPO, f"nvmeq-{run_id}.img")
     with open(img, "wb") as f: f.truncate(640 * 1024 * 1024)

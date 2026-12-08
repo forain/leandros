@@ -492,12 +492,16 @@ pub fn free_irq(h: IrqHandle) {
 extern "C" {
     /// The MSI address/data pair that delivers `vector` (arch-x86_64).
     fn arch_msi_message(vector: u32, addr: *mut u64, data: *mut u32) -> bool;
+    /// Same, aimed at CPU index `cpu` (false: no such CPU, or its APIC ID needs interrupt remapping).
+    fn arch_msi_message_cpu(vector: u32, cpu: u32, addr: *mut u64, data: *mut u32) -> bool;
 }
 
 #[cfg(target_arch = "aarch64")]
 extern "C" {
     fn arch_its_available() -> bool;
     fn arch_its_alloc_msi(rid: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool;
+    /// Same, with the LPI's collection set to CPU index `cpu` (false: cannot be delivered there).
+    fn arch_its_alloc_msi_cpu(rid: u32, cpu: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool;
     fn arch_its_free_msi(lpi: u32);
 }
 
@@ -513,12 +517,12 @@ pub fn msi_supported() -> bool {
 
 /// Allocate a vector / LPI for `func`, install `handler(ctx)` and return the
 /// (address, data) message that signals it.
-fn msi_prepare(func: PciFunction, handler: IrqHandler, ctx: usize) -> Result<(u64, u32, MsiId), IrqError> {
+fn msi_prepare(func: PciFunction, handler: IrqHandler, ctx: usize, cpu: usize) -> Result<(u64, u32, MsiId), IrqError> {
     #[cfg(target_arch = "x86_64")]
     {
         let _ = func;
         let vector = alloc_vector().ok_or(IrqError::NoSpace)?;
-        let (addr, data) = match msi_message(vector) { Some(m) => m, None => { free_vector(vector); return Err(IrqError::Unsupported); } };
+        let (addr, data) = match msi_message_cpu(vector, cpu) { Some(m) => m, None => { free_vector(vector); return Err(IrqError::Unsupported); } };
         if let Err(e) = set_vector_handler(vector, handler, ctx) { free_vector(vector); return Err(e); }
         Ok((addr, data, MsiId::Vec(vector)))
     }
@@ -527,7 +531,7 @@ fn msi_prepare(func: PciFunction, handler: IrqHandler, ctx: usize) -> Result<(u6
         if !unsafe { arch_its_available() } { return Err(IrqError::Unsupported); }
         let rid = ((func.bus as u32) << 8) | ((func.dev as u32) << 3) | func.func as u32;
         let (mut addr, mut data, mut lpi) = (0u64, 0u32, 0u32);
-        if !unsafe { arch_its_alloc_msi(rid, &mut addr, &mut data, &mut lpi) } { return Err(IrqError::NoSpace); }
+        if !unsafe { arch_its_alloc_msi_cpu(rid, cpu as u32, &mut addr, &mut data, &mut lpi) } { return Err(IrqError::NoSpace); }
         let i = lpi.wrapping_sub(LPI_BASE) as usize;
         if i >= NUM_LPIS { unsafe { arch_its_free_msi(lpi) }; return Err(IrqError::NoSpace); }
         LPIS[i].ctx.store(ctx, Ordering::Release);
@@ -536,7 +540,7 @@ fn msi_prepare(func: PciFunction, handler: IrqHandler, ctx: usize) -> Result<(u6
         Ok((addr, data, MsiId::Lpi(lpi)))
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    { let _ = (func, handler, ctx); Err(IrqError::Unsupported) }
+    { let _ = (func, handler, ctx, cpu); Err(IrqError::Unsupported) }
 }
 
 fn msi_release(id: MsiId) {
@@ -564,6 +568,17 @@ pub fn msi_message(vector: u8) -> Option<(u64, u32)> {
     { let _ = vector; None }
 }
 
+/// (address, data) of the message for `vector` aimed at CPU index `cpu`, or None.
+pub fn msi_message_cpu(vector: u8, cpu: usize) -> Option<(u64, u32)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (mut a, mut d) = (0u64, 0u32);
+        if unsafe { arch_msi_message_cpu(vector as u32, cpu as u32, &mut a, &mut d) } { Some((a, d)) } else { None }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (vector, cpu); None }
+}
+
 /// Enable single-vector MSI on `func` with `handler(ctx)`. Allocates a vector,
 /// installs the handler, programs address/data (64-bit capable or not),
 /// masks per-vector if the function supports it while programming, disables
@@ -571,7 +586,7 @@ pub fn msi_message(vector: u8) -> Option<(u64, u32)> {
 pub fn request_msi(func: PciFunction, handler: IrqHandler, ctx: usize) -> Result<IrqHandle, IrqError> {
     if !msi_supported() { return Err(IrqError::Unsupported); }
     let cap = func.find_capability(crate::pci::cap::MSI).ok_or(IrqError::NotFound)?;
-    let (addr, data, id) = msi_prepare(func, handler, ctx)?;
+    let (addr, data, id) = msi_prepare(func, handler, ctx, 0)?;
     let ctrl = func.read16(cap + 2);
     let is64 = ctrl & (1 << 7) != 0;
     let maskable = ctrl & (1 << 8) != 0;
@@ -679,8 +694,14 @@ impl MsixTable {
     /// Program entry `entry` with a fresh vector, install `handler(ctx)`, and
     /// unmask it. Task context.
     pub fn request(&self, entry: u16, handler: IrqHandler, ctx: usize) -> Result<IrqHandle, IrqError> {
+        self.request_on(entry, handler, ctx, 0)
+    }
+
+    /// [`MsixTable::request`] with the interrupt delivered to CPU index `cpu` (0 = the boot CPU, what
+    /// `request` does). Err(Unsupported) when that CPU cannot be targeted; callers fall back to `request`.
+    pub fn request_on(&self, entry: u16, handler: IrqHandler, ctx: usize, cpu: usize) -> Result<IrqHandle, IrqError> {
         if entry >= self.entries { return Err(IrqError::NotFound); }
-        let (addr, data, id) = msi_prepare(self.func, handler, ctx)?;
+        let (addr, data, id) = msi_prepare(self.func, handler, ctx, cpu)?;
         let e = self.table + entry as usize * 16;
         unsafe {
             ((e + 12) as *mut u32).mmio_write(1);

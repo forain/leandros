@@ -204,19 +204,12 @@ fn ready_state(st: tcp::State) -> bool { matches!(st, tcp::State::Established | 
 /// Swap two sockets' contents in `set` (`a != b`): the handles keep their
 /// slots, the sockets trade places.
 fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) {
-    let mut ra = None;
-    let mut rb = None;
-    for (h, sk) in set.iter_mut() {
-        if h == a { ra = Some(sk); } else if h == b { rb = Some(sk); }
+    // Precondition (loshard depends on it): neither socket has an outstanding
+    // pin, since pins (placed frames, reservations) name a socket by handle.
+    if let (smoltcp::socket::Socket::Tcp(tx), smoltcp::socket::Socket::Tcp(ty)) = (&*set.get::<tcp::Socket>(a), &*set.get::<tcp::Socket>(b)) {
+        debug_assert!(tx.pins() == 0 && ty.pins() == 0);
     }
-    if let (Some(x), Some(y)) = (ra, rb) {
-        // Precondition (loshard depends on it): neither socket has an outstanding
-        // pin, since pins (placed frames, reservations) name a socket by handle.
-        if let (smoltcp::socket::Socket::Tcp(tx), smoltcp::socket::Socket::Tcp(ty)) = (&*x, &*y) {
-            debug_assert!(tx.pins() == 0 && ty.pins() == 0);
-        }
-        core::mem::swap(x, y);
-    }
+    set.swap_sockets(a, b);
 }
 
 /// Bring one listener up to date after a poll (see the module docs). True

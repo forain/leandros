@@ -1957,6 +1957,14 @@ impl<'a> Socket<'a> {
         self.family = family;
     }
 
+    /// LEANDROS: the local port `accepts` matches on (0: none).
+    pub(crate) fn demux_port(&self) -> u16 {
+        match &self.tuple {
+            Some(t) => t.local.port,
+            None => self.listen_endpoint.port,
+        }
+    }
+
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
         if self.state == State::Closed {
             return false;

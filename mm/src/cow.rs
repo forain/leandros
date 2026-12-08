@@ -61,6 +61,7 @@ pub struct CloneCursor {
     page: usize,
     started: bool,
     shared_pages: usize,
+    copied_pinned: usize,
     private_rw_pages: usize,
     new_root: usize,
     /// Number of `clone_as_step` calls so far (the `holds=` of `[FORK]`).
@@ -68,6 +69,10 @@ pub struct CloneCursor {
 }
 
 /// First part of a clone: the child AddressSpace shell around `new_page_table_root`.
+/// Why [`clone_as_step`] gave up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloneErr { Shape, Oom }
+
 pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCursor {
     let mut dst = AddressSpace::new(new_page_table_root);
     dst.heap_start = src.heap_start;
@@ -81,7 +86,7 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> CloneCu
     dst.regions = alloc::vec::Vec::new();
     dst.regions.reserve_exact(used);
     dst.regions.resize(used, None);
-    CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0,
+    CloneCursor { dst, region: 0, page: 0, started: false, shared_pages: 0, copied_pinned: 0,
                   private_rw_pages: 0, new_root: new_page_table_root, steps: 0 }
 }
 
@@ -103,7 +108,7 @@ pub fn clone_as_finish(src: &AddressSpace, c: CloneCursor) -> AddressSpace {
 
     use core::sync::atomic::Ordering;
     LAST_SHARED_PAGES.store(c.shared_pages, Ordering::Relaxed);
-    LAST_COPIED_PAGES.store(0, Ordering::Relaxed);
+    LAST_COPIED_PAGES.store(c.copied_pinned, Ordering::Relaxed);
     LAST_PRIVATE_RW_PAGES.store(c.private_rw_pages, Ordering::Relaxed);
     c.dst
 }
@@ -115,13 +120,32 @@ pub fn clone_as_finish(src: &AddressSpace, c: CloneCursor) -> AddressSpace {
 /// the parent's own `VmaRegion`s as CoW-tracked, not just the child's.
 ///
 /// Returns `None` if `src.regions` changed shape (cannot happen in a single call).
+/// Linux `page_maybe_dma_pinned` at fork: a DMA-pinned private frame is not
+/// shared copy-on-write. Returns a fresh copy for the child (parent keeps the
+/// pinned original writable), `Ok(None)` when the frame is not pinned, and
+/// `Err` on OOM: sharing a pinned frame would let the device write into the
+/// child's memory, so fork must fail instead. Called with `COW_LOCK` held.
+fn copy_if_pinned(phys: usize) -> Result<Option<usize>, ()> {
+    if !pageref::is_pinned(phys) { return Ok(None); }
+    let new_phys = crate::buddy::alloc(0).ok_or(())?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            crate::phys_to_virt(phys) as *const u8,
+            crate::phys_to_virt(new_phys) as *mut u8,
+            PAGE_SIZE,
+        );
+    }
+    crate::mtetag::copy_tags(phys, new_phys);
+    Ok(Some(new_phys))
+}
+
 pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<AddressSpace> {
     let mut c = clone_as_begin(src, new_page_table_root);
     loop {
         match clone_as_step(src, &mut c, usize::MAX) {
             Ok(true) => break,
             Ok(false) => {}
-            Err(()) => return None,
+            Err(_) => return None,
         }
     }
     Some(clone_as_finish(src, c))
@@ -129,13 +153,14 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 
 /// Clone up to `budget_pages` more pages. `Ok(true)` = done, `Ok(false)` = budget
 /// spent (the caller may drop the AS lock, then call again with the lock
-/// re-taken and `lock_epoch` unchanged), `Err(())` = `src.regions` changed shape.
+/// re-taken and `lock_epoch` unchanged), `Err(Shape)` = `src.regions` changed shape,
+/// `Err(Oom)` = no frame for a pinned page's copy (the caller fails the fork).
 ///
 /// `COW_LOCK` is taken per step: it guards the per-frame inc+downgrade
 /// transaction, and each page's is complete inside one step. Lazy regions are
 /// installed in `dst` up front (retain, `cow`, zeroed page vector) and filled in
 /// place, so `dst` is always droppable.
-pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, ()> {
+pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, CloneErr> {
     let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
     // First step of a clone: close the holes in the parent's index-keyed table
     // (stable, so order is kept) and size the child's to match. 1500 joined
@@ -153,7 +178,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }
-    if src.regions.len() != c.dst.regions.len() { return Err(()); }
+    if src.regions.len() != c.dst.regions.len() { return Err(CloneErr::Shape); }
     c.steps += 1;
     let src_root = src.root();
     let new_page_table_root = c.new_root;
@@ -285,8 +310,35 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             let mut dst_lazy_pages = crate::pagevec::PageVec::new();
             let mut dst_lazy_count = 0usize;
             dst_lazy_pages.resize(n_pages, 0);
+            // The parent keeps the original frame of every page; the child's copy of a
+            // DMA-pinned page differs from it, so the two vectors can no longer be one.
+            let mut src_lazy_pages = crate::pagevec::PageVec::new();
+            src_lazy_pages.resize(n_pages, 0);
             for i in 0..n_pages {
                 let phys = region.phys + i * PAGE_SIZE;
+                src_lazy_pages[i] = phys;
+                if !is_shared {
+                    let pinned_copy = match copy_if_pinned(phys) {
+                        Ok(v) => v,
+                        Err(()) => {
+                            // Undo this block's work so far; the parent's region is untouched.
+                            for j in 0..i {
+                                let (d, o) = (dst_lazy_pages[j], src_lazy_pages[j]);
+                                if d != o { crate::buddy::free(d, 0); } else { pageref::dec(o); }
+                            }
+                            return Err(CloneErr::Oom);
+                        }
+                    };
+                    if let Some(cp) = pinned_copy {
+                        dst_lazy_pages[i] = cp;
+                        dst_lazy_count += 1;
+                        c.copied_pinned += 1;
+                        if !no_access { unsafe {
+                            map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
+                        } }
+                        continue;
+                    }
+                }
                 pageref::inc(phys);
                 dst_lazy_pages[i] = phys;
                 dst_lazy_count += 1;
@@ -301,8 +353,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             crate::vmm::free_eager_tail(region.phys, n_pages);
             region.lazy = true;
             region.phys = 0;
-            region.lazy_pages = dst_lazy_pages.clone();
-            region.lazy_count = dst_lazy_count;
+            region.lazy_pages = src_lazy_pages;
+            region.lazy_count = n_pages;
             region.cow = !is_shared;
             if crate::vmm::is_file_backed(region.file_cap) {
                 crate::vmm::file_retain(region.file_cap);
@@ -360,6 +412,24 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             let dst_region = dst_slot.as_mut().unwrap();
             for (i, phys) in region.lazy_pages.present_from(c.page) {
                 if spent >= budget_pages { c.page = i; return Ok(false); }
+                if !is_shared {
+                    // DMA-pinned private page: the parent keeps the frame and
+                    // its mapping untouched; the child gets an eager copy.
+                    let pinned_copy = match copy_if_pinned(phys) {
+                        Ok(v) => v,
+                        Err(()) => return Err(CloneErr::Oom),
+                    };
+                    if let Some(cp) = pinned_copy {
+                        dst_region.lazy_pages[i] = cp;
+                        dst_region.lazy_count += 1;
+                        spent += 1;
+                        c.copied_pinned += 1;
+                                                if !no_access { unsafe {
+                            map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
+                        } }
+                        continue;
+                    }
+                }
                 pageref::inc(phys);
                 c.shared_pages += 1;
                 if private_rw { c.private_rw_pages += 1; }

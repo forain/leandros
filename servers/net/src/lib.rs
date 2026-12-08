@@ -2879,7 +2879,17 @@ fn unix_gc_collect() -> alloc::vec::Vec<XferFd> {
 
 // ── Smoltcp Integration ───────────────────────────────────────────────────────
 
+/// Per-stack readiness bookkeeping (see `readiness_sigs`): the last `Sig`
+/// of every socket slot, and scratch lists reused across polls.
+#[derive(Default)]
+pub struct Rdy {
+    sigs: alloc::vec::Vec<Sig>,
+    touched: alloc::vec::Vec<u32>,
+    added: alloc::vec::Vec<u32>,
+}
+
 pub struct NetStack {
+    pub rdy: Rdy,
     pub interface: Interface,
     pub socket_set: SocketSet<'static>,
     /// `Some` only on the NIC's stack. The loopback stack runs no DHCP client:
@@ -3168,7 +3178,7 @@ const ORPHAN_TICKS: u64 = 60 * 100;
 fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
     use smoltcp::socket::AnySocket;
     let mut orphan = false;
-    if let Some((_, sock)) = s.socket_set.iter_mut().find(|(h, _)| *h == handle) {
+    if let Some(sock) = s.socket_set.socket_mut(handle) {
         // A UDP socket closed right after a send: on Linux the datagram is
         // on its way by then; here it still waits in smoltcp for the
         // daemon's next pass, so the socket stays until its queue is out
@@ -3841,6 +3851,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
     ip6::attach(nif.id, &mut socket_set);
 
     let stack = NetStack {
+        rdy: Default::default(),
         interface,
         socket_set,
         dhcp_handle: Some(dhcp_handle),
@@ -3907,6 +3918,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
     // else may ever leave through this interface.
 
     NetStack {
+        rdy: Default::default(),
         interface,
         socket_set: SocketSet::new(alloc::vec![]),
         dhcp_handle: None,
@@ -4056,7 +4068,7 @@ fn strip_sid_handles(sid: Sid) {
 
 /// A netif left the registry (its module unloaded): take its whole presence in the server away so a
 /// later netif in the slot starts clean. Each lock is taken alone. The caller acks the slot afterwards.
-fn teardown_nic(id: u8, sigs: &mut [alloc::vec::Vec<Sig>; MAX_STACKS], track: &mut NicTrack) {
+fn teardown_nic(id: u8, track: &mut NicTrack) {
     let sid = iface::sid_of(id);
     if let Some(nif) = drivers::netdev::peek(id as usize) {
         deconfigure(nif, "device removed");
@@ -4080,7 +4092,6 @@ fn teardown_nic(id: u8, sigs: &mut [alloc::vec::Vec<Sig>; MAX_STACKS], track: &m
     *stack_for(sid) = None;
     bump_stack_gen();
     smoltcp::pmtu::clear_scope(sid as u16);
-    sigs[sid as usize].clear();
     iface::reset_nic(id);
     *track = NicTrack { gen: 0, carrier: true, down_since: 0, rebind_until: 0, admin_down: false, built_gen: 0 };
     drivers::netdev::note_link(id, drivers::netdev::LinkEvent::Down);
@@ -4179,7 +4190,7 @@ fn track_carrier(nif: drivers::netdev::Netif, t: &mut NicTrack, now: u64) {
 /// is polled again for it (see `syngate.rs`). Returns (smoltcp reported
 /// activity, wake mask).
 fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Instant,
-                                  sg: &mut alloc::vec::Vec<Sig>, sid: Sid,
+                                  sid: Sid,
                                   keys: &mut sched::WakeKeys) -> (bool, u64) {
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
     igmp3::set_poll_sid(sid);
@@ -4189,9 +4200,9 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     let (mut changed, mut mask) = (false, 0u64);
     let mut repolls = 0;
     loop {
-        readiness_sigs(&mut s.socket_set, sg, sid);
+        readiness_sigs(&mut s.socket_set, &mut s.rdy, sid);
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
-        mask |= readiness_moved(&s.socket_set, &mut s.inet_seq, sg, sid, keys);
+        mask |= readiness_moved(&mut s.socket_set, &mut s.inet_seq, &mut s.rdy, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
         repolls += 1;
@@ -4203,9 +4214,6 @@ pub fn net_daemon() -> ! {
     drivers::netdev::daemon_started();
     vif::init();
     tunbe::init();
-    // Readiness snapshots of each stack's sockets taken just before a poll
-    // (see `readiness_sigs`), reused across passes.
-    let mut sigs: [alloc::vec::Vec<Sig>; MAX_STACKS] = [const { alloc::vec::Vec::new() }; MAX_STACKS];
     let mut track = [NicTrack { gen: 0, carrier: true, down_since: 0, rebind_until: 0, admin_down: false, built_gen: 0 }; drivers::netdev::MAX_NETIF];
     for nif in drivers::netdev::iter() { track[nif.id as usize].carrier = iface::rt(nif.id).carrier; }
     let mut last_broadcast = 0u64;
@@ -4241,10 +4249,10 @@ pub fn net_daemon() -> ! {
         for id in 0..drivers::netdev::count() {
             let (gen, live) = drivers::netdev::slot_state(id);
             if !live && drivers::netdev::reaped(id) != gen {
-                teardown_nic(id as u8, &mut sigs, &mut track[id]);
+                teardown_nic(id as u8, &mut track[id]);
                 drivers::netdev::ack_reaped(id, gen);
             } else if live && track[id].built_gen != 0 && track[id].built_gen != gen {
-                teardown_nic(id as u8, &mut sigs, &mut track[id]);
+                teardown_nic(id as u8, &mut track[id]);
             }
         }
 
@@ -4285,7 +4293,7 @@ pub fn net_daemon() -> ! {
             let ev = {
                 let mut stack = stack_for(sid);
                 let Some(ref mut s) = *stack else { continue };
-                let (changed, mask) = poll_stack(s, &mut device, timestamp, &mut sigs[sid as usize], sid, &mut wake_keys);
+                let (changed, mask) = poll_stack(s, &mut device, timestamp, sid, &mut wake_keys);
                 readiness_changed |= changed;
                 wake_mask |= mask;
                 reap_orphans(s);
@@ -4383,7 +4391,7 @@ pub fn net_daemon() -> ! {
                 // Out of the stack for the poll (`poll_stack` takes the whole
                 // stack); the stack lock stays held, so nobody sees it gone.
                 if let Some(mut dev) = take_lo_dev(s) {
-                    let (changed, mask) = poll_stack(s, &mut dev, timestamp, &mut sigs[LO as usize], LO, &mut wake_keys);
+                    let (changed, mask) = poll_stack(s, &mut dev, timestamp, LO, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
                     wake_mask |= mask;
@@ -4396,13 +4404,13 @@ pub fn net_daemon() -> ! {
         }
 
         fwd::drain_in();
-        tunbe::poll_all(timestamp, &mut sigs, &mut wake_keys, &mut readiness_changed, &mut wake_mask, &mut next_poll);
+        tunbe::poll_all(timestamp, &mut wake_keys, &mut readiness_changed, &mut wake_mask, &mut next_poll);
         // Every other netns's loopback stack, polled the same way.
         for sid in vif::all_dyn_sids() {
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
                 if let Some(mut dev) = take_lo_dev(s) {
-                    let (changed, mask) = poll_stack(s, &mut dev, timestamp, &mut sigs[sid as usize], sid, &mut wake_keys);
+                    let (changed, mask) = poll_stack(s, &mut dev, timestamp, sid, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
                     wake_mask |= mask;
@@ -4609,62 +4617,65 @@ fn rx_waker(i: usize) -> core::task::Waker {
     unsafe { core::task::Waker::from_raw(core::task::RawWaker::new((i + 1) as *const (), &RXW_VTABLE)) }
 }
 
-/// Snapshot every socket's readiness before a poll, and arm the
-/// wakers of every datagram socket (see "Datagram edges"). Same stack
-/// lock as the poll and the comparison after it, so a reader's recv between
-/// passes can never hide a change; a poll adds and removes no sockets, so the
-/// order matches.
-/// Per stack: the socket handle at each position of the set when its wakers were last registered.
-static WK_LAYOUT: Mutex<[alloc::vec::Vec<SocketHandle>; MAX_STACKS]> = Mutex::new([const { alloc::vec::Vec::new() }; MAX_STACKS]);
-
-fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>, sid: Sid) {
+/// Bring the stack's per-slot readiness table up to date before a poll, and
+/// arm the wakers of every new datagram socket (see "Datagram edges").
+///
+/// The table holds each slot's `Sig` as of the end of the last poll or the
+/// last time a handler touched the socket. Only the sockets the set reports
+/// dirty (mutated by a handler, added, or still owing a packet) can differ
+/// from it, so only those are re-read: the cost is proportional to the
+/// sockets that changed, not to all of them. Same stack lock as the poll and
+/// the comparison after it, so a reader's recv between passes can never hide
+/// a change.
+fn readiness_sigs(set: &mut SocketSet<'static>, rdy: &mut Rdy, _sid: Sid) {
     use smoltcp::socket::Socket;
-    out.clear();
+    let n = set.slot_count();
+    if rdy.sigs.len() < n { rdy.sigs.resize(n, (0, 0)); }
     // The wakers are registered once per socket (a fired waker stays registered, see the
-    // vendored smoltcp's WakerRegistration::wake) and again only when the set's layout
-    // (handle at each position) differs from the one they were registered for.
-    let mut lay = WK_LAYOUT.lock();
-    let lay = &mut lay[sid as usize];
-    let mut same = true;
-    for (i, (h, sk)) in set.iter_mut().enumerate() {
-        out.push(sig_of(sk));
-        if lay.get(i) != Some(&h) { same = false; }
-    }
-    if !same || lay.len() != out.len() {
-        lay.clear();
-        for (i, (h, sk)) in set.iter_mut().enumerate() {
-            lay.push(h);
-            match sk {
-                Socket::Udp(u) => { u.register_recv_waker(&rx_waker(i)); u.register_send_waker(&rx_waker(i)); }
-                Socket::Icmp(c) => { c.register_recv_waker(&rx_waker(i)); c.register_send_waker(&rx_waker(i)); }
-                _ => {}
-            }
+    // vendored smoltcp's WakerRegistration::wake), when it is added.
+    set.take_added(&mut rdy.added);
+    for k in 0..rdy.added.len() {
+        let i = rdy.added[k] as usize;
+        let Some((h, _)) = set.slot(i) else { continue };
+        match set.socket_mut(h) {
+            Some(Socket::Udp(u)) => { u.register_recv_waker(&rx_waker(i)); u.register_send_waker(&rx_waker(i)); }
+            Some(Socket::Icmp(c)) => { c.register_recv_waker(&rx_waker(i)); c.register_send_waker(&rx_waker(i)); }
+            _ => {}
         }
+    }
+    for &i in set.dirty_slots() {
+        if let Some((_, sk)) = set.slot(i as usize) { rdy.sigs[i as usize] = sig_of(sk); }
     }
     let mut f = RX_FIRED.lock();
     f.clear();
-    f.resize((out.len() + 63) / 64, 0);
+    f.resize((n + 63) / 64, 0);
 }
 
 /// The tags of the sockets whose readiness moved during the poll, or that
 /// were handed or sent a datagram; each such TCP, UDP or ICMP socket also gets a new
 /// EPOLLET edge-seq. A tag is woken on every edge, not only on a readiness
 /// flip: an EPOLLET waiter whose socket is still readable from an older edge
-/// is parked, and only the new seq frees it.
-fn readiness_moved(set: &SocketSet<'static>, seqs: &mut alloc::collections::BTreeMap<SocketHandle, u64>,
-                   before: &[Sig], sid: Sid, keys: &mut sched::WakeKeys) -> u64 {
+/// is parked, and only the new seq frees it. Only the sockets the poll touched
+/// (handed a packet, egressed, timer fired) are compared.
+fn readiness_moved(set: &mut SocketSet<'static>, seqs: &mut alloc::collections::BTreeMap<SocketHandle, u64>,
+                   rdy: &mut Rdy, sid: Sid, keys: &mut sched::WakeKeys) -> u64 {
     use smoltcp::socket::Socket;
+    set.swap_touched(&mut rdy.touched);
     let fired = RX_FIRED.lock();
     let mut mask = 0u64;
-    for (i, (h, sk)) in set.iter().enumerate() {
+    for &ti in rdy.touched.iter() {
+        let i = ti as usize;
+        let Some((h, sk)) = set.slot(i) else { continue };
         let arrived = fired.get(i / 64).map_or(false, |w| w & (1u64 << (i % 64)) != 0);
-        if arrived || before.get(i).copied() != Some(sig_of(sk)) {
+        let now = sig_of(sk);
+        if arrived || rdy.sigs.get(i).copied() != Some(now) {
             mask |= inet_tag(sid, h);
             keys.push(inet_key(sid, h));
             if matches!(sk, Socket::Tcp(_) | Socket::Udp(_) | Socket::Icmp(_)) {
                 seqs.insert(h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed));
             }
         }
+        if let Some(e) = rdy.sigs.get_mut(i) { *e = now; }
     }
     mask
 }
@@ -7238,7 +7249,6 @@ pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
 static LO_INLINE: AtomicBool = AtomicBool::new(true);
 /// The deadline the daemon is parked until (monotonic ns); 0 while it runs.
 static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
-static INLINE_SIGS: spin::Mutex<alloc::vec::Vec<Sig>> = spin::Mutex::new(alloc::vec::Vec::new());
 
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
@@ -7258,9 +7268,8 @@ fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
     let mut keys = sched::WakeKeys::new();
     let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
     let mask = {
-        let mut sigs = INLINE_SIGS.lock();
         let ts = stack_now();
-        let (_changed, mask) = poll_stack(s, &mut dev, ts, &mut sigs, LO, &mut keys);
+        let (_changed, mask) = poll_stack(s, &mut dev, ts, LO, &mut keys);
         mask
     };
     s.loopback_dev = Some(dev);

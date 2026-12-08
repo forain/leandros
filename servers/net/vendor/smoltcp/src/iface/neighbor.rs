@@ -153,12 +153,12 @@ impl Cache {
         protocol_addr: IpAddress,
         hardware_addr: HardwareAddress,
         timestamp: Instant,
-    ) {
+    ) -> bool {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
         let expires_at = timestamp + Self::ENTRY_LIFETIME;
-        self.fill_with_expiration(protocol_addr, hardware_addr, expires_at);
+        self.fill_with_expiration(protocol_addr, hardware_addr, expires_at)
     }
 
     pub fn fill_with_expiration(
@@ -166,16 +166,21 @@ impl Cache {
         protocol_addr: IpAddress,
         hardware_addr: HardwareAddress,
         expires_at: Instant,
-    ) {
+    ) -> bool {
         debug_assert!(protocol_addr.is_unicast());
         debug_assert!(hardware_addr.is_unicast());
 
+        // LEANDROS: true when an entry was added or its MAC changed.
+        let mut changed = true;
         let neighbor = Neighbor {
             expires_at,
             hardware_addr,
         };
         match self.storage.insert(protocol_addr, neighbor) {
             Ok(Some(old_neighbor)) => {
+                // An entry that had already expired counts as new.
+                changed = old_neighbor.hardware_addr != hardware_addr
+                    || old_neighbor.expires_at + Self::ENTRY_LIFETIME < expires_at;
                 if old_neighbor.hardware_addr != hardware_addr {
                     net_trace!(
                         "replaced {} => {} (was {})",
@@ -213,6 +218,7 @@ impl Cache {
                 }
             }
         }
+        changed
     }
 
     pub(crate) fn lookup(&self, protocol_addr: &IpAddress, timestamp: Instant) -> Answer {
@@ -257,6 +263,22 @@ mod test {
     const HADDR_B: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 2]));
     const HADDR_C: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 3]));
     const HADDR_D: HardwareAddress = HardwareAddress::Ethernet(EthernetAddress([0, 0, 0, 0, 0, 4]));
+
+    #[test]
+    fn test_fill_reports_change() {
+        let mut cache = Cache::new();
+        let now = Instant::from_millis(0);
+        // New entry: changed.
+        assert!(cache.fill(MOCK_IP_ADDR_1, HADDR_A, now));
+        // Same mapping refilled: not a change (the interface epoch is not bumped).
+        assert!(!cache.fill(MOCK_IP_ADDR_1, HADDR_A, now));
+        assert!(!cache.fill(MOCK_IP_ADDR_1, HADDR_A, now + Duration::from_millis(5)));
+        // Changed MAC: change.
+        assert!(cache.fill(MOCK_IP_ADDR_1, HADDR_B, now));
+        // Same mapping after the entry expired: change (waiters may now proceed).
+        let later = now + Cache::ENTRY_LIFETIME + Duration::from_millis(10);
+        assert!(cache.fill(MOCK_IP_ADDR_1, HADDR_B, later));
+    }
 
     #[test]
     fn test_fill() {

@@ -311,3 +311,30 @@ fn close_after_placed_data_delivers_everything_then_eof() {
     assert_eq!(n.cl().pins(), 0);
     let _ = n.v6;
 }
+
+/// Dirty-socket polling (lopoll3) with placed segments: after the one user call that queued
+/// data, the interface alone (no `get_mut`, so nothing is marked dirty by the test) must
+/// deliver the placed span to the receiver and release the sender's pin, because the
+/// receiver is hit by the packet and the sender is marked at ingress when unpinned.
+#[test]
+fn placed_delivery_and_unpin_need_no_user_dirtying() {
+    let mut n = net(false, true, 65536, 65536);
+    let data: Vec<u8> = (0..40000).map(pattern).collect();
+    assert_eq!(n.cl().send_slice(&data).unwrap(), data.len());
+    for _ in 0..200 {
+        n.now += 1;
+        n.iface.poll(Instant::from_millis(n.now as i64), &mut n.dev, &mut n.set);
+    }
+    assert!(n.dev.placed_sent > 0, "segments were placed");
+    let (mut can_recv, mut pins, mut recv_q, mut send_q) = (false, u32::MAX, 0, usize::MAX);
+    for (h, sk) in n.set.iter() {
+        if let smoltcp::socket::Socket::Tcp(t) = sk {
+            if h == n.s { can_recv = t.can_recv(); recv_q = t.recv_queue(); }
+            if h == n.c { pins = t.pins(); send_q = t.send_queue(); }
+        }
+    }
+    assert!(can_recv, "receiver was polled and holds the placed bytes");
+    assert_eq!(recv_q, data.len());
+    assert_eq!(pins, 0, "sender unpinned at ingress");
+    assert_eq!(send_q, 0, "sender's ring freed by the ACK");
+}

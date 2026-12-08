@@ -104,6 +104,12 @@ pub struct DiskOps {
     /// backend call (`buf.len()` a non-zero multiple of 4096): the driver
     /// issues large requests instead of one per block.
     pub write_blocks: fn(usize, u64, &[u8]) -> bool,
+    /// Zero-copy read or write of `pages.len()` 4096-byte pages (physical addresses, pinned by the
+    /// caller) at block `blk`: `(idx, write, blk, pages)`; see [`ZcRes`] for who unpins when.
+    pub rw_pages: fn(usize, bool, u64, &[u64]) -> ZcRes,
+    /// Count of confirmed controller stops of backend entry `idx` (a [`ZcRes::Hung`] carries the
+    /// value read before its submit; the pages are free to unpin once this is larger).
+    pub dma_epoch: fn(usize) -> u64,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
     /// `[read ios, read sectors, write ios, write sectors]` of backend entry
@@ -825,15 +831,93 @@ pub fn write_at(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     done as isize
 }
 
+/// Smallest request that pins the caller's pages and DMAs straight into them; below this the
+/// bounce copy is cheaper than the pin.
+const ZC_MIN: usize = 32 * 1024;
+/// Largest zero-copy request in one call (the driver splits it by MDTS).
+const ZC_MAX: usize = 512 * 1024;
+/// Pin buffer: physical addresses of up to `ZC_MAX / 4096` pages.
+const ZC_PAGES: usize = ZC_MAX / DISK_BLOCK;
+
+/// A request that may go zero-copy: a raw disk, page-aligned buffer and device offset, big enough.
+fn zc_candidate(root: Root, abs: u64, buf_ptr: usize, len: usize) -> bool {
+    matches!(root, Root::Disk(_)) && len >= ZC_MIN && buf_ptr & (DISK_BLOCK - 1) == 0 && abs & (DISK_BLOCK as u64 - 1) == 0
+}
+
+/// Try to move `n` bytes (a multiple of 4096, at least `ZC_MIN`) at absolute disk offset `abs`
+/// straight between the device and the caller's pages at `buf_ptr`. `Some(result)` is final
+/// (bytes moved, or a negative errno); `None` means nothing happened and the bounce path runs.
+fn zc_xfer(idx: u8, write: bool, abs: u64, buf_ptr: usize, n: usize) -> Option<isize> {
+    if n < ZC_MIN || buf_ptr & (DISK_BLOCK - 1) != 0 || abs & (DISK_BLOCK as u64 - 1) != 0 { return None; }
+    let o = ops()?;
+    let np = n.min(ZC_MAX) / DISK_BLOCK;
+    let mut pages = [0u64; ZC_PAGES];
+    // A device writes into the pages for a read(2); it only reads them for a write(2).
+    if !sched::pin_user_pages(buf_ptr, !write, &mut pages[..np]) { return None; }
+    reap_hung(o);
+    match (o.rw_pages)(idx as usize, write, abs / DISK_BLOCK as u64, &pages[..np]) {
+        ZcRes::Done => { sched::unpin_user_pages(&pages[..np]); Some((np * DISK_BLOCK) as isize) }
+        // Refused, or completed with an error status: the device is done with the pages.
+        ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); Some(-5) }
+        // Timed out with no completion: the controller may still be writing into them. Keep
+        // the pins until a controller reset confirms it stopped (`reap_hung`).
+        ZcRes::Hung(epoch) => { HUNG.lock().push(HungPins { idx, epoch, pages: pages[..np].to_vec() }); Some(-5) }
+        ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); None }
+    }
+}
+
+/// Outcome of `DiskOps::rw_pages`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZcRes {
+    /// Transferred.
+    Done,
+    /// Not supported here; nothing was submitted, the caller bounces.
+    NoZc,
+    /// Refused or failed with a completion status: the caller unpins at once.
+    Failed,
+    /// Timed out with no completion: pages stay pinned until `dma_epoch` exceeds the carried value.
+    Hung(u64),
+}
+
+struct HungPins { idx: u8, epoch: u64, pages: Vec<u64> }
+static HUNG: spin::Mutex<Vec<HungPins>> = spin::Mutex::new(Vec::new());
+
+/// Unpin the pages of timed-out requests whose controller has since been reset with CC.EN = 0
+/// confirmed.
+fn reap_hung(o: &DiskOps) {
+    let mut h = HUNG.lock();
+    if h.is_empty() { return; }
+    let mut i = 0;
+    while i < h.len() {
+        if (o.dma_epoch)(h[i].idx as usize) > h[i].epoch {
+            let e = h.swap_remove(i);
+            sched::unpin_user_pages(&e.pages);
+        } else { i += 1; }
+    }
+}
+
+/// Pages still pinned for timed-out zero-copy requests (diagnostics).
+pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
+
 /// One chunk of `read_at`: copy `len` bytes at `off` into the caller's
 /// buffer. `buf_ptr` is a user pointer and is touched with **no lock held**,
 /// so a demand-paging fault there resolves normally.
 fn read_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 }; // ENXIO
     if off >= size { return 0; }
-    let n = len.min((size - off) as usize).min(MAX_XFER);
+    let zc = zc_candidate(root, base + off, buf_ptr, len);
+    let n = len.min((size - off) as usize).min(if zc { ZC_MAX } else { MAX_XFER });
     if n == 0 { return 0; }
-    let mut v = alloc::vec![0u8; n];
+    if let (true, Root::Disk(i)) = (zc, root) {
+        if let Some(r) = zc_xfer(i, false, base + off, buf_ptr, n & !(DISK_BLOCK - 1)) { return r; }
+    }
+    let n = n.min(MAX_XFER);
+    let mut v = if let Root::Disk(_) = root {
+        // The device overwrites every byte (or the call fails): no zeroing pass.
+        let mut v = alloc::vec::Vec::<u8>::with_capacity(n);
+        unsafe { v.set_len(n); }
+        v
+    } else { alloc::vec![0u8; n] };
     let ok = match root {
         Root::Disk(i) => disk_read(i as usize, base + off, &mut v),
         Root::Loop(l) => match loop_backing(l) {
@@ -888,7 +972,8 @@ pub fn sd_policy_text() -> alloc::string::String {
 fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
     if off >= size { return if dev_read_only(dev) { WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed); -30 } else { -28 }; } // EROFS / ENOSPC
-    let n = len.min((size - off) as usize).min(MAX_XFER);
+    let zc = zc_candidate(root, base + off, buf_ptr, len);
+    let n = len.min((size - off) as usize).min(if zc { ZC_MAX } else { MAX_XFER });
     // Bytes a mounted filesystem owns are never written through a raw node.
     if let (Root::Disk(i), Some(o)) = (root, ops()) {
         if let Some((bs, bl)) = (o.busy)(i as usize) {
@@ -914,6 +999,10 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
         return -30; // EROFS
     }
     if n == 0 { return 0; }
+    if let (true, Root::Disk(i)) = (zc, root) {
+        if let Some(r) = zc_xfer(i, true, base + off, buf_ptr, n & !(DISK_BLOCK - 1)) { return r; }
+    }
+    let n = n.min(MAX_XFER);
     let mut v = alloc::vec![0u8; n];
     if unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), buf_ptr as *const u8, n) } != 0 { return -14; }
     let ok = match root {

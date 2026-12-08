@@ -99,8 +99,15 @@ struct State {
     conf: usize,
     /// Second LPI configuration table mirrored by `probe` (its.diag2 only; 0 = none).
     alt: usize,
-    /// GICR_TYPER-derived RDbase field for MAPC / SYNC.
+    /// GICR_TYPER-derived RDbase field for MAPC / SYNC (collection 0, the BSP).
     rdbase: u64,
+    /// GITS_TYPER.PTA: RDbase is a redistributor physical address (>> 16) rather than a processor number.
+    pta: bool,
+    /// Per CPU index: RDbase of its collection (ICID = cpu index) once `ensure_cpu` mapped it, with bit
+    /// 63 set as the "mapped" mark; collection 0 is the BSP.
+    coll: [u64; crate::smp::MAX_CPUS],
+    /// LPI index -> ICID of its collection (for the SYNC after a DISCARD).
+    lpi_icid: [u8; LPI_COUNT],
     itt_esz: usize,
     devid_max: u32,
     devs: [Dev; MAX_DEVS],
@@ -380,7 +387,7 @@ unsafe fn init_inner(its_pa: u64) -> bool {
     w32(b, GITS_CTLR, r32(b, GITS_CTLR) | 1);
 
     let mut st = State {
-        base: b, cmd: cq_va, cmd_phys: cq_pa, wr: 0, conf: conf_va, alt: 0, rdbase, itt_esz,
+        base: b, cmd: cq_va, cmd_phys: cq_pa, wr: 0, conf: conf_va, alt: 0, rdbase, pta, coll: [0; crate::smp::MAX_CPUS], lpi_icid: [0; LPI_COUNT], itt_esz,
         devid_max: (1u32 << devbits) - 1,
         devs: [Dev { devid: 0, used: false, itt_phys: 0, events: 0 }; MAX_DEVS],
         lpis: [0; LPI_COUNT / 64],
@@ -627,6 +634,10 @@ pub fn quiesce() {
         if rd != 0 {
             gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) & !1);
         }
+        for e in PEND_VAS.iter() {
+            let r = e.swap(0, Ordering::AcqRel);
+            if r != 0 { gicr_w32(r, GICR_CTLR, gicr_r32(r, GICR_CTLR) & !1); }
+        }
     }
     READY.store(false, Ordering::Release);
 }
@@ -659,14 +670,64 @@ unsafe fn cmd_sync(st: &mut State) -> bool {
     let rd = st.rdbase;
     submit(st, [0x05, 0, rd << 16, 0])
 }
+/// SYNC against the redistributor of collection `icid`.
+unsafe fn cmd_sync_icid(st: &mut State, icid: u64) -> bool {
+    let rd = if icid == 0 { st.rdbase } else { st.coll[icid as usize] & !(1u64 << 63) };
+    submit(st, [0x05, 0, rd << 16, 0])
+}
 unsafe fn cmd_mapd(st: &mut State, devid: u32, itt_pa: usize, size_bits: u64, valid: bool) -> bool {
     if valid && !ensure_l2(devid) { return false; }
     submit(st, [0x08 | ((devid as u64) << 32), size_bits,
         (itt_pa as u64 & 0x000F_FFFF_FFFF_FF00) | ((valid as u64) << 63), 0])
 }
-unsafe fn cmd_mapti(st: &mut State, devid: u32, event: u32, lpi: u32) -> bool {
-    submit(st, [0x0A | ((devid as u64) << 32), event as u64 | ((lpi as u64) << 32), 0, 0])
+unsafe fn cmd_mapti(st: &mut State, devid: u32, event: u32, lpi: u32) -> bool { cmd_mapti_icid(st, devid, event, lpi, 0) }
+unsafe fn cmd_mapti_icid(st: &mut State, devid: u32, event: u32, lpi: u32, icid: u64) -> bool {
+    submit(st, [0x0A | ((devid as u64) << 32), event as u64 | ((lpi as u64) << 32), icid, 0])
 }
+
+/// Make collection `cpu` (ICID = CPU index) exist and be able to receive LPIs: the CPU's redistributor
+/// gets LPIs enabled with the same configuration table as the BSP's and a pending table of its own, then
+/// MAPC points the collection at it. CPU 0 is collection 0, mapped at init. Needs the CPU to be up
+/// (its redistributor awake, which `gic::init_cpu_interface` does) and a redistributor frame whose
+/// GICR_TYPER affinity matches its MPIDR. Idempotent; false = LPIs cannot be delivered to that CPU.
+unsafe fn ensure_cpu(st: &mut State, cpu: usize) -> bool {
+    if cpu == 0 { return true; }
+    if cpu >= crate::smp::MAX_CPUS || cpu > 255 { return false; }
+    if st.coll[cpu] & (1u64 << 63) != 0 { return true; }
+    let Some(mpidr) = super::smp::mpidr_of(cpu) else { return false; };
+    let Some((rd, typer)) = gic::redistributor_of(mpidr) else { return false; };
+    // The target must be awake (an AP that has not run init_cpu_interface yet is not).
+    if gicr_r32(rd, 0x14) & (1 << 2) != 0 || gicr_r32(rd, 0x14) & (1 << 1) != 0 { return false; }
+    let bsp = LPI_RD.load(Ordering::Acquire);
+    if bsp == 0 { return false; }
+    if gicr_r32(rd, GICR_CTLR) & 1 != 0 {
+        gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) & !1);
+        gic::gicr_wait_rwp(rd);
+        if gicr_r32(rd, GICR_CTLR) & 1 != 0 { return false; }
+    }
+    let Some((pend_pa, _)) = alloc_zeroed(PEND_ORDER) else { return false; };
+    gicr_w64(rd, GICR_PROPBASER, gicr_r64(bsp, GICR_PROPBASER));
+    // Same attributes the BSP ended up with, zeroed pending table (PTZ).
+    let bp = gicr_r64(bsp, GICR_PENDBASER) & !0x000F_FFFF_FFFF_0000 & !(1 << 62);
+    gicr_w64(rd, GICR_PENDBASER, bp | (pend_pa as u64 & 0x000F_FFFF_FFFF_0000) | (1 << 62));
+    gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) | 1);
+    gic::gicr_wait_rwp(rd);
+    if gicr_r32(rd, GICR_CTLR) & 1 == 0 { return false; }
+    let rdbase = if st.pta { (mm::virt_to_phys(rd) as u64) >> 16 } else { (typer >> 8) & 0xFFFF };
+    st.coll[cpu] = rdbase | (1u64 << 63);
+    let ok = submit(st, [0x09, 0, cpu as u64 | (rdbase << 16) | (1u64 << 63), 0]) && cmd_sync_icid(st, cpu as u64);
+    if !ok {
+        st.coll[cpu] = 0;
+        gicr_w32(rd, GICR_CTLR, gicr_r32(rd, GICR_CTLR) & !1);
+        return false;
+    }
+    PEND_VAS[cpu].store(rd, Ordering::Release);
+    say("[ITS] collection "); hex(cpu); say(" -> redistributor RDbase="); hex(rdbase as usize); say(", LPIs enabled\n");
+    true
+}
+
+/// Redistributor VAs `ensure_cpu` enabled LPIs on (for `quiesce`); 0 = none.
+static PEND_VAS: [AtomicUsize; crate::smp::MAX_CPUS] = [const { AtomicUsize::new(0) }; crate::smp::MAX_CPUS];
 unsafe fn cmd_inv(st: &mut State, devid: u32, event: u32) -> bool {
     submit(st, [0x0C | ((devid as u64) << 32), event as u64, 0, 0])
 }
@@ -681,11 +742,15 @@ pub struct Msi { pub addr: u64, pub data: u32, pub lpi: u32 }
 
 /// Allocate an LPI for the PCI function with requester ID `rid`, map it in
 /// the ITS and enable it. The caller programs `addr`/`data` into the device.
-pub fn alloc_msi(rid: u32) -> Option<Msi> {
+pub fn alloc_msi(rid: u32) -> Option<Msi> { alloc_msi_cpu(rid, 0) }
+
+/// [`alloc_msi`] whose LPI is delivered to CPU index `cpu` (collection = cpu); None if that CPU cannot take LPIs.
+pub fn alloc_msi_cpu(rid: u32, cpu: usize) -> Option<Msi> {
     if !available() { return None; }
     let devid = devid_for_rid(rid);
     let mut g = ST.lock();
     let st = g.as_mut()?;
+    if !unsafe { ensure_cpu(st, cpu) } { return None; }
     if devid > st.devid_max { return None; }
     // Device slot (MAPD on first use).
     let mut slot = MAX_DEVS;
@@ -706,12 +771,13 @@ pub fn alloc_msi(rid: u32) -> Option<Msi> {
     let idx = (0..LPI_LIMIT.load(Ordering::Relaxed)).find(|&i| st.lpis[i / 64] & (1 << (i % 64)) == 0)?;
     let lpi = LPI_BASE + idx as u32;
     unsafe {
-        if !cmd_mapti(st, devid, ev, lpi) { return None; }
+        if !cmd_mapti_icid(st, devid, ev, lpi, cpu as u64) { return None; }
         let c = st.conf + idx;
         (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2 | 1);
         clean(c, 1);
-        if !cmd_inv(st, devid, ev) || !cmd_sync(st) { return None; }
+        if !cmd_inv(st, devid, ev) || !cmd_sync_icid(st, cpu as u64) { return None; }
     }
+    st.lpi_icid[idx] = cpu as u8;
     st.devs[slot].events |= 1 << ev;
     st.lpis[idx / 64] |= 1 << (idx % 64);
     st.owner[idx] = (slot as u8, ev as u8);
@@ -741,7 +807,8 @@ pub fn free_msi(lpi: u32) {
         (c as *mut u8).write_volatile((LPI_PRIORITY & 0xFC) | 2);
         clean(c, 1);
         let _ = cmd_discard(st, devid, ev as u32);
-        let _ = cmd_sync(st);
+        let ic = st.lpi_icid[idx] as u64;
+        let _ = cmd_sync_icid(st, ic);
     }
     st.devs[slot as usize].events &= !(1 << ev);
     st.lpis[idx / 64] &= !(1 << (idx % 64));
@@ -757,6 +824,14 @@ pub extern "C" fn arch_its_available() -> bool { available() }
 #[no_mangle]
 pub unsafe extern "C" fn arch_its_alloc_msi(rid: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool {
     match alloc_msi(rid) {
+        Some(m) => { *addr = m.addr; *data = m.data; *lpi = m.lpi; true }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn arch_its_alloc_msi_cpu(rid: u32, cpu: u32, addr: *mut u64, data: *mut u32, lpi: *mut u32) -> bool {
+    match alloc_msi_cpu(rid, cpu as usize) {
         Some(m) => { *addr = m.addr; *data = m.data; *lpi = m.lpi; true }
         None => false,
     }

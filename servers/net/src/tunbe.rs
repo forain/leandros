@@ -174,6 +174,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
     interface.set_pmtu_scope(sid as u16);
     smoltcp::pmtu::clear_scope(sid as u16);
     *stack_for(sid) = Some(NetStack {
+        rdy: Default::default(),
         interface,
         socket_set: SocketSet::new(alloc::vec![]),
         dhcp_handle: None,
@@ -240,7 +241,7 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
 }
 
 /// Poll every up tun/tap stack once. Called from the daemon pass.
-pub(crate) fn poll_all(timestamp: Instant, sigs: &mut [Vec<Sig>], keys: &mut sched::WakeKeys,
+pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                        changed: &mut bool, mask: &mut u64, next: &mut Option<smoltcp::time::Duration>) {
     let mut sids: Vec<Sid> = Vec::new();
     {
@@ -273,7 +274,7 @@ pub(crate) fn poll_all(timestamp: Instant, sigs: &mut [Vec<Sig>], keys: &mut sch
         {
             let mut g = stack_for(sid);
             if let Some(ref mut s) = *g {
-                let (c, m) = poll_stack(s, &mut dev, timestamp, &mut sigs[sid as usize], sid, keys);
+                let (c, m) = poll_stack(s, &mut dev, timestamp, sid, keys);
                 *changed |= c; *mask |= m;
                 reap_orphans(s);
                 if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
