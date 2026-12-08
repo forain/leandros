@@ -37,7 +37,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
+MUSL_LINKED=(polltest fdmaxtest mqtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -109,6 +109,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # nettest: same idea (ICMP/UDP/TCP basics, checked against a host kernel).
     echo "[userland] Building nettest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c
+    # ec2bench: TCP/UDP loopback benchmarks shared with the EC2 perf comparison (lane tcpperf).
+    "$CCT" -O2 -s -o "${OUT}/ec2bench" scripts/ec2bench/ec2bench.c -lpthread
     # netlinktest: NETLINK_ROUTE dumps, getifaddrs, if_nameindex, SIOCGIF* (nICEr / Firefox WebRTC ICE gathering).
     echo "[userland] Building netlinktest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/netlinktest" userland/netlinktest/netlinktest.c

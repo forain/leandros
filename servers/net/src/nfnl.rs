@@ -198,10 +198,21 @@ pub fn has_hook(ns: u16, hook: u32) -> bool {
         c.hook.as_ref().map_or(false, |h| find(&attrs(h), 1).and_then(be32) == Some(hook))))
 }
 
-pub fn has_tables(ns: u16) -> bool { NF.lock().get(&ns).map_or(false, |s| !s.tables.is_empty()) }
+/// Any namespace has a table: lets the datapath skip the NF lock when nothing is configured.
+/// Refreshed under the NF lock after every change (`refresh_any`).
+static NF_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn refresh_any(g: &BTreeMap<u16, NfState>) {
+    NF_ANY.store(g.values().any(|s| !s.tables.is_empty()), core::sync::atomic::Ordering::Release);
+}
+
+pub fn has_tables(ns: u16) -> bool {
+    if !NF_ANY.load(core::sync::atomic::Ordering::Acquire) { return false; }
+    NF.lock().get(&ns).map_or(false, |s| !s.tables.is_empty())
+}
 
 /// Drop a dead namespace's rules.
-pub fn forget(ns: u16) { NF.lock().remove(&ns); }
+pub fn forget(ns: u16) { let mut g = NF.lock(); g.remove(&ns); refresh_any(&g); }
 
 fn find_table<'a>(st: &'a mut NfState, family: u8, name: &[u8]) -> Option<&'a mut Table> {
     st.tables.iter_mut().find(|t| t.family == family && t.name == name)
@@ -460,6 +471,7 @@ pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Vec<Vec<u8>> {
             if dirty { *real = s; real.gen = real.gen.wrapping_add(1); clear_ids(real); }
         }
     }
+    refresh_any(&guard);
     drop(guard);
     pack(replies)
 }
