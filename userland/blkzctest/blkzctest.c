@@ -62,28 +62,51 @@ static int mode_err(int fd)
  * parent checks it was reaped and the machine keeps working (the kernel used to spin forever
  * in nvme_irq -> KWaitQueue::wake_all after the stack of the dying waiter was freed). */
 static int xit_fd;
+static volatile int xit_go;
 static void *xit_reader(void *a)
 {
     (void)a;
     unsigned char *b = mmap(NULL, 16u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(b, 1, 16u << 20);
+    xit_go = 1;
     pread(xit_fd, b, 16u << 20, 0);
     return NULL;
+}
+/* Take every free frame (the freed kernel stack of the dead waiter included) and fill it with
+ * a poison pattern, repeatedly, for `ms` milliseconds: the pending command completes meanwhile. */
+static void xit_churn(int ms)
+{
+    long free_kb = meminfo("MemFree:");
+    size_t len = (size_t)(free_kb / 2) * 1024;
+    if (len > (256u << 20)) len = 256u << 20;
+    for (int i = 0; i < 8; i++) {
+        unsigned char *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        memset(p, 0xa5, len);
+        munmap(p, len);
+        pid_t c = fork();
+        if (c == 0) _exit(0);
+        if (c > 0) waitpid(c, NULL, 0);
+        usleep(ms * 1000 / 8);
+    }
 }
 static int mode_xit(int fd)
 {
     xit_fd = fd;
     int bad = 0;
-    for (int round = 0; round < 6; round++) {
+    for (int round = 0; round < 12; round++) {
         pid_t p = fork();
         if (p == 0) {
             pthread_t t;
+            xit_go = 0;
             pthread_create(&t, NULL, xit_reader, NULL);
-            usleep(50000 + round * 40000);
+            while (!xit_go) usleep(1000);
+            usleep(15000 + (round % 4) * 25000);
             _exit(0);
         }
         int st = 0;
         if (waitpid(p, &st, 0) != p) bad++;
-        usleep(300000);
+        xit_churn(150);
     }
     /* The disk still works after the killed reads. */
     unsigned char *b = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
