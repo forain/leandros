@@ -115,6 +115,24 @@ pub fn clone_as_finish(src: &AddressSpace, c: CloneCursor) -> AddressSpace {
 /// the parent's own `VmaRegion`s as CoW-tracked, not just the child's.
 ///
 /// Returns `None` if `src.regions` changed shape (cannot happen in a single call).
+/// Linux `page_maybe_dma_pinned` at fork: a DMA-pinned private frame is not
+/// shared copy-on-write. Returns a fresh copy for the child (parent keeps the
+/// pinned original writable), or None when the frame is not pinned (or on OOM,
+/// where it falls back to sharing). Called with `COW_LOCK` held.
+fn copy_if_pinned(phys: usize) -> Option<usize> {
+    if !pageref::is_pinned(phys) { return None; }
+    let new_phys = crate::buddy::alloc(0)?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            crate::phys_to_virt(phys) as *const u8,
+            crate::phys_to_virt(new_phys) as *mut u8,
+            PAGE_SIZE,
+        );
+    }
+    crate::mtetag::copy_tags(phys, new_phys);
+    Some(new_phys)
+}
+
 pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<AddressSpace> {
     let mut c = clone_as_begin(src, new_page_table_root);
     loop {
@@ -287,6 +305,16 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             dst_lazy_pages.resize(n_pages, 0);
             for i in 0..n_pages {
                 let phys = region.phys + i * PAGE_SIZE;
+                if !is_shared {
+                    if let Some(cp) = copy_if_pinned(phys) {
+                        dst_lazy_pages[i] = cp;
+                        dst_lazy_count += 1;
+                        if !no_access { unsafe {
+                            map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
+                        } }
+                        continue;
+                    }
+                }
                 pageref::inc(phys);
                 dst_lazy_pages[i] = phys;
                 dst_lazy_count += 1;
@@ -360,6 +388,19 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             let dst_region = dst_slot.as_mut().unwrap();
             for (i, phys) in region.lazy_pages.present_from(c.page) {
                 if spent >= budget_pages { c.page = i; return Ok(false); }
+                if !is_shared {
+                    // DMA-pinned private page: the parent keeps the frame and
+                    // its mapping untouched; the child gets an eager copy.
+                    if let Some(cp) = copy_if_pinned(phys) {
+                        dst_region.lazy_pages[i] = cp;
+                        dst_region.lazy_count += 1;
+                        spent += 1;
+                                                if !no_access { unsafe {
+                            map_page(new_page_table_root, region.start + i * PAGE_SIZE, cp, region.flags);
+                        } }
+                        continue;
+                    }
+                }
                 pageref::inc(phys);
                 c.shared_pages += 1;
                 if private_rw { c.private_rw_pages += 1; }

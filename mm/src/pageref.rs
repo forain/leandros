@@ -92,3 +92,37 @@ pub fn free_block_pinned(phys: usize, order: usize) -> bool {
     }
     true
 }
+
+/// DMA/hypervisor pins (`pin_user_page`): frames a device may write while the
+/// owner's mapping is unchanged. A pinned private frame must never be shared
+/// copy-on-write at fork (Linux `page_maybe_dma_pinned`): the parent keeps it,
+/// the child gets a copy. Each pin also holds one `PAGE_REFS` reference.
+static PINS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+static PIN_TOTAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Take a pin on `phys`: one pageref reference plus a pin count. Callers hold
+/// `cow::COW_LOCK`, so this is atomic against `clone_as_step`'s share decision.
+pub fn pin(phys: usize) {
+    inc(phys);
+    *PINS.lock().entry(phys).or_insert(0) += 1;
+    PIN_TOTAL.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// True when `phys` holds at least one live pin.
+pub fn is_pinned(phys: usize) -> bool {
+    if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 { return false; }
+    PINS.lock().contains_key(&phys)
+}
+
+/// Drop a pin taken by [`pin`] and its reference (frees the frame if last).
+pub fn unpin(phys: usize) {
+    {
+        let mut pins = PINS.lock();
+        if let Some(c) = pins.get_mut(&phys) {
+            *c -= 1;
+            if *c == 0 { pins.remove(&phys); }
+            PIN_TOTAL.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    unref_or_free(phys, 0);
+}

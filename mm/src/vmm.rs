@@ -2935,8 +2935,12 @@ impl AddressSpace {
         let missing = if write { self.prefault_range(hva, PAGE_SIZE) }
                       else { self.prefault_range_ro(hva, PAGE_SIZE) };
         if missing.is_some() { return None; }
+        // Under COW_LOCK: a concurrent fork's share decision (clone_as_step)
+        // either sees this pin (and copies for the child) or ran first (and
+        // the write prefault below re-checks the mapping).
+        let _cow_guard = crate::cow::COW_LOCK.lock();
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
-        crate::pageref::inc(phys);
+        crate::pageref::pin(phys);
         Some(phys)
     }
 
@@ -3592,5 +3596,5 @@ pub struct CensusCursor {
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the
 /// frame when the pin was the last holder (its mapping already gone).
 pub fn unpin_user_page(phys: usize) {
-    crate::pageref::unref_or_free(phys, 0);
+    crate::pageref::unpin(phys);
 }
