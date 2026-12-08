@@ -106,6 +106,13 @@ static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::
 pub static STEALS: AtomicU64 = AtomicU64::new(0);
 pub static CNT_PULLS: AtomicU64 = AtomicU64::new(0);
 pub static VT_PULLS: AtomicU64 = AtomicU64::new(0);
+/// Starvation diagnostics (lane starvefix), reset on every `/proc/rqhold`
+/// read: the largest credit (destination reference minus task vruntime)
+/// a migration imported, how many imports exceeded 4 ticks, and the longest
+/// ready-to-picked wait (ns).
+pub static MIG_CREDIT_MAX: AtomicU64 = AtomicU64::new(0);
+pub static MIG_CREDIT_BIG: AtomicU64 = AtomicU64::new(0);
+pub static READY_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
 /// RQ locks the calling CPU holds.
@@ -369,11 +376,18 @@ fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
     let lo = dst.place_floor().saturating_sub(LAG_MAX);
     let s = &SCHED[idx];
     let v = s.vr.load(Ordering::Relaxed);
+    note_credit(dst.min_vr.saturating_sub(v));
     if v < lo {
         s.vr.store(lo, Ordering::Relaxed);
         s.vd.store(lo + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
     }
     dst.insert(idx);
+}
+
+#[inline]
+fn note_credit(c: u64) {
+    MIG_CREDIT_MAX.fetch_max(c, Ordering::Relaxed);
+    if c > 4 * crate::task::VT_PER_TICK { MIG_CREDIT_BIG.fetch_add(1, Ordering::Relaxed); }
 }
 
 /// Tick balance (once per tick per CPU, at its first pick after the tick):
@@ -480,6 +494,8 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
         pick = g.eevdf().0;
     }
     if let Some(i) = pick {
+        let rs = SCHED[i].ready_since.load(Ordering::Relaxed);
+        if rs != 0 { READY_WAIT_MAX_NS.fetch_max(now().saturating_sub(rs), Ordering::Relaxed); }
         g.remove(i);
         g.curr = i as u32 + 1;
         CURR[me].store(i as u32 + 1, Ordering::Relaxed);
@@ -549,7 +565,9 @@ pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
     write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {}",
         l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL))?;
-    write!(f, "\n# cq gvt {}", GVT.load(Ordering::Relaxed))?;
+    write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
+        MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
+        READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
     for c in 0..crate::active_cpus().min(8) {
         write!(f, " cpu{}:nr={},vt={},min={}", c, NR_QUEUED[c].load(Ordering::Relaxed),
             VT[c].load(Ordering::Relaxed), MIN_VR[c].load(Ordering::Relaxed))?;
