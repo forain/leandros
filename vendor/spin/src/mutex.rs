@@ -201,6 +201,12 @@ impl<T: ?Sized, R> Mutex<T, R> {
         self.inner.is_locked()
     }
 
+    /// The key the lockdep hook reports for this lock.
+    #[inline(always)]
+    pub fn ld_key(&self) -> usize {
+        self.inner.ld_key()
+    }
+
     /// Force unlock this [`Mutex`].
     ///
     /// # Safety

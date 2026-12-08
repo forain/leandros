@@ -594,7 +594,9 @@ impl EvdevState {
     }
 }
 
-static STATE: Mutex<EvdevState> = Mutex::new(EvdevState::empty());
+// IRQ-safe: input IRQs push events under it while task context (read, poll,
+// grab) holds it.
+static STATE: sched::ksync::KSpinLock<EvdevState> = sched::ksync::KSpinLock::new(EvdevState::empty());
 
 // ── Interrupt Safety ─────────────────────────────────────────────────────────
 

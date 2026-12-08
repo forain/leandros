@@ -2067,6 +2067,10 @@ impl VirtioGpuDevice {
 
     /// Give back every page a tick-context reap could not. Task context only.
     fn drain_deferred_frees(&mut self) {
+        // The ISR/tick reap (`ctrlq_tick_once`, via `hold_poll` and the fence
+        // watchdog's submits) reaches here too: the buddy lock is taken with
+        // IRQs on elsewhere, so keep the pages deferred until a task drains.
+        if sched::irqctx::in_irq() { return; }
         while let Some((phys, order)) = self.deferred_free.pop() {
             mm::buddy::free(phys, order);
         }
@@ -2076,6 +2080,10 @@ impl VirtioGpuDevice {
     fn release_buffers(&mut self, e: &Inflight, task_ctx: bool) {
         let mut bufs = [(e.req_phys, e.req_order), (e.resp_phys, e.resp_order), (e.pay_phys, e.pay_order)];
         if e.pay_phys == 0 { bufs[2].0 = 0; }
+        // `task_ctx` is the caller's claim; a submit made from the tick/ISR
+        // reap (hold_poll, the fence watchdog) passes it too. The buddy lock
+        // is held with IRQs on elsewhere, so never free from IRQ context.
+        let task_ctx = task_ctx && !sched::irqctx::in_irq();
         for &(phys, order) in bufs.iter() {
             if phys == 0 { continue; }
             if task_ctx {
@@ -4537,7 +4545,8 @@ pub fn res_census_log() {
     crate::pci::serial_debug("\n");
 }
 
-static HOST_RENDERED: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
+// IRQ-safe: read from the flip/fence service that runs in the tick.
+static HOST_RENDERED: sched::ksync::KSpinLock<Vec<u32>> = sched::ksync::KSpinLock::new(Vec::new());
 
 pub fn mark_host_rendered(res_id: u32) {
     let mut v = HOST_RENDERED.lock();

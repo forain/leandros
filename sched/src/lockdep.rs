@@ -90,11 +90,25 @@ pub fn set_mode(m: u32) {
     if m != 0 { spin::held::set_lockdep_hook(spin_hook); }
 }
 
+/// Lock address `TrackedMutex::lock` is about to take (0 = none), per CPU. Its
+/// fast path and spin loop use `try_lock` (they must keep answering TLB
+/// shootdowns), but the call is a blocking acquire.
+static BLOCKING_KEY: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS];
+
+/// `TrackedMutex::lock` on the spin lock at `key` starts (see [`BLOCKING_KEY`]).
+#[inline]
+pub fn blocking_begin(key: usize) { if on() { BLOCKING_KEY[cpu()].store(key, Relaxed); } }
+
+/// ... and ends (the lock is held).
+#[inline]
+pub fn blocking_end() { if on() { BLOCKING_KEY[cpu()].store(0, Relaxed); } }
+
 fn spin_hook(ev: u8, addr: usize, loc: Option<&'static Location<'static>>) {
     if !on() { return; }
     match ev {
         spin::held::LD_ENTER => acquire(addr, PLAIN, loc, true),
-        spin::held::LD_TRY => acquire(addr, PLAIN, loc, false),
+        spin::held::LD_TRY => acquire(addr, PLAIN, loc, BLOCKING_KEY[cpu()].load(Relaxed) == addr),
         _ => release(addr),
     }
 }
@@ -144,6 +158,27 @@ pub fn note_save(flags: usize, loc: &'static Location<'static>) {
     let c = cpu();
     CORE.irq_save(c, flags, loc as *const _ as usize);
 }
+
+/// The innermost `irq_save` of this task is about to be carried across a
+/// sleep (park with IRQs masked): its restore may run on another CPU.
+#[inline]
+pub fn save_park() { if on() { CORE.irq_forget(cpu()); } }
+
+/// Back from that sleep, on whichever CPU: re-register the save so the
+/// following `irq_restore(flags)` nests correctly there.
+#[inline]
+#[track_caller]
+pub fn save_unpark(flags: usize) { if on() { note_save(flags, Location::caller()); } }
+
+/// The running task switches to the scheduler context (it may resume on
+/// another CPU): its pending `irq_save`s travel with it. Call [`switch_in`]
+/// with the result when it comes back.
+#[inline]
+pub fn switch_out() -> Option<lockdep_core::SaveSnap> { if on() { Some(CORE.saves_take(cpu())) } else { None } }
+
+/// The task is running again (see [`switch_out`]).
+#[inline]
+pub fn switch_in(s: Option<lockdep_core::SaveSnap>) { if let Some(s) = s { if on() { CORE.saves_put(cpu(), &s); } } }
 
 /// About to `irq_restore(flags)`.
 #[inline]
@@ -207,7 +242,15 @@ fn fmt_site(w: &mut impl Write, s: usize) {
         _ => {
             let l = unsafe { &*(s as *const Location<'static>) };
             let f = l.file();
-            let f = f.rsplit_once("/src/").map_or(f, |(_, t)| t);
+            // `crate/path.rs` (bare basenames are ambiguous: many lib.rs).
+            let f = match f.rsplit_once("/src/") {
+                Some((pre, t)) => {
+                    let _ = w.write_str(pre.rsplit('/').next().unwrap_or(""));
+                    let _ = w.write_str("/");
+                    t
+                }
+                None => f,
+            };
             let _ = write!(w, "{}:{}", f, l.line());
         }
     }
@@ -291,7 +334,7 @@ pub fn selftest() -> (u32, u32) {
     chk(acq(0x1000, PLAIN, irq, true).has(R_IRQ_TAKES_PLAIN));
     chk(acq(0x1100, IRQSAFE, irq, true).n == 0);
     // R2: taken in IRQ and held with IRQs on (both orders).
-    let _ = acq(0x2000, PLAIN, irq, false); core.release(0, 0x2000);
+    let _ = acq(0x2000, PLAIN, irq, true); core.release(0, 0x2000);
     chk(acq(0x2000, PLAIN, task_on, true).has(R_IRQ_ON_VS_IN_IRQ));
     core.release(0, 0x2000);
     chk(acq(0x2100, IRQSAFE, task_off, true).n == 0);

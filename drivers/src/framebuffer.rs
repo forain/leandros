@@ -1644,9 +1644,26 @@ pub extern "C" fn fb_vt_scanout_revoke() {
 #[no_mangle]
 pub extern "C" fn fb_vt_scroll_rows() -> u32 { SCROLL_ROWS as u32 }
 
+/// `KERNEL_FB` lock for console paths that also run from IRQ context (the
+/// printk drain at IRQ exit). In IRQ context it must not spin for a holder
+/// that may be the very task this IRQ interrupted (the holders run with IRQs
+/// on): it retries a bounded number of times and gives up (`None`), and the
+/// caller drops the output (serial and klog keep every line) or defers the
+/// flush. Task context takes the lock normally.
+static FB_IRQ_GAVE_UP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn fb_lock_console() -> Option<spin::MutexGuard<'static, Framebuffer>> {
+    if !sched::irqctx::in_irq() { return Some(KERNEL_FB.lock()); }
+    for _ in 0..2000 {
+        if let Some(g) = KERNEL_FB.try_lock() { return Some(g); }
+        core::hint::spin_loop();
+    }
+    FB_IRQ_GAVE_UP.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    None
+}
+
 /// Output a character to the global kernel framebuffer.
 pub fn fb_putc(c: u8) {
-    let mut fb = KERNEL_FB.lock();
+    let Some(mut fb) = fb_lock_console() else { return };
     // Without a shadow the console draws straight into the surface, which
     // the GPU driver's hold forbids: that output is lost (serial keeps it).
     if fb.shadow.is_null() && HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) { return; }
@@ -1839,6 +1856,14 @@ fn rx_poll() {
 #[no_mangle]
 pub fn fb_flush() {
     if FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst) != 0 { return; }
+    // The flush submits GPU commands (descriptor buffers come from the buddy
+    // allocator, whose lock is taken with IRQs on) and takes the device lock:
+    // never from IRQ context (the printk drain at IRQ exit lands here). The
+    // console thread's periodic kick (`fb_flush_deferred`) sends it.
+    if sched::irqctx::in_irq() {
+        FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        return;
+    }
     if HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) {
         // The GPU driver owns the surface's memory path right now (see
         // `hw_hold`): keep drawing into the shadow, keep the dirty box, put
@@ -1849,7 +1874,10 @@ pub fn fb_flush() {
     // Pull (and clear) the changed region under the KERNEL_FB lock, then release
     // it before taking the VIRTIO_GPU lock to preserve lock ordering.
     let rect = {
-        let mut fb = KERNEL_FB.lock();
+        let Some(mut fb) = fb_lock_console() else {
+            FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            return;
+        };
         if fb.width == 0 || fb.height == 0 { return; }
         let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
         fb.cursor_sync(visible);
@@ -1877,12 +1905,13 @@ pub fn fb_flush() {
         // put the rectangle back and let the next flush, or the periodic
         // `fb_flush_deferred` kick, send it.
         if gpu_held_here() {
-            KERNEL_FB.lock().mark_dirty(x, y, w, h);
+            if let Some(mut fb) = fb_lock_console() { fb.mark_dirty(x, y, w, h); }
             FLUSH_DEFERRED_REENTRY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             return;
         }
-        if let Some(gpu) = &mut *crate::virtio_gpu::VIRTIO_GPU.lock() {
+        let mut gg = crate::virtio_gpu::VIRTIO_GPU.lock();
+        if let Some(gpu) = &mut *gg {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
     }
@@ -1893,7 +1922,7 @@ pub fn fb_flush() {
 /// is hidden or the console is not on screen.
 pub fn fb_cursor_tick() {
     {
-        let mut fb = KERNEL_FB.lock();
+        let Some(mut fb) = fb_lock_console() else { return };
         let visible = tty_server::vt::is_text_console() && scanout_owner() == SCANOUT_UNOWNED;
         if fb.cur_hidden || !visible { return; }
         fb.cur_on = !fb.cur_on;

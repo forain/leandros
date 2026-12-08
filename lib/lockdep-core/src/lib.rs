@@ -78,6 +78,14 @@ pub struct Report {
     pub site_b: usize,
 }
 
+/// A task's pending `irq_save` stack, carried across a context switch.
+#[derive(Clone, Copy, Default)]
+pub struct SaveSnap {
+    pub n: u32,
+    pub flags: [usize; SAVE_DEPTH],
+    pub sites: [usize; SAVE_DEPTH],
+}
+
 /// Findings produced by one call (at most 4 are possible).
 #[derive(Default)]
 pub struct Out {
@@ -255,9 +263,12 @@ impl Core {
             if (blocking && kind != IRQSAFE) || kind == SLEEPSLOT {
                 self.emit(out, ci, R_IRQ_TAKES_PLAIN, site, 0);
             }
-            self.set_flag(ci, F_IN_IRQ, site);
+            // A try-lock in IRQ context never spins: when the interrupted
+            // task holds the lock the IRQ just backs off (console, GPU ISR),
+            // so it does not make the class IRQ-used.
+            if blocking { self.set_flag(ci, F_IN_IRQ, site); }
             let f = c.flags.load(Relaxed);
-            if f & F_HELD_IRQ_ON != 0 {
+            if blocking && f & F_HELD_IRQ_ON != 0 {
                 self.emit(out, ci, R_IRQ_ON_VS_IN_IRQ, c.site_on.load(Relaxed), site);
             }
             if f & F_ACROSS_WINDOW != 0 && blocking {
@@ -417,8 +428,10 @@ impl Core {
         }
         let sn = pc.save_n.load(Relaxed);
         if sn != 0 || frame_irq_on != irq_on {
+            // Name the innermost pending `irq_save` (the unmatched one).
+            let pend = if sn != 0 && (sn as usize) <= SAVE_DEPTH { pc.save_sites[sn as usize - 1].load(Relaxed) } else { 0 };
             pc.save_n.store(0, Relaxed);
-            self.report8(site, 0, out);
+            self.report8(site, pend, out);
         }
     }
 
@@ -446,6 +459,37 @@ impl Core {
         let n = pc.save_n.load(Relaxed) as usize;
         if n < SAVE_DEPTH { pc.saves[n].store(flags, Relaxed); pc.save_sites[n].store(site, Relaxed); }
         pc.save_n.store(n as u32 + 1, Relaxed);
+    }
+
+    /// The task on `cpu` switches away: its pending `irq_save`s (kernel sleeps
+    /// keep IRQs masked across the switch) leave this CPU's stack with it.
+    pub fn saves_take(&self, cpu: usize) -> SaveSnap {
+        let pc = self.cpu(cpu);
+        let n = (pc.save_n.load(Relaxed) as usize).min(SAVE_DEPTH);
+        let mut s = SaveSnap { n: n as u32, ..SaveSnap::default() };
+        for i in 0..n { s.flags[i] = pc.saves[i].load(Relaxed); s.sites[i] = pc.save_sites[i].load(Relaxed); }
+        pc.save_n.store(0, Relaxed);
+        s
+    }
+
+    /// The task resumes on `cpu` (maybe another one): its saves come back.
+    pub fn saves_put(&self, cpu: usize, s: &SaveSnap) {
+        let pc = self.cpu(cpu);
+        let base = pc.save_n.load(Relaxed) as usize;
+        for i in 0..s.n as usize {
+            if base + i < SAVE_DEPTH { pc.saves[base + i].store(s.flags[i], Relaxed); pc.save_sites[base + i].store(s.sites[i], Relaxed); }
+        }
+        pc.save_n.store((base + s.n as usize) as u32, Relaxed);
+    }
+
+    /// The innermost pending save belongs to a task that is about to sleep
+    /// with IRQs still masked (the park sequence of the sleeping locks): its
+    /// restore will run on whatever CPU wakes it, so take it off this CPU's
+    /// stack (re-push it there with [`Self::irq_save`] before the restore).
+    pub fn irq_forget(&self, cpu: usize) {
+        let pc = self.cpu(cpu);
+        let n = pc.save_n.load(Relaxed);
+        if n > 0 { pc.save_n.store(n - 1, Relaxed); }
     }
 
     /// `irq_restore(flags)` at `site`: must restore the innermost save.
@@ -567,10 +611,62 @@ mod tests {
     }
 
     #[test]
+    fn try_in_irq_does_not_make_class_irq_used() {
+        let c = core();
+        // The IRQ only try-locks (console / GPU ISR back off): a task holding
+        // the class with IRQs on, before or after, is not a finding.
+        let _ = acq(&c, 0, 0x4800, PLAIN, 10, IRQ, false);
+        c.release(0, 0x4800);
+        assert_eq!(acq(&c, 1, 0x4800, PLAIN, 11, TASK_ON, true).n, 0);
+        c.release(1, 0x4800);
+        assert_eq!(acq(&c, 0, 0x4800, PLAIN, 12, IRQ, false).n, 0);
+        c.release(0, 0x4800);
+        // ... and holding it across an IRQ window is fine for the same reason.
+        let _ = acq(&c, 1, 0x4800, PLAIN, 13, TASK_ON, true);
+        let mut o = Out::new();
+        c.window(1, 14, &mut o);
+        assert_eq!(o.n, 0);
+    }
+
+    #[test]
+    fn switch_carries_saves_across_cpus() {
+        let c = core();
+        c.irq_save(0, 0x2, 100);
+        c.irq_save(0, 0x2, 101);
+        let snap = c.saves_take(0);
+        assert_eq!((snap.n, c.save_depth(0)), (2, 0));
+        // The sleeper's CPU runs another task meanwhile, balanced.
+        c.irq_save(0, 0x0, 200);
+        let mut o = Out::new();
+        c.irq_restore(0, 0x0, 201, &mut o);
+        assert_eq!(o.n, 0);
+        c.saves_put(1, &snap);
+        assert_eq!(c.save_depth(1), 2);
+        c.irq_restore(1, 0x2, 102, &mut o);
+        c.irq_restore(1, 0x2, 103, &mut o);
+        assert_eq!((o.n, c.save_depth(1), c.nonnested()), (0, 0, 0));
+    }
+
+    #[test]
+    fn park_moves_the_pending_save_between_cpus() {
+        let c = core();
+        // Task: irq_save on cpu 0, sleeps (park), wakes on cpu 1, restores.
+        c.irq_save(0, 0x2, 100);
+        c.irq_forget(0);
+        assert_eq!(c.save_depth(0), 0);
+        c.irq_save(1, 0x2, 101); // re-registered by the unpark hook
+        let mut o = Out::new();
+        c.irq_restore(1, 0x2, 102, &mut o);
+        assert_eq!(o.n, 0);
+        assert_eq!(c.save_depth(1), 0);
+        assert_eq!(c.nonnested(), 0);
+    }
+
+    #[test]
     fn rule2_irq_then_task_with_irqs_on() {
         let c = core();
         // Handler path takes it (irqsafe so rule 1 is quiet), task takes with IRQs on.
-        let _ = acq(&c, 0, 0x4000, PLAIN, 10, IRQ, false);
+        let _ = acq(&c, 0, 0x4000, PLAIN, 10, IRQ, true);
         c.release(0, 0x4000);
         let o = acq(&c, 1, 0x4000, PLAIN, 11, TASK_ON, true);
         assert!(o.has(R_IRQ_ON_VS_IN_IRQ));
@@ -583,7 +679,7 @@ mod tests {
         let c = core();
         let _ = acq(&c, 0, 0x5000, PLAIN, 20, TASK_ON, true);
         c.release(0, 0x5000);
-        let o = acq(&c, 1, 0x5000, PLAIN, 21, IRQ, false);
+        let o = acq(&c, 1, 0x5000, PLAIN, 21, IRQ, true);
         assert!(o.has(R_IRQ_ON_VS_IN_IRQ));
     }
 

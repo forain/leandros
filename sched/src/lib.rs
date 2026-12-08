@@ -6167,12 +6167,14 @@ pub fn yield_now(reason: &str) {
             // the count with the task (see `spinheld`).
             let held = spinheld::switch_out(reason);
             let kg = kmodgen::switch_out();
+            let lds = lockdep::switch_out();
             prof::stamp(4);
             context::cpu_switch_to_sched(
                 ctx_ptr,
                 core::ptr::addr_of!(SCHEDULER_CTX[id]),
             );
             prof::stamp(12);
+            lockdep::switch_in(lds);
             kmodgen::switch_in(kg);
             spinheld::switch_in(held);
         }

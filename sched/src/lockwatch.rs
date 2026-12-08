@@ -611,7 +611,9 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         assert_no_rq(self.lock_id());
         let id = self.lock_id() as usize;
         ACQ[cpu][id].fetch_add(1, Ordering::Relaxed);
+        crate::lockdep::blocking_begin(self.inner.ld_key());
         if let Some(guard) = self.inner.try_lock() {
+            crate::lockdep::blocking_end();
             HOLDER[self.lock_id() as usize].store(cpu as u8 + 1, Ordering::Relaxed);
             note_owner(cpu, self.lock_id(), &self.inner);
             let (site1, since) = on_acquire(self.lock_id(), loc);
@@ -631,6 +633,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
             sp.tick(name(self.lock_id()));
             core::hint::spin_loop();
         };
+        crate::lockdep::blocking_end();
         WANT[cpu].store(0, Ordering::Relaxed);
         CONT[cpu][id].fetch_add(1, Ordering::Relaxed);
         CONT_NS[cpu][id].fetch_add(now_ns().saturating_sub(w0), Ordering::Relaxed);

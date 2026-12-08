@@ -581,8 +581,8 @@ static STAGING_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// interrupts masked and only for a copy, never across UART I/O.
 const OUTBOX_CAP: usize = 8192;
 struct Outbox { head: usize, len: usize, buf: [u16; OUTBOX_CAP] }
-static OUTBOX: spin::Mutex<Outbox> =
-    spin::Mutex::new(Outbox { head: 0, len: 0, buf: [0; OUTBOX_CAP] });
+static OUTBOX: sched::ksync::KSpinLock<Outbox> =
+    sched::ksync::KSpinLock::new(Outbox { head: 0, len: 0, buf: [0; OUTBOX_CAP] });
 /// Lines written past the lock because the outbox was full (may splice).
 pub static OUTBOX_OVERFLOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -720,7 +720,7 @@ fn stage_bytes(cpu: usize, bytes: &[u8], direct: bool) {
 
 /// `OUTBOX.lock()` with the wedge spin probe: a CPU stuck behind a stalled
 /// holder says so on the raw UART instead of going silent.
-fn outbox_lock() -> spin::MutexGuard<'static, Outbox> {
+fn outbox_lock() -> sched::ksync::KSpinGuard<'static, Outbox> {
     let mut sp = sched::wedge::Spin::new();
     loop {
         if let Some(g) = OUTBOX.try_lock() { return g; }
@@ -873,10 +873,7 @@ pub fn console_drain_outbox() {
 }
 
 fn outbox_len() -> usize {
-    let f = unsafe { arch_interrupt_save() };
-    let n = OUTBOX.lock().len;
-    unsafe { arch_interrupt_restore(f) };
-    n
+    OUTBOX.lock().len
 }
 
 /// A kernel diagnostic fragment (console + framebuffer): staged when staging

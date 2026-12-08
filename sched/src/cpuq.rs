@@ -28,7 +28,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::runqueue::MAX_TASKS;
 use crate::slot::{self, SCHED};
 use crate::task::TaskState;
@@ -108,6 +108,17 @@ pub static CNT_PULLS: AtomicU64 = AtomicU64::new(0);
 pub static VT_PULLS: AtomicU64 = AtomicU64::new(0);
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 
+extern "C" {
+    fn arch_interrupt_save() -> usize;
+    fn arch_interrupt_restore(flags: usize);
+}
+
+/// IRQ state of the outermost RQ lock taken on each CPU, restored when the
+/// last one is dropped. Every RQ lock masks IRQs while held: the wake path
+/// (`place_woken`) also runs from IRQ context (tick), so a holder with IRQs on
+/// could be interrupted by a handler that spins on the same queue.
+static IRQ_SAVED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
 /// RQ locks the calling CPU holds.
 #[inline]
 pub fn held_here() -> u32 { HELD[me()].load(Ordering::Relaxed) }
@@ -130,9 +141,12 @@ impl Drop for RqGuard {
     #[inline]
     fn drop(&mut self) {
         crate::lockwatch::row_note_hold(crate::lockwatch::row_rq(self.c), now().saturating_sub(self.t0));
-        HELD[me()].fetch_sub(1, Ordering::Relaxed);
+        let cpu = me();
+        let last = HELD[cpu].fetch_sub(1, Ordering::Relaxed) == 1;
+        let saved = IRQ_SAVED[cpu].load(Ordering::Relaxed);
         if crate::lockdep::on() { crate::lockdep::release(&RQ[self.c].owner as *const _ as usize); }
         RQ[self.c].owner.store(0, Ordering::Release);
+        if last { unsafe { arch_interrupt_restore(saved) }; }
     }
 }
 
@@ -140,10 +154,14 @@ impl Drop for RqGuard {
 #[inline]
 #[track_caller]
 pub fn lock(c: usize) -> RqGuard {
+    // Mask first: `me()` is only stable with IRQs off (a preempt tick may
+    // move a kernel thread to another CPU).
+    let flags = unsafe { arch_interrupt_save() };
     let cpu = me();
     let mine = cpu as u32 + 1;
     let l = &RQ[c];
-    if crate::lockdep::on() { crate::lockdep::acquire_handrolled(&l.owner as *const _ as usize, true); }
+    if HELD[cpu].load(Ordering::Relaxed) == 0 { IRQ_SAVED[cpu].store(flags, Ordering::Relaxed); }
+    if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(&l.owner as *const _ as usize, true); }
     if l.owner.compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed).is_err() {
         if l.owner.load(Ordering::Relaxed) == mine {
             panic!("[SCHED] RQ{} locked twice by cpu {}", c, cpu);
@@ -169,11 +187,14 @@ pub fn lock(c: usize) -> RqGuard {
 #[inline]
 #[track_caller]
 pub fn try_lock(c: usize) -> Option<RqGuard> {
+    let flags = unsafe { arch_interrupt_save() };
     let cpu = me();
     if RQ[c].owner.compare_exchange(0, cpu as u32 + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        unsafe { arch_interrupt_restore(flags) };
         return None;
     }
-    if crate::lockdep::on() { crate::lockdep::acquire_handrolled(&RQ[c].owner as *const _ as usize, false); }
+    if HELD[cpu].load(Ordering::Relaxed) == 0 { IRQ_SAVED[cpu].store(flags, Ordering::Relaxed); }
+    if crate::lockdep::on() { crate::lockdep::acquire_irqsafe(&RQ[c].owner as *const _ as usize, false); }
     HELD[cpu].fetch_add(1, Ordering::Relaxed);
     Some(RqGuard { c, t0: now() })
 }

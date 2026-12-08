@@ -194,12 +194,13 @@ impl ConsoleTermios {
 
 /// Grown one record at a time (up to `MAX_PROCS`), so it costs the peak
 /// process count, not the process limit.
-static CONSOLE_TERMIOS: Mutex<alloc::vec::Vec<ConsoleTermios>> = Mutex::new(alloc::vec::Vec::new());
+// IRQ-safe: the serial RX interrupt reads both (Ctrl-C/Ctrl-Z intercept).
+static CONSOLE_TERMIOS: sched::ksync::KSpinLock<alloc::vec::Vec<ConsoleTermios>> = sched::ksync::KSpinLock::new(alloc::vec::Vec::new());
 
 /// Foreground process group of the console tty (0 = none set yet).
 /// Maintained by TIOCSPGRP/TIOCSCTTY; consulted by the input-drain
 /// intercept (`console_intercept_byte`) and TIOCGPGRP.
-static CONSOLE_FG_PGID: Mutex<u32> = Mutex::new(0);
+static CONSOLE_FG_PGID: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
 
 /// Session that holds the console as its controlling terminal (0 = none).
 /// Set by `TIOCSCTTY` — `init`'s session child does that before exec'ing

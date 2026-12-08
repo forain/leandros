@@ -210,6 +210,12 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
         self.lock.load(Ordering::Relaxed)
     }
 
+    /// The key the lockdep hook reports for this lock (its lock word).
+    #[inline(always)]
+    pub fn ld_key(&self) -> usize {
+        &self.lock as *const _ as usize
+    }
+
     /// Force unlock this [`SpinMutex`].
     ///
     /// # Safety

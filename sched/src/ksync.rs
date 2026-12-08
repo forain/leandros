@@ -143,6 +143,18 @@ impl RawSpinLock {
     #[inline]
     fn unlock_raw(&self) { self.locked.store(0, Ordering::Release); }
 
+    /// Drop the lock taken by `lock_irqsave` but keep IRQs masked: the park
+    /// sequence of the sleeping primitives. Closes the lock's lockdep hold
+    /// (the park path re-takes it raw and unhooked), IRQ state untouched.
+    #[inline]
+    fn unlock_for_park(&self) {
+        self.unlock_raw();
+        if crate::lockdep::on() {
+            crate::lockdep::release(self as *const _ as usize);
+            crate::lockdep::save_park();
+        }
+    }
+
     pub fn is_locked(&self) -> bool { self.locked.load(Ordering::Relaxed) != 0 }
 }
 
@@ -169,6 +181,9 @@ impl<T> KSpinLock<T> {
         let flags = self.raw.lock_irqsave();
         KSpinGuard { lock: self, flags }
     }
+    /// Heuristic only (never for synchronisation).
+    #[inline]
+    pub fn is_locked(&self) -> bool { self.raw.is_locked() }
     #[inline]
     #[track_caller]
     pub fn try_lock(&self) -> Option<KSpinGuard<'_, T>> {
@@ -452,9 +467,10 @@ impl KSemaphore {
         let np: *mut WaitNode = &mut node;
         unsafe { (*self.waiters.get()).push_back(np); }
         // Drop the lock but keep IRQs masked until the park sequence is over.
-        self.lock.unlock_raw();
+        self.lock.unlock_for_park();
         irqctx::atomic_dec();
         let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, core::ptr::null_mut());
+        crate::lockdep::save_unpark(f);
         irq_restore(f);
         ok
     }
@@ -588,10 +604,11 @@ impl KRawMutex {
         // the count as the owner; a timed-out one gives it back below.
         klock_inc(node.pid);
         unsafe { (*self.waiters.get()).push_back(np); }
-        self.lock.unlock_raw();
+        self.lock.unlock_for_park();
         irqctx::atomic_dec();
         let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
         if !ok { klock_dec(node.pid); }
+        crate::lockdep::save_unpark(f);
         irq_restore(f);
         ok
     }
@@ -670,10 +687,11 @@ impl KRawMutex {
         klock_inc(unsafe { (*np).pid });
         unsafe { (*self.waiters.get()).insert_classed(np, max_bypass); }
         if sleep {
-            self.lock.unlock_raw();
+            self.lock.unlock_for_park();
             irqctx::atomic_dec();
             let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
             if !ok { klock_dec(unsafe { (*np).pid }); }
+            crate::lockdep::save_unpark(f);
             irq_restore(f);
             return ok;
         }
@@ -812,9 +830,10 @@ impl KRawRwLock {
         let np: *mut WaitNode = &mut node;
         klock_inc(node.pid);
         unsafe { (*self.waiters.get()).push_back(np); }
-        self.lock.unlock_raw();
+        self.lock.unlock_for_park();
         irqctx::atomic_dec();
         let _ = park_until_granted(&self.lock, self.waiters.get(), np, u64::MAX, core::ptr::null_mut());
+        crate::lockdep::save_unpark(f);
         irq_restore(f);
     }
 
@@ -976,6 +995,8 @@ impl KWaitQueue {
             }
         }
         let f = irq_save();
+        // The save is carried across the sleeps below (other CPU on wake).
+        crate::lockdep::save_park();
         let mut node = WaitNode::new(KIND_PLAIN);
         let np: *mut WaitNode = &mut node;
         let list = self.waiters.get();
@@ -1001,6 +1022,7 @@ impl KWaitQueue {
         self.lock.lock_raw();
         unsafe { (*list).remove(np); }
         self.lock.unlock_raw();
+        crate::lockdep::save_unpark(f);
         irq_restore(f);
         result
     }
