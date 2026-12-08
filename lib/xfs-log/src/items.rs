@@ -38,6 +38,10 @@ pub const BLF_PDQUOT_BUF: u16 = 0x8;
 pub const BLF_GDQUOT_BUF: u16 = 0x10;
 /// Bytes of buffer one data-map bit stands for (book: XFS_BLF_CHUNK, 128).
 pub const BLF_CHUNK: usize = 128;
+/// Largest buffer a log item may name, in basic blocks (64 KiB, the largest filesystem block) and
+/// the largest data map (XFS_BLF_DATAMAP_SIZE: 17 words). Hostile items beyond these are refused.
+pub const MAX_BUF_BB: u32 = 128;
+pub const MAX_BLF_MAP: usize = 17;
 
 // Inode log fields. derived: xfs_logprint "INODE: flags:0x43" shows CORE|DDATA(local)|ADATA
 // as 0x1|0x2|0x40, flags 0x5 = CORE|DEXT; the rest follow the book's table order.
@@ -208,8 +212,12 @@ fn parse_buf(rs: &[Vec<u8>]) -> Result<BufItem> {
         return Err(LogError::Corrupt("buf format"));
     }
     let map_size = rd32(f, 16) as usize;
-    if f.len() < 20 + 4 * map_size {
+    if map_size > MAX_BLF_MAP || f.len() < 20 + 4 * map_size {
         return Err(LogError::Corrupt("buf map"));
+    }
+    let blf_len = rd16(f, 6) as u32;
+    if blf_len == 0 || blf_len > MAX_BUF_BB {
+        return Err(LogError::Corrupt("buf length"));
     }
     let map: Vec<u32> = (0..map_size).map(|k| rd32(f, 20 + 4 * k)).collect();
     // blf_type(2) blf_size(2) blf_flags(2) blf_len(2) blf_blkno(8) blf_map_size(4) map...
