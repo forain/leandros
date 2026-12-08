@@ -43,3 +43,37 @@ Options of `start`: `--smp N` (even; the guest sees N/2 cores x 2 threads),
 At both sizes dmesg (cmdline lines dropped) showed no warning, panic or lockup;
 only the known headless-VM gpu-env notices. Not yet exercised: load at 32 CPUs
 (that is `taskmax`, `lockprof`, `selfbuild32`).
+
+## Running runtests inside the guest (`qemuhost`)
+
+`scripts/farmhost/qemuhost-shard.sh` drives an aarch64 TCG `runtests.py` run
+inside the farmvm guest (guest QEMU = Alpine edge apk, nested TCG on KVM):
+
+```
+scripts/farmvm.sh start
+scripts/farmhost/qemuhost-shard.sh setup      # apk tools + QEMU wrapper prefix
+scripts/farmhost/qemuhost-shard.sh push       # .claude scripts configs + aarch64 images -> /farm/tree (~6 GB, ~10 min)
+scripts/farmhost/qemuhost-shard.sh run <tag> --suite regress --shards 1
+scripts/farmhost/qemuhost-shard.sh pull <tag>
+```
+
+Findings (2026-12-08):
+
+- Tools (apk edge on the live root): python3 3.14.10, qemu-system-aarch64 11.1.4, bash 5.3.9,
+  coreutils 9.11, flock/util-linux 2.42.4, procps (pgrep), zstd 1.6.0, rsync, tar, git, mtools
+  (`set-image-cmdline.sh` needs `mcopy`), plus `qemu-hw-display-virtio-gpu`, `-gpu-pci`,
+  `qemu-hw-usb-host` (Alpine splits the devices out; the default install lacks `virtio-gpu-pci`).
+  `apk add coreutils util-linux ...` prints "8 errors ... trying to overwrite" for files that
+  `leandros-base` already ships; apk skips them and everything else installs. Install the
+  single util-linux subpackage `flock`, not all of util-linux.
+- **W^X vs TCG.** LeandrOS rejects `PROT_WRITE|PROT_EXEC` (`mmap`/`mprotect` -> EINVAL), and QEMU's
+  default TCG code buffer is RWX: stock `qemu-system-aarch64 -accel tcg` dies with
+  `qemu_mprotect__osdep: mprotect failed: Invalid argument`. `-accel tcg,split-wx=on` works. The
+  script installs a wrapper prefix (`/opt/qemuprefix`, used through `LEANDROS_QEMU_PREFIX`) that
+  rewrites `-accel tcg`. (Python `ctypes` also fails with `MemoryError` for the same reason, libffi
+  closures; runtests does not need it.)
+- The prefix lives on the root fs because an absolute symlink on the non-root f2fs mount `/farm`
+  is re-rooted at that volume (documented limitation of `resolve_path_ex`; `ln -s /usr/share/qemu
+  /farm/x; ls /farm/x/` fails). Anything farm-side that keeps absolute symlinks on `/farm` will hit it.
+- Copying images with `ssh ... 'cat > file'` is ~15 MB/s into the guest; two earlier attempts died
+  after ~25-30 MB with "Connection closed by remote host" and then worked on retry (not reproduced).
