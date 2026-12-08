@@ -675,6 +675,10 @@ pub struct Task {
     /// has exited is reported to `wait` only once every member still in the
     /// run queue is such a task (`group_settled`).
     pub mm_released: bool,
+    /// Lane waitreap: this Zombie finished the group (`exit` saw it settled) but
+    /// its parent is told only after the dispatch loop has freed its kernel
+    /// stack and dropped the Task, so wait4/SIGCHLD never precede the release.
+    pub notice_deferred: bool,
     /// L5.12: this group leader exited (`pthread_exit`) while other threads
     /// were still alive. It stays a Zombie in the run queue, so the
     /// process-level state it carries (pid == tgid, reply port, creds,
@@ -985,6 +989,7 @@ impl Task {
             group_exit_owner: 0,
             group_killed: false,
             mm_released: false,
+            notice_deferred: false,
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
@@ -1293,6 +1298,8 @@ impl Task {
         core::ptr::write_volatile(group_killed_ptr, false);
         let mm_released_ptr = (dest as usize + core::mem::offset_of!(Task, mm_released)) as *mut bool;
         core::ptr::write_volatile(mm_released_ptr, false);
+        let notice_deferred_ptr = (dest as usize + core::mem::offset_of!(Task, notice_deferred)) as *mut bool;
+        core::ptr::write_volatile(notice_deferred_ptr, false);
         let forced_exit_ptr = (dest as usize + core::mem::offset_of!(Task, forced_exit)) as *mut u32;
         core::ptr::write_volatile(forced_exit_ptr, 0);
         let exiting_ptr = (dest as usize + core::mem::offset_of!(Task, exiting)) as *mut bool;
@@ -1437,6 +1444,7 @@ impl Task {
             group_exit_owner: 0,
             group_killed: false,
             mm_released: false,
+            notice_deferred: false,
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
