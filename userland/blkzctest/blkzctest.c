@@ -1,0 +1,74 @@
+/* blkzctest: fork() racing an in-flight zero-copy raw-disk read must not take the
+ * pinned frames away from the parent (lane blkzc).
+ *
+ * Usage: blkzctest /dev/nvmeXnY   (scratch disk; first 8 MiB are overwritten)
+ * One thread preads 8 MiB into a page-aligned buffer (zero-copy, 512 KiB commands) while
+ * another forks and, with the child still alive, does a value-preserving atomic write to
+ * every page of the buffer: a CoW fault on a page the DMA is about to fill. If that fault
+ * copies the pinned frame away from the parent the data lands in a frame the parent no
+ * longer maps and the buffer misses it. */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define LEN (8u << 20)
+#define PASSES 6
+
+static unsigned char *buf;
+static volatile int reading;
+static long forks;
+
+static unsigned char pat(size_t i) { return (unsigned char)((i * 2654435761u >> 13) ^ (i >> 9) ^ 0x5a); }
+
+static void *forker(void *a)
+{
+    (void)a;
+    while (reading) {
+        pid_t p = fork();
+        if (p == 0) { usleep(2000); _exit(0); }
+        if (p < 0) { usleep(1000); continue; }
+        forks++;
+        for (size_t off = 0; off < LEN; off += 4096)
+            __atomic_fetch_or(buf + off + 4095, 0, __ATOMIC_RELAXED);
+        waitpid(p, NULL, 0);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: blkzctest dev\n"); return 2; }
+    int fd = open(argv[1], O_RDWR);
+    if (fd < 0) { perror("open"); return 2; }
+    buf = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) { perror("mmap"); return 2; }
+    for (size_t i = 0; i < LEN; i++) buf[i] = pat(i);
+    for (size_t off = 0; off < LEN; off += 512 * 1024)
+        if (pwrite(fd, buf + off, 512 * 1024, off) != 512 * 1024) { perror("pwrite"); return 2; }
+    fsync(fd);
+    int bad = 0;
+    for (int pass = 0; pass < PASSES; pass++) {
+        memset(buf, 0xee, LEN);
+        reading = 1;
+        pthread_t t;
+        pthread_create(&t, NULL, forker, NULL);
+        ssize_t r = pread(fd, buf, LEN, 0);
+        reading = 0;
+        pthread_join(t, NULL);
+        if (r != (ssize_t)LEN) { printf("FAIL pass %d: pread returned %zd\n", pass, r); return 1; }
+        size_t miss = 0, first = (size_t)-1;
+        for (size_t i = 0; i < LEN; i++)
+            if (buf[i] != pat(i)) { miss++; if (first == (size_t)-1) first = i; }
+        printf("pass %d: forks=%ld missing_bytes=%zu%s\n", pass, forks, miss, miss ? " FAIL" : "");
+        if (miss) { printf("first bad offset %zu\n", first); bad = 1; }
+    }
+    puts(bad ? "FAIL blkzctest" : "PASS blkzctest");
+    return bad;
+}
