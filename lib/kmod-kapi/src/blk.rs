@@ -105,6 +105,8 @@ pub mod env {
     /// CPU identity and reschedule IPIs for completion handlers.
     pub mod ipi {
         pub fn cpu_id() -> usize { unsafe { kmod_abi::blk::sys_blk::kapi_cpu_id() } }
+        /// Modules keep every vector on the boot CPU (no IRQ retargeting through kapi), so one CPU.
+        pub fn cpu_count() -> usize { 1 }
         pub fn kick_cpus(mask: u64) { unsafe { kmod_abi::blk::sys_blk::kapi_kick_cpus(mask) } }
     }
 

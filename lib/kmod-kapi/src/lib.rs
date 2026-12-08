@@ -562,6 +562,12 @@ pub mod irq {
                 Err(e) => Err(err(e)),
             }
         }
+        /// `request` with the interrupt aimed at CPU `cpu`: modules cannot retarget a vector yet, so
+        /// anything but the boot CPU is refused and the caller falls back to `request`.
+        pub fn request_on(&self, entry: u16, h: IrqHandler, ctx: usize, cpu: usize) -> Result<IrqHandle, IrqError> {
+            if cpu != 0 { return Err(IrqError::NotFound); }
+            self.request(entry, h, ctx)
+        }
         /// Disable MSI-X and unmap the table. Free every `request`ed handle first.
         pub fn disable(self) { unsafe { sys::kapi_msix_disable(self.bdf); } }
         /// Table size from the MSI-X capability (message control bits 10:0, N-1 encoded).

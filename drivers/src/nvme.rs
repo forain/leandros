@@ -2006,7 +2006,7 @@ fn probe(dev: &PciDevice, index: usize) {
                     // Vector v serves queue v-1 (shared vectors: the first of its queues): aim it at the
                     // CPU that queue serves, so the completion lands where its submitter and waiter run.
                     // No CPU hotplug in this kernel, so the placement is fixed for the boot. Vector 0 (admin) stays on the BSP.
-                    let ncpu = ::sched::active_cpu_count();
+                    let ncpu = crate::kenv::ipi::cpu_count();
                     let cpu = if v == 0 || !AFFINITY.load(Ordering::Relaxed) { 0 } else { (v - 1) % ncpu };
                     let req = match tab.request_on(v as u16, nvme_irq as IrqHandler, index << 8 | v, cpu) {
                         Err(_) if cpu != 0 => tab.request(v as u16, nvme_irq as IrqHandler, index << 8 | v),
