@@ -30,6 +30,7 @@ members = [
     "lib/instsetup",
     "lib/kmod-abi",
     "lib/seccomp-bpf",
+    "lib/lockdep-core",
     "kvm",
     "lib/ebpf-cgdev",
     "lib/kmod-elf",

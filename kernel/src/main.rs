@@ -408,12 +408,13 @@ pub extern "C" fn kernel_vt_fb_write(p: *const u8, len: usize) {
     if p.is_null() || len == 0 { return; }
     if !KERNEL_CONSOLE_ENABLED.load(Ordering::Relaxed) { return; }
     let mut spins = 0u32;
+    if sched::lockdep::on() { sched::lockdep::acquire_handrolled(&FB_IN_WRITE as *const _ as usize, true); }
     while FB_IN_WRITE.swap(true, Ordering::SeqCst) {
         // Only ever held for one byte by the console path, or one write by a
         // session; bounded so a wedged holder costs a missed paint (the
         // mirror still has the text), never a hung writer.
         spins += 1;
-        if spins > (1 << 24) { return; }
+        if spins > (1 << 24) { sched::lockdep::release(&FB_IN_WRITE as *const _ as usize); return; }
         core::hint::spin_loop();
     }
     {
@@ -422,6 +423,7 @@ pub extern "C" fn kernel_vt_fb_write(p: *const u8, len: usize) {
             drivers::framebuffer::fb_putc(unsafe { *p.add(i) });
         }
     }
+    if sched::lockdep::on() { sched::lockdep::release(&FB_IN_WRITE as *const _ as usize); }
     FB_IN_WRITE.store(false, Ordering::SeqCst);
 }
 

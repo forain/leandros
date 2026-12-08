@@ -19,7 +19,7 @@ use sched::hrtimer::{HrTimer, TimerMode};
 use sched::ksync::{KCompletion, KMutex, KRwLock, KSemaphore, KSpinLock, KWaitQueue};
 use sched::{irqctx, kthread};
 
-const ALL: [&str; 11] = ["irqctx", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
+const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
 const EXTRA: [&str; 11] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
 
@@ -84,6 +84,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
         let t = match n {
             "irqctx" => t_irqctx(),
             "ksyncsleep" => t_ksyncsleep(),
+            "lockdep" => t_lockdep(),
             "sync" => t_sync(),
             "kthread" => t_kthread(),
             "workqueue" => t_workqueue(),
@@ -529,6 +530,48 @@ fn t_ksyncsleep() -> T {
         while KS_SEM.try_down() {}
     }
     t.check(irqctx::can_sleep() && sched::spinheld::held() == 0, "released: may sleep again");
+    t
+}
+
+/// lockdep-lite (`lockdep=1` on the command line; SKIP otherwise): the pure
+/// checker against one seeded violation per rule, then a deliberate inversion
+/// on the live hooks (fake IRQ nesting around real `KSpinLock`s and a
+/// `spin::Mutex`). Its log lines carry `[LOCKDEP-SELFTEST]`.
+fn t_lockdep() -> T {
+    let mut t = T::new("lockdep");
+    if !sched::lockdep::on() { t.skip("lockdep=1 not on the command line"); return t; }
+    let (n, bad) = sched::lockdep::selftest();
+    t.check(bad == 0, &format!("checker core: {} seeded violations / correct variants ({} wrong)", n, bad));
+    static A: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
+    static B: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
+    static C: sched::ksync::KSpinLock<u32> = sched::ksync::KSpinLock::new(0);
+    static M: spin::Mutex<u32> = spin::Mutex::new(0);
+    let prev = sched::lockdep::mode();
+    sched::lockdep::set_mode(1);
+    sched::lockdep::selftest_mark(true);
+    let n0 = sched::lockdep::nreports();
+    // Pretend handler: A then B (counts as IRQ context), then a plain spin lock.
+    let f = sched::ksync::irq_save();
+    irqctx::irq_enter();
+    { let _a = A.lock(); let _b = B.lock(); }
+    let n1 = sched::lockdep::nreports();
+    { let _m = M.lock(); }
+    irqctx::irq_exit();
+    sched::ksync::irq_restore(f);
+    let n2 = sched::lockdep::nreports();
+    t.check(n1 == n0, "correct handler: irqsafe locks in a fixed order are silent");
+    t.check(n2 == n1 + 1, "IRQ takes a plain spin::Mutex is reported");
+    // Task context: same order is silent, the inverted order is reported.
+    { let _a = A.lock(); let _b = B.lock(); }
+    let n3 = sched::lockdep::nreports();
+    { let _b = B.lock(); let _a = A.lock(); }
+    let n4 = sched::lockdep::nreports();
+    t.check(n3 == n2, "task takes A then B: silent");
+    t.check(n4 == n3 + 1, "task takes B then A: inversion reported");
+    { let _c = C.lock(); let _a = A.lock(); }
+    t.check(sched::lockdep::nreports() == n4, "unrelated order C then A: silent");
+    sched::lockdep::selftest_mark(false);
+    sched::lockdep::set_mode(prev);
     t
 }
 

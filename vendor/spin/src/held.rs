@@ -62,3 +62,27 @@ pub fn park_poll() {
         f();
     }
 }
+
+static LD_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Lockdep event: a blocking acquire about to spin (before the CAS).
+pub const LD_ENTER: u8 = 0;
+/// Lockdep event: a successful try-lock.
+pub const LD_TRY: u8 = 1;
+/// Lockdep event: a release.
+pub const LD_EXIT: u8 = 2;
+
+/// Install the lockdep-lite hook (`sched::lockdep`, only with `lockdep=1|strict`):
+/// `(event, address of the lock word, call site)`. One relaxed load when unset.
+pub fn set_lockdep_hook(f: fn(u8, usize, Option<&'static core::panic::Location<'static>>)) {
+    LD_HOOK.store(f as usize, Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn ld(ev: u8, addr: usize, loc: Option<&'static core::panic::Location<'static>>) {
+    let h = LD_HOOK.load(Ordering::Relaxed);
+    if h != 0 {
+        let f: fn(u8, usize, Option<&'static core::panic::Location<'static>>) = unsafe { core::mem::transmute(h) };
+        f(ev, addr, loc);
+    }
+}

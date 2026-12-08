@@ -78,6 +78,14 @@ pub extern "C" fn arch_interrupt_restore(flags: usize) {
     }
 }
 
+/// IRQs enabled on this CPU (lockdep).
+#[no_mangle]
+pub extern "C" fn arch_irqs_enabled() -> bool {
+    let daif: usize;
+    unsafe { core::arch::asm!("mrs {}, daif", out(reg) daif); }
+    daif & (1 << 7) == 0
+}
+
 /// Monotonic nanoseconds since boot, for kernel crates that sit below this one
 /// in the dependency graph and so cannot call `timer::monotonic_ns` directly —
 /// `evdev-server` stamps input events with it. Same contract as the function it
