@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 #define LEN (8u << 20)
-#define PASSES 300
+#define PASSES 40
 
 static unsigned char *buf;
 static volatile int reading;

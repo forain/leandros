@@ -30,7 +30,7 @@ def main():
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
     env["LEANDROS_ROOTFS_BUS"] = "nvme"
-    env["LEANDROS_QEMU_EXTRA"] = (f"-drive if=none,id=nv,format=raw,file={img} -device nvme,id=nvc,serial=blkzctest "
+    env["LEANDROS_QEMU_EXTRA"] = (f"-drive if=none,id=nv,format=raw,file={img},throttling.iops-total=100 -device nvme,id=nvc,serial=blkzctest "
                                   "-device nvme-ns,bus=nvc,drive=nv,nsid=1")
     ok = False
     try:
