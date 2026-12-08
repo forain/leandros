@@ -5,11 +5,18 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TC="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT_DIR/rust-toolchain.toml" | head -1)"
-if ! rustc "+$TC" -vV >/dev/null 2>&1; then
+PLUS="+$TC"; command -v rustup >/dev/null 2>&1 || PLUS=""   # no rustup: the toolchain on PATH is the pin
+if ! rustc $PLUS -vV >/dev/null 2>&1; then
     echo "sshd-unit: SKIPPED, pinned toolchain $TC is not installed"
     exit 0
 fi
-HOST="$(rustc "+$TC" -vV | sed -n 's/^host: //p')"
+HOST="$(rustc $PLUS -vV | sed -n 's/^host: //p')"
+# A musl host (the self-host guest) is its own native toolchain: the repo's static clang wrapper cannot
+# link proc-macro dylibs, so link this host-side test with the system cc (scoped to this script).
+case "$HOST" in
+    *-unknown-linux-musl) if command -v gcc >/dev/null 2>&1; then
+        _v=CARGO_TARGET_$(printf %s "$HOST" | tr 'a-z-' 'A-Z_')_LINKER; export "$_v=gcc"; fi ;;
+esac
 # Per-checkout target dir: a dir shared by several worktrees/lanes is rebuilt under
 # each other (path deps embed the checkout path) and broke the test with E0463.
 # It lives under the tree (target/ is git-ignored, on disk) so it is reused by
@@ -20,10 +27,10 @@ export CARGO_TARGET_DIR="${SSHD_UNIT_TARGET_DIR:-$ROOT_DIR/target/sshd-unit}"
 # keeps touching its dir via cargo), so a dir in use is never removed.
 find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name "leandros-sshd-unit-target-$(id -u)-*" \
     -mmin +360 -exec rm -rf {} + 2>/dev/null || true
-echo "sshd-unit: cargo +$TC test --release --target $HOST"
+echo "sshd-unit: cargo $PLUS test --release --target $HOST"
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
-if cargo "+$TC" test --release --target "$HOST" --manifest-path "$ROOT_DIR/userland/sshd/unit/Cargo.toml" >"$LOG" 2>&1; then
+if cargo $PLUS test --release --target "$HOST" --manifest-path "$ROOT_DIR/userland/sshd/unit/Cargo.toml" >"$LOG" 2>&1; then
     grep -E "^test result" "$LOG" | head -1
 else
     grep -E "FAILED|^error|panicked" "$LOG" | head -20

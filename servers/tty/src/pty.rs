@@ -57,12 +57,12 @@ use spin::Mutex;
 
 use crate::Termios;
 
-/// Pairs available system-wide. Each pair is ~24 KiB of ring, so this is the
-/// knob that decides the subsystem's BSS footprint. 8 -> 64 (lane multiterm,
-/// 2026-09-27): every cosmic-term window and tab holds one, so eight capped a
-/// desktop at about seven terminals. `/dev/pts` names are two digits (< 100).
-pub const MAX_PTYS: usize = 64;
-const _: () = assert!(MAX_PTYS <= 100);
+/// Pairs available system-wide (Linux's `kernel.pty.max` default is 4096).
+/// Each pair is ~24 KiB of ring, but the table grows one boxed pair at a time
+/// (lane taskmax, 2026-12-06; was a 64-entry static array, itself 8 until lane
+/// multiterm), so the cost is the pairs in use. `/dev/pts` names are decimal
+/// numbers of any width.
+pub const MAX_PTYS: usize = 4096;
 
 const IN_BUF: usize = 4096;
 const OUT_BUF: usize = 16384;
@@ -259,7 +259,37 @@ impl Pty {
     }
 }
 
-static PTYS: Mutex<[Pty; MAX_PTYS]> = Mutex::new([const { Pty::new() }; MAX_PTYS]);
+/// The pair table: boxed pairs, grown on demand by [`PtyTab::free_idx`]. An
+/// index past the end reads and writes a permanent never-in-use sentinel, which
+/// is what an unallocated slot of the old static array looked like.
+struct PtyTab { v: alloc::vec::Vec<alloc::boxed::Box<Pty>>, dummy: Option<alloc::boxed::Box<Pty>> }
+
+impl PtyTab {
+    const fn new() -> Self { Self { v: alloc::vec::Vec::new(), dummy: None } }
+    fn iter(&self) -> core::slice::Iter<'_, alloc::boxed::Box<Pty>> { self.v.iter() }
+    fn iter_mut(&mut self) -> core::slice::IterMut<'_, alloc::boxed::Box<Pty>> { self.v.iter_mut() }
+    /// A free slot, appending a fresh pair when every existing one is busy.
+    fn free_idx(&mut self) -> Option<usize> {
+        if self.dummy.is_none() { self.dummy = Some(alloc::boxed::Box::new(Pty::new())); }
+        if let Some(i) = self.v.iter().position(|p| !p.in_use) { return Some(i); }
+        if self.v.len() >= MAX_PTYS || self.v.try_reserve(1).is_err() { return None; }
+        self.v.push(alloc::boxed::Box::new(Pty::new()));
+        Some(self.v.len() - 1)
+    }
+}
+impl core::ops::Index<usize> for PtyTab {
+    type Output = Pty;
+    fn index(&self, i: usize) -> &Pty {
+        match self.v.get(i) { Some(b) => b, None => self.dummy.as_deref().expect("pty sentinel") }
+    }
+}
+impl core::ops::IndexMut<usize> for PtyTab {
+    fn index_mut(&mut self, i: usize) -> &mut Pty {
+        if i < self.v.len() { &mut self.v[i] } else { self.dummy.as_deref_mut().expect("pty sentinel") }
+    }
+}
+
+static PTYS: Mutex<PtyTab> = Mutex::new(PtyTab::new());
 
 /// Lock-free mirror of `Pty::vt`, so the read/write/poll hooks can ask "is
 /// this a console's pair?" without taking [`PTYS`] a second time. Written only
@@ -280,7 +310,7 @@ pub fn vt_of(pair: usize) -> usize {
 /// sized to the console grid.
 pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<usize> {
     let mut ptys = PTYS.lock();
-    let idx = ptys.iter().position(|p| !p.in_use)?;
+    let idx = ptys.free_idx()?;
     let p = &mut ptys[idx];
     p.in_use = true;
     p.reset();
@@ -388,7 +418,7 @@ pub fn alloc() -> Option<usize> {
 /// instance's own index space. The pool slot is shared by all instances.
 pub fn alloc_in(inst: u32) -> Option<usize> {
     let mut ptys = PTYS.lock();
-    let idx = ptys.iter().position(|p| !p.in_use)?;
+    let idx = ptys.free_idx()?;
     let mut num = 0u16;
     while ptys.iter().any(|p| p.in_use && p.inst == inst && p.num == num) { num += 1; }
     ptys[idx].in_use = true;

@@ -1712,7 +1712,7 @@ fn tracked<R>(ms: &mut MountState, f: &mut impl FnMut(&mut MountState) -> R) -> 
 
 const OF_UNDO_MAX: usize = 4;
 
-const MAX_MOUNTS: usize = 8;
+const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 /// The mount table holds *pointers*, not inline `MountState`s, and that is a
 /// correctness requirement rather than a tidiness one.

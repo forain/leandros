@@ -8,8 +8,14 @@ ENA device (`1d0f:ec20`, device version 0.10) comes up with MSI-X (x86_64), DHCP
 every second, no drift of the guest clock against the host over 60+ s on both architectures. The ENA
 register, admin queue, CREATE_CQ/CREATE_SQ and AENQ layouts held; the first real run found two bugs (below).
 Still open: LLQ (the t3a and t4g nano types do not offer it, see below), aarch64 ITS interrupt delivery on
-Graviton (see "Graviton ITS investigation": no LPI ever reaches the guest; the boot-time INT selftest now turns the ITS off so the drivers poll), real EBS beyond the first
-instance, and PCI segments other than the first ECAM one. The design is in `orch/designs/design-ec2.md`.
+Graviton (fixed with the indirect Device table, see "Graviton ITS investigation"), real EBS beyond the first
+instance, and a driver for devices on PCI segments other than the first ECAM one (the kernel keeps every ACPI
+MCFG record and enumerates the extra segments with `pci::scan_extra_segments()`, tested on QEMU `q35` with a
+`pxb-pcie` root, but nothing binds a driver to them yet). Before the real run, the image and AMI tooling, ENA with LLQ
+and MSI-X (mock device), Nitro x86_64 timing without a PIT (the `nitrox86` and `nitrolevel` suites), ACPI-only aarch64
+boot (`a64acpitest`), aarch64 GICv3 ITS MSI/MSI-X and IMDSv2 first-boot setup (`ec2init`, see
+[programs.md](../userland/programs.md#ec2init-ec2-first-boot)) were verified in QEMU or against a mock device only.
+The design is in `orch/designs/design-ec2.md`.
 
 ## Real-instance results and ENA findings (2026-12-06)
 
