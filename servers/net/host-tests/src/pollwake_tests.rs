@@ -36,6 +36,14 @@ fn fired_bits_set_get_reset() {
     assert!(!f.get(0) && !f.get(129));
 }
 
+/// The tests below share `FIRED` (a waker carries only a number): run them one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for f in FIRED.iter() { f.lock().unwrap().reset(64); }
+    g
+}
+
 static FIRED: [Mutex<Fired>; 3] = [const { Mutex::new(Fired::new()) }; 3];
 
 unsafe fn w_clone(p: *const ()) -> core::task::RawWaker { core::task::RawWaker::new(p, &VT) }
@@ -107,6 +115,7 @@ impl Stack {
 
 #[test]
 fn a_poll_fires_only_its_own_stacks_bits() {
+    let _g = serial();
     let (mut a, mut b) = (stack(0), stack(1));
     a.send_to_self();
     assert!(a.poll(), "datagram sent and received on stack 0 must set its bit");
@@ -123,6 +132,7 @@ fn a_poll_fires_only_its_own_stacks_bits() {
 
 #[test]
 fn concurrent_polls_do_not_mix_edges() {
+    let _g = serial();
     // Stacks 0 and 1 carry traffic on two threads; stack 2 is idle and polled on a third. With
     // one shared bitmap (the old RX_FIRED) the idle stack saw the others' bits and the busy ones
     // lost theirs to its clear.
