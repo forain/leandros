@@ -27,6 +27,38 @@ impl Frames for NicDevice {
     fn frame<'a>(rx: RxToken) -> alloc::vec::Vec<u8> where Self: 'a { rx.buf }
 }
 
+/// Loopback frame buffers recycled through a small per-size-class free list: one malloc and
+/// one free per segment (64 KiB data segments, tiny ACKs) used to run under the stack lock.
+mod frame_pool {
+    use alloc::vec::Vec;
+    use spin::Mutex;
+
+    const CLASS_CAP: [usize; 4] = [256, 2048, 16 * 1024, 65535 + 14 + 64];
+    const KEEP: [usize; 4] = [64, 64, 32, 32];
+
+    struct Pool { free: [Vec<Vec<u8>>; 4] }
+    static POOL: Mutex<Pool> = Mutex::new(Pool { free: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] });
+
+    /// A buffer of exactly `len` bytes with unspecified contents (callers fill all of it).
+    pub(super) fn take(len: usize) -> Vec<u8> {
+        let Some(c) = CLASS_CAP.iter().position(|&cap| len <= cap) else { return crate::uninit_vec(len) };
+        let got = POOL.lock().free[c].pop();
+        let mut v = got.unwrap_or_else(|| Vec::with_capacity(CLASS_CAP[c]));
+        // SAFETY: u8 has no invalid bit patterns; the capacity covers `len`; callers fill all len bytes.
+        unsafe { v.set_len(len); }
+        v
+    }
+
+    /// Return a frame buffer; buffers whose capacity matches no class (or a full class) are freed.
+    pub(super) fn give(mut v: Vec<u8>) {
+        let cap = v.capacity();
+        let Some(c) = CLASS_CAP.iter().position(|&k| k == cap) else { return };
+        v.clear();
+        let mut p = POOL.lock();
+        if p.free[c].len() < KEEP[c] { p.free[c].push(v); }
+    }
+}
+
 /// The loopback stack's device: smoltcp's `phy::Loopback` (every frame
 /// transmitted is received back, in order, Ethernet medium, MTU 65535), with
 /// its frames reachable as owned buffers, so the gate needs no copy.
@@ -47,7 +79,7 @@ pub struct LoopTx<'a> {
 impl<'a> smoltcp::phy::TxToken for LoopTx<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
         // smoltcp's emit writes the whole frame: no zeroing.
-        let mut buf = crate::uninit_vec(len);
+        let mut buf = frame_pool::take(len);
         let r = f(&mut buf);
         self.queue.push_back(buf);
         r
@@ -76,7 +108,7 @@ impl smoltcp::phy::Device for LoopDev {
 }
 
 impl Frames for LoopDev {
-    fn frame<'a>(rx: GateRx) -> alloc::vec::Vec<u8> where Self: 'a { rx.0 }
+    fn frame<'a>(mut rx: GateRx) -> alloc::vec::Vec<u8> where Self: 'a { core::mem::take(&mut rx.0) }
 }
 
 /// Re-polls one stack may take in a daemon pass for held SYNs. A SYN still
@@ -121,6 +153,10 @@ fn pure_syn(f: &[u8]) -> bool {
 }
 
 pub struct GateRx(pub(crate) alloc::vec::Vec<u8>);
+
+impl Drop for GateRx {
+    fn drop(&mut self) { frame_pool::give(core::mem::take(&mut self.0)); }
+}
 
 impl smoltcp::phy::RxToken for GateRx {
     fn consume<R, F>(mut self, f: F) -> R where F: FnOnce(&mut [u8]) -> R { f(&mut self.0) }

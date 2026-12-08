@@ -44,6 +44,6 @@ impl smoltcp::phy::Device for FrameDev {
 }
 
 impl Frames for FrameDev {
-    fn frame<'a>(rx: GateRx) -> Vec<u8> where Self: 'a { rx.0 }
+    fn frame<'a>(mut rx: GateRx) -> Vec<u8> where Self: 'a { core::mem::take(&mut rx.0) }
 }
 
