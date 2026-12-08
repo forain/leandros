@@ -30,7 +30,7 @@ impl smoltcp::phy::Device for FrameDev {
 
     fn receive(&mut self, _ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let f = self.rx.pop_front()?;
-        Some((GateRx(f), FrameTx(&mut self.tx)))
+        Some((GateRx(f, None), FrameTx(&mut self.tx)))
     }
     fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> {
         if self.tx.len() >= 256 { None } else { Some(FrameTx(&mut self.tx)) }

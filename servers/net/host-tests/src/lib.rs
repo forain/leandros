@@ -30,6 +30,8 @@ mod dhcp6time_tests;
 mod sockpin_tests;
 #[cfg(test)]
 mod lotap_tests;
+#[cfg(test)]
+mod loplace_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

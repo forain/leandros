@@ -652,6 +652,9 @@ impl Display for Tuple {
 
 /// LeandrOS profiling hooks (lane lolock): `begin` returns a timestamp or 0
 /// when off, `end` adds the elapsed cycles. 0 = unset.
+/// LEANDROS (loplace): smallest TCP payload handed over without a copy into the frame.
+pub(crate) const PLACED_MIN: usize = 1024;
+
 pub static PROF_BEGIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub static PROF_END: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 #[inline(always)]
@@ -695,7 +698,7 @@ pub struct Socket<'a> {
     rx_resv: bool,
     /// LEANDROS: number of outstanding reservations; while non-zero the owner
     /// must not free the socket (`NetStack::remove_socket` defers).
-    pins: u8,
+    pins: u32,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -1524,8 +1527,18 @@ impl<'a> Socket<'a> {
     }
 
     /// LEANDROS: outstanding reservations; non-zero means the socket must not be freed.
-    pub fn pins(&self) -> u8 {
+    pub fn pins(&self) -> u32 {
         self.pins
+    }
+
+    /// LEANDROS (loplace): a placed segment pointing into the transmit ring is in flight.
+    pub(crate) fn placed_pin(&mut self) {
+        self.pins += 1;
+    }
+
+    /// LEANDROS (loplace): the placed segment was received (or dropped).
+    pub(crate) fn placed_unpin(&mut self) {
+        self.pins = self.pins.saturating_sub(1);
     }
 
     /// LEANDROS: reserve up to `max` bytes of the transmit ring for a copy
@@ -1972,6 +1985,22 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+
+        // LEANDROS (loplace): a placed segment's payload lives in the sender's transmit
+        // ring (pinned and generation-checked by the interface), not in the frame.
+        let mut placed_repr = *repr;
+        let repr = match cx.placed_rx.take() {
+            Some((addr, len)) if repr.payload.len() == len => {
+                // SAFETY: see `Interface::socket_ingress`; the bytes are in the sender's
+                // allocated (not writable) ring region and stay put during this call.
+                #[allow(unsafe_code)]
+                {
+                    placed_repr.payload = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+                }
+                &placed_repr
+            }
+            _ => repr,
+        };
 
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
@@ -3020,6 +3049,12 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
+        // LEANDROS (loplace): offer a data payload for placement (no copy into the frame).
+        cx.placed_tx = if repr.payload.len() >= PLACED_MIN {
+            Some((repr.payload.as_ptr() as usize, repr.payload.len(), self.buf_gen))
+        } else {
+            None
+        };
         if let Err(e) = emit(cx, (ip_repr, repr)) {
             if let Some(resume) = resume_seq {
                 // Not sent (the timer is still FastRetransmit): the next

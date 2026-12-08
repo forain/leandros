@@ -4382,7 +4382,7 @@ pub fn net_daemon() -> ! {
             if let Some(ref mut s) = *lo {
                 // Out of the stack for the poll (`poll_stack` takes the whole
                 // stack); the stack lock stays held, so nobody sees it gone.
-                if let Some(mut dev) = s.loopback_dev.take() {
+                if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, &mut sigs[LO as usize], LO, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
@@ -4401,7 +4401,7 @@ pub fn net_daemon() -> ! {
         for sid in vif::all_dyn_sids() {
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
-                if let Some(mut dev) = s.loopback_dev.take() {
+                if let Some(mut dev) = take_lo_dev(s) {
                     let (changed, mask) = poll_stack(s, &mut dev, timestamp, &mut sigs[sid as usize], sid, &mut wake_keys);
                     s.loopback_dev = Some(dev);
                     readiness_changed |= changed;
@@ -7243,9 +7243,18 @@ static INLINE_SIGS: spin::Mutex<alloc::vec::Vec<Sig>> = spin::Mutex::new(alloc::
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
 
+/// Take the loopback device out of the stack for a poll, with placed segments allowed
+/// exactly while nothing but smoltcp's own sockets can see lo frames (lane loplace).
+fn take_lo_dev(s: &mut NetStack) -> Option<syngate::LoopDev> {
+    let ok = s.lo_tap.lo_plain();
+    let mut dev = s.loopback_dev.take()?;
+    dev.set_placed_ok(ok);
+    Some(dev)
+}
+
 /// Poll the loopback stack now. The caller holds the stack lock.
 fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
-    let mut dev = s.loopback_dev.take()?;
+    let mut dev = take_lo_dev(s)?;
     let mut keys = sched::WakeKeys::new();
     let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
     let mask = {

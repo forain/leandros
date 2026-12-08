@@ -21,6 +21,10 @@ use super::*;
 /// A device whose received frames can be taken out as an owned buffer.
 pub(crate) trait Frames: smoltcp::phy::Device {
     fn frame<'a>(rx: Self::RxToken<'a>) -> alloc::vec::Vec<u8> where Self: 'a;
+    /// The frame and the placed span it carries (loopback only).
+    fn frame_placed<'a>(rx: Self::RxToken<'a>) -> (alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>) where Self: 'a {
+        (Self::frame(rx), None)
+    }
 }
 
 impl Frames for NicDevice {
@@ -63,30 +67,55 @@ mod frame_pool {
 /// transmitted is received back, in order, Ethernet medium, MTU 65535), with
 /// its frames reachable as owned buffers, so the gate needs no copy.
 pub struct LoopDev {
-    queue: alloc::collections::VecDeque<alloc::vec::Vec<u8>>,
+    queue: alloc::collections::VecDeque<LoFrame>,
+    /// Placed segments allowed (lane loplace): no observer sees lo frames
+    /// (`NetStack::lo_plain`), refreshed by the stack before every poll.
+    placed_ok: bool,
+}
+
+/// A queued loopback frame; `placed` set: its TCP payload is the span in the sender's tx ring.
+pub(crate) struct LoFrame {
+    buf: alloc::vec::Vec<u8>,
+    placed: Option<smoltcp::phy::PlacedSpan>,
 }
 
 impl LoopDev {
-    pub(crate) fn new() -> Self { Self { queue: alloc::collections::VecDeque::new() } }
+    pub(crate) fn new() -> Self { Self { queue: alloc::collections::VecDeque::new(), placed_ok: false } }
     /// Queue a received frame (the local copy of a multicast datagram).
-    pub(crate) fn push(&mut self, f: alloc::vec::Vec<u8>) { self.queue.push_back(f); }
+    pub(crate) fn push(&mut self, f: alloc::vec::Vec<u8>) { self.queue.push_back(LoFrame { buf: f, placed: None }); }
+    /// Allow or forbid placed segments for frames sent from now on; frames already queued
+    /// are copied in by the interface when they are received while this is false.
+    pub(crate) fn set_placed_ok(&mut self, ok: bool) { self.placed_ok = ok; }
+    pub(crate) fn placed_ok(&self) -> bool { self.placed_ok }
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize { self.queue.len() }
 }
 
 pub struct LoopTx<'a> {
-    queue: &'a mut alloc::collections::VecDeque<alloc::vec::Vec<u8>>,
+    queue: &'a mut alloc::collections::VecDeque<LoFrame>,
+    placed_ok: bool,
 }
 
-impl<'a> smoltcp::phy::TxToken for LoopTx<'a> {
-    fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
-        // smoltcp's emit writes the whole frame: no zeroing.
+impl<'a> LoopTx<'a> {
+    fn emit<R, F>(self, len: usize, placed: Option<smoltcp::phy::PlacedSpan>, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        // smoltcp's emit writes the whole frame (a placed segment's payload room stays
+        // unwritten): no zeroing.
         let mut buf = frame_pool::take(len);
         let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
         let r = f(&mut buf);
         if pt != 0 { sched::prof::nadd(14, sched::prof::cyc().wrapping_sub(pt)); }
         sched::prof::nadd(10, 1);
         sched::prof::nadd(11, len as u64);
-        self.queue.push_back(buf);
+        self.queue.push_back(LoFrame { buf, placed });
         r
+    }
+}
+
+impl<'a> smoltcp::phy::TxToken for LoopTx<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R { self.emit(len, None, f) }
+    fn placed_ok(&self) -> bool { self.placed_ok }
+    fn consume_placed<R, F>(self, len: usize, span: smoltcp::phy::PlacedSpan, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        self.emit(len, Some(span), f)
     }
 }
 
@@ -95,11 +124,13 @@ impl smoltcp::phy::Device for LoopDev {
     type TxToken<'a> = LoopTx<'a>;
 
     fn receive(&mut self, _ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let f = self.queue.pop_front()?;
-        Some((GateRx(f), LoopTx { queue: &mut self.queue }))
+        let LoFrame { buf, mut placed } = self.queue.pop_front()?;
+        // An observer appeared after the frame was queued: the interface copies the span in.
+        if let Some(p) = placed.as_mut() { p.materialize = !self.placed_ok; }
+        Some((GateRx(buf, placed), LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok }))
     }
 
-    fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> { Some(LoopTx { queue: &mut self.queue }) }
+    fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> { Some(LoopTx { queue: &mut self.queue, placed_ok: self.placed_ok }) }
 
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();
@@ -113,6 +144,9 @@ impl smoltcp::phy::Device for LoopDev {
 
 impl Frames for LoopDev {
     fn frame<'a>(mut rx: GateRx) -> alloc::vec::Vec<u8> where Self: 'a { core::mem::take(&mut rx.0) }
+    fn frame_placed<'a>(mut rx: GateRx) -> (alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>) where Self: 'a {
+        (core::mem::take(&mut rx.0), rx.1)
+    }
 }
 
 /// Re-polls one stack may take in a daemon pass for held SYNs. A SYN still
@@ -125,7 +159,7 @@ pub(crate) struct SynGate<'d, D: Frames> {
     /// A pure SYN went to smoltcp during the current poll.
     syn_taken: bool,
     /// The SYN held back for the next poll.
-    held: Option<alloc::vec::Vec<u8>>,
+    held: Option<(alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>)>,
 }
 
 impl<'d, D: Frames> SynGate<'d, D> {
@@ -156,7 +190,7 @@ fn pure_syn(f: &[u8]) -> bool {
     flags & 0x16 == 0x02
 }
 
-pub struct GateRx(pub(crate) alloc::vec::Vec<u8>);
+pub struct GateRx(pub(crate) alloc::vec::Vec<u8>, pub(crate) Option<smoltcp::phy::PlacedSpan>);
 
 impl Drop for GateRx {
     fn drop(&mut self) { frame_pool::give(core::mem::take(&mut self.0)); }
@@ -164,6 +198,7 @@ impl Drop for GateRx {
 
 impl smoltcp::phy::RxToken for GateRx {
     fn consume<R, F>(mut self, f: F) -> R where F: FnOnce(&mut [u8]) -> R { f(&mut self.0) }
+    fn placed(&self) -> Option<smoltcp::phy::PlacedSpan> { self.1 }
 }
 
 impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
@@ -175,18 +210,18 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
             if self.syn_taken { return None; }
             let tx = self.dev.transmit(ts)?;
             self.syn_taken = true;
-            return self.held.take().map(|f| (GateRx(f), tx));
+            return self.held.take().map(|(f, p)| (GateRx(f, p), tx));
         }
         let (rx, tx) = self.dev.receive(ts)?;
-        let f = D::frame(rx);
-        if pure_syn(&f) {
+        let (f, p) = D::frame_placed(rx);
+        if p.is_none() && pure_syn(&f) {
             if self.syn_taken {
-                self.held = Some(f);
+                self.held = Some((f, p));
                 return None;
             }
             self.syn_taken = true;
         }
-        Some((GateRx(f), tx))
+        Some((GateRx(f, p), tx))
     }
 
     fn transmit(&mut self, ts: Instant) -> Option<Self::TxToken<'_>> { self.dev.transmit(ts) }
