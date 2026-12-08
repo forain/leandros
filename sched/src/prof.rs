@@ -124,7 +124,7 @@ pub const NN: usize = 16;
 pub static NET_NAMES: [&str; NN] = [
     "stk_lo_acq", "stk_lo_cont", "stk_lo_spin_cyc", "stk_lo_hold_cyc", "tx_copy_cyc", "tx_copy_bytes",
     "rx_copy_cyc", "rx_copy_bytes", "lo_poll_cyc", "lo_poll_n", "lo_frames", "lo_frame_bytes",
-    "wake_keys", "wake_tagged", "n14", "n15",
+    "wake_keys", "wake_tagged", "emit_copy_cyc", "ingress_copy_cyc",
 ];
 pub static NET: [AtomicU64; NN] = [const { AtomicU64::new(0) }; NN];
 #[inline(always)]

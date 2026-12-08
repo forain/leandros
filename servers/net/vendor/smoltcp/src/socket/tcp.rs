@@ -650,6 +650,24 @@ impl Display for Tuple {
     }
 }
 
+/// LeandrOS profiling hooks (lane lolock): `begin` returns a timestamp or 0
+/// when off, `end` adds the elapsed cycles. 0 = unset.
+pub static PROF_BEGIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static PROF_END: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prof_begin() -> u64 {
+    let f = PROF_BEGIN.load(core::sync::atomic::Ordering::Relaxed);
+    if f == 0 { 0 } else { unsafe { core::mem::transmute::<usize, fn() -> u64>(f)() } }
+}
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prof_end(t: u64) {
+    if t == 0 { return; }
+    let f = PROF_END.load(core::sync::atomic::Ordering::Relaxed);
+    if f != 0 { unsafe { core::mem::transmute::<usize, fn(u64)>(f)(t) } }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -2557,7 +2575,9 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
+        let pt = prof_begin();
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+        prof_end(pt);
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {

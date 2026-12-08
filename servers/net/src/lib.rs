@@ -1973,20 +1973,36 @@ pub(crate) fn bump_stack_gen() { STACK_GEN.fetch_add(1, Ordering::AcqRel); }
 #[inline]
 fn stack_for(sid: Sid) -> StackGuard {
     let m = &STACKS[(sid as usize).min(MAX_STACKS - 1)];
-    if sid != LO || !sched::prof::on() { return StackGuard { g: m.lock(), t0: 0 }; }
+    if sid != LO || !sched::prof::on() { return StackGuard { g: lock_backoff(m), t0: 0 }; }
     // Profiled loopback lock (lane lop4prof): spin and hold cycles.
     let t = sched::prof::cyc();
-    let (g, cont) = match m.try_lock() { Some(g) => (g, false), None => (m.lock(), true) };
+    let (g, cont) = match m.try_lock() { Some(g) => (g, false), None => (lock_backoff(m), true) };
     let t1 = sched::prof::cyc();
     sched::prof::nadd(0, 1);
     if cont { sched::prof::nadd(1, 1); sched::prof::nadd(2, t1.wrapping_sub(t)); }
     StackGuard { g, t0: t1 }
 }
 
+/// Take a stack lock: try, then spin with exponential `pause` backoff (cap
+/// ~1k cycles) so the spinners stop hammering the lock word's cache line.
+/// Every round still calls `held::park_poll` first: the kexec park and the
+/// TLB-shootdown ack hooks live there (IRQs may be masked here).
+#[inline]
+fn lock_backoff(m: &'static Mutex<Option<NetStack>>) -> spin::MutexGuard<'static, Option<NetStack>> {
+    if let Some(g) = m.try_lock() { return g; }
+    let mut n = 1u32;
+    loop {
+        spin::held::park_poll();
+        for _ in 0..n { core::hint::spin_loop(); }
+        if n < 8 { n <<= 1; }
+        if let Some(g) = m.try_lock() { return g; }
+    }
+}
+
 /// A stack lock guard; `t0 != 0` only for a profiled `STACKS[LO]` hold.
 struct StackGuard { g: spin::MutexGuard<'static, Option<NetStack>>, t0: u64 }
 impl core::ops::Deref for StackGuard { type Target = Option<NetStack>; #[inline(always)] fn deref(&self) -> &Self::Target { &self.g } }
-impl core::ops::DerefMut for StackGuard { #[inline(always)] fn deref_mut(&mut self) -> &mut Self::Target { &mut self.g } }
+impl core::ops::DerefMut for StackGuard { #[inline(always)] fn deref_mut(&mut self) -> &mut Option<NetStack> { &mut self.g } }
 impl Drop for StackGuard {
     #[inline(always)]
     fn drop(&mut self) { if self.t0 != 0 { sched::prof::nadd(3, sched::prof::cyc().wrapping_sub(self.t0)); } }
@@ -2879,6 +2895,10 @@ fn unix_gc_collect() -> alloc::vec::Vec<XferFd> {
 
 // ── Smoltcp Integration ───────────────────────────────────────────────────────
 
+/// 128-byte aligned (and so padded to whole lines): as the `STACKS` mutex
+/// payload this puts the lock word on a cache line of its own, away from the
+/// hot start of the stack (lane lolock).
+#[repr(align(128))]
 pub struct NetStack {
     pub interface: Interface,
     pub socket_set: SocketSet<'static>,
@@ -3786,6 +3806,10 @@ mod lotap;
 mod sa;
 
 pub fn init() {
+    fn pb() -> u64 { if sched::prof::on() { sched::prof::cyc() } else { 0 } }
+    fn pe(t: u64) { sched::prof::nadd(15, sched::prof::cyc().wrapping_sub(t)); }
+    smoltcp::socket::tcp::PROF_BEGIN.store(pb as fn() -> u64 as usize, Ordering::Relaxed);
+    smoltcp::socket::tcp::PROF_END.store(pe as fn(u64) as usize, Ordering::Relaxed);
     mcast::init();
     sched::register_dump_hook(dump_sockets);
     vfs::set_proc_net_gen(procnet::generate);
