@@ -49,11 +49,32 @@ struct RmapWork {
     off: u64,
 }
 
+/// A block-mapping change of an inode's data fork (BUI): map or unmap one extent, the blocks
+/// themselves are owned and freed by someone else (the free is a separate EFI, a remap moves them to
+/// another file). Finished in the work transactions; the reverse-mapping change it implies is
+/// queued by the work (RUI), as Linux's recovery does when it finishes a BUI.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiWork {
+    pub map: bool,
+    pub ino: u64,
+    pub off: u64,
+    pub e: Extent,
+    pub unw: bool,
+}
+
+/// Test hook: skip the BUD (the crash matrix must catch it: recovery would repeat a finished change).
+pub static BROKEN_NO_BUD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub const LI_BUI_MAP: u32 = 1;
+pub const LI_BUI_UNMAP: u32 = 2;
+pub const BUI_UNWRITTEN: u32 = 1 << 30;
+
 /// The queue of deferred operations of one transaction chain.
 #[derive(Debug, Clone)]
 pub struct Dfops {
     frees: Vec<Extent>,
     rmaps: Vec<RmapWork>,
+    buis: Vec<BuiWork>,
     /// Force the log after the intents' transaction commits (tests: a crash can then fall between
     /// the intents and the work).
     pub force_after_intents: bool,
@@ -65,7 +86,7 @@ pub struct Dfops {
 
 impl Default for Dfops {
     fn default() -> Self {
-        Dfops { frees: Vec::new(), rmaps: Vec::new(), force_after_intents: false, roll_bytes: 65536, batch: 6 }
+        Dfops { frees: Vec::new(), rmaps: Vec::new(), buis: Vec::new(), force_after_intents: false, roll_bytes: 65536, batch: 6 }
     }
 }
 
@@ -79,8 +100,11 @@ impl Dfops {
     pub fn rmap(&mut self, op: RmapOp, e: Extent, owner: u64, off: u64) {
         self.rmaps.push(RmapWork { op, e, owner, off });
     }
+    pub fn bui(&mut self, b: BuiWork) {
+        self.buis.push(b);
+    }
     pub fn is_empty(&self) -> bool {
-        self.frees.is_empty() && self.rmaps.is_empty()
+        self.frees.is_empty() && self.rmaps.is_empty() && self.buis.is_empty()
     }
 }
 
@@ -148,6 +172,59 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(())
     }
 
+    fn log_bui(&mut self, b: &BuiWork) -> u64 {
+        let id = self.xl.new_intent_id();
+        let mut v = hdr(LI_BUI, 1, id);
+        v.extend_from_slice(&b.ino.to_le_bytes());
+        v.extend_from_slice(&self.fsb(&b.e).to_le_bytes());
+        v.extend_from_slice(&b.off.to_le_bytes());
+        v.extend_from_slice(&b.e.len.to_le_bytes());
+        let ty = if b.map { LI_BUI_MAP } else { LI_BUI_UNMAP } | if b.unw { BUI_UNWRITTEN } else { 0 };
+        v.extend_from_slice(&ty.to_le_bytes());
+        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![v]);
+        id
+    }
+
+    fn log_bud(&mut self, id: u64) {
+        if BROKEN_NO_BUD.load(core::sync::atomic::Ordering::Relaxed) {
+            // broken on purpose: the done item of a mapping change is never logged
+            return;
+        }
+        let mut v = Vec::with_capacity(16);
+        v.extend_from_slice(&LI_BUD.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&id.to_le_bytes());
+        self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+    }
+
+    /// Perform one BUI: edit the fork, queue the rmap change.
+    fn bui_one(&mut self, b: &BuiWork, rmaps: &mut Vec<RmapWork>, extra: &mut Vec<Extent>) -> Result<()> {
+        let mut fk = crate::bmap::load(self.xl, self.tp, b.ino)?;
+        let flags = if b.unw { RMAP_UNWRITTEN } else { 0 };
+        let delta;
+        if b.map {
+            fk.insert(crate::bmap::Ext { off: b.off, fsb: self.fsb(&b.e), len: b.e.len, unw: b.unw })?;
+            rmaps.push(RmapWork { op: RmapOp::Map, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) });
+            delta = b.e.len as i64;
+        } else {
+            let gone = fk.cut(b.off, b.e.len as u64);
+            if gone.len() != 1 || gone[0].fsb != self.fsb(&b.e) || gone[0].len != b.e.len || gone[0].unw != b.unw {
+                return Err(LogError::Corrupt("bui: unmap does not match a mapping"));
+            }
+            rmaps.push(RmapWork { op: RmapOp::Unmap, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) });
+            delta = -(b.e.len as i64);
+        }
+        let mut sub = Dfops::new();
+        crate::bmap::store(self, &mut sub, b.ino, &mut fk, delta)?;
+        if !sub.rmaps.is_empty() || !sub.buis.is_empty() {
+            return Err(LogError::Unsupported("bui: unexpected queued work of a fork store"));
+        }
+        // blocks of a tree that shrank: freed by an EFI logged in the same transaction
+        extra.extend(sub.frees);
+        Ok(())
+    }
+
     fn log_rui(&mut self, rmaps: &[RmapWork]) -> u64 {
         let id = self.xl.new_intent_id();
         let r = self.rui_region(LI_RUI, id, rmaps);
@@ -191,24 +268,67 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         rmaps.sort_by_key(|r| (r.e.agno, r.e.agbno));
         // the RUI first: recovery finishes the unfinished intents in log order, and the
         // reverse-mapping change must precede the free-space change (see the module comment)
+        let buis = core::mem::take(&mut d.buis);
+        // the mapping changes come first: their reverse mappings are queued by their work
+        let bui_ids: Vec<(u64, BuiWork)> = buis.iter().map(|b| (self.log_bui(b), *b)).collect();
         let rui = if rmaps.is_empty() { None } else { Some(self.log_rui(&rmaps)) };
         let efi = if frees.is_empty() { None } else { Some(self.log_efi(&frees)) };
         let old = core::mem::replace(self.tp, Txn::null());
         self.xl.trans_commit(old)?;
-        let r = self.work(d, rmaps, frees, rui, efi);
+        let r = self.work(d, bui_ids, rmaps, frees, rui, efi);
         match r {
             Err(LogError::Shutdown(w)) => Err(LogError::Shutdown(w)),
-            Err(_) => Err(self.xl.shutdown("deferred work failed after its intents were committed")),
+            Err(e) => {
+                #[cfg(feature = "dbg")]
+                std::eprintln!("deferred work failed: {:?}", e);
+                let _ = e;
+                Err(self.xl.shutdown("deferred work failed after its intents were committed"))
+            }
             Ok(()) => Ok(()),
         }
     }
 
-    fn work(&mut self, d: &Dfops, mut rmaps: Vec<RmapWork>, mut frees: Vec<Extent>, mut rui: Option<u64>, mut efi: Option<u64>) -> Result<()> {
+    fn work(&mut self, d: &Dfops, buis: Vec<(u64, BuiWork)>, mut rmaps: Vec<RmapWork>, mut frees: Vec<Extent>, mut rui: Option<u64>, mut efi: Option<u64>) -> Result<()> {
         if d.force_after_intents {
             self.xl.log_force()?;
         }
         let n = d.batch.max(1);
         *self.tp = self.xl.trans_alloc(d.roll_bytes)?;
+        if !buis.is_empty() {
+            if rui.is_some() {
+                return Err(LogError::Unsupported("bui: not combined with queued rmap changes"));
+            }
+            // one transaction performs the mapping changes and logs their done items together with
+            // the intents of the reverse-mapping changes they imply
+            let mut nr: Vec<RmapWork> = Vec::new();
+            let mut extra: Vec<Extent> = Vec::new();
+            for (_, b) in &buis {
+                self.bui_one(b, &mut nr, &mut extra)?;
+            }
+            nr.sort_by_key(|r| (r.e.agno, r.e.agbno));
+            // the reverse-mapping change is logged before any free: recovery finishes intents in log order
+            if !nr.is_empty() {
+                rui = Some(self.log_rui(&nr));
+            }
+            if !extra.is_empty() {
+                // one EFI that covers every free of the chain replaces the first one
+                if let Some(old) = efi.take() {
+                    let v = self.ext_region(LI_EFD, old, &frees);
+                    self.xl.log_raw(self.tp, Key::Done(old), alloc::vec![v]);
+                }
+                frees.extend(extra);
+                frees.sort_by_key(|e| (e.agno, e.agbno));
+                efi = Some(self.log_efi(&frees));
+            }
+            for (id, _) in &buis {
+                self.log_bud(*id);
+            }
+            rmaps = nr;
+            if rmaps.is_empty() && frees.is_empty() {
+                return Ok(());
+            }
+            self.roll(false, d.roll_bytes)?;
+        }
         loop {
             let efi_list = frees.clone();
             if !rmaps.is_empty() {

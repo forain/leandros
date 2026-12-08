@@ -2,7 +2,6 @@
 //! transaction assembly. Book: journaling_log.asciidoc, "Log Records" and "Log Operations".
 use crate::*;
 use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
 use xfs_core::sb::Superblock;
 use xfs_core::util::{be32, be64};
@@ -35,6 +34,12 @@ pub const OP_WAS_CONT: u8 = 0x08;
 pub const OP_END: u8 = 0x10;
 pub const OP_UNMOUNT: u8 = 0x20;
 pub const OP_HDR_LEN: usize = 12;
+/// Largest record body and in-core record size a log may declare (XLOG_MAX_RECORD_BSIZE, 256 KiB;
+/// book: log record header, h_size). Anything larger is refused before it is allocated.
+pub const MAX_RECORD_BYTES: u32 = 256 * 1024;
+/// Upper bound on iterations of the head-search repair loop in `locate`: the writer leaves at
+/// most 8 unflushed records, so a real log needs a handful; a hostile one must not spin.
+const MAX_HEAD_REPAIRS: u32 = 1024;
 /// th_magic of a transaction header region, "TRAN", host (little) endian.
 pub const TRANS_MAGIC: u32 = 0x5452_414e;
 
@@ -97,7 +102,7 @@ impl RecHdr {
     }
     /// Data blocks of the record body.
     pub fn data_bb(&self) -> u32 {
-        (self.len + BB as u32 - 1) / BB as u32
+        ((self.len as u64 + BB as u64 - 1) / BB as u64) as u32
     }
     /// Header blocks: the header plus one extended block per further 32 KiB of in-core record
     /// size (h_size), whether or not the record fills them. derived: xfs_logprint -o prints an
@@ -106,7 +111,7 @@ impl RecHdr {
     pub fn hdr_bb(&self) -> u32 {
         let d = self.data_bb();
         let need = 1 + if d > CYCLE_SLOTS as u32 { (d - 1) / CYCLE_SLOTS as u32 } else { 0 };
-        let by_size = (self.size + 32767) / 32768;
+        let by_size = ((self.size as u64 + 32767) / 32768).min(u32::MAX as u64) as u32;
         need.max(by_size).max(1)
     }
 }
@@ -160,7 +165,13 @@ impl<'a, D: BlockDev> Log<'a, D> {
         let agbno = (sb.logstart & ((1u64 << sb.agblklog) - 1)) as u32;
         let start = sb.agb_daddr(agno, agbno);
         let bpb = (sb.blocksize / BB as u32) as u64;
-        Ok(Log { dev, start, blocks: (sb.logblocks as u64 * bpb) as u32, uuid: sb.block_uuid() })
+        let blocks = u32::try_from(sb.logblocks as u64 * bpb).map_err(|_| LogError::Unsupported("log larger than 2 TiB"))?;
+        // the log must lie inside the data device (a hostile superblock must not point past it)
+        let end = start.checked_add(blocks as u64);
+        if end.map_or(true, |e| e > sb.dblocks.saturating_mul(bpb)) {
+            return Err(LogError::Corrupt("log beyond the device"));
+        }
+        Ok(Log { dev, start, blocks, uuid: sb.block_uuid() })
     }
 
     /// Read `n` log blocks starting at `blk`, wrapping at the end of the log.
@@ -191,15 +202,22 @@ impl<'a, D: BlockDev> Log<'a, D> {
         if hdr.version != 2 || hdr.fmt != FMT_LINUX_LE || hdr.uuid != self.uuid {
             return Err(LogError::BadRecord("version/format/uuid"));
         }
+        // Bound every size field before anything is allocated from it (untrusted input).
+        if hdr.len > MAX_RECORD_BYTES || hdr.size > MAX_RECORD_BYTES {
+            return Err(LogError::BadRecord("record size"));
+        }
         let (hb, db) = (hdr.hdr_bb(), hdr.data_bb());
         if hdr.len as usize % 8 != 0 || hb + db > self.blocks {
             return Err(LogError::BadRecord("length"));
         }
-        let mut raw = vec![0u8; (hb + db) as usize * BB];
+        let mut raw = Vec::new();
+        raw.try_reserve_exact((hb + db) as usize * BB).map_err(|_| LogError::NoMemory)?;
+        raw.resize((hb + db) as usize * BB, 0);
         self.read_bb(blk, hb + db, &mut raw)?;
         // CRC: header (328 bytes, crc zeroed) + extended headers (260 bytes each) + data bytes
         // exactly as on disk (cycle words still stamped), h_len of them.
-        let mut cov = Vec::with_capacity(REC_HDR_CRC_LEN + hb as usize * EXT_HDR_CRC_LEN + hdr.len as usize);
+        let mut cov = Vec::new();
+        cov.try_reserve_exact(REC_HDR_CRC_LEN + hb as usize * EXT_HDR_CRC_LEN + hdr.len as usize).map_err(|_| LogError::NoMemory)?;
         cov.extend_from_slice(&raw[..REC_HDR_CRC_LEN]);
         // derived: only the extended headers that carry cycle slots for this record's data are
         // covered, not padding header blocks implied by a larger h_size.
@@ -275,8 +293,16 @@ impl<'a, D: BlockDev> Log<'a, D> {
                 continue;
             }
             if let Ok(r) = self.read_record(b) {
-                found = Some(r);
-                break;
+                // A torn newest write leaves older, intact records of the previous lap right
+                // behind the cycle boundary. Only a record of the newest lap (or one of the lap
+                // before whose tail wraps into it) at the position its own LSN names can be the
+                // last record; a complete record of an older lap is stale data, not the head.
+                let own = Pos { cycle: r.hdr.cycle, blk: r.blk }.lsn() == r.hdr.lsn;
+                let lap = r.hdr.cycle == newest || (r.hdr.cycle.wrapping_add(1) == newest && r.blk + r.total_bb > n);
+                if own && lap {
+                    found = Some(r);
+                    break;
+                }
             }
         }
         let mut last = match found {
@@ -291,7 +317,12 @@ impl<'a, D: BlockDev> Log<'a, D> {
         // newest records are beyond a hole: restart from the nearest valid record before it.
         // Repeat while the chain breaks: the restart point can itself sit behind another lost
         // record (up to 8 records of a checkpoint are unflushed at any time).
+        let mut repairs = 0u32;
         loop {
+            repairs += 1;
+            if repairs > MAX_HEAD_REPAIRS {
+                return Err(LogError::BadRecord("head search does not converge"));
+            }
             let mut cur = last.clone();
             let mut broken = false;
             for _ in 0..8 {
@@ -379,10 +410,23 @@ impl<'a, D: BlockDev> Log<'a, D> {
     /// that verifies.
     pub fn records(&self, loc: &Located) -> Result<Vec<Record>> {
         let mut out = Vec::new();
+        self.for_each_record(loc, |r| {
+            out.try_reserve(1).map_err(|_| LogError::NoMemory)?;
+            out.push(r);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Streaming form of `records`: each verified record is handed to `f` and dropped, so the
+    /// peak memory is one record, not the whole log.
+    pub fn for_each_record<F: FnMut(Record) -> Result<()>>(&self, loc: &Located, mut f: F) -> Result<()> {
         if loc.last.is_none() {
-            return Ok(out);
+            return Ok(());
         }
         let n = self.blocks;
+        let mut count = 0u64;
+        let mut seen = false;
         let mut p = loc.tail;
         let step = |q: Pos| if q.blk + 1 >= n { Pos { cycle: q.cycle + 1, blk: 0 } } else { Pos { cycle: q.cycle, blk: q.blk + 1 } };
         while p != loc.head {
@@ -391,7 +435,7 @@ impl<'a, D: BlockDev> Log<'a, D> {
                 Ok(r) => r,
                 Err(e) => {
                     let ahead = (p.blk + n - loc.head.blk) % n;
-                    if !out.is_empty() || ahead >= TAIL_WINDOW_BB.min(n) {
+                    if seen || ahead >= TAIL_WINDOW_BB.min(n) {
                         return Err(e);
                     }
                     // skip forward to the next record of this lap that verifies (or the head)
@@ -423,15 +467,17 @@ impl<'a, D: BlockDev> Log<'a, D> {
             };
             let end = p.blk + r.total_bb;
             p = if end >= n { Pos { cycle: p.cycle + 1, blk: end - n } } else { Pos { cycle: p.cycle, blk: end } };
-            out.push(r);
-            if out.len() > n as usize {
+            seen = true;
+            count += 1;
+            f(r)?;
+            if count > n as u64 {
                 return Err(LogError::Corrupt("record loop"));
             }
             if p.cycle > loc.head.cycle || (p.cycle == loc.head.cycle && p.blk > loc.head.blk) {
                 return Err(LogError::Corrupt("overshoot head"));
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -503,14 +549,37 @@ struct Build {
     start_lsn: u64,
     regions: Vec<Vec<u8>>,
     cont: Option<Vec<u8>>,
+    /// Bytes this build holds (counted against the assembler's cap).
+    bytes: usize,
 }
 
-/// Assemble committed transactions from records, in commit order. Transactions without a commit
-/// op at the head are dropped. Unmount ops are skipped.
-pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
-    let mut open: BTreeMap<u32, Build> = BTreeMap::new();
-    let mut done = Vec::new();
-    for r in recs {
+/// Fixed charge for an open transaction's bookkeeping.
+const BUILD_COST: usize = 128;
+/// Charge per region (Vec header and allocator slack).
+const REGION_COST: usize = 48;
+
+/// Incremental form of `transactions`: feed records in log order, get committed transactions
+/// back one at a time. Holds only the transactions that are still open, and refuses (instead of
+/// allocating without bound) when those exceed `cap` bytes.
+pub struct TransAsm {
+    open: BTreeMap<u32, Build>,
+    held: usize,
+    cap: usize,
+}
+
+impl TransAsm {
+    pub fn new(cap: usize) -> TransAsm {
+        TransAsm { open: BTreeMap::new(), held: 0, cap }
+    }
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.held = self.held.saturating_add(n);
+        if self.held > self.cap {
+            return Err(LogError::LimitExceeded("open transactions"));
+        }
+        Ok(())
+    }
+    /// Feed one record; `out` receives every transaction it commits.
+    pub fn feed<F: FnMut(Trans) -> Result<()>>(&mut self, r: &Record, mut out: F) -> Result<()> {
         let lsn = r.hdr.lsn;
         for op in ops(&r.data).take(r.hdr.num_logops as usize) {
             let op = op?;
@@ -518,29 +587,52 @@ pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
                 continue;
             }
             if op.flags & OP_START != 0 {
-                open.insert(op.tid, Build { start_lsn: lsn, regions: Vec::new(), cont: None });
+                if let Some(old) = self.open.insert(op.tid, Build { start_lsn: lsn, regions: Vec::new(), cont: None, bytes: BUILD_COST }) {
+                    self.held -= old.bytes;
+                }
+                self.charge(BUILD_COST)?;
                 continue;
             }
             // derived: Linux skips ops of a transaction whose START is before the tail (the tail
             // may fall inside a checkpoint spanning several records; its items are already home).
-            let b = match open.get_mut(&op.tid) {
-                Some(b) => b,
-                None => continue,
-            };
+            if !self.open.contains_key(&op.tid) {
+                continue;
+            }
             if op.flags & OP_COMMIT != 0 {
-                let b = open.remove(&op.tid).unwrap();
-                done.push(finish(op.tid, b, lsn)?);
+                let b = self.open.remove(&op.tid).unwrap();
+                self.held -= b.bytes;
+                out(finish(op.tid, b, lsn)?)?;
                 continue;
             }
             // Regions may be continued into the next record (CONTINUE / WAS_CONT).
+            let add = op.data.len() + REGION_COST;
+            self.charge(add)?;
+            let b = self.open.get_mut(&op.tid).unwrap();
+            b.bytes += add;
             let mut piece = b.cont.take().unwrap_or_default();
+            piece.try_reserve(op.data.len()).map_err(|_| LogError::NoMemory)?;
             piece.extend_from_slice(op.data);
             if op.flags & OP_CONTINUE != 0 {
                 b.cont = Some(piece);
             } else {
+                b.regions.try_reserve(1).map_err(|_| LogError::NoMemory)?;
                 b.regions.push(piece);
             }
         }
+        Ok(())
+    }
+}
+
+/// Assemble committed transactions from records, in commit order. Transactions without a commit
+/// op at the head are dropped. Unmount ops are skipped.
+pub fn transactions(recs: &[Record]) -> Result<Vec<Trans>> {
+    let mut asm = TransAsm::new(usize::MAX);
+    let mut done = Vec::new();
+    for r in recs {
+        asm.feed(r, |t| {
+            done.push(t);
+            Ok(())
+        })?;
     }
     Ok(done)
 }

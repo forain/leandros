@@ -19,7 +19,8 @@
 extern crate alloc;
 extern crate mm;
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -69,26 +70,28 @@ const S_IFLNK: u16 = 0o120000;
 // ── Knobs (kernel command line, parsed by the kernel and passed to `mount_with`) ──────────────
 
 /// Mount knobs. `xfs.mountro=1`: a mount without `-o ro` is downgraded to read-only instead of
-/// refused with EROFS. `xfs.dirty=refuse|norecovery`: a volume whose log is not clean is refused
-/// (default; recovery is not implemented here) or read as it lies on disk, stale and possibly
-/// inconsistent (`norecovery`, also the mount option of that name). `xfs.cache_mb=N`: size of the
+/// refused with EROFS. `xfs.dirty=recover|refuse|norecovery`: a volume whose log is not clean is
+/// recovered into an in-memory overlay (default `recover`: pre-scan, pass 1 and pass 2 of the log
+/// replay; the device is never written), refused (`refuse`), or read as it lies on disk, stale and
+/// possibly inconsistent (`norecovery`, also the mount option of that name). `xfs.cache_mb=N`: size of the
 /// metadata block cache (default 8, 1..=256).
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
     pub mountro: bool,
     pub norecovery: bool,
+    pub refuse_dirty: bool,
     pub cache_mb: u32,
 }
 
 impl Knobs {
-    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, cache_mb: 8 };
+    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8 };
 
     /// Parse the `xfs.*` tokens of a kernel command line.
     pub fn from_cmdline(cmdline: &str) -> Knobs {
         let mut k = Knobs::DEFAULT;
         for t in cmdline.split_ascii_whitespace() {
             if let Some(v) = t.strip_prefix("xfs.mountro=") { k.mountro = v != "0"; }
-            else if let Some(v) = t.strip_prefix("xfs.dirty=") { k.norecovery = v == "norecovery"; }
+            else if let Some(v) = t.strip_prefix("xfs.dirty=") { k.norecovery = v == "norecovery"; k.refuse_dirty = v == "refuse"; }
             else if let Some(v) = t.strip_prefix("xfs.cache_mb=") {
                 if let Ok(n) = v.parse::<u32>() { k.cache_mb = n.clamp(1, 256); }
             }
@@ -115,15 +118,19 @@ struct BlockCache {
 pub struct RoBlk {
     dev: usize,
     cache: Mutex<BlockCache>,
+    /// Sectors changed by the in-memory log replay (empty on a clean volume). Read-only after
+    /// construction; never flushed anywhere.
+    overlay: BTreeMap<u64, Box<[u8; 512]>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
 impl RoBlk {
-    fn new(dev: usize, cache_mb: u32) -> RoBlk {
+    fn new(dev: usize, cache_mb: u32, overlay: BTreeMap<u64, Box<[u8; 512]>>) -> RoBlk {
         let slots = (cache_mb as usize * (1 << 20) / BLOCK).max(16);
         RoBlk {
             dev,
+            overlay,
             cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK] }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -132,6 +139,18 @@ impl RoBlk {
 
     fn raw(&self, byte: u64, buf: &mut [u8]) -> Result<()> {
         if blkdev::raw_read(self.dev, byte, buf) { Ok(()) } else { Err(Error::Io) }
+    }
+
+    /// `raw` with the replayed sectors laid over the device bytes.
+    fn raw_ov(&self, byte: u64, buf: &mut [u8]) -> Result<()> {
+        self.raw(byte, buf)?;
+        if !self.overlay.is_empty() {
+            let first = byte / 512;
+            for (i, c) in buf.chunks_mut(512).enumerate() {
+                if let Some(s) = self.overlay.get(&(first + i as u64)) { c.copy_from_slice(&s[..c.len()]); }
+            }
+        }
+        Ok(())
     }
 
     /// One 4 KiB block through the cache, copied to `out`.
@@ -146,7 +165,7 @@ impl RoBlk {
             }
         }
         let mut tmp = alloc::vec![0u8; BLOCK];
-        self.raw(blk * BLOCK as u64, &mut tmp)?;
+        self.raw_ov(blk * BLOCK as u64, &mut tmp)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
         out.copy_from_slice(&tmp[in_off..in_off + out.len()]);
         let mut c = self.cache.lock();
@@ -165,7 +184,7 @@ impl BlockDev for RoBlk {
             return self.block(byte / BLOCK as u64, in_off, buf);
         }
         // Larger or block-crossing reads (file data, big dir blocks) go straight to the device.
-        self.raw(byte, buf)
+        self.raw_ov(byte, buf)
     }
 }
 
@@ -173,7 +192,8 @@ impl BlockDev for RoBlk {
 impl xfs_log::BlockDev for RoBlk {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> xfs_log::Result<()> {
         // Log records are read in 512-byte multiples straight from the device (no metadata cache).
-        self.raw(daddr * 512, buf).map_err(|_| xfs_log::LogError::Io)
+        let byte = daddr.checked_mul(512).ok_or(xfs_log::LogError::Io)?;
+        self.raw(byte, buf).map_err(|_| xfs_log::LogError::Io)
     }
 }
 
@@ -244,7 +264,7 @@ pub fn mount_with(dev_idx: usize, mount_point: &'static str, read_only: bool, kn
 fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core::result::Result<u32, i32> {
     if MOUNTS.lock().iter().any(|m| m.dev == dev_idx) { return Err(EBUSY); }
     if MOUNTS.lock().len() >= MAX_MOUNTS { return Err(ENOMEM); }
-    let fs = match Fs::open(RoBlk::new(dev_idx, knobs.cache_mb)) {
+    let fs = match Fs::open(RoBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new())) {
         Ok(f) => f,
         Err(e) => { dbg("[XFS] mount refused: superblock/feature gate\n"); return Err(errno_of(e)); }
     };
@@ -252,12 +272,44 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
         dbg("[XFS] mount refused: block size is not 4096\n");
         return Err(EINVAL);
     }
-    match xfs_log::Log::new(fs.dev(), &fs.sb).and_then(|l| l.locate()) {
-        Ok(loc) if loc.is_clean() => {}
-        Ok(_) if knobs.norecovery => dbg("[XFS] dirty log: reading the on-disk state as it lies (norecovery)\n"),
-        Ok(_) => { dbg("[XFS] mount refused: the log is not clean (boot Linux to recover it, or xfs.dirty=norecovery)\n"); return Err(EUCLEAN); }
+    let dirty = match xfs_log::Log::new(fs.dev(), &fs.sb).and_then(|l| l.locate()) {
+        Ok(loc) => !loc.is_clean(),
         Err(_) => { dbg("[XFS] mount refused: the log cannot be read\n"); return Err(EIO); }
-    }
+    };
+    let fs = if dirty && !knobs.norecovery {
+        if knobs.refuse_dirty {
+            dbg("[XFS] mount refused: the log is not clean (xfs.dirty=refuse)\n");
+            return Err(EUCLEAN);
+        }
+        // Pre-scan, pass 1 and pass 2 into memory. Nothing is written: the log is read through the
+        // read-only device and the result lives in the overlay of the final block device handle.
+        let lim = xfs_log::Limits::for_free_memory(mm::buddy::free_pages().saturating_mul(4096));
+        let rec = match xfs_log::recover_with(fs.dev(), &fs.sb, &lim) {
+            Ok(r) => r,
+            Err(_) => { dbg("[XFS] mount refused: the dirty log cannot be replayed (unknown item or damage)\n"); return Err(EUCLEAN); }
+        };
+        // Intents whose effect a tree walk would see (bmap, attr, exchange-range) are finished by
+        // a writable mount only: refuse them rather than show a half-done operation.
+        if rec.pending.iter().any(|p| matches!(p.ty, xfs_log::LI_BUI | xfs_log::LI_ATTRI | xfs_log::LI_XMI)) {
+            dbg("[XFS] mount refused: the log holds unfinished bmap/attr/exchange intents (boot Linux to recover it)\n");
+            return Err(EUCLEAN);
+        }
+        dbg("[XFS] dirty log replayed in memory: ");
+        dbg_dec(rec.stats.transactions as u64);
+        dbg(" transactions, ");
+        dbg_dec(rec.sectors.len() as u64);
+        dbg(" sectors in the overlay, ");
+        dbg_dec(rec.pending.len() as u64);
+        dbg(" metadata-only intents left, device untouched\n");
+        // The superblock itself may be in the overlay: gate and read it again through it.
+        match Fs::open(RoBlk::new(dev_idx, knobs.cache_mb, rec.sectors)) {
+            Ok(f) => f,
+            Err(e) => { dbg("[XFS] mount refused: superblock/feature gate after replay\n"); return Err(errno_of(e)); }
+        }
+    } else {
+        if dirty { dbg("[XFS] dirty log: reading the on-disk state as it lies (norecovery)\n"); }
+        fs
+    };
     let p = port::create(0).ok_or(ENOMEM)?;
     let key_base = (1u64 << 63) | ((NEXT_KEY.fetch_add(1, Ordering::Relaxed) & 0x7fff) << 48);
     let m = Arc::new(XMount {

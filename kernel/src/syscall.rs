@@ -14137,20 +14137,44 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
 /// producers are trusted parks on its tag with no deadline; one without parks
 /// on the broadcast mask with a one-tick deadline — a 100 Hz re-probe, never a
 /// spin.
-fn block_until_ready(nonblock: bool, mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
+fn block_until_ready(nonblock: bool, op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64)) -> isize {
+    block_until_ready_ex(nonblock, false, None, op, hint, None)
+}
+
+/// `block_until_ready` with the three socket-path savings:
+/// `first_done`: the caller already ran `op` once and got EAGAIN, so the first
+/// loop pass does not run it again; `pre`: a `(poll_retag_gen, hint)` pair the
+/// caller read (the generation BEFORE the hint) for the first pass, saving a
+/// second socket-table lookup; `quick`: a cheap "might `op` succeed" check for
+/// the re-check between registering the waker and sleeping. `false` means
+/// certainly not, so the full operation is skipped; `true` runs `op` as
+/// before. The waker is registered before `quick` runs, so a producer that
+/// changes the level after it is seen by the sleep commit (its wake finds us
+/// Blocked), exactly as for the full re-check.
+fn block_until_ready_ex(nonblock: bool, first_done: bool, mut pre: Option<(u64, (sched::PollTag, u64))>,
+                        mut op: impl FnMut() -> isize, hint: impl Fn() -> (sched::PollTag, u64),
+                        quick: Option<&dyn Fn() -> bool>) -> isize {
+    let mut skip = first_done;
     loop {
-        sched::prof::stamp(22);
-        let n = op();
-        sched::prof::stamp(23);
-        if n != -11 || nonblock { return n; }
+        if !skip {
+            sched::prof::stamp(22);
+            let n = op();
+            sched::prof::stamp(23);
+            if n != -11 || nonblock { return n; }
+        }
+        skip = false;
         if interrupted() { return ERESTARTSYS; }
-        let gen0 = sched::poll_retag_gen();
-        let (tag, deadline) = hint();
+        let (gen0, (tag, deadline)) = match pre.take() {
+            Some(p) => p,
+            None => { let g = sched::poll_retag_gen(); (g, hint()) }
+        };
         // Keyed / foreign answers park refined, as poll() on the fd would.
         sched::prof::stamp(1);
         sched::block_on_poll_prepare_tag(deadline, &tag);
         sched::prof::stamp(2);
-        let n = op();
+        sched::prof::stamp(35);
+        let n = match quick { Some(q) if !q() => -11, _ => op() };
+        sched::prof::stamp(36);
         if n != -11 { sched::block_on_poll_cancel(); return n; }
         if interrupted() { sched::block_on_poll_cancel(); return ERESTARTSYS; }
         // The fd's tag moved with its state since `hint` (a socket bound or
@@ -14190,19 +14214,46 @@ const SOCK_TIMED_OUT: isize = -0x1_0000;
 /// signal is ERESTARTSYS, which SA_RESTART restarts. The timeout is looked up
 /// only once the operation has answered EAGAIN, so a call that never waits
 /// pays nothing for it.
-fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, mut op: impl FnMut() -> isize) -> isize {
-    let n = op();
-    if n != -11 || nonblock { return n; }
-    let timeo = net_server::sock_timeo(pid, fd, send);
-    if timeo == 0 { return block_until_ready(false, op, || net_block_hint(pid, fd)); }
+fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, op: impl FnMut() -> isize) -> isize {
+    net_block_timeo_q(pid, fd, nonblock, send, None, false, op)
+}
+
+/// `net_block_timeo` with `quick`, the cheap readiness check of
+/// `block_until_ready_ex`. The socket is resolved once for the timeout and the
+/// park tag, and the first EAGAIN is not retried.
+///
+/// `tried`: the caller's own first attempt already answered EAGAIN (so none
+/// is run here) and the fd's O_NONBLOCK is still unknown: it comes from the
+/// same socket lookup as the timeout and the park tag.
+fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
+                     tried: bool, mut op: impl FnMut() -> isize) -> isize {
+    sched::prof::stamp(32);
+    if !tried {
+        let n = op();
+        sched::prof::stamp(33);
+        if n != -11 || nonblock { return n; }
+    }
+    let g0 = sched::poll_retag_gen();
+    let (nb, timeo, tag, plain) = net_server::block_info(pid, fd, send);
+    let qc = quick.map(|f| move || f(plain));
+    let quick: Option<&dyn Fn() -> bool> = qc.as_ref().map(|c| c as &dyn Fn() -> bool);
+    sched::prof::stamp(34);
+    if tried && nb { return -11; }
+    let (tag, d0) = match tag {
+        Some(t) => (t, u64::MAX),
+        None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
+    };
+    if timeo == 0 {
+        return block_until_ready_ex(false, true, Some((g0, (tag, d0))), op, || net_block_hint(pid, fd), quick);
+    }
     let deadline = sched::monotonic_ns().saturating_add(timeo);
-    let r = block_until_ready(false, || {
+    let r = block_until_ready_ex(false, true, Some((g0, (tag, d0.min(deadline)))), || {
         let n = op();
         if n == -11 && sched::monotonic_ns() >= deadline { SOCK_TIMED_OUT } else { n }
     }, || {
         let (tag, d) = net_block_hint(pid, fd);
         (tag, d.min(deadline))
-    });
+    }, quick);
     match r {
         SOCK_TIMED_OUT => -11,
         ERESTARTSYS => -4,
@@ -14216,7 +14267,12 @@ fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, mut op: impl
 /// MSG_DONTWAIT in `flags` — returns it straight through.
 fn net_blocking_op(pid: u32, sockfd: usize, flags: usize, send: bool, msg: &Message) -> isize {
     const MSG_DONTWAIT: usize = 0x40;
-    net_block_lazy(pid, sockfd, flags & MSG_DONTWAIT != 0, send, || net_reply_val(&net_server::handle(msg, pid)))
+    // The cheap pre-sleep readiness check is only for a plain receive: an
+    // error-queue read (MSG_ERRQUEUE) is ready without a queued datagram.
+    const MSG_ERRQUEUE: usize = 0x2000;
+    let quick = |plain: net_server::Plain| net_server::udp_recv_maybe_ready(plain);
+    let q: Option<&dyn Fn(net_server::Plain) -> bool> = if send || flags & MSG_ERRQUEUE != 0 { None } else { Some(&quick) };
+    net_block_lazy_q(pid, sockfd, flags & MSG_DONTWAIT != 0, send, q, || net_reply_val(&net_server::handle(msg, pid)))
 }
 
 /// `net_block_timeo` that asks for the fd's O_NONBLOCK (a whole NET_GETFL
@@ -14224,10 +14280,15 @@ fn net_blocking_op(pid: u32, sockfd: usize, flags: usize, send: bool, msg: &Mess
 /// attempt would block: an op that completes at once never needs it (lane
 /// ipcfast: one GETFL per send/recv was a third of a 64 B round trip's
 /// lock traffic). `dontwait`: MSG_DONTWAIT or the like, known up front.
-fn net_block_lazy(pid: u32, fd: usize, dontwait: bool, send: bool, mut op: impl FnMut() -> isize) -> isize {
+fn net_block_lazy(pid: u32, fd: usize, dontwait: bool, send: bool, op: impl FnMut() -> isize) -> isize {
+    net_block_lazy_q(pid, fd, dontwait, send, None, op)
+}
+
+fn net_block_lazy_q(pid: u32, fd: usize, dontwait: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
+                    mut op: impl FnMut() -> isize) -> isize {
     let n = op();
-    if n != -11 || dontwait || net_fd_nonblock(pid, fd) { return n; }
-    net_block_timeo(pid, fd, false, send, op)
+    if n != -11 || dontwait { return n; }
+    net_block_timeo_q(pid, fd, false, send, quick, true, op)
 }
 
 /// M4/M5 unix-socket exchange trace. Prints one line per connect/accept and

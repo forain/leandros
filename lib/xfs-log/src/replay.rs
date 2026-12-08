@@ -9,8 +9,7 @@ use crate::items::*;
 use crate::log::*;
 use crate::*;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::vec;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use xfs_core::ag::*;
 use xfs_core::btree::*;
@@ -95,77 +94,182 @@ impl Recovered {
 /// into replayed inodes tells which; see `tests/xfs/logrd-test.sh`.
 pub const USE_COMMIT_LSN: bool = false;
 
+/// Bounds on what one recovery may allocate and do. A log is untrusted input: a hostile one is
+/// refused with `LimitExceeded` instead of exhausting the heap or spinning in the mount path.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Bytes held by transactions that are still open while the log streams by.
+    pub txn_bytes: usize,
+    /// Bytes held by the replay itself: overlay sectors, cancel table, pending intents.
+    pub replay_bytes: usize,
+    /// Work units (sectors or items touched) the replay may perform.
+    pub work: u64,
+}
+impl Limits {
+    /// Bounds sized from the memory the host has free (bytes): a quarter of it for the replay, a
+    /// sixteenth for open transactions, never above the defaults (1 GiB / 256 MiB) and never below
+    /// a floor (32 MiB / 8 MiB) that still holds the metadata of any log Linux writes for a
+    /// filesystem of that scale. A log needing more is refused (mount EUCLEAN), not an OOM.
+    pub fn for_free_memory(free_bytes: usize) -> Limits {
+        let d = Limits::default();
+        Limits {
+            txn_bytes: (free_bytes / 16).clamp(8 << 20, d.txn_bytes),
+            replay_bytes: (free_bytes / 4).clamp(32 << 20, d.replay_bytes),
+            work: d.work,
+        }
+    }
+}
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { txn_bytes: 256 << 20, replay_bytes: 1 << 30, work: 1 << 27 }
+    }
+}
+
+/// Heap cost charged per overlay sector (the 512 bytes, the Box and the map node).
+const SECTOR_COST: usize = 640;
+/// Heap cost charged per distinct cancel record.
+const CANCEL_COST: usize = 96;
+/// Heap cost charged per pending intent besides its regions.
+const PENDING_COST: usize = 160;
+
+/// Open buffer cancellations: (blkno, len) -> count, ordered by blkno so a covering lookup is a
+/// bounded range query (a buffer is at most MAX_BUF_BB blocks long).
+#[derive(Default)]
+struct CancelTab {
+    m: BTreeMap<u64, BTreeMap<u32, u32>>,
+}
+impl CancelTab {
+    fn add(&mut self, b: u64, l: u32) -> bool {
+        let c = self.m.entry(b).or_default().entry(l).or_insert(0);
+        *c += 1;
+        *c == 1
+    }
+    fn close(&mut self, b: u64, l: u32) {
+        if let Some(inner) = self.m.get_mut(&b) {
+            if let Some(c) = inner.get_mut(&l) {
+                *c -= 1;
+                if *c == 0 {
+                    inner.remove(&l);
+                }
+            }
+            if inner.is_empty() {
+                self.m.remove(&b);
+            }
+        }
+    }
+    fn exact(&self, b: u64, l: u32) -> bool {
+        self.m.get(&b).map_or(false, |i| i.contains_key(&l))
+    }
+    /// Some open cancel covers sector `sec`.
+    fn covers(&self, sec: u64) -> bool {
+        let lo = sec.saturating_sub(MAX_BUF_BB as u64 - 1);
+        self.m.range(lo..=sec).any(|(b, i)| i.keys().next_back().map_or(false, |l| sec - *b < *l as u64))
+    }
+    /// Some open cancel covers a sector in [start, start+n).
+    fn covers_any(&self, start: u64, n: u64) -> bool {
+        self.covers(start) || self.m.range(start.saturating_add(1)..start.saturating_add(n)).next().is_some()
+    }
+    fn is_empty(&self) -> bool {
+        self.m.is_empty()
+    }
+}
+
+/// Intents without a done item yet, in log order, with O(log n) matching.
+#[derive(Default)]
+struct PendingSet {
+    seq: u64,
+    by_seq: BTreeMap<u64, Pending>,
+    idx: BTreeMap<(u16, u64), VecDeque<u64>>,
+}
+impl PendingSet {
+    fn add(&mut self, p: Pending) {
+        let s = self.seq;
+        self.seq += 1;
+        self.idx.entry((p.ty, p.id)).or_default().push_back(s);
+        self.by_seq.insert(s, p);
+    }
+    /// Remove the oldest pending intent of this type and id; returns the bytes it held.
+    fn done(&mut self, ty: u16, id: u64) -> usize {
+        let Some(q) = self.idx.get_mut(&(ty, id)) else { return 0 };
+        let s = q.pop_front();
+        if q.is_empty() {
+            self.idx.remove(&(ty, id));
+        }
+        s.and_then(|s| self.by_seq.remove(&s)).map_or(0, |p| pending_cost(&p))
+    }
+}
+fn pending_cost(p: &Pending) -> usize {
+    PENDING_COST + p.regions.iter().map(|r| r.len() + 48).sum::<usize>()
+}
+
 struct Ctx<'a, D: BlockDev> {
     dev: &'a D,
     sb: &'a Superblock,
+    lim: Limits,
+    /// Sectors of the data device (log items outside it are refused).
+    dev_sectors: u64,
     ov: BTreeMap<u64, Box<[u8; BB]>>,
-    cancel: BTreeMap<(u64, u32), u32>,
+    cancel: CancelTab,
+    pend: PendingSet,
+    /// Bytes charged against `lim.replay_bytes`.
+    mem: usize,
+    work: u64,
     stats: Stats,
 }
 
 /// Replay the log of `dev` (a whole XFS image or device, read only) in memory.
 pub fn recover<D: BlockDev>(dev: &D, sb: &Superblock) -> Result<Recovered> {
+    recover_with(dev, sb, &Limits::default())
+}
+
+/// `recover` with explicit bounds. The log is streamed twice (pass 1 collects buffer cancels,
+/// pass 2 replays): only the open transactions, the overlay and the pending intents are held,
+/// never the whole log.
+pub fn recover_with<D: BlockDev>(dev: &D, sb: &Superblock, lim: &Limits) -> Result<Recovered> {
     let log = Log::new(dev, sb)?;
     let loc = log.locate()?;
-    let mut ctx = Ctx { dev, sb, ov: BTreeMap::new(), cancel: BTreeMap::new(), stats: Stats::default() };
-    let mut pending: Vec<Pending> = Vec::new();
+    let bpb = (sb.blocksize / BB as u32) as u64;
+    let mut ctx = Ctx {
+        dev,
+        sb,
+        lim: *lim,
+        dev_sectors: sb.dblocks.saturating_mul(bpb),
+        ov: BTreeMap::new(),
+        cancel: CancelTab::default(),
+        pend: PendingSet::default(),
+        mem: 0,
+        work: 0,
+        stats: Stats::default(),
+    };
     if !loc.is_clean() {
-        let recs = log.records(&loc)?;
-        ctx.stats.records = recs.len() as u32;
-        ctx.stats.ext_records = recs.iter().filter(|r| r.hdr.hdr_bb() > 1).count() as u32;
-        let trans = transactions(&recs)?;
-        ctx.stats.transactions = trans.len() as u32;
-        let mut parsed = Vec::with_capacity(trans.len());
-        for t in &trans {
-            parsed.push(parse_items(&t.regions)?);
-        }
         // Pass 1: remember cancelled buffers.
-        for items in &parsed {
-            for it in items {
-                if let Item::Buf(b) = it {
-                    if b.flags & BLF_CANCEL != 0 {
-                        *ctx.cancel.entry((b.blkno, b.len)).or_insert(0) += 1;
-                    }
-                }
+        let mut asm = TransAsm::new(lim.txn_bytes);
+        let (mut nrec, mut next, mut ntrans) = (0u32, 0u32, 0u32);
+        log.for_each_record(&loc, |r| {
+            nrec = nrec.saturating_add(1);
+            if r.hdr.hdr_bb() > 1 {
+                next = next.saturating_add(1);
             }
-        }
-        // Pass 2.
-        for (t, items) in trans.iter().zip(parsed.iter()) {
-            let lsn = if USE_COMMIT_LSN { t.commit_lsn } else { t.start_lsn };
-            let mut order: Vec<&Item> = items.iter().collect();
-            // derived: within one checkpoint the cancel records are applied last (a chunk created
-            // and freed in the same checkpoint must not replay), after inode buffers, inode chunk
-            // creation, other buffers, inode items, intents.
-            order.sort_by_key(|i| match i {
-                Item::Buf(b) if b.flags & BLF_CANCEL != 0 => 9,
-                Item::Buf(b) if b.flags & BLF_INODE_BUF != 0 => 1,
-                Item::Icreate(_) => 2,
-                Item::Buf(_) => 3,
-                Item::Inode(_) => 4,
-                _ => 5,
-            });
-            ctx.stats.items += items.len() as u32;
-            for i in items {
-                *ctx.stats.types.entry(i.ty()).or_insert(0) += 1;
-            }
-            for it in order {
-                match it {
-                    Item::Buf(b) => ctx.replay_buf(b, lsn)?,
-                    Item::Inode(i) => ctx.replay_inode(i, lsn)?,
-                    Item::Icreate(c) => ctx.replay_icreate(c, lsn)?,
-                    Item::Intent { ty, id, regions } => {
-                        pending.push(Pending { ty: *ty, id: *id, tid: t.tid, lsn, regions: regions.clone() })
-                    }
-                    Item::Done { ty, id } => {
-                        let want = *ty - 1; // each done item type is its intent's type + 1
-                        if let Some(p) = pending.iter().position(|p| p.id == *id && p.ty == want) {
-                            pending.remove(p);
+            asm.feed(&r, |t| {
+                ntrans = ntrans.saturating_add(1);
+                for it in parse_items(&t.regions)? {
+                    if let Item::Buf(b) = it {
+                        if b.flags & BLF_CANCEL != 0 {
+                            ctx.cancel_add(b.blkno, b.len)?;
                         }
                     }
                 }
-            }
-        }
+                Ok(())
+            })
+        })?;
+        ctx.stats.records = nrec;
+        ctx.stats.ext_records = next;
+        ctx.stats.transactions = ntrans;
+        // Pass 2.
+        let mut asm = TransAsm::new(lim.txn_bytes);
+        log.for_each_record(&loc, |r| asm.feed(&r, |t| ctx.apply(&t)))?;
     }
+    let pending: Vec<Pending> = core::mem::take(&mut ctx.pend.by_seq).into_values().collect();
     Ok(Recovered {
         head: loc.head,
         tail: loc.tail,
@@ -229,8 +333,32 @@ pub fn crc_off(b: &[u8]) -> Option<usize> {
 }
 
 impl<'a, D: BlockDev> Ctx<'a, D> {
+    fn charge_mem(&mut self, n: usize) -> Result<()> {
+        self.mem = self.mem.saturating_add(n);
+        if self.mem > self.lim.replay_bytes {
+            return Err(LogError::LimitExceeded("replay memory"));
+        }
+        Ok(())
+    }
+    fn charge_work(&mut self, n: u64) -> Result<()> {
+        self.work = self.work.saturating_add(n);
+        if self.work > self.lim.work {
+            return Err(LogError::LimitExceeded("replay work"));
+        }
+        Ok(())
+    }
+    /// The block range [daddr, daddr + nbb) lies inside the data device.
+    fn in_dev(&self, daddr: u64, nbb: u64) -> bool {
+        daddr.checked_add(nbb).map_or(false, |e| e <= self.dev_sectors)
+    }
+
     fn read(&self, daddr: u64, nbb: u32) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; nbb as usize * BB];
+        if !self.in_dev(daddr, nbb as u64) {
+            return Err(LogError::Corrupt("buffer beyond the device"));
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(nbb as usize * BB).map_err(|_| LogError::NoMemory)?;
+        v.resize(nbb as usize * BB, 0);
         self.dev.read(daddr, &mut v)?;
         for (i, c) in v.chunks_mut(BB).enumerate() {
             if let Some(s) = self.ov.get(&(daddr + i as u64)) {
@@ -239,17 +367,33 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         }
         Ok(v)
     }
-    fn write(&mut self, daddr: u64, data: &[u8]) {
+    fn write(&mut self, daddr: u64, data: &[u8]) -> Result<()> {
         for (i, c) in data.chunks(BB).enumerate() {
+            let k = daddr + i as u64;
+            if let Some(s) = self.ov.get_mut(&k) {
+                s.fill(0);
+                s[..c.len()].copy_from_slice(c);
+                continue;
+            }
+            self.charge_mem(SECTOR_COST)?;
             let mut s = Box::new([0u8; BB]);
             s[..c.len()].copy_from_slice(c);
-            self.ov.insert(daddr + i as u64, s);
+            self.ov.insert(k, s);
         }
+        Ok(())
+    }
+
+    fn cancel_add(&mut self, blkno: u64, len: u32) -> Result<()> {
+        self.charge_work(1)?;
+        if self.cancel.add(blkno, len) {
+            self.charge_mem(CANCEL_COST)?;
+        }
+        Ok(())
     }
 
     /// True when a still-open cancel record covers this buffer (replay of it must be skipped).
     fn cancelled(&self, blkno: u64, len: u32) -> bool {
-        self.cancel.get(&(blkno, len)).map_or(false, |c| *c > 0)
+        self.cancel.exact(blkno, len)
     }
 
     /// True when any open cancel record covers sector `sec`. Inode items and inode chunk creation
@@ -257,19 +401,60 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
     /// those two check sector coverage rather than an exact (blkno, len) match. derived: logs
     /// show 32-block cancels for the two clusters of a chunk whose ICREATE spans 64 blocks.
     fn sector_cancelled(&self, sec: u64) -> bool {
-        self.cancel.iter().any(|((b, l), c)| *c > 0 && sec >= *b && sec < *b + *l as u64)
+        self.cancel.covers(sec)
+    }
+
+    /// Replay one committed transaction (pass 2).
+    fn apply(&mut self, t: &Trans) -> Result<()> {
+        let items = parse_items(&t.regions)?;
+        let lsn = if USE_COMMIT_LSN { t.commit_lsn } else { t.start_lsn };
+        let mut order: Vec<&Item> = items.iter().collect();
+        // derived: within one checkpoint the cancel records are applied last (a chunk created
+        // and freed in the same checkpoint must not replay), after inode buffers, inode chunk
+        // creation, other buffers, inode items, intents.
+        order.sort_by_key(|i| match i {
+            Item::Buf(b) if b.flags & BLF_CANCEL != 0 => 9,
+            Item::Icreate(_) => 1,
+            Item::Buf(b) if b.flags & BLF_INODE_BUF == 0 => 2,
+            Item::Inode(_) => 3,
+            // derived (trace of Linux's recovery of our logs): inode buffers, which only carry
+            // unlinked pointers, come after the inode items
+            Item::Buf(_) => 4,
+            _ => 5,
+        });
+        self.stats.items = self.stats.items.saturating_add(items.len() as u32);
+        for i in &items {
+            let c = self.stats.types.entry(i.ty()).or_insert(0);
+            *c = c.saturating_add(1);
+        }
+        for it in order {
+            match it {
+                Item::Buf(b) => self.replay_buf(b, lsn)?,
+                Item::Inode(i) => self.replay_inode(i, lsn)?,
+                Item::Icreate(c) => self.replay_icreate(c, lsn)?,
+                Item::Intent { ty, id, regions } => {
+                    self.charge_work(1)?;
+                    let p = Pending { ty: *ty, id: *id, tid: t.tid, lsn, regions: regions.clone() };
+                    self.charge_mem(pending_cost(&p))?;
+                    self.pend.add(p);
+                }
+                Item::Done { ty, id } => {
+                    self.charge_work(1)?;
+                    // each done item type is its intent's type + 1
+                    let freed = self.pend.done(ty.wrapping_sub(1), *id);
+                    self.mem = self.mem.saturating_sub(freed);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn replay_buf(&mut self, b: &BufItem, lsn: u64) -> Result<()> {
         self.stats.bufs += 1;
+        self.charge_work(1 + b.len as u64)?;
         if b.flags & BLF_CANCEL != 0 {
             // Reaching the cancel record in pass 2 closes one cancellation.
-            if let Some(c) = self.cancel.get_mut(&(b.blkno, b.len)) {
-                *c -= 1;
-                if *c == 0 {
-                    self.cancel.remove(&(b.blkno, b.len));
-                }
-            }
+            self.cancel.close(b.blkno, b.len);
             return Ok(());
         }
         if self.cancelled(b.blkno, b.len) {
@@ -282,7 +467,10 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         let mut buf = self.read(b.blkno, b.len)?;
         if b.flags & BLF_INODE_BUF == 0 {
             if let Some(bl) = block_lsn(&buf) {
-                if bl >= lsn {
+                // derived: a block whose LSN field is all ones (remote attribute value blocks are
+                // written outside the log and carry no LSN) never wins the comparison: Linux replays
+                // over it (xd2-1: a leaf block replayed over a stale remote-value block).
+                if bl != u64::MAX && bl >= lsn {
                     self.stats.bufs_skipped_lsn += 1;
                     return Ok(());
                 }
@@ -303,15 +491,28 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
                 i += 1;
             }
         }
-        for (off, d) in runs.iter().zip(b.data.iter()) {
-            if off + d.len() > buf.len() {
-                return Err(LogError::Corrupt("buf region beyond buffer"));
+        if b.flags & BLF_INODE_BUF != 0 {
+            // an inode buffer item carries unlinked pointers: only the pointer field of each
+            // inode inside a logged run is taken over (derived: Linux's replay)
+            let isz = self.sb.inodesize as usize;
+            for k in 0..buf.len() / isz {
+                let o = k * isz + 96;
+                for (off, d) in runs.iter().zip(b.data.iter()) {
+                    if o >= *off && o + 4 <= off + d.len() {
+                        buf[o..o + 4].copy_from_slice(&d[o - off..o - off + 4]);
+                    }
+                }
             }
-            buf[*off..*off + d.len()].copy_from_slice(d);
+        } else {
+            for (off, d) in runs.iter().zip(b.data.iter()) {
+                if off.checked_add(d.len()).map_or(true, |e| e > buf.len()) {
+                    return Err(LogError::Corrupt("buf region beyond buffer"));
+                }
+                buf[*off..*off + d.len()].copy_from_slice(d);
+            }
         }
         self.finish_buf(&mut buf, b.flags & BLF_INODE_BUF != 0, lsn);
-        self.write(b.blkno, &buf);
-        Ok(())
+        self.write(b.blkno, &buf)
     }
 
     /// Recompute the CRC of the block types we know (Linux's write verifiers do this when the
@@ -336,22 +537,38 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
     }
 
     fn replay_icreate(&mut self, c: &Icreate, lsn: u64) -> Result<()> {
+        let _ = lsn;
         self.stats.icreates += 1;
         let sb = self.sb;
+        // Every field comes from the log: validate against the superblock geometry in u64 (a
+        // u32 product wraps) before anything is sized from it.
+        let isz64 = sb.inodesize as u64;
+        let bytes = c.length as u64 * sb.blocksize as u64;
+        if c.isize as u64 != isz64
+            || c.count == 0
+            || c.count > 64
+            || c.length == 0
+            || c.count as u64 * isz64 != bytes
+            || c.ag >= sb.agcount
+            || c.agbno as u64 + c.length as u64 > sb.agblocks as u64
+        {
+            return Err(LogError::Corrupt("icreate geometry"));
+        }
         let bpb = sb.blocksize / BB as u32;
         let daddr = sb.agb_daddr(c.ag, c.agbno);
         let nbb = c.length * bpb;
-        if c.isize != sb.inodesize as u32 || c.count * c.isize != c.length * sb.blocksize {
-            return Err(LogError::Corrupt("icreate geometry"));
-        }
+        self.charge_work(nbb as u64)?;
+        let agino0 = (c.agbno as u64)
+            .checked_mul(sb.inopblock as u64)
+            .filter(|v| v + c.count as u64 <= u32::MAX as u64)
+            .ok_or(LogError::Corrupt("icreate inode number"))? as u32;
         let mut buf = self.read(daddr, nbb)?;
-        let orig = buf.clone();
+        let any_cancel = !self.cancel.is_empty() && self.cancel.covers_any(daddr, nbb as u64);
+        let orig = if any_cancel { Some(buf.clone()) } else { None };
         let isz = c.isize as usize;
-        // Do not zero inodes that already carry a newer LSN (guard against a stale ICREATE).
-        if be16(&buf, 0) == DINODE_MAGIC && be64(&buf, 112) >= lsn {
-            return Ok(());
-        }
-        let agino0 = c.agbno * sb.inopblock as u32;
+        // No LSN guard: an ICREATE at or after the tail is followed in the log by every later
+        // change of its inodes, and a torn home write of the cluster may carry newer inodes next
+        // to uninitialised ones (found by the inode crash matrix; Linux re-initialises as well).
         for (k, ino) in buf.chunks_mut(isz).enumerate() {
             ino.fill(0);
             ino[0..2].copy_from_slice(&DINODE_MAGIC.to_be_bytes());
@@ -364,13 +581,14 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             update_cksum(ino, DINODE_CRC_OFF);
         }
         // Sectors of cancelled cluster buffers keep what is on disk.
-        for i in 0..nbb as usize {
-            if self.sector_cancelled(daddr + i as u64) {
-                buf[i * BB..(i + 1) * BB].copy_from_slice(&orig[i * BB..(i + 1) * BB]);
+        if let Some(orig) = orig {
+            for i in 0..nbb as usize {
+                if self.sector_cancelled(daddr + i as u64) {
+                    buf[i * BB..(i + 1) * BB].copy_from_slice(&orig[i * BB..(i + 1) * BB]);
+                }
             }
         }
-        self.write(daddr, &buf);
-        Ok(())
+        self.write(daddr, &buf)
     }
 
     fn replay_inode(&mut self, it: &InodeItem, lsn: u64) -> Result<()> {
@@ -380,14 +598,20 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         }
         let sb = self.sb;
         let isz = sb.inodesize as usize;
-        if self.sector_cancelled(it.blkno + (it.boff as u64) / BB as u64) {
+        if isz < DINODE_CORE_SIZE + 16 {
+            return Err(LogError::Corrupt("inode size"));
+        }
+        // ilf_len is the inode cluster buffer in basic blocks: bounded by the largest buffer and
+        // it must hold the inode at ilf_boffset.
+        if it.len == 0 || it.len > MAX_BUF_BB || (it.boff as u64) + isz as u64 > it.len as u64 * BB as u64 {
+            return Err(LogError::Corrupt("inode buffer length"));
+        }
+        self.charge_work(1 + it.len as u64)?;
+        if self.sector_cancelled(it.blkno.saturating_add((it.boff as u64) / BB as u64)) {
             return Ok(());
         }
         let mut buf = self.read(it.blkno, it.len)?;
         let off = it.boff as usize;
-        if off + isz > buf.len() {
-            return Err(LogError::Corrupt("inode offset"));
-        }
         {
             let d = &buf[off..off + isz];
             if be16(d, 0) != DINODE_MAGIC {
@@ -407,18 +631,33 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             }
             log_core_to_disk(core, &mut dip[..DINODE_CORE_SIZE], lsn);
         }
+        // forkoff comes from the (logged or on-disk) core: the attribute fork starts there, so it
+        // must lie inside the inode, or every fork copy below would run off the buffer.
         let forkoff = dip[82] as usize;
         let dfork_end = if forkoff != 0 { DINODE_CORE_SIZE + forkoff * 8 } else { isz };
+        if dfork_end > isz {
+            return Err(LogError::Corrupt("data fork offset"));
+        }
         if it.fields & (ILOG_DDATA | ILOG_DEXT | ILOG_DBROOT) != 0 {
             let r = ri.next().ok_or(LogError::Corrupt("data fork region"))?;
-            if DINODE_CORE_SIZE + r.len() > dfork_end {
+            if it.fields & ILOG_DBROOT == 0 && DINODE_CORE_SIZE + r.len() > dfork_end {
                 return Err(LogError::Corrupt("data fork too big"));
             }
-            dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + r.len()].copy_from_slice(r);
+            if it.fields & ILOG_DBROOT != 0 {
+                bmbt_root_to_disk(r, &mut dip[DINODE_CORE_SIZE..dfork_end])?;
+            } else {
+                dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + r.len()].copy_from_slice(r);
+            }
         } else if it.fields & ILOG_DEV != 0 {
+            if DINODE_CORE_SIZE + 4 > dfork_end {
+                return Err(LogError::Corrupt("device number area"));
+            }
             let dev = rd32(&it.rdev_or_uuid, 0);
             dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 4].copy_from_slice(&dev.to_be_bytes());
         } else if it.fields & ILOG_UUID != 0 {
+            if DINODE_CORE_SIZE + 16 > dfork_end {
+                return Err(LogError::Corrupt("uuid area"));
+            }
             dip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + 16].copy_from_slice(&it.rdev_or_uuid);
         }
         if it.fields & (ILOG_ADATA | ILOG_AEXT | ILOG_ABROOT) != 0 {
@@ -426,16 +665,41 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             if forkoff == 0 {
                 return Err(LogError::Corrupt("attr fork logged without forkoff"));
             }
-            let s = DINODE_CORE_SIZE + forkoff * 8;
-            if s + r.len() > isz {
-                return Err(LogError::Corrupt("attr fork too big"));
+            let s = dfork_end;
+            if it.fields & ILOG_ABROOT != 0 {
+                bmbt_root_to_disk(r, &mut dip[s..isz])?;
+            } else {
+                if s + r.len() > isz {
+                    return Err(LogError::Corrupt("attr fork too big"));
+                }
+                dip[s..s + r.len()].copy_from_slice(r);
             }
-            dip[s..s + r.len()].copy_from_slice(r);
         }
         update_cksum(dip, DINODE_CRC_OFF);
-        self.write(it.blkno, &buf);
-        Ok(())
+        self.write(it.blkno, &buf)
     }
+}
+
+/// Convert a logged in-core bmap btree root (72 byte long header, then the keys, then the
+/// pointers, spaced for the logged region's own record capacity) into the inode fork's root
+/// layout (4 byte header, keys, pointers spaced for the fork's record capacity). `fk` is the whole
+/// fork area. Used for the data fork and for the attribute fork alike.
+fn bmbt_root_to_disk(r: &[u8], fk: &mut [u8]) -> Result<()> {
+    if r.len() < 72 || fk.len() < 4 {
+        return Err(LogError::Corrupt("bmbt root region"));
+    }
+    let nr = u16::from_be_bytes([r[6], r[7]]) as usize;
+    let maxr_disk = (fk.len() - 4) / 16;
+    let maxr_log = (r.len() - 72) / 16;
+    if nr > maxr_disk || nr > maxr_log {
+        return Err(LogError::Corrupt("bmbt root record count"));
+    }
+    fk.fill(0);
+    fk[0..4].copy_from_slice(&r[4..8]);
+    fk[4..4 + nr * 8].copy_from_slice(&r[72..72 + nr * 8]);
+    let (pd, pl) = (4 + maxr_disk * 8, 72 + maxr_log * 8);
+    fk[pd..pd + nr * 8].copy_from_slice(&r[pl..pl + nr * 8]);
+    Ok(())
 }
 
 /// Convert a logged inode core (host = little endian) to the on-disk big-endian core. derived:
