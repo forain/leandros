@@ -2939,6 +2939,12 @@ impl AddressSpace {
         // either sees this pin (and copies for the child) or ran first (and
         // the write prefault below re-checks the mapping).
         let _cow_guard = crate::cow::COW_LOCK.lock();
+        // An eager (contiguous buddy block) VMA frees its frames whole at
+        // munmap/exit, never looking at pins: convert it to per-page frames,
+        // whose release goes through the reference counts.
+        if let Some(r) = self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
+            r.make_lazy();
+        }
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
         crate::pageref::pin(phys);
         Some(phys)
