@@ -2879,6 +2879,9 @@ pub struct NetStack {
     /// tick after which it is dropped regardless. `reap_orphans` removes
     /// them once smoltcp reaches Closed or TimeWait.
     pub orphans: alloc::vec::Vec<(SocketHandle, u64)>,
+    /// Sockets freed by their owner while pinned by a ring reservation:
+    /// aborted and kept until the pin drops (see `sockfree`).
+    pub pinned_dead: alloc::vec::Vec<SocketHandle>,
     /// One datagram per ICMP socket that a MSG_PEEK (or FIONREAD) took out of
     /// smoltcp, which has no peek for `icmp::Socket`. Every read, poll and
     /// FIONREAD of that socket consults it first; a non-peek read hands it
@@ -2935,6 +2938,8 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.txresv") { TXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.rxresv") { RXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.cadence_us") { NET_CADENCE_NS.store(v.clamp(50, 100_000) * 1000, Ordering::Relaxed); }
 }
 const TCP_RX_BUF_SMALL: usize = 256 * 1024;
@@ -2960,6 +2965,14 @@ fn alloc_net_buf(want: usize, min: usize) -> alloc::vec::Vec<u8> {
 }
 
 /// A new TCP socket for `set`, with buffers sized as above.
+impl NetStack {
+    /// Free a socket: now, or once its last ring reservation commits when it
+    /// is pinned. The only way to remove one (see `sockfree`).
+    pub fn remove_socket(&mut self, h: SocketHandle) {
+        sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
+    }
+}
+
 fn new_tcp_socket(set: &SocketSet<'static>) -> tcp::Socket<'static> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < TCP_BIG_SOCKETS { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
@@ -3157,7 +3170,7 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
         s.orphans.push((handle, sched::ticks() + ORPHAN_TICKS));
     } else {
         s.icmp_peeked.remove(&handle);
-        s.socket_set.remove(handle);
+        s.remove_socket(handle);
     }
 }
 
@@ -3267,10 +3280,24 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 /// daemon poll, so an abort's RST has already been sent.
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
+    sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
     if s.orphans.is_empty() { return; }
     let now = sched::ticks();
     let set = &mut s.socket_set;
+    let dead = &mut s.pinned_dead;
     s.orphans.retain(|&(h, deadline)| {
+        // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
+        // is answered with an RST, as on Linux: the writer must not stay
+        // parked on a peer that will never read. The next pass reaps it, after
+        // the daemon sent the RST.
+        if let Some((_, sk)) = set.iter_mut().find(|(hh, _)| *hh == h) {
+            if let Some(t) = tcp::Socket::downcast_mut(sk) {
+                if matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0 {
+                    t.abort();
+                    return true;
+                }
+            }
+        }
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
                 Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),
@@ -3281,7 +3308,7 @@ fn reap_orphans(s: &mut NetStack) {
             },
             None => return false,
         } || now >= deadline;
-        if done { set.remove(h); }
+        if done { sockfree::remove(set, dead, h); }
         !done
     });
 }
@@ -3713,6 +3740,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
 }
 
 mod listen;
+mod sockfree;
 mod unixdg;
 pub mod rxpolicy;
 pub mod latestack;
@@ -3781,6 +3809,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
         dhcp_handle: Some(dhcp_handle),
         loopback_dev: None,
         orphans: alloc::vec::Vec::new(),
+        pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
@@ -3845,6 +3874,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         dhcp_handle: None,
         loopback_dev: Some(device),
         orphans: alloc::vec::Vec::new(),
+        pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
@@ -4952,7 +4982,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
 
             if let Some((sid, h)) = released {
                 let mut stack = stack_for(sid);
-                if let Some(s) = stack.as_mut() { s.socket_set.remove(h); }
+                if let Some(s) = stack.as_mut() { s.remove_socket(h); }
             }
             tbl.socks[slot].state = SockState::InetBound {
                 domain: me.domain,
@@ -5458,7 +5488,7 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     };
     {
         let mut old = stack_for(from);
-        if let Some(s) = old.as_mut() { s.socket_set.remove(handle); }
+        if let Some(s) = old.as_mut() { s.remove_socket(handle); }
     }
     let old_keys = [inet_key(from, handle), sock_state_key(tbl.socks[slot].ofd)];
     tbl.socks[slot].state = SockState::InetConnected { socket_handle: new_handle, remote_endpoint: remote, sid: to };
@@ -5638,7 +5668,7 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
                     local = t.local_endpoint();
                     if matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait) {
                         s.icmp_peeked.remove(&socket_handle);
-                        s.socket_set.remove(socket_handle);
+                        s.remove_socket(socket_handle);
                     } else {
                         // The RST leaves on the daemon's next pass; the
                         // orphan is reaped after it (`reap_orphans`).
@@ -5869,7 +5899,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
                         // Moving between stacks: drop the old socket and fall
                         // through to create one on the new stack.
                         let mut old = stack_for(was);
-                        if let Some(ref mut s) = *old { s.socket_set.remove(socket_handle); }
+                        if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
                     }
                 }
             }
@@ -6285,6 +6315,12 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // read_user_buf is deliberately NOT used here: it does not fault a page
             // in, and sys_sendto only validates the range, so a first-touch .rodata
             // send buffer would spuriously EFAULT. Same idiom as the ICMP arm below.
+            // Large TCP sends: reserve ring space under the lock, copy from the
+            // caller with the lock released, commit (net.txresv=0 turns it off).
+            if sock_type == SOCK_STREAM as u8 && kdata.is_none() {
+                let min = TXRESV_MIN.load(Ordering::Relaxed);
+                if min != 0 && len >= min { return tcp_send_resv(pid, fd, sid, socket_handle, buf_ptr, len); }
+            }
             let mut sbuf = core::mem::MaybeUninit::<[u8; SEND_STACK_BUF]>::uninit();
             let kvec: alloc::vec::Vec<u8>;
             let data: &[u8] = match kdata {
@@ -7019,6 +7055,11 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     }
                     // Sized to what is queued: a 64 KiB read() of a socket
                     // holding one segment does not zero 64 KiB.
+                    let rmin = RXRESV_MIN.load(Ordering::Relaxed);
+                    if rmin != 0 && len >= rmin && socket.recv_queue() >= rmin {
+                        drop(stack);
+                        return tcp_recv_resv(pid, fd, sid, socket_handle, buf_ptr, len, peek);
+                    }
                     let mut data = uninit_vec(len.min(socket.recv_queue()));
                     // A reader draining a buffer that was more than half full
                     // reopens the window: have the daemon advertise it now.
@@ -7193,6 +7234,106 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
         if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
     }
+}
+
+/// Threshold (bytes) from which a TCP send/recv copies outside the stack lock
+/// through a ring reservation; 0 = off (`net.txresv=` / `net.rxresv=`).
+static TXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(4096);
+static RXRESV_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(4096);
+
+/// Large TCP send: reserve under the stack lock (socket pinned), copy the
+/// caller's bytes into the ring with the lock released, then commit only the
+/// bytes actually copied. Mirrors the small-send arm's errors.
+fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize) -> Message {
+    let rsv = loop {
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        if !socket.can_send() {
+            if socket.may_send() || matches!(socket.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                return err_reply(-11);
+            }
+            drop(stack);
+            let e = tcp_connect_status(pid, fd);
+            return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 });
+        }
+        match socket.send_reserve(len) {
+            Ok(r) => break r,
+            Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("tx-resv"); }
+            Err(_) => return err_reply(-104),
+        }
+    };
+    let mut done = 0usize;
+    let mut faulted = false;
+    for sp in [rsv.spans.0, rsv.spans.1] {
+        if sp.len == 0 || done >= len { continue; }
+        let n = sp.len.min(len - done);
+        let left = unsafe { sched::uaccess::copy_raw(sp.ptr, (buf_ptr + done) as *const u8, n) };
+        done += n - left;
+        if left != 0 { faulted = true; break; }
+    }
+    let mut stack = stack_for(sid);
+    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+    if socket.send_commit(rsv.gen, done).is_err() {
+        let reset = socket.buf_gen() != rsv.gen;
+        drop(stack);
+        return err_reply(if reset { -104 } else { -32 });
+    }
+    if done == 0 {
+        drop(stack);
+        return err_reply(if faulted { -14 } else { -11 });
+    }
+    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    drop(stack);
+    lo_inline_finish_or_kick(inl);
+    val_reply(done as u64)
+}
+
+/// Large TCP recv (and MSG_PEEK): the mirror of `tcp_send_resv`. Commits only
+/// the bytes copied out; a peek dequeues nothing.
+fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize, len: usize, peek: bool) -> Message {
+    let (rsv, pressure) = loop {
+        let mut stack = stack_for(sid);
+        let Some(ref mut s) = *stack else { return err_reply(-100) };
+        let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+        if !socket.can_recv() {
+            if tcp_rx_eof(socket) {
+                drop(stack);
+                let e = tcp_connect_status(pid, fd);
+                return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+            }
+            return err_reply(-11);
+        }
+        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (sid == LO && socket.recv_queue() >= 16 * 1024));
+        match socket.recv_reserve(len.min(socket.recv_queue())) {
+            Ok(r) => break (r, pressure),
+            Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("rx-resv"); }
+            Err(_) => return err_reply(-104),
+        }
+    };
+    let mut done = 0usize;
+    let mut faulted = false;
+    for sp in [rsv.spans.0, rsv.spans.1] {
+        if sp.len == 0 || done >= len { continue; }
+        let n = sp.len.min(len - done);
+        let left = unsafe { sched::uaccess::copy_raw((buf_ptr + done) as *mut u8, sp.ptr as *const u8, n) };
+        done += n - left;
+        if left != 0 { faulted = true; break; }
+    }
+    let mut stack = stack_for(sid);
+    let Some(ref mut s) = *stack else { return err_reply(-100) };
+    let socket = s.socket_set.get_mut::<tcp::Socket>(h);
+    // A stale commit (reset mid-copy) dequeues nothing; the bytes copied are still returned.
+    let _ = socket.recv_commit(rsv.gen, done, peek);
+    if done == 0 {
+        drop(stack);
+        return err_reply(if faulted { -14 } else { -11 });
+    }
+    let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    drop(stack);
+    if pressure { lo_inline_finish_or_kick(inl); }
+    val_reply(done as u64)
 }
 
 fn ucopy_in(dst: &mut [u8], src: usize) -> bool {

@@ -179,6 +179,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         dhcp_handle: None,
         loopback_dev: None,
         orphans: Vec::new(),
+        pinned_dead: Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),

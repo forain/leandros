@@ -23,6 +23,22 @@ use super::{Empty, Full};
 ///
 /// This implementation is suitable for both simple uses such as a FIFO queue
 /// of UDP packets, and advanced ones such as a TCP reassembly buffer.
+/// LEANDROS: a raw span of ring storage handed out by `reserve_tail` /
+/// `reserve_head`. It carries no borrow, so the caller can drop the lock that
+/// protects the ring and copy into / out of it. The caller owns the validity
+/// rules (see `tcp::Socket::send_reserve`).
+#[derive(Debug, Clone, Copy)]
+pub struct RingSpan<T> {
+    pub ptr: *mut T,
+    pub len: usize,
+}
+
+impl<T> RingSpan<T> {
+    const fn empty() -> RingSpan<T> {
+        RingSpan { ptr: core::ptr::null_mut(), len: 0 }
+    }
+}
+
 #[derive(Debug)]
 pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
@@ -43,6 +59,73 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             read_at: 0,
             length: 0,
         }
+    }
+
+    /// LEANDROS: reserve up to `max` elements of the unallocated region as at
+    /// most two raw spans (the region may wrap). Does the empty-ring
+    /// `read_at = 0` reset here (as `enqueue_many_with` does). Nothing becomes
+    /// allocated until `commit_tail`. The write position (`read_at + length`)
+    /// is unchanged by `dequeue_allocated`, so a concurrent dequeue between
+    /// reserve and commit is harmless; only another writer may not run.
+    #[allow(unsafe_code)]
+    pub fn reserve_tail(&mut self, max: usize) -> (RingSpan<T>, RingSpan<T>) {
+        if self.length == 0 {
+            self.read_at = 0;
+        }
+        let cap = self.capacity();
+        let n = core::cmp::min(max, cap - self.length);
+        if n == 0 {
+            return (RingSpan::empty(), RingSpan::empty());
+        }
+        let write_at = self.get_idx(self.length);
+        let first = core::cmp::min(n, cap - write_at);
+        let base = self.storage.as_mut_ptr();
+        // SAFETY: write_at < cap and first <= cap - write_at; second <= write_at.
+        unsafe {
+            let a = RingSpan { ptr: base.add(write_at), len: first };
+            let b = if n > first {
+                RingSpan { ptr: base, len: n - first }
+            } else {
+                RingSpan::empty()
+            };
+            (a, b)
+        }
+    }
+
+    /// LEANDROS: make `count` reserved elements allocated.
+    ///
+    /// # Panics
+    /// Panics if `count` exceeds the unallocated elements.
+    pub fn commit_tail(&mut self, count: usize) {
+        self.enqueue_unallocated(count);
+    }
+
+    /// LEANDROS: reserve up to `max` of the allocated elements from the head as
+    /// at most two raw spans. Elements stay allocated until `commit_head`.
+    #[allow(unsafe_code)]
+    pub fn reserve_head(&mut self, max: usize) -> (RingSpan<T>, RingSpan<T>) {
+        let cap = self.capacity();
+        let n = core::cmp::min(max, self.length);
+        if n == 0 {
+            return (RingSpan::empty(), RingSpan::empty());
+        }
+        let first = core::cmp::min(n, cap - self.read_at);
+        let base = self.storage.as_mut_ptr();
+        // SAFETY: read_at < cap when length > 0.
+        unsafe {
+            let a = RingSpan { ptr: base.add(self.read_at), len: first };
+            let b = if n > first {
+                RingSpan { ptr: base, len: n - first }
+            } else {
+                RingSpan::empty()
+            };
+            (a, b)
+        }
+    }
+
+    /// LEANDROS: release `count` reserved head elements (= `dequeue_allocated`).
+    pub fn commit_head(&mut self, count: usize) {
+        self.dequeue_allocated(count);
     }
 
     /// Clear the ring buffer.
@@ -409,6 +492,7 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 
 #[cfg(test)]
 mod test {
+    #![allow(unsafe_code)]
     use super::*;
 
     #[test]
@@ -799,5 +883,76 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+
+    #[test]
+    fn test_reserve_tail_wrap_and_commit() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        assert_eq!(ring.enqueue_slice(&[1, 2, 3, 4, 5, 6]), 6);
+        ring.dequeue_allocated(5); // read_at = 5, length = 1
+        let (a, b) = ring.reserve_tail(100);
+        assert_eq!(a.len + b.len, 7);
+        assert_eq!(a.len, 2); // indices 6..8
+        assert_eq!(b.len, 5); // indices 0..5
+        unsafe {
+            for i in 0..a.len {
+                *a.ptr.add(i) = 10 + i as u8;
+            }
+            for i in 0..b.len {
+                *b.ptr.add(i) = 20 + i as u8;
+            }
+        }
+        ring.commit_tail(7);
+        assert!(ring.is_full());
+        let mut out = [0u8; 8];
+        assert_eq!(ring.dequeue_slice(&mut out), 8);
+        assert_eq!(out, [6, 10, 11, 20, 21, 22, 23, 24]);
+    }
+
+    #[test]
+    fn test_reserve_tail_empty_resets_read_at() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        ring.enqueue_slice(&[1, 2, 3]);
+        ring.dequeue_allocated(3); // empty, read_at = 3
+        let (a, b) = ring.reserve_tail(8);
+        assert_eq!((a.len, b.len), (8, 0));
+        assert_eq!(a.ptr as usize, ring.storage.as_ptr() as usize);
+        ring.commit_tail(4);
+        assert_eq!(ring.len(), 4);
+    }
+
+    #[test]
+    fn test_reserve_head_wrap_and_commit() {
+        let mut ring = RingBuffer::new(vec![0u8; 8]);
+        ring.enqueue_slice(&[0; 6]);
+        ring.dequeue_allocated(6); // empty, read_at = 6
+        ring.enqueue_slice(&[1, 2, 3, 4]); // empty reset => read_at 0
+        ring.dequeue_allocated(2);
+        ring.enqueue_slice(&[5, 6, 7, 8, 9, 10]); // wraps
+        let (a, b) = ring.reserve_head(100);
+        assert_eq!(a.len + b.len, 8);
+        assert_eq!(a.len, 6);
+        let mut got = std::vec::Vec::new();
+        unsafe {
+            got.extend_from_slice(core::slice::from_raw_parts(a.ptr, a.len));
+            got.extend_from_slice(core::slice::from_raw_parts(b.ptr, b.len));
+        }
+        assert_eq!(got, [3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(ring.len(), 8); // not consumed until commit
+        ring.commit_head(8);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn test_reserve_zero_capacity_and_full() {
+        let mut ring: RingBuffer<u8> = RingBuffer::new(vec![]);
+        let (a, b) = ring.reserve_tail(4);
+        assert_eq!((a.len, b.len), (0, 0));
+        let (a, b) = ring.reserve_head(4);
+        assert_eq!((a.len, b.len), (0, 0));
+        let mut ring = RingBuffer::new(vec![0u8; 4]);
+        ring.enqueue_slice(&[1, 2, 3, 4]);
+        let (a, b) = ring.reserve_tail(4);
+        assert_eq!((a.len, b.len), (0, 0));
     }
 }
