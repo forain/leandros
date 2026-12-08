@@ -1335,7 +1335,7 @@ impl RunQueue {
     /// widening lasts one sleep; a listener's filter is rebuilt only when one
     /// of its answers changes, so a widening stuck to it for good. `match_tag`
     /// is an instance's self tag, a bloom bit the filters of unrelated
-    /// instances share, and relibc's poll() is an epoll instance with an ADD
+    /// instances share, and musl's poll() is an epoll instance with an ADD
     /// per fd per call: every ADD of a broadcast-tagged fd anywhere turned
     /// such listeners into `POLL_TAG_ALL` listeners, woken by every wake in
     /// the system and re-probing everything each time (desktop A/B

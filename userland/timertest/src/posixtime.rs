@@ -561,7 +561,7 @@ pub unsafe fn test_clock_step_moves_realtime_waiters() -> bool {
     report(name, fwd_ok && back_ok)
 }
 
-/// relibc's sigevent with the SIGEV_THREAD union member (offset 16).
+/// musl's sigevent with the SIGEV_THREAD union member (offset 16).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct sigevent_thr {
@@ -611,7 +611,7 @@ unsafe fn thr_reset() {
 
 /// SIGEV_THREAD: libc runs sigev_notify_function on its own thread with
 /// sigev_value; periodic timers keep calling; timer_delete stops them, also
-/// from inside the callback; a NULL function is EINVAL (relibc) or accepted (musl).
+/// from inside the callback; a NULL function is EINVAL (musl) or accepted (musl).
 pub unsafe fn test_sigev_thread_callback() -> bool {
     let name = b"sigev_thread_callback\0";
     let me = syscall(nr::GETTID, 0 as c_long) as i32;

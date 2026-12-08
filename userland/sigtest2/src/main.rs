@@ -17,7 +17,7 @@
 //!     yield-spin in the kernel): the wait's CPU time is a small fraction of
 //!     its wall time, the wake is prompt, and the timeout path is honoured.
 //!
-//! Same shape as sigtest: relibc_start_v1 entry, relibc's POSIX wrappers, one
+//! Same shape as sigtest: musl crt1 -> main entry, musl's POSIX wrappers, one
 //! "<name>: PASS"/"<name>: FAIL" line per check and a final "SIGTEST2: PASS"
 //! or "SIGTEST2: FAIL <n>" summary; the exit code is the failure count.
 //!
@@ -107,7 +107,7 @@ const EAGAIN: c_int = 11;
 /// region and far below the stack, inside the canonical lower half.
 const UNMAPPED: usize = 0x0000_4000_0000_0000;
 
-// <sys/wait.h> status decoding (musl/relibc encoding).
+// <sys/wait.h> status decoding (musl encoding).
 fn wifexited(s: c_int) -> bool    { s & 0x7f == 0 }
 fn wexitstatus(s: c_int) -> c_int { (s >> 8) & 0xff }
 fn wifsignaled(s: c_int) -> bool  { s & 0x7f != 0 && s & 0x7f != 0x7f }

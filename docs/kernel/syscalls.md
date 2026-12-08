@@ -1,6 +1,6 @@
 # System calls
 
-LeandrOS began with a ten-call native ABI built around IPC ports. It has since grown a **Linux syscall personality**: the dispatcher answers the real Linux syscall numbers of each architecture, so relibc's Linux platform layer and stock `*-unknown-linux-musl` binaries — Mesa, D-Bus, COSMIC, Firefox — run without source patches. This page covers the register conventions, the original native table and where it went, the per-architecture numbering, the private calls that remain, the dispatcher's structure, the single path resolver, and the errno conventions.
+LeandrOS began with a ten-call native ABI built around IPC ports. It has since grown a **Linux syscall personality**: the dispatcher answers the real Linux syscall numbers of each architecture, so musl's Linux platform layer and stock `*-unknown-linux-musl` binaries — Mesa, D-Bus, COSMIC, Firefox — run without source patches. This page covers the register conventions, the original native table and where it went, the per-architecture numbering, the private calls that remain, the dispatcher's structure, the single path resolver, and the errno conventions.
 
 ## Overview
 
@@ -106,7 +106,7 @@ The servers receive the `KPath` pointer in place of the user pointer. That works
 
 ### Real Linux numbers, not a custom scheme
 
-*Choice:* implement Linux's syscall numbers and structure layouts per architecture. *Why:* it lets relibc's `platform::linux` work unmodified and lets a stock musl cross-compile run with no port work beyond building it — which is how Mesa, D-Bus, PipeWire, COSMIC and Firefox run here without source patches ([overview/design-principles.md](../overview/design-principles.md)). *Alternative rejected:* a LeandrOS-specific ABI with a translation layer in libc. That would need a patched libc for every language runtime (Rust's std, Go, Mesa's own raw syscalls) and would never be bug-compatible with what those programs were tested against. *Cost:* two numbering tables to keep straight, and Linux's semantics to match edge case by edge case.
+*Choice:* implement Linux's syscall numbers and structure layouts per architecture. *Why:* it lets musl's `platform::linux` work unmodified and lets a stock musl cross-compile run with no port work beyond building it — which is how Mesa, D-Bus, PipeWire, COSMIC and Firefox run here without source patches ([overview/design-principles.md](../overview/design-principles.md)). *Alternative rejected:* a LeandrOS-specific ABI with a translation layer in libc. That would need a patched libc for every language runtime (Rust's std, Go, Mesa's own raw syscalls) and would never be bug-compatible with what those programs were tested against. *Cost:* two numbering tables to keep straight, and Linux's semantics to match edge case by edge case.
 
 ### The dispatcher is one big match
 

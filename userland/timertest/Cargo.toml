@@ -9,6 +9,6 @@ name = "timertest"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc! We link directly against librelibc.a, the same way
+# No leandros-libc! We link directly against static musl (userland/muslrt), the same way
 # pthreadtest does, since POSIX timers need real sigaction()/signal
-# delivery and relibc_start_v1's TLS bring-up (errno etc. are thread-local).
+# delivery and musl crt1 -> main's TLS bring-up (errno etc. are thread-local).

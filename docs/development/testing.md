@@ -112,7 +112,7 @@ Suites added since 2026-10-18 (all in `SUITES` of `runtests.py`, or commands in 
 | `trialwatchtest.py`, `psklogtest.py`, `straysweep`, `serialkbd`, `serialxfer`, `powerctltest.py` | The netwatch trial watch; no PSK in logs or `/proc/cmdline`; init's stray sweep not killing sshd threads; serial-console bytes never appearing as keyboard events; serial file push; power off from the greeter and a user session |
 | `rpi5check` | The rpi5 kernel compile-checks inside `runtests` |
 | `permtest` (not in regress) | Includes the backlight group cases; run it explicitly |
-| `bttest`, `kmodctltest`, `netlinktest`, `proctest`, `strtest`, `floattest` | Bluetooth host core, module control, netlink, `/proc`, relibc string conformance, hard-float C ABI |
+| `bttest`, `kmodctltest`, `netlinktest`, `proctest`, `strtest`, `floattest` | Bluetooth host core, module control, netlink, `/proc`, musl string conformance, hard-float C ABI |
 
 Added in the 2026-11-11 to 11-17 wave:
 

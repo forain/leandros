@@ -9,4 +9,4 @@ name = "gpuqtest"
 path = "src/main.rs"
 
 [dependencies]
-# Links directly against librelibc.a (like drmsmoke): real open/ioctl/poll/fork.
+# Links directly against static musl (userland/muslrt) (like drmsmoke): real open/ioctl/poll/fork.

@@ -9,6 +9,6 @@ name = "sigtest"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc! We link directly against librelibc.a, the same way
+# No leandros-libc! We link directly against static musl (userland/muslrt), the same way
 # pthreadtest/timertest do, since signal handling needs real sigaction()/
-# TLS (relibc_start_v1 sets up the sigreturn trampoline's dependencies).
+# TLS (musl crt1 -> main sets up the sigreturn trampoline's dependencies).

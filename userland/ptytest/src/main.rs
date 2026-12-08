@@ -31,7 +31,7 @@
 //! never gets a reply hangs until its timeout and then gives up on interactive
 //! mode.
 //!
-//! Initializes via relibc_start_v1 (same as polltest/timertest) so TLS and
+//! Initializes via musl crt1 -> main (same as polltest/timertest) so TLS and
 //! errno are set up.
 //!
 //! Each check prints "<name>: PASS" or "<name>: FAIL"; the final line is

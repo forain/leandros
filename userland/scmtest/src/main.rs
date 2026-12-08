@@ -30,7 +30,7 @@
 //! return values/flags observed, so a serial-log capture shows precisely
 //! which assumption broke.
 //!
-//! Follows vfstest's conventions: plain `leandros-libc` (no relibc/TLS
+//! Follows vfstest's conventions: plain `leandros-libc` (no musl/TLS
 //! needed — every primitive here is a raw syscall), `fork()`/`wait4()` for
 //! two-process tests, and syscalls not yet wrapped by leandros-libc
 //! (sendmsg/recvmsg/socketpair/memfd_create/ftruncate) are made directly via

@@ -2,7 +2,7 @@
 //! pthread_create/join, mutex contention, condvar wait/signal, thread-specific data
 //! (TSD) destructors, and cleanup stack execution.
 //!
-//! Initializes via relibc_start_v1 to set up TLS (tcb / %fs_base / tpidr_el0) properly.
+//! Initializes via musl crt1 -> main to set up TLS (tcb / %fs_base / tpidr_el0) properly.
 //!
 //! Each check prints "<name>: PASS" or "<name>: FAIL" to stdout (serial
 //! console); `pthread_main` returns the number of failures as the exit code.
