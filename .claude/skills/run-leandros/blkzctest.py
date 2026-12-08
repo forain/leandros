@@ -16,13 +16,17 @@ def drv(*args, timeout=200, env=None):
     return p.returncode, p.stdout + p.stderr
 
 
-def main():
-    arch = os.environ.get("LEANDROS_TEST_ARCH") or (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("x86_64", "aarch64") else "x86_64")
-    run_id = os.environ.get("LEANDROS_RUN_ID", "x")
-    img = os.path.join(REPO, f"blkzc-{run_id}.img")
+def phase(arch, run_id, name, drive_fmt, cmds, expect):
+    """One boot with a scratch NVMe disk; `cmds` run in order, every `expect` marker must appear.
+    drive_fmt: `-drive` arguments for the disk (with {img} and {cfg} placeholders)."""
+    img = os.path.join(REPO, f"blkzc-{run_id}-{name}.img")
+    cfg = os.path.join(REPO, f"blkzc-{run_id}-{name}.blkdebug")
     with open(img, "wb") as f: f.truncate(64 * 1024 * 1024)
+    with open(cfg, "w") as f:
+        f.write('[set-state]\nstate = "1"\nevent = "write_aio"\nnew_state = "2"\n\n'
+                '[inject-error]\nevent = "read_aio"\nstate = "2"\nerrno = "5"\nimmediately = "off"\nonce = "off"\n')
     base = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
-    boot_img = os.path.join(REPO, f"blkzc-{run_id}-boot.img")
+    boot_img = os.path.join(REPO, f"blkzc-{run_id}-{name}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
     subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img, "nvme.quirks=amzn nvme.rw=1"],
@@ -30,28 +34,52 @@ def main():
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
     env["LEANDROS_ROOTFS_BUS"] = "nvme"
-    env["LEANDROS_QEMU_EXTRA"] = (f"-drive if=none,id=nv,format=raw,file={img},throttling.iops-total=100 -device nvme,id=nvc,serial=blkzctest "
+    env["LEANDROS_QEMU_EXTRA"] = (drive_fmt.format(img=img, cfg=cfg) + " -device nvme,id=nvc,serial=blkzctest "
                                   "-device nvme-ns,bus=nvc,drive=nv,nsid=1")
     ok = False
     try:
         drv("stop", timeout=60)
         rc, out = drv("start", arch, timeout=400, env=env)
-        if rc != 0: print("FAIL boot", out[-300:]); return 1
+        if rc != 0: print(f"FAIL {name} boot", out[-300:]); return False
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
-        if rc != 0: print("FAIL login", out[-300:]); return 1
-        rc, out = drv("run", f"blkzctest /dev/nvme1n1 {os.environ.get('BLKZC_MODE', '')}; echo BLKZC_RC=$?", "240", timeout=400)
-        print(out[-1500:])
-        ok = "PASS blkzctest" in out and "BLKZC_RC=0" in out
+        if rc != 0: print(f"FAIL {name} login", out[-300:]); return False
+        allout = ""
+        for c in cmds:
+            rc, out = drv("run", c, "240", timeout=400)
+            allout += out
+        print(allout[-1500:])
+        ok = all(m in allout for m in expect)
         drv("run", "poweroff", "10", timeout=60)
         time.sleep(5)
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
-        for f in (img, boot_img):
+        for f in (img, cfg, boot_img):
             try: os.unlink(f)
             except OSError: pass
-    print("PASS blkzc" if ok else "FAIL blkzc")
-    return 0 if ok else 1
+    print(f"{'PASS' if ok else 'FAIL'} blkzc phase {name}")
+    return ok
+
+
+def main():
+    arch = os.environ.get("LEANDROS_TEST_ARCH") or (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("x86_64", "aarch64") else "x86_64")
+    run_id = os.environ.get("LEANDROS_RUN_ID", "x")
+    slow = "-drive if=none,id=nv,format=raw,file={img},throttling.iops-total=100"
+    results = [
+        # fork() racing an in-flight zero-copy read keeps the pinned frames with the parent.
+        phase(arch, run_id, "fork", slow, [f"blkzctest /dev/nvme1n1 {os.environ.get('BLKZC_MODE', '')}; echo BLKZC_RC=$?"],
+              ["PASS blkzctest", "BLKZC_RC=0"]),
+        # A process exits with a zero-copy read into its eager (.bss) memory in flight: the frames
+        # stay allocated until the DMA is done.
+        phase(arch, run_id, "exit", slow, ["blkzctest /dev/nvme1n1 exit; blkzctest /dev/nvme1n1 chk; echo BLKZC_RC=$?"],
+              ["PASS blkzctest chk", "BLKZC_RC=0"]),
+        # Error completions unpin (PinnedPages and MemFree return to baseline).
+        phase(arch, run_id, "err",
+              "-drive if=none,id=nv,driver=raw,file.driver=blkdebug,file.config={cfg},file.image.driver=file,file.image.filename={img}",
+              ["blkzctest /dev/nvme1n1 err; echo BLKZC_RC=$?"], ["PASS blkzctest err", "BLKZC_RC=0"]),
+    ]
+    print("PASS blkzc" if all(results) else "FAIL blkzc")
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":
