@@ -1,0 +1,11 @@
+#!/bin/sh
+# Farm resume after boot: git fsck, re-lock slots, bqrestart (one-shot, not restarted)
+# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ ! -x /usr/sbin/farm-resume ]; then
+    echo "svc: farm-resume: /usr/sbin/farm-resume is not installed, staying down"
+    sv once .
+    exit 0
+fi
+/usr/sbin/farm-resume; rc=$?; sv once .; exit $rc

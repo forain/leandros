@@ -1,0 +1,1 @@
+# Bluetooth host daemon (init starts it today when /dev/hci0 exists)

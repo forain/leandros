@@ -2050,6 +2050,23 @@ def main():
         m5_exec_files.append(("/usr/sbin", "sshd", p))
         m4_share_files.append(("/etc/ssh", "sshd_config", "userland/sshd/sshd_config"))
 
+    # Service tree (lane svc, userland/svc/service): runit's runsvdir, started by init, supervises /etc/service/*.
+    # `run` scripts are 0755; a `down` file keeps a service off until it is removed. The runit binaries are the
+    # Alpine package (ports/alpine/world).
+    _svc_root = "userland/svc/service"
+    if os.path.isdir(_svc_root):
+        m4_share_dirs.add("/etc/service")
+        for _svc in sorted(os.listdir(_svc_root)):
+            _sd = os.path.join(_svc_root, _svc)
+            if not os.path.isdir(_sd):
+                continue
+            m4_share_dirs.add("/etc/service/" + _svc)
+            for _fn in sorted(os.listdir(_sd)):
+                if _fn == "run":
+                    m5_exec_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
+                else:
+                    m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
+
     # espctl: the EFI system partition from the running system (userland/
     # espctl): kernel slots in limine.conf for remote kernel updates, and the
     # once-per-boot hook init runs (one-shot trial kernels, key import).

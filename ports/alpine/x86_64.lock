@@ -203,6 +203,7 @@ pkg podman 6.1.4-r1 community Q11jMmJVkMnqAFpvrSmBpvwW6pBS0= ba5d533fafacf2c8547
 pkg rav1e-libs 0.8.1-r0 community Q1Mwixa1py40Cw5mUs450R9RwR4u8= 03d1c8d1e7ccba8f5c12aa60c854164ee4fc63ca4c67a49c95eb349d9d922401 -
 pkg readline 8.3.3-r1 main Q1vkhXGViu0Rh/9cQPKCM/YkGCyiU= a0facde0de1a476438b099ffd85393aef0a2c1e0966dd6017941d44361803aed -
 pkg ripgrep 16.0.0-r0 community Q1aMh8LbWtLyFby0zNTbOeB2nCGjU= 3c918bb4a278c6aac55f7a08a6f9b70c59c7d34bcc1d42005e0a422a9bf689c5 -
+pkg runit 2.3.1-r0 community Q1QXDh3z2acp/RTJ9c/RSbDU0d80Y= f2180d0247f533fa56a04d0719cf37175b2192f428d4842307fbc0d16d25f698 -
 pkg scudo-malloc 23.1.6-r0 main Q1vtZsjT6pZMlCw7Y50mHSFtH5ExM= bb0e1acf36a6c59c8247dc76c99b7f810ef71628fcc21c0be6bea5cf7dad50fc -
 pkg shadow-libs 4.20.4-r1 community Q1ja7ah+aSLSWZV9XhVjRHivR31ok= 6dd73149c2b92ea101cac9408b34a317a56a3cb1067e28338d7b9b9d894258e0 -
 pkg shadow-subids 4.20.4-r1 community Q112xEnekpyDU3O4/39TcJxGR3Tm4= d728df8ac419a95c06eb47293ea0b0eb1d1983800782f1ca759adf3b947fe80d -

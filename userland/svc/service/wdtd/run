@@ -1,0 +1,11 @@
+#!/bin/sh
+# watchdog feeder (init starts it today)
+# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ ! -x /bin/wdtd ]; then
+    echo "svc: wdtd: /bin/wdtd is not installed, staying down"
+    sv once .
+    exit 0
+fi
+exec /bin/wdtd

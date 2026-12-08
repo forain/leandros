@@ -612,6 +612,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if daemon_wanted(4) { daemon_start(4); }
     if daemon_wanted(5) { daemon_start(5); }
     start_bthid_early();
+    // Service supervisor (runit), before sshd: it owns sshd when /etc/service/sshd is enabled.
+    if daemon_wanted(6) {
+        write_str("starting runsvdir (/etc/service)\n");
+        daemon_start(6);
+    }
 
     // 5. Graphical login, when the image carries one and nothing opted out.
     // /run is on the persistent root, so a pid file from an earlier boot
@@ -643,7 +648,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // The SSH server (userland/sshd), on 0.0.0.0:22 by default.
     let mut sshd_quick_exits: u32 = 0;
     let mut sshd_started: u64 = monotonic_secs();
-    if sshd_wanted() {
+    if sshd_wanted() && svc_owns_sshd() {
+        write_str("sshd: supervised by runit (/etc/service/sshd)\n");
+    } else if sshd_wanted() {
         write_str("starting sshd (/usr/sbin/sshd)\n");
         spawn_sshd();
     }
@@ -1034,8 +1041,8 @@ unsafe fn start_bthid_early() {
 /// sshd backoff when they exit.
 #[derive(Clone, Copy)]
 struct Daemon { pid: i32, started: u64, quick: u32, respawn_at: u64 }
-const DAEMON_NAMES: [&str; 6] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist", "wdtd"];
-static mut DAEMONS: [Daemon; 6] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 6];
+const DAEMON_NAMES: [&str; 7] = ["btd", "bthid", "netctl watch", "utmpd", "klogpersist", "wdtd", "runsvdir"];
+static mut DAEMONS: [Daemon; 7] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; 7];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
     match k {
@@ -1045,8 +1052,18 @@ unsafe fn daemon_wanted(k: usize) -> bool {
         4 => exists(b"/bin/klogpersist\0") && !cmdline_has(b"klog.persist=0"),
         // /dev/watchdog feeder (lane piwdt): wdtd itself decides (Pi 5 hardware yes, softdog no) and exits 0.
         5 => exists(b"/bin/wdtd\0") && !cmdline_has(b"wdt.user=0"), // never open /dev/watchdog here: opening arms it
+        // runit's service supervisor (lane svc): /etc/service is the service tree. `svc=0` keeps it off.
+        6 => exists(RUNSVDIR_PATH) && exists(b"/etc/service\0") && !cmdline_has(b"svc=0"),
         _ => exists(b"/dev/netctl\0"),
     }
+}
+
+const RUNSVDIR_PATH: &[u8] = b"/usr/sbin/runsvdir\0";
+
+/// Does runit own sshd this boot? True when runsvdir is wanted and /etc/service/sshd has a run script and
+/// no `down` file; init then does not start sshd itself (an image without runit keeps the built-in path).
+unsafe fn svc_owns_sshd() -> bool {
+    daemon_wanted(6) && exists(b"/etc/service/sshd/run\0") && !exists(b"/etc/service/sshd/down\0")
 }
 
 unsafe fn daemon_start(k: usize) {
@@ -1056,6 +1073,7 @@ unsafe fn daemon_start(k: usize) {
         3 => spawn_daemon(b"/bin/utmpd\0"),
         4 => spawn_daemon(b"/bin/klogpersist\0"),
         5 => spawn_daemon(b"/bin/wdtd\0"),
+        6 => spawn_runsvdir(),
         _ => spawn_netctl_watch(),
     };
     DAEMONS[k].pid = if pid > 0 { pid } else { 0 };
@@ -1163,6 +1181,28 @@ unsafe fn spawn_dhcp6_duid() {
         execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
         exit(127);
     }
+}
+
+/// `runsvdir -P /etc/service`: scans the service tree every few seconds, one `runsv` per service (restarted at
+/// most once a second). Own session (-P: each runsv gets its own too), stdin on /dev/null.
+unsafe fn spawn_runsvdir() -> i32 {
+    let pid = fork();
+    if pid == 0 {
+        setsid();
+        let null = open(b"/dev/null\0".as_ptr(), O_RDONLY, 0);
+        if null >= 0 {
+            dup3(null, 0, 0);
+            if null > 2 { close(null); }
+        }
+        let a1 = b"-P\0";
+        let a2 = b"/etc/service\0";
+        let argv: [*const u8; 4] = [RUNSVDIR_PATH.as_ptr(), a1.as_ptr(), a2.as_ptr(), core::ptr::null()];
+        let env = b"PATH=/usr/sbin:/usr/bin:/sbin:/bin\0";
+        let envp: [*const u8; 2] = [env.as_ptr(), core::ptr::null()];
+        execve(RUNSVDIR_PATH.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        exit(127);
+    }
+    pid
 }
 
 unsafe fn spawn_netctl_watch() -> i32 {
