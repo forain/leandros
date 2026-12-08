@@ -107,6 +107,13 @@ pub fn on_fault_oom() -> bool {
     // I-C4: frames parked behind a TLB shootdown come back before anyone dies.
     mm::vmm::drain_deferred(true);
     if back() { return true; }
+    // A concurrent poll drain may have held the list during the drain above
+    // (drain_deferred waits for it, bounded); frames still parked mean the
+    // acks are late, not that memory is gone: one more pass before a kill.
+    if mm::vmm::DEFERRED_PAGES.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        mm::vmm::drain_deferred(true);
+        if back() { return true; }
+    }
     let p = PENDING.load(Ordering::Relaxed);
     if p != 0 {
         let now = unsafe { crate::arch_monotonic_ns() };
