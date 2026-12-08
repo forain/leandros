@@ -6484,7 +6484,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     // The segment leaves on the daemon's next pass: kick it
                     // now (with the stack lock released) instead of waiting.
                     let r = socket.send_slice(&data);
-                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && matches!(r, Ok(n) if n > 0) { lo_inline_poll(s) } else { None };
+                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && matches!(r, Ok(n) if n > 0) { lo_inline_poll(s, sid) } else { None };
                     drop(stack);
                     match r {
                         Ok(n) => { if n > 0 { lo_inline_finish_or_kick(inl); } val_reply(n as u64) }
@@ -6548,7 +6548,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     } else { None };
                     // TTL 0 multicast never leaves the host.
                     let r = if mcast && (opts.mc_ttl == 0 || v6lo) { Ok(()) } else { s.socket_set.get_mut::<udp::Socket>(socket_handle).send_slice(&data, meta) };
-                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s) } else { None };
+                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s, sid) } else { None };
                     drop(stack);
                     if let (Ok(()), Some(f)) = (&r, looped) { inject_frame(sid, f); }
                     match r {
@@ -7146,7 +7146,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
                     match r {
                         Ok(n) => {
-                            let inl = if pressure && n > 0 && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+                            let inl = if pressure && n > 0 && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s, sid) } else { None };
                             // Out to the caller with the stack lock released.
                             drop(stack);
                             if pressure && n > 0 { lo_inline_finish_or_kick(inl); }
@@ -7287,14 +7287,14 @@ fn take_lo_dev(s: &mut NetStack) -> Option<syngate::LoopDev> {
 }
 
 /// Poll the loopback stack now. The caller holds the stack lock.
-fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
+fn lo_inline_poll(s: &mut NetStack, sid: Sid) -> Option<InlinePoll> {
     let mut dev = take_lo_dev(s)?;
     let mut keys = sched::WakeKeys::new();
     let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
     // The stack's own snapshot buffer (the stack lock is held): no state shared with other stacks' polls.
     let mask = {
         let ts = stack_now();
-        let (_changed, mask) = poll_stack(s, &mut dev, ts, LO, &mut keys);
+        let (_changed, mask) = poll_stack(s, &mut dev, ts, sid, &mut keys);
         mask
     };
     s.loopback_dev = Some(dev);
@@ -7370,7 +7370,7 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         drop(stack);
         return err_reply(if faulted { -14 } else { -11 });
     }
-    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s, sid) } else { None };
     drop(stack);
     lo_inline_finish_or_kick(inl);
     val_reply(done as u64)
@@ -7418,7 +7418,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         drop(stack);
         return err_reply(if faulted { -14 } else { -11 });
     }
-    let inl = if pressure && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    let inl = if pressure && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s, sid) } else { None };
     drop(stack);
     if pressure { lo_inline_finish_or_kick(inl); }
     val_reply(done as u64)
