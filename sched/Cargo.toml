@@ -7,5 +7,6 @@ edition.workspace = true
 leandros-lib = { path = "../lib" }
 mm = { path = "../mm" }
 seccomp-bpf = { path = "../lib/seccomp-bpf" }
+lockdep-core = { path = "../lib/lockdep-core" }
 ebpf-cgdev = { path = "../lib/ebpf-cgdev" }
 spin.workspace = true

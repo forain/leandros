@@ -131,16 +131,19 @@ impl Drop for RqGuard {
     fn drop(&mut self) {
         crate::lockwatch::row_note_hold(crate::lockwatch::row_rq(self.c), now().saturating_sub(self.t0));
         HELD[me()].fetch_sub(1, Ordering::Relaxed);
+        if crate::lockdep::on() { crate::lockdep::release(&RQ[self.c].owner as *const _ as usize); }
         RQ[self.c].owner.store(0, Ordering::Release);
     }
 }
 
 /// Lock `RQ[c]`. Spins servicing TLB shootdowns, like the TASKS spin.
 #[inline]
+#[track_caller]
 pub fn lock(c: usize) -> RqGuard {
     let cpu = me();
     let mine = cpu as u32 + 1;
     let l = &RQ[c];
+    if crate::lockdep::on() { crate::lockdep::acquire_handrolled(&l.owner as *const _ as usize, true); }
     if l.owner.compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed).is_err() {
         if l.owner.load(Ordering::Relaxed) == mine {
             panic!("[SCHED] RQ{} locked twice by cpu {}", c, cpu);
@@ -164,11 +167,13 @@ pub fn lock(c: usize) -> RqGuard {
 }
 
 #[inline]
+#[track_caller]
 pub fn try_lock(c: usize) -> Option<RqGuard> {
     let cpu = me();
     if RQ[c].owner.compare_exchange(0, cpu as u32 + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return None;
     }
+    if crate::lockdep::on() { crate::lockdep::acquire_handrolled(&RQ[c].owner as *const _ as usize, false); }
     HELD[cpu].fetch_add(1, Ordering::Relaxed);
     Some(RqGuard { c, t0: now() })
 }
@@ -176,6 +181,7 @@ pub fn try_lock(c: usize) -> Option<RqGuard> {
 /// Lock the queue slot `idx` belongs to (`SCHED[idx].cpu`, rechecked under
 /// the lock: it changes only under the old queue's lock or, for an
 /// unqueued off-CPU task, under TASKS).
+#[track_caller]
 pub fn lock_slot(idx: usize) -> RqGuard {
     loop {
         let c = (SCHED[idx].cpu.load(Ordering::Acquire) as usize).min(MAX_CPUS - 1);

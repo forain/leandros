@@ -71,6 +71,7 @@ pub fn irq_enter() {
     let c = cpu();
     IRQ_NEST[c].fetch_add(1, Ordering::Relaxed);
     IRQ_COUNT[c].fetch_add(1, Ordering::Relaxed);
+    crate::lockdep::irq_enter();
 }
 
 /// Leave hard-IRQ context. Must be called before the IRQ path reschedules
@@ -78,6 +79,7 @@ pub fn irq_enter() {
 /// into whatever task runs next on this CPU.
 #[inline]
 pub fn irq_exit() {
+    crate::lockdep::irq_exit();
     let c = cpu();
     let v = IRQ_NEST[c].load(Ordering::Relaxed);
     if v == 0 {

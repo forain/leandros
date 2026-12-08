@@ -181,6 +181,7 @@ impl<T: ?Sized, R: RelaxStrategy> Mutex<T, R> {
     /// }
     /// ```
     #[inline(always)]
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<T> {
         MutexGuard {
             inner: self.inner.lock(),
@@ -227,6 +228,7 @@ impl<T: ?Sized, R> Mutex<T, R> {
     /// assert!(maybe_guard2.is_none());
     /// ```
     #[inline(always)]
+    #[track_caller]
     pub fn try_lock(&self) -> Option<MutexGuard<T>> {
         self.inner
             .try_lock()

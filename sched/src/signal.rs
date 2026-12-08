@@ -330,6 +330,7 @@ pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
 /// x86-64 `syscall_entry`).
 #[no_mangle]
 pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
+    super::lockdep::syscall_exit();
     // A restartable syscall interrupted by a signal returned EINTR and left
     // its (nr, a0) here. Linux's -ERESTARTSYS rule: re-execute it when the
     // handler has SA_RESTART or when no handler runs at all (the signal was

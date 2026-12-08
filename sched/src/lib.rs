@@ -59,6 +59,7 @@ pub mod uaccess;
 // queue and high-resolution timers. See artifacts/notes/lane-kfacil-2026-10-07.md.
 pub mod irqctx;
 pub mod spinheld;
+pub mod lockdep;
 pub mod kmodgen;
 pub mod ksync;
 pub mod kthread;
@@ -1281,6 +1282,7 @@ pub fn quiesce_thread_group(tgid: Pid, except: Pid) -> bool {
         if !has_sibling { return false; }
     }
     // One quiesce at a time system-wide.
+    if lockdep::on() { lockdep::slot_acquire(core::ptr::addr_of!(QUIESCE_TGID) as usize, true); }
     while QUIESCE_TGID
         .compare_exchange(0, tgid, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -6142,7 +6144,9 @@ pub fn wait_pid(pid: Pid) -> Option<(Pid, i32)> {
 /// spin-wait hint.  AArch64 has no interrupt shadow — the DAIF write
 /// itself ends the translation block and the next entry delivers.
 #[inline(always)]
+#[track_caller]
 pub fn irq_window() {
+    if lockdep::on() { lockdep::window(); }
     unsafe {
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!("sti; pause; cli");
