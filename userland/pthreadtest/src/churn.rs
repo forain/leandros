@@ -1,6 +1,6 @@
 //! Thread churn must not grow the address space (lane threadleak, 2026-10-27).
 //!
-//! relibc used to keep every exited thread's 1 MiB stack and its TLS/TCB
+//! The old libc used to keep every exited thread's 1 MiB stack and its TLS/TCB
 //! mapping forever: a process that spawns and joins short-lived threads grew
 //! by ~3 VMAs and ~1 MiB of address space per thread (epolltest churn reached
 //! 33 GB virtual, and every later fork() had to copy the growing map).

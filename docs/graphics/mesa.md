@@ -15,7 +15,7 @@ LeandrOS ships an unmodified-in-behaviour Mesa 25.3.6 — one gallium megadriver
 | `gpuprobe` | [`ports/mesa/gpuprobe.c`](../../ports/mesa/gpuprobe.c) | `caps` (capsets via `GETPARAM`) and `gl` (GBM + EGL as smithay does it; exit 2 on a software renderer) |
 | libdrm, libwayland, libffi, expat, zlib, libdisplay-info | upstream | the rest of the closure |
 
-Every library `DT_NEEDED`s musl's `libc.so` and runs under `ld-musl` — not relibc. Programs that consume the stack (kmscube, cosmic-comp, smithay's anvil) are built the same way; see [libc](../userland/libc.md).
+Every library `DT_NEEDED`s musl's `libc.so` and runs under `ld-musl`. Programs that consume the stack (kmscube, cosmic-comp, smithay's anvil) are built the same way; see [libc](../userland/libc.md).
 
 ## How it is built
 

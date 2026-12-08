@@ -601,7 +601,7 @@ static void test_opts6(void) {
     if (s >= 0) close(s);
 }
 
-// --- resolver (L7): all guest userland is musl (relibc retired 2026-11-02), so these exercise musl's
+// --- resolver (L7): all guest userland is musl (the old libc was retired 2026-11-02), so these exercise musl's
 // inet_pton/ntop, getaddrinfo (/etc/hosts, AI_ADDRCONFIG, scope ids) and getnameinfo on our kernel.
 static void test_pton_ntop6(void) {
     struct in6_addr a, b; char buf[INET6_ADDRSTRLEN];

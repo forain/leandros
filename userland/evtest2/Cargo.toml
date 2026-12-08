@@ -9,4 +9,4 @@ name = "evtest2"
 path = "src/main.rs"
 
 [dependencies]
-# Links against librelibc.a (like drmsmoke/epolltest) for open/ioctl/read/epoll.
+# Links against static musl (userland/muslrt) (like drmsmoke/epolltest) for open/ioctl/read/epoll.

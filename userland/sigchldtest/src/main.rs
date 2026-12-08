@@ -4,15 +4,15 @@
 //! handler installed (not SIG_IGN/SIG_DFL, which never generate a
 //! deliverable signal for the syscall to be interrupted by).
 //!
-//! Modeled on sigtest: identical relibc_start_v1 entry, identical
-//! `sigaction` struct/extern shape installed through relibc's POSIX
-//! `sigaction()` wrapper (not a raw rt_sigaction syscall) — relibc's
+//! Modeled on sigtest: identical musl crt1 -> main entry, identical
+//! `sigaction` struct/extern shape installed through musl's POSIX
+//! `sigaction()` wrapper (not a raw rt_sigaction syscall) — musl's
 //! `Sys::sigaction` injects the real SA_RESTORER trampoline pointer for us;
 //! sigtest already regression-tests that plumbing directly
 //! (`sigaction_struct_roundtrip`), so this suite reuses it rather than
 //! re-deriving a trampoline by hand.
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest)
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest)
 //! so TLS is set up properly — errno and the sigaction SA_RESTORER
 //! trampoline both need it.
 //!

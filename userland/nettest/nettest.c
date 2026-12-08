@@ -65,7 +65,7 @@
  *                           without one
  *   ping_tool               /bin/ping -c 2 GATEWAY gets 2 replies and writes
  *                           nothing to stderr (its SOCK_RAW reads carry the
- *                           IPv4 header; relibc's startup prints no debug)
+ *                           IPv4 header; the libc startup prints no debug)
  *   proc_net_route          /proc/net/route has an UP|GATEWAY default route
  *   proc_net_dev            the default route's interface is in /proc/net/dev
  *                           and its tx_packets grew across the ICMP cases
@@ -1002,7 +1002,7 @@ static void tcp_keepalive_probes(const char *dns, const char *ifn) {
 
 /* ---- /proc/net ---------------------------------------------------------- */
 
-/* Run the shipped /bin/ping (relibc-linked, SOCK_RAW as root) against the
+/* Run the shipped /bin/ping (musl-linked, SOCK_RAW as root) against the
  * gateway: it must parse the replies the kernel hands it, and the C runtime
  * must not write anything of its own to stderr. */
 static void ping_tool(const char *gw) {

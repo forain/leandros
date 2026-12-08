@@ -9,4 +9,4 @@ name = "v3dbocnt"
 path = "src/main.rs"
 
 [dependencies]
-# Links against librelibc.a like v3dmmutest.
+# Links against static musl (userland/muslrt) like v3dmmutest.

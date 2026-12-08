@@ -9,5 +9,5 @@ name = "evsplit"
 path = "src/main.rs"
 
 [dependencies]
-# Links against librelibc.a (like evtest2/forktest) — it needs real fork(),
+# Links against static musl (userland/muslrt) (like evtest2/forktest) — it needs real fork(),
 # waitpid() and MAP_SHARED, not the minimal leandros-libc.

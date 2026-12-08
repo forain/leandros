@@ -25,18 +25,18 @@
 //! verifies it after reaping, so a regression is a failed assertion, never a
 //! hang.
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest/
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest/
 //! polltest) so TLS is set up — errno, the allocator, and atfork all need it.
 //!
 //! Each check prints "<name>: PASS" or "<name>: FAIL" to the serial console;
 //! `fork_main` returns the number of failures as the exit code.
 //!
 //! Status: green on aarch64. On x86_64 it currently FAILS, but not because of
-//! anything tested here — it reproduces a pre-existing bug where relibc's
+//! anything tested here — it reproduces a pre-existing bug where the old libc's
 //! `fork()` wrapper returns a corrupted (nonzero) value to the child. The
 //! kernel clone path is correct on x86_64 (memtest and a raw `clone(SIGCHLD)`
 //! syscall both give the child 0, and the kernel writes rax=0 into the child's
-//! frame); the corruption is in relibc's userspace fork() tail and is
+//! frame); the corruption is in the old libc's userspace fork() tail and is
 //! timing-sensitive. This suite gives that hazard a deterministic repro on
 //! x86_64 while locking in correct behaviour on aarch64.
 

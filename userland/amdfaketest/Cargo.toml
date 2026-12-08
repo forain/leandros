@@ -9,4 +9,4 @@ name = "amdfaketest"
 path = "src/main.rs"
 
 [dependencies]
-# Links directly against librelibc.a (like i915test): real open/ioctl/mmap.
+# Links directly against static musl (userland/muslrt) (like i915test): real open/ioctl/mmap.

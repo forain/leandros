@@ -9,7 +9,7 @@ name = "mmapbench"
 path = "src/main.rs"
 
 [dependencies]
-# No leandros-libc! We link directly against librelibc.a, the same way
+# No leandros-libc! We link directly against static musl (userland/muslrt), the same way
 # pthreadtest/timertest/sigtest/polltest/forktest do: the suite needs real
 # fork()/pthread/nanosleep/clock_gettime from the libc userspace, plus a
 # handful of raw Leandros IPC syscalls issued via local inline asm.

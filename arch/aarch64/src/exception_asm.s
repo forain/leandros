@@ -290,7 +290,7 @@ arch_execve_return:
     // own TLS.  Unlike x86_64 (where libc queries the kernel-maintained FS base
     // via arch_prctl), aarch64 reads tpidr_el0 directly, and this register
     // survives the address-space replacement — leaving it set to the previous
-    // program's TLS pointer makes relibc skip TLS init and use a stale TCB
+    // program's TLS pointer makes musl skip TLS init and use a stale TCB
     // (garbage allocator mspace → first malloc hangs).
     msr  tpidr_el0, xzr
     // Ensure ttbr0 is set (caller should have set it, but we can do it here too)
