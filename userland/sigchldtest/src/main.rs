@@ -61,6 +61,11 @@ pub struct timespec {
     pub tv_nsec: c_long,
 }
 
+#[repr(C)]
+#[cfg_attr(target_arch = "x86_64", repr(packed))]
+#[derive(Clone, Copy)]
+pub struct epoll_event { pub events: u32, pub data: u64 }
+
 const SIGCHLD: c_int = 17;
 const EINTR: c_int = 4;
 const CLOCK_MONOTONIC: c_int = 1;
@@ -83,6 +88,12 @@ extern "C" {
 
     pub fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int;
     pub fn clock_gettime(clk: c_int, tp: *mut timespec) -> c_int;
+    pub fn syscall(n: c_long, ...) -> c_long;
+    pub fn epoll_create1(flags: c_int) -> c_int;
+    pub fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, ev: *mut epoll_event) -> c_int;
+    pub fn epoll_wait(epfd: c_int, ev: *mut epoll_event, max: c_int, timeout: c_int) -> c_int;
+    pub fn waitid(idtype: c_int, id: u32, info: *mut u8, options: c_int) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
 }
 
 // ── Assembly entry point (identical to sigtest's) ───────────────────────────
@@ -92,17 +103,20 @@ extern "C" {
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let mut failures = 0;
-    let mut failed_cases: [bool; 2] = [false; 2];
+    let mut failed_cases: [bool; 5] = [false; 5];
 
     if !test_sigchld_interrupts_read() { failures += 1; failed_cases[0] = true; }
     if !test_sigchld_interrupts_nanosleep() { failures += 1; failed_cases[1] = true; }
+    if !test_nocldwait_handler_gets_sigchld() { failures += 1; failed_cases[2] = true; }
+    if !test_pidfd_et_waitid_reaps() { failures += 1; failed_cases[3] = true; }
+    if !test_sigchld_after_zombie_pool_spill() { failures += 1; failed_cases[4] = true; }
 
     puts(b"--- sigchldtest done ---\n\0".as_ptr());
 
     if failures == 0 {
         puts(b"SIGCHLDTEST: PASS\0".as_ptr());
     } else {
-        let labels: [u8; 2] = [b'a', b'b'];
+        let labels: [u8; 5] = [b'a', b'b', b'c', b'd', b'e'];
         for (i, &failed) in failed_cases.iter().enumerate() {
             if failed {
                 let prefix = b"SIGCHLDTEST: FAIL ";
@@ -228,5 +242,86 @@ unsafe fn test_sigchld_interrupts_nanosleep() -> bool {
     let mut status: c_int = 0;
     waitpid(r, &mut status, 0);
 
+    report(name, ok)
+}
+
+// ── c. SA_NOCLDWAIT with a handler still sends SIGCHLD (Linux) ───────────────
+unsafe fn test_nocldwait_handler_gets_sigchld() -> bool {
+    let name = b"nocldwait_handler_gets_sigchld\0";
+    SIGCHLD_COUNT.store(0, Ordering::SeqCst);
+    let mut act = zeroed_sigaction(Some(sigchld_handler));
+    act.sa_flags = 2; // SA_NOCLDWAIT
+    if sigaction(SIGCHLD, &act, core::ptr::null_mut()) != 0 { return report(name, false); }
+    let r = fork();
+    if r == 0 { sleep_ms(100); exit(0); }
+    if r < 0 { return report(name, false); }
+    let t0 = now_ms();
+    while SIGCHLD_COUNT.load(Ordering::SeqCst) == 0 && now_ms() - t0 < 3000 { sleep_ms(10); }
+    let ok = SIGCHLD_COUNT.load(Ordering::SeqCst) >= 1;
+    install_sigchld_handler(); // back to plain
+    let mut st: c_int = 0;
+    waitpid(r, &mut st, 0);
+    report(name, ok)
+}
+
+// ── d. pidfd + EPOLLET + waitid(P_PIDFD, WNOHANG): the one edge must find the zombie ──
+unsafe fn test_pidfd_et_waitid_reaps() -> bool {
+    let name = b"pidfd_et_waitid_reaps\0";
+    let mut ok_all = true;
+    for _ in 0..20 {
+        let r = fork();
+        if r == 0 { exit(0); }
+        if r < 0 { return report(name, false); }
+        let pfd = syscall(434, r as c_long, 0 as c_long) as c_int;
+        let ep = epoll_create1(0);
+        if pfd < 0 || ep < 0 { return report(name, false); }
+        let mut ev = epoll_event { events: 1 | (1u32 << 31), data: 0 };
+        if epoll_ctl(ep, 1, pfd, &mut ev) != 0 { return report(name, false); }
+        let t0 = now_ms();
+        let mut reaped = false;
+        while now_ms() - t0 < 3000 {
+            let mut out = epoll_event { events: 0, data: 0 };
+            let n = epoll_wait(ep, &mut out, 1, 200);
+            if n > 0 {
+                let mut si = [0u8; 128];
+                // P_PIDFD = 3, WEXITED | WNOHANG
+                let rc = waitid(3, pfd as u32, si.as_mut_ptr(), 4 | 1);
+                let pid = i32::from_ne_bytes([si[16], si[17], si[18], si[19]]);
+                if rc == 0 && pid == r { reaped = true; break; }
+            }
+        }
+        if !reaped { ok_all = false; let mut st: c_int = 0; waitpid(r, &mut st, 0); }
+        close(ep); close(pfd);
+        if !ok_all { break; }
+    }
+    report(name, ok_all)
+}
+
+// ── e. SIGCHLD still arrives once the zombie record pool has spilled ──────────
+unsafe fn test_sigchld_after_zombie_pool_spill() -> bool {
+    let name = b"sigchld_after_zombie_pool_spill\0";
+    if !install_sigchld_handler() { return report(name, false); }
+    let mut pids = [0 as pid_t; 300];
+    let mut n = 0;
+    while n < pids.len() {
+        let r = fork();
+        if r == 0 { exit(0); }
+        if r < 0 { break; }
+        pids[n] = r; n += 1;
+        sleep_ms(2);
+    }
+    sleep_ms(200);
+    SIGCHLD_COUNT.store(0, Ordering::SeqCst);
+    let mut ok = true;
+    let r = fork();
+    if r == 0 { sleep_ms(50); exit(0); }
+    if r > 0 {
+        let t0 = now_ms();
+        while SIGCHLD_COUNT.load(Ordering::SeqCst) == 0 && now_ms() - t0 < 3000 { sleep_ms(10); }
+        ok = SIGCHLD_COUNT.load(Ordering::SeqCst) >= 1;
+        let mut st: c_int = 0;
+        waitpid(r, &mut st, 0);
+    }
+    for i in 0..n { let mut st: c_int = 0; waitpid(pids[i], &mut st, 0); }
     report(name, ok)
 }
