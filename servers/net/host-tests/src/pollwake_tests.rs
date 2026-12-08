@@ -40,7 +40,7 @@ static FIRED: [Mutex<Fired>; 3] = [const { Mutex::new(Fired::new()) }; 3];
 
 unsafe fn w_clone(p: *const ()) -> core::task::RawWaker { core::task::RawWaker::new(p, &VT) }
 unsafe fn w_wake(p: *const ()) {
-    let (sid, i) = dec(p as usize);
+    let Some((sid, i)) = crate::pollwake::dec_checked(p as usize, 3) else { return };
     FIRED[sid as usize].lock().unwrap().set(i);
 }
 unsafe fn w_drop(_: *const ()) {}
