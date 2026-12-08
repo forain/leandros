@@ -34,6 +34,9 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
 /// Heads of dead threads that never walked their own list: (tgid, tid, head).
 const ORPHAN_SLOTS: usize = crate::runqueue::MAX_TASKS;
+/// Occupied slots of `ORPHANS`: a scan of the whole table (MAX_TASKS entries)
+/// is skipped when it is zero, which is nearly always (every exec and exit asks).
+static ORPHAN_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static ORPHANS: Mutex<[(Pid, Pid, usize); ORPHAN_SLOTS]> = Mutex::new([(0, 0, 0); ORPHAN_SLOTS]);
 
 /// Record a killed thread's list for its group's survivor (see the module
@@ -41,7 +44,10 @@ static ORPHANS: Mutex<[(Pid, Pid, usize); ORPHAN_SLOTS]> = Mutex::new([(0, 0, 0)
 pub(crate) fn stash(tgid: Pid, tid: Pid, head: usize) {
     if head == 0 { return; }
     let mut o = ORPHANS.lock();
-    if let Some(s) = o.iter_mut().find(|s| s.2 == 0) { *s = (tgid, tid, head); }
+    if let Some(s) = o.iter_mut().find(|s| s.2 == 0) {
+        *s = (tgid, tid, head);
+        ORPHAN_N.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// `set_robust_list(head, len)` for the calling thread.
@@ -75,10 +81,13 @@ pub fn release_current() {
 
 /// Walk every stashed list of group `tgid` (see [`stash`]).
 pub fn release_orphans(tgid: Pid) {
+    if ORPHAN_N.load(core::sync::atomic::Ordering::Acquire) == 0 { return; }
     loop {
         let next = {
             let mut o = ORPHANS.lock();
-            o.iter_mut().find(|s| s.2 != 0 && s.0 == tgid).map(|s| core::mem::replace(s, (0, 0, 0)))
+            let r = o.iter_mut().find(|s| s.2 != 0 && s.0 == tgid).map(|s| core::mem::replace(s, (0, 0, 0)));
+            if r.is_some() { ORPHAN_N.fetch_sub(1, core::sync::atomic::Ordering::Release); }
+            r
         };
         let Some((_, tid, head)) = next else { break };
         walk(head, tid);
