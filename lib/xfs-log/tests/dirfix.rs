@@ -197,6 +197,7 @@ fn short_form_respects_block_limit_with_large_inodes() {
     // of the script, the names are hard links to that file)
     let d = dir_lookup(&xl, root, b"bigd").unwrap().expect("no bigd").ino;
     let f = dir_lookup(&xl, root, b"f").unwrap().expect("no f").ino;
+    assert_eq!(xl.inode_view(d).unwrap()[82], 0, "bigd has an attribute fork: the data fork is not the whole literal area");
     for i in 0..168 {
         link(&mut xl, d, format!("{:03}", i).as_bytes(), f, NOW).unwrap();
     }

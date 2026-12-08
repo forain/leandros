@@ -33,10 +33,10 @@ if ! [ -f "$W/fx.populated" ]; then
 fi
 mk xh "$W/wide.img"; xfs_normalize_img "$W/wide.img" "$W"
 mk xi "$W/big.img"
-if ! [ -f "$W/big.populated" ]; then
+if ! [ -f "$W/big2.populated" ]; then
   m="$(mktemp -d "$W/pmnt.XXXXXX")"; mount_img "$W/big.img" "$m" || xfs_die "mount failed"
-  sudo bash -c 'cd "$1" && mkdir bigd && touch f' _ "$m" || { sudo umount "$m"; xfs_die "populate failed"; }
-  sudo umount "$m"; rmdir "$m"; touch "$W/big.populated"
+  sudo bash -c 'cd "$1" && mkdir bigd && touch f && setfattr -n user.t -v 1 bigd && setfattr -x user.t bigd' _ "$m" || { sudo umount "$m"; xfs_die "populate failed"; }
+  sudo umount "$m"; rmdir "$m"; touch "$W/big2.populated"
 fi
 xfs_normalize_img "$W/big.img" "$W"
 ( cd "$XFS_HERE/../.." && XFS_FIX_IMG="$W/fx.img" XFS_WIDE_IMG="$W/wide.img" XFS_BIG_IMG="$W/big.img" XFS_FIX_OUT="$W/out" cargo test -p xfs-log --release --target "$host" --test dirfix -q 2>&1 | grep -E 'test result|FAILED|panicked|SKIP' ) | tee "$W/cargo.txt"
