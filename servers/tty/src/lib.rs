@@ -752,11 +752,18 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg_ptr: usize) -> Message {
     if fd > 2 { return err_reply(-25); } // ENOTTY
     if let Some(r) = jobctl_ioctl(cmd, arg_ptr) { return r; }
     // stdin/stdout/stderr have no fd-table entry at all — see ConsoleTermios.
-    let mut console = CONSOLE_TERMIOS.lock();
-    let c = match get_or_create_console(pid, &mut *console) {
-        Some(c) => c, None => return err_reply(-25),
+    // Copy the record out and do the user-memory I/O (which can fault) with
+    // CONSOLE_TERMIOS unlocked; store it back afterwards.
+    let mut t = {
+        let mut console = CONSOLE_TERMIOS.lock();
+        match get_or_create_console(pid, &mut *console) {
+            Some(c) => c.termios, None => return err_reply(-25),
+        }
     };
-    termios_ioctl(cmd, arg_ptr, &mut c.termios)
+    let r = termios_ioctl(cmd, arg_ptr, &mut t);
+    let mut console = CONSOLE_TERMIOS.lock();
+    if let Some(c) = get_or_create_console(pid, &mut *console) { c.termios = t; }
+    r
 }
 
 /// Copy a `struct termios`/`termios2` between userspace and `t`, for the

@@ -98,11 +98,11 @@ static BLOCKING_KEY: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
 
 /// `TrackedMutex::lock` on the spin lock at `key` starts (see [`BLOCKING_KEY`]).
 #[inline]
-pub fn blocking_begin(key: usize) { if on() { BLOCKING_KEY[cpu()].store(key, Relaxed); } }
+pub fn blocking_begin(key: usize) -> usize { if on() { BLOCKING_KEY[cpu()].swap(key, Relaxed) } else { 0 } }
 
 /// ... and ends (the lock is held).
 #[inline]
-pub fn blocking_end() { if on() { BLOCKING_KEY[cpu()].store(0, Relaxed); } }
+pub fn blocking_end(prev: usize) { if on() { BLOCKING_KEY[cpu()].store(prev, Relaxed); } }
 
 fn spin_hook(ev: u8, addr: usize, loc: Option<&'static Location<'static>>) {
     if !on() { return; }

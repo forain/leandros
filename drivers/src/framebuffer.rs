@@ -1476,6 +1476,7 @@ fn console_reclaim() {
 /// nothing at all. The panic text simply overwrites the compositor's last
 /// frame, which is the right outcome for a panic.
 pub fn console_force_reclaim() {
+    PANIC_FLUSH.store(true, core::sync::atomic::Ordering::SeqCst);
     SCANOUT_OWNER.store(SCANOUT_UNOWNED, core::sync::atomic::Ordering::SeqCst);
     crate::gpu_kms::console_restore();
     // The panic text is console output, which is drawn only while VT 1 is on
@@ -1653,7 +1654,11 @@ pub extern "C" fn fb_vt_scroll_rows() -> u32 { SCROLL_ROWS as u32 }
 static FB_IRQ_GAVE_UP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn fb_lock_console() -> Option<spin::MutexGuard<'static, Framebuffer>> {
     if !sched::irqctx::in_irq() { return Some(KERNEL_FB.lock()); }
-    for _ in 0..2000 {
+    // Long enough for a holder on another CPU to finish (the holder cannot
+    // be identified: KERNEL_FB is a plain spin mutex); a holder on this CPU
+    // (the interrupted context) never releases, so the wait is bounded.
+    let spins = 20_000;
+    for _ in 0..spins {
         if let Some(g) = KERNEL_FB.try_lock() { return Some(g); }
         core::hint::spin_loop();
     }
@@ -1855,15 +1860,17 @@ fn rx_poll() {
 /// A no-op while a [`FlushBatch`] is live; that guard flushes on drop.
 #[no_mangle]
 pub fn fb_flush() {
-    if FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst) != 0 { return; }
+    let panicking = PANIC_FLUSH.load(core::sync::atomic::Ordering::Relaxed);
+    if !panicking && FLUSH_DEFER.load(core::sync::atomic::Ordering::SeqCst) != 0 { return; }
     // The flush submits GPU commands (descriptor buffers come from the buddy
     // allocator, whose lock is taken with IRQs on) and takes the device lock:
     // never from IRQ context (the printk drain at IRQ exit lands here). The
     // console thread's periodic kick (`fb_flush_deferred`) sends it.
-    if sched::irqctx::in_irq() {
-        FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-        return;
-    }
+    // Only the GPU submit is deferred from IRQ context; the shadow->framebuffer
+    // blit below is plain stores under a try-locked KERNEL_FB and still runs,
+    // so IRQ-context console output (panic, [WDOG]) reaches the screen even
+    // when no console kick ever runs.
+    let in_irq = sched::irqctx::in_irq() && !panicking;
     if HW_HOLD.load(core::sync::atomic::Ordering::SeqCst) {
         // The GPU driver owns the surface's memory path right now (see
         // `hw_hold`): keep drawing into the shadow, keep the dirty box, put
@@ -1894,6 +1901,11 @@ pub fn fb_flush() {
     };
     if let Some((x, y, w, h)) = rect {
         publish_pixels();
+        if in_irq {
+            if let Some(mut fb) = fb_lock_console() { fb.mark_dirty(x, y, w, h); }
+            FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            return;
+        }
         // Re-entry from inside a `VIRTIO_GPU` section on THIS CPU: a kernel
         // print made while the lock is held (the driver's own diagnostics, or
         // an IRQ/tick on top of a holder) stages its line and drains the
@@ -1910,12 +1922,26 @@ pub fn fb_flush() {
             FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
             return;
         }
+        if panicking {
+            // Never block on the device lock in a panic: the holder may be the
+            // context that died.
+            if let Some(mut gg) = crate::virtio_gpu::VIRTIO_GPU.try_lock() {
+                if let Some(gpu) = &mut *gg {
+                    gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
+                }
+            }
+            return;
+        }
         let mut gg = crate::virtio_gpu::VIRTIO_GPU.lock();
         if let Some(gpu) = &mut *gg {
             gpu.flush(1, x as u32, y as u32, w as u32, h as u32);
         }
     }
 }
+
+/// Set by [`console_force_reclaim`]: panic output bypasses the IRQ-context and
+/// batch gates in [`fb_flush`] and only try-locks the GPU.
+static PANIC_FLUSH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Blink tick for the text cursor (called every 200 ms from the console kick):
 /// flip the phase and put the change on screen. Does nothing while the cursor

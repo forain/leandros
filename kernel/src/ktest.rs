@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 11] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
+const EXTRA: [&str; 12] = ["irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -82,6 +82,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
     let (mut pass, mut fail, mut skip) = (0, 0, 0);
     for n in names {
         let t = match n {
+            "irqpanic" => t_irqpanic(),
             "irqctx" => t_irqctx(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -424,6 +425,23 @@ fn t_svmswitch() -> T {
         t.check(efer_off, "emergency_disable clears EFER.SVME");
         mm::buddy::free(vm_pa, 0); mm::buddy::free(code_pa, 0); mm::buddy::free(iopm_pa, 2); mm::buddy::free(msrpm_pa, 1);
     }
+    t
+}
+
+// ── irqpanic ────────────────────────────────────────────────────────────────
+
+extern "C" fn irqpanic_cb(_c: usize) { panic!("ktest irqpanic: panic from IRQ context"); }
+
+/// Opt-in, never returns: panics from an hrtimer IRQ callback so the panic text
+/// can be checked on the framebuffer without the console kick ever running.
+fn t_irqpanic() -> T {
+    let t = T::new("irqpanic");
+    // Let userspace finish booting so the panic text is the last thing drawn.
+    kthread::msleep(60_000);
+    say!("irqpanic: arming");
+    let tm = HrTimer::new(irqpanic_cb, 0, TimerMode::Irq);
+    tm.start(5_000_000, 0);
+    kthread::msleep(2000);
     t
 }
 
