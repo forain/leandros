@@ -270,7 +270,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             Err(_) => false,
         },
         write_blocks: |i, blk, buf| drivers::blkdev::write_blocks(i, blk, buf),
-        rw_pages: |i, w, blk, p| drivers::blkdev::rw_pages(i, w, blk, p),
+        rw_pages: |i, w, blk, p| {
+            use drivers::blkdev::ZcRes as D;
+            use vfs_server::block::ZcRes as V;
+            match drivers::blkdev::rw_pages(i, w, blk, p) { D::Done => V::Done, D::NoZc => V::NoZc, D::Failed => V::Failed, D::Hung(e) => V::Hung(e) }
+        },
+        dma_epoch: |i| drivers::blkdev::dma_epoch(i),
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         set_rw: |i| match drivers::blkdev::describe(i) {

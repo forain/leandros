@@ -619,6 +619,9 @@ struct Core {
     dead: AtomicBool,
     /// Bumped by every completed reset.
     gen: AtomicU32,
+    /// Bumped each time a reset saw CC.EN = 0 take effect (CSTS.RDY clear): no command of an
+    /// earlier generation can still be DMAing afterwards.
+    disabled: AtomicU64,
     /// Shutdown started: new I/O is refused, in-flight I/O drains.
     closing: AtomicBool,
     /// CC.SHN done.
@@ -1125,6 +1128,7 @@ impl CtrlState {
         if cc == 0xFFFF_FFFF { return Err("registers read all-ones"); }
         self.w32(REG_CC, cc & !CC_EN & !CC_SHN_MASK);
         if self.wait_ready(false, self.to_ms).is_err() { return Err("CSTS.RDY did not clear within CAP.TO"); }
+        self.core.disabled.fetch_add(1, Ordering::SeqCst);
         self.admin.reset_ring();
         for q in self.ioqs { q.quiesce(); }
         let ad = self.admin.depth as u32;
@@ -1592,6 +1596,7 @@ impl BlockDevice for Ns {
     fn has_volatile_cache(&self) -> bool { self.ctrl.vwc }
     /// Zero-copy: the controller DMAs to/from the caller's pinned pages (PRP list from their physical
     /// addresses), up to `max_zc` per command (MDTS-bounded, larger requests are split).
+    fn dma_epoch(&self) -> u64 { self.ctrl.core.disabled.load(Ordering::SeqCst) }
     fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<Result<(), BlkErr>> {
         let c = self.ctrl;
         if c.max_zc == 0 || pages.is_empty() || self.ss() > 4096 { return None; }
@@ -1600,8 +1605,18 @@ impl BlockDevice for Ns {
         let len = pages.len() * 4096;
         if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
         let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None }];
+        let epoch = c.core.disabled.load(Ordering::SeqCst);
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
-        if r[0].err.is_some() { self.log_fail(&r[0]); return Some(Err(BlkErr::Io)); }
+        if let Some(e) = r[0].err {
+            self.log_fail(&r[0]);
+            // No completion at all, and no reset has confirmed the controller stopped since the
+            // submit: it may still be writing into the caller's pages. A completion with an error
+            // status means the command is finished.
+            if matches!(e, CmdErr::Timeout | CmdErr::Dead) && c.core.disabled.load(Ordering::SeqCst) == epoch {
+                return Some(Err(BlkErr::Hung));
+            }
+            return Some(Err(BlkErr::Io));
+        }
         Some(Ok(()))
     }
     /// FUA only matters with a volatile cache; Linux likewise uses it iff VWC is present.
@@ -1789,6 +1804,7 @@ fn probe(dev: &PciDevice, index: usize) {
         resetting: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         gen: AtomicU32::new(0),
+        disabled: AtomicU64::new(0),
         closing: AtomicBool::new(false),
         shut_down: AtomicBool::new(false),
     }));

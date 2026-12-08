@@ -31,6 +31,7 @@ fn err(r: i32) -> Result<(), BlkErr> {
         -34 => Err(BlkErr::OutOfRange),
         -22 => Err(BlkErr::BadBuffer),
         -19 => Err(BlkErr::NoDevice),
+        -110 => Err(BlkErr::Hung),
         _ => Err(BlkErr::Io),
     }
 }

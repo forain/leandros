@@ -105,9 +105,11 @@ pub struct DiskOps {
     /// issues large requests instead of one per block.
     pub write_blocks: fn(usize, u64, &[u8]) -> bool,
     /// Zero-copy read or write of `pages.len()` 4096-byte pages (physical addresses, pinned by the
-    /// caller) at block `blk`: `(idx, write, blk, pages)`. `None`: not supported, use the buffer
-    /// calls. `Some(false)`: failed; the pages may still be a DMA target, so the caller leaks its pins.
-    pub rw_pages: fn(usize, bool, u64, &[u64]) -> Option<bool>,
+    /// caller) at block `blk`: `(idx, write, blk, pages)`; see [`ZcRes`] for who unpins when.
+    pub rw_pages: fn(usize, bool, u64, &[u64]) -> ZcRes,
+    /// Count of confirmed controller stops of backend entry `idx` (a [`ZcRes::Hung`] carries the
+    /// value read before its submit; the pages are free to unpin once this is larger).
+    pub dma_epoch: fn(usize) -> u64,
     /// Commit the device's volatile write cache.
     pub flush: fn(usize) -> bool,
     /// `[read ios, read sectors, write ios, write sectors]` of backend entry
@@ -852,13 +854,50 @@ fn zc_xfer(idx: u8, write: bool, abs: u64, buf_ptr: usize, n: usize) -> Option<i
     let mut pages = [0u64; ZC_PAGES];
     // A device writes into the pages for a read(2); it only reads them for a write(2).
     if !sched::pin_user_pages(buf_ptr, !write, &mut pages[..np]) { return None; }
+    reap_hung(o);
     match (o.rw_pages)(idx as usize, write, abs / DISK_BLOCK as u64, &pages[..np]) {
-        Some(true) => { sched::unpin_user_pages(&pages[..np]); Some((np * DISK_BLOCK) as isize) }
-        // The device may still own the pages (a controller that never answered): keep them pinned.
-        Some(false) => Some(-5),
-        None => { sched::unpin_user_pages(&pages[..np]); None }
+        ZcRes::Done => { sched::unpin_user_pages(&pages[..np]); Some((np * DISK_BLOCK) as isize) }
+        // Refused, or completed with an error status: the device is done with the pages.
+        ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); Some(-5) }
+        // Timed out with no completion: the controller may still be writing into them. Keep
+        // the pins until a controller reset confirms it stopped (`reap_hung`).
+        ZcRes::Hung(epoch) => { HUNG.lock().push(HungPins { idx, epoch, pages: pages[..np].to_vec() }); Some(-5) }
+        ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); None }
     }
 }
+
+/// Outcome of `DiskOps::rw_pages`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ZcRes {
+    /// Transferred.
+    Done,
+    /// Not supported here; nothing was submitted, the caller bounces.
+    NoZc,
+    /// Refused or failed with a completion status: the caller unpins at once.
+    Failed,
+    /// Timed out with no completion: pages stay pinned until `dma_epoch` exceeds the carried value.
+    Hung(u64),
+}
+
+struct HungPins { idx: u8, epoch: u64, pages: Vec<u64> }
+static HUNG: spin::Mutex<Vec<HungPins>> = spin::Mutex::new(Vec::new());
+
+/// Unpin the pages of timed-out requests whose controller has since been reset with CC.EN = 0
+/// confirmed.
+fn reap_hung(o: &DiskOps) {
+    let mut h = HUNG.lock();
+    if h.is_empty() { return; }
+    let mut i = 0;
+    while i < h.len() {
+        if (o.dma_epoch)(h[i].idx as usize) > h[i].epoch {
+            let e = h.swap_remove(i);
+            sched::unpin_user_pages(&e.pages);
+        } else { i += 1; }
+    }
+}
+
+/// Pages still pinned for timed-out zero-copy requests (diagnostics).
+pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
 
 /// One chunk of `read_at`: copy `len` bytes at `off` into the caller's
 /// buffer. `buf_ptr` is a user pointer and is touched with **no lock held**,

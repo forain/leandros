@@ -16,6 +16,7 @@ fn code(r: Result<(), BlkErr>) -> i32 {
         Err(BlkErr::OutOfRange) => -34,
         Err(BlkErr::BadBuffer) => -22,
         Err(BlkErr::NoDevice) => -19,
+        Err(BlkErr::Hung) => -110,
         Err(_) => -5,
     }
 }

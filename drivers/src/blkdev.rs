@@ -645,20 +645,40 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
 
 /// Zero-copy read or write of `pages.len()` 4096-byte pages (physical addresses, pinned by the
 /// caller) at logical block `blk`. `None`: the device cannot do it (use `read_blocks`/`write_blocks`).
-/// `Some(false)` is a failure after which the pages may still be a DMA target.
-pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> Option<bool> {
-    if pages.is_empty() { return None; }
+pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
+    if pages.is_empty() { return ZcRes::NoZc; }
     let _io = io_enter();
-    let e = get(dev_idx)?;
-    if write && entry_ro(dev_idx, &e) { return Some(false); }
+    let Some(e) = get(dev_idx) else { return ZcRes::NoZc };
+    // Refused before anything was submitted: the pages were never a DMA target.
+    if write && entry_ro(dev_idx, &e) { return ZcRes::Failed; }
     let len = pages.len() * BLOCK;
-    let Some(lba) = locate(&e, blk, len) else { return Some(false) };
+    let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
-    let r = e.dev.rw_pages(write, lba, pages)?;
-    let ok = r.is_ok();
-    if ok { io_account(dev_idx, write, len); }
-    Some(ok)
+    let epoch = e.dev.dma_epoch();
+    match e.dev.rw_pages(write, lba, pages) {
+        None => ZcRes::NoZc,
+        Some(Ok(())) => { io_account(dev_idx, write, len); ZcRes::Done }
+        Some(Err(BlkErr::Hung)) => ZcRes::Hung(epoch),
+        Some(Err(_)) => ZcRes::Failed,
+    }
 }
+
+/// Outcome of [`rw_pages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZcRes {
+    /// Transferred.
+    Done,
+    /// Not supported here (nothing was submitted): the caller bounces.
+    NoZc,
+    /// Refused, or completed with an error: the device no longer touches the pages.
+    Failed,
+    /// Timed out with no completion: the device may still DMA into the pages until
+    /// [`dma_epoch`] exceeds the carried value.
+    Hung(u64),
+}
+
+/// `BlockDevice::dma_epoch` of registry entry `dev_idx` (`u64::MAX`-free: 0 if the entry is gone).
+pub fn dma_epoch(dev_idx: usize) -> u64 { get(dev_idx).map_or(0, |e| e.dev.dma_epoch()) }
 
 /// Like `write_blocks` with durability flags (`blockdev::WRITE_FUA` /
 /// `WRITE_PREFLUSH`): the device honours them natively or the trait default

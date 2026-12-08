@@ -120,6 +120,9 @@ pub fn sharers(phys: usize) -> u32 {
     refs.saturating_sub(pins).max(1)
 }
 
+/// Pin references held right now (every `pin` not yet `unpin`ned).
+pub fn pinned_total() -> usize { PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) }
+
 /// True when `phys` holds at least one live pin.
 pub fn is_pinned(phys: usize) -> bool {
     if PIN_TOTAL.load(core::sync::atomic::Ordering::SeqCst) == 0 { return false; }
