@@ -1,3 +1,5 @@
 # x86_64 QEMU / generic PC
 # All applicable drivers are y (symbol defaults). NVIDIA stays n (build-all --nvidia).
 CONFIG_BOARD_QEMU=y
+# KVM host (AMD SVM): /dev/kvm only on NPT-capable AMD hosts, boot is unchanged (SVME is set when a VM first runs)
+CONFIG_KVM=y

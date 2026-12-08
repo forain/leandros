@@ -17,7 +17,7 @@ use crate::mnt;
 /// At most MAX_INST live instances besides the default 0. Instance ids are
 /// superblock ids (monotonic, never reused), so a stale mount in a namespace
 /// copy can never name a later instance.
-pub const MAX_INST: usize = 16;
+pub const MAX_INST: usize = 4096; // lane taskmax (was 16); Linux has no cap
 pub const PREFIX: &[u8] = b"/dev/.devpts/";
 
 #[derive(Clone, Copy)]

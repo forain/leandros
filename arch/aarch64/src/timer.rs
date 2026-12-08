@@ -166,10 +166,23 @@ fn write_ctl(v: u64) {
 /// hangs when two submissions read the same timestamp.
 pub fn monotonic_ns() -> u64 {
     let e = EPOCH.load(Ordering::Relaxed);
-    let f = freq();
-    if e == 0 || f == 0 { return 0; }
+    let m = MONO_MULT.load(Ordering::Relaxed);
+    if e == 0 || m == 0 { return 0; }
     let d = cntvct().wrapping_sub(e);
-    ((d as u128) * 1_000_000_000u128 / f as u128) as u64
+    (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64
+}
+
+/// Counter -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
+/// `sched::clock_mult_shift`), shared bit for bit with the vDSO. Set by the
+/// BSP's `init` before the epoch.
+static MONO_MULT: AtomicU64 = AtomicU64::new(0);
+static MONO_SHIFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// `(epoch count, mult, shift)` of the monotonic clock, or `None` before `init`.
+pub fn clock_params() -> Option<(u64, u64, u32)> {
+    let m = MONO_MULT.load(Ordering::Acquire);
+    let e = EPOCH.load(Ordering::Acquire);
+    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
 }
 
 /// Whole 10 ms ticks of real time since the BSP timer started, from the
@@ -283,6 +296,9 @@ pub fn init() {
     let now = cntvct();
     let iv = interval();
     let epoch = if cpu == 0 {
+        let (m, sh) = sched::clock_mult_shift(freq());
+        MONO_SHIFT.store(sh, Ordering::Relaxed);
+        MONO_MULT.store(m, Ordering::Release);
         EPOCH.store(now, Ordering::Release);
         now
     } else {

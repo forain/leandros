@@ -464,7 +464,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             // Switch back to kernel page table and then to scheduler
             arch_set_page_table(0);
             let kg = crate::kmodgen::switch_out();
-            context::cpu_switch_to(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
+            context::cpu_switch_to_sched(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
             crate::kmodgen::switch_in(kg);
         }
 

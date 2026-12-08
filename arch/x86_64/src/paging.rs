@@ -371,7 +371,7 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize, flags: PageTableFlags) -> O
 /// Zeros it via the HHDM virtual address.
 /// Returns the PHYSICAL address (for storage in parent PTE), or `None` on OOM.
 unsafe fn alloc_zeroed_page() -> Option<usize> {
-    let phys = mm::buddy::alloc(0)?;
+    let phys = mm::buddy::alloc_user(0)?;
     let virt = mm::phys_to_virt(phys) as *mut u8;
     virt.write_bytes(0, mm::buddy::PAGE_SIZE);
     Some(phys)
@@ -677,6 +677,16 @@ pub unsafe extern "C" fn arch_set_page_table(root: usize) {
     if root != 0 {
         // Before the CR3 write: see "Targeted TLB shootdown" above.
         publish_root(root);
+        // The CR3 write below is a full flush: ack a pending shootdown request now
+        // (generation first, as service_flush does) so a sibling that sleeps
+        // mid-syscall acks at the switch, not at its next user return.
+        {
+            let c = this_cpu();
+            if c < TRACK && mm::paging::TLB_OFF.load(Ordering::Relaxed) & 4 == 0 && FLUSH_REQ[c].load(Ordering::Relaxed)
+                && FLUSH_REQ[c].swap(false, Ordering::AcqRel) {
+                FLUSH_GEN[c].fetch_add(1, Ordering::SeqCst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "mov cr3, {r}",
@@ -763,7 +773,7 @@ pub unsafe fn debug_walk_pte(pml4_phys: usize, virt: usize) {
 /// Called by `sched::spawn_user` via an `extern "C"` declaration.
 #[no_mangle]
 pub unsafe extern "C" fn arch_alloc_page_table_root() -> usize {
-    match mm::buddy::alloc(0) {
+    match mm::buddy::alloc_user(0) {
         Some(phys) => {
             let hhdm_offset = mm::phys_to_virt(0);
             let new_pml4 = (phys + hhdm_offset) as *mut u64;

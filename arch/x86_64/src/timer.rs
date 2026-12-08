@@ -42,6 +42,15 @@ static TICKS_PER_IRQ: AtomicU32 = AtomicU32::new(0);
 static TSC_PER_TICK:  AtomicU64 = AtomicU64::new(0);
 /// The resolved TSC frequency in kHz (0 until `init`). See `resolve_tsc_khz`.
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
+/// TSC cycles -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
+/// `sched::clock_mult_shift`). Shared bit for bit with the vDSO.
+static MONO_MULT: AtomicU64 = AtomicU64::new(0);
+static MONO_SHIFT: AtomicU32 = AtomicU32::new(0);
+/// The per-CPU TSCs are not known to share one timeline (no invariant TSC and no
+/// pvclock alignment): `monotonic_ns` then never returns less than a value any
+/// CPU has already returned (`MONO_LAST`), as Linux does for an unstable clock.
+static MONO_CLAMP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static MONO_LAST: AtomicU64 = AtomicU64::new(0);
 /// Where `TSC_KHZ` came from (a `TscSource` discriminant), for `/proc/cpuinfo`
 /// readers and the boot line.
 static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
@@ -99,13 +108,42 @@ fn rdtsc() -> u64 {
 /// not the tick count with a clamped fraction, which inherited every lost tick
 /// (see `on_tick`). Falls back to the tick count until `init` has run.
 pub fn monotonic_ns() -> u64 {
-    let per = TSC_PER_TICK.load(Ordering::Relaxed);
+    let m = MONO_MULT.load(Ordering::Relaxed);
     let e = EPOCH_TSC.load(Ordering::Relaxed);
-    if per == 0 || e == 0 {
+    if m == 0 || e == 0 {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
     }
     let d = rdtsc().wrapping_sub(e);
-    ((d as u128) * 10_000_000u128 / per as u128) as u64
+    let v = (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64;
+    if MONO_CLAMP.load(Ordering::Relaxed) { v.max(MONO_LAST.fetch_max(v, Ordering::AcqRel)) } else { v }
+}
+
+/// The TSCs of all running CPUs share one timeline: architecturally invariant
+/// (synchronised at start-up by `smp.rs`) or aligned through the KVM pvclock
+/// (`pvclock.rs`). Anything else gets the global last-value clamp in
+/// `monotonic_ns` and no user-mode TSC reads.
+pub fn tsc_coherent() -> bool {
+    super::pvclock::aligned() || (tsc_invariant() && !super::pvclock::active())
+}
+
+/// Re-derive the clamp after the CPUs came up (or a CPU failed to align).
+pub fn update_coherence() {
+    MONO_CLAMP.store(!tsc_coherent(), Ordering::Release);
+}
+
+/// `(epoch TSC, mult, shift)` of the monotonic clock, or `None` before `init`.
+pub fn clock_params() -> Option<(u64, u64, u32)> {
+    let m = MONO_MULT.load(Ordering::Acquire);
+    let e = EPOCH_TSC.load(Ordering::Acquire);
+    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
+}
+
+/// The TSC is architecturally invariant (CPUID.80000007H:EDX[8]).
+pub fn tsc_invariant() -> bool {
+    unsafe {
+        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
+            && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
+    }
 }
 
 /// Ticks the BSP has had to account without their own interrupt (diagnostic).
@@ -471,8 +509,15 @@ pub unsafe fn init() {
     let (khz, src) = resolve_tsc_khz(stated, measured_khz);
     TSC_KHZ.store(khz, Ordering::Release);
     TSC_PER_TICK.store(khz * 10, Ordering::Release);
+    let (mm_, ms_) = sched::clock_mult_shift(khz * 1000);
+    MONO_SHIFT.store(ms_, Ordering::Relaxed);
+    MONO_MULT.store(mm_, Ordering::Release);
     TSC_SOURCE.store(src as u32, Ordering::Release);
     log_tsc(khz, src, stated, measured_khz);
+    if super::pvclock::bsp_init() {
+        crate::cpus::log("[TSCSYNC] KVM pvclock stable: it is the cross-CPU TSC reference\n");
+    }
+    update_coherence();
 
     // APIC ticks in the PIT window; without a PIT, or if the APIC counter did
     // not decrease (hardware oddity), assume ~1 GHz bus / 16 = 62.5 MHz APIC,
@@ -501,9 +546,54 @@ pub unsafe fn init() {
     let now = rdtsc();
     EPOCH_TSC.store(now, Ordering::Release);
     GRID_TSC.store(now, Ordering::Relaxed);
+    let dl = TSCDL_ALLOWED.load(Ordering::Relaxed)
+        && apic::under_hypervisor()
+        && core::arch::x86_64::__cpuid(1).ecx & (1 << 24) != 0
+        && src != TscSource::None;
+    TSCDL.store(dl, Ordering::Release);
+    if dl {
+        klog_line("[TIMER] TSC-deadline mode (hypervisor guest)\n");
+        tscdl_start();
+        return;
+    }
     apic::write(apic::LAPIC_TIMER_DIV,  0x3);                // divide by 16
     apic::write(apic::LAPIC_LVT_TIMER,  (1 << 17) | 32);    // periodic, vec 32
     apic::write(apic::LAPIC_TIMER_INIT, ticks_per_irq);
+}
+
+/// `timer.tscdeadline=0` turns the TSC-deadline timer off. Before [`init`].
+pub fn set_tscdeadline_allowed(on: bool) { TSCDL_ALLOWED.store(on, Ordering::Relaxed); }
+static TSCDL_ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// The local timers run in TSC-deadline mode: chosen by the BSP in [`init`]
+/// for hypervisor guests (no countdown register reads, one MSR write per irq).
+static TSCDL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Per CPU: the TSC value last written to IA32_TSC_DEADLINE (what fires next).
+static TSCDL_TARGET: [AtomicU64; sched::MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; sched::MAX_CPUS];
+const MSR_TSC_DEADLINE: u32 = 0x6E0;
+
+fn klog_line(m: &str) {
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    unsafe { klog_write_only(m.as_ptr(), m.len()); }
+}
+
+#[inline]
+fn tscdl() -> bool { TSCDL.load(Ordering::Relaxed) }
+
+/// Arm IA32_TSC_DEADLINE for the absolute TSC value `t` (IRQs masked by the caller).
+#[inline]
+unsafe fn tscdl_arm(t: u64) {
+    let cpu = super::smp::arch_cpu_id().min(sched::MAX_CPUS - 1);
+    TSCDL_TARGET[cpu].store(t, Ordering::Relaxed);
+    // Linux weak_wrmsr_fence(): the deadline write is not ordered after the
+    // LVT write or earlier stores without it.
+    core::arch::asm!("mfence", options(nostack));
+    apic::wrmsr(MSR_TSC_DEADLINE, t.max(1));
+}
+
+/// Switch this CPU's LVT timer to TSC-deadline and arm the first tick.
+unsafe fn tscdl_start() {
+    apic::write(apic::LAPIC_LVT_TIMER, (2 << 17) | 32);
+    tscdl_arm(rdtsc().wrapping_add(TSC_PER_TICK.load(Ordering::Relaxed)));
 }
 
 /// Programme this CPU's Local APIC timer using the BSP's calibration.
@@ -518,6 +608,7 @@ pub unsafe fn init_local_timer() {
     let ticks_per_irq = TICKS_PER_IRQ.load(Ordering::Acquire)
         .max(1000); // fallback guard if calibration never ran
 
+    if tscdl() { tscdl_start(); return; }
     apic::write(apic::LAPIC_TIMER_DIV,  0x3);                // divide by 16
     apic::write(apic::LAPIC_LVT_TIMER,  (1 << 17) | 32);    // periodic, vec 32
     apic::write(apic::LAPIC_TIMER_INIT, ticks_per_irq);
@@ -530,6 +621,7 @@ pub unsafe fn pm_rebase(mono_ns: u64) -> u64 {
     let per = TSC_PER_TICK.load(Ordering::Relaxed);
     let new_epoch = rdtsc().wrapping_sub(((mono_ns as u128) * per as u128 / 10_000_000u128) as u64);
     let old = EPOCH_TSC.swap(new_epoch, Ordering::SeqCst);
+    MONO_LAST.store(mono_ns, Ordering::SeqCst);
     let delta = new_epoch.wrapping_sub(old);
     GRID_TSC.store(GRID_TSC.load(Ordering::Relaxed).wrapping_add(delta), Ordering::SeqCst);
     for i in 0..TIMER_MAX_CPUS {
@@ -574,6 +666,12 @@ const LVT_PERIODIC: u32 = (1 << 17) | 32;  // periodic, vector 32
 
 /// Program a one-shot countdown of `count` (IRQs masked by the caller).
 unsafe fn program_oneshot(count: u32) {
+    if tscdl() {
+        let per = TSC_PER_TICK.load(Ordering::Relaxed).max(1);
+        let tpi = (TICKS_PER_IRQ.load(Ordering::Relaxed) as u128).max(1);
+        tscdl_arm(rdtsc().wrapping_add(((count as u128) * per as u128 / tpi) as u64));
+        return;
+    }
     apic::write(apic::LAPIC_LVT_TIMER, LVT_ONESHOT);
     apic::write(apic::LAPIC_TIMER_INIT, count.max(1));
 }
@@ -596,6 +694,10 @@ unsafe fn program_oneshot(count: u32) {
 /// mode is current, so the final write makes the periodic timer live whatever
 /// happened in between.
 unsafe fn program_periodic() {
+    if tscdl() {
+        tscdl_arm(rdtsc().wrapping_add(TSC_PER_TICK.load(Ordering::Relaxed)));
+        return;
+    }
     let cnt = TICKS_PER_IRQ.load(Ordering::Relaxed).max(1000);
     apic::write(apic::LAPIC_TIMER_INIT, cnt);
     // Test knob (`timer.dead_delay=<cpu>`): stall once inside the window.
@@ -711,6 +813,16 @@ pub fn arm_deadline(deadline_ns: u64) {
     }
     if t < os {
         ONESHOT_TSC[cpu].store(t, Ordering::Relaxed);
+        if tscdl() {
+            // Only ever pull the programmed deadline earlier: the pending one
+            // may be the next tick, which must not slip.
+            if t < TSCDL_TARGET[cpu].load(Ordering::Relaxed) {
+                unsafe { tscdl_arm(t); }
+                LAPIC_STATE[cpu].store(ST_DEADLINE, Ordering::Relaxed);
+            }
+            if flags & (1 << 9) != 0 { unsafe { core::arch::asm!("sti", options(nomem, nostack)); } }
+            return;
+        }
         let want = tsc_delta_to_count(t.saturating_sub(rdtsc()));
         // CURR reads 0 when a one-shot already expired with its interrupt
         // still pending (IRQs are masked here): that handler will see the new
@@ -742,6 +854,20 @@ fn deadline_irq(cpu: usize, next_tick: u64) -> u32 {
     }
     let os = ONESHOT_TSC[cpu].load(Ordering::Relaxed);
     let now = rdtsc();
+    if tscdl() {
+        // Always a one-shot: the earlier of the pending deadline and the next
+        // tick on the grid. ST_DEADLINE = this one may not be a tick.
+        unsafe {
+            if os < next_tick {
+                tscdl_arm(os.max(now));
+                LAPIC_STATE[cpu].store(ST_DEADLINE, Ordering::Relaxed);
+            } else {
+                tscdl_arm(next_tick.max(now));
+                LAPIC_STATE[cpu].store(ST_PERIODIC, Ordering::Relaxed);
+            }
+        }
+        return st;
+    }
     unsafe {
         if os < next_tick {
             program_oneshot(tsc_delta_to_count(os.saturating_sub(now)));
@@ -773,7 +899,9 @@ pub fn check_alive() -> bool {
     // A periodic timer cannot go quiet by itself, except through the
     // program_periodic race (see there). `timer.fixmask` bit1 clear (debug
     // knob, only settable on the command line) restores the old exemption.
-    if st == ST_PERIODIC && DBG_FIXMASK.load(Ordering::Relaxed) & 2 == 0 { return false; }
+    // TSC-deadline mode has no periodic hardware: every tick is a one-shot
+    // that a lost write or interrupt can kill, so ST_PERIODIC is checked too.
+    if st == ST_PERIODIC && !tscdl() && DBG_FIXMASK.load(Ordering::Relaxed) & 2 == 0 { return false; }
     let flags: u64;
     unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem)); }
     // Re-check with IRQs off: the tick may have landed meanwhile.

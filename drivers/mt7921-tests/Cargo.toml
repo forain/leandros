@@ -1,0 +1,18 @@
+# Host unit tests for the MT7921 pieces that need no hardware: the firmware
+# patch/RAM-code parsers (drivers/src/mt76/fw.rs). Own workspace, host target:
+#
+#   cd drivers/mt7921-tests && cargo test --target x86_64-unknown-linux-gnu
+#
+# With the real firmware in ~/.cache/leandros/alpine-fw/x86_64/current
+# (scripts/alpine_firmware.py stage x86_64) the parsers are also checked
+# against the two Alpine files; no blob is committed (orch/designs/mt7921.md 6).
+[package]
+name = "mt7921-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

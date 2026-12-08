@@ -68,6 +68,35 @@ A host frame must not carry stale tags into a guest, so each frame is stripped o
 - **Under QEMU** the outer machine is `virt,virtualization=on` (TCG), or the Mac/farm equivalents; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 - **On the Pi 5** the firmware enters the kernel at EL1 unless an EL2 hand-over is arranged. The kernel installs the EL2 stub described in [boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels) at its own EL2 -> EL1 drop, and a kexec into a `KVM=y` kernel gets EL2 back through it. A `KVM=y` kernel logs `[el] running at EL2 (VHE)` and offers `/dev/kvm` with the GICv2 vGIC; Alpine's QEMU runs nested Linux guests (`-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`, virtio-blk and virtio-net over GICv2m MSI) and live migration with the dirty ring completes. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to an EL1 hand-over otherwise.
 
+## x86 (AMD SVM): speculation mitigations and the trust model
+
+The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{svm.rs,vmrun.s}`) treats the guest as a source of branch predictor poison against the host and against other guests. What the world switch does, from the AMD APM (vol. 2 ch. 15, the Speculation Control white paper and the SRSO guidance) and observed behaviour:
+
+- **RSB fill** on every exit: 32 benign return targets before any host `ret` runs.
+- **IBPB when a CPU switches to a different VMCB** (another vCPU or another VM), unless the per-exit IBPB below already ran at the previous exit.
+- **AutoIBRS** for the host (`EFER.AIBRSE`) whenever CPUID Fn8000_0021 reports it; the host never writes `SPEC_CTRL` itself.
+- **`SPEC_CTRL` for the guest**: intercepted until the guest's first non-zero write, then the MSRPM bits are cleared and the guest owns it. The value is swapped around VMRUN (by `V_SPEC_CTRL` in the VMCB where the CPU has it, else by `rdmsr`/`wrmsr` in `vmrun.s`), and read back after each exit so `KVM_GET_MSRS` stays right. Until then, and while the value is 0, the swap is skipped.
+- **`VIRT_SPEC_CTRL` / VIRT_SSBD** (Fn8000_0008 EBX[25], offered when the host has `SPEC_CTRL.SSBD`): bit 2 of MSR `0xC001011F` is ORed into the `SPEC_CTRL` the guest runs with, and is never visible in the guest's own `SPEC_CTRL`. A guest that uses both at once loses its own SSBD bit if it clears VIRT_SSBD later (Linux guests pick one).
+- **`kvm.srso=ibpb_exit|off`** (kernel command line, **default `ibpb_exit`**): IBPB on every #VMEXIT, issued in `vmrun.s` right after the host state is back and before any host return can run on guest-trained predictors. Zen 3/4 are SRSO-affected and this kernel has no safe-RET return thunks, so the per-exit IBPB is what protects the host.
+
+### Trust model
+
+- **Default (`ibpb_exit`)**: guests are treated as untrusted. A guest cannot steer the host's or another guest's indirect branches or returns through predictor state it trained. Use this for anything that runs code you do not control.
+- **`kvm.srso=off`**: the per-exit IBPB is dropped. Do this **only when every guest is trusted** (a build farm running images you made, benchmarking): a hostile guest can then attempt SRSO-style host attacks. The other mitigations above (RSB fill, IBPB on VMCB switch, AutoIBRS) stay on.
+- The knob is boot-time only. There is no runtime switch, so a user with `/dev/kvm` cannot turn the protection off.
+- LeandrOS private, read-only `KVM_CHECK_EXTENSION` answers for tests: `0x7ff00001` = 1 with `ibpb_exit`, 0 with `off`; `0x7ff00002` = exit IBPBs issued since boot (low 31 bits).
+
+### Cost of the default
+
+Measured with `kvmtest specctrl` (a guest loop of 4000 CPUID exits handled in the kernel, TSC at 4000 loop iterations; `KVMTEST specctrl INFO` line), 10 runs per mode, median, AMD Ryzen 9 7950X desktop, LeandrOS x86_64 **nested** under Linux KVM (`-cpu host,+svm`), boot with `kvm.srso=off` and with the default:
+
+| `kvm.srso` | CPUID exit round trip (median of 10) | range |
+|---|---|---|
+| `off` | 60.1k cycles (13.4 us) | 57.9k - 68.7k |
+| `ibpb_exit` (default) | 77.5k cycles (17.3 us) | 75.9k - 79.8k |
+
+So the per-exit IBPB adds about 17k cycles (3.9 us, +29 %) to an exit that costs 60k cycles nested. The nested figure is inflated by the outer hypervisor (an L1 exit is an L0 exit plus emulation and L0 does its own barrier work on the `PRED_CMD` write), so treat it as an upper bound; the bare-metal number (an IBPB is a few thousand cycles on Zen 4) is measured by the svmperf lane (L14) in an AMD window with `kvmtest specctrl` and the `[KVM] kvm.srso=...` boot line. Under TCG `-cpu max` the host has no IBPB and the knob is a no-op.
+
 ## Tests
 
 | Suite | What it covers |

@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicU16, Ordering};
 use crate::MAX_CPUS;
 
-static GEN: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
+static GEN: [crate::Pad<AtomicU16>; MAX_CPUS] = [const { crate::Pad(AtomicU16::new(0)) }; MAX_CPUS];
 
 #[inline(always)]
 fn cpu() -> usize { (unsafe { crate::cpu_id() }).min(MAX_CPUS - 1) }

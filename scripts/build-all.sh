@@ -119,6 +119,8 @@ export LEANDROS_TC_SRC="$ROOT_DIR/scripts/toolchain"
 # "can't find crate for `core`". Pass the pinned toolchain explicitly, read from
 # the toolchain file so the pin stays in one place.
 PINNED_TOOLCHAIN="+$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT_DIR/rust-toolchain.toml" | head -1)"
+# No rustup (a plain toolchain tarball, e.g. the self-host guest): there is no "+toolchain" syntax.
+command -v rustup >/dev/null 2>&1 || PINNED_TOOLCHAIN=""
 
 # Host-side sshd userauth unit tests (fails the build on a test failure).
 "$ROOT_DIR/scripts/sshd-unit.sh" || { echo "sshd-unit tests failed"; exit 1; }
@@ -813,7 +815,7 @@ build_bottom() {
     (
         cd "$bottom_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release
     )
 
 }
@@ -852,7 +854,7 @@ build_coreutils() {
         env "$cc_var=$TOOLS_DIR/cc-$arch-musl.sh" \
             "$ar_var=$TOOLS_DIR/ar-musl.sh" \
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build --target "$target_triple" --release \
+        cargo $PINNED_TOOLCHAIN build --target "$target_triple" --release \
             --no-default-features --features feat_os_unix_musl
     )
 }
@@ -896,7 +898,7 @@ build_brush() {
     (
         cd "$brush_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build -p brush-shell --target "$target_triple" --release
+        cargo $PINNED_TOOLCHAIN build -p brush-shell --target "$target_triple" --release
     )
 }
 
@@ -979,6 +981,22 @@ build_procmax() {
         return 0
     fi
     "$ROOT_DIR/userland/procmax/build.sh" "$arch"
+}
+
+# Function to build taskmaxtest -- kernel limits past the old desktop sizes
+# (userland/taskmaxtest). Same shape as procmax.
+build_taskmaxtest() {
+    local arch="$1"
+    echo "Building $arch taskmaxtest..."
+    "$ROOT_DIR/userland/taskmaxtest/build.sh" "$arch"
+}
+
+# Function to build oomtest -- memory exhaustion must not panic the kernel
+# (userland/oomtest). Same shape as taskmaxtest.
+build_oomtest() {
+    local arch="$1"
+    echo "Building $arch oomtest..."
+    "$ROOT_DIR/userland/oomtest/build.sh" "$arch"
 }
 
 # Function to build greetd-login -- start a desktop session from a root
@@ -1141,7 +1159,7 @@ build_disktester() {
     (
         cd "$disks_dir" || exit 1
         RUSTFLAGS="-C linker=$TOOLS_DIR/linker-$arch-musl.sh -C link-self-contained=no" \
-        cargo "$PINNED_TOOLCHAIN" build -p disktester --target "$target_triple" --release --locked
+        cargo $PINNED_TOOLCHAIN build -p disktester --target "$target_triple" --release --locked
     )
 }
 
@@ -1218,7 +1236,8 @@ LIMINE_DIR="$LIMINE_CACHE_DIR/limine-$LIMINE_VERSION-binary"
 # The clang/lld musl toolchain (scripts/toolchain) backs the linker-*/cc-*/ar-musl
 # wrappers every Rust port uses. mk-sysroot.sh is idempotent ("up to date" when
 # the stamp matches), so a fresh host (the regress box) bootstraps itself here.
-for _tc_arch in aarch64 x86_64; do
+_tc_arches="aarch64 x86_64"; [[ "$ARCH" == "both" ]] || _tc_arches="$ARCH"
+for _tc_arch in $_tc_arches; do
     ./scripts/toolchain/mk-sysroot.sh "$_tc_arch" || { echo "❌ musl toolchain setup failed for $_tc_arch" >&2; exit 1; }
 done
 
@@ -1306,6 +1325,8 @@ for arch in "${ARCHS[@]}"; do
     phase build_schedstress build_schedstress "$arch"
     phase build_nmtest build_nmtest "$arch"
     phase build_procmax build_procmax "$arch"
+    phase build_taskmaxtest build_taskmaxtest "$arch"
+    phase build_oomtest build_oomtest "$arch"
     phase build_blanktest build_blanktest "$arch"
     phase build_mintest build_mintest "$arch"
     phase build_greetdlogin build_greetdlogin "$arch"

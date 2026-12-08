@@ -28,11 +28,21 @@
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::MAX_CPUS;
 
-static SEG_START: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static SC_ACC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static SEG_START: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static SC_ACC: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
+static PENDING: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(AtomicU64::new(0)) }; MAX_CPUS];
 /// Wall-clock entry time of the syscall the CPU is servicing.
 static SC_T0: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-syscall census rows (`record` in `exit`): off until `sched.sysacct=1`
+/// or the first `/proc/sysstat` read. The rows are shared by every thread of a
+/// tgid, so recording is 4 contended atomic RMWs per syscall (lane scwork).
+/// The user/kernel split (`PENDING`, `sys_ns`) is always on.
+static CENSUS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_census(on: bool) { CENSUS.store(on, Relaxed); }
+/// Called by `/proc/sysstat` generation: from now on syscalls are counted.
+#[inline]
+pub fn enable_census() { if !CENSUS.load(Relaxed) { CENSUS.store(true, Relaxed); } }
 
 const SLOTS: usize = 16384;
 static KEY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -79,8 +89,10 @@ pub(crate) fn exit(cpu: usize, tgid: u32, nr: u32, ret: isize) {
     let t = now();
     let seg = t.saturating_sub(s);
     PENDING[cpu].fetch_add(seg, Relaxed);
+    if !CENSUS.load(Relaxed) { return; }
     let total = SC_ACC[cpu].load(Relaxed) + seg;
     let wall = t.saturating_sub(SC_T0[cpu].load(Relaxed)).max(total);
+    if crate::prof::on() { crate::prof::sys(nr & 0xffff, total); }
     record(tgid, nr & 0xffff, total, wall, ret == 0);
     let sub = nr >> 16;
     if sub != 0 { record(tgid, NR_SUB_BASE | (sub & 0xfff), total, wall, ret == 0); }
@@ -92,7 +104,9 @@ const PROBE: usize = 256;
 #[inline]
 fn home(tgid: u32) -> usize { ((tgid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize }
 
-fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
+fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) { record_n(tgid, nr, ns, wall, zero, 1) }
+
+fn record_n(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool, calls: u64) {
     let key = ((tgid as u64) << 32) | (nr as u64 & 0xffff) | (1 << 31);
     let mut h = home(tgid);
     let mut tomb: Option<usize> = None;
@@ -112,7 +126,7 @@ fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
             if slot.is_none() { tomb = None; continue; } // lost a race: re-read this slot
         }
         if let Some(i) = slot {
-            CALLS[i].fetch_add(1, Relaxed);
+            CALLS[i].fetch_add(calls, Relaxed);
             NS[i].fetch_add(ns, Relaxed);
             WALL[i].fetch_add(wall, Relaxed);
             if zero { ZERO[i].fetch_add(1, Relaxed); }
@@ -124,7 +138,7 @@ fn record(tgid: u32, nr: u32, ns: u64, wall: u64, zero: bool) {
     // the key is absent, so claim the first tombstone.
     if let Some(i) = tomb {
         if KEY[i].compare_exchange(TOMB, key, Relaxed, Relaxed).is_ok() {
-            CALLS[i].fetch_add(1, Relaxed);
+            CALLS[i].fetch_add(calls, Relaxed);
             NS[i].fetch_add(ns, Relaxed);
             WALL[i].fetch_add(wall, Relaxed);
             if zero { ZERO[i].fetch_add(1, Relaxed); }
@@ -211,6 +225,9 @@ pub const NR_UFAULT: u32 = 0xfffb;
 /// Count one event of pseudo syscall `nr` for `tgid` taking `ns`.
 #[inline]
 pub fn note_ns(tgid: u32, nr: u32, ns: u64) { record(tgid, nr, ns, ns, false); }
+/// [`note_ns`] for `calls` events handled in one go (a batched page fault).
+#[inline]
+pub fn note_ns_n(tgid: u32, nr: u32, ns: u64, calls: u64) { record_n(tgid, nr, ns, ns, false, calls); }
 
 /// Count one event of pseudo syscall `nr` for `tgid` (no time).
 #[inline]

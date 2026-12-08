@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "amdfaketest"
+version = "0.1.0"
+
+[[package]]
 name = "aplay"
 version = "0.1.0"
 dependencies = [
@@ -420,6 +424,10 @@ version = "0.1.0"
 
 [[package]]
 name = "v3dmmutest"
+version = "0.1.0"
+
+[[package]]
+name = "vdsotest"
 version = "0.1.0"
 
 [[package]]

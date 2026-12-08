@@ -238,6 +238,20 @@ extern "C" {
     pub fn cpu_switch_to(old: *mut CpuContext, new: *const CpuContext);
 }
 
+// Task -> scheduler and scheduler -> task switches (see the x86_64 macro
+// below). aarch64 saves and restores the full state either way.
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    pub fn cpu_switch_to_sched(old: *mut CpuContext, new: *const CpuContext);
+    pub fn cpu_switch_from_sched(old: *mut CpuContext, new: *const CpuContext);
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn cpu_switch_to_sched(old: *mut CpuContext, new: *const CpuContext) { cpu_switch_to(old, new) }
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn cpu_switch_from_sched(old: *mut CpuContext, new: *const CpuContext) { cpu_switch_to(old, new) }
+
 /// Read this CPU's *live* TLS-base register directly, rather than trusting
 /// any `Task`-side shadow copy.
 ///
@@ -454,14 +468,22 @@ kthread_trampoline:
     ud2
 .size kthread_trampoline, .-kthread_trampoline
 
-.global cpu_switch_to
-.type   cpu_switch_to, @function
-cpu_switch_to:
+// One body, three entry points (lane ctxsw). The scheduler context never
+// uses FPU state (the kernel is soft-float) nor a user FS base, so the switch
+// into it saves the task's and restores nothing, and the switch out of it
+// restores the task's and saves nothing: one FXSAVE and one FXRSTOR per task
+// switch instead of two of each, and no RDMSR/WRMSR pair for the scheduler.
+.macro CPU_SWITCH name, savefs, savefpu, restfpu, restfs
+.global \name
+.type   \name, @function
+\name:
+.if \savefs
     mov   ecx, 0xC0000100
     rdmsr
     shl   rdx, 32
     or    rax, rdx
     mov   [rdi + 56], rax
+.endif
 
     mov   [rdi + 0],  rbx
     mov   [rdi + 8],  rbp
@@ -477,6 +499,7 @@ cpu_switch_to:
     pop   rax
     mov   [rdi + 576], rax
 
+.if \savefpu
     fxsave64  [rdi + 64]
     cmp   byte ptr [rip + AVX_ON], 0
     je    2f
@@ -497,6 +520,8 @@ cpu_switch_to:
     vextractf128 xmmword ptr [rdi + 808], ymm14, 1
     vextractf128 xmmword ptr [rdi + 824], ymm15, 1
 2:
+.endif
+.if \restfpu
     fxrstor64 [rsi + 64]
     cmp   byte ptr [rip + AVX_ON], 0
     je    3f
@@ -517,6 +542,7 @@ cpu_switch_to:
     vinsertf128 ymm14, ymm14, xmmword ptr [rsi + 808], 1
     vinsertf128 ymm15, ymm15, xmmword ptr [rsi + 824], 1
 3:
+.endif
 
     mov   rbx, [rsi + 0]
     mov   rbp, [rsi + 8]
@@ -537,14 +563,20 @@ cpu_switch_to:
     push  rax
     popfq
 
+.if \restfs
     mov   rax, [rsi + 56]
     mov   rdx, rax
     shr   rdx, 32
     mov   ecx, 0xC0000100
     wrmsr
+.endif
 
     ret
-.size cpu_switch_to, .-cpu_switch_to
+.size \name, .-\name
+.endm
+CPU_SWITCH cpu_switch_to, 1, 1, 1, 1
+CPU_SWITCH cpu_switch_to_sched, 1, 1, 0, 0
+CPU_SWITCH cpu_switch_from_sched, 0, 0, 1, 1
 
 // Signal-frame x87/SSE save/restore (see sched/src/signal.rs, mod x86_64).
 // rdi = 16-byte-aligned 512-byte FXSAVE area. The kernel is soft-float, so

@@ -86,12 +86,26 @@ config NVIDIA
 	  Both need NVIDIA's libnvrm.a (ports/openrm/build.sh).
 
 config KVM
-	bool "KVM host support (EL2/VHE; /dev/kvm, Linux KVM ioctl ABI)"
-	depends on ARCH_ARM64
+	bool "KVM host support (/dev/kvm, Linux KVM ioctl ABI)"
+	depends on ARCH_ARM64 || ARCH_X86_64
 	default n
 	help
 	  Keep the kernel at EL2 with VHE (HCR_EL2.E2H=TGE=1) instead of
 	  dropping to EL1 at boot. Off: every entry path drops to EL1 exactly
 	  as before. Cargo feature drv-kvm.
+	  On x86_64 the AMD SVM backend is used: /dev/kvm exists on a host with
+	  nested page tables, nothing else changes at boot.
+
+	  Trust model (x86_64, kernel command line kvm.srso=ibpb_exit|off):
+	  the default, ibpb_exit, issues an IBPB (indirect branch predictor
+	  barrier) on every VM exit, and the world switch also fills the return
+	  stack buffer, switches SPEC_CTRL and issues an IBPB when a CPU moves to
+	  another guest's VMCB. That protects the host (and the other guests)
+	  from branch predictor state a guest trained, including Zen SRSO, whose
+	  host-side fix (safe-RET return thunks) this kernel does not have.
+	  kvm.srso=off drops the per-exit IBPB for throughput and ASSUMES TRUSTED
+	  GUESTS: use it only where every guest is code you would run on the host
+	  anyway, never for guests of other users. docs/kernel/kvm.md has the
+	  measured cost of the default.
 
 source "drivers/Kconfig"

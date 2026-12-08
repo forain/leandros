@@ -23,7 +23,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::MAX_CPUS;
 
-static HELD: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static HELD: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// Voluntary switches made while a `spin::Mutex` was held (all reasons).
 static SWITCH_VIOLATIONS: AtomicU32 = AtomicU32::new(0);
 
@@ -46,6 +46,9 @@ pub fn account(acquired: bool) {
 /// Install the hook. Called once, early in boot (before any task runs).
 pub fn init() {
     spin::held::set_hook(account);
+    // x86_64: a spinner with IRQs masked cannot take the shootdown IPI; ack from the relax loop.
+    #[cfg(target_arch = "x86_64")]
+    spin::held::set_relax_hook(mm::paging::tlb_ack_relax);
     // Self-check, one boot line: the count must read 1 under a held lock and
     // return to where it was after the drop.
     static PROBE: spin::Mutex<()> = spin::Mutex::new(());

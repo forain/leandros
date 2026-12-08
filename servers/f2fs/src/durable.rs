@@ -338,6 +338,18 @@ fn dw(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     r
 }
 
+/// The checkpoint commit block: PREFLUSH|FUA. Every earlier block of the pack was already
+/// flushed by `dflush`, so the PREFLUSH is a cheap no-op on a drained cache; FUA makes the
+/// commit block durable on its own (native FUA bit on NVMe, write + flush elsewhere), which
+/// is the atomic step of the checkpoint.
+fn dw_commit(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
+    if !crash_pass(dev, 1) { return false; }
+    let t0 = sched::monotonic_ns();
+    let r = virtio_blk::write_blocks_flags(dev, blk, buf, drivers::blockdev::WRITE_FUA | drivers::blockdev::WRITE_PREFLUSH);
+    crate::io_charge(crate::IO_WRITE, t0);
+    r
+}
+
 /// Write `data` (whole blocks) at `blk` in requests of `WB_IO_BLOCKS`.
 /// Write a pack's Linux tail at `at` (LINUX_TAIL blocks): six zero summary
 /// blocks when `zero`, and always the footer copy of the sealed commit block.
@@ -359,7 +371,7 @@ fn write_tail(dev: usize, at: u64, cp: &[u8; BLOCK_SIZE], zero: bool, sums: Opti
 fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8; BLOCK_SIZE], tail_at: u64, zero: bool,
                 sums: Option<&[u8]>, cmds: &mut u32) -> (bool, bool) {
     if !big {
-        let c = dw(dev, cp_blkno, cp_buf);
+        let c = dw_commit(dev, cp_blkno, cp_buf);
         return (c, write_tail(dev, tail_at, cp_buf, zero, sums, cmds));
     }
     // cp_payload blocks hold Linux's SIT version bitmap: all zero = every SIT
@@ -371,7 +383,7 @@ fn commit_pack(dev: usize, big: bool, cp_blkno: u64, payload: u32, cp_buf: &[u8;
     }
     if !(write_tail(dev, tail_at, cp_buf, zero, sums, cmds) && dflush(dev)) { return (false, false); }
     let real = crate::lxchain::head_block(cp_buf, true);
-    (dw(dev, cp_blkno, &real), true)
+    (dw_commit(dev, cp_blkno, &real), true)
 }
 
 fn dws(dev: usize, blk: u64, data: &[u8], cmds: &mut u32) -> bool {

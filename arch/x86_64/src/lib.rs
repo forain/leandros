@@ -17,6 +17,10 @@ pub mod apic;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
+pub mod svm;
+#[cfg(target_arch = "x86_64")]
+pub mod kvm;
+#[cfg(target_arch = "x86_64")]
 pub mod cpus;
 #[cfg(target_arch = "x86_64")]
 pub mod pic;
@@ -32,6 +36,7 @@ pub mod s3;
 pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
+pub mod pvclock;
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_flush_cache_range(_addr: usize, _len: usize) {
@@ -136,6 +141,8 @@ pub fn init(info: &boot::BootInfo) {
     // halt. The APs do the same in smp::sched_ap_entry.
     #[cfg(target_arch = "x86_64")]
     cpufreq::init_cpu(0);
+    #[cfg(target_arch = "x86_64")]
+    svm::init_cpu(0);
 
     // Remember the boot CR3 as the canonical kernel page table.  The
     // scheduler resets every CPU to it after running a task so a freed task
@@ -162,6 +169,7 @@ pub fn init(info: &boot::BootInfo) {
             cpus::log("[SMP] nosmp: application processors NOT started (1 CPU)\n");
         } else if ok {
             unsafe { smp::smp_init(); }
+            timer::update_coherence();
         } else {
             cpus::log("[SMP] trampoline page 0x7000 is not usable RAM in the firmware memory map; application processors NOT started (1 CPU)\n");
         }
@@ -314,6 +322,27 @@ unsafe fn putc_within(c: u8, wait_cycles: u64, wedged: &core::sync::atomic::Atom
     //     later byte costs a single LSR probe instead of a whole deadline. The
     //     first probe that finds THRE clears it. So a back-pressured console
     //     costs one deadline per episode, not one per byte.
+    // Hypervisor guests: every `in` of LSR is a userspace round trip (~10 us).
+    // TX_OCC bounds how many bytes may sit in the 16-byte TX FIFO: a slot is
+    // claimed (CAS) BEFORE the byte is written, so any number of CPUs can
+    // write concurrently without ever exceeding the FIFO. Only when the bound
+    // is reached is LSR probed; THRE (FIFO empty) then releases every slot
+    // that was claimed before the probe began. Bare metal keeps one probe per
+    // byte (no accounting).
+    let batching = tx_batching();
+    if batching {
+        let mut o = TX_OCC.load(Relaxed);
+        while o < TX_FIFO {
+            match TX_OCC.compare_exchange_weak(o, o + 1, Relaxed, Relaxed) {
+                Ok(_) => {
+                    asm!("out dx, al", in("dx") 0x3F8u16, in("al") c, options(nomem, nostack));
+                    return true;
+                }
+                Err(n) => o = n,
+            }
+        }
+    }
+    let occ_before = if batching { TX_OCC.load(Relaxed) } else { 0 };
     if wedged.load(Relaxed) {
         let lsr: u8;
         asm!("in al, dx", out("al") lsr, in("dx") 0x3FDu16, options(nomem, nostack));
@@ -337,9 +366,36 @@ unsafe fn putc_within(c: u8, wait_cycles: u64, wedged: &core::sync::atomic::Atom
         }
     }
 
+    if batching {
+        // THRE: the FIFO was empty when probed, so the `occ_before` bytes
+        // claimed before the probe are out; keep later claims. This byte's
+        // slot is claimed here.
+        let _ = TX_OCC.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(occ_before) + 1));
+    }
     // Send the character
     asm!("out dx, al", in("dx") 0x3F8u16, in("al") c, options(nomem, nostack));
     true
+}
+
+/// TX FIFO depth (16550A).
+const TX_FIFO: u32 = 16;
+/// Upper bound of bytes possibly still in the TX FIFO (claimed slots).
+static TX_OCC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Serial batching applies in a hypervisor guest only (CPUID read once: it exits).
+#[cfg(target_arch = "x86_64")]
+fn tx_batching() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static HYP: AtomicU8 = AtomicU8::new(0);
+    match HYP.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let h = apic::under_hypervisor();
+            HYP.store(if h { 2 } else { 1 }, Relaxed);
+            h
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -573,4 +629,20 @@ pub unsafe extern "C" fn arch_msi_message(vector: u32, addr: *mut u64, data: *mu
     *addr = MSI_ADDR_BASE | (dest_apic_id << 12);
     *data = vector & 0xFF;
     true
+}
+
+
+/// vDSO feed: writes `[epoch cycles, mult, shift]` of the monotonic clock to
+/// `out` and returns 0 when the clock is not running yet, 1 when it is, 3 when
+/// it is also safe for userspace to read the counter itself (x86: invariant
+/// TSC; aarch64: the architected counter).
+#[no_mangle]
+pub extern "C" fn arch_clock_params(out: *mut u64) -> u32 {
+    match timer::clock_params() {
+        None => 0,
+        Some((e, m, s)) => {
+            unsafe { out.write(e); out.add(1).write(m); out.add(2).write(s as u64); }
+            1 | if timer::tsc_coherent() { 2 } else { 0 }
+        }
+    }
 }

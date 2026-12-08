@@ -250,6 +250,9 @@ pub fn init(boot_info: &boot::BootInfo) {
 
         // Initialize exception vectors
         exception::init();
+        if boot_info.cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "a64.retflush=1")) {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(exception::A64_RETFLUSH), 1);
+        }
 
         // Initialize GIC (needs virtual addresses; helpers use mm::phys_to_virt)
         // `kexec.el2dump=1`: what the previous kernel left behind (read before
@@ -407,4 +410,20 @@ pub extern "C" fn arch_irq_line_state(id: u32) -> u32 {
 pub extern "C" fn arch_irq_line_disable(id: u32) {
     if (id as usize) >= gic::NUM_IRQS || id < 32 { return; }
     gic::disable_spi(id);
+}
+
+
+/// vDSO feed: writes `[epoch cycles, mult, shift]` of the monotonic clock to
+/// `out` and returns 0 when the clock is not running yet, 1 when it is, 3 when
+/// it is also safe for userspace to read the counter itself (x86: invariant
+/// TSC; aarch64: the architected counter).
+#[no_mangle]
+pub extern "C" fn arch_clock_params(out: *mut u64) -> u32 {
+    match timer::clock_params() {
+        None => 0,
+        Some((e, m, s)) => {
+            unsafe { out.write(e); out.add(1).write(m); out.add(2).write(s as u64); }
+            1 | if true { 2 } else { 0 }
+        }
+    }
 }

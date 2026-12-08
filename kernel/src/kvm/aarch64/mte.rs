@@ -20,7 +20,7 @@
 use super::*;
 
 /// ID_AA64PFR1_EL1.MTE >= 2: the host implements allocation tags (FEAT_MTE2 or later).
-pub(super) fn host_has_mte() -> bool {
+pub(in super::super) fn host_has_mte() -> bool {
     (arch::host_regs().id[4][1] >> 8) & 0xf >= 2
 }
 
@@ -122,7 +122,7 @@ fn copy_frame_tags(src: usize, dst: usize) -> bool {
 impl Vm {
     /// `KVM_ARM_MTE_COPY_TAGS` (Linux `kvm_vm_ioctl_mte_copy_tags`): bytes of guest memory covered, or -errno when
     /// nothing was copied.
-    pub(super) fn mte_copy_tags(&self, c: &KvmArmCopyMteTags) -> isize {
+    pub(in super::super) fn mte_copy_tags(&self, c: &KvmArmCopyMteTags) -> isize {
         if !self.mte() || c.reserved != [0; 2] || c.flags & !KVM_ARM_TAGS_FROM_GUEST != 0 { return -22; }
         if c.length & 0xfff != 0 || c.guest_ipa & 0xfff != 0 || c.length > i32::MAX as u64 { return -22; }
         let from_guest = c.flags & KVM_ARM_TAGS_FROM_GUEST != 0;
@@ -162,7 +162,7 @@ impl Vm {
     pub fn mte(&self) -> bool { self.mte.load(Ordering::Acquire) }
 
     /// `KVM_ENABLE_CAP(KVM_CAP_ARM_MTE)` (Linux `kvm_vm_ioctl_enable_cap`).
-    pub(super) fn enable_mte(&self, c: &KvmEnableCap) -> isize {
+    pub(in super::super) fn enable_mte(&self, c: &KvmEnableCap) -> isize {
         if c.flags != 0 || !host_has_mte() { return -22; }
         // Lock order: slots_lock -> vcpus -> (slots, address space). No holder of the address-space lock (the
         // fault path, the mm invalidate hook) ever takes slots_lock, so there is no inversion with the
@@ -180,7 +180,7 @@ impl Vm {
     }
 
     /// Every existing memslot is backed by MTE-capable host memory.
-    pub(super) fn slots_mte_ok(&self) -> bool {
+    pub(in super::super) fn slots_mte_ok(&self) -> bool {
         let st = self.slots.lock();
         (0..KVM_NR_MEMSLOTS as usize).all(|i| match st.get(i) {
             Some(s) => Self::range_mte_ok(s.hva, s.size),
@@ -189,7 +189,7 @@ impl Vm {
     }
 
     /// Linux `kvm_vma_mte_allowed` over `[hva, hva+len)`: anonymous and shmem VMAs only (holes are not checked).
-    pub(super) fn range_mte_ok(hva: u64, len: u64) -> bool {
+    pub(in super::super) fn range_mte_ok(hva: u64, len: u64) -> bool {
         let end = hva.saturating_add(len);
         sched::with_current_address_space_mut(|as_| {
             let mut p = hva as usize;
@@ -208,7 +208,7 @@ impl Vm {
     /// Before stage 2 maps frame `pa`: clear its allocation tags once (`mm::mtetag`, Linux `PG_mte_tagged`). The
     /// mark belongs to the physical frame, so unmapping and re-pinning the same frame keeps the guest's tags;
     /// it is dropped only when the frame is freed. A racing vCPU cannot map a half-cleared page (`PREP` lock).
-    pub(super) fn mte_prepare(&self, pa: u64) -> bool {
+    pub(in super::super) fn mte_prepare(&self, pa: u64) -> bool {
         mm::mtetag::prepare(pa as usize, || clear_page_tags(pa))
     }
 }

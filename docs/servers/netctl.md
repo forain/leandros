@@ -28,7 +28,7 @@ Implementation lanes:
 | Overflow | Lossless. The queue is dropped, then `RESYNC` and a fresh snapshot follow |
 | Profiles | `/etc/leandros/network/profiles.{a,b}`, A/B slots, `seq` + CRC-32, newest valid wins. Userland writes them, the kernel reads them |
 | Interfaces | `lo` = ifindex 1. Wired NICs are `eth0`, `eth1`, …, and Wi-Fi is `wifi0`. Default route metric: wired 100, Wi-Fi 600 |
-| Security | WPA2-PSK; WPA3-Personal (SAE) and 802.11w management frame protection on radios that report `wifi_caps::SAE` / `PMF` (today the simulated radio `wifi_sim`; the Intel driver reports neither, real-AP WPA3 is unverified) |
+| Security | WPA2-PSK and WPA3-Personal (SAE) with 802.11w management frame protection on radios that report `wifi_caps::SAE` / `PMF`: the simulated radio `wifi_sim`, the Intel driver (`iwlwifi.sae=0` forces WPA2) and, through host SAE with external auth, the Pi 5 Broadcom chip (see below) |
 
 ## Permission model
 
@@ -193,7 +193,7 @@ These are both `NETCTL_GET_*` elements and event payloads. Their sizes are multi
 
 Notes for clients:
 
-- `JOINABLE` is set when this interface can join the BSS now: open, or PSK/PSK-SHA256 with CCMP, and SAE once supported. Clients hide or grey out other BSSs. The NM shim hides SAE-only APs and shows transition APs as PSK.
+- `JOINABLE` is set when this interface can join the BSS now: open, or PSK/PSK-SHA256 with CCMP, and SAE or PMF-protected networks when the radio has `wifi_caps::SAE` + `PMF`. Clients hide or grey out other BSSs. The NM shim advertises SAE only when the kernel reports the `SAE` feature; otherwise a transition AP is shown as PSK only.
 - `nm_flags`/`wpa_flags`/`rsn_flags` are computed as NM computes them (AKM 1/3/5 → 802_1X, 2/4/6 → PSK, 8/9/24/25 → SAE, 18 → OWE, 12/13 → EAP_SUITE_B_192; the CCMP/TKIP pairwise and group bits; PRIVACY from the capability field), so the shim passes them through unchanged.
 - `quality` is NM's `Strength`: clamp(dBm, -100, -40), mapped linearly to 0..100 (`util::quality_from_dbm`).
 
@@ -347,7 +347,7 @@ Rules a client may rely on:
   - A transition AP falls back to PSK only for protocol reasons (status 77, H2E mismatch).
   - It never falls back on `WRONG_KEY`.
 
-WPA3 and roaming (`wifi_sae.rs`, `wifi_sim.rs`): a radio with `wifi_caps::SAE` + `PMF` joins SAE-only and MFPR networks. SAE runs on group 19 with hash-to-element (hunt-and-peck for APs without H2E), anti-clogging tokens and PMKSA caching per (BSS, secret); the 4-way handshake then uses key descriptor version 3 and installs the IGTK, and management frames are BIP-CMAC-128 protected: a deauthentication without a valid MIC or with a replayed packet number is ignored, SA Query requests are answered. A transition-mode AP (`PSK` + `SAE`) is joined with SAE, falling back to PSK if SAE fails for a reason other than the key. A radio with `wifi_caps::ROAM` (+ `SCAN_CONNECTED`) roams: the background scan (signal below -75 dBm, `wifi_pure::ROAM_SCAN_MS`) looks for a joinable BSS of the same SSID at least `ROAM_MARGIN_DB` (10 dB) stronger and reassociates to it, reusing the PMKSA when it has one. Not verified against a real WPA3 AP; the SAE key derivation is checked against RFC 5903/9380 vectors (`drivers/iwlwifi-tests`, `sae_selftest`) and by the simulator, not against a hostapd capture.
+WPA3 and roaming (`wifi_sae.rs`, `wifi_sim.rs`): a radio with `wifi_caps::SAE` + `PMF` joins SAE-only and MFPR networks. SAE runs on group 19 with hash-to-element (hunt-and-peck for APs without H2E), anti-clogging tokens and PMKSA caching per (BSS, secret); the 4-way handshake then uses key descriptor version 3 and installs the IGTK, and management frames are BIP-CMAC-128 protected: a deauthentication without a valid MIC or with a replayed packet number is ignored, SA Query requests are answered. A transition-mode AP (`PSK` + `SAE`) is joined with SAE, falling back to PSK if SAE fails for a reason other than the key. A radio with `wifi_caps::ROAM` (+ `SCAN_CONNECTED`) roams: the background scan (signal below -75 dBm, `wifi_pure::ROAM_SCAN_MS`) looks for a joinable BSS of the same SSID at least `ROAM_MARGIN_DB` (10 dB) stronger and reassociates to it, reusing the PMKSA when it has one. Real hardware: iwlwifi runs the same SAE code (`wifi_sae.rs`) against a real transition-mode AP, with the msg3 RSNE/RSNXE compared parsed against the beacon and the Transition Disable KDE honoured. The PSK fallback happens only when the AP never answers SAE; once SAE worked for a profile on a BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for it and that state is stored in the profile slot file (the `SAE_ONLY` flag and `sae_bss`), so it survives a reboot. `netctl forget-sae SSID|UUID` clears it, as does setting the profile's akm to `psk`. On the Pi 5 the CYW43455 firmware lists `sae_ext` and `mfp` but not `sae`, so [`brcmf`](../../drivers/src/brcmf/netdev.rs) does SAE on the host: the firmware asks for it with an external-auth event, the host runs the commit/confirm exchange (H2E when the AP's RSNXE asks for it), does the 4-way itself and authorizes the port afterwards. A host PMKSA cache backs reconnects, but the firmware requests external auth on every join, so a reconnect is still a full exchange. The SAE key derivation is checked against RFC 5903/9380 and hostapd vectors (`drivers/iwlwifi-tests`, `sae_selftest`) and the SAE point arithmetic is branch-free and constant-time.
 
 ## Profiles file
 
@@ -471,7 +471,7 @@ It is dropped when a stored profile has the same SSID. It cannot be edited throu
 
 ## The `netctl` command
 
-[`userland/netctl`](../../userland/netctl/src/main.rs) takes `-h`/`--help` on every subcommand (usage on stdout, exit 0, no action), rejects an unknown option with exit 2, and accepts an SSID that starts with `-` after `--`. A help request before any `--` never reaches the daemon, so `netctl connect --help` no longer tries to join an SSID named `--help`; `netctltest` has CLI cases for it.
+[`userland/netctl`](../../userland/netctl/src/main.rs) takes `-h`/`--help` on every subcommand (usage on stdout, exit 0, no action), rejects an unknown option with exit 2, and accepts an SSID that starts with `-` after `--`. Besides the connection commands (`connect`, `save`, `forget`, `profiles`, `watch`, ...) it has `forget-sae SSID|UUID` (clear the stored WPA3 state of a profile) and `duid`, which init runs at boot to hand the persisted DHCPv6 DUID to the net server ([networking.md](networking.md)). A help request before any `--` never reaches the daemon, so `netctl connect --help` no longer tries to join an SSID named `--help`; `netctltest` has CLI cases for it.
 
 ## Code and tests
 

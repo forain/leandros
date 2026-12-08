@@ -69,6 +69,8 @@ power cycle) is never written: a bad trial is recovered by power-cycling.
   pi-promote             trial -> good (old good -> prev), in the root only
   pi-status              slots, running kernel, cmdline (redacted: length + sha8 + marker)
   pi-card VERB           card kernel via tryboot: status|setup|stage|try|commit|abort|rollback [--dry-run]
+  dev-sync [--dry-run] [--list] [--arch x86_64]   same engine for the laptop's root (x86_64 build;
+                         refuses sshd/init older than HEAD); pi-sync takes --arch too
   pi-sync [--dry-run] [--list] [--board B]
                          update the root fs in place from the current aarch64
                          build (sha256 diff, changed files only; keeps
@@ -1246,6 +1248,21 @@ def main():
     p.add_argument("--plan-out", help="also write the full change list to this file")
     p.add_argument("--board", default="rpi5", help="LEANDROS_BOARD for the manifest ('' = QEMU virt)")
     p.add_argument("--manifest", help="use this manifest.json instead of generating one")
+    p.add_argument("--arch", default="aarch64", choices=["aarch64", "x86_64"])
+    p.add_argument("--guard", action="store_true", help="refuse build output older than HEAD (always on for x86_64)")
+    p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--prune-owned", action="store_true", help="also delete files the target's old apk db owned that the new image no longer ships (never keep/skip paths); --dry-run --list shows them")
+    p.add_argument("--old-db", help="with --prune-owned: an older /lib/apk/db/installed to take ownership from (default: the target's current one)")
+    p.add_argument("--prune-only", action="append", metavar="GLOB", help="with --prune-owned: only prune paths matching GLOB (repeatable)")
+    p = sub.add_parser("dev-sync", help="update the target's root fs in place from the current x86_64 build (laptop); same engine as pi-sync")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--list", action="store_true")
+    p.add_argument("--plan-out"); p.add_argument("--manifest")
+    p.add_argument("--board", default="", help="LEANDROS_BOARD for the manifest (default none)")
+    p.add_argument("--arch", default="x86_64", choices=["aarch64", "x86_64"])
+    p.add_argument("--guard", action="store_true"); p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--prune-owned", action="store_true", help="also delete files the target's old apk db owned that the new image no longer ships (never keep/skip paths)")
+    p.add_argument("--old-db", help="with --prune-owned: an older apk db text to take ownership from")
+    p.add_argument("--prune-only", action="append", metavar="GLOB", help="with --prune-owned: only prune paths matching GLOB (repeatable)")
     a = ap.parse_args()
 
     if a.cmd == "keygen":
@@ -1276,7 +1293,7 @@ def main():
         "status": cmd_status, "push": cmd_push, "pull": cmd_pull, "deploy-files": cmd_deploy_files,
         "deploy-kernel": cmd_deploy_kernel, "espctl": cmd_espctl, "logs": cmd_logs,
         "reboot": cmd_reboot, "wait": cmd_wait, "forget-host": cmd_forget_host,
-        "pi-deploy": cmd_pi_deploy, "pi-boot": cmd_pi_boot, "pi-promote": cmd_pi_promote, "pi-status": cmd_pi_status, "pi-sync": cmd_pi_sync, "pi-card": cmd_pi_card,
+        "pi-deploy": cmd_pi_deploy, "pi-boot": cmd_pi_boot, "pi-promote": cmd_pi_promote, "pi-status": cmd_pi_status, "pi-sync": cmd_pi_sync, "dev-sync": cmd_pi_sync, "pi-card": cmd_pi_card,
     }[a.cmd](t, a)
 
 

@@ -8,6 +8,11 @@
 
 core::arch::global_asm!(include_str!("exception_asm.s"));
 
+/// `a64.retflush=1` on the kernel cmdline: `ret_to_user` rewrites TTBR0 and
+/// flushes the local TLB on every return (the pre-F1 behaviour). Read by asm.
+#[no_mangle]
+pub static mut A64_RETFLUSH: u8 = 0;
+
 extern "C" {
     fn serial_print(ptr: *const u8, len: usize);
     fn print_hex(n: usize);

@@ -65,7 +65,7 @@ for b in boots:
         captured = ""
         try:
             p = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), arch, rtag, "--suite", "deadtimer",
-                                "--cmdline", f"timer.dead_delay={cpu} timer.fixmask={m}"],
+                                "--cmdline", f"timer.dead_delay={cpu} timer.fixmask={m} timer.tscdeadline=0"],
                                env=env, timeout=BOOT_TIMEOUT, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, errors="replace")
             captured = p.stdout or ""

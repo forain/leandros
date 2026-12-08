@@ -12,10 +12,12 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
 
 pub(super) fn ioctl(pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(r) = archm::dev_ioctl(cmd, arg) { return r; }
     match cmd {
         KVM_GET_API_VERSION => KVM_API_VERSION as isize,
         KVM_CHECK_EXTENSION => check_extension(arg as u32, vgic().is_some()) as isize,
-        KVM_GET_VCPU_MMAP_SIZE => KVM_VCPU_MMAP_SIZE as isize,
+        KVM_GET_VCPU_MMAP_SIZE => archm::mmap_size() as isize,
         KVM_CREATE_VM => vm::create(pid, arg),
         _ => -25,
     }

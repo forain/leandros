@@ -216,6 +216,12 @@ pm_s3_resume64:
     mov   rax, qword ptr [rbx + 16]
     mov   cr3, rax
     mov   rsp, qword ptr [rbx]
+    // GS_BASE is 0 after resume: the BSP's per-CPU block (arch_cpu_id() = gs:[16]).
+    lea   rax, [rip + LEANDROS_PERCPU]
+    mov   rdx, rax
+    shr   rdx, 32
+    mov   ecx, 0xC0000101
+    wrmsr
     call  s3_restore_cpu
     popfq
     pop   r15
@@ -298,6 +304,7 @@ pub unsafe fn prepare_wake(beep: bool) -> Result<(), &'static str> {
 
 /// Snapshot the BSP control state (IF must be off).
 pub unsafe fn save_ctx() {
+    super::kvm::svm::suspend_prepare();
     let c = &mut *addr_of_mut!(S3_CTX);
     asm!("mov {}, cr0", out(reg) c.cr0, options(nomem, nostack));
     asm!("mov {}, cr3", out(reg) c.cr3, options(nomem, nostack));
@@ -321,6 +328,7 @@ pub unsafe fn save_ctx() {
 /// already back (assembly above); this redoes everything the per-CPU init does.
 #[no_mangle]
 pub unsafe extern "C" fn s3_restore_cpu() {
+    super::kvm::svm::resume_note();
     super::enable_sse(false);
     paging::init_pat_ap();
     gdt::init_cpu(0); // rewrites the TSS descriptor as available: ltr cannot #GP on BUSY

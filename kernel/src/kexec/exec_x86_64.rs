@@ -152,6 +152,7 @@ pub fn prepare(img: &Loaded, map: &[super::info::Raw]) -> Result<(), isize> {
 /// Interrupts masked, devices quiesced, `prepare` done. Never returns.
 pub fn stop_and_jump() -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+    arch_x86_64::kvm::svm::emergency_disable();
     let me = unsafe { arch_x86_64::smp::arch_cpu_id() };
     let n = arch_x86_64::cpus::assigned();
     log("[KEXEC] stopping ");

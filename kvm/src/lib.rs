@@ -20,3 +20,4 @@ pub mod esr;
 pub mod dirtyring;
 pub mod mmio;
 pub mod vgic;
+pub mod x86;

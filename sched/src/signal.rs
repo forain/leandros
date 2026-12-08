@@ -287,6 +287,36 @@ pub(crate) fn has_deliverable_signal_locked(
     false
 }
 
+/// True when the frame's user RIP is canonical (lower half). `iretq`/`sysretq`
+/// to a non-canonical RIP raise #GP in ring 0 (Intel): the kernel would hang.
+#[cfg(target_arch = "x86_64")]
+pub fn user_rip_ok(frame_ptr: usize) -> bool {
+    if frame_ptr == 0 { return true; }
+    let f = unsafe { &*(frame_ptr as *const crate::context::UserFrame) };
+    f.rip < (1u64 << 47)
+}
+
+/// Linux `force_sig(SIGSEGV)` for a non-canonical return RIP: queue SIGSEGV
+/// (si_addr = the bad RIP) and deliver it; if it is fatal, or the handler
+/// address itself is non-canonical, kill the group.
+#[cfg(target_arch = "x86_64")]
+pub fn force_noncanonical_sigsegv(frame_ptr: usize) {
+    const SIGSEGV: u32 = 11;
+    let bad = unsafe { (*(frame_ptr as *const crate::context::UserFrame)).rip };
+    if !fault_signal(SIGSEGV, crate::task::SEGV_MAPERR, bad as usize) {
+        super::exit_group_signal(SIGSEGV);
+    }
+    deliver_pending_signals(frame_ptr, &mut None);
+    if !user_rip_ok(frame_ptr) { super::exit_group_signal(SIGSEGV); }
+}
+
+/// Called by `fork_ret_to_user` (a child copies its parent's frame).
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn user_rip_fixup(frame_ptr: usize) {
+    if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
+}
+
 /// Check for pending signals on the currently-running task and deliver the
 /// first pending, unmasked signal.
 ///
@@ -316,6 +346,12 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
     super::cpu_timer_check();
     deliver_pending_signals(frame_ptr, &mut restart);
     if let Some(r) = restart { rewind_syscall(frame_ptr, r); }
+    // x86-64: a non-canonical user RIP (syscall at 0x7ffffffffffe, forged
+    // sigcontext) must never reach iretq/sysretq: it #GPs in ring 0.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !user_rip_ok(frame_ptr) { force_noncanonical_sigsegv(frame_ptr); }
+    }
     // The delivery loop can park a stopped thread and resume it on another
     // CPU; the dispatch re-armed the flag, so honour it before user space.
     if super::rseq::resume_pending() {
@@ -326,24 +362,31 @@ pub extern "C" fn check_and_deliver_signals(frame_ptr: usize) {
 
 // ── Syscall restart (SA_RESTART) ─────────────────────────────────────────────
 
-/// Per-CPU `(nr + 1, a0)` of the syscall that just returned -ERESTARTSYS,
-/// set by the dispatcher and consumed by the `check_and_deliver_signals` call
-/// that immediately follows on the same CPU (IRQs are masked in between, so
-/// neither a migration nor another return path can interleave).
-static RESTART_NR: [core::sync::atomic::AtomicU64; super::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::MAX_CPUS];
-static RESTART_A0: [core::sync::atomic::AtomicU64; super::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; super::MAX_CPUS];
+/// Per-TASK `(nr + 1, a0)` of the syscall that just returned -ERESTARTSYS,
+/// indexed by the task's run-queue slot (lane scwork, irqsys review M4): set by
+/// the dispatcher, consumed by the `check_and_deliver_signals` call that
+/// follows for the same task. Per task rather than per CPU so that a
+/// reschedule (and migration) between the two cannot hand the record to
+/// another task or lose it.
+static RESTART_NR: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
+static RESTART_A0: [core::sync::atomic::AtomicU64; super::runqueue::MAX_TASKS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; super::runqueue::MAX_TASKS];
+
+/// A new task in slot `i` starts with no pending restart.
+pub(crate) fn clear_restart(i: usize) {
+    RESTART_NR[i].store(0, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Record that the syscall being returned from on this CPU may be restarted
 /// (the dispatcher reports EINTR to the frame; see
 /// [`check_and_deliver_signals`]).
 pub fn note_syscall_restart(nr: usize, a0: usize, sa_restart_ok: bool) {
     use core::sync::atomic::Ordering::Relaxed;
-    let cpu = unsafe { super::cpu_id() };
-    RESTART_A0[cpu].store(a0 as u64, Relaxed);
+    let Some(i) = super::current_slot_idx() else { return };
+    RESTART_A0[i].store(a0 as u64, Relaxed);
     let nohand = if sa_restart_ok { 0 } else { RESTART_NOHAND };
-    RESTART_NR[cpu].store((nr as u64 + 1) | nohand, Relaxed);
+    RESTART_NR[i].store((nr as u64 + 1) | nohand, Relaxed);
 }
 
 /// Set in the `RESTART_NR` record for -ERESTARTNOHAND: restart only if no
@@ -353,10 +396,10 @@ const RESTART_NOHAND: u64 = 1 << 63;
 
 fn take_syscall_restart() -> Option<(u64, u64)> {
     use core::sync::atomic::Ordering::Relaxed;
-    let cpu = unsafe { super::cpu_id() };
-    let nr = RESTART_NR[cpu].swap(0, Relaxed);
+    let i = super::current_slot_idx()?;
+    let nr = RESTART_NR[i].swap(0, Relaxed);
     if nr == 0 { return None; }
-    Some(((nr & !RESTART_NOHAND) - 1 | (nr & RESTART_NOHAND), RESTART_A0[cpu].load(Relaxed)))
+    Some(((nr & !RESTART_NOHAND) - 1 | (nr & RESTART_NOHAND), RESTART_A0[i].load(Relaxed)))
 }
 
 /// Point the user frame back at the syscall instruction with its original
@@ -389,7 +432,7 @@ pub(crate) fn park_for_group_exit() -> ! {
 fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
     // Lane percpu sync wake: a wake this syscall deferred is paid on the way
     // out to user space (the task did not block, so this CPU stays busy).
-    super::percpu::flush_sync_kick();
+    super::percpu::flush_sync_kick_syscall();
     if frame_ptr == 0 { return; }
 
     let pid = super::current_pid();
@@ -1086,7 +1129,7 @@ pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::ta
     // A parent parked in wait4/waitid(WUNTRACED/WCONTINUED) sleeps on its
     // WAIT-class tag, which only exits used to wake: without this the stop
     // report waited out the 1 s park backstop.
-    super::request_poll_wake_key(super::poll_key(super::poll_class::WAIT, parent_tgid));
+    super::wake_poll_key_soon(super::poll_key(super::poll_class::WAIT, parent_tgid));
     let suppressed = {
         let rq = super::RUN_QUEUE.lock();
         rq.find_pid(parent_tgid)

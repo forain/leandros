@@ -18,6 +18,12 @@ pub mod hostvis_core;
 #[path = "../../src/v3d_va_core.rs"]
 pub mod v3d_va_core;
 
+#[path = "../../src/drm_fmt.rs"]
+pub mod drm_fmt;
+
+#[cfg(test)]
+mod drm_fmt_tests;
+
 #[cfg(test)]
 mod v3d_va_tests {
     use super::v3d_va_core::*;

@@ -13,6 +13,7 @@ impl Vm {
             None => return -9,
         };
         let ev = match IoEvent::from_abi(a, slot) { Ok(e) => e, Err(e) => return -(e as isize) };
+        if ev.pio && !cfg!(target_arch = "x86_64") { return -22; }
         let mut list = self.ioevents.lock();
         if dereg {
             match list.iter().position(|x| *x == ev) {
@@ -20,7 +21,7 @@ impl Vm {
                 None => -2,
             }
         } else {
-            if list.iter().any(|x| x.addr == ev.addr && x.target == slot && x.datamatch == ev.datamatch && (x.len == ev.len)) { return -17; }
+            if list.iter().any(|x| x.addr == ev.addr && x.target == slot && x.datamatch == ev.datamatch && x.pio == ev.pio && (x.len == ev.len)) { return -17; }
             vfs::eventfd_slot_ref(slot);
             list.push(ev);
             0
@@ -29,9 +30,12 @@ impl Vm {
 
     /// For kvm-run: an MMIO write of `len` bytes (`val` zero-extended) at `ipa`.
     /// True when a registered eventfd took it (no exit to userspace).
-    pub fn try_ioeventfd(&self, ipa: u64, len: u32, val: u64) -> bool {
+    pub fn try_ioeventfd(&self, ipa: u64, len: u32, val: u64) -> bool { self.try_ioeventfd_bus(false, ipa, len, val) }
+
+    /// Same for either bus (x86 port I/O when `pio`).
+    pub fn try_ioeventfd_bus(&self, pio: bool, addr: u64, len: u32, val: u64) -> bool {
         let mut hit = false;
-        for e in self.ioevents.lock().iter().filter(|e| e.matches(ipa, len, val)) {
+        for e in self.ioevents.lock().iter().filter(|e| e.matches_bus(pio, addr, len, val)) {
             vfs::eventfd_slot_signal(e.target);
             hit = true;
         }

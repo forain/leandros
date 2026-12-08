@@ -1,6 +1,6 @@
 # Remote machines and trial kernels
 
-The real test machines — the HP EliteBook 840 G5 laptop and the PC, both booted from a USB stick — are driven over SSH instead of being re-flashed for every change. [`scripts/remote.py`](../../scripts/remote.py) runs on the development Mac with its OpenSSH client against the guest's russh `sshd` ([../userland/programs.md](../userland/programs.md#sshd)), as root and by key, and uses `/usr/sbin/espctl` in the guest to manage the boot partition. A kernel is tried as a one-shot *trial* boot entry, so a bad kernel cannot brick the stick. The same tool works against a QEMU VM.
+The real test machines — the HP EliteBook 840 G5 laptop and the PC, both booted from a USB stick — are driven over SSH instead of being re-flashed for every change. [`scripts/remote.py`](../../scripts/remote.py) runs on the development machine with its OpenSSH client against the guest's russh `sshd` ([../userland/programs.md](../userland/programs.md#sshd)), as root and by key, and uses `/usr/sbin/espctl` in the guest to manage the boot partition. A kernel is tried as a one-shot *trial* boot entry, so a bad kernel cannot brick the stick. The same tool works against a QEMU VM.
 
 ## Reaching the machine
 
@@ -13,7 +13,7 @@ python3 scripts/remote.py status            # kernel, uptime, cmdline, boot entr
 - The key is `~/.ssh/leandros_remote` (`LEANDROS_REMOTE_KEY` overrides; `remote.py keygen` creates it). `write-usb.sh` copies its public half to the ESP as `/leandros/authorized_keys`, and `espctl boot` imports it into `/root/.ssh` on every boot. Root logs in by key only. `remote.py setup` prints the one-time steps when no key is on the stick.
 - Host keys are kept in `~/.ssh/leandros_known_hosts`; a re-flashed stick has a new one (`remote.py forget-host`).
 - The machine gets its address by DHCP, on Ethernet or on Wi-Fi with the saved profiles ([../servers/netctl.md](../servers/netctl.md)). The console line `DHCP configured, address: X (ifname)` is printed once per interface.
-- `LEANDROS_REMOTE=qemu` reads the SLIRP port forward that the QEMU driver recorded for `LEANDROS_RUN_ID`. Use `LEANDROS_NET=user` for it: under `socket_vmnet` the Mac cannot reach the guest. A stick image built with `scripts/write-usb.sh <arch> --image <img>` and booted with `LEANDROS_USB_STICK=<img>` has the laptop's ESP, log partition and boot entries.
+- `LEANDROS_REMOTE=qemu` reads the SLIRP port forward that the QEMU driver recorded for `LEANDROS_RUN_ID`. Use `LEANDROS_NET=user` for it: under `socket_vmnet` a macOS host cannot reach the guest. A stick image built with `scripts/write-usb.sh <arch> --image <img>` and booted with `LEANDROS_USB_STICK=<img>` has the laptop's ESP, log partition and boot entries.
 
 ## Commands
 
@@ -67,7 +67,7 @@ Since lane netwatch2 (2026-10-24) the watchdog does not only look at boot. When 
 
 ### When a trial does not come back
 
-**systemd-boot dual boot (EliteBook NVMe).** The firmware boots systemd-boot whose default is Linux; LeandrOS is `leandros.conf`. The kernel has no EFI runtime SetVariable, so LeandrOS cannot set `LoaderEntryOneShot` itself. Use `--via-linux USER@HOST` (or `LEANDROS_DUALBOOT_LINUX=forain@172.16.149.179`) with `reboot` / `deploy-kernel --reboot`: after the trial is armed and LeandrOS reboots, remote.py waits for the Linux sshd, runs `sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot`, then waits for LeandrOS as usual. Opt-in; a no-op when unset, and ignored on QEMU and the Pi.
+**systemd-boot dual boot (EliteBook NVMe).** The firmware boots systemd-boot whose default is Linux; LeandrOS is `leandros.conf`. The kernel has no EFI runtime SetVariable, so LeandrOS cannot set `LoaderEntryOneShot` itself. Use `--via-linux USER@HOST` (or `LEANDROS_DUALBOOT_LINUX=USER@HOST`) with `reboot` / `deploy-kernel --reboot`: after the trial is armed and LeandrOS reboots, remote.py waits for the Linux sshd, runs `sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot`, then waits for LeandrOS as usual. Opt-in; a no-op when unset, and ignored on QEMU and the Pi.
 
 
 `deploy-kernel --reboot` and `reboot` wait 300 s by default and then say what to do:
@@ -75,7 +75,7 @@ Since lane netwatch2 (2026-10-24) the watchdog does not only look at boot. When 
 1. The trial reached init: it already set the default back to the fallback, so a power cycle boots the good kernel. With `netwatch=` this happens by itself when the network is what broke.
 2. The trial died before init (or Limine refused it): a power cycle boots it again. Pick `LeandrOS good <id>` (or `factory`) in the Limine menu, which shows for 3 s whenever there is more than one entry. That boot's `espctl boot` sees that the trial was skipped and disarms it.
 3. Once the machine is up: `remote.py logs` (the failed boot is in `klog-all.txt` if it got far enough to log), then `remote.py discard`. Never promote a kernel that did not boot.
-4. Last resort: re-flash the stick (`scripts/write-usb.sh x86_64 /dev/diskN`, which keeps `/home`), or read its log partition on the Mac with `scripts/read-usb-log.sh /dev/rdiskN --all`.
+4. Last resort: re-flash the stick (`scripts/write-usb.sh x86_64 /dev/diskN`, which keeps `/home`), or read its log partition on a Mac with `scripts/read-usb-log.sh /dev/rdiskN --all`.
 
 For a kernel-only A/B, build only the kernel and reuse the initrd already on the ESP (`remote.py espctl get /leandros/k/<good>/initrd.gz <file>`, then `remote.py pull`). A full `build-all.sh` in a fresh worktree needs about 6 GB of disk.
 
@@ -97,7 +97,7 @@ Logins for scripted desktop sessions are stored outside the repository; read the
 2. It checks that ssh works, that the **booted slot is the trial and its id is the one just deployed**, that `uname -v` contains the tag, and that the kernel log has no panic, watchdog or oops line. On the laptop it also waits out the netwatch window (default 180 s, `DEVUPDATE_NETWATCH_WAIT=S` overrides) and requires that a marker written on this boot survived, so a trial that reboots itself is caught. On the Pi it prints `/proc/leandros_sd`, the SD driver's write-policy state.
 3. Only if every check passed does it promote the trial to good. Any failure exits 1, prints the recovery step and leaves the previous good kernel in place; it never changes the default boot entry and never prints command lines or secrets.
 
-On the dual-boot laptop, whose firmware default is Linux, always pass `--via-linux`. `LEANDROS_REMOTE=qemu` runs the same flow against a VM with no netwatch wait, which is how the script itself is tested.
+`--trial-only` does the same deploy and all checks in the same hold but never promotes (it prints `TRIAL OK (not promoted)`), `--append ARGS` adds trial knobs to the trial's command line, and `--persist ARGS` names the knobs that may become part of the good entry. Promotion keeps the good entry's previous arguments and adds only the `--persist` ones, so a trial knob such as `netwatch=`, `f2fs.rf=0`, `iwlwifi.igtk=1` or `i915.extpipe=1` never becomes a default by accident. A kexec-started trial ignores an inherited `leandros.tryboot=1`, so a Pi deploy no longer arms a 900 s deadline that would reset it into Linux. On the dual-boot laptop, whose firmware default is Linux, always pass `--via-linux`. `LEANDROS_REMOTE=qemu` runs the same flow against a VM with no netwatch wait, which is how the script itself is tested.
 
 [`scripts/check-rpi5.sh`](../../scripts/check-rpi5.sh) is the seconds-long compile check for the Pi 5 kernel variant (`cargo check` with exactly the feature set `build-all.sh --rpi5` derives from the Kconfig, plus the host-side `rpi_misc_logic` tests, a check that the SD driver's command writes stay gated, and a build of the `hdmi-audio` module). Run it before merging kernel or driver changes, since most lanes never boot a Pi; `CHECK_PROFILE=usbroot` checks the no-SD-driver profile and `CHECK_FEATURE=raspi4b` the Pi 4 variant.
 

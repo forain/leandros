@@ -202,6 +202,23 @@ pub fn tlb_flush_local_page(va: usize) {
     unsafe { arch_tlb_flush_local_page(va); }
 }
 
+/// Bits that switch the free shootdown acks / own-entry drain OFF (cmdline
+/// `tlb.off=N`, for A/B): 1 spin relax hook, 2 copy_raw entry, 4 dispatch CR3
+/// write, 8 munmap own-entry drain (back to waiting on the whole list).
+pub static TLB_OFF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Free ack from a spin relax loop (x86_64 only; see `TLB_OFF`).
+#[inline]
+pub fn tlb_ack_relax() {
+    if TLB_OFF.load(core::sync::atomic::Ordering::Relaxed) & 1 == 0 { tlb_service_pending(); }
+}
+
+/// Free ack at user-copy entry (see `TLB_OFF`).
+#[inline]
+pub fn tlb_ack_copy() {
+    if TLB_OFF.load(core::sync::atomic::Ordering::Relaxed) & 2 == 0 { tlb_service_pending(); }
+}
+
 /// Perform any TLB flush another CPU is waiting for on this one. Spin loops
 /// that run with IRQs masked call this so a shootdown initiator is not left
 /// waiting on a CPU that is waiting on it.
