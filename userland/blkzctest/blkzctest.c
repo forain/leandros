@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 #define LEN (8u << 20)
-#define PASSES 6
+#define PASSES 300
 
 static unsigned char *buf;
 static volatile int reading;
@@ -32,7 +32,7 @@ static void *forker(void *a)
     (void)a;
     while (reading) {
         pid_t p = fork();
-        if (p == 0) { usleep(2000); _exit(0); }
+        if (p == 0) { usleep(300); _exit(0); }
         if (p < 0) { usleep(1000); continue; }
         forks++;
         for (size_t off = 0; off < LEN; off += 4096)
@@ -54,21 +54,22 @@ int main(int argc, char **argv)
         if (pwrite(fd, buf + off, 512 * 1024, off) != 512 * 1024) { perror("pwrite"); return 2; }
     fsync(fd);
     int bad = 0;
+    reading = 1;
+    pthread_t t;
+    pthread_create(&t, NULL, forker, NULL);
     for (int pass = 0; pass < PASSES; pass++) {
         memset(buf, 0xee, LEN);
-        reading = 1;
-        pthread_t t;
-        pthread_create(&t, NULL, forker, NULL);
         ssize_t r = pread(fd, buf, LEN, 0);
-        reading = 0;
-        pthread_join(t, NULL);
         if (r != (ssize_t)LEN) { printf("FAIL pass %d: pread returned %zd\n", pass, r); return 1; }
         size_t miss = 0, first = (size_t)-1;
         for (size_t i = 0; i < LEN; i++)
             if (buf[i] != pat(i)) { miss++; if (first == (size_t)-1) first = i; }
-        printf("pass %d: forks=%ld missing_bytes=%zu%s\n", pass, forks, miss, miss ? " FAIL" : "");
-        if (miss) { printf("first bad offset %zu\n", first); bad = 1; }
+        if (miss) { printf("pass %d: forks=%ld missing_bytes=%zu first bad offset %zu FAIL\n", pass, forks, miss, first); bad++; }
+        if (bad >= 3) break;
     }
+    reading = 0;
+    pthread_join(t, NULL);
+    printf("forks=%ld bad_passes=%d\n", forks, bad);
     puts(bad ? "FAIL blkzctest" : "PASS blkzctest");
     return bad;
 }
