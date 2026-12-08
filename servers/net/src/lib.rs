@@ -8,6 +8,7 @@ pub mod nftables;
 /// `/dev/netctl` (docs/servers/netctl.md).
 pub mod netctl;
 mod procnet;
+pub mod pollwake;
 pub mod rtnetlink;
 mod nlsock;
 mod nfnl;
@@ -2218,7 +2219,7 @@ fn inet_local_endpoint(pid: u32, fd: usize) -> Option<IpEndpoint> {
 /// The IPv4 source address of stack `sid`'s traffic: 127.0.0.1 on loopback,
 /// the interface's (first) address on a NIC stack.
 fn stack_src_addr(s: &NetStack, sid: Sid) -> Option<IpAddress> {
-    if sid == LO { return Some(IpAddress::v4(127, 0, 0, 1)); }
+    if iface::is_lo0(sid) { return Some(IpAddress::v4(127, 0, 0, 1)); }
     s.interface.ip_addrs().iter().map(|c| c.address())
         .find(|a| matches!(a, IpAddress::Ipv4(_)) && !a.is_unspecified())
 }
@@ -2880,6 +2881,11 @@ fn unix_gc_collect() -> alloc::vec::Vec<XferFd> {
 // ── Smoltcp Integration ───────────────────────────────────────────────────────
 
 pub struct NetStack {
+    /// Socket handle at each set position when the datagram wakers were last registered
+    /// (`readiness_sigs`); per stack, guarded by its lock.
+    pub wk_layout: alloc::vec::Vec<SocketHandle>,
+    /// Readiness snapshot buffer of this stack's inline polls (the daemon keeps its own per sid).
+    pub inline_sigs: alloc::vec::Vec<Sig>,
     pub interface: Interface,
     pub socket_set: SocketSet<'static>,
     /// `Some` only on the NIC's stack. The loopback stack runs no DHCP client:
@@ -3582,7 +3588,7 @@ fn local_delivery(from: u8, buf: &[u8]) -> bool {
     if proto == 0x0806 && buf.len() >= 42 && u16::from_be_bytes([buf[20], buf[21]]) == 1 {
         let tip = smoltcp::wire::Ipv4Address::from_bytes(&buf[38..42]);
         let Some(holder) = iface::holder_of(IpAddress::Ipv4(tip)) else { return false };
-        if holder == LO { return false; }
+        if iface::is_lo0(holder) { return false; }
         let Some(hmac) = drivers::netdev::get((holder - 1) as usize).and_then(|n| n.mac()) else { return false };
         let mut r = alloc::vec![0u8; 42];
         r[0..6].copy_from_slice(&buf[6..12]);
@@ -3851,6 +3857,8 @@ fn init_nic(nif: drivers::netdev::Netif) {
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: lotap::Tap::new(),
+        wk_layout: alloc::vec::Vec::new(),
+        inline_sigs: alloc::vec::Vec::new(),
     };
     let sid = iface::sid_of(nif.id);
     let mut stack = stack;
@@ -3917,6 +3925,8 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         listens: alloc::vec::Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: lotap::Tap::new(),
+        wk_layout: alloc::vec::Vec::new(),
+        inline_sigs: alloc::vec::Vec::new(),
     }
 }
 
@@ -4182,6 +4192,9 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
                                   sg: &mut alloc::vec::Vec<Sig>, sid: Sid,
                                   keys: &mut sched::WakeKeys) -> (bool, u64) {
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
+    // The query hooks run inside the poll and find the stack through a per-CPU slot; keep the
+    // task on this CPU for the poll (no lock is released by the _no_resched enable).
+    sched::preempt_disable();
     igmp3::set_poll_sid(sid);
     igmp3::tick(s, dev, sid, timestamp);
     mld2::tick(s, dev, sid, timestamp);
@@ -4189,13 +4202,14 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     let (mut changed, mut mask) = (false, 0u64);
     let mut repolls = 0;
     loop {
-        readiness_sigs(&mut s.socket_set, sg, sid);
+        readiness_sigs(&mut s.socket_set, &mut s.wk_layout, sg, sid);
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
         mask |= readiness_moved(&s.socket_set, &mut s.inet_seq, sg, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
         repolls += 1;
     }
+    sched::preempt_enable_no_resched();
     (changed, mask)
 }
 
@@ -4588,25 +4602,27 @@ fn sig_of(sock: &smoltcp::socket::Socket<'static>) -> Sig {
 // each set bit into a new edge-seq and a wake of the socket's tag. One edge
 // per datagram sent is what Linux gives an EPOLLET UDP socket too
 // (sock_wfree -> sk_write_space). Only the daemon polls, one stack at a time,
-// so `RX_FIRED` is uncontended and is cleared for each stack before its poll.
+// and `RX_FIRED` is per stack (waker data names the stack); each is cleared before its stack's poll.
 
 /// Bit `i`: the `i`-th socket of the stack being polled was handed a
 /// datagram or sent one.
-static RX_FIRED: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
+/// One bitmap per stack (waker data names the stack, see `pollwake`), so two stacks polled at
+/// once never share fired bits.
+static RX_FIRED: [Mutex<pollwake::Fired>; MAX_STACKS] = [const { Mutex::new(pollwake::Fired::new()) }; MAX_STACKS];
 
 unsafe fn rxw_clone(p: *const ()) -> core::task::RawWaker { core::task::RawWaker::new(p, &RXW_VTABLE) }
 unsafe fn rxw_wake(p: *const ()) {
-    let i = (p as usize).wrapping_sub(1);
-    if let Some(w) = RX_FIRED.lock().get_mut(i / 64) { *w |= 1u64 << (i % 64); }
+    let (sid, i) = pollwake::dec(p as usize);
+    if let Some(f) = RX_FIRED.get(sid as usize) { f.lock().set(i); }
 }
 unsafe fn rxw_drop(_: *const ()) {}
 static RXW_VTABLE: core::task::RawWakerVTable =
     core::task::RawWakerVTable::new(rxw_clone, rxw_wake, rxw_wake, rxw_drop);
 
-/// The waker of the socket at position `i` (data `i + 1`: never null).
-fn rx_waker(i: usize) -> core::task::Waker {
+/// The waker of the socket at position `i` of stack `sid` (data never null).
+fn rx_waker(sid: Sid, i: usize) -> core::task::Waker {
     // SAFETY: the vtable's functions only read the data word as an integer.
-    unsafe { core::task::Waker::from_raw(core::task::RawWaker::new((i + 1) as *const (), &RXW_VTABLE)) }
+    unsafe { core::task::Waker::from_raw(core::task::RawWaker::new(pollwake::enc(sid, i) as *const (), &RXW_VTABLE)) }
 }
 
 /// Snapshot every socket's readiness before a poll, and arm the
@@ -4614,17 +4630,14 @@ fn rx_waker(i: usize) -> core::task::Waker {
 /// lock as the poll and the comparison after it, so a reader's recv between
 /// passes can never hide a change; a poll adds and removes no sockets, so the
 /// order matches.
-/// Per stack: the socket handle at each position of the set when its wakers were last registered.
-static WK_LAYOUT: Mutex<[alloc::vec::Vec<SocketHandle>; MAX_STACKS]> = Mutex::new([const { alloc::vec::Vec::new() }; MAX_STACKS]);
-
-fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>, sid: Sid) {
+/// `lay` is the stack's `wk_layout`: the socket handle at each position of the set when its
+/// wakers were last registered (guarded by the stack lock, like the set).
+fn readiness_sigs(set: &mut SocketSet<'static>, lay: &mut alloc::vec::Vec<SocketHandle>, out: &mut alloc::vec::Vec<Sig>, sid: Sid) {
     use smoltcp::socket::Socket;
     out.clear();
     // The wakers are registered once per socket (a fired waker stays registered, see the
     // vendored smoltcp's WakerRegistration::wake) and again only when the set's layout
     // (handle at each position) differs from the one they were registered for.
-    let mut lay = WK_LAYOUT.lock();
-    let lay = &mut lay[sid as usize];
     let mut same = true;
     for (i, (h, sk)) in set.iter_mut().enumerate() {
         out.push(sig_of(sk));
@@ -4635,15 +4648,13 @@ fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>, 
         for (i, (h, sk)) in set.iter_mut().enumerate() {
             lay.push(h);
             match sk {
-                Socket::Udp(u) => { u.register_recv_waker(&rx_waker(i)); u.register_send_waker(&rx_waker(i)); }
-                Socket::Icmp(c) => { c.register_recv_waker(&rx_waker(i)); c.register_send_waker(&rx_waker(i)); }
+                Socket::Udp(u) => { u.register_recv_waker(&rx_waker(sid, i)); u.register_send_waker(&rx_waker(sid, i)); }
+                Socket::Icmp(c) => { c.register_recv_waker(&rx_waker(sid, i)); c.register_send_waker(&rx_waker(sid, i)); }
                 _ => {}
             }
         }
     }
-    let mut f = RX_FIRED.lock();
-    f.clear();
-    f.resize((out.len() + 63) / 64, 0);
+    RX_FIRED[(sid as usize).min(MAX_STACKS - 1)].lock().reset(out.len());
 }
 
 /// The tags of the sockets whose readiness moved during the poll, or that
@@ -4654,10 +4665,10 @@ fn readiness_sigs(set: &mut SocketSet<'static>, out: &mut alloc::vec::Vec<Sig>, 
 fn readiness_moved(set: &SocketSet<'static>, seqs: &mut alloc::collections::BTreeMap<SocketHandle, u64>,
                    before: &[Sig], sid: Sid, keys: &mut sched::WakeKeys) -> u64 {
     use smoltcp::socket::Socket;
-    let fired = RX_FIRED.lock();
+    let fired = RX_FIRED[(sid as usize).min(MAX_STACKS - 1)].lock();
     let mut mask = 0u64;
     for (i, (h, sk)) in set.iter().enumerate() {
-        let arrived = fired.get(i / 64).map_or(false, |w| w & (1u64 << (i % 64)) != 0);
+        let arrived = fired.get(i);
         if arrived || before.get(i).copied() != Some(sig_of(sk)) {
             mask |= inet_tag(sid, h);
             keys.push(inet_key(sid, h));
@@ -6449,7 +6460,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     // The segment leaves on the daemon's next pass: kick it
                     // now (with the stack lock released) instead of waiting.
                     let r = socket.send_slice(&data);
-                    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) && matches!(r, Ok(n) if n > 0) { lo_inline_poll(s) } else { None };
+                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && matches!(r, Ok(n) if n > 0) { lo_inline_poll(s) } else { None };
                     drop(stack);
                     match r {
                         Ok(n) => { if n > 0 { lo_inline_finish_or_kick(inl); } val_reply(n as u64) }
@@ -6513,7 +6524,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     } else { None };
                     // TTL 0 multicast never leaves the host.
                     let r = if mcast && (opts.mc_ttl == 0 || v6lo) { Ok(()) } else { s.socket_set.get_mut::<udp::Socket>(socket_handle).send_slice(&data, meta) };
-                    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s) } else { None };
+                    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s) } else { None };
                     drop(stack);
                     if let (Ok(()), Some(f)) = (&r, looped) { inject_frame(sid, f); }
                     match r {
@@ -7105,13 +7116,13 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     // On the loopback stack a bulk read (16 KiB or more queued) polls, so the window update (and the ACK
                     // of a segment that is still waiting out its delay) leaves with the read, not on
                     // a later daemon pass: a sender parked on a full window resumes at once.
-                    let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (sid == LO && socket.recv_queue() >= 16 * 1024));
+                    let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
                     // MSG_PEEK copies without dequeuing. It used to be ignored,
                     // so a peek consumed the bytes it reported.
                     let r = if peek { socket.peek_slice(&mut data) } else { socket.recv_slice(&mut data) };
                     match r {
                         Ok(n) => {
-                            let inl = if pressure && n > 0 && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+                            let inl = if pressure && n > 0 && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
                             // Out to the caller with the stack lock released.
                             drop(stack);
                             if pressure && n > 0 { lo_inline_finish_or_kick(inl); }
@@ -7238,7 +7249,6 @@ pub(crate) fn uninit_vec(n: usize) -> alloc::vec::Vec<u8> {
 static LO_INLINE: AtomicBool = AtomicBool::new(true);
 /// The deadline the daemon is parked until (monotonic ns); 0 while it runs.
 static NETD_PLANNED_NS: AtomicU64 = AtomicU64::new(0);
-static INLINE_SIGS: spin::Mutex<alloc::vec::Vec<Sig>> = spin::Mutex::new(alloc::vec::Vec::new());
 
 /// Result of an inline poll: readiness wakes to publish, and the stack's next timer.
 struct InlinePoll { mask: u64, keys: sched::WakeKeys, delay: Option<smoltcp::time::Duration> }
@@ -7257,10 +7267,12 @@ fn lo_inline_poll(s: &mut NetStack) -> Option<InlinePoll> {
     let mut dev = take_lo_dev(s)?;
     let mut keys = sched::WakeKeys::new();
     let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
+    // The stack's own snapshot buffer (the stack lock is held): no state shared with other stacks' polls.
     let mask = {
-        let mut sigs = INLINE_SIGS.lock();
+        let mut sigs = core::mem::take(&mut s.inline_sigs);
         let ts = stack_now();
         let (_changed, mask) = poll_stack(s, &mut dev, ts, &mut sigs, LO, &mut keys);
+        s.inline_sigs = sigs;
         mask
     };
     s.loopback_dev = Some(dev);
@@ -7336,7 +7348,7 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         drop(stack);
         return err_reply(if faulted { -14 } else { -11 });
     }
-    let inl = if sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
     drop(stack);
     lo_inline_finish_or_kick(inl);
     val_reply(done as u64)
@@ -7357,7 +7369,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
             }
             return err_reply(-11);
         }
-        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (sid == LO && socket.recv_queue() >= 16 * 1024));
+        let pressure = !peek && (socket.recv_queue() * 2 >= socket.recv_capacity() || (iface::is_lo0(sid) && socket.recv_queue() >= 16 * 1024));
         match socket.recv_reserve(len.min(socket.recv_queue())) {
             Ok(r) => break (r, pressure),
             Err(tcp::ReserveError::Busy) => { drop(stack); sched::yield_now("rx-resv"); }
@@ -7384,7 +7396,7 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         drop(stack);
         return err_reply(if faulted { -14 } else { -11 });
     }
-    let inl = if pressure && sid == LO && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
+    let inl = if pressure && iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) { lo_inline_poll(s) } else { None };
     drop(stack);
     if pressure { lo_inline_finish_or_kick(inl); }
     val_reply(done as u64)
@@ -7911,7 +7923,7 @@ fn udp_recv_k0(pid: u32, fd: usize, cap: usize, peek: bool, gro: bool)
             // hop limit/tclass/destination, so report the default hop limit (64),
             // tclass 0 and the local address the peer reached us on.
             let v6dst = if let IpAddress::Ipv6(f) = from {
-                if sid == LO || f.is_loopback() { Some(IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]))) }
+                if iface::is_lo0(sid) || f.is_loopback() { Some(IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]))) }
                 else { stack_src_addr6(s, f) }
             } else { None };
             let ttl = if v6dst.is_some() { 64 } else { 0 };

@@ -17,6 +17,8 @@ pub mod dhcp6time;
 pub mod latestack;
 #[path = "../../src/lotap.rs"]
 pub(crate) mod lotap;
+#[path = "../../src/pollwake.rs"]
+pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 pub(crate) mod sockfree;
 
@@ -32,6 +34,8 @@ mod sockpin_tests;
 mod lotap_tests;
 #[cfg(test)]
 mod loplace_tests;
+#[cfg(test)]
+mod pollwake_tests;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

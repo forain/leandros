@@ -184,6 +184,8 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         listens: Vec::new(),
         inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: crate::lotap::Tap::new(),
+        wk_layout: Vec::new(),
+        inline_sigs: Vec::new(),
     });
     // Host wildcard listeners set up before this stack existed (httpd on
     // 0.0.0.0 before podman0 is created) belong on it too: Linux delivers to

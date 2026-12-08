@@ -14,4 +14,4 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-smoltcp = { path = "../vendor/smoltcp", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-raw", "socket-icmp", "assembler-max-segment-count-32", "async", "proto-igmp", "proto-ipv4-fragmentation", "reassembly-buffer-count-16", "iface-max-multicast-group-count-32"] }
+smoltcp = { path = "../vendor/smoltcp", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-raw", "socket-icmp", "assembler-max-segment-count-32", "async", "proto-igmp", "proto-ipv4-fragmentation", "reassembly-buffer-count-16", "iface-max-multicast-group-count-32"] }
