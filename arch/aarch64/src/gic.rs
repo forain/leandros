@@ -1401,6 +1401,13 @@ pub fn discover_gich() {
 fn gich_quiesce_if_present() {
     let p = gich_base();
     if p == 0 || is_v3() { return; }
+    // Only a kernel that entered at EL2 (or holds the EL2 stub) can have a KVM
+    // parent's leftover GICH state. An EL1-entered guest (KVM on a GICv2 host)
+    // has no GICH frame backed: touching it is a synchronous external abort.
+    extern "C" { static boot_entered_el2: u64; }
+    let el2 = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(boot_entered_el2)) } != 0
+        || super::hyp::stub_present(0);
+    if !el2 { return; }
     unsafe { gich_quiesce(mm::phys_to_virt(p)); }
 }
 
