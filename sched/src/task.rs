@@ -679,6 +679,8 @@ pub struct Task {
     /// its parent is told only after the dispatch loop has freed its kernel
     /// stack and dropped the Task, so wait4/SIGCHLD never precede the release.
     pub notice_deferred: bool,
+    /// The parent notice built by `exit` for the deferred report (parent, status, uid, exit signal).
+    pub deferred_notice: Option<(Pid, crate::ExitStatus, u32, u8)>,
     /// L5.12: this group leader exited (`pthread_exit`) while other threads
     /// were still alive. It stays a Zombie in the run queue, so the
     /// process-level state it carries (pid == tgid, reply port, creds,
@@ -990,6 +992,7 @@ impl Task {
             group_killed: false,
             mm_released: false,
             notice_deferred: false,
+            deferred_notice: None,
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
@@ -1300,6 +1303,8 @@ impl Task {
         core::ptr::write_volatile(mm_released_ptr, false);
         let notice_deferred_ptr = (dest as usize + core::mem::offset_of!(Task, notice_deferred)) as *mut bool;
         core::ptr::write_volatile(notice_deferred_ptr, false);
+        let deferred_notice_ptr = (dest as usize + core::mem::offset_of!(Task, deferred_notice)) as *mut Option<(Pid, crate::ExitStatus, u32, u8)>;
+        core::ptr::write(deferred_notice_ptr, None);
         let forced_exit_ptr = (dest as usize + core::mem::offset_of!(Task, forced_exit)) as *mut u32;
         core::ptr::write_volatile(forced_exit_ptr, 0);
         let exiting_ptr = (dest as usize + core::mem::offset_of!(Task, exiting)) as *mut bool;
@@ -1445,6 +1450,7 @@ impl Task {
             group_killed: false,
             mm_released: false,
             notice_deferred: false,
+            deferred_notice: None,
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
