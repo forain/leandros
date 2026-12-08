@@ -129,6 +129,25 @@ pub static DEFERRED_FREES: AtomicUsize = AtomicUsize::new(0);
 /// Waits that timed out (entry kept, nothing freed).
 pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 
+/// `mm.defer_unmap=0` (A/B): keep the shootdown and the frees inside the hold.
+pub static DEFER_UNMAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The flush-and-free half of an unmap whose address-space hold ended before
+/// it ([`AddressSpace::unmap_deferred`]).
+pub struct UnmapFlush { root: usize, va: usize, pages: usize, need_flush: bool, d: Deferred }
+
+/// Run the flush-and-free half of a deferred unmap: call with the address-space
+/// lock dropped and IRQs still masked (so nothing runs on this CPU in between;
+/// the frames stay allocated until every CPU acknowledged, as always).
+pub fn finish_unmap(mut u: UnmapFlush) {
+    let q = crate::lockprof::t();
+    if u.need_flush { u.d.tickets.push(crate::paging::tlb_flush_range_start(u.root, u.va, u.pages)); }
+    crate::lockprof::seg(3, q);
+    let q = crate::lockprof::t();
+    free_after_flush(u.d);
+    crate::lockprof::seg(4, q);
+}
+
 fn release_deferred(d: Deferred) {
     for phys in d.frames { crate::pageref::unref_or_free(phys, 0); }
     for (phys, order) in d.blocks { buddy_free(phys, order); }
@@ -2045,11 +2064,23 @@ impl AddressSpace {
     /// its `MAP_FIXED` segment overlays.
     ///
     /// [`split_at`]: Self::split_at
-    pub fn unmap_range(&mut self, virt: usize, len: usize) {
-        if len == 0 { return; }
+    pub fn unmap_range(&mut self, virt: usize, len: usize) { let _ = self.unmap_range_inner(virt, len, false); }
+
+    /// [`unmap_range`](Self::unmap_range) without the TLB flush and the frame
+    /// release: the PTEs, VMAs and page-table links are gone, and what is left
+    /// to do (shoot the range down on every CPU, then free what it protected)
+    /// comes back as an [`UnmapFlush`] for [`finish_unmap`], which the caller
+    /// runs right after dropping the address-space lock with IRQs still masked.
+    /// The IPIs and the frees then cost the siblings spinning on `busy` nothing.
+    pub fn unmap_deferred(&mut self, virt: usize, len: usize) -> Option<UnmapFlush> {
+        self.unmap_range_inner(virt, len, true)
+    }
+
+    fn unmap_range_inner(&mut self, virt: usize, len: usize, defer: bool) -> Option<UnmapFlush> {
+        if len == 0 { return None; }
         let virt = virt & !(PAGE_SIZE - 1);
         let len  = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end  = match virt.checked_add(len) { Some(e) => e, None => return };
+        let end  = match virt.checked_add(len) { Some(e) => e, None => return None };
 
         // Resident and mapped totals are about to drop: record the peaks.
         let q0 = crate::lockprof::t();
@@ -2133,13 +2164,21 @@ impl AddressSpace {
         let mut tables: Vec<usize> = Vec::new();
         unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
         crate::lockprof::seg(2, q2);
+        let need_flush = did_unmap || !tables.is_empty();
+        if defer {
+            return Some(UnmapFlush {
+                root: pt, va: virt, pages: len / PAGE_SIZE, need_flush,
+                d: Deferred { owner: pt, tickets: Vec::new(), frames: released, blocks: released_blocks, dev: released_dev, tables },
+            });
+        }
         let q3 = crate::lockprof::t();
         let mut tickets = Vec::new();
-        if did_unmap || !tables.is_empty() { tickets.push(tlb_flush_range_start(pt, virt, len / PAGE_SIZE)); }
+        if need_flush { tickets.push(tlb_flush_range_start(pt, virt, len / PAGE_SIZE)); }
         crate::lockprof::seg(3, q3);
         let q4 = crate::lockprof::t();
         free_after_flush(Deferred { owner: pt, tickets, frames: released, blocks: released_blocks, dev: released_dev, tables });
         crate::lockprof::seg(4, q4);
+        None
     }
 
     /// True if `[start, start+len)` overlaps no VMA and no arch-reserved range.

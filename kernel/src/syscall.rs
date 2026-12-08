@@ -3771,17 +3771,22 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
             at += n;
         }
     }
-    with_current_address_space_mut(|as_| {
+    let pending = with_current_address_space_mut(|as_| {
         root = as_.root();
         let t0 = sched::monotonic_ns();
-        as_.unmap(virt, size);
+        let pending = if mm::vmm::DEFER_UNMAP.load(core::sync::atomic::Ordering::Relaxed) {
+            as_.unmap_deferred(virt, size)
+        } else { as_.unmap(virt, size); None };
         if reserve {
             let pf = PageFlags::PRESENT | PageFlags::USER;
             if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
         }
         sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
         if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
+        pending
     });
+    // The shootdown IPIs and the frees run after the hold: siblings spinning on `busy` get in meanwhile.
+    if let Some(Some(u)) = pending { mm::vmm::finish_unmap(u); }
     let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
     mm::vmm::drain_deferred_own(root);
     if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
