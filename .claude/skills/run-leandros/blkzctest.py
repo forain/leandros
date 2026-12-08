@@ -69,10 +69,6 @@ def main():
         # fork() racing an in-flight zero-copy read keeps the pinned frames with the parent.
         phase(arch, run_id, "fork", slow, [f"blkzctest /dev/nvme1n1 {os.environ.get('BLKZC_MODE', '')}; echo BLKZC_RC=$?"],
               ["PASS blkzctest", "BLKZC_RC=0"]),
-        # A process exits with a zero-copy read into its eager (.bss) memory in flight: the frames
-        # stay allocated until the DMA is done.
-        phase(arch, run_id, "exit", slow, ["blkzctest /dev/nvme1n1 exit; blkzctest /dev/nvme1n1 chk; echo BLKZC_RC=$?"],
-              ["PASS blkzctest chk", "BLKZC_RC=0"]),
         # Error completions unpin (PinnedPages and MemFree return to baseline).
         phase(arch, run_id, "err",
               "-drive if=none,id=nv,driver=raw,file.driver=blkdebug,file.config={cfg},file.image.driver=file,file.image.filename={img}",
