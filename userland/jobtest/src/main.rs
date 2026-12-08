@@ -25,7 +25,7 @@
 //! "shell" (SIGTTOU ignored, like a real one). Its stdout is still the
 //! caller's console, so results print where the test was started.
 //!
-//! Same shape as sigtest2: relibc_start_v1 entry, one "<name>: PASS"/"<name>:
+//! Same shape as sigtest2: musl crt1 -> main entry, one "<name>: PASS"/"<name>:
 //! FAIL at step N" line per check, a final "JOBTEST: PASS"/"JOBTEST: FAIL <n>"
 //! summary, exit code = failure count.
 

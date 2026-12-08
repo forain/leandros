@@ -186,11 +186,11 @@ fn destroy(sid: Sid, lid: u32) {
     let Some(s) = stack.as_mut() else { return };
     let Some(i) = s.listens.iter().position(|l| l.lid == lid) else { return };
     let l = s.listens.swap_remove(i);
-    if let Some(a) = l.arm { s.socket_set.remove(a); }
+    if let Some(a) = l.arm { s.remove_socket(a); }
     for (h, _) in l.queue {
         let t = s.socket_set.get_mut::<tcp::Socket>(h);
         if matches!(t.state(), tcp::State::Closed | tcp::State::Listen) {
-            s.socket_set.remove(h);
+            s.remove_socket(h);
         } else {
             // The RST goes out on the next poll; the orphan reaper frees it.
             t.abort();
@@ -213,12 +213,12 @@ fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) 
 /// way the listener's poll answer turns readable (a connection only becomes
 /// ready in a stack poll, and every stack poll is followed by `maintain`), so
 /// the seq and the wake are produced by one condition and cannot diverge.
-fn maintain_one(set: &mut SocketSet<'static>, l: &mut Listen, now: u64) -> bool {
+fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketHandle>, l: &mut Listen, now: u64) -> bool {
     // The arm took a SYN (or was reset or aborted): it joins the queue.
     if let Some(a) = l.arm {
         match set.get::<tcp::Socket>(a).state() {
             tcp::State::Listen => {}
-            tcp::State::Closed => { set.remove(a); l.arm = None; }
+            tcp::State::Closed => { crate::sockfree::remove(set, dead, a); l.arm = None; }
             _ => { l.queue.push((a, now)); l.arm = None; }
         }
     }
@@ -230,7 +230,7 @@ fn maintain_one(set: &mut SocketSet<'static>, l: &mut Listen, now: u64) -> bool 
             // Reset by the peer, aborted by us (stuck handshake, address
             // gone) or timed out: nothing left to accept.
             tcp::State::Closed | tcp::State::TimeWait => {
-                set.remove(h);
+                crate::sockfree::remove(set, dead, h);
                 l.queue.remove(i);
                 continue;
             }
@@ -238,7 +238,7 @@ fn maintain_one(set: &mut SocketSet<'static>, l: &mut Listen, now: u64) -> bool 
             // LISTEN: it is an arm again (or a spare one, dropped).
             tcp::State::Listen => {
                 l.queue.remove(i);
-                if l.arm.is_none() { l.arm = Some(h); } else { set.remove(h); }
+                if l.arm.is_none() { l.arm = Some(h); } else { crate::sockfree::remove(set, dead, h); }
                 continue;
             }
             tcp::State::SynReceived if now.saturating_sub(since) >= SYN_RECV_TIMEOUT_NS => {
@@ -289,10 +289,10 @@ fn maintain_one(set: &mut SocketSet<'static>, l: &mut Listen, now: u64) -> bool 
 /// their bloom bits, for when `keys` overflows into a bit wake.
 pub(crate) fn maintain(s: &mut NetStack, now: u64, keys: &mut sched::WakeKeys) -> u64 {
     if s.listens.is_empty() { return 0; }
-    let NetStack { socket_set, listens, .. } = s;
+    let NetStack { socket_set, listens, pinned_dead, .. } = s;
     let mut mask = 0u64;
     for l in listens.iter_mut() {
-        if maintain_one(socket_set, l, now) {
+        if maintain_one(socket_set, pinned_dead, l, now) {
             keys.push(wake_key(l.lid));
             mask |= sched::poll_key_bit(wake_key(l.lid));
         }
@@ -308,13 +308,13 @@ pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
     let r = (|| {
         let mut stack = stack_for(sid);
         let s = stack.as_mut()?;
-        let NetStack { socket_set, listens, .. } = s;
+        let NetStack { socket_set, listens, pinned_dead, .. } = s;
         let l = listens.iter_mut().find(|l| l.lid == lid)?;
-        moved |= maintain_one(socket_set, l, sched::monotonic_ns());
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns());
         let i = l.queue.iter().position(|(h, _)| ready_state(socket_set.get::<tcp::Socket>(*h).state()))?;
         let (h, _) = l.queue.remove(i);
         // A slot freed in the queue: re-arm if the backlog was full.
-        moved |= maintain_one(socket_set, l, sched::monotonic_ns());
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns());
         Some(h)
     })();
     // The daemon's own `maintain` runs after every poll, so this never

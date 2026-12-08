@@ -4005,7 +4005,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
     };
     // Packed wait status for a stopped child: `WIFSTOPPED` is `(s & 0xff) ==
     // 0x7f`, `WSTOPSIG` is `(s >> 8) & 0xff`. A continued child is the fixed
-    // 0xffff (`WIFCONTINUED`). musl/relibc `<sys/wait.h>` encoding.
+    // 0xffff (`WIFCONTINUED`). musl `<sys/wait.h>` encoding.
     let stopped_status = |sig: u32| -> i32 { ((sig as i32) << 8) | 0x7f };
     const CONTINUED_STATUS: i32 = 0xffff;
     let write_status = |status: i32| {
@@ -5765,7 +5765,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
     match cmd {
         // FUTEX_WAIT and FUTEX_WAIT_BITSET: the bitset form is only ever
         // called with FUTEX_BITSET_MATCH_ANY by the libcs in this tree (musl,
-        // relibc, Rust std), so the mask itself is not filtered on — the extra
+        // musl, Rust std), so the mask itself is not filtered on — the extra
         // uaddr2/val3 args aren't even consulted for it.
         //
         // The two differ in what the timeout MEANS, and that difference is
@@ -5849,7 +5849,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             //     signal postpone the timeout forever.
             // FUTEX_WAIT_BITSET answers the same way (Linux futex_wait does
             // not tell the two apart). It used to return a spurious 0 at the
-            // signal: harmless for Rust std and relibc, which re-check, but
+            // signal: harmless for Rust std and musl, which re-check, but
             // an SA_RESTART-less caller could not see the EINTR.
             ERESTARTSYS
         }
@@ -13891,7 +13891,7 @@ fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> 
     // sigevent(7)).
     //
     // SIGEV_THREAD is a libc construct: glibc and musl create the notify
-    // thread themselves and hand the kernel SIGEV_THREAD_ID, and relibc does
+    // thread themselves and hand the kernel SIGEV_THREAD_ID, and musl does
     // the same. A raw SIGEV_THREAD reaching the kernel is treated as
     // SIGEV_SIGNAL, as Linux's `good_sigevent` does (it used to be silently
     // turned into SIGEV_NONE: the timer never signalled anything).
@@ -14527,7 +14527,7 @@ fn sys_getsockopt(sockfd: usize, level: usize, optname: usize,
 // Fixed tables -> grown on demand (lane fdmax): the instance table, each
 // instance's interest list and the epoll fd table are heap vectors that grow
 // as they are used, up to these ceilings. A process watching thousands of
-// fds (relibc's poll() is one epoll instance over the whole pollfd array) is
+// fds (musl's poll() is one epoll instance over the whole pollfd array) is
 // bounded by its RLIMIT_NOFILE, and an idle system no longer carries ~20 MiB
 // of zeroed instances.
 const MAX_EPOLL_INSTANCES: usize = 1 << 20;
@@ -15006,7 +15006,7 @@ fn epoll_loop_check(ep: &[EpollInstance], into: usize, to: usize) -> bool {
 /// bytes (`data` at offset 4) on x86_64 only (`EPOLL_PACKED` in glibc's
 /// `bits/epoll.h`); every other architecture, aarch64 included, uses the
 /// natural 16-byte layout (`data` at offset 8). Must match
-/// `userland/relibc/src/header/sys_epoll/mod.rs`'s `epoll_event` exactly —
+/// `musl src/header/sys_epoll/mod.rs`'s `epoll_event` exactly —
 /// see that struct's doc comment.
 #[cfg(target_arch = "x86_64")]
 const EPOLL_EVENT_SIZE: usize = 12;
@@ -15450,7 +15450,7 @@ fn poll_gen() -> u64 {
 /// sys_epoll_wait(epfd, events_ptr, maxevents, timeout_ms)
 ///
 /// `timeout_ms` follows `epoll_wait(2)`: `usize::MAX` (the bit pattern of a
-/// raw `-1` `c_int` sign-extended by relibc's `syscall!` macro) blocks
+/// raw `-1` `c_int` sign-extended by musl's `syscall!` macro) blocks
 /// indefinitely, `0` checks once and returns immediately, otherwise it's a
 /// millisecond budget rounded to this kernel's ~10ms tick granularity.
 /// Returns the number of ready events, or 0 on timeout.
@@ -17828,7 +17828,7 @@ fn sys_timerfd_gettime(fd: usize, cur_ptr: usize) -> isize {
 /// forms write the time not slept back into the timeout, as the Linux kernel
 /// does (glibc/musl hide that from pselect callers by passing a copy).
 fn sys_select(nfds: usize, rfds: usize, wfds: usize, efds: usize, tv_ptr: usize, timespec: bool, sigdata: usize) -> isize {
-    if nfds > 1024 { return -22; } // EINVAL — matches relibc's FD_SETSIZE
+    if nfds > 1024 { return -22; } // EINVAL — matches musl's FD_SETSIZE
 
     let ns = if tv_ptr == 0 {
         None

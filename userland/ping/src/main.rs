@@ -8,7 +8,7 @@
 //! Defaults: 4 packets, 2 s per-packet timeout, 1 s interval. Exit status 0
 //! when at least one reply arrived, 1 otherwise (Linux ping's convention).
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest/timertest/sigtest/
+//! Initializes via musl crt1 -> main (same as pthreadtest/timertest/sigtest/
 //! polltest/racetest) so TLS, errno, and the real socket()/sendto()/
 //! recvfrom() Pal calls all work.
 //!

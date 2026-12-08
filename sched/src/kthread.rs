@@ -152,8 +152,12 @@ pub fn udelay(us: u64) {
 /// Let pending interrupts in and give up the CPU if the tick asked for it.
 /// For long-running loops in kernel threads. A no-op in atomic context.
 pub fn cond_resched() {
-    if crate::irqctx::can_sleep() && crate::irqs_masked() {
-        crate::irq_window();
+    if crate::irqctx::can_sleep() {
+        // IRQs masked: open a window so the tick can run. IRQs already on:
+        // the tick only sets the per-CPU "preempt needed" flag, and a kernel
+        // loop is preempted only where it checks it, so check it here (Linux
+        // cond_resched).
+        if crate::irqs_masked() { crate::irq_window(); }
         crate::preempt_check();
     }
 }

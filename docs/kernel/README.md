@@ -6,7 +6,7 @@ The LeandrOS kernel is a `no_std` Rust kernel for x86-64 and AArch64 built from 
 
 ```
               user space (EL0 / ring 3)
-   musl / relibc programs ── Linux syscall numbers ── svc #0 / syscall
+   musl / musl programs ── Linux syscall numbers ── svc #0 / syscall
  ─────────────────────────────────────────────────────────────────────────
               kernel (EL1 / ring 0), IRQs masked for the whole syscall
    kernel/src/syscall.rs  dispatcher: Linux personality + private 510..590

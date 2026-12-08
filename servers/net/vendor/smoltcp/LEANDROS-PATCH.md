@@ -271,3 +271,21 @@ sockets that changed (loopback round trips used to grow ~90 ns per idle socket).
   nothing, packet marks one socket, timer index, TCP SYN retransmit fires
   with no new data, epoch marks all). Run on a scratch copy with dev
   dependencies and `medium-ip` (the test device is an IP sink).
+
+## Ring reserve/commit (lane ringresv, 2026-12-07)
+
+API only, unused until the txresv/rxresv lanes: `RingBuffer::{reserve_tail,
+commit_tail, reserve_head, commit_head}` (raw `RingSpan`s, the empty-ring
+`read_at = 0` reset happens at reserve time) and `tcp::Socket::{send_reserve,
+send_commit, recv_reserve, recv_commit, buf_gen, pins}`. `reset()` bumps the
+generation; a commit with a stale generation, or a send commit when sending is
+no longer allowed, drops the bytes. One writer and one reader reservation at a
+time (`ReserveError::Busy`). `pins` counts outstanding reservations; the owner
+must not free the socket while it is non-zero. No behaviour change.
+
+## Merge note (lane txresv2, 2026-12-08)
+
+The udpfast (waker registered once, stack-staged sends) and txresv/ringresv
+(TCP reserve/commit) sections are both kept. In `handle_send_k` the TCP
+reserve path is tried first (stream, no kdata, len >= TXRESV_MIN); every other
+send uses udpfast's stack-staged buffer.

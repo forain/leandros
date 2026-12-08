@@ -484,7 +484,7 @@ extern "C" {
     pub fn close(fd: c_int) -> c_int;
     pub fn flock(fd: c_int, operation: c_int) -> c_int;
     pub fn dup(fd: c_int) -> c_int;
-    // Used only by the fork-with-a-device-mapping check; same relibc-linked
+    // Used only by the fork-with-a-device-mapping check; same musl-linked
     // idiom as forktest.
     pub fn fork() -> i32;
     pub fn waitpid(pid: i32, stat_loc: *mut c_int, options: c_int) -> i32;
@@ -504,7 +504,7 @@ extern "C" {
     // Syncobj timeouts are ABSOLUTE CLOCK_MONOTONIC nanoseconds, so the test
     // has to read the same clock the kernel compares against.
     pub fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
-    // relibc's errno. The syncobj lane is the first part of this file where the
+    // musl's errno. The syncobj lane is the first part of this file where the
     // *errno value* is the thing under test (ETIME vs ENOENT vs EINVAL decide
     // what Mesa does next), not merely whether the ioctl failed.
     pub fn __errno_location() -> *mut c_int;
@@ -744,7 +744,7 @@ fn report(name: &[u8], ok: bool) -> bool {
 // diagnosable from the log alone instead of needing a debugger. `err` must be
 // captured by the caller immediately after the syscall under test -- any
 // syscall issued between that call and this one (fb0_census, provoke_console,
-// print_dec, ...) will have overwritten relibc's errno.
+// print_dec, ...) will have overwritten musl's errno.
 fn report_errno(name: &[u8], ok: bool, err: i32) -> bool {
     if !ok {
         unsafe { print_dec(b"  errno=", err as u64); }

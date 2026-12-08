@@ -413,7 +413,7 @@ static void console_cases(int with_input) {
 }
 
 /* ── ppoll vs epoll_wait parks (lane ppollcost) ──────────────────────────
- * relibc's poll() moved from a per-call epoll instance to the kernel's ppoll
+ * musl's poll() moved from a per-call epoll instance to the kernel's ppoll
  * and Firefox's kernel time rose ~16 %, with ALL-mask wakes 34-181/s ->
  * 706/s. A thread parked in ppoll on a set GLib/NSPR-like fds must park as
  * narrow as the same set parked in epoll_wait: not all ones, and not woken
@@ -682,7 +682,7 @@ static void ppoll_ctl_churn_case(void) {
 
 /* ---- per-call cost: ppoll vs per-call epoll vs persistent epoll (lane ppollcost3) ----
  * The same ping-pong as ppoll_ctl_churn, the ponger waiting in (0) raw
- * SYS_ppoll, (1) the old relibc poll() shape: epoll_create1 + ADD per fd +
+ * SYS_ppoll, (1) the old libc poll() shape: epoll_create1 + ADD per fd +
  * epoll_wait + close per call, (2) one persistent epoll. Prints us per round
  * trip and probes per ppoll call; informational (never fails on timing). */
 struct pc_ping { struct pp_ping g; int mode; };

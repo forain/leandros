@@ -5,15 +5,15 @@
 //! and idletest (epoll_wait really blocks) — this one is about the finer
 //! trigger-mode contract.
 //!
-//! signalfd4/inotify_init1/inotify_add_watch have no C wrapper in relibc
+//! signalfd4/inotify_init1/inotify_add_watch have no C wrapper in the libc
 //! (only the raw syscall numbers exist there — see
-//! userland/relibc/src/header/sys_syscall/{x86_64,aarch64}.rs), so those
+//! musl src/header/sys_syscall/{x86_64,aarch64}.rs), so those
 //! go through the raw `syscall()` entry point, same as eventfd2 below;
 //! everything else (epoll_create1/epoll_ctl/epoll_wait, pipe2,
-//! sigprocmask, raise, clock_gettime, readlink) is a real relibc C
+//! sigprocmask, raise, clock_gettime, readlink) is a real musl C
 //! function, exercised the same way polltest/sigtest do.
 //!
-//! Initializes via relibc_start_v1 (same as polltest/timertest/sigtest)
+//! Initializes via musl crt1 -> main (same as polltest/timertest/sigtest)
 //! so TLS is set up — errno, the sigaction SA_RESTORER trampoline, and
 //! the real epoll_*() Pal calls all need it.
 //!
@@ -64,8 +64,8 @@ const CLOCK_MONOTONIC: clockid_t = 1;
 const SIG_BLOCK: c_int = 0;
 const SIGUSR1: c_int = 10;
 
-// Raw syscall numbers for the functions relibc doesn't wrap with a C entry
-// point. Values from userland/relibc/src/header/sys_syscall/{x86_64,
+// Raw syscall numbers for the functions the libc doesn't wrap with a C entry
+// point. Values from musl src/header/sys_syscall/{x86_64,
 // aarch64}.rs (also matches kernel/src/syscall.rs's dispatch table).
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -95,7 +95,7 @@ pub union epoll_data {
     pub u64: c_ulonglong,
 }
 
-/// Must match `userland/relibc/src/header/sys_epoll/mod.rs`'s `epoll_event`
+/// Must match `musl src/header/sys_epoll/mod.rs`'s `epoll_event`
 /// exactly (see that struct's doc comment): packed to 12 bytes (data at
 /// offset 4) on x86_64 only; natural 16-byte layout everywhere else.
 #[cfg(target_arch = "x86_64")]
@@ -155,7 +155,7 @@ extern "C" {
     ) -> c_int;
     pub fn pthread_join(thread: pthread_t, retval: *mut *mut c_void) -> c_int;
 
-    // eventfd2/signalfd4/inotify_init1/inotify_add_watch have no relibc C
+    // eventfd2/signalfd4/inotify_init1/inotify_add_watch have no musl C
     // wrapper — go straight through the raw syscall entry point.
 
     pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;

@@ -7,7 +7,7 @@ edition = "2021"
 description = "kill -9 of a multithreaded process: every thread must be reaped, no CPU may wedge"
 
 # Standalone, outside the userland workspace: that workspace builds
-# relibc-linked no_std binaries for *-unknown-none, while this test wants
+# musl-linked no_std binaries for *-unknown-none, while this test wants
 # std threads, fork() and waitpid() from musl. Built by build.sh exactly like
 # userland/spawnwedge and ports/mkfs-fat.
 [[bin]]
