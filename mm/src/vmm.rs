@@ -3704,8 +3704,9 @@ pub struct CensusCursor {
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the
 /// frame when the pin was the last holder (its mapping already gone).
 pub fn unpin_user_page(phys: usize) {
-    // Under COW_LOCK like the pin: a copy-on-write decision never sees the pin
-    // count and the reference count out of step.
-    let _cow_guard = crate::cow::COW_LOCK.lock();
+    // No COW_LOCK: the pin and reference counts live in one PAGE_REFS entry, so a copy-on-write
+    // decision never sees them out of step. Taking it here deadlocked fork: `clone_as_step`
+    // holds COW_LOCK while its range-invalidate notification makes KVM drop its stage-2 pins
+    // (kvmtest forkvm hung with IRQs masked).
     crate::pageref::unpin(phys);
 }
