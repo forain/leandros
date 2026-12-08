@@ -260,3 +260,12 @@ Regression tests ([userland/](../../userland)): **`memtest`** (CoW isolation, `m
   `boot::acpi_pages::walk` and maps just those pages (4 KiB, never over present entries). `direct.acpimap=0` disables it.
   Guard: `kexecacpitest.py` (`--suite kexecacpi`; `kexec.test=acpiresvd` on the loaded cmdline retypes the tables and
   puts them above usable RAM; `KEXECACPI_NOFIX=1` must fail).
+
+## Page-fault fast paths (lane pgfault, 2026-12-07)
+
+- **Per-CPU order-0 page lists** (`mm::buddy`, Linux pcp): each CPU keeps up to 64 free frames (refill and drain 32 at a time), guarded by a per-slot try-lock flag, so an order-0 alloc or free takes the global free-list lock once per 32 pages. Interrupts or a migrated thread that find the slot busy use the global path. `free_pages()` counts the cached frames; a failed allocation drains every CPU's list before it gives up. Enabled when the scheduler goes online; `mm.pcp=0` disables it. A third bitmap (one bit per frame, carved with the free-head and pageref bitmaps) marks frames parked on a pcp list, so a double free of a pcp-held frame is refused and reported like a buddy one (`BAD FREE refused ... (double free)`); `mm/buddy-tests` proves it.
+- **pageref single-owner path**: a one-bit-per-frame bitmap (carved next to the free-head bitmap) marks frames `pageref` tracks. A frame never shared by fork frees without touching the global `PAGE_REFS` lock; `overlaps_reserved` (checked on every free) reads a lock-free mirror of the reserved table.
+- **Bulk anonymous fault-around**: a first touch whose previous page is already resident (a sequential walk) takes one naturally aligned block of up to 64 pages (`ANON_AROUND`), zeroes it with one memset and maps it in the same fault; if no block is free it falls back to one page. Sparse touches never trigger it. `minflt`, `rusage` and the user-fault `/proc/sysstat` row still count pages, not exceptions.
+- `find_free_range` bumps a candidate address past overlapping spans without allocating or sorting (falls back to the sort after 4 passes).
+
+Measured with `scripts/perfab/perfab.sh --cases "fault mmap syscall"` (x86_64 KVM): page_fault 1353 -> 231 ns/page against Linux's 217 (THP).

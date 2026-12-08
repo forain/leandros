@@ -69,6 +69,23 @@ impl PageVec {
     /// Every slot in index order, absent ones as 0 — `Vec::iter` semantics.
     /// Walks the whole span; use [`present`](Self::present) to visit only
     /// faulted frames.
+    /// Set `n` consecutive entries from `start` to `base`, `base + 4096`, ...
+    /// (a freshly allocated physical run), growing the vector as needed.
+    pub fn set_run(&mut self, start: usize, base: usize, n: usize) {
+        if self.len < start + n { self.resize(start + n, 0); }
+        let mut i = start;
+        let end = start + n;
+        while i < end {
+            let ci = i / CHUNK;
+            let j = i % CHUNK;
+            let take = (CHUNK - j).min(end - i);
+            let c = &mut self.chunks[ci];
+            if c.len() < j + take { c.resize(j + take, 0); }
+            for k in 0..take { c[j + k] = base + (i + k - start) * 4096; }
+            i += take;
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &usize> + '_ {
         (0..self.len).map(move |i| self.get(i).unwrap_or(&ZERO))
     }

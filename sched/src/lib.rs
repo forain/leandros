@@ -2199,6 +2199,32 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
+/// `(mult, shift)` turning counter cycles into nanoseconds as
+/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
+/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
+/// nanosecond deadline up converts back to at least that deadline. The shift
+/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
+/// `monotonic_ns` and the vDSO use this same pair, so both read identical
+/// values from one counter reading.
+pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
+    let f = freq_hz.max(1) as u128;
+    let mut s = 63u32;
+    loop {
+        let m = (((1_000_000_000u128) << s) + f - 1) / f;
+        if m < (1u128 << 64) { return (m as u64, s); }
+        s -= 1;
+    }
+}
+
+/// Publication hook: the kernel's vDSO data page refreshes itself when the
+/// wall-clock offset steps.
+static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
+pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish() {
+    let f = CLOCK_PUBLISH.load(Ordering::Acquire);
+    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+}
+
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
 /// TSC-derived clock on x86_64). Formerly `drivers::snd::monotonic_us`.
 pub fn monotonic_us() -> u64 {
@@ -2240,6 +2266,7 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
 }
 
 /// Convert an absolute CLOCK_REALTIME instant into the monotonic reading the
@@ -7181,7 +7208,8 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
     let r = page_fault(addr, is_write, false);
-    sysacct::note_ns(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0));
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
+                       1 + mm::vmm::fault_extra() as u64);
     r
 }
 
@@ -7273,9 +7301,10 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
         mm::vmm::FaultPlan::Done(f) => {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
+                let n = 1 + mm::vmm::fault_extra() as u64;
                 let _ = with_current_slot(|s| {
-                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(1, Ordering::Relaxed); } }
-                    s.minflt.fetch_add(1, Ordering::Relaxed)
+                    if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
+                    s.minflt.fetch_add(n, Ordering::Relaxed)
                 });
             }
             unsafe { unlock_address_space(as_ptr); }
@@ -8164,6 +8193,8 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
 }
 
 pub fn run() -> ! {
+    // Every CPU's id is valid from here on: per-CPU page lists may be used.
+    mm::buddy::pcp_enable();
     // Release any parked APs — kernel init is complete.
     SCHED_ONLINE.store(true, Ordering::Release);
     scheduler_run_loop()
