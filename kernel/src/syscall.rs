@@ -14221,7 +14221,7 @@ fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, op: impl FnM
 /// `tried`: the caller's own first attempt already answered EAGAIN (so none
 /// is run here) and the fd's O_NONBLOCK is still unknown: it comes from the
 /// same socket lookup as the timeout and the park tag.
-fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Option<&dyn Fn(bool) -> bool>,
+fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
                      tried: bool, mut op: impl FnMut() -> isize) -> isize {
     sched::prof::stamp(32);
     if !tried {
@@ -14266,8 +14266,8 @@ fn net_blocking_op(pid: u32, sockfd: usize, flags: usize, send: bool, msg: &Mess
     // The cheap pre-sleep readiness check is only for a plain receive: an
     // error-queue read (MSG_ERRQUEUE) is ready without a queued datagram.
     const MSG_ERRQUEUE: usize = 0x2000;
-    let quick = |plain: bool| net_server::udp_recv_maybe_ready(pid, sockfd, plain);
-    let q: Option<&dyn Fn(bool) -> bool> = if send || flags & MSG_ERRQUEUE != 0 { None } else { Some(&quick) };
+    let quick = |plain: net_server::Plain| net_server::udp_recv_maybe_ready(plain);
+    let q: Option<&dyn Fn(net_server::Plain) -> bool> = if send || flags & MSG_ERRQUEUE != 0 { None } else { Some(&quick) };
     net_block_lazy_q(pid, sockfd, flags & MSG_DONTWAIT != 0, send, q, || net_reply_val(&net_server::handle(msg, pid)))
 }
 
@@ -14280,7 +14280,7 @@ fn net_block_lazy(pid: u32, fd: usize, dontwait: bool, send: bool, op: impl FnMu
     net_block_lazy_q(pid, fd, dontwait, send, None, op)
 }
 
-fn net_block_lazy_q(pid: u32, fd: usize, dontwait: bool, send: bool, quick: Option<&dyn Fn(bool) -> bool>,
+fn net_block_lazy_q(pid: u32, fd: usize, dontwait: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
                     mut op: impl FnMut() -> isize) -> isize {
     let n = op();
     if n != -11 || dontwait { return n; }

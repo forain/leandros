@@ -33,6 +33,16 @@ fn new_mirror_socket() -> udp::Socket<'static> {
 }
 
 /// Per description: the socket on each stack, primary included.
+/// Number of wildcard servers: `of` answers None without the map lock while it is 0.
+static MIRRORS_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn mirrors_remove(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
+    let mut m = MIRRORS.lock();
+    let r = m.remove(&ofd);
+    MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release);
+    r
+}
+
 static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MAX_STACKS]>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 
@@ -85,7 +95,7 @@ pub(crate) fn adopt(sid: Sid) -> usize {
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard
 /// server: one stack only).
 pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
-    if ofd == 0 { return None; }
+    if ofd == 0 || MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) == 0 { return None; }
     let mut hs = MIRRORS.lock().get(&ofd).copied()?;
     // A mirror on a stack that was freed (DELLINK / netns reap) names a socket
     // that is gone, or worse a socket of a new stack at the same id: callers
@@ -116,7 +126,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         socket.set_owner(ofd);
         hs[sid as usize] = Some(s.socket_set.add(socket));
     }
-    MIRRORS.lock().insert(ofd, hs);
+    { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }
     // A stack built later in the namespace (wifi0, a veth) takes the server over (`adopt`).
     PORTS.lock().register(ofd, (port, fam, ns));
 }
@@ -126,7 +136,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
 pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
     if ofd == 0 { return; }
     PORTS.lock().unregister(ofd);
-    let Some(hs) = MIRRORS.lock().remove(&ofd) else { return };
+    let Some(hs) = mirrors_remove(ofd) else { return };
     for (sid, h) in hs.iter().enumerate() {
         let Some(h) = *h else { continue };
         if Some(sid as Sid) == primary_sid { continue; }
@@ -143,7 +153,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 /// SOCK_TABLES; the map is released before any stack is locked.
 pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
     if ofd == 0 { return None; }
-    let hs = MIRRORS.lock().remove(&ofd)?;
+    let hs = mirrors_remove(ofd)?;
     PORTS.lock().unregister(ofd);
     let mut kept = None;
     for (sid, h) in hs.iter().enumerate() {
