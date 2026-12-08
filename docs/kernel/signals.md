@@ -1,6 +1,6 @@
 # Signals
 
-LeandrOS implements POSIX signal delivery on both architectures with Linux's ABI: real `rt_sigframe`s with FP/SIMD state, `sigaltstack`, fault `siginfo`, `SA_RESTART` and the restart-block family, process- versus thread-directed delivery, and a real job-control `Stopped` state. Musl and relibc install handlers and return through `rt_sigreturn` without knowing they are not on Linux.
+LeandrOS implements POSIX signal delivery on both architectures with Linux's ABI: real `rt_sigframe`s with FP/SIMD state, `sigaltstack`, fault `siginfo`, `SA_RESTART` and the restart-block family, process- versus thread-directed delivery, and a real job-control `Stopped` state. musl installs handlers and return through `rt_sigreturn` without knowing they are not on Linux.
 
 ## Overview
 
@@ -62,8 +62,8 @@ The invariant, at every `RUN_QUEUE` release: if the thread has signal work, its 
 
 Both architectures build a real Linux `rt_sigframe` on the user stack (or the alternate stack):
 
-- **x86-64**: `pretcode` + SysV `ucontext`/`mcontext` matching relibc's `src/header/signal/linux.rs` and its Linux-ABI `__restore_rt` trampoline; `SA_RESTORER` supplies the return address. A full 128-byte `siginfo_t`, then a 512-byte FXSAVE area at offset 968 that `uc_mcontext.fpregs` points at (frame size 1480 bytes). The FXSAVE area is carved out of a larger buffer at a runtime-aligned offset, because `fxsave64`/`fxrstor64` fault on an unaligned address and the kernel stack's alignment cannot be relied on. MXCSR is masked with the CPU's `MXCSR_MASK` before `fxrstor64`.
-- **AArch64**: the `ucontext` is followed by an `fpsimd_context` record (`FPSIMD_MAGIC` 0x46508001, 528 bytes: q0–q31, fpsr, fpcr). The handler's return address is the kernel-provided sigreturn trampoline mapped at `SIGRET_TRAMPOLINE_VA` (`0x7fff_ff00_0000`) in every exec'd address space. Linux aarch64 has no `SA_RESTORER` convention — musl installs handlers without a restorer and relies on the kernel's vDSO trampoline. relibc always passes one, which is why the gap stayed hidden until the first musl binary (brush) took a signal and returned through `LR = 0`.
+- **x86-64**: `pretcode` + SysV `ucontext`/`mcontext` matching musl's `ucontext`/`mcontext` layout (`<sys/ucontext.h>`) and its Linux-ABI `__restore_rt` trampoline; `SA_RESTORER` supplies the return address. A full 128-byte `siginfo_t`, then a 512-byte FXSAVE area at offset 968 that `uc_mcontext.fpregs` points at (frame size 1480 bytes). The FXSAVE area is carved out of a larger buffer at a runtime-aligned offset, because `fxsave64`/`fxrstor64` fault on an unaligned address and the kernel stack's alignment cannot be relied on. MXCSR is masked with the CPU's `MXCSR_MASK` before `fxrstor64`.
+- **AArch64**: the `ucontext` is followed by an `fpsimd_context` record (`FPSIMD_MAGIC` 0x46508001, 528 bytes: q0–q31, fpsr, fpcr). The handler's return address is the kernel-provided sigreturn trampoline mapped at `SIGRET_TRAMPOLINE_VA` (`0x7fff_ff00_0000`) in every exec'd address space. Linux aarch64 has no `SA_RESTORER` convention — musl installs handlers without a restorer and relies on the kernel's vDSO trampoline. musl always passes one, which is why the gap stayed hidden until the first musl binary (brush) took a signal and returned through `LR = 0`.
 
 `rt_sigreturn` restores the general registers, the FP/SIMD record and `uc_sigmask`. Saving FP/SIMD state in the frame is not optional: compiled handler code uses the vector registers freely, and before `145bbf7` any handler that did so handed its values back to the interrupted code. `sigtest handler_preserves_vector_regs` fills every vector register, sends itself a signal from inside one asm block, lets the handler overwrite them, and checks them after `sigreturn`.
 

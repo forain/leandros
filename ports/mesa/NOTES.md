@@ -69,7 +69,7 @@ Produced (all verified x86-64 musl ELF), installed to ./stage:
   - dri_gbm  NEEDED: libgallium, libexpat, libdrm, libc.so
   - libgallium NEEDED: libz, libexpat, libdrm, libc.so
   => Modern Mesa (>=24.1): NO per-driver /usr/lib/dri/*_dri.so; the softpipe/kms_swrast driver IS the megadriver libgallium-*.so, linked as hard NEEDED (not dlopen). /usr/lib/dri is EMPTY. The ONLY runtime dlopen is libgbm->dri_gbm.so. We built WITHOUT glvnd, so libEGL/libGLESv2 are the real Mesa libs (no glvnd dispatch/vendor .json/DT_NEEDED libGLdispatch).
-  => Target-side note: every lib NEEDs musl `libc.so`. Matches the plan's "dynamic musl userland". LeandrOS must supply musl libc.so + ld-musl (NOT relibc) as the loader for these binaries.
+  => Target-side note: every lib NEEDs musl `libc.so`. Matches the plan's "dynamic musl userland". LeandrOS must supply musl libc.so + ld-musl as the loader for these binaries.
 
 ## UPDATE 9 — WAYLAND platform blocker CONFIRMED (concrete)
 - `-Dplatforms=wayland` configure FAILS: wayland-protocols subproject (auto-dl 1.41) needs build-time `wayland-scanner`; not found; falls back to a `wayland` subproject; Mesa has NO wayland.wrap -> "Neither a subproject directory nor a wayland.wrap file was found." Hard stop at configure.
@@ -143,7 +143,7 @@ Mesa-built (stage-<arch>/usr/lib):
 External deps to ship (sysroot-<arch>/usr/lib):
   libdrm.so.2.134.0, libwayland-client.so.0.23.1, libwayland-server.so.0.23.1,
   libwayland-egl.so.1.23.1, libwayland-cursor.so.0.23.1, libffi.so.8.1.4
-  + musl libc.so + ld-musl-<arch>.so.1 loader (NOT relibc) — every lib NEEDs libc.so.
+  + musl libc.so + ld-musl-<arch>.so.1 loader — every lib NEEDs libc.so.
 
 ## NEEDED-graph delta vs S3 surfaceless (both arches)
   libEGL:   +libwayland-client.so.0  +libwayland-server.so.0   (was: gallium,expat,gbm,drm,libc)

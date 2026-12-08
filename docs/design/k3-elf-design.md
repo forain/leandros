@@ -253,13 +253,13 @@ lazy/COW file-backed VMA later. Not a correctness blocker.
 
 ---
 
-## 7. Back-compat decision tree (static relibc + S1 static musl unchanged)
+## 7. Back-compat decision tree (static musl + S1 static musl unchanged)
 
 ```
 parse_ehdr(main)
 ├─ e_type == ET_EXEC
 │   ├─ no PT_INTERP  → bias=0; load()/load_lazy(bias=0); entry=e_entry;
-│   │                  AT_BASE=0, no AT_ENTRY needed.   ← EXACT current path (relibc, S1 static)
+│   │                  AT_BASE=0, no AT_ENTRY needed.   ← EXACT current path (musl, S1 static)
 │   └─ PT_INTERP     → bias=0; load main at 0; load interp @INTERP_BASE;
 │                      entry=interp_entry; AT_BASE=INTERP_BASE; AT_ENTRY=e_entry.
 └─ e_type == ET_DYN
@@ -318,7 +318,7 @@ Progression (each on **both** x86_64 and aarch64 via `run-qemu.sh`):
    path (needs §6-A middle-split) and library search. Use an **absolute** dlopen path first; then add
    `/etc/ld-musl-<arch>.path` or `/lib` to test search.
 5. **Regression (must be byte-identical behavior):** S1 static ET_EXEC musl binaries + the current
-   relibc userland (`userland/{init,login,shell,...}`, `f2fstest`, `pthreadtest`, `sigtest`, `polltest`).
+   musl userland (`userland/{init,login,shell,...}`, `f2fstest`, `pthreadtest`, `sigtest`, `polltest`).
    These take the ET_EXEC/no-interp arm (bias 0) — assert boot still lands on the login prompt on both
    arches and the existing test baselines are unchanged.
 

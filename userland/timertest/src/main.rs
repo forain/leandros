@@ -2,7 +2,7 @@
 //! Timers): timer_create/settime/gettime/delete/getoverrun, setitimer/
 //! getitimer, alarm(), and real end-to-end SIGALRM delivery.
 //!
-//! Initializes via relibc_start_v1 (same as pthreadtest) so TLS is set up
+//! Initializes via musl crt1 -> main (same as pthreadtest) so TLS is set up
 //! properly — errno and the sigaction SA_RESTORER trampoline both need it.
 //!
 //! Each check prints "<name>: PASS" or "<name>: FAIL" to stdout (serial
@@ -64,7 +64,7 @@ pub union sigval {
     pub sival_ptr: *mut c_void,
 }
 
-/// Matches relibc's `#[cfg(any(target_os = "linux", target_os = "leandros"))]`
+/// Matches musl's `#[cfg(any(target_os = "linux", target_os = "leandros"))]`
 /// layout in header/signal/mod.rs exactly (64 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -97,7 +97,7 @@ const ITIMER_REAL: c_int = 0;
 const EAGAIN: c_int = 11;
 const MAX_TIMERS: usize = 8;
 
-// timerfd_create/timerfd_settime have no relibc C wrapper (same as
+// timerfd_create/timerfd_settime have no libc C wrapper (same as
 // idletest/wakepolltest) — issued via the raw `syscall` vararg thunk.
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -298,7 +298,7 @@ fn sleep_ms(ms: i64) {
 
 // ── 1. Slot-0 round trip ─────────────────────────────────────────────────────
 //
-// The very first timer any process creates lands in table slot 0.  relibc's
+// The very first timer any process creates lands in table slot 0.  musl's
 // timer_settime/gettime/delete/getoverrun all reject a NULL `timer_t` as
 // EFAULT, and slot 0 cast to a raw pointer *is* NULL unless the server
 // offsets its handles by one — this is a regression test for that fix.
@@ -985,7 +985,7 @@ unsafe fn test_futex_wait_relative_3ms() -> bool {
         let r = syscall(nr::FUTEX, &word as *const u32 as c_long, FUTEX_WAIT | FUTEX_PRIVATE,
                         7 as c_long, &to as *const timespec as c_long, 0 as c_long, 0 as c_long);
         let dt = now_ns() - t0;
-        // relibc's syscall() returns the raw kernel value (-errno).
+        // musl's syscall() returns the raw kernel value (-errno).
         if r != -(ETIMEDOUT as c_long) { return report(name, false); }
         if dt < min { min = dt; }
         if dt > max { max = dt; }
@@ -1681,7 +1681,7 @@ const SIG_SETMASK: c_int = 2;
 const SA_RESTART: c_int = 0x1000_0000;
 const EINTR: c_int = 4;
 const SI_TIMER: c_int = -2;
-const SIGRT_TEST: c_int = 40; // a real-time signal, clear of relibc's reserved pair
+const SIGRT_TEST: c_int = 40; // a real-time signal, clear of musl's reserved pair
 const WATCHDOG_MS: i64 = 3000;
 
 static SIGUSR1_COUNT: AtomicI32 = AtomicI32::new(0);

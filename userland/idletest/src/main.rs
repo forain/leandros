@@ -13,14 +13,14 @@
 //! getrusage() utime+stime delta across the wait would be close to the
 //! full 3s of wall time instead of a small fraction of it.
 //!
-//! eventfd2/timerfd_create/timerfd_settime have no C wrapper in relibc
+//! eventfd2/timerfd_create/timerfd_settime have no C wrapper in the libc
 //! (only the raw syscall numbers exist there — see
-//! userland/relibc/src/header/sys_syscall/{x86_64,aarch64}.rs), so those
+//! musl src/header/sys_syscall/{x86_64,aarch64}.rs), so those
 //! three go through the raw `syscall()` entry point; everything else
 //! (epoll_create1/epoll_ctl/epoll_wait, getrusage, read/write/close) is a
-//! real relibc C function, exercised the same way polltest/timertest do.
+//! real musl C function, exercised the same way polltest/timertest do.
 //!
-//! Initializes via relibc_start_v1 (same as polltest/timertest/sigtest)
+//! Initializes via musl crt1 -> main (same as polltest/timertest/sigtest)
 //! so TLS is set up — errno and the real epoll_*()/getrusage() Pal calls
 //! both need it.
 //!
@@ -54,8 +54,8 @@ const EPOLL_CTL_ADD: c_int = 1;
 const CLOCK_MONOTONIC: clockid_t = 1;
 const RUSAGE_SELF: c_int = 0;
 
-// Raw syscall numbers for the three functions relibc doesn't wrap with a C
-// entry point. Values from userland/relibc/src/header/sys_syscall/{x86_64,
+// Raw syscall numbers for the three functions the libc doesn't wrap with a C
+// entry point. Values from musl src/header/sys_syscall/{x86_64,
 // aarch64}.rs (also matches kernel/src/syscall.rs's dispatch table).
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -79,7 +79,7 @@ pub union epoll_data {
     pub u64: c_ulonglong,
 }
 
-/// Must match `userland/relibc/src/header/sys_epoll/mod.rs`'s `epoll_event`
+/// Must match `musl src/header/sys_epoll/mod.rs`'s `epoll_event`
 /// exactly (see that struct's doc comment): packed to 12 bytes (data at
 /// offset 4) on x86_64 only; natural 16-byte layout everywhere else.
 #[cfg(target_arch = "x86_64")]
@@ -118,7 +118,7 @@ pub struct timeval {
     pub tv_usec: suseconds_t,
 }
 
-/// Matches `userland/relibc/src/header/sys_resource/mod.rs`'s `rusage`
+/// Matches `musl src/header/sys_resource/mod.rs`'s `rusage`
 /// exactly: `ru_utime` at offset 0, `ru_stime` at offset 16 (each a
 /// 16-byte timeval), followed by the `c_long` accounting fields we don't
 /// otherwise touch here.
@@ -157,7 +157,7 @@ extern "C" {
 
     pub fn getrusage(who: c_int, r_usage: *mut rusage) -> c_int;
 
-    // eventfd2/timerfd_create/timerfd_settime have no relibc C wrapper —
+    // eventfd2/timerfd_create/timerfd_settime have no libc C wrapper —
     // go straight through the raw syscall entry point (nr module above).
 }
 

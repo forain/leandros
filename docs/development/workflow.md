@@ -23,7 +23,7 @@ The repository moves in one direction: commits go from the development machine t
 Parallel work is organised into **lanes**. A lane is one question or one fix, with:
 
 - its own branch, `lane/<name>`, branched from `main`;
-- its own worktree, **a sibling of the repository root** (`../leandros-<name>`), never nested inside it. The build resolves `../brush`, `../relibc`, `../crossterm`, `../coreutils`, `../doomgeneric` relative to the tree, and a nested worktree silently produces an image without a shell;
+- its own worktree, **a sibling of the repository root** (`../leandros-<name>`), never nested inside it. The build resolves `../brush`, `../crossterm`, `../coreutils`, `../doomgeneric` relative to the tree, and a nested worktree silently produces an image without a shell;
 - its own `LEANDROS_RUN_ID`, so its QEMU instances do not collide with anyone else's (below);
 - a declared set of files it owns, with overlaps with other lanes named up front — two lanes once fixed the same page-table leak independently because the overlap was not named;
 - a **lane note**, `artifacts/notes/lane-<name>-<date>.md`, recording the outcome (FIXED, PARTIAL or **REFUTED** — a refuted premise is a valid and common result), the commits, the evidence per architecture and accelerator with numbers, and what is left open.

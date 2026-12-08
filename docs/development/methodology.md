@@ -72,7 +72,7 @@ Write the prediction down before running the experiment, and state a refuted pre
 
 A recurring class of bug: a value that is absolute read as relative, or the reverse.
 
-- `FUTEX_WAIT_BITSET`'s timespec is an absolute `CLOCK_MONOTONIC` deadline; reading it as an interval made every Rust and relibc timed wait last uptime + timeout — the root cause of the greeter-to-session hand-off "GL deadlock" and of several "slow after boot" symptoms.
+- `FUTEX_WAIT_BITSET`'s timespec is an absolute `CLOCK_MONOTONIC` deadline; reading it as an interval made every Rust and musl timed wait last uptime + timeout — the root cause of the greeter-to-session hand-off "GL deadlock" and of several "slow after boot" symptoms.
 - `timerfd_settime` ignored `TFD_TIMER_ABSTIME`.
 - The tick handler reloaded the timer from *now*, so interrupt latency stretched every period: a tick counter is not a clock.
 

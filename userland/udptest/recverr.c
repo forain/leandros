@@ -99,7 +99,7 @@ static void udp_recverr_recvvariants(void) {
             if (n != 2 || memcmp(b, "hi", 2)) snprintf(why, sizeof why, "recvfrom: %zd %s", n, strerror(errno));
             else if (a.sin_port != htons(cp)) snprintf(why, sizeof why, "recvfrom name port %u", ntohs(a.sin_port));
         } else if (k == 3) {
-            /* the raw recvfrom syscall, as a static binary without relibc's recvmsg conversion issues it */
+            /* the raw recvfrom syscall, as a static binary without musl's recvmsg conversion issues it */
             socklen_t al2 = sizeof a;
             n = syscall(SYS_recvfrom, u, b, sizeof b, MSG_ERRQUEUE | MSG_DONTWAIT, &a, &al2);
             if (n != 2 || memcmp(b, "hi", 2)) snprintf(why, sizeof why, "raw recvfrom: %zd %s", n, strerror(errno));
