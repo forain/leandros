@@ -20,11 +20,13 @@
 //!   switch-back, which sees the Ready state under the same `RQ[cpu]`.
 //! - Others moving a task out of Ready hold TASKS + `RQ[cpu]`
 //!   (`slot::note_state`): off-CPU → dequeued, on-CPU → `sb_slow`.
-//! - Virtual time is global: vruntime is charged in real ns and is NOT
-//!   renormalised when a task changes queue, so the tick balance can compare
-//!   queues (`VT`) and move the most lagging task to a CPU whose tasks are
-//!   ahead — that is what keeps CPU hogs fair across CPUs. `GVT` (the
-//!   largest queue minimum) bounds how far behind any placement may start.
+//! - Virtual time is charged in real ns and is comparable across queues
+//!   (the tick balance compares `VT`), but a task's position is only
+//!   meaningful against ITS queue: when it changes queue (`rebase`) it keeps
+//!   its lag against the old queue's reference, clamped to `LAG_MAX`, and is
+//!   re-anchored on the new queue's reference. A stale or lagging queue so
+//!   cannot hand out a large head start. `GVT` (the largest queue minimum)
+//!   bounds how far behind any placement may start.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -41,9 +43,13 @@ const SUM_WORDS: usize = (OCC_WORDS + 63) / 64;
 /// The tick balance moves a task when another queue lags ours by this much
 /// virtual time (2 ticks of nice-0 CPU).
 const VT_PULL_THRESH: u64 = 2 * crate::task::VT_PER_TICK;
-/// No queue minimum (and so no placement) trails `GVT` by more than this
-/// (32 ticks); a migrated task keeps at most this much lag.
-const LAG_MAX: u64 = 32 * crate::task::VT_PER_TICK;
+/// No queue minimum (and so no placement) trails `GVT` by more than this,
+/// and a task that changes queue keeps at most this much lag (credit or
+/// debt) against its old queue's reference: one nice-0 slice
+/// (`BASE_SLICE_TICKS` = 4 ticks, as Linux bounds `place_entity` lag to
+/// about a slice). It was 32 ticks (320 ms): a task imported from a lagging
+/// queue then ran ahead of every incumbent for up to 320 ms (lane starvefix).
+const LAG_MAX: u64 = 4 * crate::task::VT_PER_TICK;
 
 extern "C" { fn arch_monotonic_ns() -> u64; }
 
@@ -368,19 +374,30 @@ impl RqGuard {
     }
 }
 
-/// Move queued slot `idx` from `src` to `dst`. Virtual time is global, so
-/// the vruntime moves as is, only clamped to trail `dst` by at most
-/// `LAG_MAX`.
-fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
-    src.remove(idx);
-    let lo = dst.place_floor().saturating_sub(LAG_MAX);
+/// Re-anchor slot `idx`'s vruntime from the queue reference `src_ref` to
+/// `dst_ref`, keeping its lag `v - src_ref` clamped to `[-LAG_MAX, LAG_MAX]`
+/// (invariant: after a queue change a task leads/trails the destination's
+/// reference by at most one slice, whatever the two queues' absolute
+/// positions were). It gets a fresh deadline from the new position.
+fn rebase(idx: usize, src_ref: u64, dst_ref: u64) {
     let s = &SCHED[idx];
     let v = s.vr.load(Ordering::Relaxed);
-    note_credit(dst.min_vr.saturating_sub(v));
-    if v < lo {
-        s.vr.store(lo, Ordering::Relaxed);
-        s.vd.store(lo + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
-    }
+    let nv = if v >= src_ref { dst_ref.saturating_add((v - src_ref).min(LAG_MAX)) }
+             else { dst_ref.saturating_sub((src_ref - v).min(LAG_MAX)) };
+    note_credit(dst_ref.saturating_sub(nv));
+    s.vr.store(nv, Ordering::Relaxed);
+    s.vd.store(nv + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
+}
+
+/// Rebase for a task leaving the queue of `src_ref` for `dst`.
+#[inline]
+pub(crate) fn rebase_to(idx: usize, src_ref: u64, dst: &RqGuard) { rebase(idx, src_ref, dst.place_floor()); }
+
+/// Move queued slot `idx` from `src` to `dst`, keeping its (clamped) lag
+/// against `src` (`rebase`).
+fn migrate(src: &mut RqGuard, dst: &mut RqGuard, idx: usize) {
+    src.remove(idx);
+    rebase_to(idx, src.place_floor(), dst);
     dst.insert(idx);
 }
 
@@ -524,12 +541,7 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
             for c in 0..n {
                 if c == me || !slot::allowed(idx, c) { continue; }
                 if let Some(mut d) = try_lock(c) {
-                    let v = SCHED[idx].vr.load(Ordering::Relaxed);
-                    let lo = d.place_floor().saturating_sub(LAG_MAX);
-                    if v < lo {
-                        SCHED[idx].vr.store(lo, Ordering::Relaxed);
-                        SCHED[idx].vd.store(lo + crate::task::Task::slice_vt(slot::weight(idx)), Ordering::Relaxed);
-                    }
+                    rebase_to(idx, g.place_floor(), &d);
                     d.insert(idx);
                     drop(d);
                     if crate::cpu_is_idle(c) { crate::trigger_preempt(c); }

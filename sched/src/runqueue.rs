@@ -554,9 +554,14 @@ impl RunQueue {
             Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
             _ => Self::select_cpu(home, aff),
         };
+        let src_ref = g.place_floor();
         if target != home {
             drop(g);
             g = crate::cpuq::lock(target);
+            // Another queue: keep the (clamped) lag against the home queue
+            // instead of importing its absolute position (cpuq `rebase`);
+            // `place` below still lifts a task that sat out to the floor.
+            crate::cpuq::rebase_to(idx, src_ref, &g);
         }
         crate::slot::place(idx, g.place_floor());
         crate::prof::stamp(26);
@@ -627,8 +632,10 @@ impl RunQueue {
         let home = g.cpu();
         g.remove(idx);
         let target = Self::select_cpu(home, a);
+        let src_ref = g.place_floor();
         drop(g);
         let mut d = crate::cpuq::lock(target);
+        crate::cpuq::rebase_to(idx, src_ref, &d);
         crate::slot::place(idx, d.place_floor());
         d.insert(idx);
         drop(d);
