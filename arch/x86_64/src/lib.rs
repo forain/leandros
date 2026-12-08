@@ -36,6 +36,7 @@ pub mod s3;
 pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
+pub mod pvclock;
 
 #[no_mangle]
 pub unsafe extern "C" fn arch_flush_cache_range(_addr: usize, _len: usize) {
@@ -168,6 +169,7 @@ pub fn init(info: &boot::BootInfo) {
             cpus::log("[SMP] nosmp: application processors NOT started (1 CPU)\n");
         } else if ok {
             unsafe { smp::smp_init(); }
+            timer::update_coherence();
         } else {
             cpus::log("[SMP] trampoline page 0x7000 is not usable RAM in the firmware memory map; application processors NOT started (1 CPU)\n");
         }
@@ -627,4 +629,20 @@ pub unsafe extern "C" fn arch_msi_message(vector: u32, addr: *mut u64, data: *mu
     *addr = MSI_ADDR_BASE | (dest_apic_id << 12);
     *data = vector & 0xFF;
     true
+}
+
+
+/// vDSO feed: writes `[epoch cycles, mult, shift]` of the monotonic clock to
+/// `out` and returns 0 when the clock is not running yet, 1 when it is, 3 when
+/// it is also safe for userspace to read the counter itself (x86: invariant
+/// TSC; aarch64: the architected counter).
+#[no_mangle]
+pub extern "C" fn arch_clock_params(out: *mut u64) -> u32 {
+    match timer::clock_params() {
+        None => 0,
+        Some((e, m, s)) => {
+            unsafe { out.write(e); out.add(1).write(m); out.add(2).write(s as u64); }
+            1 | if timer::tsc_coherent() { 2 } else { 0 }
+        }
+    }
 }

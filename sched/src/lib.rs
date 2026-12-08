@@ -2199,6 +2199,32 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
+/// `(mult, shift)` turning counter cycles into nanoseconds as
+/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
+/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
+/// nanosecond deadline up converts back to at least that deadline. The shift
+/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
+/// `monotonic_ns` and the vDSO use this same pair, so both read identical
+/// values from one counter reading.
+pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
+    let f = freq_hz.max(1) as u128;
+    let mut s = 63u32;
+    loop {
+        let m = (((1_000_000_000u128) << s) + f - 1) / f;
+        if m < (1u128 << 64) { return (m as u64, s); }
+        s -= 1;
+    }
+}
+
+/// Publication hook: the kernel's vDSO data page refreshes itself when the
+/// wall-clock offset steps.
+static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
+pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish() {
+    let f = CLOCK_PUBLISH.load(Ordering::Acquire);
+    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+}
+
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
 /// TSC-derived clock on x86_64). Formerly `drivers::snd::monotonic_us`.
 pub fn monotonic_us() -> u64 {
@@ -2240,6 +2266,7 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
 }
 
 /// Convert an absolute CLOCK_REALTIME instant into the monotonic reading the

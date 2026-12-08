@@ -399,7 +399,7 @@ SUITES = {
                 # virtio-gpu PCI id before DRM_IOCTL_VERSION. Always disarmed.
                 # aarch64 only: the x86_64 megadriver has no v3d.
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
-                "/bin/timertest", "/bin/jobtest", "/bin/waittest",
+                "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/pcachetest",
                 "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/chroottest", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
@@ -617,6 +617,8 @@ SUITES = {
     # lane mcfgseg: MCFG records (segment + bus range) kept; device behind a pxb-pcie expander (bus 0x41) enumerated (own boot, x86_64).
     "mcfgseg": ["host:mcfgsegtest.py"],
     # lane nitrox86: x86_64 with no PIT/HPET/i8042/display (EC2 Nitro-like): login on serial, TSC stated, clock true (own boot).
+    # lane vdso: vDSO time fast path (image, vs-syscall, threads/CPUs monotonic, settimeofday, fallback, fork/exec, vvar RO).
+    "vdsotest": ["/bin/vdsotest"],
     "nitrox86": ["/bin/timertest", "host:nitrotest.py"],
     # lane ec2qemu: as nitrox86 with CPUID leaves 0x15/0x16 hidden (-cpu host,level=0xd): kvmclock must supply the TSC rate.
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],

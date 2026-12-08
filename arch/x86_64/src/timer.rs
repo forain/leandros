@@ -42,6 +42,15 @@ static TICKS_PER_IRQ: AtomicU32 = AtomicU32::new(0);
 static TSC_PER_TICK:  AtomicU64 = AtomicU64::new(0);
 /// The resolved TSC frequency in kHz (0 until `init`). See `resolve_tsc_khz`.
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
+/// TSC cycles -> ns: `(cycles * MONO_MULT) >> MONO_SHIFT` (see
+/// `sched::clock_mult_shift`). Shared bit for bit with the vDSO.
+static MONO_MULT: AtomicU64 = AtomicU64::new(0);
+static MONO_SHIFT: AtomicU32 = AtomicU32::new(0);
+/// The per-CPU TSCs are not known to share one timeline (no invariant TSC and no
+/// pvclock alignment): `monotonic_ns` then never returns less than a value any
+/// CPU has already returned (`MONO_LAST`), as Linux does for an unstable clock.
+static MONO_CLAMP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static MONO_LAST: AtomicU64 = AtomicU64::new(0);
 /// Where `TSC_KHZ` came from (a `TscSource` discriminant), for `/proc/cpuinfo`
 /// readers and the boot line.
 static TSC_SOURCE: AtomicU32 = AtomicU32::new(0);
@@ -99,13 +108,42 @@ fn rdtsc() -> u64 {
 /// not the tick count with a clamped fraction, which inherited every lost tick
 /// (see `on_tick`). Falls back to the tick count until `init` has run.
 pub fn monotonic_ns() -> u64 {
-    let per = TSC_PER_TICK.load(Ordering::Relaxed);
+    let m = MONO_MULT.load(Ordering::Relaxed);
     let e = EPOCH_TSC.load(Ordering::Relaxed);
-    if per == 0 || e == 0 {
+    if m == 0 || e == 0 {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
     }
     let d = rdtsc().wrapping_sub(e);
-    ((d as u128) * 10_000_000u128 / per as u128) as u64
+    let v = (((d as u128) * m as u128) >> MONO_SHIFT.load(Ordering::Relaxed)) as u64;
+    if MONO_CLAMP.load(Ordering::Relaxed) { v.max(MONO_LAST.fetch_max(v, Ordering::AcqRel)) } else { v }
+}
+
+/// The TSCs of all running CPUs share one timeline: architecturally invariant
+/// (synchronised at start-up by `smp.rs`) or aligned through the KVM pvclock
+/// (`pvclock.rs`). Anything else gets the global last-value clamp in
+/// `monotonic_ns` and no user-mode TSC reads.
+pub fn tsc_coherent() -> bool {
+    super::pvclock::aligned() || (tsc_invariant() && !super::pvclock::active())
+}
+
+/// Re-derive the clamp after the CPUs came up (or a CPU failed to align).
+pub fn update_coherence() {
+    MONO_CLAMP.store(!tsc_coherent(), Ordering::Release);
+}
+
+/// `(epoch TSC, mult, shift)` of the monotonic clock, or `None` before `init`.
+pub fn clock_params() -> Option<(u64, u64, u32)> {
+    let m = MONO_MULT.load(Ordering::Acquire);
+    let e = EPOCH_TSC.load(Ordering::Acquire);
+    if m == 0 || e == 0 { None } else { Some((e, m, MONO_SHIFT.load(Ordering::Relaxed))) }
+}
+
+/// The TSC is architecturally invariant (CPUID.80000007H:EDX[8]).
+pub fn tsc_invariant() -> bool {
+    unsafe {
+        core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
+            && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
+    }
 }
 
 /// Ticks the BSP has had to account without their own interrupt (diagnostic).
@@ -471,8 +509,15 @@ pub unsafe fn init() {
     let (khz, src) = resolve_tsc_khz(stated, measured_khz);
     TSC_KHZ.store(khz, Ordering::Release);
     TSC_PER_TICK.store(khz * 10, Ordering::Release);
+    let (mm_, ms_) = sched::clock_mult_shift(khz * 1000);
+    MONO_SHIFT.store(ms_, Ordering::Relaxed);
+    MONO_MULT.store(mm_, Ordering::Release);
     TSC_SOURCE.store(src as u32, Ordering::Release);
     log_tsc(khz, src, stated, measured_khz);
+    if super::pvclock::bsp_init() {
+        crate::cpus::log("[TSCSYNC] KVM pvclock stable: it is the cross-CPU TSC reference\n");
+    }
+    update_coherence();
 
     // APIC ticks in the PIT window; without a PIT, or if the APIC counter did
     // not decrease (hardware oddity), assume ~1 GHz bus / 16 = 62.5 MHz APIC,
@@ -576,6 +621,7 @@ pub unsafe fn pm_rebase(mono_ns: u64) -> u64 {
     let per = TSC_PER_TICK.load(Ordering::Relaxed);
     let new_epoch = rdtsc().wrapping_sub(((mono_ns as u128) * per as u128 / 10_000_000u128) as u64);
     let old = EPOCH_TSC.swap(new_epoch, Ordering::SeqCst);
+    MONO_LAST.store(mono_ns, Ordering::SeqCst);
     let delta = new_epoch.wrapping_sub(old);
     GRID_TSC.store(GRID_TSC.load(Ordering::Relaxed).wrapping_add(delta), Ordering::SeqCst);
     for i in 0..TIMER_MAX_CPUS {

@@ -34,7 +34,7 @@
 
 use super::{apic, cpus};
 use mm::buddy;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ── Online CPU accounting ─────────────────────────────────────────────────────
 
@@ -405,6 +405,136 @@ pub unsafe extern "C" fn arch_cpu_id_paranoid() -> usize {
     cpus::index_of(cpus::own_apic_id()).unwrap_or(0)
 }
 
+// ── TSC synchronisation ───────────────────────────────────────────────────────
+//
+// Every kernel clock is the TSC, so the TSCs of all CPUs must agree. They do
+// not always: a hypervisor starts each vCPU's counter at its own instant
+// (microseconds apart under QEMU/KVM, measured at up to 7 µs), and firmware
+// leaves real CPUs a few hundred cycles apart. A thread that migrates then sees
+// CLOCK_MONOTONIC step backwards. Each AP therefore measures its offset to the
+// BSP right after it starts — a ping-pong over one cache line, keeping the
+// round trip with the smallest cost, as NTP does — and removes it through
+// IA32_TSC_ADJUST (or, without that MSR, by writing IA32_TSC). What remains is
+// bounded by half the best round trip, around 100 ns. The BSP side runs from
+// `smp_init` while it waits for the AP to come online.
+
+const MSR_IA32_TSC: u32 = 0x10;
+const MSR_TSC_ADJUST: u32 = 0x3B;
+const SYNC_ROUNDS: u64 = 256;
+static SYNC_REQ: AtomicU64 = AtomicU64::new(0);
+static SYNC_RESP: AtomicU64 = AtomicU64::new(0);
+static SYNC_TB: AtomicU64 = AtomicU64::new(0);
+/// Passes the AP has finished; 99 = it is done (no further pass).
+static SYNC_PASS: AtomicU64 = AtomicU64::new(0);
+
+#[inline] fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+
+/// Reset the handshake before a SIPI (BSP).
+fn tsc_sync_reset() {
+    SYNC_REQ.store(0, Ordering::SeqCst);
+    SYNC_RESP.store(0, Ordering::SeqCst);
+    SYNC_PASS.store(0, Ordering::SeqCst);
+}
+
+/// BSP side: answer the AP's pings with this CPU's TSC. Gives up when the AP
+/// goes quiet.
+unsafe fn tsc_sync_source() {
+    let khz = super::timer::tsc_khz().max(1_000_000);
+    for pass in 0..3 {
+        let _ = pass;
+        for r in 1..=SYNC_ROUNDS {
+            let give_up = tsc().wrapping_add(khz * 150); // 150 ms
+            while SYNC_REQ.load(Ordering::Acquire) != r + pass * SYNC_ROUNDS {
+                if SYNC_PASS.load(Ordering::Acquire) >= 99 { return; }
+                if tsc().wrapping_sub(give_up) as i64 > 0 { return; }
+                core::hint::spin_loop();
+            }
+            SYNC_TB.store(tsc(), Ordering::Relaxed);
+            SYNC_RESP.store(r + pass * SYNC_ROUNDS, Ordering::Release);
+        }
+        // The AP decides whether another pass is needed: wait briefly for it.
+        let give_up = tsc().wrapping_add(khz * 5);
+        while SYNC_PASS.load(Ordering::Acquire) <= pass {
+            if tsc().wrapping_sub(give_up) as i64 > 0 { return; }
+            core::hint::spin_loop();
+        }
+        if SYNC_PASS.load(Ordering::Acquire) >= 99 { return; }
+    }
+}
+
+/// AP side: measure the offset to the BSP and remove it.
+unsafe fn tsc_sync_target() {
+    let khz = super::timer::tsc_khz();
+    if khz == 0 { return; }
+    let has_adjust = core::arch::x86_64::__cpuid(0).eax >= 7
+        && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 1) != 0;
+    // KVM: the hypervisor's pvclock is a far better reference than a ping-pong
+    // measured through its own scheduling jitter.
+    if super::pvclock::active() {
+        let idx = cpus::index_of(cpus::own_apic_id()).unwrap_or(usize::MAX);
+        if super::pvclock::sync_ap(idx, has_adjust, khz) {
+            SYNC_PASS.store(99, Ordering::Release);
+            return;
+        }
+    }
+    let thresh = (khz / 20_000).max(8) as i64; // ~50 ns
+    let mut total = 0i64;
+    let mut first_off = i64::MIN;
+    let mut first_rtt = 0u64;
+    for pass in 0..3u64 {
+        let mut best_rtt = u64::MAX;
+        let mut off = 0i64;
+        for r in 1..=SYNC_ROUNDS {
+            let n = r + pass * SYNC_ROUNDS;
+            let give_up = tsc().wrapping_add(khz * 100);
+            let t0 = tsc();
+            SYNC_REQ.store(n, Ordering::Release);
+            while SYNC_RESP.load(Ordering::Acquire) != n {
+                if tsc().wrapping_sub(give_up) as i64 > 0 { return; }
+                core::hint::spin_loop();
+            }
+            let t3 = tsc();
+            let tb = SYNC_TB.load(Ordering::Relaxed);
+            let rtt = t3.wrapping_sub(t0);
+            if rtt < best_rtt {
+                best_rtt = rtt;
+                off = (tb as i64).wrapping_sub((t0 as i64 >> 1).wrapping_add(t3 as i64 >> 1));
+            }
+        }
+        if first_off == i64::MIN { first_off = off; first_rtt = best_rtt; }
+        if off.abs() <= thresh || off.abs() > (khz as i64) * 1_000_000 { // within noise, or absurd (>1000 s)
+            SYNC_PASS.store(99, Ordering::Release);
+            break;
+        }
+        total = total.wrapping_add(off);
+        if has_adjust {
+            let cur = apic::rdmsr(MSR_TSC_ADJUST);
+            apic::wrmsr(MSR_TSC_ADJUST, cur.wrapping_add(off as u64));
+        } else {
+            apic::wrmsr(MSR_IA32_TSC, tsc().wrapping_add(off as u64));
+        }
+        SYNC_PASS.store(if pass == 2 { 99 } else { pass + 1 }, Ordering::Release);
+    }
+    {
+        cpus::log("[TSCSYNC] cpu ");
+        cpus::log_dec(cpus::index_of(cpus::own_apic_id()).unwrap_or(0) as u64);
+        cpus::log(" first offset ");
+        cpus::log(if first_off < 0 { "-" } else { "+" });
+        cpus::log_dec(first_off.unsigned_abs());
+        cpus::log(" cycles, best rtt ");
+        cpus::log_dec(first_rtt);
+        cpus::log("\n");
+    }
+    if total != 0 {
+        let ns = (total.unsigned_abs() as u128 * 1_000_000 / khz as u128) as u64;
+        cpus::log("[TSCSYNC] cpu ");
+        cpus::log_dec(cpus::index_of(cpus::own_apic_id()).unwrap_or(0) as u64);
+        cpus::log(if total < 0 { " ahead of the BSP by " } else { " behind the BSP by " });
+        cpus::log_dec(ns);
+        cpus::log(" ns; synchronised\n");
+    }
+}
+
 // ── AP entry called from the long-mode trampoline ─────────────────────────────
 
 /// Rust-side AP entry.
@@ -433,6 +563,7 @@ pub unsafe extern "C" fn arch_cpu_id_paranoid() -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn sched_ap_entry() -> ! {
     super::paging::init_pat_ap();
+    tsc_sync_target();
     if seed_cpu_id_fastpath().is_none() {
         // Not a CPU smp_init started (cannot happen with the claim protocol);
         // stay out of every per-CPU table.
@@ -554,6 +685,7 @@ pub unsafe fn smp_init() {
         // SIPI, ~200 µs, SIPI (a SIPI reaching an AP that is already running
         // the trampoline is ignored), then allow a generous window for slow
         // emulators before declaring the AP absent.
+        tsc_sync_reset();
         apic::send_ipi(id, apic::ICR_STARTUP | SIPI_VECTOR);
         let tgt = target();
         if !wait_ns(200_000, || tgt.load(Ordering::Acquire) != id) {
@@ -572,6 +704,7 @@ pub unsafe fn smp_init() {
         }
         // Claimed: it holds the stack once it marks DONE, then counts itself.
         wait_ns(1_000_000_000, || tgt.load(Ordering::Acquire) == TARGET_DONE);
+        tsc_sync_source();
         let online = wait_ns(5_000_000_000, || ACTIVE_CPUS.load(Ordering::Acquire) > before);
         next += 1;
         tgt.store(TARGET_IDLE, Ordering::SeqCst);

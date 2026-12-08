@@ -427,6 +427,10 @@ name = "v3dmmutest"
 version = "0.1.0"
 
 [[package]]
+name = "vdsotest"
+version = "0.1.0"
+
+[[package]]
 name = "venustest"
 version = "0.1.0"
 
