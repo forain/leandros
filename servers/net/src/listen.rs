@@ -206,9 +206,7 @@ fn ready_state(st: tcp::State) -> bool { matches!(st, tcp::State::Established | 
 fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) {
     // Precondition (loshard depends on it): neither socket has an outstanding
     // pin, since pins (placed frames, reservations) name a socket by handle.
-    if let (smoltcp::socket::Socket::Tcp(tx), smoltcp::socket::Socket::Tcp(ty)) = (&*set.get::<tcp::Socket>(a), &*set.get::<tcp::Socket>(b)) {
-        debug_assert!(tx.pins() == 0 && ty.pins() == 0);
-    }
+    debug_assert!(set.get::<tcp::Socket>(a).pins() == 0 && set.get::<tcp::Socket>(b).pins() == 0);
     set.swap_sockets(a, b);
 }
 
