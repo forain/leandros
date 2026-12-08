@@ -7210,7 +7210,7 @@ pub fn pin_user_pages(ptr: usize, write: bool, out: &mut [u64]) -> bool {
             while done < out.len() {
                 let va = ptr + done * ps;
                 if write && !as_.vma_dma_ok(va) { return Err(None); }
-                match as_.pin_user_page(va, write) {
+                match as_.pin_user_page_dma(va, write) {
                     Some(p) => { out[done] = p as u64; done += 1; }
                     None => return Err(Some(va)),
                 }

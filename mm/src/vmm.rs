@@ -3009,6 +3009,18 @@ impl AddressSpace {
     /// (the caller faults it in unlocked, via `sched::prefault_user_page`, and
     /// retries).
     pub fn pin_user_page(&mut self, hva: usize, write: bool) -> Option<usize> {
+        self.pin_user_page_inner(hva, write, false)
+    }
+
+    /// [`pin_user_page`] for a device that only reads (`write == false`) from a frame the process
+    /// may still share copy-on-write: also breaks the sharing of a private anonymous frame, so the
+    /// pin never outlives the sharing (the CVE-2020-29374 class). Not for the hypervisor: breaking
+    /// copy-on-write invalidates stage-2 mappings, which re-enters the memslot fault handler's locks.
+    pub fn pin_user_page_dma(&mut self, hva: usize, write: bool) -> Option<usize> {
+        self.pin_user_page_inner(hva, write, true)
+    }
+
+    fn pin_user_page_inner(&mut self, hva: usize, write: bool, break_cow: bool) -> Option<usize> {
         let hva = hva & !(PAGE_SIZE - 1);
         // A private anonymous frame still shared copy-on-write is un-shared before ANY pin, a
         // device read (write(2)) included: a pin on the shared frame outlives the sharing, and
@@ -3020,7 +3032,7 @@ impl AddressSpace {
             if r.prot & PROT_READ == 0 && r.prot & PROT_WRITE == 0 { return None; }
             if write && r.prot & PROT_WRITE == 0 { return None; }
             let private_anon = r.file_cap == 0 && r.map_flags & MAP_SHARED == 0 && r.vmo == 0;
-            write || (private_anon && r.prot & PROT_WRITE != 0)
+            write || (break_cow && private_anon && r.prot & PROT_WRITE != 0)
         };
         let missing = if write { self.prefault_range(hva, PAGE_SIZE) }
                       else { self.prefault_range_ro(hva, PAGE_SIZE) };
