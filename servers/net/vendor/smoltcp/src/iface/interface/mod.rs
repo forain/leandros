@@ -653,7 +653,7 @@ impl Interface {
                 let mut live = false;
                 #[cfg(feature = "socket-tcp")]
                 if let Some(s) = sockets.try_get_mut::<crate::socket::tcp::Socket>(sp.src) {
-                    live = s.buf_gen() == sp.gen;
+                    live = s.buf_gen() == sp.gen && s.placed_span_live(sp.addr, sp.len);
                     s.placed_unpin();
                 }
                 if !live {

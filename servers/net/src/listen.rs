@@ -209,7 +209,14 @@ fn swap_sockets(set: &mut SocketSet<'static>, a: SocketHandle, b: SocketHandle) 
     for (h, sk) in set.iter_mut() {
         if h == a { ra = Some(sk); } else if h == b { rb = Some(sk); }
     }
-    if let (Some(x), Some(y)) = (ra, rb) { core::mem::swap(x, y); }
+    if let (Some(x), Some(y)) = (ra, rb) {
+        // Precondition (loshard depends on it): neither socket has an outstanding
+        // pin, since pins (placed frames, reservations) name a socket by handle.
+        if let (smoltcp::socket::Socket::Tcp(tx), smoltcp::socket::Socket::Tcp(ty)) = (&*x, &*y) {
+            debug_assert!(tx.pins() == 0 && ty.pins() == 0);
+        }
+        core::mem::swap(x, y);
+    }
 }
 
 /// Bring one listener up to date after a poll (see the module docs). True

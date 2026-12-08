@@ -187,6 +187,8 @@ pub struct SenderSnapshot {
 /// segments kept, segments dropped for too many holes, data segments outside
 /// the window (already received: retransmissions).
 pub static RX_STATS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// LEANDROS (loplace): placed frames dropped because the frame length disagreed with the span.
+pub static PLACED_BAD_LEN: AtomicU64 = AtomicU64::new(0);
 fn rx_stat(i: usize) { RX_STATS[i].fetch_add(1, AtomicOrdering::Relaxed); }
 
 /// LEANDROS: receive-window autotuning counters: [window grows, largest window
@@ -1538,7 +1540,15 @@ impl<'a> Socket<'a> {
 
     /// LEANDROS (loplace): the placed segment was received (or dropped).
     pub(crate) fn placed_unpin(&mut self) {
+        debug_assert!(self.pins > 0);
         self.pins = self.pins.saturating_sub(1);
+    }
+
+    /// LEANDROS (loplace): the placed span is still entirely inside this socket's
+    /// allocated (unacknowledged) transmit ring. A duplicate delivered after its ACK
+    /// is not: those bytes are writable again and must never be viewed as `&[u8]`.
+    pub(crate) fn placed_span_live(&self, addr: usize, len: usize) -> bool {
+        self.tx_buffer.allocated_contains(addr, len)
     }
 
     /// LEANDROS: reserve up to `max` bytes of the transmit ring for a copy
@@ -1990,7 +2000,13 @@ impl<'a> Socket<'a> {
         // ring (pinned and generation-checked by the interface), not in the frame.
         let mut placed_repr = *repr;
         let repr = match cx.placed_rx.take() {
-            Some((addr, len)) if repr.payload.len() == len => {
+            // The frame's payload room is unwritten: a length mismatch means it cannot
+            // be trusted, so drop the frame rather than read it.
+            Some((_, len)) if repr.payload.len() != len => {
+                PLACED_BAD_LEN.fetch_add(1, AtomicOrdering::Relaxed);
+                return None;
+            }
+            Some((addr, len)) => {
                 // SAFETY: see `Interface::socket_ingress`; the bytes are in the sender's
                 // allocated (not writable) ring region and stay put during this call.
                 #[allow(unsafe_code)]
@@ -8629,6 +8645,20 @@ mod test {
         assert_eq!(s.pins(), 0);
         assert_eq!(s.send_queue(), 10);
         assert_eq!(s.tx_buffer.get_allocated(0, 10), b"0123456789");
+    }
+
+    #[test]
+    fn test_placed_span_live_bounds() {
+        let mut s = socket_established();
+        assert_eq!(s.send_slice(b"0123456789"), Ok(10));
+        let base = s.tx_buffer.get_allocated(0, 10).as_ptr() as usize;
+        assert!(s.placed_span_live(base, 10));
+        assert!(s.placed_span_live(base + 4, 6));
+        assert!(!s.placed_span_live(base + 4, 7)); // past the allocated tail
+        s.tx_buffer.dequeue_allocated(4); // acked: the front is writable again
+        assert!(!s.placed_span_live(base, 10));
+        assert!(!s.placed_span_live(base, 4));
+        assert!(s.placed_span_live(base + 4, 6));
     }
 
     #[test]
