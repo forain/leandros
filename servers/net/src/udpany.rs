@@ -96,16 +96,38 @@ pub(crate) fn adopt(sid: Sid) -> usize {
 /// server: one stack only).
 pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
     if ofd == 0 || MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) == 0 { return None; }
-    let mut hs = MIRRORS.lock().get(&ofd).copied()?;
     // A mirror on a stack that was freed (DELLINK / netns reap) names a socket
     // that is gone, or worse a socket of a new stack at the same id: callers
-    // `get_mut` these handles, which panics on a stale one. Map lock released.
-    for (sid, h) in hs.iter_mut().enumerate() {
-        let Some(x) = *h else { continue };
-        let live = stack_for(sid as Sid).as_ref().map_or(false, |s| s.socket_set.contains(x));
-        if !live { *h = None; }
+    // `get_mut` these handles, which panics on a stale one. Stacks come and go
+    // rarely (`STACK_GEN` counts it), so one sweep per change drops the dead
+    // mirrors from the map instead of every call locking every mirror's stack.
+    let g = crate::STACK_GEN.load(core::sync::atomic::Ordering::Acquire);
+    if SWEPT_GEN.load(core::sync::atomic::Ordering::Acquire) != g { sweep(g); }
+    MIRRORS.lock().get(&ofd).copied()
+}
+
+/// Generation of `STACK_GEN` the map was last swept for.
+static SWEPT_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Clear every mirror whose stack or socket is gone. Map lock released while the stacks are locked.
+fn sweep(g: u64) {
+    let snap: alloc::vec::Vec<(u32, [Option<SocketHandle>; MAX_STACKS])> =
+        MIRRORS.lock().iter().map(|(k, v)| (*k, *v)).collect();
+    let mut dead = alloc::vec::Vec::new();
+    for (ofd, hs) in snap.iter() {
+        for (sid, h) in hs.iter().enumerate() {
+            let Some(x) = *h else { continue };
+            let live = stack_for(sid as Sid).as_ref().map_or(false, |s| s.socket_set.contains(x));
+            if !live { dead.push((*ofd, sid, x)); }
+        }
     }
-    Some(hs)
+    if !dead.is_empty() {
+        let mut m = MIRRORS.lock();
+        for (ofd, sid, x) in dead {
+            if let Some(hs) = m.get_mut(&ofd) { if hs[sid] == Some(x) { hs[sid] = None; } }
+        }
+    }
+    SWEPT_GEN.store(g, core::sync::atomic::Ordering::Release);
 }
 
 /// Give a just-materialized wildcard server socket (`primary` on `psid`,

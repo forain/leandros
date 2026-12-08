@@ -1963,6 +1963,10 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
     r
 }
 
+/// Counts stack creations and removals (see `udpany::of`).
+pub(crate) static STACK_GEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn bump_stack_gen() { STACK_GEN.fetch_add(1, Ordering::AcqRel); }
+
 /// The stack that owns a socket's smoltcp handle (`LO`, or a NIC's stack
 /// id; see `iface`). No two stacks are ever locked at the same time — every
 /// caller takes one, finishes with it, and only then takes another.
@@ -2258,36 +2262,56 @@ pub fn fd_wake_tag(pid: u32, fd: usize) -> Option<sched::PollTag> {
 /// What `block_info` resolved for the pre-sleep readiness check: the stack and socket of a plain
 /// UDP receive (`None` = not one: the check says "maybe ready").
 #[derive(Clone, Copy)]
-pub struct Plain(Option<(Sid, SocketHandle)>);
+pub struct Plain(Option<(Sid, SocketHandle)>, Option<[Option<SocketHandle>; MAX_STACKS]>);
 
 /// `(O_NONBLOCK, SO_SNDTIMEO/SO_RCVTIMEO in ns or 0, park tag, plain UDP)` of
 /// `fd` from a single socket lookup (a blocking send/recv used to do three).
 /// `plain UDP`: a connected/bound AF_INET UDP socket that is not a wildcard
 /// server and has no SHUT_RD, the one kind `udp_recv_maybe_ready` can judge.
 pub fn block_info(pid: u32, fd: usize, send: bool) -> (bool, u64, Option<sched::PollTag>, Plain) {
-    let Some(e) = sock_entry(sched::tgid_of(pid), fd) else { return (false, 0, None, Plain(None)) };
+    let Some(e) = sock_entry(sched::tgid_of(pid), fd) else { return (false, 0, None, Plain(None, None)) };
     let o = sock_opts(e.ofd);
     let timeo = if send { o.sndtimeo } else { o.rcvtimeo };
     if let SockState::InetConnected { socket_handle, sid, .. } = e.state {
-        if e.sock_type == SOCK_DGRAM as u8 && udpany::of(e.ofd).is_none() {
-            // The one key a plain UDP socket parks under (what `sock_keys` answers), without its Vec.
-            let tag = Some(keys_tag(&[inet_key(sid, socket_handle)]));
+        if e.sock_type == SOCK_DGRAM as u8 {
             let plain = !send && o.shut & SHUT_RD_BIT == 0;
-            return (e.nonblock, timeo, tag, Plain(if plain { Some((sid, socket_handle)) } else { None }));
+            return match udpany::of(e.ofd) {
+                None => {
+                    // The one key a plain UDP socket parks under (what `sock_keys` answers), without its Vec.
+                    let tag = Some(keys_tag(&[inet_key(sid, socket_handle)]));
+                    (e.nonblock, timeo, tag, Plain(if plain { Some((sid, socket_handle)) } else { None }, None))
+                }
+                Some(hs) => {
+                    let keys: alloc::vec::Vec<u64> = udpany::order(&hs, (sid, socket_handle)).iter()
+                        .map(|&(sd, h)| inet_key(sd, h)).collect();
+                    (e.nonblock, timeo, Some(keys_tag(&keys)),
+                     Plain(if plain { Some((sid, socket_handle)) } else { None }, if plain { Some(hs) } else { None }))
+                }
+            };
         }
     }
-    (e.nonblock, timeo, wake_tag_of(&e), Plain(None))
+    (e.nonblock, timeo, wake_tag_of(&e), Plain(None, None))
 }
 
 /// Conservative "could a receive on the socket `block_info` called plain
 /// UDP succeed now": false only when it has no datagram and no pending ICMP
-/// error, i.e. its receive answers EAGAIN. Anything else (and any lookup
-/// failure, or a socket that went away since) answers true, which makes the
-/// caller run the real receive. A shutdown/rebind after `block_info` is not
-/// seen here, but it wakes the socket's tag, and the caller's waker is
-/// registered before this runs, so the next pass runs the real receive.
+/// error (a wildcard server: no datagram on any of its stacks), i.e. its
+/// receive answers EAGAIN. Anything else (and any lookup failure, or a socket
+/// that went away since) answers true, which makes the caller run the real
+/// receive. A shutdown/rebind after `block_info` is not seen here, but it
+/// wakes the socket's tag, and the caller's waker is registered before this
+/// runs, so the next pass runs the real receive.
 pub fn udp_recv_maybe_ready(plain: Plain) -> bool {
     let Some((sid, h)) = plain.0 else { return true };
+    if let Some(hs) = plain.1 {
+        for (sd, x) in udpany::order(&hs, (sid, h)) {
+            let mut stack = stack_for(sd);
+            let Some(s) = stack.as_mut() else { return true };
+            if !s.socket_set.contains(x) { return true; }
+            if s.socket_set.get_mut::<udp::Socket>(x).can_recv() { return true; }
+        }
+        return false;
+    }
     let mut stack = stack_for(sid);
     let Some(s) = stack.as_mut() else { return true };
     if !s.socket_set.contains(h) { return true; }
@@ -3765,7 +3789,9 @@ fn init_nic(nif: drivers::netdev::Netif) {
     let mut stack = stack;
     stack.interface.set_pmtu_scope(sid as u16);
     smoltcp::pmtu::clear_scope(sid as u16);
+    bump_stack_gen();
     *stack_for(sid) = Some(stack);
+    bump_stack_gen();
     // A stack built after sockets that belong on every stack (wifi0: the
     // MAC comes late) takes them over; at boot there are none yet.
     let (nl, nu) = (listen::adopt(sid), udpany::adopt(sid));
@@ -3782,7 +3808,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
 /// Stand up the loopback stack. Unconditional, unlike the NICs': 127.0.0.1 has
 /// to work on a guest with no network device at all.
 fn init_loopback() {
-    { let mut st = make_loopback_stack(); st.interface.set_pmtu_scope(LO as u16); *stack_for(LO) = Some(st); }
+    { let mut st = make_loopback_stack(); st.interface.set_pmtu_scope(LO as u16); bump_stack_gen(); *stack_for(LO) = Some(st); bump_stack_gen(); }
     extern "C" { fn arch_serial_putc(b: u8); }
     let msg = b"[NET] Loopback interface 127.0.0.1/8 up\r\n";
     for &b in msg { unsafe { arch_serial_putc(b); } }
@@ -3981,7 +4007,9 @@ fn teardown_nic(id: u8, sigs: &mut [alloc::vec::Vec<Sig>; MAX_STACKS], track: &m
     icmpany::forget_sid(sid);
     netwatch::forget_sid(sid);
     strip_sid_handles(sid);
+    bump_stack_gen();
     *stack_for(sid) = None;
+    bump_stack_gen();
     smoltcp::pmtu::clear_scope(sid as u16);
     sigs[sid as usize].clear();
     iface::reset_nic(id);
@@ -7621,28 +7649,39 @@ fn udp_recv_direct(pid: u32, fd: usize, ofd: u32, buf_ptr: usize, len: usize)
     if sock_opts(ofd).recv & RECV_GRO != 0 { return None; }
     let (state, _, _) = inet_sock_info(pid, fd)?;
     let SockState::InetConnected { socket_handle, sid, .. } = state else { return None };
-    if udpany::of(ofd).is_some() { return None; }
+    let wild = udpany::of(ofd);
     let pre = len.min(UDP_DIRECT_MAX);
     if pre != 0 { sched::uaccess::prefault(buf_ptr, pre, false); }
-    let mut stack = stack_for(sid);
-    let s = stack.as_mut()?;
-    if !s.socket_set.contains(socket_handle) { return None; }
-    let u = s.socket_set.get_mut::<udp::Socket>(socket_handle);
-    let e = u.take_error();
-    if e != 0 { return Some(Err(-(e as i32))); }
-    // A datagram longer than the prefaulted part stays queued for the general path.
-    match u.peek() {
-        Ok((p, _)) if p.len().min(len) > pre => return None,
-        Ok(_) => {}
-        Err(_) => return Some(Err(-11)),
+    // A wildcard server answers from whichever of its stacks has a datagram, primary
+    // first (see `udp_any_recv`); a plain socket from its own, and reports its pending error.
+    let cands = match &wild {
+        Some(hs) => udpany::order(hs, (sid, socket_handle)),
+        None => alloc::vec![(sid, socket_handle)],
+    };
+    for (sid, h) in cands {
+        let mut stack = stack_for(sid);
+        let Some(s) = stack.as_mut() else { continue };
+        if !s.socket_set.contains(h) { if wild.is_some() { continue; } return None; }
+        let u = s.socket_set.get_mut::<udp::Socket>(h);
+        if wild.is_none() {
+            let e = u.take_error();
+            if e != 0 { return Some(Err(-(e as i32))); }
+        }
+        // A datagram longer than the prefaulted part stays queued for the general path.
+        match u.peek() {
+            Ok((p, _)) if p.len().min(len) > pre => return None,
+            Ok(_) => {}
+            Err(_) => { if wild.is_some() { continue; } return Some(Err(-11)); }
+        }
+        let (p, m) = u.recv().ok()?;
+        let full = p.len();
+        let n = full.min(len);
+        if n != 0 && unsafe { sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), n) } != 0 {
+            return Some(Err(-14));
+        }
+        return Some(Ok((n, full, m.endpoint)));
     }
-    let (p, m) = u.recv().ok()?;
-    let full = p.len();
-    let n = full.min(len);
-    if n != 0 && unsafe { sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), n) } != 0 {
-        return Some(Err(-14));
-    }
-    Some(Ok((n, full, m.endpoint)))
+    if wild.is_some() { Some(Err(-11)) } else { None }
 }
 
 /// Dequeue one datagram from an AF_INET UDP (or ping) socket: its first `cap`
