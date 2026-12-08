@@ -88,9 +88,9 @@ impl InterfaceInner {
                 && matches!(self.caps.medium, Medium::Ethernet)
             {
                 let udp_packet = check!(UdpPacket::new_checked(ip_payload));
-                if let Some(dhcp_socket) = sockets
-                    .items_mut()
-                    .find_map(|i| dhcpv4::Socket::downcast_mut(&mut i.socket))
+                if let Some((hid, dhcp_socket)) = sockets
+                    .kind_at(Kind::Dhcp, 0)
+                    .and_then(|h| sockets.typed_at::<dhcpv4::Socket>(h).map(|s| (h, s)))
                 {
                     // First check for source and dest ports, then do `UdpRepr::parse` if they match.
                     // This way we avoid validating the UDP checksum twice for all non-DHCP UDP packets (one here, one in `process_udp`)
@@ -107,6 +107,7 @@ impl InterfaceInner {
                         let udp_payload = udp_packet.payload();
 
                         dhcp_socket.process(self, &ipv4_repr, &udp_repr, udp_payload);
+                        self.hits.push(hid);
                         return None;
                     }
                 }
@@ -220,11 +221,13 @@ impl InterfaceInner {
                 // We fill from requests too because if someone is requesting our address they
                 // are probably going to talk to us, so we avoid having to request their address
                 // when we later reply to them.
-                self.neighbor_cache.fill(
+                if self.neighbor_cache.fill(
                     source_protocol_addr.into(),
                     source_hardware_addr.into(),
                     timestamp,
-                );
+                ) {
+                    self.epoch = self.epoch.wrapping_add(1);
+                }
 
                 if operation == ArpOperation::Request {
                     let src_hardware_addr = self.hardware_addr.ethernet_or_panic();
@@ -256,12 +259,13 @@ impl InterfaceInner {
         let mut handled_by_icmp_socket = false;
 
         #[cfg(all(feature = "socket-icmp", feature = "proto-ipv4"))]
-        for icmp_socket in _sockets
-            .items_mut()
-            .filter_map(|i| icmp::Socket::downcast_mut(&mut i.socket))
-        {
+        let mut k = 0;
+        while let Some(hid) = _sockets.kind_at(Kind::Icmp, k) {
+            k += 1;
+            let Some(icmp_socket) = _sockets.typed_at::<icmp::Socket>(hid) else { continue };
             if icmp_socket.accepts(self, &ip_repr, &icmp_repr.into()) {
                 icmp_socket.process(self, &ip_repr, &icmp_repr.into());
+                self.hits.push(hid);
                 handled_by_icmp_socket = true;
             }
         }
@@ -378,27 +382,23 @@ impl InterfaceInner {
         match header.next_header {
             #[cfg(feature = "socket-udp")]
             IpProtocol::Udp if fatal => {
-                for u in sockets
-                    .items_mut()
-                    .filter_map(|i| udp::Socket::downcast_mut(&mut i.socket))
-                {
+                for (hid, u) in sockets.typed_mut::<udp::Socket>() {
                     let ep = u.endpoint();
                     if ep.port == sport
                         && ep.addr.map_or(true, |a| a == local.addr)
                         && u.peer() == Some(remote)
                     {
                         u.set_error(errno);
+                self.hits.push(hid);
                     }
                 }
             }
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => {
                 let seq = TcpSeqNumber(i32::from_be_bytes([data[4], data[5], data[6], data[7]]));
-                for t in sockets
-                    .items_mut()
-                    .filter_map(|i| tcp::Socket::downcast_mut(&mut i.socket))
-                {
+                for (hid, t) in sockets.typed_mut::<tcp::Socket>() {
                     if t.process_icmp_error(local, remote, seq, errno) {
+                        self.hits.push(hid);
                         break;
                     }
                 }
@@ -429,10 +429,7 @@ impl InterfaceInner {
         let dport = u16::from_be_bytes([data[2], data[3]]);
         let local = IpAddress::Ipv4(header.src_addr);
         let remote = IpEndpoint::new(IpAddress::Ipv4(header.dst_addr), dport);
-        for u in sockets
-            .items_mut()
-            .filter_map(|i| udp::Socket::downcast_mut(&mut i.socket))
-        {
+        for (hid, u) in sockets.typed_mut::<udp::Socket>() {
             let ep = u.endpoint();
             if u.recverr()
                 && ep.port == sport
@@ -450,6 +447,7 @@ impl InterfaceInner {
                     payload: data[8..].to_vec(),
                 });
                 u.set_error(errno);
+                self.hits.push(hid);
             }
         }
     }
