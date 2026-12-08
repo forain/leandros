@@ -1952,6 +1952,7 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
         total += with_address_space_mut(pid, |a| a.zap_backing(file_cap, vmo, from, to))
             .unwrap_or(0);
     }
+    mm::vmm::drain_deferred_if_throttled(); // tlbdefer: 1/64-of-RAM budget
     total
 }
 

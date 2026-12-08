@@ -7417,9 +7417,9 @@ fn gen_lockstat() -> Option<VnodeKind> {
             ts::FLUSHES.load(Relaxed), ts::REMOTE_FLUSHES.load(Relaxed), ts::IPIS.load(Relaxed), ts::WAIT_NS.load(Relaxed) / 1000,
             ts::TIMEOUTS.load(Relaxed), ts::SERVICED.load(Relaxed), ts::COW_COPY.load(Relaxed), ts::COW_COPY_NS.load(Relaxed) / 1000,
             ts::COW_REUSE.load(Relaxed));
-        let _ = writeln!(s, "tlbdefer deferred_pages {} deferred_frees {} deferred_timeouts {} guard_waits {} guard_bypass {}",
+        let _ = writeln!(s, "tlbdefer deferred_pages {} deferred_frees {} deferred_timeouts {} guard_waits {} guard_bypass {} pend_evictions {}",
             mm::vmm::DEFERRED_PAGES.load(Relaxed), mm::vmm::DEFERRED_FREES.load(Relaxed), mm::vmm::DEFERRED_TIMEOUTS.load(Relaxed),
-            mm::vmm::GUARD_WAITS.load(Relaxed), mm::vmm::GUARD_BYPASS.load(Relaxed));
+            mm::vmm::GUARD_WAITS.load(Relaxed), mm::vmm::GUARD_BYPASS.load(Relaxed), mm::vmm::PEND_EVICTIONS.load(Relaxed));
     }
     sched::prof::fmt(&mut s);
     proc_snapshot(b"/tmp/.lockstat", s.as_bytes(), false)

@@ -6083,7 +6083,9 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         };
     }
     if advice != MADV_DONTNEED || len == 0 { return 0; }
-    match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
+    let r = with_current_address_space_mut(|as_| as_.discard_range(addr, len));
+    mm::vmm::drain_deferred_if_throttled(); // tlbdefer: 1/64-of-RAM budget
+    match r {
         Some(true)  => 0,
         Some(false) => -12, // ENOMEM: part of the range is not mapped
         None        => -22,

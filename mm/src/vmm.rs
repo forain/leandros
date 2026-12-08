@@ -135,9 +135,19 @@ pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 pub static GUARD_WAITS: AtomicUsize = AtomicUsize::new(0);
 /// ... and those whose wait timed out and installed anyway (today's behaviour).
 pub static GUARD_BYPASS: AtomicUsize = AtomicUsize::new(0);
+/// Pending-table overflows: an entry of another root lost its slot and was
+/// waited for (counted apart from `GUARD_BYPASS`).
+pub static PEND_EVICTIONS: AtomicUsize = AtomicUsize::new(0);
+/// Drains that currently own a list they took out of `DEFERRED` (I-C4): the
+/// frames in it are still counted in `DEFERRED_PAGES` but not visible in the list.
+static DRAINING: AtomicUsize = AtomicUsize::new(0);
 
+/// Frames the entry holds plus its own bookkeeping: each `FlushTicket` is
+/// ~528 B (a per-CPU generation table). `capacity`, not `len`: tickets leave
+/// the Vec as they are acknowledged but the allocation stays.
 fn pages_of(d: &Deferred) -> usize {
-    d.frames.len() + d.tables.len() + d.blocks.iter().map(|&(_, o)| 1usize << o).sum::<usize>()
+    let meta = (d.tickets.capacity() * core::mem::size_of::<crate::paging::FlushTicket>() + PAGE_SIZE - 1) / PAGE_SIZE;
+    d.frames.len() + d.tables.len() + meta + d.blocks.iter().map(|&(_, o)| 1usize << o).sum::<usize>()
 }
 
 fn release_deferred(d: Deferred) {
@@ -158,7 +168,9 @@ fn release_deferred(d: Deferred) {
 // the one place every PTE install goes through) waits for it, bounded, before a
 // new PTE is installed in it. On timeout it installs anyway (the pre-tlbdefer
 // behaviour for madvise) and counts `GUARD_BYPASS`: it never retries forever,
-// because the target may be spinning on a lock this very waiter holds.
+// because the target may be spinning on a lock this very waiter holds. A
+// timeout drops the whole entry it waited on, i.e. its merged hull (a few
+// ranges of one root), not only the range of the failing install.
 static PEND: spin::Mutex<crate::pendflush::Table> = spin::Mutex::new(crate::pendflush::Table::new());
 static PEND_N: AtomicUsize = AtomicUsize::new(0);
 
@@ -186,8 +198,9 @@ fn record_pending(root: usize, start: usize, end: usize, t: &crate::paging::Flus
     // lock is released; the caller holds only its own address-space lock, as
     // the old synchronous munmap path did). Timeout: dropped, as bypass.
     if let Some(e) = evicted {
+        PEND_EVICTIONS.fetch_add(1, Ordering::Relaxed);
         let mut t = ticket_of(&e);
-        if !crate::paging::flush_wait(&mut t) { GUARD_BYPASS.fetch_add(1, Ordering::Relaxed); }
+        let _ = crate::paging::flush_wait(&mut t);
     }
 }
 
@@ -246,18 +259,42 @@ fn free_after_flush(mut d: Deferred, start: usize, end: usize) {
 }
 
 /// Release queued entries whose shootdowns completed. `wait`: bounded wait
-/// for the others (call with no address-space lock held).
-pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None), true); }
+/// for the others (call with no address-space lock held), including for a
+/// concurrent drain that took the list: its frames are not in the list but
+/// still count in `DEFERRED_PAGES`, and the caller (OOM, admission) is about
+/// to decide on free memory (I-C4).
+pub fn drain_deferred(wait: bool) {
+    drain_deferred_inner(wait.then_some(None), true);
+    if !wait { return; }
+    let mut spins = 0usize;
+    while DRAINING.load(Ordering::Acquire) != 0 && spins < DRAIN_WAIT_SPINS {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    if DEFERRED_LEN.load(Ordering::Relaxed) != 0 { drain_deferred_inner(Some(None), true); }
+}
+
+/// Bound of the wait for a concurrent drain (poll drains only call
+/// `flush_poll` and free, so it is short).
+const DRAIN_WAIT_SPINS: usize = 200_000;
 
 /// Poll-only drain for contexts that may run under arbitrary locks (the
-/// allocator's slow path): `try_lock`, never waits, never touches a list this
-/// CPU is in the middle of pushing to.
+/// allocator's slow path, the idle loop): `try_lock`, never waits, never
+/// touches a list this CPU is in the middle of pushing to, and never releases
+/// a device range (`device_vma_release` may block): such an entry stays queued
+/// for a blocking drain.
 pub fn drain_deferred_try() { drain_deferred_inner(None, false); }
 
 /// True when the queued frames exceed 1/64 of RAM: the caller (no lock held)
 /// must do a blocking drain (the self-throttle against a CPU that never acks).
 pub fn deferred_throttled() -> bool {
     DEFERRED_PAGES.load(Ordering::Relaxed) > crate::buddy::total_pages() / 64
+}
+
+/// For unmap paths that do not drain themselves (madvise DONTNEED, backing
+/// zap): the 1/64-of-RAM self-throttle. Call with no lock held.
+pub fn drain_deferred_if_throttled() {
+    if deferred_throttled() { drain_deferred(true); }
 }
 
 /// Like `drain_deferred(true)` but waits only for the entries queued by
@@ -281,17 +318,34 @@ pub fn drain_deferred_after_unmap(owner: usize) {
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
 fn drain_deferred_inner(wait: Option<Option<usize>>, may_block_lock: bool) {
     if DEFERRED_LEN.load(Ordering::Relaxed) == 0 { return; }
-    let list = if may_block_lock { core::mem::take(&mut *DEFERRED.lock()) } else {
-        match DEFERRED.try_lock() { Some(mut g) => core::mem::take(&mut *g), None => return }
+    let take = |g: &mut Vec<Deferred>| {
+        DRAINING.fetch_add(1, Ordering::AcqRel); // under the lock: never a gap
+        core::mem::take(g)
+    };
+    let list = if may_block_lock { take(&mut *DEFERRED.lock()) } else {
+        match DEFERRED.try_lock() { Some(mut g) => take(&mut *g), None => return }
     };
     DEFERRED_LEN.fetch_sub(list.len(), Ordering::Relaxed);
     let mut keep: Vec<Deferred> = Vec::new();
+    // CPUs whose ack already timed out during this drain: later tickets only
+    // poll for them instead of burning another ACK_SPINS each with IRQs off.
+    let mut dead = 0u64;
     for mut d in list {
         let w = match wait { None => false, Some(None) => true, Some(Some(o)) => d.owner == o };
         d.tickets.retain_mut(|t| {
-            if w { !crate::paging::flush_wait(t) } else { !crate::paging::flush_poll(t) }
+            if !w { return !crate::paging::flush_poll(t); }
+            let live = t.mask & !dead;
+            if live == 0 { return !crate::paging::flush_poll(t); }
+            let mut lt = crate::paging::FlushTicket { mask: live, root: t.root, gens: t.gens };
+            let ok = crate::paging::flush_wait(&mut lt);
+            t.mask = (t.mask & !live) | lt.mask;
+            if !ok { dead |= lt.mask; }
+            !crate::paging::flush_poll(t)
         });
-        if d.tickets.is_empty() {
+        if d.tickets.is_empty() && !may_block_lock && !d.dev.is_empty() {
+            // Acked, but a device range is released only by a blocking drain.
+            keep.push(d);
+        } else if d.tickets.is_empty() {
             DEFERRED_PAGES.fetch_sub(pages_of(&d), Ordering::Relaxed);
             release_deferred(d);
         } else {
@@ -303,6 +357,7 @@ fn drain_deferred_inner(wait: Option<Option<usize>>, may_block_lock: bool) {
         DEFERRED_LEN.fetch_add(keep.len(), Ordering::Relaxed);
         DEFERRED.lock().extend(keep);
     }
+    DRAINING.fetch_sub(1, Ordering::AcqRel);
 }
 
 static FILE_READ_HOOK:    AtomicUsize = AtomicUsize::new(0);
