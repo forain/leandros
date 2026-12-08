@@ -49,6 +49,18 @@ fn ags_of<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u32>> {
     Ok(v)
 }
 
+/// Take the AG locks of an operation; when that fails (an AG is busy) nothing is dirty yet: the
+/// transaction is cancelled (its reservation and locks given back) and the error returned.
+macro_rules! lock_or_cancel {
+    ($xl:ident, $tp:ident, $a:ident, $ags:expr) => {
+        if let Err(e) = lock_all(&mut $a, $ags) {
+            drop($a);
+            let _ = $xl.trans_cancel($tp);
+            return Err(e);
+        }
+    };
+}
+
 fn lock_all<D: LogDev>(a: &mut Alloc<D>, mut ags: Vec<u32>) -> Result<()> {
     ags.sort();
     ags.dedup();
@@ -93,6 +105,10 @@ fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
     if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
         return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
     }
+    // XFS_SB_VERSION_BORGBIT: ASCII case-insensitive names (the hashes and lookups differ)
+    if xl.sb.versionnum & 0x4000 != 0 {
+        return Err(LogError::Unsupported("ASCII case-insensitive filesystem"));
+    }
     Ok(())
 }
 
@@ -118,16 +134,23 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     dir.clone().add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
     let mut tp = xl.trans_alloc(res_for(xl, dp, 6)?)?;
     let mut d = Dfops::new();
-    let ags = ags_of(xl, dp)?;
+    let mut ags = ags_of(xl, dp)?;
+    let agno = agpref.map_or(xl.sb.ino_agno(dp), |p| p % xl.sb.agcount);
+    ags.push(agno);
     let mut a = Alloc::new(xl, &mut tp);
-    lock_all(&mut a, ags)?;
-    let agno = agpref.map_or(a.xl.sb.ino_agno(dp), |p| p % a.xl.sb.agcount);
-    let ino = match a.ialloc(agno, mode, uid, gid, if is_dir { 2 } else { 1 }, now)? {
-        Some(i) => i,
-        None => {
+    lock_or_cancel!(xl, tp, a, ags);
+    let ino = match a.ialloc(agno, mode, uid, gid, if is_dir { 2 } else { 1 }, now) {
+        Ok(Some(i)) => i,
+        Ok(None) => {
             drop(a);
             xl.trans_cancel(tp)?;
             return Err(LogError::NoSpace);
+        }
+        Err(e) => {
+            // nothing of the transaction is dirty when the AG could not be locked; a dirty one is shut down
+            drop(a);
+            let _ = xl.trans_cancel(tp);
+            return Err(e);
         }
     };
     let mut nd = dir.clone();
@@ -167,7 +190,7 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(ino));
     let mut a = Alloc::new(xl, &mut tp);
-    lock_all(&mut a, ags)?;
+    lock_or_cancel!(xl, tp, a, ags);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     nlink_add(&mut a, ino, 1)?;
     stamp(&mut a, ino, now, &[48])?;
@@ -194,7 +217,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
     let mut a = Alloc::new(xl, &mut tp);
-    lock_all(&mut a, ags)?;
+    lock_or_cancel!(xl, tp, a, ags);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     let left = nlink_add(&mut a, e.ino, -1)?;
     stamp(&mut a, e.ino, now, &[48])?;
@@ -226,7 +249,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Res
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
     let mut a = Alloc::new(xl, &mut tp);
-    lock_all(&mut a, ags)?;
+    lock_or_cancel!(xl, tp, a, ags);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     nlink_add(&mut a, dp, -1)?;
     nlink_set(&mut a, e.ino, 0)?;
@@ -314,7 +337,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
         ags.extend(ags_of(xl, src.ino)?);
     }
     let mut a = Alloc::new(xl, &mut tp);
-    lock_all(&mut a, ags)?;
+    lock_or_cancel!(xl, tp, a, ags);
     if same {
         dir_store(&mut a, &mut d, &od, &nd1)?;
     } else {
@@ -368,6 +391,12 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
             drop(a);
             xl.trans_commit(tp)?;
         }
+    }
+    // Blocks the forks above could not give back (a remote symlink, attribute fork extents): the
+    // inode stays on the unlinked list, which Linux's mount frees properly; freeing it here would
+    // leak its blocks.
+    if be64(&xl.inode_view(ino)?, 64) != 0 {
+        return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));
     }
     let mut tp = xl.trans_alloc(RES_BASE)?;
     let mut a = Alloc::new(xl, &mut tp);

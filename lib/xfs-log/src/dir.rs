@@ -311,8 +311,22 @@ impl Dir {
         }
         match self.form {
             Form::Sf => {
-                let off = self.sf.last().map_or(FIRST0, |(o, l)| *o as usize + entsize(&l.name)) as u16;
-                self.sf.push((off, e));
+                // Offsets are those the entries get in the block form; Linux keeps the end of the last
+                // entry plus the leaf table and tail inside one block. Past that limit re-lay all
+                // offsets sequentially (holes of removed entries are reused that way).
+                let end = |sf: &[(u16, DEnt)]| sf.last().map_or(FIRST0, |(o, l)| *o as usize + entsize(&l.name));
+                if end(&self.sf) + entsize(&e.name) + (self.sf.len() + 3) * 8 + 8 > self.g.bs {
+                    let mut o = FIRST0;
+                    for (off, l) in self.sf.iter_mut() {
+                        *off = o as u16;
+                        o += entsize(&l.name);
+                    }
+                }
+                let off = end(&self.sf);
+                if off + entsize(&e.name) > u16::MAX as usize {
+                    return Err(LogError::Unsupported("dir2 short form offset"));
+                }
+                self.sf.push((off as u16, e));
             }
             _ => self.place(e)?,
         }
@@ -520,7 +534,9 @@ impl Dir {
     fn sf_bytes(&self) -> Vec<u8> {
         let wide = self.parent > u32::MAX as u64 || self.sf.iter().any(|(_, e)| e.ino > u32::MAX as u64);
         let put = |v: &mut Vec<u8>, ino: u64| if wide { v.extend_from_slice(&ino.to_be_bytes()) } else { v.extend_from_slice(&(ino as u32).to_be_bytes()) };
-        let mut v = vec![self.sf.len() as u8, if wide { self.sf.len() as u8 } else { 0 }];
+        // i8count: the inode numbers above 32 bits, the parent's included (not the entry count)
+        let i8 = (self.parent > u32::MAX as u64) as usize + self.sf.iter().filter(|(_, e)| e.ino > u32::MAX as u64).count();
+        let mut v = vec![self.sf.len() as u8, if wide { i8 as u8 } else { 0 }];
         put(&mut v, self.parent);
         for (o, e) in &self.sf {
             v.push(e.name.len() as u8);
@@ -674,7 +690,9 @@ pub fn dir_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, old: &Dir, new: &Di
         let ip = a.xl.inode_mut(a.tp, ino)?;
         ip[5] = FMT_EXTENTS;
         if nr64 { ip[24..32].fill(0) } else { ip[76..80].fill(0) }
-        ip[DINODE_CORE_SIZE..].fill(0);
+        // only the data fork: the attribute fork behind it stays
+        let cap = fork_cap(ip);
+        ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + cap].fill(0);
     }
     if old.form != Form::Sf || new.form != Form::Sf {
         fk = load(a.xl, a.tp, ino)?;
@@ -779,4 +797,71 @@ pub fn dir_lookup<D: LogDev>(xl: &XLog<D>, dp: u64, name: &[u8]) -> Result<Optio
         return Ok(Some(DEnt { name: name.to_vec(), ino: d.parent, ftype: FT_DIR }));
     }
     Ok(d.lookup(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sf_dir(parent: u64) -> Dir {
+        Dir { ino: 128, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), g: Geo { bs: 4096, leafdb: DIR2_LEAF_OFFSET / 4096, fork_cap: 336 }, brk: 0 }
+    }
+    fn ent(i: usize, ino: u64) -> DEnt {
+        DEnt { name: alloc::format!("entry_{:06}_xxxxxxxx", i).into_bytes(), ino, ftype: FT_REG_FILE }
+    }
+
+    /// i8count is the number of inode numbers above 32 bits, the parent's included (the verifier of
+    /// Linux compares it with its own count), not the number of entries.
+    #[test]
+    fn sf_i8count_counts_wide_inodes() {
+        let mut d = sf_dir(100);
+        d.add(ent(1, 200)).unwrap();
+        d.add(ent(2, 1 << 33)).unwrap();
+        d.add(ent(3, 300)).unwrap();
+        d.add(ent(4, (1 << 34) + 5)).unwrap();
+        assert_eq!(d.form, Form::Sf);
+        let b = d.sf_bytes();
+        assert_eq!((b[0], b[1]), (4, 2));
+        // the parent counts too
+        let mut d = sf_dir(1 << 32);
+        d.add(ent(1, 200)).unwrap();
+        d.add(ent(2, 201)).unwrap();
+        d.add(ent(3, 1 << 40)).unwrap();
+        let b = d.sf_bytes();
+        assert_eq!((b[0], b[1]), (3, 2));
+        let mut d = sf_dir(1 << 32);
+        d.add(ent(1, 200)).unwrap();
+        d.add(ent(2, 201)).unwrap();
+        let b = d.sf_bytes();
+        assert_eq!((b[0], b[1]), (2, 1));
+        // narrow: 0
+        let mut d = sf_dir(100);
+        d.add(ent(1, 200)).unwrap();
+        assert_eq!(d.sf_bytes()[1], 0);
+    }
+
+    /// Short-form offsets must stay inside the block the directory would have as a block directory
+    /// (the limit of Linux: last end + (count + 2) * 8 + 8 <= blocksize), however long create/delete
+    /// cycles run.
+    #[test]
+    fn sf_offsets_do_not_grow_forever() {
+        let mut d = sf_dir(100);
+        let mut live = alloc::collections::VecDeque::new();
+        for i in 0..3000 {
+            let e = ent(i, 1000 + i as u64);
+            live.push_back(e.name.clone());
+            d.add(e).unwrap();
+            if live.len() > 5 {
+                d.remove(&live.pop_front().unwrap()).unwrap();
+            }
+            assert_eq!(d.form, Form::Sf);
+            let end = d.sf.last().map_or(FIRST0, |(o, l)| *o as usize + entsize(&l.name));
+            assert!(end + (d.sf.len() + 2) * 8 + 8 <= 4096, "cycle {} end {}", i, end);
+            let mut prev = FIRST0;
+            for (o, e) in &d.sf {
+                assert!(*o as usize >= prev, "offsets overlap or run backwards at cycle {}", i);
+                prev = *o as usize + entsize(&e.name);
+            }
+        }
+    }
 }
