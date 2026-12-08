@@ -3152,6 +3152,18 @@ fn reap_orphans(s: &mut NetStack) {
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
     s.orphans.retain(|&(h, deadline)| {
+        // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
+        // is answered with an RST, as on Linux: the writer must not stay
+        // parked on a peer that will never read. The next pass reaps it, after
+        // the daemon sent the RST.
+        if let Some((_, sk)) = set.iter_mut().find(|(hh, _)| *hh == h) {
+            if let Some(t) = tcp::Socket::downcast_mut(sk) {
+                if matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0 {
+                    t.abort();
+                    return true;
+                }
+            }
+        }
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
                 Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),
