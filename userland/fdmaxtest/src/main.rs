@@ -425,10 +425,10 @@ unsafe fn t_500_pipes_poll() {
     // musl's poll() over all 500 pollfds reports every ready one (needs the
     // musl `leandros/fdlimits` branch: poll used to stop at 32 events).
     let n2 = poll(p.as_mut_ptr(), 500, 0) as isize;
-    ok &= expect(b"musl poll ready count", n2, want);
+    ok &= expect(b"relibc poll ready count", n2, want);
     for i in 0..500 {
         let ready = p[i].revents & POLLIN != 0;
-        if ready != (i % 7 == 0) { ok &= expect(b"musl poll pipe index", i as isize, -1); break; }
+        if ready != (i % 7 == 0) { ok &= expect(b"relibc poll pipe index", i as isize, -1); break; }
     }
     // POLLNVAL for a closed number in the middle of a big set.
     let mut bad = [PollFd { fd: 999_999, events: POLLIN, revents: 0 }];

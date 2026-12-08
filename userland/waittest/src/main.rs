@@ -412,5 +412,5 @@ unsafe fn test_musl_waitid_getcpu() -> bool {
     let status = i32::from_ne_bytes([si[24], si[25], si[26], si[27]]);
     let ok = cpu >= 0 && ga == 0 && all != 0 && pid > 0 && r == 0
         && signo == 17 && code == 1 && spid == pid && status == 7;
-    report(b"musl_waitid_getcpu\0", ok)
+    report(b"relibc_waitid_getcpu\0", ok)
 }
