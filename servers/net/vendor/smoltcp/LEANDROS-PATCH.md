@@ -253,3 +253,59 @@ The udpfast (waker registered once, stack-staged sends) and txresv/ringresv
 (TCP reserve/commit) sections are both kept. In `handle_send_k` the TCP
 reserve path is tried first (stream, no kdata, len >= TXRESV_MIN); every other
 send uses udpfast's stack-staged buffer.
+
+## Lane loanring (2026-12-08): loans (rx borrows the sender's tx bytes), unused so far
+
+Support for the loopback fast path of `orch/designs/lop4.md` (lanes 3/5): a
+receiver borrows bytes that still live in the sender's tx ring instead of
+copying them. Nothing calls it yet; TCP behaviour is unchanged (the socket
+only differs when a loan exists). `socket-tcp` now requires `alloc`
+(`VecDeque`). Positions are absolute u64 stream positions, so they survive
+ring movement.
+
+`RingBuffer` (storage/ring_buffer.rs): `retained` = already-dequeued bytes
+directly behind `read_at` that are still occupied. `window()` /
+`contiguous_window` / `reserve_tail` / `enqueue_*` use
+`capacity - len - retained`, and the empty-ring `read_at = 0` reset is skipped
+while anything is retained. `retained()`, `dequeue_allocated_retain(n)`,
+`release_retained(n)` (oldest first), `reset_keep_retained()` (length = 0,
+`read_at` and the prefix stay), `held_spans(off, len)` (raw spans addressed
+from the retained start) and `allocated_spans(off, len)`. A plain
+`dequeue_allocated` on a ring with a retained prefix joins the prefix (no hole
+may open behind it). `clear()` drops the prefix; `dequeue_one/many` assert no
+prefix (rx rings never have one).
+
+`tcp::Socket`, sender side: `tx_pos()` (position of the first unacked byte),
+`lend(pos, len) -> loan_gen` (range check: not before the retained start, not
+past the written bytes, not below what was already returned), `loan_spans(gen,
+pos, len)` (peer resolves a loan; `None` on a stale generation or range),
+`release_loans_to(gen, pos)` (cumulative; partial returns are fine; stale
+generation ignored), `lent()`, `retained()`, `loan_gen()`, `drop_loans()`
+(owner frees the socket: bumps `loan_gen`, frees the prefix). The ACK path
+retains acked bytes only while a loan is outstanding (bytes already returned
+are freed at once); with nothing lent the old `dequeue_allocated` runs.
+`reset()` keeps lent bytes (still-unacked lent bytes move into the retained
+prefix, the rest is dropped) and does NOT bump `loan_gen`; `buf_gen` still
+bumps. With no loan it is the old `clear()`. A writer that finds no room
+(`send_reserve` gives empty spans) while `retained() > 0` is the caller's cue
+to materialise (copy the loan, `release_loans_to`).
+
+Receiver side: `enqueue_loaned(src, src_gen, src_off, len)` (reserves rx
+space, writes nothing; errors `Range`, `Full` at `MAX_LOANS` = 64, `NoSpace`,
+`OutOfOrder` when the assembler holds data), `recv_reserve_loaned(max,
+resolve)` (up to 4 spans: owned bytes and resolved loans; truncated at 4
+spans or at a loan that no longer resolves, `Err(InvalidState)` if the first
+one does not), `recv_commit` (as before; also trims consumed loans and queues
+releases), `take_loan_release() -> LoanRelease{src, src_loan_gen, upto}` for
+the owner to forward to the sender's `release_loans_to` (coalesced per
+sender), `release_all_loans()`, `loan_count()`, `loans()`. `reset()` releases
+all loans; if a receive reservation is active the releases wait for its
+`recv_commit` (the reader may still be copying out of the sender's ring).
+`recv`, `recv_slice`, `peek`, `peek_slice` return `InvalidState` while loans
+exist (their bytes are not in the rx ring).
+
+Tests (crates.io manifest in a scratch copy, `cargo test --lib`): 652/652,
+of which 24 new: ring (`test_retained_*`, `test_reset_keep_retained`,
+`test_held_spans_bounds`) and tcp (`test_loan_tx_*`, `test_loan_rx_*`:
+generation and pin rules, wraparound, partial return, reset/close with loans
+outstanding, buffer-full fallback, 64-loan bound, 4-span truncation).

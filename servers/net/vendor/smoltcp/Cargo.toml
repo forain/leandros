@@ -302,7 +302,7 @@ socket-dns = [
 socket-icmp = ["socket"]
 socket-mdns = ["socket-dns"]
 socket-raw = ["socket"]
-socket-tcp = ["socket"]
+socket-tcp = ["socket", "alloc"]
 socket-udp = ["socket"]
 std = [
     "managed/std",

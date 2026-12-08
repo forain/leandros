@@ -240,6 +240,9 @@ impl RxAutotune {
 }
 
 #[cfg(feature = "async")]
+use alloc::collections::VecDeque;
+
+use crate::iface::SocketHandle;
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
 use crate::storage::{Assembler, RingBuffer, RingSpan};
@@ -327,6 +330,56 @@ pub enum ReserveError {
 #[derive(Debug, Clone, Copy)]
 pub struct Reservation {
     pub spans: (RingSpan<u8>, RingSpan<u8>),
+    pub gen: u32,
+}
+
+/// LEANDROS: maximum rx loans per socket.
+pub const MAX_LOANS: usize = 64;
+
+/// LEANDROS: an rx-side loan: `len` bytes of this socket's receive stream,
+/// starting at absolute stream position `rx_off` (bytes since the socket
+/// was created; consumed bytes are trimmed off the front), live in the
+/// sender's tx ring at absolute tx position `src_off` of `src` (see
+/// `Socket::lend`), valid while `src`'s `loan_gen` equals `src_loan_gen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Loan {
+    pub rx_off: u64,
+    pub len: usize,
+    pub src: SocketHandle,
+    pub src_loan_gen: u32,
+    pub src_off: u64,
+}
+
+/// LEANDROS: the receiver is done with the sender's bytes below absolute tx
+/// position `upto`: hand it to `Socket::release_loans_to` of `src`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoanRelease {
+    pub src: SocketHandle,
+    pub src_loan_gen: u32,
+    pub upto: u64,
+}
+
+/// LEANDROS: error of the loan APIs.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum LoanError {
+    /// Empty, out of range, or behind what the ring still holds.
+    Range,
+    /// The loan generation does not match (loans were dropped).
+    Stale,
+    /// 64 loans are already queued.
+    Full,
+    /// Not enough free receive space.
+    NoSpace,
+    /// Out-of-order data is queued; loans are in-order only.
+    OutOfOrder,
+}
+
+/// LEANDROS: a receive reservation over owned bytes and loans: at most 4 raw spans.
+#[derive(Debug, Clone, Copy)]
+pub struct LoanReservation {
+    pub spans: [RingSpan<u8>; 4],
+    pub count: usize,
+    pub total: usize,
     pub gen: u32,
 }
 
@@ -675,6 +728,23 @@ pub struct Socket<'a> {
     /// clears it, so a stale commit cannot release a newer reservation.
     tx_resv: bool,
     rx_resv: bool,
+    /// LEANDROS: loans, tx side. Absolute tx stream position of `read_at`
+    /// (the first unacked byte); bytes below `loan_rel` are returned by the
+    /// receiver, bytes below `loan_end` have been lent. Acked bytes at or
+    /// above `loan_rel` stay in the ring's retained prefix. `loan_gen` is
+    /// bumped only by `drop_loans`, never by `reset()`.
+    tx_head_pos: u64,
+    loan_rel: u64,
+    loan_end: u64,
+    loan_gen: u32,
+    /// LEANDROS: loans, rx side (see `Loan`). `rx_read_pos` is the absolute
+    /// position of the first unread byte; `loan_out` holds releases for the
+    /// owner to forward, `loan_deferred` those that wait for the end of an
+    /// active receive reservation.
+    rx_read_pos: u64,
+    loans: VecDeque<Loan>,
+    loan_out: VecDeque<LoanRelease>,
+    loan_deferred: VecDeque<LoanRelease>,
     /// LEANDROS: number of outstanding reservations; while non-zero the owner
     /// must not free the socket (`NetStack::remove_socket` defers).
     pins: u8,
@@ -800,6 +870,14 @@ impl<'a> Socket<'a> {
             buf_gen: 0,
             tx_resv: false,
             rx_resv: false,
+            tx_head_pos: 0,
+            loan_rel: 0,
+            loan_end: 0,
+            loan_gen: 0,
+            rx_read_pos: 0,
+            loans: VecDeque::new(),
+            loan_out: VecDeque::new(),
+            loan_deferred: VecDeque::new(),
             pins: 0,
             rx_fin_received: false,
             timeout: None,
@@ -1159,7 +1237,8 @@ impl<'a> Socket<'a> {
         self.cc = Cc::default();
         self.ctr = SndCtr::default();
         self.assembler = Assembler::new();
-        self.tx_buffer.clear();
+        self.loan_reset_tx();
+        self.loan_reset_rx();
         self.rx_buffer.clear();
         self.buf_gen = self.buf_gen.wrapping_add(1);
         self.rx_fin_received = false;
@@ -1569,6 +1648,9 @@ impl<'a> Socket<'a> {
         debug_assert!(self.rx_resv && self.pins > 0);
         self.rx_resv = false;
         self.pins = self.pins.saturating_sub(1);
+        while let Some(r) = self.loan_deferred.pop_front() {
+            self.loan_push_release(r);
+        }
         if peek {
             return Ok(());
         }
@@ -1577,7 +1659,336 @@ impl<'a> Socket<'a> {
         }
         self.rx_buffer.commit_head(n);
         self.remote_seq_no += n;
+        self.loan_consume(n);
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // LEANDROS: loans (lane loanring). Unused by the net server so far.
+    //
+    // A receiver may borrow bytes from the sender's tx ring instead of
+    // copying them. Positions are absolute u64 stream positions so they stay
+    // valid while the rings move. The sender keeps acked bytes the receiver
+    // has not returned in the ring's retained prefix.
+    // ---------------------------------------------------------------------
+
+    /// Absolute tx stream position of the first unacked byte.
+    pub fn tx_pos(&self) -> u64 {
+        self.tx_head_pos
+    }
+
+    /// Lent bytes not yet returned (counted from the first unreturned byte
+    /// to the end of the furthest loan).
+    pub fn lent(&self) -> usize {
+        if self.loan_end > self.loan_rel { (self.loan_end - self.loan_rel) as usize } else { 0 }
+    }
+
+    /// Acked bytes the tx ring still holds for borrowers.
+    pub fn retained(&self) -> usize {
+        self.tx_buffer.retained()
+    }
+
+    /// Loan generation (bumped only by `drop_loans`, not by `reset()`).
+    pub fn loan_gen(&self) -> u32 {
+        self.loan_gen
+    }
+
+    /// Number of rx loans queued.
+    pub fn loan_count(&self) -> usize {
+        self.loans.len()
+    }
+
+    /// Queued rx loans, oldest first.
+    pub fn loans(&self) -> impl Iterator<Item = &Loan> {
+        self.loans.iter()
+    }
+
+    fn tx_retained_start(&self) -> u64 {
+        self.tx_head_pos - self.tx_buffer.retained() as u64
+    }
+
+    /// Free the retained bytes nobody needs any more.
+    fn loan_trim(&mut self) {
+        let ret = self.tx_buffer.retained();
+        if ret == 0 {
+            return;
+        }
+        if self.loan_end <= self.loan_rel {
+            self.tx_buffer.release_retained(ret);
+            return;
+        }
+        let start = self.tx_retained_start();
+        if self.loan_rel > start {
+            let n = cmp::min(self.loan_rel - start, ret as u64) as usize;
+            self.tx_buffer.release_retained(n);
+        }
+    }
+
+    /// An ACK of `n` bytes: dequeue them, retaining those still lent.
+    fn loan_ack(&mut self, n: usize) {
+        let outstanding = self.loan_end > self.loan_rel;
+        if !outstanding && self.tx_buffer.retained() == 0 {
+            self.tx_buffer.dequeue_allocated(n);
+        } else {
+            let mut keep = n;
+            if self.tx_buffer.retained() == 0 && self.loan_rel > self.tx_head_pos {
+                let skip = cmp::min(n as u64, self.loan_rel - self.tx_head_pos) as usize;
+                self.tx_buffer.dequeue_allocated(skip);
+                keep -= skip;
+            }
+            if keep > 0 {
+                self.tx_buffer.dequeue_allocated_retain(keep);
+            }
+        }
+        self.tx_head_pos += n as u64;
+        self.loan_trim();
+    }
+
+    /// `reset()`, tx side: lent bytes survive (still-unacked ones move into
+    /// the retained prefix), everything else is dropped.
+    fn loan_reset_tx(&mut self) {
+        if self.loan_end > self.loan_rel {
+            let need = if self.loan_end > self.tx_head_pos {
+                cmp::min(self.loan_end - self.tx_head_pos, self.tx_buffer.len() as u64) as usize
+            } else {
+                0
+            };
+            if need > 0 {
+                self.tx_buffer.dequeue_allocated_retain(need);
+                self.tx_head_pos += need as u64;
+            }
+            self.tx_buffer.reset_keep_retained();
+            self.loan_trim();
+        } else {
+            self.tx_buffer.clear();
+        }
+    }
+
+    /// Lend `len` bytes at absolute tx position `pos` (unacked or retained).
+    /// Returns the loan generation to store in the receiver's `Loan`.
+    pub fn lend(&mut self, pos: u64, len: usize) -> Result<u32, LoanError> {
+        let end = pos.checked_add(len as u64).ok_or(LoanError::Range)?;
+        if len == 0
+            || pos < self.tx_retained_start()
+            || end > self.tx_head_pos + self.tx_buffer.len() as u64
+        {
+            return Err(LoanError::Range);
+        }
+        if self.loan_end <= self.loan_rel {
+            // nothing outstanding: earlier bytes are not needed
+            self.loan_rel = cmp::max(self.loan_rel, pos);
+            self.loan_end = self.loan_rel;
+        } else if pos < self.loan_rel {
+            return Err(LoanError::Range);
+        }
+        self.loan_end = cmp::max(self.loan_end, end);
+        Ok(self.loan_gen)
+    }
+
+    /// Resolve a loan to up to two raw spans of the tx ring.
+    pub fn loan_spans(&mut self, gen: u32, pos: u64, len: usize) -> Option<(RingSpan<u8>, RingSpan<u8>)> {
+        if gen != self.loan_gen || len == 0 || pos < self.loan_rel {
+            return None;
+        }
+        if pos.checked_add(len as u64)? > self.loan_end {
+            return None;
+        }
+        let start = self.tx_retained_start();
+        if pos < start {
+            return None;
+        }
+        self.tx_buffer.held_spans((pos - start) as usize, len)
+    }
+
+    /// The receiver returned every byte below absolute position `pos`
+    /// (a partial loan is fine). Stale generations are ignored.
+    pub fn release_loans_to(&mut self, gen: u32, pos: u64) {
+        if gen != self.loan_gen {
+            return;
+        }
+        let pos = cmp::min(pos, self.loan_end);
+        if pos > self.loan_rel {
+            self.loan_rel = pos;
+        }
+        self.loan_trim();
+    }
+
+    /// Forget all loans (the owner frees the socket): bumps `loan_gen` so
+    /// stale loans fail to resolve and frees the retained prefix.
+    pub fn drop_loans(&mut self) {
+        self.loan_gen = self.loan_gen.wrapping_add(1);
+        self.loan_rel = cmp::max(self.loan_rel, self.loan_end);
+        self.loan_end = self.loan_rel;
+        self.loan_trim();
+    }
+
+    fn loan_push_release(&mut self, r: LoanRelease) {
+        if let Some(l) = self.loan_out.back_mut() {
+            if l.src == r.src && l.src_loan_gen == r.src_loan_gen {
+                l.upto = cmp::max(l.upto, r.upto);
+                return;
+            }
+        }
+        self.loan_out.push_back(r);
+    }
+
+    /// Pop the next release for the owner to apply to the sender socket.
+    pub fn take_loan_release(&mut self) -> Option<LoanRelease> {
+        self.loan_out.pop_front()
+    }
+
+    /// Release every loan (receiver reset / close / abort). Deferred to the
+    /// end of the receive reservation if one is active, because the reader
+    /// may still be copying from the sender's ring.
+    pub fn release_all_loans(&mut self) {
+        while let Some(l) = self.loans.pop_front() {
+            let r = LoanRelease { src: l.src, src_loan_gen: l.src_loan_gen, upto: l.src_off + l.len as u64 };
+            if self.rx_resv {
+                self.loan_deferred.push_back(r);
+            } else {
+                self.loan_push_release(r);
+            }
+        }
+    }
+
+    fn loan_reset_rx(&mut self) {
+        self.release_all_loans();
+    }
+
+    /// `n` received bytes were consumed: trim the loans, queue releases.
+    fn loan_consume(&mut self, n: usize) {
+        self.rx_read_pos += n as u64;
+        while let Some(&l) = self.loans.front() {
+            let end = l.rx_off + l.len as u64;
+            if end <= self.rx_read_pos {
+                self.loans.pop_front();
+                self.loan_push_release(LoanRelease {
+                    src: l.src,
+                    src_loan_gen: l.src_loan_gen,
+                    upto: l.src_off + l.len as u64,
+                });
+            } else {
+                if l.rx_off < self.rx_read_pos {
+                    let d = self.rx_read_pos - l.rx_off;
+                    let f = self.loans.front_mut().unwrap();
+                    f.rx_off += d;
+                    f.src_off += d;
+                    f.len -= d as usize;
+                    let (src, g, up) = (f.src, f.src_loan_gen, f.src_off);
+                    self.loan_push_release(LoanRelease { src, src_loan_gen: g, upto: up });
+                }
+                break;
+            }
+        }
+    }
+
+    /// Queue `len` in-order received bytes as a loan on the sender's tx
+    /// bytes at `src_off` (taken with `lend` on the sender): reserves
+    /// receive space, nothing is written.
+    pub fn enqueue_loaned(
+        &mut self,
+        src: SocketHandle,
+        src_loan_gen: u32,
+        src_off: u64,
+        len: usize,
+    ) -> Result<(), LoanError> {
+        if len == 0 {
+            return Err(LoanError::Range);
+        }
+        if self.loans.len() >= MAX_LOANS {
+            return Err(LoanError::Full);
+        }
+        if !self.assembler.is_empty() {
+            return Err(LoanError::OutOfOrder);
+        }
+        if self.rx_buffer.window() < len {
+            return Err(LoanError::NoSpace);
+        }
+        let rx_off = self.rx_read_pos + self.rx_buffer.len() as u64;
+        self.rx_buffer.enqueue_unallocated(len);
+        self.loans.push_back(Loan { rx_off, len, src, src_loan_gen, src_off });
+        Ok(())
+    }
+
+    /// Like `recv_reserve`, for a receive buffer that may hold loans:
+    /// returns at most 4 spans, owned bytes from the rx ring and loans
+    /// resolved by `resolve(src, gen, src_off, len)` (peer's `loan_spans`).
+    /// Fewer than `max` bytes are returned if that needs more than 4 spans
+    /// or a loan no longer resolves (error only if nothing resolves).
+    /// Pair with `recv_commit`.
+    pub fn recv_reserve_loaned<F>(&mut self, max: usize, mut resolve: F) -> Result<LoanReservation, ReserveError>
+    where
+        F: FnMut(SocketHandle, u32, u64, usize) -> Option<(RingSpan<u8>, RingSpan<u8>)>,
+    {
+        self.recv_error_check().map_err(|e| match e {
+            RecvError::InvalidState => ReserveError::InvalidState,
+            RecvError::Finished => ReserveError::Finished,
+        })?;
+        if self.rx_resv {
+            return Err(ReserveError::Busy);
+        }
+        let n = cmp::min(max, self.rx_buffer.len());
+        let mut out = LoanReservation {
+            spans: [RingSpan { ptr: core::ptr::null_mut(), len: 0 }; 4],
+            count: 0,
+            total: 0,
+            gen: self.buf_gen,
+        };
+        let mut cursor = 0usize;
+        let mut li = 0usize;
+        let mut stale_first = false;
+        'walk: while cursor < n {
+            // next loan that ends after the cursor
+            while li < self.loans.len()
+                && self.loans[li].rx_off + (self.loans[li].len as u64) <= self.rx_read_pos + cursor as u64
+            {
+                li += 1;
+            }
+            let loan = self.loans.get(li).copied();
+            let loan_start = loan.map(|l| (l.rx_off - self.rx_read_pos) as usize);
+            let (spans, take) = match (loan, loan_start) {
+                (Some(l), Some(ls)) if ls <= cursor => {
+                    let sub = cursor - ls;
+                    let take = cmp::min(l.len - sub, n - cursor);
+                    match resolve(l.src, l.src_loan_gen, l.src_off + sub as u64, take) {
+                        Some(sp) => (sp, take),
+                        None => {
+                            stale_first = out.total == 0;
+                            break 'walk;
+                        }
+                    }
+                }
+                _ => {
+                    let upto = loan_start.map_or(n, |ls| cmp::min(ls, n));
+                    let take = upto - cursor;
+                    (self.rx_buffer.allocated_spans(cursor, take).unwrap(), take)
+                }
+            };
+            let (a, b) = spans;
+            let need = (a.len > 0) as usize + (b.len > 0) as usize;
+            if out.count + need > 4 {
+                if out.count < 4 && a.len > 0 {
+                    out.spans[out.count] = a;
+                    out.count += 1;
+                    out.total += a.len;
+                }
+                break 'walk;
+            }
+            for sp in [a, b] {
+                if sp.len > 0 {
+                    out.spans[out.count] = sp;
+                    out.count += 1;
+                }
+            }
+            out.total += take;
+            cursor += take;
+        }
+        if stale_first {
+            return Err(ReserveError::InvalidState);
+        }
+        self.rx_resv = true;
+        self.pins += 1;
+        Ok(out)
     }
 
     fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
@@ -1652,6 +2063,9 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
         self.recv_error_check()?;
+        if !self.loans.is_empty() {
+            return Err(RecvError::InvalidState);
+        }
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
@@ -1703,6 +2117,9 @@ impl<'a> Socket<'a> {
     /// This function otherwise behaves identically to [recv](#method.recv).
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
+        if !self.loans.is_empty() {
+            return Err(RecvError::InvalidState);
+        }
 
         let buffer = self.rx_buffer.get_allocated(0, size);
         if !buffer.is_empty() {
@@ -1717,6 +2134,9 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        if !self.loans.is_empty() {
+            return Err(RecvError::InvalidState);
+        }
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -2415,7 +2835,7 @@ impl<'a> Socket<'a> {
                 ack_len,
                 self.tx_buffer.len() - ack_len
             );
-            self.tx_buffer.dequeue_allocated(ack_len);
+            self.loan_ack(ack_len);
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -8677,5 +9097,395 @@ mod test {
         s.abort();
         assert_eq!(s.send_commit(r.gen, 5), Err(StaleCommit));
         assert_eq!(s.tx_buffer.len(), 0);
+    }
+
+    // LEANDROS: loans (lane loanring)
+
+    #[allow(unsafe_code)]
+    fn sp_bytes(sp: (RingSpan<u8>, RingSpan<u8>)) -> Vec<u8> {
+        let mut v = Vec::new();
+        for x in [sp.0, sp.1] {
+            if x.len > 0 {
+                v.extend_from_slice(unsafe { core::slice::from_raw_parts(x.ptr, x.len) });
+            }
+        }
+        v
+    }
+
+    /// Pretend `total_sent` tx bytes are in flight, then ACK `total_acked`.
+    macro_rules! ack_to {
+        ($s:ident, $sent:expr, $acked:expr) => {{
+            $s.remote_last_seq = LOCAL_SEQ + 1 + $sent;
+            send!(
+                $s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1 + $acked),
+                    ..SEND_TEMPL
+                }
+            );
+        }};
+    }
+
+    #[test]
+    fn test_loan_tx_retains_acked_bytes() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdefghij").unwrap();
+        let gen = s.lend(0, 10).unwrap();
+        ack_to!(s, 10, 10);
+        assert_eq!(s.tx_buffer.len(), 0);
+        assert_eq!((s.retained(), s.lent(), s.tx_pos()), (10, 10, 10));
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(sp_bytes(s.loan_spans(gen, 0, 10).unwrap()), b"abcdefghij");
+        // writer sees the reduced window
+        assert_eq!(s.tx_buffer.window(), 22);
+        // partial return of the front
+        s.release_loans_to(gen, 4);
+        assert_eq!((s.retained(), s.lent()), (6, 6));
+        assert!(s.loan_spans(gen, 0, 10).is_none());
+        assert_eq!(sp_bytes(s.loan_spans(gen, 4, 6).unwrap()), b"efghij");
+        // releases never go backwards
+        s.release_loans_to(gen, 2);
+        assert_eq!(s.retained(), 6);
+        s.release_loans_to(gen, 10);
+        assert_eq!((s.retained(), s.lent()), (0, 0));
+        assert!(s.loan_spans(gen, 4, 6).is_none());
+    }
+
+    #[test]
+    fn test_loan_tx_unacked_loan_then_ack_and_free_tail() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdefghij").unwrap();
+        // only the first 5 bytes are lent; the ACK covers 10
+        let gen = s.lend(0, 5).unwrap();
+        ack_to!(s, 10, 10);
+        // the prefix must stay contiguous, so all 10 acked bytes are held
+        assert_eq!(s.retained(), 10);
+        assert_eq!(s.lent(), 5);
+        s.release_loans_to(gen, 5);
+        // no loan left: the unlent tail is freed with it
+        assert_eq!((s.retained(), s.lent()), (0, 0));
+        assert_eq!(s.tx_buffer.window(), 32);
+    }
+
+    #[test]
+    fn test_loan_tx_no_loan_means_plain_dequeue() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdef").unwrap();
+        ack_to!(s, 6, 6);
+        assert_eq!((s.retained(), s.tx_pos()), (0, 6));
+        // a returned loan no longer retains later ACKs
+        s.send_slice(b"ghij").unwrap();
+        let gen = s.lend(6, 4).unwrap();
+        s.release_loans_to(gen, 10);
+        ack_to!(s, 10, 10);
+        assert_eq!(s.retained(), 0);
+        assert_eq!(s.lent(), 0);
+    }
+
+    #[test]
+    fn test_loan_tx_range_and_generation_rules() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdefghij").unwrap();
+        assert_eq!(s.lend(0, 0), Err(LoanError::Range));
+        assert_eq!(s.lend(5, 6), Err(LoanError::Range)); // past the written bytes
+        assert_eq!(s.lend(u64::MAX, 2), Err(LoanError::Range));
+        let gen = s.lend(2, 4).unwrap();
+        assert_eq!(gen, s.loan_gen());
+        // resolves only inside the lent range and with the right generation
+        assert_eq!(sp_bytes(s.loan_spans(gen, 2, 4).unwrap()), b"cdef");
+        assert_eq!(sp_bytes(s.loan_spans(gen, 3, 2).unwrap()), b"de");
+        assert!(s.loan_spans(gen, 2, 5).is_none());
+        assert!(s.loan_spans(gen, 1, 2).is_none());
+        assert!(s.loan_spans(gen.wrapping_add(1), 2, 4).is_none());
+        // a stale generation cannot release
+        s.release_loans_to(gen.wrapping_add(1), 6);
+        assert_eq!(s.lent(), 4);
+        // a second loan must not start below the returned point
+        s.release_loans_to(gen, 4);
+        assert_eq!(s.lend(2, 2), Err(LoanError::Range));
+        assert_eq!(s.lend(4, 4), Ok(gen));
+        assert_eq!(s.lent(), 4);
+        // below the retained start after it was freed
+        ack_to!(s, 10, 10);
+        s.release_loans_to(gen, 8);
+        assert_eq!(s.retained(), 0);
+        assert_eq!(s.lend(0, 2), Err(LoanError::Range));
+    }
+
+    #[test]
+    fn test_loan_tx_wraparound() {
+        let mut s = socket_established_with_buffer_sizes(16, 64);
+        s.send_slice(b"0123456789ABC").unwrap();
+        ack_to!(s, 13, 12); // plain: read_at = 12, one byte left
+        assert_eq!(s.send_slice(b"abcdefghij"), Ok(10)); // pos 13..23: idx 13..16, 0..7
+        let gen = s.lend(13, 10).unwrap();
+        ack_to!(s, 23, 23);
+        // the unlent 'C' in front was freed, the 10 lent bytes are held
+        assert_eq!((s.retained(), s.tx_buffer.len(), s.lent()), (10, 0, 10));
+        let (a, b) = s.loan_spans(gen, 13, 10).unwrap();
+        assert!(a.len > 0 && b.len > 0);
+        assert_eq!(sp_bytes((a, b)), b"abcdefghij");
+        // the writer only gets the 6 free bytes
+        assert_eq!(s.send_slice(b"KLMNOPQRST"), Ok(6));
+        assert_eq!(sp_bytes(s.loan_spans(gen, 13, 10).unwrap()), b"abcdefghij");
+        // return 13..20: 7 more bytes of room
+        s.release_loans_to(gen, 20);
+        assert_eq!(s.retained(), 3);
+        assert_eq!(s.send_slice(b"UVWXYZ0123"), Ok(7));
+        assert_eq!(sp_bytes(s.loan_spans(gen, 20, 3).unwrap()), b"hij");
+    }
+
+    #[test]
+    fn test_loan_tx_buffer_full_falls_back_to_copy() {
+        let mut s = socket_established_with_buffer_sizes(16, 64);
+        s.send_slice(b"0123456789ABCDEF").unwrap();
+        let gen = s.lend(0, 16).unwrap();
+        ack_to!(s, 16, 16);
+        // every byte is acked but still borrowed: no room for the writer
+        assert_eq!(s.send_slice(b"x"), Ok(0));
+        let r = s.send_reserve(4).unwrap();
+        assert_eq!(r.spans.0.len + r.spans.1.len, 0);
+        s.send_commit(r.gen, 0).unwrap();
+        // fallback: the owner copies the loan out, then releases it
+        let copy = sp_bytes(s.loan_spans(gen, 0, 16).unwrap());
+        assert_eq!(copy, b"0123456789ABCDEF");
+        s.release_loans_to(gen, 16);
+        assert_eq!(s.send_slice(b"xyz"), Ok(3));
+        assert_eq!(s.retained(), 0);
+    }
+
+    #[test]
+    fn test_loan_tx_reset_keeps_lent_bytes() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdefghij").unwrap();
+        let gen = s.lend(0, 6).unwrap();
+        ack_to!(s, 10, 3);
+        assert_eq!((s.retained(), s.tx_buffer.len()), (3, 7));
+        let bg = s.buf_gen();
+        s.reset();
+        assert_ne!(s.buf_gen(), bg);
+        assert_eq!(s.loan_gen(), gen); // reset does not bump the loan generation
+        // lent bytes survive (even the ones that were still unacked);
+        // unlent ones are dropped
+        assert_eq!((s.tx_buffer.len(), s.retained(), s.lent()), (0, 6, 6));
+        assert_eq!(sp_bytes(s.loan_spans(gen, 0, 6).unwrap()), b"abcdef");
+        // the next connection's bytes land behind them
+        s.state = State::Established;
+        s.send_slice(b"0123456789012345678901234").unwrap();
+        assert_eq!(sp_bytes(s.loan_spans(gen, 0, 6).unwrap()), b"abcdef");
+        assert_eq!(s.tx_buffer.window(), 1);
+        s.release_loans_to(gen, 6);
+        assert_eq!((s.retained(), s.lent()), (0, 0));
+        assert_eq!(s.tx_buffer.window(), 7);
+    }
+
+    #[test]
+    fn test_loan_tx_reset_without_loans_clears() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdef").unwrap();
+        ack_to!(s, 6, 2);
+        s.reset();
+        assert_eq!((s.tx_buffer.len(), s.retained()), (0, 0));
+        assert_eq!(s.tx_buffer.window(), 32);
+    }
+
+    #[test]
+    fn test_loan_tx_reset_with_reservation_outstanding() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdefghij").unwrap();
+        let gen = s.lend(0, 10).unwrap();
+        let r = s.send_reserve(8).unwrap();
+        resv_write(&r, b"01234567");
+        s.reset();
+        assert_eq!(s.send_commit(r.gen, 8), Err(StaleCommit));
+        assert_eq!(s.pins(), 0);
+        // the stale write did not touch the lent bytes
+        assert_eq!(sp_bytes(s.loan_spans(gen, 0, 10).unwrap()), b"abcdefghij");
+        assert_eq!(s.tx_buffer.len(), 0);
+    }
+
+    #[test]
+    fn test_loan_tx_drop_loans_bumps_generation() {
+        let mut s = socket_established_with_buffer_sizes(32, 64);
+        s.send_slice(b"abcdef").unwrap();
+        let gen = s.lend(0, 6).unwrap();
+        ack_to!(s, 6, 6);
+        assert_eq!(s.retained(), 6);
+        s.drop_loans();
+        assert_ne!(s.loan_gen(), gen);
+        assert_eq!((s.retained(), s.lent()), (0, 0));
+        assert!(s.loan_spans(gen, 0, 6).is_none());
+        s.release_loans_to(gen, 6); // ignored
+        assert_eq!(s.lend(6, 1), Err(LoanError::Range));
+    }
+
+    fn rx_with_loans() -> (TestSocket, TestSocket) {
+        let mut rx = socket_established_with_buffer_sizes(32, 64);
+        let mut tx = socket_established_with_buffer_sizes(64, 64);
+        tx.send_slice(b"0123456789").unwrap();
+        // rx stream: "AAAA" + loan "01234" + "BB" + loan "56789"
+        let _ = rx.rx_buffer.write_unallocated(0, b"AAAA");
+        rx.rx_buffer.enqueue_unallocated(4);
+        let g = tx.lend(0, 5).unwrap();
+        rx.enqueue_loaned(SocketHandle::default(), g, 0, 5).unwrap();
+        let _ = rx.rx_buffer.write_unallocated(0, b"BB");
+        rx.rx_buffer.enqueue_unallocated(2);
+        let g = tx.lend(5, 5).unwrap();
+        rx.enqueue_loaned(SocketHandle::default(), g, 5, 5).unwrap();
+        (rx, tx)
+    }
+
+    fn resolve_from<'t>(tx: &'t mut TestSocket) -> impl FnMut(SocketHandle, u32, u64, usize) -> Option<(RingSpan<u8>, RingSpan<u8>)> + 't {
+        move |_h, g, off, len| tx.loan_spans(g, off, len)
+    }
+
+    fn lr_bytes(r: &LoanReservation) -> Vec<u8> {
+        let mut v = Vec::new();
+        for i in 0..r.count {
+            v.extend(sp_bytes((r.spans[i], RingSpan { ptr: core::ptr::null_mut(), len: 0 })));
+        }
+        v
+    }
+
+    #[test]
+    fn test_loan_rx_window_and_enqueue_rules() {
+        let (mut rx, _tx) = rx_with_loans();
+        assert_eq!(rx.rx_buffer.len(), 16);
+        assert_eq!(rx.rx_buffer.window(), 48);
+        assert_eq!(rx.loan_count(), 2);
+        assert_eq!(rx.enqueue_loaned(SocketHandle::default(), 0, 0, 0), Err(LoanError::Range));
+        assert_eq!(rx.enqueue_loaned(SocketHandle::default(), 0, 0, 49), Err(LoanError::NoSpace));
+        rx.assembler.add(4, 2).unwrap();
+        assert_eq!(rx.enqueue_loaned(SocketHandle::default(), 0, 0, 1), Err(LoanError::OutOfOrder));
+        // Linux-visible state: bytes queued count, nothing is written
+        assert_eq!(rx.recv_queue(), 16);
+        assert_eq!(rx.recv_slice(&mut [0u8; 4]), Err(RecvError::InvalidState));
+        assert!(rx.peek(4).is_err());
+    }
+
+    #[test]
+    fn test_loan_rx_loan_list_bounded() {
+        let mut rx = socket_established_with_buffer_sizes(32, 256);
+        for i in 0..MAX_LOANS {
+            rx.enqueue_loaned(SocketHandle::default(), 0, i as u64, 1).unwrap();
+        }
+        assert_eq!(rx.enqueue_loaned(SocketHandle::default(), 0, 99, 1), Err(LoanError::Full));
+        assert_eq!(rx.rx_buffer.len(), MAX_LOANS);
+    }
+
+    #[test]
+    fn test_loan_rx_reserve_spans_across_boundary_and_partial_return() {
+        let (mut rx, mut tx) = rx_with_loans();
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        assert_eq!(r.total, 16);
+        assert_eq!(r.count, 4);
+        assert_eq!(lr_bytes(&r), b"AAAA01234BB56789");
+        assert_eq!(rx.recv_reserve_loaned(1, |_, _, _, _| None).err(), Some(ReserveError::Busy));
+        // consume "AAAA" + 2 bytes of the first loan: partial return
+        rx.recv_commit(r.gen, 6, false).unwrap();
+        let rel = rx.take_loan_release().unwrap();
+        assert_eq!((rel.src, rel.upto), (SocketHandle::default(), 2));
+        assert!(rx.take_loan_release().is_none());
+        assert_eq!(rx.loan_count(), 2);
+        let l = *rx.loans().next().unwrap();
+        assert_eq!((l.len, l.src_off), (3, 2));
+        // the rest, reading from the (now partially returned) first loan
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        assert_eq!(lr_bytes(&r), b"234BB56789");
+        // peek does not consume
+        rx.recv_commit(r.gen, 10, true).unwrap();
+        assert!(rx.take_loan_release().is_none());
+        assert_eq!(rx.rx_buffer.len(), 10);
+        let r = rx.recv_reserve_loaned(5, resolve_from(&mut tx)).unwrap();
+        assert_eq!(lr_bytes(&r), b"234BB");
+        rx.recv_commit(r.gen, 5, false).unwrap();
+        // first loan done; releases for src coalesce to the max
+        let rel = rx.take_loan_release().unwrap();
+        assert_eq!(rel.upto, 5);
+        assert!(rx.take_loan_release().is_none());
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        rx.recv_commit(r.gen, 5, false).unwrap();
+        assert_eq!(rx.take_loan_release().unwrap().upto, 10);
+        assert_eq!((rx.loan_count(), rx.rx_buffer.len()), (0, 0));
+        // the sender frees as the receiver returns
+        tx.release_loans_to(0, 5);
+        tx.release_loans_to(0, 10);
+        assert_eq!(tx.lent(), 0);
+    }
+
+    #[test]
+    fn test_loan_rx_reserve_max_four_spans_and_stale_loan() {
+        let mut rx = socket_established_with_buffer_sizes(32, 64);
+        let mut tx = socket_established_with_buffer_sizes(64, 64);
+        tx.send_slice(b"abcdefghijkl").unwrap();
+        for i in 0..6u64 {
+            let g = tx.lend(i * 2, 2).unwrap();
+            rx.enqueue_loaned(SocketHandle::default(), g, i * 2, 2).unwrap();
+        }
+        // six loans need six spans: truncated to four
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        assert_eq!((r.count, r.total), (4, 8));
+        assert_eq!(lr_bytes(&r), b"abcdefgh");
+        rx.recv_commit(r.gen, 8, false).unwrap();
+        // the sender drops its loans: nothing resolves
+        tx.drop_loans();
+        assert_eq!(
+            rx.recv_reserve_loaned(100, resolve_from(&mut tx)).err(),
+            Some(ReserveError::InvalidState)
+        );
+        assert_eq!(rx.pins(), 0);
+    }
+
+    #[test]
+    fn test_loan_rx_stale_loan_after_good_bytes_is_truncated() {
+        let mut rx = socket_established_with_buffer_sizes(32, 64);
+        let mut tx = socket_established_with_buffer_sizes(64, 64);
+        tx.send_slice(b"abcd").unwrap();
+        let _ = rx.rx_buffer.write_unallocated(0, b"XY");
+        rx.rx_buffer.enqueue_unallocated(2);
+        let g = tx.lend(0, 4).unwrap();
+        rx.enqueue_loaned(SocketHandle::default(), g, 0, 4).unwrap();
+        tx.drop_loans();
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        assert_eq!(lr_bytes(&r), b"XY");
+        rx.recv_commit(r.gen, 2, false).unwrap();
+    }
+
+    #[test]
+    fn test_loan_rx_reset_releases_loans() {
+        let (mut rx, mut tx) = rx_with_loans();
+        rx.reset();
+        assert_eq!((rx.loan_count(), rx.rx_buffer.len()), (0, 0));
+        let rel = rx.take_loan_release().unwrap();
+        assert_eq!(rel.upto, 10);
+        assert!(rx.take_loan_release().is_none());
+        tx.release_loans_to(rel.src_loan_gen, rel.upto);
+        assert_eq!(tx.lent(), 0);
+    }
+
+    #[test]
+    fn test_loan_rx_reset_with_reservation_defers_release() {
+        let (mut rx, mut tx) = rx_with_loans();
+        let r = rx.recv_reserve_loaned(100, resolve_from(&mut tx)).unwrap();
+        rx.reset();
+        // the reader may still be copying out of the sender's ring
+        assert!(rx.take_loan_release().is_none());
+        assert_eq!(lr_bytes(&r), b"AAAA01234BB56789");
+        assert_eq!(rx.recv_commit(r.gen, 16, false), Err(StaleCommit));
+        assert_eq!(rx.take_loan_release().unwrap().upto, 10);
+        assert_eq!((rx.pins(), rx.loan_count(), rx.rx_buffer.len()), (0, 0, 0));
+        // further loans work after the reset
+        rx.state = State::Established;
+        rx.enqueue_loaned(SocketHandle::default(), 0, 0, 3).unwrap();
+        assert_eq!(rx.loan_count(), 1);
+    }
+
+    #[test]
+    fn test_loan_rx_release_all_loans_explicit() {
+        let (mut rx, _tx) = rx_with_loans();
+        rx.release_all_loans();
+        assert_eq!(rx.loan_count(), 0);
+        assert_eq!(rx.take_loan_release().unwrap().upto, 10);
     }
 }
