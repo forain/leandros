@@ -32,7 +32,7 @@ T="$XFS_HERE/../../target/$host/release/examples"
 export T W OUT XFS_HERE XFS_IMG_DIR
 base="$XFS_IMG_DIR/dg.img"; [ -f "$base" ] || "$XFS_HERE/dirimg.sh" "$base" xg >/dev/null
 xfs_normalize_img "$base" "$XFS_IMG_DIR"
-( cd "$XFS_HERE/../.." && XFS_TEST_IMG="$base" cargo test -p xfs-log --release --target "$host" --test dir -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-dir.txt"
+( cd "$XFS_HERE/../.." && XFS_DIR_IMG="$base" cargo test -p xfs-log --release --target "$host" --test dir -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-dir.txt"
 grep -q 'test result: ok' "$W/cargo-dir.txt" || xfs_die "cargo test --test dir failed"
 export XFSWR_BREAK="${XFSWR_BREAK:-0}"
 # linux_replay IMG: mount (replays), list the live tree into IMG.find, umount; refuses anything that is not a plain file of ours

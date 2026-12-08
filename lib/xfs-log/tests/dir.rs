@@ -1,6 +1,6 @@
 //! Directory writer and namespace tests (lane xfsdir) on a no-parent-pointer 4 KiB-block image
 //! (tests/xfs/dirimg.sh). Nothing is written to the image: the simulated device keeps the writes in
-//! memory. Needs XFS_TEST_IMG (tests/xfs/xfsdir-test.sh sets it); skips loudly otherwise. The Linux
+//! memory. Needs XFS_DIR_IMG (tests/xfs/xfsdir-test.sh sets it); skips loudly otherwise. The Linux
 //! side of the proof is the crash matrix script.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -11,10 +11,10 @@ mod common;
 use common::sim::*;
 
 fn setup() -> Option<(XLog<SimDev>, u64)> {
-    let p = match std::env::var("XFS_TEST_IMG") {
+    let p = match std::env::var("XFS_DIR_IMG") {
         Ok(p) => p,
         Err(_) => {
-            eprintln!("SKIP: XFS_TEST_IMG not set (run tests/xfs/xfsdir-test.sh)");
+            eprintln!("SKIP: XFS_DIR_IMG not set (run tests/xfs/xfsdir-test.sh)");
             return None;
         }
     };
