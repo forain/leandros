@@ -259,7 +259,7 @@ pub(crate) fn tick<D: Device>(s: &mut NetStack, dev: &mut D, sid: Sid, ts: Insta
     // nothing is ever queued or sent there.
     let lo = matches!(s.interface.hardware_addr(), HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])));
     // Nothing queued on lo since the last tick: nothing to clear, no lock.
-    if lo && sid == crate::LO && !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel) { return; }
+    if lo && crate::iface::is_lo0(sid) && (sid != crate::LO || !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel)) { return; }
     let v3 = s.interface.igmp_version(ts) == 3 && !lo;
     let mut recs: Vec<Rec> = Vec::new();
     let (mut chg, mut rep) = (false, 0usize);

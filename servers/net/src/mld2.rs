@@ -103,7 +103,7 @@ fn update(st: &mut IfState, g: A6) {
 /// `mcast.rs`: the socket state of `group` on `sid` is now `new` (None: no
 /// socket is a member any more).
 pub(crate) fn changed(sid: Sid, group: A6, new: Option<State<A6>>) {
-    if sid == LO || !reportable(&group) { return; }
+    if crate::iface::is_lo0(sid) || !reportable(&group) { return; }
     {
         let mut v = V6.lock();
         let st = v.entry(sid).or_default();
@@ -240,7 +240,7 @@ fn member(st: &State<A6>) -> bool { !(st.0 && st.1.is_empty()) }
 /// Called by `poll_stack` before each poll (stack lock held): follow the
 /// address list, send what is due.
 pub(crate) fn tick<D: Device>(s: &mut NetStack, dev: &mut D, sid: Sid, ts: Instant) {
-    if sid == LO || !s.interface.igmp_v3_enabled() { return; }
+    if crate::iface::is_lo0(sid) || !s.interface.igmp_v3_enabled() { return; }
     #[allow(irrefutable_let_patterns)]
     let HardwareAddress::Ethernet(EthernetAddress(mac)) = s.interface.hardware_addr() else { return };
     let now = sched::monotonic_ns();

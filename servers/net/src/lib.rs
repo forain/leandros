@@ -3746,9 +3746,12 @@ pub fn inject_test_frame(nic: u8, frame: alloc::vec::Vec<u8>) -> bool {
 fn inject_frame(sid: Sid, frame: alloc::vec::Vec<u8>) {
     if sid == LO {
         // The loopback stack's own device: the frame is received on its next poll.
-        let mut st = stack_for(LO);
-        if let Some(d) = st.as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(frame); }
-        drop(st);
+        // A frame for lo reaches every shard as well: the flow it names (a path-MTU error, say)
+        // may live on any of them, and the others ignore it.
+        for sd in core::iter::once(LO).chain(shard::built_sids()) {
+            let mut st = stack_for(sd);
+            if let Some(d) = st.as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.push(frame.clone()); }
+        }
         drivers::netdev::kick();
         return;
     }
