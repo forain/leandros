@@ -554,16 +554,18 @@ impl RunQueue {
             Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
             _ => Self::select_cpu(home, aff),
         };
-        let src_ref = g.place_floor();
+        let src_ref = g.own_ref();
         if target != home {
             drop(g);
             g = crate::cpuq::lock(target);
-            // Another queue: keep the (clamped) lag against the home queue
-            // instead of importing its absolute position (cpuq `rebase`);
-            // `place` below still lifts a task that sat out to the floor.
+            // Another queue: the (slice-clamped) lag against the home queue
+            // is KEPT, credit included (cpuq `rebase`); no lift to the
+            // destination floor, which would erase it. Same queue: a
+            // sleeper is lifted to the queue minimum (credit erased).
             crate::cpuq::rebase_to(idx, src_ref, &g);
+        } else {
+            crate::slot::place(idx, g.place_floor());
         }
-        crate::slot::place(idx, g.place_floor());
         crate::prof::stamp(26);
         g.insert(idx);
         crate::prof::stamp(27);
@@ -632,11 +634,11 @@ impl RunQueue {
         let home = g.cpu();
         g.remove(idx);
         let target = Self::select_cpu(home, a);
-        let src_ref = g.place_floor();
+        let src_ref = g.own_ref();
         drop(g);
         let mut d = crate::cpuq::lock(target);
+        // Credit kept (slice-clamped), as in `place_woken` across queues.
         crate::cpuq::rebase_to(idx, src_ref, &d);
-        crate::slot::place(idx, d.place_floor());
         d.insert(idx);
         drop(d);
         if crate::cpu_is_idle(target) { crate::trigger_preempt(target); }

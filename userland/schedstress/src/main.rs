@@ -70,6 +70,8 @@ extern "C" {
     fn eventfd(init: u32, flags: i32) -> i32;
     fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
     fn sched_yield() -> i32;
+    fn sched_setaffinity(pid: i32, sz: usize, mask: *const u64) -> i32;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     fn alarm(s: u32) -> u32;
     fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn open(path: *const u8, flags: i32, ...) -> i32;
@@ -674,6 +676,150 @@ fn case_fair(c: &Ctx) -> bool {
     ok
 }
 
+
+// ── 7b. pinned imbalance / nice migration / pull churn (lane starvefix2) ─────
+
+fn gettid() -> u32 {
+    #[cfg(target_arch = "x86_64")] const N: i64 = 186;
+    #[cfg(target_arch = "aarch64")] const N: i64 = 178;
+    unsafe { syscall(N) as u32 }
+}
+
+/// Pin the calling thread to `cpu` (`None` = every CPU < 64).
+fn pin_self(cpu: Option<usize>) -> bool {
+    let m: u64 = match cpu { Some(c) => 1u64 << c, None => !0u64 };
+    let mut mask = [0u64; 16];
+    mask[0] = m;
+    unsafe { sched_setaffinity(0, 128, mask.as_ptr()) == 0 }
+}
+
+/// A spinning hog: optional pin, nice; counts iterations in `ctr[k]`, records
+/// its longest gap between iterations (ms) in `gap[k]`.
+fn spawn_hog(k: usize, pin: Option<usize>, nice: i32, stop: &Arc<AtomicBool>,
+             ctr: &Arc<Vec<AtomicU64>>, gap: &Arc<Vec<AtomicU64>>) -> thread::JoinHandle<()> {
+    let (s, ct, gp) = (stop.clone(), ctr.clone(), gap.clone());
+    thread::spawn(move || {
+        if pin.is_some() { pin_self(pin); }
+        if nice != 0 { unsafe { setpriority(0, gettid(), nice); } }
+        let mut last = Instant::now();
+        while !s.load(Ordering::Relaxed) {
+            for _ in 0..2000 { core::hint::spin_loop(); }
+            ct[k].fetch_add(1, Ordering::Relaxed);
+            let n = Instant::now();
+            let g = n.duration_since(last).as_millis() as u64;
+            if g > gp[k].load(Ordering::Relaxed) { gp[k].store(g, Ordering::Relaxed); }
+            last = n;
+        }
+    })
+}
+
+fn counters(n: usize) -> Arc<Vec<AtomicU64>> { Arc::new((0..n).map(|_| AtomicU64::new(0)).collect()) }
+
+/// Two hogs pinned to CPU0 and one to CPU1 leave CPU0's queue far behind GVT; a
+/// newcomer pinned to CPU0 must still get the CPU within ~2 slices and a fair
+/// share (1/3 of CPU0) over 2 s (it was pegged above the incumbents: starved).
+fn case_pinstarve(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  pinstarve: skipped (1 CPU)"); return true; }
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(4);
+    let gap = counters(4);
+    let mut hs = vec![spawn_hog(0, Some(0), 0, &stop, &ctr, &gap), spawn_hog(1, Some(0), 0, &stop, &ctr, &gap),
+                      spawn_hog(2, Some(1), 0, &stop, &ctr, &gap)];
+    sleep_ms(if c.short { 600 } else { 1500 });
+    let a0 = (ctr[0].load(Ordering::Relaxed), ctr[1].load(Ordering::Relaxed));
+    let t0 = Instant::now();
+    hs.push(spawn_hog(3, Some(0), 0, &stop, &ctr, &gap));
+    let mut first = None;
+    while t0.elapsed() < Duration::from_millis(1000) {
+        if ctr[3].load(Ordering::Relaxed) > 0 { first = Some(t0.elapsed().as_millis() as u64); break; }
+        sleep_ms(1);
+    }
+    sleep_ms(2000);
+    let b0 = (ctr[0].load(Ordering::Relaxed), ctr[1].load(Ordering::Relaxed));
+    let nc = ctr[3].load(Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
+    for h in hs { let _ = h.join(); }
+    let inc = ((b0.0 - a0.0) + (b0.1 - a0.1)) as f64 / 2.0;
+    let ratio = nc as f64 / inc.max(1.0);
+    println!("  pinstarve: newcomer first run {:?} ms, iterations {} vs incumbent mean {:.0} (ratio {:.2})", first, nc, inc, ratio);
+    let mut ok = true;
+    // Spawn + pin + first slice: ~2 slices (80 ms) plus thread start; 150 ms bar.
+    match first { Some(f) if f <= 150 => {}, _ => { ok = false; println!("pinstarve_latency: FAIL newcomer pinned to CPU0 first ran after {:?} ms (> 150)", first); } }
+    if ratio < 0.5 { ok = false; println!("pinstarve_share: FAIL newcomer got {:.2} of an incumbent's share (< 0.5)", ratio); }
+    ok
+}
+
+/// A nice -10 thread that re-pins itself to another CPU every 20 ms (a
+/// migration each time) must not starve the nice-0 incumbents for long.
+fn case_nicemig(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  nicemig: skipped (1 CPU)"); return true; }
+    let n = c.ncpu + 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(n + 1);
+    let gap = counters(n + 1);
+    let mut hs: Vec<_> = (0..n).map(|k| spawn_hog(k, None, 0, &stop, &ctr, &gap)).collect();
+    let (s, ncpu) = (stop.clone(), c.ncpu);
+    let nice_ok = Arc::new(AtomicBool::new(true));
+    let nok = nice_ok.clone();
+    hs.push(thread::spawn(move || {
+        if unsafe { setpriority(0, gettid(), -10) } != 0 { nok.store(false, Ordering::Relaxed); }
+        let mut k = 0usize;
+        while !s.load(Ordering::Relaxed) {
+            pin_self(Some(k % ncpu));
+            k += 1;
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(20) { for _ in 0..2000 { core::hint::spin_loop(); } }
+        }
+    }));
+    sleep_ms(500);
+    for k in 0..n { gap[k].store(0, Ordering::Relaxed); }
+    sleep_ms(if c.short { 3000 } else { 5000 });
+    stop.store(true, Ordering::Release);
+    for h in hs { let _ = h.join(); }
+    let worst = (0..n).map(|k| gap[k].load(Ordering::Relaxed)).max().unwrap_or(0);
+    println!("  nicemig: nice -10 migrating every 20 ms vs {} hogs, incumbents' max gap {} ms (nice applied: {})",
+             n, worst, nice_ok.load(Ordering::Relaxed));
+    if !nice_ok.load(Ordering::Relaxed) { println!("nicemig: FAIL setpriority(-10) refused"); return false; }
+    if worst > 300 { println!("nicemig_gap: FAIL an incumbent waited {} ms (> 300)", worst); return false; }
+    true
+}
+
+fn pulls() -> Option<(u64, u64)> {
+    let t = std::fs::read_to_string("/proc/rqhold").ok()?;
+    let mut it = t.split_whitespace();
+    let (mut cn, mut vt) = (None, None);
+    while let Some(w) = it.next() {
+        if w == "cnt_pulls" { cn = it.next()?.parse().ok(); }
+        else if w == "vt_pulls" { vt = it.next()?.parse().ok(); }
+    }
+    Some((cn?, vt?))
+}
+
+/// Pinned + unpinned hogs: the tick balance must not bounce tasks around
+/// (count pull vs VT pull): few pulls per second.
+fn case_pullchurn(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  pullchurn: skipped (1 CPU)"); return true; }
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(6);
+    let gap = counters(6);
+    let mut hs = vec![spawn_hog(0, Some(0), 0, &stop, &ctr, &gap), spawn_hog(1, Some(0), 0, &stop, &ctr, &gap),
+                      spawn_hog(2, Some(1), 0, &stop, &ctr, &gap), spawn_hog(3, None, 0, &stop, &ctr, &gap),
+                      spawn_hog(4, None, 0, &stop, &ctr, &gap)];
+    sleep_ms(500);
+    let a = pulls();
+    let t0 = Instant::now();
+    sleep_ms(if c.short { 3000 } else { 5000 });
+    let secs = t0.elapsed().as_secs_f64();
+    let b = pulls();
+    stop.store(true, Ordering::Release);
+    for h in hs.drain(..) { let _ = h.join(); }
+    let (Some(a), Some(b)) = (a, b) else { println!("pullchurn: FAIL cannot read /proc/rqhold"); return false; };
+    let rate = ((b.0 - a.0) + (b.1 - a.1)) as f64 / secs;
+    println!("  pullchurn: cnt_pulls +{} vt_pulls +{} in {:.1} s = {:.1}/s", b.0 - a.0, b.1 - a.1, secs, rate);
+    if rate > 20.0 { println!("pullchurn_rate: FAIL {:.1} balance pulls/s (> 20)", rate); return false; }
+    true
+}
+
 // ── 8. reap ─────────────────────────────────────────────────────────────────
 
 fn case_reap(c: &Ctx) -> bool {
@@ -741,10 +887,11 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 8] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 11] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
+        ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
     ];
     let mut failures = 0;
     for (name, f) in cases {
