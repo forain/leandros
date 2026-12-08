@@ -17,8 +17,10 @@
 #           allocated inodes == base + reachable (nothing leaked), AGI/sb counters == xfs_db
 # Clean-unmount seeds: Linux mounts without replaying ("Ending clean mount"), repair is clean, counters
 # equal xfs_db BEFORE Linux touches the image, the tree is the final state.
-# XFSDIR_BREAK_CHECK=1 runs a small matrix against each deliberately broken variant (XFSDIR_BREAK=1..4,
-# see lib/xfs-log/src/dir.rs) and requires every one to be caught.
+# XFSDIR_BREAK_CHECK=1 runs a small matrix against each deliberately broken variant (XFSDIR_BREAK=1,2,4,5,6; see `XLog::dir_break`:
+# 1 no best-free table, 2 unsorted leaf table, 4 mkdir keeps the parent's link count, 5 a moved directory keeps its old
+# "..", 6 ftype 0 in new entries; the loss of the cancel item of a freed directory block (3) is NOT caught: nothing in the
+# workload reuses a freed directory block as unlogged data or as a new inode cluster, see tests/xfs/README.md) and requires every one to be caught.
 # Only image FILES made here are ever mounted (guarded). Passing cases delete their images.
 . "$(dirname "$0")/lib.sh"
 N="${1:-24}"; JOBS="${2:-4}"; BASE="${3:-1}"
@@ -130,4 +132,19 @@ for sc in big tiny keep; do
   t=$(grep -c " $sc-" "$OUT"); p=$(grep -c "^PASS .* $sc-" "$OUT"); [ "$t" = 0 ] || echo "  scenario $sc: $p/$t"
 done
 echo "dir crash matrix: Linux replays ours, find == our tree, repair -n clean, counters == xfs_db $np/$((N + NS)) ($N random + $NS scenario cases), clean unmount $nc/4"
+if [ "${XFSDIR_BREAK_CHECK:-0}" = 1 ] && [ -z "${XFSDIR_BREAK:-}" ]; then
+  # Each deliberately broken variant must produce ITS expected classes (first word of the result line) and no other
+  # failure class. The nested run's own results file is what is judged, never its exit status.
+  declare -A BREAKEXP=( [1]='FAIL|FAIL-find' [2]='FAIL|FAIL-find|FAIL-notclean-mount' [4]='ERR|FAIL-find' [5]='FAIL-repair' [6]='ERR' )
+  rm -f "$W/not-caught"
+  for b in 1 2 4 5 6; do
+    bw="$W/break$b"; XFSDIR_BREAK=$b XFS_WORK="$bw" OUT="$bw/results.txt" SWEEP_K=6 XFSDIR_BREAK_CHECK=0 "$0" 8 "$JOBS" 1 >"$W/break$b.log" 2>&1
+    exp="${BREAKEXP[$b]}"; r="$bw/results.txt"
+    good=$(grep -c -E "^($exp)[ ]" "$r" 2>/dev/null || echo 0)
+    other=$(grep -E '^(FAIL|ERR)' "$r" 2>/dev/null | grep -v -E "^($exp)[ ]" | head -2 | cut -c1-200)
+    echo "break $b: expected $exp: $good cases; classes: $(awk '{print $1}' "$r" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
+    if [ "$good" -eq 0 ] || [ -n "$other" ]; then echo "break $b: NOT CAUGHT AS EXPECTED ${other:+(other class: $other)}"; touch "$W/not-caught"; fi
+  done
+  [ ! -e "$W/not-caught" ] || exit 1
+fi
 ! grep -q -E '^(FAIL|ERR)' "$OUT"

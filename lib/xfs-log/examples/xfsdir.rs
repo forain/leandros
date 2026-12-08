@@ -196,6 +196,7 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     let mut m = Model::from_tree(&t0);
     let mut xl = XLog::open(SimDev::new(File::open(base).unwrap()), sb.clone()).expect("open log");
     xl.wr_break = std::env::var("XFSWR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    xl.dir_break = std::env::var("XFSDIR_BREAK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let sc = scen();
     let selfcheck = std::env::var("XFSDIR_SELFCHECK").map_or(true, |v| v != "0");
     if let Some(n) = std::env::var("XFSDIR_ICLOG").ok().and_then(|v| v.parse().ok()) {

@@ -135,7 +135,9 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     if is_dir {
         let empty = Dir::new_empty(a.xl, ino, dp)?;
         dir_store(&mut a, &mut d, &empty, &empty)?;
-        nlink_add(&mut a, dp, 1)?;
+        if a.xl.dir_break != 4 {
+            nlink_add(&mut a, dp, 1)?;
+        }
     }
     dir_store(&mut a, &mut d, &dir, &nd)?;
     stamp(&mut a, dp, now, &[40, 48])?;
@@ -293,7 +295,9 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     let moved = if src_dir && !same {
         let s0 = Dir::load(xl, src.ino)?;
         let mut s1 = s0.clone();
-        s1.set_parent(ndp)?;
+        if xl.dir_break != 5 {
+            s1.set_parent(ndp)?;
+        }
         Some((s0, s1))
     } else {
         None

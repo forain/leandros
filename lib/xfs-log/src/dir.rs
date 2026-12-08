@@ -58,6 +58,7 @@ pub struct Dir {
     /// are implicit in block 0.
     data: Vec<Option<Slots>>,
     g: Geo,
+    brk: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +111,7 @@ impl Dir {
     /// A new empty short-form directory (the inode was just allocated).
     pub fn new_empty<D: LogDev>(xl: &XLog<D>, ino: u64, parent: u64) -> Result<Dir> {
         let ip = xl.inode_view(ino)?;
-        Ok(Dir { ino, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), g: geo(xl, &ip)? })
+        Ok(Dir { ino, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), g: geo(xl, &ip)?, brk: xl.dir_break })
     }
 
     /// Read directory `ino` as the cache sees it.
@@ -121,7 +122,7 @@ impl Dir {
         }
         let g = geo(xl, &ip)?;
         let size = be64(&ip, 56) as usize;
-        let mut d = Dir { ino, form: Form::Sf, parent: 0, sf: Vec::new(), data: Vec::new(), g };
+        let mut d = Dir { ino, form: Form::Sf, parent: 0, sf: Vec::new(), data: Vec::new(), g, brk: xl.dir_break };
         if ip[5] == FMT_LOCAL {
             if size > ip.len() - DINODE_CORE_SIZE {
                 return Err(LogError::Corrupt("dir: short form larger than the fork"));
@@ -300,8 +301,11 @@ impl Dir {
 
     // ---- mutators (pure: the disk changes in dir_store) ----
 
-    pub fn add(&mut self, e: DEnt) -> Result<()> {
+    pub fn add(&mut self, mut e: DEnt) -> Result<()> {
         check_name(&e.name)?;
+        if self.brk == 6 {
+            e.ftype = 0;
+        }
         if self.lookup(&e.name).is_some() {
             return Err(LogError::Exists);
         }
@@ -569,7 +573,7 @@ impl Dir {
         }
         let mut top = free.clone();
         top.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
-        for (i, &(o, l)) in top.iter().take(3).enumerate() {
+        for (i, &(o, l)) in top.iter().take(if self.brk == 1 { 0 } else { 3 }).enumerate() {
             b[48 + 4 * i..50 + 4 * i].copy_from_slice(&(o as u16).to_be_bytes());
             b[50 + 4 * i..52 + 4 * i].copy_from_slice(&(l as u16).to_be_bytes());
         }
@@ -596,7 +600,9 @@ impl Dir {
                 v.push((hashname(&e.name), ((db as u64 * bs + *o as u64) >> 3) as u32));
             }
         }
-        v.sort();
+        if self.brk != 2 {
+            v.sort();
+        }
         v
     }
 

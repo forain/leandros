@@ -270,6 +270,10 @@ pub struct XLog<D: LogDev> {
     pub unmount_reserve: bool,
     /// Tests: a deliberately broken variant of the inode allocator (0 = none), see `ialloc.rs`.
     pub ino_break: u32,
+    /// Tests: a deliberately broken variant of the directory writer (0 = none), see `dir.rs`:
+    /// 1 no best-free table in data blocks, 2 leaf table unsorted, 3 (unused), 4 mkdir does not raise the parent's link count, 5 ".." not updated by a move,
+    /// 6 ftype 0 in new entries.
+    pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,
 }
@@ -394,6 +398,7 @@ impl<D: LogDev> XLog<D> {
             space_limit_bb: log_bb,
             unmount_reserve: true,
             ino_break: 0,
+            dir_break: 0,
             wr_break: 0,
         })
     }
