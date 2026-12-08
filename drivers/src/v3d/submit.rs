@@ -296,16 +296,17 @@ fn tfu_image_bytes(t: TfuTiling, w: u64, h: u64, cpp: u64, stride: u64) -> Optio
     })
 }
 
-/// Bytes of levels `n ..= 1` in Mesa's `v3d_setup_slices` layout of an image with level-0 size
+/// Bytes of levels `hi ..= lo` in Mesa's `v3d_setup_slices` layout of an image with level-0 size
 /// `w0` x `h0` (levels laid out from the smallest up, 2D, one layer) = the distance from the base
-/// of level `n` to level 0: the TFU writes levels `1 ..= n` below IOA.
-fn mesa_chain_below(w0: u64, h0: u64, cpp: u64, n: u32) -> u64 {
+/// of level `hi` to that of level `lo - 1`: with a TFU base level `b` the levels `b+1 ..= b+n` sit
+/// below IOA (`lo = b + 1`, `hi = b + n`).
+fn mesa_chain_range(w0: u64, h0: u64, cpp: u64, lo: u32, hi: u32) -> u64 {
     let (uw, uh) = utile(cpp);
     let (ubw, ubh) = (2 * uw, 2 * uh);
     let pw = 2 * (minify(w0, 1)).next_power_of_two();
     let ph = 2 * (minify(h0, 1)).next_power_of_two();
     let mut offset = 0u64;
-    for i in (1..=n).rev() {
+    for i in (lo..=hi).rev() {
         let (lw, lh) = if i < 2 { (minify(w0, i), minify(h0, i)) } else { (minify(pw, i), minify(ph, i)) };
         let (lw, lh) = if lw <= uw || lh <= uh {
             (align_up(lw, uw), align_up(lh, uh))
@@ -329,6 +330,28 @@ fn mesa_chain_below(w0: u64, h0: u64, cpp: u64, n: u32) -> u64 {
         offset += total;
     }
     offset
+}
+
+/// Highest base level considered when the base level is unknown (IOS only gives its size).
+const TFU_MAX_BASE_LEVEL: u32 = 14;
+
+/// Distance from IOA down to the start of the `n` levels written below it. IOS is the size of the
+/// TFU's base level `b`, which the registers do not give (Mesa's `v3dX(tfu)` passes `b > 0` for
+/// `glGenerateMipmap`); its layout depends on the level-0 size and on the level indices (levels
+/// 0/1 use their own size, deeper ones the power-of-two rounded one). So evaluate the chain for
+/// every base level `b` and every level-0 size that minifies to IOS and take the smallest: a
+/// legit job fits the hypothesis that is true for it, so it is never rejected.
+fn mesa_chain_below(w: u64, h: u64, cpp: u64, n: u32) -> u64 {
+    let mut best = u64::MAX;
+    for b in 0..=TFU_MAX_BASE_LEVEL {
+        let span = (1u64 << b) - 1;
+        for w0 in [w << b, (w << b) + span] {
+            for h0 in [h << b, (h << b) + span] {
+                best = best.min(mesa_chain_range(w0, h0, cpp, b + 1, b + n));
+            }
+        }
+    }
+    best
 }
 
 /// Input layout of ICFG IFORMAT (V3D 7.1): raster or the tiled layouts, no sand.

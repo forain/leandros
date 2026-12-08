@@ -379,6 +379,75 @@ fn tfu_mipmapped_chain_below_ioa() {
     assert_eq!(J { ioa: DB + 0x1000, ..g }.args().check(Some((DB as u64, 0x20_0000 + 640 * 400)), None), Err(SubmitError::Inval));
 }
 
+/// Independent model of Mesa's `v3d_setup_slices` for a 2D single-layer image of `cpp` bytes per
+/// texel: (offset, size) of every level, levels laid out smallest first, level 0 4 KiB aligned.
+fn mesa_slices(w0: u64, h0: u64, cpp: u64, levels: u32) -> Vec<(u64, u64)> {
+    let (uw, uh) = match cpp { 1 => (8, 8), 2 => (8, 4), 4 => (4, 4), _ => (4, 2) };
+    let (ubw, ubh) = (2 * uw, 2 * uh);
+    let mn = |v: u64, l: u32| (v >> l).max(1);
+    let al = |v: u64, a: u64| (v + a - 1) / a * a;
+    let pw = 2 * mn(w0, 1).next_power_of_two();
+    let ph = 2 * mn(h0, 1).next_power_of_two();
+    let mut sizes = vec![0u64; levels as usize];
+    let mut strides = vec![0u64; levels as usize];
+    for i in 0..levels {
+        let (lw, lh) = if i < 2 { (mn(w0, i), mn(h0, i)) } else { (mn(pw, i), mn(ph, i)) };
+        let (lw, lh) = if lw <= uw || lh <= uh { (al(lw, uw), al(lh, uh)) }
+            else if lw <= ubw { (al(lw, ubw), al(lh, ubh)) }
+            else if lw <= 2 * ubw { (al(lw, 2 * ubw), al(lh, ubh)) }
+            else {
+                let (lw, lh) = (al(lw, 4 * ubw), al(lh, ubh));
+                let hub = lh / ubh; let off = hub % 32;
+                let pad = if off == 0 { 0 } else if off < 6 { if hub < 32 { 0 } else { 6 - off } } else if off > 26 { 32 - off } else { 0 };
+                (lw, lh + pad * ubh)
+            };
+        let mut t = lw * lh * cpp;
+        if i == 1 && lw > 4 * ubw && lh > 26 * ubh { t = al(t, 4096); }
+        sizes[i as usize] = t; strides[i as usize] = lw;
+    }
+    let mut out = vec![(0, 0); levels as usize];
+    let mut off = 0;
+    for i in (0..levels as usize).rev() {
+        if i == 0 { off = al(off, 4096); }
+        out[i] = (off, sizes[i]);
+        off += sizes[i];
+    }
+    out
+}
+
+#[test]
+fn tfu_nonzero_base_level_never_rejected() {
+    // GL path (`v3dX(tfu)`): base level b > 0, IOA = that level's slice, IOS = its size, NUMMM =
+    // levels after it, with and without writing the base level (glGenerateMipmap = DIMTW).
+    for &(w0, h0, cpp, otype) in &[(1024u64, 1024u64, 4u64, 4u32), (600, 400, 1, 0), (300, 300, 4, 4), (1920, 1080, 4, 4), (511, 257, 2, 2), (33, 1000, 4, 4)] {
+        let levels = 64 - w0.max(h0).leading_zeros();
+        let sl = mesa_slices(w0, h0, cpp, levels);
+        let total = sl[0].0 + sl[0].1;
+        for b in 1..levels {
+            let (w, h) = ((w0 >> b).max(1), (h0 >> b).max(1));
+            for last in b + 1..levels {
+                let uw = match cpp { 1 => 8, 2 => 8, _ => 4 };
+                let _ = uw;
+                for dimtw in [false, true] {
+                    // UIF stride (blocks per column) as Mesa allocates the level: only meaningful
+                    // for UIF levels; use the generous raster-free bound by picking the exact
+                    // number of 2-utile block rows.
+                    let uh = match cpp { 1 => 8, 2 => 4, 4 => 4, _ => 2 };
+                    let rows = (h + 2 * uh - 1) / (2 * uh);
+                    let ioa = DB + sl[b as usize].0 as u32;
+                    let j = J { iis: rows as u32, ostride: rows as u32, mm: last - b, dimtw, ioa, iia: SB, ..J::new(otype, 0, 6, w as u32, h as u32) };
+                    let j = if dimtw { J { iia: ioa, ..j } } else { j };
+                    // Only UIF-sized levels are meaningful here: skip when the stride cannot cover h.
+                    if rows * 2 * uh < h { continue; }
+                    let dst = (DB as u64, total);
+                    let r = j.args().check(Some(dst), if dimtw { None } else { Some((SB as u64, 1 << 26)) });
+                    assert_eq!(r, Ok(()), "{w0}x{h0} cpp{cpp} base {b} last {last} dimtw {dimtw}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn tfu_ioa_outside_dst_rejected() {
     let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };

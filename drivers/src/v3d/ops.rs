@@ -142,6 +142,9 @@ fn enqueue_single(mut job: queue::ClJob, plan: &submit::SyncPlan, handles: &[u32
     enqueue(job, &plan.out, handles, open_id)
 }
 
+/// SUBMIT_TFU jobs refused by the extent check (a legit job being refused shows up here).
+pub static TFU_REJECTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn submit_tfu(arg: usize, open_id: u32) -> Result<usize, DriverError> {
     reap();
     if arg == 0 { return Err(DriverError::InvalidParameter); }
@@ -153,7 +156,16 @@ fn submit_tfu(arg: usize, open_id: u32) -> Result<usize, DriverError> {
     // The TFU dereferences raw GPU addresses: confine it to the submitted BOs.
     let dst = if a.bo_handles[0] != 0 { kenv::bo_span(a.bo_handles[0], open_id) } else { None };
     let src = if a.bo_handles[1] != 0 { kenv::bo_span(a.bo_handles[1], open_id) } else { None };
-    a.check(dst, src).map_err(map_submit_err)?;
+    if let Err(e) = a.check(dst, src) {
+        // Rate-limited: the first 16 rejections, then every 256th.
+        let n = TFU_REJECTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n % 256 == 0 {
+            kenv::serial_debug(&alloc::format!(
+                "[v3d] SUBMIT_TFU rejected #{} icfg={:#x} iia={:#x} ioa={:#x} ios={:#x} ioc={:#x}\n",
+                n, a.regs.icfg, a.regs.iia, a.regs.ioa, a.regs.ios, a.regs.ioc));
+        }
+        return Err(map_submit_err(e));
+    }
     let job = queue::ClJob { kind: queue::JobKind::Tfu(a.regs), ..Default::default() };
     enqueue_single(job, &plan, &a.handles(), open_id)
 }
