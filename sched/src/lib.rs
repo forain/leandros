@@ -261,6 +261,9 @@ struct ExitRecord {
     /// The process's exit signal: not SIGCHLD makes it a "clone child" that
     /// only `__WCLONE`/`__WALL` waits collect (see [`WaitWhat::clone`]).
     exit_signal: u8,
+    /// Lane waitreap: not reportable yet (the dying task's kernel stack and
+    /// Task are still being freed by its CPU); `release_exit_hold` clears it.
+    hold: bool,
 }
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
@@ -491,13 +494,31 @@ fn parent_autoreaps(rq: &runqueue::RunQueue, parent_tgid: Pid) -> bool {
     })
 }
 
+/// Lane waitreap: keep `pid`'s exit record out of wait4/waitid until
+/// `release_exit_hold` (RUN_QUEUE held, as `log_exit`).
+fn parent_of_exit(rq: &RunQueue, ppid: Pid) -> Pid {
+    rq.find_pid(ppid).map(|p| p.tgid).unwrap_or(ppid)
+}
+
+fn hold_exit_record(pid: Pid) {
+    EXIT_LOG.lock().for_each_pending(|r| if r.pid == pid && r.is_process { r.hold = true; });
+}
+
+/// Make `pid`'s held exit record reportable; returns its parent tgid.
+fn release_exit_hold(pid: Pid) -> Option<Pid> {
+    let mut parent = None;
+    EXIT_LOG.lock().for_each_pending(|r| if r.pid == pid && r.is_process { r.hold = false; parent = Some(r.parent_tgid); });
+    percpu::pexit_bump();
+    parent
+}
+
 fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool) {
     let acct = exit_acct(rq, pid, is_process);
     let (exit_signal, sid) = rq.find_pid(pid).map_or((17, 0), |t| (t.exit_signal, t.sid));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal });
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false });
     // A parent parked in wait4 on this child: every exit passes through here
     // on its way out of the run queue, so this is the one edge its park can
     // rely on (lock-free; the next tick pays it). The child's SIGCHLD wakes it
@@ -5811,7 +5832,10 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
         // A delayed-zombie leader (its threads still run) is a live child:
         // Linux wait_consider_task reports stop/continue through it.
         let mut unsettled = state != TaskState::Zombie;
-        if state == TaskState::Zombie {
+        // Lane waitreap: a finished zombie whose CPU has not yet freed its stack.
+        let deferred = state == TaskState::Zombie && rq.get(i).map_or(false, |t| t.notice_deferred);
+        if deferred { found_live = true; unsettled = true; }
+        else if state == TaskState::Zombie {
             // `group_settled` walks the run queue: skip it once its answer
             // can no longer change the result (lane playcost3).
             let moot = zombie.is_some() && found_live && !what.stopped && !what.continued;
@@ -5858,7 +5882,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                 if let Some(e) = &log.zombies[i] {
                     if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
                         // Leader recycled, a thread still on its way out.
-                        if !group_settled(&rq, e.pid) { found_live = true; continue; }
+                        if e.hold || !group_settled(&rq, e.pid) { found_live = true; continue; }
                         hit = Some((i, e.pid, e.status, e.acct));
                         break;
                     }
@@ -5877,7 +5901,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                     if entry.consumed || !entry.is_process { continue; }
                     if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
                     if matches(entry.pid, entry.pgid) {
-                        if !group_settled(&rq, entry.pid) { found_live = true; continue; }
+                        if entry.hold || !group_settled(&rq, entry.pid) { found_live = true; continue; }
                         let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
                         if consume {
                             entry.consumed = true;
@@ -8513,6 +8537,9 @@ fn scheduler_run_loop() -> ! {
             let mut recheck: Option<(Pid, Pid, u32, Pid, bool)> = None;
             // (parent tgid, tgid) whose wait/pidfd waiters must look again.
             let mut wake: Option<(Pid, Pid)> = None;
+            // Lane waitreap: (uid, parent tgid) of a finished task whose exit is
+            // reported only once its stack is freed and its Task dropped.
+            let mut reap_deferred: Option<(u32, Pid)> = None;
             let zombie = {
                 let mut rq = RUN_QUEUE.lock();
                 let mut runnable = false;
@@ -8556,7 +8583,7 @@ fn scheduler_run_loop() -> ! {
                             Some((t.pid,
                                   ExitStatus { code: t.exit_code, term_signal: t.term_signal },
                                   t.ppid, t.pgid, t.pid == t.tgid, t.wait_reported,
-                                  t.mm_released, t.uid, t.address_space.is_some(), t.delayed_leader))
+                                  t.mm_released, t.uid, t.address_space.is_some(), t.delayed_leader, t.notice_deferred))
                         } else {
                             None
                         }
@@ -8581,7 +8608,8 @@ fn scheduler_run_loop() -> ! {
                     Some(z) if z.9 && !group_settled(&rq, z.0) => None,
                     z => z,
                 };
-                if let Some((zpid, status, ppid, pgid, is_proc, reported, zdone, zuid, has_as, _zdelayed)) = zinfo {
+                if let Some((zpid, status, ppid, pgid, is_proc, reported, zdone, zuid, has_as, _zdelayed, zdeferred)) = zinfo {
+                    reap_deferred = if zdeferred { Some((zuid, parent_of_exit(&rq, ppid))) } else { None };
                     // Log the exit code BEFORE the slot disappears:
                     // a parent polling wait_pid/wait_try on another CPU must
                     // always find the pid either in the queue or in
@@ -8591,6 +8619,7 @@ fn scheduler_run_loop() -> ! {
                     let is_kthread = rq.get(idx).map_or(false, |t| t.kthread);
                     if !is_kthread {
                         log_exit(&mut rq, zpid, status, parent_tgid, pgid, is_proc, reported);
+                        if zdeferred && is_proc { hold_exit_record(zpid); }
                     }
                     let ztgid = rq.get(idx).map(|t| t.tgid).unwrap_or(zpid);
                     release_quiesce_if_owner(ztgid, zpid);
@@ -8672,7 +8701,19 @@ fn scheduler_run_loop() -> ! {
         clear_comm(t.pid);
                 mm::buddy::free(t.kernel_stack, KERNEL_STACK_ORDER);
                 reap_close_space(&t, zombie_sole);
+                let dtgid = t.tgid;
                 drop(t);
+                if let Some((duid, dparent)) = reap_deferred.take() {
+                    let n = { let rq = RUN_QUEUE.lock(); group_exit_notice(&rq, dtgid, duid) };
+                    let parent = release_exit_hold(dtgid).unwrap_or(dparent);
+                    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
+                    wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
+                    if let Some(n) = n {
+                        if let Some(wq) = workqueue::system() {
+                            let _ = wq.queue_fn(move || send_group_exit_notice(dtgid, n));
+                        }
+                    }
+                }
                 // Lane lateleader: the drop is done. Clear the mark under
                 // RUN_QUEUE, as the settle check reads it there, and look at
                 // the group again: this may have been the member whose
@@ -9470,7 +9511,13 @@ pub fn exit(code: i32) -> ! {
             // The group's last thread after a delayed leader: retire the
             // leader's slot now, logging the process exit under tgid.
             let l = if pid != tgid { reap_delayed_leader(&mut rq, tgid) } else { None };
-            (group_exit_notice(&rq, tgid, uid), l)
+            // Lane waitreap (Linux: the parent is told after the task is
+            // gone): this CPU's dispatch loop reports the process once it has
+            // freed this task's kernel stack. Until then the exit is not
+            // reportable (`notice_deferred`, or the held record).
+            if let Some(t) = rq.find_pid_mut(pid) { t.notice_deferred = true; }
+            if l.is_some() { hold_exit_record(tgid); }
+            (None, l)
         } else { (None, None) }
     };
     // Task context with no pending drop of its own: the leader's space was
