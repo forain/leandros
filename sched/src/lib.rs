@@ -8769,7 +8769,7 @@ fn scheduler_run_loop() -> ! {
                 // Lane waitreap: the task is gone, its stack freed and any
                 // lateleader mark cleared; only now may wait4/SIGCHLD see it.
                 if let Some((dtgid, dn, dparent)) = reap_deferred.take() {
-                    let parent = release_exit_hold(dtgid).unwrap_or(dparent);
+                    let parent = release_exit_hold(dtgid).unwrap_or(dn.map_or(dparent, |n| n.0));
                     wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
                     wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
                     if let Some(mut n) = dn {
@@ -9530,8 +9530,20 @@ pub fn exit(code: i32) -> ! {
             // The notice is built here, while the leader's slot (or its
             // record in the pool) still names the parent: the autoreap/ring
             // records the dispatch loop sees later carry no pending notice.
-            let dn = group_exit_notice(&rq, tgid, uid);
+            // (A delayed leader's `eff_state` reads as live, so its notice
+            // comes from the removed Box below.)
+            let mut dn = if pid == tgid { group_exit_notice(&rq, tgid, uid) } else { None };
             let l = if pid != tgid { reap_delayed_leader(&mut rq, tgid) } else { None };
+            match l.as_ref() {
+                Some(lb) => {
+                    if !lb.wait_reported && lb.ppid != 0 {
+                        dn = Some((parent_of_exit(&rq, lb.ppid),
+                                   ExitStatus { code: lb.exit_code, term_signal: lb.term_signal },
+                                   lb.uid, lb.exit_signal));
+                    }
+                }
+                None => if pid != tgid { dn = group_exit_notice(&rq, tgid, uid); },
+            }
             // Lane waitreap (Linux: the parent is told after the task is
             // gone): this CPU's dispatch loop reports the process once it has
             // freed this task's kernel stack. Until then the exit is not
