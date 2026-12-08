@@ -22,6 +22,7 @@ pub mod pageref;
 pub mod shmem;
 pub mod pagevec;
 pub mod shrink;
+pub mod pendflush;
 pub mod paging;
 pub mod slab;
 pub mod vmm;

@@ -104,6 +104,9 @@ fn kill(v: &Pick) {
 pub fn on_fault_oom() -> bool {
     let back = || !mm::buddy::below_reserve(64);
     if back() { return true; }
+    // I-C4: frames parked behind a TLB shootdown come back before anyone dies.
+    mm::vmm::drain_deferred(true);
+    if back() { return true; }
     let p = PENDING.load(Ordering::Relaxed);
     if p != 0 {
         let now = unsafe { crate::arch_monotonic_ns() };

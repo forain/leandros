@@ -3903,8 +3903,9 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
-            // The shootdown wait happens here, with the AS lock dropped.
-            mm::vmm::drain_deferred_own(root);
+            // tlbdefer: no wait for the acks; frames are freed as they arrive
+            // and a PTE install into the range waits (pendflush, I-C3).
+            mm::vmm::drain_deferred_after_unmap(root);
             irq_window();
             at += n;
         }
@@ -3921,7 +3922,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) {
         if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
     });
     let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
-    mm::vmm::drain_deferred_own(root);
+    mm::vmm::drain_deferred_after_unmap(root);
     if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
 }
 
