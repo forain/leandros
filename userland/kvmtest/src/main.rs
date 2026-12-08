@@ -17,6 +17,13 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 mod blob;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(target_arch = "x86_64")]
+fn phases() -> &'static [(&'static [u8], unsafe fn() -> bool)] { &x86::PHASES }
+#[cfg(not(target_arch = "x86_64"))]
+fn phases() -> &'static [(&'static [u8], unsafe fn() -> bool)] { &PHASES }
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -2344,15 +2351,15 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         code
     };
     let probe = open_kvm();
-    if cfg!(not(target_arch = "aarch64")) || probe < 0 {
-        skip(b"all", if probe < 0 { b"no /dev/kvm" } else { b"not aarch64" });
+    if cfg!(not(any(target_arch = "aarch64", target_arch = "x86_64"))) || probe < 0 {
+        skip(b"all", if probe < 0 { b"no /dev/kvm" } else { b"unsupported architecture" });
         return summary(0);
     }
     close(probe);
     signal(SIGALRM, on_alarm as *const () as usize);
     let all = argc < 2 || cstr_eq(*argv.add(1), b"all");
     let mut ran = false;
-    for (name, f) in PHASES.iter() {
+    for (name, f) in phases().iter() {
         let selected = all || (1..argc as usize).any(|i| cstr_eq(*argv.add(i), name));
         if !selected { continue; }
         ran = true;

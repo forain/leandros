@@ -21,27 +21,6 @@ pub enum FaultErr {
     Bad,
 }
 
-fn dcache_line() -> usize {
-    let ctr: u64;
-    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)); }
-    4usize << ((ctr >> 16) & 0xf)
-}
-
-/// Clean+invalidate a frame to the PoC: a guest with its MMU off reads non-cacheable.
-fn clean_to_poc(pa: usize) {
-    let (va, line) = (mm::phys_to_virt(pa), dcache_line());
-    let mut p = va;
-    while p < va + 4096 {
-        unsafe { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); }
-        p += line;
-    }
-    unsafe { core::arch::asm!("dsb ish", options(nostack)); }
-}
-
-fn sync_icache() {
-    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)); }
-}
-
 impl Vm {
     /// KVM_SET_USER_MEMORY_REGION. No mapping happens here; stage 2 fills lazily.
     pub(super) fn set_memory_region(&self, r: &KvmUserspaceMemoryRegion) -> isize {
@@ -101,17 +80,17 @@ impl Vm {
             let (need_w, need_x) = (write && !perm.write, exec && !perm.exec);
             if !need_w && !need_x { return Ok(()); } // raced with another vCPU
             if !need_w {
-                sync_icache();
+                archm::sync_icache();
                 let mut s2 = self.s2.lock();
                 if s2.protect(page, Perm { read: true, write: perm.write, exec: true }) {
-                    unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
+                    self.tlb_ipa(page);
                 }
                 return Ok(());
             }
             // Dirty logging write-protected a leaf that was writable (Linux: relax the permission of the
             // existing mapping, `kvm_pgtable_stage2_relax_perms`): same pinned frame, no unmap, no re-pin.
             if self.s2.lock().relax_write(page) {
-                unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
+                self.tlb_ipa(page);
                 self.dstats.wp_upgrades.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
@@ -135,12 +114,12 @@ impl Vm {
                     if old == pa as u64 {
                         let np = Perm { read: true, write: operm.write || write, exec: operm.exec || exec };
                         if np != operm && s2.protect(page, np) {
-                            unsafe { arch_aarch64::kvm::tlb::tlbi_ipa(self.vttbr_fenced(), page); }
+                            self.tlb_ipa(page);
                         }
                     }
                     return Some(Ok(()));
                 }
-                clean_to_poc(pa);
+                archm::clean_to_poc(pa);
                 match s2.map(page, pa as u64, Perm { read: true, write, exec }, Attr::Normal) {
                     Ok(()) => Some(Ok(())),
                     Err(S2Err::Exists) => { mm::vmm::unpin_user_page(pa); Some(Ok(())) }
@@ -148,7 +127,7 @@ impl Vm {
                 }
             });
             match done {
-                Some(Some(r)) => { if r.is_ok() && exec { sync_icache(); } return r; }
+                Some(Some(r)) => { if r.is_ok() && exec { archm::sync_icache(); } return r; }
                 _ => {}
             }
             // Absent page (file-backed): fault it in with the AS unlocked, then retry once.

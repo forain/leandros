@@ -25,6 +25,7 @@ mod direct_hhdm;
 mod netwatch;
 mod tryboot;
 mod syscall;
+mod vdso;
 mod bpf;
 mod mem;
 mod firmware;
@@ -1646,6 +1647,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         unsafe { arch_set_sysret(cmdline_knob("x86.sysret").map_or(true, |v| v != "0")); }
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
+    if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
@@ -1674,6 +1676,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         let k = |n: &str| cmdline_knob(n).and_then(parse_num);
         arch_x86_64::cpufreq::configure(k("cpu.pstate"), k("cpu.hwp"), k("cpu.turbo"), k("cpu.perf"), k("cpu.epp"));
         arch_x86_64::cpufreq::set_msrtest(k("cpu.msrtest").unwrap_or(0) != 0);
+        // `svm.probe=0`: skip the AMD SVM probe and per-CPU enable self-test.
+        arch_x86_64::svm::configure(k("svm.probe"));
     }
     if boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "idmap=off")) { sched::ns::set_idmap_off(); }
     if boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "pidns.zaptest=1")) { sched::pidns::set_zaptest(); }
@@ -1686,6 +1690,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         let v = cmdline_knob("apic.x2apic");
         arch_x86_64::apic::set_force_x2apic(v.map_or(false, |v| v != "0"));
         arch_x86_64::apic::set_disable_x2apic(v.map_or(false, |v| v == "0"));
+        arch_x86_64::pvclock::set_allowed(cmdline_knob("pvclock").map_or(true, |v| v != "0"));
         arch_x86_64::timer::set_tscdeadline_allowed(cmdline_knob("timer.tscdeadline").map_or(true, |v| v != "0"));
     }
     // `pan=strict|audit|off` on x86_64 drives SMAP (see the aarch64 knob below):
@@ -2193,6 +2198,9 @@ pub extern "C" fn kernel_fatal_halt() -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     fatal_begin();
+    // A panic inside a guest-entry window must not leave GIF clear / SVME on (STGI + SVME off).
+    #[cfg(target_arch = "x86_64")]
+    arch_x86_64::kvm::svm::emergency_disable();
     // Before the console exists the only way out is the early framebuffer
     // text (boot/src/earlyfb.rs): paint the message there, knob or not. This
     // path allocates nothing and takes no lock it could deadlock on.
@@ -2236,6 +2244,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// CLOCK_REALTIME deadline agree by construction. `clock_settime` and
 /// `settimeofday` can step it later.
 fn time_init() {
+    vdso::init();
     #[cfg(target_arch = "x86_64")]
     let secs = arch_x86_64::rtc::epoch_secs();
     #[cfg(target_arch = "aarch64")]

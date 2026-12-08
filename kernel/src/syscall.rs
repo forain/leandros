@@ -34,7 +34,7 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
-#[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+#[cfg(feature = "drv-kvm")]
 #[path = "kvm/mod.rs"]
 pub(crate) mod kvm_dev;
 use net_server;
@@ -3104,7 +3104,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
 
     // KVM vCPU fd: the kvm_run page (drv-kvm; inert for every other fd).
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if flags & MAP_ANONYMOUS == 0 {
         if let Some(r) = kvm_dev::mmap_vcpu(sched::current_pid(), fd, len, off, flags, prot, virt, place) { return r; }
     }
@@ -4616,7 +4616,7 @@ fn sys_seccomp(op: usize, flags: usize, args: usize) -> isize {
 
 /// Resolution of the clock `sys_clock_gettime` reports, in nanoseconds.
 #[inline]
-fn clock_resolution_ns() -> u64 {
+pub(crate) fn clock_resolution_ns() -> u64 {
     #[cfg(target_arch = "x86_64")]
     { arch_x86_64::timer::resolution_ns() }
     #[cfg(target_arch = "aarch64")]
@@ -7057,6 +7057,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         drop(new_as); return r;
     }
     new_as.stack_top = USER_STACK_TOP;
+    let vdso_base = crate::vdso::map_into(&mut new_as).unwrap_or(0);
 
     // Map the sigreturn trampoline page (read+exec) and fill in the
     // rt_sigreturn stub. Signal delivery points a handler's return address
@@ -7124,7 +7125,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // RSEQ_FEATURE_SIZE + RSEQ_ALIGN + NULL = 20 pairs. ENTRY..EXECFN are
     // mandatory for the dynamic (PT_INTERP) path and harmless standard tags
     // for static binaries.
-    let auxv_words = 20 * 2;
+    let auxv_words = 21 * 2;
     let total_words = ptr_words + auxv_words;
     let total_ptr_bytes = total_words * W;
     // Align string section to 16 bytes.
@@ -7204,6 +7205,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         // rseq(2): glibc sizes and aligns each thread's area from these.
         (27, sched::rseq::RSEQ_FEATURE_SIZE as u64), // AT_RSEQ_FEATURE_SIZE
         (28, sched::rseq::RSEQ_ALIGN as u64),        // AT_RSEQ_ALIGN
+        // AT_SYSINFO_EHDR: the vDSO (0 when disabled; an AT_NULL-equivalent
+        // value that every libc ignores).
+        (33, vdso_base as u64),
         (0,  0),                                    // AT_NULL
     ];
     for &(k, v) in auxv {
@@ -13193,7 +13197,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // gate in drivers::sync_file is open and the fd/flags are ones it handles.
     if let Some(r) = syncfile_ioctl::intercept(pid, fd, cmd, arg) { return r; }
     if let Some(r) = v4l2::intercept(pid, fd, cmd, arg) { return r; }
-    #[cfg(all(feature = "drv-kvm", target_arch = "aarch64"))]
+    #[cfg(feature = "drv-kvm")]
     if let Some(r) = kvm_dev::intercept(pid, fd, cmd, arg) { return r; }
 
     // ── PRIME / dmabuf export+import (intercepted here, not in the DRM server) ──

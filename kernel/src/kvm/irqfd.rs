@@ -37,7 +37,10 @@ fn set_line(vm: &Arc<Vm>, gsi: u32, level: bool) {
 impl Vm {
     pub(super) fn irqfd(self: &Arc<Vm>, pid: u32, a: &KvmIrqfd) -> isize {
         if let Err(e) = pure::check(a) { return -(e as isize); }
+        #[cfg(not(target_arch = "x86_64"))]
         if !self.has_vgic() { return -22; }
+        #[cfg(target_arch = "x86_64")]
+        if !self.arch_irq_enabled() { return -22; }
         let slot = match fd_slot(pid, a.fd) { Ok(s) => s, Err(e) => return e };
         if pure::deassign(a) {
             let removed = self.irqfds.lock().deassign(slot, a.gsi);
@@ -51,8 +54,11 @@ impl Vm {
         } else { None };
         // The intid must exist.
         if a.gsi >= KVM_MAX_IRQ_ROUTES { return -22; }
-        let routed = self.routes.lock().get(a.gsi).is_some();
-        if !routed && self.vgic.lock().as_ref().map_or(true, |g| pure::gsi_to_intid(a.gsi) >= g.nr_irqs) { return -22; }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let routed = self.routes.lock().get(a.gsi).is_some();
+            if !routed && self.vgic.lock().as_ref().map_or(true, |g| pure::gsi_to_intid(a.gsi) >= g.nr_irqs) { return -22; }
+        }
         let e = Irqfd { slot, gsi: a.gsi, resample };
         if let Err(err) = self.irqfds.lock().assign(e) { return -(err as isize); }
         vfs::eventfd_slot_ref(slot);
@@ -87,6 +93,18 @@ fn release(e: Irqfd) {
 /// a non-resample irqfd is an edge (line up then down), a resample one stays up until the EOI.
 fn on_eventfd_write(slot: usize) {
     let vms: Vec<Arc<Vm>> = super::vm::VMS.lock().iter().filter_map(|w| w.upgrade()).collect();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x86: every GSI bound to the eventfd goes through its MSI route (level/edge is the route's data bit 15; the
+        // resample eventfd is signalled when the guest EOIs the vector, `apic::eoi`).
+        for vm in vms {
+            let gsis = { let t = vm.irqfds.lock(); if !t.has_slot(slot) { continue; } t.gsis_for(slot) };
+            vfs::eventfd_slot_drain(slot);
+            for g in gsis { vm.irqfd_fire(g); }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     for vm in vms {
         let hits: Vec<(u32, bool)> = {
             let t = vm.irqfds.lock();

@@ -191,6 +191,7 @@ pub fn chain_text(method: Method) -> &'static str {
 /// # Safety
 /// Ring 0; the machine restarts. Interrupts should already be disabled.
 pub unsafe fn restart(p: Option<&AcpiPower>, method: Method) -> ! {
+    super::kvm::svm::emergency_disable();
     if let Some(p) = p { quiet_acpi_events(p); }
     let first = step_of(method);
     let run = |st: Step| match st {

@@ -1,0 +1,11 @@
+[package]
+name = "vdsotest"
+version.workspace = true
+edition.workspace = true
+build = "../muslrt/build.rs"
+
+[[bin]]
+name = "vdsotest"
+path = "src/main.rs"
+
+[dependencies]
