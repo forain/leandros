@@ -86,7 +86,7 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8
             if taken(st, &v, &base) { return Err(17); } // EEXIST
             fin[..base.len()].copy_from_slice(&base);
         }
-        let Some(sid) = (FIRST_DYN as usize..MAX_STACKS).find(|&i| v[i].is_none()) else { return Err(23) };
+        let Some(sid) = (FIRST_DYN as usize..crate::iface::SHARD_BASE).find(|&i| v[i].is_none()) else { return Err(23) };
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
         let mac = [0x02, 0x00, 0x5e, 0x10, (sid as u8), 0x01];
@@ -246,7 +246,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
     let mut sids: Vec<Sid> = Vec::new();
     {
         let v = VIFS.lock();
-        for i in FIRST_DYN as usize..MAX_STACKS {
+        for i in FIRST_DYN as usize..crate::iface::SHARD_BASE {
             if let Some(x) = v[i].as_ref() { if is_tun_kind(x.kind) && x.admin_up { sids.push(i as Sid); } }
         }
     }
@@ -1041,7 +1041,7 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
         let na = match pick_name(&nss[&ns], &v, name.as_deref().unwrap_or("veth%d").as_bytes(), None) { Ok(n) => n, Err(e) => return e };
         let nb = match pick_name(&nss[&pns], &v, peer.name.as_deref().unwrap_or("veth%d").as_bytes(),
                                  if ns == pns { Some(&na[..name_len(&na)]) } else { None }) { Ok(n) => n, Err(e) => return e };
-        let mut free = (FIRST_DYN as usize..MAX_STACKS).filter(|&i| v[i].is_none());
+        let mut free = (FIRST_DYN as usize..crate::iface::SHARD_BASE).filter(|&i| v[i].is_none());
         let (Some(sa), Some(sb)) = (free.next(), free.next()) else { return 23 };
         let ma = mac.unwrap_or([0x02, 0x00, 0x5e, 0x11, sa as u8, 0x01]);
         let mb = peer.mac.unwrap_or([0x02, 0x00, 0x5e, 0x11, sb as u8, 0x02]);
@@ -1123,7 +1123,7 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
         nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
         if nss[&ns].sids.len() + 1 > ns_sid_cap(ns) { return 23; }
         let nm = match pick_name(&nss[&ns], &v, name.as_deref().unwrap_or("br%d").as_bytes(), None) { Ok(n) => n, Err(e) => return e };
-        let Some(sid) = (FIRST_DYN as usize..MAX_STACKS).find(|&i| v[i].is_none()) else { return 23 };
+        let Some(sid) = (FIRST_DYN as usize..crate::iface::SHARD_BASE).find(|&i| v[i].is_none()) else { return 23 };
         let m = mac.unwrap_or([0x02, 0x00, 0x5e, 0x12, sid as u8, 0x01]);
         let st = nss.get_mut(&ns).unwrap();
         let ifindex = st.next_ifindex;

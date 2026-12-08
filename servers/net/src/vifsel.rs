@@ -7,7 +7,11 @@ use alloc::vec::Vec;
 
 pub(crate) type Sid = u8;
 /// Size of the stack table: lo + the NICs + dynamic per-netns stacks.
-pub(crate) const MAX_STACKS: usize = 64;
+pub(crate) const MAX_STACKS: usize = SHARD_BASE + MAX_SHARDS;
+/// First netns-0 loopback shard sid (`shard`); the dynamic vif stacks end below it.
+pub(crate) const SHARD_BASE: usize = 64;
+/// Most shards (`/proc/sys/net/core/loshard` is clamped to this).
+pub(crate) const MAX_SHARDS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum VifKind { Lo, Tap, Tun, Veth, Bridge }

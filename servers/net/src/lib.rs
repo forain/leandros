@@ -8,6 +8,7 @@ pub mod nftables;
 /// `/dev/netctl` (docs/servers/netctl.md).
 pub mod netctl;
 mod procnet;
+pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
 mod nlsock;
@@ -2967,6 +2968,7 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.loshard") { sched::ns::netctl_set(0, sched::ns::NETCTL_LOSHARD, alloc::format!("{}", v.min(16)).as_bytes()); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.txresv") { TXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.rxresv") { RXRESV_MIN.store(if v == 0 { 0 } else { (v as usize).max(512) }, Ordering::Relaxed); }
@@ -2975,7 +2977,7 @@ fn read_net_knobs() {
 const TCP_RX_BUF_SMALL: usize = 256 * 1024;
 const TCP_TX_BUF_SMALL: usize = 64 * 1024;
 const TCP_BUF_MIN: usize = 64 * 1024;
-const TCP_BIG_SOCKETS: usize = 48;
+pub(crate) const TCP_BIG_SOCKETS: usize = 48;
 /// Initial advertised receive window of the autotuning (Linux starts near 64 KiB too).
 const TCP_RX_WIN_INIT: usize = 64 * 1024;
 
@@ -3015,9 +3017,9 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>) -> tcp::Socket<'static> {
+fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> tcp::Socket<'static> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
-    let (rx, tx) = if ntcp < TCP_BIG_SOCKETS { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
+    let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
     let rxb = alloc_net_buf(rx, TCP_BUF_MIN);
     let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4);
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
@@ -4196,8 +4198,9 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
     // The query hooks run inside the poll and find the stack through a per-CPU slot; keep the
     // task on this CPU for the poll (no lock is released by the _no_resched enable).
-    // Defensive: the stack's spin lock (held by the caller) already prevents preemption; this keeps
-    // the CPU pinned for the per-CPU poll sid when shard polls run without that guarantee.
+    // spin::Mutex does not disable preemption, so the stack lock held by the caller does not pin the
+    // task: this preempt_disable is what keeps it on one CPU for the per-CPU poll sid (it matters
+    // most for shard polls, which run concurrently on several CPUs).
     sched::preempt_disable();
     igmp3::set_poll_sid(sid);
     igmp3::tick(s, dev, sid, timestamp);
@@ -4413,7 +4416,7 @@ pub fn net_daemon() -> ! {
         fwd::drain_in();
         tunbe::poll_all(timestamp, &mut wake_keys, &mut readiness_changed, &mut wake_mask, &mut next_poll);
         // Every other netns's loopback stack, polled the same way.
-        for sid in vif::all_dyn_sids() {
+        for sid in vif::all_dyn_sids().into_iter().chain(shard::built_sids()) {
             let mut st = stack_for(sid);
             if let Some(ref mut s) = *st {
                 if let Some(mut dev) = take_lo_dev(s) {
@@ -4422,6 +4425,7 @@ pub fn net_daemon() -> ! {
                     readiness_changed |= changed;
                     wake_mask |= mask;
                     reap_orphans(s);
+                    if sid as usize >= iface::SHARD_BASE { shard::refresh(sid, &s.socket_set); }
                     if let Some(d) = s.interface.poll_delay(stack_now(), &s.socket_set) {
                         next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
                     }
@@ -4620,7 +4624,7 @@ fn rx_fired(sid: Sid) -> &'static Mutex<pollwake::Fired> {
 
 unsafe fn rxw_clone(p: *const ()) -> core::task::RawWaker { core::task::RawWaker::new(p, &RXW_VTABLE) }
 unsafe fn rxw_wake(p: *const ()) {
-    let (sid, i) = pollwake::dec(p as usize);
+    let Some((sid, i)) = pollwake::dec_checked(p as usize, MAX_STACKS) else { return };
     rx_fired(sid).lock().set(i);
 }
 unsafe fn rxw_drop(_: *const ()) {}
@@ -5293,7 +5297,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             // The oldest completed connection on any stack: the NICs', then
             // loopback. `listen::accept` holds one stack lock at a time and
             // hands the connection over (its queue no longer names it).
-            let order = iface::nic_sids().chain(core::iter::once(LO)).chain(vif::all_dyn_sids());
+            let order = iface::nic_sids().chain(core::iter::once(LO)).chain(listen::shard_sids_of(lid)).chain(vif::all_dyn_sids());
             let Some((from, established)) = order
                 .filter_map(|sid| listen::accept(sid, lid).map(|h| (sid, h)))
                 .next()
@@ -5907,6 +5911,12 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             },
         } };
 
+        // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
+        // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
+        let sid = if sid == LO && cns == 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
+            shard::place(remote_endpoint).unwrap_or(sid)
+        } else { sid };
+
         // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.
         let mut resv = [0u16; MAX_TIME_WAIT];
         let nresv = time_wait_snapshot(&mut resv);
@@ -5981,7 +5991,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack {
             if sock_type == SOCK_STREAM as u8 {
-                let mut socket = new_tcp_socket(&s.socket_set);
+                let mut socket = new_tcp_socket(&s.socket_set, shard::big_cap(sid));
 
                 // A caller-supplied address must never panic the kernel: an
                 // unroutable or malformed endpoint is EINVAL, not unwrap().
@@ -10282,7 +10292,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             // an EPOLLET acceptor (tokio's TcpListener) is woken once per new
             // connection, not on every epoll_wait while one waits.
             let (mut ready, mut seq) = (false, 0u64);
-            for sid in listen::all_sids() {
+            for sid in listen::sids_of(lid) {
                 let (r, q) = listen::ready_seq(sid, lid);
                 ready |= r;
                 seq = seq.wrapping_add(q);

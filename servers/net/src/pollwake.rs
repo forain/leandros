@@ -21,6 +21,14 @@ pub fn dec(p: usize) -> (u8, usize) {
     ((v >> 32) as u8, (v & 0xffff_ffff) as usize)
 }
 
+/// [`dec`] with a range check: a waker word naming a stack at or above `nstacks` is dropped
+/// (a debug build asserts), instead of landing in a clamped neighbour's bitmap.
+pub fn dec_checked(p: usize, nstacks: usize) -> Option<(u8, usize)> {
+    let (sid, i) = dec(p);
+    debug_assert!((sid as usize) < nstacks);
+    if (sid as usize) < nstacks { Some((sid, i)) } else { None }
+}
+
 /// Bit `i`: the `i`-th socket of one stack was handed a datagram or sent one.
 #[derive(Default)]
 pub struct Fired { bits: Vec<u64> }

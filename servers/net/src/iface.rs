@@ -39,7 +39,7 @@ pub(crate) type Sid = u8;
 pub(crate) const LO: Sid = 0;
 /// Size of the stack table: `lo`, one stack per possible netif, then the
 /// dynamic per-netns stacks of `vif` (sids from [`FIRST_DYN`]).
-pub(crate) use crate::vifsel::MAX_STACKS;
+pub(crate) use crate::vifsel::{MAX_STACKS, SHARD_BASE};
 /// First dynamic sid.
 pub(crate) const FIRST_DYN: Sid = 1 + MAX_NETIF as Sid;
 
@@ -237,7 +237,7 @@ pub(crate) fn weak_host_holder(netif: u8, dst: [u8; 4]) -> Option<Sid> {
 
 /// True for the netns-0 loopback stack (and, later, its shards): the stacks that carry only lo traffic.
 #[inline]
-pub(crate) fn is_lo0(sid: Sid) -> bool { sid == LO }
+pub(crate) fn is_lo0(sid: Sid) -> bool { sid == LO || sid as usize >= SHARD_BASE }
 
 /// True when the stack can carry a new flow to `dst` (has an address and
 /// carrier, and `dst` is on-link or it has a default route).

@@ -4602,6 +4602,7 @@ static RAMFS: &[RamEntry] = &[
     // Supplementary-group limit (sched::task::NGROUPS_MAX, asserted below).
     RamEntry { path: b"/proc/sys/kernel/ngroups_max", data: b"32\n" },
     RamEntry { path: b"/proc/sys/net/core/somaxconn", data: b"32768\n" },
+    RamEntry { path: b"/proc/sys/net/core/loshard", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/core/rmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/core/wmem_max", data: b"212992\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_forward", data: b"0\n" },

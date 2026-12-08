@@ -111,6 +111,8 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/nettest" userland/nettest/nettest.c
     # tcpresv: large TCP send/recv via ring reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "$CCT" -O2 -s -Wall -o "${OUT}/tcpresv" userland/tcpresv/tcpresv.c -lpthread
+    # tcpstream: loopback shard checks (lane loshardB); needs /proc/sys/net/core/loshard.
+    "$CCT" -O2 -s -Wall -o "${OUT}/tcpstream" userland/tcpstream/tcpstream.c -lpthread
     # ec2bench: TCP/UDP loopback benchmarks shared with the EC2 perf comparison (lane tcpperf).
     "$CCT" -O2 -s -o "${OUT}/ec2bench" scripts/ec2bench/ec2bench.c -lpthread
     # netlinktest: NETLINK_ROUTE dumps, getifaddrs, if_nameindex, SIOCGIF* (nICEr / Firefox WebRTC ICE gathering).

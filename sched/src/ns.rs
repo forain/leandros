@@ -1233,7 +1233,10 @@ pub fn setns_cgroup(id: NsId) -> isize {
 // ── /proc/sys/net (per network namespace) ────────────────────────────────────
 
 pub struct NetCtl { pub path: &'static str, pub def: u32, pub max: u32, pub pair: bool }
-pub const NETCTL_N: usize = 45;
+pub const NETCTL_N: usize = 46;
+/// Slot of `core/loshard` (netns-0 loopback shard count, 0 = off; lane loshardB).
+pub const NETCTL_LOSHARD: usize = 45;
+pub fn loshard() -> u32 { netctl_get(0, NETCTL_LOSHARD) }
 /// Entries with `pair` own this slot and the next ("lo hi" files); the next has an empty path.
 pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "core/somaxconn", def: 4096, max: 2147483647, pair: false },
@@ -1281,6 +1284,7 @@ pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "ipv6/bindv6only", def: 0, max: 1, pair: false },
     NetCtl { path: "ipv4/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "ipv6/route/mtu_expires", def: 600, max: 2147483, pair: false },
+    NetCtl { path: "core/loshard", def: 0, max: 16, pair: false },
 ];
 const fn netctl_init() -> [[AtomicU32; NETCTL_N]; NS_MAX] {
     let mut out = [const { [const { AtomicU32::new(0) }; NETCTL_N] }; NS_MAX];
