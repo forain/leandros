@@ -5866,6 +5866,7 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
 
     reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/");
     mounts[mount_idx].prefix = "/";
+    if let Some(sv) = fscore::serve::get(mounts[mount_idx].port) { sv.set_prefix("/"); }
     *OLD_ROOT_PREFIX.lock() = Some(put_old_str);
 
     ok_reply()
@@ -15033,7 +15034,7 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
             let port = find_mount_port(mp)?;
             let sv = fscore::serve::get(port)?;
             let rel = sv.ino_path(&FSCORE_HOST, ino, gen).ok()?;
-            let mut p = sv.prefix.as_bytes().to_vec();
+            let mut p = sv.pfx().as_bytes().to_vec();
             while p.len() > 1 && p.last() == Some(&b'/') { p.pop(); }
             if p == b"/" { p.clear(); }
             p.extend_from_slice(&rel);
