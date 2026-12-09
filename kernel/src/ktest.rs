@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 11] = ["ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
+const EXTRA: [&str; 13] = ["kstackguard", "stackoverflow", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -83,6 +83,8 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
     for n in names {
         let t = match n {
             "irqctx" => t_irqctx(),
+            "kstackguard" => t_kstackguard(),
+            "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
             "sync" => t_sync(),
@@ -112,6 +114,58 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
         else { say!("{} FAIL ({} checks failed)", t.name, t.fails); fail += 1; }
     }
     say!("summary: {} pass, {} fail, {} skip; sleep-in-atomic detections {}", pass, fail, skip, irqctx::sleep_violations());
+}
+
+// ── kstackguard / stackoverflow (lane stackguard) ───────────────────────────
+
+/// `ktest=kstackguard`: the stack region is up, a task stack is mapped over
+/// its whole length with nothing mapped just below it or just above its top
+/// (the slot's gap), the boot stack's guard page is gone, and the depths are
+/// printed. Opt-in (not in `all`).
+fn t_kstackguard() -> T {
+    let mut t = T::new("kstackguard");
+    let root = mm::paging::get_kernel_root();
+    t.check(mm::kstack::ready(), "kstack region ready");
+    match mm::kstack::alloc(mm::kstack::Kind::Task) {
+        Some(b) => {
+            let size = mm::kstack::TASK_SIZE;
+            t.check(b % size == 0, "task stack aligned to its size");
+            t.check(mm::paging::leaf_pte(root, b) != 0 && mm::paging::leaf_pte(root, b + size - 8) != 0, "stack mapped");
+            t.check(mm::paging::leaf_pte(root, b - 4096) == 0, "page below the stack unmapped");
+            t.check(mm::paging::leaf_pte(root, b - 128 * 1024) == 0, "slot's lower half unmapped");
+            t.check(unsafe { *(b as *const u64) } == mm::kstack::CANARY, "canary armed");
+            t.check(mm::kstack::describe(b - 8) == Some("task"), "describe() names an overflow below it");
+            mm::kstack::free(b);
+        }
+        None => t.check(false, "alloc a task stack"),
+    }
+    let g = core::ptr::addr_of!(crate::EARLY_STACK) as usize;
+    let boot_guarded = mm::paging::leaf_pte(root, g) == 0;
+    say!("kstackguard: boot stack guard page {}", if boot_guarded { "unmapped" } else { "NOT unmapped (large-page image mapping)" });
+    let mut s = String::new();
+    mm::kstack::render(&mut s);
+    for l in s.lines() { say!("kstackguard: {}", l); }
+    t
+}
+
+#[inline(never)]
+fn so_recurse(depth: usize) -> usize {
+    let mut buf = [0u8; 1024];
+    unsafe { core::ptr::write_volatile(&mut buf[0], depth as u8); }
+    let r = so_recurse(depth + 1);
+    core::hint::black_box(&buf);
+    r + buf[0] as usize
+}
+
+/// `ktest=stackoverflow`: recurse on this kernel thread's stack until it hits
+/// the guard. EXPECTED to end the boot with "[KERN] kernel stack overflow
+/// cpu=N task=P sp=... (task stack guard)". Opt-in, deliberately fatal.
+fn t_stackoverflow() -> T {
+    let mut t = T::new("stackoverflow");
+    say!("stackoverflow: recursing on a {} KiB kernel stack until the guard (the kernel should stop with a stack-overflow report)", sched::KERNEL_STACK_SIZE / 1024);
+    let r = so_recurse(0);
+    t.check(r == usize::MAX, "returned from unbounded recursion (guard did not fire)");
+    t
 }
 
 // ── elcheck (kvm-vhe) ───────────────────────────────────────────────────────

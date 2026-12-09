@@ -668,6 +668,7 @@ unsafe fn kexec_mailbox_post(mpidr: u64, entry: u64, context: u64) -> bool {
 /// Must be called after the buddy allocator and GIC distributor are ready.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn smp_init(mpidrs: &[u64], overflow: usize) {
+    mm::kstack::init(); // AP stacks come from the guarded region
     use super::paging::PageDescFlags;
 
     // The BSP is index 0 (its key already maps to 0).
@@ -738,18 +739,17 @@ pub unsafe fn smp_init(mpidrs: &[u64], overflow: usize) {
     for &mpidr in mpidrs {
         if next >= MAX_CPUS { break; }
 
-        // Allocate and zero a 64 KiB kernel stack.
-        let Some(stack_phys) = mm::buddy::alloc(4) else {
+        // Allocate and zero a 256 KiB kernel stack with nothing mapped below
+        // it (`mm::kstack`; the boot CPU's 64 KiB overflowed, lane cmdlinegarb).
+        let Some(stack_virt) = mm::kstack::alloc_cpu() else {
             log("[SMP] out of memory for AP stacks\n");
             break;
         };
-        let stack_virt = mm::phys_to_virt(stack_phys);
-        (stack_virt as *mut u8).write_bytes(0, mm::buddy::PAGE_SIZE * 16);
 
         // Store the *virtual* stack top: the AP loads SP only after the MMU
         // is on, where the HHDM mapping is guaranteed.
         let slot = next - 1;
-        ap_stack_table[slot] = (stack_virt + mm::buddy::PAGE_SIZE * 16) as u64;
+        ap_stack_table[slot] = (stack_virt + mm::kstack::CPU_SIZE) as u64;
         // Its index must resolve before it runs any Rust.
         let prev_key = assign(next, mpidr);
         let before = ACTIVE_CPUS.load(Ordering::Acquire);
@@ -785,7 +785,7 @@ pub unsafe fn smp_init(mpidrs: &[u64], overflow: usize) {
             // -7=NOT_PRESENT. The CPU will not run our stub: give its index
             // and stack back. (ALREADY_ON means something else owns it.)
             unassign(next, prev_key);
-            mm::buddy::free(stack_phys, 4);
+            mm::kstack::free_cpu(stack_virt);
             ap_stack_table[slot] = 0;
             failed += 1;
             continue;

@@ -92,15 +92,40 @@ pub const BUILD_TAG: &str = match option_env!("LEANDROS_KERNEL_TAG") {
 /// whatever else sits there. Keep it in step with the two entry stubs
 /// (`entry_aarch64.s`, `entry_x86_64.s`: size added to the symbol).
 pub const EARLY_STACK_SIZE: usize = 0x40000;
+/// One page below the stack that `early_stack_guard_install` unmaps. The
+/// whole block is `EARLY_STACK_TOTAL` bytes and the entry stubs start `sp` at
+/// its end (0x41000, in `entry_aarch64.s` / `entry_x86_64.s` and in the
+/// aarch64 vector stubs' guard test).
+pub const EARLY_STACK_GUARD: usize = 0x1000;
+pub const EARLY_STACK_TOTAL: usize = EARLY_STACK_SIZE + EARLY_STACK_GUARD;
 #[no_mangle]
-pub static mut EARLY_STACK: PageAligned<0x40000> = PageAligned([0u8; 0x40000]);
+pub static mut EARLY_STACK: PageAligned<0x41000> = PageAligned([0u8; 0x41000]);
+
+/// Lowest usable byte of the boot stack (just above the guard page).
+#[inline]
+fn early_stack_lo() -> usize { core::ptr::addr_of!(EARLY_STACK) as usize + EARLY_STACK_GUARD }
+
+/// Unmap the guard page below the boot stack, so that an overflow faults
+/// instead of running into the statics laid out before it. Needs the kernel
+/// image mapped with 4 KiB pages at this spot (Limine does; a large-page
+/// direct-boot image does not, and is reported as unguarded). BSP only, before
+/// any other CPU is up.
+pub fn early_stack_guard_install() {
+    let g = core::ptr::addr_of!(EARLY_STACK) as usize;
+    if mm::paging::unmap_image_guard(g) {
+        mm::kstack::set_early_guard(g, EARLY_STACK_GUARD);
+        serial_print_str("[KERN] boot CPU stack guard page installed\n");
+    } else {
+        serial_print_str("[KERN] boot CPU stack guard page NOT installed (image not mapped with 4 KiB pages)\n");
+    }
+}
 
 /// Fill the unused part of `EARLY_STACK` with a pattern (first thing in
 /// `kernel_main`), so `early_stack_report` can say how deep the boot CPU's
 /// stack ever went.
 fn early_stack_paint() {
     const PAT: u8 = 0xA5;
-    let base = core::ptr::addr_of_mut!(EARLY_STACK) as usize;
+    let base = early_stack_lo();
     let probe = 0u8;
     let sp = core::ptr::addr_of!(probe) as usize;
     if sp <= base || sp > base + EARLY_STACK_SIZE { return; } // not on it (kexec/other entry)
@@ -109,11 +134,33 @@ fn early_stack_paint() {
     while a < end { unsafe { core::ptr::write_volatile(a as *mut u8, PAT); } a += 1; }
 }
 
+/// Bytes of the boot stack ever used (the paint is gone below that).
+pub fn early_stack_depth() -> usize {
+    let base = early_stack_lo();
+    let mut a = base;
+    while a < base + EARLY_STACK_SIZE && unsafe { core::ptr::read_volatile(a as *const u8) } == 0xA5 { a += 1; }
+    base + EARLY_STACK_SIZE - a
+}
+
+/// Extra lines of `/proc/kstackstat`: the boot CPU's static stack and (x86_64) the IST stacks.
+fn kstack_extra_render(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let _ = writeln!(out, "boot_stack_size {}", EARLY_STACK_SIZE);
+    let _ = writeln!(out, "boot_stack_max_depth {}", early_stack_depth());
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (d, n, m) = arch_x86_64::gdt::ist_max_depths();
+        let _ = writeln!(out, "ist_df_max_depth {}", d);
+        let _ = writeln!(out, "ist_nmi_max_depth {}", n);
+        let _ = writeln!(out, "ist_mc_max_depth {}", m);
+    }
+}
+
 /// Log the boot CPU stack's high-water mark once the scheduler is about to
 /// start; a warning at more than half of it, so a regrowth is seen long before
-/// it reaches the statics below the stack again.
+/// it reaches the guard again.
 pub fn early_stack_report() {
-    let base = core::ptr::addr_of!(EARLY_STACK) as usize;
+    let base = early_stack_lo();
     let mut a = base;
     // The lowest byte that is no longer the paint is the deepest use.
     while a < base + EARLY_STACK_SIZE && unsafe { core::ptr::read_volatile(a as *const u8) } == 0xA5 { a += 1; }
@@ -2189,6 +2236,15 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
 fn kfacil_init(hhdm_offset: u64) {
     if !mm::kva::init() {
         serial_print_str("[KVA] could not create the ioremap/vmap window\n");
+    } else {
+        mm::kstack::init();
+        mm::kstack::set_extra_render(kstack_extra_render);
+    }
+    early_stack_guard_install();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = arch_x86_64::gdt::install_ist_guards();
+        serial_print_str(&alloc::format!("[KERN] IST stack guard pages installed: {}\n", n));
     }
     kmod::init();
     mm::atomic_pool::set_irq_query(sched::irqctx::in_interrupt);

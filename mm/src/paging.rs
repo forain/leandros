@@ -73,6 +73,7 @@ extern "C" {
     /// Arch-provided: raw leaf PTE for `va` in the tables rooted at `root`,
     /// or 0 when any level is absent. A block/huge leaf is returned as is.
     fn arch_leaf_pte(root: usize, va: usize) -> u64;
+    fn arch_unmap_guard_page(root: usize, va: usize) -> bool;
     /// Arch-provided: free every intermediate page-table node below the user
     /// root `page_table_root` (not the root itself, never the kernel's shared
     /// nodes). Returns the number of 4 KiB table pages released.
@@ -134,6 +135,12 @@ pub unsafe fn map_page(
 /// Unmap a virtual page and flush the TLB entry on the current CPU.
 pub unsafe fn unmap_page(page_table_root: usize, virt: usize) {
     arch_unmap_page(page_table_root, virt);
+}
+
+/// Punch a stack guard page out of the kernel image's mapping (the page must
+/// be 4 KiB-mapped; false if it is inside a large page or unmapped already).
+pub fn unmap_image_guard(va: usize) -> bool {
+    unsafe { arch_unmap_guard_page(arch_get_kernel_root(), va) }
 }
 
 /// Raw leaf PTE for `va` (0 if unmapped). For diagnostics and self-tests.

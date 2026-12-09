@@ -9426,7 +9426,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
-                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
+                                     b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
@@ -10478,6 +10478,13 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if lookup_path == b"/proc/lockstat" {
             match gen_lockstat() {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/kstackstat" {
+            let mut s = alloc::string::String::new();
+            mm::kstack::render(&mut s);
+            match proc_snapshot(b"/tmp/.kstackstat", s.as_bytes(), false) {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }

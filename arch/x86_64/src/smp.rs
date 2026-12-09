@@ -598,6 +598,7 @@ pub unsafe extern "C" fn sched_ap_entry() -> ! {
 /// 0x7000–0x7FFF must be free for the trampoline.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn smp_init() {
+    mm::kstack::init(); // AP stacks come from the guarded region
     let cands = cpus::candidates();
     if cands.is_empty() {
         cpus::log("[SMP] 1 CPU online (no APs enumerated)\n");
@@ -670,13 +671,14 @@ pub unsafe fn smp_init() {
         // Per-AP kernel stack (64 KiB), stored as an HHDM *virtual* address:
         // the AP loads RSP only after paging is on with the kernel CR3, where
         // the HHDM is guaranteed but a physical identity map is not.
-        let Some(stack) = buddy::alloc(4) else {
+        // 256 KiB with nothing mapped below it (`mm::kstack`): the boot CPU's
+        // 64 KiB overflowed in practice (lane cmdlinegarb), and an AP runs the
+        // same scheduler loop and IRQs on its stack.
+        let Some(stack_virt) = mm::kstack::alloc_cpu() else {
             cpus::log("[SMP] out of memory for AP stacks\n");
             break;
         };
-        let stack_virt = mm::phys_to_virt(stack);
-        (stack_virt as *mut u8).write_bytes(0, buddy::PAGE_SIZE * 16);
-        write64(AP_STACK_OFF, (stack_virt + buddy::PAGE_SIZE * 16) as u64);
+        write64(AP_STACK_OFF, (stack_virt + mm::kstack::CPU_SIZE) as u64);
 
         cpus::assign(next, id);
         let before = ACTIVE_CPUS.load(Ordering::Acquire);
@@ -698,7 +700,7 @@ pub unsafe fn smp_init() {
             cpus::log_dec(id as u64);
             cpus::log(" did not start; skipped\n");
             cpus::unassign(next);
-            buddy::free(stack, 4);
+            mm::kstack::free_cpu(stack_virt);
             failed += 1;
             continue;
         }

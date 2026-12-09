@@ -209,20 +209,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
 
         // ── Step 1: allocate child kernel stack ───────────────────────────────
-        let stack_pages = super::KERNEL_STACK_ORDER;
-        let stack_base_phys = match mm::buddy::alloc(stack_pages) {
+        let stack_base_virt = match super::alloc_kstack() {
             Some(a) => a,
             None    => return -12, // ENOMEM
         };
         let stack_size = super::KERNEL_STACK_SIZE;
-        let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
-        super::arm_kernel_stack(stack_base_phys);
 
         // ── Step 2: allocate child page-table root ────────────────────────────
         let child_pt = unsafe { super::arch_alloc_page_table_root() };
         if child_pt == 0 {
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -12;
         }
 
@@ -249,7 +245,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 Some(leader) => {
                     if leader.address_space.is_none() {
                         drop(rq);
-                        mm::buddy::free(stack_base_phys, stack_pages);
+                        super::free_kstack(stack_base_virt);
                         mm::buddy::free(child_pt, 0);
                         return -38; // kernel task → can't fork
                     }
@@ -257,7 +253,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 }
                 None => {
                     drop(rq);
-                    mm::buddy::free(stack_base_phys, stack_pages);
+                    super::free_kstack(stack_base_virt);
                     mm::buddy::free(child_pt, 0);
                     return -3; // ESRCH
                 }
@@ -273,7 +269,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 Some(p) => p,
                 None => {
                     if quiesced { super::unquiesce_thread_group(); }
-                    mm::buddy::free(stack_base_phys, stack_pages);
+                    super::free_kstack(stack_base_virt);
                     mm::buddy::free(child_pt, 0);
                     return -3; // ESRCH — task vanished since the check above
                 }
@@ -322,13 +318,13 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             if root == 0 {
                 unsafe { super::unlock_address_space(as_raw_ptr); }
                 if quiesced { super::unquiesce_thread_group(); }
-                mm::buddy::free(stack_base_phys, stack_pages);
+                super::free_kstack(stack_base_virt);
                 return -12;
             }
         };
         if vanished {
             if quiesced { super::unquiesce_thread_group(); }
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         unsafe { super::unlock_address_space(as_raw_ptr); }
@@ -347,7 +343,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 // in a later `buddy::free` on a large guest, where the OOM
                 // rollback path actually runs. Only the kernel stack, which
                 // no AddressSpace owns, is freed here.
-                mm::buddy::free(stack_base_phys, stack_pages);
+                super::free_kstack(stack_base_virt);
                 return -12;
             }
         };
@@ -442,7 +438,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             } else {
                 // `child_as` owns `child_pt` and is dropped on this return,
                 // which frees it; an explicit free here would double it.
-                mm::buddy::free(stack_base_phys, stack_pages);
+                super::free_kstack(stack_base_virt);
                 return -3;
             }
         };
@@ -481,7 +477,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let child_pid = opts.set_tid.unwrap_or_else(super::alloc_pid);
 
         let mut child = task::Task::new_kernel(
-            child_pid, 0, stack_base_phys, stack_size, child_pt,
+            child_pid, 0, stack_base_virt, stack_size, child_pt,
         );
         child.ctx           = child_ctx;
         child.tls_base      = tls_base;
@@ -579,7 +575,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
             drop(child);
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -4; // EINTR: the caller never returns to user space
         }
         if super::admit_locked(&rq, true) != 0 {
@@ -589,7 +585,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             drop(rq);
             drop(child);
             report_task_table_full();
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
         // Re-check under the RUN_QUEUE hold: zap sets pid_dead before it takes
@@ -597,7 +593,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         if pidns_target != 0 && crate::ns::pid_dead_in_chain(pidns_target) {
             drop(rq);
             drop(child);
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
         crate::pidns::claim_init(pidns_target, child_pid);
@@ -609,7 +605,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             // drops the child's address-space Arc and frees `child_pt`. The
             // kernel stack is not owned by the Task (the reaper frees it
             // explicitly), so it — and only it — is freed here.
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
         drop(rq);
@@ -707,15 +703,11 @@ pub fn clone_thread(
         if adm != 0 { if adm != -12 { report_limit_hit(); } return adm; }
 
         // ── Allocate child kernel stack ───────────────────────────────────────
-        let stack_pages = super::KERNEL_STACK_ORDER;
-        let stack_base_phys = match mm::buddy::alloc(stack_pages) {
+        let stack_base_virt = match super::alloc_kstack() {
             Some(a) => a,
-            None    => return -12,
+            None    => return -12, 
         };
         let stack_size = super::KERNEL_STACK_SIZE;
-        let stack_base_virt = mm::phys_to_virt(stack_base_phys);
-        unsafe { (stack_base_virt as *mut u8).write_bytes(0, stack_size); }
-        super::arm_kernel_stack(stack_base_phys);
 
         // ── Copy parent's UserFrame to top of child kernel stack ──────────────
         // Round up to keep the child's kernel SP 16-byte aligned — see the
@@ -833,7 +825,7 @@ pub fn clone_thread(
                      (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
                 }
                 None => {
-                    mm::buddy::free(stack_base_phys, stack_pages);
+                    super::free_kstack(stack_base_virt);
                     return -3; // ESRCH
                 }
             }
@@ -858,7 +850,7 @@ pub fn clone_thread(
 
         // ── Build and enqueue child task ──────────────────────────────────────
         let mut child = task::Task::new_kernel(
-            child_pid, 0, stack_base_phys, stack_size, page_table,
+            child_pid, 0, stack_base_virt, stack_size, page_table,
         );
         child.ctx        = child_ctx;
         child.tls_base   = child_tls;
@@ -959,14 +951,14 @@ pub fn clone_thread(
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
             drop(child);
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -4; // EINTR: the caller never returns to user space
         }
         if super::admit_locked(&rq, flags & CLONE_THREAD == 0) != 0 {
             drop(rq);
             drop(child);
             report_task_table_full();
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
         // Re-check under the RUN_QUEUE hold: zap sets pid_dead before it takes
@@ -974,7 +966,7 @@ pub fn clone_thread(
         if pidns_target != 0 && crate::ns::pid_dead_in_chain(pidns_target) {
             drop(rq);
             drop(child);
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
         crate::pidns::claim_init(pidns_target, child_pid);
@@ -982,7 +974,7 @@ pub fn clone_thread(
             if pidns_target != 0 { crate::ns::set_pid_dead(pidns_target); }
             drop(rq);
             report_task_table_full();
-            mm::buddy::free(stack_base_phys, stack_pages);
+            super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
         drop(rq);

@@ -820,6 +820,30 @@ pub fn serror_checkpoint() -> Option<u64> {
     }
 }
 
+/// Kernel stack overflow, from `stack_guard_check` in exception_asm.s: runs on
+/// the private `ovf_stack`, reports, halts. `sp` is the overflowed pointer.
+#[no_mangle]
+unsafe extern "C" fn exc_stack_overflow(sp: u64, elr: u64, esr: u64, far: u64) -> ! {
+    extern "C" { fn print_number(n: u32); fn kernel_fatal_halt() -> !; }
+    let kind = mm::kstack::describe((sp as usize).wrapping_sub(288)).unwrap_or("?");
+    serial_print_str("\n[KERN] kernel stack overflow cpu=");
+    print_number(crate::smp::arch_cpu_id() as u32);
+    serial_print_str(" task=");
+    print_number(sched::current_pid() as u32);
+    serial_print_str(" sp=");
+    print_hex(sp as usize);
+    serial_print_str(" elr=");
+    print_hex(elr as usize);
+    serial_print_str(" esr=");
+    print_hex(esr as usize);
+    serial_print_str(" far=");
+    print_hex(far as usize);
+    serial_print_str(" (");
+    serial_print_str(kind);
+    serial_print_str(" stack guard)\n");
+    kernel_fatal_halt()
+}
+
 #[no_mangle]
 unsafe extern "C" fn exc_unexpected_handler(esr: u64, elr: u64) {
     serial_print_str("\n[EXC] Unexpected Exception! ESR=");

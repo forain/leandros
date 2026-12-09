@@ -1,0 +1,382 @@
+//! Guarded kernel stacks (lane stackguard).
+//!
+//! Task and AP kernel stacks used to be buddy blocks reached through the HHDM:
+//! the frames under a stack belong to other allocations, so a stack that
+//! outgrew itself overwrote them without faulting (TODO item 15; the boot
+//! CPU's 64 KiB `EARLY_STACK` did the same into `BOOT_CMDLINE`, 2026-12-08).
+//! Now every such stack lives in its own slot of a dedicated virtual region
+//! (the top 16 GiB of the KVA window, 4 KiB PTEs over the same buddy block),
+//! with nothing mapped below it:
+//!
+//! ```text
+//!  slot (512 KiB, 512 KiB-aligned)
+//!  +------------------------------+------------------------------------+
+//!  | 256 KiB never mapped (guard) | stack: Task 128 KiB | (128 KiB gap)  |
+//!  |                              |        Cpu  256 KiB                  |
+//!  +------------------------------+------------------------------------+
+//! ```
+//!
+//! * a task stack is `[slot + 256K, slot + 384K)`, a CPU (boot/AP) stack
+//!   `[slot + 256K, slot + 512K)`: both keep the natural alignment of their
+//!   size (`sched::check_kernel_stack` masks `sp`), and an overflow of either
+//!   leaves bit 18 of `sp` clear -- which is all the aarch64 vector stubs test
+//!   before they push a frame (see `exception_asm.s`);
+//! * x86_64: the overflow `#PF` cannot push its frame, so it escalates to
+//!   `#DF` on its IST stack, whose report calls [`classify`].
+//!
+//! Mapping cost is paid at allocation only: freed stacks go to a small cache
+//! of still-mapped slots (LIFO, 64 entries); when it fills, half of it is
+//! unmapped with ONE TLB broadcast. A slot whose flush was not acknowledged
+//! by every CPU is never reused (same rule as `kva`).
+//!
+//! The stack is zeroed at allocation, so the lowest non-zero word of a dead
+//! stack is its high-water mark: [`free`] probes it (512 B steps) and keeps
+//! the maximum per kind for `/proc/kstackstat`.
+
+use core::sync::atomic::{AtomicUsize, Ordering::*};
+use spin::Mutex;
+use crate::paging::PageFlags;
+use crate::kva::{KVA_BASE, KVA_SIZE, KSTACK_RESERVE};
+
+const PAGE: usize = 4096;
+pub const BASE: usize = KVA_BASE + KVA_SIZE - KSTACK_RESERVE;
+pub const REGION: usize = KSTACK_RESERVE;
+pub const SLOT: usize = 512 << 10;
+pub const SLOT_HALF: usize = SLOT / 2;
+pub const MAX_SLOTS: usize = REGION / SLOT;
+pub const TASK_SIZE: usize = 128 << 10;
+pub const CPU_SIZE: usize = 256 << 10;
+const CACHE_CAP: usize = 64;
+const EVICT: usize = CACHE_CAP / 2;
+const PROBE_STEP_WORDS: usize = 64; // 512 B
+/// Same value `sched` has always stamped at the lowest word of a task stack.
+pub const CANARY: u64 = 0x5354_4143_4B5F_4F4B; // "STACK_OK"
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Kind { Task = 0, Cpu = 1 }
+
+impl Kind {
+    pub const fn size(self) -> usize { match self { Kind::Task => TASK_SIZE, Kind::Cpu => CPU_SIZE } }
+    const fn order(self) -> usize { match self { Kind::Task => 5, Kind::Cpu => 6 } }
+    pub const fn name(self) -> &'static str { match self { Kind::Task => "task", Kind::Cpu => "cpu" } }
+}
+
+struct State {
+    ready: bool,
+    next: usize,
+    nfree: usize,
+    ncache: usize,
+    free: [u16; MAX_SLOTS],
+    cache: [u16; CACHE_CAP],
+    phys: [usize; MAX_SLOTS],
+    kind: [u8; MAX_SLOTS],
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    ready: false, next: 0, nfree: 0, ncache: 0,
+    free: [0; MAX_SLOTS], cache: [0; CACHE_CAP], phys: [0; MAX_SLOTS], kind: [0; MAX_SLOTS],
+});
+
+/// Deepest use seen on a freed stack, per kind (bytes).
+static MAX_DEPTH: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static ALLOCS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static FREES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static EVICTIONS: AtomicUsize = AtomicUsize::new(0);
+static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Lowest address of the stack in slot `idx`.
+#[inline]
+fn stack_base(idx: usize) -> usize { BASE + idx * SLOT + SLOT_HALF }
+
+/// Enable the allocator. Needs `kva::init` done (the window's top-level
+/// table entry exists in the kernel root, so every address space shares it).
+pub fn init() {
+    if STATE.lock().ready { return; }
+    // Make sure the region's top-level table entry exists in the kernel root
+    // (x86_64 copies the kernel half into every new user PML4; the same slot
+    // as the KVA window, `kva::init` does the same probe).
+    let root = crate::paging::get_kernel_root();
+    let probe = match crate::buddy::alloc(0) { Some(p) => p, None => return };
+    let ok = unsafe { crate::paging::map_page(root, BASE, probe, PageFlags::PRESENT | PageFlags::WRITABLE) };
+    if ok {
+        unsafe { crate::paging::unmap_page(root, BASE); }
+        crate::paging::tlb_flush_local_page(BASE);
+    }
+    crate::buddy::free(probe, 0);
+    if ok { STATE.lock().ready = true; }
+}
+
+pub fn ready() -> bool { STATE.lock().ready }
+
+/// True if `va` is inside the stack region.
+#[inline]
+pub fn in_region(va: usize) -> bool { va >= BASE && va < BASE + REGION }
+
+fn flush_range(va: usize, pages: usize) {
+    #[cfg(target_arch = "x86_64")]
+    { let _ = (va, pages); crate::paging::tlb_shootdown_all(); }
+    #[cfg(not(target_arch = "x86_64"))]
+    { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); }
+}
+
+fn map_slot(idx: usize, phys: usize, kind: Kind) -> bool {
+    let root = crate::paging::get_kernel_root();
+    let va = stack_base(idx);
+    let pages = kind.size() / PAGE;
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
+    for i in 0..pages {
+        if !unsafe { crate::paging::map_page(root, va + i * PAGE, phys + i * PAGE, flags) } {
+            for j in 0..i { unsafe { crate::paging::unmap_page(root, va + j * PAGE); } }
+            return false;
+        }
+    }
+    true
+}
+
+fn unmap_slot(idx: usize, kind: Kind) {
+    let root = crate::paging::get_kernel_root();
+    let va = stack_base(idx);
+    for i in 0..kind.size() / PAGE { unsafe { crate::paging::unmap_page(root, va + i * PAGE); } }
+}
+
+/// Bytes of a (zeroed-at-allocation) stack that were ever written, from the
+/// top: the lowest non-zero word found probing every 512 B above the canary.
+fn depth_of(base: usize, size: usize) -> usize {
+    let p = base as *const u64;
+    let words = size / 8;
+    let mut i = PROBE_STEP_WORDS;
+    while i < words {
+        if unsafe { core::ptr::read_volatile(p.add(i)) } != 0 { return size - i * 8; }
+        i += PROBE_STEP_WORDS;
+    }
+    0
+}
+
+/// Allocate a guarded, zeroed stack of `kind` with the canary armed. Returns
+/// the lowest address (the top is `+ kind.size()`), or `None` when the region
+/// is not up yet, out of slots, or out of memory (callers then fall back to a
+/// plain buddy stack).
+pub fn alloc(kind: Kind) -> Option<usize> {
+    let mut mapped = None;
+    let idx;
+    {
+        let mut st = STATE.lock();
+        if !st.ready { return None; }
+        let mut hit = None;
+        for i in (0..st.ncache).rev() {
+            if st.kind[st.cache[i] as usize] == kind as u8 { hit = Some(i); break; }
+        }
+        if let Some(i) = hit {
+            idx = st.cache[i] as usize;
+            let last = st.ncache - 1;
+            st.cache[i] = st.cache[last];
+            st.ncache = last;
+            mapped = Some(());
+        } else if st.nfree > 0 {
+            st.nfree -= 1;
+            idx = st.free[st.nfree] as usize;
+        } else if st.next < MAX_SLOTS {
+            idx = st.next;
+            st.next += 1;
+        } else {
+            return None;
+        }
+    }
+    if mapped.is_none() {
+        let phys = match crate::buddy::alloc(kind.order()) {
+            Some(p) => p,
+            None => { give_back_idx(idx); return None; }
+        };
+        if !map_slot(idx, phys, kind) {
+            crate::buddy::free(phys, kind.order());
+            give_back_idx(idx);
+            return None;
+        }
+        let mut st = STATE.lock();
+        st.phys[idx] = phys;
+        st.kind[idx] = kind as u8;
+    }
+    let base = stack_base(idx);
+    unsafe {
+        (base as *mut u8).write_bytes(0, kind.size());
+        (base as *mut u64).write(CANARY);
+    }
+    ALLOCS[kind as usize].fetch_add(1, Relaxed);
+    Some(base)
+}
+
+fn give_back_idx(idx: usize) {
+    let mut st = STATE.lock();
+    let n = st.nfree;
+    st.free[n] = idx as u16;
+    st.nfree = n + 1;
+}
+
+/// Release the stack that [`alloc`] returned `base` for. Never unmaps on the
+/// fast path: the slot goes to the cache of mapped stacks.
+pub fn free(base: usize) -> bool {
+    if !in_region(base) || (base - BASE) % SLOT != SLOT_HALF { return false; }
+    let idx = (base - BASE) / SLOT;
+    let kind;
+    {
+        let st = STATE.lock();
+        if st.phys[idx] == 0 { return true; } // double free: ignore (never a buddy address)
+        kind = if st.kind[idx] == Kind::Cpu as u8 { Kind::Cpu } else { Kind::Task };
+    }
+    let d = depth_of(base, kind.size());
+    MAX_DEPTH[kind as usize].fetch_max(d, Relaxed);
+    FREES[kind as usize].fetch_add(1, Relaxed);
+
+    let mut evict = [0u16; EVICT];
+    let mut n_ev = 0usize;
+    {
+        let mut st = STATE.lock();
+        let c = st.ncache;
+        st.cache[c] = idx as u16;
+        st.ncache = c + 1;
+        if st.ncache >= CACHE_CAP {
+            // Evict the oldest half (bottom of the LIFO).
+            for i in 0..EVICT { evict[i] = st.cache[i]; }
+            for i in EVICT..CACHE_CAP { st.cache[i - EVICT] = st.cache[i]; }
+            st.ncache = CACHE_CAP - EVICT;
+            n_ev = EVICT;
+        }
+    }
+    if n_ev != 0 { evict_batch(&evict[..n_ev]); }
+    true
+}
+
+fn evict_batch(idxs: &[u16]) {
+    let mut phys = [(0usize, 0usize); EVICT];
+    {
+        let mut st = STATE.lock();
+        for (k, &i) in idxs.iter().enumerate() {
+            let i = i as usize;
+            phys[k] = (st.phys[i], st.kind[i] as usize);
+            st.phys[i] = 0;
+        }
+    }
+    let to0 = crate::paging::tlbstat::TIMEOUTS.load(Relaxed);
+    for (k, &i) in idxs.iter().enumerate() {
+        let kind = if phys[k].1 == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
+        unmap_slot(i as usize, kind);
+        flush_range(stack_base(i as usize), kind.size() / PAGE);
+    }
+    let acked = crate::paging::tlbstat::TIMEOUTS.load(Relaxed) == to0;
+    EVICTIONS.fetch_add(idxs.len(), Relaxed);
+    for (k, &i) in idxs.iter().enumerate() {
+        crate::buddy::free(phys[k].0, if phys[k].1 == Kind::Cpu as usize { Kind::Cpu.order() } else { Kind::Task.order() });
+        if acked { give_back_idx(i as usize); } else { LEAKED_SLOTS.fetch_add(1, Relaxed); }
+    }
+}
+
+/// A boot/AP CPU stack of [`CPU_SIZE`]: guarded if the region is up, else a
+/// plain buddy block (zeroed, canary armed). Returns the lowest address.
+pub fn alloc_cpu() -> Option<usize> {
+    if let Some(b) = alloc(Kind::Cpu) { return Some(b); }
+    let phys = crate::buddy::alloc(Kind::Cpu.order())?;
+    let va = crate::phys_to_virt(phys);
+    unsafe { (va as *mut u8).write_bytes(0, CPU_SIZE); (va as *mut u64).write(CANARY); }
+    note_fallback();
+    Some(va)
+}
+
+/// Release a stack from [`alloc_cpu`].
+pub fn free_cpu(base: usize) {
+    if free(base) { return; }
+    crate::buddy::free(crate::virt_to_phys(base), Kind::Cpu.order());
+}
+
+static EARLY_GUARD_LO: AtomicUsize = AtomicUsize::new(0);
+static EARLY_GUARD_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the unmapped guard page below the boot CPU's static stack, so
+/// [`describe`] can name it.
+pub fn set_early_guard(lo: usize, len: usize) {
+    EARLY_GUARD_LEN.store(len, Relaxed);
+    EARLY_GUARD_LO.store(lo, Relaxed);
+}
+
+/// Name the guard `sp` ran into, for the overflow report: `"task"`/`"cpu"`
+/// (a slot of the stack region) or `"boot"` (the boot CPU's static stack).
+/// The check is deliberately generous (a whole slot's lower half, or 64 KiB
+/// around the boot guard), `sp` is already known to be wrong.
+pub fn describe(sp: usize) -> Option<&'static str> {
+    if let Some(i) = classify(sp) {
+        // try_lock: this runs from a fatal handler that may have interrupted a holder.
+        return Some(match STATE.try_lock() {
+            Some(st) if st.kind[i] == Kind::Cpu as u8 => "cpu",
+            _ => "task",
+        });
+    }
+    let lo = EARLY_GUARD_LO.load(Relaxed);
+    if lo != 0 && sp + 0x10000 >= lo && sp < lo + EARLY_GUARD_LEN.load(Relaxed) { return Some("boot"); }
+    None
+}
+
+static EXTRA: AtomicUsize = AtomicUsize::new(0);
+
+/// The kernel registers a renderer for the stacks that live outside this
+/// module (boot CPU stack, x86 IST stacks); [`render`] appends its text.
+pub fn set_extra_render(f: fn(&mut alloc::string::String)) { EXTRA.store(f as usize, Relaxed); }
+
+pub fn note_fallback() { FALLBACKS.fetch_add(1, Relaxed); }
+
+/// `sp` in the never-mapped lower half of a slot?  Returns the slot index.
+pub fn classify(sp: usize) -> Option<usize> {
+    if !in_region(sp) { return None; }
+    let off = (sp - BASE) % SLOT;
+    if off < SLOT_HALF { Some((sp - BASE) / SLOT) } else { None }
+}
+
+/// Deepest stack use seen so far per kind: freed stacks plus a scan of every
+/// mapped slot (live and cached). `(task, cpu)` in bytes.
+pub fn max_depths() -> (usize, usize) {
+    let mut m = [MAX_DEPTH[0].load(Relaxed), MAX_DEPTH[1].load(Relaxed)];
+    let st = STATE.lock();
+    for i in 0..st.next {
+        if st.phys[i] == 0 { continue; }
+        let k = st.kind[i] as usize;
+        let kind = if k == 1 { Kind::Cpu } else { Kind::Task };
+        m[k] = m[k].max(depth_of(stack_base(i), kind.size()));
+    }
+    (m[0], m[1])
+}
+
+/// `(live_task, live_cpu, cached, slots_used)`.
+pub fn counts() -> (usize, usize, usize, usize) {
+    let st = STATE.lock();
+    let mut c = [0usize; 2];
+    for i in 0..st.next { if st.phys[i] != 0 { c[st.kind[i] as usize] += 1; } }
+    let cached = st.ncache;
+    (c[0].saturating_sub(st.cache[..cached].iter().filter(|&&i| st.kind[i as usize] == 0).count()),
+     c[1].saturating_sub(st.cache[..cached].iter().filter(|&&i| st.kind[i as usize] == 1).count()),
+     cached, st.next)
+}
+
+/// Text for `/proc/kstackstat`.
+pub fn render(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let (td, cd) = max_depths();
+    let (lt, lc, cached, used) = counts();
+    let _ = writeln!(out, "task_stack_size {}", TASK_SIZE);
+    let _ = writeln!(out, "task_stack_max_depth {}", td);
+    let _ = writeln!(out, "cpu_stack_size {}", CPU_SIZE);
+    let _ = writeln!(out, "cpu_stack_max_depth {}", cd);
+    let _ = writeln!(out, "guarded_live_task {}", lt);
+    let _ = writeln!(out, "guarded_live_cpu {}", lc);
+    let _ = writeln!(out, "cached {}", cached);
+    let _ = writeln!(out, "slots_used {}", used);
+    let _ = writeln!(out, "allocs_task {}", ALLOCS[0].load(Relaxed));
+    let _ = writeln!(out, "allocs_cpu {}", ALLOCS[1].load(Relaxed));
+    let _ = writeln!(out, "frees_task {}", FREES[0].load(Relaxed));
+    let _ = writeln!(out, "evictions {}", EVICTIONS.load(Relaxed));
+    let _ = writeln!(out, "leaked_slots {}", LEAKED_SLOTS.load(Relaxed));
+    let _ = writeln!(out, "unguarded_fallbacks {}", FALLBACKS.load(Relaxed));
+    let f = EXTRA.load(Relaxed);
+    if f != 0 { let f: fn(&mut alloc::string::String) = unsafe { core::mem::transmute(f) }; f(out); }
+}
+
+extern crate alloc;

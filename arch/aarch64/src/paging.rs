@@ -296,6 +296,29 @@ pub unsafe extern "C" fn arch_map_page(
     map_4k(page_table_root as *mut u64, virt, phys, translate_flags(flags))
 }
 
+/// Stack guard pages inside the kernel image (`.bss` stacks): clear the 4 KiB
+/// leaf of `va` and broadcast-invalidate it. False, and nothing changed, if
+/// the page is not mapped by a genuine 4 KiB descriptor (a block cannot be
+/// punched without break-before-make on a live mapping).
+#[no_mangle]
+pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
+    let mut t = mm::phys_to_virt(root) as *mut u64;
+    for (lvl, sh) in [39usize, 30, 21, 12].into_iter().enumerate() {
+        let ix = (va >> sh) & 0x1FF;
+        let e = t.add(ix).read();
+        if e & 1 == 0 { return false; }
+        if lvl == 3 {
+            t.add(ix).write(0);
+            core::arch::asm!("dsb ishst", "tlbi vaae1is, {a}", "dsb ish", "isb",
+                a = in(reg) (va >> 12) as u64, options(nostack));
+            return true;
+        }
+        if lvl > 0 && e & 0b10 == 0 { return false; } // block descriptor
+        t = mm::phys_to_virt((e & 0x0000_FFFF_FFFF_F000) as usize) as *mut u64;
+    }
+    false
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn arch_unmap_page(page_table_root: usize, virt: usize) {
     unmap_4k(page_table_root as *mut u64, virt);

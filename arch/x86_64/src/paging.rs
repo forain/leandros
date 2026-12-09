@@ -971,6 +971,28 @@ pub unsafe extern "C" fn arch_unmap_page(page_table_root: usize, virt: usize) {
     unmap_4k(page_table_root, virt);
 }
 
+/// Stack guard pages inside the kernel image (`.bss` stacks): clear the 4 KiB
+/// leaf of `va` and flush it on this CPU. False, and nothing changed, if the
+/// page is not mapped by a genuine 4 KiB PTE (a 2 MiB / 1 GiB page cannot be
+/// punched). Call before the other CPUs are up, or flush them afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
+    let mut t = mm::phys_to_virt(root) as *mut u64;
+    for (lvl, sh) in [39usize, 30, 21, 12].into_iter().enumerate() {
+        let ix = (va >> sh) & 0x1FF;
+        let e = t.add(ix).read();
+        if e & 1 == 0 { return false; }
+        if lvl == 3 {
+            t.add(ix).write(0);
+            core::arch::asm!("invlpg [{a}]", a = in(reg) va, options(nostack));
+            return true;
+        }
+        if lvl > 0 && e & (1 << 7) != 0 { return false; }
+        t = mm::phys_to_virt((e & PHYS_ADDR_MASK) as usize) as *mut u64;
+    }
+    false
+}
+
 /// Raw leaf PTE for `va` (0 if any level is absent; huge pages returned as is).
 #[no_mangle]
 pub unsafe extern "C" fn arch_leaf_pte(root: usize, va: usize) -> u64 {

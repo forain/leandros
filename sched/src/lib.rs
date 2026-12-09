@@ -607,7 +607,7 @@ fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
         hook(t.pid);
     }
     clear_comm(t.pid);
-    mm::buddy::free(t.kernel_stack, KERNEL_STACK_ORDER);
+    free_kstack(t.kernel_stack);
     // Like the dispatch loop's drop: the group is not done until the Box is
     // gone. Save/restore, the caller may have its own pending drop marked.
     let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
@@ -823,9 +823,32 @@ pub const KERNEL_STACK_SIZE: usize = mm::buddy::PAGE_SIZE << KERNEL_STACK_ORDER;
 /// the bottom of its stack and corrupted memory that belongs to someone else.
 const STACK_CANARY: u64 = 0x5354_4143_4B5F_4F4B; // "STACK_OK"
 
-/// Stamp the canary into a freshly allocated kernel stack.
-pub fn arm_kernel_stack(stack_base_phys: usize) {
-    unsafe { (mm::phys_to_virt(stack_base_phys) as *mut u64).write(STACK_CANARY); }
+/// Stamp the canary into the lowest word of an unguarded kernel stack (the
+/// fallback path; guarded stacks get theirs from `mm::kstack::alloc`).
+pub fn arm_kernel_stack(stack_base_virt: usize) {
+    unsafe { (stack_base_virt as *mut u64).write(STACK_CANARY); }
+}
+
+/// Allocate a task kernel stack and return its lowest virtual address (the
+/// top is `+ KERNEL_STACK_SIZE`), zeroed, canary armed. Normally a guarded
+/// stack from `mm::kstack` (unmapped space below it: an overflow faults).
+/// Before that region is up, or when it is exhausted, a plain buddy block
+/// reached through the HHDM -- the pre-guard behaviour.
+pub fn alloc_kstack() -> Option<usize> {
+    if let Some(b) = mm::kstack::alloc(mm::kstack::Kind::Task) { return Some(b); }
+    let phys = mm::buddy::alloc(KERNEL_STACK_ORDER)?;
+    let va = mm::phys_to_virt(phys);
+    unsafe { (va as *mut u8).write_bytes(0, KERNEL_STACK_SIZE); }
+    arm_kernel_stack(va);
+    mm::kstack::note_fallback();
+    Some(va)
+}
+
+/// Release a stack from [`alloc_kstack`].
+pub fn free_kstack(base_virt: usize) {
+    if base_virt == 0 { return; }
+    if mm::kstack::free(base_virt) { return; }
+    mm::buddy::free(mm::virt_to_phys(base_virt), KERNEL_STACK_ORDER);
 }
 
 /// Verify the canary of the kernel stack this call is running on.
@@ -849,7 +872,7 @@ pub fn check_kernel_stack() -> bool {
     // within a physical-memory-sized window above its base. 1 TiB is far more
     // RAM than this kernel supports and far less than the ~128 TiB gap to the
     // kernel image, so it separates the two without needing the real size.
-    if sp < hhdm || sp - hhdm >= (1usize << 40) { return true; }
+    if (sp < hhdm || sp - hhdm >= (1usize << 40)) && !mm::kstack::in_region(sp) { return true; }
     let base = sp & !(KERNEL_STACK_SIZE - 1);
     unsafe { (base as *const u64).read_volatile() == STACK_CANARY }
 }
@@ -5208,7 +5231,7 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
             // top and pushes [ss, rsp, rflags, cs, rip] then the GPRs, so the
             // UserFrame sits at top - SIZE. Only meaningful for a parked task.
             if matches!(t.state, task::TaskState::Blocked) && t.on_cpu().is_none() && t.kernel_stack != 0 {
-                let top = mm::phys_to_virt(t.kernel_stack) + KERNEL_STACK_SIZE;
+                let top = t.kernel_stack + KERNEL_STACK_SIZE;
                 let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { out[n].urip = f.rip; out[n].ursp = f.rsp; }
@@ -5248,7 +5271,7 @@ pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
     for i in rq.live_slots() {
         let t = match rq.get(i) { Some(t) => t, None => continue };
         if t.tgid != tgid || !matches!(t.state, task::TaskState::Blocked) || t.on_cpu().is_some() || t.kernel_stack == 0 { continue; }
-        let top = mm::phys_to_virt(t.kernel_stack) + KERNEL_STACK_SIZE;
+        let top = t.kernel_stack + KERNEL_STACK_SIZE;
         let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
         #[cfg(target_arch = "x86_64")]
         let (rip, sp) = (f.rip as usize, f.rsp as usize);
@@ -6052,7 +6075,7 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
             if matches!(t.state, TaskState::Blocked) && t.on_cpu().is_none()
                 && t.blocked_futex != 0 && t.kernel_stack != 0 {
                 fut = t.blocked_futex;
-                let top = mm::phys_to_virt(t.kernel_stack) + KERNEL_STACK_SIZE;
+                let top = t.kernel_stack + KERNEL_STACK_SIZE;
                 let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { urip = f.rip; ursp = f.rsp; }
@@ -7733,7 +7756,7 @@ pub fn dump_tasks() {
         // IRQ) — enough to place a userland busy loop.
         #[cfg(target_arch = "x86_64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
-            let top = mm::phys_to_virt(t.kernel_stack) + KERNEL_STACK_SIZE;
+            let top = t.kernel_stack + KERNEL_STACK_SIZE;
             let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.rip as usize);
             print_str(" sp="); ph(f.rsp as usize);
@@ -7766,7 +7789,7 @@ pub fn dump_tasks() {
         }
         #[cfg(target_arch = "aarch64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
-            let frame = mm::phys_to_virt(t.kernel_stack) + KERNEL_STACK_SIZE - 288;
+            let frame = t.kernel_stack + KERNEL_STACK_SIZE - 288;
             let f = unsafe { &*(frame as *const crate::context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.elr_el1 as usize);
             print_str(" lr="); ph(f.x[30] as usize);
@@ -8121,9 +8144,8 @@ pub fn process_count() -> usize {
 pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
     let pid = alloc_pid();
 
-    let stack_base = mm::buddy::alloc(KERNEL_STACK_ORDER)?;
+    let stack_base = alloc_kstack()?;
     let stack_size = KERNEL_STACK_SIZE;
-    arm_kernel_stack(stack_base);
 
     let task = Task::new_kernel(pid, entry as usize, stack_base, stack_size, 0);
     let ok = RUN_QUEUE.lock().enqueue(task);
@@ -8131,7 +8153,7 @@ pub fn spawn(entry: fn() -> !, _flags: usize) -> Option<Pid> {
         wake_up_an_idle_cpu();
         Some(pid)
     } else {
-        mm::buddy::free(stack_base, KERNEL_STACK_ORDER);
+        free_kstack(stack_base);
         None
     }
 }
@@ -8147,11 +8169,10 @@ pub fn spawn_with_arg(func: extern "C" fn(usize) -> !, arg: usize) -> Option<Pid
 /// kernel thread: session 0, process group 0, no exit record on return.
 pub fn spawn_with_arg_named(func: extern "C" fn(usize) -> !, arg: usize, name: &[u8]) -> Option<Pid> {
     let pid = alloc_kthread_pid();
-    let stack_base = mm::buddy::alloc(KERNEL_STACK_ORDER)?;
-    arm_kernel_stack(stack_base);
+    let stack_base = alloc_kstack()?;
     let mut task = Task::new_kernel(pid, 0, stack_base, KERNEL_STACK_SIZE, 0);
     task.ctx = CpuContext::new_task_with_arg(func as usize, arg,
-        mm::phys_to_virt(stack_base) + KERNEL_STACK_SIZE);
+        stack_base + KERNEL_STACK_SIZE);
     task.kthread = true;
     task.sid = 0;
     task.pgid = 0;
@@ -8162,7 +8183,7 @@ pub fn spawn_with_arg_named(func: extern "C" fn(usize) -> !, arg: usize, name: &
         Some(pid)
     } else {
         if !name.is_empty() { clear_exe_path(pid); }
-        mm::buddy::free(stack_base, KERNEL_STACK_ORDER);
+        free_kstack(stack_base);
         None
     }
 }
@@ -8209,10 +8230,8 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
         let msg = b"[SCHED] Allocating kernel stack...\n";
         serial_print(msg.as_ptr(), msg.len());
     }
-    let stack_phys = mm::buddy::alloc(KERNEL_STACK_ORDER)?;
-    let _stack_virt = mm::phys_to_virt(stack_phys);
+    let stack_phys = alloc_kstack()?;
     let stack_size = KERNEL_STACK_SIZE;
-    arm_kernel_stack(stack_phys);
     let page_table = as_.page_table_root;
 
     unsafe {
@@ -8232,7 +8251,7 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
         wake_up_an_idle_cpu();
         Some(pid)
     } else {
-        mm::buddy::free(stack_phys, KERNEL_STACK_ORDER);
+        free_kstack(stack_phys);
         None
     }
 }
@@ -8354,7 +8373,7 @@ fn scheduler_run_loop() -> ! {
 
         if let Some((idx, d, sc_saved)) = picked {
             let (ctx_ptr, dispatched_pid, tgid, reply_port) = (d.ctx as *const CpuContext, d.pid, d.tgid, d.reply);
-            let kernel_stack_top_virt = mm::phys_to_virt(d.kst) + KERNEL_STACK_SIZE;
+            let kernel_stack_top_virt = d.kst + KERNEL_STACK_SIZE;
             let page_table = d.pt;
             let as_ptr = d.as_ptr as *mut mm::vmm::AddressSpace;
             unsafe { arch_set_user_gs(d.gs); }
@@ -8670,7 +8689,7 @@ fn scheduler_run_loop() -> ! {
                 // or its path leaks (and a reused tgid would inherit a stale name).
                 if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
-                mm::buddy::free(t.kernel_stack, KERNEL_STACK_ORDER);
+                free_kstack(t.kernel_stack);
                 reap_close_space(&t, zombie_sole);
                 drop(t);
                 // Lane lateleader: the drop is done. Clear the mark under
@@ -9343,7 +9362,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
             hook(t.pid);   // == old_pid: releases the caller's old reply port
         }
-        mm::buddy::free(t.kernel_stack, KERNEL_STACK_ORDER);
+        free_kstack(t.kernel_stack);
     }
     GroupKillStep::Reaped(old_pid)
 }
@@ -9930,7 +9949,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         // or its path leaks (and a reused tgid would inherit a stale name).
         if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
-        mm::buddy::free(t.kernel_stack, KERNEL_STACK_ORDER);
+        free_kstack(t.kernel_stack);
     }
     GroupKillStep::Reaped(tpid)
 }

@@ -5,6 +5,34 @@
     b \label
 .endm
 
+// Kernel stack overflow test, run first thing on every EL1-origin entry
+// (before anything is pushed). With no register to spare it parks x0 in
+// TPIDRRO_EL0 (scratch at every entry; EL0 entries do the same with x9).
+// `sp - 288` is where the frame would start. It is an overflow when that is
+//   * in the stack region (16 GiB at KSTACK_BASE, mm/src/kstack.rs) and in the
+//     never-mapped lower half of its 512 KiB slot (bit 18 clear: every guarded
+//     stack lies in the upper half), or
+//   * within 64 KiB below / at the guard page of the boot CPU's static stack
+//     (EARLY_STACK .. +0x1000; kernel/src/main.rs).
+// Either way the frame push would fault again and again, walking `sp` down
+// through whatever lies below; instead switch to a private stack and report.
+.macro stack_guard_check
+    msr  tpidrro_el0, x0
+    sub  x0, sp, #288
+    tbnz x0, #18, 8f
+    ldr  x0, =0xfffff03c00000000       // KSTACK_BASE
+    sub  x0, sp, x0
+    lsr  x0, x0, #34                   // 16 GiB region
+    cbz  x0, exc_stack_overflow_entry
+8:  adrp x0, EARLY_STACK
+    sub  x0, sp, x0
+    add  x0, x0, #0xf, lsl #12
+    add  x0, x0, #0xee0                // + 0x10000 - 288
+    cmp  x0, #0x11, lsl #12            // [base - 64 KiB, base + 4 KiB)
+    b.lo exc_stack_overflow_entry
+    mrs  x0, tpidrro_el0
+.endm
+
 .section ".text", "ax"
 .align 11
 .globl __exception_vectors
@@ -48,6 +76,7 @@ __exception_vectors:
 // reported 64 bytes and stored them nowhere the caller could see.
 
 exc_el1_sync:
+    stack_guard_check
     // Full frame save (mirrors exc_el1_irq): kernel-mode faults on user
     // addresses are recoverable — the handler demand-pages the address and
     // returns, and ret_to_user erets back to the faulting kernel instruction.
@@ -144,6 +173,7 @@ exc_el0_sync:
     b    ret_to_user
 
 exc_el1_irq:
+    stack_guard_check
     sub  sp, sp, #288
     stp  x0, x1, [sp, #0]
     stp  x2, x3, [sp, #16]
@@ -362,6 +392,26 @@ exc_el0_serror:
     mov  x1, #1
     bl   exc_serror_handler
     b    ret_to_user
+
+// Kernel stack overflow (see stack_guard_check): x0 is parked in TPIDRRO_EL0,
+// sp is the overflowed stack pointer. Report on a private stack and halt.
+exc_stack_overflow_entry:
+    mov  x0, sp
+    adrp x1, ovf_stack_top
+    add  x1, x1, :lo12:ovf_stack_top
+    mov  sp, x1
+    mrs  x1, elr_el1
+    mrs  x2, esr_el1
+    mrs  x3, far_el1
+    bl   exc_stack_overflow
+    b    .
+
+.section ".bss"
+.balign 16
+ovf_stack:
+    .space 16384
+ovf_stack_top:
+.section ".text", "ax"
 
 exc_unexpected:
     mrs  x0, esr_el1
