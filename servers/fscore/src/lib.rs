@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod acl;
+pub mod dio;
 pub mod errno;
 pub mod fast;
 pub mod filemap;

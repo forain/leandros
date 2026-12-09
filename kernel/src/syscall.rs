@@ -361,6 +361,15 @@ fn exec_file_key(cap: usize) -> u64 {
     }
 }
 
+/// mm shared-write hook: the filesystem's `page_mkwrite` for an inode-backed cap.
+fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
+    if cap < MMAP_CAP_BASE { return true; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return true; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return true };
+    fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
+}
+
 fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
@@ -448,6 +457,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_device_vma_hooks(drivers::drm_device_interface::hostvis_vma_retain,
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
+    mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -4970,8 +4980,25 @@ fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
             return -27;
         }
     }
+    // A punched range of a mapped file drops out of every mapping (next touch re-faults a zero page).
+    let punch_cap = if mode & 2 != 0 {
+        match vfs::vfs_get_node_kind(pid, fd) {
+            Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
+                fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
+            _ => None,
+        }
+    } else { None };
     let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    let r = vfs_reply_val(&vfs::handle(&msg, pid));
+    if let Some(cap) = punch_cap {
+        if r == 0 {
+            let from = (offset as u64).saturating_add(4095) & !4095;
+            let to = (offset as u64).saturating_add(len as u64) & !4095;
+            sched::zap_backing_all(cap, 0, from, to);
+        }
+        mmap_file_ref(cap, false);
+    }
+    r
 }
 
 /// sys_times(buf_ptr) — the process's and its waited-for children's user and
@@ -8845,6 +8872,16 @@ fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf
         core::ptr::write_unaligned((statxbuf + 144) as *mut u64, mnt_id);
         let m = core::ptr::read_unaligned(statxbuf as *const u32);
         core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x1000);
+        // STATX_DIOALIGN (0x2000): stx_dio_mem_align@152, stx_dio_offset_align@156, for a regular
+        // file on a filesystem that supports O_DIRECT (f2fs, xfs; lane odirect).
+        if (mode as u32) & 0o170000 == 0o100000 {
+            if let Some((ma, oa)) = vfs::dio_align_of_dev(dev) {
+                core::ptr::write_unaligned((statxbuf + 152) as *mut u32, ma);
+                core::ptr::write_unaligned((statxbuf + 156) as *mut u32, oa);
+                let m = core::ptr::read_unaligned(statxbuf as *const u32);
+                core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x2000);
+            }
+        }
     }
     let rv = 0;
     if unsafe { ua::copy_to_user(statxbuf_user, statxbuf as *const u8, 256) } != 0 { return -14; }
@@ -9993,6 +10030,14 @@ fn do_mount(
         };
         // A remount's flags replace the old ones, nosuid included.
         vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
+        if entry.fstype == "tmpfs" && memfs_server::is_mounted(entry.prefix) {
+            let data = if data_m.is_null() { Vec::new() } else { match data_m.copy(1024) { Ok(v) => v, Err(e) => return e } };
+            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            let ds = match core::str::from_utf8(&data[..end]) { Ok(s) => s, Err(_) => return -22 };
+            let r = memfs_server::remount(entry.prefix, flags & MS_RDONLY != 0, Some(flags & 4 != 0), ds);
+            if r == 0 { vfs::set_mount_noexec(entry.prefix, flags & 8 != 0); }
+            return r;
+        }
         if entry.fstype != "f2fs" { return 0; } // tmpfs/proc: nothing to commit
         return if f2fs_server::remount_by_port(entry.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
     }
@@ -10125,6 +10170,21 @@ fn do_mount(
         let mp = target_path.ns_bytes();
         if mp == b"/" { return -16; } // EBUSY
         match kpath_is_dir(&target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+        if memfs_server::enabled() {
+            // `tmpfs.memfs=1`: tmpfs on the fscore traits (servers/memfs), mounted like a FUSE/xfs volume.
+            let data = if data_m.is_null() { Vec::new() } else { match data_m.copy(1024) { Ok(v) => v, Err(e) => return e } };
+            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+            let o = match core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts) {
+                Ok(o) => o, Err(e) => return e.neg() as isize,
+            };
+            let uid = match o.uid { Some(v) => match sched::ns::to_k(0, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.euid };
+            let gid = match o.gid { Some(v) => match sched::ns::to_k(1, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.egid };
+            if memfs_server::is_mounted(target_str.trim_end_matches('/')) { return -16; }
+            let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(target_str.trim_end_matches('/')).into_boxed_str());
+            let r = memfs_server::mount(prefix, &o, uid, gid, flags & 1 != 0, flags & 4 != 0);
+            if r == 0 { vfs::set_mount_nosuid(prefix, flags & 2 != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
+            return r;
+        }
         let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
         vfs::mnt::sb_get(sb); // creator's reference, dropped below
         let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
@@ -10502,15 +10562,24 @@ fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
 fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
     use vfs::fsctx::Phase;
     if phase != Phase::Reconfig { return -16; }
-    let (target, ro, extra, owner) = match vfs::fsctx::with(id, |c| {
+    let (target, ro, extra, owner, mdata) = match vfs::fsctx::with(id, |c| {
         let extra: Vec<alloc::string::String> = c.cx.params.iter().map(|p| p.0.clone()).collect();
-        (c.target.clone(), c.cx.ro_req, extra, c.owner)
+        let mut d = alloc::string::String::new();
+        for (k, v) in c.cx.params.iter().filter(|p| !matches!(p.0.as_str(), "ro" | "rw")) {
+            if !d.is_empty() { d.push(','); }
+            d.push_str(k);
+            if let Some(v) = v { d.push('='); d.push_str(v); }
+        }
+        (c.target.clone(), c.cx.ro_req, extra, c.owner, d)
     }) { Some(x) => x, None => return -9 };
     let mns = sched::current_mntns();
     // The target path was captured in the opener's mount namespace.
     if owner.mntns != mns { return -22; }
     if mns != 0 { if !mnt_may_mount(mns) { return -1; } } else if !may_mount() { return -1; }
     let r = match ro {
+        None if mns == 0 && !mdata.is_empty() && memfs_server::is_mounted(core::str::from_utf8(&target).unwrap_or("")) => {
+            memfs_server::reconfigure(core::str::from_utf8(&target).unwrap_or(""), &mdata)
+        }
         None => 0,
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
@@ -10520,7 +10589,9 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             let t = core::str::from_utf8(&target).unwrap_or("");
             let mounts = vfs::list_mounts();
             if let Some(e) = mounts.iter().find(|e| e.in_use && e.prefix == t) {
-                if e.fstype == "f2fs" { if f2fs_server::remount_by_port(e.port, ro) { 0 } else { -22 } } else { -95 }
+                if e.fstype == "f2fs" { if f2fs_server::remount_by_port(e.port, ro) { 0 } else { -22 } }
+                else if e.fstype == "tmpfs" && memfs_server::is_mounted(e.prefix) { memfs_server::remount(e.prefix, ro, None, &mdata) }
+                else { -95 }
             } else if let Some((_, fl)) = vfs::mnt::ns0::mount_info(&target) {
                 let fl = if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY };
                 vfs::mnt::ns0::set_flags(&target, fl); 0
@@ -10944,6 +11015,11 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Err(_) => return -22, // EINVAL
     };
 
+    if memfs_server::is_mounted(target_str.trim_end_matches('/')) {
+        let r = memfs_server::unmount(target_str.trim_end_matches('/'), umount_flags & 1 != 0, umount_flags & 2 != 0);
+        if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); vfs::inotify_unmounted(target_str.as_bytes()); }
+        return r;
+    }
     if let Some(m) = vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) {
         let _ = m;
         // MNT_FORCE (1) | MNT_DETACH (2)
@@ -18454,9 +18530,11 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
 fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
     const RENAME_NOREPLACE: usize = 1;
-    if flags & !RENAME_NOREPLACE != 0 { return -22; } // EINVAL
     let old = match resolve_at_path(olddirfd, old_path_ptr) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path(newdirfd, new_path_ptr) { Ok(p) => p, Err(e) => return e };
+    // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
+    let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
+    if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_RENAME,
                            &[old.ptr() as u64, new.ptr() as u64, flags as u64]);

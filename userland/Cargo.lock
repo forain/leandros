@@ -247,6 +247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "memfstest"
+version = "0.1.0"
+dependencies = [
+ "leandros-libc",
+]
+
+[[package]]
 name = "meminfo"
 version = "0.1.0"
 dependencies = [

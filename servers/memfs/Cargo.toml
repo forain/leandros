@@ -1,0 +1,18 @@
+# tmpfs on the fscore traits (lane memfs): inodes and directories in memory, file data in the shared
+# page cache with `WritePolicy::Memory`. Selected with the kernel command line knob `tmpfs.memfs=1`.
+[package]
+name = "memfs-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ipc        = { path = "../../ipc" }
+sched      = { path = "../../sched" }
+mm         = { path = "../../mm" }
+spin       = "0.9"
+vfs-server = { path = "../vfs" }
+fscore     = { path = "../fscore", features = ["kernel", "kstore"] }
+xattr      = { path = "../xattr" }

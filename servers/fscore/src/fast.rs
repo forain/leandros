@@ -38,6 +38,8 @@ pub trait FastFs: Sync {
     /// Keep inode `ino` alive for a mapping / drop that pin.
     fn pin(&self, _port: u32, _ino: u64) {}
     fn unpin(&self, _port: u32, _ino: u64) {}
+    /// A shared writable mapping stores into page `pgoff` of `ino` (`page_mkwrite`): false = SIGBUS.
+    fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
 }
 
 /// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
@@ -206,3 +208,4 @@ pub fn close(port: u32, file_id: u64) {
 }
 pub fn pin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.pin(port, ino); } }
 pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(port, ino); } }
+pub fn page_mkwrite(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(true, |x| x.1.page_mkwrite(port, ino, pgoff)) }
