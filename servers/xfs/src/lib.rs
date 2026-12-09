@@ -224,6 +224,10 @@ struct XMount {
     keys: Mutex<BTreeSet<u64>>,
     /// `fscore::serve` handler (knob `fscore.fs=xfs`, default on); none = the legacy request path below.
     serve: spin::Once<Arc<fscore::serve::Serve>>,
+    /// Superblock id, cached once bound (the filemap key needs it on every read).
+    sb: spin::Once<fscore::SbId>,
+    /// Read-only: no `Mapping` ever records an error, but the filemap context wants one.
+    maps: fscore::filemap::Mappings,
 }
 
 static MOUNTS: Mutex<Vec<Arc<XMount>>> = Mutex::new(Vec::new());
@@ -321,7 +325,7 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
     let p = port::create(0).ok_or(ENOMEM)?;
     let m = Arc::new(XMount {
         port: p, dev: dev_idx, prefix: mount_point, fs,
-        files: Mutex::new(Vec::new()), keys: Mutex::new(BTreeSet::new()), serve: spin::Once::new(),
+        files: Mutex::new(Vec::new()), keys: Mutex::new(BTreeSet::new()), serve: spin::Once::new(), sb: spin::Once::new(), maps: fscore::filemap::Mappings::new(),
     });
     if knobs.fscore {
         let s = fscore::serve::Serve::new(Arc::new(fsimpl::XfsFs::new(&m)), mount_point);
@@ -484,9 +488,6 @@ impl fscore::AddressSpaceOps for XfsAs<'_> {
     }
 }
 
-/// Read-only: no `Mapping` ever records a writeback error, but the filemap context wants one.
-static XFS_MAPS: fscore::filemap::Mappings = fscore::filemap::Mappings::new();
-
 /// Read `len` bytes at `pos` of regular file `ip` into `dst` (user or kernel memory) through
 /// `fscore::filemap` (hit path, readahead window, uncached fallback, short-read semantics).
 fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize {
@@ -494,14 +495,17 @@ fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize 
     let ino = fscore::Ino(ip.ino);
     let aops = XfsAs { m, ip };
     // An unbound mount id makes the key unrepresentable: the read goes uncached.
-    let sb = fscore::fast::sb_bound(m.port).unwrap_or(fscore::SbId(u32::MAX));
-    let fm = fscore::filemap::Fm { store: &fscore::kstore::KSTORE, aops: &aops, maps: &XFS_MAPS, sb,
+    let sb = m.sb.get().copied().or_else(|| { let s = fscore::fast::sb_bound(m.port)?; m.sb.call_once(|| s); Some(s) })
+        .unwrap_or(fscore::SbId(u32::MAX));
+    let fm = fscore::filemap::Fm { store: &fscore::kstore::KSTORE, aops: &aops, maps: &m.maps, sb,
                                    policy: fscore::WritePolicy::Through };
     if !ip.d.is_reg() {
         return fscore::filemap::read_uncached_pub(&fm, ino, ip.d.size, pos, dst, len);
     }
-    // Remember the key so unmount drops the file's pages.
-    if let Some(key) = m.key(ip.ino) { m.keys.lock().insert(key); }
+    // Remember the key (first sight only) so unmount drops the file's pages.
+    if let Some(key) = m.key(ip.ino) {
+        if mm::pagecache::file_size(key).is_none() { m.keys.lock().insert(key); }
+    }
     fscore::filemap::read(&fm, ino, ip.d.size, pos, dst, len)
 }
 

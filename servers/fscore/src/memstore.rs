@@ -23,6 +23,8 @@ pub struct MemStore {
     base: usize,
     inner: Mutex<Inner>,
     pub dirty_limit: core::sync::atomic::AtomicUsize,
+    /// Fault injection: `copy_from` copies half and reports the rest as not copied.
+    pub fail_copy_from: core::sync::atomic::AtomicBool,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
@@ -34,7 +36,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -239,6 +241,23 @@ impl PageStore for MemStore {
     fn dirty_pages(&self) -> usize {
         self.inner.lock().files.values().map(|f| f.pages.values().filter(|p| p.dirty).count()).sum()
     }
+    fn dirty_in(&self, lo: u64, hi: u64) -> usize {
+        self.inner.lock().files.range(lo..=hi).map(|(_, f)| f.pages.values().filter(|p| p.dirty).count()).sum()
+    }
+    fn invalidate_range(&self, key: u64, first: u64, last: u64) {
+        let mut g = self.inner.lock();
+        let mut gone = Vec::new();
+        if let Some(f) = g.files.get_mut(&key) {
+            let doomed: Vec<u64> = f.pages.range(first..=last).map(|(k, _)| *k).collect();
+            for k in doomed {
+                let p = f.pages[&k];
+                if p.filling { f.pages.get_mut(&k).unwrap().stale = true; continue; }
+                f.pages.remove(&k);
+                gone.push(p.phys);
+            }
+        }
+        self.free_pages_of(&mut g, gone);
+    }
     fn dirty_limit(&self) -> usize { self.dirty_limit.load(core::sync::atomic::Ordering::Relaxed) }
     fn drop_file(&self, key: u64) {
         let mut g = self.inner.lock();
@@ -252,6 +271,11 @@ impl PageStore for MemStore {
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
     }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        if self.fail_copy_from.load(core::sync::atomic::Ordering::Relaxed) {
+            let h = len / 2;
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, h); }
+            return len - h;
+        }
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
     }
 }

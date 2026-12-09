@@ -81,6 +81,11 @@ pub trait PageStore: Sync {
     fn mkclean(&self, _batch: &[WbPage]) {}
     fn writeback_done(&self, d: &WbPage, ok: bool);
     fn dirty_pages(&self) -> usize;
+    /// Dirty pages of the files with keys in `lo..=hi` (one mount).
+    fn dirty_in(&self, lo: u64, hi: u64) -> usize;
+    /// Drop the cached pages of `[first, last]` (page numbers) of `key`, dirty or not, keeping the file
+    /// entry (size, readahead state, users). Mappings keep their frames, detached.
+    fn invalidate_range(&self, key: u64, first: u64, last: u64);
     /// Writers above this many dirty pages are throttled.
     fn dirty_limit(&self) -> usize;
     fn drop_file(&self, key: u64);
@@ -100,17 +105,33 @@ pub trait PageStore: Sync {
 /// Writeback error sequence of one inode (Linux `errseq_t`, simplified: a counter bumped by
 /// every recorded error plus the latest errno). An open file samples the counter when it is
 /// opened and sees each later error once.
-pub struct ErrSeq { seq: AtomicU32, err: AtomicI32 }
+pub struct ErrSeq { v: AtomicU32, err: AtomicI32 }
 impl ErrSeq {
-    pub const fn new() -> Self { ErrSeq { seq: AtomicU32::new(0), err: AtomicI32::new(0) } }
-    pub fn set(&self, e: Errno) { self.err.store(e.0, Ordering::Relaxed); self.seq.fetch_add(1, Ordering::Release); }
-    /// The sequence to remember in a new open file.
-    pub fn sample(&self) -> u32 { self.seq.load(Ordering::Acquire) }
-    /// An error recorded since `*since`: reported once, then `*since` catches up.
+    // v = (count << 1) | SEEN. count 0: no error ever. A new error bumps the count only when the previous one
+    // was seen (Linux errseq_set); an unseen error stays reportable to a later opener (sample returns 0).
+    pub const fn new() -> Self { ErrSeq { v: AtomicU32::new(0), err: AtomicI32::new(0) } }
+    pub fn set(&self, e: Errno) {
+        self.err.store(e.0, Ordering::Relaxed);
+        let mut old = self.v.load(Ordering::Acquire);
+        loop {
+            let new = if old >> 1 == 0 { 2 } else if old & 1 != 0 { ((old >> 1) + 1) << 1 } else { old };
+            if new == old { return; }
+            match self.v.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => return, Err(c) => old = c }
+        }
+    }
+    /// The sequence to remember in a new open file (0 when an error nobody has seen is pending).
+    pub fn sample(&self) -> u32 {
+        let v = self.v.load(Ordering::Acquire);
+        if v & 1 == 0 && v >> 1 != 0 { 0 } else { v }
+    }
+    /// An error recorded since `*since`: reported once, then `*since` catches up (and the error is SEEN).
     pub fn check(&self, since: &mut u32) -> R<()> {
-        let s = self.seq.load(Ordering::Acquire);
-        if s == *since { return Ok(()); }
-        *since = s;
+        let mut cur = self.v.load(Ordering::Acquire);
+        if cur == *since { return Ok(()); }
+        while cur & 1 == 0 && cur >> 1 != 0 {
+            match self.v.compare_exchange(cur, cur | 1, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => { cur |= 1; break; } Err(c) => cur = c }
+        }
+        *since = cur;
         match self.err.load(Ordering::Relaxed) { 0 => Ok(()), e => Err(Errno(e)) }
     }
 }
@@ -151,7 +172,7 @@ impl<'a> Fm<'a> {
 #[inline]
 fn neg(e: Errno) -> isize { -(e.0 as isize) }
 
-enum FillErr { NoRoom, Retry, Io(Errno), Eof }
+enum FillErr { NoRoom, Retry, Resize, Io(Errno), Eof }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode { Read, Zero }
 
@@ -192,7 +213,16 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
     let st = fm.store;
     let want = if write { 1 } else { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
-    let (token, n) = st.begin_fill(key, pg, want).ok_or(FillErr::Retry)?;
+    let (token, n) = match st.begin_fill(key, pg, want) {
+        Some(t) => t,
+        None => {
+            // Past the cache's known EOF (a stale size) or busy/present: refresh the size, do not sleep.
+            return match st.file_size(key) {
+                Some(cs) if pg * PAGE >= cs && pg * PAGE < size => { st.set_size(key, size); Err(FillErr::Resize) }
+                _ => Err(FillErr::Retry),
+            };
+        }
+    };
     let (base, got_pages) = st.alloc_run(n);
     if got_pages == 0 { st.abort_fill(key, token, pg, n); return Err(FillErr::NoRoom); }
     if got_pages < n { st.abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
@@ -260,7 +290,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
             Run::Miss => {
                 let req = ((end - pg * PAGE + PAGE - 1) / PAGE) as usize;
                 match fill(fm, ino, key, size, pg, req, Mode::Read, false, fault) {
-                    Ok(_) => {}
+                    Ok(_) | Err(FillErr::Resize) => {}
                     Err(FillErr::Retry) => {
                         retries += 1;
                         if retries > 64 { return uncached_rest(fm, ino, size, pos, cur, end, dst); }
@@ -300,6 +330,7 @@ const WT_CHUNK: usize = 1 << 20;
 /// written or -errno (a short count when a later page failed).
 pub fn write(fm: &Fm, ino: Ino, cx: &Cx, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
     if len == 0 { return 0; }
+    if pos.checked_add(len as u64).is_none() { return neg(EFBIG); }
     let Some(key) = fm.key(ino) else { return neg(EIO) };
     match fm.policy {
         WritePolicy::Through => write_through(fm, ino, key, old_size, pos, src, len),
@@ -333,11 +364,54 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
     done as isize
 }
 
+/// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
+/// reader or a mapping never sees the zero/old content first. Ok(copied): the page is published (caller marks
+/// it dirty when copied > 0). A short copy into a page that was not read from the fs (Zero) aborts the fill:
+/// publishing zeros would clobber valid disk data, so nothing is cached and Ok(0) comes back.
+fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src: *const u8, n: usize)
+    -> Result<usize, FillErr>
+{
+    let st = fm.store;
+    if !st.make_room(1, false) { return Err(FillErr::NoRoom); }
+    let (token, _) = st.begin_fill(key, pg, 1).ok_or(FillErr::Retry)?;
+    let (base, got_pages) = st.alloc_run(1);
+    if got_pages == 0 { st.abort_fill(key, token, pg, 1); return Err(FillErr::NoRoom); }
+    st.critical(true);
+    let ptr = st.page_ptr(base);
+    let buf = unsafe { core::slice::from_raw_parts_mut(ptr, PG) };
+    let got = if mode == Mode::Zero { Ok(0) } else { fm.aops.read_run(ino, pg * PAGE, buf) };
+    let got = match got {
+        Ok(g) => g.min(PG),
+        Err(e) => { st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1); return Err(FillErr::Io(e)); }
+    };
+    buf[got..].fill(0);
+    let left = st.copy_from(unsafe { ptr.add(poff) }, src, n);
+    if left != 0 && mode == Mode::Zero {
+        st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
+        return Ok(0);
+    }
+    st.flush(ptr, PG);
+    st.end_fill(key, token, pg, &[base], PG);
+    st.critical(false);
+    Ok(n - left)
+}
+
 fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
     let st = fm.store;
     let mem = fm.policy == WritePolicy::Memory;
-    if !mem { balance_dirty(fm); }
+    if !mem { balance_dirty(fm, Some(key)); }
     if let Err(e) = fm.aops.write_begin(ino, pos, len as u64, cx) { return neg(e); }
+    let r = write_pages(fm, ino, key, old_size, pos, src, len);
+    // Release the reservation of what did not land.
+    let done = if r > 0 { r as u64 } else { 0 };
+    if done < len as u64 { fm.aops.write_end(ino, pos, len as u64, done); }
+    let _ = st;
+    r
+}
+
+fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
+    let st = fm.store;
+    let mem = fm.policy == WritePolicy::Memory;
     if st.file_size(key).is_none() { st.set_size(key, old_size); }
     if pos > old_size { st.extend(key, old_size, pos); }
     let end = pos + len as u64;
@@ -352,34 +426,40 @@ fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, s
         if upto > size { st.set_size(key, upto); size = upto; }
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
         let mut attempts = 0u32;
+        let mut prefilled: Option<usize> = None;
         let copied = loop {
             attempts += 1;
-            if attempts > 64 { break Err(EAGAIN); }
+            if attempts > 64 { break Err(EIO); }
             let mut one = [0usize; 1];
             match st.pin_run(key, pg, &mut one) {
                 Run::Busy => { st.wait(); continue; }
                 Run::Miss => {
-                    match fill(fm, ino, key, size, pg, 1, mode, true, false) {
-                        Ok(_) | Err(FillErr::Retry) | Err(FillErr::Eof) => { st.wait(); continue; }
-                        Err(FillErr::NoRoom) => { balance_dirty(fm); st.wait(); if attempts > 8 { break Err(ENOMEM); } continue; }
+                    match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
+                        Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
+                        Ok(c) => { prefilled = Some(c); continue; }
+                        Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { st.wait(); continue; }
+                        Err(FillErr::NoRoom) => { balance_dirty(fm, Some(key)); st.wait(); if attempts > 8 { break Err(ENOMEM); } continue; }
                         Err(FillErr::Io(e)) => break Err(e),
                     }
                 }
                 Run::Hit(_) => {}
             }
             let frame = one[0];
-            let left = st.copy_from(unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n);
-            let ok = st.mark_dirty(key, pg, frame);
+            let c = match prefilled.take() {
+                Some(c) => c, // the bytes are already in the frame
+                None => n - st.copy_from(unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
+            };
+            let ok = c == 0 || st.mark_dirty(key, pg, frame);
             st.unpin(&one);
-            if left != 0 { break Ok(n - left); }
             if !ok { continue; } // the page left the cache under us: redo it
-            break Ok(n);
+            break Ok(c);
         };
         match copied {
             Ok(c) if c == n => cur += n as u64,
             Ok(c) => { // faulting source: roll the cache's size back to what really landed
                 cur += c as u64;
                 st.truncate(key, old_size.max(cur));
+                if cur == pos { return neg(EFAULT); }
                 break;
             }
             Err(e) => {
@@ -397,7 +477,7 @@ fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, s
 pub fn page_mkwrite(fm: &Fm, ino: Ino, cx: &Cx, pg: u64, phys: usize) -> R<()> {
     let key = fm.key(ino).ok_or(EIO)?;
     fm.aops.write_begin(ino, pg * PAGE, PAGE, cx)?;
-    if fm.store.mark_dirty(key, pg, phys) { Ok(()) } else { Err(EAGAIN) }
+    if fm.store.mark_dirty(key, pg, phys) { Ok(()) } else { fm.aops.write_end(ino, pg * PAGE, PAGE, 0); Err(EAGAIN) }
 }
 
 // ── truncate / invalidate ───────────────────────────────────────────────────────────────────
@@ -410,11 +490,14 @@ pub fn truncate(fm: &Fm, ino: Ino, size: u64) {
 }
 
 /// Drop the cached pages of `[off, off+len)` (punch / collapse / insert / remote invalidate): dirty
-/// data is written first, then the file's cache is dropped and refilled on demand.
+/// data is written first, then just those pages go (the file entry, size and readahead state stay).
 pub fn invalidate_range(fm: &Fm, ino: Ino, off: u64, len: u64) {
     let Some(key) = fm.key(ino) else { return };
     if fm.policy == WritePolicy::Back { let _ = writeback(fm, key, key, usize::MAX, true); }
-    if fm.policy != WritePolicy::Memory { fm.store.drop_file(key); }
+    if fm.policy != WritePolicy::Memory && len > 0 {
+        let last = off.saturating_add(len - 1) / PAGE;
+        fm.store.invalidate_range(key, off / PAGE, last);
+    }
     fm.aops.invalidate(ino, off, len);
 }
 
@@ -480,8 +563,10 @@ pub fn writeback_sb(fm: &Fm, max: usize) -> (usize, usize) {
 
 /// One step of the writeback worker; returns the pages it wrote (0: idle, sleep).
 pub fn worker_step(fm: &Fm) -> usize {
-    if fm.policy != WritePolicy::Back || fm.store.dirty_pages() == 0 { return 0; }
-    let (w, f) = writeback_sb(fm, WB_BATCH * 4);
+    if fm.policy != WritePolicy::Back { return 0; }
+    let Some((lo, hi)) = fm.key_range() else { return 0 };
+    if fm.store.dirty_in(lo, hi) == 0 { return 0; }
+    let (w, f) = writeback(fm, lo, hi, WB_BATCH * 4, false);
     w + f
 }
 
@@ -490,30 +575,58 @@ pub fn worker_loop(fm: &Fm, nap: &dyn Fn(), stop: &dyn Fn() -> bool) {
     while !stop() { if worker_step(fm) == 0 { nap(); } }
 }
 
-/// Dirty throttle (`balance_dirty_pages`): above the limit the writer writes back itself, in
-/// bounded rounds, and gives up the moment a round makes no progress.
-pub fn balance_dirty(fm: &Fm) {
+/// Dirty throttle (`balance_dirty_pages`): above the limit the writer writes back this mount's other files
+/// itself (never `skip`, the inode being written: the caller holds its `io_lock`, so a filesystem's
+/// `writepages` must never take that lock), in bounded rounds, and gives up at the first round without progress.
+pub fn balance_dirty(fm: &Fm, skip: Option<u64>) {
     if fm.policy != WritePolicy::Back { return; }
     let st = fm.store;
+    let Some((lo, hi)) = fm.key_range() else { return };
     for _ in 0..8 {
-        if st.dirty_pages() <= st.dirty_limit() { return; }
-        let (w, f) = writeback_sb(fm, WB_BATCH * 4);
+        if st.dirty_in(lo, hi) <= st.dirty_limit() { return; }
+        let (mut w, mut f) = (0, 0);
+        match skip {
+            Some(k) => {
+                if k > lo { let r = writeback(fm, lo, k - 1, WB_BATCH * 4, false); w += r.0; f += r.1; }
+                if k < hi { let r = writeback(fm, k + 1, hi, WB_BATCH * 4, false); w += r.0; f += r.1; }
+            }
+            None => { let r = writeback(fm, lo, hi, WB_BATCH * 4, false); w += r.0; f += r.1; }
+        }
         if w + f == 0 { return; }
     }
 }
 
+fn has_dirty(fm: &Fm, key: u64) -> bool {
+    let mut v: Vec<WbPage> = Vec::new();
+    fm.store.take_dirty(key, key, true, 1, &mut v);
+    for d in &v { fm.store.writeback_done(d, false); }
+    !v.is_empty()
+}
+
 // ── fsync / msync ───────────────────────────────────────────────────────────────────────────
 
-/// fsync(2) of an open file: its dirty pages (mapped ones too) are written, then the filesystem
-/// commits (`FileOps::fsync`); any writeback error recorded since this open file's `*since`
-/// sample is returned once. `fops`/`fh`: None for msync.
+/// fsync(2) of an open file: its dirty pages (mapped ones too) are written, then the filesystem commits
+/// (`FileOps::fsync`); any writeback error recorded since this open file's `*since` sample is returned once.
+/// Pages the filesystem deferred (EAGAIN) are retried a bounded number of times; if the file still has dirty
+/// pages afterwards the call fails with EIO, never Ok. `fops`/`fh`: None for msync.
 pub fn fsync(fm: &Fm, ino: Ino, fops: Option<(&dyn FileOps, Fh)>, since: &mut u32, datasync: bool) -> R<()> {
     let m = fm.maps.get(ino);
-    if let Some(key) = fm.key(ino) { let _ = writeback(fm, key, key, usize::MAX, true); }
+    let mut left_dirty = false;
+    if fm.policy == WritePolicy::Back {
+        if let Some(key) = fm.key(ino) {
+            for _ in 0..4 {
+                let _ = writeback(fm, key, key, usize::MAX, true);
+                if !has_dirty(fm, key) { break; }
+                fm.store.wait();
+            }
+            left_dirty = has_dirty(fm, key);
+        }
+    }
     let r = match fops { Some((f, fh)) => f.fsync(ino, fh, datasync), None => Ok(()) };
     let e = m.err.check(since);
     r?;
-    e
+    e?;
+    if left_dirty { Err(EIO) } else { Ok(()) }
 }
 
 /// msync(MS_SYNC) of a shared mapping of `ino`.

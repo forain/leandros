@@ -86,6 +86,8 @@ impl PageStore for KStore {
     }
     fn writeback_done(&self, d: &WbPage, ok: bool) { pc::writeback_done(&from_wb(d), ok) }
     fn dirty_pages(&self) -> usize { pc::dirty_pages() }
+    fn dirty_in(&self, lo: u64, hi: u64) -> usize { pc::dirty_in(lo, hi) }
+    fn invalidate_range(&self, key: u64, first: u64, last: u64) { pc::invalidate_range(key, first, last) }
     fn dirty_limit(&self) -> usize { (pc::cap_pages() / 4).max(64) }
     fn drop_file(&self, key: u64) { pc::drop_file(key) }
     fn wait(&self) {

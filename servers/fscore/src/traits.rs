@@ -105,6 +105,9 @@ pub trait AddressSpaceOps {
     }
     /// Space/quota reservation.
     fn write_begin(&self, _ino: Ino, _off: u64, _len: u64, _cx: &Cx) -> R<()> { Ok(()) }
+    /// A `write_begin(off, reserved)` reservation was only used for `done` bytes (short write / failed mkwrite):
+    /// give the rest back.
+    fn write_end(&self, _ino: Ino, _off: u64, _reserved: u64, _done: u64) {}
     /// `WritePolicy::Through`.
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// `WritePolicy::Back`.

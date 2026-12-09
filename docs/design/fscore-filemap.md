@@ -36,7 +36,7 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   `dirty_limit` (kernel: cap/4) the writer runs bounded writeback itself (8 rounds, stops at the first round
   without progress), never waits for another thread, so it cannot deadlock under memory pressure.
 * **xfs** (read-only): `pc_read` is now `filemap::read` with an `AddressSpaceOps` adapter over the extent
-  reader (`XfsAs`); pread, `fault_page`, `exec_read` and `Serve::read_at` all share it.
+  reader (`XfsAs`); pread, `fault_page`, `exec_read` and `Serve::read_at` all share `filemap::read` (xfs faults are plain reads of one page; `filemap::fault` is the cache-must-hold variant for writable filesystems).
 * **Open edges**: Memory pages rely on the store not evicting dirty pages (`mm::pagecache` does not reclaim
   dirty pages); the dirty count/limit are global, not per superblock; `invalidate_range` drops the whole
   file's cache, not just the range; exec-mapped pages are not `sync_icache`d after a Back write (the store's
