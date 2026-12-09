@@ -920,6 +920,20 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_chdir\0", 1) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_chdir\0", 1) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_cpu\0", 3) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_cpu\0", 3) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_hup\0", 4) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_hup\0", 4) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_rdwrpoll\0", 5) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_rdwrpoll\0", 5) { failures += 1; }
+    if !test_unix_rename_on(b"/home/.vfstest", b"unix_rename_f2fs\0") { failures += 1; }
+    if !test_unix_rename_on(b"/tmp", b"unix_rename_tmpfs\0") { failures += 1; }
     if !test_unix_bind_on(b"/home/.vfstest", b"unix_bind_f2fs\0") { failures += 1; }
     if !test_unix_bind_on(b"/tmp", b"unix_bind_tmpfs\0") { failures += 1; }
     if !test_mknod_nodev() { failures += 1; }
@@ -1661,12 +1675,12 @@ unsafe fn test_fifo_f2fs() -> bool {
     chk!(m1 > m0);
     // Writer with no reader: ENXIO.
     chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == 6);
-    // Reader first: no POLLHUP before a writer, read does not return EOF.
+    // Reader first: no POLLHUP before a writer; read returns 0 (Linux pipe_read: no writers).
     let r = open(a, O_RDONLY | O_NONBLOCK, 0);
     chk!(r >= 0);
     chk!(poll1_(r, 1) & 0x10 == 0);
     let mut buf = [0u8; 8];
-    chk!(read(r, buf.as_mut_ptr(), 8) == -1 && get_errno() == EAGAIN);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0 /* Linux: EOF before any writer */);
     let w = open(a, O_WRONLY | O_NONBLOCK, 0);
     chk!(w >= 0);
     chk!(write(w, b"hi".as_ptr(), 2) == 2);
@@ -1926,6 +1940,148 @@ unsafe fn test_fifo_on(root: &[u8], name: &[u8], which: u32) -> bool {
         }
     }
     unlink(a); unlink(b);
+    report(name, ok)
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_CHDIR_: usize = 49;
+#[cfg(target_arch = "x86_64")]  const SYS_CHDIR_: usize = 80;
+#[cfg(target_arch = "aarch64")] const SYS_TRUNCATE_: usize = 45;
+#[cfg(target_arch = "x86_64")]  const SYS_TRUNCATE_: usize = 76;
+const O_PATH_X: i32 = 0o10000000;
+const EBADF_X: i32 = 9;
+const ENOTDIR_X: i32 = 20;
+const EINVAL_X: i32 = 22;
+
+/// Reviewer-found FIFO gaps (lane fsspecial2), on the filesystem rooted at `root`.
+/// `which`: 0 per-descriptor write right, 1 chdir/truncate never open a FIFO, 2 O_PATH is a path handle,
+/// 3 a blocked open burns no CPU, 4 POLLHUP is per open, 5 O_RDWR releases its writer on close and polls
+/// POLLOUT, 6 non-blocking read before any writer is EOF.
+unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fx_a");
+    unlink(a);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
+    let mut buf = [0u8; 8];
+    chk!(mkfifo_(a) == 0);
+    chmod(a, 0o666);
+    match which {
+        0 => {
+            // A plain O_RDONLY descriptor may not write, even while another description holds O_RDWR.
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let rw = open(a, O_RDWR, 0);
+            chk!(r >= 0 && rw >= 0);
+            chk!(write(r, b"x".as_ptr(), 1) == -1 && get_errno() == EBADF_X);
+            chk!(write(rw, b"y".as_ptr(), 1) == 1);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 1 && buf[0] == b'y');
+            close(rw); close(r);
+        }
+        1 => {
+            // A blocked writer-open must survive chdir()/truncate() probes of the FIFO.
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_writer(a, b"blk\0".as_ptr()) { 0 } else { 1 }); }
+            // fifo_child_writer sleeps 200 ms then opens O_WRONLY (blocks): probe meanwhile and after.
+            usleep(400_000);
+            chk!(syscall1(SYS_CHDIR_, a as usize) as isize == -(ENOTDIR_X as isize));
+            chk!(syscall2(SYS_TRUNCATE_, a as usize, 0) as isize == -(EINVAL_X as isize));
+            let mut st = -1i32;
+            chk!(wait4(pid, &mut st as *mut i32, 1 /* WNOHANG */, core::ptr::null_mut()) == 0); // still blocked
+            let r = open(a, O_RDONLY, 0); // now the real reader releases it
+            chk!(r >= 0);
+            if r >= 0 {
+                chk!(read(r, buf.as_mut_ptr(), 8) == 3);
+                close(r);
+            }
+            wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // A regular blocking open afterwards must not wait on a stale ring.
+            let mut fb = [0u8; 96]; let f = mkpath(&mut fb, root, b"/fx_reg");
+            let fd = open(f, O_RDWR | 0o100, 0o600);
+            chk!(fd >= 0);
+            if fd >= 0 { close(fd); }
+            unlink(f);
+        }
+        2 => {
+            let t0 = mono_ns();
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && mono_ns() - t0 < 100_000_000);
+            // No reader was registered by the O_PATH open: a non-blocking write-only open is still ENXIO.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            if p >= 0 { close(p); }
+        }
+        3 => {
+            // A blocked open parks instead of spinning: the child's CPU time over ~2 s stays near zero.
+            let pid = fork();
+            if pid == 0 { let r = open(a, O_RDONLY, 0); if r >= 0 { close(r); } exit(if r >= 0 { 0 } else { 1 }); }
+            usleep(2_000_000);
+            let w = open(a, O_WRONLY, 0);
+            chk!(w >= 0);
+            let mut st = -1i32;
+            let mut ru = [0i64; 18];
+            wait4(pid, &mut st as *mut i32, 0, ru.as_mut_ptr() as *mut _);
+            chk!(st == 0);
+            let cpu_us = ru[0] * 1_000_000 + ru[1] + ru[2] * 1_000_000 + ru[3];
+            chk!(cpu_us < 300_000);
+            if w >= 0 { close(w); }
+        }
+        4 => {
+            // POLLHUP is per open: reader A open, a writer comes and goes, reader B opens non-blocking
+            // afterwards and has seen no writer, so no POLLHUP for B (A hangs up).
+            let ra = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(ra >= 0 && w >= 0);
+            close(w);
+            let rb = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(rb >= 0);
+            chk!(poll1_(ra, 1) & 0x10 != 0);
+            chk!(poll1_(rb, 1) & 0x10 == 0);
+            // ... and a non-blocking read before any writer is EOF (Linux), not EAGAIN.
+            chk!(read(rb, buf.as_mut_ptr(), 8) == 0);
+            close(ra); close(rb);
+        }
+        5 => {
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let rw = open(a, O_RDWR, 0);
+            chk!(r >= 0 && rw >= 0);
+            chk!(poll1_(rw, 4) & 4 != 0); // O_RDWR descriptor reports POLLOUT
+            chk!(poll1_(r, 1) & 0x10 == 0); // its writer reference is alive
+            close(rw); // the writer reference leaves with the descriptor, not with the last reader
+            chk!(poll1_(r, 1) & 0x10 != 0);
+            close(r);
+        }
+        _ => {
+            chk!(read(open(a, O_RDONLY | O_NONBLOCK, 0), buf.as_mut_ptr(), 8) == 0);
+        }
+    }
+    unlink(a);
+    report(name, ok)
+}
+
+/// A bound socket node on `root` keeps its listener across rename and hard link.
+unsafe fn test_unix_rename_on(root: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96]; let p = mkpath(&mut pb, root, b"/ur_sock");
+    let mut qb = [0u8; 96]; let q = mkpath(&mut qb, root, b"/ur_sock2");
+    let mut lb = [0u8; 96]; let l = mkpath(&mut lb, root, b"/ur_link");
+    unlink(p); unlink(q); unlink(l);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
+    let mut sa = [0u8; 110];
+    let sl = sockaddr_un(p, &mut sa);
+    let s = syscall3(SYS_SOCKET_, 1, 1 | 0o4000, 0);
+    chk!(s >= 0);
+    chk!(syscall3(SYS_BIND_, s as usize, sa.as_ptr() as usize, sl) == 0);
+    chk!(syscall2(SYS_LISTEN_, s as usize, 4) == 0);
+    chk!(link(p, l) == 0);
+    let r = syscall5(SYS_RENAMEAT2, AT_FDCWD as usize, p as usize, AT_FDCWD as usize, q as usize, 0);
+    chk!(r == 0);
+    for target in [q, l] {
+        let mut sb = [0u8; 110];
+        let n = sockaddr_un(target, &mut sb);
+        let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+        chk!(syscall3(SYS_CONNECT_, c as usize, sb.as_ptr() as usize, n) == 0);
+        close(c as i32);
+    }
+    close(s as i32);
+    unlink(q); unlink(l);
     report(name, ok)
 }
 

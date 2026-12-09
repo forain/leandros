@@ -1671,7 +1671,9 @@ pub enum VnodeKind {
     /// /dev/watchdog (10:130): the Linux watchdog uapi, state in `sched::wdtdev`; the last close of the description releases it.
     DevWatchdog,
     /// One end of a pipe.
-    Pipe { ring: usize, is_write: bool },
+    /// `rdwr`: an O_RDWR named-FIFO descriptor (a read end that also holds, and may use, the write end); `wsnap`: the
+    /// ring's `w_opens` when this description opened (Linux `f_version`): POLLHUP only once a writer has come since.
+    Pipe { ring: usize, is_write: bool, rdwr: bool, wsnap: u32 },
     /// One end of a pseudo-terminal pair (`/dev/ptmx` or `/dev/pts/N`).
     ///
     /// Deliberately shaped like `Pipe`: the pool, the rings and the whole
@@ -1921,7 +1923,10 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
     let kind = tbl.fds[fd].kind;
     let local = |tag: u64| Some(fd_poll_tag(&kind, tag, None));
     let (port, dev_id, open_id) = match &kind {
-        VnodeKind::Pipe { ring, is_write } => return local(sched::poll_key_bit(pipe_end_key(*ring, *is_write))),
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
+            let b = sched::poll_key_bit(pipe_end_key(*ring, *is_write));
+            return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*ring)) } else { b });
+        }
         VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, *pair as u32)),
         VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, *slot as u32)),
         VnodeKind::Mq { slot }        => return local(poll_tag(poll_class::MQ, *slot as u32)),
@@ -2067,7 +2072,7 @@ pub fn steal_mounted_file(pid: u32, fd: usize) -> Option<(u32, u32)> {
 /// same open file. None for kinds with no shared object id.
 pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
     match *k {
-        VnodeKind::Pipe { ring, is_write } => Some((1, (ring as u64) << 1 | is_write as u64)),
+        VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring as u64) << 1 | is_write as u64)),
         VnodeKind::Pty { pair, is_master } => Some((2, (pair as u64) << 1 | is_master as u64)),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
         VnodeKind::EventFd { slot } => Some((4, slot as u64)),
@@ -2389,10 +2394,10 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32) -> Result<Vno
         // access mode asked for (O_RDONLY reads, O_WRONLY writes) whichever
         // end the original was. O_RDWR keeps the original's end. The caller
         // takes the endpoint reference once the fd is installed.
-        VnodeKind::Pipe { ring, is_write } => {
+        VnodeKind::Pipe { ring, is_write, wsnap, .. } => {
             let accmode = flags & 0x3;
             let w = match accmode { O_WRONLY => true, O_RDWR => is_write, _ => false };
-            Ok(VnodeKind::Pipe { ring, is_write: w })
+            Ok(VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap })
         }
         // A file on a mounted filesystem: reopen by the path the owning
         // server reports for it, through the ordinary forwarded open, so the
@@ -2974,10 +2979,6 @@ struct PipeRing {
     fifo:        u64,
     /// Mount port of the FIFO (with `fifo`: the ring's identity).
     fifo_port:   u32,
-    /// A FIFO ring has had a writer since its first reader: only then does a writerless ring mean EOF/POLLHUP.
-    wseen:       bool,
-    /// Writer references held by O_RDWR opens (released when the last reader goes).
-    rw_w:        u32,
     /// Opens of this named FIFO so far, per end (Linux `r_counter` / `w_counter`): a blocking open
     /// waits until the counter of the opposite end moves or that end is held.
     r_opens:     u32,
@@ -2992,12 +2993,17 @@ impl PipeRing {
             readers: 0, writers: 0,
             seq: 0,
             reserved: 0,
-            fifo: 0, fifo_port: 0, wseen: false, rw_w: 0, r_opens: 0, w_opens: 0,
+            fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0,
         }
     }
 
-    /// True when a read on an empty ring returns EOF (no writer, and for a FIFO one has been seen).
-    fn no_writer(&self) -> bool { self.writers == 0 && !(self.fifo != 0 && !self.wseen) }
+    /// True when a read on an empty ring returns EOF: no writer (Linux `pipe_read`; a non-blocking reader
+    /// of a never-written FIFO reads 0 too).
+    fn no_writer(&self) -> bool { self.writers == 0 }
+
+    /// POLLHUP for a read end opened when the ring's writer-open counter was `wsnap` (Linux `f_version`
+    /// vs `w_counter`): a writerless FIFO is hung up only once a writer has come since THIS open.
+    fn hup(&self, wsnap: u32) -> bool { self.writers == 0 && (self.fifo == 0 || self.w_opens != wsnap) }
 
     /// Space a writer may fill now: the ring minus its bytes and minus the
     /// space splices have reserved.
@@ -3058,9 +3064,11 @@ static PIPE_RINGS: sched::lockwatch::TrackedMutex<alloc::vec::Vec<PipeRing>> =
 /// Caller must NOT hold the FD_TABLES lock (we take PIPE_RINGS here).
 fn pipe_ref_inc(kind: &VnodeKind) {
     match kind {
-        VnodeKind::Pipe { ring, is_write } => {
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
             let mut rings = PIPE_RINGS.lock();
             if *is_write { rings[*ring].writers += 1; } else { rings[*ring].readers += 1; }
+            // An O_RDWR FIFO description holds both ends: each duplicate of it does too.
+            if *rdwr { rings[*ring].writers += 1; }
         }
         // A pty end is refcounted for exactly the reason a pipe end is: the
         // last master fd closing is the hangup that SIGHUPs the slave's job,
@@ -3094,50 +3102,43 @@ fn pipe_ref_inc(kind: &VnodeKind) {
 /// When the last endpoint on BOTH sides is gone, reset the ring: the allocator
 /// in handle_pipe only reuses slots with `count == 0`, so a pipe abandoned with
 /// unread data would otherwise leak its slot for the lifetime of the system.
-fn pipe_drop_ref(ring: usize, is_write: bool) {
-    let edge = {
+fn pipe_drop_ref(ring: usize, is_write: bool, rdwr: bool) {
+    let (w_edge, r_edge) = {
         let mut rings = PIPE_RINGS.lock();
         if is_write { rings[ring].writers = rings[ring].writers.saturating_sub(1); }
         else        { rings[ring].readers = rings[ring].readers.saturating_sub(1); }
-        // O_RDWR FIFO opens hold writer references that live as long as any reader does.
-        if !is_write && rings[ring].readers == 0 && rings[ring].rw_w > 0 {
-            let w = rings[ring].rw_w; rings[ring].rw_w = 0;
-            rings[ring].writers = rings[ring].writers.saturating_sub(w);
-        }
+        // An O_RDWR FIFO description also holds a writer reference: it goes with the descriptor's own close.
+        if rdwr { rings[ring].writers = rings[ring].writers.saturating_sub(1); }
         // The last writer or reader going away is a new pollable edge (EOF/HUP on
-        // the read end, EPIPE/ERR on the write end) — advance the seq so epoll
+        // the read end, EPIPE/ERR on the write end) -- advance the seq so epoll
         // re-fires it once, edge-triggered.
-        let edge = (is_write && rings[ring].writers == 0) || (!is_write && rings[ring].readers == 0);
-        if edge { rings[ring].seq = rings[ring].seq.wrapping_add(1); }
+        let w_edge = (is_write || rdwr) && rings[ring].writers == 0;
+        let r_edge = !is_write && rings[ring].readers == 0;
+        if w_edge || r_edge { rings[ring].seq = rings[ring].seq.wrapping_add(1); }
         if rings[ring].readers == 0 && rings[ring].writers == 0 {
             rings[ring].read_pos  = 0;
             rings[ring].write_pos = 0;
             rings[ring].count     = 0;
             rings[ring].fifo      = 0;
-            rings[ring].wseen     = false;
-            rings[ring].rw_w      = 0;
             rings[ring].r_opens   = 0;
             rings[ring].w_opens   = 0;
             // The buffer goes with the last end; a new pipe allocates its own.
             rings[ring].buf       = alloc::vec::Vec::new();
         }
-        edge
+        (w_edge, r_edge)
     };
     // A level change too: the read end becomes readable-at-EOF, the write end
-    // POLLERR. Until 2026-09-16 nothing woke a poller (or, now, a parked
-    // blocking read()er/write()r) for a close(2) — only a process exit did, via
-    // the SIGCHLD broadcast — so a live process closing its end left the peer
-    // asleep until some unrelated wake. PIPE_RINGS is released first (lock
-    // order: never take RUN_QUEUE under a server lock).
-    // The last writer leaving is the READ end's edge (EOF), the last reader
-    // leaving the WRITE end's (EPIPE/POLLERR): wake only that end.
-    if edge { sched::wake_poll_key(pipe_end_key(ring, !is_write)); }
+    // POLLERR. PIPE_RINGS is released first (lock order: never take RUN_QUEUE
+    // under a server lock). The last writer leaving is the READ end's edge
+    // (EOF), the last reader leaving the WRITE end's (EPIPE/POLLERR).
+    if w_edge { sched::wake_poll_key(pipe_end_key(ring, false)); }
+    if r_edge { sched::wake_poll_key(pipe_end_key(ring, true)); }
 }
 
 fn pipe_ref_dec(kind: &VnodeKind) {
     match kind {
-        VnodeKind::Pipe { ring, is_write } => {
-            pipe_drop_ref(*ring, *is_write);
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
+            pipe_drop_ref(*ring, *is_write, *rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
             tty_server::pty::drop_ref(*pair as usize, *is_master);
@@ -3190,7 +3191,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
 /// The pipe end `fd` names: `(ring, is_write)`.
 pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(usize, bool)> {
     match vfs_get_node_kind(pid, fd)? {
-        VnodeKind::Pipe { ring, is_write } => Some((ring, is_write)),
+        VnodeKind::Pipe { ring, is_write, .. } => Some((ring, is_write)),
         _ => None,
     }
 }
@@ -8779,12 +8780,13 @@ fn gen_pollfds() -> Option<VnodeKind> {
                     if let Some(c) = cnt { let _ = write!(s, " cnt={}", c); }
                     if let Some(m) = m { let _ = write!(s, " origin={} fence={}", m.origin, m.fence); }
                 }
-                VnodeKind::Pipe { ring, is_write } => {
+                VnodeKind::Pipe { ring, is_write, rdwr, wsnap } => {
                     match PIPE_RINGS.try_lock() {
                         Some(r) => {
                             let r = &r[ring];
                             let ev = if is_write { if r.readers == 0 { POLLERR } else if r.free() >= PIPE_BUF { POLLOUT } else { 0 } }
-                                     else { (if r.count > 0 { POLLIN } else { 0 }) | if r.no_writer() { POLLIN | POLLHUP } else { 0 } };
+                                     else { (if r.count > 0 { POLLIN } else { 0 }) | if r.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
+                                            | if rdwr && r.free() >= PIPE_BUF { POLLOUT } else { 0 } };
                             let _ = write!(s, " rev={:#x}", ev);
                         }
                         None => s.push_str(" rev=?"),
@@ -9890,6 +9892,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // drops its pages after the open, with no VFS lock held.
     let mut trunc_zap: Option<u64> = None;
     let mut fifo_ino: Option<u64> = None;
+    let mut fifo_pending: Option<FifoWait> = None;
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
     } else if let Some(lookup_path) = should_lookup_ramfs(path) {
@@ -10147,10 +10150,9 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                         if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 { return err_reply(-13); }
                         return devnode_open(pid, blk, rdev, flags, mode);
                     }
-                    // A named FIFO: a pipe ring keyed by the entry's inode number (never reused while the
-                    // slot is recycled), like a mounted filesystem's FIFO. Opened after the locks drop.
+                    // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
                     if tmp[idx].is_fifo && flags & O_PATH == 0 {
-                        fifo_ino = Some(tmp[idx].ino);
+                        fifo_ino = Some(tmp[idx].serial);
                         drop(tmp);
                         VnodeKind::DevNull
                     } else {
@@ -10711,8 +10713,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     let reply = call_port(port, proxy);
                     let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
                     if file_id_raw <= -FIFO_BASE {
-                        match fifo_open(pid, port, (-file_id_raw - FIFO_BASE) as u64, flags) {
-                            Ok(k) => { found = Some(k); }
+                        match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                            Ok((k, w)) => { found = Some(k); fifo_pending = w; }
                             Err(e) => return err_reply(e),
                         }
                     } else {
@@ -10741,8 +10743,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             let reply = call_port(port, proxy);
             let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
             if file_id_raw <= -FIFO_BASE {
-                match fifo_open(pid, port, (-file_id_raw - FIFO_BASE) as u64, flags) {
-                    Ok(k) => k,
+                match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                    Ok((k, w)) => { fifo_pending = w; k }
                     Err(e) => return err_reply(e),
                 }
             } else {
@@ -10772,7 +10774,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     }
 
     let kind = match fifo_ino {
-        Some(ino) => match fifo_open(pid, TMPFS_SB, ino, flags) { Ok(k) => k, Err(e) => return err_reply(e) },
+        Some(ino) => match fifo_open(TMPFS_SB, ino, flags) { Ok((k, w)) => { fifo_pending = w; k } Err(e) => return err_reply(e) },
         None => kind,
     };
     if let Some(id) = trunc_zap { sched::zap_backing_all(0, id, 0, u64::MAX); }
@@ -10839,7 +10841,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         };
     }
     match installed {
-        Ok(fd) => val_reply(fd as u64),
+        Ok(fd) => {
+            let mut m = val_reply(fd as u64);
+            if let Some(w) = fifo_pending { fifo_wait_encode(&mut m, w); }
+            m
+        }
         Err(e) => {
             // The open identity claimed above has no fd to own it; release it
             // (and tell the server) rather than leaking the slot.
@@ -10875,7 +10881,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     let _ = call_port(port, proxy);
                 }
                 // A named FIFO end: `fifo_open` took its reference.
-                VnodeKind::Pipe { ring, is_write } => pipe_drop_ref(ring, is_write),
+                VnodeKind::Pipe { ring, is_write, rdwr, .. } => pipe_drop_ref(ring, is_write, rdwr),
                 // No fd owns the description (or, for a /proc snapshot, the
                 // ephemeral slot) this open claimed.
                 VnodeKind::TmpFile { idx, ofd, .. } => {
@@ -11054,7 +11060,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
             }
         }
         VnodeKind::RamFile { .. } => err_reply(-9), // answered above
-        VnodeKind::Pipe { ring, is_write: false } => {
+        VnodeKind::Pipe { ring, is_write: false, .. } => {
             let ring_idx = *ring;
             drop(tbls); // release FD table lock before acquiring pipe lock
             let mut rings = PIPE_RINGS.lock();
@@ -11407,8 +11413,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             if !m && n > 0 { tty_touch(p, true); }
             make_reply(n as i64)
         }
-        // (an O_RDWR FIFO fd is a read end whose ring holds a writer reference: it may write too)
-        VnodeKind::Pipe { ring, is_write } if *is_write || PIPE_RINGS.try_lock().map(|r| r[*ring].rw_w > 0).unwrap_or(false) => {
+        // (an O_RDWR FIFO descriptor is a read end that holds a writer reference: it may write too; a plain O_RDONLY one may not)
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } if *is_write || *rdwr => {
             let ring_idx = *ring;
             drop(tbls);
             let mut rings = PIPE_RINGS.lock();
@@ -11992,8 +11998,8 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
 
     match kind {
-        VnodeKind::Pipe { ring, is_write } => {
-            pipe_drop_ref(ring, is_write);
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
+            pipe_drop_ref(ring, is_write, rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
             tty_server::pty::drop_ref(pair as usize, is_master);
@@ -12231,12 +12237,12 @@ fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message 
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
     let rfd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(-24) };
-    tbl.fds.set(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false },
+    tbl.fds.set(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
                              flags: inherited, in_use: true, ofd: 0 });
     let wfd = match tbl.alloc_fd() { Some(f) => f, None => {
         tbl.fds.clear(rfd); return err_reply(-24);
     }};
-    tbl.fds.set(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true },
+    tbl.fds.set(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
                              flags: inherited | O_WRONLY, in_use: true, ofd: ofd::alloc() });
     tbl.fds[rfd].ofd = ofd::alloc();
     unsafe {
@@ -12542,8 +12548,8 @@ pub fn rekey_table(from: u32, to: u32) {
 fn release_vnode(kind: VnodeKind, pid: u32) {
     if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
     match kind {
-        VnodeKind::Pipe { ring, is_write } => {
-            pipe_drop_ref(ring, is_write);
+        VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
+            pipe_drop_ref(ring, is_write, rdwr);
         }
         VnodeKind::Pty { pair, is_master } => {
             tty_server::pty::drop_ref(pair as usize, is_master);
@@ -15343,7 +15349,8 @@ fn poll_vnode_foreign(kind: &VnodeKind) -> bool {
 /// (`timerfd_key`), `None` for everything else.
 fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
     match kind {
-        VnodeKind::Pipe { ring, is_write } => Some(pipe_end_key(*ring, *is_write)),
+        VnodeKind::Pipe { ring, is_write, rdwr: false, .. } => Some(pipe_end_key(*ring, *is_write)),
+        VnodeKind::Pipe { rdwr: true, .. } => None,
         VnodeKind::EventFd { slot } => Some(eventfd_key(*slot)),
         VnodeKind::Mq { slot } => Some(mqueue::key(*slot)),
         VnodeKind::TimerFd { slot } => Some(timerfd_key(*slot)),
@@ -15386,15 +15393,21 @@ fn poll_vnode(kind: &VnodeKind, pid: u32) -> (u32, u64, u64) {
 fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
     let mut dev_key: Option<u64> = None;
     let r: (u32, u64, u64) = match kind {
-        VnodeKind::Pipe { ring, is_write: false } => {
+        VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
             let ring = &PIPE_RINGS.lock()[r];
             let mut ev = 0;
             if ring.count > 0 { ev |= POLLIN; }
-            if ring.no_writer() { ev |= POLLIN | POLLHUP; } // EOF: read() returns 0 without blocking
-            (ev, ring.seq, sched::poll_key_bit(pipe_rkey(r)))
+            if ring.hup(*wsnap) { ev |= POLLIN | POLLHUP; } // EOF after a writer: read() returns 0 without blocking
+            let mut tag = sched::poll_key_bit(pipe_rkey(r));
+            if *rdwr {
+                // An O_RDWR FIFO descriptor is also its own write end.
+                if ring.free() >= PIPE_BUF { ev |= POLLOUT; }
+                tag |= sched::poll_key_bit(pipe_wkey(r));
+            }
+            (ev, ring.seq, tag)
         }
-        VnodeKind::Pipe { ring, is_write: true } => {
+        VnodeKind::Pipe { ring, is_write: true, .. } => {
             let r = *ring;
             let ring = &PIPE_RINGS.lock()[r];
             let ev = if ring.readers == 0 {
@@ -15885,7 +15898,11 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
                     proxy.data[0..8].copy_from_slice(&(old_ptr as u64).to_le_bytes());
                     proxy.data[8..16].copy_from_slice(&(new_ptr as u64).to_le_bytes());
                     proxy.data[16..24].copy_from_slice(&(flags as u64).to_le_bytes());
-                    call_port(op, proxy)
+                    // A socket node this rename replaces loses its last name: its listener binding goes with it.
+                    let doomed = mounted_sock_last_link(op, &nbuf[..nlen]);
+                    let r = call_port(op, proxy);
+                    if let (true, Some(ino)) = (reply_val(&r) >= 0, doomed) { mounted_sock_forget(op, ino); }
+                    r
                 }
                 (None, None) => err_reply(-30), // EROFS — RAMFS and friends
                 _ => err_reply(-18),            // EXDEV
@@ -16099,10 +16116,12 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
         let mut proxy = Message::empty();
         proxy.tag = VFS_UNLINK;
         proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
+        // A removed socket node takes its listener binding with it (only when this was its last name: a
+        // hard link keeps the inode, and the binding, alive): a new node that reuses the inode number
+        // must not inherit it.
+        let doomed = mounted_sock_last_link(port, raw);
         let reply = call_port(port, proxy);
-        // A removed socket node takes its listener binding with it: a new node that reuses the inode
-        // number at the same path must not inherit it.
-        if reply_val(&reply) >= 0 { MOUNTED_SOCKS.lock().retain(|e| e.0 != raw); }
+        if let (true, Some(ino)) = (reply_val(&reply) >= 0, doomed) { mounted_sock_forget(port, ino); }
         return reply;
     }
     err_reply(-30) // EROFS
@@ -16277,89 +16296,104 @@ fn open_dev_identity(path: &[u8]) -> Option<(bool, u32, u32)> {
 /// succeeds), then the kernel waits on [`fifo_wait_take`] / [`fifo_wait_ready`] after the descriptor exists.
 pub const TMPFS_SB: u32 = u32::MAX;
 const O_NONBLOCK_FLAG: u32 = 0o4000;
-/// (pid, ring, is_write, opposite-end open counter at open time) of a blocking FIFO open in flight.
-static FIFO_WAIT: Mutex<Vec<(u32, usize, bool, u32)>> = Mutex::new(Vec::new());
+/// A blocking FIFO open in flight: `(ring, is_write, opposite-end open counter at open time)`. It travels in
+/// the open's reply ([`fifo_wait_encode`]); the open syscall waits ([`fifo_wait_ready`]); callers that cannot
+/// wait never open a FIFO (chdir/truncate stat first and refuse it).
+pub type FifoWait = (usize, bool, u32);
 
-fn fifo_open(pid: u32, sb: u32, id: u64, flags: u32) -> Result<VnodeKind, i32> {
-    // `id` = inode generation (low 24 bits) << 32 | inode: a reused inode number is a different FIFO.
+fn fifo_open(sb: u32, id: u64, flags: u32) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    // `id` = inode generation << 32 | inode: a reused inode number is a different FIFO.
     let acc = flags & 3;
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
     let key = id | (1u64 << 63);
-    let mut buf = alloc::vec::Vec::new();
-    if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return Err(-23); }
-    buf.resize(PIPE_RING_SIZE, 0u8);
+    let mut buf: Option<alloc::vec::Vec<u8>> = None;
     let mut rings = PIPE_RINGS.lock();
-    let ring = match rings.iter().position(|r| r.fifo == key && r.fifo_port == sb) {
-        Some(i) => i,
-        None => {
-            // No reader anywhere: a non-blocking write-only open is ENXIO (it never creates the ring).
-            if is_write && nonblock { return Err(-6); }
-            let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
-            let i = match found {
-                Some(i) => i,
-                None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
-                    rings.push(PipeRing::new());
-                    rings.len() - 1
-                }
-                None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
-            };
-            rings[i].buf = buf;
-            rings[i].fifo = key;
-            rings[i].fifo_port = sb;
-            rings[i].wseen = false;
-            rings[i].r_opens = 0;
-            rings[i].w_opens = 0;
-            rings[i].rw_w = 0;
-            i
-        }
+    let ring = loop {
+        if let Some(i) = rings.iter().position(|r| r.fifo == key && r.fifo_port == sb) { break i; }
+        // No reader anywhere: a non-blocking write-only open is ENXIO (it never creates the ring).
+        if is_write && nonblock { return Err(-6); }
+        // The 64 KiB buffer is only needed when this open creates the ring (allocated with the lock dropped).
+        let Some(b) = buf.take() else {
+            drop(rings);
+            let mut b = alloc::vec::Vec::new();
+            if b.try_reserve_exact(PIPE_RING_SIZE).is_err() { return Err(-23); }
+            b.resize(PIPE_RING_SIZE, 0u8);
+            buf = Some(b);
+            rings = PIPE_RINGS.lock();
+            continue;
+        };
+        let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
+        let i = match found {
+            Some(i) => i,
+            None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
+                rings.push(PipeRing::new());
+                rings.len() - 1
+            }
+            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
+        };
+        rings[i].buf = b;
+        rings[i].fifo = key;
+        rings[i].fifo_port = sb;
+        rings[i].r_opens = 0;
+        rings[i].w_opens = 0;
+        break i;
     };
-    let mut wait: Option<(bool, u32)> = None;
+    let mut wait: Option<FifoWait> = None;
+    let mut wsnap = 0u32;
     if is_write {
         if rings[ring].readers == 0 {
             if nonblock { return Err(-6); }
-            wait = Some((true, rings[ring].r_opens));
+            wait = Some((ring, true, rings[ring].r_opens));
         }
         rings[ring].writers += 1;
         rings[ring].w_opens = rings[ring].w_opens.wrapping_add(1);
-        rings[ring].wseen = true;
     } else {
-        if acc == 0 && rings[ring].writers == 0 && !nonblock { wait = Some((false, rings[ring].w_opens)); }
+        if rings[ring].writers == 0 {
+            if acc == 0 && !nonblock { wait = Some((ring, false, rings[ring].w_opens)); }
+            // Linux f_version: a non-blocking reader that finds no writer sees no POLLHUP until one has come.
+            if nonblock { wsnap = rings[ring].w_opens; }
+        }
         rings[ring].readers += 1;
         rings[ring].r_opens = rings[ring].r_opens.wrapping_add(1);
         if acc == 2 {
-            // O_RDWR: never blocks, holds both ends. The fd is the read end; the writer reference rides with the readers.
+            // O_RDWR: never blocks, holds both ends; the descriptor owns its writer reference (dropped with it).
             rings[ring].writers += 1;
-            rings[ring].rw_w += 1;
             rings[ring].w_opens = rings[ring].w_opens.wrapping_add(1);
-            rings[ring].wseen = true;
         }
     }
     drop(rings);
     // The opposite end's arrival is a pollable edge for whoever waits on this ring.
     sched::request_poll_wake_key(pipe_rkey(ring));
-    if let Some((w, snap)) = wait {
-        let mut q = FIFO_WAIT.lock();
-        q.retain(|e| e.0 != pid);
-        q.push((pid, ring, w, snap));
-    }
-    Ok(VnodeKind::Pipe { ring, is_write })
+    Ok((VnodeKind::Pipe { ring, is_write, rdwr: acc == 2, wsnap }, wait))
 }
 
-/// The blocking FIFO open `pid` just made (if any): `(ring, is_write, opposite-end counter)`.
-pub fn fifo_wait_take(pid: u32) -> Option<(usize, bool, u32)> {
-    let mut q = FIFO_WAIT.lock();
-    let i = q.iter().position(|e| e.0 == pid)?;
-    let e = q.swap_remove(i);
-    Some((e.1, e.2, e.3))
+/// Pack a pending FIFO open into an open reply's spare words: `data[8..16]` = 1 (waiting for a reader) or
+/// 2 (waiting for a writer), `data[16..24]` = ring, `data[24..32]` = the opposite-end counter.
+fn fifo_wait_encode(m: &mut Message, w: FifoWait) {
+    m.data[8..16].copy_from_slice(&(if w.1 { 1u64 } else { 2u64 }).to_le_bytes());
+    m.data[16..24].copy_from_slice(&(w.0 as u64).to_le_bytes());
+    m.data[24..32].copy_from_slice(&(w.2 as u64).to_le_bytes());
+}
+
+/// The blocking FIFO open an open reply carries, if any.
+pub fn fifo_wait_decode(m: &Message) -> Option<FifoWait> {
+    let tag = u64::from_le_bytes(m.data[8..16].try_into().ok()?);
+    if tag != 1 && tag != 2 { return None; }
+    let ring = u64::from_le_bytes(m.data[16..24].try_into().ok()?) as usize;
+    let snap = u64::from_le_bytes(m.data[24..32].try_into().ok()?) as u32;
+    Some((ring, tag == 1, snap))
 }
 
 /// A blocking FIFO open may complete: the opposite end is held, or was opened since this open began.
-pub fn fifo_wait_ready(w: (usize, bool, u32)) -> bool {
+pub fn fifo_wait_ready(w: FifoWait) -> bool {
     let rings = PIPE_RINGS.lock();
     let r = match rings.get(w.0) { Some(r) => r, None => return true };
     if w.1 { r.readers > 0 || r.r_opens != w.2 } else { r.writers > 0 || r.w_opens != w.2 }
 }
+
+/// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
+pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
     let (major, minor) = dev_major_minor(rdev as u64);
@@ -16480,12 +16514,19 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
 // (ECONNREFUSED), as on Linux. unlink needs no hook: connect re-stats the path
 // and only honours an entry whose inode number still matches.
 
-/// (mount-server path, st_ino, net sock_id)
-static MOUNTED_SOCKS: Mutex<Vec<(Vec<u8>, u64, u64)>> = Mutex::new(Vec::new());
+/// (mount port, st_ino, net sock_id, path hint). The binding belongs to the INODE: connect finds it by the
+/// inode the path resolves to, so a rename or hard link of the node still connects. The path is only a hint
+/// for pruning a full table.
+static MOUNTED_SOCKS: Mutex<Vec<(u32, u64, u64, Vec<u8>)>> = Mutex::new(Vec::new());
 const MOUNTED_SOCKS_MAX: usize = 1024;
 
 /// lstat `path` on its mount server: (mode, uid, gid, ino) or -errno.
 fn mounted_lstat(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
+    mounted_lstat_n(port, path).map(|(m, u, g, i, _)| (m, u, g, i))
+}
+
+/// [`mounted_lstat`] plus st_nlink.
+fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), i32> {
     let mut pb: Vec<u8> = Vec::new();
     if pb.try_reserve_exact(path.len() + 1).is_err() { return Err(-12); }
     pb.extend_from_slice(path);
@@ -16501,14 +16542,27 @@ fn mounted_lstat(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
     unsafe {
         let ino = (p.add(8) as *const u64).read_unaligned();
         #[cfg(target_arch = "x86_64")]
-        let (mode, uid, gid) = ((p.add(24) as *const u32).read_unaligned(),
-            (p.add(28) as *const u32).read_unaligned(), (p.add(32) as *const u32).read_unaligned());
+        let (mode, uid, gid, nlink) = ((p.add(24) as *const u32).read_unaligned(),
+            (p.add(28) as *const u32).read_unaligned(), (p.add(32) as *const u32).read_unaligned(),
+            (p.add(16) as *const u64).read_unaligned());
         #[cfg(not(target_arch = "x86_64"))]
-        let (mode, uid, gid) = ((p.add(16) as *const u32).read_unaligned(),
-            (p.add(24) as *const u32).read_unaligned(), (p.add(28) as *const u32).read_unaligned());
-        Ok((mode, uid, gid, ino))
+        let (mode, uid, gid, nlink) = ((p.add(16) as *const u32).read_unaligned(),
+            (p.add(24) as *const u32).read_unaligned(), (p.add(28) as *const u32).read_unaligned(),
+            (p.add(20) as *const u32).read_unaligned() as u64);
+        Ok((mode, uid, gid, ino, nlink))
     }
 }
+
+/// The inode number of the socket node at `path` when that name is its last (nlink <= 1), else None.
+fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
+    match mounted_lstat_n(port, path) {
+        Ok((mode, _, _, ino, nlink)) if mode & 0o170000 == 0o140000 && nlink <= 1 => Some(ino),
+        _ => None,
+    }
+}
+
+/// Drop the listener binding of inode `ino` on mount `port`.
+fn mounted_sock_forget(port: u32, ino: u64) { MOUNTED_SOCKS.lock().retain(|e| !(e.0 == port && e.1 == ino)); }
 
 fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     let port = match find_mount_port(rpath) { Some(p) => p, None => return -95 };
@@ -16528,19 +16582,19 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     if r < 0 { return r as i32; } // -17 EEXIST, -2 ENOENT, -13 EACCES, -28 ENOSPC...
     let ino = match mounted_lstat(port, rpath) { Ok((_, _, _, i)) => i, Err(e) => return e };
     let mut t = MOUNTED_SOCKS.lock();
-    t.retain(|e| e.0 != rpath);
+    t.retain(|e| !(e.0 == port && e.1 == ino));
     if t.len() >= MOUNTED_SOCKS_MAX {
-        // Drop entries whose node is gone or was replaced.
-        let snap: Vec<(Vec<u8>, u64, u64)> = core::mem::take(&mut *t);
+        // Drop entries whose node is gone or was replaced (judged by the path it was bound at).
+        let snap: Vec<(u32, u64, u64, Vec<u8>)> = core::mem::take(&mut *t);
         drop(t);
         let keep: Vec<_> = snap.into_iter().filter(|e| {
-            find_mount_port(&e.0).map_or(false, |p| matches!(mounted_lstat(p, &e.0), Ok((_, _, _, i)) if i == e.1))
+            matches!(mounted_lstat(e.0, &e.3), Ok((_, _, _, i)) if i == e.1)
         }).collect();
         t = MOUNTED_SOCKS.lock();
         t.extend(keep);
         if t.len() >= MOUNTED_SOCKS_MAX { return -28; }
     }
-    t.push((rpath.to_vec(), ino, sock_id));
+    t.push((port, ino, sock_id, rpath.to_vec()));
     0
 }
 
@@ -16555,10 +16609,9 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
     let meta = xattr::FileMeta { mode: mode as u16, uid, gid };
     if !xattr::may_access(&meta, &cred, None, xattr::MAY_WRITE) { return -13; }
     let mut t = MOUNTED_SOCKS.lock();
-    match t.iter().position(|e| e.0 == rpath) {
-        Some(i) if t[i].1 == ino => t[i].2 as i64,
-        Some(i) => { t.swap_remove(i); -111 } // replaced node
-        None => -111,                         // stale node: no listener
+    match t.iter().position(|e| e.0 == port && e.1 == ino) {
+        Some(i) => t[i].2 as i64,
+        None => -111, // stale node: no listener
     }
 }
 

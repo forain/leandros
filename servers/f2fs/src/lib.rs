@@ -5632,7 +5632,7 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     w32(&mut buf, 84, parent_ino); // i_pino
     // i_generation (@68): a fresh nonzero value per inode so a reused inode
     // number never answers a stale file handle.
-    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x7FFF_FFFF) | 1); // 31 bits: the VFS_INO_PATH reply packs it above bit 32 of a signed i64
+    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x00FF_FFFF) | 1); // 24 bits: the FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could alias a reused inode's FIFO ring)
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
@@ -7353,7 +7353,8 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
             }
-            if fmt == S_IFIFO {
+            // An O_PATH open is a path handle, never an end of the FIFO (the VFS would register a reader).
+            if fmt == S_IFIFO && flags & O_PATH == 0 {
                 let g = (r32(iblk, 68) & 0xff_ffff) as i64;
                 return make_reply(-(FIFO_BASE + (g << 32 | ino as i64)));
             }
