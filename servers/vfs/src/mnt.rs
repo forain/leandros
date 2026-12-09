@@ -135,6 +135,10 @@ fn walk(t: &[Mnt], path: &[u8]) -> Option<Xlat> {
         }
     }
     let m = &t[cur];
+    // The root path "/" of the walked mount (rem == "/" when nothing was
+    // consumed): the mount's own root, not root + "/", so a descriptor opened
+    // on a tmpfs root (hidden pool path) round-trips through `reverse`.
+    if rem == b"/" { rem = &rem[..0]; }
     let backing = join(&m.root, rem);
     // The hidden superblock space is reachable only through a mount whose
     // root is in it (a bind of `/` must not expose it).
