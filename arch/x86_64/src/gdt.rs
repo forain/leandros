@@ -135,15 +135,62 @@ const MC_STACK_SIZE: usize = 8192;
 pub const IST_CANARY: u64 = 0x4953_545F_4755_4152; // "IST_GUAR"
 
 #[repr(C, align(4096))]
-struct IstStack<const N: usize>([u8; N]);
+struct IstStack<const N: usize> {
+    /// Never mapped once `install_ist_guards` ran: an overflow of the stack
+    /// above faults (-> #DF on the DF stack, which names it) instead of
+    /// running into the previous CPU's stack.
+    guard: [u8; 4096],
+    stack: [u8; N],
+}
 
-static mut DF_STACKS: [IstStack<DF_STACK_SIZE>; MAX_CPUS] = [const { IstStack([0; DF_STACK_SIZE]) }; MAX_CPUS];
-static mut NMI_STACKS: [IstStack<NMI_STACK_SIZE>; MAX_CPUS] = [const { IstStack([0; NMI_STACK_SIZE]) }; MAX_CPUS];
-static mut MC_STACKS: [IstStack<MC_STACK_SIZE>; MAX_CPUS] = [const { IstStack([0; MC_STACK_SIZE]) }; MAX_CPUS];
+static mut DF_STACKS: [IstStack<DF_STACK_SIZE>; MAX_CPUS] = [const { IstStack { guard: [0; 4096], stack: [0; DF_STACK_SIZE] } }; MAX_CPUS];
+static mut NMI_STACKS: [IstStack<NMI_STACK_SIZE>; MAX_CPUS] = [const { IstStack { guard: [0; 4096], stack: [0; NMI_STACK_SIZE] } }; MAX_CPUS];
+static mut MC_STACKS: [IstStack<MC_STACK_SIZE>; MAX_CPUS] = [const { IstStack { guard: [0; 4096], stack: [0; MC_STACK_SIZE] } }; MAX_CPUS];
 
-fn df_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(DF_STACKS[cpu]) as usize } }
-fn nmi_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(NMI_STACKS[cpu]) as usize } }
-fn mc_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(MC_STACKS[cpu]) as usize } }
+fn df_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(DF_STACKS[cpu].stack) as usize } }
+fn nmi_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(NMI_STACKS[cpu].stack) as usize } }
+fn mc_base(cpu: usize) -> usize { unsafe { core::ptr::addr_of!(MC_STACKS[cpu].stack) as usize } }
+
+/// Unmap the guard page below every IST stack of every CPU (BSP, once,
+/// before the APs run). Returns the number installed; 0 if the kernel image
+/// is not mapped with 4 KiB pages here (the stacks then keep their canaries).
+pub fn install_ist_guards() -> usize {
+    let mut n = 0;
+    for cpu in 0..MAX_CPUS {
+        for base in [df_base(cpu), nmi_base(cpu), mc_base(cpu)] {
+            if mm::paging::unmap_image_guard(base - 4096) { n += 1; } else { return n; }
+        }
+    }
+    n
+}
+
+/// Deepest use of the DF, NMI and MC IST stacks over all CPUs, in bytes
+/// (the stacks are zeroed .bss: the lowest non-zero word above the canary).
+pub fn ist_max_depths() -> (usize, usize, usize) {
+    fn depth(base: usize, size: usize) -> usize {
+        let mut a = base + 8;
+        while a < base + size && unsafe { core::ptr::read_volatile(a as *const u64) } == 0 { a += 8; }
+        base + size - a
+    }
+    let (mut d, mut n, mut m) = (0, 0, 0);
+    for cpu in 0..MAX_CPUS {
+        d = d.max(depth(df_base(cpu), DF_STACK_SIZE));
+        n = n.max(depth(nmi_base(cpu), NMI_STACK_SIZE));
+        m = m.max(depth(mc_base(cpu), MC_STACK_SIZE));
+    }
+    (d, n, m)
+}
+
+/// Which IST stack's guard page does `sp` point into (or just below the
+/// stack it protects)? For the #DF report.
+pub fn ist_guard_hit(sp: usize) -> Option<&'static str> {
+    for cpu in 0..MAX_CPUS {
+        for (name, base) in [("df", df_base(cpu)), ("nmi", nmi_base(cpu)), ("mc", mc_base(cpu))] {
+            if sp >= base - 4096 - 256 && sp < base + 256 { return Some(name); }
+        }
+    }
+    None
+}
 
 /// `[lo, hi)` of `cpu`'s NMI stack (`hi` is the value in TSS.ist[IST_NMI-1]).
 pub fn nmi_stack_bounds(cpu: usize) -> (u64, u64) {

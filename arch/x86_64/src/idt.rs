@@ -163,6 +163,15 @@ fn serial_hex64(v: u64) {
     serial_str(&buf);
 }
 
+/// Print a u64 in decimal.
+#[cfg(target_arch = "x86_64")]
+fn serial_dec(mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    serial_str(&buf[i..]);
+}
+
 // ── Exception entry point shared by all handlers ──────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
@@ -286,8 +295,27 @@ fn fatal_exception(frame: &InterruptStackFrame, vector: u64, error_code: u64) ->
 #[cfg(target_arch = "x86_64")]
 fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
     // May have landed in a ring-0 window with user GS: the printer calls cpu_id().
-    unsafe { super::syscall::set_cpu_gs(crate::smp::arch_cpu_id_paranoid()); }
+    let cpu = unsafe { crate::smp::arch_cpu_id_paranoid() };
+    unsafe { super::syscall::set_cpu_gs(cpu); }
+    // A kernel stack overflow ends here: the #PF on the guard page could not
+    // push its frame, so the CPU escalated to #DF on its own IST stack.
+    let mut overflow = false;
+    if vector == 8 && frame.cs & 3 == 0 {
+        let sp = frame.sp as usize;
+        if let Some(kind) = crate::gdt::ist_guard_hit(sp).map(|k| ("ist-", k)).or_else(|| mm::kstack::describe(sp).map(|k| ("", k))) {
+            serial_str(b"[KERN] kernel stack overflow cpu="); serial_dec(cpu as u64);
+            serial_str(b" task="); serial_dec(sched::current_pid() as u64);
+            serial_str(b" sp=0x"); serial_hex64(frame.sp);
+            serial_str(b" rip=0x"); serial_hex64(frame.ip);
+            serial_str(b" ("); serial_str(kind.0.as_bytes()); serial_str(kind.1.as_bytes()); serial_str(b" stack guard)\r\n");
+            overflow = true;
+        }
+    }
     print_exception(frame, vector, error_code);
+    if overflow {
+        extern "C" { fn kernel_fatal_halt() -> !; } // board reset policy, as a panic
+        unsafe { kernel_fatal_halt() }
+    }
     loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
 }
 

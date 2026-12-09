@@ -903,7 +903,7 @@ impl Task {
             ctx: if entry == 0 {
                 CpuContext::zeroed()
             } else {
-                 CpuContext::new_task(entry, mm::phys_to_virt(stack_base) + stack_size)
+                 CpuContext::new_task(entry, stack_base + stack_size)
             },
             page_table,
             kernel_stack: stack_base,
@@ -1017,7 +1017,7 @@ impl Task {
         let msg1 = b"Task::new_kernel_inplace: starting\r\n";
         for &b in msg1 { arch_serial_putc(b); }
 
-        let stack_top = mm::phys_to_virt(stack_base) + stack_size;
+        let stack_top = stack_base + stack_size;
 
         let msg2 = b"Task::new_kernel_inplace: about to write pid to addr=";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1321,7 +1321,7 @@ impl Task {
         pid: Pid,
         user_entry: usize,
         user_sp: usize,
-        kernel_stack_phys: usize,
+        kernel_stack_base: usize,
         kernel_stack_size: usize,
         page_table: usize,
     ) -> alloc::boxed::Box<Self> {
@@ -1329,7 +1329,7 @@ impl Task {
         let debug_msg = b"Task::new_userspace: creating userspace task\r\n";
         for &b in debug_msg { unsafe { arch_serial_putc(b); } }
 
-        let kernel_stack_virt = mm::phys_to_virt(kernel_stack_phys);
+        let kernel_stack_virt = kernel_stack_base;
 
         let mut task = Task {
             pid,
@@ -1358,7 +1358,7 @@ impl Task {
             ctx: crate::context::CpuContext::new_user_task_with_pt(user_entry, user_sp, kernel_stack_virt + kernel_stack_size, page_table),
             page_table,
 
-            kernel_stack: kernel_stack_phys,
+            kernel_stack: kernel_stack_base,
             blocked_on: None,
             poll_deadline: u64::MAX,
             rt_wait: 0,
