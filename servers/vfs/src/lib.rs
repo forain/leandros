@@ -7749,7 +7749,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     // (ns mountpoint, backing root, fstype, device, flags)
     let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8)> = Vec::new();
     let mut have_root = false;
-    for m in list_mounts().iter().filter(|m| m.in_use) {
+    for m in list_mounts().iter().filter(|m| m.in_use && !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let mut fl = mnt::MNT_RELATIME;
         if m.nosuid { fl |= mnt::MNT_NOSUID; }

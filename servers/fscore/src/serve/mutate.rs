@@ -170,8 +170,8 @@ impl Serve {
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
                 let tmpf = self.tmpfile_src(of);
-                let src = match tmpf {
-                    Some(ino) => Node { ino, v: self.iview(host, ino, None, None)? },
+                let src = match &tmpf {
+                    Some((ino, _)) => { let ino = *ino; Node { ino, v: self.iview(host, ino, None, None)? } }
                     None => self.walk(host, rel(self.prefix, of), of, false, c, cx)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
@@ -187,10 +187,10 @@ impl Serve {
                 self.drop_inode(src.ino);
                 let e = e?;
                 self.seed(host, p.ino, &name, &e);
-                if tmpf.is_some() {
+                if let Some((_, tp)) = &tmpf {
                     // The descriptor now names the file.
                     let nfull = normalize(nf);
-                    for f in self.files.lock().iter_mut().flatten() { if f.ino == src.ino && f.path == of { f.path = nfull.clone(); } }
+                    for f in self.files.lock().iter_mut().flatten() { if f.ino == src.ino && &f.path == tp { f.path = nfull.clone(); } }
                 }
                 Ok(0)
             })(),
@@ -420,10 +420,12 @@ impl Serve {
     }
 
     /// The inode of the open O_TMPFILE descriptor that `p` (`<dir>/#tmpfile:<ino>`) names.
-    fn tmpfile_src(&self, p: &[u8]) -> Option<u64> {
+    fn tmpfile_src(&self, p: &[u8]) -> Option<(u64, Vec<u8>)> {
+        // An unlinked descriptor reads as `<path> (deleted)` (VFS_FD_PATH).
+        let p = p.strip_suffix(b" (deleted)".as_slice()).unwrap_or(p);
         let i = p.iter().rposition(|&x| x == b'/')?;
         let ino: u64 = core::str::from_utf8(p[i + 1..].strip_prefix(b"#tmpfile:")?).ok()?.parse().ok()?;
-        self.files.lock().iter().flatten().any(|f| f.ino == ino && f.path == p).then_some(ino)
+        self.files.lock().iter().flatten().any(|f| f.ino == ino && f.path == p).then(|| (ino, p.to_vec()))
     }
 
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
