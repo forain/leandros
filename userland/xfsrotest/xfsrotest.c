@@ -350,9 +350,15 @@ static void exec_tests(void) {
 		char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, rel);
 		struct stat st;
 		if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111) || st.st_size < 64) continue;
-		int fd = open(fp, O_RDONLY); uint8_t h[4] = {0};
-		if (fd >= 0) { if (read(fd, h, 4) != 4) h[0] = 0; close(fd); }
-		if (h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') snprintf(found, sizeof found, "%s", fp);
+		int fd = open(fp, O_RDONLY); uint8_t h[20] = {0};
+		if (fd >= 0) { if (read(fd, h, 20) != 20) h[0] = 0; close(fd); }
+		/* an ELF of this guest's architecture (e_machine at offset 18) */
+#if defined(__x86_64__)
+		const int mach = 62;
+#else
+		const int mach = 183;
+#endif
+		if (h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' && (h[18] | h[19] << 8) == mach) snprintf(found, sizeof found, "%s", fp);
 	}
 	if (!found[0]) { printf("exec: no ELF executable on this image, skipped\n"); return; }
 	char *av[] = {found, (char *)"--version", NULL};

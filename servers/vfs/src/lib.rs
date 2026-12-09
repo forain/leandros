@@ -1830,6 +1830,19 @@ pub fn fd_rwf_nowait_capable(pid: u32, fd: usize) -> Option<bool> {
         | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }))
 }
 
+/// The open flags of `fd` when it is a regular file (a mounted volume's, a tmpfs/ramfs file): what
+/// pread/pwrite check the access mode and O_PATH against.
+pub fn fd_regular_flags(pid: u32, fd: usize) -> Option<u32> {
+    let pid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let tbl = find_tbl(pid, &mut tbls)?;
+    if !tbl.fds.used(fd) { return None; }
+    match tbl.fds[fd].kind {
+        VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } => Some(tbl.fds[fd].flags),
+        _ => None,
+    }
+}
+
 /// The open flags of `fd` (O_ACCMODE, O_APPEND, ...), if it is open.
 pub fn fd_flags(pid: u32, fd: usize) -> Option<u32> {
     let pid = sched::tgid_of(pid);
@@ -2692,6 +2705,7 @@ pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fst
     if let Some(i) = m.iter().position(|e| !e.in_use) {
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
+        fscore::fast::bind(port, r.id);
         m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         recount_tmp_nested(&*m);
     }

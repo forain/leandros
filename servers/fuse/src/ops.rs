@@ -582,11 +582,26 @@ fn _unused(_: String) {}
 
 fn fast_cr(pid: u32) -> Cr { let cred = vfs_server::cred_of(pid); Cr { uid: cred.euid, gid: cred.egid, pid } }
 
-pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64) -> isize {
+/// The same gates `dispatch` applies before a request reaches the daemon: dead connection,
+/// allow_other, and (for writes) a read-only mount.
+fn fast_gate(ci: usize, c: &Cr, write: bool) -> Result<(), isize> {
+    let (uid, allow, dead, rdonly) = {
+        let mut g = CONNS.lock();
+        let cn = conn_mut(&mut g, ci).ok_or(-19isize)?;
+        (cn.uid, cn.allow_other, cn.dead, cn.rdonly)
+    };
+    if dead { return Err(ENOTCONN as isize); }
+    if !allow && c.uid != uid { return Err(-13); }
+    if write && rdonly { return Err(-30); }
+    Ok(())
+}
+
+pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, pid: u32) -> isize {
     let Some(ci) = conn_by_port(port) else { return -19 };
+    let c = fast_cr(pid);
+    if let Err(x) = fast_gate(ci, &c, false) { return x; }
     let (id, fh, dir, _) = match nodefile(ci, fid) { Ok(x) => x, Err(m) => return arg(&m, 0) as i64 as isize };
     if dir { return -21; }
-    let c = fast_cr(0);
     let count = count.min(1 << 20);
     let mut done = 0usize;
     while done < count {
@@ -600,6 +615,32 @@ pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64) -> 
         if !put(buf + done as u64, &r[..got]) { return if done > 0 { done as isize } else { -14 }; }
         done += got; pos += got as u64;
         if got < n { break; }
+    }
+    done as isize
+}
+
+/// pwrite(2): WRITE requests at `pos` (EOF with `append`); the descriptor's offset is never touched.
+pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, append: bool, pid: u32) -> isize {
+    let Some(ci) = conn_by_port(port) else { return -19 };
+    let c = fast_cr(pid);
+    if let Err(x) = fast_gate(ci, &c, true) { return x; }
+    let (id, fh, dir, _) = match nodefile(ci, fid) { Ok(x) => x, Err(m) => return arg(&m, 0) as i64 as isize };
+    if dir { return -21; }
+    if append {
+        pos = match getattr(ci, id, Some(fh), &c) { Ok(a) => a.size(), Err(x) => return x as isize };
+    }
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(maxw(ci));
+        let Some(data) = get(buf + done as u64, n) else { return if done > 0 { done as isize } else { -14 } };
+        let mut wi = [0u8; 40];
+        wi[0..8].copy_from_slice(&fh.to_le_bytes());
+        wi[8..16].copy_from_slice(&pos.to_le_bytes());
+        wi[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        let r = match call(ci, WRITE, id, &c, &[&wi, &data]) { Ok(r) => r, Err(x) => { if done > 0 { break; } return x as isize; } };
+        let w = (u32_at(&r, 0) as usize).min(n);
+        done += w; pos += w as u64;
+        if w < n { break; }
     }
     done as isize
 }

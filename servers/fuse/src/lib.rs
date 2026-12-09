@@ -81,17 +81,17 @@ pub(crate) fn reply(v: i64) -> Message {
 }
 
 /// Register `/dev/fuse` (char 10:229). Returns the device server's port.
-/// `fscore::fast` backend. pread was EBADF here before (the kernel handed fuse ports to f2fs); pwrite
-/// and mmap/exec stay on the message path (a fault cannot wait for the daemon).
+/// `fscore::fast` backend: positional pread/pwrite go straight to the daemon with the caller's
+/// credentials; mmap/exec stay on the message path (a fault cannot wait for the daemon).
 struct FuseFast;
 static FUSE_FAST: FuseFast = FuseFast;
 
 impl fscore::fast::FastFs for FuseFast {
-    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        ops::fast_pread(port, file_id, dst as u64, len, pos)
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
+        Some(ops::fast_pread(port, file_id, dst as u64, len, pos, pid))
     }
-    fn pwrite(&self, _port: u32, _file_id: u64, _src: *const u8, _len: usize, _pos: u64, _append: bool, _pid: u32) -> isize {
-        fscore::fast::ENOSYS
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+        Some(ops::fast_pwrite(port, file_id, src as u64, len, pos, append, pid))
     }
     fn can_map(&self) -> bool { false }
     fn close(&self, port: u32, file_id: u64) { ops::fast_close(port, file_id) }

@@ -340,7 +340,7 @@ fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
             tbl.v.len() - 1
         }
     };
-    let key = fscore::fast::cache_key(port, ino);
+    let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
     tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1 });
     tbl.by_key.insert((sb, ino), i);
     fscore::fast::pin(port, ino);
@@ -4657,11 +4657,14 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     // A file on a mounted volume: a real positional read (through the page
     // cache), the descriptor's offset untouched — threads sharing a
     // descriptor (SQLite) no longer race on a seek/read/seek-back.
+    // Opened without read access (O_WRONLY), or O_PATH: EBADF on every filesystem.
+    const O_WRONLY: u32 = 1;
+    const O_PATH: u32 = 0o10000000;
+    if let Some(fl) = vfs::fd_regular_flags(pid, fd) {
+        if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
+    }
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
-        const O_PATH: u32 = 0o10000000;
-        if flags & O_PATH != 0 { return -9; }
-        let r = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
-        if r != fscore::fast::ENOSYS { return r; }
+        if let Some(r) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return r; }
         // The filesystem has no direct path: seek/read/seek-back below.
     }
     // A block-device node: positional in the VFS itself, so threads sharing
@@ -4709,13 +4712,17 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
+    const O_APPEND: u32 = 0o2000;
+    const O_PATH: u32 = 0o10000000;
+    // Opened read-only (or O_PATH): EBADF on every filesystem.
+    if let Some(fl) = vfs::fd_regular_flags(pid, fd) {
+        if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
+    }
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
-        const O_PATH: u32 = 0o10000000;
-        const O_APPEND: u32 = 0o2000;
-        if flags & O_PATH != 0 { return -9; }
-        let r = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
-                                     match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid);
-        if r != fscore::fast::ENOSYS { return r; }
+        if let Some(r) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
+                                              match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
+            return r;
+        }
     }
     // A block-device node: positional in the VFS itself, so threads sharing
     // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps

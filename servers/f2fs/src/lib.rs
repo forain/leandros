@@ -3053,7 +3053,7 @@ fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
 fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
     if mm::pagecache::dirty_pages() == 0 { return 0; }
     let (lo, hi) = match port {
-        Some(p) => (page_cache_key(p, 0), page_cache_key(p, u32::MAX)),
+        Some(p) => match fscore::fast::key_range_of_port(p) { Some(r) => r, None => return 0 },
         None => (0, u64::MAX),
     };
     let mut written = 0usize;
@@ -7829,7 +7829,9 @@ static MMAP_PINS: Mutex<alloc::vec::Vec<(u32, u32)>> = Mutex::new(alloc::vec::Ve
 /// Key of inode `ino` of the mount on `port` in the kernel's page cache
 /// (`mm::pagecache`): every data change of the inode is applied to it.
 pub fn page_cache_key(port: u32, ino: u32) -> u64 {
-    ((port as u64 + 1) << 32) | ino as u64
+    // (superblock, inode) key shared by every filesystem; 0 (no cache) only before the VFS has
+    // bound the mount's port, when no page can be cached yet.
+    fscore::fast::key_of_port(port, ino as u64).unwrap_or(0)
 }
 
 /// Pin inode `ino` of the mount on `port` against reclaim (see MMAP_PINS).
@@ -9906,11 +9908,11 @@ struct F2fsFast;
 static F2FS_FAST: F2fsFast = F2fsFast;
 
 impl fscore::fast::FastFs for F2fsFast {
-    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        pread_fd(port, file_id, dst, len, pos)
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, _pid: u32) -> Option<isize> {
+        Some(pread_fd(port, file_id, dst, len, pos))
     }
-    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> isize {
-        pwrite_fd(port, file_id, src, len, pos, append, pid)
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+        Some(pwrite_fd(port, file_id, src, len, pos, append, pid))
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> { inode_by_port(port, file_id).map(|i| i as u64) }
     fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
@@ -9922,7 +9924,6 @@ impl fscore::fast::FastFs for F2fsFast {
     fn close(&self, port: u32, file_id: u64) { close_by_port(port, file_id) }
     fn pin(&self, port: u32, ino: u64) { pin_inode(port, ino as u32) }
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
-    fn cache_key(&self, port: u32, ino: u64) -> u64 { page_cache_key(port, ino as u32) }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -10009,6 +10010,9 @@ pub fn unmount(mount_point: &str) -> bool {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // The backend is detached with the mount: a mapping's later unpin would never reach
+            // us, so release its pins now.
+            MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
             ro_overlay_clear(ms.dev);
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);

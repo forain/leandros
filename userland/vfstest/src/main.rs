@@ -935,6 +935,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_append_across_opens(b"/home/.vfstest", b"append_across_opens_f2fs\0") { failures += 1; }
     if !test_append_across_opens(b"/tmp", b"append_across_opens_tmpfs\0") { failures += 1; }
     if !test_append_after_lseek(b"/home/.vfstest", b"append_after_lseek_f2fs\0") { failures += 1; }
+    // pread on an O_WRONLY descriptor and pwrite on an O_RDONLY one are EBADF (Linux), per filesystem.
+    if !test_pio_accmode(b"/home/.vfstest", b"pio_accmode_f2fs\0") { failures += 1; }
+    if !test_pio_accmode(b"/tmp", b"pio_accmode_tmpfs\0") { failures += 1; }
 
     // Extended attributes / POSIX ACLs, each run against both the tmpfs
     // mount at /tmp and the f2fs home volume at /home (in /home/.vfstest).
@@ -1564,6 +1567,34 @@ unsafe fn test_append_after_lseek(dir: &[u8], name: &[u8]) -> bool {
     unlink(path);
     // "HEADTAIL", not "TAIL" (overwritten in place) and not "TAILHEAD".
     report(name, got == 8 && &buf[..8] == b"HEADTAIL")
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_PREAD64_: usize = 67;
+#[cfg(target_arch = "x86_64")]  const SYS_PREAD64_: usize = 17;
+#[cfg(target_arch = "aarch64")] const SYS_PWRITE64_: usize = 68;
+#[cfg(target_arch = "x86_64")]  const SYS_PWRITE64_: usize = 18;
+
+/// pread(2) on a descriptor opened O_WRONLY, and pwrite(2) on one opened O_RDONLY, fail EBADF; the
+/// permitted direction still works.
+unsafe fn test_pio_accmode(dir: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, dir, b"/vt_pio_accmode");
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut b = [0u8; 4];
+    let r = syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize;
+    if r != -(EBADF as isize) { ok = false; }
+    if syscall4(SYS_PWRITE64_, fd as usize, b"data".as_ptr() as usize, 4, 0) as isize != 4 { ok = false; }
+    close(fd);
+    let fd = open(path, O_RDONLY, 0);
+    if fd < 0 { unlink(path); return report(name, false); }
+    let r = syscall4(SYS_PWRITE64_, fd as usize, b"xxxx".as_ptr() as usize, 4, 0) as isize;
+    if r != -(EBADF as isize) { ok = false; }
+    if syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize != 4 || &b != b"data" { ok = false; }
+    close(fd);
+    unlink(path);
+    report(name, ok)
 }
 
 #[cfg(target_arch = "aarch64")] const SYS_SOCKETPAIR_: usize = 199;

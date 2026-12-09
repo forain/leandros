@@ -211,14 +211,12 @@ struct XMount {
     port: u32,
     dev: usize,
     prefix: &'static str,
-    key_base: u64,
     fs: Fs<RoBlk>,
     files: Mutex<Vec<Option<OFile>>>,
     keys: Mutex<BTreeSet<u64>>,
 }
 
 static MOUNTS: Mutex<Vec<Arc<XMount>>> = Mutex::new(Vec::new());
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
 fn mount_by_port(p: u32) -> Option<Arc<XMount>> {
     MOUNTS.lock().iter().find(|m| m.port == p).cloned()
@@ -311,9 +309,8 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
         fs
     };
     let p = port::create(0).ok_or(ENOMEM)?;
-    let key_base = (1u64 << 63) | ((NEXT_KEY.fetch_add(1, Ordering::Relaxed) & 0x7fff) << 48);
     let m = Arc::new(XMount {
-        port: p, dev: dev_idx, prefix: mount_point, key_base, fs,
+        port: p, dev: dev_idx, prefix: mount_point, fs,
         files: Mutex::new(Vec::new()), keys: Mutex::new(BTreeSet::new()),
     });
     // The fence goes up before the port is reachable: from here on nobody can write the device.
@@ -442,7 +439,9 @@ impl XMount {
         }
     }
 
-    fn key(&self, ino: u64) -> u64 { self.key_base | (ino & 0xffff_ffff_ffff) }
+    /// Shared (superblock, inode) page-cache key; None (inode or superblock id too large, or the
+    /// mount not bound yet): the read bypasses the cache.
+    fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of_port(self.port, ino) }
 }
 
 fn fill_stat(m: &XMount, ip: &Inode, stat_ptr: u64) {
@@ -539,7 +538,7 @@ fn pc_fill(m: &XMount, ip: &Inode, key: u64, pg: u64, req: usize) -> core::resul
 fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize {
     if len == 0 || pos >= ip.d.size { return 0; }
     if !mm::pagecache::read_cache_enabled() || !ip.d.is_reg() { return read_uncached(m, ip, pos, dst, len); }
-    let key = m.key(ip.ino);
+    let Some(key) = m.key(ip.ino) else { return read_uncached(m, ip, pos, dst, len); };
     if mm::pagecache::file_size(key).is_none() {
         mm::pagecache::set_size(key, ip.d.size);
         m.keys.lock().insert(key);
@@ -615,8 +614,8 @@ impl XfsFast {
 }
 
 impl fscore::fast::FastFs for XfsFast {
-    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
-        pread_fd(port, file_id, dst, len, pos)
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, _pid: u32) -> Option<isize> {
+        Some(pread_fd(port, file_id, dst, len, pos))
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
         let m = mount_by_port(port)?;
@@ -632,9 +631,6 @@ impl fscore::fast::FastFs for XfsFast {
         if let Some(m) = mount_by_port(port) {
             if let Some(f) = m.files.lock().get_mut(file_id as usize) { *f = None; }
         }
-    }
-    fn cache_key(&self, port: u32, ino: u64) -> u64 {
-        match mount_by_port(port) { Some(m) => m.key(ino), None => 1 }
     }
 }
 
