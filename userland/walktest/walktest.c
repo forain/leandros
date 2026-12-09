@@ -110,6 +110,20 @@ static void create(const char *d, const char *base) {
 	al = acl_blob(a, 1234, 7, 7, 7, 5, 5);
 	if (setxattr(p, "system.posix_acl_default", a, al, 0)) { perror("setxattr acldef"); exit(2); }
 	setxattr(p, "user.walk", "v1", 2, 0);
+	/* chroot fixtures: a jail directory with hostile symlinks, and a root-image-like tree */
+	md(d, "jail", 0755); md(d, "jail/etc", 0755);
+	snprintf(p, sizeof p, "%s/jail/etc/shadow", d); wr(p, "jail-shadow\n", 0644);
+	snprintf(p, sizeof p, "%s/jail", d);
+	ln("/etc/shadow", p, "l"); ln("../../../etc/shadow", p, "up"); ln("/../../etc/shadow", p, "dd");
+	ln("/etc/passwd", p, "host");
+	md(d, "rootimg", 0755); md(d, "rootimg/bin", 0755); md(d, "rootimg/sbin", 0755);
+	md(d, "rootimg/usr", 0755); md(d, "rootimg/usr/bin", 0755);
+	snprintf(p, sizeof p, "%s/rootimg/bin/busybox", d); wr(p, "busybox\n", 0755);
+	snprintf(p, sizeof p, "%s/rootimg/bin", d);
+	ln("busybox", p, "sh"); ln("/bin/busybox", p, "ls");
+	snprintf(p, sizeof p, "%s/rootimg/sbin", d); ln("../bin/busybox", p, "init");
+	snprintf(p, sizeof p, "%s/rootimg/usr/bin", d); ln("../../bin/busybox", p, "env");
+	ln("nowhere", d, "dangling");
 }
 
 static char *P(const char *rel) { static char b[8][1024]; static int k; char *o = b[k++ & 7]; snprintf(o, 1024, "%s/%s", B, rel); return o; }
@@ -185,6 +199,68 @@ static void abs_symlink(int mountroot) {
 	}
 	rep("rel symlink", stat(P("rel_in"), &st) == 0 && st.st_size == 11);
 	rep("rel symlink dotdot", stat(P("real/up"), &st) == 0 && st.st_size == 11);
+}
+
+/* Run `fn` chrooted into B/<dir> in a child; it returns a bitmask of failed sub-checks. */
+static int in_jail(const char *dir, int (*fn)(void)) {
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (chroot(P(dir)) || chdir("/")) _exit(255);
+		_exit(fn());
+	}
+	int st = 0;
+	if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return 255;
+	return WEXITSTATUS(st);
+}
+static int jail_fn(void) {
+	struct stat st; char b[64]; int r = 0;
+	/* absolute link and ../../.. stay inside the jail: they reach the jail's own /etc/shadow */
+	if (stat("/l", &st) || st.st_size != 12) r |= 1;
+	if (stat("/up", &st) || st.st_size != 12) r |= 2;
+	if (stat("/dd", &st) || st.st_size != 12) r |= 4;
+	if (!stat("/host", &st) || errno != ENOENT) r |= 8;        /* /etc/passwd of the host is unreachable */
+	int fd = open("/l", O_RDONLY);
+	if (fd < 0 || read(fd, b, 12) != 12 || memcmp(b, "jail-shadow\n", 12)) r |= 16;
+	if (fd >= 0) close(fd);
+	if (stat("/../../../etc/shadow", &st) || st.st_size != 12) r |= 32;
+	return r;
+}
+static int rootimg_fn(void) {
+	struct stat st, bb; int r = 0;
+	if (stat("/bin/busybox", &bb) || bb.st_size != 8) r |= 1;
+	if (stat("/bin/sh", &st) || st.st_ino != bb.st_ino) r |= 2;     /* relative link */
+	if (stat("/bin/ls", &st) || st.st_ino != bb.st_ino) r |= 4;     /* absolute link re-anchored */
+	if (stat("/sbin/init", &st) || st.st_ino != bb.st_ino) r |= 8;
+	if (stat("/usr/bin/env", &st) || st.st_ino != bb.st_ino) r |= 16;
+	return r;
+}
+static void chroot_checks(void) {
+	if (geteuid()) return;
+	int r = in_jail("jail", jail_fn);
+	rep("chroot jail: absolute/../ symlinks stay inside", r == 0);
+	if (r) printf("%s   jail mask 0x%x\n", label, r);
+	r = in_jail("rootimg", rootimg_fn);
+	rep("chroot rootimg: /bin/* -> busybox links", r == 0);
+	if (r) printf("%s   rootimg mask 0x%x\n", label, r);
+}
+
+/* open() error order against Linux: may_open EISDIR rules and O_CREAT|O_EXCL on symlinks. */
+static void open_order(void) {
+	root_check("open dir O_RDONLY|O_TRUNC -> EISDIR", EISDIR, P("real"), 1, O_RDONLY | O_TRUNC);
+	root_check("open dir O_CREAT -> EISDIR", EISDIR, P("real"), 1, O_RDONLY | O_CREAT);
+	root_check("open dir O_CREAT|O_EXCL -> EEXIST", EEXIST, P("real"), 1, O_RDONLY | O_CREAT | O_EXCL);
+	root_check("open O_CREAT missing intermediate -> ENOENT", ENOENT, P("nodir/x"), 1, O_WRONLY | O_CREAT);
+	root_check("open O_CREAT|O_EXCL final abs symlink -> EEXIST", EEXIST, P("abs_in"), 1, O_WRONLY | O_CREAT | O_EXCL);
+	root_check("open O_CREAT|O_EXCL final dangling symlink -> EEXIST", EEXIST, P("dangling"), 1, O_WRONLY | O_CREAT | O_EXCL);
+	root_check("open O_CREAT|O_EXCL final loop symlink -> EEXIST", EEXIST, P("loop1"), 1, O_WRONLY | O_CREAT | O_EXCL);
+	user_check(1234, "open dir O_RDONLY|O_TRUNC -> EISDIR (user)", EISDIR, P("real"), 1, O_RDONLY | O_TRUNC);
+	if (ro_fs) root_check("open O_CREAT missing final on ro -> EROFS", EROFS, P("newfile"), 1, O_WRONLY | O_CREAT);
+}
+/* `..` needs search permission on the directory being left. */
+static void dotdot_perm(void) {
+	user_check(1234, "EACCES noexec/.. (leaving 0700 dir)", EACCES, P("noexec/.."), 0, 0);
+	user_check(1234, "EACCES real/sub/../.. ok", 0, P("real/sub/../.."), 0, 0);
 }
 
 static void order_matrix(void) {
@@ -314,7 +390,7 @@ int main(int argc, char **argv) {
 		if (xfs_mount()) return 1;
 		strcpy(B, "/mnt/xw");
 		ro_fs = 1;
-		abs_symlink(1); order_matrix(); acl_checks(); handle_checks();
+		abs_symlink(1); order_matrix(); acl_checks(); handle_checks(); chroot_checks(); open_order(); dotdot_perm();
 		bench(20000);
 		umount("/mnt/xw");
 		printf("walktest xfs: %s\n", fails ? "FAIL" : "PASS");
@@ -332,7 +408,7 @@ int main(int argc, char **argv) {
 		strncpy(B, argv[2], sizeof B - 1);
 		ro_fs = !strcmp(argv[3], "ro");
 		if (argc >= 6) label = argv[5];
-		abs_symlink(!strcmp(argv[4], "mountroot")); order_matrix(); acl_checks(); handle_checks();
+		abs_symlink(!strcmp(argv[4], "mountroot")); order_matrix(); acl_checks(); handle_checks(); chroot_checks(); open_order(); dotdot_perm();
 		printf("walktest %s: %s\n", label, fails ? "FAIL" : "PASS");
 		return fails != 0;
 	}

@@ -14,18 +14,19 @@ const ATTR_BAD: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
 
 pub(crate) struct XfsFs {
     m: Weak<XMount>,
-    /// The most recently listed directory (cookie = entry index + 1): a getdents sequence reads
-    /// the on-disk directory once, not once per buffer.
-    dents: Mutex<Option<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
+    /// Recently listed directories keyed by inode (cookie = entry index + 1): a getdents sequence
+    /// reads the on-disk directory once, not once per buffer, and one directory being listed does
+    /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
+    dents: Mutex<Vec<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: Arc::downgrade(m), dents: Mutex::new(None) } }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: Arc::downgrade(m), dents: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { self.m.upgrade().ok_or(fscore::EIO) }
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
-fn ns_of(t: xfs_core::inode::Timestamp) -> i64 { t.sec.wrapping_mul(1_000_000_000).wrapping_add(t.nsec as i64) }
+fn ns_of(t: xfs_core::inode::Timestamp) -> i64 { t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec as i64) }
 
 fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     let d = &ip.d;
@@ -111,13 +112,16 @@ impl fscore::InodeOps for XfsFs {
     fn setattr(&self, _: Ino, _: &fscore::SetAttr, _: &fscore::Cx) -> R<Attr> { Err(fscore::EROFS) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
-        let cached = { let g = self.dents.lock(); g.as_ref().filter(|c| c.0 == dir.0 && cookie != 0).map(|c| c.1.clone()) };
+        let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
         let ents = match cached {
             Some(v) => v,
             None => {
                 let ip = m.iget(dir.0).map_err(|e| Errno(-e))?;
                 let v = Arc::new(m.fs.readdir(&ip).map_err(ferr)?);
-                *self.dents.lock() = Some((dir.0, v.clone()));
+                let mut g = self.dents.lock();
+                g.retain(|c| c.0 != dir.0);
+                if g.len() >= 16 { g.remove(0); }
+                g.push((dir.0, v.clone()));
                 v
             }
         };
@@ -147,7 +151,7 @@ impl fscore::InodeOps for XfsFs {
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
         let attrs = m.fs.attr_list(&ip).map_err(ferr)?;
         for at in attrs.iter().filter(|a| want_attr(a, ns, name)) {
-            let v = if ns == XattrNs::System { fscore::acl::sgi_to_posix(&at.value)? } else { at.value.clone() };
+            let v = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&at.value, fscore::acl::SGI_MAX_V5)? } else { at.value.clone() };
             out.clear();
             out.extend_from_slice(&v);
             return Ok(v.len());

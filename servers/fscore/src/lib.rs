@@ -27,4 +27,4 @@ pub use errno::*;
 pub use open::{decode_open_reply, Opened, SpecialKind};
 pub use traits::*;
 pub use types::*;
-pub use registry::{ns_changed, DCache, ICache, Mount, Registry, Route};
+pub use registry::{DCache, ICache, Mount, Registry, Route};

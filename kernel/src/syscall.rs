@@ -8957,7 +8957,6 @@ fn sys_unshare(flags: usize) -> isize {
         let owner = sched::ns::current_userns();
         let n = match mntns_copy_for(owner) { Ok(n) => n, Err(e) => return e };
         let old = match sched::ns::swap_mntns(n) { Ok(o) => o, Err(e) => return e };
-        fscore::ns_changed();
         sched::unshare_fs();
         drop(old);
     }
@@ -8977,7 +8976,6 @@ fn sys_unshare(flags: usize) -> isize {
 fn mntns_copy_for(owner: sched::ns::NsId) -> Result<sched::ns::NsRef, isize> {
     let src = sched::current_mntns();
     let n = sched::ns::new_mntns(owner)?;
-    fscore::ns_changed();
     let changed = owner != sched::ns::owner_user(src);
     if let Err(e) = vfs::mnt::copy(src, n.id(), owner, changed) { return Err(e as isize); }
     Ok(n)
@@ -10258,7 +10256,6 @@ fn sys_open_tree(dfd: usize, path_ptr: usize, flags: usize) -> isize {
     let is_dir = match kpath_is_dir(&kp) { Ok(d) => d, Err(e) => return e };
     let owner = match vfs::mnt::owner_of(mns) { Some(o) => o, None => return -22 };
     let anon = match sched::ns::new_mntns(owner) { Ok(n) => n, Err(e) => return e };
-    fscore::ns_changed();
     if let Err(e) = vfs::mnt::open_tree_clone(mns, &ns_path, flags & AT_RECURSIVE != 0, anon.id(), owner, is_dir) {
         return e as isize; // dropping `anon` frees the empty namespace
     }

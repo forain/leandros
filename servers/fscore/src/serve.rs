@@ -14,8 +14,8 @@
 //! * **dcache**: `(parent ino, name) -> {ino, gen, negative}` in 1024 hashed buckets of 8 ways,
 //!   one lock per bucket, no filesystem call and no filesystem lock on a hit. Entries carry the
 //!   `Entry` TTL (`TTL_FOREVER` for local filesystems) and the *epoch* they were made in. The
-//!   epoch is `Serve::ns_gen + NS_EPOCH`: [`ns_changed`] (mount namespace / mount table change)
-//!   and any legacy namespace-mutating message ([`Serve::bump_ns_gen`]) advance it, so every
+//!   epoch is the per-mount `Serve::ns_gen`: a legacy namespace-mutating message
+//!   ([`Serve::bump_ns_gen`], before and after the call) advances it, so every
 //!   older dentry and inode miss at once. [`Serve::inval_entry`] / [`Serve::inval_inode`] are the
 //!   remote-invalidation hooks (FUSE notify). An insert is dropped when an invalidation ran
 //!   while the filesystem call was in flight (`inval_seq`).
@@ -61,10 +61,19 @@ pub trait Host: Sync {
     fn strict_links(&self) -> bool;
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
+    /// The caller's chroot root as a host path (empty or "/" = not chrooted).
+    fn jail_root(&self) -> Vec<u8> { Vec::new() }
 }
 
-use crate::registry::NS_EPOCH;
-pub use crate::registry::ns_changed;
+/// `root` (a host path) lies within the volume mounted at `prefix`: its volume-relative form.
+fn jail_in_volume<'a>(prefix: &str, root: &'a [u8]) -> Option<&'a [u8]> {
+    let pb = prefix.as_bytes();
+    if pb == b"/" { return Some(root); }
+    if root == pb { return Some(b""); }
+    if root.starts_with(pb) && root.get(pb.len()) == Some(&b'/') { return Some(&root[pb.len()..]); }
+    None
+}
+
 
 // ── caches ──────────────────────────────────────────────────────────────────────────────────
 
@@ -185,7 +194,7 @@ impl Serve {
         })
     }
 
-    #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed).wrapping_add(NS_EPOCH.load(Relaxed)) }
+    #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
     pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); }
@@ -233,12 +242,17 @@ impl Serve {
         b.put(IEnt { ino, attr, acl, expires, epoch, parent, name }, |x| x.ino == ino);
     }
 
-    fn load_acl(&self, ino: u64, attr: &Attr) -> Option<Arc<Vec<u8>>> {
-        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK { return None; }
+    /// The access ACL of `ino`. No ACL (ENODATA / unsupported / empty) is `None` and the mode bits
+    /// decide; an ACL that exists but cannot be read or decoded fails the call with EIO rather
+    /// than silently falling back to (more permissive) mode bits.
+    fn load_acl(&self, ino: u64, attr: &Attr) -> R<Option<Arc<Vec<u8>>>> {
+        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK { return Ok(None); }
         let mut out = Vec::new();
         match self.fs.xattr_get(Ino(ino), XattrNs::System, b"posix_acl_access", &mut out) {
-            Ok(_) if !out.is_empty() => Some(Arc::new(out)),
-            _ => None,
+            Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
+            Ok(_) => Ok(None),
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
+            Err(_) => Err(EIO),
         }
     }
 
@@ -255,9 +269,12 @@ impl Serve {
             }
         }
         self.stats.imiss.fetch_add(1, Relaxed);
+        let seq = self.inval_seq.load(SeqCst);
         let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => (self.fs.getattr(Ino(ino))?, TTL_FOREVER) };
-        let acl = self.load_acl(ino, &attr);
-        self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
+        let acl = self.load_acl(ino, &attr)?;
+        if self.inval_seq.load(SeqCst) == seq {
+            self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
+        }
         Ok(IView { attr, gen: attr.gen, acl })
     }
 
@@ -307,6 +324,15 @@ impl Serve {
         let trailing = rel.len() > 1 && rel.last() == Some(&b'/');
         let follow = follow || trailing;
         let mut links = 0u32;
+        // Jail floor: the caller's chroot root. In this volume it is a path of `jcomps` components
+        // that `..` never climbs above and absolute symlinks re-anchor at; above the volume it
+        // prefixes redirected absolute targets.
+        let jroot = host.jail_root();
+        let jailed = jroot.len() > 1;
+        let jrel: Option<Vec<Vec<u8>>> = if jailed {
+            jail_in_volume(self.prefix, &jroot).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect())
+        } else { None };
+        let jdepth = jrel.as_ref().map_or(0, |j| j.len());
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
         let tail = |comps: &VecDeque<Vec<u8>>| -> Vec<u8> {
             let mut t = Vec::new();
@@ -316,6 +342,13 @@ impl Serve {
         while let Some(cp) = comps.pop_front() {
             if cp.is_empty() || cp == b"." { continue; }
             if cp == b".." {
+                // Leaving a directory needs search permission on it.
+                if let Some(d) = stack.last() { if !Self::may(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
+                if jrel.is_some() {
+                    // Jailed in this volume: never above the jail root (stays there like Linux).
+                    if stack.len() > 1 + jdepth { stack.pop(); }
+                    continue;
+                }
                 if stack.len() > 1 { stack.pop(); continue; }
                 if self.prefix == "/" { continue; }
                 // `..` above the volume root: the VFS continues in the parent mount.
@@ -341,7 +374,15 @@ impl Serve {
                 self.fs.readlink(Ino(node.ino), &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
                 if t[0] == b'/' {
-                    let mut to = t.clone();
+                    if let Some(j) = &jrel {
+                        // Re-anchor at the jail root, inside this volume: no redirect.
+                        stack.truncate(1);
+                        for s in t.split(|&b| b == b'/').rev() { comps.push_front(s.to_vec()); }
+                        for s in j.iter().rev() { comps.push_front(s.clone()); }
+                        continue;
+                    }
+                    let mut to = if jailed { jroot.clone() } else { Vec::new() };
+                    to.extend_from_slice(&t);
                     let tl = tail(&comps);
                     to.extend_from_slice(&tl);
                     host.redirect(&normalize(full), &to);
@@ -481,8 +522,13 @@ impl Serve {
             VFS_GETXATTR | VFS_LGETXATTR | VFS_FGETXATTR | VFS_LISTXATTR | VFS_LLISTXATTR | VFS_FLISTXATTR =>
                 self.xattr_read(host, msg, &c, &cx),
             _ => {
-                if is_mutating(msg.tag) { self.bump_ns_gen(); }
-                self.legacy(msg, &cx)
+                if !is_mutating(msg.tag) { return self.legacy(msg, &cx); }
+                // Before (so a concurrent lookup cannot cache the old state) and after (so nothing
+                // cached while the mutation ran survives it).
+                self.bump_ns_gen();
+                let r = self.legacy(msg, &cx);
+                self.bump_ns_gen();
+                r
             }
         }
     }
@@ -500,9 +546,23 @@ impl Serve {
         let flags = a(1);
         let ro = self.info.features.has(FsFeatures::RDONLY);
         let acc = flags & O_ACCMODE;
-        let node = match self.walk(host, rel(self.prefix, full), full, flags & O_NOFOLLOW == 0, c, cx) {
+        // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+        let node = match self.walk(host, rel(self.prefix, full), full, follow, c, cx) {
             Ok(n) => n,
-            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && ro => return er(EROFS),
+            Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
+                // A missing intermediate directory is ENOENT whatever the mount; only a missing
+                // final name on a read-only volume is EROFS.
+                if ro {
+                    let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
+                    let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
+                    return match self.walk(host, rel(self.prefix, parent), parent, true, c, cx) {
+                        Ok(_) => er(EROFS),
+                        Err(r) => self.wr(host, r),
+                    };
+                }
+                return er(ENOENT);
+            }
             Err(r) => return self.wr(host, r),
         };
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
@@ -513,7 +573,8 @@ impl Serve {
             S_IFLNK => return er(ELOOP),
             _ => return er(ENXIO),
         }
-        if dir && acc != 0 { return er(EISDIR); }
+        // Linux may_open: a directory opened for writing (O_TRUNC counts) or with O_CREAT is EISDIR.
+        if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return er(EISDIR); }
         if !dir && flags & O_DIRECTORY != 0 { return er(ENOTDIR); }
         if ro && (acc != 0 || flags & O_TRUNC != 0) { return er(EROFS); }
         let mut want = 0u8;

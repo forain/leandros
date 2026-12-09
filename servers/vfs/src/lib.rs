@@ -2706,7 +2706,6 @@ pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fst
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
-        fscore::ns_changed();
         m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         recount_tmp_nested(&*m);
     }
@@ -2765,7 +2764,6 @@ pub fn unregister_mount(prefix: &str) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
         fscore::fast::detach(slot.port);
-        fscore::ns_changed();
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         recount_tmp_nested(&*m);
@@ -19089,4 +19087,6 @@ impl fscore::serve::Host for FscoreHost {
     fn now_ns(&self) -> u64 { sched::monotonic_ns() }
     fn strict_links(&self) -> bool { sched::strict_links() }
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
+    /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
+    fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
 }

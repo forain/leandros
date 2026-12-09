@@ -7276,12 +7276,11 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         // destroy the winner's file on its way to the error.
         if create && flags & O_EXCL != 0 { return err_reply(-17); } // EEXIST
         // Linux may_open: a directory opened for writing is EISDIR before any permission question.
-        if writable {
-            let a = nat_lookup(ms, ino);
-            let iblk = ms.cache.read(ms.dev, a as u64);
+        let ia = nat_lookup(ms, ino);
+        if writable && ia != 0 {
+            let iblk = ms.cache.read(ms.dev, ia as u64);
             if inode_is_dir(iblk) { return err_reply(-21); }
         }
-        let ia = nat_lookup(ms, ino);
         if ia != 0 {
             if (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
         }

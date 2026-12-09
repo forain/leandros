@@ -1524,10 +1524,14 @@ static void tmpfs_anywhere(void) {
     unsigned long tdev = mount_dev_minor(d);
     printf("# tfs count delta (old verdict) %d, churn running; mount dev minor %lu\n", sb1 - sb0, tdev);
     report("tfs_sb_registered", sb_dev_live(tdev) == 1);
+    /* The churn child mounts/unmounts tmpfs and the anonymous-device allocator reuses the lowest
+     * free minor, so once d's minor is released the churn can legitimately take it and
+     * sb_dev_live(tdev) reads 1 for a *different* superblock. Stop the churn (and drop any mount
+     * it left behind) before the umount whose release we check: the assertion stays exact. */
+    if (churn > 0) { kill(churn, SIGKILL); waitpid(churn, NULL, 0); while (umount(cd) == 0) {} rmdir(cd); }
     r = umount(d);
     report("tfs_umount_ok", r == 0);
     report("tfs_umount_frees", stat(f, &st1) != 0 && sb_dev_live(tdev) == 0);
-    if (churn > 0) { kill(churn, SIGKILL); waitpid(churn, NULL, 0); umount(cd); rmdir(cd); }
     /* a second umount is not a mountpoint */
     errno = 0;
     report("tfs_umount_twice_einval", umount(d) < 0 && errno == EINVAL);
