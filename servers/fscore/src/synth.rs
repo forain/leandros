@@ -1,0 +1,495 @@
+//! `fscore::synth`: a generic synthetic-tree filesystem (kernfs in Linux terms), the shared base of sysfs
+//! and (lane procfs) procfs. See docs/design/fscore-synth.md.
+//!
+//! A [`Synth`] is one superblock whose inodes are `Dir`, `Attr` (show/store callbacks), `Link`
+//! (static or computed target) and `Bin` (fixed bytes) nodes. Static nodes are added with
+//! [`Synth::add`] / [`Synth::remove`] (hotplug) and keep their inode number for as long as they exist.
+//! A directory may carry a [`DirProvider`] for children that are computed on demand (a device list owned
+//! by a driver registry): names resolve through `lookup` (O(1) in the provider), enumeration is by
+//! index, and every provider child gets a stable inode number from an interning table keyed by
+//! `(dir, name)` (O(log n)). Nothing is regenerated per read: an attribute's `show` runs when a handle
+//! reads at offset 0 (seq-file semantics: the window is cut from one snapshot, so concurrent changes
+//! never tear a read) and `notify` bumps a version that `poll` reports as `POLLPRI|POLLERR` once the
+//! handle has read an older one (sysfs_notify).
+//!
+//! Locking: one spin lock around the tables, never held across a callback.
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use spin::Mutex;
+
+use crate::errno::*;
+use crate::traits::*;
+use crate::types::*;
+
+pub const SYNTH_MAGIC: u32 = 0x6265_6572; // "beer", sysfs' magic
+const DYN_TTL_NS: u64 = 1_000_000_000;
+const DYN_COOKIE: u64 = 1 << 40;
+
+pub const POLLPRI: u32 = 0x0002;
+pub const POLLERR: u32 = 0x0008;
+
+/// Produces the full text of an attribute (called at offset 0 of a read, outside every lock).
+pub type Show = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
+/// Consumes a write to an attribute; returns the bytes accepted or an errno.
+pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
+/// Computes a symlink target.
+pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
+
+#[derive(Clone)]
+pub enum LinkTarget { Fixed(Vec<u8>), Dyn(LinkFn) }
+
+#[derive(Clone)]
+pub enum Kind {
+    /// Directory; with a provider its dynamic children follow the static ones.
+    Dir(Option<Arc<dyn DirProvider>>),
+    /// Attribute file: `show` (None = write-only), `store` (None = read-only).
+    Attr { show: Option<Show>, store: Option<Store>, size: u64 },
+    Link(LinkTarget),
+    /// Fixed bytes (PCI config space, ACPI tables).
+    Bin(Arc<[u8]>),
+}
+
+/// What a node is plus its permission bits (`mode` is only the permission part) and owner.
+#[derive(Clone)]
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32 }
+
+impl Spec {
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0 } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0 } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0 } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0 } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0 } }
+    /// Fixed text, read-only 0444.
+    pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
+    pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
+    pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
+}
+
+/// Children of a directory that a registry owns. Callbacks must not re-enter the `Synth`.
+pub trait DirProvider: Send + Sync {
+    /// The child called `name`, or None.
+    fn lookup(&self, name: &[u8]) -> Option<Spec>;
+    /// The `idx`-th child in a stable order, or None past the end.
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)>;
+}
+
+struct Kids {
+    by_name: BTreeMap<Vec<u8>, u64>,
+    by_seq: BTreeMap<u64, u64>,
+    next_seq: u64,
+    ndirs: u32,
+    dyn_ids: BTreeMap<Vec<u8>, u64>,
+}
+impl Kids {
+    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new() } }
+}
+
+struct Node {
+    parent: u64,
+    name: Vec<u8>,
+    spec: Spec,
+    gen: u32,
+    /// Created by a provider: revalidated against it.
+    dynamic: bool,
+    kids: Option<Kids>,
+    /// Bumped by `notify`.
+    ver: u64,
+    /// chmod/chown overrides.
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+struct Handle { snap: Vec<u8>, have: bool, seen: u64, wr: bool }
+
+struct St {
+    nodes: BTreeMap<u64, Node>,
+    next_ino: u64,
+    handles: BTreeMap<u64, Handle>,
+    next_fh: u64,
+}
+
+pub struct Synth {
+    name: &'static str,
+    st: Mutex<St>,
+    /// Copy into the caller's buffer (user or kernel memory); returns bytes copied.
+    copy_out: fn(*mut u8, *const u8, usize) -> usize,
+    /// Copy from the caller's buffer.
+    copy_in: fn(*mut u8, *const u8, usize) -> usize,
+}
+
+fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    // SAFETY: host tests and kernel buffers only; the kernel wiring replaces this with a faulting-safe copy.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    len
+}
+
+pub const ROOT: u64 = 1;
+
+impl Synth {
+    pub fn new(name: &'static str) -> Arc<Synth> { Synth::with_copy(name, memcpy, memcpy) }
+
+    pub fn with_copy(name: &'static str, copy_out: fn(*mut u8, *const u8, usize) -> usize,
+                     copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, dynamic: false,
+            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1 }), copy_out, copy_in })
+    }
+
+    // ── tree building ───────────────────────────────────────────────────────────────────────
+
+    /// Add (or replace) the static child `name` of directory `dir`; returns its inode number.
+    pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> {
+        let mut st = self.st.lock();
+        let is_dir = matches!(spec.kind, Kind::Dir(_));
+        if !matches!(st.nodes.get(&dir).map(|n| &n.spec.kind), Some(Kind::Dir(_))) { return Err(ENOTDIR); }
+        if let Some(old) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.by_name.get(name)).copied() {
+            let was_dir = matches!(st.nodes[&old].spec.kind, Kind::Dir(_));
+            if was_dir || is_dir { return Err(EEXIST); }
+            let n = st.nodes.get_mut(&old).unwrap();
+            n.spec = spec; n.ver += 1;
+            return Ok(old);
+        }
+        let ino = st.next_ino; st.next_ino += 1;
+        let kids = if is_dir { Some(Kids::new()) } else { None };
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen: 1, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
+        let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
+        let seq = k.next_seq; k.next_seq += 1;
+        k.by_name.insert(name.to_vec(), ino);
+        k.by_seq.insert(seq, ino);
+        if is_dir { k.ndirs += 1; }
+        Ok(ino)
+    }
+
+    /// `add` by slash path below the root; missing parents are created as 0755 directories.
+    pub fn add_path(&self, path: &str, spec: Spec) -> R<u64> {
+        let mut dir = ROOT;
+        let mut it = path.split('/').filter(|s| !s.is_empty()).peekable();
+        while let Some(c) = it.next() {
+            if it.peek().is_none() { return self.add(dir, c.as_bytes(), spec); }
+            dir = match self.child(dir, c.as_bytes()) {
+                Some(i) => i,
+                None => self.add(dir, c.as_bytes(), Spec::dir(0o755))?,
+            };
+        }
+        Err(EINVAL)
+    }
+
+    /// Static child of `dir` called `name`.
+    pub fn child(&self, dir: u64, name: &[u8]) -> Option<u64> {
+        self.st.lock().nodes.get(&dir)?.kids.as_ref()?.by_name.get(name).copied()
+    }
+
+    /// Resolve a slash path of static nodes.
+    pub fn resolve(&self, path: &str) -> Option<u64> {
+        let mut cur = ROOT;
+        for c in path.split('/').filter(|s| !s.is_empty()) { cur = self.child(cur, c.as_bytes())?; }
+        Some(cur)
+    }
+
+    /// Remove a static node (and its subtree). Open handles see ESTALE afterwards.
+    pub fn remove(&self, dir: u64, name: &[u8]) -> R<()> {
+        let mut st = self.st.lock();
+        let ino = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.by_name.get(name)).copied().ok_or(ENOENT)?;
+        let was_dir = matches!(st.nodes[&ino].spec.kind, Kind::Dir(_));
+        let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
+        k.by_name.remove(name);
+        k.by_seq.retain(|_, v| *v != ino);
+        if was_dir { k.ndirs -= 1; }
+        let mut stack = alloc::vec![ino];
+        while let Some(i) = stack.pop() {
+            if let Some(n) = st.nodes.remove(&i) {
+                if let Some(k) = n.kids { stack.extend(k.by_name.values().copied()); stack.extend(k.dyn_ids.values().copied()); }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a static node by path.
+    pub fn remove_path(&self, path: &str) -> R<()> {
+        let (dir, name) = match path.rsplit_once('/') { Some((d, n)) => (self.resolve(d).ok_or(ENOENT)?, n), None => (ROOT, path) };
+        self.remove(dir, name.as_bytes())
+    }
+
+    /// An attribute changed: pollers that already read the old value get `POLLPRI|POLLERR`.
+    pub fn notify(&self, ino: u64) { if let Some(n) = self.st.lock().nodes.get_mut(&ino) { n.ver += 1; } }
+
+    pub fn len(&self) -> usize { self.st.lock().nodes.len() }
+
+    // ── internals ───────────────────────────────────────────────────────────────────────────
+
+    fn attr_of(st: &St, ino: u64) -> R<Attr> {
+        let n = st.nodes.get(&ino).ok_or(ESTALE)?;
+        let perm = n.mode.unwrap_or(n.spec.mode) & 0o7777;
+        let (fmt, size, nlink) = match &n.spec.kind {
+            Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
+            Kind::Attr { size, .. } => (S_IFREG, *size, 1),
+            Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
+            Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
+            Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
+        };
+        let perm = if fmt == S_IFLNK { 0o777 } else { perm };
+        Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
+            gen: n.gen, ..Default::default() })
+    }
+
+    fn entry_of(st: &St, ino: u64) -> R<Entry> {
+        let attr = Self::attr_of(st, ino)?;
+        let n = &st.nodes[&ino];
+        let ttl = if n.dynamic { DYN_TTL_NS } else { TTL_FOREVER };
+        Ok(Entry { ino: Ino(ino), gen: Gen(n.gen), attr, entry_ttl_ns: ttl, attr_ttl_ns: ttl })
+    }
+
+    fn provider(st: &St, dir: u64) -> Option<Arc<dyn DirProvider>> {
+        match &st.nodes.get(&dir)?.spec.kind { Kind::Dir(Some(p)) => Some(p.clone()), _ => None }
+    }
+
+    /// Intern provider child `name` of `dir` with `spec`: stable inode number, spec refreshed.
+    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec) -> u64 {
+        let is_dir = matches!(spec.kind, Kind::Dir(_));
+        if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
+            if let Some(n) = st.nodes.get_mut(&ino) {
+                let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
+                if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
+                n.spec = spec;
+                return ino;
+            }
+        }
+        let ino = st.next_ino; st.next_ino += 1;
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen: 1, dynamic: true,
+            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
+        st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
+        ino
+    }
+
+    /// Refresh a provider-made node from its provider (ESTALE when it vanished).
+    fn revalidate(&self, ino: u64) -> R<()> {
+        let (parent, name, p) = {
+            let st = self.st.lock();
+            let n = st.nodes.get(&ino).ok_or(ESTALE)?;
+            if !n.dynamic { return Ok(()); }
+            (n.parent, n.name.clone(), Self::provider(&st, n.parent))
+        };
+        let p = p.ok_or(ESTALE)?;
+        match p.lookup(&name) {
+            Some(spec) => { let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec); } Ok(()) }
+            None => { Self::forget_dyn(&mut self.st.lock(), parent, &name, ino); Err(ESTALE) }
+        }
+    }
+
+    fn forget_dyn(st: &mut St, parent: u64, name: &[u8], ino: u64) {
+        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { k.dyn_ids.remove(name); }
+        let mut stack = alloc::vec![ino];
+        while let Some(i) = stack.pop() {
+            if let Some(n) = st.nodes.remove(&i) { if let Some(k) = n.kids { stack.extend(k.dyn_ids.values().copied()); } }
+        }
+    }
+
+    fn snapshot(&self, ino: u64) -> R<(Vec<u8>, u64)> {
+        let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
+        match kind {
+            Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
+            Kind::Attr { show: None, .. } => Err(EIO),
+            Kind::Bin(b) => Ok((b.to_vec(), ver)),
+            Kind::Dir(_) => Err(EISDIR),
+            Kind::Link(_) => Err(EINVAL),
+        }
+    }
+
+    fn read_window(&self, snap: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        if off >= snap.len() as u64 { return Ok(0); }
+        let n = (snap.len() - off as usize).min(len);
+        let c = (self.copy_out)(dst, snap[off as usize..].as_ptr(), n);
+        if c == 0 && n > 0 { return Err(EFAULT); }
+        Ok(c)
+    }
+}
+
+
+/// The filesystem type: `get_tree` hands out a fresh empty tree populated by `populate`.
+pub struct SynthType { pub name: &'static str, pub populate: fn(&Arc<Synth>) }
+impl FsType for SynthType {
+    fn name(&self) -> &'static str { self.name }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(0) }
+    fn params(&self) -> &'static [FsParam] { &[] }
+    fn get_tree(&self, _ctx: &FsContext) -> R<Arc<dyn Fs>> {
+        let s = Synth::new(self.name);
+        (self.populate)(&s);
+        Ok(s)
+    }
+}
+
+impl SuperOps for Synth {
+    fn info(&self) -> FsInfo {
+        FsInfo { magic: SYNTH_MAGIC, name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
+            blksize: 4096, max_file: 1 << 31, time_gran_ns: 1, name_max: 255 }
+    }
+    fn root(&self) -> Ino { Ino(ROOT) }
+    fn statfs(&self) -> R<StatFs> { Ok(StatFs { magic: SYNTH_MAGIC, bsize: 4096, namelen: 255, frsize: 4096, ..Default::default() }) }
+    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
+        self.revalidate(ino.0)?;
+        let st = self.st.lock();
+        let a = Self::attr_of(&st, ino.0)?;
+        if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
+        Ok(a)
+    }
+    fn trait_mutations(&self) -> bool { true }
+}
+
+impl InodeOps for Synth {
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let prov = {
+            let st = self.st.lock();
+            let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
+            let k = d.kids.as_ref().ok_or(ENOTDIR)?;
+            if let Some(&i) = k.by_name.get(name) { return Self::entry_of(&st, i); }
+            Self::provider(&st, dir.0)
+        };
+        let p = prov.ok_or(ENOENT)?;
+        match p.lookup(name) {
+            Some(spec) => { let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec); Self::entry_of(&st, i) }
+            None => {
+                let mut st = self.st.lock();
+                if let Some(i) = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() { Self::forget_dyn(&mut st, dir.0, name, i); }
+                Err(ENOENT)
+            }
+        }
+    }
+    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        match self.lookup(dir, name, cx) {
+            Ok(e) => Ok(Lookup::Pos(e)),
+            Err(e) if e == ENOENT => {
+                let dynamic = Self::provider(&self.st.lock(), dir.0).is_some();
+                Ok(Lookup::Neg(if dynamic { Some(DYN_TTL_NS) } else { None }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn getattr(&self, ino: Ino) -> R<Attr> {
+        self.revalidate(ino.0)?;
+        Self::attr_of(&self.st.lock(), ino.0)
+    }
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
+        self.revalidate(ino.0)?;
+        let st = self.st.lock();
+        let a = Self::attr_of(&st, ino.0)?;
+        Ok((a, if st.nodes[&ino.0].dynamic { DYN_TTL_NS } else { TTL_FOREVER }))
+    }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
+        if sa.mask & sa::SIZE != 0 { return Err(EPERM); }
+        let mut st = self.st.lock();
+        let n = st.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
+        if sa.mask & sa::UID != 0 { n.uid = Some(sa.uid); }
+        if sa.mask & sa::GID != 0 { n.gid = Some(sa.gid); }
+        Self::attr_of(&st, ino.0)
+    }
+    fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        // Static children, by creation order. The lock is dropped between entries only for providers.
+        if cookie < DYN_COOKIE {
+            let st = self.st.lock();
+            let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
+            let k = d.kids.as_ref().ok_or(ENOTDIR)?;
+            for (&seq, &ino) in k.by_seq.range(cookie + 1..) {
+                let n = &st.nodes[&ino];
+                let e = Self::entry_of(&st, ino)?;
+                if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, if plus { Some(e) } else { None }) { return Ok(()); }
+            }
+        }
+        let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
+        let mut i = cookie.saturating_sub(DYN_COOKIE) as usize;
+        while let Some((name, spec)) = p.entry(i) {
+            let (ino, e) = {
+                let mut st = self.st.lock();
+                if st.nodes.contains_key(&dir.0) {
+                    let ino = Self::intern(&mut st, dir.0, &name, spec);
+                    (ino, Self::entry_of(&st, ino)?)
+                } else { return Err(ESTALE); }
+            };
+            i += 1;
+            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + i as u64, if plus { Some(e) } else { None }) { break; }
+        }
+        Ok(())
+    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        self.revalidate(ino.0)?;
+        let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
+        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out) }
+        Ok(())
+    }
+    fn create(&self, _d: Ino, _n: &[u8], _nn: NewNode<'_>, _m: u32, _cx: &Cx) -> R<Entry> { Err(EPERM) }
+    fn link(&self, _i: Ino, _d: Ino, _n: &[u8], _cx: &Cx) -> R<Entry> { Err(EPERM) }
+    fn unlink(&self, _d: Ino, _n: &[u8], _rmdir: bool, _cx: &Cx) -> R<()> { Err(EPERM) }
+    fn rename(&self, _od: Ino, _on: &[u8], _nd: Ino, _nn: &[u8], _f: RenameFlags, _cx: &Cx) -> R<()> { Err(EPERM) }
+}
+
+impl FileOps for Synth {
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+        self.revalidate(ino.0)?;
+        let mut st = self.st.lock();
+        let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
+        if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
+        let wr = flags & 3 != 0;
+        if let Kind::Attr { store, show, .. } = &n.spec.kind {
+            if wr && store.is_none() { return Err(EACCES); }
+            if !wr && show.is_none() { return Err(EACCES); }
+        } else if wr { return Err(EACCES); }
+        let seen = n.ver;
+        let fh = st.next_fh; st.next_fh += 1;
+        st.handles.insert(fh, Handle { snap: Vec::new(), have: false, seen, wr });
+        Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
+    }
+    fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
+    fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
+    fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
+    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
+        let st = self.st.lock();
+        let base = ev & (POLLIN | POLLOUT);
+        let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
+        match st.handles.get(&fh.0) {
+            Some(h) if h.seen != n.ver => Ok(base | POLLPRI | POLLERR),
+            _ => Ok(base),
+        }
+    }
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
+        let need = { let st = self.st.lock(); match st.handles.get(&fh.0) { Some(h) => off == 0 || !h.have, None => return self.read_user(ino, off, dst, len) } };
+        if need {
+            let (snap, ver) = self.snapshot(ino.0)?;
+            let mut st = self.st.lock();
+            if let Some(h) = st.handles.get_mut(&fh.0) { h.snap = snap; h.have = true; h.seen = ver; }
+        }
+        let snap = { let st = self.st.lock(); st.handles.get(&fh.0).map(|h| h.snap.clone()) };
+        // Clone-free would need the lock across the copy; attributes are small (page-sized).
+        self.read_window(&snap.ok_or(EBADF)?, off, dst, len)
+    }
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        self.revalidate(ino.0)?;
+        let (snap, _) = self.snapshot(ino.0)?;
+        self.read_window(&snap, off, dst, len)
+    }
+    fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
+        self.read_file(ino, fh, off, dst.as_mut_ptr(), dst.len(), &Cx::root())
+    }
+    fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let store = {
+            let st = self.st.lock();
+            if let Some(h) = st.handles.get(&fh.0) { if !h.wr { return Err(EBADF); } }
+            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
+        };
+        if len > 4096 { return Err(EFBIG); }
+        let mut buf = alloc::vec![0u8; len];
+        if (self.copy_in)(buf.as_mut_ptr(), src, len) != len { return Err(EFAULT); }
+        let r = store(&buf, cx)?;
+        self.notify(ino.0);
+        Ok(r)
+    }
+}
+
+
+impl AddressSpaceOps for Synth {}
