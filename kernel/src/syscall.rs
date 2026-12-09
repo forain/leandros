@@ -2708,13 +2708,15 @@ fn dispatch_inner(
         NAME_TO_HANDLE_AT => sys_name_to_handle_at(a0, a1, a2, a3, a4),
         OPEN_BY_HANDLE_AT => sys_open_by_handle_at(a0, a1, a2),
 
-        // New mount API (open_tree/move_mount/fsopen/fsconfig/fsmount/fspick/
-        // mount_setattr): not implemented. Quiet, explicit ENOSYS so callers
-        // (crun, runc, libmount) fall back to mount(2).
+        // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
+        // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
         MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
         MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
-        FSOPEN | FSCONFIG | FSMOUNT | FSPICK => -38,
+        FSOPEN => sys_fsopen(a0, a1),
+        FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
+        FSMOUNT => sys_fsmount(a0, a1, a2),
+        FSPICK => sys_fspick(a0, a1, a2),
 
         // Kernel keyrings and statmount/listmount: Linux without CONFIG_KEYS
         // (or before 6.8) answers ENOSYS without a trace; podman/crun/systemd
@@ -9960,6 +9962,7 @@ fn sys_mount(
     } else {
         match read_user_short_str(fstype_ptr) { Ok(v) => v, Err(e) => return e }
     };
+    if flags & MS_BIND == 0 { if let Err(e) = mount_data_check(&fstype_raw, data_ptr) { return e; } }
     let alias_src: Option<(Vec<u8>, &'static str)> = if flags & MS_BIND != 0 {
         let mut src_opt = None;
         let nsb = match nsfd_bind_source(source_ptr) {
@@ -10269,6 +10272,12 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     const KNOWN: usize = 1 | 2 | 4 | 0x10 | 0x20 | 0x40;
     let flags = flags as u32 as usize;
     if flags & !KNOWN != 0 { return -22; }
+    // A mount frozen by fsmount(2): attach by mounting (works in any mount namespace).
+    if flags & F_EMPTY_PATH != 0 && (from_dfd as u32 as i32) >= 0 {
+        if let Ok(cid) = vfs::fsctx_target(current_pid(), from_dfd as u32 as usize) {
+            return fsctx_attach(cid, to_dfd, to_ptr, flags & T_EMPTY_PATH != 0);
+        }
+    }
     let mns = sched::current_mntns();
     if mns == 0 { return newmnt_ns0(); }
     if !may_mount() { return -1; }
@@ -10297,6 +10306,242 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
             match vfs::mnt::move_mnt(mns, &from, &to) { Ok(()) => 0, Err(e) => e as isize }
         }
         Err(e) => e,
+    }
+}
+
+// ── fs_context mount API: fsopen / fsconfig / fsmount / fspick (lane mountapi) ──
+//
+// One configuration path for every way of mounting: fsopen/fsconfig collect typed
+// parameters in an `fscore::FsContext` (validated against the filesystem type's parameter
+// table, errors logged to the fd), fsmount freezes them into a detached mount and
+// move_mount performs the mount through `sys_mount`, the same code as mount(2): permission
+// rules, per-mount flags and the filesystem dispatch are shared, not duplicated.
+
+const MS_RDONLY_F: usize = 1;
+const MS_NOATIME_F: usize = 1024;
+const MS_NODIRATIME_F: usize = 2048;
+const MS_STRICTATIME_F: usize = 1 << 24;
+
+fn fsctx_neg(e: fscore::Errno) -> isize { -(e.0 as isize) }
+
+fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
+    const FSOPEN_CLOEXEC: usize = 1;
+    if flags as u32 as usize & !FSOPEN_CLOEXEC != 0 { return -22; }
+    if !may_mount() { return -1; }
+    let name = match read_user_short_str(name_ptr) { Ok(v) => v, Err(e) => return e };
+    let ty = match core::str::from_utf8(&name).ok().and_then(fscore::mountapi::builtin) { Some(t) => t, None => return -19 }; // ENODEV
+    let id = match vfs::fsctx::create(ty, &name, vfs::fsctx::Phase::Config, Vec::new()) { Ok(i) => i, Err(e) => return e as isize };
+    let fd = vfs::install_fsctx(current_pid(), id, flags & FSOPEN_CLOEXEC != 0);
+    if fd < 0 { vfs::fsctx::put(id); }
+    fd
+}
+
+fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usize) -> isize {
+    use vfs::fsctx::Phase;
+    const SET_FLAG: u32 = 0; const SET_STRING: u32 = 1; const SET_BINARY: u32 = 2; const SET_PATH: u32 = 3;
+    const SET_PATH_EMPTY: u32 = 4; const SET_FD: u32 = 5; const CMD_CREATE: u32 = 6; const CMD_RECONFIGURE: u32 = 7;
+    let cmd = cmd as u32;
+    let aux = aux as u32 as i32;
+    let id = match vfs::fsctx_target(current_pid(), fd as u32 as usize) { Ok(i) => i, Err(e) => return e as isize };
+    // Argument shape per command, as Linux fsconfig(2).
+    let ok = match cmd {
+        SET_FLAG => key_ptr != 0 && val_ptr == 0 && aux == 0,
+        SET_STRING => key_ptr != 0 && val_ptr != 0 && aux == 0,
+        SET_BINARY => key_ptr != 0 && val_ptr != 0 && aux > 0 && aux <= 1024 * 1024,
+        SET_PATH | SET_PATH_EMPTY => key_ptr != 0 && val_ptr != 0,
+        SET_FD => key_ptr != 0 && val_ptr == 0 && aux >= 0,
+        CMD_CREATE | CMD_RECONFIGURE => key_ptr == 0 && val_ptr == 0 && aux == 0,
+        _ => false,
+    };
+    if !ok { return -22; }
+    if cmd == CMD_CREATE || cmd == CMD_RECONFIGURE {
+        let phase = match vfs::fsctx::with(id, |c| c.phase) { Some(p) => p, None => return -9 };
+        return if cmd == CMD_CREATE { fsctx_create(id, phase) } else { fsctx_reconfigure(id, phase) };
+    }
+    let key = match copy_user_str(key_ptr, 256) { Ok(k) => k, Err(e) => return e };
+    let key = match core::str::from_utf8(&key) { Ok(k) => k, Err(_) => return -22 };
+    let val: Vec<u8> = match cmd {
+        SET_STRING => match copy_user_str(val_ptr, 256) { Ok(v) => v, Err(e) => return e },
+        SET_PATH | SET_PATH_EMPTY => match copy_user_path(val_ptr) { Ok(v) => v, Err(e) => return e },
+        SET_BINARY => { if !validate_user_buf(val_ptr, aux as usize) { return -14; } Vec::new() }
+        SET_FD => {
+            // The fd must be open in the caller; the filesystem receives its number.
+            if aux as usize >= 1 << 20 || vfs::vfs_get_node_kind(current_pid(), aux as usize).is_none() { return -9; }
+            alloc::format!("{}", aux).into_bytes()
+        }
+        _ => Vec::new(),
+    };
+    let val = match core::str::from_utf8(&val) { Ok(v) => v, Err(_) => return -22 };
+    vfs::fsctx::with(id, |c| {
+        if c.phase != Phase::Config && c.phase != Phase::Reconfig { return -16; } // EBUSY
+        let t = c.ty.params;
+        let r = match cmd {
+            SET_FLAG => c.cx.set_flag(t, key),
+            SET_STRING => c.cx.set_string(t, key, val),
+            SET_BINARY => c.cx.set_binary(t, key, aux as usize),
+            SET_PATH | SET_PATH_EMPTY => c.cx.set_fd_or_path(t, key, val, false),
+            _ => c.cx.set_fd_or_path(t, key, val, true),
+        };
+        match r { Ok(()) => 0, Err(e) => fsctx_neg(e) }
+    }).unwrap_or(-9)
+}
+
+/// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
+/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT).
+fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
+    use vfs::fsctx::Phase;
+    if phase != Phase::Config { return -16; }
+    let denied = !may_mount();
+    vfs::fsctx::with(id, |c| {
+        let flags = c.ty.flags;
+        let r = if flags & fscore::FsTypeFlags::REQUIRES_DEV != 0 && c.cx.source.is_none() {
+            c.cx.log_error("Missing source (no block device specified)"); -22
+        } else if denied {
+            c.cx.log_error("Operation not permitted"); -1
+        } else if flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) {
+            c.cx.log_error("Operation not permitted"); -1
+        } else { 0 };
+        c.phase = if r == 0 { Phase::Created } else { Phase::Failed };
+        r
+    }).unwrap_or(-9)
+}
+
+/// FSCONFIG_CMD_RECONFIGURE on an fspick context: ro<->rw of the mount (the other
+/// parameters were validated against the type's table when set; they are accepted and
+/// logged as ignored, none of the served filesystems changes them live).
+fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
+    use vfs::fsctx::Phase;
+    if phase != Phase::Reconfig { return -16; }
+    let (target, ro, extra) = match vfs::fsctx::with(id, |c| {
+        let extra: Vec<alloc::string::String> = c.cx.params.iter().map(|p| p.0.clone()).collect();
+        (c.target.clone(), c.cx.ro_req, extra)
+    }) { Some(x) => x, None => return -9 };
+    let mns = sched::current_mntns();
+    if mns != 0 { if !mnt_may_mount(mns) { return -1; } } else if !may_mount() { return -1; }
+    let r = match ro {
+        None => 0,
+        Some(ro) if mns != 0 => {
+            let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
+            match vfs::mnt::setattr(mns, &target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
+        }
+        Some(ro) => {
+            let t = core::str::from_utf8(&target).unwrap_or("");
+            let mounts = vfs::list_mounts();
+            if let Some(e) = mounts.iter().find(|e| e.in_use && e.prefix == t) {
+                if e.fstype == "f2fs" { if f2fs_server::remount_by_port(e.port, ro) { 0 } else { -22 } } else { -95 }
+            } else if let Some((_, fl)) = vfs::mnt::ns0::mount_info(&target) {
+                let fl = if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY };
+                vfs::mnt::ns0::set_flags(&target, fl); 0
+            } else { -22 }
+        }
+    };
+    vfs::fsctx::with(id, |c| {
+        for p in extra.iter().filter(|p| !matches!(p.as_str(), "ro" | "rw")) {
+            c.cx.log_warn(&alloc::format!("parameter '{}' accepted, not applied on reconfigure", p));
+        }
+        if r != 0 { c.cx.log_error("Reconfiguration failed"); }
+        c.cx.params.clear(); c.cx.ro_req = None;
+    });
+    r
+}
+
+fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
+    use vfs::fsctx::Phase;
+    const FSMOUNT_CLOEXEC: usize = 1;
+    const KNOWN: usize = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80;
+    let (flags, attr) = (flags as u32 as usize, attr as u32 as usize);
+    if flags & !FSMOUNT_CLOEXEC != 0 { return -22; }
+    // MOUNT_ATTR_IDMAP (0x100000) needs a user-namespace fd through mount_setattr, which
+    // this kernel answers EINVAL as well; every other unknown bit is invalid too.
+    if attr & !KNOWN != 0 || (attr & 0x10 != 0 && attr & 0x20 != 0) { return -22; }
+    if !may_mount() && !(sched::current_mntns() != 0 && mnt_may_mount(sched::current_mntns())) { return -1; }
+    let id = match vfs::fsctx_target(current_pid(), fs_fd as u32 as usize) { Ok(i) => i, Err(e) => return e as isize };
+    let snap = match vfs::fsctx::with(id, |c| {
+        if c.phase != Phase::Created { return None; }
+        c.phase = Phase::Failed; // consumed: one detached mount per created context
+        Some((c.cx.clone(), c.ty, c.name.clone()))
+    }) { Some(Some(x)) => x, Some(None) => return -22, None => return -9 };
+    let (cx, ty, name) = snap;
+    let mut m = 0usize;
+    if attr & 0x1 != 0 || cx.ro_req == Some(true) { m |= MS_RDONLY_F; }
+    if attr & 0x2 != 0 { m |= 2; }
+    if attr & 0x4 != 0 { m |= 4; }
+    if attr & 0x8 != 0 { m |= 8; }
+    if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
+    if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
+    if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
+    let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new()) { Ok(i) => i, Err(e) => return e as isize };
+    vfs::fsctx::with(nid, |c| { c.cx = cx; c.mflags = m; });
+    let fd = vfs::install_fsctx(current_pid(), nid, flags & FSMOUNT_CLOEXEC != 0);
+    if fd < 0 { vfs::fsctx::put(nid); }
+    fd
+}
+
+fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
+    const CLOEXEC: usize = 1;
+    const EMPTY_PATH: usize = 8;
+    let flags = flags as u32 as usize;
+    if flags & !(CLOEXEC | 2 | 4 | EMPTY_PATH) != 0 { return -22; }
+    let mns = sched::current_mntns();
+    if mns != 0 { if !mnt_may_mount(mns) { return -1; } } else if !may_mount() { return -1; }
+    vfs::mnt::reap();
+    let target = match tree_src(dfd, path_ptr, flags & EMPTY_PATH != 0) {
+        Ok(TreeSrc::Path(p)) => p,
+        Ok(TreeSrc::Anon(_)) => return -22,
+        Err(e) => return e,
+    };
+    let fstype: Option<&'static str> = if mns != 0 {
+        vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
+    } else {
+        let t = core::str::from_utf8(&target).unwrap_or("");
+        vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == t).map(|e| e.fstype)
+            .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
+    };
+    let (fstype, ty) = match fstype.and_then(|f| fscore::mountapi::builtin(f).map(|t| (f, t))) { Some(x) => x, None => return -22 };
+    let id = match vfs::fsctx::create(ty, fstype.as_bytes(), vfs::fsctx::Phase::Reconfig, target) { Ok(i) => i, Err(e) => return e as isize };
+    let fd = vfs::install_fsctx(current_pid(), id, flags & CLOEXEC != 0);
+    if fd < 0 { vfs::fsctx::put(id); }
+    fd
+}
+
+/// move_mount(2) whose source is an fsmount descriptor: perform the mount now, through the
+/// same `sys_mount` as mount(2) with the frozen context rendered as source/type/flags/data.
+fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, to_empty: bool) -> isize {
+    use vfs::fsctx::Phase;
+    let mns = sched::current_mntns();
+    if mns != 0 { if !mnt_may_mount(mns) { return -1; } } else if !may_mount() { return -1; }
+    vfs::mnt::reap();
+    let to = match tree_src(to_dfd, to_ptr, to_empty) {
+        Ok(TreeSrc::Path(p)) => p,
+        Ok(TreeSrc::Anon(_)) => return -22,
+        Err(e) => return e,
+    };
+    let (cx, name, mflags) = match vfs::fsctx::with(cid, |c| (c.cx.clone(), c.name.clone(), c.mflags)) { Some(x) => x, None => return -9 };
+    if vfs::fsctx::with(cid, |c| c.phase) != Some(Phase::Mount) { return -22; }
+    let src: Vec<u8> = cx.source.clone().map(|s| s.into_bytes()).unwrap_or_else(|| name.clone());
+    let data = cx.data_string().into_bytes();
+    let ptrs = [kstage(&src), kstage(&to), kstage(&name), kstage(&data)];
+    let r = sys_mount(ptrs[0], ptrs[1], ptrs[2], mflags, ptrs[3]);
+    kunstage(&ptrs);
+    if r == 0 { vfs::fsctx::with(cid, |c| c.phase = Phase::Attached); }
+    r
+}
+
+/// mount(2) option string for a type with a complete parameter table: split and validate it
+/// with the same code fsconfig uses, so both entry points agree on what is an error.
+fn mount_data_check(fstype: &[u8], data_ptr: usize) -> Result<(), isize> {
+    if data_ptr == 0 { return Ok(()); }
+    let ty = match core::str::from_utf8(fstype).ok().and_then(fscore::mountapi::builtin) { Some(t) => t, None => return Ok(()) };
+    if !fscore::mountapi::strict_in_mount(ty.name) { return Ok(()); }
+    let data = copy_user_str(data_ptr, 4096)?;
+    let data = match core::str::from_utf8(&data) { Ok(d) => d, Err(_) => return Err(-22) };
+    let mut cx = fscore::FsContext::new(ty.name);
+    match cx.parse_monolithic(ty.params, data) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            for l in cx.log.iter() { crate::serial_print_str("[MNT] mount(2): "); crate::serial_print_str(l); }
+            Err(fsctx_neg(e))
+        }
     }
 }
 
@@ -10438,6 +10683,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_ptr: usize, target_ptr: usize, fsty
     }
     let fstype = match read_user_short_str(fstype_ptr) { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
+    if let Err(e) = mount_data_check(&fstype, data_ptr) { return e; }
     let mflags0 = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
     match &fstype[..] {
         b"tmpfs" => {}
@@ -12642,8 +12888,29 @@ fn copy_user_path(ptr: usize) -> Result<Vec<u8>, isize> {
     copy_user_str(ptr, KPATH_MAX)
 }
 
+/// Kernel-built strings handed to the same entry points as user strings (the mount API
+/// feeds `mount(2)` its fs_context through them). A staged value is named by a fake pointer
+/// at or above `KSTAGE_BASE`, which no user address can reach; `copy_user_str` resolves it.
+const KSTAGE_BASE: usize = 0xffff_f000_0000_0000;
+static KSTAGE: spin::Mutex<Vec<(usize, Vec<u8>)>> = spin::Mutex::new(Vec::new());
+static KSTAGE_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+fn kstage(v: &[u8]) -> usize {
+    let p = KSTAGE_BASE + (KSTAGE_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) << 12);
+    KSTAGE.lock().push((p, v.to_vec()));
+    p
+}
+fn kunstage(ptrs: &[usize]) { KSTAGE.lock().retain(|e| !ptrs.contains(&e.0)); }
+fn kstage_copy(ptr: usize, max: usize) -> Result<Vec<u8>, isize> {
+    match KSTAGE.lock().iter().find(|e| e.0 == ptr) {
+        Some(e) if e.1.len() < max => Ok(e.1.clone()),
+        Some(_) => Err(-36),
+        None => Err(-14),
+    }
+}
+
 /// [`copy_user_path`] with an explicit bound (`max` bytes, NUL included).
 fn copy_user_str(ptr: usize, max: usize) -> Result<Vec<u8>, isize> {
+    if ptr >= KSTAGE_BASE { return kstage_copy(ptr, max); }
     if ptr == 0 || !validate_user_buf(ptr, 1) { return Err(-14); }
     let mut out: Vec<u8> = Vec::new();
     if out.try_reserve(256).is_err() { return Err(-12); }

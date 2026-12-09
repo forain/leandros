@@ -996,6 +996,12 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fallocate_f2fs() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
     if !test_mount_table_tmpfs() { failures += 1; }
+    if !test_fsctx_tmpfs() { failures += 1; }
+    if !test_fsctx_params() { failures += 1; }
+    if !test_fsctx_attr() { failures += 1; }
+    if !test_fsctx_reconfigure() { failures += 1; }
+    if !test_fsctx_perm() { failures += 1; }
+    if !test_fsctx_ns0() { failures += 1; }
 
     // The xattr/ACL cases leave their files behind (on tmpfs too); on the
     // persistent /home volume they would pile up, so remove them, then the
@@ -2401,6 +2407,186 @@ unsafe fn test_statx_mnt_id_ns() -> bool {
     let mut status = 0i32;
     wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
     report(name, status == 0)
+}
+
+
+// ── fs_context mount API (lane mountapi): fsopen / fsconfig / fsmount / fspick ──
+const SYS_MOVE_MOUNT_RAW: usize = 429;
+const SYS_FSOPEN_RAW: usize = 430;
+const SYS_FSCONFIG_RAW: usize = 431;
+const SYS_FSMOUNT_RAW: usize = 432;
+const SYS_FSPICK_RAW: usize = 433;
+const FSC_FLAG: usize = 0; const FSC_STRING: usize = 1; const FSC_CREATE: usize = 6; const FSC_RECONF: usize = 7;
+const FSX_NEG_EINVAL: isize = -22; const FSX_NEG_EPERM: isize = -1; const FSX_NEG_EROFS: isize = -30;
+
+unsafe fn fsx_open(ty: &[u8]) -> isize { syscall2(SYS_FSOPEN_RAW, ty.as_ptr() as usize, 1) as isize }
+unsafe fn fsx_flag(fd: isize, k: &[u8]) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_FLAG, k.as_ptr() as usize, 0, 0) as isize }
+unsafe fn fsx_str(fd: isize, k: &[u8], v: &[u8]) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_STRING, k.as_ptr() as usize, v.as_ptr() as usize, 0) as isize }
+unsafe fn fsx_cmd(fd: isize, c: usize) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, c, 0, 0, 0) as isize }
+unsafe fn fsx_mount(fd: isize, attr: usize) -> isize { syscall3(SYS_FSMOUNT_RAW, fd as usize, 1, attr) as isize }
+/// move_mount(mfd, "", AT_FDCWD, to, MOVE_MOUNT_F_EMPTY_PATH)
+unsafe fn fsx_attach(mfd: isize, to: &[u8]) -> isize {
+    syscall5(SYS_MOVE_MOUNT_RAW, mfd as usize, b"\0".as_ptr() as usize, AT_FDCWD as usize, to.as_ptr() as usize, 4) as isize
+}
+unsafe fn fsx_log(fd: isize, out: &mut [u8; 256]) -> isize {
+    let r = read(fd as i32, out.as_mut_ptr(), 256) as isize;
+    if r < 0 { -(get_errno() as isize) } else { r }
+}
+unsafe fn fsx_creat(p: &[u8]) -> isize {
+    let fd = open(p.as_ptr(), O_WRONLY | O_CREAT, 0o644);
+    if fd < 0 { return -(get_errno() as isize); }
+    close(fd); 0
+}
+/// A fresh mount namespace for `body`, run in a child; its verdict is the child's exit code.
+unsafe fn fsx_in_ns(name: &[u8], body: unsafe fn() -> bool) -> bool {
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        if syscall1(SYS_UNSHARE_RAW, 0x0002_0000) != 0 { exit(2); }
+        exit(if body() { 0 } else { 1 });
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
+}
+
+unsafe fn fsx_tmpfs_body() -> bool {
+    mkdir(b"/mnt/vt_fsc\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return false; }
+    let mut ok = fsx_str(fd, b"size\0", b"1m\0") == 0 && fsx_str(fd, b"mode\0", b"755\0") == 0 && fsx_flag(fd, b"noswap\0") == 0;
+    ok = ok && fsx_str(fd, b"source\0", b"fsx\0") == 0;
+    // Config after CREATE is EBUSY; fsmount before CREATE is EINVAL.
+    ok = ok && fsx_mount(fd, 0) == FSX_NEG_EINVAL;
+    ok = ok && fsx_cmd(fd, FSC_CREATE) == 0 && fsx_str(fd, b"size\0", b"2m\0") == -16;
+    let m = fsx_mount(fd, 0);
+    if m < 0 { return false; }
+    ok = ok && fsx_attach(m, b"/mnt/vt_fsc\0") == 0;
+    ok = ok && fsx_attach(m, b"/mnt/vt_fsc\0") == FSX_NEG_EINVAL; // consumed
+    ok = ok && fsx_creat(b"/mnt/vt_fsc/f\0") == 0;
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    ok = ok && buf_b_contains(n, b" /mnt/vt_fsc ") && buf_b_contains(n, b" - tmpfs ");
+    let _ = syscall2(166, b"/mnt/vt_fsc\0".as_ptr() as usize, 0); // umount2
+    close(m as i32); close(fd as i32);
+    ok
+}
+unsafe fn test_fsctx_tmpfs() -> bool { fsx_in_ns(b"fsctx_tmpfs\0", fsx_tmpfs_body) }
+
+unsafe fn fsx_stage(n: u32, c: bool) -> bool {
+    if !c { let m = [b'f', b's', b'x', b'#', b'0' + (n / 10) as u8, b'0' + (n % 10) as u8, b'\n']; write(STDOUT_FILENO, m.as_ptr(), 7); }
+    c
+}
+unsafe fn fsx_params_body() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return false; }
+    let mut ok = fsx_str(fd, b"bogus\0", b"1\0") == FSX_NEG_EINVAL;
+    let mut b = [0u8; 256];
+    let n = fsx_log(fd, &mut b);
+    ok = ok && fsx_stage(1, n > 0 && &b[..n as usize] == b"e tmpfs: Unknown parameter 'bogus'\n");
+    ok = ok && fsx_stage(2, fsx_log(fd, &mut b) == -61); // ENODATA once drained
+    ok = ok && fsx_stage(3, fsx_str(fd, b"mode\0", b"9\0") == FSX_NEG_EINVAL && fsx_flag(fd, b"size\0") == FSX_NEG_EINVAL
+        && fsx_str(fd, b"huge\0", b"sometimes\0") == FSX_NEG_EINVAL && fsx_flag(fd, b"nope\0") == FSX_NEG_EINVAL);
+    let n = fsx_log(fd, &mut b);
+    ok = ok && fsx_stage(4, n > 0 && b[0] == b'e');
+    // Bad command shapes and a closed/other fd.
+    ok = ok && fsx_stage(5, syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_FLAG, 0, 0, 0) as isize == FSX_NEG_EINVAL);
+    ok = ok && fsx_stage(6, { let z = open(b"/dev/null\0".as_ptr(), O_RDONLY, 0); let r = syscall5(SYS_FSCONFIG_RAW, z as usize, FSC_CREATE, 0, 0, 0) as isize; close(z); r == FSX_NEG_EINVAL });
+    ok = ok && fsx_stage(7, syscall2(SYS_FSOPEN_RAW, b"nosuchfs\0".as_ptr() as usize, 0) as isize == -19);
+    ok = ok && fsx_stage(8, syscall2(SYS_FSOPEN_RAW, b"tmpfs\0".as_ptr() as usize, 0x80) as isize == FSX_NEG_EINVAL);
+    // f2fs: a device-backed type needs a source; its table knows background_gc, not bogus.
+    let f = fsx_open(b"f2fs\0");
+    if f < 0 { return false; }
+    ok = ok && fsx_stage(9, fsx_str(f, b"background_gc\0", b"off\0") == 0 && fsx_str(f, b"background_gc\0", b"maybe\0") == FSX_NEG_EINVAL
+        && fsx_flag(f, b"bogus_opt\0") == FSX_NEG_EINVAL);
+    ok = ok && fsx_stage(10, fsx_cmd(f, FSC_CREATE) == FSX_NEG_EINVAL); // no source
+    let n = fsx_log(f, &mut b);
+    ok = ok && fsx_stage(11, n > 0 && b[0] == b'e' && b[2] == b'f');
+    close(f as i32); close(fd as i32);
+    ok
+}
+unsafe fn test_fsctx_params() -> bool { fsx_in_ns(b"fsctx_params\0", fsx_params_body) }
+
+unsafe fn fsx_attr_body() -> bool {
+    mkdir(b"/mnt/vt_fsa\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0x1 | 0x2 | 0x4 | 0x8); // RDONLY|NOSUID|NODEV|NOEXEC
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fsa\0") != 0 { return false; }
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    let mut ok = buf_b_contains(n, b" /mnt/vt_fsa ro,nosuid,nodev,noexec");
+    ok = ok && fsx_creat(b"/mnt/vt_fsa/f\0") == FSX_NEG_EROFS;
+    // Unknown attribute bits (MOUNT_ATTR_IDMAP included) are EINVAL.
+    let fd2 = fsx_open(b"tmpfs\0");
+    ok = ok && fsx_cmd(fd2, FSC_CREATE) == 0 && fsx_mount(fd2, 0x0010_0000) == FSX_NEG_EINVAL && fsx_mount(fd2, 0x10 | 0x20) == FSX_NEG_EINVAL;
+    // ro as a context parameter has the same effect as the attribute.
+    mkdir(b"/mnt/vt_fsb\0".as_ptr(), 0o755);
+    let fd3 = fsx_open(b"tmpfs\0");
+    ok = ok && fsx_flag(fd3, b"ro\0") == 0 && fsx_cmd(fd3, FSC_CREATE) == 0;
+    let m3 = fsx_mount(fd3, 0);
+    ok = ok && m3 >= 0 && fsx_attach(m3, b"/mnt/vt_fsb\0") == 0 && fsx_creat(b"/mnt/vt_fsb/f\0") == FSX_NEG_EROFS;
+    let _ = syscall2(166, b"/mnt/vt_fsa\0".as_ptr() as usize, 0);
+    let _ = syscall2(166, b"/mnt/vt_fsb\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_attr() -> bool { fsx_in_ns(b"fsctx_attr\0", fsx_attr_body) }
+
+unsafe fn fsx_reconf_body() -> bool {
+    mkdir(b"/mnt/vt_fsr\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0);
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fsr\0") != 0 { return false; }
+    let mut ok = fsx_creat(b"/mnt/vt_fsr/a\0") == 0;
+    let p = syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fsr\0".as_ptr() as usize, 1) as isize;
+    if p < 0 { return false; }
+    ok = ok && fsx_cmd(p, FSC_CREATE) == -16; // EBUSY: not an fsopen context
+    ok = ok && fsx_flag(p, b"ro\0") == 0 && fsx_str(p, b"bogus\0", b"1\0") == FSX_NEG_EINVAL && fsx_cmd(p, FSC_RECONF) == 0;
+    ok = ok && fsx_creat(b"/mnt/vt_fsr/b\0") == FSX_NEG_EROFS;
+    ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0;
+    ok = ok && fsx_creat(b"/mnt/vt_fsr/b\0") == 0;
+    // fspick of a non-mount point is EINVAL; bad flags too.
+    ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt\0".as_ptr() as usize, 1) as isize == FSX_NEG_EINVAL;
+    ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fsr\0".as_ptr() as usize, 0x80) as isize == FSX_NEG_EINVAL;
+    let _ = syscall2(166, b"/mnt/vt_fsr\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_reconfigure() -> bool { fsx_in_ns(b"fsctx_reconfigure\0", fsx_reconf_body) }
+
+/// An unprivileged caller cannot fsopen at all; in its own user+mount namespace it may use a
+/// FS_USERNS_MOUNT type (tmpfs) but CMD_CREATE of a device-backed type (f2fs) is EPERM.
+unsafe fn test_fsctx_perm() -> bool {
+    let name = b"fsctx_perm\0";
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        if setuid(65534) != 0 { exit(2); }
+        if fsx_open(b"tmpfs\0") != FSX_NEG_EPERM { exit(3); }
+        if syscall1(SYS_UNSHARE_RAW, 0x1002_0000) != 0 { exit(4); } // NEWUSER | NEWNS
+        let f = fsx_open(b"f2fs\0");
+        if f < 0 || fsx_str(f, b"source\0", b"/dev/vda\0") != 0 || fsx_cmd(f, FSC_CREATE) != FSX_NEG_EPERM { exit(5); }
+        let t = fsx_open(b"tmpfs\0");
+        if t < 0 || fsx_cmd(t, FSC_CREATE) != 0 { exit(6); }
+        exit(0);
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
+}
+
+/// ns 0 (the initial mount namespace): the same path mounts and reconfigures too.
+unsafe fn test_fsctx_ns0() -> bool {
+    let name = b"fsctx_ns0\0";
+    mkdir(b"/mnt/vt_fs0\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_str(fd, b"size\0", b"1m\0") != 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return report(name, false); }
+    let m = fsx_mount(fd, 0);
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fs0\0") != 0 { return report(name, false); }
+    let mut ok = fsx_creat(b"/mnt/vt_fs0/a\0") == 0;
+    let p = syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fs0\0".as_ptr() as usize, 1) as isize;
+    ok = ok && p >= 0 && fsx_flag(p, b"ro\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == FSX_NEG_EROFS;
+    ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == 0;
+    let _ = syscall2(166, b"/mnt/vt_fs0\0".as_ptr() as usize, 0);
+    report(name, ok)
 }
 
 /// The tmpfs roots are in the mount table, so `df /tmp` finds tmpfs instead

@@ -48,6 +48,7 @@ extern crate mm;
 /// Block devices (`/dev/vd*`, partitions, loop devices) and the synthesized
 /// `/sys/class/block` tree. See the module docs for why it lives here and why
 /// sysfs is generated on demand rather than stored.
+pub mod fsctx;
 pub mod block;
 pub mod sysclass;
 pub mod sysinput;
@@ -1783,6 +1784,8 @@ pub enum VnodeKind {
     /// `sched::ns::NS_NAMES`, `id` is the namespace, on which every copy of
     /// the descriptor holds one reference (`pipe_ref_inc` / `pipe_ref_dec`).
     NsFd { kind: u8, id: u16 },
+    /// fsopen/fspick/fsmount descriptor: an `fsctx` context, one reference per fd copy.
+    FsCtx { id: u32 },
 }
 
 // `VnodeKind` is embedded in `FdEntry`, one per open descriptor of every
@@ -3058,6 +3061,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         VnodeKind::EventFd { slot } => { EVENTFD_REFS.lock()[*slot] += 1; }
         VnodeKind::NsFd { id, .. } => sched::ns::hold_raw(*id),
         VnodeKind::BpfProg { id } => { sched::bpfcg::prog_get(*id); }
+        VnodeKind::FsCtx { id } => fsctx::get(*id),
         VnodeKind::KvmObj { id } => kvm_obj_get(*id),
         VnodeKind::Mq { slot } => { mqueue::ref_inc(*slot); }
         VnodeKind::TimerFd { slot } => { TIMERFD_REFS.lock()[*slot] += 1; }
@@ -3128,6 +3132,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         }
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(*id),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(*id),
+        VnodeKind::FsCtx { id } => fsctx::put(*id),
         VnodeKind::KvmObj { id } => kvm_obj_put(*id),
         VnodeKind::TimerFd { slot } => {
             let mut refs = TIMERFD_REFS.lock();
@@ -10854,6 +10859,17 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
         return val_reply(n as u64);
     }
     match &mut tbl.fds[fd].kind {
+        VnodeKind::FsCtx { id } => {
+            let id = *id;
+            drop(tbls);
+            match fsctx::read_log(id, count) {
+                Ok(v) => {
+                    if unsafe { sched::uaccess::copy_raw(buf, v.as_ptr(), v.len()) } != 0 { return err_reply(-14); }
+                    val_reply(v.len() as u64)
+                }
+                Err(e) => err_reply(e),
+            }
+        }
         VnodeKind::DevNull =>
             val_reply(0),
         VnodeKind::DevZero | VnodeKind::DevFull => {
@@ -11941,6 +11957,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
         }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(slot, pid); }
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
+        VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::EventFd { slot } => {
@@ -14145,6 +14162,24 @@ pub fn nsfd_target(pid: u32, fd: usize) -> Result<(u8, u16), i32> {
     }
 }
 
+/// Install an fs_context fd (the caller's context reference moves to the fd).
+pub fn install_fsctx(pid: u32, id: u32, cloexec: bool) -> isize {
+    let pid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::FsCtx { id }, flags: if cloexec { O_CLOEXEC } else { 0 }, in_use: true, ofd: ofd::alloc() });
+    fd as isize
+}
+
+/// The fs_context an fd names: `Err(-9)` closed, `Err(-22)` another kind of fd.
+pub fn fsctx_target(pid: u32, fd: usize) -> Result<u32, i32> {
+    if fd >= FD_NUMBER_CEIL { return Err(-9); }
+    let pid = sched::tgid_of(pid);
+    let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
+    match kind { VnodeKind::FsCtx { id } => Ok(id), _ => Err(-22) }
+}
+
 /// Install an nsfs-like fd for namespace `id` of link `kind`, taking a reference.
 pub fn install_nsfd(pid: u32, kind: u8, id: u16) -> isize {
     let pid = sched::tgid_of(pid);
@@ -15417,7 +15452,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
             (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
         }
-        VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
+        VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
         VnodeKind::Inotify { inst } => {
             // Never fires: accepted watches silently produce no events. Its
             // own tag, not the broadcast mask — with POLL_TAG_ALL every event
@@ -18390,7 +18425,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         // eventfd/timerfd/signalfd/inotify are anon-inode files and report S_IFREG.
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::Mq { .. }
         | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } => (S_IFREG | 0o600, 0, 0),
+        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => (S_IFREG | 0o600, 0, 0),
         // An open_tree(OPEN_TREE_CLONE) descriptor (kind 4) is the cloned
         // mount's root: Linux reports the type of that root, and crun decides
         // between creating a directory or a file mount point from it.
@@ -18922,6 +18957,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
             VnodeKind::TimerFd { .. } => FdInfo::Static(b"timerfd"),
             VnodeKind::PidFd { .. } => FdInfo::Static(b"anon_inode:[pidfd]"),
             VnodeKind::BpfProg { .. } => FdInfo::Static(b"anon_inode:bpf-prog"),
+            VnodeKind::FsCtx { .. } => FdInfo::Static(b"anon_inode:[fscontext]"),
             VnodeKind::KvmObj { id } => FdInfo::Static(match id >> 28 { 1 => b"anon_inode:kvm-vm", 2 => b"anon_inode:kvm-vcpu", _ => b"anon_inode:kvm-device" }),
             VnodeKind::NsFd { .. } => FdInfo::Static(b"anon_inode:[nsfs]"),
             VnodeKind::DevUrandom => FdInfo::Static(b"/dev/urandom"),
