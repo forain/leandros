@@ -7277,7 +7277,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         if create && flags & O_EXCL != 0 { return err_reply(-17); } // EEXIST
         // Linux may_open: a directory opened for writing is EISDIR before any permission question.
         let ia = nat_lookup(ms, ino);
-        if writable && ia != 0 {
+        if (writable || create || (flags & O_TRUNC) != 0) && ia != 0 {
             let iblk = ms.cache.read(ms.dev, ia as u64);
             if inode_is_dir(iblk) { return err_reply(-21); }
         }

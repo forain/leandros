@@ -416,7 +416,8 @@ int main(int argc, char **argv) {
 		ro_fs = !strcmp(argv[3], "ro");
 		if (argc >= 6) label = argv[5];
 		abs_symlink(!strcmp(argv[4], "mountroot")); order_matrix(); acl_checks(); handle_checks();
-		if (getenv("WALK_SERVE")) { chroot_checks(); open_order(); dotdot_perm(); } /* fscore::serve volumes only */
+		chroot_checks(); open_order();
+		if (getenv("WALK_SERVE")) dotdot_perm(); /* fscore::serve volumes only */
 		printf("walktest %s: %s\n", label, fails ? "FAIL" : "PASS");
 		return fails != 0;
 	}
