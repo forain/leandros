@@ -11,6 +11,7 @@
  * Prints "<label> <case>: PASS|FAIL" per case and "walktest <label>: PASS|FAIL".
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -388,13 +389,50 @@ static void bench(int n) {
 	       (t1 - t0) / n, (t2 - t1) / n, (t3 - t2) / (n / 2), (t4 - t3) / n);
 }
 
+/* xfsread: cached-read throughput on the biggest regular file of the fixture: cold sequential (128 KiB reads),
+ * warm sequential, warm random 4 KiB preads. One line of numbers; informational (never fails). */
+static char big_path[512]; static off_t big_size;
+static void find_big(const char *dir, int depth) {
+	DIR *d = opendir(dir); if (!d || depth > 6) { if (d) closedir(d); return; }
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		char p[512]; snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		struct stat st; if (lstat(p, &st)) continue;
+		if (S_ISDIR(st.st_mode)) find_big(p, depth + 1);
+		else if (S_ISREG(st.st_mode) && st.st_size > big_size) { big_size = st.st_size; snprintf(big_path, sizeof big_path, "%s", p); }
+	}
+	closedir(d);
+}
+static double seq_read(const char *p, off_t size) {
+	static char buf[131072];
+	int fd = open(p, O_RDONLY); if (fd < 0) return -1;
+	double t0 = now(); off_t tot = 0; ssize_t n;
+	while ((n = read(fd, buf, sizeof buf)) > 0) tot += n;
+	double t1 = now(); close(fd);
+	return tot == size ? (double)tot / (t1 - t0) : -1; /* bytes per microsecond = MB/s */
+}
+static void xfsread(void) {
+	find_big("/mnt/xw", 0);
+	if (!big_path[0]) { printf("walktest xfsread: no file\n"); return; }
+	double cold = seq_read(big_path, big_size), warm = seq_read(big_path, big_size);
+	for (int i = 0; i < 4; i++) { double w = seq_read(big_path, big_size); if (w > warm) warm = w; }
+	int fd = open(big_path, O_RDONLY); char b[4096]; unsigned long x = 88172645463325252UL; long npg = big_size / 4096; int n = 0;
+	double t0 = now();
+	if (fd >= 0 && npg > 0) for (n = 0; n < 200000; n++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if (pread(fd, b, 4096, (off_t)(x % npg) * 4096) != 4096) break; }
+	double t1 = now(); if (fd >= 0) close(fd);
+	printf("walktest xfsread: file=%s size=%lld seq_cold_MBps=%.1f seq_warm_MBps=%.1f rand4k_warm_us=%.3f (n=%d)\n",
+	       big_path, (long long)big_size, cold, warm, n ? (t1 - t0) / n : -1.0, n);
+}
+
+static int xfs_mount_any = 0;
 static int xfs_mount(void) {
 	char dev[32] = "";
 	for (char c = 'a'; c <= 'z'; c++) {
 		char p[32]; snprintf(p, sizeof p, "/dev/vd%c", c);
 		int fd = open(p, O_RDONLY); if (fd < 0) continue;
 		uint8_t b[512];
-		if (pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && !memcmp(b, "XFSB", 4) && !strncmp((char *)b + 108, "xwalk", 5)) { strcpy(dev, p); close(fd); break; }
+		if (pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && !memcmp(b, "XFSB", 4) && (xfs_mount_any ? strncmp((char *)b + 108, "xwalk", 5) != 0 : !strncmp((char *)b + 108, "xwalk", 5))) { strcpy(dev, p); close(fd); break; }
 		close(fd);
 	}
 	if (!dev[0]) { printf("walktest: no xwalk disk\n"); return -1; }
@@ -416,6 +454,13 @@ int main(int argc, char **argv) {
 		umount("/mnt/xw");
 		printf("walktest xfs: %s\n", fails ? "FAIL" : "PASS");
 		return fails != 0;
+	}
+	if (argc >= 2 && !strcmp(argv[1], "xfsread")) {
+		xfs_mount_any = 1; /* the first XFS disk: the fixture images carry a 64 MiB sparse file */
+		if (xfs_mount()) return 1;
+		xfsread();
+		umount("/mnt/xw");
+		return 0;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "xfsbench")) {
 		label = getenv("WALK_MNT_OPTS") ? "walktest-xfs-legacy" : "walktest-xfs-fscore";

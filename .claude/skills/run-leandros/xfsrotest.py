@@ -106,6 +106,9 @@ def main():
         good = "walktest xfs: PASS" in out
         print(f"{'PASS' if good else 'FAIL'} xfsro walktest xfs")
         allpass &= good
+        # lane filemap: cached-read numbers (informational, noisy host)
+        rc, out = drv("run", "/bin/walktest xfsread", "300", timeout=400)
+        print([l for l in out.splitlines() if "xfsread" in l][-1:] or out.strip()[-300:])
         # ... the same matrix on the f2fs root (legacy server), created at run time
         rc, out = drv("run", "mkdir -p /var/walkfix && /bin/walktest create /var/walkfix /var/walkfix && /bin/walktest check /var/walkfix rw subdir f2fs", "600", timeout=700)
         print(out.strip()[-3500:])
