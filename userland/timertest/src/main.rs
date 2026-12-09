@@ -217,6 +217,15 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         return if test_dead_local_tick() { 0 } else { 1 };
     }
 
+    // `timertest cputime [N]`: only cpu_time_timers, N times (flake repro loop).
+    if argc > 1 && *(*argv.add(1)) == b'c' {
+        let mut n = 1;
+        if argc > 2 { n = 0; let mut q = *argv.add(2); while (*q).is_ascii_digit() { n = n * 10 + (*q - b'0') as usize; q = q.add(1); } }
+        let mut f = 0;
+        for _ in 0..n { if !posixtime::test_cpu_time_timers() { f += 1; } }
+        return f;
+    }
+
     if !test_timer_create_delete_slot_zero() { failures += 1; }
     if !test_timer_oneshot_signal_delivery() { failures += 1; }
     if !test_timer_periodic_overrun() { failures += 1; }

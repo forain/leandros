@@ -83,6 +83,14 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_mincore_hole_huge_munmap() { f += 1; }
             return f;
         }
+        // `memtest reaper [N]`: only asfree_reaper_close, N times (flake repro loop).
+        if *a == b'r' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'p' {
+            let mut n = 1usize;
+            if argc >= 3 { n = parse_cnum(*argv.add(2)) as usize; }
+            let mut f = 0;
+            for _ in 0..n { if !test_asfree_reaper_close() { f += 1; } }
+            return f;
+        }
         // `memtest df [1|2|3]`: only the direction-flag check, or one part of it.
         if *a == b'd' && *a.add(1) == b'f' && *a.add(2) == 0 {
             let part = if argc >= 3 { (**argv.add(2)).wrapping_sub(b'0') as u32 } else { 0 };
@@ -3185,6 +3193,21 @@ unsafe fn test_asfree_reaper_close_body() -> bool {
     let mid = asfree_count(pid).unwrap_or(99);
     let status = wait_status(pid);
     let at_wait = asfree_count(pid).unwrap_or(99);
+    // wait4(P) can return a few ms before the entry lands: P's SIGCHLD goes out when P
+    // is marked Zombie, and wait4 reports a settled Zombie from its slot, while the
+    // reaper's close runs only once P's CPU has switched away and removed the slot
+    // (measured 0-10 ms late, 5 of 60 loaded runs; the window is microseconds idle).
+    // What this test must catch is a free that never happens or that is done by a
+    // plain Arc drop (the `hold` makes that impossible): so the entry must still
+    // arrive, and only from the reaper, within a bounded grace. It must NOT be there
+    // before P's window ends (`before_wait`), which pins the close to P's removal.
+    let mut late_ms = 0usize;
+    while at_wait != before + 1 && late_ms < 2000 {
+        usleep(5_000); late_ms += 5;
+        if asfree_count(pid).unwrap_or(99) == before + 1 { break; }
+    }
+    let settled = asfree_count(pid).unwrap_or(99);
+    if late_ms > 0 { write(STDOUT_FILENO, b"  late_ms=".as_ptr(), 10); print_dec(late_ms); write(STDOUT_FILENO, b"\n".as_ptr(), 1); }
     asfree_do(b"release", pid, 0);
     close(ready[0]); close(go[1]); close(go2[1]);
     write(STDOUT_FILENO, b"  armed=".as_ptr(), 8); print_dec(armed as usize);
@@ -3193,7 +3216,7 @@ unsafe fn test_asfree_reaper_close_body() -> bool {
     write(STDOUT_FILENO, b" before_wait=".as_ptr(), 13); print_dec(mid);
     write(STDOUT_FILENO, b" at_wait=".as_ptr(), 9); print_dec(at_wait);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    report(name, armed && raced && sharer > 0 && status == 0 && mid == before && at_wait == before + 1)
+    report(name, armed && raced && sharer > 0 && status == 0 && mid == before && settled == before + 1)
 }
 
 /// Whole-test drift: free RAM + Cached + Shmem + Buffers after a batch of

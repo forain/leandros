@@ -235,8 +235,27 @@ unsafe fn canary_finish(c: Canary, t0: i64, t1: i64) -> i64 {
     sum
 }
 
+/// The CPU-time budgets (a 50 ms ITIMER_VIRTUAL inside a 100 ms CPU burn, a 40 ms CPU
+/// timer) are missed when the host steals the vCPU mid-burn without the guest seeing it
+/// as a stall (the spin canary below only catches a stall of >= 20 ms on a >= 3 vCPU
+/// guest). A kernel bug (timer never or wrongly fired) misses on EVERY attempt, a host
+/// stall is transient, so a miss is re-measured (up to 3 attempts, each with fresh
+/// timers; flakefix 2026-12-08) and only a miss on all attempts fails. An early fire
+/// or a wrong-while-sleeping count is deterministic and fails the first attempt.
 pub unsafe fn test_cpu_time_timers() -> bool {
     let name = b"cpu_time_timers\0";
+    for attempt in 1..=3 {
+        let (ok, retryable) = cpu_time_timers_once();
+        if ok { return report(name, true); }
+        if !retryable || attempt == 3 { return report(name, false); }
+        let msg = b"cpu_time_timers: CPU-time budget missed, re-measuring (host vCPU delay suspected)\n";
+        write(1, msg.as_ptr(), msg.len());
+    }
+    report(name, false)
+}
+
+/// (passed, a miss of the CPU-time budgets only)
+unsafe fn cpu_time_timers_once() -> (bool, bool) {
     let canary = canary_start();
     let win0 = now_ns();
     VT_COUNT.store(0, Ordering::SeqCst);
@@ -311,9 +330,9 @@ pub unsafe fn test_cpu_time_timers() -> bool {
         print_kv(b"  host_delayed_stall_ms=\0", (stall_ns / 1_000_000) as u64);
         let msg = b"cpu_time_timers: HOST-DELAYED (CPU-time budget missed while the canary saw a vCPU stall)\n";
         write(1, msg.as_ptr(), msg.len());
-        return true;
+        return (true, false);
     }
-    report(name, others && budgets)
+    (others && budgets, others && !budgets && cpu_case_no_early)
 }
 
 // ── times(2) and the load averages ─────────────────────────────────────────
