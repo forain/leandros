@@ -1960,7 +1960,10 @@ unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
         if syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl) != 0 { exit(2); }
         exit(if write(c as i32, b"hi".as_ptr(), 2) == 2 { 0 } else { 3 });
     }
-    let a = syscall3(SYS_ACCEPT_, s as usize, 0, 0);
+    let mut ready = false;
+    for _ in 0..100 { if poll1_(s as i32, 1) & 1 != 0 { ready = true; break; } usleep(30_000); }
+    chk!(ready);
+    let a = if ready { syscall3(SYS_ACCEPT_, s as usize, 0, 0) } else { -1 };
     chk!(a >= 0);
     if a >= 0 {
         let mut b = [0u8; 4];
@@ -1969,6 +1972,7 @@ unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
     }
     let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
     chk!(st == 0);
+    if !ok { let m = b"unix_bind diag: child status="; write(1, m.as_ptr(), m.len()); let d = [b'0' + ((st >> 8) & 7) as u8, b'\n']; write(1, d.as_ptr(), 2); }
     chk!(unlink(p) == 0);
     let c = syscall3(SYS_SOCKET_, 1, 1, 0);
     let r = syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl);
