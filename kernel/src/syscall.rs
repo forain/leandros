@@ -13234,7 +13234,8 @@ fn resolve_user_path(path_ptr: usize) -> Result<KPath, isize> {
     if raw.is_empty() { return Err(-2); }
     let ns = resolve_ns(&raw)?;
     // The hidden superblock roots (memfs instances are mounts at them) are never nameable from user space.
-    if vfs::mnt::is_sb_path(&ns) { return Err(-2); }
+    // (Only a path the caller spelled: a chroot into a tmpfs mount keeps the hidden root as its own root.)
+    if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(&raw) { return Err(-2); }
     KPath::from_ns(ns)
 }
 

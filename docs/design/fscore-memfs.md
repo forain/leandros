@@ -3,7 +3,7 @@
 `servers/memfs` reimplements tmpfs as an `fscore` filesystem (`MemFs`: `SuperOps + InodeOps + FileOps +
 AddressSpaceOps`) served by the generic `fscore::serve::Serve` (walk, permissions, sticky, ACL and xattr
 namespace rules, rename rules and open-file table all come from `serve.rs` / `serve/mutate.rs`). The old tmpfs
-(path pool in `servers/vfs`, `tmppool.rs`) stays and is the default.
+(path pool in `servers/vfs`, `tmppool.rs`) stays for the built-in roots, memfd, shm and /proc snapshots (see lane memfs2).
 
 * **Knob**: kernel command line `tmpfs.memfs=1` (off by default). When on, `mount("tmpfs", ...)` in the host mount
   namespace at a non-root target creates a `MemFs` volume registered like a FUSE/xfs mount
@@ -103,3 +103,24 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   `tfs_sb_registered` passes (superblock registered). Every vfstest/nstest/ovltest/idmaptest/shmtest/scmtest case
   passes both ways.
 * A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
+
+## Lane memfs2 (2026-12-09): hidden instances, O_TMPFILE, default ON
+
+* **Knob** `tmpfs.memfs` is now ON by default; `tmpfs.memfs=0` (or `off`) restores the pool tmpfs for mounts.
+* **Hidden superblock instances.** Every tmpfs mount (mount(2) in any mount namespace, `fsopen/fsmount` tmpfs, which share
+  `tmpfs_new_instance`) creates `mnt::sb_create("tmpfs", memfs_server::sb_destroy)` and mounts a `MemFs` at the hidden
+  root `/.leandros-sb/tmpfs/<n>` (`memfs_server::mount_hidden`, nosuid/noexec per instance), then exposes it with
+  `alias::add` / `mnt::add_mount` exactly like the pool tmpfs. Namespace copies hold superblock references, so they keep
+  their own instance (mnttest `tfs_copy_keeps_instance`, `tfs_no_reuse_after_umount` pass with the knob on). The last
+  reference runs `sb_destroy` = detach-unmount (open handles/mappings keep it alive). Registry mounts under the hidden root
+  are left out of `/proc/mounts`, `mountinfo` and the ns-0 snapshot, and `resolve_user_path` answers ENOENT for any path
+  under `/.leandros-sb`.
+* **O_TMPFILE** is generic in `fscore::serve` (`open_tmpfile`): `create(NewNode::Tmpfile)` then open, the descriptor reads as
+  `<dir>/#tmpfile:<ino> (deleted)`; `VFS_LINK` of that path names the inode (and renames the open descriptor's path).
+  `sys_linkat` honours `AT_EMPTY_PATH` and `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`. The VFS forwards O_TMPFILE only to
+  fscore-served mounts; every other filesystem (f2fs, the pool tmpfs, devfs) still answers EOPNOTSUPP. A filesystem whose
+  `create` refuses `Tmpfile` (FUSE) answers EOPNOTSUPP from the same path.
+* **Not done (still on the TMP_FILES pool, so `tmppool.rs` stays):** the built-in /tmp, /run, /dev/shm roots, memfd_create,
+  POSIX shm on /dev/shm, wl_shm pools, dma-buf heap exports and the `/tmp/.proc_N` snapshot files. Each is addressed by a pool
+  slot index (VMO identity, fd refcounts, in-flight tables sized `MAX_TMP_FILES`) throughout `servers/vfs/src/lib.rs`
+  (~20k lines); moving them needs a VMO-style anonymous-file API in memfs first.
