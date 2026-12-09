@@ -185,4 +185,10 @@ impl fscore::FileOps for XfsFs {
     }
 }
 
-impl fscore::AddressSpaceOps for XfsFs {}
+impl fscore::AddressSpaceOps for XfsFs {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let m = self.mount()?;
+        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
+        m.fs.read_file(&ip, off, buf).map_err(ferr)
+    }
+}

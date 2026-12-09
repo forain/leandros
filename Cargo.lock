@@ -191,6 +191,8 @@ name = "fscore"
 version = "0.1.0"
 dependencies = [
  "ipc",
+ "mm",
+ "sched",
  "spin",
  "xattr",
 ]

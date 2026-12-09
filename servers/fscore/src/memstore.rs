@@ -1,0 +1,257 @@
+//! [`MemStore`]: a heap page cache with the semantics of `mm::pagecache` (FILLING placeholders,
+//! stale fills, pins, dirty sequence numbers, truncate), for host tests and as the executable spec
+//! of what [`PageStore`] implementations must do.
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+use crate::filemap::*;
+
+#[derive(Clone, Copy)]
+struct P { phys: usize, token: u32, filling: bool, stale: bool, dirty: bool, seq: u16 }
+struct F { size: Option<u64>, pages: BTreeMap<u64, P>, ra_next: u64, ra_win: usize }
+struct Inner {
+    files: BTreeMap<u64, F>,
+    used: Vec<bool>,
+    refs: BTreeMap<usize, u32>,
+    next_token: u32,
+}
+
+pub struct MemStore {
+    #[allow(dead_code)]
+    arena: Vec<u8>,
+    base: usize,
+    inner: Mutex<Inner>,
+    pub dirty_limit: core::sync::atomic::AtomicUsize,
+    pub stat_fills: core::sync::atomic::AtomicUsize,
+    pub stat_fill_pages: core::sync::atomic::AtomicUsize,
+}
+
+impl MemStore {
+    /// A store with `pages` frames (a fill past that is `NoRoom`: served uncached).
+    pub fn new(pages: usize) -> MemStore {
+        let arena = alloc::vec![0u8; (pages + 1) * PG];
+        let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
+        MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
+            refs: BTreeMap::new(), next_token: 1 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            stat_fills: Default::default(), stat_fill_pages: Default::default() }
+    }
+    fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
+    fn unref(&self, g: &mut Inner, phys: usize) {
+        let c = g.refs.get_mut(&phys).expect("unref of a free frame");
+        *c -= 1;
+        if *c == 0 { g.refs.remove(&phys); let i = self.idx(phys); g.used[i] = false; }
+    }
+    fn free_pages_of(&self, g: &mut Inner, v: Vec<usize>) { for p in v { self.unref(g, p); } }
+    /// Frames in use (cache + pins + fills): leak check for tests.
+    pub fn frames_in_use(&self) -> usize { self.inner.lock().used.iter().filter(|&&u| u).count() }
+    /// Cached (published) pages of `key`.
+    pub fn cached_of(&self, key: u64) -> usize {
+        self.inner.lock().files.get(&key).map_or(0, |f| f.pages.values().filter(|p| !p.filling).count())
+    }
+    pub fn is_cached(&self, key: u64, pg: u64) -> bool {
+        self.inner.lock().files.get(&key).map_or(false, |f| f.pages.get(&pg).map_or(false, |p| !p.filling))
+    }
+    pub fn dirty_of(&self, key: u64) -> usize {
+        self.inner.lock().files.get(&key).map_or(0, |f| f.pages.values().filter(|p| p.dirty).count())
+    }
+}
+
+impl PageStore for MemStore {
+    fn file_size(&self, key: u64) -> Option<u64> { self.inner.lock().files.get(&key).and_then(|f| f.size) }
+    fn set_size(&self, key: u64, size: u64) {
+        let mut g = self.inner.lock();
+        let f = g.files.entry(key).or_insert(F { size: None, pages: BTreeMap::new(), ra_next: u64::MAX, ra_win: 0 });
+        f.size = Some(size);
+    }
+    fn note_size(&self, key: u64, size: u64) {
+        if let Some(f) = self.inner.lock().files.get_mut(&key) { if f.size.is_some() { f.size = Some(size); } }
+    }
+    fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
+        let mut g = self.inner.lock();
+        let Some(f) = g.files.get(&key) else { return Run::Miss };
+        let mut n = 0usize;
+        let mut first_filling = false;
+        for (&k, p) in f.pages.range(pg..) {
+            if k != pg + n as u64 || n == out.len() { break; }
+            if n == 0 { first_filling = p.filling; }
+            if p.filling { break; }
+            out[n] = p.phys;
+            n += 1;
+        }
+        if n == 0 { return if first_filling { Run::Busy } else { Run::Miss }; }
+        for &ph in &out[..n] { *g.refs.get_mut(&ph).unwrap() += 1; }
+        Run::Hit(n)
+    }
+    fn unpin(&self, frames: &[usize]) { let mut g = self.inner.lock(); for &p in frames { self.unref(&mut g, p); } }
+    fn page_ptr(&self, phys: usize) -> *mut u8 { phys as *mut u8 }
+    fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize {
+        let mut g = self.inner.lock();
+        let Some(f) = g.files.get_mut(&key) else { return req.max(1) };
+        let win = if pg == f.ra_next { (f.ra_win * 2).max(16) } else { 16 }.min(max.max(1));
+        f.ra_win = win;
+        let n = req.max(win).min(max.max(req)).max(1);
+        f.ra_next = pg + n as u64;
+        n
+    }
+    fn make_room(&self, _n: usize, _over: bool) -> bool { true }
+    fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)> {
+        let mut g = self.inner.lock();
+        let token = g.next_token; g.next_token += 1;
+        let f = g.files.get_mut(&key)?;
+        let size = f.size?;
+        if size == 0 { return None; }
+        let last = (size - 1) / PAGE;
+        let mut n = 0usize;
+        while n < want && pg + n as u64 <= last && !f.pages.contains_key(&(pg + n as u64)) {
+            f.pages.insert(pg + n as u64, P { phys: 0, token, filling: true, stale: false, dirty: false, seq: 0 });
+            n += 1;
+        }
+        if n == 0 { None } else { Some((token, n)) }
+    }
+    fn alloc_run(&self, n: usize) -> (usize, usize) {
+        let mut g = self.inner.lock();
+        let mut want = n;
+        while want > 0 {
+            let total = g.used.len();
+            let mut i = 0;
+            while i + want <= total {
+                if g.used[i..i + want].iter().all(|u| !u) {
+                    for k in i..i + want { g.used[k] = true; let ph = self.base + k * PG; g.refs.insert(ph, 1); }
+                    return (self.base + i * PG, want);
+                }
+                i += 1;
+            }
+            want /= 2;
+        }
+        (0, 0)
+    }
+    fn free_run(&self, base: usize, n: usize) {
+        let mut g = self.inner.lock();
+        for i in 0..n { self.unref(&mut g, base + i * PG); }
+    }
+    fn end_fill(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut g = self.inner.lock();
+        let mut freed = Vec::new();
+        let mut published = 0usize;
+        for (i, &ph) in frames.iter().enumerate() {
+            let k = pg + i as u64;
+            let ours = g.files.get(&key).and_then(|f| f.pages.get(&k)).map_or(false, |p| p.filling && p.token == token);
+            if !ours { freed.push(ph); continue; }
+            let f = g.files.get_mut(&key).unwrap();
+            let p = f.pages.get_mut(&k).unwrap();
+            if p.stale || i * PG >= valid { f.pages.remove(&k); freed.push(ph); continue; }
+            p.phys = ph; p.filling = false; published += 1;
+        }
+        self.free_pages_of(&mut g, freed);
+        self.stat_fills.fetch_add(1, Relaxed);
+        self.stat_fill_pages.fetch_add(published, Relaxed);
+        published
+    }
+    fn abort_fill(&self, key: u64, token: u32, pg: u64, n: usize) {
+        let mut g = self.inner.lock();
+        if let Some(f) = g.files.get_mut(&key) {
+            for i in 0..n as u64 {
+                if f.pages.get(&(pg + i)).map_or(false, |p| p.filling && p.token == token) { f.pages.remove(&(pg + i)); }
+            }
+        }
+    }
+    fn truncate(&self, key: u64, size: u64) {
+        let mut g = self.inner.lock();
+        let mut gone = Vec::new();
+        if let Some(f) = g.files.get_mut(&key) {
+            if f.size.is_some() { f.size = Some(size); }
+            let first_gone = (size + PAGE - 1) / PAGE;
+            let doomed: Vec<u64> = f.pages.range(first_gone..).map(|(k, _)| *k).collect();
+            for k in doomed {
+                let p = f.pages[&k];
+                if p.filling { f.pages.get_mut(&k).unwrap().stale = true; continue; }
+                f.pages.remove(&k);
+                gone.push(p.phys);
+            }
+            let off = (size % PAGE) as usize;
+            if off != 0 {
+                if let Some(p) = f.pages.get_mut(&(size / PAGE)) {
+                    if p.filling { p.stale = true; }
+                    else { unsafe { core::ptr::write_bytes((p.phys + off) as *mut u8, 0, PG - off); } }
+                }
+            }
+        }
+        self.free_pages_of(&mut g, gone);
+    }
+    fn extend(&self, key: u64, from: u64, upto: u64) {
+        if upto <= from || from % PAGE == 0 { return; }
+        let pg = from / PAGE;
+        let off = (from % PAGE) as usize;
+        let end = ((upto - pg * PAGE) as usize).min(PG);
+        let mut g = self.inner.lock();
+        if let Some(p) = g.files.get_mut(&key).and_then(|f| f.pages.get_mut(&pg)) {
+            if p.filling { p.stale = true; return; }
+            if end > off { unsafe { core::ptr::write_bytes((p.phys + off) as *mut u8, 0, end - off); } }
+        }
+    }
+    fn update_cached(&self, key: u64, pos: u64, src: &[u8]) {
+        let mut g = self.inner.lock();
+        let Some(f) = g.files.get_mut(&key) else { return };
+        let end = pos + src.len() as u64;
+        for (&pg, p) in f.pages.range_mut(pos / PAGE..=(end - 1) / PAGE) {
+            if p.filling { p.stale = true; continue; }
+            let ps = pg * PAGE;
+            let lo = pos.max(ps); let hi = end.min(ps + PAGE);
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize), (p.phys + (lo - ps) as usize) as *mut u8, (hi - lo) as usize); }
+        }
+    }
+    fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
+        let mut g = self.inner.lock();
+        let Some(p) = g.files.get_mut(&key).and_then(|f| f.pages.get_mut(&pg)) else { return false };
+        if p.filling || p.phys != phys { return false; }
+        p.seq = p.seq.wrapping_add(1);
+        p.dirty = true;
+        true
+    }
+    fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
+        let mut g = self.inner.lock();
+        let mut pins = Vec::new();
+        let g = &mut *g;
+        for (&key, f) in g.files.range(lo..=hi) {
+            for (&pg, p) in f.pages.iter() {
+                if out.len() >= max { break; }
+                if p.filling || !p.dirty { continue; }
+                let held = g.refs[&p.phys] > 1;
+                if held && !mapped { continue; }
+                out.push(WbPage { key, pgoff: pg, phys: p.phys, seq: p.seq, mapped: false });
+                pins.push(p.phys);
+            }
+        }
+        for ph in pins { *g.refs.get_mut(&ph).unwrap() += 1; }
+    }
+    fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
+        self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty)
+    }
+    fn writeback_done(&self, d: &WbPage, ok: bool) {
+        let mut g = self.inner.lock();
+        if let Some(p) = g.files.get_mut(&d.key).and_then(|f| f.pages.get_mut(&d.pgoff)) {
+            if ok && p.phys == d.phys && p.dirty && p.seq == d.seq { p.dirty = false; }
+        }
+        self.unref(&mut g, d.phys);
+    }
+    fn dirty_pages(&self) -> usize {
+        self.inner.lock().files.values().map(|f| f.pages.values().filter(|p| p.dirty).count()).sum()
+    }
+    fn dirty_limit(&self) -> usize { self.dirty_limit.load(core::sync::atomic::Ordering::Relaxed) }
+    fn drop_file(&self, key: u64) {
+        let mut g = self.inner.lock();
+        let Some(f) = g.files.remove(&key) else { return };
+        let v: Vec<usize> = f.pages.values().filter(|p| !p.filling).map(|p| p.phys).collect();
+        // Fills in flight must not publish into a recreated entry: they find no placeholder and free.
+        self.free_pages_of(&mut g, v);
+    }
+    fn wait(&self) { core::hint::spin_loop(); }
+    fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
+    }
+    fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
+    }
+}

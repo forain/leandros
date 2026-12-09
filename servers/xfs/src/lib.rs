@@ -36,7 +36,6 @@ use xfs_core::{Error, Result};
 
 const MAX_MOUNTS: usize = 8;
 const BLOCK: usize = 4096;
-const PAGE: u64 = 4096;
 
 const ENOENT: i32 = -2;
 const EIO: i32 = -5;
@@ -474,139 +473,36 @@ fn fill_stat(m: &XMount, ip: &Inode, stat_ptr: u64) {
                      (d.ctime.sec, d.ctime.nsec as i64));
 }
 
-// ── Page cache read path (same scheme as f2fs `pc_read`) ───────────────────────────────────
+// ── Page cache read path: fscore::filemap over the kernel page cache ───────────────────────────
 
-const PC_BATCH: usize = 16;
-const PC_RA_MAX: usize = 256;
+/// The filemap's view of one inode of a mount: fills come straight from the extent reader.
+struct XfsAs<'a> { m: &'a XMount, ip: &'a Inode }
 
-fn pc_wait() {
-    if sched::irqctx::can_sleep() && sched::current_pid() != 0 { sched::kthread::msleep(1); }
-    else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
-}
-
-/// Read straight from the filesystem into `dst` (user or kernel memory), no cache.
-fn read_uncached(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize {
-    let mut done = 0usize;
-    let mut tmp = alloc::vec![0u8; len.min(1 << 18)];
-    while done < len {
-        let n = (len - done).min(tmp.len());
-        let got = match m.fs.read_file(ip, pos + done as u64, &mut tmp[..n]) {
-            Ok(g) => g,
-            Err(er) => return if done > 0 { done as isize } else { errno_of(er) as isize },
-        };
-        if got == 0 { break; }
-        if unsafe { sched::uaccess::copy_raw(dst.add(done), tmp.as_ptr(), got) } != 0 {
-            return if done > 0 { done as isize } else { EFAULT as isize };
-        }
-        done += got;
-        if got < n { break; }
-    }
-    done as isize
-}
-
-enum FillErr { NoRoom, Retry, Io(isize) }
-
-fn pc_alloc_run(n: usize) -> (usize, usize) {
-    let mut order = 0usize;
-    while (1usize << order) < n { order += 1; }
-    loop {
-        let got = if order == 0 { mm::buddy::alloc(0) } else { mm::buddy::try_alloc(order) };
-        if let Some(base) = got {
-            let pages = n.min(1usize << order);
-            for i in pages..(1usize << order) { mm::buddy::free(base + i * BLOCK, 0); }
-            return (base, pages);
-        }
-        if order == 0 { return (0, 0); }
-        order -= 1;
+impl fscore::AddressSpaceOps for XfsAs<'_> {
+    fn read_run(&self, _ino: fscore::Ino, off: u64, buf: &mut [u8]) -> fscore::R<usize> {
+        self.m.fs.read_file(self.ip, off, buf).map_err(|e| fscore::Errno(-errno_of(e)))
     }
 }
 
-fn pc_fill(m: &XMount, ip: &Inode, key: u64, pg: u64, req: usize) -> core::result::Result<usize, FillErr> {
-    let want = mm::pagecache::ra_window(key, pg, req.min(PC_RA_MAX), PC_RA_MAX);
-    if !mm::pagecache::make_room(want, false) { return Err(FillErr::NoRoom); }
-    let (token, n) = match mm::pagecache::begin_fill(key, pg, want) { Some(t) => t, None => return Err(FillErr::Retry) };
-    let (base, got_pages) = pc_alloc_run(n);
-    if got_pages == 0 { mm::pagecache::abort_fill(key, token, pg, n); return Err(FillErr::NoRoom); }
-    if got_pages < n { mm::pagecache::abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
-    let n = got_pages;
-    sched::ksync::must_finish_begin();
-    let virt = mm::phys_to_virt(base);
-    let buf = unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, n * BLOCK) };
-    let got = m.fs.read_file(ip, pg * PAGE, buf);
-    let got = match got {
-        Ok(g) => g,
-        Err(er) => {
-            mm::pagecache::abort_fill(key, token, pg, n);
-            sched::ksync::must_finish_end();
-            for i in 0..n { mm::buddy::free(base + i * BLOCK, 0); }
-            return Err(FillErr::Io(errno_of(er) as isize));
-        }
-    };
-    unsafe { core::ptr::write_bytes((virt + got) as *mut u8, 0, n * BLOCK - got); }
-    mm::pagecache::clean_dcache(virt, n * BLOCK);
-    let frames: Vec<usize> = (0..n).map(|i| base + i * BLOCK).collect();
-    mm::pagecache::end_fill(key, token, pg, &frames, got);
-    sched::ksync::must_finish_end();
-    if got == 0 { return Err(FillErr::Io(0)); }
-    Ok(n)
-}
+/// Read-only: no `Mapping` ever records a writeback error, but the filemap context wants one.
+static XFS_MAPS: fscore::filemap::Mappings = fscore::filemap::Mappings::new();
 
-/// Read `len` bytes at `pos` of regular file `ip` into `dst` through the kernel page cache.
+/// Read `len` bytes at `pos` of regular file `ip` into `dst` (user or kernel memory) through
+/// `fscore::filemap` (hit path, readahead window, uncached fallback, short-read semantics).
 fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize {
     if len == 0 || pos >= ip.d.size { return 0; }
-    if !mm::pagecache::read_cache_enabled() || !ip.d.is_reg() { return read_uncached(m, ip, pos, dst, len); }
-    let Some(key) = m.key(ip.ino) else { return read_uncached(m, ip, pos, dst, len); };
-    if mm::pagecache::file_size(key).is_none() {
-        mm::pagecache::set_size(key, ip.d.size);
-        m.keys.lock().insert(key);
+    let ino = fscore::Ino(ip.ino);
+    let aops = XfsAs { m, ip };
+    // An unbound mount id makes the key unrepresentable: the read goes uncached.
+    let sb = fscore::fast::sb_bound(m.port).unwrap_or(fscore::SbId(u32::MAX));
+    let fm = fscore::filemap::Fm { store: &fscore::kstore::KSTORE, aops: &aops, maps: &XFS_MAPS, sb,
+                                   policy: fscore::WritePolicy::Through };
+    if !ip.d.is_reg() {
+        return fscore::filemap::read_uncached_pub(&fm, ino, ip.d.size, pos, dst, len);
     }
-    let end = pos.saturating_add(len as u64).min(ip.d.size);
-    let mut cur = pos;
-    let mut frames = [0usize; PC_BATCH];
-    let mut retries = 0u32;
-    while cur < end {
-        let pg = cur / PAGE;
-        match mm::pagecache::pin_run(key, pg, &mut frames) {
-            mm::pagecache::Run::Hit(n) => {
-                retries = 0;
-                let mut short = false;
-                for (i, &phys) in frames[..n].iter().enumerate() {
-                    let pstart = (pg + i as u64) * PAGE;
-                    if pstart >= end { break; }
-                    let lo = cur.max(pstart);
-                    let hi = end.min(pstart + PAGE);
-                    let src = (mm::phys_to_virt(phys) + (lo - pstart) as usize) as *const u8;
-                    let left = unsafe { sched::uaccess::copy_raw(dst.add((lo - pos) as usize), src, (hi - lo) as usize) };
-                    if left != 0 { cur = hi - left as u64; short = true; break; }
-                    cur = hi;
-                }
-                mm::pagecache::unpin(&frames[..n]);
-                if short { return if cur > pos { (cur - pos) as isize } else { EFAULT as isize }; }
-            }
-            mm::pagecache::Run::Busy => pc_wait(),
-            mm::pagecache::Run::Miss => {
-                let req = ((end - pg * PAGE + PAGE - 1) / PAGE) as usize;
-                match pc_fill(m, ip, key, pg, req) {
-                    Ok(_) => {}
-                    Err(FillErr::Retry) => {
-                        retries += 1;
-                        if retries > 64 {
-                            let r = read_uncached(m, ip, cur, unsafe { dst.add((cur - pos) as usize) }, (end - cur) as usize);
-                            return if r < 0 { if cur > pos { (cur - pos) as isize } else { r } } else { (cur - pos) as isize + r };
-                        }
-                        pc_wait();
-                    }
-                    Err(FillErr::NoRoom) => {
-                        let r = read_uncached(m, ip, cur, unsafe { dst.add((cur - pos) as usize) }, (end - cur) as usize);
-                        return if r < 0 { if cur > pos { (cur - pos) as isize } else { r } } else { (cur - pos) as isize + r };
-                    }
-                    Err(FillErr::Io(0)) => break,
-                    Err(FillErr::Io(er)) => return if cur > pos { (cur - pos) as isize } else { er },
-                }
-            }
-        }
-    }
-    (cur - pos) as isize
+    // Remember the key so unmount drops the file's pages.
+    if let Some(key) = m.key(ip.ino) { m.keys.lock().insert(key); }
+    fscore::filemap::read(&fm, ino, ip.d.size, pos, dst, len)
 }
 
 /// Positional read on open-file slot `file_id` of the mount on `port` (the kernel's pread64 path):
