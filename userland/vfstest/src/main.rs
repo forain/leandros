@@ -1939,11 +1939,17 @@ unsafe fn sockaddr_un(path: *const u8, out: &mut [u8; 110]) -> usize {
 
 /// AF_UNIX bind on the filesystem rooted at `root`: the node is a real socket, connect reaches the
 /// listener, a second bind is EADDRINUSE, and after unlink the name is gone (connect ENOENT) and can be bound again.
+unsafe fn diag_line(l: u32) {
+    let mut b = *b"  diag line 00000\n";
+    let mut v = l; for k in (11..16).rev() { b[k] = b'0' + (v % 10) as u8; v /= 10; }
+    write(1, b.as_ptr(), b.len());
+}
+
 unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
     let mut pb = [0u8; 96]; let p = mkpath(&mut pb, root, b"/ub_sock");
     unlink(p);
     let mut ok = true;
-    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
     let mut sa = [0u8; 110];
     let sl = sockaddr_un(p, &mut sa);
     let s = syscall3(SYS_SOCKET_, 1, 1, 0);
@@ -1972,7 +1978,6 @@ unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
     }
     let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
     chk!(st == 0);
-    if !ok { let m = b"unix_bind diag: child status="; write(1, m.as_ptr(), m.len()); let d = [b'0' + ((st >> 8) & 7) as u8, b'\n']; write(1, d.as_ptr(), 2); }
     chk!(unlink(p) == 0);
     let c = syscall3(SYS_SOCKET_, 1, 1, 0);
     let r = syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl);
@@ -2037,11 +2042,11 @@ unsafe fn test_whiteout_unpriv() -> bool {
         let pid = fork();
         if pid == 0 {
             if setuid(1000) != 0 { exit(1); }
-            if syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020000, 0) != 0 { exit(2); }
-            if syscall4(SYS_MKNODAT_, AT_FDCWD as usize, c as usize, 0o020666, (1 << 8) | 3) != -(EPERM_ as isize) { exit(3); }
+            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020000, 0); if r != 0 { diag_line((-r) as u32 + 90000); exit(2); }
+            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, c as usize, 0o020666, (1 << 8) | 3); if r != -(EPERM_ as isize) { diag_line((-r) as u32 + 91000); exit(3); }
             // The whiteout names no driver: opening it is ENXIO, as on Linux.
             let f = open(w, O_RDWR, 0);
-            exit(if f == -1 && get_errno() == ENXIO_ { 0 } else { 4 });
+            if !(f == -1 && get_errno() == ENXIO_) { diag_line(get_errno() as u32 + 92000); exit(4); } exit(0);
         }
         let mut st = -1i32;
         wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
