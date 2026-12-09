@@ -19077,6 +19077,10 @@ impl fscore::serve::Host for FscoreHost {
         let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
         write_stat_times(ptr as usize, ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
     }
+    fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
+        let mut v = alloc::vec![0u8; n];
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+    }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {
             f_type: s.magic as u64, bsize: s.bsize as u64, blocks: s.blocks, bfree: s.bfree, bavail: s.bavail,

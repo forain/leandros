@@ -36,6 +36,8 @@ use crate::proto::*;
 use crate::traits::Fs;
 use crate::types::*;
 
+mod mutate;
+
 /// `sched::LINK_REDIRECT_ERR` and `VFS_ELINKRACE` as wire replies.
 pub const LINK_REDIRECT_ERR: i64 = -4101;
 const ELINKRACE: i64 = -4100;
@@ -63,6 +65,8 @@ pub trait Host: Sync {
     fn redirect(&self, walked: &[u8], to: &[u8]);
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
+    /// Copy `n` bytes of user memory at `src`.
+    fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
 }
 
 /// `root` (a host path) lies within the volume mounted at `prefix`: its volume-relative form.
@@ -123,6 +127,7 @@ pub struct Serve {
     pub prefix: &'static str,
     pub info: FsInfo,
     root: u64,
+    noperm: bool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
@@ -187,7 +192,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            fs, prefix, info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), fs, prefix, info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
@@ -270,7 +275,7 @@ impl Serve {
         }
         self.stats.imiss.fetch_add(1, Relaxed);
         let seq = self.inval_seq.load(SeqCst);
-        let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => (self.fs.getattr(Ino(ino))?, TTL_FOREVER) };
+        let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
         let acl = self.load_acl(ino, &attr)?;
         if self.inval_seq.load(SeqCst) == seq {
             self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
@@ -289,17 +294,17 @@ impl Serve {
         self.stats.dmiss.fetch_add(1, Relaxed);
         let seq = self.inval_seq.load(SeqCst);
         let ep = self.epoch();
-        match self.fs.lookup(Ino(dir), name, cx) {
-            Ok(ent) => {
+        match self.fs.lookup2(Ino(dir), name, cx) {
+            Ok(Lookup::Pos(ent)) => {
                 let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
                 if self.inval_seq.load(SeqCst) == seq {
                     self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
                 }
                 Ok(Node { ino: ent.ino.0, v })
             }
-            Err(e) if e == ENOENT => {
+            Ok(Lookup::Neg(t)) => {
                 if self.inval_seq.load(SeqCst) == seq {
-                    self.dput(dir, name, 0, true, Self::exp(host, self.neg_ttl()), ep);
+                    self.dput(dir, name, 0, true, Self::exp(host, t.unwrap_or_else(|| self.neg_ttl())), ep);
                 }
                 Err(ENOENT)
             }
@@ -308,6 +313,7 @@ impl Serve {
     }
 
     // ── permissions ─────────────────────────────────────────────────────────────────────────
+    fn mayf(&self, c: &xattr::Cred, v: &IView, want: u8) -> bool { self.noperm || Self::may(c, v, want) }
     fn may(c: &xattr::Cred, v: &IView, want: u8) -> bool {
         let m = xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid };
         xattr::may_access(&m, c, v.acl.as_ref().map(|a| &a[..]), want)
@@ -343,7 +349,7 @@ impl Serve {
             if cp.is_empty() || cp == b"." { continue; }
             if cp == b".." {
                 // Leaving a directory needs search permission on it.
-                if let Some(d) = stack.last() { if !Self::may(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
+                if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
                 if jrel.is_some() {
                     // Jailed in this volume: never above the jail root (stays there like Linux).
                     if stack.len() > 1 + jdepth { stack.pop(); }
@@ -363,7 +369,7 @@ impl Serve {
             let last = comps.iter().all(|x| x.is_empty() || x == b".");
             let dir = stack.last().unwrap();
             if !dir.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-            if !Self::may(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
+            if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
@@ -411,6 +417,27 @@ impl Serve {
     pub fn file(&self, fid: u64) -> Option<(u64, bool)> {
         self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir))
     }
+    /// Everything about open file `fid`: (ino, dir, fh, pos, open flags).
+    pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
+        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir, f.fh, f.pos, f.flags))
+    }
+    pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock().get_mut(fid as usize) { f.pos = pos; } }
+    /// Number of open files of this mount.
+    pub fn open_files(&self) -> usize { self.files.lock().iter().filter(|f| f.is_some()).count() }
+    /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
+    /// insert racing this is dropped.
+    pub fn drop_inode(&self, ino: u64) {
+        self.inval_seq.fetch_add(1, SeqCst);
+        self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+    }
+    /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
+    pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {
+        let seq = self.inval_seq.load(SeqCst);
+        let ep = self.epoch();
+        if self.inval_seq.load(SeqCst) != seq { return; }
+        self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
+        self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
+    }
     pub fn close(&self, fid: u64) {
         let f = self.files.lock().get_mut(fid as usize).and_then(|f| f.take());
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
@@ -429,6 +456,9 @@ impl Serve {
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         let prefix = self.prefix;
+        if self.fs.trait_mutations() {
+            if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }
+        }
         match msg.tag {
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
@@ -453,11 +483,11 @@ impl Serve {
             }
             VFS_READ => {
                 let (slot, buf, count) = (a(0) as usize, a(1), (a(2) as usize).min(1 << 24));
-                let (ino, dir, pos) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
-                    Some(f) => (f.ino, f.dir, f.pos), None => return er(EBADF),
+                let (ino, dir, pos, fh) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+                    Some(f) => (f.ino, f.dir, f.pos, f.fh), None => return er(EBADF),
                 };
                 if dir { return er(EISDIR); }
-                let r = self.read_at(ino, pos, buf as *mut u8, count);
+                let r = match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
                 if r < 0 { return reply(r as i64); }
                 if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
                 reply(r as i64)
@@ -504,7 +534,7 @@ impl Serve {
                         let want = a(1) as u32 & 7;
                         let k = n.v.attr.kind();
                         if want & 2 != 0 && ro && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return er(EROFS); }
-                        if want != 0 && !Self::may(&c, &n.v, want as u8) { return er(EACCES); }
+                        if want != 0 && !self.mayf(&c, &n.v, want as u8) { return er(EACCES); }
                         reply(0)
                     }
                     Err(r) => self.wr(host, r),
@@ -553,6 +583,7 @@ impl Serve {
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
                 // A missing intermediate directory is ENOENT whatever the mount; only a missing
                 // final name on a read-only volume is EROFS.
+                if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, &c, &cx); }
                 if ro {
                     let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
                     let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
@@ -580,7 +611,12 @@ impl Serve {
         let mut want = 0u8;
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
-        if !Self::may(c, &node.v, want) { return er(EACCES); }
+        if !self.mayf(c, &node.v, want) { return er(EACCES); }
+        if !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations() && !self.fs.atomic_trunc() {
+            let sa = SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() };
+            if let Err(e) = self.fs.setattr(Ino(node.ino), &sa, cx) { return er(e); }
+            self.drop_inode(node.ino);
+        }
         let (fh, _of) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
         let f = OFile { ino: node.ino, dir, pos: 0, path: full.to_vec(), fh, flags };
         let mut g = self.files.lock();

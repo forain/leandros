@@ -35,3 +35,50 @@ lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-m
 * Tests: `userland/walktest` (error-order matrix, symlinks, ACL gates, handles, stat/open timing),
   fixture image `tests/xfs/walkimg.sh` (xw), driven by `.claude/skills/run-leandros/xfsrotest.py` on xfs
   and on the f2fs root.
+
+## FUSE on fscore::serve (lane fuse1, 2026-12-09)
+
+`servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
+implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
+`fscore.fs=<list>` (FUSE on unless a list without `fuse`/`all` is given, `fscore.fs=none` = legacy) and the
+mount option `fscore=0|1` per mount.
+
+* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
+  `init()`, `dead()`. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+  implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
+  no `Cx` in the trait, use the calling task).
+* **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
+  DO_READDIRPLUS READDIRPLUS_AUTO PARALLEL_DIROPS ABORT_ERROR MAX_PAGES SETXATTR_EXT`; only the intersection with
+  the reply is used (`InitInfo`). Server errors outside -1..-511 are EIO.
+* **Node table** (`FuseFs::st.nodes`): node id = `Ino`; per node `nlookup`, file type, generation. Every entry
+  reply (LOOKUP, CREATE, MKDIR, MKNOD, SYMLINK, LINK, READDIRPLUS entries except `.`/`..`) is counted, also an
+  entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
+  FORGET is sent with the exact count (BATCH_FORGET for >1 node on minor >= 16) by `drop_caches` (also what
+  umount does before DESTROY), `evict`, and when the table passes 262144 nodes. Nodes with an open handle are
+  kept. Every trait call on a node id the server never returned is ESTALE.
+* **TTLs**: `entry_valid`/`attr_valid` (sec+nsec, saturated) become `Entry::{entry,attr}_ttl_ns`; `getattr_ttl`
+  carries the GETATTR TTL into the icache; a LOOKUP reply with node id 0 is a negative entry with the reply's TTL
+  (`InodeOps::lookup2` -> `Lookup::Neg`), an ENOENT error is not cached (TTL 0, like Linux).
+* **READDIRPLUS**: used when negotiated; each entry seeds dcache+icache (`Serve::seed`), so `ls -l` needs no LOOKUPs.
+* **Hostile server**: type change of a known node (reply or GETATTR) = EIO and a namespace epoch bump; generation
+  change = caches dropped, new identity; symlink target empty/over PATH_MAX/with NUL = EIO; dirent name empty,
+  with `/` or NUL, over 1024, or a truncated record = EIO; READ/xattr replies longer than asked = EIO; WRITE
+  reply larger than the request = EIO; attribute with no valid file type = EIO. Notifications (unique 0) are
+  validated: `NOTIFY_INVAL_INODE`/`INVAL_ENTRY`/`DELETE` only for node ids the table knows, names checked, wire
+  lengths bounded; they call `Serve::inval_inode`/`inval_entry` (targeted, `inval_seq` guards racing inserts).
+  STORE/RETRIEVE/POLL stay for lane fuse2.
+* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception);
+  without `default_permissions` the daemon decides access (`FsFeatures::NOPERM`: fscore skips mode-bit checks,
+  `Serve::mayf`), with it fscore checks mode bits/sticky/ownership before the trait call.
+* **Generic additions in fscore** (opt-in, xfs unchanged): `SuperOps::trait_mutations` makes `Serve` route
+  WRITE/FSYNC/FTRUNCATE/FALLOCATE/MKDIR/SYMLINK/LINK/UNLINK/RMDIR/RENAME/CHMOD/CHOWN/UTIMENS/SETXATTR/REMOVEXATTR and
+  `open(O_CREAT)` to the traits (`serve/mutate.rs`, permission checks, targeted dcache/icache invalidation, open
+  descriptors follow renames and read "(deleted)"); `FileOps::read_file/write_file/fallocate_fh` (handle +
+  `Cx`), `InodeOps::getattr_ttl/lookup2`, `SuperOps::atomic_trunc`, `Host::get`, `Serve::{file_info,seed,drop_inode}`.
+  The create-mode argument is the packed `xattr::pack_create_mode` value (mode | umask << 16).
+* **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
+  daemon; `access(2)` without default_permissions is answered by existence only; page cache/mmap/exec, WRITEBACK_CACHE,
+  KEEP_CACHE/DIRECT_IO policy, POLL, IOCTL, LSEEK, COPY_FILE_RANGE, STORE/RETRIEVE are lane fuse2.
+* **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
+  counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
+  request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).

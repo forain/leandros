@@ -588,6 +588,8 @@ SUITES = {
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
     "mnt": ["/bin/mnttest"],
+    # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
+    "fuse": ["/bin/fusetest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest"],
     "ovlmknod": ["/bin/ovlmknodtest"],

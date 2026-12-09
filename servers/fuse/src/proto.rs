@@ -4,7 +4,7 @@ pub const IN_HDR: usize = 40;
 pub const OUT_HDR: usize = 16;
 pub const ATTR_SZ: usize = 88;
 pub const ENTRY_SZ: usize = 40 + ATTR_SZ;
-pub const KERNEL_MINOR: u32 = 31;
+pub const KERNEL_MINOR: u32 = 40;
 
 pub const LOOKUP: u32 = 1;
 pub const FORGET: u32 = 2;
@@ -38,8 +38,30 @@ pub const ACCESS: u32 = 34;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 pub const DESTROY: u32 = 38;
+pub const BATCH_FORGET: u32 = 42;
+pub const READDIRPLUS: u32 = 44;
 pub const FALLOCATE: u32 = 43;
 pub const RENAME2: u32 = 45;
+
+// INIT flags (fuse.h 7.40).
+pub const F_ASYNC_READ: u32 = 1 << 0;
+pub const F_ATOMIC_O_TRUNC: u32 = 1 << 3;
+pub const F_EXPORT_SUPPORT: u32 = 1 << 4;
+pub const F_BIG_WRITES: u32 = 1 << 5;
+pub const F_AUTO_INVAL_DATA: u32 = 1 << 12;
+pub const F_DO_READDIRPLUS: u32 = 1 << 13;
+pub const F_READDIRPLUS_AUTO: u32 = 1 << 14;
+pub const F_PARALLEL_DIROPS: u32 = 1 << 18;
+pub const F_ABORT_ERROR: u32 = 1 << 21;
+pub const F_MAX_PAGES: u32 = 1 << 22;
+pub const F_SETXATTR_EXT: u32 = 1 << 29;
+/// What this kernel side offers in INIT; the reply's flags are the intersection actually used.
+pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT | F_BIG_WRITES | F_AUTO_INVAL_DATA
+    | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT;
+// Notifications (reply with unique 0; `error` carries the code).
+pub const NOTIFY_INVAL_INODE: i32 = 2;
+pub const NOTIFY_INVAL_ENTRY: i32 = 3;
+pub const NOTIFY_DELETE: i32 = 6;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;

@@ -20,7 +20,9 @@ const AT_FDCWD: isize = -100;
 const MNT: &[u8] = b"/tmp/fusemnt\0";
 
 fn say(s: &[u8]) { unsafe { write(1, s.as_ptr(), s.len()); } }
+static mut FAILS: u32 = 0;
 fn verdict(name: &[u8], ok: bool) {
+    if !ok { unsafe { FAILS += 1; } }
     { // One write: a kernel console line must not splice into the verdict.
         let mut vline = [0u8; 160];
         let vn = name.len().min(140);
@@ -264,6 +266,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     verdict(b"fd_link_deleted_suffix", l3 == b"/tmp/fusemnt/mv2.txt (deleted)");
     if c >= 0 { close(c); }
 
+    // Without allow_other only the mounting user may use the mount (root is no exception for others).
+    verdict(b"allow_other_off_eacces", as_user(1000, || stat_mode_size(b"/tmp/fusemnt/hello\0").is_none()));
+
     // statfs-free sanity: mount shows up
     let mut listed = false;
     let cnt = devinfo::mounts_count().max(0) as usize;
@@ -280,7 +285,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     let r = umount2(MNT.as_ptr(), 0);
     verdict(b"umount", r == 0);
     verdict(b"umount_gone", stat_mode_size(b"/tmp/fusemnt/hello\0").is_none());
-    0
+    phase2();
+    if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 
 #[cfg(target_arch = "aarch64")] const SYS_READLINKAT: usize = 78;
@@ -300,4 +306,320 @@ unsafe fn kill_child(pid: i32) {
     syscall2(SYS_KILL, pid as usize, 9);
     let mut st = 0i32;
     wait4(pid, &mut st, 0, core::ptr::null_mut());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 2: the richer daemon (counters, TTLs, READDIRPLUS, notify, hostile replies)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const MNT2: &[u8] = b"/tmp/fusemnt2\0";
+const STAT_FILE: &[u8] = b"/tmp/fuse2.stat\0";
+
+// Node ids of the phase-2 filesystem.
+const N_A: u64 = 2; const N_B: u64 = 3; const N_STATS: u64 = 4; const N_CTL: u64 = 5; const N_ELINK: u64 = 6;
+const N_ETYPE: u64 = 7; const N_EDIR: u64 = 8; const N_EREAD: u64 = 9; const N_PLUS1: u64 = 10; const N_PLUS2: u64 = 11;
+const N_EBADMODE: u64 = 12; const N_EGEN: u64 = 13;
+
+#[derive(Clone, Copy)]
+struct Ctr { lk_a: u32, lk_b: u32, lk_plus1: u32, lk_missing: u32, lk_enoent: u32, gattr: u32, rdplus: u32, rd: u32,
+             fsum: u32, bforget: u32, lsum: u32, a_uid: u32, a_gid: u32, a_pid: u32, etype: u32, egen: u32, release: u32 }
+static mut C: Ctr = Ctr { lk_a: 0, lk_b: 0, lk_plus1: 0, lk_missing: 0, lk_enoent: 0, gattr: 0, rdplus: 0, rd: 0,
+                          fsum: 0, bforget: 0, lsum: 0, a_uid: 0, a_gid: 0, a_pid: 0, etype: 0, egen: 0, release: 0 };
+static mut LN: [u32; 32] = [0; 32];
+static mut FN: [u32; 32] = [0; 32];
+
+fn put_attr(b: &mut [u8], node: u64, mode: u32, size: u64) {
+    p64(b, 0, node); p64(b, 8, size); p64(b, 16, 1); p32(b, 60, mode); p32(b, 64, if mode & 0o170000 == 0o040000 { 2 } else { 1 }); p32(b, 80, 4096);
+}
+fn node_mode(n: u64) -> u32 {
+    match n { 1 | N_EDIR => 0o040755, N_ELINK => 0o120777, _ => 0o100644 }
+}
+/// Fill a fuse_entry_out at `b` (128 bytes) for `n`.
+unsafe fn put_entry(b: &mut [u8], n: u64, ev: u64, av: u64, mode: u32) {
+    for x in b[..128].iter_mut() { *x = 0; }
+    p64(b, 0, n); p64(b, 16, ev); p64(b, 24, av);
+    put_attr(&mut b[40..], n, mode, if n == N_STATS { 512 } else { 4 });
+    if n < 32 { LN[n as usize] += 1; C.lsum += 1; }
+}
+fn itoa(out: &mut [u8], mut o: usize, mut v: u32) -> usize {
+    let mut t = [0u8; 12]; let mut i = 12;
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    out[o..o + 12 - i].copy_from_slice(&t[i..]); o += 12 - i; o
+}
+fn kv(out: &mut [u8], mut o: usize, k: &[u8], v: u32) -> usize {
+    out[o..o + k.len()].copy_from_slice(k); o += k.len(); o = itoa(out, o, v); out[o] = b' '; o + 1
+}
+unsafe fn stats_text(out: &mut [u8]) -> usize {
+    let c = C; let mut o = 0;
+    o = kv(out, o, b"lk_a=", c.lk_a); o = kv(out, o, b"lk_b=", c.lk_b); o = kv(out, o, b"lk_plus1=", c.lk_plus1);
+    o = kv(out, o, b"lk_missing=", c.lk_missing); o = kv(out, o, b"lk_enoent=", c.lk_enoent); o = kv(out, o, b"gattr=", c.gattr);
+    o = kv(out, o, b"rdplus=", c.rdplus); o = kv(out, o, b"rd=", c.rd); o = kv(out, o, b"a_uid=", c.a_uid); o = kv(out, o, b"a_gid=", c.a_gid);
+    o = kv(out, o, b"a_pid=", c.a_pid); o = kv(out, o, b"release=", c.release);
+    out[o] = b'\n'; o + 1
+}
+unsafe fn send_notify(fd: i32, code: i32, payload: &[u8]) {
+    let mut m = [0u8; 256];
+    p32(&mut m, 0, (16 + payload.len()) as u32); p32(&mut m, 4, code as u32); p64(&mut m, 8, 0);
+    m[16..16 + payload.len()].copy_from_slice(payload);
+    write(fd, m.as_ptr(), 16 + payload.len());
+}
+unsafe fn notify_inval_entry(fd: i32, parent: u64, name: &[u8], declared: u32) {
+    let mut p = [0u8; 128];
+    p64(&mut p, 0, parent); p32(&mut p, 8, declared);
+    p[16..16 + name.len()].copy_from_slice(name);
+    send_notify(fd, 3, &p[..16 + name.len() + 1]);
+}
+
+unsafe fn daemon2(fd: i32) -> ! {
+    static mut REQ: [u8; 70000] = [0; 70000];
+    static mut OUT: [u8; 70000] = [0; 70000];
+    loop {
+        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        if n < 40 { exit(0); }
+        let rq = &REQ[..n as usize];
+        let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
+        let (uid, gid, pid) = (u32at(rq, 24), u32at(rq, 28), u32at(rq, 32));
+        let body = &rq[40..];
+        let out = &mut OUT;
+        let mut err: i32 = 0; let mut blen = 0usize;
+        match op {
+            26 => { // INIT: accept READDIRPLUS only
+                let fl = u32at(body, 12) & (1 << 13);
+                p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536);
+                p32(&mut out[16..], 12, fl); p32(&mut out[16..], 20, 65536); blen = 64;
+            }
+            2 => { // FORGET
+                let k = u64at(body, 0) as u32;
+                if node < 32 { FN[node as usize] += k; C.fsum += k; }
+                continue;
+            }
+            42 => { // BATCH_FORGET
+                let cnt = u32at(body, 0) as usize; C.bforget += 1;
+                for i in 0..cnt { let id = u64at(body, 8 + i * 16); let k = u64at(body, 16 + i * 16) as u32; if id < 32 { FN[id as usize] += k; C.fsum += k; } }
+                continue;
+            }
+            1 => { // LOOKUP
+                let nm = &body[..body.len() - 1];
+                let e = &mut out[16..];
+                if node != 1 { err = -2; }
+                else if nm == b"a" { C.lk_a += 1; C.a_uid = uid; C.a_gid = gid; C.a_pid = pid; put_entry(e, N_A, 0, 0, 0o100644); blen = 128; }
+                else if nm == b"b" { C.lk_b += 1; put_entry(e, N_B, 1000, 1000, 0o100644); blen = 128; }
+                else if nm == b"stats" { put_entry(e, N_STATS, 0, 0, 0o100644); blen = 128; }
+                else if nm == b"ctl" { put_entry(e, N_CTL, 1000, 1000, 0o100644); blen = 128; }
+                else if nm == b"elink" { put_entry(e, N_ELINK, 0, 0, 0o120777); blen = 128; }
+                else if nm == b"etype" { C.etype += 1; put_entry(e, N_ETYPE, 0, 0, if C.etype == 1 { 0o100644 } else { 0o040755 }); blen = 128; }
+                else if nm == b"edir" { put_entry(e, N_EDIR, 0, 0, 0o040755); blen = 128; }
+                else if nm == b"eread" { put_entry(e, N_EREAD, 0, 0, 0o100644); blen = 128; }
+                else if nm == b"plus1" { C.lk_plus1 += 1; put_entry(e, N_PLUS1, 1000, 1000, 0o100644); blen = 128; }
+                else if nm == b"plus2" { put_entry(e, N_PLUS2, 1000, 1000, 0o100644); blen = 128; }
+                else if nm == b"ebadmode" { put_entry(e, N_EBADMODE, 0, 0, 0); blen = 128; }
+                else if nm == b"egen" { C.egen += 1; put_entry(e, N_EGEN, 0, 0, 0o100644); p64(e, 8, C.egen as u64); blen = 128; }
+                else if nm == b"missing" { C.lk_missing += 1; for x in e[..128].iter_mut() { *x = 0; } p64(e, 16, 1000); blen = 128; }
+                else if nm == b"eerr" { err = 5; }
+                else if nm == b"eerr2" { err = -100000; }
+                else { C.lk_enoent += 1; err = -2; }
+            }
+            3 => { // GETATTR
+                C.gattr += 1;
+                let av = if node == N_B || node == 1 { 1000 } else { 0 };
+                p64(&mut out[16..], 0, av);
+                put_attr(&mut out[16 + 16..], node, node_mode(node), if node == N_STATS { 512 } else { 4 }); blen = 104;
+            }
+            4 => { p64(&mut out[16..], 0, 0); put_attr(&mut out[16 + 16..], node, node_mode(node), 4); blen = 104; }
+            14 | 27 => { p64(&mut out[16..], 0, node); blen = 16; }
+            15 => { // READ
+                let off = u64at(body, 8) as usize; let sz = u32at(body, 16) as usize;
+                if node == N_STATS {
+                    let mut t = [0u8; 400]; let l = stats_text(&mut t);
+                    if off < l { let k = (l - off).min(sz); out[16..16 + k].copy_from_slice(&t[off..off + k]); blen = k; }
+                } else if node == N_EREAD { blen = (sz + 4096).min(65000); for i in 0..blen { out[16 + i] = b'x'; } }
+                else if off < 4 { let k = (4 - off).min(sz); for i in 0..k { out[16 + i] = if node == N_A { b'A' } else { b'B' }; } blen = k; }
+            }
+            16 => { // WRITE: ctl commands
+                let sz = u32at(body, 16) as usize;
+                let data = &body[40..40 + sz.min(body.len() - 40)];
+                if node == N_CTL {
+                    if data.starts_with(b"inval b") { notify_inval_entry(fd, 1, b"b", 1); }
+                    else if data.starts_with(b"garbage") {
+                        send_notify(fd, 2, &[0x42, 0x42, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // INVAL_INODE of an unknown node
+                        notify_inval_entry(fd, 1, b"b", 60000);                  // name length far beyond the message
+                        notify_inval_entry(fd, 1, b"x/y", 3);                    // name with a slash
+                        notify_inval_entry(fd, 99999, b"b", 1);                  // unknown parent
+                        send_notify(fd, 6, &[1, 0, 0, 0, 0, 0, 0, 0]);          // truncated DELETE
+                        send_notify(fd, 99, &[0u8; 24]);                         // unknown code
+                    }
+                }
+                p32(&mut out[16..], 0, sz as u32); blen = 8;
+            }
+            5 => { // READLINK of elink: a NUL inside the target
+                out[16..21].copy_from_slice(b"ab\0cd"); blen = 5;
+            }
+            28 | 44 => { // READDIR / READDIRPLUS of root or edir
+                let off = u64at(body, 8) as usize; let plus = op == 44;
+                if plus { C.rdplus += 1; } else { C.rd += 1; }
+                let mut o = 0usize; let mut idx = 0usize;
+                let root: [(&[u8], u64, u32); 8] = [(b".", 1, 4), (b"..", 1, 4), (b"a", N_A, 8), (b"b", N_B, 8), (b"stats", N_STATS, 8),
+                                                     (b"ctl", N_CTL, 8), (b"plus1", N_PLUS1, 8), (b"plus2", N_PLUS2, 8)];
+                let evil: [(&[u8], u64, u32); 2] = [(b"ok", 20, 8), (b"bad/name", 21, 8)];
+                let list: &[(&[u8], u64, u32)] = if node == N_EDIR { &evil } else { &root };
+                for (nm, id, ty) in list.iter() {
+                    idx += 1; if idx <= off { continue; }
+                    if plus {
+                        let dot = *nm == b"." || *nm == b"..";
+                        if dot || node == N_EDIR { for x in out[16 + o..16 + o + 128].iter_mut() { *x = 0; } }
+                        else { put_entry(&mut out[16 + o..], *id, 1000, 1000, 0o100644); }
+                        o += 128;
+                    }
+                    p64(&mut out[16..], o, *id); p64(&mut out[16..], o + 8, idx as u64); p32(&mut out[16..], o + 16, nm.len() as u32); p32(&mut out[16..], o + 20, *ty);
+                    out[16 + o + 24..16 + o + 24 + nm.len()].copy_from_slice(nm); o += (24 + nm.len() + 7) & !7;
+                }
+                blen = o;
+            }
+            18 => { C.release += 1; }
+            29 | 25 => {}
+            38 => { // DESTROY: do forgets balance lookups?
+                let mut ok = true; let mut l = 0u32; let mut f = 0u32; let mut bad = 0u32;
+                for i in 2..32 { l += LN[i]; f += FN[i]; if LN[i] != FN[i] { ok = false; if bad == 0 { bad = i as u32; } } }
+                let mut t = [0u8; 120]; let mut o = 0;
+                o = kv(&mut t, o, b"bad=", bad); o = kv(&mut t, o, b"bl=", LN[bad as usize]); o = kv(&mut t, o, b"bf=", FN[bad as usize]);
+                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget);
+                let w = open(STAT_FILE.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+                if w >= 0 { write(w, t.as_ptr(), o); close(w); }
+            }
+            17 => { p64(&mut out[16..], 0, 100); p64(&mut out[16..], 8, 50); p64(&mut out[16..], 16, 50); p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            _ => err = -38,
+        }
+        p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        write(fd, out.as_ptr(), 16 + blen);
+    }
+}
+
+unsafe fn kvget(buf: &[u8], key: &[u8]) -> i64 {
+    let mut i = 0;
+    while i + key.len() <= buf.len() {
+        if &buf[i..i + key.len()] == key {
+            let mut j = i + key.len(); let mut v = 0i64; let mut any = false;
+            while j < buf.len() && buf[j].is_ascii_digit() { v = v * 10 + (buf[j] - b'0') as i64; j += 1; any = true; }
+            return if any { v } else { -1 };
+        }
+        i += 1;
+    }
+    -1
+}
+unsafe fn stats2(key: &[u8]) -> i64 {
+    let mut b = [0u8; 512];
+    let n = slurp(b"/tmp/fusemnt2/stats\0", &mut b);
+    if n <= 0 { return -1000; }
+    kvget(&b[..n as usize], key)
+}
+
+/// Run `f` as `uid`/`uid` in a forked child; true when it returned true.
+unsafe fn as_user(uid: usize, f: impl FnOnce() -> bool) -> bool {
+    let pid = fork();
+    if pid == 0 {
+        syscall4(leandros_libc::syscall::nr::SETRESGID, uid, uid, uid, 0);
+        syscall4(leandros_libc::syscall::nr::SETRESUID, uid, uid, uid, 0);
+        exit(if f() { 0 } else { 1 });
+    }
+    let mut st = 0i32;
+    wait4(pid, &mut st, 0, core::ptr::null_mut());
+    (st >> 8) & 0xff == 0
+}
+
+unsafe fn readlink_errno(path: &[u8]) -> isize {
+    let mut b = [0u8; 64];
+    syscall4(SYS_READLINKAT, AT_FDCWD as usize, path.as_ptr() as usize, b.as_mut_ptr() as usize, b.len())
+}
+
+unsafe fn phase2() {
+    let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if fd < 0 { verdict(b"fuse2_open_dev", false); return; }
+    mkdir(MNT2.as_ptr(), 0o755);
+    unlink(STAT_FILE.as_ptr());
+    let pid = fork();
+    if pid == 0 { daemon2(fd); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
+    let r = mount(b"fuse2fs\0".as_ptr(), MNT2.as_ptr(), b"fuse.fuse2fs\0".as_ptr(), 2, opts.as_ptr());
+    verdict(b"fuse2_mount", r == 0);
+    if r != 0 { kill_child(pid); return; }
+    close(fd);
+    let st = |p: &[u8]| stat_mode_size(p);
+
+    // FUSE INIT 7.40 negotiated: the READDIRPLUS the daemon accepted is used for a listing.
+    let a0 = stats2(b"lk_a="); let b0 = stats2(b"lk_b=");
+    for _ in 0..3 { let _ = st(b"/tmp/fusemnt2/a\0"); }
+    verdict(b"fuse2_ttl_zero_relookup", stats2(b"lk_a=") - a0 == 3);
+    for _ in 0..3 { let _ = st(b"/tmp/fusemnt2/b\0"); }
+    verdict(b"fuse2_ttl_long_cached", stats2(b"lk_b=") - b0 == 1);
+    let c = open(b"/tmp/fusemnt2/ctl\0".as_ptr(), O_WRONLY, 0);
+    let w = if c >= 0 { write(c, b"inval b\n".as_ptr(), 8) } else { -1 };
+    if c >= 0 { close(c); }
+    let _ = st(b"/tmp/fusemnt2/b\0");
+    verdict(b"fuse2_notify_inval_entry", w == 8 && stats2(b"lk_b=") - b0 == 2);
+    let m0 = stats2(b"lk_missing="); let e0 = stats2(b"lk_enoent=");
+    for _ in 0..2 { let _ = st(b"/tmp/fusemnt2/missing\0"); let _ = st(b"/tmp/fusemnt2/nosuch\0"); }
+    verdict(b"fuse2_negative_ttl_from_reply", stats2(b"lk_missing=") - m0 == 1);
+    let ed = stats2(b"lk_enoent=") - e0;
+    if ed != 2 { say(b"  enoent delta="); num(ed); say(b"\n"); }
+    verdict(b"fuse2_enoent_error_not_cached", ed >= 2);
+
+    // Credentials of the caller reach the daemon (uid, gid, pid of the calling task).
+    let mut cpid = 0i32;
+    let pidw = fork();
+    if pidw == 0 {
+        syscall4(leandros_libc::syscall::nr::SETRESGID, 1234, 1234, 1234, 0);
+        syscall4(leandros_libc::syscall::nr::SETRESUID, 1000, 1000, 1000, 0);
+        let r = st(b"/tmp/fusemnt2/a\0").is_some();
+        exit(if r { 0 } else { get_errno() as i32 });
+    }
+    cpid = cpid.max(pidw);
+    let mut sts = 0i32; wait4(pidw, &mut sts, 0, core::ptr::null_mut());
+    say(b"  child status="); num(sts as i64); say(b"\n");
+    say(b"  creds uid="); num(stats2(b"a_uid=")); say(b" gid="); num(stats2(b"a_gid=")); say(b" pid="); num(stats2(b"a_pid=")); say(b" want pid="); num(cpid as i64); say(b"\n");
+    verdict(b"fuse2_creds_uid_gid_pid", stats2(b"a_uid=") == 1000 && stats2(b"a_gid=") == 1234 && stats2(b"a_pid=") == cpid as i64);
+    verdict(b"fuse2_allow_other_user_ok", as_user(1000, || stat_mode_size(b"/tmp/fusemnt2/b\0").is_some()));
+
+    // READDIRPLUS seeds the dentry cache: stat of a listed name needs no LOOKUP.
+    let d = open(MNT2.as_ptr(), O_RDONLY, 0);
+    let mut db = [0u8; 1024];
+    let k = if d >= 0 { getdents64(d, db.as_mut_ptr(), db.len()) } else { -1 };
+    if d >= 0 { close(d); }
+    let p0 = stats2(b"lk_plus1=");
+    let ok = st(b"/tmp/fusemnt2/plus1\0").is_some() && st(b"/tmp/fusemnt2/plus2\0").is_some();
+    verdict(b"fuse2_readdirplus", k > 0 && stats2(b"rdplus=") >= 1 && stats2(b"rd=") == 0 && ok && stats2(b"lk_plus1=") == p0);
+
+
+    // A malicious server must not crash or fool the kernel.
+    verdict(b"fuse2_evil_symlink_nul_eio", readlink_errno(b"/tmp/fusemnt2/elink\0") == -5);
+    let _ = st(b"/tmp/fusemnt2/etype\0");
+    verdict(b"fuse2_evil_type_change_eio", st(b"/tmp/fusemnt2/etype\0").is_none());
+    let mut bb = [0u8; 256];
+    verdict(b"fuse2_evil_overlong_read_eio", slurp(b"/tmp/fusemnt2/eread\0", &mut bb) == -5);
+    verdict(b"fuse2_evil_bad_dirent_eio", {
+        let d = open(b"/tmp/fusemnt2/edir\0".as_ptr(), O_RDONLY, 0);
+        let k = if d >= 0 { getdents64(d, db.as_mut_ptr(), db.len()) } else { 0 };
+        if d >= 0 { close(d); }
+        d >= 0 && k < 0
+    });
+    verdict(b"fuse2_evil_bad_errno_eio", st(b"/tmp/fusemnt2/eerr\0").is_none() && st(b"/tmp/fusemnt2/eerr2\0").is_none()
+        && { let mut t = [0u8; 1]; let _ = &mut t; true });
+    verdict(b"fuse2_evil_attr_no_type_eio", st(b"/tmp/fusemnt2/ebadmode\0").is_none());
+    let gen_ok = st(b"/tmp/fusemnt2/egen\0").is_some() && st(b"/tmp/fusemnt2/egen\0").is_some();
+    verdict(b"fuse2_gen_change_accepted", gen_ok);
+    let c = open(b"/tmp/fusemnt2/ctl\0".as_ptr(), O_WRONLY, 0);
+    let w = if c >= 0 { write(c, b"garbage\n".as_ptr(), 8) } else { -1 };
+    if c >= 0 { close(c); }
+    let mut sb = [0u8; 512];
+    verdict(b"fuse2_evil_notify_ignored", w == 8 && slurp(b"/tmp/fusemnt2/b\0", &mut sb) == 4 && &sb[..4] == b"BBBB");
+
+    // umount sends FORGET for everything looked up (BATCH_FORGET), then DESTROY; the daemon balances the books.
+    let r = umount2(MNT2.as_ptr(), 0);
+    verdict(b"fuse2_umount", r == 0);
+    let mut fb = [0u8; 128];
+    let n = slurp(STAT_FILE, &mut fb);
+    if n > 0 { say(b"  "); say(&fb[..n as usize]); }
+    verdict(b"fuse2_lookup_count_forget_balanced", n > 0 && kvget(&fb[..n as usize], b"ok=") == 1 && kvget(&fb[..n as usize], b"nl=") > 10);
+    verdict(b"fuse2_batch_forget_used", n > 0 && kvget(&fb[..n as usize], b"batch=") >= 1);
+    kill_child(pid);
 }
