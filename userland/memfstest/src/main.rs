@@ -1,0 +1,544 @@
+//! memfstest -- tmpfs semantics, run on the old tmpfs and on memfs (`tmpfs.memfs=1`, servers/memfs).
+//!
+//! Cases marked (memfs) need the memfs feature set (nr_inodes, size accounting through statfs, user xattrs,
+//! sparse files over 16 GiB, ACL inheritance, whiteout) and are skipped when the kernel command line has no
+//! `tmpfs.memfs=1`. Prints "<case>: PASS|FAIL|SKIP"; the exit status is the number of failures.
+#![no_std]
+#![no_main]
+
+use leandros_libc::*;
+use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
+
+#[cfg(target_arch = "aarch64")] mod nr {
+    pub const MOUNT: usize = 40; pub const UMOUNT2: usize = 39; pub const OPENAT: usize = 56; pub const PREAD: usize = 67;
+    pub const PWRITE: usize = 68; pub const LSEEK: usize = 62; pub const FTRUNCATE: usize = 46; pub const UNLINKAT: usize = 35;
+    pub const MKDIRAT: usize = 34; pub const MKNODAT: usize = 33; pub const SYMLINKAT: usize = 36; pub const LINKAT: usize = 37;
+    pub const RENAMEAT2: usize = 276; pub const FALLOCATE: usize = 47; pub const STATFS: usize = 43; pub const NEWFSTATAT: usize = 79;
+    pub const SETXATTR: usize = 5; pub const GETXATTR: usize = 8; pub const LISTXATTR: usize = 11; pub const REMOVEXATTR: usize = 14;
+    pub const MMAP: usize = 222; pub const MUNMAP: usize = 215; pub const MSYNC: usize = 227; pub const GETDENTS64: usize = 61;
+    pub const SOCKET: usize = 198; pub const BIND: usize = 200; pub const LISTEN: usize = 201; pub const CONNECT: usize = 203;
+    pub const FSTAT: usize = 80; pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
+    pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
+    pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
+}
+#[cfg(target_arch = "x86_64")] mod nr {
+    pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
+    pub const PWRITE: usize = 18; pub const LSEEK: usize = 8; pub const FTRUNCATE: usize = 77; pub const UNLINKAT: usize = 263;
+    pub const MKDIRAT: usize = 258; pub const MKNODAT: usize = 259; pub const SYMLINKAT: usize = 266; pub const LINKAT: usize = 265;
+    pub const RENAMEAT2: usize = 316; pub const FALLOCATE: usize = 285; pub const STATFS: usize = 137; pub const NEWFSTATAT: usize = 262;
+    pub const SETXATTR: usize = 188; pub const GETXATTR: usize = 191; pub const LISTXATTR: usize = 194; pub const REMOVEXATTR: usize = 197;
+    pub const MMAP: usize = 9; pub const MUNMAP: usize = 11; pub const MSYNC: usize = 26; pub const GETDENTS64: usize = 217;
+    pub const SOCKET: usize = 41; pub const BIND: usize = 49; pub const LISTEN: usize = 50; pub const CONNECT: usize = 42;
+    pub const FSTAT: usize = 5; pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
+    pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
+    pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
+}
+use nr::*;
+
+const AT_FDCWD: usize = -100isize as usize;
+const O_RDONLY: usize = 0; const O_WRONLY: usize = 1; const O_RDWR: usize = 2; const O_CREAT: usize = 0o100; const O_EXCL: usize = 0o200;
+const O_NONBLOCK: usize = 0o4000;
+const ENOSPC: isize = -28; const EEXIST: isize = -17; const ENAMETOOLONG: isize = -36; const EINVAL: isize = -22;
+
+fn say(s: &[u8]) { unsafe { write(1, s.as_ptr(), s.len()); } }
+static mut FAILS: u32 = 0;
+static mut MEMFS: bool = false;
+fn verdict(name: &[u8], ok: bool) {
+    if !ok { unsafe { FAILS += 1; } }
+    let mut l = [0u8; 160];
+    let n = name.len().min(140);
+    l[..n].copy_from_slice(&name[..n]);
+    let s: &[u8] = if ok { b": PASS\n" } else { b": FAIL\n" };
+    l[n..n + s.len()].copy_from_slice(s);
+    say(&l[..n + s.len()]);
+}
+fn skip(name: &[u8]) {
+    let mut l = [0u8; 160];
+    let n = name.len().min(140);
+    l[..n].copy_from_slice(name);
+    l[n..n + 7].copy_from_slice(b": SKIP\n");
+    say(&l[..n + 7]);
+}
+fn num(mut n: i64) {
+    let mut b = [0u8; 24]; let mut i = 24; let neg = n < 0; if neg { n = -n; }
+    loop { i -= 1; b[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
+    if neg { i -= 1; b[i] = b'-'; }
+    say(&b[i..]);
+}
+fn note(s: &[u8], v: i64) { say(b"  "); say(s); say(b"="); num(v); say(b"\n"); }
+
+/// `base` + decimal `n` + NUL in `buf`.
+fn pn(buf: &mut [u8; 128], base: &[u8], n: u32) -> *const u8 {
+    buf[..base.len()].copy_from_slice(base);
+    let mut t = [0u8; 10]; let mut i = 10; let mut v = n;
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    let l = 10 - i;
+    buf[base.len()..base.len() + l].copy_from_slice(&t[i..]);
+    buf[base.len() + l] = 0;
+    buf.as_ptr()
+}
+
+unsafe fn openp(p: &[u8], fl: usize, mode: usize) -> isize { syscall4(OPENAT, AT_FDCWD, p.as_ptr() as usize, fl, mode) }
+unsafe fn closef(fd: isize) { syscall3(CLOSE, fd as usize, 0, 0); }
+unsafe fn mnt(src: &[u8], target: &[u8], data: &[u8]) -> isize {
+    syscall5(MOUNT, src.as_ptr() as usize, target.as_ptr() as usize, b"tmpfs\0".as_ptr() as usize, 0, if data.is_empty() { 0 } else { data.as_ptr() as usize })
+}
+unsafe fn umnt(target: &[u8]) -> isize { syscall3(UMOUNT2, target.as_ptr() as usize, 0, 0) }
+unsafe fn mkdir(p: &[u8], m: usize) -> isize { syscall3(MKDIRAT, AT_FDCWD, p.as_ptr() as usize, m) }
+unsafe fn unlinkp(p: &[u8]) -> isize { syscall3(UNLINKAT, AT_FDCWD, p.as_ptr() as usize, 0) }
+unsafe fn pwr(fd: isize, b: &[u8], off: u64) -> isize { syscall4(PWRITE, fd as usize, b.as_ptr() as usize, b.len(), off as usize) }
+unsafe fn prd(fd: isize, b: &mut [u8], off: u64) -> isize { syscall4(PREAD, fd as usize, b.as_mut_ptr() as usize, b.len(), off as usize) }
+/// (mode, size, blocks, rdev) of `p`.
+unsafe fn stat(p: &[u8]) -> Option<(u32, u64, u64, u64)> {
+    let mut st = [0u8; 256];
+    if syscall4(NEWFSTATAT, AT_FDCWD, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0x100) < 0 { return None; }
+    let u64at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
+    let mode = u32::from_le_bytes(st[MODE_OFF..MODE_OFF + 4].try_into().unwrap());
+    Some((mode, u64at(48), u64at(64), u64at(RDEV_OFF)))
+}
+/// (blocks, bfree, files, ffree) of the filesystem at `p`.
+unsafe fn statfs(p: &[u8]) -> Option<(u64, u64, u64, u64)> {
+    let mut b = [0u8; 120];
+    if syscall3(STATFS, p.as_ptr() as usize, b.as_mut_ptr() as usize, 0) < 0 { return None; }
+    let g = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    Some((g(16), g(24), g(40), g(48)))
+}
+unsafe fn count_dir(p: &[u8]) -> isize {
+    let fd = openp(p, O_RDONLY | O_DIRECTORY, 0);
+    if fd < 0 { return fd; }
+    let mut buf = [0u8; 8192];
+    let mut n = 0isize;
+    loop {
+        let r = syscall3(GETDENTS64, fd as usize, buf.as_mut_ptr() as usize, buf.len());
+        if r <= 0 { closef(fd); return if r < 0 { r } else { n }; }
+        let mut o = 0usize;
+        while o < r as usize {
+            let rl = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
+            let nm = &buf[o + 19..o + rl];
+            if !(nm.starts_with(b".\0") || nm.starts_with(b"..\0")) { n += 1; }
+            o += rl;
+        }
+    }
+}
+unsafe fn setx(p: &[u8], name: &[u8], v: &[u8], fl: usize) -> isize {
+    syscall5(SETXATTR, p.as_ptr() as usize, name.as_ptr() as usize, v.as_ptr() as usize, v.len(), fl)
+}
+unsafe fn getx(p: &[u8], name: &[u8], v: &mut [u8]) -> isize {
+    syscall4(GETXATTR, p.as_ptr() as usize, name.as_ptr() as usize, v.as_mut_ptr() as usize, v.len())
+}
+unsafe fn cmdline_has(want: &[u8]) -> bool {
+    let fd = openp(b"/proc/cmdline\0", O_RDONLY, 0);
+    if fd < 0 { return false; }
+    let mut b = [0u8; 4096];
+    let n = syscall3(READ, fd as usize, b.as_mut_ptr() as usize, b.len());
+    closef(fd);
+    n > 0 && b[..n as usize].windows(want.len()).any(|w| w == want)
+}
+
+const M: &[u8] = b"/tmp/memfsmnt\0";
+const M2: &[u8] = b"/tmp/memfsmnt2\0";
+
+unsafe fn many_files() {
+    let mut pb = [0u8; 128];
+    let n = 33000u32;
+    let mut ok = true;
+    for i in 0..n {
+        let p = pn(&mut pb, b"/tmp/memfsmnt/many/f", i);
+        let fd = syscall4(OPENAT, AT_FDCWD, p as usize, O_CREAT | O_RDWR | O_EXCL, 0o644);
+        if fd < 0 { ok = false; note(b"create_failed_at", i as i64); break; }
+        closef(fd);
+    }
+    verdict(b"many_files_create", ok);
+    verdict(b"many_files_readdir", count_dir(b"/tmp/memfsmnt/many\0") == n as isize);
+    let p = pn(&mut pb, b"/tmp/memfsmnt/many/f", n - 1);
+    verdict(b"many_files_lookup", stat(core::slice::from_raw_parts(p, 40)).is_some());
+    let mut ok = true;
+    for i in 0..n { let p = pn(&mut pb, b"/tmp/memfsmnt/many/f", i); if syscall3(UNLINKAT, AT_FDCWD, p as usize, 0) < 0 { ok = false; break; } }
+    verdict(b"many_files_unlink", ok && count_dir(b"/tmp/memfsmnt/many\0") == 0);
+}
+
+unsafe fn long_names() {
+    let mut p = [b'a'; 64];
+    p[..19].copy_from_slice(b"/tmp/memfsmnt/long/");
+    let mut full = [b'x'; 19 + 256 + 1];
+    full[..19].copy_from_slice(b"/tmp/memfsmnt/long/");
+    full[19 + 255] = 0;
+    let fd = openp(&full, O_CREAT | O_RDWR, 0o644);
+    verdict(b"long_name_255_ok", fd >= 0);
+    if fd >= 0 { closef(fd); }
+    full[19 + 255] = b'y'; full[19 + 256] = 0;
+    let r = openp(&full, O_CREAT | O_RDWR, 0o644);
+    verdict(b"long_name_256_enametoolong", r == ENAMETOOLONG);
+    let _ = p;
+    full[19 + 255] = 0;
+    verdict(b"long_name_unlink", unlinkp(&full) == 0);
+}
+
+unsafe fn size_enospc() {
+    mkdir(M2, 0o755);
+    if mnt(b"tmpfs\0", M2, b"size=1m\0") != 0 { verdict(b"size_enospc_mount", false); return; }
+    let (blocks, bfree0, _, _) = statfs(M2).unwrap_or((0, 0, 0, 0));
+    verdict(b"size_statfs_blocks", blocks == 256 && bfree0 == 256);
+    let fd = openp(b"/tmp/memfsmnt2/big\0", O_CREAT | O_RDWR, 0o644);
+    let buf = [0x5au8; 65536];
+    let mut total = 0usize;
+    let mut err = 0isize;
+    for _ in 0..40 {
+        let r = syscall3(WRITE, fd as usize, buf.as_ptr() as usize, buf.len());
+        if r < 0 { err = r; break; }
+        total += r as usize;
+        if (r as usize) < buf.len() { let r2 = syscall3(WRITE, fd as usize, buf.as_ptr() as usize, buf.len()); if r2 < 0 { err = r2; } break; }
+    }
+    verdict(b"size_enospc_errno", err == ENOSPC);
+    note(b"written", total as i64);
+    verdict(b"size_enospc_exact", total == 1 << 20);
+    let (_, bfree1, _, _) = statfs(M2).unwrap_or((0, 9, 0, 0));
+    verdict(b"size_statfs_full", bfree1 == 0);
+    closef(fd);
+    verdict(b"size_unlink_frees", unlinkp(b"/tmp/memfsmnt2/big\0") == 0 && statfs(M2).map_or(false, |s| s.1 == 256));
+    // unlinked but open: the space stays charged until close
+    let fd = openp(b"/tmp/memfsmnt2/o\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, &buf[..8192], 0);
+    unlinkp(b"/tmp/memfsmnt2/o\0");
+    let held = statfs(M2).map_or(false, |s| s.1 == 254);
+    let mut rb = [0u8; 8192];
+    let rd = prd(fd, &mut rb, 0);
+    closef(fd);
+    verdict(b"unlinked_open_keeps_data", held && rd == 8192 && rb[8191] == 0x5a);
+    verdict(b"unlinked_close_frees", statfs(M2).map_or(false, |s| s.1 == 256));
+    // truncate gives memory back
+    let fd = openp(b"/tmp/memfsmnt2/t\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, &buf, 0);
+    let used = statfs(M2).map_or(0, |s| s.1);
+    syscall3(nr::FTRUNCATE, fd as usize, 4096, 0);
+    let after = statfs(M2).map_or(0, |s| s.1);
+    verdict(b"truncate_frees", used == 240 && after == 255);
+    closef(fd);
+    umnt(M2);
+}
+
+unsafe fn nr_inodes() {
+    mkdir(M2, 0o755);
+    if mnt(b"tmpfs\0", M2, b"nr_inodes=16\0") != 0 { verdict(b"nr_inodes_mount", false); return; }
+    let mut pb = [0u8; 128];
+    let mut made = 0u32;
+    let mut err = 0isize;
+    for i in 0..40u32 {
+        let p = pn(&mut pb, b"/tmp/memfsmnt2/i", i);
+        let r = syscall4(OPENAT, AT_FDCWD, p as usize, O_CREAT | O_RDWR, 0o644);
+        if r < 0 { err = r; break; }
+        closef(r); made += 1;
+    }
+    verdict(b"nr_inodes_enospc", err == ENOSPC && made == 15);
+    note(b"made", made as i64);
+    let (_, _, files, ffree) = statfs(M2).unwrap_or((0, 0, 0, 9));
+    verdict(b"nr_inodes_statfs", files == 16 && ffree == 0);
+    let p = pn(&mut pb, b"/tmp/memfsmnt2/i", 0);
+    unlinkp(core::slice::from_raw_parts(p, 40));
+    let r = openp(b"/tmp/memfsmnt2/again\0", O_CREAT | O_RDWR, 0o644);
+    verdict(b"nr_inodes_reuse_after_unlink", r >= 0);
+    if r >= 0 { closef(r); }
+    umnt(M2);
+}
+
+unsafe fn options() {
+    mkdir(M2, 0o755);
+    verdict(b"opt_bad_option_einval", mnt(b"tmpfs\0", M2, b"bogus=1\0") == EINVAL);
+    verdict(b"opt_huge_bad_einval", mnt(b"tmpfs\0", M2, b"huge=x\0") == EINVAL);
+    let r = mnt(b"tmpfs\0", M2, b"mode=0700,uid=1234,gid=4321,huge=never,noswap,size=50%\0");
+    verdict(b"opt_accepts_huge_noswap", r == 0);
+    if r == 0 {
+        let mut st = [0u8; 256];
+        syscall4(NEWFSTATAT, AT_FDCWD, M2.as_ptr() as usize, st.as_mut_ptr() as usize, 0);
+        let mode = u32::from_le_bytes(st[MODE_OFF..MODE_OFF + 4].try_into().unwrap());
+        let (uo, go) = if cfg!(target_arch = "x86_64") { (28, 32) } else { (24, 28) };
+        let uid = u32::from_le_bytes(st[uo..uo + 4].try_into().unwrap());
+        let gid = u32::from_le_bytes(st[go..go + 4].try_into().unwrap());
+        verdict(b"opt_mode_uid_gid", mode & 0o7777 == 0o700 && uid == 1234 && gid == 4321);
+        umnt(M2);
+    }
+}
+
+unsafe fn big_file() {
+    let fd = openp(b"/tmp/memfsmnt/bigsparse\0", O_CREAT | O_RDWR, 0o644);
+    let sz: u64 = 20u64 << 30;
+    let r = syscall3(nr::FTRUNCATE, fd as usize, sz as usize, 0);
+    verdict(b"big_truncate_20g", r == 0 && stat(b"/tmp/memfsmnt/bigsparse\0").map_or(false, |s| s.1 == sz));
+    let pat = [0xa5u8; 4096];
+    let at = 17u64 << 30;
+    verdict(b"big_write_17g", pwr(fd, &pat, at) == 4096);
+    let mut rb = [0u8; 4096];
+    verdict(b"big_read_back", prd(fd, &mut rb, at) == 4096 && rb == pat);
+    verdict(b"big_hole_zero", prd(fd, &mut rb, 1 << 30) == 4096 && rb.iter().all(|&b| b == 0));
+    let blocks = stat(b"/tmp/memfsmnt/bigsparse\0").map_or(u64::MAX, |s| s.2);
+    verdict(b"big_sparse_blocks", blocks <= 64);
+    let d = syscall3(LSEEK, fd as usize, 0, 3) as u64;
+    verdict(b"big_seek_data", d == at);
+    let h = syscall3(LSEEK, fd as usize, at as usize, 4) as u64;
+    verdict(b"big_seek_hole", h == at + 4096);
+    verdict(b"big_read_eof", prd(fd, &mut rb, sz) == 0);
+    closef(fd);
+    unlinkp(b"/tmp/memfsmnt/bigsparse\0");
+}
+
+unsafe fn xattrs() {
+    let fd = openp(b"/tmp/memfsmnt/xa\0", O_CREAT | O_RDWR, 0o644);
+    closef(fd);
+    let p = b"/tmp/memfsmnt/xa\0";
+    verdict(b"xattr_user_set", setx(p, b"user.a\0", b"one", 0) == 0);
+    verdict(b"xattr_security_set", setx(p, b"security.b\0", b"two", 0) == 0);
+    verdict(b"xattr_trusted_set", setx(p, b"trusted.c\0", b"three", 0) == 0);
+    let mut v = [0u8; 16];
+    verdict(b"xattr_get", getx(p, b"user.a\0", &mut v) == 3 && &v[..3] == b"one");
+    verdict(b"xattr_create_exists", setx(p, b"user.a\0", b"x", 1) == EEXIST);
+    verdict(b"xattr_replace_missing", setx(p, b"user.zz\0", b"x", 2) == -61);
+    let mut l = [0u8; 128];
+    let n = syscall3(LISTXATTR, p.as_ptr() as usize, l.as_mut_ptr() as usize, l.len());
+    let s = &l[..n.max(0) as usize];
+    let has = |w: &[u8]| s.windows(w.len()).any(|x| x == w);
+    verdict(b"xattr_list_namespaces", n > 0 && has(b"user.a") && has(b"security.b") && has(b"trusted.c"));
+    verdict(b"xattr_remove", syscall3(REMOVEXATTR, p.as_ptr() as usize, b"user.a\0".as_ptr() as usize, 0) == 0 && getx(p, b"user.a\0", &mut v) == -61);
+    let big = [7u8; 60000];
+    let a = setx(p, b"user.b1\0", &big, 0); let b = setx(p, b"user.b2\0", &big, 0); let c = setx(p, b"user.b3\0", &big, 0);
+    verdict(b"xattr_user_budget_enospc", a == 0 && b == 0 && c == ENOSPC);
+    unlinkp(p);
+}
+
+unsafe fn acl_inherit() {
+    mkdir(b"/tmp/memfsmnt/ad\0", 0o777);
+    // default ACL: user::rwx user:1000:rw- group::r-x mask::rw- other::r-x
+    let mut a = [0u8; 4 + 5 * 8];
+    a[0..4].copy_from_slice(&2u32.to_le_bytes());
+    let ents: [(u16, u16, u32); 5] = [(1, 7, !0), (2, 6, 1000), (4, 5, !0), (0x10, 6, !0), (0x20, 5, !0)];
+    for (i, e) in ents.iter().enumerate() {
+        let o = 4 + i * 8;
+        a[o..o + 2].copy_from_slice(&e.0.to_le_bytes()); a[o + 2..o + 4].copy_from_slice(&e.1.to_le_bytes()); a[o + 4..o + 8].copy_from_slice(&e.2.to_le_bytes());
+    }
+    verdict(b"acl_set_default", setx(b"/tmp/memfsmnt/ad\0", b"system.posix_acl_default\0", &a, 0) == 0);
+    let fd = openp(b"/tmp/memfsmnt/ad/f\0", O_CREAT | O_RDWR, 0o666);
+    closef(fd);
+    let mut v = [0u8; 64];
+    let n = getx(b"/tmp/memfsmnt/ad/f\0", b"system.posix_acl_access\0", &mut v);
+    verdict(b"acl_file_inherits_access", n == 44);
+    let m = stat(b"/tmp/memfsmnt/ad/f\0").map_or(0, |s| s.0 & 0o777);
+    verdict(b"acl_file_mode_from_mask", m & 0o070 == 0o060);
+    mkdir(b"/tmp/memfsmnt/ad/sub\0", 0o777);
+    let n = getx(b"/tmp/memfsmnt/ad/sub\0", b"system.posix_acl_default\0", &mut v);
+    verdict(b"acl_dir_inherits_default", n == 44);
+    unlinkp(b"/tmp/memfsmnt/ad/f\0");
+    syscall3(UNLINKAT, AT_FDCWD, b"/tmp/memfsmnt/ad/sub\0".as_ptr() as usize, 0x200);
+    syscall3(UNLINKAT, AT_FDCWD, b"/tmp/memfsmnt/ad\0".as_ptr() as usize, 0x200);
+}
+
+unsafe fn specials() {
+    let mk = syscall4(MKNODAT, AT_FDCWD, b"/tmp/memfsmnt/ff\0".as_ptr() as usize, 0o010644, 0);
+    if mk != 0 { note(b"mknod_rc", mk as i64); }
+    verdict(b"mknod_fifo", mk == 0
+        && stat(b"/tmp/memfsmnt/ff\0").map_or(false, |s| s.0 & 0o170000 == 0o010000));
+    let fd = openp(b"/tmp/memfsmnt/ff\0", O_RDWR | O_NONBLOCK, 0);
+    let w = if fd >= 0 { syscall3(WRITE, fd as usize, b"hi".as_ptr() as usize, 2) } else { -1 };
+    let mut b = [0u8; 4];
+    let r = if fd >= 0 { syscall3(READ, fd as usize, b.as_mut_ptr() as usize, 4) } else { -1 };
+    verdict(b"fifo_roundtrip", w == 2 && r == 2 && &b[..2] == b"hi");
+    if fd >= 0 { closef(fd); }
+    verdict(b"mknod_chr_null", syscall4(MKNODAT, AT_FDCWD, b"/tmp/memfsmnt/nul\0".as_ptr() as usize, 0o020666, (1 << 8) | 3) == 0
+        && stat(b"/tmp/memfsmnt/nul\0").map_or(false, |s| s.0 & 0o170000 == 0o020000));
+    let fd = openp(b"/tmp/memfsmnt/nul\0", O_RDWR, 0);
+    verdict(b"chr_null_write", fd >= 0 && syscall3(WRITE, fd as usize, b"abc".as_ptr() as usize, 3) == 3);
+    if fd >= 0 { closef(fd); }
+    // unix socket bound at a memfs path
+    let s = syscall3(SOCKET, 1, 1, 0);
+    let mut sa = [0u8; 110];
+    sa[0] = 1;
+    let path = b"/tmp/memfsmnt/sk\0";
+    sa[2..2 + path.len()].copy_from_slice(path);
+    let b = if s >= 0 { syscall3(BIND, s as usize, sa.as_ptr() as usize, 2 + path.len()) } else { -1 };
+    verdict(b"socket_bind_node", b == 0 && stat(b"/tmp/memfsmnt/sk\0").map_or(false, |s| s.0 & 0o170000 == 0o140000));
+    let l = if b == 0 { syscall3(LISTEN, s as usize, 4, 0) } else { -1 };
+    let c = syscall3(SOCKET, 1, 1, 0);
+    let cr = if l == 0 && c >= 0 { syscall3(CONNECT, c as usize, sa.as_ptr() as usize, 2 + path.len()) } else { -1 };
+    verdict(b"socket_connect", cr == 0);
+    if c >= 0 { closef(c); }
+    if s >= 0 { closef(s); }
+    unlinkp(b"/tmp/memfsmnt/ff\0"); unlinkp(b"/tmp/memfsmnt/nul\0"); unlinkp(b"/tmp/memfsmnt/sk\0");
+}
+
+unsafe fn rename_flags() {
+    let wr = |p: &[u8], d: &[u8]| { let fd = openp(p, O_CREAT | O_RDWR, 0o644); pwr(fd, d, 0); closef(fd); };
+    wr(b"/tmp/memfsmnt/ra\0", b"AAAA"); wr(b"/tmp/memfsmnt/rb\0", b"BBBB");
+    let rn = |a: &[u8], b: &[u8], f: usize| syscall5(RENAMEAT2, AT_FDCWD, a.as_ptr() as usize, AT_FDCWD, b.as_ptr() as usize, f);
+    verdict(b"rename_noreplace_eexist", rn(b"/tmp/memfsmnt/ra\0", b"/tmp/memfsmnt/rb\0", 1) == EEXIST);
+    unlinkp(b"/tmp/memfsmnt/ra\0"); unlinkp(b"/tmp/memfsmnt/rb\0");
+}
+
+unsafe fn rename_special() {
+    let wr = |p: &[u8], d: &[u8]| { let fd = openp(p, O_CREAT | O_RDWR, 0o644); pwr(fd, d, 0); closef(fd); };
+    wr(b"/tmp/memfsmnt/ra\0", b"AAAA"); wr(b"/tmp/memfsmnt/rb\0", b"BBBB");
+    let rn = |a: &[u8], b: &[u8], f: usize| syscall5(RENAMEAT2, AT_FDCWD, a.as_ptr() as usize, AT_FDCWD, b.as_ptr() as usize, f);
+    let rx = rn(b"/tmp/memfsmnt/ra\0", b"/tmp/memfsmnt/rb\0", 2);
+    if rx != 0 { note(b"exchange_rc", rx as i64); }
+    verdict(b"rename_exchange", rx == 0);
+    let fd = openp(b"/tmp/memfsmnt/ra\0", O_RDONLY, 0);
+    let mut b = [0u8; 4];
+    prd(fd, &mut b, 0); closef(fd);
+    verdict(b"rename_exchange_swapped", &b == b"BBBB");
+    let r = rn(b"/tmp/memfsmnt/ra\0", b"/tmp/memfsmnt/rc\0", 4);
+    let st = stat(b"/tmp/memfsmnt/ra\0");
+    if r != 0 { note(b"whiteout_rc", r as i64); }
+    verdict(b"rename_whiteout", r == 0 && st.map_or(false, |s| s.0 & 0o170000 == 0o020000 && s.3 == 0));
+    verdict(b"rename_whiteout_moved", stat(b"/tmp/memfsmnt/rc\0").map_or(false, |s| s.0 & 0o170000 == 0o100000));
+    verdict(b"rename_flags_invalid", rn(b"/tmp/memfsmnt/rb\0", b"/tmp/memfsmnt/rd\0", 3) == EINVAL);
+    unlinkp(b"/tmp/memfsmnt/ra\0"); unlinkp(b"/tmp/memfsmnt/rb\0"); unlinkp(b"/tmp/memfsmnt/rc\0");
+}
+
+unsafe fn tmpfile_link() {
+    let fd = syscall4(OPENAT, AT_FDCWD, b"/tmp/memfsmnt\0".as_ptr() as usize, O_TMPFILE | O_RDWR, 0o600);
+    if fd == -95 { skip(b"o_tmpfile_linkat (VFS answers EOPNOTSUPP for every filesystem; callers fall back)"); return; }
+    if fd < 0 { note(b"tmpfile_rc", fd as i64); }
+    verdict(b"o_tmpfile_open", fd >= 0);
+    if fd < 0 { return; }
+    pwr(fd, b"tmpfiledata", 0);
+    let mut pb = [0u8; 40];
+    let pre = b"/proc/self/fd/";
+    pb[..pre.len()].copy_from_slice(pre);
+    let mut t = [0u8; 8]; let mut i = 8; let mut v = fd as u32;
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    pb[pre.len()..pre.len() + 8 - i].copy_from_slice(&t[i..]);
+    let r = syscall5(LINKAT, AT_FDCWD, pb.as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/linked\0".as_ptr() as usize, 0x400);
+    let r = if r == 0 { r } else { syscall5(LINKAT, fd as usize, b"\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/linked\0".as_ptr() as usize, 0x1000) };
+    verdict(b"o_tmpfile_linkat", r == 0);
+    let g = openp(b"/tmp/memfsmnt/linked\0", O_RDONLY, 0);
+    let mut b = [0u8; 11];
+    let n = if g >= 0 { prd(g, &mut b, 0) } else { -1 };
+    verdict(b"o_tmpfile_linked_data", n == 11 && &b == b"tmpfiledata");
+    if g >= 0 { closef(g); }
+    closef(fd);
+    unlinkp(b"/tmp/memfsmnt/linked\0");
+}
+
+unsafe fn punch_frees() {
+    mkdir(M2, 0o755);
+    if mnt(b"tmpfs\0", M2, b"size=4m\0") != 0 { verdict(b"punch_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
+    let buf = [0x33u8; 65536];
+    for i in 0..4u64 { pwr(fd, &buf, i * 65536); } // 64 pages
+    let f0 = statfs(M2).map_or(0, |s| s.1);
+    let r = syscall4(FALLOCATE, fd as usize, 3, 16 * 4096, 32 * 4096);
+    let f1 = statfs(M2).map_or(0, |s| s.1);
+    verdict(b"punch_hole", r == 0 && f1 == f0 + 32);
+    let mut rb = [0xffu8; 4096];
+    verdict(b"punch_reads_zero", prd(fd, &mut rb, 20 * 4096) == 4096 && rb.iter().all(|&b| b == 0));
+    verdict(b"punch_keeps_size", stat(b"/tmp/memfsmnt2/p\0").map_or(false, |s| s.1 == 4 * 65536));
+    let r = syscall4(FALLOCATE, fd as usize, 0, 64 * 4096, 100 * 4096);
+    let f2 = statfs(M2).map_or(0, |s| s.1);
+    verdict(b"fallocate_charges", r == 0 && f2 == f1 - 100);
+    let r = syscall4(FALLOCATE, fd as usize, 0, 200 * 4096, 2000 * 4096);
+    verdict(b"fallocate_enospc", r == ENOSPC && statfs(M2).map_or(false, |s| s.1 == f2));
+    closef(fd);
+    umnt(M2);
+}
+
+unsafe fn mmap_coherence() {
+    let fd = openp(b"/tmp/memfsmnt/mm\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, &[1u8; 8192], 0);
+    let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
+    verdict(b"mmap_shared_map", p > 0 && p < 0x7fff_ffff_ffff);
+    if p <= 0 { closef(fd); return; }
+    let m = p as *mut u8;
+    verdict(b"mmap_sees_write", core::ptr::read_volatile(m) == 1);
+    pwr(fd, &[9u8; 16], 0);
+    verdict(b"mmap_sees_later_write", core::ptr::read_volatile(m) == 9);
+    core::ptr::write_volatile(m.add(5000), 0x77);
+    syscall3(MSYNC, p as usize, 8192, 4);
+    let mut b = [0u8; 1];
+    verdict(b"pread_sees_mmap_store", prd(fd, &mut b, 5000) == 1 && b[0] == 0x77);
+    syscall3(nr::MUNMAP, p as usize, 8192, 0);
+    closef(fd);
+    unlinkp(b"/tmp/memfsmnt/mm\0");
+}
+
+unsafe fn basic() {
+    let fd = openp(b"/tmp/memfsmnt/b\0", O_CREAT | O_RDWR, 0o644);
+    verdict(b"basic_create", fd >= 0);
+    verdict(b"basic_write", pwr(fd, b"hello", 0) == 5);
+    let mut b = [0u8; 8];
+    verdict(b"basic_read", prd(fd, &mut b, 0) == 5 && &b[..5] == b"hello");
+    closef(fd);
+    verdict(b"basic_symlink", syscall3(SYMLINKAT, b"b\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/sl\0".as_ptr() as usize) == 0
+        && stat(b"/tmp/memfsmnt/sl\0").map_or(false, |s| s.1 == 1));
+    verdict(b"basic_hardlink", syscall5(LINKAT, AT_FDCWD, b"/tmp/memfsmnt/b\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/hl\0".as_ptr() as usize, 0) == 0);
+    unlinkp(b"/tmp/memfsmnt/b\0");
+    let fd = openp(b"/tmp/memfsmnt/hl\0", O_RDONLY, 0);
+    verdict(b"basic_link_survives_unlink", fd >= 0 && prd(fd, &mut b, 0) == 5);
+    closef(fd);
+    unlinkp(b"/tmp/memfsmnt/hl\0"); unlinkp(b"/tmp/memfsmnt/sl\0");
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_CLOCK_GETTIME: usize = 113;
+#[cfg(target_arch = "x86_64")] const SYS_CLOCK_GETTIME: usize = 228;
+unsafe fn mono_ns() -> u64 {
+    let mut ts = [0u64; 2];
+    syscall3(SYS_CLOCK_GETTIME, 1, ts.as_mut_ptr() as usize, 0);
+    ts[0] * 1_000_000_000 + ts[1]
+}
+/// `memfstest bench`: create+close+unlink, stat, and 4 KiB write+read per call on a fresh tmpfs.
+unsafe fn bench() {
+    mkdir(M2, 0o755);
+    if mnt(b"tmpfs\0", M2, b"\0") != 0 { say(b"bench: mount failed\n"); return; }
+    let mut pb = [0u8; 128];
+    let n = 3000u32;
+    let t0 = mono_ns();
+    for i in 0..n {
+        let p = pn(&mut pb, b"/tmp/memfsmnt2/f", i);
+        let fd = syscall4(OPENAT, AT_FDCWD, p as usize, O_CREAT | O_RDWR, 0o644);
+        closef(fd);
+    }
+    let t1 = mono_ns();
+    for i in 0..n { let p = pn(&mut pb, b"/tmp/memfsmnt2/f", i); syscall3(UNLINKAT, AT_FDCWD, p as usize, 0); }
+    let t2 = mono_ns();
+    let fd = openp(b"/tmp/memfsmnt2/s\0", O_CREAT | O_RDWR, 0o644);
+    closef(fd);
+    let m = 30000u32;
+    let t3 = mono_ns();
+    for _ in 0..m { stat(b"/tmp/memfsmnt2/s\0"); }
+    let t4 = mono_ns();
+    let fd = openp(b"/tmp/memfsmnt2/s\0", O_RDWR, 0);
+    let buf = [1u8; 4096]; let mut rb = [0u8; 4096];
+    for _ in 0..m { pwr(fd, &buf, 0); prd(fd, &mut rb, 0); }
+    let t5 = mono_ns();
+    closef(fd);
+    say(b"bench create_ns/op="); num(((t1 - t0) / n as u64) as i64);
+    say(b" unlink_ns/op="); num(((t2 - t1) / n as u64) as i64);
+    say(b" stat_ns/op="); num(((t4 - t3) / m as u64) as i64);
+    say(b" wr+rd4k_ns/op="); num(((t5 - t4) / m as u64) as i64);
+    say(b"\n");
+    umnt(M2);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
+    if argc >= 2 { bench(); return 0; }
+    MEMFS = cmdline_has(b"tmpfs.memfs=1");
+    say(if MEMFS { b"memfstest: memfs knob ON\n" } else { b"memfstest: memfs knob off (generic cases only)\n" });
+    mkdir(M, 0o755);
+    let r = mnt(b"tmpfs\0", M, b"\0");
+    verdict(b"mount_tmpfs", r == 0);
+    if r != 0 { return 1; }
+    mkdir(b"/tmp/memfsmnt/many\0", 0o755);
+    mkdir(b"/tmp/memfsmnt/long\0", 0o755);
+    basic();
+    long_names();
+    specials();
+    rename_flags();
+    mmap_coherence();
+    tmpfile_link();
+    if MEMFS {
+        many_files(); rename_special();
+        big_file(); xattrs(); acl_inherit();
+        size_enospc(); nr_inodes(); options(); punch_frees();
+    } else {
+        for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
+    }
+    verdict(b"umount", umnt(M) == 0);
+    FAILS as i32
+}

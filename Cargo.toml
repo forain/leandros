@@ -16,6 +16,7 @@ members = [
     "servers/f2fs",
     "servers/xfs",
     "servers/fuse",
+    "servers/memfs",
     "servers/xattr",
     "servers/fscore",
     "drivers",

@@ -625,6 +625,8 @@ SUITES = {
     "mnt": ["/bin/mnttest"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
+    # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones when the kernel has tmpfs.memfs=1 (--cmdline tmpfs.memfs=1).
+    "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest"],
     "ovlmknod": ["/bin/ovlmknodtest"],

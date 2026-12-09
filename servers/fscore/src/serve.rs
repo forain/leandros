@@ -49,6 +49,7 @@ const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_NOFOLLOW: u64 = 0o400000;
 const O_DIRECTORY: u64 = 0o200000;
+const O_PATH: u64 = 0o10000000;
 
 /// Everything the generic handler needs from the VFS side: user memory, stat layout, clock,
 /// credentials, redirect parking. Implemented once by the vfs crate.
@@ -668,6 +669,20 @@ impl Serve {
         match kind {
             S_IFREG | S_IFDIR => {}
             S_IFLNK => return er(ELOOP),
+            // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
+            S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
+                let mut want = 0u8;
+                if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
+                if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+                if !self.mayf(c, &node.v, want) { return er(EACCES); }
+                if kind == S_IFIFO {
+                    if node.ino >> 32 != 0 { return er(ENXIO); }
+                    return reply(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));
+                }
+                let rd = node.v.attr.rdev;
+                if kind == S_IFCHR && rd as u32 == 0 { return er(ENXIO); } // whiteout
+                return reply(-(DEVNODE_BASE + (((kind == S_IFBLK) as i64) << 32 | (rd & 0xFFFF_FFFF) as i64)));
+            }
             _ => return er(ENXIO),
         }
         // Linux may_open: a directory opened for writing (O_TRUNC counts) or with O_CREAT is EISDIR.

@@ -1,0 +1,80 @@
+# memfs: tmpfs on fscore (lane memfs, 2026-12-09)
+
+`servers/memfs` reimplements tmpfs as an `fscore` filesystem (`MemFs`: `SuperOps + InodeOps + FileOps +
+AddressSpaceOps`) served by the generic `fscore::serve::Serve` (walk, permissions, sticky, ACL and xattr
+namespace rules, rename rules and open-file table all come from `serve.rs` / `serve/mutate.rs`). The old tmpfs
+(path pool in `servers/vfs`, `tmppool.rs`) stays and is the default.
+
+* **Knob**: kernel command line `tmpfs.memfs=1` (off by default). When on, `mount("tmpfs", ...)` in the host mount
+  namespace at a non-root target creates a `MemFs` volume registered like a FUSE/xfs mount
+  (`vfs_server::register_mount(prefix, port, "tmpfs", "tmpfs")`, fast path attached). Not covered yet (they keep
+  using the old tmpfs, knob or not): mounts inside a mount namespace (`sys_mount_ns`), `fsopen/fsmount` tmpfs,
+  the built-in tmpfs roots (`/tmp`, `/run`, ...), `MS_REMOUNT` of a memfs mount, bind mounts of one.
+* **Inodes**: `BTreeMap<u64, Node>`; serials start at 1 (root), come from a 64-bit counter and are never reused
+  or wrapped. The page cache keys files by `(sb, ino < 2^40)` (`fscore::fast::key_of`), so a regular file whose
+  serial would reach 2^40 gets ENOSPC (about 10^12 creations); other kinds have no limit. `Gen` is derived from
+  the serial. Directories: name map plus an insertion-order map (the readdir cookie is the sequence number, stable
+  across renames and unlinks; a rename gives the entry a new sequence).
+* **Data**: `WritePolicy::Memory` on `fscore::filemap` over `mm::pagecache` (`KSTORE`): write fills pages with
+  zeros, marks them dirty and nothing ever writes them back or reclaims them; a cache miss (a hole) reads zeros
+  (`read_run` returns 0 bytes). Sparse files cost only the pages written (a 20 GiB file with one written page is
+  one page; `SEEK_DATA/HOLE` scan the charged-page set). `FastFs` attached: pread/pwrite without an IPC hop,
+  `can_map` (demand-paged mmap and `MAP_SHARED` read/write mappings share the page-cache frames, so write(2),
+  read(2) and mappings are coherent), exec.
+* **Accounting**: each inode keeps a `BTreeSet` of charged page numbers; `size=` (pages, default half of RAM,
+  `size=0` unlimited) and `nr_inodes=` (default half of RAM pages, `0` unlimited) are enforced: a write that does
+  not fit is cut at the limit and the next one is ENOSPC; `fallocate` is all or nothing; truncate, punch and the
+  last close of an unlinked file give pages back. `statfs` reports blocks/bfree/files/ffree from the same counters
+  (Linux reports zeros when unlimited). mmap stores into a never-written page are not charged (no
+  `page_mkwrite` hook in the kernel mapping path yet): open edge.
+* **Lifetime**: `open` counts handles, `FastFs::pin/unpin` counts mappings; a node with `nlink == 0` is freed
+  (pages dropped from the cache) when the last handle and mapping go.
+* **Options** (`fscore::mountapi::TMPFS` table, so unknown keys and bad values are EINVAL like Linux): `size=`
+  (bytes with k/m/g, or N%), `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=`, `gid=`; `huge=`, `mpol=`, `inode32`,
+  `inode64`, `noswap` are accepted and ignored. `SuperOps::reconfigure` can change size/nr_inodes (EINVAL below
+  usage). The old tmpfs ignored unknown options; memfs does not.
+* **xattrs**: stored per inode by (namespace, name); `user.*` is limited to 128 KiB per inode (ENOSPC); who may set
+  `trusted.*`/`security.*`/`user.*` on which file kinds is `serve/mutate.rs` (`xattr::may_write_xattr`). POSIX
+  ACLs are the `system.posix_acl_access/default` xattrs; `create` inherits the parent's default ACL through
+  `xattr::acl_create` (mode, access ACL, default ACL for directories) and chmod rewrites the stored access ACL.
+  setgid directories pass their group (and the bit, for directories) to children.
+* **rename2**: `NOREPLACE`, `EXCHANGE` (also dir/non-dir mixes with the link counts fixed), `WHITEOUT` (char 0:0
+  left at the old name; needs CAP_MKNOD, checked in `serve`). Moving a directory below itself is EINVAL.
+* **Specials**: `serve` gained `VFS_MKNOD` (FIFO, socket node, device node, whiteout, regular) and opens of FIFOs
+  and device nodes answer the same `-(FIFO_BASE|DEVNODE_BASE + ...)` encodings as f2fs, so the VFS keeps the
+  FIFO / device object (ObjKey = port, ino, gen) and a unix socket can bind and connect to a memfs path.
+  The generic open of other kinds is still ENXIO.
+* **fallocate / punch**: modes 0, `KEEP_SIZE` and `PUNCH_HOLE|KEEP_SIZE` (validated by the generic
+  `range::falloc_validate` before the call); punch drops whole pages (`KSTORE.invalidate_range`) and zeroes the
+  partial edges that hold data. ZERO_RANGE/COLLAPSE/INSERT are EOPNOTSUPP (as Linux tmpfs).
+* **O_TMPFILE**: `NewNode::Tmpfile` creates the unnamed inode (nlink 0) in `create`, but the VFS still answers
+  EOPNOTSUPP to `O_TMPFILE` for every filesystem (`handle_open`, documented there: callers fall back), and linking
+  a descriptor of an unlinked mounted file (`linkat` via /proc/self/fd or AT_EMPTY_PATH) is not routed to mounts.
+  Open edge, kept out of this lane; the test reports it as SKIP.
+* **Not done / open**: quota (`usrquota` etc.), per-inode `huge` pages, swap, `noswap` semantics, memfd and
+  `wl_shm` on an internal instance, devtmpfs/shm on memfs, namespace mounts, `fsmount`, the built-in roots.
+  Dirty memfs pages count in the global dirty total, so a very large tmpfs makes `balance_dirty` of other
+  filesystems try (and fail to make progress with) writeback sooner.
+
+## Tests
+
+`/bin/memfstest` (runtests suite key `memfs`; boot with `--cmdline tmpfs.memfs=1` for the full set, without it
+only the generic cases run and the memfs ones print SKIP): basic file/symlink/hardlink, 255/256-byte names,
+FIFO / chr node / unix socket on the volume, rename NOREPLACE/EXCHANGE/WHITEOUT, mmap coherence, 33000 files in
+one directory (create, getdents, lookup, unlink), 20 GiB sparse file with SEEK_DATA/HOLE, xattr namespaces and the
+user budget, ACL inheritance, `size=1m` exact ENOSPC and statfs, unlinked-but-open, truncate frees, `nr_inodes=16`,
+option parsing and defaults, punch/fallocate charging. `shmtest`/`scmtest` are unchanged.
+
+## Measured
+
+`memfstest bench` (fresh tmpfs, x86_64 KVM, noisy shared host, ns per call, two runs each): create+close 3.7-3.9 us
+(old tmpfs) vs 6.0 us (memfs), unlink 2.1-2.3 vs 3.6, stat 2.6 vs 2.2-2.3, 4 KiB pwrite+pread 2.7-2.9 vs 2.0. memfs
+pays for the generic `Serve` walk and the trait call on every namespace operation but wins on cached stat and on
+the data path (page cache + fast pread/pwrite instead of the VFS message).
+
+## Known interactions with the old model
+
+* mnttest `tfs_sb_registered`, `tfs_copy_keeps_instance` and `tfs_no_reuse_after_umount` read the old pool's
+  superblock registry (`/proc/mntselftest sb_devs`) and fail with the knob on; every vfstest/nstest/ovltest/idmaptest/
+  shmtest/scmtest case passes both ways.
+* A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
