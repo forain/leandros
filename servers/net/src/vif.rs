@@ -40,7 +40,7 @@ pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
 /// Every live dynamic sid, any namespace (for lookups by listener id, /proc).
 pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     let v = VIFS.lock();
-    (FIRST_DYN as usize..MAX_STACKS).filter(|&i| v[i].as_ref().map_or(false, |x| x.master == NO_PEER)).map(|i| i as Sid).collect()
+    (FIRST_DYN as usize..crate::iface::SHARD_BASE).filter(|&i| v[i].as_ref().map_or(false, |x| x.master == NO_PEER)).map(|i| i as Sid).collect()
 }
 
 /// The user namespace that owns `ns`, for the CAP_NET_ADMIN check
@@ -127,13 +127,13 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     }
     if !up { return; }
     // Slots exhausted: namespaces that died since the daemon's last pass.
-    if !VIFS.lock()[FIRST_DYN as usize..].iter().any(|x| x.is_none()) { daemon_pass(); }
+    if !VIFS.lock()[FIRST_DYN as usize..crate::iface::SHARD_BASE].iter().any(|x| x.is_none()) { daemon_pass(); }
     // Still full: dead namespaces in their drain grace give their sids up now.
-    if !VIFS.lock()[FIRST_DYN as usize..].iter().any(|x| x.is_none()) { finish_dying(true); }
+    if !VIFS.lock()[FIRST_DYN as usize..crate::iface::SHARD_BASE].iter().any(|x| x.is_none()) { finish_dying(true); }
     let sid = {
         let mut n = NETNS.lock();
         let mut v = VIFS.lock();
-        let Some(sid) = (FIRST_DYN as usize..MAX_STACKS).find(|&i| v[i].is_none()) else { return };
+        let Some(sid) = (FIRST_DYN as usize..crate::iface::SHARD_BASE).find(|&i| v[i].is_none()) else { return };
         let st = n.entry(ns).or_insert_with(|| NetNsState::new(ns));
         let mut name = [0u8; 16];
         name[..2].copy_from_slice(b"lo");

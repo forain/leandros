@@ -78,7 +78,7 @@ fn interface_of(group: G, addr: [u8; 4], ifindex: i32) -> Result<Sid, i32> {
     const ENODEV: i32 = -19;
     if ifindex > 0 {
         let sid = (ifindex - 1) as usize;
-        if sid >= MAX_STACKS || stack_for(sid as Sid).is_none() { return Err(ENODEV); }
+        if sid >= iface::SHARD_BASE || stack_for(sid as Sid).is_none() { return Err(ENODEV); }
         return Ok(sid as Sid);
     }
     if addr != [0; 4] {

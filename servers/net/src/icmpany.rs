@@ -22,7 +22,7 @@ fn new_socket() -> Option<icmp::Socket<'static>> {
 }
 
 /// Per description: the socket on each stack, primary included.
-static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MAX_STACKS]>> =
+static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MIRROR_STACKS]>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Namespace of each raw ICMP socket in MIRRORS, for a stack built after it (`adopt`).
@@ -46,7 +46,7 @@ pub(crate) fn forget_sid(sid: Sid) {
 }
 
 /// The per-stack sockets of description `ofd` (`None`: one stack only), stale ones dropped.
-pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
+pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
     if ofd == 0 { return None; }
     let mut hs = MIRRORS.lock().get(&ofd).copied()?;
     for (sid, h) in hs.iter_mut().enumerate() {
@@ -60,7 +60,7 @@ pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MAX_STACKS]> {
 /// Give a just-bound raw ICMPv6 socket (`primary` on `psid`) a socket on every other stack of `ns`.
 pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle) {
     if ofd == 0 { return; }
-    let mut hs = [None; MAX_STACKS];
+    let mut hs = [None; MIRROR_STACKS];
     hs[psid as usize] = Some(primary);
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
@@ -77,7 +77,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle) {
 /// first stack built there (`adopt`) becomes its primary.
 pub(crate) fn create_pending(ns: u16, ofd: u32) {
     if ofd == 0 { return; }
-    MIRRORS.lock().insert(ofd, [None; MAX_STACKS]);
+    MIRRORS.lock().insert(ofd, [None; MIRROR_STACKS]);
     NSES.lock().register(ofd, ns);
 }
 
@@ -120,7 +120,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 }
 
 /// Every (stack, socket), primary first.
-pub(crate) fn order(hs: &[Option<SocketHandle>; MAX_STACKS], primary: (Sid, SocketHandle))
+pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
     -> alloc::vec::Vec<(Sid, SocketHandle)>
 {
     let mut v = alloc::vec![primary];

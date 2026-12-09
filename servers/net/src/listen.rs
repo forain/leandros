@@ -56,6 +56,8 @@ pub struct Listen {
     pub ep: IpListenEndpoint,
     /// The family a wildcard listener is restricted to (None: both).
     pub fam: Option<IpVersion>,
+    /// Big-socket cap of the stack it lives on (`shard::big_cap`).
+    pub cap: usize,
     pub arm: Option<SocketHandle>,
     /// (socket, `monotonic_ns` when it left LISTEN), oldest first.
     pub queue: alloc::vec::Vec<(SocketHandle, u64)>,
@@ -131,8 +133,8 @@ fn listen_ep(local: IpEndpoint) -> IpListenEndpoint {
 }
 
 /// A fresh LISTEN socket for `ep` in `set`.
-fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVersion>) -> Option<SocketHandle> {
-    let mut socket = new_tcp_socket(set);
+fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize) -> Option<SocketHandle> {
+    let mut socket = new_tcp_socket(set, cap);
     socket.set_family(fam);
     socket.listen(ep).ok()?;
     Some(set.add(socket))
@@ -147,8 +149,50 @@ pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> boo
     if s.listens.iter().any(|l| l.lid == lid) { return true; }
     let ep = listen_ep(local);
     let fam = wildcard_family(local.addr, v6only);
-    let Some(arm) = new_arm(&mut s.socket_set, ep, fam) else { return false };
-    s.listens.push(Listen { lid, ep, fam, arm: Some(arm), queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
+    let Some(arm) = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid)) else { return false };
+    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), arm: Some(arm), queue: alloc::vec::Vec::new(), seq: 0, seen: alloc::vec::Vec::new() });
+    if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
+    true
+}
+
+/// Shard copies of each listener: bit k = a copy on shard k. A leaf lock, taken under a stack lock.
+static SHARD_MASK: Mutex<alloc::collections::BTreeMap<u32, u16>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+fn shard_bit(sid: Sid) -> Option<u16> { (sid as usize).checked_sub(iface::SHARD_BASE).map(|k| 1u16 << k) }
+
+/// The stacks listener `lid` may hold connections on: `all_sids` plus its shard copies.
+pub(crate) fn sids_of(lid: u32) -> impl Iterator<Item = Sid> { all_sids().chain(shard_sids_of(lid)) }
+
+/// When the oldest completed connection waiting on stack `sid` for `lid` left LISTEN. Takes that stack's lock.
+pub(crate) fn oldest_ready(sid: Sid, lid: u32) -> Option<u64> {
+    let stack = stack_for(sid);
+    let s = stack.as_ref()?;
+    let l = s.listens.iter().find(|l| l.lid == lid)?;
+    l.queue.iter().find(|(h, _)| ready_state(s.socket_set.get::<tcp::Socket>(*h).state())).map(|&(_, t)| t)
+}
+
+/// The shards holding a copy of listener `lid`.
+pub(crate) fn shard_sids_of(lid: u32) -> impl Iterator<Item = Sid> {
+    let m = if crate::shard::any_built() { SHARD_MASK.lock().get(&lid).copied().unwrap_or(0) } else { 0 };
+    (0..16usize).filter(move |k| m >> k & 1 != 0).map(crate::shard::sid_of)
+}
+
+/// The registered listeners a netns-0 loopback connect to `remote` would reach, as (lid, endpoint, v6only).
+pub(crate) fn covering(remote: IpEndpoint) -> alloc::vec::Vec<(u32, IpEndpoint, bool)> {
+    let fam = match remote.addr { IpAddress::Ipv4(_) => IpVersion::Ipv4, _ => IpVersion::Ipv6 };
+    REGISTRY.lock().snapshot().into_iter().filter_map(|(lid, (local, v6only))| {
+        let ok = local.port == remote.port
+            && (local.addr.is_unspecified() || local.addr == remote.addr)
+            && wildcard_family(local.addr, v6only).map_or(true, |f| f == fam);
+        ok.then_some((lid, local, v6only))
+    }).collect()
+}
+
+/// After a shard copy was made: take it off again when the listener is no longer registered.
+/// True when it was gone and the copy was removed.
+pub(crate) fn recheck(sid: Sid, lid: u32) -> bool {
+    if REGISTRY.lock().contains(lid) { return false; }
+    destroy(sid, lid);
     true
 }
 
@@ -174,7 +218,8 @@ pub(crate) fn adopt(sid: Sid) -> usize {
 /// stack lock at a time; none is held across the wake.
 pub(crate) fn destroy_all(lid: u32) {
     REGISTRY.lock().unregister(lid);
-    for sid in all_sids() { destroy(sid, lid); }
+    for sid in all_sids().chain(crate::shard::built_sids()) { destroy(sid, lid); }
+    SHARD_MASK.lock().remove(&lid);
     sched::wake_poll_key(wake_key(lid));
 }
 
@@ -186,6 +231,10 @@ fn destroy(sid: Sid, lid: u32) {
     let Some(s) = stack.as_mut() else { return };
     let Some(i) = s.listens.iter().position(|l| l.lid == lid) else { return };
     let l = s.listens.swap_remove(i);
+    if let Some(b) = shard_bit(sid) {
+        let mut m = SHARD_MASK.lock();
+        if let Some(v) = m.get_mut(&lid) { *v &= !b; if *v == 0 { m.remove(&lid); } }
+    }
     if let Some(a) = l.arm { s.remove_socket(a); }
     for (h, _) in l.queue {
         let t = s.socket_set.get_mut::<tcp::Socket>(h);
@@ -252,7 +301,7 @@ fn maintain_one(set: &mut SocketSet<'static>, dead: &mut alloc::vec::Vec<SocketH
         i += 1;
     }
     if l.arm.is_none() && l.queue.len() < BACKLOG {
-        l.arm = new_arm(set, l.ep, l.fam);
+        l.arm = new_arm(set, l.ep, l.fam, l.cap);
     }
     // The arm must come after every queued socket in slot order.
     if let Some(a) = l.arm {
@@ -343,7 +392,7 @@ pub(crate) fn ready_seq(sid: Sid, lid: u32) -> (bool, u64) {
 /// `lid` across every stack, for /proc and the socket dump.
 pub(crate) fn backlog(lid: u32) -> (usize, usize) {
     let (mut syn, mut est) = (0, 0);
-    for sid in all_sids() {
+    for sid in sids_of(lid) {
         let stack = stack_for(sid);
         let Some(s) = stack.as_ref() else { continue };
         let Some(l) = s.listens.iter().find(|l| l.lid == lid) else { continue };
@@ -365,11 +414,12 @@ pub(crate) fn backlog(lid: u32) -> (usize, usize) {
 pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
     let name = |sid: Sid| -> alloc::string::String {
         if sid == LO { return "lo".into(); }
+        if sid as usize >= iface::SHARD_BASE { return alloc::format!("lo#{}", sid as usize - iface::SHARD_BASE); }
         drivers::netdev::iter().find(|n| iface::sid_of(n.id) == sid)
             .map(|n| alloc::string::String::from(n.name())).unwrap_or_else(|| alloc::format!("sid{}", sid))
     };
     let mut have: alloc::vec::Vec<(Sid, u32)> = alloc::vec::Vec::new();
-    for sid in all_sids() {
+    for sid in all_sids().chain(crate::shard::built_sids()) {
         let nm = name(sid);
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { let _ = writeln!(w, "{} nostack", nm); continue };

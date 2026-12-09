@@ -51,15 +51,18 @@ struct IfState {
 static LO_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 static V3: Mutex<BTreeMap<Sid, IfState>> = Mutex::new(BTreeMap::new());
-/// The stack being polled (set by `poll_stack`), so the query hook knows
-/// which interface heard the query.
-static POLL_SID: AtomicU8 = AtomicU8::new(0);
+/// The stack being polled on each CPU (set by `poll_stack`, which keeps its task on the CPU
+/// for the poll), so the query hook knows which interface heard the query. Per CPU, not
+/// global: two stacks can be polled at once (the daemon's NIC poll and a loopback inline poll).
+static POLL_SID: [AtomicU8; sched::MAX_CPUS] = [const { AtomicU8::new(0) }; sched::MAX_CPUS];
+
+fn poll_slot() -> &'static AtomicU8 { &POLL_SID[(unsafe { sched::cpu_id() }).min(sched::MAX_CPUS - 1)] }
 
 /// Stack `sid` was removed.
 pub(crate) fn forget(sid: Sid) { V3.lock().remove(&sid); }
 
-pub(crate) fn set_poll_sid(sid: Sid) { POLL_SID.store(sid, Ordering::Relaxed); }
-pub(crate) fn poll_sid() -> Sid { POLL_SID.load(Ordering::Relaxed) as Sid }
+pub(crate) fn set_poll_sid(sid: Sid) { poll_slot().store(sid, Ordering::Relaxed); }
+pub(crate) fn poll_sid() -> Sid { poll_slot().load(Ordering::Relaxed) as Sid }
 
 pub(crate) fn rnd(max: u64) -> u64 {
     if max == 0 { return 0; }
@@ -147,7 +150,7 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
     let srcs: Vec<A4> = (0..n).map(|i| { let o = 12 + 4 * i; [p[o], p[o + 1], p[o + 2], p[o + 3]] }).collect();
     let max_ns = max_resp_tenths(p[1]) * 100_000_000;
     let due = sched::monotonic_ns() + rnd(max_ns);
-    let sid = POLL_SID.load(Ordering::Relaxed) as Sid;
+    let sid = poll_sid();
     let mut v = V3.lock();
     let st = v.entry(sid).or_default();
     // A reply to an earlier general query that is due sooner covers this one.
@@ -256,7 +259,7 @@ pub(crate) fn tick<D: Device>(s: &mut NetStack, dev: &mut D, sid: Sid, ts: Insta
     // nothing is ever queued or sent there.
     let lo = matches!(s.interface.hardware_addr(), HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])));
     // Nothing queued on lo since the last tick: nothing to clear, no lock.
-    if lo && sid == crate::LO && !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel) { return; }
+    if lo && crate::iface::is_lo0(sid) && (sid != crate::LO || !LO_DIRTY.swap(false, core::sync::atomic::Ordering::AcqRel)) { return; }
     let v3 = s.interface.igmp_version(ts) == 3 && !lo;
     let mut recs: Vec<Rec> = Vec::new();
     let (mut chg, mut rep) = (false, 0usize);

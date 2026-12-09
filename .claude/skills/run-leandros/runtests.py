@@ -557,6 +557,9 @@ SUITES = {
     "udp": ["/bin/udptest"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
+    "tcpstream": ["/bin/tcpstream 4"],
+    "tcpstream0": ["/bin/tcpstream 0"],
+    "loshardtest": ["/bin/loshardtest 4"],
     "vfs": ["/bin/vfstest"],
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
