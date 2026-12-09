@@ -2885,7 +2885,18 @@ fn tmpfs_flags_of(path: &[u8]) -> u8 {
 /// tmpfs roots take the flag. (tmpfs holds no device nodes, so nodev is
 /// recorded and reported but has nothing more to refuse.)
 pub fn path_on_noexec_mount(path: &[u8]) -> bool {
-    tmpfs_path(path).is_some() && tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0
+    if tmpfs_path(path).is_some() && tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0 { return true; }
+    let n = NOEXEC_MOUNTS.lock();
+    n.iter().any(|p| path.starts_with(p.as_bytes()) && (path.len() == p.len() || path[p.len()] == b'/'))
+}
+
+/// Mount points (FUSE) mounted MS_NOEXEC in the host namespace.
+static NOEXEC_MOUNTS: spin::Mutex<Vec<alloc::string::String>> = spin::Mutex::new(Vec::new());
+/// Record / clear MS_NOEXEC for the mount at exactly `prefix` (the mount(2) / umount(2) of a FUSE mount).
+pub fn set_mount_noexec(prefix: &str, on: bool) {
+    let mut n = NOEXEC_MOUNTS.lock();
+    n.retain(|p| p != prefix);
+    if on { n.push(alloc::string::String::from(prefix)); }
 }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,
@@ -2896,7 +2907,15 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { tmpfs_flags_of(path) as u64 }
 /// (EPERM) when it lives on a noexec tmpfs mount. Nameless/ephemeral inodes
 /// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
 pub fn fd_on_noexec_mount(pid: u32, fd: usize) -> bool {
-    let Some(idx) = tmpfile_owner_of(pid, fd) else { return false };
+    let Some(idx) = tmpfile_owner_of(pid, fd) else {
+        // A FUSE mount mounted MS_NOEXEC: match the fd's path against the recorded mount points.
+        if NOEXEC_MOUNTS.lock().is_empty() { return false; }
+        let mut b = [0u8; 128];
+        return match block::fd_path_kernel(pid, fd, &mut b) {
+            Some(n) if b[0] == b'/' => { let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n); path_on_noexec_mount(&b[..n]) }
+            _ => false,
+        };
+    };
     let tmp = TMP_FILES.lock();
     let e = &tmp[idx];
     if e.ephemeral() || e.unlinked() { return false; }
@@ -12140,7 +12159,10 @@ fn handle_close(pid: u32, fd: usize) -> Message {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                let _ = call_port(port, proxy);
+                // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
+                let r = call_port(port, proxy);
+                let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap());
+                if v < 0 && v > -4096 && v != -9 { return err_reply(v as i32); }
             }
         }
         VnodeKind::TmpFile { idx, ofd, .. } => { tmp_ofd_put(ofd); tmp_release_ephemeral(idx) }
@@ -19552,6 +19574,10 @@ impl fscore::serve::Host for FscoreHost {
         unsafe { sched::uaccess::copy_raw((ptr as *mut u8).add(64), &a.blocks as *const u64 as *const u8, 8); }
         let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
         write_stat_times(ptr as usize, ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+    }
+    fn get(&self, src: u64, n: usize) -> Option<Vec<u8>> {
+        let mut v = alloc::vec![0u8; n];
+        if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
     }
     fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
         let v = StatfsVals {

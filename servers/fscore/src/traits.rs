@@ -34,6 +34,12 @@ pub trait SuperOps {
     fn evict(&self, _ino: Ino, _nlookup: u64) {}
     fn drop_caches(&self, _level: u32) {}
     fn shutdown(&self) {}
+    /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
+    /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
+    /// (no `legacy`). Default false.
+    fn trait_mutations(&self) -> bool { false }
+    /// `open` honours `O_TRUNC` itself (FUSE ATOMIC_O_TRUNC): the generic layer does not truncate first.
+    fn atomic_trunc(&self) -> bool { false }
     fn remap(&self) -> Option<&dyn RemapOps> { None }
     fn quota(&self) -> Option<&dyn QuotaOps> { None }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
@@ -46,11 +52,28 @@ pub trait InodeOps {
     /// ENOENT => negative dentry.
     fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
     fn getattr(&self, ino: Ino) -> R<Attr>;
+    /// `getattr` plus the validity of the answer in ns (`TTL_FOREVER` for local filesystems).
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> { self.getattr(ino).map(|a| (a, TTL_FOREVER)) }
+    /// `lookup` that also reports a negative answer with its own TTL (remote filesystems).
+    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
+    }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
     /// `cookie` 0 starts; each `push` carries the cookie to resume after it.
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry>;
+    /// `open(O_CREAT)` of a missing regular file: create it and (remote filesystems, one round trip)
+    /// open it with the caller's `flags` (O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND as sent by the
+    /// caller). `None` handle: the generic layer opens it afterwards. EEXIST without `O_EXCL` makes the
+    /// generic layer drop its negative dentry and open the existing file. Default: `create` only.
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.create(dir, name, NewNode::Reg, mode, cx).map(|e| (e, None))
+    }
+    /// Server-side permission check (FUSE_ACCESS) for filesystems that do their own permission
+    /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
+    /// such a call answers `Ok(())`.
+    fn remote_access(&self, _ino: Ino, _mask: u32, _cx: &Cx) -> R<()> { Ok(()) }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()>;
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()>;
@@ -66,6 +89,9 @@ pub trait InodeOps {
 
 pub trait FileOps {
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
+    /// Dirty pages stay dirty when it fails. Default: nothing to flush.
+    fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn release(&self, _ino: Ino, _fh: Fh) {}
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
@@ -74,6 +100,22 @@ pub trait FileOps {
     fn poll(&self, _ino: Ino, _fh: Fh, ev: u32) -> R<u32> { Ok(ev & (POLLIN | POLLOUT)) }
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// Read through an open handle with the caller's credentials (remote filesystems). Default: `read_user`.
+    fn read_file(&self, ino: Ino, _fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { self.read_user(ino, off, dst, len) }
+    /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
+    fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
+    /// `fallocate` through an open handle; default: `fallocate`.
+    fn fallocate_fh(&self, ino: Ino, _fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> { self.fallocate(ino, mode, off, len) }
+    /// `O_APPEND` write: EOF is read and the data written as one step the filesystem serialises itself
+    /// (never a spin lock across a remote call). Returns (bytes written, offset written at).
+    /// Default `EOPNOTSUPP`: the generic layer then reads the size and calls `write_file`.
+    fn write_append(&self, _ino: Ino, _fh: Fh, _src: *const u8, _len: usize, _cx: &Cx) -> R<(usize, u64)> { Err(EOPNOTSUPP) }
+    /// `SEEK_DATA` (`whence` 3) / `SEEK_HOLE` (4) through an open handle, `size` = the file size.
+    /// Default: the whole file is data (DATA = `off`, HOLE = `size`; `off >= size` = ENXIO).
+    fn seek_data_hole(&self, _ino: Ino, _fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
+        if off >= size { return Err(ENXIO); }
+        Ok(if whence == 3 { off } else { size })
+    }
     fn write_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Cached read into user-or-kernel memory `dst` (TRANSITIONAL until the filemap lane owns the
     /// page cache: the filesystem fills `dst` itself through its own cache). Returns bytes read.

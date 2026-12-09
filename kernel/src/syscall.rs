@@ -6591,10 +6591,18 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
         return None;
     }
     let size_usize = size as usize;
-    
+    // The eager whole-file read trusts the size the filesystem reports; a FUSE daemon can claim
+    // anything. Beyond EAGER_READ_MAX (1 GiB) or when the allocation fails the read is refused
+    // (None: the exec falls through to its error path) instead of aborting on OOM.
+    const EAGER_READ_MAX: usize = 1 << 30;
+    let mut buf = alloc::vec::Vec::<u8>::new();
+    if size_usize > EAGER_READ_MAX || buf.try_reserve_exact(size_usize).is_err() {
+        let _ = sys_close(fd_usize);
+        return None;
+    }
+    buf.resize(size_usize, 0);
     let _ = sys_lseek(fd_usize, 0, 0 /* SEEK_SET */);
-    
-    let mut buf = alloc::vec![0u8; size_usize];
+
     let mut total_read = 0;
     while total_read < size_usize {
         let r = sys_read_impl(fd_usize, buf.as_mut_ptr().wrapping_add(total_read) as usize, size_usize - total_read, true);
@@ -10870,7 +10878,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); }
+    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
 }
 
@@ -10891,6 +10899,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let _ = m;
         // MNT_FORCE (1) | MNT_DETACH (2)
         let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+        if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
         if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         return r;
     }

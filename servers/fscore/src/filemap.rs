@@ -57,6 +57,8 @@ pub trait PageStore: Sync {
     fn unpin(&self, frames: &[usize]);
     fn page_ptr(&self, phys: usize) -> *mut u8;
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize;
+    /// Readahead for the read path (the fault path uses [`Store::ra_window`]).
+    fn ra_window_read(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { self.ra_window(key, pg, req, max) }
     /// Make room for `n` pages; false: serve this read uncached (`over_cap_ok`: faults must cache).
     fn make_room(&self, n: usize, over_cap_ok: bool) -> bool;
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)>;
@@ -86,6 +88,10 @@ pub trait PageStore: Sync {
     /// Drop the cached pages of `[first, last]` (page numbers) of `key`, dirty or not, keeping the file
     /// entry (size, readahead state, users). Mappings keep their frames, detached.
     fn invalidate_range(&self, key: u64, first: u64, last: u64);
+    /// [`invalidate_range`](Self::invalidate_range) that leaves dirty pages in place.
+    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) {
+        if self.dirty_in(key, key) == 0 { self.invalidate_range(key, first, last); }
+    }
     /// Writers above this many dirty pages are throttled.
     fn dirty_limit(&self) -> usize;
     fn drop_file(&self, key: u64);
@@ -211,7 +217,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
     -> Result<usize, FillErr>
 {
     let st = fm.store;
-    let want = if write { 1 } else { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) };
+    let want = if write { 1 }
+        else if fault { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
+        else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
     let (token, n) = match st.begin_fill(key, pg, want) {
         Some(t) => t,
