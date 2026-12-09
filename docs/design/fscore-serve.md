@@ -82,3 +82,7 @@ mount option `fscore=0|1` per mount.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
+* **Measured** (`fusetest bench`, x86_64 KVM, noisy shared host, long-TTL file, daemon in a forked process): `stat`
+  16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
+  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). libfuse `passthrough_hp` / sshfs were not run:
+  no fuse3 APK is installed in the image (not in leandros-apk); the raw-protocol daemons above are the coverage.
