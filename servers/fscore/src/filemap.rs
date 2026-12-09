@@ -57,6 +57,8 @@ pub trait PageStore: Sync {
     fn unpin(&self, frames: &[usize]);
     fn page_ptr(&self, phys: usize) -> *mut u8;
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize;
+    /// Readahead for the read path (the fault path uses [`Store::ra_window`]).
+    fn ra_window_read(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { self.ra_window(key, pg, req, max) }
     /// Make room for `n` pages; false: serve this read uncached (`over_cap_ok`: faults must cache).
     fn make_room(&self, n: usize, over_cap_ok: bool) -> bool;
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)>;
@@ -215,7 +217,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
     -> Result<usize, FillErr>
 {
     let st = fm.store;
-    let want = if write { 1 } else { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) };
+    let want = if write { 1 }
+        else if fault { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
+        else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
     let (token, n) = match st.begin_fill(key, pg, want) {
         Some(t) => t,

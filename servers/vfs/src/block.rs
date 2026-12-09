@@ -1839,7 +1839,7 @@ fn set_size(dev: u16, size: u64) {
 /// runs in the caller's address space (`ipc::port::send` dispatches
 /// registered handlers synchronously on this thread), so a kernel pointer is
 /// just another valid address.
-fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128]) -> Option<usize> {
+pub(crate) fn fd_path_kernel(pid: u32, fd: usize, out: &mut [u8; 128]) -> Option<usize> {
     let ptr = out.as_mut_ptr() as usize;
     let len = out.len();
     let r = reply_val(&handle_fd_path(pid, fd, ptr, len));

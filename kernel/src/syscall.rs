@@ -6589,10 +6589,18 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
         return None;
     }
     let size_usize = size as usize;
-    
+    // The eager whole-file read trusts the size the filesystem reports; a FUSE daemon can claim
+    // anything. Beyond EAGER_READ_MAX (1 GiB) or when the allocation fails the read is refused
+    // (None: the exec falls through to its error path) instead of aborting on OOM.
+    const EAGER_READ_MAX: usize = 1 << 30;
+    let mut buf = alloc::vec::Vec::<u8>::new();
+    if size_usize > EAGER_READ_MAX || buf.try_reserve_exact(size_usize).is_err() {
+        let _ = sys_close(fd_usize);
+        return None;
+    }
+    buf.resize(size_usize, 0);
     let _ = sys_lseek(fd_usize, 0, 0 /* SEEK_SET */);
-    
-    let mut buf = alloc::vec![0u8; size_usize];
+
     let mut total_read = 0;
     while total_read < size_usize {
         let r = sys_read_impl(fd_usize, buf.as_mut_ptr().wrapping_add(total_read) as usize, size_usize - total_read, true);

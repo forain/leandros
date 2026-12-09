@@ -89,6 +89,9 @@ pub trait InodeOps {
 
 pub trait FileOps {
     fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
+    /// Dirty pages stay dirty when it fails. Default: nothing to flush.
+    fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn release(&self, _ino: Ino, _fh: Fh) {}
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }

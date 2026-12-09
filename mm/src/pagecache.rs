@@ -109,6 +109,9 @@ struct FileEnt {
     /// Readahead: page after the last fill, and the current window.
     ra_next: u64,
     ra_win: u32,
+    /// Read-path readahead (separate from the mmap fault path's above).
+    rd_next: u64,
+    rd_win: u32,
     /// `monotonic` ns of the last relatime check that needed no update (0:
     /// due).
     atime_ok: u64,
@@ -118,7 +121,7 @@ struct FileEnt {
 impl FileEnt {
     const fn new() -> Self {
         FileEnt { pages: BTreeMap::new(), size: 0, size_known: false, orphan: false, users: 0,
-                  ra_next: u64::MAX, ra_win: 0, atime_ok: 0, ndirty: 0 }
+                  ra_next: u64::MAX, ra_win: 0, rd_next: u64::MAX, rd_win: 0, atime_ok: 0, ndirty: 0 }
     }
 }
 
@@ -521,6 +524,26 @@ pub fn ra_window(key: u64, pgoff: u64, req: usize, max: usize) -> usize {
     n
 }
 
+/// Read-path readahead, Linux style: the first read of a file (or the first after the state was
+/// reset, or a seek) fills `get_init_ra_size(req)` pages (4x a small request, 2x a medium one, `max`
+/// for a big one, at least 4); a miss right where the previous fill ended doubles the window.
+/// The mmap fault path has its own state and sizing ([`ra_window`]).
+pub fn ra_window_read(key: u64, pgoff: u64, req: usize, max: usize) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return req.max(1) };
+    let max = max.max(1);
+    let win = if pgoff == fe.rd_next && fe.rd_win != 0 {
+        (fe.rd_win as usize).saturating_mul(2).min(max)
+    } else {
+        let r = req.max(1).next_power_of_two();
+        (if r <= max / 32 { r * 4 } else if r <= max / 4 { r * 2 } else { max }).max(4).min(max)
+    };
+    fe.rd_win = win as u32;
+    let n = req.max(win).min(max.max(req)).max(1);
+    fe.rd_next = pgoff + n as u64;
+    n
+}
+
 /// Insert FILLING placeholders for up to `want` consecutive absent pages of
 /// `key` from `pgoff` (stopping at the first page that is cached or being
 /// filled, and at end of file). None if the file is not tracked or the
@@ -826,6 +849,7 @@ pub fn invalidate_range(key: u64, first: u64, last: u64) {
         let mut c = cache_lock();
         let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
         fe.atime_ok = 0;
+        if first == 0 { fe.rd_next = u64::MAX; fe.rd_win = 0; fe.ra_next = u64::MAX; fe.ra_win = 0; }
         let doomed: Vec<u64> = fe.pages.range(first..=last).map(|(k, _)| *k).collect();
         let mut v: Vec<usize> = Vec::new();
         for pg in doomed {

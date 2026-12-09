@@ -470,6 +470,14 @@ impl Serve {
         let f = self.files.lock().get_mut(fid as usize).and_then(|f| f.take());
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
     }
+    /// close(2): flush (its error is the close's), then release.
+    pub fn close_flush(&self, fid: u64) -> R<()> {
+        let f = self.files.lock().get_mut(fid as usize).and_then(|f| f.take());
+        let Some(f) = f else { return Ok(()) };
+        let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
+        self.fs.release(Ino(f.ino), f.fh);
+        r
+    }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
@@ -506,8 +514,7 @@ impl Serve {
             VFS_CLOSE => {
                 let had = self.file(a(0)).is_some();
                 if !had { return er(EBADF); }
-                self.close(a(0));
-                reply(0)
+                match self.close_flush(a(0)) { Ok(()) => reply(0), Err(e) => er(e) }
             }
             VFS_READ => {
                 let (slot, buf, count) = (a(0) as usize, a(1), (a(2) as usize).min(1 << 24));

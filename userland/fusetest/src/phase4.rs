@@ -13,7 +13,7 @@ const MB: &[u8] = b"/tmp/fusemnt4b";
 const SZ: u64 = 65536;
 // Node ids.
 const NOKEEP: u64 = 2; const KEEP: u64 = 3; const DIO: u64 = 4; const WB: u64 = 5; const APP: u64 = 6; const SPARSE: u64 = 7;
-const PERF: u64 = 15; const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
+const HUGE: u64 = 16; const PERF: u64 = 15; const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
 
 static mut GEN: u8 = 0;
 static mut BINBUF: [u8; 1 << 20] = [0; 1 << 20];
@@ -22,6 +22,7 @@ static mut WBBUF: [u8; 65536] = [0; 65536];
 static mut APPBUF: [u8; 65536] = [0; 65536];
 static mut WBSZ: u64 = 0;
 static mut BIGSZ: u64 = 0;
+static mut FAILW: bool = false;
 static mut APPSZ: u64 = 0;
 static mut PUNCH: (u64, u64) = (0, 0);
 static mut D4: [u32; 24] = [0; 24];
@@ -32,12 +33,12 @@ const SETM: usize = 12; const FSYNCS: usize = 13; const APPOVL: usize = 14; cons
 fn pat(i: u64) -> u8 { (((i * 7 + 13) & 0xff) as u8) ^ unsafe { GEN } }
 fn node_of(name: &[u8]) -> u64 {
     match name { b"nokeep" => NOKEEP, b"keep" => KEEP, b"dio" => DIO, b"wb" => WB, b"app" => APP, b"sparse" => SPARSE,
-                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"perf" => PERF, b"big" => BIG, _ => 0 }
+                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"perf" => PERF, b"huge" => HUGE, b"big" => BIG, _ => 0 }
 }
 unsafe fn size_of(n: u64) -> u64 {
-    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, T0 => 65536, PERF => 1 << 20, BIG => BIGSZ, _ => 0 }
+    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, HUGE => 1u64 << 41, T0 => 65536, PERF => 1 << 20, BIG => BIGSZ, _ => 0 }
 }
-fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
+fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN | HUGE => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
 unsafe fn attr4(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 8, size_of(n)); p64(b, 16, (size_of(n) + 511) / 512);
     p32(b, 60, mode_of(n)); p32(b, 64, if n == 1 { 2 } else { 1 }); p32(b, 80, 4096);
@@ -53,6 +54,7 @@ unsafe fn content(n: u64, off: u64, dst: &mut [u8]) {
         let i = off + k as u64;
         *d = match n {
             BIN => BINBUF[i as usize],
+            HUGE => if (i as usize) < BINLEN { BINBUF[i as usize] } else { 0 },
             FA => if i >= PUNCH.0 && i < PUNCH.1 { 0 } else { pat(i) },
             WB => WBBUF[i as usize],
             APP => APPBUF[i as usize],
@@ -94,6 +96,8 @@ unsafe fn ctl(fd: i32, cmd: &[u8]) {
     let mut i = 1usize;
     match cmd[0] {
         b'M' => GEN ^= 0x40,
+        b'F' => FAILW = true,
+        b'f' => FAILW = false,
         c => {
             let (n, off, len) = (num_at(cmd, &mut i), num_at(cmd, &mut i), num_at(cmd, &mut i));
             let mut h = [0u8; 24];
@@ -162,6 +166,7 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
             16 => {
                 let (off, sz, wf) = (u64at(body, 8), u32at(body, 16) as usize, u32at(body, 20));
                 let data = &body[40..40 + sz];
+                if FAILW && node == WB { err = -5; p32(&mut out[16..], 0, 0); blen = 0; p32(out, 0, 16); p32(out, 4, err as u32); p64(out, 8, uniq); write(fd, out.as_ptr(), 16); continue; }
                 if node == CTL { ctl(fd, data); } else if node == BIG { if off + sz as u64 > BIGSZ { BIGSZ = off + sz as u64; } } else {
                     D4[WRITES] += 1; D4[WUID] = uid; if wf & 1 != 0 { D4[WCACHE] += 1; }
                     let (buf, sizep): (&mut [u8], &mut u64) = if node == WB { (&mut WBBUF[..], &mut WBSZ) } else { (&mut APPBUF[..], &mut APPSZ) };
@@ -255,7 +260,7 @@ pub unsafe fn exec_child_main(argc: i32, argv: *const *const u8) -> Option<i32> 
 /// fuse1 (legacy path walker) vs fuse2 (fscore) in the same boot: open+read+close and a 1 MiB sequential read.
 unsafe fn perf4() {
     const MP: &[u8] = b"/tmp/fusemnt4p";
-    for legacy in [true, false] {
+    for rd in 0..4 { let legacy = rd % 2 == 0;
         let Some(pp) = mount4x(MP, false, 2, legacy) else { continue };
         let mut buf = [0u8; 4096];
         let t0 = now_ns();
@@ -421,6 +426,11 @@ pub unsafe fn phase4() {
         let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
         verdict(b"fuse4_noexec_mount_eacces", (st >> 8) & 0xff == 55);
     }
+    // mmap(PROT_EXEC) of a file on a noexec mount is EPERM (Linux), private or shared.
+    { let f = open_in(MB, b"nokeep", O_RDONLY);
+      let p = mmap(core::ptr::null_mut(), 4096, 5, 2, f, 0);
+      verdict(b"fuse4_mmap_exec_noexec_eperm", f >= 0 && p as isize == -1 && get_errno() == 1);
+      if f >= 0 { close(f); } }
     // Writes land in the page cache: size and mtime are the kernel's at once, the daemon sees nothing until fsync.
     let w = as_user(1000, || {
         let f = open_in(MB, b"wb", O_RDWR);
@@ -481,8 +491,32 @@ pub unsafe fn phase4() {
       let r = if f >= 0 { syscall1(nr4::FSYNC, f as usize) } else { -1 };
       if f >= 0 { close(f); }
       verdict(b"fuse4_writeback_big_file_no_enomem", ok && r == 0); }
+    // close(2) reports the writeback error (Linux fuse_flush).
+    { let f = open_in(MB, b"wb", O_RDWR);
+      let d = [b'Y'; 100];
+      let w = if f >= 0 { syscall4(nr4::PWRITE64, f as usize, d.as_ptr() as usize, 100, 0) } else { -1 };
+      let armed = ctl4(MB, b"F");
+      let r = if f >= 0 { close(f) } else { 0 };
+      let e = get_errno();
+      ctl4(MB, b"f");
+      verdict(b"fuse4_close_reports_writeback_error", w == 100 && armed && r < 0 && e == 5);
+      let f = open_in(MB, b"wb", O_RDWR);
+      let r2 = if f >= 0 { syscall1(nr4::FSYNC, f as usize) } else { -1 };
+      if f >= 0 { close(f); }
+      // Linux semantics: the failed page is clean with the error reported once (to the close), not forever.
+      verdict(b"fuse4_close_error_reported_once", r2 == 0); }
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
+    // A daemon claiming a 2 TiB executable must not take the exec down with an allocation abort.
+    if BINLEN > 0 { if let Some(pc) = mount4(MA, false, 2) {
+        let mut bp = [0u8; 80]; pth(&mut bp, MA, b"huge");
+        let pid = fork();
+        if pid == 0 { let a: [*const u8; 2] = [bp.as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()]; let r = execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(if r < 0 { 55 } else { 56 }); }
+        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+        verdict(b"fuse4_huge_size_exec_capped", (st >> 8) & 0xff == 55);
+        kill_child(pc);
+        umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
+    } }
     perf4();
     let _ = syscall3;
 }

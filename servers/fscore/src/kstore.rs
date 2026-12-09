@@ -21,6 +21,7 @@ impl PageStore for KStore {
     fn unpin(&self, frames: &[usize]) { pc::unpin(frames) }
     fn page_ptr(&self, phys: usize) -> *mut u8 { mm::phys_to_virt(phys) as *mut u8 }
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { pc::ra_window(key, pg, req, max) }
+    fn ra_window_read(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { pc::ra_window_read(key, pg, req, max) }
     fn make_room(&self, n: usize, over_cap_ok: bool) -> bool { pc::make_room(n, over_cap_ok) }
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)> { pc::begin_fill(key, pg, want) }
     fn alloc_run(&self, n: usize) -> (usize, usize) {

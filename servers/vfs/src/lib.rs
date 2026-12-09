@@ -2899,7 +2899,15 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { tmpfs_flags_of(path) as u64 }
 /// (EPERM) when it lives on a noexec tmpfs mount. Nameless/ephemeral inodes
 /// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
 pub fn fd_on_noexec_mount(pid: u32, fd: usize) -> bool {
-    let Some(idx) = tmpfile_owner_of(pid, fd) else { return false };
+    let Some(idx) = tmpfile_owner_of(pid, fd) else {
+        // A FUSE mount mounted MS_NOEXEC: match the fd's path against the recorded mount points.
+        if NOEXEC_MOUNTS.lock().is_empty() { return false; }
+        let mut b = [0u8; 128];
+        return match block::fd_path_kernel(pid, fd, &mut b) {
+            Some(n) if b[0] == b'/' => { let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n); path_on_noexec_mount(&b[..n]) }
+            _ => false,
+        };
+    };
     let tmp = TMP_FILES.lock();
     let e = &tmp[idx];
     if e.ephemeral() || e.unlinked() { return false; }
@@ -11987,7 +11995,10 @@ fn handle_close(pid: u32, fd: usize) -> Message {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                let _ = call_port(port, proxy);
+                // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
+                let r = call_port(port, proxy);
+                let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap());
+                if v < 0 && v > -4096 && v != -9 { return err_reply(v as i32); }
             }
         }
         VnodeKind::TmpFile { idx, ofd, .. } => { tmp_ofd_put(ofd); tmp_release_ephemeral(idx) }
