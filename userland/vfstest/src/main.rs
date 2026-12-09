@@ -1002,6 +1002,12 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fsctx_reconfigure() { failures += 1; }
     if !test_fsctx_perm() { failures += 1; }
     if !test_fsctx_ns0() { failures += 1; }
+    if !test_fsctx_kstage_gone() { failures += 1; }
+    if !test_fsctx_log_ring() { failures += 1; }
+    if !test_fsctx_comma() { failures += 1; }
+    if !test_fsctx_chroot_target() { failures += 1; }
+    if !test_fsctx_double_attach() { failures += 1; }
+    if !test_fsctx_fd_pinned() { failures += 1; }
 
     // The xattr/ACL cases leave their files behind (on tmpfs too); on the
     // persistent /home volume they would pile up, so remove them, then the
@@ -2586,6 +2592,135 @@ unsafe fn test_fsctx_ns0() -> bool {
     ok = ok && p >= 0 && fsx_flag(p, b"ro\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == FSX_NEG_EROFS;
     ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == 0;
     let _ = syscall2(166, b"/mnt/vt_fs0\0".as_ptr() as usize, 0);
+    report(name, ok)
+}
+
+// ── mount API hardening (lane mountapi2) ──
+#[cfg(target_arch = "aarch64")] const SYS_READLINKAT_RAW: usize = 78;
+#[cfg(target_arch = "x86_64")]  const SYS_READLINKAT_RAW: usize = 267;
+const FSX_KSTAGE_BASE: usize = 0xffff_f000_0000_0000;
+unsafe fn fsx_probe_kptr(p: usize) -> bool {
+    let mut b = [0u8; 64];
+    let r = syscall4(SYS_READLINKAT_RAW, AT_FDCWD as usize, p, b.as_mut_ptr() as usize, 64) as isize;
+    open(p as *const u8, O_RDONLY, 0) == -1 && get_errno() == 14 && r == -14
+}
+/// The old staging heuristic (pointers at or above 0xffff_f000_0000_0000 resolved from a
+/// global table) is gone: those are always EFAULT, even while another process is mid-move_mount.
+unsafe fn fsx_kstage_body() -> bool {
+    mkdir(b"/mnt/vt_fsk\0".as_ptr(), 0o755);
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 {
+        for _ in 0..150 {
+            let fd = fsx_open(b"tmpfs\0");
+            if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { exit(2); }
+            let m = fsx_mount(fd, 0);
+            if m < 0 || fsx_attach(m, b"/mnt/vt_fsk\0") != 0 { exit(3); }
+            let _ = syscall2(166, b"/mnt/vt_fsk\0".as_ptr() as usize, 0);
+            close(m as i32); close(fd as i32);
+        }
+        exit(0);
+    }
+    let mut ok = true;
+    for n in 1..400usize { ok = ok && fsx_probe_kptr(FSX_KSTAGE_BASE + (n << 12)); }
+    ok = ok && fsx_probe_kptr(0xffff_f000_0000_1000);
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    ok && status == 0
+}
+unsafe fn test_fsctx_kstage_gone() -> bool { fsx_in_ns(b"fsctx_kstage_gone\0", fsx_kstage_body) }
+
+/// The context log is a ring of at most 8 messages.
+unsafe fn test_fsctx_log_ring() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return report(b"fsctx_log_ring\0", false); }
+    let mut ok = true;
+    for _ in 0..1000 { ok = ok && fsx_str(fd, b"bogus\0", b"1\0") == FSX_NEG_EINVAL; }
+    let mut b = [0u8; 256];
+    let mut n = 0;
+    while fsx_log(fd, &mut b) > 0 && n < 2000 { n += 1; }
+    close(fd as i32);
+    report(b"fsctx_log_ring\0", ok && n >= 1 && n <= 8)
+}
+
+/// A comma in a string value would re-serialise into an extra option: EINVAL.
+unsafe fn test_fsctx_comma() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return report(b"fsctx_comma\0", false); }
+    let ok = fsx_str(fd, b"size\0", b"1m,mode=777\0") == FSX_NEG_EINVAL
+        && fsx_str(fd, b"size\0", b"1m\0") == 0;
+    close(fd as i32);
+    report(b"fsctx_comma\0", ok)
+}
+
+/// move_mount of an fsmount fd from inside a chroot lands in the chroot (no prefix doubling).
+unsafe fn fsx_chroot_body() -> bool {
+    mkdir(b"/mnt/vt_fsch\0".as_ptr(), 0o755);
+    mkdir(b"/mnt/vt_fsch/inner\0".as_ptr(), 0o755);
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 {
+        if raw_chroot(b"/mnt/vt_fsch\0".as_ptr()) != 0 { exit(2); }
+        let fd = fsx_open(b"tmpfs\0");
+        if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { exit(3); }
+        let m = fsx_mount(fd, 0);
+        if m < 0 || fsx_attach(m, b"/inner\0") != 0 { exit(4); }
+        exit(0);
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    let ok = status == 0 && buf_b_contains(n, b" /mnt/vt_fsch/inner ") && !buf_b_contains(n, b"/mnt/vt_fsch/mnt/vt_fsch");
+    let _ = syscall2(166, b"/mnt/vt_fsch/inner\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_chroot_target() -> bool { fsx_in_ns(b"fsctx_chroot_target\0", fsx_chroot_body) }
+
+/// Two processes move_mount the same fsmount fd: exactly one mount happens.
+unsafe fn fsx_double_body() -> bool {
+    mkdir(b"/mnt/vt_fsd\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0);
+    if m < 0 { return false; }
+    let mut pids = [0i32; 2];
+    for i in 0..2 {
+        let pid = fork();
+        if pid < 0 { return false; }
+        if pid == 0 { exit(if fsx_attach(m, b"/mnt/vt_fsd\0") == 0 { 0 } else { 1 }); }
+        pids[i] = pid;
+    }
+    let mut okc = 0;
+    for i in 0..2 {
+        let mut status = 0i32;
+        wait4(pids[i], &mut status as *mut i32, 0, core::ptr::null_mut());
+        if status == 0 { okc += 1; }
+    }
+    let _ = syscall2(166, b"/mnt/vt_fsd\0".as_ptr() as usize, 0);
+    okc == 1
+}
+unsafe fn test_fsctx_double_attach() -> bool { fsx_in_ns(b"fsctx_double_attach\0", fsx_double_body) }
+
+/// FSCONFIG_SET_FD takes the file at fsconfig time: closing the number and reusing it for
+/// another file changes nothing (a /dev/null there is not a /dev/fuse: that would be EBADF).
+unsafe fn test_fsctx_fd_pinned() -> bool {
+    let name = b"fsctx_fd_pinned\0";
+    mkdir(b"/mnt/vt_fsp\0".as_ptr(), 0o755);
+    let a = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if a < 0 { return report(name, true); } // no fuse device in this build
+    let fd = fsx_open(b"fuse\0");
+    if fd < 0 { close(a); return report(name, false); }
+    let mut ok = fsx_str(fd, b"source\0", b"vt\0") == 0
+        && syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, a as usize) as isize == 0;
+    ok = ok && fsx_cmd(fd, FSC_CREATE) == 0;
+    close(a);
+    let z = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    ok = ok && z == a; // lowest free number: the same one
+    let m = fsx_mount(fd, 0);
+    let r = if m >= 0 { fsx_attach(m, b"/mnt/vt_fsp\0") } else { m };
+    if r == 0 { let _ = syscall2(166, b"/mnt/vt_fsp\0".as_ptr() as usize, 0); }
+    // The original (now closed) connection is what the mount sees: not EBADF.
+    ok = ok && r != -9;
     report(name, ok)
 }
 

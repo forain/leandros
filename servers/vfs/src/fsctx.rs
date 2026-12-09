@@ -16,11 +16,19 @@ pub enum Phase {
     Mount,
     /// fspick: reconfigure an existing mount.
     Reconfig,
-    /// CMD_CREATE failed, or the context was consumed by fsmount: only the log can be read.
+    /// CMD_CREATE failed: only the log can be read.
     Failed,
+    /// The context was consumed by fsmount (a second fsmount is EBUSY).
+    Consumed,
+    /// An fsmount descriptor while a move_mount is attaching it (one attacher at a time).
+    Attaching,
     /// An fsmount descriptor after move_mount attached it.
     Attached,
 }
+
+/// Who opened the context: credentials, user namespace and mount namespace at fsopen/fspick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owner { pub uid: u32, pub userns: u16, pub mntns: u16 }
 
 pub struct Ctx {
     pub cx: FsContext,
@@ -33,19 +41,24 @@ pub struct Ctx {
     /// fsmount: MS_* flag word (ro/nosuid/nodev/noexec/atime bits).
     pub mflags: usize,
     pub refs: u32,
+    pub owner: Owner,
+    /// FSCONFIG_SET_FD: the file object itself, taken at fsconfig time (key, node).
+    pub pins: Vec<(alloc::string::String, crate::VnodeKind)>,
 }
 
 static CTX: Mutex<BTreeMap<u32, Ctx>> = Mutex::new(BTreeMap::new());
 static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-const MAX_CTX: usize = 256;
+const MAX_CTX: usize = 1024;
+/// Contexts one user may hold at once.
+const MAX_CTX_PER_USER: usize = 64;
 
 /// Register a context with one reference (the caller's, moved into the fd).
-pub fn create(ty: &'static TypeEntry, name: &[u8], phase: Phase, target: Vec<u8>) -> Result<u32, i32> {
+pub fn create(ty: &'static TypeEntry, name: &[u8], phase: Phase, target: Vec<u8>, owner: Owner) -> Result<u32, i32> {
     let mut t = CTX.lock();
-    if t.len() >= MAX_CTX { return Err(-24); }
+    if t.len() >= MAX_CTX || t.values().filter(|c| c.owner.uid == owner.uid).count() >= MAX_CTX_PER_USER { return Err(-24); }
     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let cx = FsContext::new(core::str::from_utf8(name).unwrap_or(ty.name));
-    t.insert(id, Ctx { cx, ty, name: name.to_vec(), phase, target, mflags: 0, refs: 1 });
+    t.insert(id, Ctx { cx, ty, name: name.to_vec(), phase, target, mflags: 0, refs: 1, owner, pins: Vec::new() });
     Ok(id)
 }
 pub fn get(id: u32) { if let Some(c) = CTX.lock().get_mut(&id) { c.refs += 1; } }

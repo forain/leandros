@@ -158,10 +158,20 @@ fn parse_size(s: &str) -> Option<u64> {
     parse_u64(d)?.checked_mul(m)
 }
 
+/// Messages kept per context, and the length cap of one.
+pub const LOG_MAX: usize = 8;
+pub const LOG_MSG_MAX: usize = 256;
+
 impl FsContext {
     pub fn new(fstype: &str) -> FsContext { FsContext { fstype: fstype.to_string(), ..FsContext::default() } }
 
-    fn logline(&mut self, c: char, msg: &str) { self.log.push(alloc::format!("{} {}: {}\n", c, self.fstype, msg)); }
+    /// The log is a ring of `LOG_MAX` messages (oldest dropped), each at most `LOG_MSG_MAX` bytes.
+    fn logline(&mut self, c: char, msg: &str) {
+        let mut end = msg.len().min(LOG_MSG_MAX);
+        while !msg.is_char_boundary(end) { end -= 1; }
+        if self.log.len() >= LOG_MAX { self.log.remove(0); }
+        self.log.push(alloc::format!("{} {}: {}\n", c, self.fstype, &msg[..end]));
+    }
     pub fn log_error(&mut self, msg: &str) { self.logline('e', msg) }
     pub fn log_warn(&mut self, msg: &str) { self.logline('w', msg) }
     pub fn log_info(&mut self, msg: &str) { self.logline('i', msg) }
@@ -213,6 +223,9 @@ impl FsContext {
             None => { self.log_error(&alloc::format!("Unknown parameter '{}'", key)); return Err(EINVAL); }
             Some(q) => q,
         };
+        // Values are re-joined with ',' into the option string handed to the mount code: a
+        // comma in one would smuggle in further options.
+        if val.contains(',') { self.log_error(&alloc::format!("Invalid character in value of '{}' parameter", key)); return Err(EINVAL); }
         let bad = |c: &mut FsContext, why: &str| { c.log_error(&alloc::format!("{} for '{}' parameter", why, key)); Err(EINVAL) };
         match q.kind {
             Flag => return self.log_flag_value(key),
@@ -241,6 +254,7 @@ impl FsContext {
     }
     /// FSCONFIG_SET_FD / SET_PATH: `val` is the rendered fd number or path.
     pub fn set_fd_or_path(&mut self, table: &'static [FsParam], key: &str, val: &str, is_fd: bool) -> R<()> {
+        if val.contains(',') { self.log_error(&alloc::format!("Invalid character in value of '{}' parameter", key)); return Err(EINVAL); }
         match self.find(table, key) {
             Some(q) if (is_fd && q.kind == Fd) || (!is_fd && q.kind == Path) => { self.set_raw(key, Some(val.to_string())); Ok(()) }
             Some(q) if is_fd && q.kind == U64 => self.set_string(table, key, val),
