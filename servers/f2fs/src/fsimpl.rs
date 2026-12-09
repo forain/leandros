@@ -1,0 +1,775 @@
+//! `F2fsFs`: the f2fs volume as an `fscore` filesystem (lane f2fs1). With the knob on
+//! (`fscore.fs=f2fs` / mount option `fscore=1`) the mount's requests go through
+//! `fscore::serve::Serve` instead of the path walker in `lib.rs`; this file maps trait calls onto
+//! the existing inode-level code. Permission checks are `Serve`'s (the trait never re-checks);
+//! what stays here are the f2fs-specific gates (chattr +i/+a, EOVERFLOW, orphans).
+//!
+//! The file handle (`Fh`) of an open file IS the mount-local open-file slot of `MountState`, so
+//! every slot-keyed routine (page cache read, `write_at`, `dio_*`, `fsync_port`, `handle_close`,
+//! `handle_fallocate`, ioctls) is reused unchanged.
+use super::*;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use fscore::{
+    sa, Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags,
+    RenameFlags, SetAttr, StatFs, WritePolicy, XattrNs, R, TTL_FOREVER,
+};
+
+type E = Errno;
+const X_EPERM: E = fscore::EPERM;
+const X_ENOENT: E = fscore::ENOENT;
+const X_EIO: E = fscore::EIO;
+const X_EBADF: E = fscore::EBADF;
+const X_EEXIST: E = fscore::EEXIST;
+const X_ENOTDIR: E = fscore::ENOTDIR;
+const X_EISDIR: E = fscore::EISDIR;
+const X_EINVAL: E = fscore::EINVAL;
+const X_ENOSPC: E = fscore::ENOSPC;
+const X_EROFS: E = fscore::EROFS;
+const X_ESTALE: E = fscore::ESTALE;
+const X_ENOTEMPTY: E = fscore::ENOTEMPTY;
+const X_ENODATA: E = fscore::ENODATA;
+const X_EOPNOTSUPP: E = fscore::EOPNOTSUPP;
+const X_ENAMETOOLONG: E = fscore::ENAMETOOLONG;
+const X_EOVERFLOW: E = fscore::EOVERFLOW;
+
+/// Per-mount switch: Serve registered for this port (any mount at all, for the cheap first test).
+pub(crate) static SERVE_ANY: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
+pub(crate) struct F2fsFs {
+    port: u32,
+    ro: bool,
+}
+
+impl F2fsFs {
+    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro } }
+
+    /// A read-only request: the mount lock, no write-back policy.
+    fn rd<T>(&self, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
+        with_mount(self.port, |ms| f(ms)).unwrap_or(Err(X_EIO))
+    }
+
+    /// A request that may dirty the volume: caller credentials published, EROFS on a read-only mount,
+    /// then the write-back policy (`dispatch_locked`'s).
+    fn wr<T>(&self, pid: u32, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
+        run_mutating(self.port, |ms| {
+            ms.cred = vfs_server::cred_of(pid);
+            ms.req_ino = 0;
+            if ms.read_only { return Err(X_EROFS); }
+            f(ms)
+        }).unwrap_or(Err(X_EIO))
+    }
+}
+
+fn i32_of(i: Ino) -> R<u32> { if i.0 == 0 || i.0 > u32::MAX as u64 { Err(X_ESTALE) } else { Ok(i.0 as u32) } }
+/// An old-style negative errno.
+fn eneg(e: i32) -> E { Errno(-e) }
+/// Decode an old-style reply `Message` (negative = -errno).
+fn mret(m: &Message) -> R<u64> {
+    let v = arg(m, 0) as i64;
+    if v < 0 { Err(Errno((-v) as i32)) } else { Ok(v as u64) }
+}
+
+fn ns_of(t: (i64, i64)) -> i64 { t.0.saturating_mul(1_000_000_000).saturating_add(t.1) }
+
+fn dt_of_mode(mode: u16) -> u8 {
+    match mode & S_IFMT {
+        S_IFDIR => DT_DIR, S_IFLNK => DT_LNK, S_IFCHR => 2, S_IFBLK => 6, S_IFIFO => 1, S_IFSOCK => 12, _ => DT_REG,
+    }
+}
+fn kind_of_dt(dt: u8) -> DirKind {
+    match dt {
+        1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg,
+        10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown,
+    }
+}
+
+fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
+    let a = nat_lookup(ms, ino);
+    if a == 0 { return Err(X_ESTALE); }
+    let b = ms.cache.read(ms.dev, a as u64);
+    let mode = inode_mode(b);
+    let (at, mt, ct) = inode_times(b);
+    let fmt = mode & S_IFMT;
+    let rdev = if fmt == S_IFCHR || fmt == S_IFBLK { inode_get_rdev(b) as u64 } else { 0 };
+    Ok(Attr {
+        mode: mode as u32, nlink: inode_links(b), uid: inode_uid(b), gid: inode_gid(b), rdev,
+        size: inode_size(b), blocks: inode_stat_blocks(b), blksize: BLOCK_SIZE as u32,
+        atime_ns: ns_of(at), mtime_ns: ns_of(mt), ctime_ns: ns_of(ct), btime_ns: ns_of(ct),
+        attributes: 0, gen: r32(b, 68),
+    })
+}
+
+fn entry_of(ms: &mut MountState, ino: u32) -> R<Entry> {
+    let attr = attr_of(ms, ino)?;
+    Ok(Entry { ino: Ino(ino as u64), gen: Gen(attr.gen), attr, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
+}
+
+fn is_dir_ino(ms: &mut MountState, ino: u32) -> bool {
+    let a = nat_lookup(ms, ino);
+    a != 0 && inode_is_dir(ms.cache.read(ms.dev, a as u64))
+}
+
+/// Drop one name of `ino` (blocks reclaimed with the last name unless open; Linux orphan semantics).
+fn drop_name(ms: &mut MountState, ino: u32, iblkaddr: u32) {
+    let links = { let iblk = ms.cache.read(ms.dev, iblkaddr as u64); inode_links(iblk) };
+    if links > 1 {
+        let iblk = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        w32(iblk, INO_LINKS, links - 1);
+        nat_update(ms, ino, iblkaddr);
+    } else if ino_is_open(ms, ino) {
+        let iblk = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        w32(iblk, INO_LINKS, 0);
+        nat_update(ms, ino, iblkaddr);
+        mm::pagecache::set_orphan(page_cache_key(ms.port, ino));
+        if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+    } else {
+        free_inode_data_and_nodes(ms, ino);
+        free_block(ms, iblkaddr);
+        durable::node_freed(ms, ino);
+    }
+}
+
+/// Entry creation shared by create/mkdir/mknod/symlink. Returns the new inode.
+fn mk_node(ms: &mut MountState, parent: u32, name: &[u8], node: &NewNode<'_>, mode: u32) -> R<u32> {
+    if name.is_empty() { return Err(X_EEXIST); }
+    if name.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
+    if !is_dir_ino(ms, parent) { return Err(X_ENOTDIR); }
+    if dir_lookup(ms, parent, name) != 0 { return Err(X_EEXIST); }
+    if iflags_of(ms, parent) & FS_IMMUTABLE_FL != 0 { return Err(X_EPERM); }
+    let cred = ms.cred;
+    if !cred.owner_mapped() { return Err(X_EOVERFLOW); }
+    let (m, um) = xattr::unpack_create_mode(mode as u64);
+    let (fmt, dt, is_dir, acls) = match node {
+        NewNode::Reg => (S_IFREG, DT_REG, false, true),
+        NewNode::Dir => (S_IFDIR, DT_DIR, true, true),
+        NewNode::Symlink(_) => (S_IFLNK, DT_LNK, false, false),
+        NewNode::Chr(_) | NewNode::Whiteout => (S_IFCHR, 2, false, true),
+        NewNode::Blk(_) => (S_IFBLK, 6, false, true),
+        NewNode::Fifo => (S_IFIFO, 1, false, true),
+        NewNode::Sock => (S_IFSOCK, 12, false, true),
+        NewNode::Tmpfile => return Err(X_EOPNOTSUPP),
+    };
+    let target: Option<Vec<u8>> = match node {
+        NewNode::Symlink(t) => {
+            if t.is_empty() { return Err(X_ENOENT); }
+            if t.len() > LINK_MAX { return Err(X_ENAMETOOLONG); }
+            Some(t.to_vec())
+        }
+        _ => None,
+    };
+    let created = inherit_create_mode(ms, parent, m, um, is_dir);
+    let imode = if acls { fmt | (created.mode & 0o7777) } else { S_IFLNK | 0o777 };
+    let (imode, igid) = sgid_create(ms, parent, imode, &cred);
+    let (new_ino, _) = create_inode(ms, imode, cred.euid, igid, parent, name).ok_or(X_ENOSPC)?;
+    match node {
+        NewNode::Chr(d) | NewNode::Blk(d) => {
+            let (major, minor) = vfs_server::dev_major_minor(*d);
+            let a = nat_lookup(ms, new_ino);
+            let b = ms.cache.get_mut(ms.dev, a as u64);
+            inode_set_rdev(b, major, minor);
+        }
+        _ => {}
+    }
+    if let Some(t) = &target {
+        if write_file_data(ms, new_ino, 0, t.as_ptr(), t.len()) != t.len() {
+            discard_new_inode(ms, new_ino);
+            return Err(X_ENOSPC);
+        }
+    }
+    if acls { store_inherited_acls(ms, new_ino, parent, &created); }
+    if !dir_add_entry(ms, parent, name, new_ino, dt) {
+        discard_new_inode(ms, new_ino);
+        return Err(X_ENOSPC);
+    }
+    if is_dir {
+        dir_add_entry(ms, new_ino, b".", new_ino, DT_DIR);
+        dir_add_entry(ms, new_ino, b"..", parent, DT_DIR);
+        let a = nat_lookup(ms, new_ino);
+        let b = ms.cache.get_mut(ms.dev, a as u64);
+        w32(b, INO_LINKS, 2);
+        dir_links_adj(ms, parent, 1);
+    }
+    namespace_changed(ms);
+    Ok(new_ino)
+}
+
+fn unlink_core(ms: &mut MountState, parent: u32, name: &[u8], rmdir: bool) -> R<()> {
+    let ino = dir_lookup(ms, parent, name);
+    if ino == 0 { return Err(X_ENOENT); }
+    let iblkaddr = nat_lookup(ms, ino);
+    let isd = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_is_dir(b) };
+    if rmdir && !isd { return Err(X_ENOTDIR); }
+    if !rmdir && isd { return Err(X_EISDIR); }
+    // Linux may_delete: an immutable directory, an append-only directory and an immutable/append-only victim.
+    if iflags_of(ms, parent) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(X_EPERM); }
+    check_not_frozen(ms, ino).map_err(eneg)?;
+    if rmdir && !dir_is_empty(ms, ino) { return Err(X_ENOTEMPTY); }
+    if !dir_remove_entry(ms, parent, name) { return Err(X_ENOENT); }
+    durable::ns_note(ms, ino, false);
+    if rmdir {
+        dir_links_adj(ms, parent, -1);
+        if !ino_is_open(ms, ino) {
+            free_inode_data_and_nodes(ms, ino);
+            free_block(ms, iblkaddr);
+            durable::node_freed(ms, ino);
+        } else {
+            let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+            w32(b, INO_LINKS, 0);
+            if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+        }
+    } else {
+        drop_name(ms, ino, iblkaddr);
+    }
+    namespace_changed(ms);
+    Ok(())
+}
+
+fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R<()> {
+    if nn.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
+    let ino = dir_lookup(ms, op, on);
+    if ino == 0 { return Err(X_ENOENT); }
+    let iblkaddr = nat_lookup(ms, ino);
+    let is_dir = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_is_dir(b) };
+    if iflags_of(ms, op) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(X_EPERM); }
+    check_not_frozen(ms, ino).map_err(eneg)?;
+    if iflags_of(ms, np) & FS_IMMUTABLE_FL != 0 { return Err(X_EPERM); }
+    let dst_ino = dir_lookup(ms, np, nn);
+    if dst_ino != 0 {
+        if dst_ino == ino { return Ok(()); }
+        if iflags_of(ms, np) & FS_APPEND_FL != 0 { return Err(X_EPERM); }
+        check_not_frozen(ms, dst_ino).map_err(eneg)?;
+        let dia = nat_lookup(ms, dst_ino);
+        let dd = { let b = ms.cache.read(ms.dev, dia as u64); inode_is_dir(b) };
+        if is_dir && !dd { return Err(X_ENOTDIR); }
+        if !is_dir && dd { return Err(X_EISDIR); }
+        if dd && !dir_is_empty(ms, dst_ino) { return Err(X_ENOTEMPTY); }
+        if !dir_remove_entry(ms, np, nn) { return Err(X_ENOENT); }
+        durable::ns_note(ms, dst_ino, false);
+        if dd {
+            dir_links_adj(ms, np, -1);
+            if !ino_is_open(ms, dst_ino) {
+                free_inode_data_and_nodes(ms, dst_ino);
+                free_block(ms, dia);
+                durable::node_freed(ms, dst_ino);
+            }
+        } else {
+            drop_name(ms, dst_ino, dia);
+        }
+    }
+    let ftype = { let m = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_mode(b) }; dt_of_mode(m) };
+    if !dir_add_entry(ms, np, nn, ino, ftype) { return Err(X_ENOSPC); }
+    dir_remove_entry(ms, op, on);
+    {
+        let a = nat_lookup(ms, ino);
+        if a != 0 {
+            let b = ms.cache.get_mut(ms.dev, a as u64);
+            let nl = nn.len().min(255);
+            w32(b, 84, np);
+            w32(b, INO_NAMELEN, nl as u32);
+            b[INO_NAME..INO_NAME + 255].fill(0);
+            b[INO_NAME..INO_NAME + nl].copy_from_slice(&nn[..nl]);
+        }
+    }
+    if is_dir && np != op {
+        dir_remove_entry(ms, ino, b"..");
+        dir_add_entry(ms, ino, b"..", np, DT_DIR);
+        dir_links_adj(ms, op, -1);
+        dir_links_adj(ms, np, 1);
+    }
+    durable::ns_note(ms, ino, false);
+    namespace_changed(ms);
+    Ok(())
+}
+
+/// ftruncate/O_TRUNC/truncate(2) core by inode (the descriptor checks are `Serve`'s).
+fn truncate_ino(ms: &mut MountState, ino: u32, length: u64) -> R<()> {
+    if is_dir_ino(ms, ino) { return Err(X_EISDIR); }
+    check_not_frozen(ms, ino).map_err(eneg)?;
+    kill_setid(ms, ino);
+    let iblkaddr = nat_lookup(ms, ino);
+    if iblkaddr == 0 { return Err(X_ESTALE); }
+    let old_size = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(b) };
+    if length < old_size {
+        truncate_to(ms, ino, length);
+        let iblkaddr = nat_lookup(ms, ino);
+        let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        inode_touch_mtime(b);
+        nat_update(ms, ino, iblkaddr);
+    } else {
+        let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        w64(b, INO_SIZE, length);
+        inode_touch_mtime(b);
+        nat_update(ms, ino, iblkaddr);
+        if !ms.cache.poisoned() {
+            let key = page_cache_key(ms.port, ino);
+            mm::pagecache::extend(key, old_size, length);
+            mm::pagecache::note_size(key, length);
+        }
+    }
+    maybe_flush(ms);
+    Ok(())
+}
+
+/// The (idx, suffix) of a trait xattr name.
+fn xname<'a>(ns: XattrNs, name: &'a [u8]) -> R<(u8, &'a [u8])> {
+    Ok(match ns {
+        XattrNs::User => (xattr::IDX_USER, name),
+        XattrNs::Trusted => (xattr::IDX_TRUSTED, name),
+        XattrNs::Security => (xattr::IDX_SECURITY, name),
+        XattrNs::System => match name {
+            b"posix_acl_access" => (xattr::IDX_ACL_ACCESS, &b""[..]),
+            b"posix_acl_default" => (xattr::IDX_ACL_DEFAULT, &b""[..]),
+            _ => return Err(X_EOPNOTSUPP),
+        },
+    })
+}
+
+impl fscore::SuperOps for F2fsFs {
+    fn info(&self) -> FsInfo {
+        let mut f = FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT;
+        if self.ro { f |= FsFeatures::RDONLY; }
+        FsInfo {
+            magic: vfs_server::F2FS_MAGIC as u32, name: "f2fs", features: FsFeatures(f),
+            wpolicy: WritePolicy::Through, blksize: BLOCK_SIZE as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
+        }
+    }
+    fn root(&self) -> Ino { with_mount(self.port, |ms| ms.sb.root_ino).map(|i| Ino(i as u64)).unwrap_or(Ino(0)) }
+    fn statfs(&self) -> R<StatFs> {
+        self.rd(|ms| {
+            let bps = ms.sb.blocks_per_seg as u64;
+            let user_blocks = (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64) * bps;
+            let total = ms.sb.block_count.saturating_sub(ms.sb.segment0_blkaddr as u64);
+            let total = if total == 0 { (ms.sb.seg_cnt_main as u64 * bps).max(1) } else { total };
+            let free = user_blocks.saturating_sub(ms.valid_blocks);
+            let nodes = (ms.sb.seg_cnt_nat as u64 / 2) * bps * NAT_ENTRY_PER_BLK as u64;
+            Ok(StatFs {
+                magic: vfs_server::F2FS_MAGIC as u32, bsize: BLOCK_SIZE as u32, blocks: total, bfree: free, bavail: free,
+                files: nodes, ffree: nodes.min(free), namelen: 255, frsize: BLOCK_SIZE as u32, flags: 0,
+            })
+        })
+    }
+    fn sync_fs(&self, _wait: bool) -> R<()> {
+        pc_flush_dirty(Some(self.port), true);
+        mret(&fsync_port(self.port, sched::current_pid(), 0, FSYNC_KIND_SYNC)).map(|_| ())
+    }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
+        let i = i32_of(ino)?;
+        self.rd(|ms| {
+            let a = attr_of(ms, i)?;
+            if a.gen != gen.0 || a.nlink == 0 { return Err(X_ESTALE); }
+            Ok(a)
+        })
+    }
+    fn trait_mutations(&self) -> bool { true }
+
+    /// Messages `Serve` does not route to the traits (ioctls, FS_IOC_*, INO_PATH, ...): the old handlers,
+    /// with descriptor ids translated to open-file slots.
+    fn legacy(&self, m: &Message, cx: &Cx) -> Option<Message> {
+        let mut m2 = m.clone();
+        if m.tag == VFS_IOCTL {
+            let sv = fscore::serve::get(self.port)?;
+            let (_, _, fh, ..) = sv.file_info(arg(m, 0))?;
+            m2.data[0..8].copy_from_slice(&fh.0.to_le_bytes());
+        }
+        dispatch_locked(&m2, cx.pid, self.port)
+    }
+}
+
+impl fscore::InodeOps for F2fsFs {
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let d = i32_of(dir)?;
+        self.rd(|ms| {
+            if nat_lookup(ms, d) == 0 { return Err(X_ESTALE); }
+            if !is_dir_ino(ms, d) { return Err(X_ENOTDIR); }
+            let c = dir_lookup(ms, d, name);
+            if c == 0 { return Err(X_ENOENT); }
+            entry_of(ms, c)
+        })
+    }
+    fn getattr(&self, ino: Ino) -> R<Attr> {
+        let i = i32_of(ino)?;
+        self.rd(|ms| attr_of(ms, i))
+    }
+    fn setattr(&self, ino: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> {
+        let i = i32_of(ino)?;
+        let s = *s;
+        self.wr(cx.pid, |ms| {
+            if nat_lookup(ms, i) == 0 { return Err(X_ESTALE); }
+            let cred = ms.cred;
+            if s.mask & (sa::UID | sa::GID) != 0 {
+                let u = if s.mask & sa::UID != 0 { s.uid } else { u32::MAX };
+                let g = if s.mask & sa::GID != 0 { s.gid } else { u32::MAX };
+                mret(&chown_inode(ms, i, u, g, &cred))?;
+            }
+            if s.mask & sa::MODE != 0 { mret(&chmod_inode(ms, i, s.mode & 0o7777, &cred))?; }
+            if s.mask & sa::SIZE != 0 { truncate_ino(ms, i, s.size)?; }
+            if s.mask & (sa::ATIME | sa::MTIME) != 0 {
+                let omit = (0i64, vfs_server::UTIME_OMIT);
+                let split = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+                let at = if s.mask & sa::ATIME_NOW != 0 { sched::clock_ts() } else if s.mask & sa::ATIME != 0 { split(s.atime_ns) } else { omit };
+                let mt = if s.mask & sa::MTIME_NOW != 0 { sched::clock_ts() } else if s.mask & sa::MTIME != 0 { split(s.mtime_ns) } else { omit };
+                mret(&utimens_inode(ms, i, at, mt, false, &cred))?;
+            }
+            attr_of(ms, i)
+        })
+    }
+    fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let d = i32_of(dir)?;
+        let ents: Vec<(Vec<u8>, u32, u8, u64)> = self.rd(|ms| {
+            let mut out: Vec<(Vec<u8>, u32, u8, u64)> = Vec::new();
+            let iblkaddr = nat_lookup(ms, d);
+            if iblkaddr == 0 { return Err(X_ESTALE); }
+            let iblk_copy = {
+                let b = ms.cache.read(ms.dev, iblkaddr as u64);
+                let mut c = [0u8; BLOCK_SIZE]; c.copy_from_slice(b); c
+            };
+            if !inode_is_dir(&iblk_copy) { return Err(X_ENOTDIR); }
+            let inl = lx_inline_dir(&iblk_copy);
+            let (ist, ien) = inline_area(&iblk_copy);
+            let (inr, ibm, ieo, ino_) = inline_dentry_layout(ien - ist);
+            let fsize = inode_size(&iblk_copy);
+            let n_data_blks = if inl { 1 } else { fsize.div_ceil(BLOCK_SIZE as u64) as usize };
+            let per_blk = if inl { inr as u64 } else { NR_DENTRY_IN_BLK as u64 };
+            let first_blk = (cookie / per_blk) as usize;
+            for blk_idx in first_blk..n_data_blks {
+                if ms.cache.poisoned() { break; }
+                let blk_base = blk_idx as u64 * per_blk;
+                let mut slot_idx = if blk_idx == first_blk { (cookie - blk_base) as usize } else { 0 };
+                let phys = if inl { 1 } else { inode_logical_to_phys(ms, d, blk_idx as u64) };
+                if phys == 0 { continue; }
+                let dblk: &[u8; BLOCK_SIZE] = if inl { &iblk_copy } else {
+                    let x = ms.cache.read(ms.dev, phys as u64);
+                    unsafe { &*(x as *const [u8; BLOCK_SIZE]) }
+                };
+                let (bm_base, ent_base, nm_base, nbm) = if inl { (ist, ist + ieo, ist + ino_, ibm) }
+                    else { (0, DENTRY_ENTRIES_OFF, DENTRY_NAMES_OFF, DENTRY_BITMAP_SIZE) };
+                while (slot_idx as u64) < per_blk {
+                    let byte = slot_idx / 8;
+                    let bit = slot_idx % 8;
+                    if byte >= nbm { break; }
+                    if (dblk[bm_base + byte] & (1 << bit)) == 0 { slot_idx += 1; continue; }
+                    let e_off = ent_base + slot_idx * DENTRY_ENTRY_SIZE;
+                    let child = r32(dblk, e_off + 4);
+                    let name_len = r16(dblk, e_off + 8) as usize;
+                    let ftype = ft_to_dt(dblk[e_off + 10]);
+                    let n_off = nm_base + slot_idx * DENTRY_SLOT_LEN;
+                    if name_len == 0 { slot_idx += 1; continue; }
+                    let used = ((name_len + DENTRY_SLOT_LEN - 1) / DENTRY_SLOT_LEN).max(1);
+                    let next = blk_base + (slot_idx + used) as u64;
+                    if n_off + name_len <= BLOCK_SIZE {
+                        out.push((dblk[n_off..n_off + name_len].to_vec(), child, ftype, next));
+                    }
+                    slot_idx += used;
+                    if out.len() >= 1024 { return Ok(out); }
+                }
+            }
+            Ok(out)
+        })?;
+        for (name, child, dt, next) in ents {
+            if !sink.push(&name, Ino(child as u64), kind_of_dt(dt), next, None) { break; }
+        }
+        Ok(())
+    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let i = i32_of(ino)?;
+        let t = self.rd(|ms| {
+            let a = nat_lookup(ms, i);
+            if a == 0 { return Err(X_ESTALE); }
+            if inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT != S_IFLNK { return Err(X_EINVAL); }
+            Ok(read_link_target(ms, i))
+        })?;
+        out.extend_from_slice(&t);
+        Ok(())
+    }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        let d = i32_of(dir)?;
+        self.wr(cx.pid, |ms| {
+            let ino = mk_node(ms, d, name, &n, mode)?;
+            entry_of(ms, ino)
+        })
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let (s, d) = (i32_of(ino)?, i32_of(dir)?);
+        self.wr(cx.pid, |ms| {
+            if name.len() > NAME_MAX { return Err(X_ENAMETOOLONG); }
+            let addr = nat_lookup(ms, s);
+            if addr == 0 { return Err(X_ESTALE); }
+            let (mode, links) = { let b = ms.cache.read(ms.dev, addr as u64); (inode_mode(b), inode_links(b)) };
+            if mode & S_IFMT == S_IFDIR { return Err(X_EPERM); }
+            check_not_frozen(ms, s).map_err(eneg)?;
+            if !is_dir_ino(ms, d) { return Err(X_ENOTDIR); }
+            if dir_lookup(ms, d, name) != 0 { return Err(X_EEXIST); }
+            if iflags_of(ms, d) & FS_IMMUTABLE_FL != 0 { return Err(X_EPERM); }
+            if !ms.cred.owner_mapped() { return Err(X_EOVERFLOW); }
+            if !dir_add_entry(ms, d, name, s, dt_of_mode(mode)) { return Err(X_ENOSPC); }
+            let b = ms.cache.get_mut(ms.dev, addr as u64);
+            w32(b, INO_LINKS, links + 1);
+            nat_update(ms, s, addr);
+            durable::ns_note(ms, s, false);
+            namespace_changed(ms);
+            entry_of(ms, s)
+        })
+    }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
+        let d = i32_of(dir)?;
+        self.wr(cx.pid, |ms| unlink_core(ms, d, name, rmdir))
+    }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> {
+        if f.0 & !RenameFlags::NOREPLACE != 0 { return Err(X_EINVAL); }
+        let (o, n) = (i32_of(od)?, i32_of(nd)?);
+        self.wr(cx.pid, |ms| {
+            if f.has(RenameFlags::NOREPLACE) && dir_lookup(ms, n, nn) != 0 { return Err(X_EEXIST); }
+            rename_core(ms, o, on, n, nn)
+        })
+    }
+    fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
+        let i = i32_of(ino)?;
+        let (idx, suf) = xname(ns, name)?;
+        let v: Vec<u8> = self.rd(|ms| {
+            let (_meta, xnid) = load_meta_xnid(ms, i);
+            if xnid == 0 { return Err(X_ENODATA); }
+            let blk = read_xattr_arena(ms, i, xnid);
+            xattr::find(&blk[..XBUF_LEN], idx, suf).map(|v| v.to_vec()).ok_or(X_ENODATA)
+        })?;
+        out.extend_from_slice(&v);
+        Ok(v.len())
+    }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], val: &[u8], flags: u32) -> R<()> {
+        let i = i32_of(ino)?;
+        let (idx, suf) = xname(ns, name)?;
+        self.wr(sched::current_pid(), |ms| {
+            check_not_frozen(ms, i).map_err(eneg)?;
+            let (_meta, xnid) = load_meta_xnid(ms, i);
+            let mut blk = if xnid != 0 { read_xattr_arena(ms, i, xnid) } else { [0u8; XBUF_LEN] };
+            if idx == xattr::IDX_ACL_ACCESS || idx == xattr::IDX_ACL_DEFAULT {
+                let summary = xattr::acl_validate(val).map_err(|_| X_EINVAL)?;
+                if idx == xattr::IDX_ACL_ACCESS {
+                    let perm = xattr::acl_mode_bits(&summary);
+                    if xattr::acl_is_trivial(&summary) {
+                        set_inode_perm_bits(ms, i, perm);
+                        if xnid != 0 {
+                            let _ = xattr::remove(&mut blk[..XBUF_LEN], xattr::IDX_ACL_ACCESS, b"");
+                            persist_xattr_block(ms, i, xnid, &blk);
+                        }
+                        maybe_flush(ms);
+                        return Ok(());
+                    }
+                    xattr::set(&mut blk[..XBUF_LEN], idx, suf, val, flags).map_err(Errno)?;
+                    if persist_xattr_block(ms, i, xnid, &blk) == 0 { return Err(X_ENOSPC); }
+                    set_inode_perm_bits(ms, i, perm);
+                    maybe_flush(ms);
+                    return Ok(());
+                }
+            }
+            xattr::set(&mut blk[..XBUF_LEN], idx, suf, val, flags).map_err(Errno)?;
+            if persist_xattr_block(ms, i, xnid, &blk) == 0 { return Err(X_ENOSPC); }
+            maybe_flush(ms);
+            Ok(())
+        })
+    }
+    fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let i = i32_of(ino)?;
+        let v: Vec<u8> = self.rd(|ms| {
+            let (_m, xnid) = load_meta_xnid(ms, i);
+            if xnid == 0 { return Ok(Vec::new()); }
+            let blk = read_xattr_arena(ms, i, xnid);
+            let arena = &blk[..XBUF_LEN];
+            let n = xattr::list(arena, &mut [], true).map_err(Errno)?;
+            let mut buf = alloc::vec![0u8; n];
+            let n2 = xattr::list(arena, &mut buf, true).map_err(Errno)?;
+            buf.truncate(n2);
+            Ok(buf)
+        })?;
+        out.extend_from_slice(&v);
+        Ok(())
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        let i = i32_of(ino)?;
+        let (idx, suf) = xname(ns, name)?;
+        self.wr(sched::current_pid(), |ms| {
+            check_not_frozen(ms, i).map_err(eneg)?;
+            let (_meta, xnid) = load_meta_xnid(ms, i);
+            if xnid == 0 { return Err(X_ENODATA); }
+            let mut blk = read_xattr_arena(ms, i, xnid);
+            xattr::remove(&mut blk[..XBUF_LEN], idx, suf).map_err(Errno)?;
+            persist_xattr_block(ms, i, xnid, &blk);
+            maybe_flush(ms);
+            Ok(())
+        })
+    }
+}
+
+impl fscore::FileOps for F2fsFs {
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+        let i = i32_of(ino)?;
+        let fl = flags as u64;
+        let writable = fl & (O_WRONLY | O_RDWR) != 0;
+        let trunc = fl & O_TRUNC != 0;
+        let port = self.port;
+        let r = run_mutating(port, |ms| -> R<usize> {
+            if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
+            let a = nat_lookup(ms, i);
+            if a == 0 { return Err(X_ESTALE); }
+            let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+            if fmt == S_IFREG {
+                let f = iflags_of(ms, i);
+                if f & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return Err(X_EPERM); }
+                if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
+                if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
+            }
+            let slot = match ms.open_files.iter().position(|f| !f.in_use) {
+                Some(s) => s,
+                None => {
+                    let n = ms.open_files.len();
+                    if n >= MAX_OPEN_FILES || !slot_fast_ensure(ms.port, n)
+                        || ms.open_files.try_reserve_exact(OF_CHUNK).is_err()
+                    {
+                        report_open_files_full();
+                        return Err(fscore::Errno(23));
+                    }
+                    if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
+                        report_open_files_full();
+                        return Err(fscore::Errno(23));
+                    }
+                    ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
+                    ms.open_paths.resize_with(n + OF_CHUNK, || None);
+                    n
+                }
+            };
+            if !of_log(ms, slot) { return Err(X_EIO); }
+            ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true };
+            if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
+            if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
+            Ok(slot)
+        }).unwrap_or(Err(X_EIO))?;
+        Ok((Fh(r as u64), OpenFlags(0)))
+    }
+    fn release(&self, _ino: Ino, fh: Fh) {
+        if sched::irqctx::can_sleep() {
+            let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
+        } else {
+            close_slot_raw(self.port, fh.0);
+        }
+    }
+    fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
+        let i = i32_of(ino)?;
+        let key = page_cache_key(self.port, i);
+        pc_flush_dirty_keys(key, key);
+        let kind = if datasync { FSYNC_KIND_DATA } else { FSYNC_KIND_FILE };
+        mret(&fsync_port(self.port, sched::current_pid(), fh.0, kind)).map(|_| ())
+    }
+    fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
+        self.wr(cx.pid, |ms| mret(&handle_fallocate(ms, fh.0, mode as u64, off, len)).map(|_| ()))
+    }
+    fn seek_data_hole(&self, ino: Ino, _fh: Fh, off: u64, whence: u32, _size: u64, _cx: &Cx) -> R<u64> {
+        let i = i32_of(ino)?;
+        self.rd(|ms| seek_data_hole(ms, i, off, whence as u64).map_err(|e| Errno((-e) as i32)))
+    }
+    fn read_file(&self, _ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
+        let port = self.port;
+        let slot = fh.0 as usize;
+        let i = match slot_fast(port, slot) { Some(s) => s.ino.load(atomic::Ordering::Acquire), None => 0 };
+        if i == 0 { return Err(X_EBADF); }
+        let r = if slot_is_dio(port, slot) { dio_read(port, i, off, dst, len) } else {
+            let r = pc_read(port, i, off, dst, len, PcMode::Read);
+            if r > 0 { pc_atime(port, i); }
+            r
+        };
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let i = i32_of(ino)?;
+        let r = pc_read(self.port, i, off, dst, len, PcMode::Read);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    fn write_file(&self, _ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let (r, _) = self.wr_at(fh, src, len, WritePos::At(off), cx.pid);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    fn write_append(&self, _ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+        let (r, end) = self.wr_at(fh, src, len, WritePos::Append, cx.pid);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok((r as usize, end.saturating_sub(r as u64))) }
+    }
+}
+
+fn write_slot(port: u32, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
+    let slot = fh.0 as usize;
+    if slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire)) == 0 { return (-9, 0); }
+    if slot_is_dio(port, slot) { dio_write(port, slot, src as u64, len, at, pid) }
+    else { write_at(port, slot, src as u64, len, at, pid) }
+}
+
+impl F2fsFs {
+    fn wr_at(&self, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
+        write_slot(self.port, fh, src, len, at, pid)
+    }
+}
+
+/// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
+pub(crate) fn inode_changed(port: u32, ino: u32) {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
+    if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
+}
+
+/// pwrite(2) of the `fscore::fast` path on a `Serve` descriptor: set-id bits dropped first, the
+/// cached attributes (size, mtime) dropped after. None = the mount is not on `Serve`.
+pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
+    let sv = fscore::serve::get(port)?;
+    let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return Some(-9) };
+    if dir { return Some(-21); }
+    if flags & 3 == 0 { return Some(-9); }
+    let c = vfs_server::cred_of(pid);
+    if len > 0 {
+        let cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 };
+        if let Err(e) = sv.kill_priv_at(ino, &c, &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
+    }
+    let at = if append { WritePos::Append } else { WritePos::At(pos) };
+    let (r, _) = write_slot(port, fh, src, len, at, pid);
+    sv.drop_inode(ino);
+    Some(r)
+}
+
+impl fscore::AddressSpaceOps for F2fsFs {}
+
+/// Build the `Serve` of a mount (knob on) and register it for its port.
+pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
+    let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
+    fscore::serve::register(port, s);
+    SERVE_ANY.store(true, atomic::Ordering::Release);
+}
+
+pub(crate) fn detach(port: u32) {
+    if let Some(sv) = fscore::serve::get(port) {
+        fscore::serve::unregister(port);
+        sv.shutdown();
+    }
+}
+
+/// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.
+pub(crate) fn xl(port: u32, id: u64) -> Option<u64> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return Some(id); }
+    match fscore::serve::get(port) {
+        Some(sv) => sv.file_info(id).map(|f| f.2 .0),
+        None => Some(id),
+    }
+}
+
+/// Route one request through `Serve` when the mount is on it; None = the old path handles it.
+pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
+    let sv = fscore::serve::get(port)?;
+    match msg.tag {
+        // sync(2) / syncfs(2) name no descriptor: the volume-wide commit stays as it was.
+        VFS_FSYNC if arg(msg, 1) != FSYNC_KIND_FILE && arg(msg, 1) != FSYNC_KIND_DATA => return None,
+        VFS_SETDIRECT => {
+            // The O_DIRECT latch lives in the open-file slot too (the data path reads it there).
+            if let Some((_, _, fh, ..)) = sv.file_info(arg(msg, 0)) {
+                if let Some(s) = slot_fast(port, fh.0 as usize) { s.dio.store(arg(msg, 1) != 0, atomic::Ordering::Relaxed); }
+            }
+        }
+        _ => {}
+    }
+    Some(sv.handle(&vfs_server::FSCORE_HOST, msg, caller_pid))
+}
