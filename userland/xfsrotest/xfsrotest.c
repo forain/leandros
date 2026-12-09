@@ -293,7 +293,86 @@ static int expect_refuse(const char *image) {
 	return fails ? 1 : 0;
 }
 
+#include <sys/mman.h>
+#include <sys/wait.h>
+
+/* Run `path` 50 times (fork+exec, wait), expecting exit 0 each time. Returns the number that failed. */
+static int exec_many(const char *path, char *const argv[]) {
+	int bad = 0;
+	for (int i = 0; i < 50; i++) {
+		pid_t c = fork();
+		if (c == 0) { execv(path, argv); _exit(127); }
+		int st = 0;
+		if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+	}
+	return bad;
+}
+
+/* mmap tests on the first regular files of the tree: MAP_SHARED PROT_READ content equals the oracle hash,
+ * a MAP_PRIVATE write is a COW that does not change what the file reads back. */
+static void mmap_tests(void) {
+	int tried = 0, shared_ok = 0, priv_ok = 0;
+	for (size_t i = 0; i < g_hash.n && tried < 8; i++) {
+		const char *rel = g_hash.v[i] + 66;
+		char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, rel);
+		struct stat st;
+		if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 1 || st.st_size > (4 << 20)) continue;
+		int fd = open(fp, O_RDONLY);
+		if (fd < 0) continue;
+		tried++;
+		size_t n = (size_t)st.st_size;
+		uint8_t *m = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+		if (m != MAP_FAILED) {
+			struct sha sh; sha_init(&sh); sha_upd(&sh, m, n);
+			char hx[80]; sha_hex(&sh, hx);
+			if (strncmp(hx, g_hash.v[i], 64) == 0) shared_ok++;
+			munmap(m, n);
+		} else printf("mmap shared %s: errno %d\n", rel, errno);
+		uint8_t *w = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+		if (w != MAP_FAILED) {
+			uint8_t first; if (pread(fd, &first, 1, 0) != 1) first = 0;
+			w[0] = (uint8_t)(first ^ 0xff);
+			uint8_t again = 0; ssize_t r = pread(fd, &again, 1, 0);
+			if (w[0] == (uint8_t)(first ^ 0xff) && r == 1 && again == first) priv_ok++;
+			munmap(w, n);
+		} else printf("mmap private %s: errno %d\n", rel, errno);
+		close(fd);
+	}
+	rep("mmap_shared_ro", tried > 0 && shared_ok == tried);
+	rep("mmap_private_cow", tried > 0 && priv_ok == tried);
+}
+
+/* exec: run an ELF executable stored on the xfs image (when the image has one), then 50 exec's of it. */
+static void exec_tests(void) {
+	char found[600] = "";
+	for (size_t i = 0; i < g_hash.n && !found[0]; i++) {
+		const char *rel = g_hash.v[i] + 66;
+		char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, rel);
+		struct stat st;
+		if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111) || st.st_size < 64) continue;
+		int fd = open(fp, O_RDONLY); uint8_t h[4] = {0};
+		if (fd >= 0) { if (read(fd, h, 4) != 4) h[0] = 0; close(fd); }
+		if (h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') snprintf(found, sizeof found, "%s", fp);
+	}
+	if (!found[0]) { printf("exec: no ELF executable on this image, skipped\n"); return; }
+	char *av[] = {found, (char *)"--version", NULL};
+	pid_t c = fork();
+	if (c == 0) { freopen("/dev/null", "w", stdout); freopen("/dev/null", "w", stderr); execv(found, av); _exit(errno == ENOEXEC ? 126 : 127); }
+	int st = 0; waitpid(c, &st, 0);
+	/* ran at all: any exit status but the exec-failed ones */
+	rep("exec", WIFEXITED(st) && WEXITSTATUS(st) != 126 && WEXITSTATUS(st) != 127);
+	int bad = 0;
+	for (int i = 0; i < 50; i++) {
+		pid_t k = fork();
+		if (k == 0) { freopen("/dev/null", "w", stdout); freopen("/dev/null", "w", stderr); execv(found, av); _exit(127); }
+		int ks = 0;
+		if (k < 0 || waitpid(k, &ks, 0) != k || !WIFEXITED(ks) || WEXITSTATUS(ks) == 126 || WEXITSTATUS(ks) == 127) bad++;
+	}
+	rep("exec50_xfs", bad == 0);
+}
+
 int main(int argc, char **argv) {
+	if (getenv("XFSRO_EXEC_CHILD")) return 0;
 	if (argc >= 2 && getenv("XFSRO_EXPECT_REFUSE")) return expect_refuse(argv[1]);
 	if (argc < 2) { fprintf(stderr, "usage: xfsrotest <image> [<xfs-blockdev> <manifest-blockdev>]\n"); return 2; }
 	char devb[32], mdevb[32];
@@ -340,6 +419,11 @@ int main(int argc, char **argv) {
 	rep("hashes", mismatch_sets(mdev, image, "hashes", &g_hash));
 	rep("symlinks", mismatch_sets(mdev, image, "symlinks", &g_link));
 	rep("xattrs", mismatch_sets(mdev, image, "xattrs", &g_xattr));
+
+	mmap_tests();
+	exec_tests();
+	/* 50 exec's of this very binary from the root filesystem (f2fs) */
+	{ setenv("XFSRO_EXEC_CHILD", "1", 1); char *av[] = {(char *)"/bin/xfsrotest", NULL}; rep("exec50_f2fs", exec_many("/bin/xfsrotest", av) == 0); unsetenv("XFSRO_EXEC_CHILD"); }
 
 	/* ---- write fence ---- */
 	char p[320];
