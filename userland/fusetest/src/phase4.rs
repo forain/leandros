@@ -449,7 +449,8 @@ pub unsafe fn phase4() {
     // A single file bigger than the dirty limit (and the page cache cap) streams to the daemon, never ENOMEM.
     { let f = open_in(MB, b"big", O_RDWR);
       let mut ok = f >= 0;
-      static mut CH: [u8; 1 << 20] = [0x5a; 1 << 20];
+      static mut CH: [u8; 1 << 20] = [0; 1 << 20];
+      CH[0] = 0x5a; CH[4096] = 0x5a;
       let mut i = 0u32;
       while ok && i < 384 { let n = write(f, CH.as_ptr(), 1 << 20); ok = n == (1 << 20); if !ok { say(b"  big write n="); num(n as i64); say(b" errno="); num(get_errno() as i64); say(b"\n"); } i += 1; }
       let r = if f >= 0 { syscall1(nr4::FSYNC, f as usize) } else { -1 };
