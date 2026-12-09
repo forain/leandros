@@ -7,6 +7,7 @@ edition.workspace = true
 ipc        = { path = "../../ipc" }
 sched      = { path = "../../sched" }
 mm         = { path = "../../mm" }
+fscore     = { path = "../fscore", default-features = false }
 xattr      = { path = "../xattr" }
 # The PTY pool + line discipline. No cycle: tty-server depends only on
 # ipc/sched/spin, never on the VFS.

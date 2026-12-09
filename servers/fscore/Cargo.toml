@@ -1,0 +1,17 @@
+[package]
+name = "fscore"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["kernel"]
+# Kernel-only parts (ipc Message based `legacy` hook). Off for host tests.
+kernel = ["dep:ipc"]
+
+[dependencies]
+spin   = { workspace = true }
+xattr  = { path = "../xattr" }
+ipc    = { path = "../../ipc", optional = true }

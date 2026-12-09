@@ -1,0 +1,105 @@
+//! The filesystem trait set (fscommon.md sec. 3). One object per superblock
+//! implements [`Fs`]; a mount holds one `Arc<dyn Fs>`.
+//!
+//! Contract: fscore checks permission (MAY_EXEC per component, sticky, ACL)
+//! **before** a trait call; a filesystem never re-checks. fscore holds no lock
+//! across a trait call except the inode `io_lock` (shared read/DIO, exclusive
+//! write/truncate/remap/fallocate) and the directory `dir_lock` for namespace
+//! ops; a filesystem may keep its own big lock inside.
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::errno::*;
+use crate::types::*;
+
+pub trait FsType: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn flags(&self) -> FsTypeFlags;
+    fn params(&self) -> &'static [FsParam];
+    fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>>;
+}
+
+pub trait Fs: SuperOps + InodeOps + FileOps + AddressSpaceOps + Send + Sync {}
+impl<T: SuperOps + InodeOps + FileOps + AddressSpaceOps + Send + Sync> Fs for T {}
+
+pub trait SuperOps {
+    fn info(&self) -> FsInfo;
+    fn root(&self) -> Ino;
+    fn statfs(&self) -> R<StatFs>;
+    fn sync_fs(&self, wait: bool) -> R<()>;
+    fn reconfigure(&self, _ctx: &FsContext) -> R<()> { Err(EINVAL) }
+    /// Handles: ESTALE on generation mismatch.
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
+    /// Inode release; FUSE FORGET batching.
+    fn evict(&self, _ino: Ino, _nlookup: u64) {}
+    fn drop_caches(&self, _level: u32) {}
+    fn shutdown(&self) {}
+    fn remap(&self) -> Option<&dyn RemapOps> { None }
+    fn quota(&self) -> Option<&dyn QuotaOps> { None }
+    /// TRANSITIONAL: a message not yet served by the traits (migration knob
+    /// `fscore.fs=<list>`); deleted when the last filesystem is migrated.
+    #[cfg(feature = "kernel")]
+    fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
+}
+
+pub trait InodeOps {
+    /// ENOENT => negative dentry.
+    fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
+    fn getattr(&self, ino: Ino) -> R<Attr>;
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
+    /// `cookie` 0 starts; each `push` carries the cookie to resume after it.
+    fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry>;
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()>;
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()>;
+    /// Returns the value length; `out` receives the value.
+    fn xattr_get(&self, _ino: Ino, _ns: XattrNs, _name: &[u8], _out: &mut Vec<u8>) -> R<usize> { Err(EOPNOTSUPP) }
+    fn xattr_set(&self, _ino: Ino, _ns: XattrNs, _name: &[u8], _v: &[u8], _flags: u32) -> R<()> { Err(EOPNOTSUPP) }
+    /// Appends NUL-terminated full names (`user.foo\0`).
+    fn xattr_list(&self, _ino: Ino, _out: &mut Vec<u8>) -> R<()> { Ok(()) }
+    fn xattr_remove(&self, _ino: Ino, _ns: XattrNs, _name: &[u8]) -> R<()> { Err(EOPNOTSUPP) }
+    /// f2fs compact, xfs SGI_ACL_*: fs codec, generic cache.
+    fn acl_codec(&self) -> AclCodec { AclCodec::LinuxXattr }
+}
+
+pub trait FileOps {
+    fn open(&self, _ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { Ok(Default::default()) }
+    fn release(&self, _ino: Ino, _fh: Fh) {}
+    fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
+    fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
+    /// Filesystem-private ioctls only.
+    fn ioctl(&self, _ino: Ino, _fh: Fh, _cmd: u32, _arg: &mut IoctlArg) -> R<i64> { Err(ENOTTY) }
+    fn poll(&self, _ino: Ino, _fh: Fh, ev: u32) -> R<u32> { Ok(ev & (POLLIN | POLLOUT)) }
+    /// NO_CACHE / DIRECT_IO / proc.
+    fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    fn write_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
+}
+
+pub trait AddressSpaceOps {
+    fn iomap_begin(&self, _ino: Ino, _off: u64, _len: u64, _op: IoOp) -> R<IoMap> { Err(EOPNOTSUPP) }
+    fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
+    /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.
+    fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// Space/quota reservation.
+    fn write_begin(&self, _ino: Ino, _off: u64, _len: u64, _cx: &Cx) -> R<()> { Ok(()) }
+    /// `WritePolicy::Through`.
+    fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// `WritePolicy::Back`.
+    fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
+    fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+}
+
+pub trait RemapOps {
+    /// `f` is a [`RemapFlags`] value (CLONE|DEDUPE).
+    fn remap_range(&self, s: Ino, so: u64, d: Ino, doff: u64, len: u64, f: RemapFlags) -> R<u64>;
+    fn copy_range(&self, _s: Ino, _so: u64, _d: Ino, _doff: u64, _len: u64) -> R<u64> { Err(EOPNOTSUPP) }
+}
+
+pub trait QuotaOps {
+    fn charge(&self, q: QIds, space: i64, inodes: i64, force: bool) -> R<()>;
+    fn get(&self, t: QType, id: u32) -> R<DQuot>;
+    fn set(&self, t: QType, id: u32, d: &DQuot) -> R<()>;
+    fn sync(&self) -> R<()>;
+}

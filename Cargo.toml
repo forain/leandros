@@ -17,6 +17,7 @@ members = [
     "servers/xfs",
     "servers/fuse",
     "servers/xattr",
+    "servers/fscore",
     "drivers",
     "drivers/usb",
     "drivers/wifi",
