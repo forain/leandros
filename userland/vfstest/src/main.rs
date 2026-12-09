@@ -908,6 +908,22 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
     if !test_fifo_f2fs() { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_nonblock\0", 1) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_rdwr\0", 2) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_crossuser\0", 3) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_poll\0", 4) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_reuse\0", 5) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_block\0", 0) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_nonblock\0", 1) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_rdwr\0", 2) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
+    if !test_unix_bind_on(b"/home/.vfstest", b"unix_bind_f2fs\0") { failures += 1; }
+    if !test_unix_bind_on(b"/tmp", b"unix_bind_tmpfs\0") { failures += 1; }
+    if !test_mknod_nodev() { failures += 1; }
+    if !test_whiteout_unpriv() { failures += 1; }
     if !test_blockdev_full_read() { failures += 1; }
     if !test_proc_partitions() { failures += 1; }
     if !test_proc_diskstats() { failures += 1; }
@@ -1701,6 +1717,333 @@ unsafe fn test_fifo_f2fs() -> bool {
     chk!(unlink(c) == 0);
     let m4 = raw_mtime(dir).map(ns).unwrap_or(0);
     chk!(m4 > m3);
+    report(name, ok)
+}
+
+// ── Specials on every filesystem (lane fsspecial) ───────────────────────────
+#[cfg(target_arch = "aarch64")] const SYS_SOCKET_: usize = 198;
+#[cfg(target_arch = "x86_64")]  const SYS_SOCKET_: usize = 41;
+#[cfg(target_arch = "aarch64")] const SYS_BIND_: usize = 200;
+#[cfg(target_arch = "x86_64")]  const SYS_BIND_: usize = 49;
+#[cfg(target_arch = "aarch64")] const SYS_LISTEN_: usize = 201;
+#[cfg(target_arch = "x86_64")]  const SYS_LISTEN_: usize = 50;
+#[cfg(target_arch = "aarch64")] const SYS_ACCEPT_: usize = 202;
+#[cfg(target_arch = "x86_64")]  const SYS_ACCEPT_: usize = 43;
+#[cfg(target_arch = "aarch64")] const SYS_CONNECT_: usize = 203;
+#[cfg(target_arch = "x86_64")]  const SYS_CONNECT_: usize = 42;
+const ENXIO_: i32 = 6;
+const EPERM_: i32 = 1;
+
+unsafe fn mono_ns() -> i64 {
+    let mut t = timespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &mut t);
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+/// Child of a FIFO test: run `f`, exit 0 when it returns true.
+unsafe fn in_child(f: unsafe fn(*const u8, *const u8) -> bool, a: *const u8, b: *const u8) -> bool {
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 { exit(if f(a, b) { 0 } else { 1 }); }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    st == 0
+}
+
+unsafe fn fifo_child_writer(p: *const u8, msg: *const u8) -> bool {
+    usleep(200_000);
+    let w = open(p, O_WRONLY, 0); // blocking: the parent is already waiting as the reader
+    if w < 0 { return false; }
+    let n = write(w, msg, 3);
+    close(w);
+    n == 3
+}
+unsafe fn fifo_child_reader(p: *const u8, msg: *const u8) -> bool {
+    usleep(200_000);
+    let r = open(p, O_RDONLY, 0);
+    if r < 0 { return false; }
+    let mut b = [0u8; 8];
+    let n = read(r, b.as_mut_ptr(), 8);
+    close(r);
+    n == 3 && b[..3] == *core::slice::from_raw_parts(msg, 3)
+}
+
+/// FIFO open semantics as Linux, on a filesystem rooted at `root` (a directory the caller may use).
+/// `which`: 0 block, 1 nonblock, 2 rdwr, 3 crossuser, 4 poll, 5 reuse.
+unsafe fn test_fifo_on(root: &[u8], name: &[u8], which: u32) -> bool {
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fs_a");
+    let mut bb = [0u8; 96]; let b = mkpath(&mut bb, root, b"/fs_b");
+    unlink(a); unlink(b);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let mut buf = [0u8; 8];
+    chk!(mkfifo_(a) == 0);
+    match which {
+        0 => {
+            // O_RDONLY blocks until a writer arrives (the child writes 200 ms later).
+            let t0 = mono_ns();
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_writer(a, b"blk\0".as_ptr()) { 0 } else { 1 }); }
+            let r = open(a, O_RDONLY, 0);
+            let dt = mono_ns() - t0;
+            chk!(r >= 0 && dt >= 120_000_000);
+            if r >= 0 {
+                chk!(read(r, buf.as_mut_ptr(), 8) == 3 && &buf[..3] == b"blk");
+                chk!(read(r, buf.as_mut_ptr(), 8) == 0); // writer gone: EOF
+                close(r);
+            }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // O_WRONLY blocks until a reader arrives.
+            let t0 = mono_ns();
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_reader(a, b"rev\0".as_ptr()) { 0 } else { 1 }); }
+            let w = open(a, O_WRONLY, 0);
+            let dt = mono_ns() - t0;
+            chk!(w >= 0 && dt >= 120_000_000);
+            if w >= 0 { chk!(write(w, b"rev".as_ptr(), 3) == 3); close(w); }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // A blocked reader makes the non-blocking write-only open succeed (it registered its end).
+            let pid = fork();
+            if pid == 0 {
+                let r = open(a, O_RDONLY, 0);
+                if r >= 0 { let mut c = [0u8; 4]; let n = read(r, c.as_mut_ptr(), 4); close(r); exit(if n == 1 { 0 } else { 1 }); }
+                exit(1);
+            }
+            let mut got = -1;
+            for _ in 0..100 {
+                got = open(a, O_WRONLY | O_NONBLOCK, 0);
+                if got >= 0 { break; }
+                usleep(20_000);
+            }
+            chk!(got >= 0);
+            if got >= 0 { chk!(write(got, b"x".as_ptr(), 1) == 1); close(got); }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+        }
+        1 => {
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            let t0 = mono_ns();
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0 && mono_ns() - t0 < 100_000_000);
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            chk!(write(w, b"nb".as_ptr(), 2) == 2);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 2);
+            close(w); close(r);
+            // Both ends gone: the next write-only open is ENXIO again.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        2 => {
+            let t0 = mono_ns();
+            let rw = open(a, O_RDWR, 0); // blocking flag clear, still never blocks
+            chk!(rw >= 0 && mono_ns() - t0 < 100_000_000);
+            chk!(write(rw, b"rw".as_ptr(), 2) == 2);
+            chk!(read(rw, buf.as_mut_ptr(), 8) == 2 && buf[1] == b'w');
+            // O_RDWR is a reader: a non-blocking write-only open succeeds meanwhile.
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            if w >= 0 { close(w); }
+            close(rw);
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        3 => {
+            // 0644 root FIFO: another user may read it but not write it, with a reader present.
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0);
+            let pid = fork();
+            if pid == 0 {
+                if setuid(1000) != 0 { exit(1); }
+                let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+                exit(if w == -1 && get_errno() == EACCES { 0 } else { 1 });
+            }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            close(r);
+            chmod(a, 0o600);
+            let pid = fork();
+            if pid == 0 {
+                if setuid(1000) != 0 { exit(1); }
+                let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+                exit(if r == -1 && get_errno() == EACCES { 0 } else { 1 });
+            }
+            wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+        }
+        4 => {
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0);
+            chk!(poll1_(r, 1) & 0x11 == 0); // no POLLIN/POLLHUP before the first writer
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            chk!(poll1_(r, 1) & 0x11 == 0); // writer present, empty
+            chk!(poll1_(w, 4) & 4 != 0);    // POLLOUT
+            chk!(write(w, b"p".as_ptr(), 1) == 1);
+            chk!(poll1_(r, 1) & 1 != 0);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 1);
+            close(w);
+            chk!(poll1_(r, 1) & 0x10 != 0); // POLLHUP after the writer left
+            close(r);
+        }
+        _ => {
+            // A deleted, still-open FIFO's inode number is reused by another user's FIFO: nothing crosses.
+            let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/fs_u");
+            mkdir(d, 0o777); chmod(d, 0o777);
+            let mut ub = [0u8; 96]; let u = mkpath(&mut ub, root, b"/fs_u/f");
+            for round in 0..4 {
+                unlink(u);
+                chk!(mkfifo_(u) == 0);
+                chmod(u, 0o666);
+                let r0 = open(u, O_RDONLY | O_NONBLOCK, 0);
+                let w0 = open(u, O_WRONLY | O_NONBLOCK, 0);
+                chk!(r0 >= 0 && w0 >= 0);
+                chk!(write(w0, b"secret".as_ptr(), 6) == 6);
+                chk!(unlink(u) == 0);
+                let pid = fork();
+                if pid == 0 {
+                    if setuid(1000) != 0 { exit(1); }
+                    if mkfifo_(u) != 0 { exit(2); }
+                    let r = open(u, O_RDONLY | O_NONBLOCK, 0);
+                    let w = open(u, O_WRONLY | O_NONBLOCK, 0);
+                    if r < 0 || w < 0 { exit(3); }
+                    let mut c = [0u8; 16];
+                    let n = read(r, c.as_mut_ptr(), 16);
+                    if n > 0 { exit(4); } // old user's bytes leaked
+                    if write(w, b"mine".as_ptr(), 4) != 4 { exit(5); }
+                    let n = read(r, c.as_mut_ptr(), 16);
+                    exit(if n == 4 && &c[..4] == b"mine" { 0 } else { 6 });
+                }
+                let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+                chk!(st == 0);
+                // The old FIFO still holds exactly its own bytes.
+                let mut c = [0u8; 16];
+                chk!(read(r0, c.as_mut_ptr(), 16) == 6 && &c[..6] == b"secret");
+                close(r0); close(w0);
+                let _ = round;
+            }
+            unlink(u); rmdir(d);
+        }
+    }
+    unlink(a); unlink(b);
+    report(name, ok)
+}
+
+unsafe fn sockaddr_un(path: *const u8, out: &mut [u8; 110]) -> usize {
+    *out = [0u8; 110];
+    out[0] = 1; // AF_UNIX
+    let mut n = 0;
+    while *path.add(n) != 0 && n < 100 { out[2 + n] = *path.add(n); n += 1; }
+    2 + n + 1
+}
+
+/// AF_UNIX bind on the filesystem rooted at `root`: the node is a real socket, connect reaches the
+/// listener, a second bind is EADDRINUSE, and after unlink the name is gone (connect ENOENT) and can be bound again.
+unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96]; let p = mkpath(&mut pb, root, b"/ub_sock");
+    unlink(p);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let mut sa = [0u8; 110];
+    let sl = sockaddr_un(p, &mut sa);
+    let s = syscall3(SYS_SOCKET_, 1, 1, 0);
+    chk!(s >= 0);
+    chk!(syscall3(SYS_BIND_, s as usize, sa.as_ptr() as usize, sl) == 0);
+    chk!(syscall2(SYS_LISTEN_, s as usize, 4) == 0);
+    chk!(raw_mtime(p).is_some());
+    let s2 = syscall3(SYS_SOCKET_, 1, 1, 0);
+    chk!(syscall3(SYS_BIND_, s2 as usize, sa.as_ptr() as usize, sl) == -98); // EADDRINUSE
+    let pid = fork();
+    if pid == 0 {
+        let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+        if c < 0 { exit(1); }
+        if syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl) != 0 { exit(2); }
+        exit(if write(c as i32, b"hi".as_ptr(), 2) == 2 { 0 } else { 3 });
+    }
+    let a = syscall3(SYS_ACCEPT_, s as usize, 0, 0);
+    chk!(a >= 0);
+    if a >= 0 {
+        let mut b = [0u8; 4];
+        chk!(read(a as i32, b.as_mut_ptr(), 4) == 2 && &b[..2] == b"hi");
+        close(a as i32);
+    }
+    let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    chk!(st == 0);
+    chk!(unlink(p) == 0);
+    let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+    let r = syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl);
+    chk!(r == -2 || r == -111);
+    close(c as i32);
+    close(s as i32);
+    let s3 = syscall3(SYS_SOCKET_, 1, 1, 0);
+    chk!(syscall3(SYS_BIND_, s3 as usize, sa.as_ptr() as usize, sl) == 0);
+    close(s3 as i32); close(s2 as i32);
+    unlink(p);
+    report(name, ok)
+}
+
+/// Device nodes on a nodev mount (tmpfs mounted nodev; an f2fs directory bind-mounted and remounted nodev):
+/// mknod works for root, opening the node is EACCES, the same node through the original path still opens.
+unsafe fn test_mknod_nodev() -> bool {
+    let name = b"mknod_nodev\0";
+    let mut fb = [0u8; 96]; let fd_ = mkpath(&mut fb, b"/home/.vfstest", b"/nd_dir");
+    mkdir(fd_, 0o755);
+    let mut nb = [0u8; 96]; let node = mkpath(&mut nb, b"/home/.vfstest", b"/nd_dir/null");
+    unlink(node);
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut ok = true;
+        ok = ok && syscall1(SYS_UNSHARE_RAW, 0x0002_0000) == 0;
+        mkdir(b"/mnt/vt_nd1\0".as_ptr(), 0o755);
+        mkdir(b"/mnt/vt_nd2\0".as_ptr(), 0o755);
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, b"/mnt/vt_nd1\0".as_ptr() as usize,
+                            b"tmpfs\0".as_ptr() as usize, 4 /* MS_NODEV */, 0) == 0;
+        ok = ok && syscall4(SYS_MKNODAT_, AT_FDCWD as usize, b"/mnt/vt_nd1/null\0".as_ptr() as usize, 0o020666, (1 << 8) | 3) == 0;
+        let f = open(b"/mnt/vt_nd1/null\0".as_ptr(), O_RDWR, 0);
+        ok = ok && f == -1 && get_errno() == EACCES;
+        if f >= 0 { close(f); }
+        ok = ok && syscall4(SYS_MKNODAT_, AT_FDCWD as usize, node as usize, 0o020666, (1 << 8) | 3) == 0;
+        ok = ok && syscall5(SYS_MOUNT_RAW, fd_ as usize, b"/mnt/vt_nd2\0".as_ptr() as usize, 0, 0x1000, 0) == 0; // MS_BIND
+        ok = ok && syscall5(SYS_MOUNT_RAW, 0, b"/mnt/vt_nd2\0".as_ptr() as usize, 0, 0x1000 | 0x20 | 4, 0) == 0; // remount nodev
+        let f = open(b"/mnt/vt_nd2/null\0".as_ptr(), O_RDWR, 0);
+        ok = ok && f == -1 && get_errno() == EACCES;
+        if f >= 0 { close(f); }
+        let f = open(node, O_RDWR, 0);
+        ok = ok && f >= 0;
+        if f >= 0 { close(f); }
+        exit(if ok { 0 } else { 1 });
+    }
+    let mut st = -1i32;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    unlink(node); rmdir(fd_);
+    report(name, st == 0)
+}
+
+/// The whiteout (character device 0:0) is creatable by an unprivileged user (Linux `may_mknod`); real
+/// device nodes are EPERM for them. Both on f2fs and tmpfs.
+unsafe fn test_whiteout_unpriv() -> bool {
+    let name = b"whiteout_unpriv\0";
+    let mut ok = true;
+    for root in [&b"/home/.vfstest"[..], &b"/tmp"[..]] {
+        let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/wo_dir");
+        mkdir(d, 0o777); chmod(d, 0o777);
+        let mut wb = [0u8; 96]; let w = mkpath(&mut wb, root, b"/wo_dir/wh");
+        let mut cb = [0u8; 96]; let c = mkpath(&mut cb, root, b"/wo_dir/chr");
+        let pid = fork();
+        if pid == 0 {
+            if setuid(1000) != 0 { exit(1); }
+            if syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020000, 0) != 0 { exit(2); }
+            if syscall4(SYS_MKNODAT_, AT_FDCWD as usize, c as usize, 0o020666, (1 << 8) | 3) != -(EPERM_ as isize) { exit(3); }
+            // The whiteout names no driver: opening it is ENXIO, as on Linux.
+            let f = open(w, O_RDWR, 0);
+            exit(if f == -1 && get_errno() == ENXIO_ { 0 } else { 4 });
+        }
+        let mut st = -1i32;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if st != 0 { ok = false; }
+        unlink(w); unlink(c); rmdir(d);
+    }
     report(name, ok)
 }
 

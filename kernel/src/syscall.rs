@@ -9094,6 +9094,16 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     let msg = make_vfs_msg(vfs::VFS_OPEN, &[path_ptr as u64, flags as u64,
                                             pack_create_mode(mode)]);
     let fd = vfs_reply_val(&vfs::handle(&msg, pid));
+    // A blocking FIFO open (O_RDONLY with no writer yet, O_WRONLY with no reader yet) has registered its
+    // end; the descriptor is handed out only once the other end shows up. A signal aborts it with EINTR.
+    if fd >= 0 && flags & 0o4000 == 0 {
+        if let Some(w) = vfs::fifo_wait_take(pid) {
+            while !vfs::fifo_wait_ready(w) {
+                if interrupted() { sys_close(fd as usize); return -4; }
+                yield_now("fifo_open");
+            }
+        }
+    }
     // open(O_TRUNC) of a mapped f2fs file empties it like ftruncate(0), so
     // its mappings lose every page as there (tmpfs does this in the VFS).
     const O_TRUNC: usize = 0o1000;
