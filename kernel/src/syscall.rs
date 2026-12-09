@@ -10340,13 +10340,13 @@ const MS_STRICTATIME_F: usize = 1 << 24;
 fn fsctx_neg(e: fscore::Errno) -> isize { -(e.0 as isize) }
 
 fn fsctx_owner() -> vfs::fsctx::Owner {
-    vfs::fsctx::Owner { uid: sched::current_euid(), userns: sched::ns::current_userns(), mntns: sched::current_mntns() }
+    vfs::fsctx::Owner { uid: sched::current_euid(), gid: sched::current_egid(), userns: sched::ns::current_userns(), mntns: sched::current_mntns() }
 }
 
 /// What a mount takes from its caller beyond the strings: the user namespace that maps
 /// ids in its options, and (mount API) the file objects pinned by FSCONFIG_SET_FD.
-struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind> }
-impl MountExtra { fn current() -> MountExtra { MountExtra { userns: sched::ns::current_userns(), pin: None } } }
+struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind>, euid: u32, egid: u32 }
+impl MountExtra { fn current() -> MountExtra { MountExtra { userns: sched::ns::current_userns(), pin: None, euid: sched::current_euid(), egid: sched::current_egid() } } }
 
 fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
     const FSOPEN_CLOEXEC: usize = 1;
@@ -10396,7 +10396,7 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
         SET_PATH | SET_PATH_EMPTY => {
             // Resolved now, against the directory descriptor in `aux`: the mount sees a
             // namespace path, not text to re-resolve later.
-            if aux != -100 && aux < 0 { return -22; }
+            if aux != -100 && aux < 0 { return -9; }
             let raw = match copy_user_path(val_ptr) { Ok(v) => v, Err(e) => return e };
             if raw.is_empty() {
                 if cmd != SET_PATH_EMPTY { return -2; }
@@ -10417,8 +10417,14 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
         _ => Vec::new(),
     };
     let val = match core::str::from_utf8(&val) { Ok(v) => v, Err(_) => return -22 };
-    vfs::fsctx::with(id, |c| {
+    let mut set_pin_key = false;
+    let res = vfs::fsctx::with(id, |c| {
         if c.phase != Phase::Config && c.phase != Phase::Reconfig { return -16; } // EBUSY
+        // What attach will accept: source and fuse data go through a 256-byte copy, other
+        // option strings through 1024.
+        let cap = if c.ty.name.starts_with("fuse") { 256 } else { 1024 };
+        if key == "source" && val.len() >= 256 { return -36; }
+        if cmd != SET_FLAG && c.cx.data_string().len() + key.len() + val.len() + 2 >= cap { return -36; }
         let t = c.ty.params;
         let r = match cmd {
             SET_FLAG => c.cx.set_flag(t, key),
@@ -10427,11 +10433,14 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
             SET_PATH | SET_PATH_EMPTY => c.cx.set_fd_or_path(t, key, val, false),
             _ => c.cx.set_fd_or_path(t, key, val, true),
         };
-        if r.is_ok() {
-            if let Some(k) = pin { c.pins.retain(|p| p.0 != key); c.pins.push((alloc::string::String::from(key), k)); }
-        }
+        if r.is_ok() { set_pin_key = true; }
         match r { Ok(()) => 0, Err(e) => fsctx_neg(e) }
-    }).unwrap_or(-9)
+    }).unwrap_or(-9);
+    // A successful set of a key replaces whatever it pinned before; SET_FD pins the new file.
+    if set_pin_key && res == 0 {
+        match pin { Some(k) => vfs::fsctx::set_pin(id, key, k), None => vfs::fsctx::clear_pin(id, key) }
+    }
+    res
 }
 
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
@@ -10510,6 +10519,7 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
         if c.phase == Phase::Consumed { return Err(-16); } // EBUSY: already fsmounted
         if c.phase != Phase::Created { return Err(-22); }
         c.phase = Phase::Consumed; // one detached mount per created context
+        for p in c.pins.iter() { vfs::fsctx::pin_inc(&p.1); }
         Ok((c.cx.clone(), c.ty, c.name.clone(), c.owner, c.pins.clone()))
     }) { Some(Ok(x)) => x, Some(Err(e)) => return e, None => return -9 };
     let (cx, ty, name, owner, pins) = snap;
@@ -10521,7 +10531,7 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
     if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
     if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
     if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
-    let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new(), owner) { Ok(i) => i, Err(e) => return e as isize };
+    let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new(), owner) { Ok(i) => i, Err(e) => { vfs::fsctx::drop_pins(pins.into_iter().map(|p| p.1)); return e as isize } };
     vfs::fsctx::with(nid, |c| { c.cx = cx; c.mflags = m; c.pins = pins; });
     let fd = vfs::install_fsctx(current_pid(), nid, flags & FSMOUNT_CLOEXEC != 0);
     if fd < 0 { vfs::fsctx::put(nid); }
@@ -10576,19 +10586,22 @@ fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, flags: usize) -> isize {
     if flags & T_SYMLINKS != 0 { tk = match ns_follow_links(tk) { Ok(k) => k, Err(e) => return e }; }
     let to = tk.ns_bytes().to_vec();
     // One attacher: Mount -> Attaching under the table lock; reverted on failure.
-    let (cx, name, mflags, pins, owner) = match vfs::fsctx::with(cid, |c| {
+    let (cx, name, mflags, pin, owner) = match vfs::fsctx::with(cid, |c| {
         if c.owner.mntns != mns { return Err(-22); }
         if c.phase != Phase::Mount { return Err(-22); }
         c.phase = Phase::Attaching;
-        Ok((c.cx.clone(), c.name.clone(), c.mflags, c.pins.clone(), c.owner))
+        let pin = c.pins.iter().find(|p| p.0 == "fd").map(|p| p.1);
+        if let Some(k) = &pin { vfs::fsctx::pin_inc(k); }
+        Ok((c.cx.clone(), c.name.clone(), c.mflags, pin, c.owner))
     }) { Some(Ok(x)) => x, Some(Err(e)) => return e, None => return -9 };
     let src: Vec<u8> = cx.source.clone().map(|s| s.into_bytes()).unwrap_or_else(|| name.clone());
     let data = cx.data_string().into_bytes();
     let mut ex = MountExtra::current();
-    ex.userns = owner.userns;
-    ex.pin = pins.iter().find(|p| p.0 == "fd").map(|p| p.1);
+    ex.userns = owner.userns; ex.euid = owner.uid; ex.egid = owner.gid;
+    ex.pin = pin;
     let r = do_mount(MStr::Kernel(&src), MStr::Kernel(&to), MStr::Kernel(&name), mflags, MStr::Kernel(&data), &ex);
     vfs::fsctx::with(cid, |c| c.phase = if r == 0 { Phase::Attached } else { Phase::Mount });
+    if let Some(k) = pin { vfs::fsctx::drop_pins([k]); }
     r
 }
 
@@ -10672,8 +10685,8 @@ fn kpath_is_dir(kp: &KPath) -> Result<bool, isize> {
 fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u32, Vec<u8>), isize> {
     let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
     let o = vfs::parse_tmpfs_opts(&data).map_err(|e| e as isize)?;
-    let uid = match o.uid { Some(v) => sched::ns::to_k(0, ex.userns, v).ok_or(-22isize)?, None => sched::current_euid() };
-    let gid = match o.gid { Some(v) => sched::ns::to_k(1, ex.userns, v).ok_or(-22isize)?, None => sched::current_egid() };
+    let uid = match o.uid { Some(v) => sched::ns::to_k(0, ex.userns, v).ok_or(-22isize)?, None => ex.euid };
+    let gid = match o.gid { Some(v) => sched::ns::to_k(1, ex.userns, v).ok_or(-22isize)?, None => ex.egid };
     let mode = o.mode.unwrap_or(0o1777);
     let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {

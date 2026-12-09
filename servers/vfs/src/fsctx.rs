@@ -28,7 +28,7 @@ pub enum Phase {
 
 /// Who opened the context: credentials, user namespace and mount namespace at fsopen/fspick.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Owner { pub uid: u32, pub userns: u16, pub mntns: u16 }
+pub struct Owner { pub uid: u32, pub gid: u32, pub userns: u16, pub mntns: u16 }
 
 pub struct Ctx {
     pub cx: FsContext,
@@ -63,11 +63,43 @@ pub fn create(ty: &'static TypeEntry, name: &[u8], phase: Phase, target: Vec<u8>
 }
 pub fn get(id: u32) { if let Some(c) = CTX.lock().get_mut(&id) { c.refs += 1; } }
 pub fn put(id: u32) {
-    let mut t = CTX.lock();
-    if let Some(c) = t.get_mut(&id) {
-        c.refs = c.refs.saturating_sub(1);
-        if c.refs == 0 { t.remove(&id); }
-    }
+    let dead = {
+        let mut t = CTX.lock();
+        match t.get_mut(&id) {
+            Some(c) => {
+                c.refs = c.refs.saturating_sub(1);
+                if c.refs == 0 { t.remove(&id) } else { None }
+            }
+            None => None,
+        }
+    };
+    // The pinned files are released with the table lock dropped (a device close is an IPC).
+    if let Some(c) = dead { drop_pins(c.pins.into_iter().map(|p| p.1)); }
+}
+
+/// Take one reference on a file object a context pins (SET_FD).
+pub fn pin_inc(k: &crate::VnodeKind) { crate::pin_inc(k); }
+/// Release references taken by `pin_inc`. Never call with a lock held.
+pub fn drop_pins(ks: impl IntoIterator<Item = crate::VnodeKind>) { for k in ks { crate::pin_dec(&k); } }
+/// Pin `k` under `key` (replacing and releasing an older pin of that key).
+pub fn set_pin(id: u32, key: &str, k: crate::VnodeKind) {
+    pin_inc(&k);
+    let old = with(id, |c| {
+        let mut old = Vec::new();
+        c.pins.retain(|p| if p.0 == key { old.push(p.1); false } else { true });
+        c.pins.push((alloc::string::String::from(key), k));
+        old
+    });
+    match old { Some(o) => drop_pins(o), None => drop_pins([k]) }
+}
+/// Forget the pin of `key`, if any.
+pub fn clear_pin(id: u32, key: &str) {
+    let old = with(id, |c| {
+        let mut old = Vec::new();
+        c.pins.retain(|p| if p.0 == key { old.push(p.1); false } else { true });
+        old
+    });
+    if let Some(o) = old { drop_pins(o); }
 }
 pub fn with<R>(id: u32, f: impl FnOnce(&mut Ctx) -> R) -> Option<R> { CTX.lock().get_mut(&id).map(f) }
 pub fn count() -> usize { CTX.lock().len() }

@@ -4252,6 +4252,15 @@ fn device_open_inc(open_id: u32) {
     }
 }
 
+/// A context's pin of a file object (fsconfig SET_FD): only dynamic-device opens carry a
+/// refcounted identity here, so only those are pinned (and kept from being reused).
+pub(crate) fn pin_inc(k: &VnodeKind) {
+    if let VnodeKind::DynamicDevice { open_id, .. } = k { device_open_inc(*open_id); }
+}
+pub(crate) fn pin_dec(k: &VnodeKind) {
+    if let VnodeKind::DynamicDevice { port, dev_id, open_id } = k { device_close(*port, *dev_id, *open_id); }
+}
+
 /// Drop one fd's reference to a dynamic-device open. The server is told
 /// (VFS_CLOSE) only when the LAST fd goes away — previously every close of a
 /// duplicate sent one, and the dup2-overwrite path sent none at all.

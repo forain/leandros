@@ -2701,26 +2701,37 @@ unsafe fn fsx_double_body() -> bool {
 }
 unsafe fn test_fsctx_double_attach() -> bool { fsx_in_ns(b"fsctx_double_attach\0", fsx_double_body) }
 
-/// FSCONFIG_SET_FD takes the file at fsconfig time: closing the number and reusing it for
-/// another file changes nothing (a /dev/null there is not a /dev/fuse: that would be EBADF).
+/// FSCONFIG_SET_FD takes the file at fsconfig time and keeps its open alive: closing the
+/// number, reusing it for /dev/null, and opening /dev/fuse again (the freed open identity
+/// must not be handed to the new open) changes nothing. Both contexts mount their own connection.
+unsafe fn fsx_fuse_ctx(fdnum: i32) -> isize {
+    let fd = fsx_open(b"fuse\0");
+    if fd < 0 { return -1; }
+    if fsx_str(fd, b"source\0", b"vt\0") != 0 { return -1; }
+    if syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, fdnum as usize) as isize != 0 { return -1; }
+    if fsx_cmd(fd, FSC_CREATE) != 0 { return -1; }
+    fd
+}
 unsafe fn test_fsctx_fd_pinned() -> bool {
     let name = b"fsctx_fd_pinned\0";
     mkdir(b"/mnt/vt_fsp\0".as_ptr(), 0o755);
+    mkdir(b"/mnt/vt_fsq\0".as_ptr(), 0o755);
     let a = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
-    if a < 0 { return report(name, true); } // no fuse device in this build
-    let fd = fsx_open(b"fuse\0");
-    if fd < 0 { close(a); return report(name, false); }
-    let mut ok = fsx_str(fd, b"source\0", b"vt\0") == 0
-        && syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, a as usize) as isize == 0;
-    ok = ok && fsx_cmd(fd, FSC_CREATE) == 0;
+    if a < 0 { return report(name, false); }
+    let c1 = fsx_fuse_ctx(a);
     close(a);
     let z = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
-    ok = ok && z == a; // lowest free number: the same one
-    let m = fsx_mount(fd, 0);
-    let r = if m >= 0 { fsx_attach(m, b"/mnt/vt_fsp\0") } else { m };
-    if r == 0 { let _ = syscall2(166, b"/mnt/vt_fsp\0".as_ptr() as usize, 0); }
-    // The original (now closed) connection is what the mount sees: not EBADF.
-    ok = ok && r != -9;
+    let b = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if c1 < 0 || b < 0 { return report(name, false); }
+    let c2 = fsx_fuse_ctx(b);
+    let mut ok = c2 >= 0 && z == a;
+    let m1 = fsx_mount(c1, 0);
+    let m2 = if c2 >= 0 { fsx_mount(c2, 0) } else { -1 };
+    let r1 = if m1 >= 0 { fsx_attach(m1, b"/mnt/vt_fsp\0") } else { -1 };
+    let r2 = if m2 >= 0 { fsx_attach(m2, b"/mnt/vt_fsq\0") } else { -1 };
+    ok = ok && r1 == 0 && r2 == 0;
+    let _ = syscall2(166, b"/mnt/vt_fsp\0".as_ptr() as usize, 0);
+    let _ = syscall2(166, b"/mnt/vt_fsq\0".as_ptr() as usize, 0);
     report(name, ok)
 }
 
