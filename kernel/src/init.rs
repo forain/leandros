@@ -192,8 +192,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // dmabuf hook uses. Registered here because this crate is the one place
     // that already depends on both.
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
-    // `sysfs.synth=0` leaves /sys to the disk image (older images only).
-    if !crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "sysfs.synth=0")) {
+    {
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }

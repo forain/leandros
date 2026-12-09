@@ -51,7 +51,7 @@ pub fn node(path: &str) -> Option<Spec> {
     if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 }); }
     let pw: Vec<u8> = p.to_vec();
     let store: Store = Arc::new(move |data: &[u8], cx: &Cx| {
-        if !sysclass::write_allowed(cx.fsuid == 0, cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
+        if !sysclass::write_allowed(cx.userns == 0 && cx.caps & (1u64 << 1) != 0, /* CAP_DAC_OVERRIDE */ cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
         let r = sysclass::write(&pw, data);
         vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::CLASS);
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }

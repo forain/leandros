@@ -14,9 +14,14 @@ extern "C" {
 /// (name, size, state) of every loaded module.
 pub fn modules() -> Vec<(String, usize, String)> {
     let mut buf = alloc::vec![0u8; 8192];
-    // SAFETY: `buf` is valid for `cap` bytes; the report copies at most `cap`.
-    let n = unsafe { arch_kmod_report(buf.as_mut_ptr(), buf.len()) };
-    let text = core::str::from_utf8(&buf[..n.min(8192)]).unwrap_or("");
+    let mut n;
+    loop {
+        // SAFETY: `buf` is valid for `cap` bytes; the report copies at most `cap`.
+        n = unsafe { arch_kmod_report(buf.as_mut_ptr(), buf.len()) };
+        if n < buf.len() || buf.len() >= (1 << 20) { break; }
+        let l = buf.len() * 2; buf = alloc::vec![0u8; l]; // possibly truncated: grow and ask again
+    }
+    let text = core::str::from_utf8(&buf[..n.min(buf.len())]).unwrap_or("");
     text.lines().filter_map(|l| {
         let mut f = l.split(' ');
         let name = f.next()?;
@@ -53,7 +58,7 @@ impl DirProvider for ModDir {
                 o.extend_from_slice(format!("{sz}\n").as_bytes());
             })),
             b"refcnt" => Some(attr(|o| o.extend_from_slice(b"0\n"))),
-            b"taint" => Some(attr(|_| {})),
+            b"taint" => Some(attr(|o| o.push(b'\n'))),
             _ => None,
         }
     }
@@ -81,4 +86,15 @@ pub fn build(s: &Arc<Synth>) {
     let _ = s.add_path("module", Spec::dir_with(Arc::new(Modules)));
     let _ = s.add_path("kernel/security", Spec::dir(0o755));
     let _ = s.add_path("kernel/uevent_seqnum", attr(|o| o.extend_from_slice(format!("{}\n", vfs_server::sysfs_ev::seq()).as_bytes())));
+    // Linux's `uevent_helper` (no helper is ever run here): a harmless root-writable attribute.
+    let show: Show = Arc::new(|o: &mut Vec<u8>| { o.extend_from_slice(&HELPER.lock()); o.push(b'\n'); });
+    let store: fscore::synth::Store = Arc::new(|d: &[u8], cx: &fscore::Cx| {
+        if !(cx.userns == 0 && cx.caps & (1u64 << 1) != 0) { return Err(fscore::EACCES); } // CAP_DAC_OVERRIDE
+        let t = d.strip_suffix(b"\n").unwrap_or(d);
+        *HELPER.lock() = t[..t.len().min(255)].to_vec();
+        Ok(d.len())
+    });
+    let _ = s.add_path("kernel/uevent_helper", Spec::attr_rw(show, store));
 }
+
+static HELPER: spin::Mutex<Vec<u8>> = spin::Mutex::new(Vec::new());

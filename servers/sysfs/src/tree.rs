@@ -93,14 +93,18 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
         dirs(s, &["bus/platform/drivers/v3d"]);
     } else {
         link(s, &format!("{devdir}/subsystem"), &format!("{to_sys}/bus/pci"));
-        text(s, &format!("{devdir}/uevent"), &pci_uevent());
+        pci_attr(s, &devdir, "uevent", &pci_uevent());
         pci_attr(s, &devdir, "vendor", &format!("0x{PCI_VENDOR:04x}\n"));
         pci_attr(s, &devdir, "device", &format!("0x{PCI_DEVICE:04x}\n"));
         pci_attr(s, &devdir, "subsystem_vendor", &format!("0x{PCI_SUBVENDOR:04x}\n"));
         pci_attr(s, &devdir, "subsystem_device", &format!("0x{PCI_SUBDEVICE:04x}\n"));
         pci_attr(s, &devdir, "revision", &format!("0x{PCI_REVISION:02x}\n"));
         pci_attr(s, &devdir, "class", &format!("0x{PCI_CLASS:06x}\n"));
-        let _ = s.add_path(&format!("{devdir}/config"), Spec::bin(&pci_config(), 0o444));
+        {
+            let (n, d) = (b"config".to_vec(), pci_config());
+            let show: Show = Arc::new(move |out: &mut Vec<u8>| match backend_attr(&n) { Some(v) => out.extend_from_slice(&v), None => out.extend_from_slice(&d) });
+            let _ = s.add_path(&format!("{devdir}/config"), Spec::attr(show));
+        }
         if let Some(ino) = s.resolve(&devdir) { let _ = s.set_provider(ino, Arc::new(BackendAttrs)); }
         // Firefox's RDD broker policy is built from the files that exist here; Intel iHD reads
         // `driver` (readlink), `irq` and `resource`.
@@ -125,6 +129,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
         link(s, &format!("class/drm/{node}"), &format!("../../{devdir}/drm/{node}"));
         link(s, &format!("dev/char/{DRM_MAJOR}:{minor}"), &format!("../../{devdir}/drm/{node}"));
     }
+    vfs_server::sysdrm::set_card_target(&format!("../../{devdir}/drm/card0"));
     // /sys/block is the whole-disk view (libflatpak's bwrap setup binds it).
     link(s, "block", "class/block");
     dirs(s, &["class/input", "class/power_supply", "class/backlight", "firmware/acpi", "fs/cgroup"]);

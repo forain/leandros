@@ -5037,7 +5037,39 @@ static int sysfsmount_case(int m) {
     if (umount(d) != 0) return 96;
     return 0;
 }
+static int sysfs_nocap_case(int arg) {
+    (void)arg;
+    struct { unsigned v; int pid; } hdr = { 0x20080522, 0 };
+    unsigned data[6] = {0};
+    if (syscall(SYS_capset, &hdr, data) != 0) return 2;
+    int fd = open("/sys/kernel/uevent_helper", O_WRONLY);
+    if (fd < 0) return 0;
+    int r = write(fd, "x\n", 2);
+    close(fd);
+    return r < 0 ? 0 : 1;
+}
+static int sysfs_mntcount_case(int arg) {
+    (void)arg;
+    if (arg == 1 && unshare(CLONE_NEWNS) != 0) return 2;
+    int n = read_mi("/proc/self/mountinfo"), c = 0;
+    for (int i = 0; i < n; i++) if (!strcmp(MI[i].mp, "/sys")) c++;
+    return c == 1 ? 0 : 1;
+}
+static void sysfsfix_tests(void) {
+    int fd = open("/sys/kernel/uevent_helper", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    report("sysfs_trunc_open", fd >= 0);
+    report("sysfs_trunc_write", fd >= 0 && write(fd, "hello\n", 6) == 6);
+    if (fd >= 0) close(fd);
+    char b[32] = {0}; int rf = open("/sys/kernel/uevent_helper", O_RDONLY);
+    report("sysfs_trunc_readback", rf >= 0 && read(rf, b, sizeof b - 1) > 0 && !strncmp(b, "hello", 5));
+    if (rf >= 0) close(rf);
+    fd = open("/sys/kernel/uevent_helper", O_WRONLY | O_TRUNC); if (fd >= 0) { if (write(fd, "\n", 1) < 0) {} close(fd); }
+    report("sysfs_write_needs_cap_dac_override", nn_in_child(sysfs_nocap_case, 0) == 1);
+    report("sysfs_mount_once_init", nn_in_child(sysfs_mntcount_case, 0) == 1);
+    report("sysfs_mount_once_newns", nn_in_child(sysfs_mntcount_case, 1) == 1);
+}
 static void sysfsmount_suite(void) {
+    sysfsfix_tests();
     report("sysfsmount_root", nn_in_child(sysfsmount_case, 0));
     report("sysfsmount_newns", nn_in_child(sysfsmount_case, 1));
     report("sysfsmount_userns_netns", nn_in_child(sysfsmount_case, 2));
@@ -5072,8 +5104,15 @@ static void sysfshotplug_suite(void) {
     s1 = sysfs_seq();
     if (n1 <= n0) printf("  hp: n0=%d n1=%d n2=%d s0=%ld s1=%ld\n", n0, n1, n2, s0, s1);
     report("sysfshotplug_add_listed", n1 > n0);
+    char nn[300] = ""; struct stat hst;
+    { DIR *d = opendir("/sys/class/input"); struct dirent *e; int best = -1;
+      while (d && (e = readdir(d))) { int k; if (sscanf(e->d_name, "event%d", &k) == 1 && k > best) { best = k; snprintf(nn, sizeof nn, "/sys/class/input/%s", e->d_name); } }
+      if (d) closedir(d); }
+    report("sysfshotplug_stat_after_plug", nn[0] && stat(nn, &hst) == 0 && stat(nn, &hst) == 0);
     report("sysfshotplug_seqnum_moves", s0 >= 0 && s1 > s0);
     ioctl(ufd, 0x5502); close(ufd);
+    /* Straight after the unplug (no wait): the dcache must not serve the vanished node as ESTALE. */
+    report("sysfshotplug_stat_after_unplug", nn[0] && stat(nn, &hst) != 0 && errno == ENOENT);
     for (i = 0; i < 20; i++) { n2 = sysfs_count_dir("/sys/class/input"); if (n2 == n0) break; usleep(100000); }
     report("sysfshotplug_remove_unlisted", n2 == n0);
 }

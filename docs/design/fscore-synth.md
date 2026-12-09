@@ -20,9 +20,12 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   per read. Attributes report size 4096 (Linux), `Bin` the exact length, links the target length. Open files are
   `DIRECT_IO` (never page-cached). `read_user` (pread path) takes a fresh snapshot.
 * **Writes**: `store(data, cx)`, only on attributes that have one (open for write is EACCES otherwise); other mutations are
-  EPERM (`create/link/unlink/rename`, `truncate`).
+  EPERM (`create/link/unlink/rename`). `setattr(SIZE)` is ignored (O_TRUNC redirects work, as in Linux kernfs). A write longer
+  than 4096 is cut to 4096 (the count returned is what was taken). The sysfs `store`s require the initial userns and
+  CAP_DAC_OVERRIDE (`uevent_helper`, legacy class attributes), not just uid 0.
 * **poll/notify**: `notify(ino)` bumps the node version; a handle that has read an older version polls
-  `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 or a store re-arms it.
+  `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 or a store re-arms it. NOT wired to `VFS_POLL`: fscore's serve does
+  not answer `VFS_POLL` for synth nodes, so a poll() on a sysfs fd is not woken by `notify` (open item below).
 * **Copying** to/from the caller goes through two function pointers (`Synth::with_copy`); the kernel passes the faulting-safe
   `sched::uaccess::copy_raw` (returns bytes NOT copied), host tests use memcpy.
 
@@ -49,8 +52,10 @@ and bumps the uevent sequence number. Emitters: block (`sync_disks` finding new 
 (input add/remove, DRM `change`), v4l2 `sysfs_add`, `sysclass::set_sysclass_ops/set_acpi_tables`, attribute writes through
 `legacy.rs` (backlight), the kmod registry (add / state / remove). `servers/sysfs/src/lib.rs::apply_events()` runs before every
 fscore request in process context: it `take()`s the bits and calls `Synth::refresh(root)` on the registry roots of each area
-(`AREAS`): provider-made nodes are revalidated (vanished ones forgotten, so lookups answer ENOENT at once) and an attribute whose
-text changed is `notify`'d (POLLPRI|POLLERR). Nothing walks a registry on a timer; the 1 s entry TTL only bounds how long the
+(`AREAS`) and bumps the mount's dcache epoch (`Serve::bump_ns_gen`), so unplugged nodes answer ENOENT and plugged ones appear at
+once. Provider-made nodes are revalidated; only this explicit event forgets a vanished node (a failed provider lookup in a
+request, e.g. from a chrooted caller, answers ESTALE/ENOENT to that caller without dropping a node others can see), and every
+revalidated node is `notify`'d unconditionally (no before/after `show()` snapshots). Nothing walks a registry on a timer; the 1 s entry TTL only bounds how long the
 kernel-side dentry cache may keep a name between two requests. `/sys/kernel/uevent_seqnum` is the bus sequence number.
 
 ## The path intercepts are gone
@@ -75,6 +80,7 @@ mount) are from this lane.
 
 ## Not done (open)
 * `/sys/fs/f2fs/<dev>/` attributes (needs a per-mount hook in the f2fs server), `/sys/kernel/mm/transparent_hugepage` (no consumer).
-* Blocked pollers are only re-evaluated when the next sysfs request arrives (no waker is wired from `emit` to the poll waiters).
-* Attribute `show` snapshots are cloned per read window (attributes are page-sized); a zero-copy window needs the lock held
-  across the user copy.
+* Poll: `VFS_POLL` is not wired for synth nodes (no per-node wake key, no waker from `emit`/`notify`), so `POLLPRI|POLLERR`
+  from `Synth::poll` is only seen by a direct caller; TODO (lane kernfs3 left it: needs a serve VFS_POLL handler plus a kernel
+  wake key per node).
+* Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.

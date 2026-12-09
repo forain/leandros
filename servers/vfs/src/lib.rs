@@ -2613,7 +2613,7 @@ const RF_NOSUID: u32 = 2;
 
 /// Pseudo filesystems the VFS serves itself (no server port), each its own anonymous device.
 const PSEUDO_MOUNTS: &[(&[u8], &str)] = &[
-    (b"/proc", "proc"), (b"/sys", "sysfs"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"),
+    (b"/proc", "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"),
     (b"/dev/mqueue", "mqueue"), (b"/sys/fs/cgroup", "cgroup2"),
 ];
 
@@ -7734,7 +7734,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     }
     if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
     for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
-    for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"), (b"/sys", "sysfs")] {
+    for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
     }
     let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();

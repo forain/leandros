@@ -39,6 +39,7 @@ fn apply_events() {
     let bits = vfs_server::sysfs_ev::take();
     if bits == 0 { return; }
     let Some(fs) = tree() else { return };
+    if let Some(sv) = MOUNT.lock().as_ref().and_then(|m| fscore::serve::get(m.port)) { sv.bump_ns_gen(); }
     for (bit, roots) in AREAS {
         if bits & bit != 0 { for r in *roots { fs.refresh(r); } }
     }

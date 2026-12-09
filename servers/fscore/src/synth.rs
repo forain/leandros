@@ -242,9 +242,8 @@ impl Synth {
             }
         }
         for ino in dynamic {
-            let before = self.snapshot(ino).ok().map(|x| x.0);
-            if self.revalidate(ino).is_err() { continue; }
-            if before.is_some() && self.snapshot(ino).ok().map(|x| x.0) != before { self.notify(ino); }
+            if self.revalidate_ev(ino, true).is_err() { continue; }
+            self.notify(ino);
         }
     }
 
@@ -297,7 +296,11 @@ impl Synth {
     }
 
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
-    fn revalidate(&self, ino: u64) -> R<()> {
+    fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false) }
+
+    /// `forget`: an explicit remove event (`refresh`) may drop the node; plain requests only answer ESTALE, since a
+    /// failed provider lookup can be caller-specific and the node is visible to others.
+    fn revalidate_ev(&self, ino: u64, forget: bool) -> R<()> {
         let (parent, name, p) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
@@ -307,7 +310,7 @@ impl Synth {
         let p = p.ok_or(ESTALE)?;
         match p.lookup(&name) {
             Some(spec) => { let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec); } Ok(()) }
-            None => { Self::forget_dyn(&mut self.st.lock(), parent, &name, ino); Err(ESTALE) }
+            None => { if forget { Self::forget_dyn(&mut self.st.lock(), parent, &name, ino); } Err(ESTALE) }
         }
     }
 
@@ -383,11 +386,7 @@ impl InodeOps for Synth {
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
             Some(spec) => { let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec); Self::entry_of(&st, i) }
-            None => {
-                let mut st = self.st.lock();
-                if let Some(i) = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() { Self::forget_dyn(&mut st, dir.0, name, i); }
-                Err(ENOENT)
-            }
+            None => Err(ENOENT),
         }
     }
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
@@ -411,7 +410,7 @@ impl InodeOps for Synth {
         Ok((a, if st.nodes[&ino.0].dynamic { DYN_TTL_NS } else { TTL_FOREVER }))
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
-        if sa.mask & sa::SIZE != 0 { return Err(EPERM); }
+        // sa::SIZE (O_TRUNC) is ignored like Linux kernfs: attributes have no stored length.
         let mut st = self.st.lock();
         let n = st.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
@@ -493,9 +492,14 @@ impl FileOps for Synth {
             let mut st = self.st.lock();
             if let Some(h) = st.handles.get_mut(&fh.0) { h.snap = snap; h.have = true; h.seen = ver; }
         }
-        let snap = { let st = self.st.lock(); st.handles.get(&fh.0).map(|h| h.snap.clone()) };
-        // Clone-free would need the lock across the copy; attributes are small (page-sized).
-        self.read_window(&snap.ok_or(EBADF)?, off, dst, len)
+        // Copy only the requested window out of the lock (the user copy may fault).
+        let win = {
+            let st = self.st.lock();
+            let h = st.handles.get(&fh.0).ok_or(EBADF)?;
+            let o = (off as usize).min(h.snap.len());
+            h.snap[o..o + (h.snap.len() - o).min(len)].to_vec()
+        };
+        self.read_window(&win, 0, dst, len)
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.revalidate(ino.0)?;
@@ -508,10 +512,10 @@ impl FileOps for Synth {
     fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let store = {
             let st = self.st.lock();
-            if let Some(h) = st.handles.get(&fh.0) { if !h.wr { return Err(EBADF); } }
+            match st.handles.get(&fh.0) { Some(h) if h.wr => {} _ => return Err(EBADF) }
             match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
         };
-        if len > 4096 { return Err(EFBIG); }
+        let len = len.min(4096);
         let mut buf = alloc::vec![0u8; len];
         if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
         let r = store(&buf, cx)?;
