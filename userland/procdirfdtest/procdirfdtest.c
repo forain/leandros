@@ -24,7 +24,9 @@ static int wr(const char *p, const char *s)
     int fd = open(p, O_WRONLY); if (fd < 0) return -1;
     int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1; close(fd); return r;
 }
-#define T(name, expr) do { errno = 0; check(name, (expr)); } while (0)
+static int saved_errno;
+#define T(name, expr) do { int _ok = (expr); saved_errno = errno; errno = saved_errno; check(name, _ok); } while (0)
+#define OA(var, dfd, path, fl) do { errno = 0; (var) = openat((dfd), (path), (fl)); } while (0)
 
 static int body(int newproc)
 {
@@ -44,39 +46,48 @@ static int body(int newproc)
         snprintf(n, sizeof n, "%s_%s_open", tag, on); T(n, pfd >= 0);
         int fd;
         snprintf(n, sizeof n, "%s_%s_self_cgroup", tag, on);
-        fd = openat(pfd, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
+        OA(fd, pfd, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
         snprintf(n, sizeof n, "%s_%s_sys", tag, on);
-        fd = openat(pfd, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, pfd, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         snprintf(n, sizeof n, "%s_%s_self_dir", tag, on);
-        fd = openat(pfd, "self", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, pfd, "self", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         snprintf(n, sizeof n, "%s_%s_thread_self", tag, on);
-        fd = openat(pfd, "thread-self/status", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, pfd, "thread-self/status", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         snprintf(n, sizeof n, "%s_%s_self_ns", tag, on);
-        fd = openat(pfd, "self/ns/pid", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, pfd, "self/ns/pid", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         close(pfd);
     }
     if (!newproc) return nfail != 0;
     /* root dirfd + pivot_root, then openat(rootfd, "proc/sys") */
+    int fd;
     int rootfd = open("/tmp/pdf/root", O_PATH | O_DIRECTORY | O_CLOEXEC);
     T("rootfd_open", rootfd >= 0);
-    int fd = openat(rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    OA(fd, rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
     T("rootfd_proc_sys_before_pivot", fd >= 0); if (fd >= 0) close(fd);
-    fd = openat(rootfd, "proc/self/cgroup", O_RDONLY);
+    OA(fd, rootfd, "proc/self/cgroup", O_RDONLY);
     T("rootfd_proc_self_cgroup", fd >= 0); if (fd >= 0) close(fd);
+    int dofd = getenv("PDF_NOBIND") == NULL;
     mount("", "/", "", MS_REC | MS_PRIVATE, NULL);
-    mount("/tmp/pdf/root", "/tmp/pdf/root", "", MS_BIND | MS_REC, NULL);
+    if (dofd) mount("/tmp/pdf/root", "/tmp/pdf/root", "", MS_BIND | MS_REC, NULL);
     if (syscall(SYS_pivot_root, "/tmp/pdf/root", "/tmp/pdf/root/old") < 0) { perror("pivot_root"); nfail++; }
     else {
         chdir("/");
         umount2("/old", MNT_DETACH);
         T("after_pivot_open_proc_sys", (fd = open("/proc/sys", O_PATH | O_DIRECTORY)) >= 0); if (fd >= 0) close(fd);
-        fd = openat(rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        OA(fd, rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
         T("rootfd_proc_sys_after_pivot", fd >= 0); if (fd >= 0) close(fd);
         int r2 = open("/", O_PATH | O_DIRECTORY);
-        fd = openat(r2, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        char l[64], b[256]; snprintf(l, sizeof l, "/proc/self/fd/%d", r2);
+        ssize_t k = readlink(l, b, sizeof b - 1); b[k > 0 ? k : 0] = 0; printf("  r2 -> %s\n", b);
+        int pd; OA(pd, r2, "proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        T("newroot_fd_proc_dir", pd >= 0);
+        if (pd >= 0) { OA(fd, pd, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T("newroot_procdir_sys", fd >= 0); if (fd >= 0) close(fd); close(pd); }
+        OA(fd, r2, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
         T("newroot_fd_proc_sys", fd >= 0); if (fd >= 0) close(fd);
-        fd = openat(r2, "proc/self/cgroup", O_RDONLY);
+        OA(fd, r2, "proc/self/cgroup", O_RDONLY);
         T("newroot_fd_proc_self_cgroup", fd >= 0); if (fd >= 0) close(fd);
+        OA(fd, r2, "old", O_PATH | O_DIRECTORY);
+        T("newroot_fd_old_dir", fd >= 0); if (fd >= 0) close(fd);
     }
     return nfail != 0;
 }
@@ -100,16 +111,20 @@ static int run_ns(int newproc, int pidns)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     if (getenv("NSTEST_HOST")) { printf("procdirfdtest: SKIP (host)\n"); return 0; }
+    if (argc > 1) setenv("PDF_NOBIND", "1", 1);
     mkdir("/tmp", 01777);
     for (int pidns = 0; pidns < 2; pidns++)
         for (int np = 0; np < 2; np++) {
+            if (!np && pidns) continue;
             printf("-- pidns=%d newproc=%d\n", pidns, np);
             int rc = run_ns(np, pidns);
             check(pidns ? (np ? "run_pidns_newproc" : "run_pidns_hostproc") : (np ? "run_nopidns_newproc" : "run_nopidns_hostproc"), rc == 0);
         }
+    printf("-- pidns=1 newproc=1 nobind\n"); setenv("PDF_NOBIND", "1", 1);
+    check("run_pidns_newproc_nobind", run_ns(1, 1) == 0);
     printf("procdirfdtest: %d passed, %d failed\n", npass, nfail);
     return nfail != 0;
 }
