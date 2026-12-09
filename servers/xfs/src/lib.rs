@@ -19,6 +19,8 @@
 extern crate alloc;
 extern crate mm;
 
+mod fsimpl;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
@@ -81,10 +83,12 @@ pub struct Knobs {
     pub norecovery: bool,
     pub refuse_dirty: bool,
     pub cache_mb: u32,
+    /// `fscore.fs=` lists xfs (or is absent): requests go through `fscore::serve`.
+    pub fscore: bool,
 }
 
 impl Knobs {
-    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8 };
+    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true };
 
     /// Parse the `xfs.*` tokens of a kernel command line.
     pub fn from_cmdline(cmdline: &str) -> Knobs {
@@ -92,6 +96,7 @@ impl Knobs {
         for t in cmdline.split_ascii_whitespace() {
             if let Some(v) = t.strip_prefix("xfs.mountro=") { k.mountro = v != "0"; }
             else if let Some(v) = t.strip_prefix("xfs.dirty=") { k.norecovery = v == "norecovery"; k.refuse_dirty = v == "refuse"; }
+            else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = v.split(',').any(|x| x == "xfs" || x == "all"); }
             else if let Some(v) = t.strip_prefix("xfs.cache_mb=") {
                 if let Ok(n) = v.parse::<u32>() { k.cache_mb = n.clamp(1, 256); }
             }
@@ -214,6 +219,8 @@ struct XMount {
     fs: Fs<RoBlk>,
     files: Mutex<Vec<Option<OFile>>>,
     keys: Mutex<BTreeSet<u64>>,
+    /// `fscore::serve` handler (knob `fscore.fs=xfs`, default on); none = the legacy request path below.
+    serve: spin::Once<Arc<fscore::serve::Serve>>,
 }
 
 static MOUNTS: Mutex<Vec<Arc<XMount>>> = Mutex::new(Vec::new());
@@ -311,8 +318,13 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
     let p = port::create(0).ok_or(ENOMEM)?;
     let m = Arc::new(XMount {
         port: p, dev: dev_idx, prefix: mount_point, fs,
-        files: Mutex::new(Vec::new()), keys: Mutex::new(BTreeSet::new()),
+        files: Mutex::new(Vec::new()), keys: Mutex::new(BTreeSet::new()), serve: spin::Once::new(),
     });
+    if knobs.fscore {
+        let s = fscore::serve::Serve::new(Arc::new(fsimpl::XfsFs::new(&m)), mount_point);
+        m.serve.call_once(|| s.clone());
+        fscore::serve::register(p, s);
+    }
     // The fence goes up before the port is reachable: from here on nobody can write the device.
     blkdev::fence_ro(dev_idx);
     MOUNTS.lock().push(m.clone());
@@ -336,6 +348,7 @@ pub fn unmount(mount_point: &str) -> bool {
             None => return false,
         }
     };
+    if let Some(sv) = m.serve.get() { fscore::serve::unregister(m.port); sv.shutdown(); }
     let keys: Vec<u64> = m.keys.lock().iter().copied().collect();
     for k in keys { mm::pagecache::drop_file(k); }
     vfs_server::unregister_mount(mount_point);
@@ -596,6 +609,9 @@ fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize 
 /// the file offset is untouched. Negative errno on failure.
 pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     let Some(m) = mount_by_port(port) else { return EBADF as isize };
+    if let Some(sv) = m.serve.get() {
+        return match sv.file(file_id) { Some((_, true)) => EISDIR as isize, Some((ino, false)) => sv.read_at(ino, pos, dst, len), None => EBADF as isize };
+    }
     let (ino, dir) = match m.file_ino(file_id) { Ok(x) => x, Err(er) => return er as isize };
     if dir { return EISDIR as isize; }
     match m.iget(ino) { Ok(ip) => pc_read(&m, &ip, pos, dst, len), Err(er) => er as isize }
@@ -619,6 +635,7 @@ impl fscore::fast::FastFs for XfsFast {
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
         let m = mount_by_port(port)?;
+        if let Some(sv) = m.serve.get() { return match sv.file(file_id) { Some((ino, false)) => Some(ino), _ => None }; }
         match m.file_ino(file_id) { Ok((ino, false)) => Some(ino), _ => None }
     }
     fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
@@ -629,6 +646,7 @@ impl fscore::fast::FastFs for XfsFast {
     }
     fn close(&self, port: u32, file_id: u64) {
         if let Some(m) = mount_by_port(port) {
+            if let Some(sv) = m.serve.get() { sv.close(file_id); return; }
             if let Some(f) = m.files.lock().get_mut(file_id as usize) { *f = None; }
         }
     }
@@ -647,6 +665,7 @@ fn is_mutating(tag: u64) -> bool {
 
 fn xfs_dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let Some(m) = mount_by_port(port) else { return e(EIO) };
+    if let Some(sv) = m.serve.get() { return sv.handle(&vfs_server::FSCORE_HOST, msg, caller); }
     // The fence is in front of everything: no mutating request is even decoded.
     if is_mutating(msg.tag) { return e(EROFS); }
     let cred = vfs_server::cred_of(caller);

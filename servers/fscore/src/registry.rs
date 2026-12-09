@@ -17,6 +17,11 @@ use spin::Mutex;
 use crate::traits::Fs;
 use crate::types::{FsInfo, SbId};
 
+/// Global cache epoch: advanced when a mount namespace or the mount table changes. Every
+/// `serve` dentry/inode records the epoch it was made in and misses when it differs.
+pub static NS_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+pub fn ns_changed() { NS_EPOCH.fetch_add(1, SeqCst); }
+
 /// Placeholder for the per-mount dentry cache (lane 5).
 pub struct DCache;
 /// Placeholder for the per-mount inode cache (lane 5).

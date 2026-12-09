@@ -75,6 +75,9 @@ pub trait FileOps {
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     fn write_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// Cached read into user-or-kernel memory `dst` (TRANSITIONAL until the filemap lane owns the
+    /// page cache: the filesystem fills `dst` itself through its own cache). Returns bytes read.
+    fn read_user(&self, _ino: Ino, _off: u64, _dst: *mut u8, _len: usize) -> R<usize> { Err(EOPNOTSUPP) }
 }
 
 pub trait AddressSpaceOps {

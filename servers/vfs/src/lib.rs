@@ -2706,6 +2706,7 @@ pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fst
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
+        fscore::ns_changed();
         m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         recount_tmp_nested(&*m);
     }
@@ -2764,6 +2765,7 @@ pub fn unregister_mount(prefix: &str) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
         fscore::fast::detach(slot.port);
+        fscore::ns_changed();
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         recount_tmp_nested(&*m);
@@ -14556,6 +14558,9 @@ pub enum FhFs {
     /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
     /// still yields an identity-only handle that open_by_handle_at refuses.
     NoExport,
+    /// A mount served by `fscore::serve` (xfs): handle = (ino, di_gen), decoded by the volume
+    /// itself (`Serve::ino_path`), independent of renames and remounts.
+    Fscore,
     /// Anything else: table-backed like Kernfs.
     Other,
 }
@@ -14576,6 +14581,7 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
         return if !synth && is_f2fs_path(p) { FhFs::F2fs } else { FhFs::Kernfs };
     }
     if let Some(port) = find_mount_port(p) {
+        if fscore::serve::get(port).is_some() { return FhFs::Fscore; }
         let m = MOUNTS.lock();
         if let Some(e) = m.iter().find(|e| e.in_use && e.port == port) {
             if e.fstype == "f2fs" { return FhFs::F2fs; }
@@ -14591,7 +14597,7 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
 static FH_TABLE: Mutex<alloc::vec::Vec<((u64, u64), alloc::vec::Vec<u8>)>> = Mutex::new(alloc::vec::Vec::new());
 
 pub fn fh_remember(id: (u64, u64), path: &[u8]) {
-    if matches!(fh_fs(path), FhFs::NoExport) { return; }
+    if matches!(fh_fs(path), FhFs::NoExport | FhFs::Fscore) { return; }
     // Block sysfs nodes carry registered ids (id + generation): no table entry.
     if block::is_sysfs_ino(id.1) && block::is_sysfs_path(path) { return; }
     // Overlay nodes decode by registered id too.
@@ -14658,6 +14664,12 @@ fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), 
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
     if block::is_sysfs_path(host) { return block::sysfs_node_id(host).map_or(0, |i| i.1); }
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
+    if fh_fs(host) == FhFs::Fscore {
+        return match find_mount_port(host).and_then(fscore::serve::get) {
+            Some(sv) => sv.handle_gen(&FSCORE_HOST, id.1).unwrap_or(0),
+            None => 0,
+        };
+    }
     if fh_fs(host) != FhFs::F2fs { return 0; }
     f2fs_ino_path(host, id.1).map(|r| r.2).unwrap_or(0)
 }
@@ -14709,6 +14721,17 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
                 }
                 Err(_) => None,
             };
+        }
+        FhFs::Fscore => {
+            let port = find_mount_port(mp)?;
+            let sv = fscore::serve::get(port)?;
+            let rel = sv.ino_path(&FSCORE_HOST, ino, gen).ok()?;
+            let mut p = sv.prefix.as_bytes().to_vec();
+            while p.len() > 1 && p.last() == Some(&b'/') { p.pop(); }
+            if p == b"/" { p.clear(); }
+            p.extend_from_slice(&rel);
+            if p.is_empty() { p.push(b'/'); }
+            return Some(p);
         }
         FhFs::Kernfs | FhFs::Other => {}
     }
@@ -19029,4 +19052,41 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
             val_reply(l as u64)
         }
     }
+}
+
+// ── fscore::serve host ───────────────────────────────────────────────────────────────────────
+/// The VFS side of `fscore::serve::Serve`: user memory, stat layout, clock, credentials,
+/// symlink-redirect parking. One instance serves every fscore-served mount.
+pub struct FscoreHost;
+pub static FSCORE_HOST: FscoreHost = FscoreHost;
+
+impl fscore::serve::Host for FscoreHost {
+    fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
+    fn cstr<'a>(&self, p: u64) -> &'a [u8] {
+        unsafe {
+            let ptr = p as *const u8;
+            let mut n = 0;
+            while *ptr.add(n) != 0 { n += 1; }
+            core::slice::from_raw_parts(ptr, n)
+        }
+    }
+    fn put(&self, dst: u64, src: &[u8]) -> bool {
+        src.is_empty() || unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) } == 0
+    }
+    fn write_stat(&self, ptr: u64, ino: u64, a: &fscore::Attr) {
+        write_stat_full_rdev(ptr as usize, a.mode, a.nlink as u64, a.size, ino, a.uid, a.gid, a.rdev);
+        unsafe { sched::uaccess::copy_raw((ptr as *mut u8).add(64), &a.blocks as *const u64 as *const u8, 8); }
+        let ts = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+        write_stat_times(ptr as usize, ts(a.atime_ns), ts(a.mtime_ns), ts(a.ctime_ns));
+    }
+    fn write_statfs(&self, ptr: u64, s: &fscore::StatFs) {
+        let v = StatfsVals {
+            f_type: s.magic as u64, bsize: s.bsize as u64, blocks: s.blocks, bfree: s.bfree, bavail: s.bavail,
+            files: s.files, ffree: s.ffree, fsid: 0, namelen: s.namelen as u64,
+        };
+        write_statfs(ptr as usize, &v);
+    }
+    fn now_ns(&self) -> u64 { sched::monotonic_ns() }
+    fn strict_links(&self) -> bool { sched::strict_links() }
+    fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
 }
