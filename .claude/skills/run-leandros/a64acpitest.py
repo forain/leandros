@@ -90,8 +90,10 @@ def main(argv):
         l = line(r"\[ACPI\] FADT PSCI conduit \w+")
         verdict("fadt", bool(l), l[:100])
         if booted:
-            _, out = sh("grep -c ^processor /proc/cpuinfo", 30)
-            verdict("smp", out.strip().splitlines()[-1:] == ["4"], out.strip()[-20:])
+            _, out = sh("echo SMP=$(grep -c ^processor /proc/cpuinfo)", 30)
+            # kernel log lines can interleave on the shared serial console
+            sm = re.findall(r"^SMP=(\d+)\s*$", out, re.M)
+            verdict("smp", sm[-1:] == ["4"], out.strip()[-20:])
             rc, out = sh("test -b /dev/vda && echo vda-ok", 30)
             verdict("pci", "vda-ok" in out, out.strip()[-30:])
         else:
