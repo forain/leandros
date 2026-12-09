@@ -896,6 +896,13 @@ fn reap_hung(o: &DiskOps) {
     }
 }
 
+/// Keep `pages` pinned for a timed-out zero-copy request on registry device `idx` until the
+/// controller has been stopped past `epoch` (used by the f2fs O_DIRECT read path).
+pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
+    if let Some(o) = ops() { reap_hung(o); }
+    HUNG.lock().push(HungPins { idx: idx as u8, epoch, pages: pages.to_vec() });
+}
+
 /// Pages still pinned for timed-out zero-copy requests (diagnostics).
 pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
 

@@ -10,9 +10,9 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5};
 use crate::churn::{out, out_dec, path};
 
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MPROTECT: usize = 226; pub const STATX: usize = 291; pub const FSYNC: usize = 82; pub const FTRUNC: usize = 46; }
+mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MPROTECT: usize = 226; pub const STATX: usize = 291; pub const FSYNC: usize = 82; pub const FTRUNC: usize = 46; pub const FCNTL: usize = 25; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const MPROTECT: usize = 10; pub const STATX: usize = 332; pub const FSYNC: usize = 74; pub const FTRUNC: usize = 77; }
+mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const MPROTECT: usize = 10; pub const STATX: usize = 332; pub const FSYNC: usize = 74; pub const FTRUNC: usize = 77; pub const FCNTL: usize = 72; }
 #[cfg(target_arch = "aarch64")]
 const O_DIRECT: i32 = 0o200000;
 #[cfg(target_arch = "x86_64")]
@@ -163,6 +163,86 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     let mut sx = [0u32; 64];
     let rc = syscall5(nr::STATX, AT_FDCWD, p as usize, 0, 0x2000 | 0x7ff, sx.as_mut_ptr() as usize);
     if rc != 0 || sx[0] & 0x2000 == 0 || sx[38] == 0 || sx[39] == 0 || sx[38] & (sx[38] - 1) != 0 { ok &= fail(b"statx dioalign", rc); }
+
+    // 11b. fcntl F_SETFL toggles O_DIRECT on the open description (GNU dd clears it before its
+    // last short block): F_GETFL reports it, and the I/O rule follows it, both ways.
+    {
+        let gfl = |f: i32| syscall3(nr::FCNTL, f as usize, 3, 0);
+        let sfl = |f: i32, v: isize| syscall3(nr::FCNTL, f as usize, 4, v as usize);
+        let fl = gfl(fd);
+        if fl < 0 || fl & O_DIRECT as isize == 0 { ok &= fail(b"F_GETFL reports O_DIRECT", fl); }
+        let n = pread(fd, r, 100, 0); if n != EINVAL { ok &= fail(b"direct before clear", n); }
+        let rc = sfl(fd, fl & !(O_DIRECT as isize));
+        let fl2 = gfl(fd);
+        if rc < 0 || fl2 < 0 || fl2 & O_DIRECT as isize != 0 { ok &= fail(b"F_SETFL clear O_DIRECT", fl2); }
+        let n = pread(fd, r, 100, 1); if n != 100 { ok &= fail(b"unaligned read after clear", n); }
+        let n = pwrite(fd, w, 100, 3); if n != 100 { ok &= fail(b"unaligned write after clear", n); }
+        let rc = sfl(fd, fl2 | O_DIRECT as isize);
+        let fl3 = gfl(fd);
+        if rc < 0 || fl3 < 0 || fl3 & O_DIRECT as isize == 0 { ok &= fail(b"F_SETFL set O_DIRECT", fl3); }
+        let n = pread(fd, r, 100, 0); if n != EINVAL { ok &= fail(b"direct after set", n); }
+        // A buffered fd gains O_DIRECT.
+        let fl4 = gfl(bfd);
+        sfl(bfd, fl4 | O_DIRECT as isize);
+        let n = pread(bfd, r, 100, 0); if n != EINVAL { ok &= fail(b"set O_DIRECT on buffered fd", n); }
+        sfl(bfd, fl4 & !(O_DIRECT as isize));
+        let n = pread(bfd, r, 100, 0); if n != 100 { ok &= fail(b"clear on buffered fd", n); }
+    }
+
+    // 11c. O_DSYNC / O_SYNC writes are accepted and complete (durability itself: f2fscommit/f2fscrash).
+    {
+        const O_DSYNC: i32 = 0o10000;
+        const O_SYNC: i32 = 0o4010000;
+        let sfd = open(p, O_RDWR | O_DSYNC, 0);
+        let n = pwrite(sfd, w, P, 0); if n != P as isize { ok &= fail(b"O_DSYNC pwrite", n); }
+        let n = write(sfd, w, 100); if n != 100 { ok &= fail(b"O_DSYNC write", n); }
+        close(sfd);
+        let sfd = open(p, O_RDWR | O_SYNC | O_DIRECT, 0);
+        let n = pwrite(sfd, w, P, 0); if n != P as isize { ok &= fail(b"O_SYNC|O_DIRECT pwrite", n); }
+        close(sfd);
+    }
+
+    // 11d. truncate / reuse racing a direct read never exposes another file's data: X holds
+    // pattern 1; a child truncates X, writes pattern-2 data to Z (reusing the freed blocks), and
+    // regrows X with pattern 1. A direct read of X may see pattern 1, zeros or a short read: never 2.
+    {
+        let mut xb = [0u8; 256]; let xp = path(&mut xb, dir, b"odx", None);
+        let mut zb = [0u8; 256]; let zp = path(&mut zb, dir, b"odz", None);
+        unlink(xp); unlink(zp);
+        let xs = 256 * 1024;
+        let xfd = open(xp, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        let xd = open(xp, O_RDWR | O_DIRECT, 0);
+        fill(w, xs, 1);
+        write(xfd, w, xs); fsync(xfd);
+        let pid = fork();
+        if pid == 0 {
+            let cw = abuf(xs); fill(cw, xs, 1);
+            let zw = abuf(xs); fill(zw, xs, 2);
+            for _ in 0..200 {
+                syscall3(nr::FTRUNC, xfd as usize, 0, 0);
+                let zfd = open(zp, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+                write(zfd, zw, xs); fsync(zfd); close(zfd);
+                lseek(xfd, 0, 0); write(xfd, cw, xs);
+            }
+            exit(0);
+        }
+        let mut bad = false;
+        for _ in 0..200 {
+            for i in 0..xs { *r.add(i) = 0; }
+            let n = pread(xd, r, xs, 0);
+            if n > 0 {
+                for i in 0..n as usize {
+                    let b = *r.add(i);
+                    if b != 0 && b != (i as u8).wrapping_mul(7).wrapping_add(1) { bad = true; break; }
+                }
+            }
+            if bad { break; }
+        }
+        let mut st = 0i32;
+        wait4(pid, &mut st, 0, core::ptr::null_mut());
+        if bad { ok &= fail(b"foreign data after truncate race", 0); }
+        close(xfd); close(xd); unlink(xp); unlink(zp);
+    }
 
     // 11. informational: 1 MiB read/write MB/s, direct vs buffered (cache warm for the buffered read).
     {

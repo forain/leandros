@@ -419,7 +419,7 @@ impl Serve {
     /// normalises aarch64) gets the direct-I/O alignment rule (EINVAL, `crate::dio`).
     pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
         let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
-        if direct { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
+        if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
         self.read_at(ino, off, dst, len)
     }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
@@ -437,6 +437,12 @@ impl Serve {
         let a = |n| arg(msg, n);
         let prefix = self.prefix;
         match msg.tag {
+            VFS_SETDIRECT => {
+                match self.files.lock().get_mut(a(0) as usize).and_then(|f| f.as_mut()) {
+                    Some(f) => { if a(1) != 0 { f.flags |= 0o40000 } else { f.flags &= !0o40000 }; reply(0) }
+                    None => er(EBADF),
+                }
+            }
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
                 match self.walk(host, rel(prefix, full), full, msg.tag == VFS_STAT, &c, &cx) {

@@ -39,4 +39,23 @@
   `odirect_misaligned_einval`, `odirect_short_read_eof` in `userland/xfsrotest` (key `xfsro`).
 * Open edges: the zero-copy read DMA is only exercised on NVMe (`blkzc`); QEMU virtio-blk runs the bounce path.
   No unwritten-extent state exists in f2fs yet (fallocate preallocation, lane fsrange2, must read as zeros through
-  `IoMapKind::Unwritten` when it lands). O_DIRECT|O_APPEND does not check EOF alignment. fsx -Z is not in the image.
+  `IoMapKind::Unwritten` when it lands). O_DIRECT|O_APPEND checks the live EOF (sampled just before the write; a concurrent extender can still move it). STATX_DIOALIGN reports fixed 512/512, not max(512, device logical block size). fsx -Z is not in the image.
+
+## Review fixes (lane odirect2)
+
+* **Hung DMA**: `dio_read_run` returns `DioRes::{Ok, Err, Hung}`. On `Hung` the pins are parked with
+  `vfs_server::block::park_hung_pins` (released after the controller-stop epoch, as the raw-disk path) and
+  `read_unlocked_ex` returns -EIO at once: no retry, no cached fallback, so a stuck request can never DMA old data
+  into a buffer the caller thinks it re-read.
+* **fcntl(F_SETFL)** changes O_DIRECT on the open file description: the VFS forwards `VFS_SETDIRECT(file_id, on)` to
+  f2fs (`SlotFast.dio`) and xfs (`OFile.direct` / serve `flags`), set and clear; F_GETFL reads the VFS flags. GNU dd
+  `oflag=direct` clears O_DIRECT before its last short block.
+* **O_SYNC / O_DSYNC**: a successful write on such a mounted fd runs the fsync / fdatasync path (`FSYNC_KIND_FILE`
+  / `FSYNC_KIND_DATA`). O_DIRECT alone gives no durability (no device cache flush), as on Linux.
+* **Stale direct read**: `DIO_INFLIGHT` counts unlocked direct reads per hashed inode (like `inode_dio_wait`);
+  truncate and free wait (bounded) for it before freeing blocks, and a read that is not fresh zeroes the user range
+  before redoing, so another file's data is never left in the buffer.
+* Kernel-buffer callers (sendfile / copy_file_range / splice, kernel-half addresses) skip the user alignment rule and
+  use the buffered path.
+* Tests: `f2fstest odirect` adds F_SETFL set/clear + F_GETFL on direct and buffered fds, O_DSYNC/O_SYNC writes, and a
+  200-round truncate/reuse race against direct reads (no pattern-2 bytes).

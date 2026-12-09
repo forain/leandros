@@ -48,6 +48,7 @@ use fscore::proto::{
     VFS_SYMLINK,
     VFS_FD_PATH,
     VFS_INO_PATH,
+    VFS_SETDIRECT,
     VFS_FSTAT,
     VFS_READLINK,
     VFS_LINK,
@@ -2542,6 +2543,36 @@ fn gen_slot(port: u32, ino: u32) -> &'static atomic::AtomicU32 {
 /// flight. Called with the mount-table lock held. (The kernel page cache is
 /// updated, not invalidated, by the request itself once it completes: see
 /// "Page cache glue".)
+/// Unlocked O_DIRECT reads in flight per hashed inode (as `DATA_GEN`): Linux `inode_dio_wait`.
+/// Incremented under the mount lock when the plan is made, decremented after the DMA ends; the
+/// DMA path takes no mount lock, so truncate/free (under it) may wait for it to drain and no
+/// other file's data can ever land in a user buffer that is still being filled.
+static DIO_INFLIGHT: [atomic::AtomicU32; GEN_SLOTS] = [const { atomic::AtomicU32::new(0) }; GEN_SLOTS];
+
+fn dio_inflight_slot(port: u32, ino: u32) -> &'static atomic::AtomicU32 {
+    let h = ((port as u64) << 32 | ino as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54;
+    &DIO_INFLIGHT[h as usize % GEN_SLOTS]
+}
+
+/// Wait (bounded: a stuck device must not wedge the mount) until no unlocked direct read of
+/// `ino` is in flight. Called before blocks are freed.
+fn dio_wait(port: u32, ino: u32) {
+    let c = dio_inflight_slot(port, ino);
+    let mut n = 0u64;
+    while c.load(atomic::Ordering::Acquire) != 0 && n < 200_000_000 { core::hint::spin_loop(); n += 1; }
+}
+
+/// Zero `len` bytes of user memory at `dst` (a direct read that cannot return what it fetched).
+fn zero_user(dst: *mut u8, len: usize) {
+    static ZEROS: [u8; 4096] = [0; 4096];
+    let mut o = 0;
+    while o < len {
+        let n = (len - o).min(ZEROS.len());
+        if unsafe { sched::uaccess::copy_raw(dst.add(o), ZEROS.as_ptr(), n) } != 0 { break; }
+        o += n;
+    }
+}
+
 fn data_changed(ms: &MountState, ino: u32) {
     gen_slot(ms.port, ino).fetch_add(1, atomic::Ordering::AcqRel);
 }
@@ -3197,10 +3228,15 @@ fn reap_orphans() {
 const DIO_ZC_MIN: usize = 32 * 1024;
 const DIO_ZC_MAX: usize = 512 * 1024;
 
+/// Outcome of [`dio_read_run`]: `Hung` = a DMA timed out, the device may still write into the
+/// user buffer (pins parked), so the caller must fail with EIO and never retry or fall back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DioRes { Ok, Err, Hung }
+
 /// Read `nblk` device blocks at block `phys` into `dst` (user memory): pinned zero-copy DMA in
 /// chunks while the driver accepts it, the plain block read for the rest. The pages stay pinned for
 /// the whole DMA (a timed-out request keeps its pins forever: the device may still write into them).
-fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> bool {
+fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> DioRes {
     let mut done = 0usize; // blocks
     if nblk * BLOCK_SIZE >= DIO_ZC_MIN && (dst as usize) & (BLOCK_SIZE - 1) == 0 {
         let mut pages = [0u64; DIO_ZC_MAX / BLOCK_SIZE];
@@ -3212,8 +3248,13 @@ fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> bool {
             match virtio_blk::rw_pages(dev, false, phys + done as u64, &pages[..np]) {
                 virtio_blk::ZcRes::Done => { sched::unpin_user_pages(&pages[..np]); }
                 virtio_blk::ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); break; }
-                virtio_blk::ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); return false; }
-                virtio_blk::ZcRes::Hung(_) => return false, // pins deliberately kept
+                virtio_blk::ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); return DioRes::Err; }
+                virtio_blk::ZcRes::Hung(epoch) => {
+                    // The controller may still DMA into these pages: keep them pinned until it
+                    // has been stopped (as the raw-disk path in vfs/block.rs).
+                    vfs_server::block::park_hung_pins(dev, epoch, &pages[..np]);
+                    return DioRes::Hung;
+                }
             }
             vfs_server::F2FS_DIO_ZC_BYTES.fetch_add((np * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
             done += np;
@@ -3221,10 +3262,22 @@ fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> bool {
     }
     if done < nblk {
         vfs_server::F2FS_DIO_BOUNCE_BYTES.fetch_add(((nblk - done) * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
-        return virtio_blk::read_blocks(dev, phys + done as u64,
-            unsafe { core::slice::from_raw_parts_mut(dst.add(done * BLOCK_SIZE), (nblk - done) * BLOCK_SIZE) });
+        // Through a kernel buffer, 256 KiB at a time, then a fault-tolerant copy to the user pages:
+        // the driver's plain memcpy must not touch user memory (SMAP), and the cached-block copies
+        // (`copy_raw`) that precede this in the same request close the user-access window.
+        const CH: usize = 64;
+        let mut tmp: alloc::vec::Vec<u8> = alloc::vec![0u8; CH.min(nblk - done) * BLOCK_SIZE];
+        while done < nblk {
+            let n = CH.min(nblk - done);
+            if !virtio_blk::read_blocks(dev, phys + done as u64, &mut tmp[..n * BLOCK_SIZE]) { return DioRes::Err; }
+            if unsafe { sched::uaccess::copy_raw(dst.add(done * BLOCK_SIZE), tmp.as_ptr(), n * BLOCK_SIZE) } != 0 {
+                return DioRes::Err;
+            }
+            done += n;
+        }
+        return DioRes::Ok;
     }
-    true
+    DioRes::Ok
 }
 
 /// The mapping of the extent that covers byte `off` of `ino` (fscore iomap_begin, `IoOp::Read`/`Direct`
@@ -3264,8 +3317,19 @@ fn dio_sync_cache(port: u32, ino: u32) -> bool {
     pc_flush_dirty_keys(key, key)
 }
 
+/// True for a kernel-half address (both architectures use the upper canonical half for the kernel).
+#[inline]
+fn is_kernel_addr(a: usize) -> bool { a >= 0xffff_8000_0000_0000 }
+
 /// O_DIRECT read of `len` bytes at `pos` into `dst`.
 fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
+    // A kernel buffer (sendfile / copy_file_range / splice) has no user alignment contract: take
+    // the buffered path, as Linux falls back for those.
+    if is_kernel_addr(dst as usize) {
+        let r = pc_read(port, ino, pos, dst, len, PcMode::Read);
+        if r > 0 { pc_atime(port, ino); }
+        return r;
+    }
     if let Err(e) = fscore::dio::check_align(pos, len as u64, dst as u64) { return e.neg() as isize; }
     if len == 0 { return 0; }
     if !dio_sync_cache(port, ino) { return -5; }
@@ -3278,7 +3342,22 @@ fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
 /// O_DIRECT write: alignment (the append position is the live EOF, checked by the caller's length
 /// and address only), then the dirty mapped pages first, then the ordinary write.
 fn dio_write(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller_pid: u32) -> (isize, u64) {
-    let pos = match at { WritePos::At(p) => p, WritePos::Append => 0 };
+    if is_kernel_addr(buf as usize) { return write_at(port, slot, buf, total, at, caller_pid); }
+    let pos = match at {
+        WritePos::At(p) => p,
+        // Append goes to the live EOF: check that offset (sampled just before the write; a
+        // concurrent extender can still move it, which then writes unaligned like a plain
+        // O_APPEND race, never corrupts).
+        WritePos::Append => {
+            let ino = slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire));
+            if ino == 0 { 0 } else {
+                with_mount(port, |ms| {
+                    let ib = nat_lookup(ms, ino);
+                    if ib == 0 { 0 } else { inode_size(ms.cache.read(ms.dev, ib as u64)) }
+                }).unwrap_or(0)
+            }
+        }
+    };
     if let Err(e) = fscore::dio::check_align(pos, total as u64, buf) { return (e.neg() as isize, pos); }
     if total == 0 { return (0, pos); }
     if let Some(s) = slot_fast(port, slot) {
@@ -5931,6 +6010,7 @@ fn free_inode_data_and_nodes(ms: &mut MountState, ino: u32) {
 }
 
 fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
+    dio_wait(ms.port, ino);
     data_changed(ms, ino);
     // The inode is going away: so do its cached pages (a doomed round
     // dropping them early costs a re-read, nothing else).
@@ -6027,6 +6107,7 @@ fn truncate_to(ms: &mut MountState, ino: u32, new_len: u64) {
 }
 
 fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
+    dio_wait(ms.port, ino);
     data_changed(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return; }
@@ -6334,6 +6415,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                 if let Some(f) = finish { f(ms, ino, pos, n); }
                 return Plan::Done(n as isize);
             }
+            if zc { dio_inflight_slot(ms.port, ino).fetch_add(1, atomic::Ordering::AcqRel); }
             Plan::Io { n, dev: ms.dev, ino, pos, gen }
         });
         let (n, dev, ino, pos, gen) = match plan {
@@ -6341,10 +6423,22 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
             Some(Plan::Done(r)) => return r,
             Some(Plan::Io { n, dev, ino, pos, gen }) => (n, dev, ino, pos, gen),
         };
-        let ok = runs.iter().all(|r| if zc { dio_read_run(dev, r.phys as u64, unsafe { dst.add(r.off) }, r.nblk) }
-            else { virtio_blk::read_blocks(dev, r.phys as u64,
+        let mut hung = false;
+        let ok = runs.iter().all(|r| if zc {
+                match dio_read_run(dev, r.phys as u64, unsafe { dst.add(r.off) }, r.nblk) {
+                    DioRes::Ok => true,
+                    DioRes::Err => false,
+                    DioRes::Hung => { hung = true; false }
+                }
+            } else { virtio_blk::read_blocks(dev, r.phys as u64,
                 unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }) });
+        if zc { dio_inflight_slot(port, ino).fetch_sub(1, atomic::Ordering::AcqRel); }
+        // A timed-out DMA: the device may still write the user buffer. No retry, no cached fallback.
+        if hung { return -5; }
         let fresh = ok && gen_slot(port, ino).load(atomic::Ordering::Acquire) == gen;
+        // Bytes of a stale or failed direct read are already in the user buffer (another file's
+        // data if the blocks were reused): never leave them there.
+        if zc && !fresh { zero_user(dst, n); }
         if fresh {
             let Some(f) = finish else { return n as isize };
             // The position update and atime, if the file (and, for read(2),
@@ -9422,6 +9516,16 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
                 pc_atime(port, ino);
             }
             return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
+        }
+        VFS_SETDIRECT => {
+            // fcntl(F_SETFL) set or cleared O_DIRECT on an open file.
+            return match slot_fast(port, arg(msg, 0) as usize) {
+                Some(s) if s.ino.load(atomic::Ordering::Acquire) != 0 => {
+                    s.dio.store(arg(msg, 1) != 0, atomic::Ordering::Relaxed);
+                    val_reply(0)
+                }
+                _ => err_reply(-9),
+            };
         }
         VFS_WRITE => {
             // `VFS_WRITE(file_id, buf_ptr, count, append)`. `append` is the

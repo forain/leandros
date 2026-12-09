@@ -502,7 +502,7 @@ fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize 
 /// filesystem is read-only so there is no dirty cache to flush and nothing to invalidate; holes read
 /// as zeros and the read stops at EOF.
 fn pc_read_ex(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize, direct: bool) -> isize {
-    if direct { if let Err(er) = fscore::dio::check_align(pos, len as u64, dst as u64) { return -(er.0 as isize); } }
+    if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(er) = fscore::dio::check_align(pos, len as u64, dst as u64) { return -(er.0 as isize); } }
     if len == 0 || pos >= ip.d.size { return 0; }
     let ino = fscore::Ino(ip.ino);
     let aops = XfsAs { m, ip };
@@ -606,6 +606,13 @@ fn run(m: &Arc<XMount>, msg: &Message, c: &xattr::Cred) -> core::result::Result<
             Ok(reply(0))
         }
         VFS_OPEN => open(m, rel(prefix, cstr(a(0))), cstr(a(0)), a(1), c),
+        VFS_SETDIRECT => {
+            let mut g = m.files.lock();
+            match g.get_mut(a(0) as usize) {
+                Some(Some(f)) => { f.direct = a(1) != 0; Ok(reply(0)) }
+                _ => Err(e(EBADF)),
+            }
+        }
         VFS_CLOSE => {
             let mut g = m.files.lock();
             match g.get_mut(a(0) as usize) {
