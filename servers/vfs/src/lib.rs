@@ -2641,6 +2641,9 @@ pub fn statx_mnt_id(pid: u32, dev: u64) -> u32 {
 /// `statfs.f_fsid` of the mount served on `port`.
 pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).map(|r| r.fsid) }
 
+/// Superblock id of the mount served on `port` (the key of the kernel's mmap/exec registries).
+pub fn mount_sb_by_port(port: u32) -> Option<fscore::SbId> { reg().by_port(port).map(|r| r.id) }
+
 /// Where the `st_dev` of a served stat comes from.
 enum DevSrc {
     /// The reply is not for a mount-backed object (initrd, VFS-internal): leave the buffer.
@@ -2746,6 +2749,7 @@ pub fn list_mounts() -> [MountEntry; MAX_MOUNTS] {
 pub fn unregister_mount(prefix: &str) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
+        fscore::fast::detach(slot.port);
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         recount_tmp_nested(&*m);

@@ -9870,6 +9870,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let device_str = virtio_blk::dev_path(dev_idx);
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
+    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
 
     Some(port)
 }
@@ -9898,6 +9899,30 @@ pub fn pread_by_port(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64
         Ok((ms.open_files[idx].inode, pos))
     };
     read_unlocked(port, dst, len, &resolve, None)
+}
+
+/// `fscore::fast` backend: the direct calls below, unchanged, behind the shared trait.
+struct F2fsFast;
+static F2FS_FAST: F2fsFast = F2fsFast;
+
+impl fscore::fast::FastFs for F2fsFast {
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_fd(port, file_id, dst, len, pos)
+    }
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> isize {
+        pwrite_fd(port, file_id, src, len, pos, append, pid)
+    }
+    fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> { inode_by_port(port, file_id).map(|i| i as u64) }
+    fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_ino_by_port(port, ino as u32, dst, len, pos)
+    }
+    fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_by_port(port, file_id, dst, len, pos)
+    }
+    fn close(&self, port: u32, file_id: u64) { close_by_port(port, file_id) }
+    fn pin(&self, port: u32, ino: u64) { pin_inode(port, ino as u32) }
+    fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
+    fn cache_key(&self, port: u32, ino: u64) -> u64 { page_cache_key(port, ino as u32) }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.

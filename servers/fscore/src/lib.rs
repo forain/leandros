@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod errno;
+pub mod fast;
 pub mod open;
 pub mod proto;
 pub mod registry;

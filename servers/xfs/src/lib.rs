@@ -323,6 +323,7 @@ fn mount_pinned(dev_idx: usize, mount_point: &'static str, knobs: Knobs) -> core
     let device_str = blkdev::dev_path(dev_idx);
     vfs_server::register_mount(mount_point, p, device_str, "xfs");
     vfs_server::set_mount_rdonly_by_port(p, true);
+    if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &XFS_FAST); }
     dbg("[XFS] mounted read-only, ");
     dbg_dec(m.fs.sb.agcount as u64);
     dbg(" AGs, write fence up\n");
@@ -599,6 +600,42 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
     let (ino, dir) = match m.file_ino(file_id) { Ok(x) => x, Err(er) => return er as isize };
     if dir { return EISDIR as isize; }
     match m.iget(ino) { Ok(ip) => pc_read(&m, &ip, pos, dst, len), Err(er) => er as isize }
+}
+
+/// `fscore::fast` backend. Read-only: pwrite keeps the trait's EBADF; mmap and exec work off the same
+/// page cache `pc_read` fills (key = the mount's key base + inode).
+struct XfsFast;
+static XFS_FAST: XfsFast = XfsFast;
+
+impl XfsFast {
+    fn by_ino(port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        let Some(m) = mount_by_port(port) else { return EBADF as isize };
+        match m.iget(ino) { Ok(ip) => pc_read(&m, &ip, pos, dst, len), Err(er) => er as isize }
+    }
+}
+
+impl fscore::fast::FastFs for XfsFast {
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_fd(port, file_id, dst, len, pos)
+    }
+    fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
+        let m = mount_by_port(port)?;
+        match m.file_ino(file_id) { Ok((ino, false)) => Some(ino), _ => None }
+    }
+    fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        Self::by_ino(port, ino, dst, len, pos)
+    }
+    fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_fd(port, file_id, dst, len, pos)
+    }
+    fn close(&self, port: u32, file_id: u64) {
+        if let Some(m) = mount_by_port(port) {
+            if let Some(f) = m.files.lock().get_mut(file_id as usize) { *f = None; }
+        }
+    }
+    fn cache_key(&self, port: u32, ino: u64) -> u64 {
+        match mount_by_port(port) { Some(m) => m.key(ino), None => 1 }
+    }
 }
 
 // ── VFS protocol ────────────────────────────────────────────────────────────────────────────

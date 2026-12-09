@@ -577,3 +577,33 @@ fn getdents(ci: usize, fid: u64, buf: u64, count: usize, c: &Cr) -> Result<Messa
 
 #[allow(dead_code)]
 fn _unused(_: String) {}
+
+// ── fscore::fast backend: positional read/write on an open slot (the descriptor's offset untouched) ──
+
+fn fast_cr(pid: u32) -> Cr { let cred = vfs_server::cred_of(pid); Cr { uid: cred.euid, gid: cred.egid, pid } }
+
+pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64) -> isize {
+    let Some(ci) = conn_by_port(port) else { return -19 };
+    let (id, fh, dir, _) = match nodefile(ci, fid) { Ok(x) => x, Err(m) => return arg(&m, 0) as i64 as isize };
+    if dir { return -21; }
+    let c = fast_cr(0);
+    let count = count.min(1 << 20);
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(maxw(ci));
+        let mut ri = [0u8; 40];
+        ri[0..8].copy_from_slice(&fh.to_le_bytes());
+        ri[8..16].copy_from_slice(&pos.to_le_bytes());
+        ri[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        let r = match call(ci, READ, id, &c, &[&ri]) { Ok(r) => r, Err(x) => { if done > 0 { break; } return x as isize; } };
+        let got = r.len().min(n);
+        if !put(buf + done as u64, &r[..got]) { return if done > 0 { done as isize } else { -14 }; }
+        done += got; pos += got as u64;
+        if got < n { break; }
+    }
+    done as isize
+}
+
+pub fn fast_close(port: u32, fid: u64) {
+    if let Some(ci) = conn_by_port(port) { let _ = close(ci, fid as usize, &fast_cr(0)); }
+}

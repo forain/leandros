@@ -184,10 +184,11 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // through the page cache (`mm::pagecache`) with every other mapping of
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
-    if let Some(cap) = f2fs_server::inode_by_port(port, file_id as u64)
-        .and_then(|ino| mmap_file_register(port, ino))
+    if !fscore::fast::can_exec(port) { return None; }
+    if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
+        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
     {
-        f2fs_server::close_by_port(port, file_id as u64);
+        fscore::fast::close(port, file_id as u64);
         return Some(cap);
     }
     let mut tbl = EXEC_FILES.lock();
@@ -209,9 +210,9 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         crate::serial_print_str("\n[EXEC] EXEC_FILES full: further exec images are backed by inode (MMAP_FILES)\n");
     }
-    let ino = f2fs_server::inode_by_port(port, file_id as u64)?;
-    let cap = mmap_file_register(port, ino)?;
-    f2fs_server::close_by_port(port, file_id as u64);
+    let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+    let cap = mmap_file_register(port, sb, ino)?;
+    fscore::fast::close(port, file_id as u64);
     Some(cap)
 }
 
@@ -226,7 +227,7 @@ fn exec_file_read(cap: usize, offset: u64, dst: *mut u8, len: usize) -> isize {
         Some(e) => e,
         None    => return -9,
     };
-    f2fs_server::pread_by_port(entry.port, entry.file_id as u64, dst, len, offset)
+    fscore::fast::exec_read(entry.port, entry.file_id as u64, dst, len, offset)
 }
 
 /// mm file-retain hook (one reference per live VMA; fork clones retain).
@@ -260,7 +261,7 @@ fn exec_file_release(cap: usize) {
     };
     if let Some(e) = closed {
         file_name_forget(cap);
-        f2fs_server::close_by_port(e.port, e.file_id as u64);
+        fscore::fast::close(e.port, e.file_id as u64);
     }
 }
 
@@ -288,14 +289,17 @@ const MAX_MMAP_FILES: usize = 1 << 20;
 #[derive(Clone, Copy)]
 struct MmapFileEntry {
     port: u32,
-    ino:  u32,
+    sb:   u32,
+    ino:  u64,
+    /// `mm::pagecache` key, fixed at registration (a fault never asks the filesystem for it).
+    key:  u64,
     refs: u32,
 }
 
 struct MmapFiles {
     v:      alloc::vec::Vec<Option<MmapFileEntry>>,
-    /// (port, ino) -> index of its live entry.
-    by_key: alloc::collections::BTreeMap<(u32, u32), usize>,
+    /// (SbId, ino) -> index of its live entry.
+    by_key: alloc::collections::BTreeMap<(u32, u64), usize>,
     /// Indexes of `None` entries, for reuse.
     free:   alloc::vec::Vec<usize>,
 }
@@ -309,7 +313,7 @@ impl MmapFiles {
     /// Clear entry `i` (its last reference went).
     fn remove(&mut self, i: usize) {
         if let Some(Some(e)) = self.v.get(i).copied() {
-            self.by_key.remove(&(e.port, e.ino));
+            self.by_key.remove(&(e.sb, e.ino));
             self.v[i] = None;
             self.free.push(i);
         }
@@ -320,10 +324,11 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
     v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(),
 });
 
-/// Cap for (port, ino), taking one reference (the caller's creation ref).
-fn mmap_file_register(port: u32, ino: u32) -> Option<usize> {
+/// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
+fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+    let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
-    if let Some(&i) = tbl.by_key.get(&(port, ino)) {
+    if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
         if let Some(e) = tbl.v[i].as_mut() { e.refs += 1; }
         return Some(MMAP_CAP_BASE + i);
     }
@@ -335,18 +340,13 @@ fn mmap_file_register(port: u32, ino: u32) -> Option<usize> {
             tbl.v.len() - 1
         }
     };
-    tbl.v[i] = Some(MmapFileEntry { port, ino, refs: 1 });
-    tbl.by_key.insert((port, ino), i);
-    f2fs_server::pin_inode(port, ino);
+    let key = fscore::fast::cache_key(port, ino);
+    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1 });
+    tbl.by_key.insert((sb, ino), i);
+    fscore::fast::pin(port, ino);
     drop(tbl);
-    mm::pagecache::key_get(mmap_cache_key(port, ino));
+    mm::pagecache::key_get(key);
     Some(MMAP_CAP_BASE + i)
-}
-
-/// Page-cache key of inode `ino` on the mount at `port` (never 0). The f2fs
-/// server invalidates the same key when the inode's data changes.
-fn mmap_cache_key(port: u32, ino: u32) -> u64 {
-    f2fs_server::page_cache_key(port, ino)
 }
 
 /// mm file-key hook: inode-backed caps share pages through the page cache;
@@ -356,7 +356,7 @@ fn exec_file_key(cap: usize) -> u64 {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return 0; }
     match MMAP_FILES.lock()[i] {
-        Some(e) => mmap_cache_key(e.port, e.ino),
+        Some(e) => e.key,
         None => 0,
     }
 }
@@ -371,12 +371,12 @@ fn mmap_file_ref(cap: usize, inc: bool) {
         } else {
             e.refs -= 1;
             if e.refs == 0 {
-                let (port, ino) = (e.port, e.ino);
+                let (port, ino, key) = (e.port, e.ino, e.key);
                 tbl.remove(i);
-                f2fs_server::unpin_inode(port, ino);
+                fscore::fast::unpin(port, ino);
                 drop(tbl);
                 file_name_forget(cap);
-                mm::pagecache::key_put(mmap_cache_key(port, ino));
+                mm::pagecache::key_put(key);
                 return;
             }
         }
@@ -390,7 +390,7 @@ fn mmap_file_read(cap: usize, offset: u64, dst: *mut u8, len: usize) -> isize {
         Some(e) => e,
         None    => return -9,
     };
-    f2fs_server::pread_ino_by_port(e.port, e.ino, dst, len, offset)
+    fscore::fast::fault_page(e.port, e.ino, dst, len, offset)
 }
 
 // ── Names of mapped files (/proc/<pid>/maps) ─────────────────────────────────
@@ -434,9 +434,9 @@ fn file_name_from_fd(cap: usize, pid: u32, fd: usize) {
 
 /// The registered cap of inode (port, ino) with a reference taken, if
 /// anything maps it (`mmap_file_ref(cap, false)` releases it).
-fn mmap_cap_get(port: u32, ino: u32) -> Option<usize> {
+fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let mut tbl = MMAP_FILES.lock();
-    let i = *tbl.by_key.get(&(port, ino))?;
+    let i = *tbl.by_key.get(&(sb.0, ino))?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
 }
@@ -3497,8 +3497,8 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
     if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
-            if let Some(cap) = f2fs_server::inode_by_port(port, file_id as u64)
-                .and_then(|ino| mmap_file_register(port, ino))
+            if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
             {
                 tr.kind = 5;
                 let tm = monotonic_ns();
@@ -4660,9 +4660,9 @@ fn pread_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize) ->
     if let Some((port, file_id, flags)) = vfs::mounted_file_of(pid, fd) {
         const O_PATH: u32 = 0o10000000;
         if flags & O_PATH != 0 { return -9; }
-        #[cfg(feature = "drv-xfs-fs")]
-        if xfs_server::owns_port(port) { return xfs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64); }
-        return f2fs_server::pread_fd(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
+        let r = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64);
+        if r != fscore::fast::ENOSYS { return r; }
+        // The filesystem has no direct path: seek/read/seek-back below.
     }
     // A block-device node: positional in the VFS itself, so threads sharing
     // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps
@@ -4713,8 +4713,9 @@ fn pwrite_at(pid: u32, fd: usize, buf_ptr: usize, count: usize, offset: usize, a
         const O_PATH: u32 = 0o10000000;
         const O_APPEND: u32 = 0o2000;
         if flags & O_PATH != 0 { return -9; }
-        return f2fs_server::pwrite_fd(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
-                                      match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid);
+        let r = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
+                                     match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid);
+        if r != fscore::fast::ENOSYS { return r; }
     }
     // A block-device node: positional in the VFS itself, so threads sharing
     // the descriptor cannot interleave their seeks (e2fsprogs reads bitmaps
@@ -4922,7 +4923,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
     // the old end were never resident.
     let mapped = match vfs::vfs_get_node_kind(pid, fd) {
         Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-            f2fs_server::inode_by_port(port, file_id as u64).and_then(|ino| mmap_cap_get(port, ino)),
+            fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
         _ => None,
     };
     let msg = make_vfs_msg(vfs::VFS_FTRUNCATE, &[fd as u64, length as u64]);
@@ -6607,8 +6608,8 @@ fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
         Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-            f2fs_server::inode_by_port(port, file_id as u64)
-                .and_then(|ino| mmap_file_register(port, ino)),
+            fscore::fast::ino_of(port, file_id as u64)
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
         _ => None,
     };
     let _ = sys_close(fd);
@@ -6819,7 +6820,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 }
                 None => {
                     // Registry full — close the stolen mount file, fall back.
-                    f2fs_server::close_by_port(port, file_id as u64);
+                    fscore::fast::close(port, file_id as u64);
                 }
             },
             None => {
@@ -9091,8 +9092,8 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     const O_TRUNC: usize = 0o1000;
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
-            if let Some(cap) = f2fs_server::inode_by_port(port, file_id as u64)
-                .and_then(|ino| mmap_cap_get(port, ino))
+            if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
+                .and_then(|(sb, ino)| mmap_cap_get(sb, ino))
             {
                 sched::zap_backing_all(cap, 0, 0, u64::MAX);
                 mmap_file_ref(cap, false);
