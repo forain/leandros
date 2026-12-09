@@ -105,6 +105,8 @@ pub struct Registry {
     epoch: AtomicUsize,
     readers: [AtomicUsize; 2],
     w: Mutex<Writer>,
+    /// Swapped-out snapshots not yet proven unreferenced (addresses).
+    retired: Mutex<Vec<usize>>,
 }
 
 static EMPTY: Snapshot = Snapshot { mounts: Vec::new() };
@@ -115,6 +117,7 @@ impl Registry {
             cur: AtomicPtr::new(core::ptr::null_mut()),
             epoch: AtomicUsize::new(0),
             readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            retired: Mutex::new(Vec::new()),
             w: Mutex::new(Writer { next_sb: 1, next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
         }
     }
@@ -149,15 +152,20 @@ impl Registry {
     fn publish(&self, list: Vec<Arc<Mount>>) {
         let new = Box::into_raw(Box::new(Snapshot { mounts: list }));
         let old = self.cur.swap(new, SeqCst);
-        let e = self.epoch.fetch_add(1, SeqCst);
-        // Readers that started before the swap hold the old epoch's slot.
+        self.epoch.fetch_add(1, SeqCst);
+        // A snapshot is freed only once BOTH reader slots are empty at a moment after it was
+        // swapped out (every reader that could hold it incremented before the swap and stays
+        // counted). On a timeout it stays on the retire list for a later publish: never freed
+        // under a reader.
+        let mut retired = self.retired.lock();
+        if !old.is_null() { retired.push(old as usize); }
         let mut spins = 0u64;
-        while self.readers[e & 1].load(SeqCst) != 0 {
+        while self.readers[0].load(SeqCst) != 0 || self.readers[1].load(SeqCst) != 0 {
             core::hint::spin_loop();
             spins += 1;
-            if spins > 200_000_000 { return; } // wedged reader: leak the old snapshot, never free it
+            if spins > 200_000_000 { return; }
         }
-        if !old.is_null() { drop(unsafe { Box::from_raw(old) }); }
+        for p in retired.drain(..) { drop(unsafe { Box::from_raw(p as *mut Snapshot) }); }
     }
 
     fn current(&self) -> Vec<Arc<Mount>> {

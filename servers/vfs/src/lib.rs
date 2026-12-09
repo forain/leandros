@@ -2626,6 +2626,18 @@ pub fn mount_dev_by_port(port: u32) -> u64 {
 /// Mount id of the mount whose `st_dev` is `dev` (statx `stx_mnt_id`, mountinfo's first field).
 pub fn mnt_id_of_dev(dev: u64) -> Option<u32> { reg().by_dev(dev).map(|r| r.mnt_id) }
 
+/// statx `stx_mnt_id` for a file on `dev`, as the caller sees it in /proc/self/mountinfo: its
+/// own mount namespace's id when it has a private tree, else the registry's. A dev with no
+/// mount in either (hidden superblocks, anonymous objects) gets an id in a range no mountinfo
+/// prints, never the raw dev (which would alias a registry id).
+pub fn statx_mnt_id(pid: u32, dev: u64) -> u32 {
+    let ns = sched::ns::mntns_of(pid);
+    if ns != 0 {
+        if let Some(i) = mnt::ns_mnt_id_of_dev(ns, dev) { return i; }
+    }
+    mnt_id_of_dev(dev).unwrap_or_else(|| 0x4000_0000 | (dev as u32 & 0x3fff_ffff))
+}
+
 /// `statfs.f_fsid` of the mount served on `port`.
 pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).map(|r| r.fsid) }
 
@@ -18151,8 +18163,41 @@ fn procfs_statfs() -> StatfsVals {
 fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
     let mut dev = None;
     let r = handle_fstat_inner(pid, fd, stat_ptr, &mut dev);
-    if reply_val(&r) == 0 { fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev); }
+    if reply_val(&r) == 0 {
+        if dev.is_none() { dev = fd_kind_stat_dev(pid, fd); }
+        fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
+    }
     r
+}
+
+/// `st_dev` of /dev (and its devpts/proc/sys siblings) as `stat` of the node's path reports
+/// it, for fd kinds that carry no path: the kernel's console fstat calls this too, so `stat`
+/// and `fstat` agree (ttyname() compares them).
+pub fn pseudo_dev(path: &[u8]) -> Option<u64> { stat_dev_of_path(path) }
+
+/// Registry dev of an fd whose vnode has no mount server behind it: the same value
+/// `stat_dev_of_path` gives the path the fd was opened from.
+fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
+    let kind = {
+        let mut tbls = TblSlot::new();
+        let tbl = find_tbl(pid, &mut tbls)?;
+        if !tbl.fds.used(fd) { return None; }
+        tbl.fds[fd].kind
+    };
+    match kind {
+        VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 =>
+            stat_dev_of_path(b"/dev/pts/0"),
+        VnodeKind::Pty { .. } | VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom
+        | VnodeKind::DevFb { .. } | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog
+        | VnodeKind::DynamicDevice { .. } | VnodeKind::BlockDev { .. } => stat_dev_of_path(b"/dev/null"),
+        VnodeKind::NsFd { kind: 4, id } if mnt::is_anon(id) => None,
+        VnodeKind::NsFd { .. } => stat_dev_of_path(b"/proc/self"),
+        VnodeKind::SysBlock { dev, .. } if dev == SELF_LINK_DEV => stat_dev_of_path(b"/proc/self"),
+        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => stat_dev_of_path(b"/sys/fs/cgroup/x"),
+        VnodeKind::SysBlock { .. } => stat_dev_of_path(b"/sys/x"),
+        _ => None,
+    }
 }
 
 fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
@@ -18345,7 +18390,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
             unsafe { sched::uaccess::copy_raw((stat_ptr as *mut u8).add(64), &b as *const u64 as *const u8, 8); }
         }
         let t = TMP_FILES.lock();
-        let dev = tmpfs_dev_of(t[owner].path());
+        let dev = stat_dev_of_path(t[owner].path());
         drop(t);
         if let Some(d) = dev { *dev_out = Some(d); }
     }

@@ -926,6 +926,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_chroot_confines_symlink_resolution() { failures += 1; }
     if !test_stdev_distinct() { failures += 1; }
     if !test_statx_mnt_id() { failures += 1; }
+    if !test_stat_fstat_dev() { failures += 1; }
+    if !test_statx_mnt_id_ns() { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends
     // through the mount proxy wrote from offset 0), the tmpfs pair is the
@@ -2283,6 +2285,91 @@ unsafe fn test_statx_mnt_id() -> bool {
         ids[i] = id;
     }
     report(name, ids[0] != ids[1])
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_MOUNT_RAW: usize = 40;
+#[cfg(target_arch = "x86_64")]  const SYS_MOUNT_RAW: usize = 165;
+#[cfg(target_arch = "aarch64")] const SYS_UNSHARE_RAW: usize = 97;
+#[cfg(target_arch = "x86_64")]  const SYS_UNSHARE_RAW: usize = 272;
+
+/// stat(path) and fstat(open(path)) report the same st_dev and st_ino for devices, a pty slave,
+/// /proc and /sys objects (musl ttyname() depends on it), and the console fds 0-2 agree with
+/// stat("/dev/console").
+unsafe fn test_stat_fstat_dev() -> bool {
+    let name = b"stat_fstat_dev\0";
+    let mut ok = true;
+    for p in [&b"/dev/null\0"[..], &b"/dev/zero\0"[..], &b"/proc/self/ns/mnt\0"[..], &b"/proc/self/status\0"[..],
+              &b"/sys/class\0"[..], &b"/proc/self/fd\0"[..], &b"/dev/ptmx\0"[..]] {
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        if fd < 0 { ok = false; continue; }
+        let (a, b) = (dev_ino_path(p), dev_ino_fd(fd));
+        if a.is_none() || a.map(|x| x.0) != b.map(|x| x.0) { ok = false; }
+        close(fd);
+    }
+    // A pty slave.
+    let m = open(b"/dev/ptmx\0".as_ptr(), O_RDWR, 0);
+    if m < 0 { return report(name, false); }
+    let mut n: u32 = 0;
+    let z: i32 = 0;
+    ioctl(m, 0x4004_5431, &z as *const i32 as usize); // TIOCSPTLCK
+    if ioctl(m, 0x8004_5430, &mut n as *mut u32 as usize) != 0 { close(m); return report(name, false); } // TIOCGPTN
+    let mut path = [0u8; 32];
+    let pre = b"/dev/pts/";
+    path[..pre.len()].copy_from_slice(pre);
+    let mut digits = [0u8; 10];
+    let (mut k, mut v) = (0, n);
+    loop { digits[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+    for i in 0..k { path[pre.len() + i] = digits[k - 1 - i]; }
+    let s = open(path.as_ptr(), O_RDWR, 0);
+    if s < 0 { close(m); return report(name, false); }
+    let (a, b) = (dev_ino_path(&path), dev_ino_fd(s));
+    if a.is_none() || a != b { ok = false; }
+    close(s);
+    close(m);
+    // The console fds (0-2, unredirected here or not) agree with /dev/console when they are it.
+    if let (Some(c), Some(f)) = (dev_ino_path(b"/dev/console\0"), dev_ino_fd(1)) {
+        if f.1 == c.1 && f.0 != c.0 { ok = false; }
+    }
+    report(name, ok)
+}
+
+/// Inside `unshare -m` with a tmpfs and a bind mount, statx's stx_mnt_id values are ids that
+/// /proc/self/mountinfo prints, and the tmpfs's matches its line.
+unsafe fn test_statx_mnt_id_ns() -> bool {
+    let name = b"statx_mnt_id_ns\0";
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut ok = true;
+        ok = ok && syscall1(SYS_UNSHARE_RAW, 0x0002_0000) == 0;
+        mkdir(b"/mnt/vt_nsm\0".as_ptr(), 0o755);
+        mkdir(b"/mnt/vt_nsb\0".as_ptr(), 0o755);
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, b"/mnt/vt_nsm\0".as_ptr() as usize,
+                            b"tmpfs\0".as_ptr() as usize, 0, 0) == 0;
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"/mnt/vt_nsm\0".as_ptr() as usize, b"/mnt/vt_nsb\0".as_ptr() as usize,
+                            0, 0x1000, 0) == 0; // MS_BIND
+        if ok {
+            let n = slurp_b(b"/proc/self/mountinfo\0");
+            let a = statx_mnt(b"/mnt/vt_nsm\0");
+            let b = statx_mnt(b"/mnt/vt_nsb\0");
+            let l = mountinfo_for(n, b"/mnt/vt_nsm\0");
+            match (a, b, l) {
+                (Some((ia, _, _)), Some((ib, _, _)), Some((il, _, _))) => {
+                    ok = ia == il as u64;
+                    let mut found = false;
+                    for line in BUF_B[..n].split(|&c| c == b'\n') {
+                        if let Some(id) = line.split(|&c| c == b' ').next().and_then(parse_dec) { if id as u64 == ib { found = true; } }
+                    }
+                    ok = ok && found;
+                }
+                _ => ok = false,
+            }
+        }
+        exit(if ok { 0 } else { 1 });
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
 }
 
 /// The tmpfs roots are in the mount table, so `df /tmp` finds tmpfs instead

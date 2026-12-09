@@ -8823,7 +8823,7 @@ fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf
         let dev = (stat_ptr as *const u64).read_unaligned();
         // The mount id the registry assigned (the one /proc/self/mountinfo prints); a
         // device with no registry entry keeps naming itself.
-        let mnt_id = vfs::mnt_id_of_dev(dev).map_or(dev, |i| i as u64);
+        let mnt_id = vfs::statx_mnt_id(current_pid(), dev) as u64;
         core::ptr::write_unaligned((statxbuf + 144) as *mut u64, mnt_id);
         let m = core::ptr::read_unaligned(statxbuf as *const u32);
         core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x1000);
@@ -9735,6 +9735,10 @@ fn fstat_into(fd: usize, statbuf_ptr: usize, user_dest: bool) -> isize {
         // cross-checks (st_dev, st_ino) here against stat("/dev/console") and
         // rejected the fd on the mismatch, so `tty` said "not a tty".
         vfs::write_stat_full(statbuf_ptr, 0o020666, 1, 0, vfs::CONSOLE_INO, 0, 0);
+        // The same st_dev stat("/dev/console") reports (ttyname() compares them).
+        if let Some(d) = vfs::pseudo_dev(b"/dev/console") {
+            unsafe { (statbuf_ptr as *mut u64).write_unaligned(d); }
+        }
         return 0;
     }
 

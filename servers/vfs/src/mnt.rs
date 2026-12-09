@@ -943,6 +943,14 @@ fn push_esc(v: &mut Vec<u8>, s: &[u8]) {
 
 /// `/proc/<pid>/mountinfo` (`info`) or `/proc/<pid>/mounts` for a namespace
 /// that has a tree; None when `ns` has none (the caller renders ns 0 itself).
+/// Mount id (mountinfo's first field) of the first mount in `ns` whose `st_dev` is `dev`, the
+/// same dev `render_tree` prints.
+pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    t.iter().find(|m| sb_dev(m.sb).unwrap_or(m.id as u64) == dev).map(|m| m.id)
+}
+
 pub fn render_tree(ns: NsId, info: bool) -> Option<Vec<u8>> {
     let g = NS.lock();
     let t = &g.get(&ns)?.mnts;
