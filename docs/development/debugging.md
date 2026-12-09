@@ -20,6 +20,7 @@ Every CPU counts its local timer ticks. A CPU that takes none for 2 s is reporte
 [WDOG] cpuN took no timer tick for ~2 s ...: pid=P (/bin/x) last syscall 0x.. preempt_disable=.. [spinning for LOCK held by cpuM]
 ```
 
+- `[cpuN irq#I n=K elr=0x.. ] last_irq_ago_ms=T` (always on, aarch64) — the stuck CPU's last INTID, IRQ count, the PC it interrupted and how long ago it last took any IRQ. A large `T` with `pid=P in syscall` = IRQs masked (or the host not scheduling that vCPU); a small `T` = IRQs open but the timer is dead. Resolve `elr` against the kernel symbols.
 - `pid=0` — the CPU is idle with a dead timer (the hypervisor lost the virtual-timer edge); a `[TIMER] cpuN virtual timer silent … re-armed` line follows once the IPI runs its idle loop.
 - `pid=P in syscall` — an interrupts-off spin in the kernel. When the lock is one of `RUN_QUEUE`, `PIPEWIRE_STATE`, `FD_TABLES`, `PIPE_RINGS`, `VIRTIO_GPU`, `PORT_TABLE`, `EPOLL`, `ADDRSPACE_BUSY` or a per-process `FD_TABLE`, the line names it and its holder ([`sched/src/lockwatch.rs`](../../sched/src/lockwatch.rs)). `/proc/lockstat` prints, for each of those locks, acquisitions, contended acquisitions and microseconds spent spinning since boot; diff two reads around a workload.
 - Only a stall of **all** CPUs at once prints nothing. Then the host is the instrument: sample the QEMU process (`sample <pid>` on macOS) to see which vCPU threads spin in the hypervisor trap and which sleep in WFI.
