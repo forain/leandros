@@ -38,6 +38,9 @@ pub struct Ctx {
     pub phase: Phase,
     /// fspick: the namespace path of the mount being reconfigured.
     pub target: Vec<u8>,
+    /// An attached fsmount mount: the mount namespace it went into and its mount id there.
+    pub at_ns: u16,
+    pub at_id: u32,
     /// fsmount: MS_* flag word (ro/nosuid/nodev/noexec/atime bits).
     pub mflags: usize,
     pub refs: u32,
@@ -58,7 +61,7 @@ pub fn create(ty: &'static TypeEntry, name: &[u8], phase: Phase, target: Vec<u8>
     if t.len() >= MAX_CTX || t.values().filter(|c| c.owner.uid == owner.uid).count() >= MAX_CTX_PER_USER { return Err(-24); }
     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let cx = FsContext::new(core::str::from_utf8(name).unwrap_or(ty.name));
-    t.insert(id, Ctx { cx, ty, name: name.to_vec(), phase, target, mflags: 0, refs: 1, owner, pins: Vec::new() });
+    t.insert(id, Ctx { cx, ty, name: name.to_vec(), phase, target, mflags: 0, refs: 1, at_ns: 0, at_id: 0, owner, pins: Vec::new() });
     Ok(id)
 }
 pub fn get(id: u32) { if let Some(c) = CTX.lock().get_mut(&id) { c.refs += 1; } }
