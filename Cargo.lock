@@ -199,6 +199,7 @@ dependencies = [
 name = "fuse-server"
 version = "0.1.0"
 dependencies = [
+ "fscore",
  "ipc",
  "sched",
  "spin",
@@ -254,6 +255,7 @@ dependencies = [
  "elf",
  "evdev-server",
  "f2fs-server",
+ "fscore",
  "fuse-server",
  "ipc",
  "kmod-abi",
@@ -931,6 +933,7 @@ name = "xfs-server"
 version = "0.1.0"
 dependencies = [
  "drivers",
+ "fscore",
  "ipc",
  "mm",
  "sched",
