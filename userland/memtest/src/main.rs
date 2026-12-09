@@ -3918,6 +3918,20 @@ unsafe fn late_tick_max_ms() -> Option<usize> {
     parse_num(&line[at + key.len()..])
 }
 
+/// Print the `# cq` line of /proc/rqhold (reading resets its max counters)
+/// prefixed by `tag`; the starvation diagnostics of the teardown test.
+unsafe fn cq_line(tag: &[u8]) -> bool {
+    let mut buf = [0u8; 16384];
+    let n = slurp(b"/proc/rqhold\0", &mut buf);
+    let Some(l) = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"# cq ")) else { return false };
+    if tag == b"before" { return true; }
+    write(STDOUT_FILENO, tag.as_ptr(), tag.len());
+    write(STDOUT_FILENO, b": ".as_ptr(), 2);
+    write(STDOUT_FILENO, l.as_ptr(), l.len());
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    true
+}
+
 /// Shared page of the teardown test: [0] stop, [1] window-open time (ns, 0 = closed), [2..] max
 /// gap per spinner (ns), [64] victim's exit start (ns).
 unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
@@ -3955,6 +3969,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
     let mut sp = [0i32; SPIN];
     for i in 0..SPIN { let p = fork(); if p == 0 { spinner(shared, i); } sp[i] = p; }
     let _ = late_tick_max_ms(); // reset
+    let _ = cq_line(b"before"); // reset the cpuq starvation counters (lane starvefix)
     let victim = fork();
     if victim == 0 {
         for _ in 0..chunks {
@@ -3985,6 +4000,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
         None => { write(STDOUT_FILENO, b" late_tick_max_ms=?".as_ptr(), 19); }
     }
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    let _ = cq_line(b"  cq");
     let victim_ok = (st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0;
     // The bars: no busy CPU went more than 250 ms without its tick (the
     // kernel's own measure of an IRQ-masked stretch; host load on the vCPU
