@@ -133,6 +133,27 @@ impl Serve {
                 self.seed(host, p.ino, &name, &e);
                 Ok(0)
             })(),
+            VFS_MKNOD => (|| {
+                // (path, packed mode|umask, S_IFMT >> 12, dev): FIFO, socket node, device node, regular file.
+                let full = host.cstr(a(0));
+                let (ft, dev) = ((a(2) as u32) << 12, a(3));
+                let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
+                if trailing { return Err(Wr::E(ENOENT)); }
+                self.dir_wx(c, &p)?;
+                let nn = match ft {
+                    S_IFREG => NewNode::Reg, S_IFIFO => NewNode::Fifo, S_IFSOCK => NewNode::Sock,
+                    S_IFCHR if dev as u32 == 0 => NewNode::Whiteout,
+                    S_IFCHR => NewNode::Chr(dev), S_IFBLK => NewNode::Blk(dev),
+                    _ => return Err(Wr::E(EINVAL)),
+                };
+                // Device nodes need CAP_MKNOD (27); the whiteout 0:0 is exempt (Linux vfs_mknod).
+                if matches!(nn, NewNode::Chr(_) | NewNode::Blk(_)) && !self.noperm && c.caps >> 27 & 1 == 0 { return Err(Wr::E(EPERM)); }
+                let e = self.fs.create(Ino(p.ino), &name, nn, a(1) as u32, cx);
+                self.drop_inode(p.ino);
+                let e = e?;
+                self.seed(host, p.ino, &name, &e);
+                Ok(0)
+            })(),
             VFS_SYMLINK => (|| {
                 let target = host.cstr(a(0));
                 let full = host.cstr(a(1));
@@ -190,7 +211,8 @@ impl Serve {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
                 let flags = a(2) as u32;
                 let (nore, ex) = (flags & RenameFlags::NOREPLACE != 0, flags & RenameFlags::EXCHANGE != 0);
-                if flags & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE) != 0 || (nore && ex) { return Err(Wr::E(EINVAL)); }
+                if flags & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE | RenameFlags::WHITEOUT) != 0 || (nore && ex) || (flags & RenameFlags::WHITEOUT != 0 && ex) { return Err(Wr::E(EINVAL)); }
+                // RENAME_WHITEOUT needs no CAP_MKNOD (Linux >= 5.8 exempts the 0:0 whiteout).
                 let ow = self.parent_walk(host, of, c, cx, false)?;
                 let nw = self.parent_walk(host, nf, c, cx, false)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);

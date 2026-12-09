@@ -45,3 +45,5 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   no-stale, errseq per fd, throttle incl. no-progress, fault/mkwrite, invalidate, worker loop, 5-thread
   read/write/truncate/worker with frame-leak check). Run:
   `cargo test --release --no-default-features --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
+
+O_DIRECT (alignment, iomap plan, f2fs/xfs direct paths): see fscore-odirect.md.

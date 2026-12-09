@@ -3135,6 +3135,16 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
+/// True when any task's cwd is `prefix` or below it (umount busy check).
+pub fn any_cwd_under(prefix: &[u8]) -> bool {
+    let rq = RUN_QUEUE.lock();
+    let r = rq.iter_tasks().any(|t| match &t.cwd {
+        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
+        None => false,
+    });
+    r
+}
+
 /// The calling task's `(root, cwd, mntns)` under ONE run-queue lock: a path
 /// operation in a mount namespace needs all three consistently, and every
 /// extra RUN_QUEUE acquisition costs on the path-lookup hot path.

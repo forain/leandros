@@ -405,6 +405,8 @@ SUITES = {
     "faultvma": ["/bin/sigtest faultvma"],
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
+    # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
+    "odirect": ["/bin/f2fstest odirect /home"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace",
                 "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
@@ -415,6 +417,7 @@ SUITES = {
                 # ostree-pull-shaped churn on f2fs /home (lane homenotdir)
                 "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
+                "/bin/f2fstest odirect /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
@@ -586,7 +589,7 @@ SUITES = {
     "tcpstream": ["/bin/tcpstream 4"],
     "tcpstream0": ["/bin/tcpstream 0"],
     "loshardtest": ["/bin/loshardtest 4"],
-    "vfs": ["/bin/vfstest"],
+    "vfs": ["/bin/vfstest", "/bin/f2fstest odirect /home"],
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
@@ -625,6 +628,8 @@ SUITES = {
     "mnt": ["/bin/mnttest"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
+    # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones when the kernel has tmpfs.memfs=1 (--cmdline tmpfs.memfs=1).
+    "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest"],
     "ovlmknod": ["/bin/ovlmknodtest"],

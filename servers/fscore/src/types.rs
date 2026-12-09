@@ -228,6 +228,14 @@ pub struct Cx {
 }
 impl Cx {
     pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }
+    pub fn in_group(&self, gid: u32) -> bool { self.fsgid == gid || self.groups.contains(&gid) }
+    /// Linux `mode_strip_sgid`: a new non-directory in a set-group-ID directory loses S_ISGID (with
+    /// group execute set) unless the caller is in the directory's group or has CAP_FSETID.
+    pub fn strip_sgid(&self, mode: u32, dir_mode: u32, dir_gid: u32) -> u32 {
+        if mode & 0o2010 != 0o2010 || mode & S_IFMT == S_IFDIR || dir_mode & 0o2000 == 0 { return mode; }
+        if self.in_group(dir_gid) || self.caps >> 4 & 1 != 0 { return mode; }
+        mode & !0o2000
+    }
 }
 
 /// `getdents` entry kind (DT_*).

@@ -97,6 +97,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");
         crate::print_number(p);
