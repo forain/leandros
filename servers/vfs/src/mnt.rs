@@ -645,6 +645,35 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
     Ok(())
 }
 
+/// Id of the mount whose mount point is exactly `path` in namespace `ns` (the top of that stack).
+pub fn mount_id_at(ns: NsId, path: &[u8]) -> Option<u32> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    let (i, off) = walk_idx(t, path)?;
+    if off != path.len() && !(path == b"/" && off == 0) { return None; }
+    Some(t[i].id)
+}
+
+/// `setattr` for the mount with id `id` (an attached fsmount descriptor keeps naming its mount
+/// across pivot_root and moves, which a stored path would not).
+pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -> Result<(), i32> {
+    let mp = {
+        let mut g = NS.lock();
+        let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
+        let i = t.iter().position(|m| m.id == id).ok_or(-22)?;
+        let mut idx: Vec<usize> = alloc::vec![i];
+        if rec { idx.extend(descendants(t, id)); }
+        if idx.iter().any(|&k| clr & t[k].locked & 0x7f != 0) { return Err(-1); }
+        for &k in idx.iter() { t[k].flags = (t[k].flags & !clr) | set; }
+        ns_mountpoint(t, i)
+    };
+    if prop != 0 {
+        let r = set_propagation(ns, &mp, prop | if rec { MS_REC } else { 0 });
+        if r != 0 { return Err(r); }
+    }
+    Ok(())
+}
+
 /// fspick: `(fstype, flags)` of the mount whose mount point is exactly `path` in namespace `ns`.
 pub fn mount_info_at(ns: NsId, path: &[u8]) -> Option<(&'static str, u8)> {
     let g = NS.lock();

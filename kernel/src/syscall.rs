@@ -10620,7 +10620,6 @@ fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, flags: usize) -> isize {
     let to = tk.ns_bytes().to_vec();
     // One attacher: Mount -> Attaching under the table lock; reverted on failure.
     let (cx, name, mflags, pin, owner) = match vfs::fsctx::with(cid, |c| {
-        if c.owner.mntns != mns { return Err(-22); }
         if c.phase != Phase::Mount { return Err(-22); }
         c.phase = Phase::Attaching;
         let pin = c.pins.iter().find(|p| p.0 == "fd").map(|p| p.1);
@@ -10633,7 +10632,7 @@ fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, flags: usize) -> isize {
     ex.userns = owner.userns; ex.euid = owner.uid; ex.egid = owner.gid;
     ex.pin = pin;
     let r = do_mount(MStr::Kernel(&src), MStr::Kernel(&to), MStr::Kernel(&name), mflags, MStr::Kernel(&data), &ex);
-    vfs::fsctx::with(cid, |c| c.phase = if r == 0 { Phase::Attached } else { Phase::Mount });
+    vfs::fsctx::with(cid, |c| { c.phase = if r == 0 { Phase::Attached } else { Phase::Mount }; if r == 0 { c.at_ns = mns; c.at_id = vfs::mnt::mount_id_at(mns, &to).unwrap_or(0); } });
     if let Some(k) = pin { vfs::fsctx::drop_pins([k]); }
     r
 }
@@ -10660,6 +10659,35 @@ fn mount_data_check(fstype: &[u8], data_m: MStr) -> Result<(), isize> {
     }
 }
 
+/// mount_setattr(2) on an fsmount(2) descriptor: before move_mount the flags are part of the
+/// frozen mount (they take effect when it attaches); afterwards they apply to the attached mount.
+fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
+    use vfs::fsctx::Phase;
+    let conv = |v: u8| -> usize {
+        (v as usize & 0xf)
+            | if v & vfs::mnt::MNT_NOATIME != 0 { MS_NOATIME_F } else { 0 }
+            | if v & vfs::mnt::MNT_NODIRATIME != 0 { MS_NODIRATIME_F } else { 0 }
+            | if v & vfs::mnt::MNT_STRICTATIME != 0 { MS_STRICTATIME_F } else { 0 }
+    };
+    let st = vfs::fsctx::with(cid, |c| match c.phase {
+        Phase::Mount => { if prop != 0 { return Err(-22); } c.mflags = (c.mflags & !conv(clr)) | conv(set); Ok(None) }
+        Phase::Attached => Ok(Some((c.at_ns, c.at_id))),
+        _ => Err(-22),
+    });
+    match st {
+        Some(Ok(None)) => 0,
+        Some(Ok(Some((ns, id)))) => {
+            if !(if ns == 0 { may_mount() } else { mnt_may_mount(ns) }) { return -1; }
+            if ns == 0 { return newmnt_ns0(); }
+            vfs::mnt::reap();
+            if id == 0 { return -22; }
+            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+        }
+        Some(Err(e)) => e,
+        None => -9,
+    }
+}
+
 fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize, size: usize) -> isize {
     const AT_SYMLINK_NOFOLLOW: usize = 0x100;
     const AT_NO_AUTOMOUNT: usize = 0x800;
@@ -10675,15 +10703,36 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
     if userns != 0 { return -22; } // idmapped mounts: not supported here
     if prop & !MS_PROP != 0 || prop.count_ones() > 1 { return -22; }
     // MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/STRICTATIME/NODIRATIME.
+    // MOUNT_ATTR_NOSYMFOLLOW (0x200000) is not implemented: clearing it is a no-op, setting it is EINVAL.
+    let clr = clr & !0x200000;
+    // Access-time bits: 0x10 noatime, 0x20 strictatime, 0x40 (clear only) the relatime slot; relatime itself
+    // is "no bit set" under a cleared MOUNT_ATTR__ATIME (0x70), which is how crun asks for it.
     let conv = |v: u64| -> Option<u8> {
-        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80) != 0 { return None; }
+        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80) != 0 { return None; }
         let mut r = (v & 0xf) as u8;
         if v & 0x10 != 0 { r |= vfs::mnt::MNT_NOATIME; }
+        if v & 0x20 != 0 { r |= vfs::mnt::MNT_STRICTATIME; }
+        if v & 0x40 != 0 { r |= vfs::mnt::MNT_RELATIME; }
         if v & 0x80 != 0 { r |= vfs::mnt::MNT_NODIRATIME; }
         Some(r)
     };
-    let (set, clr) = match (conv(set), conv(clr)) { (Some(s), Some(c)) => (s, c), _ => return -22 };
+    if set & 0x40 != 0 || (set & 0x30 == 0x30) { return -22; }
+    let atime_replace = clr & 0x70 != 0;
+    let (set_c, clr_c) = match (conv(set), conv(clr)) { (Some(s), Some(c)) => (s, c), _ => return -22 };
+    let atime_bits = vfs::mnt::MNT_NOATIME | vfs::mnt::MNT_STRICTATIME | vfs::mnt::MNT_RELATIME;
+    let (mut set, mut clr) = (set_c, clr_c);
+    if atime_replace {
+        if set & atime_bits == 0 { set |= vfs::mnt::MNT_RELATIME; }
+        clr |= atime_bits;
+        clr &= !(set & atime_bits);
+    }
     if set & clr != 0 { return -22; }
+    // An fsmount(2) descriptor (crun sets the per-mount flags through it after move_mount).
+    if flags & AT_EMPTY_PATH != 0 && copy_user_path(path_ptr).map_or(false, |p| p.is_empty()) {
+        if let Ok(cid) = vfs::fsctx_target(current_pid(), dfd as u32 as usize) {
+            return fsctx_setattr(cid, set, clr, prop as usize, flags & AT_RECURSIVE != 0);
+        }
+    }
     let mns = sched::current_mntns();
     if mns == 0 { return newmnt_ns0(); }
     vfs::mnt::reap();
@@ -13182,6 +13231,17 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
     if raw.is_empty() { return Err(-2); }
     let d = dirfd as u32 as i32 as isize as usize;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
+        // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
+        // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
+        // the filesystem's backing root, as for a /proc descriptor of another namespace.
+        if let Ok(cid) = vfs::fsctx_target(current_pid(), d) {
+            let base: Option<&[u8]> = vfs::fsctx::with(cid, |c| match (c.phase, &c.name[..]) {
+                (vfs::fsctx::Phase::Mount, b"proc") => Some(&b"/proc"[..]),
+                (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
+                _ => None,
+            }).flatten();
+            if let Some(b) = base { return hidden_below(b.to_vec(), &raw, d); }
+        }
         // A directory fd opened through ANOTHER mount namespace's tree
         // (open of /proc/<pid>/root of a sandboxed task: the portal then
         // openat()s `.flatpak-info` below it): walk below it in that tree.
