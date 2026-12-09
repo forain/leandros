@@ -123,6 +123,8 @@ pub struct RoBlk {
     overlay: BTreeMap<u64, Box<[u8; 512]>>,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// `vfs_server::XFS_DROP_GEN` value this cache has applied (drop_caches bit 2).
+    drop_seen: AtomicU64,
 }
 
 impl RoBlk {
@@ -134,6 +136,7 @@ impl RoBlk {
             cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK] }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            drop_seen: AtomicU64::new(vfs_server::XFS_DROP_GEN.load(Ordering::Relaxed)),
         }
     }
 
@@ -156,7 +159,9 @@ impl RoBlk {
     /// One 4 KiB block through the cache, copied to `out`.
     fn block(&self, blk: u64, in_off: usize, out: &mut [u8]) -> Result<()> {
         {
-            let c = self.cache.lock();
+            let mut c = self.cache.lock();
+            let gen = vfs_server::XFS_DROP_GEN.load(Ordering::Relaxed);
+            if self.drop_seen.swap(gen, Ordering::Relaxed) != gen { for t in c.tags.iter_mut() { *t = u64::MAX; } }
             let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
             if c.tags[slot] == blk {
                 out.copy_from_slice(&c.data[slot * BLOCK + in_off..slot * BLOCK + in_off + out.len()]);

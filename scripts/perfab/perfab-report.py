@@ -14,7 +14,7 @@ from collections import defaultdict
 
 HIGHER = ("gbit_per_s", "gb_per_s", "iops", "mb_per_s", "mpps", "rate_per_s")
 LOWER = ("ns_per", "us_per", "p50_us", "p99_us", "p999_us")
-SKIP = {"rep", "os", "case", "bench", "size", "n", "direct", "errno", "errors", "packets", "sent", "role", "type", "cpu_pct", "lost", "send_errors", "size_mib"}
+SKIP = {"entries", "files", "bytes", "pass", "cached_kb_before", "cached_kb_after", "sectors_hot", "sectors_cold", "drop_err", "rep", "os", "case", "bench", "size", "n", "direct", "errno", "errors", "packets", "sent", "role", "type", "cpu_pct", "lost", "send_errors", "size_mib"}
 
 
 def quart(v):
@@ -54,7 +54,7 @@ def main():
         except ValueError:
             continue
         name = r["bench"]
-        if r.get("case", "").startswith(("blk_", "udp_", "lo_")):
+        if r.get("case", "").startswith(("blk_", "udp_", "lo_", "fs_")):
             name = r["case"] + "/" + name
         for k, v in r.items():
             if k not in SKIP and isinstance(v, (int, float)):

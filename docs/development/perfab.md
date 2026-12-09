@@ -54,6 +54,36 @@ scripts/perfab/perfab.sh down
   t3a.micro table of `docs/hardware/aws-ec2.md`; `**!**` marks a row where the local and EC2 scores differ by
   more than 3x.
 
+## File-system group (`--groups fs`, lane fsperf)
+
+`scripts/perfab/perfab.sh --groups fs [--reps N] run` runs the file-system rows on both guests against the SAME
+Linux-mkfs'd images: `mkfs.f2fs` and `mkfs.xfs` (the real /data feature set) images of 2 GiB, populated on the
+host through a loop mount by `ec2bench fsmkdata` (a depth-4 file, 2000 small files, a 10,000-entry directory,
+a 256 MiB and a 64 MiB file, a copy of the static binary to exec), built once into `$PERFAB_DIR/fs-*.img` and
+attached to both guests as two extra NVMe controllers (copies per guest). tmpfs is populated inside the guest.
+`$PERFAB_DIR` needs about 6 GiB more; the sudo is only for the loop mounts on the host.
+
+Rows (`ec2bench fs CASE DIR SECS`; `FSSECS` sets the 2 s of each timed row): `stat_hot_t1/t4` (depth 4),
+`stat_missing`, `open_close_t1/t4`, `stat_cold` (2000 distinct files after drop_caches), `getdents_10k` (cold
+and hot, ns per entry), `seqread_cached/cold` (128 KiB reads), `randread_4k_cached/cold`, `mmap_fault_cached/cold`
+(ns per 4 KiB page of a 64 MiB private file mapping), `exec_small` (fork + exec of the static binary on that
+file system), and on the writable file systems (f2fs, tmpfs) `create_unlink_t1/t4`, `write_fsync_4k`,
+`untar_sim` (2000 files of 200 B - 14 KiB in 100 directories, create/write/utimens, then rm; a synthetic
+source-tree extraction, not a real tar), `copy_rw` and `copy_file_range` (64 MiB, with the final fsync).
+xfs is read-only on LeandrOS, so it only gets the read rows. Not run: FUSE passthrough (no passthrough
+file system in the Linux initramfs or as an APK in LeandrOS yet) and xfs reflink copy (read-only).
+Cold rows write 3 to `/proc/sys/vm/drop_caches` first (see below); `dropcheck` is the proof row (`pass` = 1
+when the drop emptied `Cached:` and the re-read went back to the device).
+The report names the rows `fs_<fs>/<row>`; xfs rows `exec_small`/`mmap_*` on LeandrOS carry an errno until
+lane 4 (`fileio`) wires mmap/exec for xfs.
+
+### drop_caches
+
+`echo N > /proc/sys/vm/drop_caches` (CAP_SYS_ADMIN in the initial user namespace; `sync` first, as on Linux):
+1 drops the clean page cache (`mm::pagecache::reclaim_pages`, mapped and dirty pages stay), 2 drops the
+clean f2fs block cache and the xfs metadata cache (each server applies it on its next request), 3 both.
+There is no dentry or inode cache yet to shrink (lane 5 `fswalk` adds one and should hook it here).
+
 ## Clock
 
 The host's clocksource may be `hpet` (check `/sys/devices/system/clocksource/clocksource0/current_clocksource`);
