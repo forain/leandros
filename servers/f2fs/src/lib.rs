@@ -30,6 +30,7 @@ mod durable;
 // keep this an explicit list: a missing opcode is then a compile error.
 use fscore::proto::{
     DEVNODE_BASE,
+    FIFO_BASE,
     VFS_OPEN,
     VFS_READ,
     VFS_WRITE,
@@ -6627,7 +6628,22 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
 /// Add a directory entry `(name, child_ino, file_type)` to `dir_ino`.
 fn dir_add_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
     if name.is_empty() || name.len() > NAME_MAX { return false; }
-    dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype)
+    let ok = dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+
+/// A directory's entries changed (create, mkdir, link, rename, unlink, rmdir): its mtime and ctime = now, as
+/// on Linux. runit's runsvdir notices a new service directory by this mtime.
+fn touch_dir_mtime(ms: &mut MountState, dir_ino: u32) {
+    mm::pagecache::note_ctime(page_cache_key(ms.port, dir_ino));
+    let addr = nat_lookup(ms, dir_ino);
+    if addr == 0 { return; }
+    {
+        let iblk = ms.cache.get_mut(ms.dev, addr as u64);
+        inode_touch_mtime(iblk);
+    }
+    nat_update(ms, dir_ino, addr);
 }
 
 /// Linux `f2fs_dentry_hash` (TEA, adapted from ext3; lib/libf2fs.c in
@@ -6817,6 +6833,11 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
 
 /// Remove the directory entry for `name` from `dir_ino`. Returns true if found.
 fn dir_remove_entry(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
+    let ok = dir_remove_entry_inner(ms, dir_ino, name);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+fn dir_remove_entry_inner(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
     if !lx_convert_inline(ms, dir_ino) { return false; }
     let iblkaddr = nat_lookup(ms, dir_ino);
     let iblk_copy = {
@@ -7296,7 +7317,8 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
             if inode_is_dir(iblk) { return err_reply(-21); }
         }
         if ia != 0 {
-            if (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
+            let is_fifo = inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFIFO;
+            if !is_fifo && (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
         }
         // Permission gate for opening an *existing* object. handle_open used to
         // grant access purely on path resolution — mode bits were recorded but
@@ -7330,6 +7352,10 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
             if fmt == S_IFCHR || fmt == S_IFBLK {
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
+            }
+            if fmt == S_IFIFO {
+                let g = (r32(iblk, 68) & 0xff_ffff) as i64;
+                return make_reply(-(FIFO_BASE + (g << 32 | ino as i64)));
             }
         }
         if flags & O_TRUNC != 0 {

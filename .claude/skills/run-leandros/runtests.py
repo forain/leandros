@@ -77,6 +77,7 @@ Options:
                              a64its   host:a64itstest.py alone (aarch64 GICv3 ITS: virtio-net + NVMe on MSI-X LPIs, /proc/interrupts, gic.its=0 fallback)
                              udppeer  host:udppeertest.py alone (udptest peer vs a raw-frame host peer on a 2nd NIC)
                              v6inject host:v6injecttest.py alone (host-injected RA MTU option + DAD claims on a 2nd NIC)
+                             svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs, own boot)
@@ -216,6 +217,30 @@ E2FS_CHECK = (
     "rm -f /tmp/e2.img /tmp/e2.undo; test $__f = 0"
 )
 
+# lane svc: runit (runsvdir started by init) supervises /etc/service. sshd is up under it; SIGKILL on its supervised pid
+# brings a new one within SVC_N seconds; a service that exits at once is restarted at most about once a second
+# (runsv's own pause), not in a tight loop. The throw-away services live in /etc/service/svctest-* and are removed again.
+SVC_CHECK = (
+    "__f=0; D=/etc/service; t() { eval \"$2\" >/dev/null 2>&1 && echo \"svc: $1: PASS\" || { echo \"svc: $1: FAIL\"; __f=1; }; }; "
+    "wup() { __i=0; while [ $__i -lt $2 ]; do sv status $D/$1 2>/dev/null | grep -q '^run:' && return 0; sleep 1; __i=$((__i+1)); done; return 1; }; "
+    "t runsvdir 'grep -lx runsvdir /proc/[0-9]*/comm'; "
+    "t sshd_up 'wup sshd 20'; "
+    "old=$(cat $D/sshd/supervise/pid 2>/dev/null); "
+    "t sshd_pid 'test -n \"$old\" && test -d /proc/$old'; "
+    "kill -9 $old 2>/dev/null; __r=0; __i=0; new=; "
+    "while [ $__i -lt 6 ]; do sleep 1; __i=$((__i+1)); new=$(cat $D/sshd/supervise/pid 2>/dev/null); "
+    "if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ] && [ -d /proc/$new ]; then __r=1; break; fi; done; "
+    "t sshd_restart_within_6s 'test $__r = 1'; echo \"svc: sshd restarted after ${__i}s (pid $old -> $new)\"; "
+    "t sshd_listening 'wup sshd 5'; "
+    "rm -rf $D/svctest-flap; rm -f $D/svctest-flap/starts; mkdir -p $D/svctest-flap; "
+    "printf '#!/bin/sh\\necho x >> /etc/service/svctest-flap/starts\\nexit 1\\n' > $D/svctest-flap/run; chmod 755 $D/svctest-flap/run; "
+    "__i=0; while [ $__i -lt 12 ] && [ ! -s $D/svctest-flap/starts ]; do sleep 1; __i=$((__i+1)); done; "
+    "t flap_started 'test -s $D/svctest-flap/starts'; sleep 10; n=$(wc -l < $D/svctest-flap/starts 2>/dev/null); echo \"svc: crash loop: $n starts in ~10 s\"; "
+    "t flap_restarted 'test ${n:-0} -ge 3'; t flap_rate_limited 'test ${n:-0} -le 14'; "
+    "sv force-exit $D/svctest-flap >/dev/null 2>&1; rm -rf $D/svctest-flap $D/svctest-flap/starts; "
+    "test $__f = 0"
+)
+
 SYSFS_CHECK = (
     "__f=0; "
     "t() { eval \"$2\" >/dev/null 2>&1 && echo \"sysfs: $1: PASS\" || { echo \"sysfs: $1: FAIL\"; __f=1; }; }; "
@@ -353,6 +378,7 @@ PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
 SUITES = {
     "ffreq": [FFREQ_CHECK],
+    "svc": [SVC_CHECK],
     "e2fs": [E2FS_CHECK],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,

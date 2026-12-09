@@ -2969,6 +2969,15 @@ struct PipeRing {
     /// ([`pipe_reserve`]): free space no other writer may take, so every
     /// byte such a splice consumed from a socket or console has room here.
     reserved:    usize,
+    /// Non-zero while this ring is a named FIFO (key: mount port, inode); 0 for an anonymous pipe.
+    /// Cleared with the last end, so a ring slot reused by pipe(2) never answers a FIFO open.
+    fifo:        u64,
+    /// Mount port of the FIFO (with `fifo`: the ring's identity).
+    fifo_port:   u32,
+    /// A FIFO ring has had a writer since its first reader: only then does a writerless ring mean EOF/POLLHUP.
+    wseen:       bool,
+    /// Writer references held by O_RDWR opens (released when the last reader goes).
+    rw_w:        u32,
 }
 
 impl PipeRing {
@@ -2979,8 +2988,12 @@ impl PipeRing {
             readers: 0, writers: 0,
             seq: 0,
             reserved: 0,
+            fifo: 0, fifo_port: 0, wseen: false, rw_w: 0,
         }
     }
+
+    /// True when a read on an empty ring returns EOF (no writer, and for a FIFO one has been seen).
+    fn no_writer(&self) -> bool { self.writers == 0 && !(self.fifo != 0 && !self.wseen) }
 
     /// Space a writer may fill now: the ring minus its bytes and minus the
     /// space splices have reserved.
@@ -3082,6 +3095,11 @@ fn pipe_drop_ref(ring: usize, is_write: bool) {
         let mut rings = PIPE_RINGS.lock();
         if is_write { rings[ring].writers = rings[ring].writers.saturating_sub(1); }
         else        { rings[ring].readers = rings[ring].readers.saturating_sub(1); }
+        // O_RDWR FIFO opens hold writer references that live as long as any reader does.
+        if !is_write && rings[ring].readers == 0 && rings[ring].rw_w > 0 {
+            let w = rings[ring].rw_w; rings[ring].rw_w = 0;
+            rings[ring].writers = rings[ring].writers.saturating_sub(w);
+        }
         // The last writer or reader going away is a new pollable edge (EOF/HUP on
         // the read end, EPIPE/ERR on the write end) — advance the seq so epoll
         // re-fires it once, edge-triggered.
@@ -3091,6 +3109,9 @@ fn pipe_drop_ref(ring: usize, is_write: bool) {
             rings[ring].read_pos  = 0;
             rings[ring].write_pos = 0;
             rings[ring].count     = 0;
+            rings[ring].fifo      = 0;
+            rings[ring].wseen     = false;
+            rings[ring].rw_w      = 0;
             // The buffer goes with the last end; a new pipe allocates its own.
             rings[ring].buf       = alloc::vec::Vec::new();
         }
@@ -3173,7 +3194,7 @@ pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(usize, bool)> {
 pub fn pipe_ready(ring: usize, is_write: bool) -> bool {
     let rings = PIPE_RINGS.lock();
     let r = &rings[ring];
-    if is_write { r.readers == 0 || r.free() > 0 } else { r.count > 0 || r.writers == 0 }
+    if is_write { r.readers == 0 || r.free() > 0 } else { r.count > 0 || r.no_writer() }
 }
 
 /// The wake a drain of `n` bytes owes the write end (see handle_read).
@@ -3196,7 +3217,7 @@ fn pipe_filled(ring: usize, was_empty: bool, n: usize) {
 pub fn pipe_peek(ring: usize, dst: *mut u8, max: usize) -> Result<usize, i32> {
     let rings = PIPE_RINGS.lock();
     let r = &rings[ring];
-    if r.count == 0 { return if r.writers > 0 { Err(-11) } else { Ok(0) }; }
+    if r.count == 0 { return if !r.no_writer() { Err(-11) } else { Ok(0) }; }
     if r.buf.len() != PIPE_RING_SIZE { return Ok(0); } // no end open: nothing buffered
     let n = max.min(r.count);
     let first = n.min(PIPE_RING_SIZE - r.read_pos);
@@ -3290,7 +3311,7 @@ pub fn pipe_to_pipe(src: usize, dst: usize, max: usize, peek: bool) -> Result<us
     let (n, src_full, src_writable, dst_empty) = {
         let mut rings = PIPE_RINGS.lock();
         if rings[dst].readers == 0 { return Err(-32); }
-        if rings[src].count == 0 { return if rings[src].writers > 0 { Err(-11) } else { Ok(0) }; }
+        if rings[src].count == 0 { return if !rings[src].no_writer() { Err(-11) } else { Ok(0) }; }
         let n = max.min(rings[src].count).min(rings[dst].free());
         if n == 0 { return Err(-11); }
         let dst_empty = rings[dst].count == 0;
@@ -8757,7 +8778,7 @@ fn gen_pollfds() -> Option<VnodeKind> {
                         Some(r) => {
                             let r = &r[ring];
                             let ev = if is_write { if r.readers == 0 { POLLERR } else if r.free() >= PIPE_BUF { POLLOUT } else { 0 } }
-                                     else { (if r.count > 0 { POLLIN } else { 0 }) | if r.writers == 0 { POLLIN | POLLHUP } else { 0 } };
+                                     else { (if r.count > 0 { POLLIN } else { 0 }) | if r.no_writer() { POLLIN | POLLHUP } else { 0 } };
                             let _ = write!(s, " rev={:#x}", ev);
                         }
                         None => s.push_str(" rev=?"),
@@ -10672,6 +10693,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
                     let reply = call_port(port, proxy);
                     let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+                    if file_id_raw <= -FIFO_BASE {
+                        match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                            Ok(k) => { found = Some(k); }
+                            Err(e) => return err_reply(e),
+                        }
+                    } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
                         return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
@@ -10680,6 +10707,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                         return make_reply(file_id_raw);
                     }
                     found = Some(VnodeKind::MountedFile { port, file_id: file_id_raw as u32 });
+                    }
                 }
             }
             match found { Some(v) => v, None => return err_reply(-2) }
@@ -10695,6 +10723,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
             let reply = call_port(port, proxy);
             let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+            if file_id_raw <= -FIFO_BASE {
+                match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
+                    Ok(k) => k,
+                    Err(e) => return err_reply(e),
+                }
+            } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
                 return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
@@ -10703,6 +10737,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 return make_reply(file_id_raw);
             }
             VnodeKind::MountedFile { port, file_id: file_id_raw as u32 }
+            }
         } else {
             return err_reply(-2);
         }
@@ -10818,6 +10853,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                     let _ = call_port(port, proxy);
                 }
+                // A named FIFO end: `fifo_open` took its reference.
+                VnodeKind::Pipe { ring, is_write } => pipe_drop_ref(ring, is_write),
                 // No fd owns the description (or, for a /proc snapshot, the
                 // ephemeral slot) this open claimed.
                 VnodeKind::TmpFile { idx, ofd, .. } => {
@@ -11005,7 +11042,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
                 // No data yet.  Signal the kernel whether to retry:
                 //   -11 (EAGAIN) = write end still open → caller should yield and retry
                 //    0 (EOF)     = write end closed → caller returns 0
-                return if r.writers > 0 { err_reply(-11) } else { val_reply(0) };
+                return if !r.no_writer() { err_reply(-11) } else { val_reply(0) };
             }
             // The write end withholds POLLOUT while fewer than PIPE_BUF bytes
             // are free (see handle_poll's write-end arm and the atomic-write
@@ -11349,7 +11386,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             if !m && n > 0 { tty_touch(p, true); }
             make_reply(n as i64)
         }
-        VnodeKind::Pipe { ring, is_write: true } => {
+        // (an O_RDWR FIFO fd is a read end whose ring holds a writer reference: it may write too)
+        VnodeKind::Pipe { ring, is_write } if *is_write || PIPE_RINGS.try_lock().map(|r| r[*ring].rw_w > 0).unwrap_or(false) => {
             let ring_idx = *ring;
             drop(tbls);
             let mut rings = PIPE_RINGS.lock();
@@ -15332,7 +15370,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             let ring = &PIPE_RINGS.lock()[r];
             let mut ev = 0;
             if ring.count > 0 { ev |= POLLIN; }
-            if ring.writers == 0 { ev |= POLLIN | POLLHUP; } // EOF: read() returns 0 without blocking
+            if ring.no_writer() { ev |= POLLIN | POLLHUP; } // EOF: read() returns 0 without blocking
             (ev, ring.seq, sched::poll_key_bit(pipe_rkey(r)))
         }
         VnodeKind::Pipe { ring, is_write: true } => {
@@ -16199,6 +16237,59 @@ fn open_dev_identity(path: &[u8]) -> Option<(bool, u32, u32)> {
         }
     }
     None
+}
+
+/// A mounted filesystem answers the open of a FIFO inode with `-(FIFO_BASE + ino)` (see `servers/f2fs`):
+/// the VFS then hands out one end of the FIFO's pipe ring, shared by every open of that inode, instead of a
+/// plain-file view (which polled always-ready: runit's runsv spun on its control FIFO). Semantics: a
+/// read-only open never blocks for a writer (reads give EOF until one arrives); a write-only open without a
+/// reader is ENXIO whatever O_NONBLOCK says (no blocking open); O_RDWR opens the read end plus a writer
+/// reference (writes through that very fd are not supported); a ring reports EOF/POLLHUP only after a writer was seen.
+fn fifo_open(port: u32, id: u64, flags: u32) -> Result<VnodeKind, i32> {
+    // `id` = inode generation (low 24 bits) << 32 | inode: a reused inode number is a different FIFO.
+    let acc = flags & 3;
+    let is_write = acc == 1;
+    let key = id | (1u64 << 63);
+    let mut buf = alloc::vec::Vec::new();
+    if !is_write {
+        if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return Err(-23); }
+        buf.resize(PIPE_RING_SIZE, 0u8);
+    }
+    let mut rings = PIPE_RINGS.lock();
+    let ring = match rings.iter().position(|r| r.fifo == key && r.fifo_port == port) {
+        Some(i) => i,
+        None => {
+            if is_write { return Err(-6); } // ENXIO: nobody reads it
+            let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
+            let i = match found {
+                Some(i) => i,
+                None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
+                    rings.push(PipeRing::new());
+                    rings.len() - 1
+                }
+                None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
+            };
+            rings[i].buf = buf;
+            rings[i].fifo = key;
+            rings[i].fifo_port = port;
+            rings[i].wseen = false;
+            i
+        }
+    };
+    if is_write {
+        if rings[ring].readers == 0 { return Err(-6); }
+        rings[ring].writers += 1;
+        rings[ring].wseen = true;
+    } else {
+        rings[ring].readers += 1;
+        if acc == 2 {
+            // O_RDWR: never blocks, holds both ends. The fd is the read end; the writer reference rides with the readers.
+            rings[ring].writers += 1;
+            rings[ring].rw_w += 1;
+            rings[ring].wseen = true;
+        }
+    }
+    Ok(VnodeKind::Pipe { ring, is_write })
 }
 
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
