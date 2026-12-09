@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/statfs.h>
+#include <sys/vfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -53,6 +55,27 @@ static void o2cases(const char *tag, int pfd, const char *what, const char *rel,
         T(n, fd >= 0); if (fd >= 0) close(fd);
     }
 }
+static void fscases(const char *tag, int pfd)
+{
+    char n[96]; struct statfs sf; struct stat st; int fd;
+    snprintf(n, sizeof n, "%s_fstatfs_proc_magic", tag);
+    memset(&sf, 0, sizeof sf); errno = 0;
+    T(n, fstatfs(pfd, &sf) == 0 && (unsigned long)sf.f_type == 0x9fa0);
+    snprintf(n, sizeof n, "%s_fstat_dir", tag);
+    errno = 0; T(n, fstat(pfd, &st) == 0 && S_ISDIR(st.st_mode));
+    OA(fd, pfd, "self/cgroup", O_RDONLY | O_CLOEXEC);
+    snprintf(n, sizeof n, "%s_selfcgroup_fstatfs_magic", tag);
+    memset(&sf, 0, sizeof sf); errno = 0;
+    T(n, fd >= 0 && fstatfs(fd, &sf) == 0 && (unsigned long)sf.f_type == 0x9fa0);
+    snprintf(n, sizeof n, "%s_selfcgroup_fstat_reg", tag);
+    errno = 0; T(n, fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    if (fd >= 0) close(fd);
+    OA(fd, pfd, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    snprintf(n, sizeof n, "%s_sys_fstatfs_magic", tag);
+    memset(&sf, 0, sizeof sf); errno = 0;
+    T(n, fd >= 0 && fstatfs(fd, &sf) == 0 && (unsigned long)sf.f_type == 0x9fa0);
+    if (fd >= 0) close(fd);
+}
 static int body(int newproc)
 {
     char buf[64];
@@ -82,6 +105,7 @@ static int body(int newproc)
         OA(fd, pfd, "self/ns/pid", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         {
             char tg[48]; snprintf(tg, sizeof tg, "%s_%s", tag, on);
+            fscases(tg, pfd);
             o2cases(tg, pfd, "self_cgroup", "self/cgroup", O_RDONLY | O_CLOEXEC);
             o2cases(tg, pfd, "sys", "sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
         }
@@ -137,6 +161,7 @@ static int body_pre(int mode)
     OA(fd, pre_proc, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
     snprintf(n, sizeof n, "%s_sys", t);
     OA(fd, pre_proc, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+    fscases(t, pre_proc);
     o2cases(t, pre_proc, "self_cgroup", "self/cgroup", O_RDONLY | O_CLOEXEC);
     o2cases(t, pre_proc, "sys", "sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
     o2cases(t, pre_root, "proc_sys", "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
