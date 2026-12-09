@@ -952,16 +952,19 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
-pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
+pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, nosuid: bool, noexec: bool) -> isize {
     let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
     let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
-    mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb))
+    let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb));
+    if r == 0 { vfs_server::set_mount_nosuid(prefix, nosuid); vfs_server::set_mount_noexec(prefix, noexec); }
+    r
 }
 
 /// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
+    vfs_server::set_mount_noexec(s, false);
     unmount(s, false, true);
 }
 

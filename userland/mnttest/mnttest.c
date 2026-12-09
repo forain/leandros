@@ -4459,7 +4459,7 @@ static int cj_case(int m) {
         int in = open("/bin/mnttest", O_RDONLY); if (in < 0) return 95;
         int a = open("/tmp/cjm/sub/m", O_WRONLY | O_CREAT, 0755); if (a < 0) return 96;
         char buf[4096]; ssize_t n;
-        while ((n = read(in, buf, sizeof buf)) > 0) { if (write(a, buf, n) != n) return 97; }
+        while ((n = read(in, buf, sizeof buf)) > 0) { if (write(a, buf, n) != n) { printf("  cj write errno=%d\n", errno); return 97; } }
         close(a); close(in);
         if (symlink("/m", "/tmp/cjm/sub/l") < 0) return 98;
     }

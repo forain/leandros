@@ -10830,7 +10830,7 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
         let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
-        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0);
+        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
         if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
         return Ok((sb, root));
     }

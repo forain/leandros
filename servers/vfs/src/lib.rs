@@ -6960,7 +6960,7 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// line).
 fn write_mtab_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
     for m in list_mounts().iter() {
-        if !m.in_use { continue; }
+        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         let start = p;
         p = write_lit(buf, p, m.device.as_bytes());
         p = write_lit(buf, p, b" ");
@@ -7096,7 +7096,7 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
     for m in list_mounts().iter() {
-        if !m.in_use { continue; }
+        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         let start = p;
         p = write_u32(buf, p, m.mnt_id);
         p = write_lit(buf, p, b" ");
