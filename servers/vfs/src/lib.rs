@@ -18141,6 +18141,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
     let mut tmp_idx = None;
     let mut is_cg = false;
     let mut is_ns = false;
+    let mut is_proc = false;
     let port = {
         let mut tbls = TblSlot::new();
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
@@ -18157,6 +18158,14 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         let tmp = TMP_FILES.lock();
         let p = tmp[idx].path();
         if tmp[idx].ephemeral() && (p.starts_with(cgroupfs::SNAP_R) || p.starts_with(cgroupfs::SNAP_W)) { is_cg = true; }
+        // A /proc snapshot (a generated /proc file or directory parked in an
+        // ephemeral pool slot named by its /proc path) is procfs, not tmpfs:
+        // crun checks fstatfs(procfd).f_type == PROC_SUPER_MAGIC.
+        if tmp[idx].ephemeral() && !is_cg && (p == &b"/proc"[..] || p.starts_with(b"/proc/") || p.starts_with(b"/tmp/.proc_")) { is_proc = true; }
+    }
+    if is_proc {
+        write_statfs(buf_ptr, &procfs_statfs());
+        return statfs_reply();
     }
     if is_ns {
         let mut v = procfs_statfs();
