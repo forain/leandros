@@ -585,6 +585,7 @@ SUITES = {
     "netctl": ["/bin/netctltest"],
     "kmodctl": ["/bin/kmodctltest"],
     "ns": ["/bin/nstest"],
+    "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
     "mnt": ["/bin/mnttest"],
