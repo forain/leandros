@@ -24,6 +24,11 @@ static int wr(const char *p, const char *s)
     int fd = open(p, O_WRONLY); if (fd < 0) return -1;
     int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1; close(fd); return r;
 }
+static int pre_proc = -1, pre_root = -1;
+static int saved_errno;
+#define T(name, expr) do { int _ok = (expr); saved_errno = errno; errno = saved_errno; check(name, _ok); } while (0)
+#define OA(var, dfd, path, fl) do { errno = 0; (var) = openat((dfd), (path), (fl)); } while (0)
+
 struct ohow { unsigned long long flags, mode, resolve; };
 static int o2(int dfd, const char *path, unsigned long long fl, unsigned long long res)
 {
@@ -48,11 +53,6 @@ static void o2cases(const char *tag, int pfd, const char *what, const char *rel,
         T(n, fd >= 0); if (fd >= 0) close(fd);
     }
 }
-static int pre_proc = -1, pre_root = -1;
-static int saved_errno;
-#define T(name, expr) do { int _ok = (expr); saved_errno = errno; errno = saved_errno; check(name, _ok); } while (0)
-#define OA(var, dfd, path, fl) do { errno = 0; (var) = openat((dfd), (path), (fl)); } while (0)
-
 static int body(int newproc)
 {
     char buf[64];
