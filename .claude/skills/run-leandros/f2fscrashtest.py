@@ -164,6 +164,7 @@ class Claims:
         self.a = {}            # k -> last fsynced size
         self.o_allowed = {}    # (k, b) -> set of gens written there (0 = setup)
         self.o_sync = {}       # (k, b) -> last fsynced gen
+        self.o_zero = {}       # (k, b) -> newest gen that punched/zeroed the block (lane fsrange)
         self.n = {}            # id -> size (fsynced)
         self.unlinked = set()
         self.t = {}            # (k, g) -> size
@@ -192,7 +193,7 @@ class Claims:
 
     def parse(self, text):
         for raw in text.splitlines():
-            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|O|N|U|T|R|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
+            m = re.match(r"^\s*(?:\[\s*\d+\.\d+\]\s*)?(A|W|Z|O|N|U|T|R|SETUP)\b(.*)$", raw)  # a kernel log prefix can land in front of a workload line
             if not m:
                 continue
             tag, rest = m.group(1), m.group(2).split()
@@ -204,11 +205,13 @@ class Claims:
                 self.setup = True
             elif tag == "A" and len(v) == 2:
                 self.a[v[0]] = max(self.a.get(v[0], 0), v[1])
-            elif tag == "W" and len(v) == 4:
+            elif tag in ("W", "Z") and len(v) == 4:
                 self.max_gen = max(self.max_gen, v[1])
                 self.min_gen = v[1] if self.min_gen is None else min(self.min_gen, v[1])
                 for b in range(v[2], v[2] + v[3]):
                     self.o_allowed.setdefault((v[0], b), {0}).add(v[1])
+                    if tag == "Z":
+                        self.o_zero[(v[0], b)] = max(self.o_zero.get((v[0], b), 0), v[1])
             elif tag == "O" and len(v) == 4:
                 for b in range(v[2], v[2] + v[3]):
                     self.o_sync[(v[0], b)] = max(self.o_sync.get((v[0], b), 0), v[1])
@@ -242,6 +245,15 @@ class Claims:
                 pass
             elif tag in ("SO_BAD", "SO_MISSING", "SO_SIZE"):
                 errs.append(f"o: {raw.strip()}")
+            elif tag == "SO" and v[2] == 1 << 40:
+                # An all-zero block (ZGEN): a punch/zero of it must have been issued, and not before
+                # the last fsynced gen. A lost Z line (the kill) counts as in flight.
+                k, b = v[0], v[1]
+                z = self.o_zero.get((k, b))
+                if z is None:
+                    self.inflight += 1
+                elif z < self.o_sync.get((k, b), 0):
+                    errs.append(f"o{k} block {b}: zeroed at gen {z}, older than fsynced gen {self.o_sync[(k, b)]}")
             elif tag == "SO":
                 k, b, g = v
                 allowed = self.o_allowed.get((k, b), {0})

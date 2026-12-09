@@ -438,6 +438,9 @@ int main(int argc, char **argv) {
 	rep("create_refused", fd < 0 && errno == EROFS);
 	if (fd >= 0) close(fd);
 	errno = 0; rep("mkdir_refused", mkdir(p, 0755) != 0 && errno == EROFS);
+	/* specials: FIFO, UNIX socket node and device node creation are EROFS like any create (lane fsspecial) */
+	errno = 0; rep("fifo_xfs", mkfifo(p, 0644) != 0 && errno == EROFS);
+	errno = 0; rep("fifo_xfs_mknod_sock", mknod(p, S_IFSOCK | 0644, 0) != 0 && errno == EROFS);
 	/* the first regular file of the tree, opened for writing and truncated */
 	snprintf(p, sizeof p, "%s", g_hash.n ? g_hash.v[0] + 66 : "");
 	char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, p);

@@ -18,6 +18,7 @@ pub mod memstore;
 pub mod mountapi;
 pub mod open;
 pub mod proto;
+pub mod range;
 pub mod registry;
 #[cfg(feature = "kstore")]
 pub mod kstore;
