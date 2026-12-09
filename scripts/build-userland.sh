@@ -239,6 +239,7 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building nstest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/nstest" userland/nstest/nstest.c
     "$CCT" -O2 -s -Wall -o "${OUT}/leakns" userland/leakns/leakns.c
+    "$CCT" -O2 -s -Wall -o "${OUT}/procdirfdtest" userland/procdirfdtest/procdirfdtest.c
     echo "[userland] Building tuntest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/tuntest" userland/tuntest/tuntest.c
     echo "[userland] Building brtest (clang $ZT)..."

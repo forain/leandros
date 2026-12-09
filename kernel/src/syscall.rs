@@ -12524,6 +12524,28 @@ fn fd_hidden_host(mns: sched::ns::NsId, fd: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// True when the raw procfs path `p` crosses a `/proc/<pid|self|thread-self>`
+/// magic link: `root`/`cwd` at all, `exe`/`fd/N/..`/`map_files/..`/`ns/<x>/..`
+/// with anything below the link, also under `task/<tid>/`.
+fn proc_magic_hop(p: &[u8]) -> bool {
+    let rest = match p.strip_prefix(b"/proc/") { Some(r) => r, None => return false };
+    let mut it = rest.split(|&b| b == b'/').filter(|c| !c.is_empty());
+    let who = match it.next() { Some(w) => w, None => return false };
+    if !(who == b"self" || who == b"thread-self" || who.iter().all(|b| b.is_ascii_digit())) { return false; }
+    let mut name = match it.next() { Some(n) => n, None => return false };
+    if name == b"task" {
+        if it.next().is_none() { return false; }
+        name = match it.next() { Some(n) => n, None => return false };
+    }
+    let below = it.count();
+    match name {
+        b"root" | b"cwd" => true,
+        b"exe" | b"map_files" => below >= 1,
+        b"fd" | b"ns" => below >= 2,
+        _ => false,
+    }
+}
+
 /// `host`/`rel` as a verbatim backing path. Lexical `..` may not climb above
 /// the descriptor's directory (EXDEV: that parent is outside the caller's
 /// tree), so a hidden fd never reaches beyond its own subtree.
@@ -12543,6 +12565,11 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
         host.extend_from_slice(comp);
         if host.len() >= HOST_PATH_MAX { return Err(-36); }
     }
+    // A raw procfs backing path never follows a magic link: /proc/<pid>/root and
+    // cwd (and exe, fd/N/.., map_files, ns/<x>/..) land in that task's own
+    // root/cwd, which only the namespace walk (backing_walk_*: ptrace gate, mount
+    // namespace, chroot) can translate. Never hand them to the VFS as host paths.
+    if proc_magic_hop(&host) { return Err(-40); } // ELOOP
     let mut kp = KPath::raw(&host);
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
     // still exists, else as recorded at open). Unknown mount => read-only.
@@ -12758,6 +12785,16 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
         // openat()s `.flatpak-info` below it): walk below it in that tree.
         if let Some((n, _)) = vfs::fd_mnt(current_pid(), d) {
             if n != u16::MAX && n != 0 && n != sched::current_mntns() {
+                // A /proc descriptor of another mount namespace (crun opens its
+                // procfd in the rootless user/mount namespace, then enters the
+                // container's own mount namespace and reads `self/cgroup` below
+                // it): it names no path in that tree (fd_ns_path maps /proc
+                // away), but keeps its procfs mount, so look below it by its
+                // backing path (fd_hidden_host's /proc rule) as for a detached one.
+                let in_proc = fd_host_path(d).map_or(false, |h| h == b"/proc" || h.starts_with(b"/proc/"));
+                if in_proc {
+                    if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
+                }
                 let p = fd_ns_path(n, d, b"").ok_or(-2isize)?;
                 let mut out: Vec<u8> = Vec::new();
                 for c in p.split(|&b| b == b'/').chain(raw.split(|&b| b == b'/')) {
