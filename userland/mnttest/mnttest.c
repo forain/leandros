@@ -54,17 +54,18 @@ static void kernel_selftest(void) {
     report("selftest_rows", rows >= 15 && bad == 0);
 }
 
-/* New mount API (lane newmntapi, M8): fsopen and friends return ENOSYS
- * (open_tree/move_mount/mount_setattr are real since lane opentree). */
+/* New mount API (lane mountapi): fsopen/fsconfig/fsmount/fspick are real; here only their
+ * error paths on bad input (the working paths are vfstest fsctx_*). */
 static void newapi_enosys(void) {
-    static const struct { const char *n; long nr; } c[] = {
-        {"fsopen", 430}, {"fsconfig", 431}, {"fsmount", 432}, {"fspick", 433} };
     int ok = 1;
-    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
-        errno = 0;
-        long r = syscall(c[i].nr, 0L, 0L, 0L, 0L, 0L, 0L);
-        if (!(r == -1 && errno == ENOSYS)) ok = 0;
-    }
+    errno = 0; long r = syscall(430, "nosuchfs", 0L);
+    if (!(r == -1 && errno == ENODEV)) ok = 0;
+    errno = 0; r = syscall(431, -1L, 0L, 0L, 0L, 0L);
+    if (!(r == -1 && errno == EBADF)) ok = 0;
+    errno = 0; r = syscall(432, -1L, 0L, 0L);
+    if (!(r == -1 && (errno == EBADF || errno == EPERM))) ok = 0;
+    errno = 0; r = syscall(433, -100L, "/", 0x80L);
+    if (!(r == -1 && errno == EINVAL)) ok = 0;
     report("newapi_enosys", ok);
 }
 

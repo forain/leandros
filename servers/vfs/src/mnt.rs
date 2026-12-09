@@ -645,6 +645,15 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
     Ok(())
 }
 
+/// fspick: `(fstype, flags)` of the mount whose mount point is exactly `path` in namespace `ns`.
+pub fn mount_info_at(ns: NsId, path: &[u8]) -> Option<(&'static str, u8)> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    let (i, off) = walk_idx(t, path)?;
+    if off != path.len() && !(path == b"/" && off == 0) { return None; }
+    Some((t[i].fstype, t[i].flags))
+}
+
 /// Namespace references held by `nsfs` superblocks: sb id -> namespace id.
 static NSFS_SB: Mutex<Vec<(SbId, u16)>> = Mutex::new(Vec::new());
 
@@ -1341,6 +1350,11 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
         if under(p, &m.0) && best.map_or(true, |b| m.0.len() >= b.0) { best = Some((m.0.len(), m.2, m.1)); }
     }
     best.map(|b| (b.1, b.2 & ENFORCED))
+}
+
+/// fspick in namespace 0: `(fstype, flags)` of the alias/bind mount at exactly `path`.
+pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
+    ALIASES.lock().iter().find(|a| a.mountpoint == path).map(|a| (a.fstype, a.flags & ENFORCED))
 }
 
 /// Live flags of the ns-0 mount with identity `id`; None once it is gone.

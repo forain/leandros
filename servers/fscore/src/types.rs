@@ -195,10 +195,13 @@ impl FsTypeFlags {
 /// Mount-time configuration: parsed params plus a log readable from the fsopen fd.
 #[derive(Clone, Debug, Default)]
 pub struct FsContext {
+    pub fstype: String,
     pub source: Option<String>,
     pub params: Vec<(String, Option<String>)>,
     pub log: Vec<String>,
     pub rdonly: bool,
+    /// Last explicit `ro`/`rw` parameter (None = unspecified; reconfigure then keeps the mode).
+    pub ro_req: Option<bool>,
 }
 impl FsContext {
     pub fn param(&self, name: &str) -> Option<&Option<String>> {

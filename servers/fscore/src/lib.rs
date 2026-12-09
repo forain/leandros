@@ -15,6 +15,7 @@ pub mod errno;
 pub mod fast;
 pub mod filemap;
 pub mod memstore;
+pub mod mountapi;
 pub mod open;
 pub mod proto;
 pub mod registry;
