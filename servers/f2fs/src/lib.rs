@@ -30,6 +30,7 @@ mod durable;
 // keep this an explicit list: a missing opcode is then a compile error.
 use fscore::proto::{
     DEVNODE_BASE,
+    FIFO_BASE,
     VFS_OPEN,
     VFS_READ,
     VFS_WRITE,
@@ -5634,7 +5635,7 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     w32(&mut buf, 84, parent_ino); // i_pino
     // i_generation (@68): a fresh nonzero value per inode so a reused inode
     // number never answers a stale file handle.
-    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x7FFF_FFFF) | 1); // 31 bits: the VFS_INO_PATH reply packs it above bit 32 of a signed i64
+    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x00FF_FFFF) | 1); // 24 bits: the FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could alias a reused inode's FIFO ring)
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
@@ -6648,7 +6649,22 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
 /// Add a directory entry `(name, child_ino, file_type)` to `dir_ino`.
 fn dir_add_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
     if name.is_empty() || name.len() > NAME_MAX { return false; }
-    dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype)
+    let ok = dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+
+/// A directory's entries changed (create, mkdir, link, rename, unlink, rmdir): its mtime and ctime = now, as
+/// on Linux. runit's runsvdir notices a new service directory by this mtime.
+fn touch_dir_mtime(ms: &mut MountState, dir_ino: u32) {
+    mm::pagecache::note_ctime(page_cache_key(ms.port, dir_ino));
+    let addr = nat_lookup(ms, dir_ino);
+    if addr == 0 { return; }
+    {
+        let iblk = ms.cache.get_mut(ms.dev, addr as u64);
+        inode_touch_mtime(iblk);
+    }
+    nat_update(ms, dir_ino, addr);
 }
 
 /// Linux `f2fs_dentry_hash` (TEA, adapted from ext3; lib/libf2fs.c in
@@ -6838,6 +6854,11 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
 
 /// Remove the directory entry for `name` from `dir_ino`. Returns true if found.
 fn dir_remove_entry(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
+    let ok = dir_remove_entry_inner(ms, dir_ino, name);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+fn dir_remove_entry_inner(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
     if !lx_convert_inline(ms, dir_ino) { return false; }
     let iblkaddr = nat_lookup(ms, dir_ino);
     let iblk_copy = {
@@ -7338,15 +7359,6 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
             let iblk = ms.cache.read(ms.dev, ia as u64);
             if inode_is_dir(iblk) { return err_reply(-21); }
         }
-        if ia != 0 {
-            // Immutable: no writable / truncating open; append-only: writes only with O_APPEND,
-            // never a truncating open (Linux may_open). Root is not exempt.
-            let fl = iflags_of(ms, ino);
-            let trunc = (flags & O_TRUNC) != 0;
-            if fl & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return err_reply(-1); }
-            if fl & FS_APPEND_FL != 0 && (trunc || (writable && (flags & O_APPEND) == 0)) { return err_reply(-1); }
-            if (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
-        }
         // Permission gate for opening an *existing* object. handle_open used to
         // grant access purely on path resolution — mode bits were recorded but
         // never enforced, so any file was openable for read or write regardless
@@ -7376,9 +7388,23 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
             let a = nat_lookup(ms, ino);
             let iblk = ms.cache.read(ms.dev, a as u64);
             let fmt = inode_mode(iblk) & S_IFMT;
+            // Linux order: type (EISDIR above) -> permission (above) -> IS_IMMUTABLE/IS_APPEND, which
+            // concern regular files only (FIFOs and device nodes are unaffected for open). Root is not exempt.
+            if fmt == S_IFREG {
+                let fl = iflags_of(ms, ino);
+                let trunc = (flags & O_TRUNC) != 0;
+                if fl & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return err_reply(-1); }
+                if fl & FS_APPEND_FL != 0 && (trunc || (writable && (flags & O_APPEND) == 0)) { return err_reply(-1); }
+                if (writable || trunc) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
+            }
             if fmt == S_IFCHR || fmt == S_IFBLK {
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
+            }
+            // An O_PATH open is a path handle, never an end of the FIFO (the VFS would register a reader).
+            if fmt == S_IFIFO && flags & O_PATH == 0 {
+                let g = (r32(iblk, 68) & 0xff_ffff) as i64;
+                return make_reply(-(FIFO_BASE + (g << 32 | ino as i64)));
             }
         }
         if flags & O_TRUNC != 0 {

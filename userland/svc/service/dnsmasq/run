@@ -1,0 +1,11 @@
+#!/bin/sh
+# DHCP/DNS for the LAN (lane netsvc ships the binary and config)
+# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ ! -x /usr/sbin/dnsmasq ]; then
+    echo "svc: dnsmasq: /usr/sbin/dnsmasq is not installed, staying down"
+    sv once .
+    exit 0
+fi
+exec /usr/sbin/dnsmasq --keep-in-foreground

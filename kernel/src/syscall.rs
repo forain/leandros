@@ -9093,7 +9093,32 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_OPEN, &[path_ptr as u64, flags as u64,
                                             pack_create_mode(mode)]);
-    let fd = vfs_reply_val(&vfs::handle(&msg, pid));
+    let reply = vfs::handle(&msg, pid);
+    let fd = vfs_reply_val(&reply);
+    // A blocking FIFO open (O_RDONLY with no writer yet, O_WRONLY with no reader yet) has registered its
+    // end and says so in its reply; the open completes only once the other end shows up. The wait parks
+    // on the ring's poll key (no spinning). A signal aborts it: the registered end is closed again and
+    // ERESTARTSYS lets SA_RESTART re-run the open (stop signals are not turned into EINTR).
+    if fd >= 0 {
+        if let Some(w) = vfs::fifo_wait_decode(&reply) {
+            if let Some(vfs::VnodeKind::Pipe { ring, is_write, .. }) = vfs::vfs_get_node_kind(pid, fd as usize) {
+                if ring == w.0 && is_write == w.1 {
+                    while !vfs::fifo_wait_ready(w) {
+                        if interrupted() {
+                            // Only the descriptor this open installed, not a reused number.
+                            if let Some(vfs::VnodeKind::Pipe { ring: r2, is_write: w2, .. }) = vfs::vfs_get_node_kind(pid, fd as usize) {
+                                if r2 == ring && w2 == is_write { sys_close(fd as usize); }
+                            }
+                            return ERESTARTSYS;
+                        }
+                        sched::block_on_poll_prepare_masked(u64::MAX, vfs::fifo_wait_mask(w));
+                        if vfs::fifo_wait_ready(w) || interrupted() { sched::block_on_poll_cancel(); }
+                        else { sched::block_on_poll_commit(); }
+                    }
+                }
+            }
+        }
+    }
     // open(O_TRUNC) of a mapped f2fs file empties it like ftruncate(0), so
     // its mappings lose every page as there (tmpfs does this in the VFS).
     const O_TRUNC: usize = 0o1000;
@@ -11742,6 +11767,15 @@ fn sys_chdir(path_ptr: usize) -> isize {
     // path: re-resolving the user pointer here would repeat the work, and
     // would drift if the user buffer changed under us in between.
     let pid = current_pid();
+    // Never open a non-directory to probe it: opening a FIFO registers an end on it (waking its blocked
+    // peer into EPIPE). Linux answers ENOTDIR.
+    {
+        let mut st = [0u8; STAT_SIZE];
+        let smsg = make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]);
+        if vfs_reply_val(&vfs::handle(&smsg, pid)) >= 0 && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o010000 {
+            return -20; // ENOTDIR
+        }
+    }
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
@@ -17983,6 +18017,14 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
 fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
+    // truncate(2) of a FIFO is EINVAL (Linux); opening it O_RDWR would register both ends on it.
+    {
+        let mut st = [0u8; STAT_SIZE];
+        let smsg = make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]);
+        if vfs_reply_val(&vfs::handle(&smsg, pid)) >= 0 && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o010000 {
+            return -22; // EINVAL
+        }
+    }
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0x0002u64 /* O_RDWR */, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }

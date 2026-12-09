@@ -1,0 +1,11 @@
+#!/bin/sh
+# Bluetooth host daemon (init starts it today when /dev/hci0 exists)
+# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ ! -x /bin/btd ]; then
+    echo "svc: btd: /bin/btd is not installed, staying down"
+    sv once .
+    exit 0
+fi
+while [ ! -e /dev/hci0 ]; do sleep 2; done; exec /bin/btd

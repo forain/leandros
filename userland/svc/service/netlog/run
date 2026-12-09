@@ -1,0 +1,11 @@
+#!/bin/sh
+# klog mirror over UDP (lane netlog)
+# Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ ! -x /usr/sbin/netlog ]; then
+    echo "svc: netlog: /usr/sbin/netlog is not installed, staying down"
+    sv once .
+    exit 0
+fi
+exec /usr/sbin/netlog
