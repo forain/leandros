@@ -12769,6 +12769,17 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
                 return KPath::from_ns_mnt(out, n);
             }
         }
+        if raw.starts_with(b"proc/") || raw == b"sys" {
+            let mns = sched::current_mntns();
+            let hh = fd_hidden_host(mns, d);
+            let s = alloc::format!("[PDFDBG] raw={} mns={} fdmnt={:?} host={:?} hidden={:?} root={:?} abs={:?}\n",
+                core::str::from_utf8(&raw).unwrap_or("?"), mns, vfs::fd_mnt(current_pid(), d),
+                fd_host_path(d).map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()),
+                hh.as_ref().map(|v| alloc::string::String::from_utf8_lossy(v).into_owned()),
+                sched::current_root_arc().map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()),
+                fd_abs_path(d).map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()));
+            crate::serial_print_str(&s);
+        }
         if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
     }
     KPath::from_ns(resolve_at_ns(dirfd, &raw)?)
