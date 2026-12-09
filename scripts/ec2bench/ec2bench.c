@@ -7,6 +7,7 @@
 //   tcpsrv P | tcp H P secs threads S|R
 //   udpsink P secs | udpblast H P size secs
 //   blk PATH randread|randwrite|seqread|seqwrite BS THREADS SECS [direct=1] [size_mib]
+//   fsmkdata DIR | fs CASE DIR [secs]   (file-system rows, lane fsperf; see perfab-guest.sh group fs)
 //   (write modes need EC2BENCH_ALLOW_WRITE=1: they destroy the target's contents)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -595,6 +596,311 @@ static void sockcost(void) {
          (double)(t1 - t0) / N, (double)(t2 - t1) / N, (double)(t3 - t2) / 400, got ? (double)(t5 - t4) / got : 0.0, got);
 }
 
+// ---- filesystem rows (lane fsperf): `fsmkdata DIR` builds DIR/pfb, `fs CASE DIR SECS` times one row ----
+#include <dirent.h>
+#include <sys/stat.h>
+#define FS_BIG (256u << 20)
+#define FS_MID (64u << 20)
+static char fs_root[400];
+static void fs_path(char *o, size_t n, const char *rel) { snprintf(o, n, "%s/%s", fs_root, rel); }
+static int fs_drop(void) {
+    sync();
+    int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+    if (fd < 0) return errno;
+    int r = write(fd, "3\n", 2) == 2 ? 0 : errno;
+    close(fd);
+    return r;
+}
+static void fs_mkfile(const char *p, uint64_t size, uint64_t seed) {
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) { fprintf(stderr, "fsmkdata: %s: %s\n", p, strerror(errno)); exit(1); }
+    static char buf[1 << 20];
+    uint64_t s = seed | 1;
+    for (uint64_t off = 0; off < size;) {
+        size_t n = size - off < sizeof buf ? (size_t)(size - off) : sizeof buf;
+        for (size_t i = 0; i < n; i += 8) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; memcpy(buf + i, &s, n - i < 8 ? n - i : 8); }
+        if (write(fd, buf, n) != (ssize_t)n) { fprintf(stderr, "fsmkdata: write %s: %s\n", p, strerror(errno)); exit(1); }
+        off += n;
+    }
+    fsync(fd);
+    close(fd);
+}
+static void fs_mkdata(const char *dir) {
+    char p[512], q[512];
+    snprintf(fs_root, sizeof fs_root, "%s/pfb", dir);
+    mkdir(fs_root, 0755);
+    const char *ds[] = {"s", "s/a", "s/a/b", "s/a/b/c", "cold", "d10k", "bin", "work"};
+    for (unsigned i = 0; i < sizeof ds / sizeof *ds; i++) { fs_path(p, sizeof p, ds[i]); mkdir(p, 0755); }
+    fs_path(p, sizeof p, "s/a/b/c/f"); fs_mkfile(p, 100, 1);
+    for (int i = 0; i < 2000; i++) { snprintf(q, sizeof q, "%s/cold/f%04d", fs_root, i); fs_mkfile(q, 100, (uint64_t)i + 7); }
+    for (int i = 0; i < 10000; i++) {
+        snprintf(q, sizeof q, "%s/d10k/entry_%05d", fs_root, i);
+        int fd = open(q, O_CREAT | O_WRONLY, 0644);
+        if (fd < 0) { fprintf(stderr, "fsmkdata: %s\n", strerror(errno)); exit(1); }
+        close(fd);
+    }
+    fs_path(p, sizeof p, "big"); fs_mkfile(p, FS_BIG, 0x1234);
+    fs_path(p, sizeof p, "mid"); fs_mkfile(p, FS_MID, 0x5678);
+    // the exec target: a copy of this static binary
+    int in = open("/proc/self/exe", O_RDONLY);
+    fs_path(p, sizeof p, "bin/nop");
+    int out = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    char b[65536]; ssize_t r;
+    while (in >= 0 && out >= 0 && (r = read(in, b, sizeof b)) > 0) if (write(out, b, (size_t)r) != r) break;
+    if (in >= 0) close(in);
+    if (out >= 0) { fsync(out); close(out); }
+    sync();
+    printf("fsmkdata ok %s\n", fs_root);
+}
+
+struct fw { int kind, tid; double secs; char p[480]; uint64_t ops; int err; };
+static void *fs_worker(void *x) {
+    struct fw *w = x;
+    struct stat st;
+    char f[600];
+    uint64_t t0 = now_ns(), lim = (uint64_t)(w->secs * 1e9);
+    unsigned n = 0;
+    do {
+        for (int i = 0; i < 16; i++, n++) {
+            if (w->kind == 0) { if (stat(w->p, &st)) w->err = errno; }
+            else if (w->kind == 1) { int fd = open(w->p, O_RDONLY); if (fd < 0) w->err = errno; else close(fd); }
+            else if (w->kind == 2) { if (stat(w->p, &st) == 0) w->err = EEXIST; }
+            else {
+                snprintf(f, sizeof f, "%s/c%u", w->p, n & 63);
+                int fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                if (fd < 0) w->err = errno; else close(fd);
+                if (unlink(f)) w->err = errno;
+            }
+            w->ops++;
+        }
+    } while (now_ns() - t0 < lim && !w->err);
+    return 0;
+}
+// kind 0 stat hot, 1 open+close, 2 stat missing, 3 create+unlink
+static void fs_threads(const char *name, int kind, int nt, double secs) {
+    pthread_t t[16]; struct fw w[16];
+    char dir[512];
+    if (nt > 16) nt = 16;
+    for (int i = 0; i < nt; i++) {
+        memset(&w[i], 0, sizeof w[i]);
+        w[i].kind = kind; w[i].tid = i; w[i].secs = secs;
+        if (kind == 3) { snprintf(dir, sizeof dir, "work/t%d", i); fs_path(w[i].p, sizeof w[i].p, dir); mkdir(w[i].p, 0755); }
+        else fs_path(w[i].p, sizeof w[i].p, kind == 2 ? "s/a/b/c/nope" : "s/a/b/c/f");
+    }
+    uint64_t t0 = now_ns();
+    for (int i = 0; i < nt; i++) pthread_create(&t[i], 0, fs_worker, &w[i]);
+    for (int i = 0; i < nt; i++) pthread_join(t[i], 0);
+    double e = (double)(now_ns() - t0) / 1e9;
+    uint64_t ops = 0; int err = 0;
+    for (int i = 0; i < nt; i++) { ops += w[i].ops; if (w[i].err) err = w[i].err; }
+    char nm[64]; snprintf(nm, sizeof nm, "%s_t%d", name, nt);
+    emit(nm, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e9 * nt / (double)(ops ? ops : 1), err);
+}
+static void fs_getdents(void) {
+    char p[512]; fs_path(p, sizeof p, "d10k");
+    int dr = fs_drop(), cnt = 0;
+    uint64_t t0 = now_ns();
+    DIR *d = opendir(p); struct dirent *e;
+    while (d && (e = readdir(d))) cnt++;
+    if (d) closedir(d);
+    double cold = (double)(now_ns() - t0);
+    uint64_t t1 = now_ns(); int tot = 0;
+    for (int r = 0; r < 10; r++) { d = opendir(p); while (d && (e = readdir(d))) tot++; if (d) closedir(d); }
+    double hot = (double)(now_ns() - t1);
+    emit("getdents_10k", "\"entries\":%d,\"cold_ns_per_entry\":%.0f,\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", cnt, cnt ? cold / cnt : 0.0, tot ? hot / tot : 0.0, dr, d || cnt ? 0 : errno);
+}
+static void fs_stat_cold(void) {
+    char q[600]; struct stat st; int err = 0;
+    int dr = fs_drop();
+    uint64_t t0 = now_ns();
+    for (int i = 0; i < 2000; i++) { snprintf(q, sizeof q, "%s/cold/f%04d", fs_root, i); if (stat(q, &st)) err = errno; }
+    emit("stat_cold", "\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", (double)(now_ns() - t0) / 2000, dr, err);
+}
+static void fs_seq(const char *name, int cold) {
+    static char buf[131072];
+    char p[512]; fs_path(p, sizeof p, "big");
+    int dr = 0, err = 0;
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
+    if (!cold) { while (read(fd, buf, sizeof buf) > 0) { } lseek(fd, 0, SEEK_SET); } else { dr = fs_drop(); }
+    uint64_t t0 = now_ns(), tot = 0; ssize_t r;
+    while ((r = read(fd, buf, sizeof buf)) > 0) tot += (uint64_t)r;
+    if (r < 0) err = errno;
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd);
+    emit(name, "\"mb_per_s\":%.1f,\"gb_per_s\":%.3f,\"bytes\":%llu,\"drop_err\":%d,\"errno\":%d", (double)tot / e / 1e6, (double)tot / e / 1e9, (unsigned long long)tot, dr, err);
+}
+static void fs_rand(const char *name, int cold, double secs) {
+    static char buf[4096];
+    char p[512]; fs_path(p, sizeof p, "big");
+    int fd = open(p, O_RDONLY), dr = 0, err = 0;
+    if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
+    if (!cold) { static char b2[131072]; while (read(fd, b2, sizeof b2) > 0) ; } else dr = fs_drop();
+    uint64_t s = 0x9e3779b97f4a7c15ull, ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        for (int i = 0; i < 16; i++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            if (pread(fd, buf, sizeof buf, (off_t)((s % (FS_BIG / 4096)) * 4096)) != (ssize_t)sizeof buf) err = errno ? errno : 5;
+            ops++;
+        }
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd);
+    emit(name, "\"iops\":%.0f,\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":%d", (double)ops / e, e * 1e9 / (double)ops, dr, err);
+}
+static void fs_write_fsync(double secs) {
+    static char buf[4096];
+    char p[512]; fs_path(p, sizeof p, "work/wf");
+    memset(buf, 0x77, sizeof buf);
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644), err = 0;
+    if (fd < 0) { emit("write_fsync_4k", "\"errno\":%d", errno); return; }
+    uint64_t ops = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        if (pwrite(fd, buf, sizeof buf, (off_t)((ops % 256) * 4096)) != (ssize_t)sizeof buf || fsync(fd)) err = errno ? errno : 5;
+        ops++;
+    } while (now_ns() - t0 < lim && !err);
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(fd); unlink(p);
+    emit("write_fsync_4k", "\"iops\":%.0f,\"us_per_op\":%.1f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, err);
+}
+static void fs_mmap(const char *name, int cold) {
+    char p[512]; fs_path(p, sizeof p, "mid");
+    int fd = open(p, O_RDONLY), dr = 0;
+    if (fd < 0) { emit(name, "\"errno\":%d", errno); return; }
+    if (!cold) { static char b[131072]; while (read(fd, b, sizeof b) > 0) ; } else dr = fs_drop();
+    char *m = mmap(0, FS_MID, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) { emit(name, "\"drop_err\":%d,\"errno\":%d", dr, errno); close(fd); return; }
+    volatile char sink = 0;
+    uint64_t t0 = now_ns();
+    for (size_t o = 0; o < FS_MID; o += 4096) sink += m[o];
+    double e = (double)(now_ns() - t0);
+    (void)sink; munmap(m, FS_MID); close(fd);
+    emit(name, "\"ns_per_op\":%.0f,\"drop_err\":%d,\"errno\":0", e / (FS_MID / 4096), dr);
+}
+static void fs_exec(double secs) {
+    char p[512]; fs_path(p, sizeof p, "bin/nop");
+    uint64_t ops = 0, bad = 0, t0 = now_ns(), lim = (uint64_t)(secs * 1e9);
+    do {
+        pid_t c = fork();
+        if (c == 0) { execl(p, p, "nop", (char *)0); _exit(127); }
+        int st = 0; waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+        ops++;
+    } while (now_ns() - t0 < lim && bad == 0);
+    double e = (double)(now_ns() - t0) / 1e9;
+    emit("exec_small", "\"iops\":%.0f,\"us_per_op\":%.0f,\"errno\":%d", (double)ops / e, e * 1e6 / (double)ops, bad ? ENOEXEC : 0);
+}
+// a source-tree-like extraction (dirs + small files, create/write/close/utimensat), then rm -rf of it
+static int fs_nfiles;
+static void fs_tree(const char *root, int mk) {
+    char d[600], f[700]; uint64_t s = 99; static char buf[16384];
+    memset(buf, 0x61, sizeof buf);
+    if (mk) mkdir(root, 0755);
+    for (int i = 0; i < 100; i++) {
+        snprintf(d, sizeof d, "%s/dir%03d", root, i);
+        if (mk) mkdir(d, 0755);
+        for (int j = 0; j < 20; j++) {
+            snprintf(f, sizeof f, "%s/src_%02d.c", d, j);
+            if (mk) {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                int fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                if (fd >= 0) { if (write(fd, buf, 200 + s % 14000) < 0) fs_nfiles--; struct timespec ts[2] = {{1700000000, 0}, {1700000000, 0}}; futimens(fd, ts); close(fd); fs_nfiles++; }
+            } else if (unlink(f) == 0) fs_nfiles++;
+        }
+        if (!mk) rmdir(d);
+    }
+    if (!mk) rmdir(root);
+}
+static void fs_untar(void) {
+    char r[600]; fs_path(r, sizeof r, "work/untar");
+    fs_nfiles = 0; uint64_t t0 = now_ns(); fs_tree(r, 1); double e1 = (double)(now_ns() - t0);
+    int n = fs_nfiles; fs_nfiles = 0; t0 = now_ns(); fs_tree(r, 0); double e2 = (double)(now_ns() - t0);
+    emit("untar_sim", "\"files\":%d,\"us_per_file\":%.0f,\"us_per_file_rm\":%.0f,\"errno\":%d", n, n ? e1 / 1e3 / n : 0.0, fs_nfiles ? e2 / 1e3 / fs_nfiles : 0.0, n == 2000 ? 0 : EIO);
+}
+static void fs_copy(const char *name, int cfr) {
+    static char buf[131072];
+    char sp[512], dp[512]; fs_path(sp, sizeof sp, "mid"); fs_path(dp, sizeof dp, "work/copy");
+    int in = open(sp, O_RDONLY), err = 0;
+    if (in >= 0) { while (read(in, buf, sizeof buf) > 0) { } lseek(in, 0, SEEK_SET); }   // warm source
+    int out = open(dp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (in < 0 || out < 0) { emit(name, "\"errno\":%d", errno); return; }
+    uint64_t t0 = now_ns(), tot = 0; ssize_t r;
+    if (cfr) { while ((r = copy_file_range(in, 0, out, 0, 1 << 20, 0)) > 0) tot += (uint64_t)r; if (r < 0) err = errno; }
+    else { while ((r = read(in, buf, sizeof buf)) > 0) { if (write(out, buf, (size_t)r) != r) { err = errno; break; } tot += (uint64_t)r; } }
+    if (!err && fsync(out)) err = errno;
+    double e = (double)(now_ns() - t0) / 1e9;
+    close(in); close(out); unlink(dp);
+    emit(name, "\"mb_per_s\":%.1f,\"bytes\":%llu,\"errno\":%d", (double)tot / e / 1e6, (unsigned long long)tot, err);
+}
+// drop_caches proof: a re-read of `mid` after the drop must read it from the device again.
+static unsigned long long fs_nvme_sectors(void) {
+    FILE *f = fopen("/proc/diskstats", "r");
+    char l[512]; unsigned long long tot = 0;
+    while (f && fgets(l, sizeof l, f)) {
+        unsigned ma, mi; char nm[64]; unsigned long long a, b, c;
+        if (sscanf(l, "%u %u %63s %llu %llu %llu", &ma, &mi, nm, &a, &b, &c) == 6 && strncmp(nm, "nvme", 4) == 0 && strchr(nm + 4, 'p') == 0) tot += c;
+    }
+    if (f) fclose(f);
+    return tot;
+}
+static unsigned long fs_cached_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char l[256]; unsigned long v = 0;
+    while (f && fgets(l, sizeof l, f)) if (sscanf(l, "Cached: %lu kB", &v) == 1) break;
+    if (f) fclose(f);
+    return v;
+}
+static void fs_readall(const char *p) {
+    static char b[131072];
+    int fd = open(p, O_RDONLY);
+    if (fd >= 0) { while (read(fd, b, sizeof b) > 0) { } close(fd); }
+}
+static void fs_dropcheck(void) {
+    char p[512]; fs_path(p, sizeof p, "mid");
+    fs_readall(p);
+    unsigned long c0 = fs_cached_kb(); unsigned long long s0 = fs_nvme_sectors();
+    uint64_t t0 = now_ns(); fs_readall(p); double hot = (double)(now_ns() - t0);
+    unsigned long long s1 = fs_nvme_sectors();
+    int dr = fs_drop();
+    unsigned long c1 = fs_cached_kb();
+    t0 = now_ns(); fs_readall(p); double cold = (double)(now_ns() - t0);
+    unsigned long long s2 = fs_nvme_sectors(); unsigned long c2 = fs_cached_kb();
+    // the xfs server reads through blkdev::raw_read, which /proc/diskstats does not count on LeandrOS: there the
+    // dropped page cache being refilled by the cold pass (Cached grows by >= 90% of the file) stands in for the sector count
+    int dev_read = s2 - s1 >= (FS_MID / 512) * 9 / 10 || (s2 == s1 && c2 - c1 >= (FS_MID / 1024) * 9 / 10);
+    int ok = dr == 0 && s1 - s0 < 2048 && dev_read && c0 > c1;
+    emit("dropcheck", "\"pass\":%d,\"cached_kb_before\":%lu,\"cached_kb_after\":%lu,\"sectors_hot\":%llu,\"sectors_cold\":%llu,\"hot_ms\":%.1f,\"cold_ms\":%.1f,\"drop_err\":%d,\"errno\":0",
+         ok, c0, c1, s1 - s0, s2 - s1, hot / 1e6, cold / 1e6, dr);
+}
+static void fs_bench(int argc, char **argv) {
+    const char *c = argv[2];
+    snprintf(fs_root, sizeof fs_root, "%s/pfb", argv[3]);
+    double secs = argc > 4 ? atof(argv[4]) : 2.0;
+#define FC(x) (strcmp(c, x) == 0)
+    if (FC("stat_hot1")) fs_threads("stat_hot", 0, 1, secs);
+    else if (FC("stat_hot4")) fs_threads("stat_hot", 0, 4, secs);
+    else if (FC("stat_missing")) fs_threads("stat_missing", 2, 1, secs);
+    else if (FC("open_close1")) fs_threads("open_close", 1, 1, secs);
+    else if (FC("open_close4")) fs_threads("open_close", 1, 4, secs);
+    else if (FC("create_unlink1")) fs_threads("create_unlink", 3, 1, secs);
+    else if (FC("create_unlink4")) fs_threads("create_unlink", 3, 4, secs);
+    else if (FC("stat_cold")) fs_stat_cold();
+    else if (FC("dropcheck")) fs_dropcheck();
+    else if (FC("getdents")) fs_getdents();
+    else if (FC("seqread_cached")) fs_seq("seqread_cached", 0);
+    else if (FC("seqread_cold")) fs_seq("seqread_cold", 1);
+    else if (FC("randread_cached")) fs_rand("randread_4k_cached", 0, secs);
+    else if (FC("randread_cold")) fs_rand("randread_4k_cold", 1, secs);
+    else if (FC("write_fsync")) fs_write_fsync(secs);
+    else if (FC("mmap_cached")) fs_mmap("mmap_fault_cached", 0);
+    else if (FC("mmap_cold")) fs_mmap("mmap_fault_cold", 1);
+    else if (FC("exec")) fs_exec(secs);
+    else if (FC("untar")) fs_untar();
+    else if (FC("copy")) fs_copy("copy_rw", 0);
+    else if (FC("copy_cfr")) fs_copy("copy_file_range", 1);
+    else fprintf(stderr, "fs: unknown case %s\n", c);
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -626,6 +932,8 @@ int main(int argc, char **argv) {
     else if (IS("idle")) idle_socks(atoi(A(2)), atoi(A(3)));
     else if (IS("sockcost")) sockcost();
     else if (IS("blk")) blk_bench(argc, argv);
+    else if (IS("fsmkdata")) fs_mkdata(A(2));
+    else if (IS("fs") && argc > 3) fs_bench(argc, argv);
     else { fprintf(stderr, "unknown command %s\n", c); return 2; }
     return 0;
 }

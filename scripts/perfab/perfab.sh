@@ -8,7 +8,7 @@
 #                                  report    table: median (IQR), score = L vs A, EC2 score beside it
 #                                  down      stop both guests
 #                                  all       prepare, up, run, report, down (down also on failure)
-#   opts: --reps N (5)  --groups "micro net blk" (all)  --cases "syscall clock lo_tcp ..." (all)
+#   opts: --reps N (5)  --groups "micro net blk fs" (default: micro net blk; fs = file systems)  --cases "syscall clock lo_tcp ..." (all)
 #         --run DIR (reuse a run dir)  --no-l / --no-a (boot only one guest)
 # Env: PERFAB_DIR (/data/perfab: work dir, must be on a real disk, never tmpfs)  PERFAB_VCPUS (2)  PERFAB_MEM (4G)
 #      PERFAB_DISK_GIB (4: size of each NVMe scratch image)  NETSECS DISKSECS MICROSECS (5 5 1)
@@ -78,12 +78,21 @@ do_prepare() {
         local f; f="$(find "$kdir" -name "$m.ko.gz" | head -1)"; [[ -n "$f" ]] || die "module $m missing"
         i=$((i + 1)); gzip -dc "$f" > "$r/lib/modules/$(printf %02d $i)-$m.ko"
     done
+    local mn dep line deps lst
+    for mn in f2fs xfs; do   # the fs group's file systems; modules.dep lists the dependencies nearest-first, so load them reversed
+        line="$(grep -E "^kernel/.*/$mn\.ko\.gz:" "$kdir/modules.dep" | head -1)"; [[ -n "$line" ]] || continue
+        deps=(${line#*:}); lst=(); for ((k = ${#deps[@]} - 1; k >= 0; k--)); do lst+=("${deps[k]}"); done; lst+=("${line%%:*}")
+        for dep in "${lst[@]}"; do
+            [[ -f "$kdir/$dep" ]] || die "module file $dep missing"
+            i=$((i + 1)); gzip -dc "$kdir/$dep" > "$r/lib/modules/$(printf %02d $i)-$(basename "${dep%.ko.gz}").ko"
+        done
+    done
     cat > "$r/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin
-mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs tmp /tmp
-for m in /lib/modules/*.ko; do insmod "$m"; done
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs tmp /tmp; mkdir -p /mnt
+for m in /lib/modules/*.ko; do insmod "$m" 2>/dev/null || echo "perfab: insmod $m failed" > /dev/console; done
 ifconfig lo 127.0.0.1 up
 ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up; route add default gw 10.0.2.2
 (while true; do nc -ll -p 7000 -e /bin/sh; done) &
@@ -95,6 +104,23 @@ INIT
     say "prepared: $(cat "$W/dl/versions.txt"), initramfs $(du -h "$W/initramfs.gz" | cut -f1), ec2bench $(sha256sum "$BIN" | cut -c1-12)"
 }
 
+do_fsimg() {  # the two Linux-mkfs'd images both guests mount (f2fs rw, xfs ro on LeandrOS): built once per ec2bench change
+    local f2="$W/fs-f2fs.img" xf="$W/fs-xfs.img" mnt
+    [[ -f "$f2" && -f "$xf" && "$f2" -nt "$BIN" && "$xf" -nt "$BIN" ]] && return 0
+    command -v mkfs.f2fs >/dev/null && command -v mkfs.xfs >/dev/null || die "fs group needs mkfs.f2fs and mkfs.xfs on the host"
+    mnt="$(mktemp -d "$W/fsmnt.XXXXXX")"
+    rm -f "$f2" "$xf"; truncate -s 2G "$f2"; truncate -s 2G "$xf"
+    mkfs.f2fs -q -f -l pfbf2fs "$f2" || die "mkfs.f2fs failed"
+    # the xfs feature set of the real /data volume (tests/xfs/mkimg.sh)
+    mkfs.xfs -q -f -L pfbxfs -m crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 -i sparse=1,nrext64=1,exchange=1 -n parent=1,ftype=1 -d agcount=4 "$xf" || die "mkfs.xfs failed"
+    local img
+    for img in "$f2" "$xf"; do
+        sudo mount -o loop "$img" "$mnt" || die "loop mount of $img failed"
+        sudo "$BIN" fsmkdata "$mnt" >/dev/null; local rc=$?
+        sudo umount "$mnt"; [[ $rc == 0 ]] || die "fsmkdata on $img failed"
+    done
+    rmdir "$mnt"; say "fs images built: $(du -h --apparent-size "$f2" | cut -f1) f2fs, xfs, $(du -h "$f2" | cut -f1) used"
+}
 fw_paths() {
     FW=""; VARS=""
     local f
@@ -110,6 +136,11 @@ common_args() {  # shape shared by A and L: machine, cpu, RAM, NVMe scratch, vir
           -drive "if=none,id=scr,file=$scr,format=raw,cache=none,aio=native" -device nvme,drive=scr,serial=perfab
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$sshfwd" -device virtio-net-pci,netdev=net0
           -device virtio-rng-pci)
+    if [[ " $GROUPS_ " == *" fs "* ]]; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
+        cp --reflink=auto "$W/fs-f2fs.img" "$RUN/$tag-fs-f2fs.img"; cp --reflink=auto "$W/fs-xfs.img" "$RUN/$tag-fs-xfs.img"
+        ARGS+=(-drive "if=none,id=fsf,file=$RUN/$tag-fs-f2fs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsf,serial=perfabf2
+               -drive "if=none,id=fsx,file=$RUN/$tag-fs-xfs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsx,serial=perfabxf)
+    fi
 }
 start_l() {
     local img="$REPO/leandros-limine-x86_64.img"; [[ -f "$img" ]] || die "no $img: build the tree first (scripts/build-all.sh --arch x86_64)"
@@ -136,6 +167,7 @@ start_a() {
 }
 do_up() {
     [[ -n "$RUN" && -d "$RUN" && "${PERFAB_REUSE:-0}" == 1 ]] || { RUN="$W/runs/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$RUN"; echo "$RUN" > "$W/current"; }
+    [[ " $GROUPS_ " == *" fs "* ]] && do_fsimg
     local V=$VCPUS cpus=(${PERFAB_CPUS:-$("${HOSTPY[@]}" pick $((2 * VCPUS + 2)))}); [[ ${#cpus[@]} == $((2 * V + 2)) ]] || die "core choice failed"
     echo "${cpus[*]}" > "$RUN/cpus.txt"; say "run dir $RUN; host cores A=${cpus[*]:0:V} (aux ${cpus[V]}) L=${cpus[*]:V+1:V} (aux ${cpus[2*V+1]})"
     (( NO_L )) || start_l
@@ -175,7 +207,7 @@ l_nvme() {
 one_rep() {  # one_rep <rep> <L|A>
     local rep="$1" who="$2" os cmd out c0 c1 sib
     local cpus; read -ra cpus < "$RUN/cpus.txt"
-    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0} STATS=${STATS:-}"
+    local pre="NETSECS=$NETSECS DISKSECS=$DISKSECS MICROSECS=$MICROSECS PERFAB_DISK_MIB=$((DISK_GIB * 1024)) CASES='$CASES' IDLE_SOCKS=${IDLE_SOCKS:-0} STATS=${STATS:-} FSSECS=${FSSECS:-2}"
     if [[ $who == L ]]; then os=leandros; sib="$(cat /sys/devices/system/cpu/cpu${cpus[VCPUS+1]}/topology/thread_siblings_list)"
         cmd="$pre sh /tmp/perfab-guest.sh $os $rep /tmp/ec2bench $(l_nvme) $GROUPS_"
     else os=linux; sib="$(cat /sys/devices/system/cpu/cpu${cpus[0]}/topology/thread_siblings_list)"

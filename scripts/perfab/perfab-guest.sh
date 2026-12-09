@@ -4,10 +4,11 @@
 # {"rep":N,"os":"<os>","case":"<case>",...}, the format scripts/ec2bench/aggregate.py reads.
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
-#   groups: micro (syscall..stream), net (loopback tcp/udp), blk (raw NVMe scratch); default: all three
-# Env: IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none)
+#   groups: micro (syscall..stream), net (loopback tcp/udp), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs); default: micro net blk
+# Env: IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
+fsecs="${FSSECS:-2}"
 n="${NETSECS:-5}"; d="${DISKSECS:-5}"; m="${MICROSECS:-1}"
 PB="${PORTBASE:-$((6000 + REP * 10))}"
 
@@ -24,6 +25,27 @@ run1() {
     name="$1"; shift; want "$name" || return 0
     if [ -n "$STATS" ]; then s0="$(snap)"; "$@" 2>&1 | tag "$name"; echo "STAT $name $* :: $s0 | $(snap)" >&2
     else "$@" 2>&1 | tag "$name"; fi
+}
+
+# fs group: mount the first 2 GiB NVMe namespace that accepts fs type $1 (options $2) at $3.
+fsmount() {
+    mkdir -p "$3"
+    for d in /dev/nvme*n1; do
+        [ -b "$d" ] || continue
+        o="$("$B" blk "$d" randread 4096 1 0.1 1 2>/dev/null)"; z="${o#*size_mib\":}"; z="${z%%[!0-9]*}"
+        [ "$z" = 2048 ] || continue
+        if [ -n "$2" ]; then mount -t "$1" -o "$2" "$d" "$3" 2>/dev/null && return 0; else mount -t "$1" "$d" "$3" 2>/dev/null && return 0; fi
+    done
+    return 1
+}
+# fsrows <name> <dir> <rw|ro>: one timed row each; xfs is read-only on LeandrOS so it gets the read rows only.
+fsrows() {
+    for c in stat_hot1 stat_hot4 stat_missing open_close1 open_close4 stat_cold getdents seqread_cached seqread_cold randread_cached randread_cold mmap_cached mmap_cold exec; do
+        run1 "fs_$1" "$B" fs $c "$2" "$fsecs"
+    done
+    [ "$1" != tmpfs ] && run1 "fs_$1" "$B" fs dropcheck "$2"
+    [ "$3" = rw ] || return 0
+    for c in create_unlink1 create_unlink4 write_fsync untar copy copy_cfr; do run1 "fs_$1" "$B" fs $c "$2" "$fsecs"; done
 }
 
 for g in $GROUPS_; do
@@ -72,6 +94,17 @@ for g in $GROUPS_; do
         run1 blk_nvme "$B" blk "$DEV" randwrite 4096 16 "$d" 1
         run1 blk_nvme "$B" blk "$DEV" seqread 131072 4 "$d" 1
         run1 blk_nvme "$B" blk "$DEV" seqwrite 131072 4 "$d" 1
+        ;;
+    fs)
+        EC2BENCH_ALLOW_WRITE=1; export EC2BENCH_ALLOW_WRITE
+        # the images were made by Linux's mkfs and populated on the host (ec2bench fsmkdata); tmpfs is populated here
+        if fsmount f2fs "" /mnt/pfb-f2fs; then fsrows f2fs /mnt/pfb-f2fs rw; umount /mnt/pfb-f2fs
+        else echo "perfab-guest: f2fs mount failed, f2fs rows skipped" >&2; fi
+        if fsmount xfs ro /mnt/pfb-xfs; then fsrows xfs /mnt/pfb-xfs ro; umount /mnt/pfb-xfs
+        else echo "perfab-guest: xfs mount failed, xfs rows skipped" >&2; fi
+        mkdir -p /mnt/pfb-tmp
+        if mount -t tmpfs pfbtmp /mnt/pfb-tmp 2>/dev/null && "$B" fsmkdata /mnt/pfb-tmp >/dev/null 2>&1; then fsrows tmpfs /mnt/pfb-tmp rw; umount /mnt/pfb-tmp
+        else echo "perfab-guest: tmpfs setup failed, tmpfs rows skipped" >&2; fi
         ;;
     *) echo "perfab-guest: unknown group $g" >&2 ;;
     esac

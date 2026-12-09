@@ -7751,6 +7751,34 @@ fn gen_leandros_timer() -> Option<VnodeKind> {
 /// initial user namespace, x86_64 debug knob) re-arms the `timer.dead_delay` stall on that CPU.
 const PROC_TIMER_W: &[u8] = b"/tmp/.leandros_timer";
 
+/// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache, 2 the f2fs block
+/// cache and the xfs metadata cache (the servers apply it on their next request), 3 both. Write-only
+/// in effect (reads give 0); CAP_SYS_ADMIN in the initial user namespace like Linux's root-only knob.
+const PROC_DROPC_W: &[u8] = b"/tmp/.proc_drop_caches";
+/// Bumped by every drop_caches write with bit 2 set; each xfs mount compares it with the one it saw.
+pub static XFS_DROP_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Clean page-cache pages dropped by the last drop_caches write (diagnostics, `/proc/pcache` neighbours).
+pub static DROPC_LAST_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+fn gen_dropcaches() -> Option<VnodeKind> {
+    let mut tmp = TMP_FILES.lock();
+    let idx = tmp_free_slot(&mut *tmp)?;
+    tmp.claim(idx, b"", true);
+    tmp.set_path(idx, PROC_DROPC_W);
+    if !tmp_fill_kernel(&mut tmp, idx, b"0\n") { tmp.release(idx); return None; }
+    Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
+}
+fn do_drop_caches(v: u32) {
+    if v & 1 != 0 {
+        let before = mm::pagecache::cached_pages();
+        mm::pagecache::reclaim_pages(usize::MAX / 4);
+        DROPC_LAST_PAGES.store(before.saturating_sub(mm::pagecache::cached_pages()), core::sync::atomic::Ordering::Relaxed);
+    }
+    if v & 2 != 0 {
+        F2FS_DROP_CLEAN.store(true, core::sync::atomic::Ordering::Relaxed);
+        XFS_DROP_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Fake path of the writable `/proc/leandros_asfree` snapshot (open and write
 /// need CAP_SYS_ADMIN in the initial user namespace).
 const PROC_ASFREE_W: &[u8] = b"/tmp/.proc_asfree";
@@ -9273,7 +9301,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -10261,6 +10289,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             match gen_leandros_timer() {
                 Some(v) => v,
                 None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/sys/vm/drop_caches" {
+            if flags & 0o3 != 0 && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+            match gen_dropcaches() {
+                Some(v) => v,
+                None    => return err_reply(-23),
             }
         } else if lookup_path == b"/proc/leandros_asfree" {
             // CAP_SYS_ADMIN in the initial user namespace (not euid 0: a
@@ -11551,6 +11585,22 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
                 if unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
                 let r = match core::str::from_utf8(&b[..n]) { Ok(t) => sched::asfree::control(t), Err(_) => -22 };
                 return if r < 0 { err_reply(r) } else { val_reply(count as u64) };
+            }
+            let is_dropc = {
+                let tmp = TMP_FILES.lock();
+                let e = &tmp[idx];
+                e.in_use() && e.ephemeral() && e.path() == PROC_DROPC_W
+            };
+            if is_dropc {
+                if !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+                let n = count.min(15);
+                let mut b = [0u8; 15];
+                if unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
+                let mut t = &b[..n];
+                while let Some((&l, r)) = t.split_last() { if l == b'\n' || l == b' ' { t = r } else { break } }
+                if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return err_reply(-22); }
+                do_drop_caches((t[0] - b'0') as u32);
+                return val_reply(count as u64);
             }
             let is_sctrace = {
                 let tmp = TMP_FILES.lock();
