@@ -2662,6 +2662,19 @@ pub fn statx_mnt_id(pid: u32, dev: u64) -> u32 {
 /// `statfs.f_fsid` of the mount served on `port`.
 pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).map(|r| r.fsid) }
 
+/// `(mem_align, offset_align)` for STATX_DIOALIGN of a regular file on `st_dev` `dev`, if the
+/// filesystem there supports O_DIRECT (f2fs, xfs).
+pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
+    let m = MOUNTS.lock();
+    m.iter().find(|e| e.in_use && e.dev == dev && (e.fstype == "f2fs" || e.fstype == "xfs"))
+        .map(|_| (fscore::dio::DIO_MEM_ALIGN as u32, fscore::dio::DIO_OFFSET_ALIGN as u32))
+}
+
+/// True when the mount served on `port` is a filesystem that honours O_DIRECT (f2fs, xfs).
+fn dio_fs_port(port: u32) -> bool {
+    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "f2fs" || e.fstype == "xfs"))
+}
+
 /// Superblock id of the mount served on `port` (the key of the kernel's mmap/exec registries).
 pub fn mount_sb_by_port(port: u32) -> Option<fscore::SbId> { reg().by_port(port).map(|r| r.id) }
 
@@ -8283,6 +8296,12 @@ fn gen_kmod_initrd() -> Option<VnodeKind> {
 /// `name value` per line; counters are cumulative pages since boot.
 /// f2fs no-I/O request reruns / requests that gave up (cumulative), and the
 /// request to drop the clean block cache (`/proc/f2fsdropcache`, test knob).
+/// O_DIRECT counters of the f2fs server (lane odirect): requests, and bytes DMA'd into pinned user pages vs bounced.
+pub static F2FS_DIO_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_ZC_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_BOUNCE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// /proc/f2fsstat counters of the f2fs server's checkpoint and fsync paths (lane f2fsnlog1).
 pub static F2FS_CP_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_RF_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -8314,6 +8333,10 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     if drop { F2FS_DROP_CLEAN.store(true, Relaxed); }
     put("noio_rounds", F2FS_NOIO_ROUNDS.load(Relaxed));
     put("noio_gave_up", F2FS_NOIO_GAVE_UP.load(Relaxed));
+    put("dio_reads", F2FS_DIO_READS.load(Relaxed));
+    put("dio_writes", F2FS_DIO_WRITES.load(Relaxed));
+    put("dio_zc_bytes", F2FS_DIO_ZC_BYTES.load(Relaxed));
+    put("dio_bounce_bytes", F2FS_DIO_BOUNCE_BYTES.load(Relaxed));
     put("cp_total", F2FS_CP_TOTAL.load(Relaxed));
     put("rf_count", F2FS_RF_COUNT.load(Relaxed));
     put("lx_chained", F2FS_LX_CHAINED.load(Relaxed));
@@ -12074,6 +12097,11 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             // Message::empty() zeroes the payload, so any other sender of
             // VFS_WRITE to a mount port defaults to "not appending".
             let append = match ap { 1 => false, 2 => true, _ => tbl.fds[fd].flags & O_APPEND != 0 };
+            // O_SYNC (0o4010000) = fsync after the write, O_DSYNC (0o10000) = fdatasync. O_DIRECT
+            // alone gives no durability (no device cache flush), as on Linux without O_DSYNC.
+            let fl = tbl.fds[fd].flags;
+            let sync_kind = if fl & 0o4010000 == 0o4010000 { FSYNC_KIND_FILE }
+                else if fl & 0o10000 != 0 { FSYNC_KIND_DATA } else { 0 };
             drop(tbls);
             let mut proxy = Message::empty();
             proxy.tag = VFS_WRITE;
@@ -12081,7 +12109,16 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
             proxy.data[8..16].copy_from_slice(&(buf_ptr as u64).to_le_bytes());
             proxy.data[16..24].copy_from_slice(&(count as u64).to_le_bytes());
             proxy.data[24..32].copy_from_slice(&(append as u64).to_le_bytes());
-            call_port(port, proxy)
+            let r = call_port(port, proxy);
+            if sync_kind != 0 && reply_val(&r) > 0 {
+                let mut fs = Message::empty();
+                fs.tag = VFS_FSYNC;
+                fs.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                fs.data[8..16].copy_from_slice(&sync_kind.to_le_bytes());
+                let fr = reply_val(&call_port(port, fs));
+                if fr < 0 { return err_reply(fr as i32); }
+            }
+            r
         }
         _ => err_reply(-9),
     }
@@ -13209,9 +13246,22 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         // inherited pipe is the parent's as well).
         F_SETFL => {
             let set = arg as u32 & SETFL_MASK;
-            tbl.fds[fd].flags = (tbl.fds[fd].flags & !SETFL_MASK) | set;
+            let old_flags = tbl.fds[fd].flags;
+            let kind = tbl.fds[fd].kind;
+            tbl.fds[fd].flags = (old_flags & !SETFL_MASK) | set;
             let id = tbl.fds[fd].ofd;
             drop(tbls);
+            // O_DIRECT is read by the filesystem server per open file (f2fs slot, xfs open file):
+            // tell it, set or clear (GNU dd drops O_DIRECT before its last short block).
+            if let VnodeKind::MountedFile { port, file_id } = kind {
+                if (old_flags ^ set) & 0o40000 != 0 && dio_fs_port(port) {
+                    let mut m = Message::empty();
+                    m.tag = VFS_SETDIRECT;
+                    m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                    m.data[8..16].copy_from_slice(&((set & 0o40000 != 0) as u64).to_le_bytes());
+                    let _ = call_port(port, m);
+                }
+            }
             if id != 0 && ofd::shared(id) {
                 for t in all_tables() {
                     let mut t = t.lock();

@@ -479,6 +479,13 @@ impl Serve {
         self.fs.release(Ino(f.ino), f.fh);
         r
     }
+    /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
+    /// normalises aarch64) gets the direct-I/O alignment rule (EINVAL, `crate::dio`).
+    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+        let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
+        if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
+        self.read_at(ino, off, dst, len)
+    }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
@@ -497,6 +504,12 @@ impl Serve {
             if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }
         }
         match msg.tag {
+            VFS_SETDIRECT => {
+                match self.files.lock().get_mut(a(0) as usize).and_then(|f| f.as_mut()) {
+                    Some(f) => { if a(1) != 0 { f.flags |= 0o40000 } else { f.flags &= !0o40000 }; reply(0) }
+                    None => er(EBADF),
+                }
+            }
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
                 match self.walk(host, rel(prefix, full), full, msg.tag == VFS_STAT, &c, &cx) {
@@ -523,6 +536,8 @@ impl Serve {
                     Some(f) => (f.ino, f.dir, f.pos, f.fh), None => return er(EBADF),
                 };
                 if dir { return er(EISDIR); }
+                let direct = self.files.lock().get(slot).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
+                if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
                 let r = match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
                 if r < 0 { return reply(r as i64); }
                 if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }

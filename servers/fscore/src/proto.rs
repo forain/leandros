@@ -173,6 +173,10 @@ pub const POLLHUP: u32 = 0x0010;
 /// ino_path(ino) -> canonical path: VFS asks an f2fs mount for the path of an inode (was VFS_INO_PATH_F2FS in vfs).
 pub const VFS_INO_PATH:        u64 = 0x7B;
 
+/// fcntl(F_SETFL) changed O_DIRECT on an open file: `VFS_SETDIRECT(file_id, on)` -> 0 or -errno.
+/// Filesystems that honour O_DIRECT (f2fs, xfs) update the per-open-file state; others never get it.
+pub const VFS_SETDIRECT:       u64 = 0x7C;
+
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;
 
