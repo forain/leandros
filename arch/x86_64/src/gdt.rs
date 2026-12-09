@@ -186,7 +186,7 @@ pub fn ist_max_depths() -> (usize, usize, usize) {
 pub fn ist_guard_hit(sp: usize) -> Option<&'static str> {
     for cpu in 0..MAX_CPUS {
         for (name, base) in [("df", df_base(cpu)), ("nmi", nmi_base(cpu)), ("mc", mc_base(cpu))] {
-            if sp >= base - 4096 - 256 && sp < base + 256 { return Some(name); }
+            if sp >= base - 4096 - 256 && sp < base + 512 { return Some(name); }
         }
     }
     None

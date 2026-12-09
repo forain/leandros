@@ -2245,6 +2245,8 @@ fn kfacil_init(hhdm_offset: u64) {
     {
         let n = arch_x86_64::gdt::install_ist_guards();
         serial_print_str(&alloc::format!("[KERN] IST stack guard pages installed: {}\n", n));
+        // APs are up by now: drop any stale translation of the punched pages everywhere.
+        mm::paging::tlb_shootdown_kernel();
     }
     kmod::init();
     mm::atomic_pool::set_irq_query(sched::irqctx::in_interrupt);

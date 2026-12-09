@@ -114,13 +114,6 @@ pub fn ready() -> bool { STATE.lock().ready }
 #[inline]
 pub fn in_region(va: usize) -> bool { va >= BASE && va < BASE + REGION }
 
-fn flush_range(va: usize, pages: usize) {
-    #[cfg(target_arch = "x86_64")]
-    { let _ = (va, pages); crate::paging::tlb_shootdown_all(); }
-    #[cfg(not(target_arch = "x86_64"))]
-    { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); }
-}
-
 fn map_slot(idx: usize, phys: usize, kind: Kind) -> bool {
     let root = crate::paging::get_kernel_root();
     let va = stack_base(idx);
@@ -262,8 +255,10 @@ fn evict_batch(idxs: &[u16]) {
     for (k, &i) in idxs.iter().enumerate() {
         let kind = if phys[k].1 == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
         unmap_slot(i as usize, kind);
-        flush_range(stack_base(i as usize), kind.size() / PAGE);
     }
+    // One flush for the whole batch, reaching EVERY online CPU (a CPU idling
+    // or reaping on the kernel CR3 may have probed these stacks).
+    crate::paging::tlb_shootdown_kernel();
     let acked = crate::paging::tlbstat::TIMEOUTS.load(Relaxed) == to0;
     EVICTIONS.fetch_add(idxs.len(), Relaxed);
     for (k, &i) in idxs.iter().enumerate() {

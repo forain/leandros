@@ -820,6 +820,9 @@ pub fn serror_checkpoint() -> Option<u64> {
     }
 }
 
+// The vector stubs hard-code the stack region (exception_asm.s stack_guard_check).
+const _: () = assert!(mm::kstack::BASE == 0xfffff03c00000000 && mm::kstack::REGION == 1 << 34 && mm::kstack::SLOT == 1 << 19);
+
 /// Kernel stack overflow, from `stack_guard_check` in exception_asm.s: runs on
 /// the private `ovf_stack`, reports, halts. `sp` is the overflowed pointer.
 #[no_mangle]
