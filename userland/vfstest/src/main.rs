@@ -1952,7 +1952,7 @@ unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
     macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
     let mut sa = [0u8; 110];
     let sl = sockaddr_un(p, &mut sa);
-    let s = syscall3(SYS_SOCKET_, 1, 1, 0);
+    let s = syscall3(SYS_SOCKET_, 1, 1 | 0o4000, 0); // SOCK_NONBLOCK listener
     chk!(s >= 0);
     chk!(syscall3(SYS_BIND_, s as usize, sa.as_ptr() as usize, sl) == 0);
     chk!(syscall2(SYS_LISTEN_, s as usize, 4) == 0);
@@ -1964,12 +1964,12 @@ unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
         let c = syscall3(SYS_SOCKET_, 1, 1, 0);
         if c < 0 { exit(1); }
         if syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl) != 0 { exit(2); }
-        exit(if write(c as i32, b"hi".as_ptr(), 2) == 2 { 0 } else { 3 });
+        let n = write(c as i32, b"hi".as_ptr(), 2);
+        usleep(1_500_000); // stay connected until the parent has accepted
+        exit(if n == 2 { 0 } else { 3 });
     }
-    let mut ready = false;
-    for _ in 0..100 { if poll1_(s as i32, 1) & 1 != 0 { ready = true; break; } usleep(30_000); }
-    chk!(ready);
-    let a = if ready { syscall3(SYS_ACCEPT_, s as usize, 0, 0) } else { -1 };
+    let mut a = -11isize;
+    for _ in 0..150 { a = syscall3(SYS_ACCEPT_, s as usize, 0, 0); if a != -11 { break; } usleep(30_000); }
     chk!(a >= 0);
     if a >= 0 {
         let mut b = [0u8; 4];
@@ -2042,7 +2042,7 @@ unsafe fn test_whiteout_unpriv() -> bool {
         let pid = fork();
         if pid == 0 {
             if setuid(1000) != 0 { exit(1); }
-            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020000, 0); if r != 0 { diag_line((-r) as u32 + 90000); exit(2); }
+            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020666, 0); if r != 0 { diag_line((-r) as u32 + 90000); exit(2); }
             let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, c as usize, 0o020666, (1 << 8) | 3); if r != -(EPERM_ as isize) { diag_line((-r) as u32 + 91000); exit(3); }
             // The whiteout names no driver: opening it is ENXIO, as on Linux.
             let f = open(w, O_RDWR, 0);
