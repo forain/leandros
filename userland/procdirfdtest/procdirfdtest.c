@@ -24,6 +24,30 @@ static int wr(const char *p, const char *s)
     int fd = open(p, O_WRONLY); if (fd < 0) return -1;
     int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1; close(fd); return r;
 }
+struct ohow { unsigned long long flags, mode, resolve; };
+static int o2(int dfd, const char *path, unsigned long long fl, unsigned long long res)
+{
+    struct ohow h = { fl, 0, res };
+    return (int)syscall(437, dfd, path, &h, sizeof h);
+}
+#define R_NOXDEV 1ULL
+#define R_NOMAGIC 2ULL
+#define R_NOSYM 4ULL
+#define R_BENEATH 8ULL
+#define R_INROOT 16ULL
+static void o2cases(const char *tag, int pfd, const char *what, const char *rel, unsigned long long fl)
+{
+    static const struct { const char *n; unsigned long long r; } rs[] = {
+        { "none", 0 }, { "nomagic", R_NOMAGIC }, { "beneath", R_BENEATH }, { "inroot", R_INROOT },
+        { "noxdev", R_NOXDEV }, { "all", R_NOMAGIC | R_BENEATH | R_NOXDEV }, { "nomagic_inroot", R_NOMAGIC | R_INROOT },
+    };
+    for (unsigned i = 0; i < sizeof rs / sizeof rs[0]; i++) {
+        char n[96]; int fd;
+        snprintf(n, sizeof n, "%s_openat2_%s_%s", tag, what, rs[i].n);
+        errno = 0; fd = o2(pfd, rel, fl, rs[i].r);
+        T(n, fd >= 0); if (fd >= 0) close(fd);
+    }
+}
 static int pre_proc = -1, pre_root = -1;
 static int saved_errno;
 #define T(name, expr) do { int _ok = (expr); saved_errno = errno; errno = saved_errno; check(name, _ok); } while (0)
@@ -56,6 +80,11 @@ static int body(int newproc)
         OA(fd, pfd, "thread-self/status", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
         snprintf(n, sizeof n, "%s_%s_self_ns", tag, on);
         OA(fd, pfd, "self/ns/pid", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+        {
+            char tg[48]; snprintf(tg, sizeof tg, "%s_%s", tag, on);
+            o2cases(tg, pfd, "self_cgroup", "self/cgroup", O_RDONLY | O_CLOEXEC);
+            o2cases(tg, pfd, "sys", "sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        }
         close(pfd);
     }
     if (!newproc) return nfail != 0;
@@ -108,6 +137,9 @@ static int body_pre(int mode)
     OA(fd, pre_proc, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
     snprintf(n, sizeof n, "%s_sys", t);
     OA(fd, pre_proc, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+    o2cases(t, pre_proc, "self_cgroup", "self/cgroup", O_RDONLY | O_CLOEXEC);
+    o2cases(t, pre_proc, "sys", "sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    o2cases(t, pre_root, "proc_sys", "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
     snprintf(n, sizeof n, "%s_rootfd_proc_sys", t);
     OA(fd, pre_root, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
     return nfail != 0;
