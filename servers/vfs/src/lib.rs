@@ -9460,7 +9460,7 @@ fn proc_pid_root_split(path: &[u8]) -> Option<(bool, &[u8])> {
         return None;
     }
     if who == b"self" {
-        return Some((true, tail));
+        return Some((root_is_host(sched::current_tgid()), tail));
     }
     if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) {
         return None;
@@ -9468,7 +9468,19 @@ fn proc_pid_root_split(path: &[u8]) -> Option<(bool, &[u8])> {
     let mut pid = 0u32;
     for &d in who { pid = pid * 10 + (d - b'0') as u32; }
     let pid = pv_in(pid)?;
-    Some((sched::proc_stat_of(pid).is_some(), tail))
+    Some((sched::proc_stat_of(pid).is_some() && root_is_host(pid), tail))
+}
+
+/// Defence in depth for the `/proc/<pid>/root` rewrite to host `/`: only a task
+/// whose root IS the host root (initial mount namespace as the caller's, not
+/// chrooted) may be mapped there. A task in another mount namespace or root is
+/// answered as if gone (ENOENT), never with the host's files. The kernel's
+/// namespace walk (backing_walk_*) translates the legitimate cases before
+/// they get here.
+fn root_is_host(pid: u32) -> bool {
+    if sched::exists_probe(pid) != 0 { return true; } // not found: caller decides
+    if sched::ns::mntns_of(pid) != 0 || sched::current_mntns() != 0 { return false; }
+    match sched::root_arc_of(pid) { Some(r) => &*r == b"/", None => true }
 }
 
 /// `/proc/<digits>` or `/proc/<digits>/` → that pid (the directory itself).

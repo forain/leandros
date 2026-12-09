@@ -234,6 +234,67 @@ static int run_nested(void)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
+/* Security: a /proc dirfd of another mount namespace must never reach the host (or another task's root) through the
+ * /proc/<pid|self>/{root,cwd} magic links. In a pivoted container, in a nested mount namespace, all of these must fail. */
+static void esc_cases(const char *tag, int pfd)
+{
+    char n[96], p[64]; int fd;
+    static const char *rel[] = { "self/root/etc/passwd", "self/root", "self/root/", "self/cwd", "self/cwd/etc/passwd",
+        "1/root/etc/passwd", "1/root", "thread-self/root/etc/passwd", "sys/../self/root/etc/passwd", "self/task/1/root/etc/passwd" };
+    for (unsigned i = 0; i < sizeof rel / sizeof rel[0]; i++) {
+        for (int op = 0; op < 2; op++) {
+            snprintf(n, sizeof n, "%s_esc_%s_%s", tag, rel[i], op ? "opath" : "rdonly");
+            OA(fd, pfd, rel[i], op ? (O_PATH | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC));
+            T(n, fd < 0); if (fd >= 0) close(fd);
+        }
+    }
+    snprintf(p, sizeof p, "%d/root/etc/passwd", (int)getppid());
+    snprintf(n, sizeof n, "%s_esc_ppid_root", tag); OA(fd, pfd, p, O_RDONLY | O_CLOEXEC); T(n, fd < 0); if (fd >= 0) close(fd);
+    snprintf(p, sizeof p, "%d/cwd/etc/passwd", (int)getppid());
+    snprintf(n, sizeof n, "%s_esc_ppid_cwd", tag); OA(fd, pfd, p, O_RDONLY | O_CLOEXEC); T(n, fd < 0); if (fd >= 0) close(fd);
+    snprintf(n, sizeof n, "%s_esc_openat2_root", tag);
+    errno = 0; fd = o2(pfd, "self/root/etc/passwd", O_RDONLY | O_CLOEXEC, R_NOMAGIC); T(n, fd < 0); if (fd >= 0) close(fd);
+    snprintf(n, sizeof n, "%s_esc_openat2_plain", tag);
+    errno = 0; fd = o2(pfd, "self/root/etc/passwd", O_RDONLY | O_CLOEXEC, 0); T(n, fd < 0); if (fd >= 0) close(fd);
+    /* the positive path still works through the same descriptor */
+    snprintf(n, sizeof n, "%s_esc_self_cgroup_ok", tag);
+    OA(fd, pfd, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+}
+
+/* mode 0: /proc opened by the host process (ns 0, bwrap-style); mode 1: opened in the user+mount namespace. */
+static int run_esc(int mode)
+{
+    int hostproc = mode == 0 ? open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
+    pid_t p = fork();
+    if (p == 0) {
+        if (getuid() == 0) { if (setgid(1000) || setuid(1000)) _exit(90); }
+        uid_t u = getuid(); gid_t g = getgid(); char m[64];
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0) { perror("unshare1"); _exit(91); }
+        snprintf(m, sizeof m, "0 %u 1\n", u); if (wr("/proc/self/uid_map", m)) _exit(92);
+        wr("/proc/self/setgroups", "deny");
+        snprintf(m, sizeof m, "0 %u 1\n", g); if (wr("/proc/self/gid_map", m)) _exit(93);
+        int pfd = mode == 0 ? hostproc : open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        pid_t c = fork();
+        if (c == 0) {
+            mkdir("/tmp/pdfesc", 0755);
+            mount("", "/", "", MS_REC | MS_PRIVATE, NULL);
+            if (mount("tmpfs", "/tmp/pdfesc", "tmpfs", 0, "") < 0) { perror("mount tmpfs"); _exit(95); }
+            mkdir("/tmp/pdfesc/old", 0755); mkdir("/tmp/pdfesc/etc", 0755);
+            int f = open("/tmp/pdfesc/etc/inside", O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+            if (syscall(SYS_pivot_root, "/tmp/pdfesc", "/tmp/pdfesc/old") < 0) { perror("pivot_root"); _exit(96); }
+            chdir("/"); umount2("/old", MNT_DETACH);
+            if (unshare(CLONE_NEWNS) < 0) { perror("unshare2"); _exit(94); }
+            esc_cases(mode ? "esc_userns" : "esc_ns0", pfd);
+            _exit(nfail != 0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (hostproc >= 0) close(hostproc);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
+}
+
 static int run_ns(int newproc, int pidns)
 {
     pid_t p = fork();
@@ -278,6 +339,9 @@ int main(int argc, char **argv)
     }
     printf("-- proc fd from the outer mount namespace\n");
     check("run_nested", run_nested() == 0);
+    printf("-- /proc magic-link escapes (must fail)\n");
+    check("run_esc_ns0", run_esc(0) == 0);
+    check("run_esc_userns", run_esc(1) == 0);
     printf("-- pre-opened host fds\n");
     check("run_pre_hostproc", run_pre(0) == 0);
     check("run_pre_newproc", run_pre(1) == 0);
