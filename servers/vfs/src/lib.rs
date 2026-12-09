@@ -2654,6 +2654,14 @@ pub fn statx_mnt_id(pid: u32, dev: u64) -> u32 {
 /// `statfs.f_fsid` of the mount served on `port`.
 pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).map(|r| r.fsid) }
 
+/// `(mem_align, offset_align)` for STATX_DIOALIGN of a regular file on `st_dev` `dev`, if the
+/// filesystem there supports O_DIRECT (f2fs, xfs).
+pub fn dio_align_of_dev(dev: u64) -> Option<(u32, u32)> {
+    let m = MOUNTS.lock();
+    m.iter().find(|e| e.in_use && e.dev == dev && (e.fstype == "f2fs" || e.fstype == "xfs"))
+        .map(|_| (fscore::dio::DIO_MEM_ALIGN as u32, fscore::dio::DIO_OFFSET_ALIGN as u32))
+}
+
 /// Superblock id of the mount served on `port` (the key of the kernel's mmap/exec registries).
 pub fn mount_sb_by_port(port: u32) -> Option<fscore::SbId> { reg().by_port(port).map(|r| r.id) }
 
@@ -8183,6 +8191,12 @@ fn gen_kmod_initrd() -> Option<VnodeKind> {
 /// `name value` per line; counters are cumulative pages since boot.
 /// f2fs no-I/O request reruns / requests that gave up (cumulative), and the
 /// request to drop the clean block cache (`/proc/f2fsdropcache`, test knob).
+/// O_DIRECT counters of the f2fs server (lane odirect): requests, and bytes DMA'd into pinned user pages vs bounced.
+pub static F2FS_DIO_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_ZC_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static F2FS_DIO_BOUNCE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// /proc/f2fsstat counters of the f2fs server's checkpoint and fsync paths (lane f2fsnlog1).
 pub static F2FS_CP_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static F2FS_RF_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -8214,6 +8228,10 @@ fn gen_f2fsstat(drop: bool) -> Option<VnodeKind> {
     if drop { F2FS_DROP_CLEAN.store(true, Relaxed); }
     put("noio_rounds", F2FS_NOIO_ROUNDS.load(Relaxed));
     put("noio_gave_up", F2FS_NOIO_GAVE_UP.load(Relaxed));
+    put("dio_reads", F2FS_DIO_READS.load(Relaxed));
+    put("dio_writes", F2FS_DIO_WRITES.load(Relaxed));
+    put("dio_zc_bytes", F2FS_DIO_ZC_BYTES.load(Relaxed));
+    put("dio_bounce_bytes", F2FS_DIO_BOUNCE_BYTES.load(Relaxed));
     put("cp_total", F2FS_CP_TOTAL.load(Relaxed));
     put("rf_count", F2FS_RF_COUNT.load(Relaxed));
     put("lx_chained", F2FS_LX_CHAINED.load(Relaxed));

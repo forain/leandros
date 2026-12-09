@@ -342,6 +342,50 @@ static void mmap_tests(void) {
 	rep("mmap_private_cow", tried > 0 && priv_ok == tried);
 }
 
+/* O_DIRECT (lane odirect): aligned direct reads hash like the buffered ones, misalignment is EINVAL, reads stop at EOF. */
+#ifndef O_DIRECT
+#define O_DIRECT 040000
+#endif
+static void odirect_tests(void) {
+	int tried = 0, ok = 0, einval = 0, tried_e = 0, tail_ok = 0, tried_t = 0;
+	static uint8_t raw[(1 << 16) + 4096];
+	uint8_t *buf = (uint8_t *)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+	for (size_t i = 0; i < g_hash.n && tried < 12; i++) {
+		const char *rel = g_hash.v[i] + 66;
+		char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_root, rel);
+		struct stat st;
+		if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 1) continue;
+		int fd = open(fp, O_RDONLY | O_DIRECT);
+		if (fd < 0) continue;
+		tried++;
+		struct sha sh; sha_init(&sh);
+		off_t off = 0; int bad = 0;
+		for (;;) {
+			ssize_t n = pread(fd, buf, 1 << 16, off);
+			if (n < 0) { bad = 1; printf("odirect read %s: errno %d\n", rel, errno); break; }
+			if (n == 0) break;
+			sha_upd(&sh, buf, n); off += n;
+			if (n < (1 << 16)) break;
+		}
+		char hx[80]; sha_hex(&sh, hx);
+		if (!bad && off == st.st_size && strncmp(hx, g_hash.v[i], 64) == 0) ok++;
+		else if (!bad) printf("odirect %s: %lld of %lld bytes hash %s\n", rel, (long long)off, (long long)st.st_size, hx);
+		tried_e++;
+		if (pread(fd, buf, 4096, 1) < 0 && errno == EINVAL && pread(fd, buf + 1, 4096, 0) < 0 && errno == EINVAL
+		    && pread(fd, buf, 100, 0) < 0 && errno == EINVAL) einval++;
+		/* short read at EOF: the last block of a file whose size is not 4096-aligned returns size % 4096 */
+		if (st.st_size % 4096 != 0) {
+			tried_t++;
+			off_t last = st.st_size & ~(off_t)4095;
+			if (pread(fd, buf, 4096, last) == st.st_size - last) tail_ok++;
+		}
+		close(fd);
+	}
+	rep("odirect_read_hash", tried > 0 && ok == tried);
+	rep("odirect_misaligned_einval", tried_e > 0 && einval == tried_e);
+	rep("odirect_short_read_eof", tail_ok == tried_t);
+}
+
 /* exec: run an ELF executable stored on the xfs image (when the image has one), then 50 exec's of it. */
 static void exec_tests(void) {
 	char found[600] = "";
@@ -427,6 +471,7 @@ int main(int argc, char **argv) {
 	rep("xattrs", mismatch_sets(mdev, image, "xattrs", &g_xattr));
 
 	mmap_tests();
+	odirect_tests();
 	exec_tests();
 	/* 50 exec's of this very binary from the root filesystem (f2fs) */
 	{ setenv("XFSRO_EXEC_CHILD", "1", 1); char *av[] = {(char *)"/bin/xfsrotest", NULL}; rep("exec50_f2fs", exec_many("/bin/xfsrotest", av) == 0); unsetenv("XFSRO_EXEC_CHILD"); }

@@ -213,6 +213,8 @@ struct OFile {
     pos: u64,
     path: Vec<u8>,
     dents: Option<Vec<xfs_core::read::DirEnt>>,
+    /// Opened with O_DIRECT (x86_64 value 0o40000; the syscall layer normalises aarch64).
+    direct: bool,
 }
 
 struct XMount {
@@ -451,6 +453,10 @@ impl XMount {
         Ok(stack.pop().unwrap())
     }
 
+    fn file_direct(&self, slot: u64) -> bool {
+        self.files.lock().get(slot as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.direct)
+    }
+
     fn file_ino(&self, slot: u64) -> core::result::Result<(u64, bool), i32> {
         let g = self.files.lock();
         match g.get(slot as usize).and_then(|f| f.as_ref()) {
@@ -490,7 +496,13 @@ impl fscore::AddressSpaceOps for XfsAs<'_> {
 
 /// Read `len` bytes at `pos` of regular file `ip` into `dst` (user or kernel memory) through
 /// `fscore::filemap` (hit path, readahead window, uncached fallback, short-read semantics).
-fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize {
+fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize { pc_read_ex(m, ip, pos, dst, len, false) }
+
+/// [`pc_read`]; `direct` (O_DIRECT, lane odirect): alignment EINVAL as Linux, no page-cache fill. The
+/// filesystem is read-only so there is no dirty cache to flush and nothing to invalidate; holes read
+/// as zeros and the read stops at EOF.
+fn pc_read_ex(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize, direct: bool) -> isize {
+    if direct { if let Err(er) = fscore::dio::check_align(pos, len as u64, dst as u64) { return -(er.0 as isize); } }
     if len == 0 || pos >= ip.d.size { return 0; }
     let ino = fscore::Ino(ip.ino);
     let aops = XfsAs { m, ip };
@@ -499,7 +511,7 @@ fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize 
         .unwrap_or(fscore::SbId(u32::MAX));
     let fm = fscore::filemap::Fm { store: &fscore::kstore::KSTORE, aops: &aops, maps: &m.maps, sb,
                                    policy: fscore::WritePolicy::Through };
-    if !ip.d.is_reg() {
+    if direct || !ip.d.is_reg() {
         return fscore::filemap::read_uncached_pub(&fm, ino, ip.d.size, pos, dst, len);
     }
     // Remember the key (first sight only) so unmount drops the file's pages.
@@ -518,7 +530,7 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
     }
     let (ino, dir) = match m.file_ino(file_id) { Ok(x) => x, Err(er) => return er as isize };
     if dir { return EISDIR as isize; }
-    match m.iget(ino) { Ok(ip) => pc_read(&m, &ip, pos, dst, len), Err(er) => er as isize }
+    match m.iget(ino) { Ok(ip) => pc_read_ex(&m, &ip, pos, dst, len, m.file_direct(file_id)), Err(er) => er as isize }
 }
 
 /// `fscore::fast` backend. Read-only: pwrite keeps the trait's EBADF; mmap and exec work off the same
@@ -609,7 +621,7 @@ fn run(m: &Arc<XMount>, msg: &Message, c: &xattr::Cred) -> core::result::Result<
             };
             if dir { return Err(e(EISDIR)); }
             let ip = rc(m.iget(ino))?;
-            let r = pc_read(m, &ip, pos, buf as *mut u8, count);
+            let r = pc_read_ex(m, &ip, pos, buf as *mut u8, count, m.file_direct(slot as u64));
             if r < 0 { return Err(e(r as i32)); }
             if let Some(Some(f)) = m.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
             Ok(reply(r as i64))
@@ -683,7 +695,7 @@ fn open(m: &Arc<XMount>, rp: &[u8], full: &[u8], flags: u64, c: &xattr::Cred) ->
     }
     if !dir && flags & O_DIRECTORY != 0 { return Err(e(ENOTDIR)); }
     if !may(c, &ip, 4) { return Err(e(EACCES)); }
-    let f = OFile { ino: ip.ino, dir, pos: 0, path: full.to_vec(), dents: None };
+    let f = OFile { ino: ip.ino, dir, pos: 0, path: full.to_vec(), dents: None, direct: flags & 0o40000 != 0 };
     let mut g = m.files.lock();
     let slot = match g.iter().position(|x| x.is_none()) {
         Some(i) => { g[i] = Some(f); i }

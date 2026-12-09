@@ -1,0 +1,42 @@
+# O_DIRECT (lane odirect, 2026-12-09; fscommon.md lane 10)
+
+* **`fscore::dio`**: the alignment rule and the iomap-style plan. `check_align(pos, len, addr)` = EINVAL unless all
+  three are multiples of 512 (`DIO_OFFSET_ALIGN`/`DIO_MEM_ALIGN`; Linux checks the bdev logical block size and DMA
+  alignment). `plan(aops, ino, size, pos, len, op)` walks `AddressSpaceOps::iomap_begin` (extent kinds `Mapped`,
+  `Hole`, `Unwritten`, `Inline`, `Shared`) into merged `Seg`s, clipping reads at `size`; `needs_buffered` flags
+  inline/shared extents. Host tests in the module (`cargo test --release --no-default-features --target
+  x86_64-unknown-linux-gnu --lib dio` in `servers/fscore`).
+* **statx STATX_DIOALIGN** (0x2000): `stx_dio_mem_align`/`stx_dio_offset_align` = 512/512 for regular files on f2fs
+  and xfs (`vfs::dio_align_of_dev`, kernel `sys_statx`).
+* **f2fs** (`servers/f2fs`, section "O_DIRECT"): the open flag is latched in `SlotFast.dio`; `pread_fd`, `pwrite_fd`,
+  `VFS_READ`, `VFS_WRITE` branch to `dio_read`/`dio_write`. fcntl(F_SETFL, O_DIRECT) after open is not honoured.
+  * Order: alignment (EINVAL) -> write back the file's dirty page-cache pages (`pc_flush_dirty_keys`, shared
+    mappings) -> I/O.
+  * Read: `read_unlocked_ex(.., zc = true)`: the f2fs block cache (holds not yet checkpointed data, so a direct read
+    sees buffered writes) answers what it has, holes read zeros, every other full-block run is read from the device
+    unlocked. A run >= 32 KiB at a page-aligned address is DMA'd into the caller's pinned pages
+    (`sched::pin_user_pages(write)` + `blkdev::rw_pages`, chunks of 512 KiB, same rules as vfs/block.rs `zc_xfer`:
+    pins held for the whole DMA, a timed-out request keeps its pins for good, private anonymous/tmpfs mappings only);
+    anything else (virtio-blk has no `rw_pages`, file-backed or read-only destinations, short runs) bounces through the
+    normal block read. `read(2)` into a PROT_READ buffer is EFAULT (syscall layer `user_buf_writable`). Short read at EOF.
+  * Write: the ordinary write path (blocks allocated in holes, data written before the node commit by the checkpoint,
+    O_APPEND via `WritePos::Append`), whose `pc_write_through` patches cached pages and the cache size, so a buffered
+    read, an mmap, or a direct read right after a direct write sees the new bytes. A write is not DMA'd from user pages:
+    it goes through the f2fs block cache like a buffered write (durable at checkpoint/fsync). A crash between
+    allocation and checkpoint never exposes old block contents: the mapping is only committed by the checkpoint, after
+    the data (`f2fscrash`).
+  * `f2fs_iomap` / `iomap_by_port`: the mapping function (contiguous data blocks as `Mapped { dev, sector }`, hole,
+    inline). It is the f2fs side of `AddressSpaceOps::iomap_begin` for the fscore migration; the read path still plans
+    runs itself because it must consult the block cache first.
+  * Counters: `/proc/f2fsstat` `dio_reads dio_writes dio_zc_bytes dio_bounce_bytes`.
+* **xfs** (read-only): `OFile.direct` from the open flags; `pc_read_ex(direct)` = alignment EINVAL + the uncached
+  reader (`filemap::read_uncached_pub`), no cache fill. Nothing to flush or invalidate (read-only).
+* **FUSE**: unchanged (DIRECT_IO handle mode).
+* Tests: `f2fstest odirect DIR` (runtests keys `odirect`, `vfs`, `regress`): round trip 4 KiB/1 MiB, misaligned
+  offset/length/buffer EINVAL, 512-aligned accepted, short read at EOF, hole zeros, write into a hole, buffered<->direct
+  coherency with a warm cache, direct write then mmap read and mmap write then direct read, PROT_READ buffer EFAULT,
+  O_APPEND|O_DIRECT, 8 rounds of fork() racing a 1 MiB direct read, statx DIOALIGN. xfs: `odirect_read_hash`,
+  `odirect_misaligned_einval`, `odirect_short_read_eof` in `userland/xfsrotest` (key `xfsro`).
+* Open edges: the zero-copy read DMA is only exercised on NVMe (`blkzc`); QEMU virtio-blk runs the bounce path.
+  No unwritten-extent state exists in f2fs yet (fallocate preallocation, lane fsrange2, must read as zeros through
+  `IoMapKind::Unwritten` when it lands). O_DIRECT|O_APPEND does not check EOF alignment. fsx -Z is not in the image.

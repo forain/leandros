@@ -16,6 +16,7 @@ mod commit;
 mod crash;
 mod full;
 mod fsyncsub;
+mod odirect;
 mod orphan;
 mod orphanreuse;
 mod ostree;
@@ -72,6 +73,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             }
             b"orphanreuse" => return orphanreuse::orphanreuse(dir),
             b"trunc_cold" => return trunc::trunc_cold(dir),
+            b"odirect" => return odirect::odirect(dir),
             b"mmaporphan" => return orphan::mmaporphan(dir),
             b"holdorphan" => return orphan::holdorphan(dir),
             b"fsyncdur_write" => return orphan::fsyncdur_write(dir, true),

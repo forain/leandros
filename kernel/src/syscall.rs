@@ -8835,6 +8835,16 @@ fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf
         core::ptr::write_unaligned((statxbuf + 144) as *mut u64, mnt_id);
         let m = core::ptr::read_unaligned(statxbuf as *const u32);
         core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x1000);
+        // STATX_DIOALIGN (0x2000): stx_dio_mem_align@152, stx_dio_offset_align@156, for a regular
+        // file on a filesystem that supports O_DIRECT (f2fs, xfs; lane odirect).
+        if (mode as u32) & 0o170000 == 0o100000 {
+            if let Some((ma, oa)) = vfs::dio_align_of_dev(dev) {
+                core::ptr::write_unaligned((statxbuf + 152) as *mut u32, ma);
+                core::ptr::write_unaligned((statxbuf + 156) as *mut u32, oa);
+                let m = core::ptr::read_unaligned(statxbuf as *const u32);
+                core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x2000);
+            }
+        }
     }
     let rv = 0;
     if unsafe { ua::copy_to_user(statxbuf_user, statxbuf as *const u8, 256) } != 0 { return -14; }

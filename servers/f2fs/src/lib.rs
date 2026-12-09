@@ -98,6 +98,8 @@ const O_NOFOLLOW:  u64 = 0o400000;
 const O_PATH:      u64 = 0o10000000;
 /// Fail with `ENOTDIR` unless the result is a directory.
 const O_DIRECTORY: u64 = 0o200000;
+/// `O_DIRECT` (x86_64 value; the syscall layer maps the aarch64 one).
+const O_DIRECT: u64 = 0o40000;
 
 // ── F2FS on-disk byte-offset constants ────────────────────────────────────────
 
@@ -2572,12 +2574,14 @@ struct SlotFast {
     lock: sched::ksync::KRawMutex,
     ino: atomic::AtomicU32,
     pos: atomic::AtomicU64,
+    /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
+    dio: atomic::AtomicBool,
 }
 
 impl SlotFast {
     const fn new() -> Self {
         SlotFast { lock: sched::ksync::KRawMutex::new(), ino: atomic::AtomicU32::new(0),
-                   pos: atomic::AtomicU64::new(0) }
+                   pos: atomic::AtomicU64::new(0), dio: atomic::AtomicBool::new(false) }
     }
 }
 
@@ -2613,9 +2617,10 @@ fn slot_fast(port: u32, slot: usize) -> Option<&'static SlotFast> {
 
 /// Slot `slot` of the mount at `port` now names `ino`, at offset 0 (a
 /// completed open). Called under F2FS_MOUNTS from the final round.
-fn slot_opened(port: u32, slot: usize, ino: u32) {
+fn slot_opened(port: u32, slot: usize, ino: u32, dio: bool) {
     if let Some(s) = slot_fast(port, slot) {
         s.pos.store(0, atomic::Ordering::Relaxed);
+        s.dio.store(dio, atomic::Ordering::Relaxed);
         s.ino.store(ino, atomic::Ordering::Release);
     }
 }
@@ -3170,6 +3175,124 @@ fn reap_orphans() {
     }
 }
 
+
+// ── O_DIRECT (lane odirect) ───────────────────────────────────────────────────
+//
+// A descriptor opened with O_DIRECT (`SlotFast.dio`) reads and writes without the page cache:
+//  * alignment as Linux iomap: offset, length and buffer address multiples of 512 (EINVAL otherwise,
+//    `fscore::dio::check_align`; statx reports the same as STATX_DIOALIGN);
+//  * before any direct I/O the file's dirty page-cache pages (shared mappings) are written back, so
+//    the filesystem sees them (Linux filemap_write_and_wait_range);
+//  * reads: the f2fs block cache (which holds not-yet-checkpointed data) is consulted first, every
+//    other full-block run is read from the device unlocked, straight into the caller's pinned pages
+//    when the driver supports it (`blkdev::rw_pages`, NVMe) and bounced otherwise. Holes read as zeros;
+//    a read stops at EOF (short read);
+//  * writes: the ordinary write path (allocates through `inode_logical_to_phys_for_write`, the data
+//    block is written before the node that maps it is committed by a checkpoint), plus
+//    `pc_write_through`, which keeps cached pages and the cache size coherent in both directions
+//    (buffered read after direct write, mmap after direct write). O_APPEND works as for buffered
+//    writes (`WritePos::Append`).
+
+/// Smallest and largest zero-copy request (as vfs/block.rs).
+const DIO_ZC_MIN: usize = 32 * 1024;
+const DIO_ZC_MAX: usize = 512 * 1024;
+
+/// Read `nblk` device blocks at block `phys` into `dst` (user memory): pinned zero-copy DMA in
+/// chunks while the driver accepts it, the plain block read for the rest. The pages stay pinned for
+/// the whole DMA (a timed-out request keeps its pins forever: the device may still write into them).
+fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> bool {
+    let mut done = 0usize; // blocks
+    if nblk * BLOCK_SIZE >= DIO_ZC_MIN && (dst as usize) & (BLOCK_SIZE - 1) == 0 {
+        let mut pages = [0u64; DIO_ZC_MAX / BLOCK_SIZE];
+        while (nblk - done) * BLOCK_SIZE >= DIO_ZC_MIN {
+            let np = (nblk - done).min(DIO_ZC_MAX / BLOCK_SIZE);
+            let va = dst as usize + done * BLOCK_SIZE;
+            // The device writes into the pages: private, anonymous/tmpfs mappings only.
+            if !sched::pin_user_pages(va, true, &mut pages[..np]) { break; }
+            match virtio_blk::rw_pages(dev, false, phys + done as u64, &pages[..np]) {
+                virtio_blk::ZcRes::Done => { sched::unpin_user_pages(&pages[..np]); }
+                virtio_blk::ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); break; }
+                virtio_blk::ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); return false; }
+                virtio_blk::ZcRes::Hung(_) => return false, // pins deliberately kept
+            }
+            vfs_server::F2FS_DIO_ZC_BYTES.fetch_add((np * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
+            done += np;
+        }
+    }
+    if done < nblk {
+        vfs_server::F2FS_DIO_BOUNCE_BYTES.fetch_add(((nblk - done) * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
+        return virtio_blk::read_blocks(dev, phys + done as u64,
+            unsafe { core::slice::from_raw_parts_mut(dst.add(done * BLOCK_SIZE), (nblk - done) * BLOCK_SIZE) });
+    }
+    true
+}
+
+/// The mapping of the extent that covers byte `off` of `ino` (fscore iomap_begin, `IoOp::Read`/`Direct`
+/// semantics): a run of physically contiguous data blocks as `Mapped { dev, sector }` (512-byte
+/// sectors of the f2fs device, starting at the block holding `off`), a hole as `Hole`, an
+/// inline-data file as one `Inline` extent covering the whole inline area. The extent never extends
+/// past `off + len` rounded up to a block. Under the mount lock (no I/O besides cached metadata).
+fn f2fs_iomap(ms: &mut MountState, ino: u32, off: u64, len: u64) -> fscore::IoMap {
+    use fscore::{IoMap, IoMapKind};
+    let bs = BLOCK_SIZE as u64;
+    let iblkaddr = nat_lookup(ms, ino);
+    let inline = { let b = ms.cache.read(ms.dev, iblkaddr as u64); b[INO_INLINE] & F2FS_INLINE_DATA != 0 };
+    if inline { return IoMap { off: 0, len: u64::MAX / 2, kind: IoMapKind::Inline }; }
+    let first = off / bs;
+    let last = (off + len.max(1) - 1) / bs;
+    let p0 = inode_logical_to_phys(ms, ino, first);
+    let mut n = 1u64;
+    while first + n <= last {
+        let p = inode_logical_to_phys(ms, ino, first + n);
+        let same = if p0 == 0 { p == 0 } else { p != 0 && p as u64 == p0 as u64 + n };
+        if !same { break; }
+        n += 1;
+    }
+    let kind = if p0 == 0 { IoMapKind::Hole } else { IoMapKind::Mapped { dev: ms.dev as u64, sector: p0 as u64 * (bs / 512) } };
+    IoMap { off: first * bs, len: n * bs, kind }
+}
+
+/// [`f2fs_iomap`] for the mount on `port` (host of the odirect conformance checks and the
+/// fscore migration: `AddressSpaceOps::iomap_begin` is this call).
+pub fn iomap_by_port(port: u32, ino: u32, off: u64, len: u64) -> Option<fscore::IoMap> {
+    with_mount(port, |ms| f2fs_iomap(ms, ino, off, len))
+}
+
+/// Write back the dirty page-cache pages of `ino` (shared mappings) so the filesystem has them.
+fn dio_sync_cache(port: u32, ino: u32) -> bool {
+    let key = page_cache_key(port, ino);
+    pc_flush_dirty_keys(key, key)
+}
+
+/// O_DIRECT read of `len` bytes at `pos` into `dst`.
+fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
+    if let Err(e) = fscore::dio::check_align(pos, len as u64, dst as u64) { return e.neg() as isize; }
+    if len == 0 { return 0; }
+    if !dio_sync_cache(port, ino) { return -5; }
+    vfs_server::F2FS_DIO_READS.fetch_add(1, atomic::Ordering::Relaxed);
+    let r = read_unlocked_ex(port, dst, len, &|_| Ok((ino, pos)), None, true);
+    if r > 0 { pc_atime(port, ino); }
+    r
+}
+
+/// O_DIRECT write: alignment (the append position is the live EOF, checked by the caller's length
+/// and address only), then the dirty mapped pages first, then the ordinary write.
+fn dio_write(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller_pid: u32) -> (isize, u64) {
+    let pos = match at { WritePos::At(p) => p, WritePos::Append => 0 };
+    if let Err(e) = fscore::dio::check_align(pos, total as u64, buf) { return (e.neg() as isize, pos); }
+    if total == 0 { return (0, pos); }
+    if let Some(s) = slot_fast(port, slot) {
+        let ino = s.ino.load(atomic::Ordering::Acquire);
+        if ino != 0 && !dio_sync_cache(port, ino) { return (-5, pos); }
+    }
+    vfs_server::F2FS_DIO_WRITES.fetch_add(1, atomic::Ordering::Relaxed);
+    write_at(port, slot, buf, total, at, caller_pid)
+}
+
+fn slot_is_dio(port: u32, slot: usize) -> bool {
+    slot_fast(port, slot).map_or(false, |s| s.dio.load(atomic::Ordering::Relaxed))
+}
+
 /// pread(2) on open-file slot `file_id`: positional, through the page
 /// cache, the descriptor's offset untouched (and not locked: Linux's pread
 /// does not take f_pos_lock either).
@@ -3179,6 +3302,7 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
         None => 0,
     };
     if ino == 0 { return -9; } // EBADF
+    if slot_is_dio(port, file_id as usize) { return dio_read(port, ino, pos, dst, len); }
     let r = pc_read(port, ino, pos, dst, len, PcMode::Read);
     if r > 0 { pc_atime(port, ino); }
     r
@@ -3189,6 +3313,7 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
 pub fn pwrite_fd(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool,
                  caller_pid: u32) -> isize {
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
+    if slot_is_dio(port, file_id as usize) { return dio_write(port, file_id as usize, src as u64, len, at, caller_pid).0; }
     write_at(port, file_id as usize, src as u64, len, at, caller_pid).0
 }
 
@@ -6181,6 +6306,14 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
 fn read_unlocked(port: u32, dst: *mut u8, len: usize,
                  resolve: &dyn Fn(&MountState) -> Result<(u32, u64), isize>,
                  finish: Option<&dyn Fn(&mut MountState, u32, u64, usize) -> bool>) -> isize {
+    read_unlocked_ex(port, dst, len, resolve, finish, false)
+}
+
+/// [`read_unlocked`]; with `zc` (O_DIRECT) a large page-aligned run is DMA'd straight into the
+/// caller's pinned pages when the device can ([`dio_read_run`]).
+fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
+                    resolve: &dyn Fn(&MountState) -> Result<(u32, u64), isize>,
+                    finish: Option<&dyn Fn(&mut MountState, u32, u64, usize) -> bool>, zc: bool) -> isize {
     enum Plan { Done(isize), Io { n: usize, dev: usize, ino: u32, pos: u64, gen: u32 } }
     let mut runs: alloc::vec::Vec<Run> = alloc::vec::Vec::new();
     for _ in 0..UNLOCKED_READ_TRIES {
@@ -6208,8 +6341,9 @@ fn read_unlocked(port: u32, dst: *mut u8, len: usize,
             Some(Plan::Done(r)) => return r,
             Some(Plan::Io { n, dev, ino, pos, gen }) => (n, dev, ino, pos, gen),
         };
-        let ok = runs.iter().all(|r| virtio_blk::read_blocks(dev, r.phys as u64,
-            unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }));
+        let ok = runs.iter().all(|r| if zc { dio_read_run(dev, r.phys as u64, unsafe { dst.add(r.off) }, r.nblk) }
+            else { virtio_blk::read_blocks(dev, r.phys as u64,
+                unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }) });
         let fresh = ok && gen_slot(port, ino).load(atomic::Ordering::Acquire) == gen;
         if fresh {
             let Some(f) = finish else { return n as isize };
@@ -7394,7 +7528,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
     if slot < ms.open_paths.len() {
         ms.open_paths[slot] = Some(Box::from(path_bytes));
     }
-    if !ms.cache.poisoned() { slot_opened(ms.port, slot, ino); }
+    if !ms.cache.poisoned() { slot_opened(ms.port, slot, ino, flags & O_DIRECT != 0); }
     val_reply(slot as u64)
 }
 
@@ -9276,6 +9410,11 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
             let ino = g.ino();
             if ino == 0 { return err_reply(-9); } // EBADF
             let pos = g.pos();
+            if g.0.dio.load(atomic::Ordering::Relaxed) {
+                let r = dio_read(port, ino, pos, arg(msg, 1) as *mut u8, arg(msg, 2) as usize);
+                if r > 0 { g.set_pos(pos + r as u64); }
+                return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
+            }
             let r = pc_read(port, ino, pos, arg(msg, 1) as *mut u8, arg(msg, 2) as usize, PcMode::Read);
             if r > 0 {
                 g.set_pos(pos + r as u64);
@@ -9294,7 +9433,9 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
             let slot = arg(msg, 0) as usize;
             let g = match SlotGuard::take(port, slot) { Some(g) => g, None => return err_reply(-9) };
             let at = if arg(msg, 3) != 0 { WritePos::Append } else { WritePos::At(g.pos()) };
-            let (r, end) = write_at(port, slot, arg(msg, 1), arg(msg, 2) as usize, at, caller_pid);
+            let (r, end) = if g.0.dio.load(atomic::Ordering::Relaxed) {
+                dio_write(port, slot, arg(msg, 1), arg(msg, 2) as usize, at, caller_pid)
+            } else { write_at(port, slot, arg(msg, 1), arg(msg, 2) as usize, at, caller_pid) };
             if r > 0 { g.set_pos(end); }
             return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
         }
