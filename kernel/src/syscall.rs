@@ -8821,7 +8821,10 @@ fn sys_statx(dirfd: usize, path_ptr: usize, flags: usize, _mask: usize, statxbuf
         // mount (a bind mount shares its source's id, which only makes
         // mount-crossing checks lenient).
         let dev = (stat_ptr as *const u64).read_unaligned();
-        core::ptr::write_unaligned((statxbuf + 144) as *mut u64, dev);
+        // The mount id the registry assigned (the one /proc/self/mountinfo prints); a
+        // device with no registry entry keeps naming itself.
+        let mnt_id = vfs::mnt_id_of_dev(dev).map_or(dev, |i| i as u64);
+        core::ptr::write_unaligned((statxbuf + 144) as *mut u64, mnt_id);
         let m = core::ptr::read_unaligned(statxbuf as *const u32);
         core::ptr::write_unaligned(statxbuf as *mut u32, m | 0x1000);
     }

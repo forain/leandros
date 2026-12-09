@@ -949,7 +949,8 @@ pub fn render_tree(ns: NsId, info: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for (i, m) in t.iter().enumerate() {
         let mp = ns_mountpoint(t, i);
-        let dev = sb_dev(m.sb).unwrap_or(m.id);
+        let dev = sb_dev(m.sb).unwrap_or(m.id as u64);
+        let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
         // fstype, and its root is relative to the instance directory.
         let src: &[u8] = if m.device.is_empty() { b"none" }
@@ -967,7 +968,7 @@ pub fn render_tree(ns: NsId, info: bool) -> Option<Vec<u8>> {
             out.push(b' ');
             push_u32(&mut out, if m.parent == 0 { m.id } else { m.parent });
             out.push(b' ');
-            push_u32(&mut out, dev >> 8); out.push(b':'); push_u32(&mut out, dev & 0xff);
+            push_u32(&mut out, dmaj); out.push(b':'); push_u32(&mut out, dmin);
             out.push(b' ');
             push_esc(&mut out, &shown_root);
             out.push(b' ');
@@ -1003,15 +1004,14 @@ pub struct SbEntry {
     pub kind: &'static str,
     /// Backing root `/.leandros-sb/<kind>/<n>`.
     pub root: Vec<u8>,
-    /// Anonymous minor of `st_dev`.
-    pub dev: u32,
+    /// `st_dev`: an anonymous `0:N` from the fscore registry's allocator.
+    pub dev: u64,
     pub refs: u32,
     /// Called (outside the registry lock) with the backing root when the last
     /// mount node goes.
     pub destroy: Option<fn(&[u8])>,
 }
 
-pub const SB_DEV_BASE: u32 = 0x1000;
 static SB: Mutex<Vec<SbEntry>> = Mutex::new(Vec::new());
 static SB_NEXT: AtomicU32 = AtomicU32::new(1);
 
@@ -1028,7 +1028,7 @@ pub fn sb_create(kind: &'static str, destroy: Option<fn(&[u8])>) -> (SbId, Vec<u
     let mut digits = [0u8; 10]; let mut n = id; let mut d = 0;
     loop { digits[d] = b'0' + (n % 10) as u8; d += 1; n /= 10; if n == 0 { break; } }
     for i in (0..d).rev() { root.push(digits[i]); }
-    SB.lock().push(SbEntry { id, kind, root: root.clone(), dev: SB_DEV_BASE + id, refs: 0, destroy });
+    SB.lock().push(SbEntry { id, kind, root: root.clone(), dev: crate::anon_dev_alloc(), refs: 0, destroy });
     (id, root)
 }
 
@@ -1046,17 +1046,21 @@ pub fn sb_put(id: SbId) -> bool {
         let Some(i) = t.iter().position(|e| e.id == id) else { return false };
         if t[i].refs > 1 { t[i].refs -= 1; None } else { Some(t.remove(i)) }
     };
-    match dead { Some(e) => { crate::inotify_unmounted(&e.root); if let Some(f) = e.destroy { f(&e.root); } true } None => false }
+    match dead { Some(e) => { crate::anon_dev_free(e.dev); crate::inotify_unmounted(&e.root); if let Some(f) = e.destroy { f(&e.root); } true } None => false }
 }
 
 pub fn sb_root(id: SbId) -> Option<Vec<u8>> { SB.lock().iter().find(|e| e.id == id).map(|e| e.root.clone()) }
-pub fn sb_dev(id: SbId) -> Option<u32> { SB.lock().iter().find(|e| e.id == id).map(|e| e.dev) }
+pub fn sb_dev(id: SbId) -> Option<u64> { SB.lock().iter().find(|e| e.id == id).map(|e| e.dev) }
 pub fn sb_refs(id: SbId) -> Option<u32> { SB.lock().iter().find(|e| e.id == id).map(|e| e.refs) }
 /// Number of live superblock instances (baseline checks).
 pub fn sb_count() -> usize { SB.lock().len() }
 /// Anonymous `st_dev` minors of every live superblock (identity checks that
 /// must not depend on other tasks' mounts).
-pub fn sb_devs() -> Vec<u32> { SB.lock().iter().map(|e| e.dev).collect() }
+pub fn sb_devs() -> Vec<u64> { SB.lock().iter().map(|e| e.dev).collect() }
+/// `st_dev` of the hidden superblock whose backing tree contains `p`.
+pub fn sb_dev_of_path(p: &[u8]) -> Option<u64> {
+    SB.lock().iter().find(|e| p.starts_with(&e.root) && (p.len() == e.root.len() || p[e.root.len()] == b'/')).map(|e| e.dev)
+}
 /// Does backing path `p` lie in the hidden superblock space?
 pub fn is_sb_path(p: &[u8]) -> bool { under(p, SB_ROOT) }
 

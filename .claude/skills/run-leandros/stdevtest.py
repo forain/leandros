@@ -73,6 +73,13 @@ def main():
                   "cp -a /mnt/sda/f /mnt/sdb/f && echo CP_OK; echo C $(cat /mnt/sdb/f); "
                   "exec 3</mnt/sda/f; echo D $(stat -L -c '%d' /proc/self/fd/3); exec 3<&-; "
                   "echo T $(stat -c '%d' / /tmp /dev/shm); "
+                  "[ /mnt/sda/f -ef /mnt/sda/./f ] && echo SAME_OK; [ /mnt/sda/f -ef /mnt/sdb/f ] && echo XSAME; "
+                  "mkdir /mnt/sda/d && echo x > /mnt/sda/d/a && ln /mnt/sda/d/a /mnt/sda/d/b && "
+                  "cp -a /mnt/sda/d /mnt/sdb/d && cp -a /mnt/sda/d /mnt/sda/d2 && echo HL_CP_OK; "
+                  "echo H $(stat -c '%h' /mnt/sda/d/a /mnt/sdb/d/a /mnt/sda/d2/a) "
+                  "$([ /mnt/sdb/d/a -ef /mnt/sdb/d/b ] && echo in_same || echo in_diff) "
+                  "$([ /mnt/sda/d2/a -ef /mnt/sda/d2/b ] && echo in_same || echo in_diff) "
+                  "$([ /mnt/sda/d/a -ef /mnt/sdb/d/a ] && echo x_same || echo x_diff); "
                   "cat /proc/self/mountinfo; "
                   "umount /mnt/sda; umount /mnt/sdb; echo DONE")
         rc, out = drv("run", script, "120", timeout=200)
@@ -89,6 +96,12 @@ def main():
         check("cp_a_between_mounts", "CP_OK" in out and g("C") == ["one"], str(g("C")))
         check("fstat_dev_matches", len(r) == 4 and g("D") == [r[0]], f"{g('D')} vs {r[:1]}")
         check("tmpfs_distinct_dev", len(t) == 3 and len(set(t)) == 3, str(t))
+        check("same_file_same_dev_ino", "SAME_OK" in out and "XSAME" not in out)
+        h = g("H")
+        # cp -a keeps hardlinks among the copied files of one volume; a copy on another volume
+        # is a new file there (no link to the source, although its inode number may repeat).
+        check("cp_a_hardlinks_per_volume", "HL_CP_OK" in out and len(h) == 6
+              and h[3:] == ["in_same", "in_same", "x_diff"], str(h))
         mi = re.findall(r"^\d+ \d+ (\d+):(\d+) / (/mnt/sd[ab]) ", out, re.M)
         want = {}
         if len(r) == 4:

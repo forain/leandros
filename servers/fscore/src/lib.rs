@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod errno;
 pub mod open;
 pub mod proto;
+pub mod registry;
 pub mod traits;
 pub mod types;
 
@@ -22,3 +23,4 @@ pub use errno::*;
 pub use open::{decode_open_reply, Opened, SpecialKind};
 pub use traits::*;
 pub use types::*;
+pub use registry::{DCache, ICache, Mount, Registry, Route};

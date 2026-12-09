@@ -2558,11 +2558,13 @@ pub struct MountEntry {
     /// `0:<n>` when the device is not in the block registry. Unique among
     /// mounts so (st_dev, st_ino) identifies a file across volumes.
     pub dev: u64,
+    /// Mount id (`/proc/self/mountinfo`, `statx` stx_mnt_id), from the fscore registry.
+    pub mnt_id: u32,
 }
 
 impl MountEntry {
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, rdonly: false, dev: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, rdonly: false, dev: 0, mnt_id: 0 }
     }
 }
 
@@ -2585,14 +2587,80 @@ fn tmpfs_dev_of(path: &[u8]) -> Option<u64> {
     TMPFS_ROOTS.iter().position(|&x| x == r).map(tmpfs_root_dev)
 }
 
-/// `st_dev` of the mount served on `port` (`VFS_ANON_DEV` if none).
-pub fn mount_dev_by_port(port: u32) -> u64 {
-    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).map_or(VFS_ANON_DEV, |e| e.dev)
+/// The mount registry (fscore): the one source of `st_dev`, fsid and mount ids, and the
+/// lock-free routing snapshot. `MOUNTS` keeps the legacy strings (device, options).
+static REG: fscore::Registry = fscore::Registry::new();
+static REG_INIT: spin::Once<()> = spin::Once::new();
+
+/// Mount flag bits kept in the registry entry.
+const RF_RDONLY: u32 = 1;
+const RF_NOSUID: u32 = 2;
+
+/// Pseudo filesystems the VFS serves itself (no server port), each its own anonymous device.
+const PSEUDO_MOUNTS: &[(&[u8], &str)] = &[
+    (b"/proc", "proc"), (b"/sys", "sysfs"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"),
+    (b"/dev/mqueue", "mqueue"), (b"/sys/fs/cgroup", "cgroup2"),
+];
+
+/// The registry, with the built-in mounts (tmpfs roots at their fixed anonymous minors, pseudo
+/// filesystems) registered on first use.
+fn reg() -> &'static fscore::Registry {
+    REG_INIT.call_once(|| {
+        for (i, root) in TMPFS_ROOTS.iter().enumerate() {
+            REG.add(root, 0, "tmpfs", Some(tmpfs_root_dev(i)), 0);
+        }
+        for (p, ty) in PSEUDO_MOUNTS { REG.add(p, 0, ty, None, 0); }
+    });
+    &REG
 }
 
-/// Overwrite `st_dev` (offset 0 on both arches) in a filled user stat buffer.
-fn set_stat_dev(stat_ptr: usize, dev: u64) {
+/// Anonymous `0:N` device numbers for superblocks that live in the mount-namespace layer.
+pub(crate) fn anon_dev_alloc() -> u64 { reg().anon_dev() }
+pub(crate) fn anon_dev_free(dev: u64) { reg().anon_free(dev) }
+
+/// `st_dev` of the mount served on `port` (`VFS_ANON_DEV` if none).
+pub fn mount_dev_by_port(port: u32) -> u64 {
+    reg().by_port(port).map_or(VFS_ANON_DEV, |r| r.dev)
+}
+
+/// Mount id of the mount whose `st_dev` is `dev` (statx `stx_mnt_id`, mountinfo's first field).
+pub fn mnt_id_of_dev(dev: u64) -> Option<u32> { reg().by_dev(dev).map(|r| r.mnt_id) }
+
+/// `statfs.f_fsid` of the mount served on `port`.
+pub fn mount_fsid_by_port(port: u32) -> Option<[u32; 2]> { reg().by_port(port).map(|r| r.fsid) }
+
+/// Where the `st_dev` of a served stat comes from.
+enum DevSrc {
+    /// The reply is not for a mount-backed object (initrd, VFS-internal): leave the buffer.
+    Keep,
+    /// A mount server answered; the dev is its registry entry's.
+    Port(u32),
+    /// A VFS-served path: tmpfs root, hidden superblock, or pseudo filesystem.
+    Path,
+}
+
+/// The one place `st_dev` is written into a user stat buffer (offset 0 on both arches). Both
+/// stat entry points (`stat_common`, `handle_fstat`) call it on success; `path` is the path the
+/// reply was served for (empty for fds that carry their own registry dev).
+fn fill_stat_dev(stat_ptr: usize, src: DevSrc, path: &[u8], fd_dev: Option<u64>) {
+    let dev = match (fd_dev, src) {
+        (Some(d), _) => d,
+        (None, DevSrc::Port(p)) => mount_dev_by_port(p),
+        (None, DevSrc::Path) => match stat_dev_of_path(path) { Some(d) => d, None => return },
+        (None, DevSrc::Keep) => return,
+    };
     unsafe { sched::uaccess::copy_raw(stat_ptr as *mut u8, &dev as *const u64 as *const u8, 8); }
+}
+
+/// `st_dev` of a path the VFS serves itself: a tmpfs namespace (unless a server mount sits
+/// inside it), a hidden superblock's backing tree, or a pseudo filesystem.
+fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
+    if !mounted_inside_tmpfs(path) {
+        if let Some(d) = tmpfs_dev_of(path) { return Some(d); }
+    }
+    if mnt::is_sb_path(path) { return mnt::sb_dev_of_path(path); }
+    let r = reg().route(path)?;
+    if r.port == 0 { Some(r.dev) } else { None }
 }
 
 static MOUNTS: Mutex<[MountEntry; MAX_MOUNTS]> =
@@ -2607,9 +2675,9 @@ pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fst
         .map(block::dev_rdev).filter(|&d| d != 0);
     let mut m = MOUNTS.lock();
     if let Some(i) = m.iter().position(|e| !e.in_use) {
-        let dev = bdev.filter(|&d| !m.iter().any(|e| e.in_use && e.dev == d))
-            .unwrap_or(makedev(0, 32 + i as u32));
-        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev };
+        // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
+        let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
+        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         recount_tmp_nested(&*m);
     }
 }
@@ -2666,6 +2734,7 @@ pub fn list_mounts() -> [MountEntry; MAX_MOUNTS] {
 pub fn unregister_mount(prefix: &str) -> bool {
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
+        reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
         recount_tmp_nested(&*m);
         true
@@ -2690,7 +2759,7 @@ fn mounted_inside_tmpfs(path: &[u8]) -> bool {
 pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
     let mut m = MOUNTS.lock();
     match m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        Some(e) => { e.nosuid = nosuid; true }
+        Some(e) => { e.nosuid = nosuid; reg().set_flags(e.prefix.as_bytes(), e.port, (e.rdonly as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID)); true }
         None => false,
     }
 }
@@ -2701,7 +2770,10 @@ pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
 pub fn set_mount_rdonly_by_port(port: u32, rdonly: bool) -> bool {
     let mut m = MOUNTS.lock();
     let mut hit = false;
-    for e in m.iter_mut().filter(|e| e.in_use && e.port == port) { e.rdonly = rdonly; hit = true; }
+    for e in m.iter_mut().filter(|e| e.in_use && e.port == port) {
+        e.rdonly = rdonly; hit = true;
+        reg().set_flags(e.prefix.as_bytes(), e.port, (rdonly as u32 * RF_RDONLY) | (e.nosuid as u32 * RF_NOSUID));
+    }
     hit
 }
 
@@ -2802,23 +2874,9 @@ fn tmpfs_opts(root: &[u8]) -> &'static [u8] {
     }
 }
 
+/// Longest-prefix mount server for `path`: a snapshot read, no lock.
 fn find_mount_port(path: &[u8]) -> Option<u32> {
-    let m = MOUNTS.lock();
-    let mut best_len = 0usize;
-    let mut best_port = 0u32;
-    let mut found = false;
-    for e in m.iter() {
-        if !e.in_use { continue; }
-        let pb = e.prefix.as_bytes();
-        if path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/')) {
-            if pb.len() >= best_len {
-                best_len = pb.len();
-                best_port = e.port;
-                found = true;
-            }
-        }
-    }
-    if found { Some(best_port) } else { None }
+    reg().route_port(path).map(|r| r.port)
 }
 
 // ── Pipe ring buffers ─────────────────────────────────────────────────────────
@@ -5685,6 +5743,7 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
         Err(_) => return err_reply(-22), // EINVAL
     };
 
+    reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/");
     mounts[mount_idx].prefix = "/";
     *OLD_ROOT_PREFIX.lock() = Some(put_old_str);
 
@@ -6911,14 +6970,16 @@ pub(crate) fn ns0_mountpoints() -> Vec<Vec<u8>> {
 /// options. Emitting exactly zero optional fields (the "-" lands at index 6)
 /// keeps that scan trivial. Bounded the same way as `write_mtab_lines`.
 fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
-    const ROOT_ID: u32 = 20;
-    let mut mount_id: u32 = ROOT_ID;
+    // Ids come from the registry (the same ones statx reports); namespace aliases continue
+    // after the highest registry id.
+    let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
+    let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
     for m in list_mounts().iter() {
         if !m.in_use { continue; }
         let start = p;
-        p = write_u32(buf, p, mount_id);
+        p = write_u32(buf, p, m.mnt_id);
         p = write_lit(buf, p, b" ");
-        p = write_u32(buf, p, ROOT_ID);
+        p = write_u32(buf, p, root_id);
         p = write_lit(buf, p, b" ");
         let (maj, min) = dev_major_minor(m.dev);
         p = write_u32(buf, p, maj);
@@ -6936,14 +6997,15 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
         p = write_lit(buf, p, m.device.as_bytes());
         p = write_lit(buf, p, b" rw\n");
         if p >= buf.len() { return start; }
-        mount_id += 1;
     }
     // tmpfs roots — see write_mtab_lines. Each gets its own minor so `df`
     // (which de-duplicates mounts by device number) lists all of them.
     for (ri, root) in TMPFS_ROOTS.iter().enumerate() {
         let start = p;
-        p = write_u32(buf, p, mount_id);
-        p = write_lit(buf, p, b" 20 0:");
+        p = write_u32(buf, p, reg().by_prefix(root).map_or(mount_id, |r| r.mnt_id));
+        p = write_lit(buf, p, b" ");
+        p = write_u32(buf, p, root_id);
+        p = write_lit(buf, p, b" 0:");
         p = write_u32(buf, p, dev_major_minor(tmpfs_root_dev(ri)).1);
         p = write_lit(buf, p, b" / ");
         p = write_lit(buf, p, root);
@@ -6953,12 +7015,13 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
         p = write_prop_fields(buf, p, root);
         p = write_lit(buf, p, b" - tmpfs tmpfs rw\n");
         if p >= buf.len() { return start; }
-        mount_id += 1;
     }
     for (dev, mp, fstype, sbi, fl) in alias_mounts_for_reader() {
         let start = p;
         p = write_u32(buf, p, mount_id);
-        p = write_lit(buf, p, b" 20 ");
+        p = write_lit(buf, p, b" ");
+        p = write_u32(buf, p, root_id);
+        p = write_lit(buf, p, b" ");
         // A tmpfs instance shows its superblock's device number (as Linux
         // does); other aliases keep the synthetic `0:<mount id>`.
         match sbi.and_then(mnt::sb_dev) {
@@ -6982,9 +7045,10 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
     // cgroup2, once mounted (the initial-namespace line only).
     if cgroupfs::mounted() && !matches!(sched::current_root_arc().as_deref(), Some(r) if r.len() > 1) {
         let start = p;
-        p = write_u32(buf, p, mount_id);
+        let cg = reg().by_prefix(b"/sys/fs/cgroup");
+        p = write_u32(buf, p, cg.map_or(mount_id, |r| r.mnt_id));
         p = write_lit(buf, p, b" 1 0:");
-        p = write_u32(buf, p, mount_id);
+        p = write_u32(buf, p, cg.map_or(mount_id, |r| dev_major_minor(r.dev).1));
         p = write_lit(buf, p, b" / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n");
         if p >= buf.len() { return start; }
     }
@@ -17947,7 +18011,7 @@ fn handle_statfs(path_ptr: usize, buf_ptr: usize) -> Message {
             proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
             proxy.data[8..16].copy_from_slice(&(buf_ptr as u64).to_le_bytes());
             let r = call_port(port, proxy);
-            if reply_ok(&r) { statfs_set_flags(buf_ptr, mount_st_flags(port)); }
+            if reply_ok(&r) { statfs_stamp(buf_ptr, port); }
             return r;
         }
     }
@@ -17962,6 +18026,15 @@ fn reply_ok(r: &Message) -> bool {
 }
 
 /// Store a mount's ST_* flags into a filled `struct statfs` (f_flags).
+/// Registry-owned fields of a mount server's statfs answer: mount flags and `f_fsid`
+/// (major, minor of the mount's `st_dev`).
+fn statfs_stamp(buf_ptr: usize, port: u32) {
+    statfs_set_flags(buf_ptr, mount_st_flags(port));
+    if let Some([a, b]) = mount_fsid_by_port(port) {
+        let _ = sched::uaccess::write_user::<u64>(buf_ptr + 7 * STATFS_WORD, a as u64 | (b as u64) << 32);
+    }
+}
+
 fn statfs_set_flags(buf_ptr: usize, flags: u64) {
     let _ = sched::uaccess::write_user::<u64>(buf_ptr + 10 * STATFS_WORD, flags);
 }
@@ -18008,7 +18081,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         proxy.data[0..8].copy_from_slice(&0u64.to_le_bytes()); // no path — port is the volume
         proxy.data[8..16].copy_from_slice(&(buf_ptr as u64).to_le_bytes());
         let r = call_port(port, proxy);
-        if reply_ok(&r) { statfs_set_flags(buf_ptr, mount_st_flags(port)); }
+        if reply_ok(&r) { statfs_stamp(buf_ptr, port); }
         return r;
     }
     write_statfs(buf_ptr, &tmpfs_statfs());
@@ -18076,6 +18149,13 @@ fn procfs_statfs() -> StatfsVals {
 /// filesystem implements yet. That is unchanged from the previous behavior and
 /// is the one remaining gap.
 fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
+    let mut dev = None;
+    let r = handle_fstat_inner(pid, fd, stat_ptr, &mut dev);
+    if reply_val(&r) == 0 { fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev); }
+    r
+}
+
+fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
     const S_IFIFO: u32 = 0o010000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFDIR: u32 = 0o040000;
@@ -18103,7 +18183,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
         proxy.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
         let r = call_port(port, proxy);
-        if reply_val(&r) == 0 { set_stat_dev(stat_ptr, mount_dev_by_port(port)); }
+        if reply_val(&r) == 0 { *dev_out = Some(mount_dev_by_port(port)); }
         return r;
     }
 
@@ -18267,7 +18347,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
         let t = TMP_FILES.lock();
         let dev = tmpfs_dev_of(t[owner].path());
         drop(t);
-        if let Some(d) = dev { set_stat_dev(stat_ptr, d); }
+        if let Some(d) = dev { *dev_out = Some(d); }
     }
     ok_reply()
 }
@@ -18342,21 +18422,23 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// its target as `st_size` (which is what `ls -l` prints after the `->`), and
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
-    let r = stat_common_inner(path_ptr, stat_ptr, follow);
-    // A path answered from a built-in tmpfs root carries that root's
-    // anonymous st_dev (mount-served paths are stamped at the proxy site).
+    let mut src = DevSrc::Path;
+    let r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    // The single st_dev fill: from the registry entry of the mount server that answered, or
+    // (VFS-served paths) of the tmpfs root / superblock / pseudo filesystem the path lies in.
     if reply_val(&r) == 0 {
-        if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
-            let path = &pbuf[..plen];
-            if !mounted_inside_tmpfs(path) {
-                if let Some(d) = tmpfs_dev_of(path) { set_stat_dev(stat_ptr, d); }
-            }
+        match src {
+            DevSrc::Port(_) => fill_stat_dev(stat_ptr, src, &[], None),
+            DevSrc::Path => if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+                fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None);
+            },
+            DevSrc::Keep => {}
         }
     }
     r
 }
 
-fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
+fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
     if stat_ptr == 0 { return err_reply(-14); }
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let path = &pbuf[..plen];
@@ -18373,6 +18455,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
             }
             let mut cb = [0u8; 65];
             cb[..n].copy_from_slice(&tb[..n]);
+            *src = DevSrc::Keep;
             return stat_common(cb.as_ptr() as usize, stat_ptr, follow);
         }
     }
@@ -18391,6 +18474,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         let n = rest.len().min(buf.len() - 2);
         buf[1..1 + n].copy_from_slice(&rest[..n]);
+        *src = DevSrc::Keep;
         return stat_common(buf.as_ptr() as usize, stat_ptr, follow);
     } else if proc_pid_root_dead(path) {
         return err_reply(-2);
@@ -18687,7 +18771,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message 
             retry.data[8..16].copy_from_slice(&(stat_ptr as u64).to_le_bytes());
             r = call_port(port, retry);
         }
-        if reply_val(&r) == 0 { set_stat_dev(stat_ptr, mount_dev_by_port(port)); }
+        *src = DevSrc::Port(port);
         return r;
     }
 
