@@ -5443,6 +5443,7 @@ pub fn errtrace_enabled() -> bool { ERRTRACE_ON.load(Ordering::Relaxed) }
 pub fn errtrace_match(tid: Pid) -> bool {
     if !errtrace_enabled() { return false; }
     let (want, n) = *ERRTRACE.lock();
+    if n == 1 && want[0] == b'*' { return true; }   // sched.errtrace=*: every task
     let mut c = [0u8; 15];
     let m = comm_of(tid, &mut c);
     m >= n && c[..n] == want[..n]
