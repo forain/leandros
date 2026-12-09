@@ -2011,6 +2011,44 @@ def privsep_count(ssh, user, pw):
          f"keyscan={b'ssh-' in r.stdout} listener_unchanged={same}")
 
 
+def privsep_bulk(ssh, user, pw, tmp):
+    """Regression (lane sshbulk): `cat big | ssh host 'cat > f'` died with "Connection closed by remote
+    host" after ~30 MB. Channel data was queued in an unbounded channel with the window adjusted
+    regardless, so a slow writer grew the net child without bound. Stream SSHBULK_MB (default 256) MiB
+    into a writer that is blocked for 20 s: the net child's RSS must stay bounded and every byte must
+    arrive."""
+    mb = int(os.environ.get("SSHBULK_MB", "256"))
+    sudo_write(ssh, user, pw, "/tmp/sshrss.sh", PS_RSS)
+    chunk = os.urandom(1 << 20)
+    cmd = "sleep 20; cat > /tmp/bulk.bin; wc -c < /tmp/bulk.bin; rm -f /tmp/bulk.bin"
+    p = subprocess.Popen(["ssh", *ssh.pw_opts(), "-p", str(ssh.port), f"{user}@{ssh.host}", cmd],
+                         env=ssh.env(pw), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    import threading
+    def feed():
+        try:
+            for _ in range(mb):
+                p.stdin.write(chunk)
+            p.stdin.close()
+        except OSError:
+            pass
+    th = threading.Thread(target=feed, daemon=True)
+    th.start()
+    time.sleep(15)  # the writer is still asleep: everything sent so far sits in queues
+    rc_, out, _ = sudo_sh(ssh, user, pw, "sh /tmp/sshrss.sh")
+    rows = [ln.split("|") for ln in out.splitlines() if ln.count("|") == 3]
+    peak = max([int(r[3].split()[0]) for r in rows if r[2] == "sshd-net" and r[3].split()] or [0])
+    th.join(1800)  # the feeder owns stdin; communicate() would close it under the feeder's feet
+    try:
+        p.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    so, se = p.stdout.read(), p.stderr.read()
+    got = so.decode(errors="replace").strip()
+    step("bulk_stream_complete", p.returncode == 0 and got == str(mb << 20),
+         f"rc={p.returncode} got={got!r} want={mb << 20} err={se.decode(errors='replace')[-200:]!r}")
+    step("bulk_backpressure_rss", 0 < peak < 65536, f"sshd-net peak RSS {peak} kB while writer blocked ({mb} MiB offered)")
+
+
 # Independent groups of cases, in run order. `--phases a,b` runs only those (runtests splits the
 # merge-queue run into parts this way, each on its own VM); no flag runs all of them. privsep_count
 # must stay the last phase of whatever runs: on a tree without per-connection processes it leaves the
@@ -2029,6 +2067,7 @@ PHASES = [
     ("privsep_stalled_monitor", lambda ssh, u, p, t: privsep_stalled_monitor(ssh, u, p)),
     ("privsep_highfd", lambda ssh, u, p, t: privsep_highfd(ssh, u, p)),
     ("privsep_perf", lambda ssh, u, p, t: privsep_perf(ssh, u, p, t)),
+    ("privsep_bulk", lambda ssh, u, p, t: privsep_bulk(ssh, u, p, t)),
     ("privsep_crash", lambda ssh, u, p, t: privsep_crash(ssh, u, p)),
     ("privsep_count", lambda ssh, u, p, t: privsep_count(ssh, u, p)),
 ]
