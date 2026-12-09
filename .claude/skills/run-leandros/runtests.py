@@ -407,6 +407,8 @@ SUITES = {
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
     "odirect": ["/bin/f2fstest odirect /home"],
+    # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
+    "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace",
                 "/bin/epolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
