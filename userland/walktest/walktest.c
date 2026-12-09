@@ -67,6 +67,15 @@ static int acl_blob(uint8_t *o, int named_uid, int perm, int mask, int user_obj,
 	return n + sizeof e;
 }
 
+static void mkjail(const char *d, const char *name) {
+	char p[1024], q[1024];
+	snprintf(q, sizeof q, "%s/etc", name); md(d, name, 0755); md(d, q, 0755);
+	snprintf(p, sizeof p, "%s/%s/etc/shadow", d, name); wr(p, "jail-shadow\n", 0644);
+	snprintf(p, sizeof p, "%s/%s", d, name);
+	ln("/etc/shadow", p, "l"); ln("../../../etc/shadow", p, "up"); ln("/../../etc/shadow", p, "dd");
+	ln("/etc/passwd", p, "host");
+}
+
 static void create(const char *d, const char *base) {
 	char t[512], p[512];
 	md(d, "real", 0755); md(d, "real/sub", 0755);
@@ -111,11 +120,10 @@ static void create(const char *d, const char *base) {
 	if (setxattr(p, "system.posix_acl_default", a, al, 0)) { perror("setxattr acldef"); exit(2); }
 	setxattr(p, "user.walk", "v1", 2, 0);
 	/* chroot fixtures: a jail directory with hostile symlinks, and a root-image-like tree */
-	md(d, "jail", 0755); md(d, "jail/etc", 0755);
-	snprintf(p, sizeof p, "%s/jail/etc/shadow", d); wr(p, "jail-shadow\n", 0644);
-	snprintf(p, sizeof p, "%s/jail", d);
-	ln("/etc/shadow", p, "l"); ln("../../../etc/shadow", p, "up"); ln("/../../etc/shadow", p, "dd");
-	ln("/etc/passwd", p, "host");
+	mkjail(d, "jail");
+	/* trap: a sibling named like the jail minus its last character (a floor one byte low clamps `..` onto it) */
+	md(d, "jai", 0755); md(d, "jai/etc", 0755);
+	{ char sp[1024]; snprintf(sp, sizeof sp, "%s/jai/etc/shadow", d); wr(sp, "escaped-sib\n", 0644); }
 	md(d, "rootimg", 0755); md(d, "rootimg/bin", 0755); md(d, "rootimg/sbin", 0755);
 	md(d, "rootimg/usr", 0755); md(d, "rootimg/usr/bin", 0755);
 	snprintf(p, sizeof p, "%s/rootimg/bin/busybox", d); wr(p, "busybox\n", 0755);
@@ -223,6 +231,12 @@ static int jail_fn(void) {
 	int fd = open("/l", O_RDONLY);
 	if (fd < 0 || read(fd, b, 12) != 12 || memcmp(b, "jail-shadow\n", 12)) r |= 16;
 	if (fd >= 0) close(fd);
+	const char *lk[2] = { "/up", "/dd" };
+	for (int i = 0; i < 2; i++) {
+		fd = open(lk[i], O_RDONLY);
+		if (fd < 0 || read(fd, b, 12) != 12 || memcmp(b, "jail-shadow\n", 12)) r |= 64 << i;
+		if (fd >= 0) close(fd);
+	}
 	if (stat("/../../../etc/shadow", &st) || st.st_size != 12) r |= 32;
 	return r;
 }

@@ -6913,7 +6913,18 @@ fn normalize_volume_path_floor(src: &[u8], floor: usize) -> alloc::vec::Vec<u8> 
 fn caller_jail_rel(ms: &MountState) -> alloc::vec::Vec<u8> {
     let host = match sched::current_root_arc() { Some(h) if h.len() > 1 => h, _ => return alloc::vec::Vec::new() };
     match get_relative_path(ms, &host) {
-        Some(rel) if rel.len() > 1 => rel.to_vec(),
+        // A volume mounted at "/" strips to a path WITHOUT its leading slash
+        // ("var/jail"). Every consumer (the `..` floor, the spliced absolute
+        // link body) works in "/"-rooted coordinates, so restore it: without
+        // it the floor was one byte low (`..` could clamp onto a sibling named
+        // like the jail minus its last character) and a one-component jail
+        // ("/j" -> "j", len 1) counted as "not jailed" at all.
+        Some(rel) if !rel.is_empty() && rel != b"/" => {
+            let mut v = alloc::vec::Vec::with_capacity(rel.len() + 1);
+            if rel[0] != b'/' { v.push(b'/'); }
+            v.extend_from_slice(rel);
+            v
+        }
         _ => alloc::vec::Vec::new(), // jail is "/" of this volume, or on another mount → no prefix
     }
 }
@@ -7228,7 +7239,10 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
     // With O_NOFOLLOW the final component must not be traversed, so that a
     // symlink resolves to *itself* and can then be rejected below. Resolving
     // first and checking afterwards would already have opened the target.
-    let ino = match resolve_path_r(ms, rel, !nofollow) {
+    // O_CREAT|O_EXCL never follows a final symlink (Linux: the link itself exists -> EEXIST,
+    // even when dangling or looping).
+    let excl_create = create && (flags & O_EXCL) != 0;
+    let ino = match resolve_path_r(ms, rel, !nofollow && !excl_create) {
         Ok(i) => i,
         // A prefix the caller may not search (or that is not a directory) is
         // the answer regardless of O_CREAT: only a genuinely missing final
