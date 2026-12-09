@@ -129,6 +129,8 @@ pub struct Serve {
     pub info: FsInfo,
     root: u64,
     noperm: bool,
+    /// `nodev` mount: device nodes cannot be opened (EACCES).
+    pub nodev: core::sync::atomic::AtomicBool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
@@ -193,7 +195,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), fs, prefix, info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix, info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
@@ -448,6 +450,10 @@ impl Serve {
     }
     pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock().get_mut(fid as usize) { f.pos = pos; } }
     /// Number of open files of this mount.
+    /// Open regular-file descriptors with write access (remount-ro refuses while any exist).
+    pub fn open_writers(&self) -> usize {
+        self.files.lock().iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count()
+    }
     pub fn open_files(&self) -> usize { self.files.lock().iter().filter(|f| f.is_some()).count() }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
@@ -690,6 +696,7 @@ impl Serve {
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
                 if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
                 if !self.mayf(c, &node.v, want) { return er(EACCES); }
+                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return er(EACCES); }
                 if kind == S_IFIFO {
                     if node.ino >> 32 != 0 { return er(ENXIO); }
                     return reply(-(FIFO_BASE + (((node.v.attr.gen & 0xff_ffff) as i64) << 32 | node.ino as i64)));

@@ -20,6 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const FSTAT: usize = 80; pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -32,6 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const FSTAT: usize = 5; pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
 }
 use nr::*;
 
@@ -515,6 +517,207 @@ unsafe fn bench() {
     umnt(M2);
 }
 
+// ── review fixes (lane memfs2) ──────────────────────────────────────────────────────────────
+
+const MS_RDONLY: usize = 1; const MS_NODEV: usize = 4; const MS_REMOUNT: usize = 32;
+const EBUSY: isize = -16; const EACCES: isize = -13; const EROFS: isize = -30;
+unsafe fn mnt_fl(target: &[u8], fl: usize, data: &[u8]) -> isize {
+    syscall5(MOUNT, b"tmpfs\0".as_ptr() as usize, target.as_ptr() as usize, b"tmpfs\0".as_ptr() as usize, fl, if data.is_empty() { 0 } else { data.as_ptr() as usize })
+}
+unsafe fn remnt(target: &[u8], fl: usize, data: &[u8]) -> isize { mnt_fl(target, MS_REMOUNT | fl, data) }
+unsafe fn waitst(pid: i32) -> i32 { let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut()); st }
+unsafe fn sig_of(st: i32) -> i32 { if st & 0x7f != 0 && st & 0x7f != 0x7f { st & 0x7f } else { 0 } }
+unsafe fn fresh(opts: &[u8]) -> bool { mkdir(M2, 0o755); mnt(b"tmpfs\0", M2, opts) == 0 }
+
+unsafe fn symlink_exchange() {
+    mkdir(b"/home/.memfsx\0", 0o755); mkdir(b"/tmp/memfsx\0", 0o755);
+    let wr = |p: &[u8], d: &[u8]| { let fd = openp(p, O_CREAT | O_RDWR, 0o644); pwr(fd, d, 0); closef(fd); };
+    let rn = |a: &[u8], b: &[u8], f: usize| syscall5(RENAMEAT2, AT_FDCWD, a.as_ptr() as usize, AT_FDCWD, b.as_ptr() as usize, f);
+    let rd = |p: &[u8]| { let mut b = [0u8; 4]; let fd = openp(p, O_RDONLY, 0); if fd >= 0 { prd(fd, &mut b, 0); closef(fd); } b };
+    wr(b"/home/.memfsx/a\0", b"AAAA"); wr(b"/home/.memfsx/b\0", b"BBBB");
+    wr(b"/tmp/memfsx/a\0", b"AAAA"); wr(b"/tmp/memfsx/b\0", b"BBBB");
+    syscall3(SYMLINKAT, b"/home/.memfsx\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/lnk_f2fs\0".as_ptr() as usize);
+    syscall3(SYMLINKAT, b"/tmp/memfsx\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/lnk_tmp\0".as_ptr() as usize);
+    let x1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 2);
+    let w1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 4);
+    verdict(b"symlink_f2fs_exchange_einval", x1 == EINVAL && w1 == EINVAL && &rd(b"/home/.memfsx/a\0") == b"AAAA" && &rd(b"/home/.memfsx/b\0") == b"BBBB");
+    let x2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 2);
+    let w2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 4);
+    verdict(b"symlink_tmpfs_exchange_einval", x2 == EINVAL && w2 == EINVAL && &rd(b"/tmp/memfsx/a\0") == b"AAAA" && &rd(b"/tmp/memfsx/b\0") == b"BBBB");
+    for p in [&b"/home/.memfsx/a\0"[..], b"/home/.memfsx/b\0", b"/tmp/memfsx/a\0", b"/tmp/memfsx/b\0", b"/tmp/memfsmnt/lnk_f2fs\0", b"/tmp/memfsmnt/lnk_tmp\0"] { unlinkp(p); }
+    syscall3(UNLINKAT, AT_FDCWD, b"/home/.memfsx\0".as_ptr() as usize, 0x200);
+    syscall3(UNLINKAT, AT_FDCWD, b"/tmp/memfsx\0".as_ptr() as usize, 0x200);
+}
+
+unsafe fn mmap_charge() {
+    if !fresh(b"size=64k\0") { verdict(b"mmap_charge_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/m\0", O_CREAT | O_RDWR, 0o644);
+    syscall3(FTRUNCATE, fd as usize, 1 << 20, 0);
+    let p = syscall6(MMAP, 0, 1 << 20, 3, 1, fd as usize, 0);
+    let m = p as *mut u8;
+    let pid = fork();
+    if pid == 0 { for i in 0..32usize { core::ptr::write_volatile(m.add(i * 4096), 1); } exit(0); }
+    let st = waitst(pid);
+    verdict(b"mmap_store_past_size_sigbus", sig_of(st) == 7);
+    let sf = statfs(M2).unwrap_or((0, 1, 0, 0));
+    verdict(b"mmap_store_statfs_full", sf.0 == 16 && sf.1 == 0);
+    verdict(b"mmap_store_st_blocks", stat(b"/tmp/memfsmnt2/m\0").map_or(false, |s| s.2 == 16 * 8));
+    syscall3(nr::MUNMAP, p as usize, 1 << 20, 0);
+    closef(fd);
+    verdict(b"mmap_charge_umount", umnt(M2) == 0);
+}
+
+unsafe fn seek_after_mmap() {
+    if !fresh(b"size=1m\0") { verdict(b"seek_mmap_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/s\0", O_CREAT | O_RDWR, 0o644);
+    syscall3(FTRUNCATE, fd as usize, 64 * 4096, 0);
+    let p = syscall6(MMAP, 0, 64 * 4096, 3, 1, fd as usize, 0);
+    let m = p as *mut u8;
+    core::ptr::write_volatile(m.add(3 * 4096), 7);
+    core::ptr::write_volatile(m.add(10 * 4096 + 5), 8);
+    let d1 = syscall3(LSEEK, fd as usize, 0, 3);
+    let d2 = syscall3(LSEEK, fd as usize, 4 * 4096, 3);
+    let h1 = syscall3(LSEEK, fd as usize, 3 * 4096, 4);
+    verdict(b"seek_data_sees_mmap_store", d1 == 3 * 4096 && d2 == 10 * 4096 && h1 == 4 * 4096);
+    verdict(b"st_blocks_counts_mmap_pages", stat(b"/tmp/memfsmnt2/s\0").map_or(false, |s| s.2 == 2 * 8));
+    syscall3(nr::MUNMAP, p as usize, 64 * 4096, 0);
+    closef(fd);
+    umnt(M2);
+}
+
+unsafe fn truncate_race() {
+    if !fresh(b"size=8m\0") { verdict(b"trunc_race_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/r\0", O_CREAT | O_RDWR, 0o644);
+    let pid = fork();
+    if pid == 0 {
+        let buf = [1u8; 4096];
+        for i in 0..200u64 { for j in 0..16u64 { pwr(fd, &buf, ((i * 7 + j * 13) % 64) * 4096); } }
+        exit(0);
+    }
+    for i in 0..200u64 { syscall3(FTRUNCATE, fd as usize, if i % 2 == 0 { (10 + i % 20) * 4096 } else { 64 * 4096 } as usize, 0); }
+    waitst(pid);
+    let sf = statfs(M2).unwrap_or((0, 0, 0, 0));
+    let used = sf.0 - sf.1;
+    let blocks = stat(b"/tmp/memfsmnt2/r\0").map_or(u64::MAX, |s| s.2 / 8);
+    if used != blocks { note(b"used", used as i64); note(b"pages", blocks as i64); }
+    verdict(b"truncate_vs_write_used_eq_pages", used == blocks);
+    closef(fd);
+    umnt(M2);
+}
+
+unsafe fn setgid_strip() {
+    if !fresh(b"\0") { verdict(b"setgid_mount", false); return; }
+    mkdir(b"/tmp/memfsmnt2/sg\0", 0o777);
+    syscall4(FCHMODAT, AT_FDCWD, b"/tmp/memfsmnt2/sg\0".as_ptr() as usize, 0o2777, 0);
+    let g = openp(b"/tmp/memfsmnt2/sg/g\0", O_CREAT | O_RDWR, 0o2755);
+    verdict(b"setgid_root_keeps_bit", g >= 0 && stat(b"/tmp/memfsmnt2/sg/g\0").map_or(false, |s| s.0 & 0o2000 != 0));
+    closef(g);
+    let pid = fork();
+    if pid == 0 {
+        syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+        let f = openp(b"/tmp/memfsmnt2/sg/f\0", O_CREAT | O_RDWR, 0o2755);
+        if f < 0 { exit(2); }
+        let ok = stat(b"/tmp/memfsmnt2/sg/f\0").map_or(false, |s| s.0 & 0o2000 == 0 && s.0 & 0o777 == 0o755);
+        exit(if ok { 0 } else { 1 });
+    }
+    let st = waitst(pid);
+    verdict(b"setgid_stripped_for_nonmember", (st >> 8) & 0xff == 0 && sig_of(st) == 0);
+    umnt(M2);
+}
+
+unsafe fn xattr_budget() {
+    if !fresh(b"nr_inodes=4\0") { verdict(b"xattr_budget_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/x\0", O_CREAT | O_RDWR, 0o644);
+    closef(fd);
+    let big = [0x41u8; 60000];
+    let r = setx(b"/tmp/memfsmnt2/x\0", b"user.big\0", &big, 0);
+    verdict(b"xattr_inode_space_enospc", r == ENOSPC);
+    verdict(b"xattr_small_ok", setx(b"/tmp/memfsmnt2/x\0", b"user.s\0", b"v", 0) == 0);
+    umnt(M2);
+}
+
+unsafe fn umount_pins() {
+    if !fresh(b"\0") { verdict(b"umount_pins_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, &[1u8; 8192], 0);
+    let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
+    closef(fd);
+    verdict(b"umount_ebusy_with_mapping", umnt(M2) == EBUSY);
+    syscall3(nr::MUNMAP, p as usize, 8192, 0);
+    syscall3(CHDIR, M2.as_ptr() as usize, 0, 0);
+    let rc = umnt(b"/tmp/memfsmnt2\0");
+    syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
+    verdict(b"umount_ebusy_with_cwd", rc == EBUSY);
+    verdict(b"umount_after_unmap", umnt(M2) == 0);
+}
+
+unsafe fn umount_lazy() {
+    if !fresh(b"\0") { verdict(b"umount_lazy_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/l\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, b"lazy", 0);
+    let r = syscall3(UMOUNT2, M2.as_ptr() as usize, 2, 0);
+    let mut b = [0u8; 8];
+    let w = pwr(fd, b"more", 4);
+    let n = prd(fd, &mut b, 0);
+    verdict(b"umount_lazy_fd_keeps_working", r == 0 && w == 4 && n == 8 && &b == b"lazymore");
+    verdict(b"umount_lazy_path_gone", stat(b"/tmp/memfsmnt2/l\0").is_none());
+    closef(fd);
+    let again = mnt(b"tmpfs\0", M2, b"\0");
+    verdict(b"umount_lazy_remount_fresh", again == 0 && stat(b"/tmp/memfsmnt2/l\0").is_none());
+    umnt(M2);
+}
+
+unsafe fn remount_ro() {
+    if !fresh(b"\0") { verdict(b"remount_ro_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/w\0", O_CREAT | O_RDWR, 0o644);
+    verdict(b"remount_ro_ebusy_with_writer", remnt(M2, MS_RDONLY, b"\0") == EBUSY);
+    closef(fd);
+    verdict(b"remount_ro_ok", remnt(M2, MS_RDONLY, b"\0") == 0);
+    verdict(b"remount_ro_creat_erofs", openp(b"/tmp/memfsmnt2/w2\0", O_CREAT | O_RDWR, 0o644) == EROFS);
+    let w2 = if remnt(M2, 0, b"\0") == 0 { openp(b"/tmp/memfsmnt2/w2\0", O_CREAT | O_RDWR, 0o644) } else { -1 };
+    verdict(b"remount_rw_ok", w2 >= 0);
+    if w2 >= 0 { closef(w2); }
+    umnt(M2);
+}
+
+unsafe fn remount_size() {
+    if !fresh(b"size=1m\0") { verdict(b"remount_size_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/z\0", O_CREAT | O_RDWR, 0o644);
+    pwr(fd, &[1u8; 32768], 0); // 8 pages... 32 KiB
+    pwr(fd, &[1u8; 32768], 32768); pwr(fd, &[1u8; 32768], 65536); pwr(fd, &[1u8; 32768], 98304); // 32 pages in all
+    verdict(b"remount_size_below_use_einval", remnt(M2, 0, b"size=64k\0") == EINVAL && statfs(M2).map_or(false, |s| s.0 == 256));
+    verdict(b"remount_size_shrink", remnt(M2, 0, b"size=256k\0") == 0 && statfs(M2).map_or(false, |s| s.0 == 64));
+    verdict(b"remount_size_grow", remnt(M2, 0, b"size=2m\0") == 0 && statfs(M2).map_or(false, |s| s.0 == 512));
+    verdict(b"remount_nr_inodes_einval", remnt(M2, 0, b"nr_inodes=1\0") == EINVAL);
+    closef(fd);
+    umnt(M2);
+}
+
+unsafe fn nodev_open() {
+    mkdir(M2, 0o755);
+    if mnt_fl(M2, MS_NODEV, b"\0") != 0 { verdict(b"nodev_mount", false); return; }
+    let mk = syscall4(MKNODAT, AT_FDCWD, b"/tmp/memfsmnt2/n\0".as_ptr() as usize, 0o020666, (1 << 8) | 3);
+    verdict(b"nodev_open_eacces", mk == 0 && openp(b"/tmp/memfsmnt2/n\0", O_RDWR, 0) == EACCES);
+    verdict(b"nodev_remount_clears", remnt(M2, 0, b"\0") == 0 && { let f = openp(b"/tmp/memfsmnt2/n\0", O_RDWR, 0); if f >= 0 { closef(f); true } else { false } });
+    verdict(b"nodev_remount_sets", remnt(M2, MS_NODEV, b"\0") == 0 && openp(b"/tmp/memfsmnt2/n\0", O_RDWR, 0) == EACCES);
+    umnt(M2);
+}
+
+unsafe fn punch_mapped() {
+    if !fresh(b"\0") { verdict(b"punch_mapped_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/h\0", O_CREAT | O_RDWR, 0o644);
+    for i in 0..8u64 { pwr(fd, &[0x55u8; 4096], i * 4096); }
+    let p = syscall6(MMAP, 0, 8 * 4096, 3, 1, fd as usize, 0);
+    let m = p as *mut u8;
+    let before = core::ptr::read_volatile(m.add(2 * 4096));
+    let r = syscall4(FALLOCATE, fd as usize, 3, 2 * 4096, 3 * 4096);
+    let (a, b, c) = (core::ptr::read_volatile(m.add(2 * 4096)), core::ptr::read_volatile(m.add(4 * 4096 + 7)), core::ptr::read_volatile(m.add(4096)));
+    verdict(b"punch_zaps_mapping", before == 0x55 && r == 0 && a == 0 && b == 0 && c == 0x55);
+    syscall3(nr::MUNMAP, p as usize, 8 * 4096, 0);
+    closef(fd);
+    umnt(M2);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if argc >= 2 { bench(); return 0; }
@@ -536,6 +739,8 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); xattr_budget();
+        umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }

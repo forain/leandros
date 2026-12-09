@@ -258,6 +258,18 @@ pub fn device_vma_release(phys: usize, len: usize) {
 pub type FileKeyFn = fn(file_cap: usize) -> u64;
 static FILE_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
+/// `page_mkwrite` of a shared writable mapping: may page `pgoff` of `file_cap` be written (the
+/// filesystem charges the page against its space limit)? False: SIGBUS.
+pub type FileMkwriteFn = fn(file_cap: usize, pgoff: u64) -> bool;
+static FILE_MKWRITE_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_file_mkwrite_hook(f: FileMkwriteFn) { FILE_MKWRITE_HOOK.store(f as usize, Ordering::Release); }
+fn file_mkwrite_ok(file_cap: usize, pgoff: u64) -> bool {
+    let f = FILE_MKWRITE_HOOK.load(Ordering::Acquire);
+    if f == 0 { return true; }
+    let f: FileMkwriteFn = unsafe { core::mem::transmute(f) };
+    f(file_cap, pgoff)
+}
+
 /// Register the kernel's cap → page-cache key callback (see [`FileKeyFn`]).
 /// Write the path of the backing file `file_cap` into `out`; returns its
 /// length (0: unknown). For `/proc/<pid>/maps`; never called under `busy`.
@@ -1371,6 +1383,7 @@ impl AddressSpace {
                 && region.flags.contains(PageFlags::WRITABLE) && region.clean_file_page(page_idx)
             {
                 if let Some(pg) = region.cache_pgoff(page_idx) {
+                    if !file_mkwrite_ok(region.file_cap, pg) { return FaultPlan::Done(Fault::Bus); }
                     crate::pagecache::mark_dirty(file_key(region.file_cap), pg, lazy_phys);
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
@@ -1488,7 +1501,13 @@ impl AddressSpace {
                     // read-only (clean).
                     let shared_w = is_write && region.map_flags & MAP_SHARED != 0
                         && region.flags.contains(PageFlags::WRITABLE);
-                    if shared_w { crate::pagecache::mark_dirty(key, pg0, phys); }
+                    if shared_w {
+                        if !file_mkwrite_ok(region.file_cap, pg0) {
+                            crate::pageref::unref_or_free(phys, 0);
+                            return FaultPlan::Done(Fault::Bus);
+                        }
+                        crate::pagecache::mark_dirty(key, pg0, phys);
+                    }
                     if !region.install_cached(page_table_root, page_idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
                         return FaultPlan::Done(Fault::Segv);
@@ -1706,7 +1725,13 @@ impl AddressSpace {
             if let Some(pg) = pgoff {
                 if let Some(phys) = crate::pagecache::lookup(p.key, pg, exec) {
                     let shared_w = shared && i == 0 && p.write && region.flags.contains(PageFlags::WRITABLE);
-                    if shared_w { crate::pagecache::mark_dirty(p.key, pg, phys); }
+                    if shared_w {
+                        if !file_mkwrite_ok(region.file_cap, pg) {
+                            crate::pageref::unref_or_free(phys, 0);
+                            return Fault::Bus;
+                        }
+                        crate::pagecache::mark_dirty(p.key, pg, phys);
+                    }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);
                         return if i > 0 { Fault::Handled } else { Fault::Segv };

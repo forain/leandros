@@ -1101,6 +1101,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
+    if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0") { failures += 1; }
+    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0") { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_chdir\0", 1) { failures += 1; }
@@ -1360,7 +1362,34 @@ unsafe fn test_rename_replace(dir: &[u8], name: &[u8]) -> bool {
     report(name, noreplace_ok)
 }
 
-/// An exclusive flock() held by one process must cause a non-blocking
+/// renameat2(RENAME_EXCHANGE / RENAME_WHITEOUT) on a filesystem that implements neither (f2fs, the
+/// old tmpfs) is EINVAL and overwrites nothing (lane memfs: a symlink out of memfs used to reach
+/// these with the flags ignored).
+unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8]) -> bool {
+    let mut a = [0u8; 64]; let mut b = [0u8; 64];
+    a[..dir.len()].copy_from_slice(dir); b[..dir.len()].copy_from_slice(dir);
+    a[dir.len()..dir.len() + 6].copy_from_slice(b"/rx_a\0");
+    b[dir.len()..dir.len() + 6].copy_from_slice(b"/rx_b\0");
+    for (p, d) in [(&a, b"AAA"), (&b, b"BBB")] {
+        let fd = open(p.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+        if fd < 0 { return report(name, false); }
+        write(fd, d.as_ptr(), 3);
+        close(fd);
+    }
+    let rx = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 2);
+    let rw = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 4);
+    let rb = |p: &[u8; 64]| -> [u8; 3] {
+        let mut x = [0u8; 3];
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        if fd >= 0 { read(fd, x.as_mut_ptr(), 3); close(fd); }
+        x
+    };
+    let ok = rx == -22 && rw == -22 && &rb(&a) == b"AAA" && &rb(&b) == b"BBB";
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    report(name, ok)
+}
+
+/// An exclusive flock() must cause a non-blocking
 /// LOCK_EX request from another process to fail with EAGAIN; releasing it
 /// must allow the original holder to reacquire.
 unsafe fn test_flock_conflict() -> bool {

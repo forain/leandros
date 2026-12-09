@@ -212,7 +212,7 @@ impl Serve {
                 let flags = a(2) as u32;
                 let (nore, ex) = (flags & RenameFlags::NOREPLACE != 0, flags & RenameFlags::EXCHANGE != 0);
                 if flags & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE | RenameFlags::WHITEOUT) != 0 || (nore && ex) || (flags & RenameFlags::WHITEOUT != 0 && ex) { return Err(Wr::E(EINVAL)); }
-                if flags & RenameFlags::WHITEOUT != 0 && !self.noperm && c.caps >> 27 & 1 == 0 { return Err(Wr::E(EPERM)); }
+                // RENAME_WHITEOUT needs no CAP_MKNOD (Linux >= 5.8 exempts the 0:0 whiteout).
                 let ow = self.parent_walk(host, of, c, cx, false)?;
                 let nw = self.parent_walk(host, nf, c, cx, false)?;
                 let (op, on, np, nn) = (&ow.p, &ow.name, &nw.p, &nw.name);

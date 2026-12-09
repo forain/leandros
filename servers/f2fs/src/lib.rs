@@ -8871,6 +8871,7 @@ fn handle_rmdir(ms: &mut MountState, path_ptr: u64) -> Message {
 
 fn handle_rename(ms: &mut MountState, old_ptr: u64, new_ptr: u64, flags: u64) -> Message {
     const RENAME_NOREPLACE: u64 = 1;
+    if flags & !RENAME_NOREPLACE != 0 { return err_reply(-22); } // EXCHANGE/WHITEOUT unsupported
     let old_bytes = unsafe {
         let ptr = old_ptr as *const u8;
         let mut len = 0;

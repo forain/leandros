@@ -2717,11 +2717,17 @@ static MOUNTS: Mutex<[MountEntry; MAX_MOUNTS]> =
 
 /// Register a mounted filesystem at `prefix` (e.g. "/mnt") to an IPC `port`.
 pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
+    register_mount_dev(prefix, port, device, fstype, None)
+}
+
+/// [`register_mount`] with a caller-chosen `st_dev` (the superblock registry's anonymous device of a
+/// `mnt::sb_create` instance), kept as given unless another mount already uses it.
+pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str, dev: Option<u64>) {
     // Linux reports the backing device's major:minor as st_dev. Two volumes
     // cloned from one image share every inode number, so a shared st_dev made
     // `cp -a /a/f /b/f` refuse "are the same file" and broke -xdev walks.
     let bdev = block::lookup_dev_node(device.as_bytes())
-        .map(block::dev_rdev).filter(|&d| d != 0);
+        .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
     let mut m = MOUNTS.lock();
     if let Some(i) = m.iter().position(|e| !e.in_use) {
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
@@ -16240,6 +16246,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
 /// pool is flat and parentage is encoded in the path bytes alone.
 fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     const RENAME_NOREPLACE: usize = 1;
+    if flags & !RENAME_NOREPLACE != 0 { return err_reply(-22); } // EXCHANGE/WHITEOUT unsupported here
     if old == new { return ok_reply(); }
     if is_tmpfs_root(old) || is_tmpfs_root(new) { return err_reply(-16); } // EBUSY — mount root
     if new.len() > MAX_TMP_PATH - 1 { return err_reply(-36); }     // ENAMETOOLONG

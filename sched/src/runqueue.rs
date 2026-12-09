@@ -737,6 +737,8 @@ impl RunQueue {
         }
     }
 
+    pub fn iter_tasks(&self) -> impl Iterator<Item = &Task> { self.tasks.iter().filter_map(|t| t.as_deref()) }
+
     pub fn find_pid(&self, pid: Pid) -> Option<&Task> {
         let idx = self.find_pid_idx(pid)?;
         self.tasks[idx].as_deref()
