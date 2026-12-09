@@ -1,0 +1,69 @@
+# fscore mount API (lane mountapi)
+
+fsopen/fsconfig/fsmount/fspick, move_mount of an fsmount fd, and mount(2) share one
+configuration and mount path. Design reference: orch fscommon.md sec. 3-4.
+
+## Pieces
+
+* `fscore::mountapi` (host-testable, `cargo test --lib --no-default-features`):
+  * `TypeRegistry` of `FsType`s plus the builtin table `BUILTIN` (name, `FsTypeFlags`, parameter
+    table) for tmpfs, proc, sysfs, devpts, mqueue, cgroup2, devtmpfs, overlay, f2fs, xfs, fuse,
+    fuseblk. `fuse.<sub>` is the `fuse` type. `REQUIRES_DEV` / `USERNS_MOUNT` mirror Linux's
+    `FS_REQUIRES_DEV` / `FS_USERNS_MOUNT` (userns-mountable: tmpfs, proc, sysfs, devpts, mqueue,
+    cgroup2, overlay, fuse).
+  * `FsContext` methods `set_flag/set_string/set_binary/set_fd_or_path/parse_monolithic`. Each
+    validates against the type's table plus `COMMON` (ro, rw, sync, dirsync, silent, lazytime,
+    mand, security contexts, `source`). Unknown or malformed parameter: EINVAL and a log line
+    `e <fs>: Unknown parameter 'x'` (`w `/`i ` for warnings/info), newline terminated.
+* `vfs::fsctx`: table of contexts behind the fds (`VnodeKind::FsCtx`, one reference per fd copy).
+  `read(2)` returns one log message per call, consumed; ENODATA when empty, EMSGSIZE if the
+  buffer is smaller than the next message.
+* Kernel (`kernel/src/syscall.rs`, "fs_context mount API"): `sys_fsopen/fsconfig/fsmount/fspick`.
+
+## Flow
+
+```
+fsopen(type)          -> fd, phase Config      (may_mount; ENODEV unknown type)
+fsconfig SET_*        -> table check, log      (EBUSY outside Config/Reconfig)
+fsconfig CMD_CREATE   -> phase Created         (EINVAL without source for REQUIRES_DEV types;
+                                                EPERM unless USERNS_MOUNT or host CAP_SYS_ADMIN)
+fsmount(fd, attrs)    -> new fd, phase Mount   (MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/
+                                                STRICTATIME/NODIRATIME; IDMAP and unknown: EINVAL)
+move_mount(fd, "", dfd, path, F_EMPTY_PATH)
+                      -> sys_mount(source, path, type, MS_* attrs, data)
+fspick(dfd, path)     -> fd, phase Reconfig for the mount at exactly `path` (EINVAL otherwise)
+fsconfig RECONFIGURE  -> ro<->rw of that mount (mount namespaces: `mnt::setattr`; ns 0: f2fs
+                         `remount_by_port`, alias mounts `set_flags`); other valid parameters are
+                         logged as accepted-not-applied
+```
+
+`move_mount` with an fsmount fd works in every mount namespace including ns 0 (the open_tree
+clone case keeps its ns-0 ENOSYS). The mount itself is performed at move_mount time by calling
+`sys_mount` with the frozen context rendered as source/type/flags/data string, so the permission
+checks (CAP_SYS_ADMIN over the mount-namespace owner, userns type rules, `fully_visible` for
+proc/sysfs), the per-mount flag enforcement and the per-filesystem dispatch are identical to
+mount(2) by construction. The rendered strings reach `sys_mount` as staged kernel strings:
+`copy_user_str` resolves pointers at or above `KSTAGE_BASE` (no user address) from a table.
+
+## mount(2) and fstab
+
+mount(2) validates the option string with the same `parse_monolithic` for the types whose
+parameter table is complete (`strict_in_mount`: tmpfs, proc, sysfs, devpts, mqueue, cgroup2);
+unknown options are EINVAL as on Linux, with the log lines on the serial console (`[MNT] mount(2)`).
+f2fs/xfs/fuse keep their own parsers (their tables are used by fsconfig only). fstab entries go
+through mount(2) so they are covered.
+
+## Known limits
+
+* A frozen mount is not a real detached mount: a failure inside the filesystem (bad source,
+  mkfs missing) shows at move_mount, not at CMD_CREATE/fsmount; open_tree/mount_setattr/fchdir on
+  an fsmount fd are EINVAL.
+* f2fs/xfs are mountable only where mount(2) can mount them (ns 0); mount namespaces still limit
+  fresh mounts to tmpfs/proc/sysfs/mqueue/cgroup2/devpts.
+* Reconfigure changes ro/rw only.
+* The shipped `/bin/mount` is the in-tree minimal tool (`-o ro|rw|remount` only), not util-linux,
+  so it does not use the new API; util-linux from apk would pick fsopen automatically.
+* The overlay table is present for fsconfig validation; overlay mounting itself is lane-external.
+
+Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`, `fsctx_perm`,
+`fsctx_ns0`; mnttest `newapi_enosys` (error paths); fscore `mountapi::tests`.
