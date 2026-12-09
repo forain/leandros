@@ -169,7 +169,11 @@ impl Serve {
             })(),
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
-                let src = self.walk(host, rel(self.prefix, of), of, false, c, cx)?;
+                let tmpf = self.tmpfile_src(of);
+                let src = match tmpf {
+                    Some(ino) => Node { ino, v: self.iview(host, ino, None, None)? },
+                    None => self.walk(host, rel(self.prefix, of), of, false, c, cx)?,
+                };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, nf, c, cx, true)?;
                 if trailing { return Err(Wr::E(ENOENT)); }
@@ -183,6 +187,11 @@ impl Serve {
                 self.drop_inode(src.ino);
                 let e = e?;
                 self.seed(host, p.ino, &name, &e);
+                if tmpf.is_some() {
+                    // The descriptor now names the file.
+                    let nfull = normalize(nf);
+                    for f in self.files.lock().iter_mut().flatten() { if f.ino == src.ino && f.path == of { f.path = nfull.clone(); } }
+                }
                 Ok(0)
             })(),
             VFS_UNLINK | VFS_RMDIR => (|| {
@@ -382,6 +391,41 @@ impl Serve {
 
     /// `open(O_CREAT)` of a missing name on a filesystem with trait mutations. `Ok(None)` from the
     /// creation (EEXIST without O_EXCL: the name appeared behind our back) re-runs the open.
+    /// `open(dir, O_TMPFILE | O_RDWR/O_WRONLY)`: an unnamed inode (nlink 0) opened for writing. It reads in
+    /// the open-file table as `<dir>/#tmpfile:<ino>`; `linkat` of that descriptor (AT_EMPTY_PATH or
+    /// /proc/self/fd/N) names it (`VFS_LINK` below).
+    pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
+        let flags = arg(msg, 1);
+        let r: Result<i64, Wr> = (|| {
+            if flags & O_ACCMODE_ == 0 { return Err(Wr::E(EINVAL)); }
+            if self.info.features.has(FsFeatures::RDONLY) { return Err(Wr::E(EROFS)); }
+            if !self.fs.trait_mutations() { return Err(Wr::E(EOPNOTSUPP)); }
+            let d = self.walk(host, rel(self.prefix, full), full, true, c, cx)?;
+            if !d.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
+            self.dir_wx(c, &d)?;
+            let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx)?;
+            let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
+            let (fh, _) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
+            let mut path = full.to_vec();
+            while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
+            if path.last() != Some(&b'/') { path.push(b'/'); }
+            path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of };
+            match self.add_file(f) {
+                Some(slot) => Ok(slot as i64),
+                None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
+            }
+        })();
+        match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
+    }
+
+    /// The inode of the open O_TMPFILE descriptor that `p` (`<dir>/#tmpfile:<ino>`) names.
+    fn tmpfile_src(&self, p: &[u8]) -> Option<u64> {
+        let i = p.iter().rposition(|&x| x == b'/')?;
+        let ino: u64 = core::str::from_utf8(p[i + 1..].strip_prefix(b"#tmpfile:")?).ok()?.parse().ok()?;
+        self.files.lock().iter().flatten().any(|f| f.ino == ino && f.path == p).then_some(ino)
+    }
+
     pub(super) fn open_create(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
         let a = |n| arg(msg, n);
         let flags = a(1);

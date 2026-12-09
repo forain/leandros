@@ -9932,7 +9932,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // tmpfile, Python tempfile) then falls back to a named temp file plus
     // rename. Before 2026-11-19 f2fs opened the directory read-write instead,
     // so ostree's linkat(/proc/self/fd/N) failed ENOENT ("Creating repo: linkat").
-    if flags & 0o20200000 == 0o20200000 { return err_reply(-95); }
+    // Since lane memfs2 a directory on a fscore-served mount (memfs) creates it generically (`Serve::open_tmpfile`).
+    if flags & 0o20200000 == 0o20200000 {
+        let d = strip_trailing_slash(&pbuf[..plen]);
+        let served = tmpfs_path(d).is_none() && find_mount_port(d).is_some_and(|p| fscore::serve::get(p).is_some());
+        if !served { return err_reply(-95); }
+    }
     let flags = if flags & O_PATH != 0 {
         flags & !(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_EXCL)
     } else {

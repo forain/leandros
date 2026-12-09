@@ -10170,21 +10170,6 @@ fn do_mount(
         let mp = target_path.ns_bytes();
         if mp == b"/" { return -16; } // EBUSY
         match kpath_is_dir(&target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
-        if memfs_server::enabled() {
-            // `tmpfs.memfs=1`: tmpfs on the fscore traits (servers/memfs), mounted like a FUSE/xfs volume.
-            let data = if data_m.is_null() { Vec::new() } else { match data_m.copy(1024) { Ok(v) => v, Err(e) => return e } };
-            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            let o = match core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts) {
-                Ok(o) => o, Err(e) => return e.neg() as isize,
-            };
-            let uid = match o.uid { Some(v) => match sched::ns::to_k(0, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.euid };
-            let gid = match o.gid { Some(v) => match sched::ns::to_k(1, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.egid };
-            if memfs_server::is_mounted(target_str.trim_end_matches('/')) { return -16; }
-            let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(target_str.trim_end_matches('/')).into_boxed_str());
-            let r = memfs_server::mount(prefix, &o, uid, gid, flags & 1 != 0, flags & 4 != 0);
-            if r == 0 { vfs::set_mount_nosuid(prefix, flags & 2 != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
-            return r;
-        }
         let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
         vfs::mnt::sb_get(sb); // creator's reference, dropped below
         let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
@@ -10840,6 +10825,15 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
     let o = vfs::parse_tmpfs_opts(&data).map_err(|e| e as isize)?;
     let uid = match o.uid { Some(v) => sched::ns::to_k(0, ex.userns, v).ok_or(-22isize)?, None => ex.euid };
     let gid = match o.gid { Some(v) => sched::ns::to_k(1, ex.userns, v).ok_or(-22isize)?, None => ex.egid };
+    if memfs_server::enabled() {
+        // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
+        let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+        let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0);
+        if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
+        return Ok((sb, root));
+    }
     let mode = o.mode.unwrap_or(0o1777);
     let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
@@ -12195,9 +12189,21 @@ fn sys_linkat(
     oldpath_ptr: usize,
     newdirfd: usize,
     newpath_ptr: usize,
-    _flags: usize,
+    flags: usize,
 ) -> isize {
-    let old = match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e };
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
+    // itself (the way an O_TMPFILE descriptor gets its name).
+    let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
+        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => Some(olddirfd as u32 as usize),
+        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
+        _ => None,
+    };
+    let old = match by_fd {
+        Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
+        None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
+    };
     let new = match resolve_at_path(newdirfd, newpath_ptr) { Ok(p) => p, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))

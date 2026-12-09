@@ -37,12 +37,12 @@ const XATTR_COST: u64 = 32;
 const FALLOC_KEEP_SIZE: u32 = 1;
 const FALLOC_PUNCH_HOLE: u32 = 2;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Read the `tmpfs.memfs=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
-        if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(v == "1" || v == "on", Ordering::Relaxed); }
+        if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
 /// True when new tmpfs mounts should be memfs.
@@ -607,12 +607,13 @@ impl InodeOps for MemFs {
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         self.rw()?;
-        check_name(name)?;
+        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
         let mut s = self.st.lock();
-        if s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
+        if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
+        if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
         s.room_inode()?;
         let extra = if let NewNode::Symlink(t) = &n { t.len() as u64 } else { 0 };
-        s.room_ispace(DENT_COST + name.len() as u64 + extra)?;
+        s.room_ispace(if matches!(n, NewNode::Tmpfile) { 0 } else { DENT_COST + name.len() as u64 + extra })?;
         let (fmt, rdev) = match &n {
             NewNode::Reg | NewNode::Tmpfile => (S_IFREG, 0),
             NewNode::Dir => (S_IFDIR, 0),
@@ -945,6 +946,26 @@ fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
 
 /// Mount a fresh memfs at `prefix` (`uid`/`gid` already translated, `o.mode` default 1777).
 pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
+    mount_inner(prefix, o, uid, gid, rdonly, nodev, None)
+}
+
+/// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
+/// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
+/// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
+pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
+    let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
+    let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
+    mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb))
+}
+
+/// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
+/// instance alive (detached) until they close.
+pub fn sb_destroy(sb_root: &[u8]) {
+    let Ok(s) = core::str::from_utf8(sb_root) else { return };
+    unmount(s, false, true);
+}
+
+fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>) -> isize {
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), prefix);
@@ -954,9 +975,15 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
     fscore::serve::register(p, sv.clone());
     port::register_kernel_handler(p, dispatch);
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
-    let (sb, _) = vfs_server::mnt::sb_create("tmpfs", None);
-    vfs_server::mnt::sb_get(sb);
-    let dev = vfs_server::mnt::sb_dev(sb);
+    let (sb, dev) = match outer {
+        // Hidden instance: the caller's superblock entry owns the anonymous device.
+        Some(o) => (0, vfs_server::mnt::sb_dev(o)),
+        None => {
+            let (sb, _) = vfs_server::mnt::sb_create("tmpfs", None);
+            vfs_server::mnt::sb_get(sb);
+            (sb, vfs_server::mnt::sb_dev(sb))
+        }
+    };
     MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb }));
     vfs_server::register_mount_dev(prefix, p, "tmpfs", "tmpfs", dev);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
