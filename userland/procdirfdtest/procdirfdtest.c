@@ -52,7 +52,10 @@ static void o2cases(const char *tag, int pfd, const char *what, const char *rel,
         char n[96]; int fd;
         snprintf(n, sizeof n, "%s_openat2_%s_%s", tag, what, rs[i].n);
         errno = 0; fd = o2(pfd, rel, fl, rs[i].r);
-        T(n, fd >= 0); if (fd >= 0) close(fd);
+        /* Linux: a root fd to proc/sys crosses a mount, so RESOLVE_NO_XDEV gives EXDEV. */
+        if (!strcmp(what, "proc_sys") && (rs[i].r & R_NOXDEV)) { T(n, fd < 0 && errno == EXDEV); }
+        else { T(n, fd >= 0); }
+        if (fd >= 0) close(fd);
     }
 }
 static void fscases(const char *tag, int pfd)
@@ -76,13 +79,20 @@ static void fscases(const char *tag, int pfd)
     T(n, fd >= 0 && fstatfs(fd, &sf) == 0 && (unsigned long)sf.f_type == 0x9fa0);
     if (fd >= 0) close(fd);
 }
+static const char *g_root = "/tmp/pdf/root";
+static int g_disk;
+static char RP[256], RO[256];
 static int body(int newproc)
 {
     char buf[64];
-    mkdir("/tmp/pdf", 0755); mkdir("/tmp/pdf/root", 0755); mkdir("/tmp/pdf/root/proc", 0755);
-    if (mount("tmpfs", "/tmp/pdf/root", "tmpfs", 0, "") < 0) { perror("mount tmpfs"); return 1; }
-    mkdir("/tmp/pdf/root/proc", 0755); mkdir("/tmp/pdf/root/old", 0755);
-    const char *pp = "/tmp/pdf/root/proc";
+    snprintf(RP, sizeof RP, "%s/proc", g_root); snprintf(RO, sizeof RO, "%s/old", g_root);
+    if (!g_disk) {
+        mkdir("/tmp/pdf", 0755); mkdir(g_root, 0755);
+        if (mount("tmpfs", g_root, "tmpfs", 0, "") < 0) { perror("mount tmpfs"); return 1; }
+    }
+    mkdir(RP, 0755); mkdir(RO, 0755);
+    if (g_disk) { struct stat sb; if (stat(RP, &sb) || stat(RO, &sb)) { perror("mkdir on disk"); return 1; } }
+    const char *pp = RP;
     if (newproc) { if (mount("proc", pp, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) { perror("mount proc"); return 1; } }
     else { pp = "/proc"; }
     const char *tag = newproc ? "newproc" : "hostproc";
@@ -114,7 +124,7 @@ static int body(int newproc)
     if (!newproc) return nfail != 0;
     /* root dirfd + pivot_root, then openat(rootfd, "proc/sys") */
     int fd;
-    int rootfd = open("/tmp/pdf/root", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int rootfd = open(g_root, O_PATH | O_DIRECTORY | O_CLOEXEC);
     T("rootfd_open", rootfd >= 0);
     OA(fd, rootfd, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
     T("rootfd_proc_sys_before_pivot", fd >= 0); if (fd >= 0) close(fd);
@@ -122,8 +132,8 @@ static int body(int newproc)
     T("rootfd_proc_self_cgroup", fd >= 0); if (fd >= 0) close(fd);
     int dofd = getenv("PDF_NOBIND") == NULL;
     mount("", "/", "", MS_REC | MS_PRIVATE, NULL);
-    if (dofd) mount("/tmp/pdf/root", "/tmp/pdf/root", "", MS_BIND | MS_REC, NULL);
-    if (syscall(SYS_pivot_root, "/tmp/pdf/root", "/tmp/pdf/root/old") < 0) { perror("pivot_root"); nfail++; }
+    if (dofd) mount(g_root, g_root, "", MS_BIND | MS_REC, NULL);
+    if (syscall(SYS_pivot_root, g_root, RO) < 0) { perror("pivot_root"); nfail++; }
     else {
         chdir("/");
         umount2("/old", MNT_DETACH);
@@ -223,6 +233,19 @@ int main(int argc, char **argv)
             int rc = run_ns(np, pidns);
             check(pidns ? (np ? "run_pidns_newproc" : "run_pidns_hostproc") : (np ? "run_nopidns_newproc" : "run_nopidns_hostproc"), rc == 0);
         }
+    {   /* rootfs on a real disk directory (podman's is on f2fs), bind-mounted on itself, as crun sets it up */
+        char d[128]; snprintf(d, sizeof d, "/var/tmp/pdfroot%d", (int)getpid());
+        if (mkdir(d, 0755) == 0 && chown(d, 1000, 1000) == 0) {
+            g_root = d; g_disk = 1;
+            for (int nb = 0; nb < 2; nb++) {
+                printf("-- disk rootfs pidns=1 newproc=1 %s\n", nb ? "nobind" : "bind");
+                if (nb) setenv("PDF_NOBIND", "1", 1); else unsetenv("PDF_NOBIND");
+                check(nb ? "run_disk_nobind" : "run_disk_bind", run_ns(1, 1) == 0);
+            }
+            unsetenv("PDF_NOBIND");
+            g_disk = 0; g_root = "/tmp/pdf/root";
+        } else printf("SKIP disk rootfs: %s\n", strerror(errno));
+    }
     printf("-- pre-opened host fds\n");
     check("run_pre_hostproc", run_pre(0) == 0);
     check("run_pre_newproc", run_pre(1) == 0);
