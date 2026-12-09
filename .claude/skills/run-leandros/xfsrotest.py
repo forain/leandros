@@ -100,7 +100,7 @@ def main():
         print(f"{'PASS' if good else 'FAIL'} xfsro walktest xfs")
         allpass &= good
         # ... the same matrix on the f2fs root (legacy server), created at run time
-        rc, out = drv("run", "/bin/walktest create /var/walkfix /var/walkfix && /bin/walktest check /var/walkfix rw subdir f2fs", "600", timeout=700)
+        rc, out = drv("run", "mkdir -p /var/walkfix && /bin/walktest create /var/walkfix /var/walkfix && /bin/walktest check /var/walkfix rw subdir f2fs", "600", timeout=700)
         print(out.strip()[-3500:])
         good = "walktest f2fs: PASS" in out
         print(f"{'PASS' if good else 'FAIL'} xfsro walktest f2fs")
