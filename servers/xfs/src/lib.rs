@@ -106,7 +106,11 @@ impl Knobs {
 
     /// Fold in the mount(2) data string (`norecovery`).
     pub fn with_options(mut self, data: &str) -> Knobs {
-        for o in data.split(',') { if o == "norecovery" { self.norecovery = true; } }
+        for o in data.split(',') {
+            if o == "norecovery" { self.norecovery = true; }
+            else if o == "fscore=0" { self.fscore = false; }
+            else if o == "fscore=1" { self.fscore = true; }
+        }
         self
     }
 }

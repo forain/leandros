@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 IMGS = ["xs", "xr", "xsp"]
+WALK = "xw"  # path-walk / ACL / handle fixtures (tests/xfs/walkimg.sh, userland/walktest)
 
 
 def drv(*args, timeout=200, env=None):
@@ -60,6 +61,9 @@ def main():
         if not os.path.exists(f"{src}/{n}.img") or not os.path.isdir(f"{src}/oracle-{n}"):
             print(f"FAIL xfsro: {src}/{n}.img or its oracle directory is missing (tests/xfs/factory.sh makes them)")
             return 1
+    if not os.path.exists(f"{src}/{WALK}.img"):
+        subprocess.run([os.path.join(REPO, "tests", "xfs", "walkimg.sh"), f"{src}/{WALK}.img"], check=True,
+                       env=dict(os.environ, XFS_IMG_DIR=src))
     tmp = os.path.join(REPO, f"xfsro-{rid}")
     os.makedirs(tmp, exist_ok=True)
     ok = False
@@ -69,9 +73,10 @@ def main():
         man = os.path.join(tmp, "manifest.img")
         subprocess.run([sys.executable, os.path.join(REPO, "tests", "xfs", "mkmanifest.py"), man]
                        + [f"{n}={src}/oracle-{n}:{tmp}/{n}.img" for n in IMGS], check=True)
-        before = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS}
+        subprocess.run(["cp", "--sparse=always", f"{src}/{WALK}.img", f"{tmp}/{WALK}.img"], check=True)
+        before = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS + [WALK]}
         extra = []
-        for i, f in enumerate([f"{tmp}/{n}.img" for n in IMGS] + [man]):
+        for i, f in enumerate([f"{tmp}/{n}.img" for n in IMGS + [WALK]] + [man]):
             extra.append(f"-drive if=none,id=xf{i},format=raw,file={f} -device virtio-blk-pci,drive=xf{i},disable-legacy=on")
         env = dict(os.environ)
         env["LEANDROS_QEMU_EXTRA"] = " ".join(extra)
@@ -88,10 +93,30 @@ def main():
             good = f"xfsrotest {n}: PASS" in out
             print(f"{'PASS' if good else 'FAIL'} xfsro guest {n}")
             allpass &= good
+        # lane fswalk: error order matrix, symlinks (abs/rel/loop/`..`), ACL gates, handles on xfs ...
+        rc, out = drv("run", "/bin/walktest xfs", "600", timeout=700)
+        print(out.strip()[-3500:])
+        good = "walktest xfs: PASS" in out
+        print(f"{'PASS' if good else 'FAIL'} xfsro walktest xfs")
+        allpass &= good
+        # ... the same matrix on the f2fs root (legacy server), created at run time
+        rc, out = drv("run", "/bin/walktest create /var/walkfix /var/walkfix && /bin/walktest check /var/walkfix rw subdir f2fs", "600", timeout=700)
+        print(out.strip()[-3500:])
+        good = "walktest f2fs: PASS" in out
+        print(f"{'PASS' if good else 'FAIL'} xfsro walktest f2fs")
+        allpass &= good
+        # stat/open timing: legacy server (mount option fscore=0) vs fscore::serve, f2fs for scale
+        for tag, env in (("legacy", "WALK_MNT_OPTS=fscore=0 "), ("fscore", "")):
+            rc, out = drv("run", f"{env}/bin/walktest xfsbench", "600", timeout=700)
+            for ln in out.splitlines():
+                if "bench" in ln: print(f"BENCH xfs {tag}: {ln.strip()}")
+        rc, out = drv("run", "/bin/walktest bench /var/walkfix 20000", "600", timeout=700)
+        for ln in out.splitlines():
+            if "bench" in ln: print(f"BENCH f2fs: {ln.strip()}")
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
-        after = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS}
-        for n in IMGS:
+        after = {n: sparse_hash(f"{tmp}/{n}.img") for n in IMGS + [WALK]}
+        for n in IMGS + [WALK]:
             same = before[n] == after[n]
             print(f"{'PASS' if same else 'FAIL'} xfsro image {n} unchanged (sha256 {before[n][:16]} -> {after[n][:16]})")
             allpass &= same
