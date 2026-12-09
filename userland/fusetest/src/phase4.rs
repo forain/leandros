@@ -13,7 +13,7 @@ const MB: &[u8] = b"/tmp/fusemnt4b";
 const SZ: u64 = 65536;
 // Node ids.
 const NOKEEP: u64 = 2; const KEEP: u64 = 3; const DIO: u64 = 4; const WB: u64 = 5; const APP: u64 = 6; const SPARSE: u64 = 7;
-const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
+const PERF: u64 = 15; const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
 
 static mut GEN: u8 = 0;
 static mut BINBUF: [u8; 1 << 20] = [0; 1 << 20];
@@ -32,10 +32,10 @@ const SETM: usize = 12; const FSYNCS: usize = 13; const APPOVL: usize = 14; cons
 fn pat(i: u64) -> u8 { (((i * 7 + 13) & 0xff) as u8) ^ unsafe { GEN } }
 fn node_of(name: &[u8]) -> u64 {
     match name { b"nokeep" => NOKEEP, b"keep" => KEEP, b"dio" => DIO, b"wb" => WB, b"app" => APP, b"sparse" => SPARSE,
-                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"big" => BIG, _ => 0 }
+                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"perf" => PERF, b"big" => BIG, _ => 0 }
 }
 unsafe fn size_of(n: u64) -> u64 {
-    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, T0 => 65536, BIG => BIGSZ, _ => 0 }
+    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, T0 => 65536, PERF => 1 << 20, BIG => BIGSZ, _ => 0 }
 }
 fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
 unsafe fn attr4(b: &mut [u8], n: u64) {
@@ -229,14 +229,17 @@ unsafe fn rd_at(fd: i32, off: u64, buf: &mut [u8]) -> isize { syscall4(nr4::PREA
 unsafe fn pat_ok(buf: &[u8], off: u64, xor: u8) -> bool { buf.iter().enumerate().all(|(k, b)| *b == pat(off + k as u64) ^ xor) }
 unsafe fn open_in(mnt: &[u8], name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(pth(&mut p, mnt, name), fl, 0) }
 
-unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
+unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> { mount4x(mnt, wb, mflags, false) }
+/// `legacy`: mount with `fscore=0` (the pre-fscore fuse1 path walker).
+unsafe fn mount4x(mnt: &[u8], wb: bool, mflags: usize, legacy: bool) -> Option<i32> {
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return None; }
     let mut mp = [0u8; 80]; mp[..mnt.len()].copy_from_slice(mnt);
     mkdir(mp.as_ptr(), 0o755);
     let pid = fork();
     if pid == 0 { daemon4(fd, wb); }
-    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other,fscore=0\0";
+    if !legacy { opts[54] = 0; }
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
     let r = mount(b"fuse4fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse4fs\0".as_ptr(), mflags, opts.as_ptr());
     close(fd);
@@ -247,6 +250,28 @@ unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
 pub unsafe fn exec_child_main(argc: i32, argv: *const *const u8) -> Option<i32> {
     if argc >= 2 { let p = *argv.add(1); if *p == b'f' && *p.add(1) == b'4' && *p.add(2) == b'x' { return Some(77); } }
     None
+}
+
+/// fuse1 (legacy path walker) vs fuse2 (fscore) in the same boot: open+read+close and a 1 MiB sequential read.
+unsafe fn perf4() {
+    const MP: &[u8] = b"/tmp/fusemnt4p";
+    for legacy in [true, false] {
+        let Some(pp) = mount4x(MP, false, 2, legacy) else { continue };
+        let mut buf = [0u8; 4096];
+        let t0 = now_ns();
+        for _ in 0..300 { let f = open_in(MP, b"nokeep", O_RDONLY); if f >= 0 { let _ = read(f, buf.as_mut_ptr(), 4096); close(f); } }
+        let t1 = now_ns();
+        static mut MB1: [u8; 65536] = [0; 65536];
+        let mut tot = 0isize;
+        let t2 = now_ns();
+        for _ in 0..8 { let f = open_in(MP, b"perf", O_RDONLY); if f >= 0 { loop { let n = read(f, MB1.as_mut_ptr(), 65536); if n <= 0 { break; } tot += n; } close(f); } }
+        let t3 = now_ns();
+        say(if legacy { b"  perf fuse1(fscore=0):" } else { b"  perf fuse2(fscore):   " });
+        say(b" open+read+close ns/op="); num((t1 - t0) / 300);
+        say(b" 1MiB seq read us="); num((t3 - t2) / 8000); say(b" bytes="); num(tot as i64); say(b"\n");
+        kill_child(pp);
+        umount2(b"/tmp/fusemnt4p\0".as_ptr(), 0);
+    }
 }
 
 pub unsafe fn phase4() {
@@ -458,5 +483,6 @@ pub unsafe fn phase4() {
       verdict(b"fuse4_writeback_big_file_no_enomem", ok && r == 0); }
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
+    perf4();
     let _ = syscall3;
 }
