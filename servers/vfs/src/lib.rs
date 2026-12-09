@@ -18148,6 +18148,8 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         if !tbl.fds.used(fd) { return err_reply(-9); }
         match tbl.fds[fd].kind {
             VnodeKind::NsFd { .. } => { is_ns = true; None }
+            // /proc and its pseudo-directories (data = the directory's own path).
+            VnodeKind::RamFile { data, is_dir: true, .. } if data == &b"/proc"[..] || data.starts_with(b"/proc/") => { is_proc = true; None }
             VnodeKind::MountedFile { port, .. } => Some(port),
             VnodeKind::TmpFile { idx, .. } => { tmp_idx = Some(idx); None }
             VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => { is_cg = true; None }
