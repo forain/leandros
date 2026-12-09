@@ -570,9 +570,8 @@ unsafe fn test_symlink_read(root: &[u8], rel_name: &[u8], abs_name: &[u8]) -> bo
 
 /// A tmpfs symlink whose absolute body names a path on another mount (f2fs at
 /// /home) resolves across the boundary — the VFS re-dispatches the resolved
-/// path. LIMITATION: the reverse is unsupported. An f2fs symlink out to /tmp
-/// resolves within the f2fs volume (its body does not strip to the volume) and
-/// so ENOENTs; f2fs has no re-dispatch hook, so it is deliberately not tested.
+/// path. The reverse (an f2fs link out of the volume) is covered by
+/// `test_f2fs_abs_symlink_escape`.
 unsafe fn test_symlink_cross_mount(name: &[u8]) -> bool {
     let target = b"/home/.vfstest/xsl_xtgt\0".as_ptr();
     let link   = b"/tmp/xsl_xlink\0".as_ptr();
@@ -898,6 +897,188 @@ unsafe fn diskstats_wsectors() -> u64 {
     tot
 }
 
+
+// ── absolute / escaping symlinks on a non-root f2fs mount ────────────────────
+//
+// /home is its own f2fs volume. A symlink there whose body is absolute, or a
+// relative one that climbs above the volume root, must continue in the task's
+// namespace (the VFS restarts lookup from the process root and crosses mounts),
+// not be re-rooted at the volume root.
+#[cfg(target_arch = "aarch64")] const O_NOFOLLOW_X: i32 = 0o100000;
+#[cfg(target_arch = "x86_64")]  const O_NOFOLLOW_X: i32 = 0o400000;
+const AT_SYMLINK_NOFOLLOW_X: usize = 0x100;
+
+unsafe fn xstat_mode(path: *const u8, nofollow: bool) -> i32 {
+    let mut buf = [0u8; STAT_SIZE];
+    let fl = if nofollow { AT_SYMLINK_NOFOLLOW_X } else { 0 };
+    let r = syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, path as usize, buf.as_mut_ptr() as usize, fl);
+    if r < 0 { set_errno(-r as i32); return -1; }
+    core::ptr::read_unaligned(buf.as_ptr().add(STAT_MODE_OFF) as *const u32) as i32
+}
+
+unsafe fn reads_some(path: *const u8) -> bool {
+    let fd = open(path, O_RDONLY, 0);
+    if fd < 0 { return false; }
+    let mut b = [0u8; 16];
+    let n = read(fd, b.as_mut_ptr(), 16);
+    close(fd);
+    n > 0
+}
+
+/// open(O_DIRECTORY) + getdents64: does the listing contain `want` (no NUL)?
+unsafe fn dir_lists(path: *const u8, want: &[u8]) -> bool {
+    let fd = open(path, O_DIRECTORY_X, 0);
+    if fd < 0 { return false; }
+    let buf = BUF_B.as_mut_ptr();
+    let mut found = false;
+    loop {
+        let r = syscall3(SYS_GETDENTS64, fd as usize, buf as usize, 4096);
+        if r <= 0 { break; }
+        let mut o = 0usize;
+        while o < r as usize {
+            let reclen = *(buf.add(o + 16) as *const u16) as usize;
+            let nm = buf.add(o + 19);
+            let mut l = 0; while *nm.add(l) != 0 { l += 1; }
+            if core::slice::from_raw_parts(nm, l) == want { found = true; }
+            o += reclen;
+        }
+    }
+    close(fd);
+    found
+}
+
+unsafe fn chk(n: u8, c: bool) -> bool {
+    if !c { let e = get_errno(); let b = [b'x', b's', b'_', b's', b't', b'e', b'p', b'0' + n / 10, b'0' + n % 10, b' ', b'e', b'=', b'0' + ((e / 100) % 10) as u8, b'0' + ((e / 10) % 10) as u8, b'0' + (e % 10) as u8, b'\n']; write(STDOUT_FILENO, b.as_ptr(), 16); }
+    c
+}
+
+/// Regression (f2fsabssym): a link on the pivoted ROOT volume (its mount prefix
+/// is the stale pre-pivot "/mnt") into a VFS-served tree must still redirect
+/// from the task's own "/", not from a phantom "/mnt" view.
+unsafe fn test_root_link_to_vfs_tree(name: &[u8]) -> bool {
+    unlink(b"/vfstest_rl_run\0".as_ptr());
+    let mut r = raw_symlink(b"/run\0".as_ptr(), b"/vfstest_rl_run\0".as_ptr()) == 0;
+    let m = xstat_mode(b"/vfstest_rl_run\0".as_ptr(), false);
+    r &= chk(1, m >= 0 && (m & 0o170000) == 0o040000);
+    let m = xstat_mode(b"/vfstest_rl_run/.\0".as_ptr(), false);
+    r &= chk(2, m >= 0 && (m & 0o170000) == 0o040000);
+    let m = xstat_mode(b"/var/run\0".as_ptr(), false);
+    r &= chk(3, m >= 0 && (m & 0o170000) == 0o040000);
+    unlink(b"/vfstest_rl_run\0".as_ptr());
+    report(name, r)
+}
+
+unsafe fn test_f2fs_abs_symlink_escape(name: &[u8]) -> bool {
+    for l in [&b"/home/.vfstest/xs_af\0"[..], b"/home/.vfstest/xs_ad\0", b"/home/.vfstest/xs_rf\0",
+              b"/home/.vfstest/xs_rd\0", b"/home/.vfstest/xs_la\0", b"/home/.vfstest/xs_lb\0",
+              b"/home/.vfstest/xs_lc\0", b"/tmp/xs_ld\0"] {
+        unlink(l.as_ptr());
+    }
+    let mut ok = true;
+    ok &= raw_symlink(b"/etc/passwd\0".as_ptr(), b"/home/.vfstest/xs_af\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/etc\0".as_ptr(), b"/home/.vfstest/xs_ad\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"../../etc/passwd\0".as_ptr(), b"/home/.vfstest/xs_rf\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"../../etc\0".as_ptr(), b"/home/.vfstest/xs_rd\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/home/.vfstest/xs_lb\0".as_ptr(), b"/home/.vfstest/xs_la\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/home/.vfstest/xs_la\0".as_ptr(), b"/home/.vfstest/xs_lb\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/tmp/xs_ld\0".as_ptr(), b"/home/.vfstest/xs_lc\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/home/.vfstest/xs_lc\0".as_ptr(), b"/tmp/xs_ld\0".as_ptr()) == 0;
+    if !ok { return report(name, false); }
+
+    let mut r = true;
+    for (f, dd) in [(&b"/home/.vfstest/xs_af\0"[..], &b"/home/.vfstest/xs_ad\0"[..]),
+                    (b"/home/.vfstest/xs_rf\0", b"/home/.vfstest/xs_rd\0")] {
+        // final component
+        let m = xstat_mode(f.as_ptr(), false);
+        r &= chk(1, m >= 0 && (m & 0o170000) == 0o100000);
+        r &= chk(2, reads_some(f.as_ptr()));
+        // lstat sees the link itself; O_NOFOLLOW on the final link is ELOOP
+        let lm = xstat_mode(f.as_ptr(), true);
+        r &= chk(3, lm >= 0 && (lm & 0o170000) == 0o120000);
+        let fd = open(f.as_ptr(), O_RDONLY | O_NOFOLLOW_X, 0);
+        if fd >= 0 { close(fd); r = false; } else { r &= chk(4, get_errno() == 40); }
+        // directory component + as a directory
+        let mut pb = [0u8; 96];
+        let n = dd.len() - 1;
+        pb[..n].copy_from_slice(&dd[..n]);
+        let suf = b"/passwd\0";
+        pb[n..n + suf.len()].copy_from_slice(suf);
+        let m = xstat_mode(pb.as_ptr(), false);
+        r &= chk(5, m >= 0 && (m & 0o170000) == 0o100000);
+        r &= chk(6, reads_some(pb.as_ptr()));
+        let fd = open(pb.as_ptr(), O_RDONLY | O_NOFOLLOW_X, 0); // final is a plain file
+        if fd < 0 { r = false; } else { close(fd); }
+        let m = xstat_mode(dd.as_ptr(), false);
+        r &= chk(7, m >= 0 && (m & 0o170000) == 0o040000);
+        r &= chk(8, dir_lists(dd.as_ptr(), b"passwd"));
+        let lm = xstat_mode(dd.as_ptr(), true);
+        r &= chk(9, lm >= 0 && (lm & 0o170000) == 0o120000);
+    }
+    // loops: f2fs<->f2fs and f2fs<->tmpfs must end in ELOOP
+    for lp in [&b"/home/.vfstest/xs_la\0"[..], b"/home/.vfstest/xs_lc\0"] {
+        let fd = open(lp.as_ptr(), O_RDONLY, 0);
+        if fd >= 0 { close(fd); r = false; } else { r &= chk(10, get_errno() == 40); }
+        r &= chk(11, xstat_mode(lp.as_ptr(), false) < 0 && get_errno() == 40);
+    }
+    for l in [&b"/home/.vfstest/xs_af\0"[..], b"/home/.vfstest/xs_ad\0", b"/home/.vfstest/xs_rf\0",
+              b"/home/.vfstest/xs_rd\0", b"/home/.vfstest/xs_la\0", b"/home/.vfstest/xs_lb\0",
+              b"/home/.vfstest/xs_lc\0", b"/tmp/xs_ld\0"] {
+        unlink(l.as_ptr());
+    }
+    report(name, r)
+}
+
+/// Absolute symlinks inside a chroot whose root lies on the f2fs volume stay in
+/// the chroot: (a) jail a directory below the volume root, (b) jail the mount
+/// root itself (/home). Runs in a forked child (chroot is irreversible).
+unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
+    unlink(b"/home/.vfstest/xj/in\0".as_ptr());
+    unlink(b"/home/.vfstest/xj/out\0".as_ptr());
+    unlink(b"/home/.vfstest/xj/tgt\0".as_ptr());
+    rmdir(b"/home/.vfstest/xj\0".as_ptr());
+    unlink(b"/home/.vfstest/xh_in\0".as_ptr());
+    unlink(b"/home/.vfstest/xh_tgt\0".as_ptr());
+    let mut ok = true;
+    ok &= mkdir(b"/home/.vfstest/xj\0".as_ptr(), 0o755) == 0;
+    let w = |p: &[u8]| { let fd = open(p.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+        if fd < 0 { false } else { let n = write(fd, b"data\n".as_ptr(), 5); close(fd); n == 5 } };
+    ok &= w(b"/home/.vfstest/xj/tgt\0");
+    ok &= w(b"/home/.vfstest/xh_tgt\0");
+    ok &= raw_symlink(b"/tgt\0".as_ptr(), b"/home/.vfstest/xj/in\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/etc/passwd\0".as_ptr(), b"/home/.vfstest/xj/out\0".as_ptr()) == 0;
+    ok &= raw_symlink(b"/.vfstest/xh_tgt\0".as_ptr(), b"/home/.vfstest/xh_in\0".as_ptr()) == 0;
+    if !ok { return report(name, false); }
+
+    let pid = fork();
+    if pid == 0 {
+        if raw_chroot(b"/home/.vfstest/xj\0".as_ptr()) != 0 { exit(1); }
+        if !reads_some(b"/in\0".as_ptr()) { exit(2); }          // re-anchored in the jail
+        let fd = open(b"/out\0".as_ptr(), O_RDONLY, 0);          // /etc/passwd is not in the jail
+        if fd >= 0 { exit(3); }
+        if get_errno() != 2 { exit(4); }
+        exit(0);
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    let a = st == 0;
+    let pid = fork();
+    if pid == 0 {
+        if raw_chroot(b"/home\0".as_ptr()) != 0 { exit(1); }
+        if !reads_some(b"/.vfstest/xh_in\0".as_ptr()) { exit(2); }
+        exit(0);
+    }
+    let mut st2: i32 = -1;
+    wait4(pid, &mut st2 as *mut i32, 0, core::ptr::null_mut());
+    let b = st2 == 0;
+    unlink(b"/home/.vfstest/xj/in\0".as_ptr());
+    unlink(b"/home/.vfstest/xj/out\0".as_ptr());
+    unlink(b"/home/.vfstest/xj/tgt\0".as_ptr());
+    rmdir(b"/home/.vfstest/xj\0".as_ptr());
+    unlink(b"/home/.vfstest/xh_in\0".as_ptr());
+    unlink(b"/home/.vfstest/xh_tgt\0".as_ptr());
+    report(name, a && b)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
     let mut failures = 0;
@@ -924,6 +1105,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_access_real_vs_effective(b"/tmp", b"access_real_vs_effective_tmpfs\0") { failures += 1; }
     if !test_access_real_vs_effective(b"/home/.vfstest", b"access_real_vs_effective_f2fs\0") { failures += 1; }
     if !test_chroot_confines_symlink_resolution() { failures += 1; }
+    if !test_f2fs_abs_symlink_escape(b"f2fs_abs_symlink_escape\0") { failures += 1; }
+    if !test_root_link_to_vfs_tree(b"root_link_to_vfs_tree\0") { failures += 1; }
+    if !test_f2fs_chroot_abs_symlink(b"f2fs_chroot_abs_symlink\0") { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends
     // through the mount proxy wrote from offset 0), the tmpfs pair is the
