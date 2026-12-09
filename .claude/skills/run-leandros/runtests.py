@@ -298,7 +298,7 @@ SYSTREE_CHECK = (
     "t drm_subsystem_target 'test \"$(basename $(readlink /sys/dev/char/226:0/device/subsystem))\" != \"\"'; "
     "t lstat_kinds 'test -L /sys/class/drm/card0 && test -d /sys/class/drm && test -f /sys/class/drm/card0/uevent && ! test -L /sys/class/drm/card0/uevent'; "
     "t readdir_link_kind 'ls -F /sys/class/drm | grep -q ^card0@'; "
-    "t readdir_dir_kind 'ls -F /sys/dev/char/226:0/device | grep -q ^drm/'; "
+    "t readdir_dir_kind 'ls -F $(realpath /sys/dev/char/226:0/device) | grep -q ^drm/'; "
     "t inode_stable 'a=$(stat -c %i /sys/class/drm/card0/uevent) && b=$(stat -c %i /sys/dev/char/226:0/uevent) && test \"$a\" = \"$b\" && test \"$(stat -c %i /sys/class/drm/card0/uevent)\" = \"$a\"'; "
     "t read_offsets 'test \"$(dd if=/sys/class/drm/card0/uevent bs=1 skip=3 count=5 2>/dev/null)\" = \"$(head -c 8 /sys/class/drm/card0/uevent | tail -c 5)\"'; "
     "t ro_writes '! (echo x > /sys/class/drm/card0/uevent)'; "
