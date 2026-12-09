@@ -8,12 +8,12 @@
 //! it, so the flush of one inode can never wedge for good.
 use super::*;
 use alloc::collections::BTreeSet;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use fscore::filemap::{self, Fm, Mappings, PageStore, Run, PG};
 use fscore::kstore::KSTORE;
 use crate::proto::{F_AUTO_INVAL_DATA, F_WRITEBACK_CACHE, LSEEK, SETATTR_MTIME_CTIME};
 
-const WRITE_CACHE: u32 = 1; // FUSE_WRITE_CACHE in write_flags
+pub(super) const WRITE_CACHE: u32 = 1; // FUSE_WRITE_CACHE in write_flags
 /// A writeback WRITE the daemon does not answer within this long fails (EIO) and the page is dropped.
 const WB_DEADLINE_NS: u64 = 30_000_000_000;
 const STORE_MAX_PAGES: u64 = 256;
@@ -34,12 +34,15 @@ pub struct Pc {
     /// O_APPEND gate (inodes with an append in flight).
     pub busy: Mutex<BTreeSet<u64>>,
     pub no_lseek: core::sync::atomic::AtomicBool,
+    /// A writeback WRITE timed out when the connection had taken this many replies (`u64::MAX` = no stall):
+    /// later writeback fails at once until the daemon answers something.
+    pub wb_stall: AtomicU64,
 }
 impl Pc {
     pub fn new() -> Pc {
         Pc { maps: Mappings::new(), port: AtomicU32::new(0), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
              local: Mutex::new(BTreeMap::new()), seen: Mutex::new(BTreeMap::new()), selfw: Mutex::new(BTreeSet::new()),
-             busy: Mutex::new(BTreeSet::new()), no_lseek: core::sync::atomic::AtomicBool::new(false) }
+             busy: Mutex::new(BTreeSet::new()), no_lseek: core::sync::atomic::AtomicBool::new(false), wb_stall: AtomicU64::new(u64::MAX) }
     }
 }
 
@@ -70,6 +73,12 @@ impl AddressSpaceOps for FuseAs<'_> {
     }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         let (fh, cr) = self.fs.writer_of(ino).ok_or(EIO)?;
+        let rn = self.fs.tr.replies();
+        let stall = self.fs.pc.wb_stall.load(Relaxed);
+        if stall != u64::MAX {
+            if stall == rn { return Err(EIO); }
+            self.fs.pc.wb_stall.store(u64::MAX, Relaxed);
+        }
         let mut i = 0usize;
         while i < pages.len() {
             let mut data: Vec<u8> = Vec::new();
@@ -81,7 +90,12 @@ impl AddressSpaceOps for FuseAs<'_> {
                 j += 1;
                 if (pages[j - 1].len as usize) < PG { break; }
             }
-            let w = self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, sched::monotonic_ns() + WB_DEADLINE_NS)?;
+            let w = match self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, sched::monotonic_ns() + WB_DEADLINE_NS) {
+                Ok(w) => w,
+                // A signal never loses data: the pages stay dirty and the flush is retried.
+                Err(e) if e == Errno(4) => return Err(EAGAIN),
+                Err(e) => { if e == Errno(110) { self.fs.pc.wb_stall.store(rn, Relaxed); } return Err(e); }
+            };
             if w != data.len() { return Err(EIO); }
             i = j;
         }
@@ -91,8 +105,8 @@ impl AddressSpaceOps for FuseAs<'_> {
 }
 
 /// Held while an `O_APPEND` write of one inode is in flight.
-struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
-impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); } }
+pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
+impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); sched::wake_poll(); } }
 
 impl FuseFs {
     pub fn set_port(&self, p: u32) { self.pc.port.store(p, Relaxed); }
@@ -130,6 +144,14 @@ impl FuseFs {
         let sv = self.serve().ok_or(EIO)?;
         sv.iview(&vfs_server::FSCORE_HOST, ino.0, None, None).map(|v| v.attr.size)
     }
+    /// The size without asking the daemon (a notify runs inside the daemon's own write(): a GETATTR
+    /// would wait for the very thread that is writing): overlay, page cache, then cached attributes.
+    fn peek_size(&self, ino: Ino, key: u64) -> Option<u64> {
+        let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
+        if local.is_some() { return local; }
+        if let Some(s) = KSTORE.file_size(key) { return Some(s); }
+        self.serve().and_then(|sv| sv.iview_peek(&vfs_server::FSCORE_HOST, ino.0)).map(|a| a.size)
+    }
     /// Apply the writeback-cache overlay to attributes read from the daemon.
     pub(super) fn overlay(&self, ino: u64, a: &mut Attr) {
         if let Some(l) = self.pc.local.lock().get(&ino) { a.size = l.size; a.mtime_ns = l.mtime_ns; a.ctime_ns = l.mtime_ns; }
@@ -144,20 +166,19 @@ impl FuseFs {
             self.drop_clean_pages(ino);
         }
     }
-    /// Drop every cached page of `ino` unless some are dirty (a notify must never wait on the daemon).
+    /// Drop the clean cached pages of `ino` (dirty ones stay) (a notify must never wait on the daemon).
     pub(super) fn drop_clean_pages(&self, ino: Ino) {
         let Some(sb) = self.pc_sb() else { return };
         let Some(key) = fscore::fast::key_of(sb, ino.0) else { return };
-        if KSTORE.dirty_in(key, key) == 0 { KSTORE.invalidate_range(key, 0, u64::MAX / PG as u64); }
+        KSTORE.invalidate_clean_range(key, 0, u64::MAX / PG as u64);
     }
     pub(super) fn pc_invalidate(&self, ino: Ino, off: u64, len: u64) {
         if off >= 1 << 62 { self.pc.seen.lock().remove(&ino.0); return; } // attributes only
         let Some(sb) = self.pc_sb() else { return };
         let Some(key) = fscore::fast::key_of(sb, ino.0) else { return };
         self.pc.seen.lock().remove(&ino.0);
-        if KSTORE.dirty_in(key, key) != 0 { return; }
         let last = if len == 0 { u64::MAX / PG as u64 } else { off.saturating_add(len - 1) / PG as u64 };
-        KSTORE.invalidate_range(key, off / PG as u64, last);
+        KSTORE.invalidate_clean_range(key, off / PG as u64, last);
     }
 
     /// Write the dirty pages of `ino` back (WRITE with FUSE_WRITE_CACHE), report the errors recorded
@@ -214,11 +235,17 @@ impl FuseFs {
     }
     /// The file's data changed under the cache (fallocate hole, remote truncate): flush, then drop it all.
     pub(super) fn pc_drop_all(&self, ino: Ino) {
-        let _ = self.flush_inode(ino, None);
-        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Through, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
         self.pc.seen.lock().remove(&ino.0);
+        let cached = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).map_or(false, |k| self.pc.keys.lock().contains(&k));
+        if !cached { return; }
+        let _ = self.flush_inode(ino, None);
+        // Back: a dirty page a racing writer made meanwhile is written, not dropped.
+        let pol = if self.wb_on() { WritePolicy::Back } else { WritePolicy::Through };
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, pol, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
     }
     pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
+        // The overlay must not keep a size the truncate just made stale.
+        if let Some(l) = self.pc.local.lock().get_mut(&ino.0) { l.size = size; }
         self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Through, |fm, _| filemap::truncate(fm, ino, size));
     }
 
@@ -242,6 +269,13 @@ impl FuseFs {
         if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
         let back = self.wb_on();
         let policy = if back { WritePolicy::Back } else { WritePolicy::Through };
+        if back {
+            // balance_dirty never writes back the inode being written (nobody else does either: FUSE has
+            // no flusher), so a single big file would fill the cache with dirty pages: throttle it here.
+            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
+                if KSTORE.dirty_in(key, key) + len / PG + 2 > KSTORE.dirty_limit() { let _ = self.flush_inode(ino, None); }
+            }
+        }
         let r = self.with_fm(ino, fh, Self::cr(cx), policy, |fm, key| {
             if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
             filemap::write(fm, ino, cx, size, off, src, len)
@@ -250,7 +284,11 @@ impl FuseFs {
         let n = r as u64;
         let end = size.max(off + n);
         if back {
-            self.pc.local.lock().insert(ino.0, Local { size: end, mtime_ns: sched::realtime_ns() as i64 });
+            let ks = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).and_then(|k| KSTORE.file_size(k)).unwrap_or(0);
+            let mut l = self.pc.local.lock();
+            let e = l.entry(ino.0).or_insert(Local { size: 0, mtime_ns: 0 });
+            e.size = e.size.max(ks).max(end);
+            e.mtime_ns = sched::realtime_ns() as i64;
         } else {
             self.pc.selfw.lock().insert(ino.0);
             if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) { KSTORE.note_size(key, end); }
@@ -258,7 +296,7 @@ impl FuseFs {
         Some(Ok(n as usize))
     }
 
-    fn gate(&self, ino: Ino) -> R<AppendGate<'_>> {
+    pub(super) fn gate(&self, ino: Ino) -> R<AppendGate<'_>> {
         loop {
             if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
             if self.tr.dead() { return Err(ENOTCONN); }
@@ -315,7 +353,7 @@ impl FuseFs {
         let ino = Ino(id);
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)) else { return };
         if self.st.lock().nodes.get(&id).map(|n| n.kind) != Some(S_IFREG) { return; }
-        let size = match self.cur_size(ino) { Ok(s) => s, Err(_) => return };
+        let Some(size) = self.peek_size(ino, key) else { return };
         if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
         let end = (off + sz as u64).min(size);
         if end <= off { return; }
@@ -345,7 +383,8 @@ impl FuseFs {
         let (nu, id, off, sz) = (u64_at(p, 0), u64_at(p, 8), u64_at(p, 16), u32_at(p, 24) as u64);
         if !self.st.lock().nodes.contains_key(&id) { return; }
         let mut out: Vec<u8> = Vec::new();
-        if let (Some(key), Ok(size)) = (self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)), self.cur_size(Ino(id))) {
+        let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
+        if let (Some(key), Some(size)) = (key, key.and_then(|k| self.peek_size(Ino(id), k))) {
             let end = off.saturating_add(sz.min(self.max_io() as u64)).min(size);
             let mut pos = off;
             while pos < end {

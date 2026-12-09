@@ -267,7 +267,7 @@ impl FuseFs {
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, wflags);
         let u = self.tr.push(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
-        let r = self.tr.wait_until(u, cr, deadline).map_err(eno)?;
+        let r = if wflags & cache::WRITE_CACHE != 0 { self.tr.wait_uninterruptible(u, cr, deadline) } else { self.tr.wait_until(u, cr, deadline) }.map_err(eno)?;
         let w = u32_at(&r, 0) as usize;
         if r.len() < 8 || w > data.len() { return Err(EIO); }
         Ok(w)
@@ -546,6 +546,8 @@ impl FuseFs {
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
         self.known(ino)?;
         let isdir = dir || self.is_dir(ino);
+        // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
+        if !isdir && flags & O_TRUNC != 0 { let _ = self.flush_inode(ino, None); }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
@@ -687,7 +689,9 @@ impl FileOps for FuseFs {
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if self.cfg.rdonly { return Err(EROFS); }
-        let size = self.cur_size(ino).unwrap_or(0);
+        // Extending writers of a writeback-cache file serialise like i_rwsem (size read + write are one step).
+        let _g = if self.wb_on() { Some(self.gate(ino)?) } else { None };
+        let size = self.cur_size(ino)?;
         self.write_at(ino, fh, off, src, len, cx, size)
     }
 }
@@ -714,7 +718,7 @@ impl FuseFs {
         }
         if done > 0 {
             if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
-                fscore::kstore::KSTORE.invalidate_range(key, start / 4096, (start + done as u64 - 1) / 4096);
+                fscore::kstore::KSTORE.invalidate_clean_range(key, start / 4096, (start + done as u64 - 1) / 4096);
             }
             self.pc.selfw.lock().insert(ino.0);
         }

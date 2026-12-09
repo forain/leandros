@@ -5,15 +5,15 @@
 use super::*;
 use leandros_libc::syscall::syscall3;
 
-#[cfg(target_arch = "x86_64")] mod nr4 { pub const FSYNC: usize = 74; pub const FALLOCATE: usize = 285; pub const FSTAT: usize = 5; pub const PREAD64: usize = 17; }
-#[cfg(target_arch = "aarch64")] mod nr4 { pub const FSYNC: usize = 82; pub const FALLOCATE: usize = 47; pub const FSTAT: usize = 80; pub const PREAD64: usize = 67; }
+#[cfg(target_arch = "x86_64")] mod nr4 { pub const GETPID: usize = 39; pub const PWRITE64: usize = 18; pub const FSYNC: usize = 74; pub const FALLOCATE: usize = 285; pub const FSTAT: usize = 5; pub const PREAD64: usize = 17; }
+#[cfg(target_arch = "aarch64")] mod nr4 { pub const GETPID: usize = 172; pub const PWRITE64: usize = 68; pub const FSYNC: usize = 82; pub const FALLOCATE: usize = 47; pub const FSTAT: usize = 80; pub const PREAD64: usize = 67; }
 
 const MA: &[u8] = b"/tmp/fusemnt4a";
 const MB: &[u8] = b"/tmp/fusemnt4b";
 const SZ: u64 = 65536;
 // Node ids.
 const NOKEEP: u64 = 2; const KEEP: u64 = 3; const DIO: u64 = 4; const WB: u64 = 5; const APP: u64 = 6; const SPARSE: u64 = 7;
-const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
+const T0: u64 = 13; const BIG: u64 = 14; const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
 
 static mut GEN: u8 = 0;
 static mut BINBUF: [u8; 1 << 20] = [0; 1 << 20];
@@ -21,6 +21,7 @@ static mut BINLEN: usize = 0;
 static mut WBBUF: [u8; 65536] = [0; 65536];
 static mut APPBUF: [u8; 65536] = [0; 65536];
 static mut WBSZ: u64 = 0;
+static mut BIGSZ: u64 = 0;
 static mut APPSZ: u64 = 0;
 static mut PUNCH: (u64, u64) = (0, 0);
 static mut D4: [u32; 24] = [0; 24];
@@ -31,19 +32,19 @@ const SETM: usize = 12; const FSYNCS: usize = 13; const APPOVL: usize = 14; cons
 fn pat(i: u64) -> u8 { (((i * 7 + 13) & 0xff) as u8) ^ unsafe { GEN } }
 fn node_of(name: &[u8]) -> u64 {
     match name { b"nokeep" => NOKEEP, b"keep" => KEEP, b"dio" => DIO, b"wb" => WB, b"app" => APP, b"sparse" => SPARSE,
-                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, _ => 0 }
+                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, b"t0" => T0, b"big" => BIG, _ => 0 }
 }
 unsafe fn size_of(n: u64) -> u64 {
-    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, _ => 0 }
+    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, T0 => 65536, BIG => BIGSZ, _ => 0 }
 }
-fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN => 0o100755, WB | APP | CTL => 0o100666, _ => 0o100644 } }
+fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN => 0o100755, WB | APP | CTL | BIG => 0o100666, _ => 0o100644 } }
 unsafe fn attr4(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 8, size_of(n)); p64(b, 16, (size_of(n) + 511) / 512);
     p32(b, 60, mode_of(n)); p32(b, 64, if n == 1 { 2 } else { 1 }); p32(b, 80, 4096);
 }
 unsafe fn ent4(b: &mut [u8], n: u64) {
     for x in b[..128].iter_mut() { *x = 0; }
-    p64(b, 0, n); p64(b, 16, 1000); p64(b, 24, if n == STATS || n == CTL { 0 } else { 1000 });
+    p64(b, 0, n); p64(b, 16, 1000); p64(b, 24, if n == STATS || n == CTL || n == T0 { 0 } else { 1000 });
     attr4(&mut b[40..], n);
 }
 unsafe fn open_flags4(n: u64) -> u32 { match n { KEEP | FA => 2, DIO | STATS | CTL => 1, _ => 0 } }
@@ -136,10 +137,10 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
                 let t = node_of(nm);
                 if node != 1 || t == 0 { err = -2; } else { ent4(&mut out[16..], t); blen = 128; }
             }
-            3 => { p64(&mut out[16..], 0, if node == STATS || node == CTL { 0 } else { 1000 }); attr4(&mut out[32..], node); blen = 16 + 88; }
+            3 => { p64(&mut out[16..], 0, if node == STATS || node == CTL || node == T0 { 0 } else { 1000 }); attr4(&mut out[32..], node); blen = 16 + 88; }
             4 => {
                 let valid = u32at(body, 0);
-                if valid & 8 != 0 { let s = u64at(body, 16); if node == WB { WBSZ = s; } if node == APP { APPSZ = s; } }
+                if valid & 8 != 0 { let s = u64at(body, 16); if node == BIG { BIGSZ = s; } if node == WB { WBSZ = s; } if node == APP { APPSZ = s; } }
                 if valid & 32 != 0 { D4[SETM] += 1; }
                 p64(&mut out[16..], 0, 1000); attr4(&mut out[32..], node); blen = 16 + 88;
             }
@@ -161,7 +162,7 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
             16 => {
                 let (off, sz, wf) = (u64at(body, 8), u32at(body, 16) as usize, u32at(body, 20));
                 let data = &body[40..40 + sz];
-                if node == CTL { ctl(fd, data); } else {
+                if node == CTL { ctl(fd, data); } else if node == BIG { if off + sz as u64 > BIGSZ { BIGSZ = off + sz as u64; } } else {
                     D4[WRITES] += 1; D4[WUID] = uid; if wf & 1 != 0 { D4[WCACHE] += 1; }
                     let (buf, sizep): (&mut [u8], &mut u64) = if node == WB { (&mut WBBUF[..], &mut WBSZ) } else { (&mut APPBUF[..], &mut APPSZ) };
                     if node == APP && off < *sizep && !wb { D4[APPOVL] += 1; }
@@ -340,6 +341,14 @@ pub unsafe fn phase4() {
     verdict(b"fuse4_inval_inode_data_range", ok && s0 && fresh);
     close(f);
 
+    // notify STORE from a single-threaded daemon, attributes never cached (attr_timeout=0): the STORE must
+    // not ask the daemon for attributes from inside the daemon's own write() (deadlock).
+    { let f = open_in(MA, b"t0", O_RDONLY);
+      let ok = ctl4(MA, b"S 13 0 4096");
+      let ok2 = ctl4(MA, b"R 13 0 4096");
+      verdict(b"fuse4_notify_store_retrieve_attr_timeout0_no_hang", f >= 0 && ok && ok2);
+      if f >= 0 { close(f); } }
+
     // LSEEK: SEEK_DATA / SEEK_HOLE reach the daemon; ENXIO past the last data; a daemon without LSEEK answers generically.
     let f = open_in(MA, b"sparse", O_RDONLY);
     let l0 = st4(MA, b"lseeks=");
@@ -423,6 +432,29 @@ pub unsafe fn phase4() {
     if pid == 0 { exit(0); }
     let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
     verdict(b"fuse4_append_race_writeback_no_lost_bytes", st4(MB, b"appsz=") == 160 + 3200 && st4(MB, b"appb=") == 100);
+    // A fatal signal during the close-time writeback loses no data: the child writes, then SIGTERMs itself.
+    { let pid = fork();
+      if pid == 0 {
+          let f = open_in(MB, b"wb", O_RDWR);
+          if f < 0 { exit(2); }
+          let d = [b'Z'; 100];
+          if syscall4(nr4::PWRITE64, f as usize, d.as_ptr() as usize, 100, 5000) != 100 { exit(3); }
+          let me = syscall1(nr4::GETPID, 0);
+          syscall2(SYS_KILL, me as usize, 15);
+          exit(0);
+      }
+      let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+      let mut tries = 0; while st4(MB, b"wbsz=") != 5100 && tries < 100 { usleep(20000); tries += 1; }
+      verdict(b"fuse4_writeback_sigterm_close_no_data_loss", st4(MB, b"wbsz=") == 5100); }
+    // A single file bigger than the dirty limit (and the page cache cap) streams to the daemon, never ENOMEM.
+    { let f = open_in(MB, b"big", O_RDWR);
+      let mut ok = f >= 0;
+      static mut CH: [u8; 1 << 20] = [0x5a; 1 << 20];
+      let mut i = 0u32;
+      while ok && i < 384 { let n = write(f, CH.as_ptr(), 1 << 20); ok = n == (1 << 20); if !ok { say(b"  big write n="); num(n as i64); say(b" errno="); num(get_errno() as i64); say(b"\n"); } i += 1; }
+      let r = if f >= 0 { syscall1(nr4::FSYNC, f as usize) } else { -1 };
+      if f >= 0 { close(f); }
+      verdict(b"fuse4_writeback_big_file_no_enomem", ok && r == 0); }
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
     let _ = syscall3;

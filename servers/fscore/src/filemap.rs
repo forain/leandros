@@ -86,6 +86,10 @@ pub trait PageStore: Sync {
     /// Drop the cached pages of `[first, last]` (page numbers) of `key`, dirty or not, keeping the file
     /// entry (size, readahead state, users). Mappings keep their frames, detached.
     fn invalidate_range(&self, key: u64, first: u64, last: u64);
+    /// [`invalidate_range`](Self::invalidate_range) that leaves dirty pages in place.
+    fn invalidate_clean_range(&self, key: u64, first: u64, last: u64) {
+        if self.dirty_in(key, key) == 0 { self.invalidate_range(key, first, last); }
+    }
     /// Writers above this many dirty pages are throttled.
     fn dirty_limit(&self) -> usize;
     fn drop_file(&self, key: u64);

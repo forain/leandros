@@ -59,6 +59,8 @@ pub(crate) struct Conn {
     pub max_write: u32,
     pub files: Vec<Option<OFile>>,
     pub seq: u64,
+    /// Replies taken from the daemon so far (a stalled-writeback latch clears when this moves).
+    pub nreplies: u64,
     pub init: transport::InitInfo,
     pub default_perms: bool,
     /// Requests go through `fscore::serve` over a `FuseFs` (else the legacy path walker in ops.rs).
@@ -187,14 +189,15 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &ops:
 /// Park until the daemon answers `unique`. `Ok(body)` or `Err(-errno)`.
 pub(crate) fn wait(ci: usize, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_g(ci, None, unique, c) }
 
-pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_dl(ci, gen, unique, c, 0) }
+pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_dl(ci, gen, unique, c, 0, false) }
 
 /// `wait_g` with a deadline (monotonic ns; 0 = none): the request is interrupted and `-ETIMEDOUT` returned.
-pub(crate) fn wait_dl(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr, deadline: u64) -> Result<Vec<u8>, i32> {
+/// `nosig`: a pending signal does not interrupt the wait (writeback WRITEs: an interrupted flush would lose data).
+pub(crate) fn wait_dl(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr, deadline: u64, nosig: bool) -> Result<Vec<u8>, i32> {
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r; }
         let late = deadline != 0 && sched::monotonic_ns() >= deadline;
-        if late || sched::has_deliverable_signal() {
+        if late || (!nosig && sched::has_deliverable_signal()) {
             {
                 let mut g = CONNS.lock();
                 if let Some(cn) = conn_g(&mut g, ci, gen) {
@@ -259,7 +262,7 @@ fn dev_handle(msg: &Message, _caller: u32, _port: u32) -> Message {
                     open_id, mounted: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
                     allow_other: false, rdonly: false, next_unique: 1, pending: VecDeque::new(),
                     inflight: Vec::new(), replies: Vec::new(), wbuf: Vec::new(), init_done: false,
-                    max_write: 4096, files: Vec::new(), seq: 0,
+                    max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0,
                     init: transport::InitInfo::default(), default_perms: false, serve: None, fsx: None,
                 };
                 match g.iter().position(|c| c.is_none()) {
@@ -359,6 +362,7 @@ fn process_reply(cn: &mut Conn, m: &[u8]) -> bool {
         return true;
     }
     if !waited { cn.inflight.remove(i); return false; }
+    cn.nreplies += 1;
     cn.replies.push((unique, err, m[OUT_HDR..].to_vec()));
     true
 }

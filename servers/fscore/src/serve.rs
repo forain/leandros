@@ -283,6 +283,13 @@ impl Serve {
         Ok(IView { attr, gen: attr.gen, acl })
     }
 
+    /// The cached attributes of `ino` if still valid; never asks the filesystem.
+    pub fn iview_peek(&self, host: &dyn Host, ino: u64) -> Option<Attr> {
+        let ep = self.epoch();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        b.v.iter().find(|e| e.ino == ino && e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires)).map(|e| e.attr)
+    }
+
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
         if let Some((ino, neg)) = self.dget(host, dir, name) {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }

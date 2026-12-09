@@ -840,6 +840,27 @@ pub fn invalidate_range(key: u64, first: u64, last: u64) {
     for phys in gone { crate::pageref::unref_or_free(phys, 0); }
 }
 
+/// Like [`invalidate_range`] but a dirty page stays (its data has not reached the filesystem yet).
+pub fn invalidate_clean_range(key: u64, first: u64, last: u64) {
+    let gone = {
+        let mut c = cache_lock();
+        let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
+        fe.atime_ok = 0;
+        let doomed: Vec<u64> = fe.pages.range(first..=last).map(|(k, _)| *k).collect();
+        let mut v: Vec<usize> = Vec::new();
+        for pg in doomed {
+            let p = *fe.pages.get(&pg).unwrap();
+            if p.state == ST_FILLING { fe.pages.get_mut(&pg).unwrap().flags |= F_STALE; continue; }
+            if p.flags & F_DIRTY != 0 { continue; }
+            fe.pages.remove(&pg);
+            note_gone(&p, fe);
+            if p.phys != 0 { v.push(p.phys); }
+        }
+        v
+    };
+    for phys in gone { crate::pageref::unref_or_free(phys, 0); }
+}
+
 // ── reclaim ───────────────────────────────────────────────────────────────────
 
 /// Before a fill of `n` pages: keep the cache under its cap and free memory
