@@ -129,6 +129,8 @@ pub struct Serve {
     pub fs: Arc<dyn Fs>,
     prefix: Mutex<&'static str>,
     pub info: FsInfo,
+    /// Read-only now (starts as `info`'s RDONLY; a remount flips it, see `set_ro`).
+    ro: core::sync::atomic::AtomicBool,
     root: u64,
     noperm: bool,
     /// `nodev` mount: device nodes cannot be opened (EACCES).
@@ -197,13 +199,16 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
         })
     }
 
+    #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }
+    /// remount ro<->rw: cached attributes and entries are dropped with the flip.
+    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { *self.prefix.lock() }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
@@ -506,7 +511,7 @@ impl Serve {
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
     pub fn handle(&self, host: &dyn Host, msg: &Message, caller: u32) -> Message {
-        let ro = self.info.features.has(FsFeatures::RDONLY);
+        let ro = self.is_ro();
         if ro && is_mutating(msg.tag) { return er(EROFS); }
         let c = host.cred(caller);
         let cx = mkcx(caller, &c);
@@ -521,6 +526,13 @@ impl Serve {
                     Some(f) => { if a(1) != 0 { f.flags |= 0o40000 } else { f.flags &= !0o40000 }; reply(0) }
                     None => er(EBADF),
                 }
+            }
+            VFS_IOCTL if self.fs.has_ioctl() => {
+                let Some((ino, _dir, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
+                let mut arg = IoctlArg { data: Vec::new(), user: a(2), pid: caller };
+                let r = self.fs.ioctl(Ino(ino), fh, a(1) as u32, &mut arg);
+                self.drop_inode(ino);
+                match r { Ok(r) => reply(r), Err(e) => er(e) }
             }
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
@@ -653,7 +665,7 @@ impl Serve {
     fn open_x(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
         let a = |n| arg(msg, n);
         let flags = a(1);
-        let ro = self.info.features.has(FsFeatures::RDONLY);
+        let ro = self.is_ro();
         let acc = flags & O_ACCMODE;
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
@@ -918,4 +930,6 @@ pub fn register(port: u32, s: Arc<Serve>) {
     g.push((port, s));
 }
 pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
+/// True when `port` has a registered `Serve` (no Arc clone: read hot path).
+pub fn has(port: u32) -> bool { SERVES.lock().iter().any(|e| e.0 == port) }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.lock().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }

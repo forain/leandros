@@ -2833,6 +2833,8 @@ fn pc_fill(port: u32, ino: u32, key: u64, pg: u64, req: usize, mode: PcMode) -> 
 /// (short only at end of file or on a fault), or a negative errno.
 fn pc_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, mode: PcMode) -> isize {
     if len == 0 { return 0; }
+    // Knob on (`fscore.fs=f2fs` / `fscore=1`): the shared filemap over `F2fsFs`'s address-space ops.
+    if let Some(r) = fsimpl::fm_read(port, ino, pos, dst, len, mode == PcMode::Fault) { return r; }
     if mode == PcMode::Read && !mm::pagecache::read_cache_enabled() {
         return pc_uncached(port, ino, pos, dst, len);
     }
@@ -3126,8 +3128,11 @@ fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
 /// msync(2) of a shared mapping of the file `key`: write its dirty pages
 /// back; with `sync`, also commit them (a checkpoint).
 pub fn pcache_msync(key: u64, sync: bool) -> isize {
-    let (port, _) = key_port_ino(key);
-    let mut rc = if pc_flush_dirty_keys(key, key) { 0isize } else { -5 };
+    let (port, ino) = key_port_ino(key);
+    let mut rc = match fsimpl::fm_msync(port, ino) {
+        Some(r) => r,
+        None => if pc_flush_dirty_keys(key, key) { 0isize } else { -5 },
+    };
     if sync && checkpoint_unlocked(port, None, CpWhy::Fsync).is_err() { rc = -5; }
     rc
 }
@@ -10881,7 +10886,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> bool {
     }
     drop(mounts);
     // The VFS mount table's copy, for /proc/mounts and statfs.
-    if found { vfs_server::set_mount_rdonly_by_port(port, ro); }
+    if found { vfs_server::set_mount_rdonly_by_port(port, ro); fsimpl::remounted(port, ro); }
     found
 }
 

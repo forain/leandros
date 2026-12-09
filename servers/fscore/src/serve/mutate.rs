@@ -55,7 +55,7 @@ impl Serve {
     /// before the data operation: a SETATTR of the mode, unless the caller holds CAP_FSETID over the
     /// inode. Generic: every filesystem with trait mutations gets it.
     pub fn kill_priv(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx) -> R<()> {
-        if self.info.features.has(FsFeatures::RDONLY) { return Ok(()); }
+        if self.is_ro() { return Ok(()); }
         let v = self.iview(host, ino, None, None)?;
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }

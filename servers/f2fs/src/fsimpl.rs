@@ -39,10 +39,12 @@ pub(crate) static SERVE_ANY: atomic::AtomicBool = atomic::AtomicBool::new(false)
 pub(crate) struct F2fsFs {
     port: u32,
     ro: bool,
+    /// Per open file (`Fh` = slot): the errseq sample taken at open (writeback errors seen since).
+    since: Mutex<alloc::collections::BTreeMap<u64, u32>>,
 }
 
 impl F2fsFs {
-    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro } }
+    pub(crate) fn new(port: u32, ro: bool) -> F2fsFs { F2fsFs { port, ro, since: Mutex::new(alloc::collections::BTreeMap::new()) } }
 
     /// A read-only request: the mount lock, no write-back policy.
     fn rd<T>(&self, mut f: impl FnMut(&mut MountState) -> R<T>) -> R<T> {
@@ -365,14 +367,15 @@ impl fscore::SuperOps for F2fsFs {
 
     /// Messages `Serve` does not route to the traits (ioctls, FS_IOC_*, INO_PATH, ...): the old handlers,
     /// with descriptor ids translated to open-file slots.
+    fn has_ioctl(&self) -> bool { true }
+    /// Nothing is expected here any more (ioctls, INO_PATH and SETDIRECT are routed through the traits);
+    /// a message that still arrives is named once on the console and answered by the old handlers.
     fn legacy(&self, m: &Message, cx: &Cx) -> Option<Message> {
-        let mut m2 = m.clone();
-        if m.tag == VFS_IOCTL {
-            let sv = fscore::serve::get(self.port)?;
-            let (_, _, fh, ..) = sv.file_info(arg(m, 0))?;
-            m2.data[0..8].copy_from_slice(&fh.0.to_le_bytes());
+        static SEEN: atomic::AtomicBool = atomic::AtomicBool::new(false);
+        if !SEEN.swap(true, atomic::Ordering::Relaxed) {
+            dbg_str("[f2fs] fscore legacy() message tag "); dbg_dec(m.tag as usize); dbg_str("\n");
         }
-        dispatch_locked(&m2, cx.pid, self.port)
+        dispatch_locked(m, cx.pid, self.port)
     }
 }
 
@@ -601,6 +604,20 @@ impl fscore::InodeOps for F2fsFs {
 }
 
 impl fscore::FileOps for F2fsFs {
+    /// FS_IOC_GETFLAGS / SETFLAGS / FIEMAP on open file `fh` (the argument is the caller's user pointer).
+    fn ioctl(&self, _ino: Ino, fh: Fh, cmd: u32, arg: &mut fscore::IoctlArg) -> R<i64> {
+        let pid = arg.pid;
+        let user = arg.user;
+        let m = run_mutating(self.port, |ms| {
+            act_code(VFS_IOCTL);
+            ms.cred = vfs_server::cred_of(pid);
+            let cred = ms.cred;
+            let slot = fh.0 as usize;
+            ms.req_ino = if slot < ms.open_files.len() && ms.open_files[slot].in_use { ms.open_files[slot].inode } else { 0 };
+            handle_ioctl(ms, fh.0, cmd as u64, user, &cred)
+        }).ok_or(X_EIO)?;
+        mret(&m).map(|v| v as i64)
+    }
     fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let i = i32_of(ino)?;
         let fl = flags as u64;
@@ -643,21 +660,37 @@ impl fscore::FileOps for F2fsFs {
             if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
             Ok(slot)
         }).unwrap_or(Err(X_EIO))?;
+        let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
+        self.since.lock().insert(r as u64, sample);
         Ok((Fh(r as u64), OpenFlags(0)))
     }
-    fn release(&self, _ino: Ino, fh: Fh) {
+    /// close(2): a writeback error nobody has seen on this open file is reported once.
+    fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
+        let Some(m) = maps_of(self.port).peek(ino) else { return Ok(()) };
+        let mut g = self.since.lock();
+        let since = g.entry(fh.0).or_insert(0);
+        m.err.check(since)
+    }
+    fn release(&self, ino: Ino, fh: Fh) {
+        self.since.lock().remove(&fh.0);
+        // A mapping that never saw an error is dropped with its last open file's release.
+        if let Some(m) = maps_of(self.port).peek(ino) { if m.err.sample() == 0 { maps_of(self.port).forget(ino); } }
         if sched::irqctx::can_sleep() {
             let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
         } else {
             close_slot_raw(self.port, fh.0);
         }
     }
+    /// fsync(2): the file's dirty pages (mapped ones too) through `AddressSpaceOps::writepages`, then
+    /// the commit (`Commit`), then the errseq check of this open file (an error is reported once).
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
-        let i = i32_of(ino)?;
-        let key = page_cache_key(self.port, i);
-        pc_flush_dirty_keys(key, key);
-        let kind = if datasync { FSYNC_KIND_DATA } else { FSYNC_KIND_FILE };
-        mret(&fsync_port(self.port, sched::current_pid(), fh.0, kind)).map(|_| ())
+        i32_of(ino)?;
+        let aops = F2fsAs { port: self.port };
+        let fm = fm_of(self.port, &aops, WritePolicy::Back);
+        let mut since = self.since.lock().get(&fh.0).copied().unwrap_or(0);
+        let r = fscore::filemap::fsync(&fm, ino, Some((&Commit { port: self.port }, fh)), &mut since, datasync);
+        self.since.lock().insert(fh.0, since);
+        r
     }
     fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
         self.wr(cx.pid, |ms| mret(&handle_fallocate(ms, fh.0, mode as u64, off, len)).map(|_| ()))
@@ -706,6 +739,12 @@ impl F2fsFs {
     }
 }
 
+/// remount(2) ro<->rw: `Serve`'s cached read-only state follows the volume's.
+pub(crate) fn remounted(port: u32, ro: bool) {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
+    if let Some(sv) = fscore::serve::get(port) { sv.set_ro(ro); }
+}
+
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
 pub(crate) fn inode_changed(port: u32, ino: u32) {
     if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
@@ -731,7 +770,120 @@ pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, p
     Some(r)
 }
 
-impl fscore::AddressSpaceOps for F2fsFs {}
+/// The commit half of fsync: what `FileOps::fsync` of `F2fsFs` runs after the filemap wrote the pages.
+struct Commit { port: u32 }
+impl fscore::FileOps for Commit {
+    fn fsync(&self, _ino: Ino, fh: Fh, datasync: bool) -> R<()> {
+        let kind = if datasync { FSYNC_KIND_DATA } else { FSYNC_KIND_FILE };
+        mret(&fsync_port(self.port, sched::current_pid(), fh.0, kind)).map(|_| ())
+    }
+}
+
+/// Per-mount error sequences (one `Mappings` per port, leaked: a mount's lifetime is the boot's).
+fn maps_of(port: u32) -> &'static fscore::filemap::Mappings {
+    static MAPS: Mutex<alloc::collections::BTreeMap<u32, &'static fscore::filemap::Mappings>> = Mutex::new(alloc::collections::BTreeMap::new());
+    // One-entry lock-free cache: the read hot path asks for the same mount over and over.
+    static LAST_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+    static LAST_MAP: atomic::AtomicPtr<fscore::filemap::Mappings> = atomic::AtomicPtr::new(core::ptr::null_mut());
+    if port != 0 && LAST_PORT.load(atomic::Ordering::Acquire) == port {
+        let p = LAST_MAP.load(atomic::Ordering::Acquire);
+        // Re-check the port: a writer zeroes it before swapping the map.
+        if !p.is_null() && LAST_PORT.load(atomic::Ordering::Acquire) == port { return unsafe { &*p }; }
+    }
+    let mut g = MAPS.lock();
+    if let Some(m) = g.get(&port) {
+        // Publish map first, then port; a racing reader that sees the new port but the old map
+        // re-checks nothing, so write port=0 first to invalidate.
+        LAST_PORT.store(0, atomic::Ordering::Release);
+        LAST_MAP.store(*m as *const _ as *mut _, atomic::Ordering::Release);
+        LAST_PORT.store(port, atomic::Ordering::Release);
+        return m;
+    }
+    let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(fscore::filemap::Mappings::new()));
+    g.insert(port, m);
+    m
+}
+
+fn fm_of<'a>(port: u32, aops: &'a F2fsAs, policy: WritePolicy) -> fscore::filemap::Fm<'a> {
+    fscore::filemap::Fm {
+        store: &fscore::kstore::KSTORE, aops, maps: maps_of(port),
+        sb: fscore::fast::sb_bound(port).unwrap_or(fscore::SbId(u32::MAX)), policy,
+    }
+}
+
+/// The filemap's view of the volume: fills read the blocks (holes and NEW_ADDR as zeros), write-back
+/// goes through the ordinary locked write core.
+pub(crate) struct F2fsAs { port: u32 }
+
+impl fscore::AddressSpaceOps for F2fsAs {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let i = i32_of(ino)?;
+        let r = read_unlocked(self.port, buf.as_mut_ptr(), buf.len(), &|_| Ok((i, off)), None);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+    fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> {
+        let i = i32_of(ino)?;
+        run_mutating(self.port, |ms| {
+            act_code(VFS_WRITE);
+            if ms.read_only { return Err(X_EROFS); }
+            ms.req_ino = i;
+            Ok(write_file_data(ms, i, off, src.as_ptr(), src.len()))
+        }).unwrap_or(Err(X_EIO))
+    }
+    /// Dirty pages of mappings: each page is one locked write of its (size-clipped) bytes. A file freed
+    /// meanwhile has nothing to write.
+    fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> {
+        let i = i32_of(ino)?;
+        for p in pages {
+            let (start, len) = (p.pgoff * BLOCK_SIZE as u64, p.len as usize);
+            let r = run_mutating(self.port, |ms| {
+                act_code(VFS_WRITE);
+                if ms.read_only || nat_lookup(ms, i) == 0 { return len; }
+                ms.req_ino = i;
+                write_file_data(ms, i, start, p.frame_va as *const u8, len)
+            });
+            // The write-back changed size/blocks/mtime behind `Serve`'s cached attributes.
+            inode_changed(self.port, i);
+            if r != Some(len) { return Err(X_ENOSPC); }
+        }
+        Ok(())
+    }
+}
+
+impl fscore::AddressSpaceOps for F2fsFs {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
+    fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
+    fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
+}
+
+/// Read through the shared filemap when the mount is on `Serve` (None = the old `pc_read`).
+pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> Option<isize> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
+    if !fscore::serve::has(port) { return None; }
+    let key = page_cache_key(port, ino);
+    let size = match mm::pagecache::file_size(key) {
+        Some(s) => s,
+        None => match pc_learn(port, ino, key) {
+            Some((true, s)) => s,
+            Some((false, _)) => return Some(pc_uncached(port, ino, pos, dst, len)),
+            None => return Some(-9),
+        },
+    };
+    let aops = F2fsAs { port };
+    let fm = fm_of(port, &aops, WritePolicy::Through);
+    Some(fscore::filemap::read_ex(&fm, Ino(ino as u64), size, pos, dst, len, fault))
+}
+
+/// msync(MS_SYNC) of one file's shared mappings: pages written through `writepages`, an error recorded
+/// during this call returned. None = not on `Serve`.
+pub(crate) fn fm_msync(port: u32, ino: u32) -> Option<isize> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
+    fscore::serve::get(port)?;
+    let aops = F2fsAs { port };
+    let fm = fm_of(port, &aops, WritePolicy::Back);
+    let mut since = maps_of(port).get(Ino(ino as u64)).err.sample();
+    Some(match fscore::filemap::msync(&fm, Ino(ino as u64), &mut since) { Ok(()) => 0, Err(e) => e.neg() as isize })
+}
 
 /// Build the `Serve` of a mount (knob on) and register it for its port.
 pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
