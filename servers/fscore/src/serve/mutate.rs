@@ -37,6 +37,8 @@ impl Serve {
         let mut t = full;
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
         let trailing = t.len() != full.len();
+        // The mount point itself (`mkdir /home` where /home is this volume): the name exists.
+        if t.len() > 1 && t == self.prefix.as_bytes() { return Err(Wr::E(if creating { EEXIST } else { EBUSY })); }
         let cut = t.iter().rposition(|&x| x == b'/').ok_or(Wr::E(EINVAL))?;
         let name = &t[cut + 1..];
         if name.is_empty() || name == b"." || name == b".." { return Err(Wr::E(if creating { EEXIST } else { EINVAL })); }

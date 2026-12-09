@@ -19615,6 +19615,7 @@ pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
+    fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
         unsafe {
             let ptr = p as *const u8;

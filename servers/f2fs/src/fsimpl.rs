@@ -693,13 +693,42 @@ impl fscore::FileOps for F2fsFs {
     }
 }
 
+fn write_slot(port: u32, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
+    let slot = fh.0 as usize;
+    if slot_fast(port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire)) == 0 { return (-9, 0); }
+    if slot_is_dio(port, slot) { dio_write(port, slot, src as u64, len, at, pid) }
+    else { write_at(port, slot, src as u64, len, at, pid) }
+}
+
 impl F2fsFs {
     fn wr_at(&self, fh: Fh, src: *const u8, len: usize, at: WritePos, pid: u32) -> (isize, u64) {
-        let slot = fh.0 as usize;
-        if slot_fast(self.port, slot).map_or(0, |s| s.ino.load(atomic::Ordering::Acquire)) == 0 { return (-9, 0); }
-        if slot_is_dio(self.port, slot) { dio_write(self.port, slot, src as u64, len, at, pid) }
-        else { write_at(self.port, slot, src as u64, len, at, pid) }
+        write_slot(self.port, fh, src, len, at, pid)
     }
+}
+
+/// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
+pub(crate) fn inode_changed(port: u32, ino: u32) {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return; }
+    if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
+}
+
+/// pwrite(2) of the `fscore::fast` path on a `Serve` descriptor: set-id bits dropped first, the
+/// cached attributes (size, mtime) dropped after. None = the mount is not on `Serve`.
+pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+    if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
+    let sv = fscore::serve::get(port)?;
+    let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return Some(-9) };
+    if dir { return Some(-21); }
+    if flags & 3 == 0 { return Some(-9); }
+    let c = vfs_server::cred_of(pid);
+    if len > 0 {
+        let cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 };
+        if let Err(e) = sv.kill_priv_at(ino, &c, &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
+    }
+    let at = if append { WritePos::Append } else { WritePos::At(pos) };
+    let (r, _) = write_slot(port, fh, src, len, at, pid);
+    sv.drop_inode(ino);
+    Some(r)
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {}

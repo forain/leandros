@@ -2929,10 +2929,13 @@ fn pc_atime(port: u32, ino: u32) {
     let key = page_cache_key(port, ino);
     let now = sched::monotonic_ns();
     if !mm::pagecache::atime_due(key, now, PC_ATIME_PERIOD_NS) { return; }
-    let _ = with_mount(port, |ms| {
-        touch_atime_relatime(ms, ino);
+    let moved = with_mount(port, |ms| {
+        let m = touch_atime_relatime(ms, ino);
         if !ms.cache.poisoned() { mm::pagecache::atime_checked(key, now); }
+        m
     });
+    // The attribute cache of `fscore::serve` must not keep the old atime.
+    if moved == Some(true) { fsimpl::inode_changed(port, ino); }
 }
 
 /// End of a write of `done` bytes at `pos` from `src` (final round, lock
@@ -3400,6 +3403,7 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
 /// Linux does for an O_APPEND descriptor); the offset is untouched.
 pub fn pwrite_fd(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool,
                  caller_pid: u32) -> isize {
+    if let Some(r) = fsimpl::fast_pwrite(port, file_id, src, len, pos, append, caller_pid) { return r; }
     let file_id = match fsimpl::xl(port, file_id) { Some(f) => f, None => return -9 };
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
     if slot_is_dio(port, file_id as usize) { return dio_write(port, file_id as usize, src as u64, len, at, caller_pid).0; }
@@ -5772,17 +5776,17 @@ fn relatime_needs_update(atime: (i64, i64), mtime: (i64, i64), ctime: (i64, i64)
 }
 
 /// A read happened: relatime-gated atime touch on the live inode block of `ino`.
-fn touch_atime_relatime(ms: &mut MountState, ino: u32) {
-    if ms.read_only { return; }
+fn touch_atime_relatime(ms: &mut MountState, ino: u32) -> bool {
+    if ms.read_only { return false; }
     let addr = nat_lookup(ms, ino);
-    if addr == 0 { return; }
+    if addr == 0 { return false; }
     let now = sched::clock_ts();
     let needs = {
         let iblk = ms.cache.read(ms.dev, addr as u64);
         let (at, mt, ct) = inode_times(iblk);
         relatime_needs_update(at, mt, ct, now)
     };
-    if !needs { return; }
+    if !needs { return false; }
     // lazytime (lane fsio): the new atime lives in the cached inode block,
     // which is NOT marked dirty. It reaches the medium with the next real
     // change of that inode (or is dropped if the block is evicted first).
@@ -5795,6 +5799,7 @@ fn touch_atime_relatime(ms: &mut MountState, ino: u32) {
     // NAT entry needs no update either.
     let iblk = ms.cache.get_clean_mut(ms.dev, addr as u64);
     inode_set_atime(iblk, now);
+    true
 }
 
 /// Blocks charged to this inode (Linux inodes always carry i_blocks).

@@ -55,6 +55,8 @@ const O_PATH: u64 = 0o10000000;
 /// credentials, redirect parking. Implemented once by the vfs crate.
 pub trait Host: Sync {
     fn cred(&self, pid: u32) -> xattr::Cred;
+    /// The real ids (access(2) without AT_EACCESS). Default: the effective credentials.
+    fn real_cred(&self, pid: u32) -> xattr::Cred { self.cred(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8];
     fn put(&self, dst: u64, src: &[u8]) -> bool;
     fn write_stat(&self, ptr: u64, ino: u64, a: &Attr);
@@ -591,6 +593,8 @@ impl Serve {
             },
             VFS_ACCESS => {
                 let full = host.cstr(a(0));
+                // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
+                let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
                 match self.walk(host, rel(prefix, full), full, true, &c, &cx) {
                     Ok(n) => {
                         let want = a(1) as u32 & 7;
@@ -690,6 +694,8 @@ impl Serve {
         match kind {
             S_IFREG | S_IFDIR => {}
             S_IFLNK => return er(ELOOP),
+            // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
+            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;

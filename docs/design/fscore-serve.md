@@ -154,3 +154,34 @@ mount option `fscore=0|1` per mount.
   `_notify_store`, `_notify_retrieve`, `_inval_inode_data_range`, `_lseek_*`, `_fallocate_*`, `_append_race*` (two
   O_APPEND writers, 100 records each, no lost or overwritten record, both mounts) and the writeback-cache cases (size
   and mtime at once, daemon sees nothing until fsync, `FUSE_WRITE_CACHE` + opener credentials, mtime pushed, flush on close).
+
+## f2fs on fscore::serve (lane f2fs1, 2026-12-09)
+
+`servers/f2fs/src/fsimpl.rs` (`F2fsFs`) implements the fscore traits over inode numbers and is wrapped in a `Serve`.
+The old path walker (`resolve_path_ex`, `handle_*`) stays the default and is not touched: the knob is **off** until
+the lane suites are green with it on.
+
+* **Gate**: kernel command line `fscore.fs=f2fs` (only the literal `f2fs`; `all` does not enable it yet) and mount option
+  `fscore=0|1` per mount (`f2fs_server::mount_with_opts`, the mount(2) data string). `f2fs_dispatch` first offers every
+  message to `fsimpl::route`; no `Serve` registered for the port (the default) = one atomic load and the old path.
+* **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
+  (lookup, getattr, setattr = chown/chmod/truncate/utimens through the existing inode-level cores, readdir with the
+  dentry-slot position as cookie, readlink, create/mkdir/mknod/symlink in one `mk_node`, link, unlink/rmdir, rename
+  with NOREPLACE only (other flags EINVAL), xattr get/set/list/remove over the one-node-block arena, POSIX ACLs in the
+  Linux wire form so `AclCodec::LinuxXattr`). `Serve` does the permission checks (including sticky, protected_hardlinks,
+  chmod/chown rules); what stays in the filesystem is f2fs-specific: chattr +i/+a gates, EOVERFLOW for an unmapped
+  fsuid, open-but-unlinked inodes (link count 0 + `orphans`, reclaimed by the last `release`), sgid_create, kill_setid.
+* **FileOps bridge**: the `Fh` of an open file is the mount-local open-file slot of `MountState`, so the page-cache read,
+  `write_at`/`dio_*` (O_DIRECT latch, `VFS_SETDIRECT` updates the slot), `fsync_port`, `handle_close` (orphan reclaim),
+  `handle_fallocate`, NEW_ADDR handling and the lock model (`with_mount`/`run_mutating`, write-back policy after each
+  mutation) are the existing code, keyed by slot. `write_append` returns the offset written at. FIFOs and device nodes are
+  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies, nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
+* **Legacy shim** (`SuperOps::legacy`): VFS_IOCTL (FS_IOC_GETFLAGS/SETFLAGS/FIEMAP, descriptor id translated to the
+  slot), VFS_INO_PATH and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
+  no descriptor) are never offered to `Serve`: the volume-wide commit stays as it was.
+* **Descriptor ids** seen by the kernel are `Serve`'s: `pread_fd`, `pwrite_fd`, `pread_by_port`, `inode_by_port` and
+  `close_by_port` translate them to slots (`fsimpl::xl`), so the fscore::fast path, exec and firmware loading work unchanged.
+* **Not done / open**: `open_paths`/`FD_PATH` text now comes from `Serve`; `AddressSpaceOps` is empty (mmap uses the
+  fast/pin path as before); remounting ro->rw does not clear the `RDONLY` flag `Serve` cached at mount; `RENAME_EXCHANGE`
+  and `RENAME_WHITEOUT` are EINVAL (as the old handler); `resolve_path_ex` and the old handlers are deleted only when the
+  knob is the default.
