@@ -2642,7 +2642,8 @@ impl Drop for SlotGuard {
 
 /// `(mount port, inode)` back from a page-cache key.
 fn key_port_ino(key: u64) -> (u32, u32) {
-    (((key >> 32) as u32).wrapping_sub(1), key as u32)
+    let (port, ino) = fscore::fast::port_ino_of_key(key);
+    (port, ino as u32)
 }
 
 /// Apply `pcache=` / `pcache.max_mb=` from the command line (first mount).

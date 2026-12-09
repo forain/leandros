@@ -150,6 +150,20 @@ pub fn key_of(sb: SbId, ino: u64) -> Option<u64> {
 }
 /// Key of `ino` on the mount at `port` (also while it is being torn down).
 pub fn key_of_port(port: u32, ino: u64) -> Option<u64> { key_of(sb_bound(port)?, ino) }
+/// `(mount port, inode)` back from a key made by `key_of` (port 0 if the superblock is unknown).
+pub fn port_ino_of_key(key: u64) -> (u32, u64) {
+    let sb = (key >> 40).wrapping_sub(1) as u32;
+    let ino = key & ((1u64 << 40) - 1);
+    let n = TABLE.len.load(Ordering::Acquire);
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        // SAFETY: i < len, so the slot was fully written before it was published.
+        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+        if s.sb == sb { return (s.port, ino); }
+    }
+    (0, ino)
+}
 /// Inclusive key range of every inode of the mount at `port`.
 pub fn key_range_of_port(port: u32) -> Option<(u64, u64)> {
     let sb = sb_bound(port)?;
