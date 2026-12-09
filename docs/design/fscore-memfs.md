@@ -72,9 +72,34 @@ option parsing and defaults, punch/fallocate charging. `shmtest`/`scmtest` are u
 pays for the generic `Serve` walk and the trait call on every namespace operation but wins on cached stat and on
 the data path (page cache + fast pread/pwrite instead of the VFS message).
 
+## Review fixes (lane memfs2)
+
+* **Space accounting.** Charged pages are disjoint extents per inode (`Ext`), so fallocate of any range is one
+  extent operation (no per-page loop under the state lock, `size=0` unlimited cannot hang). A shared mapping's first
+  store into a page goes `mm::vmm` -> `FileMkwriteFn` hook -> `FastFs::page_mkwrite` -> `MemFs::page_mkwrite`,
+  which charges the page (`size=` exhausted or page past EOF: SIGBUS); `st_blocks` and SEEK_DATA/HOLE count every
+  charged page. Inode space (`ispace`: xattrs, symlink targets, directory entries) is a separate budget of
+  `nr_inodes * 1024` bytes, like Linux `BOGO_INODE_SIZE`; the 128 KiB per-inode `user.*` cap stays.
+* **Per-inode io lock.** `write_at`, size changes, punch and fallocate of one inode serialise on `Node::io`; a
+  write that finishes after its inode was reaped drops the cache pages it left under that key.
+* **Rename flags.** The syscall gate (`memfs_server::covers` on the path text) is only an early-out: f2fs
+  `handle_rename`, the old tmpfs `tmpfs_rename` and `devfs_rename` return EINVAL for any flag but NOREPLACE, so a
+  symlink out of memfs cannot reach them with EXCHANGE/WHITEOUT. RENAME_WHITEOUT needs no CAP_MKNOD.
+* **set-group-ID.** `Cx::strip_sgid` is Linux `mode_strip_sgid` (memfs create path). f2fs has no set-group-ID
+  directory handling at all (not changed here).
+* **Mounts.** `umount` is EBUSY with open files, mappings (pins) or a task cwd inside; `MNT_DETACH` removes the path
+  at once and keeps the instance (`DETACHED`) until the last handle and mapping goes; `MNT_FORCE` tears down.
+  Remount: ro with writers open is EBUSY, `size=`/`nr_inodes=` go through `reconfigure_opts` (below current use or
+  limiting an unlimited mount is EINVAL, like `shmem_reconfigure`), `nodev` (EACCES on device-node opens in
+  `Serve`) and `noexec` are refreshed. `size=N%` is not capped at 100 (as Linux). Each instance owns a
+  `mnt::sb_create("tmpfs")` entry whose anonymous device is the mount's `st_dev`.
+* **Punch** also zaps existing mappings (`sys_fallocate` calls `zap_backing_all` for the punched pages).
+* FIFO inodes with serial >= 2^32 answer ENXIO on open (the FIFO id encoding has 32 bits).
+
 ## Known interactions with the old model
 
-* mnttest `tfs_sb_registered`, `tfs_copy_keeps_instance` and `tfs_no_reuse_after_umount` read the old pool's
-  superblock registry (`/proc/mntselftest sb_devs`) and fail with the knob on; every vfstest/nstest/ovltest/idmaptest/
-  shmtest/scmtest case passes both ways.
+* mnttest `tfs_copy_keeps_instance` and `tfs_no_reuse_after_umount` still fail with the knob on: a memfs mount is a
+  path-registry mount, so a namespace copy follows the parent's later umount instead of keeping its own instance.
+  `tfs_sb_registered` passes (superblock registered). Every vfstest/nstest/ovltest/idmaptest/shmtest/scmtest case
+  passes both ways.
 * A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
