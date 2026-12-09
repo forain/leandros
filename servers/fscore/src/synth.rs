@@ -116,16 +116,16 @@ struct St {
 pub struct Synth {
     name: &'static str,
     st: Mutex<St>,
-    /// Copy into the caller's buffer (user or kernel memory); returns bytes copied.
+    /// Copy into the caller's buffer (user or kernel memory); returns the bytes NOT copied.
     copy_out: fn(*mut u8, *const u8, usize) -> usize,
-    /// Copy from the caller's buffer.
+    /// Copy from the caller's buffer; returns the bytes NOT copied.
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
     // SAFETY: host tests and kernel buffers only; the kernel wiring replaces this with a faulting-safe copy.
     unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
-    len
+    0
 }
 
 pub const ROOT: u64 = 1;
@@ -310,9 +310,9 @@ impl Synth {
     fn read_window(&self, snap: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
         if off >= snap.len() as u64 { return Ok(0); }
         let n = (snap.len() - off as usize).min(len);
-        let c = (self.copy_out)(dst, snap[off as usize..].as_ptr(), n);
-        if c == 0 && n > 0 { return Err(EFAULT); }
-        Ok(c)
+        let left = (self.copy_out)(dst, snap[off as usize..].as_ptr(), n);
+        if left >= n && n > 0 { return Err(EFAULT); }
+        Ok(n - left)
     }
 }
 
@@ -490,7 +490,7 @@ impl FileOps for Synth {
         };
         if len > 4096 { return Err(EFBIG); }
         let mut buf = alloc::vec![0u8; len];
-        if (self.copy_in)(buf.as_mut_ptr(), src, len) != len { return Err(EFAULT); }
+        if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
         let r = store(&buf, cx)?;
         self.notify(ino.0);
         Ok(r)
