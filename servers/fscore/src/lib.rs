@@ -17,6 +17,7 @@ pub mod filemap;
 pub mod memstore;
 pub mod open;
 pub mod proto;
+pub mod range;
 pub mod registry;
 #[cfg(feature = "kstore")]
 pub mod kstore;

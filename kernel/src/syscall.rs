@@ -2536,7 +2536,7 @@ fn dispatch_inner(
         // to forward the offset pointers as descriptors, so the copy silently
         // targeted nonexistent fds and returned success having moved nothing.
         // Offsets are passed as NULL, i.e. use the fds' own file positions.
-        COPY_FILE_RANGE => sys_sendfile(a2, a0, 0, a4),
+        COPY_FILE_RANGE => sys_copy_file_range(a0, a1, a2, a3, a4, a5),
         MEMFD_CREATE => sys_memfd_create(a0, a1),
         // splice(2) moves file -> pipe -> stdout for uutils `cat`; see
         // sys_splice for why it returns short counts instead of looping.
@@ -13137,6 +13137,14 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         return vfs_reply_val(&vfs::handle(&msg, pid));
     }
 
+    // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+        if let Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }) = vfs::vfs_get_node_kind(pid, fd) {
+            let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
+            return vfs_reply_val(&vfs::handle(&msg, pid));
+        }
+    }
+
     // DRM ioctl commands
     const DRM_IOCTL_GET_MODE: usize = 0x1003;
     const DRM_IOCTL_SET_MODE: usize = 0x1001;
@@ -17982,6 +17990,83 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
     let _ = vfs::handle(&cmsg, pid);
     r
+}
+
+/// copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) — Linux semantics (fscommon.md sec. 4):
+/// `fscore::range::cfr_validate` does the `generic_copy_file_checks` (flags, EBADF on a missing
+/// access mode or an O_APPEND destination, EISDIR, EINVAL for non-regular files and for an
+/// overlapping range inside one file, EOVERFLOW/EFBIG on offset arithmetic, EPERM on an immutable
+/// destination); cross-mount copies are allowed (Linux >= 5.19). The chain is same-fs remap, then
+/// the filesystem's own copy, then this generic positional read/write copy. No filesystem
+/// implements remap or its own copy yet (`cfr_plan` picks `Generic`), so every copy lands here.
+/// A NULL offset pointer uses and advances the descriptor's own position; a non-NULL one is read
+/// and advanced and leaves the position alone.
+fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_ptr: usize,
+                       len: usize, flags: usize) -> isize {
+    use fscore::range as rg;
+    let pid = current_pid();
+    if flags != 0 { return -22; }
+    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -22; }
+    let (fi, fo) = match (vfs::copy_facts(pid, fd_in), vfs::copy_facts(pid, fd_out)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return -9,
+    };
+    let side = |f: &vfs::CopyFacts| rg::CopySide {
+        is_regular: f.regular, is_dir: false, readable: f.readable, writable: f.writable,
+        append: f.append, iflags: 0, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
+    };
+    let (si, so) = (side(&fi), side(&fo));
+    let cur = |fd: usize| -> Result<i64, isize> {
+        let m = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0, 1]);
+        let r = vfs_reply_val(&vfs::handle(&m, pid));
+        if r < 0 { Err(r) } else { Ok(r as i64) }
+    };
+    let off_in = if off_in_ptr != 0 {
+        match sched::uaccess::read_user::<i64>(off_in_ptr) { Some(v) => v, None => return -14 }
+    } else { match cur(fd_in) { Ok(v) => v, Err(e) => return e } };
+    let off_out = if off_out_ptr != 0 {
+        match sched::uaccess::read_user::<i64>(off_out_ptr) { Some(v) => v, None => return -14 }
+    } else { match cur(fd_out) { Ok(v) => v, Err(e) => return e } };
+    // A write-only or O_APPEND destination and the like are decided on the facts above; with no
+    // read access the source EBADF comes first, as in Linux.
+    let len = (len as u64).min(0x7fff_f000);
+    let want = match rg::cfr_validate(&si, off_in, &so, off_out, len, 0) { Ok(n) => n, Err(e) => return e.neg() as isize };
+    let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
+    debug_assert!(plan == rg::CopyPlan::Generic);
+    let _ = plan;
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let bp = buf.as_mut_ptr() as usize;
+    let mut done: u64 = 0;
+    while done < want {
+        let n = ((want - done) as usize).min(buf.len());
+        let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
+        if r < 0 { if done == 0 { return r; } else { break; } }
+        if r == 0 { break; }
+        let mut put = 0usize;
+        while put < r as usize {
+            let w = pwrite_at(pid, fd_out, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
+            if w <= 0 {
+                if done + put as u64 == 0 { return if w < 0 { w } else { -5 }; }
+                break;
+            }
+            put += w as usize;
+        }
+        done += put as u64;
+        if put < r as usize { break; }
+    }
+    if done > 0 {
+        if off_in_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_in_ptr, off_in + done as i64); }
+        else {
+            let m = make_vfs_msg(vfs::VFS_LSEEK, &[fd_in as u64, (off_in as u64 + done), 0]);
+            let _ = vfs::handle(&m, pid);
+        }
+        if off_out_ptr != 0 { let _ = sched::uaccess::write_user::<i64>(off_out_ptr, off_out + done as i64); }
+        else {
+            let m = make_vfs_msg(vfs::VFS_LSEEK, &[fd_out as u64, (off_out as u64 + done), 0]);
+            let _ = vfs::handle(&m, pid);
+        }
+    }
+    done as isize
 }
 
 /// sys_sendfile(out_fd, in_fd, offset_ptr, count) — copy data between fds.

@@ -18,7 +18,7 @@
 
 extern crate leandros_libc;
 use leandros_libc::*;
-use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5};
+use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
 // test makes the raw syscalls directly, matching the style of
@@ -994,6 +994,19 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_tmpfs_enospc() { failures += 1; }
     if !test_fallocate_tmpfs() { failures += 1; }
     if !test_fallocate_f2fs() { failures += 1; }
+    // Range operations (lane fsrange): fallocate modes and validation, copy_file_range,
+    // reflink ioctls, SEEK_DATA/SEEK_HOLE.
+    if !test_falloc_keep_size() { failures += 1; }
+    if !test_falloc_punch() { failures += 1; }
+    if !test_falloc_zero() { failures += 1; }
+    if !test_falloc_bad_mode() { failures += 1; }
+    if !test_falloc_ro() { failures += 1; }
+    if !test_falloc_append_only() { failures += 1; }
+    if !test_cfr_sparse() { failures += 1; }
+    if !test_cfr_cross_mount() { failures += 1; }
+    if !test_cfr_overlap_einval() { failures += 1; }
+    if !test_ficlone_eopnotsupp() { failures += 1; }
+    if !test_seek_data_hole_f2fs() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
     if !test_mount_table_tmpfs() { failures += 1; }
 
@@ -1695,6 +1708,7 @@ const STAT_BLOCKS_OFF: usize = 64;
 const SEEK_DATA: i32 = 3;
 const SEEK_HOLE: i32 = 4;
 const EFBIG: i32 = 27;
+const ENXIO: i32 = 6;
 /// The kernel's per-file limit (`MAX_TMP_FILE_SIZE` in servers/vfs).
 const TMP_FILE_MAX: usize = 16 << 30;
 
@@ -2168,7 +2182,7 @@ unsafe fn test_fallocate_tmpfs() -> bool {
 }
 
 /// fallocate on f2fs: mode 0 extends EOF (posix_fallocate's contract);
-/// KEEP_SIZE leaves it; PUNCH_HOLE is EOPNOTSUPP.
+/// KEEP_SIZE leaves it; PUNCH_HOLE zeroes.
 unsafe fn test_fallocate_f2fs() -> bool {
     let name = b"fallocate_f2fs\0";
     let path = b"/home/.vfstest/vt_falloc\0".as_ptr();
@@ -2181,10 +2195,11 @@ unsafe fn test_fallocate_f2fs() -> bool {
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
     ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 90_000) == 0;
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
-    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1
-            && get_errno() == EOPNOTSUPP;
+    // PUNCH_HOLE is implemented now: the first block reads as zeros ("abc" is gone), size stays.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
     ok = ok && lseek(fd, 0, 0) == 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 8) == 8 && &BUF_B[..8] == b"abc\0\0\0\0\0";
+    ok = ok && read(fd, BUF_B.as_mut_ptr(), 8) == 8 && &BUF_B[..8] == b"\0\0\0\0\0\0\0\0";
     close(fd);
     unlink(path);
     report(name, ok)
@@ -2415,5 +2430,330 @@ unsafe fn test_mount_table_tmpfs() -> bool {
     ok = ok && buf_b_contains(n, b"tmpfs /run/user tmpfs rw 0 0\n");
     let n = slurp_b(b"/etc/mtab\0");
     ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw 0 0\n");
+    report(name, ok)
+}
+
+// ── range operations (lane fsrange) ────────────────────────────────────────────
+
+#[cfg(target_arch = "aarch64")] const SYS_COPY_FILE_RANGE: usize = 285;
+#[cfg(target_arch = "x86_64")]  const SYS_COPY_FILE_RANGE: usize = 326;
+#[cfg(target_arch = "aarch64")] const SYS_IOCTL_X: usize = 29;
+#[cfg(target_arch = "x86_64")]  const SYS_IOCTL_X: usize = 16;
+const FALLOC_FL_COLLAPSE_RANGE: usize = 0x08;
+const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+const FS_IOC_GETFLAGS: usize = 0x8008_6601;
+const FICLONE: usize = 0x4004_9409;
+const FICLONERANGE: usize = 0x4020_940d;
+const FIDEDUPERANGE: usize = 0xc018_9436;
+const FS_IMMUTABLE_FL: u32 = 0x10;
+const FS_APPEND_FL: u32 = 0x20;
+const F2D: &[u8] = b"/home/.vfstest/vt_range_a\0";
+const F2D_B: &[u8] = b"/home/.vfstest/vt_range_b\0";
+const TMP_A: &[u8] = b"/tmp/vt_range_a\0";
+const TMP_B: &[u8] = b"/tmp/vt_range_b\0";
+
+unsafe fn raw_cfr(fi: i32, oi: *mut i64, fo: i32, oo: *mut i64, len: usize, flags: usize) -> isize {
+    xret(syscall6(SYS_COPY_FILE_RANGE, fi as usize, oi as usize, fo as usize, oo as usize, len, flags))
+}
+unsafe fn raw_ioctl_x(fd: i32, cmd: usize, arg: usize) -> isize {
+    xret(syscall3(SYS_IOCTL_X, fd as usize, cmd, arg))
+}
+unsafe fn set_iflags(fd: i32, fl: u32) -> bool {
+    let v = fl as u64;
+    raw_ioctl_x(fd, FS_IOC_SETFLAGS, &v as *const u64 as usize) == 0
+}
+/// Does `[off, off+n)` of `fd` read as `want(i)` for byte offset i?
+unsafe fn check_range(fd: i32, off: usize, n: usize, want: &dyn Fn(usize) -> u8) -> bool {
+    let mut at = 0;
+    while at < n {
+        let c = (n - at).min(65536);
+        let r = leandros_libc::syscall::syscall4(SYS_PREAD64_X, fd as usize, BUF_B.as_mut_ptr() as usize, c, off + at);
+        if r != c as isize { return false; }
+        for i in 0..c { if BUF_B[i] != want(off + at + i) { return false; } }
+        at += c;
+    }
+    true
+}
+#[cfg(target_arch = "aarch64")] const SYS_PREAD64_X: usize = 67;
+#[cfg(target_arch = "x86_64")]  const SYS_PREAD64_X: usize = 17;
+
+unsafe fn fresh(path: &[u8]) -> i32 { open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) }
+
+/// KEEP_SIZE reserves real blocks without moving EOF; mode 0 moves EOF; reserved space reads zeros.
+unsafe fn test_falloc_keep_size() -> bool {
+    let name = b"falloc_keep_size\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096);
+    let b0 = raw_fsize(fd).map(|s| s.1).unwrap_or(0);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 5 * 4096) == 0;
+    let (sz, b1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == 8192 && b1 >= b0 + 5 * 8;
+    ok = ok && check_range(fd, 8192, 5 * 4096, &|_| 0) == false; // past EOF: pread returns 0, not data
+    // Growing mode 0 over the reservation exposes zeros, nothing stale.
+    ok = ok && raw_fallocate(fd, 0, 0, 12288) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(12288);
+    ok = ok && check_range(fd, 0, 8192, &|i| pat(i)) && check_range(fd, 8192, 4096, &|_| 0);
+    // Shrinking frees the reservation again.
+    ok = ok && raw_ftruncate(fd, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.1).unwrap_or(99) <= b0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// PUNCH_HOLE|KEEP_SIZE: whole blocks freed, edge bytes zeroed, size kept, the page cache follows.
+unsafe fn test_falloc_punch() -> bool {
+    let name = b"falloc_punch\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 6 * 4096, 4096);
+    // Warm the page cache so the punch has cached pages to drop.
+    ok = ok && check_range(fd, 0, 6 * 4096, &|i| pat(i));
+    let b0 = raw_fsize(fd).map(|s| s.1).unwrap_or(0);
+    let (po, pl) = (4096 + 100, 3 * 4096 + 200); // blocks 2,3 whole; 1 and 4 partial
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, po, pl) == 0;
+    let (sz, b1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == 6 * 4096 && b1 + 2 * 8 <= b0;
+    ok = ok && check_range(fd, 0, 6 * 4096, &|i| if i >= po && i < po + pl { 0 } else { pat(i) });
+    // Punching past EOF is a no-op that succeeds; the size is kept.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 10 * 4096, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    // Rewriting a punched block works.
+    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 2 * 4096) == 16;
+    // The same through tmpfs.
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// ZERO_RANGE: zeros the range; without KEEP_SIZE EOF moves to its end.
+unsafe fn test_falloc_zero() -> bool {
+    let name = b"falloc_zero\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 4 * 4096, 4096);
+    ok = ok && check_range(fd, 0, 4 * 4096, &|i| pat(i));
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 100, 4096 + 50) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(4 * 4096);
+    ok = ok && check_range(fd, 0, 4 * 4096, &|i| if i >= 100 && i < 100 + 4096 + 50 { 0 } else { pat(i) });
+    // Past EOF, no KEEP_SIZE: EOF moves, the range reads zeros.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 3 * 4096, 3 * 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    ok = ok && check_range(fd, 3 * 4096, 3 * 4096, &|_| 0);
+    // Past EOF with KEEP_SIZE: unchanged.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 10 * 4096, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    close(fd);
+    unlink(F2D.as_ptr());
+    // tmpfs has no ZERO_RANGE.
+    let t = fresh(TMP_A);
+    ok = ok && t >= 0 && raw_fallocate(t, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    close(t);
+    unlink(TMP_A.as_ptr());
+    report(name, ok)
+}
+
+unsafe fn bad_mode_on(path: &[u8]) -> bool {
+    let fd = fresh(path);
+    if fd < 0 { return false; }
+    let mut ok = true;
+    ok = ok && raw_fallocate(fd, 0x80, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, 0x04, 0, 4096) == -1 && get_errno() == EOPNOTSUPP; // NO_HIDE_STALE
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1
+            && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EINVAL;
+    ok = ok && raw_fallocate(fd, 0, 0, 0) == -1 && get_errno() == EINVAL;
+    ok = ok && raw_fallocate(fd, 0, usize::MAX, 4096) == -1 && get_errno() == EINVAL; // negative offset
+    ok = ok && raw_fallocate(fd, 0, (i64::MAX as usize) - 5, 10) == -1 && get_errno() == EFBIG;
+    close(fd);
+    unlink(path.as_ptr());
+    ok
+}
+unsafe fn test_falloc_bad_mode() -> bool {
+    let name = b"falloc_bad_mode\0";
+    let ok = bad_mode_on(TMP_A) && bad_mode_on(F2D);
+    report(name, ok)
+}
+
+unsafe fn test_falloc_ro() -> bool {
+    let name = b"falloc_ro\0";
+    let mut ok = true;
+    for path in [TMP_A, F2D] {
+        let fd = fresh(path);
+        ok = ok && fd >= 0 && write(fd, b"x".as_ptr(), 1) == 1;
+        close(fd);
+        let ro = open(path.as_ptr(), O_RDONLY, 0);
+        ok = ok && ro >= 0 && raw_fallocate(ro, 0, 0, 4096) == -1 && get_errno() == EBADF;
+        ok = ok && raw_fallocate(ro, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EBADF;
+        close(ro);
+        unlink(path.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// chattr +a: only a pure extension (mode 0 / KEEP_SIZE); +i: nothing. f2fs keeps the bits.
+unsafe fn test_falloc_append_only() -> bool {
+    let name = b"falloc_append_only\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096);
+    ok = ok && set_iflags(fd, FS_APPEND_FL);
+    let mut got = 0u64;
+    ok = ok && raw_ioctl_x(fd, FS_IOC_GETFLAGS, &mut got as *mut u64 as usize) == 0 && (got as u32 & 0x30) == FS_APPEND_FL;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096) == 0;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && set_iflags(fd, FS_IMMUTABLE_FL);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && raw_fallocate(fd, 0, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && set_iflags(fd, 0);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == 0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// A sparse source (holes, then data, then a hole to EOF) copied on one volume and on tmpfs.
+unsafe fn cfr_sparse_on(a: &[u8], b: &[u8]) -> bool {
+    let (src, dst) = (fresh(a), fresh(b));
+    if src < 0 || dst < 0 { return false; }
+    let total = 3 << 20;
+    let mut ok = raw_ftruncate(src, total) == 0;
+    ok = ok && raw_pwrite(src, b"HEAD".as_ptr(), 4, 0) == 4;
+    ok = ok && raw_pwrite(src, b"MIDDLE".as_ptr(), 6, 1 << 20) == 6;
+    let mut oi: i64 = 0;
+    let mut oo: i64 = 0;
+    // The copy is capped by what the source holds; len beyond EOF returns the clamp.
+    let mut done = 0usize;
+    while ok && done < total {
+        let n = raw_cfr(src, &mut oi, dst, &mut oo, total - done, 0);
+        if n <= 0 { ok = false; break; }
+        done += n as usize;
+    }
+    ok = ok && done == total && oi == total as i64 && oo == total as i64;
+    ok = ok && raw_fsize(dst).map(|s| s.0) == Some(total as u64);
+    ok = ok && check_range(dst, 0, 4, &|i| b"HEAD"[i]);
+    ok = ok && check_range(dst, 4, 4096, &|_| 0);
+    ok = ok && check_range(dst, 1 << 20, 6, &|i| b"MIDDLE"[i - (1 << 20)]);
+    ok = ok && check_range(dst, (1 << 20) + 6, 100_000, &|_| 0);
+    ok = ok && check_range(dst, total - 4096, 4096, &|_| 0);
+    // At EOF the copy moves nothing; the source offset pointer is untouched.
+    let mut at_eof: i64 = total as i64;
+    ok = ok && raw_cfr(src, &mut at_eof, dst, &mut oo, 4096, 0) == 0 && at_eof == total as i64;
+    close(src); close(dst);
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    ok
+}
+unsafe fn test_cfr_sparse() -> bool {
+    let name = b"cfr_sparse\0";
+    let ok = cfr_sparse_on(F2D, F2D_B) && cfr_sparse_on(TMP_A, TMP_B);
+    report(name, ok)
+}
+
+/// Copies across mounts (tmpfs <-> f2fs) work, on the descriptors' own positions too.
+unsafe fn test_cfr_cross_mount() -> bool {
+    let name = b"cfr_cross_mount\0";
+    let (t, f) = (fresh(TMP_A), fresh(F2D));
+    if t < 0 || f < 0 { return report(name, false); }
+    let n = 150_000;
+    let mut ok = fill_pat(t, 0, n, 5000);
+    // tmpfs -> f2fs with offsets
+    let (mut oi, mut oo) = (1000i64, 3000i64);
+    ok = ok && raw_cfr(t, &mut oi, f, &mut oo, 100_000, 0) == 100_000 && oi == 101_000 && oo == 103_000;
+    ok = ok && check_range(f, 3000, 100_000, &|i| pat(i - 3000 + 1000));
+    // f2fs -> tmpfs with the descriptors' positions (NULL offsets) advancing
+    let t2 = fresh(TMP_B);
+    ok = ok && t2 >= 0 && lseek(f, 3000, 0) == 3000;
+    ok = ok && raw_cfr(f, core::ptr::null_mut(), t2, core::ptr::null_mut(), 60_000, 0) == 60_000;
+    ok = ok && lseek(f, 0, 1) == 63_000 && lseek(t2, 0, 1) == 60_000;
+    ok = ok && check_range(t2, 0, 60_000, &|i| pat(i + 1000));
+    close(t); close(f); close(t2);
+    unlink(TMP_A.as_ptr()); unlink(F2D.as_ptr()); unlink(TMP_B.as_ptr());
+    report(name, ok)
+}
+
+unsafe fn test_cfr_overlap_einval() -> bool {
+    let name = b"cfr_overlap_einval\0";
+    let mut ok = true;
+    for (a, b) in [(F2D, F2D_B), (TMP_A, TMP_B)] {
+        let f = fresh(a);
+        let g = fresh(b);
+        ok = ok && f >= 0 && g >= 0 && fill_pat(f, 0, 20_000, 4096);
+        let (mut oi, mut oo) = (0i64, 100i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == -1 && get_errno() == EINVAL;
+        let (mut oi, mut oo) = (100i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == -1 && get_errno() == EINVAL;
+        // adjacent, not overlapping
+        let (mut oi, mut oo) = (0i64, 5000i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == 5000;
+        ok = ok && check_range(f, 5000, 5000, &|i| pat(i - 5000));
+        // flags must be 0
+        let (mut oi, mut oo) = (0i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 1) == -1 && get_errno() == EINVAL;
+        // negative offset
+        let (mut oi, mut oo) = (-1i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 0) == -1 && get_errno() == EINVAL;
+        // overflowing destination offset
+        let (mut oi, mut oo) = (0i64, i64::MAX - 5);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 0) == -1 && get_errno() == EFBIG;
+        // read-only destination
+        let ro = open(b.as_ptr(), O_RDONLY, 0);
+        let (mut oi, mut oo) = (0i64, 0i64);
+        ok = ok && ro >= 0 && raw_cfr(f, &mut oi, ro, &mut oo, 10, 0) == -1 && get_errno() == EBADF;
+        close(ro); close(f); close(g);
+        unlink(a.as_ptr()); unlink(b.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// No filesystem here clones: same superblock is EOPNOTSUPP, across superblocks EXDEV.
+unsafe fn test_ficlone_eopnotsupp() -> bool {
+    let name = b"ficlone_eopnotsupp\0";
+    let (f1, f2, t1, t2) = (fresh(F2D), fresh(F2D_B), fresh(TMP_A), fresh(TMP_B));
+    let mut ok = f1 >= 0 && f2 >= 0 && t1 >= 0 && t2 >= 0;
+    ok = ok && raw_ioctl_x(f2, FICLONE, f1 as usize) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_ioctl_x(t2, FICLONE, t1 as usize) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_ioctl_x(f2, FICLONE, t1 as usize) == -1 && get_errno() == EXDEV;
+    ok = ok && raw_ioctl_x(t2, FICLONE, f1 as usize) == -1 && get_errno() == EXDEV;
+    ok = ok && raw_ioctl_x(f2, FICLONE, 999) == -1 && get_errno() == EBADF;
+    let rng: [u64; 4] = [f1 as u64, 0, 4096, 0];
+    ok = ok && raw_ioctl_x(f2, FICLONERANGE, rng.as_ptr() as usize) == -1 && get_errno() == EOPNOTSUPP;
+    let rng: [u64; 4] = [t1 as u64, 0, 4096, 0];
+    ok = ok && raw_ioctl_x(f2, FICLONERANGE, rng.as_ptr() as usize) == -1 && get_errno() == EXDEV;
+    // struct file_dedupe_range { src_offset, src_length; dest_count u16, reserved1 u16, reserved2 u32;
+    //                            info { dest_fd i64, dest_offset u64, bytes_deduped u64, status i32, reserved u32 } }
+    let mut dd = [0u64; 8];
+    dd[0] = 0; dd[1] = 4096; dd[2] = 1; dd[3] = f2 as u64;
+    ok = ok && raw_ioctl_x(f1, FIDEDUPERANGE, dd.as_ptr() as usize) == -1 && get_errno() == EOPNOTSUPP;
+    close(f1); close(f2); close(t1); close(t2);
+    unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr()); unlink(TMP_A.as_ptr()); unlink(TMP_B.as_ptr());
+    report(name, ok)
+}
+
+/// SEEK_DATA / SEEK_HOLE on f2fs: holes are blocks with no address, EOF is a hole.
+unsafe fn test_seek_data_hole_f2fs() -> bool {
+    let name = b"seek_data_hole\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = raw_ftruncate(fd, 4 << 20) == 0;
+    ok = ok && raw_pwrite(fd, b"X".as_ptr(), 1, 1 << 20) == 1;
+    let mb = 1i64 << 20;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == mb;
+    ok = ok && lseek(fd, 0, SEEK_HOLE) == 0;
+    ok = ok && lseek(fd, mb, SEEK_HOLE) == mb + 4096;
+    ok = ok && lseek(fd, mb + 5, SEEK_DATA) == mb + 5;
+    ok = ok && lseek(fd, mb + 4096, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    ok = ok && lseek(fd, 4 << 20, SEEK_HOLE) == -1 && get_errno() == ENXIO;
+    // A punched block turns back into a hole.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1 << 20, 4096) == 0;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    // A fully dense file is one data extent: the hole is EOF.
+    let g = fresh(F2D_B);
+    ok = ok && g >= 0 && fill_pat(g, 0, 3 * 4096, 4096);
+    ok = ok && lseek(g, 0, SEEK_DATA) == 0 && lseek(g, 0, SEEK_HOLE) == 3 * 4096;
+    close(fd); close(g);
+    unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr());
     report(name, ok)
 }

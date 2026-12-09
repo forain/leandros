@@ -12632,6 +12632,55 @@ fn lock_key_of(kind: &VnodeKind) -> Option<LockKey> {
 /// cannot be the lock domain: two processes opening the same path got two
 /// unrelated keys and their fcntl locks never conflicted (sqlite on f2fs: both
 /// podman processes held EXCLUSIVE at once and deleted each other's journal).
+fn mounted_stat(port: u32, file_id: u32) -> Option<(u64, u64)> {
+    let mut st = [0u8; 160];
+    let mut proxy = Message::empty();
+    proxy.tag = VFS_FSTAT;
+    proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+    proxy.data[8..16].copy_from_slice(&(st.as_mut_ptr() as u64).to_le_bytes());
+    let r = call_port(port, proxy);
+    if reply_val(&r) != 0 { return None; }
+    // st_ino at 8 and st_size at 48 on both ABIs.
+    Some((u64::from_le_bytes(st[8..16].try_into().unwrap()), u64::from_le_bytes(st[48..56].try_into().unwrap())))
+}
+
+/// What `copy_file_range(2)` needs to know about an open descriptor (see `fscore::range`).
+pub struct CopyFacts { pub regular: bool, pub readable: bool, pub writable: bool, pub append: bool,
+                       pub sb: u64, pub ino: u64, pub size: u64 }
+
+/// `None` when `fd` is not open. Anything but a tmpfs or mounted-volume file is `regular: false`.
+pub fn copy_facts(pid: u32, fd: usize) -> Option<CopyFacts> {
+    let pid = sched::tgid_of(pid);
+    let (kind, flags) = {
+        let mut tbls = TblSlot::new();
+        let tbl = find_tbl(pid, &mut tbls)?;
+        if !tbl.fds.used(fd) { return None; }
+        (tbl.fds[fd].kind, tbl.fds[fd].flags)
+    };
+    let acc = flags & 3;
+    let mut f = CopyFacts { regular: false, readable: acc != 1 && flags & 0o10000000 == 0,
+                            writable: acc != 0 && flags & 0o10000000 == 0, append: flags & 0o2000 != 0,
+                            sb: 0, ino: 0, size: 0 };
+    match kind {
+        VnodeKind::TmpFile { idx, .. } => {
+            let tmp = TMP_FILES.lock();
+            f.regular = !tmp[idx].is_dir;
+            f.sb = u64::MAX; // every tmpfs file shares one id
+            f.ino = idx as u64;
+            f.size = tmp[idx].len as u64;
+        }
+        VnodeKind::MountedFile { port, file_id } => {
+            let (ino, size) = mounted_stat(port, file_id)?;
+            f.regular = true; // a directory cannot be opened for the read the copy needs
+            f.sb = port as u64;
+            f.ino = ino;
+            f.size = size;
+        }
+        _ => {}
+    }
+    Some(f)
+}
+
 fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
     let mut st = [0u8; 160];
     let mut proxy = Message::empty();
@@ -15099,7 +15148,67 @@ fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
 const FIONREAD: usize = 0x541B;
 const FBIOGET_VSCREENINFO: usize = 0x4600;
 
+/// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
+/// `FICLONERANGE`, `FIDEDUPERANGE`) on a file. `None`: not one of these commands.
+fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message> {
+    const GETFLAGS: usize = 0x8008_6601;
+    const SETFLAGS: usize = 0x4008_6602;
+    const FIEMAP: usize = 0xc020_660b;
+    const FICLONE: usize = 0x4004_9409;
+    const FICLONERANGE: usize = 0x4020_940d;
+    const FIDEDUPERANGE: usize = 0xc018_9436;
+    if !matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
+    let kind = {
+        let mut tbls = TblSlot::new();
+        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return Some(err_reply(-9)) };
+        if !tbl.fds.used(fd) { return Some(err_reply(-9)); }
+        tbl.fds[fd].kind
+    };
+    if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
+        return match kind {
+            VnodeKind::MountedFile { port, file_id } => {
+                let mut proxy = Message::empty();
+                proxy.tag = VFS_IOCTL;
+                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                proxy.data[8..16].copy_from_slice(&(cmd as u64).to_le_bytes());
+                proxy.data[16..24].copy_from_slice(&(arg as u64).to_le_bytes());
+                Some(call_port(port, proxy))
+            }
+            // tmpfs: no chattr flags (all clear) and no extent map.
+            VnodeKind::TmpFile { .. } => Some(match cmd {
+                GETFLAGS => if sched::uaccess::write_user::<u32>(arg, 0) { ok_reply() } else { err_reply(-14) },
+                SETFLAGS => err_reply(-95),
+                _ => err_reply(-95),
+            }),
+            _ => None,
+        };
+    }
+    // Reflink family: no filesystem here implements remap_file_range yet, so the verdict is the
+    // pure dispatch of `fscore::range::clone_dispatch` (EXDEV across superblocks, else EOPNOTSUPP).
+    let me = copy_facts(pid, fd)?;
+    let src_fd: i64 = match cmd {
+        FICLONE => arg as i64,
+        FICLONERANGE => match sched::uaccess::read_user::<[i64; 1]>(arg) { Some(v) => v[0], None => return Some(err_reply(-14)) },
+        // FIDEDUPERANGE: the ioctl fd is the source, the first destination is in the info array.
+        _ => {
+            let n = match sched::uaccess::read_user::<[u16; 12]>(arg + 16) { Some(v) => v[0], None => return Some(err_reply(-14)) };
+            if n == 0 { return Some(ok_reply()); }
+            match sched::uaccess::read_user::<[i64; 1]>(arg + 24) { Some(v) => v[0], None => return Some(err_reply(-14)) }
+        }
+    };
+    if src_fd < 0 { return Some(err_reply(-9)); }
+    let other = match copy_facts(pid, src_fd as usize) { Some(f) => f, None => return Some(err_reply(-9)) };
+    if !me.regular || !other.regular { return Some(err_reply(-22)); }
+    let (dst, src) = if cmd == FIDEDUPERANGE { (&other, &me) } else { (&me, &other) };
+    let _ = src;
+    Some(match fscore::range::clone_dispatch(src.sb, dst.sb, false, dst.writable || cmd == FIDEDUPERANGE, false, false) {
+        Ok(()) => err_reply(-95),
+        Err(e) => make_reply(e.neg()),
+    })
+}
+
 fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
+    if let Some(m) = fs_range_ioctl(pid, fd, cmd, arg) { return m; }
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
@@ -15545,11 +15654,11 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize) -> Message {
 
 /// fallocate(fd, mode, offset, len).
 ///
-/// Supported modes are 0, `FALLOC_FL_KEEP_SIZE` and `FALLOC_FL_PUNCH_HOLE |
-/// FALLOC_FL_KEEP_SIZE` (the last on tmpfs only); anything else is
-/// EOPNOTSUPP, exactly the answer Linux gives for a mode a filesystem lacks.
-/// This used to be a kernel-side `0`, so posix_fallocate "succeeded" while
-/// leaving the file at its old size.
+/// Validation is `fscore::range::falloc_validate` (Linux `vfs_fallocate` order: EBADF, EPERM on an
+/// immutable/append-only inode, EOPNOTSUPP/EINVAL on the mode bits, EINVAL on the range, EISDIR,
+/// EFBIG). tmpfs implements `0`, `KEEP_SIZE` and `PUNCH_HOLE|KEEP_SIZE` (everything else is
+/// EOPNOTSUPP, as Linux tmpfs answers); a mounted volume is asked in chunks of 8 MiB and decides
+/// the rest itself (f2fs: reservation, punch, zero).
 ///
 /// tmpfs really allocates: every page of the range becomes a charged frame
 /// (ENOSPC against the tmpfs budget), and mode 0 moves EOF to the end of the
@@ -15557,20 +15666,31 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize) -> Message {
 fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Message {
     const FALLOC_FL_KEEP_SIZE:  u32 = 0x01;
     const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
-    if offset < 0 || len <= 0 { return err_reply(-22); } // EINVAL
-    let punch = mode == FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
-    if mode != 0 && mode != FALLOC_FL_KEEP_SIZE && !punch { return err_reply(-95); } // EOPNOTSUPP
-    let end = match (offset as u64).checked_add(len as u64) {
-        Some(e) if e <= i64::MAX as u64 => e as usize,
-        _ => return err_reply(-27), // EFBIG
-    };
-    let offset = offset as usize;
+    use fscore::range as rg;
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
     if tbl.fds[fd].flags & O_PATH != 0 { return err_reply(-9); }
+    let acc = tbl.fds[fd].flags & 3;
     let kind = tbl.fds[fd].kind;
     drop(tbls);
+    let punch = mode == FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+    let (is_dir, is_reg, supported) = match kind {
+        VnodeKind::TmpFile { idx, .. } => {
+            let d = TMP_FILES.lock()[idx].is_dir;
+            (d, !d, rg::FALLOC_FL_KEEP_SIZE | rg::FALLOC_FL_PUNCH_HOLE)
+        }
+        // The volume answers EBADF/EPERM and the modes it lacks itself; every mode bit
+        // Linux accepts passes this layer.
+        VnodeKind::MountedFile { .. } => (false, true, rg::FALLOC_SUPPORTED),
+        VnodeKind::Pipe { .. } => return err_reply(-29), // ESPIPE
+        _ => return err_reply(-19), // ENODEV — not a regular file
+    };
+    let writable = match kind { VnodeKind::MountedFile { .. } => true, _ => acc != 0 };
+    let t = rg::Target { writable, is_dir, is_regular: is_reg, iflags: 0, swapfile: false };
+    if let Err(e) = rg::falloc_validate(mode, offset, len, &t, supported) { return make_reply(e.neg()); }
+    let end = (offset as u64 + len as u64) as usize; // validated: no overflow, <= i64::MAX
+    let offset = offset as usize;
     match kind {
         VnodeKind::TmpFile { writable, .. } => {
             let idx = tmp_idx_of(&kind);
@@ -15620,14 +15740,23 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
             ok_reply()
         }
         VnodeKind::MountedFile { port, file_id } => {
-            if punch { return err_reply(-95); } // EOPNOTSUPP
-            let mut proxy = Message::empty();
-            proxy.tag = VFS_FALLOCATE;
-            proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-            proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
-            proxy.data[16..24].copy_from_slice(&(offset as u64).to_le_bytes());
-            proxy.data[24..32].copy_from_slice(&((end - offset) as u64).to_le_bytes());
-            call_port(port, proxy)
+            // Chunks of 8 MiB: the volume holds its lock for one chunk at a time. A failure
+            // after the first chunk keeps what was done, as Linux does.
+            const CHUNK: usize = 8 << 20;
+            let mut at = offset;
+            while at < end {
+                let n = (end - at).min(CHUNK);
+                let mut proxy = Message::empty();
+                proxy.tag = VFS_FALLOCATE;
+                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
+                proxy.data[16..24].copy_from_slice(&(at as u64).to_le_bytes());
+                proxy.data[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+                let r = call_port(port, proxy);
+                if reply_val(&r) < 0 { return r; }
+                at += n;
+            }
+            ok_reply()
         }
         VnodeKind::Pipe { .. } => err_reply(-29), // ESPIPE
         _ => err_reply(-19), // ENODEV — not a regular file
