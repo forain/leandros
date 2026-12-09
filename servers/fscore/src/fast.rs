@@ -1,0 +1,208 @@
+//! `fscore::fast`: direct (no IPC hop, no extra lock) data-path calls the kernel makes on a mounted
+//! filesystem: positional read/write, fstat, page-fault fill, exec read, inode pin/unpin.
+//!
+//! It generalises the f2fs-only direct calls (`f2fs_server::pread_fd` & co): every filesystem
+//! `attach`es a `FastFs` for the port it serves, and the kernel's mmap/exec registries are keyed by
+//! `(SbId, ino)` and call through here. Lookup is a lock-free scan of a small atomic table.
+//!
+//! All offsets are bytes; every call returns a byte count or a negative errno. `None` from a
+//! data-path method means "no direct path here, take the VFS message path" (an `-ENOSYS` a
+//! filesystem returns is a real answer and reaches the caller).
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::types::SbId;
+
+pub const EBADF: isize = -9;
+
+/// Per-filesystem direct entry points. `port` names the mount (the backend finds its own state).
+pub trait FastFs: Sync {
+    /// pread(2) on open-file slot `file_id` for process `pid`; the descriptor's offset is untouched.
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize>;
+    /// pwrite(2); `append` writes at EOF (O_APPEND / RWF_APPEND). Read-only filesystems keep EBADF.
+    fn pwrite(&self, _port: u32, _file_id: u64, _src: *const u8, _len: usize, _pos: u64, _append: bool,
+              _pid: u32) -> Option<isize> { Some(EBADF) }
+    /// read(2)/write(2)/fstat(2) on the descriptor's own offset: not wired to a direct path yet.
+    fn read(&self, _port: u32, _file_id: u64, _dst: *mut u8, _len: usize) -> Option<isize> { None }
+    fn write(&self, _port: u32, _file_id: u64, _src: *const u8, _len: usize) -> Option<isize> { None }
+    fn fstat(&self, _port: u32, _file_id: u64, _stat_ptr: u64) -> Option<isize> { None }
+    /// Inode behind an open-file slot (None: closed, a directory is allowed, or unsupported).
+    fn ino_of(&self, _port: u32, _file_id: u64) -> Option<u64> { None }
+    /// Fill `dst` from inode `ino` for a page fault (mapping holds a pin, no descriptor).
+    fn fault_page(&self, _port: u32, _ino: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
+    /// Read through an open-file slot a demand-paged exec image keeps (the per-open fallback).
+    fn exec_read(&self, _port: u32, _file_id: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
+    /// May executables / mappings be demand-paged from this filesystem at all.
+    fn can_map(&self) -> bool { true }
+    /// Close an open-file slot (callable where sleeping is not allowed).
+    fn close(&self, _port: u32, _file_id: u64) {}
+    /// Keep inode `ino` alive for a mapping / drop that pin.
+    fn pin(&self, _port: u32, _ino: u64) {}
+    fn unpin(&self, _port: u32, _ino: u64) {}
+}
+
+/// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
+/// (never reused), so a lock-free reader that found a port in slot `i` sees that slot's own
+/// superblock and backend for good: a detach + attach on the same port makes a NEW slot.
+const SLOTS: usize = 2048;
+
+struct Slot {
+    port:  u32,
+    sb:    u32,
+    ops:   spin::Once<&'static dyn FastFs>,
+    alive: AtomicBool,
+}
+
+struct Table {
+    /// Written only under WLOCK, before `len` publishes the slot.
+    slots: [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; SLOTS],
+    len:   AtomicUsize,
+}
+// SAFETY: a slot is written once before `len` (Release) covers it and is read-only afterwards.
+unsafe impl Sync for Table {}
+
+static TABLE: Table = Table {
+    slots: [const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; SLOTS],
+    len:   AtomicUsize::new(0),
+};
+
+/// Serialises bind/attach/detach only; lookups never take it.
+static WLOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Newest slot of `port` (reverse scan: a re-bound port's older slots are dead and shadowed).
+#[inline]
+fn latest(port: u32) -> Option<&'static Slot> {
+    if port == 0 { return None; }
+    let n = TABLE.len.load(Ordering::Acquire);
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        // SAFETY: i < len, so the slot was fully written before it was published.
+        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+        if s.port == port { return Some(s); }
+    }
+    None
+}
+
+/// Called when the VFS registers a mount: ties `port` to its superblock for good (even after the
+/// mount is gone, so a page-cache key can still be named while its pages are torn down).
+pub fn bind(port: u32, sb: SbId) {
+    if port == 0 { return; }
+    let _g = WLOCK.lock();
+    if let Some(s) = latest(port) {
+        if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) { return; }
+        s.alive.store(false, Ordering::Release);
+    }
+    push_locked(port, sb, None);
+}
+
+fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
+    let n = TABLE.len.load(Ordering::Relaxed);
+    if n >= SLOTS { return false; }
+    let slot = Slot { port, sb: sb.0, ops: spin::Once::new(), alive: AtomicBool::new(true) };
+    if let Some(o) = ops { slot.ops.call_once(|| o); }
+    // SAFETY: slot n is unpublished and WLOCK serialises writers.
+    unsafe { (*TABLE.slots[n].get()).write(slot); }
+    TABLE.len.store(n + 1, Ordering::Release);
+    true
+}
+
+/// Make `ops` the direct-call backend of the mount served on `port` (superblock `sb`).
+pub fn attach(port: u32, sb: SbId, ops: &'static dyn FastFs) {
+    if port == 0 { return; }
+    let _g = WLOCK.lock();
+    if let Some(s) = latest(port) {
+        if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) && s.ops.get().is_none() {
+            s.ops.call_once(|| ops);
+            return;
+        }
+        s.alive.store(false, Ordering::Release);
+    }
+    push_locked(port, sb, Some(ops));
+}
+
+/// The mount on `port` is gone (its slot stays, dead, so the superblock id is never reassigned).
+pub fn detach(port: u32) {
+    if port == 0 { return; }
+    let _g = WLOCK.lock();
+    if let Some(s) = latest(port) { s.alive.store(false, Ordering::Release); }
+}
+
+#[inline]
+fn find(port: u32) -> Option<(SbId, &'static dyn FastFs)> {
+    let s = latest(port)?;
+    if !s.alive.load(Ordering::Acquire) { return None; }
+    Some((SbId(s.sb), *s.ops.get()?))
+}
+
+/// Superblock id of the mount on `port` once a backend is attached.
+pub fn sb_of(port: u32) -> Option<SbId> { find(port).map(|x| x.0) }
+/// Superblock id `port` was last bound to, alive or not.
+pub fn sb_bound(port: u32) -> Option<SbId> { latest(port).map(|s| SbId(s.sb)) }
+/// True when `port`'s filesystem has a backend attached.
+pub fn attached(port: u32) -> bool { find(port).is_some() }
+
+/// Page-cache key of `(sb, ino)`: 24 bits of superblock id over 40 bits of inode number, so keys of
+/// different filesystems and inodes can never overlap. None when either does not fit (the caller
+/// then refuses to map / cache that inode). Never 0.
+pub fn key_of(sb: SbId, ino: u64) -> Option<u64> {
+    if ino >= 1u64 << 40 || sb.0 as u64 + 1 >= 1u64 << 24 { return None; }
+    Some(((sb.0 as u64 + 1) << 40) | ino)
+}
+/// Key of `ino` on the mount at `port` (also while it is being torn down).
+pub fn key_of_port(port: u32, ino: u64) -> Option<u64> { key_of(sb_bound(port)?, ino) }
+/// `(mount port, inode)` back from a key made by `key_of` (port 0 if the superblock is unknown).
+pub fn port_ino_of_key(key: u64) -> (u32, u64) {
+    let sb = (key >> 40).wrapping_sub(1) as u32;
+    let ino = key & ((1u64 << 40) - 1);
+    let n = TABLE.len.load(Ordering::Acquire);
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        // SAFETY: i < len, so the slot was fully written before it was published.
+        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+        if s.sb == sb { return (s.port, ino); }
+    }
+    (0, ino)
+}
+/// Inclusive key range of every inode of the mount at `port`.
+pub fn key_range_of_port(port: u32) -> Option<(u64, u64)> {
+    let sb = sb_bound(port)?;
+    Some((key_of(sb, 0)?, key_of(sb, (1u64 << 40) - 1)?))
+}
+
+pub fn pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
+    find(port)?.1.pread(port, file_id, dst, len, pos, pid)
+}
+pub fn pwrite(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+    find(port)?.1.pwrite(port, file_id, src, len, pos, append, pid)
+}
+pub fn read(port: u32, file_id: u64, dst: *mut u8, len: usize) -> Option<isize> {
+    find(port)?.1.read(port, file_id, dst, len)
+}
+pub fn write(port: u32, file_id: u64, src: *const u8, len: usize) -> Option<isize> {
+    find(port)?.1.write(port, file_id, src, len)
+}
+pub fn fstat(port: u32, file_id: u64, stat_ptr: u64) -> Option<isize> {
+    find(port)?.1.fstat(port, file_id, stat_ptr)
+}
+/// `(superblock, inode)` behind an open-file slot, when the filesystem can be mapped / exec'd.
+pub fn ino_of(port: u32, file_id: u64) -> Option<(SbId, u64)> {
+    let (sb, f) = find(port)?;
+    if !f.can_map() { return None; }
+    let ino = f.ino_of(port, file_id)?;
+    key_of(sb, ino)?;
+    Some((sb, ino))
+}
+pub fn fault_page(port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+    match find(port) { Some((_, f)) => f.fault_page(port, ino, dst, len, pos), None => EBADF }
+}
+pub fn exec_read(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+    match find(port) { Some((_, f)) => f.exec_read(port, file_id, dst, len, pos), None => EBADF }
+}
+/// Whether an exec image may be backed by an open-file slot of `port`.
+pub fn can_exec(port: u32) -> bool { find(port).map_or(false, |x| x.1.can_map()) }
+pub fn close(port: u32, file_id: u64) {
+    if let Some((_, f)) = find(port) { f.close(port, file_id); }
+}
+pub fn pin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.pin(port, ino); } }
+pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(port, ino); } }

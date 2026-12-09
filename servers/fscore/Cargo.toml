@@ -10,8 +10,12 @@ crate-type = ["rlib"]
 default = ["kernel"]
 # Kernel-only parts (ipc Message based `legacy` hook). Off for host tests.
 kernel = ["dep:ipc"]
+# Page store over the kernel page cache (`mm::pagecache`); xfs/f2fs servers turn it on.
+kstore = ["dep:mm", "dep:sched"]
 
 [dependencies]
 spin   = { workspace = true }
 xattr  = { path = "../xattr" }
 ipc    = { path = "../../ipc", optional = true }
+mm     = { path = "../../mm", optional = true }
+sched  = { path = "../../sched", optional = true }

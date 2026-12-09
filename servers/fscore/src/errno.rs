@@ -24,7 +24,7 @@ pub type R<T> = Result<T, Errno>;
 macro_rules! errnos { ($($n:ident = $v:expr),* $(,)?) => { $(pub const $n: Errno = Errno($v);)* } }
 errnos! {
     EPERM = 1, ENOENT = 2, EIO = 5, ENXIO = 6, E2BIG = 7, EBADF = 9, EAGAIN = 11, ENOMEM = 12,
-    EACCES = 13, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21,
+    EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, EXDEV = 18, ENODEV = 19, ENOTDIR = 20, EISDIR = 21,
     EINVAL = 22, EFBIG = 27, ENOSPC = 28, ESPIPE = 29, EROFS = 30, EMLINK = 31, ERANGE = 34,
     ENAMETOOLONG = 36, ENOSYS = 38, ENOTEMPTY = 39, ELOOP = 40, ENODATA = 61, EOVERFLOW = 75,
     EOPNOTSUPP = 95, ESTALE = 116, ENOTCONN = 107, ENOTTY = 25, EDQUOT = 122,

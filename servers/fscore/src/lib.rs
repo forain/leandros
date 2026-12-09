@@ -10,9 +10,18 @@
 
 extern crate alloc;
 
+pub mod acl;
 pub mod errno;
+pub mod fast;
+pub mod filemap;
+pub mod memstore;
 pub mod open;
 pub mod proto;
+pub mod registry;
+#[cfg(feature = "kstore")]
+pub mod kstore;
+#[cfg(feature = "kernel")]
+pub mod serve;
 pub mod traits;
 pub mod types;
 
@@ -22,3 +31,4 @@ pub use errno::*;
 pub use open::{decode_open_reply, Opened, SpecialKind};
 pub use traits::*;
 pub use types::*;
+pub use registry::{DCache, ICache, Mount, Registry, Route};

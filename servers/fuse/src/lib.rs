@@ -81,6 +81,22 @@ pub(crate) fn reply(v: i64) -> Message {
 }
 
 /// Register `/dev/fuse` (char 10:229). Returns the device server's port.
+/// `fscore::fast` backend: positional pread/pwrite go straight to the daemon with the caller's
+/// credentials; mmap/exec stay on the message path (a fault cannot wait for the daemon).
+struct FuseFast;
+static FUSE_FAST: FuseFast = FuseFast;
+
+impl fscore::fast::FastFs for FuseFast {
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
+        Some(ops::fast_pread(port, file_id, dst as u64, len, pos, pid))
+    }
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+        Some(ops::fast_pwrite(port, file_id, src as u64, len, pos, append, pid))
+    }
+    fn can_map(&self) -> bool { false }
+    fn close(&self, port: u32, file_id: u64) { ops::fast_close(port, file_id) }
+}
+
 pub fn init(owner_pid: u32) -> Option<u32> {
     let p = port::create(owner_pid)?;
     port::register_kernel_handler(p, dev_handle);
@@ -333,6 +349,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     };
     vfs_server::register_mount(prefix, p, source, fstype);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
+    if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
     sched::wake_poll();
     0
 }

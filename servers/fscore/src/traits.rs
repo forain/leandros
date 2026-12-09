@@ -75,6 +75,9 @@ pub trait FileOps {
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     fn write_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// Cached read into user-or-kernel memory `dst` (TRANSITIONAL until the filemap lane owns the
+    /// page cache: the filesystem fills `dst` itself through its own cache). Returns bytes read.
+    fn read_user(&self, _ino: Ino, _off: u64, _dst: *mut u8, _len: usize) -> R<usize> { Err(EOPNOTSUPP) }
 }
 
 pub trait AddressSpaceOps {
@@ -82,8 +85,29 @@ pub trait AddressSpaceOps {
     fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
     /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// Read `buf.len()` bytes at byte offset `off` (the page-cache fill of a miss: one contiguous run of
+    /// whole pages starting at a page boundary). Returns the bytes that exist (short at end of file;
+    /// the caller zero-fills the rest). Default: [`read_pages`](Self::read_pages) page by page; a
+    /// filesystem that can read an extent run in one go overrides it.
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let mut done = 0usize;
+        let mut pg = off / 4096;
+        for chunk in buf.chunks_mut(4096) {
+            let mut page = [0u8; 4096];
+            let n = { let mut one: [&mut [u8; 4096]; 1] = [&mut page]; self.read_pages(ino, pg, &mut one)? };
+            let n = n.min(chunk.len());
+            chunk[..n].copy_from_slice(&page[..n]);
+            done += n;
+            if n < 4096 { break; }
+            pg += 1;
+        }
+        Ok(done)
+    }
     /// Space/quota reservation.
     fn write_begin(&self, _ino: Ino, _off: u64, _len: u64, _cx: &Cx) -> R<()> { Ok(()) }
+    /// A `write_begin(off, reserved)` reservation was only used for `done` bytes (short write / failed mkwrite):
+    /// give the rest back.
+    fn write_end(&self, _ino: Ino, _off: u64, _reserved: u64, _done: u64) {}
     /// `WritePolicy::Through`.
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// `WritePolicy::Back`.

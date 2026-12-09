@@ -812,6 +812,34 @@ pub fn truncate(key: u64, size: u64) {
     for phys in gone { crate::pageref::unref_or_free(phys, 0); }
 }
 
+/// Dirty pages of the files with keys in `lo..=hi`.
+pub fn dirty_in(lo: u64, hi: u64) -> usize {
+    if DIRTY.load(Ordering::Relaxed) == 0 { return 0; }
+    let c = cache_lock();
+    c.files.range(lo..=hi).map(|(_, f)| f.ndirty as usize).sum()
+}
+
+/// Drop the pages `first..=last` of `key` (dirty or not; fills in flight are doomed), keeping the
+/// file's entry: size, read-ahead state and users stay. A mapping keeps its frame, detached.
+pub fn invalidate_range(key: u64, first: u64, last: u64) {
+    let gone = {
+        let mut c = cache_lock();
+        let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
+        fe.atime_ok = 0;
+        let doomed: Vec<u64> = fe.pages.range(first..=last).map(|(k, _)| *k).collect();
+        let mut v: Vec<usize> = Vec::new();
+        for pg in doomed {
+            let p = *fe.pages.get(&pg).unwrap();
+            if p.state == ST_FILLING { fe.pages.get_mut(&pg).unwrap().flags |= F_STALE; continue; }
+            fe.pages.remove(&pg);
+            note_gone(&p, fe);
+            if p.phys != 0 { v.push(p.phys); }
+        }
+        v
+    };
+    for phys in gone { crate::pageref::unref_or_free(phys, 0); }
+}
+
 // ── reclaim ───────────────────────────────────────────────────────────────────
 
 /// Before a fill of `n` pages: keep the cache under its cap and free memory

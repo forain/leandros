@@ -1,0 +1,363 @@
+//! Mount registry (fscommon.md sec. 4): one `Mount` per mounted superblock, the single
+//! source of `st_dev`, `fsid` and the mount id, plus a lock-free routing snapshot.
+//!
+//! * `st_dev` is the backing block device's dev_t, or an anonymous `0:N` minor handed
+//!   out by one allocator (lowest free minor, reused after umount, like Linux `ida`).
+//!   Minors below `ANON_FIRST` are reserved for fixed legacy numbers (0:1, tmpfs roots).
+//! * Routing reads the current snapshot without taking any lock: readers register in one
+//!   of two epoch counters, writers (mount/umount, rare) build a fresh immutable snapshot,
+//!   swap the pointer, then wait for the readers of the old epoch to drain before freeing.
+//!   A mount/umount therefore costs a Vec clone; a path lookup costs two atomic RMWs.
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use spin::Mutex;
+
+use crate::traits::Fs;
+use crate::types::{FsInfo, SbId};
+
+/// Placeholder for the per-mount dentry cache (lane 5).
+pub struct DCache;
+/// Placeholder for the per-mount inode cache (lane 5).
+pub struct ICache;
+
+/// First minor handed out by the anonymous allocator.
+pub const ANON_FIRST: u32 = 64;
+/// First mount id handed out (Linux numbers the initial mounts from the low twenties).
+pub const MNT_ID_FIRST: u32 = 20;
+
+/// Linux dev_t encoding (glibc `makedev`): major in bits 8..20 + 32.., minor split around bit 8.
+pub const fn makedev(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (major as u64, minor as u64);
+    ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
+}
+/// Inverse of [`makedev`].
+pub const fn dev_major_minor(dev: u64) -> (u32, u32) {
+    ((((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32, ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32)
+}
+
+pub struct Mount {
+    pub id: SbId,
+    /// Mount id as `/proc/self/mountinfo` prints it and `statx` reports it.
+    pub mnt_id: u32,
+    /// IPC port of the legacy server (0 for a VFS-served mount).
+    pub port: u32,
+    pub dev: u64,
+    /// `statfs.f_fsid`: (major, minor) of `dev`.
+    pub fsid: [u32; 2],
+    pub mnt_flags: u32,
+    /// Where the mount is attached (routing key), no trailing slash except "/".
+    pub prefix: Vec<u8>,
+    pub fstype: &'static str,
+    pub fs: Option<Arc<dyn Fs>>,
+    pub info: Option<FsInfo>,
+    pub dcache: Option<Arc<DCache>>,
+    pub icache: Option<Arc<ICache>>,
+    /// `dev` came from the anonymous allocator and returns to it on removal.
+    anon: bool,
+}
+
+/// What a lookup hands back: plain data, no reference into the snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub id: SbId,
+    pub mnt_id: u32,
+    pub port: u32,
+    pub dev: u64,
+    pub fsid: [u32; 2],
+    pub mnt_flags: u32,
+    /// Length of the matched prefix.
+    pub plen: usize,
+}
+
+impl Mount {
+    fn route(&self) -> Route {
+        Route { id: self.id, mnt_id: self.mnt_id, port: self.port, dev: self.dev, fsid: self.fsid,
+                mnt_flags: self.mnt_flags, plen: self.prefix.len() }
+    }
+    fn covers(&self, path: &[u8]) -> bool {
+        let pb = &self.prefix[..];
+        path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
+    }
+}
+
+/// Immutable routing table, longest prefix first.
+pub struct Snapshot {
+    pub mounts: Vec<Arc<Mount>>,
+}
+
+impl Snapshot {
+    pub fn route(&self, path: &[u8]) -> Option<Route> {
+        self.mounts.iter().find(|m| m.covers(path)).map(|m| m.route())
+    }
+}
+
+struct Writer {
+    next_sb: u32,
+    next_mnt: u32,
+    /// Bit n = anonymous minor n in use.
+    anon: Vec<u64>,
+}
+
+pub struct Registry {
+    cur: AtomicPtr<Snapshot>,
+    epoch: AtomicUsize,
+    readers: [AtomicUsize; 2],
+    w: Mutex<Writer>,
+    /// Swapped-out snapshots not yet proven unreferenced (addresses).
+    retired: Mutex<Vec<usize>>,
+}
+
+static EMPTY: Snapshot = Snapshot { mounts: Vec::new() };
+
+impl Registry {
+    pub const fn new() -> Self {
+        Self {
+            cur: AtomicPtr::new(core::ptr::null_mut()),
+            epoch: AtomicUsize::new(0),
+            readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            retired: Mutex::new(Vec::new()),
+            w: Mutex::new(Writer { next_sb: 1, next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
+        }
+    }
+
+    /// Run `f` on the current snapshot without taking a lock. `f` must not block.
+    pub fn read<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {
+        let slot = loop {
+            let e = self.epoch.load(SeqCst);
+            self.readers[e & 1].fetch_add(1, SeqCst);
+            if self.epoch.load(SeqCst) == e { break e & 1; }
+            self.readers[e & 1].fetch_sub(1, SeqCst);
+        };
+        let p = self.cur.load(SeqCst);
+        let r = f(if p.is_null() { &EMPTY } else { unsafe { &*p } });
+        self.readers[slot].fetch_sub(1, SeqCst);
+        r
+    }
+
+    pub fn route(&self, path: &[u8]) -> Option<Route> { self.read(|s| s.route(path)) }
+    pub fn by_port(&self, port: u32) -> Option<Route> {
+        self.read(|s| s.mounts.iter().find(|m| m.port == port && port != 0).map(|m| m.route()))
+    }
+    pub fn by_dev(&self, dev: u64) -> Option<Route> {
+        self.read(|s| s.mounts.iter().find(|m| m.dev == dev).map(|m| m.route()))
+    }
+    pub fn by_prefix(&self, prefix: &[u8]) -> Option<Route> {
+        self.read(|s| s.mounts.iter().find(|m| m.prefix == prefix).map(|m| m.route()))
+    }
+    pub fn len(&self) -> usize { self.read(|s| s.mounts.len()) }
+
+    /// Publish `list` (already sorted) as the new snapshot and retire the old one.
+    fn publish(&self, list: Vec<Arc<Mount>>) {
+        let new = Box::into_raw(Box::new(Snapshot { mounts: list }));
+        let old = self.cur.swap(new, SeqCst);
+        self.epoch.fetch_add(1, SeqCst);
+        // A snapshot is freed only once BOTH reader slots are empty at a moment after it was
+        // swapped out (every reader that could hold it incremented before the swap and stays
+        // counted). On a timeout it stays on the retire list for a later publish: never freed
+        // under a reader.
+        let mut retired = self.retired.lock();
+        if !old.is_null() { retired.push(old as usize); }
+        let mut spins = 0u64;
+        while self.readers[0].load(SeqCst) != 0 || self.readers[1].load(SeqCst) != 0 {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 200_000_000 { return; }
+        }
+        for p in retired.drain(..) { drop(unsafe { Box::from_raw(p as *mut Snapshot) }); }
+    }
+
+    fn current(&self) -> Vec<Arc<Mount>> {
+        // Writers are serialized by `w`, so reading the pointer plainly is fine.
+        let p = self.cur.load(SeqCst);
+        if p.is_null() { Vec::new() } else { unsafe { (*p).mounts.clone() } }
+    }
+
+    fn sorted(mut v: Vec<Arc<Mount>>) -> Vec<Arc<Mount>> {
+        v.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+        v
+    }
+
+    fn anon_alloc(w: &mut Writer) -> u64 {
+        let mut n = ANON_FIRST as usize;
+        loop {
+            let (i, b) = (n / 64, n % 64);
+            if i >= w.anon.len() { w.anon.resize(i + 1, 0); }
+            if w.anon[i] & (1 << b) == 0 { w.anon[i] |= 1 << b; return makedev(0, n as u32); }
+            n += 1;
+        }
+    }
+    fn anon_release(w: &mut Writer, dev: u64) {
+        let (maj, min) = dev_major_minor(dev);
+        if maj != 0 || min < ANON_FIRST { return; }
+        let (i, b) = (min as usize / 64, min as usize % 64);
+        if let Some(x) = w.anon.get_mut(i) { *x &= !(1 << b); }
+    }
+
+    /// Allocate an anonymous `0:N` device number outside any mount (superblocks that live in
+    /// the mount-namespace layer); give it back with [`Registry::anon_free`].
+    pub fn anon_dev(&self) -> u64 { Self::anon_alloc(&mut self.w.lock()) }
+    pub fn anon_free(&self, dev: u64) { Self::anon_release(&mut self.w.lock(), dev) }
+
+    /// Fresh mount id (monotonic, never reused).
+    pub fn alloc_mnt_id(&self) -> u32 { let mut w = self.w.lock(); let i = w.next_mnt; w.next_mnt += 1; i }
+
+    /// Register a mount at `prefix`. `dev` is the backing device's dev_t or a fixed anonymous
+    /// number (kept as given when no other mount uses it); `None`, 0, or a clash allocates an
+    /// anonymous minor. The newest entry wins among equal prefixes.
+    pub fn add(&self, prefix: &[u8], port: u32, fstype: &'static str, dev: Option<u64>, mnt_flags: u32) -> Route {
+        let mut w = self.w.lock();
+        let mut list = self.current();
+        let (dev, anon) = match dev.filter(|&d| d != 0 && !list.iter().any(|m| m.dev == d)) {
+            Some(d) => (d, false),
+            None => (Self::anon_alloc(&mut w), true),
+        };
+        let id = w.next_sb; w.next_sb += 1;
+        let mnt_id = w.next_mnt; w.next_mnt += 1;
+        let (maj, min) = dev_major_minor(dev);
+        let m = Arc::new(Mount {
+            id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
+            fs: None, info: None, dcache: None, icache: None, anon,
+        });
+        let r = m.route();
+        list.insert(0, m);
+        self.publish(Self::sorted(list));
+        r
+    }
+
+    /// Drop the mount at `prefix` served on `port`, returning its anonymous minor to the pool.
+    pub fn remove(&self, prefix: &[u8], port: u32) -> bool {
+        let mut w = self.w.lock();
+        let mut list = self.current();
+        let Some(i) = list.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
+        let old = list.remove(i);
+        if old.anon { Self::anon_release(&mut w, old.dev); }
+        self.publish(list);
+        true
+    }
+
+    /// Rebuild the entry at `prefix`/`port` with `f` applied (flags, new prefix after pivot_root).
+    fn edit(&self, prefix: &[u8], port: u32, f: impl Fn(&Mount) -> Mount) -> bool {
+        let _w = self.w.lock();
+        let mut list = self.current();
+        let Some(i) = list.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
+        list[i] = Arc::new(f(&list[i]));
+        self.publish(Self::sorted(list));
+        true
+    }
+
+    fn clone_with(o: &Mount, prefix: Vec<u8>, mnt_flags: u32) -> Mount {
+        Mount { id: o.id, mnt_id: o.mnt_id, port: o.port, dev: o.dev, fsid: o.fsid, mnt_flags, prefix,
+                fstype: o.fstype, fs: o.fs.clone(), info: o.info, dcache: o.dcache.clone(), icache: o.icache.clone(), anon: o.anon }
+    }
+
+    /// Update the mount flags of the mount at `prefix`/`port` (remount).
+    pub fn set_flags(&self, prefix: &[u8], port: u32, mnt_flags: u32) -> bool {
+        self.edit(prefix, port, |o| Self::clone_with(o, o.prefix.clone(), mnt_flags))
+    }
+    /// Update the mount flags of every mount served on `port`.
+    pub fn set_flags_port(&self, port: u32, mnt_flags: u32) -> bool {
+        let _w = self.w.lock();
+        let mut list = self.current();
+        let mut hit = false;
+        for m in list.iter_mut().filter(|m| m.port == port && port != 0) {
+            *m = Arc::new(Self::clone_with(m, m.prefix.clone(), mnt_flags)); hit = true;
+        }
+        if hit { self.publish(list); }
+        hit
+    }
+    /// Move a mount to a new prefix (pivot_root).
+    pub fn rename(&self, prefix: &[u8], port: u32, new_prefix: &[u8]) -> bool {
+        self.edit(prefix, port, |o| Self::clone_with(o, new_prefix.to_vec(), o.mnt_flags))
+    }
+    /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
+    pub fn route_port(&self, path: &[u8]) -> Option<Route> {
+        self.read(|s| s.mounts.iter().find(|m| m.port != 0 && m.covers(path)).map(|m| m.route()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_encoding_roundtrip() {
+        for (a, b) in [(0, 1), (8, 17), (0, 300), (259, 70000), (4095, 0xfffff)] {
+            assert_eq!(dev_major_minor(makedev(a, b)), (a, b));
+        }
+    }
+
+    #[test]
+    fn route_longest_prefix_and_boundaries() {
+        let r = Registry::new();
+        let root = r.add(b"/", 10, "f2fs", Some(makedev(254, 1)), 0);
+        let mnt = r.add(b"/mnt", 11, "f2fs", Some(makedev(254, 2)), 0);
+        let tmp = r.add(b"/tmp", 0, "tmpfs", Some(makedev(0, 10)), 0);
+        assert_eq!(r.route(b"/etc/x").unwrap().port, 10);
+        assert_eq!(r.route(b"/mnt").unwrap().port, 11);
+        assert_eq!(r.route(b"/mnt/a/b").unwrap().port, 11);
+        assert_eq!(r.route(b"/mntx/a").unwrap().port, 10, "prefix must end at a component");
+        assert_eq!(r.route(b"/tmp/z").unwrap().dev, tmp.dev);
+        assert_ne!(root.dev, mnt.dev);
+        assert_ne!(root.mnt_id, mnt.mnt_id);
+        assert_eq!(r.by_port(11).unwrap().id, mnt.id);
+        assert_eq!(r.by_dev(mnt.dev).unwrap().port, 11);
+        assert_eq!(mnt.fsid, [254, 2]);
+    }
+
+    #[test]
+    fn anon_devs_distinct_and_reused() {
+        let r = Registry::new();
+        let a = r.add(b"/a", 1, "x", None, 0);
+        let b = r.add(b"/b", 2, "x", None, 0);
+        assert_ne!(a.dev, b.dev);
+        assert_eq!(dev_major_minor(a.dev), (0, ANON_FIRST));
+        assert!(r.remove(b"/a", 1));
+        let c = r.add(b"/c", 3, "x", None, 0);
+        assert_eq!(c.dev, a.dev, "lowest free minor is reused after umount");
+        assert!(!r.remove(b"/nope", 1));
+        assert_eq!(r.route(b"/a/f"), None);
+    }
+
+    #[test]
+    fn clashing_block_dev_falls_back_to_anon() {
+        let r = Registry::new();
+        let d = makedev(254, 1);
+        let a = r.add(b"/a", 1, "f2fs", Some(d), 0);
+        let b = r.add(b"/b", 2, "f2fs", Some(d), 0);
+        assert_eq!(a.dev, d);
+        assert_ne!(b.dev, d);
+        assert_eq!(dev_major_minor(b.dev).0, 0);
+    }
+
+    #[test]
+    fn mnt_ids_never_reused() {
+        let r = Registry::new();
+        let a = r.add(b"/a", 1, "x", None, 0);
+        r.remove(b"/a", 1);
+        let b = r.add(b"/a", 1, "x", None, 0);
+        assert!(b.mnt_id > a.mnt_id);
+    }
+
+    #[test]
+    fn concurrent_readers_see_consistent_snapshots() {
+        let r = Arc::new(Registry::new());
+        r.add(b"/", 1, "x", None, 0);
+        let mut th = Vec::new();
+        for _ in 0..4 {
+            let r = r.clone();
+            th.push(std::thread::spawn(move || {
+                for _ in 0..20000 {
+                    let x = r.route(b"/m/f").unwrap();
+                    assert!(x.port == 1 || x.port == 2);
+                }
+            }));
+        }
+        for i in 0..200 {
+            r.add(b"/m", 2, "x", None, i);
+            r.remove(b"/m", 2);
+        }
+        for t in th { t.join().unwrap(); }
+    }
+}

@@ -83,6 +83,7 @@ fuse-server = { path = "../servers/fuse" }
 drm-server = { path = "../servers/drm" }
 pipewire-server = { path = "../servers/pipewire" }
 f2fs-server = { path = "../servers/f2fs" }
+fscore      = { path = "../servers/fscore", default-features = false }
 xfs-server  = { path = "../servers/xfs", optional = true }
 xattr       = { path = "../servers/xattr" }
 net-server  = { path = "../servers/net" }
