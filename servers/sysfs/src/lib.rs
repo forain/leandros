@@ -9,6 +9,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod kern;
 pub mod legacy;
 pub mod tree;
 
@@ -21,7 +22,31 @@ use fscore::synth::Synth;
 struct Mnt { port: u32, fs: Arc<Synth> }
 static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
+/// Registry roots (relative to the mount) refreshed for each `vfs_server::sysfs_ev` area.
+const AREAS: &[(u32, &[&str])] = &[
+    (vfs_server::sysfs_ev::BLOCK, &["class/block", "dev/block", "dev/char"]),
+    (vfs_server::sysfs_ev::INPUT, &["class/input", "dev/char"]),
+    (vfs_server::sysfs_ev::DRM, &["class/drm", "devices", "dev/char"]),
+    (vfs_server::sysfs_ev::V4L, &["class/video4linux", "class/media", "dev/char"]),
+    (vfs_server::sysfs_ev::CLASS, &["class/power_supply", "class/backlight", "class/rtc", "class/leds", "power"]),
+    (vfs_server::sysfs_ev::CPU, &["devices/system/cpu", "devices/cpu"]),
+    (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
+    (vfs_server::sysfs_ev::MODULE, &["module"]),
+];
+
+/// Apply the registries' change events (process context, before the request they precede).
+fn apply_events() {
+    let bits = vfs_server::sysfs_ev::take();
+    if bits == 0 { return; }
+    let Some(fs) = tree() else { return };
+    for (bit, roots) in AREAS {
+        if bits & bit != 0 { for r in *roots { fs.refresh(r); } }
+    }
+    if let Some(ino) = fs.resolve("kernel/uevent_seqnum") { fs.notify(ino); }
+}
+
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
+    apply_events();
     match fscore::serve::get(port) {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
         None => { let mut m = Message::empty(); m.data[0..8].copy_from_slice(&(-5i64 as u64).to_le_bytes()); m }
@@ -40,8 +65,10 @@ pub fn mount(rpi5: bool) -> isize {
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("sysfs", copy, copy);
     tree::build(&fs, rpi5);
+    kern::build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
+    sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv.clone());
     port::register_kernel_handler(p, dispatch);
     let (sb, _) = vfs_server::mnt::sb_create("sysfs", None);

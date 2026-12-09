@@ -439,6 +439,7 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
         }
         i += 1;
     }
+    if i != KNOWN_DISKS.load(Ordering::Acquire) { crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
     KNOWN_DISKS.store(i, Ordering::Release);
 }
 
@@ -470,6 +471,7 @@ fn synced_inner() -> spin::MutexGuard<'static, [BDev; MAX_BDEV]> {
         if gen != SEEN_REMOVED_GEN.load(core::sync::atomic::Ordering::Acquire) {
             SEEN_REMOVED_GEN.store(gen, core::sync::atomic::Ordering::Release);
             retire_removed(&mut b, o);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
         }
         if (o.disk_count)() > KNOWN_DISKS.load(core::sync::atomic::Ordering::Acquire) {
             sync_disks(&mut b);

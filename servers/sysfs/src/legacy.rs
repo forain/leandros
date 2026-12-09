@@ -53,6 +53,7 @@ pub fn node(path: &str) -> Option<Spec> {
     let store: Store = Arc::new(move |data: &[u8], cx: &Cx| {
         if !sysclass::write_allowed(cx.fsuid == 0, cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
         let r = sysclass::write(&pw, data);
+        vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::CLASS);
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }
     });
     Some(Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 },

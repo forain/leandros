@@ -43,12 +43,38 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   (the static children are skipped in the listing). Their link/dir/attr answers become real symlinks, directories and
   attributes (video-writable backlight attrs 0664 gid 44, ACPI tables 0400).
 
+## Registry events (push, no polling)
+`servers/vfs/src/sysfs_ev.rs`: `emit(areas)` (lock-free, any context) ORs an area bit (`BLOCK INPUT DRM V4L CLASS CPU ACPI MODULE`)
+and bumps the uevent sequence number. Emitters: block (`sync_disks` finding new disks, `retire_removed`), evdev `hp_broadcast`
+(input add/remove, DRM `change`), v4l2 `sysfs_add`, `sysclass::set_sysclass_ops/set_acpi_tables`, attribute writes through
+`legacy.rs` (backlight), the kmod registry (add / state / remove). `servers/sysfs/src/lib.rs::apply_events()` runs before every
+fscore request in process context: it `take()`s the bits and calls `Synth::refresh(root)` on the registry roots of each area
+(`AREAS`): provider-made nodes are revalidated (vanished ones forgotten, so lookups answer ENOENT at once) and an attribute whose
+text changed is `notify`'d (POLLPRI|POLLERR). Nothing walks a registry on a timer; the 1 s entry TTL only bounds how long the
+kernel-side dentry cache may keep a name between two requests. `/sys/kernel/uevent_seqnum` is the bus sequence number.
+
+## The path intercepts are gone
+`/sys` is answered only by the synth mount (plus `/sys/fs/cgroup`, a separate cgroup2 mount): the VFS no longer has `sysclass`/`block`
+/`sysdrm`/DRM-identity branches for open/stat/getdents/readlink/statfs/handles (`servers/vfs/src/lib.rs`). The GPU backend's PCI
+identity (`drm_sysfs_attr`) is read by the device attributes of the tree (`tree.rs::pci_attr`, plus `BackendAttrs` for names only a
+backend has). `fscore::serve::Serve::canon` records the symlink-resolved path in open files (`/proc/self/fd` of a directory opened
+through a link, `card0-HDMI-A-1`), set for sysfs. Registered at `class/{rtc,leds,video4linux,media}`, `power`, `devices/cpu` too.
+
+## /sys/kernel, /sys/module
+`servers/sysfs/src/kern.rs`: `/sys/module/<name>/{initstate,coresize,refcnt,taint,parameters/,holders/}` for every module in the kmod
+registry (names from `arch_kmod_report`; no module parameters exist yet, so `parameters/` is empty), `/sys/kernel/uevent_seqnum`,
+`/sys/kernel/security/` (empty directory, the mount point). `/sys/fs/cgroup` stays the cgroup2 mount point.
+
+## Tests
+Suite `systree`: tree checks, `mnttest sysfsmount` (`mount -t sysfs none DIR` in the root namespace, a new mount namespace and a
+uid-1000 user+mount+net namespace, mounted twice, with an alarm so a hang fails), `mnttest sysfshotplug` (uinput device appears in
+and leaves `/sys/class/input`, `uevent_seqnum` moves). `usbunplug` also checks that the unplugged disk leaves `/sys/class/block` and
+returns on re-plug. The `mount -t sysfs` hang of the first lane could not be reproduced on either arch after merging main (the
+regression test stays); the fix `mnttest mountinfo_*` (nested `strtok`) and the cgroup2 mountinfo parent (was literal 1, now the /sys
+mount) are from this lane.
+
 ## Not done (open)
-* The path intercepts in `servers/vfs/src/lib.rs` (about 60 call sites that answer `/sys/class/block`, `sysclass`, `sysdrm`
-  attribute stat/open/readdir/readlink before the mount lookup) still run first. The same paths are now also answered by
-  the synth mount (so bind mounts, mount-namespace aliases and `open_by_handle_at` see one tree), but deleting the intercepts
-  and moving the five registries to push `add/remove/notify` into the `Synth` (instead of being polled) is the next step;
-  `Synth::notify` is ready for it.
-* `/sys/fs/f2fs/<dev>` attributes, `/sys/kernel`, `/sys/module`, uevent `add/remove` broadcasts are not generated.
+* `/sys/fs/f2fs/<dev>/` attributes (needs a per-mount hook in the f2fs server), `/sys/kernel/mm/transparent_hugepage` (no consumer).
+* Blocked pollers are only re-evaluated when the next sysfs request arrives (no waker is wired from `emit` to the poll waiters).
 * Attribute `show` snapshots are cloned per read window (attributes are page-sized); a zero-copy window needs the lock held
   across the user copy.

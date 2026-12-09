@@ -3,7 +3,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use fscore::synth::{Spec, Synth};
+use alloc::vec::Vec;
+use fscore::synth::{DirProvider, Show, Spec, Synth};
 
 use crate::legacy::provider;
 
@@ -46,6 +47,37 @@ fn dirs(s: &Synth, list: &[&str]) { for d in list { let _ = s.add_path(d, Spec::
 fn link(s: &Synth, path: &str, target: &str) { let _ = s.add_path(path, Spec::link(target.as_bytes())); }
 fn text(s: &Synth, path: &str, v: &str) { let _ = s.add_path(path, Spec::text(v)); }
 
+/// What the registered GPU backend says about attribute `name` of the DRM PCI device (its real vendor/device/...),
+/// at the spelling `drm_sysfs_attr` knows.
+fn backend_attr(name: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::from(&b"/sys/devices/pci0000:00/"[..]);
+    path.extend_from_slice(PCI_SLOT.as_bytes());
+    path.push(b'/');
+    path.extend_from_slice(name);
+    let mut buf = [0u8; 512];
+    let n = vfs_server::drm_sysfs_attr(&path, &mut buf)?;
+    Some(buf[..n.min(512)].to_vec())
+}
+
+/// A device attribute: the backend's answer while one is registered, the virtio-gpu default otherwise.
+fn pci_attr(s: &Synth, devdir: &str, name: &str, default: &str) {
+    let (n, d) = (name.as_bytes().to_vec(), default.as_bytes().to_vec());
+    let show: Show = Arc::new(move |out: &mut Vec<u8>| match backend_attr(&n) { Some(v) => out.extend_from_slice(&v), None => out.extend_from_slice(&d) });
+    let _ = s.add_path(&format!("{devdir}/{name}"), Spec::attr(show));
+}
+
+/// Attribute names only a backend knows (not in the static list): looked up on demand.
+struct BackendAttrs;
+impl DirProvider for BackendAttrs {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        backend_attr(name)?;
+        let n = name.to_vec();
+        let show: Show = Arc::new(move |out: &mut Vec<u8>| { if let Some(v) = backend_attr(&n) { out.extend_from_slice(&v); } });
+        Some(Spec::attr(show))
+    }
+    fn entry(&self, _idx: usize) -> Option<(Vec<u8>, Spec)> { None }
+}
+
 pub fn build(s: &Arc<Synth>, rpi5: bool) {
     dirs(s, &["bus/pci/devices", "bus/pci/drivers", "bus/platform/devices", "bus/platform/drivers", "class", "firmware", "fs", "kernel",
               "devices/system"]);
@@ -62,13 +94,14 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     } else {
         link(s, &format!("{devdir}/subsystem"), &format!("{to_sys}/bus/pci"));
         text(s, &format!("{devdir}/uevent"), &pci_uevent());
-        text(s, &format!("{devdir}/vendor"), &format!("0x{PCI_VENDOR:04x}\n"));
-        text(s, &format!("{devdir}/device"), &format!("0x{PCI_DEVICE:04x}\n"));
-        text(s, &format!("{devdir}/subsystem_vendor"), &format!("0x{PCI_SUBVENDOR:04x}\n"));
-        text(s, &format!("{devdir}/subsystem_device"), &format!("0x{PCI_SUBDEVICE:04x}\n"));
-        text(s, &format!("{devdir}/revision"), &format!("0x{PCI_REVISION:02x}\n"));
-        text(s, &format!("{devdir}/class"), &format!("0x{PCI_CLASS:06x}\n"));
+        pci_attr(s, &devdir, "vendor", &format!("0x{PCI_VENDOR:04x}\n"));
+        pci_attr(s, &devdir, "device", &format!("0x{PCI_DEVICE:04x}\n"));
+        pci_attr(s, &devdir, "subsystem_vendor", &format!("0x{PCI_SUBVENDOR:04x}\n"));
+        pci_attr(s, &devdir, "subsystem_device", &format!("0x{PCI_SUBDEVICE:04x}\n"));
+        pci_attr(s, &devdir, "revision", &format!("0x{PCI_REVISION:02x}\n"));
+        pci_attr(s, &devdir, "class", &format!("0x{PCI_CLASS:06x}\n"));
         let _ = s.add_path(&format!("{devdir}/config"), Spec::bin(&pci_config(), 0o444));
+        if let Some(ino) = s.resolve(&devdir) { let _ = s.set_provider(ino, Arc::new(BackendAttrs)); }
         // Firefox's RDD broker policy is built from the files that exist here; Intel iHD reads
         // `driver` (readlink), `irq` and `resource`.
         link(s, &format!("{devdir}/driver"), &format!("{to_sys}/bus/pci/drivers/virtio-pci"));
@@ -103,6 +136,9 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     attach(s, "class/input", "/sys/class/input", &[]);
     attach(s, "class/power_supply", "/sys/class/power_supply", &[]);
     attach(s, "class/backlight", "/sys/class/backlight", &[]);
+    for c in ["rtc", "leds", "video4linux", "media"] { attach(s, &format!("class/{c}"), &format!("/sys/class/{c}"), &[]); }
+    attach(s, "power", "/sys/power", &[]);
+    attach(s, "devices/cpu", "/sys/devices/cpu", &[]);
     attach(s, "dev/char", "/sys/dev/char", &["226:0", "226:128"]);
     attach(s, "dev/block", "/sys/dev/block", &[]);
     attach(s, "devices/system/cpu", "/sys/devices/system/cpu", &[]);

@@ -305,6 +305,9 @@ SYSTREE_CHECK = (
     "t no_create '! touch /sys/class/drm/newfile && ! mkdir /sys/class/drm/newdir && ! rm /sys/class/drm/card0'; "
     "t block_dev_list 'ls /sys/class/block | grep -q .  && for d in /sys/class/block/*; do test -f $d/dev || exit 1; done'; "
     "t input_hotplug_dir 'test -d /sys/class/input && ls /sys/class/input | grep -q event'; "
+    "t kernel_uevent_seqnum 'grep -Eq \"^[0-9]+$\" /sys/kernel/uevent_seqnum'; "
+    "t module_dir 'test -d /sys/module && for m in /sys/module/*; do test \"$m\" = \"/sys/module/*\" || { test -d $m/parameters && test -f $m/initstate || exit 1; }; done'; "
+    "t kernel_security_dir 'test -d /sys/kernel/security'; "
     "test $__f = 0"
 )
 
@@ -917,7 +920,7 @@ SUITES = {
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],
-    "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount"],
+    "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug"],
     "syncfile": [SYNCFILE_CHECK],
     "cfgwrite": [CFGWRITE_CHECK],
     # Harness guard: a 4 KB typed line must reach the shell intact (brush

@@ -225,6 +225,29 @@ impl Synth {
     /// An attribute changed: pollers that already read the old value get `POLLPRI|POLLERR`.
     pub fn notify(&self, ino: u64) { if let Some(n) = self.st.lock().nodes.get_mut(&ino) { n.ver += 1; } }
 
+    /// A registry behind `path`'s subtree changed (push, not poll): every provider-made node below it is revalidated
+    /// (vanished ones are forgotten, so the next lookup answers ENOENT) and an attribute whose text changed is
+    /// `notify`'d, so pollers get `POLLPRI|POLLERR`. Unknown path: no-op.
+    pub fn refresh(&self, path: &str) {
+        let Some(root) = self.resolve(path) else { return };
+        let mut todo = alloc::vec![root];
+        let mut dynamic = Vec::new();
+        {
+            let st = self.st.lock();
+            while let Some(i) = todo.pop() {
+                if let Some(k) = st.nodes.get(&i).and_then(|n| n.kids.as_ref()) {
+                    for &c in k.dyn_ids.values() { dynamic.push(c); todo.push(c); }
+                    for &c in k.by_name.values() { todo.push(c); }
+                }
+            }
+        }
+        for ino in dynamic {
+            let before = self.snapshot(ino).ok().map(|x| x.0);
+            if self.revalidate(ino).is_err() { continue; }
+            if before.is_some() && self.snapshot(ino).ok().map(|x| x.0) != before { self.notify(ino); }
+        }
+    }
+
     pub fn len(&self) -> usize { self.st.lock().nodes.len() }
 
     // ── internals ───────────────────────────────────────────────────────────────────────────
