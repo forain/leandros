@@ -917,7 +917,7 @@ SUITES = {
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind"],
-    "systree": [SYSTREE_CHECK],
+    "systree": [SYSTREE_CHECK, "/bin/mnttest sysfsmount"],
     "syncfile": [SYNCFILE_CHECK],
     "cfgwrite": [CFGWRITE_CHECK],
     # Harness guard: a 4 KB typed line must reach the shell intact (brush

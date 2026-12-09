@@ -4987,9 +4987,65 @@ static void nsrun_suite(void) {
     unlink("/run/nsrun_f"); unlink("/tmp/nsrun_z"); unlink("/tmp/nsrun_d/f"); rmdir("/tmp/nsrun_d");
 }
 
+/* `mount -t sysfs none DIR` (lane kernfs): a fresh sysfs mount of the synthetic /sys tree must not hang and
+ * must read like /sys, in the root namespace, in a new mount namespace and in a podman-like uid-1000
+ * user+mount+net namespace (EPERM there is Linux's mnt_already_visible answer; only a hang or a bad tree fails). */
+static int sysfsmount_read(const char *d) {
+    char p[160], b[256]; struct stat st; DIR *dir; int n = 0;
+    if (!(dir = opendir(d))) return 20;
+    while (readdir(dir)) n++;
+    closedir(dir);
+    if (n < 5) return 21;
+    snprintf(p, sizeof p, "%s/class/drm/card0/uevent", d);
+    if (stat("/sys/class/drm/card0/uevent", &st) == 0) {
+        int fd = open(p, O_RDONLY); ssize_t r;
+        if (fd < 0) return 22;
+        r = read(fd, b, sizeof b); close(fd);
+        if (r < 8 || strncmp(b, "MAJOR=", 6) != 0) return 23;
+    }
+    snprintf(p, sizeof p, "%s/block", d);
+    if (lstat(p, &st) != 0 || !S_ISLNK(st.st_mode)) return 24;
+    snprintf(p, sizeof p, "%s/bus", d);
+    if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) return 25;
+    return 0;
+}
+static int sysfsmount_case(int m) {
+    char d[64]; int r;
+    alarm(30);
+    if (m == 1) { if (unshare(CLONE_NEWNS) != 0) return 91; mount_(NULL, "/", NULL, (1UL << 15) | MS_SLAVE_ | M_REC); }
+    if (m == 2) {
+        char s[96];
+        if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 90;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET) != 0) return 91;
+        wr("/proc/self/setgroups", "deny"); wr("/proc/self/uid_map", "1000 1000 1"); wr("/proc/self/gid_map", "1000 1000 1");
+        mount_(NULL, "/", NULL, (1UL << 15) | MS_SLAVE_ | M_REC);
+        snprintf(d, sizeof d, "/tmp/sfm%d", m); mkdir(d, 0755);
+        if (mountd_("tmpfs", d, "tmpfs", 6, "mode=0755") != 0) return 92;
+        snprintf(s, sizeof s, "%s/sys", d); mkdir(s, 0755);
+        if (mountd_("sysfs", s, "sysfs", 15, NULL) != 0) { printf("  sfm: m=2 mount errno=%d\n", errno); return errno == EPERM ? 0 : 93; }
+        r = sysfsmount_read(s);
+        if (r) return r;
+        return umount(s) == 0 ? 0 : 94;
+    }
+    snprintf(d, sizeof d, "/tmp/sfm%d", m); mkdir(d, 0755);
+    if (mountd_("none", d, "sysfs", 0, NULL) != 0) { printf("  sfm: m=%d mount errno=%d\n", m, errno); return 93; }
+    r = sysfsmount_read(d);
+    if (r) return r;
+    if (umount(d) != 0) return 94;
+    if (mountd_("none", d, "sysfs", 0, NULL) != 0) return 95;
+    if (umount(d) != 0) return 96;
+    return 0;
+}
+static void sysfsmount_suite(void) {
+    report("sysfsmount_root", nn_in_child(sysfsmount_case, 0));
+    report("sysfsmount_newns", nn_in_child(sysfsmount_case, 1));
+    report("sysfsmount_userns_netns", nn_in_child(sysfsmount_case, 2));
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfsmount")) { sysfsmount_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
