@@ -24,6 +24,7 @@ static int wr(const char *p, const char *s)
     int fd = open(p, O_WRONLY); if (fd < 0) return -1;
     int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1; close(fd); return r;
 }
+static int pre_proc = -1, pre_root = -1;
 static int saved_errno;
 #define T(name, expr) do { int _ok = (expr); saved_errno = errno; errno = saved_errno; check(name, _ok); } while (0)
 #define OA(var, dfd, path, fl) do { errno = 0; (var) = openat((dfd), (path), (fl)); } while (0)
@@ -92,6 +93,48 @@ static int body(int newproc)
     return nfail != 0;
 }
 
+/* crun opens /proc and / in the host tree, then enters the namespaces and uses them. */
+static int body_pre(int mode)
+{
+    char buf[64]; int fd; char n[64];
+    const char *t = mode == 1 ? "pre_newproc" : "pre_hostproc";
+    if (mode == 1) {
+        mkdir("/tmp/pdf2", 0755);
+        if (mount("tmpfs", "/tmp/pdf2", "tmpfs", 0, "") < 0) { perror("mount tmpfs"); return 1; }
+        mkdir("/tmp/pdf2/proc", 0755);
+        if (mount("proc", "/tmp/pdf2/proc", "proc", 0, NULL) < 0) { perror("mount proc"); return 1; }
+    }
+    snprintf(n, sizeof n, "%s_self_cgroup", t);
+    OA(fd, pre_proc, "self/cgroup", O_RDONLY | O_CLOEXEC); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
+    snprintf(n, sizeof n, "%s_sys", t);
+    OA(fd, pre_proc, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+    snprintf(n, sizeof n, "%s_rootfd_proc_sys", t);
+    OA(fd, pre_root, "proc/sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T(n, fd >= 0); if (fd >= 0) close(fd);
+    return nfail != 0;
+}
+
+static int run_pre(int mode)
+{
+    pre_proc = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    pre_root = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    pid_t p = fork();
+    if (p == 0) {
+        if (getuid() == 0) { if (setgid(1000) || setuid(1000)) _exit(90); }
+        uid_t u = getuid(); gid_t g = getgid(); char m[64];
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) < 0) { perror("unshare"); _exit(91); }
+        snprintf(m, sizeof m, "0 %u 1\n", u); if (wr("/proc/self/uid_map", m)) _exit(92);
+        wr("/proc/self/setgroups", "deny");
+        snprintf(m, sizeof m, "0 %u 1\n", g); if (wr("/proc/self/gid_map", m)) _exit(93);
+        pid_t c = fork();
+        if (c == 0) _exit(body_pre(mode));
+        int st = 0; waitpid(c, &st, 0);
+        _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    close(pre_proc); close(pre_root);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
+}
+
 static int run_ns(int newproc, int pidns)
 {
     pid_t p = fork();
@@ -123,6 +166,9 @@ int main(int argc, char **argv)
             int rc = run_ns(np, pidns);
             check(pidns ? (np ? "run_pidns_newproc" : "run_pidns_hostproc") : (np ? "run_nopidns_newproc" : "run_nopidns_hostproc"), rc == 0);
         }
+    printf("-- pre-opened host fds\n");
+    check("run_pre_hostproc", run_pre(0) == 0);
+    check("run_pre_newproc", run_pre(1) == 0);
     printf("-- pidns=1 newproc=1 nobind\n"); setenv("PDF_NOBIND", "1", 1);
     check("run_pidns_newproc_nobind", run_ns(1, 1) == 0);
     printf("procdirfdtest: %d passed, %d failed\n", npass, nfail);
