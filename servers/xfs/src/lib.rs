@@ -526,7 +526,7 @@ fn pc_read_ex(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize, direct
 pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
     let Some(m) = mount_by_port(port) else { return EBADF as isize };
     if let Some(sv) = m.serve.get() {
-        return match sv.file(file_id) { Some((_, true)) => EISDIR as isize, Some((ino, false)) => sv.read_at(ino, pos, dst, len), None => EBADF as isize };
+        return match sv.file(file_id) { Some((_, true)) => EISDIR as isize, Some((ino, false)) => sv.read_fid(file_id, ino, pos, dst, len), None => EBADF as isize };
     }
     let (ino, dir) = match m.file_ino(file_id) { Ok(x) => x, Err(er) => return er as isize };
     if dir { return EISDIR as isize; }

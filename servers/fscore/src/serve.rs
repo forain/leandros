@@ -415,6 +415,13 @@ impl Serve {
         let f = self.files.lock().get_mut(fid as usize).and_then(|f| f.take());
         if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
     }
+    /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
+    /// normalises aarch64) gets the direct-I/O alignment rule (EINVAL, `crate::dio`).
+    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+        let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
+        if direct { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
+        self.read_at(ino, off, dst, len)
+    }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
@@ -457,7 +464,7 @@ impl Serve {
                     Some(f) => (f.ino, f.dir, f.pos), None => return er(EBADF),
                 };
                 if dir { return er(EISDIR); }
-                let r = self.read_at(ino, pos, buf as *mut u8, count);
+                let r = self.read_fid(a(0), ino, pos, buf as *mut u8, count);
                 if r < 0 { return reply(r as i64); }
                 if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
                 reply(r as i64)
