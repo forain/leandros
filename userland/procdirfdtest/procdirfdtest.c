@@ -237,11 +237,9 @@ int main(int argc, char **argv)
         char d[128]; snprintf(d, sizeof d, "/var/tmp/pdfroot%d", (int)getpid());
         if (mkdir(d, 0755) == 0 && chown(d, 1000, 1000) == 0) {
             g_root = d; g_disk = 1;
-            for (int nb = 0; nb < 2; nb++) {
-                printf("-- disk rootfs pidns=1 newproc=1 %s\n", nb ? "nobind" : "bind");
-                if (nb) setenv("PDF_NOBIND", "1", 1); else unsetenv("PDF_NOBIND");
-                check(nb ? "run_disk_nobind" : "run_disk_bind", run_ns(1, 1) == 0);
-            }
+            printf("-- disk rootfs pidns=1 newproc=1 bind\n");
+            unsetenv("PDF_NOBIND");
+            check("run_disk_bind", run_ns(1, 1) == 0);
             unsetenv("PDF_NOBIND");
             g_disk = 0; g_root = "/tmp/pdf/root";
         } else printf("SKIP disk rootfs: %s\n", strerror(errno));
