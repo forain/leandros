@@ -58,19 +58,20 @@ pub fn set_tagged(pa: usize, write: impl FnOnce() -> bool) -> bool {
 }
 
 /// The frames `[pa, pa+len)` are freed: forget their marks.
+///
+/// Must not allocate: `buddy::free` calls this, and the slab returns an emptied page to the buddy allocator while
+/// holding its cache lock, so a heap allocation here re-enters that lock and spins forever. Emptied chunk entries
+/// are therefore kept (at most one 64-byte bitmap per 2 MiB of RAM that ever held a tagged frame).
 pub fn forget(pa: usize, len: usize) {
     if NMARKED.load(Ordering::Relaxed) == 0 || len == 0 { return; }
     let mut m = MARKS.lock();
     let (first, last) = (pa >> 12, (pa + len - 1) >> 12);
-    let keys: alloc::vec::Vec<usize> = m.range(first >> 9..=last >> 9).map(|(k, _)| *k).collect();
-    for k in keys {
+    for (k, e) in m.range_mut(first >> 9..=last >> 9) {
         let lo = first.max(k << 9) - (k << 9);
         let hi = last.min((k << 9) + 511) - (k << 9);
-        let e = m.get_mut(&k).unwrap();
         for b in lo..=hi {
             if e[b / 64] >> (b % 64) & 1 != 0 { e[b / 64] &= !(1u64 << (b % 64)); NMARKED.fetch_sub(1, Ordering::Relaxed); }
         }
-        if e.iter().all(|w| *w == 0) { m.remove(&k); }
     }
 }
 
