@@ -105,6 +105,8 @@ const SYS_FACCESSAT2: usize = 439;
 #[cfg(target_arch = "x86_64")]  const STAT_SIZE: usize = 144;
 #[cfg(target_arch = "aarch64")] const STAT_MODE_OFF: usize = 16;
 #[cfg(target_arch = "x86_64")]  const STAT_MODE_OFF: usize = 24;
+#[cfg(target_arch = "aarch64")] const STAT_GID_OFF: usize = 28;
+#[cfg(target_arch = "x86_64")]  const STAT_GID_OFF: usize = 32;
 
 const XATTR_CREATE:  i32 = 1;
 const XATTR_REPLACE: i32 = 2;
@@ -1135,6 +1137,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_permission_enforced() { failures += 1; }
     if !test_devfs_rename() { failures += 1; }
     if !test_f2fs_ownership_enforced() { failures += 1; }
+    if !test_sgid_dir(b"/home/.vfstest", b"sgid_dir_f2fs\0") { failures += 1; }
     if !test_access_real_vs_effective(b"/tmp", b"access_real_vs_effective_tmpfs\0") { failures += 1; }
     if !test_access_real_vs_effective(b"/home/.vfstest", b"access_real_vs_effective_f2fs\0") { failures += 1; }
     if !test_chroot_confines_symlink_resolution() { failures += 1; }
@@ -1613,6 +1616,72 @@ unsafe fn test_devfs_rename() -> bool {
     let restored = fd >= 0;
     if restored { close(fd); }
     report(name, new_ok && old_gone && link_ok && unl_ok && back && restored)
+}
+
+/// Set-group-ID directory semantics on `root`: children take the directory
+/// gid, a new directory inherits S_ISGID, and a non-member creating a
+/// S_ISGID|S_IXGRP file loses S_ISGID (mode_strip_sgid) while a group member
+/// or a CAP_FSETID holder keeps it.
+unsafe fn test_sgid_dir(root: &[u8], name: &[u8]) -> bool {
+    let mut b = [0u8; 96];
+    let d = mkpath(&mut b, root, b"/sgd\0");
+    let mut c = [0u8; 96];
+    let f_root = mkpath(&mut c, root, b"/sgd/r\0");
+    let mut e = [0u8; 96];
+    let sub = mkpath(&mut e, root, b"/sgd/s\0");
+    let mut g = [0u8; 96];
+    let f_non = mkpath(&mut g, root, b"/sgd/n\0");
+    let mut h = [0u8; 96];
+    let f_mem = mkpath(&mut h, root, b"/sgd/m\0");
+    let mut i = [0u8; 96];
+    let sub2 = mkpath(&mut i, root, b"/sgd/s2\0");
+    unlink(f_root); unlink(f_non); unlink(f_mem); rmdir(sub); rmdir(sub2); rmdir(d);
+    if mkdir(d, 0o777) != 0 { return report(name, false); }
+    chmod(d, 0o777);
+    if chown(d, 0, 2000) != 0 { return report(name, false); }
+    if chmod(d, 0o2777) != 0 { return report(name, false); }
+    let gid_of = |p: *const u8| -> i32 {
+        let mut buf = [0u8; STAT_SIZE];
+        if syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, p as usize, buf.as_mut_ptr() as usize, 0) < 0 { return -1; }
+        core::ptr::read_unaligned(buf.as_ptr().add(STAT_GID_OFF) as *const u32) as i32
+    };
+    let mut ok = true;
+    // root (CAP_FSETID) keeps S_ISGID; the file takes the directory's gid.
+    let fd = open(f_root, O_CREAT | O_WRONLY, 0o2755);
+    if fd < 0 { ok = false; } else { close(fd); }
+    ok &= raw_mode(f_root) & 0o7777 == 0o2755 && gid_of(f_root) == 2000;
+    // root mkdir: S_ISGID inherited, gid = directory's.
+    ok &= mkdir(sub, 0o755) == 0 && raw_mode(sub) & 0o2000 != 0 && gid_of(sub) == 2000;
+    // non-member (uid/gid 1000, no groups): S_ISGID stripped, gid still the directory's.
+    let pid = fork();
+    if pid == 0 {
+        if setgroups(0, core::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 { exit(2); }
+        let fd = open(f_non, O_CREAT | O_WRONLY, 0o2755);
+        if fd < 0 { exit(3); }
+        close(fd);
+        let m = raw_mode(f_non) & 0o7777;
+        if mkdir(sub2, 0o755) != 0 { exit(4); }
+        let sub_ok = raw_mode(sub2) & 0o2000 != 0 && gid_of(sub2) == 2000;
+        exit(if m == 0o755 && gid_of(f_non) == 2000 && sub_ok { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    ok &= st == 0;
+    // member via a supplementary group: keeps S_ISGID.
+    let pid = fork();
+    if pid == 0 {
+        let gl = [2000u32];
+        if setgroups(1, gl.as_ptr()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 { exit(2); }
+        let fd = open(f_mem, O_CREAT | O_WRONLY, 0o2755);
+        if fd < 0 { exit(3); }
+        close(fd);
+        exit(if raw_mode(f_mem) & 0o7777 == 0o2755 && gid_of(f_mem) == 2000 { 0 } else { 1 });
+    }
+    let mut st2: i32 = -1;
+    wait4(pid, &mut st2 as *mut i32, 0, core::ptr::null_mut());
+    ok &= st2 == 0;
+    unlink(f_root); unlink(f_non); unlink(f_mem); rmdir(sub); rmdir(sub2); rmdir(d);
+    report(name, ok)
 }
 
 /// Ownership enforcement on the f2fs mount at `/home` (the tmpfs test above

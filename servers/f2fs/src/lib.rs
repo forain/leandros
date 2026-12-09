@@ -5815,6 +5815,29 @@ fn inode_add_blocks(blk: &mut [u8], delta: i64) {
     w64(blk, I_BLOCKS, new);
 }
 
+/// Set-group-ID directory semantics for a new inode (Linux `inode_init_owner`
+/// + `mode_strip_sgid`): under an S_ISGID parent the child takes the parent's
+/// gid, a directory also inherits S_ISGID, and a non-directory with S_ISGID and
+/// group-execute loses S_ISGID unless the caller is in the group or holds
+/// CAP_FSETID. The strip rule itself is the shared `fscore::Cx::strip_sgid`.
+fn sgid_create(ms: &mut MountState, parent_ino: u32, imode: u16, cred: &xattr::Cred) -> (u16, u32) {
+    let pa = nat_lookup(ms, parent_ino);
+    let (pmode, pgid) = {
+        let b = ms.cache.read(ms.dev, pa as u64);
+        (inode_mode(b), inode_gid(b))
+    };
+    if pmode & 0o2000 == 0 { return (imode, cred.egid); }
+    let mut mode = imode;
+    if imode & S_IFMT == S_IFDIR { mode |= 0o2000; }
+    let cx = fscore::Cx {
+        fsgid: cred.egid,
+        groups: cred.groups().to_vec(),
+        caps: if cred.cap_inode(xattr::CAP_FSETID, cred.euid, pgid) { u64::MAX } else { 0 },
+        ..fscore::Cx::default()
+    };
+    (cx.strip_sgid(mode as u32, pmode as u32, pgid) as u16, pgid)
+}
+
 /// Allocate and initialize a new inode block; returns (ino, phys_blkaddr).
 fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
                 parent_ino: u32, name: &[u8]) -> Option<(u32, u32)> {
@@ -7629,7 +7652,8 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         let (m, um) = xattr::unpack_create_mode(mode);
         let created = inherit_create_mode(ms, parent_ino, m, um, false);
         let imode = S_IFREG | (created.mode & 0o7777);
-        let (new_ino, _) = match create_inode(ms, imode, cred.euid, cred.egid, parent_ino, name) {
+        let (imode, igid) = sgid_create(ms, parent_ino, imode, cred);
+        let (new_ino, _) = match create_inode(ms, imode, cred.euid, igid, parent_ino, name) {
             Some(v) => v,
             None    => return err_reply(-28), // ENOSPC
         };
@@ -8009,7 +8033,8 @@ fn handle_mkdir(ms: &mut MountState, path_ptr: u64, mode: u64,
     let (m, um) = xattr::unpack_create_mode(mode);
     let created = inherit_create_mode(ms, parent_ino, m, um, true);
     let imode = S_IFDIR | (created.mode & 0o7777);
-    let (new_ino, _) = match create_inode(ms, imode, cred.euid, cred.egid, parent_ino, name) {
+    let (imode, igid) = sgid_create(ms, parent_ino, imode, cred);
+        let (new_ino, _) = match create_inode(ms, imode, cred.euid, igid, parent_ino, name) {
         Some(v) => v,
         None    => return err_reply(-28),
     };
@@ -8300,7 +8325,8 @@ fn handle_mknod(ms: &mut MountState, path_ptr: u64, packed: u64, ftype: u64, dev
     let (m, um) = xattr::unpack_create_mode(packed);
     let created = inherit_create_mode(ms, parent_ino, m, um, false);
     let imode = fmt | (created.mode & 0o7777);
-    let (new_ino, _) = match create_inode(ms, imode, cred.euid, cred.egid, parent_ino, name) {
+    let (imode, igid) = sgid_create(ms, parent_ino, imode, cred);
+        let (new_ino, _) = match create_inode(ms, imode, cred.euid, igid, parent_ino, name) {
         Some(v) => v,
         None    => return err_reply(-28),
     };
@@ -8354,7 +8380,8 @@ fn handle_symlink(ms: &mut MountState, target_ptr: u64, link_ptr: u64,
     let tbuf: alloc::vec::Vec<u8> = target.to_vec();
     let tlen = tbuf.len();
 
-    let (new_ino, _) = match create_inode(ms, S_IFLNK | 0o777, cred.euid, cred.egid, parent_ino, name) {
+    let (_, igid) = sgid_create(ms, parent_ino, S_IFLNK | 0o777, cred);
+    let (new_ino, _) = match create_inode(ms, S_IFLNK | 0o777, cred.euid, igid, parent_ino, name) {
         Some(v) => v,
         None    => return err_reply(-28), // ENOSPC
     };
