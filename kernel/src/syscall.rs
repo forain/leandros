@@ -12758,6 +12758,16 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
         // openat()s `.flatpak-info` below it): walk below it in that tree.
         if let Some((n, _)) = vfs::fd_mnt(current_pid(), d) {
             if n != u16::MAX && n != 0 && n != sched::current_mntns() {
+                // A /proc descriptor of another mount namespace (crun opens its
+                // procfd in the rootless user/mount namespace, then enters the
+                // container's own mount namespace and reads `self/cgroup` below
+                // it): it names no path in that tree (fd_ns_path maps /proc
+                // away), but keeps its procfs mount, so look below it by its
+                // backing path (fd_hidden_host's /proc rule) as for a detached one.
+                let in_proc = fd_host_path(d).map_or(false, |h| h == b"/proc" || h.starts_with(b"/proc/"));
+                if in_proc {
+                    if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
+                }
                 let p = fd_ns_path(n, d, b"").ok_or(-2isize)?;
                 let mut out: Vec<u8> = Vec::new();
                 for c in p.split(|&b| b == b'/').chain(raw.split(|&b| b == b'/')) {
@@ -12768,17 +12778,6 @@ fn resolve_at_path(dirfd: usize, path_ptr: usize) -> Result<KPath, isize> {
                 if out.is_empty() { out.push(b'/'); }
                 return KPath::from_ns_mnt(out, n);
             }
-        }
-        if raw == b"self/cgroup" || raw == b"proc/sys" {
-            let mns = sched::current_mntns();
-            let hh = fd_hidden_host(mns, d);
-            let s = alloc::format!("[PDFDBG] raw={} mns={} fdmnt={:?} host={:?} hidden={:?} root={:?} abs={:?}\n",
-                core::str::from_utf8(&raw).unwrap_or("?"), mns, vfs::fd_mnt(current_pid(), d),
-                fd_host_path(d).map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()),
-                hh.as_ref().map(|v| alloc::string::String::from_utf8_lossy(v).into_owned()),
-                sched::current_root_arc().map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()),
-                fd_abs_path(d).map(|v| alloc::string::String::from_utf8_lossy(&v).into_owned()));
-            crate::serial_print_str(&s);
         }
         if let Some(h) = fd_hidden_host(sched::current_mntns(), d) { return hidden_below(h, &raw, d); }
     }

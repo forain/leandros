@@ -202,6 +202,38 @@ static int run_pre(int mode)
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
+/* crun in rootless podman: /proc opened in the user+mount namespace, then the container's own mount namespace is entered. */
+static int run_nested(void)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        if (getuid() == 0) { if (setgid(1000) || setuid(1000)) _exit(90); }
+        uid_t u = getuid(); gid_t g = getgid(); char m[64];
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0) { perror("unshare1"); _exit(91); }
+        snprintf(m, sizeof m, "0 %u 1\n", u); if (wr("/proc/self/uid_map", m)) _exit(92);
+        wr("/proc/self/setgroups", "deny");
+        snprintf(m, sizeof m, "0 %u 1\n", g); if (wr("/proc/self/gid_map", m)) _exit(93);
+        pre_proc = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        pre_root = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (unshare(CLONE_NEWNS | CLONE_NEWPID) < 0) { perror("unshare2"); _exit(94); }
+        pid_t c = fork();
+        if (c == 0) {
+            char buf[64]; int fd; char n[64];
+            OA(fd, pre_proc, "self/cgroup", O_RDONLY | O_CLOEXEC);
+            snprintf(n, sizeof n, "nested_self_cgroup"); T(n, fd >= 0 && read(fd, buf, sizeof buf) >= 0); if (fd >= 0) close(fd);
+            OA(fd, pre_proc, "sys", O_PATH | O_DIRECTORY | O_CLOEXEC); T("nested_sys", fd >= 0); if (fd >= 0) close(fd);
+            OA(fd, pre_proc, "self/ns/mnt", O_RDONLY | O_CLOEXEC); T("nested_self_ns_mnt", fd >= 0); if (fd >= 0) close(fd);
+            errno = 0; fd = o2(pre_proc, "self/cgroup", O_RDONLY | O_CLOEXEC, 0); T("nested_openat2_self_cgroup", fd >= 0); if (fd >= 0) close(fd);
+            fscases("nested", pre_proc);
+            _exit(nfail != 0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
+}
+
 static int run_ns(int newproc, int pidns)
 {
     pid_t p = fork();
@@ -244,6 +276,8 @@ int main(int argc, char **argv)
             g_disk = 0; g_root = "/tmp/pdf/root";
         } else printf("SKIP disk rootfs: %s\n", strerror(errno));
     }
+    printf("-- proc fd from the outer mount namespace\n");
+    check("run_nested", run_nested() == 0);
     printf("-- pre-opened host fds\n");
     check("run_pre_hostproc", run_pre(0) == 0);
     check("run_pre_newproc", run_pre(1) == 0);
