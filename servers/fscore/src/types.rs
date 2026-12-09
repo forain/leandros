@@ -1,0 +1,268 @@
+//! Plain data types of the fscore interface (fscommon.md sec. 3).
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Inode number within one superblock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Ino(pub u64);
+/// Inode generation: a handle with a stale generation is ESTALE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Gen(pub u32);
+/// Superblock (mount instance) id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SbId(pub u32);
+
+/// Globally unique object identity (handles, special-object tables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjKey { pub sb: SbId, pub ino: Ino, pub gen: Gen }
+
+/// Open file handle chosen by the filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Fh(pub u64);
+
+/// `OpenFlags` out of `FileOps::open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct OpenFlags(pub u32);
+impl OpenFlags {
+    pub const DIRECT_IO: u32 = 1;
+    pub const KEEP_CACHE: u32 = 2;
+    pub const NONSEEKABLE: u32 = 4;
+    pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
+}
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+/// statx-shaped attributes. Times are nanoseconds since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Attr {
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub blksize: u32,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub btime_ns: i64,
+    pub attributes: u64,
+    pub gen: u32,
+}
+impl Attr {
+    pub const fn kind(&self) -> u32 { self.mode & S_IFMT }
+    pub const fn is_dir(&self) -> bool { self.mode & S_IFMT == S_IFDIR }
+}
+
+/// `SetAttr::mask` bits.
+pub mod sa {
+    pub const MODE: u32 = 1;
+    pub const UID: u32 = 2;
+    pub const GID: u32 = 4;
+    pub const SIZE: u32 = 8;
+    pub const ATIME: u32 = 16;
+    pub const MTIME: u32 = 32;
+    pub const CTIME: u32 = 64;
+    /// atime/mtime = "now" (UTIME_NOW), filesystem takes the clock.
+    pub const ATIME_NOW: u32 = 128;
+    pub const MTIME_NOW: u32 = 256;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetAttr {
+    pub mask: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// Result of lookup/create/link. TTL `u64::MAX` = local filesystem (never expires).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub ino: Ino,
+    pub gen: Gen,
+    pub attr: Attr,
+    pub entry_ttl_ns: u64,
+    pub attr_ttl_ns: u64,
+}
+pub const TTL_FOREVER: u64 = u64::MAX;
+
+/// What `InodeOps::create` makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewNode<'a> {
+    Reg, Dir, Symlink(&'a [u8]), Chr(u64), Blk(u64), Fifo, Sock, Whiteout, Tmpfile,
+}
+
+/// `RenameFlags` bits (renameat2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RenameFlags(pub u32);
+impl RenameFlags {
+    pub const NOREPLACE: u32 = 1;
+    pub const EXCHANGE: u32 = 2;
+    pub const WHITEOUT: u32 = 4;
+    pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
+}
+
+/// xattr namespace (the fs sees the namespace, not the prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum XattrNs { User, Trusted, Security, System }
+
+/// How a byte range of a file is backed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoMapKind { Hole, Mapped { dev: u64, sector: u64 }, Unwritten, Inline, Shared }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoMap { pub off: u64, pub len: u64, pub kind: IoMapKind }
+
+/// Purpose of an `iomap_begin` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoOp { Read, Write, Fault, Direct, Report }
+
+/// `FsFeatures` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FsFeatures(pub u32);
+impl FsFeatures {
+    pub const RDONLY: u32 = 1 << 0;
+    pub const XATTR: u32 = 1 << 1;
+    pub const ACL: u32 = 1 << 2;
+    pub const REFLINK: u32 = 1 << 3;
+    pub const DIRECT: u32 = 1 << 4;
+    pub const PUNCH: u32 = 1 << 5;
+    pub const REMOTE: u32 = 1 << 6;
+    pub const NO_CACHE: u32 = 1 << 7;
+    pub const EXPORT: u32 = 1 << 8;
+    pub const QUOTA: u32 = 1 << 9;
+    pub const CASEFOLD: u32 = 1 << 10;
+    pub const BIGINO: u32 = 1 << 11;
+    pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
+}
+
+/// How file data reaches stable storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePolicy { Through, Back, Memory }
+
+#[derive(Clone, Copy, Debug)]
+pub struct FsInfo {
+    pub magic: u32,
+    pub name: &'static str,
+    pub features: FsFeatures,
+    pub wpolicy: WritePolicy,
+    pub blksize: u32,
+    pub max_file: u64,
+    pub time_gran_ns: u32,
+    pub name_max: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatFs {
+    pub magic: u32,
+    pub bsize: u32,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namelen: u32,
+    pub frsize: u32,
+    pub flags: u64,
+}
+
+/// Mount parameter kind (fs_context).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsParamKind { Flag, U64, Size, Mode, Uid, Gid, Str, Path, Fd, Enum(&'static [&'static str]) }
+#[derive(Clone, Copy, Debug)]
+pub struct FsParam { pub name: &'static str, pub kind: FsParamKind }
+
+/// Filesystem-type flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FsTypeFlags(pub u32);
+impl FsTypeFlags {
+    pub const REQUIRES_DEV: u32 = 1;
+    pub const USERNS_MOUNT: u32 = 2;
+}
+
+/// Mount-time configuration: parsed params plus a log readable from the fsopen fd.
+#[derive(Clone, Debug, Default)]
+pub struct FsContext {
+    pub source: Option<String>,
+    pub params: Vec<(String, Option<String>)>,
+    pub log: Vec<String>,
+    pub rdonly: bool,
+}
+impl FsContext {
+    pub fn param(&self, name: &str) -> Option<&Option<String>> {
+        self.params.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+}
+
+/// Caller credentials. `caps` is a bitmask of effective capabilities.
+#[derive(Clone, Debug, Default)]
+pub struct Cx {
+    pub pid: u32,
+    pub fsuid: u32,
+    pub fsgid: u32,
+    pub groups: Vec<u32>,
+    pub caps: u64,
+    pub userns: u32,
+}
+impl Cx {
+    pub fn root() -> Cx { Cx { caps: u64::MAX, ..Cx::default() } }
+}
+
+/// `getdents` entry kind (DT_*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirKind { Unknown = 0, Fifo = 1, Chr = 2, Dir = 4, Blk = 6, Reg = 8, Lnk = 10, Sock = 12 }
+impl DirKind {
+    pub fn from_mode(mode: u32) -> DirKind {
+        match mode & S_IFMT {
+            S_IFIFO => DirKind::Fifo, S_IFCHR => DirKind::Chr, S_IFDIR => DirKind::Dir,
+            S_IFBLK => DirKind::Blk, S_IFREG => DirKind::Reg, S_IFLNK => DirKind::Lnk,
+            S_IFSOCK => DirKind::Sock, _ => DirKind::Unknown,
+        }
+    }
+}
+
+/// Receives directory entries; `push` returns false when the caller's buffer is full
+/// (the entry was NOT consumed and the cookie must resume at it).
+pub trait DirSink {
+    fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, plus: Option<Entry>) -> bool;
+}
+
+/// One dirty page handed to `writepages`.
+#[derive(Clone, Copy, Debug)]
+pub struct DirtyPage { pub pgoff: u64, pub frame_va: usize, pub len: u32 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AclCodec { LinuxXattr, F2fsCompact, SgiAcl }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QIds { pub uid: u32, pub gid: u32, pub prj: u32 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QType { User, Group, Project }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DQuot {
+    pub bhard: u64, pub bsoft: u64, pub curspace: u64,
+    pub ihard: u64, pub isoft: u64, pub curinodes: u64,
+}
+
+/// ioctl argument window: `data` is the fs-private in/out buffer.
+#[derive(Debug, Default)]
+pub struct IoctlArg { pub data: Vec<u8> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RemapFlags(pub u32);
+impl RemapFlags {
+    pub const CLONE: u32 = 1;
+    pub const DEDUPE: u32 = 2;
+}

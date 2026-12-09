@@ -177,11 +177,21 @@ name = "f2fs-server"
 version = "0.1.0"
 dependencies = [
  "drivers",
+ "fscore",
  "ipc",
  "mm",
  "sched",
  "spin",
  "vfs-server",
+ "xattr",
+]
+
+[[package]]
+name = "fscore"
+version = "0.1.0"
+dependencies = [
+ "ipc",
+ "spin",
  "xattr",
 ]
 
@@ -878,6 +888,7 @@ dependencies = [
 name = "vfs-server"
 version = "0.1.0"
 dependencies = [
+ "fscore",
  "ipc",
  "mm",
  "netctl-abi",

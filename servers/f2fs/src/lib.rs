@@ -25,60 +25,57 @@ mod durable;
 
 // ── VFS protocol constants ────────────────────────────────────────────────────
 
-const VFS_OPEN:       u64 = 0x10;
-const VFS_READ:       u64 = 0x11;
-const VFS_WRITE:      u64 = 0x12;
-const VFS_CLOSE:      u64 = 0x13;
-const VFS_STAT:       u64 = 0x14;
-const VFS_LSEEK:      u64 = 0x15;
-const VFS_GETDENTS64: u64 = 0x1D;
-const VFS_UNLINK:     u64 = 0x1F;
-const VFS_MKDIR:      u64 = 0x20;
-const VFS_FTRUNCATE:  u64 = 0x21;
-const VFS_MKNOD:      u64 = 0x32;
-const VFS_FALLOCATE:  u64 = vfs_server::VFS_FALLOCATE;
-const VFS_RENAME:     u64 = 0x22;
-const VFS_RMDIR:      u64 = 0x29;
-const VFS_STATFS:     u64 = 0x33;
-const VFS_SYMLINK:    u64 = 0x35;
-const VFS_FD_PATH:    u64 = 0x23;
-const VFS_INO_PATH:   u64 = 0x7B;
-const VFS_FSTAT:      u64 = 0x31;
-const VFS_READLINK:   u64 = 0x36;
-const VFS_LINK:       u64 = 0x37;
-const VFS_LSTAT:      u64 = 0x38;
-const VFS_CHMOD:      u64 = 0x2B;
-const VFS_FCHMOD:     u64 = 0x2C;
-const VFS_CHOWN:      u64 = 0x2D;
-const VFS_FCHOWN:     u64 = 0x2E;
-// These MUST stay in lockstep with servers/vfs/src/lib.rs. They are duplicated
-// rather than imported, and an *undefined* upper-case name in the dispatch
-// `match` is not an error — Rust reads it as a catch-all binding that silently
-// swallows every later arm. That is exactly how VFS_LCHMOD/LCHOWN, added
-// without these definitions, made VFS_CHOWN unreachable and chown a no-op.
-const VFS_FSYNC:      u64 = 0x39;
-const VFS_LCHMOD:     u64 = 0x3B;
-const VFS_LCHOWN:     u64 = 0x3C;
-// Extended-attribute / POSIX-ACL ops. Same footgun applies: every one of these
-// names is used in the dispatch `match` below, so an *undefined* upper-case name
-// there would become a catch-all binding and silently swallow the arms after it.
-// All 13 are defined here, in lockstep with servers/vfs/src/lib.rs.
-const VFS_SETXATTR:     u64 = 0x3D;
-const VFS_LSETXATTR:    u64 = 0x3E;
-const VFS_FSETXATTR:    u64 = 0x3F;
-const VFS_GETXATTR:     u64 = 0x40;
-const VFS_LGETXATTR:    u64 = 0x41;
-const VFS_FGETXATTR:    u64 = 0x42;
-const VFS_LISTXATTR:    u64 = 0x43;
-const VFS_LLISTXATTR:   u64 = 0x44;
-const VFS_FLISTXATTR:   u64 = 0x45;
-const VFS_REMOVEXATTR:  u64 = 0x46;
-const VFS_LREMOVEXATTR: u64 = 0x47;
-const VFS_FREMOVEXATTR: u64 = 0x48;
-const VFS_ACCESS:       u64 = 0x49;
-const VFS_UTIMENS:      u64 = vfs_server::VFS_UTIMENS;
-const VFS_LUTIMENS:     u64 = vfs_server::VFS_LUTIMENS;
-const VFS_FUTIMENS:     u64 = vfs_server::VFS_FUTIMENS;
+// Single source of truth: fscore::proto (re-exported by vfs-server). An
+// undefined upper-case name in the dispatch `match` is a catch-all binding, so
+// keep this an explicit list: a missing opcode is then a compile error.
+use fscore::proto::{
+    DEVNODE_BASE,
+    VFS_OPEN,
+    VFS_READ,
+    VFS_WRITE,
+    VFS_CLOSE,
+    VFS_STAT,
+    VFS_LSEEK,
+    VFS_GETDENTS64,
+    VFS_UNLINK,
+    VFS_MKDIR,
+    VFS_FTRUNCATE,
+    VFS_MKNOD,
+    VFS_FALLOCATE,
+    VFS_RENAME,
+    VFS_RMDIR,
+    VFS_STATFS,
+    VFS_SYMLINK,
+    VFS_FD_PATH,
+    VFS_INO_PATH,
+    VFS_FSTAT,
+    VFS_READLINK,
+    VFS_LINK,
+    VFS_LSTAT,
+    VFS_CHMOD,
+    VFS_FCHMOD,
+    VFS_CHOWN,
+    VFS_FCHOWN,
+    VFS_FSYNC,
+    VFS_LCHMOD,
+    VFS_LCHOWN,
+    VFS_SETXATTR,
+    VFS_LSETXATTR,
+    VFS_FSETXATTR,
+    VFS_GETXATTR,
+    VFS_LGETXATTR,
+    VFS_FGETXATTR,
+    VFS_LISTXATTR,
+    VFS_LLISTXATTR,
+    VFS_FLISTXATTR,
+    VFS_REMOVEXATTR,
+    VFS_LREMOVEXATTR,
+    VFS_FREMOVEXATTR,
+    VFS_ACCESS,
+    VFS_UTIMENS,
+    VFS_LUTIMENS,
+    VFS_FUTIMENS,
+};
 
 const O_WRONLY:  u64 = 1;
 const O_RDWR:    u64 = 2;
@@ -332,7 +329,6 @@ const S_IFIFO: u16 = 0o010000;
 const S_IFSOCK: u16 = 0o140000;
 /// Open of a device node answers `-(DEVNODE_BASE + (is_blk << 32 | rdev))`;
 /// the VFS finds the driver (see `devnode_open` there).
-const DEVNODE_BASE: i64 = 1 << 40;
 
 /// Symlink traversals allowed in one path resolution before the walk gives up.
 /// Matches Linux's MAXSYMLINKS and the VFS server's `SYMLINK_MAX_HOPS`; the
