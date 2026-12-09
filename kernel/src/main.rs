@@ -84,8 +84,47 @@ pub const BUILD_TAG: &str = match option_env!("LEANDROS_KERNEL_TAG") {
     None => "dev",
 };
 
+/// The boot CPU's stack for its whole life (kernel_main -> init -> the
+/// scheduler loop and every IRQ taken on it). It was 64 KiB and overflowed
+/// (lane cmdlinegarb, 2026-12-08): the stack ran 3.3 KiB below its start into
+/// the statics laid out before it, the timer IRQ's frames overwrote
+/// BOOT_CMDLINE (/proc/cmdline showed kernel pointers in 1 boot in 3) and
+/// whatever else sits there. Keep it in step with the two entry stubs
+/// (`entry_aarch64.s`, `entry_x86_64.s`: size added to the symbol).
+pub const EARLY_STACK_SIZE: usize = 0x40000;
 #[no_mangle]
-pub static mut EARLY_STACK: PageAligned<0x10000> = PageAligned([0u8; 0x10000]);
+pub static mut EARLY_STACK: PageAligned<0x40000> = PageAligned([0u8; 0x40000]);
+
+/// Fill the unused part of `EARLY_STACK` with a pattern (first thing in
+/// `kernel_main`), so `early_stack_report` can say how deep the boot CPU's
+/// stack ever went.
+fn early_stack_paint() {
+    const PAT: u8 = 0xA5;
+    let base = core::ptr::addr_of_mut!(EARLY_STACK) as usize;
+    let probe = 0u8;
+    let sp = core::ptr::addr_of!(probe) as usize;
+    if sp <= base || sp > base + EARLY_STACK_SIZE { return; } // not on it (kexec/other entry)
+    let end = sp.saturating_sub(1024);
+    let mut a = base;
+    while a < end { unsafe { core::ptr::write_volatile(a as *mut u8, PAT); } a += 1; }
+}
+
+/// Log the boot CPU stack's high-water mark once the scheduler is about to
+/// start; a warning at more than half of it, so a regrowth is seen long before
+/// it reaches the statics below the stack again.
+pub fn early_stack_report() {
+    let base = core::ptr::addr_of!(EARLY_STACK) as usize;
+    let mut a = base;
+    // The lowest byte that is no longer the paint is the deepest use.
+    while a < base + EARLY_STACK_SIZE && unsafe { core::ptr::read_volatile(a as *const u8) } == 0xA5 { a += 1; }
+    let used = base + EARLY_STACK_SIZE - a;
+    if a == base { serial_print_str("[KERN] WARNING: boot CPU stack hit its limit (EARLY_STACK overflowed)\n"); return; }
+    if used > EARLY_STACK_SIZE / 2 {
+        serial_print_str(&alloc::format!("[KERN] WARNING: boot CPU stack used {} of {} bytes\n", used, EARLY_STACK_SIZE));
+    } else {
+        serial_print_str(&alloc::format!("[KERN] boot CPU stack high-water {} of {} bytes\n", used, EARLY_STACK_SIZE));
+    }
+}
 
 /// Set to 1 by the aarch64 entry stub when the kernel was entered at EL2.
 /// Read by arch-aarch64's PSCI code to pick the HVC vs SMC conduit.
@@ -1073,6 +1112,7 @@ pub fn serial_read_byte() -> Option<u8> {
 
 #[no_mangle]
 pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
+    early_stack_paint();
     let is_limine = HHDM_REQUEST.response().is_some();
     let mut hhdm_offset = 0xffff800000000000;
     if is_limine {

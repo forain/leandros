@@ -3932,7 +3932,7 @@ unsafe fn cq_line(tag: &[u8]) -> bool {
     true
 }
 
-/// Shared page of the teardown test: [0] stop, [1] window open, [2..] max
+/// Shared page of the teardown test: [0] stop, [1] window-open time (ns, 0 = closed), [2..] max
 /// gap per spinner (ns), [64] victim's exit start (ns).
 unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
     let mut prev = now_ns();
@@ -3940,8 +3940,13 @@ unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
         if core::ptr::read_volatile(shared) != 0 { exit(0); }
         let t = now_ns();
         let gap = t - prev;
+        let open = core::ptr::read_volatile(shared.add(1));
+        // Only a gap that began inside the window counts: one that spans its
+        // opening is host/scheduler noise from the victim's fault-in phase,
+        // not the teardown under test.
+        let counted = open != 0 && prev >= open;
         prev = t;
-        if core::ptr::read_volatile(shared.add(1)) != 0 && gap > core::ptr::read_volatile(shared.add(2 + slot)) {
+        if counted && gap > core::ptr::read_volatile(shared.add(2 + slot)) {
             core::ptr::write_volatile(shared.add(2 + slot), gap);
         }
     }
@@ -3973,14 +3978,13 @@ unsafe fn test_teardown_irq_latency() -> bool {
             let mut o = 0; while o < CHUNK { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
         }
         core::ptr::write_volatile(shared.add(64), now_ns());
-        core::ptr::write_volatile(shared.add(1), 1);
+        core::ptr::write_volatile(shared.add(1), now_ns());
         exit(0);
     }
     let mut st: i32 = 0;
     wait4(victim, &mut st as *mut i32, 0, core::ptr::null_mut());
     let t_reaped = now_ns();
     let late = late_tick_max_ms();
-    core::ptr::write_volatile(shared.add(1), 0);
     core::ptr::write_volatile(shared, 1);
     for i in 0..SPIN { wait4(sp[i], core::ptr::null_mut(), 0, core::ptr::null_mut()); }
     let t_exit = core::ptr::read_volatile(shared.add(64));
