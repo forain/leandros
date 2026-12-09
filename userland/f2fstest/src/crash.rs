@@ -8,6 +8,8 @@
 //!
 //!   A k size        a<k> (append-only) is durable up to `size`
 //!   W k g b n       blocks [b, b+n) of o<k> are being rewritten with gen g
+//!   Z k g b n       ... are being punched (PUNCH_HOLE) or zeroed (ZERO_RANGE) as gen g (lane
+//!                   fsrange; an `O` line for g follows once fsynced)
 //!   O k g b n       ... and that rewrite was fsynced
 //!   N id size       new file n<id> was created, written and fsynced
 //!   U id            n<id> was unlinked (not durable)
@@ -30,6 +32,11 @@ const NO: usize = 3;
 const NR: usize = 3;
 const OBLK: u64 = 64;
 const MARK: u64 = 0xC0DE_0000_0000_0000;
+/// The "gen" `crashscan` reports (`SO k b ZGEN`) for a block that is all zeros: it was punched or zeroed.
+const ZGEN: u64 = 1 << 40;
+
+#[cfg(target_arch = "aarch64")] const SYS_FALLOCATE: usize = 47;
+#[cfg(target_arch = "x86_64")]  const SYS_FALLOCATE: usize = 285;
 
 static mut CBUF: [u8; 65536] = [0; 65536];
 
@@ -134,6 +141,22 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
             let b = rng.below(OBLK);
             let n = 1 + rng.below(16.min(OBLK - b));
             gen += 1;
+            if rng.below(4) == 0 {
+                // Punch a hole or zero the blocks (KEEP_SIZE: the file stays OBLK blocks long).
+                let mode = if rng.below(2) == 0 { 0x02 | 0x01 } else { 0x10 | 0x01 };
+                line(b"Z", &[k as u64, gen, b, n]);
+                let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_RDWR, 0);
+                if fd < 0 { return fail(b"CRASH open"); }
+                if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, mode, (b * 4096) as usize, (n * 4096) as usize) != 0 {
+                    return fail(b"FALLOC_FAIL");
+                }
+                if rng.below(10) < 6 {
+                    if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
+                    line(b"O", &[k as u64, gen, b, n]);
+                }
+                close(fd);
+                continue;
+            }
             line(b"W", &[k as u64, gen, b, n]);
             let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_RDWR, 0);
             if fd < 0 { return fail(b"CRASH open"); }
@@ -269,6 +292,7 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
                 if n != (OBLK * 4096) as usize { line(b"SO_SIZE", &[k as u64, n as u64]); continue; }
                 for b in 0..OBLK as usize {
                     let blk = &big[b * 4096..(b + 1) * 4096];
+                    if blk.iter().all(|&c| c == 0) { line(b"SO", &[k as u64, b as u64, ZGEN]); continue; }
                     match gen_of(blk) {
                         Some(g) if check_marked(blk, okey(k, g), g, b as u64 * 4096) => line(b"SO", &[k as u64, b as u64, g]),
                         _ => line(b"SO_BAD", &[k as u64, b as u64]),

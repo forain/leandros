@@ -54,17 +54,18 @@ static void kernel_selftest(void) {
     report("selftest_rows", rows >= 15 && bad == 0);
 }
 
-/* New mount API (lane newmntapi, M8): fsopen and friends return ENOSYS
- * (open_tree/move_mount/mount_setattr are real since lane opentree). */
+/* New mount API (lane mountapi): fsopen/fsconfig/fsmount/fspick are real; here only their
+ * error paths on bad input (the working paths are vfstest fsctx_*). */
 static void newapi_enosys(void) {
-    static const struct { const char *n; long nr; } c[] = {
-        {"fsopen", 430}, {"fsconfig", 431}, {"fsmount", 432}, {"fspick", 433} };
     int ok = 1;
-    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
-        errno = 0;
-        long r = syscall(c[i].nr, 0L, 0L, 0L, 0L, 0L, 0L);
-        if (!(r == -1 && errno == ENOSYS)) ok = 0;
-    }
+    errno = 0; long r = syscall(430, "nosuchfs", 0L);
+    if (!(r == -1 && errno == ENODEV)) ok = 0;
+    errno = 0; r = syscall(431, -1L, 0L, 0L, 0L, 0L);
+    if (!(r == -1 && errno == EBADF)) ok = 0;
+    errno = 0; r = syscall(432, -1L, 0L, 0L);
+    if (!(r == -1 && (errno == EBADF || errno == EPERM))) ok = 0;
+    errno = 0; r = syscall(433, -100L, "/", 0x80L);
+    if (!(r == -1 && errno == EINVAL)) ok = 0;
     report("newapi_enosys", ok);
 }
 
@@ -1524,10 +1525,14 @@ static void tmpfs_anywhere(void) {
     unsigned long tdev = mount_dev_minor(d);
     printf("# tfs count delta (old verdict) %d, churn running; mount dev minor %lu\n", sb1 - sb0, tdev);
     report("tfs_sb_registered", sb_dev_live(tdev) == 1);
+    /* The churn child mounts/unmounts tmpfs and the anonymous-device allocator reuses the lowest
+     * free minor, so once d's minor is released the churn can legitimately take it and
+     * sb_dev_live(tdev) reads 1 for a *different* superblock. Stop the churn (and drop any mount
+     * it left behind) before the umount whose release we check: the assertion stays exact. */
+    if (churn > 0) { kill(churn, SIGKILL); waitpid(churn, NULL, 0); while (umount(cd) == 0) {} rmdir(cd); }
     r = umount(d);
     report("tfs_umount_ok", r == 0);
     report("tfs_umount_frees", stat(f, &st1) != 0 && sb_dev_live(tdev) == 0);
-    if (churn > 0) { kill(churn, SIGKILL); waitpid(churn, NULL, 0); umount(cd); rmdir(cd); }
     /* a second umount is not a mountpoint */
     errno = 0;
     report("tfs_umount_twice_einval", umount(d) < 0 && errno == EINVAL);

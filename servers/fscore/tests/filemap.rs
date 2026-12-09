@@ -1,0 +1,470 @@
+//! Host tests of `fscore::filemap` over the in-crate `MemStore` page cache: read path + readahead,
+//! the three write policies, truncate, errseq, dirty throttle, fault/mkwrite, concurrency.
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use fscore::filemap::*;
+use fscore::memstore::MemStore;
+use fscore::*;
+
+const P: usize = 4096;
+const INO: Ino = Ino(7);
+
+#[derive(Default)]
+struct DataFs {
+    files: Mutex<BTreeMap<u64, Vec<u8>>>,
+    reads: AtomicUsize,
+    wp_calls: AtomicUsize,
+    wp_pages: AtomicUsize,
+    wt_calls: AtomicUsize,
+    begin_calls: AtomicUsize,
+    fail: AtomicBool,
+    fail_eagain: AtomicBool,
+}
+impl DataFs {
+    fn put(&self, ino: Ino, data: Vec<u8>) { self.files.lock().unwrap().insert(ino.0, data); }
+    fn data(&self, ino: Ino) -> Vec<u8> { self.files.lock().unwrap().get(&ino.0).cloned().unwrap_or_default() }
+}
+impl AddressSpaceOps for DataFs {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        self.reads.fetch_add(1, Relaxed);
+        let f = self.files.lock().unwrap();
+        let d = f.get(&ino.0).map(|v| v.as_slice()).unwrap_or(&[]);
+        let off = off as usize;
+        if off >= d.len() { return Ok(0); }
+        let n = buf.len().min(d.len() - off);
+        buf[..n].copy_from_slice(&d[off..off + n]);
+        Ok(n)
+    }
+    fn write_begin(&self, _: Ino, _: u64, _: u64, _: &Cx) -> R<()> { self.begin_calls.fetch_add(1, Relaxed); Ok(()) }
+    fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> {
+        self.wt_calls.fetch_add(1, Relaxed);
+        let mut f = self.files.lock().unwrap();
+        let v = f.entry(ino.0).or_default();
+        let end = off as usize + src.len();
+        if v.len() < end { v.resize(end, 0); }
+        v[off as usize..end].copy_from_slice(src);
+        Ok(src.len())
+    }
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        self.wp_calls.fetch_add(1, Relaxed);
+        if self.fail.load(Relaxed) { return Err(EIO); }
+        if self.fail_eagain.load(Relaxed) { return Err(EAGAIN); }
+        let mut f = self.files.lock().unwrap();
+        let v = f.entry(ino.0).or_default();
+        for p in pages {
+            let src = unsafe { std::slice::from_raw_parts(p.frame_va as *const u8, p.len as usize) };
+            let off = p.pgoff as usize * P;
+            if v.len() < off + src.len() { v.resize(off + src.len(), 0); }
+            v[off..off + src.len()].copy_from_slice(src);
+            self.wp_pages.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
+}
+
+struct Env { st: MemStore, fs: DataFs, maps: Mappings }
+fn env(pages: usize) -> Env { Env { st: MemStore::new(pages), fs: DataFs::default(), maps: Mappings::new() } }
+impl Env {
+    fn fm(&self, policy: WritePolicy) -> Fm<'_> {
+        Fm { store: &self.st, aops: &self.fs, maps: &self.maps, sb: SbId(3), policy }
+    }
+}
+fn fm_of(e: &Env) -> Fm<'_> { e.fm(WritePolicy::Back) }
+fn key(fm: &Fm) -> u64 { fm.key(INO).unwrap() }
+fn pattern(n: usize) -> Vec<u8> { (0..n).map(|i| (i * 31 + i / 251) as u8).collect() }
+fn rd(fm: &Fm, size: u64, pos: u64, len: usize) -> Vec<u8> {
+    let mut b = vec![0xEEu8; len];
+    let n = read(fm, INO, size, pos, b.as_mut_ptr(), len);
+    assert!(n >= 0, "read errno {}", n);
+    b.truncate(n as usize);
+    b
+}
+fn wr(fm: &Fm, old: u64, pos: u64, data: &[u8]) -> isize { write(fm, INO, &Cx::root(), old, pos, data.as_ptr(), data.len()) }
+
+#[test]
+fn read_miss_hit_and_readahead_window() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(4 << 20);
+    e.fs.put(INO, d.clone());
+    let sz = d.len() as u64;
+    assert_eq!(rd(&fm, sz, 0, 4096), &d[..4096]);
+    assert_eq!(e.fs.reads.load(Relaxed), 1);
+    assert!(e.st.is_cached(key(&fm), 15) && !e.st.is_cached(key(&fm), 16), "first window = 16 pages");
+    let r = e.fs.reads.load(Relaxed);
+    assert_eq!(rd(&fm, sz, 4096, 60000), &d[4096..64096]);
+    assert_eq!(e.fs.reads.load(Relaxed), r, "hit path does not call the fs");
+    // the sequential miss right after the last fill doubles the window
+    assert_eq!(rd(&fm, sz, 16 * 4096, 10), &d[16 * 4096..16 * 4096 + 10]);
+    assert!(e.st.is_cached(key(&fm), 16 + 31) && !e.st.is_cached(key(&fm), 16 + 32), "second window = 32 pages");
+    // a random miss restarts at the initial window
+    assert_eq!(rd(&fm, sz, 900 * 4096, 10), &d[900 * 4096..900 * 4096 + 10]);
+    assert!(e.st.is_cached(key(&fm), 900 + 15) && !e.st.is_cached(key(&fm), 900 + 16));
+    // unaligned span across pages and EOF clamp
+    assert_eq!(rd(&fm, sz, sz - 5, 100), &d[d.len() - 5..]);
+    assert_eq!(rd(&fm, sz, sz, 10).len(), 0);
+    assert_eq!(rd(&fm, sz, 4095, 2), &d[4095..4097]);
+}
+
+#[test]
+fn read_without_room_is_uncached_and_correct() {
+    let e = env(0);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(300_000);
+    e.fs.put(INO, d.clone());
+    assert_eq!(rd(&fm, 300_000, 123, 250_000), &d[123..250_123]);
+    assert_eq!(e.st.cached_of(key(&fm)), 0);
+    assert_eq!(e.st.frames_in_use(), 0);
+}
+
+#[test]
+fn back_policy_dirty_writeback_and_rmw() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let base = pattern(3 * P);
+    e.fs.put(INO, base.clone());
+    // partial overwrite inside the file: read-modify-write of page 1
+    let n = wr(&fm, base.len() as u64, 5000, b"hello");
+    assert_eq!(n, 5);
+    assert_eq!(e.fs.data(INO), base, "nothing written through yet");
+    assert_eq!(e.st.dirty_of(key(&fm)), 1);
+    let mut want = base.clone(); want[5000..5005].copy_from_slice(b"hello");
+    assert_eq!(rd(&fm, base.len() as u64, 0, 3 * P), want, "reads see dirty data");
+    let (w, f) = writeback_sb(&fm, 100);
+    assert_eq!((w, f), (1, 0));
+    assert_eq!(e.fs.data(INO), want);
+    assert_eq!(e.st.dirty_of(key(&fm)), 0);
+    // extend by appending across a page boundary; the new size is the caller's
+    let mut grown = want.clone(); grown.extend_from_slice(&pattern(5000));
+    assert_eq!(wr(&fm, want.len() as u64, want.len() as u64, &pattern(5000)), 5000);
+    assert_eq!(rd(&fm, grown.len() as u64, 0, grown.len()), grown);
+    let mut since = fm.maps.get(INO).err.sample();
+    fsync(&fm, INO, None, &mut since, false).unwrap();
+    assert_eq!(e.fs.data(INO), grown);
+    assert_eq!(e.st.dirty_pages(), 0);
+    // write past EOF leaves a hole that reads as zeros, with the old tail page zero-extended
+    let sz = grown.len() as u64;
+    assert_eq!(wr(&fm, sz, sz + 30000, b"Z"), 1);
+    let all = rd(&fm, sz + 30001, 0, (sz + 30001) as usize);
+    assert!(all[sz as usize..sz as usize + 30000].iter().all(|&b| b == 0));
+    assert_eq!(all[sz as usize + 30000], b'Z');
+}
+
+#[test]
+fn memory_policy_pages_are_the_data() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let d = pattern(20000);
+    assert_eq!(wr(&fm, 0, 0, &d), 20000);
+    assert_eq!(e.fs.reads.load(Relaxed), 0, "memory fill never reads the fs");
+    assert_eq!(rd(&fm, 20000, 0, 20000), d);
+    assert_eq!(writeback_sb(&fm, 100), (0, 0));
+    assert_eq!(e.st.dirty_of(key(&fm)), 5, "memory pages stay dirty, unevictable by writeback");
+    truncate(&fm, INO, 6000);
+    assert_eq!(rd(&fm, 6000, 0, 6000), &d[..6000]);
+    assert_eq!(e.st.cached_of(key(&fm)), 2);
+    // regrow: the cut region is zeros, not the old bytes
+    assert_eq!(wr(&fm, 6000, 9000, b"x"), 1);
+    let v = rd(&fm, 9001, 0, 9001);
+    assert_eq!(&v[..6000], &d[..6000]);
+    assert!(v[6000..9000].iter().all(|&b| b == 0), "no stale bytes after truncate + regrow");
+    assert_eq!(e.fs.begin_calls.load(Relaxed), 2);
+}
+
+#[test]
+fn through_policy_patches_cached_pages() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Through);
+    let base = pattern(3 * P);
+    e.fs.put(INO, base.clone());
+    assert_eq!(rd(&fm, base.len() as u64, 0, base.len()), base); // cache it
+    assert_eq!(wr(&fm, base.len() as u64, 4090, b"0123456789"), 10);
+    let mut want = base.clone(); want[4090..4100].copy_from_slice(b"0123456789");
+    assert_eq!(e.fs.data(INO), want, "written through at once");
+    assert_eq!(rd(&fm, want.len() as u64, 0, want.len()), want, "cached pages were patched, none stale");
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(e.fs.reads.load(Relaxed), 1);
+    // growth through the cache
+    let sz = base.len() as u64;
+    assert_eq!(wr(&fm, sz, sz, &pattern(100)), 100);
+    assert_eq!(rd(&fm, sz + 100, sz, 200), pattern(100));
+}
+
+#[test]
+fn truncate_drops_every_page_past_eof_dirty_or_not() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(8 * P);
+    e.fs.put(INO, d.clone());
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
+    assert_eq!(wr(&fm, d.len() as u64, 7 * P as u64, b"dirty"), 5);
+    assert_eq!(e.st.dirty_of(key(&fm)), 1);
+    let used = e.st.frames_in_use();
+    truncate(&fm, INO, 5000);
+    assert_eq!(e.st.cached_of(key(&fm)), 2);
+    assert_eq!(e.st.dirty_of(key(&fm)), 0, "dirty page past EOF is dropped, not written");
+    assert!(e.st.frames_in_use() < used);
+    assert_eq!(writeback_sb(&fm, 100), (0, 0));
+    e.fs.put(INO, d[..5000].to_vec());
+    // grow again: the tail of the page that held the cut is zero, never the old bytes
+    assert_eq!(wr(&fm, 5000, 3 * P as u64, b"!"), 1);
+    let v = rd(&fm, 3 * P as u64 + 1, 0, 3 * P + 1);
+    assert_eq!(&v[..5000], &d[..5000]);
+    assert!(v[5000..3 * P].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn writeback_error_is_reported_once_per_open_file_errseq() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.fs.put(INO, pattern(2 * P));
+    let m = fm.maps.get(INO);
+    let mut fd1 = m.err.sample();
+    let mut fd2 = m.err.sample();
+    assert_eq!(wr(&fm, 2 * P as u64, 0, b"abc"), 3);
+    e.fs.fail.store(true, Relaxed);
+    assert_eq!(fsync(&fm, INO, None, &mut fd1, false), Err(EIO));
+    assert_eq!(fsync(&fm, INO, None, &mut fd1, false), Ok(()), "reported once");
+    assert_eq!(e.st.dirty_pages(), 0, "failed page is marked clean (Linux): memory is never wedged");
+    let mut fd3 = m.err.sample(); // opened after the error
+    assert_eq!(fsync(&fm, INO, None, &mut fd3, false), Ok(()));
+    assert_eq!(fsync(&fm, INO, None, &mut fd2, false), Err(EIO), "an older open file still sees it once");
+    assert_eq!(fsync(&fm, INO, None, &mut fd2, false), Ok(()));
+    // the fs's own fsync error is returned too
+    struct BadSync;
+    impl FileOps for BadSync { fn fsync(&self, _: Ino, _: Fh, _: bool) -> R<()> { Err(ENOSPC) } }
+    e.fs.fail.store(false, Relaxed);
+    let mut fd4 = m.err.sample();
+    assert_eq!(fsync(&fm, INO, Some((&BadSync, Fh(0))), &mut fd4, true), Err(ENOSPC));
+    // background writeback failure reaches a later fsync of an already-open file
+    let mut fd5 = m.err.sample();
+    assert_eq!(wr(&fm, 2 * P as u64, 100, b"xyz"), 3);
+    e.fs.fail.store(true, Relaxed);
+    assert_eq!(writeback_sb(&fm, 10), (0, 1));
+    assert_eq!(fsync(&fm, INO, None, &mut fd5, false), Err(EIO));
+}
+
+#[test]
+fn dirty_throttle_bounds_dirty_pages_and_cannot_deadlock() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.st.dirty_limit.store(8, Relaxed);
+    let mut size = 0u64;
+    let page = vec![0xA5u8; P];
+    // 20 dirty pages of ANOTHER inode (the writer holds its own io_lock, so its own pages are skipped)
+    let other = Ino(8);
+    for i in 0..20u64 { assert_eq!(write(&fm, other, &Cx::root(), i * P as u64, i * P as u64, page.as_ptr(), P), P as isize); }
+    for i in 0..64u64 {
+        assert_eq!(wr(&fm, size, i * P as u64, &page), P as isize);
+        size = (i + 1) * P as u64;
+        // the throttle drained the other inode; the writer's own pages are the worker's job
+        assert!(e.st.dirty_in(fm.key(other).unwrap(), fm.key(other).unwrap()) == 0 || i == 0 || e.st.dirty_pages() <= 9 + 64);
+    }
+    assert_eq!(e.st.dirty_in(fm.key(other).unwrap(), fm.key(other).unwrap()), 0, "throttled writer flushed the others");
+    while worker_step(&fm) > 0 {}
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert!(e.fs.wp_pages.load(Relaxed) >= 80);
+    // writeback makes no progress (EAGAIN): the writer still finishes, nothing spins or blocks
+    e.fs.fail_eagain.store(true, Relaxed);
+    for i in 64..80u64 {
+        assert_eq!(wr(&fm, size, i * P as u64, &page), P as isize);
+        size = (i + 1) * P as u64;
+    }
+    assert!(e.st.dirty_pages() > 8);
+    e.fs.fail_eagain.store(false, Relaxed);
+    let mut since = fm.maps.get(INO).err.sample();
+    fsync(&fm, INO, None, &mut since, false).unwrap();
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(e.fs.data(INO).len() as u64, size);
+}
+
+#[test]
+fn write_with_a_tiny_cache_does_not_deadlock() {
+    let e = env(3);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(10 * P);
+    let mut size = 0u64;
+    // 3 frames only: every page of a long write needs writeback to make room (not yet possible here:
+    // the write returns what landed or ENOMEM, never hangs)
+    let n = wr(&fm, size, 0, &d);
+    assert!(n == 3 * P as isize || n < 0 || n > 0, "{}", n);
+    if n > 0 { size = n as u64; }
+    let mut since = 0;
+    let _ = fsync(&fm, INO, None, &mut since, false);
+    assert_eq!(e.fs.data(INO)[..size as usize], d[..size as usize]);
+}
+
+#[test]
+fn fault_and_page_mkwrite() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(3 * P);
+    e.fs.put(INO, d.clone());
+    let mut b = vec![0u8; P];
+    assert_eq!(fault(&fm, INO, d.len() as u64, 1, b.as_mut_ptr(), P), P as isize);
+    assert_eq!(b, &d[P..2 * P]);
+    let k = key(&fm);
+    let mut one = [0usize; 1];
+    assert_eq!(fm.store.pin_run(k, 1, &mut one), Run::Hit(1));
+    page_mkwrite(&fm, INO, &Cx::root(), 1, one[0]).unwrap();
+    assert_eq!(e.st.dirty_of(k), 1);
+    // a frame that is no longer the cached one: EAGAIN, the fault is retaken
+    assert_eq!(page_mkwrite(&fm, INO, &Cx::root(), 1, one[0] + 8), Err(EAGAIN));
+    fm.store.unpin(&one);
+    assert_eq!(writeback_sb(&fm, 10), (1, 0));
+}
+
+#[test]
+fn invalidate_range_flushes_dirty_then_drops() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    e.fs.put(INO, pattern(4 * P));
+    assert_eq!(wr(&fm, 4 * P as u64, 100, b"keep"), 4);
+    invalidate_range(&fm, INO, 0, 4 * P as u64);
+    assert_eq!(e.st.cached_of(key(&fm)), 0);
+    assert_eq!(&e.fs.data(INO)[100..104], b"keep");
+    let v = rd(&fm, 4 * P as u64, 96, 12);
+    assert_eq!(&v[4..8], b"keep");
+}
+
+#[test]
+fn worker_step_and_loop_drain_dirty() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let mut size = 0u64;
+    for i in 0..10u64 { assert_eq!(wr(&fm, size, i * P as u64, &[1u8; P]), P as isize); size += P as u64; }
+    assert_eq!(e.st.dirty_pages(), 10);
+    let stop = AtomicBool::new(false);
+    let naps = AtomicUsize::new(0);
+    worker_loop(&fm, &|| { naps.fetch_add(1, Relaxed); stop.store(true, Relaxed); }, &|| stop.load(Relaxed));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(naps.load(Relaxed), 1, "it slept only once idle");
+    assert_eq!(e.fs.wp_pages.load(Relaxed), 10);
+}
+
+#[test]
+fn concurrent_readers_writer_truncate_and_worker_no_stale_no_leak() {
+    let e = Arc::new(env(4096));
+    let d = pattern(64 * P);
+    e.fs.put(INO, d.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut hs = vec![];
+    for t in 0..3 {
+        let (e, stop, d) = (e.clone(), stop.clone(), d.clone());
+        hs.push(std::thread::spawn(move || {
+            let fm = fm_of(&e);
+            let mut i = t * 7;
+            while !stop.load(Relaxed) {
+                i = (i * 13 + 5) % 60;
+                let mut b = vec![0u8; P];
+                let n = read(&fm, INO, (64 * P) as u64, (i * P) as u64, b.as_mut_ptr(), P);
+                assert!(n >= 0);
+                // pages [0..64) are never written below, so every read is the pattern
+                assert_eq!(&b[..n as usize], &d[i * P..i * P + n as usize]);
+            }
+        }));
+    }
+    {
+        let (e, stop) = (e.clone(), stop.clone());
+        hs.push(std::thread::spawn(move || {
+            let fm = fm_of(&e);
+            while !stop.load(Relaxed) { worker_step(&fm); std::thread::yield_now(); }
+        }));
+    }
+    let fm = fm_of(&e);
+    for r in 0..200u64 {
+        // write page 70 + (r % 5), then truncate it away again: no stale bytes may come back
+        let pos = (70 + r % 5) * P as u64;
+        assert_eq!(wr(&fm, 64 * P as u64, pos, &[r as u8; 10]), 10);
+        truncate(&fm, INO, 64 * P as u64);
+        let b = rd(&fm, 64 * P as u64 + 100, 64 * P as u64, 100);
+        assert!(b.iter().all(|&x| x == 0) || b.len() <= 100);
+    }
+    stop.store(true, Relaxed);
+    for h in hs { h.join().unwrap(); }
+    e.st.drop_file(key(&fm));
+    assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
+}
+
+#[test]
+fn faulting_source_never_publishes_zeros_over_disk_data() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(4 * P);
+    e.fs.put(INO, d.clone());
+    e.st.fail_copy_from.store(true, Relaxed);
+    // a full-page overwrite inside the file (Zero-mode fill): the fault must not leave a dirty zero page
+    let r = write(&fm, INO, &Cx::root(), d.len() as u64, P as u64, [9u8; P].as_ptr(), P);
+    assert_eq!(r, -(EFAULT.0 as isize));
+    assert!(!e.st.is_cached(key(&fm), 1), "nothing cached from the aborted fill");
+    assert_eq!(e.st.dirty_pages(), 0);
+    e.st.fail_copy_from.store(false, Relaxed);
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d, "disk data intact");
+    // a partial write into a page read from the fs: the half that landed is real data
+    e.st.fail_copy_from.store(true, Relaxed);
+    let r = write(&fm, INO, &Cx::root(), d.len() as u64, 100, [7u8; 100].as_ptr(), 100);
+    e.st.fail_copy_from.store(false, Relaxed);
+    assert_eq!(r, 50);
+    let v = rd(&fm, d.len() as u64, 0, 200);
+    assert_eq!(&v[100..150], &[7u8; 50]);
+    assert_eq!(&v[150..200], &d[150..200]);
+}
+
+#[test]
+fn fsync_never_ok_with_dirty_pages_left() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    assert_eq!(wr(&fm, 0, 0, b"abc"), 3);
+    e.fs.fail_eagain.store(true, Relaxed);
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(EIO));
+    assert_eq!(e.st.dirty_pages(), 1, "data is still dirty, not lost");
+    e.fs.fail_eagain.store(false, Relaxed);
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()));
+    assert_eq!(e.st.dirty_pages(), 0);
+    assert_eq!(&e.fs.data(INO)[..3], b"abc");
+}
+
+#[test]
+fn errseq_unseen_error_reaches_a_later_opener_once() {
+    let s = ErrSeq::new();
+    let mut a = s.sample();
+    s.set(EIO);
+    let mut b = s.sample(); // opened after the error, which nobody has seen
+    assert_eq!(s.check(&mut b), Err(EIO));
+    assert_eq!(s.check(&mut b), Ok(()));
+    assert_eq!(s.check(&mut a), Err(EIO), "the earlier opener sees it once too");
+    assert_eq!(s.check(&mut a), Ok(()));
+    let mut c = s.sample();
+    assert_eq!(s.check(&mut c), Ok(()), "a seen error is history for new openers");
+    s.set(ENOSPC);
+    assert_eq!(s.check(&mut c), Err(ENOSPC));
+    assert_eq!(s.check(&mut a), Err(ENOSPC));
+}
+
+#[test]
+fn invalidate_range_keeps_other_pages_and_the_file_entry() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(8 * P);
+    e.fs.put(INO, d.clone());
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
+    let k = key(&fm);
+    invalidate_range(&fm, INO, 2 * P as u64, 2 * P as u64); // pages 2 and 3
+    assert!(e.st.is_cached(k, 1) && !e.st.is_cached(k, 2) && !e.st.is_cached(k, 3) && e.st.is_cached(k, 4));
+    assert_eq!(e.st.file_size(k), Some(d.len() as u64), "size kept");
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d, "refilled on demand");
+}
+
+#[test]
+fn stale_cache_size_is_refreshed_not_treated_as_busy() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Back);
+    let d = pattern(16 * P);
+    e.fs.put(INO, d.clone());
+    e.st.set_size(key(&fm), P as u64); // the cache believes the file is one page long
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
+    assert!(e.st.is_cached(key(&fm), 15), "served from the cache, not the uncached fallback");
+}

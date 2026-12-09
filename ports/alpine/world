@@ -64,3 +64,6 @@ mesa-leandros-gbm
 mesa-leandros-vulkan-virtio
 vulkan-loader
 zstd-libs
+
+# Service supervision (lane svc): init starts runsvdir over /etc/service; scripts/leandros-svc in the image holds the service tree.
+runit

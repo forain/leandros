@@ -1,0 +1,10 @@
+#!/bin/sh
+# SSH server (userland/sshd), supervised by runit. Same opt-outs as init's built-in start:
+# /etc/ssh/sshd_not_to_be_run and `sshd=0` on the kernel command line.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ -e /etc/ssh/sshd_not_to_be_run ] || grep -qw 'sshd=0' /proc/cmdline; then
+    sv once .
+    exit 0
+fi
+exec /usr/sbin/sshd

@@ -99,6 +99,11 @@ pub struct Entry {
 }
 pub const TTL_FOREVER: u64 = u64::MAX;
 
+/// Result of [`InodeOps::lookup2`]: a positive entry, or a negative one with the filesystem's own
+/// negative TTL in ns (`None` = the generic default of the filesystem class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup { Pos(Entry), Neg(Option<u64>) }
+
 /// What `InodeOps::create` makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewNode<'a> {
@@ -145,6 +150,8 @@ impl FsFeatures {
     pub const QUOTA: u32 = 1 << 9;
     pub const CASEFOLD: u32 = 1 << 10;
     pub const BIGINO: u32 = 1 << 11;
+    /// The filesystem decides access itself (FUSE without `default_permissions`): fscore skips mode-bit checks.
+    pub const NOPERM: u32 = 1 << 12;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
@@ -195,10 +202,13 @@ impl FsTypeFlags {
 /// Mount-time configuration: parsed params plus a log readable from the fsopen fd.
 #[derive(Clone, Debug, Default)]
 pub struct FsContext {
+    pub fstype: String,
     pub source: Option<String>,
     pub params: Vec<(String, Option<String>)>,
     pub log: Vec<String>,
     pub rdonly: bool,
+    /// Last explicit `ro`/`rw` parameter (None = unspecified; reconfigure then keeps the mode).
+    pub ro_req: Option<bool>,
 }
 impl FsContext {
     pub fn param(&self, name: &str) -> Option<&Option<String>> {

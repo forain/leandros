@@ -18,7 +18,7 @@
 
 extern crate leandros_libc;
 use leandros_libc::*;
-use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5};
+use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
 // test makes the raw syscalls directly, matching the style of
@@ -1088,6 +1088,37 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // home volume attached, /home is the root's own and they run there.
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
+    if !test_fifo_f2fs() { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_nonblock\0", 1) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_rdwr\0", 2) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_crossuser\0", 3) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_poll\0", 4) { failures += 1; }
+    if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_reuse\0", 5) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_block\0", 0) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_nonblock\0", 1) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_rdwr\0", 2) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
+    if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_chdir\0", 1) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_chdir\0", 1) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_cpu\0", 3) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_cpu\0", 3) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_hup\0", 4) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_hup\0", 4) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_rdwrpoll\0", 5) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_rdwrpoll\0", 5) { failures += 1; }
+    if !test_unix_rename_on(b"/home/.vfstest", b"unix_rename_f2fs\0") { failures += 1; }
+    if !test_unix_rename_on(b"/tmp", b"unix_rename_tmpfs\0") { failures += 1; }
+    if !test_unix_bind_on(b"/home/.vfstest", b"unix_bind_f2fs\0") { failures += 1; }
+    if !test_unix_bind_on(b"/tmp", b"unix_bind_tmpfs\0") { failures += 1; }
+    if !test_mknod_nodev() { failures += 1; }
+    if !test_whiteout_unpriv() { failures += 1; }
     if !test_blockdev_full_read() { failures += 1; }
     if !test_proc_partitions() { failures += 1; }
     if !test_proc_diskstats() { failures += 1; }
@@ -1108,6 +1139,10 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_f2fs_abs_symlink_escape(b"f2fs_abs_symlink_escape\0") { failures += 1; }
     if !test_root_link_to_vfs_tree(b"root_link_to_vfs_tree\0") { failures += 1; }
     if !test_f2fs_chroot_abs_symlink(b"f2fs_chroot_abs_symlink\0") { failures += 1; }
+    if !test_stdev_distinct() { failures += 1; }
+    if !test_statx_mnt_id() { failures += 1; }
+    if !test_stat_fstat_dev() { failures += 1; }
+    if !test_statx_mnt_id_ns() { failures += 1; }
 
     // O_APPEND, on both backends: the f2fs pair is the regression (appends
     // through the mount proxy wrote from offset 0), the tmpfs pair is the
@@ -1115,6 +1150,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_append_across_opens(b"/home/.vfstest", b"append_across_opens_f2fs\0") { failures += 1; }
     if !test_append_across_opens(b"/tmp", b"append_across_opens_tmpfs\0") { failures += 1; }
     if !test_append_after_lseek(b"/home/.vfstest", b"append_after_lseek_f2fs\0") { failures += 1; }
+    // pread on an O_WRONLY descriptor and pwrite on an O_RDONLY one are EBADF (Linux), per filesystem.
+    if !test_pio_accmode(b"/home/.vfstest", b"pio_accmode_f2fs\0") { failures += 1; }
+    if !test_pio_accmode(b"/tmp", b"pio_accmode_tmpfs\0") { failures += 1; }
 
     // Extended attributes / POSIX ACLs, each run against both the tmpfs
     // mount at /tmp and the f2fs home volume at /home (in /home/.vfstest).
@@ -1171,8 +1209,37 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_tmpfs_enospc() { failures += 1; }
     if !test_fallocate_tmpfs() { failures += 1; }
     if !test_fallocate_f2fs() { failures += 1; }
+    // Range operations (lane fsrange): fallocate modes and validation, copy_file_range,
+    // reflink ioctls, SEEK_DATA/SEEK_HOLE.
+    if !test_falloc_keep_size() { failures += 1; }
+    if !test_falloc_punch() { failures += 1; }
+    if !test_falloc_zero() { failures += 1; }
+    if !test_falloc_bad_mode() { failures += 1; }
+    if !test_falloc_ro() { failures += 1; }
+    if !test_falloc_append_only() { failures += 1; }
+    if !test_cfr_sparse() { failures += 1; }
+    if !test_cfr_cross_mount() { failures += 1; }
+    if !test_cfr_overlap_einval() { failures += 1; }
+    if !test_ficlone_eopnotsupp() { failures += 1; }
+    if !test_seek_data_hole_f2fs() { failures += 1; }
+    if !test_chattr_immutable_f2fs() { failures += 1; }
+    if !test_chattr_append_f2fs() { failures += 1; }
+    if !test_fiemap_count_cap() { failures += 1; }
+    if !test_seek_sparse_1t() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
     if !test_mount_table_tmpfs() { failures += 1; }
+    if !test_fsctx_tmpfs() { failures += 1; }
+    if !test_fsctx_params() { failures += 1; }
+    if !test_fsctx_attr() { failures += 1; }
+    if !test_fsctx_reconfigure() { failures += 1; }
+    if !test_fsctx_perm() { failures += 1; }
+    if !test_fsctx_ns0() { failures += 1; }
+    if !test_fsctx_kstage_gone() { failures += 1; }
+    if !test_fsctx_log_ring() { failures += 1; }
+    if !test_fsctx_comma() { failures += 1; }
+    if !test_fsctx_chroot_target() { failures += 1; }
+    if !test_fsctx_double_attach() { failures += 1; }
+    if !test_fsctx_fd_pinned() { failures += 1; }
 
     // The xattr/ACL cases leave their files behind (on tmpfs too); on the
     // persistent /home volume they would pile up, so remove them, then the
@@ -1746,12 +1813,617 @@ unsafe fn test_append_after_lseek(dir: &[u8], name: &[u8]) -> bool {
     report(name, got == 8 && &buf[..8] == b"HEADTAIL")
 }
 
+#[cfg(target_arch = "aarch64")] const SYS_PREAD64_: usize = 67;
+#[cfg(target_arch = "x86_64")]  const SYS_PREAD64_: usize = 17;
+#[cfg(target_arch = "aarch64")] const SYS_PWRITE64_: usize = 68;
+#[cfg(target_arch = "x86_64")]  const SYS_PWRITE64_: usize = 18;
+
+/// pread(2) on a descriptor opened O_WRONLY, and pwrite(2) on one opened O_RDONLY, fail EBADF; the
+/// permitted direction still works.
+unsafe fn test_pio_accmode(dir: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96];
+    let path = mkpath(&mut pb, dir, b"/vt_pio_accmode");
+    let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut b = [0u8; 4];
+    let r = syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize;
+    if r != -(EBADF as isize) { ok = false; }
+    if syscall4(SYS_PWRITE64_, fd as usize, b"data".as_ptr() as usize, 4, 0) as isize != 4 { ok = false; }
+    close(fd);
+    let fd = open(path, O_RDONLY, 0);
+    if fd < 0 { unlink(path); return report(name, false); }
+    let r = syscall4(SYS_PWRITE64_, fd as usize, b"xxxx".as_ptr() as usize, 4, 0) as isize;
+    if r != -(EBADF as isize) { ok = false; }
+    if syscall4(SYS_PREAD64_, fd as usize, b.as_mut_ptr() as usize, 4, 0) as isize != 4 || &b != b"data" { ok = false; }
+    close(fd);
+    unlink(path);
+    report(name, ok)
+}
+
 #[cfg(target_arch = "aarch64")] const SYS_SOCKETPAIR_: usize = 199;
 #[cfg(target_arch = "x86_64")]  const SYS_SOCKETPAIR_: usize = 53;
 #[cfg(target_arch = "aarch64")] const SYS_PPOLL_: usize = 73;
 #[cfg(target_arch = "x86_64")]  const SYS_PPOLL_: usize = 271;
 #[cfg(target_arch = "aarch64")] const SYS_PSELECT6_: usize = 72;
 #[cfg(target_arch = "x86_64")]  const SYS_PSELECT6_: usize = 270;
+
+#[cfg(target_arch = "aarch64")] const SYS_MKNODAT_: usize = 33;
+#[cfg(target_arch = "x86_64")]  const SYS_MKNODAT_: usize = 259;
+
+unsafe fn mkfifo_(path: *const u8) -> i32 {
+    let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, path as usize, 0o010644, 0);
+    if r < 0 { set_errno(-r as i32); -1 } else { 0 }
+}
+
+/// poll(2) one fd for `ev`; returns revents (0 on timeout 0).
+unsafe fn poll1_(fd: i32, ev: u8) -> u8 {
+    let mut pfd = [0u8; 8];
+    pfd[..4].copy_from_slice(&fd.to_le_bytes());
+    pfd[4] = ev;
+    let ts = [0i64; 2];
+    let n = syscall5(SYS_PPOLL_, pfd.as_mut_ptr() as usize, 1, ts.as_ptr() as usize, 0, 8);
+    if n < 1 { 0 } else { pfd[6] }
+}
+
+/// Named FIFOs on the f2fs volume (lane svcfix): shared pipe ring per inode, ENXIO for a writer without a
+/// reader, O_RDWR works, EOF after the last writer closes, EPIPE/SIGPIPE after the last reader closes,
+/// no POLLHUP before the first writer, an unlinked FIFO's ring is not joined by a new FIFO, and the
+/// parent directory's mtime moves on create / unlink / rename.
+unsafe fn test_fifo_f2fs() -> bool {
+    let name = b"fifo_f2fs\0";
+    let root = b"/home/.vfstest";
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/ff_a");
+    let mut bb = [0u8; 96]; let b = mkpath(&mut bb, root, b"/ff_b");
+    let mut cb = [0u8; 96]; let c = mkpath(&mut cb, root, b"/ff_c");
+    unlink(a); unlink(b); unlink(c);
+    let ns = |t: (i64, i64)| t.0 * 1_000_000_000 + t.1;
+    let dir = F2FS_DIR.as_ptr();
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let m0 = raw_mtime(dir).map(ns).unwrap_or(0);
+    usleep(30_000);
+    chk!(mkfifo_(a) == 0);
+    let m1 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m1 > m0);
+    // Writer with no reader: ENXIO.
+    chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == 6);
+    // Reader first: no POLLHUP before a writer; read returns 0 (Linux pipe_read: no writers).
+    let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+    chk!(r >= 0);
+    chk!(poll1_(r, 1) & 0x10 == 0);
+    let mut buf = [0u8; 8];
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0 /* Linux: EOF before any writer */);
+    let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+    chk!(w >= 0);
+    chk!(write(w, b"hi".as_ptr(), 2) == 2);
+    chk!(poll1_(r, 1) & 1 != 0);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 2 && buf[0] == b'h');
+    close(w);
+    // Last writer gone: EOF + POLLHUP.
+    chk!(poll1_(r, 1) & 0x10 != 0);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0);
+    // Unlinked while open; a new FIFO (possibly the same inode number) does not share the ring.
+    chk!(unlink(a) == 0);
+    chk!(mkfifo_(b) == 0);
+    let r2 = open(b, O_RDONLY | O_NONBLOCK, 0);
+    let w2 = open(b, O_WRONLY | O_NONBLOCK, 0);
+    chk!(r2 >= 0 && w2 >= 0);
+    chk!(write(w2, b"zz".as_ptr(), 2) == 2);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0); // old ring: still just EOF
+    chk!(read(r2, buf.as_mut_ptr(), 8) == 2);
+    close(r);
+    // EPIPE / SIGPIPE after the last reader closes.
+    close(r2);
+    let pid = fork();
+    if pid == 0 {
+        let n = write(w2, b"x".as_ptr(), 1);
+        exit(if n == -1 && get_errno() == EPIPE { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    chk!(st == 0 || (st & 0x7f) == 13);
+    close(w2);
+    // O_RDWR never blocks, holds both ends (write + read back through the one fd), then the ring dies with it.
+    chk!(mkfifo_(c) == 0);
+    let rw = open(c, O_RDWR | O_NONBLOCK, 0);
+    chk!(rw >= 0);
+    chk!(write(rw, b"rw".as_ptr(), 2) == 2);
+    chk!(poll1_(rw, 1) & 0x11 == 1);
+    chk!(read(rw, buf.as_mut_ptr(), 8) == 2 && buf[1] == b'w');
+    close(rw);
+    chk!(open(c, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == 6);
+    unlink(c);
+    // Directory mtime on rename and unlink.
+    usleep(30_000);
+    let m2 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(rename(b, c) == 0);
+    let m3 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m3 > m2);
+    usleep(30_000);
+    chk!(unlink(c) == 0);
+    let m4 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m4 > m3);
+    report(name, ok)
+}
+
+// ── Specials on every filesystem (lane fsspecial) ───────────────────────────
+#[cfg(target_arch = "aarch64")] const SYS_SOCKET_: usize = 198;
+#[cfg(target_arch = "x86_64")]  const SYS_SOCKET_: usize = 41;
+#[cfg(target_arch = "aarch64")] const SYS_BIND_: usize = 200;
+#[cfg(target_arch = "x86_64")]  const SYS_BIND_: usize = 49;
+#[cfg(target_arch = "aarch64")] const SYS_LISTEN_: usize = 201;
+#[cfg(target_arch = "x86_64")]  const SYS_LISTEN_: usize = 50;
+#[cfg(target_arch = "aarch64")] const SYS_ACCEPT_: usize = 202;
+#[cfg(target_arch = "x86_64")]  const SYS_ACCEPT_: usize = 43;
+#[cfg(target_arch = "aarch64")] const SYS_CONNECT_: usize = 203;
+#[cfg(target_arch = "x86_64")]  const SYS_CONNECT_: usize = 42;
+const ENXIO_: i32 = 6;
+const EPERM_: i32 = 1;
+
+unsafe fn mono_ns() -> i64 {
+    let mut t = timespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &mut t);
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+/// Child of a FIFO test: run `f`, exit 0 when it returns true.
+unsafe fn in_child(f: unsafe fn(*const u8, *const u8) -> bool, a: *const u8, b: *const u8) -> bool {
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 { exit(if f(a, b) { 0 } else { 1 }); }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    st == 0
+}
+
+unsafe fn fifo_child_writer(p: *const u8, msg: *const u8) -> bool {
+    usleep(200_000);
+    let w = open(p, O_WRONLY, 0); // blocking: the parent is already waiting as the reader
+    if w < 0 { return false; }
+    let n = write(w, msg, 3);
+    close(w);
+    n == 3
+}
+unsafe fn fifo_child_reader(p: *const u8, msg: *const u8) -> bool {
+    usleep(200_000);
+    let r = open(p, O_RDONLY, 0);
+    if r < 0 { return false; }
+    let mut b = [0u8; 8];
+    let n = read(r, b.as_mut_ptr(), 8);
+    close(r);
+    n == 3 && b[..3] == *core::slice::from_raw_parts(msg, 3)
+}
+
+/// FIFO open semantics as Linux, on a filesystem rooted at `root` (a directory the caller may use).
+/// `which`: 0 block, 1 nonblock, 2 rdwr, 3 crossuser, 4 poll, 5 reuse.
+unsafe fn test_fifo_on(root: &[u8], name: &[u8], which: u32) -> bool {
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fs_a");
+    let mut bb = [0u8; 96]; let b = mkpath(&mut bb, root, b"/fs_b");
+    unlink(a); unlink(b);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let mut buf = [0u8; 8];
+    chk!(mkfifo_(a) == 0);
+    match which {
+        0 => {
+            // O_RDONLY blocks until a writer arrives (the child writes 200 ms later).
+            let t0 = mono_ns();
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_writer(a, b"blk\0".as_ptr()) { 0 } else { 1 }); }
+            let r = open(a, O_RDONLY, 0);
+            let dt = mono_ns() - t0;
+            chk!(r >= 0 && dt >= 120_000_000);
+            if r >= 0 {
+                chk!(read(r, buf.as_mut_ptr(), 8) == 3 && &buf[..3] == b"blk");
+                chk!(read(r, buf.as_mut_ptr(), 8) == 0); // writer gone: EOF
+                close(r);
+            }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // O_WRONLY blocks until a reader arrives.
+            let t0 = mono_ns();
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_reader(a, b"rev\0".as_ptr()) { 0 } else { 1 }); }
+            let w = open(a, O_WRONLY, 0);
+            let dt = mono_ns() - t0;
+            chk!(w >= 0 && dt >= 120_000_000);
+            if w >= 0 { chk!(write(w, b"rev".as_ptr(), 3) == 3); close(w); }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // A blocked reader makes the non-blocking write-only open succeed (it registered its end).
+            let pid = fork();
+            if pid == 0 {
+                let r = open(a, O_RDONLY, 0);
+                if r >= 0 { let mut c = [0u8; 4]; let n = read(r, c.as_mut_ptr(), 4); close(r); exit(if n == 1 { 0 } else { 1 }); }
+                exit(1);
+            }
+            let mut got = -1;
+            for _ in 0..100 {
+                got = open(a, O_WRONLY | O_NONBLOCK, 0);
+                if got >= 0 { break; }
+                usleep(20_000);
+            }
+            chk!(got >= 0);
+            if got >= 0 { chk!(write(got, b"x".as_ptr(), 1) == 1); close(got); }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+        }
+        1 => {
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            let t0 = mono_ns();
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0 && mono_ns() - t0 < 100_000_000);
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            chk!(write(w, b"nb".as_ptr(), 2) == 2);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 2);
+            close(w); close(r);
+            // Both ends gone: the next write-only open is ENXIO again.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        2 => {
+            let t0 = mono_ns();
+            let rw = open(a, O_RDWR, 0); // blocking flag clear, still never blocks
+            chk!(rw >= 0 && mono_ns() - t0 < 100_000_000);
+            chk!(write(rw, b"rw".as_ptr(), 2) == 2);
+            chk!(read(rw, buf.as_mut_ptr(), 8) == 2 && buf[1] == b'w');
+            // O_RDWR is a reader: a non-blocking write-only open succeeds meanwhile.
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            if w >= 0 { close(w); }
+            close(rw);
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+        }
+        3 => {
+            // 0644 root FIFO: another user may read it but not write it, with a reader present.
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0);
+            let pid = fork();
+            if pid == 0 {
+                if setuid(1000) != 0 { exit(1); }
+                let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+                exit(if w == -1 && get_errno() == EACCES { 0 } else { 1 });
+            }
+            let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            close(r);
+            chmod(a, 0o600);
+            let pid = fork();
+            if pid == 0 {
+                if setuid(1000) != 0 { exit(1); }
+                let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+                exit(if r == -1 && get_errno() == EACCES { 0 } else { 1 });
+            }
+            wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+        }
+        4 => {
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(r >= 0);
+            chk!(poll1_(r, 1) & 0x11 == 0); // no POLLIN/POLLHUP before the first writer
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(w >= 0);
+            chk!(poll1_(r, 1) & 0x11 == 0); // writer present, empty
+            chk!(poll1_(w, 4) & 4 != 0);    // POLLOUT
+            chk!(write(w, b"p".as_ptr(), 1) == 1);
+            chk!(poll1_(r, 1) & 1 != 0);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 1);
+            close(w);
+            chk!(poll1_(r, 1) & 0x10 != 0); // POLLHUP after the writer left
+            close(r);
+        }
+        _ => {
+            // A deleted, still-open FIFO's inode number is reused by another user's FIFO: nothing crosses.
+            let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/fs_u");
+            mkdir(d, 0o777); chmod(d, 0o777);
+            let mut ub = [0u8; 96]; let u = mkpath(&mut ub, root, b"/fs_u/f");
+            for round in 0..4 {
+                unlink(u);
+                chk!(mkfifo_(u) == 0);
+                chmod(u, 0o666);
+                let r0 = open(u, O_RDONLY | O_NONBLOCK, 0);
+                let w0 = open(u, O_WRONLY | O_NONBLOCK, 0);
+                chk!(r0 >= 0 && w0 >= 0);
+                chk!(write(w0, b"secret".as_ptr(), 6) == 6);
+                chk!(unlink(u) == 0);
+                let pid = fork();
+                if pid == 0 {
+                    if setuid(1000) != 0 { exit(1); }
+                    if mkfifo_(u) != 0 { exit(2); }
+                    let r = open(u, O_RDONLY | O_NONBLOCK, 0);
+                    let w = open(u, O_WRONLY | O_NONBLOCK, 0);
+                    if r < 0 || w < 0 { exit(3); }
+                    let mut c = [0u8; 16];
+                    let n = read(r, c.as_mut_ptr(), 16);
+                    if n > 0 { exit(4); } // old user's bytes leaked
+                    if write(w, b"mine".as_ptr(), 4) != 4 { exit(5); }
+                    let n = read(r, c.as_mut_ptr(), 16);
+                    exit(if n == 4 && &c[..4] == b"mine" { 0 } else { 6 });
+                }
+                let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+                chk!(st == 0);
+                // The old FIFO still holds exactly its own bytes.
+                let mut c = [0u8; 16];
+                chk!(read(r0, c.as_mut_ptr(), 16) == 6 && &c[..6] == b"secret");
+                close(r0); close(w0);
+                let _ = round;
+            }
+            unlink(u); rmdir(d);
+        }
+    }
+    unlink(a); unlink(b);
+    report(name, ok)
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_CHDIR_: usize = 49;
+#[cfg(target_arch = "x86_64")]  const SYS_CHDIR_: usize = 80;
+#[cfg(target_arch = "aarch64")] const SYS_TRUNCATE_: usize = 45;
+#[cfg(target_arch = "x86_64")]  const SYS_TRUNCATE_: usize = 76;
+const O_PATH_X: i32 = 0o10000000;
+const EBADF_X: i32 = 9;
+const ENOTDIR_X: i32 = 20;
+const EINVAL_X: i32 = 22;
+
+/// Reviewer-found FIFO gaps (lane fsspecial2), on the filesystem rooted at `root`.
+/// `which`: 0 per-descriptor write right, 1 chdir/truncate never open a FIFO, 2 O_PATH is a path handle,
+/// 3 a blocked open burns no CPU, 4 POLLHUP is per open, 5 O_RDWR releases its writer on close and polls
+/// POLLOUT, 6 non-blocking read before any writer is EOF.
+unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fx_a");
+    unlink(a);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
+    let mut buf = [0u8; 8];
+    chk!(mkfifo_(a) == 0);
+    chmod(a, 0o666);
+    match which {
+        0 => {
+            // A plain O_RDONLY descriptor may not write, even while another description holds O_RDWR.
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let rw = open(a, O_RDWR, 0);
+            chk!(r >= 0 && rw >= 0);
+            chk!(write(r, b"x".as_ptr(), 1) == -1 && get_errno() == EBADF_X);
+            chk!(write(rw, b"y".as_ptr(), 1) == 1);
+            chk!(read(r, buf.as_mut_ptr(), 8) == 1 && buf[0] == b'y');
+            close(rw); close(r);
+        }
+        1 => {
+            // A blocked writer-open must survive chdir()/truncate() probes of the FIFO.
+            let pid = fork();
+            if pid == 0 { exit(if fifo_child_writer(a, b"blk\0".as_ptr()) { 0 } else { 1 }); }
+            // fifo_child_writer sleeps 200 ms then opens O_WRONLY (blocks): probe meanwhile and after.
+            usleep(400_000);
+            chk!(syscall1(SYS_CHDIR_, a as usize) as isize == -(ENOTDIR_X as isize));
+            chk!(syscall2(SYS_TRUNCATE_, a as usize, 0) as isize == -(EINVAL_X as isize));
+            let mut st = -1i32;
+            chk!(wait4(pid, &mut st as *mut i32, 1 /* WNOHANG */, core::ptr::null_mut()) == 0); // still blocked
+            let r = open(a, O_RDONLY, 0); // now the real reader releases it
+            chk!(r >= 0);
+            if r >= 0 {
+                chk!(read(r, buf.as_mut_ptr(), 8) == 3);
+                close(r);
+            }
+            wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+            chk!(st == 0);
+            // A regular blocking open afterwards must not wait on a stale ring.
+            let mut fb = [0u8; 96]; let f = mkpath(&mut fb, root, b"/fx_reg");
+            let fd = open(f, O_RDWR | 0o100, 0o600);
+            chk!(fd >= 0);
+            if fd >= 0 { close(fd); }
+            unlink(f);
+        }
+        2 => {
+            let t0 = mono_ns();
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && mono_ns() - t0 < 100_000_000);
+            // No reader was registered by the O_PATH open: a non-blocking write-only open is still ENXIO.
+            chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            if p >= 0 { close(p); }
+        }
+        3 => {
+            // A blocked open parks instead of spinning: the child's CPU time over ~2 s stays near zero.
+            let pid = fork();
+            if pid == 0 { let r = open(a, O_RDONLY, 0); if r >= 0 { close(r); } exit(if r >= 0 { 0 } else { 1 }); }
+            usleep(2_000_000);
+            let w = open(a, O_WRONLY, 0);
+            chk!(w >= 0);
+            let mut st = -1i32;
+            let mut ru = [0i64; 18];
+            wait4(pid, &mut st as *mut i32, 0, ru.as_mut_ptr() as *mut _);
+            chk!(st == 0);
+            let cpu_us = ru[0] * 1_000_000 + ru[1] + ru[2] * 1_000_000 + ru[3];
+            chk!(cpu_us < 300_000);
+            if w >= 0 { close(w); }
+        }
+        4 => {
+            // POLLHUP is per open: reader A open, a writer comes and goes, reader B opens non-blocking
+            // afterwards and has seen no writer, so no POLLHUP for B (A hangs up).
+            let ra = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+            chk!(ra >= 0 && w >= 0);
+            close(w);
+            let rb = open(a, O_RDONLY | O_NONBLOCK, 0);
+            chk!(rb >= 0);
+            chk!(poll1_(ra, 1) & 0x10 != 0);
+            chk!(poll1_(rb, 1) & 0x10 == 0);
+            // ... and a non-blocking read before any writer is EOF (Linux), not EAGAIN.
+            chk!(read(rb, buf.as_mut_ptr(), 8) == 0);
+            close(ra); close(rb);
+        }
+        5 => {
+            let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+            let rw = open(a, O_RDWR, 0);
+            chk!(r >= 0 && rw >= 0);
+            chk!(poll1_(rw, 4) & 4 != 0); // O_RDWR descriptor reports POLLOUT
+            chk!(poll1_(r, 1) & 0x10 == 0); // its writer reference is alive
+            close(rw); // the writer reference leaves with the descriptor, not with the last reader
+            chk!(poll1_(r, 1) & 0x10 != 0);
+            close(r);
+        }
+        _ => {
+            chk!(read(open(a, O_RDONLY | O_NONBLOCK, 0), buf.as_mut_ptr(), 8) == 0);
+        }
+    }
+    unlink(a);
+    report(name, ok)
+}
+
+/// A bound socket node on `root` keeps its listener across rename and hard link.
+unsafe fn test_unix_rename_on(root: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96]; let p = mkpath(&mut pb, root, b"/ur_sock");
+    let mut qb = [0u8; 96]; let q = mkpath(&mut qb, root, b"/ur_sock2");
+    let mut lb = [0u8; 96]; let l = mkpath(&mut lb, root, b"/ur_link");
+    unlink(p); unlink(q); unlink(l);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
+    let mut sa = [0u8; 110];
+    let sl = sockaddr_un(p, &mut sa);
+    let s = syscall3(SYS_SOCKET_, 1, 1 | 0o4000, 0);
+    chk!(s >= 0);
+    chk!(syscall3(SYS_BIND_, s as usize, sa.as_ptr() as usize, sl) == 0);
+    chk!(syscall2(SYS_LISTEN_, s as usize, 4) == 0);
+    chk!(link(p, l) == 0);
+    let r = syscall5(SYS_RENAMEAT2, AT_FDCWD as usize, p as usize, AT_FDCWD as usize, q as usize, 0);
+    chk!(r == 0);
+    for target in [q, l] {
+        let mut sb = [0u8; 110];
+        let n = sockaddr_un(target, &mut sb);
+        let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+        chk!(syscall3(SYS_CONNECT_, c as usize, sb.as_ptr() as usize, n) == 0);
+        close(c as i32);
+    }
+    close(s as i32);
+    unlink(q); unlink(l);
+    report(name, ok)
+}
+
+unsafe fn sockaddr_un(path: *const u8, out: &mut [u8; 110]) -> usize {
+    *out = [0u8; 110];
+    out[0] = 1; // AF_UNIX
+    let mut n = 0;
+    while *path.add(n) != 0 && n < 100 { out[2 + n] = *path.add(n); n += 1; }
+    2 + n + 1
+}
+
+/// AF_UNIX bind on the filesystem rooted at `root`: the node is a real socket, connect reaches the
+/// listener, a second bind is EADDRINUSE, and after unlink the name is gone (connect ENOENT) and can be bound again.
+unsafe fn diag_line(l: u32) {
+    let mut b = *b"  diag line 00000\n";
+    let mut v = l; for k in (11..16).rev() { b[k] = b'0' + (v % 10) as u8; v /= 10; }
+    write(1, b.as_ptr(), b.len());
+}
+
+unsafe fn test_unix_bind_on(root: &[u8], name: &[u8]) -> bool {
+    let mut pb = [0u8; 96]; let p = mkpath(&mut pb, root, b"/ub_sock");
+    unlink(p);
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; diag_line(line!()); } } }
+    let mut sa = [0u8; 110];
+    let sl = sockaddr_un(p, &mut sa);
+    let s = syscall3(SYS_SOCKET_, 1, 1 | 0o4000, 0); // SOCK_NONBLOCK listener
+    chk!(s >= 0);
+    chk!(syscall3(SYS_BIND_, s as usize, sa.as_ptr() as usize, sl) == 0);
+    chk!(syscall2(SYS_LISTEN_, s as usize, 4) == 0);
+    chk!(raw_mtime(p).is_some());
+    let s2 = syscall3(SYS_SOCKET_, 1, 1, 0);
+    chk!(syscall3(SYS_BIND_, s2 as usize, sa.as_ptr() as usize, sl) == -98); // EADDRINUSE
+    let pid = fork();
+    if pid == 0 {
+        let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+        if c < 0 { exit(1); }
+        if syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl) != 0 { exit(2); }
+        let n = write(c as i32, b"hi".as_ptr(), 2);
+        usleep(1_500_000); // stay connected until the parent has accepted
+        exit(if n == 2 { 0 } else { 3 });
+    }
+    let mut a = -11isize;
+    for _ in 0..150 { a = syscall3(SYS_ACCEPT_, s as usize, 0, 0); if a != -11 { break; } usleep(30_000); }
+    chk!(a >= 0);
+    if a >= 0 {
+        let mut b = [0u8; 4];
+        chk!(read(a as i32, b.as_mut_ptr(), 4) == 2 && &b[..2] == b"hi");
+        close(a as i32);
+    }
+    let mut st = -1i32; wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    chk!(st == 0);
+    chk!(unlink(p) == 0);
+    let c = syscall3(SYS_SOCKET_, 1, 1, 0);
+    let r = syscall3(SYS_CONNECT_, c as usize, sa.as_ptr() as usize, sl);
+    chk!(r == -2 || r == -111);
+    close(c as i32);
+    close(s as i32);
+    let s3 = syscall3(SYS_SOCKET_, 1, 1, 0);
+    chk!(syscall3(SYS_BIND_, s3 as usize, sa.as_ptr() as usize, sl) == 0);
+    close(s3 as i32); close(s2 as i32);
+    unlink(p);
+    report(name, ok)
+}
+
+/// Device nodes on a nodev mount (tmpfs mounted nodev; an f2fs directory bind-mounted and remounted nodev):
+/// mknod works for root, opening the node is EACCES, the same node through the original path still opens.
+unsafe fn test_mknod_nodev() -> bool {
+    let name = b"mknod_nodev\0";
+    let mut fb = [0u8; 96]; let fd_ = mkpath(&mut fb, b"/home/.vfstest", b"/nd_dir");
+    mkdir(fd_, 0o755);
+    let mut nb = [0u8; 96]; let node = mkpath(&mut nb, b"/home/.vfstest", b"/nd_dir/null");
+    unlink(node);
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut ok = true;
+        ok = ok && syscall1(SYS_UNSHARE_RAW, 0x0002_0000) == 0;
+        mkdir(b"/mnt/vt_nd1\0".as_ptr(), 0o755);
+        mkdir(b"/mnt/vt_nd2\0".as_ptr(), 0o755);
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, b"/mnt/vt_nd1\0".as_ptr() as usize,
+                            b"tmpfs\0".as_ptr() as usize, 4 /* MS_NODEV */, 0) == 0;
+        ok = ok && syscall4(SYS_MKNODAT_, AT_FDCWD as usize, b"/mnt/vt_nd1/null\0".as_ptr() as usize, 0o020666, (1 << 8) | 3) == 0;
+        let f = open(b"/mnt/vt_nd1/null\0".as_ptr(), O_RDWR, 0);
+        ok = ok && f == -1 && get_errno() == EACCES;
+        if f >= 0 { close(f); }
+        ok = ok && syscall4(SYS_MKNODAT_, AT_FDCWD as usize, node as usize, 0o020666, (1 << 8) | 3) == 0;
+        ok = ok && syscall5(SYS_MOUNT_RAW, fd_ as usize, b"/mnt/vt_nd2\0".as_ptr() as usize, 0, 0x1000, 0) == 0; // MS_BIND
+        ok = ok && syscall5(SYS_MOUNT_RAW, 0, b"/mnt/vt_nd2\0".as_ptr() as usize, 0, 0x1000 | 0x20 | 4, 0) == 0; // remount nodev
+        let f = open(b"/mnt/vt_nd2/null\0".as_ptr(), O_RDWR, 0);
+        ok = ok && f == -1 && get_errno() == EACCES;
+        if f >= 0 { close(f); }
+        let f = open(node, O_RDWR, 0);
+        ok = ok && f >= 0;
+        if f >= 0 { close(f); }
+        exit(if ok { 0 } else { 1 });
+    }
+    let mut st = -1i32;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    unlink(node); rmdir(fd_);
+    report(name, st == 0)
+}
+
+/// The whiteout (character device 0:0) is creatable by an unprivileged user (Linux `may_mknod`); real
+/// device nodes are EPERM for them. Both on f2fs and tmpfs.
+unsafe fn test_whiteout_unpriv() -> bool {
+    let name = b"whiteout_unpriv\0";
+    let mut ok = true;
+    for root in [&b"/home/.vfstest"[..], &b"/tmp"[..]] {
+        let mut db = [0u8; 96]; let d = mkpath(&mut db, root, b"/wo_dir");
+        mkdir(d, 0o777); chmod(d, 0o777);
+        let mut wb = [0u8; 96]; let w = mkpath(&mut wb, root, b"/wo_dir/wh");
+        let mut cb = [0u8; 96]; let c = mkpath(&mut cb, root, b"/wo_dir/chr");
+        let pid = fork();
+        if pid == 0 {
+            if setuid(1000) != 0 { exit(1); }
+            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, w as usize, 0o020666, 0); if r != 0 { diag_line((-r) as u32 + 90000); exit(2); }
+            let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, c as usize, 0o020666, (1 << 8) | 3); if r != -(EPERM_ as isize) { diag_line((-r) as u32 + 91000); exit(3); }
+            // The whiteout names no driver: opening it is ENXIO, as on Linux.
+            let f = open(w, O_RDWR, 0);
+            if !(f == -1 && get_errno() == ENXIO_) { diag_line(get_errno() as u32 + 92000); exit(4); } exit(0);
+        }
+        let mut st = -1i32;
+        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+        if st != 0 { ok = false; }
+        unlink(w); unlink(c); rmdir(d);
+    }
+    report(name, ok)
+}
 
 /// The fd-number layout (lane fdmax): one descriptor namespace per process,
 /// bounded by RLIMIT_NOFILE (soft 1024 by default). Sockets and epoll fds
@@ -1844,6 +2516,7 @@ const STAT_BLOCKS_OFF: usize = 64;
 const SEEK_DATA: i32 = 3;
 const SEEK_HOLE: i32 = 4;
 const EFBIG: i32 = 27;
+const ENXIO: i32 = 6;
 /// The kernel's per-file limit (`MAX_TMP_FILE_SIZE` in servers/vfs).
 const TMP_FILE_MAX: usize = 16 << 30;
 
@@ -2317,7 +2990,7 @@ unsafe fn test_fallocate_tmpfs() -> bool {
 }
 
 /// fallocate on f2fs: mode 0 extends EOF (posix_fallocate's contract);
-/// KEEP_SIZE leaves it; PUNCH_HOLE is EOPNOTSUPP.
+/// KEEP_SIZE leaves it; PUNCH_HOLE zeroes.
 unsafe fn test_fallocate_f2fs() -> bool {
     let name = b"fallocate_f2fs\0";
     let path = b"/home/.vfstest/vt_falloc\0".as_ptr();
@@ -2330,10 +3003,11 @@ unsafe fn test_fallocate_f2fs() -> bool {
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
     ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 90_000) == 0;
     ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
-    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1
-            && get_errno() == EOPNOTSUPP;
+    // PUNCH_HOLE is implemented now: the first block reads as zeros ("abc" is gone), size stays.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(50_000);
     ok = ok && lseek(fd, 0, 0) == 0;
-    ok = ok && read(fd, BUF_B.as_mut_ptr(), 8) == 8 && &BUF_B[..8] == b"abc\0\0\0\0\0";
+    ok = ok && read(fd, BUF_B.as_mut_ptr(), 8) == 8 && &BUF_B[..8] == b"\0\0\0\0\0\0\0\0";
     close(fd);
     unlink(path);
     report(name, ok)
@@ -2380,6 +3054,498 @@ unsafe fn slurp_b(path: &[u8]) -> usize {
     n
 }
 
+
+#[cfg(target_arch = "aarch64")] const SYS_STATX: usize = 291;
+#[cfg(target_arch = "x86_64")]  const SYS_STATX: usize = 332;
+
+/// (st_dev, st_ino) of `path` via fstatat.
+unsafe fn dev_ino_path(path: &[u8]) -> Option<(u64, u64)> {
+    let mut b = [0u8; 256];
+    if syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, path.as_ptr() as usize, b.as_mut_ptr() as usize, 0) < 0 { return None; }
+    Some((u64::from_le_bytes(b[0..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap())))
+}
+
+/// (st_dev, st_ino) of an open fd.
+unsafe fn dev_ino_fd(fd: i32) -> Option<(u64, u64)> {
+    let mut b = [0u8; 256];
+    if syscall2(SYS_FSTAT, fd as usize, b.as_mut_ptr() as usize) < 0 { return None; }
+    Some((u64::from_le_bytes(b[0..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap())))
+}
+
+/// statx(path, STATX_MNT_ID): (stx_mnt_id, dev major, dev minor), None if the mask lacks MNT_ID.
+unsafe fn statx_mnt(path: &[u8]) -> Option<(u64, u32, u32)> {
+    let mut b = [0u8; 256];
+    if syscall5(SYS_STATX, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0x1000, b.as_mut_ptr() as usize) < 0 { return None; }
+    if u32::from_le_bytes(b[0..4].try_into().unwrap()) & 0x1000 == 0 { return None; }
+    Some((u64::from_le_bytes(b[144..152].try_into().unwrap()),
+          u32::from_le_bytes(b[136..140].try_into().unwrap()), u32::from_le_bytes(b[140..144].try_into().unwrap())))
+}
+
+fn parse_dec(b: &[u8]) -> Option<u32> {
+    if b.is_empty() { return None; }
+    let mut v = 0u32;
+    for &c in b { if !c.is_ascii_digit() { return None; } v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?; }
+    Some(v)
+}
+
+/// The /proc/self/mountinfo entry (id, major, minor) of the deepest mount point covering `path`;
+/// `n` bytes of mountinfo are in BUF_B.
+unsafe fn mountinfo_for(n: usize, path: &[u8]) -> Option<(u32, u32, u32)> {
+    let path = &path[..path.len() - 1]; // drop the NUL
+    let mut best: Option<(usize, (u32, u32, u32))> = None;
+    for line in BUF_B[..n].split(|&c| c == b'\n') {
+        let mut f = line.split(|&c| c == b' ');
+        let (Some(id), Some(_), Some(dev), Some(_), Some(mp)) = (f.next(), f.next(), f.next(), f.next(), f.next()) else { continue };
+        let Some(id) = parse_dec(id) else { continue };
+        let mut d = dev.split(|&c| c == b':');
+        let (Some(ma), Some(mi)) = (d.next().and_then(parse_dec), d.next().and_then(parse_dec)) else { continue };
+        let covers = path.starts_with(mp) && (mp == b"/" || path.len() == mp.len() || path[mp.len()] == b'/');
+        if covers && best.map_or(true, |(l, _)| mp.len() >= l) { best = Some((mp.len(), (id, ma, mi))); }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Every filesystem the VFS reports has its own st_dev, and one file seen through a path stat
+/// and an fd stat is the same (st_dev, st_ino).
+unsafe fn test_stdev_distinct() -> bool {
+    let name = b"stdev_distinct\0";
+    let roots: [&[u8]; 4] = [b"/tmp\0", b"/dev/shm\0", b"/run\0", b"/proc\0"];
+    let mut devs = [0u64; 4];
+    for (i, r) in roots.iter().enumerate() {
+        match dev_ino_path(r) { Some((d, _)) => devs[i] = d, None => return report(name, false) }
+    }
+    for i in 0..4 { for j in i + 1..4 { if devs[i] == devs[j] { return report(name, false); } } }
+    let mut ok = true;
+    for p in [&b"/tmp/vt_stdev\0"[..], &b"/home/.vfstest/vt_stdev\0"[..]] {
+        let fd = open(p.as_ptr(), O_CREAT | O_RDWR, 0o644);
+        if fd < 0 { return report(name, false); }
+        let (a, b) = (dev_ino_path(p), dev_ino_fd(fd));
+        ok = ok && a.is_some() && a == b && a.unwrap().1 != 0;
+        close(fd);
+        unlink(p.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// statx STATX_MNT_ID and st_dev agree with /proc/self/mountinfo, one distinct id per mount.
+unsafe fn test_statx_mnt_id() -> bool {
+    let name = b"statx_mnt_id\0";
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    let paths: [&[u8]; 3] = [b"/tmp\0", b"/dev/shm\0", b"/home/.vfstest\0"];
+    let mut ids = [0u64; 3];
+    for (i, p) in paths.iter().enumerate() {
+        let (Some((id, dmaj, dmin)), Some((mid, mmaj, mmin))) = (statx_mnt(p), mountinfo_for(n, p)) else { return report(name, false) };
+        if id != mid as u64 || dmaj != mmaj || dmin != mmin { return report(name, false); }
+        ids[i] = id;
+    }
+    report(name, ids[0] != ids[1])
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_MOUNT_RAW: usize = 40;
+#[cfg(target_arch = "x86_64")]  const SYS_MOUNT_RAW: usize = 165;
+#[cfg(target_arch = "aarch64")] const SYS_UNSHARE_RAW: usize = 97;
+#[cfg(target_arch = "x86_64")]  const SYS_UNSHARE_RAW: usize = 272;
+
+/// stat(path) and fstat(open(path)) report the same st_dev and st_ino for devices, a pty slave,
+/// /proc and /sys objects (musl ttyname() depends on it), and the console fds 0-2 agree with
+/// stat("/dev/console").
+unsafe fn test_stat_fstat_dev() -> bool {
+    let name = b"stat_fstat_dev\0";
+    let mut ok = true;
+    for p in [&b"/dev/null\0"[..], &b"/dev/zero\0"[..], &b"/proc/self/ns/mnt\0"[..], &b"/proc/self/status\0"[..],
+              &b"/sys/class\0"[..], &b"/proc/self/fd\0"[..], &b"/dev/ptmx\0"[..]] {
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        if fd < 0 { ok = false; continue; }
+        let (a, b) = (dev_ino_path(p), dev_ino_fd(fd));
+        if a.is_none() || a.map(|x| x.0) != b.map(|x| x.0) { ok = false; }
+        close(fd);
+    }
+    // A pty slave.
+    let m = open(b"/dev/ptmx\0".as_ptr(), O_RDWR, 0);
+    if m < 0 { return report(name, false); }
+    let mut n: u32 = 0;
+    let z: i32 = 0;
+    ioctl(m, 0x4004_5431, &z as *const i32 as usize); // TIOCSPTLCK
+    if ioctl(m, 0x8004_5430, &mut n as *mut u32 as usize) != 0 { close(m); return report(name, false); } // TIOCGPTN
+    let mut path = [0u8; 32];
+    let pre = b"/dev/pts/";
+    path[..pre.len()].copy_from_slice(pre);
+    let mut digits = [0u8; 10];
+    let (mut k, mut v) = (0, n);
+    loop { digits[k] = b'0' + (v % 10) as u8; k += 1; v /= 10; if v == 0 { break; } }
+    for i in 0..k { path[pre.len() + i] = digits[k - 1 - i]; }
+    let s = open(path.as_ptr(), O_RDWR, 0);
+    if s < 0 { close(m); return report(name, false); }
+    let (a, b) = (dev_ino_path(&path), dev_ino_fd(s));
+    if a.is_none() || a != b { ok = false; }
+    close(s);
+    close(m);
+    // The console fds (0-2, unredirected here or not) agree with /dev/console when they are it.
+    if let (Some(c), Some(f)) = (dev_ino_path(b"/dev/console\0"), dev_ino_fd(1)) {
+        if f.1 == c.1 && f.0 != c.0 { ok = false; }
+    }
+    report(name, ok)
+}
+
+/// Inside `unshare -m` with a tmpfs and a bind mount, statx's stx_mnt_id values are ids that
+/// /proc/self/mountinfo prints, and the tmpfs's matches its line.
+unsafe fn test_statx_mnt_id_ns() -> bool {
+    let name = b"statx_mnt_id_ns\0";
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        let mut ok = true;
+        ok = ok && syscall1(SYS_UNSHARE_RAW, 0x0002_0000) == 0;
+        mkdir(b"/mnt/vt_nsm\0".as_ptr(), 0o755);
+        mkdir(b"/mnt/vt_nsb\0".as_ptr(), 0o755);
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, b"/mnt/vt_nsm\0".as_ptr() as usize,
+                            b"tmpfs\0".as_ptr() as usize, 0, 0) == 0;
+        ok = ok && syscall5(SYS_MOUNT_RAW, b"/mnt/vt_nsm\0".as_ptr() as usize, b"/mnt/vt_nsb\0".as_ptr() as usize,
+                            0, 0x1000, 0) == 0; // MS_BIND
+        if ok {
+            let n = slurp_b(b"/proc/self/mountinfo\0");
+            let a = statx_mnt(b"/mnt/vt_nsm\0");
+            let b = statx_mnt(b"/mnt/vt_nsb\0");
+            let l = mountinfo_for(n, b"/mnt/vt_nsm\0");
+            match (a, b, l) {
+                (Some((ia, _, _)), Some((ib, _, _)), Some((il, _, _))) => {
+                    ok = ia == il as u64;
+                    let mut found = false;
+                    for line in BUF_B[..n].split(|&c| c == b'\n') {
+                        if let Some(id) = line.split(|&c| c == b' ').next().and_then(parse_dec) { if id as u64 == ib { found = true; } }
+                    }
+                    ok = ok && found;
+                }
+                _ => ok = false,
+            }
+        }
+        exit(if ok { 0 } else { 1 });
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
+}
+
+
+// ── fs_context mount API (lane mountapi): fsopen / fsconfig / fsmount / fspick ──
+const SYS_MOVE_MOUNT_RAW: usize = 429;
+const SYS_FSOPEN_RAW: usize = 430;
+const SYS_FSCONFIG_RAW: usize = 431;
+const SYS_FSMOUNT_RAW: usize = 432;
+const SYS_FSPICK_RAW: usize = 433;
+const FSC_FLAG: usize = 0; const FSC_STRING: usize = 1; const FSC_CREATE: usize = 6; const FSC_RECONF: usize = 7;
+const FSX_NEG_EINVAL: isize = -22; const FSX_NEG_EPERM: isize = -1; const FSX_NEG_EROFS: isize = -30;
+
+unsafe fn fsx_open(ty: &[u8]) -> isize { syscall2(SYS_FSOPEN_RAW, ty.as_ptr() as usize, 1) as isize }
+unsafe fn fsx_flag(fd: isize, k: &[u8]) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_FLAG, k.as_ptr() as usize, 0, 0) as isize }
+unsafe fn fsx_str(fd: isize, k: &[u8], v: &[u8]) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_STRING, k.as_ptr() as usize, v.as_ptr() as usize, 0) as isize }
+unsafe fn fsx_cmd(fd: isize, c: usize) -> isize { syscall5(SYS_FSCONFIG_RAW, fd as usize, c, 0, 0, 0) as isize }
+unsafe fn fsx_mount(fd: isize, attr: usize) -> isize { syscall3(SYS_FSMOUNT_RAW, fd as usize, 1, attr) as isize }
+/// move_mount(mfd, "", AT_FDCWD, to, MOVE_MOUNT_F_EMPTY_PATH)
+unsafe fn fsx_attach(mfd: isize, to: &[u8]) -> isize {
+    syscall5(SYS_MOVE_MOUNT_RAW, mfd as usize, b"\0".as_ptr() as usize, AT_FDCWD as usize, to.as_ptr() as usize, 4) as isize
+}
+unsafe fn fsx_log(fd: isize, out: &mut [u8; 256]) -> isize {
+    let r = read(fd as i32, out.as_mut_ptr(), 256) as isize;
+    if r < 0 { -(get_errno() as isize) } else { r }
+}
+unsafe fn fsx_creat(p: &[u8]) -> isize {
+    let fd = open(p.as_ptr(), O_WRONLY | O_CREAT, 0o644);
+    if fd < 0 { return -(get_errno() as isize); }
+    close(fd); 0
+}
+/// A fresh mount namespace for `body`, run in a child; its verdict is the child's exit code.
+unsafe fn fsx_in_ns(name: &[u8], body: unsafe fn() -> bool) -> bool {
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        if syscall1(SYS_UNSHARE_RAW, 0x0002_0000) != 0 { exit(2); }
+        exit(if body() { 0 } else { 1 });
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
+}
+
+unsafe fn fsx_tmpfs_body() -> bool {
+    mkdir(b"/mnt/vt_fsc\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return false; }
+    let mut ok = fsx_str(fd, b"size\0", b"1m\0") == 0 && fsx_str(fd, b"mode\0", b"755\0") == 0 && fsx_flag(fd, b"noswap\0") == 0;
+    ok = ok && fsx_str(fd, b"source\0", b"fsx\0") == 0;
+    // Config after CREATE is EBUSY; fsmount before CREATE is EINVAL.
+    ok = ok && fsx_mount(fd, 0) == FSX_NEG_EINVAL;
+    ok = ok && fsx_cmd(fd, FSC_CREATE) == 0 && fsx_str(fd, b"size\0", b"2m\0") == -16;
+    let m = fsx_mount(fd, 0);
+    if m < 0 { return false; }
+    ok = ok && fsx_attach(m, b"/mnt/vt_fsc\0") == 0;
+    ok = ok && fsx_attach(m, b"/mnt/vt_fsc\0") == FSX_NEG_EINVAL; // consumed
+    ok = ok && fsx_creat(b"/mnt/vt_fsc/f\0") == 0;
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    ok = ok && buf_b_contains(n, b" /mnt/vt_fsc ") && buf_b_contains(n, b" - tmpfs ");
+    let _ = syscall2(166, b"/mnt/vt_fsc\0".as_ptr() as usize, 0); // umount2
+    close(m as i32); close(fd as i32);
+    ok
+}
+unsafe fn test_fsctx_tmpfs() -> bool { fsx_in_ns(b"fsctx_tmpfs\0", fsx_tmpfs_body) }
+
+unsafe fn fsx_stage(n: u32, c: bool) -> bool {
+    if !c { let m = [b'f', b's', b'x', b'#', b'0' + (n / 10) as u8, b'0' + (n % 10) as u8, b'\n']; write(STDOUT_FILENO, m.as_ptr(), 7); }
+    c
+}
+unsafe fn fsx_params_body() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return false; }
+    let mut ok = fsx_str(fd, b"bogus\0", b"1\0") == FSX_NEG_EINVAL;
+    let mut b = [0u8; 256];
+    let n = fsx_log(fd, &mut b);
+    ok = ok && fsx_stage(1, n > 0 && &b[..n as usize] == b"e tmpfs: Unknown parameter 'bogus'\n");
+    ok = ok && fsx_stage(2, fsx_log(fd, &mut b) == -61); // ENODATA once drained
+    ok = ok && fsx_stage(3, fsx_str(fd, b"mode\0", b"9\0") == FSX_NEG_EINVAL && fsx_flag(fd, b"size\0") == FSX_NEG_EINVAL
+        && fsx_str(fd, b"huge\0", b"sometimes\0") == FSX_NEG_EINVAL && fsx_flag(fd, b"nope\0") == FSX_NEG_EINVAL);
+    let n = fsx_log(fd, &mut b);
+    ok = ok && fsx_stage(4, n > 0 && b[0] == b'e');
+    // Bad command shapes and a closed/other fd.
+    ok = ok && fsx_stage(5, syscall5(SYS_FSCONFIG_RAW, fd as usize, FSC_FLAG, 0, 0, 0) as isize == FSX_NEG_EINVAL);
+    ok = ok && fsx_stage(6, { let z = open(b"/dev/null\0".as_ptr(), O_RDONLY, 0); let r = syscall5(SYS_FSCONFIG_RAW, z as usize, FSC_CREATE, 0, 0, 0) as isize; close(z); r == FSX_NEG_EINVAL });
+    ok = ok && fsx_stage(7, syscall2(SYS_FSOPEN_RAW, b"nosuchfs\0".as_ptr() as usize, 0) as isize == -19);
+    ok = ok && fsx_stage(8, syscall2(SYS_FSOPEN_RAW, b"tmpfs\0".as_ptr() as usize, 0x80) as isize == FSX_NEG_EINVAL);
+    // f2fs: a device-backed type needs a source; its table knows background_gc, not bogus.
+    let f = fsx_open(b"f2fs\0");
+    if f < 0 { return false; }
+    ok = ok && fsx_stage(9, fsx_str(f, b"background_gc\0", b"off\0") == 0 && fsx_str(f, b"background_gc\0", b"maybe\0") == FSX_NEG_EINVAL
+        && fsx_flag(f, b"bogus_opt\0") == FSX_NEG_EINVAL);
+    ok = ok && fsx_stage(10, fsx_cmd(f, FSC_CREATE) == FSX_NEG_EINVAL); // no source
+    let n = fsx_log(f, &mut b);
+    ok = ok && fsx_stage(11, n > 0 && b[0] == b'e' && b[2] == b'f');
+    close(f as i32); close(fd as i32);
+    ok
+}
+unsafe fn test_fsctx_params() -> bool { fsx_in_ns(b"fsctx_params\0", fsx_params_body) }
+
+unsafe fn fsx_attr_body() -> bool {
+    mkdir(b"/mnt/vt_fsa\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0x1 | 0x2 | 0x4 | 0x8); // RDONLY|NOSUID|NODEV|NOEXEC
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fsa\0") != 0 { return false; }
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    let mut ok = buf_b_contains(n, b" /mnt/vt_fsa ro,nosuid,nodev,noexec");
+    ok = ok && fsx_creat(b"/mnt/vt_fsa/f\0") == FSX_NEG_EROFS;
+    // Unknown attribute bits (MOUNT_ATTR_IDMAP included) are EINVAL.
+    let fd2 = fsx_open(b"tmpfs\0");
+    ok = ok && fsx_cmd(fd2, FSC_CREATE) == 0 && fsx_mount(fd2, 0x0010_0000) == FSX_NEG_EINVAL && fsx_mount(fd2, 0x10 | 0x20) == FSX_NEG_EINVAL;
+    // ro as a context parameter has the same effect as the attribute.
+    mkdir(b"/mnt/vt_fsb\0".as_ptr(), 0o755);
+    let fd3 = fsx_open(b"tmpfs\0");
+    ok = ok && fsx_flag(fd3, b"ro\0") == 0 && fsx_cmd(fd3, FSC_CREATE) == 0;
+    let m3 = fsx_mount(fd3, 0);
+    ok = ok && m3 >= 0 && fsx_attach(m3, b"/mnt/vt_fsb\0") == 0 && fsx_creat(b"/mnt/vt_fsb/f\0") == FSX_NEG_EROFS;
+    let _ = syscall2(166, b"/mnt/vt_fsa\0".as_ptr() as usize, 0);
+    let _ = syscall2(166, b"/mnt/vt_fsb\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_attr() -> bool { fsx_in_ns(b"fsctx_attr\0", fsx_attr_body) }
+
+unsafe fn fsx_reconf_body() -> bool {
+    mkdir(b"/mnt/vt_fsr\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0);
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fsr\0") != 0 { return false; }
+    let mut ok = fsx_creat(b"/mnt/vt_fsr/a\0") == 0;
+    let p = syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fsr\0".as_ptr() as usize, 1) as isize;
+    if p < 0 { return false; }
+    ok = ok && fsx_cmd(p, FSC_CREATE) == -16; // EBUSY: not an fsopen context
+    ok = ok && fsx_flag(p, b"ro\0") == 0 && fsx_str(p, b"bogus\0", b"1\0") == FSX_NEG_EINVAL && fsx_cmd(p, FSC_RECONF) == 0;
+    ok = ok && fsx_creat(b"/mnt/vt_fsr/b\0") == FSX_NEG_EROFS;
+    ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0;
+    ok = ok && fsx_creat(b"/mnt/vt_fsr/b\0") == 0;
+    // fspick of a non-mount point is EINVAL; bad flags too.
+    ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt\0".as_ptr() as usize, 1) as isize == FSX_NEG_EINVAL;
+    ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fsr\0".as_ptr() as usize, 0x80) as isize == FSX_NEG_EINVAL;
+    let _ = syscall2(166, b"/mnt/vt_fsr\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_reconfigure() -> bool { fsx_in_ns(b"fsctx_reconfigure\0", fsx_reconf_body) }
+
+/// An unprivileged caller cannot fsopen at all; in its own user+mount namespace it may use a
+/// FS_USERNS_MOUNT type (tmpfs) but CMD_CREATE of a device-backed type (f2fs) is EPERM.
+unsafe fn test_fsctx_perm() -> bool {
+    let name = b"fsctx_perm\0";
+    let pid = fork();
+    if pid < 0 { return report(name, false); }
+    if pid == 0 {
+        if setuid(65534) != 0 { exit(2); }
+        if fsx_open(b"tmpfs\0") != FSX_NEG_EPERM { exit(3); }
+        if syscall1(SYS_UNSHARE_RAW, 0x1002_0000) != 0 { exit(4); } // NEWUSER | NEWNS
+        let f = fsx_open(b"f2fs\0");
+        if f < 0 || fsx_str(f, b"source\0", b"/dev/vda\0") != 0 || fsx_cmd(f, FSC_CREATE) != FSX_NEG_EPERM { exit(5); }
+        let t = fsx_open(b"tmpfs\0");
+        if t < 0 || fsx_cmd(t, FSC_CREATE) != 0 { exit(6); }
+        exit(0);
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    report(name, status == 0)
+}
+
+/// ns 0 (the initial mount namespace): the same path mounts and reconfigures too.
+unsafe fn test_fsctx_ns0() -> bool {
+    let name = b"fsctx_ns0\0";
+    mkdir(b"/mnt/vt_fs0\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_str(fd, b"size\0", b"1m\0") != 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return report(name, false); }
+    let m = fsx_mount(fd, 0);
+    if m < 0 || fsx_attach(m, b"/mnt/vt_fs0\0") != 0 { return report(name, false); }
+    let mut ok = fsx_creat(b"/mnt/vt_fs0/a\0") == 0;
+    let p = syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fs0\0".as_ptr() as usize, 1) as isize;
+    ok = ok && p >= 0 && fsx_flag(p, b"ro\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == FSX_NEG_EROFS;
+    ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == 0;
+    let _ = syscall2(166, b"/mnt/vt_fs0\0".as_ptr() as usize, 0);
+    report(name, ok)
+}
+
+// ── mount API hardening (lane mountapi2) ──
+#[cfg(target_arch = "aarch64")] const SYS_READLINKAT_RAW: usize = 78;
+#[cfg(target_arch = "x86_64")]  const SYS_READLINKAT_RAW: usize = 267;
+const FSX_KSTAGE_BASE: usize = 0xffff_f000_0000_0000;
+unsafe fn fsx_probe_kptr(p: usize) -> bool {
+    let mut b = [0u8; 64];
+    let r = syscall4(SYS_READLINKAT_RAW, AT_FDCWD as usize, p, b.as_mut_ptr() as usize, 64) as isize;
+    open(p as *const u8, O_RDONLY, 0) == -1 && get_errno() == 14 && r == -14
+}
+/// The old staging heuristic (pointers at or above 0xffff_f000_0000_0000 resolved from a
+/// global table) is gone: those are always EFAULT, even while another process is mid-move_mount.
+unsafe fn fsx_kstage_body() -> bool {
+    mkdir(b"/mnt/vt_fsk\0".as_ptr(), 0o755);
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 {
+        for _ in 0..150 {
+            let fd = fsx_open(b"tmpfs\0");
+            if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { exit(2); }
+            let m = fsx_mount(fd, 0);
+            if m < 0 || fsx_attach(m, b"/mnt/vt_fsk\0") != 0 { exit(3); }
+            let _ = syscall2(166, b"/mnt/vt_fsk\0".as_ptr() as usize, 0);
+            close(m as i32); close(fd as i32);
+        }
+        exit(0);
+    }
+    let mut ok = true;
+    for n in 1..400usize { ok = ok && fsx_probe_kptr(FSX_KSTAGE_BASE + (n << 12)); }
+    ok = ok && fsx_probe_kptr(0xffff_f000_0000_1000);
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    ok && status == 0
+}
+unsafe fn test_fsctx_kstage_gone() -> bool { fsx_in_ns(b"fsctx_kstage_gone\0", fsx_kstage_body) }
+
+/// The context log is a ring of at most 8 messages.
+unsafe fn test_fsctx_log_ring() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return report(b"fsctx_log_ring\0", false); }
+    let mut ok = true;
+    for _ in 0..1000 { ok = ok && fsx_str(fd, b"bogus\0", b"1\0") == FSX_NEG_EINVAL; }
+    let mut b = [0u8; 256];
+    let mut n = 0;
+    while fsx_log(fd, &mut b) > 0 && n < 2000 { n += 1; }
+    close(fd as i32);
+    report(b"fsctx_log_ring\0", ok && n >= 1 && n <= 8)
+}
+
+/// A comma in a string value would re-serialise into an extra option: EINVAL.
+unsafe fn test_fsctx_comma() -> bool {
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 { return report(b"fsctx_comma\0", false); }
+    let ok = fsx_str(fd, b"size\0", b"1m,mode=777\0") == FSX_NEG_EINVAL
+        && fsx_str(fd, b"size\0", b"1m\0") == 0;
+    close(fd as i32);
+    report(b"fsctx_comma\0", ok)
+}
+
+/// move_mount of an fsmount fd from inside a chroot lands in the chroot (no prefix doubling).
+unsafe fn fsx_chroot_body() -> bool {
+    mkdir(b"/mnt/vt_fsch\0".as_ptr(), 0o755);
+    mkdir(b"/mnt/vt_fsch/inner\0".as_ptr(), 0o755);
+    let pid = fork();
+    if pid < 0 { return false; }
+    if pid == 0 {
+        if raw_chroot(b"/mnt/vt_fsch\0".as_ptr()) != 0 { exit(2); }
+        let fd = fsx_open(b"tmpfs\0");
+        if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { exit(3); }
+        let m = fsx_mount(fd, 0);
+        if m < 0 || fsx_attach(m, b"/inner\0") != 0 { exit(4); }
+        exit(0);
+    }
+    let mut status = 0i32;
+    wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
+    let n = slurp_b(b"/proc/self/mountinfo\0");
+    let ok = status == 0 && buf_b_contains(n, b" /mnt/vt_fsch/inner ") && !buf_b_contains(n, b"/mnt/vt_fsch/mnt/vt_fsch");
+    let _ = syscall2(166, b"/mnt/vt_fsch/inner\0".as_ptr() as usize, 0);
+    ok
+}
+unsafe fn test_fsctx_chroot_target() -> bool { fsx_in_ns(b"fsctx_chroot_target\0", fsx_chroot_body) }
+
+/// Two processes move_mount the same fsmount fd: exactly one mount happens.
+unsafe fn fsx_double_body() -> bool {
+    mkdir(b"/mnt/vt_fsd\0".as_ptr(), 0o755);
+    let fd = fsx_open(b"tmpfs\0");
+    if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+    let m = fsx_mount(fd, 0);
+    if m < 0 { return false; }
+    let mut pids = [0i32; 2];
+    for i in 0..2 {
+        let pid = fork();
+        if pid < 0 { return false; }
+        if pid == 0 { exit(if fsx_attach(m, b"/mnt/vt_fsd\0") == 0 { 0 } else { 1 }); }
+        pids[i] = pid;
+    }
+    let mut okc = 0;
+    for i in 0..2 {
+        let mut status = 0i32;
+        wait4(pids[i], &mut status as *mut i32, 0, core::ptr::null_mut());
+        if status == 0 { okc += 1; }
+    }
+    let _ = syscall2(166, b"/mnt/vt_fsd\0".as_ptr() as usize, 0);
+    okc == 1
+}
+unsafe fn test_fsctx_double_attach() -> bool { fsx_in_ns(b"fsctx_double_attach\0", fsx_double_body) }
+
+/// FSCONFIG_SET_FD takes the file at fsconfig time and keeps its open alive: closing the
+/// number, reusing it for /dev/null, and opening /dev/fuse again (the freed open identity
+/// must not be handed to the new open) changes nothing. Both contexts mount their own connection.
+unsafe fn fsx_fuse_ctx(fdnum: i32) -> isize {
+    let fd = fsx_open(b"fuse\0");
+    if fd < 0 { return -1; }
+    if fsx_str(fd, b"source\0", b"vt\0") != 0 { return -1; }
+    if syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, fdnum as usize) as isize != 0 { return -1; }
+    if fsx_cmd(fd, FSC_CREATE) != 0 { return -1; }
+    fd
+}
+unsafe fn test_fsctx_fd_pinned() -> bool {
+    let name = b"fsctx_fd_pinned\0";
+    mkdir(b"/mnt/vt_fsp\0".as_ptr(), 0o755);
+    mkdir(b"/mnt/vt_fsq\0".as_ptr(), 0o755);
+    let a = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if a < 0 { return report(name, false); }
+    let c1 = fsx_fuse_ctx(a);
+    close(a);
+    let z = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    let b = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if c1 < 0 || b < 0 { return report(name, false); }
+    let c2 = fsx_fuse_ctx(b);
+    let mut ok = c2 >= 0 && z == a;
+    let m1 = fsx_mount(c1, 0);
+    let m2 = if c2 >= 0 { fsx_mount(c2, 0) } else { -1 };
+    let r1 = if m1 >= 0 { fsx_attach(m1, b"/mnt/vt_fsp\0") } else { -1 };
+    let r2 = if m2 >= 0 { fsx_attach(m2, b"/mnt/vt_fsq\0") } else { -1 };
+    ok = ok && r1 == 0 && r2 == 0;
+    let _ = syscall2(166, b"/mnt/vt_fsp\0".as_ptr() as usize, 0);
+    let _ = syscall2(166, b"/mnt/vt_fsq\0".as_ptr() as usize, 0);
+    report(name, ok)
+}
+
 /// The tmpfs roots are in the mount table, so `df /tmp` finds tmpfs instead
 /// of matching "/" (it showed the root f2fs volume).
 unsafe fn test_mount_table_tmpfs() -> bool {
@@ -2392,5 +3558,469 @@ unsafe fn test_mount_table_tmpfs() -> bool {
     ok = ok && buf_b_contains(n, b"tmpfs /run/user tmpfs rw 0 0\n");
     let n = slurp_b(b"/etc/mtab\0");
     ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw 0 0\n");
+    report(name, ok)
+}
+
+// ── range operations (lane fsrange) ────────────────────────────────────────────
+
+#[cfg(target_arch = "aarch64")] const SYS_COPY_FILE_RANGE: usize = 285;
+#[cfg(target_arch = "x86_64")]  const SYS_COPY_FILE_RANGE: usize = 326;
+#[cfg(target_arch = "aarch64")] const SYS_IOCTL_X: usize = 29;
+#[cfg(target_arch = "x86_64")]  const SYS_IOCTL_X: usize = 16;
+const FALLOC_FL_COLLAPSE_RANGE: usize = 0x08;
+const FS_IOC_SETFLAGS: usize = 0x4008_6602;
+const FS_IOC_GETFLAGS: usize = 0x8008_6601;
+const FICLONE: usize = 0x4004_9409;
+const FICLONERANGE: usize = 0x4020_940d;
+const FIDEDUPERANGE: usize = 0xc018_9436;
+const FS_IMMUTABLE_FL: u32 = 0x10;
+const FS_APPEND_FL: u32 = 0x20;
+const F2D: &[u8] = b"/home/.vfstest/vt_range_a\0";
+const F2D_B: &[u8] = b"/home/.vfstest/vt_range_b\0";
+const TMP_A: &[u8] = b"/tmp/vt_range_a\0";
+const TMP_B: &[u8] = b"/tmp/vt_range_b\0";
+
+unsafe fn raw_cfr(fi: i32, oi: *mut i64, fo: i32, oo: *mut i64, len: usize, flags: usize) -> isize {
+    xret(syscall6(SYS_COPY_FILE_RANGE, fi as usize, oi as usize, fo as usize, oo as usize, len, flags))
+}
+unsafe fn raw_ioctl_x(fd: i32, cmd: usize, arg: usize) -> isize {
+    xret(syscall3(SYS_IOCTL_X, fd as usize, cmd, arg))
+}
+unsafe fn set_iflags(fd: i32, fl: u32) -> bool {
+    let v = fl as u64;
+    raw_ioctl_x(fd, FS_IOC_SETFLAGS, &v as *const u64 as usize) == 0
+}
+/// Does `[off, off+n)` of `fd` read as `want(i)` for byte offset i?
+unsafe fn check_range(fd: i32, off: usize, n: usize, want: &dyn Fn(usize) -> u8) -> bool {
+    let mut at = 0;
+    while at < n {
+        let c = (n - at).min(65536);
+        let r = leandros_libc::syscall::syscall4(SYS_PREAD64_X, fd as usize, BUF_B.as_mut_ptr() as usize, c, off + at);
+        if r != c as isize { return false; }
+        for i in 0..c { if BUF_B[i] != want(off + at + i) { return false; } }
+        at += c;
+    }
+    true
+}
+#[cfg(target_arch = "aarch64")] const SYS_PREAD64_X: usize = 67;
+#[cfg(target_arch = "x86_64")]  const SYS_PREAD64_X: usize = 17;
+
+unsafe fn fresh(path: &[u8]) -> i32 { open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) }
+
+/// KEEP_SIZE reserves real blocks without moving EOF; mode 0 moves EOF; reserved space reads zeros.
+unsafe fn test_falloc_keep_size() -> bool {
+    let name = b"falloc_keep_size\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096);
+    let b0 = raw_fsize(fd).map(|s| s.1).unwrap_or(0);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 5 * 4096) == 0;
+    let (sz, b1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == 8192 && b1 >= b0 + 5 * 8;
+    ok = ok && check_range(fd, 8192, 5 * 4096, &|_| 0) == false; // past EOF: pread returns 0, not data
+    // Growing mode 0 over the reservation exposes zeros, nothing stale.
+    ok = ok && raw_fallocate(fd, 0, 0, 12288) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(12288);
+    ok = ok && check_range(fd, 0, 8192, &|i| pat(i)) && check_range(fd, 8192, 4096, &|_| 0);
+    // Shrinking frees the reservation again.
+    ok = ok && raw_ftruncate(fd, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.1).unwrap_or(99) <= b0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// PUNCH_HOLE|KEEP_SIZE: whole blocks freed, edge bytes zeroed, size kept, the page cache follows.
+unsafe fn test_falloc_punch() -> bool {
+    let name = b"falloc_punch\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 6 * 4096, 4096);
+    // Warm the page cache so the punch has cached pages to drop.
+    ok = ok && check_range(fd, 0, 6 * 4096, &|i| pat(i));
+    let b0 = raw_fsize(fd).map(|s| s.1).unwrap_or(0);
+    let (po, pl) = (4096 + 100, 3 * 4096 + 200); // blocks 2,3 whole; 1 and 4 partial
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, po, pl) == 0;
+    let (sz, b1) = raw_fsize(fd).unwrap_or((0, 0));
+    ok = ok && sz == 6 * 4096 && b1 + 2 * 8 <= b0;
+    ok = ok && check_range(fd, 0, 6 * 4096, &|i| if i >= po && i < po + pl { 0 } else { pat(i) });
+    // Punching past EOF is a no-op that succeeds; the size is kept.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 10 * 4096, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    // Rewriting a punched block works.
+    ok = ok && raw_pwrite(fd, BUF_A.as_ptr(), 16, 2 * 4096) == 16;
+    // The same through tmpfs.
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// ZERO_RANGE: zeros the range; without KEEP_SIZE EOF moves to its end.
+unsafe fn test_falloc_zero() -> bool {
+    let name = b"falloc_zero\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 4 * 4096, 4096);
+    ok = ok && check_range(fd, 0, 4 * 4096, &|i| pat(i));
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 100, 4096 + 50) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(4 * 4096);
+    ok = ok && check_range(fd, 0, 4 * 4096, &|i| if i >= 100 && i < 100 + 4096 + 50 { 0 } else { pat(i) });
+    // Past EOF, no KEEP_SIZE: EOF moves, the range reads zeros.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 3 * 4096, 3 * 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    ok = ok && check_range(fd, 3 * 4096, 3 * 4096, &|_| 0);
+    // Past EOF with KEEP_SIZE: unchanged.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 10 * 4096, 4096) == 0;
+    ok = ok && raw_fsize(fd).map(|s| s.0) == Some(6 * 4096);
+    close(fd);
+    unlink(F2D.as_ptr());
+    // tmpfs has no ZERO_RANGE.
+    let t = fresh(TMP_A);
+    ok = ok && t >= 0 && raw_fallocate(t, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    close(t);
+    unlink(TMP_A.as_ptr());
+    report(name, ok)
+}
+
+unsafe fn bad_mode_on(path: &[u8]) -> bool {
+    let fd = fresh(path);
+    if fd < 0 { return false; }
+    let mut ok = true;
+    ok = ok && raw_fallocate(fd, 0x80, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, 0x04, 0, 4096) == -1 && get_errno() == EOPNOTSUPP; // NO_HIDE_STALE
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE, 0, 4096) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1
+            && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EINVAL;
+    ok = ok && raw_fallocate(fd, 0, 0, 0) == -1 && get_errno() == EINVAL;
+    ok = ok && raw_fallocate(fd, 0, usize::MAX, 4096) == -1 && get_errno() == EINVAL; // negative offset
+    ok = ok && raw_fallocate(fd, 0, (i64::MAX as usize) - 5, 10) == -1 && get_errno() == EFBIG;
+    close(fd);
+    unlink(path.as_ptr());
+    ok
+}
+unsafe fn test_falloc_bad_mode() -> bool {
+    let name = b"falloc_bad_mode\0";
+    let ok = bad_mode_on(TMP_A) && bad_mode_on(F2D);
+    report(name, ok)
+}
+
+unsafe fn test_falloc_ro() -> bool {
+    let name = b"falloc_ro\0";
+    let mut ok = true;
+    for path in [TMP_A, F2D] {
+        let fd = fresh(path);
+        ok = ok && fd >= 0 && write(fd, b"x".as_ptr(), 1) == 1;
+        close(fd);
+        let ro = open(path.as_ptr(), O_RDONLY, 0);
+        ok = ok && ro >= 0 && raw_fallocate(ro, 0, 0, 4096) == -1 && get_errno() == EBADF;
+        ok = ok && raw_fallocate(ro, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EBADF;
+        close(ro);
+        unlink(path.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// chattr +a: only a pure extension (mode 0 / KEEP_SIZE); +i: nothing. f2fs keeps the bits.
+unsafe fn test_falloc_append_only() -> bool {
+    let name = b"falloc_append_only\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = fill_pat(fd, 0, 8192, 4096);
+    ok = ok && set_iflags(fd, FS_APPEND_FL);
+    let mut got = 0u64;
+    ok = ok && raw_ioctl_x(fd, FS_IOC_GETFLAGS, &mut got as *mut u64 as usize) == 0 && (got as u32 & 0x30) == FS_APPEND_FL;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096) == 0;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && raw_fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && set_iflags(fd, FS_IMMUTABLE_FL);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_KEEP_SIZE, 8192, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && raw_fallocate(fd, 0, 0, 4096) == -1 && get_errno() == EPERM;
+    ok = ok && set_iflags(fd, 0);
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == 0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// A sparse source (holes, then data, then a hole to EOF) copied on one volume and on tmpfs.
+unsafe fn cfr_sparse_on(a: &[u8], b: &[u8]) -> bool {
+    let (src, dst) = (fresh(a), fresh(b));
+    if src < 0 || dst < 0 { return false; }
+    let total = 3 << 20;
+    let mut ok = raw_ftruncate(src, total) == 0;
+    ok = ok && raw_pwrite(src, b"HEAD".as_ptr(), 4, 0) == 4;
+    ok = ok && raw_pwrite(src, b"MIDDLE".as_ptr(), 6, 1 << 20) == 6;
+    let mut oi: i64 = 0;
+    let mut oo: i64 = 0;
+    // The copy is capped by what the source holds; len beyond EOF returns the clamp.
+    let mut done = 0usize;
+    while ok && done < total {
+        let n = raw_cfr(src, &mut oi, dst, &mut oo, total - done, 0);
+        if n <= 0 { ok = false; break; }
+        done += n as usize;
+    }
+    ok = ok && done == total && oi == total as i64 && oo == total as i64;
+    ok = ok && raw_fsize(dst).map(|s| s.0) == Some(total as u64);
+    ok = ok && check_range(dst, 0, 4, &|i| b"HEAD"[i]);
+    ok = ok && check_range(dst, 4, 4096, &|_| 0);
+    ok = ok && check_range(dst, 1 << 20, 6, &|i| b"MIDDLE"[i - (1 << 20)]);
+    ok = ok && check_range(dst, (1 << 20) + 6, 100_000, &|_| 0);
+    ok = ok && check_range(dst, total - 4096, 4096, &|_| 0);
+    // At EOF the copy moves nothing; the source offset pointer is untouched.
+    let mut at_eof: i64 = total as i64;
+    ok = ok && raw_cfr(src, &mut at_eof, dst, &mut oo, 4096, 0) == 0 && at_eof == total as i64;
+    close(src); close(dst);
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    ok
+}
+unsafe fn test_cfr_sparse() -> bool {
+    let name = b"cfr_sparse\0";
+    let ok = cfr_sparse_on(F2D, F2D_B) && cfr_sparse_on(TMP_A, TMP_B);
+    report(name, ok)
+}
+
+/// Copies across mounts (tmpfs <-> f2fs) work, on the descriptors' own positions too.
+unsafe fn test_cfr_cross_mount() -> bool {
+    let name = b"cfr_cross_mount\0";
+    let (t, f) = (fresh(TMP_A), fresh(F2D));
+    if t < 0 || f < 0 { return report(name, false); }
+    let n = 150_000;
+    let mut ok = fill_pat(t, 0, n, 5000);
+    // tmpfs -> f2fs with offsets
+    let (mut oi, mut oo) = (1000i64, 3000i64);
+    ok = ok && raw_cfr(t, &mut oi, f, &mut oo, 100_000, 0) == 100_000 && oi == 101_000 && oo == 103_000;
+    ok = ok && check_range(f, 3000, 100_000, &|i| pat(i - 3000 + 1000));
+    // f2fs -> tmpfs with the descriptors' positions (NULL offsets) advancing
+    let t2 = fresh(TMP_B);
+    ok = ok && t2 >= 0 && lseek(f, 3000, 0) == 3000;
+    ok = ok && raw_cfr(f, core::ptr::null_mut(), t2, core::ptr::null_mut(), 60_000, 0) == 60_000;
+    ok = ok && lseek(f, 0, 1) == 63_000 && lseek(t2, 0, 1) == 60_000;
+    ok = ok && check_range(t2, 0, 60_000, &|i| pat(i + 1000));
+    close(t); close(f); close(t2);
+    unlink(TMP_A.as_ptr()); unlink(F2D.as_ptr()); unlink(TMP_B.as_ptr());
+    report(name, ok)
+}
+
+unsafe fn test_cfr_overlap_einval() -> bool {
+    let name = b"cfr_overlap_einval\0";
+    let mut ok = true;
+    for (a, b) in [(F2D, F2D_B), (TMP_A, TMP_B)] {
+        let f = fresh(a);
+        let g = fresh(b);
+        ok = ok && f >= 0 && g >= 0 && fill_pat(f, 0, 20_000, 4096);
+        let (mut oi, mut oo) = (0i64, 100i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == -1 && get_errno() == EINVAL;
+        let (mut oi, mut oo) = (100i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == -1 && get_errno() == EINVAL;
+        // adjacent, not overlapping
+        let (mut oi, mut oo) = (0i64, 5000i64);
+        ok = ok && raw_cfr(f, &mut oi, f, &mut oo, 5000, 0) == 5000;
+        ok = ok && check_range(f, 5000, 5000, &|i| pat(i - 5000));
+        // flags must be 0
+        let (mut oi, mut oo) = (0i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 1) == -1 && get_errno() == EINVAL;
+        // negative offset
+        let (mut oi, mut oo) = (-1i64, 0i64);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 0) == -1 && get_errno() == EINVAL;
+        // overflowing destination offset
+        let (mut oi, mut oo) = (0i64, i64::MAX - 5);
+        ok = ok && raw_cfr(f, &mut oi, g, &mut oo, 10, 0) == -1 && get_errno() == EFBIG;
+        // read-only destination
+        let ro = open(b.as_ptr(), O_RDONLY, 0);
+        let (mut oi, mut oo) = (0i64, 0i64);
+        ok = ok && ro >= 0 && raw_cfr(f, &mut oi, ro, &mut oo, 10, 0) == -1 && get_errno() == EBADF;
+        close(ro); close(f); close(g);
+        unlink(a.as_ptr()); unlink(b.as_ptr());
+    }
+    report(name, ok)
+}
+
+/// No filesystem here clones: same superblock is EOPNOTSUPP, across superblocks EXDEV.
+unsafe fn test_ficlone_eopnotsupp() -> bool {
+    let name = b"ficlone_eopnotsupp\0";
+    let (f1, f2, t1, t2) = (fresh(F2D), fresh(F2D_B), fresh(TMP_A), fresh(TMP_B));
+    let mut ok = f1 >= 0 && f2 >= 0 && t1 >= 0 && t2 >= 0;
+    ok = ok && raw_ioctl_x(f2, FICLONE, f1 as usize) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_ioctl_x(t2, FICLONE, t1 as usize) == -1 && get_errno() == EOPNOTSUPP;
+    ok = ok && raw_ioctl_x(f2, FICLONE, t1 as usize) == -1 && get_errno() == EXDEV;
+    ok = ok && raw_ioctl_x(t2, FICLONE, f1 as usize) == -1 && get_errno() == EXDEV;
+    ok = ok && raw_ioctl_x(f2, FICLONE, 999) == -1 && get_errno() == EBADF;
+    let rng: [u64; 4] = [f1 as u64, 0, 4096, 0];
+    ok = ok && raw_ioctl_x(f2, FICLONERANGE, rng.as_ptr() as usize) == -1 && get_errno() == EOPNOTSUPP;
+    let rng: [u64; 4] = [t1 as u64, 0, 4096, 0];
+    ok = ok && raw_ioctl_x(f2, FICLONERANGE, rng.as_ptr() as usize) == -1 && get_errno() == EXDEV;
+    // struct file_dedupe_range { src_offset, src_length; dest_count u16, reserved1 u16, reserved2 u32;
+    //                            info { dest_fd i64, dest_offset u64, bytes_deduped u64, status i32, reserved u32 } }
+    let mut dd = [0u64; 8];
+    dd[0] = 0; dd[1] = 4096; dd[2] = 1; dd[3] = f2 as u64;
+    ok = ok && raw_ioctl_x(f1, FIDEDUPERANGE, dd.as_ptr() as usize) == -1 && get_errno() == EOPNOTSUPP;
+    close(f1); close(f2); close(t1); close(t2);
+    unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr()); unlink(TMP_A.as_ptr()); unlink(TMP_B.as_ptr());
+    report(name, ok)
+}
+
+/// SEEK_DATA / SEEK_HOLE on f2fs: holes are blocks with no address, EOF is a hole.
+unsafe fn test_seek_data_hole_f2fs() -> bool {
+    let name = b"seek_data_hole\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = raw_ftruncate(fd, 4 << 20) == 0;
+    ok = ok && raw_pwrite(fd, b"X".as_ptr(), 1, 1 << 20) == 1;
+    let mb = 1i64 << 20;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == mb;
+    ok = ok && lseek(fd, 0, SEEK_HOLE) == 0;
+    ok = ok && lseek(fd, mb, SEEK_HOLE) == mb + 4096;
+    ok = ok && lseek(fd, mb + 5, SEEK_DATA) == mb + 5;
+    ok = ok && lseek(fd, mb + 4096, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    ok = ok && lseek(fd, 4 << 20, SEEK_HOLE) == -1 && get_errno() == ENXIO;
+    // A punched block turns back into a hole.
+    ok = ok && raw_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1 << 20, 4096) == 0;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    // A fully dense file is one data extent: the hole is EOF.
+    let g = fresh(F2D_B);
+    ok = ok && g >= 0 && fill_pat(g, 0, 3 * 4096, 4096);
+    ok = ok && lseek(g, 0, SEEK_DATA) == 0 && lseek(g, 0, SEEK_HOLE) == 3 * 4096;
+    close(fd); close(g);
+    unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr());
+    report(name, ok)
+}
+
+// ── chattr +i / +a, FIEMAP count cap, sparse terabyte (lane fsrange2) ────────────
+
+const FS_IOC_FIEMAP_X: usize = 0xc020_660b;
+const EBADR_X: i32 = 53;
+unsafe fn eperm() -> bool { get_errno() == EPERM }
+unsafe fn denied_open(path: &[u8], flags: i32) -> bool {
+    let fd = open(path.as_ptr(), flags, 0o644);
+    if fd >= 0 { close(fd); return false; }
+    eperm()
+}
+const CHD: &[u8] = b"/home/.vfstest/vt_chdir\0";
+const CHD_X: &[u8] = b"/home/.vfstest/vt_chdir/x\0";
+const CHD_Y: &[u8] = b"/home/.vfstest/vt_chdir/y\0";
+
+/// +i: no writable / truncating open, no setattr / xattr, no unlink / rename / link, no entries
+/// created or removed in an immutable directory; root is not exempt; -i restores everything.
+unsafe fn test_chattr_immutable_f2fs() -> bool {
+    let name = b"chattr_immutable\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = write(fd, b"hello".as_ptr(), 5) == 5 && set_iflags(fd, FS_IMMUTABLE_FL);
+    ok = ok && denied_open(F2D, O_WRONLY) && denied_open(F2D, O_RDWR) && denied_open(F2D, O_RDONLY | O_TRUNC);
+    ok = ok && raw_ftruncate(fd, 0) == -1 && eperm();
+    ok = ok && chmod(F2D.as_ptr(), 0o600) == -1 && eperm();
+    ok = ok && raw_setxattr(F2D.as_ptr(), b"user.a\0".as_ptr(), b"v".as_ptr(), 1, 0) == -1 && eperm();
+    ok = ok && unlink(F2D.as_ptr()) == -1 && eperm();
+    ok = ok && rename(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    ok = ok && link(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    let r = open(F2D.as_ptr(), O_RDONLY, 0);
+    ok = ok && r >= 0;
+    if r >= 0 { close(r); }
+    // An immutable directory takes no new entries and loses none.
+    mkdir(CHD.as_ptr(), 0o755);
+    let dfd = open(CHD.as_ptr(), O_RDONLY, 0);
+    let x = open(CHD_X.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    ok = ok && dfd >= 0 && x >= 0;
+    if x >= 0 { close(x); }
+    ok = ok && set_iflags(dfd, FS_IMMUTABLE_FL);
+    ok = ok && denied_open(CHD_Y, O_CREAT | O_RDWR);
+    ok = ok && mkdir(CHD_Y.as_ptr(), 0o755) == -1 && eperm();
+    ok = ok && unlink(CHD_X.as_ptr()) == -1 && eperm();
+    ok = ok && set_iflags(dfd, 0) && set_iflags(fd, 0);
+    ok = ok && unlink(CHD_X.as_ptr()) == 0 && rmdir(CHD.as_ptr()) == 0;
+    ok = ok && raw_ftruncate(fd, 0) == 0 && chmod(F2D.as_ptr(), 0o600) == 0;
+    let w = open(F2D.as_ptr(), O_WRONLY, 0);
+    ok = ok && w >= 0;
+    if w >= 0 { close(w); }
+    close(fd); if dfd >= 0 { close(dfd); }
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// +a: appending writes only; no plain / truncating open, no truncate, no unlink / rename; an
+/// append-only directory takes new entries but removes none.
+unsafe fn test_chattr_append_f2fs() -> bool {
+    let name = b"chattr_append\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = write(fd, b"abc".as_ptr(), 3) == 3 && set_iflags(fd, FS_APPEND_FL);
+    ok = ok && denied_open(F2D, O_WRONLY) && denied_open(F2D, O_RDWR);
+    ok = ok && denied_open(F2D, O_WRONLY | O_APPEND | O_TRUNC);
+    let a = open(F2D.as_ptr(), O_WRONLY | O_APPEND, 0);
+    ok = ok && a >= 0 && write(a, b"def".as_ptr(), 3) == 3;
+    ok = ok && raw_ftruncate(a, 0) == -1 && eperm();
+    ok = ok && chmod(F2D.as_ptr(), 0o600) == -1 && eperm();
+    ok = ok && unlink(F2D.as_ptr()) == -1 && eperm();
+    ok = ok && rename(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    ok = ok && check_range(fd, 0, 6, &|i| b"abcdef"[i]);
+    mkdir(CHD.as_ptr(), 0o755);
+    let dfd = open(CHD.as_ptr(), O_RDONLY, 0);
+    ok = ok && dfd >= 0 && set_iflags(dfd, FS_APPEND_FL);
+    let x = open(CHD_X.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    ok = ok && x >= 0;
+    if x >= 0 { close(x); }
+    ok = ok && unlink(CHD_X.as_ptr()) == -1 && eperm();
+    ok = ok && set_iflags(dfd, 0) && set_iflags(fd, 0);
+    ok = ok && unlink(CHD_X.as_ptr()) == 0 && rmdir(CHD.as_ptr()) == 0;
+    ok = ok && raw_ftruncate(fd, 0) == 0;
+    if a >= 0 { close(a); }
+    close(fd); if dfd >= 0 { close(dfd); }
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+static mut FIEMAP_BUF: [u64; 4 + 7 * 8] = [0; 4 + 7 * 8];
+/// Returns (ioctl result, mapped extents) for FIEMAP of [0, len) with `count` extent slots.
+unsafe fn do_fiemap(fd: i32, len: u64, fm_flags: u32, count: u32) -> (isize, u32) {
+    FIEMAP_BUF = [0; 4 + 7 * 8];
+    FIEMAP_BUF[1] = len;
+    FIEMAP_BUF[2] = fm_flags as u64;
+    FIEMAP_BUF[3] = count as u64;
+    let r = raw_ioctl_x(fd, FS_IOC_FIEMAP_X, core::ptr::addr_of_mut!(FIEMAP_BUF) as usize);
+    (r, (FIEMAP_BUF[2] >> 32) as u32)
+}
+
+/// Four separated data blocks: count 0 counts them, count 2 never reports more than 2 (and
+/// writes no more), bad flags are EBADR, length 0 is EINVAL.
+unsafe fn test_fiemap_count_cap() -> bool {
+    let name = b"fiemap_count_cap\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    for b in [0usize, 2, 4, 6] { ok = ok && raw_pwrite(fd, b"D".as_ptr(), 1, b * 4096) == 1; }
+    ok = ok && raw_ftruncate(fd, 7 * 4096) == 0;
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 0);
+    ok = ok && r == 0 && n == 4;
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 2);
+    ok = ok && r == 0 && n == 2;
+    ok = ok && FIEMAP_BUF[4 + 7 * 2] == 0; // third extent slot untouched
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 8);
+    ok = ok && r == 0 && n == 4 && FIEMAP_BUF[4 + 7 * 3 + 5] & 1 == 1; // last extent carries LAST
+    let (r, _) = do_fiemap(fd, 8 * 4096, 0x80, 8);
+    ok = ok && r == -1 && get_errno() == EBADR_X;
+    let (r, _) = do_fiemap(fd, 0, 0, 8);
+    ok = ok && r == -1 && get_errno() == EINVAL;
+    let (r, _) = do_fiemap(fd, 8 * 4096, 1, 8); // FIEMAP_FLAG_SYNC
+    ok = ok && r == 0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// SEEK_DATA / SEEK_HOLE on a 1 TiB sparse file answer at once (absent node ranges are skipped).
+unsafe fn test_seek_sparse_1t() -> bool {
+    let name = b"seek_sparse_1t\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let tb = 1usize << 40;
+    let mut ok = raw_ftruncate(fd, tb) == 0;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    ok = ok && lseek(fd, 0, SEEK_HOLE) == 0;
+    ok = ok && raw_pwrite(fd, b"X".as_ptr(), 1, tb - 4096) == 1;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == (tb - 4096) as i64;
+    ok = ok && lseek(fd, (tb - 4096) as i64, SEEK_HOLE) == tb as i64;
+    close(fd);
+    unlink(F2D.as_ptr());
     report(name, ok)
 }

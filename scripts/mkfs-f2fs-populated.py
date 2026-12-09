@@ -487,7 +487,7 @@ def main():
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "blkpgtest", "xfsrotest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "blkpgtest", "xfsrotest", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "w", "users", "lastlog", "utmptest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -2049,6 +2049,23 @@ def main():
         m4_share_dirs.update(("/usr/sbin", "/etc/ssh"))
         m5_exec_files.append(("/usr/sbin", "sshd", p))
         m4_share_files.append(("/etc/ssh", "sshd_config", "userland/sshd/sshd_config"))
+
+    # Service tree (lane svc, userland/svc/service): runit's runsvdir, started by init, supervises /etc/service/*.
+    # `run` scripts are 0755; a `down` file keeps a service off until it is removed. The runit binaries are the
+    # Alpine package (ports/alpine/world).
+    _svc_root = "userland/svc/service"
+    if os.path.isdir(_svc_root):
+        m4_share_dirs.add("/etc/service")
+        for _svc in sorted(os.listdir(_svc_root)):
+            _sd = os.path.join(_svc_root, _svc)
+            if not os.path.isdir(_sd):
+                continue
+            m4_share_dirs.add("/etc/service/" + _svc)
+            for _fn in sorted(os.listdir(_sd)):
+                if _fn == "run":
+                    m5_exec_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
+                else:
+                    m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
 
     # espctl: the EFI system partition from the running system (userland/
     # espctl): kernel slots in limine.conf for remote kernel updates, and the

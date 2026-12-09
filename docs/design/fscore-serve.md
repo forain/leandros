@@ -1,0 +1,156 @@
+# fscore::serve (lane fswalk, 2026-12-09)
+
+`servers/fscore/src/serve.rs` is the generic request handler of a mount. A filesystem implements the
+`fscore` traits (`SuperOps`, `InodeOps`, `FileOps`, `AddressSpaceOps`) and is wrapped in a `Serve`;
+the port handler of the mount calls `Serve::handle(&vfs_server::FSCORE_HOST, msg, caller)`.
+XFS (`servers/xfs/src/fsimpl.rs`) is the first user; f2fs and FUSE stay on their own servers until
+lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-message fallthrough).
+
+* Walk: per component ENOTDIR, MAY_EXEC (ACL aware), ENAMETOOLONG, lookup, symlink; relative symlinks are
+  followed in the volume (40 hops), an absolute target or a `..` above the volume root parks
+  (walked, continuation) with `sched::link_redirect_set` and answers `LINK_REDIRECT_ERR`; the VFS
+  re-dispatches (it allows 8 such redirects per call). Under `mntiso-strict` the first symlink is
+  answered `VFS_ELINKRACE` like f2fs. Search permission of every directory is checked before the
+  existence of the next component (EACCES before ENOENT).
+* dcache: 1024 buckets x 8 ways, positive and negative entries, `Entry` TTLs (`TTL_FOREVER` for local
+  filesystems, 1 s negative TTL for `FsFeatures::REMOTE`), epoch = per-mount `ns_gen`. Cached data are
+  volume facts, so mount-table / mount-namespace changes do not touch the cache. A legacy mutating
+  message bumps `ns_gen` before and after the call (so a lookup racing the mutation cannot keep a stale
+  entry). `inval_entry` / `inval_inode` are the remote-invalidation hooks; an insert (dentry or inode)
+  racing an invalidation is dropped (`inval_seq`). **Adopters must invalidate targeted**
+  (`inval_entry(parent, name)` / `inval_inode(ino)` for what the mutation touched), never a
+  per-write global `bump_ns_gen`; the global bump exists only for unmigrated legacy messages.
+* Jail: `Host::jail_root()` is the caller's chroot (host path). A jail inside the volume floors `..` at
+  the jail depth and re-anchors absolute symlink targets at the jail root with no redirect; a jail
+  above the volume prefixes redirected absolute targets with the jail root. Redirects happen only
+  when not jailed in the volume.
+* ACL: an ACL that exists but cannot be read or decoded fails the lookup with EIO (never falls back to
+  mode bits). SGI entry limit is per superblock: 25 on v4, 5461 on v5/CRC.
+* icache: attributes, generation, access ACL (Linux wire form, converted by the fs codec, XFS =
+  `fscore::acl` SGI codec) and a (parent, name) hint used to rebuild a path for a handle.
+* Handles: `name_to_handle_at` = (ino, di_gen); `open_by_handle_at` = `Serve::ino_path` (iget with
+  generation check, hint chain verified by a walk, else a bounded tree scan); ESTALE otherwise.
+* Knobs: kernel command line `fscore.fs=<list>` (xfs on unless a list without `xfs`/`all` is given;
+  `fscore.fs=none`), mount option `fscore=0|1` per mount.
+* Tests: `userland/walktest` (error-order matrix, symlinks, ACL gates, handles, stat/open timing),
+  fixture image `tests/xfs/walkimg.sh` (xw), driven by `.claude/skills/run-leandros/xfsrotest.py` on xfs
+  and on the f2fs root.
+
+## FUSE on fscore::serve (lane fuse1, 2026-12-09)
+
+`servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
+implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
+`fscore.fs=<list>` (FUSE on unless a list without `fuse`/`all` is given, `fscore.fs=none` = legacy) and the
+mount option `fscore=0|1` per mount.
+
+* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
+  `init()`, `dead()`. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+  implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
+  no `Cx` in the trait, use the calling task).
+* **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
+  DO_READDIRPLUS READDIRPLUS_AUTO PARALLEL_DIROPS ABORT_ERROR MAX_PAGES SETXATTR_EXT`; only the intersection with
+  the reply is used (`InitInfo`). Server errors outside -1..-511 are EIO.
+* **Node table** (`FuseFs::st.nodes`): node id = `Ino`; per node `nlookup`, file type, generation. Every entry
+  reply (LOOKUP, CREATE, MKDIR, MKNOD, SYMLINK, LINK, READDIRPLUS entries except `.`/`..`) is counted, also an
+  entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
+  FORGET is sent with the exact count (BATCH_FORGET for >1 node on minor >= 16) by `drop_caches` (also what
+  umount does before DESTROY), `evict`, and when the table passes 262144 nodes. Nodes with an open handle are
+  kept. Every trait call on a node id the server never returned is ESTALE.
+* **TTLs**: `entry_valid`/`attr_valid` (sec+nsec, saturated) become `Entry::{entry,attr}_ttl_ns`; `getattr_ttl`
+  carries the GETATTR TTL into the icache; a LOOKUP reply with node id 0 is a negative entry with the reply's TTL
+  (`InodeOps::lookup2` -> `Lookup::Neg`), an ENOENT error is not cached (TTL 0, like Linux).
+* **READDIRPLUS**: used when negotiated; each entry seeds dcache+icache (`Serve::seed`), so `ls -l` needs no LOOKUPs.
+* **Hostile server**: type change of a known node (reply or GETATTR) = EIO and a namespace epoch bump; generation
+  change = caches dropped, new identity; symlink target empty/over PATH_MAX/with NUL = EIO; dirent name empty,
+  with `/` or NUL, over 1024, or a truncated record = EIO; READ/xattr replies longer than asked = EIO; WRITE
+  reply larger than the request = EIO; attribute with no valid file type = EIO. Notifications (unique 0) are
+  validated: `NOTIFY_INVAL_INODE`/`INVAL_ENTRY`/`DELETE` only for node ids the table knows, names checked, wire
+  lengths bounded; they call `Serve::inval_inode`/`inval_entry` (targeted, `inval_seq` guards racing inserts).
+  STORE/RETRIEVE/POLL stay for lane fuse2.
+* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception);
+  without `default_permissions` the daemon decides access (`FsFeatures::NOPERM`: fscore skips mode-bit checks,
+  `Serve::mayf`), with it fscore checks mode bits/sticky/ownership before the trait call.
+* **Generic additions in fscore** (opt-in, xfs unchanged): `SuperOps::trait_mutations` makes `Serve` route
+  WRITE/FSYNC/FTRUNCATE/FALLOCATE/MKDIR/SYMLINK/LINK/UNLINK/RMDIR/RENAME/CHMOD/CHOWN/UTIMENS/SETXATTR/REMOVEXATTR and
+  `open(O_CREAT)` to the traits (`serve/mutate.rs`, permission checks, targeted dcache/icache invalidation, open
+  descriptors follow renames and read "(deleted)"); `FileOps::read_file/write_file/fallocate_fh` (handle +
+  `Cx`), `InodeOps::getattr_ttl/lookup2`, `SuperOps::atomic_trunc`, `Host::get`, `Serve::{file_info,seed,drop_inode}`.
+  The create-mode argument is the packed `xattr::pack_create_mode` value (mode | umask << 16).
+* **Review fixes (lane fuse1fix, 2026-12-09)** in the generic write path (`serve/mutate.rs`, reused by f2fs/tmpfs):
+  X_OK on a non-directory without an x bit is always EACCES, and without `default_permissions` `VFS_ACCESS` asks the
+  filesystem (`InodeOps::remote_access` = FUSE_ACCESS, ENOSYS remembered); sticky and `protected_hardlinks` run under
+  NOPERM too; chmod clears S_ISGID through `chmod_filter_mode_c`; one `Serve::kill_priv` (`kill_priv_at` for the
+  direct data path) drops set-id bits before write, ftruncate, O_TRUNC open, fallocate, and chown drops them
+  itself; `InodeOps::create_open` sends the caller's open flags in one CREATE and returns the handle (no per-ino
+  parking; EEXIST without O_EXCL drops the negative dentry and re-opens; the handle is released on EMFILE and on a
+  refused entry); rename checks flags, ancestor loops (EINVAL / ENOTEMPTY), dir/non-dir types, same-inode no-op,
+  sticky on both sides, MAY_WRITE on a directory moved to another parent, and only ENOENT means "no target";
+  `parent_walk` returns the inode chain and the trailing-slash flag; O_CREAT through a dangling symlink creates
+  its target; O_TRUNC opens first, then truncates (handle released on error); chown/chmod/utimens use
+  CAP_CHOWN/CAP_FOWNER over the inode; ACL xattrs are validated and mapped to kernel ids; `seed` does not cache
+  "no ACL" on ACL filesystems; `DevTransport` carries the connection generation (`open_id`); over 262144 nodes the
+  least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
+  filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
+* **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
+  daemon. The data path is described in "FUSE data path" below; POLL, IOCTL and COPY_FILE_RANGE are still open.
+* **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
+  counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
+  request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
+* **Measured** (`fusetest bench`, x86_64 KVM, noisy shared host, long-TTL file, daemon in a forked process): `stat`
+  16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
+  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). libfuse `passthrough_hp` / sshfs were not run:
+  no fuse3 APK is installed in the image (not in leandros-apk); the raw-protocol daemons above are the coverage.
+
+## FUSE data path (lane fuse2, 2026-12-09)
+
+`servers/fuse/src/fs/cache.rs` puts FUSE file data on `fscore::filemap` (`KStore` over `mm::pagecache`, key
+`fast::key_of(sb, node id)`; a node id >= 2^40 has no key and its file is simply never cached).
+
+* **Reads**: a handle without `FOPEN_DIRECT_IO` reads through `filemap::read` (readahead window up to 256 pages, fills are
+  READs of up to `max_write` through the reading handle). The size comes from the TTL-cached attributes (or the
+  writeback overlay), so a hostile server cannot make the cache hand out bytes beyond the size it itself reported;
+  pages inside the size the daemon returns nothing for read as zeros. `DIRECT_IO` handles go straight to the daemon, and
+  a direct write drops the cached range.
+* **Open flags**: an open without `FOPEN_KEEP_CACHE` flushes dirty pages and drops the file's cache (Linux
+  `fuse_finish_open`); with it the pages survive reopen. An atomic `O_TRUNC` open truncates the cache.
+  `INIT` offers `AUTO_INVAL_DATA`: an attribute refresh that shows a changed size/mtime (not our own write-through)
+  drops the clean pages; with dirty pages the overlay below wins.
+* **Writes**: `WRITE` through the cache. Without `WRITEBACK_CACHE` it is write-through (`filemap` `Through`: the WRITE goes
+  out at once, cached pages are patched). With `WRITEBACK_CACHE` negotiated it is `Back`: pages are dirtied, size and
+  mtime/ctime become the kernel's (an overlay applied to GETATTR/SETATTR/entry replies), and the pages leave as
+  `WRITE` with `FUSE_WRITE_CACHE` using the credentials and handle of a writable open of the inode (`writer_of`).
+  Write back happens on FLUSH/release (before the handle goes), `fsync`, `sync_fs`, SETATTR, `SEEK_DATA/HOLE`, direct
+  write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
+  overlay dropped. Writeback `WRITE`s carry a 30 s deadline (a dead connection fails them at once): the page is dropped
+  and the error is recorded in the inode's errseq (seen once per handle by fsync/flush), so a silent daemon cannot
+  wedge a flush for good. There is no background writeback thread yet (open edge), writers are throttled by `balance_dirty`.
+  Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
+  `HANDLE_KILLPRIV` negotiation is needed.
+* **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are
+  dirty (a notify runs inside the daemon's own `write(2)` and must never wait on the daemon). `STORE` creates whole cached
+  pages (`begin_fill`/`end_fill`, at most 256 per message, only when the cache has room) and patches partial pages that
+  are already cached; `RETRIEVE` answers `NOTIFY_REPLY` (op 41, the server's `notify_unique`) with the cached bytes up to the
+  first uncached page, clipped to the file size.
+* **O_APPEND**: `FileOps::write_append` (generic default `EOPNOTSUPP` = read size, then `write_file`); FUSE serialises
+  "read EOF, write" per inode with a gate that sleeps (`block_on_poll`, no spin lock across daemon calls, interruptible,
+  gives up on a dead connection). `Serve::append_write` is used by `VFS_WRITE` and by `fast_pwrite`. This fixes the
+  generic race noted by the fuse1 review (two appenders used to take the same EOF).
+* **SEEK_DATA / SEEK_HOLE**: `VFS_LSEEK` whence 3/4 -> `FileOps::seek_data_hole(ino, fh, off, whence, size, cx)`;
+  FUSE sends `FUSE_LSEEK` (ENOSYS remembered, then the generic whole-file-is-data answer), the reply is checked to lie
+  inside `[off, size]`.
+* **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
+  (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
+* **mmap / exec**: unchanged and still eager: a FUSE mapping or exec image is read into private frames through `read`
+  (`FuseFast::can_map` = false, a page fault cannot wait for a daemon). `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR
+  descriptor (EACCES otherwise) and is a private copy that never reaches the daemon; exec needs an x bit and respects
+  `MS_NOEXEC` (host namespace FUSE mounts now record it: `vfs::set_mount_noexec`). Demand-paged and shared-writable
+  FUSE mappings need a kernel fault path that may sleep, plus `page_mkwrite` and an msync/munmap writeback, and are open.
+* **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
+  for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
+  treats mounted files as always ready); a background writeback thread; mmap shared writeback; `STORE` does not extend the size.
+* **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
+  noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
+  `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,
+  `_notify_store`, `_notify_retrieve`, `_inval_inode_data_range`, `_lseek_*`, `_fallocate_*`, `_append_race*` (two
+  O_APPEND writers, 100 records each, no lost or overwritten record, both mounts) and the writeback-cache cases (size
+  and mtime at once, daemon sees nothing until fsync, `FUSE_WRITE_CACHE` + opener credentials, mtime pushed, flush on close).

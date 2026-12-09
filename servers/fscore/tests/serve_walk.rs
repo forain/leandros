@@ -1,0 +1,127 @@
+//! Host tests for `serve::Serve::walk`: chroot jail floor and fail-closed ACL loading.
+use fscore::serve::{Host, Serve, Wr};
+use fscore::testfs::RamFs;
+use fscore::*;
+use std::sync::{Arc, Mutex};
+
+struct FakeHost { jail: Vec<u8>, redirects: Mutex<Vec<(Vec<u8>, Vec<u8>)>> }
+impl FakeHost { fn new(j: &str) -> FakeHost { FakeHost { jail: j.as_bytes().to_vec(), redirects: Mutex::new(vec![]) } } }
+impl Host for FakeHost {
+    fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
+    fn cstr<'a>(&self, _: u64) -> &'a [u8] { b"" }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, w: &[u8], to: &[u8]) { self.redirects.lock().unwrap().push((w.to_vec(), to.to_vec())); }
+    fn jail_root(&self) -> Vec<u8> { self.jail.clone() }
+}
+
+fn tree() -> (Arc<RamFs>, u64, u64) {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o755, &cx).unwrap().ino;
+    let etc = mk(root, b"etc", NewNode::Dir);
+    let host_shadow = mk(etc, b"shadow", NewNode::Reg).0;
+    let jail = mk(root, b"jail", NewNode::Dir);
+    let jetc = mk(jail, b"etc", NewNode::Dir);
+    let jail_shadow = mk(jetc, b"shadow", NewNode::Reg).0;
+    mk(jail, b"l", NewNode::Symlink(b"/etc/shadow"));
+    mk(jail, b"up", NewNode::Symlink(b"../../../etc/shadow"));
+    mk(jail, b"dd", NewNode::Symlink(b"/../../etc/shadow"));
+    (fs, host_shadow, jail_shadow)
+}
+
+fn go(sv: &Serve, h: &FakeHost, prefix: &str, rel: &str) -> Result<u64, Wr> {
+    let full = format!("{}{}", if prefix == "/" { "" } else { prefix }, rel);
+    let c = xattr::Cred::ROOT;
+    sv.walk(h, rel.as_bytes(), full.as_bytes(), true, &c, &Cx::root()).map(|n| n.ino)
+}
+
+#[test]
+fn jail_in_volume_stays_inside() {
+    for prefix in ["/mnt", "/"] {
+        let (fs, _host_shadow, jail_shadow) = tree();
+        let sv = Serve::new(fs, if prefix == "/" { "/" } else { "/mnt" });
+        let jroot = if prefix == "/" { "/jail".to_string() } else { "/mnt/jail".to_string() };
+        let h = FakeHost::new(&jroot);
+        for l in ["/jail/l", "/jail/up", "/jail/dd"] {
+            let r = go(&sv, &h, prefix, l);
+            assert!(matches!(r, Ok(i) if i == jail_shadow), "{prefix} {l}");
+        }
+        assert!(h.redirects.lock().unwrap().is_empty());
+        // Not jailed: the absolute link leaves via a redirect (the VFS re-resolves it at "/").
+        let h2 = FakeHost::new("");
+        assert!(matches!(go(&sv, &h2, prefix, "/jail/l"), Err(Wr::Redirect)));
+    }
+}
+
+#[test]
+fn jail_above_volume_prefixes_redirect() {
+    let (fs, _, _) = tree();
+    let sv = Serve::new(fs, "/mnt/xfs");
+    let h = FakeHost::new("/mnt");
+    assert!(matches!(go(&sv, &h, "/mnt/xfs", "/jail/l"), Err(Wr::Redirect)));
+    let r = h.redirects.lock().unwrap();
+    assert_eq!(r[0].1, b"/mnt/etc/shadow".to_vec());
+}
+
+#[test]
+fn dotdot_needs_exec_on_dir_being_left() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let b = fs.create(root, b"b", NewNode::Dir, 0o000, &cx).unwrap().ino;
+    let _ = b;
+    let sv = Serve::new(fs, "/");
+    let h = FakeHost::new("");
+    let user = xattr::Cred::new(1000, 1000);
+    let r = sv.walk(&h, b"/b/..", b"/b/..", true, &user, &Cx::root());
+    assert!(matches!(r, Err(Wr::E(e)) if e == EACCES));
+}
+
+/// Delegates to a RamFs but advertises ACL support and answers the ACL xattr as configured.
+struct AclFs { inner: Arc<RamFs>, acl: R<Vec<u8>> }
+impl SuperOps for AclFs {
+    fn info(&self) -> FsInfo { let mut i = self.inner.info(); i.features = FsFeatures(FsFeatures::XATTR | FsFeatures::ACL); i }
+    fn root(&self) -> Ino { self.inner.root() }
+    fn statfs(&self) -> R<StatFs> { self.inner.statfs() }
+    fn sync_fs(&self, w: bool) -> R<()> { self.inner.sync_fs(w) }
+    fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.inner.iget(i, g) }
+}
+impl InodeOps for AclFs {
+    fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.lookup(d, n, cx) }
+    fn getattr(&self, i: Ino) -> R<Attr> { self.inner.getattr(i) }
+    fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.inner.setattr(i, s, cx) }
+    fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
+    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
+    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.inner.create(d, n, k, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.link(i, d, n, cx) }
+    fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.inner.unlink(d, n, r, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.inner.rename(od, on, nd, nn, f, cx) }
+    fn xattr_get(&self, i: Ino, ns: XattrNs, n: &[u8], out: &mut Vec<u8>) -> R<usize> {
+        if ns == XattrNs::System && n == b"posix_acl_access" {
+            return match &self.acl { Ok(v) => { out.extend_from_slice(v); Ok(v.len()) } Err(e) => Err(*e) };
+        }
+        self.inner.xattr_get(i, ns, n, out)
+    }
+}
+impl FileOps for AclFs { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.inner.fsync(i, f, d) } }
+impl AddressSpaceOps for AclFs {}
+
+fn acl_walk(acl: R<Vec<u8>>) -> Result<u64, Wr> {
+    let inner = RamFs::new();
+    inner.create(inner.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap();
+    let sv = Serve::new(Arc::new(AclFs { inner, acl }), "/");
+    sv.walk(&FakeHost::new(""), b"/f", b"/f", true, &xattr::Cred::new(1000, 1000), &Cx::root()).map(|n| n.ino)
+}
+
+#[test]
+fn acl_fail_closed() {
+    assert!(acl_walk(Err(ENODATA)).is_ok());          // no ACL: mode bits decide
+    assert!(acl_walk(Err(EOPNOTSUPP)).is_ok());
+    assert!(matches!(acl_walk(Err(EINVAL)), Err(Wr::E(e)) if e == EIO)); // undecodable
+    assert!(matches!(acl_walk(Err(EIO)), Err(Wr::E(e)) if e == EIO));    // unreadable
+}

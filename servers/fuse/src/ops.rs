@@ -122,16 +122,20 @@ fn rc<T>(r: Result<T, i32>) -> Result<T, Message> { r.map_err(e) }
 
 pub fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let Some(ci) = conn_by_port(port) else { return e(-19) };
-    let (prefix, uid, allow, dead, rdonly) = {
+    let (prefix, uid, gid, allow, dead, rdonly, serve) = {
         let mut g = CONNS.lock();
         let cn = conn_mut(&mut g, ci).unwrap();
-        (cn.prefix, cn.uid, cn.allow_other, cn.dead, cn.rdonly)
+        (cn.prefix, cn.uid, cn.gid, cn.allow_other, cn.dead, cn.rdonly, cn.serve.clone())
     };
     let cred = vfs_server::cred_of(caller);
     let c = Cr { uid: cred.euid, gid: cred.egid, pid: caller };
-    if msg.tag == VFS_CLOSE { return close(ci, arg(msg, 0) as usize, &c); }
+    if msg.tag == VFS_CLOSE {
+        return match &serve { Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller), None => close(ci, arg(msg, 0) as usize, &c) };
+    }
     if dead { return e(ENOTCONN); }
-    if !allow && cred.euid != uid { return e(-13); }
+    // Without allow_other only the mounting user may touch the filesystem (Linux: uid AND gid; root is no exception).
+    if !allow && (cred.euid != uid || cred.egid != gid) { return e(-13); }
+    if let Some(sv) = serve { return sv.handle(&vfs_server::FSCORE_HOST, msg, caller); }
     if rdonly && matches!(msg.tag, VFS_WRITE | VFS_MKDIR | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD | VFS_CHOWN
         | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR | VFS_REMOVEXATTR
@@ -577,3 +581,101 @@ fn getdents(ci: usize, fid: u64, buf: u64, count: usize, c: &Cr) -> Result<Messa
 
 #[allow(dead_code)]
 fn _unused(_: String) {}
+
+// ── fscore::fast backend: positional read/write on an open slot (the descriptor's offset untouched) ──
+
+fn fast_cr(pid: u32) -> Cr { let cred = vfs_server::cred_of(pid); Cr { uid: cred.euid, gid: cred.egid, pid } }
+
+/// The same gates `dispatch` applies before a request reaches the daemon: dead connection,
+/// allow_other, and (for writes) a read-only mount.
+fn fast_gate(ci: usize, c: &Cr, write: bool) -> Result<(), isize> {
+    let (uid, allow, dead, rdonly) = {
+        let mut g = CONNS.lock();
+        let cn = conn_mut(&mut g, ci).ok_or(-19isize)?;
+        (cn.uid, cn.allow_other, cn.dead, cn.rdonly)
+    };
+    if dead { return Err(ENOTCONN as isize); }
+    if !allow && c.uid != uid { return Err(-13); }
+    if write && rdonly { return Err(-30); }
+    Ok(())
+}
+
+fn fast_serve(ci: usize) -> Option<Arc<fscore::serve::Serve>> {
+    let mut g = CONNS.lock();
+    conn_mut(&mut g, ci).and_then(|c| c.serve.clone())
+}
+fn fast_cx(c: &Cr) -> fscore::Cx { fscore::Cx { pid: c.pid, fsuid: c.uid, fsgid: c.gid, ..fscore::Cx::default() } }
+
+pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, pid: u32) -> isize {
+    let Some(ci) = conn_by_port(port) else { return -19 };
+    let c = fast_cr(pid);
+    if let Err(x) = fast_gate(ci, &c, false) { return x; }
+    if let Some(sv) = fast_serve(ci) {
+        let Some((ino, dir, fh, ..)) = sv.file_info(fid) else { return -9 };
+        if dir { return -21; }
+        return match sv.fs.read_file(fscore::Ino(ino), fh, pos, buf as *mut u8, count, &fast_cx(&c)) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+    }
+    let (id, fh, dir, _) = match nodefile(ci, fid) { Ok(x) => x, Err(m) => return arg(&m, 0) as i64 as isize };
+    if dir { return -21; }
+    let count = count.min(1 << 20);
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(maxw(ci));
+        let mut ri = [0u8; 40];
+        ri[0..8].copy_from_slice(&fh.to_le_bytes());
+        ri[8..16].copy_from_slice(&pos.to_le_bytes());
+        ri[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        let r = match call(ci, READ, id, &c, &[&ri]) { Ok(r) => r, Err(x) => { if done > 0 { break; } return x as isize; } };
+        let got = r.len().min(n);
+        if !put(buf + done as u64, &r[..got]) { return if done > 0 { done as isize } else { -14 }; }
+        done += got; pos += got as u64;
+        if got < n { break; }
+    }
+    done as isize
+}
+
+/// pwrite(2): WRITE requests at `pos` (EOF with `append`); the descriptor's offset is never touched.
+pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, append: bool, pid: u32) -> isize {
+    let Some(ci) = conn_by_port(port) else { return -19 };
+    let c = fast_cr(pid);
+    if let Err(x) = fast_gate(ci, &c, true) { return x; }
+    if let Some(sv) = fast_serve(ci) {
+        let Some((ino, dir, fh, _, flags)) = sv.file_info(fid) else { return -9 };
+        if dir { return -21; }
+        if flags & 3 == 0 { return -9; }
+        // A write drops the set-id bits (before the data goes).
+        if count > 0 {
+            let cx = fast_cx(&c);
+            if let Err(e) = sv.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return e.neg() as isize; }
+        }
+        let cx = fast_cx(&c);
+        let r = if append { sv.append_write(ino, fh, buf as *const u8, count, &cx).map(|x| x.0) }
+                else { sv.fs.write_file(fscore::Ino(ino), fh, pos, buf as *const u8, count, &cx) };
+        sv.drop_inode(ino);
+        return match r { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+    }
+    let (id, fh, dir, _) = match nodefile(ci, fid) { Ok(x) => x, Err(m) => return arg(&m, 0) as i64 as isize };
+    if dir { return -21; }
+    if append {
+        pos = match getattr(ci, id, Some(fh), &c) { Ok(a) => a.size(), Err(x) => return x as isize };
+    }
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(maxw(ci));
+        let Some(data) = get(buf + done as u64, n) else { return if done > 0 { done as isize } else { -14 } };
+        let mut wi = [0u8; 40];
+        wi[0..8].copy_from_slice(&fh.to_le_bytes());
+        wi[8..16].copy_from_slice(&pos.to_le_bytes());
+        wi[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        let r = match call(ci, WRITE, id, &c, &[&wi, &data]) { Ok(r) => r, Err(x) => { if done > 0 { break; } return x as isize; } };
+        let w = (u32_at(&r, 0) as usize).min(n);
+        done += w; pos += w as u64;
+        if w < n { break; }
+    }
+    done as isize
+}
+
+pub fn fast_close(port: u32, fid: u64) {
+    if let Some(ci) = conn_by_port(port) {
+        if let Some(sv) = fast_serve(ci) { sv.close(fid); return; } let _ = close(ci, fid as usize, &fast_cr(0)); }
+}

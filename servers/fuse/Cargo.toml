@@ -7,4 +7,5 @@ edition.workspace = true
 ipc   = { path = "../../ipc" }
 sched = { path = "../../sched" }
 vfs-server = { path = "../vfs" }
+fscore = { path = "../fscore", default-features = false, features = ["kstore"] }
 spin.workspace = true

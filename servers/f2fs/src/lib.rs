@@ -30,6 +30,7 @@ mod durable;
 // keep this an explicit list: a missing opcode is then a compile error.
 use fscore::proto::{
     DEVNODE_BASE,
+    FIFO_BASE,
     VFS_OPEN,
     VFS_READ,
     VFS_WRITE,
@@ -42,6 +43,7 @@ use fscore::proto::{
     VFS_FTRUNCATE,
     VFS_MKNOD,
     VFS_FALLOCATE,
+    VFS_IOCTL,
     VFS_RENAME,
     VFS_RMDIR,
     VFS_STATFS,
@@ -207,6 +209,7 @@ const INO_INLINE:    usize = 3;
 // inode starts at uid=0/gid=0 (root), matching what stat_common used to
 // hardcode before chown could actually persist anything.
 const INO_UID:       usize = 4;
+const INO_FLAGS:     usize = 80;   // i_flags: FS_*_FL values (FS_IMMUTABLE_FL 0x10, FS_APPEND_FL 0x20)
 const INO_GID:       usize = 8;
 const INO_LINKS:     usize = 12;
 const INO_SIZE:      usize = 16;
@@ -2646,7 +2649,8 @@ impl Drop for SlotGuard {
 
 /// `(mount port, inode)` back from a page-cache key.
 fn key_port_ino(key: u64) -> (u32, u32) {
-    (((key >> 32) as u32).wrapping_sub(1), key as u32)
+    let (port, ino) = fscore::fast::port_ino_of_key(key);
+    (port, ino as u32)
 }
 
 /// Apply `pcache=` / `pcache.max_mb=` from the command line (first mount).
@@ -3057,7 +3061,7 @@ fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
 fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
     if mm::pagecache::dirty_pages() == 0 { return 0; }
     let (lo, hi) = match port {
-        Some(p) => (page_cache_key(p, 0), page_cache_key(p, u32::MAX)),
+        Some(p) => match fscore::fast::key_range_of_port(p) { Some(r) => r, None => return 0 },
         None => (0, u64::MAX),
     };
     let mut written = 0usize;
@@ -5635,7 +5639,7 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     w32(&mut buf, 84, parent_ino); // i_pino
     // i_generation (@68): a fresh nonzero value per inode so a reused inode
     // number never answers a stale file handle.
-    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x7FFF_FFFF) | 1); // 31 bits: the VFS_INO_PATH reply packs it above bit 32 of a signed i64
+    w32(&mut buf, 68, ((now.1 as u32 ^ (now.0 as u32).wrapping_mul(0x9E37_79B1)) & 0x00FF_FFFF) | 1); // 24 bits: the FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could alias a reused inode's FIFO ring)
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
@@ -5674,6 +5678,17 @@ fn dir_links_adj(ms: &mut MountState, dir: u32, delta: i32) {
 /// Map logical block index `idx` to physical block address using inode.
 /// Returns 0 for unallocated (sparse/hole) blocks.
 fn inode_logical_to_phys(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
+    data_addr(inode_logical_to_phys_raw(ms, ino, idx))
+}
+
+/// F2FS `NEW_ADDR`: a block reserved (preallocated) but not yet written. It owns no device block
+/// and reads as zeros, so the data paths see it as a hole; SEEK_DATA / FIEMAP use the raw value.
+const NEW_ADDR: u32 = 0xFFFF_FFFF;
+#[inline]
+fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
+
+/// `inode_logical_to_phys` keeping `NEW_ADDR` visible.
+fn inode_logical_to_phys_raw(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
     let iblkaddr = nat_lookup(ms, ino);
     let iblk = ms.cache.read(ms.dev, iblkaddr as u64);
     let iblk = unsafe { &*(iblk as *const [u8; BLOCK_SIZE]) }; // detach lifetime
@@ -5904,6 +5919,46 @@ fn truncate_to(ms: &mut MountState, ino: u32, new_len: u64) {
     ms.cache.collect_all = false;
 }
 
+/// Free the data blocks with logical index in `[keep, hi)` (and any node block that empties out),
+/// clearing their slots in `iblk` (the caller writes it back). Returns the number of blocks freed.
+/// The same structural walk as `truncate_to`; `hi == u64::MAX` is a truncate.
+fn free_block_range(ms: &mut MountState, ino: u32, iblk: &mut [u8; BLOCK_SIZE], keep: u64, hi: u64) -> u64 {
+    let apd = ADDRS_PER_BLOCK as u64;
+    let npb = ADDRS_PER_BLOCK as u64;
+
+    // Inline direct addresses: logical index == slot.
+    let max_direct = inode_max_direct(iblk);
+    let mut freed = 0u64;
+    for i in 0..max_direct {
+        if i as u64 >= keep && (i as u64) < hi {
+            if free_block(ms, inode_get_blkaddr(iblk, i)) { freed += 1; }
+            inode_set_blkaddr(iblk, i, 0);
+        }
+    }
+    let mut base = max_direct as u64;
+
+    // i_nid[0], i_nid[1]: direct nodes.
+    for slot in 0..=1usize {
+        let nid = inode_get_nid(iblk, slot);
+        if truncate_dnode(ms, ino, nid, base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
+        base += apd;
+    }
+
+    // i_nid[2], i_nid[3]: single-indirect.
+    let per_ind = npb * apd;
+    for slot in 2..=3usize {
+        let nid = inode_get_nid(iblk, slot);
+        if truncate_indirect(ms, ino, nid, base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
+        base += per_ind;
+    }
+
+    // i_nid[4]: double-indirect.
+    let dind_nid = inode_get_nid(iblk, 4);
+    if truncate_dindirect(ms, ino, dind_nid, base, keep, hi, &mut freed) { inode_set_nid(iblk, 4, 0); }
+
+    freed
+}
+
 fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
     data_changed(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
@@ -5926,41 +5981,8 @@ fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
         }
     }
 
-    let apd = ADDRS_PER_BLOCK as u64;
-    let npb = ADDRS_PER_BLOCK as u64;
-
     let mut iblk = read_block_copy(ms, iblkaddr);
-
-    // Inline direct addresses: logical index == slot.
-    let max_direct = inode_max_direct(&iblk);
-    let mut freed = 0u64;
-    for i in 0..max_direct {
-        if i as u64 >= keep {
-            if free_block(ms, inode_get_blkaddr(&iblk, i)) { freed += 1; }
-            inode_set_blkaddr(&mut iblk, i, 0);
-        }
-    }
-    let mut base = max_direct as u64;
-
-    // i_nid[0], i_nid[1]: direct nodes.
-    for slot in 0..=1usize {
-        let nid = inode_get_nid(&iblk, slot);
-        if truncate_dnode(ms, ino, nid, base, keep, &mut freed) { inode_set_nid(&mut iblk, slot, 0); }
-        base += apd;
-    }
-
-    // i_nid[2], i_nid[3]: single-indirect.
-    let per_ind = npb * apd;
-    for slot in 2..=3usize {
-        let nid = inode_get_nid(&iblk, slot);
-        if truncate_indirect(ms, ino, nid, base, keep, &mut freed) { inode_set_nid(&mut iblk, slot, 0); }
-        base += per_ind;
-    }
-
-    // i_nid[4]: double-indirect.
-    let dind_nid = inode_get_nid(&iblk, 4);
-    if truncate_dindirect(ms, ino, dind_nid, base, keep, &mut freed) { inode_set_nid(&mut iblk, 4, 0); }
-
+    let freed = free_block_range(ms, ino, &mut iblk, keep, u64::MAX);
     inode_add_blocks(&mut iblk, -(freed as i64));
     w64(&mut iblk, INO_SIZE, new_len);
     lx_zero_ext(&mut iblk);
@@ -5975,18 +5997,18 @@ fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
 /// (its slots cover indices `[base, base + 1019)`). Returns `true` when the
 /// node block itself was freed because nothing live remained, so the caller
 /// must clear its pointer.
-fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, freed: &mut u64) -> bool {
+fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
     let apd = ADDRS_PER_BLOCK;
     if nid == 0 { return false; }
     // Wholly within the kept region: nothing to do, and skipping avoids reading
     // (and re-dirtying) every node block of a large file on a small shrink.
-    if base + apd as u64 <= keep { return false; }
+    if base + apd as u64 <= keep || base >= hi { return false; }
     let dblkaddr = nat_lookup(ms, nid);
     if dblkaddr == 0 { return false; }
     let mut dblk = read_block_copy(ms, dblkaddr);
     let mut any_kept = false;
     for i in 0..apd {
-        if base + i as u64 >= keep {
+        if base + i as u64 >= keep && base + (i as u64) < hi {
             if free_block(ms, dnode_get_blkaddr(&dblk, i)) { *freed += 1; }
             dnode_set_blkaddr(&mut dblk, i, 0);
         } else if dnode_get_blkaddr(&dblk, i) != 0 {
@@ -6006,11 +6028,11 @@ fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64,
 
 /// One level up from `truncate_dnode`: an indirect node holding up to 1019
 /// direct-node nids, each covering 1019 logical indices.
-fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, freed: &mut u64) -> bool {
+fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
     let npb = ADDRS_PER_BLOCK;
     let apd = ADDRS_PER_BLOCK as u64;
     if nid == 0 { return false; }
-    if base + npb as u64 * apd <= keep { return false; }
+    if base + npb as u64 * apd <= keep || base >= hi { return false; }
     let ind_blkaddr = nat_lookup(ms, nid);
     if ind_blkaddr == 0 { return false; }
     let mut ind_blk = read_block_copy(ms, ind_blkaddr);
@@ -6019,7 +6041,7 @@ fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u
         let child_nid = dnode_get_blkaddr(&ind_blk, i);
         if child_nid == 0 { continue; }
         let child_base = base + i as u64 * apd;
-        if truncate_dnode(ms, ino, child_nid, child_base, keep, freed) {
+        if truncate_dnode(ms, ino, child_nid, child_base, keep, hi, freed) {
             dnode_set_blkaddr(&mut ind_blk, i, 0);
         } else {
             any_kept = true;
@@ -6037,12 +6059,12 @@ fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u
 
 /// One more level up: a double-indirect node holding up to 1019 indirect-node
 /// nids.
-fn truncate_dindirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, freed: &mut u64) -> bool {
+fn truncate_dindirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
     let npb = ADDRS_PER_BLOCK;
     let apd = ADDRS_PER_BLOCK as u64;
     let per_ind = npb as u64 * apd;
     if nid == 0 { return false; }
-    if base + npb as u64 * per_ind <= keep { return false; }
+    if base + npb as u64 * per_ind <= keep || base >= hi { return false; }
     let dind_blkaddr = nat_lookup(ms, nid);
     if dind_blkaddr == 0 { return false; }
     let mut dind_blk = read_block_copy(ms, dind_blkaddr);
@@ -6051,7 +6073,7 @@ fn truncate_dindirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: 
         let child_nid = dnode_get_blkaddr(&dind_blk, i);
         if child_nid == 0 { continue; }
         let child_base = base + i as u64 * per_ind;
-        if truncate_indirect(ms, ino, child_nid, child_base, keep, freed) {
+        if truncate_indirect(ms, ino, child_nid, child_base, keep, hi, freed) {
             dnode_set_blkaddr(&mut dind_blk, i, 0);
         } else {
             any_kept = true;
@@ -6323,7 +6345,7 @@ fn inode_logical_to_phys_for_write(
 ) -> u32 {
     let max_direct = inode_max_direct(iblk) as u64;
     if idx < max_direct {
-        let phys = inode_get_blkaddr(iblk, idx as usize);
+        let phys = data_addr(inode_get_blkaddr(iblk, idx as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, ino, idx as usize) {
             inode_add_blocks(iblk, 1);
@@ -6353,7 +6375,7 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
             inode_add_blocks(iblk, 1);
@@ -6380,7 +6402,7 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = dnode_get_blkaddr(&dnblk_copy, rem as usize);
+        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, rem as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, nid, rem as usize) {
             inode_add_blocks(iblk, 1);
@@ -6423,7 +6445,7 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
             inode_add_blocks(iblk, 1);
@@ -6465,7 +6487,7 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
             inode_add_blocks(iblk, 1);
@@ -6523,7 +6545,7 @@ fn inode_logical_to_phys_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
-        let phys = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
+        let phys = data_addr(dnode_get_blkaddr(&dnblk_copy, dnode_off as usize));
         if phys != 0 { return phys; }
         if let Some(new_phys) = alloc_data_owned(ms, dnid, dnode_off as usize) {
             inode_add_blocks(iblk, 1);
@@ -6631,7 +6653,22 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
 /// Add a directory entry `(name, child_ino, file_type)` to `dir_ino`.
 fn dir_add_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
     if name.is_empty() || name.len() > NAME_MAX { return false; }
-    dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype)
+    let ok = dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+
+/// A directory's entries changed (create, mkdir, link, rename, unlink, rmdir): its mtime and ctime = now, as
+/// on Linux. runit's runsvdir notices a new service directory by this mtime.
+fn touch_dir_mtime(ms: &mut MountState, dir_ino: u32) {
+    mm::pagecache::note_ctime(page_cache_key(ms.port, dir_ino));
+    let addr = nat_lookup(ms, dir_ino);
+    if addr == 0 { return; }
+    {
+        let iblk = ms.cache.get_mut(ms.dev, addr as u64);
+        inode_touch_mtime(iblk);
+    }
+    nat_update(ms, dir_ino, addr);
 }
 
 /// Linux `f2fs_dentry_hash` (TEA, adapted from ext3; lib/libf2fs.c in
@@ -6821,6 +6858,11 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
 
 /// Remove the directory entry for `name` from `dir_ino`. Returns true if found.
 fn dir_remove_entry(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
+    let ok = dir_remove_entry_inner(ms, dir_ino, name);
+    if ok { touch_dir_mtime(ms, dir_ino); }
+    ok
+}
+fn dir_remove_entry_inner(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> bool {
     if !lx_convert_inline(ms, dir_ino) { return false; }
     let iblkaddr = nat_lookup(ms, dir_ino);
     let iblk_copy = {
@@ -6917,7 +6959,18 @@ fn normalize_volume_path_floor(src: &[u8], floor: usize) -> alloc::vec::Vec<u8> 
 fn caller_jail_rel(ms: &MountState) -> alloc::vec::Vec<u8> {
     let host = match sched::current_root_arc() { Some(h) if h.len() > 1 => h, _ => return alloc::vec::Vec::new() };
     match get_relative_path_quiet(ms, &host) {
-        Some(rel) if rel.len() > 1 => rel.to_vec(),
+        // A volume mounted at "/" strips to a path WITHOUT its leading slash
+        // ("var/jail"). Every consumer (the `..` floor, the spliced absolute
+        // link body) works in "/"-rooted coordinates, so restore it: without
+        // it the floor was one byte low (`..` could clamp onto a sibling named
+        // like the jail minus its last character) and a one-component jail
+        // ("/j" -> "j", len 1) counted as "not jailed" at all.
+        Some(rel) if !rel.is_empty() && rel != b"/" => {
+            let mut v = alloc::vec::Vec::with_capacity(rel.len() + 1);
+            if rel[0] != b'/' { v.push(b'/'); }
+            v.extend_from_slice(rel);
+            v
+        }
         _ => alloc::vec::Vec::new(), // jail is "/" of this volume, or on another mount → no prefix
     }
 }
@@ -6996,7 +7049,25 @@ fn may_access_ino(ms: &mut MountState, ino: u32, mask: u8) -> bool {
 /// Gate for creating an entry in / removing an entry from directory `dir`:
 /// write + search on the directory. `Err(-EACCES)` when refused.
 fn may_modify_dir(ms: &mut MountState, dir: u32) -> Result<(), i32> {
-    if may_access_ino(ms, dir, xattr::MAY_WRITE | xattr::MAY_EXEC) { Ok(()) } else { Err(-13) }
+    if !may_access_ino(ms, dir, xattr::MAY_WRITE | xattr::MAY_EXEC) { return Err(-13); }
+    // Linux generic_permission: write access to an immutable directory is EPERM, root included.
+    if iflags_of(ms, dir) & FS_IMMUTABLE_FL != 0 { return Err(-1); }
+    Ok(())
+}
+
+const FS_IMMUTABLE_FL: u32 = 0x10;
+const FS_APPEND_FL: u32 = 0x20;
+
+/// The inode's `i_flags` (FS_IOC_GETFLAGS bits); 0 for an unknown inode.
+fn iflags_of(ms: &mut MountState, ino: u32) -> u32 {
+    let a = nat_lookup(ms, ino);
+    if a == 0 { 0 } else { r32(ms.cache.read(ms.dev, a as u64), INO_FLAGS) }
+}
+
+/// EPERM when `ino` is immutable or append-only: the gate for every in-place change of the
+/// inode itself (setattr, xattrs, truncate) -- Linux notify_change / xattr_permission.
+fn check_not_frozen(ms: &mut MountState, ino: u32) -> Result<(), i32> {
+    if iflags_of(ms, ino) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { Err(-1) } else { Ok(()) }
 }
 
 /// Gate for creating a NEW entry `name` in directory `parent`, in Linux's
@@ -7027,6 +7098,10 @@ fn create_gate(ms: &mut MountState, parent: u32, name: &[u8]) -> Result<(), i32>
 /// remove an entry from a directory with S_ISVTX set — EPERM otherwise).
 fn may_delete_in(ms: &mut MountState, dir: u32, victim: u32) -> Result<(), i32> {
     may_modify_dir(ms, dir)?;
+    // Linux may_delete: an append-only directory takes no removals, and an immutable or
+    // append-only victim is never removed or renamed away.
+    if iflags_of(ms, dir) & FS_APPEND_FL != 0 { return Err(-1); }
+    check_not_frozen(ms, victim)?;
     let (dmeta, _) = load_meta_xnid(ms, dir);
     let (vmeta, _) = load_meta_xnid(ms, victim);
     if xattr::sticky_denies_c(&dmeta, &vmeta, &ms.cred) { Err(-1) } else { Ok(()) }
@@ -7296,7 +7371,10 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
     // With O_NOFOLLOW the final component must not be traversed, so that a
     // symlink resolves to *itself* and can then be rejected below. Resolving
     // first and checking afterwards would already have opened the target.
-    let ino = match resolve_path_r(ms, rel, !nofollow) {
+    // O_CREAT|O_EXCL never follows a final symlink (Linux: the link itself exists -> EEXIST,
+    // even when dangling or looping).
+    let excl_create = create && (flags & O_EXCL) != 0;
+    let ino = match resolve_path_r(ms, rel, !nofollow && !excl_create) {
         Ok(i) => i,
         // A prefix the caller may not search (or that is not a directory) is
         // the answer regardless of O_CREAT: only a genuinely missing final
@@ -7343,9 +7421,11 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         // lockfile idiom. Checked before O_TRUNC so a losing racer cannot
         // destroy the winner's file on its way to the error.
         if create && flags & O_EXCL != 0 { return err_reply(-17); } // EEXIST
+        // Linux may_open: a directory opened for writing is EISDIR before any permission question.
         let ia = nat_lookup(ms, ino);
-        if ia != 0 {
-            if (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
+        if (writable || create || (flags & O_TRUNC) != 0) && ia != 0 {
+            let iblk = ms.cache.read(ms.dev, ia as u64);
+            if inode_is_dir(iblk) { return err_reply(-21); }
         }
         // Permission gate for opening an *existing* object. handle_open used to
         // grant access purely on path resolution — mode bits were recorded but
@@ -7374,11 +7454,25 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         }
         {
             let a = nat_lookup(ms, ino);
+            let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+            // Linux order: type (EISDIR above) -> permission (above) -> IS_IMMUTABLE/IS_APPEND, which
+            // concern regular files only (FIFOs and device nodes are unaffected for open). Root is not exempt.
+            if fmt == S_IFREG {
+                let fl = iflags_of(ms, ino);
+                let trunc = (flags & O_TRUNC) != 0;
+                if fl & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return err_reply(-1); }
+                if fl & FS_APPEND_FL != 0 && (trunc || (writable && (flags & O_APPEND) == 0)) { return err_reply(-1); }
+                if (writable || trunc) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
+            }
             let iblk = ms.cache.read(ms.dev, a as u64);
-            let fmt = inode_mode(iblk) & S_IFMT;
             if fmt == S_IFCHR || fmt == S_IFBLK {
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
+            }
+            // An O_PATH open is a path handle, never an end of the FIFO (the VFS would register a reader).
+            if fmt == S_IFIFO && flags & O_PATH == 0 {
+                let g = (r32(iblk, 68) & 0xff_ffff) as i64;
+                return make_reply(-(FIFO_BASE + (g << 32 | ino as i64)));
             }
         }
         if flags & O_TRUNC != 0 {
@@ -7897,7 +7991,9 @@ static MMAP_PINS: Mutex<alloc::vec::Vec<(u32, u32)>> = Mutex::new(alloc::vec::Ve
 /// Key of inode `ino` of the mount on `port` in the kernel's page cache
 /// (`mm::pagecache`): every data change of the inode is applied to it.
 pub fn page_cache_key(port: u32, ino: u32) -> u64 {
-    ((port as u64 + 1) << 32) | ino as u64
+    // (superblock, inode) key shared by every filesystem; 0 (no cache) only before the VFS has
+    // bound the mount's port, when no page can be cached yet.
+    fscore::fast::key_of_port(port, ino as u64).unwrap_or(0)
 }
 
 /// Pin inode `ino` of the mount on `port` against reclaim (see MMAP_PINS).
@@ -8252,6 +8348,7 @@ fn handle_link(ms: &mut MountState, old_ptr: u64, new_ptr: u64) -> Message {
     // Hard links to directories are EPERM: a directory cycle has no safe
     // unwind, so only the filesystem's own "." / ".." may point at one.
     if mode & S_IFMT == S_IFDIR { return err_reply(-1); } // EPERM
+    if let Err(e) = check_not_frozen(ms, src_ino) { return err_reply(e); } // vfs_link
 
     let (parent_rel, name) = path_split(new_rel);
     if name.is_empty() { return err_reply(-17); }
@@ -8326,6 +8423,7 @@ fn handle_fchmod(ms: &mut MountState, file_id: u64, mode: u32, cred: &xattr::Cre
 /// file's mode; this mirrors what tmpfs already enforced in `apply_chown`
 /// (servers/vfs), so the two filesystems agree.
 fn chmod_inode(ms: &mut MountState, ino: u32, mode: u32, cred: &xattr::Cred) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     let addr = nat_lookup(ms, ino);
     let mode = {
         let iblk = ms.cache.read(ms.dev, addr as u64);
@@ -8408,6 +8506,7 @@ fn handle_fchown(ms: &mut MountState, file_id: u64, uid: u32, gid: u32,
 /// nat_update + maybe_flush shape as chmod_inode/handle_link.
 fn chown_inode(ms: &mut MountState, ino: u32, uid: u32, gid: u32,
                cred: &xattr::Cred) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     let addr = nat_lookup(ms, ino);
     {
         let iblk = ms.cache.read(ms.dev, addr as u64);
@@ -8583,6 +8682,9 @@ fn handle_rename(ms: &mut MountState, old_ptr: u64, new_ptr: u64, flags: u64) ->
     // directory itself, since its ".." is rewritten.
     if let Err(e) = may_delete_in(ms, old_parent_ino, ino) { return err_reply(e); }
     if let Err(e) = may_modify_dir(ms, new_parent_ino) { return err_reply(e); }
+    if is_dir && new_parent_ino != old_parent_ino && iflags_of(ms, ino) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+        return err_reply(-1);
+    }
     if is_dir && new_parent_ino != old_parent_ino
         && !may_access_ino(ms, ino, xattr::MAY_WRITE) {
         return err_reply(-13);
@@ -8682,6 +8784,7 @@ fn handle_ftruncate(ms: &mut MountState, file_id: u64, length: u64) -> Message {
     if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
     if !ms.open_files[slot].writable { return err_reply(-13); }
     let ino = ms.open_files[slot].inode;
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     kill_setid(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     let old_size = { let iblk = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(iblk) };
@@ -8715,25 +8818,337 @@ fn handle_ftruncate(ms: &mut MountState, file_id: u64, length: u64) -> Message {
     ok_reply()
 }
 
-/// `VFS_FALLOCATE(file_id, mode, offset, len)` — the VFS has already
-/// validated the range and rejected every mode but 0 and `FALLOC_FL_KEEP_SIZE`
-/// (punching holes is EOPNOTSUPP on this volume).
+/// `VFS_FALLOCATE(file_id, mode, offset, len)` — the VFS has already validated the range (no
+/// overflow, `len > 0`), the mode bits and the inode flags (immutable/append-only), and feeds this
+/// server chunks of at most 8 MiB so one request never holds the volume for long.
 ///
-/// Mode 0 grows `i_size` to `offset + len` exactly as a growing ftruncate does;
-/// KEEP_SIZE changes nothing. Neither reserves blocks — this F2FS allocates at
-/// write time only, so a later write can still meet ENOSPC — but the file-size
-/// contract posix_fallocate(3) callers rely on (musl does not emulate it) holds.
+/// * mode 0 / `KEEP_SIZE`: reserves the range for real. Every hole block of the range gets a
+///   zero-filled data block (ENOSPC when none is left, the blocks already placed stay, as Linux
+///   leaves them); mode 0 then moves EOF to `offset + len` if that is further.
+/// * `PUNCH_HOLE|KEEP_SIZE`: whole blocks of the range are freed (the slots become holes), the
+///   partial blocks at the edges are zeroed in place; the size is unchanged.
+/// * `ZERO_RANGE` [`|KEEP_SIZE`]: as punch (a hole reads as zeros; this volume keeps no
+///   preallocated-unwritten state), then without `KEEP_SIZE` EOF moves to the range end.
+/// * `COLLAPSE_RANGE` / `INSERT_RANGE`: EOPNOTSUPP.
+///
+/// Crash safety: the whole request is one `collect_all` cache transaction like `truncate_to`; the
+/// freed blocks, the cleared slots, the edge zeroes and the new size reach the device in the same
+/// checkpoint or none of them do. The kernel page cache follows from the round that completes:
+/// whole pages are invalidated (`invalidate_range`, ranged), edge pages are zeroed in place.
 fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, len: u64) -> Message {
+    const KEEP_SIZE: u64 = 0x01;
+    const PUNCH_HOLE: u64 = 0x02;
+    const ZERO_RANGE: u64 = 0x10;
     let slot = file_id as usize;
     if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
     if !ms.open_files[slot].writable { return err_reply(-9); } // EBADF, as Linux
-    if mode != 0 { return ok_reply(); } // KEEP_SIZE: size unchanged, nothing reserved
-    let end = offset.saturating_add(len);
+    {
+        // Linux vfs_fallocate: immutable accepts nothing, append-only only a pure extension.
+        let ia = nat_lookup(ms, ms.open_files[slot].inode);
+        let fl = if ia == 0 { 0 } else { r32(ms.cache.read(ms.dev, ia as u64), INO_FLAGS) };
+        if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !KEEP_SIZE != 0) { return err_reply(-1); } // EPERM
+    }
+    if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 { return err_reply(-95); }
+    if mode & PUNCH_HOLE != 0 && (mode & KEEP_SIZE == 0 || mode & ZERO_RANGE != 0) { return err_reply(-95); }
+    if len == 0 { return err_reply(-22); }
+    let end = match offset.checked_add(len) { Some(e) if e <= i64::MAX as u64 => e, _ => return err_reply(-27) };
+    let ino = ms.open_files[slot].inode;
+    let bs = BLOCK_SIZE as u64;
+    let key = page_cache_key(ms.port, ino);
+    data_changed(ms, ino);
+    let iblkaddr = nat_lookup(ms, ino);
+    if iblkaddr == 0 { return err_reply(-9); }
+    let old_size = { let iblk = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(iblk) };
+    let new_size = if mode & KEEP_SIZE == 0 { old_size.max(end) } else { old_size };
+
+    if mode & (PUNCH_HOLE | ZERO_RANGE) == 0 {
+        // Reservation: a zero-filled block for every hole of the range.
+        let mut iblk = read_block_copy(ms, iblkaddr);
+        let mut ok = true;
+        let mut new_size = new_size;
+        for idx in offset / bs..=(end - 1) / bs {
+            ms.cache.wctx = ino;
+            let phys = inode_logical_to_phys_for_write(ms, &mut iblk, ino, iblkaddr, idx);
+            ms.cache.wctx = 0;
+            if phys == 0 {
+                ok = false;
+                // ENOSPC: EOF only reaches the end of what was reserved, never below the old size.
+                if mode & KEEP_SIZE == 0 { new_size = old_size.max((idx * bs).max(offset).min(end)); }
+                break;
+            }
+        }
+        if new_size != old_size { w64(&mut iblk, INO_SIZE, new_size); }
+        inode_touch_mtime(&mut iblk);
+        ms.cache.write(ms.dev, iblkaddr as u64, &iblk);
+        nat_update(ms, ino, iblkaddr);
+        maybe_flush(ms);
+        if !ms.cache.poisoned() && new_size != old_size {
+            mm::pagecache::extend(key, old_size, new_size);
+            mm::pagecache::note_size(key, new_size);
+        }
+        return if ok { ok_reply() } else { err_reply(-28) }; // ENOSPC
+    }
+
+    // PUNCH_HOLE / ZERO_RANGE.
+    let first_full = (offset + bs - 1) / bs;
+    let last_full = end / bs; // exclusive
+    ms.cache.collect_all = true;
+    // Partial blocks at the edges: zero the bytes of the range, in place.
+    let mut edges: [(u64, u64); 2] = [(0, 0); 2];
+    let (hb, tb) = (offset / bs, end / bs);
+    if hb == tb {
+        edges[0] = (offset, end);
+    } else {
+        if offset % bs != 0 { edges[0] = (offset, (hb + 1) * bs); }
+        if end % bs != 0 { edges[1] = (tb * bs, end); }
+    }
+    for &(a, b) in edges.iter() {
+        if b <= a { continue; }
+        let phys = inode_logical_to_phys(ms, ino, a / bs);
+        if phys == 0 { continue; }
+        ms.cache.wctx = ino;
+        let dblk = ms.cache.get_mut(ms.dev, phys as u64);
+        for x in &mut dblk[(a % bs) as usize..(a % bs + (b - a)) as usize] { *x = 0; }
+        ms.cache.wctx = 0;
+    }
+    let iblkaddr = nat_lookup(ms, ino);
+    let mut iblk = read_block_copy(ms, iblkaddr);
+    if last_full > first_full {
+        let freed = free_block_range(ms, ino, &mut iblk, first_full, last_full);
+        inode_add_blocks(&mut iblk, -(freed as i64));
+    }
+    if new_size != old_size { w64(&mut iblk, INO_SIZE, new_size); }
+    inode_touch_mtime(&mut iblk);
+    ms.cache.write(ms.dev, iblkaddr as u64, &iblk);
+    nat_update(ms, ino, iblkaddr);
+    ms.cache.collect_all = false;
+    maybe_flush(ms);
+    if !ms.cache.poisoned() {
+        if last_full > first_full {
+            mm::pagecache::invalidate_range(key, first_full, last_full - 1);
+        }
+        let zeros = [0u8; BLOCK_SIZE];
+        for &(a, b) in edges.iter() {
+            let b = b.min(old_size);
+            if b <= a { continue; }
+            // The cached bytes of the edge pages (`wt_pin` skips pages not cached).
+            pc_write_through(ms.port, ino, a, zeros.as_ptr(), (b - a) as usize, old_size, old_size);
+        }
+        if new_size != old_size {
+            mm::pagecache::extend(key, old_size, new_size);
+            mm::pagecache::note_size(key, new_size);
+        }
+    }
+    ok_reply()
+}
+
+/// `FS_IOC_GETFLAGS` / `FS_IOC_SETFLAGS` (the immutable and append-only bits) and `FS_IOC_FIEMAP`
+/// on an open file; the VFS routes only these (and refuses the clone family itself).
+fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xattr::Cred) -> Message {
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+    const FS_IOC_FIEMAP: u64 = 0xc020_660b;
+    let slot = file_id as usize;
+    if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return err_reply(-9); }
     let ino = ms.open_files[slot].inode;
     let iblkaddr = nat_lookup(ms, ino);
-    let old_size = { let iblk = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(iblk) };
-    if end <= old_size { return ok_reply(); }
-    handle_ftruncate(ms, file_id, end)
+    if iblkaddr == 0 { return err_reply(-9); }
+    match cmd {
+        FS_IOC_GETFLAGS => {
+            let fl = r32(ms.cache.read(ms.dev, iblkaddr as u64), INO_FLAGS);
+            if !sched::uaccess::write_user::<u32>(arg as usize, fl) { return err_reply(-14); }
+            ok_reply()
+        }
+        FS_IOC_SETFLAGS => {
+            let want = match sched::uaccess::read_user::<u32>(arg as usize) { Some(v) => v, None => return err_reply(-14) };
+            if ms.read_only { return err_reply(-30); } // EROFS
+            let (owner, cur) = {
+                let b = ms.cache.read(ms.dev, iblkaddr as u64);
+                (inode_uid(b), r32(b, INO_FLAGS))
+            };
+            if !cred.host_root && cred.euid != owner { return err_reply(-1); }
+            // Setting or clearing the immutable/append-only bits needs CAP_LINUX_IMMUTABLE.
+            if (want ^ cur) & 0x30 != 0 && !cred.host_root { return err_reply(-1); }
+            // Only immutable / append-only are settable here; any other change is not supported.
+            if (want ^ cur) & !0x30 != 0 { return err_reply(-95); } // EOPNOTSUPP
+            let new = (cur & !0x30) | (want & 0x30);
+            if new != cur {
+                let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+                w32(b, INO_FLAGS, new);
+                inode_set_ctime(b, sched::clock_ts());
+                nat_update(ms, ino, iblkaddr);
+                maybe_flush(ms);
+            }
+            ok_reply()
+        }
+        FS_IOC_FIEMAP => fiemap(ms, ino, arg as usize),
+        _ => err_reply(-25), // ENOTTY
+    }
+}
+
+/// One slot of the file's block map with the number of logical blocks (from `idx`) over which
+/// the answer is the same when the slot is absent: a missing node block skips its whole range
+/// (1018 / 1018^2 blocks), so walking a sparse terabyte costs a handful of node lookups.
+/// Returns the raw slot (`NEW_ADDR` kept) and the span; a present slot has span 1.
+fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
+    let iblkaddr = nat_lookup(ms, ino);
+    let iblk = ms.cache.read(ms.dev, iblkaddr as u64);
+    let iblk = unsafe { &*(iblk as *const [u8; BLOCK_SIZE]) }; // detach lifetime
+    let d = inode_max_direct(iblk) as u64;
+    if idx < d { return (inode_get_blkaddr(iblk, idx as usize), 1); }
+    let apd = ADDRS_PER_BLOCK as u64;
+    let bpi = apd * apd;
+    let bpd = apd * bpi;
+    let mut rem = idx - d;
+    fn slot(ms: &mut MountState, nid: u32, i: u64) -> u32 {
+        let a = nat_lookup(ms, nid);
+        if a == 0 { return 0; }
+        dnode_get_blkaddr(ms.cache.read(ms.dev, a as u64), i as usize)
+    }
+    if rem < 2 * apd {
+        let nid = inode_get_nid(iblk, (rem / apd) as usize);
+        let off = rem % apd;
+        return if nid == 0 { (0, apd - off) } else { (slot(ms, nid, off), 1) };
+    }
+    rem -= 2 * apd;
+    for seg in 0..2usize {
+        if rem < bpi {
+            let nid = inode_get_nid(iblk, 2 + seg);
+            if nid == 0 { return (0, bpi - rem); }
+            let dnid = slot(ms, nid, rem / apd);
+            let off = rem % apd;
+            return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
+        }
+        rem -= bpi;
+    }
+    if rem < bpd {
+        let nid = inode_get_nid(iblk, 4);
+        if nid == 0 { return (0, bpd - rem); }
+        let ind = slot(ms, nid, rem / bpi);
+        let r2 = rem % bpi;
+        if ind == 0 { return (0, bpi - r2); }
+        let dnid = slot(ms, ind, r2 / apd);
+        let off = r2 % apd;
+        return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
+    }
+    (0, u64::MAX / 2)
+}
+
+fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
+    let a = nat_lookup(ms, ino);
+    a != 0 && ms.cache.read(ms.dev, a as u64)[INO_INLINE] & F2FS_INLINE_DATA != 0
+}
+
+/// `FS_IOC_FIEMAP`: the extents of `[start, start+length)`, adjacent blocks with consecutive
+/// physical addresses coalesced; the extent reaching EOF carries `FIEMAP_EXTENT_LAST`. Never more
+/// than `fm_extent_count` extents are written (and `fm_mapped_extents` never exceeds it); with
+/// count 0 only the number of extents is returned. A preallocated (`NEW_ADDR`) run is
+/// `UNWRITTEN` with physical 0; an inline-data file is one `DATA_INLINE|LAST` extent.
+/// EBADR for unknown `fm_flags`, EINVAL for `fm_length == 0`; `FIEMAP_FLAG_SYNC` flushes first.
+fn fiemap(ms: &mut MountState, ino: u32, arg: usize) -> Message {
+    const FIEMAP_EXTENT_LAST: u32 = 1;
+    const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
+    const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
+    const FLAG_SYNC: u32 = 1;
+    const FLAGS_ALL: u32 = 0x7; // SYNC | XATTR | CACHE
+    let hdr = match sched::uaccess::read_user::<[u64; 2]>(arg) { Some(v) => v, None => return err_reply(-14) };
+    let (start, length) = (hdr[0], hdr[1]);
+    // struct fiemap { u64 start, length; u32 flags, mapped_extents, extent_count, pad; extents[] }
+    let h2 = match sched::uaccess::read_user::<[u32; 4]>(arg + 16) { Some(v) => v, None => return err_reply(-14) };
+    let (fm_flags, extent_count) = (h2[0], h2[2] as usize);
+    if length == 0 { return err_reply(-22); }
+    if fm_flags & !FLAGS_ALL != 0 {
+        // Linux hands the supported subset back before failing.
+        let _ = sched::uaccess::write_user::<u32>(arg + 16, fm_flags & FLAGS_ALL);
+        return err_reply(-53); // EBADR
+    }
+    if fm_flags & FLAG_SYNC != 0 { let _ = handle_fsync(ms); }
+    let write_mapped = |n: u32| sched::uaccess::write_user::<u32>(arg + 20, n);
+    if fm_flags & 2 != 0 { // FIEMAP_FLAG_XATTR: no xattr extents are reported
+        return if write_mapped(0) { ok_reply() } else { err_reply(-14) };
+    }
+    let iblkaddr = nat_lookup(ms, ino);
+    if iblkaddr == 0 { return err_reply(-9); }
+    let size = inode_size(ms.cache.read(ms.dev, iblkaddr as u64));
+    let bs = BLOCK_SIZE as u64;
+    let put = |n: usize, logical: u64, phys: u64, len: u64, fl: u32| -> bool {
+        let at = arg + 32 + n * 56;
+        sched::uaccess::write_user::<[u64; 3]>(at, [logical, phys, len])
+            && sched::uaccess::write_user::<[u32; 8]>(at + 24, [0, 0, 0, 0, fl, 0, 0, 0])
+    };
+    if start >= size { return if write_mapped(0) { ok_reply() } else { err_reply(-14) }; }
+    if inode_is_inline_data(ms, ino) {
+        if extent_count > 0 && !put(0, 0, 0, size, FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_LAST) { return err_reply(-14); }
+        return if write_mapped(1) { ok_reply() } else { err_reply(-14) };
+    }
+    let end = size.min(start.saturating_add(length));
+    let mut idx = start / bs;
+    let last = (end + bs - 1) / bs; // exclusive
+    let mut mapped = 0u32;
+    // (logical block, physical block or NEW_ADDR, blocks)
+    let mut cur: Option<(u64, u32, u64)> = None;
+    let mut budget = 1u64 << 20;
+    // Emit `e`; false = stop (count reached) or user fault (`fault`).
+    let mut fault = false;
+    let mut emit = |e: (u64, u32, u64), mapped: &mut u32, fault: &mut bool| -> bool {
+        let logical = e.0 * bs;
+        let len = (e.2 * bs).min(size.saturating_sub(logical));
+        if extent_count > 0 {
+            if *mapped as usize >= extent_count { return false; }
+            let mut fl = if logical + len >= size { FIEMAP_EXTENT_LAST } else { 0 };
+            let phys = if e.1 == NEW_ADDR { fl |= FIEMAP_EXTENT_UNWRITTEN; 0 } else { e.1 as u64 * bs };
+            if !put(*mapped as usize, logical, phys, len, fl) { *fault = true; return false; }
+        }
+        *mapped += 1;
+        extent_count == 0 || (*mapped as usize) < extent_count
+    };
+    let mut stopped = false;
+    while idx < last && budget > 0 {
+        let (raw, span) = slot_span(ms, ino, idx);
+        if raw == 0 {
+            if let Some(c) = cur.take() { if !emit(c, &mut mapped, &mut fault) { stopped = true; break; } }
+            idx += span.min(last - idx);
+            continue;
+        }
+        budget -= 1;
+        let joined = match &mut cur {
+            Some(c) if c.0 + c.2 == idx && ((raw == NEW_ADDR && c.1 == NEW_ADDR)
+                || (raw != NEW_ADDR && c.1 != NEW_ADDR && c.1 as u64 + c.2 == raw as u64)) => { c.2 += 1; true }
+            _ => false,
+        };
+        if !joined {
+            if let Some(c) = cur.take() { if !emit(c, &mut mapped, &mut fault) { stopped = true; break; } }
+            cur = Some((idx, raw, 1));
+        }
+        idx += 1;
+    }
+    if !stopped { if let Some(c) = cur.take() { let _ = emit(c, &mut mapped, &mut fault); } }
+    if fault { return err_reply(-14); }
+    if !write_mapped(mapped) { return err_reply(-14); }
+    ok_reply()
+}
+
+/// `SEEK_DATA` (3) / `SEEK_HOLE` (4) of file `ino` from `offset`: a hole is a block with no
+/// address; EOF is the implicit hole. ENXIO at or past EOF, and for SEEK_DATA with only hole left.
+/// A preallocated (`NEW_ADDR`) block counts as data; an inline-data file is data throughout.
+/// Absent node ranges are skipped whole (`slot_span`), so a sparse terabyte answers at once.
+fn seek_data_hole(ms: &mut MountState, ino: u32, offset: u64, whence: u64) -> Result<u64, i64> {
+    let iblkaddr = nat_lookup(ms, ino);
+    if iblkaddr == 0 { return Err(-9); }
+    let size = inode_size(ms.cache.read(ms.dev, iblkaddr as u64));
+    if (offset as i64) < 0 || offset >= size { return Err(-6); }
+    let bs = BLOCK_SIZE as u64;
+    let want_data = whence == 3;
+    if inode_is_inline_data(ms, ino) { return if want_data { Ok(offset) } else { Ok(size) }; }
+    let last = (size + bs - 1) / bs;
+    let mut idx = offset / bs;
+    while idx < last {
+        let (raw, span) = slot_span(ms, ino, idx);
+        let has = raw != 0;
+        if has == want_data { return Ok((idx * bs).max(offset)); }
+        idx += if has { 1 } else { span };
+    }
+    if want_data { Err(-6) } else { Ok(size) }
 }
 
 /// statfs — report this volume's real geometry from the superblock and the
@@ -9072,6 +9487,7 @@ fn xattr_list(ms: &mut MountState, ino: u32, list_ptr: u64, size: u64, host_root
 
 fn xattr_set(ms: &mut MountState, ino: u32, name_ptr: u64, val_ptr: u64, size: u64,
              flags: u64, cred: &xattr::Cred) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     let mut namebuf = [0u8; xattr::XATTR_NAME_MAX + 1];
     let nlen = match unsafe { load_xattr_name(name_ptr, &mut namebuf) } {
         Ok(n) => n,
@@ -9167,6 +9583,7 @@ fn xattr_set(ms: &mut MountState, ino: u32, name_ptr: u64, val_ptr: u64, size: u
 }
 
 fn xattr_remove(ms: &mut MountState, ino: u32, name_ptr: u64, cred: &xattr::Cred) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     let mut namebuf = [0u8; xattr::XATTR_NAME_MAX + 1];
     let nlen = match unsafe { load_xattr_name(name_ptr, &mut namebuf) } {
         Ok(n) => n,
@@ -9271,6 +9688,7 @@ fn store_inherited_acls(ms: &mut MountState, ino: u32, parent_ino: u32, c: &xatt
 /// root (EPERM); "now" needs ownership, root, or write permission (EACCES).
 fn utimens_inode(ms: &mut MountState, ino: u32, at: (i64, i64), mt: (i64, i64), explicit: bool,
                  cred: &xattr::Cred) -> Message {
+    if let Err(e) = check_not_frozen(ms, ino) { return err_reply(e); }
     let (meta, xnid) = load_meta_xnid(ms, ino);
     if cred.euid != meta.uid && !cred.cap_inode(xattr::CAP_FOWNER, meta.uid, meta.gid) {
         if explicit { return err_reply(-1); } // EPERM
@@ -9364,6 +9782,15 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
                         None => return err_reply(-5),
                     }
                 }
+                3 | 4 => {
+                    let r = with_mount(port, |ms| {
+                        act_code(VFS_LSEEK);
+                        if slot >= ms.open_files.len() || !ms.open_files[slot].in_use { return Err(-9); }
+                        let ino = ms.open_files[slot].inode;
+                        seek_data_hole(ms, ino, offset, whence)
+                    });
+                    match r { Some(Ok(p)) => p, Some(Err(e)) => return err_reply(e as i32), None => return err_reply(-5) }
+                }
                 _ => return err_reply(-22),
             };
             if g.ino() == 0 { return err_reply(-9); }
@@ -9451,7 +9878,7 @@ fn dispatch_locked(msg: &Message, caller_pid: u32, port: u32) -> Option<Message>
 fn fd_request_ino(ms: &MountState, msg: &Message) -> u32 {
     match msg.tag {
         VFS_WRITE | VFS_FTRUNCATE | VFS_FALLOCATE | VFS_FCHMOD | VFS_FCHOWN | VFS_FSETXATTR
-        | VFS_FREMOVEXATTR | VFS_FUTIMENS => {
+        | VFS_FREMOVEXATTR | VFS_FUTIMENS | VFS_IOCTL => {
             let slot = arg(msg, 0) as usize;
             if slot < ms.open_files.len() && ms.open_files[slot].in_use { ms.open_files[slot].inode } else { 0 }
         }
@@ -9504,6 +9931,7 @@ fn dispatch_msg(ms: &mut MountState, msg: &Message, caller_pid: u32) -> Message 
         VFS_FSYNC      => handle_fsync(ms),
         VFS_CHOWN      => handle_chown(ms, arg(msg,0), arg(msg,1) as u32, arg(msg,2) as u32, true, &cred),
         VFS_LCHOWN     => handle_chown(ms, arg(msg,0), arg(msg,1) as u32, arg(msg,2) as u32, false, &cred),
+        VFS_IOCTL      => handle_ioctl(ms, arg(msg,0), arg(msg,1), arg(msg,2), &cred),
         VFS_FCHOWN     => handle_fchown(ms, arg(msg,0), arg(msg,1) as u32, arg(msg,2) as u32, &cred),
 
         // Extended attributes. Path forms carry (path, name, value, size, flags);
@@ -9939,6 +10367,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let device_str = virtio_blk::dev_path(dev_idx);
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
+    if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
 
     Some(port)
 }
@@ -9967,6 +10396,29 @@ pub fn pread_by_port(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64
         Ok((ms.open_files[idx].inode, pos))
     };
     read_unlocked(port, dst, len, &resolve, None)
+}
+
+/// `fscore::fast` backend: the direct calls below, unchanged, behind the shared trait.
+struct F2fsFast;
+static F2FS_FAST: F2fsFast = F2fsFast;
+
+impl fscore::fast::FastFs for F2fsFast {
+    fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, _pid: u32) -> Option<isize> {
+        Some(pread_fd(port, file_id, dst, len, pos))
+    }
+    fn pwrite(&self, port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool, pid: u32) -> Option<isize> {
+        Some(pwrite_fd(port, file_id, src, len, pos, append, pid))
+    }
+    fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> { inode_by_port(port, file_id).map(|i| i as u64) }
+    fn fault_page(&self, port: u32, ino: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_ino_by_port(port, ino as u32, dst, len, pos)
+    }
+    fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+        pread_by_port(port, file_id, dst, len, pos)
+    }
+    fn close(&self, port: u32, file_id: u64) { close_by_port(port, file_id) }
+    fn pin(&self, port: u32, ino: u64) { pin_inode(port, ino as u32) }
+    fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -10053,6 +10505,9 @@ pub fn unmount(mount_point: &str) -> bool {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // The backend is detached with the mount: a mapping's later unpin would never reach
+            // us, so release its pins now.
+            MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
             ro_overlay_clear(ms.dev);
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
