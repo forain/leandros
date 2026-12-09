@@ -6409,6 +6409,12 @@ static CUR_SYSCALL: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(Atom
 /// Syscall number `cpu` is servicing (`NO_SYSCALL` outside one). For lockwatch.
 pub fn syscall_on_cpu(cpu: usize) -> u32 { CUR_SYSCALL[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 /// PID running on `cpu` (0 = idle / in scheduler). For lockwatch.
+/// True when task `pid` is currently running on a CPU other than the caller's.
+pub(crate) fn pid_running_elsewhere(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    let me = unsafe { cpu_id() } as usize;
+    (0..MAX_CPUS).any(|c| c != me && CURRENT_PID[c].load(Ordering::Relaxed) == pid)
+}
 pub(crate) fn pid_on_cpu(cpu: usize) -> u32 { CURRENT_PID[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 
 /// Per-pid last syscall, `(pid << 32) | (nr << 1) | in_syscall`, indexed by

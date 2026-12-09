@@ -529,6 +529,12 @@ fn make_vfs_msg(tag: u64, args: &[u64]) -> Message {
 }
 
 /// Extract the i64 return value from a VFS reply (first 8 bytes of data).
+fn vfs_reply_word1(reply: &Message) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&reply.data[8..16]);
+    u64::from_le_bytes(bytes)
+}
+
 fn vfs_reply_val(reply: &Message) -> isize {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&reply.data[0..8]);
@@ -11266,11 +11272,18 @@ fn fstatat_into(
     let stat_tag = if flags & AT_SYMLINK_NOFOLLOW != 0 { vfs::VFS_LSTAT } else { vfs::VFS_STAT };
     let smsg = make_vfs_msg(stat_tag, &[path_ptr as u64, statbuf_ptr as u64]);
     let t0 = if trace { monotonic_ns() } else { 0 };
-    let sr = vfs_reply_val(&vfs::handle(&smsg, pid));
+    let sreply = vfs::handle(&smsg, pid);
+    let sr = vfs_reply_val(&sreply);
     let t1 = if trace { monotonic_ns() } else { 0 };
     if sr >= 0 {
         if trace { sc_stat_path_trace(path.bytes(), sr, t1 - t0, 0, 0); }
         return 0;
+    }
+
+    // A mount port's definitive refusal (flagged in data[8] by the VFS) is the answer: no re-walks.
+    if matches!(sr, -2 | -20 | -13) && vfs_reply_word1(&sreply) == 1 {
+        if trace { sc_stat_path_trace(path.bytes(), sr, t1 - t0, 0, 0); }
+        return sr;
     }
 
     // Fallbacks below only run when VFS_STAT could not describe the path.

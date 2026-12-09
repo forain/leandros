@@ -57,6 +57,10 @@ pub struct IoMutex<T> {
     wait_ns: AtomicU64,
     wait_max_ns: AtomicU64,
     hold_max_ns: AtomicU64,
+    /// Threads in the adaptive-spin phase of `lock`, and consecutive releases that left the lock
+    /// free for them instead of handing it to a sleeper (starvation bound `MAX_STEALS`).
+    spinners: AtomicU32,
+    steals: AtomicU32,
     /// Since the last `take_window` (periodic summary).
     win_acquires: AtomicU64,
     win_waits: AtomicU64,
@@ -98,6 +102,12 @@ static SUPPRESSED_HOLD: AtomicU32 = AtomicU32::new(0);
 
 /// How long a caller that cannot sleep spins for the lock before giving up.
 pub const NOSLEEP_LOCK_TIMEOUT_NS: u64 = 20_000_000_000;
+/// Adaptive spinning: a sleepable waiter spins this long while the owner runs on another CPU
+/// before it queues and sleeps.
+pub const SPIN_NS: u64 = 4_000;
+/// After this many consecutive releases that favoured a spinner over the queued sleepers, the
+/// next release hands the lock to the head sleeper (bounded unfairness).
+pub const MAX_STEALS: u32 = 8;
 
 impl<T> IoMutex<T> {
     /// `_id` is kept for source compatibility with the lockwatch-tracked
@@ -113,6 +123,8 @@ impl<T> IoMutex<T> {
             wait_ns: AtomicU64::new(0),
             wait_max_ns: AtomicU64::new(0),
             hold_max_ns: AtomicU64::new(0),
+            spinners: AtomicU32::new(0),
+            steals: AtomicU32::new(0),
             win_acquires: AtomicU64::new(0),
             win_waits: AtomicU64::new(0),
             win_wait_ns: AtomicU64::new(0),
@@ -137,7 +149,7 @@ impl<T> IoMutex<T> {
     #[track_caller]
     fn lock_inner(&self) -> Option<IoGuard<'_, T>> {
         let mut waited = 0u64;
-        if !self.raw.try_lock() {
+        if !self.raw.try_lock() && !self.spin_acquire() {
             let t0 = crate::monotonic_ns();
             // Queued even when the caller cannot sleep (a polling `lock()` is starved by the
             // hand-off to queued sleepers). A spinner is a RUNNING CPU: let it overtake sleeping
@@ -168,6 +180,31 @@ impl<T> IoMutex<T> {
         self.hold_since.store(crate::monotonic_ns(), Ordering::Relaxed);
         self.holder_pid.store(crate::current_pid(), Ordering::Relaxed);
         Some(IoGuard { m: self, waited })
+    }
+
+    /// Adaptive spin (sleepable callers only): while the owner is running on another CPU, poll for
+    /// up to `SPIN_NS`; a release then leaves the lock free for us (`unlock_steal`) rather than
+    /// waking a sleeper. True = lock taken. Preemption is off while spinning so a preempted spinner
+    /// cannot leave the lock idle.
+    fn spin_acquire(&self) -> bool {
+        if !crate::irqctx::might_sleep_lenient() { return false; }
+        let o = self.raw.owner_raw();
+        if o == 0 || !crate::pid_running_elsewhere(o - 1) { return false; }
+        crate::preempt_disable();
+        self.spinners.fetch_add(1, Ordering::AcqRel);
+        let t0 = crate::monotonic_ns();
+        let mut got = false;
+        loop {
+            let o = self.raw.owner_raw();
+            if o == 0 {
+                if self.raw.try_lock() { got = true; break; }
+            } else if !crate::pid_running_elsewhere(o - 1) { break; }
+            if crate::monotonic_ns().saturating_sub(t0) >= SPIN_NS { break; }
+            core::hint::spin_loop();
+        }
+        self.spinners.fetch_sub(1, Ordering::AcqRel);
+        crate::preempt_enable();
+        got
     }
 
     /// Take the lock only if it is free right now (any context).
@@ -267,7 +304,9 @@ impl<'a, T> Drop for IoGuard<'a, T> {
         m.hold_max_ns.fetch_max(held, Ordering::Relaxed);
         m.win_hold_ns.fetch_add(held, Ordering::Relaxed);
         m.win_hold_max_ns.fetch_max(held, Ordering::Relaxed);
-        m.raw.unlock();
+        let steal = m.spinners.load(Ordering::Acquire) != 0 && m.steals.load(Ordering::Relaxed) < MAX_STEALS;
+        if steal { m.steals.fetch_add(1, Ordering::Relaxed); } else { m.steals.store(0, Ordering::Relaxed); }
+        m.raw.unlock_steal(steal);
         // Reports go out with the lock released (see the module comment).
         if held >= LONG_HOLD_NS {
             if let Some(sup) = rate_ok(&LAST_HOLD_REPORT_NS, &SUPPRESSED_HOLD, now) {

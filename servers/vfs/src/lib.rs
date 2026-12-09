@@ -19061,7 +19061,12 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     let mut src = DevSrc::Path;
-    let r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    let mut r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
+    // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
+    if let DevSrc::Port(_) = src {
+        if matches!(reply_val(&r), -2 | -20 | -13) { r.data[8..16].copy_from_slice(&1u64.to_le_bytes()); }
+    }
     // The single st_dev fill: from the registry entry of the mount server that answered, or
     // (VFS-served paths) of the tmpfs root / superblock / pseudo filesystem the path lies in.
     if reply_val(&r) == 0 {

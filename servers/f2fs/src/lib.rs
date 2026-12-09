@@ -1949,6 +1949,34 @@ fn report_long_hold(now: u64, held: u64, code: u64, loc: usize, io_ns: &[u64; IO
 /// `lock_mounts`.
 static PENDING_CLOSE: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::vec::Vec::new());
 
+/// Lane fsquick: `VFS_CLOSE` of an open slot while no orphan (an inode unlinked or renamed over
+/// while open) can exist is pure bookkeeping, so it is queued here without taking F2FS_MOUNTS and
+/// applied (`handle_close`, full semantics) by the next `lock_mounts`, before any request runs.
+/// `ORPHAN_HINT` = some mount's `orphans` may be non-empty (set under the lock where one is pushed,
+/// cleared under the lock when all are empty): while set, closes take the locked path.
+static ORPHAN_HINT: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::vec::Vec::new());
+static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+const PENDING_CLOSE_FD_MAX: u32 = 64;
+
+fn apply_pending_fd_closes(g: &mut MountsGuard) {
+    if PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) != 0 {
+        let pending = core::mem::take(&mut *PENDING_CLOSE_FD.lock());
+        PENDING_CLOSE_FD_N.store(0, atomic::Ordering::Release);
+        for (port, slot) in pending {
+            for m in g.iter_mut() {
+                if let Some(ref mut ms) = m {
+                    if ms.port == port { let _ = handle_close(ms, slot); }
+                }
+            }
+        }
+    }
+    if ORPHAN_HINT.load(atomic::Ordering::Acquire)
+        && g.iter().all(|m| m.as_ref().map_or(true, |ms| ms.orphans.is_empty())) {
+        ORPHAN_HINT.store(false, atomic::Ordering::Release);
+    }
+}
+
 /// Take the mount-table lock (sleeping) and apply deferred closes.
 #[track_caller]
 fn lock_mounts() -> MountsGuard {
@@ -1956,6 +1984,7 @@ fn lock_mounts() -> MountsGuard {
     let mut g = MountsGuard::new(F2FS_MOUNTS.lock());
     act_set(ACT_LOCKED, loc);
     apply_pending_closes(&mut g);
+    apply_pending_fd_closes(&mut g);
     g
 }
 
@@ -8113,7 +8142,7 @@ fn handle_unlink(ms: &mut MountState, path_ptr: u64) -> Message {
         nat_update(ms, ino, iblkaddr);
         // Its cached pages serve the open descriptors until the last close.
         mm::pagecache::set_orphan(page_cache_key(ms.port, ino));
-        if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+        if !ms.orphans.contains(&ino) { ORPHAN_HINT.store(true, atomic::Ordering::Release); ms.orphans.push(ino); }
     } else {
         // Last link, not open: reclaim for real. Data blocks and the whole
         // node tree first, then the inode block itself.
@@ -8888,7 +8917,7 @@ fn handle_rmdir(ms: &mut MountState, path_ptr: u64) -> Message {
         // reclaims it.
         let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
         w32(b, INO_LINKS, 0);
-        if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+        if !ms.orphans.contains(&ino) { ORPHAN_HINT.store(true, atomic::Ordering::Release); ms.orphans.push(ino); }
     }
     open_paths_deleted(ms, path_bytes);
     // Commit point (deferred, crash-consistent) — see namespace_changed.
@@ -8984,7 +9013,7 @@ fn handle_rename(ms: &mut MountState, old_ptr: u64, new_ptr: u64, flags: u64) ->
                 w32(iblk, INO_LINKS, 0);
                 nat_update(ms, dst_ino, dst_iblkaddr);
                 mm::pagecache::set_orphan(page_cache_key(ms.port, dst_ino));
-                if !ms.orphans.contains(&dst_ino) { ms.orphans.push(dst_ino); }
+                if !ms.orphans.contains(&dst_ino) { ORPHAN_HINT.store(true, atomic::Ordering::Release); ms.orphans.push(dst_ino); }
             } else {
                 free_inode_data_and_nodes(ms, dst_ino);
                 free_block(ms, dst_iblkaddr);
@@ -10008,6 +10037,23 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
                 pc_atime(port, ino);
             }
             return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
+        }
+        VFS_CLOSE => {
+            // Clean close without the mount lock (see ORPHAN_HINT). The swap makes exactly one
+            // closer of a slot win; the slot id stays allocated until the queued close is applied,
+            // and every locked request drains the queue first.
+            if !ORPHAN_HINT.load(atomic::Ordering::Acquire)
+                && PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) < PENDING_CLOSE_FD_MAX {
+                let slot = arg(msg, 0) as usize;
+                if let Some(s) = slot_fast(port, slot) {
+                    if s.ino.swap(0, atomic::Ordering::AcqRel) != 0 {
+                        let mut q = PENDING_CLOSE_FD.lock();
+                        q.push((port, slot as u64));
+                        PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
+                        return ok_reply();
+                    }
+                }
+            }
         }
         VFS_SETDIRECT => {
             // fcntl(F_SETFL) set or cleared O_DIRECT on an open file.

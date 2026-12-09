@@ -623,6 +623,35 @@ impl KRawMutex {
         if pid != 0 { crate::kwake(pid); }
     }
 
+    /// [`Self::unlock`] that, when `allow_steal` and sleepers are queued, frees the mutex WITHOUT
+    /// handing it to the head sleeper: a spinning arrival (adaptive spinning, `IoMutex`) may take it
+    /// on a running CPU instead of paying a wake + context switch while the lock sits idle. The
+    /// queue stays intact; whoever takes the lock next unlocks again and wakes the head. The caller
+    /// guarantees at least one spinner that will `try_lock` or queue after this call.
+    pub fn unlock_steal(&self, allow_steal: bool) {
+        let f = self.lock.lock_irqsave();
+        let prev = unsafe { *self.owner.get() };
+        if prev != 0 { klock_dec(prev - 1); }
+        if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } {
+            unsafe { *self.owner.get() = 0; *self.handoff.get() = core::ptr::null_mut(); }
+            self.lock.unlock_irqrestore(f);
+            return;
+        }
+        let w = unsafe { (*self.waiters.get()).pop_front() };
+        let pid = match w {
+            Some(n) => unsafe {
+                *self.owner.get() = (*n).pid + 1;
+                let spin = (*n).spin;
+                (*n).granted = true;
+                *self.handoff.get() = if spin { core::ptr::null_mut() } else { n };
+                if spin { 0 } else { (*n).pid }
+            },
+            None => { unsafe { *self.owner.get() = 0; *self.handoff.get() = core::ptr::null_mut(); } 0 }
+        };
+        self.lock.unlock_irqrestore(f);
+        if pid != 0 { crate::kwake(pid); }
+    }
+
     /// Lock, queueing as `class` says (see [`LockClass`]), giving up at the
     /// absolute deadline. Unlike [`Self::lock_deadline`], a caller that may
     /// not sleep is queued as well: it spins on its own queue entry (opening
