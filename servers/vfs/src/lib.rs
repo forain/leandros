@@ -2877,7 +2877,18 @@ fn tmpfs_flags_of(path: &[u8]) -> u8 {
 /// tmpfs roots take the flag. (tmpfs holds no device nodes, so nodev is
 /// recorded and reported but has nothing more to refuse.)
 pub fn path_on_noexec_mount(path: &[u8]) -> bool {
-    tmpfs_path(path).is_some() && tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0
+    if tmpfs_path(path).is_some() && tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0 { return true; }
+    let n = NOEXEC_MOUNTS.lock();
+    n.iter().any(|p| path.starts_with(p.as_bytes()) && (path.len() == p.len() || path[p.len()] == b'/'))
+}
+
+/// Mount points (FUSE) mounted MS_NOEXEC in the host namespace.
+static NOEXEC_MOUNTS: spin::Mutex<Vec<alloc::string::String>> = spin::Mutex::new(Vec::new());
+/// Record / clear MS_NOEXEC for the mount at exactly `prefix` (the mount(2) / umount(2) of a FUSE mount).
+pub fn set_mount_noexec(prefix: &str, on: bool) {
+    let mut n = NOEXEC_MOUNTS.lock();
+    n.retain(|p| p != prefix);
+    if on { n.push(alloc::string::String::from(prefix)); }
 }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,

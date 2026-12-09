@@ -103,6 +103,16 @@ pub trait FileOps {
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.
     fn fallocate_fh(&self, ino: Ino, _fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> { self.fallocate(ino, mode, off, len) }
+    /// `O_APPEND` write: EOF is read and the data written as one step the filesystem serialises itself
+    /// (never a spin lock across a remote call). Returns (bytes written, offset written at).
+    /// Default `EOPNOTSUPP`: the generic layer then reads the size and calls `write_file`.
+    fn write_append(&self, _ino: Ino, _fh: Fh, _src: *const u8, _len: usize, _cx: &Cx) -> R<(usize, u64)> { Err(EOPNOTSUPP) }
+    /// `SEEK_DATA` (`whence` 3) / `SEEK_HOLE` (4) through an open handle, `size` = the file size.
+    /// Default: the whole file is data (DATA = `off`, HOLE = `size`; `off >= size` = ENXIO).
+    fn seek_data_hole(&self, _ino: Ino, _fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
+        if off >= size { return Err(ENXIO); }
+        Ok(if whence == 3 { off } else { size })
+    }
     fn write_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Cached read into user-or-kernel memory `dst` (TRANSITIONAL until the filemap lane owns the
     /// page cache: the filesystem fills `dst` itself through its own cache). Returns bytes read.

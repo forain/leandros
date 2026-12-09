@@ -187,10 +187,14 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &ops:
 /// Park until the daemon answers `unique`. `Ok(body)` or `Err(-errno)`.
 pub(crate) fn wait(ci: usize, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_g(ci, None, unique, c) }
 
-pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> {
+pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_dl(ci, gen, unique, c, 0) }
+
+/// `wait_g` with a deadline (monotonic ns; 0 = none): the request is interrupted and `-ETIMEDOUT` returned.
+pub(crate) fn wait_dl(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr, deadline: u64) -> Result<Vec<u8>, i32> {
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r; }
-        if sched::has_deliverable_signal() {
+        let late = deadline != 0 && sched::monotonic_ns() >= deadline;
+        if late || sched::has_deliverable_signal() {
             {
                 let mut g = CONNS.lock();
                 if let Some(cn) = conn_g(&mut g, ci, gen) {
@@ -199,12 +203,26 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> R
                 }
             }
             post_g(ci, gen, INTERRUPT, 0, c, &[&unique.to_le_bytes()]);
-            return Err(-4);
+            return Err(if late { -110 } else { -4 });
         }
-        sched::block_on_poll_prepare_until(sched::monotonic_ns() + 2_000_000);
+        let mut until = sched::monotonic_ns() + 2_000_000;
+        if deadline != 0 { until = until.min(deadline); }
+        sched::block_on_poll_prepare_until(until);
         if let Some(r) = take_reply(ci, gen, unique) { sched::block_on_poll_cancel(); return r; }
         sched::block_on_poll_commit();
     }
+}
+
+/// A `NOTIFY_REPLY` request answering the server's RETRIEVE `notify_unique` (no reply expected).
+pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u64, parts: &[&[u8]]) {
+    {
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_g(&mut g, ci, gen) else { return };
+        if cn.dead { return; }
+        cn.pending.push_back(build(proto::NOTIFY_REPLY, unique, nodeid, &ops::Cr { uid: 0, gid: 0, pid: 0 }, parts));
+        cn.seq += 1;
+    }
+    sched::wake_poll();
 }
 
 /// Send a request and park until the daemon answers. `Ok(body)` or `Err(-errno)`.
@@ -412,6 +430,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
         fsx.bind(Arc::downgrade(&sv));
+        fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
         let mut g = CONNS.lock();
         if let Some(cn) = conn_mut(&mut g, ci) { cn.serve = Some(sv); cn.fsx = Some(fsx); }

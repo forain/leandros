@@ -8,7 +8,8 @@
 #![no_main]
 
 use leandros_libc::*;
-use leandros_libc::syscall::{syscall2, syscall4};
+use leandros_libc::syscall::{syscall1, syscall2, syscall4};
+mod phase4;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -188,6 +189,7 @@ unsafe fn slurp(path: &[u8], buf: &mut [u8]) -> isize {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
+    if let Some(c) = phase4::exec_child_main(argc, argv) { return c; }
     if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(false); bench(true); return 0; } }
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     verdict(b"open_dev_fuse", fd >= 0);
@@ -288,6 +290,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     verdict(b"umount_gone", stat_mode_size(b"/tmp/fusemnt/hello\0").is_none());
     phase2();
     phase3();
+    phase4::phase4();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

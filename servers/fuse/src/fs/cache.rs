@@ -1,0 +1,370 @@
+//! FUSE data path on `fscore::filemap`: page-cache reads (readahead), write-through or writeback-cache
+//! writes, open-flag policy (KEEP_CACHE / DIRECT_IO), AUTO_INVAL_DATA, notify STORE / RETRIEVE /
+//! INVAL_INODE ranges, O_APPEND serialisation, SEEK_DATA / SEEK_HOLE.
+//!
+//! Hostile-server rules: cache keys exist only for node ids below 2^40 (`fast::key_of`), a read never
+//! hands out bytes past the size the attributes name, STORE fills whole pages only (a partial page
+//! only patches an already cached one), a writeback WRITE has a deadline and a dead connection fails
+//! it, so the flush of one inode can never wedge for good.
+use super::*;
+use alloc::collections::BTreeSet;
+use core::sync::atomic::AtomicU32;
+use fscore::filemap::{self, Fm, Mappings, PageStore, Run, PG};
+use fscore::kstore::KSTORE;
+use crate::proto::{F_AUTO_INVAL_DATA, F_WRITEBACK_CACHE, LSEEK, SETATTR_MTIME_CTIME};
+
+const WRITE_CACHE: u32 = 1; // FUSE_WRITE_CACHE in write_flags
+/// A writeback WRITE the daemon does not answer within this long fails (EIO) and the page is dropped.
+const WB_DEADLINE_NS: u64 = 30_000_000_000;
+const STORE_MAX_PAGES: u64 = 256;
+
+pub struct Local { pub size: u64, pub mtime_ns: i64 }
+
+pub struct Pc {
+    pub maps: Mappings,
+    pub port: AtomicU32,
+    pub sb: Once<SbId>,
+    pub keys: Mutex<BTreeSet<u64>>,
+    /// Inodes with writeback-cache state the daemon has not seen: the kernel's size and mtime/ctime.
+    pub local: Mutex<BTreeMap<u64, Local>>,
+    /// (size, mtime) of the last attributes seen, for AUTO_INVAL_DATA.
+    pub seen: Mutex<BTreeMap<u64, (u64, i64)>>,
+    /// Our own write-through changed the daemon's mtime: the next attribute refresh is not foreign.
+    pub selfw: Mutex<BTreeSet<u64>>,
+    /// O_APPEND gate (inodes with an append in flight).
+    pub busy: Mutex<BTreeSet<u64>>,
+    pub no_lseek: core::sync::atomic::AtomicBool,
+}
+impl Pc {
+    pub fn new() -> Pc {
+        Pc { maps: Mappings::new(), port: AtomicU32::new(0), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
+             local: Mutex::new(BTreeMap::new()), seen: Mutex::new(BTreeMap::new()), selfw: Mutex::new(BTreeSet::new()),
+             busy: Mutex::new(BTreeSet::new()), no_lseek: core::sync::atomic::AtomicBool::new(false) }
+    }
+}
+
+/// `AddressSpaceOps` of one connection for the duration of a cached call: fills READ through `fh`.
+pub struct FuseAs<'a> { pub fs: &'a FuseFs, pub fh: Fh, pub cr: Cr }
+
+impl AddressSpaceOps for FuseAs<'_> {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(self.fs.max_io());
+            let r = match self.fs.rd(ino, self.fh, off + done as u64, n, &self.cr) { Ok(r) => r, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            buf[done..done + r.len()].copy_from_slice(&r);
+            done += r.len();
+            if r.len() < n { break; }
+        }
+        Ok(done)
+    }
+    fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> {
+        let mut done = 0usize;
+        while done < src.len() {
+            let n = (src.len() - done).min(self.fs.max_io());
+            let w = match self.fs.wr(ino, self.fh, off + done as u64, &src[done..done + n], 0, &self.cr, 0) { Ok(w) => w, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            done += w;
+            if w < n { break; }
+        }
+        Ok(done)
+    }
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        let (fh, cr) = self.fs.writer_of(ino).ok_or(EIO)?;
+        let mut i = 0usize;
+        while i < pages.len() {
+            let mut data: Vec<u8> = Vec::new();
+            let start = pages[i].pgoff;
+            let mut j = i;
+            while j < pages.len() && pages[j].pgoff == start + (j - i) as u64 && data.len() + PG <= self.fs.max_io() {
+                // SAFETY: `frame_va` is a pinned page frame of `len` valid bytes (filemap::writeback).
+                data.extend_from_slice(unsafe { core::slice::from_raw_parts(pages[j].frame_va as *const u8, (pages[j].len as usize).min(PG)) });
+                j += 1;
+                if (pages[j - 1].len as usize) < PG { break; }
+            }
+            let w = self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, sched::monotonic_ns() + WB_DEADLINE_NS)?;
+            if w != data.len() { return Err(EIO); }
+            i = j;
+        }
+        Ok(())
+    }
+    fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+}
+
+/// Held while an `O_APPEND` write of one inode is in flight.
+struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
+impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); } }
+
+impl FuseFs {
+    pub fn set_port(&self, p: u32) { self.pc.port.store(p, Relaxed); }
+    pub(super) fn pc_sb(&self) -> Option<SbId> {
+        if let Some(s) = self.pc.sb.get() { return Some(*s); }
+        let p = self.pc.port.load(Relaxed);
+        if p == 0 { return None; }
+        let s = fscore::fast::sb_bound(p)?;
+        self.pc.sb.call_once(|| s);
+        Some(s)
+    }
+    pub(super) fn hd_of(&self, ino: Ino, fh: Fh) -> Option<Hd> { self.st.lock().handles.get(&(ino.0, fh.0)).and_then(|v| v.first().copied()) }
+    /// A writable open handle of `ino` and the credentials it was opened with (WRITE of dirty pages).
+    pub(super) fn writer_of(&self, ino: Ino) -> Option<(Fh, Cr)> {
+        let s = self.st.lock();
+        for (k, v) in s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)) {
+            if let Some(h) = v.iter().find(|h| h.wr && !h.dir) { return Some((Fh(k.1), Cr { uid: h.uid, gid: h.gid, pid: h.pid })); }
+        }
+        None
+    }
+    pub(super) fn wb_on(&self) -> bool { self.init().flags & F_WRITEBACK_CACHE != 0 }
+
+    fn with_fm<T>(&self, ino: Ino, fh: Fh, cr: Cr, policy: WritePolicy, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
+        let sb = self.pc_sb()?;
+        let key = fscore::fast::key_of(sb, ino.0)?;
+        let aops = FuseAs { fs: self, fh, cr };
+        let fm = Fm { store: &KSTORE, aops: &aops, maps: &self.pc.maps, sb, policy };
+        Some(f(&fm, key))
+    }
+
+    /// File size as the kernel knows it: the writeback-cache overlay, else the (TTL cached) attributes.
+    pub(super) fn cur_size(&self, ino: Ino) -> R<u64> {
+        let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
+        if let Some(s) = local { return Ok(s); }
+        let sv = self.serve().ok_or(EIO)?;
+        sv.iview(&vfs_server::FSCORE_HOST, ino.0, None, None).map(|v| v.attr.size)
+    }
+    /// Apply the writeback-cache overlay to attributes read from the daemon.
+    pub(super) fn overlay(&self, ino: u64, a: &mut Attr) {
+        if let Some(l) = self.pc.local.lock().get(&ino) { a.size = l.size; a.mtime_ns = l.mtime_ns; a.ctime_ns = l.mtime_ns; }
+    }
+    /// AUTO_INVAL_DATA: attributes whose size or mtime changed behind our back drop the cached pages.
+    pub(super) fn note_attr(&self, ino: Ino, a: &Attr) {
+        if self.init().flags & F_AUTO_INVAL_DATA == 0 || self.pc.local.lock().contains_key(&ino.0) { return; }
+        let new = (a.size, a.mtime_ns);
+        let old = self.pc.seen.lock().insert(ino.0, new);
+        if matches!(old, Some(o) if o != new) {
+            if self.pc.selfw.lock().remove(&ino.0) { return; }
+            self.drop_clean_pages(ino);
+        }
+    }
+    /// Drop every cached page of `ino` unless some are dirty (a notify must never wait on the daemon).
+    pub(super) fn drop_clean_pages(&self, ino: Ino) {
+        let Some(sb) = self.pc_sb() else { return };
+        let Some(key) = fscore::fast::key_of(sb, ino.0) else { return };
+        if KSTORE.dirty_in(key, key) == 0 { KSTORE.invalidate_range(key, 0, u64::MAX / PG as u64); }
+    }
+    pub(super) fn pc_invalidate(&self, ino: Ino, off: u64, len: u64) {
+        if off >= 1 << 62 { self.pc.seen.lock().remove(&ino.0); return; } // attributes only
+        let Some(sb) = self.pc_sb() else { return };
+        let Some(key) = fscore::fast::key_of(sb, ino.0) else { return };
+        self.pc.seen.lock().remove(&ino.0);
+        if KSTORE.dirty_in(key, key) != 0 { return; }
+        let last = if len == 0 { u64::MAX / PG as u64 } else { off.saturating_add(len - 1) / PG as u64 };
+        KSTORE.invalidate_range(key, off / PG as u64, last);
+    }
+
+    /// Write the dirty pages of `ino` back (WRITE with FUSE_WRITE_CACHE), report the errors recorded
+    /// since handle `fh` last looked, then tell the daemon the kernel's mtime/ctime.
+    pub(super) fn flush_inode(&self, ino: Ino, fh: Option<Fh>) -> R<()> {
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return Ok(()) };
+        let overlay = self.pc.local.lock().contains_key(&ino.0);
+        if KSTORE.dirty_in(key, key) == 0 && !overlay { return Ok(()); }
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { filemap::writeback(fm, k, k, usize::MAX, true); });
+        let mut res = Ok(());
+        if let Some(fh) = fh {
+            if let Some(m) = self.pc.maps.peek(ino) {
+                let mut s = self.st.lock();
+                if let Some(h) = s.handles.get_mut(&(ino.0, fh.0)).and_then(|v| v.first_mut()) { res = m.err.check(&mut h.since); }
+            }
+        }
+        if KSTORE.dirty_in(key, key) == 0 {
+            let l = self.pc.local.lock().remove(&ino.0);
+            if let Some(l) = l {
+                if let Some((_, cr)) = self.writer_of(ino) {
+                    let mut b = [0u8; 88];
+                    p32(&mut b, 0, SETATTR_MTIME_CTIME);
+                    let (s, n) = (l.mtime_ns.div_euclid(1_000_000_000) as u64, l.mtime_ns.rem_euclid(1_000_000_000) as u32);
+                    p64(&mut b, 40, s); p32(&mut b, 60, n); p64(&mut b, 48, s); p32(&mut b, 64, n);
+                    let _ = self.call(SETATTR, ino.0, &cr, &[&b]);
+                }
+                if let Some(sv) = self.serve() { sv.drop_inode(ino.0); }
+            }
+        }
+        res
+    }
+    pub(super) fn flush_all(&self) {
+        let keys: Vec<u64> = self.pc.keys.lock().iter().copied().collect();
+        for k in keys { let _ = self.flush_inode(Ino(k & filemap::INO_MASK), None); }
+    }
+    /// Unmount / drop_caches: write everything back, then forget every cached page.
+    pub(super) fn pc_shutdown(&self) {
+        if !self.tr.dead() { self.flush_all(); }
+        let keys: Vec<u64> = core::mem::take(&mut *self.pc.keys.lock()).into_iter().collect();
+        for k in keys { KSTORE.drop_file(k); self.pc.maps.forget(Ino(k & filemap::INO_MASK)); }
+        self.pc.local.lock().clear();
+        self.pc.seen.lock().clear();
+        self.pc.selfw.lock().clear();
+    }
+    pub(super) fn pc_forget(&self, ino: Ino) {
+        let _ = self.flush_inode(ino, None);
+        if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
+            if self.pc.keys.lock().remove(&key) { KSTORE.drop_file(key); }
+        }
+        self.pc.maps.forget(ino);
+        self.pc.local.lock().remove(&ino.0);
+        self.pc.seen.lock().remove(&ino.0);
+        self.pc.selfw.lock().remove(&ino.0);
+    }
+    /// The file's data changed under the cache (fallocate hole, remote truncate): flush, then drop it all.
+    pub(super) fn pc_drop_all(&self, ino: Ino) {
+        let _ = self.flush_inode(ino, None);
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Through, |fm, _| filemap::invalidate_range(fm, ino, 0, u64::MAX));
+        self.pc.seen.lock().remove(&ino.0);
+    }
+    pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
+        self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Through, |fm, _| filemap::truncate(fm, ino, size));
+    }
+
+    /// Cached read of an open regular file; `None` = not cacheable here (DIRECT_IO, no key, ...).
+    pub(super) fn cached_read(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> Option<R<usize>> {
+        let hd = self.hd_of(ino, fh)?;
+        if hd.dir || hd.oflags & 1 != 0 { return None; }
+        if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
+        let size = match self.cur_size(ino) { Ok(s) => s, Err(e) => return Some(Err(e)) };
+        let r = self.with_fm(ino, fh, Self::cr(cx), WritePolicy::Through, |fm, key| {
+            if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); }
+            filemap::read(fm, ino, size, off, dst, len)
+        })?;
+        Some(if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) })
+    }
+
+    /// Write through the page cache (Back with WRITEBACK_CACHE, else Through); `None` = not cacheable.
+    pub(super) fn cached_write(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> Option<R<usize>> {
+        let hd = self.hd_of(ino, fh)?;
+        if hd.dir || hd.oflags & 1 != 0 { return None; }
+        if self.st.lock().nodes.get(&ino.0).map(|n| n.kind) != Some(S_IFREG) { return None; }
+        let back = self.wb_on();
+        let policy = if back { WritePolicy::Back } else { WritePolicy::Through };
+        let r = self.with_fm(ino, fh, Self::cr(cx), policy, |fm, key| {
+            if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
+            filemap::write(fm, ino, cx, size, off, src, len)
+        })?;
+        if r < 0 { return Some(Err(Errno((-r) as i32))); }
+        let n = r as u64;
+        let end = size.max(off + n);
+        if back {
+            self.pc.local.lock().insert(ino.0, Local { size: end, mtime_ns: sched::realtime_ns() as i64 });
+        } else {
+            self.pc.selfw.lock().insert(ino.0);
+            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) { KSTORE.note_size(key, end); }
+        }
+        Some(Ok(n as usize))
+    }
+
+    fn gate(&self, ino: Ino) -> R<AppendGate<'_>> {
+        loop {
+            if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
+            if self.tr.dead() { return Err(ENOTCONN); }
+            if sched::has_deliverable_signal() { return Err(Errno(4)); }
+            sched::block_on_poll_prepare_until(sched::monotonic_ns() + 1_000_000);
+            if !self.pc.busy.lock().contains(&ino.0) { sched::block_on_poll_cancel(); continue; }
+            sched::block_on_poll_commit();
+        }
+    }
+    /// `O_APPEND`: EOF is read and the data written under a per-inode gate (a sleeping gate, never a
+    /// spin lock across a daemon call), so two appenders can never take the same offset.
+    pub(super) fn append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+        self.known(ino)?;
+        if self.cfg.rdonly { return Err(EROFS); }
+        let _g = self.gate(ino)?;
+        let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
+        let size = match local { Some(s) => s, None => self.getattr_ttl(ino)?.0.size };
+        let n = self.write_at(ino, fh, size, src, len, cx, size)?;
+        Ok((n, size))
+    }
+
+    /// FUSE_LSEEK for SEEK_DATA / SEEK_HOLE; a daemon without it gets the generic answer.
+    pub(super) fn lseek_dh(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
+        self.known(ino)?;
+        if off >= size { return Err(ENXIO); }
+        if !self.pc.no_lseek.load(Relaxed) {
+            let _ = self.flush_inode(ino, None);
+            let mut b = [0u8; 24];
+            p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p32(&mut b, 16, whence);
+            match self.call(LSEEK, ino.0, &Self::cr(cx), &[&b]) {
+                Ok(r) => {
+                    if r.len() < 8 { return Err(EIO); }
+                    let o = u64_at(&r, 0);
+                    // A hole may start at EOF, data never; nothing may lie before the start offset.
+                    if o < off || o > size || (whence == 3 && o >= size) { return Err(EIO); }
+                    return Ok(o);
+                }
+                Err(e) if e == ENOSYS => { self.pc.no_lseek.store(true, Relaxed); }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(if whence == 3 { off } else { size })
+    }
+
+    // ── notify STORE / RETRIEVE ──────────────────────────────────────────────────────────────
+    /// `fuse_notify_store_out` + data: put the bytes into the page cache (whole pages are created, a
+    /// partial page only patches an already cached one). Never reads from or waits for the daemon.
+    pub(super) fn notify_store(&self, p: &[u8]) {
+        if p.len() < 24 { return; }
+        let (id, off, sz) = (u64_at(p, 0), u64_at(p, 8), u32_at(p, 16) as usize);
+        let data = &p[24..];
+        let sz = sz.min(data.len());
+        if sz == 0 || off.checked_add(sz as u64).is_none() || !self.st.lock().nodes.contains_key(&id) { return; }
+        let ino = Ino(id);
+        let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)) else { return };
+        if self.st.lock().nodes.get(&id).map(|n| n.kind) != Some(S_IFREG) { return; }
+        let size = match self.cur_size(ino) { Ok(s) => s, Err(_) => return };
+        if KSTORE.file_size(key).is_none() { self.pc.keys.lock().insert(key); KSTORE.set_size(key, size); }
+        let end = (off + sz as u64).min(size);
+        if end <= off { return; }
+        KSTORE.update_cached(key, off, &data[..(end - off) as usize]);
+        let first = off.div_ceil(PG as u64);
+        let last = end / PG as u64;
+        let mut pg = first;
+        while pg < last && pg - first < STORE_MAX_PAGES {
+            if KSTORE.make_room(1, false) {
+                if let Some((token, n)) = KSTORE.begin_fill(key, pg, 1) {
+                    let (base, got) = KSTORE.alloc_run(1);
+                    if got == 0 { KSTORE.abort_fill(key, token, pg, n); break; }
+                    let o = (pg * PG as u64 - off) as usize;
+                    // SAFETY: `base` is a frame we own until `end_fill` publishes it.
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(o), KSTORE.page_ptr(base), PG); }
+                    KSTORE.flush(KSTORE.page_ptr(base), PG);
+                    KSTORE.end_fill(key, token, pg, &[base], PG);
+                    if n > 1 { KSTORE.abort_fill(key, token, pg + 1, n - 1); }
+                }
+            }
+            pg += 1;
+        }
+    }
+    /// `fuse_notify_retrieve_out`: answer with the cached bytes (up to the first uncached page).
+    pub(super) fn notify_retrieve(&self, p: &[u8]) {
+        if p.len() < 32 { return; }
+        let (nu, id, off, sz) = (u64_at(p, 0), u64_at(p, 8), u64_at(p, 16), u32_at(p, 24) as u64);
+        if !self.st.lock().nodes.contains_key(&id) { return; }
+        let mut out: Vec<u8> = Vec::new();
+        if let (Some(key), Ok(size)) = (self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id)), self.cur_size(Ino(id))) {
+            let end = off.saturating_add(sz.min(self.max_io() as u64)).min(size);
+            let mut pos = off;
+            while pos < end {
+                let mut fr = [0usize; 1];
+                match KSTORE.pin_run(key, pos / PG as u64, &mut fr) {
+                    Run::Hit(n) if n >= 1 => {
+                        let po = (pos % PG as u64) as usize;
+                        let take = ((PG - po) as u64).min(end - pos) as usize;
+                        // SAFETY: the frame is pinned.
+                        out.extend_from_slice(unsafe { core::slice::from_raw_parts(KSTORE.page_ptr(fr[0]).add(po), take) });
+                        KSTORE.unpin(&fr);
+                        pos += take as u64;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let mut h = [0u8; 40];
+        p64(&mut h, 8, off); p32(&mut h, 16, out.len() as u32);
+        self.tr.reply_notify(nu, id, &[&h, &out]);
+    }
+}

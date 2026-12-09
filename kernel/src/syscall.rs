@@ -10517,7 +10517,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); }
+    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
 }
 
@@ -10538,6 +10538,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let _ = m;
         // MNT_FORCE (1) | MNT_DETACH (2)
         let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+        if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
         if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
         return r;
     }

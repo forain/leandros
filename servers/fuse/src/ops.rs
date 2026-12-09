@@ -648,10 +648,9 @@ pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, ap
             let cx = fast_cx(&c);
             if let Err(e) = sv.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return e.neg() as isize; }
         }
-        if append {
-            pos = match sv.fs.getattr_ttl(fscore::Ino(ino)) { Ok((a, _)) => a.size, Err(e) => return e.neg() as isize };
-        }
-        let r = sv.fs.write_file(fscore::Ino(ino), fh, pos, buf as *const u8, count, &fast_cx(&c));
+        let cx = fast_cx(&c);
+        let r = if append { sv.append_write(ino, fh, buf as *const u8, count, &cx).map(|x| x.0) }
+                else { sv.fs.write_file(fscore::Ino(ino), fh, pos, buf as *const u8, count, &cx) };
         sv.drop_inode(ino);
         return match r { Ok(n) => n as isize, Err(e) => e.neg() as isize };
     }

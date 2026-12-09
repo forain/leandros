@@ -428,6 +428,16 @@ impl Serve {
     pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
         self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir, f.fh, f.pos, f.flags))
     }
+    /// `O_APPEND` write through open file `fid` (the filesystem's own `write_append`, else size + write).
+    pub fn append_write(&self, ino: u64, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+        match self.fs.write_append(Ino(ino), fh, src, len, cx) {
+            Err(e) if e == EOPNOTSUPP => {
+                let pos = self.fs.getattr_ttl(Ino(ino))?.0.size;
+                self.fs.write_file(Ino(ino), fh, pos, src, len, cx).map(|n| (n, pos))
+            }
+            r => r,
+        }
+    }
     pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock().get_mut(fid as usize) { f.pos = pos; } }
     /// Number of open files of this mount.
     pub fn open_files(&self) -> usize { self.files.lock().iter().filter(|f| f.is_some()).count() }
@@ -505,11 +515,16 @@ impl Serve {
             }
             VFS_LSEEK => {
                 let slot = a(0) as usize;
-                let (ino, dir, pos) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
-                    Some(f) => (f.ino, f.dir, f.pos), None => return er(EBADF),
+                let (ino, dir, pos, fh) = match self.files.lock().get(slot).and_then(|f| f.as_ref()) {
+                    Some(f) => (f.ino, f.dir, f.pos, f.fh), None => return er(EBADF),
                 };
                 let off = a(1);
                 let np = match a(2) {
+                    w @ (3 | 4) if !dir => {
+                        let size = match self.iview(host, ino, None, None) { Ok(v) => v.attr.size, Err(e) => return er(e) };
+                        if (off as i64) < 0 { return er(ENXIO); }
+                        match self.fs.seek_data_hole(Ino(ino), fh, off, w as u32, size, &cx) { Ok(p) => p, Err(e) => return er(e) }
+                    }
                     0 => off,
                     1 => pos.wrapping_add(off),
                     2 if !dir => match self.iview(host, ino, None, None) { Ok(v) => v.attr.size.wrapping_add(off), Err(e) => return er(e) },

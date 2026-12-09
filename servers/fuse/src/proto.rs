@@ -42,6 +42,10 @@ pub const BATCH_FORGET: u32 = 42;
 pub const READDIRPLUS: u32 = 44;
 pub const FALLOCATE: u32 = 43;
 pub const RENAME2: u32 = 45;
+pub const LSEEK: u32 = 46;
+pub const NOTIFY_REPLY: u32 = 41;
+/// SETATTR valid bits: FATTR_MTIME | FATTR_CTIME.
+pub const SETATTR_MTIME_CTIME: u32 = 32 | 1024;
 
 // INIT flags (fuse.h 7.40).
 pub const F_ASYNC_READ: u32 = 1 << 0;
@@ -54,12 +58,15 @@ pub const F_READDIRPLUS_AUTO: u32 = 1 << 14;
 pub const F_PARALLEL_DIROPS: u32 = 1 << 18;
 pub const F_ABORT_ERROR: u32 = 1 << 21;
 pub const F_MAX_PAGES: u32 = 1 << 22;
+pub const F_WRITEBACK_CACHE: u32 = 1 << 16;
 pub const F_SETXATTR_EXT: u32 = 1 << 29;
 /// What this kernel side offers in INIT; the reply's flags are the intersection actually used.
 pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT | F_BIG_WRITES | F_AUTO_INVAL_DATA
-    | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT;
+    | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT | F_WRITEBACK_CACHE;
 // Notifications (reply with unique 0; `error` carries the code).
 pub const NOTIFY_INVAL_INODE: i32 = 2;
+pub const NOTIFY_STORE: i32 = 4;
+pub const NOTIFY_RETRIEVE: i32 = 5;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 pub const NOTIFY_DELETE: i32 = 6;
 

@@ -341,18 +341,19 @@ impl Serve {
 
     fn m_write(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
         let a = |n| arg(msg, n);
-        let Some((ino, dir, fh, mut pos, flags)) = self.file_info(a(0)) else { return er(EBADF) };
+        let Some((ino, dir, fh, pos, flags)) = self.file_info(a(0)) else { return er(EBADF) };
         if dir { return er(EISDIR); }
         if flags & O_ACCMODE_ == 0 { return er(EBADF); }
         let count = (a(2) as usize).min(1 << 24);
         if count > 0 { if let Err(e) = self.kill_priv(host, ino, c, cx) { return er(e); } }
-        if a(3) != 0 {
-            match self.fs.getattr_ttl(Ino(ino)) { Ok((at, _)) => pos = at.size, Err(e) => return er(e) }
-        }
-        let r = self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx);
+        let r = if a(3) != 0 {
+            self.append_write(ino, fh, a(1) as *const u8, count, cx)
+        } else {
+            self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx).map(|n| (n, pos))
+        };
         self.drop_inode(ino);
         match r {
-            Ok(n) => { self.set_pos(a(0), pos + n as u64); reply(n as i64) }
+            Ok((n, at)) => { self.set_pos(a(0), at + n as u64); reply(n as i64) }
             Err(e) => er(e),
         }
     }

@@ -92,8 +92,7 @@ mount option `fscore=0|1` per mount.
   least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
-  daemon; page cache/mmap/exec, WRITEBACK_CACHE,
-  KEEP_CACHE/DIRECT_IO policy, POLL, IOCTL, LSEEK, COPY_FILE_RANGE, STORE/RETRIEVE are lane fuse2.
+  daemon. The data path is described in "FUSE data path" below; POLL, IOCTL and COPY_FILE_RANGE are still open.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
@@ -101,3 +100,57 @@ mount option `fscore=0|1` per mount.
   16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
   53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). libfuse `passthrough_hp` / sshfs were not run:
   no fuse3 APK is installed in the image (not in leandros-apk); the raw-protocol daemons above are the coverage.
+
+## FUSE data path (lane fuse2, 2026-12-09)
+
+`servers/fuse/src/fs/cache.rs` puts FUSE file data on `fscore::filemap` (`KStore` over `mm::pagecache`, key
+`fast::key_of(sb, node id)`; a node id >= 2^40 has no key and its file is simply never cached).
+
+* **Reads**: a handle without `FOPEN_DIRECT_IO` reads through `filemap::read` (readahead window up to 256 pages, fills are
+  READs of up to `max_write` through the reading handle). The size comes from the TTL-cached attributes (or the
+  writeback overlay), so a hostile server cannot make the cache hand out bytes beyond the size it itself reported;
+  pages inside the size the daemon returns nothing for read as zeros. `DIRECT_IO` handles go straight to the daemon, and
+  a direct write drops the cached range.
+* **Open flags**: an open without `FOPEN_KEEP_CACHE` flushes dirty pages and drops the file's cache (Linux
+  `fuse_finish_open`); with it the pages survive reopen. An atomic `O_TRUNC` open truncates the cache.
+  `INIT` offers `AUTO_INVAL_DATA`: an attribute refresh that shows a changed size/mtime (not our own write-through)
+  drops the clean pages; with dirty pages the overlay below wins.
+* **Writes**: `WRITE` through the cache. Without `WRITEBACK_CACHE` it is write-through (`filemap` `Through`: the WRITE goes
+  out at once, cached pages are patched). With `WRITEBACK_CACHE` negotiated it is `Back`: pages are dirtied, size and
+  mtime/ctime become the kernel's (an overlay applied to GETATTR/SETATTR/entry replies), and the pages leave as
+  `WRITE` with `FUSE_WRITE_CACHE` using the credentials and handle of a writable open of the inode (`writer_of`).
+  Write back happens on FLUSH/release (before the handle goes), `fsync`, `sync_fs`, SETATTR, `SEEK_DATA/HOLE`, direct
+  write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
+  overlay dropped. Writeback `WRITE`s carry a 30 s deadline (a dead connection fails them at once): the page is dropped
+  and the error is recorded in the inode's errseq (seen once per handle by fsync/flush), so a silent daemon cannot
+  wedge a flush for good. There is no background writeback thread yet (open edge), writers are throttled by `balance_dirty`.
+  Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
+  `HANDLE_KILLPRIV` negotiation is needed.
+* **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are
+  dirty (a notify runs inside the daemon's own `write(2)` and must never wait on the daemon). `STORE` creates whole cached
+  pages (`begin_fill`/`end_fill`, at most 256 per message, only when the cache has room) and patches partial pages that
+  are already cached; `RETRIEVE` answers `NOTIFY_REPLY` (op 41, the server's `notify_unique`) with the cached bytes up to the
+  first uncached page, clipped to the file size.
+* **O_APPEND**: `FileOps::write_append` (generic default `EOPNOTSUPP` = read size, then `write_file`); FUSE serialises
+  "read EOF, write" per inode with a gate that sleeps (`block_on_poll`, no spin lock across daemon calls, interruptible,
+  gives up on a dead connection). `Serve::append_write` is used by `VFS_WRITE` and by `fast_pwrite`. This fixes the
+  generic race noted by the fuse1 review (two appenders used to take the same EOF).
+* **SEEK_DATA / SEEK_HOLE**: `VFS_LSEEK` whence 3/4 -> `FileOps::seek_data_hole(ino, fh, off, whence, size, cx)`;
+  FUSE sends `FUSE_LSEEK` (ENOSYS remembered, then the generic whole-file-is-data answer), the reply is checked to lie
+  inside `[off, size]`.
+* **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
+  (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
+* **mmap / exec**: unchanged and still eager: a FUSE mapping or exec image is read into private frames through `read`
+  (`FuseFast::can_map` = false, a page fault cannot wait for a daemon). `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR
+  descriptor (EACCES otherwise) and is a private copy that never reaches the daemon; exec needs an x bit and respects
+  `MS_NOEXEC` (host namespace FUSE mounts now record it: `vfs::set_mount_noexec`). Demand-paged and shared-writable
+  FUSE mappings need a kernel fault path that may sleep, plus `page_mkwrite` and an msync/munmap writeback, and are open.
+* **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
+  for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
+  treats mounted files as always ready); a background writeback thread; mmap shared writeback; `STORE` does not extend the size.
+* **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
+  noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
+  `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,
+  `_notify_store`, `_notify_retrieve`, `_inval_inode_data_range`, `_lseek_*`, `_fallocate_*`, `_append_race*` (two
+  O_APPEND writers, 100 records each, no lost or overwritten record, both mounts) and the writeback-cache cases (size
+  and mtime at once, daemon sees nothing until fsync, `FUSE_WRITE_CACHE` + opener credentials, mtime pushed, flush on close).

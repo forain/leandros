@@ -13,7 +13,10 @@ use spin::{Mutex, Once};
 use crate::ops::Cr;
 use crate::proto::{self as px, u32_at, u64_at, ATTR_SZ, ENTRY_SZ};
 use crate::proto::{ACCESS, BATCH_FORGET, CREATE, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
-use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE};
+use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE, NOTIFY_RETRIEVE, NOTIFY_STORE};
+mod cache;
+use cache::Pc;
+use fscore::filemap::PageStore;
 use crate::transport::{FuseTransport, InitInfo};
 
 pub const FUSE_MAGIC: u32 = 0x6573_5546;
@@ -29,7 +32,7 @@ pub struct FuseCfg { pub default_perms: bool, pub rdonly: bool, pub readdirplus:
 
 struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64 }
 #[derive(Clone, Copy)]
-struct Hd { uid: u32, gid: u32, pid: u32, dir: bool, noop: bool }
+struct Hd { uid: u32, gid: u32, pid: u32, dir: bool, noop: bool, oflags: u32, wr: bool, since: u32 }
 struct St {
     nodes: BTreeMap<u64, Node>,
     handles: BTreeMap<(u64, u64), Vec<Hd>>,
@@ -50,6 +53,7 @@ pub struct FuseFs {
     st: Mutex<St>,
     serve: Once<Weak<Serve>>,
     pub ctr: Counters,
+    pc: Pc,
 }
 
 fn eno(e: i32) -> Errno { Errno(if e < 0 { -e } else { e }) }
@@ -83,7 +87,7 @@ impl FuseFs {
         let mut nodes = BTreeMap::new();
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
         FuseFs {
-            tr, cfg, serve: Once::new(), ctr: Counters::default(),
+            tr, cfg, serve: Once::new(), ctr: Counters::default(), pc: Pc::new(),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -177,6 +181,8 @@ impl FuseFs {
             Err(e) => { self.ctr.lookups.fetch_add(1, Relaxed); self.forget(alloc::vec![(id, 1)]); return Err(e); }
         };
         self.account(id, attr.kind(), gen)?;
+        let mut attr = attr;
+        self.overlay(id, &mut attr);
         Ok(Lookup::Pos(Entry { ino: Ino(id), gen: Gen(attr.gen), attr, entry_ttl_ns: ev, attr_ttl_ns: av }))
     }
     fn entry_pos(&self, r: &[u8]) -> R<Entry> {
@@ -187,8 +193,10 @@ impl FuseFs {
         if r.len() < 16 + ATTR_SZ { return Err(EIO); }
         let t = ttl(u64_at(r, 0), u32_at(r, 8));
         let gen = self.st.lock().nodes.get(&ino.0).map_or(0, |n| n.gen);
-        let a = attr_of(&r[16..16 + ATTR_SZ], gen)?;
+        let mut a = attr_of(&r[16..16 + ATTR_SZ], gen)?;
         self.check_kind(ino, &a)?;
+        self.note_attr(ino, &a);
+        self.overlay(ino.0, &mut a);
         Ok((a, t))
     }
 
@@ -217,7 +225,9 @@ impl FuseFs {
     // ── remote invalidation (FUSE notify), hooks for the generic caches ─────────────────────
     pub fn notify_inval_inode(&self, ino: u64, off: i64, len: i64) {
         if !self.st.lock().nodes.contains_key(&ino) { return; }
-        if let Some(sv) = self.serve() { sv.inval_inode(ino, off.max(0) as u64, len.max(0) as u64); }
+        // off < 0: attributes only (no page range); len 0: to the end of the file.
+        let o = if off < 0 { u64::MAX } else { off as u64 };
+        if let Some(sv) = self.serve() { sv.inval_inode(ino, o, len.max(0) as u64); }
     }
     pub fn notify_inval_entry(&self, parent: u64, name: &[u8]) {
         if !valid_name(name) || !self.st.lock().nodes.contains_key(&parent) { return; }
@@ -226,6 +236,8 @@ impl FuseFs {
     /// Handle one decoded notification message body (`code`, payload after the 16 byte header).
     pub fn notify(&self, code: i32, p: &[u8]) {
         match code {
+            NOTIFY_STORE => self.notify_store(p),
+            NOTIFY_RETRIEVE => self.notify_retrieve(p),
             NOTIFY_INVAL_INODE if p.len() >= 24 => self.notify_inval_inode(u64_at(p, 0), u64_at(p, 8) as i64, u64_at(p, 16) as i64),
             NOTIFY_INVAL_ENTRY if p.len() >= 16 => {
                 let nl = u32_at(p, 8) as usize;
@@ -242,14 +254,24 @@ impl FuseFs {
         }
     }
 
-    fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr) -> R<Vec<u8>> {
+    pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr) -> R<Vec<u8>> {
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh.0); p64(&mut ri, 8, off); p32(&mut ri, 16, n as u32);
         let r = self.call(READ, ino.0, cr, &[&ri])?;
         if r.len() > n { return Err(EIO); }
         Ok(r)
     }
-    fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
+    pub(crate) fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
+    /// One WRITE request (`write_flags`: FUSE_WRITE_CACHE for writeback; `deadline` monotonic ns or 0).
+    pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], wflags: u32, cr: &Cr, deadline: u64) -> R<usize> {
+        let mut wi = [0u8; 40];
+        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, wflags);
+        let u = self.tr.push(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
+        let r = self.tr.wait_until(u, cr, deadline).map_err(eno)?;
+        let w = u32_at(&r, 0) as usize;
+        if r.len() < 8 || w > data.len() { return Err(EIO); }
+        Ok(w)
+    }
 }
 
 impl SuperOps for FuseFs {
@@ -270,7 +292,7 @@ impl SuperOps for FuseFs {
             frsize: u32_at(&r, 40).max(512), flags: 0,
         })
     }
-    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn sync_fs(&self, _wait: bool) -> R<()> { self.flush_all(); Ok(()) }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.known(ino)?;
         let a = self.getattr(ino)?;
@@ -282,6 +304,7 @@ impl SuperOps for FuseFs {
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
     fn drop_caches(&self, _level: u32) {
+        self.pc_shutdown();
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
@@ -297,7 +320,7 @@ impl SuperOps for FuseFs {
             if ino.0 == 1 || s.handles.keys().any(|k| k.0 == ino.0) { return; }
             s.nodes.remove(&ino.0).map(|n| (ino.0, n.nlookup))
         };
-        if let Some(x) = v { self.forget(alloc::vec![x]); }
+        if let Some(x) = v { self.pc_forget(ino); self.forget(alloc::vec![x]); }
     }
 }
 
@@ -324,6 +347,7 @@ impl InodeOps for FuseFs {
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         self.known(ino)?;
+        let _ = self.flush_inode(ino, None);
         let mut b = [0u8; 88];
         let mut v = 0u32;
         let m = sa.mask;
@@ -339,7 +363,9 @@ impl InodeOps for FuseFs {
         if m & sa::MTIME_NOW != 0 { v |= 256; }
         p32(&mut b, 0, v);
         let r = self.call(SETATTR, ino.0, &Self::cr(cx), &[&b])?;
-        self.attr_out(ino, &r).map(|x| x.0)
+        let out = self.attr_out(ino, &r).map(|x| x.0)?;
+        if m & sa::SIZE != 0 { self.pc_truncated(ino, out.size); }
+        Ok(out)
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         self.known(dir)?;
@@ -417,7 +443,8 @@ impl InodeOps for FuseFs {
                     }
                 };
                 // The handle belongs to this open: returned directly, never parked by node id.
-                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false });
+                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
+                if fl & 3 == 0 { self.pc_drop_all(e.ino); }
                 Ok((e, Some((Fh(fh), open_flags(fl)))))
             }
             Err(e) if e == ENOSYS => {
@@ -535,11 +562,18 @@ impl FuseFs {
                 Err(e) => return Err(e),
             }
         };
-        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: isdir, noop });
+        let since = if isdir { 0 } else { self.pc.maps.get(ino).err.sample() };
+        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
+        // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
+        // written first); an atomic O_TRUNC open leaves an empty file.
+        if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
+        if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { self.pc_truncated(ino, 0); }
         Ok((Fh(fh), open_flags(fl)))
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
+        // Dirty pages go to the daemon while a writable handle (their credentials) still exists.
+        if let Some(h) = self.hd_of(ino, fh) { if !h.dir && !h.noop { let _ = self.flush_inode(ino, Some(fh)); } }
         let hd = {
             let mut s = self.st.lock();
             let k = (ino.0, fh.0);
@@ -614,6 +648,7 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 16];
         p64(&mut b, 0, fh.0); p32(&mut b, 8, datasync as u32);
         let dir = self.is_dir(ino);
+        if !dir { self.flush_inode(ino, Some(fh))?; }
         match self.call(if dir { FSYNCDIR } else { FSYNC }, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
             Err(e) if e == ENOSYS => Ok(()),
             x => x.map(|_| ()),
@@ -623,12 +658,20 @@ impl FileOps for FuseFs {
         self.known(ino)?;
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
-        self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]).map(|_| ())
+        let _ = self.flush_inode(ino, None);
+        self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b])?;
+        // Hole punch / zero / collapse / insert change data under the cache; a size extension changes attributes.
+        if mode & (2 | 8 | 0x10 | 0x20) != 0 { self.pc_drop_all(ino); }
+        if let Some(sv) = self.serve() { sv.drop_inode(ino.0); }
+        Ok(())
     }
+    fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> { self.append(ino, fh, src, len, cx) }
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> { self.lseek_dh(ino, fh, off, whence, size, cx) }
     fn read_file(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
-        let cr = Self::cr(cx);
         let len = len.min(1 << 20);
+        if let Some(r) = self.cached_read(ino, fh, off, dst, len, cx) { return r; }
+        let cr = Self::cr(cx);
         let mut done = 0usize;
         while done < len {
             let n = (len - done).min(self.max_io());
@@ -641,27 +684,44 @@ impl FileOps for FuseFs {
         }
         Ok(done)
     }
-    fn write_file(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if self.cfg.rdonly { return Err(EROFS); }
+        let size = self.cur_size(ino).unwrap_or(0);
+        self.write_at(ino, fh, off, src, len, cx, size)
+    }
+}
+
+impl FuseFs {
+    /// Write at `off` of a file `size` bytes long: through the page cache when the handle allows it,
+    /// else straight to the daemon (DIRECT_IO; the cached range is dropped).
+    fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> R<usize> {
+        if let Some(r) = self.cached_write(ino, fh, off, src, len, cx, size) { return r; }
+        let _ = self.flush_inode(ino, None);
         let cr = Self::cr(cx);
+        let start = off;
         let mut done = 0usize;
         while done < len {
             let n = (len - done).min(self.max_io());
             let mut data = alloc::vec![0u8; n];
             if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), src.add(done), n) } != 0 {
-                return if done > 0 { Ok(done) } else { Err(EFAULT) };
+                if done > 0 { break; }
+                return Err(EFAULT);
             }
-            let mut wi = [0u8; 40];
-            p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, n as u32);
-            let r = match self.call(WRITE, ino.0, &cr, &[&wi, &data]) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
-            let w = u32_at(&r, 0) as usize;
-            if r.len() < 8 || w > n { return Err(EIO); }
+            let w = match self.wr(ino, fh, off, &data, 0, &cr, 0) { Ok(w) => w, Err(e) => { if done > 0 { break; } return Err(e); } };
             done += w; off += w as u64;
             if w < n { break; }
+        }
+        if done > 0 {
+            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) {
+                fscore::kstore::KSTORE.invalidate_range(key, start / 4096, (start + done as u64 - 1) / 4096);
+            }
+            self.pc.selfw.lock().insert(ino.0);
         }
         Ok(done)
     }
 }
 
-impl AddressSpaceOps for FuseFs {}
+impl AddressSpaceOps for FuseFs {
+    fn invalidate(&self, ino: Ino, off: u64, len: u64) { self.pc_invalidate(ino, off, len); }
+}

@@ -1,0 +1,429 @@
+//! Phase 4: the FUSE data path (lane fuse2). A counting daemon with data files that exercises the page
+//! cache (KEEP_CACHE / DIRECT_IO / readahead / write-through / WRITEBACK_CACHE), mmap and exec, notify
+//! STORE / RETRIEVE / INVAL_INODE ranges, LSEEK, FALLOCATE and O_APPEND races. Mount A has no
+//! writeback cache, mount B negotiates it (and is mounted noexec).
+use super::*;
+use leandros_libc::syscall::syscall3;
+
+#[cfg(target_arch = "x86_64")] mod nr4 { pub const FSYNC: usize = 74; pub const FALLOCATE: usize = 285; pub const FSTAT: usize = 5; pub const PREAD64: usize = 17; }
+#[cfg(target_arch = "aarch64")] mod nr4 { pub const FSYNC: usize = 82; pub const FALLOCATE: usize = 47; pub const FSTAT: usize = 80; pub const PREAD64: usize = 67; }
+
+const MA: &[u8] = b"/tmp/fusemnt4a";
+const MB: &[u8] = b"/tmp/fusemnt4b";
+const SZ: u64 = 65536;
+// Node ids.
+const NOKEEP: u64 = 2; const KEEP: u64 = 3; const DIO: u64 = 4; const WB: u64 = 5; const APP: u64 = 6; const SPARSE: u64 = 7;
+const NOLSEEK: u64 = 8; const FA: u64 = 9; const STATS: u64 = 10; const CTL: u64 = 11; const BIN: u64 = 12;
+
+static mut GEN: u8 = 0;
+static mut BINBUF: [u8; 1 << 20] = [0; 1 << 20];
+static mut BINLEN: usize = 0;
+static mut WBBUF: [u8; 65536] = [0; 65536];
+static mut APPBUF: [u8; 65536] = [0; 65536];
+static mut WBSZ: u64 = 0;
+static mut APPSZ: u64 = 0;
+static mut PUNCH: (u64, u64) = (0, 0);
+static mut D4: [u32; 24] = [0; 24];
+const READS: usize = 0; const WRITES: usize = 1; const OPENS: usize = 2; const WCACHE: usize = 3; const WUID: usize = 4; const LSEEKS: usize = 5;
+const FAS: usize = 6; const FAMODE: usize = 7; const FAOFF: usize = 8; const FALEN: usize = 9; const RETLEN: usize = 10; const RETB0: usize = 11;
+const SETM: usize = 12; const FSYNCS: usize = 13; const APPOVL: usize = 14; const RDMAX: usize = 15; const WBPOP: usize = 16;
+
+fn pat(i: u64) -> u8 { (((i * 7 + 13) & 0xff) as u8) ^ unsafe { GEN } }
+fn node_of(name: &[u8]) -> u64 {
+    match name { b"nokeep" => NOKEEP, b"keep" => KEEP, b"dio" => DIO, b"wb" => WB, b"app" => APP, b"sparse" => SPARSE,
+                 b"nolseek" => NOLSEEK, b"fa" => FA, b"stats" => STATS, b"ctl" => CTL, b"bin" => BIN, _ => 0 }
+}
+unsafe fn size_of(n: u64) -> u64 {
+    match n { 1 => 4096, NOKEEP | KEEP | DIO | FA => SZ, WB => WBSZ, APP => APPSZ, SPARSE | NOLSEEK => 16384, STATS => 512, CTL => 0, BIN => BINLEN as u64, _ => 0 }
+}
+fn mode_of(n: u64) -> u32 { match n { 1 => 0o040755, BIN => 0o100755, WB | APP | CTL => 0o100666, _ => 0o100644 } }
+unsafe fn attr4(b: &mut [u8], n: u64) {
+    p64(b, 0, n); p64(b, 8, size_of(n)); p64(b, 16, (size_of(n) + 511) / 512);
+    p32(b, 60, mode_of(n)); p32(b, 64, if n == 1 { 2 } else { 1 }); p32(b, 80, 4096);
+}
+unsafe fn ent4(b: &mut [u8], n: u64) {
+    for x in b[..128].iter_mut() { *x = 0; }
+    p64(b, 0, n); p64(b, 16, 1000); p64(b, 24, if n == STATS || n == CTL { 0 } else { 1000 });
+    attr4(&mut b[40..], n);
+}
+unsafe fn open_flags4(n: u64) -> u32 { match n { KEEP | FA => 2, DIO | STATS | CTL => 1, _ => 0 } }
+unsafe fn content(n: u64, off: u64, dst: &mut [u8]) {
+    for (k, d) in dst.iter_mut().enumerate() {
+        let i = off + k as u64;
+        *d = match n {
+            BIN => BINBUF[i as usize],
+            FA => if i >= PUNCH.0 && i < PUNCH.1 { 0 } else { pat(i) },
+            WB => WBBUF[i as usize],
+            APP => APPBUF[i as usize],
+            SPARSE | NOLSEEK => if (4096..8192).contains(&i) { pat(i) } else { 0 },
+            _ => pat(i),
+        };
+    }
+}
+fn put_num(out: &mut [u8], o: usize, k: &[u8], v: u32) -> usize { crate::kv(out, o, k, v) }
+unsafe fn stats4(out: &mut [u8]) -> usize {
+    let mut o = 0;
+    let names: [(&[u8], usize); 17] = [(b"reads=", READS), (b"writes=", WRITES), (b"opens=", OPENS), (b"wcache=", WCACHE), (b"wuid=", WUID), (b"lseeks=", LSEEKS),
+        (b"fas=", FAS), (b"famode=", FAMODE), (b"faoff=", FAOFF), (b"falen=", FALEN), (b"retlen=", RETLEN), (b"retb0=", RETB0), (b"setm=", SETM),
+        (b"fsyncs=", FSYNCS), (b"appovl=", APPOVL), (b"rdmax=", RDMAX), (b"wbpop=", WBPOP)];
+    for (k, i) in names { o = put_num(out, o, k, D4[i]); }
+    let (mut a, mut b) = (0u32, 0u32);
+    let mut i = 0usize;
+    while i + 16 <= APPSZ as usize { match APPBUF[i] { b'A' => a += 1, b'B' => b += 1, _ => {} } i += 16; }
+    o = put_num(out, o, b"appa=", a); o = put_num(out, o, b"appb=", b); o = put_num(out, o, b"appsz=", APPSZ as u32);
+    o = put_num(out, o, b"wbsz=", WBSZ as u32); o = put_num(out, o, b"wb0=", WBBUF[0] as u32);
+    out[o] = b'\n'; o + 1
+}
+unsafe fn num_at(s: &[u8], i: &mut usize) -> u64 {
+    while *i < s.len() && s[*i] == b' ' { *i += 1; }
+    let mut v = 0u64;
+    while *i < s.len() && s[*i].is_ascii_digit() { v = v * 10 + (s[*i] - b'0') as u64; *i += 1; }
+    v
+}
+unsafe fn notify4(fd: i32, code: i32, head: &[u8], data: &[u8]) {
+    static mut M: [u8; 70000] = [0; 70000];
+    let n = 16 + head.len() + data.len();
+    p32(&mut M, 0, n as u32); p32(&mut M, 4, code as u32); p64(&mut M, 8, 0);
+    M[16..16 + head.len()].copy_from_slice(head);
+    M[16 + head.len()..n].copy_from_slice(data);
+    write(fd, M.as_ptr(), n);
+}
+/// "S n off len" store, "R n off len" retrieve, "I n off len" inval, "M" content change.
+unsafe fn ctl(fd: i32, cmd: &[u8]) {
+    let mut i = 1usize;
+    match cmd[0] {
+        b'M' => GEN ^= 0x40,
+        c => {
+            let (n, off, len) = (num_at(cmd, &mut i), num_at(cmd, &mut i), num_at(cmd, &mut i));
+            let mut h = [0u8; 24];
+            match c {
+                b'S' => {
+                    p64(&mut h, 0, n); p64(&mut h, 8, off); p32(&mut h, 16, len as u32);
+                    let mut d = [0u8; 8192];
+                    for k in 0..(len as usize).min(d.len()) { d[k] = pat(off + k as u64) ^ 0x55; }
+                    notify4(fd, 4, &h, &d[..(len as usize).min(d.len())]);
+                }
+                b'R' => { let mut r = [0u8; 32]; p64(&mut r, 0, 0x1234); p64(&mut r, 8, n); p64(&mut r, 16, off); p32(&mut r, 24, len as u32); notify4(fd, 5, &r, &[]); }
+                b'I' => { p64(&mut h, 0, n); p64(&mut h, 8, off); p64(&mut h, 16, len); notify4(fd, 2, &h, &[]); }
+                _ => {}
+            }
+        }
+    }
+}
+
+unsafe fn daemon4(fd: i32, wb: bool) -> ! {
+    static mut REQ: [u8; 70000] = [0; 70000];
+    static mut OUT: [u8; 70000] = [0; 70000];
+    loop {
+        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        if n < 40 { exit(0); }
+        let rq = &REQ[..n as usize];
+        let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16); let uid = u32at(rq, 24);
+        let body = &rq[40..];
+        let out = &mut OUT;
+        let mut err: i32 = 0; let mut blen = 0usize;
+        match op {
+            26 => {
+                let fl = u32at(body, 12) & if wb { 1 << 16 } else { 0 };
+                p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536);
+                p32(&mut out[16..], 12, fl); p32(&mut out[16..], 20, 65536); blen = 64;
+            }
+            2 | 36 => continue,
+            42 => continue,
+            41 => { D4[RETLEN] = u32at(body, 16); D4[RETB0] = if body.len() > 40 { body[40] as u32 } else { 999 }; continue; }
+            1 => {
+                let nm = &body[..body.len() - 1];
+                let t = node_of(nm);
+                if node != 1 || t == 0 { err = -2; } else { ent4(&mut out[16..], t); blen = 128; }
+            }
+            3 => { p64(&mut out[16..], 0, if node == STATS || node == CTL { 0 } else { 1000 }); attr4(&mut out[32..], node); blen = 16 + 88; }
+            4 => {
+                let valid = u32at(body, 0);
+                if valid & 8 != 0 { let s = u64at(body, 16); if node == WB { WBSZ = s; } if node == APP { APPSZ = s; } }
+                if valid & 32 != 0 { D4[SETM] += 1; }
+                p64(&mut out[16..], 0, 1000); attr4(&mut out[32..], node); blen = 16 + 88;
+            }
+            14 => { D4[OPENS] += 1; p64(&mut out[16..], 0, 50 + node); p32(&mut out[16..], 8, open_flags4(node)); blen = 16; }
+            27 => { p64(&mut out[16..], 0, 1); blen = 16; }
+            15 => {
+                let (off, sz) = (u64at(body, 8), u32at(body, 16) as usize);
+                if node != STATS { D4[READS] += 1; if sz as u32 > D4[RDMAX] { D4[RDMAX] = sz as u32; } }
+                if node == STATS {
+                    let mut t = [0u8; 512]; let l = stats4(&mut t);
+                    let s = (off as usize).min(l); let e = (s + sz).min(l);
+                    out[16..16 + e - s].copy_from_slice(&t[s..e]); blen = e - s;
+                } else {
+                    let total = size_of(node);
+                    let e = total.min(off + sz as u64);
+                    if off < e { content(node, off, &mut out[16..16 + (e - off) as usize]); blen = (e - off) as usize; }
+                }
+            }
+            16 => {
+                let (off, sz, wf) = (u64at(body, 8), u32at(body, 16) as usize, u32at(body, 20));
+                let data = &body[40..40 + sz];
+                if node == CTL { ctl(fd, data); } else {
+                    D4[WRITES] += 1; D4[WUID] = uid; if wf & 1 != 0 { D4[WCACHE] += 1; }
+                    let (buf, sizep): (&mut [u8], &mut u64) = if node == WB { (&mut WBBUF[..], &mut WBSZ) } else { (&mut APPBUF[..], &mut APPSZ) };
+                    if node == APP && off < *sizep && !wb { D4[APPOVL] += 1; }
+                    if node == WB && wb && off == 0 { D4[WBPOP] += 1; }
+                    if (off as usize) + sz <= buf.len() && (node == WB || node == APP) {
+                        buf[off as usize..off as usize + sz].copy_from_slice(data);
+                        if off + sz as u64 > *sizep { *sizep = off + sz as u64; }
+                    }
+                }
+                p32(&mut out[16..], 0, sz as u32); blen = 8;
+            }
+            43 => {
+                let (off, len, mode) = (u64at(body, 8), u64at(body, 16), u32at(body, 24));
+                D4[FAS] += 1; D4[FAMODE] = mode; D4[FAOFF] = off as u32; D4[FALEN] = len as u32;
+                if mode & 2 != 0 { PUNCH = (off, off + len); }
+            }
+            46 => {
+                D4[LSEEKS] += 1;
+                let (off, wh) = (u64at(body, 8), u32at(body, 16));
+                if node != SPARSE { err = -38; }
+                else if wh == 3 { if off < 4096 { p64(&mut out[16..], 0, 4096); blen = 8; } else if off < 8192 { p64(&mut out[16..], 0, off); blen = 8; } else { err = -6; } }
+                else { if off < 4096 { p64(&mut out[16..], 0, off); blen = 8; } else if off < 8192 { p64(&mut out[16..], 0, 8192); blen = 8; } else if off < 16384 { p64(&mut out[16..], 0, off); blen = 8; } else { err = -6; } }
+            }
+            20 => { D4[FSYNCS] += 1; }
+            25 | 18 | 29 => {}
+            17 => { p64(&mut out[16..], 0, 100); p64(&mut out[16..], 8, 50); p64(&mut out[16..], 16, 50); p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            _ => err = -38,
+        }
+        p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        write(fd, out.as_ptr(), 16 + blen);
+    }
+}
+
+// ── test helpers ─────────────────────────────────────────────────────────────
+
+fn pth(buf: &mut [u8; 80], mnt: &[u8], name: &[u8]) -> *const u8 {
+    buf[..mnt.len()].copy_from_slice(mnt); buf[mnt.len()] = b'/';
+    buf[mnt.len() + 1..mnt.len() + 1 + name.len()].copy_from_slice(name); buf[mnt.len() + 1 + name.len()] = 0;
+    buf.as_ptr()
+}
+unsafe fn st4(mnt: &[u8], key: &[u8]) -> i64 {
+    let mut p = [0u8; 80]; let mut b = [0u8; 512];
+    let f = open(pth(&mut p, mnt, b"stats"), O_RDONLY, 0);
+    if f < 0 { return -1000; }
+    let mut tot = 0usize;
+    loop { let n = read(f, b.as_mut_ptr().add(tot), 512 - tot); if n <= 0 { break; } tot += n as usize; }
+    close(f);
+    kvget(&b[..tot], key)
+}
+unsafe fn ctl4(mnt: &[u8], cmd: &[u8]) -> bool {
+    let mut p = [0u8; 80];
+    let f = open(pth(&mut p, mnt, b"ctl"), O_WRONLY, 0);
+    if f < 0 { return false; }
+    let n = write(f, cmd.as_ptr(), cmd.len());
+    close(f);
+    n as usize == cmd.len()
+}
+unsafe fn fstat_size_mtime(fd: i32) -> (u64, u64) {
+    let mut st = [0u8; 256];
+    if syscall2(nr4::FSTAT, fd as usize, st.as_mut_ptr() as usize) < 0 { return (u64::MAX, 0); }
+    (u64at(&st, 48), u64at(&st, 88))
+}
+unsafe fn rd_at(fd: i32, off: u64, buf: &mut [u8]) -> isize { syscall4(nr4::PREAD64, fd as usize, buf.as_mut_ptr() as usize, buf.len(), off as usize) }
+unsafe fn pat_ok(buf: &[u8], off: u64, xor: u8) -> bool { buf.iter().enumerate().all(|(k, b)| *b == pat(off + k as u64) ^ xor) }
+unsafe fn open_in(mnt: &[u8], name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(pth(&mut p, mnt, name), fl, 0) }
+
+unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
+    let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if fd < 0 { return None; }
+    let mut mp = [0u8; 80]; mp[..mnt.len()].copy_from_slice(mnt);
+    mkdir(mp.as_ptr(), 0o755);
+    let pid = fork();
+    if pid == 0 { daemon4(fd, wb); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
+    let r = mount(b"fuse4fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse4fs\0".as_ptr(), mflags, opts.as_ptr());
+    close(fd);
+    if r != 0 { kill_child(pid); return None; }
+    Some(pid)
+}
+
+pub unsafe fn exec_child_main(argc: i32, argv: *const *const u8) -> Option<i32> {
+    if argc >= 2 { let p = *argv.add(1); if *p == b'f' && *p.add(1) == b'4' && *p.add(2) == b'x' { return Some(77); } }
+    None
+}
+
+pub unsafe fn phase4() {
+    // The binary the daemon serves for the exec tests (this very program).
+    let n = slurp(b"/bin/fusetest\0", &mut BINBUF);
+    BINLEN = if n > 0 { n as usize } else { 0 };
+
+    // ═══ mount A: write-through page cache ═══
+    let Some(pa) = mount4(MA, false, 2) else { verdict(b"fuse4_mount_a", false); return };
+    verdict(b"fuse4_mount_a", true);
+    let mut buf = [0u8; 4096];
+
+    // mmap read (demand-free private copy) of a FUSE file: bytes match, offsets inside the file.
+    let f = open_in(MA, b"nokeep", O_RDONLY);
+    let p = mmap(core::ptr::null_mut(), SZ as usize, 1, 2, f, 0);
+    let ok = p as isize != -1 && { let s = core::slice::from_raw_parts(p, SZ as usize); pat_ok(&s[0..64], 0, 0) && pat_ok(&s[4093..4101], 4093, 0) && pat_ok(&s[65500..65536], 65500, 0) };
+    verdict(b"fuse4_mmap_read", ok);
+    // MAP_SHARED + PROT_WRITE on a descriptor opened read-only is refused (EACCES).
+    let q = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+    verdict(b"fuse4_mmap_shared_write_on_rdonly_fd_eacces", q as isize == -1 && get_errno() == 13);
+    close(f);
+
+    // exec of a FUSE file: x bit honoured, binary runs from the mount.
+    if BINLEN > 0 {
+        let mut bp = [0u8; 80]; pth(&mut bp, MA, b"bin");
+        let pid = fork();
+        if pid == 0 { let a: [*const u8; 3] = [bp.as_ptr(), b"f4x\0".as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()]; execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(99); }
+        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+        verdict(b"fuse4_mmap_exec", (st >> 8) & 0xff == 77);
+    } else { verdict(b"fuse4_mmap_exec", false); }
+    { let mut bp = [0u8; 80]; pth(&mut bp, MA, b"nokeep");
+      let a: [*const u8; 2] = [bp.as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()];
+      let pid = fork();
+      if pid == 0 { let r = execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(if r < 0 && get_errno() == 13 { 55 } else { 56 }); }
+      let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+      verdict(b"fuse4_exec_without_x_bit_eacces", (st >> 8) & 0xff == 55); }
+
+    // readahead + page cache: a sequential 64 KiB read in 4 KiB steps costs a handful of READs; a second pass none.
+    let f = open_in(MA, b"keep", O_RDONLY);
+    let r0 = st4(MA, b"reads=");
+    let mut good = true;
+    for i in 0..16u64 { let n = read(f, buf.as_mut_ptr(), 4096); good &= n == 4096 && pat_ok(&buf, i * 4096, 0); }
+    let r1 = st4(MA, b"reads=");
+    verdict(b"fuse4_readahead_few_reads", good && r1 - r0 >= 1 && r1 - r0 <= 5);
+    for i in 0..16u64 { let n = rd_at(f, i * 4096, &mut buf); good &= n == 4096 && pat_ok(&buf, i * 4096, 0); }
+    verdict(b"fuse4_cached_reread_no_reads", good && st4(MA, b"reads=") == r1);
+    close(f);
+    // KEEP_CACHE: a reopen keeps the pages (no READ); without it the reopen drops them (READ again).
+    let f = open_in(MA, b"keep", O_RDONLY);
+    let n = rd_at(f, 0, &mut buf); close(f);
+    verdict(b"fuse4_keep_cache_survives_reopen", n == 4096 && st4(MA, b"reads=") == r1);
+    let f = open_in(MA, b"nokeep", O_RDONLY);
+    let _ = rd_at(f, 0, &mut buf); let a = st4(MA, b"reads=");
+    let _ = rd_at(f, 0, &mut buf); let same = st4(MA, b"reads=") == a;
+    close(f);
+    let f = open_in(MA, b"nokeep", O_RDONLY);
+    let _ = rd_at(f, 0, &mut buf); close(f);
+    verdict(b"fuse4_no_keep_cache_reopen_rereads", same && st4(MA, b"reads=") > a);
+    // DIRECT_IO: every read reaches the daemon.
+    let f = open_in(MA, b"dio", O_RDONLY);
+    let d0 = st4(MA, b"reads=");
+    let _ = rd_at(f, 0, &mut buf); let _ = rd_at(f, 0, &mut buf); let _ = rd_at(f, 0, &mut buf);
+    verdict(b"fuse4_direct_io_bypasses_cache", st4(MA, b"reads=") - d0 == 3);
+    close(f);
+
+    // write-through: the WRITE reaches the daemon at once, plain (no FUSE_WRITE_CACHE), and the cache stays coherent.
+    let f = open_in(MA, b"wb", O_RDWR);
+    let w0 = st4(MA, b"writes=");
+    let ok = write(f, b"hello world".as_ptr(), 11) == 11;
+    let mut rb = [0u8; 16];
+    let rn = rd_at(f, 0, &mut rb[..11]);
+    verdict(b"fuse4_write_through_immediate", ok && st4(MA, b"writes=") - w0 == 1 && st4(MA, b"wcache=") == 0 && rn == 11 && &rb[..11] == b"hello world");
+    close(f);
+
+    // notify STORE fills the cache: the next read is served without a READ, with the stored bytes.
+    let ok = ctl4(MA, b"S 3 8192 4096");
+    let f = open_in(MA, b"keep", O_RDONLY);
+    let r = st4(MA, b"reads=");
+    let n = rd_at(f, 8192, &mut buf);
+    verdict(b"fuse4_notify_store", ok && n == 4096 && pat_ok(&buf, 8192, 0x55) && st4(MA, b"reads=") == r);
+    // notify RETRIEVE returns cached bytes (the page just stored).
+    let ok = ctl4(MA, b"R 3 8192 4096");
+    let mut tries = 0; while st4(MA, b"retlen=") <= 0 && tries < 50 { usleep(20000); tries += 1; }
+    say(b"  retlen="); num(st4(MA, b"retlen=")); say(b" retb0="); num(st4(MA, b"retb0=")); say(b"\n");
+    verdict(b"fuse4_notify_retrieve", ok && st4(MA, b"retlen=") == 4096 && st4(MA, b"retb0=") == (pat(8192) ^ 0x55) as i64);
+    // INVAL_INODE data range: change the file silently, invalidate only page 1: page 0 stale, page 1 fresh.
+    let _ = rd_at(f, 0, &mut buf); let _ = rd_at(f, 4096, &mut buf);
+    ctl4(MA, b"M");
+    let ok = ctl4(MA, b"I 3 4096 4096");
+    let n0 = rd_at(f, 0, &mut buf); let s0 = n0 == 4096 && pat_ok(&buf, 0, 0);
+    let n1 = rd_at(f, 4096, &mut buf); let fresh = n1 == 4096 && pat_ok(&buf, 4096, 0x40);
+    verdict(b"fuse4_inval_inode_data_range", ok && s0 && fresh);
+    close(f);
+
+    // LSEEK: SEEK_DATA / SEEK_HOLE reach the daemon; ENXIO past the last data; a daemon without LSEEK answers generically.
+    let f = open_in(MA, b"sparse", O_RDONLY);
+    let l0 = st4(MA, b"lseeks=");
+    let d = lseek(f, 0, 3); let h = lseek(f, 4096, 4); let x = lseek(f, 8192, 3);
+    let xe = get_errno();
+    verdict(b"fuse4_lseek_data_hole", d == 4096 && h == 8192 && x < 0 && xe == 6 && st4(MA, b"lseeks=") - l0 == 3);
+    close(f);
+    let f = open_in(MA, b"nolseek", O_RDONLY);
+    let d = lseek(f, 100, 3); let h = lseek(f, 100, 4); let e = lseek(f, 16384, 3);
+    verdict(b"fuse4_lseek_enosys_generic", d == 100 && h == 16384 && e < 0 && get_errno() == 6);
+    close(f);
+
+    // FALLOCATE: arguments reach the daemon; a hole punch drops the cached range.
+    let f = open_in(MA, b"fa", O_RDWR);
+    let _ = rd_at(f, 0, &mut buf);
+    let r = syscall4(nr4::FALLOCATE, f as usize, 0, 0, 8192);
+    verdict(b"fuse4_fallocate_args", r == 0 && st4(MA, b"fas=") == 1 && st4(MA, b"famode=") == 0 && st4(MA, b"faoff=") == 0 && st4(MA, b"falen=") == 8192);
+    // KEEP_SIZE passes the VFS; the hole modes stop in handle_fallocate (EOPNOTSUPP, lane fsrange's file).
+    let r = syscall4(nr4::FALLOCATE, f as usize, 1, 8192, 4096);
+    verdict(b"fuse4_fallocate_keep_size_mode", r == 0 && st4(MA, b"famode=") == 1 && st4(MA, b"faoff=") == 8192 && st4(MA, b"fas=") == 2);
+    close(f);
+
+    // O_APPEND race: two writers, 100 records of 16 bytes each, no lost or overwritten record.
+    let pid = fork();
+    let me = if pid == 0 { b'B' } else { b'A' };
+    let f = open_in(MA, b"app", O_WRONLY | 0o2000);
+    let mut rec = [me; 16]; rec[15] = b'\n';
+    for _ in 0..100 { write(f, rec.as_ptr(), 16); }
+    close(f);
+    if pid == 0 { exit(0); }
+    let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+    verdict(b"fuse4_append_race_no_lost_bytes", st4(MA, b"appsz=") == 3200 && st4(MA, b"appa=") == 100 && st4(MA, b"appb=") == 100 && st4(MA, b"appovl=") == 0);
+
+    kill_child(pa);
+    umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
+
+    // ═══ mount B: WRITEBACK_CACHE (and noexec) ═══
+    let Some(pb) = mount4(MB, true, 2 | 8) else { verdict(b"fuse4_mount_b", false); return };
+    verdict(b"fuse4_mount_b", true);
+    // noexec mount: even an x-bit file does not run.
+    if BINLEN > 0 {
+        let mut bp = [0u8; 80]; pth(&mut bp, MB, b"bin");
+        let pid = fork();
+        if pid == 0 { let a: [*const u8; 3] = [bp.as_ptr(), b"f4x\0".as_ptr(), core::ptr::null()]; let e: [*const u8; 1] = [core::ptr::null()]; let r = execve(bp.as_ptr(), a.as_ptr(), e.as_ptr()); exit(if r < 0 && get_errno() == 13 { 55 } else { 56 }); }
+        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+        verdict(b"fuse4_noexec_mount_eacces", (st >> 8) & 0xff == 55);
+    }
+    // Writes land in the page cache: size and mtime are the kernel's at once, the daemon sees nothing until fsync.
+    let w = as_user(1000, || {
+        let f = open_in(MB, b"wb", O_RDWR);
+        if f < 0 { return false; }
+        let mut data = [0u8; 5000]; for (i, b) in data.iter_mut().enumerate() { *b = (i % 251) as u8 + 1; }
+        let ok = write(f, data.as_ptr(), 5000) == 5000;
+        let (sz, mt) = fstat_size_mtime(f);
+        let early = st4(MB, b"writes=") == 0 && st4(MB, b"wbsz=") == 0;
+        let mut back = [0u8; 5000];
+        let rn = rd_at(f, 0, &mut back);
+        let ok2 = ok && sz == 5000 && mt != 0 && early && rn == 5000 && back == data;
+        let r = syscall1(nr4::FSYNC, f as usize);
+        let late = st4(MB, b"writes=") >= 1 && st4(MB, b"wbsz=") == 5000 && st4(MB, b"wb0=") == 1;
+        close(f);
+        ok2 && r == 0 && late
+    });
+    verdict(b"fuse4_writeback_cache_size_mtime_deferred", w);
+    verdict(b"fuse4_writeback_write_has_cache_flag_and_creds", st4(MB, b"wcache=") >= 1 && st4(MB, b"wuid=") == 1000);
+    verdict(b"fuse4_writeback_mtime_pushed_to_daemon", st4(MB, b"setm=") >= 1);
+    // Flush on close: a second file written without fsync reaches the daemon at release.
+    let f = open_in(MB, b"app", O_WRONLY | 0o2000);
+    let rec = [b'A'; 16];
+    for _ in 0..10 { write(f, rec.as_ptr(), 16); }
+    let before = st4(MB, b"appsz=");
+    close(f);
+    verdict(b"fuse4_writeback_flush_on_close", before == 0 && st4(MB, b"appsz=") == 160);
+    // Append race under writeback cache.
+    let pid = fork();
+    let me = if pid == 0 { b'B' } else { b'A' };
+    let f = open_in(MB, b"app", O_WRONLY | 0o2000);
+    let mut rec = [me; 16]; rec[15] = b'\n';
+    for _ in 0..100 { write(f, rec.as_ptr(), 16); }
+    close(f);
+    if pid == 0 { exit(0); }
+    let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+    verdict(b"fuse4_append_race_writeback_no_lost_bytes", st4(MB, b"appsz=") == 160 + 3200 && st4(MB, b"appb=") == 100);
+    kill_child(pb);
+    umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
+    let _ = syscall3;
+}
