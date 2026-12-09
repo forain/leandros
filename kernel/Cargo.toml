@@ -81,6 +81,7 @@ vfs-server  = { path = "../servers/vfs" }
 evdev-server = { path = "../servers/evdev" }
 fuse-server = { path = "../servers/fuse" }
 memfs-server = { path = "../servers/memfs" }
+sysfs-server = { path = "../servers/sysfs" }
 drm-server = { path = "../servers/drm" }
 pipewire-server = { path = "../servers/pipewire" }
 f2fs-server = { path = "../servers/f2fs" }
