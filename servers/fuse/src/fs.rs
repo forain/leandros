@@ -12,7 +12,7 @@ use spin::{Mutex, Once};
 
 use crate::ops::Cr;
 use crate::proto::{self as px, u32_at, u64_at, ATTR_SZ, ENTRY_SZ};
-use crate::proto::{BATCH_FORGET, CREATE, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
+use crate::proto::{ACCESS, BATCH_FORGET, CREATE, FALLOCATE, FLUSH, FORGET, FSYNC, FSYNCDIR, GETATTR, GETXATTR, LINK, LISTXATTR, LOOKUP, MKDIR, MKNOD, OPEN, OPENDIR, READ, READDIR, READDIRPLUS, READLINK, RELEASE, RELEASEDIR, REMOVEXATTR, RENAME, RENAME2, RMDIR, SETATTR, SETXATTR, STATFS, SYMLINK, UNLINK, WRITE};
 use crate::proto::{F_ATOMIC_O_TRUNC, F_DO_READDIRPLUS, F_SETXATTR_EXT, NOTIFY_DELETE, NOTIFY_INVAL_ENTRY, NOTIFY_INVAL_INODE};
 use crate::transport::{FuseTransport, InitInfo};
 
@@ -27,14 +27,15 @@ const O_APPEND: u32 = 0o2000;
 #[derive(Clone, Copy)]
 pub struct FuseCfg { pub default_perms: bool, pub rdonly: bool, pub readdirplus: bool }
 
-struct Node { nlookup: u64, kind: u32, gen: u64 }
+struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64 }
 #[derive(Clone, Copy)]
 struct Hd { uid: u32, gid: u32, pid: u32, dir: bool, noop: bool }
 struct St {
     nodes: BTreeMap<u64, Node>,
     handles: BTreeMap<(u64, u64), Vec<Hd>>,
-    /// CREATE answered an open too: the `open()` that follows takes it.
-    pending: BTreeMap<u64, (u64, u32)>,
+    /// Lookup counter: `Node::tick` of a node answered last (least recently used goes first).
+    clock: u64,
+    no_access: bool,
     no_create: bool,
     no_open: bool,
     no_opendir: bool,
@@ -80,10 +81,10 @@ fn attr_of(b: &[u8], gen: u64) -> R<Attr> {
 impl FuseFs {
     pub fn new(tr: Arc<dyn FuseTransport>, cfg: FuseCfg) -> FuseFs {
         let mut nodes = BTreeMap::new();
-        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0 });
+        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
         FuseFs {
             tr, cfg, serve: Once::new(), ctr: Counters::default(),
-            st: Mutex::new(St { nodes, handles: BTreeMap::new(), pending: BTreeMap::new(), no_create: false, no_open: false, no_opendir: false }),
+            st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
     pub fn bind(&self, s: Weak<Serve>) { self.serve.call_once(|| s); }
@@ -117,17 +118,38 @@ impl FuseFs {
         let mut bad = false;
         {
             let mut s = self.st.lock();
+            s.clock += 1;
+            let tick = s.clock;
             match s.nodes.get_mut(&nodeid) {
                 Some(n) => {
+                    n.tick = tick;
                     n.nlookup += 1;
                     if n.kind != kind { n.kind = kind; n.gen = gen; changed = true; bad = true; }
                     else if n.gen != gen { n.gen = gen; changed = true; }
                 }
-                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen }); }
+                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick }); }
             }
         }
         if changed { if let Some(sv) = self.serve() { sv.bump_ns_gen(); } }
         if bad { Err(EIO) } else { Ok(()) }
+    }
+
+    /// Over `MAX_NODES`: FORGET the least recently answered half (never the root, `keep`, or a node
+    /// held by an open handle) and drop the generic caches that may still name them. Not a full
+    /// `drop_caches` on every lookup.
+    fn trim(&self, keep: Ino) {
+        let v: Vec<(u64, u64)> = {
+            let mut s = self.st.lock();
+            if s.nodes.len() <= MAX_NODES { return; }
+            let open: alloc::collections::BTreeSet<u64> = s.handles.keys().map(|k| k.0).collect();
+            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).map(|(id, n)| (n.tick, *id)).collect();
+            c.sort_unstable();
+            c.truncate(s.nodes.len() - MAX_NODES / 2);
+            c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
+        };
+        if v.is_empty() { return; }
+        if let Some(sv) = self.serve() { sv.bump_ns_gen(); }
+        self.forget(v);
     }
 
     fn check_kind(&self, ino: Ino, a: &Attr) -> R<()> {
@@ -286,7 +308,7 @@ impl InodeOps for FuseFs {
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
-        if self.st.lock().nodes.len() > MAX_NODES { if let Some(sv) = self.serve() { sv.drop_caches(); } }
+        self.trim(dir);
         match self.call(LOOKUP, dir.0, &Self::cr(cx), &[&nul(name)]) {
             // An ENOENT error carries no timeout: not cached (Linux revalidates it every time).
             Err(e) if e == ENOENT => Ok(Lookup::Neg(Some(0))),
@@ -353,29 +375,15 @@ impl InodeOps for FuseFs {
                 if t.is_empty() || t.len() > PATH_MAX || t.contains(&0) { return Err(EINVAL); }
                 self.entry_pos(&self.call(SYMLINK, dir.0, &cr, &[&nul(name), &nul(t)])?)?
             }
-            NewNode::Reg => {
-                let no_create = self.st.lock().no_create;
-                let mut done = None;
-                if !no_create {
-                    let mut h = [0u8; 16];
-                    p32(&mut h, 0, O_ACCMODE_RW | O_APPEND_NONE); p32(&mut h, 4, S_IFREG | pm); p32(&mut h, 8, umask);
-                    match self.call(CREATE, dir.0, &cr, &[&h, &nul(name)]) {
-                        Ok(r) => {
-                            if r.len() < ENTRY_SZ + 16 { return Err(EIO); }
-                            let e = self.entry_pos(&r)?;
-                            let (fh, fl) = (u64_at(&r, ENTRY_SZ), u32_at(&r, ENTRY_SZ + 8));
-                            self.st.lock().pending.insert(e.ino.0, (fh, fl));
-                            done = Some(e);
-                        }
-                        Err(e) if e == ENOSYS => self.st.lock().no_create = true,
-                        Err(e) => return Err(e),
-                    }
+            NewNode::Reg => match self.mknod(dir, name, S_IFREG | pm, 0, umask, &cr) {
+                Err(e) if e == ENOSYS => {
+                    // No MKNOD: CREATE and close the handle again.
+                    let (e, h) = self.create_open(dir, name, mode, O_ACCMODE_RW, cx)?;
+                    if let Some((fh, _)) = h { self.do_release(e.ino, fh, cx); }
+                    e
                 }
-                match done {
-                    Some(e) => e,
-                    None => self.mknod(dir, name, S_IFREG | pm, 0, umask, &cr)?,
-                }
-            }
+                r => r?,
+            },
             NewNode::Chr(d) => self.mknod(dir, name, S_IFCHR | pm, d, umask, &cr)?,
             NewNode::Blk(d) => self.mknod(dir, name, S_IFBLK | pm, d, umask, &cr)?,
             NewNode::Fifo => self.mknod(dir, name, S_IFIFO | pm, 0, umask, &cr)?,
@@ -383,6 +391,52 @@ impl InodeOps for FuseFs {
             NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP),
         };
         Ok(ent)
+    }
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.known(dir)?;
+        if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
+        let cr = Self::cr(cx);
+        let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
+        let pm = perm & !umask;
+        if self.st.lock().no_create { return self.mknod(dir, name, S_IFREG | pm, 0, umask, &cr).map(|e| (e, None)); }
+        // The caller's open flags go to the server as they are (O_CREAT/O_EXCL/O_TRUNC/O_APPEND included).
+        let mut h = [0u8; 16];
+        p32(&mut h, 0, flags); p32(&mut h, 4, S_IFREG | pm); p32(&mut h, 8, umask);
+        match self.call(CREATE, dir.0, &cr, &[&h, &nul(name)]) {
+            Ok(r) => {
+                if r.len() < ENTRY_SZ + 16 { return Err(EIO); }
+                let (fh, fl) = (u64_at(&r, ENTRY_SZ), u32_at(&r, ENTRY_SZ + 8));
+                let e = match self.entry_pos(&r) {
+                    Ok(e) => e,
+                    Err(er) => {
+                        // The server opened a handle for an entry we refuse: give it back.
+                        let mut b = [0u8; 24];
+                        p64(&mut b, 0, fh);
+                        if u64_at(&r, 0) != 0 { let _ = self.call(RELEASE, u64_at(&r, 0), &cr, &[&b]); }
+                        return Err(er);
+                    }
+                };
+                // The handle belongs to this open: returned directly, never parked by node id.
+                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false });
+                Ok((e, Some((Fh(fh), open_flags(fl)))))
+            }
+            Err(e) if e == ENOSYS => {
+                self.st.lock().no_create = true;
+                self.mknod(dir, name, S_IFREG | pm, 0, umask, &cr).map(|e| (e, None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
+        self.known(ino)?;
+        if self.st.lock().no_access { return Ok(()); }
+        let mut b = [0u8; 8];
+        p32(&mut b, 0, mask & 7);
+        match self.call(ACCESS, ino.0, &Self::cr(cx), &[&b]) {
+            Ok(_) => Ok(()),
+            Err(e) if e == ENOSYS => { self.st.lock().no_access = true; Ok(()) }
+            Err(e) => Err(e),
+        }
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         self.known(ino)?; self.known(dir)?;
@@ -445,7 +499,6 @@ impl InodeOps for FuseFs {
 }
 
 const O_ACCMODE_RW: u32 = 2;
-const O_APPEND_NONE: u32 = 0;
 
 fn xname(ns: XattrNs, name: &[u8]) -> Vec<u8> {
     let p: &[u8] = match ns { XattrNs::User => b"user.", XattrNs::Trusted => b"trusted.", XattrNs::Security => b"security.", XattrNs::System => b"system." };
@@ -466,11 +519,6 @@ impl FuseFs {
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
         self.known(ino)?;
         let isdir = dir || self.is_dir(ino);
-        let pend = self.st.lock().pending.remove(&ino.0);
-        if let Some((fh, fl)) = pend {
-            self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false });
-            return Ok((Fh(fh), open_flags(fl)));
-        }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };

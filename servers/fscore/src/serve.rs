@@ -324,6 +324,11 @@ impl Serve {
     /// (the redirect key). `follow`: follow a final symlink. A trailing slash follows and needs a
     /// directory.
     pub fn walk(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx) -> Result<Node, Wr> {
+        self.walk_ch(host, rel, full, follow, c, cx, None)
+    }
+
+    /// `walk`; `chain` receives the inode chain from the volume root to the result (inclusive).
+    pub fn walk_ch(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>) -> Result<Node, Wr> {
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
         let mut comps: VecDeque<Vec<u8>> = rel.split(|&b| b == b'/').map(|s| s.to_vec()).collect();
@@ -399,11 +404,13 @@ impl Serve {
             }
             if last {
                 if trailing && !node.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
+                if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); ch.push(node.ino); }
                 return Ok(node);
             }
             if !node.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
             stack.push(node);
         }
+        if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); }
         Ok(stack.pop().unwrap())
     }
 
@@ -435,7 +442,11 @@ impl Serve {
         let seq = self.inval_seq.load(SeqCst);
         let ep = self.epoch();
         if self.inval_seq.load(SeqCst) != seq { return; }
-        self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
+        // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
+        // "no ACL" (the next iview loads it).
+        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK {
+            self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
+        }
         self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
     }
     pub fn close(&self, fid: u64) {
@@ -534,7 +545,12 @@ impl Serve {
                         let want = a(1) as u32 & 7;
                         let k = n.v.attr.kind();
                         if want & 2 != 0 && ro && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return er(EROFS); }
+                        // X_OK on a non-directory needs at least one x bit whoever asks and whatever
+                        // does the permission checking (Linux generic_permission / path_noexec).
+                        if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return er(EACCES); }
                         if want != 0 && !self.mayf(&c, &n.v, want as u8) { return er(EACCES); }
+                        // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
+                        if want != 0 && self.noperm { if let Err(e) = self.fs.remote_access(Ino(n.ino), want, &cx) { return er(e); } }
                         reply(0)
                     }
                     Err(r) => self.wr(host, r),
@@ -571,8 +587,12 @@ impl Serve {
     }
 
     fn open(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
+        self.open_x(host, msg, host.cstr(arg(msg, 0)), c, cx, 8)
+    }
+
+    /// `open(2)` of `full`. `budget`: dangling-symlink hops / EEXIST retries still allowed.
+    fn open_x(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx, budget: u32) -> Message {
         let a = |n| arg(msg, n);
-        let full = host.cstr(a(0));
         let flags = a(1);
         let ro = self.info.features.has(FsFeatures::RDONLY);
         let acc = flags & O_ACCMODE;
@@ -581,9 +601,26 @@ impl Serve {
         let node = match self.walk(host, rel(self.prefix, full), full, follow, c, cx) {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
+                // O_CREAT through a dangling symlink creates its target.
+                if follow && budget > 0 {
+                    if let Ok(l) = self.walk(host, rel(self.prefix, full), full, false, c, cx) {
+                        if l.v.attr.kind() == S_IFLNK {
+                            let mut t = Vec::new();
+                            if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
+                            if t.first() == Some(&b'/') {
+                                host.redirect(&normalize(full), &t);
+                                return reply(LINK_REDIRECT_ERR);
+                            }
+                            let mut nf: Vec<u8> = match full.iter().rposition(|&x| x == b'/') { Some(i) => full[..i].to_vec(), None => Vec::new() };
+                            nf.push(b'/');
+                            nf.extend_from_slice(&t);
+                            return self.open_x(host, msg, &nf, c, cx, budget - 1);
+                        }
+                    }
+                }
                 // A missing intermediate directory is ENOENT whatever the mount; only a missing
                 // final name on a read-only volume is EROFS.
-                if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, &c, &cx); }
+                if !ro && self.fs.trait_mutations() { return self.open_create(host, msg, full, c, cx, budget); }
                 if ro {
                     let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
                     let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
@@ -612,19 +649,33 @@ impl Serve {
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
         if !self.mayf(c, &node.v, want) { return er(EACCES); }
-        if !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations() && !self.fs.atomic_trunc() {
-            let sa = SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() };
-            if let Err(e) = self.fs.setattr(Ino(node.ino), &sa, cx) { return er(e); }
-            self.drop_inode(node.ino);
-        }
+        let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
+        // Truncating drops set-id bits (like any write) before the data goes.
+        if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }
         let (fh, _of) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
+        if trunc {
+            if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
+            else {
+                let sa = SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() };
+                let r = self.fs.setattr(Ino(node.ino), &sa, cx);
+                self.drop_inode(node.ino);
+                if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return er(e); }
+            }
+        }
         let f = OFile { ino: node.ino, dir, pos: 0, path: full.to_vec(), fh, flags };
+        match self.add_file(f) {
+            Some(slot) => reply(slot as i64),
+            None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }
+        }
+    }
+
+    /// Enter `f` into the open-file table (None: table full).
+    fn add_file(&self, f: OFile) -> Option<usize> {
         let mut g = self.files.lock();
-        let slot = match g.iter().position(|x| x.is_none()) {
-            Some(i) => { g[i] = Some(f); i }
-            None => { if g.len() >= 1 << 16 { return er(Errno(24)); } g.push(Some(f)); g.len() - 1 }
-        };
-        reply(slot as i64)
+        match g.iter().position(|x| x.is_none()) {
+            Some(i) => { g[i] = Some(f); Some(i) }
+            None => { if g.len() >= 1 << 16 { return None; } g.push(Some(f)); Some(g.len() - 1) }
+        }
     }
 
     fn getdents(&self, host: &dyn Host, slot: usize, buf: u64, count: usize) -> Message {

@@ -63,6 +63,17 @@ pub trait InodeOps {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()>;
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()>;
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry>;
+    /// `open(O_CREAT)` of a missing regular file: create it and (remote filesystems, one round trip)
+    /// open it with the caller's `flags` (O_ACCMODE|O_CREAT|O_EXCL|O_TRUNC|O_APPEND as sent by the
+    /// caller). `None` handle: the generic layer opens it afterwards. EEXIST without `O_EXCL` makes the
+    /// generic layer drop its negative dentry and open the existing file. Default: `create` only.
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.create(dir, name, NewNode::Reg, mode, cx).map(|e| (e, None))
+    }
+    /// Server-side permission check (FUSE_ACCESS) for filesystems that do their own permission
+    /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
+    /// such a call answers `Ok(())`.
+    fn remote_access(&self, _ino: Ino, _mask: u32, _cx: &Cx) -> R<()> { Ok(()) }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()>;
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()>;

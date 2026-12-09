@@ -287,6 +287,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     verdict(b"umount", r == 0);
     verdict(b"umount_gone", stat_mode_size(b"/tmp/fusemnt/hello\0").is_none());
     phase2();
+    phase3();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 
@@ -657,4 +658,232 @@ unsafe fn bench(serve: bool) {
     num((t1 - t0) / n); say(b" open_read_close_ns="); num((t2 - t1) / 1000); say(b"\n");
     umount2(MNT2.as_ptr(), 0);
     kill_child(pid);
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Phase 3: permission / creation / rename semantics of the generic write path, against a daemon that
+// keeps modes and owners (default mount: no default_permissions, allow_other).
+// ═════════════════════════════════════════════════════════════════════════════
+
+const MNT3: &[u8] = b"/tmp/fusemnt3\0";
+const NN: usize = 24;
+#[derive(Clone, Copy)]
+struct N3 { used: bool, parent: u64, name: [u8; 16], nlen: usize, mode: u32, uid: u32, gid: u32, size: u64 }
+const N3Z: N3 = N3 { used: false, parent: 0, name: [0; 16], nlen: 0, mode: 0, uid: 0, gid: 0, size: 0 };
+static mut T3: [N3; NN] = [N3Z; NN];
+#[derive(Clone, Copy)]
+struct S3 { cfh: u32, wfh: u32, relfh: u32, rel: u32, acc: u32, fhc: u32, creates: u32 }
+static mut ST3: S3 = S3 { cfh: 0, wfh: 0, relfh: 0, rel: 0, acc: 0, fhc: 100, creates: 0 };
+const N3_STATS: usize = 11;
+
+unsafe fn t3set(i: usize, parent: u64, name: &[u8], mode: u32, uid: u32, gid: u32, used: bool) {
+    let n = &mut T3[i];
+    n.used = used; n.parent = parent; n.nlen = name.len(); n.name[..name.len()].copy_from_slice(name);
+    n.mode = mode; n.uid = uid; n.gid = gid; n.size = 0;
+}
+unsafe fn t3init() {
+    t3set(1, 0, b"", 0o040755, 0, 0, true);
+    t3set(2, 1, b"plain", 0o100644, 0, 0, true);
+    t3set(3, 1, b"sticky", 0o041777, 0, 0, true);
+    t3set(4, 3, b"owned", 0o100644, 1000, 1000, true);
+    t3set(5, 1, b"sg", 0o100644, 1000, 50, true);
+    t3set(6, 1, b"suid", 0o104755, 1000, 1000, true);
+    t3set(7, 1, b"d", 0o040755, 0, 0, true);
+    t3set(8, 7, b"b", 0o040755, 0, 0, true);
+    t3set(9, 8, b"c", 0o040755, 0, 0, true);
+    t3set(10, 1, b"exe", 0o100755, 0, 0, true);
+    t3set(N3_STATS, 1, b"stats", 0o100644, 0, 0, true);
+    t3set(12, 1, b"ghost", 0o100644, 0, 0, false);
+    t3set(13, 1, b"ghost2", 0o100644, 0, 0, false);
+}
+unsafe fn t3find(parent: u64, name: &[u8]) -> Option<usize> {
+    (1..NN).find(|&i| T3[i].used && T3[i].parent == parent && &T3[i].name[..T3[i].nlen] == name)
+}
+unsafe fn t3attr(b: &mut [u8], i: usize) {
+    let n = T3[i];
+    p64(b, 0, i as u64); p64(b, 8, if i == N3_STATS { 128 } else { n.size }); p64(b, 16, 1);
+    p32(b, 60, n.mode); p32(b, 64, if n.mode & 0o170000 == 0o040000 { 2 } else { 1 });
+    p32(b, 68, n.uid); p32(b, 72, n.gid); p32(b, 80, 4096);
+}
+unsafe fn t3entry(b: &mut [u8], i: usize) {
+    for x in b[..128].iter_mut() { *x = 0; }
+    p64(b, 0, i as u64); t3attr(&mut b[40..], i);
+}
+
+unsafe fn daemon3(fd: i32) -> ! {
+    static mut REQ: [u8; 70000] = [0; 70000];
+    static mut OUT: [u8; 70000] = [0; 70000];
+    t3init();
+    loop {
+        let n = read(fd, REQ.as_mut_ptr(), REQ.len());
+        if n < 40 { exit(0); }
+        let rq = &REQ[..n as usize];
+        let op = u32at(rq, 4); let uniq = u64at(rq, 8); let node = u64at(rq, 16);
+        let body = &rq[40..];
+        let out = &mut OUT;
+        let mut err: i32 = 0; let mut blen = 0usize;
+        match op {
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
+            2 | 42 => continue,
+            1 => { // LOOKUP
+                let nm = &body[..body.len() - 1];
+                match t3find(node, nm) {
+                    Some(i) => { t3entry(&mut out[16..], i); blen = 128; }
+                    None if node == 1 && (nm == b"ghost" || nm == b"ghost2") => {
+                        // A negative entry the kernel may cache for a long time.
+                        for x in out[16..16 + 128].iter_mut() { *x = 0; }
+                        p64(&mut out[16..], 16, 1000); blen = 128;
+                    }
+                    None => err = -2,
+                }
+            }
+            3 => { p64(&mut out[16..], 0, 0); t3attr(&mut out[16 + 16..], node as usize); blen = 104; }
+            4 => { // SETATTR: mode, uid, gid, size
+                let v = u32at(body, 0); let i = node as usize;
+                if v & 1 != 0 { T3[i].mode = (T3[i].mode & !0o7777) | (u32at(body, 68) & 0o7777); }
+                if v & 2 != 0 { T3[i].uid = u32at(body, 76); }
+                if v & 4 != 0 { T3[i].gid = u32at(body, 80); }
+                if v & 8 != 0 { T3[i].size = u64at(body, 16); }
+                p64(&mut out[16..], 0, 0); t3attr(&mut out[16 + 16..], i); blen = 104;
+            }
+            14 | 27 => { ST3.fhc += 1; p64(&mut out[16..], 0, ST3.fhc as u64); blen = 16; }
+            15 => { // READ (stats only)
+                if node as usize == N3_STATS {
+                    let c = ST3; let mut t = [0u8; 160]; let mut o = 0;
+                    o = kv(&mut t, o, b"cfh=", c.cfh); o = kv(&mut t, o, b"wfh=", c.wfh); o = kv(&mut t, o, b"relfh=", c.relfh);
+                    o = kv(&mut t, o, b"rel=", c.rel); o = kv(&mut t, o, b"acc=", c.acc); o = kv(&mut t, o, b"creates=", c.creates);
+                    let off = u64at(body, 8) as usize; let sz = u32at(body, 16) as usize;
+                    if off < o { let k = (o - off).min(sz); out[16..16 + k].copy_from_slice(&t[off..off + k]); blen = k; }
+                }
+            }
+            16 => { // WRITE
+                let off = u64at(body, 8); let sz = u32at(body, 16);
+                ST3.wfh = u64at(body, 0) as u32;
+                let i = node as usize;
+                if off + sz as u64 > T3[i].size { T3[i].size = off + sz as u64; }
+                p32(&mut out[16..], 0, sz); blen = 8;
+            }
+            18 => { ST3.relfh = u64at(body, 0) as u32; ST3.rel += 1; }
+            25 | 29 | 38 => {}
+            34 => { ST3.acc += 1; } // ACCESS: allowed
+            35 => { // CREATE: flags, mode, umask, pad, name
+                let nm = &body[16..body.len() - 1];
+                ST3.creates += 1;
+                if node == 1 && (nm == b"ghost" || nm == b"ghost2") {
+                    let i = if nm == b"ghost" { 12 } else { 13 };
+                    T3[i].used = true; err = -17; // it exists now: the kernel's negative entry was stale
+                } else if nm.len() < 16 {
+                    match (14..NN).find(|&i| !T3[i].used) {
+                        Some(i) => {
+                            t3set(i, node, nm, 0o100000 | (u32at(body, 4) & 0o7777), 0, 0, true);
+                            t3entry(&mut out[16..], i);
+                            ST3.fhc += 1; ST3.cfh = ST3.fhc;
+                            p64(&mut out[16..], 128, ST3.fhc as u64); p32(&mut out[16..], 136, 0);
+                            blen = 144;
+                        }
+                        None => err = -28,
+                    }
+                } else { err = -36; }
+            }
+            10 | 11 => { // UNLINK / RMDIR
+                match t3find(node, &body[..body.len() - 1]) { Some(i) => T3[i].used = false, None => err = -2 }
+            }
+            12 | 45 => {} // RENAME / RENAME2: accepted, nothing moves
+            17 => { p64(&mut out[16..], 0, 100); p64(&mut out[16..], 8, 50); p64(&mut out[16..], 16, 50); p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            _ => err = -38,
+        }
+        p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        write(fd, out.as_ptr(), 16 + blen);
+    }
+}
+
+#[cfg(target_arch = "aarch64")] const SYS_FACCESSAT: usize = 48;
+#[cfg(target_arch = "x86_64")]  const SYS_FACCESSAT: usize = 269;
+#[cfg(target_arch = "aarch64")] const SYS_RENAMEAT2: usize = 276;
+#[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT2: usize = 316;
+
+unsafe fn access_rc(path: &[u8], mode: usize) -> isize {
+    syscall4(SYS_FACCESSAT, AT_FDCWD as usize, path.as_ptr() as usize, mode, 0)
+}
+unsafe fn renameat2_rc(old: &[u8], new: &[u8], flags: usize) -> isize {
+    leandros_libc::syscall::syscall5(SYS_RENAMEAT2, AT_FDCWD as usize, old.as_ptr() as usize, AT_FDCWD as usize, new.as_ptr() as usize, flags)
+}
+/// errno of the last failed libc call, 0 when `r >= 0`.
+unsafe fn en(r: i32) -> i32 { if r >= 0 { 0 } else { get_errno() } }
+unsafe fn stats3(key: &[u8]) -> i64 {
+    let mut b = [0u8; 160];
+    let n = slurp(b"/tmp/fusemnt3/stats\0", &mut b);
+    if n <= 0 { return -1000; }
+    kvget(&b[..n as usize], key)
+}
+
+unsafe fn phase3() {
+    let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    if fd < 0 { verdict(b"fuse3_open_dev", false); return; }
+    mkdir(MNT3.as_ptr(), 0o755);
+    let pid = fork();
+    if pid == 0 { daemon3(fd); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
+    let r = mount(b"fuse3fs\0".as_ptr(), MNT3.as_ptr(), b"fuse.fuse3fs\0".as_ptr(), 2, opts.as_ptr());
+    verdict(b"fuse3_mount", r == 0);
+    if r != 0 { kill_child(pid); return; }
+    close(fd);
+    let m = |p: &[u8]| stat_mode_size(p).map(|x| x.0);
+
+    // X_OK on a 0644 file is refused even though the daemon does the permission checking; a 0755
+    // file asks the daemon (FUSE_ACCESS).
+    let a0 = stats3(b"acc=");
+    verdict(b"fuse3_access_x_0644_eacces", access_rc(b"/tmp/fusemnt3/plain\0", 1) == -13);
+    verdict(b"fuse3_access_r_ok", access_rc(b"/tmp/fusemnt3/plain\0", 4) == 0);
+    verdict(b"fuse3_access_x_0755_asks_daemon", access_rc(b"/tmp/fusemnt3/exe\0", 1) == 0 && stats3(b"acc=") > a0);
+
+    // Sticky directory: another user cannot unlink a file they do not own, even with no kernel permission checks.
+    verdict(b"fuse3_sticky_unlink_eperm", as_user(2000, || { let r = unlink(b"/tmp/fusemnt3/sticky/owned\0".as_ptr()); r < 0 && get_errno() == 1 }));
+    verdict(b"fuse3_sticky_owner_may_unlink", as_user(1000, || unlink(b"/tmp/fusemnt3/sticky/owned\0".as_ptr()) == 0));
+
+    // chmod g+s by a non-member of the file's group clears S_ISGID.
+    let c = as_user(1000, || chmod(b"/tmp/fusemnt3/sg\0".as_ptr(), 0o2755) == 0);
+    verdict(b"fuse3_chmod_sgid_cleared", c && m(b"/tmp/fusemnt3/sg\0").map_or(false, |x| x & 0o7777 == 0o755));
+
+    // A write by anyone drops S_ISUID.
+    let w = as_user(1000, || {
+        let f = open(b"/tmp/fusemnt3/suid\0".as_ptr(), O_WRONLY, 0);
+        let n = if f >= 0 { write(f, b"x".as_ptr(), 1) } else { -1 };
+        if f >= 0 { close(f); }
+        n == 1
+    });
+    verdict(b"fuse3_write_clears_suid", w && m(b"/tmp/fusemnt3/suid\0").map_or(false, |x| x & 0o4000 == 0 && x & 0o777 == 0o755));
+
+    // O_EXCL against a stale negative entry: the server says it exists -> EEXIST. Without O_EXCL the name is just opened.
+    let _ = m(b"/tmp/fusemnt3/ghost\0");
+    let x = open(b"/tmp/fusemnt3/ghost\0".as_ptr(), O_WRONLY | 0o100 | 0o200, 0o644);
+    verdict(b"fuse3_excl_stale_negative_eexist", x < 0 && get_errno() == 17);
+    let _ = m(b"/tmp/fusemnt3/ghost2\0");
+    let y = open(b"/tmp/fusemnt3/ghost2\0".as_ptr(), O_WRONLY | 0o100, 0o644);
+    verdict(b"fuse3_creat_stale_negative_opens", y >= 0);
+    if y >= 0 { close(y); }
+
+    // CREATE hands the handle straight back: the write and the release carry it.
+    let f = open(b"/tmp/fusemnt3/cf1\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let wn = if f >= 0 { write(f, b"abc".as_ptr(), 3) } else { -1 };
+    if f >= 0 { close(f); }
+    let mut sb = [0u8; 160];
+    let sn = slurp(b"/tmp/fusemnt3/stats\0", &mut sb);
+    let snap = if sn > 0 { &sb[..sn as usize] } else { &sb[..0] };
+    let (cfh, wfh, rfh) = (kvget(snap, b"cfh="), kvget(snap, b"wfh="), kvget(snap, b"relfh="));
+    verdict(b"fuse3_create_fh_used_for_io", wn == 3 && cfh > 0 && wfh == cfh && rfh == cfh);
+
+    // rename: loops, type mismatches, flags. (Trailing slashes never reach the filesystem: the VFS strips
+    // them before dispatch; fscore's handling of them is for when it stops doing that.)
+    verdict(b"fuse3_rename_into_self_einval", { let r = rename(b"/tmp/fusemnt3/d\0".as_ptr(), b"/tmp/fusemnt3/d/b/c\0".as_ptr()); en(r) == 22 });
+    verdict(b"fuse3_rename_over_ancestor_enotempty", { let r = rename(b"/tmp/fusemnt3/d/b/c\0".as_ptr(), b"/tmp/fusemnt3/d\0".as_ptr()); en(r) == 39 });
+    verdict(b"fuse3_rename_dir_over_file_enotdir", { let r = rename(b"/tmp/fusemnt3/d\0".as_ptr(), b"/tmp/fusemnt3/plain\0".as_ptr()); en(r) == 20 });
+    verdict(b"fuse3_rename_file_over_dir_eisdir", { let r = rename(b"/tmp/fusemnt3/plain\0".as_ptr(), b"/tmp/fusemnt3/d\0".as_ptr()); en(r) == 21 });
+    verdict(b"fuse3_rename_bad_flags_einval", renameat2_rc(b"/tmp/fusemnt3/plain\0", b"/tmp/fusemnt3/zz\0", 0x80) == -22
+        && renameat2_rc(b"/tmp/fusemnt3/plain\0", b"/tmp/fusemnt3/zz\0", 3) == -22);
+
+    kill_child(pid);
+    umount2(MNT3.as_ptr(), 0);
 }

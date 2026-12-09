@@ -76,8 +76,23 @@ mount option `fscore=0|1` per mount.
   descriptors follow renames and read "(deleted)"); `FileOps::read_file/write_file/fallocate_fh` (handle +
   `Cx`), `InodeOps::getattr_ttl/lookup2`, `SuperOps::atomic_trunc`, `Host::get`, `Serve::{file_info,seed,drop_inode}`.
   The create-mode argument is the packed `xattr::pack_create_mode` value (mode | umask << 16).
+* **Review fixes (lane fuse1fix, 2026-12-09)** in the generic write path (`serve/mutate.rs`, reused by f2fs/tmpfs):
+  X_OK on a non-directory without an x bit is always EACCES, and without `default_permissions` `VFS_ACCESS` asks the
+  filesystem (`InodeOps::remote_access` = FUSE_ACCESS, ENOSYS remembered); sticky and `protected_hardlinks` run under
+  NOPERM too; chmod clears S_ISGID through `chmod_filter_mode_c`; one `Serve::kill_priv` (`kill_priv_at` for the
+  direct data path) drops set-id bits before write, ftruncate, O_TRUNC open, fallocate, and chown drops them
+  itself; `InodeOps::create_open` sends the caller's open flags in one CREATE and returns the handle (no per-ino
+  parking; EEXIST without O_EXCL drops the negative dentry and re-opens; the handle is released on EMFILE and on a
+  refused entry); rename checks flags, ancestor loops (EINVAL / ENOTEMPTY), dir/non-dir types, same-inode no-op,
+  sticky on both sides, MAY_WRITE on a directory moved to another parent, and only ENOENT means "no target";
+  `parent_walk` returns the inode chain and the trailing-slash flag; O_CREAT through a dangling symlink creates
+  its target; O_TRUNC opens first, then truncates (handle released on error); chown/chmod/utimens use
+  CAP_CHOWN/CAP_FOWNER over the inode; ACL xattrs are validated and mapped to kernel ids; `seed` does not cache
+  "no ACL" on ACL filesystems; `DevTransport` carries the connection generation (`open_id`); over 262144 nodes the
+  least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
+  filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
-  daemon; `access(2)` without default_permissions is answered by existence only; page cache/mmap/exec, WRITEBACK_CACHE,
+  daemon; page cache/mmap/exec, WRITEBACK_CACHE,
   KEEP_CACHE/DIRECT_IO policy, POLL, IOCTL, LSEEK, COPY_FILE_RANGE, STORE/RETRIEVE are lane fuse2.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per

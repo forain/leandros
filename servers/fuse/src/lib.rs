@@ -146,10 +146,18 @@ fn build(op: u32, unique: u64, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) -> Vec
 }
 
 /// Queue a request that gets no reply (FORGET, INTERRUPT).
-pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) {
+pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) { post_g(ci, None, op, nodeid, c, parts) }
+
+/// `conn_mut` that also insists on the connection generation (`open_id`) a transport was built
+/// for: a slot reused by a newer connection is not the one the caller talks to.
+pub(crate) fn conn_g(g: &mut Vec<Option<Conn>>, ci: usize, gen: Option<u32>) -> Option<&mut Conn> {
+    conn_mut(g, ci).filter(|c| gen.map_or(true, |x| c.open_id == x))
+}
+
+pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) {
     {
         let mut g = CONNS.lock();
-        let Some(cn) = conn_mut(&mut g, ci) else { return };
+        let Some(cn) = conn_g(&mut g, ci, gen) else { return };
         if cn.dead { return; }
         let u = cn.next_unique; cn.next_unique += 1;
         cn.pending.push_back(build(op, u, nodeid, c, parts));
@@ -159,11 +167,13 @@ pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]
 }
 
 /// Queue a request that wants a reply; returns its unique id.
-pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) -> Result<u64, i32> {
+pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts) }
+
+pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]) -> Result<u64, i32> {
     let unique;
     {
         let mut g = CONNS.lock();
-        let cn = conn_mut(&mut g, ci).ok_or(ENOTCONN)?;
+        let cn = conn_g(&mut g, ci, gen).ok_or(ENOTCONN)?;
         if cn.dead { return Err(ENOTCONN); }
         unique = cn.next_unique; cn.next_unique += 1;
         cn.inflight.push((unique, op, true));
@@ -175,22 +185,24 @@ pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]
 }
 
 /// Park until the daemon answers `unique`. `Ok(body)` or `Err(-errno)`.
-pub(crate) fn wait(ci: usize, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> {
+pub(crate) fn wait(ci: usize, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> { wait_g(ci, None, unique, c) }
+
+pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &ops::Cr) -> Result<Vec<u8>, i32> {
     loop {
-        if let Some(r) = take_reply(ci, unique) { return r; }
+        if let Some(r) = take_reply(ci, gen, unique) { return r; }
         if sched::has_deliverable_signal() {
             {
                 let mut g = CONNS.lock();
-                if let Some(cn) = conn_mut(&mut g, ci) {
+                if let Some(cn) = conn_g(&mut g, ci, gen) {
                     if let Some(i) = cn.inflight.iter().position(|e| e.0 == unique) { cn.inflight[i].2 = false; }
                     cn.replies.retain(|r| r.0 != unique);
                 }
             }
-            post(ci, INTERRUPT, 0, c, &[&unique.to_le_bytes()]);
+            post_g(ci, gen, INTERRUPT, 0, c, &[&unique.to_le_bytes()]);
             return Err(-4);
         }
         sched::block_on_poll_prepare_until(sched::monotonic_ns() + 2_000_000);
-        if let Some(r) = take_reply(ci, unique) { sched::block_on_poll_cancel(); return r; }
+        if let Some(r) = take_reply(ci, gen, unique) { sched::block_on_poll_cancel(); return r; }
         sched::block_on_poll_commit();
     }
 }
@@ -201,9 +213,9 @@ pub(crate) fn call(ci: usize, op: u32, nodeid: u64, c: &ops::Cr, parts: &[&[u8]]
     wait(ci, u, c)
 }
 
-fn take_reply(ci: usize, unique: u64) -> Option<Result<Vec<u8>, i32>> {
+fn take_reply(ci: usize, gen: Option<u32>, unique: u64) -> Option<Result<Vec<u8>, i32>> {
     let mut g = CONNS.lock();
-    let Some(cn) = conn_mut(&mut g, ci) else { return Some(Err(ENOTCONN)) };
+    let Some(cn) = conn_g(&mut g, ci, gen) else { return Some(Err(ENOTCONN)) };
     if let Some(i) = cn.replies.iter().position(|r| r.0 == unique) {
         let (_, e, d) = cn.replies.remove(i);
         cn.inflight.retain(|x| x.0 != unique);
@@ -397,7 +409,7 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
     };
     if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
         let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true };
-        let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci }), cfg));
+        let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
         fsx.bind(Arc::downgrade(&sv));
         fscore::serve::register(p, sv.clone());

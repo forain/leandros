@@ -643,6 +643,11 @@ pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, ap
         let Some((ino, dir, fh, _, flags)) = sv.file_info(fid) else { return -9 };
         if dir { return -21; }
         if flags & 3 == 0 { return -9; }
+        // A write drops the set-id bits (before the data goes).
+        if count > 0 {
+            let cx = fast_cx(&c);
+            if let Err(e) = sv.kill_priv_at(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns()) { return e.neg() as isize; }
+        }
         if append {
             pos = match sv.fs.getattr_ttl(fscore::Ino(ino)) { Ok((a, _)) => a.size, Err(e) => return e.neg() as isize };
         }
