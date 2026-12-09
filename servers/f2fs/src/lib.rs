@@ -7386,8 +7386,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         }
         {
             let a = nat_lookup(ms, ino);
-            let iblk = ms.cache.read(ms.dev, a as u64);
-            let fmt = inode_mode(iblk) & S_IFMT;
+            let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
             // Linux order: type (EISDIR above) -> permission (above) -> IS_IMMUTABLE/IS_APPEND, which
             // concern regular files only (FIFOs and device nodes are unaffected for open). Root is not exempt.
             if fmt == S_IFREG {
@@ -7397,6 +7396,7 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
                 if fl & FS_APPEND_FL != 0 && (trunc || (writable && (flags & O_APPEND) == 0)) { return err_reply(-1); }
                 if (writable || trunc) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
             }
+            let iblk = ms.cache.read(ms.dev, a as u64);
             if fmt == S_IFCHR || fmt == S_IFBLK {
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
