@@ -782,8 +782,23 @@ impl fscore::FileOps for Commit {
 /// Per-mount error sequences (one `Mappings` per port, leaked: a mount's lifetime is the boot's).
 fn maps_of(port: u32) -> &'static fscore::filemap::Mappings {
     static MAPS: Mutex<alloc::collections::BTreeMap<u32, &'static fscore::filemap::Mappings>> = Mutex::new(alloc::collections::BTreeMap::new());
+    // One-entry lock-free cache: the read hot path asks for the same mount over and over.
+    static LAST_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+    static LAST_MAP: atomic::AtomicPtr<fscore::filemap::Mappings> = atomic::AtomicPtr::new(core::ptr::null_mut());
+    if port != 0 && LAST_PORT.load(atomic::Ordering::Acquire) == port {
+        let p = LAST_MAP.load(atomic::Ordering::Acquire);
+        // Re-check the port: a writer zeroes it before swapping the map.
+        if !p.is_null() && LAST_PORT.load(atomic::Ordering::Acquire) == port { return unsafe { &*p }; }
+    }
     let mut g = MAPS.lock();
-    if let Some(m) = g.get(&port) { return m; }
+    if let Some(m) = g.get(&port) {
+        // Publish map first, then port; a racing reader that sees the new port but the old map
+        // re-checks nothing, so write port=0 first to invalidate.
+        LAST_PORT.store(0, atomic::Ordering::Release);
+        LAST_MAP.store(*m as *const _ as *mut _, atomic::Ordering::Release);
+        LAST_PORT.store(port, atomic::Ordering::Release);
+        return m;
+    }
     let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(fscore::filemap::Mappings::new()));
     g.insert(port, m);
     m
@@ -844,7 +859,7 @@ impl fscore::AddressSpaceOps for F2fsFs {
 /// Read through the shared filemap when the mount is on `Serve` (None = the old `pc_read`).
 pub(crate) fn fm_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize, fault: bool) -> Option<isize> {
     if !SERVE_ANY.load(atomic::Ordering::Acquire) { return None; }
-    fscore::serve::get(port)?;
+    if !fscore::serve::has(port) { return None; }
     let key = page_cache_key(port, ino);
     let size = match mm::pagecache::file_size(key) {
         Some(s) => s,

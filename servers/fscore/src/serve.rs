@@ -930,4 +930,6 @@ pub fn register(port: u32, s: Arc<Serve>) {
     g.push((port, s));
 }
 pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
+/// True when `port` has a registered `Serve` (no Arc clone: read hot path).
+pub fn has(port: u32) -> bool { SERVES.lock().iter().any(|e| e.0 == port) }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.lock().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }
