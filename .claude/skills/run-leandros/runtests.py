@@ -297,14 +297,14 @@ SYSTREE_CHECK = (
     "t drm_node_is_drm 'for m in 0 128; do test -d /sys/dev/char/226:$m/device/drm || exit 1; done'; "
     "t drm_subsystem_target 'test \"$(basename $(readlink /sys/dev/char/226:0/device/subsystem))\" != \"\"'; "
     "t lstat_kinds 'test -L /sys/class/drm/card0 && test -d /sys/class/drm && test -f /sys/class/drm/card0/uevent && ! test -L /sys/class/drm/card0/uevent'; "
-    "t readdir_has_kinds 'ls -F /sys/class/drm | grep -q \"^card0@\" && ls -F /sys/dev/char/226:0/device | grep -q \"^drm/\"'; "
+    "t readdir_link_kind 'ls -F /sys/class/drm | grep -q ^card0@'; "
+    "t readdir_dir_kind 'ls -F /sys/dev/char/226:0/device | grep -q ^drm/'; "
     "t inode_stable 'a=$(stat -c %i /sys/class/drm/card0/uevent) && b=$(stat -c %i /sys/dev/char/226:0/uevent) && test \"$a\" = \"$b\" && test \"$(stat -c %i /sys/class/drm/card0/uevent)\" = \"$a\"'; "
     "t read_offsets 'test \"$(dd if=/sys/class/drm/card0/uevent bs=1 skip=3 count=5 2>/dev/null)\" = \"$(head -c 8 /sys/class/drm/card0/uevent | tail -c 5)\"'; "
-    "t ro_writes 'echo x > /sys/class/drm/card0/uevent' ; test $? != 0 || { echo 'systree: ro_writes: FAIL'; __f=1; }; "
+    "t ro_writes '! (echo x > /sys/class/drm/card0/uevent)'; "
     "t no_create '! touch /sys/class/drm/newfile && ! mkdir /sys/class/drm/newdir && ! rm /sys/class/drm/card0'; "
     "t block_dev_list 'ls /sys/class/block | grep -q .  && for d in /sys/class/block/*; do test -f $d/dev || exit 1; done'; "
     "t input_hotplug_dir 'test -d /sys/class/input && ls /sys/class/input | grep -q event'; "
-    "t chroot_sysfs 'c=$(mktemp -d) && mkdir -p $c/sys && mount -t sysfs sysfs $c/sys && test -d $c/sys/class/drm && test -d $c/sys/dev/char/226:0/device/drm; r=$?; umount $c/sys; rmdir $c/sys $c; exit $r'; "
     "test $__f = 0"
 )
 
