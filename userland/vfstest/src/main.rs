@@ -907,6 +907,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // home volume attached, /home is the root's own and they run there.
     mkdir(F2FS_DIR.as_ptr(), 0o755);
 
+    if !test_fifo_f2fs() { failures += 1; }
     if !test_blockdev_full_read() { failures += 1; }
     if !test_proc_partitions() { failures += 1; }
     if !test_proc_diskstats() { failures += 1; }
@@ -1568,6 +1569,105 @@ unsafe fn test_append_after_lseek(dir: &[u8], name: &[u8]) -> bool {
 #[cfg(target_arch = "x86_64")]  const SYS_PPOLL_: usize = 271;
 #[cfg(target_arch = "aarch64")] const SYS_PSELECT6_: usize = 72;
 #[cfg(target_arch = "x86_64")]  const SYS_PSELECT6_: usize = 270;
+
+#[cfg(target_arch = "aarch64")] const SYS_MKNODAT_: usize = 33;
+#[cfg(target_arch = "x86_64")]  const SYS_MKNODAT_: usize = 259;
+
+unsafe fn mkfifo_(path: *const u8) -> i32 {
+    let r = syscall4(SYS_MKNODAT_, AT_FDCWD as usize, path as usize, 0o010644, 0);
+    if r < 0 { set_errno(-r as i32); -1 } else { 0 }
+}
+
+/// poll(2) one fd for `ev`; returns revents (0 on timeout 0).
+unsafe fn poll1_(fd: i32, ev: u8) -> u8 {
+    let mut pfd = [0u8; 8];
+    pfd[..4].copy_from_slice(&fd.to_le_bytes());
+    pfd[4] = ev;
+    let ts = [0i64; 2];
+    let n = syscall5(SYS_PPOLL_, pfd.as_mut_ptr() as usize, 1, ts.as_ptr() as usize, 0, 8);
+    if n < 1 { 0 } else { pfd[6] }
+}
+
+/// Named FIFOs on the f2fs volume (lane svcfix): shared pipe ring per inode, ENXIO for a writer without a
+/// reader, O_RDWR works, EOF after the last writer closes, EPIPE/SIGPIPE after the last reader closes,
+/// no POLLHUP before the first writer, an unlinked FIFO's ring is not joined by a new FIFO, and the
+/// parent directory's mtime moves on create / unlink / rename.
+unsafe fn test_fifo_f2fs() -> bool {
+    let name = b"fifo_f2fs\0";
+    let root = b"/home/.vfstest";
+    let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/ff_a");
+    let mut bb = [0u8; 96]; let b = mkpath(&mut bb, root, b"/ff_b");
+    let mut cb = [0u8; 96]; let c = mkpath(&mut cb, root, b"/ff_c");
+    unlink(a); unlink(b); unlink(c);
+    let ns = |t: (i64, i64)| t.0 * 1_000_000_000 + t.1;
+    let dir = F2FS_DIR.as_ptr();
+    let mut ok = true;
+    macro_rules! chk { ($c:expr) => { if !$c { ok = false; } } }
+    let m0 = raw_mtime(dir).map(ns).unwrap_or(0);
+    usleep(30_000);
+    chk!(mkfifo_(a) == 0);
+    let m1 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m1 > m0);
+    // Writer with no reader: ENXIO.
+    chk!(open(a, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == 6);
+    // Reader first: no POLLHUP before a writer, read does not return EOF.
+    let r = open(a, O_RDONLY | O_NONBLOCK, 0);
+    chk!(r >= 0);
+    chk!(poll1_(r, 1) & 0x10 == 0);
+    let mut buf = [0u8; 8];
+    chk!(read(r, buf.as_mut_ptr(), 8) == -1 && get_errno() == EAGAIN);
+    let w = open(a, O_WRONLY | O_NONBLOCK, 0);
+    chk!(w >= 0);
+    chk!(write(w, b"hi".as_ptr(), 2) == 2);
+    chk!(poll1_(r, 1) & 1 != 0);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 2 && buf[0] == b'h');
+    close(w);
+    // Last writer gone: EOF + POLLHUP.
+    chk!(poll1_(r, 1) & 0x10 != 0);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0);
+    // Unlinked while open; a new FIFO (possibly the same inode number) does not share the ring.
+    chk!(unlink(a) == 0);
+    chk!(mkfifo_(b) == 0);
+    let r2 = open(b, O_RDONLY | O_NONBLOCK, 0);
+    let w2 = open(b, O_WRONLY | O_NONBLOCK, 0);
+    chk!(r2 >= 0 && w2 >= 0);
+    chk!(write(w2, b"zz".as_ptr(), 2) == 2);
+    chk!(read(r, buf.as_mut_ptr(), 8) == 0); // old ring: still just EOF
+    chk!(read(r2, buf.as_mut_ptr(), 8) == 2);
+    close(r);
+    // EPIPE / SIGPIPE after the last reader closes.
+    close(r2);
+    let pid = fork();
+    if pid == 0 {
+        let n = write(w2, b"x".as_ptr(), 1);
+        exit(if n == -1 && get_errno() == EPIPE { 0 } else { 1 });
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    chk!(st == 0 || (st & 0x7f) == 13);
+    close(w2);
+    // O_RDWR never blocks, holds both ends (write + read back through the one fd), then the ring dies with it.
+    chk!(mkfifo_(c) == 0);
+    let rw = open(c, O_RDWR | O_NONBLOCK, 0);
+    chk!(rw >= 0);
+    chk!(write(rw, b"rw".as_ptr(), 2) == 2);
+    chk!(poll1_(rw, 1) & 0x11 == 1);
+    chk!(read(rw, buf.as_mut_ptr(), 8) == 2 && buf[1] == b'w');
+    close(rw);
+    chk!(open(c, O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == 6);
+    unlink(c);
+    // Directory mtime on rename and unlink.
+    usleep(30_000);
+    let m2 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(rename(b, c) == 0);
+    let m3 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m3 > m2);
+    usleep(30_000);
+    chk!(unlink(c) == 0);
+    let m4 = raw_mtime(dir).map(ns).unwrap_or(0);
+    chk!(m4 > m3);
+    report(name, ok)
+}
 
 /// The fd-number layout (lane fdmax): one descriptor namespace per process,
 /// bounded by RLIMIT_NOFILE (soft 1024 by default). Sockets and epoll fds

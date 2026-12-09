@@ -334,7 +334,7 @@ const S_IFSOCK: u16 = 0o140000;
 /// the VFS finds the driver (see `devnode_open` there).
 const DEVNODE_BASE: i64 = 1 << 40;
 /// Open of a FIFO inode answers `-(FIFO_BASE + ino)`: the VFS serves it from a shared pipe ring.
-const FIFO_BASE: i64 = 1 << 41;
+const FIFO_BASE: i64 = 1 << 56;
 
 /// Symlink traversals allowed in one path resolution before the walk gives up.
 /// Matches Linux's MAXSYMLINKS and the VFS server's `SYMLINK_MAX_HOPS`; the
@@ -7303,7 +7303,8 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
         if create && flags & O_EXCL != 0 { return err_reply(-17); } // EEXIST
         let ia = nat_lookup(ms, ino);
         if ia != 0 {
-            if (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
+            let is_fifo = inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFIFO;
+            if !is_fifo && (writable || (flags & O_TRUNC) != 0) && !lx_convert_inline(ms, ino) { return err_reply(-28); } // ENOSPC
         }
         // Permission gate for opening an *existing* object. handle_open used to
         // grant access purely on path resolution — mode bits were recorded but
@@ -7338,7 +7339,10 @@ fn handle_open(ms: &mut MountState, path_ptr: u64, flags: u64, mode: u64,
                 let v = ((fmt == S_IFBLK) as i64) << 32 | inode_get_rdev(iblk) as i64;
                 return make_reply(-(DEVNODE_BASE + v));
             }
-            if fmt == S_IFIFO { return make_reply(-(FIFO_BASE + ino as i64)); }
+            if fmt == S_IFIFO {
+                let g = (r32(iblk, 68) & 0xff_ffff) as i64;
+                return make_reply(-(FIFO_BASE + (g << 32 | ino as i64)));
+            }
         }
         if flags & O_TRUNC != 0 {
             // Truncate to zero: free the data blocks, not just the size field.
