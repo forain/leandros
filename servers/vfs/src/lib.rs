@@ -15162,6 +15162,8 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message
         let mut tbls = TblSlot::new();
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return Some(err_reply(-9)) };
         if !tbl.fds.used(fd) { return Some(err_reply(-9)); }
+        // An O_PATH descriptor takes no ioctl: EBADF, as Linux.
+        if tbl.fds[fd].flags & 0o10000000 != 0 { return Some(err_reply(-9)); }
         tbl.fds[fd].kind
     };
     if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
@@ -15191,7 +15193,7 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message
         FICLONERANGE => match sched::uaccess::read_user::<[i64; 1]>(arg) { Some(v) => v[0], None => return Some(err_reply(-14)) },
         // FIDEDUPERANGE: the ioctl fd is the source, the first destination is in the info array.
         _ => {
-            let n = match sched::uaccess::read_user::<[u16; 12]>(arg + 16) { Some(v) => v[0], None => return Some(err_reply(-14)) };
+            let n = match sched::uaccess::read_user::<[u16; 1]>(arg + 16) { Some(v) => v[0], None => return Some(err_reply(-14)) };
             if n == 0 { return Some(ok_reply()); }
             match sched::uaccess::read_user::<[i64; 1]>(arg + 24) { Some(v) => v[0], None => return Some(err_reply(-14)) }
         }
@@ -15687,6 +15689,8 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
         _ => return err_reply(-19), // ENODEV — not a regular file
     };
     let writable = match kind { VnodeKind::MountedFile { .. } => true, _ => acc != 0 };
+    // iflags stay 0 here: tmpfs has no chattr flags and a mounted volume answers EPERM for
+    // immutable / append-only itself (its fallocate handler, handle_open, setattr, ...).
     let t = rg::Target { writable, is_dir, is_regular: is_reg, iflags: 0, swapfile: false };
     if let Err(e) = rg::falloc_validate(mode, offset, len, &t, supported) { return make_reply(e.neg()); }
     let end = (offset as u64 + len as u64) as usize; // validated: no overflow, <= i64::MAX
@@ -15745,7 +15749,8 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
             const CHUNK: usize = 8 << 20;
             let mut at = offset;
             while at < end {
-                let n = (end - at).min(CHUNK);
+                // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
+                let n = (((at + CHUNK) & !4095).min(end)) - at;
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_FALLOCATE;
                 proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());

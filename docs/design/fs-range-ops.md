@@ -32,7 +32,7 @@ f2fs (`servers/f2fs`, `handle_fallocate`):
 `sys_copy_file_range` (kernel/src/syscall.rs): `cfr_validate` (flags != 0 EINVAL; EBADF for no read
 access or an O_APPEND/read-only destination; EINVAL for non-regular files, negative offsets and an
 overlapping range inside one file; EOVERFLOW/EFBIG on offset arithmetic; EPERM on an immutable
-destination, which the kernel cannot supply yet: it passes iflags 0), then `cfr_plan` chooses remap / fs copy / generic. No filesystem implements
+destination: the kernel passes iflags 0 because the volume enforces chattr itself, see below), then `cfr_plan` chooses remap / fs copy / generic. No filesystem implements
 `RemapOps` yet, so every copy is the generic positional read/write copy (`pread_at`/`pwrite_at`
 through the page cache, 64 KiB at a time). Cross-mount copies are allowed (Linux >= 5.19). NULL offset
 pointers use and advance the description's offsets; non-NULL ones are read and advanced and the
@@ -43,14 +43,30 @@ positions stay. Holes are copied as zeros (like Linux's splice fallback).
 same one (no `remap_range` implementor), EBADF for a bad/read-only fd, EINVAL for non-regular files.
 
 ## FIEMAP and SEEK_DATA/SEEK_HOLE
-f2fs: `fiemap` coalesces blocks with consecutive addresses (LAST flag on the extent reaching EOF);
-`seek_data_hole` scans for blocks with no address (EOF is the implicit hole, ENXIO at/after EOF).
+f2fs: `fiemap` coalesces blocks with consecutive addresses (LAST flag on the extent reaching EOF),
+never writes or reports more than `fm_extent_count` extents (count 0 only counts), EBADR for unknown
+`fm_flags`, EINVAL for length 0, `FIEMAP_FLAG_SYNC` flushes first. A preallocated (`NEW_ADDR`) run is
+`UNWRITTEN` with physical 0 and reads as zeros (`data_addr` masks it for every data path); an
+inline-data inode is one `DATA_INLINE|LAST` extent and is data over `[0, i_size)` for SEEK_DATA.
+`seek_data_hole` walks the node tree with `slot_span`: an absent node block skips its whole range
+(1018 / 1018^2 / 1018^3 blocks), so SEEK_DATA on a 1 TiB sparse file is a handful of lookups.
+SEEK_DATA counts `NEW_ADDR` as data (decision, not verified against Linux f2fs_seek_block).
 tmpfs: SEEK_DATA/HOLE existed (page granularity); FIEMAP is EOPNOTSUPP like Linux. Filesystems with
 no hole map use `seek_data_hole_generic` (the whole file is data).
 
-## Tests
-vfstest: `falloc_keep_size`, `falloc_punch`, `falloc_zero`, `falloc_bad_mode`, `falloc_ro`,
-`falloc_append_only`, `cfr_sparse`, `cfr_cross_mount`, `cfr_overlap_einval`, `ficlone_eopnotsupp`,
-`seek_data_hole`. Crash: `f2fscrash` (Z ops). Not done: Linux `fsck.f2fs` interop of punched files
-(no tests/f2fs interop.sh in this tree), FIEMAP test, remap_range implementors, tmpfs chattr flags,
-immutable/append enforcement outside fallocate/copy_file_range.
+## chattr +i / +a on f2fs
+Enforced by the volume, root included (Linux): `handle_open` refuses writable or `O_TRUNC` opens of
++i (EPERM) and writable opens without `O_APPEND` (or any `O_TRUNC`) of +a; truncate/ftruncate,
+chmod/chown/utimens, xattr set/remove, link/unlink/rmdir/rename of the inode, and create/remove in
+the directory are EPERM (+i directory: no create, no remove; +a directory: create allowed, removal
+EPERM). A descriptor opened before `chattr +i` can still write (the check is at open, not per write).
+GETFLAGS returns the real bits; SETFLAGS of any bit but +i/+a is EOPNOTSUPP, EROFS on a read-only
+mount. The VFS passes `iflags: 0` to `falloc_validate` / `cfr_validate`: the volume answers for
+itself (its fallocate handler checks the bits), tmpfs has none.
+
+Tests: vfstest (`fallocate_*`, `falloc_*`, `cfr_*`, `seek_data_hole`, `chattr_immutable`,
+`chattr_append`, `fiemap_count_cap`, `seek_sparse_1t`). Crash: `f2fscrash` (Z ops).
+Not done: reservation via `NEW_ADDR` + a valid-block counter (the reservation still writes zero
+blocks), unaligned punches / indirect-node files in `f2fscrash`, tests for inline-data inodes and
+`NEW_ADDR` slots (only Linux-formatted images contain them), `fsck.f2fs` interop of punched files,
+remap_range implementors, tmpfs chattr flags, a per-write (not per-open) immutable check.

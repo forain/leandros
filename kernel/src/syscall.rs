@@ -18012,8 +18012,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         _ => return -9,
     };
     let side = |f: &vfs::CopyFacts| rg::CopySide {
-        is_regular: f.regular, is_dir: false, readable: f.readable, writable: f.writable,
-        append: f.append, iflags: 0, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
+        is_regular: f.regular, is_dir: !f.regular && f.sb == u64::MAX, readable: f.readable, writable: f.writable,
+        append: f.append, iflags: 0 /* chattr flags are enforced by the volume on open/write, not here */, swapfile: false, size: f.size, sb: f.sb, ino: f.ino,
     };
     let (si, so) = (side(&fi), side(&fo));
     let cur = |fd: usize| -> Result<i64, isize> {
@@ -18031,6 +18031,16 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     // read access the source EBADF comes first, as in Linux.
     let len = (len as u64).min(0x7fff_f000);
     let want = match rg::cfr_validate(&si, off_in, &so, off_out, len, 0) { Ok(n) => n, Err(e) => return e.neg() as isize };
+    // RLIMIT_FSIZE on the destination: SIGXFSZ + EFBIG at or past the limit, else the copy is
+    // clamped to it (Linux generic_write_checks). Mounted volumes are not limited in their own
+    // write path, so the check lives here for every destination.
+    let want = {
+        let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
+        match sched::fsize_check(pid, lim, off_out as u64, want as usize) {
+            Ok(n) => n as u64,
+            Err(e) => return e,
+        }
+    };
     let plan = rg::cfr_plan(&si, off_in as u64, &so, off_out as u64, want, 4096, false, false);
     debug_assert!(plan == rg::CopyPlan::Generic);
     let _ = plan;
@@ -18038,6 +18048,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     let bp = buf.as_mut_ptr() as usize;
     let mut done: u64 = 0;
     while done < want {
+        // A SIGKILL ends a long copy between chunks; what was copied is reported.
+        if sched::signal::fatal_signal_pending() { if done == 0 { return -4; } break; }
         let n = ((want - done) as usize).min(buf.len());
         let r = pread_at(pid, fd_in, bp, n, (off_in as u64 + done) as usize);
         if r < 0 { if done == 0 { return r; } else { break; } }

@@ -1007,6 +1007,10 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_cfr_overlap_einval() { failures += 1; }
     if !test_ficlone_eopnotsupp() { failures += 1; }
     if !test_seek_data_hole_f2fs() { failures += 1; }
+    if !test_chattr_immutable_f2fs() { failures += 1; }
+    if !test_chattr_append_f2fs() { failures += 1; }
+    if !test_fiemap_count_cap() { failures += 1; }
+    if !test_seek_sparse_1t() { failures += 1; }
     if !test_dev_zero_big_read() { failures += 1; }
     if !test_mount_table_tmpfs() { failures += 1; }
 
@@ -2755,5 +2759,144 @@ unsafe fn test_seek_data_hole_f2fs() -> bool {
     ok = ok && lseek(g, 0, SEEK_DATA) == 0 && lseek(g, 0, SEEK_HOLE) == 3 * 4096;
     close(fd); close(g);
     unlink(F2D.as_ptr()); unlink(F2D_B.as_ptr());
+    report(name, ok)
+}
+
+// ── chattr +i / +a, FIEMAP count cap, sparse terabyte (lane fsrange2) ────────────
+
+const FS_IOC_FIEMAP_X: usize = 0xc020_660b;
+const EBADR_X: i32 = 53;
+unsafe fn eperm() -> bool { get_errno() == EPERM }
+unsafe fn denied_open(path: &[u8], flags: i32) -> bool {
+    let fd = open(path.as_ptr(), flags, 0o644);
+    if fd >= 0 { close(fd); return false; }
+    eperm()
+}
+const CHD: &[u8] = b"/home/.vfstest/vt_chdir\0";
+const CHD_X: &[u8] = b"/home/.vfstest/vt_chdir/x\0";
+const CHD_Y: &[u8] = b"/home/.vfstest/vt_chdir/y\0";
+
+/// +i: no writable / truncating open, no setattr / xattr, no unlink / rename / link, no entries
+/// created or removed in an immutable directory; root is not exempt; -i restores everything.
+unsafe fn test_chattr_immutable_f2fs() -> bool {
+    let name = b"chattr_immutable\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = write(fd, b"hello".as_ptr(), 5) == 5 && set_iflags(fd, FS_IMMUTABLE_FL);
+    ok = ok && denied_open(F2D, O_WRONLY) && denied_open(F2D, O_RDWR) && denied_open(F2D, O_RDONLY | O_TRUNC);
+    ok = ok && raw_ftruncate(fd, 0) == -1 && eperm();
+    ok = ok && chmod(F2D.as_ptr(), 0o600) == -1 && eperm();
+    ok = ok && raw_setxattr(F2D.as_ptr(), b"user.a\0".as_ptr(), b"v".as_ptr(), 1, 0) == -1 && eperm();
+    ok = ok && unlink(F2D.as_ptr()) == -1 && eperm();
+    ok = ok && rename(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    ok = ok && link(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    let r = open(F2D.as_ptr(), O_RDONLY, 0);
+    ok = ok && r >= 0;
+    if r >= 0 { close(r); }
+    // An immutable directory takes no new entries and loses none.
+    mkdir(CHD.as_ptr(), 0o755);
+    let dfd = open(CHD.as_ptr(), O_RDONLY, 0);
+    let x = open(CHD_X.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    ok = ok && dfd >= 0 && x >= 0;
+    if x >= 0 { close(x); }
+    ok = ok && set_iflags(dfd, FS_IMMUTABLE_FL);
+    ok = ok && denied_open(CHD_Y, O_CREAT | O_RDWR);
+    ok = ok && mkdir(CHD_Y.as_ptr(), 0o755) == -1 && eperm();
+    ok = ok && unlink(CHD_X.as_ptr()) == -1 && eperm();
+    ok = ok && set_iflags(dfd, 0) && set_iflags(fd, 0);
+    ok = ok && unlink(CHD_X.as_ptr()) == 0 && rmdir(CHD.as_ptr()) == 0;
+    ok = ok && raw_ftruncate(fd, 0) == 0 && chmod(F2D.as_ptr(), 0o600) == 0;
+    let w = open(F2D.as_ptr(), O_WRONLY, 0);
+    ok = ok && w >= 0;
+    if w >= 0 { close(w); }
+    close(fd); if dfd >= 0 { close(dfd); }
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// +a: appending writes only; no plain / truncating open, no truncate, no unlink / rename; an
+/// append-only directory takes new entries but removes none.
+unsafe fn test_chattr_append_f2fs() -> bool {
+    let name = b"chattr_append\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = write(fd, b"abc".as_ptr(), 3) == 3 && set_iflags(fd, FS_APPEND_FL);
+    ok = ok && denied_open(F2D, O_WRONLY) && denied_open(F2D, O_RDWR);
+    ok = ok && denied_open(F2D, O_WRONLY | O_APPEND | O_TRUNC);
+    let a = open(F2D.as_ptr(), O_WRONLY | O_APPEND, 0);
+    ok = ok && a >= 0 && write(a, b"def".as_ptr(), 3) == 3;
+    ok = ok && raw_ftruncate(a, 0) == -1 && eperm();
+    ok = ok && chmod(F2D.as_ptr(), 0o600) == -1 && eperm();
+    ok = ok && unlink(F2D.as_ptr()) == -1 && eperm();
+    ok = ok && rename(F2D.as_ptr(), F2D_B.as_ptr()) == -1 && eperm();
+    ok = ok && check_range(fd, 0, 6, &|i| b"abcdef"[i]);
+    mkdir(CHD.as_ptr(), 0o755);
+    let dfd = open(CHD.as_ptr(), O_RDONLY, 0);
+    ok = ok && dfd >= 0 && set_iflags(dfd, FS_APPEND_FL);
+    let x = open(CHD_X.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    ok = ok && x >= 0;
+    if x >= 0 { close(x); }
+    ok = ok && unlink(CHD_X.as_ptr()) == -1 && eperm();
+    ok = ok && set_iflags(dfd, 0) && set_iflags(fd, 0);
+    ok = ok && unlink(CHD_X.as_ptr()) == 0 && rmdir(CHD.as_ptr()) == 0;
+    ok = ok && raw_ftruncate(fd, 0) == 0;
+    if a >= 0 { close(a); }
+    close(fd); if dfd >= 0 { close(dfd); }
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+static mut FIEMAP_BUF: [u64; 4 + 7 * 8] = [0; 4 + 7 * 8];
+/// Returns (ioctl result, mapped extents) for FIEMAP of [0, len) with `count` extent slots.
+unsafe fn do_fiemap(fd: i32, len: u64, fm_flags: u32, count: u32) -> (isize, u32) {
+    FIEMAP_BUF = [0; 4 + 7 * 8];
+    FIEMAP_BUF[1] = len;
+    FIEMAP_BUF[2] = fm_flags as u64;
+    FIEMAP_BUF[3] = count as u64;
+    let r = raw_ioctl_x(fd, FS_IOC_FIEMAP_X, core::ptr::addr_of_mut!(FIEMAP_BUF) as usize);
+    (r, (FIEMAP_BUF[2] >> 32) as u32)
+}
+
+/// Four separated data blocks: count 0 counts them, count 2 never reports more than 2 (and
+/// writes no more), bad flags are EBADR, length 0 is EINVAL.
+unsafe fn test_fiemap_count_cap() -> bool {
+    let name = b"fiemap_count_cap\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    for b in [0usize, 2, 4, 6] { ok = ok && raw_pwrite(fd, b"D".as_ptr(), 1, b * 4096) == 1; }
+    ok = ok && raw_ftruncate(fd, 7 * 4096) == 0;
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 0);
+    ok = ok && r == 0 && n == 4;
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 2);
+    ok = ok && r == 0 && n == 2;
+    ok = ok && FIEMAP_BUF[4 + 7 * 2] == 0; // third extent slot untouched
+    let (r, n) = do_fiemap(fd, 8 * 4096, 0, 8);
+    ok = ok && r == 0 && n == 4 && FIEMAP_BUF[4 + 7 * 3 + 5] & 1 == 1; // last extent carries LAST
+    let (r, _) = do_fiemap(fd, 8 * 4096, 0x80, 8);
+    ok = ok && r == -1 && get_errno() == EBADR_X;
+    let (r, _) = do_fiemap(fd, 0, 0, 8);
+    ok = ok && r == -1 && get_errno() == EINVAL;
+    let (r, _) = do_fiemap(fd, 8 * 4096, 1, 8); // FIEMAP_FLAG_SYNC
+    ok = ok && r == 0;
+    close(fd);
+    unlink(F2D.as_ptr());
+    report(name, ok)
+}
+
+/// SEEK_DATA / SEEK_HOLE on a 1 TiB sparse file answer at once (absent node ranges are skipped).
+unsafe fn test_seek_sparse_1t() -> bool {
+    let name = b"seek_sparse_1t\0";
+    let fd = fresh(F2D);
+    if fd < 0 { return report(name, false); }
+    let tb = 1usize << 40;
+    let mut ok = raw_ftruncate(fd, tb) == 0;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == -1 && get_errno() == ENXIO;
+    ok = ok && lseek(fd, 0, SEEK_HOLE) == 0;
+    ok = ok && raw_pwrite(fd, b"X".as_ptr(), 1, tb - 4096) == 1;
+    ok = ok && lseek(fd, 0, SEEK_DATA) == (tb - 4096) as i64;
+    ok = ok && lseek(fd, (tb - 4096) as i64, SEEK_HOLE) == tb as i64;
+    close(fd);
+    unlink(F2D.as_ptr());
     report(name, ok)
 }
