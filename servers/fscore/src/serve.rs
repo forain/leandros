@@ -55,6 +55,8 @@ const O_PATH: u64 = 0o10000000;
 /// credentials, redirect parking. Implemented once by the vfs crate.
 pub trait Host: Sync {
     fn cred(&self, pid: u32) -> xattr::Cred;
+    /// The real ids (access(2) without AT_EACCESS). Default: the effective credentials.
+    fn real_cred(&self, pid: u32) -> xattr::Cred { self.cred(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8];
     fn put(&self, dst: u64, src: &[u8]) -> bool;
     fn write_stat(&self, ptr: u64, ino: u64, a: &Attr);
@@ -125,7 +127,7 @@ pub struct Stats { pub dhit: AtomicU64, pub dmiss: AtomicU64, pub dneg: AtomicU6
 
 pub struct Serve {
     pub fs: Arc<dyn Fs>,
-    pub prefix: &'static str,
+    prefix: Mutex<&'static str>,
     pub info: FsInfo,
     root: u64,
     noperm: bool,
@@ -195,13 +197,17 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix, info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
         })
     }
 
+    /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
+    #[inline] pub fn pfx(&self) -> &'static str { *self.prefix.lock() }
+    /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
+    pub fn set_prefix(&self, p: &'static str) { *self.prefix.lock() = p; self.bump_ns_gen(); }
     #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
@@ -351,7 +357,7 @@ impl Serve {
         let jroot = host.jail_root();
         let jailed = jroot.len() > 1;
         let jrel: Option<Vec<Vec<u8>>> = if jailed {
-            jail_in_volume(self.prefix, &jroot).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect())
+            jail_in_volume(self.pfx(), &jroot).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect())
         } else { None };
         let jdepth = jrel.as_ref().map_or(0, |j| j.len());
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
@@ -371,9 +377,9 @@ impl Serve {
                     continue;
                 }
                 if stack.len() > 1 { stack.pop(); continue; }
-                if self.prefix == "/" { continue; }
+                if self.pfx() == "/" { continue; }
                 // `..` above the volume root: the VFS continues in the parent mount.
-                let mut to = dirname(self.prefix).to_vec();
+                let mut to = dirname(self.pfx()).to_vec();
                 if to == b"/" { to.clear(); }
                 let t = tail(&comps);
                 to.extend_from_slice(&t);
@@ -505,7 +511,7 @@ impl Serve {
         let c = host.cred(caller);
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
-        let prefix = self.prefix;
+        let prefix = self.pfx();
         if self.fs.trait_mutations() {
             if let Some(m) = self.mutate(host, msg, &c, &cx) { return m; }
         }
@@ -591,6 +597,8 @@ impl Serve {
             },
             VFS_ACCESS => {
                 let full = host.cstr(a(0));
+                // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
+                let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
                 match self.walk(host, rel(prefix, full), full, true, &c, &cx) {
                     Ok(n) => {
                         let want = a(1) as u32 & 7;
@@ -649,12 +657,12 @@ impl Serve {
         let acc = flags & O_ACCMODE;
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-        let node = match self.walk(host, rel(self.prefix, full), full, follow, c, cx) {
+        let node = match self.walk(host, rel(self.pfx(), full), full, follow, c, cx) {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
                 // O_CREAT through a dangling symlink creates its target.
                 if follow && budget > 0 {
-                    if let Ok(l) = self.walk(host, rel(self.prefix, full), full, false, c, cx) {
+                    if let Ok(l) = self.walk(host, rel(self.pfx(), full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
@@ -675,7 +683,7 @@ impl Serve {
                 if ro {
                     let t: &[u8] = { let mut t = full; while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; } t };
                     let parent = match t.iter().rposition(|&x| x == b'/') { Some(0) | None => &t[..t.len().min(1)], Some(i) => &t[..i] };
-                    return match self.walk(host, rel(self.prefix, parent), parent, true, c, cx) {
+                    return match self.walk(host, rel(self.pfx(), parent), parent, true, c, cx) {
                         Ok(_) => er(EROFS),
                         Err(r) => self.wr(host, r),
                     };
@@ -690,6 +698,8 @@ impl Serve {
         match kind {
             S_IFREG | S_IFDIR => {}
             S_IFLNK => return er(ELOOP),
+            // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
+            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;
@@ -782,7 +792,7 @@ impl Serve {
             match self.iview(host, ino, None, None) { Ok(v) => Node { ino, v }, Err(e) => return er(e) }
         } else {
             let full = host.cstr(a(0));
-            match self.walk(host, rel(self.prefix, full), full, follow, c, cx) { Ok(n) => n, Err(r) => return self.wr(host, r) }
+            match self.walk(host, rel(self.pfx(), full), full, follow, c, cx) { Ok(n) => n, Err(r) => return self.wr(host, r) }
         };
         let meta = xattr::FileMeta { mode: node.v.attr.mode as u16, uid: node.v.attr.uid, gid: node.v.attr.gid };
         match msg.tag {

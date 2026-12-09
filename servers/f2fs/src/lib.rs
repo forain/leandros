@@ -22,6 +22,7 @@ use drivers::blkdev as virtio_blk;
 mod cpflags;
 mod lxchain;
 mod durable;
+mod fsimpl;
 
 // ── VFS protocol constants ────────────────────────────────────────────────────
 
@@ -2928,10 +2929,13 @@ fn pc_atime(port: u32, ino: u32) {
     let key = page_cache_key(port, ino);
     let now = sched::monotonic_ns();
     if !mm::pagecache::atime_due(key, now, PC_ATIME_PERIOD_NS) { return; }
-    let _ = with_mount(port, |ms| {
-        touch_atime_relatime(ms, ino);
+    let moved = with_mount(port, |ms| {
+        let m = touch_atime_relatime(ms, ino);
         if !ms.cache.poisoned() { mm::pagecache::atime_checked(key, now); }
+        m
     });
+    // The attribute cache of `fscore::serve` must not keep the old atime.
+    if moved == Some(true) { fsimpl::inode_changed(port, ino); }
 }
 
 /// End of a write of `done` bytes at `pos` from `src` (final round, lock
@@ -3383,6 +3387,7 @@ fn slot_is_dio(port: u32, slot: usize) -> bool {
 /// cache, the descriptor's offset untouched (and not locked: Linux's pread
 /// does not take f_pos_lock either).
 pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+    let file_id = match fsimpl::xl(port, file_id) { Some(f) => f, None => return -9 };
     let ino = match slot_fast(port, file_id as usize) {
         Some(s) => s.ino.load(atomic::Ordering::Acquire),
         None => 0,
@@ -3398,6 +3403,8 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
 /// Linux does for an O_APPEND descriptor); the offset is untouched.
 pub fn pwrite_fd(port: u32, file_id: u64, src: *const u8, len: usize, pos: u64, append: bool,
                  caller_pid: u32) -> isize {
+    if let Some(r) = fsimpl::fast_pwrite(port, file_id, src, len, pos, append, caller_pid) { return r; }
+    let file_id = match fsimpl::xl(port, file_id) { Some(f) => f, None => return -9 };
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
     if slot_is_dio(port, file_id as usize) { return dio_write(port, file_id as usize, src as u64, len, at, caller_pid).0; }
     write_at(port, file_id as usize, src as u64, len, at, caller_pid).0
@@ -5769,17 +5776,17 @@ fn relatime_needs_update(atime: (i64, i64), mtime: (i64, i64), ctime: (i64, i64)
 }
 
 /// A read happened: relatime-gated atime touch on the live inode block of `ino`.
-fn touch_atime_relatime(ms: &mut MountState, ino: u32) {
-    if ms.read_only { return; }
+fn touch_atime_relatime(ms: &mut MountState, ino: u32) -> bool {
+    if ms.read_only { return false; }
     let addr = nat_lookup(ms, ino);
-    if addr == 0 { return; }
+    if addr == 0 { return false; }
     let now = sched::clock_ts();
     let needs = {
         let iblk = ms.cache.read(ms.dev, addr as u64);
         let (at, mt, ct) = inode_times(iblk);
         relatime_needs_update(at, mt, ct, now)
     };
-    if !needs { return; }
+    if !needs { return false; }
     // lazytime (lane fsio): the new atime lives in the cached inode block,
     // which is NOT marked dirty. It reaches the medium with the next real
     // change of that inode (or is dropped if the block is evicted first).
@@ -5792,6 +5799,7 @@ fn touch_atime_relatime(ms: &mut MountState, ino: u32) {
     // NAT entry needs no update either.
     let iblk = ms.cache.get_clean_mut(ms.dev, addr as u64);
     inode_set_atime(iblk, now);
+    true
 }
 
 /// Blocks charged to this inode (Linux inodes always carry i_blocks).
@@ -9987,6 +9995,8 @@ fn handle_futimens(ms: &mut MountState, msg: &Message, cred: &xattr::Cred) -> Me
 
 fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
     let port = target_port;
+    // Knob `fscore.fs=f2fs` / mount option `fscore=1`: this mount is served by `fscore::serve`.
+    if let Some(m) = fsimpl::route(msg, caller_pid, port) { return m; }
     match msg.tag {
         VFS_READ => {
             // read(2): the slot's offset under its lock, the data through the
@@ -10290,6 +10300,28 @@ pub fn mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32) -> Optio
 /// every mutating request answers EROFS. The only way to look at an f2fs
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
+/// `fscore.fs=` knob (kernel command line): f2fs mounts go through `fscore::serve` only when the list
+/// names `f2fs` (default off until the migration is green; `all` does not include it yet).
+static FSCORE_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Per-mount override of the next mount (`fscore=0|1` mount option): 0 = knob, 1 = off, 2 = on.
+static FSCORE_NEXT: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+
+/// Read the `fscore.fs=` knob from the kernel command line.
+pub fn set_cmdline(cmdline: &str) {
+    for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("fscore.fs=") {
+            FSCORE_ON.store(v.split(',').any(|x| x == "f2fs"), atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`mount_with`] with the mount(2) data string (`fscore=0|1`).
+pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, data: &str) -> Option<u32> {
+    let v = data.split(',').fold(0u8, |a, o| match o { "fscore=0" => 1, "fscore=1" => 2, _ => a });
+    FSCORE_NEXT.store(v, atomic::Ordering::Relaxed);
+    mount_with(dev_idx, mount_point, owner_pid, read_only)
+}
+
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
@@ -10638,6 +10670,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     start_pcache_thread();
     // The block registry's `/dev/<name>` (vdb, sda2, …), for /proc/mounts.
     let device_str = virtio_blk::dev_path(dev_idx);
+    let want_serve = match FSCORE_NEXT.swap(0, atomic::Ordering::Relaxed) {
+        1 => false, 2 => true, _ => FSCORE_ON.load(atomic::Ordering::Relaxed),
+    };
+    if want_serve { fsimpl::attach(port, mount_point, read_only); }
     vfs_server::register_mount(mount_point, port, device_str, "f2fs");
     vfs_server::set_mount_rdonly_by_port(port, read_only);
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
@@ -10656,6 +10692,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 ///
 /// Returns bytes read, or a negative errno.
 pub fn pread_by_port(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+    let file_id = match fsimpl::xl(port, file_id) { Some(f) => f, None => return -9 };
     // Through the page cache (exec's per-open fallback backing).
     if let Some(s) = slot_fast(port, file_id as usize) {
         let ino = s.ino.load(atomic::Ordering::Acquire);
@@ -10696,6 +10733,7 @@ impl fscore::fast::FastFs for F2fsFast {
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
 pub fn inode_by_port(port: u32, file_id: u64) -> Option<u32> {
+    let file_id = fsimpl::xl(port, file_id)?;
     let mounts = lock_mounts();
     for slot in mounts.iter() {
         if let Some(ref ms) = slot {
@@ -10723,6 +10761,15 @@ pub fn pread_ino_by_port(port: u32, ino: u32, dst: *mut u8, len: usize, pos: u64
 /// in the scheduler loop): then, if the mount table is busy, the close is
 /// queued and applied by the next locker instead of spinning for the lock.
 pub fn close_by_port(port: u32, file_id: u64) {
+    // A `Serve` descriptor: closing it releases the slot (`FileOps::release` -> `close_slot_raw`/`handle_close`).
+    if fsimpl::SERVE_ANY.load(atomic::Ordering::Acquire) {
+        if let Some(sv) = fscore::serve::get(port) { sv.close(file_id); return; }
+    }
+    close_slot_raw(port, file_id)
+}
+
+/// Close open-file slot `file_id` of the mount at `port` (no descriptor translation).
+fn close_slot_raw(port: u32, file_id: u64) {
     let mut mounts = if sched::irqctx::can_sleep() {
         lock_mounts()
     } else {
@@ -10756,6 +10803,7 @@ pub fn unmount(mount_point: &str) -> bool {
     let mut mounts = lock_mounts();
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         if let Some(mut ms) = mounts[slot_idx].take() {
+            fsimpl::detach(ms.port);
             // Flush cache and checkpoint, marked as a clean unmount.
             // Orphans still held by a mapping go first (lane f2fsfu).
             if !ms.read_only {
