@@ -143,7 +143,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
 
 fn flush_kernel_range(va: usize, pages: usize) {
     #[cfg(target_arch = "x86_64")]
-    { let _ = (va, pages); crate::paging::tlb_shootdown_all(); }
+    { let _ = (va, pages); crate::paging::tlb_shootdown_kernel(); }
     #[cfg(not(target_arch = "x86_64"))]
     { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); }
 }

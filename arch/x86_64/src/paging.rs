@@ -477,6 +477,9 @@ pub extern "C" fn arch_tlb_service_pending() {
     }
 }
 
+/// `flush_remote` pseudo-root: every online CPU, whatever root it runs on.
+const KERNEL_ALL: usize = usize::MAX - 1;
+
 /// Send the shootdown IPIs for `root` (`usize::MAX`: every CPU that ever
 /// loaded a user root) and record whom to wait for in `t`. Does not wait.
 unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
@@ -498,7 +501,9 @@ unsafe fn flush_remote_start(root: usize, t: &mut mm::paging::FlushTicket) {
     for c in 0..TRACK {
         if c == me { continue; }
         let loaded = LOADED_ROOT[c].load(Ordering::SeqCst);
-        let hit = if root == usize::MAX {
+        let hit = if root == KERNEL_ALL {
+            c < ncpus // every online CPU: kernel mappings are cached on all of them
+        } else if root == usize::MAX {
             loaded != 0 && loaded != KERNEL_CR3.load(Ordering::Relaxed)
         } else { loaded == root };
         if !hit { continue; }
@@ -611,6 +616,16 @@ pub unsafe extern "C" fn arch_tlb_flush_wait(t: *mut mm::paging::FlushTicket) ->
 #[no_mangle]
 pub unsafe extern "C" fn arch_tlb_flush_local_page(va: usize) {
     core::arch::asm!("invlpg [{a}]", a = in(reg) va, options(nostack));
+}
+
+/// Flush after a change to a KERNEL mapping (kva/kstack unmap): reaches every
+/// online CPU, including those idling or reaping on the kernel CR3, which
+/// `arch_tlb_shootdown_all` skips.
+#[no_mangle]
+pub unsafe extern "C" fn arch_tlb_shootdown_kernel() {
+    mm::paging::tlbstat::FLUSHES.fetch_add(1, Ordering::Relaxed);
+    reload_cr3();
+    flush_remote(KERNEL_ALL);
 }
 
 /// Flush all user translations on every CPU that has any user root loaded.

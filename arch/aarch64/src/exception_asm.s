@@ -31,6 +31,7 @@
     cmp  x0, #0x11, lsl #12            // [base - 64 KiB, base + 4 KiB)
     b.lo exc_stack_overflow_entry
     mrs  x0, tpidrro_el0
+    msr  tpidrro_el0, xzr              // never leave kernel x0 readable at EL0
 .endm
 
 .section ".text", "ax"

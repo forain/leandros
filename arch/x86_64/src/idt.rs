@@ -302,7 +302,7 @@ fn fatal_ist(frame: &InterruptStackFrame, vector: u64, error_code: u64) -> ! {
     let mut overflow = false;
     if vector == 8 && frame.cs & 3 == 0 {
         let sp = frame.sp as usize;
-        if let Some(kind) = crate::gdt::ist_guard_hit(sp).map(|k| ("ist-", k)).or_else(|| mm::kstack::describe(sp).map(|k| ("", k))) {
+        if let Some(kind) = crate::gdt::ist_guard_hit(sp).map(|k| ("ist-", k)).or_else(|| mm::kstack::describe(sp.wrapping_sub(512)).map(|k| ("", k))) {
             serial_str(b"[KERN] kernel stack overflow cpu="); serial_dec(cpu as u64);
             serial_str(b" task="); serial_dec(sched::current_pid() as u64);
             serial_str(b" sp=0x"); serial_hex64(frame.sp);

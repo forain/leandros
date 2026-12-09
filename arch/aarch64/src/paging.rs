@@ -193,6 +193,9 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize) -> Ensure {
 /// thread's mappings are changed on CPU A, `tlb_shootdown_all` must be called to
 /// ensure CPU B sees the changes.
 #[no_mangle]
+pub unsafe extern "C" fn arch_tlb_shootdown_kernel() { arch_tlb_shootdown_all() }
+
+#[no_mangle]
 pub unsafe extern "C" fn arch_tlb_shootdown_all() {
     mm::paging::tlbstat::FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     core::arch::asm!(
