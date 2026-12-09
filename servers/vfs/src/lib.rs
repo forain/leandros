@@ -14533,7 +14533,7 @@ fn is_f2fs_path(path: &[u8]) -> bool {
 }
 
 /// f2fs-only VFS tag: inode number -> mount-relative path + i_generation.
-const VFS_INO_PATH_F2FS: u64 = 0x7B;
+const VFS_INO_PATH_F2FS: u64 = VFS_INO_PATH;
 
 /// Ask the f2fs mount holding `host` for inode `ino`: (mount prefix, relative
 /// path, i_generation), `Err(true)` = the inode is gone (ESTALE), `Err(false)`

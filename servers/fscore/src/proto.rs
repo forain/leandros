@@ -170,6 +170,9 @@ pub const POLLOUT: u32 = 0x0004;
 pub const POLLERR: u32 = 0x0008;
 pub const POLLHUP: u32 = 0x0010;
 
+/// ino_path(ino) -> canonical path: VFS asks an f2fs mount for the path of an inode (was VFS_INO_PATH_F2FS in vfs).
+pub const VFS_INO_PATH:        u64 = 0x7B;
+
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;
 
