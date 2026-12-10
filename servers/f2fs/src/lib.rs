@@ -1758,7 +1758,7 @@ const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 /// in artifacts/notes/lane-fsio-2026-10-09.md); a caller that cannot sleep
 /// degrades to a spin with interrupt windows and `[KSYNC]` names it once.
 static F2FS_MOUNTS: sched::iolock::IoMutex<[Option<Box<MountState>>; MAX_MOUNTS]> =
-    sched::iolock::IoMutex::new(sched::lockwatch::L_F2FS, "F2FS_MOUNTS", [const { None }; MAX_MOUNTS]);
+    sched::iolock::IoMutex::new_spinning(sched::lockwatch::L_F2FS, "F2FS_MOUNTS", [const { None }; MAX_MOUNTS]);
 
 type MountsInner = sched::iolock::IoGuard<'static, [Option<Box<MountState>>; MAX_MOUNTS]>;
 
@@ -1961,8 +1961,14 @@ const PENDING_CLOSE_FD_MAX: u32 = 64;
 
 fn apply_pending_fd_closes(g: &mut MountsGuard) {
     if PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) != 0 {
-        let pending = core::mem::take(&mut *PENDING_CLOSE_FD.lock());
-        PENDING_CLOSE_FD_N.store(0, atomic::Ordering::Release);
+        // take + counter reset under ONE guard: a push between them would be stranded
+        // (counter zeroed with an entry queued, slot kept allocated forever).
+        let pending = {
+            let mut q = PENDING_CLOSE_FD.lock();
+            let p = core::mem::take(&mut *q);
+            PENDING_CLOSE_FD_N.store(0, atomic::Ordering::Release);
+            p
+        };
         for (port, slot) in pending {
             for m in g.iter_mut() {
                 if let Some(ref mut ms) = m {
@@ -10048,6 +10054,10 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
                 if let Some(s) = slot_fast(port, slot) {
                     if s.ino.swap(0, atomic::Ordering::AcqRel) != 0 {
                         let mut q = PENDING_CLOSE_FD.lock();
+                        // Unmount purges the port's entries under this lock after clearing its
+                        // CP_SEQ port: a mount that vanished meanwhile has nothing to close, and
+                        // the entry must not outlive it (the port/slot could be reused).
+                        if slot_fast(port, slot).is_none() { return ok_reply(); }
                         q.push((port, slot as u64));
                         PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
                         return ok_reply();
@@ -10773,7 +10783,7 @@ pub fn close_by_port(port: u32, file_id: u64) {
         lock_mounts()
     } else {
         match F2FS_MOUNTS.try_lock() {
-            Some(g) => { let mut g = MountsGuard::new(g); apply_pending_closes(&mut g); g }
+            Some(g) => { let mut g = MountsGuard::new(g); apply_pending_closes(&mut g); apply_pending_fd_closes(&mut g); g }
             None => { PENDING_CLOSE.lock().push((port, file_id)); return; }
         }
     };
@@ -10824,6 +10834,13 @@ pub fn unmount(mount_point: &str) -> bool {
                 dbg_str("\n");
             }
             CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+            // Queued fast closes and deferred closes of this port die with the mount.
+            {
+                let mut q = PENDING_CLOSE_FD.lock();
+                q.retain(|e| e.0 != ms.port);
+                PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
+            }
+            PENDING_CLOSE.lock().retain(|e| e.0 != ms.port);
             // The backend is detached with the mount: a mapping's later unpin would never reach
             // us, so release its pins now.
             MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
