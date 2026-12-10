@@ -673,6 +673,28 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     Some(phys)
 }
 
+/// [`lookup`] for up to `out.len()` consecutive pages from `pgoff`: one cache-lock hold and one
+/// reference-table hold for the whole run. Returns how many frames were taken (each with a
+/// reference for the caller's mapping); stops at the first page that is not cached and up to date.
+pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize {
+    if key == 0 || out.is_empty() { return 0; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let mut n = 0usize;
+    for (&pg, p) in fe.pages.range_mut(pgoff..) {
+        if pg != pgoff + n as u64 || n == out.len() { break; }
+        if p.state != ST_UPTODATE || p.phys == 0 { break; }
+        if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
+        p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+        out[n] = p.phys;
+        n += 1;
+    }
+    if n != 0 { crate::pageref::inc_many(&out[..n]); }
+    drop(c);
+    if n != 0 { bump(&COUNTERS.hits, n); }
+    n
+}
+
 /// A shared mapping is about to write (`key`, `pgoff`): it must be written
 /// back. False if the page is not the cached frame `phys` (anymore).
 pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {

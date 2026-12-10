@@ -1526,6 +1526,25 @@ impl AddressSpace {
                     }
                     let wa = shared_w && file_wfault_around(region.file_cap);
                     let mut i = 1usize;
+                    if !wa {
+                        // Read-only neighbours: one batched cache lookup for the whole run.
+                        let mut m = 0usize;
+                        while m + 1 < FAULT_AROUND_PAGES && page_idx + m + 1 < region_pages
+                            && region.lazy_pages.get(page_idx + m + 1).copied().unwrap_or(0) == 0
+                            && region.cache_pgoff(page_idx + m + 1) == Some(pg0 + m as u64 + 1)
+                        { m += 1; }
+                        let mut run = [0usize; FAULT_AROUND_PAGES];
+                        let got = if m != 0 { crate::pagecache::lookup_run(key, pg0 + 1, exec, &mut run[..m]) } else { 0 };
+                        let mut k = 0usize;
+                        while k < got {
+                            if !region.install_cached(page_table_root, page_idx + 1 + k, run[k], false) { break; }
+                            k += 1;
+                        }
+                        for &ph in &run[k..got] { crate::pageref::unref_or_free(ph, 0); }
+                        let _ = k;
+                        // The run is done: skip the per-page loop.
+                        i = FAULT_AROUND_PAGES;
+                    }
                     while i < FAULT_AROUND_PAGES && page_idx + i < region_pages
                         && region.lazy_pages.get(page_idx + i).copied().unwrap_or(0) == 0
                     {
