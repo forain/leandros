@@ -3217,8 +3217,14 @@ pub fn current_root(buf: *mut u8, max_len: usize) -> isize {
 
 /// [`root_arc_of`] for the calling task.
 pub fn current_root_arc() -> Option<alloc::sync::Arc<[u8]>> {
+    // No task was ever chrooted since boot: no run-queue hold (a root is only ever created by
+    // `set_root`; clone copies one and `rebase_fs_paths` maps an existing one).
+    if !ANY_ROOT.load(Ordering::Acquire) { return None; }
     root_arc_of(current_pid())
 }
+
+/// Sticky: set by the first `set_root` with a real root, never cleared.
+static ANY_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Rewrite the root and cwd of every task in mount namespace `mntns` through
 /// `map` (an absolute-path to absolute-path function), as pivot_root requires.
@@ -3281,6 +3287,7 @@ pub fn set_root(path: &[u8]) -> bool {
         if path.len() <= 1 { None } else { Some(alloc::sync::Arc::from(path)) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
         for_fs_group(&mut rq, pid, |t| old.push(core::mem::replace(&mut t.root, new.clone())))
