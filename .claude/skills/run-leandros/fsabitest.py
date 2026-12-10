@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""fsabitest - the file-system module ABI end to end (lane kfsabi).
+
+hellofs is a tiny read-only file system built as a loadable module (modules/hellofs). Like kmodsuitetest this makes a
+private CONFIG_MODULES=y variant of the tree (KMOD_EXTRA=hellofs) and boots it with an extra NVMe disk. In the guest:
+  load        kmodctl load hellofs registers the type: listed in /proc/filesystems
+  mount       mount -t hellofs -o ro: read a file (page cache fill through the module's read_run), list, readlink, subdir
+  refuse      a read-write mount is EROFS; a bad option is refused by the module
+  EBUSY       rmmod while mounted is refused and the module stays Live
+  device      mounted on the NVMe disk, block0 is the disk's first sector (kapi_blk_raw_read / kapi_blk_info)
+  unload      umount, rmmod, type gone from /proc/filesystems, reload x3 with a mount each time
+  whole run   no panic / oops / data abort / Zombie in the console log
+Usage: fsabitest.py [arch]   (default $LEANDROS_TEST_ARCH)
+"""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
+VAR = f"{REPO}-fsabivar-{arch}-{os.getpid()}"
+MAGIC = b"FSABI-NVME-SECTOR0-OK"
+fails = []
+
+
+def check(name, ok, detail=""):
+    print(f"  {'ok  ' if ok else 'FAIL'} {name} {detail}", flush=True)
+    if not ok:
+        try:
+            with open("/tmp/kmodsuite-diag.txt", "a") as fh:
+                fh.write(f"FAIL {name}\n{detail}\n")
+        except OSError:
+            pass
+    if not ok:
+        fails.append(name)
+
+
+def build_id(path):
+    """GNU build-id (hex) of an ELF, or None."""
+    r = subprocess.run(["readelf", "-n", path], capture_output=True, text=True)
+    m = re.search(r"Build ID:\s*([0-9a-f]+)", r.stdout)
+    return m.group(1) if m else None
+
+
+def build():
+    # In a runtests shard REPO is a view of symlinks into the real checkout; copying it with cp -a would copy
+    # the symlinks, so the variant build would write (and the stale-kernel delete would hit) the base tree.
+    # Copy the real checkout instead.
+    src = os.path.dirname(os.path.realpath(os.path.join(REPO, "scripts")))
+    # The farm's rw tree also holds logs/ (with every shard's tree and this variant's own directory): skip it.
+    os.makedirs(VAR, exist_ok=True)
+    ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True)
+    if r.returncode:
+        print("FAIL: cp of tree: " + r.stderr[-300:])
+        return False
+    # A copied final kernel must never survive a failed rebuild and masquerade as the variant's.
+    if os.path.realpath(os.path.join(VAR, "target")) != os.path.join(VAR, "target"):
+        print("FAIL: variant tree shares its target dir with another tree")
+        return False
+    for stale in glob.glob(os.path.join(VAR, "target", f"final-{arch}", "kernel*")):
+        os.unlink(stale)
+    with open(os.path.join(VAR, ".config"), "w") as f:
+        f.write("CONFIG_MODULES=y\n")
+    env = dict(os.environ, KMOD_ONLY="1", KMOD_EXTRA="hellofs", LEANDROS_RUN_ID=f"{rid}-var")
+    env.pop("KMOD_TEST", None)
+    with open(os.path.join(VAR, "kmodsuite-build.log"), "w") as lg:
+        r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=VAR, env=env, stdout=lg,
+                           stderr=subprocess.STDOUT)
+    if r.returncode:
+        print(f"FAIL: variant build rc={r.returncode}")
+        print(subprocess.run(["tail", "-n", "25", os.path.join(VAR, "kmodsuite-build.log")],
+                             capture_output=True, text=True).stdout)
+        return False
+    return True
+
+
+def main():
+    if not build():
+        return 1
+    nv = os.path.join(VAR, "fsabi-nvme.img")
+    with open(nv, "wb") as f:
+        f.truncate(4 << 20)
+        f.write(MAGIC)
+    env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-var",
+               LEANDROS_DISK_IMAGE=os.path.join(VAR, f"leandros-limine-{arch}.img"),
+               LEANDROS_ROOT_IMAGE=os.path.join(VAR, f"f2fs-data0-{arch}.img"),
+               LEANDROS_VARS_FD=os.path.join(VAR, f"{arch}_vars.fd"),
+               LEANDROS_QEMU_EXTRA=f"-drive if=none,id=fsnv,format=raw,file={nv} -device nvme,drive=fsnv,serial=fsabi")
+    drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
+
+    def d(*a, timeout=300):
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, timeout=timeout, env=env, cwd=VAR)
+        return p.returncode, p.stdout + p.stderr
+
+    def run(cmd, to=120):
+        o = d("run", cmd, str(to), timeout=to + 60)[1]
+        o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
+        print("    | " + o.strip().replace("\n", " / ")[-400:], flush=True)
+        return o
+
+    try:
+        rc, out = d("start", arch, timeout=300)
+        if rc:
+            print("FAIL: boot\n" + out[-600:])
+            return 1
+        rc, out = d("login", "root", "root", "180", timeout=400)
+        if rc:
+            print("FAIL: login\n" + out[-600:])
+            return 1
+        vb = build_id(os.path.join(VAR, "target", f"final-{arch}", "kernel"))
+        o = run("dmesg 2>/dev/null | grep -a 'kmod. build-id'; cat /proc/version", 60)
+        m = re.search(r"build-id ([0-9a-f]{40})", o)
+        check("booted kernel is the variant's kernel", bool(vb) and m is not None and m.group(1) == vb, f"variant={vb} booted={m.group(1) if m else None}")
+        o = run("grep -c hellofs /proc/filesystems; echo PRE_END")
+        check("hellofs not listed before the load", "\n0" in "\n" + o.replace("\r", ""), o.strip()[-80:])
+        o = run("kmodctl load hellofs; echo LD_RC=$?; grep hellofs /proc/filesystems; echo LD_END")
+        check("kmodctl load hellofs", "LD_RC=0" in o, o.strip()[-160:])
+        check("type listed in /proc/filesystems as nodev", re.search(r"nodev\s+hellofs", o) is not None, o.strip()[-160:])
+        o = run("mkdir -p /mnt/h; mount -t hellofs -o rw none /mnt/h; echo RWMNT_RC=$?; mount -t hellofs -o ro,bogus none /mnt/h; echo BADOPT_RC=$?; grep -c ' /mnt/h ' /proc/mounts; echo REF_END")
+        check("read-write mount is refused", re.search(r"RWMNT_RC=[1-9]", o) is not None, o.strip()[-200:])
+        check("module refuses an unknown option", re.search(r"BADOPT_RC=[1-9]", o) is not None, o.strip()[-200:])
+        o = run("mount -t hellofs -o ro none /mnt/h; echo MNT_RC=$?; cat /mnt/h/hello.txt; ls /mnt/h | tr '\\n' ' '; echo; readlink /mnt/h/lnk; "
+                "cat /mnt/h/lnk; cat /mnt/h/dir/inner; stat -c '%s %F' /mnt/h/hello.txt; echo M_END")
+        check("mount -t hellofs -o ro", "MNT_RC=0" in o, o.strip()[-300:])
+        check("file content served through the module", "hello from a file-system module" in o, o.strip()[-300:])
+        check("directory listing", "hello.txt" in o and "lnk" in o and "dir" in o and "block0" not in o, o.strip()[-300:])
+        check("readlink and symlink follow", "hello.txt" in o.split("readlink")[-1], o.strip()[-300:])
+        check("file in a subdirectory", "inner file" in o, o.strip()[-300:])
+        check("stat size and type", "32 regular file" in o, o.strip()[-300:])
+        o = run("kmodctl rmmod hellofs; echo BUSY_RC=$?; grep '^hellofs ' /proc/modules; echo B_END")
+        check("rmmod refused while mounted", re.search(r"BUSY_RC=[1-9]", o) is not None, o.strip()[-200:])
+        check("module still Live after the refusal", re.search(r"^hellofs .*Live", o, re.M) is not None, o.strip()[-200:])
+        o = run("mkdir /mnt/h/new 2>&1; echo MKDIR_RC=$?; cat /mnt/h/hello.txt; echo S_END")
+        check("write is EROFS and the file system still serves", re.search(r"MKDIR_RC=[1-9]", o) is not None and "hello from" in o, o.strip()[-200:])
+        o = run("umount /mnt/h; echo UM_RC=$?; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo DEVMNT_RC=$?; ls /mnt/h | tr '\\n' ' '; echo; head -c %d /mnt/h/block0; echo; echo D_END" % len(MAGIC))
+        check("umount", "UM_RC=0" in o, o.strip()[-200:])
+        check("mount on the NVMe disk", "DEVMNT_RC=0" in o, o.strip()[-300:])
+        check("block0 is the disk's first sector (kapi_blk_raw_read)", MAGIC.decode() in o, o.strip()[-300:])
+        o = run("kmodctl rmmod hellofs; echo BUSY2_RC=$?; umount /mnt/h; echo UM2_RC=$?; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; grep -c '^hellofs ' /proc/modules; echo U_END")
+        check("device mount: rmmod refused", re.search(r"BUSY2_RC=[1-9]", o) is not None, o.strip()[-300:])
+        check("umount then rmmod", "UM2_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])
+        check("type gone and module unlisted after rmmod", re.search(r"RM_RC=0\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
+        o = run("mount -t hellofs -o ro none /mnt/h; echo GONE_MNT_RC=$?; echo G_END")
+        check("mount after unload fails (no type)", re.search(r"GONE_MNT_RC=[1-9]", o) is not None, o.strip()[-200:])
+        for i in range(1, 4):
+            o = run("kmodctl load hellofs; echo LD_RC=$?; mount -t hellofs -o ro none /mnt/h; echo MNT_RC=$?; cat /mnt/h/hello.txt; kmodctl rmmod hellofs; echo BUSY_RC=$?; "
+                    "umount /mnt/h; echo UM_RC=$?; kmodctl rmmod hellofs; echo RM_RC=$?; echo CY_END")
+            check(f"reload cycle #{i}", "LD_RC=0" in o and "MNT_RC=0" in o and "hello from" in o and re.search(r"BUSY_RC=[1-9]", o) is not None
+                  and "UM_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])
+        log = d("log", timeout=60)[1]
+        bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
+        for l in [l for l in log.splitlines() if "[kmod]" in l or "hellofs" in l][-30:]:
+            print("    kmod-log: " + l.strip()[:200])
+        check("no panic / oops / data abort / Zombie in the console log", not bad, "; ".join(bad[:3]))
+    finally:
+        try:
+            d("stop", timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        shutil.rmtree(VAR, ignore_errors=True)
+    print(("FAIL fsabi_" + arch + ": " + ", ".join(fails)) if fails else f"PASS fsabi_{arch}")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
