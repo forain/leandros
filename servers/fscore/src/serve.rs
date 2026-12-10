@@ -150,7 +150,9 @@ fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
 }
 
 fn mkcx(pid: u32, c: &xattr::Cred) -> Cx {
-    Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 }
+    let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+    cx.set_groups(c.groups());
+    cx
 }
 
 fn rel<'a>(prefix: &str, path: &'a [u8]) -> &'a [u8] {

@@ -5877,12 +5877,12 @@ fn sgid_create(ms: &mut MountState, parent_ino: u32, imode: u16, cred: &xattr::C
     if pmode & 0o2000 == 0 { return (imode, cred.egid); }
     let mut mode = imode;
     if imode & S_IFMT == S_IFDIR { mode |= 0o2000; }
-    let cx = fscore::Cx {
+    let mut cx = fscore::Cx {
         fsgid: cred.egid,
-        groups: cred.groups().to_vec(),
         caps: if cred.cap_inode(xattr::CAP_FSETID, cred.euid, pgid) { u64::MAX } else { 0 },
         ..fscore::Cx::default()
     };
+    cx.set_groups(cred.groups());
     (cx.strip_sgid(mode as u32, pmode as u32, pgid) as u16, pgid)
 }
 
