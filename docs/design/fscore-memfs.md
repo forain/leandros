@@ -139,3 +139,30 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   pins, dma-buf/drm users of pool slots and the `/memfd:<name> (deleted)` naming all hang off pool slot indices; the first step is
   a `Node::seals` + `memfs_server::{seals_get,seals_add}` and an unmounted instance behind `O_TMPFILE`, with the VFS fcntl and
   `memfd_exe_take` taking the served-file branch.
+
+## Lane memfs2c (2026-12-10): anonymous files, seals, exe pin
+
+* **Anonymous-file instance** (`memfs_server::anon_prefix`): one internal memfs at `/.leandros-sb/memfd`, never listed or
+  resolvable by a user path; its files are `O_TMPFILE` inodes addressed by the descriptor alone. `sys_memfd_create` opens
+  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure.
+* **Seals** live in `Node::seals` (only on the anonymous instance): `write_at` (WRITE/FUTURE_WRITE EPERM, GROW past EOF
+  EPERM), `setattr` size (SHRINK/GROW/WRITE), `page_mkwrite` (SIGBUS under WRITE) and `mmap` (shared PROT_WRITE of a
+  WRITE-sealed file EPERM via `FastFs::deny_map`). `fcntl(F_ADD_SEALS/F_GET_SEALS)` routes from the VFS to
+  `FastFs::add_seals/seals` for served files. Not done: EBUSY for F_SEAL_WRITE with a live writable mapping,
+  fallocate/punch under WRITE.
+* **Exe pin** (`memfd_exe_take`): for a served file the pin is a second open-file slot (`Serve::dup_file`); fexecve,
+  `execve(/proc/self/fd/N)` and `/proc/self/exe` reopen through it. `Serve` also reopens an `O_TMPFILE` inode by its
+  `<dir>/#tmpfile:<ino>` path (used by `/proc/self/fd/N`).
+* **Fault-around**: a write fault of a shared mapping of a memory-backed file maps the window's neighbours writable
+  at once (`FastFs::wfault_around`, each neighbour through `page_mkwrite`).
+* **Measurement** (x86_64 KVM, same boot type, best of 5 x 300, 1 MiB): memfd on VMO pool vs memfs:
+  create+ftruncate+close 5.0 vs 5.6 us; +mmap/munmap 5.4 vs 8.7; read-fault 256 pages 118 vs 160;
+  create+ftruncate+mmap+fault 117 vs 228; wl_shm pattern 169 vs 315 us. memfs is ~1.9x slower (per-page page-cache
+  insertion, charge and dirty bookkeeping against raw frames installed at map time), so memfd stays on the pool by
+  default: no regression allowed. memfdtest (incl. new per-seal cases) passes with `memfd.memfs=1`.
+  Next step to switch the default: populate the whole mapping window (or batch charge/insert) on first fault.
+* **vfstest**: raw `umount2` was syscall 166 (umask on aarch64); now `SYS_UMOUNT2` per arch. New `fsctx_many_live`
+  keeps 200 fsmount'd tmpfs instances live (files isolated, `sb_count` grows by 200, drops back after umount).
+* **Still on `TMP_FILES`**: the built-in `/tmp`, `/run`, `/dev/shm` (POSIX shm, wl_shm named files) pools and
+  memfds while `memfd.memfs` is off, TmpFile directories, mmap of pool files via `TMP_VMOS`, dma-buf export nodes.
+  POSIX shm (/dev/shm) onto memfs was not started.
