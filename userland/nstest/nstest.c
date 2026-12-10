@@ -1086,13 +1086,22 @@ static int psn_is(const char *f, const char *want)
 {
     char b[64]; return psn_rd(f, b, sizeof b) > 0 && strcmp(b, want) == 0;
 }
+/* The host netns ip_forward legitimately differs from 0 when an earlier test in the
+ * same boot (root podman/netavark) enabled forwarding there, as on Linux. Host-netns
+ * checks therefore compare against the value captured at nstest start. */
+static char psn_fwd_base[16];
+static int psn_fwd_is_base(const char *f)
+{
+    char b[16]; if (!psn_fwd_base[0]) return 0;
+    return psn_rd(f, b, sizeof b) > 0 && strcmp(b, psn_fwd_base) == 0;
+}
 static int t_procsysnet_defaults(void)
 {
     CHECK(psn_is("ipv4/ip_unprivileged_port_start", "1024\n"));
-    CHECK(psn_is("ipv4/ip_forward", "0\n"));
-    CHECK(psn_is("ipv4/conf/all/forwarding", "0\n"));
-    CHECK(psn_is("ipv4/conf/default/forwarding", "0\n"));
-    CHECK(psn_is("ipv4/conf/lo/forwarding", "0\n"));
+    CHECK(psn_fwd_is_base("ipv4/ip_forward"));
+    CHECK(psn_fwd_is_base("ipv4/conf/all/forwarding"));
+    CHECK(psn_fwd_is_base("ipv4/conf/default/forwarding"));
+    CHECK(psn_fwd_is_base("ipv4/conf/lo/forwarding"));
     CHECK(psn_is("ipv4/ip_local_port_range", "32768\t60999\n"));
     CHECK(psn_is("ipv6/conf/all/disable_ipv6", "0\n"));
     CHECK(psn_is("ipv6/conf/default/disable_ipv6", "0\n"));
@@ -1126,7 +1135,7 @@ static int t_procsysnet_netns_isolated(void)
     int st = 0; waitpid(c, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     CHECK(psn_rd("ipv4/ip_unprivileged_port_start", after, sizeof after) > 0 && strcmp(before, after) == 0);
-    CHECK(psn_is("ipv4/ip_forward", "0\n") && psn_is("ipv6/conf/all/disable_ipv6", "0\n"));
+    CHECK(psn_fwd_is_base("ipv4/ip_forward") && psn_is("ipv6/conf/all/disable_ipv6", "0\n"));
     CHECK(psn_rd("ipv4/ping_group_range", after, sizeof after) > 0 && strcmp(pb, after) == 0);
     /* a second new netns starts from defaults again */
     c = fork();
@@ -1236,11 +1245,11 @@ static int t_procsysnet_unpriv_denied(void)
         if (unshare(CLONE_NEWUSER) != 0) _exit(4);
         r = psn_wr("ipv4/ip_forward", "1");
         if (r != -EACCES && r != -EPERM) _exit(5);
-        _exit(psn_is("ipv4/ip_forward", "0\n") ? 0 : 6);
+        _exit(psn_fwd_is_base("ipv4/ip_forward") ? 0 : 6);
     }
     int st = 0; waitpid(c, &st, 0);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    CHECK(psn_is("ipv4/ip_forward", "0\n"));
+    CHECK(psn_fwd_is_base("ipv4/ip_forward"));
     return 0;
 }
 static int t_procsysnet_port_start(void)
@@ -4278,6 +4287,7 @@ static int zaptmo_ns(void)
 
 int main(int argc, char **argv)
 {
+    { char b[16]; if (psn_rd("ipv4/ip_forward", b, sizeof b) > 0) snprintf(psn_fwd_base, sizeof psn_fwd_base, "%s", b); }
     if (argc > 3 && !strcmp(argv[1], "--nondump")) {
         char c = 'r';
         if (prctl(PR_SET_DUMPABLE, 0)) return 5;
