@@ -37,6 +37,8 @@ impl Serve {
         let mut t = full;
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
         let trailing = t.len() != full.len();
+        // The volume's own root (a mount point): creating it is EEXIST, removing or renaming it EBUSY (Linux).
+        if t == self.prefix.as_bytes() && t.len() > 1 { return Err(Wr::E(if creating { EEXIST } else { EBUSY })); }
         let cut = t.iter().rposition(|&x| x == b'/').ok_or(Wr::E(EINVAL))?;
         let name = &t[cut + 1..];
         if name.is_empty() || name == b"." || name == b".." { return Err(Wr::E(if creating { EEXIST } else { EINVAL })); }

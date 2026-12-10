@@ -691,6 +691,8 @@ impl Serve {
         let dir = kind == S_IFDIR;
         match kind {
             S_IFREG | S_IFDIR => {}
+            // O_PATH names any kind (crun opens the device nodes it just made with it); no permission check.
+            _ if flags & O_PATH != 0 => {}
             S_IFLNK => return er(ELOOP),
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
@@ -716,6 +718,7 @@ impl Serve {
         let mut want = 0u8;
         if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
         if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+        if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         if !self.mayf(c, &node.v, want) { return er(EACCES); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
