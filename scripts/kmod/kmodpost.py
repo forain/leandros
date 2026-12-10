@@ -20,8 +20,8 @@ WINDOW_SIZE = 0x10000000
 NSLOTS = WINDOW_SIZE // SLOT
 RESERVED_FROM = NSLOTS - 2  # 1022-1023: ktest/testblob
 ALLOW_DEPS = {"nvidia-rm", "netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "kmod-gpu", "spin", "bitflags", "leandros-lib",
-              "lock_api", "scopeguard"}
-FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot"]
+              "lock_api", "scopeguard", "kmod-fs", "fscore", "xattr"}
+FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot", "ipc"]
 FLAG_SOFTFLOAT_CHECKED, FLAG_PERMANENT, FLAG_UNLOADABLE = 1, 2, 4
 
 
