@@ -18,9 +18,9 @@ on x86_64 KVM (2 vCPUs), two boots (before = main 871c75e1, after = lane/fsquick
 
 `sys_newfstatat` asked `VFS_STAT`, then `vfs::is_directory`, then a full `VFS_OPEN` + fstat + close. A
 mount port's ENOENT/ENOTDIR/EACCES for a path under its mount is final: `stat_common` (servers/vfs) now
-flags such a reply (`data[8] = 1`, only when the answer came from a mount port, `DevSrc::Port`) and the
-kernel returns it without the fallbacks. Paths no port owns (VFS-synthesised /proc, /dev, /sys entries
-that only `open` knows) and every other errno still take the old fallbacks. Success was already returned
+flags such a reply (`data[8] = 1`, only when the answer came from a mount port whose prefix is below "/" and outside /proc /sys /dev: the root filesystem's ENOENT is not final, `open` synthesises /etc/mtab, resolv.conf and friends there) and the
+kernel returns it without the fallbacks. Paths on the root filesystem, VFS-synthesised /proc, /dev, /sys entries
+that only `open` knows, and every other errno still take the old fallbacks. Success was already returned
 early. access(2) uses `VFS_ACCESS` first and its stat fallback is not on the hot path.
 
 ## F2FS_MOUNTS

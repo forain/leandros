@@ -19065,7 +19065,18 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
     // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
     if let DevSrc::Port(_) = src {
-        if matches!(reply_val(&r), -2 | -20 | -13) { r.data[8..16].copy_from_slice(&1u64.to_le_bytes()); }
+        // Only mounts below "/" (and outside the synthesised /proc /sys /dev trees): the root
+        // filesystem's ENOENT is not final, `open` synthesises files there (/etc/mtab, resolv.conf, ...).
+        if matches!(reply_val(&r), -2 | -20 | -13) {
+            if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+                let p = &pbuf[..plen];
+                let under = |d: &[u8]| p.starts_with(d) && (p.len() == d.len() || p[d.len()] == b'/');
+                if !(under(b"/proc") || under(b"/sys") || under(b"/dev"))
+                    && reg().route_port(p).map_or(false, |rt| rt.plen > 1) {
+                    r.data[8..16].copy_from_slice(&1u64.to_le_bytes());
+                }
+            }
+        }
     }
     // The single st_dev fill: from the registry entry of the mount server that answered, or
     // (VFS-served paths) of the tmpfs root / superblock / pseudo filesystem the path lies in.
