@@ -170,7 +170,7 @@ def main():
         o = run("mknod /tmp/fsal c 10 230; cat /tmp/fsal 2>&1 | head -c 20; echo; grep -c '^hellofs ' /proc/modules; grep -c hellofs /proc/filesystems; echo CH_END")
         check("char alias: open of unclaimed 10:230 loads the module", re.search(r"\n1\s*\n1\s*\nCH_END", o.replace("\r", "")) is not None, o.strip()[-300:])
         o = run("mknod /tmp/fsal2 c 10 231; cat /tmp/fsal2 2>&1 | head -c 20; echo; kmodctl rmmod hellofs; echo RM2_RC=$?; cat /tmp/fsal2 2>&1 | head -c 20; grep -c '^hellofs ' /proc/modules; echo CH2_END")
-        check("char alias: other minor loads nothing (module stays loaded or unloaded as before)", "RM2_RC=0" in o, o.strip()[-300:])
+        check("char alias: an unaliased minor (10:231) loads nothing", "RM2_RC=0" in o and re.search(r"\n0\s*\nCH2_END", o.replace("\r", "")) is not None, o.strip()[-300:])
         # Second boot: modules.blacklist=hellofs must stop the autoload.
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
