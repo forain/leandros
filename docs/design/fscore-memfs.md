@@ -166,3 +166,13 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **Still on `TMP_FILES`**: the built-in `/tmp`, `/run`, `/dev/shm` (POSIX shm, wl_shm named files) pools and
   memfds while `memfd.memfs` is off, TmpFile directories, mmap of pool files via `TMP_VMOS`, dma-buf export nodes.
   POSIX shm (/dev/shm) onto memfs was not started.
+
+## Lane memfs2d (2026-12-10): mount-table limits
+
+* The x86 mnttest failures after the f2fs merge (writes failing EIO on tmpfs, order dependent) and vfstest `fsctx_many_live`
+  were one bug: `fscore::fast`'s table held 2048 slots that are never reused (so a page-cache key can outlive its mount), one
+  per mount binding. With every tmpfs mount now a memfs, the budget ran out; `sb_bound` then returned None and `MemFs::write`
+  answered EIO. The table is now chunked (512 slots per chunk, 4096 chunks, allocated on demand) and `latest(port)` walks a
+  per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
+* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full).
+* With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.

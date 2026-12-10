@@ -2585,7 +2585,6 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
-const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -2739,8 +2738,8 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
     if r.port == 0 { Some(r.dev) } else { None }
 }
 
-static MOUNTS: Mutex<[MountEntry; MAX_MOUNTS]> =
-    Mutex::new([const { MountEntry::empty() }; MAX_MOUNTS]);
+/// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
+static MOUNTS: Mutex<alloc::vec::Vec<MountEntry>> = Mutex::new(alloc::vec::Vec::new());
 
 /// Register a mounted filesystem at `prefix` (e.g. "/mnt") to an IPC `port`.
 pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
@@ -2756,7 +2755,11 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
     let mut m = MOUNTS.lock();
-    if let Some(i) = m.iter().position(|e| !e.in_use) {
+    let slot = match m.iter().position(|e| !e.in_use) {
+        Some(i) => Some(i),
+        None => { m.push(MountEntry::empty()); Some(m.len() - 1) }
+    };
+    if let Some(i) = slot {
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
@@ -2809,8 +2812,8 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
 }
 
 /// Snapshot of every currently registered mount (for `/proc/mounts`, `mount`, `lsblk`).
-pub fn list_mounts() -> [MountEntry; MAX_MOUNTS] {
-    *MOUNTS.lock()
+pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
+    MOUNTS.lock().clone()
 }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
@@ -2820,6 +2823,7 @@ pub fn unregister_mount(prefix: &str) -> bool {
         fscore::fast::detach(slot.port);
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
+        while m.last().map_or(false, |e| !e.in_use) { m.pop(); }
         recount_tmp_nested(&*m);
         true
     } else {
@@ -16116,11 +16120,11 @@ fn handle_fsync(pid: u32, fd: usize, kind: u64) -> Message {
 fn handle_sync() -> Message {
     let ports = {
         let m = MOUNTS.lock();
-        let mut ports = [0u32; MAX_MOUNTS];
-        let mut n = 0;
+        let mut ports = alloc::vec::Vec::new();
         for e in m.iter() {
-            if e.in_use { ports[n] = e.port; n += 1; }
+            if e.in_use { ports.push(e.port); }
         }
+        let n = ports.len();
         (ports, n)
     };
     // Collect the ports first, then release MOUNTS: call_port re-enters the
@@ -17296,6 +17300,8 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
 
     if let Some(path) = tmpfs_path(raw) {
         if is_tmpfs_root(path) { return err_reply(-16); } // EBUSY — mount root
+        // The root of a pool tmpfs instance (`/.leandros-sb/tmpfs/<n>`) is a mount point too.
+        if path.starts_with(b"/.leandros-sb/tmpfs/") && !path[TMPFS_INST_DIR.len() + 1..].contains(&b'/') { return err_reply(-16); }
         let cred = cred_of(pid);
         let open_fds = tmp_open_fd_mask();
         let mut tmp = TMP_FILES.lock();

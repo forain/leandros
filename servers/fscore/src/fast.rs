@@ -8,7 +8,7 @@
 //! All offsets are bytes; every call returns a byte count or a negative errno. `None` from a
 //! data-path method means "no direct path here, take the VFS message path" (an `-ENOSYS` a
 //! filesystem returns is a real answer and reaches the caller).
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::types::SbId;
 
@@ -59,42 +59,56 @@ pub trait FastFs: Sync {
 /// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
 /// (never reused), so a lock-free reader that found a port in slot `i` sees that slot's own
 /// superblock and backend for good: a detach + attach on the same port makes a NEW slot.
-const SLOTS: usize = 2048;
+const CH: usize = 512;
+const NCH: usize = 4096; // 2M slots; chunks are allocated on demand and never freed
+const HB: usize = 1024;
 
 struct Slot {
     port:  u32,
     sb:    u32,
+    /// Previous slot of the same port bucket (index + 1, 0 = none); written before the slot is published.
+    prev:  u32,
     ops:   spin::Once<&'static dyn FastFs>,
     alive: AtomicBool,
 }
 
+type Chunk = [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; CH];
+
 struct Table {
-    /// Written only under WLOCK, before `len` publishes the slot.
-    slots: [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; SLOTS],
+    /// Chunks of slots, allocated under WLOCK; a slot is written only under WLOCK, before `len` publishes it.
+    chunks: [AtomicPtr<Chunk>; NCH],
+    /// Newest slot (index + 1) of each port bucket.
+    head:  [AtomicU32; HB],
     len:   AtomicUsize,
 }
 // SAFETY: a slot is written once before `len` (Release) covers it and is read-only afterwards.
 unsafe impl Sync for Table {}
 
 static TABLE: Table = Table {
-    slots: [const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; SLOTS],
+    chunks: [const { AtomicPtr::new(core::ptr::null_mut()) }; NCH],
+    head:  [const { AtomicU32::new(0) }; HB],
     len:   AtomicUsize::new(0),
 };
 
 /// Serialises bind/attach/detach only; lookups never take it.
 static WLOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-/// Newest slot of `port` (reverse scan: a re-bound port's older slots are dead and shadowed).
+#[inline]
+fn slot_at(i: usize) -> &'static Slot {
+    let c = TABLE.chunks[i / CH].load(Ordering::Acquire);
+    // SAFETY: i < len, so the chunk exists and the slot was fully written before it was published.
+    unsafe { (*(*c)[i % CH].get()).assume_init_ref() }
+}
+
+/// Newest slot of `port` (a re-bound port's older slots are dead and shadowed): walks the port's bucket chain.
 #[inline]
 fn latest(port: u32) -> Option<&'static Slot> {
     if port == 0 { return None; }
-    let n = TABLE.len.load(Ordering::Acquire);
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        // SAFETY: i < len, so the slot was fully written before it was published.
-        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+    let mut i = TABLE.head[port as usize % HB].load(Ordering::Acquire) as usize;
+    while i != 0 {
+        let s = slot_at(i - 1);
         if s.port == port { return Some(s); }
+        i = s.prev as usize;
     }
     None
 }
@@ -113,12 +127,19 @@ pub fn bind(port: u32, sb: SbId) {
 
 fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
     let n = TABLE.len.load(Ordering::Relaxed);
-    if n >= SLOTS { return false; }
-    let slot = Slot { port, sb: sb.0, ops: spin::Once::new(), alive: AtomicBool::new(true) };
+    if n >= CH * NCH { return false; }
+    if TABLE.chunks[n / CH].load(Ordering::Relaxed).is_null() {
+        let c: alloc::boxed::Box<Chunk> = alloc::boxed::Box::new([const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; CH]);
+        TABLE.chunks[n / CH].store(alloc::boxed::Box::into_raw(c), Ordering::Release);
+    }
+    let hb = port as usize % HB;
+    let prev = TABLE.head[hb].load(Ordering::Relaxed);
+    let slot = Slot { port, sb: sb.0, prev, ops: spin::Once::new(), alive: AtomicBool::new(true) };
     if let Some(o) = ops { slot.ops.call_once(|| o); }
     // SAFETY: slot n is unpublished and WLOCK serialises writers.
-    unsafe { (*TABLE.slots[n].get()).write(slot); }
+    unsafe { (*(*TABLE.chunks[n / CH].load(Ordering::Relaxed))[n % CH].get()).write(slot); }
     TABLE.len.store(n + 1, Ordering::Release);
+    TABLE.head[hb].store(n as u32 + 1, Ordering::Release);
     true
 }
 
@@ -174,8 +195,7 @@ pub fn port_ino_of_key(key: u64) -> (u32, u64) {
     let mut i = n;
     while i > 0 {
         i -= 1;
-        // SAFETY: i < len, so the slot was fully written before it was published.
-        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+        let s = slot_at(i);
         if s.sb == sb { return (s.port, ino); }
     }
     (0, ino)
