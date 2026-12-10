@@ -405,6 +405,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-hellofs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
 name = "kmod-i915"
 version = "0.1.0"
 dependencies = [
