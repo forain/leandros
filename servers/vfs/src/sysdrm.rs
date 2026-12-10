@@ -103,6 +103,9 @@ fn is_card_dir(p: &[u8]) -> bool {
 }
 
 const CLASS_CARD0: &[u8] = b"/sys/class/drm/card0";
+static CARD_TARGET: spin::Mutex<Option<alloc::vec::Vec<u8>>> = spin::Mutex::new(None);
+/// The sysfs server's `class/drm/card0` link target (`../../devices/.../drm/card0`).
+pub fn set_card_target(t: &str) { *CARD_TARGET.lock() = Some(t.as_bytes().to_vec()); }
 
 /// Target of the generated `/sys/class/drm/card0-<TYPE>-<n>` symlink: the
 /// connector directory under the card's real directory, relative to the class
@@ -114,7 +117,9 @@ pub fn link(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let name = &p[b"/sys/class/drm/".len()..];
     let mut nb = [0u8; 48];
     (0..MAX_CONN).find(|&i| (o.conn)(i).map_or(false, |c| { let l = conn_name(&c, &mut nb); &nb[..l] == name }))?;
-    let mut t = super::sys_readlink(CLASS_CARD0)?;
+    // Built from the known device dir (set by the sysfs server), not readlink(): that runs in the caller's
+    // root/mount namespace and fails for chrooted or namespaced lookups.
+    let mut t = match CARD_TARGET.lock().clone() { Some(t) => t, None => super::sys_readlink(CLASS_CARD0)? };
     t.push(b'/');
     t.extend_from_slice(name);
     Some(t)

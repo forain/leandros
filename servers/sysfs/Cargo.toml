@@ -1,0 +1,16 @@
+# sysfs on fscore::synth (lane kernfs): the static device tree (what used to be staged on the disk image),
+# real symlinks, and the five hook-backed synthesisers of servers/vfs as directory providers.
+[package]
+name = "sysfs-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ipc        = { path = "../../ipc" }
+sched      = { path = "../../sched" }
+spin       = "0.9"
+vfs-server = { path = "../vfs" }
+fscore     = { path = "../fscore", features = ["kernel"] }

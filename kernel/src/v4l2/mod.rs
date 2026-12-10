@@ -127,6 +127,7 @@ pub(super) fn sysfs_add(dev_id: u32, major: u32, minor: u32) {
     let mut n = NODES.lock();
     if n.iter().any(|x| x.1 == major && x.2 == minor) { return; }
     n.push((dev_id, major, minor));
+    vfs::sysfs_ev::emit(vfs::sysfs_ev::V4L);
     if n.len() == 1 { vfs::sysv4l::set_ops(&SYSV4L_OPS); }
 }
 

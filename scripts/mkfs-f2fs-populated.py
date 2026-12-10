@@ -83,15 +83,6 @@ S_IFLNK = 0o120000
 # The Pi 5 V3D's uevent as Linux's v3d platform driver exposes it (libdrm
 # reads OF_FULLNAME for the bus info and OF_COMPATIBLE_N/_<i> for the device
 # info; both must parse or the device is skipped).
-RPI5_V3D_UEVENT = (
-    "DRIVER=v3d\n"
-    "OF_NAME=v3d\n"
-    "OF_FULLNAME=/axi/v3d@2000000\n"
-    "OF_COMPATIBLE_0=brcm,2712-v3d\n"
-    "OF_COMPATIBLE_N=1\n"
-    "MODALIAS=of:Nv3dT(null)Cbrcm,2712-v3d\n"
-)
-
 
 def elf_has_gnu_build_id(path):
     """True if the ELF64 file carries an NT_GNU_BUILD_ID note in any PT_NOTE."""
@@ -881,196 +872,14 @@ def main():
                 if os.path.isfile(hp):
                     m4_share_files.append((image_dir, fn, hp))
 
-    # ── Synthetic sysfs for the DRM nodes ────────────────────────────────────
+    # ── /sys ─────────────────────────────────────────────────────────────────
     #
-    # This tree used to be four empty directories, enough only for anvil's
-    # drm-rs (DrmNode::from_path -> is_device_drm() stat()s
-    # /sys/dev/char/<maj>:<min>/device/drm, and node_with_type(Primary)
-    # read_dir()s it for a "card0" entry). Mesa's Venus Vulkan ICD needs much
-    # more: virtgpu_open() (mesa/src/virtio/vulkan/vn_renderer_virtgpu.c:1677)
-    # calls drmGetDevices2(), which classifies a node ENTIRELY from sysfs and
-    # drops any node it cannot classify. The exact contract, read off libdrm
-    # 2.4.134's xf86drm.c (the version ports/mesa/build-libdrm.sh builds), for
-    # each /dev/dri/<name> that readdir(3) turns up:
-    #
-    #   1. stat("/sys/dev/char/<maj>:<min>/device/drm")            [drmNodeIsDRM, :3324]
-    #      must succeed, or process_device() rejects the node outright.
-    #   2. readlink("/sys/dev/char/<maj>:<min>/device/subsystem")  [get_subsystem_type, :3577]
-    #      must succeed; libdrm takes strrchr(target,'/') and matches it against
-    #      "/pci", "/usb", "/platform", "/virtio", ... A failed readlink yields a
-    #      negative subsystem type, which process_device()'s switch (:4558) sends
-    #      to `default: return -1`. THIS IS THE ONE HARD SYMLINK REQUIREMENT —
-    #      no regular file will do. The target is never resolved, only string-
-    #      matched, so it may dangle (we point it at a real dir anyway).
-    #   3. realpath("/sys/dev/char/<maj>:<min>/device") -> pci_path             [get_pci_path, :3651]
-    #      then, if pci_path's last component starts with "/virtio", strip it.
-    #      Because `device` here is a real directory rather than Linux's symlink
-    #      into /sys/devices/..., realpath() returns the path unchanged and the
-    #      "/virtio" strip is a no-op — i.e. we present the shape of a plain PCI
-    #      GPU, which is libdrm's primary path and needs no virtio parent walk.
-    #      (musl 1.2.5's realpath is a pure userspace readlink loop and treats a
-    #      non-symlink component's EINVAL as "not a link", which is exactly what
-    #      the f2fs server returns — servers/f2fs/src/lib.rs:2387.)
-    #   4. fopen(pci_path + "/uevent") and find a "PCI_SLOT_NAME=" line, parsed
-    #      with "%04x:%02x:%02x.%1u".        [sysfs_uevent_get :3536, drmParsePciBusInfo :3725]
-    #   5. fopen(pci_path + "/{vendor,device,subsystem_vendor,subsystem_device}"),
-    #      each read with fscanf("%x"); "revision" is read first only when the
-    #      caller passes DRM_DEVICE_GET_PCI_REVISION.   [parse_separate_sysfs_files :3836]
-    #      If that whole step fails, libdrm falls back to reading 64 raw bytes
-    #      from pci_path + "/config".                   [parse_config_sysfs_file :3876]
-    #
-    # Venus calls drmGetDevices2(0, ...) — no revision flag — and then requires
-    # vendor_id==0x1af4 && device_id==0x1050 and available_nodes & (1<<
-    # DRM_NODE_RENDER) (vn_renderer_virtgpu.c:1598-1611). The render bit is why
-    # both 226:0 and 226:128 get a full attribute set with IDENTICAL contents:
-    # drmFoldDuplicatedDevices (:4589) merges two nodes into one device iff
-    # their drmPciBusInfo compare equal, and only then does the surviving device
-    # carry both the primary and the render node.
-    DRM_MAJOR = 226
-    # The virtio-gpu PCI identity. vendor/device/class are what the guest's own
-    # scan reports (drivers/src/pci.rs::scan prints 0x1AF4:0x1050; class_rev's
-    # top byte is 0x03 = display, subclass 0x80 = other) and are fixed
-    # properties of QEMU's virtio-gpu-pci / virtio-gpu-gl-pci — the two differ
-    # only in whether virgl is enabled, never in PCI ids.
-    PCI_VENDOR      = 0x1af4
-    PCI_DEVICE      = 0x1050   # 0x1040 + 16 (VIRTIO_ID_GPU), i.e. modern virtio
-    PCI_REVISION    = 0x01     # QEMU stamps revision 1 on every modern-only virtio device
-    PCI_SUBVENDOR   = 0x1af4
-    PCI_SUBDEVICE   = 0x1100   # PCI_SUBDEVICE_ID_QEMU
-    PCI_CLASS       = 0x038000 # display / other / prog-if 0
-    # Bus address. The image is built before the guest enumerates anything, so
-    # this has to be baked; it is the slot QEMU actually assigns, with the GPU
-    # the 4th -device on the bus after drive0/data0/data1 (scripts/run-qemu.sh
-    # and .claude/skills/run-leandros/driver.py agree on that order for both
-    # machines: aarch64 "virt" puts the host bridge at 00:00.0, q35 puts the MCH
-    # there and its ICH9 functions at 00:1f.x, so either way the four -device
-    # entries land on slots 1..4). Nothing in this stack makes a decision from
-    # the value — libdrm only parses it into drmPciBusInfo, and its one load-
-    # bearing property is that BOTH nodes report the same string so
-    # drmFoldDuplicatedDevices merges them.
-    PCI_SLOT_NAME = "0000:00:04.0"
-
-    # sysfs_files carries (image_dir, name, content_bytes, mode); it is folded
-    # into the same per-inode packing table as the /usr/share tree below. The
-    # content is inline bytes rather than a host path, which add_files_to_dir
-    # already understands (it skips the hardlink dedup for those).
-    sysfs_files = []
-
-    def _sysfs_attr(image_dir, name, content, mode=0o100444):
-        data = content.encode('ascii') if isinstance(content, str) else content
-        sysfs_files.append((image_dir, name, data, mode))
-
-    # A 64-byte slice of PCI configuration space, laid out per the PCI spec at
-    # exactly the offsets libdrm's parse_config_sysfs_file reads: vendor 0x00,
-    # device 0x02, revision 0x08, class triple 0x09..0x0b, subsystem 0x2c/0x2e.
-    # Only reached if the individual attribute files above ever fail to open.
-    _cfg = bytearray(64)
-    struct.pack_into('<HH', _cfg, 0x00, PCI_VENDOR, PCI_DEVICE)
-    _cfg[0x08] = PCI_REVISION
-    _cfg[0x09] = PCI_CLASS & 0xFF          # prog-if
-    _cfg[0x0a] = (PCI_CLASS >> 8) & 0xFF   # subclass
-    _cfg[0x0b] = (PCI_CLASS >> 16) & 0xFF  # base class
-    struct.pack_into('<HH', _cfg, 0x2c, PCI_SUBVENDOR, PCI_SUBDEVICE)
-
-    _uevent = (
-        "DRIVER=virtio-pci\n"
-        f"PCI_CLASS={PCI_CLASS:X}\n"
-        f"PCI_ID={PCI_VENDOR:04X}:{PCI_DEVICE:04X}\n"
-        f"PCI_SUBSYS_ID={PCI_SUBVENDOR:04X}:{PCI_SUBDEVICE:04X}\n"
-        f"PCI_SLOT_NAME={PCI_SLOT_NAME}\n"
-        f"MODALIAS=pci:v{PCI_VENDOR:08X}d{PCI_DEVICE:08X}"
-        f"sv{PCI_SUBVENDOR:08X}sd{PCI_SUBDEVICE:08X}"
-        f"bc{(PCI_CLASS >> 16) & 0xFF:02X}sc{(PCI_CLASS >> 8) & 0xFF:02X}"
-        f"i{PCI_CLASS & 0xFF:02X}\n"
-    )
-
-    # The bus directory the "subsystem" links point at. Only its name matters to
-    # libdrm (it string-matches the final component), but a link that resolves
-    # is cheaper to reason about than one that dangles.
-    #
-    # /sys/class and /sys/class/block are staged here too: the vfs only
-    # synthesizes the *contents* of /sys/class/block (see block::is_sysfs_path),
-    # so the directories themselves must exist on disk for `ls /sys/class` to
-    # list `block` at all. The same holds for the power_supply/backlight
-    # overlay (servers/vfs/src/sysclass.rs); with no devices registered they
-    # are simply empty, as on Linux.
-    if os.environ.get("LEANDROS_BOARD") == "rpi5":
-        m4_share_dirs.add("/sys/bus/platform")
-    for d in ("/sys", "/sys/bus", "/sys/bus/pci", "/sys/bus/pci/devices",
-              "/sys/class", "/sys/class/block", "/sys/dev/block",
-              "/sys/class/drm", "/sys/class/input",
-              "/sys/class/power_supply", "/sys/class/backlight",
-              "/sys/firmware", "/sys/firmware/acpi", "/sys/firmware/acpi/tables",
-              "/sys/fs", "/sys/fs/cgroup"):
-        m4_share_dirs.add(d)
-
-    # Linux-shaped DRM tree: the PCI (or platform) device owns real
-    # `drm/<node>` directories under /sys/devices; /sys/class/drm/<node> and
-    # /sys/dev/char/226:<minor> are symlinks into them, and each node has
-    # `device` (-> the parent device) and `subsystem` (-> class/drm) links, so a
-    # realpath()/readlink walk (libdrm, udev, drm-rs) resolves as on Linux.
-    _rpi5 = os.environ.get("LEANDROS_BOARD") == "rpi5"
-    if _rpi5:
-        _devdir = "/sys/devices/platform/axi/2000000.v3d"
-        _dev_to_sys = "../../../.."          # device dir -> /sys
-        _devparents = ("/sys/devices", "/sys/devices/platform", "/sys/devices/platform/axi")
-    else:
-        _devdir = f"/sys/devices/pci0000:00/{PCI_SLOT_NAME}"
-        _dev_to_sys = "../../.."
-        _devparents = ("/sys/devices", "/sys/devices/pci0000:00")
-    _devrel = _devdir[len("/sys"):]          # /devices/...
-    for d in ("/sys/dev", "/sys/dev/char") + _devparents + (_devdir, _devdir + "/drm"):
-        m4_share_dirs.add(d)
-    if _rpi5:
-        # Raspberry Pi 5: the DRM device is the V3D 7.1 platform device
-        # (DT /axi/v3d@2000000). libdrm's drmGetDevices2 classifies it from
-        # the `subsystem` link name and reads OF_FULLNAME + OF_COMPATIBLE_*
-        # from uevent; v3dv only accepts DRM_BUS_PLATFORM devices, and
-        # Mesa's GL loader falls back to DRM_IOCTL_VERSION ("v3d") only
-        # when there is no PCI id. The PCI virtio identity would send
-        # GL to virtio_gpu and hide the GPU from Vulkan.
-        _sysfs_attr(_devdir, "subsystem", _dev_to_sys + "/bus/platform", 0o120777)
-        _sysfs_attr(_devdir, "uevent", RPI5_V3D_UEVENT)
-    else:
-        _sysfs_attr(_devdir, "subsystem", _dev_to_sys + "/bus/pci", 0o120777)
-        _sysfs_attr(_devdir, "uevent",           _uevent)
-        _sysfs_attr(_devdir, "vendor",           f"0x{PCI_VENDOR:04x}\n")
-        _sysfs_attr(_devdir, "device",           f"0x{PCI_DEVICE:04x}\n")
-        _sysfs_attr(_devdir, "subsystem_vendor", f"0x{PCI_SUBVENDOR:04x}\n")
-        _sysfs_attr(_devdir, "subsystem_device", f"0x{PCI_SUBDEVICE:04x}\n")
-        _sysfs_attr(_devdir, "revision",         f"0x{PCI_REVISION:02x}\n")
-        _sysfs_attr(_devdir, "class",            f"0x{PCI_CLASS:06x}\n")
-        _sysfs_attr(_devdir, "config",           bytes(_cfg))
-        # Firefox's RDD broker policy is built from the files that exist in this
-        # directory; anything else is denied (EACCES, not ENOENT). Intel's iHD
-        # VA-API driver reads `driver` (readlink) and `irq`/`resource`, and dies
-        # in the sandbox when they are absent, as on a sparse sysfs.
-        _drv = next((l[7:] for l in _uevent.splitlines() if l.startswith("DRIVER=")), "")
-        if _drv:
-            _sysfs_attr(_devdir, "driver", _dev_to_sys + "/bus/pci/drivers/" + _drv, 0o120777)
-        _sysfs_attr(_devdir, "irq",       "0\n")
-        _sysfs_attr(_devdir, "resource",  "")
-        _sysfs_attr(_devdir, "modalias",  f"pci:v{PCI_VENDOR:08X}d{PCI_DEVICE:08X}sv{PCI_SUBVENDOR:08X}sd{PCI_SUBDEVICE:08X}bc03sc00i00\n")
-        _sysfs_attr(_devdir, "numa_node", "-1\n")
-        _sysfs_attr(_devdir, "enable",    "1\n")
-    for _minor, _node in ((0, "card0"), (128, "renderD128")):
-        _nd = f"{_devdir}/drm/{_node}"
-        m4_share_dirs.add(_nd)
-        _sysfs_attr(_nd, "uevent",
-                    f"MAJOR={DRM_MAJOR}\nMINOR={_minor}\nDEVNAME=dri/{_node}\nDEVTYPE=drm_minor\n")
-        _sysfs_attr(_nd, "dev", f"{DRM_MAJOR}:{_minor}\n")
-        _sysfs_attr(_nd, "device", "../..", 0o120777)
-        _sysfs_attr(_nd, "subsystem", "../../" + _dev_to_sys + "/class/drm", 0o120777)
-        _sysfs_attr("/sys/class/drm", _node, f"../..{_devrel}/drm/{_node}", 0o120777)
-        _sysfs_attr("/sys/dev/char", f"{DRM_MAJOR}:{_minor}", f"../..{_devrel}/drm/{_node}", 0o120777)
-
-    # Linux has /sys/block (the whole-disk view); libflatpak's bwrap setup binds it unconditionally.
-    # The vfs synthesizes /sys/class/block, so the staged /sys/block points there.
-    _sysfs_attr("/sys", "block", "class/block", 0o120777)
-    # /sys/class/input and /sys/dev/char/13:* are NOT staged: the vfs
-    # synthesizes them from the live evdev registry (servers/vfs/src/sysinput.rs),
-    # so hot-plugged nodes (event2..) appear and disappear with the device.
-    # /sys/class/input itself (an empty directory) stays staged above.
+    # /sys is no longer staged here. servers/sysfs mounts a synthetic tree (fscore::synth) at /sys at boot:
+    # the Linux-shaped DRM device with real symlinks (libdrm's drmNodeIsDRM / get_subsystem_type / pci_path
+    # walk), /sys/block, bus/pci, and the hook-backed class directories. See docs/design/fscore-synth.md.
+    # Only the mount point stays on the image.
+    m4_share_dirs.add("/sys")
+    sysfs_files = []   # kept for the packing table below (empty)
 
     # ── M2 Venus ship set (Mesa's virtio Vulkan ICD + the vktest smoke test) ──
     # Sourced from the venus-lane stage dir directly rather than by copying into

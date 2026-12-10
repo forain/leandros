@@ -2477,6 +2477,7 @@ fn hp_rec_of(d: &EvdevDevice, dev: usize, add: bool) -> HpRec {
 
 /// Queue a record on every hotplug open and wake their pollers.
 fn hp_broadcast(r: HpRec) {
+    vfs_server::sysfs_ev::emit(if r.kind == HP_KIND_DRM { vfs_server::sysfs_ev::DRM } else { vfs_server::sysfs_ev::INPUT });
     let f = unsafe { arch_interrupt_save() };
     let any = {
         let mut hp = HP_OPENS.lock();

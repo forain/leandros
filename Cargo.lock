@@ -274,6 +274,7 @@ dependencies = [
  "pipewire-server",
  "sched",
  "spin",
+ "sysfs-server",
  "tty-server",
  "usb",
  "vfs-server",
@@ -872,6 +873,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sysfs-server"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "ipc",
+ "sched",
+ "spin",
+ "vfs-server",
 ]
 
 [[package]]

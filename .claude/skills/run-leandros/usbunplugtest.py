@@ -99,6 +99,9 @@ def phase_unplug(arch, run_id, env):
         na = next((n for n, x in h.items() if x == ha), None)
         nb = next((n for n, x in h.items() if x == hb), None)
         print(f"nodes before unplug: {sorted(h)} A={na} B={nb}")
+        bna = os.path.basename(na)
+        if bna not in sh("ls /sys/class/block", 20).split():
+            print(f"FAIL: {bna} missing from /sys/class/block while plugged"); return False
         if not na or not nb:
             print("FAIL: sticks not both readable at boot"); return False
         sh(f"sh -c 'rm -f /tmp/src; while :; do dd if={na} of=/dev/null bs=64k 2>/tmp/sd.err || "
@@ -122,6 +125,10 @@ def phase_unplug(arch, run_id, env):
         time.sleep(1)
         h = node_hashes()
         print(f"nodes after unplug: {sorted(h)}")
+        sysb = sh("ls /sys/class/block", 20).split()
+        print(f"/sys/class/block after unplug: {sysb}")
+        if bna in sysb or sh(f"test -e /sys/class/block/{bna}/dev && echo yes", 20).strip().endswith("yes"):
+            ok = False; print(f"FAIL: {bna} still in /sys/class/block after unplug")
         if na in h or ha in h.values():
             ok = False; print(f"FAIL: {na} still present after unplug")
         if hb not in h.values():
@@ -139,6 +146,8 @@ def phase_unplug(arch, run_id, env):
             if back: break
             time.sleep(1)
         print(f"after re-plug: A={back} in {time.time() - t_add:.1f} s, nodes {sorted(h)}")
+        if back and os.path.basename(back) not in sh("ls /sys/class/block", 20).split():
+            ok = False; print(f"FAIL: {os.path.basename(back)} missing from /sys/class/block after re-plug")
         if not back:
             ok = False; print("FAIL: re-plugged stick did not come back readable")
         if hb not in h.values():

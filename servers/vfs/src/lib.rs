@@ -50,6 +50,7 @@ extern crate mm;
 /// sysfs is generated on demand rather than stored.
 pub mod fsctx;
 pub mod block;
+pub mod sysfs_ev;
 pub mod sysclass;
 pub mod sysinput;
 pub mod sysdrm;
@@ -740,7 +741,7 @@ fn is_drm_sysfs_prefix(path: &[u8]) -> bool {
         || path.starts_with(b"/sys/bus/pci/devices/")
 }
 
-fn drm_sysfs_attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn drm_sysfs_attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if !is_drm_sysfs_prefix(path) {
         return None;
     }
@@ -752,13 +753,6 @@ fn drm_sysfs_attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
     f(path, out)
 }
 
-fn is_drm_sysfs_override(path: &[u8]) -> bool {
-    if !is_drm_sysfs_prefix(path) {
-        return false;
-    }
-    let mut buf = [0u8; 512];
-    drm_sysfs_attr(path, &mut buf).is_some()
-}
 
 /// The kernel command line, for `/proc/cmdline` (set once at boot).
 static KERNEL_CMDLINE: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -2647,7 +2641,7 @@ const RF_NOSUID: u32 = 2;
 
 /// Pseudo filesystems the VFS serves itself (no server port), each its own anonymous device.
 const PSEUDO_MOUNTS: &[(&[u8], &str)] = &[
-    (b"/proc", "proc"), (b"/sys", "sysfs"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"),
+    (b"/proc", "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"),
     (b"/dev/mqueue", "mqueue"), (b"/sys/fs/cgroup", "cgroup2"),
 ];
 
@@ -5259,14 +5253,6 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         }
         }
     }
-    if path.starts_with(b"/sys/") {
-        if let Some(r) = sysclass::expand(path, follow)? {
-            *buf = r;
-            buf.push(0);
-            msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
-            return Ok(());
-        }
-    }
     if !is_tmp_path(path) { return Ok(()); }
 
     let resolved = tmp_resolve_links(path, follow)?;
@@ -5961,20 +5947,8 @@ fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
        || path == TMPFS_INST_PARENT || path == TMPFS_INST_DIR || path.starts_with(b"/.leandros-sb/tmpfs/")
        // Bind-mounted nsfs files (`alias::NS_SRC`).
        || path.starts_with(alias::NS_SRC)
-       // Only the synthesized `/sys/class/block` subtree. Like /proc it is not
-       // a mount and must be intercepted before `find_mount_port()`, which
-       // matches every absolute path once init has pivot_root'ed the F2FS
-       // volume onto "/". The rest of /sys is staged on disk and falls
-       // through to the normal mount lookup below.
-       || block::is_sysfs_path(path)
-       // Hook-backed power_supply/backlight classes, only while they have devices.
-       || sysclass::is_path(path)
-       || sysclass::is_tables_path(path)
        // The cgroup2 tree: exactly /sys/fs/cgroup, and only once mounted.
        || cgroupfs::is_path(path)
-       // A GPU backend's PCI identity for the DRM nodes — only the attribute
-       // files it answers, only while it is registered (`drm_sysfs_attr`).
-       || is_drm_sysfs_override(path)
     {
         return Some(path);
     }
@@ -7211,7 +7185,9 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
         let start = p;
         let cg = reg().by_prefix(b"/sys/fs/cgroup");
         p = write_u32(buf, p, cg.map_or(mount_id, |r| r.mnt_id));
-        p = write_lit(buf, p, b" 1 0:");
+        p = write_lit(buf, p, b" ");
+        p = write_u32(buf, p, reg().by_prefix(b"/sys").map_or(1, |r| r.mnt_id)); // parent: the /sys mount
+        p = write_lit(buf, p, b" 0:");
         p = write_u32(buf, p, cg.map_or(mount_id, |r| dev_major_minor(r.dev).1));
         p = write_lit(buf, p, b" / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n");
         if p >= buf.len() { return start; }
@@ -7801,7 +7777,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     }
     if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
     for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
-    for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts"), (b"/sys", "sysfs")] {
+    for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
     }
     let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();
@@ -8444,46 +8420,11 @@ fn gen_pcache() -> Option<VnodeKind> {
     proc_snapshot(b"/tmp/.pcache", &out, false)
 }
 
-/// Generate a `/sys/class/block/...` attribute file.
-///
-/// Same shape as `gen_proc_system`: the bytes are parked in an ephemeral
-/// tmpfs slot under a synthetic "/tmp/.sysfs_<idx>" path no user path can
-/// name, and the fd is an ordinary read-only `TmpFile`. The slot is released
-/// by `handle_close` like every other ephemeral snapshot.
-fn gen_drm_sysfs(path: &[u8]) -> Option<VnodeKind> {
-    let mut buf = [0u8; TMP_BUF_SIZE];
-    let len = drm_sysfs_attr(path, &mut buf)?;
-    gen_sysfs_bytes(&buf[..len.min(TMP_BUF_SIZE)])
-}
 
 /// Writable snapshot of a hook-backed sysfs attribute; the fake path carries
 /// the real one so `handle_write` can route the bytes to the hook.
-const SYSCLASS_W: &[u8] = b"/tmp/.syscw";
 
-/// May `pid` open the sysclass attribute at `path` for writing? Root for any
-/// writable attribute; group `video` (gid 44) only for a backlight `brightness`.
-fn sysclass_write_ok(pid: u32, path: &[u8]) -> bool {
-    let mut g = [0u32; xattr::NGROUPS_MAX];
-    let n = sched::groups_of(pid, &mut g).min(g.len());
-    sysclass::write_allowed(sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE), sched::egid_of(pid), &g[..n],
-                            sysclass::is_writable(path), sysclass::is_video_writable(path))
-}
 
-fn gen_sysclass_writable(path: &[u8]) -> Option<VnodeKind> {
-    let mut data = [0u8; 64];
-    let n = sysclass::attr(path, &mut data).unwrap_or(0).min(64);
-    let mut fake = [0u8; 96];
-    if SYSCLASS_W.len() + path.len() > fake.len() { return None; }
-    fake[..SYSCLASS_W.len()].copy_from_slice(SYSCLASS_W);
-    fake[SYSCLASS_W.len()..SYSCLASS_W.len() + path.len()].copy_from_slice(path);
-    let fl = SYSCLASS_W.len() + path.len();
-    let mut tmp = TMP_FILES.lock();
-    let idx = tmp_free_slot(&mut *tmp)?;
-    tmp.claim(idx, b"", true);
-    tmp.set_path(idx, &fake[..fl]);
-    if !tmp_fill_kernel(&mut tmp, idx, &data[..n]) { tmp.release(idx); return None; }
-    Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
-}
 
 /// A cgroupfs control file opened for writing: an ephemeral tmpfs slot named
 /// `cgroupfs::SNAP_W` + `<cg>/<file>`, which handle_write routes to cgroupfs.
@@ -8497,36 +8438,7 @@ fn gen_cgroup_writable(cg: sched::cgroup::CgId, f: cgroupfs::F, data: &[u8]) -> 
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
 }
 
-fn gen_sysfs(path: &[u8]) -> Option<VnodeKind> {
-    let mut buf = [0u8; TMP_BUF_SIZE];
-    let len = block::sysfs_attr(path, &mut buf)?;
-    gen_sysfs_bytes(&buf[..len.min(TMP_BUF_SIZE)])
-}
 
-/// Park generated attribute bytes in an ephemeral read-only pool slot.
-fn gen_sysfs_bytes(data: &[u8]) -> Option<VnodeKind> {
-    let len = data.len();
-    let buf = data;
-    let mut tmp = TMP_FILES.lock();
-    let idx = tmp_free_slot(&mut *tmp)?;
-    tmp.claim(idx, b"", true);
-    let mut fake = [0u8; 24];
-    let base = b"/tmp/.sysfs_";
-    fake[..base.len()].copy_from_slice(base);
-    let mut fl = base.len();
-    let mut n = idx;
-    if n == 0 { fake[fl] = b'0'; fl += 1; }
-    else {
-        let mut d = [0u8; 5]; let mut di = 0;
-        while n > 0 { d[di] = b'0' + (n % 10) as u8; di += 1; n /= 10; }
-        while di > 0 { di -= 1; fake[fl] = d[di]; fl += 1; }
-    }
-    let fl = fl.min(MAX_TMP_PATH - 1);
-    tmp.set_path(idx, &fake[..fl]);
-    let copy = len.min(TMP_BUF_SIZE);
-    if !tmp_fill_kernel(&mut tmp, idx, &buf[..copy]) { tmp.release(idx); return None; }
-    Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
-}
 
 fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]) -> Option<usize> {
     let ticks = sched::ticks();
@@ -10163,57 +10075,6 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                     None => return err_reply(-23),
                 },
             }
-        } else if is_drm_sysfs_override(lookup_path) {
-            if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-13); } // EACCES
-            match gen_drm_sysfs(lookup_path) {
-                Some(v) => v,
-                None => return err_reply(-2),
-            }
-        } else if sysclass::is_tables_dir(lookup_path) {
-            if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
-            VnodeKind::SysBlock { dev: sysclass::SC_TABLES, level: sysclass::LVL_SC_CLASS, pos: 0 }
-        } else if let Some(t) = sysclass::acpi_table(lookup_path) {
-            // Raw firmware tables are root-only, as on Linux (mode 0400).
-            if flags & (O_WRONLY | O_RDWR) != 0 || !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) { return err_reply(-13); }
-            let mut tmp = TMP_FILES.lock();
-            let Some(idx) = tmp_free_slot(&mut *tmp) else { return err_reply(-23) };
-            tmp.claim(idx, b"", true);
-            let fake = alloc::format!("/tmp/.acpitbl_{}", idx);
-            tmp.set_path(idx, fake.as_bytes());
-            if !tmp_fill_kernel(&mut tmp, idx, t) { tmp.release(idx); return err_reply(-12); }
-            VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 }
-        } else if sysclass::is_path(lookup_path) {
-            if let Some((dev, level)) = sysclass::dir(lookup_path) {
-                if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
-                VnodeKind::SysBlock { dev, level, pos: 0 }
-            } else if flags & (O_WRONLY | O_RDWR) != 0 {
-                if !sysclass_write_ok(pid, lookup_path) { return err_reply(-13); }
-                match gen_sysclass_writable(lookup_path) {
-                    Some(v) => v,
-                    None => return err_reply(-2),
-                }
-            } else {
-                let mut buf = [0u8; TMP_BUF_SIZE];
-                match sysclass::attr(lookup_path, &mut buf).and_then(|n| gen_sysfs_bytes(&buf[..n.min(TMP_BUF_SIZE)])) {
-                    Some(v) => v,
-                    None => return err_reply(-2),
-                }
-            }
-        } else if block::is_sysfs_path(lookup_path) {
-            // A directory in the synthesized `/sys/class/block` subtree, or
-            // one of its attribute files. Checked before the RAMFS sweep
-            // below, which would otherwise answer ENOENT for it (nothing
-            // there is static). The rest of /sys is staged on disk and is
-            // handled by the ordinary mount lookup, not here.
-            if let Some((dev, level)) = block::sysfs_dir(lookup_path) {
-                if flags & (O_WRONLY | O_RDWR) != 0 { return err_reply(-21); } // EISDIR
-                VnodeKind::SysBlock { dev, level, pos: 0 }
-            } else {
-                match gen_sysfs(lookup_path) {
-                    Some(v) => v,
-                    None => return err_reply(-2),
-                }
-            }
         } else if let Some(dev) = block::lookup_dev_node(lookup_path) {
             // /dev/vda, /dev/vda1, /dev/loopN, /dev/loop-control. Ahead of the
             // RAMFS sweep for the same reason /dev/ptmx is: a placeholder entry
@@ -11730,22 +11591,6 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64) -> M
                 if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
                 let r = cgroupfs::write(pid, cg, f, &data[..n]);
                 return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
-            }
-            let sc_path = {
-                let tmp = TMP_FILES.lock();
-                let e = &tmp[idx];
-                if e.in_use() && e.ephemeral() && e.path().starts_with(SYSCLASS_W) {
-                    let mut p = [0u8; 96]; let rp = &e.path()[SYSCLASS_W.len()..];
-                    let l = rp.len().min(96); p[..l].copy_from_slice(&rp[..l]);
-                    Some((p, l))
-                } else { None }
-            };
-            if let Some((p, l)) = sc_path {
-                let n = count.min(64);
-                let mut data = [0u8; 64];
-                if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
-                let r = sysclass::write(&p[..l], &data[..n]);
-                return if r < 0 { err_reply(r) } else { val_reply(count as u64) };
             }
             let netctl = {
                 let tmp = TMP_FILES.lock();
@@ -13597,69 +13442,6 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
         return val_reply(off as u64);
       }
     }
-    if let VnodeKind::SysBlock { dev, level, .. } = tbl.fds[fd].kind {
-        let (dev, level) = (dev, level);
-        let buf = buf_ptr as *mut u8;
-        let mut off = 0usize;
-        let mut cur = desc_pos(&tbl.fds[fd]);
-        loop {
-            let mut name = [0u8; sysclass::NAME_LEN];
-            let (nlen, is_dir, ino) = if cur == 0 {
-                name[0] = b'.'; (1, true, 1)
-            } else if cur == 1 {
-                name[0] = b'.'; name[1] = b'.'; (2, true, 1)
-            } else {
-                let r = if sysclass::is_overlay_dev(dev) {
-                    sysclass::dirent(dev, level, cur - 2, &mut name)
-                } else {
-                    let mut n16 = [0u8; block::NAME_MAX];
-                    let r = block::sysfs_dirent(dev, level, cur - 2, &mut n16);
-                    name[..block::NAME_MAX].copy_from_slice(&n16);
-                    r
-                };
-                match r {
-                    Some((n, d)) => {
-                        // Block sysfs: d_ino is the registered id stat reports.
-                        let ino = if sysclass::is_overlay_dev(dev) {
-                            // Same inode lstat reports for the child (links, dirs, attributes).
-                            sysclass::dir_path(dev, level).map_or(0x5000_0000 + cur as u64, |mut pp| {
-                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
-                                pp.extend_from_slice(&name[..n]);
-                                let mut lb = [0u8; 96];
-                                if sysclass::link(&pp, &mut lb).is_some() { sysclass::node_id(&pp).unwrap_or_else(|| path_ino(&pp, 6)) }
-                                else if let Some((d2, l2)) = sysclass::dir(&pp) { sysclass::dir_id(d2, l2) }
-                                else { sysclass::node_id(&pp).unwrap_or_else(|| path_ino(&pp, 5)) }
-                            })
-                        } else {
-                            block::sysfs_dir_path(dev, level).and_then(|mut pp| {
-                                if pp.last() != Some(&b'/') { pp.push(b'/'); }
-                                pp.extend_from_slice(&name[..n]);
-                                block::sysfs_node_id(&pp)
-                            }).map_or(0x5000_0000 + cur as u64, |i| i.0)
-                        };
-                        (n, d, ino)
-                    }
-                    None => break,
-                }
-            };
-            let reclen = ((8 + 8 + 2 + 1 + nlen + 1) + 7) & !7;
-            if off + reclen > count { break; }
-            unsafe {
-                let p = buf.add(off);
-                core::ptr::write(p as *mut u64, ino);
-                core::ptr::write(p.add(8) as *mut u64, 0u64);
-                core::ptr::write(p.add(16) as *mut u16, reclen as u16);
-                *p.add(18) = if is_dir { 4 } else if sysclass::is_overlay_dev(dev) && sysclass::dirent_link(dev, level, cur - 2) { 10 } else { 8 }; // DT_DIR / DT_LNK / DT_REG
-                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(19), nlen);
-                *p.add(19 + nlen) = 0;
-            }
-            off += reclen;
-            cur += 1;
-        }
-        set_dir_pos(&mut tbl.fds[fd], cur);
-        return val_reply(off as u64);
-    }
-
     let dpos = desc_pos(&tbl.fds[fd]);
     let (static_path, start_pos): (&'static [u8], usize) = match &tbl.fds[fd].kind {
         VnodeKind::RamFile { data, .. } => (*data, dpos),
@@ -14946,12 +14728,8 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
     let p = tmpfs_path(path).unwrap_or(path);
     if is_tmp_path(p) { return FhFs::Tmpfs; }
     if path_under(p, b"/proc") || path_under(p, b"/dev/pts") || path_under(p, b"/dev/mqueue") { return FhFs::NoExport; }
-    if path_under(p, b"/sys") {
-        // Synthesized nodes (block, cgroup2, overlay, DRM identity overrides) have registered ids or
-        // the issued-handle table; a staged on-disk node is an f2fs inode (ino + i_generation).
-        let synth = block::is_sysfs_path(p) || cgroupfs::is_path(p) || is_drm_sysfs_override(p) || sysclass::is_synth_node(p);
-        return if !synth && is_f2fs_path(p) { FhFs::F2fs } else { FhFs::Kernfs };
-    }
+    // cgroup2 nodes carry registered ids; the rest of /sys is the sysfs mount (fscore).
+    if cgroupfs::is_path(p) { return FhFs::Kernfs; }
     if let Some(port) = find_mount_port(p) {
         if fscore::serve::get(port).is_some() { return FhFs::Fscore; }
         let m = MOUNTS.lock();
@@ -14970,10 +14748,6 @@ static FH_TABLE: Mutex<alloc::vec::Vec<((u64, u64), alloc::vec::Vec<u8>)>> = Mut
 
 pub fn fh_remember(id: (u64, u64), path: &[u8]) {
     if matches!(fh_fs(path), FhFs::NoExport | FhFs::Fscore) { return; }
-    // Block sysfs nodes carry registered ids (id + generation): no table entry.
-    if block::is_sysfs_ino(id.1) && block::is_sysfs_path(path) { return; }
-    // Overlay nodes decode by registered id too.
-    if sysclass::is_node_ino(id.1) && sysclass::is_synth_node(path) { return; }
     // cgroup2 nodes decode by id (generation + slot): no table entry.
     if cgroupfs::is_path(path) && cgroupfs::ino_gen(id.1).is_some() { return; }
     let mut t = FH_TABLE.lock();
@@ -15034,7 +14808,6 @@ fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), 
 
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
-    if block::is_sysfs_path(host) { return block::sysfs_node_id(host).map_or(0, |i| i.1); }
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
     if fh_fs(host) == FhFs::Fscore {
         return match find_mount_port(host).and_then(fscore::serve::get) {
@@ -15053,18 +14826,6 @@ pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
 /// link whose recorded name is gone) falls back to the issued-handle table.
 /// `None` = ESTALE.
 pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<alloc::vec::Vec<u8>> {
-    // Registered ids decode with no table, whatever class the mount path is
-    // (a staged /sys mount fd is f2fs, its synthesized nodes are not).
-    if path_under(mp, b"/sys") {
-        if block::is_sysfs_ino(ino) {
-            // Block sysfs: the id names the node, the generation its registration;
-            // a removed node, or one re-added under a new generation, is ESTALE.
-            let (p, g) = block::sysfs_node_by_id(ino)?;
-            return if gen == 0 || gen == g { Some(p) } else { None };
-        }
-        // Overlay nodes (class, cpu, DRM, input): the id is the position in the live listing.
-        if sysclass::is_node_ino(ino) { return sysclass::node_by_id(ino); }
-    }
     if cgroupfs::mounted() && path_under(mp, cgroupfs::ROOT) {
         // cgroup2: the id carries slot + generation; a removed cgroup is ESTALE.
         return cgroupfs::handle_path(ino, gen).ok();
@@ -15135,7 +14896,7 @@ fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>
     out.extend_from_slice(&0x4ci32.to_le_bytes());
     out.extend_from_slice(&id.1.to_le_bytes());
     let hp = FH_TABLE.lock().iter().find(|e| e.0 == id).map(|e| e.1.clone());
-    let g = if let Some((_, g)) = block::sysfs_node_by_id(id.1) { g } else { match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) } };
+    let g = { match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) } };
     out.extend_from_slice(&g.to_le_bytes());
     if let Some(n) = name { out.extend_from_slice(n); out.push(0); }
     while (out.len()) % 4 != 0 { out.push(0); }
@@ -17175,15 +16936,6 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
         return val_reply(n as u64);
     }
 
-    if raw.starts_with(b"/sys/") {
-        let mut lb = [0u8; 96];
-        if let Some(n) = sysclass::link(raw, &mut lb) {
-            let n = n.min(buf_len);
-            unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, lb.as_ptr(), n); }
-            return val_reply(n as u64);
-        }
-        if sysclass::is_path(raw) { return err_reply(-22); } // generated, not a link
-    }
     if let Some(path) = tmpfs_path(raw) {
         let tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
@@ -18665,7 +18417,7 @@ fn handle_statfs(path_ptr: usize, buf_ptr: usize) -> Message {
         return statfs_reply();
     }
     if !is_tmp_path(path)
-        && (etc_synth(path) || path.starts_with(b"/proc") || path.starts_with(b"/dev") || block::is_sysfs_path(path) || sysclass::is_path(path)) {
+        && (etc_synth(path) || path.starts_with(b"/proc") || path.starts_with(b"/dev")) {
         write_statfs(buf_ptr, &procfs_statfs());
         return statfs_reply();
     }
@@ -18926,11 +18678,6 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         let mut t = [0u8; 48];
         let n = self_link_text(pid, fd, &mut t).unwrap_or(0);
         write_stat_full(stat_ptr, 0o120777, 1, n as u64, 0x5000_0f00 + level_ino, 0, 0);
-        return ok_reply();
-    }
-    if let VnodeKind::SysBlock { dev, level, .. } = kind {
-        let ino = if sysclass::is_overlay_dev(dev) { sysclass::dir_id(dev, level) } else { block::sysfs_dir_ino(dev, level) };
-        write_stat_full(stat_ptr, S_IFDIR | 0o755, 1, 0, ino, 0, 0);
         return ok_reply();
     }
 
@@ -19244,13 +18991,6 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
     }
 
     if let Some(lookup_path) = should_lookup_ramfs(path) {
-        // A GPU backend's DRM PCI identity file (see `drm_sysfs_attr`).
-        if is_drm_sysfs_override(lookup_path) {
-            let mut buf = [0u8; TMP_BUF_SIZE];
-            let n = drm_sysfs_attr(lookup_path, &mut buf).unwrap_or(0);
-            write_stat(stat_ptr, 0o100444, n as u64, path_ino(lookup_path, 5));
-            return ok_reply();
-        }
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir {
@@ -19357,53 +19097,11 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
                                  block::dev_ino(dev), 0, gid, block::dev_rdev(dev));
             return ok_reply();
         }
-        // The synthesized sysfs subtree: `/sys/class/block` directories, then
-        // their attribute files. `/sys` and `/sys/class` themselves, and
-        // everything outside this subtree, are staged on disk and answered
-        // by the ordinary mount lookup below, not here.
         if cgroupfs::is_path(lookup_path) {
             return match cgroupfs::stat(sched::current_pid(), lookup_path) {
                 Some((m, nl, ino, u, g)) => { write_stat_full(stat_ptr, m, nl as u64, 0, ino, u, g); ok_reply() }
                 None => err_reply(-2),
             };
-        }
-        if !follow && lookup_path.starts_with(b"/sys/") {
-            let mut lb = [0u8; 96];
-            if let Some(n) = sysclass::link(lookup_path, &mut lb) {
-                write_stat(stat_ptr, 0o120777, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 6)));
-                return ok_reply();
-            }
-        }
-        if sysclass::is_path(lookup_path) {
-            if let Some((dev, level)) = sysclass::dir(lookup_path) {
-                write_stat(stat_ptr, 0o040755, 0, sysclass::dir_id(dev, level));
-                return ok_reply();
-            }
-            let mut buf = [0u8; TMP_BUF_SIZE];
-            if let Some(n) = sysclass::attr(lookup_path, &mut buf) {
-                if sysclass::is_video_writable(lookup_path) {
-                    write_stat_owned(stat_ptr, 0o100664, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 5)), 0, sysclass::VIDEO_GID);
-                    return ok_reply();
-                }
-                let m = if sysclass::is_writable(lookup_path) { 0o100644 } else { 0o100444 };
-                write_stat(stat_ptr, m, n as u64, sysclass::node_id(lookup_path).unwrap_or_else(|| path_ino(lookup_path, 5)));
-                return ok_reply();
-            }
-            return err_reply(-2);
-        }
-        if block::is_sysfs_path(lookup_path) {
-            if let Some((dev, level)) = block::sysfs_dir(lookup_path) {
-                write_stat(stat_ptr, 0o040755, 0, block::sysfs_dir_ino(dev, level));
-                return ok_reply();
-            }
-            let mut buf = [0u8; TMP_BUF_SIZE];
-            if let Some(n) = block::sysfs_attr(lookup_path, &mut buf) {
-                let ino = block::sysfs_node_id(lookup_path).map_or_else(|| path_ino(lookup_path, 5), |i| i.0);
-                write_stat(stat_ptr, 0o100444, n as u64, ino);
-                return ok_reply();
-            }
-            // ENOENT — nothing else exists under the synthesized subtree
-            return err_reply(-2);
         }
         // Dynamic devices. Report the real st_rdev so a path-based stat of
         // /dev/dri/card0 agrees with fstat (libdrm derives 226:0 from it).
@@ -19600,7 +19298,8 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize) -> Messag
     match info {
         FdInfo::Bad => err_reply(-9),
         FdInfo::SysDir(dev, level) => {
-            let p = if sysclass::is_overlay_dev(dev) { sysclass::dir_path(dev, level) } else { block::sysfs_dir_path(dev, level) };
+            let _ = (dev, level);
+            let p: Option<Vec<u8>> = None;
             match p {
                 Some(p) => {
                     let c = p.len().min(buf_len);
