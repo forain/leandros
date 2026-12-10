@@ -6516,10 +6516,20 @@ static BLK_FDREFS: [atomic::AtomicU32; block::MAX_BDEV] =
 /// fd-table entry and every queued SCM_RIGHTS copy. Leaf lock. Replaces the
 /// walk of every fd table that the last
 /// close of a mounted file used to make, which made `close` O(all open fds).
-static MOUNT_FDREFS: Mutex<alloc::vec::Vec<(u32, u32, u32)>> = Mutex::new(alloc::vec::Vec::new());
+const MOUNT_FDREF_SHARDS: usize = 64;
+static MOUNT_FDREFS: [Mutex<alloc::vec::Vec<(u32, u32, u32)>>; MOUNT_FDREF_SHARDS] =
+    [const { Mutex::new(alloc::vec::Vec::new()) }; MOUNT_FDREF_SHARDS];
+
+/// Sharded by (port, file_id): an open/close scans and locks one short shard, not the table of
+/// every open mounted file in the system (the key only ever lives in its own shard).
+#[inline]
+fn mount_fdref_shard(port: u32, file_id: u32) -> &'static Mutex<alloc::vec::Vec<(u32, u32, u32)>> {
+    let h = (port.wrapping_mul(0x9E37_79B1) ^ file_id.wrapping_mul(0x85EB_CA6B)) >> 7;
+    &MOUNT_FDREFS[h as usize % MOUNT_FDREF_SHARDS]
+}
 
 fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
-    let mut v = MOUNT_FDREFS.lock();
+    let mut v = mount_fdref_shard(port, file_id).lock();
     if let Some(i) = v.iter().position(|e| e.0 == port && e.1 == file_id) {
         if inc { v[i].2 += 1; } else { v[i].2 = v[i].2.saturating_sub(1); if v[i].2 == 0 { v.swap_remove(i); } }
     } else if inc {
@@ -6529,7 +6539,7 @@ fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
 
 /// Is a mounted-file open still named by any descriptor or queued copy?
 fn mount_referenced(port: u32, file_id: u32) -> bool {
-    MOUNT_FDREFS.lock().iter().any(|e| e.0 == port && e.1 == file_id)
+    mount_fdref_shard(port, file_id).lock().iter().any(|e| e.0 == port && e.1 == file_id)
 }
 
 /// Open fd-table entries (plus queued copies) on block registry slot `dev`.
