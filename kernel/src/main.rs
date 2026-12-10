@@ -24,6 +24,7 @@ mod kexec;
 mod direct_hhdm;
 mod netwatch;
 mod tryboot;
+mod fstype;
 mod syscall;
 mod vdso;
 mod bpf;

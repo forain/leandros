@@ -415,6 +415,12 @@ pub fn orphans(out: &mut Vec<u64>) {
     for (k, fe) in c.files.iter() { if fe.orphan { out.push(*k); } }
 }
 
+/// [`drop_file`] for every cached file whose key lies in `lo..=hi` (a whole mount's key range).
+pub fn drop_range(lo: u64, hi: u64) {
+    let keys: Vec<u64> = { let c = cache_lock(); c.files.range(lo..=hi).map(|(k, _)| *k).collect() };
+    for k in keys { drop_file(k); }
+}
+
 /// Forget the file: every cached page goes (frames a mapping still holds
 /// stay with it, detached), dirty data included — the file is gone or its
 /// identity is about to be reused. In-flight fills find no placeholder and

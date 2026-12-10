@@ -96,6 +96,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             serial_print_str("\n");
         }
     }
+    crate::fstype::init();
     fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -266,7 +267,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
-            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || xfs_dev_mounted(x))
+            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
@@ -845,8 +846,3 @@ fn scan_memory_for_initrd() -> Option<(usize, usize)> {
     None
 }
 
-/// An XFS volume (read-only server) is mounted on block entry `x`.
-#[cfg(feature = "drv-xfs-fs")]
-fn xfs_dev_mounted(x: usize) -> bool { xfs_server::dev_mounted(x) }
-#[cfg(not(feature = "drv-xfs-fs"))]
-fn xfs_dev_mounted(_x: usize) -> bool { false }
