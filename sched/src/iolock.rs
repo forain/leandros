@@ -60,6 +60,8 @@ pub struct IoMutex<T> {
     /// Threads in the adaptive-spin phase of `lock`, and consecutive releases that left the lock
     /// free for them instead of handing it to a sleeper (starvation bound `MAX_STEALS`).
     spinners: AtomicU32,
+    /// Adaptive spinning enabled (`IoMutex::new_spinning`); off for every other mutex.
+    spin: bool,
     steals: AtomicU32,
     /// Since the last `take_window` (periodic summary).
     win_acquires: AtomicU64,
@@ -124,6 +126,7 @@ impl<T> IoMutex<T> {
             wait_max_ns: AtomicU64::new(0),
             hold_max_ns: AtomicU64::new(0),
             spinners: AtomicU32::new(0),
+            spin: false,
             steals: AtomicU32::new(0),
             win_acquires: AtomicU64::new(0),
             win_waits: AtomicU64::new(0),
@@ -133,6 +136,14 @@ impl<T> IoMutex<T> {
             win_hold_max_ns: AtomicU64::new(0),
             data: UnsafeCell::new(value),
         }
+    }
+
+    /// [`Self::new`] with adaptive spinning (and owner-steal on release) on: only for a hot
+    /// lock whose owner runs briefly on another CPU (F2FS_MOUNTS).
+    pub const fn new_spinning(id: u8, name: &'static str, value: T) -> Self {
+        let mut m = Self::new(id, name, value);
+        m.spin = true;
+        m
     }
 
     #[inline]
@@ -149,15 +160,15 @@ impl<T> IoMutex<T> {
     #[track_caller]
     fn lock_inner(&self) -> Option<IoGuard<'_, T>> {
         let mut waited = 0u64;
-        if !self.raw.try_lock() && !self.spin_acquire() {
+        if !self.raw.try_lock() && !(self.spin && self.spin_acquire()) {
             let t0 = crate::monotonic_ns();
             // Queued even when the caller cannot sleep (a polling `lock()` is starved by the
             // hand-off to queued sleepers). A spinner is a RUNNING CPU: let it overtake sleeping
             // waiters a bounded number of times, so the grant does not sit on a Ready-but-
             // CPU-less task while a CPU spins on a spinlock the spinner's holder needs.
-            let class = if crate::irqctx::might_sleep_lenient() { crate::ksync::LockClass::Fifo }
-                        else { crate::ksync::LockClass::Prio { max_bypass: 16 } };
             let sleeps = crate::irqctx::might_sleep_lenient();
+            let class = if sleeps { crate::ksync::LockClass::Fifo }
+                        else { crate::ksync::LockClass::Prio { max_bypass: 16 } };
             let deadline = if sleeps { u64::MAX } else { crate::ksync::deadline_after(NOSLEEP_LOCK_TIMEOUT_NS) };
             if !self.raw.lock_class(class, deadline) {
                 crate::irqctx::raw_log("[IOLOCK] non-sleeping wait for ");
@@ -187,7 +198,7 @@ impl<T> IoMutex<T> {
     /// waking a sleeper. True = lock taken. Preemption is off while spinning so a preempted spinner
     /// cannot leave the lock idle.
     fn spin_acquire(&self) -> bool {
-        if !crate::irqctx::might_sleep_lenient() { return false; }
+        if crate::irqctx::sleep_forbidden_reason().is_some() { return false; }
         let o = self.raw.owner_raw();
         if o == 0 || !crate::pid_running_elsewhere(o - 1) { return false; }
         crate::preempt_disable();
@@ -304,9 +315,7 @@ impl<'a, T> Drop for IoGuard<'a, T> {
         m.hold_max_ns.fetch_max(held, Ordering::Relaxed);
         m.win_hold_ns.fetch_add(held, Ordering::Relaxed);
         m.win_hold_max_ns.fetch_max(held, Ordering::Relaxed);
-        let steal = m.spinners.load(Ordering::Acquire) != 0 && m.steals.load(Ordering::Relaxed) < MAX_STEALS;
-        if steal { m.steals.fetch_add(1, Ordering::Relaxed); } else { m.steals.store(0, Ordering::Relaxed); }
-        m.raw.unlock_steal(steal);
+        m.raw.unlock_steal(&m.spinners, &m.steals, MAX_STEALS);
         // Reports go out with the lock released (see the module comment).
         if held >= LONG_HOLD_NS {
             if let Some(sup) = rate_ok(&LAST_HOLD_REPORT_NS, &SUPPRESSED_HOLD, now) {

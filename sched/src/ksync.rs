@@ -628,8 +628,15 @@ impl KRawMutex {
     /// on a running CPU instead of paying a wake + context switch while the lock sits idle. The
     /// queue stays intact; whoever takes the lock next unlocks again and wakes the head. The caller
     /// guarantees at least one spinner that will `try_lock` or queue after this call.
-    pub fn unlock_steal(&self, allow_steal: bool) {
+    pub fn unlock_steal(&self, spinners: &core::sync::atomic::AtomicU32, steals: &core::sync::atomic::AtomicU32, max_steals: u32) {
+        use core::sync::atomic::Ordering;
         let f = self.lock.lock_irqsave();
+        // Decided under the internal spinlock: a spinner that timed out leaves
+        // `spinners` before it enqueues, and its enqueue needs this spinlock, so
+        // a nonzero count seen here means it will still `try_lock` (it finds the
+        // lock free) rather than park behind a lock nobody will wake it for.
+        let allow_steal = spinners.load(Ordering::Acquire) != 0 && steals.load(Ordering::Relaxed) < max_steals;
+        if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } { steals.fetch_add(1, Ordering::Relaxed); } else { steals.store(0, Ordering::Relaxed); }
         let prev = unsafe { *self.owner.get() };
         if prev != 0 { klock_dec(prev - 1); }
         if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } {

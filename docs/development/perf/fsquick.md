@@ -36,7 +36,7 @@ early. access(2) uses `VFS_ACCESS` first and its stat fallback is not on the hot
   set where `ms.orphans` is pushed, cleared when all are empty): the slot is cleared in `SLOT_FAST`
   (atomic swap, one closer wins) and the close is queued in `PENDING_CLOSE_FD`; every `lock_mounts`
   applies the queue with the full `handle_close` before the request it serves. The slot id stays
-  allocated until then, so it cannot be reused early. While an orphan exists, or 64 closes are queued,
+  allocated until then, so it cannot be reused early. An orphan created in the race window between the `ORPHAN_HINT` check and the queueing is reclaimed only at the next `lock_mounts` (not at the close). Spinning/stealing is opt-in per mutex (`IoMutex::new_spinning`, F2FS_MOUNTS only); the steal decision is taken inside `unlock_steal` under the mutex spinlock. While an orphan exists, or 64 closes are queued,
   the locked path is used.
 
 ## Stress

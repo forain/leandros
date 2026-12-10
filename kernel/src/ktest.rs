@@ -653,6 +653,32 @@ fn t_sync() -> T {
     holder.join();
     t.check(st.m.try_lock().is_some(), "mutex: try_lock succeeds when free");
 
+    // Spinning IoMutex (adaptive spin + owner-steal on release): contenders whose spin times out
+    // must never park behind a lock nobody wakes them for (lost wakeup). Watchdog-bounded.
+    {
+        static IOM: sched::iolock::IoMutex<u64> = sched::iolock::IoMutex::new_spinning(0, "KTEST_IOM", 0);
+        static DONE: AtomicU32 = AtomicU32::new(0);
+        DONE.store(0, Ordering::Release);
+        for i in 0..4u32 {
+            let _ = kthread::spawn("ktest-iom", move || {
+                for k in 0..3000u32 {
+                    let mut g = IOM.lock();
+                    // Hold times straddle the 4 us spin budget so spinners time out and enqueue.
+                    let n = if (k + i) % 7 == 0 { 40_000 } else { 200 };
+                    let mut x = 0u64;
+                    for _ in 0..n { x = x.wrapping_add(core::hint::black_box(1)); }
+                    *g += 1;
+                    if k % 500 == 0 { kthread::msleep(1); }
+                    drop(g);
+                }
+                DONE.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        let t1 = now();
+        while DONE.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
+        t.check(DONE.load(Ordering::Acquire) == 4 && *IOM.lock() == 12_000, &format!("iolock: 4x3000 spin/steal contended, done {} total {}", DONE.load(Ordering::Acquire), *IOM.lock()));
+    }
+
     // RwLock: 3 concurrent readers, then a writer that must see none.
     let mut rs = Vec::new();
     for _ in 0..3 {
