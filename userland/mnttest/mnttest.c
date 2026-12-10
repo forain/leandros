@@ -255,6 +255,23 @@ static int ns_counts(int *live, int *sbs) {
     return sscanf(q, "ns_live=%d ns_dying=%d sb_count=%d", live, &dying, sbs) == 3 ? 0 : -1;
 }
 
+/* ns_counts once the live count has been stable for 200 ms (up to 5 s): the previous
+ * test's namespaces are released by deferred teardown (reaper / last task exit), so a
+ * baseline taken right after it can still include a namespace that dies mid-test. */
+static int ns_counts_settled(int *live, int *sbs) {
+    int a = -1, b, sa = 0, sb;
+    if (ns_counts(&a, &sa) < 0) return -1;
+    for (int i = 0; i < 25; i++) {
+        usleep(200000 / 2);
+        if (ns_counts(&b, &sb) < 0) return -1;
+        int stable = (b == a);
+        a = b; sa = sb;
+        if (stable && i > 0) break;
+    }
+    *live = a; *sbs = sa;
+    return 0;
+}
+
 /* Minor of the "major:minor" mountinfo field of the mount at `mp` (0 = not found). */
 static unsigned long mount_dev_minor(const char *mp) {
     static char buf[65536];
@@ -1948,10 +1965,10 @@ static int nsfd_close_child(int m) {
 }
 static void nsfd_close_leak(void) {
     int l0, s0, l1, s1;
-    ns_counts(&l0, &s0);
+    ns_counts_settled(&l0, &s0);
     int ok = 1;
     for (int i = 0; i < 100; i++) if (nn_in_child(nsfd_close_child, 0) != 1) ok = 0;
-    ns_counts(&l1, &s1);
+    ns_counts_settled(&l1, &s1);
     if (l1 != l0) printf("  nsfd leak: live %d -> %d\n", l0, l1);
     report("nsfd_close_releases_namespace_refs", ok && l1 == l0);
 }
