@@ -212,5 +212,20 @@ each mapped cache frame; the old VMO hook mapped frames with a cheaper reference
 `alloc_run`, `end_fill` are four cache-lock holds per new page). mmap is still faster than Linux (993 ns). Next steps: a pagecache page
 reference that does not live in a BTree, a batched fill for sequential writes, and a profile of the `Serve` path with `tmpfs.memfs=1`.
 
-`memfstest` has 5 failures on main (766ad527) and on this lane identically: `seek_data_sees_mmap_store`, `st_blocks_counts_mmap_pages`
-(write faults on a sparse mapping charge the whole fault-around window) and the three `umount_*` cases that follow them (pins left behind).
+`memfstest` had 5 failures on main (766ad527), fixed by lane memfsfix (below).
+
+## Lane memfsfix (2026-12-10): coverage hole + 5 real failures
+
+* Coverage: `memfstest` ran its memfs-only cases only with an explicit `tmpfs.memfs=1` on the command line, so the farm (default
+  boot, memfs ON since memfs2) silently skipped them. It now treats memfs as ON unless `tmpfs.memfs=0` is on `/proc/cmdline` (same
+  parse as `memfs_server::set_cmdline`); `--cmdline tmpfs.memfs=0` still runs the pool path with the generic cases only.
+* `seek_data_sees_mmap_store` / `st_blocks_counts_mmap_pages`: a write fault on a sparse shared mapping mapped its fault-around
+  neighbours writable through `page_mkwrite`, which CHARGES the page, so the whole window became data. Neighbours now go through a
+  non-charging hook (`FastFs::page_wnear` -> `MemFs::page_charged`, mm `file_wnear_ok`): writable at once only when the page is
+  already charged; only the faulting page is charged (Linux tmpfs: only touched pages are allocated).
+* `umount_ebusy_with_mapping` / `umount_ebusy_with_cwd` / `umount_after_unmap` were NOT a cascade: since memfs2 every tmpfs mount is an
+  alias/mount-namespace mount of a hidden instance, so `sys_umount2` never reached `memfs_server::unmount` (its busy check) and
+  `vfs::alias::remove` / `vfs::mnt::umount` just dropped the mount. Now the last mount of an instance (`sb_refs` equals the mounts
+  of it in this namespace) is EBUSY without MNT_DETACH/MNT_FORCE while a file is open, a mapping pins an inode, or a task's cwd is
+  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). Open: bind mounts / other namespace copies
+  of the instance are never busy-checked (Linux checks per mount).

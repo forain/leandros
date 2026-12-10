@@ -370,6 +370,15 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
+fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
+    if cap < MMAP_CAP_BASE { return false; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return false; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
+    fscore::fast::page_wnear(e.port, e.ino, pgoff)
+}
+
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
 fn exec_file_wfault_around(cap: usize) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -468,6 +477,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
+    mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -10992,6 +11002,12 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
+    // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
+    if flags & (MNT_FORCE | MNT_DETACH) == 0 {
+        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
+            if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
+        }
+    }
     match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) { Ok(()) => 0, Err(e) => e as isize }
 }
 
@@ -11029,6 +11045,13 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
+    // A tmpfs (memfs) instance's last mount is busy while a file of it is open or mapped, or a task's cwd is inside
+    // (MNT_DETACH / MNT_FORCE skip the check).
+    if umount_flags & 3 == 0 {
+        if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
+            if refs <= 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target_path.ns_bytes())) { return -16; }
+        }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if vfs::alias::remove(target_path.ns_bytes()) { return 0; }

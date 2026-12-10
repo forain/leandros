@@ -42,6 +42,9 @@ pub trait FastFs: Sync {
     fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
     fn wfault_around(&self, _port: u32) -> bool { false }
+    /// A fault-around neighbour may be mapped writable without a store: only when its page is already
+    /// charged (never charge a page nobody wrote: SEEK_DATA / st_blocks / statfs must not see it).
+    fn page_wnear(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { false }
     /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
     fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
     /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
@@ -250,4 +253,5 @@ pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
 pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
+pub fn page_wnear(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(false, |x| x.1.page_wnear(port, ino, pgoff)) }
 pub fn page_mkwrite(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(true, |x| x.1.page_mkwrite(port, ino, pgoff)) }

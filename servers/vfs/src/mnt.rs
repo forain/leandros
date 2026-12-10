@@ -767,6 +767,19 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
 /// final component's mountpoint (EINVAL otherwise), not the namespace root,
 /// not locked (EINVAL), and without submounts unless `detach` (EBUSY). A
 /// detach takes every descendant, locked or not, with it.
+/// The superblock of the mount at `target` in namespace `ns` when every reference of that superblock is a
+/// mount of this namespace (no other namespace copy, no other holder): `(sb, mounts of it in `ns`)`.
+pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    let (i, off) = walk_idx(t, target)?;
+    if off != target.len() { return None; }
+    let sb = t[i].sb;
+    let local = t.iter().filter(|x| x.sb == sb).count();
+    if sb == 0 || sb_refs(sb)? as usize > local { return None; }
+    Some((sb, local))
+}
+
 pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
     let dead_sbs: Vec<SbId> = {
         let mut g = NS.lock();
@@ -1501,6 +1514,13 @@ pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
     let r = p.strip_prefix(b"/.leandros-sb/tmpfs/".as_slice())?;
     let end = r.iter().position(|&c| c == b'/').unwrap_or(r.len());
     core::str::from_utf8(&r[..end]).ok()?.parse().ok()
+}
+
+/// The tmpfs instance exposed by the alias mounted exactly at `mountpoint`, with its reference count
+/// (1 = this is the instance's last mount).
+pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
+    let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source))? };
+    Some((sb, super::sb_refs(sb)?))
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.

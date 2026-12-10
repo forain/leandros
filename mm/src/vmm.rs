@@ -275,6 +275,15 @@ fn file_mkwrite_ok(file_cap: usize, pgoff: u64) -> bool {
 pub type FileWfaultAroundFn = fn(file_cap: usize) -> bool;
 static FILE_WFA_HOOK: AtomicUsize = AtomicUsize::new(0);
 pub fn set_file_wfault_around_hook(f: FileWfaultAroundFn) { FILE_WFA_HOOK.store(f as usize, Ordering::Release); }
+static FILE_WNEAR_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_file_wnear_hook(f: FileMkwriteFn) { FILE_WNEAR_HOOK.store(f as usize, Ordering::Release); }
+/// A fault-around neighbour may be mapped writable without a store only if its page is already charged.
+fn file_wnear_ok(file_cap: usize, pgoff: u64) -> bool {
+    let f = FILE_WNEAR_HOOK.load(Ordering::Acquire);
+    if f == 0 { return false; }
+    let f: FileMkwriteFn = unsafe { core::mem::transmute(f) };
+    f(file_cap, pgoff)
+}
 fn file_wfault_around(file_cap: usize) -> bool {
     let f = FILE_WFA_HOOK.load(Ordering::Acquire);
     if f == 0 { return false; }
@@ -1550,7 +1559,7 @@ impl AddressSpace {
                     {
                         let pg = match region.cache_pgoff(page_idx + i) { Some(g) => g, None => break };
                         let phys = match crate::pagecache::lookup(key, pg, exec) { Some(p) => p, None => break };
-                        let w = wa && file_mkwrite_ok(region.file_cap, pg);
+                        let w = wa && file_wnear_ok(region.file_cap, pg);
                         if w { crate::pagecache::mark_dirty(key, pg, phys); }
                         if !region.install_cached(page_table_root, page_idx + i, phys, w) {
                             crate::pageref::unref_or_free(phys, 0);
@@ -1766,7 +1775,7 @@ impl AddressSpace {
                             return Fault::Bus;
                         }
                         crate::pagecache::mark_dirty(p.key, pg, phys);
-                    } else if wa && i > 0 && file_mkwrite_ok(region.file_cap, pg) {
+                    } else if wa && i > 0 && file_wnear_ok(region.file_cap, pg) {
                         // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
                         crate::pagecache::mark_dirty(p.key, pg, phys);
                         shared_w = true;
