@@ -370,6 +370,15 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
+fn exec_file_wfault_around(cap: usize) -> bool {
+    if cap < MMAP_CAP_BASE { return false; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return false; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
+    fscore::fast::wfault_around(e.port)
+}
+
 fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
@@ -458,6 +467,7 @@ pub fn init_exec_file_backing() {
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
+    mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -3366,6 +3376,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return ret;
     }
 
+    const PROT_WRITE_SEAL: usize = 0x2;
+    if matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) && flags & MAP_SHARED != 0 && prot & PROT_WRITE_SEAL != 0
+        && vfs::memfd_seals_of_fd(pid, fd) & 0x8 != 0 { return -1; } // F_SEAL_WRITE: no new writable shared mapping
     // ── Shared tmpfs/memfd mmap (K1 shared VMO) ───────────────────────────────
     // MAP_SHARED of a tmpfs/memfd file aliases the file's VMO frames rather
     // than copying them, so two mappings — or a mapping and read()/write() — of
@@ -3511,6 +3524,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let acc_rdwr = mounted && vfs::fd_flags(pid, fd).map_or(false, |f| f & O_ACCMODE == O_RDWR);
     if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
         return -13; // EACCES
+    }
+    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        // F_SEAL_WRITE: no new writable shared mapping.
+        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
     if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
@@ -6704,8 +6721,11 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         if cloexec < 0 { return -9; } // EBADF
         // A tmpfs inode (a memfd is nameless; fd_host_path may name its
         // stale pool path) is exec'd through the VFS' by-identity route.
-        let host = if matches!(vfs::vfs_get_node_kind(current_pid(), dirfd),
-                               Some(vfs::VnodeKind::TmpFile { .. })) {
+        let host = if match vfs::vfs_get_node_kind(current_pid(), dirfd) {
+                Some(vfs::VnodeKind::TmpFile { .. }) => true,
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+                _ => false,
+            } {
             alloc::format!("/proc/self/fd/{}", dirfd).into_bytes()
         } else {
             match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
@@ -9432,9 +9452,10 @@ fn follow_magic_final(kp: KPath) -> Result<KPath, isize> {
     // the /proc path; another process's table is not reachable from here.
     if let Some((fd, below)) = proc_own_fd(b) {
         if below.is_empty() {
+            // (An anonymous memfd of the memfs instance has no namespace path: it reopens by identity too.)
             let mounted = fd < net_server::SOCK_FD_BASE && matches!(
                 vfs::vfs_get_node_kind(current_pid(), fd),
-                Some(vfs::VnodeKind::MountedFile { .. }));
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none());
             if mounted {
                 let mns = sched::current_mntns();
                 if mns != 0 {
@@ -10176,21 +10197,6 @@ fn do_mount(
         let mp = target_path.ns_bytes();
         if mp == b"/" { return -16; } // EBUSY
         match kpath_is_dir(&target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
-        if memfs_server::enabled() {
-            // `tmpfs.memfs=1`: tmpfs on the fscore traits (servers/memfs), mounted like a FUSE/xfs volume.
-            let data = if data_m.is_null() { Vec::new() } else { match data_m.copy(1024) { Ok(v) => v, Err(e) => return e } };
-            let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            let o = match core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts) {
-                Ok(o) => o, Err(e) => return e.neg() as isize,
-            };
-            let uid = match o.uid { Some(v) => match sched::ns::to_k(0, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.euid };
-            let gid = match o.gid { Some(v) => match sched::ns::to_k(1, ex.userns, v) { Some(k) => k, None => return -22 }, None => ex.egid };
-            if memfs_server::is_mounted(target_str.trim_end_matches('/')) { return -16; }
-            let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(target_str.trim_end_matches('/')).into_boxed_str());
-            let r = memfs_server::mount(prefix, &o, uid, gid, flags & 1 != 0, flags & 4 != 0);
-            if r == 0 { vfs::set_mount_nosuid(prefix, flags & 2 != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
-            return r;
-        }
         let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
         vfs::mnt::sb_get(sb); // creator's reference, dropped below
         let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
@@ -10847,6 +10853,15 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
     let o = vfs::parse_tmpfs_opts(&data).map_err(|e| e as isize)?;
     let uid = match o.uid { Some(v) => sched::ns::to_k(0, ex.userns, v).ok_or(-22isize)?, None => ex.euid };
     let gid = match o.gid { Some(v) => sched::ns::to_k(1, ex.userns, v).ok_or(-22isize)?, None => ex.egid };
+    if memfs_server::enabled() {
+        // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
+        let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+        let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
+        if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
+        return Ok((sb, root));
+    }
     let mode = o.mode.unwrap_or(0o1777);
     let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
@@ -12209,9 +12224,21 @@ fn sys_linkat(
     oldpath_ptr: usize,
     newdirfd: usize,
     newpath_ptr: usize,
-    _flags: usize,
+    flags: usize,
 ) -> isize {
-    let old = match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e };
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
+    // itself (the way an O_TMPFILE descriptor gets its name).
+    let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
+        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => Some(olddirfd as u32 as usize),
+        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
+        _ => None,
+    };
+    let old = match by_fd {
+        Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
+        None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
+    };
     let new = match resolve_at_path(newdirfd, newpath_ptr) { Ok(p) => p, Err(e) => return e };
     let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
@@ -13240,7 +13267,11 @@ fn resolve_user_path(path_ptr: usize) -> Result<KPath, isize> {
     // An empty path is ENOENT, never "the cwd" — resolve_ns() would happily
     // hand back the cwd for it, silently turning stat("") into stat(".").
     if raw.is_empty() { return Err(-2); }
-    KPath::from_ns(resolve_ns(&raw)?)
+    let ns = resolve_ns(&raw)?;
+    // The hidden superblock roots (memfs instances are mounts at them) are never nameable from user space.
+    // (Only a path the caller spelled: a chroot into a tmpfs mount keeps the hidden root as its own root.)
+    if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(&raw) { return Err(-2); }
+    KPath::from_ns(ns)
 }
 
 /// Copy a user string into kernel memory **verbatim** — no cwd resolution and
@@ -18237,6 +18268,20 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         Err(-36) => return -22, // EINVAL: name too long
         Err(e) => return e,
     };
+    // memfs anonymous-file instance (tmpfs.memfs on): an unnamed O_TMPFILE inode addressed by the descriptor
+    // alone; seals, truncate and mmap are the filesystem's own. Any failure falls back to the TmpFile pool.
+    if let Some(root) = memfs_server::anon_prefix() {
+        const O_TMPFILE_RDWR: u64 = 0o20200000 | 0x2; // __O_TMPFILE | O_DIRECTORY | O_RDWR
+        let mut p = [0u8; 40];
+        p[..root.len()].copy_from_slice(root.as_bytes());
+        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, 0o777u64]);
+        let fd = vfs_reply_val(&vfs::handle(&msg, pid));
+        if fd >= 0 {
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
+            return fd;
+        }
+    }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {
         let mut path = [0u8; 80];

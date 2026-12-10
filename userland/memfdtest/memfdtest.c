@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -184,6 +185,42 @@ int main(int argc, char **argv, char **envp)
             unlinkat(dfd, nm, 0);
             close(nf); close(pf); close(dfd);
         }
+    }
+
+    // 8: per-seal enforcement on a fresh memfd, and shared mappings.
+    {
+        int m = syscall(SYS_memfd_create, "seals", 2 /*MFD_ALLOW_SEALING*/);
+        ok("seal_memfd_create", m >= 0);
+        ok("seal_ftruncate", ftruncate(m, 8192) == 0);
+        ok("seal_write_ok_before", pwrite(m, "abcd", 4, 0) == 4);
+        ok("seal_add_shrink_grow", fcntl(m, F_ADD_SEALS, SEAL_SHRINK | SEAL_GROW) == 0);
+        ok("seal_get_shrink_grow", fcntl(m, F_GET_SEALS) == (SEAL_SHRINK | SEAL_GROW));
+        errno = 0; int r = ftruncate(m, 4096);
+        ok("seal_shrink_EPERM", r < 0 && errno == EPERM);
+        errno = 0; r = ftruncate(m, 16384);
+        ok("seal_grow_EPERM", r < 0 && errno == EPERM);
+        errno = 0; r = pwrite(m, "x", 1, 8192);
+        ok("seal_write_past_end_EPERM", r < 0 && errno == EPERM);
+        ok("seal_write_inside_ok", pwrite(m, "wxyz", 4, 4) == 4);
+        char *p = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        ok("seal_mmap_shared_rw_ok", p != MAP_FAILED);
+        char *q = mmap(0, 8192, PROT_READ, MAP_SHARED, m, 0);
+        ok("seal_mmap_second_reads", q != MAP_FAILED && !memcmp(q, "abcdwxyz", 8));
+        if (p != MAP_FAILED) { p[10] = 'Q'; ok("seal_mapping_coherent", q != MAP_FAILED && q[10] == 'Q'); }
+        if (p != MAP_FAILED) munmap(p, 8192);
+        ok("seal_add_write", fcntl(m, F_ADD_SEALS, SEAL_WRITE) == 0);
+        errno = 0; r = pwrite(m, "z", 1, 0);
+        ok("seal_write_EPERM", r < 0 && errno == EPERM);
+        errno = 0; void *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        ok("seal_mmap_shared_w_EPERM", w == MAP_FAILED && errno == EPERM);
+        void *rd = mmap(0, 4096, PROT_READ, MAP_SHARED, m, 0);
+        ok("seal_mmap_shared_r_ok", rd != MAP_FAILED);
+        errno = 0;
+        ok("seal_unknown_bit_EINVAL", fcntl(m, F_ADD_SEALS, 0x4000) < 0 && errno == EINVAL);
+        close(m);
+        int n = syscall(SYS_memfd_create, "nosealfd", 0);
+        ok("seal_nonsealing_create", n >= 0);
+        close(n);
     }
 
     printf(fails ? "memfdtest: %d FAILED\n" : "memfdtest: ALL PASS\n", fails);

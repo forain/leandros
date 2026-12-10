@@ -3,7 +3,7 @@
 `servers/memfs` reimplements tmpfs as an `fscore` filesystem (`MemFs`: `SuperOps + InodeOps + FileOps +
 AddressSpaceOps`) served by the generic `fscore::serve::Serve` (walk, permissions, sticky, ACL and xattr
 namespace rules, rename rules and open-file table all come from `serve.rs` / `serve/mutate.rs`). The old tmpfs
-(path pool in `servers/vfs`, `tmppool.rs`) stays and is the default.
+(path pool in `servers/vfs`, `tmppool.rs`) stays for the built-in roots, memfd, shm and /proc snapshots (see lane memfs2).
 
 * **Knob**: kernel command line `tmpfs.memfs=1` (off by default). When on, `mount("tmpfs", ...)` in the host mount
   namespace at a non-root target creates a `MemFs` volume registered like a FUSE/xfs mount
@@ -103,3 +103,76 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   `tfs_sb_registered` passes (superblock registered). Every vfstest/nstest/ovltest/idmaptest/shmtest/scmtest case
   passes both ways.
 * A read-only (`ro`, remount ro, fspick reconfigure) memfs refuses every mutation with EROFS from the trait layer.
+
+## Lane memfs2 (2026-12-09): hidden instances, O_TMPFILE, default ON
+
+* **Knob** `tmpfs.memfs` is now ON by default; `tmpfs.memfs=0` (or `off`) restores the pool tmpfs for mounts.
+* **Hidden superblock instances.** Every tmpfs mount (mount(2) in any mount namespace, `fsopen/fsmount` tmpfs, which share
+  `tmpfs_new_instance`) creates `mnt::sb_create("tmpfs", memfs_server::sb_destroy)` and mounts a `MemFs` at the hidden
+  root `/.leandros-sb/tmpfs/<n>` (`memfs_server::mount_hidden`, nosuid/noexec per instance), then exposes it with
+  `alias::add` / `mnt::add_mount` exactly like the pool tmpfs. Namespace copies hold superblock references, so they keep
+  their own instance (mnttest `tfs_copy_keeps_instance`, `tfs_no_reuse_after_umount` pass with the knob on). The last
+  reference runs `sb_destroy` = detach-unmount (open handles/mappings keep it alive). Registry mounts under the hidden root
+  are left out of `/proc/mounts`, `mountinfo` and the ns-0 snapshot, and `resolve_user_path` answers ENOENT for any path
+  under `/.leandros-sb`.
+* **O_TMPFILE** is generic in `fscore::serve` (`open_tmpfile`): `create(NewNode::Tmpfile)` then open, the descriptor reads as
+  `<dir>/#tmpfile:<ino> (deleted)`; `VFS_LINK` of that path names the inode (and renames the open descriptor's path).
+  `sys_linkat` honours `AT_EMPTY_PATH` and `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`. The VFS forwards O_TMPFILE only to
+  fscore-served mounts; every other filesystem (f2fs, the pool tmpfs, devfs) still answers EOPNOTSUPP. A filesystem whose
+  `create` refuses `Tmpfile` (FUSE) answers EOPNOTSUPP from the same path.
+* **Not done (still on the TMP_FILES pool, so `tmppool.rs` stays):** the built-in /tmp, /run, /dev/shm roots, memfd_create,
+  POSIX shm on /dev/shm, wl_shm pools, dma-buf heap exports and the `/tmp/.proc_N` snapshot files. Each is addressed by a pool
+  slot index (VMO identity, fd refcounts, in-flight tables sized `MAX_TMP_FILES`) throughout `servers/vfs/src/lib.rs`
+  (~20k lines); moving them needs a VMO-style anonymous-file API in memfs first.
+
+## Lane memfs2b (2026-12-09): farm fixes
+
+* The first farm run (x86) failed podsmoke, flatpak and (flaky, not reproduced on three later runs) nstest procsysnet. Two
+  `fscore::serve` bugs caused podsmoke and flatpak, both visible only now that every tmpfs mount is a memfs on a hidden root:
+  `parent_walk` walked the parent of the volume's own root (outside the prefix, so ENOENT) for `mkdir`/`mknod`/`rmdir`/rename of
+  a mount point; bubblewrap re-mkdirs its tmpfs mount points. It is now EEXIST when creating and EBUSY otherwise (Linux).
+  `open(O_PATH)` of a device node, FIFO, socket or symlink was ENXIO/ELOOP; crun opens the nodes it just made that way. O_PATH now
+  opens any inode kind without a permission check. mnttest: `tfs_mkdir_root_eexist`, `tfs_rmdir_root_ebusy`, `tfs_opath_devnode`.
+* Farm result after the fixes (suites memfs mnt flatpak podsmoke ns vfs ovl idmap memfd): x86_64 10 suites 0 bad; aarch64 10 suites, 1 bad: vfstest `fsctx_kstage_gone` (reproduced locally; passes with `tmpfs.memfs=0`; the test stacks 150 fsmount tmpfs at one path and on aarch64 its umount is syscall 166 = umask, so all instances stay live). Unresolved.
+* Anonymous-file API / memfd / shm / built-in /tmp,/run: not started (see TODO.md). The design constraint found: seals
+  (F_ADD_SEALS enforcement in write_at, setattr size and the mmap path), fcntl routing from the VFS to a served file, memfd exe
+  pins, dma-buf/drm users of pool slots and the `/memfd:<name> (deleted)` naming all hang off pool slot indices; the first step is
+  a `Node::seals` + `memfs_server::{seals_get,seals_add}` and an unmounted instance behind `O_TMPFILE`, with the VFS fcntl and
+  `memfd_exe_take` taking the served-file branch.
+
+## Lane memfs2c (2026-12-10): anonymous files, seals, exe pin
+
+* **Anonymous-file instance** (`memfs_server::anon_prefix`): one internal memfs at `/.leandros-sb/memfd`, never listed or
+  resolvable by a user path; its files are `O_TMPFILE` inodes addressed by the descriptor alone. `sys_memfd_create` opens
+  one when `memfd.memfs=1` (default OFF, see measurements) and falls back to the `TmpFile` pool on any failure.
+* **Seals** live in `Node::seals` (only on the anonymous instance): `write_at` (WRITE/FUTURE_WRITE EPERM, GROW past EOF
+  EPERM), `setattr` size (SHRINK/GROW/WRITE), `page_mkwrite` (SIGBUS under WRITE) and `mmap` (shared PROT_WRITE of a
+  WRITE-sealed file EPERM via `FastFs::deny_map`). `fcntl(F_ADD_SEALS/F_GET_SEALS)` routes from the VFS to
+  `FastFs::add_seals/seals` for served files. Not done: EBUSY for F_SEAL_WRITE with a live writable mapping,
+  fallocate/punch under WRITE.
+* **Exe pin** (`memfd_exe_take`): for a served file the pin is a second open-file slot (`Serve::dup_file`); fexecve,
+  `execve(/proc/self/fd/N)` and `/proc/self/exe` reopen through it. `Serve` also reopens an `O_TMPFILE` inode by its
+  `<dir>/#tmpfile:<ino>` path (used by `/proc/self/fd/N`).
+* **Fault-around**: a write fault of a shared mapping of a memory-backed file maps the window's neighbours writable
+  at once (`FastFs::wfault_around`, each neighbour through `page_mkwrite`).
+* **Measurement** (x86_64 KVM, same boot type, best of 5 x 300, 1 MiB): memfd on VMO pool vs memfs:
+  create+ftruncate+close 5.0 vs 5.6 us; +mmap/munmap 5.4 vs 8.7; read-fault 256 pages 118 vs 160;
+  create+ftruncate+mmap+fault 117 vs 228; wl_shm pattern 169 vs 315 us. memfs is ~1.9x slower (per-page page-cache
+  insertion, charge and dirty bookkeeping against raw frames installed at map time), so memfd stays on the pool by
+  default: no regression allowed. memfdtest (incl. new per-seal cases) passes with `memfd.memfs=1`.
+  Next step to switch the default: populate the whole mapping window (or batch charge/insert) on first fault.
+* **vfstest**: raw `umount2` was syscall 166 (umask on aarch64); now `SYS_UMOUNT2` per arch. New `fsctx_many_live`
+  keeps 200 fsmount'd tmpfs instances live (files isolated, `sb_count` grows by 200, drops back after umount).
+* **Still on `TMP_FILES`**: the built-in `/tmp`, `/run`, `/dev/shm` (POSIX shm, wl_shm named files) pools and
+  memfds while `memfd.memfs` is off, TmpFile directories, mmap of pool files via `TMP_VMOS`, dma-buf export nodes.
+  POSIX shm (/dev/shm) onto memfs was not started.
+
+## Lane memfs2d (2026-12-10): mount-table limits
+
+* The x86 mnttest failures after the f2fs merge (writes failing EIO on tmpfs, order dependent) and vfstest `fsctx_many_live`
+  were one bug: `fscore::fast`'s table held 2048 slots that are never reused (so a page-cache key can outlive its mount), one
+  per mount binding. With every tmpfs mount now a memfs, the budget ran out; `sb_bound` then returned None and `MemFs::write`
+  answered EIO. The table is now chunked (512 slots per chunk, 4096 chunks, allocated on demand) and `latest(port)` walks a
+  per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
+* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full).
+* With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.

@@ -962,9 +962,20 @@ pub fn vmo_debug_probe(idx: usize) -> Option<(usize, usize, u64, usize)> {
     Some((np, vmo.pages[0], sum, vmo.len))
 }
 
+/// Seals of the pool memfd behind `fd` (0 when it is not one).
+pub fn memfd_seals_of_fd(pid: u32, fd: usize) -> u32 {
+    let Some(idx) = tmpfile_owner_of(pid, fd) else { return 0 };
+    let vmos = TMP_VMOS.lock();
+    match vmos[idx].as_ref() { Some(v) if v.is_memfd => v.seals, _ => 0 }
+}
+
 /// Mark the tmpfs inode behind `fd` as a memfd: create an empty seal-capable
 /// VMO on its owner slot. Called by `sys_memfd_create` right after open.
 pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {
+    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
+        fscore::fast::set_memfd_name(port, file_id as u64, name);
+        return;
+    }
     let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return };
     // Lock order TMP_FILES -> TMP_VMOS, even though only `len` is read.
     let tmp = TMP_FILES.lock();
@@ -990,7 +1001,7 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {
 // (re-exec, exit), lazily, by `exe_pin_gc`.
 
 /// A pending pin: holds the slot alive until committed or dropped.
-pub struct ExeRef { idx: usize, name: [u8; 32], nlen: usize, live: bool }
+pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: [u8; 32], nlen: usize, live: bool }
 
 impl ExeRef {
     /// The exe path string, "/memfd:<name> (deleted)".
@@ -1004,6 +1015,7 @@ impl ExeRef {
 impl Drop for ExeRef {
     fn drop(&mut self) {
         if self.live {
+            if let Some((port, fid)) = self.served { fscore::fast::close_file(port, fid); return; }
             TMP_FDREFS[self.idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
                 |n| Some(n.saturating_sub(1))).ok();
             tmp_release_ephemeral(self.idx);
@@ -1016,6 +1028,12 @@ static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
 
 /// Pin the memfd behind `fd` of `pid` (None if it is not a memfd).
 pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
+    // An anonymous file of the memfs instance: the pin is a second open-file slot of the same inode.
+    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
+        let (name, nlen) = fscore::fast::memfd_name(port, file_id as u64)?;
+        let fid = fscore::fast::dup_open(port, file_id as u64, 0, pid)?;
+        return Some(ExeRef { idx: 0, served: Some((port, fid)), name, nlen, live: true });
+    }
     let idx = tmpfile_owner_of(pid, fd)?;
     let tmp = TMP_FILES.lock();
     let vmos = TMP_VMOS.lock();
@@ -1025,7 +1043,7 @@ pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
     name[..vmo.mnlen as usize].copy_from_slice(&vmo.mname[..vmo.mnlen as usize]);
     let nlen = vmo.mnlen as usize;
     TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
-    Some(ExeRef { idx, name, nlen, live: true })
+    Some(ExeRef { idx, served: None, name, nlen, live: true })
 }
 
 /// Record `r` as `tgid`'s exe memfd, releasing what it pinned before.
@@ -1045,14 +1063,17 @@ pub fn exe_pin_commit(tgid: u32, r: ExeRef) {
 /// TMP_FDREFS count, dropped by `exe_pin_gc` once it execs something else).
 pub fn exe_pin_inherit(parent: u32, child: u32) {
     let mut t = EXE_PINS.lock();
-    let (idx, name, nlen) = match t.iter().find_map(|e| match e {
-        Some((g, r)) if *g == parent => Some((r.idx, r.name, r.nlen)), _ => None }) {
+    let (idx, served, name, nlen) = match t.iter().find_map(|e| match e {
+        Some((g, r)) if *g == parent => Some((r.idx, r.served, r.name, r.nlen)), _ => None }) {
         Some(x) => x,
         None => return,
     };
     let Some(slot) = t.iter().position(|e| e.is_none()) else { return };
-    TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
-    t[slot] = Some((child, ExeRef { idx, name, nlen, live: true }));
+    let served = match served {
+        Some((port, fid)) => match fscore::fast::dup_open(port, fid, 0, parent) { Some(n) => Some((port, n)), None => return },
+        None => { TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); None }
+    };
+    t[slot] = Some((child, ExeRef { idx, served, name, nlen, live: true }));
 }
 
 /// Release pins whose tgid no longer runs a memfd image (`keep` is spared).
@@ -1076,13 +1097,19 @@ pub fn exe_pin_gc(keep: u32) {
 
 /// A fresh open of `tgid`'s pinned exe memfd (`flags` as for open).
 fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32) -> Result<VnodeKind, i32> {
-    let idx = {
+    let (idx, served) = {
         let t = EXE_PINS.lock();
-        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some(r.idx), _ => None }) {
+        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None }) {
             Some(i) => i,
             None => return Err(-2),
         }
     };
+    if let Some((port, fid)) = served {
+        return match fscore::fast::dup_open(port, fid, flags, pid) {
+            Some(n) => Ok(VnodeKind::MountedFile { port, file_id: n as _ }),
+            None => Err(-2),
+        };
+    }
     reopen_tmp_idx(pid, idx, flags)
 }
 
@@ -2560,7 +2587,6 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
-const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -2714,8 +2740,8 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
     if r.port == 0 { Some(r.dev) } else { None }
 }
 
-static MOUNTS: Mutex<[MountEntry; MAX_MOUNTS]> =
-    Mutex::new([const { MountEntry::empty() }; MAX_MOUNTS]);
+/// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
+static MOUNTS: Mutex<alloc::vec::Vec<MountEntry>> = Mutex::new(alloc::vec::Vec::new());
 
 /// Register a mounted filesystem at `prefix` (e.g. "/mnt") to an IPC `port`.
 pub fn register_mount(prefix: &'static str, port: u32, device: &'static str, fstype: &'static str) {
@@ -2731,7 +2757,11 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     let bdev = block::lookup_dev_node(device.as_bytes())
         .map(block::dev_rdev).filter(|&d| d != 0).or(dev);
     let mut m = MOUNTS.lock();
-    if let Some(i) = m.iter().position(|e| !e.in_use) {
+    let slot = match m.iter().position(|e| !e.in_use) {
+        Some(i) => Some(i),
+        None => { m.push(MountEntry::empty()); Some(m.len() - 1) }
+    };
+    if let Some(i) = slot {
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
@@ -2784,8 +2814,8 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
 }
 
 /// Snapshot of every currently registered mount (for `/proc/mounts`, `mount`, `lsblk`).
-pub fn list_mounts() -> [MountEntry; MAX_MOUNTS] {
-    *MOUNTS.lock()
+pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
+    MOUNTS.lock().clone()
 }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
@@ -2795,6 +2825,7 @@ pub fn unregister_mount(prefix: &str) -> bool {
         fscore::fast::detach(slot.port);
         reg().remove(slot.prefix.as_bytes(), slot.port);
         *slot = MountEntry::empty();
+        while m.last().map_or(false, |e| !e.in_use) { m.pop(); }
         recount_tmp_nested(&*m);
         true
     } else {
@@ -6973,7 +7004,7 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// line).
 fn write_mtab_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
     for m in list_mounts().iter() {
-        if !m.in_use { continue; }
+        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         let start = p;
         p = write_lit(buf, p, m.device.as_bytes());
         p = write_lit(buf, p, b" ");
@@ -7109,7 +7140,7 @@ fn write_mountinfo_lines(buf: &mut [u8; TMP_BUF_SIZE], mut p: usize) -> usize {
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
     for m in list_mounts().iter() {
-        if !m.in_use { continue; }
+        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         let start = p;
         p = write_u32(buf, p, m.mnt_id);
         p = write_lit(buf, p, b" ");
@@ -7762,7 +7793,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     // (ns mountpoint, backing root, fstype, device, flags)
     let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8)> = Vec::new();
     let mut have_root = false;
-    for m in list_mounts().iter().filter(|m| m.in_use) {
+    for m in list_mounts().iter().filter(|m| m.in_use && !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let mut fl = mnt::MNT_RELATIME;
         if m.nosuid { fl |= mnt::MNT_NOSUID; }
@@ -9945,7 +9976,12 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // tmpfile, Python tempfile) then falls back to a named temp file plus
     // rename. Before 2026-11-19 f2fs opened the directory read-write instead,
     // so ostree's linkat(/proc/self/fd/N) failed ENOENT ("Creating repo: linkat").
-    if flags & 0o20200000 == 0o20200000 { return err_reply(-95); }
+    // Since lane memfs2 a directory on a fscore-served mount (memfs) creates it generically (`Serve::open_tmpfile`).
+    if flags & 0o20200000 == 0o20200000 {
+        let d = strip_trailing_slash(&pbuf[..plen]);
+        let served = tmpfs_path(d).is_none() && find_mount_port(d).is_some_and(|p| fscore::serve::get(p).is_some());
+        if !served { return err_reply(-95); }
+    }
     let flags = if flags & O_PATH != 0 {
         flags & !(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_EXCL)
     } else {
@@ -13325,6 +13361,9 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     }
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
+            } else if let VnodeKind::MountedFile { port, file_id } = kind {
+                let r = fscore::fast::add_seals(port, file_id as u64, arg as u32);
+                if r == 0 { ok_reply() } else { err_reply(r as i32) }
             } else { err_reply(-22) }
         }
         F_GET_SEALS => {
@@ -13336,6 +13375,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     Some(vmo) if vmo.is_memfd => val_reply(vmo.seals as u64),
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
+            } else if let VnodeKind::MountedFile { port, file_id } = kind {
+                match fscore::fast::seals(port, file_id as u64) { Some(v) => val_reply(v as u64), None => err_reply(-22) }
             } else { err_reply(-22) }
         }
         _ => ok_reply(), // silently ignore unknown fcntl
@@ -16091,11 +16132,11 @@ fn handle_fsync(pid: u32, fd: usize, kind: u64) -> Message {
 fn handle_sync() -> Message {
     let ports = {
         let m = MOUNTS.lock();
-        let mut ports = [0u32; MAX_MOUNTS];
-        let mut n = 0;
+        let mut ports = alloc::vec::Vec::new();
         for e in m.iter() {
-            if e.in_use { ports[n] = e.port; n += 1; }
+            if e.in_use { ports.push(e.port); }
         }
+        let n = ports.len();
         (ports, n)
     };
     // Collect the ports first, then release MOUNTS: call_port re-enters the
@@ -17271,6 +17312,8 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
 
     if let Some(path) = tmpfs_path(raw) {
         if is_tmpfs_root(path) { return err_reply(-16); } // EBUSY — mount root
+        // The root of a pool tmpfs instance (`/.leandros-sb/tmpfs/<n>`) is a mount point too.
+        if path.starts_with(b"/.leandros-sb/tmpfs/") && !path[TMPFS_INST_DIR.len() + 1..].contains(&b'/') { return err_reply(-16); }
         let cred = cred_of(pid);
         let open_fds = tmp_open_fd_mask();
         let mut tmp = TMP_FILES.lock();

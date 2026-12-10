@@ -8,7 +8,7 @@
 //! All offsets are bytes; every call returns a byte count or a negative errno. `None` from a
 //! data-path method means "no direct path here, take the VFS message path" (an `-ENOSYS` a
 //! filesystem returns is a real answer and reaches the caller).
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::types::SbId;
 
@@ -40,47 +40,75 @@ pub trait FastFs: Sync {
     fn unpin(&self, _port: u32, _ino: u64) {}
     /// A shared writable mapping stores into page `pgoff` of `ino` (`page_mkwrite`): false = SIGBUS.
     fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
+    /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
+    fn wfault_around(&self, _port: u32) -> bool { false }
+    /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
+    fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
+    /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
+    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive).
+    fn add_seals(&self, _port: u32, _file_id: u64, _bits: u32) -> isize { -22 }
+    /// mmap of the open file: true = refuse with EPERM (shared writable mapping of a F_SEAL_WRITE file).
+    fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
+    /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
+    fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}
+    /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
+    fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
 }
 
 /// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
 /// (never reused), so a lock-free reader that found a port in slot `i` sees that slot's own
 /// superblock and backend for good: a detach + attach on the same port makes a NEW slot.
-const SLOTS: usize = 2048;
+const CH: usize = 512;
+const NCH: usize = 4096; // 2M slots; chunks are allocated on demand and never freed
+const HB: usize = 1024;
 
 struct Slot {
     port:  u32,
     sb:    u32,
+    /// Previous slot of the same port bucket (index + 1, 0 = none); written before the slot is published.
+    prev:  u32,
     ops:   spin::Once<&'static dyn FastFs>,
     alive: AtomicBool,
 }
 
+type Chunk = [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; CH];
+
 struct Table {
-    /// Written only under WLOCK, before `len` publishes the slot.
-    slots: [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; SLOTS],
+    /// Chunks of slots, allocated under WLOCK; a slot is written only under WLOCK, before `len` publishes it.
+    chunks: [AtomicPtr<Chunk>; NCH],
+    /// Newest slot (index + 1) of each port bucket.
+    head:  [AtomicU32; HB],
     len:   AtomicUsize,
 }
 // SAFETY: a slot is written once before `len` (Release) covers it and is read-only afterwards.
 unsafe impl Sync for Table {}
 
 static TABLE: Table = Table {
-    slots: [const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; SLOTS],
+    chunks: [const { AtomicPtr::new(core::ptr::null_mut()) }; NCH],
+    head:  [const { AtomicU32::new(0) }; HB],
     len:   AtomicUsize::new(0),
 };
 
 /// Serialises bind/attach/detach only; lookups never take it.
 static WLOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-/// Newest slot of `port` (reverse scan: a re-bound port's older slots are dead and shadowed).
+#[inline]
+fn slot_at(i: usize) -> &'static Slot {
+    let c = TABLE.chunks[i / CH].load(Ordering::Acquire);
+    // SAFETY: i < len, so the chunk exists and the slot was fully written before it was published.
+    unsafe { (*(*c)[i % CH].get()).assume_init_ref() }
+}
+
+/// Newest slot of `port` (a re-bound port's older slots are dead and shadowed): walks the port's bucket chain.
 #[inline]
 fn latest(port: u32) -> Option<&'static Slot> {
     if port == 0 { return None; }
-    let n = TABLE.len.load(Ordering::Acquire);
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        // SAFETY: i < len, so the slot was fully written before it was published.
-        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+    let mut i = TABLE.head[port as usize % HB].load(Ordering::Acquire) as usize;
+    while i != 0 {
+        let s = slot_at(i - 1);
         if s.port == port { return Some(s); }
+        i = s.prev as usize;
     }
     None
 }
@@ -99,12 +127,19 @@ pub fn bind(port: u32, sb: SbId) {
 
 fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
     let n = TABLE.len.load(Ordering::Relaxed);
-    if n >= SLOTS { return false; }
-    let slot = Slot { port, sb: sb.0, ops: spin::Once::new(), alive: AtomicBool::new(true) };
+    if n >= CH * NCH { return false; }
+    if TABLE.chunks[n / CH].load(Ordering::Relaxed).is_null() {
+        let c: alloc::boxed::Box<Chunk> = alloc::boxed::Box::new([const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; CH]);
+        TABLE.chunks[n / CH].store(alloc::boxed::Box::into_raw(c), Ordering::Release);
+    }
+    let hb = port as usize % HB;
+    let prev = TABLE.head[hb].load(Ordering::Relaxed);
+    let slot = Slot { port, sb: sb.0, prev, ops: spin::Once::new(), alive: AtomicBool::new(true) };
     if let Some(o) = ops { slot.ops.call_once(|| o); }
     // SAFETY: slot n is unpublished and WLOCK serialises writers.
-    unsafe { (*TABLE.slots[n].get()).write(slot); }
+    unsafe { (*(*TABLE.chunks[n / CH].load(Ordering::Relaxed))[n % CH].get()).write(slot); }
     TABLE.len.store(n + 1, Ordering::Release);
+    TABLE.head[hb].store(n as u32 + 1, Ordering::Release);
     true
 }
 
@@ -160,8 +195,7 @@ pub fn port_ino_of_key(key: u64) -> (u32, u64) {
     let mut i = n;
     while i > 0 {
         i -= 1;
-        // SAFETY: i < len, so the slot was fully written before it was published.
-        let s = unsafe { (*TABLE.slots[i].get()).assume_init_ref() };
+        let s = slot_at(i);
         if s.sb == sb { return (s.port, ino); }
     }
     (0, ino)
@@ -208,4 +242,12 @@ pub fn close(port: u32, file_id: u64) {
 }
 pub fn pin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.pin(port, ino); } }
 pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(port, ino); } }
+pub fn seals(port: u32, file_id: u64) -> Option<u32> { find(port)?.1.seals(port, file_id) }
+pub fn add_seals(port: u32, file_id: u64, bits: u32) -> isize { find(port).map_or(-22, |x| x.1.add_seals(port, file_id, bits)) }
+pub fn deny_map(port: u32, file_id: u64, shared_write: bool) -> bool { find(port).map_or(false, |x| x.1.deny_map(port, file_id, shared_write)) }
+pub fn memfd_name(port: u32, file_id: u64) -> Option<([u8; 32], usize)> { find(port)?.1.memfd_name(port, file_id) }
+pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)) = find(port) { f.set_memfd_name(port, file_id, name); } }
+pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
+pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
+pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
 pub fn page_mkwrite(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(true, |x| x.1.page_mkwrite(port, ino, pgoff)) }

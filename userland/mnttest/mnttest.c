@@ -1525,6 +1525,15 @@ static void tmpfs_anywhere(void) {
     unsigned long tdev = mount_dev_minor(d);
     printf("# tfs count delta (old verdict) %d, churn running; mount dev minor %lu\n", sb1 - sb0, tdev);
     report("tfs_sb_registered", sb_dev_live(tdev) == 1);
+    /* A mount root is an existing name: creating it again is EEXIST (bubblewrap mkdirs its mount points). */
+    errno = 0; r = mkdir(d, 0755); report("tfs_mkdir_root_eexist", r < 0 && errno == EEXIST);
+    errno = 0; r = rmdir(d); report("tfs_rmdir_root_ebusy", r < 0 && errno == EBUSY);
+    { char pn[128]; snprintf(pn, sizeof pn, "%s/pathnode", d);
+      int pr = mknod(pn, S_IFCHR | 0600, makedev(1, 3));
+      int pfd = pr == 0 ? open(pn, O_PATH | O_NOFOLLOW) : -1;
+      report("tfs_opath_devnode", pr == 0 && pfd >= 0);
+      if (pfd >= 0) close(pfd);
+      unlink(pn); }
     /* The churn child mounts/unmounts tmpfs and the anonymous-device allocator reuses the lowest
      * free minor, so once d's minor is released the churn can legitimately take it and
      * sb_dev_live(tdev) reads 1 for a *different* superblock. Stop the churn (and drop any mount
@@ -4459,7 +4468,7 @@ static int cj_case(int m) {
         int in = open("/bin/mnttest", O_RDONLY); if (in < 0) return 95;
         int a = open("/tmp/cjm/sub/m", O_WRONLY | O_CREAT, 0755); if (a < 0) return 96;
         char buf[4096]; ssize_t n;
-        while ((n = read(in, buf, sizeof buf)) > 0) { if (write(a, buf, n) != n) return 97; }
+        while ((n = read(in, buf, sizeof buf)) > 0) { if (write(a, buf, n) != n) { printf("  cj write errno=%d\n", errno); return 97; } }
         close(a); close(in);
         if (symlink("/m", "/tmp/cjm/sub/l") < 0) return 98;
     }

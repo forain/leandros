@@ -408,6 +408,7 @@ unsafe fn tmpfile_link() {
     pb[pre.len()..pre.len() + 8 - i].copy_from_slice(&t[i..]);
     let r = syscall5(LINKAT, AT_FDCWD, pb.as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/linked\0".as_ptr() as usize, 0x400);
     let r = if r == 0 { r } else { syscall5(LINKAT, fd as usize, b"\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/linked\0".as_ptr() as usize, 0x1000) };
+    if r != 0 { note(b"tmpfile_linkat_rc", r as i64); }
     verdict(b"o_tmpfile_linkat", r == 0);
     let g = openp(b"/tmp/memfsmnt/linked\0", O_RDONLY, 0);
     let mut b = [0u8; 11];
