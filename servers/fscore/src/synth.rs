@@ -329,6 +329,17 @@ impl Synth {
         }
     }
 
+    fn snapshot(&self, ino: u64) -> R<(Vec<u8>, u64)> {
+        let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
+        match kind {
+            Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
+            Kind::Attr { show: None, .. } => Err(EIO),
+            Kind::Bin(b) => Ok((b.to_vec(), ver)),
+            Kind::Dir(_) => Err(EISDIR),
+            Kind::Link(_) => Err(EINVAL),
+        }
+    }
+
     fn read_window(&self, snap: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
         if off >= snap.len() as u64 { return Ok(0); }
         let n = (snap.len() - off as usize).min(len);
