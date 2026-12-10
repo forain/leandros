@@ -320,3 +320,5 @@ Items marked (?) were not re-verified since the 2026-10 reconciliation.
 - **O_DIRECT review follow-ups (lane odirect2 2026-12-09)**: STATX_DIOALIGN is fixed 512 (should be max(512, device logical block size)); xfs serve `read_fid` direct reads are not forced uncached; f2fs write DMA zero-copy is still not routed through `rw_pages`.
 
 - fsquick (2026-12-09, lane/fsquick): stat of a mount-owned missing path no longer re-walks (is_directory + VFS_OPEN), F2FS_MOUNTS adaptive spin + lock-free clean close. Numbers in docs/development/perf/fsquick.md. Follow-ups: same adaptive spin for other IoMutex users is automatic; fast close for xfs/fscore ports not done.
+
+- pathframe (kdcache step 2) landed as lane/pathframe: single-hold CredSnap, mount_at/CALLCTX short-circuits, port::call_direct, per-CPU registry readers, sharded MOUNT_FDREFS, ANY_ROOT. Open: lock-free per-task fs/cred snapshot with generation, one user-path copy per syscall, lockstat per-stat count (docs/development/perf/pathframe.md).
