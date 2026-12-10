@@ -12,11 +12,30 @@ fast batch had both in one CCD (run2 5,7; main 2/3 5,6 and 4,5). A cache line bo
 costs ~2x across the CCD boundary, and 4 threads on 2 vCPUs bounce the shared VFS/registry/task lines all the time.
 The old build looked "never bimodal" only because its batches happened to land in one CCD.
 
+A/B with vCPUs pinned (main 2c0024f2 image vs 057c6d3c, f2fs legacy path, ns/op, host shared with other lanes so
+absolute numbers are noisy; same-L3 = cpus 13,14 / cross = 6,14; Linux guest pinned the same way):
+
+| row | main same | main cross | old same | old cross | Linux same / cross |
+|---|---:|---:|---:|---:|---:|
+| f2fs stat_hot_t4 | 9872 | 34609 | 22002 | 40458 | 1773 / 2017 |
+| f2fs open_close_t4 | 13608 | 42714 | 38363 | 67265 | 2939 / 4319 |
+| tmpfs stat_hot_t4 | 13433 | 41156 | 9846 | 27073 | 1619 / 1897 |
+| tmpfs create_unlink_t4 | 48455 | 142782 | 20697 | 60747 | 9955 / 12432 |
+
+So BOTH builds slow 1.8-3.5x across L3 domains (Linux 1.1-1.5x): it is real cache-line bouncing on shared hot lines
+in our syscall/fs path, not only a harness artefact. The harness fix makes measurements reproducible; the bouncing
+lines are NOT yet identified (pcsample cannot see kernel time, syscalls run IRQs masked; guest lockstat shows no
+tracked lock contended). Next: `perf kvm`/host perf on the pinned vCPU threads with a kallsyms from target/final-x86_64/kernel
+(needs a core not shared with another lane), then per-CPU or read-mostly the hot lines. Suspects: fscore Serve stats
+(`stats.dhit/ihit` fetch_add on a shared line per lookup), dcache/icache bucket spin locks (one bucket for a hot path),
+registry/PORT state, task/fs-group Arc refcounts. Also seen: tmpfs create_unlink_t4 same-L3 main 48 us vs old 21 us
+(memfs lane 14 regression).
+
 Direct proof (main image, `PERFAB_CPUS` forced, tmpfs stat_hot_t4, host shared with another lane):
 same CCD (11,12) 17.9-22.9 us; cross CCD (4,12) 34.5-47.1 us, repeated twice each, ordering stable.
 
 Fix: `perfab-host.py pick` now puts each guest (vCPUs + aux core) inside one L3 domain, L first, A preferably on
-the other domain. No kernel change: lockstat over a stat_hot_t4 run showed no tracked lock contended
+the other domain. Lockstat over a stat_hot_t4 run showed no tracked lock contended
 (RUN_QUEUE 29k acquisitions in total, ~480 contended), i.e. the stat path no longer takes a global lock.
 
 What the fast mode still pays versus Linux (quiet runs): f2fs stat_hot_t4 8.9 us vs ~1.6 us, open_close_t4 12.5 vs
