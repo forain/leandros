@@ -88,8 +88,27 @@ pin on the type.
 `kapi_fs_register` adds an `fstype::FsTypeDef` whose `mount` is `syscall::mount_module`: it resolves the
 device (when the type has `REQUIRES_DEV` or the source is `/dev/...`) like the built-in block file
 systems, splits the option string into `FsContext.params`, calls `get_tree` and hands the result to
-`fstype::serve_mount`. Umount is `fstype::umount_serve`. Autoload (`modules.alias` `fs <type> <module>`)
-is lane fsautoload; until then `kmodctl load <module>` first.
+`fstype::serve_mount`. Umount is `fstype::umount_serve`.
+
+## Autoload (lane fsautoload)
+
+A module declares its aliases in its `module!` line: `alias: ["fs hellofs", "char 10 230"]` (needs `exit:`).
+The macro emits them as NUL-separated strings in the `.kmod.alias` section; `kmodpost.py` validates each
+(`fs [a-z0-9_-]{1,31}` or `char <major> <minor>`), appends the module name and writes them to `modules.alias`
+(`fs hellofs hellofs`, `char 10 230 hellofs`). The kernel parses the same file as the driver aliases
+(`kmod_abi::alias`, rows `BUS_FS` / `BUS_CHAR`).
+
+- `fstype::get_or_load(name)` is `get` plus one retry: on a miss it asks `autoload::fs_hook`, which loads the module
+  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (host path) and `fsopen(2)`
+  only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
+  `fs` row load nothing (the alias file is the allow-list; names outside `[a-z0-9_-]{1,31}`, paths and `;` never match),
+  `modules.blacklist=` and `kmod=0` are honoured by `load_by_name`; the result is plain ENODEV. `fuse.<sub>` resolves to
+  the `fuse` row. Mounts inside a non-host mount namespace use `sys_mount_ns`'s own type table and do not autoload.
+- Character devices: `devnode_open` (open of a mknod node, major:minor) that nothing claims calls
+  `autoload::char_hook`, which loads the module of the `char <major> <minor>` row, then retries the lookup once.
+  The future fusemod declares `char 10 229`; fuse stays `=y` for now. fsabitest proves the path with hellofs on 10:230.
+- `/proc/filesystems` is generated from the registry, so an autoloaded type is listed (`nodev hellofs`) while loaded and
+  disappears at rmmod; the next mount loads it again.
 
 ## Test
 
