@@ -111,6 +111,9 @@ struct St {
     next_ino: u64,
     handles: BTreeMap<u64, Handle>,
     next_fh: u64,
+    /// (parent, name) of removed nodes -> (inode number, generation): a re-added node keeps its number with a
+    /// higher generation, so handles from before the removal stay ESTALE and a number is never given to another name.
+    tombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
 }
 
 pub struct Synth {
@@ -138,10 +141,18 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1 }), copy_out, copy_in })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in })
     }
 
     // ── tree building ───────────────────────────────────────────────────────────────────────
+
+    /// Inode number and generation for a new node `name` in `dir`: a removed name comes back with its old number and
+    /// a bumped generation, a fresh name gets a fresh number.
+    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) {
+        if let Some((ino, gen)) = st.tombs.remove(&(dir, name.to_vec())) { return (ino, gen + 1); }
+        let ino = st.next_ino; st.next_ino += 1;
+        (ino, 1)
+    }
 
     /// Add (or replace) the static child `name` of directory `dir`; returns its inode number.
     pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> {
@@ -155,9 +166,9 @@ impl Synth {
             n.spec = spec; n.ver += 1;
             return Ok(old);
         }
-        let ino = st.next_ino; st.next_ino += 1;
+        let (ino, gen) = Self::alloc(&mut st, dir, name);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen: 1, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
         k.by_name.insert(name.to_vec(), ino);
@@ -204,6 +215,7 @@ impl Synth {
         let mut stack = alloc::vec![ino];
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.remove(&i) {
+                st.tombs.insert((n.parent, n.name.clone()), (i, n.gen));
                 if let Some(k) = n.kids { stack.extend(k.by_name.values().copied()); stack.extend(k.dyn_ids.values().copied()); }
             }
         }
@@ -288,8 +300,8 @@ impl Synth {
                 return ino;
             }
         }
-        let ino = st.next_ino; st.next_ino += 1;
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen: 1, dynamic: true,
+        let (ino, gen) = Self::alloc(st, dir, name);
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
         ino
