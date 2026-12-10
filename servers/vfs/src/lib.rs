@@ -960,6 +960,13 @@ pub fn vmo_debug_probe(idx: usize) -> Option<(usize, usize, u64, usize)> {
     Some((np, vmo.pages[0], sum, vmo.len))
 }
 
+/// Seals of the pool memfd behind `fd` (0 when it is not one).
+pub fn memfd_seals_of_fd(pid: u32, fd: usize) -> u32 {
+    let Some(idx) = tmpfile_owner_of(pid, fd) else { return 0 };
+    let vmos = TMP_VMOS.lock();
+    match vmos[idx].as_ref() { Some(v) if v.is_memfd => v.seals, _ => 0 }
+}
+
 /// Mark the tmpfs inode behind `fd` as a memfd: create an empty seal-capable
 /// VMO on its owner slot. Called by `sys_memfd_create` right after open.
 pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {

@@ -3546,8 +3546,9 @@ unsafe fn test_fsctx_kstage_gone() -> bool { fsx_in_ns(b"fsctx_kstage_gone\0", f
 unsafe fn fsx_sb_count() -> isize {
     let fd = open(b"/proc/mntselftest\0".as_ptr(), O_RDONLY, 0);
     if fd < 0 { return -1; }
-    let mut buf = [0u8; 4096];
-    let n = read(fd, buf.as_mut_ptr(), 4096);
+    static mut BUF: [u8; 65536] = [0u8; 65536];
+    let buf = &mut *core::ptr::addr_of_mut!(BUF);
+    let n = read(fd, buf.as_mut_ptr(), 65536);
     close(fd);
     if n <= 0 { return -1; }
     let b = &buf[..n as usize];
@@ -3571,17 +3572,19 @@ unsafe fn fsx_many_body() -> bool {
     let base = fsx_sb_count();
     if base < 0 { return false; }
     let path = |n: usize, tail: &[u8], out: &mut [u8; 48]| -> usize {
-        let h = b"/mnt/vt_fsm/d";
+        // Instance 0 is mounted on /mnt/vt_fsm itself; the others on directories made inside it (the
+        // pool /mnt has only 128 inodes, a memfs does not).
+        let h: &[u8] = if n == 0 { b"/mnt/vt_fsm" } else { b"/mnt/vt_fsm/d" };
         out[..h.len()].copy_from_slice(h);
         let mut l = h.len();
-        out[l] = b'0' + (n / 100) as u8; out[l + 1] = b'0' + (n / 10 % 10) as u8; out[l + 2] = b'0' + (n % 10) as u8; l += 3;
+        if n != 0 { out[l] = b'0' + (n / 100) as u8; out[l + 1] = b'0' + (n / 10 % 10) as u8; out[l + 2] = b'0' + (n % 10) as u8; l += 3; }
         out[l..l + tail.len()].copy_from_slice(tail); l += tail.len();
         out[l] = 0; l
     };
     let mut p = [0u8; 48];
-    for n in 0..N { path(n, b"", &mut p); mkdir(p.as_ptr(), 0o755); }
     let mut ok = true;
     for n in 0..N {
+        if n != 0 { path(n, b"", &mut p); mkdir(p.as_ptr(), 0o755); }
         let fd = fsx_open(b"tmpfs\0");
         if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
         let m = fsx_mount(fd, 0);
@@ -3608,7 +3611,7 @@ unsafe fn fsx_many_body() -> bool {
         path((n + 1) % N, b"/g", &mut p);
         ok = ok && open(p.as_ptr(), O_RDONLY, 0) == -1;
     }
-    for n in 0..N { path(n, b"", &mut p); let _ = syscall2(SYS_UMOUNT2, p.as_ptr() as usize, 0); }
+    for n in (0..N).rev() { path(n, b"", &mut p); let _ = syscall2(SYS_UMOUNT2, p.as_ptr() as usize, 0); }
     // Every instance is gone: no file, an empty mount point, superblocks released.
     for n in 0..N {
         path(n, b"/f", &mut p);

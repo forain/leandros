@@ -3370,6 +3370,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         return ret;
     }
 
+    const PROT_WRITE_SEAL: usize = 0x2;
+    if matches!(kind, Some(vfs::VnodeKind::TmpFile { .. })) && flags & MAP_SHARED != 0 && prot & PROT_WRITE_SEAL != 0
+        && vfs::memfd_seals_of_fd(pid, fd) & 0x8 != 0 { return -1; } // F_SEAL_WRITE: no new writable shared mapping
     // ── Shared tmpfs/memfd mmap (K1 shared VMO) ───────────────────────────────
     // MAP_SHARED of a tmpfs/memfd file aliases the file's VMO frames rather
     // than copying them, so two mappings — or a mapping and read()/write() — of
