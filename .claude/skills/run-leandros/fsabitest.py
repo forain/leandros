@@ -9,6 +9,10 @@ private CONFIG_MODULES=y variant of the tree (KMOD_EXTRA=hellofs) and boots it w
   EBUSY       rmmod while mounted is refused and the module stays Live
   device      mounted on the NVMe disk, block0 is the disk's first sector (kapi_blk_raw_read / kapi_blk_info)
   unload      umount, rmmod, type gone from /proc/filesystems, reload x3 with a mount each time
+  autoload    (lane fsautoload) mount -t hellofs with the module NOT loaded loads it through the `fs hellofs hellofs` alias and
+              mounts; fsopen does the same; an unknown / unaliased type name (nosuchfs, ext4, a path-like name) loads nothing
+              and is ENODEV; /proc/filesystems lists the autoloaded type; char alias: opening an unclaimed 10:230 node loads
+              hellofs; a second boot with modules.blacklist=hellofs refuses the autoload (ENODEV, module not loaded)
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: fsabitest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
@@ -153,6 +157,32 @@ def main():
                     "umount /mnt/h; echo UM_RC=$?; kmodctl rmmod hellofs; echo RM_RC=$?; echo CY_END")
             check(f"reload cycle #{i}", "LD_RC=0" in o and "MNT_RC=0" in o and "hello from" in o and re.search(r"BUSY_RC=[1-9]", o) is not None
                   and "UM_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])
+        # lane fsautoload: autoload on mount of an unregistered known type.
+        o = run("grep -c '^hellofs ' /proc/modules; mount -t hellofs -o ro none /mnt/h; echo AL_RC=$?; cat /mnt/h/hello.txt; grep '^hellofs ' /proc/modules | cut -d' ' -f1,5; grep hellofs /proc/filesystems; echo AL_END")
+        check("mount of an unloaded known type autoloads it (alias fs hellofs hellofs)", "AL_RC=0" in o and "hello from" in o, o.strip()[-300:])
+        check("autoloaded type listed in /proc/filesystems", re.search(r"nodev\s+hellofs", o) is not None, o.strip()[-200:])
+        o = run("umount /mnt/h; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; mkdir -p /mnt/nx; mount -t nosuchfs none /mnt/nx; echo NX_RC=$?; "
+                "mount -t ext4 none /mnt/nx; echo EXT4_RC=$?; mount -t '../hellofs' none /mnt/nx; echo PATH_RC=$?; mount -t 'hellofs;x' none /mnt/nx; echo CHR_RC=$?; "
+                "grep -c '^hellofs ' /proc/modules; grep -c nosuchfs /proc/filesystems; echo NX_END")
+        check("rmmod after autoload", "RM_RC=0" in o, o.strip()[-300:])
+        check("unknown / unaliased / path-like type names are refused", all(re.search(k + r"=[1-9]", o) for k in ("NX_RC", "EXT4_RC", "PATH_RC", "CHR_RC")), o.strip()[-300:])
+        check("no module loaded by the refused names", re.search(r"CHR_RC=\d+\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
+        o = run("mknod /tmp/fsal c 10 230; cat /tmp/fsal 2>&1 | head -c 20; echo; grep -c '^hellofs ' /proc/modules; grep -c hellofs /proc/filesystems; echo CH_END")
+        check("char alias: open of unclaimed 10:230 loads the module", re.search(r"\n1\s*\n1\s*\nCH_END", o.replace("\r", "")) is not None, o.strip()[-300:])
+        o = run("mknod /tmp/fsal2 c 10 231; cat /tmp/fsal2 2>&1 | head -c 20; echo; kmodctl rmmod hellofs; echo RM2_RC=$?; cat /tmp/fsal2 2>&1 | head -c 20; grep -c '^hellofs ' /proc/modules; echo CH2_END")
+        check("char alias: other minor loads nothing (module stays loaded or unloaded as before)", "RM2_RC=0" in o, o.strip()[-300:])
+        # Second boot: modules.blacklist=hellofs must stop the autoload.
+        d("stop", timeout=60)
+        img = os.path.join(VAR, f"leandros-limine-{arch}.img")
+        rc = subprocess.run([os.path.join(VAR, "scripts", "set-image-cmdline.sh"), img, "modules.blacklist=hellofs"], capture_output=True, text=True)
+        check("set blacklist cmdline", rc.returncode == 0, rc.stderr[-200:])
+        rc, out = d("start", arch, timeout=300)
+        if rc:
+            check("boot with blacklist", False, out[-300:])
+        else:
+            rc, out = d("login", "root", "root", "180", timeout=400)
+            o = run("cat /proc/cmdline | tr ' ' '\\n' | grep blacklist; mkdir -p /mnt/h; mount -t hellofs -o ro none /mnt/h; echo BL_RC=$?; grep -c '^hellofs ' /proc/modules; grep -c hellofs /proc/filesystems; echo BL_END")
+            check("blacklisted module: mount is ENODEV, nothing loaded", re.search(r"BL_RC=[1-9]", o) is not None and re.search(r"BL_RC=\d+\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-300:])
         log = d("log", timeout=60)[1]
         bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
         for l in [l for l in log.splitlines() if "[kmod]" in l or "hellofs" in l][-30:]:

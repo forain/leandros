@@ -16551,6 +16551,20 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 /// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
+static CHAR_AUTOLOAD_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Hook for an open of a character node nothing claims: load the module a `char` alias names. True = loaded.
+pub fn set_char_autoload(f: Option<fn(u32, u32) -> bool>) {
+    CHAR_AUTOLOAD_HOOK.store(f.map_or(0, |f| f as usize), core::sync::atomic::Ordering::Release);
+}
+
+fn char_autoload(major: u32, minor: u32) -> bool {
+    let h = CHAR_AUTOLOAD_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 { return false; }
+    let f: fn(u32, u32) -> bool = unsafe { core::mem::transmute(h) };
+    f(major, minor)
+}
+
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
     let (major, minor) = dev_major_minor(rdev as u64);
     let mut buf: Vec<u8> = Vec::new();
@@ -16573,10 +16587,17 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Mes
             buf.extend_from_slice(b"/dev/pts/");
             push_decimal(&mut buf, (major - 136) * 256 + minor);
         } else {
-            let devices = DYNAMIC_DEVICES.lock();
-            match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
-                Some(d) => buf.extend_from_slice(d.path.as_bytes()),
-                None => return err_reply(-6), // ENXIO
+            let find = |buf: &mut Vec<u8>| -> bool {
+                let devices = DYNAMIC_DEVICES.lock();
+                match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
+                    Some(d) => { buf.extend_from_slice(d.path.as_bytes()); true }
+                    None => false,
+                }
+            };
+            // Nothing claims this node: a `char <major> <minor> <module>` alias may load the module that
+            // does (lane fsautoload), then the lookup is retried once. The DYNAMIC_DEVICES lock is not held.
+            if !find(&mut buf) {
+                if !(char_autoload(major, minor) && find(&mut buf)) { return err_reply(-6); } // ENXIO
             }
         }
     }

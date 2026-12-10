@@ -10187,7 +10187,7 @@ fn do_mount(
     };
 
     // Resolve the type in the registry; each type mounts itself.
-    let ty = match crate::fstype::get(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
+    let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
 }
@@ -10526,7 +10526,7 @@ fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
     if !may_mount() { return -1; }
     let name = match read_user_short_str(name_ptr) { Ok(v) => v, Err(e) => return e };
     // The context keeps the type's 'static parameter table; built-in types never unregister.
-    let ty = match core::str::from_utf8(&name).ok().and_then(crate::fstype::get) { Some(t) => t.def().entry, None => return -19 }; // ENODEV
+    let ty = match core::str::from_utf8(&name).ok().and_then(crate::fstype::get_or_load) { Some(t) => t.def().entry, None => return -19 }; // ENODEV
     let id = match vfs::fsctx::create(ty, &name, vfs::fsctx::Phase::Config, Vec::new(), fsctx_owner()) { Ok(i) => i, Err(e) => return e as isize };
     let fd = vfs::install_fsctx(current_pid(), id, flags & FSOPEN_CLOEXEC != 0);
     if fd < 0 { vfs::fsctx::put(id); }

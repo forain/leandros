@@ -103,6 +103,16 @@ pub fn get(name: &str) -> Option<TypeRef> {
     Some(TypeRef(s.clone()))
 }
 
+/// `get`, and on a miss for a type that has an `fs` alias, load its module and retry once (lane fsautoload).
+/// Call only after the caller's mount capability check: the load is requested on behalf of that caller.
+/// ENODEV stays the caller's answer when nothing loads (unknown name, no alias, blacklisted, kmod=0).
+pub fn get_or_load(name: &str) -> Option<TypeRef> {
+    if let Some(t) = get(name) { return Some(t); }
+    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    if !crate::kmod::autoload::fs_hook(base) { return None; }
+    get(name)
+}
+
 /// Visit every registered type (registration order).
 pub fn for_each(f: &mut dyn FnMut(&FsTypeDef)) {
     let v: Vec<Arc<Slot>> = TYPES.lock().clone();
