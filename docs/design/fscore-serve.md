@@ -154,3 +154,64 @@ mount option `fscore=0|1` per mount.
   `_notify_store`, `_notify_retrieve`, `_inval_inode_data_range`, `_lseek_*`, `_fallocate_*`, `_append_race*` (two
   O_APPEND writers, 100 records each, no lost or overwritten record, both mounts) and the writeback-cache cases (size
   and mtime at once, daemon sees nothing until fsync, `FUSE_WRITE_CACHE` + opener credentials, mtime pushed, flush on close).
+
+## f2fs on fscore::serve (lane f2fs1, 2026-12-09)
+
+`servers/f2fs/src/fsimpl.rs` (`F2fsFs`) implements the fscore traits over inode numbers and is wrapped in a `Serve`.
+The old path walker (`resolve_path_ex`, `handle_*`) stays the default and is not touched: the knob is **off** until
+the lane suites are green with it on.
+
+* **Gate**: kernel command line `fscore.fs=f2fs` (only the literal `f2fs`; `all` does not enable it yet) and mount option
+  `fscore=0|1` per mount (`f2fs_server::mount_with_opts`, the mount(2) data string). `f2fs_dispatch` first offers every
+  message to `fsimpl::route`; no `Serve` registered for the port (the default) = one atomic load and the old path.
+* **Traits**: `SuperOps` (statfs, iget by (ino, i_generation), `sync_fs`, `trait_mutations() = true`), `InodeOps`
+  (lookup, getattr, setattr = chown/chmod/truncate/utimens through the existing inode-level cores, readdir with the
+  dentry-slot position as cookie, readlink, create/mkdir/mknod/symlink in one `mk_node`, link, unlink/rmdir, rename
+  with NOREPLACE only (other flags EINVAL), xattr get/set/list/remove over the one-node-block arena, POSIX ACLs in the
+  Linux wire form so `AclCodec::LinuxXattr`). `Serve` does the permission checks (including sticky, protected_hardlinks,
+  chmod/chown rules); what stays in the filesystem is f2fs-specific: chattr +i/+a gates, EOVERFLOW for an unmapped
+  fsuid, open-but-unlinked inodes (link count 0 + `orphans`, reclaimed by the last `release`), sgid_create, kill_setid.
+* **FileOps bridge**: the `Fh` of an open file is the mount-local open-file slot of `MountState`, so the page-cache read,
+  `write_at`/`dio_*` (O_DIRECT latch, `VFS_SETDIRECT` updates the slot), `fsync_port`, `handle_close` (orphan reclaim),
+  `handle_fallocate`, NEW_ADDR handling and the lock model (`with_mount`/`run_mutating`, write-back policy after each
+  mutation) are the existing code, keyed by slot. `write_append` returns the offset written at. FIFOs and device nodes are
+  answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies, nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
+* **Legacy shim** (`SuperOps::legacy`): VFS_IOCTL (FS_IOC_GETFLAGS/SETFLAGS/FIEMAP, descriptor id translated to the
+  slot), VFS_INO_PATH and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
+  no descriptor) are never offered to `Serve`: the volume-wide commit stays as it was.
+* **Descriptor ids** seen by the kernel are `Serve`'s: `pread_fd`, `pwrite_fd`, `pread_by_port`, `inode_by_port` and
+  `close_by_port` translate them to slots (`fsimpl::xl`), so the fscore::fast path, exec and firmware loading work unchanged.
+* **Data path through the filemap (lane f2fs2, 2026-12-09, knob on only)**: `pc_read` (every read entry: `read(2)`/`pread`,
+  mmap fault `fault_page`, private-mapping reads, exec/firmware `pread_by_port`) first offers the request to
+  `fsimpl::fm_read`; with a `Serve` registered for the port it is `fscore::filemap::read_ex` on `KSTORE` (the same
+  `mm::pagecache`) with `F2fsAs` as `AddressSpaceOps`: `read_run` = `read_unlocked` (blocks, holes and NEW_ADDR read as
+  zeros, no lock held during device I/O), `writepages` = one locked `write_file_data` per dirty page (size-clipped by the
+  filemap, a freed inode is skipped, `Serve`'s cached attributes are dropped after), `write_through` likewise. Policy is
+  `Through` for read/write(2); the write-back calls (`fsync`, `msync`) use a `Back` view of the same store because the
+  only dirty pages f2fs has are mmap-dirtied ones. `write(2)`/`pwrite` keep `write_at` (chunked, RLIMIT_FSIZE, kill_setid,
+  chattr gates, mount lock + write-back policy): it already is the Through sequence (fs write, then the cached pages are
+  patched by `pc_write_through`), so it is not duplicated in `filemap::write`. O_DIRECT stays `dio_read`/`dio_write`
+  (`dio_sync_cache` flushes and invalidates the same store around direct I/O).
+* **errseq**: `FileOps::open` samples the inode's `Mapping.err`; `fsync` = `filemap::fsync` (writepages of the file's dirty
+  pages, mapped ones too, then `Commit` = `fsync_port`, then the errseq check of this open file: a writeback error is
+  returned once); `flush` (close) reports an unseen error once; `msync(MS_SYNC)` (`pcache_msync`) goes through
+  `filemap::msync` and returns only errors recorded during the call. A failed page is marked clean with the error recorded
+  (Linux). The background flusher (`pc_flush_dirty`) is unchanged: a failed page stays dirty and is retried.
+* **Kernel entry points**: the kernel already reaches f2fs through `fscore::fast::FastFs` (`F2fsFast`: pread/pwrite/
+  fault_page/exec_read/close/pin) and `f2fs_server::pcache_msync`; those need no special case, the knob is decided inside
+  f2fs. Direct kernel calls that remain by design: mount/unmount/remount, `shutdown_all`, the iostat/hungtask window
+  getters, `set_cmdline`, `dev_mounted`.
+* **Routed through traits**: `VFS_IOCTL` is a `Serve` message now (`SuperOps::has_ioctl`, `FileOps::ioctl(ino, fh, cmd,
+  &mut IoctlArg{ user, pid })`: FS_IOC_GETFLAGS/SETFLAGS/FIEMAP read and write the caller's user pointer as before);
+  `VFS_INO_PATH` is not sent to an f2fs mount with a `Serve` (the VFS uses `Serve::ino_path` for every fscore mount);
+  `VFS_SETDIRECT` is `Serve`'s latch plus the slot's; fallocate is `fallocate_fh`. `F2fsFs::legacy()` stays as a safety
+  net and names the first message it ever sees on the console (`[f2fs] fscore legacy() message tag N`): none in any run.
+  There is no FICLONE/copy_file_range on f2fs (never was; ENOTTY/handled by the kernel as read+write).
+* **Lane-18 leftovers fixed**: `Serve::set_ro` (remount ro->rw clears the cached RDONLY, ns_gen bumped; `remount_by_port`
+  calls `fsimpl::remounted`); mmap writeback (`writepages`) drops `Serve`'s attribute cache for the inode.
+* **Not done / open**: `open_paths`/`FD_PATH` text now comes from `Serve`; `RENAME_EXCHANGE`
+  and `RENAME_WHITEOUT` are EINVAL (as the old handler); the old handlers (`resolve_path_ex`, `handle_*`, `pc_*`) are
+  deleted only when the knob is the default; the background flusher and `sync(2)` still use `pc_flush_dirty` (no errseq);
+  `Mapping` entries are dropped at the last release only when they never saw an error.
+  `fsx`-style coverage: `f2fstest fsx DIR [OPS [SEED]]` (random write/read/truncate/mmap read/mmap write+msync/fsync/reopen
+  against a shadow buffer, 10 000 ops).

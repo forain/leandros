@@ -26,6 +26,8 @@ use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, s
 // against the kernel's own dispatch tables in `kernel/src/syscall.rs`
 // (`nr::CHROOT` / `nr::SYMLINKAT` in the AArch64 and x86-64 `mod nr` blocks),
 // and match the standard Linux syscall ABI these wrappers already assume.
+#[cfg(target_arch = "aarch64")] const SYS_UMOUNT2: usize = 39;
+#[cfg(target_arch = "x86_64")]  const SYS_UMOUNT2: usize = 166;
 #[cfg(target_arch = "aarch64")] const SYS_CHROOT: usize = 51;
 #[cfg(target_arch = "x86_64")]  const SYS_CHROOT: usize = 161;
 #[cfg(target_arch = "aarch64")] const SYS_SYMLINKAT: usize = 36;
@@ -1240,6 +1242,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     if !test_fsctx_perm() { failures += 1; }
     if !test_fsctx_ns0() { failures += 1; }
     if !test_fsctx_kstage_gone() { failures += 1; }
+    if !test_fsctx_many_live() { failures += 1; }
     if !test_fsctx_log_ring() { failures += 1; }
     if !test_fsctx_comma() { failures += 1; }
     if !test_fsctx_chroot_target() { failures += 1; }
@@ -3381,7 +3384,7 @@ unsafe fn fsx_tmpfs_body() -> bool {
     ok = ok && fsx_creat(b"/mnt/vt_fsc/f\0") == 0;
     let n = slurp_b(b"/proc/self/mountinfo\0");
     ok = ok && buf_b_contains(n, b" /mnt/vt_fsc ") && buf_b_contains(n, b" - tmpfs ");
-    let _ = syscall2(166, b"/mnt/vt_fsc\0".as_ptr() as usize, 0); // umount2
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsc\0".as_ptr() as usize, 0); // umount2
     close(m as i32); close(fd as i32);
     ok
 }
@@ -3439,8 +3442,8 @@ unsafe fn fsx_attr_body() -> bool {
     ok = ok && fsx_flag(fd3, b"ro\0") == 0 && fsx_cmd(fd3, FSC_CREATE) == 0;
     let m3 = fsx_mount(fd3, 0);
     ok = ok && m3 >= 0 && fsx_attach(m3, b"/mnt/vt_fsb\0") == 0 && fsx_creat(b"/mnt/vt_fsb/f\0") == FSX_NEG_EROFS;
-    let _ = syscall2(166, b"/mnt/vt_fsa\0".as_ptr() as usize, 0);
-    let _ = syscall2(166, b"/mnt/vt_fsb\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsa\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsb\0".as_ptr() as usize, 0);
     ok
 }
 unsafe fn test_fsctx_attr() -> bool { fsx_in_ns(b"fsctx_attr\0", fsx_attr_body) }
@@ -3462,7 +3465,7 @@ unsafe fn fsx_reconf_body() -> bool {
     // fspick of a non-mount point is EINVAL; bad flags too.
     ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt\0".as_ptr() as usize, 1) as isize == FSX_NEG_EINVAL;
     ok = ok && syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fsr\0".as_ptr() as usize, 0x80) as isize == FSX_NEG_EINVAL;
-    let _ = syscall2(166, b"/mnt/vt_fsr\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsr\0".as_ptr() as usize, 0);
     ok
 }
 unsafe fn test_fsctx_reconfigure() -> bool { fsx_in_ns(b"fsctx_reconfigure\0", fsx_reconf_body) }
@@ -3500,7 +3503,7 @@ unsafe fn test_fsctx_ns0() -> bool {
     let p = syscall3(SYS_FSPICK_RAW, AT_FDCWD as usize, b"/mnt/vt_fs0\0".as_ptr() as usize, 1) as isize;
     ok = ok && p >= 0 && fsx_flag(p, b"ro\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == FSX_NEG_EROFS;
     ok = ok && fsx_flag(p, b"rw\0") == 0 && fsx_cmd(p, FSC_RECONF) == 0 && fsx_creat(b"/mnt/vt_fs0/b\0") == 0;
-    let _ = syscall2(166, b"/mnt/vt_fs0\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fs0\0".as_ptr() as usize, 0);
     report(name, ok)
 }
 
@@ -3525,7 +3528,7 @@ unsafe fn fsx_kstage_body() -> bool {
             if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { exit(2); }
             let m = fsx_mount(fd, 0);
             if m < 0 || fsx_attach(m, b"/mnt/vt_fsk\0") != 0 { exit(3); }
-            let _ = syscall2(166, b"/mnt/vt_fsk\0".as_ptr() as usize, 0);
+            let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsk\0".as_ptr() as usize, 0);
             close(m as i32); close(fd as i32);
         }
         exit(0);
@@ -3538,6 +3541,82 @@ unsafe fn fsx_kstage_body() -> bool {
     ok && status == 0
 }
 unsafe fn test_fsctx_kstage_gone() -> bool { fsx_in_ns(b"fsctx_kstage_gone\0", fsx_kstage_body) }
+
+/// `sb_count=N` of /proc/mntselftest (live superblock registry entries), or -1.
+unsafe fn fsx_sb_count() -> isize {
+    let fd = open(b"/proc/mntselftest\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return -1; }
+    let mut buf = [0u8; 4096];
+    let n = read(fd, buf.as_mut_ptr(), 4096);
+    close(fd);
+    if n <= 0 { return -1; }
+    let b = &buf[..n as usize];
+    let key = b"sb_count=";
+    let mut i = 0;
+    while i + key.len() < b.len() {
+        if &b[i..i + key.len()] == key {
+            let mut v = 0isize; let mut j = i + key.len();
+            while j < b.len() && b[j].is_ascii_digit() { v = v * 10 + (b[j] - b'0') as isize; j += 1; }
+            return v;
+        }
+        i += 1;
+    }
+    -1
+}
+/// 200 fsmount'd tmpfs instances live at once (distinct mount points): each works on its own, they do
+/// not share state, and unmounting them all frees the superblocks.
+unsafe fn fsx_many_body() -> bool {
+    const N: usize = 200;
+    mkdir(b"/mnt/vt_fsm\0".as_ptr(), 0o755);
+    let base = fsx_sb_count();
+    if base < 0 { return false; }
+    let path = |n: usize, tail: &[u8], out: &mut [u8; 48]| -> usize {
+        let h = b"/mnt/vt_fsm/d";
+        out[..h.len()].copy_from_slice(h);
+        let mut l = h.len();
+        out[l] = b'0' + (n / 100) as u8; out[l + 1] = b'0' + (n / 10 % 10) as u8; out[l + 2] = b'0' + (n % 10) as u8; l += 3;
+        out[l..l + tail.len()].copy_from_slice(tail); l += tail.len();
+        out[l] = 0; l
+    };
+    let mut p = [0u8; 48];
+    for n in 0..N { path(n, b"", &mut p); mkdir(p.as_ptr(), 0o755); }
+    let mut ok = true;
+    for n in 0..N {
+        let fd = fsx_open(b"tmpfs\0");
+        if fd < 0 || fsx_cmd(fd, FSC_CREATE) != 0 { return false; }
+        let m = fsx_mount(fd, 0);
+        path(n, b"", &mut p);
+        if m < 0 || fsx_attach(m, &p) != 0 { return false; }
+        close(m as i32); close(fd as i32);
+        // A file named after the instance, written and read back.
+        path(n, b"/f", &mut p);
+        let f = open(p.as_ptr(), O_WRONLY | O_CREAT, 0o644);
+        if f < 0 { return false; }
+        let v = [n as u8; 64];
+        ok = ok && write(f, v.as_ptr(), 64) == 64;
+        close(f);
+    }
+    if fsx_sb_count() < base + N as isize { ok = false; }
+    for n in 0..N {
+        path(n, b"/f", &mut p);
+        let f = open(p.as_ptr(), O_RDONLY, 0);
+        if f < 0 { ok = false; continue; }
+        let mut v = [0u8; 64];
+        ok = ok && read(f, v.as_mut_ptr(), 64) == 64 && v.iter().all(|&x| x == n as u8);
+        close(f);
+        // Nothing of another instance is visible here.
+        path((n + 1) % N, b"/g", &mut p);
+        ok = ok && open(p.as_ptr(), O_RDONLY, 0) == -1;
+    }
+    for n in 0..N { path(n, b"", &mut p); let _ = syscall2(SYS_UMOUNT2, p.as_ptr() as usize, 0); }
+    // Every instance is gone: no file, an empty mount point, superblocks released.
+    for n in 0..N {
+        path(n, b"/f", &mut p);
+        if open(p.as_ptr(), O_RDONLY, 0) != -1 { ok = false; }
+    }
+    ok && fsx_sb_count() <= base
+}
+unsafe fn test_fsctx_many_live() -> bool { fsx_in_ns(b"fsctx_many_live\0", fsx_many_body) }
 
 /// The context log is a ring of at most 8 messages.
 unsafe fn test_fsctx_log_ring() -> bool {
@@ -3580,7 +3659,7 @@ unsafe fn fsx_chroot_body() -> bool {
     wait4(pid, &mut status as *mut i32, 0, core::ptr::null_mut());
     let n = slurp_b(b"/proc/self/mountinfo\0");
     let ok = status == 0 && buf_b_contains(n, b" /mnt/vt_fsch/inner ") && !buf_b_contains(n, b"/mnt/vt_fsch/mnt/vt_fsch");
-    let _ = syscall2(166, b"/mnt/vt_fsch/inner\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsch/inner\0".as_ptr() as usize, 0);
     ok
 }
 unsafe fn test_fsctx_chroot_target() -> bool { fsx_in_ns(b"fsctx_chroot_target\0", fsx_chroot_body) }
@@ -3605,7 +3684,7 @@ unsafe fn fsx_double_body() -> bool {
         wait4(pids[i], &mut status as *mut i32, 0, core::ptr::null_mut());
         if status == 0 { okc += 1; }
     }
-    let _ = syscall2(166, b"/mnt/vt_fsd\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsd\0".as_ptr() as usize, 0);
     okc == 1
 }
 unsafe fn test_fsctx_double_attach() -> bool { fsx_in_ns(b"fsctx_double_attach\0", fsx_double_body) }
@@ -3639,8 +3718,8 @@ unsafe fn test_fsctx_fd_pinned() -> bool {
     let r1 = if m1 >= 0 { fsx_attach(m1, b"/mnt/vt_fsp\0") } else { -1 };
     let r2 = if m2 >= 0 { fsx_attach(m2, b"/mnt/vt_fsq\0") } else { -1 };
     ok = ok && r1 == 0 && r2 == 0;
-    let _ = syscall2(166, b"/mnt/vt_fsp\0".as_ptr() as usize, 0);
-    let _ = syscall2(166, b"/mnt/vt_fsq\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsp\0".as_ptr() as usize, 0);
+    let _ = syscall2(SYS_UMOUNT2, b"/mnt/vt_fsq\0".as_ptr() as usize, 0);
     report(name, ok)
 }
 

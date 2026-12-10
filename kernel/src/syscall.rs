@@ -10276,7 +10276,8 @@ fn do_mount(
             Err(e) => e as isize,
         };
     }
-    if let Some(_port) = f2fs_server::mount_with(dev_idx, mount_point, 0, read_only) {
+    let f2fs_data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
+    if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
         vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0);
         0
     } else {
