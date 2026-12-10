@@ -2,7 +2,6 @@
 //! old server did by hand (path walk, permissions, open files, stat, getdents, xattr gates) is
 //! `fscore::serve` now; this file only maps trait calls onto `xfs-core`.
 use super::*;
-use alloc::sync::Weak;
 use fscore::{
     Attr, DirKind, DirSink, Entry, Errno, FsFeatures, FsInfo, Gen, Ino, StatFs, WritePolicy, XattrNs,
     TTL_FOREVER, R,
@@ -13,7 +12,7 @@ const SGI_ACL_DEFAULT: &[u8] = b"SGI_ACL_DEFAULT";
 const ATTR_BAD: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
 
 pub(crate) struct XfsFs {
-    m: Weak<XMount>,
+    m: Arc<XMount>,
     /// Recently listed directories keyed by inode (cookie = entry index + 1): a getdents sequence
     /// reads the on-disk directory once, not once per buffer, and one directory being listed does
     /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
@@ -21,8 +20,8 @@ pub(crate) struct XfsFs {
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: Arc::downgrade(m), dents: Mutex::new(Vec::new()) } }
-    fn mount(&self) -> R<Arc<XMount>> { self.m.upgrade().ok_or(fscore::EIO) }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()) } }
+    fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }

@@ -5,7 +5,7 @@
 #
 # 1. servers/xfs names no block-layer write path: no write/flush/discard function of drivers::blkdev.
 # 2. The only device trait the server implements reads: xfs-core/xfs-log BlockDev have `read` only.
-# 3. The mount raises the fence (fence_ro) and unmount drops it; mutating VFS requests answer EROFS first.
+# 3. The generic serve-mount (kernel/src/fstype.rs) raises the fence (fence_ro) and unmount drops it; xfs mounts read-only (every mutation answers EROFS from the trait impl).
 set -u
 cd "$(dirname "$0")/../.."
 fail=0
@@ -21,10 +21,10 @@ for f in lib/xfs-core/src/read.rs lib/xfs-log/src/lib.rs; do
   [[ ${n:-0} == 1 ]] && ck "$f BlockDev has one method (read)" ok || ck "$f BlockDev has one method (read)" bad
 done
 
-grep -q 'blkdev::fence_ro(dev_idx)' servers/xfs/src/lib.rs && grep -q 'blkdev::unfence(m.dev)' servers/xfs/src/lib.rs \
-  && ck "mount raises the fence, unmount drops it" ok || ck "mount raises the fence, unmount drops it" bad
-grep -n 'if is_mutating(msg.tag) { return e(EROFS); }' servers/xfs/src/lib.rs >/dev/null \
-  && ck "mutating requests answer EROFS before decoding" ok || ck "mutating requests answer EROFS before decoding" bad
+grep -q 'drivers::blkdev::fence_ro(dev.unwrap())' kernel/src/fstype.rs && grep -q 'drivers::blkdev::unfence(d)' kernel/src/fstype.rs \
+  && ck "generic serve-mount raises the fence, unmount drops it" ok || ck "generic serve-mount raises the fence, unmount drops it" bad
+grep -q 'mount(&MountCall' kernel/src/syscall.rs && grep -q 'xfs_server::get_tree' kernel/src/syscall.rs && grep -q 'serve_mount(&ty, Some(dev_idx), mount_point, true, true' kernel/src/syscall.rs \
+  && ck "xfs mounts read-only with the fence through the registry" ok || ck "xfs mounts read-only with the fence through the registry" bad
 grep -q 'fence_hits(idx, byte_off, buf.len())' drivers/src/blkdev.rs && grep -q '|| is_fenced(idx)' drivers/src/blkdev.rs \
   && ck "block layer refuses fenced writes (raw_write, write_block(s))" ok || ck "block layer refuses fenced writes" bad
 exit $fail
