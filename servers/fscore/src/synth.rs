@@ -298,9 +298,8 @@ impl Synth {
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
     fn revalidate(&self, ino: u64) -> R<()> { self.revalidate_ev(ino, false) }
 
-    /// `forget`: an explicit remove event (`refresh`) may drop the node; plain requests only answer ESTALE, since a
-    /// failed provider lookup can be caller-specific and the node is visible to others.
-    fn revalidate_ev(&self, ino: u64, forget: bool) -> R<()> {
+    /// A vanished node is never dropped (inode numbers are never reused): it is retired with a generation bump.
+    fn revalidate_ev(&self, ino: u64, _forget: bool) -> R<()> {
         let (parent, name, p) = {
             let st = self.st.lock();
             let n = st.nodes.get(&ino).ok_or(ESTALE)?;
@@ -312,7 +311,7 @@ impl Synth {
             Some(spec) => { let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
-                if forget { Self::forget_dyn(&mut st, parent, &name, ino); } else { Self::retire_dyn(&mut st, ino); }
+                Self::retire_dyn(&mut st, ino);
                 Err(ESTALE)
             }
         }
@@ -327,25 +326,6 @@ impl Synth {
                 n.gen += 1;
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
-        }
-    }
-
-    fn forget_dyn(st: &mut St, parent: u64, name: &[u8], ino: u64) {
-        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { k.dyn_ids.remove(name); }
-        let mut stack = alloc::vec![ino];
-        while let Some(i) = stack.pop() {
-            if let Some(n) = st.nodes.remove(&i) { if let Some(k) = n.kids { stack.extend(k.dyn_ids.values().copied()); } }
-        }
-    }
-
-    fn snapshot(&self, ino: u64) -> R<(Vec<u8>, u64)> {
-        let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
-        match kind {
-            Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
-            Kind::Attr { show: None, .. } => Err(EIO),
-            Kind::Bin(b) => Ok((b.to_vec(), ver)),
-            Kind::Dir(_) => Err(EISDIR),
-            Kind::Link(_) => Err(EINVAL),
         }
     }
 
