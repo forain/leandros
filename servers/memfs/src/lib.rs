@@ -38,10 +38,14 @@ const FALLOC_KEEP_SIZE: u32 = 1;
 const FALLOC_PUNCH_HOLE: u32 = 2;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// `memfd.memfs=1`: memfd_create on the anonymous-file instance. Default OFF: measured slower than the VMO pool
+/// (docs/design/fscore-memfs.md, lane memfs2c) until the page-cache fault path catches up.
+static MEMFD_ON: AtomicBool = AtomicBool::new(false);
 
 /// Read the `tmpfs.memfs=` knob from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
+        if let Some(v) = t.strip_prefix("memfd.memfs=") { MEMFD_ON.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -971,7 +975,7 @@ static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
 pub fn anon_prefix() -> Option<&'static str> {
-    if !enabled() { return None; }
+    if !enabled() || !MEMFD_ON.load(Ordering::Relaxed) { return None; }
     let mut up = ANON_UP.lock();
     if !*up {
         let o = MountOpts::default();
