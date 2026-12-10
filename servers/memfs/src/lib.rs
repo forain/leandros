@@ -111,7 +111,7 @@ pub fn parse_opts(data: &str) -> R<MountOpts> {
 // ── in-memory state ─────────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Dir { names: BTreeMap<Vec<u8>, (u64, u64)>, order: BTreeMap<u64, (Vec<u8>, u64)>, next_seq: u64 }
+struct Dir { names: BTreeMap<Arc<[u8]>, (u64, u64)>, order: BTreeMap<u64, (Arc<[u8]>, u64)>, next_seq: u64 }
 
 /// Charged page numbers as disjoint inclusive extents (`start -> end`), `n` pages in all.
 #[derive(Default)]
@@ -224,8 +224,9 @@ impl St {
         let d = self.nodes.get_mut(&dir).unwrap().dir.as_mut().unwrap();
         let seq = d.next_seq;
         d.next_seq += 1;
-        d.names.insert(name.to_vec(), (seq, ino));
-        d.order.insert(seq, (name.to_vec(), ino));
+        let nm: Arc<[u8]> = Arc::from(name);
+        d.names.insert(nm.clone(), (seq, ino));
+        d.order.insert(seq, (nm, ino));
         self.ispace += DENT_COST + name.len() as u64;
     }
     fn del(&mut self, dir: u64, name: &[u8]) -> Option<u64> {
@@ -652,7 +653,7 @@ impl InodeOps for MemFs {
         let (rm, um) = xattr::unpack_create_mode(mode as u64);
         let (pmode, pgid, dacl) = {
             let p = &s.nodes[&dir.0];
-            (p.attr.mode, p.attr.gid, p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned())
+            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
         };
         let is_dir = fmt == S_IFDIR;
         let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
