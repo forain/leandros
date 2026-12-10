@@ -221,6 +221,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # memfdtest: crun cloned-binary sequence (memfd_create, seals, sendfile, fexecve).
     echo "[userland] Building memfdtest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/memfdtest" userland/memfdtest/memfdtest.c
+    # memfdbench: memfd create/ftruncate/mmap/fault and wl_shm-like timings (lane memfs2).
+    echo "[userland] Building memfdbench (clang $ZT)..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/memfdbench" userland/memfdbench/memfdbench.c
     # conmontest: syscall sequences conmon performs at start (lane conmondbg).
     echo "[userland] Building conmontest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/conmontest" userland/conmontest/conmontest.c

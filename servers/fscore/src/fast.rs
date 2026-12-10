@@ -40,6 +40,20 @@ pub trait FastFs: Sync {
     fn unpin(&self, _port: u32, _ino: u64) {}
     /// A shared writable mapping stores into page `pgoff` of `ino` (`page_mkwrite`): false = SIGBUS.
     fn page_mkwrite(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { true }
+    /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
+    fn wfault_around(&self, _port: u32) -> bool { false }
+    /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
+    fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
+    /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
+    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive).
+    fn add_seals(&self, _port: u32, _file_id: u64, _bits: u32) -> isize { -22 }
+    /// mmap of the open file: true = refuse with EPERM (shared writable mapping of a F_SEAL_WRITE file).
+    fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
+    /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
+    fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}
+    /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
+    fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
 }
 
 /// Mounts that can ever be bound in one boot. Slots are append-only and immutable once published
@@ -208,4 +222,12 @@ pub fn close(port: u32, file_id: u64) {
 }
 pub fn pin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.pin(port, ino); } }
 pub fn unpin(port: u32, ino: u64) { if let Some((_, f)) = find(port) { f.unpin(port, ino); } }
+pub fn seals(port: u32, file_id: u64) -> Option<u32> { find(port)?.1.seals(port, file_id) }
+pub fn add_seals(port: u32, file_id: u64, bits: u32) -> isize { find(port).map_or(-22, |x| x.1.add_seals(port, file_id, bits)) }
+pub fn deny_map(port: u32, file_id: u64, shared_write: bool) -> bool { find(port).map_or(false, |x| x.1.deny_map(port, file_id, shared_write)) }
+pub fn memfd_name(port: u32, file_id: u64) -> Option<([u8; 32], usize)> { find(port)?.1.memfd_name(port, file_id) }
+pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)) = find(port) { f.set_memfd_name(port, file_id, name); } }
+pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
+pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
+pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
 pub fn page_mkwrite(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(true, |x| x.1.page_mkwrite(port, ino, pgoff)) }

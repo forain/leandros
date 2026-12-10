@@ -445,6 +445,17 @@ impl Serve {
     pub fn file(&self, fid: u64) -> Option<(u64, bool)> {
         self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir))
     }
+    /// A second open of the inode behind regular open file `fid` with access mode `flags & 3` (the exe pin of an
+    /// anonymous file re-opens through it); no path or permission check, the caller holds the descriptor.
+    pub fn dup_file(&self, fid: u64, flags: u32, cx: &Cx) -> Option<u64> {
+        let (ino, path) = { let g = self.files.lock(); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
+        let of = (flags & 3) as u64;
+        let (fh, _) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of }) {
+            Some(slot) => Some(slot as u64),
+            None => { self.fs.release(Ino(ino), fh); None }
+        }
+    }
     /// Everything about open file `fid`: (ino, dir, fh, pos, open flags).
     pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
         self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.dir, f.fh, f.pos, f.flags))
@@ -667,6 +678,10 @@ impl Serve {
         let flags = a(1);
         // O_TMPFILE (__O_TMPFILE | O_DIRECTORY): an unnamed regular file in the directory `full`.
         if flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000) { return self.open_tmpfile(host, msg, full, c, cx); }
+        // `/proc/<pid>/fd/N` of an O_TMPFILE descriptor reopens through its reported path `<dir>/#tmpfile:<ino>`.
+        if flags & O_CREAT == 0 {
+            if let Some((ino, path)) = self.tmpfile_src(full) { return self.reopen_tmpfile(host, ino, path, flags, c, cx); }
+        }
         let ro = self.is_ro();
         let acc = flags & O_ACCMODE;
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.

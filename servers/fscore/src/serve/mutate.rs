@@ -433,8 +433,25 @@ impl Serve {
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
 
+    /// A fresh open of the unnamed inode `ino` (named by its descriptor's `<dir>/#tmpfile:<ino>` path).
+    pub(super) fn reopen_tmpfile(&self, host: &dyn Host, ino: u64, path: Vec<u8>, flags: u64, c: &xattr::Cred, cx: &Cx) -> Message {
+        let r: Result<i64, Wr> = (|| {
+            let v = self.iview(host, ino, None, None)?;
+            let acc = flags & O_ACCMODE_;
+            if (acc != 1 && !Self::may(c, &v, xattr::MAY_READ)) || (acc != 0 && !Self::may(c, &v, xattr::MAY_WRITE)) { return Err(Wr::E(EACCES)); }
+            if acc != 0 && self.is_ro() { return Err(Wr::E(EROFS)); }
+            let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
+            let (fh, _) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
+            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of }) {
+                Some(slot) => Ok(slot as i64),
+                None => { self.fs.release(Ino(ino), fh); Err(Wr::E(Errno(24))) }
+            }
+        })();
+        match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
+    }
+
     /// The inode of the open O_TMPFILE descriptor that `p` (`<dir>/#tmpfile:<ino>`) names.
-    fn tmpfile_src(&self, p: &[u8]) -> Option<(u64, Vec<u8>)> {
+    pub(super) fn tmpfile_src(&self, p: &[u8]) -> Option<(u64, Vec<u8>)> {
         // An unlinked descriptor reads as `<path> (deleted)` (VFS_FD_PATH).
         let p = p.strip_suffix(b" (deleted)".as_slice()).unwrap_or(p);
         let i = p.iter().rposition(|&x| x == b'/')?;

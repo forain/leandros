@@ -370,6 +370,15 @@ fn exec_file_mkwrite(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite(e.port, e.ino, pgoff)
 }
 
+/// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
+fn exec_file_wfault_around(cap: usize) -> bool {
+    if cap < MMAP_CAP_BASE { return false; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return false; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
+    fscore::fast::wfault_around(e.port)
+}
+
 fn mmap_file_ref(cap: usize, inc: bool) {
     let i = cap - MMAP_CAP_BASE;
     if i >= MAX_MMAP_FILES { return; }
@@ -458,6 +467,7 @@ pub fn init_exec_file_backing() {
                                   drivers::drm_device_interface::hostvis_vma_release);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
+    mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -3505,6 +3515,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let acc_rdwr = mounted && vfs::fd_flags(pid, fd).map_or(false, |f| f & O_ACCMODE == O_RDWR);
     if mounted && flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !acc_rdwr {
         return -13; // EACCES
+    }
+    if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        // F_SEAL_WRITE: no new writable shared mapping.
+        if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
     if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
@@ -6698,8 +6712,11 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         if cloexec < 0 { return -9; } // EBADF
         // A tmpfs inode (a memfd is nameless; fd_host_path may name its
         // stale pool path) is exec'd through the VFS' by-identity route.
-        let host = if matches!(vfs::vfs_get_node_kind(current_pid(), dirfd),
-                               Some(vfs::VnodeKind::TmpFile { .. })) {
+        let host = if match vfs::vfs_get_node_kind(current_pid(), dirfd) {
+                Some(vfs::VnodeKind::TmpFile { .. }) => true,
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+                _ => false,
+            } {
             alloc::format!("/proc/self/fd/{}", dirfd).into_bytes()
         } else {
             match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
@@ -9426,9 +9443,10 @@ fn follow_magic_final(kp: KPath) -> Result<KPath, isize> {
     // the /proc path; another process's table is not reachable from here.
     if let Some((fd, below)) = proc_own_fd(b) {
         if below.is_empty() {
+            // (An anonymous memfd of the memfs instance has no namespace path: it reopens by identity too.)
             let mounted = fd < net_server::SOCK_FD_BASE && matches!(
                 vfs::vfs_get_node_kind(current_pid(), fd),
-                Some(vfs::VnodeKind::MountedFile { .. }));
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none());
             if mounted {
                 let mns = sched::current_mntns();
                 if mns != 0 {
@@ -18234,6 +18252,20 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         Err(-36) => return -22, // EINVAL: name too long
         Err(e) => return e,
     };
+    // memfs anonymous-file instance (tmpfs.memfs on): an unnamed O_TMPFILE inode addressed by the descriptor
+    // alone; seals, truncate and mmap are the filesystem's own. Any failure falls back to the TmpFile pool.
+    if let Some(root) = memfs_server::anon_prefix() {
+        const O_TMPFILE_RDWR: u64 = 0o20200000 | 0x2; // __O_TMPFILE | O_DIRECTORY | O_RDWR
+        let mut p = [0u8; 40];
+        p[..root.len()].copy_from_slice(root.as_bytes());
+        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, 0o777u64]);
+        let fd = vfs_reply_val(&vfs::handle(&msg, pid));
+        if fd >= 0 {
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
+            return fd;
+        }
+    }
     let mut suffix: usize = 0; // 0 => no suffix
     loop {
         let mut path = [0u8; 80];

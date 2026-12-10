@@ -270,6 +270,18 @@ fn file_mkwrite_ok(file_cap: usize, pgoff: u64) -> bool {
     f(file_cap, pgoff)
 }
 
+/// May a write fault of a shared writable mapping of `file_cap` map the fault-around neighbours writable at once
+/// (each neighbour still goes through `page_mkwrite`)? True for memory-backed files (no write-back to pay for).
+pub type FileWfaultAroundFn = fn(file_cap: usize) -> bool;
+static FILE_WFA_HOOK: AtomicUsize = AtomicUsize::new(0);
+pub fn set_file_wfault_around_hook(f: FileWfaultAroundFn) { FILE_WFA_HOOK.store(f as usize, Ordering::Release); }
+fn file_wfault_around(file_cap: usize) -> bool {
+    let f = FILE_WFA_HOOK.load(Ordering::Acquire);
+    if f == 0 { return false; }
+    let f: FileWfaultAroundFn = unsafe { core::mem::transmute(f) };
+    f(file_cap)
+}
+
 /// Register the kernel's cap → page-cache key callback (see [`FileKeyFn`]).
 /// Write the path of the backing file `file_cap` into `out`; returns its
 /// length (0: unknown). For `/proc/<pid>/maps`; never called under `busy`.
@@ -1512,13 +1524,16 @@ impl AddressSpace {
                         crate::pageref::unref_or_free(phys, 0);
                         return FaultPlan::Done(Fault::Segv);
                     }
+                    let wa = shared_w && file_wfault_around(region.file_cap);
                     let mut i = 1usize;
                     while i < FAULT_AROUND_PAGES && page_idx + i < region_pages
                         && region.lazy_pages.get(page_idx + i).copied().unwrap_or(0) == 0
                     {
                         let pg = match region.cache_pgoff(page_idx + i) { Some(g) => g, None => break };
                         let phys = match crate::pagecache::lookup(key, pg, exec) { Some(p) => p, None => break };
-                        if !region.install_cached(page_table_root, page_idx + i, phys, false) {
+                        let w = wa && file_mkwrite_ok(region.file_cap, pg);
+                        if w { crate::pagecache::mark_dirty(key, pg, phys); }
+                        if !region.install_cached(page_table_root, page_idx + i, phys, w) {
                             crate::pageref::unref_or_free(phys, 0);
                             break;
                         }
@@ -1710,6 +1725,7 @@ impl AddressSpace {
 
         let shared = region.map_flags & MAP_SHARED != 0;
         let exec = region.flags.contains(PageFlags::EXECUTE);
+        let wa = shared && p.write && p.key != 0 && region.flags.contains(PageFlags::WRITABLE) && file_wfault_around(region.file_cap);
         for i in 0..pages {
             let idx = page_idx + i;
             if idx >= region_pages { break; }
@@ -1724,13 +1740,17 @@ impl AddressSpace {
             let pgoff = if p.key != 0 && cacheable { region.cache_pgoff(idx) } else { None };
             if let Some(pg) = pgoff {
                 if let Some(phys) = crate::pagecache::lookup(p.key, pg, exec) {
-                    let shared_w = shared && i == 0 && p.write && region.flags.contains(PageFlags::WRITABLE);
+                    let mut shared_w = shared && i == 0 && p.write && region.flags.contains(PageFlags::WRITABLE);
                     if shared_w {
                         if !file_mkwrite_ok(region.file_cap, pg) {
                             crate::pageref::unref_or_free(phys, 0);
                             return Fault::Bus;
                         }
                         crate::pagecache::mark_dirty(p.key, pg, phys);
+                    } else if wa && i > 0 && file_mkwrite_ok(region.file_cap, pg) {
+                        // Fault-around neighbour of a write fault on a memory-backed file: writable at once.
+                        crate::pagecache::mark_dirty(p.key, pg, phys);
+                        shared_w = true;
                     }
                     if !region.install_cached(page_table_root, idx, phys, shared_w) {
                         crate::pageref::unref_or_free(phys, 0);

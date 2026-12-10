@@ -963,6 +963,10 @@ pub fn vmo_debug_probe(idx: usize) -> Option<(usize, usize, u64, usize)> {
 /// Mark the tmpfs inode behind `fd` as a memfd: create an empty seal-capable
 /// VMO on its owner slot. Called by `sys_memfd_create` right after open.
 pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {
+    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
+        fscore::fast::set_memfd_name(port, file_id as u64, name);
+        return;
+    }
     let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return };
     // Lock order TMP_FILES -> TMP_VMOS, even though only `len` is read.
     let tmp = TMP_FILES.lock();
@@ -988,7 +992,7 @@ pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {
 // (re-exec, exit), lazily, by `exe_pin_gc`.
 
 /// A pending pin: holds the slot alive until committed or dropped.
-pub struct ExeRef { idx: usize, name: [u8; 32], nlen: usize, live: bool }
+pub struct ExeRef { idx: usize, served: Option<(u32, u64)>, name: [u8; 32], nlen: usize, live: bool }
 
 impl ExeRef {
     /// The exe path string, "/memfd:<name> (deleted)".
@@ -1002,6 +1006,7 @@ impl ExeRef {
 impl Drop for ExeRef {
     fn drop(&mut self) {
         if self.live {
+            if let Some((port, fid)) = self.served { fscore::fast::close_file(port, fid); return; }
             TMP_FDREFS[self.idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
                 |n| Some(n.saturating_sub(1))).ok();
             tmp_release_ephemeral(self.idx);
@@ -1014,6 +1019,12 @@ static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
 
 /// Pin the memfd behind `fd` of `pid` (None if it is not a memfd).
 pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
+    // An anonymous file of the memfs instance: the pin is a second open-file slot of the same inode.
+    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
+        let (name, nlen) = fscore::fast::memfd_name(port, file_id as u64)?;
+        let fid = fscore::fast::dup_open(port, file_id as u64, 0, pid)?;
+        return Some(ExeRef { idx: 0, served: Some((port, fid)), name, nlen, live: true });
+    }
     let idx = tmpfile_owner_of(pid, fd)?;
     let tmp = TMP_FILES.lock();
     let vmos = TMP_VMOS.lock();
@@ -1023,7 +1034,7 @@ pub fn memfd_exe_take(pid: u32, fd: usize) -> Option<ExeRef> {
     name[..vmo.mnlen as usize].copy_from_slice(&vmo.mname[..vmo.mnlen as usize]);
     let nlen = vmo.mnlen as usize;
     TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
-    Some(ExeRef { idx, name, nlen, live: true })
+    Some(ExeRef { idx, served: None, name, nlen, live: true })
 }
 
 /// Record `r` as `tgid`'s exe memfd, releasing what it pinned before.
@@ -1043,14 +1054,17 @@ pub fn exe_pin_commit(tgid: u32, r: ExeRef) {
 /// TMP_FDREFS count, dropped by `exe_pin_gc` once it execs something else).
 pub fn exe_pin_inherit(parent: u32, child: u32) {
     let mut t = EXE_PINS.lock();
-    let (idx, name, nlen) = match t.iter().find_map(|e| match e {
-        Some((g, r)) if *g == parent => Some((r.idx, r.name, r.nlen)), _ => None }) {
+    let (idx, served, name, nlen) = match t.iter().find_map(|e| match e {
+        Some((g, r)) if *g == parent => Some((r.idx, r.served, r.name, r.nlen)), _ => None }) {
         Some(x) => x,
         None => return,
     };
     let Some(slot) = t.iter().position(|e| e.is_none()) else { return };
-    TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
-    t[slot] = Some((child, ExeRef { idx, name, nlen, live: true }));
+    let served = match served {
+        Some((port, fid)) => match fscore::fast::dup_open(port, fid, 0, parent) { Some(n) => Some((port, n)), None => return },
+        None => { TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); None }
+    };
+    t[slot] = Some((child, ExeRef { idx, served, name, nlen, live: true }));
 }
 
 /// Release pins whose tgid no longer runs a memfd image (`keep` is spared).
@@ -1074,13 +1088,19 @@ pub fn exe_pin_gc(keep: u32) {
 
 /// A fresh open of `tgid`'s pinned exe memfd (`flags` as for open).
 fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32) -> Result<VnodeKind, i32> {
-    let idx = {
+    let (idx, served) = {
         let t = EXE_PINS.lock();
-        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some(r.idx), _ => None }) {
+        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None }) {
             Some(i) => i,
             None => return Err(-2),
         }
     };
+    if let Some((port, fid)) = served {
+        return match fscore::fast::dup_open(port, fid, flags, pid) {
+            Some(n) => Ok(VnodeKind::MountedFile { port, file_id: n as _ }),
+            None => Err(-2),
+        };
+    }
     reopen_tmp_idx(pid, idx, flags)
 }
 
@@ -13318,6 +13338,9 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     }
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
+            } else if let VnodeKind::MountedFile { port, file_id } = kind {
+                let r = fscore::fast::add_seals(port, file_id as u64, arg as u32);
+                if r == 0 { ok_reply() } else { err_reply(r as i32) }
             } else { err_reply(-22) }
         }
         F_GET_SEALS => {
@@ -13329,6 +13352,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     Some(vmo) if vmo.is_memfd => val_reply(vmo.seals as u64),
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
+            } else if let VnodeKind::MountedFile { port, file_id } = kind {
+                match fscore::fast::seals(port, file_id as u64) { Some(v) => val_reply(v as u64), None => err_reply(-22) }
             } else { err_reply(-22) }
         }
         _ => ok_reply(), // silently ignore unknown fcntl

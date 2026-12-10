@@ -164,6 +164,10 @@ struct Node {
     io: Arc<RwLock<()>>,
     opens: u32,
     pins: u32,
+    /// memfd seals (F_SEAL_*); only an anonymous-file instance accepts them.
+    seals: u32,
+    /// memfd label (`/memfd:<name> (deleted)` for `/proc/self/exe`).
+    mname: Vec<u8>,
 }
 
 struct St {
@@ -177,6 +181,13 @@ struct St {
     max_ispace: u64,
 }
 
+const SEAL_SEAL: u32 = 1;
+const SEAL_SHRINK: u32 = 2;
+const SEAL_GROW: u32 = 4;
+const SEAL_WRITE: u32 = 8;
+const SEAL_FUTURE_WRITE: u32 = 0x10;
+const SEAL_KNOWN: u32 = 0x3f;
+
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
 
 impl St {
@@ -188,7 +199,7 @@ impl St {
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: 1, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0 });
+                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: Vec::new() });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
@@ -329,6 +340,8 @@ pub struct MemFs {
     st: Mutex<St>,
     port: AtomicU32,
     ro: AtomicBool,
+    /// Anonymous-file instance (memfd): its files take seals.
+    anon: AtomicBool,
     sb: Once<SbId>,
     maps: Mappings,
 }
@@ -343,7 +356,7 @@ impl MemFs {
         let mode = S_IFDIR | o.mode.unwrap_or(0o1777) as u32;
         let r = st.mk(mode, 1, uid, gid, 0);
         debug_assert_eq!(r, 1);
-        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
+        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
     }
     pub fn set_port(&self, p: u32) { self.port.store(p, Ordering::Relaxed); }
     /// A read-only mount refuses every mutation with EROFS (`ro` mount flag, remount).
@@ -390,7 +403,7 @@ impl MemFs {
     fn page_mkwrite(&self, ino: u64, pg: u64) -> bool {
         if self.ro.load(Ordering::Relaxed) { return false; }
         let mut s = self.st.lock();
-        match s.nodes.get(&ino) { Some(n) if pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
+        match s.nodes.get(&ino) { Some(n) if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
     }
     /// Pages in use (statfs, tests).
@@ -427,6 +440,7 @@ impl MemFs {
             let off = if append { old } else { off };
             if len == 0 { return Ok((0, off)); }
             let end = off.checked_add(len as u64).filter(|&e| e <= i64::MAX as u64).ok_or(EFBIG)?;
+            if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 || (n.seals & SEAL_GROW != 0 && end > old) { return Err(EPERM); }
             let (p0, p1) = (off / PG, (end - 1) / PG);
             let (newly, last) = s.charge_upto(ino.0, p0, p1);
             let Some(last) = last else { return Err(ENOSPC) };
@@ -556,6 +570,7 @@ impl InodeOps for MemFs {
                 if sa.size > i64::MAX as u64 { return Err(EFBIG); }
             }
             let old = n.attr.size;
+            if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
             let first_gone = (sa.size + PG - 1) / PG;
             if sa.mask & sa::SIZE != 0 && sa.size < old {
                 let nn = s.nodes.get_mut(&ino.0).unwrap();
@@ -949,6 +964,24 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
     mount_inner(prefix, o, uid, gid, rdonly, nodev, None)
 }
 
+/// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
+/// unnamed (`O_TMPFILE` on its root) and addressed by the descriptor alone.
+pub const ANON_PREFIX: &str = "/.leandros-sb/memfd";
+static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
+
+/// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
+pub fn anon_prefix() -> Option<&'static str> {
+    if !enabled() { return None; }
+    let mut up = ANON_UP.lock();
+    if !*up {
+        let o = MountOpts::default();
+        if mount_inner(ANON_PREFIX, &o, 0, 0, false, true, None) != 0 { return None; }
+        if let Some(m) = find_mnt(ANON_PREFIX) { m.fs.anon.store(true, Ordering::Relaxed); }
+        *up = true;
+    }
+    Some(ANON_PREFIX)
+}
+
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
@@ -1105,6 +1138,56 @@ impl fscore::fast::FastFs for MemFast {
         let ok = m.fs.page_mkwrite(ino, pgoff);
         if ok { m.serve.drop_inode(ino); } // st_blocks changed: the attr cache must refetch
         ok
+    }
+    fn wfault_around(&self, _port: u32) -> bool { true }
+    fn seals(&self, port: u32, file_id: u64) -> Option<u32> {
+        let m = mnt_by_port(port)?;
+        if !m.fs.anon.load(Ordering::Relaxed) { return None; }
+        let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return None };
+        let g = m.fs.st.lock();
+        let r = g.nodes.get(&ino).map(|n| n.seals);
+        r
+    }
+    fn add_seals(&self, port: u32, file_id: u64, bits: u32) -> isize {
+        let Some(m) = mnt_by_port(port) else { return -22 };
+        if !m.fs.anon.load(Ordering::Relaxed) { return -22; }
+        let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return -22 };
+        if bits & !SEAL_KNOWN != 0 { return -22; }
+        let io = match m.fs.io_of(Ino(ino)) { Ok(i) => i, Err(_) => return -9 };
+        let _io = io.write(); // no write or truncate in flight while the seal lands
+        let mut s = m.fs.st.lock();
+        let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
+        if n.seals & SEAL_SEAL != 0 { return -1; }
+        n.seals |= bits;
+        0
+    }
+    fn deny_map(&self, port: u32, file_id: u64, shared_write: bool) -> bool {
+        if !shared_write { return false; }
+        let Some(m) = mnt_by_port(port) else { return false };
+        let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return false };
+        let g = m.fs.st.lock();
+        let r = g.nodes.get(&ino).map_or(false, |n| n.seals & SEAL_WRITE != 0);
+        r
+    }
+    fn memfd_name(&self, port: u32, file_id: u64) -> Option<([u8; 32], usize)> {
+        let m = mnt_by_port(port)?;
+        if !m.fs.anon.load(Ordering::Relaxed) { return None; }
+        let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return None };
+        let s = m.fs.st.lock();
+        let n = s.nodes.get(&ino)?;
+        let mut b = [0u8; 32];
+        let l = n.mname.len().min(32);
+        b[..l].copy_from_slice(&n.mname[..l]);
+        Some((b, l))
+    }
+    fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
+        mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
+    }
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8]) {
+        let Some(m) = mnt_by_port(port) else { return };
+        let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
+        let mut g = m.fs.st.lock();
+        if let Some(n) = g.nodes.get_mut(&ino) { n.mname = name[..name.len().min(32)].to_vec(); }
     }
     fn pin(&self, port: u32, ino: u64) {
         if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }
