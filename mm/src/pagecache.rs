@@ -497,6 +497,30 @@ pub fn pin_run(key: u64, pgoff: u64, out: &mut [usize]) -> Run {
     Run::Hit(n)
 }
 
+/// Copy cached bytes of `key` from byte `pos` into the kernel buffer `out`, under the one cache
+/// lock (no per-page reference is taken: a pin costs a PAGE_REFS tree insert and remove per page).
+/// Stops at the first page that is not cached and up to date; returns the bytes copied. The caller
+/// moves them on to the user with no lock held.
+pub fn read_copy(key: u64, pos: u64, out: &mut [u8]) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let mut done = 0usize;
+    let mut pg = pos / PAGE_SIZE as u64;
+    let mut off = (pos % PAGE_SIZE as u64) as usize;
+    let mut touched = 0usize;
+    while done < out.len() {
+        let p = match fe.pages.get_mut(&pg) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => break };
+        p.flags |= F_REF;
+        let n = (PAGE_SIZE - off).min(out.len() - done);
+        // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
+        unsafe { core::ptr::copy_nonoverlapping((crate::phys_to_virt(p.phys) + off) as *const u8, out.as_mut_ptr().add(done), n); }
+        done += n; off = 0; pg += 1; touched += 1;
+    }
+    drop(c);
+    if touched != 0 { bump(&COUNTERS.hits, touched); }
+    done
+}
+
 /// Drop the references [`pin_run`]/[`pin_page`] took.
 pub fn unpin(frames: &[usize]) {
     for &p in frames { crate::pageref::unref_or_free(p, 0); }

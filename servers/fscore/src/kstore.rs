@@ -19,6 +19,7 @@ impl PageStore for KStore {
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
     }
     fn unpin(&self, frames: &[usize]) { pc::unpin(frames) }
+    fn read_copy(&self, key: u64, pos: u64, out: &mut [u8]) -> Option<usize> { Some(pc::read_copy(key, pos, out)) }
     fn page_ptr(&self, phys: usize) -> *mut u8 { mm::phys_to_virt(phys) as *mut u8 }
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { pc::ra_window(key, pg, req, max) }
     fn ra_window_read(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { pc::ra_window_read(key, pg, req, max) }

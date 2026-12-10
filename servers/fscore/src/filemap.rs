@@ -55,6 +55,8 @@ pub trait PageStore: Sync {
     fn set_size(&self, key: u64, size: u64);
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run;
     fn unpin(&self, frames: &[usize]);
+    /// Copy cached bytes into a kernel buffer under the store's lock, no pins (None: not supported).
+    fn read_copy(&self, _key: u64, _pos: u64, _out: &mut [u8]) -> Option<usize> { None }
     fn page_ptr(&self, phys: usize) -> *mut u8;
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize;
     /// Readahead for the read path (the fault path uses [`Store::ra_window`]).
@@ -261,6 +263,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
     Ok(n)
 }
 
+/// Bytes copied per cache-lock hold on the cached read path.
+const BOUNCE: usize = 8192;
+
 /// Read `len` bytes at `pos` of a regular file of `size` bytes into `dst` (user or kernel memory).
 /// Returns bytes read or -errno. `fault`: a mapping's page fill (must be cached, may exceed the cap).
 pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize, fault: bool) -> isize {
@@ -275,8 +280,22 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut frames = [0usize; 16];
     let mut retries = 0u32;
     let tail = |cur: u64| (cur - pos) as isize;
+    let mut bounce = core::mem::MaybeUninit::<[u8; BOUNCE]>::uninit();
     while cur < end {
         let pg = cur / PAGE;
+        // Cached bytes first: one lock, a kernel bounce buffer, no page pins.
+        let want = ((end - cur) as usize).min(BOUNCE);
+        // SAFETY: only the `got` bytes `read_copy` wrote are read back.
+        let buf = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, want) };
+        if let Some(got) = st.read_copy(key, cur, buf) {
+            if got != 0 {
+                retries = 0;
+                let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
+                if left != 0 { cur += (got - left) as u64; return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                cur += got as u64;
+                continue;
+            }
+        }
         match st.pin_run(key, pg, &mut frames) {
             Run::Hit(n) => {
                 retries = 0;
