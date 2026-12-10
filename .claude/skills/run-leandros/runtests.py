@@ -794,6 +794,7 @@ SUITES = {
     "sleepstress": ["host:sleepstresstest.py"],
     # lane ksyncsleep: ktest=ksyncsleep (IRQ-completion waits under a spin::Mutex sleep, not spin). Opt-in.
     "ksyncsleep": ["host:ksyncsleeptest.py"],
+    "ksync": ["host:ksynctest.py"],
     # Dead local LAPIC tick (lane deadtimer): the kernel stalls 15 ms inside the one-shot -> periodic
     # switch on cpu1 (x86_64; own boot via cmdline timer.dead_delay=1); the CPU's tick must survive.
     "deadtimer": ["/bin/timertest deadtick"],
