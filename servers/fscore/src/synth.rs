@@ -310,7 +310,23 @@ impl Synth {
         let p = p.ok_or(ESTALE)?;
         match p.lookup(&name) {
             Some(spec) => { let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec); } Ok(()) }
-            None => { if forget { Self::forget_dyn(&mut self.st.lock(), parent, &name, ino); } Err(ESTALE) }
+            None => {
+                let mut st = self.st.lock();
+                if forget { Self::forget_dyn(&mut st, parent, &name, ino); } else { Self::retire_dyn(&mut st, ino); }
+                Err(ESTALE)
+            }
+        }
+    }
+
+    /// A provider node vanished but stays interned (its inode number is never reused): bump the generation of it and
+    /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
+    fn retire_dyn(st: &mut St, ino: u64) {
+        let mut stack = alloc::vec![ino];
+        while let Some(i) = stack.pop() {
+            if let Some(n) = st.nodes.get_mut(&i) {
+                n.gen += 1;
+                if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
+            }
         }
     }
 
