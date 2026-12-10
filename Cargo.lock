@@ -659,6 +659,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-xfs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
+ "xfs-server",
+]
+
+[[package]]
 name = "kvm"
 version = "0.1.0"
 
@@ -981,6 +992,8 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "fscore",
+ "kmod-fs",
+ "kmod-rt",
  "mm",
  "spin",
  "vfs-server",

@@ -41,6 +41,7 @@ members = [
     "lib/kmod-rt",
     "modules/hello",
     "modules/hellofs",
+    "modules/xfs",
     "modules/kmbad-hang",
     "modules/kmbad-reload",
     "modules/kmbad-thread",

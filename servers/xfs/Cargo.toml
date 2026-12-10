@@ -9,12 +9,21 @@ edition.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+default = ["kernel"]
+# Built into the kernel: kenv.rs calls the block layer, mm and vfs directly.
+kernel = ["dep:mm", "dep:drivers", "dep:vfs-server"]
+# Built as the loadable module modules/xfs: kenv.rs calls the kapi_* file-system group (kmod-fs).
+module = ["dep:kmod-fs", "dep:kmod-rt"]
+
 [dependencies]
 # kernel crates: named by src/kenv.rs only (the module seam)
-mm         = { path = "../../mm" }
-drivers    = { path = "../../drivers" }
+mm         = { path = "../../mm", optional = true }
+drivers    = { path = "../../drivers", optional = true }
 spin       = "0.9"
-vfs-server = { path = "../vfs" }
+vfs-server = { path = "../vfs", optional = true }
+kmod-fs    = { path = "../../lib/kmod-fs", optional = true }
+kmod-rt    = { path = "../../lib/kmod-rt", optional = true }
 # module-facing subset only: no fast table, serve, filemap or kstore (the kernel owns those)
 fscore     = { path = "../fscore", default-features = false }
 xattr      = { path = "../xattr" }

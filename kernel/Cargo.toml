@@ -64,8 +64,9 @@ drv-virtio-snd = ["drivers/virtio-snd"]
 drv-bt = []
 mod-bt = ["usb/bt-module"]
 drv-hdmi-audio = ["drivers/hdmi-audio"]
-# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y. No module form yet (needs an fs-server kapi group).
+# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
 drv-xfs-fs = ["dep:xfs-server"]
+mod-xfs-fs = []
 mod-hdmi-audio = []
 
 [dependencies]
