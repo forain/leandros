@@ -75,6 +75,9 @@ pub trait DirProvider: Send + Sync {
     fn lookup(&self, name: &[u8]) -> Option<Spec>;
     /// The `idx`-th child in a stable order, or None past the end.
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)>;
+    /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
+    /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
+    fn token(&self, _name: &[u8]) -> u64 { 0 }
 }
 
 struct Kids {
@@ -93,6 +96,10 @@ struct Node {
     name: Vec<u8>,
     spec: Spec,
     gen: u32,
+    /// Provider identity token of this node (see `DirProvider::token`).
+    tok: u64,
+    /// Retired (vanished from its provider) and not seen since: its generation is already bumped.
+    dead: bool,
     /// Created by a provider: revalidated against it.
     dynamic: bool,
     kids: Option<Kids>,
@@ -139,7 +146,7 @@ impl Synth {
     pub fn with_copy(name: &'static str, copy_out: fn(*mut u8, *const u8, usize) -> usize,
                      copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
         let mut nodes = BTreeMap::new();
-        nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, dynamic: false,
+        nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
         Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in })
     }
@@ -168,7 +175,7 @@ impl Synth {
         }
         let (ino, gen) = Self::alloc(&mut st, dir, name);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
         k.by_name.insert(name.to_vec(), ino);
@@ -290,10 +297,14 @@ impl Synth {
     }
 
     /// Intern provider child `name` of `dir` with `spec`: stable inode number, spec refreshed.
-    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec) -> u64 {
+    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64) -> u64 {
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
+            let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
+            if renewed { Self::retire_dyn(st, ino); }
             if let Some(n) = st.nodes.get_mut(&ino) {
+                n.tok = tok;
+                n.dead = false;
                 let same = core::mem::discriminant(&n.spec.kind) == core::mem::discriminant(&spec.kind);
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
                 n.spec = spec;
@@ -301,7 +312,7 @@ impl Synth {
             }
         }
         let (ino, gen) = Self::alloc(st, dir, name);
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, dynamic: true,
+        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
         ino
@@ -320,7 +331,7 @@ impl Synth {
         };
         let p = p.ok_or(ESTALE)?;
         match p.lookup(&name) {
-            Some(spec) => { let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -335,7 +346,7 @@ impl Synth {
         let mut stack = alloc::vec![ino];
         while let Some(i) = stack.pop() {
             if let Some(n) = st.nodes.get_mut(&i) {
-                n.gen += 1;
+                if !n.dead { n.gen += 1; n.dead = true; }
                 if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
         }
@@ -404,7 +415,7 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec); Self::entry_of(&st, i) }
+            Some(spec) => { let tok = p.token(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok); Self::entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -452,10 +463,11 @@ impl InodeOps for Synth {
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
         let mut i = cookie.saturating_sub(DYN_COOKIE) as usize;
         while let Some((name, spec)) = p.entry(i) {
+            let tok = p.token(&name);
             let (ino, e) = {
                 let mut st = self.st.lock();
                 if st.nodes.contains_key(&dir.0) {
-                    let ino = Self::intern(&mut st, dir.0, &name, spec);
+                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok);
                     (ino, Self::entry_of(&st, ino)?)
                 } else { return Err(ESTALE); }
             };

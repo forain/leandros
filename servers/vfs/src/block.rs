@@ -1779,6 +1779,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
                 l[n as usize].plen = plen as u8;
             }
             set_size(dev, size);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
             0
         }
         LOOP_CLR_FD => {
@@ -1793,6 +1794,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             // The node stays; only the binding and the size go away.
             drop_partitions_of(dev);
             set_size(dev, 0);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
             0
         }
         // `struct loop_info64` is 232 bytes. We keep no per-loop state beyond

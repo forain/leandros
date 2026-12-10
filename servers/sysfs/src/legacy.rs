@@ -101,4 +101,12 @@ impl DirProvider for Legacy {
             want -= 1;
         }
     }
+    fn token(&self, name: &[u8]) -> u64 {
+        let Ok(n) = core::str::from_utf8(name) else { return 0 };
+        let mut p = self.path.clone();
+        if !p.ends_with('/') { p.push('/'); }
+        p.push_str(n);
+        if !block::is_sysfs_path(p.as_bytes()) { return 0; }
+        block::sysfs_node_id(p.as_bytes()).map_or(0, |(_, g)| g as u64)
+    }
 }
