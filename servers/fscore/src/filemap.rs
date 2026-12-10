@@ -79,6 +79,10 @@ pub trait PageStore: Sync {
     /// Copy `src` into the cached pages overlapping `[pos, pos+len)` and doom fills of them.
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]);
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
+    /// Copy kernel bytes into a cached page and dirty it under the store's lock, no pin (None: unsupported).
+    fn write_copy(&self, _key: u64, _pg: u64, _poff: usize, _src: &[u8]) -> Option<bool> { None }
+    /// Dirty the cached page whatever its frame (None: unsupported).
+    fn dirty_at(&self, _key: u64, _pg: u64) -> Option<bool> { None }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>);
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Write-protect mapped pages before the data is copied (per file, no fs lock held).
@@ -452,6 +456,16 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let upto = size.max(cur + n as u64);
         if upto > size { st.set_size(key, upto); size = upto; }
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
+        // A cached page: bounce the user bytes, then copy + dirty under one lock hold (no pin).
+        // Pages wholly past the old end are new: they go straight to the fill.
+        if !(poff == 0 && pg * PAGE >= old_size) {
+            let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
+            let bp = bounce.as_mut_ptr() as *mut u8;
+            if st.copy_from(bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
+                let b = unsafe { core::slice::from_raw_parts(bp as *const u8, n) };
+                if st.write_copy(key, pg, poff, b) == Some(true) { cur += n as u64; continue; }
+            }
+        }
         let mut attempts = 0u32;
         let mut prefilled: Option<usize> = None;
         let copied = loop {
@@ -463,6 +477,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                 Run::Miss => {
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
+                        Ok(c) if c == n && st.dirty_at(key, pg) == Some(true) => break Ok(c),
                         Ok(c) => { prefilled = Some(c); continue; }
                         Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { st.wait(); continue; }
                         Err(FillErr::NoRoom) => { balance_dirty(fm, Some(key)); st.wait(); if attempts > 8 { break Err(ENOMEM); } continue; }

@@ -111,7 +111,7 @@ pub fn parse_opts(data: &str) -> R<MountOpts> {
 // ── in-memory state ─────────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Dir { names: BTreeMap<Vec<u8>, (u64, u64)>, order: BTreeMap<u64, Vec<u8>>, next_seq: u64 }
+struct Dir { names: BTreeMap<Vec<u8>, (u64, u64)>, order: BTreeMap<u64, (Vec<u8>, u64)>, next_seq: u64 }
 
 /// Charged page numbers as disjoint inclusive extents (`start -> end`), `n` pages in all.
 #[derive(Default)]
@@ -225,7 +225,7 @@ impl St {
         let seq = d.next_seq;
         d.next_seq += 1;
         d.names.insert(name.to_vec(), (seq, ino));
-        d.order.insert(seq, name.to_vec());
+        d.order.insert(seq, (name.to_vec(), ino));
         self.ispace += DENT_COST + name.len() as u64;
     }
     fn del(&mut self, dir: u64, name: &[u8]) -> Option<u64> {
@@ -609,11 +609,16 @@ impl InodeOps for MemFs {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let s = self.st.lock();
         let d = s.dir(dir)?;
-        for (seq, name) in d.order.range(cookie..) {
-            let (_, ino) = d.names[name];
-            let e = s.entry(ino);
-            let kind = DirKind::from_mode(e.attr.mode);
-            if !sink.push(name, Ino(ino), kind, seq + 1, if plus { Some(e) } else { None }) { break; }
+        for (seq, (name, ino)) in d.order.range(cookie..) {
+            let ino = *ino;
+            if plus {
+                let e = s.entry(ino);
+                let kind = DirKind::from_mode(e.attr.mode);
+                if !sink.push(name, Ino(ino), kind, seq + 1, Some(e)) { break; }
+            } else {
+                let mode = s.nodes.get(&ino).map_or(0, |n| n.attr.mode);
+                if !sink.push(name, Ino(ino), DirKind::from_mode(mode), seq + 1, None) { break; }
+            }
         }
         Ok(())
     }

@@ -711,6 +711,41 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     true
 }
 
+/// Write the kernel bytes `src` at offset `poff` of the cached, up-to-date page (`key`, `pgoff`) and
+/// mark it dirty, all under the one cache lock (no pin). False: the page is not cached (or not up to
+/// date): take the slow path.
+pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
+    if poff + src.len() > PAGE_SIZE { return false; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
+    // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (crate::phys_to_virt(p.phys) + poff) as *mut u8, src.len()); }
+    p.seq = p.seq.wrapping_add(1);
+    p.flags |= F_REF;
+    if p.flags & F_DIRTY == 0 {
+        p.flags |= F_DIRTY;
+        fe.ndirty += 1;
+        DIRTY.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Mark the cached page (`key`, `pgoff`) dirty whatever frame it is (a page just filled with the
+/// caller's bytes). False: not cached.
+pub fn dirty_at(key: u64, pgoff: u64) -> bool {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
+    p.seq = p.seq.wrapping_add(1);
+    if p.flags & F_DIRTY == 0 {
+        p.flags |= F_DIRTY;
+        fe.ndirty += 1;
+        DIRTY.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
 /// PTEs write-protected by write-back before it copied a mapped page
 /// (`sched::wrprotect_cache_all`), for /proc/pcache `mkclean_ptes`.
 pub static MKCLEAN_PTES: AtomicUsize = AtomicUsize::new(0);

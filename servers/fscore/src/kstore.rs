@@ -64,6 +64,8 @@ impl PageStore for KStore {
         pc::wt_done(pos, src.len(), &pins);
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::mark_dirty(key, pg, phys) }
+    fn write_copy(&self, key: u64, pg: u64, poff: usize, src: &[u8]) -> Option<bool> { Some(pc::write_copy(key, pg, poff, src)) }
+    fn dirty_at(&self, key: u64, pg: u64) -> Option<bool> { Some(pc::dirty_at(key, pg)) }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut v: Vec<pc::DirtyPage> = Vec::new();
         pc::take_dirty(lo, hi, mapped, max, &mut v);
