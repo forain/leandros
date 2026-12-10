@@ -3724,6 +3724,26 @@ pub fn fsids_of(pid: Pid) -> (u32, u32) {
     RUN_QUEUE.lock().find_pid(pid).map(|t| (t.fsuid, t.fsgid)).unwrap_or((0, 0))
 }
 
+/// Everything a permission gate needs about a task's credentials, read under
+/// ONE run-queue hold (was four to six separate acquisitions per path call).
+#[derive(Clone, Copy)]
+pub struct CredSnap {
+    pub fsuid: u32, pub fsgid: u32, pub ruid: u32, pub rgid: u32, pub euid: u32,
+    pub ngroups: u8, pub groups: [u32; task::NGROUPS_MAX],
+    pub userns: ns::NsId, pub caps: [u64; 6],
+}
+
+/// [`CredSnap`] of `pid`; `None` for an unknown pid (the boot-time mount path).
+pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
+    let rq = RUN_QUEUE.lock();
+    let t = rq.find_pid(pid)?;
+    Some(CredSnap {
+        fsuid: t.fsuid, fsgid: t.fsgid, ruid: t.uid, rgid: t.gid, euid: t.euid,
+        ngroups: (t.ngroups as usize).min(task::NGROUPS_MAX) as u8,
+        groups: t.groups, userns: t.userns.id(), caps: t.caps,
+    })
+}
+
 /// setsid(2): make the calling process the leader of a new session and of a
 /// new process group, both numbered by its process id (tgid, also when a
 /// non-main thread calls it), with no controlling terminal (a terminal is

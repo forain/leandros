@@ -17658,10 +17658,15 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
 /// exactly as before.
 pub fn cred_of(pid: u32) -> xattr::Cred {
     if let Some(c) = ovl::cred_override(pid) { return c; }
-    let (fsuid, fsgid) = sched::fsids_of(pid);
-    let mut c = xattr::Cred::new(fsuid, fsgid);
-    c.ngroups = sched::groups_of(pid, &mut c.groups) as u8;
-    cred_with_ns(c, pid, false)
+    match sched::cred_snap_of(pid) {
+        Some(s) => {
+            let mut c = xattr::Cred::new(s.fsuid, s.fsgid);
+            c.groups = s.groups;
+            c.ngroups = s.ngroups;
+            cred_with_snap(c, &s, false)
+        }
+        None => xattr::Cred::new(0, 0),
+    }
 }
 
 /// Effective uid 0 in the INITIAL user namespace: the "host root only" gates
@@ -17672,24 +17677,17 @@ fn host_root_of(pid: u32) -> bool {
 }
 
 /// Attach the caller's user-namespace view and effective capabilities to
-/// `c`. Namespace 0 (every task today without a userns) keeps the identity
-/// view, so `host_root` is exactly the old `euid == 0`. `real` = the
-/// `access(2)` flavour: the capabilities follow the REAL uid (Linux
-/// `access_override_creds`): effective if real == effective uid, else the
-/// permitted set when the real uid is the namespace root, else none.
-fn cred_with_ns(c: xattr::Cred, pid: u32, real: bool) -> xattr::Cred {
-    let ns = sched::ns::userns_of(pid);
-    // Unknown pid (boot-time mount path): keep the kernel-private `Cred::new`.
-    if ns == 0 && sched::caps::caps_of(pid).is_none() { return c; }
+/// `c` from an already-read snapshot (no run-queue access). `real` = the
+/// `access(2)` flavour: capabilities follow the REAL uid (Linux
+/// `access_override_creds`).
+fn cred_with_snap(c: xattr::Cred, s: &sched::CredSnap, real: bool) -> xattr::Cred {
+    let ns = s.userns;
     let v = if ns == 0 { xattr::IdView::HOST } else {
         let sv = sched::ns::view_of_ns(ns);
         xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
     };
-    let caps = match sched::caps::caps_of(pid) {
-        Some(cs) if !real || sched::euid_of(pid) == c.euid => cs[0],
-        Some(cs) if sched::ns::root_k(ns) == Some(c.euid) => cs[1],
-        _ => 0,
-    };
+    let caps = if !real || s.euid == c.euid { s.caps[0] }
+        else if sched::ns::root_k(ns) == Some(c.euid) { s.caps[1] } else { 0 };
     c.with_ns(v, caps)
 }
 
@@ -17699,9 +17697,15 @@ fn cred_with_ns(c: xattr::Cred, pid: u32, real: bool) -> xattr::Cred {
 /// check what its invoker — not itself — is allowed to do. Same supplementary
 /// group list either way: this kernel has no setuid-triggered group swap.
 pub fn real_cred_of(pid: u32) -> xattr::Cred {
-    let mut c = xattr::Cred::new(sched::ruid_of(pid), sched::rgid_of(pid));
-    c.ngroups = sched::groups_of(pid, &mut c.groups) as u8;
-    cred_with_ns(c, pid, true)
+    match sched::cred_snap_of(pid) {
+        Some(s) => {
+            let mut c = xattr::Cred::new(s.ruid, s.rgid);
+            c.groups = s.groups;
+            c.ngroups = s.ngroups;
+            cred_with_snap(c, &s, true)
+        }
+        None => xattr::Cred::new(0, 0),
+    }
 }
 
 /// Stamp all three timestamps with "now" — a freshly created entry.
