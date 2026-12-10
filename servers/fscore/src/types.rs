@@ -213,6 +213,9 @@ pub struct FsTypeFlags(pub u32);
 impl FsTypeFlags {
     pub const REQUIRES_DEV: u32 = 1;
     pub const USERNS_MOUNT: u32 = 2;
+    /// Module file systems: only read-only mounts, behind the block-layer write fence.
+    pub const RDONLY_ONLY: u32 = 1 << 8;
+    pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
 /// Mount-time configuration: parsed params plus a log readable from the fsopen fd.

@@ -72,6 +72,7 @@ mod-hdmi-audio = []
 mm         = { path = "../mm" }
 kmod-abi   = { path = "../lib/kmod-abi" }
 kmod-elf   = { path = "../lib/kmod-elf" }
+kmod-fs    = { path = "../lib/kmod-fs" }
 sched      = { path = "../sched" }
 elf        = { path = "../elf" }
 ipc        = { path = "../ipc" }

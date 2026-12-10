@@ -105,6 +105,10 @@ impl RegKind {
     pub const GPUHOOK: RegKind = RegKind(22);
     /// A GPU bring-up thread is running (`kapi_nv_bringup`, handle 1): `rmmod` is refused with EBUSY meanwhile.
     pub const BRINGUP: RegKind = RegKind(23);
+    /// A file-system type (`kapi_fs_register`); the handle is the type's id. Busy while a superblock, mount or lookup of it is live.
+    pub const FSTYPE: RegKind = RegKind(24);
+    /// A claimed block device (reserved for the claim/fence group of a writable file-system module).
+    pub const BDEV: RegKind = RegKind(25);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).

@@ -10227,6 +10227,21 @@ pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
 /// the read-only-device rule, and name the mount point. Err = the errno to return.
+/// The mount point as a `&'static str` (the common ones are not leaked).
+fn mount_point_static(target_str: &str) -> &'static str {
+    match target_str {
+        "/mnt" => "/mnt",
+        "/mnt/" => "/mnt",
+        "/data" => "/data",
+        "/home" => "/home",
+        "/var" => "/var",
+        _ => {
+            let s = alloc::string::String::from(target_str);
+            alloc::boxed::Box::leak(s.into_boxed_str())
+        }
+    }
+}
+
 fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
@@ -10289,17 +10304,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
         return Err(-30); // EROFS
     }
 
-    let mount_point: &'static str = match target_str {
-        "/mnt" => "/mnt",
-        "/mnt/" => "/mnt",
-        "/data" => "/data",
-        "/home" => "/home",
-        "/var" => "/var",
-        _ => {
-            let s = alloc::string::String::from(target_str);
-            alloc::boxed::Box::leak(s.into_boxed_str())
-        }
-    };
+    let mount_point = mount_point_static(target_str);
 
     // The mount's port belongs to the kernel (pid 0), not to the caller: a
     // port dies with its owner (`ipc::port::release_by_owner`), and the
@@ -10327,6 +10332,40 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     }
 }
 const MS_NOSUID_BIT: usize = 2;
+
+/// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
+/// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
+/// (under the module gate) and serve it through the generic Serve mount.
+pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
+    fn any_dev(_: usize) -> bool { true }
+    let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
+    let Some(fst) = ty.def().module.clone() else { return -22 };
+    let fl = fst.flags();
+    let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    let (dev, read_only, mount_point) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+        match blk_mount_args(c, any_dev) { Ok((d, ro, mp)) => (Some(d), ro, mp), Err(e) => return e }
+    } else {
+        (None, c.flags & 1 != 0, mount_point_static(c.target_str))
+    };
+    let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
+    if ro_only && !read_only { return -30; } // EROFS
+    let mut ctx = fscore::FsContext::new(c.fstype);
+    ctx.source = Some(alloc::string::String::from(c.source));
+    ctx.rdonly = read_only;
+    ctx.ro_req = if read_only { Some(true) } else { None };
+    ctx.dev = dev;
+    for opt in core::str::from_utf8(&data).unwrap_or("").split(',').filter(|o| !o.is_empty()) {
+        match opt.split_once('=') {
+            Some((k, v)) => ctx.params.push((alloc::string::String::from(k), Some(alloc::string::String::from(v)))),
+            None => ctx.params.push((alloc::string::String::from(opt), None)),
+        }
+    }
+    match crate::fstype::serve_mount(&ty, dev, mount_point, read_only, ro_only,
+                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
+        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Err(e) => e as isize,
+    }
+}
 
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };

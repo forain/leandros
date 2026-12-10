@@ -46,6 +46,8 @@ pub struct FsTypeDef {
     pub umount: Option<UmountFn>,
     pub remount: Option<RemountFn>,
     pub reconf: Option<ReconfFn>,
+    /// A loadable module's type: `mount_module` builds the superblock through it.
+    pub module: Option<Arc<dyn fscore::FsType>>,
 }
 
 struct Slot {
@@ -85,6 +87,11 @@ pub fn unregister(name: &str) -> Result<(), isize> {
     if g[i].pins.load(Ordering::Acquire) != 0 { return Err(-16); }
     g.remove(i);
     Ok(())
+}
+
+/// True while a lookup or a mounted volume holds the type (a module type must not unload then).
+pub fn is_pinned(name: &str) -> bool {
+    TYPES.lock().iter().find(|s| s.def.name == name).map_or(false, |s| s.pins.load(Ordering::Acquire) != 0)
 }
 
 /// Look a type up by name (`fuse.<subtype>` is the `fuse` type) and pin it.
@@ -130,7 +137,7 @@ fn entry(name: &str) -> &'static fscore::mountapi::TypeEntry {
 }
 
 fn def(name: &'static str, flags: u32, mount: Option<MountFn>, umount: Option<UmountFn>, remount: Option<RemountFn>) -> FsTypeDef {
-    FsTypeDef { name, flags, entry: entry(name), mount, umount, remount, reconf: None }
+    FsTypeDef { name, flags, entry: entry(name), mount, umount, remount, reconf: None, module: None }
 }
 
 /// Register the built-in types. Called once at boot, before the first mount.

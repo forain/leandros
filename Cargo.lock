@@ -262,6 +262,7 @@ dependencies = [
  "ipc",
  "kmod-abi",
  "kmod-elf",
+ "kmod-fs",
  "kvm",
  "leandros-lib",
  "limine",
