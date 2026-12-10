@@ -124,3 +124,18 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   POSIX shm on /dev/shm, wl_shm pools, dma-buf heap exports and the `/tmp/.proc_N` snapshot files. Each is addressed by a pool
   slot index (VMO identity, fd refcounts, in-flight tables sized `MAX_TMP_FILES`) throughout `servers/vfs/src/lib.rs`
   (~20k lines); moving them needs a VMO-style anonymous-file API in memfs first.
+
+## Lane memfs2b (2026-12-09): farm fixes
+
+* The first farm run (x86) failed podsmoke, flatpak and (flaky, not reproduced on three later runs) nstest procsysnet. Two
+  `fscore::serve` bugs caused podsmoke and flatpak, both visible only now that every tmpfs mount is a memfs on a hidden root:
+  `parent_walk` walked the parent of the volume's own root (outside the prefix, so ENOENT) for `mkdir`/`mknod`/`rmdir`/rename of
+  a mount point; bubblewrap re-mkdirs its tmpfs mount points. It is now EEXIST when creating and EBUSY otherwise (Linux).
+  `open(O_PATH)` of a device node, FIFO, socket or symlink was ENXIO/ELOOP; crun opens the nodes it just made that way. O_PATH now
+  opens any inode kind without a permission check. mnttest: `tfs_mkdir_root_eexist`, `tfs_rmdir_root_ebusy`, `tfs_opath_devnode`.
+* Farm result after the fixes (suites memfs mnt flatpak podsmoke ns vfs ovl idmap memfd): x86_64 10 suites 0 bad; aarch64 10 suites, 1 bad: vfstest `fsctx_kstage_gone` (reproduced locally; passes with `tmpfs.memfs=0`; the test stacks 150 fsmount tmpfs at one path and on aarch64 its umount is syscall 166 = umask, so all instances stay live). Unresolved.
+* Anonymous-file API / memfd / shm / built-in /tmp,/run: not started (see TODO.md). The design constraint found: seals
+  (F_ADD_SEALS enforcement in write_at, setattr size and the mmap path), fcntl routing from the VFS to a served file, memfd exe
+  pins, dma-buf/drm users of pool slots and the `/memfd:<name> (deleted)` naming all hang off pool slot indices; the first step is
+  a `Node::seals` + `memfs_server::{seals_get,seals_add}` and an unmounted instance behind `O_TMPFILE`, with the VFS fcntl and
+  `memfd_exe_take` taking the served-file branch.
