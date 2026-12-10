@@ -192,6 +192,11 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // backend crosses the boundary as this vtable — the same shape the DRM
     // dmabuf hook uses. Registered here because this crate is the one place
     // that already depends on both.
+    // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
+    {
+        let r = sysfs_server::mount(cfg!(feature = "rpi5"));
+        if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
+    }
     if let Some(n) = crate::boot_cmdline().and_then(|c| c.split_ascii_whitespace()
         .find_map(|t| t.strip_prefix("sched.check=")?.parse::<u64>().ok())) {
         sched::set_percpu_check_ticks(n);

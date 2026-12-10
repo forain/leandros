@@ -1,0 +1,86 @@
+# synth: synthetic-tree filesystem and sysfs on it (lane kernfs, 2026-12-09)
+
+`fscore::synth` (`servers/fscore/src/synth.rs`, host-tested in `servers/fscore/tests/synth.rs`) is the shared base for
+filesystems whose content is generated, not stored (Linux kernfs). `servers/sysfs` is its first user; procfs (lane 17)
+reuses it unchanged, so nothing sysfs-specific is in `synth`.
+
+## synth
+* **Nodes**: `Kind::Dir(Option<DirProvider>)`, `Attr{show, store, size}`, `Link(Fixed | Dyn)`, `Bin(bytes)`. A `Spec` adds
+  permission bits and uid/gid; `chmod`/`chown` are stored per node (udev rules).
+* **Static tree**: `Synth::add / add_path / remove / remove_path / set_provider / notify`. Inode numbers are a
+  never-reused counter; children are `BTreeMap<name, ino>` plus an insertion-order map, so lookup is O(log n) and the
+  readdir cookie is the creation sequence (stable across removals). `nlink = 2 + subdirectories`.
+* **Providers** (`DirProvider::{lookup(name), entry(idx)}`): children owned by a registry (input devices, block devices,
+  DRM connectors). Lookup is the provider's own O(1); every provider child is interned by `(dir, name)` so its inode
+  number is stable while it exists. Provider entries are revalidated on `getattr/open/readlink/iget` (ESTALE once the
+  provider no longer has the name) and carry a 1 s entry/attr TTL (static nodes: forever), negative lookups 1 s.
+  readdir lists the static children first (cookie < 2^40), then the provider's by index (cookie 2^40 + idx + 1).
+* **Reads**: seq-file semantics. `show` runs when a handle reads at offset 0 (or its first read); later offsets are cut
+  from that handle's snapshot, so a value changing between two `read(2)` calls never tears. Nothing regenerates a tree
+  per read. Attributes report size 4096 (Linux), `Bin` the exact length, links the target length. Open files are
+  `DIRECT_IO` (never page-cached). `read_user` (pread path) takes a fresh snapshot.
+* **Writes**: `store(data, cx)`, only on attributes that have one (open for write is EACCES otherwise); other mutations are
+  EPERM (`create/link/unlink/rename`). `setattr(SIZE)` is ignored (O_TRUNC redirects work, as in Linux kernfs). A write longer
+  than 4096 is cut to 4096 (the count returned is what was taken). The sysfs `store`s require the initial userns and
+  CAP_DAC_OVERRIDE (`uevent_helper`, legacy class attributes), not just uid 0.
+* **poll/notify**: `notify(ino)` bumps the node version; a handle that has read an older version polls
+  `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 or a store re-arms it. NOT wired to `VFS_POLL`: fscore's serve does
+  not answer `VFS_POLL` for synth nodes, so a poll() on a sysfs fd is not woken by `notify` (open item below).
+* **Copying** to/from the caller goes through two function pointers (`Synth::with_copy`); the kernel passes the faulting-safe
+  `sched::uaccess::copy_raw` (returns bytes NOT copied), host tests use memcpy.
+
+## sysfs
+* `sysfs_server::mount(rpi5)` registers a `Synth` at `/sys` at boot (`kernel/src/init.rs`; `sysfs.synth=0` on the kernel
+  command line leaves /sys to an older image). It is a normal fscore mount (`fscore::serve::Serve`), so permissions,
+  symlink walking, st_dev, mountinfo (`sysfs`), mount-namespace aliases (`mount -t sysfs`) and `open_by_handle_at` use the
+  generic paths.
+* `tree::build` is what `scripts/mkfs-f2fs-populated.py` used to stage on the disk image (now deleted; only the `/sys` mount
+  point stays): `bus/{pci,platform}`, `class/*`, `dev/{char,block}`, the DRM device under `devices/pci0000:00/<slot>` (or
+  `devices/platform/axi/2000000.v3d` on rpi5) with `vendor/device/class/config/uevent/...`, real symlinks
+  `class/drm/<node>`, `dev/char/226:N` -> `../../devices/.../drm/<node>`, `<node>/device -> ../..`, `<node>/subsystem`,
+  `<dev>/subsystem`, `<dev>/driver -> .../bus/pci/drivers/virtio-pci`, `bus/pci/devices/<slot>`, `/sys/block -> class/block`.
+* The five hook-backed synthesisers stay in `servers/vfs` (block, power/backlight/rtc/leds + cpu + ACPI tables
+  (`sysclass`), input, DRM connectors, V4L2); `servers/sysfs/src/legacy.rs` adapts all of them at once to a
+  `DirProvider` through `sysclass::{link,dir,attr,dirent,write}` / `block::sysfs_*`, attached at `class/{block,drm,input,
+  power_supply,backlight}`, `dev/{char,block}`, `devices/system/cpu`, `firmware/acpi/tables` and the DRM card directory
+  (the static children are skipped in the listing). Their link/dir/attr answers become real symlinks, directories and
+  attributes (video-writable backlight attrs 0664 gid 44, ACPI tables 0400).
+
+## Registry events (push, no polling)
+`servers/vfs/src/sysfs_ev.rs`: `emit(areas)` (lock-free, any context) ORs an area bit (`BLOCK INPUT DRM V4L CLASS CPU ACPI MODULE`)
+and bumps the uevent sequence number. Emitters: block (`sync_disks` finding new disks, `retire_removed`), evdev `hp_broadcast`
+(input add/remove, DRM `change`), v4l2 `sysfs_add`, `sysclass::set_sysclass_ops/set_acpi_tables`, attribute writes through
+`legacy.rs` (backlight), the kmod registry (add / state / remove). `servers/sysfs/src/lib.rs::apply_events()` runs before every
+fscore request in process context: it `take()`s the bits and calls `Synth::refresh(root)` on the registry roots of each area
+(`AREAS`) and bumps the mount's dcache epoch (`Serve::bump_ns_gen`), so unplugged nodes answer ENOENT and plugged ones appear at
+once. Provider-made nodes are revalidated; only this explicit event forgets a vanished node (a failed provider lookup in a
+request, e.g. from a chrooted caller, answers ESTALE/ENOENT to that caller without dropping a node others can see), and every
+revalidated node is `notify`'d unconditionally (no before/after `show()` snapshots). Nothing walks a registry on a timer; the 1 s entry TTL only bounds how long the
+kernel-side dentry cache may keep a name between two requests. `/sys/kernel/uevent_seqnum` is the bus sequence number.
+
+## The path intercepts are gone
+`/sys` is answered only by the synth mount (plus `/sys/fs/cgroup`, a separate cgroup2 mount): the VFS no longer has `sysclass`/`block`
+/`sysdrm`/DRM-identity branches for open/stat/getdents/readlink/statfs/handles (`servers/vfs/src/lib.rs`). The GPU backend's PCI
+identity (`drm_sysfs_attr`) is read by the device attributes of the tree (`tree.rs::pci_attr`, plus `BackendAttrs` for names only a
+backend has). `fscore::serve::Serve::canon` records the symlink-resolved path in open files (`/proc/self/fd` of a directory opened
+through a link, `card0-HDMI-A-1`), set for sysfs. Registered at `class/{rtc,leds,video4linux,media}`, `power`, `devices/cpu` too.
+
+## /sys/kernel, /sys/module
+`servers/sysfs/src/kern.rs`: `/sys/module/<name>/{initstate,coresize,refcnt,taint,parameters/,holders/}` for every module in the kmod
+registry (names from `arch_kmod_report`; no module parameters exist yet, so `parameters/` is empty), `/sys/kernel/uevent_seqnum`,
+`/sys/kernel/security/` (empty directory, the mount point). `/sys/fs/cgroup` stays the cgroup2 mount point.
+
+## Tests
+Suite `systree`: tree checks, `mnttest sysfsmount` (`mount -t sysfs none DIR` in the root namespace, a new mount namespace and a
+uid-1000 user+mount+net namespace, mounted twice, with an alarm so a hang fails), `mnttest sysfshotplug` (uinput device appears in
+and leaves `/sys/class/input`, `uevent_seqnum` moves). `usbunplug` also checks that the unplugged disk leaves `/sys/class/block` and
+returns on re-plug. The `mount -t sysfs` hang of the first lane could not be reproduced on either arch after merging main (the
+regression test stays); the fix `mnttest mountinfo_*` (nested `strtok`) and the cgroup2 mountinfo parent (was literal 1, now the /sys
+mount) are from this lane.
+
+## Not done (open)
+* `/sys/fs/f2fs/<dev>/` attributes (needs a per-mount hook in the f2fs server), `/sys/kernel/mm/transparent_hugepage` (no consumer).
+* Poll: `VFS_POLL` is not wired for synth nodes (no per-node wake key, no waker from `emit`/`notify`), so `POLLPRI|POLLERR`
+  from `Synth::poll` is only seen by a direct caller; TODO (lane kernfs3 left it: needs a serve VFS_POLL handler plus a kernel
+  wake key per node).
+* Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.

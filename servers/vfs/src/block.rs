@@ -439,6 +439,7 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
         }
         i += 1;
     }
+    if i != KNOWN_DISKS.load(Ordering::Acquire) { crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
     KNOWN_DISKS.store(i, Ordering::Release);
 }
 
@@ -470,6 +471,7 @@ fn synced_inner() -> spin::MutexGuard<'static, [BDev; MAX_BDEV]> {
         if gen != SEEN_REMOVED_GEN.load(core::sync::atomic::Ordering::Acquire) {
             SEEN_REMOVED_GEN.store(gen, core::sync::atomic::Ordering::Release);
             retire_removed(&mut b, o);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
         }
         if (o.disk_count)() > KNOWN_DISKS.load(core::sync::atomic::Ordering::Acquire) {
             sync_disks(&mut b);
@@ -1777,6 +1779,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
                 l[n as usize].plen = plen as u8;
             }
             set_size(dev, size);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
             0
         }
         LOOP_CLR_FD => {
@@ -1791,6 +1794,7 @@ fn loop_ioctl(pid: u32, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
             // The node stays; only the binding and the size go away.
             drop_partitions_of(dev);
             set_size(dev, 0);
+            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
             0
         }
         // `struct loop_info64` is 232 bytes. We keep no per-loop state beyond

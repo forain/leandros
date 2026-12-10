@@ -135,6 +135,8 @@ pub struct Serve {
     noperm: bool,
     /// `nodev` mount: device nodes cannot be opened (EACCES).
     pub nodev: core::sync::atomic::AtomicBool,
+    /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
+    pub canon: core::sync::atomic::AtomicBool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
@@ -199,7 +201,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
@@ -349,7 +351,14 @@ impl Serve {
     }
 
     /// `walk`; `chain` receives the inode chain from the volume root to the result (inclusive).
-    pub fn walk_ch(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>) -> Result<Node, Wr> {
+    pub fn walk_ch(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>) -> Result<Node, Wr> {
+        self.walk_inner(host, rel, full, follow, c, cx, chain, None)
+    }
+
+    /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
+                      mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
         let mut comps: VecDeque<Vec<u8>> = rel.split(|&b| b == b'/').map(|s| s.to_vec()).collect();
@@ -378,10 +387,10 @@ impl Serve {
                 if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
                 if jrel.is_some() {
                     // Jailed in this volume: never above the jail root (stays there like Linux).
-                    if stack.len() > 1 + jdepth { stack.pop(); }
+                    if stack.len() > 1 + jdepth { stack.pop(); names.pop(); }
                     continue;
                 }
-                if stack.len() > 1 { stack.pop(); continue; }
+                if stack.len() > 1 { stack.pop(); names.pop(); continue; }
                 if self.pfx() == "/" { continue; }
                 // `..` above the volume root: the VFS continues in the parent mount.
                 let mut to = dirname(self.pfx()).to_vec();
@@ -409,6 +418,7 @@ impl Serve {
                     if let Some(j) = &jrel {
                         // Re-anchor at the jail root, inside this volume: no redirect.
                         stack.truncate(1);
+                        names.clear();
                         for s in t.split(|&b| b == b'/').rev() { comps.push_front(s.to_vec()); }
                         for s in j.iter().rev() { comps.push_front(s.clone()); }
                         continue;
@@ -426,11 +436,14 @@ impl Serve {
             if last {
                 if trailing && !node.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
                 if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); ch.push(node.ino); }
+                if let Some(cn) = canon.as_mut() { cn.clear(); for n in names.iter().chain(core::iter::once(&cp)) { cn.push(b'/'); cn.extend_from_slice(n); } }
                 return Ok(node);
             }
             if !node.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
             stack.push(node);
+            names.push(cp);
         }
+        if let Some(cn) = canon.as_mut() { cn.clear(); for n in names.iter() { cn.push(b'/'); cn.extend_from_slice(n); } if cn.is_empty() { cn.push(b'/'); } }
         if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); }
         Ok(stack.pop().unwrap())
     }
@@ -686,7 +699,11 @@ impl Serve {
         let acc = flags & O_ACCMODE;
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-        let node = match self.walk(host, rel(self.pfx(), full), full, follow, c, cx) {
+        let mut canon_path: Vec<u8> = Vec::new();
+        let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
+        let walked = if want_canon { self.walk_inner(host, rel(self.pfx(), full), full, follow, c, cx, None, Some(&mut canon_path)) }
+                     else { self.walk(host, rel(self.pfx(), full), full, follow, c, cx) };
+        let node = match walked {
             Ok(n) => n,
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 => {
                 // O_CREAT through a dangling symlink creates its target.
@@ -770,7 +787,12 @@ impl Serve {
                 if let Err(e) = r { self.fs.release(Ino(node.ino), fh); return er(e); }
             }
         }
-        let f = OFile { ino: node.ino, dir, pos: 0, path: full.to_vec(), fh, flags };
+        let opath = if want_canon && !canon_path.is_empty() {
+            let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+            if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(&canon_path); }
+            p
+        } else { full.to_vec() };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags };
         match self.add_file(f) {
             Some(slot) => reply(slot as i64),
             None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }

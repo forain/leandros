@@ -105,8 +105,8 @@ static void ns0_invariants(void) {
 struct mi { int id, parent, maj, min; char root[256], mp[256], opts[128], fs[64], src[256], sopts[128], opt[8][32]; int nopt; };
 /* libmount-style parse: 6 fixed fields, optional fields up to a lone "-", then fstype source superopts. */
 static int parse_mi(char *line, struct mi *m) {
-    char *f[24]; int n = 0;
-    for (char *t = strtok(line, " "); t && n < 24; t = strtok(NULL, " ")) f[n++] = t;
+    char *f[24], *sp; int n = 0;
+    for (char *t = strtok_r(line, " ", &sp); t && n < 24; t = strtok_r(NULL, " ", &sp)) f[n++] = t;
     if (n < 10) return -1;
     if (sscanf(f[2], "%d:%d", &m->maj, &m->min) != 2) return -1;
     m->id = atoi(f[0]); m->parent = atoi(f[1]);
@@ -124,7 +124,8 @@ static int read_mi(const char *path) {
     static char buf[16384];
     if (slurp(path, buf, sizeof buf) <= 0) return -1;
     int n = 0;
-    for (char *l = strtok(buf, "\n"); l && n < 64; l = strtok(NULL, "\n")) {
+    char *lp;
+    for (char *l = strtok_r(buf, "\n", &lp); l && n < 64; l = strtok_r(NULL, "\n", &lp)) {
         char tmp[1024]; snprintf(tmp, sizeof tmp, "%s", l);
         if (parse_mi(tmp, &MI[n]) != 0) return -1;
         n++;
@@ -153,7 +154,7 @@ static void mountinfo_tests(void) {
     for (int i = 0; i < n; i++) {
         int pf = 0;
         for (int j = 0; j < n; j++) { if (j != i && MI[j].id == MI[i].id) uniq = 0; if (MI[j].id == MI[i].parent) pf = 1; }
-        if (!pf) parents = 0;
+        if (!pf) { parents = 0; printf("  mi: id=%d parent=%d mp=%s fs=%s has no parent entry\n", MI[i].id, MI[i].parent, MI[i].mp, MI[i].fs); }
     }
     report("mountinfo_ids_unique", uniq);
     report("mountinfo_parents_exist", parents);
@@ -4996,9 +4997,140 @@ static void nsrun_suite(void) {
     unlink("/run/nsrun_f"); unlink("/tmp/nsrun_z"); unlink("/tmp/nsrun_d/f"); rmdir("/tmp/nsrun_d");
 }
 
+/* `mount -t sysfs none DIR` (lane kernfs): a fresh sysfs mount of the synthetic /sys tree must not hang and
+ * must read like /sys, in the root namespace, in a new mount namespace and in a podman-like uid-1000
+ * user+mount+net namespace (EPERM there is Linux's mnt_already_visible answer; only a hang or a bad tree fails). */
+static int sysfsmount_read(const char *d) {
+    char p[160], b[256]; struct stat st; DIR *dir; int n = 0;
+    if (!(dir = opendir(d))) return 20;
+    while (readdir(dir)) n++;
+    closedir(dir);
+    if (n < 5) return 21;
+    snprintf(p, sizeof p, "%s/class/drm/card0/uevent", d);
+    if (stat("/sys/class/drm/card0/uevent", &st) == 0) {
+        int fd = open(p, O_RDONLY); ssize_t r;
+        if (fd < 0) return 22;
+        r = read(fd, b, sizeof b); close(fd);
+        if (r < 8 || strncmp(b, "MAJOR=", 6) != 0) return 23;
+    }
+    snprintf(p, sizeof p, "%s/block", d);
+    if (lstat(p, &st) != 0 || !S_ISLNK(st.st_mode)) return 24;
+    snprintf(p, sizeof p, "%s/bus", d);
+    if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) return 25;
+    return 0;
+}
+static int sysfsmount_case(int m) {
+    char d[64]; int r;
+    alarm(30);
+    if (m == 1) { if (unshare(CLONE_NEWNS) != 0) return 91; mount_(NULL, "/", NULL, (1UL << 15) | MS_SLAVE_ | M_REC); }
+    if (m == 2) {
+        char s[96];
+        if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 90;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET) != 0) return 91;
+        wr("/proc/self/setgroups", "deny"); wr("/proc/self/uid_map", "1000 1000 1"); wr("/proc/self/gid_map", "1000 1000 1");
+        mount_(NULL, "/", NULL, (1UL << 15) | MS_SLAVE_ | M_REC);
+        snprintf(d, sizeof d, "/tmp/sfm%d", m); mkdir(d, 0755);
+        if (mountd_("tmpfs", d, "tmpfs", 6, "mode=0755") != 0) return 92;
+        snprintf(s, sizeof s, "%s/sys", d); mkdir(s, 0755);
+        if (mountd_("sysfs", s, "sysfs", 15, NULL) != 0) { printf("  sfm: m=2 mount errno=%d\n", errno); return errno == EPERM ? 0 : 93; }
+        r = sysfsmount_read(s);
+        if (r) return r;
+        return umount(s) == 0 ? 0 : 94;
+    }
+    snprintf(d, sizeof d, "/tmp/sfm%d", m); mkdir(d, 0755);
+    if (mountd_("none", d, "sysfs", 0, NULL) != 0) { printf("  sfm: m=%d mount errno=%d\n", m, errno); return 93; }
+    r = sysfsmount_read(d);
+    if (r) return r;
+    if (umount(d) != 0) return 94;
+    if (mountd_("none", d, "sysfs", 0, NULL) != 0) return 95;
+    if (umount(d) != 0) return 96;
+    return 0;
+}
+static int sysfs_nocap_case(int arg) {
+    (void)arg;
+    struct { unsigned v; int pid; } hdr = { 0x20080522, 0 };
+    unsigned data[6] = {0};
+    if (syscall(SYS_capset, &hdr, data) != 0) return 2;
+    int fd = open("/sys/kernel/uevent_helper", O_WRONLY);
+    if (fd < 0) return 0;
+    int r = write(fd, "x\n", 2);
+    close(fd);
+    return r < 0 ? 0 : 1;
+}
+static int sysfs_mntcount_case(int arg) {
+    (void)arg;
+    if (arg == 1 && unshare(CLONE_NEWNS) != 0) return 2;
+    int n = read_mi("/proc/self/mountinfo"), c = 0;
+    for (int i = 0; i < n; i++) if (!strcmp(MI[i].mp, "/sys")) c++;
+    return c == 1 ? 0 : 1;
+}
+static void sysfsfix_tests(void) {
+    int fd = open("/sys/kernel/uevent_helper", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    report("sysfs_trunc_open", fd >= 0);
+    report("sysfs_trunc_write", fd >= 0 && write(fd, "hello\n", 6) == 6);
+    if (fd >= 0) close(fd);
+    char b[32] = {0}; int rf = open("/sys/kernel/uevent_helper", O_RDONLY);
+    report("sysfs_trunc_readback", rf >= 0 && read(rf, b, sizeof b - 1) > 0 && !strncmp(b, "hello", 5));
+    if (rf >= 0) close(rf);
+    fd = open("/sys/kernel/uevent_helper", O_WRONLY | O_TRUNC); if (fd >= 0) { if (write(fd, "\n", 1) < 0) {} close(fd); }
+    report("sysfs_write_needs_cap_dac_override", nn_in_child(sysfs_nocap_case, 0) == 1);
+    report("sysfs_mount_once_init", nn_in_child(sysfs_mntcount_case, 0) == 1);
+    report("sysfs_mount_once_newns", nn_in_child(sysfs_mntcount_case, 1) == 1);
+}
+static void sysfsmount_suite(void) {
+    sysfsfix_tests();
+    report("sysfsmount_root", nn_in_child(sysfsmount_case, 0));
+    report("sysfsmount_newns", nn_in_child(sysfsmount_case, 1));
+    report("sysfsmount_userns_netns", nn_in_child(sysfsmount_case, 2));
+}
+
+/* Hotplug in /sys (lane kernfs): a uinput device added and destroyed shows up in and leaves /sys/class/input and
+ * /sys/dev/char, and moves /sys/kernel/uevent_seqnum, without anything walking the registry on a timer. */
+static int sysfs_count_dir(const char *d) {
+    DIR *dir = opendir(d); int n = 0;
+    if (!dir) return -1;
+    while (readdir(dir)) n++;
+    closedir(dir);
+    return n;
+}
+static long sysfs_seq(void) {
+    char b[32] = {0}; int fd = open("/sys/kernel/uevent_seqnum", O_RDONLY);
+    if (fd < 0) return -1;
+    if (read(fd, b, sizeof b - 1) < 0) {}
+    close(fd);
+    return atol(b);
+}
+static void sysfshotplug_suite(void) {
+    struct { unsigned short bus, vendor, product, version; char name[80]; unsigned ff; } su;
+    int ufd = open("/dev/uinput", O_RDWR), i, n0, n1, n2 = -1;
+    long s0, s1;
+    if (ufd < 0) { printf("sysfshotplug: SKIP (no /dev/uinput)\n"); return; }
+    memset(&su, 0, sizeof su); su.bus = 5; su.vendor = 0x1234; su.product = 0x5678; su.version = 1; strcpy(su.name, "sysfs hotplug probe");
+    n0 = sysfs_count_dir("/sys/class/input"); s0 = sysfs_seq();
+    report("sysfshotplug_setup", ioctl(ufd, 0x40045564, 1) == 0 && ioctl(ufd, 0x40045565, 0x130) == 0 && ioctl(ufd, 0x405c5503, &su) == 0
+           && ioctl(ufd, 0x5501) == 0);
+    for (i = 0; i < 20; i++) { n1 = sysfs_count_dir("/sys/class/input"); if (n1 > n0) break; usleep(100000); }
+    s1 = sysfs_seq();
+    if (n1 <= n0) printf("  hp: n0=%d n1=%d n2=%d s0=%ld s1=%ld\n", n0, n1, n2, s0, s1);
+    report("sysfshotplug_add_listed", n1 > n0);
+    char nn[300] = ""; struct stat hst;
+    { DIR *d = opendir("/sys/class/input"); struct dirent *e; int best = -1;
+      while (d && (e = readdir(d))) { int k; if (sscanf(e->d_name, "event%d", &k) == 1 && k > best) { best = k; snprintf(nn, sizeof nn, "/sys/class/input/%s", e->d_name); } }
+      if (d) closedir(d); }
+    report("sysfshotplug_stat_after_plug", nn[0] && stat(nn, &hst) == 0 && stat(nn, &hst) == 0);
+    report("sysfshotplug_seqnum_moves", s0 >= 0 && s1 > s0);
+    ioctl(ufd, 0x5502); close(ufd);
+    /* Straight after the unplug (no wait): the dcache must not serve the vanished node as ESTALE. */
+    report("sysfshotplug_stat_after_unplug", nn[0] && stat(nn, &hst) != 0 && errno == ENOENT);
+    for (i = 0; i < 20; i++) { n2 = sysfs_count_dir("/sys/class/input"); if (n2 == n0) break; usleep(100000); }
+    report("sysfshotplug_remove_unlisted", n2 == n0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfshotplug")) { sysfshotplug_suite(); return fails ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "sysfsmount")) { sysfsmount_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfsbind")) { sysfsbind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "filebind")) { filebind_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }

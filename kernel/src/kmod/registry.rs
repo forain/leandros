@@ -36,6 +36,7 @@ pub fn add(name: [u8; 32], base: usize, size: usize, exit: usize, unloadable: bo
     if id == 0 || id == u16::MAX { return None; }
     let id = KmodId(id);
     e.push(ModInfo { id, name, base, size, state: State::Coming, regs: 0, exit, unloadable });
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::MODULE);
     Some(id)
 }
 
@@ -76,11 +77,13 @@ pub fn ungated_left(id: KmodId) -> usize {
 pub fn name_exists(name: &[u8; 32]) -> bool { ENTRIES.lock().iter().any(|m| name_eq(&m.name, name)) }
 
 pub fn set_state(id: KmodId, s: State) {
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::MODULE);
     if let Some(m) = ENTRIES.lock().iter_mut().find(|m| m.id == id) { m.state = s; }
 }
 
 /// Drop an entry and its (empty) registration set.
 pub fn remove(id: KmodId) {
+    vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::MODULE);
     ENTRIES.lock().retain(|m| m.id != id);
     REGS.lock().retain(|r| r.0 != id);
 }

@@ -43,6 +43,7 @@ static OPS: AtomicUsize = AtomicUsize::new(0);
 /// Register the table (last registration wins).
 pub fn set_sysclass_ops(ops: &'static Ops) {
     OPS.store(ops as *const Ops as usize, Ordering::Release);
+    crate::sysfs_ev::emit(crate::sysfs_ev::CLASS | crate::sysfs_ev::CPU);
 }
 
 fn ops() -> Option<&'static Ops> {
@@ -229,6 +230,7 @@ pub fn is_overlay_dev(dev: u16) -> bool { dev >= SC_BASE && dev < 0xFFFE }
 
 pub fn set_acpi_tables(f: TableFn) {
     TABLES.store(f as usize, Ordering::Release);
+    crate::sysfs_ev::emit(crate::sysfs_ev::ACPI);
 }
 
 fn tables() -> Option<TableFn> {
