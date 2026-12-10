@@ -33,6 +33,9 @@ pub trait SuperOps {
     /// Inode release; FUSE FORGET batching.
     fn evict(&self, _ino: Ino, _nlookup: u64) {}
     fn drop_caches(&self, _level: u32) {}
+    /// `echo 2 > /proc/sys/vm/drop_caches`: forget the filesystem's own private metadata / block caches
+    /// (the page cache and the generic dentry/inode caches are the kernel's). Default: nothing.
+    fn drop_block_caches(&self) {}
     fn shutdown(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them

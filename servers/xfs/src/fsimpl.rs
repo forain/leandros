@@ -31,7 +31,7 @@ fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     let d = &ip.d;
     let rdev = if matches!(d.mode & S_IFMT, 0o020000 | 0o060000) {
         let (ma, mi) = ip.rdev(&m.fs.sb);
-        vfs_server::makedev(ma, mi)
+        kenv::makedev(ma, mi)
     } else { 0 };
     Attr {
         mode: d.mode as u32, nlink: d.nlink, uid: d.uid, gid: d.gid, rdev, size: d.size,
@@ -72,7 +72,7 @@ impl fscore::SuperOps for XfsFs {
     fn info(&self) -> FsInfo {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
-            features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO),
+            features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
             wpolicy: WritePolicy::Through, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
@@ -87,6 +87,7 @@ impl fscore::SuperOps for XfsFs {
         })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn drop_block_caches(&self) { self.m.fs.dev().drop_cache(); }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
@@ -176,12 +177,6 @@ impl fscore::InodeOps for XfsFs {
 
 impl fscore::FileOps for XfsFs {
     fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> { Ok(()) }
-    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        let m = self.mount()?;
-        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
-        let r = pc_read(&m, &ip, off, dst, len);
-        if r < 0 { Err(Errno(-(r as i32))) } else { Ok(r as usize) }
-    }
 }
 
 impl fscore::AddressSpaceOps for XfsFs {

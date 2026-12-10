@@ -7969,11 +7969,9 @@ fn gen_leandros_timer() -> Option<VnodeKind> {
 const PROC_TIMER_W: &[u8] = b"/tmp/.leandros_timer";
 
 /// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache, 2 the f2fs block
-/// cache and the xfs metadata cache (the servers apply it on their next request), 3 both. Write-only
+/// cache (applied on its next request) and every Serve filesystem's private metadata cache (xfs), 3 both. Write-only
 /// in effect (reads give 0); CAP_SYS_ADMIN in the initial user namespace like Linux's root-only knob.
 const PROC_DROPC_W: &[u8] = b"/tmp/.proc_drop_caches";
-/// Bumped by every drop_caches write with bit 2 set; each xfs mount compares it with the one it saw.
-pub static XFS_DROP_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Clean page-cache pages dropped by the last drop_caches write (diagnostics, `/proc/pcache` neighbours).
 pub static DROPC_LAST_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn gen_dropcaches() -> Option<VnodeKind> {
@@ -7992,7 +7990,7 @@ fn do_drop_caches(v: u32) {
     }
     if v & 2 != 0 {
         F2FS_DROP_CLEAN.store(true, core::sync::atomic::Ordering::Relaxed);
-        XFS_DROP_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        fscore::serve::drop_block_caches();
     }
 }
 

@@ -17,19 +17,16 @@
 #![no_std]
 
 extern crate alloc;
-extern crate mm;
 
 mod fsimpl;
+mod kenv;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use drivers::blkdev;
-use ipc::{port, Message};
 use spin::Mutex;
-use vfs_server::*;
 use xfs_core::attr::{ATTR_INCOMPLETE, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE};
 use xfs_core::read::{BlockDev, Fs, Inode};
 use xfs_core::{Error, Result};
@@ -130,8 +127,6 @@ pub struct RoBlk {
     overlay: BTreeMap<u64, Box<[u8; 512]>>,
     hits: AtomicU64,
     misses: AtomicU64,
-    /// `vfs_server::XFS_DROP_GEN` value this cache has applied (drop_caches bit 2).
-    drop_seen: AtomicU64,
 }
 
 impl RoBlk {
@@ -143,12 +138,11 @@ impl RoBlk {
             cache: Mutex::new(BlockCache { tags: alloc::vec![u64::MAX; slots], data: alloc::vec![0u8; slots * BLOCK] }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-            drop_seen: AtomicU64::new(vfs_server::XFS_DROP_GEN.load(Ordering::Relaxed)),
         }
     }
 
     fn raw(&self, byte: u64, buf: &mut [u8]) -> Result<()> {
-        if blkdev::raw_read(self.dev, byte, buf) { Ok(()) } else { Err(Error::Io) }
+        if kenv::blk_read(self.dev, byte, buf) { Ok(()) } else { Err(Error::Io) }
     }
 
     /// `raw` with the replayed sectors laid over the device bytes.
@@ -163,12 +157,13 @@ impl RoBlk {
         Ok(())
     }
 
+    /// Forget every cached metadata block (drop_caches).
+    fn drop_cache(&self) { for t in self.cache.lock().tags.iter_mut() { *t = u64::MAX; } }
+
     /// One 4 KiB block through the cache, copied to `out`.
     fn block(&self, blk: u64, in_off: usize, out: &mut [u8]) -> Result<()> {
         {
-            let mut c = self.cache.lock();
-            let gen = vfs_server::XFS_DROP_GEN.load(Ordering::Relaxed);
-            if self.drop_seen.swap(gen, Ordering::Relaxed) != gen { for t in c.tags.iter_mut() { *t = u64::MAX; } }
+            let c = self.cache.lock();
             let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
             if c.tags[slot] == blk {
                 out.copy_from_slice(&c.data[slot * BLOCK + in_off..slot * BLOCK + in_off + out.len()]);
@@ -214,30 +209,20 @@ impl xfs_log::BlockDev for RoBlk {
 /// One mounted volume: the parsed superblock/log state plus the page-cache context. Owned by the
 /// `XfsFs` the generic serve-mount (kernel `fstype::serve_mount`) holds; dropped with it.
 pub(crate) struct XMount {
-    port: u32,
-    dev: usize,
     fs: Fs<RoBlk>,
-    /// Superblock id, cached once bound (the filemap key needs it on every read).
-    sb: spin::Once<fscore::SbId>,
-    /// Read-only: no `Mapping` ever records an error, but the filemap context wants one.
-    maps: fscore::filemap::Mappings,
 }
 
 impl XMount {
     fn iget(&self, ino: u64) -> core::result::Result<Inode, i32> { self.fs.iget(ino).map_err(errno_of) }
-
-    /// Shared (superblock, inode) page-cache key; None (inode or superblock id too large, or the
-    /// mount not bound yet): the read bypasses the cache.
-    fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of_port(self.port, ino) }
 }
 
 impl Drop for XMount {
     fn drop(&mut self) {
-        dbg("[XFS] unmounted, write fence down (block cache hits ");
-        dbg_dec(self.fs.dev().hits.load(Ordering::Relaxed));
-        dbg(" misses ");
-        dbg_dec(self.fs.dev().misses.load(Ordering::Relaxed));
-        dbg(")\n");
+        kenv::log("[XFS] unmounted, write fence down (block cache hits ");
+        kenv::log_dec(self.fs.dev().hits.load(Ordering::Relaxed));
+        kenv::log(" misses ");
+        kenv::log_dec(self.fs.dev().misses.load(Ordering::Relaxed));
+        kenv::log(")\n");
     }
 }
 
@@ -250,111 +235,67 @@ fn errno_of(e: Error) -> i32 {
     }
 }
 
-fn dbg(s: &str) { for b in s.bytes() { unsafe { arch_serial_putc(b); } } }
-fn dbg_dec(mut v: u64) {
-    let mut b = [0u8; 20];
-    let mut i = b.len();
-    if v == 0 { i -= 1; b[i] = b'0'; }
-    while v > 0 { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; }
-    for &c in &b[i..] { unsafe { arch_serial_putc(c); } }
-}
-extern "C" { fn arch_serial_putc(c: u8); }
-
 /// Does block device `dev_idx` hold an XFS volume (superblock magic)?
-pub fn probe(dev_idx: usize) -> bool { blkdev::has_xfs(dev_idx) }
+pub fn probe(dev_idx: usize) -> bool { kenv::blk_has_xfs(dev_idx) }
 
 /// The `xfs` file-system type: open the read-only volume on block device `dev_idx` and return it
 /// as an `fscore` filesystem; the generic serve-mount (kernel `fstype`) does the port, the
-/// `Serve`, the write fence, the mount-table entry and the fast path. `port` is the mount's port
-/// (the page-cache key needs it). `read_only` is the caller's `MS_RDONLY`: without it the mount
+/// `Serve`, the write fence, the mount-table entry and the fast path (and the page cache: `FsFeatures::PCREAD`).
+/// `read_only` is the caller's `MS_RDONLY`: without it the mount
 /// is refused (EROFS) unless `knobs.mountro`. Err = negative errno.
-pub fn get_tree(dev_idx: usize, port: u32, read_only: bool, knobs: Knobs) -> core::result::Result<Arc<dyn fscore::Fs>, i32> {
+pub fn get_tree(dev_idx: usize, read_only: bool, knobs: Knobs) -> core::result::Result<Arc<dyn fscore::Fs>, i32> {
     if !read_only && !knobs.mountro { return Err(EROFS); }
     let fs = match Fs::open(RoBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new())) {
         Ok(f) => f,
-        Err(e) => { dbg("[XFS] mount refused: superblock/feature gate\n"); return Err(errno_of(e)); }
+        Err(e) => { kenv::log("[XFS] mount refused: superblock/feature gate\n"); return Err(errno_of(e)); }
     };
     if fs.sb.blocksize as usize != BLOCK {
-        dbg("[XFS] mount refused: block size is not 4096\n");
+        kenv::log("[XFS] mount refused: block size is not 4096\n");
         return Err(EINVAL);
     }
     let dirty = match xfs_log::Log::new(fs.dev(), &fs.sb).and_then(|l| l.locate()) {
         Ok(loc) => !loc.is_clean(),
-        Err(_) => { dbg("[XFS] mount refused: the log cannot be read\n"); return Err(EIO); }
+        Err(_) => { kenv::log("[XFS] mount refused: the log cannot be read\n"); return Err(EIO); }
     };
     let fs = if dirty && !knobs.norecovery {
         if knobs.refuse_dirty {
-            dbg("[XFS] mount refused: the log is not clean (xfs.dirty=refuse)\n");
+            kenv::log("[XFS] mount refused: the log is not clean (xfs.dirty=refuse)\n");
             return Err(EUCLEAN);
         }
         // Pre-scan, pass 1 and pass 2 into memory. Nothing is written: the log is read through the
         // read-only device and the result lives in the overlay of the final block device handle.
-        let lim = xfs_log::Limits::for_free_memory(mm::buddy::free_pages().saturating_mul(4096));
+        let lim = xfs_log::Limits::for_free_memory(kenv::free_bytes());
         let rec = match xfs_log::recover_with(fs.dev(), &fs.sb, &lim) {
             Ok(r) => r,
-            Err(_) => { dbg("[XFS] mount refused: the dirty log cannot be replayed (unknown item or damage)\n"); return Err(EUCLEAN); }
+            Err(_) => { kenv::log("[XFS] mount refused: the dirty log cannot be replayed (unknown item or damage)\n"); return Err(EUCLEAN); }
         };
         // Intents whose effect a tree walk would see (bmap, attr, exchange-range) are finished by
         // a writable mount only: refuse them rather than show a half-done operation.
         if rec.pending.iter().any(|p| matches!(p.ty, xfs_log::LI_BUI | xfs_log::LI_ATTRI | xfs_log::LI_XMI)) {
-            dbg("[XFS] mount refused: the log holds unfinished bmap/attr/exchange intents (boot Linux to recover it)\n");
+            kenv::log("[XFS] mount refused: the log holds unfinished bmap/attr/exchange intents (boot Linux to recover it)\n");
             return Err(EUCLEAN);
         }
-        dbg("[XFS] dirty log replayed in memory: ");
-        dbg_dec(rec.stats.transactions as u64);
-        dbg(" transactions, ");
-        dbg_dec(rec.sectors.len() as u64);
-        dbg(" sectors in the overlay, ");
-        dbg_dec(rec.pending.len() as u64);
-        dbg(" metadata-only intents left, device untouched\n");
+        kenv::log("[XFS] dirty log replayed in memory: ");
+        kenv::log_dec(rec.stats.transactions as u64);
+        kenv::log(" transactions, ");
+        kenv::log_dec(rec.sectors.len() as u64);
+        kenv::log(" sectors in the overlay, ");
+        kenv::log_dec(rec.pending.len() as u64);
+        kenv::log(" metadata-only intents left, device untouched\n");
         // The superblock itself may be in the overlay: gate and read it again through it.
         match Fs::open(RoBlk::new(dev_idx, knobs.cache_mb, rec.sectors)) {
             Ok(f) => f,
-            Err(e) => { dbg("[XFS] mount refused: superblock/feature gate after replay\n"); return Err(errno_of(e)); }
+            Err(e) => { kenv::log("[XFS] mount refused: superblock/feature gate after replay\n"); return Err(errno_of(e)); }
         }
     } else {
-        if dirty { dbg("[XFS] dirty log: reading the on-disk state as it lies (norecovery)\n"); }
+        if dirty { kenv::log("[XFS] dirty log: reading the on-disk state as it lies (norecovery)\n"); }
         fs
     };
-    let m = Arc::new(XMount { port, dev: dev_idx, fs, sb: spin::Once::new(), maps: fscore::filemap::Mappings::new() });
-    dbg("[XFS] mounted read-only, ");
-    dbg_dec(m.fs.sb.agcount as u64);
-    dbg(" AGs, write fence up\n");
+    let m = Arc::new(XMount { fs });
+    kenv::log("[XFS] mounted read-only, ");
+    kenv::log_dec(m.fs.sb.agcount as u64);
+    kenv::log(" AGs, write fence up\n");
     Ok(Arc::new(fsimpl::XfsFs::new(&m)))
-}
-
-// ── Page cache read path: fscore::filemap over the kernel page cache ───────────────────────────
-
-/// The filemap's view of one inode of a mount: fills come straight from the extent reader.
-struct XfsAs<'a> { m: &'a XMount, ip: &'a Inode }
-
-impl fscore::AddressSpaceOps for XfsAs<'_> {
-    fn read_run(&self, _ino: fscore::Ino, off: u64, buf: &mut [u8]) -> fscore::R<usize> {
-        self.m.fs.read_file(self.ip, off, buf).map_err(|e| fscore::Errno(-errno_of(e)))
-    }
-}
-
-/// Read `len` bytes at `pos` of regular file `ip` into `dst` (user or kernel memory) through
-/// `fscore::filemap` (hit path, readahead window, uncached fallback, short-read semantics).
-fn pc_read(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize) -> isize { pc_read_ex(m, ip, pos, dst, len, false) }
-
-/// [`pc_read`]; `direct` (O_DIRECT, lane odirect): alignment EINVAL as Linux, no page-cache fill. The
-/// filesystem is read-only so there is no dirty cache to flush and nothing to invalidate; holes read
-/// as zeros and the read stops at EOF.
-fn pc_read_ex(m: &XMount, ip: &Inode, pos: u64, dst: *mut u8, len: usize, direct: bool) -> isize {
-    if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(er) = fscore::dio::check_align(pos, len as u64, dst as u64) { return -(er.0 as isize); } }
-    if len == 0 || pos >= ip.d.size { return 0; }
-    let ino = fscore::Ino(ip.ino);
-    let aops = XfsAs { m, ip };
-    // An unbound mount id makes the key unrepresentable: the read goes uncached.
-    let sb = m.sb.get().copied().or_else(|| { let s = fscore::fast::sb_bound(m.port)?; m.sb.call_once(|| s); Some(s) })
-        .unwrap_or(fscore::SbId(u32::MAX));
-    let fm = fscore::filemap::Fm { store: &fscore::kstore::KSTORE, aops: &aops, maps: &m.maps, sb,
-                                   policy: fscore::WritePolicy::Through };
-    if direct || !ip.d.is_reg() {
-        return fscore::filemap::read_uncached_pub(&fm, ino, ip.d.size, pos, dst, len);
-    }
-    fscore::filemap::read(&fm, ino, ip.d.size, pos, dst, len)
 }
 
 fn xattr_full_name(flags: u8, name: &[u8]) -> Option<Vec<u8>> {

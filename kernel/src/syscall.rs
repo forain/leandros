@@ -10321,7 +10321,7 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     // The mount's port belongs to the kernel (pid 0), not to the caller: a port dies with its
     // owner, and the caller is usually a short-lived `mount` process.
     match crate::fstype::serve_mount(&ty, Some(dev_idx), mount_point, true, true,
-                                     |port| xfs_server::get_tree(dev_idx, port, read_only, knobs)) {
+                                     |_port| xfs_server::get_tree(dev_idx, read_only, knobs)) {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
         Err(e) => e as isize,
     }

@@ -16,6 +16,13 @@ if grep -HnE 'write_block|write_blocks|raw_write|write_sectors|try_write|raw_flu
   ck "servers/xfs names no block write path" bad
 else ck "servers/xfs names no block write path" ok; fi
 
+# 1b. The kernel seam: only servers/xfs/src/kenv.rs names a kernel crate, and the block layer is reached through
+#     its blk_read/blk_has_xfs alone (lane fscoresplit: the same sources build as a module over a kmod-kapi kenv).
+leak=$(grep -HnE '(drivers|vfs_server|mm|sched|ipc)::' servers/xfs/src/*.rs | grep -v 'servers/xfs/src/kenv.rs' | grep -vE '^\S+:[0-9]+:\s*(//|///|//!)' || true)
+if [[ -z $leak ]] && ! grep -E 'blkdev::' servers/xfs/src/kenv.rs | grep -vE 'blkdev::(raw_read|has_xfs)\(' | grep -vE '^\s*//' | grep -q .; then
+  ck "servers/xfs reaches the kernel only through kenv (blkdev::raw_read, has_xfs)" ok
+else ck "servers/xfs reaches the kernel only through kenv (blkdev::raw_read, has_xfs)" bad; fi
+
 for f in lib/xfs-core/src/read.rs lib/xfs-log/src/lib.rs; do
   n=$(awk '/pub trait BlockDev/{t=1} t&&/fn /{c++} t&&/^}/{print c; exit}' "$f")
   [[ ${n:-0} == 1 ]] && ck "$f BlockDev has one method (read)" ok || ck "$f BlockDev has one method (read)" bad

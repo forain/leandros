@@ -162,6 +162,10 @@ impl FsFeatures {
     pub const BIGINO: u32 = 1 << 11;
     /// The filesystem decides access itself (FUSE without `default_permissions`): fscore skips mode-bit checks.
     pub const NOPERM: u32 = 1 << 12;
+    /// Regular-file data is read by the kernel's generic page-cache path (`fscore::filemap` over
+    /// `AddressSpaceOps::read_run`, the shared page store, readahead); the filesystem need not implement
+    /// `FileOps::read_user`. Read-through policy only (`WritePolicy::Through`): xfs.
+    pub const PCREAD: u32 = 1 << 13;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 

@@ -89,3 +89,38 @@ and fuseblk are parameter-only) is EINVAL as before.
   "is this block device mounted" checks in init.
 - `/proc/filesystems` is generated from the registry in Linux format (`nodev\t<name>` / `\t<name>`;
   parameter-only types are hidden). tmpfs, fuse, xfs, f2fs, proc, sysfs, devtmpfs, devpts, mqueue, cgroup2.
+
+## fscore split and the xfs kenv seam (lane fscoresplit)
+
+Preparation for file systems as loadable modules (orch/designs/fskmod.md); everything is still built in (`=y`)
+and behaves the same.
+
+- **`kernel` feature of `fscore`.** Everything stateful lives behind it: the fast-path table
+  (`fast::{bind,attach,detach,pread,...}`, now `fast/table.rs`), `serve` (the per-port registry, per-mount
+  handlers, dcache/icache), `registry`, `filemap`, `memstore`, `kstore` (`kstore` implies `kernel`) and the ipc
+  `legacy` hook. `--no-default-features` is the module-facing subset: `types`, `errno`, `traits`, `proto`, `open`,
+  `acl`, `dio`, `range`, `mountapi`, `testfs`, and the pure parts of `fast` (the `FastFs` trait and the page-cache
+  key arithmetic). It builds and its host tests run (`cargo test -p fscore --no-default-features --target
+  x86_64-unknown-linux-gnu`); the filemap and serve tests need the default feature (`required-features`).
+- **Plain data across the boundary.** `Cx` is `repr(C)` with the groups inline (`groups[32]` + `ngroups`,
+  `set_groups`/`groups()`), 160 bytes, no allocation per request. `Attr`, `SetAttr`, `Entry`, `StatFs`,
+  `DirtyPage`, `QIds`, `DQuot` are `repr(C)`; the id newtypes are `repr(transparent)`. Const assertions pin the
+  sizes. (`Attr.gen` moved next to `blksize` so the struct has no implicit padding.)
+- **One generic fast path.** Every Serve-based file system is served by the kernel's `ServeFast`
+  (`kernel/src/fstype.rs`); a module never installs its own `FastFs` (an installed backend that lives in module
+  text is a use-after-unload hazard). memfs, fuse and f2fs keep their built-in `FastFs`.
+- **Kernel-generic page-cache read.** A type that sets `FsFeatures::PCREAD` does not implement `read_user`:
+  `Serve::read_at` runs `fscore::filemap` over the shared page store with the file system's own
+  `AddressSpaceOps::read_run` as the fill (hit path, readahead, uncached fallback for non-regular inodes; the
+  size and file type come from `getattr`). The per-inode error state (`Mappings`) and the superblock id live in
+  the `Serve`. xfs uses it, so its crate no longer names `filemap`, `kstore` or the page-cache keys.
+- **`drop_caches`.** `echo 2 > /proc/sys/vm/drop_caches` calls `fscore::serve::drop_block_caches()`, which calls
+  `SuperOps::drop_block_caches` on every mounted Serve file system (xfs clears its metadata block cache at
+  once; it was a global generation counter each mount polled).
+- **xfs kenv seam.** `servers/xfs/src/kenv.rs` is the only file of the crate that names a kernel crate:
+  `blk_read`, `blk_has_xfs`, `free_bytes`, `makedev`, `log`, `log_dec`. `lib.rs`/`fsimpl.rs` use
+  `kenv` + `fscore` + `xfs-core`/`xfs-log` only, so a later lane builds the same sources as `=m` over a
+  `kmod-kapi` implementation of those six functions. `tests/xfs/fence-test.sh` checks both the absence of any
+  block write path and that nothing but `kenv.rs` reaches a kernel crate.
+- **Not done here (lane kfsabi).** Interned type/fs names (`FsInfo::name` and the registry still hold
+  `&'static str`), the C-ABI tables and `ModFs`.
