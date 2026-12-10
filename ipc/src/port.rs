@@ -435,6 +435,15 @@ pub fn send(port: Port, msg: Message) -> Result<(), SendError> {
     }
 }
 
+/// Call the direct handler of `port` on the caller's thread and return its reply: one
+/// PORT_TABLE hold (to read the handler), no reply-port enqueue/dequeue (`send` + `recv_as`
+/// took the table twice more). `None` when the port has no direct handler (a real IPC queue
+/// port) or does not exist: the caller then takes the queued path.
+pub fn call_direct(port: Port, msg: &Message, caller_pid: u32) -> Option<Message> {
+    let handler = PORT_TABLE.lock().entry(port)?.handler?;
+    Some(handler(msg, caller_pid, port))
+}
+
 /// Register a direct handler function for an IPC port.
 ///
 /// User code may not send to the port (`sys_send`/`sys_call` return EPERM)

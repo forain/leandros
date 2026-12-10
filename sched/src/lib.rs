@@ -3217,8 +3217,14 @@ pub fn current_root(buf: *mut u8, max_len: usize) -> isize {
 
 /// [`root_arc_of`] for the calling task.
 pub fn current_root_arc() -> Option<alloc::sync::Arc<[u8]>> {
+    // No task was ever chrooted since boot: no run-queue hold (a root is only ever created by
+    // `set_root`; clone copies one and `rebase_fs_paths` maps an existing one).
+    if !ANY_ROOT.load(Ordering::Acquire) { return None; }
     root_arc_of(current_pid())
 }
+
+/// Sticky: set by the first `set_root` with a real root, never cleared.
+static ANY_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Rewrite the root and cwd of every task in mount namespace `mntns` through
 /// `map` (an absolute-path to absolute-path function), as pivot_root requires.
@@ -3281,6 +3287,7 @@ pub fn set_root(path: &[u8]) -> bool {
         if path.len() <= 1 { None } else { Some(alloc::sync::Arc::from(path)) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
         for_fs_group(&mut rq, pid, |t| old.push(core::mem::replace(&mut t.root, new.clone())))
@@ -3722,6 +3729,26 @@ pub fn fsgid_of(pid: Pid) -> u32 {
 /// Both filesystem ids of `pid` under one lock.
 pub fn fsids_of(pid: Pid) -> (u32, u32) {
     RUN_QUEUE.lock().find_pid(pid).map(|t| (t.fsuid, t.fsgid)).unwrap_or((0, 0))
+}
+
+/// Everything a permission gate needs about a task's credentials, read under
+/// ONE run-queue hold (was four to six separate acquisitions per path call).
+#[derive(Clone, Copy)]
+pub struct CredSnap {
+    pub fsuid: u32, pub fsgid: u32, pub ruid: u32, pub rgid: u32, pub euid: u32,
+    pub ngroups: u8, pub groups: [u32; task::NGROUPS_MAX],
+    pub userns: ns::NsId, pub caps: [u64; 6],
+}
+
+/// [`CredSnap`] of `pid`; `None` for an unknown pid (the boot-time mount path).
+pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
+    let rq = RUN_QUEUE.lock();
+    let t = rq.find_pid(pid)?;
+    Some(CredSnap {
+        fsuid: t.fsuid, fsgid: t.fsgid, ruid: t.uid, rgid: t.gid, euid: t.euid,
+        ngroups: (t.ngroups as usize).min(task::NGROUPS_MAX) as u8,
+        groups: t.groups, userns: t.userns.id(), caps: t.caps,
+    })
 }
 
 /// setsid(2): make the calling process the leader of a new session and of a
@@ -6409,6 +6436,12 @@ static CUR_SYSCALL: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(Atom
 /// Syscall number `cpu` is servicing (`NO_SYSCALL` outside one). For lockwatch.
 pub fn syscall_on_cpu(cpu: usize) -> u32 { CUR_SYSCALL[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 /// PID running on `cpu` (0 = idle / in scheduler). For lockwatch.
+/// True when task `pid` is currently running on a CPU other than the caller's.
+pub(crate) fn pid_running_elsewhere(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    let me = unsafe { cpu_id() } as usize;
+    (0..MAX_CPUS).any(|c| c != me && CURRENT_PID[c].load(Ordering::Relaxed) == pid)
+}
 pub(crate) fn pid_on_cpu(cpu: usize) -> u32 { CURRENT_PID[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
 
 /// Per-pid last syscall, `(pid << 32) | (nr << 1) | in_syscall`, indexed by

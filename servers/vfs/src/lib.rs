@@ -196,6 +196,8 @@ fn report_pool_full(name: &str, cap: usize) {
 /// Synchronously call another server via its IPC port.
 /// Blocks the current task until a reply is received on its reply port.
 pub fn call_port(port_id: u32, mut msg: Message) -> Message {
+    // Direct-handler ports (every in-kernel file system) answer on this thread: no reply port.
+    if let Some(reply) = port::call_direct(port_id, &msg, sched::current_pid()) { return reply; }
     // Lazily allocate the caller's reply port.
     let reply_port = {
         let rp = sched::current_reply_port();
@@ -6515,10 +6517,20 @@ static BLK_FDREFS: [atomic::AtomicU32; block::MAX_BDEV] =
 /// fd-table entry and every queued SCM_RIGHTS copy. Leaf lock. Replaces the
 /// walk of every fd table that the last
 /// close of a mounted file used to make, which made `close` O(all open fds).
-static MOUNT_FDREFS: Mutex<alloc::vec::Vec<(u32, u32, u32)>> = Mutex::new(alloc::vec::Vec::new());
+const MOUNT_FDREF_SHARDS: usize = 64;
+static MOUNT_FDREFS: [Mutex<alloc::vec::Vec<(u32, u32, u32)>>; MOUNT_FDREF_SHARDS] =
+    [const { Mutex::new(alloc::vec::Vec::new()) }; MOUNT_FDREF_SHARDS];
+
+/// Sharded by (port, file_id): an open/close scans and locks one short shard, not the table of
+/// every open mounted file in the system (the key only ever lives in its own shard).
+#[inline]
+fn mount_fdref_shard(port: u32, file_id: u32) -> &'static Mutex<alloc::vec::Vec<(u32, u32, u32)>> {
+    let h = (port.wrapping_mul(0x9E37_79B1) ^ file_id.wrapping_mul(0x85EB_CA6B)) >> 7;
+    &MOUNT_FDREFS[h as usize % MOUNT_FDREF_SHARDS]
+}
 
 fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
-    let mut v = MOUNT_FDREFS.lock();
+    let mut v = mount_fdref_shard(port, file_id).lock();
     if let Some(i) = v.iter().position(|e| e.0 == port && e.1 == file_id) {
         if inc { v[i].2 += 1; } else { v[i].2 = v[i].2.saturating_sub(1); if v[i].2 == 0 { v.swap_remove(i); } }
     } else if inc {
@@ -6528,7 +6540,7 @@ fn mount_fdref_add(port: u32, file_id: u32, inc: bool) {
 
 /// Is a mounted-file open still named by any descriptor or queued copy?
 fn mount_referenced(port: u32, file_id: u32) -> bool {
-    MOUNT_FDREFS.lock().iter().any(|e| e.0 == port && e.1 == file_id)
+    mount_fdref_shard(port, file_id).lock().iter().any(|e| e.0 == port && e.1 == file_id)
 }
 
 /// Open fd-table entries (plus queued copies) on block registry slot `dev`.
@@ -17659,10 +17671,15 @@ fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
 /// exactly as before.
 pub fn cred_of(pid: u32) -> xattr::Cred {
     if let Some(c) = ovl::cred_override(pid) { return c; }
-    let (fsuid, fsgid) = sched::fsids_of(pid);
-    let mut c = xattr::Cred::new(fsuid, fsgid);
-    c.ngroups = sched::groups_of(pid, &mut c.groups) as u8;
-    cred_with_ns(c, pid, false)
+    match sched::cred_snap_of(pid) {
+        Some(s) => {
+            let mut c = xattr::Cred::new(s.fsuid, s.fsgid);
+            c.groups = s.groups;
+            c.ngroups = s.ngroups;
+            cred_with_snap(c, &s, false)
+        }
+        None => xattr::Cred::new(0, 0),
+    }
 }
 
 /// Effective uid 0 in the INITIAL user namespace: the "host root only" gates
@@ -17673,24 +17690,17 @@ fn host_root_of(pid: u32) -> bool {
 }
 
 /// Attach the caller's user-namespace view and effective capabilities to
-/// `c`. Namespace 0 (every task today without a userns) keeps the identity
-/// view, so `host_root` is exactly the old `euid == 0`. `real` = the
-/// `access(2)` flavour: the capabilities follow the REAL uid (Linux
-/// `access_override_creds`): effective if real == effective uid, else the
-/// permitted set when the real uid is the namespace root, else none.
-fn cred_with_ns(c: xattr::Cred, pid: u32, real: bool) -> xattr::Cred {
-    let ns = sched::ns::userns_of(pid);
-    // Unknown pid (boot-time mount path): keep the kernel-private `Cred::new`.
-    if ns == 0 && sched::caps::caps_of(pid).is_none() { return c; }
+/// `c` from an already-read snapshot (no run-queue access). `real` = the
+/// `access(2)` flavour: capabilities follow the REAL uid (Linux
+/// `access_override_creds`).
+fn cred_with_snap(c: xattr::Cred, s: &sched::CredSnap, real: bool) -> xattr::Cred {
+    let ns = s.userns;
     let v = if ns == 0 { xattr::IdView::HOST } else {
         let sv = sched::ns::view_of_ns(ns);
         xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
     };
-    let caps = match sched::caps::caps_of(pid) {
-        Some(cs) if !real || sched::euid_of(pid) == c.euid => cs[0],
-        Some(cs) if sched::ns::root_k(ns) == Some(c.euid) => cs[1],
-        _ => 0,
-    };
+    let caps = if !real || s.euid == c.euid { s.caps[0] }
+        else if sched::ns::root_k(ns) == Some(c.euid) { s.caps[1] } else { 0 };
     c.with_ns(v, caps)
 }
 
@@ -17700,9 +17710,15 @@ fn cred_with_ns(c: xattr::Cred, pid: u32, real: bool) -> xattr::Cred {
 /// check what its invoker — not itself — is allowed to do. Same supplementary
 /// group list either way: this kernel has no setuid-triggered group swap.
 pub fn real_cred_of(pid: u32) -> xattr::Cred {
-    let mut c = xattr::Cred::new(sched::ruid_of(pid), sched::rgid_of(pid));
-    c.ngroups = sched::groups_of(pid, &mut c.groups) as u8;
-    cred_with_ns(c, pid, true)
+    match sched::cred_snap_of(pid) {
+        Some(s) => {
+            let mut c = xattr::Cred::new(s.ruid, s.rgid);
+            c.groups = s.groups;
+            c.ngroups = s.ngroups;
+            cred_with_snap(c, &s, true)
+        }
+        None => xattr::Cred::new(0, 0),
+    }
 }
 
 /// Stamp all three timestamps with "now" — a freshly created entry.
@@ -19062,7 +19078,23 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     let mut src = DevSrc::Path;
-    let r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    let mut r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
+    // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
+    if let DevSrc::Port(_) = src {
+        // Only mounts below "/" (and outside the synthesised /proc /sys /dev trees): the root
+        // filesystem's ENOENT is not final, `open` synthesises files there (/etc/mtab, resolv.conf, ...).
+        if matches!(reply_val(&r), -2 | -20 | -13) {
+            if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+                let p = &pbuf[..plen];
+                let under = |d: &[u8]| p.starts_with(d) && (p.len() == d.len() || p[d.len()] == b'/');
+                if !(under(b"/proc") || under(b"/sys") || under(b"/dev"))
+                    && reg().route_port(p).map_or(false, |rt| rt.plen > 1) {
+                    r.data[8..16].copy_from_slice(&1u64.to_le_bytes());
+                }
+            }
+        }
+    }
     // The single st_dev fill: from the registry entry of the mount server that answered, or
     // (VFS-served paths) of the tmpfs root / superblock / pseudo filesystem the path lies in.
     if reply_val(&r) == 0 {

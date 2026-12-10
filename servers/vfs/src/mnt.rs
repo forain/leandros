@@ -1151,12 +1151,15 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     pub ns: Option<u16> }
 
 static CALLCTX: Mutex<BTreeMap<u32, Vec<CallCtx>>> = Mutex::new(BTreeMap::new());
+/// Number of pids with entries in `CALLCTX` (updated under its lock); `callctx_get` skips the lock at 0.
+static CALLCTX_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn callctx_set(pid: u32, c: CallCtx) {
     let mut g = CALLCTX.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
     if v.len() >= 2 { v.remove(0); }
     v.push(c);
+    CALLCTX_N.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
@@ -1165,9 +1168,12 @@ pub fn callctx_clear(pid: u32, ptr: usize) {
         v.retain(|c| c.ptr != ptr);
         if v.is_empty() { g.remove(&pid); }
     }
+    CALLCTX_N.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
+    // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
+    if CALLCTX_N.load(Ordering::Acquire) == 0 { return None; }
     CALLCTX.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
 }
 
@@ -1295,6 +1301,8 @@ pub const ENFORCED: u8 = super::MNT_RDONLY | super::MNT_NODEV | super::MNT_NOEXE
 static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
 /// Mount points created by binding a path onto itself, with their flags.
 static SELF_BINDS: Mutex<Vec<(Vec<u8>, u8, u32)>> = Mutex::new(Vec::new());
+/// `SELF_BINDS.len()`, kept next to every push/remove so lookups skip the lock while it is empty.
+static SELF_N: AtomicUsize = AtomicUsize::new(0);
 /// Generation counter for ns-0 mounts; never reused.
 static MNT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 /// Mounts some open file description was opened under: `(id, refs, flags)`.
@@ -1371,6 +1379,8 @@ pub fn flags_at(p: &[u8]) -> u8 {
 /// `(identity, flags)` of the ns-0 mount whose mount point is the longest
 /// prefix of namespace path `p`; None when `p` lies in no alias/bind mount.
 pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
+    // Nothing mounted in namespace 0 besides the boot tables: no lock, no scan.
+    if ACTIVE.load(Ordering::Acquire) == 0 && SELF_N.load(Ordering::Acquire) == 0 { return None; }
     let mut best: Option<(usize, u32, u8)> = None;
     for a in ALIASES.lock().iter() {
         if under(p, &a.mountpoint) && best.map_or(true, |b| a.mountpoint.len() >= b.0) { best = Some((a.mountpoint.len(), a.gen, a.flags)); }
@@ -1452,6 +1462,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         if !sb.iter().any(|m| m.0.as_slice() == mountpoint) {
             if sb.len() >= MAX_ALIASES { return Err(-28); }
             sb.push((mountpoint.to_vec(), 0, next_id()));
+            SELF_N.store(sb.len(), Ordering::Release);
         }
         return Ok(());
     }
@@ -1496,7 +1507,7 @@ pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
 pub fn remove(mountpoint: &[u8]) -> bool {
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); drop(sb); detach(m.2, m.1); recount(); return true; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); SELF_N.store(sb.len(), Ordering::Release); drop(sb); detach(m.2, m.1); recount(); return true; }
     }
     let mut t = ALIASES.lock();
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
