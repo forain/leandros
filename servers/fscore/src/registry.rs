@@ -100,10 +100,24 @@ struct Writer {
     anon: Vec<u64>,
 }
 
+const RD_CPUS: usize = 64;
+#[repr(align(64))]
+struct Cnt(AtomicUsize);
+
+#[inline]
+fn rd_cpu() -> usize {
+    #[cfg(feature = "kstore")]
+    { (unsafe { sched::cpu_id() }) % RD_CPUS }
+    #[cfg(not(feature = "kstore"))]
+    { 0 }
+}
+
 pub struct Registry {
     cur: AtomicPtr<Snapshot>,
     epoch: AtomicUsize,
-    readers: [AtomicUsize; 2],
+    /// Reader counts per epoch parity and per CPU (cache-line padded): a route costs no write
+    /// to a line other CPUs write. The writer sums every CPU.
+    readers: [[Cnt; RD_CPUS]; 2],
     w: Mutex<Writer>,
     /// Swapped-out snapshots not yet proven unreferenced (addresses).
     retired: Mutex<Vec<usize>>,
@@ -116,7 +130,7 @@ impl Registry {
         Self {
             cur: AtomicPtr::new(core::ptr::null_mut()),
             epoch: AtomicUsize::new(0),
-            readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            readers: [const { [const { Cnt(AtomicUsize::new(0)) }; RD_CPUS] }; 2],
             retired: Mutex::new(Vec::new()),
             w: Mutex::new(Writer { next_sb: 1, next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
         }
@@ -124,16 +138,23 @@ impl Registry {
 
     /// Run `f` on the current snapshot without taking a lock. `f` must not block.
     pub fn read<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {
+        // The CPU is remembered: the decrement goes to the same counter even if the reader
+        // migrated meanwhile (the writer sums them all).
+        let cpu = rd_cpu();
         let slot = loop {
             let e = self.epoch.load(SeqCst);
-            self.readers[e & 1].fetch_add(1, SeqCst);
+            self.readers[e & 1][cpu].0.fetch_add(1, SeqCst);
             if self.epoch.load(SeqCst) == e { break e & 1; }
-            self.readers[e & 1].fetch_sub(1, SeqCst);
+            self.readers[e & 1][cpu].0.fetch_sub(1, SeqCst);
         };
         let p = self.cur.load(SeqCst);
         let r = f(if p.is_null() { &EMPTY } else { unsafe { &*p } });
-        self.readers[slot].fetch_sub(1, SeqCst);
+        self.readers[slot][cpu].0.fetch_sub(1, SeqCst);
         r
+    }
+
+    fn readers_active(&self) -> bool {
+        self.readers.iter().any(|sl| sl.iter().any(|c| c.0.load(SeqCst) != 0))
     }
 
     pub fn route(&self, path: &[u8]) -> Option<Route> { self.read(|s| s.route(path)) }
@@ -160,7 +181,7 @@ impl Registry {
         let mut retired = self.retired.lock();
         if !old.is_null() { retired.push(old as usize); }
         let mut spins = 0u64;
-        while self.readers[0].load(SeqCst) != 0 || self.readers[1].load(SeqCst) != 0 {
+        while self.readers_active() {
             core::hint::spin_loop();
             spins += 1;
             if spins > 200_000_000 { return; }
