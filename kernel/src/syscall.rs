@@ -10057,16 +10057,14 @@ fn do_mount(
         };
         // A remount's flags replace the old ones, nosuid included.
         vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0);
-        if entry.fstype == "tmpfs" && memfs_server::is_mounted(entry.prefix) {
-            let data = if data_m.is_null() { Vec::new() } else { match data_m.copy(1024) { Ok(v) => v, Err(e) => return e } };
+        let ty = match crate::fstype::get(entry.fstype) { Some(t) => t, None => return 0 };
+        let Some(remount) = ty.def().remount else { return 0 }; // proc and the like: nothing to commit
+        let data = || -> Result<alloc::string::String, isize> {
+            let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-            let ds = match core::str::from_utf8(&data[..end]) { Ok(s) => s, Err(_) => return -22 };
-            let r = memfs_server::remount(entry.prefix, flags & MS_RDONLY != 0, Some(flags & 4 != 0), ds);
-            if r == 0 { vfs::set_mount_noexec(entry.prefix, flags & 8 != 0); }
-            return r;
-        }
-        if entry.fstype != "f2fs" { return 0; } // tmpfs/proc: nothing to commit
-        return if f2fs_server::remount_by_port(entry.port, flags & MS_RDONLY != 0) { 0 } else { -22 };
+            core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
+        };
+        return remount(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
     }
     const MS_BIND: usize = 4096;
     // The mount point is a real path — resolve it against the cwd (and the
@@ -10188,29 +10186,50 @@ fn do_mount(
         Err(_) => return -22, // EINVAL
     };
 
-    // The tmpfs roots are built in: mounting tmpfs onto one sets its
-    // nosuid/nodev/noexec flags (its contents stay). Elsewhere: EINVAL.
-    if fstype_str == "tmpfs" {
-        if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
-        // Anywhere else: a fresh instance, exposed as an alias mount. The
-        // alias holds the reference that keeps it alive; umount frees it.
-        let mp = target_path.ns_bytes();
-        if mp == b"/" { return -16; } // EBUSY
-        match kpath_is_dir(&target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
-        let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
-        vfs::mnt::sb_get(sb); // creator's reference, dropped below
-        let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
-        vfs::mnt::sb_put(sb);
-        return match r { Ok(()) => 0, Err(e) => e as isize };
-    }
-    if fstype_str == "fuse" || fstype_str.starts_with("fuse.") {
-        return sys_mount_fuse(source_str, target_path.bytes(), fstype_str, flags, data_m, ex);
-    }
-    let is_xfs = cfg!(feature = "drv-xfs-fs") && fstype_str == "xfs";
-    if fstype_str != "f2fs" && !is_xfs {
-        return -22; // EINVAL
-    }
+    // Resolve the type in the registry; each type mounts itself.
+    let ty = match crate::fstype::get(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
+    let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
+    mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
+}
 
+/// The decoded arguments of a mount(2) handed to a type's `mount` entry point.
+pub(crate) struct MountCall<'a> {
+    source: &'a str,
+    target: &'a KPath,
+    target_str: &'a str,
+    fstype: &'a str,
+    flags: usize,
+    data: MStr<'a>,
+    ex: &'a MountExtra,
+}
+
+/// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
+/// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
+pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
+    let (target_path, flags, data_m, ex) = (c.target, c.flags, c.data, c.ex);
+    if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
+    // Anywhere else: a fresh instance, exposed as an alias mount. The
+    // alias holds the reference that keeps it alive; umount frees it.
+    let mp = target_path.ns_bytes();
+    if mp == b"/" { return -16; } // EBUSY
+    match kpath_is_dir(target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
+    let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
+    vfs::mnt::sb_get(sb); // creator's reference, dropped below
+    let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
+    vfs::mnt::sb_put(sb);
+    return match r { Ok(()) => 0, Err(e) => e as isize };
+
+}
+
+pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+}
+
+/// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
+/// the read-only-device rule, and name the mount point. Err = the errno to return.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str), isize> {
+    let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
+    const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
     // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
     // registry index.
@@ -10224,8 +10243,8 @@ fn do_mount(
             }
             // ENODEV: nothing yet — a USB disk may still be enumerating, and
             // init retries on exactly this errno.
-            Err(drivers::blkdev::RootErr::NotFound) => return -19,
-            Err(drivers::blkdev::RootErr::Ambiguous) => return -76, // ENOTUNIQ
+            Err(drivers::blkdev::RootErr::NotFound) => return Err(-19),
+            Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(r) = drivers::blkdev::resolve_source(source_str, crate::boot_cmdline(), crate::boot_disk()) {
         // `LABEL=<f2fs label>` / `PARTUUID=<id>`: fstab's /home entry is
@@ -10239,29 +10258,25 @@ fn do_mount(
                 crate::serial_print_str("\n");
                 i
             }
-            Err(drivers::blkdev::RootErr::NotFound) => return -2, // ENOENT
-            Err(drivers::blkdev::RootErr::Ambiguous) => return -76, // ENOTUNIQ
+            Err(drivers::blkdev::RootErr::NotFound) => return Err(-2), // ENOENT
+            Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(name) = source_str.strip_prefix("/dev/") {
         match drivers::blkdev::lookup_name(name) {
             Some(i) => i,
-            None => return -6, // ENXIO, as an out-of-range /dev/vdX always was
+            None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
         }
     } else if let Ok(idx) = source_str.parse::<usize>() {
         idx
     } else {
-        return -22; // EINVAL
+        return Err(-22); // EINVAL
     };
 
     if dev_idx >= drivers::blkdev::device_count() {
-        return -6; // ENXIO
+        return Err(-6); // ENXIO
     }
 
-    if is_xfs {
-        if !drivers::blkdev::has_xfs(dev_idx) { return -22; } // EINVAL
-    } else if !drivers::blkdev::has_f2fs(dev_idx) {
-        return -22; // EINVAL
-    }
+    if !probe(dev_idx) { return Err(-22); } // EINVAL
 
     // A disk the block layer refuses to write (NVMe without nvme.rw=1)
     // mounts only read-only, as Linux answers EROFS for a read-write mount
@@ -10271,7 +10286,7 @@ fn do_mount(
         crate::serial_print_str("[BLK] mount: ");
         crate::serial_print_str(&drivers::blkdev::dev_path(dev_idx)[5..]);
         crate::serial_print_str(" is read-only; refusing a read-write mount (use -o ro)\n");
-        return -30; // EROFS
+        return Err(-30); // EROFS
     }
 
     let mount_point: &'static str = match target_str {
@@ -10293,19 +10308,31 @@ fn do_mount(
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
-    #[cfg(feature = "drv-xfs-fs")]
-    if is_xfs {
-        let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
-        let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
-            .with_options(core::str::from_utf8(&data).unwrap_or(""));
-        return match xfs_server::mount_with(dev_idx, mount_point, read_only, knobs) {
-            Ok(_) => { vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0); 0 }
-            Err(e) => e as isize,
-        };
+    Ok((dev_idx, read_only, mount_point))
+}
+
+#[cfg(feature = "drv-xfs-fs")]
+pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
+    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
+    let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
+    let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
+        .with_options(core::str::from_utf8(&data).unwrap_or(""));
+    let ty = match crate::fstype::get("xfs") { Some(t) => t, None => return -19 };
+    // The mount's port belongs to the kernel (pid 0), not to the caller: a port dies with its
+    // owner, and the caller is usually a short-lived `mount` process.
+    match crate::fstype::serve_mount(&ty, Some(dev_idx), mount_point, true, true,
+                                     |port| xfs_server::get_tree(dev_idx, port, read_only, knobs)) {
+        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Err(e) => e as isize,
     }
-    let f2fs_data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
+}
+const MS_NOSUID_BIT: usize = 2;
+
+pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
+    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     if let Some(_port) = f2fs_server::mount_with_opts(dev_idx, mount_point, 0, read_only, core::str::from_utf8(&f2fs_data).unwrap_or("")) {
-        vfs::set_mount_nosuid(mount_point, flags & MS_NOSUID != 0);
+        vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
         0
     } else {
         -1
@@ -10451,7 +10478,7 @@ fn fsctx_owner() -> vfs::fsctx::Owner {
 
 /// What a mount takes from its caller beyond the strings: the user namespace that maps
 /// ids in its options, and (mount API) the file objects pinned by FSCONFIG_SET_FD.
-struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind>, euid: u32, egid: u32 }
+pub(crate) struct MountExtra { userns: sched::ns::NsId, pin: Option<vfs::VnodeKind>, euid: u32, egid: u32 }
 impl MountExtra { fn current() -> MountExtra { MountExtra { userns: sched::ns::current_userns(), pin: None, euid: sched::current_euid(), egid: sched::current_egid() } } }
 
 fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
@@ -10459,7 +10486,8 @@ fn sys_fsopen(name_ptr: usize, flags: usize) -> isize {
     if flags as u32 as usize & !FSOPEN_CLOEXEC != 0 { return -22; }
     if !may_mount() { return -1; }
     let name = match read_user_short_str(name_ptr) { Ok(v) => v, Err(e) => return e };
-    let ty = match core::str::from_utf8(&name).ok().and_then(fscore::mountapi::builtin) { Some(t) => t, None => return -19 }; // ENODEV
+    // The context keeps the type's 'static parameter table; built-in types never unregister.
+    let ty = match core::str::from_utf8(&name).ok().and_then(crate::fstype::get) { Some(t) => t.def().entry, None => return -19 }; // ENODEV
     let id = match vfs::fsctx::create(ty, &name, vfs::fsctx::Phase::Config, Vec::new(), fsctx_owner()) { Ok(i) => i, Err(e) => return e as isize };
     let fd = vfs::install_fsctx(current_pid(), id, flags & FSOPEN_CLOEXEC != 0);
     if fd < 0 { vfs::fsctx::put(id); }
@@ -10590,8 +10618,15 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
     if owner.mntns != mns { return -22; }
     if mns != 0 { if !mnt_may_mount(mns) { return -1; } } else if !may_mount() { return -1; }
     let r = match ro {
-        None if mns == 0 && !mdata.is_empty() && memfs_server::is_mounted(core::str::from_utf8(&target).unwrap_or("")) => {
-            memfs_server::reconfigure(core::str::from_utf8(&target).unwrap_or(""), &mdata)
+        None if mns == 0 && !mdata.is_empty() => {
+            // Option-only reconfigure: the mounted type applies them (tmpfs/memfs knows how).
+            let t = core::str::from_utf8(&target).unwrap_or("");
+            let data = || Ok(mdata.clone());
+            let hit = vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == t).copied();
+            match hit.and_then(|e| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.map(|f| f(e.prefix, &data)))) {
+                Some(Some(r)) => r,
+                _ => 0,
+            }
         }
         None => 0,
         Some(ro) if mns != 0 => {
@@ -10602,9 +10637,11 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             let t = core::str::from_utf8(&target).unwrap_or("");
             let mounts = vfs::list_mounts();
             if let Some(e) = mounts.iter().find(|e| e.in_use && e.prefix == t) {
-                if e.fstype == "f2fs" { if f2fs_server::remount_by_port(e.port, ro) { 0 } else { -22 } }
-                else if e.fstype == "tmpfs" && memfs_server::is_mounted(e.prefix) { memfs_server::remount(e.prefix, ro, None, &mdata) }
-                else { -95 }
+                let data = || Ok(mdata.clone());
+                match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
+                    Some(r) => r,
+                    None => -95,
+                }
             } else if let Some((_, fl)) = vfs::mnt::ns0::mount_info(&target) {
                 let fl = if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY };
                 vfs::mnt::ns0::set_flags(&target, fl); 0
@@ -10677,7 +10714,7 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == t).map(|e| e.fstype)
             .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
     };
-    let (fstype, ty) = match fstype.and_then(|f| fscore::mountapi::builtin(f).map(|t| (f, t))) { Some(x) => x, None => return -22 };
+    let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };
     let id = match vfs::fsctx::create(ty, fstype.as_bytes(), vfs::fsctx::Phase::Reconfig, target, fsctx_owner()) { Ok(i) => i, Err(e) => return e as isize };
     let fd = vfs::install_fsctx(current_pid(), id, flags & CLOEXEC != 0);
     if fd < 0 { vfs::fsctx::put(id); }
@@ -10725,7 +10762,7 @@ fn fsctx_attach(cid: u32, to_dfd: usize, to_ptr: usize, flags: usize) -> isize {
 /// with the same code fsconfig uses, so both entry points agree on what is an error.
 fn mount_data_check(fstype: &[u8], data_m: MStr) -> Result<(), isize> {
     if data_m.is_null() { return Ok(()); }
-    let ty = match core::str::from_utf8(fstype).ok().and_then(fscore::mountapi::builtin) { Some(t) => t, None => return Ok(()) };
+    let ty = match core::str::from_utf8(fstype).ok().and_then(crate::fstype::get) { Some(t) => t.def().entry, None => return Ok(()) };
     if !fscore::mountapi::strict_in_mount(ty.name) { return Ok(()); }
     let data = data_m.copy(1024)?;
     let data = match core::str::from_utf8(&data) { Ok(d) => d, Err(_) => return Err(-22) };
@@ -11037,30 +11074,53 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Err(_) => return -22, // EINVAL
     };
 
-    if memfs_server::is_mounted(target_str.trim_end_matches('/')) {
-        let r = memfs_server::unmount(target_str.trim_end_matches('/'), umount_flags & 1 != 0, umount_flags & 2 != 0);
-        if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); vfs::inotify_unmounted(target_str.as_bytes()); }
-        return r;
-    }
-    if let Some(m) = vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) {
-        let _ = m;
-        // MNT_FORCE (1) | MNT_DETACH (2)
-        let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
-        if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
-        if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        return r;
-    }
-    #[cfg(feature = "drv-xfs-fs")]
-    if xfs_server::unmount(target_str) {
-        if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        return 0;
-    }
+    let mut r = None;
+    crate::fstype::for_each(&mut |d| {
+        if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
+    });
+    r.unwrap_or(-22) // EINVAL: nothing mounted there
+}
+
+pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
+    let t = target_str.trim_end_matches('/');
+    if !memfs_server::is_mounted(t) { return None; }
+    let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
+    if r == 0 { vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes()); }
+    Some(r)
+}
+
+pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
+    if !vfs::list_mounts().iter().any(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) { return None; }
+    // MNT_FORCE (1) | MNT_DETACH (2)
+    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+    if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
+    if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+    Some(r)
+}
+
+pub(crate) fn umount_f2fs(target_str: &str, _umount_flags: usize) -> Option<isize> {
     if f2fs_server::unmount(target_str) {
         if target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
-        0
-    } else {
-        -22 // EINVAL — nothing mounted there
-    }
+        Some(0)
+    } else { None }
+}
+
+pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if !memfs_server::is_mounted(prefix) { return None; }
+    let ds = match data() { Ok(d) => d, Err(e) => return Some(e) };
+    let r = memfs_server::remount(prefix, ro, flags.map(|f| f & 4 != 0), &ds);
+    if r == 0 { if let Some(f) = flags { vfs::set_mount_noexec(prefix, f & 8 != 0); } }
+    Some(r)
+}
+
+pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if !memfs_server::is_mounted(prefix) { return None; }
+    let ds = match data() { Ok(d) => d, Err(e) => return Some(e) };
+    Some(memfs_server::reconfigure(prefix, &ds))
+}
+
+pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    Some(if f2fs_server::remount_by_port(port, ro) { 0 } else { -22 })
 }
 
 /// pivot_root(2) inside a mount namespace: re-root that namespace's tree
@@ -12694,7 +12754,7 @@ const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 /// applied, see vfs::alias), `ns` the *namespace* path when it differs —
 /// what the cwd, the chroot floor and `..` operate on. They differ only under
 /// an alias mount (a chroot's /proc, /dev, a bind mount).
-struct KPath {
+pub(crate) struct KPath {
     /// Backing path + NUL.
     buf: Vec<u8>,
     /// Namespace path, when an alias rewrote it.
@@ -13209,7 +13269,7 @@ fn copy_user_path(ptr: usize) -> Result<Vec<u8>, isize> {
 /// A string argument of mount(2): a user pointer, or a slice the kernel already holds
 /// (the mount API's frozen fs_context; a target is then an already-resolved namespace path).
 #[derive(Clone, Copy)]
-enum MStr<'a> { User(usize), Kernel(&'a [u8]) }
+pub(crate) enum MStr<'a> { User(usize), Kernel(&'a [u8]) }
 impl<'a> MStr<'a> {
     fn is_null(&self) -> bool { matches!(self, MStr::User(0)) }
     fn copy(&self, max: usize) -> Result<Vec<u8>, isize> {
