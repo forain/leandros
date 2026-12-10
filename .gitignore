@@ -59,3 +59,5 @@ ports/pam-rundir/out/
 userland/sudotest/.cargo/
 # GPU test tools + staged -dev tree (ports/gputests/build.sh)
 ports/gputests/out/
+# e2fsprogs port output (ports/e2fsprogs/build.sh)
+ports/e2fsprogs/out/

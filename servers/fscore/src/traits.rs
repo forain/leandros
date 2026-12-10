@@ -45,6 +45,8 @@ pub trait SuperOps {
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
+    /// The filesystem answers `VFS_IOCTL` itself through `FileOps::ioctl` (else the message goes to `legacy`).
+    fn has_ioctl(&self) -> bool { false }
     fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
 }
 

@@ -276,7 +276,13 @@ pub struct DQuot {
 
 /// ioctl argument window: `data` is the fs-private in/out buffer.
 #[derive(Debug, Default)]
-pub struct IoctlArg { pub data: Vec<u8> }
+pub struct IoctlArg {
+    pub data: Vec<u8>,
+    /// The caller's argument as given (a user pointer for pointer ioctls; the fs reads/writes it).
+    pub user: u64,
+    /// The calling pid (credentials, rlimits).
+    pub pid: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RemapFlags(pub u32);

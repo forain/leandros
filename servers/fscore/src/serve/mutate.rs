@@ -37,6 +37,8 @@ impl Serve {
         let mut t = full;
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
         let trailing = t.len() != full.len();
+        // The mount point itself (`mkdir /home` where /home is this volume): the name exists.
+        if t.len() > 1 && t == self.pfx().as_bytes() { return Err(Wr::E(if creating { EEXIST } else { EBUSY })); }
         let cut = t.iter().rposition(|&x| x == b'/').ok_or(Wr::E(EINVAL))?;
         let name = &t[cut + 1..];
         if name.is_empty() || name == b"." || name == b".." { return Err(Wr::E(if creating { EEXIST } else { EINVAL })); }
@@ -44,7 +46,7 @@ impl Serve {
         if name.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
-        let p = self.walk_ch(host, rel(self.prefix, pf), pf, true, c, cx, Some(&mut chain))?;
+        let p = self.walk_ch(host, rel(self.pfx(), pf), pf, true, c, cx, Some(&mut chain))?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
         Ok(Pw { p, name: name.to_vec(), chain, trailing })
     }
@@ -53,7 +55,7 @@ impl Serve {
     /// before the data operation: a SETATTR of the mode, unless the caller holds CAP_FSETID over the
     /// inode. Generic: every filesystem with trait mutations gets it.
     pub fn kill_priv(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx) -> R<()> {
-        if self.info.features.has(FsFeatures::RDONLY) { return Ok(()); }
+        if self.is_ro() { return Ok(()); }
         let v = self.iview(host, ino, None, None)?;
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
@@ -67,6 +69,18 @@ impl Serve {
         self.kill_priv(&ClockHost(now_ns), ino, c, cx)
     }
 
+    /// Linux `filename_create` then `may_create`: search on the parent, the existence probe (EEXIST), then
+    /// write + search on the parent. The order is observable (`mkdir /usr` as a user is "File exists").
+    fn create_gate(&self, host: &dyn Host, c: &xattr::Cred, cx: &Cx, p: &Node, name: &[u8]) -> Result<(), Wr> {
+        if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
+        match self.lookup_child(host, p.ino, name, cx) {
+            Ok(_) => return Err(Wr::E(EEXIST)),
+            Err(e) if e == ENOENT => {}
+            Err(e) => return Err(Wr::E(e)),
+        }
+        self.dir_wx(c, p)
+    }
+
     fn dir_wx(&self, c: &xattr::Cred, p: &Node) -> Result<(), Wr> {
         if !self.mayf(c, &p.v, xattr::MAY_WRITE | xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
         Ok(())
@@ -76,7 +90,7 @@ impl Serve {
     fn target(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, pth: bool, follow: bool) -> Result<Node, Wr> {
         if pth {
             let full = host.cstr(arg(msg, 0));
-            self.walk(host, rel(self.prefix, full), full, follow, c, cx)
+            self.walk(host, rel(self.pfx(), full), full, follow, c, cx)
         } else {
             let (ino, ..) = self.file_info(arg(msg, 0)).ok_or(Wr::E(EBADF))?;
             Ok(Node { ino, v: self.iview(host, ino, None, None)? })
@@ -126,7 +140,7 @@ impl Serve {
             VFS_MKDIR => (|| {
                 let full = host.cstr(a(0));
                 let Pw { p, name, .. } = self.parent_walk(host, full, c, cx, true)?;
-                self.dir_wx(c, &p)?;
+                self.create_gate(host, c, cx, &p, &name)?;
                 let e = self.fs.create(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
                 self.drop_inode(p.ino);
                 let e = e?;
@@ -139,7 +153,7 @@ impl Serve {
                 let (ft, dev) = ((a(2) as u32) << 12, a(3));
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
                 if trailing { return Err(Wr::E(ENOENT)); }
-                self.dir_wx(c, &p)?;
+                self.create_gate(host, c, cx, &p, &name)?;
                 let nn = match ft {
                     S_IFREG => NewNode::Reg, S_IFIFO => NewNode::Fifo, S_IFSOCK => NewNode::Sock,
                     S_IFCHR if dev as u32 == 0 => NewNode::Whiteout,
@@ -160,7 +174,7 @@ impl Serve {
                 if target.is_empty() { return Err(Wr::E(ENOENT)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
                 if trailing { return Err(Wr::E(ENOENT)); }
-                self.dir_wx(c, &p)?;
+                self.create_gate(host, c, cx, &p, &name)?;
                 let e = self.fs.create(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
                 self.drop_inode(p.ino);
                 let e = e?;
@@ -169,11 +183,11 @@ impl Serve {
             })(),
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
-                let src = self.walk(host, rel(self.prefix, of), of, false, c, cx)?;
+                let src = self.walk(host, rel(self.pfx(), of), of, false, c, cx)?;
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, nf, c, cx, true)?;
                 if trailing { return Err(Wr::E(ENOENT)); }
-                self.dir_wx(c, &p)?;
+                self.create_gate(host, c, cx, &p, &name)?;
                 // fs.protected_hardlinks holds whoever does the permission checking; without kernel
                 // permission checks the caller is taken to be allowed to open the source read-write.
                 let rw = self.noperm || (Self::may(c, &src.v, xattr::MAY_READ) && Self::may(c, &src.v, xattr::MAY_WRITE));
