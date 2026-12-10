@@ -6,11 +6,13 @@
 //! usb  <vid|*> <pid|*> <cc> <ss> <pp|*> <name>
 //! of   <compatible> <name>                         exact string
 //! sdio <vid> <did|*> <name>                        function-1 CIS manfid
+//! fs   <type> <name>                               file-system type (mount/fsopen of an unregistered type)
+//! char <major> <minor> <name>                      character device (decimal; open of an unclaimed node)
 //! ```
 extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::{KmodDevId, BUS_OF, BUS_PCI, BUS_SDIO, BUS_USB};
+use crate::{KmodDevId, BUS_CHAR, BUS_FS, BUS_OF, BUS_PCI, BUS_SDIO, BUS_USB};
 
 /// FNV-1a 32-bit, used for the `class` field of OF rows (`.kmod.ofstr` strings).
 pub const fn fnv1a32(s: &[u8]) -> u32 {
@@ -30,6 +32,12 @@ fn any_vid(s: &str) -> Option<u16> { any16(s) }
 
 pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 31 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A file-system type name an `fs` alias may carry: lowercase alphanumerics, `_` and `-`, at most 31 bytes.
+/// This is the allow-list shape: only names that appear in `modules.alias` are ever loaded for.
+pub fn valid_fstype(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 31 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 fn valid_compat(c: &str) -> bool {
@@ -66,6 +74,11 @@ pub fn parse_aliases(text: &str) -> Vec<Alias> {
                 (Some(v), Some(d)) => Some(mk(KmodDevId { bus: BUS_SDIO, a: v, b: d, c: 0, class: 0, class_mask: 0 }, n, "")),
                 _ => None,
             },
+            ["fs", t, n] if valid_fstype(t) => Some(mk(KmodDevId { bus: BUS_FS, a: 0, b: 0, c: t.len() as u16, class: 0, class_mask: 0 }, n, t)),
+            ["char", ma, mi, n] => match (ma.parse::<u16>(), mi.parse::<u16>()) {
+                (Ok(ma), Ok(mi)) => Some(mk(KmodDevId { bus: BUS_CHAR, a: ma, b: mi, c: 0, class: 0, class_mask: 0 }, n, "")),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(a) = a { if valid_name(&a.name) { out.push(a); } }
@@ -89,6 +102,14 @@ pub fn match_sdio<'a>(aliases: &'a [Alias], vendor: u16, device: u16) -> Option<
         .map(|al| al.name.as_str())
 }
 
+pub fn match_fs<'a>(aliases: &'a [Alias], fstype: &str) -> Option<&'a str> {
+    aliases.iter().find(|al| al.id.bus == BUS_FS && al.compat == fstype).map(|al| al.name.as_str())
+}
+
+pub fn match_char<'a>(aliases: &'a [Alias], major: u16, minor: u16) -> Option<&'a str> {
+    aliases.iter().find(|al| al.id.bus == BUS_CHAR && al.id.a == major && al.id.b == minor).map(|al| al.name.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +131,16 @@ usb * * 08 06 50 usb_storage\nof brcm,2712-v3d v3d\nof leandros,test hello\nsdio
         assert_eq!(match_sdio(&a, 0x1, 0xa9bf), None);
         assert_eq!(a[4].id.class, fnv1a32(b"brcm,2712-v3d"));
         assert_eq!(a[4].id.c, 13);
+    }
+    #[test] fn fs_and_char_rows() {
+        let a = parse_aliases("fs hellofs hellofs\nfs xfs xfs\nchar 10 229 fuse\nfs BAD x\nchar 10 x fuse\nchar 99999 1 f\nfs a\n");
+        assert_eq!(a.len(), 3);
+        assert_eq!(match_fs(&a, "hellofs"), Some("hellofs"));
+        assert_eq!(match_fs(&a, "hello"), None);
+        assert_eq!(match_fs(&a, "ext4"), None);
+        assert_eq!(match_char(&a, 10, 229), Some("fuse"));
+        assert_eq!(match_char(&a, 10, 230), None);
+        assert_eq!(match_pci(&a, 10, 229, 0), None);
     }
     #[test] fn malformed_skipped() {
         let bad = "pci zz 1 x\npci 1 2\npci 1 2 0108 ff nvme\npci * * 01080 ffffff n\nof\nof a\nof a b c\n\

@@ -15,7 +15,9 @@ use kmod_fs::abi::{sys_fs, KBlkInfo, KFST_RDONLY_ONLY};
 use kmod_fs::shim;
 use kmod_rt::{kerr, kinfo};
 
-kmod_rt::module! { name: "hellofs", init: init, exit: exit }
+// `fs hellofs`: mount(2)/fsopen of the type autoloads the module. `char 10 230`: opening an unclaimed
+// character node 10:230 autoloads it too (fsabitest uses it to prove the char alias path; fuse will own 10:229).
+kmod_rt::module! { name: "hellofs", init: init, exit: exit, alias: ["fs hellofs", "char 10 230"] }
 
 const HELLO: &[u8] = b"hello from a file-system module\n";
 const INNER: &[u8] = b"inner file\n";

@@ -270,6 +270,24 @@ def alias_lines(b, e, name, entry_size=16):
     return out
 
 
+def extra_alias_lines(b, e, name):
+    """`.kmod.alias` (NUL-separated `fs <type>` / `char <major> <minor>` lines) -> modules.alias lines."""
+    s = e["secs"].get(".kmod.alias")
+    out = []
+    if not s or not s["size"]:
+        return out
+    raw = bytes(b[s["off"]:s["off"] + s["size"]])
+    for ent in raw.split(b"\0"):
+        if not ent:
+            continue
+        t = ent.decode("ascii", "replace")
+        if re.fullmatch(r"fs [a-z0-9_-]{1,31}", t) or re.fullmatch(r"char [0-9]{1,5} [0-9]{1,5}", t):
+            out.append(f"{t} {name}")
+        else:
+            die("alias", f"bad .kmod.alias entry {t!r}")
+    return out
+
+
 def post_elf(arch, inp, outp, bidfile, objdump, alias):
     b = bytearray(open(inp, "rb").read())
     e = parse_elf(bytes(b))
@@ -309,7 +327,7 @@ def post_elf(arch, inp, outp, bidfile, objdump, alias):
     open(outp, "wb").write(b)
     if alias:
         with open(alias, "a") as f:
-            for ln in alias_lines(bytes(b), e, name):
+            for ln in alias_lines(bytes(b), e, name) + extra_alias_lines(bytes(b), e, name):
                 f.write(ln + "\n")
 
 

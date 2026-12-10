@@ -380,6 +380,10 @@ pub const BUS_OF: u16 = 3;
 pub const BUS_ACPI: u16 = 4;
 /// SDIO function-1 CIS manfid (a=vendor, b=device, 0xffff = any). Added by W2-2.
 pub const BUS_SDIO: u16 = 5;
+/// File-system type name (alias rows only; lane fsautoload). No id-table rows: the alias comes from `.kmod.alias`.
+pub const BUS_FS: u16 = 6;
+/// Character device (major in `a`, minor in `b`; alias rows only).
+pub const BUS_CHAR: u16 = 7;
 
 pub mod alias;
 pub mod blk;
