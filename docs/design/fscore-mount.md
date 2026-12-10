@@ -67,3 +67,25 @@ through mount(2) so they are covered.
 
 Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`, `fsctx_perm`,
 `fsctx_ns0`; mnttest `newapi_enosys` (error paths); fscore `mountapi::tests`.
+
+## File-system type registry (lane fsregistry)
+
+`kernel/src/fstype.rs` holds the one global table of file-system types. `sys_mount`, `sys_umount2`, the
+remount paths (mount(2) and fsconfig reconfigure) and `fsopen`/`fspick`/`mount_data_check` call
+`fstype::get(name)` (`fuse.<sub>` is `fuse`) and use the type's `mount` / `umount` / `remount` /
+`reconf` entry points and its `mountapi::TypeEntry` parameter table; no mount path names a
+file-system crate. An unknown type is ENODEV (Linux); a registered type without a `mount` entry
+(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path, overlay
+and fuseblk are parameter-only) is EINVAL as before.
+
+- Pin: `get` returns a `TypeRef`; a Serve mount keeps one while mounted. `unregister` is EBUSY while a
+  pin is held. Everything is built in today; a module registers at init and unregisters at exit, and
+  the pin count is what makes unload safe. The `&'static TypeEntry` kept by an fs_context is a
+  built-in-only shortcut (a module needs interned tables, lane kfsabi).
+- `serve_mount(ty, dev, mp, ro, fence, build)` / `serve_unmount(mp)`: the one mount path of Serve-based
+  file systems (kernel-owned port, `Serve`, write fence, mount-table entry, `SERVE_FAST`, page-cache
+  drop over the mount's key range at unmount). Built-in xfs is the first user (`xfs_server::get_tree`);
+  its old private request path and mount table are gone. `fstype::dev_mounted` replaces the per-fs
+  "is this block device mounted" checks in init.
+- `/proc/filesystems` is generated from the registry in Linux format (`nodev\t<name>` / `\t<name>`;
+  parameter-only types are hidden). tmpfs, fuse, xfs, f2fs, proc, sysfs, devtmpfs, devpts, mqueue, cgroup2.

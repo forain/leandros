@@ -628,7 +628,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest"],
+    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones when the kernel has tmpfs.memfs=1 (--cmdline tmpfs.memfs=1).
