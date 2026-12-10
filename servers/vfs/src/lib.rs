@@ -196,6 +196,8 @@ fn report_pool_full(name: &str, cap: usize) {
 /// Synchronously call another server via its IPC port.
 /// Blocks the current task until a reply is received on its reply port.
 pub fn call_port(port_id: u32, mut msg: Message) -> Message {
+    // Direct-handler ports (every in-kernel file system) answer on this thread: no reply port.
+    if let Some(reply) = port::call_direct(port_id, &msg, sched::current_pid()) { return reply; }
     // Lazily allocate the caller's reply port.
     let reply_port = {
         let rp = sched::current_reply_port();
