@@ -1,0 +1,195 @@
+//! Module side: turn a Rust file system (`fscore::FsType` + `Arc<dyn Fs>`) into the C-ABI tables.
+//!
+//! One static `KFsOps` serves every type: a superblock handle is a leaked `Box<Arc<dyn Fs>>`, so the
+//! thunks are not generic. `export_type` builds the `KFsTypeOps` the module hands to
+//! `kapi_fs_register` (`register` in the module-side wrapper `kmod_kapi`-free: it only needs the
+//! `sys_fs` import).
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use fscore::*;
+
+use crate::abi::*;
+
+type Sb = Arc<dyn Fs>;
+
+#[inline]
+fn fs<'a>(sb: usize) -> &'a dyn Fs { unsafe { &**(sb as *const Sb) } }
+#[inline]
+fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] { if n == 0 || p.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } } }
+#[inline]
+fn rv<T>(r: R<T>, f: impl FnOnce(T)) -> i32 { match r { Ok(v) => { f(v); 0 } Err(e) => -e.0 } }
+
+fn push_all(s: *const KSink, v: &[u8]) -> i32 {
+    if v.is_empty() { return 0; }
+    let s = unsafe { &*s };
+    (s.push)(s.ctx, v.as_ptr(), v.len())
+}
+
+extern "C" fn t_kill_sb(sb: usize) { drop(unsafe { Box::from_raw(sb as *mut Sb) }); }
+extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
+    let i = fs(sb).info();
+    let mut flags = 0;
+    let f = fs(sb);
+    if f.trait_mutations() { flags |= KFSI_TRAIT_MUT; }
+    if f.atomic_trunc() { flags |= KFSI_ATOMIC_TRUNC; }
+    if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
+    unsafe {
+        *out = KFsInfo {
+            magic: i.magic, features: i.features.0,
+            wpolicy: match i.wpolicy { WritePolicy::Through => 0, WritePolicy::Back => 1, WritePolicy::Memory => 2 },
+            blksize: i.blksize, max_file: i.max_file, time_gran_ns: i.time_gran_ns, name_max: i.name_max, flags, _rsvd: 0,
+        };
+    }
+}
+extern "C" fn t_root(sb: usize) -> u64 { fs(sb).root().0 }
+extern "C" fn t_statfs(sb: usize, out: *mut StatFs) -> i32 { rv(fs(sb).statfs(), |v| unsafe { *out = v }) }
+extern "C" fn t_sync_fs(sb: usize, wait: u32) -> i32 { rv(fs(sb).sync_fs(wait != 0), |_| ()) }
+extern "C" fn t_reconfigure(sb: usize, c: *const KFsCtx) -> i32 {
+    let ctx = ctx_from(unsafe { &*c }, "");
+    rv(fs(sb).reconfigure(&ctx), |_| ())
+}
+extern "C" fn t_iget(sb: usize, ino: u64, gen: u32, out: *mut Attr) -> i32 { rv(fs(sb).iget(Ino(ino), Gen(gen)), |a| unsafe { *out = a }) }
+extern "C" fn t_evict(sb: usize, ino: u64, n: u64) { fs(sb).evict(Ino(ino), n) }
+extern "C" fn t_drop_caches(sb: usize, level: u32) { fs(sb).drop_caches(level) }
+extern "C" fn t_drop_block_caches(sb: usize) { fs(sb).drop_block_caches() }
+extern "C" fn t_lookup(sb: usize, dir: u64, name: *const u8, nlen: usize, cx: *const Cx, out: *mut Entry) -> i32 {
+    rv(fs(sb).lookup(Ino(dir), bytes(name, nlen), unsafe { &*cx }), |e| unsafe { *out = e })
+}
+extern "C" fn t_getattr(sb: usize, ino: u64, out: *mut Attr) -> i32 { rv(fs(sb).getattr(Ino(ino)), |a| unsafe { *out = a }) }
+
+struct DSink(*const KDirSink);
+impl DirSink for DSink {
+    fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, plus: Option<Entry>) -> bool {
+        let s = unsafe { &*self.0 };
+        let p = match &plus { Some(e) => e as *const Entry, None => core::ptr::null() };
+        (s.push)(s.ctx, name.as_ptr(), name.len(), ino.0, kind as u32, next, p) != 0
+    }
+}
+extern "C" fn t_readdir(sb: usize, dir: u64, cookie: u64, plus: u32, sink: *const KDirSink) -> i32 {
+    rv(fs(sb).readdir(Ino(dir), cookie, plus != 0, &mut DSink(sink)), |_| ())
+}
+extern "C" fn t_readlink(sb: usize, ino: u64, sink: *const KSink) -> i32 {
+    let mut v = Vec::new();
+    match fs(sb).readlink(Ino(ino), &mut v) { Ok(()) => push_all(sink, &v), Err(e) => -e.0 }
+}
+fn ns_of(n: u32) -> XattrNs { match n { 0 => XattrNs::User, 1 => XattrNs::Trusted, 2 => XattrNs::Security, _ => XattrNs::System } }
+extern "C" fn t_xattr_get(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, sink: *const KSink) -> i64 {
+    let mut v = Vec::new();
+    match fs(sb).xattr_get(Ino(ino), ns_of(ns), bytes(name, nlen), &mut v) {
+        Ok(n) => { let r = push_all(sink, &v); if r < 0 { r as i64 } else { n as i64 } }
+        Err(e) => -(e.0 as i64),
+    }
+}
+extern "C" fn t_xattr_list(sb: usize, ino: u64, sink: *const KSink) -> i32 {
+    let mut v = Vec::new();
+    match fs(sb).xattr_list(Ino(ino), &mut v) { Ok(()) => push_all(sink, &v), Err(e) => -e.0 }
+}
+extern "C" fn t_acl_codec(sb: usize) -> u32 { match fs(sb).acl_codec() { AclCodec::LinuxXattr => 0, AclCodec::F2fsCompact => 1, AclCodec::SgiAcl => 2 } }
+extern "C" fn t_open(sb: usize, ino: u64, flags: u32, cx: *const Cx, fh: *mut u64, of: *mut u32) -> i32 {
+    rv(fs(sb).open(Ino(ino), flags, unsafe { &*cx }), |(h, o)| unsafe { *fh = h.0; *of = o.0 })
+}
+extern "C" fn t_flush(sb: usize, ino: u64, fh: u64) -> i32 { rv(fs(sb).flush(Ino(ino), Fh(fh)), |_| ()) }
+extern "C" fn t_release(sb: usize, ino: u64, fh: u64) { fs(sb).release(Ino(ino), Fh(fh)) }
+extern "C" fn t_fsync(sb: usize, ino: u64, fh: u64, ds: u32) -> i32 { rv(fs(sb).fsync(Ino(ino), Fh(fh), ds != 0), |_| ()) }
+extern "C" fn t_read_run(sb: usize, ino: u64, off: u64, buf: *mut u8, len: usize) -> i64 {
+    let b = if len == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf, len) } };
+    match fs(sb).read_run(Ino(ino), off, b) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
+}
+
+/// The ops table of every module superblock.
+pub static OPS: KFsOps = KFsOps {
+    kill_sb: Some(t_kill_sb), info: Some(t_info), root: Some(t_root), statfs: Some(t_statfs), sync_fs: Some(t_sync_fs),
+    reconfigure: Some(t_reconfigure), iget: Some(t_iget), evict: Some(t_evict), drop_caches: Some(t_drop_caches),
+    drop_block_caches: Some(t_drop_block_caches), lookup: Some(t_lookup), getattr: Some(t_getattr),
+    readdir: Some(t_readdir), readlink: Some(t_readlink), xattr_get: Some(t_xattr_get), xattr_list: Some(t_xattr_list),
+    acl_codec: Some(t_acl_codec), open: Some(t_open), flush: Some(t_flush), release: Some(t_release),
+    fsync: Some(t_fsync), read_run: Some(t_read_run), ..KFsOps::EMPTY
+};
+
+/// Rebuild an `FsContext` from the kernel's flat view.
+pub fn ctx_from(c: &KFsCtx, fstype: &str) -> FsContext {
+    let mut x = FsContext::default();
+    x.fstype = String::from(fstype);
+    x.rdonly = c.rdonly != 0;
+    x.ro_req = match c.ro_req { 1 => Some(true), 0 => Some(false), _ => None };
+    x.dev = if c.dev >= 0 { Some(c.dev as usize) } else { None };
+    if !c.source.is_null() { x.source = Some(String::from_utf8_lossy(bytes(c.source, c.source_len)).into_owned()); }
+    if !c.params.is_null() {
+        for kv in unsafe { core::slice::from_raw_parts(c.params, c.nparams) } {
+            let k = String::from_utf8_lossy(bytes(kv.key, kv.klen)).into_owned();
+            let v = if kv.has_val != 0 { Some(String::from_utf8_lossy(bytes(kv.val, kv.vlen)).into_owned()) } else { None };
+            x.params.push((k, v));
+        }
+    }
+    x
+}
+
+extern "C" fn t_get_tree(tctx: usize, c: *const KFsCtx, out: *mut KSb) -> i64 {
+    let ty: &'static dyn FsType = unsafe { *(tctx as *const &'static dyn FsType) };
+    let ctx = ctx_from(unsafe { &*c }, ty.name());
+    match ty.get_tree(&ctx) {
+        Ok(f) => {
+            let sb = Box::into_raw(Box::new(f)) as usize;
+            unsafe { *out = KSb { ops: &OPS, sb }; }
+            0
+        }
+        Err(e) => -(e.0 as i64),
+    }
+}
+
+/// A registered type: the handle `kapi_fs_unregister` takes, and the `tctx` allocation to free after it.
+pub struct Registration { pub handle: i64, tctx: *mut &'static dyn FsType }
+unsafe impl Send for Registration {}
+unsafe impl Sync for Registration {}
+
+/// The `KFsTypeOps` for `ty` (params copied into `params_out`, which must outlive the register call).
+pub fn export_type(ty: &'static dyn FsType, params_out: &mut Vec<KFsParam>) -> KFsTypeOps {
+    params_out.clear();
+    for p in ty.params() {
+        let mut n = [0u8; 24];
+        let b = p.name.as_bytes();
+        let l = b.len().min(23);
+        n[..l].copy_from_slice(&b[..l]);
+        let kind = match p.kind {
+            FsParamKind::Flag => KFSP_FLAG, FsParamKind::U64 => KFSP_U64, FsParamKind::Size => KFSP_SIZE,
+            FsParamKind::Mode => KFSP_MODE, FsParamKind::Uid => KFSP_UID, FsParamKind::Gid => KFSP_GID,
+            FsParamKind::Path => KFSP_PATH, FsParamKind::Fd => KFSP_FD, FsParamKind::Str | FsParamKind::Enum(_) => KFSP_STR,
+        };
+        params_out.push(KFsParam { name: n, kind, _pad: 0 });
+    }
+    let mut name = [0u8; 16];
+    let nb = ty.name().as_bytes();
+    let l = nb.len().min(15);
+    name[..l].copy_from_slice(&nb[..l]);
+    KFsTypeOps {
+        size: core::mem::size_of::<KFsTypeOps>() as u32,
+        flags: ty.flags().0,
+        name,
+        params: params_out.as_ptr(),
+        nparams: params_out.len(),
+        get_tree: t_get_tree,
+    }
+}
+
+/// Register `ty` with the kernel (module init). `owner` is `kmod_rt::owner()`.
+pub fn register(owner: kmod_abi::KmodId, ty: &'static dyn FsType) -> Result<Registration, i32> {
+    let mut params = Vec::new();
+    let ops = export_type(ty, &mut params);
+    let tctx = Box::into_raw(Box::new(ty));
+    let h = unsafe { sys_fs::kapi_fs_register(owner, &ops, tctx as usize) };
+    if h <= 0 {
+        drop(unsafe { Box::from_raw(tctx) });
+        return Err(if h == 0 { -22 } else { h as i32 });
+    }
+    Ok(Registration { handle: h, tctx })
+}
+
+/// Unregister (module exit). Err(-16) while a superblock of the type is live.
+pub fn unregister(r: Registration) -> Result<(), (i32, Registration)> {
+    match unsafe { sys_fs::kapi_fs_unregister(r.handle) } {
+        0 | -2 => { drop(unsafe { Box::from_raw(r.tctx) }); Ok(()) }
+        e => Err((e, r)),
+    }
+}

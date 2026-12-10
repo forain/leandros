@@ -225,6 +225,8 @@ pub struct FsContext {
     pub rdonly: bool,
     /// Last explicit `ro`/`rw` parameter (None = unspecified; reconfigure then keeps the mode).
     pub ro_req: Option<bool>,
+    /// Block-device registry index the kernel resolved `source` to (module file systems; None = no device).
+    pub dev: Option<usize>,
 }
 impl FsContext {
     pub fn param(&self, name: &str) -> Option<&Option<String>> {

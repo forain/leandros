@@ -358,6 +358,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-fs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-abi",
+]
+
+[[package]]
 name = "kmod-gpu"
 version = "0.1.0"
 dependencies = [

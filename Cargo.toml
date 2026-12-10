@@ -31,6 +31,7 @@ members = [
     "lib/xfs-log",
     "lib/instsetup",
     "lib/kmod-abi",
+    "lib/kmod-fs",
     "lib/seccomp-bpf",
     "lib/lockdep-core",
     "kvm",
