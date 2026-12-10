@@ -124,3 +124,13 @@ and behaves the same.
   block write path and that nothing but `kenv.rs` reaches a kernel crate.
 - **Not done here (lane kfsabi).** Interned type/fs names (`FsInfo::name` and the registry still hold
   `&'static str`), the C-ABI tables and `ModFs`.
+
+### fscoresplit measurements (perfab fs_xfs, x86_64 KVM, L only, 3 interleaved rounds x 5 reps, medians)
+
+Before = fsregistry (a3e31d25), after = fscoresplit. Host noise between runs far exceeds 3% on the cold rows, so
+only interleaved runs are compared (a back-to-back rerun of the same "before" image moved randread_cold from 47.6 to
+79.3 us). stat_hot_t1 2574 -> 2789 ns (+8%, the single-thread stat path is untouched by this lane: noise, the
+quiet runs gave 2550 vs 2530), stat_hot_t4 10768 -> 10467, open_close_t1 3691 -> 3568, open_close_t4 14037 ->
+12405, exec_small 162 -> 139 us, randread_4k_cached 13.2 -> 4.6 us (the old path parsed the inode on every read;
+the generic path takes size/type from the attribute cache), randread_4k_cold 71.8 -> 56.4 us, seqread_cached 5.3
+-> 8.0 GB/s, mmap_fault_cached +3.5% and mmap_fault_cold +4.9% (inside the run-to-run IQR).
