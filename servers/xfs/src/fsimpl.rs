@@ -17,11 +17,23 @@ pub(crate) struct XfsFs {
     /// reads the on-disk directory once, not once per buffer, and one directory being listed does
     /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
     dents: Mutex<Vec<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
+    /// Parsed inodes the page-cache fills read through (one `read_run` per readahead run: the kernel's
+    /// generic read path calls it per run, not once per read). The volume is read-only and fenced, so an
+    /// inode never changes while mounted; cleared by drop_caches. Small LRU, most recent last.
+    runs: Mutex<Vec<(u64, Arc<Inode>)>>,
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()) } }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
+    fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
+        if let Some(e) = self.runs.lock().iter().find(|e| e.0 == ino.0) { return Ok(e.1.clone()); }
+        let ip = Arc::new(self.m.iget(ino.0).map_err(|e| Errno(-e))?);
+        let mut g = self.runs.lock();
+        if g.len() >= 8 { g.remove(0); }
+        g.push((ino.0, ip.clone()));
+        Ok(ip)
+    }
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
@@ -87,7 +99,7 @@ impl fscore::SuperOps for XfsFs {
         })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
-    fn drop_block_caches(&self) { self.m.fs.dev().drop_cache(); }
+    fn drop_block_caches(&self) { self.runs.lock().clear(); self.m.fs.dev().drop_cache(); }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
@@ -181,8 +193,7 @@ impl fscore::FileOps for XfsFs {
 
 impl fscore::AddressSpaceOps for XfsFs {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
-        let m = self.mount()?;
-        let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
-        m.fs.read_file(&ip, off, buf).map_err(ferr)
+        let ip = self.run_inode(ino)?;
+        self.m.fs.read_file(&ip, off, buf).map_err(ferr)
     }
 }

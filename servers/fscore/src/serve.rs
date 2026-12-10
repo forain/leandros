@@ -314,6 +314,14 @@ impl Serve {
         Ok(IView { attr, gen: attr.gen, acl })
     }
 
+    /// The cached attributes of `ino` when their TTL is forever (and the namespace epoch is current).
+    #[cfg(feature = "kstore")]
+    fn iview_forever(&self, ino: u64) -> Option<Attr> {
+        let ep = self.epoch();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        b.v.iter().find(|e| e.ino == ino && e.epoch == ep && e.expires == TTL_FOREVER).map(|e| e.attr)
+    }
+
     /// The cached attributes of `ino` if still valid; never asks the filesystem.
     pub fn iview_peek(&self, host: &dyn Host, ino: u64) -> Option<Attr> {
         let ep = self.epoch();
@@ -544,11 +552,13 @@ impl Serve {
     #[cfg(feature = "kstore")]
     fn pc_read(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize {
         if len == 0 { return 0; }
-        let size = match self.fs.getattr(Ino(ino)) {
-            Ok(a) if pos >= a.size => return 0,
-            Ok(a) => (a.size, a.mode & S_IFMT == S_IFREG),
-            Err(e) => return e.neg() as isize,
+        // Size and type: the cached attributes when they never expire (a local file system), else the filesystem.
+        let a = match self.iview_forever(ino) {
+            Some(a) => a,
+            None => match self.fs.getattr(Ino(ino)) { Ok(a) => a, Err(e) => return e.neg() as isize },
         };
+        if pos >= a.size { return 0; }
+        let size = (a.size, a.mode & S_IFMT == S_IFREG);
         // An unbound mount id makes the key unrepresentable: the read goes uncached.
         let mut sb = self.sb.load(Relaxed);
         if sb == u32::MAX {

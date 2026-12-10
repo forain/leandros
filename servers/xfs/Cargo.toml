@@ -10,13 +10,13 @@ edition.workspace = true
 crate-type = ["rlib"]
 
 [dependencies]
-ipc        = { path = "../../ipc" }
-sched      = { path = "../../sched" }
+# kernel crates: named by src/kenv.rs only (the module seam)
 mm         = { path = "../../mm" }
 drivers    = { path = "../../drivers" }
 spin       = "0.9"
 vfs-server = { path = "../vfs" }
-fscore     = { path = "../fscore", features = ["kernel", "kstore"] }
+# module-facing subset only: no fast table, serve, filemap or kstore (the kernel owns those)
+fscore     = { path = "../fscore", default-features = false }
 xattr      = { path = "../xattr" }
 xfs-core   = { path = "../../lib/xfs-core" }
 xfs-log    = { path = "../../lib/xfs-log" }

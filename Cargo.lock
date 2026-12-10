@@ -950,9 +950,7 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "fscore",
- "ipc",
  "mm",
- "sched",
  "spin",
  "vfs-server",
  "xattr",
