@@ -150,8 +150,8 @@ def main():
         check("device mount: rmmod refused", re.search(r"BUSY2_RC=[1-9]", o) is not None, o.strip()[-300:])
         check("umount then rmmod", "UM2_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])
         check("type gone and module unlisted after rmmod", re.search(r"RM_RC=0\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
-        o = run("mount -t hellofs -o ro none /mnt/h; echo GONE_MNT_RC=$?; echo G_END")
-        check("mount after unload fails (no type)", re.search(r"GONE_MNT_RC=[1-9]", o) is not None, o.strip()[-200:])
+        o = run("mount -t hellofs -o ro none /mnt/h; echo GONE_MNT_RC=$?; umount /mnt/h; kmodctl rmmod hellofs; echo GONE_RM_RC=$?; echo G_END")
+        check("mount after unload autoloads the type again (fs alias)", "GONE_MNT_RC=0" in o and "GONE_RM_RC=0" in o, o.strip()[-200:])
         for i in range(1, 4):
             o = run("kmodctl load hellofs; echo LD_RC=$?; mount -t hellofs -o ro none /mnt/h; echo MNT_RC=$?; cat /mnt/h/hello.txt; kmodctl rmmod hellofs; echo BUSY_RC=$?; "
                     "umount /mnt/h; echo UM_RC=$?; kmodctl rmmod hellofs; echo RM_RC=$?; echo CY_END")
