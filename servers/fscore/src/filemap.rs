@@ -415,7 +415,7 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
         Ok(g) => g.min(PG),
         Err(e) => { st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1); return Err(FillErr::Io(e)); }
     };
-    buf[got..].fill(0);
+    if mode == Mode::Zero { buf[..poff].fill(0); buf[poff + n..].fill(0); } else { buf[got..].fill(0); } // a new page: the span the copy overwrites needs no zeroing
     let left = st.copy_from(unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
