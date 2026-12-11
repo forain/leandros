@@ -72,3 +72,25 @@ Farm (explicit suite list, default flipped on at the tested commit bf0e01f0): f2
 f2fscrash f2fsfull f2fsorphan f2fsstress ostree orphanreuse odirect vfs mnt svc podsmoke memfs ksync: x86_64 and
 aarch64 both `overall: PASS`, 0 failed. (f2fsatomic and the f2fs checks inside `regress` run only in the merge
 queue; `f2fscrashlx*` need the box and are opt-in.)
+
+## Follow-up lane f2fsmnt (2026-12-11): default stays OFF
+
+Changes: `Attr::attributes` bit `ATTR_NO_ACL` (internal, never reported; f2fs sets it when the inode has no xattr area,
+inline or node), so `seed` after create caches the child's view and the unlink's `lookup_child` no longer costs a mount
+hold (an ACL could only come from an xattr); a negative dentry is installed after a clean unlink/rmdir when no other
+invalidation ran meanwhile (`inval_seq == seq0 + 3`, the three of our own).
+
+Per-mount lock split (goal 1) was not done on purpose: every perfab row has ONE hot f2fs mount, so a per-mount lock is
+the same lock under the same contention; it only pays with several busy f2fs volumes. What moves the rows is fewer
+holds per op and a shared-read metadata cache (much bigger). Only `with_mount` / `lock_mounts` (22 + 15 sites), the
+checkpoint ordering (CP_MUTEX before F2FS_MOUNTS) and the `MountsGuard` HOLD_* statics would need touching.
+
+Numbers (x86_64 KVM, 5 reps interleaved, medians; off = `fscore.fs=-f2fs`; host load avg 2.3-3.0, other lanes' guests
+running): create_unlink_t1 14876 -> on 16881 (1.13, was 1.17), t4 63072 / 71903 (1.14, was 1.24), untar_sim 13 / 17
+us (1.31, noisy), getdents hot 23 / 53 (2.30), getdents cold 208 / 228 (1.10), mmap_fault_cached 269 / 357 (1.33; was
+0.94 before: noise or the neighbour load), open_close_t4 1.08; faster than legacy: stat_hot t1/t4 0.79/0.59,
+stat_missing 0.74, randread 0.26/0.25, seqread_cached 1.69x, exec 0.91, dropcheck hot 0.66.
+Not flipped: create_unlink, untar and getdents still lose. Remaining steps: refresh the parent's cached attr from the
+op result instead of `drop_inode` (needs a trait return and an ordering rule so two creators cannot install an older
+parent attr: TTL is forever), streaming readdir into the sink.
+Farm (flip on a throwaway branch, same 17 suites): x86_64 overall PASS (19 commands, 0 boots failed).
