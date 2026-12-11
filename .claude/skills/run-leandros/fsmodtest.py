@@ -163,7 +163,7 @@ def main():
         for i in range(3):
             o = run("kmodctl load xfs; echo LD_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNT_RC=$?; "
                     "%s; treehash; kmodctl rmmod xfs; echo BUSY_RC=$?; umount /mnt/x; echo UM_RC=$?; "
-                    "kmodctl rmmod xfs; echo RM_RC=$?; grep -c xfs /proc/filesystems; echo CY_END" % (HASHFN, dev), 300)
+                    "kmodctl rmmod xfs; echo RM_RC=$?; grep -c xfs /proc/filesystems; echo CY_END" % (dev, HASHFN), 300)
             hs = re.findall(r"^[0-9a-f]{64}", o, re.M)
             check(f"reload cycle {i + 1}: load, mount, same tree hash, EBUSY, umount, rmmod",
                   "LD_RC=0" in o and "MNT_RC=0" in o and re.search(r"BUSY_RC=[1-9]", o) is not None and "UM_RC=0" in o and "RM_RC=0" in o
