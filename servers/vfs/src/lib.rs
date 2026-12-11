@@ -2801,7 +2801,116 @@ pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"me
 /// True when `path` (absolute) is a /proc file the synth mount answers, so the old intercepts and RAMFS entries stand aside.
 fn proc_synth_owned(path: &[u8]) -> bool {
     PROC_SYNTH_ON.load(atomic::Ordering::Acquire)
-        && path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
+        && (path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
+            || (path.starts_with(b"/proc/sys/") && proc_sys_kind(path).is_some()))
+}
+
+/// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
+/// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
+#[derive(Clone, Copy)]
+enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid }
+fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
+    match path {
+        b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
+        _ => {}
+    }
+    if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
+    if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
+    path.strip_prefix(b"/proc/sys/net/").and_then(sched::ns::netctl_find).map(SysK::Net)
+}
+/// Every synth-owned /proc/sys file as a path relative to /proc (`sys/...`), for building the tree.
+pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
+    let mut v = alloc::vec::Vec::new();
+    v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
+    for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
+    for n in ["max_queued_events", "max_user_instances", "max_user_watches", "events_queued", "events_coalesced", "events_overflow", "instances", "watches"] {
+        v.push(alloc::format!("sys/fs/inotify/{}", n));
+    }
+    for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
+    v
+}
+/// True when the synth mount owns `/proc<rem>` (`rem` = `/sys/...`).
+pub fn proc_sys_claim(rem: &[u8]) -> bool {
+    if !rem.starts_with(b"/sys/") { return false; }
+    let mut p = [0u8; 160];
+    if rem.len() + 5 > p.len() { return false; }
+    p[..5].copy_from_slice(b"/proc"); p[5..5 + rem.len()].copy_from_slice(rem);
+    proc_sys_kind(&p[..5 + rem.len()]).is_some()
+}
+
+/// Text of the owned sysctl `/proc<rem>` as seen by task `pid` (its netns / user namespace).
+pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    let Some(k) = proc_sys_kind(&p) else { return };
+    let mut d = [0u8; 12];
+    match k {
+        SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
+        SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Duid => {
+            let (du, n) = sched::ns::dhcp6_duid();
+            for i in 0..n { out.push(b"0123456789abcdef"[(du[i] >> 4) as usize]); out.push(b"0123456789abcdef"[(du[i] & 15) as usize]); }
+            out.push(b'\n');
+        }
+    }
+}
+
+fn trim_nl(mut s: &[u8]) -> &[u8] {
+    while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
+    s
+}
+/// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
+pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    let k = proc_sys_kind(&p).ok_or(-2)?;
+    let count = data.len();
+    let num = |t: &[u8]| -> Result<u64, i32> {
+        if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
+        Ok(t.iter().fold(0u64, |v, &d| v.saturating_mul(10).saturating_add((d - b'0') as u64)))
+    };
+    match k {
+        SysK::Net(k) => {
+            let ns = sched::ns::netns_of(pid);
+            if !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) { return Err(-13); }
+            let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
+        SysK::NsLim(c) => {
+            if !nslimit_may_write(pid) { return Err(-13); }
+            let v = num(trim_nl(&data[..count.min(15)]))?.min(u32::MAX as u64) as u32;
+            let r = sched::ns::limit_set_in(sched::ns::userns_of(pid), c, v);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
+        SysK::Inot(k) => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let v = num(trim_nl(&data[..count.min(15)]))? as usize;
+            inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::DropCaches => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let t = trim_nl(&data[..count.min(15)]);
+            if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
+            do_drop_caches((t[0] - b'0') as u32);
+            Ok(count)
+        }
+        SysK::Duid => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
+            if s.len() % 2 != 0 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return Err(-22); }
+            let hv = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+            let mut d = [0u8; sched::ns::DUID_MAX];
+            let l = s.len() / 2;
+            if l > d.len() || (l != 0 && l < 3) { return Err(-22); }
+            for i in 0..l { d[i] = hv(s[2 * i]) << 4 | hv(s[2 * i + 1]); }
+            if !sched::ns::set_dhcp6_duid(&d[..l]) { return Err(-22); }
+            Ok(count)
+        }
+    }
 }
 
 /// Text of a global read-only /proc file (`/proc/<name>` without the directory) appended to `out`; false when `name` is

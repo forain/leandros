@@ -31,7 +31,23 @@ const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13
 
 /// Which remainders (`/name`, relative to `/proc`) the mount claims.
 fn claim(rem: &[u8]) -> bool {
+    if rem.starts_with(b"/sys/") { return vfs_server::proc_sys_claim(rem); }
     match rem.strip_prefix(b"/") { Some(n) => NAMES.iter().any(|x| *x == n), None => false }
+}
+
+fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
+
+/// `/proc/sys/**` files: show and store see the caller, so values are per network / user namespace.
+fn build_sys(fs: &Synth) {
+    for path in vfs_server::proc_sys_files() {
+        let rem: alloc::vec::Vec<u8> = { let mut v = alloc::vec::Vec::with_capacity(path.len() + 1); v.push(b'/'); v.extend_from_slice(path.as_bytes()); v };
+        let rem2 = rem.clone();
+        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_sys_show(&rem, cx.pid, o); });
+        let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&rem2, cx.pid, d).map_err(errno));
+        let mut sp = Spec::attr_cx_rw(show, store);
+        if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+        let _ = fs.add_path(&path, sp);
+    }
 }
 
 struct Mnt { #[allow(dead_code)] port: u32 }
@@ -56,6 +72,7 @@ fn caller_cx() -> fscore::types::Cx {
 }
 
 fn build(fs: &Synth) {
+    build_sys(fs);
     for n in NAMES {
         let spec = if *n == b"cmdline" || *n == b"mounts" {
             let name: &'static [u8] = n;
