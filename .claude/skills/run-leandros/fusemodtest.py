@@ -103,7 +103,7 @@ def main():
 
     # start the mini daemon on /mnt/f and wait until the kernel lists the mount (mount(2) itself does not wait for INIT)
     UP = ("fup() { /bin/fusemini /mnt/f & FP=$!; n=0; while ! grep -q ' /mnt/f ' /proc/mounts && [ $n -lt 400 ]; do n=$((n+1)); done; }; "
-          "fdown() { umount /mnt/f; wait $FP; }")
+          "fwait() { n=0; while [ -d /proc/$FP ] && [ $n -lt 3000 ]; do n=$((n+1)); done; }; fdown() { umount /mnt/f; fwait; }")
     try:
         rc, out = d("start", arch, timeout=300)
         if rc:
@@ -161,8 +161,8 @@ def main():
         for rnd in (1, 2):
             script = (MEMFN + "; " + UP + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; "
                       "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod fuse >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
-                      "while [ $i -lt 100 ]; do i=$((i+1)); fup; if cat /mnt/f/hello >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi; umount /mnt/f >/dev/null 2>&1 || echo UMFAIL; wait $FP; done; "
-                      "rm -f /tmp/go; wait $B; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -c ZOMBIE /proc/modules; grep ' /mnt/f ' /proc/mounts | wc -l; "
+                      "while [ $i -lt 100 ]; do i=$((i+1)); fup; if cat /mnt/f/hello >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi; umount /mnt/f >/dev/null 2>&1 || echo UMFAIL; fwait; done; "
+                      "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -c ZOMBIE /proc/modules; grep ' /mnt/f ' /proc/mounts | wc -l; "
                       "kmodctl rmmod fuse >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^fuse ' /proc/modules; "
                       "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END")
             o = run(script, 580)
