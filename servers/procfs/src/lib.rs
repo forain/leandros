@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ipc::{port, Message};
 use spin::Mutex;
 
-use fscore::synth::{Show, Spec, Synth};
+use fscore::synth::{Show, ShowCx, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -49,9 +49,21 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
     unsafe { sched::uaccess::copy_raw(dst, src, len) }
 }
 
+/// The reading task, for reads that reach the synth tree without a request context.
+fn caller_cx() -> fscore::types::Cx {
+    let pid = sched::current_pid() as u32;
+    fscore::types::Cx { pid, caps: u64::MAX, ..fscore::types::Cx::default() }
+}
+
 fn build(fs: &Synth) {
     for n in NAMES {
-        let spec = if *n == b"version" { Spec::text(core::str::from_utf8(VERSION).unwrap_or("")) } else {
+        let spec = if *n == b"cmdline" || *n == b"mounts" {
+            let name: &'static [u8] = n;
+            let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_show_cx(name, cx.pid, o); });
+            let mut sp = Spec::attr_cx(show);
+            if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+            sp
+        } else if *n == b"version" { Spec::text(core::str::from_utf8(VERSION).unwrap_or("")) } else {
             let name: &'static [u8] = n;
             let show: Show = Arc::new(move |o: &mut Vec<u8>| { vfs_server::proc_global_show(name, o); });
             let mut sp = Spec::attr(show);
@@ -68,6 +80,7 @@ pub fn mount() -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("proc", copy, copy);
+    fs.set_caller(caller_cx);
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs, "/proc");

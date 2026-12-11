@@ -32,6 +32,9 @@ pub const POLLERR: u32 = 0x0008;
 
 /// Produces the full text of an attribute (called at offset 0 of a read, outside every lock).
 pub type Show = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
+/// Like [`Show`] with the caller (pid, credentials) of the read; the generic hook that lets /proc and /sys files differ per
+/// reader (cmdline redaction, per-namespace views).
+pub type ShowCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 /// Consumes a write to an attribute; returns the bytes accepted or an errno.
 pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
@@ -46,6 +49,8 @@ pub enum Kind {
     Dir(Option<Arc<dyn DirProvider>>),
     /// Attribute file: `show` (None = write-only), `store` (None = read-only).
     Attr { show: Option<Show>, store: Option<Store>, size: u64 },
+    /// Attribute file whose `show` sees the caller (`store` already does).
+    AttrCx { show: ShowCx, store: Option<Store>, size: u64 },
     Link(LinkTarget),
     /// Fixed bytes (PCI config space, ACPI tables).
     Bin(Arc<[u8]>),
@@ -65,6 +70,8 @@ impl Spec {
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
     pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
     pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
     pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
@@ -111,7 +118,7 @@ struct Node {
     gid: Option<u32>,
 }
 
-struct Handle { snap: Vec<u8>, have: bool, seen: u64, wr: bool }
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool }
 
 struct St {
     nodes: BTreeMap<u64, Node>,
@@ -130,6 +137,8 @@ pub struct Synth {
     copy_out: fn(*mut u8, *const u8, usize) -> usize,
     /// Copy from the caller's buffer; returns the bytes NOT copied.
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
+    /// The calling task's context for reads that arrive without one (`read_user`); 0 = `Cx::root()`.
+    caller: core::sync::atomic::AtomicUsize,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -148,7 +157,17 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
+    pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
+    fn caller_cx(&self) -> Cx {
+        match self.caller.load(core::sync::atomic::Ordering::Acquire) {
+            0 => Cx::root(),
+            // SAFETY: only `set_caller` stores a nonzero value, and it is a `fn() -> Cx`.
+            f => unsafe { core::mem::transmute::<usize, fn() -> Cx>(f)() },
+        }
     }
 
     // ── tree building ───────────────────────────────────────────────────────────────────────
@@ -275,7 +294,7 @@ impl Synth {
         let perm = n.mode.unwrap_or(n.spec.mode) & 0o7777;
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
-            Kind::Attr { size, .. } => (S_IFREG, *size, 1),
+            Kind::Attr { size, .. } | Kind::AttrCx { size, .. } => (S_IFREG, *size, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
@@ -352,10 +371,11 @@ impl Synth {
         }
     }
 
-    fn snapshot(&self, ino: u64) -> R<(Vec<u8>, u64)> {
+    fn snapshot(&self, ino: u64, cx: &Cx) -> R<(Vec<u8>, u64)> {
         let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
         match kind {
             Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
+            Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((v, ver)) }
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((b.to_vec(), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -498,10 +518,12 @@ impl FileOps for Synth {
         if let Kind::Attr { store, show, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
             if !wr && show.is_none() { return Err(EACCES); }
+        } else if let Kind::AttrCx { store, .. } = &n.spec.kind {
+            if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
         let seen = n.ver;
         let fh = st.next_fh; st.next_fh += 1;
-        st.handles.insert(fh, Handle { snap: Vec::new(), have: false, seen, wr });
+        st.handles.insert(fh, Handle { snap: Arc::new(Vec::new()), have: false, seen, wr });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
     fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
@@ -516,25 +538,21 @@ impl FileOps for Synth {
             _ => Ok(base),
         }
     }
-    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         let need = { let st = self.st.lock(); match st.handles.get(&fh.0) { Some(h) => off == 0 || !h.have, None => return self.read_user(ino, off, dst, len) } };
         if need {
-            let (snap, ver) = self.snapshot(ino.0)?;
+            let (snap, ver) = self.snapshot(ino.0, cx)?;
             let mut st = self.st.lock();
-            if let Some(h) = st.handles.get_mut(&fh.0) { h.snap = snap; h.have = true; h.seen = ver; }
+            if let Some(h) = st.handles.get_mut(&fh.0) { h.snap = Arc::new(snap); h.have = true; h.seen = ver; }
         }
-        // Copy only the requested window out of the lock (the user copy may fault).
-        let win = {
-            let st = self.st.lock();
-            let h = st.handles.get(&fh.0).ok_or(EBADF)?;
-            let o = (off as usize).min(h.snap.len());
-            h.snap[o..o + (h.snap.len() - o).min(len)].to_vec()
-        };
-        self.read_window(&win, 0, dst, len)
+        // Copy the window out of the lock (the user copy may fault): the snapshot is shared, not cloned.
+        let snap = { let st = self.st.lock(); st.handles.get(&fh.0).ok_or(EBADF)?.snap.clone() };
+        self.read_window(&snap, off, dst, len)
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.revalidate(ino.0)?;
-        let (snap, _) = self.snapshot(ino.0)?;
+        let cx = self.caller_cx();
+        let (snap, _) = self.snapshot(ino.0, &cx)?;
         self.read_window(&snap, off, dst, len)
     }
     fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
@@ -544,7 +562,7 @@ impl FileOps for Synth {
         let store = {
             let st = self.st.lock();
             match st.handles.get(&fh.0) { Some(h) if h.wr => {} _ => return Err(EBADF) }
-            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
+            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
         };
         let len = len.min(4096);
         let mut buf = alloc::vec![0u8; len];

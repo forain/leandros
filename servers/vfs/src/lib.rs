@@ -2797,7 +2797,7 @@ pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static 
 /// True once the partial /proc synth mount is registered (procfs.synth=1).
 static PROC_SYNTH_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
 /// Top-level /proc names the synth mount serves (moved off the path intercepts; `version` is static text there).
-pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"meminfo", b"stat", b"cpuinfo", b"interrupts", b"partitions", b"diskstats"];
+pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"meminfo", b"stat", b"cpuinfo", b"interrupts", b"partitions", b"diskstats", b"cmdline", b"mounts"];
 /// True when `path` (absolute) is a /proc file the synth mount answers, so the old intercepts and RAMFS entries stand aside.
 fn proc_synth_owned(path: &[u8]) -> bool {
     PROC_SYNTH_ON.load(atomic::Ordering::Acquire)
@@ -2807,13 +2807,35 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 /// Text of a global read-only /proc file (`/proc/<name>` without the directory) appended to `out`; false when `name` is
 /// not one of the generated files. Caller-independent (the `root`-dependent files stay on the intercept path).
 pub fn proc_global_show(name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
-    let mut path = alloc::vec::Vec::with_capacity(6 + name.len());
-    path.extend_from_slice(b"/proc/"); path.extend_from_slice(name);
-    let mut buf = alloc::vec![0u8; TMP_BUF_SIZE];
-    let Ok(arr) = <&mut [u8; TMP_BUF_SIZE]>::try_from(&mut buf[..]) else { return false };
-    match gen_proc_system_content(&path, false, arr) {
+    let mut path = [0u8; 40];
+    if name.len() + 6 > path.len() { return false; }
+    path[..6].copy_from_slice(b"/proc/"); path[6..6 + name.len()].copy_from_slice(name);
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    match gen_proc_system_content(&path[..6 + name.len()], false, &mut buf) {
         Some(n) => { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); true }
         None => false,
+    }
+}
+
+/// Caller-aware /proc files of the synth mount (`pid` = the reading task): `cmdline` (redacted unless the reader is host
+/// root and the boot opted in) and `mounts` (the reader's mount namespace).
+pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
+    match name {
+        b"cmdline" => {
+            if let Some(c) = *KERNEL_CMDLINE.lock() {
+                if host_root_of(pid) && c.split_ascii_whitespace().any(|t| t == "cmdline.raw=1") { out.extend_from_slice(c.as_bytes()); }
+                else { cmdline_redact::redact(c, |piece| out.extend_from_slice(piece.as_bytes())); }
+            }
+            out.push(b'\n');
+            true
+        }
+        b"mounts" => {
+            let mut buf = [0u8; TMP_BUF_SIZE];
+            let n = gen_mount_view(sched::ns::mntns_of(pid), false, &mut buf);
+            out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]);
+            true
+        }
+        _ => false,
     }
 }
 
