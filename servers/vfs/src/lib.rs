@@ -2948,6 +2948,16 @@ pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> boo
     }
 }
 
+/// Target text of `/proc/self` (`thread` false: "<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>") for task `me`,
+/// numbered in the reader's pid namespace.
+pub fn proc_self_link_text(thread: bool, me: u32, out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    let mut s = alloc::string::String::new();
+    let tg = pv(sched::tgid_of(me));
+    let _ = if thread { write!(s, "{}/task/{}", tg, pv(me)) } else { write!(s, "{}", tg) };
+    out.extend_from_slice(s.as_bytes());
+}
+
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):
 /// a module that owns the disk must not unload meanwhile.
 static MOUNT_PINS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
@@ -17219,7 +17229,7 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
 
     // /proc/self -> "<tgid>", /proc/thread-self -> "<tgid>/task/<tid>", both
     // numbered in the reader's pid namespace.
-    if raw == b"/proc/self" || raw == b"/proc/thread-self" {
+    if (raw == b"/proc/self" || raw == b"/proc/thread-self") && !PROC_SYNTH_ON.load(atomic::Ordering::Acquire) {
         let me = sched::current_pid();
         let tgv = pv(sched::tgid_of(me));
         let mut tmp = [0u8; 48];
@@ -19247,8 +19257,8 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     {
         let mut tb = [0u8; 64];
         let had_slash = path.len() > 1 && path.ends_with(b"/");
-        if let Some(n) = proc_self_target(strip_trailing_slash(path), &mut tb) {
-            if !follow && !had_slash {
+        if let Some(n) = proc_self_target(strip_trailing_slash(path), &mut tb).filter(|_| follow || had_slash || !PROC_SYNTH_ON.load(atomic::Ordering::Acquire)) {
+            if !follow && !had_slash && !PROC_SYNTH_ON.load(atomic::Ordering::Acquire) {
                 write_stat_owned(stat_ptr, 0o120777, (n - 6) as u64, path_ino(strip_trailing_slash(path), 7), 0, 0);
                 return ok_reply();
             }

@@ -32,6 +32,7 @@ const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13
 /// Which remainders (`/name`, relative to `/proc`) the mount claims.
 fn claim(rem: &[u8]) -> bool {
     if rem.starts_with(b"/sys/") { return vfs_server::proc_sys_claim(rem); }
+    if rem == b"/self" || rem == b"/thread-self" { return true; }
     match rem.strip_prefix(b"/") { Some(n) => NAMES.iter().any(|x| *x == n), None => false }
 }
 
@@ -73,6 +74,10 @@ fn caller_cx() -> fscore::types::Cx {
 
 fn build(fs: &Synth) {
     build_sys(fs);
+    for (name, thread) in [("self", false), ("thread-self", true)] {
+        let f: fscore::synth::LinkFnCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| vfs_server::proc_self_link_text(thread, cx.pid, o));
+        let _ = fs.add_path(name, Spec::link_cx(f));
+    }
     for n in NAMES {
         let spec = if *n == b"cmdline" || *n == b"mounts" {
             let name: &'static [u8] = n;
