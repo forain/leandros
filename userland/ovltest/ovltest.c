@@ -36,7 +36,7 @@ static int npass, nfail;
 
 static void check(const char *name, int ok)
 {
-    printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    if (ok) printf("PASS %s\n", name); else printf("FAIL %s (errno %d)\n", name, errno);
     if (ok) npass++; else nfail++;
 }
 

@@ -10461,9 +10461,10 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let has_upper = o.upper.is_some();
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
     let userxattr = o.userxattr || (has_upper && cred.euid != 0);
+    let want_ro = c.flags & 1 != 0;
     let built = match work {
-        Some(w) => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-        None => overlay_server::OvlFs::new(layers, false, userxattr, cx),
+        Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
+        _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
     };
     let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
@@ -10477,6 +10478,11 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                 if let Some(key) = fscore::fast::key_of_port(port, ino) {
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
                 }
+            }));
+            // Data written through the overlay patches the cached pages in place (mappings see it).
+            fs2.set_patch(alloc::sync::Arc::new(move |ino, off, data| {
+                use fscore::filemap::PageStore;
+                if let Some(key) = fscore::fast::key_of_port(port, ino) { fscore::kstore::KSTORE.update_cached(key, off, data); }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, ports, mid));
