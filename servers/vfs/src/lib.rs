@@ -2898,6 +2898,10 @@ pub fn proc_comm_store(vname: &[u8], data: &[u8], reader: u32) -> Result<usize, 
     Ok(data.len())
 }
 
+/// True for the `/proc` directory itself once the synth mount serves its root (open, stat and listing), so the RAMFS
+/// directory entry stands aside.
+fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.load(atomic::Ordering::Acquire) }
+
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
@@ -11072,7 +11076,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
             if found.is_none() {
                 for &dir in RAMFS_DIRS {
-                    if lookup_path == dir {
+                    if lookup_path == dir && !proc_root_on_synth(dir) {
                         found = Some(VnodeKind::RamFile { data: dir, pos: 0, is_dir: true });
                         break;
                     }
@@ -19423,7 +19427,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(lookup_path) = should_lookup_ramfs(path) {
         // Known static directories.
         for &dir in RAMFS_DIRS {
-            if lookup_path == dir {
+            if lookup_path == dir && !proc_root_on_synth(dir) {
                 write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
                 return ok_reply();
             }
