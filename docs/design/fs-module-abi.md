@@ -97,6 +97,12 @@ The macro emits them as NUL-separated strings in the `.kmod.alias` section; `kmo
 (`fs [a-z0-9_-]{1,31}` or `char <major> <minor>`), appends the module name and writes them to `modules.alias`
 (`fs hellofs hellofs`, `char 10 230 hellofs`). The kernel parses the same file as the driver aliases
 (`kmod_abi::alias`, rows `BUS_FS` / `BUS_CHAR`).
+A third form `devnode <name> <major> <minor> <octal mode>` (Linux `modules.devname`) declares a static node
+`/dev/<name>`: at boot (`kmod::autoload::make_devnodes`) the vfs registers a placeholder dynamic device
+(`dev_id` `DEVNODE_PENDING`, port 0) so the node stats (`dyn_dev_meta`, 0666 for 10:229), lists and opens before the
+module exists. `handle_open` of a placeholder runs the `char` alias autoload and retries once (ENXIO when nothing
+loads); the module's own `register_device*` replaces the placeholder, and `unregister_device` puts it back, so a
+later open reloads the module. `modules/fuse` declares `devnode fuse 10 229 0666`.
 
 - `fstype::get_or_load(name)` is `get` plus one retry: on a miss it asks `autoload::fs_hook`, which loads the module
   of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (host path) and `fsopen(2)`
