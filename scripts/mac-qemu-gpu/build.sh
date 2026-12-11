@@ -97,6 +97,9 @@ ANGLE_DEPS=(
 ANGLE_VK_DEPS=(
   "vul https://github.com/KhronosGroup/Vulkan-Utility-Libraries/archive/634022187b2cd1e02e4793e75cdc569ed90e1f51.tar.gz a995530e9761333daa8cc63a2a7b4ed3f2d008258214ad5a16eb15d17666e3b6 third_party/vulkan-utility-libraries/src"
 )
+SLIRP_VER=4.9.8
+SLIRP_URL=https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$SLIRP_VER/libslirp-v$SLIRP_VER.tar.gz
+SLIRP_SHA=8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae
 ANGLE_VMA_REPO=https://chromium.googlesource.com/external/github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
 ANGLE_VMA_COMMIT=7e55b011e16182fc349149abbd3aaf3b1db46421
 
@@ -126,6 +129,20 @@ export CC=/usr/bin/clang CXX=/usr/bin/clang++ OBJC=/usr/bin/clang
 export MACOSX_DEPLOYMENT_TARGET=14.0
 BREW="$(brew --prefix)"
 export PATH="$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# in-place sed that works with both BSD and GNU sed
+sed_i() { if sed --version >/dev/null 2>&1; then sed -i "$@"; else sed -i '' "$@"; fi; }
+# the build tools (meson, gn, ANGLE scripts) need python3 >= 3.11; the CLT
+# python3 is 3.9. Fall back to a Homebrew python on a private shim dir.
+_pyok() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; }
+if ! _pyok python3; then
+    for _p in python3.13 python3.12 python3.11; do
+        if _pyok "$BREW/bin/$_p"; then
+            mkdir -p "$WORK/pyshim"; ln -sf "$BREW/bin/$_p" "$WORK/pyshim/python3"
+            export PATH="$WORK/pyshim:$PATH"; break
+        fi
+    done
+    _pyok python3 || { echo "python3 >= 3.11 required (brew install python@3.13)" >&2; exit 1; }
+fi
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$BREW/lib/pkgconfig:$BREW/share/pkgconfig"
 mkdir -p "$WORK/dl" "$PREFIX/lib"
 echo "prefix=$PREFIX work=$WORK SDKROOT=$SDKROOT"
@@ -182,11 +199,11 @@ stage_angle() {
          patch -s -p0 < "$PATCHES/angle-macports/$p"
      done
      patch -s -p1 < "$PATCHES/angle-clt-no-xcode.patch"
-     sed -i '' "s|@COMMIT_POSITION@|$ANGLE_POS|" src/commit_id.py
+     sed_i "s|@COMMIT_POSITION@|$ANGLE_POS|" src/commit_id.py
      local vkargs="angle_enable_vulkan=false"
      if [ "$ANGLE_VK" = 1 ]; then
          patch -s -p1 < "$PATCHES/angle-vulkan-moltenvk.patch"
-         sed -i '' "s|@ANGLE_VULKAN_LOADER@|$BREW/opt/vulkan-loader/lib/libvulkan.1.dylib|" \
+         sed_i "s|@ANGLE_VULKAN_LOADER@|$BREW/opt/vulkan-loader/lib/libvulkan.1.dylib|" \
              src/common/vulkan/libvulkan_loader.cpp
          vkargs="angle_enable_vulkan=true angle_use_custom_libvulkan=false
             angle_enable_swiftshader=false angle_enable_vulkan_validation_layers=false"
@@ -209,7 +226,7 @@ stage_angle() {
     rm -f "$PREFIX/lib/libGLESv1_CM.dylib" "$PREFIX/lib/pkgconfig/glesv1_cm.pc"
     # ANGLE installs headers the rest of the stack must not pick up
     rm -rf "$PREFIX/include/"{CL,GLX,WGL,GLSLANG,vulkan,platform} "$PREFIX/include/"*.h
-    sed -i '' "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/"{egl,glesv2}.pc
+    sed_i "s|^prefix=.*|prefix=$PREFIX|" "$PREFIX/lib/pkgconfig/"{egl,glesv2}.pc
     done_stamp angle
 }
 
@@ -220,7 +237,7 @@ stage_epoxy() {
     (cd "$WORK/libepoxy"
      patch -s -p1 < "$PATCHES/libepoxy-1.5.10-angle-macos.patch"
      # dlopen ANGLE by absolute path: no DYLD_* environment needed at runtime
-     sed -i '' "s|@ANGLE_LIBDIR@|$PREFIX/lib/|" src/dispatch_common.c
+     sed_i "s|@ANGLE_LIBDIR@|$PREFIX/lib/|" src/dispatch_common.c
      meson setup build --prefix="$PREFIX" --buildtype=release \
         -Degl=yes -Dglx=no -Dx11=false -Dtests=false \
         -Dc_args="-I$PREFIX/include" >/dev/null
@@ -259,6 +276,21 @@ stage_virgl() {
     done_stamp virgl
 }
 
+# libslirp built from source with a macOS patch: on a non-Linux host there is
+# no IP_RECVERR, so stock slirp never learns that a UDP destination refused
+# the datagram and never sends the guest an ICMP port-unreachable. The patch
+# connect()s the per-flow UDP socket so the kernel reports ECONNREFUSED.
+stage_slirp() {
+    stamp slirp && return 0
+    fetch "$SLIRP_URL" "$SLIRP_SHA" "libslirp-$SLIRP_VER.tar.gz"
+    unpack "libslirp-$SLIRP_VER.tar.gz" "$WORK/libslirp"
+    (cd "$WORK/libslirp" && patch -s -p1 < "$PATCHES/libslirp-$SLIRP_VER-macos-udp-refused.patch")
+    (cd "$WORK/libslirp"
+     meson setup build --prefix="$PREFIX" --buildtype=release --default-library=shared >/dev/null
+     meson compile -C build && meson install -C build >/dev/null)
+    done_stamp slirp
+}
+
 qemu_build() { # <build dir name> <install prefix>
     (cd "$WORK/qemu"
      rm -rf "$1" && mkdir -p "$1" && cd "$1"
@@ -273,11 +305,12 @@ qemu_build() { # <build dir name> <install prefix>
 
 stage_qemu() {
     stamp qemu && return 0
+    [ -f "$WORK/.stamp-slirp" ] || stage_slirp
     fetch "$QEMU_URL" "$QEMU_SHA" "qemu-$QEMU_VER.tar.xz"
     unpack "qemu-$QEMU_VER.tar.xz" "$WORK/qemu"
     (cd "$WORK/qemu" && patch -s -p1 < "$PATCHES/qemu-11.1-egl-angle-macos.patch")
     if [ "$ANGLE_VK" = 1 ]; then # ANGLE's default backend: Vulkan (ES 3.1)
-        sed -i '' 's|g_setenv("ANGLE_DEFAULT_PLATFORM", "metal", FALSE)|g_setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", FALSE)|' \
+        sed_i 's|g_setenv("ANGLE_DEFAULT_PLATFORM", "metal", FALSE)|g_setenv("ANGLE_DEFAULT_PLATFORM", "vulkan", FALSE)|' \
             "$WORK/qemu/ui/egl-helpers.c"
         grep -q '"ANGLE_DEFAULT_PLATFORM", "vulkan"' "$WORK/qemu/ui/egl-helpers.c"
     fi
@@ -314,11 +347,11 @@ for a in "$@"; do
     case "$a" in
         --force) FORCE=1 ;;
         --angle-vulkan) ;;
-        gn|angle|epoxy|virgl|qemu|venus) STAGES+=("$a") ;;
+        gn|angle|epoxy|virgl|slirp|qemu|venus) STAGES+=("$a") ;;
         *) echo "unknown stage/flag: $a" >&2; exit 2 ;;
     esac
 done
-[ ${#STAGES[@]} -gt 0 ] || STAGES=(gn angle epoxy virgl qemu)
+[ ${#STAGES[@]} -gt 0 ] || STAGES=(gn angle epoxy virgl slirp qemu)
 for s in "${STAGES[@]}"; do "stage_$s"; done
 
 cat <<EOF
