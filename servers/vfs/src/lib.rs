@@ -2562,10 +2562,18 @@ pub fn register_device_notify_open(path: &'static str, port: u32, dev_id: u32, m
 
 fn register_device_ex(path: &'static str, port: u32, dev_id: u32, major: u32, minor: u32, notify_open: bool) {
     let mut devices = DYNAMIC_DEVICES.lock();
-    if let Some(slot) = devices.iter_mut().find(|d| !d.in_use) {
-        *slot = DynamicDeviceEntry { path, port, dev_id, major, minor, in_use: true, notify_open };
+    // A `devnode` placeholder of the same path is replaced by the real device.
+    let pending = devices.iter().position(|d| d.in_use && d.dev_id == DEVNODE_PENDING && d.path == path);
+    let at = pending.or_else(|| devices.iter().position(|d| !d.in_use));
+    if let Some(i) = at {
+        devices[i] = DynamicDeviceEntry { path, port, dev_id, major, minor, in_use: true, notify_open };
     }
 }
+
+/// `dev_id` of a static device node whose module is not loaded (see [`create_boot_chardev`]).
+const DEVNODE_PENDING: u32 = 0xffff_fff0;
+/// Static device nodes declared by module `devnode` aliases: (path, major, minor).
+static DEVNODES: spin::Mutex<Vec<(&'static str, u32, u32)>> = spin::Mutex::new(Vec::new());
 
 /// Remove the dynamic device `(port, dev_id)` (a hot-unplugged input device):
 /// later opens of its path fail with ENOENT and it leaves getdents/stat. Fds
@@ -2574,7 +2582,15 @@ fn register_device_ex(path: &'static str, port: u32, dev_id: u32, major: u32, mi
 pub fn unregister_device(port: u32, dev_id: u32) -> bool {
     let mut devices = DYNAMIC_DEVICES.lock();
     match devices.iter_mut().find(|d| d.in_use && d.port == port && d.dev_id == dev_id) {
-        Some(slot) => { *slot = DynamicDeviceEntry::empty(); true }
+        Some(slot) => {
+            // A static `devnode` goes back to its placeholder, so the next open loads the module again.
+            let back = DEVNODES.lock().iter().find(|n| n.0 == slot.path).copied();
+            *slot = match back {
+                Some((path, major, minor)) => DynamicDeviceEntry { path, port: 0, dev_id: DEVNODE_PENDING, major, minor, in_use: true, notify_open: false },
+                None => DynamicDeviceEntry::empty(),
+            };
+            true
+        }
         None => false,
     }
 }
@@ -10662,16 +10678,22 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             // General lookup for RAMFS, initrd, and mounts
             let mut dev_num = None;
             let mut notify_open = false;
-            let mut found = {
+            let look = || {
                 let devices = DYNAMIC_DEVICES.lock();
                 devices.iter()
                     .find(|d| d.in_use && d.path.as_bytes() == lookup_path)
-                    .map(|d| {
-                        dev_num = Some((d.major, d.minor));
-                        notify_open = d.notify_open;
-                        VnodeKind::DynamicDevice { port: d.port, dev_id: d.dev_id, open_id: 0 }
-                    })
+                    .map(|d| (VnodeKind::DynamicDevice { port: d.port, dev_id: d.dev_id, open_id: 0 }, (d.major, d.minor), d.notify_open))
             };
+            let mut hit = look();
+            // A static `devnode` placeholder (module not loaded yet): its `char` alias loads the module,
+            // which registers the real device over the placeholder; the lookup is retried once.
+            if let Some((VnodeKind::DynamicDevice { dev_id: DEVNODE_PENDING, .. }, (maj, min), _)) = &hit {
+                let (maj, min) = (*maj, *min);
+                hit = if char_autoload(maj, min) { look() } else { None };
+                if matches!(&hit, Some((VnodeKind::DynamicDevice { dev_id: DEVNODE_PENDING, .. }, _, _)) | None) { return err_reply(-6); } // ENXIO
+            }
+            let mut found = None;
+            if let Some((k, dn, no)) = hit { found = Some(k); dev_num = Some(dn); notify_open = no; }
             // Device node permissions (see dyn_dev_meta): evdev is root:input
             // and the DRM primary node root:video, both 0660, as on Linux.
             if let Some((maj, min)) = dev_num {
@@ -16409,25 +16431,16 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
 }
 
 
-/// Create the static char node `/dev/<name>` (root:root, `mode`, no umask) at boot for a module
-/// `devnode` alias, so the first open of an unloaded module's device can autoload it (Linux
-/// `modules.devname`). 0 or -EEXIST when the node is already there; other errors are negative errnos.
-pub fn create_boot_chardev(name: &str, mode: u16, major: u32, minor: u32) -> i32 {
-    let path = alloc::format!("/dev/{}", name);
-    let path = path.as_bytes();
-    let Some(path) = tmpfs_path(path) else { return -30 };
-    if path.len() > MAX_TMP_PATH - 1 { return -36; }
-    let cred = xattr::Cred::new(0, 0);
-    let mut tmp = TMP_FILES.lock();
-    if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return e; }
-    let Some(idx) = tmp_free_slot(&mut *tmp) else { return -28 };
-    tmp.claim(idx, path, false);
-    tmp[idx].is_dir = false;
-    tmp[idx].devtype = 1;
-    tmp[idx].rdev = makedev(major, minor) as u32;
-    tmp[idx].uid = 0;
-    tmp[idx].gid = 0;
-    tmp_init_created(&mut tmp, idx, path, mode & 0o7777, 0, false);
+/// Declare the static char node `/dev/<name>` (a module `devnode` alias, Linux `modules.devname`) at
+/// boot: a placeholder dynamic device that stats, lists and opens like the real one; its first open
+/// loads the module (`char` alias), whose own registration replaces the placeholder. 0, or -EEXIST.
+pub fn create_boot_chardev(name: &str, _mode: u16, major: u32, minor: u32) -> i32 {
+    let path: &'static str = alloc::boxed::Box::leak(alloc::format!("/dev/{}", name).into_boxed_str());
+    let mut devices = DYNAMIC_DEVICES.lock();
+    if devices.iter().any(|d| d.in_use && d.path == path) { return -17; }
+    let Some(slot) = devices.iter_mut().find(|d| !d.in_use) else { return -28 };
+    *slot = DynamicDeviceEntry { path, port: 0, dev_id: DEVNODE_PENDING, major, minor, in_use: true, notify_open: false };
+    DEVNODES.lock().push((path, major, minor));
     0
 }
 
