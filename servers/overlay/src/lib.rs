@@ -192,11 +192,13 @@ impl InodeOps for OvlFs {
     }
 }
 
-struct Collect(Vec<(Vec<u8>, Ino, DirKind)>);
+struct Collect(Vec<(Vec<u8>, Ino, DirKind)>, u64);
 impl DirSink for Collect {
-    fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, _next: u64, _p: Option<Entry>) -> bool {
-        self.0.push((name.to_vec(), ino, kind)); true
+    fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
+        self.0.push((name.to_vec(), ino, kind)); self.1 = next; true
     }
+    /// Layers batch a bounded number of entries per call (f2fs 1024): the caller resumes at the last cookie.
+    fn room(&self) -> usize { 1024 }
 }
 
 impl OvlFs {
@@ -211,8 +213,14 @@ impl OvlFs {
         let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();
         for &(li, rino) in &n.stack {
             let l = &self.layers[li as usize];
-            let mut c = Collect(Vec::new());
-            l.fs.readdir(rino, 0, false, &mut c)?;
+            let mut c = Collect(Vec::new(), 0);
+            let mut cookie = 0u64;
+            loop {
+                let before = c.0.len();
+                l.fs.readdir(rino, cookie, false, &mut c)?;
+                if c.0.len() == before || c.1 == cookie { break; }
+                cookie = c.1;
+            }
             for (name, ino, mut kind) in c.0 {
                 if name == b"." || name == b".." { continue; }
                 if seen.contains(&name) { continue; }

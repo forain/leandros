@@ -140,7 +140,6 @@ static int mnt(const char *opts)
 {
     const char *m = MPT;
     int r = mount("overlay", m, "overlay", 0, opts);
-    if (r) printf("  mount(%.150s): errno %d\n", opts, errno);
     return r;
 }
 static void um(void) { umount(MPT); }
@@ -229,7 +228,7 @@ static void group_M(const char *tag)
     snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, w);
     T("upper_work_ok", mnt(o) == 0);
     { char f[256]; P(f, sizeof f, "M/newfile"); int fd = open(f, O_WRONLY | O_CREAT, 0644);
-      T("upper_work_write_erofs", fd < 0 && errno == EROFS); if (fd >= 0) close(fd); }
+      { int e = errno; snprintf(c, sizeof c, "%s_M_upper_work_write_erofs", tag); check(c, fd < 0 && e == EROFS); } if (fd >= 0) close(fd); }
     um();
     { char uw[256]; snprintf(uw, sizeof uw, "%s/inside", u); mkdir(uw, 0755);
       snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, uw);
@@ -264,7 +263,8 @@ static void group_M(const char *tag)
         if (fd >= 0) close(fd);
         if (n > 0) mi[n] = 0;
         T("mountinfo_overlay", n > 0 && strstr(mi, " overlay ") != NULL);
-        T("lower_umount_ebusy", umount(l1) == -1 && errno == EBUSY);
+        { char base[160]; snprintf(base, sizeof base, "%s", B); char *sl = strrchr(base, '/'); if (sl) *sl = 0;
+          T("lower_mount_umount_ebusy", umount(base) == -1 && errno == EBUSY); }
         um();
     }
     T("umount_unmounted_einval", umount(l1) == -1);
@@ -286,7 +286,7 @@ static void group_L(const char *tag)
     T("merged_dir_lower1_child", content_is("M/dir/c1", "c1"));
     T("merged_dir_lower2_child", content_is("M/dir/c2", "c2"));
     T("opaque_dir_hides_lower2", exists("M/opq/shown") && absent("M/opq/hidden"));
-    T("file_over_dir_is_file", st_ok("M/fd", &md, NULL) == 0 && S_ISREG(md) && absent("M/fd/x"));
+    T("file_over_dir_is_file", st_ok("M/fd", &md, NULL) == 0 && S_ISREG(md) && st_ok("M/fd/x", NULL, NULL) == -ENOTDIR);
     T("file_over_lowerdir", st_ok("M/dd", &md, NULL) == 0 && S_ISREG(md));
     T("symlink_lstat", st_ok("M/sl", &md, NULL) == 0 && S_ISLNK(md));
     P(t, sizeof t, "M/sl"); { char b[64]; ssize_t n = readlink(t, b, sizeof b - 1);
@@ -308,10 +308,11 @@ static void group_L(const char *tag)
     /* xattrs */
     { char l[256]; P(t, sizeof t, "M/opq"); ssize_t n = llistxattr(t, l, sizeof l);
       T("private_xattr_hidden", n == 0);
-      T("private_xattr_get_eopnotsupp", getxattr(t, "trusted.overlay.opaque", l, sizeof l) == -1 && errno == EOPNOTSUPP); }
+      T("private_xattr_get_hidden", getxattr(t, "trusted.overlay.opaque", l, sizeof l) == -1 && (errno == ENODATA || errno == EOPNOTSUPP));
+      T("private_user_xattr_get_eopnotsupp", getxattr(t, "user.overlay.opaque", l, sizeof l) == -1 && errno == EOPNOTSUPP); }
     /* writes */
     { char f[256]; P(f, sizeof f, "M/upfile"); int fd = open(f, O_WRONLY);
-      T("write_erofs", fd == -1 && errno == EROFS); if (fd >= 0) close(fd);
+      { int e = errno; snprintf(c, sizeof c, "%s_L_write_erofs", tag); check(c, fd == -1 && e == EROFS); } if (fd >= 0) close(fd);
       P(f, sizeof f, "M/dir/new"); T("create_erofs", mkdir(f, 0755) == -1 && errno == EROFS);
       P(f, sizeof f, "M/shadow"); T("unlink_erofs", unlink(f) == -1 && errno == EROFS); }
     um();

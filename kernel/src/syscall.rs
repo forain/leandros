@@ -10354,24 +10354,48 @@ fn ovl_layer(path: &str, cx: &fscore::Cx) -> Result<(fscore::stack::Layer, Vec<u
         abs.push(b'/');
     }
     abs.extend_from_slice(path.as_bytes());
-    let kp = ns_follow_links(KPath::from_ns(ovl_normalize(&abs))?)?;
-    let bp = kp.bytes().to_vec();
-    let (port, plen) = vfs::route_port_of(&bp).ok_or(-22isize)?;
-    let sv = fscore::serve::get(port).ok_or(-22isize)?;
-    let mut ino = sv.fs.root();
-    for comp in bp[plen.min(bp.len())..].split(|&b| b == b'/').filter(|c| !c.is_empty()) {
-        let e = sv.fs.lookup(ino, comp, cx).map_err(|e| e.neg() as isize)?;
-        if e.attr.kind() == fscore::S_IFLNK { return Err(-40); }
-        ino = e.ino;
+    let mut hops = 0;
+    loop {
+        let kp = KPath::from_ns(ovl_normalize(&abs))?;
+        let bp = kp.bytes().to_vec();
+        let (port, plen) = vfs::route_port_of(&bp).ok_or(-22isize)?;
+        let sv = fscore::serve::get(port).ok_or(-22isize)?;
+        // Walk the components below the mount, following symlinks inside it (an absolute target restarts the resolution).
+        let mut pending: alloc::collections::VecDeque<Vec<u8>> =
+            bp[plen.min(bp.len())..].split(|&b| b == b'/').filter(|c| !c.is_empty()).map(|c| c.to_vec()).collect();
+        let mut stack: Vec<fscore::Ino> = alloc::vec![sv.fs.root()];
+        let mut restart: Option<Vec<u8>> = None;
+        while let Some(comp) = pending.pop_front() {
+            if comp == b".." { if stack.len() > 1 { stack.pop(); } continue; }
+            let cur = *stack.last().unwrap();
+            let e = sv.fs.lookup(cur, &comp, cx).map_err(|e| e.neg() as isize)?;
+            if e.attr.kind() == fscore::S_IFLNK {
+                hops += 1;
+                if hops > 40 { return Err(-40); }
+                let mut t = Vec::new();
+                sv.fs.readlink(e.ino, &mut t).map_err(|e| e.neg() as isize)?;
+                if t.first() == Some(&b'/') {
+                    let mut rest = t;
+                    for c in pending.iter() { rest.push(b'/'); rest.extend_from_slice(c); }
+                    restart = Some(rest);
+                    break;
+                }
+                for c in t.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() { pending.push_front(c.to_vec()); }
+                continue;
+            }
+            stack.push(e.ino);
+        }
+        if let Some(r) = restart { abs = r; continue; }
+        let ino = *stack.last().unwrap();
+        let a = sv.fs.getattr(ino).map_err(|e| e.neg() as isize)?;
+        if !a.is_dir() { return Err(-20); }
+        let sv2 = sv.clone();
+        let read: fscore::stack::ReadFn = alloc::sync::Arc::new(move |i, off, dst, len| {
+            let r = sv2.read_at(i.0, off, dst, len);
+            if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
+        });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port }, bp));
     }
-    let a = sv.fs.getattr(ino).map_err(|e| e.neg() as isize)?;
-    if !a.is_dir() { return Err(-20); }
-    let sv2 = sv.clone();
-    let read: fscore::stack::ReadFn = alloc::sync::Arc::new(move |i, off, dst, len| {
-        let r = sv2.read_at(i.0, off, dst, len);
-        if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
-    });
-    Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port }, bp))
 }
 
 /// mount -t overlay: read side (lookup, readdir, reads). Always read-only: `upperdir`/`workdir` are validated and
@@ -11234,6 +11258,12 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
             if refs <= 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target_path.ns_bytes())) { return -16; }
         }
     }
+    // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
+    if umount_flags & 3 == 0 {
+        if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
+            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
+        }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if vfs::alias::remove(target_path.ns_bytes()) { return 0; }
@@ -11242,12 +11272,6 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Err(_) => return -22, // EINVAL
     };
 
-    // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
-    if umount_flags & 3 == 0 {
-        if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
-            if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { return -16; }
-        }
-    }
     let mut r = None;
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
