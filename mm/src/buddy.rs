@@ -992,6 +992,7 @@ fn pcp_free(addr: usize) -> bool {
 /// Return every CPU's cached pages to the global lists (those whose slot is
 /// not in use right now).
 pub fn pcp_drain_all() {
+    crate::slab::mag_drain_all();
     for p in PCP.iter() {
         if p.n.load(Ordering::Relaxed) == 0 { continue; }
         if p.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
