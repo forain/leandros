@@ -2761,6 +2761,24 @@ pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
 /// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
 pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
 
+/// Batched [`proc_root_pid_from`]: up to `max` (<= 256) visible processes with pid >= `from`, ascending, as (real pid, name in
+/// the caller's pid namespace), from one scan of the process table.
+pub fn proc_root_pids_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>) {
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let mut buf = [0u32; 256];
+    let n = sched::process_pids_from(from, &mut buf);
+    for &p in &buf[..n] {
+        if out.len() >= max { break; }
+        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        if v == 0 { continue; }
+        let mut name = alloc::vec::Vec::with_capacity(10);
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { name.push(d[j]); }
+        out.push((p, name));
+    }
+}
+
 /// The next process at or after real pid `from` that the caller's pid namespace can see: (its real pid, its pid in that
 /// namespace as text). The synth /proc root listing cursor is the real pid, so an exiting process neither repeats nor
 /// skips an entry between two `getdents`.
@@ -2819,26 +2837,71 @@ pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let Some(sl) = r.iter().position(|&b| b == b'/') else { return false };
     let (v, f) = (&r[..sl], &r[sl + 1..]);
+    if let Some(t) = f.strip_prefix(b"task/") {
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return false };
+        return PROC_PID_SYNTH_FILES.contains(&&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
+    }
     PROC_PID_SYNTH_FILES.contains(&f) && proc_vname_pid(v).is_some()
 }
 
-/// Text of `/proc/<vname>/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the process is gone.
-pub fn proc_pid_show(file: &[u8], vname: &[u8], out: &mut alloc::vec::Vec<u8>) {
-    let Some(tpid) = proc_vname_pid(vname) else { return };
-    let mut path = alloc::vec::Vec::with_capacity(8 + vname.len() + file.len());
-    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname); path.push(b'/'); path.extend_from_slice(file);
+/// The kernel tid `/proc/<vname>/task/<tname>` names: `tname` must be a live thread of the group of `vname`.
+pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
+    let pid = proc_vname_pid(vname)?;
+    if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
+    let mut v = 0u32;
+    for &d in tname { v = v * 10 + (d - b'0') as u32; }
+    let tid = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
+    if sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid) { Some(tid) } else { None }
+}
+
+/// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the reader's pid namespace).
+pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let tg = sched::tgid_of(proc_vname_pid(vname)?);
+    let mut next = from;
+    loop {
+        let mut one = [0u32; 256];
+        if sched::thread_ids_from(tg, next, &mut one) == 0 { return None; }
+        let t = one[0];
+        let v = if rn == 0 { t } else { sched::pidns::to_v(rn, t) };
+        if v != 0 {
+            let mut name = alloc::vec::Vec::with_capacity(10);
+            let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+            loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+            for j in (0..k).rev() { name.push(d[j]); }
+            return Some((t, name));
+        }
+        next = t + 1;
+    }
+}
+
+/// Kernel task a synth pid-family node serves: the process `vname`, or its thread `tname`.
+fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
+    match tname { Some(t) => proc_task_tid(vname, t), None => proc_vname_pid(vname) }
+}
+
+/// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
+pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
+
+/// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
+pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, out: &mut alloc::vec::Vec<u8>) {
+    let Some(tpid) = proc_family_tid(vname, tname) else { return };
+    let mut path = alloc::vec::Vec::with_capacity(16 + vname.len() + file.len() + tname.map_or(0, |t| t.len()));
+    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname);
+    if let Some(t) = tname { path.extend_from_slice(b"/task/"); path.extend_from_slice(t); }
+    path.push(b'/'); path.extend_from_slice(file);
     let mut buf = [0u8; TMP_BUF_SIZE];
     if let Some(n) = gen_proc_self_content(tpid, &path, &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
 }
 
-/// Owner a stat of a file of `/proc/<vname>` reports (the task's dump owner).
-pub fn proc_pid_owner(vname: &[u8]) -> (u32, u32) {
-    proc_vname_pid(vname).map_or((0, 0), sched::cred::proc_dump_owner)
+/// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
+pub fn proc_pid_owner(vname: &[u8], tname: Option<&[u8]>) -> (u32, u32) {
+    proc_family_tid(vname, tname).map_or((0, 0), sched::cred::proc_dump_owner)
 }
 
-/// Write to `/proc/<vname>/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
-pub fn proc_comm_store(vname: &[u8], data: &[u8], reader: u32) -> Result<usize, i32> {
-    let Some(tid) = proc_vname_pid(vname) else { return Err(-3) };
+/// Write to `/proc/<vname>[/task/<tname>]/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
+pub fn proc_comm_store(vname: &[u8], tname: Option<&[u8]>, data: &[u8], reader: u32) -> Result<usize, i32> {
+    let Some(tid) = proc_family_tid(vname, tname) else { return Err(-3) };
     if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
     let n = data.len().min(15);
     let mut l = n;

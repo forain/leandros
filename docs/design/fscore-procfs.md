@@ -115,3 +115,17 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
   `read x < /proc/self/stat` 154,158 / 155,167; `read x < /proc/1/status` 69,72 / 70,73; `read x < /proc/meminfo` 85,81 / 78,84 (noise-level on an
   idle-ish host). The root listing builds one `PidProv` per pid per `getdents` (spec refresh in `intern`) and scans pids one at a time: batching is the next win.
 * **Tests**: local x86_64 + aarch64 (proc systree ns, x86 also vfs mnt svc) and farm both arches (proc systree ns vfs mnt svc, 12 suites, 0 bad). podman/ptrace suites not run.
+
+## Synth port (lane procsyn6, step 6: batched root listing, task dirs)
+* **Batched listing**: `DirProvider::entries_from(cursor, max, out)` (default loops `entry_from`); `Synth::readdir` fetches 64 entries per round and
+  interns them under one lock hold (token/ino_of computed before the lock). `RootProv` overrides it with `vfs_server::proc_root_pids_from`, one
+  `process_pids_from` scan per batch instead of one scan per pid.
+* **Task dirs**: `PidProv` gained `task` (`TaskProv`, tid-keyed cursor via `proc_task_tid_from`) whose children are `PidProv`s with a thread name;
+  claim accepts `/<pid>/task/<tid>/{status,stat,statm,comm}` for a tid of that pid's group. Show/owner/comm-store take `Option<tname>`. The
+  `/proc/<pid>` and `/proc/<pid>/task` directories themselves (open/getdents) and `/proc/self/task`, `thread-self/*` still answer through the VFS intercepts.
+* **Remaining**: cmdline, environ, maps, fd/fdinfo, exe/cwd/root, mountinfo, cgroup, limits, ns/ and `/proc/self/<file>` through the providers (the VFS path
+  intercepts resolve `self` textually before the mount claim; needs a self-rewrite in the claim or dir-level claims). Not started: these need open-time
+  permission checks (ptrace-read for environ/maps/fd) that attr_cx show callbacks do not have.
+* **Perf (x86 KVM, 1000 iterations, ms, synth=1 / synth=0, two runs)**: `ls -f /proc` 3028,3083,3307 / 3005,2949; `ls /proc/self/fd` 3007,3122,3151 / 3097,3396;
+  `cat /proc/self/maps` 2751,2829,3252 / 2820,3331; `read x < /proc/self/status` 37,42,49 / 37,44. Run-to-run noise ~10 %; `ls -f /proc` is still not clearly at
+  parity (legacy-name enumeration `proc_root_legacy(idx)` is O(n) per entry and is the next thing to batch).

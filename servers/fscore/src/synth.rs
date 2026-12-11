@@ -95,6 +95,11 @@ pub trait DirProvider: Send + Sync {
     /// the index order of [`DirProvider::entry`]; a registry whose members come and go (pids) overrides it with a key-based
     /// cursor, so a member exiting between two `getdents` calls neither repeats nor skips an entry.
     fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> { self.entry(cursor as usize).map(|(n, s)| (cursor + 1, n, s)) }
+    /// Up to `max` consecutive [`DirProvider::entry_from`] results starting at `cursor`, appended to `out`. A registry that can
+    /// fetch members in bulk (one scan of the process table) overrides it; the default loops over `entry_from`.
+    fn entries_from(&self, mut cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
+        while out.len() < max { match self.entry_from(cursor) { Some(e) => { cursor = e.0; out.push(e); } None => break } }
+    }
 }
 
 struct Kids {
@@ -506,18 +511,20 @@ impl InodeOps for Synth {
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
         let mut cur = cookie.saturating_sub(DYN_COOKIE);
-        while let Some((next, name, spec)) = p.entry_from(cur) {
-            let tok = p.token(&name);
-            let want = p.ino_of(&name);
-            let (ino, e) = {
-                let mut st = self.st.lock();
-                if st.nodes.contains_key(&dir.0) {
-                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
-                    (ino, self.entry_of(&st, ino)?)
-                } else { return Err(ESTALE); }
-            };
-            cur = next;
-            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { break; }
+        let mut batch: Vec<(u64, Vec<u8>, Spec)> = Vec::new();
+        loop {
+            batch.clear();
+            p.entries_from(cur, 64, &mut batch);
+            if batch.is_empty() { break; }
+            let metas: Vec<(u64, u64)> = batch.iter().map(|(_, name, _)| (p.token(name), p.ino_of(name))).collect();
+            let mut st = self.st.lock();
+            if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
+            for ((next, name, spec), (tok, want)) in batch.drain(..).zip(metas) {
+                let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
+                let e = self.entry_of(&st, ino)?;
+                cur = next;
+                if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { return Ok(()); }
+            }
         }
         Ok(())
     }
