@@ -332,18 +332,16 @@ fn remote_flusher() -> ! {
         fn arch_interrupt_save() -> usize;
         fn arch_interrupt_restore(flags: usize);
     }
-    let mut tick = 0u64;
+    let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
     let mut was_dirty = false;
     loop {
-        let d = sched::monotonic_ns().saturating_add(100_000_000);
-        sched::block_on_poll_prepare_masked(d, sched::POLL_MASK_TIMED_ONLY);
-        if sched::monotonic_ns() >= d { sched::block_on_poll_cancel(); } else { sched::block_on_poll_commit(); }
-        tick += 1;
+        sched::kthread::msleep(100);
         let f = unsafe { arch_interrupt_save() };
         crate::syscall::drain_map_holds();
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
-        if tick % 50 == 0 {
+        if sched::monotonic_ns() >= next_sync {
+            next_sync = sched::monotonic_ns() + 5_000_000_000;
             let dirty = mm::pagecache::dirty_pages() != 0;
             if dirty && was_dirty {
                 let mounts: Vec<Arc<fscore::serve::Serve>> = fscore::serve::all().into_iter()

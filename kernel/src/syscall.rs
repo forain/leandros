@@ -6780,7 +6780,7 @@ fn read_file_from_vfs(path: &str) -> Option<alloc::vec::Vec<u8>> {
 fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
             fscore::fast::ino_of(port, file_id as u64)
                 .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
         _ => None,

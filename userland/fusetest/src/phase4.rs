@@ -477,7 +477,9 @@ pub unsafe fn phase4() {
     for _ in 0..10 { write(f, rec.as_ptr(), 16); }
     let before = st4(MB, b"appsz=");
     close(f);
-    verdict(b"fuse4_writeback_flush_on_close", before == 0 && st4(MB, b"appsz=") == 160);
+    let after = st4(MB, b"appsz=");
+    say(b"  writeback_flush_on_close before="); num(before); say(b" after="); num(after); say(b"\n");
+    verdict(b"fuse4_writeback_flush_on_close", before == 0 && after == 160);
     // Append race under writeback cache.
     let pid = fork();
     let me = if pid == 0 { b'B' } else { b'A' };

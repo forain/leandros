@@ -139,14 +139,14 @@ mount option `fscore=0|1` per mount.
   inside `[off, size]`.
 * **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
   (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
-* **mmap / exec**: unchanged and still eager: a FUSE mapping or exec image is read into private frames through `read`
-  (`FuseFast::can_map` = false, a page fault cannot wait for a daemon). `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR
-  descriptor (EACCES otherwise) and is a private copy that never reaches the daemon; exec needs an x bit and respects
-  `MS_NOEXEC` (host namespace FUSE mounts now record it: `vfs::set_mount_noexec`). Demand-paged and shared-writable
-  FUSE mappings need a kernel fault path that may sleep, plus `page_mkwrite` and an msync/munmap writeback, and are open.
+* **mmap / exec**: file mappings are demand-paged page-cache frames with a per-mapping open handle (lane fusemmap, see
+  fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
+  daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
+  otherwise); DIRECT_IO files are ENODEV shared. An executable image is still read eagerly (`can_exec` false); exec needs an x
+  bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
 * **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
   for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
-  treats mounted files as always ready); a background writeback thread; mmap shared writeback; `STORE` does not extend the size.
+  treats mounted files as always ready); `STORE` does not extend the size.
 * **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
   noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
   `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,
