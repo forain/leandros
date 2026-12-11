@@ -164,7 +164,8 @@ impl Ctr {
 
 pub struct Serve {
     pub fs: Arc<dyn Fs>,
-    prefix: Mutex<&'static str>,
+    /// Points at a leaked `&'static str` cell (replaced, never freed, by a pivot_root): read lock-free on every call.
+    prefix: core::sync::atomic::AtomicPtr<&'static str>,
     pub info: FsInfo,
     /// Read-only now (starts as `info`'s RDONLY; a remount flips it, see `set_ro`).
     ro: core::sync::atomic::AtomicBool,
@@ -267,7 +268,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
@@ -284,9 +285,9 @@ impl Serve {
     /// remount ro<->rw: cached attributes and entries are dropped with the flip.
     pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
-    #[inline] pub fn pfx(&self) -> &'static str { *self.prefix.lock() }
+    #[inline] pub fn pfx(&self) -> &'static str { unsafe { *self.prefix.load(core::sync::atomic::Ordering::Acquire) } }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
-    pub fn set_prefix(&self, p: &'static str) { *self.prefix.lock() = p; self.bump_ns_gen(); }
+    pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); }
     #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
