@@ -11676,7 +11676,7 @@ fn fstatat_into(
 
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())) {
+        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())).or_else(|| proc_own_tmp_inode_fd(path.ns_bytes())) {
             return fstat_into(fd, statbuf_ptr, user_dest);
         }
     }

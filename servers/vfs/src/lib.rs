@@ -18910,7 +18910,8 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
         // The same hash path stat uses, so stat and fstat of one pseudo-directory agree.
         VnodeKind::RamFile { data, is_dir: true, .. } => (S_IFDIR | 0o755, 0, path_ino(data, 3)),
-        VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64, 0),
+        VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64,
+            RAMFS.iter().find(|e| e.data.as_ptr() == data.as_ptr()).map(|e| path_ino(e.path, 3)).unwrap_or(0)),
         VnodeKind::TmpFile { idx, .. } => {
             let t = TMP_FILES.lock();
             let e = &t[idx];
@@ -19281,7 +19282,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // Static RamFS files.
         for entry in RAMFS {
             if lookup_path == entry.path {
-                write_stat(stat_ptr, 0o100444, entry.data.len() as u64, entry.path.as_ptr() as u64 & 0xFFFF);
+                write_stat(stat_ptr, 0o100444, entry.data.len() as u64, path_ino(entry.path, 3));
                 return ok_reply();
             }
         }

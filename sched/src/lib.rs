@@ -2013,6 +2013,19 @@ pub fn process_pids_from(from: Pid, out: &mut [Pid]) -> usize {
             }
         }
     }
+    // Exited, not yet waited-for processes that already left the run queue are zombies, which
+    // /proc lists (state Z) until the parent reaps them.
+    {
+        let mut zs = [0 as Pid; 64];
+        let mut nz = 0usize;
+        EXIT_LOG.lock().any_pending(|e| {
+            if e.is_process && !e.consumed && e.pid >= from && e.pid != 0 && nz < zs.len() { zs[nz] = e.pid; nz += 1; }
+            false
+        });
+        for &z in &zs[..nz] {
+            if n < out.len() && !out[..n].contains(&z) { out[n] = z; n += 1; }
+        }
+    }
     out[..n].sort_unstable();
     n
 }
