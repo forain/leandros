@@ -60,8 +60,6 @@ pub trait FastFs: Sync {
     fn add_seals(&self, _port: u32, _file_id: u64, _bits: u32) -> isize { -22 }
     /// mmap of the open file: true = refuse with EPERM (shared writable mapping of a F_SEAL_WRITE file).
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
-    /// A file Linux cannot mmap (procfs-style generated, size 0): refuse with ENODEV so readers fall back to read(2).
-    fn no_map(&self, _port: u32, _file_id: u64) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
     fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
     fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}

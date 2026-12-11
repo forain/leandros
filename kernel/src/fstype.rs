@@ -218,11 +218,6 @@ impl fscore::fast::FastFs for ServeFast {
         if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
         Self::read_fid(port, file_id, dst, len, pos)
     }
-    fn no_map(&self, port: u32, file_id: u64) -> bool {
-        let Some(sv) = fscore::serve::get(port) else { return false };
-        if sv.fs.name() != "proc" { return false; }
-        match sv.file(file_id) { Some((ino, false)) => sv.fs.getattr(fscore::Ino(ino)).map_or(false, |a| a.size == 0), _ => false }
-    }
     fn can_map(&self) -> bool { self.map }
     fn can_exec(&self) -> bool { self.map && !self.remote }
     fn remote(&self) -> bool { self.remote }
