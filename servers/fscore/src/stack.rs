@@ -13,6 +13,10 @@ use crate::types::Ino;
 /// kernel's generic page cache (`FsFeatures::PCREAD`) has no `read_user`; the glue supplies this instead.
 pub type ReadFn = Arc<dyn Fn(Ino, u64, *mut u8, usize) -> R<usize> + Send + Sync>;
 
+/// Tells the layer's own `Serve` caches that the overlay changed the layer behind its back: `(parent, Some(name))`
+/// drops a dentry, `(ino, None)` the cached attributes of an inode.
+pub type NotifyFn = Arc<dyn Fn(u64, Option<&[u8]>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Layer {
     pub fs: Arc<dyn Fs>,
@@ -21,10 +25,11 @@ pub struct Layer {
     pub read: Option<ReadFn>,
     /// Port of the mount the layer lives on (0 = not a kernel mount, host tests); it is pinned while `pin_port` holds.
     pub port: u32,
+    pub notify: Option<NotifyFn>,
 }
 
 impl Layer {
-    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0 } }
+    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None } }
     /// Read `len` bytes of `ino` at `off` into kernel-or-user memory `dst`.
     pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         match &self.read { Some(f) => f(ino, off, dst, len), None => self.fs.read_user(ino, off, dst, len) }

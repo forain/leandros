@@ -49,6 +49,10 @@ generic layer adapter (section "Write side" at the end).
 
 ## Known limits
 
+* OPEN BUG (lane ovl2): layers on non-Serve mounts (`VfsFs`) are opt-in (`ovl.vfsfs=1` on the kernel command line;
+  otherwise EINVAL as in ovl1) because the first data write through the adapter blocks forever (likely the VFS
+  handlers' file I/O re-entered from a port handler while the caller's fd lock is held; metadata ops and copy-up
+  reads were not isolated). Serve-backed layers (tmpfs instances, xfs, FUSE, fscore f2fs) are fully supported.
 * Layers may be on ANY mounted file system: a directory on an fscore `Serve` mount is used directly (page-cache
   aware `ReadFn`), any other (the default f2fs `/home`, the built-in tmpfs roots `/tmp` ...) goes through
   `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid

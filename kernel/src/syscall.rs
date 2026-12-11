@@ -10363,7 +10363,10 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let bp = kp.bytes().to_vec();
         let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
         let Some(sv) = fscore::serve::get(port) else {
-            // Not an fscore mount: the adapter, with the same symlink following.
+            // Not an fscore mount: the generic VFS-path adapter, with the same symlink following. Its data path
+            // (file reads/writes through the VFS handlers from inside a port handler) hangs on the first write
+            // (open lane ovl2 bug), so it is opt-in: `ovl.vfsfs=1` on the kernel command line.
+            if !crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=1")) { return Err(-22); }
             let mut cur = bp.clone();
             loop {
                 let ino = ad.ino_of(&cur);
@@ -10384,7 +10387,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     continue;
                 }
                 if !a.is_dir() { return Err(-20); }
-                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port };
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None };
                 return Ok((layer, cur));
             }
         };
@@ -10422,7 +10425,9 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             let r = sv2.read_at(i.0, off, dst, len);
             if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
         });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port }, bp));
+        let sv3 = sv.clone();
+        let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify) }, bp));
     }
 }
 

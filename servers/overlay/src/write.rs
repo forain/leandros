@@ -33,6 +33,11 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
 impl OvlFs {
     fn ufs(&self) -> &Arc<dyn Fs> { &self.layers[0].fs }
 
+    /// The upper layer's own caches forget the dentry `parent/name`.
+    pub(crate) fn ne(&self, parent: Ino, name: &[u8]) { if let Some(n) = &self.layers[0].notify { n(parent.0, Some(name)); } }
+    /// ... and the cached attributes of `ino`.
+    pub(crate) fn nt(&self, ino: Ino) { if let Some(n) = &self.layers[0].notify { n(ino.0, None); } }
+
     fn tmpname(&self) -> Vec<u8> { alloc::format!("#{:x}", self.seq.fetch_add(1, Ordering::Relaxed)).into_bytes() }
 
     pub(crate) fn invalidate(&self, dir: u64, name: &[u8]) { self.st.lock().dents.remove(&(dir, name.to_vec())); }
@@ -88,11 +93,10 @@ impl OvlFs {
         let fs = self.ufs();
         let t = self.tmpname();
         fs.create(self.workd, &t, NewNode::Chr(0), 0, &self.cx)?;
-        if let Err(e) = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx) {
-            let _ = fs.unlink(self.workd, &t, false, &self.cx);
-            return Err(e);
-        }
-        Ok(())
+        let r = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx);
+        if r.is_err() { let _ = fs.unlink(self.workd, &t, false, &self.cx); }
+        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup);
+        r
     }
 
     fn copy_data(&self, li: usize, src: Ino, dst: Ino, size: u64) -> R<()> {
@@ -186,7 +190,8 @@ impl OvlFs {
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
         })();
-        if let Err(x) = r { self.rm_rf(self.workd, &t); return Err(x); }
+        if let Err(x) = r { self.rm_rf(self.workd, &t); self.ne(self.workd, &t); return Err(x); }
+        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(e.ino);
         Ok(e.ino)
     }
 
@@ -220,6 +225,7 @@ impl OvlFs {
         let data = !(sa.mask & fscore::sa::SIZE != 0 && sa.size == 0);
         let up = self.copy_up(ino.0, data)?;
         let r = self.ufs().setattr(up, sa, &self.cx);
+        self.nt(up);
         if sa.mask & fscore::sa::SIZE != 0 { self.do_inval(ino.0, 0, 1 << 50); }
         r
     }
@@ -228,7 +234,9 @@ impl OvlFs {
         if !self.rw { return Err(EROFS); }
         let _g = self.mu.lock();
         let up = self.copy_up(ino.0, true)?;
-        f(self.ufs(), up)
+        let r = f(self.ufs(), up);
+        self.nt(up);
+        r
     }
 
     fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.len() <= 2) }
@@ -261,7 +269,8 @@ impl OvlFs {
             if had_wh && is_dir { fs.unlink(pup, name, false, &self.cx)?; }
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
         })();
-        if let Err(x) = r { self.rm_rf(self.workd, &t); return Err(x); }
+        if let Err(x) = r { self.rm_rf(self.workd, &t); self.ne(self.workd, &t); self.ne(pup, name); return Err(x); }
+        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(e.ino);
         self.invalidate(dir.0, name);
         self.lookup_nolock(dir, name, cx)
     }
@@ -305,6 +314,8 @@ impl OvlFs {
         } else {
             return Err(ENOENT);
         }
+        self.ne(pup, name); self.nt(pup); self.ne(self.workd, b"#");
+        if let Ok(u) = &up { self.nt(u.ino); }
         self.invalidate(dir.0, name);
         Ok(())
     }
@@ -329,6 +340,7 @@ impl OvlFs {
             let mut st = self.st.lock();
             st.dents.insert((dir.0, name.to_vec()), ino.0);
         }
+        self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(up);
         let a = fs.getattr(up)?;
         Ok(Entry { ino, gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
     }
@@ -374,6 +386,7 @@ impl OvlFs {
         if isdir && dst_lower { fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0)?; }
         fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
         if src_lower { self.place_whiteout(spup, on)?; }
+        self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
         *sn.parent.lock() = (nd.0, nn.to_vec());
         self.invalidate(od.0, on);
         self.invalidate(nd.0, nn);

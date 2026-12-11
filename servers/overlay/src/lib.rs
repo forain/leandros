@@ -384,6 +384,7 @@ impl FileOps for OvlFs {
         match self.ofile(fh) {
             Some((li, r, h)) if li == 0 => {
                 let n = self.layers[0].fs.write_file(r, h, off, src, len, &self.cx)?;
+                self.nt(r);
                 self.do_inval(i.0, off, n as u64);
                 Ok(n)
             }
@@ -395,6 +396,7 @@ impl FileOps for OvlFs {
         match self.ofile(fh) {
             Some((li, r, h)) if li == 0 => {
                 let (n, at) = self.layers[0].fs.write_append(r, h, src, len, &self.cx)?;
+                self.nt(r);
                 self.do_inval(i.0, at, n as u64);
                 Ok((n, at))
             }
