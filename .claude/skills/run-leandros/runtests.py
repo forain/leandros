@@ -1643,7 +1643,7 @@ def main(argv):
         cmds += SUITES[s]
     if kernel_cfg(arch, "XFS_FS") == "m":
         # xfs is an autoloadable module: not listed in /proc/filesystems until first use. Strict (=y) otherwise.
-        cmds = [c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)") for c in cmds]
+        cmds = [(c if "modules.alias" in c else c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)")) for c in cmds]
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
         print("\n".join(cmds))
