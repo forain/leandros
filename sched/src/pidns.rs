@@ -56,6 +56,12 @@ pub fn to_v(n: NsId, k: u32) -> u32 {
     let rq = crate::RUN_QUEUE.lock();
     to_v_rq(&rq, n, k)
 }
+/// Like [`to_v`] for a listing: a task that is already gone is invisible (0), never its kernel number.
+pub fn to_v_live(n: NsId, k: u32) -> u32 {
+    if n == 0 { return k; }
+    let rq = crate::RUN_QUEUE.lock();
+    match rq.find_pid(k) { Some(t) => view(n, k, t.pidns.id()), None => 0 }
+}
 pub fn to_v_rq(rq: &RunQueue, n: NsId, k: u32) -> u32 {
     if n == 0 { return k; }
     match rq.find_pid(k) {

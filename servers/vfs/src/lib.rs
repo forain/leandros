@@ -2769,7 +2769,7 @@ pub fn proc_root_pids_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32
     let n = sched::process_pids_from(from, &mut buf);
     for &p in &buf[..n] {
         if out.len() >= max { break; }
-        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        let v = if rn == 0 { p } else { sched::pidns::to_v_live(rn, p) };
         if v == 0 { continue; }
         let mut name = alloc::vec::Vec::with_capacity(10);
         let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
@@ -2790,7 +2790,7 @@ pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
         let mut one = [0u32; 256];
         if sched::process_pids_from(next, &mut one) == 0 { return None; }
         let p = one[0];
-        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        let v = if rn == 0 { p } else { sched::pidns::to_v_live(rn, p) };
         if v != 0 {
             let mut name = alloc::vec::Vec::with_capacity(10);
             let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
@@ -2863,7 +2863,7 @@ pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::V
         let mut one = [0u32; 256];
         if sched::thread_ids_from(tg, next, &mut one) == 0 { return None; }
         let t = one[0];
-        let v = if rn == 0 { t } else { sched::pidns::to_v(rn, t) };
+        let v = if rn == 0 { t } else { sched::pidns::to_v_live(rn, t) };
         if v != 0 {
             let mut name = alloc::vec::Vec::with_capacity(10);
             let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
