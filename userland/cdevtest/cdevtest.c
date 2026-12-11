@@ -239,7 +239,9 @@ static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gi
     pid_t c = fork();
     if (c == 0) {
         int r[2] = { 0, 0 };
-        if (setgroups(ng, groups) != 0 || setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0) _exit(100);
+        int bad = 0;
+        if (setgroups(ng, groups) != 0) bad = 1; else if (setresgid(gid, gid, gid) != 0) bad = 2; else if (setresuid(uid, uid, uid) != 0) bad = 3;
+        if (bad) { r[0] = r[1] = -1000 * bad - errno; if (write(pp[1], r, sizeof r) != sizeof r) _exit(102); _exit(0); }
         int f = open(p, fl); r[0] = f < 0 ? -errno : 0; if (f >= 0) close(f);
         if (r2) { if (setgroups(0, NULL) != 0) _exit(101); f = open(p, fl); r[1] = f < 0 ? -errno : 0; if (f >= 0) close(f); }
         if (write(pp[1], r, sizeof r) != sizeof r) _exit(102);
