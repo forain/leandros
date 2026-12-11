@@ -1350,6 +1350,7 @@ pub fn devtmpfs_init() -> isize {
     if r != 0 { return r; }
     let Some(m) = find_mnt("/dev") else { return -2 };
     DEV_FS.call_once(|| m);
+    vfs_server::set_mount_nosuid("/dev", true);
     vfs_server::devtmpfs::start(dev_mknod, dev_remove);
     0
 }
