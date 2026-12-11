@@ -19395,6 +19395,15 @@ fn stat_mount_call(port: u32, path_ptr: usize, stat_ptr: usize, follow: bool, sr
 }
 
 fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
+    // /dev/tty is per caller (its controlling terminal), which a memfs node cannot say: answered below like /dev/console.
+    if devtmpfs::on() && path == b"/dev/tty" {
+        if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
+            let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
+            write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n as u16, false), 0, 0, rdev);
+            tty_stat_times(stat_ptr, n);
+            return ok_reply();
+        }
+    }
     // /dev is a memfs mount (devtmpfs.memfs): its nodes are answered by the mount, none of the synthesised
     // /proc, /dev/pts, mqueue or namespace-file cases below can apply, so go straight to it.
     if devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {

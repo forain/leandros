@@ -1617,6 +1617,13 @@ fn put_user<T: Copy>(arg: usize, v: T) -> isize {
 }
 
 pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
+    let r = ioctl_inner(pid, ofd_id, dev, cmd, arg);
+    // A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
+    if cmd == BLKRRPART || cmd == BLKPG { crate::devtmpfs::changed(); }
+    r
+}
+
+fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
     if dev == LOOP_CONTROL { return loop_control_ioctl(cmd, arg); }
     let (backing, size, lbs, ro) = {
         let b = BDEVS.lock();
