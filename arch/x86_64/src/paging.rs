@@ -621,6 +621,14 @@ pub unsafe extern "C" fn arch_tlb_shootdown_all() {
     flush_remote(usize::MAX);
 }
 
+/// `arch_tlb_shootdown_all` without the wait: the ticket tracks this request's own acks.
+#[no_mangle]
+pub unsafe extern "C" fn arch_tlb_shootdown_all_start(t: *mut mm::paging::FlushTicket) {
+    mm::paging::tlbstat::FLUSHES.fetch_add(1, Ordering::Relaxed);
+    reload_cr3();
+    flush_remote_start(usize::MAX, &mut *t);
+}
+
 
 // ── Kernel page-table root ────────────────────────────────────────────────────
 

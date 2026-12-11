@@ -660,7 +660,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && (grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias) && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
+    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones when the kernel has tmpfs.memfs=1 (--cmdline tmpfs.memfs=1).
@@ -1375,6 +1375,18 @@ def kernel_has(arch, sym):
         return False
 
 
+def kernel_cfg(arch, sym):
+    """The resolved CONFIG_<sym> value ('y', 'm', ...) of the build, or None when unset."""
+    try:
+        with open(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")) as f:
+            for l in f:
+                if l.startswith(f"CONFIG_{sym}="):
+                    return l.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
 def run_meta(arch, tag, subs, k):
     """Meta-suite: each sub-suite in its own runtests process (own shard tree, run id, TMPDIR), up to k at
     once. '=== ' lines pass through as '=== [sub] ...'. A sub-suite that prints no '=== ' line (an early
@@ -1629,6 +1641,9 @@ def main(argv):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
+    if kernel_cfg(arch, "XFS_FS") == "m":
+        # xfs is an autoloadable module: not listed in /proc/filesystems until first use. Strict (=y) otherwise.
+        cmds = [c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)") for c in cmds]
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
         print("\n".join(cmds))
