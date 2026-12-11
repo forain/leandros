@@ -10469,8 +10469,15 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     let mp = mount_point_static(c.target_str);
     let ro = !has_upper || c.flags & 1 != 0;
+    let fs2 = fs.clone();
     match crate::fstype::serve_mount(&ty, None, mp, ro, false, |_port| Ok(fs as alloc::sync::Arc<dyn fscore::Fs>)) {
-        Ok(_) => {
+        Ok(port) => {
+            // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
+            fs2.set_inval(alloc::sync::Arc::new(move |ino, off, len| {
+                if let Some(key) = fscore::fast::key_of_port(port, ino) {
+                    mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
+                }
+            }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, ports, mid));
             vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);

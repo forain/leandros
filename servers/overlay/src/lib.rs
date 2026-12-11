@@ -63,12 +63,23 @@ pub struct OvlFs {
     pub(crate) seq: AtomicU64,
     /// One mutation at a time (copy-up and the namespace operations).
     pub(crate) mu: Mutex<()>,
+    /// Drops the cached pages `(ino, off, len)` of the overlay's own page cache (installed by the kernel glue).
+    pub(crate) inval: Mutex<Option<Arc<dyn Fn(u64, u64, u64) + Send + Sync>>>,
 }
 
 impl OvlFs {
     /// `layers`: top first. `has_upper`: `layers[0]` is the upper layer (writes are EROFS until ovl2).
     pub fn new(layers: Vec<Layer>, has_upper: bool, userxattr: bool, mounter: Cx) -> R<Arc<OvlFs>> {
         Self::build(layers, has_upper, userxattr, mounter, None)
+    }
+
+    /// The kernel glue's page-cache invalidation hook: pages of an overlay file written (or truncated) through the
+    /// overlay are dropped from the overlay's page cache.
+    pub fn set_inval(&self, f: Arc<dyn Fn(u64, u64, u64) + Send + Sync>) { *self.inval.lock() = Some(f); }
+
+    pub(crate) fn do_inval(&self, ino: u64, off: u64, len: u64) {
+        let f = self.inval.lock().clone();
+        if let Some(f) = f { f(ino, off, len); }
     }
 
     /// A writable overlay: `layers[0]` is the upper layer, `work` the workdir (same file system as the upper layer).
@@ -91,7 +102,7 @@ impl OvlFs {
             };
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), mu: Mutex::new(()) });
+            seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None) });
         if rw { fs.clean_work(); }
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
@@ -121,7 +132,7 @@ pub(crate) fn is_whiteout(a: &Attr) -> bool { a.kind() == S_IFCHR && a.rdev == 0
 
 impl SuperOps for OvlFs {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(if self.rw { FsFeatures::XATTR } else { FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD }),
+        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(if self.rw { FsFeatures::XATTR | FsFeatures::PCREAD } else { FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(self.tag(0, self.layers[0].root)) }
@@ -346,17 +357,25 @@ impl FileOps for OvlFs {
             None => self.read_user(ino, off, dst, len),
         }
     }
-    fn write_file(&self, _i: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
+    fn write_file(&self, i: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
         if !self.rw { return Err(EROFS); }
         match self.ofile(fh) {
-            Some((li, r, h)) if li == 0 => self.layers[0].fs.write_file(r, h, off, src, len, &self.cx),
+            Some((li, r, h)) if li == 0 => {
+                let n = self.layers[0].fs.write_file(r, h, off, src, len, &self.cx)?;
+                self.do_inval(i.0, off, n as u64);
+                Ok(n)
+            }
             _ => Err(EBADF),
         }
     }
-    fn write_append(&self, _i: Ino, fh: Fh, src: *const u8, len: usize, _cx: &Cx) -> R<(usize, u64)> {
+    fn write_append(&self, i: Ino, fh: Fh, src: *const u8, len: usize, _cx: &Cx) -> R<(usize, u64)> {
         if !self.rw { return Err(EROFS); }
         match self.ofile(fh) {
-            Some((li, r, h)) if li == 0 => self.layers[0].fs.write_append(r, h, src, len, &self.cx),
+            Some((li, r, h)) if li == 0 => {
+                let (n, at) = self.layers[0].fs.write_append(r, h, src, len, &self.cx)?;
+                self.do_inval(i.0, at, n as u64);
+                Ok((n, at))
+            }
             _ => Err(EBADF),
         }
     }

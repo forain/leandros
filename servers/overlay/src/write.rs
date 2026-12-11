@@ -219,7 +219,9 @@ impl OvlFs {
         let _g = self.mu.lock();
         let data = !(sa.mask & fscore::sa::SIZE != 0 && sa.size == 0);
         let up = self.copy_up(ino.0, data)?;
-        self.ufs().setattr(up, sa, &self.cx)
+        let r = self.ufs().setattr(up, sa, &self.cx);
+        if sa.mask & fscore::sa::SIZE != 0 { self.do_inval(ino.0, 0, 1 << 50); }
+        r
     }
 
     pub(crate) fn w_xattr(&self, ino: Ino, f: impl FnOnce(&Arc<dyn Fs>, Ino) -> R<()>) -> R<()> {
