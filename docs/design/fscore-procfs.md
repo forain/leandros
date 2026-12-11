@@ -50,3 +50,22 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
   (2) `/proc/sys/**` as a synth subtree with `store` (sysctls, drop_caches, the nslimit/inotify files); (3) `/proc/net` provider;
   (4) `/proc/<pid>` and `task/<tid>` as `DirProvider`s revalidated against pid liveness (needs partial-mount claim by
   pid-directory predicate and the pidns view), then delete the 200 intercepts and make the mount total.
+
+## Synth port (lane procsyn2, step 2)
+* **Caller-aware show**: `fscore::synth` gained `Kind::AttrCx` / `Spec::attr_cx` / `attr_cx_rw` (`ShowCx = Fn(&mut Vec<u8>, &Cx)`); `Cx`
+  carries pid, uid/gid, caps and the user namespace, so `show` and `store` see the reader. Positional reads that reach
+  `read_user` without a request context get the current task through `Synth::set_caller` (procfs installs `sched::current_pid`).
+  Generic: /sys can use it the same way. `Show`/`Spec::attr` are unchanged.
+* **Moved**: `cmdline` (redaction by `host_root_of(pid)` + `cmdline.raw=1`) and `mounts` (the reader's mount namespace) via
+  `vfs_server::proc_show_cx`; the old intercepts remain only for `procfs.synth=0`. `self` stays on the intercept (symlink getattr/readlink
+  carry no `Cx` yet).
+* **/proc/sys**: `vfs_server::proc_sys_{claim,files,show,store}` own the static net sysctls (`sched::ns::NETCTL`, value per reader's netns,
+  write needs CAP_NET_ADMIN over the netns owner), `user/max_*_namespaces` (per user namespace), `fs/inotify/*`, `vm/drop_caches`,
+  `net/ipv6/dhcp6_duid`. The claim is exact-path, so directories, hostname/domainname, `fs/{nr_open,file-max,file-nr,mqueue}`, `kernel/*`,
+  `kernel/random/*` and per-interface `net/ipv{4,6}/conf/<if>/*` still answer through the VFS (old arms, now gated by `proc_synth_owned`).
+* **Perf**: the synth path built its text in a heap-zeroed 8 KiB buffer plus a path Vec and a window `to_vec()` per read, and took four
+  locks per read. Now a stack buffer, shared `Arc` snapshot, one lock on the cached path. x86_64 KVM, 1000x `read < /proc/meminfo`, ms,
+  synth=0 / synth=1: before (procsyn1) 61 / 67; after 50-56 / 57 (run-to-run noise about 5 ms; synth is within noise of the old path, not
+  clearly below it: the rest is the Serve walk/open/close round trip shared by every synth mount).
+* **Next**: `self`/`thread-self` (Cx in getattr/readlink), hostname/domainname + `kernel/*` + `fs/*` sysctls, per-interface conf
+  `DirProvider` keyed by caller netns, then `/proc/net`, `/proc/<pid>`.
