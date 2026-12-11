@@ -72,6 +72,7 @@ pub trait Host: Sync {
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
+    fn log(&self, _s: &str) {}
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
 }
@@ -257,6 +258,8 @@ impl<'a> LazyCred<'a> {
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
         LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new() }
     }
+    /// The credential was materialised (so a walk cannot be cred-independent).
+    fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
     pub fn cred(&self) -> &xattr::Cred {
         match self.bc { Some(c) => c, None => self.c.get_or_init(|| self.host.cred(self.pid)) }
     }
@@ -266,6 +269,14 @@ impl<'a> LazyCred<'a> {
 }
 
 const ROOT_KEY: u64 = u64::MAX;
+const PC_KEY: u64 = u64::MAX - 1;
+/// `fscore.pcache=`: 0 off, 1 on (default), 2 verify (every hit is re-walked and compared; mismatches counted, the fresh result used).
+static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+static PC_MISMATCH: AtomicU64 = AtomicU64::new(0);
+static PC_VERIFIED: AtomicU64 = AtomicU64::new(0);
+pub fn set_pcache_mode(m: u8) { PCACHE.store(m, Relaxed); }
+/// (hits compared in verify mode, mismatches found).
+pub fn pcache_verify_stats() -> (u64, u64) { (PC_VERIFIED.load(Relaxed), PC_MISMATCH.load(Relaxed)) }
 
 fn mkcx(pid: u32, c: &xattr::Cred) -> Cx {
     let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
@@ -583,8 +594,31 @@ impl Serve {
         if rel.len() > 1 && rel.last() == Some(&b'/') { return None; }
        
         if host.jailed() { return None; }
+        let mode = PCACHE.load(Relaxed);
+        if canon.is_some() || mode == 0 || rel.is_empty() || rel.len() > LC_NAME { return self.walk_fast_x(host, rel, follow, lc, canon, None); }
+        // The per-CPU path cache (`pc` entries live in the `lc` table under `PC_KEY`): valid while `cgen` and the epoch
+        // are those of the fill, which any attribute, namespace or data change moves. Filled only by a walk that needed
+        // no credential (every directory searchable by all, no ACL), so a hit holds for every caller.
+        if let Some(n) = self.lc_get(PC_KEY, rel) {
+            if mode == 1 { return Some(Ok(n)); }
+            let r = self.walk_fast_x(host, rel, follow, lc, None, None);
+            let same = matches!(&r, Some(Ok(m)) if m.ino == n.ino && m.v.attr.mode == n.v.attr.mode && m.v.attr.uid == n.v.attr.uid
+                && m.v.attr.gid == n.v.attr.gid && m.v.attr.rdev == n.v.attr.rdev);
+            if !same && !matches!(&r, None) {
+                PC_MISMATCH.fetch_add(1, Relaxed);
+                host.log("[pcache] MISMATCH: cached path result differs from a fresh walk\n");
+            }
+            PC_VERIFIED.fetch_add(1, Relaxed);
+            return r;
+        }
+        let fill = (self.cgen.load(SeqCst), self.epoch());
+        self.walk_fast_x(host, rel, follow, lc, None, Some(fill))
+    }
+
+    fn walk_fast_x(&self, host: &dyn Host, rel: &[u8], follow: bool, lc: &LazyCred, mut canon: Option<&mut Vec<u8>>, fill: Option<(u64, u64)>) -> Option<Result<Node, Wr>> {
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
-        let mut cur = match self.root_node(host) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+        let mut clean = fill.is_some();
+        let mut cur = match self.root_node(host, &mut clean) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
         let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
         let mut next = it.next();
         while let Some(cp) = next {
@@ -597,9 +631,10 @@ impl Serve {
             // A gated directory is searched through the general walk (it asks the filesystem's gate).
             if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
            
-            let mut node = match self.lookup_child_l(host, cur.ino, cp, lc) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            let mut node = match self.lookup_child_l(host, cur.ino, cp, lc, &mut clean) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
             // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
+            if node.v.attr.kind() == S_IFLNK { clean = false; }
             let mut hops = 0;
             let mut resolved: Option<Vec<u8>> = None;
             while node.v.attr.kind() == S_IFLNK {
@@ -617,17 +652,23 @@ impl Serve {
                 hops += 1;
             }
             if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(resolved.as_deref().unwrap_or(cp)); }
-            if next.is_none() { return Some(Ok(node)); }
+            if next.is_none() { return self.walk_done(rel, lc, fill, clean, node); }
             if !node.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
             cur = node;
         }
         if let Some(cn) = canon.as_mut() { if cn.is_empty() { cn.push(b'/'); } }
-        Some(Ok(cur))
+        self.walk_done(rel, lc, fill, clean, cur)
+    }
+
+    fn walk_done(&self, rel: &[u8], lc: &LazyCred, fill: Option<(u64, u64)>, clean: bool, n: Node) -> Option<Result<Node, Wr>> {
+        if let Some((cg, ep)) = fill { if clean && !lc.is_built() && !self.noperm { self.lc_put(PC_KEY, rel, &n, cg, ep); } }
+        Some(Ok(n))
     }
 
     /// The volume root: from the per-CPU cache when its attributes never expire (no shared bucket lock).
-    fn root_node(&self, host: &dyn Host) -> R<Node> {
+    fn root_node(&self, host: &dyn Host, clean: &mut bool) -> R<Node> {
         if let Some(n) = self.lc_get(ROOT_KEY, b"") { return Ok(n); }
+        *clean = false;
         let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
         let mut iexp = 0u64;
         let v = self.iview_x(host, self.root, None, None, &mut iexp)?;
@@ -636,8 +677,9 @@ impl Serve {
         Ok(n)
     }
 
-    fn lookup_child_l(&self, host: &dyn Host, dir: u64, name: &[u8], lc: &LazyCred) -> R<Node> {
+    fn lookup_child_l(&self, host: &dyn Host, dir: u64, name: &[u8], lc: &LazyCred, clean: &mut bool) -> R<Node> {
         if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        *clean = false;
         self.lookup_child(host, dir, name, lc.cx())
     }
 
@@ -1038,7 +1080,7 @@ impl Serve {
             || self.owner_gate.load(SeqCst) != 0 || self.canon.load(Relaxed) { return None; }
         if self.tmpfile_src(full).is_some() { return None; }
         let lc = LazyCred::new(host, pid);
-        let node = match self.walk_fast(host, rel(self.pfx(), full), &lc)? {
+        let node = match self.walk_fast(host, rel(self.pfx(), full), flags & O_NOFOLLOW == 0, &lc, None)? {
             Ok(n) => n,
             Err(Wr::E(e)) => return Some(e.neg()),
             Err(Wr::Redirect) => return None,

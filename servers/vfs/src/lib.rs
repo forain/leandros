@@ -19924,4 +19924,5 @@ impl fscore::serve::Host for FscoreHost {
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
     fn jailed(&self) -> bool { sched::current_rooted() }
+    fn log(&self, s: &str) { dbg_str(s); }
 }
