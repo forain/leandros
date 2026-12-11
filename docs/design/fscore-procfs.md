@@ -69,3 +69,49 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
   clearly below it: the rest is the Serve walk/open/close round trip shared by every synth mount).
 * **Next**: `self`/`thread-self` (Cx in getattr/readlink), hostname/domainname + `kernel/*` + `fs/*` sysctls, per-interface conf
   `DirProvider` keyed by caller netns, then `/proc/net`, `/proc/<pid>`.
+
+## Synth port (lane procsyn3, step 3: self-link groundwork, blocked)
+* **Done**: `fscore::synth` symlinks can see the reader: `LinkTarget::DynCx` / `Spec::link_cx` (`LinkFnCx = Fn(&mut Vec<u8>, &Cx)`);
+  `getattr` size and `readlink` evaluate it with the caller (`Synth::set_caller`, same hook as positional reads). `vfs_server::proc_self_link_text`
+  produces the pid-namespace-relative target of `/proc/self` ("<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>").
+* **Tried and reverted**: claiming `/self` and `/thread-self` in the partial mount. `readlink` worked (after bypassing the `proc_stat_kind` EINVAL arm
+  in `handle_readlink`, which answers before the mount lookup), but `lstat` is then served by the synth port (fast path) with the synth mount's own
+  `st_dev`, and `openat2(/proc fd, "self/cgroup", RESOLVE_NO_XDEV)` (kernel `resolve_scoped`, `ns_lstat` dev compare) fails EXDEV: procdirfdtest
+  `hostproc_*_openat2_self_cgroup*` (22 cases) went red. proctest `proc_self_link` and pstest/ns/systree passed.
+* **Prerequisite for every further move** (`self`, `/proc/<pid>`, `task/<tid>`, per-pid files): the partial /proc mount must report the same
+  `st_dev` as the VFS /proc (Linux: one proc superblock), without becoming the target of `Registry::by_dev`. Then NO_XDEV walks across moved
+  and unmoved names agree. Leaf files moved so far (meminfo...) are never walked through, so they did not hit it.
+* **Not started**: `/proc/<pid>` and `task/<tid>` `DirProvider`s and the per-pid families (status/stat/statm/cmdline/environ/comm/maps/fd/...). The
+  claim predicate must accept `/<pid>/<moved leaf>` only while the pid is live; listing and `proc_ino` stability need the same dev fix first.
+  The intercepts for these are path-literal (`/proc/self/...` and `/proc/<pid>/...` suffix matches, ~100 sites), moved one family at a time.
+
+## Synth port (lane procsyn4, step 4: shared st_dev, /proc/self on synth)
+* **Done**: `Registry::add_claim` registers a partial (claim) mount that reports the `st_dev` of the non-claim mount at the same prefix (Linux has one
+  proc superblock). `Registry::by_dev` skips claim mounts, so `mnt_id_of_dev` and dev lookups still land on the VFS /proc. `Route::partial` marks a
+  claim route; `stat_dev_of_path` returns the shared dev for it (before, `lstat /proc/self` fell back to the default dev 1). `register_partial_mount`
+  uses `add_claim`. Generic in fscore.
+* **Done**: `/proc/self` and `/proc/thread-self` are synth `link_cx` symlinks (`vfs_server::proc_self_link_text`); the claim accepts exactly `/self` and
+  `/thread-self`, so `/proc/self/<file>` still goes to the VFS intercepts through the symlink. `handle_readlink` already answers these two names before
+  the `proc_stat_kind` EINVAL arm, so the VFS readlink path is unchanged. procdirfdtest (openat2 RESOLVE_NO_XDEV over self) passes on both arches.
+* **Perf (x86 KVM, 1000 iterations, procfs.synth=1 vs 0)**: `read x < /proc/self/stat` 131-142 ms vs 132-144 ms; `readlink /proc/self` x300 (fork bound) 920-927 ms vs 955-976 ms.
+* **Not done: `/proc/<pid>` as a synth DirProvider.** A `readdir("/proc")` is still the VFS listing (pid dirs, zombies, RamFS entries, moved names are merged
+  there), so a pid provider also needs the /proc root directory itself on synth (or a merged-listing hook) and `proc_ino()`-stable inode numbers from the
+  provider (synth allocates its own). Moving status/stat/statm/comm then needs the ptrace/dumpable permission checks (`proc_dump_owner`, hidepid) in the
+  provider's `Cx`. Next lane: put the /proc root listing on synth first.
+
+## Synth port (lane procsyn5, step 5: /proc root listing and /proc/<pid>/{status,stat,statm,comm} on synth)
+* **Generic synth additions**: `DirProvider::ino_of(name)` (provider-chosen inode number, so `d_ino`, `stat` and `fstat` agree with numbers that are
+  already visible elsewhere), `DirProvider::entry_from(cursor)` (opaque, key-based enumeration cursor; default = index order), `Synth::add_ino`,
+  `Synth::set_magic` (statfs magic; proc reports PROC_SUPER_MAGIC 0x9fa0).
+* **Root on synth**: the claim accepts `""`/`"/"`; `servers/procfs` sets a `RootProv` provider on the synth root: pid directories (real-pid cursor, pid-namespace
+  relative names, zombies via `sched::process_pids_from`) then the legacy names (RAMFS dirs/files under /proc not owned by synth) as placeholder dirs/files,
+  all with `ino == proc_ino(path)`. The VFS open and stat of `/proc` itself skip the RAMFS_DIRS entry (`proc_root_on_synth`).
+* **Per-pid family**: `/proc/<vpid>` is a synth dir (`PidProv`) with `status stat statm comm`; the claim accepts `/<digits>/<file>` only for a live pid
+  of the reader's namespace. The pid is re-resolved per call from the name in the reader's pid namespace (one node serves all namespaces); text comes from
+  `gen_proc_self_content`, owner from `proc_dump_owner`, `comm` store keeps the owner/CAP_DAC_OVERRIDE rule (checked at write, the old path checked at open).
+  `/proc/self/*`, `task/<tid>/*`, `<pid>/fd|maps|...` still use the VFS intercepts; the old arms stay for `procfs.synth=0`.
+* **Open**: step 3 (task/<tid> dirs) not started; `d_ino` of the static `sys` dir differs from `stat` (see TODO); `self`/`thread-self` d_ino is a synth number.
+* **Perf (x86 KVM, 1000 iterations, ms, synth=1 / synth=0, two runs each)**: `ls -f /proc` (fork+exec bound) 3346,3403 / 3180,3233 (+5 %);
+  `read x < /proc/self/stat` 154,158 / 155,167; `read x < /proc/1/status` 69,72 / 70,73; `read x < /proc/meminfo` 85,81 / 78,84 (noise-level on an
+  idle-ish host). The root listing builds one `PidProv` per pid per `getdents` (spec refresh in `intern`) and scans pids one at a time: batching is the next win.
+* **Tests**: local x86_64 + aarch64 (proc systree ns, x86 also vfs mnt svc) and farm both arches (proc systree ns vfs mnt svc, 12 suites, 0 bad). podman/ptrace suites not run.

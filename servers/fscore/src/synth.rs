@@ -39,9 +39,11 @@ pub type ShowCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
 pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
+/// Like [`LinkFn`] with the reader (pid, credentials): `/proc/self` differs per task.
+pub type LinkFnCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 
 #[derive(Clone)]
-pub enum LinkTarget { Fixed(Vec<u8>), Dyn(LinkFn) }
+pub enum LinkTarget { Fixed(Vec<u8>), Dyn(LinkFn), DynCx(LinkFnCx) }
 
 #[derive(Clone)]
 pub enum Kind {
@@ -65,6 +67,7 @@ impl Spec {
     pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0 } }
     pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0 } }
     pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0 } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0 } }
     pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0 } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
@@ -85,6 +88,13 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
+    /// Inode number the child `name` must report (0 = let the tree allocate): lets a registry keep numbers that are
+    /// already visible elsewhere (stat on a path the tree does not own), so stat, fstat and `d_ino` agree.
+    fn ino_of(&self, _name: &[u8]) -> u64 { 0 }
+    /// Enumeration with an opaque cursor: the child at or after `cursor` and the cursor of the one after it. The default is
+    /// the index order of [`DirProvider::entry`]; a registry whose members come and go (pids) overrides it with a key-based
+    /// cursor, so a member exiting between two `getdents` calls neither repeats nor skips an entry.
+    fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> { self.entry(cursor as usize).map(|(n, s)| (cursor + 1, n, s)) }
 }
 
 struct Kids {
@@ -139,6 +149,8 @@ pub struct Synth {
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
     /// The calling task's context for reads that arrive without one (`read_user`); 0 = `Cx::root()`.
     caller: core::sync::atomic::AtomicUsize,
+    /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
+    magic: core::sync::atomic::AtomicU32,
 }
 
 fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
@@ -157,10 +169,11 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0) })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
+    pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
     fn caller_cx(&self) -> Cx {
         match self.caller.load(core::sync::atomic::Ordering::Acquire) {
@@ -174,14 +187,24 @@ impl Synth {
 
     /// Inode number and generation for a new node `name` in `dir`: a removed name comes back with its old number and
     /// a bumped generation, a fresh name gets a fresh number.
-    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) {
+    fn alloc(st: &mut St, dir: u64, name: &[u8]) -> (u64, u32) { Self::alloc_ino(st, dir, name, 0) }
+
+    /// [`Synth::alloc`] with a wanted inode number (0 = any); a number already taken by another node is not honoured.
+    fn alloc_ino(st: &mut St, dir: u64, name: &[u8], want: u64) -> (u64, u32) {
+        if want != 0 {
+            let gen = st.tombs.remove(&(dir, name.to_vec())).map_or(1, |(_, g)| g + 1);
+            if want >= 2 && !st.nodes.contains_key(&want) { return (want, gen); }
+        }
         if let Some((ino, gen)) = st.tombs.remove(&(dir, name.to_vec())) { return (ino, gen + 1); }
         let ino = st.next_ino; st.next_ino += 1;
         (ino, 1)
     }
 
     /// Add (or replace) the static child `name` of directory `dir`; returns its inode number.
-    pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> {
+    pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> { self.add_ino(dir, name, spec, 0) }
+
+    /// [`Synth::add`] reporting inode number `ino` for a new node (0 = allocate).
+    pub fn add_ino(&self, dir: u64, name: &[u8], spec: Spec, want: u64) -> R<u64> {
         let mut st = self.st.lock();
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if !matches!(st.nodes.get(&dir).map(|n| &n.spec.kind), Some(Kind::Dir(_))) { return Err(ENOTDIR); }
@@ -192,7 +215,7 @@ impl Synth {
             n.spec = spec; n.ver += 1;
             return Ok(old);
         }
-        let (ino, gen) = Self::alloc(&mut st, dir, name);
+        let (ino, gen) = Self::alloc_ino(&mut st, dir, name, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
@@ -289,7 +312,7 @@ impl Synth {
 
     // ── internals ───────────────────────────────────────────────────────────────────────────
 
-    fn attr_of(st: &St, ino: u64) -> R<Attr> {
+    fn attr_of(&self, st: &St, ino: u64) -> R<Attr> {
         let n = st.nodes.get(&ino).ok_or(ESTALE)?;
         let perm = n.mode.unwrap_or(n.spec.mode) & 0o7777;
         let (fmt, size, nlink) = match &n.spec.kind {
@@ -298,14 +321,15 @@ impl Synth {
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
+            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_cx()); (S_IFLNK, v.len() as u64, 1) }
         };
         let perm = if fmt == S_IFLNK { 0o777 } else { perm };
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
             gen: n.gen, ..Default::default() })
     }
 
-    fn entry_of(st: &St, ino: u64) -> R<Entry> {
-        let attr = Self::attr_of(st, ino)?;
+    fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
+        let attr = self.attr_of(st, ino)?;
         let n = &st.nodes[&ino];
         let ttl = if n.dynamic { DYN_TTL_NS } else { TTL_FOREVER };
         Ok(Entry { ino: Ino(ino), gen: Gen(n.gen), attr, entry_ttl_ns: ttl, attr_ttl_ns: ttl })
@@ -316,7 +340,7 @@ impl Synth {
     }
 
     /// Intern provider child `name` of `dir` with `spec`: stable inode number, spec refreshed.
-    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64) -> u64 {
+    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64, want: u64) -> u64 {
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok && !n.dead);
@@ -330,7 +354,7 @@ impl Synth {
                 return ino;
             }
         }
-        let (ino, gen) = Self::alloc(st, dir, name);
+        let (ino, gen) = Self::alloc_ino(st, dir, name, want);
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None });
         st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
@@ -350,7 +374,7 @@ impl Synth {
         };
         let p = p.ok_or(ESTALE)?;
         match p.lookup(&name) {
-            Some(spec) => { let tok = p.token(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok); } Ok(()) }
+            Some(spec) => { let tok = p.token(&name); let want = p.ino_of(&name); let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(()) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -408,16 +432,16 @@ impl FsType for SynthType {
 
 impl SuperOps for Synth {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: SYNTH_MAGIC, name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
+        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
             blksize: 4096, max_file: 1 << 31, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(ROOT) }
-    fn statfs(&self) -> R<StatFs> { Ok(StatFs { magic: SYNTH_MAGIC, bsize: 4096, namelen: 255, frsize: 4096, ..Default::default() }) }
+    fn statfs(&self) -> R<StatFs> { Ok(StatFs { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), bsize: 4096, namelen: 255, frsize: 4096, ..Default::default() }) }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.revalidate(ino.0)?;
         let st = self.st.lock();
-        let a = Self::attr_of(&st, ino.0)?;
+        let a = self.attr_of(&st, ino.0)?;
         if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
         Ok(a)
     }
@@ -430,12 +454,12 @@ impl InodeOps for Synth {
             let st = self.st.lock();
             let d = st.nodes.get(&dir.0).ok_or(ESTALE)?;
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
-            if let Some(&i) = k.by_name.get(name) { return Self::entry_of(&st, i); }
+            if let Some(&i) = k.by_name.get(name) { return self.entry_of(&st, i); }
             Self::provider(&st, dir.0)
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let tok = p.token(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok); Self::entry_of(&st, i) }
+            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, name, spec, tok, want); self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -451,12 +475,12 @@ impl InodeOps for Synth {
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         self.revalidate(ino.0)?;
-        Self::attr_of(&self.st.lock(), ino.0)
+        self.attr_of(&self.st.lock(), ino.0)
     }
     fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
         self.revalidate(ino.0)?;
         let st = self.st.lock();
-        let a = Self::attr_of(&st, ino.0)?;
+        let a = self.attr_of(&st, ino.0)?;
         Ok((a, if st.nodes[&ino.0].dynamic { DYN_TTL_NS } else { TTL_FOREVER }))
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
@@ -466,7 +490,7 @@ impl InodeOps for Synth {
         if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
         if sa.mask & sa::UID != 0 { n.uid = Some(sa.uid); }
         if sa.mask & sa::GID != 0 { n.gid = Some(sa.gid); }
-        Self::attr_of(&st, ino.0)
+        self.attr_of(&st, ino.0)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // Static children, by creation order. The lock is dropped between entries only for providers.
@@ -476,30 +500,31 @@ impl InodeOps for Synth {
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
             for (&seq, &ino) in k.by_seq.range(cookie + 1..) {
                 let n = &st.nodes[&ino];
-                let e = Self::entry_of(&st, ino)?;
+                let e = self.entry_of(&st, ino)?;
                 if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, if plus { Some(e) } else { None }) { return Ok(()); }
             }
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
-        let mut i = cookie.saturating_sub(DYN_COOKIE) as usize;
-        while let Some((name, spec)) = p.entry(i) {
+        let mut cur = cookie.saturating_sub(DYN_COOKIE);
+        while let Some((next, name, spec)) = p.entry_from(cur) {
             let tok = p.token(&name);
+            let want = p.ino_of(&name);
             let (ino, e) = {
                 let mut st = self.st.lock();
                 if st.nodes.contains_key(&dir.0) {
-                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok);
-                    (ino, Self::entry_of(&st, ino)?)
+                    let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
+                    (ino, self.entry_of(&st, ino)?)
                 } else { return Err(ESTALE); }
             };
-            i += 1;
-            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + i as u64, if plus { Some(e) } else { None }) { break; }
+            cur = next;
+            if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { break; }
         }
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         self.revalidate(ino.0)?;
         let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
-        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out) }
+        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_cx()) }
         Ok(())
     }
     fn create(&self, _d: Ino, _n: &[u8], _nn: NewNode<'_>, _m: u32, _cx: &Cx) -> R<Entry> { Err(EPERM) }

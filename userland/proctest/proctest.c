@@ -473,6 +473,31 @@ static void lstat_magic(void) {
 
 /* /proc/self and /proc/thread-self are symlinks (lstat: S_IFLNK 0777, size =
  * strlen(target)); every following call lands on the /proc/<tgid> directory. */
+/* readdir("/proc") d_ino agrees with stat() for the process directories, the dirs that are not synth-served and the
+ * synth-served files; the listing has "self" and the caller's pid exactly once. */
+static void proc_root_dirino(void) {
+    const char *n = "proc_root_dirino";
+    DIR *d = opendir("/proc");
+    if (!d) { fail(n, "opendir: %s", strerror(errno)); return; }
+    struct dirent *e; int mypid = 0, nself = 0, bad = 0, total = 0; char mine[16];
+    snprintf(mine, sizeof mine, "%d", (int)getpid());
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        total++;
+        if (!strcmp(e->d_name, mine)) mypid++;
+        if (!strcmp(e->d_name, "self")) nself++;
+        if (!strcmp(e->d_name, "self") || !strcmp(e->d_name, "thread-self")) continue; /* per-caller targets */
+        char p[300]; struct stat st;
+        snprintf(p, sizeof p, "/proc/%s", e->d_name);
+        if (lstat(p, &st) != 0) continue; /* exited meanwhile */
+        if (st.st_ino != e->d_ino) { if (bad++ < 3) printf("  %s d_ino %llu st_ino %llu\n", e->d_name, (unsigned long long)e->d_ino, (unsigned long long)st.st_ino); }
+    }
+    closedir(d);
+    if (bad) fail(n, "%d entries with d_ino != st_ino", bad);
+    else if (mypid != 1 || nself != 1) fail(n, "own pid listed %d times, self %d times (of %d)", mypid, nself, total);
+    else pass(n);
+}
+
 static void proc_self_link(void) {
     const char *n = "proc_self_link";
     char want[32], tgt[64], tw[96];
@@ -1968,6 +1993,7 @@ int main(int argc, char **argv) {
     sysstat_subrows();
     lstat_magic();
     proc_self_link();
+    proc_root_dirino();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 

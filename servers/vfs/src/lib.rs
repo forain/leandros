@@ -2698,7 +2698,7 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
     }
     if mnt::is_sb_path(path) { return mnt::sb_dev_of_path(path); }
     let r = reg().route(path)?;
-    if r.port == 0 { Some(r.dev) } else { None }
+    if r.port == 0 || r.partial { Some(r.dev) } else { None }
 }
 
 /// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
@@ -2736,9 +2736,9 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
 /// in /proc/mounts (the VFS already prints its own /proc line).
 pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static str, claim: fn(&[u8]) -> bool) -> bool {
     if prefix == "/proc" { PROC_SYNTH_ON.store(true, atomic::Ordering::Release); }
-    let r = reg().add(prefix.as_bytes(), port, fstype, None, 0);
+    let r = reg().add_claim(prefix.as_bytes(), port, fstype, 0, claim);
     fscore::fast::bind(port, r.id);
-    reg().set_claim(prefix.as_bytes(), port, claim)
+    true
 }
 
 /// True once the partial /proc synth mount is registered (procfs.synth=1).
@@ -2751,6 +2751,102 @@ fn proc_synth_owned(path: &[u8]) -> bool {
         && (path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
             || (path.starts_with(b"/proc/sys/") && proc_sys_kind(path).is_some()))
 }
+
+/// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
+/// entries the same one, so `readdir` and `stat` agree.
+pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
+/// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
+pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
+
+/// The next process at or after real pid `from` that the caller's pid namespace can see: (its real pid, its pid in that
+/// namespace as text). The synth /proc root listing cursor is the real pid, so an exiting process neither repeats nor
+/// skips an entry between two `getdents`.
+pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
+    // The synth handler does not run with the caller's per-CPU pid namespace installed: take it from the calling task.
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let mut next = from;
+    loop {
+        let mut one = [0u32; 256];
+        if sched::process_pids_from(next, &mut one) == 0 { return None; }
+        let p = one[0];
+        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        if v != 0 {
+            let mut name = alloc::vec::Vec::with_capacity(10);
+            let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+            loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+            for j in (0..k).rev() { name.push(d[j]); }
+            return Some((p, name));
+        }
+        next = p + 1;
+    }
+}
+
+/// True when `/proc/<name>` is a process directory the caller can see (digits naming a live pid in its namespace).
+pub fn proc_pid_name_live(name: &[u8]) -> bool { proc_vname_pid(name).is_some() }
+
+/// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
+/// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
+pub fn proc_root_legacy(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'static [u8], bool)> {
+    let mut n = 0usize;
+    let mut one = |path: &'static [u8], dir: bool| -> Option<(&'static [u8], bool)> {
+        let name = path.strip_prefix(b"/proc/")?;
+        if name.is_empty() || name.contains(&b'/') || skip(name) { return None; }
+        if n == idx { return Some((name, dir)); }
+        n += 1; None
+    };
+    for &d in RAMFS_DIRS { if let Some(r) = one(d, true) { return Some(r); } }
+    for e in RAMFS { if let Some(r) = one(e.path, false) { return Some(r); } }
+    None
+}
+
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm"];
+
+/// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
+fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
+    if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
+    let mut v = 0u32;
+    for &d in vname { v = v * 10 + (d - b'0') as u32; }
+    let p = sched::pidns::from_v(sched::pidns::pidns_of(sched::current_pid()), v).ok()?;
+    if sched::proc_stat_of(p).is_some() { Some(p) } else { None }
+}
+
+/// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
+pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
+    let Some(r) = rem.strip_prefix(b"/") else { return false };
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return false };
+    let (v, f) = (&r[..sl], &r[sl + 1..]);
+    PROC_PID_SYNTH_FILES.contains(&f) && proc_vname_pid(v).is_some()
+}
+
+/// Text of `/proc/<vname>/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the process is gone.
+pub fn proc_pid_show(file: &[u8], vname: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let Some(tpid) = proc_vname_pid(vname) else { return };
+    let mut path = alloc::vec::Vec::with_capacity(8 + vname.len() + file.len());
+    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname); path.push(b'/'); path.extend_from_slice(file);
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    if let Some(n) = gen_proc_self_content(tpid, &path, &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Owner a stat of a file of `/proc/<vname>` reports (the task's dump owner).
+pub fn proc_pid_owner(vname: &[u8]) -> (u32, u32) {
+    proc_vname_pid(vname).map_or((0, 0), sched::cred::proc_dump_owner)
+}
+
+/// Write to `/proc/<vname>/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
+pub fn proc_comm_store(vname: &[u8], data: &[u8], reader: u32) -> Result<usize, i32> {
+    let Some(tid) = proc_vname_pid(vname) else { return Err(-3) };
+    if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+    let n = data.len().min(15);
+    let mut l = n;
+    if l > 0 && data[l - 1] == b'\n' { l -= 1; }
+    sched::set_comm(tid, &data[..l]);
+    Ok(data.len())
+}
+
+/// True for the `/proc` directory itself once the synth mount serves its root (open, stat and listing), so the RAMFS
+/// directory entry stands aside.
+fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.load(atomic::Ordering::Acquire) }
 
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
@@ -2893,6 +2989,16 @@ pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> boo
         }
         _ => false,
     }
+}
+
+/// Target text of `/proc/self` (`thread` false: "<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>") for task `me`,
+/// numbered in the reader's pid namespace.
+pub fn proc_self_link_text(thread: bool, me: u32, out: &mut alloc::vec::Vec<u8>) {
+    use core::fmt::Write;
+    let mut s = alloc::string::String::new();
+    let tg = pv(sched::tgid_of(me));
+    let _ = if thread { write!(s, "{}/task/{}", tg, pv(me)) } else { write!(s, "{}", tg) };
+    out.extend_from_slice(s.as_bytes());
 }
 
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):
@@ -10786,7 +10892,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
             if found.is_none() {
                 for &dir in RAMFS_DIRS {
-                    if lookup_path == dir {
+                    if lookup_path == dir && !proc_root_on_synth(dir) {
                         found = Some(VnodeKind::RamFile { data: dir, pos: 0, is_dir: true });
                         break;
                     }
@@ -19114,7 +19220,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(lookup_path) = should_lookup_ramfs(path) {
         // Known static directories.
         for &dir in RAMFS_DIRS {
-            if lookup_path == dir {
+            if lookup_path == dir && !proc_root_on_synth(dir) {
                 write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
                 return ok_reply();
             }

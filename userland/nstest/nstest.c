@@ -625,12 +625,12 @@ static int ib_listing(void)
     if (c <= 1) return 2;
     int saw1 = 0, sawc = 0, bad = 0;
     DIR *d = opendir("/proc");
-    if (!d) return 3;
+    if (!d) { printf("proc_listing: opendir %d\n", errno); return 3; }
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         long v = atol(e->d_name);
-        if (v == 1) saw1 = 1; else if (v == c) sawc = 1; else bad++;
+        if (v == 1) saw1 = 1; else if (v == c) sawc = 1; else { bad++; printf("proc_listing: extra %s (c=%d)\n", e->d_name, (int)c); }
     }
     closedir(d);
     /* hidden: the outside pid and the host-view number of init */
