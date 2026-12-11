@@ -3176,8 +3176,13 @@ pub fn strict_links() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
+/// Sticky: set by the first `set_strict_links(true)`, never cleared.
+static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Set the strict flag of the calling task; returns the previous value.
 pub fn set_strict_links(v: bool) -> bool {
+    // No task ever had the flag set: clearing is a no-op and the previous value is false (no hold).
+    if v { ANY_STRICT.store(true, Ordering::Release); } else if !ANY_STRICT.load(Ordering::Acquire) { return false; }
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
@@ -3207,6 +3212,7 @@ pub fn root_of(pid: Pid, buf: *mut u8, max_len: usize) -> isize {
 /// `pid`'s chroot root, host-absolute; `None` when it is not chrooted (or
 /// does not exist).
 pub fn root_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
+    if !ANY_ROOT.load(Ordering::Acquire) { return None; } // see `current_root_arc`
     RUN_QUEUE.lock().find_pid(pid)?.root.clone()
 }
 

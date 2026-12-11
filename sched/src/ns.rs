@@ -270,10 +270,15 @@ fn quota_owner_ok(owner: NsId, class: u8) -> bool {
 /// a uid_map that covers kuid 0 (verify_root_map, self-write branch).
 static PARENT_SETFCAP: [core::sync::atomic::AtomicBool; NS_MAX] = [const { core::sync::atomic::AtomicBool::new(false) }; NS_MAX];
 
+/// Sticky: set when the first non-initial user namespace is requested, never cleared (lets
+/// `userns_of` skip the run-queue hold while every task is in the initial one).
+static ANY_USERNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Create a user namespace owned by (`euid`, `egid`) as a child of `parent`.
 /// The returned reference is the caller's; clone it for each holder.
 /// Errors are negative errnos: EUSERS (87) too deep, ENOSPC (28) table full.
 pub fn new_userns(parent: NsId, euid: u32, egid: u32, parent_could_setfcap: bool) -> Result<NsRef, isize> {
+    ANY_USERNS.store(true, Release);
     // Linux create_user_ns: the creator's euid and egid must be mapped in its
     // own (current) namespace, else EPERM (rule 8).
     if from_k(0, parent, euid).is_none() || from_k(1, parent, egid).is_none() { return Err(-1); }
@@ -362,6 +367,7 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
 
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
+    if !mnt_active() { return 0; } // a task holds a reference on its namespace: none live, none used
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.mntns.id()).unwrap_or(0)
 }
 
@@ -532,6 +538,8 @@ pub fn live_count() -> usize { (1..NS_MAX).filter(|&i| { let r = REFS[i].load(Re
 pub fn current_userns() -> NsId { userns_of(crate::current_pid()) }
 /// User namespace of `pid` (0 when it does not exist).
 pub fn userns_of(pid: u32) -> NsId {
+    // No user namespace besides the initial one was ever created: every task is in it (no hold).
+    if !ANY_USERNS.load(Relaxed) { return 0; }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.userns.id()).unwrap_or(0)
 }
 
