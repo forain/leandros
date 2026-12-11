@@ -184,13 +184,13 @@ def main():
         check("50x load/rmmod: memory back (< 2 MiB), module gone", dm is not None and int(dm.group(1)) < 2048 and re.search(r"LOAD_DELTA_KB=-?\d+\s*\n0", o) is not None, dm.group(0) if dm else o.strip()[-100:])
         # race: 200x mount/read/umount against a background rmmod loop, twice (first warms the caches, second is measured)
         for rnd in (1, 2):
-            script = (MEMFN + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; : > /tmp/race.err; "
+            script = (MEMFN + "; m0=$(memfree); u0=$(dmesg | grep -c 'xfs TLB shootdown unacked'); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; : > /tmp/race.err; "
                   "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod xfs >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
                   "while [ $i -lt 200 ]; do i=$((i+1)); if mount -t xfs -o ro %s /mnt/x 2>>/tmp/race.err; then ls /mnt/x >/dev/null; head -c 8192 %s >/dev/null; "
                   "umount /mnt/x || echo UMFAIL; ok=$((ok+1)); else bad=$((bad+1)); fi; done; rm -f /tmp/go; wait $B; "
                   "echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); head -c 300 /tmp/race.err; echo; grep -c ZOMBIE /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
                   "kmodctl rmmod xfs >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^xfs ' /proc/modules; "
-                  "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END" % (dev, bigf))
+                  "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); u1=$(dmesg | grep -c 'xfs TLB shootdown unacked'); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1 UNACKED=$((u1-u0)); echo RACE_END" % (dev, bigf))
             o = run(script, 580)
             mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
             okn = int(mm.group(1)) if mm else 0
@@ -199,15 +199,16 @@ def main():
             check(f"race {rnd}: every failed mount is ENODEV, no failed umount", "UMFAIL" not in o and "error" not in errs.lower().replace("no such device", ""), errs.strip()[:200])
             tail = o.split("RACE_RM_DONE", 1)[-1]
             check(f"race {rnd}: no Zombie, no stale mount, module gone after the final rmmod", re.search(r"\n0\s*\n0\s*\n", o.split("RACE_BAD=", 1)[-1].split("RACE_RM_DONE")[0].replace("\n\n", "\n") + "\n") is not None and re.search(r"^0\s*$", tail, re.M) is not None, o.strip()[-300:])
-            dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
+            dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+) UNACKED=(-?\d+)", o)
             bn = re.search(r"BN=(\d+)", o)
             # control: the same number of kmodctl process spawns with no mount and no module (isolates the cost of the rmmod loop itself)
             c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod xfs >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
             cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
             print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control (same spawns, no mounts): {cd.group(0) if cd else '?'}", flush=True)
             if rnd == 2:
-                check("race (second round): memory growth is what the spawns alone cost (< control + 4 MiB), no fd leak", dm is not None and cd is not None
-                      and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
+                check("race (second round): memory growth is only the frames the kernel deliberately leaks when a TLB shootdown is unacked (38 pages per unload, mm/kmodwin) + 4 MiB, no fd leak", dm is not None and cd is not None
+                      and int(dm.group(1)) - int(dm.group(4)) * 152 < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3),
+                      f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
         o = run("kmodctl load xfs; echo LDF_RC=$?; mount -t xfs -o ro %s /mnt/x; echo MNTF_RC=$?; umount /mnt/x; kmodctl rmmod xfs; echo RMF_RC=$?; echo F_END" % dev)
         check("module still works after the race", "MNTF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
         # second boot: blacklist
