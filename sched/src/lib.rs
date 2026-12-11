@@ -3290,6 +3290,15 @@ pub fn current_root_arc() -> Option<alloc::sync::Arc<[u8]>> {
     root_arc_of(current_pid())
 }
 
+/// The calling task is chrooted (root longer than "/"), without cloning the root `Arc`.
+pub fn current_rooted() -> bool {
+    if !ANY_ROOT.load(Ordering::Acquire) { return false; }
+    match fsctx::with_current(|d| d.root.as_ref().map_or(false, |r| r.len() > 1)) {
+        Some(b) => b,
+        None => current_root_arc().map_or(false, |r| r.len() > 1),
+    }
+}
+
 /// Sticky: set by the first `set_root` with a real root, never cleared.
 static ANY_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

@@ -10380,6 +10380,27 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
     None
 }
 
+/// One open(2) on the mount behind `port`: straight into an fscore mount when it allows (no message, no handle
+/// prologue), else the VFS_OPEN message. `raw` is the path exactly as the caller gave it, `fwd_ptr` the pointer a
+/// message would carry. Returns the reply's value (`file_id_raw`).
+fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
+    if raw_ok {
+        if let Some(sv) = fscore::serve::get(port) {
+            if sv.is_direct() {
+                if let Some(v) = sv.open_direct(&FSCORE_HOST, raw, flags as u64, pid) { return v; }
+            }
+        }
+    }
+    let mut proxy = Message::empty();
+    proxy.tag = VFS_OPEN;
+    proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
+    proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
+    // Forward the real creation mode (a hardcoded 0 was invisible only because f2fs ignored it).
+    proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
+    let reply = call_port(port, proxy);
+    i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
+}
+
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) {
         Some(r) => r,
@@ -10460,6 +10481,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
         return err_reply(-2); // ENOENT: no such process
     }
 
+    // The path is still the bytes the caller gave (no `.`/trailing-slash/self rewrite): an fscore mount may take it directly.
+    let raw_ok = fwd_ptr == path_ptr && path.len() == plen && path.as_ptr() == pbuf.as_ptr();
     // Device cgroup (BPF_CGROUP_DEVICE), before any driver open runs. On-disk
     // and tmpfs device nodes re-enter here through `devnode_open` with the
     // canonical /dev name, so they are checked on that pass. O_PATH is skipped.
@@ -11139,16 +11162,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let mut proxy = Message::empty();
-                    proxy.tag = VFS_OPEN;
-                    proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
-                    proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-                    // Forward the real creation mode. This used to be a
-                    // hardcoded 0, which was invisible only because the f2fs
-                    // server ignored the field and created everything 0644.
-                    proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
-                    let reply = call_port(port, proxy);
-                    let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -11171,14 +11185,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     } else {
         // Only mounts should be checked if we are NOT looking up RAMFS
         if let Some(port) = find_mount_port(path) {
-            let mut proxy = Message::empty();
-            proxy.tag = VFS_OPEN;
-            proxy.data[0..8].copy_from_slice(&(fwd_ptr as u64).to_le_bytes());
-            proxy.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-            // See above: forward the real mode, not 0.
-            proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
-            let reply = call_port(port, proxy);
-            let file_id_raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+            let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
             if file_id_raw <= -FIFO_BASE {
                 match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags) {
                     Ok((k, w)) => { fifo_pending = w; k }
@@ -12503,12 +12510,15 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             // EBADF. That is what broke `rm -r`, `du` and every fts-style walk.
             let still_referenced = mount_referenced(port, file_id);
             if !still_referenced {
-                let mut proxy = Message::empty();
-                proxy.tag = VFS_CLOSE;
-                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                 // A flush error (FUSE writeback) is close(2)'s result, like Linux fuse_flush.
-                let r = call_port(port, proxy);
-                let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap());
+                let direct = fscore::serve::get(port).filter(|s| s.is_direct());
+                let v = if let Some(sv) = direct { sv.close_direct(file_id as u64) } else {
+                    let mut proxy = Message::empty();
+                    proxy.tag = VFS_CLOSE;
+                    proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                    let r = call_port(port, proxy);
+                    i64::from_le_bytes(r.data[0..8].try_into().unwrap())
+                };
                 if v < 0 && v > -4096 && v != -9 { return err_reply(v as i32); }
             }
         }
@@ -19913,5 +19923,5 @@ impl fscore::serve::Host for FscoreHost {
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
-    fn jailed(&self) -> bool { sched::current_root_arc().map_or(false, |r| r.len() > 1) }
+    fn jailed(&self) -> bool { sched::current_rooted() }
 }

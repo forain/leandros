@@ -2154,8 +2154,10 @@ static void fdmounts_suite(void) {
 
 /* ── lane mntpivot (M4): pivot_root inside a mount namespace ─────────────── */
 static int pv_prepare(const char *root) {
-    mkdir("/tmp/pv", 0755); mkdir(root, 0755);
     char p[128];
+    /* A second mnttest run in the same boot finds the first run's tree (symlink() would be EEXIST). */
+    snprintf(p, sizeof p, "rm -rf '%s'", root); system(p);
+    mkdir("/tmp/pv", 0755); mkdir(root, 0755);
     snprintf(p, sizeof p, "%s/hello", root);
     int fd = open(p, O_CREAT | O_WRONLY, 0644);
     if (fd < 0) return -1;
