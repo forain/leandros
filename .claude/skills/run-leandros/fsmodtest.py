@@ -149,13 +149,13 @@ def main():
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-160:])
         # open fd + lazy detach
         o = run("/bin/fsmodhold fd %s > /tmp/hold1 2>&1 & H1=$!; sleep 2; cat /tmp/hold1; "
-                "umount -l /mnt/x; echo ULZ_RC=$?; grep -c ' /mnt/x ' /proc/mounts; kmodctl rmmod xfs; echo FD_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo FD_END" % bigf)
+                "/bin/fsmodhold umountl /mnt/x; echo ULZ_RC=$?; grep -c ' /mnt/x ' /proc/mounts; kmodctl rmmod xfs; echo FD_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo FD_END" % bigf)
         check("open fd on a lazily detached mount: rmmod EBUSY, Live", "READY" in o and "ULZ_RC=0" in o and re.search(r"FD_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
         o = run("kill $H1; sleep 2; kmodctl rmmod xfs; echo FD2_RC=$?; grep -c '^xfs ' /proc/modules; grep -c xfs /proc/filesystems; echo FD2_END")
         check("holder gone: lazy mount released, rmmod works, type gone", "FD2_RC=0" in o and re.search(r"FD2_RC=0\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
         # mmap (descriptor closed) + lazy detach
         o = run("mount -t xfs -o ro %s /mnt/x; echo M_RC=$?; /bin/fsmodhold mmap %s > /tmp/hold2 2>&1 & H2=$!; sleep 2; cat /tmp/hold2; "
-                "umount -l /mnt/x; kmodctl rmmod xfs; echo MM_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo MM_END" % (dev, bigf))
+                "/bin/fsmodhold umountl /mnt/x; kmodctl rmmod xfs; echo MM_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo MM_END" % (dev, bigf))
         check("mmap on a lazily detached mount: rmmod EBUSY, Live", "READY" in o and re.search(r"MM_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
         o = run("kill $H2; sleep 2; kmodctl rmmod xfs; echo MM2_RC=$?; grep -c '^xfs ' /proc/modules; echo MM2_END")
         check("mmap holder gone: rmmod works", "MM2_RC=0" in o, o.strip()[-160:])

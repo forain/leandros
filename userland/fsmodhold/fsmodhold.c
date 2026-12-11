@@ -1,16 +1,19 @@
-/* fsmodhold fd|mmap <file>: hold a file open (fd) or mapped (mmap, descriptor closed) until killed.
+/* fsmodhold umountl <dir>: lazy umount (MNT_DETACH), then exit.
+ * fsmodhold fd|mmap <file>: hold a file open (fd) or mapped (mmap, descriptor closed) until killed.
  * Prints "READY" once held. Used by fsmodtest (lane xfsmod) to pin a file-system module. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 int main(int argc, char **argv)
 {
 	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap <file>\n"); return 2; }
+	if (!strcmp(argv[1], "umountl")) { if (umount2(argv[2], MNT_DETACH)) { perror("umount2"); return 1; } return 0; }
 	int fd = open(argv[2], O_RDONLY);
 	if (fd < 0) { perror("open"); return 1; }
 	if (!strcmp(argv[1], "mmap")) {
