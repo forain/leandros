@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -154,7 +155,21 @@ static void devtmpfs_memfs(void) {
     printf("cdevtest: devtmpfs_memfs done\n");
 }
 
-int main(void) {
+/* `cdevtest bench`: ns per open+close and per stat of /dev/null (the S3 perf gate, knob on vs off). */
+static void bench(void) {
+    struct timespec a, b; struct stat st; const int N = 20000;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) { int f = open("/dev/null", O_RDWR); if (f >= 0) close(f); }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: open+close /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) stat("/dev/null", &st);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: stat /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     mknod_any_fs("/tmp", "tmpfs");
     mknod_any_fs("/home", "f2fs");
     cdev_many();

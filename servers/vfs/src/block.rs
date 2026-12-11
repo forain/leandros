@@ -602,7 +602,7 @@ pub fn visible_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)>
 /// True when the disk backend has devices the registry has not seen yet (or lost some).
 pub fn stale() -> bool {
     use core::sync::atomic::Ordering;
-    match ops() { Some(o) => (o.disk_count)() != KNOWN_DISKS.load(Ordering::Acquire), None => false }
+    match ops() { Some(o) => (o.disk_count)() > KNOWN_DISKS.load(Ordering::Acquire) || (o.removed_gen)() != SEEN_REMOVED_GEN.load(Ordering::Acquire), None => false }
 }
 
 /// Name of the `idx`-th registry entry, for enumerating `/dev`.
