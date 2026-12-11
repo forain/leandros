@@ -2853,6 +2853,51 @@ pub fn proc_root_legacy(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'s
     None
 }
 
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry).
+pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm"];
+
+/// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
+fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
+    if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
+    let mut v = 0u32;
+    for &d in vname { v = v * 10 + (d - b'0') as u32; }
+    let p = pv_in(v)?;
+    if sched::proc_stat_of(p).is_some() { Some(p) } else { None }
+}
+
+/// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
+pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
+    let Some(r) = rem.strip_prefix(b"/") else { return false };
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return false };
+    let (v, f) = (&r[..sl], &r[sl + 1..]);
+    PROC_PID_SYNTH_FILES.contains(&f) && proc_vname_pid(v).is_some()
+}
+
+/// Text of `/proc/<vname>/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the process is gone.
+pub fn proc_pid_show(file: &[u8], vname: &[u8], out: &mut alloc::vec::Vec<u8>) {
+    let Some(tpid) = proc_vname_pid(vname) else { return };
+    let mut path = alloc::vec::Vec::with_capacity(8 + vname.len() + file.len());
+    path.extend_from_slice(b"/proc/"); path.extend_from_slice(vname); path.push(b'/'); path.extend_from_slice(file);
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    if let Some(n) = gen_proc_self_content(tpid, &path, &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// Owner a stat of a file of `/proc/<vname>` reports (the task's dump owner).
+pub fn proc_pid_owner(vname: &[u8]) -> (u32, u32) {
+    proc_vname_pid(vname).map_or((0, 0), sched::cred::proc_dump_owner)
+}
+
+/// Write to `/proc/<vname>/comm` by `reader`: the owner or CAP_DAC_OVERRIDE; sets the thread's name. Errno (negative) on failure.
+pub fn proc_comm_store(vname: &[u8], data: &[u8], reader: u32) -> Result<usize, i32> {
+    let Some(tid) = proc_vname_pid(vname) else { return Err(-3) };
+    if !sched::caps::host_capable_of(reader, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(reader) != sched::euid_of(tid) { return Err(-13); }
+    let n = data.len().min(15);
+    let mut l = n;
+    if l > 0 && data[l - 1] == b'\n' { l -= 1; }
+    sched::set_comm(tid, &data[..l]);
+    Ok(data.len())
+}
+
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
