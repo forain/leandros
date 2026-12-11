@@ -425,12 +425,12 @@ impl Serve {
             self.dir_wx(c, &d)?;
             let e = self.fs.create(Ino(d.ino), b"", NewNode::Tmpfile, arg(msg, 2) as u32, cx)?;
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-            let (fh, _) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
+            let (fh, ofl) = match self.fs.open(e.ino, of as u32, cx) { Ok(x) => x, Err(er) => return Err(Wr::E(er)) };
             let mut path = full.to_vec();
             while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
             if path.last() != Some(&b'/') { path.push(b'/'); }
             path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 };
             match self.add_file(f) {
                 Some(slot) => Ok(slot as i64),
                 None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
@@ -447,8 +447,8 @@ impl Serve {
             if (acc != 1 && !Self::may(c, &v, xattr::MAY_READ)) || (acc != 0 && !Self::may(c, &v, xattr::MAY_WRITE)) { return Err(Wr::E(EACCES)); }
             if acc != 0 && self.is_ro() { return Err(Wr::E(EROFS)); }
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
-            let (fh, _) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
-            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of }) {
+            let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
+            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 }) {
                 Some(slot) => Ok(slot as i64),
                 None => { self.fs.release(Ino(ino), fh); Err(Wr::E(Errno(24))) }
             }
@@ -483,11 +483,11 @@ impl Serve {
                 x => x?,
             };
             self.seed(host, p.ino, &name, &e);
-            let (fh, _) = match h {
+            let (fh, ofl) = match h {
                 Some(h) => h,
                 None => self.fs.open(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), cx)?,
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0 };
             match self.add_file(f) {
                 Some(slot) => Ok(Some(slot as i64)),
                 None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }

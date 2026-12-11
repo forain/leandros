@@ -387,6 +387,9 @@ pub fn vmo_pages(vmo: u64, off: u64, out: &mut [usize]) -> usize {
 pub const MAP_EOF_SIGBUS: u32 = 1 << 30;
 /// `map_flags` bit (kernel-private): file mapping from a noexec mount.
 pub const MAP_NOEXEC_MOUNT: u32 = 1 << 28;
+/// `map_flags` bit (kernel-private): MAP_SHARED mapping of a file opened without write access
+/// (Linux clears VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES.
+pub const MAP_NOMAYWRITE: u32 = 1 << 27;
 
 /// What [`AddressSpace::futex_backing`] found at an address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2713,14 +2716,25 @@ impl AddressSpace {
     /// copy-on-write copies too). Returns the number of pages dropped.
     pub fn zap_backing(&mut self, file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
         if (file_cap == 0 && vmo == 0) || from >= to { return 0; }
+        self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), false)
+    }
+
+    /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key` (the file's
+    /// cached pages `[from, to)` bytes were invalidated): the next touch refaults the fresh page.
+    /// A private mapping keeps the page it already copied on write.
+    pub fn zap_cached_key(&mut self, key: u64, from: u64, to: u64) -> usize {
+        if key == 0 || from >= to { return 0; }
+        self.zap_backing_if(from, to, |r| is_file_backed(r.file_cap) && r.vmo == 0 && file_key(r.file_cap) == key, true)
+    }
+
+    fn zap_backing_if(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> bool, keep_cow: bool) -> usize {
         let pt = self.page_table_root;
         let mut released: Vec<usize> = Vec::new();
         let mut flush: Vec<(usize, usize)> = Vec::new();
         let mut peak_noted = false;
         for i in 0..self.regions.len() {
             let hit = match self.regions[i].as_ref() {
-                Some(r) => r.lazy && ((file_cap != 0 && r.file_cap == file_cap)
-                    || (vmo != 0 && r.vmo == vmo)),
+                Some(r) => r.lazy && sel(r),
                 None => false,
             };
             if !hit { continue; }
@@ -2736,6 +2750,7 @@ impl AddressSpace {
                 if off < from || off >= to || (idx * PAGE_SIZE) as u64 >= extent { continue; }
                 // Linux keeps a private page the mapper already CoW'd.
                 if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
+                if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
                 let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
                 unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
                 r.set_written(idx, false);
@@ -2957,6 +2972,25 @@ impl AddressSpace {
         for r in self.regions.iter_mut().flatten() {
             if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOEXEC_MOUNT; }
         }
+    }
+
+    /// Tag the VMAs overlapping `[addr, addr+len)` [`MAP_NOMAYWRITE`].
+    pub fn mark_nomaywrite(&mut self, addr: usize, len: usize) {
+        let addr = addr & !(PAGE_SIZE - 1);
+        let end = addr.saturating_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        self.split_at(addr);
+        self.split_at(end);
+        for r in self.regions.iter_mut().flatten() {
+            if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOMAYWRITE; }
+        }
+    }
+
+    /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
+    pub fn range_nomaywrite(&self, addr: usize, len: usize) -> bool {
+        let addr = addr & !(PAGE_SIZE - 1);
+        let end = addr.saturating_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        self.regions.iter().flatten().any(|r|
+            r.start < end && r.end > addr && r.map_flags & MAP_NOMAYWRITE != 0)
     }
 
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOEXEC_MOUNT`]?

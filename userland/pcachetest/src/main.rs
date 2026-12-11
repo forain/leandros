@@ -44,6 +44,7 @@ mod nr {
     pub const FTRUNCATE: usize = 46;
     pub const FSYNC: usize = 82;
     pub const MSYNC: usize = 227;
+    pub const MPROTECT: usize = 226;
 }
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
@@ -52,6 +53,7 @@ mod nr {
     pub const FTRUNCATE: usize = 77;
     pub const FSYNC: usize = 74;
     pub const MSYNC: usize = 26;
+    pub const MPROTECT: usize = 10;
 }
 
 const PROT_READ: i32 = 1;
@@ -618,6 +620,42 @@ unsafe fn t_seek_after_mmap() -> bool {
     report(name, true)
 }
 
+
+/// A MAP_SHARED mapping of a descriptor opened O_RDONLY can never become writable (Linux clears VM_MAYWRITE):
+/// mprotect(PROT_WRITE) is EACCES and the file is untouched; a MAP_PRIVATE one may (copy on write, file unchanged).
+/// Run on the f2fs root and on tmpfs (memfs).
+unsafe fn t_mprotect_eacces() -> bool {
+    let name = b"mprotect_eacces";
+    let mut ok = true;
+    for path in [&b"/root/pc_mp.bin\0"[..], &b"/tmp/pc_mp.bin\0"[..]] {
+        let fd = mkfile(path, 1, 77);
+        if fd < 0 { ok = why(name, b"create", 0); continue; }
+        close(fd);
+        let ro = open(path.as_ptr(), O_RDONLY, 0);
+        let map = mmap(core::ptr::null_mut(), PS, PROT_READ, MAP_SHARED, ro, 0);
+        if map as isize == -1 { close(ro); unlink(path.as_ptr()); ok = why(name, b"mmap", get_errno() as u64); continue; }
+        let r = syscall3(nr::MPROTECT, map as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+        let keep = syscall3(nr::MPROTECT, map as usize, PS, PROT_READ as usize);
+        let want = pat(77, 5);
+        let seen = core::ptr::read_volatile(map.add(5));
+        munmap(map, PS);
+        let pm = mmap(core::ptr::null_mut(), PS, PROT_READ, MAP_PRIVATE, ro, 0);
+        let mut pr = -1isize; let mut priv_ok = false;
+        if pm as isize != -1 {
+            pr = syscall3(nr::MPROTECT, pm as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+            if pr == 0 { core::ptr::write_volatile(pm.add(5), want ^ 0xff); priv_ok = core::ptr::read_volatile(pm.add(5)) == want ^ 0xff; }
+            munmap(pm, PS);
+        }
+        let mut b = [0u8; 1];
+        pread(ro, b.as_mut_ptr(), 1, 5);
+        close(ro); unlink(path.as_ptr());
+        if r != -13 { ok = why(name, b"shared PROT_WRITE mprotect result", r as u64); }
+        if keep != 0 || seen != want { ok = why(name, b"read-only mapping broken", keep as u64); }
+        if pr != 0 || !priv_ok || b[0] != want { ok = why(name, b"private mprotect(PROT_WRITE)", pr as u64); }
+    }
+    if ok { report(name, true) } else { false }
+}
+
 // ── append ────────────────────────────────────────────────────────────────────
 unsafe fn t_append() -> bool {
     let name = b"append";
@@ -885,7 +923,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
-                      t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap] {
+                      t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -895,7 +933,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     let mut failures = 0;
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
-              t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_big_evict] {
+              t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

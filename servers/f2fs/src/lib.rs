@@ -3153,25 +3153,32 @@ fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
 /// no mapping holds, until none is left.
 fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
     if mm::pagecache::dirty_pages() == 0 { return 0; }
-    let (lo, hi) = match port {
-        Some(p) => match fscore::fast::key_range_of_port(p) { Some(r) => r, None => return 0 },
-        None => (0, u64::MAX),
+    // Only this file system's own keys: other mounts (FUSE) write their dirty pages back themselves, and a
+    // page taken here for a write-back that cannot happen would hide it from them while it is in flight.
+    let ranges: alloc::vec::Vec<(u64, u64)> = match port {
+        Some(p) => fscore::fast::key_range_of_port(p).into_iter().collect(),
+        None => {
+            let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
+            ports.into_iter().filter_map(fscore::fast::key_range_of_port).collect()
+        }
     };
     let mut written = 0usize;
     let mut batch: alloc::vec::Vec<mm::pagecache::DirtyPage> = alloc::vec::Vec::new();
     let passes = if mapped { 1 } else { 64 };
-    for _ in 0..passes {
-        batch.clear();
-        mm::pagecache::take_dirty(lo, hi, mapped, if mapped { usize::MAX } else { 64 }, &mut batch);
-        if batch.is_empty() { break; }
-        pc_mkclean(&batch);
-        let mut progress = false;
-        for d in batch.iter() {
-            let ok = pc_writeback_page(d);
-            if ok { written += 1; progress = true; }
-            mm::pagecache::writeback_done(d, ok);
+    for (lo, hi) in ranges {
+        for _ in 0..passes {
+            batch.clear();
+            mm::pagecache::take_dirty(lo, hi, mapped, if mapped { usize::MAX } else { 64 }, &mut batch);
+            if batch.is_empty() { break; }
+            pc_mkclean(&batch);
+            let mut progress = false;
+            for d in batch.iter() {
+                let ok = pc_writeback_page(d);
+                if ok { written += 1; progress = true; }
+                mm::pagecache::writeback_done(d, ok);
+            }
+            if !progress { break; }
         }
-        if !progress { break; }
     }
     written
 }

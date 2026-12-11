@@ -294,6 +294,7 @@ pub unsafe fn phase4() {
     let p = mmap(core::ptr::null_mut(), SZ as usize, 1, 2, f, 0);
     let ok = p as isize != -1 && { let s = core::slice::from_raw_parts(p, SZ as usize); pat_ok(&s[0..64], 0, 0) && pat_ok(&s[4093..4101], 4093, 0) && pat_ok(&s[65500..65536], 65500, 0) };
     verdict(b"fuse4_mmap_read", ok);
+    if p as isize != -1 { munmap(p, SZ as usize); } // a live mapping keeps the mount busy (as on Linux)
     // MAP_SHARED + PROT_WRITE on a descriptor opened read-only is refused (EACCES).
     let q = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
     verdict(b"fuse4_mmap_shared_write_on_rdonly_fd_eacces", q as isize == -1 && get_errno() == 13);
@@ -305,6 +306,7 @@ pub unsafe fn phase4() {
         let p = mmap(core::ptr::null_mut(), 8192, 1, 1, f, 0);
         let ok = p as isize != -1 && pat_ok(core::slice::from_raw_parts(p, 8192), 0, 0);
         verdict(b"fuse4_mmap_shared_read", ok);
+        if p as isize != -1 { munmap(p, 8192); }
         let q = mmap(core::ptr::null_mut(), 8192, 3, 2, f, 0);
         let mut ok = q as isize != -1;
         if ok {
@@ -314,6 +316,7 @@ pub unsafe fn phase4() {
             ok = n == 4 && pat_ok(&b, 100, 0) && *q.add(100) == pat(100) ^ 0xff && pat_ok(core::slice::from_raw_parts(q.add(4096), 64), 4096, 0);
         }
         verdict(b"fuse4_mmap_private_write_cow", ok);
+        if q as isize != -1 { munmap(q, 8192); }
         close(f);
     }
 

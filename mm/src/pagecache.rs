@@ -452,6 +452,12 @@ pub fn key_get(key: u64) {
     c.files.entry(key).or_insert_with(FileEnt::new).users += 1;
 }
 
+/// Mapping registry entries of `key` (0: nothing maps the file).
+pub fn users(key: u64) -> u32 {
+    if key == 0 { return 0; }
+    cache_lock().files.get(&key).map_or(0, |f| f.users)
+}
+
 /// A mapping registry entry for `key` went away. With `pcache=0` the last
 /// one drops the file's pages (mapping-lifetime caching, as before).
 pub fn key_put(key: u64) {

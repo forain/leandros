@@ -31,6 +31,16 @@ pub trait FastFs: Sync {
     fn exec_read(&self, _port: u32, _file_id: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
     /// May executables / mappings be demand-paged from this filesystem at all.
     fn can_map(&self) -> bool { true }
+    /// May an executable image be demand-paged from this filesystem (default: whenever mappings are allowed).
+    fn can_exec(&self) -> bool { self.can_map() }
+    /// A remote filesystem (FUSE): a mapping keeps its own open handle (`hold_open`), msync is an fsync of it.
+    fn remote(&self) -> bool { false }
+    /// A second open-file slot for a mapping to keep alive after the descriptor is closed (None: refused).
+    fn hold_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
+    /// `OpenFlags` (DIRECT_IO, KEEP_CACHE) the file system answered for open-file slot `file_id`.
+    fn open_flags(&self, _port: u32, _file_id: u64) -> u32 { 0 }
+    /// fsync(2) of the inode through open-file slot `file_id`: 0 or a negative errno.
+    fn fsync_file(&self, _port: u32, _file_id: u64, _datasync: bool) -> isize { -38 }
     /// Close an open-file slot (callable where sleeping is not allowed).
     fn close(&self, _port: u32, _file_id: u64) {}
     /// Keep inode `ino` alive for a mapping / drop that pin.

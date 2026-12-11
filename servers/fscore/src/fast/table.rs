@@ -177,7 +177,13 @@ pub fn exec_read(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) ->
     match find(port) { Some((_, f)) => f.exec_read(port, file_id, dst, len, pos), None => EBADF }
 }
 /// Whether an exec image may be backed by an open-file slot of `port`.
-pub fn can_exec(port: u32) -> bool { find(port).map_or(false, |x| x.1.can_map()) }
+pub fn can_exec(port: u32) -> bool { find(port).map_or(false, |x| x.1.can_exec()) }
+/// Whether regular files of `port` may be mapped (demand-paged) at all.
+pub fn can_map(port: u32) -> bool { find(port).map_or(false, |x| x.1.can_map()) }
+pub fn remote(port: u32) -> bool { find(port).map_or(false, |x| x.1.remote()) }
+pub fn hold_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.hold_open(port, file_id, flags, pid) }
+pub fn open_flags(port: u32, file_id: u64) -> u32 { find(port).map_or(0, |x| x.1.open_flags(port, file_id)) }
+pub fn fsync_file(port: u32, file_id: u64, datasync: bool) -> isize { find(port).map_or(-9, |x| x.1.fsync_file(port, file_id, datasync)) }
 pub fn close(port: u32, file_id: u64) {
     if let Some((_, f)) = find(port) { f.close(port, file_id); }
 }
