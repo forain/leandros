@@ -22,6 +22,10 @@ pub struct RStat {
     pub gid: u32,
     pub rdev: u64,
     pub size: i64,
+    pub blocks: u64,
+    pub atime: (i64, i64),
+    pub mtime: (i64, i64),
+    pub ctime: (i64, i64),
 }
 
 pub const STAT_BYTES: usize = 144;
@@ -32,12 +36,18 @@ fn rd64(b: &[u8], o: usize) -> u64 { u64::from_le_bytes(b[o..o + 8].try_into().u
 #[cfg(target_arch = "aarch64")]
 fn parse_stat(b: &[u8; STAT_BYTES]) -> RStat {
     RStat { dev: rd64(b, 0), ino: rd64(b, 8), mode: rd32(b, 16), nlink: rd32(b, 20),
-            uid: rd32(b, 24), gid: rd32(b, 28), rdev: rd64(b, 32), size: rd64(b, 48) as i64 }
+            uid: rd32(b, 24), gid: rd32(b, 28), rdev: rd64(b, 32), size: rd64(b, 48) as i64, ..st_times(b) }
 }
 #[cfg(target_arch = "x86_64")]
 fn parse_stat(b: &[u8; STAT_BYTES]) -> RStat {
     RStat { dev: rd64(b, 0), ino: rd64(b, 8), nlink: rd64(b, 16) as u32, mode: rd32(b, 24),
-            uid: rd32(b, 28), gid: rd32(b, 32), rdev: rd64(b, 40), size: rd64(b, 48) as i64 }
+            uid: rd32(b, 28), gid: rd32(b, 32), rdev: rd64(b, 40), size: rd64(b, 48) as i64, ..st_times(b) }
+}
+
+/// blocks / atime / mtime / ctime: the same offsets on both architectures.
+fn st_times(b: &[u8; STAT_BYTES]) -> RStat {
+    RStat { blocks: rd64(b, 64), atime: (rd64(b, 72) as i64, rd64(b, 80) as i64), mtime: (rd64(b, 88) as i64, rd64(b, 96) as i64),
+            ctime: (rd64(b, 104) as i64, rd64(b, 112) as i64), ..RStat::default() }
 }
 
 /// NUL-terminated copy of `p`, alive for the duration of one call.
@@ -114,6 +124,20 @@ pub fn mkdir(pid: u32, path: &[u8], mode: u32) -> Result<(), i32> {
 pub fn mknod(pid: u32, path: &[u8], mode: u32) -> Result<(), i32> {
     let c = cz(path);
     call(pid, VFS_MKNOD, &[p(&c), mode as u64]).map(|_| ())
+}
+
+/// mknod with a device number (`mode` carries the S_IF* bits and the permissions).
+pub fn mknod_dev(pid: u32, path: &[u8], mode: u32, dev: u64) -> Result<(), i32> {
+    let c = cz(path);
+    call(pid, VFS_MKNOD, &[p(&c), mode as u64, dev]).map(|_| ())
+}
+
+pub fn ftruncate(pid: u32, fd: usize, len: u64) -> Result<(), i32> {
+    call(pid, VFS_FTRUNCATE, &[fd as u64, len]).map(|_| ())
+}
+
+pub fn fsync(pid: u32, fd: usize) -> Result<(), i32> {
+    call(pid, VFS_FSYNC, &[fd as u64, 0]).map(|_| ())
 }
 
 pub fn symlink(pid: u32, target: &[u8], linkpath: &[u8]) -> Result<(), i32> {

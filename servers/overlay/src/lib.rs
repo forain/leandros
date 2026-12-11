@@ -2,15 +2,18 @@
 //!
 //! Read side of a merged tree over stacked [`Layer`]s: lookup with whiteouts (chr 0:0) and opaque directories,
 //! merged readdir (dedupe, whiteouts hidden, `d_type` of the top copy, stable cookies), attributes from the top copy,
-//! reads delegated to the layer that holds the data, `trusted/user.overlay.*` hidden. Every mutation is EROFS
-//! (copy-up and the namespace operations are lane ovl2). Layer operations run with the mounter's credentials.
+//! reads delegated to the layer that holds the data, `trusted/user.overlay.*` hidden. With a workdir (`new_rw`) the
+//! overlay is writable (lane ovl2, `write.rs`): copy-up through the workdir, whiteouts, opaque dirs, the namespace
+//! operations. Without one every mutation is EROFS. Layer operations run with the mounter's credentials.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 
 pub mod opts;
+mod write;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use core::sync::atomic::AtomicU64;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -22,10 +25,12 @@ pub use opts::{parse as parse_opts, OvlOpts};
 /// `OVERLAYFS_SUPER_MAGIC`.
 pub const OVL_MAGIC: u32 = 0x794c_7630;
 
-struct Node {
-    /// Layers the directory/file exists in and is merged over, top first: (layer index, real ino).
-    stack: Vec<(u16, Ino)>,
-    parent: u64,
+pub(crate) struct Node {
+    /// Layers the directory/file exists in and is merged over, top first: (layer index, real ino). Copy-up
+    /// rewrites it (the overlay inode number stays).
+    pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
+    /// (parent overlay ino, name).
+    pub(crate) parent: Mutex<(u64, Vec<u8>)>,
 }
 
 struct Ent { name: Vec<u8>, ino: u64, kind: DirKind }
@@ -33,59 +38,90 @@ struct Ent { name: Vec<u8>, ino: u64, kind: DirKind }
 struct OFile { li: u16, rino: Ino, fh: Fh }
 
 #[derive(Default)]
-struct St {
-    nodes: BTreeMap<u64, Arc<Node>>,
+pub(crate) struct St {
+    pub(crate) nodes: BTreeMap<u64, Arc<Node>>,
     snaps: BTreeMap<u64, Arc<Vec<Ent>>>,
     files: BTreeMap<u64, OFile>,
     next_fh: u64,
+    /// (dir, name) -> overlay ino of the node already handed out (keeps the inode number across copy-up).
+    pub(crate) dents: BTreeMap<(u64, Vec<u8>), u64>,
 }
 
 pub struct OvlFs {
     /// Top first: the upper layer (if any), then the lowers.
-    layers: Vec<Layer>,
-    has_upper: bool,
-    userxattr: bool,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) has_upper: bool,
+    /// Writable: an upper layer and a workdir.
+    pub(crate) rw: bool,
+    /// The `work` directory inside the workdir (same fs as the upper layer).
+    pub(crate) workd: Ino,
+    pub(crate) userxattr: bool,
     samefs: bool,
     /// The mounter's credentials: every layer access runs as them.
-    cx: Cx,
-    st: Mutex<St>,
+    pub(crate) cx: Cx,
+    pub(crate) st: Mutex<St>,
+    pub(crate) seq: AtomicU64,
+    /// One mutation at a time (copy-up and the namespace operations).
+    pub(crate) mu: Mutex<()>,
 }
 
 impl OvlFs {
     /// `layers`: top first. `has_upper`: `layers[0]` is the upper layer (writes are EROFS until ovl2).
     pub fn new(layers: Vec<Layer>, has_upper: bool, userxattr: bool, mounter: Cx) -> R<Arc<OvlFs>> {
+        Self::build(layers, has_upper, userxattr, mounter, None)
+    }
+
+    /// A writable overlay: `layers[0]` is the upper layer, `work` the workdir (same file system as the upper layer).
+    /// Stale entries of `work/work` (an interrupted copy-up) are removed.
+    pub fn new_rw(layers: Vec<Layer>, userxattr: bool, mounter: Cx, work: Layer) -> R<Arc<OvlFs>> {
+        Self::build(layers, true, userxattr, mounter, Some(work))
+    }
+
+    fn build(layers: Vec<Layer>, has_upper: bool, userxattr: bool, mounter: Cx, work: Option<Layer>) -> R<Arc<OvlFs>> {
         if layers.is_empty() { return Err(EINVAL); }
         let samefs = layers.iter().all(|l| Arc::ptr_eq(&l.fs, &layers[0].fs));
-        let fs = Arc::new(OvlFs { layers, has_upper, userxattr, samefs, cx: mounter, st: Mutex::new(St::default()) });
+        let mut workd = Ino(0);
+        let rw = work.is_some() && has_upper;
+        if let Some(w) = &work {
+            if !Arc::ptr_eq(&w.fs, &layers[0].fs) { return Err(EINVAL); }
+            workd = match w.fs.lookup(w.root, b"work", &mounter) {
+                Ok(e) => e.ino,
+                Err(e) if e == ENOENT => w.fs.create(w.root, b"work", NewNode::Dir, 0o700, &mounter)?.ino,
+                Err(e) => return Err(e),
+            };
+        }
+        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, samefs, cx: mounter, st: Mutex::new(St::default()),
+            seq: AtomicU64::new(1), mu: Mutex::new(()) });
+        if rw { fs.clean_work(); }
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock().nodes.insert(rino, Arc::new(Node { stack, parent: rino }));
+        fs.st.lock().nodes.insert(rino, Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new((rino, Vec::new())) }));
         Ok(fs)
     }
 
     /// The overlay inode number of real inode `real` of layer `li` (stable, equal in stat and readdir).
-    fn tag(&self, li: u16, real: Ino) -> u64 { if self.samefs { real.0 } else { real.0 | ((li as u64 + 1) << 56) } }
+    pub(crate) fn tag(&self, li: u16, real: Ino) -> u64 { if self.samefs { real.0 } else { real.0 | ((li as u64 + 1) << 56) } }
 
-    fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock().nodes.get(&ino).cloned().ok_or(ESTALE) }
+    pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock().nodes.get(&ino).cloned().ok_or(ESTALE) }
 
-    fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
+    pub(crate) fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
 
     fn is_opaque(&self, li: u16, ino: Ino) -> bool {
         let mut v = Vec::new();
         self.layers[li as usize].fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v).is_ok() && v.first() == Some(&b'y')
     }
 
-    fn top(&self, n: &Node) -> (usize, Ino) { (n.stack[0].0 as usize, n.stack[0].1) }
+    pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s[0].0 as usize, s[0].1) }
 
-    fn private(ns: XattrNs, name: &[u8]) -> bool { matches!(ns, XattrNs::User | XattrNs::Trusted) && name.starts_with(b"overlay.") }
+    pub(crate) fn private(ns: XattrNs, name: &[u8]) -> bool { matches!(ns, XattrNs::User | XattrNs::Trusted) && name.starts_with(b"overlay.") }
 }
 
-fn is_whiteout(a: &Attr) -> bool { a.kind() == S_IFCHR && a.rdev == 0 }
+pub(crate) fn is_whiteout(a: &Attr) -> bool { a.kind() == S_IFCHR && a.rdev == 0 }
 
 impl SuperOps for OvlFs {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD),
+        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(if self.rw { FsFeatures::XATTR } else { FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(self.tag(0, self.layers[0].root)) }
@@ -110,9 +146,21 @@ impl SuperOps for OvlFs {
 impl InodeOps for OvlFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let dn = self.node(dir.0)?;
+        if self.rw {
+            let cached = self.st.lock().dents.get(&(dir.0, name.to_vec())).copied();
+            if let Some(i) = cached {
+                if let Ok(n) = self.node(i) {
+                    let (li, r) = self.top(&n);
+                    if let Ok(a) = self.layers[li].fs.getattr(r) {
+                        return Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER });
+                    }
+                }
+            }
+        }
+        let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
-        for &(li, rino) in &dn.stack {
+        for &(li, rino) in &dstack {
             match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
                 Err(e) if e == ENOENT => continue,
                 Err(e) => return Err(e),
@@ -135,7 +183,11 @@ impl InodeOps for OvlFs {
         }
         let (li, mut e) = top.ok_or(ENOENT)?;
         let ino = self.tag(li, e.ino);
-        self.st.lock().nodes.entry(ino).or_insert_with(|| Arc::new(Node { stack: hit, parent: dir.0 }));
+        {
+            let mut st = self.st.lock();
+            st.nodes.entry(ino).or_insert_with(|| Arc::new(Node { stack: Mutex::new(hit), parent: Mutex::new((dir.0, name.to_vec())) }));
+            if self.rw { st.dents.insert((dir.0, name.to_vec()), ino); }
+        }
         e.ino = Ino(ino);
         e.entry_ttl_ns = TTL_FOREVER;
         e.attr_ttl_ns = TTL_FOREVER;
@@ -146,7 +198,7 @@ impl InodeOps for OvlFs {
         let (li, r) = self.top(&n);
         self.layers[li].fs.getattr(r)
     }
-    fn setattr(&self, _ino: Ino, _sa: &SetAttr, _cx: &Cx) -> R<Attr> { Err(EROFS) }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let snap = {
             let cached = if cookie == 0 { None } else { self.st.lock().snaps.get(&dir.0).cloned() };
@@ -162,18 +214,19 @@ impl InodeOps for OvlFs {
         let (li, r) = self.top(&n);
         self.layers[li].fs.readlink(r, out)
     }
-    fn create(&self, _d: Ino, _n: &[u8], _nn: NewNode<'_>, _m: u32, _cx: &Cx) -> R<Entry> { Err(EROFS) }
-    fn link(&self, _i: Ino, _d: Ino, _n: &[u8], _cx: &Cx) -> R<Entry> { Err(EROFS) }
-    fn unlink(&self, _d: Ino, _n: &[u8], _rmdir: bool, _cx: &Cx) -> R<()> { Err(EROFS) }
-    fn rename(&self, _od: Ino, _on: &[u8], _nd: Ino, _nn: &[u8], _f: RenameFlags, _cx: &Cx) -> R<()> { Err(EROFS) }
+    fn create(&self, d: Ino, n: &[u8], nn: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.w_create(d, n, nn, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.w_link(i, d, n, cx) }
+    fn unlink(&self, d: Ino, n: &[u8], rmdir: bool, cx: &Cx) -> R<()> { self.w_unlink(d, n, rmdir, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.w_rename(od, on, nd, nn, f, cx) }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
         self.layers[li].fs.xattr_get(r, ns, name, out)
     }
-    fn xattr_set(&self, _i: Ino, ns: XattrNs, name: &[u8], _v: &[u8], _f: u32) -> R<()> {
-        if Self::private(ns, name) { Err(EOPNOTSUPP) } else { Err(EROFS) }
+    fn xattr_set(&self, i: Ino, ns: XattrNs, name: &[u8], v: &[u8], f: u32) -> R<()> {
+        if Self::private(ns, name) { return Err(EOPNOTSUPP); }
+        self.w_xattr(i, |fs, up| fs.xattr_set(up, ns, name, v, f))
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let n = self.node(ino.0)?;
@@ -187,8 +240,9 @@ impl InodeOps for OvlFs {
         }
         Ok(())
     }
-    fn xattr_remove(&self, _i: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        if Self::private(ns, name) { Err(EOPNOTSUPP) } else { Err(EROFS) }
+    fn xattr_remove(&self, i: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        if Self::private(ns, name) { return Err(EOPNOTSUPP); }
+        self.w_xattr(i, |fs, up| fs.xattr_remove(up, ns, name))
     }
 }
 
@@ -203,15 +257,17 @@ impl DirSink for Collect {
 
 impl OvlFs {
     /// The merged listing of directory `dir` (overlay ino): `.` `..`, then each layer's names top to bottom.
-    fn build_snapshot(&self, dir: u64) -> R<Vec<Ent>> {
+    pub(crate) fn build_snapshot(&self, dir: u64) -> R<Vec<Ent>> {
         let n = self.node(dir)?;
         let (tli, _) = self.top(&n);
         let _ = tli;
         let mut out: Vec<Ent> = Vec::new();
+        let parent = n.parent.lock().0;
+        let dstack: Vec<(u16, Ino)> = n.stack.lock().clone();
         out.push(Ent { name: b".".to_vec(), ino: dir, kind: DirKind::Dir });
-        out.push(Ent { name: b"..".to_vec(), ino: n.parent, kind: DirKind::Dir });
+        out.push(Ent { name: b"..".to_vec(), ino: parent, kind: DirKind::Dir });
         let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();
-        for &(li, rino) in &n.stack {
+        for &(li, rino) in &dstack {
             let l = &self.layers[li as usize];
             let mut c = Collect(Vec::new(), 0);
             let mut cookie = 0u64;
@@ -233,7 +289,8 @@ impl OvlFs {
                     }
                 }
                 seen.insert(name.clone());
-                out.push(Ent { name, ino: self.tag(li, ino), kind });
+                let cached = if self.rw { self.st.lock().dents.get(&(dir, name.clone())).copied() } else { None };
+                out.push(Ent { name, ino: cached.unwrap_or_else(|| self.tag(li, ino)), kind });
                 if out.len() > 1_000_000 { return Err(ENOMEM); }
             }
         }
@@ -243,11 +300,19 @@ impl OvlFs {
 
 impl FileOps for OvlFs {
     fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
-        let l = &self.layers[li];
-        let a = l.fs.getattr(r)?;
+        let mut n = self.node(ino.0)?;
+        let (mut li, mut r) = self.top(&n);
+        let a = self.layers[li].fs.getattr(r)?;
         if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
+        if flags & 3 != 0 || flags & 0o1000 != 0 {
+            if !self.rw { return Err(EROFS); }
+            // O_TRUNC discards the data: no need to copy it.
+            let up = self.copy_up_locked(ino.0, flags & 0o1000 == 0)?;
+            n = self.node(ino.0)?;
+            li = 0; r = up;
+            let _ = &n;
+        }
+        let l = &self.layers[li];
         let (fh, of) = l.fs.open(r, flags, &self.cx)?;
         let mut st = self.st.lock();
         st.next_fh += 1;
@@ -258,20 +323,48 @@ impl FileOps for OvlFs {
     fn release(&self, _ino: Ino, fh: Fh) {
         if let Some(f) = self.st.lock().files.remove(&fh.0) { self.layers[f.li as usize].fs.release(f.rino, f.fh); }
     }
-    fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
+    fn flush(&self, _ino: Ino, fh: Fh) -> R<()> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.flush(f.1, f.2), None => Ok(()) }
+    }
+    fn fsync(&self, _ino: Ino, fh: Fh, datasync: bool) -> R<()> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fsync(f.1, f.2, datasync), None => Ok(()) }
+    }
+    fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, cx), None => Err(EBADF) }
+    }
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.seek_data_hole(f.1, f.2, off, whence, size, cx), None => { let _ = ino; Err(EBADF) } }
+    }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
         self.layers[li].read_at(r, off, dst, len)
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
-        let f = self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino));
-        match f {
-            Some((li, r)) => self.layers[li as usize].read_at(r, off, dst, len),
+        match self.ofile(fh) {
+            Some((li, r, _)) => self.layers[li as usize].read_at(r, off, dst, len),
             None => self.read_user(ino, off, dst, len),
         }
     }
-    fn write_file(&self, _i: Ino, _fh: Fh, _o: u64, _s: *const u8, _l: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
+    fn write_file(&self, _i: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
+        if !self.rw { return Err(EROFS); }
+        match self.ofile(fh) {
+            Some((li, r, h)) if li == 0 => self.layers[0].fs.write_file(r, h, off, src, len, &self.cx),
+            _ => Err(EBADF),
+        }
+    }
+    fn write_append(&self, _i: Ino, fh: Fh, src: *const u8, len: usize, _cx: &Cx) -> R<(usize, u64)> {
+        if !self.rw { return Err(EROFS); }
+        match self.ofile(fh) {
+            Some((li, r, h)) if li == 0 => self.layers[0].fs.write_append(r, h, src, len, &self.cx),
+            _ => Err(EBADF),
+        }
+    }
+}
+
+impl OvlFs {
+    /// (layer, real ino, layer fh) of open file `fh`.
+    fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
 }
 
 impl AddressSpaceOps for OvlFs {

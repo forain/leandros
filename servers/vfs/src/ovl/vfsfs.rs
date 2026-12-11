@@ -1,0 +1,318 @@
+//! `VfsFs`: a generic `fscore::Fs` over the VFS's path-based operations (lane ovl2). It lets an overlay use a
+//! directory of ANY mounted file system as a layer (the legacy f2fs `/home`, the built-in tmpfs roots, ...),
+//! without any file-system-specific hook. Inodes are synthetic numbers bound to backing paths (a rename moves
+//! the binding); every operation is a VFS message run as the per-mount pseudo-pid, i.e. with the mounter's
+//! credentials (`super::register`).
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use fscore::*;
+use spin::Mutex;
+
+use super::real;
+
+const O_ACCMODE: u32 = 3;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_DIRECTORY: u32 = 0o200000;
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Default)]
+struct T {
+    by_path: BTreeMap<Vec<u8>, u64>,
+    by_ino: BTreeMap<u64, Vec<u8>>,
+    next: u64,
+}
+
+pub struct VfsFs {
+    pid: u32,
+    statfs_path: Mutex<Vec<u8>>,
+    t: Mutex<T>,
+}
+
+fn en(e: i32) -> Errno { Errno(e) }
+
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut v = dir.to_vec();
+    if v.last() != Some(&b'/') { v.push(b'/'); }
+    v.extend_from_slice(name);
+    v
+}
+
+fn ns_prefix(ns: XattrNs) -> &'static [u8] {
+    match ns { XattrNs::User => b"user.", XattrNs::Trusted => b"trusted.", XattrNs::Security => b"security.", XattrNs::System => b"system." }
+}
+
+fn xname(ns: XattrNs, name: &[u8]) -> Vec<u8> { let mut v = ns_prefix(ns).to_vec(); v.extend_from_slice(name); v }
+
+fn ns_of(a: &real::RStat) -> (i64, i64, i64) {
+    let t = |p: (i64, i64)| p.0.saturating_mul(1_000_000_000).saturating_add(p.1);
+    (t(a.atime), t(a.mtime), t(a.ctime))
+}
+
+fn attr_of(s: &real::RStat) -> Attr {
+    let (a, m, c) = ns_of(s);
+    Attr { mode: s.mode, nlink: s.nlink, uid: s.uid, gid: s.gid, rdev: s.rdev, size: s.size as u64, blocks: s.blocks,
+           blksize: 4096, gen: 0, atime_ns: a, mtime_ns: m, ctime_ns: c, btime_ns: 0, attributes: ATTR_NO_ACL }
+}
+
+impl VfsFs {
+    /// `pid`: the pseudo-pid registered for the mounter (`super::register`). The namespace root is inode 1.
+    pub fn new(pid: u32) -> alloc::sync::Arc<VfsFs> {
+        let mut t = T::default();
+        t.next = 2;
+        t.by_path.insert(b"/".to_vec(), 1);
+        t.by_ino.insert(1, b"/".to_vec());
+        alloc::sync::Arc::new(VfsFs { pid, statfs_path: Mutex::new(b"/".to_vec()), t: Mutex::new(t) })
+    }
+
+    pub fn set_statfs_path(&self, p: &[u8]) { *self.statfs_path.lock() = p.to_vec(); }
+
+    /// The inode bound to `path` (allocated on first use).
+    pub fn ino_of(&self, path: &[u8]) -> Ino {
+        let mut t = self.t.lock();
+        if let Some(&i) = t.by_path.get(path) { return Ino(i); }
+        let i = t.next;
+        t.next += 1;
+        t.by_path.insert(path.to_vec(), i);
+        t.by_ino.insert(i, path.to_vec());
+        Ino(i)
+    }
+
+    fn path(&self, ino: Ino) -> R<Vec<u8>> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
+
+    fn forget(&self, path: &[u8]) {
+        let mut t = self.t.lock();
+        let kids: Vec<Vec<u8>> = t.by_path.range(path.to_vec()..).take_while(|(k, _)| k.starts_with(path))
+            .filter(|(k, _)| k.len() == path.len() || k[path.len()] == b'/').map(|(k, _)| k.clone()).collect();
+        for k in kids { if let Some(i) = t.by_path.remove(&k) { t.by_ino.remove(&i); } }
+    }
+
+    fn moved(&self, from: &[u8], to: &[u8]) {
+        self.forget(to);
+        let mut t = self.t.lock();
+        let kids: Vec<(Vec<u8>, u64)> = t.by_path.range(from.to_vec()..).take_while(|(k, _)| k.starts_with(from))
+            .filter(|(k, _)| k.len() == from.len() || k[from.len()] == b'/').map(|(k, v)| (k.clone(), *v)).collect();
+        for (k, i) in kids {
+            t.by_path.remove(&k);
+            let mut nk = to.to_vec();
+            nk.extend_from_slice(&k[from.len()..]);
+            t.by_path.insert(nk.clone(), i);
+            t.by_ino.insert(i, nk);
+        }
+    }
+
+    fn st(&self, path: &[u8]) -> R<real::RStat> { real::lstat(self.pid, path).map_err(en) }
+
+    fn entry(&self, path: &[u8]) -> R<Entry> {
+        let s = self.st(path)?;
+        let ino = self.ino_of(path);
+        Ok(Entry { ino, gen: Gen(0), attr: attr_of(&s), entry_ttl_ns: 0, attr_ttl_ns: 0 })
+    }
+
+    fn read_path(&self, path: &[u8], off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let fd = real::open(self.pid, path, 0, 0).map_err(en)?;
+        let r = self.read_fd(fd, off, dst, len);
+        let _ = real::close(self.pid, fd);
+        r
+    }
+
+    fn read_fd(&self, fd: usize, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let mut done = 0usize;
+        let mut buf = alloc::vec![0u8; len.min(CHUNK)];
+        while done < len {
+            let want = (len - done).min(CHUNK);
+            let n = real::pread(self.pid, fd, &mut buf[..want], off + done as u64).map_err(en)?;
+            if n == 0 { break; }
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(done), n); }
+            done += n;
+            if n < want { break; }
+        }
+        Ok(done)
+    }
+
+    fn write_fd(&self, fd: usize, off: u64, src: *const u8, len: usize) -> R<usize> {
+        let mut done = 0usize;
+        let mut buf = alloc::vec![0u8; len.min(CHUNK)];
+        while done < len {
+            let n = (len - done).min(CHUNK);
+            unsafe { core::ptr::copy_nonoverlapping(src.add(done), buf.as_mut_ptr(), n); }
+            let w = real::pwrite(self.pid, fd, &buf[..n], off + done as u64).map_err(en)?;
+            done += w;
+            if w < n { break; }
+        }
+        Ok(done)
+    }
+}
+
+impl SuperOps for VfsFs {
+    fn info(&self) -> FsInfo {
+        FsInfo { magic: 0, name: "vfsfs", features: FsFeatures(FsFeatures::XATTR), wpolicy: WritePolicy::Through, blksize: 4096,
+            max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
+    }
+    fn root(&self) -> Ino { Ino(1) }
+    fn statfs(&self) -> R<StatFs> {
+        let p = self.statfs_path.lock().clone();
+        let mut b = [0u8; 120];
+        real::statfs(self.pid, &p, &mut b).map_err(en)?;
+        let r = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        Ok(StatFs { magic: r(0) as u32, bsize: r(8) as u32, blocks: r(16), bfree: r(24), bavail: r(32), files: r(40), ffree: r(48), ..StatFs::default() })
+    }
+    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn iget(&self, ino: Ino, _gen: Gen) -> R<Attr> { self.getattr(ino) }
+    fn trait_mutations(&self) -> bool { true }
+}
+
+impl InodeOps for VfsFs {
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let d = self.path(dir)?;
+        self.entry(&join(&d, name))
+    }
+    fn getattr(&self, ino: Ino) -> R<Attr> { Ok(attr_of(&self.st(&self.path(ino)?)?)) }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
+        let p = self.path(ino)?;
+        if sa.mask & sa::MODE != 0 { real::chmod(self.pid, &p, sa.mode & 0o7777).map_err(en)?; }
+        if sa.mask & (sa::UID | sa::GID) != 0 {
+            let u = if sa.mask & sa::UID != 0 { sa.uid } else { u32::MAX };
+            let g = if sa.mask & sa::GID != 0 { sa.gid } else { u32::MAX };
+            real::lchown(self.pid, &p, u, g).map_err(en)?;
+        }
+        if sa.mask & sa::SIZE != 0 {
+            let fd = real::open(self.pid, &p, 1, 0).map_err(en)?;
+            let r = real::ftruncate(self.pid, fd, sa.size);
+            let _ = real::close(self.pid, fd);
+            r.map_err(en)?;
+        }
+        if sa.mask & (sa::ATIME | sa::MTIME) != 0 {
+            let s = self.st(&p)?;
+            let sp = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+            let at = if sa.mask & sa::ATIME != 0 { sp(sa.atime_ns) } else { s.atime };
+            let mt = if sa.mask & sa::MTIME != 0 { sp(sa.mtime_ns) } else { s.mtime };
+            real::utimens(self.pid, &p, at, mt).map_err(en)?;
+        }
+        self.getattr(ino)
+    }
+    fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let p = self.path(dir)?;
+        let fd = real::open(self.pid, &p, O_DIRECTORY, 0).map_err(en)?;
+        let mut all: Vec<(Vec<u8>, DirKind)> = Vec::new();
+        let mut buf = alloc::vec![0u8; 16384];
+        loop {
+            let n = match real::getdents(self.pid, fd, &mut buf) { Ok(n) => n, Err(e) => { let _ = real::close(self.pid, fd); return Err(en(e)); } };
+            if n == 0 { break; }
+            let mut o = 0;
+            while o + 19 <= n {
+                let reclen = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
+                if reclen == 0 || o + reclen > n { break; }
+                let ty = buf[o + 18];
+                let nm = &buf[o + 19..o + reclen];
+                let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+                let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
+                all.push((nm[..nl].to_vec(), kind));
+                o += reclen;
+            }
+        }
+        let _ = real::close(self.pid, fd);
+        for (i, (name, kind)) in all.iter().enumerate().skip(cookie as usize) {
+            let ino = self.ino_of(&join(&p, name));
+            if !sink.push(name, ino, *kind, i as u64 + 1, None) { break; }
+        }
+        Ok(())
+    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let t = real::readlink(self.pid, &self.path(ino)?).map_err(en)?;
+        out.extend_from_slice(&t);
+        Ok(())
+    }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, _cx: &Cx) -> R<Entry> {
+        let p = join(&self.path(dir)?, name);
+        let perm = mode & 0o7777;
+        match n {
+            NewNode::Reg => {
+                let fd = real::open(self.pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
+                let _ = real::close(self.pid, fd);
+            }
+            NewNode::Dir => real::mkdir(self.pid, &p, perm).map_err(en)?,
+            NewNode::Symlink(t) => real::symlink(self.pid, t, &p).map_err(en)?,
+            NewNode::Chr(d) => real::mknod_dev(self.pid, &p, S_IFCHR | perm, d).map_err(en)?,
+            NewNode::Whiteout => real::mknod_dev(self.pid, &p, S_IFCHR, 0).map_err(en)?,
+            NewNode::Blk(d) => real::mknod_dev(self.pid, &p, S_IFBLK | perm, d).map_err(en)?,
+            NewNode::Fifo => real::mknod_dev(self.pid, &p, S_IFIFO | perm, 0).map_err(en)?,
+            NewNode::Sock => real::mknod_dev(self.pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
+            NewNode::Tmpfile => return Err(EOPNOTSUPP),
+        }
+        self.entry(&p)
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let src = self.path(ino)?;
+        let p = join(&self.path(dir)?, name);
+        real::link(self.pid, &src, &p).map_err(en)?;
+        self.entry(&p)
+    }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, _cx: &Cx) -> R<()> {
+        let p = join(&self.path(dir)?, name);
+        if rmdir { real::rmdir(self.pid, &p).map_err(en)?; } else { real::unlink(self.pid, &p).map_err(en)?; }
+        self.forget(&p);
+        Ok(())
+    }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, _cx: &Cx) -> R<()> {
+        if f.has(RenameFlags::EXCHANGE) || f.has(RenameFlags::WHITEOUT) { return Err(EINVAL); }
+        let o = join(&self.path(od)?, on);
+        let n = join(&self.path(nd)?, nn);
+        real::rename(self.pid, &o, &n, f.has(RenameFlags::NOREPLACE)).map_err(en)?;
+        self.moved(&o, &n);
+        Ok(())
+    }
+    fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
+        let p = self.path(ino)?;
+        let full = xname(ns, name);
+        let n = real::lgetxattr(self.pid, &p, &full, &mut []).map_err(en)?;
+        let mut b = alloc::vec![0u8; n];
+        let n = real::lgetxattr(self.pid, &p, &full, &mut b).map_err(en)?;
+        b.truncate(n);
+        out.extend_from_slice(&b);
+        Ok(n)
+    }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        real::lsetxattr(self.pid, &self.path(ino)?, &xname(ns, name), v, flags).map_err(en)
+    }
+    fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let p = self.path(ino)?;
+        let n = real::llistxattr(self.pid, &p, &mut []).map_err(en)?;
+        if n == 0 { return Ok(()); }
+        let mut b = alloc::vec![0u8; n];
+        let n = real::llistxattr(self.pid, &p, &mut b).map_err(en)?;
+        out.extend_from_slice(&b[..n]);
+        Ok(())
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        real::lremovexattr(self.pid, &self.path(ino)?, &xname(ns, name)).map_err(en)
+    }
+}
+
+impl FileOps for VfsFs {
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+        let p = self.path(ino)?;
+        if self.st(&p)?.mode & S_IFMT == S_IFDIR { return Ok((Fh(0), OpenFlags(0))); }
+        let fd = real::open(self.pid, &p, flags & !(O_CREAT | O_EXCL), 0).map_err(en)?;
+        Ok((Fh(fd as u64 + 1), OpenFlags(0)))
+    }
+    fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { let _ = real::close(self.pid, fh.0 as usize - 1); } }
+    fn fsync(&self, _ino: Ino, fh: Fh, _ds: bool) -> R<()> {
+        if fh.0 == 0 { return Ok(()); }
+        real::fsync(self.pid, fh.0 as usize - 1).map_err(en)
+    }
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> { self.read_path(&self.path(ino)?, off, dst, len) }
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
+        if fh.0 == 0 { return self.read_user(ino, off, dst, len); }
+        self.read_fd(fh.0 as usize - 1, off, dst, len)
+    }
+    fn write_file(&self, _ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
+        if fh.0 == 0 { return Err(EBADF); }
+        self.write_fd(fh.0 as usize - 1, off, src, len)
+    }
+}
+
+impl AddressSpaceOps for VfsFs {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.read_user(ino, off, buf.as_mut_ptr(), buf.len()) }
+}

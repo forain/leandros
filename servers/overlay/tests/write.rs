@@ -1,0 +1,94 @@
+use std::sync::Arc;
+use fscore::stack::Layer;
+use fscore::testfs::RamFs;
+use fscore::*;
+use overlay_server::OvlFs;
+
+fn cx() -> Cx { Cx::root() }
+fn mk(fs: &Arc<RamFs>, dir: Ino, name: &str, n: NewNode<'_>) -> Ino {
+    let mode = if matches!(n, NewNode::Dir) { 0o755 } else { 0o644 };
+    fs.create(dir, name.as_bytes(), n, mode, &cx()).unwrap().ino
+}
+fn layer(fs: &Arc<RamFs>) -> Layer { Layer::new(fs.clone(), fs.root()) }
+fn lk(o: &OvlFs, d: Ino, n: &str) -> R<Entry> { o.lookup(d, n.as_bytes(), &cx()) }
+struct Names(Vec<String>);
+impl DirSink for Names {
+    fn push(&mut self, name: &[u8], _i: Ino, _k: DirKind, _n: u64, _p: Option<Entry>) -> bool { self.0.push(String::from_utf8_lossy(name).into()); true }
+}
+fn ls(o: &OvlFs, d: Ino) -> Vec<String> { let mut n = Names(vec![]); o.readdir(d, 0, false, &mut n).unwrap(); let mut v = n.0; v.sort(); v }
+fn setup() -> (Arc<RamFs>, Arc<RamFs>, Arc<OvlFs>) {
+    // upper and work on one fs; one lower
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let f = mk(&lo, lo.root(), "f", NewNode::Reg);
+    let _ = f;
+    let d = mk(&lo, lo.root(), "d", NewNode::Dir);
+    mk(&lo, d, "x", NewNode::Reg);
+    mk(&lo, lo.root(), "g", NewNode::Reg);
+    let wl = Layer::new(up.clone(), w);
+    let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), wl).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+    (up, lo, o)
+}
+
+#[test]
+fn copy_up_on_write_open() {
+    let (up, _lo, o) = setup();
+    let e = lk(&o, o.root(), "f").unwrap();
+    assert!(up.lookup(up.root(), b"f", &cx()).is_err());
+    let (fh, _) = o.open(e.ino, 1, &cx()).unwrap();
+    o.release(e.ino, fh);
+    assert!(up.lookup(up.root(), b"f", &cx()).is_ok());
+    assert_eq!(lk(&o, o.root(), "f").unwrap().ino, e.ino);
+    // workdir is clean after publish
+    let w = up.lookup(up.root(), b"w", &cx()).unwrap().ino;
+    let wk = up.lookup(w, b"work", &cx()).unwrap().ino;
+    let mut n = Names(vec![]);
+    up.readdir(wk, 0, false, &mut n).unwrap();
+    assert!(n.0.iter().all(|x| x == "." || x == ".."), "{:?}", n.0);
+}
+
+#[test]
+fn unlink_whiteout_and_recreate() {
+    let (up, _lo, o) = setup();
+    o.unlink(o.root(), b"g", false, &cx()).unwrap();
+    assert_eq!(lk(&o, o.root(), "g").err(), Some(ENOENT));
+    let wh = up.lookup(up.root(), b"g", &cx()).unwrap();
+    assert_eq!(wh.attr.kind(), S_IFCHR);
+    assert!(!ls(&o, o.root()).contains(&"g".to_string()));
+    o.create(o.root(), b"g", NewNode::Reg, 0o644, &cx()).unwrap();
+    assert_eq!(lk(&o, o.root(), "g").unwrap().attr.kind(), S_IFREG);
+}
+
+#[test]
+fn rmdir_mkdir_opaque_and_exdev() {
+    let (up, _lo, o) = setup();
+    let d = lk(&o, o.root(), "d").unwrap();
+    assert_eq!(o.unlink(o.root(), b"d", true, &cx()), Err(ENOTEMPTY));
+    o.unlink(d.ino, b"x", false, &cx()).unwrap();
+    o.unlink(o.root(), b"d", true, &cx()).unwrap();
+    assert_eq!(lk(&o, o.root(), "d").err(), Some(ENOENT));
+    o.create(o.root(), b"d", NewNode::Dir, 0o755, &cx()).unwrap();
+    let d2 = lk(&o, o.root(), "d").unwrap();
+    assert_eq!(ls(&o, d2.ino), vec![".", ".."]);
+    let ud = up.lookup(up.root(), b"d", &cx()).unwrap();
+    let mut v = Vec::new();
+    assert!(up.xattr_get(ud.ino, XattrNs::Trusted, b"overlay.opaque", &mut v).is_ok());
+    // a lower directory cannot be renamed (EXDEV), a pure upper one can
+    let (_up, _lo, o) = setup();
+    assert_eq!(o.rename(o.root(), b"d", o.root(), b"d2", RenameFlags(0), &cx()), Err(EXDEV));
+    o.create(o.root(), b"nd", NewNode::Dir, 0o755, &cx()).unwrap();
+    o.rename(o.root(), b"nd", o.root(), b"nd2", RenameFlags(0), &cx()).unwrap();
+    assert!(lk(&o, o.root(), "nd2").is_ok());
+    assert_eq!(lk(&o, o.root(), "nd").err(), Some(ENOENT));
+}
+
+#[test]
+fn rename_file_leaves_whiteout_and_setattr_copies_up() {
+    let (up, _lo, o) = setup();
+    o.rename(o.root(), b"f", o.root(), b"f2", RenameFlags(0), &cx()).unwrap();
+    assert_eq!(lk(&o, o.root(), "f").err(), Some(ENOENT));
+    let e = lk(&o, o.root(), "f2").unwrap();
+    assert_eq!(up.lookup(up.root(), b"f", &cx()).unwrap().attr.kind(), S_IFCHR);
+    let a = o.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+    assert_eq!(a.mode & 0o7777, 0o600);
+}
