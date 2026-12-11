@@ -647,7 +647,14 @@ static int ib_listing(void)
     if (!ok_c) return 7;
     return 0;
 }
-static int ub_listing(void) { g_outer = getpid(); return in_init(ib_listing); }
+/* A large, churning outside population (exiting children are the race: a pid scanned and gone before it is translated). */
+static int ub_listing(void) {
+    g_outer = getpid();
+    for (int i = 0; i < 200; i++) { pid_t k = fork(); if (k == 0) _exit(0); if (i % 3 == 0 && k > 0) waitpid(k, NULL, WNOHANG); }
+    int r = in_init(ib_listing);
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    return r;
+}
 PCASE(proc_listing, ub_listing)
 
 /* Outside reader sees host pid + 1, and three levels when nested. */
