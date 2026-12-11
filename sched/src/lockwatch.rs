@@ -85,8 +85,12 @@ pub fn lock_stats(id: u8) -> (u64, u64, u64) {
     r
 }
 
-/// `HOLDER[id]` = cpu + 1 of the current holder, 0 = free.
-static HOLDER: [AtomicU8; N_LOCKS] = [const { AtomicU8::new(0) }; N_LOCKS];
+/// `LL[id].holder` = cpu + 1 of the current holder, 0 = free.
+/// One cache line per lock id: the holder byte every acquire and release writes (all locks' bytes shared a
+/// single line, bounced by every tracked lock on every CPU) plus, for RUN_QUEUE, the acquire-site stamp.
+#[repr(align(64))]
+struct LockLine { holder: AtomicU8, cur_loc: AtomicUsize, cur_since: AtomicU64 }
+static LL: [LockLine; N_LOCKS] = [const { LockLine { holder: AtomicU8::new(0), cur_loc: AtomicUsize::new(0), cur_since: AtomicU64::new(0) } }; N_LOCKS];
 /// `WANT[cpu]` = lock id this CPU is spinning for right now, 0 = none.
 static WANT: [AtomicU8; super::MAX_CPUS] = [const { AtomicU8::new(0) }; super::MAX_CPUS];
 
@@ -133,8 +137,6 @@ static SITE_TFAIL_PID:[AtomicU32; PROFILE_SITES]   = [const { AtomicU32::new(0) 
 static SITE_TFAIL_SC: [AtomicU32; PROFILE_SITES]   = [const { AtomicU32::new(0) }; PROFILE_SITES];
 /// Current holder's acquire site (`Location` pointer, 0 = unknown) and
 /// acquire time, per lock. Always maintained for RUN_QUEUE.
-static CUR_LOC:   [AtomicUsize; N_LOCKS] = [const { AtomicUsize::new(0) }; N_LOCKS];
-static CUR_SINCE: [AtomicU64; N_LOCKS] = [const { AtomicU64::new(0) }; N_LOCKS];
 /// Tick-context try_lock attempts / failures / failures where the holder was
 /// this very CPU (an `irq_window` under the lock) / failures with no holder
 /// recorded (lost the race between the CAS and the bookkeeping store).
@@ -239,8 +241,8 @@ fn site_slot(loc: &'static core::panic::Location<'static>) -> usize {
 fn on_acquire(id: u8, loc: &'static core::panic::Location<'static>) -> (u32, u64) {
     if id != L_RUN_QUEUE { return (0, 0); }
     let t = now_ns();
-    CUR_LOC[id as usize].store(loc as *const _ as usize, Ordering::Relaxed);
-    CUR_SINCE[id as usize].store(t, Ordering::Relaxed);
+    LL[id as usize].cur_loc.store(loc as *const _ as usize, Ordering::Relaxed);
+    LL[id as usize].cur_since.store(t, Ordering::Relaxed);
     if !HOLD_PROFILE { return (0, t); }
     let slot = site_slot(loc);
     (if slot < PROFILE_SITES { slot as u32 + 1 } else { 0 }, t)
@@ -255,9 +257,12 @@ fn on_acquire(id: u8, loc: &'static core::panic::Location<'static>) -> (u32, u64
 // cycle is wake scans vs parks vs picks".
 const HSITES: usize = 512;
 static HS_LOC: [AtomicUsize; HSITES] = [const { AtomicUsize::new(0) }; HSITES];
-static HS_N:   [AtomicU64; HSITES] = [const { AtomicU64::new(0) }; HSITES];
-static HS_NS:  [AtomicU64; HSITES] = [const { AtomicU64::new(0) }; HSITES];
-static HS_MAX: [AtomicU64; HSITES] = [const { AtomicU64::new(0) }; HSITES];
+/// Per-CPU census cells (one global set was written by every RUN_QUEUE release on every CPU).
+#[repr(align(128))]
+struct HsCpu { n: [AtomicU64; HSITES], ns: [AtomicU64; HSITES], max: [AtomicU64; HSITES] }
+static HS: [HsCpu; super::MAX_CPUS] = [const { HsCpu {
+    n: [const { AtomicU64::new(0) }; HSITES], ns: [const { AtomicU64::new(0) }; HSITES], max: [const { AtomicU64::new(0) }; HSITES],
+} }; super::MAX_CPUS];
 pub static HS_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
 static HS_SPIN: [AtomicU64; HSITES] = [const { AtomicU64::new(0) }; HSITES];
@@ -281,9 +286,12 @@ fn hs_slot(loc: usize) -> Option<usize> {
 #[inline]
 fn hold_census(loc: usize, held: u64) {
     if let Some(h) = hs_slot(loc) {
-        HS_N[h].fetch_add(1, Ordering::Relaxed);
-        HS_NS[h].fetch_add(held, Ordering::Relaxed);
-        HS_MAX[h].fetch_max(held, Ordering::Relaxed);
+        // This CPU's own cells: plain load + store (an interrupt's release between the two loses one sample
+        // of a diagnostic census, nothing more).
+        let c = &HS[me()];
+        c.n[h].store(c.n[h].load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        c.ns[h].store(c.ns[h].load(Ordering::Relaxed).wrapping_add(held), Ordering::Relaxed);
+        if held > c.max[h].load(Ordering::Relaxed) { c.max[h].store(held, Ordering::Relaxed); }
     }
 }
 
@@ -300,9 +308,13 @@ pub fn for_each_hold_site(mut f: impl FnMut(&'static str, u32, u64, u64, u64, u6
         let key = HS_LOC[i].load(Ordering::Relaxed);
         if key == 0 { continue; }
         let loc = unsafe { &*(key as *const core::panic::Location<'static>) };
-        f(loc.file(), loc.line(), HS_N[i].load(Ordering::Relaxed),
-          HS_NS[i].load(Ordering::Relaxed), HS_MAX[i].load(Ordering::Relaxed),
-          HS_SPIN[i].load(Ordering::Relaxed));
+        let (mut n, mut ns, mut mx) = (0u64, 0u64, 0u64);
+        for c in HS.iter() {
+            n += c.n[i].load(Ordering::Relaxed);
+            ns = ns.wrapping_add(c.ns[i].load(Ordering::Relaxed));
+            mx = mx.max(c.max[i].load(Ordering::Relaxed));
+        }
+        f(loc.file(), loc.line(), n, ns, mx, HS_SPIN[i].load(Ordering::Relaxed));
     }
 }
 
@@ -321,10 +333,19 @@ static ROW_NS:   [AtomicU64; NROWS] = [const { AtomicU64::new(0) }; NROWS];
 static ROW_CONT: [AtomicU64; NROWS] = [const { AtomicU64::new(0) }; NROWS];
 static ROW_SPIN: [AtomicU64; NROWS] = [const { AtomicU64::new(0) }; NROWS];
 
+#[repr(align(64))]
+struct TasksHold(AtomicU64, AtomicU64);
+static TASKS_HOLD: [TasksHold; super::MAX_CPUS] = [const { TasksHold(AtomicU64::new(0), AtomicU64::new(0)) }; super::MAX_CPUS];
+
 /// One release of the lock of `row`, held `ns`.
 #[inline]
 pub fn row_note_hold(row: usize, ns: u64) {
-    if row < NROWS {
+    if row == ROW_TASKS {
+        // TASKS is held by every CPU constantly: per-CPU cells, summed by the reader.
+        let c = &TASKS_HOLD[me()];
+        c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        c.1.store(c.1.load(Ordering::Relaxed).wrapping_add(ns), Ordering::Relaxed);
+    } else if row < NROWS {
         ROW_N[row].fetch_add(1, Ordering::Relaxed);
         ROW_NS[row].fetch_add(ns, Ordering::Relaxed);
     }
@@ -344,10 +365,13 @@ pub fn row_note_spin(row: usize, ns: u64) {
 /// (index = cpu).
 pub fn for_each_lock_row(mut f: impl FnMut(&'static str, usize, u64, u64, u64, u64)) {
     for r in 0..NROWS {
-        let n = ROW_N[r].load(Ordering::Relaxed);
+        let (mut n, mut hns) = (ROW_N[r].load(Ordering::Relaxed), ROW_NS[r].load(Ordering::Relaxed));
+        if r == ROW_TASKS {
+            for c in TASKS_HOLD.iter() { n += c.0.load(Ordering::Relaxed); hns = hns.wrapping_add(c.1.load(Ordering::Relaxed)); }
+        }
         if n == 0 && r != ROW_TASKS { continue; }
         let (name, idx) = if r == ROW_TASKS { ("TASKS", 0) } else { ("RQ", r - 1) };
-        f(name, idx, n, ROW_NS[r].load(Ordering::Relaxed),
+        f(name, idx, n, hns,
           ROW_CONT[r].load(Ordering::Relaxed), ROW_SPIN[r].load(Ordering::Relaxed));
     }
 }
@@ -356,7 +380,7 @@ pub fn for_each_lock_row(mut f: impl FnMut(&'static str, usize, u64, u64, u64, u
 fn on_release(id: u8, site1: u32, since: u64) {
     if id == L_RUN_QUEUE && since != 0 {
         let held = now_ns().saturating_sub(since);
-        hold_census(CUR_LOC[id as usize].load(Ordering::Relaxed), held);
+        hold_census(LL[id as usize].cur_loc.load(Ordering::Relaxed), held);
         row_note_hold(ROW_TASKS, held);
     }
     if !HOLD_PROFILE || id != L_RUN_QUEUE || site1 == 0 { return; }
@@ -375,13 +399,13 @@ pub fn note_tick_try(id: u8, ok: bool) {
     TICK_TRY.fetch_add(1, Ordering::Relaxed);
     if ok { return; }
     TICK_FAIL.fetch_add(1, Ordering::Relaxed);
-    let h = HOLDER[id as usize].load(Ordering::Relaxed);
+    let h = LL[id as usize].holder.load(Ordering::Relaxed);
     if h == 0 { TICK_FAIL_FREE.fetch_add(1, Ordering::Relaxed); return; }
     let hcpu = h as usize - 1;
     if hcpu == me() { TICK_FAIL_SELF.fetch_add(1, Ordering::Relaxed); }
-    let age = now_ns().saturating_sub(CUR_SINCE[id as usize].load(Ordering::Relaxed));
+    let age = now_ns().saturating_sub(LL[id as usize].cur_since.load(Ordering::Relaxed));
     TFAIL_HIST[bucket(age)].fetch_add(1, Ordering::Relaxed);
-    let key = CUR_LOC[id as usize].load(Ordering::Relaxed);
+    let key = LL[id as usize].cur_loc.load(Ordering::Relaxed);
     if key == 0 { return; }
     let i = site_slot(unsafe { &*(key as *const core::panic::Location<'static>) });
     if i >= PROFILE_SITES { return; }
@@ -478,7 +502,7 @@ fn me() -> usize {
 
 /// Which CPU holds `id` (None = free). For the watchdog.
 pub fn holder(id: u8) -> Option<usize> {
-    let h = HOLDER[(id as usize).min(N_LOCKS - 1)].load(Ordering::Relaxed);
+    let h = LL[(id as usize).min(N_LOCKS - 1)].holder.load(Ordering::Relaxed);
     if h == 0 { None } else { Some(h as usize - 1) }
 }
 
@@ -513,7 +537,7 @@ pub fn note_hold(id: u8, held: bool) {
         else { let v = c.load(Ordering::Relaxed); if v != 0 { c.store(v - 1, Ordering::Relaxed); } }
     }
     let cpu = me() as u8 + 1;
-    let slot = &HOLDER[(id as usize).min(N_LOCKS - 1)];
+    let slot = &LL[(id as usize).min(N_LOCKS - 1)].holder;
     if held {
         slot.store(cpu, Ordering::Relaxed);
     } else {
@@ -561,11 +585,11 @@ pub fn force_release_held() -> u32 {
     if cpu >= super::MAX_CPUS { return 0; }
     let mut released = 0u32;
     for id in 1..N_LOCKS {
-        if HOLDER[id].load(Ordering::Relaxed) as usize != cpu + 1 { continue; }
+        if LL[id].holder.load(Ordering::Relaxed) as usize != cpu + 1 { continue; }
         let p = OWN_PTR[cpu][id].load(Ordering::Relaxed);
         let f = OWN_FN[cpu][id].load(Ordering::Relaxed);
         if p == 0 || f == 0 { continue; }
-        HOLDER[id].store(0, Ordering::Relaxed);
+        LL[id].holder.store(0, Ordering::Relaxed);
         // SAFETY: `f` is `force_unlock_erased::<T>` for the `spin::Mutex<T>`
         // at `p` (a static), recorded by this CPU when it took the lock.
         unsafe {
@@ -612,7 +636,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         let id = self.lock_id() as usize;
         ACQ[cpu][id].fetch_add(1, Ordering::Relaxed);
         if let Some(guard) = self.inner.try_lock() {
-            HOLDER[self.lock_id() as usize].store(cpu as u8 + 1, Ordering::Relaxed);
+            LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
             note_owner(cpu, self.lock_id(), &self.inner);
             let (site1, since) = on_acquire(self.lock_id(), loc);
             return TrackedGuard { id: self.lock_id(), site1, since, lock: &self.inner, guard };
@@ -634,7 +658,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         WANT[cpu].store(0, Ordering::Relaxed);
         CONT[cpu][id].fetch_add(1, Ordering::Relaxed);
         CONT_NS[cpu][id].fetch_add(now_ns().saturating_sub(w0), Ordering::Relaxed);
-        HOLDER[self.lock_id() as usize].store(cpu as u8 + 1, Ordering::Relaxed);
+        LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
         note_owner(cpu, self.lock_id(), &self.inner);
         let (site1, since) = on_acquire(self.lock_id(), loc);
         if id == L_RUN_QUEUE as usize {
@@ -654,7 +678,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         assert_no_rq(self.lock_id());
         let guard = self.inner.try_lock()?;
         let cpu = me();
-        HOLDER[self.lock_id() as usize].store(cpu as u8 + 1, Ordering::Relaxed);
+        LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
         note_owner(cpu, self.lock_id(), &self.inner);
         let (site1, since) = on_acquire(self.lock_id(), core::panic::Location::caller());
         Some(TrackedGuard { id: self.lock_id(), site1, since, lock: &self.inner, guard })
@@ -711,7 +735,7 @@ impl<'a, T> Drop for TrackedGuard<'a, T> {
         // drop after this body), so a new holder's store can never be wiped
         // by a late clear from the previous one.
         on_release(self.id, self.site1, self.since);
-        HOLDER[self.id as usize].store(0, Ordering::Relaxed);
+        LL[self.id as usize].holder.store(0, Ordering::Relaxed);
     }
 }
 
@@ -745,14 +769,14 @@ impl<'a, T> TrackedGuard<'a, T> {
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         assert!(self.id != L_RUN_QUEUE);
         on_release(self.id, self.site1, self.since);
-        HOLDER[self.id as usize].store(0, Ordering::Relaxed);
+        LL[self.id as usize].holder.store(0, Ordering::Relaxed);
         // SAFETY: this guard owns the lock; it is re-taken (and the new
         // guard forgotten) before the old guard is used or dropped again.
         unsafe { self.lock.force_unlock(); }
         let r = f();
         let lock = self.lock;
         core::mem::forget(spin_acquire(self.id, || lock.try_lock(), || lock.is_locked()));
-        HOLDER[self.id as usize].store(me() as u8 + 1, Ordering::Relaxed);
+        LL[self.id as usize].holder.store(me() as u8 + 1, Ordering::Relaxed);
         note_owner(me(), self.id, lock);
         let (site1, since) = on_acquire(self.id, core::panic::Location::caller());
         self.site1 = site1;

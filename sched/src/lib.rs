@@ -32,6 +32,7 @@ pub mod fdkey;
 pub mod playstat;
 pub mod context;
 pub mod caps;
+pub mod fsctx;
 pub mod ns;
 pub mod cgroup;
 pub mod pidns;
@@ -998,6 +999,14 @@ pub fn current_leader_ppid_fast() -> Option<Pid> {
     let r = if i < runqueue::MAX_TASKS { SLOT_PPID[i].load(Ordering::Relaxed) } else { 0 };
     ksync::irq_restore(fl);
     if r != 0 { Some(r) } else { None }
+}
+
+/// [`current_slot_idx`] for a caller that already has IRQs masked.
+#[inline]
+pub(crate) fn current_slot_idx_irqoff() -> Option<usize> {
+    let cpu = unsafe { cpu_id() };
+    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
+    if i < runqueue::MAX_TASKS { Some(i) } else { None }
 }
 
 /// The running task's run-queue slot index (stable across migration).
@@ -3128,6 +3137,7 @@ pub fn current_cwd_arc() -> Option<alloc::sync::Arc<[u8]>> {
 /// `pid`'s cwd, host-absolute ("/" when never changed); `None` for no such
 /// task. Cheap: a refcount bump under the run-queue lock.
 pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
+    if fsctx::is_current(pid) { if let Some(c) = fsctx::with_current(|d| d.cwd_arc()) { return Some(c); } }
     let cwd = {
         let rq = RUN_QUEUE.lock();
         rq.find_pid(pid)?.cwd.clone()
@@ -3149,6 +3159,7 @@ pub fn any_cwd_under(prefix: &[u8]) -> bool {
 /// operation in a mount namespace needs all three consistently, and every
 /// extra RUN_QUEUE acquisition costs on the path-lookup hot path.
 pub fn current_fs_ctx() -> (Option<alloc::sync::Arc<[u8]>>, alloc::sync::Arc<[u8]>, ns::NsId) {
+    if let Some(r) = fsctx::with_current(|d| (d.root.clone(), d.cwd_arc(), d.mntns)) { return r; }
     let pid = current_pid();
     let (root, cwd, m) = {
         let rq = RUN_QUEUE.lock();
@@ -3165,6 +3176,7 @@ pub fn current_fs_ctx() -> (Option<alloc::sync::Arc<[u8]>>, alloc::sync::Arc<[u8
 #[inline]
 pub fn current_mntns() -> ns::NsId {
     if !ns::mnt_active() { return 0; }
+    if let Some(m) = fsctx::with_current(|d| d.mntns) { return m; }
     ns::mntns_of(current_pid())
 }
 
@@ -3176,8 +3188,13 @@ pub fn strict_links() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.strict_links)
 }
 
+/// Sticky: set by the first `set_strict_links(true)`, never cleared.
+static ANY_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Set the strict flag of the calling task; returns the previous value.
 pub fn set_strict_links(v: bool) -> bool {
+    // No task ever had the flag set: clearing is a no-op and the previous value is false (no hold).
+    if v { ANY_STRICT.store(true, Ordering::Release); } else if !ANY_STRICT.load(Ordering::Acquire) { return false; }
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
@@ -3190,6 +3207,17 @@ pub fn set_strict_links(v: bool) -> bool {
 /// `max_len`. Returns its full length, or 0 when the task is not chrooted —
 /// the caller's cue to skip all root handling. `-1` if there is no such task.
 pub fn root_of(pid: Pid, buf: *mut u8, max_len: usize) -> isize {
+    if fsctx::is_current(pid) {
+        let r = fsctx::with_current(|d| match &d.root {
+            Some(r) => {
+                let len = r.len().min(max_len);
+                unsafe { core::ptr::copy_nonoverlapping(r.as_ptr(), buf, len); }
+                r.len() as isize
+            }
+            None => 0,
+        });
+        if let Some(r) = r { return r; }
+    }
     let rq = RUN_QUEUE.lock();
     match rq.find_pid(pid) {
         Some(t) => match &t.root {
@@ -3207,6 +3235,8 @@ pub fn root_of(pid: Pid, buf: *mut u8, max_len: usize) -> isize {
 /// `pid`'s chroot root, host-absolute; `None` when it is not chrooted (or
 /// does not exist).
 pub fn root_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
+    if !ANY_ROOT.load(Ordering::Acquire) { return None; } // see `current_root_arc`
+    if fsctx::is_current(pid) { if let Some(r) = fsctx::with_current(|d| d.root.clone()) { return r; } }
     RUN_QUEUE.lock().find_pid(pid)?.root.clone()
 }
 
@@ -3274,6 +3304,7 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
                 let same = |a: &P, b: &P| match (a, b) { (None, None) => true, (Some(x), Some(y)) => alloc::sync::Arc::ptr_eq(x, y), _ => false };
                 if same(&t.root, r0) { old.push(core::mem::replace(&mut t.root, rn.clone())); }
                 if same(&t.cwd, c0) { old.push(core::mem::replace(&mut t.cwd, cn.clone())); }
+                fsctx::publish(t);
             }
         }
     }
@@ -3290,7 +3321,7 @@ pub fn set_root(path: &[u8]) -> bool {
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
-        for_fs_group(&mut rq, pid, |t| old.push(core::mem::replace(&mut t.root, new.clone())))
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -3372,7 +3403,7 @@ pub fn set_cwd(path: &[u8]) -> bool {
         let mut rq = RUN_QUEUE.lock();
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
-        for_fs_group(&mut rq, pid, |t| old.push(core::mem::replace(&mut t.cwd, new.clone())))
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -3492,6 +3523,7 @@ pub fn set_current_groups(groups: &[u32]) -> bool {
         let n = groups.len().min(task::NGROUPS_MAX);
         t.groups[..n].copy_from_slice(&groups[..n]);
         t.ngroups = n as u8;
+        fsctx::publish(t);
         return true;
     }
     false
@@ -3537,6 +3569,7 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
             t.fsuid = t.euid;
             t.fsgid = t.egid;
             if t.mm_userns.id() != t.userns.id() { t.mm_userns = t.userns.clone(); }
+            fsctx::publish(t);
             t.tgid
         }
         None => return,
@@ -3560,7 +3593,7 @@ fn dump_ids(t: &task::Task) -> [u32; 4] { [t.euid, t.egid, t.fsuid, t.fsgid] }
 /// `dump_ids` before the change): Linux `commit_creds` drops dumpable for
 /// the whole process when an effective or filesystem id moved.
 pub(crate) fn commit_id_change(rq: &mut runqueue::RunQueue, pid: Pid, before: [u32; 4]) {
-    let (tgid, after) = match rq.find_pid(pid) { Some(t) => (t.tgid, dump_ids(t)), None => return };
+    let (tgid, after) = match rq.find_pid(pid) { Some(t) => { fsctx::publish(t); (t.tgid, dump_ids(t)) }, None => return };
     if after != before { for_each_thread_mut(rq, tgid, |t| t.dumpable = false); }
 }
 
@@ -3742,13 +3775,18 @@ pub struct CredSnap {
 
 /// [`CredSnap`] of `pid`; `None` for an unknown pid (the boot-time mount path).
 pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
+    if fsctx::is_current(pid) { if let Some(c) = fsctx::with_current(|d| d.cred) { return Some(c); } }
     let rq = RUN_QUEUE.lock();
-    let t = rq.find_pid(pid)?;
-    Some(CredSnap {
+    rq.find_pid(pid).map(cred_of_task)
+}
+
+/// The [`CredSnap`] of a task (RUN_QUEUE held).
+pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
+    CredSnap {
         fsuid: t.fsuid, fsgid: t.fsgid, ruid: t.uid, rgid: t.gid, euid: t.euid,
         ngroups: (t.ngroups as usize).min(task::NGROUPS_MAX) as u8,
         groups: t.groups, userns: t.userns.id(), caps: t.caps,
-    })
+    }
 }
 
 /// setsid(2): make the calling process the leader of a new session and of a
@@ -5686,11 +5724,12 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
 }
 
 pub fn umask(mask: u32) -> u32 {
+    if mask == u32::MAX { if let Some(u) = fsctx::with_current(|d| d.umask) { return u; } }
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     let Some(old) = rq.find_pid(pid).map(|t| t.umask) else { return 0 };
     // CLONE_FS: shared by the threads of a process (and CLONE_FS children).
-    if mask != u32::MAX { for_fs_group(&mut rq, pid, |t| t.umask = mask & 0o777); }
+    if mask != u32::MAX { for_fs_group(&mut rq, pid, |t| { t.umask = mask & 0o777; fsctx::publish(t); }); }
     old
 }
 
@@ -8284,6 +8323,7 @@ pub fn spawn_user_with_address_space(entry_point: usize, sp: usize, as_: mm::vmm
 pub fn run() -> ! {
     // Every CPU's id is valid from here on: per-CPU page lists may be used.
     mm::buddy::pcp_enable();
+    mm::slab::mag_enable();
     // Release any parked APs — kernel init is complete.
     SCHED_ONLINE.store(true, Ordering::Release);
     scheduler_run_loop()

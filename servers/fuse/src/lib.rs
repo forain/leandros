@@ -78,8 +78,8 @@ pub(crate) struct Conn {
 pub(crate) static CONNS: Mutex<Vec<Option<Conn>>> = Mutex::new(Vec::new());
 #[cfg(feature = "kernel")]
 static DEV_PORT: AtomicU32 = AtomicU32::new(0);
-/// Knob `fscore.fs=` (kernel command line): FUSE mounts go through `fscore::serve` unless a list
-/// without `fuse`/`all` is given; mount option `fscore=0|1` overrides per mount.
+/// Knob `fscore.fs=` (kernel command line): FUSE mounts go through `fscore::serve` unless `fscore.fs=` says
+/// `none` or `-fuse`; mount option `fscore=0|1` overrides per mount.
 #[cfg(feature = "kernel")]
 static FSCORE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
@@ -88,7 +88,7 @@ static FSCORE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("fscore.fs=") {
-            FSCORE_ON.store(v.split(',').any(|x| x == "fuse" || x == "all"), Ordering::Relaxed);
+            FSCORE_ON.store(!v.split(',').any(|x| x == "none" || x == "-fuse"), Ordering::Relaxed);
         }
     }
 }

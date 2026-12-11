@@ -191,4 +191,5 @@ pub fn set_memfd_name(port: u32, file_id: u64, name: &[u8]) { if let Some((_, f)
 pub fn dup_open(port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> { find(port)?.1.dup_open(port, file_id, flags, pid) }
 pub fn close_file(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.close(port, file_id); } }
 pub fn wfault_around(port: u32) -> bool { find(port).map_or(false, |x| x.1.wfault_around(port)) }
+pub fn page_wnear(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(false, |x| x.1.page_wnear(port, ino, pgoff)) }
 pub fn page_mkwrite(port: u32, ino: u64, pgoff: u64) -> bool { find(port).map_or(true, |x| x.1.page_mkwrite(port, ino, pgoff)) }

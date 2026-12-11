@@ -87,6 +87,15 @@ fn jail_in_volume<'a>(prefix: &str, root: &'a [u8]) -> Option<&'a [u8]> {
 // ── caches ──────────────────────────────────────────────────────────────────────────────────
 
 const DBUCKETS: usize = 1024;
+
+const LC_CPUS: usize = 16;
+const LC_N: usize = 32;
+const LC_NAME: usize = 31;
+#[derive(Clone, Copy)]
+struct LcEnt { cg: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
+#[repr(align(128))]
+struct LcCpu { busy: core::sync::atomic::AtomicBool, e: core::cell::UnsafeCell<[Option<LcEnt>; LC_N]> }
+unsafe impl Sync for LcCpu {}
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
 
@@ -125,7 +134,21 @@ struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64 
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
-pub struct Stats { pub dhit: AtomicU64, pub dmiss: AtomicU64, pub dneg: AtomicU64, pub ihit: AtomicU64, pub imiss: AtomicU64 }
+pub struct Stats { pub dhit: Ctr, pub dmiss: Ctr, pub dneg: Ctr, pub ihit: Ctr, pub imiss: Ctr }
+
+/// A statistics counter sharded over cache-line padded per-CPU cells: one shared `AtomicU64` bumped on every
+/// lookup was a line bouncing between all CPUs (cross-L3 it cost more than the lookup itself).
+pub struct Ctr([CtrCell; CTR_SHARDS]);
+const CTR_SHARDS: usize = 16;
+#[repr(align(64))]
+#[derive(Default)]
+struct CtrCell(AtomicU64);
+impl Default for Ctr { fn default() -> Self { Ctr(Default::default()) } }
+impl Ctr {
+    #[inline]
+    pub fn fetch_add(&self, n: u64, _o: core::sync::atomic::Ordering) { self.0[crate::registry::rd_cpu() % CTR_SHARDS].0.fetch_add(n, Relaxed); }
+    pub fn load(&self, _o: core::sync::atomic::Ordering) -> u64 { self.0.iter().map(|c| c.0.load(Relaxed)).sum() }
+}
 
 pub struct Serve {
     pub fs: Arc<dyn Fs>,
@@ -141,6 +164,10 @@ pub struct Serve {
     pub canon: core::sync::atomic::AtomicBool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
+    /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
+    cgen: AtomicU64,
+    /// Per-CPU lookup caches: the whole result of a hot `lookup_child` without touching the shared bucket locks.
+    lc: Box<[LcCpu]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
     files: Mutex<Vec<Option<OFile>>>,
@@ -218,7 +245,8 @@ impl Serve {
         let root = fs.root().0;
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
-            ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
+            ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD),
@@ -231,7 +259,7 @@ impl Serve {
 
     #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }
     /// remount ro<->rw: cached attributes and entries are dropped with the flip.
-    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); }
+    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { *self.prefix.lock() }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
@@ -239,17 +267,17 @@ impl Serve {
     #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
-    pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); }
+    pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
 
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
     pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         self.fs.invalidate(Ino(ino), off, len);
     }
@@ -271,6 +299,27 @@ impl Serve {
     fn exp(host: &dyn Host, ttl: u64) -> u64 { if ttl == TTL_FOREVER { TTL_FOREVER } else { host.now_ns().saturating_add(ttl) } }
 
     // ── dcache ──────────────────────────────────────────────────────────────────────────────
+    /// This CPU's cached `lookup_child` result for `(dir, name)`, if still valid.
+    fn lc_get(&self, dir: u64, name: &[u8]) -> Option<Node> {
+        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
+        let e = unsafe { (*c.e.get())[fnv(dir, name) % LC_N] };
+        c.busy.store(false, core::sync::atomic::Ordering::Release);
+        let e = e?;
+        if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == self.cgen.load(core::sync::atomic::Ordering::Acquire) && e.epoch == self.epoch() {
+            Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } })
+        } else { None }
+    }
+    fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64) {
+        if name.len() > LC_NAME || n.v.acl.is_some() { return; }
+        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return; }
+        let mut nm = [0u8; LC_NAME];
+        nm[..name.len()].copy_from_slice(name);
+        unsafe { (*c.e.get())[fnv(dir, name) % LC_N] = Some(LcEnt { cg, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr }); }
+        c.busy.store(false, core::sync::atomic::Ordering::Release);
+    }
+
     fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, bool)> {
         let ep = self.epoch();
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
@@ -279,13 +328,20 @@ impl Serve {
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
         Some((e.ino, e.neg))
     }
+    /// The dentry `(parent, name)` is cached with no expiry.
+    fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
+    }
     fn dput(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64) {
+        self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
         self.dc[fnv(parent, name) % DBUCKETS].lock().put(e, |x| x.parent == parent && &*x.name == name);
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
     fn iput(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>) {
+        self.cgen.fetch_add(1, SeqCst);
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         let (parent, name): (u64, Box<[u8]>) = match hint {
             Some((p, n)) => (p, n.into()),
@@ -298,7 +354,7 @@ impl Serve {
     /// decide; an ACL that exists but cannot be read or decoded fails the call with EIO rather
     /// than silently falling back to (more permissive) mode bits.
     fn load_acl(&self, ino: u64, attr: &Attr) -> R<Option<Arc<Vec<u8>>>> {
-        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK { return Ok(None); }
+        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK || attr.attributes & ATTR_NO_ACL != 0 { return Ok(None); }
         let mut out = Vec::new();
         match self.fs.xattr_get(Ino(ino), XattrNs::System, b"posix_acl_access", &mut out) {
             Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
@@ -310,20 +366,32 @@ impl Serve {
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).
     pub fn iview(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>) -> R<IView> {
+        self.iview_x(host, ino, seed, hint, &mut 0)
+    }
+    /// `iview`, also reporting the expiry of the cache entry it answered from (0: it did not come from the cache).
+    fn iview_x(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>, exp_out: &mut u64) -> R<IView> {
         let ep = self.epoch();
         if seed.is_none() {
             let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
                     self.stats.ihit.fetch_add(1, Relaxed);
+                    *exp_out = e.expires;
                     return Ok(IView { attr: e.attr, gen: e.attr.gen, acl: e.acl.clone() });
                 }
             }
         }
         self.stats.imiss.fetch_add(1, Relaxed);
         let seq = self.inval_seq.load(SeqCst);
-        let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
-        let acl = self.load_acl(ino, &attr)?;
+        let both = if seed.is_none() && self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
+        let (attr, ttl, acl) = match both {
+            Some(r) => { let (a, t, acl) = r?; let acl = if a.kind() == S_IFLNK { None } else { acl.filter(|v| !v.is_empty()).map(Arc::new) }; (a, t, acl) }
+            None => {
+                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
+                let acl = self.load_acl(ino, &attr)?;
+                (attr, ttl, acl)
+            }
+        };
         if self.inval_seq.load(SeqCst) == seq {
             self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
         }
@@ -346,11 +414,17 @@ impl Serve {
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
+        if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
         if let Some((ino, neg)) = self.dget(host, dir, name) {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
-            if let Ok(v) = self.iview(host, ino, None, Some((dir, name))) {
+            let mut iexp = 0u64;
+            if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp) {
                 self.stats.dhit.fetch_add(1, Relaxed);
-                return Ok(Node { ino, v });
+                let n = Node { ino, v };
+                // Only entries that can never expire (local filesystems) are kept per CPU.
+                if iexp == TTL_FOREVER && self.dexp_forever(dir, name) { self.lc_put(dir, name, &n, cg0, ep0); }
+                return Ok(n);
             }
         }
         self.stats.dmiss.fetch_add(1, Relaxed);
@@ -532,7 +606,7 @@ impl Serve {
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
     pub fn drop_inode(&self, ino: u64) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
     }
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
@@ -542,7 +616,7 @@ impl Serve {
         if self.inval_seq.load(SeqCst) != seq { return; }
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
-        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK {
+        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0 {
             self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
         }
         self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
@@ -882,6 +956,8 @@ impl Serve {
         if !dir { return er(ENOTDIR); }
         struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool }
         impl DirSink for Sink {
+            // the smallest record (1-byte name) is 24 bytes
+            fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }
@@ -896,7 +972,7 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::with_capacity(count.min(1 << 16)), cap: count, next: pos, refused: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
         if sink.out.is_empty() && sink.refused { return er(EINVAL); }
         if !host.put(buf, &sink.out) { return er(Errno(14)); }

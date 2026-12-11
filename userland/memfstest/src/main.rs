@@ -583,7 +583,8 @@ unsafe fn seek_after_mmap() {
     verdict(b"st_blocks_counts_mmap_pages", stat(b"/tmp/memfsmnt2/s\0").map_or(false, |s| s.2 == 2 * 8));
     syscall3(nr::MUNMAP, p as usize, 64 * 4096, 0);
     closef(fd);
-    umnt(M2);
+    let rs = umnt(M2);
+    if rs != 0 { note(b"seek_umount_rc", rs as i64); }
 }
 
 unsafe fn truncate_race() {
@@ -643,13 +644,17 @@ unsafe fn umount_pins() {
     pwr(fd, &[1u8; 8192], 0);
     let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
     closef(fd);
-    verdict(b"umount_ebusy_with_mapping", umnt(M2) == EBUSY);
+    let r0 = umnt(M2);
+    if r0 != EBUSY { note(b"umount_mapped_rc", r0 as i64); }
+    verdict(b"umount_ebusy_with_mapping", r0 == EBUSY);
     syscall3(nr::MUNMAP, p as usize, 8192, 0);
     syscall3(CHDIR, M2.as_ptr() as usize, 0, 0);
     let rc = umnt(b"/tmp/memfsmnt2\0");
     syscall3(CHDIR, b"/\0".as_ptr() as usize, 0, 0);
     verdict(b"umount_ebusy_with_cwd", rc == EBUSY);
-    verdict(b"umount_after_unmap", umnt(M2) == 0);
+    let r2 = umnt(M2);
+    if r2 != 0 { note(b"umount_after_rc", r2 as i64); }
+    verdict(b"umount_after_unmap", r2 == 0);
 }
 
 unsafe fn umount_lazy() {
@@ -722,7 +727,8 @@ unsafe fn punch_mapped() {
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if argc >= 2 { bench(); return 0; }
-    MEMFS = cmdline_has(b"tmpfs.memfs=1");
+    // memfs is the default since lane memfs2 (tmpfs.memfs=1); only an explicit tmpfs.memfs=0 selects the pool path.
+    MEMFS = !cmdline_has(b"tmpfs.memfs=0");
     say(if MEMFS { b"memfstest: memfs knob ON\n" } else { b"memfstest: memfs knob off (generic cases only)\n" });
     mkdir(M, 0o755);
     let r = mnt(b"tmpfs\0", M, b"\0");

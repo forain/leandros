@@ -65,6 +65,10 @@ pub trait InodeOps {
     fn getattr(&self, ino: Ino) -> R<Attr>;
     /// `getattr` plus the validity of the answer in ns (`TTL_FOREVER` for local filesystems).
     fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> { self.getattr(ino).map(|a| (a, TTL_FOREVER)) }
+    /// `getattr_ttl` plus the access ACL (`system.posix_acl_access` value, None = no ACL) in one call: a
+    /// filesystem whose attribute and xattr reads share one lock answers both at once. `None` (default):
+    /// the generic layer asks `getattr_ttl` and `xattr_get` separately.
+    fn getattr_acl(&self, _ino: Ino) -> Option<R<(Attr, u64, Option<Vec<u8>>)>> { None }
     /// `lookup` that also reports a negative answer with its own TTL (remote filesystems).
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
@@ -134,6 +138,10 @@ pub trait FileOps {
 }
 
 pub trait AddressSpaceOps {
+    /// Miss readahead of plain reads uses the mmap-fault sizing (a miss starts a 16-page fill; a fill
+    /// starting where the last ended doubles it) instead of Linux's request-sized `ra_window_read`.
+    /// f2fs keeps its pre-fscore sizing this way.
+    fn ra_fault_sizing(&self) -> bool { false }
     fn iomap_begin(&self, _ino: Ino, _off: u64, _len: u64, _op: IoOp) -> R<IoMap> { Err(EOPNOTSUPP) }
     fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
     /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.

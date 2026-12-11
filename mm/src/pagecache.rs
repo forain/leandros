@@ -503,6 +503,30 @@ pub fn pin_run(key: u64, pgoff: u64, out: &mut [usize]) -> Run {
     Run::Hit(n)
 }
 
+/// Copy cached bytes of `key` from byte `pos` into the kernel buffer `out`, under the one cache
+/// lock (no per-page reference is taken: a pin costs a PAGE_REFS tree insert and remove per page).
+/// Stops at the first page that is not cached and up to date; returns the bytes copied. The caller
+/// moves them on to the user with no lock held.
+pub fn read_copy(key: u64, pos: u64, out: &mut [u8]) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let mut done = 0usize;
+    let mut pg = pos / PAGE_SIZE as u64;
+    let mut off = (pos % PAGE_SIZE as u64) as usize;
+    let mut touched = 0usize;
+    while done < out.len() {
+        let p = match fe.pages.get_mut(&pg) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => break };
+        p.flags |= F_REF;
+        let n = (PAGE_SIZE - off).min(out.len() - done);
+        // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
+        unsafe { core::ptr::copy_nonoverlapping((crate::phys_to_virt(p.phys) + off) as *const u8, out.as_mut_ptr().add(done), n); }
+        done += n; off = 0; pg += 1; touched += 1;
+    }
+    drop(c);
+    if touched != 0 { bump(&COUNTERS.hits, touched); }
+    done
+}
+
 /// Drop the references [`pin_run`]/[`pin_page`] took.
 pub fn unpin(frames: &[usize]) {
     for &p in frames { crate::pageref::unref_or_free(p, 0); }
@@ -655,6 +679,28 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     Some(phys)
 }
 
+/// [`lookup`] for up to `out.len()` consecutive pages from `pgoff`: one cache-lock hold and one
+/// reference-table hold for the whole run. Returns how many frames were taken (each with a
+/// reference for the caller's mapping); stops at the first page that is not cached and up to date.
+pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize {
+    if key == 0 || out.is_empty() { return 0; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let mut n = 0usize;
+    for (&pg, p) in fe.pages.range_mut(pgoff..) {
+        if pg != pgoff + n as u64 || n == out.len() { break; }
+        if p.state != ST_UPTODATE || p.phys == 0 { break; }
+        if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
+        p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+        out[n] = p.phys;
+        n += 1;
+    }
+    if n != 0 { crate::pageref::inc_many(&out[..n]); }
+    drop(c);
+    if n != 0 { bump(&COUNTERS.hits, n); }
+    n
+}
+
 /// A shared mapping is about to write (`key`, `pgoff`): it must be written
 /// back. False if the page is not the cached frame `phys` (anymore).
 pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
@@ -662,6 +708,41 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
     let p = match fe.pages.get_mut(&pgoff) { Some(p) => p, None => return false };
     if p.state != ST_UPTODATE || p.phys != phys { return false; }
+    p.seq = p.seq.wrapping_add(1);
+    if p.flags & F_DIRTY == 0 {
+        p.flags |= F_DIRTY;
+        fe.ndirty += 1;
+        DIRTY.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Write the kernel bytes `src` at offset `poff` of the cached, up-to-date page (`key`, `pgoff`) and
+/// mark it dirty, all under the one cache lock (no pin). False: the page is not cached (or not up to
+/// date): take the slow path.
+pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
+    if poff + src.len() > PAGE_SIZE { return false; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
+    // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (crate::phys_to_virt(p.phys) + poff) as *mut u8, src.len()); }
+    p.seq = p.seq.wrapping_add(1);
+    p.flags |= F_REF;
+    if p.flags & F_DIRTY == 0 {
+        p.flags |= F_DIRTY;
+        fe.ndirty += 1;
+        DIRTY.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Mark the cached page (`key`, `pgoff`) dirty whatever frame it is (a page just filled with the
+/// caller's bytes). False: not cached.
+pub fn dirty_at(key: u64, pgoff: u64) -> bool {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
     p.seq = p.seq.wrapping_add(1);
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;

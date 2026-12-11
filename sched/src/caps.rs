@@ -52,19 +52,26 @@ pub fn userns_root_caps(bnd: u64) -> [u64; 6] { [ALL_CAPS, ALL_CAPS, 0, bnd, 0, 
 /// namespace? In the initial namespace that is host power; in a child one it
 /// is power over that namespace only (see `host_capable`).
 pub fn ns_capable(cap: u32) -> bool {
-    cap <= CAP_LAST
-        && RUN_QUEUE.lock().find_pid(current_pid()).map(|t| t.caps[0] >> cap & 1 != 0).unwrap_or(false)
+    if cap > CAP_LAST { return false; }
+    if let Some(r) = crate::fsctx::with_current(|d| d.cred.caps[0] >> cap & 1 != 0) { return r; }
+    RUN_QUEUE.lock().find_pid(current_pid()).map(|t| t.caps[0] >> cap & 1 != 0).unwrap_or(false)
 }
 
 /// `host_capable` for an arbitrary task (server code acting for `pid`).
 pub fn host_capable_of(pid: u32, cap: u32) -> bool {
-    cap <= CAP_LAST
-        && RUN_QUEUE.lock().find_pid(pid)
+    if cap > CAP_LAST { return false; }
+    if crate::fsctx::is_current(pid) {
+        if let Some(r) = crate::fsctx::with_current(|d| d.cred.userns == 0 && d.cred.caps[0] >> cap & 1 != 0) { return r; }
+    }
+    RUN_QUEUE.lock().find_pid(pid)
             .map(|t| t.userns.id() == 0 && t.caps[0] >> cap & 1 != 0).unwrap_or(false)
 }
 
 /// `ns_capable_in` for an arbitrary task (server code acting for `pid`).
 pub fn ns_capable_in_of(pid: u32, target_ns: crate::ns::NsId, cap: u32) -> bool {
+    if crate::fsctx::is_current(pid) {
+        if let Some(r) = crate::fsctx::with_current(|d| capable_snap(d.cred.userns, d.cred.euid, d.cred.caps[0], target_ns, cap)) { return r; }
+    }
     RUN_QUEUE.lock().find_pid(pid)
         .map(|t| capable_snap(t.userns.id(), t.euid, t.caps[0], target_ns, cap)).unwrap_or(false)
 }
@@ -73,8 +80,9 @@ pub fn ns_capable_in_of(pid: u32, target_ns: crate::ns::NsId, cap: u32) -> bool 
 /// operations that act on the host (never convert an euid==0 site to a
 /// namespace-scoped check without a reason).
 pub fn host_capable(cap: u32) -> bool {
-    cap <= CAP_LAST
-        && RUN_QUEUE.lock().find_pid(current_pid())
+    if cap > CAP_LAST { return false; }
+    if let Some(r) = crate::fsctx::with_current(|d| d.cred.userns == 0 && d.cred.caps[0] >> cap & 1 != 0) { return r; }
+    RUN_QUEUE.lock().find_pid(current_pid())
             .map(|t| t.userns.id() == 0 && t.caps[0] >> cap & 1 != 0).unwrap_or(false)
 }
 
@@ -94,6 +102,7 @@ pub fn capable_snap(cns: crate::ns::NsId, euid: u32, caps: u64, target: crate::n
 /// Does the calling thread hold `cap` over user namespace `target_ns`: it has
 /// the cap in an ancestor namespace, or owns a namespace whose parent is its own.
 pub fn ns_capable_in(target_ns: crate::ns::NsId, cap: u32) -> bool {
+    if let Some(r) = crate::fsctx::with_current(|d| capable_snap(d.cred.userns, d.cred.euid, d.cred.caps[0], target_ns, cap)) { return r; }
     RUN_QUEUE.lock().find_pid(current_pid())
         .map(|t| capable_snap(t.userns.id(), t.euid, t.caps[0], target_ns, cap)).unwrap_or(false)
 }
@@ -104,6 +113,7 @@ pub fn capable(cap: u32) -> bool { ns_capable(cap) }
 /// [eff, prm, inh, bnd] of `pid` (0 = caller); None when it does not exist.
 pub fn caps_of(pid: u32) -> Option<[u64; 6]> {
     let pid = if pid == 0 { current_pid() } else { pid };
+    if crate::fsctx::is_current(pid) { if let Some(c) = crate::fsctx::with_current(|d| d.cred.caps) { return Some(c); } }
     RUN_QUEUE.lock().find_pid(pid).map(|t| t.caps)
 }
 
@@ -121,6 +131,7 @@ pub fn set_caps(eff: u64, prm: u64, inh: u64) -> isize {
     // Linux cap_capset: the ambient set stays within permitted & inheritable.
     let amb = t.caps[AMB] & prm & inh;
     t.caps = [eff, prm, inh, bnd, amb, t.caps[SEC]];
+    crate::fsctx::publish(t);
     0
 }
 
@@ -131,17 +142,18 @@ pub fn ambient(op: usize, cap: usize, a4: usize, a5: usize) -> isize {
     let mut rq = RUN_QUEUE.lock();
     let t = match rq.find_pid_mut(current_pid()) { Some(t) => t, None => return -3 };
     match op {
-        CLEAR_ALL => { if cap != 0 { return -22; } t.caps[AMB] = 0; 0 }
+        CLEAR_ALL => { if cap != 0 { return -22; } t.caps[AMB] = 0; crate::fsctx::publish(t); 0 }
         IS_SET | RAISE | LOWER => {
             if cap > CAP_LAST as usize { return -22; }
             let bit = 1u64 << cap;
             match op {
                 IS_SET => (t.caps[AMB] & bit != 0) as isize,
-                LOWER => { t.caps[AMB] &= !bit; 0 }
+                LOWER => { t.caps[AMB] &= !bit; crate::fsctx::publish(t); 0 }
                 _ => {
                     if t.caps[1] & bit == 0 || t.caps[2] & bit == 0
                         || t.caps[SEC] & SECURE_NO_CAP_AMBIENT_RAISE != 0 { return -1; }
                     t.caps[AMB] |= bit;
+                    crate::fsctx::publish(t);
                     0
                 }
             }
@@ -166,6 +178,7 @@ pub fn set_securebits(arg: u64) -> isize {
         || arg & !(SECURE_ALL_LOCKS | SECURE_ALL_BITS) != 0
         || t.caps[0] >> CAP_SETPCAP & 1 == 0 { return -1; }
     t.caps[SEC] = arg;
+    crate::fsctx::publish(t);
     0
 }
 
@@ -176,6 +189,7 @@ pub fn set_keepcaps(v: usize) -> isize {
     let t = match rq.find_pid_mut(current_pid()) { Some(t) => t, None => return -3 };
     if t.caps[SEC] & (SECURE_KEEP_CAPS << 1) != 0 { return -1; }
     if v == 1 { t.caps[SEC] |= SECURE_KEEP_CAPS } else { t.caps[SEC] &= !SECURE_KEEP_CAPS }
+    crate::fsctx::publish(t);
     0
 }
 pub fn keepcaps() -> isize {
@@ -189,6 +203,7 @@ pub fn bset_drop(cap: u32) -> isize {
     if t.caps[0] >> CAP_SETPCAP & 1 == 0 { return -1; }
     if cap > CAP_LAST { return -22; }
     t.caps[3] &= !(1u64 << cap);
+    crate::fsctx::publish(t);
     0
 }
 

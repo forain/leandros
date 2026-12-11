@@ -176,3 +176,56 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
 * vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full).
 * With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.
+
+## Lane memfsperf (2026-12-10): data-path performance
+
+Regression found by perfab (fs group, quiet x86_64 KVM, 5 reps, L only, `tmpfs.memfs=0` vs `=1` on the same build): the shared
+page-cache paths pinned every page they touched. A pin is a `PAGE_REFS` BTreeMap insert plus remove (allocation, tree walk,
+bitmap) per page per call, and a 4 KiB `pread` took 4.8 us against 1.5 us on the old pool (Linux 1.0 us).
+
+Changes (all in the shared cache, so f2fs on fscore benefits too):
+* `pagecache::read_copy` + `filemap::read_ex`: cached bytes are copied into an 8 KiB kernel bounce buffer under ONE cache-lock hold, then
+  moved to the user with no lock held (a user copy may fault, so it cannot run under the lock). No pins on the cached read path.
+* `pagecache::write_copy`: a write to a cached page bounces the user bytes, then copies into the frame and marks it dirty under one lock
+  hold; a freshly filled page is dirtied by `dirty_at` instead of pin + `mark_dirty` + unpin. A new page no longer zeroes the span the
+  copy overwrites.
+* `pagecache::lookup_run`: the read-only fault-around neighbours of a cached mmap fault are looked up in one cache-lock and one
+  `PAGE_REFS` hold.
+* memfs: `readdir` without building an `Entry` for non-plus reads, one shared `Arc<[u8]>` name per dirent, no ACL key allocation on
+  xattr-less parents.
+
+perfab, tmpfs rows, L only (old pool `tmpfs.memfs=0` | memfs before | memfs after):
+
+| row | old pool | before | after |
+|---|---|---|---|
+| randread_4k_cached | 1483 ns | 4846 ns | ~900 ns (Linux 980) |
+| seqread_cached | 13.0 GB/s | 6.9 GB/s | ~10 GB/s |
+| mmap_fault_cached | 106 ns | 394 ns | ~350 ns |
+| getdents_10k hot | 35 ns/entry | (244) | ~100 ns/entry |
+| create_unlink_t1 / t4 | 5.3 / 18.6 us | 12.6 / 44 us | 11.2 / 42 us |
+| copy_rw | 5.3 GB/s | 2.3 GB/s | ~2.9 GB/s |
+| open_close_t1, stat_hot_t1 | 2.9, 2.7 us | 4.5, 3.4 us | 4.5, 3.3 us |
+
+Still behind the old pool: create/unlink, open/close and stat (+0.6 to +6 us per path operation, spent above `MemFs` in the vfs to
+`Serve` dispatch: memfs's own `lookup`/`open`/`create` are a mutex and a few BTree operations), mmap fault (per-page `PAGE_REFS` insert for
+each mapped cache frame; the old VMO hook mapped frames with a cheaper reference), copy/write of new pages (`make_room`, `begin_fill`,
+`alloc_run`, `end_fill` are four cache-lock holds per new page). mmap is still faster than Linux (993 ns). Next steps: a pagecache page
+reference that does not live in a BTree, a batched fill for sequential writes, and a profile of the `Serve` path with `tmpfs.memfs=1`.
+
+`memfstest` had 5 failures on main (766ad527), fixed by lane memfsfix (below).
+
+## Lane memfsfix (2026-12-10): coverage hole + 5 real failures
+
+* Coverage: `memfstest` ran its memfs-only cases only with an explicit `tmpfs.memfs=1` on the command line, so the farm (default
+  boot, memfs ON since memfs2) silently skipped them. It now treats memfs as ON unless `tmpfs.memfs=0` is on `/proc/cmdline` (same
+  parse as `memfs_server::set_cmdline`); `--cmdline tmpfs.memfs=0` still runs the pool path with the generic cases only.
+* `seek_data_sees_mmap_store` / `st_blocks_counts_mmap_pages`: a write fault on a sparse shared mapping mapped its fault-around
+  neighbours writable through `page_mkwrite`, which CHARGES the page, so the whole window became data. Neighbours now go through a
+  non-charging hook (`FastFs::page_wnear` -> `MemFs::page_charged`, mm `file_wnear_ok`): writable at once only when the page is
+  already charged; only the faulting page is charged (Linux tmpfs: only touched pages are allocated).
+* `umount_ebusy_with_mapping` / `umount_ebusy_with_cwd` / `umount_after_unmap` were NOT a cascade: since memfs2 every tmpfs mount is an
+  alias/mount-namespace mount of a hidden instance, so `sys_umount2` never reached `memfs_server::unmount` (its busy check) and
+  `vfs::alias::remove` / `vfs::mnt::umount` just dropped the mount. Now the last mount of an instance (`sb_refs` equals the mounts
+  of it in this namespace) is EBUSY without MNT_DETACH/MNT_FORCE while a file is open, a mapping pins an inode, or a task's cwd is
+  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). Open: bind mounts / other namespace copies
+  of the instance are never busy-checked (Linux checks per mount).

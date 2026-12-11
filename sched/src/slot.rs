@@ -524,6 +524,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.state.store(state_code(t.state), Ordering::Release);
     s.ready_since.store(crate::monotonic_ns(), Ordering::Relaxed);
     publish(t);
+    crate::fsctx::publish(t);
 }
 
 /// The task at `idx` leaves the table (its box goes to the reaper); the
@@ -537,6 +538,7 @@ pub(crate) fn on_remove(idx: usize, t: &mut Task) {
         panic!("[SCHED] slot {} (pid {}) freed while claimed by cpu {}", idx, t.pid, oc - 1);
     }
     s.gen.fetch_add(1, Ordering::Release);
+    crate::fsctx::on_remove(idx);
     s.state.store(0, Ordering::Release);
     // The epoll snapshot goes with the box (dropped by the reaper outside
     // every lock); the slot is clean for its next task.
@@ -632,6 +634,7 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
         s.state.store(state_code(t.state), Ordering::Release);
     }
     check_mirror(idx, t);
+    crate::fsctx::check(idx, t);
     if t.state == TaskState::Ready && s.on_cpu.load(Ordering::Relaxed) == 0 && idle_cpu && !filtered {
         let since = s.ready_since.load(Ordering::Relaxed);
         if now_ns.saturating_sub(since) > 1_000_000_000 {
@@ -664,6 +667,7 @@ pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         l(&STATE_MISS), l(&HUNG_READY), HUNG_READY_PID.load(Ordering::Relaxed),
         l(&RQMISS), RQMISS_PID.load(Ordering::Relaxed), l(&WOKEN_LATE), l(&RQ_BAD), l(&GEN_MISS),
         l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
+    write!(f, " fsctx_miss {}", crate::fsctx::MISS.load(Ordering::Relaxed))?;
     let l4 = R4_LAST.load(Ordering::Relaxed);
     if l4 != 0 {
         let loc = unsafe { &*(l4 as *const core::panic::Location<'static>) };

@@ -1691,6 +1691,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     }
     if let Some(c) = cmdline_knob("sched.errtrace") { sched::set_errtrace(c); }
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
+    if cmdline_knob("mm.mag").map_or(false, |v| v == "0") { mm::slab::mag_disable(); }
+    if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.keyselftest").map_or(false, |v| v != "0") { sched::gdwake::key_selftest_start(); }
