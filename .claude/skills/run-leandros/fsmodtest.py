@@ -232,7 +232,7 @@ def main():
             tail = alll[-3:]
             for l in [l for l in alll if re.match(r"^(FAIL|PASS|xfs)", l)][-12:]:
                 print("    | " + l[:200])
-            check(f"{t[:-3]} passes with xfs=m", p.returncode == 0 and any(l.startswith("PASS") for l in tail), " / ".join(tail)[-300:])
+            check(f"{t[:-3]} passes with xfs=m", p.returncode == 0 and any(l.startswith("PASS " + t[:-3].replace("test", "").replace("xfsrotest", "xfsro")) or l.startswith("PASS xfsro") or l.startswith("PASS xfsrecov") for l in alll), " / ".join(tail)[-300:])
     finally:
         try:
             d("stop", timeout=60)

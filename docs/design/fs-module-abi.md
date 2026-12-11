@@ -116,3 +116,27 @@ The macro emits them as NUL-separated strings in the `.kmod.alias` section; `kmo
 load, `/proc/filesystems`, mount, read/list/readlink, EROFS on a read-write mount, EBUSY while mounted,
 device sector read through `kapi_blk_raw_read`, unload, reload x3. Host: `cargo test -p kmod-fs --target
 x86_64-unknown-linux-gnu` (adapter over shim over `RamFs`).
+
+## xfs as a module (lane xfsmod)
+
+`CONFIG_XFS_FS` is a tristate (default `y` in every defconfig). `=m` needs `CONFIG_MODULES=y`; `to-cargo.py` leaves the
+kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` and puts `xfs` on the module list
+(`modules/xfs`, slots 448-455, alias `fs xfs xfs`). `mount -t xfs` then autoloads `xfs.ko`; `rmmod xfs` is EBUSY while a volume is mounted.
+
+- One source, two builds. `servers/xfs` (the server crate) has features `kernel` (default: `kenv.rs` calls `drivers::blkdev`,
+  `mm`) and `module` (`kenv.rs` calls `kapi_blk_raw_read`, `kapi_free_bytes` and the module log). `kenv.rs` is still the
+  only file of the crate that names a kernel crate. `modules/xfs/src/lib.rs` is the `FsType`: `RDONLY_ONLY | REQUIRES_DEV`,
+  `get_tree` probes the superblock magic, accepts the mount options `ro rw norecovery` (+ the generic flag words) and
+  hands the device to `xfs_server::get_tree`.
+- ABI: v1 is enough. xfs is read-only by construction (the server answers EROFS to every mutation and the kernel raises the block
+  write fence for `RDONLY_ONLY` types), so no mutation slot and no block-device claim (`kapi_bdev_claim`, `RegKind::BDEV`)
+  was needed and none was added; the first read-write module (f2fs) adds them as appended slots.
+- Differences from `=y`: the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` kernel command-line knobs do not reach the module
+  (defaults: recover a dirty log in memory, 8 MiB metadata cache; `-o norecovery` still works), and the legacy `fscore.fs=` path
+  does not exist.
+- Unmount semantics are the kernel's, not the module's: a host-namespace `umount(2)` of a Serve mount tears it down even with open
+  files or mappings (same as `=y`); the holders then see errors (EIO / SIGBUS), never a crash, and the module can be removed.
+- Test: suite `fsmod` (`host:fsmodtest.py`): private `XFS_FS=m` variant; autoload, rw refused, rmmod EBUSY while mounted and
+  with an fd / mapping held, unmount under the holders and touch before and after rmmod, reload x3 with tree hash, 200x
+  mount/umount memory check, 50x load/rmmod memory check, 200x mount/umount against a concurrent rmmod loop (twice), blacklist,
+  then `xfsrotest.py` and `xfsrecov.py` on the same variant tree.
