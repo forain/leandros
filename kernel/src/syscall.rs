@@ -9468,6 +9468,17 @@ fn proc_own_anon_fd(ns_path: &[u8]) -> Option<usize> {
 /// an O_PATH descriptor (crun: openat(O_PATH|O_NOFOLLOW) of a fresh mknod'ed
 /// /dev/null, then fchmodat(procfd, "self/fd/N")). The VFS cannot resolve the
 /// /proc spelling as a path, so this goes through fchmod/fchown on the handle.
+/// `/proc/<own>/fd/N` naming an unlinked file of a mounted filesystem ("<path> (deleted)"): the VFS
+/// handle. stat describes the open inode, as on Linux; the dead path has nothing to resolve.
+fn proc_own_deleted_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    if !matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::MountedFile { .. })) { return None; }
+    let h = fd_handle(fd);
+    let host = fd_host_path(h)?;
+    if host.ends_with(b" (deleted)") { Some(h) } else { None }
+}
+
 fn proc_own_tmp_inode_fd(ns_path: &[u8]) -> Option<usize> {
     let (fd, below) = proc_own_fd(ns_path)?;
     if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
@@ -11665,7 +11676,7 @@ fn fstatat_into(
 
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())) {
+        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())) {
             return fstat_into(fd, statbuf_ptr, user_dest);
         }
     }

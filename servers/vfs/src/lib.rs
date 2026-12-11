@@ -9279,6 +9279,10 @@ fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
 const PROC_ARGS_MAX: usize = 64 * 1024;
 fn gen_proc_args(pid: u32, environ: bool) -> Option<VnodeKind> {
     let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // A zombie has no address space left: cmdline and environ read empty (Linux mm == NULL).
+    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) {
+        return proc_snapshot(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &v, false);
+    }
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, &mut v) {
         Some(true) | None => {}
         Some(false) => if !environ {
@@ -10916,6 +10920,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 t[idx].uid = u;
                 t[idx].gid = g;
             }
+            // Stable handle: the snapshot slot reports the inode path stat reports, not a fresh slot number.
+            TMP_FILES.lock()[idx].ino = proc_ino(path);
         }
     }
     // A regular tmpfs file gets its own open file description, so every
@@ -18305,6 +18311,28 @@ pub fn translate_stat_owner_for_user(stat_ptr: usize) {
 ///
 /// FNV-1a over the path bytes is stable across calls and distinct per path.
 /// `salt` separates the tmpfs-dir / tmpfs-file / initrd namespaces.
+/// st_ino of a /proc node: a hash of its canonical path (`self` and `thread-self` resolved to the caller's
+/// tgid/tid), so stat, fstat and every lookup of one node agree and `/proc/self` is `/proc/<pid>`.
+fn proc_ino(path: &[u8]) -> u64 {
+    let path = strip_trailing_slash(path);
+    let mut buf = alloc::vec::Vec::with_capacity(path.len() + 24);
+    let rest = if path.starts_with(b"/proc/self") && (path.len() == 10 || path[10] == b'/') { Some((&path[10..], false)) }
+        else if path.starts_with(b"/proc/thread-self") && (path.len() == 17 || path[17] == b'/') { Some((&path[17..], true)) }
+        else { None };
+    match rest {
+        Some((tail, thread)) => {
+            use core::fmt::Write;
+            let mut num = alloc::string::String::new();
+            let _ = if thread { write!(num, "/proc/{}/task/{}", sched::current_tgid(), sched::current_pid()) }
+                    else { write!(num, "/proc/{}", sched::current_tgid()) };
+            buf.extend_from_slice(num.as_bytes());
+            buf.extend_from_slice(tail);
+        }
+        None => buf.extend_from_slice(path),
+    }
+    path_ino(&buf, 7)
+}
+
 fn path_ino(path: &[u8], salt: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
     for &b in path {
@@ -18880,7 +18908,8 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         // A pseudo-directory reports S_IFDIR with size 0. It used to report
         // S_IFREG with `size = data.len()`, i.e. the length of its own path —
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
-        VnodeKind::RamFile { is_dir: true, .. } => (S_IFDIR | 0o755, 0, 0),
+        // The same hash path stat uses, so stat and fstat of one pseudo-directory agree.
+        VnodeKind::RamFile { data, is_dir: true, .. } => (S_IFDIR | 0o755, 0, path_ino(data, 3)),
         VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64, 0),
         VnodeKind::TmpFile { idx, .. } => {
             let t = TMP_FILES.lock();
@@ -19105,7 +19134,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         let Some((dir, owner, name)) = k else { return err_reply(-2) };
         let (u, g) = sched::cred::proc_dump_owner(owner);
         let mode = if dir { 0o040555 } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" { 0o100644 } else { 0o100444 };
-        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, path_ino(path, 7), u, g);
+        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
@@ -19113,13 +19142,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, path_ino(path, 7), 0, 0);
+        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
     // mount(2) of a bind onto one (OCI masked paths, lxcfs) stats its target.
     if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, path_ino(path, 7), 0, 0);
+        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
 
@@ -19127,7 +19156,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir {
-                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, 1 + dir.as_ptr() as u64 & 0xFFFF);
+                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
                 return ok_reply();
             }
         }
