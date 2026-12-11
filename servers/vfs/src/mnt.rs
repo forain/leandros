@@ -1163,32 +1163,37 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     /// (open of /proc/<pid>/root of a task in another namespace).
     pub ns: Option<u16> }
 
-static CALLCTX: Mutex<BTreeMap<u32, Vec<CallCtx>>> = Mutex::new(BTreeMap::new());
-/// Number of pids with entries in `CALLCTX` (updated under its lock); `callctx_get` skips the lock at 0.
-static CALLCTX_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
+#[repr(align(128))]
+struct CcShard { n: core::sync::atomic::AtomicUsize, m: Mutex<BTreeMap<u32, Vec<CallCtx>>> }
+const CC_SHARDS: usize = 16;
+static CALLCTX: [CcShard; CC_SHARDS] = [const { CcShard { n: core::sync::atomic::AtomicUsize::new(0), m: Mutex::new(BTreeMap::new()) } }; CC_SHARDS];
 
 pub fn callctx_set(pid: u32, c: CallCtx) {
-    let mut g = CALLCTX.lock();
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
     if v.len() >= 2 { v.remove(0); }
     v.push(c);
-    CALLCTX_N.store(g.len(), Ordering::Release);
+    sh.n.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
-    if CALLCTX_N.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)
-    let mut g = CALLCTX.lock();
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)
+    let mut g = sh.m.lock();
     if let Some(v) = g.get_mut(&pid) {
         v.retain(|c| c.ptr != ptr);
         if v.is_empty() { g.remove(&pid); }
     }
-    CALLCTX_N.store(g.len(), Ordering::Release);
+    sh.n.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
     // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
-    if CALLCTX_N.load(Ordering::Acquire) == 0 { return None; }
-    CALLCTX.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
+    if sh.n.load(Ordering::Acquire) == 0 { return None; }
+    sh.m.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
 }
 
 // ── Kernel selftest (reachable as /proc/mntselftest) ────────────────────────
