@@ -274,6 +274,7 @@ dependencies = [
  "mm",
  "net-server",
  "nvidia-rm",
+ "overlay-server",
  "pipewire-server",
  "sched",
  "spin",
@@ -789,6 +790,14 @@ dependencies = [
  "kmod-kapi",
  "mm",
  "sched",
+ "spin",
+]
+
+[[package]]
+name = "overlay-server"
+version = "0.1.0"
+dependencies = [
+ "fscore",
  "spin",
 ]
 
