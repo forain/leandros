@@ -2751,7 +2751,7 @@ fn stat_dev_of_path(path: &[u8]) -> Option<u64> {
     }
     if mnt::is_sb_path(path) { return mnt::sb_dev_of_path(path); }
     let r = reg().route(path)?;
-    if r.port == 0 { Some(r.dev) } else { None }
+    if r.port == 0 || r.partial { Some(r.dev) } else { None }
 }
 
 /// Grows on demand (a free `in_use == false` entry is reused first): every tmpfs instance is one entry.
@@ -2789,9 +2789,9 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
 /// in /proc/mounts (the VFS already prints its own /proc line).
 pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static str, claim: fn(&[u8]) -> bool) -> bool {
     if prefix == "/proc" { PROC_SYNTH_ON.store(true, atomic::Ordering::Release); }
-    let r = reg().add(prefix.as_bytes(), port, fstype, None, 0);
+    let r = reg().add_claim(prefix.as_bytes(), port, fstype, 0, claim);
     fscore::fast::bind(port, r.id);
-    reg().set_claim(prefix.as_bytes(), port, claim)
+    true
 }
 
 /// True once the partial /proc synth mount is registered (procfs.synth=1).

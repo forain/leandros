@@ -72,12 +72,14 @@ pub struct Route {
     pub mnt_flags: u32,
     /// Length of the matched prefix.
     pub plen: usize,
+    /// The matched mount is a partial (claim) mount sharing its parent's `dev`.
+    pub partial: bool,
 }
 
 impl Mount {
     fn route(&self) -> Route {
         Route { id: self.id, mnt_id: self.mnt_id, port: self.port, dev: self.dev, fsid: self.fsid,
-                mnt_flags: self.mnt_flags, plen: self.prefix.len() }
+                mnt_flags: self.mnt_flags, plen: self.prefix.len(), partial: self.claim.is_some() }
     }
     fn covers(&self, path: &[u8]) -> bool {
         let pb = &self.prefix[..];
@@ -166,7 +168,7 @@ impl Registry {
         self.read(|s| s.mounts.iter().find(|m| m.port == port && port != 0).map(|m| m.route()))
     }
     pub fn by_dev(&self, dev: u64) -> Option<Route> {
-        self.read(|s| s.mounts.iter().find(|m| m.dev == dev).map(|m| m.route()))
+        self.read(|s| s.mounts.iter().find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
     }
     pub fn by_prefix(&self, prefix: &[u8]) -> Option<Route> {
         self.read(|s| s.mounts.iter().find(|m| m.prefix == prefix).map(|m| m.route()))
@@ -244,6 +246,27 @@ impl Registry {
         let m = Arc::new(Mount {
             id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
             fs: None, info: None, dcache: None, icache: None, anon, claim: None,
+        });
+        let r = m.route();
+        list.insert(0, m);
+        self.publish(Self::sorted(list));
+        r
+    }
+
+    /// Register a partial (claim) mount at `prefix` that reports the st_dev of the existing non-claim mount at the same
+    /// prefix (one superblock to userspace), without becoming the target of [`Registry::by_dev`]. Falls back to an
+    /// anonymous device when no such mount exists.
+    pub fn add_claim(&self, prefix: &[u8], port: u32, fstype: &'static str, mnt_flags: u32, claim: fn(&[u8]) -> bool) -> Route {
+        let mut w = self.w.lock();
+        let mut list = self.current();
+        let parent = list.iter().find(|m| m.prefix == prefix && m.claim.is_none()).map(|m| m.dev);
+        let (dev, anon) = match parent { Some(d) => (d, false), None => (Self::anon_alloc(&mut w), true) };
+        let id = w.next_sb; w.next_sb += 1;
+        let mnt_id = w.next_mnt; w.next_mnt += 1;
+        let (maj, min) = dev_major_minor(dev);
+        let m = Arc::new(Mount {
+            id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
+            fs: None, info: None, dcache: None, icache: None, anon, claim: Some(claim),
         });
         let r = m.route();
         list.insert(0, m);
