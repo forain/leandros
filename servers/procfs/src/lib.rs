@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ipc::{port, Message};
 use spin::Mutex;
 
-use fscore::synth::{Show, ShowCx, Spec, Synth};
+use fscore::synth::{Gate, Show, ShowCx, ShowTok, Spec, Synth};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -29,13 +29,8 @@ pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 const NAMES: &[&[u8]] = vfs_server::PROC_SYNTH_NAMES;
 const VERSION: &[u8] = b"Linux version 6.0.0-leandros (Leandros Project) (gcc 13.0)\n";
 
-/// Which remainders (`/name`, relative to `/proc`) the mount claims.
-fn claim(rem: &[u8]) -> bool {
-    if rem.is_empty() || rem == b"/" { return true; }
-    if rem.starts_with(b"/sys/") { return vfs_server::proc_sys_claim(rem); }
-    if rem.get(1).map_or(false, |c| c.is_ascii_digit()) { return vfs_server::proc_pid_file_claim(rem); }
-    match rem.strip_prefix(b"/") { Some(n) => n == b"self" || n == b"thread-self" || NAMES.iter().any(|x| *x == n), None => false }
-}
+/// Which remainders (`/name`, relative to `/proc`) the mount claims: the one predicate the VFS bypass shares (`vfs_server::proc_claim`).
+fn claim(rem: &[u8]) -> bool { vfs_server::proc_claim(rem) }
 
 /// Top-level names the synth root lists from its own tree (the provider skips them).
 fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || NAMES.iter().any(|x| *x == n) }
@@ -73,6 +68,17 @@ impl fscore::synth::DirProvider for PidProv {
         let tn = self.tname.as_deref();
         if !vfs_server::proc_family_live(&self.vname, tn) { return None; }
         let (v, t) = (self.vname.clone(), self.tname.clone());
+        if vfs_server::PROC_PID_GATED_FILES.contains(&file) {
+            // environ, maps, smaps, smaps_rollup: `ptrace_may_access(READ_FSCREDS)` decided once at open; the handle keeps the
+            // token (the target's address space) for every read.
+            let show: ShowTok = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_gated_show(file, tok, o); });
+            let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
+                fscore::types::Access::Open(_) => vfs_server::proc_gated_open(&v, t.as_deref(), cx.pid).map_err(errno),
+                _ => Ok(0),
+            });
+            let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
+            return Some(Spec::attr_tok(show).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(u, g));
+        }
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, &v, t.as_deref(), o); });
         let (u, g) = vfs_server::proc_pid_owner(&self.vname, tn);
         let mut sp = if file == b"comm" {
@@ -95,47 +101,27 @@ impl fscore::synth::DirProvider for PidProv {
     }
 }
 
-/// Cursor space of the root provider: real pids below `LEGACY`, then the legacy (not yet moved) names by index.
-const LEGACY: u64 = 1 << 32;
-
 /// The part of the /proc root that is computed per listing: one directory per process visible to the reader's pid
-/// namespace (zombies included) and the names that still answer through the VFS intercepts. Every entry reports the
-/// inode number `stat` reports (`vfs_server::proc_path_ino`).
+/// namespace (zombies included). The names that answer through the VFS intercepts are static children added once at mount.
+/// Every entry reports the inode number `stat` reports (`vfs_server::proc_path_ino`).
 struct RootProv;
 fn path_of(name: &[u8]) -> alloc::vec::Vec<u8> { let mut p = alloc::vec::Vec::with_capacity(6 + name.len()); p.extend_from_slice(b"/proc/"); p.extend_from_slice(name); p }
 impl fscore::synth::DirProvider for RootProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
-        if vfs_server::proc_pid_name_live(name) { return Some(pid_dir_spec(name)); }
-        let mut i = 0;
-        while let Some((n, dir)) = vfs_server::proc_root_legacy(i, &root_owned) {
-            if n == name { return Some(if dir { Spec::dir(0o555) } else { Spec::text("") }); }
-            i += 1;
-        }
-        None
+        if vfs_server::proc_pid_name_live(name) { Some(pid_dir_spec(name)) } else { None }
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
     fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
-        if cursor < LEGACY {
-            if let Some((pid, name)) = vfs_server::proc_root_pid_from(cursor as u32) { let sp = pid_dir_spec(&name); return Some((pid as u64 + 1, name, sp)); }
-        }
-        let idx = cursor.max(LEGACY) - LEGACY;
-        vfs_server::proc_root_legacy(idx as usize, &root_owned)
-            .map(|(n, dir)| (LEGACY + idx + 1, n.to_vec(), if dir { Spec::dir(0o555) } else { Spec::text("") }))
+        let (pid, name) = vfs_server::proc_root_pid_from(cursor as u32)?;
+        let sp = pid_dir_spec(&name);
+        Some((pid as u64 + 1, name, sp))
     }
     fn entries_from(&self, cursor: u64, max: usize, out: &mut alloc::vec::Vec<(u64, alloc::vec::Vec<u8>, Spec)>) {
-        let mut cur = cursor;
-        if cur < LEGACY {
-            let mut pids = alloc::vec::Vec::new();
-            vfs_server::proc_root_pids_from(cur as u32, max, &mut pids);
-            for (pid, name) in pids { let sp = pid_dir_spec(&name); cur = pid as u64 + 1; out.push((cur, name, sp)); }
-            if out.len() >= max { return; }
-            cur = LEGACY;
-        }
-        while out.len() < max { match self.entry_from(cur) { Some(e) => { cur = e.0; out.push(e); } None => break } }
+        let mut pids = alloc::vec::Vec::new();
+        vfs_server::proc_root_pids_from(cursor as u32, max, &mut pids);
+        for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
-    fn ino_of(&self, name: &[u8]) -> u64 {
-        if name.first().map_or(false, |c| c.is_ascii_digit()) { vfs_server::proc_path_ino(&path_of(name)) } else { vfs_server::proc_ramfs_ino(&path_of(name)) }
-    }
+    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
@@ -168,10 +154,14 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
     unsafe { sched::uaccess::copy_raw(dst, src, len) }
 }
 
-/// The reading task, for reads that reach the synth tree without a request context.
+/// The reading task with its real credentials (fsuid/fsgid, groups, effective capabilities), for reads that reach the synth
+/// tree without a request context. Gates decide from `pid` through the scheduler; the rest is honest for callbacks that look.
 fn caller_cx() -> fscore::types::Cx {
     let pid = sched::current_pid() as u32;
-    fscore::types::Cx { pid, caps: u64::MAX, ..fscore::types::Cx::default() }
+    let c = vfs_server::cred_of(pid);
+    let mut cx = fscore::types::Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, ..fscore::types::Cx::default() };
+    cx.set_groups(&c.groups[..(c.ngroups as usize).min(c.groups.len())]);
+    cx
 }
 
 fn build(fs: &Synth) {
@@ -198,6 +188,12 @@ fn build(fs: &Synth) {
         };
         let _ = fs.add_path(core::str::from_utf8(n).unwrap_or(""), spec);
     }
+    // The names that still answer through the VFS intercepts: static placeholders (right type and number, so getdents and stat
+    // agree), built once; lookups of them never reach this tree (the claim is false), so the placeholder text is never read.
+    for (n, dir) in vfs_server::proc_root_legacy_all(&root_owned) {
+        let spec = if dir { Spec::dir(0o555) } else { Spec::text("") };
+        let _ = fs.add_ino(fscore::synth::ROOT, n, spec, vfs_server::proc_ramfs_ino(&path_of(n)));
+    }
 }
 
 /// Mount the partial /proc. Idempotent; 0 or -errno. Does nothing when `procfs.synth=0`.
@@ -211,6 +207,9 @@ pub fn mount() -> isize {
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs, "/proc");
+    // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
+    // after fork or when passed to another one.
+    sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
     if !vfs_server::register_partial_mount("/proc", p, "proc", claim) { return -22; }

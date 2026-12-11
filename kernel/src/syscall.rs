@@ -7498,6 +7498,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // leaking every close-on-exec fd, including the pipe ends whose closure is
     // what signals EOF to the reader. sys_clone_or_fork already gets this right.
     let fd_owner = sched::tgid_of(pid);
+    // The old address space is gone from here: /proc/<pid>/{environ,maps} handles opened before see an empty file. Before the
+    // close-on-exec sweep, so a process that waits for a cloexec fd to close and then reads one sees the new generation.
+    sched::bump_exec_seq(fd_owner);
     trace_fd("execve cloexec-sweep", pid as usize, fd_owner as usize, 0, 0);
     let cloexec_msg = make_vfs_msg(vfs::VFS_EXEC_CLOEXEC, &[fd_owner as u64]);
     let _ = vfs::handle(&cloexec_msg, fd_owner);
@@ -9415,7 +9418,7 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
 fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     if let Some((pid, k)) = proc_ns_link(ns) {
         if sched::exists_probe(pid) != 0 { return Some(-2); }
-        if !proc_link_allowed(pid) { return Some(-13); }
+        if !proc_ns_link_allowed(pid) { return Some(-13); }
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
         vfs::write_stat_full(statbuf_ptr, 0o120777, 1, 0, 0x7200_0000_0000u64 | ((pid as u64) << 8) | k as u64, u, g);
         return Some(0);
@@ -12963,7 +12966,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         if sched::exists_probe(pid) != 0 { return -2; }
-        if !proc_link_allowed(pid) { return -13; }
+        if !proc_ns_link_allowed(pid) { return -13; }
         let mut b = [0u8; 48];
         let name = sched::ns::NS_NAMES[k];
         let mut n = name.len();
@@ -13250,8 +13253,15 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
 }
 
 /// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
-/// ptrace-read-style check for exe/cwd/root of another process: same euid or root.
+/// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
 fn proc_link_allowed(pid: u32) -> bool {
+    // Linux proc_fd_access_allowed: ptrace_may_access(READ_FSCREDS), the one helper every /proc/<pid> gate shares.
+    sched::tgid_of(pid) == sched::current_tgid() || vfs_server::proc_ptrace_gate(current_pid() as u32, pid).is_ok()
+}
+
+/// lstat/readlink of `/proc/<pid>/ns/*`: still the old same-euid-or-CAP_SYS_PTRACE rule (nstest's setns cases read the
+/// namespace links of a child that dropped ids from root and is therefore not dumpable). procsyn9 moves it to the gate.
+fn proc_ns_link_allowed(pid: u32) -> bool {
     let tgt = sched::tgid_of(pid);
     if tgt == sched::current_tgid() { return true; }
     sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) || sched::euid_of(current_pid()) == sched::euid_of(tgt)

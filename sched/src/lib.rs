@@ -5411,6 +5411,7 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 /// any existing entry for the tgid.
 pub fn set_exe_path(tgid: Pid, bytes: &[u8]) {
     if tgid == 0 { return; }
+    bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
@@ -5727,9 +5728,19 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
     0
 }
 
+/// Per-process-group generation: a fresh value at fork (new group) and at every execve. `/proc/<pid>/{environ,maps,..}` handles
+/// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
+/// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
+static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
+pub fn bump_exec_seq(tgid: Pid) { let v = EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1); EXEC_SEQ.lock().insert(tgid, v); }
+/// The exec generation of group `tgid` (0 = none recorded).
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).copied().unwrap_or(0) }
+
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
     if tgid == 0 { return; }
+    EXEC_SEQ.lock().remove(&tgid);
     ARG_AREAS.lock().remove(&tgid);
     let old = EXE_PATHS.lock().map.remove(&tgid);
     drop(old); // freed outside the lock
@@ -5738,6 +5749,7 @@ pub fn clear_exe_path(tgid: Pid) {
 /// Child (a new tgid) inherits the parent's exe path until it execs.
 pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
     if child_tgid == 0 { return; }
+    bump_exec_seq(child_tgid);
     let c = COMMS.lock().get(&parent_tgid).copied();
     if let Some(c) = c { COMMS.lock().insert(child_tgid, c); }
     let a = ARG_AREAS.lock().get(&parent_tgid).copied();

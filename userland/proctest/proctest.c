@@ -1951,6 +1951,105 @@ static void proc_seq_short(void) {
     pass(n);
 }
 
+
+/* procsyn7: open-time permission gates of /proc/<pid>/{environ,maps}, /proc/self through the walk. */
+static void environ_fdpass(void) {
+    const char *n = "environ_fdpass";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    setenv("PROCTEST_E", "1", 1);
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/environ", (int)getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b[64];
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        if (open("/proc/1/environ", O_RDONLY) >= 0 || errno != EACCES) _exit(11);
+        ssize_t r = read(fd, b, sizeof b);   /* decided at open: still readable */
+        _exit(r > 0 ? 0 : 12);
+    }
+    int st = 0; waitpid(c, &st, 0); close(fd);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+static void maps_other_uid(void) {
+    const char *n = "maps_other_uid";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        int own = open("/proc/self/maps", O_RDONLY);
+        if (own < 0) _exit(11);
+        int fd = open("/proc/1/maps", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(12);
+        fd = open("/proc/1/smaps", O_RDONLY);
+        if (fd >= 0 || errno != EACCES) _exit(13);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+static void environ_after_exec(void) {
+    const char *n = "environ_after_exec";
+    int sync[2], pv[2];
+    if (pipe2(sync, O_CLOEXEC) || pipe(pv)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        close(sync[0]); close(pv[1]);
+        if (read(pv[0], &b, 1) != 1) _exit(1);
+        char *av[] = { "proctest", "--sleep", NULL };
+        execv("/proc/self/exe", av);   /* sync[1] is closed by a successful exec */
+        _exit(2);
+    }
+    close(sync[1]); close(pv[0]);
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/environ", (int)c);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail(n, "open %s: %s", path, strerror(errno)); kill(c, SIGKILL); waitpid(c, NULL, 0); return; }
+    write(pv[1], "x", 1);
+    char b[256];
+    if (read(sync[0], b, 1) != 0) { fail(n, "no exec"); kill(c, SIGKILL); waitpid(c, NULL, 0); return; }
+    ssize_t r = read(fd, b, sizeof b);
+    kill(c, SIGKILL); waitpid(c, NULL, 0); close(fd);
+    if (r != 0) { fail(n, "read after exec = %zd (want 0)", r); return; }
+    pass(n);
+}
+
+static void self_fork_dirfd(void) {
+    const char *n = "self_fork_dirfd";
+    int d = open("/proc/self", O_RDONLY | O_DIRECTORY);
+    if (d < 0) { fail(n, "open /proc/self: %s", strerror(errno)); return; }
+    pid_t me = getpid();
+    pid_t c = fork();
+    if (c == 0) {
+        char b[1024];
+        int f = openat(d, "status", O_RDONLY);
+        if (f < 0) _exit(10);
+        ssize_t r = read(f, b, sizeof b - 1);
+        if (r <= 0) _exit(11);
+        b[r] = 0;
+        char *p = strstr(b, "\nPid:");
+        if (!p) _exit(12);
+        _exit(atoi(p + 5) == (int)getppid() ? 0 : 13);
+    }
+    int st = 0; waitpid(c, &st, 0); close(d);
+    (void)me;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x (want the parent's /proc/<pid>)", st); return; }
+    pass(n);
+}
+
+static void openat2_self_nosymlinks(void) {
+    const char *n = "openat2_self_nosymlinks";
+    struct { unsigned long long flags, mode, resolve; } how = { O_RDONLY | O_DIRECTORY, 0, 0x04 /* RESOLVE_NO_SYMLINKS */ };
+    long r = syscall(437, AT_FDCWD, "/proc/self", &how, sizeof how);
+    if (r == -1 && errno == ENOSYS) { skip(n, "no openat2"); return; }
+    if (r >= 0 || errno != ELOOP) { fail(n, "r=%ld errno=%d (want ELOOP)", r, errno); if (r >= 0) close((int)r); return; }
+    pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
         unsigned long mi = 0, ma = 0;
@@ -1959,6 +2058,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--exec-check")) return 42;
+    if (argc > 1 && !strcmp(argv[1], "--sleep")) { sleep(30); return 0; }
     const char *dirs[8];
     int ndirs = 0, o;
     while ((o = getopt(argc, argv, "d:")) != -1) {
@@ -2022,6 +2122,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     proc_stable_ino();
     proc_seq_short();
+    environ_fdpass();
+    maps_other_uid();
+    environ_after_exec();
+    self_fork_dirfd();
+    openat2_self_nosymlinks();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;
