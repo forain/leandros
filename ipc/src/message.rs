@@ -22,7 +22,13 @@ pub struct Message {
 }
 
 impl Message {
+    /// A zeroed message with no reply port. Built as one `zeroed()` plus a field store, not as a struct
+    /// literal: the literal was a constant image that rustc `memcpy`'d (472 bytes) into a temporary and
+    /// then again into the return slot, on every reply the file-system path builds.
+    #[inline(always)]
     pub const fn empty() -> Self {
-        Self { tag: 0, reply_port: u32::MAX, data: [0; MESSAGE_INLINE_BYTES], has_cap: 0, cap: 0 }
+        let mut m: Self = unsafe { core::mem::zeroed() };
+        m.reply_port = u32::MAX;
+        m
     }
 }

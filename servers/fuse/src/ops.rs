@@ -12,7 +12,6 @@ const O_NOFOLLOW: u64 = 0o400000;
 const O_DIRECTORY: u64 = 0o200000;
 const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
-pub struct Cr { pub uid: u32, pub gid: u32, pub pid: u32 }
 
 fn cstr<'a>(p: u64) -> &'a [u8] {
     unsafe {

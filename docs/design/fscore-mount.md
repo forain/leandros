@@ -67,3 +67,70 @@ through mount(2) so they are covered.
 
 Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`, `fsctx_perm`,
 `fsctx_ns0`; mnttest `newapi_enosys` (error paths); fscore `mountapi::tests`.
+
+## File-system type registry (lane fsregistry)
+
+`kernel/src/fstype.rs` holds the one global table of file-system types. `sys_mount`, `sys_umount2`, the
+remount paths (mount(2) and fsconfig reconfigure) and `fsopen`/`fspick`/`mount_data_check` call
+`fstype::get(name)` (`fuse.<sub>` is `fuse`) and use the type's `mount` / `umount` / `remount` /
+`reconf` entry points and its `mountapi::TypeEntry` parameter table; no mount path names a
+file-system crate. An unknown type is ENODEV (Linux); a registered type without a `mount` entry
+(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path, overlay
+and fuseblk are parameter-only) is EINVAL as before.
+
+- Pin: `get` returns a `TypeRef`; a Serve mount keeps one while mounted. `unregister` is EBUSY while a
+  pin is held. Everything is built in today; a module registers at init and unregisters at exit, and
+  the pin count is what makes unload safe. The `&'static TypeEntry` kept by an fs_context is a
+  built-in-only shortcut (a module needs interned tables, lane kfsabi).
+- `serve_mount(ty, dev, mp, ro, fence, build)` / `serve_unmount(mp)`: the one mount path of Serve-based
+  file systems (kernel-owned port, `Serve`, write fence, mount-table entry, `SERVE_FAST`, page-cache
+  drop over the mount's key range at unmount). Built-in xfs is the first user (`xfs_server::get_tree`);
+  its old private request path and mount table are gone. `fstype::dev_mounted` replaces the per-fs
+  "is this block device mounted" checks in init.
+- `/proc/filesystems` is generated from the registry in Linux format (`nodev\t<name>` / `\t<name>`;
+  parameter-only types are hidden). tmpfs, fuse, xfs, f2fs, proc, sysfs, devtmpfs, devpts, mqueue, cgroup2.
+
+## fscore split and the xfs kenv seam (lane fscoresplit)
+
+Preparation for file systems as loadable modules (orch/designs/fskmod.md); everything is still built in (`=y`)
+and behaves the same.
+
+- **`kernel` feature of `fscore`.** Everything stateful lives behind it: the fast-path table
+  (`fast::{bind,attach,detach,pread,...}`, now `fast/table.rs`), `serve` (the per-port registry, per-mount
+  handlers, dcache/icache), `registry`, `filemap`, `memstore`, `kstore` (`kstore` implies `kernel`) and the ipc
+  `legacy` hook. `--no-default-features` is the module-facing subset: `types`, `errno`, `traits`, `proto`, `open`,
+  `acl`, `dio`, `range`, `mountapi`, `testfs`, and the pure parts of `fast` (the `FastFs` trait and the page-cache
+  key arithmetic). It builds and its host tests run (`cargo test -p fscore --no-default-features --target
+  x86_64-unknown-linux-gnu`); the filemap and serve tests need the default feature (`required-features`).
+- **Plain data across the boundary.** `Cx` is `repr(C)` with the groups inline (`groups[32]` + `ngroups`,
+  `set_groups`/`groups()`), 160 bytes, no allocation per request. `Attr`, `SetAttr`, `Entry`, `StatFs`,
+  `DirtyPage`, `QIds`, `DQuot` are `repr(C)`; the id newtypes are `repr(transparent)`. Const assertions pin the
+  sizes. (`Attr.gen` moved next to `blksize` so the struct has no implicit padding.)
+- **One generic fast path.** Every Serve-based file system is served by the kernel's `ServeFast`
+  (`kernel/src/fstype.rs`); a module never installs its own `FastFs` (an installed backend that lives in module
+  text is a use-after-unload hazard). memfs, fuse and f2fs keep their built-in `FastFs`.
+- **Kernel-generic page-cache read.** A type that sets `FsFeatures::PCREAD` does not implement `read_user`:
+  `Serve::read_at` runs `fscore::filemap` over the shared page store with the file system's own
+  `AddressSpaceOps::read_run` as the fill (hit path, readahead, uncached fallback for non-regular inodes; the
+  size and file type come from `getattr`). The per-inode error state (`Mappings`) and the superblock id live in
+  the `Serve`. xfs uses it, so its crate no longer names `filemap`, `kstore` or the page-cache keys.
+- **`drop_caches`.** `echo 2 > /proc/sys/vm/drop_caches` calls `fscore::serve::drop_block_caches()`, which calls
+  `SuperOps::drop_block_caches` on every mounted Serve file system (xfs clears its metadata block cache at
+  once; it was a global generation counter each mount polled).
+- **xfs kenv seam.** `servers/xfs/src/kenv.rs` is the only file of the crate that names a kernel crate:
+  `blk_read`, `blk_has_xfs`, `free_bytes`, `makedev`, `log`, `log_dec`. `lib.rs`/`fsimpl.rs` use
+  `kenv` + `fscore` + `xfs-core`/`xfs-log` only, so a later lane builds the same sources as `=m` over a
+  `kmod-kapi` implementation of those six functions. `tests/xfs/fence-test.sh` checks both the absence of any
+  block write path and that nothing but `kenv.rs` reaches a kernel crate.
+- **Not done here (lane kfsabi).** Interned type/fs names (`FsInfo::name` and the registry still hold
+  `&'static str`), the C-ABI tables and `ModFs`.
+
+### fscoresplit measurements (perfab fs_xfs, x86_64 KVM, L only, 3 interleaved rounds x 5 reps, medians)
+
+Before = fsregistry (a3e31d25), after = fscoresplit. Host noise between runs far exceeds 3% on the cold rows, so
+only interleaved runs are compared (a back-to-back rerun of the same "before" image moved randread_cold from 47.6 to
+79.3 us). stat_hot_t1 2574 -> 2789 ns (+8%, the single-thread stat path is untouched by this lane: noise, the
+quiet runs gave 2550 vs 2530), stat_hot_t4 10768 -> 10467, open_close_t1 3691 -> 3568, open_close_t4 14037 ->
+12405, exec_small 162 -> 139 us, randread_4k_cached 13.2 -> 4.6 us (the old path parsed the inode on every read;
+the generic path takes size/type from the attribute cache), randread_4k_cold 71.8 -> 56.4 us, seqread_cached 5.3
+-> 8.0 GB/s, mmap_fault_cached +3.5% and mmap_fault_cold +4.9% (inside the run-to-run IQR).

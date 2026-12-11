@@ -14,12 +14,14 @@ pub mod acl;
 pub mod dio;
 pub mod errno;
 pub mod fast;
-pub mod filemap;
+pub mod filemap; // plain data + the PageStore trait: a module builds it too (lane fusekapi)
+#[cfg(feature = "kernel")]
 pub mod memstore;
 pub mod mountapi;
 pub mod open;
 pub mod proto;
 pub mod range;
+#[cfg(feature = "kernel")]
 pub mod registry;
 #[cfg(feature = "kstore")]
 pub mod kstore;
@@ -35,4 +37,5 @@ pub use errno::*;
 pub use open::{decode_open_reply, Opened, SpecialKind};
 pub use traits::*;
 pub use types::*;
+#[cfg(feature = "kernel")]
 pub use registry::{DCache, ICache, Mount, Registry, Route};

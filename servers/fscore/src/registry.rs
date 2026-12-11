@@ -105,7 +105,7 @@ const RD_CPUS: usize = 64;
 struct Cnt(AtomicUsize);
 
 #[inline]
-fn rd_cpu() -> usize {
+pub(crate) fn rd_cpu() -> usize {
     #[cfg(feature = "kstore")]
     { (unsafe { sched::cpu_id() }) % RD_CPUS }
     #[cfg(not(feature = "kstore"))]

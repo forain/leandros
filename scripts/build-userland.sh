@@ -190,6 +190,10 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/blkpgtest" userland/blkpgtest/blkpgtest.c
     echo "[userland] Building xfsrotest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/xfsrotest" userland/xfsrotest/xfsrotest.c
+    echo "[userland] Building fsmodhold..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/fsmodhold" userland/fsmodhold/fsmodhold.c
+    echo "[userland] Building fusemini..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/fusemini" userland/fusemini/fusemini.c
     echo "[userland] Building walktest..."
     "$CCT" -O2 -s -Wall -o "${OUT}/walktest" userland/walktest/walktest.c
     # wdtd: the /dev/watchdog feeder init supervises; wdttest: the watchdog uapi test (lane piwdt).

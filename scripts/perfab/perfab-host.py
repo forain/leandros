@@ -46,9 +46,30 @@ def pick(n=6):
         key = tuple(sibling(c))
         cores[key] = cores.get(key, 0.0) + busy[c]
     ranked = sorted((load, key) for key, load in cores.items() if 0 not in key)
-    chosen = [min(k) for _, k in ranked[:n]]
-    if len(chosen) < n:
-        sys.exit(f"perfab-host: fewer than {n} usable physical cores")
+    # Each guest (n // 2 cores: its vCPUs + aux) must sit inside ONE L3 domain (CCD): vCPUs on
+    # different CCDs pay ~2x on every contended cache line (4-thread metadata rows went bimodal per
+    # boot with the placement). Guest L is placed first (the measured side), then A.
+    def l3(c):
+        try:
+            return open(f"/sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list").read().strip()
+        except OSError:
+            return "0"
+    k = n // 2
+    chosen, used, first_l3 = [], set(), None
+    for _ in range(2):
+        groups = {}
+        for load, key in ranked:
+            if min(key) not in used:
+                groups.setdefault(l3(min(key)), []).append((load, min(key)))
+        cand = [g[:k] for key, g in groups.items() if len(g) >= k and key != first_l3] or \
+               [g[:k] for g in groups.values() if len(g) >= k]
+        if not cand:
+            sys.exit(f"perfab-host: no L3 domain with {k} usable physical cores")
+        best = min(cand, key=lambda g: sum(x[0] for x in g))
+        chosen.append([c for _, c in best])
+        first_l3 = l3(best[0][1])
+        used.update(c for _, c in best)
+    chosen = chosen[1] + chosen[0]  # order printed: A cores, then L cores
     print(" ".join(map(str, chosen)))
 
 

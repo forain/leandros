@@ -204,6 +204,13 @@ pub unsafe extern "C" fn arch_tlb_shootdown_all() {
     );
 }
 
+/// Broadcast TLBI is complete on return: the ticket is always empty.
+#[no_mangle]
+pub unsafe extern "C" fn arch_tlb_shootdown_all_start(t: *mut mm::paging::FlushTicket) {
+    arch_tlb_shootdown_all();
+    (*t).mask = 0;
+}
+
 /// Pages up to which a range flush issues one `tlbi vaae1is` per page;
 /// above it a single `tlbi vmalle1is` is cheaper (notably under TCG, where
 /// every broadcast TLBI synchronises all vCPUs).

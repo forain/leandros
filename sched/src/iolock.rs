@@ -106,7 +106,7 @@ static SUPPRESSED_HOLD: AtomicU32 = AtomicU32::new(0);
 pub const NOSLEEP_LOCK_TIMEOUT_NS: u64 = 20_000_000_000;
 /// Adaptive spinning: a sleepable waiter spins this long while the owner runs on another CPU
 /// before it queues and sleeps.
-pub const SPIN_NS: u64 = 4_000;
+pub const SPIN_NS: u64 = 25_000;
 /// After this many consecutive releases that favoured a spinner over the queued sleepers, the
 /// next release hands the lock to the head sleeper (bounded unfairness).
 pub const MAX_STEALS: u32 = 8;

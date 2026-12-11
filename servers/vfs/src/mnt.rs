@@ -767,6 +767,19 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
 /// final component's mountpoint (EINVAL otherwise), not the namespace root,
 /// not locked (EINVAL), and without submounts unless `detach` (EBUSY). A
 /// detach takes every descendant, locked or not, with it.
+/// The superblock of the mount at `target` in namespace `ns` when every reference of that superblock is a
+/// mount of this namespace (no other namespace copy, no other holder): `(sb, mounts of it in `ns`)`.
+pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    let (i, off) = walk_idx(t, target)?;
+    if off != target.len() { return None; }
+    let sb = t[i].sb;
+    let local = t.iter().filter(|x| x.sb == sb).count();
+    if sb == 0 || sb_refs(sb)? as usize > local { return None; }
+    Some((sb, local))
+}
+
 pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
     let dead_sbs: Vec<SbId> = {
         let mut g = NS.lock();
@@ -1150,31 +1163,37 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     /// (open of /proc/<pid>/root of a task in another namespace).
     pub ns: Option<u16> }
 
-static CALLCTX: Mutex<BTreeMap<u32, Vec<CallCtx>>> = Mutex::new(BTreeMap::new());
-/// Number of pids with entries in `CALLCTX` (updated under its lock); `callctx_get` skips the lock at 0.
-static CALLCTX_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
+#[repr(align(128))]
+struct CcShard { n: core::sync::atomic::AtomicUsize, m: Mutex<BTreeMap<u32, Vec<CallCtx>>> }
+const CC_SHARDS: usize = 16;
+static CALLCTX: [CcShard; CC_SHARDS] = [const { CcShard { n: core::sync::atomic::AtomicUsize::new(0), m: Mutex::new(BTreeMap::new()) } }; CC_SHARDS];
 
 pub fn callctx_set(pid: u32, c: CallCtx) {
-    let mut g = CALLCTX.lock();
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
     if v.len() >= 2 { v.remove(0); }
     v.push(c);
-    CALLCTX_N.store(g.len(), Ordering::Release);
+    sh.n.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
-    let mut g = CALLCTX.lock();
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)
+    let mut g = sh.m.lock();
     if let Some(v) = g.get_mut(&pid) {
         v.retain(|c| c.ptr != ptr);
         if v.is_empty() { g.remove(&pid); }
     }
-    CALLCTX_N.store(g.len(), Ordering::Release);
+    sh.n.store(g.len(), Ordering::Release);
 }
 
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
     // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
-    if CALLCTX_N.load(Ordering::Acquire) == 0 { return None; }
-    CALLCTX.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
+    if sh.n.load(Ordering::Acquire) == 0 { return None; }
+    sh.m.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
 }
 
 // ── Kernel selftest (reachable as /proc/mntselftest) ────────────────────────
@@ -1501,6 +1520,13 @@ pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
     let r = p.strip_prefix(b"/.leandros-sb/tmpfs/".as_slice())?;
     let end = r.iter().position(|&c| c == b'/').unwrap_or(r.len());
     core::str::from_utf8(&r[..end]).ok()?.parse().ok()
+}
+
+/// The tmpfs instance exposed by the alias mounted exactly at `mountpoint`, with its reference count
+/// (1 = this is the instance's last mount).
+pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
+    let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source))? };
+    Some((sb, super::sb_refs(sb)?))
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.

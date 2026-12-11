@@ -39,9 +39,11 @@ struct Tab {
     inited: bool,
     next_seq: u64,
     by_num: BTreeMap<(u32, u32), Cdev>,
+    /// Boot-declared `Pending` numbers (module `devnode` aliases): `remove_port` restores them.
+    boot: Vec<(&'static str, u32, u32)>,
 }
 
-static CDEV: Mutex<Tab> = Mutex::new(Tab { inited: false, next_seq: 0, by_num: BTreeMap::new() });
+static CDEV: Mutex<Tab> = Mutex::new(Tab { inited: false, next_seq: 0, by_num: BTreeMap::new(), boot: Vec::new() });
 
 const BUILTINS: &[(u32, u32, &str, Bi)] = &[
     (1, 1, "/dev/mem", Bi::Mem), (1, 3, "/dev/null", Bi::Null), (1, 5, "/dev/zero", Bi::Zero),
@@ -96,15 +98,29 @@ pub fn remove_port(port: u32, dev_id: u32) -> bool {
     let k = t.by_num.iter()
         .find(|(_, e)| matches!(e.ops, Ops::Port { port: p, dev_id: d, .. } if p == port && d == dev_id))
         .map(|(k, _)| *k);
-    match k { Some(k) => { t.by_num.remove(&k); true } None => false }
+    match k {
+        Some(k) => {
+            t.by_num.remove(&k);
+            // A boot `devnode` goes back to `Pending`: the next open loads the module again.
+            if let Some(&(path, ma, mi)) = t.boot.iter().find(|b| (b.1, b.2) == k) {
+                let seq = t.next_seq; t.next_seq += 1;
+                t.by_num.insert((ma, mi), Cdev { path, ops: Ops::Pending, seq });
+            }
+            true
+        }
+        None => false,
+    }
 }
 
-/// Declare `(major, minor)` as a char device whose driver loads on first open.
-pub fn add_pending(path: &'static str, major: u32, minor: u32) {
+/// Declare `(major, minor)` as a char device whose driver loads on first open (a boot `devnode`
+/// placeholder; it survives `remove_port`). 0, -EEXIST if the number or path is taken.
+pub fn add_pending(path: &'static str, major: u32, minor: u32) -> i32 {
     let mut t = tab();
-    if t.by_num.contains_key(&(major, minor)) { return; }
+    if t.by_num.contains_key(&(major, minor)) || t.by_num.values().any(|e| e.path == path) { return -17; }
     let seq = t.next_seq; t.next_seq += 1;
     t.by_num.insert((major, minor), Cdev { path, ops: Ops::Pending, seq });
+    t.boot.push((path, major, minor));
+    0
 }
 
 fn port_match(port: u32, dev_id: u32) -> impl Fn(&(&(u32, u32), &Cdev)) -> bool {
@@ -120,6 +136,7 @@ pub fn number_of_port(port: u32, dev_id: u32) -> Option<(u32, u32)> {
 pub fn port_by_path(path: &[u8]) -> Option<(u32, u32, bool)> {
     tab().by_num.iter().find_map(|(k, e)| match e.ops {
         Ops::Port { notify_open, .. } if e.path.as_bytes() == path => Some((k.0, k.1, notify_open)),
+        Ops::Pending if e.path.as_bytes() == path => Some((k.0, k.1, false)),
         _ => None,
     })
 }
@@ -128,7 +145,7 @@ pub fn port_by_path(path: &[u8]) -> Option<(u32, u32, bool)> {
 pub fn port_paths() -> Vec<&'static str> {
     let t = tab();
     let mut v: Vec<(u64, &'static str)> = t.by_num.values()
-        .filter(|e| matches!(e.ops, Ops::Port { .. })).map(|e| (e.seq, e.path)).collect();
+        .filter(|e| matches!(e.ops, Ops::Port { .. } | Ops::Pending)).map(|e| (e.seq, e.path)).collect();
     v.sort_by_key(|x| x.0);
     v.into_iter().map(|x| x.1).collect()
 }
@@ -152,14 +169,13 @@ pub fn builtin_by_path(path: &[u8]) -> Option<(u32, u32)> {
 static AUTOLOAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the autoload hook `f(major, minor)`: load the module that declares this char number.
-pub fn set_char_autoload(f: fn(u32, u32)) { AUTOLOAD.store(f as usize, Ordering::Release); }
+pub fn set_char_autoload(f: Option<fn(u32, u32) -> bool>) { AUTOLOAD.store(f.map_or(0, |f| f as usize), Ordering::Release); }
 
 fn char_autoload(maj: u32, min: u32) -> bool {
     let p = AUTOLOAD.load(Ordering::Acquire);
     if p == 0 { return false; }
-    let f: fn(u32, u32) = unsafe { core::mem::transmute(p) };
-    f(maj, min);
-    true
+    let f: fn(u32, u32) -> bool = unsafe { core::mem::transmute(p) };
+    f(maj, min)
 }
 
 /// Open the device `(is_blk, maj, min)` for `pid`, whichever node it was reached through:

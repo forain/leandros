@@ -51,16 +51,21 @@ pub unsafe extern "C" fn memmove(dest: *mut u8, src: *const u8, count: usize) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(s1: *const u8, s2: *const u8, count: usize) -> i32 {
-    let mut ptr1 = s1;
-    let mut ptr2 = s2;
-    for _ in 0..count {
-        let a = *ptr1;
-        let b = *ptr2;
+    let mut i = 0usize;
+    // Eight bytes per step; the first differing chunk falls through to the byte loop.
+    while i + 8 <= count {
+        let a = core::ptr::read_unaligned(s1.add(i) as *const u64);
+        let b = core::ptr::read_unaligned(s2.add(i) as *const u64);
+        if a != b { break; }
+        i += 8;
+    }
+    while i < count {
+        let a = *s1.add(i);
+        let b = *s2.add(i);
         if a != b {
             return if a < b { -1 } else { 1 };
         }
-        ptr1 = ptr1.add(1);
-        ptr2 = ptr2.add(1);
+        i += 1;
     }
     0
 }

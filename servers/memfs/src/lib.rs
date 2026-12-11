@@ -111,7 +111,7 @@ pub fn parse_opts(data: &str) -> R<MountOpts> {
 // ── in-memory state ─────────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Dir { names: BTreeMap<Vec<u8>, (u64, u64)>, order: BTreeMap<u64, Vec<u8>>, next_seq: u64 }
+struct Dir { names: BTreeMap<Arc<[u8]>, (u64, u64)>, order: BTreeMap<u64, (Arc<[u8]>, u64)>, next_seq: u64 }
 
 /// Charged page numbers as disjoint inclusive extents (`start -> end`), `n` pages in all.
 #[derive(Default)]
@@ -224,8 +224,9 @@ impl St {
         let d = self.nodes.get_mut(&dir).unwrap().dir.as_mut().unwrap();
         let seq = d.next_seq;
         d.next_seq += 1;
-        d.names.insert(name.to_vec(), (seq, ino));
-        d.order.insert(seq, name.to_vec());
+        let nm: Arc<[u8]> = Arc::from(name);
+        d.names.insert(nm.clone(), (seq, ino));
+        d.order.insert(seq, (nm, ino));
         self.ispace += DENT_COST + name.len() as u64;
     }
     fn del(&mut self, dir: u64, name: &[u8]) -> Option<u64> {
@@ -409,6 +410,15 @@ impl MemFs {
         let mut s = self.st.lock();
         match s.nodes.get(&ino) { Some(n) if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
+    }
+    /// Is page `pg` of `ino` already charged and writable by mapping (no new charge needed)?
+    fn page_charged(&self, ino: u64, pg: u64) -> bool {
+        if self.ro.load(Ordering::Relaxed) { return false; }
+        let s = self.st.lock();
+        match s.nodes.get(&ino) {
+            Some(n) => n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
+            None => false,
+        }
     }
     /// Pages in use (statfs, tests).
     pub fn used_pages(&self) -> u64 { self.st.lock().used }
@@ -609,11 +619,16 @@ impl InodeOps for MemFs {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let s = self.st.lock();
         let d = s.dir(dir)?;
-        for (seq, name) in d.order.range(cookie..) {
-            let (_, ino) = d.names[name];
-            let e = s.entry(ino);
-            let kind = DirKind::from_mode(e.attr.mode);
-            if !sink.push(name, Ino(ino), kind, seq + 1, if plus { Some(e) } else { None }) { break; }
+        for (seq, (name, ino)) in d.order.range(cookie..) {
+            let ino = *ino;
+            if plus {
+                let e = s.entry(ino);
+                let kind = DirKind::from_mode(e.attr.mode);
+                if !sink.push(name, Ino(ino), kind, seq + 1, Some(e)) { break; }
+            } else {
+                let mode = s.nodes.get(&ino).map_or(0, |n| n.attr.mode);
+                if !sink.push(name, Ino(ino), DirKind::from_mode(mode), seq + 1, None) { break; }
+            }
         }
         Ok(())
     }
@@ -647,7 +662,7 @@ impl InodeOps for MemFs {
         let (rm, um) = xattr::unpack_create_mode(mode as u64);
         let (pmode, pgid, dacl) = {
             let p = &s.nodes[&dir.0];
-            (p.attr.mode, p.attr.gid, p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned())
+            (p.attr.mode, p.attr.gid, if p.xattrs.is_empty() { None } else { p.xattrs.get(&(3, b"posix_acl_default".to_vec())).cloned() })
         };
         let is_dir = fmt == S_IFDIR;
         let cr = if fmt == S_IFLNK { None } else { Some(xattr::acl_create(dacl.as_deref(), rm, um, is_dir)) };
@@ -916,7 +931,7 @@ impl AddressSpaceOps for MemFs {
 
 // ── mounts ──────────────────────────────────────────────────────────────────────────────────
 
-struct Mnt { port: u32, prefix: &'static str, fs: Arc<MemFs>, serve: Arc<fscore::serve::Serve>, sb: u32 }
+struct Mnt { port: u32, prefix: &'static str, fs: Arc<MemFs>, serve: Arc<fscore::serve::Serve>, sb: u32, outer: u32 }
 static MOUNTS: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
 /// Lazily unmounted (MNT_DETACH) mounts: gone from the path tree, alive until their last handle and
 /// mapping goes.
@@ -1024,11 +1039,18 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
             (sb, vfs_server::mnt::sb_dev(sb))
         }
     };
-    MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb }));
+    MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb, outer: outer.unwrap_or(0) }));
     vfs_server::register_mount_dev(prefix, p, "tmpfs", "tmpfs", dev);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &MEMFS_FAST); }
     0
+}
+
+/// Does the memfs instance of superblock `sb` have an open file or a mapping (umount(2) without
+/// MNT_DETACH/MNT_FORCE of its last mount is EBUSY then)? False for a superblock that is not memfs.
+pub fn sb_busy(sb: u32) -> bool {
+    let m = { let g = MOUNTS.lock(); g.iter().find(|m| m.sb == sb || m.outer == sb).cloned() };
+    m.map_or(false, |m| !idle(&m))
 }
 
 fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
@@ -1144,6 +1166,10 @@ impl fscore::fast::FastFs for MemFast {
         ok
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
+    fn page_wnear(&self, port: u32, ino: u64, pgoff: u64) -> bool {
+        let Some(m) = mnt_by_port(port) else { return false };
+        m.fs.page_charged(ino, pgoff)
+    }
     fn seals(&self, port: u32, file_id: u64) -> Option<u32> {
         let m = mnt_by_port(port)?;
         if !m.fs.anon.load(Ordering::Relaxed) { return None; }

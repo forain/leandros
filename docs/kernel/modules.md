@@ -174,6 +174,10 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 - **Test.** `runtests --suite nvmod` (`.claude/skills/run-leandros/nvmodtest.py`): private `NVIDIA=m` variant; (a) no GPU: `kmodctl load nvidia` = ENODEV x3; (b) `-device edu` + `nvrm.testdev=1234:11e8`: Live, `testdev: 41 pass, 0 fail` (39 + 2 firmware fails where no GSP image is staged), unload and reload x3, registrations back to 0, no DMA pages left. Skipped (exit 0, "skipped" message) without `libnvrm.a`. `kmodsuitetest.py` adds a load-only `nvidia` smoke when `libnvrm.a` is present.
 - **Not verified on hardware** (RTX 3070 PC deferred): GSP INIT_DONE with firmware via `kapi_fw` from a module, the CE self-test, NVK, DRM/KMS registration and the EBUSY unload with nvidia.kmod loaded.
 
+## xfs as xfs.kmod
+
+`XFS_FS` is a `tristate` (default `y` everywhere). `CONFIG_MODULES=y` + `CONFIG_XFS_FS=m` builds `modules/xfs` (slots 448-455) from the same `servers/xfs` crate as the built-in server, with its `kenv.rs` seam over the `kapi_fs_*` / `kapi_blk_raw_read` group (see [fs-module-abi.md](../design/fs-module-abi.md)). `mount -t xfs` autoloads it through the `fs xfs xfs` alias; `rmmod xfs` is EBUSY while a volume is mounted; `modules.blacklist=xfs` makes the mount ENODEV. The `xfs.*` kernel command-line knobs only exist in the `=y` build. Test: `runtests --suite fsmod`; farm kernel variant: `RG_KCFG=xfsmod` (`configs/xfsmod.config`).
+
 ## Unloading modules
 
 `rmmod <name>` or `kmodctl rmmod <name>` (root only; `delete_module(2)`). The kernel closes the module's upper gate and drains calls into it, checks for users, unbinds its devices, runs the module's `unload_quiesce` power-management hooks, quiesces PCI/IRQ/hrtimer/kthread registrations, closes the lower gate, runs the module's `exit`, then frees the slot and unmaps the image. `kmodctl load` of the same file afterwards starts a fresh generation.
@@ -227,3 +231,7 @@ All of this is in the regression/ktest tooling, none on real hardware:
 - [boot.md](boot.md) — Limine and the initrd hand-off
 - [hardware/pc.md](../hardware/pc.md), [hardware/](../hardware/) — drivers that are candidates for modules
 - [getting-started/building.md](../getting-started/building.md#kernel-configuration-kconfig) — `menuconfig.sh` and defconfigs
+
+## fuse as fuse.ko
+
+`FUSE_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FUSE_FS=m` builds `modules/fuse` (slots 456-459) from the same `servers/fuse` crate (`module` feature, `kenv.rs` over the generic `kapi_*` file-system group). The module owns `/dev/fuse` (char 10:229, `kapi_chrdev_register`) and the `fuse` type; `mount -t fuse[.sub]` autoloads it (`fs fuse`), and so does opening an existing 10:229 node (`char 10 229`). `rmmod fuse` is EBUSY while a mount exists or `/dev/fuse` is open. The `fscore.fs=` knob and `fscore=0` only exist in the `=y` build. Design: [fs-module-abi.md](../design/fs-module-abi.md) "FUSE as a module". Test: `runtests --suite fusemod`; farm kernel variant: `RG_KCFG=fusemod` (`configs/fusemod.config`).

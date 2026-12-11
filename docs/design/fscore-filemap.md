@@ -47,3 +47,64 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   `cargo test --release --no-default-features --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
 
 O_DIRECT (alignment, iomap plan, f2fs/xfs direct paths): see fscore-odirect.md.
+
+## Shared file mappings (lane sharedmap, 2026-12-11)
+
+State of `mmap(MAP_SHARED)` on a mounted file system, by case:
+
+| open mode / prot | file system | mapping |
+|---|---|---|
+| `O_RDWR`, any prot | f2fs, tmpfs/memfs (everything that `FastFs::can_map`) | `map_shared_file`: every page is the page-cache frame (`mm::pagecache`), read-only until the first store; the write fault runs `FastFs::page_mkwrite` (SIGBUS = refused), marks the page DIRTY and maps it writable. |
+| `O_RDONLY`, `PROT_READ` | f2fs, xfs (read-only), memfs | demand-paged `map_private_file`: the same cache frame mapped read-only, so it stays coherent with write(2) (write-through) and with stores of other shared mappers; it can never be written: `mprotect(PROT_WRITE)` is EACCES (`MAP_NOMAYWRITE`). |
+| `MAP_PRIVATE` | all of the above | cache frame read-only, COW on the first store; later write(2)s show through on pages the mapping never stored to, as on Linux. |
+| any | FUSE | the same cache frames, plus a per-mapping open handle (see "FUSE shared mappings"); DIRECT_IO files: shared ENODEV, private eager copy. |
+| any, `pcache=0` | all | eager private copy (the A/B knob). |
+
+Write-back of a dirty shared page: `msync(MS_SYNC)`, `fsync`/`fdatasync`/`syncfs`/`sync`, munmap + the background task. The file
+system takes the dirty batch (`pagecache::take_dirty`), write-protects the page in every address space
+(`sched::wrprotect_cache_all`, no reverse map), writes it through its `AddressSpaceOps::writepages` and `writeback_done`s it, so a later
+store faults again and re-dirties. Truncate / punch hole drop the cached pages (`pagecache::truncate` / `invalidate_range`) and the
+fault path returns SIGBUS for a page wholly past EOF (`MAP_EOF_SIGBUS`), zeros for the tail of the EOF page. A page cached only because
+a hole was read through the mapping owns no block: st_blocks and SEEK_DATA see only stored pages.
+
+A writable `MAP_SHARED` of a mapping-capable file system whose inode cannot be registered (table full / key unrepresentable) fails with
+ENOMEM; it no longer degrades silently to a private copy.
+
+### FUSE shared mappings (lane fusemmap, 2026-12-11)
+
+A FUSE file maps like any page-cache file: `FastFs::can_map` is true for REMOTE file systems, `ino_of` names the inode, the
+fault reads through `FileOps::read_file` (`filemap::read` over the FUSE `AddressSpaceOps`, FUSE_READ with readahead; the
+fault sleeps for the daemon, the fault plan runs it outside the address-space lock), a store faults `page_mkwrite` (default
+true), marks the cache page dirty and maps it writable. Because a mapping outlives its descriptor and a daemon needs a handle
+(`fh`) for READ/WRITE, the mmap registry entry of a REMOTE mount keeps **an open handle of its own**: sys_mmap asks the mount
+for a second open-file slot (`FastFs::hold_open` = `Serve::dup_file`, i.e. one more FUSE_OPEN with the descriptor's access
+mode; a shared writable mapping upgrades a read-only hold). That slot is the "`ff` held by the VMA" of Linux: faults read
+through it, `FuseFs::writer_of` finds it for write-back after every descriptor is closed, and it is closed (FLUSH, dirty pages
+written, RELEASE) only once the last VMA of the inode is gone. munmap/exit run in contexts that cannot sleep for the daemon, so
+the close is queued (`MAP_HOLD_DROP`) and done by the `fuse-flush` kernel task (100 ms) and by umount before its EBUSY check
+(a mount with live mappings is busy, as on Linux).
+
+Write-back of mapped FUSE pages: `msync(MS_SYNC)` = `FileOps::fsync` through the hold (`filemap::writeback` with mapped=true,
+write-protect, FUSE_WRITE with `writer_of`, then FUSE_FSYNC); `fsync`/`close` flush as before; the `fuse-flush` task calls
+`sync_fs` of every REMOTE mount every 5 s for pages that were already dirty at the previous round (Linux's dirty_expire
+spirit); unmount writes everything. The f2fs page-cache task only takes f2fs keys now (it used to take every dirty page and
+fail it for other mounts). The task is generic (`fscore::serve::all()` + `SuperOps::sync_fs`), so FUSE=m needs no new ABI slot:
+the module only supplies `dup_file`'s `open`, `read_file`, `fsync`, `sync_fs` that the v3 ABI already has.
+
+Coherence: `KStore::invalidate_range` / `invalidate_clean_range` (open without KEEP_CACHE, AUTO_INVAL_DATA, NOTIFY_INVAL_INODE,
+hole punch) now also unmap the invalidated pages from every mapping of the file (`sched::zap_cached_key_all`, only when the
+file has registry users and the context can sleep): a mapping must not keep a frame the cache dropped, or two mappers would
+diverge. A private mapping keeps the pages it already copied. ftruncate zaps through the registry (SIGBUS past EOF) as for f2fs.
+
+Open flags: a `FOPEN_DIRECT_IO` file is `ENODEV` for `MAP_SHARED` (Linux: only with `FUSE_DIRECT_IO_ALLOW_MMAP`, which INIT
+does not negotiate: flags2 / INIT_EXT are not offered) and a `MAP_PRIVATE` map of it stays the eager copy (its reads bypass the
+cache). `keep_cache`: an open without it drops the cached pages first (dirty ones written), which now also unmaps them, so the
+second opener sees the first mapper's stores. Executables on FUSE are still not demand-paged (`can_exec` false).
+
+Read-only descriptors (every file system): a `MAP_SHARED` mapping of a descriptor opened `O_RDONLY` carries
+`mm::vmm::MAP_NOMAYWRITE` (Linux clears VM_MAYWRITE) and `mprotect(PROT_WRITE)` on it is `EACCES`; `MAP_PRIVATE` can still be made
+writable (copy on write).
+
+Tests: `pcachetest` cases `mmap_coherent`, `mmap_clean`, `mmap_fork`, `truncate`, `shared_two_procs`, `munmap_fsync_private`,
+`truncate_sigbus`, `seek_after_mmap` (f2fs root); `memfstest` mmap cases (tmpfs); `xfsrotest` (read-only mapping of the factory images); `pcachetest` `mprotect_eacces` (f2fs + tmpfs); `fusetest` phase 5 `fuse5_*` (FUSE, keys `fuse` / `fusemod`);
+the crash half (store + msync / munmap + fsync, then power cut and verify) is `pagecache-crashtest.py`.

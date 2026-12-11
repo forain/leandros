@@ -64,14 +64,19 @@ drv-virtio-snd = ["drivers/virtio-snd"]
 drv-bt = []
 mod-bt = ["usb/bt-module"]
 drv-hdmi-audio = ["drivers/hdmi-audio"]
-# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y. No module form yet (needs an fs-server kapi group).
+# Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
 drv-xfs-fs = ["dep:xfs-server"]
+mod-xfs-fs = []
+# FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
+drv-fuse-fs = ["dep:fuse-server"]
+mod-fuse-fs = []
 mod-hdmi-audio = []
 
 [dependencies]
 mm         = { path = "../mm" }
 kmod-abi   = { path = "../lib/kmod-abi" }
 kmod-elf   = { path = "../lib/kmod-elf" }
+kmod-fs    = { path = "../lib/kmod-fs" }
 sched      = { path = "../sched" }
 elf        = { path = "../elf" }
 ipc        = { path = "../ipc" }
@@ -79,13 +84,13 @@ boot       = { path = "../boot" }
 drivers    = { path = "../drivers" }
 vfs-server  = { path = "../servers/vfs" }
 evdev-server = { path = "../servers/evdev" }
-fuse-server = { path = "../servers/fuse" }
+fuse-server = { path = "../servers/fuse", optional = true }
 memfs-server = { path = "../servers/memfs" }
 sysfs-server = { path = "../servers/sysfs" }
 drm-server = { path = "../servers/drm" }
 pipewire-server = { path = "../servers/pipewire" }
 f2fs-server = { path = "../servers/f2fs" }
-fscore      = { path = "../servers/fscore", default-features = false }
+fscore      = { path = "../servers/fscore", default-features = false, features = ["kernel", "kstore"] }
 xfs-server  = { path = "../servers/xfs", optional = true }
 xattr       = { path = "../servers/xattr" }
 net-server  = { path = "../servers/net" }

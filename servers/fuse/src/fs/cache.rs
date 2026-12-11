@@ -8,9 +8,10 @@
 //! it, so the flush of one inode can never wedge for good.
 use super::*;
 use alloc::collections::BTreeSet;
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::AtomicU64;
+use spin::Once;
 use fscore::filemap::{self, Fm, Mappings, PageStore, Run, PG};
-use fscore::kstore::KSTORE;
+use crate::kenv::{self, KSTORE};
 use crate::proto::{F_AUTO_INVAL_DATA, F_WRITEBACK_CACHE, LSEEK, SETATTR_MTIME_CTIME};
 
 pub(super) const WRITE_CACHE: u32 = 1; // FUSE_WRITE_CACHE in write_flags
@@ -22,7 +23,6 @@ pub struct Local { pub size: u64, pub mtime_ns: i64 }
 
 pub struct Pc {
     pub maps: Mappings,
-    pub port: AtomicU32,
     pub sb: Once<SbId>,
     pub keys: Mutex<BTreeSet<u64>>,
     /// Inodes with writeback-cache state the daemon has not seen: the kernel's size and mtime/ctime.
@@ -40,7 +40,7 @@ pub struct Pc {
 }
 impl Pc {
     pub fn new() -> Pc {
-        Pc { maps: Mappings::new(), port: AtomicU32::new(0), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
+        Pc { maps: Mappings::new(), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
              local: Mutex::new(BTreeMap::new()), seen: Mutex::new(BTreeMap::new()), selfw: Mutex::new(BTreeSet::new()),
              busy: Mutex::new(BTreeSet::new()), no_lseek: core::sync::atomic::AtomicBool::new(false), wb_stall: AtomicU64::new(u64::MAX) }
     }
@@ -90,7 +90,7 @@ impl AddressSpaceOps for FuseAs<'_> {
                 j += 1;
                 if (pages[j - 1].len as usize) < PG { break; }
             }
-            let w = match self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, sched::monotonic_ns() + WB_DEADLINE_NS) {
+            let w = match self.fs.wr(ino, fh, start * PG as u64, &data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
                 Ok(w) => w,
                 // A signal never loses data: the pages stay dirty and the flush is retried.
                 Err(e) if e == Errno(4) => return Err(EAGAIN),
@@ -106,15 +106,14 @@ impl AddressSpaceOps for FuseAs<'_> {
 
 /// Held while an `O_APPEND` write of one inode is in flight.
 pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
-impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); sched::wake_poll(); } }
+impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
 
 impl FuseFs {
-    pub fn set_port(&self, p: u32) { self.pc.port.store(p, Relaxed); }
+    #[cfg(feature = "kernel")]
+    pub fn set_port(&self, p: u32) { self.sv.set_port(p); }
     pub(super) fn pc_sb(&self) -> Option<SbId> {
         if let Some(s) = self.pc.sb.get() { return Some(*s); }
-        let p = self.pc.port.load(Relaxed);
-        if p == 0 { return None; }
-        let s = fscore::fast::sb_bound(p)?;
+        let s = self.sv.sb_id()?;
         self.pc.sb.call_once(|| s);
         Some(s)
     }
@@ -133,7 +132,7 @@ impl FuseFs {
         let sb = self.pc_sb()?;
         let key = fscore::fast::key_of(sb, ino.0)?;
         let aops = FuseAs { fs: self, fh, cr };
-        let fm = Fm { store: &KSTORE, aops: &aops, maps: &self.pc.maps, sb, policy };
+        let fm = Fm { store: kenv::store(), aops: &aops, maps: &self.pc.maps, sb, policy };
         Some(f(&fm, key))
     }
 
@@ -141,8 +140,7 @@ impl FuseFs {
     pub(super) fn cur_size(&self, ino: Ino) -> R<u64> {
         let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
         if let Some(s) = local { return Ok(s); }
-        let sv = self.serve().ok_or(EIO)?;
-        sv.iview(&vfs_server::FSCORE_HOST, ino.0, None, None).map(|v| v.attr.size)
+        self.sv.attr(ino.0).map(|a| a.size)
     }
     /// The size without asking the daemon (a notify runs inside the daemon's own write(): a GETATTR
     /// would wait for the very thread that is writing): overlay, page cache, then cached attributes.
@@ -150,7 +148,7 @@ impl FuseFs {
         let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
         if local.is_some() { return local; }
         if let Some(s) = KSTORE.file_size(key) { return Some(s); }
-        self.serve().and_then(|sv| sv.iview_peek(&vfs_server::FSCORE_HOST, ino.0)).map(|a| a.size)
+        self.sv.peek_attr(ino.0).map(|a| a.size)
     }
     /// Apply the writeback-cache overlay to attributes read from the daemon.
     pub(super) fn overlay(&self, ino: u64, a: &mut Attr) {
@@ -205,7 +203,7 @@ impl FuseFs {
                     p64(&mut b, 40, s); p32(&mut b, 60, n); p64(&mut b, 48, s); p32(&mut b, 64, n);
                     let _ = self.call(SETATTR, ino.0, &cr, &[&b]);
                 }
-                if let Some(sv) = self.serve() { sv.drop_inode(ino.0); }
+                self.sv.drop_inode(ino.0);
             }
         }
         res
@@ -288,7 +286,7 @@ impl FuseFs {
             let mut l = self.pc.local.lock();
             let e = l.entry(ino.0).or_insert(Local { size: 0, mtime_ns: 0 });
             e.size = e.size.max(ks).max(end);
-            e.mtime_ns = sched::realtime_ns() as i64;
+            e.mtime_ns = kenv::realtime_ns() as i64;
         } else {
             self.pc.selfw.lock().insert(ino.0);
             if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) { KSTORE.note_size(key, end); }
@@ -300,10 +298,10 @@ impl FuseFs {
         loop {
             if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
             if self.tr.dead() { return Err(ENOTCONN); }
-            if sched::has_deliverable_signal() { return Err(Errno(4)); }
-            sched::block_on_poll_prepare_until(sched::monotonic_ns() + 1_000_000);
-            if !self.pc.busy.lock().contains(&ino.0) { sched::block_on_poll_cancel(); continue; }
-            sched::block_on_poll_commit();
+            if kenv::has_signal() { return Err(Errno(4)); }
+            kenv::poll_prepare_until(kenv::monotonic_ns() + 1_000_000);
+            if !self.pc.busy.lock().contains(&ino.0) { kenv::poll_cancel(); continue; }
+            kenv::poll_commit();
         }
     }
     /// `O_APPEND`: EOF is read and the data written under a per-inode gate (a sleeping gate, never a
