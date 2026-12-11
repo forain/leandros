@@ -608,7 +608,7 @@ impl Serve {
                 PC_MISMATCH.fetch_add(1, Relaxed);
                 host.log("[pcache] MISMATCH: cached path result differs from a fresh walk\n");
             }
-            PC_VERIFIED.fetch_add(1, Relaxed);
+            if PC_VERIFIED.fetch_add(1, Relaxed) == 0 { host.log("[pcache] verify mode: first cached path hit compared\n"); }
             return r;
         }
         let fill = (self.cgen.load(SeqCst), self.epoch());

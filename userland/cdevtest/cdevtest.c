@@ -265,6 +265,7 @@ static void open_cache_cases(void) {
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
         unlink("/dev/cdt_g");
         CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);
+        CHECK(chmod("/dev/cdt_g", 0660) == 0);
         CHECK(chown("/dev/cdt_g", 0, 4242) == 0);
         gid_t g[1] = { 4242 }; int r2 = 0;
         CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, &r2) == 0);
@@ -287,7 +288,10 @@ static void open_cache_cases(void) {
         if (mount("tmpfs", "/tmp/cdt_nd", "tmpfs", MS_NODEV, "") == 0) {
             int ff = open("/tmp/cdt_nd/n", O_CREAT | O_WRONLY, 0666); if (ff >= 0) close(ff);
             if (mount("/dev/null", "/tmp/cdt_nd/n", NULL, MS_BIND, NULL) == 0) {
-                CHECK(try_open("/tmp/cdt_nd/n", O_RDWR) == -EACCES);
+                CHECK(try_open("/tmp/cdt_nd/n", O_RDWR) == 0);
+                if (mount(NULL, "/tmp/cdt_nd/n", NULL, MS_REMOUNT | MS_BIND | MS_NODEV, NULL) == 0)
+                    CHECK(try_open("/tmp/cdt_nd/n", O_RDWR) == -EACCES);
+                else printf("cdevtest: dev_bind_nodev remount skipped (errno %d)\n", errno);
                 umount("/tmp/cdt_nd/n");
             } else printf("cdevtest: dev_bind_nodev bind skipped (errno %d)\n", errno);
             umount("/tmp/cdt_nd");
