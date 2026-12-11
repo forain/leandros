@@ -65,6 +65,13 @@ pub struct Attr {
 /// `Attr::attributes` bit (internal, never reported): the filesystem vouches the inode has no access ACL, so the generic
 /// layer can cache its view without a separate ACL load (f2fs: no xattr area at all).
 pub const ATTR_NO_ACL: u64 = 1 << 62;
+/// `Attr::attributes` bit (internal, never reported): the node has an open-time gate (`InodeOps::gate`), so a cached walk must
+/// ask the filesystem before searching a gated directory, following a gated link or reading its target.
+pub const ATTR_GATED: u64 = 1 << 61;
+/// Why a gate is asked: an `open` (with its flags), a path walk through a gated directory (`Search`), `readlink` of a gated
+/// link (`Readlink`), or a walk following it (`Follow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access { Open(u32), Search, Readlink, Follow }
 const _: () = assert!(core::mem::size_of::<Attr>() == 88 && core::mem::align_of::<Attr>() == 8);
 impl Attr {
     pub const fn kind(&self) -> u32 { self.mode & S_IFMT }
@@ -169,6 +176,9 @@ impl FsFeatures {
     /// `AddressSpaceOps::read_run`, the shared page store, readahead); the filesystem need not implement
     /// `FileOps::read_user`. Read-through policy only (`WritePolicy::Through`): xfs.
     pub const PCREAD: u32 = 1 << 13;
+    /// Regular-file reads go through the open handle (`FileOps::read_file` with the reader's `Cx`), not `read_user`: a
+    /// decision taken at open (a gate token) reaches every read of that handle. Synth trees.
+    pub const HANDLE_READ: u32 = 1 << 14;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 

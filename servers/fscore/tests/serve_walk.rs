@@ -125,3 +125,20 @@ fn acl_fail_closed() {
     assert!(matches!(acl_walk(Err(EINVAL)), Err(Wr::E(e)) if e == EIO)); // undecodable
     assert!(matches!(acl_walk(Err(EIO)), Err(Wr::E(e)) if e == EIO));    // unreadable
 }
+
+// A gated directory is asked on every walk, also when its children are cached (R1: no dcache bypass).
+#[test]
+fn gated_dir_checked_on_cached_lookup() {
+    use fscore::synth::{Gate, Spec, Synth};
+    let fs = Synth::new("proc");
+    let g: Gate = Arc::new(|a, cx| { assert!(matches!(a, Access::Search)); if cx.pid == 1 { Ok(0) } else { Err(EACCES) } });
+    let d = fs.add(fscore::synth::ROOT, b"fd", Spec::dir(0o555).gated(g)).unwrap();
+    fs.add(d, b"0", Spec::text("x")).unwrap();
+    let sv = Serve::new(fs, "/");
+    let h = FakeHost::new("");
+    let walk = |pid: u32| { let mut cx = Cx::root(); cx.pid = pid; sv.walk(&h, b"/fd/0", b"/fd/0", true, &xattr::Cred::ROOT, &cx).map(|n| n.ino) };
+    assert!(walk(1).is_ok());
+    assert!(walk(1).is_ok()); // now cached
+    assert!(matches!(walk(2), Err(Wr::E(e)) if e == EACCES));
+    assert!(walk(1).is_ok());
+}

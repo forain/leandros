@@ -37,6 +37,14 @@ pub type Show = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 pub type ShowCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 /// Consumes a write to an attribute; returns the bytes accepted or an errno.
 pub type Store = Arc<dyn Fn(&[u8], &Cx) -> R<usize> + Send + Sync>;
+/// Permission gate of a node (procfs: `ptrace_may_access`-style decisions). `Ok(tok)`: allowed; for `Access::Open` the token is
+/// kept by the open handle and handed to every [`ShowTok`] / [`StoreTok`] of that handle, so what was decided at open reaches
+/// every read (an fd passed to another process keeps working, as Linux). `Search`, `Readlink` and `Follow` ignore the token.
+pub type Gate = Arc<dyn Fn(Access, &Cx) -> R<u64> + Send + Sync>;
+/// [`ShowCx`] with the open-time gate token of the handle.
+pub type ShowTok = Arc<dyn Fn(&mut Vec<u8>, &Cx, u64) + Send + Sync>;
+/// [`Store`] with the open-time gate token of the handle.
+pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
 pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 /// Like [`LinkFn`] with the reader (pid, credentials): `/proc/self` differs per task.
@@ -53,6 +61,8 @@ pub enum Kind {
     Attr { show: Option<Show>, store: Option<Store>, size: u64 },
     /// Attribute file whose `show` sees the caller (`store` already does).
     AttrCx { show: ShowCx, store: Option<Store>, size: u64 },
+    /// Attribute file of a gated node: `show` / `store` get the token the gate returned at open.
+    AttrTok { show: ShowTok, store: Option<StoreTok>, size: u64 },
     Link(LinkTarget),
     /// Fixed bytes (PCI config space, ACPI tables).
     Bin(Arc<[u8]>),
@@ -60,21 +70,25 @@ pub enum Kind {
 
 /// What a node is plus its permission bits (`mode` is only the permission part) and owner.
 #[derive(Clone)]
-pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32 }
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate> }
 
 impl Spec {
-    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0 } }
-    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0 } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0 } }
-    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0 } }
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
-    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
-    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
-    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0 } }
-    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0 } }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None } }
+    /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
+    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None } }
+    /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
+    pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
@@ -133,7 +147,7 @@ struct Node {
     gid: Option<u32>,
 }
 
-struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool }
+struct Handle { snap: Arc<Vec<u8>>, have: bool, seen: u64, wr: bool, tok: u64 }
 
 struct St {
     nodes: BTreeMap<u64, Node>,
@@ -322,7 +336,7 @@ impl Synth {
         let perm = n.mode.unwrap_or(n.spec.mode) & 0o7777;
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
-            Kind::Attr { size, .. } | Kind::AttrCx { size, .. } => (S_IFREG, *size, 1),
+            Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
@@ -330,7 +344,7 @@ impl Synth {
         };
         let perm = if fmt == S_IFLNK { 0o777 } else { perm };
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
-            gen: n.gen, ..Default::default() })
+            gen: n.gen, attributes: if n.spec.gate.is_some() { ATTR_GATED } else { 0 }, ..Default::default() })
     }
 
     fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
@@ -400,11 +414,12 @@ impl Synth {
         }
     }
 
-    fn snapshot(&self, ino: u64, cx: &Cx) -> R<(Vec<u8>, u64)> {
+    fn snapshot(&self, ino: u64, cx: &Cx, tok: u64) -> R<(Vec<u8>, u64)> {
         let (kind, ver) = { let st = self.st.lock(); let n = st.nodes.get(&ino).ok_or(ESTALE)?; (n.spec.kind.clone(), n.ver) };
         match kind {
             Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((v, ver)) }
             Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((v, ver)) }
+            Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok); Ok((v, ver)) }
             Kind::Attr { show: None, .. } => Err(EIO),
             Kind::Bin(b) => Ok((b.to_vec(), ver)),
             Kind::Dir(_) => Err(EISDIR),
@@ -437,7 +452,7 @@ impl FsType for SynthType {
 
 impl SuperOps for Synth {
     fn info(&self) -> FsInfo {
-        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE), wpolicy: WritePolicy::Through,
+        FsInfo { magic: self.magic.load(core::sync::atomic::Ordering::Relaxed), name: self.name, features: FsFeatures(FsFeatures::NO_CACHE | FsFeatures::HANDLE_READ), wpolicy: WritePolicy::Through,
             blksize: 4096, max_file: 1 << 31, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(ROOT) }
@@ -528,6 +543,10 @@ impl InodeOps for Synth {
         }
         Ok(())
     }
+    fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> {
+        let g = { let st = self.st.lock(); st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone() };
+        match g { Some(g) => g(a, cx).map(|_| ()), None => Ok(()) }
+    }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         self.revalidate(ino.0)?;
         let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
@@ -541,8 +560,11 @@ impl InodeOps for Synth {
 }
 
 impl FileOps for Synth {
-    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
         self.revalidate(ino.0)?;
+        // The gate runs outside the lock; its token lives in the handle.
+        let gate = { let st = self.st.lock(); st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.gate.clone() };
+        let tok = match gate { Some(g) => g(Access::Open(flags), cx)?, None => 0 };
         let mut st = self.st.lock();
         let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
         if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
@@ -552,10 +574,12 @@ impl FileOps for Synth {
             if !wr && show.is_none() { return Err(EACCES); }
         } else if let Kind::AttrCx { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
+        } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
+            if wr && store.is_none() { return Err(EACCES); }
         } else if wr { return Err(EACCES); }
         let seen = n.ver;
         let fh = st.next_fh; st.next_fh += 1;
-        st.handles.insert(fh, Handle { snap: Arc::new(Vec::new()), have: false, seen, wr });
+        st.handles.insert(fh, Handle { snap: Arc::new(Vec::new()), have: false, seen, wr, tok });
         Ok((Fh(fh), OpenFlags(OpenFlags::DIRECT_IO)))
     }
     fn release(&self, _ino: Ino, fh: Fh) { self.st.lock().handles.remove(&fh.0); }
@@ -572,13 +596,14 @@ impl FileOps for Synth {
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
+        let mut tok = 0u64;
         let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
-            Some(h) => if off == 0 || !h.have { None } else { Some(h.snap.clone()) },
+            Some(h) => { tok = h.tok; if off == 0 || !h.have { None } else { Some(h.snap.clone()) } },
             None => { drop(st); return self.read_user(ino, off, dst, len) } } };
         let snap = match cached {
             Some(s) => s,
             None => {
-                let (snap, ver) = self.snapshot(ino.0, cx)?;
+                let (snap, ver) = self.snapshot(ino.0, cx, tok)?;
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
                 let h = st.handles.get_mut(&fh.0).ok_or(EBADF)?;
@@ -590,23 +615,29 @@ impl FileOps for Synth {
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.revalidate(ino.0)?;
+        // No handle, no gate token: a gated node is never read this way (page faults, exec); procfs files are not mappable.
+        if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.spec.gate.is_some()) { return Err(EACCES); }
         let cx = self.caller_cx();
-        let (snap, _) = self.snapshot(ino.0, &cx)?;
+        let (snap, _) = self.snapshot(ino.0, &cx, 0)?;
         self.read_window(&snap, off, dst, len)
     }
     fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
         self.read_file(ino, fh, off, dst.as_mut_ptr(), dst.len(), &Cx::root())
     }
     fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
-        let store = {
+        let (store, tstore, tok) = {
             let st = self.st.lock();
-            match st.handles.get(&fh.0) { Some(h) if h.wr => {} _ => return Err(EBADF) }
-            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => s.clone(), _ => return Err(EACCES) }
+            let tok = match st.handles.get(&fh.0) { Some(h) if h.wr => h.tok, _ => return Err(EBADF) };
+            match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind {
+                Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => (Some(s.clone()), None, tok),
+                Kind::AttrTok { store: Some(s), .. } => (None, Some(s.clone()), tok),
+                _ => return Err(EACCES),
+            }
         };
         let len = len.min(4096);
         let mut buf = alloc::vec![0u8; len];
         if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
-        let r = store(&buf, cx)?;
+        let r = match (store, tstore) { (Some(f), _) => f(&buf, cx)?, (_, Some(f)) => f(&buf, cx, tok)?, _ => return Err(EACCES) };
         self.notify(ino.0);
         Ok(r)
     }

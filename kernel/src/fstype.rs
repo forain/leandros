@@ -206,7 +206,7 @@ static SERVE_FAST_REMOTE: ServeFast = ServeFast { map: true, remote: true };
 impl fscore::fast::FastFs for ServeFast {
     fn pread(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> Option<isize> {
         if self.remote { return Some(Self::remote_pread(port, file_id, dst, len, pos, pid)); }
-        Some(Self::read_fid(port, file_id, dst, len, pos))
+        Some(Self::read_fid(port, file_id, dst, len, pos, pid))
     }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
         match fscore::serve::get(port)?.file(file_id) { Some((ino, false)) => Some(ino), _ => None }
@@ -216,7 +216,7 @@ impl fscore::fast::FastFs for ServeFast {
     }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         if self.remote { return Self::remote_pread(port, file_id, dst, len, pos, sched::current_pid() as u32); }
-        Self::read_fid(port, file_id, dst, len, pos)
+        Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
     }
     fn can_map(&self) -> bool { self.map }
     fn can_exec(&self) -> bool { self.map && !self.remote }
@@ -272,11 +272,15 @@ impl ServeFast {
         match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
 
-    fn read_fid(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
+    fn read_fid(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file(file_id) {
             Some((_, true)) => -21, // EISDIR
-            Some((ino, false)) => sv.read_fid(file_id, ino, pos, dst, len),
+            Some((ino, false)) => {
+                // Handle reads (synth trees) see the reader; every other filesystem ignores the context.
+                let cx = if sv.info.features.has(fscore::FsFeatures::HANDLE_READ) { Self::remote_cx(pid) } else { fscore::Cx::default() };
+                sv.read_fid(file_id, ino, pos, dst, len, &cx)
+            }
             None => -9, // EBADF
         }
     }

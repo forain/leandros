@@ -477,7 +477,7 @@ impl Serve {
 
     /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
     /// `None`: the case needs the general walk (nothing observable happened except cache fills).
-    fn walk_fast(&self, host: &dyn Host, rel: &[u8], c: &xattr::Cred, cx: &Cx) -> Option<Result<Node, Wr>> {
+    fn walk_fast(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx) -> Option<Result<Node, Wr>> {
         if rel.len() > 1 && rel.last() == Some(&b'/') { return None; }
         if host.jailed() { return None; }
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
@@ -490,8 +490,21 @@ impl Serve {
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
             if !self.mayf(c, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
             if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
-            let node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
-            if node.v.attr.kind() == S_IFLNK { return None; }
+            // A gated directory is searched through the general walk (it asks the filesystem's gate).
+            if cur.v.attr.attributes & ATTR_GATED != 0 { return None; }
+            let mut node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
+            // anything else (a path, `..`, a gated link, strict links) takes the general walk.
+            let mut hops = 0;
+            while node.v.attr.kind() == S_IFLNK {
+                if next.is_none() && !follow { return Some(Ok(node)); }
+                if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
+                let mut t = Vec::new();
+                if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
+                if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
+                node = match self.lookup_child(host, cur.ino, &t, cx) { Ok(n) => n, Err(_) => return None };
+                hops += 1;
+            }
             if next.is_none() { return Some(Ok(node)); }
             if !node.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
             cur = node;
@@ -503,7 +516,7 @@ impl Serve {
     pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         if chain.is_none() && canon.is_none() {
-            if let Some(r) = self.walk_fast(host, rel, c, cx) { return r; }
+            if let Some(r) = self.walk_fast(host, rel, follow, c, cx) { return r; }
         }
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
@@ -553,9 +566,11 @@ impl Serve {
             if !dir.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
             if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
+            if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
                 if host.strict_links() { return Err(Wr::E(Errno(4100))); }
+                if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
                 links += 1;
                 if links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
@@ -673,7 +688,13 @@ impl Serve {
     }
     /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
     /// normalises aarch64) gets the direct-I/O alignment rule (EINVAL, `crate::dio`).
-    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+    pub fn read_fid(&self, fid: u64, ino: u64, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> isize {
+        // A HANDLE_READ filesystem (synth trees) reads through the open handle: what `open` decided (a gate token) and its
+        // snapshot reach every read of the descriptor.
+        if self.info.features.has(FsFeatures::HANDLE_READ) {
+            let fh = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map(|f| f.fh);
+            if let Some(fh) = fh { return match self.fs.read_file(Ino(ino), fh, off, dst, len, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize }; }
+        }
         let direct = self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
         if direct && (dst as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
         self.read_at(ino, off, dst, len)
@@ -797,6 +818,7 @@ impl Serve {
                 match self.walk(host, rel(prefix, full), full, false, &c, &cx) {
                     Ok(n) => {
                         if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
+                        if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
                         let mut t = Vec::new();
                         if let Err(e) = self.fs.readlink(Ino(n.ino), &mut t) { return er(e); }
                         let k = t.len().min(a(2) as usize);

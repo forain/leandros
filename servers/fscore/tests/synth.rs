@@ -138,3 +138,32 @@ fn remove_static_and_chmod() {
     s.remove_path("d").unwrap();
     assert!(matches!(s.getattr(Ino(f)), Err(e) if e == ESTALE));
 }
+
+#[test]
+fn gate_runs_once_per_open_and_token_reaches_reads() {
+    let s = Synth::new("proc");
+    let calls = Arc::new(AtomicU64::new(0));
+    let c2 = calls.clone();
+    // Allowed only for pid 7; the token names the opener.
+    let g: Gate = Arc::new(move |a, cx| { c2.fetch_add(1, Ordering::SeqCst); if cx.pid == 7 { let _ = a; Ok(1000 + cx.pid as u64) } else { Err(EACCES) } });
+    let show: ShowTok = Arc::new(|o, _cx, tok| o.extend_from_slice(format!("tok={tok}\n").as_bytes()));
+    let ino = s.add(ROOT, b"environ", Spec::attr_tok(show).gated(g)).unwrap();
+    let mut cx = Cx::root(); cx.pid = 7;
+    let (fh, _) = s.open(Ino(ino), 0, &cx).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The reader is another process (an fd passed over a socket): the open-time decision still holds.
+    let mut other = Cx::root(); other.pid = 9;
+    for off in [0u64, 3, 0, 5] {
+        let mut b = [0u8; 4];
+        let n = s.read_file(Ino(ino), fh, off, b.as_mut_ptr(), 4, &other).unwrap();
+        assert!(n > 0);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "reads never re-run the gate");
+    let mut b = [0u8; 16];
+    let n = s.read_file(Ino(ino), fh, 0, b.as_mut_ptr(), 16, &other).unwrap();
+    assert_eq!(&b[..n], b"tok=1007\n");
+    assert!(matches!(s.open(Ino(ino), 0, &other), Err(e) if e == EACCES));
+    // A read without a handle (page fault, exec) is refused on a gated node.
+    assert!(matches!(s.read_user(Ino(ino), 0, b.as_mut_ptr(), 16), Err(e) if e == EACCES));
+    assert_eq!(s.getattr(Ino(ino)).unwrap().attributes & ATTR_GATED, ATTR_GATED);
+}
