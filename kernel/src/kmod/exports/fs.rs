@@ -1,0 +1,188 @@
+//! File-system class (lane kfsabi): `kapi_fs_register` wraps a module's type table in a `ModType`
+//! (an `fscore::FsType`) and puts it in the kernel's type registry; `kapi_blk_raw_read` /
+//! `kapi_blk_info` / `kapi_free_bytes` are the module's view of the block layer and memory.
+//!
+//! Gate rule (orch/designs/fskmod-plan.md): type-level entries (`get_tree`) run under the Upper gate
+//! of the module generation; the operations of a live superblock (`kmod_fs::ModFs`) do not. A
+//! superblock counts in `ModType::live` until after its `kill_sb`, and unload refuses while it is
+//! non-zero (`busy_reason`), so module code stays reachable only while the module cannot go away.
+//! A module never installs a `FastFs`: the generic serve-mount does.
+use super::*;
+use alloc::vec::Vec;
+use fscore::{Fs, FsContext, FsParam, FsParamKind, FsType, FsTypeFlags, R};
+use kmod_fs::abi::*;
+use kmod_fs::{adapter::ModFs, KBlkInfo};
+
+struct ModType {
+    name: &'static str,
+    flags: u32,
+    params: &'static [FsParam],
+    tops: KFsTypeOps,
+    tctx: usize,
+    gate: Arc<crate::kmod::gate::Gate>,
+    /// Superblocks (until after their `kill_sb`) plus mounts in progress.
+    live: Arc<AtomicU32>,
+}
+
+// `tops` holds module fn pointers (called only under the gate); its `params` pointer is nulled at register.
+unsafe impl Send for ModType {}
+unsafe impl Sync for ModType {}
+
+/// Held by every `ModFs`: the module may unload only when no pin is left.
+struct Pin(Arc<AtomicU32>);
+impl Drop for Pin { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+
+impl FsType for ModType {
+    fn name(&self) -> &'static str { self.name }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(self.flags) }
+    fn params(&self) -> &'static [FsParam] { self.params }
+    fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
+        use fscore::*;
+        self.live.fetch_add(1, Ordering::AcqRel);
+        let pin = Pin(self.live.clone()); // released on every early return below
+        let kv: Vec<KFsKv> = ctx.params.iter().map(|(k, v)| KFsKv {
+            key: k.as_ptr(), klen: k.len(),
+            val: v.as_ref().map_or(core::ptr::null(), |s| s.as_ptr()), vlen: v.as_ref().map_or(0, |s| s.len()),
+            has_val: v.is_some() as u32, _pad: 0,
+        }).collect();
+        let src = ctx.source.as_deref();
+        let kc = KFsCtx {
+            size: core::mem::size_of::<KFsCtx>() as u32,
+            rdonly: ctx.rdonly as u32,
+            ro_req: match ctx.ro_req { Some(true) => 1, Some(false) => 0, None => -1 },
+            _pad: 0,
+            dev: ctx.dev.map_or(-1, |d| d as i64),
+            source: src.map_or(core::ptr::null(), |s| s.as_ptr()), source_len: src.map_or(0, |s| s.len()),
+            params: kv.as_ptr(), nparams: kv.len(), log_ctx: 0, log: None,
+        };
+        let mut out = KSb { ops: core::ptr::null(), sb: 0 };
+        let f = self.tops.get_tree;
+        // Closed gate: the module is going away (or gone). Count raised inside the gated activation.
+        let r = match self.gate.call(crate::kmod::gate::Class::Upper, || f(self.tctx, &kc, &mut out)) {
+            Some(r) => r,
+            None => return Err(ENODEV),
+        };
+        if r != 0 { return Err(Errno(if r < 0 && r > -4096 { (-r) as i32 } else { EIO.0 })); }
+        let fs = ModFs::new(self.name, out, Some(Box::new(pin)))?;
+        Ok(Arc::new(fs))
+    }
+}
+
+struct Entry_ { handle: i64, owner: KmodId, name: &'static str, live: Arc<AtomicU32> }
+static TYPES: spin::Mutex<Vec<Entry_>> = spin::Mutex::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static NAMES: spin::Mutex<Vec<&'static str>> = spin::Mutex::new(Vec::new());
+
+/// A kernel-owned copy of `s`, interned once per name (a module type never points into module memory).
+fn intern(s: &str) -> &'static str {
+    let mut g = NAMES.lock();
+    if let Some(x) = g.iter().find(|x| **x == s) { return x; }
+    let l: &'static str = Box::leak(String::from(s).into_boxed_str());
+    g.push(l);
+    l
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 15 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Register a file-system type. Returns a handle (> 0) or -errno.
+#[no_mangle]
+pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: usize) -> i64 {
+    if ops.is_null() || (unsafe { (*ops).size } as usize) < core::mem::size_of::<KFsTypeOps>() { return -22; }
+    let mut t = unsafe { *ops };
+    let nb = &t.name[..t.name.iter().position(|&c| c == 0).unwrap_or(t.name.len())];
+    let Ok(name) = core::str::from_utf8(nb) else { return -22 };
+    if !valid_name(name) { return -22; }
+    let owner = crate::kmod::gate::owner(owner);
+    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    let name = intern(name);
+    let mut params: Vec<FsParam> = Vec::new();
+    if !t.params.is_null() {
+        for p in unsafe { core::slice::from_raw_parts(t.params, t.nparams.min(64)) } {
+            let pn = &p.name[..p.name.iter().position(|&c| c == 0).unwrap_or(p.name.len())];
+            let Ok(pn) = core::str::from_utf8(pn) else { return -22 };
+            let kind = match p.kind {
+                KFSP_FLAG => FsParamKind::Flag, KFSP_U64 => FsParamKind::U64, KFSP_SIZE => FsParamKind::Size, KFSP_MODE => FsParamKind::Mode,
+                KFSP_UID => FsParamKind::Uid, KFSP_GID => FsParamKind::Gid, KFSP_STR => FsParamKind::Str, KFSP_PATH => FsParamKind::Path,
+                KFSP_FD => FsParamKind::Fd, _ => return -22,
+            };
+            params.push(FsParam { name: intern(pn), kind });
+        }
+    }
+    t.params = core::ptr::null();
+    let params: &'static [FsParam] = Box::leak(params.into_boxed_slice());
+    let live = Arc::new(AtomicU32::new(0));
+    let flags = t.flags;
+    let mt = Arc::new(ModType { name, flags, params, tops: t, tctx, gate, live: live.clone() });
+    let entry: &'static fscore::mountapi::TypeEntry = Box::leak(Box::new(fscore::mountapi::TypeEntry { name, flags: flags & 0xff, params }));
+    let def = crate::fstype::FsTypeDef {
+        name,
+        flags: if flags & KFST_REQUIRES_DEV != 0 { 0 } else { crate::fstype::NODEV },
+        entry,
+        mount: Some(crate::syscall::mount_module),
+        umount: Some(crate::fstype::umount_serve),
+        remount: None, reconf: None,
+        module: Some(mt),
+    };
+    if let Err(e) = crate::fstype::register(def) { return e as i64; }
+    let handle = NEXT.fetch_add(1, Ordering::Relaxed) as i64;
+    TYPES.lock().push(Entry_ { handle, owner, name, live });
+    crate::kmod::registry::note_registration(owner, RegKind::FSTYPE, handle as u64);
+    crate::kmod::log(&alloc::format!("[kmod] fs type {} registered (handle {}) owner {}\n", name, handle, owner.0));
+    handle
+}
+
+fn busy(e: &Entry_) -> bool { e.live.load(Ordering::Acquire) != 0 || crate::fstype::is_pinned(e.name) }
+
+/// Unregister a type: -16 (EBUSY) while a superblock, mount or lookup of it is live.
+#[no_mangle]
+pub extern "C" fn kapi_fs_unregister(handle: i64) -> i32 {
+    let (name, owner) = {
+        let g = TYPES.lock();
+        let Some(e) = g.iter().find(|e| e.handle == handle) else { return -2 };
+        if busy(e) { return -16; }
+        (e.name, e.owner)
+    };
+    // The registry refuses (EBUSY) too when a lookup pinned the type since the check above.
+    if let Err(e) = crate::fstype::unregister(name) { return e as i32; }
+    TYPES.lock().retain(|e| e.handle != handle);
+    crate::kmod::registry::drop_registration(owner, RegKind::FSTYPE, handle as u64);
+    0
+}
+
+/// Unload-time answer for `busy_reason`: some type of `owner` still has a superblock, mount or lookup.
+pub fn fs_busy(owner: KmodId, handle: u64) -> bool {
+    let _ = owner;
+    TYPES.lock().iter().find(|e| e.handle == handle as i64).map_or(false, busy)
+}
+
+/// Failed init / forced release: take the type back (always possible once nothing is live).
+pub fn fs_release(handle: u64) -> bool {
+    let name = match TYPES.lock().iter().find(|e| e.handle == handle as i64) { Some(e) => e.name, None => return true };
+    if crate::fstype::unregister(name).is_ok() {
+        TYPES.lock().retain(|e| e.handle != handle as i64);
+        true
+    } else { false }
+}
+
+/// Read `len` bytes at byte offset `off` of block device `dev` (a registry index; sector aligned).
+#[no_mangle]
+pub extern "C" fn kapi_blk_raw_read(dev: u64, off: u64, buf: *mut u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 { return -22; }
+    if dev as usize >= drivers::blkdev::device_count() { return -6; }
+    let b = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    if drivers::blkdev::raw_read(dev as usize, off, b) { 0 } else { -5 }
+}
+
+#[no_mangle]
+pub extern "C" fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32 {
+    if out.is_null() { return -22; }
+    let Some(d) = drivers::blkdev::describe(dev as usize) else { return -6 };
+    unsafe { *out = KBlkInfo { sector_size: d.sector_size, read_only: d.read_only as u32, removable: d.removable as u32, _pad: 0, bytes: d.bytes }; }
+    0
+}
+
+/// Free physical memory in bytes.
+#[no_mangle]
+pub extern "C" fn kapi_free_bytes() -> u64 { (mm::buddy::free_pages() as u64).saturating_mul(4096) }

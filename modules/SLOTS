@@ -29,4 +29,7 @@ kmbad_reload 313 1
 kmbad_thread 314 1
 kmbad_freectx 315 1
 kmbad_leak 316 1
+hellofs 317 1
+xfs 448 8
+fuse 456 4
 nvidia 384 64

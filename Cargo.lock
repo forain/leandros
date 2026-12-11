@@ -203,9 +203,12 @@ version = "0.1.0"
 dependencies = [
  "fscore",
  "ipc",
+ "kmod-fs",
+ "kmod-rt",
  "sched",
  "spin",
  "vfs-server",
+ "xattr",
 ]
 
 [[package]]
@@ -262,6 +265,7 @@ dependencies = [
  "ipc",
  "kmod-abi",
  "kmod-elf",
+ "kmod-fs",
  "kvm",
  "leandros-lib",
  "limine",
@@ -270,7 +274,9 @@ dependencies = [
  "mm",
  "net-server",
  "nvidia-rm",
+ "overlay-server",
  "pipewire-server",
+ "procfs-server",
  "sched",
  "spin",
  "sysfs-server",
@@ -359,6 +365,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-fs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-abi",
+ "spin",
+ "xattr",
+]
+
+[[package]]
+name = "kmod-fuse"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "fuse-server",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
+]
+
+[[package]]
 name = "kmod-gpu"
 version = "0.1.0"
 dependencies = [
@@ -394,6 +421,17 @@ version = "0.1.0"
 dependencies = [
  "kmod-rt",
  "spin",
+]
+
+[[package]]
+name = "kmod-hellofs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
+ "xattr",
 ]
 
 [[package]]
@@ -640,6 +678,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmod-xfs"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "spin",
+ "xfs-server",
+]
+
+[[package]]
 name = "kvm"
 version = "0.1.0"
 
@@ -746,6 +795,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "overlay-server"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "spin",
+]
+
+[[package]]
 name = "pipewire-server"
 version = "0.1.0"
 dependencies = [
@@ -787,6 +844,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "procfs-server"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "ipc",
+ "sched",
+ "spin",
+ "vfs-server",
 ]
 
 [[package]]
@@ -962,9 +1030,9 @@ version = "0.1.0"
 dependencies = [
  "drivers",
  "fscore",
- "ipc",
+ "kmod-fs",
+ "kmod-rt",
  "mm",
- "sched",
  "spin",
  "vfs-server",
  "xattr",

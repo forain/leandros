@@ -34,6 +34,11 @@ fn cpu() -> usize { (unsafe { crate::cpu_id() }).min(MAX_CPUS - 1) }
 pub fn account(acquired: bool) {
     let c = &HELD[cpu()];
     if acquired {
+        // x86_64: one `add [mem], 1` without LOCK: the line is this CPU's own and an interrupt cannot
+        // split a single instruction (a `lock inc` was ~20 cycles on each of ~10 acquires per stat).
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("add dword ptr [{p}], 1", p = in(reg) c.0.as_ptr(), options(nostack)); }
+        #[cfg(not(target_arch = "x86_64"))]
         c.fetch_add(1, Ordering::Relaxed);
     } else {
         // A guard taken before the hook was installed drops after it: the

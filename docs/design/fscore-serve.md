@@ -30,8 +30,7 @@ lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-m
   `fscore::acl` SGI codec) and a (parent, name) hint used to rebuild a path for a handle.
 * Handles: `name_to_handle_at` = (ino, di_gen); `open_by_handle_at` = `Serve::ino_path` (iget with
   generation check, hint chain verified by a walk, else a bounded tree scan); ESTALE otherwise.
-* Knobs: kernel command line `fscore.fs=<list>` (xfs on unless a list without `xfs`/`all` is given;
-  `fscore.fs=none`), mount option `fscore=0|1` per mount.
+* Knobs: kernel command line `fscore.fs=<list>` (xfs on unless the list has `none` or `-xfs`; other names such as `f2fs` never turn xfs off), mount option `fscore=0|1` per mount.
 * Tests: `userland/walktest` (error-order matrix, symlinks, ACL gates, handles, stat/open timing),
   fixture image `tests/xfs/walkimg.sh` (xw), driven by `.claude/skills/run-leandros/xfsrotest.py` on xfs
   and on the f2fs root.
@@ -40,7 +39,7 @@ lanes 18/11 and answer through the same `Serve` later (`Fs::legacy` is the per-m
 
 `servers/fuse` serves mounts through `Serve` over `FuseFs` (`servers/fuse/src/fs.rs`), a FUSE connection
 implementing the fscore traits. The old path walker (`ops.rs::run`) stays selectable: kernel command line
-`fscore.fs=<list>` (FUSE on unless a list without `fuse`/`all` is given, `fscore.fs=none` = legacy) and the
+`fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
 mount option `fscore=0|1` per mount.
 
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
@@ -140,14 +139,14 @@ mount option `fscore=0|1` per mount.
   inside `[off, size]`.
 * **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
   (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
-* **mmap / exec**: unchanged and still eager: a FUSE mapping or exec image is read into private frames through `read`
-  (`FuseFast::can_map` = false, a page fault cannot wait for a daemon). `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR
-  descriptor (EACCES otherwise) and is a private copy that never reaches the daemon; exec needs an x bit and respects
-  `MS_NOEXEC` (host namespace FUSE mounts now record it: `vfs::set_mount_noexec`). Demand-paged and shared-writable
-  FUSE mappings need a kernel fault path that may sleep, plus `page_mkwrite` and an msync/munmap writeback, and are open.
+* **mmap / exec**: file mappings are demand-paged page-cache frames with a per-mapping open handle (lane fusemmap, see
+  fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
+  daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
+  otherwise); DIRECT_IO files are ENODEV shared. An executable image is still read eagerly (`can_exec` false); exec needs an x
+  bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
 * **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
   for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
-  treats mounted files as always ready); a background writeback thread; mmap shared writeback; `STORE` does not extend the size.
+  treats mounted files as always ready); `STORE` does not extend the size.
 * **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
   noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
   `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,

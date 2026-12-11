@@ -105,6 +105,12 @@ impl RegKind {
     pub const GPUHOOK: RegKind = RegKind(22);
     /// A GPU bring-up thread is running (`kapi_nv_bringup`, handle 1): `rmmod` is refused with EBUSY meanwhile.
     pub const BRINGUP: RegKind = RegKind(23);
+    /// A file-system type (`kapi_fs_register`); the handle is the type's id. Busy while a superblock, mount or lookup of it is live.
+    pub const FSTYPE: RegKind = RegKind(24);
+    /// A claimed block device (reserved for the claim/fence group of a writable file-system module).
+    pub const BDEV: RegKind = RegKind(25);
+    /// A character device (`kapi_chrdev_register`); the handle is the device's id. Busy while a file description of it is open.
+    pub const CHRDEV: RegKind = RegKind(26);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).
@@ -376,6 +382,12 @@ pub const BUS_OF: u16 = 3;
 pub const BUS_ACPI: u16 = 4;
 /// SDIO function-1 CIS manfid (a=vendor, b=device, 0xffff = any). Added by W2-2.
 pub const BUS_SDIO: u16 = 5;
+/// File-system type name (alias rows only; lane fsautoload). No id-table rows: the alias comes from `.kmod.alias`.
+pub const BUS_FS: u16 = 6;
+/// Character device (major in `a`, minor in `b`; alias rows only).
+pub const BUS_CHAR: u16 = 7;
+/// `devnode <name> <major> <minor> <mode> <module>` rows: static /dev nodes made at boot (Linux modules.devname).
+pub const BUS_DEVNODE: u16 = 8;
 
 pub mod alias;
 pub mod blk;

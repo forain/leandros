@@ -162,6 +162,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     // mount -o remount[,ro|,rw] <target> (MS_REMOUNT).
     const MS_REMOUNT: usize = 32;
     let mut flags = 0usize;
+    // Other -o words (`fd=3`, a module's own options) go to mount(2) as the data string, comma separated.
+    let mut data = [0u8; 256];
+    let mut dlen = 0usize;
     let mut fstype: *const u8 = b"f2fs\0".as_ptr();
     let mut pos: [*const u8; 2] = [core::ptr::null(); 2];
     let mut npos = 0usize;
@@ -181,7 +184,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 if w == b"ro" { flags |= MS_RDONLY; }
                 else if w == b"rw" { flags &= !MS_RDONLY; }
                 else if w == b"remount" { flags |= MS_REMOUNT; }
-                else { err(b"mount: only -o ro / rw / remount are supported\n"); return 2; }
+                else {
+                    if n == 0 || dlen + n + 2 > data.len() { err(b"mount: bad or too long -o option\n"); return 2; }
+                    if dlen != 0 { data[dlen] = b','; dlen += 1; }
+                    data[dlen..dlen + n].copy_from_slice(w);
+                    dlen += n;
+                }
                 if unsafe { *o.add(n) } == 0 { break; }
                 o = unsafe { o.add(n + 1) };
             }
@@ -198,7 +206,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         i += 1;
     }
     if flags & MS_REMOUNT != 0 && npos == 1 {
-        let r = mount(b"none\0".as_ptr(), pos[0], fstype, flags, core::ptr::null());
+        let r = mount(b"none\0".as_ptr(), pos[0], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
         if r < 0 {
             err_errno(b"mount: remount failed");
             return 1;
@@ -210,7 +218,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         return 2;
     }
 
-    let r = mount(pos[0], pos[1], fstype, flags, core::ptr::null());
+    let r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
     if r < 0 {
         err_errno(b"mount: failed");
         return 1;

@@ -270,10 +270,15 @@ fn quota_owner_ok(owner: NsId, class: u8) -> bool {
 /// a uid_map that covers kuid 0 (verify_root_map, self-write branch).
 static PARENT_SETFCAP: [core::sync::atomic::AtomicBool; NS_MAX] = [const { core::sync::atomic::AtomicBool::new(false) }; NS_MAX];
 
+/// Sticky: set when the first non-initial user namespace is requested, never cleared (lets
+/// `userns_of` skip the run-queue hold while every task is in the initial one).
+static ANY_USERNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Create a user namespace owned by (`euid`, `egid`) as a child of `parent`.
 /// The returned reference is the caller's; clone it for each holder.
 /// Errors are negative errnos: EUSERS (87) too deep, ENOSPC (28) table full.
 pub fn new_userns(parent: NsId, euid: u32, egid: u32, parent_could_setfcap: bool) -> Result<NsRef, isize> {
+    ANY_USERNS.store(true, Release);
     // Linux create_user_ns: the creator's euid and egid must be mapped in its
     // own (current) namespace, else EPERM (rule 8).
     if from_k(0, parent, euid).is_none() || from_k(1, parent, egid).is_none() { return Err(-1); }
@@ -357,11 +362,16 @@ pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
 pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     let pid = crate::current_pid();
     let mut rq = crate::RUN_QUEUE.lock();
-    match rq.find_pid_mut(pid) { Some(t) => Ok(core::mem::replace(&mut t.mntns, n)), None => Err(-3) }
+    match rq.find_pid_mut(pid) {
+        Some(t) => { let o = core::mem::replace(&mut t.mntns, n); crate::fsctx::publish(t); Ok(o) }
+        None => Err(-3),
+    }
 }
 
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
+    if !mnt_active() { return 0; } // a task holds a reference on its namespace: none live, none used
+    if crate::fsctx::is_current(pid) { if let Some(m) = crate::fsctx::with_current(|d| d.mntns) { return m; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.mntns.id()).unwrap_or(0)
 }
 
@@ -412,11 +422,15 @@ pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
 }
 
 /// Network namespace of `pid` (0 = initial, also when `pid` is unknown).
+#[track_caller]
 pub fn netns_of(pid: u32) -> NsId {
+    if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.netns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.netns.id()).unwrap_or(0)
 }
 /// IPC namespace of `pid`.
+#[track_caller]
 pub fn ipcns_of(pid: u32) -> NsId {
+    if crate::fsctx::is_current(pid) { if let Some(n) = crate::fsctx::with_current(|d| d.ipcns) { return n; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.ipcns.id()).unwrap_or(0)
 }
 
@@ -430,10 +444,14 @@ pub fn unshare_flat(net: bool, ipc: bool) -> isize {
     let (o1, o2) = {
         let mut rq = crate::RUN_QUEUE.lock();
         match rq.find_pid_mut(pid) {
-            Some(t) => (
-                nn.map(|n| core::mem::replace(&mut t.netns, n)),
-                ni.map(|n| core::mem::replace(&mut t.ipcns, n)),
-            ),
+            Some(t) => {
+                let r = (
+                    nn.map(|n| core::mem::replace(&mut t.netns, n)),
+                    ni.map(|n| core::mem::replace(&mut t.ipcns, n)),
+                );
+                crate::fsctx::publish(t);
+                r
+            }
             None => return -3,
         }
     };
@@ -532,6 +550,9 @@ pub fn live_count() -> usize { (1..NS_MAX).filter(|&i| { let r = REFS[i].load(Re
 pub fn current_userns() -> NsId { userns_of(crate::current_pid()) }
 /// User namespace of `pid` (0 when it does not exist).
 pub fn userns_of(pid: u32) -> NsId {
+    // No user namespace besides the initial one was ever created: every task is in it (no hold).
+    if !ANY_USERNS.load(Relaxed) { return 0; }
+    if crate::fsctx::is_current(pid) { if let Some(u) = crate::fsctx::with_current(|d| d.cred.userns) { return u; } }
     crate::RUN_QUEUE.lock().find_pid(pid).map(|t| t.userns.id()).unwrap_or(0)
 }
 
@@ -554,7 +575,9 @@ pub fn unshare_user() -> isize {
         match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.caps = crate::caps::userns_root_caps(t.caps[3]);
-                core::mem::replace(&mut t.userns, new)
+                let o = core::mem::replace(&mut t.userns, new);
+                crate::fsctx::publish(t);
+                o
             }
             None => return -3,
         }
@@ -1120,6 +1143,7 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
                 _ => old.push(core::mem::replace(&mut t.ipcns, n)),
             }
         }
+        crate::fsctx::publish(t);
     }
     drop(old);
     0

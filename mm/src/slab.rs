@@ -196,19 +196,44 @@ fn pages_to_order(pages: usize) -> Option<usize> {
 use core::sync::atomic::{AtomicUsize, AtomicIsize, Ordering};
 const SMALL_BUCKETS: usize = 4096 / 8 + 1;
 const LARGE_BUCKETS: usize = 1025;
-static LIVE_BY_SIZE: [AtomicIsize; SMALL_BUCKETS] = [const { AtomicIsize::new(0) }; SMALL_BUCKETS];
+/// Per-CPU live-object counters (a global counter was one shared line written by every alloc and free
+/// on every CPU). `account` bumps the calling CPU's copy; the census sums them (a CPU's copy can go
+/// negative: it freed what another CPU allocated).
+#[repr(align(128))]
+struct Acct {
+    by_size: [AtomicIsize; SMALL_BUCKETS],
+    class_live: [AtomicIsize; NUM_CLASSES],
+}
+const ACCT_CPUS: usize = 64;
+static ACCT: [Acct; ACCT_CPUS] = [const { Acct {
+    by_size: [const { AtomicIsize::new(0) }; SMALL_BUCKETS],
+    class_live: [const { AtomicIsize::new(0) }; NUM_CLASSES],
+} }; ACCT_CPUS];
 static LIVE_BY_PAGES: [AtomicIsize; LARGE_BUCKETS] = [const { AtomicIsize::new(0) }; LARGE_BUCKETS];
 static CLASS_PAGES: [AtomicUsize; NUM_CLASSES] = [const { AtomicUsize::new(0) }; NUM_CLASSES];
-static CLASS_LIVE: [AtomicIsize; NUM_CLASSES] = [const { AtomicIsize::new(0) }; NUM_CLASSES];
 static RECLAIMED_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 /// Empty slab pages given back to the buddy allocator since boot.
 pub fn reclaimed_pages() -> usize { RECLAIMED_PAGES.load(Ordering::Relaxed) }
 
+#[inline]
+fn acct_cpu() -> usize {
+    if !MAG_READY.load(Ordering::Relaxed) { return 0; }
+    let c = unsafe { arch_cpu_id() };
+    if c < ACCT_CPUS { c } else { 0 }
+}
+
 fn account(size: usize, delta: isize) {
     if size <= 4096 {
-        LIVE_BY_SIZE[(size + 7) / 8].fetch_add(delta, Ordering::Relaxed);
-        if let Some(i) = size_class_idx(size) { CLASS_LIVE[i].fetch_add(delta, Ordering::Relaxed); }
+        let a = &ACCT[acct_cpu()];
+        // Plain load + store, not an RMW: the cell is this CPU's own (an interrupt allocating between the
+        // two would lose one count of a diagnostic census, never corrupt anything).
+        let c = &a.by_size[(size + 7) / 8];
+        c.store(c.load(Ordering::Relaxed).wrapping_add(delta), Ordering::Relaxed);
+        if let Some(i) = size_class_idx(size) {
+            let c = &a.class_live[i];
+            c.store(c.load(Ordering::Relaxed).wrapping_add(delta), Ordering::Relaxed);
+        }
     } else {
         let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
         LIVE_BY_PAGES[pages.min(LARGE_BUCKETS - 1)].fetch_add(delta, Ordering::Relaxed);
@@ -218,7 +243,8 @@ fn account(size: usize, delta: isize) {
 /// `emit(class_size, pages_owned, live_objects)` per size class.
 pub fn class_census(emit: &mut dyn FnMut(usize, usize, isize)) {
     for i in 0..NUM_CLASSES {
-        emit(SIZE_CLASSES[i], CLASS_PAGES[i].load(Ordering::Relaxed), CLASS_LIVE[i].load(Ordering::Relaxed));
+        let live: isize = ACCT.iter().map(|a| a.class_live[i].load(Ordering::Relaxed)).sum();
+        emit(SIZE_CLASSES[i], CLASS_PAGES[i].load(Ordering::Relaxed), live);
     }
 }
 
@@ -227,12 +253,114 @@ pub fn class_census(emit: &mut dyn FnMut(usize, usize, isize)) {
 /// is "1024 pages or more").
 pub fn size_census(emit: &mut dyn FnMut(usize, isize)) {
     for i in 1..SMALL_BUCKETS {
-        let n = LIVE_BY_SIZE[i].load(Ordering::Relaxed);
+        let n: isize = ACCT.iter().map(|a| a.by_size[i].load(Ordering::Relaxed)).sum();
         if n != 0 { emit(i * 8, n); }
     }
     for p in 1..LARGE_BUCKETS {
         let n = LIVE_BY_PAGES[p].load(Ordering::Relaxed);
         if n != 0 { emit(p * PAGE_SIZE, n); }
+    }
+}
+
+// ── Per-CPU magazines ─────────────────────────────────────────────────────────
+//
+// Every small allocation used to take the one `CACHES` lock: a cache line written by every CPU on every
+// alloc and free (cross-L3 it cost ~0.8 us of a 1.8 us syscall). Each CPU now keeps a small stack of free
+// objects per class; the global lock is taken once per half magazine. Like the buddy allocator's per-CPU
+// lists, a slot is guarded by its own `busy` flag taken with a try-lock: an interrupt that allocates while
+// the interrupted code holds the slot, or a thread that migrated mid-operation, uses the global path.
+// Objects parked here still count as live in their page's `INUSE` entry, so their pages are not reclaimed
+// until the magazine is drained (`mag_drain_all`, run when the buddy allocator runs dry).
+
+const MAG_CPUS: usize = 64;
+const MAG_MAX: usize = 32;
+/// Magazine capacity per class (16 B .. 4 KiB): big classes park fewer objects.
+const MAG_CAP: [usize; NUM_CLASSES] = [32, 32, 32, 32, 32, 16, 16, 8, 8];
+
+struct MagData { n: [usize; NUM_CLASSES], objs: [[usize; MAG_MAX]; NUM_CLASSES] }
+
+#[repr(align(128))]
+struct Mag {
+    busy: core::sync::atomic::AtomicBool,
+    d: core::cell::UnsafeCell<MagData>,
+}
+unsafe impl Sync for Mag {}
+
+static MAGS: [Mag; MAG_CPUS] = [const { Mag {
+    busy: core::sync::atomic::AtomicBool::new(false),
+    d: core::cell::UnsafeCell::new(MagData { n: [0; NUM_CLASSES], objs: [[0; MAG_MAX]; NUM_CLASSES] }),
+} }; MAG_CPUS];
+/// Set once every CPU's id is valid (the scheduler is online); `mm.mag=0` switches back to the global path.
+static MAG_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MAG_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+extern "C" { fn arch_cpu_id() -> usize; }
+
+/// Start using the per-CPU magazines. Call once, when the scheduler goes online.
+pub fn mag_enable() { MAG_READY.store(true, Ordering::Release); }
+/// `mm.mag=0`: the global caches only (A/B switch).
+pub fn mag_disable() { MAG_OFF.store(true, Ordering::Release); mag_drain_all(); }
+
+#[inline]
+fn mag_take() -> Option<&'static Mag> {
+    if !MAG_READY.load(Ordering::Relaxed) || MAG_OFF.load(Ordering::Relaxed) { return None; }
+    let c = unsafe { arch_cpu_id() };
+    if c >= MAG_CPUS { return None; }
+    let m = &MAGS[c];
+    if m.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() { Some(m) } else { None }
+}
+
+#[inline]
+fn mag_put(m: &Mag) { m.busy.store(false, Ordering::Release); }
+
+/// One object of class `idx` from this CPU's magazine (refilled half full from the global cache when
+/// empty). `None`: no slot available or the cache is out of memory; the caller takes the global path.
+fn mag_alloc(idx: usize) -> Option<*mut u8> {
+    let m = mag_take()?;
+    let d = unsafe { &mut *m.d.get() };
+    if d.n[idx] == 0 {
+        let mut c = CACHES.lock();
+        while d.n[idx] < MAG_CAP[idx] / 2 {
+            match c.0[idx].alloc() {
+                Some(p) => { d.objs[idx][d.n[idx]] = p as usize; d.n[idx] += 1; }
+                None => break,
+            }
+        }
+    }
+    let r = if d.n[idx] > 0 { d.n[idx] -= 1; Some(d.objs[idx][d.n[idx]] as *mut u8) } else { None };
+    mag_put(m);
+    r
+}
+
+/// Park `ptr` in this CPU's magazine (draining half of it to the global cache when full).
+/// `false`: no slot available; the caller frees to the global cache.
+fn mag_free(idx: usize, ptr: *mut u8) -> bool {
+    let Some(m) = mag_take() else { return false };
+    let d = unsafe { &mut *m.d.get() };
+    if d.n[idx] >= MAG_CAP[idx] {
+        let mut c = CACHES.lock();
+        while d.n[idx] > MAG_CAP[idx] / 2 {
+            d.n[idx] -= 1;
+            c.0[idx].free(d.objs[idx][d.n[idx]] as *mut u8);
+        }
+    }
+    d.objs[idx][d.n[idx]] = ptr as usize;
+    d.n[idx] += 1;
+    mag_put(m);
+    true
+}
+
+/// Return every CPU's parked objects to the global caches (slots in use right now are skipped). Never
+/// blocks on `CACHES` (the buddy allocator calls this from its failure path, possibly from a slab refill).
+pub fn mag_drain_all() {
+    for m in MAGS.iter() {
+        if m.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { continue; }
+        let d = unsafe { &mut *m.d.get() };
+        if let Some(mut c) = CACHES.try_lock() {
+            for idx in 0..NUM_CLASSES {
+                while d.n[idx] > 0 { d.n[idx] -= 1; c.0[idx].free(d.objs[idx][d.n[idx]] as *mut u8); }
+            }
+        }
+        mag_put(m);
     }
 }
 
@@ -268,7 +396,7 @@ pub fn alloc(size: usize) -> Option<*mut u8> {
 
 fn alloc_inner(size: usize) -> Option<*mut u8> {
     match size_class_idx(size) {
-        Some(idx) => CACHES.lock().0[idx].alloc(),
+        Some(idx) => mag_alloc(idx).or_else(|| CACHES.lock().0[idx].alloc()),
         None => {
             // Larger than the biggest class: round up to pages, use buddy.
             let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -283,7 +411,7 @@ fn alloc_inner(size: usize) -> Option<*mut u8> {
 pub fn try_alloc(size: usize) -> Option<*mut u8> {
     if size == 0 { return Some(core::ptr::NonNull::dangling().as_ptr()); }
     let idx = size_class_idx(size)?;
-    let r = CACHES.try_lock()?.0[idx].alloc();
+    let r = match mag_alloc(idx) { Some(p) => Some(p), None => CACHES.try_lock()?.0[idx].alloc() };
     if r.is_some() { account(size, 1); }
     r
 }
@@ -296,7 +424,7 @@ pub unsafe fn free(ptr: *mut u8, size: usize) {
     if size == 0 || ptr.is_null() { return; }
     account(size, -1);
     match size_class_idx(size) {
-        Some(idx) => CACHES.lock().0[idx].free(ptr),
+        Some(idx) => { if !mag_free(idx, ptr) { CACHES.lock().0[idx].free(ptr) } }
         None => {
             let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
             if let Some(order) = pages_to_order(pages) {

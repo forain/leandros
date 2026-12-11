@@ -1,0 +1,312 @@
+//! Kernel services for file-system modules beyond the type/superblock tables (lane fusekapi): the page
+//! cache (`kapi_kstore_ops`), user copies, poll wait/wake, credentials, the `Serve` callbacks, and
+//! character devices (`kapi_chrdev_*`, `kapi_fd_chrdev`). Generic: any module (FUSE, overlay, f2fs) uses them.
+//!
+//! Gate rule as for `fs.rs`: only `open` of a chrdev runs under the Upper gate of the module generation;
+//! every other call is made for an open file description that is counted in the device's open list, and
+//! the device is busy (rmmod EBUSY, `RegKind::CHRDEV`) while that list is non-empty.
+use super::*;
+use alloc::vec::Vec;
+use fscore::filemap::{PageStore, Run, WbPage};
+use fscore::kstore::KSTORE;
+use kmod_fs::abi::*;
+
+// ── page cache table ─────────────────────────────────────────────────────────────────────────
+
+fn to_k(w: &WbPage) -> KWbPage { KWbPage { key: w.key, pgoff: w.pgoff, phys: w.phys, seq: w.seq as u32, mapped: w.mapped as u32 } }
+fn from_k(k: &KWbPage) -> WbPage { WbPage { key: k.key, pgoff: k.pgoff, phys: k.phys, seq: k.seq as u16, mapped: k.mapped != 0 } }
+
+extern "C" fn ks_read_cache_enabled() -> u32 { KSTORE.read_cache_enabled() as u32 }
+extern "C" fn ks_file_size(key: u64, out: *mut u64) -> u32 { match KSTORE.file_size(key) { Some(s) => { unsafe { *out = s; } 1 } None => 0 } }
+extern "C" fn ks_set_size(key: u64, size: u64) { KSTORE.set_size(key, size) }
+extern "C" fn ks_pin_run(key: u64, pg: u64, out: *mut usize, cap: usize) -> i64 {
+    if cap == 0 { return 0; }
+    match KSTORE.pin_run(key, pg, unsafe { core::slice::from_raw_parts_mut(out, cap) }) { Run::Hit(n) => n as i64, Run::Miss => 0, Run::Busy => -1 }
+}
+extern "C" fn ks_unpin(f: *const usize, n: usize) { if n != 0 { KSTORE.unpin(unsafe { core::slice::from_raw_parts(f, n) }) } }
+extern "C" fn ks_page_ptr(phys: usize) -> *mut u8 { KSTORE.page_ptr(phys) }
+extern "C" fn ks_ra_window(key: u64, pg: u64, req: usize, max: usize) -> usize { KSTORE.ra_window(key, pg, req, max) }
+extern "C" fn ks_ra_window_read(key: u64, pg: u64, req: usize, max: usize) -> usize { KSTORE.ra_window_read(key, pg, req, max) }
+extern "C" fn ks_make_room(n: usize, over: u32) -> u32 { KSTORE.make_room(n, over != 0) as u32 }
+extern "C" fn ks_begin_fill(key: u64, pg: u64, want: usize, t: *mut u32, n: *mut usize) -> u32 {
+    match KSTORE.begin_fill(key, pg, want) { Some((tok, k)) => { unsafe { *t = tok; *n = k; } 1 } None => 0 }
+}
+extern "C" fn ks_alloc_run(n: usize, base: *mut usize) -> usize { let (b, k) = KSTORE.alloc_run(n); unsafe { *base = b; } k }
+extern "C" fn ks_free_run(base: usize, n: usize) { KSTORE.free_run(base, n) }
+extern "C" fn ks_end_fill(key: u64, tok: u32, pg: u64, f: *const usize, nf: usize, valid: usize) -> usize {
+    let fr: &[usize] = if nf == 0 { &[] } else { unsafe { core::slice::from_raw_parts(f, nf) } };
+    KSTORE.end_fill(key, tok, pg, fr, valid)
+}
+extern "C" fn ks_abort_fill(key: u64, tok: u32, pg: u64, n: usize) { KSTORE.abort_fill(key, tok, pg, n) }
+extern "C" fn ks_truncate(key: u64, size: u64) { KSTORE.truncate(key, size) }
+extern "C" fn ks_extend(key: u64, from: u64, upto: u64) { KSTORE.extend(key, from, upto) }
+extern "C" fn ks_note_size(key: u64, size: u64) { KSTORE.note_size(key, size) }
+extern "C" fn ks_update_cached(key: u64, pos: u64, src: *const u8, len: usize) {
+    if len != 0 { KSTORE.update_cached(key, pos, unsafe { core::slice::from_raw_parts(src, len) }) }
+}
+extern "C" fn ks_mark_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.mark_dirty(key, pg, phys) as u32 }
+extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut KWbPage, cap: usize) -> usize {
+    let mut v: Vec<WbPage> = Vec::new();
+    KSTORE.take_dirty(lo, hi, mapped != 0, max.min(cap), &mut v);
+    let n = v.len().min(cap);
+    for (i, w) in v.iter().take(n).enumerate() { unsafe { *out.add(i) = to_k(w); } }
+    n
+}
+extern "C" fn ks_still_dirty(key: u64, pg: u64, phys: usize) -> u32 { KSTORE.still_dirty(key, pg, phys) as u32 }
+extern "C" fn ks_mkclean(p: *const KWbPage, n: usize) {
+    if n == 0 { return; }
+    let v: Vec<WbPage> = unsafe { core::slice::from_raw_parts(p, n) }.iter().map(from_k).collect();
+    KSTORE.mkclean(&v)
+}
+extern "C" fn ks_writeback_done(p: *const KWbPage, ok: u32) { KSTORE.writeback_done(&from_k(unsafe { &*p }), ok != 0) }
+extern "C" fn ks_dirty_pages() -> usize { KSTORE.dirty_pages() }
+extern "C" fn ks_dirty_in(lo: u64, hi: u64) -> usize { KSTORE.dirty_in(lo, hi) }
+extern "C" fn ks_invalidate_range(key: u64, a: u64, b: u64) { KSTORE.invalidate_range(key, a, b) }
+extern "C" fn ks_invalidate_clean_range(key: u64, a: u64, b: u64) { KSTORE.invalidate_clean_range(key, a, b) }
+extern "C" fn ks_dirty_limit() -> usize { KSTORE.dirty_limit() }
+extern "C" fn ks_drop_file(key: u64) { KSTORE.drop_file(key) }
+extern "C" fn ks_wait() { KSTORE.wait() }
+extern "C" fn ks_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize { unsafe { sched::uaccess::copy_raw(dst, src, len) } }
+extern "C" fn ks_flush(p: *mut u8, len: usize) { KSTORE.flush(p, len) }
+extern "C" fn ks_critical(enter: u32) { KSTORE.critical(enter != 0) }
+
+static KSTORE_OPS: KStoreOps = KStoreOps {
+    size: core::mem::size_of::<KStoreOps>() as u32, _pad: 0,
+    read_cache_enabled: ks_read_cache_enabled, file_size: ks_file_size, set_size: ks_set_size, pin_run: ks_pin_run, unpin: ks_unpin,
+    page_ptr: ks_page_ptr, ra_window: ks_ra_window, ra_window_read: ks_ra_window_read, make_room: ks_make_room,
+    begin_fill: ks_begin_fill, alloc_run: ks_alloc_run, free_run: ks_free_run, end_fill: ks_end_fill, abort_fill: ks_abort_fill,
+    truncate: ks_truncate, extend: ks_extend, note_size: ks_note_size, update_cached: ks_update_cached, mark_dirty: ks_mark_dirty,
+    take_dirty: ks_take_dirty, still_dirty: ks_still_dirty, mkclean: ks_mkclean, writeback_done: ks_writeback_done,
+    dirty_pages: ks_dirty_pages, dirty_in: ks_dirty_in, invalidate_range: ks_invalidate_range,
+    invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
+    copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical,
+};
+
+#[no_mangle]
+pub extern "C" fn kapi_kstore_ops() -> *const KStoreOps { &KSTORE_OPS }
+
+// ── copy, poll wait/wake, credentials ────────────────────────────────────────────────────────
+
+#[no_mangle]
+pub extern "C" fn kapi_copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize { unsafe { sched::uaccess::copy_raw(dst, src, len) } }
+#[no_mangle]
+pub extern "C" fn kapi_poll_wake() { sched::wake_poll() }
+#[no_mangle]
+pub extern "C" fn kapi_poll_prepare_until(deadline_ns: u64) { sched::block_on_poll_prepare_until(deadline_ns) }
+#[no_mangle]
+pub extern "C" fn kapi_poll_commit() { sched::block_on_poll_commit() }
+#[no_mangle]
+pub extern "C" fn kapi_poll_cancel() { sched::block_on_poll_cancel() }
+#[no_mangle]
+pub extern "C" fn kapi_has_signal() -> u32 { sched::has_deliverable_signal() as u32 }
+
+#[no_mangle]
+pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32 {
+    if out.is_null() || size != core::mem::size_of::<xattr::Cred>() { return -22; }
+    unsafe { core::ptr::write(out, vfs_server::cred_of(pid)); }
+    0
+}
+
+// ── Serve callbacks ──────────────────────────────────────────────────────────────────────────
+
+fn serve_of(sb: usize) -> Option<Arc<fscore::serve::Serve>> {
+    kmod_fs::adapter::bound_serve(sb).and_then(|a| a.downcast::<fscore::serve::Serve>().ok())
+}
+fn eno(e: fscore::Errno) -> i32 { -e.0 }
+
+#[no_mangle]
+pub extern "C" fn kapi_serve_bump_ns_gen(sb: usize) -> i32 { match serve_of(sb) { Some(s) => { s.bump_ns_gen(); 0 } None => -19 } }
+#[no_mangle]
+pub extern "C" fn kapi_serve_inval_entry(sb: usize, parent: u64, name: *const u8, nlen: usize) -> i32 {
+    let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
+    match serve_of(sb) { Some(s) => { s.inval_entry(parent, n); 0 } None => -19 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_inval_inode(sb: usize, ino: u64, off: u64, len: u64) -> i32 {
+    match serve_of(sb) { Some(s) => { s.inval_inode(ino, off, len); 0 } None => -19 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32 { match serve_of(sb) { Some(s) => { s.drop_inode(ino); 0 } None => -19 } }
+#[no_mangle]
+pub extern "C" fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const fscore::Entry) -> i32 {
+    if ent.is_null() { return -22; }
+    let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
+    match serve_of(sb) { Some(s) => { s.seed(&vfs_server::FSCORE_HOST, dir, n, unsafe { &*ent }); 0 } None => -19 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_iview(sb: usize, ino: u64, seed: *const fscore::Entry, attr: *mut fscore::Attr, gen: *mut u32) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    let seed = if seed.is_null() { None } else { Some(unsafe { &*seed }) };
+    match s.iview(&vfs_server::FSCORE_HOST, ino, seed, None) {
+        Ok(v) => { unsafe { *attr = v.attr; *gen = v.gen; } 0 }
+        Err(e) => eno(e),
+    }
+}
+/// Cached attributes of `ino` that are still valid, without asking the filesystem (a notify must not wait on its daemon).
+/// 0 and `*attr` filled, or -61 (ENODATA) when nothing valid is cached.
+#[no_mangle]
+pub extern "C" fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut fscore::Attr) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    match s.iview_peek(&vfs_server::FSCORE_HOST, ino) { Some(a) => { unsafe { *attr = a; } 0 } None => -61 }
+}
+/// The superblock id (page cache key space, `fscore::fast::key_of`) of the live mount `sb`: >= 0, or -19.
+#[no_mangle]
+pub extern "C" fn kapi_serve_sbid(sb: usize) -> i64 {
+    match serve_of(sb).and_then(|s| s.sb_id()) { Some(i) => i as i64, None => -19 }
+}
+/// Only callers with exactly these effective ids reach the mount (FUSE without allow_other).
+#[no_mangle]
+pub extern "C" fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32 {
+    match serve_of(sb) { Some(s) => { s.set_owner_only(uid, gid); 0 } None => -19 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const fscore::Cx, n: *mut usize, off: *mut u64) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    match s.append_write(ino, fscore::Fh(fh), src, len, unsafe { &*cx }) {
+        Ok((w, o)) => { unsafe { *n = w; *off = o; } 0 }
+        Err(e) => eno(e),
+    }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_kill_priv_at(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const fscore::Cx, now_ns: u64) -> i32 {
+    let Some(s) = serve_of(sb) else { return -19 };
+    match s.kill_priv_at(ino, unsafe { &*cred }, unsafe { &*cx }, now_ns) { Ok(()) => 0, Err(e) => eno(e) }
+}
+
+// ── character devices ────────────────────────────────────────────────────────────────────────
+
+struct Chr {
+    handle: i64,
+    owner: KmodId,
+    port: u32,
+    path: &'static str,
+    ops: KChrOps,
+    ctx: usize,
+    gate: Arc<crate::kmod::gate::Gate>,
+    /// Open file descriptions (kernel `open_id`s) whose module state is live; the module cannot unload while non-empty.
+    open: spin::Mutex<Vec<u32>>,
+}
+unsafe impl Send for Chr {}
+unsafe impl Sync for Chr {}
+
+static CHRS: spin::Mutex<Vec<Arc<Chr>>> = spin::Mutex::new(Vec::new());
+static CHR_NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn arg(m: &ipc::Message, n: usize) -> u64 { u64::from_le_bytes(m.data[n * 8..n * 8 + 8].try_into().unwrap()) }
+fn reply(v: i64) -> ipc::Message { let mut m = ipc::Message::empty(); m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes()); m }
+
+fn chr_handle(msg: &ipc::Message, _caller: u32, port: u32) -> ipc::Message {
+    let Some(c) = CHRS.lock().iter().find(|c| c.port == port).cloned() else { return reply(-19) };
+    let open_id = arg(msg, 4) as u32;
+    let pid = arg(msg, 3) as u32;
+    let is_open = |c: &Chr| c.open.lock().contains(&open_id);
+    match msg.tag {
+        vfs_server::VFS_OPEN => {
+            if is_open(&c) { return reply(0); }
+            let r = c.gate.call(crate::kmod::gate::Class::Upper, || {
+                // The id is listed before the module sees it: the busy check cannot miss an open in flight.
+                c.open.lock().push(open_id);
+                let r = match c.ops.open { Some(f) => f(c.ctx, open_id, pid), None => 0 };
+                if r != 0 { c.open.lock().retain(|x| *x != open_id); }
+                r
+            });
+            reply(r.map_or(-19, |r| r as i64))
+        }
+        vfs_server::VFS_READ => {
+            if !is_open(&c) { return reply(-19); }
+            match c.ops.read { Some(f) => reply(f(c.ctx, open_id, arg(msg, 1) as usize as *mut u8, arg(msg, 2) as usize)), None => reply(-22) }
+        }
+        vfs_server::VFS_WRITE => {
+            if !is_open(&c) { return reply(-19); }
+            match c.ops.write { Some(f) => reply(f(c.ctx, open_id, arg(msg, 1) as usize as *const u8, arg(msg, 2) as usize, pid)), None => reply(-22) }
+        }
+        vfs_server::VFS_POLL => {
+            let mut m = ipc::Message::empty();
+            let (mut ev, mut seq) = (8u64, 0u64);
+            if is_open(&c) {
+                ev = 5; // POLLIN | POLLOUT for a device that does not say
+                if let Some(f) = c.ops.poll { let mut s = 0u64; ev = f(c.ctx, open_id, &mut s) as u64; seq = s; }
+            }
+            m.data[0..8].copy_from_slice(&ev.to_le_bytes());
+            m.data[8..16].copy_from_slice(&seq.to_le_bytes());
+            m
+        }
+        vfs_server::VFS_CLOSE => {
+            let oid = arg(msg, 1) as u32;
+            if c.open.lock().contains(&oid) {
+                // close first, unlist after: the module stays pinned until its own close returned
+                if let Some(f) = c.ops.close { f(c.ctx, oid); }
+                c.open.lock().retain(|x| *x != oid);
+            }
+            reply(0)
+        }
+        _ => reply(-25),
+    }
+}
+
+fn chr_busy(c: &Chr) -> bool { !c.open.lock().is_empty() }
+
+/// Serve `/dev/<name>` as character device `major:minor`. Returns a handle (> 0) or -errno.
+#[no_mangle]
+pub extern "C" fn kapi_chrdev_register(owner: KmodId, major: u32, minor: u32, name: *const u8, nlen: usize, ops: *const KChrOps, ctx: usize) -> i64 {
+    if ops.is_null() || name.is_null() || nlen == 0 || nlen > 31 || (unsafe { (*ops).size } as usize) < core::mem::size_of::<KChrOps>() { return -22; }
+    let nm = unsafe { core::slice::from_raw_parts(name, nlen) };
+    if !nm.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-') { return -22; }
+    let owner = crate::kmod::gate::owner(owner);
+    let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    let path: &'static str = Box::leak(alloc::format!("/dev/{}", core::str::from_utf8(nm).unwrap()).into_boxed_str());
+    if CHRS.lock().iter().any(|c| c.path == path) { return -17; }
+    let Some(port) = ipc::port::create(0) else { return -12 };
+    let handle = CHR_NEXT.fetch_add(1, Ordering::Relaxed) as i64;
+    let c = Arc::new(Chr { handle, owner, port, path, ops: unsafe { *ops }, ctx, gate, open: spin::Mutex::new(Vec::new()) });
+    CHRS.lock().push(c);
+    ipc::port::register_kernel_handler(port, chr_handle);
+    vfs_server::register_device_notify_open(path, port, 0, major, minor);
+    crate::kmod::registry::note_registration(owner, RegKind::CHRDEV, handle as u64);
+    crate::kmod::log(&alloc::format!("[kmod] chrdev {} {}:{} registered (handle {}) owner {}\n", path, major, minor, handle, owner.0));
+    handle
+}
+
+/// -16 (EBUSY) while an open file description of the device is live, -2 unknown handle.
+#[no_mangle]
+pub extern "C" fn kapi_chrdev_unregister(handle: i64) -> i32 {
+    let c = {
+        let g = CHRS.lock();
+        let Some(c) = g.iter().find(|c| c.handle == handle).cloned() else { return -2 };
+        if chr_busy(&c) { return -16; }
+        c
+    };
+    chrdev_take(&c);
+    crate::kmod::registry::drop_registration(c.owner, RegKind::CHRDEV, handle as u64);
+    0
+}
+
+fn chrdev_take(c: &Chr) {
+    CHRS.lock().retain(|x| x.handle != c.handle);
+    vfs_server::unregister_device(c.port, 0);
+    ipc::port::close(c.port);
+}
+
+pub fn chrdev_busy(handle: u64) -> bool { CHRS.lock().iter().find(|c| c.handle == handle as i64).map_or(false, |c| chr_busy(c)) }
+
+/// Failed init / forced release: take the device back (open files are gone with the module's refusal to unload).
+pub fn chrdev_release(handle: u64) -> bool {
+    let c = CHRS.lock().iter().find(|c| c.handle == handle as i64).cloned();
+    match c { Some(c) => { if chr_busy(&c) { return false; } chrdev_take(&c); true } None => true }
+}
+
+/// Descriptor `fd` of the calling task as an open file description of device `handle`.
+#[no_mangle]
+pub extern "C" fn kapi_fd_chrdev(fd: i32, handle: i64, out: *mut KChrFd) -> i32 {
+    if out.is_null() { return -22; }
+    if fd < 0 { return -9; }
+    let Some(c) = CHRS.lock().iter().find(|c| c.handle == handle).cloned() else { return -19 };
+    match vfs_server::vfs_get_node_kind(sched::current_pid(), fd as usize) {
+        Some(vfs_server::VnodeKind::DynamicDevice { port, dev_id, open_id }) if port == c.port && dev_id == 0 && c.open.lock().contains(&open_id) => {
+            unsafe { *out = KChrFd { open_id, _pad: 0, ctx: c.ctx }; }
+            0
+        }
+        Some(vfs_server::VnodeKind::DynamicDevice { .. }) => -22,
+        _ => -9,
+    }
+}

@@ -10,7 +10,7 @@ mod x86;
 #[path = "../../src/mem_a64.rs"]
 mod x86;
 
-const LEN: usize = 80;
+const LEN: usize = 140;
 const BUF: usize = 3 * LEN + 32;
 
 fn pattern(seed: u8) -> Vec<u8> {

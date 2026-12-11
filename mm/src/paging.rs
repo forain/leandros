@@ -54,6 +54,8 @@ extern "C" {
     /// Arch-provided: broadcast TLB invalidation for all user-space entries to
     /// all CPUs (inner-shareable TLBI on AArch64; CR3 reload on x86-64).
     fn arch_tlb_shootdown_all();
+    /// Arch-provided: like `arch_tlb_shootdown_all` but no wait; `t` records who must ack.
+    fn arch_tlb_shootdown_all_start(t: *mut FlushTicket);
     /// Arch-provided: invalidate `pages` pages at `va` of the address space
     /// rooted at `root` (`usize::MAX` pages: all of it) on every CPU that may
     /// cache them. x86-64: local `invlpg` + an IPI only to CPUs with `root`
@@ -144,6 +146,14 @@ pub fn leaf_pte(root: usize, va: usize) -> u64 {
 /// Invalidate all user-space TLB entries across all CPUs.
 pub fn tlb_shootdown_all() {
     unsafe { arch_tlb_shootdown_all(); }
+}
+
+/// Like [`tlb_shootdown_all`] but does not wait: the returned ticket tracks this request's own
+/// remote acknowledgements (see [`flush_wait`]).
+pub fn tlb_shootdown_all_start() -> FlushTicket {
+    let mut t = FlushTicket::EMPTY;
+    unsafe { arch_tlb_shootdown_all_start(&mut t); }
+    t
 }
 
 /// Invalidate `[va, va + pages * 4 KiB)` of the address space rooted at

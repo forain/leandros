@@ -55,6 +55,8 @@ pub trait PageStore: Sync {
     fn set_size(&self, key: u64, size: u64);
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run;
     fn unpin(&self, frames: &[usize]);
+    /// Copy cached bytes into a kernel buffer under the store's lock, no pins (None: not supported).
+    fn read_copy(&self, _key: u64, _pos: u64, _out: &mut [u8]) -> Option<usize> { None }
     fn page_ptr(&self, phys: usize) -> *mut u8;
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize;
     /// Readahead for the read path (the fault path uses [`Store::ra_window`]).
@@ -77,6 +79,10 @@ pub trait PageStore: Sync {
     /// Copy `src` into the cached pages overlapping `[pos, pos+len)` and doom fills of them.
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]);
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
+    /// Copy kernel bytes into a cached page and dirty it under the store's lock, no pin (None: unsupported).
+    fn write_copy(&self, _key: u64, _pg: u64, _poff: usize, _src: &[u8]) -> Option<bool> { None }
+    /// Dirty the cached page whatever its frame (None: unsupported).
+    fn dirty_at(&self, _key: u64, _pg: u64) -> Option<bool> { None }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>);
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
     /// Write-protect mapped pages before the data is copied (per file, no fs lock held).
@@ -218,7 +224,7 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
 {
     let st = fm.store;
     let want = if write { 1 }
-        else if fault { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
+        else if fault || fm.aops.ra_fault_sizing() { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
         else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
     let (token, n) = match st.begin_fill(key, pg, want) {
@@ -261,6 +267,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
     Ok(n)
 }
 
+/// Bytes copied per cache-lock hold on the cached read path.
+const BOUNCE: usize = 8192;
+
 /// Read `len` bytes at `pos` of a regular file of `size` bytes into `dst` (user or kernel memory).
 /// Returns bytes read or -errno. `fault`: a mapping's page fill (must be cached, may exceed the cap).
 pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize, fault: bool) -> isize {
@@ -275,8 +284,22 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut frames = [0usize; 16];
     let mut retries = 0u32;
     let tail = |cur: u64| (cur - pos) as isize;
+    let mut bounce = core::mem::MaybeUninit::<[u8; BOUNCE]>::uninit();
     while cur < end {
         let pg = cur / PAGE;
+        // Cached bytes first: one lock, a kernel bounce buffer, no page pins.
+        let want = ((end - cur) as usize).min(BOUNCE);
+        // SAFETY: only the `got` bytes `read_copy` wrote are read back.
+        let buf = unsafe { core::slice::from_raw_parts_mut(bounce.as_mut_ptr() as *mut u8, want) };
+        if let Some(got) = st.read_copy(key, cur, buf) {
+            if got != 0 {
+                retries = 0;
+                let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, buf.as_ptr(), got);
+                if left != 0 { cur += (got - left) as u64; return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                cur += got as u64;
+                continue;
+            }
+        }
         match st.pin_run(key, pg, &mut frames) {
             Run::Hit(n) => {
                 retries = 0;
@@ -392,7 +415,7 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
         Ok(g) => g.min(PG),
         Err(e) => { st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1); return Err(FillErr::Io(e)); }
     };
-    buf[got..].fill(0);
+    if mode == Mode::Zero { buf[..poff].fill(0); buf[poff + n..].fill(0); } else { buf[got..].fill(0); } // a new page: the span the copy overwrites needs no zeroing
     let left = st.copy_from(unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
@@ -433,6 +456,16 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let upto = size.max(cur + n as u64);
         if upto > size { st.set_size(key, upto); size = upto; }
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
+        // A cached page: bounce the user bytes, then copy + dirty under one lock hold (no pin).
+        // Pages wholly past the old end are new: they go straight to the fill.
+        if !(poff == 0 && pg * PAGE >= old_size) {
+            let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
+            let bp = bounce.as_mut_ptr() as *mut u8;
+            if st.copy_from(bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
+                let b = unsafe { core::slice::from_raw_parts(bp as *const u8, n) };
+                if st.write_copy(key, pg, poff, b) == Some(true) { cur += n as u64; continue; }
+            }
+        }
         let mut attempts = 0u32;
         let mut prefilled: Option<usize> = None;
         let copied = loop {
@@ -444,6 +477,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                 Run::Miss => {
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
+                        Ok(c) if c == n && st.dirty_at(key, pg) == Some(true) => break Ok(c),
                         Ok(c) => { prefilled = Some(c); continue; }
                         Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { st.wait(); continue; }
                         Err(FillErr::NoRoom) => { balance_dirty(fm, Some(key)); st.wait(); if attempts > 8 { break Err(ENOMEM); } continue; }

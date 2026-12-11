@@ -56,6 +56,7 @@ pub mod sysinput;
 pub mod sysdrm;
 pub mod sysv4l;
 pub mod cgroupfs;
+pub mod cdev;
 
 /// Open file descriptions (see the module docs): what epoll keys by.
 pub mod ofd;
@@ -93,6 +94,7 @@ fn arg(msg: &Message, n: usize) -> u64 {
     u64::from_le_bytes(msg.data[off..off + 8].try_into().unwrap_or([0u8; 8]))
 }
 
+#[inline(always)]
 fn make_reply(v: i64) -> Message {
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
@@ -106,8 +108,11 @@ fn reply_val(m: &Message) -> i64 {
     i64::from_le_bytes(m.data[0..8].try_into().unwrap_or([0; 8]))
 }
 
+#[inline(always)]
 fn ok_reply()        -> Message { make_reply(0) }
+#[inline(always)]
 fn err_reply(e: i32) -> Message { make_reply(e as i64) }
+#[inline(always)]
 fn val_reply(v: u64) -> Message { make_reply(v as i64) }
 
 /// VFS_POLL reply carrying both the revents bitmask (data[0..8]) and the
@@ -1964,7 +1969,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
             (*port, *dev_id, *open_id),
         _ => return None,
     };
-    // DYNAMIC_DEVICES is not taken under an FD table elsewhere, and the poll
+    // The cdev table is not taken under an FD table elsewhere, and the poll
     // proxy below is an IPC round-trip: release the table first.
     tbls.release();
     // /dev/netctl: the net server wakes an open's readers with
@@ -2478,48 +2483,19 @@ pub fn vfs_get_node_kind(pid: u32, fd: usize) -> Option<VnodeKind> {
 
 // ── Dynamic Device Registry ───────────────────────────────────────────────────
 
-const MAX_DYNAMIC_DEVICES: usize = 32;
-
-#[derive(Clone, Copy)]
-pub struct DynamicDeviceEntry {
-    pub path: &'static str,
-    pub port: u32,
-    pub dev_id: u32,
-    /// Character-device major/minor. libdrm derives /sys/dev/char/226:0 from
-    /// major(st_rdev)=226; libudev likewise keys on the node's rdev. 0/0 for
-    /// nodes with no meaningful device number (e.g. /dev/pipewire).
-    pub major: u32,
-    pub minor: u32,
-    pub in_use: bool,
-    /// The server wants a VFS_OPEN for every new open (see
-    /// `register_device_notify_open`) and may refuse it.
-    pub notify_open: bool,
-}
-
-impl DynamicDeviceEntry {
-    const fn empty() -> Self {
-        Self { path: "", port: 0, dev_id: 0, major: 0, minor: 0, in_use: false, notify_open: false }
-    }
-}
-
 /// Character-device major of the dynamic device `(port, dev_id)`, if registered.
 /// `sys_mmap` uses it to tell a DRM node (major 226) apart from other device
 /// servers when the device refuses a mapping.
 pub fn dynamic_device_major(port: u32, dev_id: u32) -> Option<u32> {
-    DYNAMIC_DEVICES.lock().iter().find(|d| d.in_use && d.port == port && d.dev_id == dev_id).map(|d| d.major)
+    cdev::number_of_port(port, dev_id).map(|n| n.0)
 }
 
 /// `(major, minor)` of the dynamic device `(port, dev_id)`, if registered.
 pub fn dynamic_device_number(port: u32, dev_id: u32) -> Option<(u32, u32)> {
-    DYNAMIC_DEVICES.lock().iter()
-        .find(|d| d.in_use && d.port == port && d.dev_id == dev_id)
-        .map(|d| (d.major, d.minor))
+    cdev::number_of_port(port, dev_id)
 }
 
 use netctl_abi::{NETCTL_MAJOR, NETCTL_MINOR};
-
-static DYNAMIC_DEVICES: Mutex<[DynamicDeviceEntry; MAX_DYNAMIC_DEVICES]> =
-    Mutex::new([const { DynamicDeviceEntry::empty() }; MAX_DYNAMIC_DEVICES]);
 
 /// Linux dev_t encoding: major in bits 8..20 + 32.., minor split around bit 8.
 pub fn makedev(major: u32, minor: u32) -> u64 {
@@ -2535,13 +2511,7 @@ pub fn dev_major_minor(dev: u64) -> (u32, u32) {
 /// Look up the rdev (as dev_t) for a registered dynamic device by (port, dev_id).
 /// Returns 0 if the node has no device number registered.
 fn lookup_device_rdev(port: u32, dev_id: u32) -> u64 {
-    let devices = DYNAMIC_DEVICES.lock();
-    for d in devices.iter() {
-        if d.in_use && d.port == port && d.dev_id == dev_id {
-            return makedev(d.major, d.minor);
-        }
-    }
-    0
+    match cdev::number_of_port(port, dev_id) { Some((ma, mi)) => makedev(ma, mi), None => 0 }
 }
 
 /// Register a dynamic device path to be proxied to a specific IPC port,
@@ -2561,22 +2531,19 @@ pub fn register_device_notify_open(path: &'static str, port: u32, dev_id: u32, m
 }
 
 fn register_device_ex(path: &'static str, port: u32, dev_id: u32, major: u32, minor: u32, notify_open: bool) {
-    let mut devices = DYNAMIC_DEVICES.lock();
-    if let Some(slot) = devices.iter_mut().find(|d| !d.in_use) {
-        *slot = DynamicDeviceEntry { path, port, dev_id, major, minor, in_use: true, notify_open };
-    }
+    cdev::add_port(path, port, dev_id, major, minor, notify_open);
 }
+
+/// Hook for an open of a char number nothing serves: load the module a `char` alias names
+/// (true = loaded). Runs once per open, from `cdev::dev_open`.
+pub fn set_char_autoload(f: Option<fn(u32, u32) -> bool>) { cdev::set_char_autoload(f) }
 
 /// Remove the dynamic device `(port, dev_id)` (a hot-unplugged input device):
 /// later opens of its path fail with ENOENT and it leaves getdents/stat. Fds
 /// already open keep routing to `port`, which answers them itself (evdev:
 /// ENODEV, POLLHUP|POLLERR). Returns whether an entry was removed.
 pub fn unregister_device(port: u32, dev_id: u32) -> bool {
-    let mut devices = DYNAMIC_DEVICES.lock();
-    match devices.iter_mut().find(|d| d.in_use && d.port == port && d.dev_id == dev_id) {
-        Some(slot) => { *slot = DynamicDeviceEntry::empty(); true }
-        None => false,
-    }
+    cdev::remove_port(port, dev_id)
 }
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
@@ -2764,6 +2731,170 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     }
 }
 
+/// Register a partial mount (procfs.synth): `claim` sees the remainder under `prefix` (`/name`) and decides whether the
+/// mount serves it; everything else under `prefix` keeps routing to the next mount and the VFS path intercepts. Not listed
+/// in /proc/mounts (the VFS already prints its own /proc line).
+pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static str, claim: fn(&[u8]) -> bool) -> bool {
+    if prefix == "/proc" { PROC_SYNTH_ON.store(true, atomic::Ordering::Release); }
+    let r = reg().add(prefix.as_bytes(), port, fstype, None, 0);
+    fscore::fast::bind(port, r.id);
+    reg().set_claim(prefix.as_bytes(), port, claim)
+}
+
+/// True once the partial /proc synth mount is registered (procfs.synth=1).
+static PROC_SYNTH_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Top-level /proc names the synth mount serves (moved off the path intercepts; `version` is static text there).
+pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"meminfo", b"stat", b"cpuinfo", b"interrupts", b"partitions", b"diskstats", b"cmdline", b"mounts"];
+/// True when `path` (absolute) is a /proc file the synth mount answers, so the old intercepts and RAMFS entries stand aside.
+fn proc_synth_owned(path: &[u8]) -> bool {
+    PROC_SYNTH_ON.load(atomic::Ordering::Acquire)
+        && (path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
+            || (path.starts_with(b"/proc/sys/") && proc_sys_kind(path).is_some()))
+}
+
+/// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
+/// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
+#[derive(Clone, Copy)]
+enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid }
+fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
+    match path {
+        b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
+        b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
+        _ => {}
+    }
+    if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
+    if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
+    path.strip_prefix(b"/proc/sys/net/").and_then(sched::ns::netctl_find).map(SysK::Net)
+}
+/// Every synth-owned /proc/sys file as a path relative to /proc (`sys/...`), for building the tree.
+pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
+    let mut v = alloc::vec::Vec::new();
+    v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
+    for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
+    for n in ["max_queued_events", "max_user_instances", "max_user_watches", "events_queued", "events_coalesced", "events_overflow", "instances", "watches"] {
+        v.push(alloc::format!("sys/fs/inotify/{}", n));
+    }
+    for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
+    v
+}
+/// True when the synth mount owns `/proc<rem>` (`rem` = `/sys/...`).
+pub fn proc_sys_claim(rem: &[u8]) -> bool {
+    if !rem.starts_with(b"/sys/") { return false; }
+    let mut p = [0u8; 160];
+    if rem.len() + 5 > p.len() { return false; }
+    p[..5].copy_from_slice(b"/proc"); p[5..5 + rem.len()].copy_from_slice(rem);
+    proc_sys_kind(&p[..5 + rem.len()]).is_some()
+}
+
+/// Text of the owned sysctl `/proc<rem>` as seen by task `pid` (its netns / user namespace).
+pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    let Some(k) = proc_sys_kind(&p) else { return };
+    let mut d = [0u8; 12];
+    match k {
+        SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
+        SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Duid => {
+            let (du, n) = sched::ns::dhcp6_duid();
+            for i in 0..n { out.push(b"0123456789abcdef"[(du[i] >> 4) as usize]); out.push(b"0123456789abcdef"[(du[i] & 15) as usize]); }
+            out.push(b'\n');
+        }
+    }
+}
+
+fn trim_nl(mut s: &[u8]) -> &[u8] {
+    while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
+    s
+}
+/// A write to the owned sysctl `/proc<rem>` by task `pid`: bytes accepted or a negative errno.
+pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
+    let mut p = alloc::vec::Vec::with_capacity(5 + rem.len());
+    p.extend_from_slice(b"/proc"); p.extend_from_slice(rem);
+    let k = proc_sys_kind(&p).ok_or(-2)?;
+    let count = data.len();
+    let num = |t: &[u8]| -> Result<u64, i32> {
+        if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
+        Ok(t.iter().fold(0u64, |v, &d| v.saturating_mul(10).saturating_add((d - b'0') as u64)))
+    };
+    match k {
+        SysK::Net(k) => {
+            let ns = sched::ns::netns_of(pid);
+            if !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12) { return Err(-13); }
+            let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
+        SysK::NsLim(c) => {
+            if !nslimit_may_write(pid) { return Err(-13); }
+            let v = num(trim_nl(&data[..count.min(15)]))?.min(u32::MAX as u64) as u32;
+            let r = sched::ns::limit_set_in(sched::ns::userns_of(pid), c, v);
+            if r < 0 { Err(r as i32) } else { Ok(count) }
+        }
+        SysK::Inot(k) => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let v = num(trim_nl(&data[..count.min(15)]))? as usize;
+            inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::DropCaches => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let t = trim_nl(&data[..count.min(15)]);
+            if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
+            do_drop_caches((t[0] - b'0') as u32);
+            Ok(count)
+        }
+        SysK::Duid => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
+            if s.len() % 2 != 0 || !s.iter().all(|c| c.is_ascii_hexdigit()) { return Err(-22); }
+            let hv = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+            let mut d = [0u8; sched::ns::DUID_MAX];
+            let l = s.len() / 2;
+            if l > d.len() || (l != 0 && l < 3) { return Err(-22); }
+            for i in 0..l { d[i] = hv(s[2 * i]) << 4 | hv(s[2 * i + 1]); }
+            if !sched::ns::set_dhcp6_duid(&d[..l]) { return Err(-22); }
+            Ok(count)
+        }
+    }
+}
+
+/// Text of a global read-only /proc file (`/proc/<name>` without the directory) appended to `out`; false when `name` is
+/// not one of the generated files. Caller-independent (the `root`-dependent files stay on the intercept path).
+pub fn proc_global_show(name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut path = [0u8; 40];
+    if name.len() + 6 > path.len() { return false; }
+    path[..6].copy_from_slice(b"/proc/"); path[6..6 + name.len()].copy_from_slice(name);
+    let mut buf = [0u8; TMP_BUF_SIZE];
+    match gen_proc_system_content(&path[..6 + name.len()], false, &mut buf) {
+        Some(n) => { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); true }
+        None => false,
+    }
+}
+
+/// Caller-aware /proc files of the synth mount (`pid` = the reading task): `cmdline` (redacted unless the reader is host
+/// root and the boot opted in) and `mounts` (the reader's mount namespace).
+pub fn proc_show_cx(name: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
+    match name {
+        b"cmdline" => {
+            if let Some(c) = *KERNEL_CMDLINE.lock() {
+                if host_root_of(pid) && c.split_ascii_whitespace().any(|t| t == "cmdline.raw=1") { out.extend_from_slice(c.as_bytes()); }
+                else { cmdline_redact::redact(c, |piece| out.extend_from_slice(piece.as_bytes())); }
+            }
+            out.push(b'\n');
+            true
+        }
+        b"mounts" => {
+            let mut buf = [0u8; TMP_BUF_SIZE];
+            let n = gen_mount_view(sched::ns::mntns_of(pid), false, &mut buf);
+            out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):
 /// a module that owns the disk must not unload meanwhile.
 static MOUNT_PINS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
@@ -2831,6 +2962,11 @@ pub fn unregister_mount(prefix: &str) -> bool {
 /// True when a mount whose prefix lies inside a tmpfs namespace (something
 /// mounted on /tmp/x) covers `path`.
 fn mounted_inside_tmpfs(path: &[u8]) -> bool {
+    // The deepest mount covering `path` decides: a shallower mount inside a tmpfs root implies the deeper one
+    // is inside it too. Answers the common memfs-instance case without the MOUNTS lock and scan.
+    if let Some(rt) = reg().route_port(path) {
+        if rt.plen > 1 && tmpfs_root_of(&path[..rt.plen]).is_some() { return true; }
+    }
     MOUNTS.lock().iter().any(|e| {
         let pb = e.prefix.as_bytes();
         e.in_use && tmpfs_root_of(pb).is_some() && path.starts_with(pb)
@@ -2976,6 +3112,10 @@ fn tmpfs_opts(root: &[u8]) -> &'static [u8] {
         _ => b"rw,nosuid,nodev,noexec",
     }
 }
+
+/// (port, matched prefix length) of the fscore mount a backing `path` lies on (stacking file systems resolve their layers
+/// through it); None for a path served by no port.
+pub fn route_port_of(path: &[u8]) -> Option<(u32, usize)> { reg().route_port(path).map(|r| (r.port, r.plen)) }
 
 /// Longest-prefix mount server for `path`: a snapshot read, no lock.
 fn find_mount_port(path: &[u8]) -> Option<u32> {
@@ -4576,8 +4716,7 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/cpuinfo",
                data: b"processor\t: 0\nmodel name\t: Leandros Virtual CPU\ncpu MHz\t\t: 1000.000\n\
                        cache size\t: 4096 KB\nflags\t\t: fpu vme de pse tsc msr pae mce\n" },
-    RamEntry { path: b"/proc/filesystems",
-               data: b"nodev\ttmpfs\nnodev\tramfs\nnodev\tprocfs\nnodev\tcgroup\nnodev\tcgroup2\n\text2\n" },
+    // /proc/filesystems is generated from the type registry (`gen_filesystems`).
     // /proc/mounts is generated from list_mounts() by gen_proc_system_content
     // (see the "/proc/mounts" arm there) — a static entry here would shadow
     // the generated one and go stale the moment a real filesystem is
@@ -4908,22 +5047,6 @@ pub fn init(owner_pid: u32) -> Option<u32> {
             handle(msg, pid)
         }
     });
-
-    // Test: manually register a test device that should route to DRM server for testing
-    {
-        let mut devices = DYNAMIC_DEVICES.lock();
-        if let Some(slot) = devices.iter_mut().find(|d| !d.in_use) {
-            *slot = DynamicDeviceEntry {
-                path: "/dev/input/testdrm",
-                port: 999, // Invalid port - should fail but help us debug
-                dev_id: 888,
-                major: 0,
-                minor: 0,
-                in_use: true,
-                notify_open: false,
-            };
-        }
-    }
 
     // Register PID 1 with stdin/stdout/stderr → /dev/null.
     let mut tbls = TblSlot::new();
@@ -5886,6 +6009,8 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
     reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/");
     mounts[mount_idx].prefix = "/";
     if let Some(sv) = fscore::serve::get(mounts[mount_idx].port) { sv.set_prefix("/"); }
+    OLD_ROOT_PTR.store(put_old_str.as_ptr() as usize, atomic::Ordering::Relaxed);
+    OLD_ROOT_SET.store(put_old_str.len(), atomic::Ordering::Release);
     *OLD_ROOT_PREFIX.lock() = Some(put_old_str);
 
     ok_reply()
@@ -5916,6 +6041,52 @@ const O_NOFOLLOW:  u32 = 0x20000;
 const O_PATH:      u32 = 0x200000;
 
 static OLD_ROOT_PREFIX: Mutex<Option<&'static str>> = Mutex::new(None);
+/// Length of the put_old prefix once `OLD_ROOT_PREFIX` is `Some` (0: none; pointer in OLD_ROOT_PTR); lets the stat fast gate skip the lock.
+static OLD_ROOT_SET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+static OLD_ROOT_PTR: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+
+/// First path components the VFS answers itself (the RAMFS / tmpfs pool / synthesised trees / initrd).
+static VFS_OWN_FIRST: spin::Once<alloc::collections::BTreeSet<&'static [u8]>> = spin::Once::new();
+
+fn first_comp(p: &[u8]) -> &[u8] {
+    let r = p.strip_prefix(b"/").unwrap_or(p);
+    match r.iter().position(|&c| c == b'/') { Some(i) => &r[..i], None => r }
+}
+
+/// True when `path` is an absolute path whose first component none of the VFS-answered trees (RAMFS,
+/// RAMFS_DIRS, tmpfs roots, /proc /sys /dev, hidden pools, initrd names) starts with: it can only belong
+/// to a mounted file system, so stat / access skip the whole chain of special-case probes (about a
+/// dozen prefix tests, two lock round trips and the pool lookups) before reaching the mount table.
+fn mount_only_path(path: &[u8]) -> bool {
+    if path.first() != Some(&b'/') { return false; }
+    // Before a pivot_root the initrd names are probed too; after it only the special prefixes (and the
+    // put_old tree, whose first component is added below) reach the RAMFS section.
+    let fc = first_comp(path);
+    if fc == b".leandros-sb" {
+        // A path strictly below a mount that sits inside a tmpfs root (a memfs instance): the mount owns it.
+        if TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) == 0 { return false; }
+        return match reg().route_port(path) {
+            Some(rt) => rt.plen > 1 && rt.plen < path.len() && path[rt.plen] == b'/' && tmpfs_root_of(&path[..rt.plen]).is_some(),
+            None => false,
+        };
+    }
+    let old = OLD_ROOT_SET.load(atomic::Ordering::Acquire);
+    if old == 0 && INITRD_BASE.load(atomic::Ordering::Relaxed) == 0 { return false; }
+    if old != 0 {
+        let pb = unsafe { core::slice::from_raw_parts(OLD_ROOT_PTR.load(atomic::Ordering::Relaxed) as *const u8, old) };
+        if first_comp(path) == first_comp(pb) { return false; }
+    }
+    let set = VFS_OWN_FIRST.call_once(|| {
+        let mut m = alloc::collections::BTreeSet::new();
+        for k in [&b"proc"[..], b"sys", b"dev", b"tmp", b"run", b"etc", b".leandros-sb", b".leandros-ns", b".leandros-void", b""] { m.insert(k); }
+        for d in RAMFS_DIRS { m.insert(first_comp(d)); }
+        for e in RAMFS { m.insert(first_comp(e.path)); }
+        for r in TMPFS_ROOTS { m.insert(first_comp(r)); }
+        initrd_walk(&mut |name, _| { let n: &'static [u8] = name; m.insert(match n.iter().position(|&c| c == b'/') { Some(i) => &n[..i], None => n }); });
+        m
+    });
+    !set.contains(fc)
+}
 
 /// Is `path` /etc (or below it) on a mounted root filesystem? The disk's /etc
 /// is the real one: the static RamFS entries (hostname, hosts, ...) only
@@ -6188,6 +6359,8 @@ fn is_tmpfs_root(path: &[u8]) -> bool {
 /// The tmpfs root that owns `path` (the root itself, or a descendant under it),
 /// or `None` when no tmpfs mount owns it.
 fn tmpfs_root_of(path: &[u8]) -> Option<&'static [u8]> {
+    // Every root ("/tmp", "/dev/shm", "/run...", "/.leandros-sb/tmpfs") starts with one of these two bytes.
+    if path.len() < 2 || path[0] != b'/' || !matches!(path[1], b't' | b'd' | b'r' | b'.') { return None; }
     let under = |r: &[u8]| path == r || (path.len() > r.len() && path.starts_with(r) && path[r.len()] == b'/');
     // The hidden namespace-instance pool counts as a tmpfs space, but only
     // strictly below its kind directory (the directory itself is a plain
@@ -7946,11 +8119,9 @@ fn gen_leandros_timer() -> Option<VnodeKind> {
 const PROC_TIMER_W: &[u8] = b"/tmp/.leandros_timer";
 
 /// `/proc/sys/vm/drop_caches` (lane fsperf): a write of 1 drops the clean page cache, 2 the f2fs block
-/// cache and the xfs metadata cache (the servers apply it on their next request), 3 both. Write-only
+/// cache (applied on its next request) and every Serve filesystem's private metadata cache (xfs), 3 both. Write-only
 /// in effect (reads give 0); CAP_SYS_ADMIN in the initial user namespace like Linux's root-only knob.
 const PROC_DROPC_W: &[u8] = b"/tmp/.proc_drop_caches";
-/// Bumped by every drop_caches write with bit 2 set; each xfs mount compares it with the one it saw.
-pub static XFS_DROP_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Clean page-cache pages dropped by the last drop_caches write (diagnostics, `/proc/pcache` neighbours).
 pub static DROPC_LAST_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn gen_dropcaches() -> Option<VnodeKind> {
@@ -7969,7 +8140,7 @@ fn do_drop_caches(v: u32) {
     }
     if v & 2 != 0 {
         F2FS_DROP_CLEAN.store(true, core::sync::atomic::Ordering::Relaxed);
-        XFS_DROP_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        fscore::serve::drop_block_caches();
     }
 }
 
@@ -8263,6 +8434,15 @@ fn gen_modules() -> Option<VnodeKind> {
     let n = unsafe { arch_kmod_report(out.as_mut_ptr(), out.len()) };
     out.truncate(n);
     proc_snapshot(b"/tmp/.modules", &out, false)
+}
+
+/// `/proc/filesystems`: every registered file-system type (`kernel::fstype`), Linux format.
+fn gen_filesystems() -> Option<VnodeKind> {
+    let mut out = alloc::vec![0u8; 1024];
+    extern "C" { fn arch_fs_report(buf: *mut u8, cap: usize) -> usize; }
+    let n = unsafe { arch_fs_report(out.as_mut_ptr(), out.len()) };
+    out.truncate(n);
+    proc_snapshot(b"/tmp/.filesystems", &out, false)
 }
 
 /// `/proc/kmod_buildid`: this kernel's build-id in hex (the `lib/modules/<id>/` directory
@@ -9194,6 +9374,10 @@ fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
 const PROC_ARGS_MAX: usize = 64 * 1024;
 fn gen_proc_args(pid: u32, environ: bool) -> Option<VnodeKind> {
     let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    // A zombie has no address space left: cmdline and environ read empty (Linux mm == NULL).
+    if matches!(sched::proc_stat_of(pid), Some((_, _, _, b'Z'))) {
+        return proc_snapshot(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &v, false);
+    }
     match sched::read_proc_args(pid, environ, PROC_ARGS_MAX, &mut v) {
         Some(true) | None => {}
         Some(false) => if !environ {
@@ -9442,7 +9626,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/i915", b"/proc/cpufreq", b"/proc/thermal",
-                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
+                                     b"/proc/pcache", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
 /// The regular files `handle_open` generates through `gen_proc_system` (and
 /// the `/proc/sys/fs` ones), none of which is a RAMFS entry: stat must answer
 /// for them or they cannot be a bind-mount target.
@@ -9936,9 +10120,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     // refused every portal call ("Unable to open /proc/<pid>/root").
     // Mount servers re-read the path from the pointer they are handed, so a
     // rewritten path is forwarded from `root_buf` (NUL-terminated).
-    let mut root_buf = alloc::vec![0u8; HOST_PATH_MAX];
+    // Allocated only for /proc/<pid>/root: an unconditional 8 KiB zeroed Vec was ~7 % of an open/close.
+    let mut root_buf: Vec<u8> = Vec::new();
     let mut fwd_ptr = path_ptr;
     if let Some(rest) = proc_pid_root_rest(path) {
+        root_buf = alloc::vec![0u8; HOST_PATH_MAX];
         fwd_ptr = root_buf.as_ptr() as usize;
         root_buf[0] = b'/';
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
@@ -9969,93 +10155,23 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     let mut fifo_pending: Option<FifoWait> = None;
     let kind = if let Some(l) = self_link {
         VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
-    } else if let Some(lookup_path) = should_lookup_ramfs(path) {
-        if lookup_path == b"/dev/null" {
-            VnodeKind::DevNull
-        } else if lookup_path == b"/dev/zero" {
-            VnodeKind::DevZero
-        } else if lookup_path == b"/dev/full" {
-            VnodeKind::DevFull
-        } else if lookup_path == b"/dev/mem" {
-            // Linux open_port(): CAP_SYS_RAWIO in the initial namespace, else EPERM.
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_RAWIO) { return err_reply(-1); }
-            VnodeKind::DevMem { pos: 0 }
-        } else if lookup_path == b"/dev/urandom" || lookup_path == b"/dev/random" {
-            VnodeKind::DevUrandom
-        } else if lookup_path == b"/dev/watchdog" || lookup_path == b"/dev/watchdog0" {
-            // Linux: root-only (0600). One opener (EBUSY); opening starts the watchdog.
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return err_reply(-13); }
-            if let Err(e) = sched::wdtdev::open() { return err_reply(-e); }
-            VnodeKind::DevWatchdog
+    } else if let Some(lookup_path) = should_lookup_ramfs(path).filter(|_| !mount_only_path(path)) {
+        if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
+            // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
+            // the device cgroup was checked above; /dev/fb0 is root:video 0660.
+            if (maj, min) == (29, 0) && !xattr::may_access(&fb_meta(), &cred_of(pid), None, open_mask(flags)) {
+                return err_reply(-13); // EACCES
+            }
+            match cdev::dev_open_nocg(pid, false, maj, min, flags, Some(lookup_path)) {
+                Ok(k) => k,
+                Err(e) => return err_reply(e),
+            }
         } else if lookup_path == b"/dev/stdin" {
             VnodeKind::DevStdio { target_fd: 0 }
         } else if lookup_path == b"/dev/stdout" {
             VnodeKind::DevStdio { target_fd: 1 }
         } else if lookup_path == b"/dev/stderr" {
             VnodeKind::DevStdio { target_fd: 2 }
-        } else if lookup_path == b"/dev/tty" {
-            // The caller's *controlling* terminal — which for anything running
-            // under a terminal emulator is its pty slave, not the machine
-            // console. Resolving it to the console unconditionally is what a
-            // shell on a pty cannot survive: crossterm (reedline, brush) opens
-            // /dev/tty for its raw-mode handle and writes the ESC[6n cursor
-            // query there, so the prompt was painted on the framebuffer while
-            // the emulator holding the master saw nothing.
-            //
-            // A session whose controlling terminal is the console (the serial
-            // login's, see `tty_server::console_is_ctty_of`) gets the console
-            // object: the same one a dup'd stdin gives, and the reason a
-            // plain empty RamFile here used to return instant EOF and starve
-            // crossterm's input reader.
-            //
-            // Anything else has no controlling terminal — a daemon, a
-            // `setsid` child, a session whose pty hung up — and gets Linux's
-            // ENXIO. Until lane procfix (2026-10-18) that case got the
-            // console proxy too, which answered termios from whatever fd 0
-            // was: with stdin a pipe, sudo-rs "had a terminal" whose every
-            // termios call was ENOTTY (it carried a patch for it).
-            //
-            // O_PATH never reaches the driver on Linux: it only names the
-            // /dev/tty node, so it succeeds with no controlling terminal
-            // (bwrap's --dev opens its bind sources O_PATH, flatpak runs have
-            // no ctty). Only a real open gets ENXIO.
-            let sid = sched::current_sid();
-            match tty_server::pty::ctty_for_sid(sid) {
-                _ if flags & O_PATH != 0 => VnodeKind::DevStdio { target_fd: TTY_NODE_FD },
-                Some(n) => {
-                    if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
-                    VnodeKind::Pty { pair: n as u16, is_master: false }
-                }
-                None if tty_server::console_is_ctty_of(sid) => VnodeKind::DevStdio { target_fd: 0 },
-                None => return err_reply(-6), // ENXIO
-            }
-        } else if lookup_path == b"/dev/console" {
-            // Always the machine console, never a pty: /dev/console is the
-            // system's console device, not "whatever terminal I happen to be
-            // on". init and the getty write here on purpose.
-            VnodeKind::DevStdio { target_fd: 0 }
-        } else if let Some(vt) = vt_number(lookup_path).filter(|&v| v >= 2) {
-            // VT 2..6 carries a text session of its own — a pty pair whose
-            // master is the kernel (see "Text sessions" in
-            // servers/tty/src/vt.rs). The fd is that pair's slave, so termios,
-            // job control, TIOCSCTTY and `/dev/tty` resolution are the pty
-            // pool's, and the VT/KD ioctls are routed to this VT by sys_ioctl.
-            match tty_server::vt::session_open(vt as usize) {
-                Ok(pair) => VnodeKind::Pty { pair: pair as u16, is_master: false },
-                Err(e) => return err_reply(e),
-            }
-        } else if let Some(vt) = vt_number(lookup_path) {
-            // A virtual console. `seen` is snapshotted at open so a fresh
-            // /dev/tty0 is NOT immediately notification-readable: the contract
-            // is "the active VT changed since *this* open last looked", and an
-            // open that has never looked has to start from the truth on screen,
-            // or every consumer would process one phantom switch at start-up.
-            VnodeKind::DevVt { vt, seen: tty_server::vt::active() as u8 }
-        } else if lookup_path == b"/dev/fb0" {
-            if !xattr::may_access(&fb_meta(), &cred_of(pid), None, open_mask(flags)) {
-                return err_reply(-13); // EACCES
-            }
-            VnodeKind::DevFb { pos: 0 }
         } else if cgroupfs::is_path(lookup_path) {
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
@@ -10081,20 +10197,13 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             if !xattr::may_access(&blockdev_meta(dev), &cred_of(pid), None, open_mask(flags)) {
                 return err_reply(-13); // EACCES
             }
-            let pos = if flags & O_APPEND != 0 { block::dev_size(dev) } else { 0 };
-            VnodeKind::BlockDev { dev, pos }
+            cdev::block_open(dev, flags)
         } else if let Some(inst) = ptmx_inst(lookup_path) {
-            // Every open of the multiplexor is a *new* pair, not a new handle
-            // on a shared object — that is the whole ptmx contract, and what
-            // TIOCGPTN then reports. A devpts instance's ptmx allocates in
-            // that instance's number space.
-            if inst != 0 && !xattr::may_access(&ptmx_meta(inst), &cred_of(pid), None, open_mask(flags)) {
-                return err_reply(-13); // EACCES
-            }
-            match tty_server::pty::alloc_in(inst) {
-                Some(pair) => { pts_meta_init(pair, pid); VnodeKind::Pty { pair: pair as u16, is_master: true } }
-                // ENOSPC, as Linux's devpts answers at its pty limit.
-                None => { report_pool_full("pty", tty_server::pty::MAX_PTYS); return err_reply(-28) }
+            // Every open of the multiplexor is a *new* pair; a devpts instance's ptmx
+            // allocates in that instance's number space.
+            match cdev::ptmx_open(pid, inst, flags) {
+                Ok(k) => k,
+                Err(e) => return err_reply(e),
             }
         } else if let Some(n) = pts_number(lookup_path) {
             // The slave half. `slave_open` enforces the TIOCSPTLCK lock and the
@@ -10569,7 +10678,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
-        } else if let Some(k) = netctl_slot(sched::ns::netns_of(pid), lookup_path) {
+        } else if let Some(k) = if lookup_path.starts_with(b"/proc/sys/net/") { netctl_slot(sched::ns::netns_of(pid), lookup_path) } else { None } {
             // Per-netns sysctl; writing needs CAP_NET_ADMIN over the netns owner.
             let write = flags & 0o3 != 0;
             if write && !sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, sched::ns::netns_of(pid)), 12) {
@@ -10586,6 +10695,11 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else if lookup_path == b"/proc/cgroups" {
             match proc_snapshot(b"/tmp/.proc_cgroups", &cgroupfs::proc_cgroups(), false) {
+                Some(v) => v,
+                None    => return err_reply(-2),
+            }
+        } else if lookup_path == b"/proc/filesystems" {
+            match gen_filesystems() {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
@@ -10614,7 +10728,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
-        } else if lookup_path == b"/proc/meminfo" || lookup_path == b"/proc/uptime"
+        } else if !proc_synth_owned(lookup_path) && (lookup_path == b"/proc/meminfo" || lookup_path == b"/proc/uptime"
                || lookup_path == b"/proc/cmdline" || lookup_path == b"/proc/nvrm_state"
                || lookup_path == b"/proc/loadavg" || lookup_path == b"/proc/stat" || lookup_path == b"/proc/partitions" || lookup_path == b"/proc/diskstats"
                || lookup_path == b"/proc/self" || lookup_path == b"/proc/mounts"
@@ -10622,7 +10736,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                || lookup_path == b"/proc/sys/fs/nr_open" || lookup_path == b"/proc/sys/fs/file-max"
                || lookup_path == b"/proc/sys/fs/file-nr"
                || lookup_path == b"/proc/sys/kernel/random/boot_id" || lookup_path == b"/proc/sys/kernel/random/uuid"
-               || lookup_path == b"/proc/sys/fs/ovl_selftest" {
+               || lookup_path == b"/proc/sys/fs/ovl_selftest") {
             match gen_proc_system(lookup_path, host_root_of(pid)) {
                 Some(v) => {
                     if let VnodeKind::TmpFile { idx, .. } = v {
@@ -10649,52 +10763,21 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
             }
         } else {
             // General lookup for RAMFS, initrd, and mounts
-            let mut dev_num = None;
-            let mut notify_open = false;
-            let mut found = {
-                let devices = DYNAMIC_DEVICES.lock();
-                devices.iter()
-                    .find(|d| d.in_use && d.path.as_bytes() == lookup_path)
-                    .map(|d| {
-                        dev_num = Some((d.major, d.minor));
-                        notify_open = d.notify_open;
-                        VnodeKind::DynamicDevice { port: d.port, dev_id: d.dev_id, open_id: 0 }
-                    })
-            };
-            // Device node permissions (see dyn_dev_meta): evdev is root:input
-            // and the DRM primary node root:video, both 0660, as on Linux.
-            if let Some((maj, min)) = dev_num {
+            // A registered port-backed device (drm, evdev, ...): permissions by number
+            // (see dyn_dev_meta: evdev is root:input, the DRM primary node root:video, both
+            // 0660, as on Linux), then the common device open.
+            let mut found = None;
+            if let Some((maj, min, _)) = cdev::port_by_path(lookup_path) {
                 if !xattr::may_access(&dyn_dev_meta(maj, min), &cred_of(pid), None, open_mask(flags)) {
                     return err_reply(-13); // EACCES
                 }
-            }
-            // Claim the open identity out here, NOT inside the `.map()` above:
-            // that closure runs while the DYNAMIC_DEVICES guard is still held,
-            // and device_open_alloc takes another lock.
-            if let Some(VnodeKind::DynamicDevice { port, dev_id, open_id }) = &mut found {
-                *open_id = device_open_alloc();
-                if *open_id == 0 { return err_reply(-23); } // ENFILE
-                // The driver's ->open (register_device_notify_open): it may
-                // refuse, e.g. EBUSY from an exclusive device. A refused open
-                // never existed, so its identity is released without the
-                // VFS_CLOSE a real last close sends.
-                if notify_open {
-                    let mut m = Message::empty();
-                    m.tag = VFS_OPEN;
-                    m.data[0..8].copy_from_slice(&(*dev_id as u64).to_le_bytes());
-                    m.data[8..16].copy_from_slice(&(flags as u64).to_le_bytes());
-                    m.data[24..32].copy_from_slice(&(pid as u64).to_le_bytes());
-                    m.data[32..40].copy_from_slice(&(*open_id as u64).to_le_bytes());
-                    let r = call_port(*port, m);
-                    let rv = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]));
-                    if rv < 0 {
-                        if let Some(i) = device_open_idx(*open_id) { DEVICE_OPEN_REFS.lock()[i] = 0; }
-                        return err_reply(rv as i32);
-                    }
+                match cdev::dev_open_nocg(pid, false, maj, min, flags, Some(lookup_path)) {
+                    Ok(k) => found = Some(k),
+                    Err(e) => return err_reply(e),
                 }
             }
             if found.is_none() {
-                for entry in RAMFS {
+                for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
                     if lookup_path == entry.path {
                         found = Some(VnodeKind::RamFile { data: entry.data, pos: 0, is_dir: false });
                         break;
@@ -10818,6 +10901,8 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 t[idx].uid = u;
                 t[idx].gid = g;
             }
+            // Stable handle: the snapshot slot reports the inode path stat reports, not a fresh slot number.
+            TMP_FILES.lock()[idx].ino = proc_ino(path);
         }
     }
     // A regular tmpfs file gets its own open file description, so every
@@ -13788,13 +13873,13 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
 
     // Dynamic devices
     {
-        let devices = DYNAMIC_DEVICES.lock();
+        let devices = cdev::port_paths();
         let dir_len = dir_path.len();
         let mut seen_dirs: [Option<&'static str>; 4] = [None; 4]; // Avoid duplicate directory entries
 
-        for device in devices.iter() {
-            if device.in_use && device.path.as_bytes().starts_with(dir_path) {
-                let rel_path = &device.path[dir_len..];
+        for &device_path in devices.iter() {
+            if device_path.as_bytes().starts_with(dir_path) {
+                let rel_path = &device_path[dir_len..];
                 if rel_path.starts_with('/') {
                     let name = &rel_path[1..];
                     if let Some(slash_pos) = name.find('/') {
@@ -13807,7 +13892,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
                         // would show it twice — once from each pass. The index
                         // bookkeeping stays right because that pass already
                         // consumed a virtual_idx for it.
-                        let full = &device.path.as_bytes()[..dir_len + 1 + slash_pos];
+                        let full = &device_path.as_bytes()[..dir_len + 1 + slash_pos];
                         if RAMFS_DIRS.iter().any(|&d| d == full) { continue; }
 
                         // Check if we already added this directory
@@ -13940,18 +14025,31 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Messa
 
 /// Look up a file by absolute path in the initrd CPIO archive.
 /// Returns a `'static` slice to the raw file bytes, or `None` if not found.
+/// name (no leading slash or "./") -> contents, built once from the CPIO archive. stat / access / open of
+/// every path that reaches the RAMFS section used to walk the whole archive linearly (`parse_cpio_hex`
+/// was 2 % of a tmpfs stat). The first entry of a name wins, as in the walk.
+static INITRD_INDEX: spin::Once<alloc::collections::BTreeMap<&'static [u8], &'static [u8]>> = spin::Once::new();
+
 fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
+    if INITRD_BASE.load(atomic::Ordering::SeqCst) == 0 || INITRD_SIZE.load(atomic::Ordering::SeqCst) == 0 { return None; }
+    let idx = INITRD_INDEX.call_once(|| {
+        let mut m = alloc::collections::BTreeMap::new();
+        initrd_walk(&mut |name, data| { m.entry(name).or_insert(data); });
+        m
+    });
+    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    idx.get(query).copied()
+}
+
+fn initrd_walk(f: &mut dyn FnMut(&'static [u8], &'static [u8])) {
     let initrd_base = INITRD_BASE.load(atomic::Ordering::SeqCst);
     let initrd_size = INITRD_SIZE.load(atomic::Ordering::SeqCst);
-    if initrd_base == 0 || initrd_size == 0 { return None; }
+    if initrd_base == 0 || initrd_size == 0 { return; }
 
     let ptr = mm::phys_to_virt(initrd_base) as *const u8;
     let data: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, initrd_size) };
 
-    if data.len() < 6 || &data[0..6] != b"070701" { return None; }
-
-    // Strip leading slash from the query path for comparison.
-    let query = if path.starts_with(b"/") { &path[1..] } else { path };
+    if data.len() < 6 || &data[0..6] != b"070701" { return; }
 
     let mut offset = 0usize;
     loop {
@@ -13970,17 +14068,16 @@ fn find_in_initrd(path: &[u8]) -> Option<&'static [u8]> {
         if cpio_name.starts_with(b"/") { cpio_name = &cpio_name[1..]; }
 
         let file_off = (name_off + namesize + 3) & !3;
-        if cpio_name == query {
+        {
             let end = file_off + filesize;
             if end <= data.len() {
-                return Some(&data[file_off..end]);
+                f(cpio_name, &data[file_off..end]);
             }
         }
         let next_off = (file_off + filesize + 3) & !3;
         if next_off <= offset { break; }
         offset = next_off;
     }
-    None
 }
 
 fn parse_cpio_hex(s: &[u8]) -> usize {
@@ -14012,7 +14109,7 @@ fn is_duplicated(path: &[u8]) -> bool {
     
     let p = &abs_path[..len];
 
-    for entry in RAMFS {
+    for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
         if entry.path == p { return true; }
     }
     for &dir in RAMFS_DIRS {
@@ -16398,6 +16495,14 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
 }
 
 
+/// Declare the static char node `/dev/<name>` (a module `devnode` alias, Linux `modules.devname`) at
+/// boot: a placeholder dynamic device that stats, lists and opens like the real one; its first open
+/// loads the module (`char` alias), whose own registration replaces the placeholder. 0, or -EEXIST.
+pub fn create_boot_chardev(name: &str, _mode: u16, major: u32, minor: u32) -> i32 {
+    let path: &'static str = alloc::boxed::Box::leak(alloc::format!("/dev/{}", name).into_boxed_str());
+    cdev::add_pending(path, major, minor)
+}
+
 /// f2fs (and any mount server) answers an open of a character/block device
 /// node with `-(DEVNODE_BASE + (is_blk << 32 | rdev))`: the node's driver
 /// lives in the VFS, not in the filesystem.
@@ -16420,10 +16525,7 @@ fn open_dev_identity(path: &[u8]) -> Option<(bool, u32, u32)> {
             let (ma, mi) = dev_major_minor(block::dev_rdev(dev));
             return Some((true, ma, mi));
         }
-        let devices = DYNAMIC_DEVICES.lock();
-        if let Some(d) = devices.iter().find(|d| d.in_use && d.path.as_bytes() == path) {
-            return Some((false, d.major, d.minor));
-        }
+        if let Some((ma, mi, _)) = cdev::port_by_path(path) { return Some((false, ma, mi)); }
     }
     None
 }
@@ -16540,37 +16642,46 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 /// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
-fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, mode: u32) -> Message {
+fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
     let (major, minor) = dev_major_minor(rdev as u64);
-    let mut buf: Vec<u8> = Vec::new();
-    if is_blk {
-        if !block::path_for_rdev(major, minor, &mut buf) { return err_reply(-6); }
+    // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
+    let kind = if !is_blk && (136..=143).contains(&major) {
+        let n = ((major - 136) * 256 + minor) as usize;
+        if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
+        VnodeKind::Pty { pair: n as u16, is_master: false }
     } else {
-        let fixed: Option<&[u8]> = match (major, minor) {
-            (1, 1) => Some(b"/dev/mem"), (1, 3) => Some(b"/dev/null"), (1, 5) => Some(b"/dev/zero"), (1, 7) => Some(b"/dev/full"),
-            (1, 8) => Some(b"/dev/random"), (1, 9) => Some(b"/dev/urandom"),
-            (5, 0) => Some(b"/dev/tty"), (5, 1) => Some(b"/dev/console"),
-            (5, 2) => Some(b"/dev/ptmx"), (29, 0) => Some(b"/dev/fb0"),
-            _ => None,
-        };
-        if let Some(p) = fixed {
-            buf.extend_from_slice(p);
-        } else if major == 4 && (1..=63).contains(&minor) {
-            buf.extend_from_slice(b"/dev/tty");
-            push_decimal(&mut buf, minor);
-        } else if major >= 136 && major <= 143 {
-            buf.extend_from_slice(b"/dev/pts/");
-            push_decimal(&mut buf, (major - 136) * 256 + minor);
-        } else {
-            let devices = DYNAMIC_DEVICES.lock();
-            match devices.iter().find(|d| d.in_use && d.major == major && d.minor == minor && (major, minor) != (0, 0)) {
-                Some(d) => buf.extend_from_slice(d.path.as_bytes()),
-                None => return err_reply(-6), // ENXIO
+        match cdev::dev_open(pid, is_blk, major, minor, flags, None) {
+            Ok(k) => k,
+            Err(e) => return err_reply(e),
+        }
+    };
+    install_dev_fd(pid, kind, flags)
+}
+
+/// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
+/// a node that reached its driver through `devnode_open`).
+fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32) -> Message {
+    let installed = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(pid, &mut tbls) {
+            None => Err(-23),
+            Some(tbl) => match tbl.alloc_fd() {
+                None => Err(-24),
+                Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+            },
+        }
+    };
+    match installed {
+        Ok(fd) => val_reply(fd as u64),
+        Err(e) => {
+            match kind {
+                VnodeKind::DynamicDevice { port, dev_id, open_id } => device_close(port, dev_id, open_id),
+                VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair as usize, is_master),
+                _ => {}
             }
+            err_reply(e)
         }
     }
-    buf.push(0);
-    handle_open(pid, buf.as_ptr() as usize, flags, mode)
 }
 
 fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
@@ -16965,7 +17076,7 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
     // flatpak's --dev-bind-try /dev/dri, and the sandbox had no GPU.
     if raw.starts_with(b"/dev/") {
         if RAMFS_DIRS.iter().any(|&d| d == raw) { return err_reply(-22); }
-        let dynamic = DYNAMIC_DEVICES.lock().iter().any(|d| d.in_use && d.path.as_bytes() == raw);
+        let dynamic = cdev::port_by_path(raw).is_some();
         if dynamic { return err_reply(-22); }
     }
     if let Some(port) = find_mount_port(raw) {
@@ -17962,10 +18073,7 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
     } else if raw == b"/dev/fb0" {
         Some(fb_meta())
     } else {
-        let devices = DYNAMIC_DEVICES.lock();
-        devices.iter()
-            .find(|d| d.in_use && d.path.as_bytes() == raw)
-            .map(|d| dyn_dev_meta(d.major, d.minor))
+        cdev::port_by_path(raw).map(|(ma, mi, _)| dyn_dev_meta(ma, mi))
     };
     if let Some(meta) = dev_meta {
         if amode == 0 { return ok_reply(); }
@@ -18161,6 +18269,28 @@ pub fn translate_stat_owner_for_user(stat_ptr: usize) {
 ///
 /// FNV-1a over the path bytes is stable across calls and distinct per path.
 /// `salt` separates the tmpfs-dir / tmpfs-file / initrd namespaces.
+/// st_ino of a /proc node: a hash of its canonical path (`self` and `thread-self` resolved to the caller's
+/// tgid/tid), so stat, fstat and every lookup of one node agree and `/proc/self` is `/proc/<pid>`.
+fn proc_ino(path: &[u8]) -> u64 {
+    let path = strip_trailing_slash(path);
+    let mut buf = alloc::vec::Vec::with_capacity(path.len() + 24);
+    let rest = if path.starts_with(b"/proc/self") && (path.len() == 10 || path[10] == b'/') { Some((&path[10..], false)) }
+        else if path.starts_with(b"/proc/thread-self") && (path.len() == 17 || path[17] == b'/') { Some((&path[17..], true)) }
+        else { None };
+    match rest {
+        Some((tail, thread)) => {
+            use core::fmt::Write;
+            let mut num = alloc::string::String::new();
+            let _ = if thread { write!(num, "/proc/{}/task/{}", sched::current_tgid(), sched::current_pid()) }
+                    else { write!(num, "/proc/{}", sched::current_tgid()) };
+            buf.extend_from_slice(num.as_bytes());
+            buf.extend_from_slice(tail);
+        }
+        None => buf.extend_from_slice(path),
+    }
+    path_ino(&buf, 7)
+}
+
 fn path_ino(path: &[u8], salt: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
     for &b in path {
@@ -18736,8 +18866,10 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         // A pseudo-directory reports S_IFDIR with size 0. It used to report
         // S_IFREG with `size = data.len()`, i.e. the length of its own path —
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
-        VnodeKind::RamFile { is_dir: true, .. } => (S_IFDIR | 0o755, 0, 0),
-        VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64, 0),
+        // The same hash path stat uses, so stat and fstat of one pseudo-directory agree.
+        VnodeKind::RamFile { data, is_dir: true, .. } => (S_IFDIR | 0o755, 0, path_ino(data, 3)),
+        VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64,
+            RAMFS.iter().find(|e| e.data.as_ptr() == data.as_ptr()).map(|e| path_ino(e.path, 3)).unwrap_or(0)),
         VnodeKind::TmpFile { idx, .. } => {
             let t = TMP_FILES.lock();
             let e = &t[idx];
@@ -18868,14 +19000,18 @@ fn dev_node_rdev(path: &[u8]) -> u64 {
 /// the query is forwarded to mount servers as VFS_LSTAT rather than VFS_STAT.
 fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     let mut src = DevSrc::Path;
-    let mut r = stat_common_inner(path_ptr, stat_ptr, follow, &mut src);
+    if stat_ptr == 0 { return err_reply(-14); }
+    // One copy of the path for the whole call (it was read three times: inner, the ENOENT ownership
+    // check and the st_dev fill).
+    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let mut r = stat_common_inner(path_ptr, &pbuf[..plen], stat_ptr, follow, &mut src);
     // A mount port that refused definitively (ENOENT/ENOTDIR/EACCES) owns the path: tell the
     // kernel's stat wrapper (data[8] = 1) so it skips the is_directory + VFS_OPEN re-walks.
     if let DevSrc::Port(_) = src {
         // Only mounts below "/" (and outside the synthesised /proc /sys /dev trees): the root
         // filesystem's ENOENT is not final, `open` synthesises files there (/etc/mtab, resolv.conf, ...).
         if matches!(reply_val(&r), -2 | -20 | -13) {
-            if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
+            {
                 let p = &pbuf[..plen];
                 let under = |d: &[u8]| p.starts_with(d) && (p.len() == d.len() || p[d.len()] == b'/');
                 if !(under(b"/proc") || under(b"/sys") || under(b"/dev"))
@@ -18890,20 +19026,16 @@ fn stat_common(path_ptr: usize, stat_ptr: usize, follow: bool) -> Message {
     if reply_val(&r) == 0 {
         match src {
             DevSrc::Port(_) => fill_stat_dev(stat_ptr, src, &[], None),
-            DevSrc::Path => if let Some((pbuf, plen)) = read_cstr_raw(path_ptr) {
-                fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None);
-            },
+            DevSrc::Path => fill_stat_dev(stat_ptr, DevSrc::Path, &pbuf[..plen], None),
             DevSrc::Keep => {}
         }
     }
     r
 }
 
-fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
-    if stat_ptr == 0 { return err_reply(-14); }
-    let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
-    let path = &pbuf[..plen];
+fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
 
+    if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
     // (S_IFLNK 0777, size = target length), stat the directory it names.
     {
@@ -18961,7 +19093,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
         let Some((dir, owner, name)) = k else { return err_reply(-2) };
         let (u, g) = sched::cred::proc_dump_owner(owner);
         let mode = if dir { 0o040555 } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" { 0o100644 } else { 0o100444 };
-        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, path_ino(path, 7), u, g);
+        write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }
     // LeandrOS's diagnostic /proc files exist only in handle_open's chain;
@@ -18969,13 +19101,13 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
     if PROC_DIAG_FILES.contains(&strip_trailing_slash(path))
         // /proc/leandros_sd exists only where the SD driver registered its source.
         && (strip_trailing_slash(path) != b"/proc/leandros_sd" || PROC_SD.load(core::sync::atomic::Ordering::Acquire) != 0) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, path_ino(path, 7), 0, 0);
+        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
     // mount(2) of a bind onto one (OCI masked paths, lxcfs) stats its target.
-    if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) {
-        write_stat_full(stat_ptr, 0o100444, 1, 0, path_ino(path, 7), 0, 0);
+    if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path)) {
+        write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
 
@@ -18983,7 +19115,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir {
-                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, 1 + dir.as_ptr() as u64 & 0xFFFF);
+                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
                 return ok_reply();
             }
         }
@@ -19094,21 +19226,16 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
         }
         // Dynamic devices. Report the real st_rdev so a path-based stat of
         // /dev/dri/card0 agrees with fstat (libdrm derives 226:0 from it).
-        let dyn_rdev = {
-            let devices = DYNAMIC_DEVICES.lock();
-            devices.iter()
-                .find(|d| d.in_use && d.path.as_bytes() == lookup_path)
-                .map(|d| makedev(d.major, d.minor))
-        };
+        let dyn_rdev = cdev::port_by_path(lookup_path).map(|(ma, mi, _)| makedev(ma, mi));
         if let Some(rdev) = dyn_rdev {
             let m = dyn_dev_meta_rdev(rdev);
             write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, 4, m.uid, m.gid, rdev);
             return ok_reply();
         }
         // Static RamFS files.
-        for entry in RAMFS {
+        for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
             if lookup_path == entry.path {
-                write_stat(stat_ptr, 0o100444, entry.data.len() as u64, entry.path.as_ptr() as u64 & 0xFFFF);
+                write_stat(stat_ptr, 0o100444, entry.data.len() as u64, path_ino(entry.path, 3));
                 return ok_reply();
             }
         }
@@ -19165,6 +19292,7 @@ fn stat_common_inner(path_ptr: usize, stat_ptr: usize, follow: bool, src: &mut D
             write_stat(stat_ptr, 0o100555, data.len() as u64, path_ino(lookup_path, 3));
             return ok_reply();
         }
+    }
     }
 
     // Fall back to mounted filesystems.
@@ -19424,4 +19552,5 @@ impl fscore::serve::Host for FscoreHost {
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
+    fn jailed(&self) -> bool { sched::current_root_arc().map_or(false, |r| r.len() > 1) }
 }

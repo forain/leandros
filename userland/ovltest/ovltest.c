@@ -20,15 +20,45 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/sysmacros.h>
+#include <sys/syscall.h>
+#include <dirent.h>
+#include <sys/mman.h>
+#include <sys/statfs.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <sys/wait.h>
+
+/* Recursive removal with plain path syscalls (the `rm -rf` of this image fails on files below a subdirectory of a
+ * tmpfs instance, which left stale trees behind and made later groups see old upper data). */
+static void rmtree(const char *path)
+{
+    struct stat sb;
+    if (lstat(path, &sb)) return;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d = opendir(path); struct dirent *e; char (*names)[256] = NULL; int n = 0, cap = 0;
+        if (d) {
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                if (n == cap) { cap = cap ? cap * 2 : 64; names = realloc(names, (size_t)cap * 256); }
+                snprintf(names[n++], 256, "%s", e->d_name);
+            }
+            closedir(d);
+        }
+        for (int i = 0; i < n; i++) { char c[512]; snprintf(c, sizeof c, "%s/%s", path, names[i]); rmtree(c); }
+        free(names);
+        if (rmdir(path)) printf("# rmtree: rmdir %s failed errno=%d\n", path, errno);
+    } else if (unlink(path)) printf("# rmtree: unlink %s failed errno=%d\n", path, errno);
+}
 
 static int npass, nfail;
 
 static void check(const char *name, int ok)
 {
-    printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    if (ok) printf("PASS %s\n", name); else printf("FAIL %s (errno %d)\n", name, errno);
     if (ok) npass++; else nfail++;
 }
 
@@ -102,12 +132,531 @@ static void audit(const char *base, const char *tag)
     rmdir(dir);
 }
 
+/* ---- overlay mount / lookup / readdir (lane ovl1; read-only overlays) ---- */
+
+static char B[160];   /* base dir of the current run */
+
+/* The merged mount point is a fixed directory of the root file system (the mount table is keyed by backing path);
+ * the layers live under B (a fresh tmpfs instance, or /home when f2fs is served by fscore). */
+#define MPT "/mnt/ovlm"
+static void P(char *out, size_t n, const char *rel)
+{
+    if (rel[0] == 'M' && (rel[1] == 0 || rel[1] == '/')) snprintf(out, n, MPT "%s", rel + 1);
+    else snprintf(out, n, "%s/%s", B, rel);
+}
+
+static void mkd(const char *rel) { char p[256]; P(p, sizeof p, rel); mkdir(p, 0755); }
+static void mkf(const char *rel, const char *content)
+{
+    char p[256]; P(p, sizeof p, rel);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { if (content) write(fd, content, strlen(content)); close(fd); }
+}
+static void mkwh(const char *rel) { char p[256]; P(p, sizeof p, rel); mknod(p, S_IFCHR | 0, makedev(0, 0)); }
+static void opq(const char *rel, const char *v)
+{
+    char p[256]; P(p, sizeof p, rel);
+    setxattr(p, "trusted.overlay.opaque", v, 1, 0);
+}
+
+/* mount M with lowerdir/upperdir expressed relative to B (absolute paths are built here). */
+static int mnt(const char *opts)
+{
+    const char *m = MPT;
+    int r = mount("overlay", m, "overlay", 0, opts);
+    return r;
+}
+static void um(void) { if (umount(MPT)) { printf("# umount %s failed errno=%d, detaching\n", MPT, errno); umount2(MPT, MNT_DETACH); } }
+
+static int st_ok(const char *rel, mode_t *mode, off_t *size)
+{
+    char p[256]; struct stat sb; P(p, sizeof p, rel);
+    if (lstat(p, &sb)) return -errno;
+    if (mode) *mode = sb.st_mode;
+    if (size) *size = sb.st_size;
+    return 0;
+}
+static int exists(const char *rel) { return st_ok(rel, NULL, NULL) == 0; }
+static int absent(const char *rel) { return st_ok(rel, NULL, NULL) == -ENOENT; }
+static int content_is(const char *rel, const char *want)
+{
+    char p[256], buf[256]; P(p, sizeof p, rel);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n < 0) return 0;
+    buf[n] = 0;
+    return !strcmp(buf, want);
+}
+
+static int has_name(const char *rel, const char *name, int *count_out)
+{
+    char p[256]; P(p, sizeof p, rel);
+    DIR *d = opendir(p);
+    int found = 0, cnt = 0;
+    if (!d) return -1;
+    struct dirent *e;
+    while ((e = readdir(d))) { cnt++; if (!strcmp(e->d_name, name)) found++; }
+    closedir(d);
+    if (count_out) *count_out = cnt;
+    return found;
+}
+
+static void build_tree(void)
+{
+    char c[256];
+    rmtree(B);
+    mkdir(B, 0755);
+    mkdir(MPT, 0755);
+    mkd("L1"); mkd("L2"); mkd("U"); mkd("W");
+    mkf("L2/only2", "two"); mkf("L2/shadow", "lower2"); mkf("L1/shadow", "lower1");
+    mkd("L2/dir"); mkf("L2/dir/c2", "c2"); mkd("L1/dir"); mkf("L1/dir/c1", "c1");
+    mkf("L2/gone", "g"); mkwh("L1/gone");
+    mkd("L2/opq"); mkf("L2/opq/hidden", "h"); mkd("L1/opq"); mkf("L1/opq/shown", "s"); opq("L1/opq", "y");
+    mkd("L2/fd"); mkf("L2/fd/x", "x"); mkf("L1/fd", "file-over-dir");
+    mkd("L2/dd"); mkf("L1/dd", "x"); /* L1 file over L2 dir */
+    mkf("U/upfile", "up"); mkf("U/shadow", "upper");
+    mkwh("U/only2");  /* whiteout in upper hides L2 */
+    {
+        char l[256], t[256];
+        P(l, sizeof l, "L2/sl"); symlink("only2", l);
+        P(t, sizeof t, "L2/dirsl"); symlink("dir", t);
+    }
+}
+
+static void group_M(const char *tag)
+{
+    char c[NAME_N], o[1200], l1[256], l2[256], u[256], w[256];
+    P(l1, sizeof l1, "L1"); P(l2, sizeof l2, "L2"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_M_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    snprintf(o, sizeof o, "lowerdir=%s:%s", l1, l2);
+    T("mount_multi_lower", mnt(o) == 0);
+    T("mounted_content", content_is("M/only2", "two"));
+    um();
+    snprintf(o, sizeof o, "lowerdir=%s", l1);
+    T("mount_single_lower", mnt(o) == 0); um();
+    T("mount_no_lowerdir_einval", mnt("userxattr") == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s", l1, u);
+    T("upper_without_work_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,bogus=1", l1);
+    T("unknown_opt_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=on", l1);
+    T("metacopy_on_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,redirect_dir=on", l1);
+    T("redirect_dir_on_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,index=on", l1);
+    T("index_on_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,volatile,redirect_dir=off,xino=auto,index=off", l1);
+    T("accepted_opts", mnt(o) == 0); um();
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, w);
+    T("upper_work_ok", mnt(o) == 0);
+    { char f[256]; P(f, sizeof f, "M/newfile"); int fd = open(f, O_WRONLY | O_CREAT, 0644);
+      { int e = errno; snprintf(c, sizeof c, "%s_M_upper_work_write_ok", tag); check(c, fd >= 0 && e >= 0); } if (fd >= 0) close(fd); }
+    um();
+    { char uw[256]; snprintf(uw, sizeof uw, "%s/inside", u); mkdir(uw, 0755);
+      snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, uw);
+      T("work_inside_upper_einval", mnt(o) == -1 && errno == EINVAL); }
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, u);
+    T("work_eq_upper_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s/nonexistent", B);
+    T("missing_lower_enoent", mnt(o) == -1 && errno == ENOENT);
+    { char f[256]; P(f, sizeof f, "L2/only2"); snprintf(o, sizeof o, "lowerdir=%s", f);
+      T("file_lower_enotdir", mnt(o) == -1 && errno == ENOTDIR); }
+    /* escaped colon in a path */
+    mkd("a:b");
+    { char e[256]; snprintf(e, sizeof e, "%s/a\\:b", B); snprintf(o, sizeof o, "lowerdir=%s:%s", e, l1);
+      T("escaped_colon", mnt(o) == 0); um(); }
+    /* relative lowerdir after chdir */
+    { char cwd[256]; getcwd(cwd, sizeof cwd);
+      if (chdir(B) == 0) { T("relative_lowerdir", mnt("lowerdir=L1:L2") == 0); um(); chdir(cwd); }
+      else T("relative_lowerdir", 0); }
+    /* symlinked lowerdir */
+    { char sl[256]; P(sl, sizeof sl, "lnk"); symlink("L1", sl);
+      snprintf(o, sizeof o, "lowerdir=%s", sl); T("symlinked_lowerdir", mnt(o) == 0); um(); unlink(sl); }
+    /* 500 layers ok, 501 EINVAL */
+    { static char big[500 * 40]; size_t n = snprintf(big, sizeof big, "lowerdir=");
+      for (int i = 0; i < 501; i++) { n += snprintf(big + n, sizeof big - n, "%s%s", i ? ":" : "", l1); }
+      /* l1 path is ~30 bytes: 501 entries can exceed a page; only the count check matters */
+      snprintf(c, sizeof c, "%s_M_501_layers", tag); errno = 0;
+      check(c, mnt(big) == -1 && (errno == EINVAL || errno == ENAMETOOLONG)); }
+    /* lower mount busy while overlay mounted */
+    snprintf(o, sizeof o, "lowerdir=%s:%s", l1, l2);
+    if (mnt(o) == 0) {
+        char mi[8192]; int fd = open("/proc/self/mountinfo", O_RDONLY); ssize_t n = fd >= 0 ? read(fd, mi, sizeof mi - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n > 0) mi[n] = 0;
+        T("mountinfo_overlay", n > 0 && strstr(mi, " overlay ") != NULL);
+        { char base[160]; snprintf(base, sizeof base, "%s", B); char *sl = strrchr(base, '/'); if (sl) *sl = 0;
+          T("lower_mount_umount_ebusy", umount(base) == -1 && errno == EBUSY); }
+        um();
+    }
+    T("umount_unmounted_einval", umount(l1) == -1);
+#undef T
+}
+
+static void group_L(const char *tag)
+{
+    char c[NAME_N], o[1200], l1[256], l2[256], u[256], w[256];
+    P(l1, sizeof l1, "L1"); P(l2, sizeof l2, "L2"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    snprintf(o, sizeof o, "lowerdir=%s:%s,upperdir=%s,workdir=%s", l1, l2, u, w);
+    if (mnt(o) != 0) { snprintf(c, sizeof c, "%s_L_mount", tag); check(c, 0); return; }
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_L_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    char t[256]; struct stat sb, sd; mode_t md;
+    T("upper_whiteout_hides_lower", absent("M/only2"));
+    T("lower_whiteout_hides_lower2", absent("M/gone"));
+    T("upper_shadows_lowers", content_is("M/shadow", "upper"));
+    T("upper_only_visible", content_is("M/upfile", "up"));
+    T("merged_dir_lower1_child", content_is("M/dir/c1", "c1"));
+    T("merged_dir_lower2_child", content_is("M/dir/c2", "c2"));
+    T("opaque_dir_hides_lower2", exists("M/opq/shown") && absent("M/opq/hidden"));
+    T("file_over_dir_is_file", st_ok("M/fd", &md, NULL) == 0 && S_ISREG(md) && st_ok("M/fd/x", NULL, NULL) == -ENOTDIR);
+    T("file_over_lowerdir", st_ok("M/dd", &md, NULL) == 0 && S_ISREG(md));
+    T("symlink_lstat", st_ok("M/sl", &md, NULL) == 0 && S_ISLNK(md));
+    P(t, sizeof t, "M/sl"); { char b[64]; ssize_t n = readlink(t, b, sizeof b - 1);
+      T("readlink", n == 5 && !memcmp(b, "only2", 5)); }
+    T("symlink_followed_dir", content_is("M/dirsl/c2", "c2"));
+    T("enoent", absent("M/nonexistent") && absent("M/dir/nonexistent"));
+    /* attrs */
+    P(t, sizeof t, "M/shadow"); stat(t, &sb);
+    P(t, sizeof t, "M/dir"); stat(t, &sd);
+    { char m[256]; struct stat sm; P(m, sizeof m, "M"); stat(m, &sm);
+      T("st_dev_same", sb.st_dev == sd.st_dev && sm.st_dev == sb.st_dev); }
+    { struct statfs sf; char m[256]; P(m, sizeof m, "M");
+      T("statfs_magic", statfs(m, &sf) == 0 && (unsigned)sf.f_type == 0x794c7630u); }
+    { char m[256]; struct stat sm, sbk; P(m, sizeof m, "M"); stat(m, &sm); stat(B, &sbk);
+      T("st_dev_differs_from_backing", sm.st_dev != sbk.st_dev); }
+    /* reading data with mmap */
+    { P(t, sizeof t, "M/dir/c2"); int fd = open(t, O_RDONLY); char *mp = fd >= 0 ? mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+      T("mmap_read", mp != MAP_FAILED && !memcmp(mp, "c2", 2)); if (mp != MAP_FAILED) munmap(mp, 4096); if (fd >= 0) close(fd); }
+    /* xattrs */
+    { char l[256]; P(t, sizeof t, "M/opq"); ssize_t n = llistxattr(t, l, sizeof l);
+      T("private_xattr_hidden", n == 0);
+      T("private_xattr_get_hidden", getxattr(t, "trusted.overlay.opaque", l, sizeof l) == -1 && (errno == ENODATA || errno == EOPNOTSUPP));
+      T("private_user_xattr_get_eopnotsupp", getxattr(t, "user.overlay.opaque", l, sizeof l) == -1 && errno == EOPNOTSUPP); }
+    um();
+    /* lower-only overlay */
+    snprintf(o, sizeof o, "lowerdir=%s:%s", l1, l2);
+    T("lower_only_mount", mnt(o) == 0);
+    T("lower_only_lower1_wins", content_is("M/shadow", "lower1"));
+    T("lower_only_lower2_file", content_is("M/only2", "two"));
+    T("lower_only_whiteout", absent("M/gone"));
+    um();
+#undef T
+}
+
+static void group_R(const char *tag)
+{
+    char c[NAME_N], o[1200], l1[256], l2[256], u[256], w[256];
+    P(l1, sizeof l1, "L1"); P(l2, sizeof l2, "L2"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    snprintf(o, sizeof o, "lowerdir=%s:%s,upperdir=%s,workdir=%s", l1, l2, u, w);
+    if (mnt(o) != 0) { snprintf(c, sizeof c, "%s_R_mount", tag); check(c, 0); return; }
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_R_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    int cnt = 0;
+    T("root_has_dir_once", has_name("M", "dir", &cnt) == 1);
+    T("root_no_dup_shadow", has_name("M", "shadow", NULL) == 1);
+    T("dots_once", has_name("M", ".", NULL) == 1 && has_name("M", "..", NULL) == 1);
+    T("whiteout_not_listed", has_name("M", "gone", NULL) == 0 && has_name("M", "only2", NULL) == 0);
+    T("upper_file_listed", has_name("M", "upfile", NULL) == 1);
+    T("merged_dir_set", has_name("M/dir", "c1", NULL) == 1 && has_name("M/dir", "c2", &cnt) == 1 && cnt == 4);
+    T("opaque_cuts", has_name("M/opq", "shown", &cnt) == 1 && cnt == 3);
+    /* d_type and d_ino == st_ino */
+    { char p[256]; P(p, sizeof p, "M"); DIR *d = opendir(p); struct dirent *e; int okt = 1, oki = 1, n = 0;
+      while (d && (e = readdir(d))) {
+          if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+          char q[300]; struct stat sb; snprintf(q, sizeof q, "%s/%s", p, e->d_name);
+          if (lstat(q, &sb)) { okt = 0; continue; }
+          n++;
+          unsigned want = S_ISDIR(sb.st_mode) ? DT_DIR : S_ISLNK(sb.st_mode) ? DT_LNK : S_ISREG(sb.st_mode) ? DT_REG : 0;
+          if (want && e->d_type != want) okt = 0;
+          if (e->d_ino != sb.st_ino) oki = 0;
+      }
+      if (d) closedir(d);
+      T("d_type_matches", okt && n > 5); T("d_ino_eq_st_ino", oki); }
+    um();
+    /* many entries with a tiny getdents buffer, telldir/seekdir */
+    {
+        char d1[256]; P(d1, sizeof d1, "L1/many");
+        mkdir(d1, 0755);
+        for (int i = 0; i < 1500; i++) { char f[300]; snprintf(f, sizeof f, "%s/f%04d", d1, i); close(open(f, O_WRONLY | O_CREAT, 0644)); }
+        char d2[256]; P(d2, sizeof d2, "L2/many"); mkdir(d2, 0755);
+        for (int i = 1000; i < 3000; i++) { char f[300]; snprintf(f, sizeof f, "%s/f%04d", d2, i); close(open(f, O_WRONLY | O_CREAT, 0644)); }
+        snprintf(o, sizeof o, "lowerdir=%s:%s", l1, l2);
+        if (mnt(o) == 0) {
+            char mp[256]; P(mp, sizeof mp, "M/many");
+            int fd = open(mp, O_RDONLY | O_DIRECTORY);
+            char buf[128]; long n; int total = 0; int bad = 0;
+            while ((n = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0) {
+                for (long off = 0; off < n;) { unsigned short rl = *(unsigned short *)(buf + off + 16); char *nm = buf + off + 19;
+                    if (strcmp(nm, ".") && strcmp(nm, "..")) total++;
+                    off += rl; }
+            }
+            if (n < 0) bad = 1;
+            close(fd);
+            T("many_entries_small_buffer", !bad && total == 3000);
+            DIR *d = opendir(mp); struct dirent *e; int k = 0; long pos = 0; char first[64] = "";
+            while (d && (e = readdir(d))) { if (++k == 100) { pos = telldir(d); } if (k == 101) snprintf(first, sizeof first, "%s", e->d_name); }
+            int again = 0;
+            if (d) { seekdir(d, pos); e = readdir(d); again = e && !strcmp(e->d_name, first); closedir(d); }
+            T("telldir_seekdir_roundtrip", pos != 0 && again);
+            um();
+        } else T("many_mount", 0);
+    }
+#undef T
+}
+
+
+/* ---- writable overlays (lane ovl2): copy-up (C), namespace + mounter credentials (N) ---- */
+
+static const char *OPQ = "trusted.overlay.opaque";
+static int UX;   /* userxattr variant */
+
+static void rawwrite(const char *rel, const char *data, size_t n)
+{
+    char p[256]; P(p, sizeof p, rel);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { write(fd, data, n); close(fd); }
+}
+static int rawcontent(const char *rel, const char *want) { return content_is(rel, want); }
+static int rw_mount(int flags)
+{
+    char o[1200], l1[256], u[256], w[256];
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s%s", l1, u, w, UX ? ",userxattr" : "");
+    return mount("overlay", MPT, "overlay", flags, o);
+}
+static void build_rw_tree(void)
+{
+    char c[256], p[256];
+    for (int i = 0; i < 4; i++) if (umount2(MPT, MNT_DETACH)) break;   /* a mount leaked by a failed test */
+    rmtree(B);
+    mkdir(B, 0755); mkdir(MPT, 0755);
+    mkd("L1"); mkd("U"); mkd("W");
+    mkf("L1/f", "lower-file"); mkf("L1/t", "ttt"); mkf("L1/gone", "g"); mkf("L1/mv", "mv-data"); mkf("L1/ln", "link-data");
+    mkf("L1/x", "xattr-file"); mkf("L1/times", "tt");
+    P(p, sizeof p, "L1/ro"); { int fd = open(p, O_WRONLY | O_CREAT, 0444); if (fd >= 0) { write(fd, "readonly", 8); close(fd); } }
+    mkd("L1/d"); mkf("L1/d/x", "dx"); mkd("L1/e"); mkf("L1/e/y", "ey"); mkd("L1/mvd"); mkf("L1/mvd/z", "z");
+    mkd("L1/cd"); mkf("L1/cd/k", "k");
+    P(p, sizeof p, "L1/fifo"); mkfifo(p, 0640);
+    { char l[256]; P(l, sizeof l, "L1/sl"); symlink("f", l); }
+    P(p, sizeof p, "L1/big");
+    { int fd = open(p, O_WRONLY | O_CREAT, 0644);
+      if (fd >= 0) { char blk[4096]; memset(blk, 'A', sizeof blk); pwrite(fd, blk, sizeof blk, 0); memset(blk, 'Z', sizeof blk);
+                     pwrite(fd, blk, sizeof blk, 200 * 1024); ftruncate(fd, 300 * 1024); close(fd); } }
+    P(p, sizeof p, "L1/x"); setxattr(p, "user.keep", "kv", 2, 0);
+    P(p, sizeof p, "L1/times"); { struct timespec ts[2] = {{1000000, 0}, {2000000, 0}}; utimensat(AT_FDCWD, p, ts, 0); }
+}
+static int is_whiteout_raw(const char *rel)
+{
+    char p[256]; struct stat sb; P(p, sizeof p, rel);
+    return lstat(p, &sb) == 0 && S_ISCHR(sb.st_mode) && sb.st_rdev == 0;
+}
+static int xattr_y(const char *rel)
+{
+    char p[256], v[8]; P(p, sizeof p, rel);
+    return getxattr(p, OPQ, v, sizeof v) == 1 && v[0] == 'y';
+}
+
+static void group_C(const char *tag)
+{
+    char c[NAME_N], p[256], q[256]; struct stat sb, sl;
+    OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
+    build_rw_tree();
+    const char *t = UX ? "ux" : "tx";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_C%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    T("mount", rw_mount(0) == 0);
+    T("read_lower", content_is("M/f", "lower-file"));
+    { P(p, sizeof p, "M/f"); int fd = open(p, O_WRONLY | O_APPEND); T("open_wronly", fd >= 0);
+      if (fd >= 0) { T("append_write", write(fd, "+x", 2) == 2); close(fd); } }
+    T("append_content", content_is("M/f", "lower-file+x"));
+    T("lower_untouched", rawcontent("L1/f", "lower-file"));
+    T("upper_has_copy", exists("U/f") && content_is("U/f", "lower-file+x"));
+    { P(p, sizeof p, "M/t"); int fd = open(p, O_WRONLY | O_TRUNC); T("open_trunc", fd >= 0);
+      if (fd >= 0) { write(fd, "n", 1); close(fd); } }
+    T("trunc_content", content_is("M/t", "n") && rawcontent("L1/t", "ttt"));
+    P(p, sizeof p, "M/ro"); T("chmod", chmod(p, 0600) == 0);
+    T("chmod_mode", lstat(p, &sb) == 0 && (sb.st_mode & 07777) == 0600);
+    P(q, sizeof q, "L1/ro"); T("chmod_lower_intact", lstat(q, &sl) == 0 && (sl.st_mode & 07777) == 0444);
+    T("chmod_data_copied", content_is("M/ro", "readonly"));
+    P(p, sizeof p, "M/times"); P(q, sizeof q, "U/times");
+    T("chown", chown(p, 123, 456) == 0 && lstat(p, &sb) == 0 && sb.st_uid == 123 && sb.st_gid == 456);
+    T("times_preserved", lstat(p, &sb) == 0 && sb.st_mtime == 2000000);
+    P(p, sizeof p, "M/x"); T("xattr_visible", getxattr(p, "user.keep", c, 8) == 2);
+    T("setxattr", setxattr(p, "user.new", "nv", 2, 0) == 0);
+    P(q, sizeof q, "U/x");
+    { char v[8]; T("upper_xattrs", getxattr(q, "user.keep", v, 8) == 2 && getxattr(q, "user.new", v, 8) == 2);
+      P(q, sizeof q, "L1/x"); T("lower_no_new_xattr", getxattr(q, "user.new", v, 8) == -1 && errno == ENODATA); }
+    P(p, sizeof p, "M/x"); T("removexattr", removexattr(p, "user.new") == 0);
+    { char l[256]; P(p, sizeof p, "M/x"); ssize_t n = listxattr(p, l, sizeof l); T("overlay_xattr_hidden", n == 10 && !strstr(l, "overlay")); }
+    /* big sparse file */
+    P(p, sizeof p, "M/big");
+    { int fd = open(p, O_RDWR); T("big_open", fd >= 0);
+      if (fd >= 0) { char b[8]; pwrite(fd, "Q", 1, 100); T("big_write", pread(fd, b, 1, 100) == 1 && b[0] == 'Q');
+        T("big_tail_a", pread(fd, b, 1, 0) == 1 && b[0] == 'A'); T("big_mid_z", pread(fd, b, 1, 200 * 1024 + 7) == 1 && b[0] == 'Z');
+        T("big_hole_zero", pread(fd, b, 1, 100 * 1024) == 1 && b[0] == 0); T("big_size", fstat(fd, &sb) == 0 && sb.st_size == 300 * 1024); close(fd); } }
+    /* mmap: a shared read-only mapping made after a write through the overlay sees the data (a mapping that is
+     * live while the file is written keeps its old frame: shared-writable and live-coherent mmap of overlay files
+     * is not supported) */
+    P(p, sizeof p, "M/mv");
+    { int fd = open(p, O_RDWR); T("mmap_open", fd >= 0);
+      if (fd >= 0) { char b[8] = {0}; T("mmap_pwrite", pwrite(fd, "MMAPPED", 7, 0) == 7);
+        char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0); T("mmap_ok", m != MAP_FAILED);
+        if (m != MAP_FAILED) { T("mmap_read_new_data", memcmp(m, "MMAPPED", 7) == 0); munmap(m, 4096); }
+        T("mmap_coherent_read", pread(fd, b, 7, 0) == 7 && !memcmp(b, "MMAPPED", 7)); close(fd); }
+      T("mmap_lower_intact", rawcontent("L1/mv", "mv-data")); }
+    /* directory + special + symlink copy-up */
+    P(p, sizeof p, "M/cd"); T("dir_chmod", chmod(p, 0700) == 0 && lstat(p, &sb) == 0 && (sb.st_mode & 07777) == 0700);
+    T("dir_contents_kept", content_is("M/cd/k", "k"));
+    P(p, sizeof p, "M/fifo"); T("fifo_chmod", chmod(p, 0600) == 0 && lstat(p, &sb) == 0 && S_ISFIFO(sb.st_mode) && (sb.st_mode & 07777) == 0600);
+    P(p, sizeof p, "M/sl"); T("symlink_lchown", lchown(p, 7, 8) == 0 && lstat(p, &sb) == 0 && S_ISLNK(sb.st_mode) && sb.st_uid == 7);
+    { char b[16]; ssize_t n = readlink(p, b, sizeof b); T("symlink_target", n == 1 && b[0] == 'f'); }
+    /* workdir is empty after the operations; stale entries are removed at the next mount */
+    { char w[256]; P(w, sizeof w, "W/work"); int n = 0; DIR *d = opendir(w); struct dirent *e;
+      if (d) { while ((e = readdir(d))) if (e->d_name[0] != '.') n++; closedir(d); } T("work_clean", d && n == 0); }
+    um();
+    rawwrite("W/work/#dead", "x", 1);
+    T("remount", rw_mount(0) == 0);
+    T("stale_work_removed", absent("W/work/#dead"));
+    T("data_persisted", content_is("M/f", "lower-file+x") && content_is("M/mv", "MMAPPED"));
+    um();
+    T("ro_mount", rw_mount(MS_RDONLY) == 0);
+    { P(p, sizeof p, "M/f"); int fd = open(p, O_WRONLY); int e = errno; T("ro_open_erofs", fd == -1 && e == EROFS); if (fd >= 0) close(fd); }
+    um();
+#undef T
+}
+
+static void group_N(const char *tag)
+{
+    char c[NAME_N], p[256], q[256]; struct stat sb, s2;
+    OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
+    build_rw_tree();
+    const char *t = UX ? "ux" : "tx";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_N%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    T("mount", rw_mount(0) == 0);
+    P(p, sizeof p, "M/newdir"); T("mkdir", mkdir(p, 0750) == 0 && exists("U/newdir") && !exists("L1/newdir"));
+    P(p, sizeof p, "M/newdir/n"); { int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0640); T("create", fd >= 0); if (fd >= 0) { write(fd, "nn", 2); close(fd); } }
+    T("create_content", content_is("M/newdir/n", "nn") && content_is("U/newdir/n", "nn"));
+    { int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0640); int e = errno; T("create_excl_eexist", fd == -1 && e == EEXIST); }
+    P(p, sizeof p, "M/newfifo"); T("mknod_fifo", mkfifo(p, 0600) == 0 && lstat(p, &sb) == 0 && S_ISFIFO(sb.st_mode));
+    P(p, sizeof p, "M/newsl"); T("symlink", symlink("tgt", p) == 0 && lstat(p, &sb) == 0 && S_ISLNK(sb.st_mode));
+    /* unlink of a lower file: whiteout in upper */
+    P(p, sizeof p, "M/gone"); T("unlink_lower", unlink(p) == 0 && absent("M/gone"));
+    T("whiteout_in_upper", is_whiteout_raw("U/gone"));
+    T("lower_kept", rawcontent("L1/gone", "g"));
+    T("readdir_hides", has_name("M", "gone", NULL) == 0);
+    { int fd; P(p, sizeof p, "M/gone"); fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644); T("recreate_over_whiteout", fd >= 0);
+      if (fd >= 0) { write(fd, "new", 3); close(fd); } T("recreate_content", content_is("M/gone", "new")); }
+    /* unlink of an upper-only file: no whiteout */
+    P(p, sizeof p, "M/newdir/n"); T("unlink_upper", unlink(p) == 0 && absent("U/newdir/n"));
+    /* rmdir + mkdir = opaque */
+    P(p, sizeof p, "M/e"); T("rmdir_nonempty", rmdir(p) == -1 && errno == ENOTEMPTY);
+    P(q, sizeof q, "M/e/y"); T("unlink_in_dir", unlink(q) == 0);
+    T("rmdir_lower_dir", rmdir(p) == 0 && absent("M/e") && is_whiteout_raw("U/e"));
+    T("mkdir_over_whiteout", mkdir(p, 0755) == 0 && exists("M/e"));
+    T("new_dir_opaque", xattr_y("U/e"));
+    { int n = 0; T("new_dir_empty", has_name("M/e", "y", &n) == 0 && n == 2); }
+    /* rename */
+    P(p, sizeof p, "M/mv"); P(q, sizeof q, "M/mv2"); T("rename_file", rename(p, q) == 0 && absent("M/mv") && content_is("M/mv2", "mv-data"));
+    T("rename_whiteout_src", is_whiteout_raw("U/mv"));
+    T("rename_lower_kept", rawcontent("L1/mv", "mv-data"));
+    P(p, sizeof p, "M/mvd"); P(q, sizeof q, "M/mvd2"); T("rename_lower_dir_exdev", rename(p, q) == -1 && errno == EXDEV);
+    P(p, sizeof p, "M/newdir"); P(q, sizeof q, "M/newdir2"); T("rename_upper_dir", rename(p, q) == 0 && exists("M/newdir2") && absent("M/newdir"));
+    { P(p, sizeof p, "M/f"); P(q, sizeof q, "M/mv2");
+      T("rename_noreplace_eexist", syscall(SYS_renameat2, AT_FDCWD, p, AT_FDCWD, q, 1) == -1 && errno == EEXIST);
+      T("rename_exchange_einval", syscall(SYS_renameat2, AT_FDCWD, p, AT_FDCWD, q, 2) == -1 && errno == EINVAL); }
+    /* hard link */
+    P(p, sizeof p, "M/ln"); P(q, sizeof q, "M/ln2"); T("link", link(p, q) == 0);
+    T("link_same_inode", lstat(p, &sb) == 0 && lstat(q, &s2) == 0 && sb.st_ino == s2.st_ino && sb.st_nlink == 2);
+    T("link_content", content_is("M/ln2", "link-data") && rawcontent("L1/ln", "link-data"));
+    /* readdir merged */
+    T("readdir_new", has_name("M", "mv2", NULL) == 1 && has_name("M", "mv", NULL) == 0 && has_name("M", "newdir2", NULL) == 1);
+    /* mounter credentials: an unprivileged caller creates into a 0777 dir; files belong to the caller */
+    P(p, sizeof p, "M/d"); chmod(p, 0777);
+    {
+        pid_t pid = fork();
+        if (pid == 0) {
+            char a[256], b[256]; P(a, sizeof a, "M/d/uc"); P(b, sizeof b, "M/d/x");
+            if (setgid(1000) || setuid(1000)) _exit(10);
+            int fd = open(a, O_WRONLY | O_CREAT | O_EXCL, 0644); if (fd < 0) _exit(11); write(fd, "u", 1); close(fd);
+            if (unlink(b) != 0) _exit(12);
+            if (mkdir(a, 0755) != -1) _exit(13);
+            _exit(0);
+        }
+        int st = 0; waitpid(pid, &st, 0);
+        T("user_create_unlink", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    T("user_owner", lstat((P(p, sizeof p, "M/d/uc"), p), &sb) == 0 && sb.st_uid == 1000 && sb.st_gid == 1000);
+    T("user_owner_upper", lstat((P(p, sizeof p, "U/d/uc"), p), &sb) == 0 && sb.st_uid == 1000);
+    T("user_unlink_whiteout", is_whiteout_raw("U/d/x"));
+    {   /* an unprivileged caller may not write a 0600 root file */
+        P(p, sizeof p, "M/ro"); chmod(p, 0600);
+        pid_t pid = fork();
+        if (pid == 0) { if (setgid(1000) || setuid(1000)) _exit(10); int fd = open(p, O_WRONLY); _exit(fd < 0 && errno == EACCES ? 0 : 1); }
+        int st = 0; waitpid(pid, &st, 0);
+        T("user_eacces", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    um();
+    T("remount_persisted", rw_mount(0) == 0 && absent("M/gone") == 0 && content_is("M/gone", "new") && absent("M/mv") && content_is("M/mv2", "mv-data"));
+    um();
+#undef T
+}
+
+static void rw_groups(const char *base, const char *tag)
+{
+    snprintf(B, sizeof B, "%s/.ovl2", base);
+    for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); }
+    char c[256]; rmtree(B);
+}
+
+static void ovl_groups(const char *base, const char *tag)
+{
+    snprintf(B, sizeof B, "%s/.ovl1", base);
+    build_tree();
+    group_M(tag);
+    group_L(tag);
+    group_R(tag);
+    rw_groups(base, tag);
+    char c[256]; rmtree(B);
+}
+
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
+
+    if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "") == 0) {
+        mkdir("/mnt/ovlt/e", 0755); int f0 = open("/mnt/ovlt/e/y", O_CREAT | O_WRONLY, 0644); close(f0);
+        int dfd = open("/mnt/ovlt/e", O_RDONLY | O_DIRECTORY | O_NOFOLLOW); struct stat q; char pb[64];
+        check("tmpfs_dirfd_open", dfd >= 0);
+        check("tmpfs_dirfd_fstatat", fstatat(dfd, "y", &q, AT_SYMLINK_NOFOLLOW) == 0);
+        check("tmpfs_dirfd_faccessat", faccessat(dfd, "y", W_OK, 0) == 0);
+        int fy = openat(dfd, "y", O_RDONLY | O_NOFOLLOW); check("tmpfs_dirfd_openat", fy >= 0); if (fy >= 0) { check("tmpfs_dirfd_fstat", fstat(fy, &q) == 0); close(fy); }
+        check("tmpfs_dirfd_unlinkat", unlinkat(dfd, "y", 0) == 0); (void)pb;
+        close(dfd); rmtree("/mnt/ovlt/e"); umount("/mnt/ovlt");
+    }
     audit("/tmp", "tmpfs");
     audit("/home", "f2fs");
+    mkdir("/mnt/ovlt", 0755);
+    if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "") == 0) {
+        ovl_groups("/mnt/ovlt", "tmpfs");
+        umount("/mnt/ovlt");
+    } else check("tmpfs_instance_mount", 0);
+    /* Layers on the legacy mounts (the default /tmp tmpfs root and /home f2fs): the generic VfsFs adapter. */
+    /* Layers on the legacy mounts (the default /tmp tmpfs root and /home f2fs): the generic VfsFs adapter
+     * (`ovl.vfsfs=0` on the command line turns it off). */
+    {   char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
+        if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
+        if (!strstr(cl, "ovl.vfsfs=0")) { rw_groups("/tmp", "tmproot"); rw_groups("/home", "f2fsleg"); }
+        else printf("SKIP legacy-mount layers: ovl.vfsfs=0\n");
+    }
+    {   /* f2fs layers need the volume served by fscore (kernel command line fscore.fs=f2fs) */
+        char cl[4096] = ""; int fd = open("/proc/cmdline", O_RDONLY);
+        if (fd >= 0) { ssize_t n = read(fd, cl, sizeof cl - 1); if (n > 0) cl[n] = 0; close(fd); }
+        { char *k = strstr(cl, "fscore.fs="); char *e = k ? strchr(k, ' ') : NULL; char *f = k ? strstr(k, "f2fs") : NULL;
+          if (f && (!e || f < e)) ovl_groups("/home", "f2fs");
+          else printf("SKIP f2fs layers: fscore.fs=f2fs not on the command line\n"); }
+    }
     printf("ovltest: %d passed, %d failed\n", npass, nfail);
     return nfail != 0;
 }

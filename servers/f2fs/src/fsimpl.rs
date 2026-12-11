@@ -98,7 +98,7 @@ fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
         mode: mode as u32, nlink: inode_links(b), uid: inode_uid(b), gid: inode_gid(b), rdev,
         size: inode_size(b), blocks: inode_stat_blocks(b), blksize: BLOCK_SIZE as u32,
         atime_ns: ns_of(at), mtime_ns: ns_of(mt), ctime_ns: ns_of(ct), btime_ns: ns_of(ct),
-        attributes: 0, gen: r32(b, 68),
+        attributes: if r32(b, I_XATTR_NID) == 0 && inline_xattr_bytes(b) == 0 { fscore::ATTR_NO_ACL } else { 0 }, gen: r32(b, 68),
     })
 }
 
@@ -390,6 +390,19 @@ impl fscore::InodeOps for F2fsFs {
             entry_of(ms, c)
         })
     }
+    fn getattr_acl(&self, ino: Ino) -> Option<R<(Attr, u64, Option<Vec<u8>>)>> {
+        let i = match i32_of(ino) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+        let (idx, suf) = match xname(XattrNs::System, b"posix_acl_access") { Ok(x) => x, Err(e) => return Some(Err(e)) };
+        Some(self.rd(|ms| {
+            let attr = attr_of(ms, i)?;
+            if attr.kind() == S_IFLNK as u32 { return Ok((attr, TTL_FOREVER, None)); }
+            let (_meta, xnid) = load_meta_xnid(ms, i);
+            if xnid == 0 { return Ok((attr, TTL_FOREVER, None)); }
+            let blk = read_xattr_arena(ms, i, xnid);
+            let acl = xattr::find(&blk[..XBUF_LEN], idx, suf).map(|v| v.to_vec());
+            Ok((attr, TTL_FOREVER, acl))
+        }))
+    }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         let i = i32_of(ino)?;
         self.rd(|ms| attr_of(ms, i))
@@ -419,8 +432,11 @@ impl fscore::InodeOps for F2fsFs {
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let d = i32_of(dir)?;
-        let ents: Vec<(Vec<u8>, u32, u8, u64)> = self.rd(|ms| {
-            let mut out: Vec<(Vec<u8>, u32, u8, u64)> = Vec::new();
+        let room = sink.room().clamp(1, 1024);
+        // Names go into one arena (no allocation per entry): (name offset, name len, child, type, next).
+        let (names, ents): (Vec<u8>, Vec<(u32, u16, u32, u8, u64)>) = self.rd(|ms| {
+            let mut names: Vec<u8> = Vec::with_capacity(room.min(128) * 12);
+            let mut out: Vec<(u32, u16, u32, u8, u64)> = Vec::with_capacity(room.min(128));
             let iblkaddr = nat_lookup(ms, d);
             if iblkaddr == 0 { return Err(X_ESTALE); }
             let iblk_copy = {
@@ -461,16 +477,17 @@ impl fscore::InodeOps for F2fsFs {
                     let used = ((name_len + DENTRY_SLOT_LEN - 1) / DENTRY_SLOT_LEN).max(1);
                     let next = blk_base + (slot_idx + used) as u64;
                     if n_off + name_len <= BLOCK_SIZE {
-                        out.push((dblk[n_off..n_off + name_len].to_vec(), child, ftype, next));
+                        out.push((names.len() as u32, name_len as u16, child, ftype, next));
+                        names.extend_from_slice(&dblk[n_off..n_off + name_len]);
                     }
                     slot_idx += used;
-                    if out.len() >= 1024 { return Ok(out); }
+                    if out.len() >= room { return Ok((names, out)); }
                 }
             }
-            Ok(out)
+            Ok((names, out))
         })?;
-        for (name, child, dt, next) in ents {
-            if !sink.push(&name, Ino(child as u64), kind_of_dt(dt), next, None) { break; }
+        for (off, len, child, dt, next) in ents {
+            if !sink.push(&names[off as usize..off as usize + len as usize], Ino(child as u64), kind_of_dt(dt), next, None) { break; }
         }
         Ok(())
     }
@@ -491,6 +508,21 @@ impl fscore::InodeOps for F2fsFs {
             let ino = mk_node(ms, d, name, &n, mode)?;
             entry_of(ms, ino)
         })
+    }
+    /// create + open under one mount-lock hold (O_CREAT opens).
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        let d = i32_of(dir)?;
+        let fl = (flags & !(O_CREAT as u32 | O_EXCL as u32)) as u64;
+        let pid = cx.pid;
+        let (e, slot) = self.wr(pid, |ms| {
+            let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
+            let e = entry_of(ms, ino)?;
+            let slot = open_slot(ms, ino, fl)?;
+            Ok((e, slot))
+        })?;
+        let sample = maps_of(self.port).peek(e.ino).map_or(0, |m| m.err.sample());
+        self.since.lock().insert(slot as u64, sample);
+        Ok((e, Some((Fh(slot as u64), OpenFlags(0)))))
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         let (s, d) = (i32_of(ino)?, i32_of(dir)?);
@@ -621,45 +653,8 @@ impl fscore::FileOps for F2fsFs {
     fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let i = i32_of(ino)?;
         let fl = flags as u64;
-        let writable = fl & (O_WRONLY | O_RDWR) != 0;
-        let trunc = fl & O_TRUNC != 0;
         let port = self.port;
-        let r = run_mutating(port, |ms| -> R<usize> {
-            if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
-            let a = nat_lookup(ms, i);
-            if a == 0 { return Err(X_ESTALE); }
-            let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
-            if fmt == S_IFREG {
-                let f = iflags_of(ms, i);
-                if f & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return Err(X_EPERM); }
-                if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
-                if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
-            }
-            let slot = match ms.open_files.iter().position(|f| !f.in_use) {
-                Some(s) => s,
-                None => {
-                    let n = ms.open_files.len();
-                    if n >= MAX_OPEN_FILES || !slot_fast_ensure(ms.port, n)
-                        || ms.open_files.try_reserve_exact(OF_CHUNK).is_err()
-                    {
-                        report_open_files_full();
-                        return Err(fscore::Errno(23));
-                    }
-                    if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
-                        report_open_files_full();
-                        return Err(fscore::Errno(23));
-                    }
-                    ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
-                    ms.open_paths.resize_with(n + OF_CHUNK, || None);
-                    n
-                }
-            };
-            if !of_log(ms, slot) { return Err(X_EIO); }
-            ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true };
-            if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
-            if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
-            Ok(slot)
-        }).unwrap_or(Err(X_EIO))?;
+        let r = run_mutating(port, |ms| open_slot(ms, i, fl)).unwrap_or(Err(X_EIO))?;
         let sample = maps_of(self.port).peek(ino).map_or(0, |m| m.err.sample());
         self.since.lock().insert(r as u64, sample);
         Ok((Fh(r as u64), OpenFlags(0)))
@@ -675,7 +670,8 @@ impl fscore::FileOps for F2fsFs {
         self.since.lock().remove(&fh.0);
         // A mapping that never saw an error is dropped with its last open file's release.
         if let Some(m) = maps_of(self.port).peek(ino) { if m.err.sample() == 0 { maps_of(self.port).forget(ino); } }
-        if sched::irqctx::can_sleep() {
+        if crate::fast_close(self.port, fh.0 as usize) {
+        } else if sched::irqctx::can_sleep() {
             let _ = with_mount(self.port, |ms| handle_close(ms, fh.0));
         } else {
             close_slot_raw(self.port, fh.0);
@@ -761,7 +757,8 @@ pub(crate) fn fast_pwrite(port: u32, file_id: u64, src: *const u8, len: usize, p
     if flags & 3 == 0 { return Some(-9); }
     let c = vfs_server::cred_of(pid);
     if len > 0 {
-        let cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 };
+        let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+        cx.set_groups(c.groups());
         if let Err(e) = sv.kill_priv_at(ino, &c, &cx, sched::monotonic_ns()) { return Some(e.neg() as isize); }
     }
     let at = if append { WritePos::Append } else { WritePos::At(pos) };
@@ -816,6 +813,7 @@ fn fm_of<'a>(port: u32, aops: &'a F2fsAs, policy: WritePolicy) -> fscore::filema
 pub(crate) struct F2fsAs { port: u32 }
 
 impl fscore::AddressSpaceOps for F2fsAs {
+    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let i = i32_of(ino)?;
         let r = read_unlocked(self.port, buf.as_mut_ptr(), buf.len(), &|_| Ok((i, off)), None);
@@ -851,6 +849,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {
+    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
@@ -925,3 +924,44 @@ pub(crate) fn route(msg: &Message, caller_pid: u32, port: u32) -> Option<Message
     }
     Some(sv.handle(&vfs_server::FSCORE_HOST, msg, caller_pid))
 }
+
+/// The open of `i` with flags `fl` under the mount lock: slot allocation, log, fast slot.
+fn open_slot(ms: &mut MountState, i: u32, fl: u64) -> R<usize> {
+    let writable = fl & (O_WRONLY | O_RDWR) != 0;
+    let trunc = fl & O_TRUNC != 0;
+    if ms.read_only && (writable || trunc) { return Err(X_EROFS); }
+    let a = nat_lookup(ms, i);
+    if a == 0 { return Err(X_ESTALE); }
+    let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+    if fmt == S_IFREG {
+        let f = iflags_of(ms, i);
+        if f & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return Err(X_EPERM); }
+        if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
+        if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
+    }
+    let slot = match ms.open_files.iter().position(|f| !f.in_use) {
+        Some(s) => s,
+        None => {
+            let n = ms.open_files.len();
+            if n >= MAX_OPEN_FILES || !slot_fast_ensure(ms.port, n)
+                || ms.open_files.try_reserve_exact(OF_CHUNK).is_err()
+            {
+                report_open_files_full();
+                return Err(fscore::Errno(23));
+            }
+            if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
+                report_open_files_full();
+                return Err(fscore::Errno(23));
+            }
+            ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
+            ms.open_paths.resize_with(n + OF_CHUNK, || None);
+            n
+        }
+    };
+    if !of_log(ms, slot) { return Err(X_EIO); }
+    ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true };
+    if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
+    if !ms.cache.poisoned() { slot_opened(ms.port, slot, i, fl & O_DIRECT != 0); }
+    Ok(slot)
+}
+

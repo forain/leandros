@@ -44,6 +44,7 @@ mod nr {
     pub const FTRUNCATE: usize = 46;
     pub const FSYNC: usize = 82;
     pub const MSYNC: usize = 227;
+    pub const MPROTECT: usize = 226;
 }
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
@@ -52,6 +53,7 @@ mod nr {
     pub const FTRUNCATE: usize = 77;
     pub const FSYNC: usize = 74;
     pub const MSYNC: usize = 26;
+    pub const MPROTECT: usize = 10;
 }
 
 const PROT_READ: i32 = 1;
@@ -429,6 +431,231 @@ unsafe fn t_two_procs() -> bool {
     report(name, true)
 }
 
+
+// ── shared-mapping semantics (lane sharedmap) ────────────────────────────────
+const MAP_PRIVATE: i32 = 2;
+const SEEK_DATA_: i64 = 3;
+const SEEK_HOLE_: i64 = 4;
+#[cfg(target_arch = "aarch64")]
+const NR_FSTAT: usize = 80;
+#[cfg(not(target_arch = "aarch64"))]
+const NR_FSTAT: usize = 5;
+
+/// st_blocks (512-byte units) of `fd`.
+unsafe fn blocks_of(fd: i32) -> Option<u64> {
+    let mut st = [0u8; 256];
+    if syscall2(NR_FSTAT, fd as usize, st.as_mut_ptr() as usize) < 0 { return None; }
+    Some(u64::from_le_bytes(st[64..72].try_into().unwrap()))
+}
+
+unsafe fn sig_of(st: i32) -> i32 { if st & 0x7f != 0 && st & 0x7f != 0x7f { st & 0x7f } else { 0 } }
+
+unsafe fn mkfile(path: &[u8], pages: usize, seed: u32) -> i32 {
+    unlink(path.as_ptr());
+    let fd = open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { return -1; }
+    let m = buf();
+    fill(&mut m[..pages * PS], seed, 0);
+    if write(fd, m.as_ptr(), pages * PS) != (pages * PS) as isize { close(fd); return -1; }
+    fd
+}
+
+/// Two processes MAP_SHARED the same file: stores are seen across them with no syscall in
+/// between (parent and child poll the mapping), and by read(2) at once.
+unsafe fn t_shared_two_procs() -> bool {
+    let name = b"shared_two_procs";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_s2.bin\0";
+    let fd = mkfile(path, 2, 50);
+    if fd < 0 { return why(name, b"create", 0); }
+    let map = mmap(core::ptr::null_mut(), 2 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
+    let _ = core::ptr::read_volatile(map);
+    let pid = fork();
+    if pid == 0 {
+        // Independent mapping (own open + mmap): wait for the parent's flag, answer in page 1.
+        let fd2 = open(path.as_ptr(), O_RDWR, 0);
+        let m2 = mmap(core::ptr::null_mut(), 2 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd2, 0);
+        if m2 as isize == -1 { exit(3); }
+        let mut spin = 0u64;
+        while core::ptr::read_volatile(m2.add(100)) != 0xA1 { spin += 1; if spin > 400_000_000 { exit(4); } }
+        core::ptr::write_volatile(m2.add(PS + 7), 0xB2);
+        exit(0);
+    }
+    core::ptr::write_volatile(map.add(100), 0xA1);
+    let mut st = 0i32;
+    wait4(pid, &mut st, 0, core::ptr::null_mut());
+    if st != 0 { munmap(map, 2 * PS); close(fd); return why(name, b"child status", st as u64); }
+    let seen = core::ptr::read_volatile(map.add(PS + 7));
+    let mut b = [0u8; 1];
+    pread(fd, b.as_mut_ptr(), 1, PS + 7);
+    let mut a = [0u8; 1];
+    pread(fd, a.as_mut_ptr(), 1, 100);
+    munmap(map, 2 * PS);
+    close(fd);
+    unlink(path.as_ptr());
+    if seen != 0xB2 { return why(name, b"parent mapping missed child store", seen as u64); }
+    if b[0] != 0xB2 || a[0] != 0xA1 { return why(name, b"pread missed a mapping store", b[0] as u64); }
+    report(name, true)
+}
+
+/// munmap with no msync, then fsync: the store is durable (the file read back through a fresh
+/// descriptor holds it) and a MAP_PRIVATE store is not.
+unsafe fn t_munmap_fsync_private() -> bool {
+    let name = b"munmap_fsync_private";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_mu.bin\0";
+    let fd = mkfile(path, 3, 60);
+    if fd < 0 { return why(name, b"create", 0); }
+    let map = mmap(core::ptr::null_mut(), 3 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
+    *map.add(PS + 33) = 0x5c;
+    munmap(map, 3 * PS);
+    if fsync(fd) != 0 { close(fd); return why(name, b"fsync", 0); }
+    close(fd);
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
+    let mut b = [0u8; 1];
+    pread(fd, b.as_mut_ptr(), 1, PS + 33);
+    if b[0] != 0x5c { close(fd); return why(name, b"munmap+fsync store lost", b[0] as u64); }
+    // MAP_PRIVATE: a store stays in the mapping; the file and a shared mapping keep the old byte.
+    let fdw = open(path.as_ptr(), O_RDWR, 0);
+    let sh = mmap(core::ptr::null_mut(), PS, PROT_READ | PROT_WRITE, MAP_SHARED, fdw, 0);
+    let pv = mmap(core::ptr::null_mut(), PS, PROT_READ | PROT_WRITE, MAP_PRIVATE, fdw, 0);
+    if sh as isize == -1 || pv as isize == -1 { close(fd); close(fdw); return why(name, b"mmap pair", get_errno() as u64); }
+    let old = core::ptr::read_volatile(pv.add(5));
+    core::ptr::write_volatile(pv.add(5), old ^ 0xff);
+    core::ptr::write_volatile(pv.add(6), 0x11);
+    let mut c = [0u8; 2];
+    pread(fd, c.as_mut_ptr(), 2, 5);
+    let sv = core::ptr::read_volatile(sh.add(5));
+    // A later write(2) to a page the private mapping never stored to is seen; to a stored page it is not.
+    let w = [0x44u8];
+    pwrite(fdw, w.as_ptr(), 1, 5);
+    let after = core::ptr::read_volatile(pv.add(5));
+    let ok1 = c[0] == old && c[1] == pat(60, 6) && sv == old && after == old ^ 0xff;
+    munmap(sh, PS); munmap(pv, PS);
+    close(fd); close(fdw); unlink(path.as_ptr());
+    if !ok1 { return why(name, b"MAP_PRIVATE leaked or lost its store", c[0] as u64); }
+    report(name, true)
+}
+
+/// A page wholly past EOF of a shared mapping is SIGBUS (after ftruncate and at map time), the
+/// partial EOF page is zeros, and growing the file again makes the page usable.
+unsafe fn t_truncate_sigbus() -> bool {
+    let name = b"truncate_sigbus";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_sb.bin\0";
+    let fd = mkfile(path, 4, 70);
+    if fd < 0 { return why(name, b"create", 0); }
+    let map = mmap(core::ptr::null_mut(), 4 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
+    for i in 0..4 { *map.add(i * PS) = 1; } // fault + dirty every page
+    if ftruncate(fd, PS + 100) != 0 { close(fd); return why(name, b"ftruncate", 0); }
+    let mut bad = 0u32;
+    for (page, write) in [(2usize, false), (3, true)] {
+        let pid = fork();
+        if pid == 0 {
+            if write { core::ptr::write_volatile(map.add(page * PS), 9); }
+            else { let _ = core::ptr::read_volatile(map.add(page * PS)); }
+            exit(0);
+        }
+        let mut st = 0i32;
+        wait4(pid, &mut st, 0, core::ptr::null_mut());
+        if sig_of(st) != 7 { bad |= 1 << page; }
+    }
+    let tail_zero = (PS + 100..2 * PS).all(|i| *map.add(i) == 0);
+    // Grow back: the former pages read zeros through the mapping and stores land in the file.
+    if ftruncate(fd, 4 * PS) != 0 { close(fd); return why(name, b"grow", 0); }
+    let z = *map.add(2 * PS + 5);
+    *map.add(3 * PS + 1) = 0x66;
+    let mut b = [0u8; 1];
+    pread(fd, b.as_mut_ptr(), 1, 3 * PS + 1);
+    // mmap past EOF at map time: the page beyond is SIGBUS too.
+    if ftruncate(fd, PS) != 0 { close(fd); return why(name, b"shrink2", 0); }
+    let m2 = mmap(core::ptr::null_mut(), 2 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    let pid = fork();
+    if pid == 0 { let _ = core::ptr::read_volatile(m2.add(PS)); exit(0); }
+    let mut st = 0i32;
+    wait4(pid, &mut st, 0, core::ptr::null_mut());
+    let s2 = sig_of(st);
+    munmap(map, 4 * PS); munmap(m2, 2 * PS);
+    close(fd); unlink(path.as_ptr());
+    if bad != 0 { return why(name, b"no SIGBUS past EOF (page mask)", bad as u64); }
+    if !tail_zero { return why(name, b"EOF page tail not zero", 0); }
+    if z != 0 || b[0] != 0x66 { return why(name, b"after regrow", z as u64); }
+    if s2 != 7 { return why(name, b"no SIGBUS past EOF at map time", s2 as u64); }
+    report(name, true)
+}
+
+/// A sparse file filled through a shared mapping: reading a hole through the mapping allocates
+/// nothing; stores make exactly their pages data (SEEK_DATA / SEEK_HOLE / st_blocks).
+unsafe fn t_seek_after_mmap() -> bool {
+    let name = b"seek_after_mmap";
+    if !shared_maps_cached(name) { return true; }
+    let path = b"/root/pc_sk.bin\0";
+    unlink(path.as_ptr());
+    let fd = open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd < 0 { return why(name, b"open", 0); }
+    if ftruncate(fd, 16 * PS) != 0 { close(fd); return why(name, b"ftruncate", 0); }
+    // f2fs counts the inode's own node block in st_blocks (Linux does too): compare against it.
+    let base = blocks_of(fd).unwrap_or(999);
+    let map = mmap(core::ptr::null_mut(), 16 * PS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if map as isize == -1 { close(fd); return why(name, b"mmap", get_errno() as u64); }
+    let hole_read = *map.add(5 * PS) | *map.add(12 * PS);
+    let d0 = lseek(fd, 0, SEEK_DATA_ as i32) as i64;
+    let b0 = blocks_of(fd).unwrap_or(999);
+    *map.add(3 * PS + 1) = 7;
+    *map.add(10 * PS) = 8;
+    if msync(map, 16 * PS, MS_SYNC) != 0 { close(fd); return why(name, b"msync", 0); }
+    let d1 = lseek(fd, 0, SEEK_DATA_ as i32) as i64;
+    let h1 = lseek(fd, (3 * PS) as i64 as _, SEEK_HOLE_ as i32) as i64;
+    let d2 = lseek(fd, (4 * PS) as i64 as _, SEEK_DATA_ as i32) as i64;
+    let b1 = blocks_of(fd).unwrap_or(0);
+    munmap(map, 16 * PS);
+    close(fd); unlink(path.as_ptr());
+    if hole_read != 0 { return why(name, b"hole not zero", hole_read as u64); }
+    if d0 != -1 || b0 != base { return why(name, b"hole read allocated: blocks", b0); }
+    if d1 != (3 * PS) as i64 || h1 != (4 * PS) as i64 || d2 != (10 * PS) as i64 { return why(name, b"seek data/hole", d1 as u64); }
+    if b1 != base + 16 { return why(name, b"st_blocks after 2 stored pages", b1); }
+    report(name, true)
+}
+
+
+/// A MAP_SHARED mapping of a descriptor opened O_RDONLY can never become writable (Linux clears VM_MAYWRITE):
+/// mprotect(PROT_WRITE) is EACCES and the file is untouched; a MAP_PRIVATE one may (copy on write, file unchanged).
+/// Run on the f2fs root and on tmpfs (memfs).
+unsafe fn t_mprotect_eacces() -> bool {
+    let name = b"mprotect_eacces";
+    let mut ok = true;
+    for path in [&b"/root/pc_mp.bin\0"[..], &b"/tmp/pc_mp.bin\0"[..]] {
+        let fd = mkfile(path, 1, 77);
+        if fd < 0 { ok = why(name, b"create", 0); continue; }
+        close(fd);
+        let ro = open(path.as_ptr(), O_RDONLY, 0);
+        let map = mmap(core::ptr::null_mut(), PS, PROT_READ, MAP_SHARED, ro, 0);
+        if map as isize == -1 { close(ro); unlink(path.as_ptr()); ok = why(name, b"mmap", get_errno() as u64); continue; }
+        let r = syscall3(nr::MPROTECT, map as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+        let keep = syscall3(nr::MPROTECT, map as usize, PS, PROT_READ as usize);
+        let want = pat(77, 5);
+        let seen = core::ptr::read_volatile(map.add(5));
+        munmap(map, PS);
+        let pm = mmap(core::ptr::null_mut(), PS, PROT_READ, MAP_PRIVATE, ro, 0);
+        let mut pr = -1isize; let mut priv_ok = false;
+        if pm as isize != -1 {
+            pr = syscall3(nr::MPROTECT, pm as usize, PS, (PROT_READ | PROT_WRITE) as usize);
+            if pr == 0 { core::ptr::write_volatile(pm.add(5), want ^ 0xff); priv_ok = core::ptr::read_volatile(pm.add(5)) == want ^ 0xff; }
+            munmap(pm, PS);
+        }
+        let mut b = [0u8; 1];
+        pread(ro, b.as_mut_ptr(), 1, 5);
+        close(ro); unlink(path.as_ptr());
+        if r != -13 { ok = why(name, b"shared PROT_WRITE mprotect result", r as u64); }
+        if keep != 0 || seen != want { ok = why(name, b"read-only mapping broken", keep as u64); }
+        if pr != 0 || !priv_ok || b[0] != want { ok = why(name, b"private mprotect(PROT_WRITE)", pr as u64); }
+    }
+    if ok { report(name, true) } else { false }
+}
+
 // ── append ────────────────────────────────────────────────────────────────────
 unsafe fn t_append() -> bool {
     let name = b"append";
@@ -695,7 +922,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if arg == b"quick" {
             let mut f = 0;
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
-                      t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped] {
+                      t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
+                      t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -704,7 +932,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     }
     let mut failures = 0;
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
-              t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped, t_big_evict] {
+              t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
+              t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));

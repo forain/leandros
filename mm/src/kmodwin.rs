@@ -120,21 +120,28 @@ pub unsafe fn map(va: usize, phys: usize, perm: Perm) -> bool {
     paging::map_page(root, va, phys, f)
 }
 
-/// Unmap `pages` pages starting at `va` and flush them on every CPU.
+/// Unmap `pages` pages starting at `va` and flush them on every CPU. True once THIS request's
+/// shootdowns were acknowledged by every CPU they targeted (per-ticket completion, not a global
+/// counter): only then may the caller free the frames. Timed-out waits are re-waited on the same
+/// ticket a bounded number of times before giving up.
 pub unsafe fn unmap(va: usize, pages: usize) -> bool {
     if !in_window(va) { return true; }
-    let to0 = paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed);
     let root = paging::get_kernel_root();
     for i in 0..pages {
         let v = va + i * PAGE;
         if in_window(v) { paging::unmap_page(root, v); }
     }
-    paging::tlb_flush_range(root, va, pages);
+    let mut t1 = paging::tlb_flush_range_start(root, va, pages);
     // x86_64: the range flush above only reaches CPUs that have the kernel root loaded; a CPU
     // running a process root still caches the shared kernel-half window. The window PTEs are
     // not Global (map_page never sets G), so a CR3 reload on every CPU drops them. Needed for
     // unload-then-reload at the same VA. aarch64: broadcast TLBI, harmless and rare.
-    paging::tlb_shootdown_all();
-    // false when an x86 flush ack timed out meanwhile: the caller must not free the frames.
-    paging::tlbstat::TIMEOUTS.load(core::sync::atomic::Ordering::Relaxed) == to0
+    let mut t2 = paging::tlb_shootdown_all_start();
+    let mut ok = false;
+    for _ in 0..64 {
+        let a = paging::flush_wait(&mut t1);
+        let b = paging::flush_wait(&mut t2);
+        if a && b { ok = true; break; }
+    }
+    ok
 }

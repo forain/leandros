@@ -325,6 +325,12 @@ const DT_DIR:  u8 = 4;
 const DT_REG:  u8 = 8;
 const DT_LNK:  u8 = 10;
 
+/// The dentry type byte of an inode mode (a renamed or linked chr/blk/fifo/sock node keeps its type: overlay
+/// whiteouts are chr 0:0 nodes renamed into place, and readdir must still report them as DT_CHR).
+fn dt_of_mode(m: u16) -> u8 {
+    match m & S_IFMT { S_IFDIR => DT_DIR, S_IFLNK => DT_LNK, S_IFCHR => 2, S_IFBLK => 6, S_IFIFO => 1, 0o140000 => 12, _ => DT_REG }
+}
+
 // File mode bits
 const S_IFMT:  u16 = 0o170000;
 const S_IFDIR: u16 = 0o040000;
@@ -1960,6 +1966,22 @@ static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::
 static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 const PENDING_CLOSE_FD_MAX: u32 = 64;
 
+/// Queue the close of `slot` without the mount lock (see `ORPHAN_HINT`); false = take the locked path.
+pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
+    if ORPHAN_HINT.load(atomic::Ordering::Acquire) || PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) >= PENDING_CLOSE_FD_MAX {
+        return false;
+    }
+    let Some(s) = slot_fast(port, slot) else { return false };
+    if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
+    let mut q = PENDING_CLOSE_FD.lock();
+    // Unmount purges the port's entries under this lock after clearing its CP_SEQ port: a mount that
+    // vanished meanwhile has nothing to close, and the entry must not outlive it.
+    if slot_fast(port, slot).is_none() { return true; }
+    q.push((port, slot as u64));
+    PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
+    true
+}
+
 fn apply_pending_fd_closes(g: &mut MountsGuard) {
     if PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) != 0 {
         // take + counter reset under ONE guard: a push between them would be stranded
@@ -3137,25 +3159,32 @@ fn pc_mkclean(batch: &[mm::pagecache::DirtyPage]) {
 /// no mapping holds, until none is left.
 fn pc_flush_dirty(port: Option<u32>, mapped: bool) -> usize {
     if mm::pagecache::dirty_pages() == 0 { return 0; }
-    let (lo, hi) = match port {
-        Some(p) => match fscore::fast::key_range_of_port(p) { Some(r) => r, None => return 0 },
-        None => (0, u64::MAX),
+    // Only this file system's own keys: other mounts (FUSE) write their dirty pages back themselves, and a
+    // page taken here for a write-back that cannot happen would hide it from them while it is in flight.
+    let ranges: alloc::vec::Vec<(u64, u64)> = match port {
+        Some(p) => fscore::fast::key_range_of_port(p).into_iter().collect(),
+        None => {
+            let ports: alloc::vec::Vec<u32> = lock_mounts().iter().flatten().map(|m| m.port).collect();
+            ports.into_iter().filter_map(fscore::fast::key_range_of_port).collect()
+        }
     };
     let mut written = 0usize;
     let mut batch: alloc::vec::Vec<mm::pagecache::DirtyPage> = alloc::vec::Vec::new();
     let passes = if mapped { 1 } else { 64 };
-    for _ in 0..passes {
-        batch.clear();
-        mm::pagecache::take_dirty(lo, hi, mapped, if mapped { usize::MAX } else { 64 }, &mut batch);
-        if batch.is_empty() { break; }
-        pc_mkclean(&batch);
-        let mut progress = false;
-        for d in batch.iter() {
-            let ok = pc_writeback_page(d);
-            if ok { written += 1; progress = true; }
-            mm::pagecache::writeback_done(d, ok);
+    for (lo, hi) in ranges {
+        for _ in 0..passes {
+            batch.clear();
+            mm::pagecache::take_dirty(lo, hi, mapped, if mapped { usize::MAX } else { 64 }, &mut batch);
+            if batch.is_empty() { break; }
+            pc_mkclean(&batch);
+            let mut progress = false;
+            for d in batch.iter() {
+                let ok = pc_writeback_page(d);
+                if ok { written += 1; progress = true; }
+                mm::pagecache::writeback_done(d, ok);
+            }
+            if !progress { break; }
         }
-        if !progress { break; }
     }
     written
 }
@@ -5877,12 +5906,12 @@ fn sgid_create(ms: &mut MountState, parent_ino: u32, imode: u16, cred: &xattr::C
     if pmode & 0o2000 == 0 { return (imode, cred.egid); }
     let mut mode = imode;
     if imode & S_IFMT == S_IFDIR { mode |= 0o2000; }
-    let cx = fscore::Cx {
+    let mut cx = fscore::Cx {
         fsgid: cred.egid,
-        groups: cred.groups().to_vec(),
         caps: if cred.cap_inode(xattr::CAP_FSETID, cred.euid, pgid) { u64::MAX } else { 0 },
         ..fscore::Cx::default()
     };
+    cx.set_groups(cred.groups());
     (cx.strip_sgid(mode as u32, pmode as u32, pgid) as u16, pgid)
 }
 
@@ -7862,7 +7891,9 @@ fn handle_close(ms: &mut MountState, file_id: u64) -> Message {
         // rmdir while open): reclaim it now (lane f2fsync; it used to leak,
         // e.g. every directory `rm -rf` removed through an open descriptor).
         // A mapping that outlives the last close is handled by `reap_orphans`.
-        if was_open && ino != 0 && !ino_is_open(ms, ino) {
+        // Only an inode unlinked while open is in `ms.orphans` (every such path pushes it); the others used to
+        // pay an open-file scan, the MMAP_PINS lock and an inode-block read per close.
+        if was_open && ino != 0 && ms.orphans.contains(&ino) && !ino_is_open(ms, ino) {
             // Done with it: drop the id so a stale entry cannot outlive the
             // inode (skipped when the cache is poisoned: a doomed run is
             // undone and the inode lives on).
@@ -8670,10 +8701,7 @@ fn handle_link(ms: &mut MountState, old_ptr: u64, new_ptr: u64) -> Message {
         if xattr::hardlink_denied_c(&smeta, &scred, may_rw) { return err_reply(-1); } // EPERM
     }
 
-    let ftype = match mode & S_IFMT {
-        S_IFLNK => DT_LNK,
-        _       => DT_REG,
-    };
+    let ftype = dt_of_mode(mode);
     if !dir_add_entry(ms, parent_ino, name, src_ino, ftype) { return err_reply(-28); }
 
     let iblk = ms.cache.get_mut(ms.dev, addr as u64);
@@ -9048,7 +9076,7 @@ fn handle_rename(ms: &mut MountState, old_ptr: u64, new_ptr: u64, flags: u64) ->
     let ftype = if is_dir { DT_DIR } else {
         let addr = nat_lookup(ms, ino);
         let m = { let iblk = ms.cache.read(ms.dev, addr as u64); inode_mode(iblk) };
-        if m & S_IFMT == S_IFLNK { DT_LNK } else { DT_REG }
+        dt_of_mode(m)
     };
     if !dir_add_entry(ms, new_parent_ino, new_name, ino, ftype) { return err_reply(-28); } // ENOSPC
     dir_remove_entry(ms, old_parent_ino, old_name);
@@ -10063,22 +10091,7 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
             // Clean close without the mount lock (see ORPHAN_HINT). The swap makes exactly one
             // closer of a slot win; the slot id stays allocated until the queued close is applied,
             // and every locked request drains the queue first.
-            if !ORPHAN_HINT.load(atomic::Ordering::Acquire)
-                && PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) < PENDING_CLOSE_FD_MAX {
-                let slot = arg(msg, 0) as usize;
-                if let Some(s) = slot_fast(port, slot) {
-                    if s.ino.swap(0, atomic::Ordering::AcqRel) != 0 {
-                        let mut q = PENDING_CLOSE_FD.lock();
-                        // Unmount purges the port's entries under this lock after clearing its
-                        // CP_SEQ port: a mount that vanished meanwhile has nothing to close, and
-                        // the entry must not outlive it (the port/slot could be reused).
-                        if slot_fast(port, slot).is_none() { return ok_reply(); }
-                        q.push((port, slot as u64));
-                        PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
-                        return ok_reply();
-                    }
-                }
-            }
+            if fast_close(port, arg(msg, 0) as usize) { return ok_reply(); }
         }
         VFS_SETDIRECT => {
             // fcntl(F_SETFL) set or cleared O_DIRECT on an open file.

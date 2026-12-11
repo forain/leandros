@@ -31,6 +31,8 @@ mod v4l2;
 mod usbfn;
 mod hci;
 mod blk;
+mod fs;
+mod fsk;
 mod input;
 mod wifi;
 mod drm;
@@ -49,6 +51,8 @@ pub use net::*;
 pub use snd::*;
 pub use pm::*;
 pub use blk::*;
+pub use fs::*;
+pub use fsk::*;
 pub use input::*;
 pub use wifi::*;
 pub use drm::*;
@@ -108,6 +112,22 @@ const _: sys::YieldFn = kapi_yield;
 const _: sys::CanSleepFn = kapi_irqs_masked;
 const _: kmod_abi::blk::sys_blk::BlkRegisterFn = kapi_blk_register;
 const _: kmod_abi::blk::sys_blk::BlkRemoveFn = kapi_blk_remove;
+const _: kmod_fs::abi::FsRegisterFn = kapi_fs_register;
+const _: kmod_fs::abi::FsUnregisterFn = kapi_fs_unregister;
+const _: kmod_fs::abi::BlkRawReadFn = kapi_blk_raw_read;
+const _: kmod_fs::abi::BlkInfoFn = kapi_blk_info;
+const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
+const _: kmod_fs::abi::KstoreOpsFn = kapi_kstore_ops;
+const _: kmod_fs::abi::CopyRawFn = kapi_copy_raw;
+const _: kmod_fs::abi::PollWakeFn = kapi_poll_wake;
+const _: kmod_fs::abi::PollPrepareFn = kapi_poll_prepare_until;
+const _: kmod_fs::abi::PollWakeFn = kapi_poll_commit;
+const _: kmod_fs::abi::PollWakeFn = kapi_poll_cancel;
+const _: kmod_fs::abi::HasSignalFn = kapi_has_signal;
+const _: kmod_fs::abi::CredOfFn = kapi_cred_of;
+const _: kmod_fs::abi::ChrdevRegisterFn = kapi_chrdev_register;
+const _: kmod_fs::abi::ChrdevUnregisterFn = kapi_chrdev_unregister;
+const _: kmod_fs::abi::FdChrdevFn = kapi_fd_chrdev;
 const _: kmod_abi::input::sys_input::InputRegisterFn = kapi_input_register;
 const _: kmod_abi::input::sys_input::InputEventFn = kapi_input_event;
 const _: kmod_abi::input::sys_input::InputSetCapsFn = kapi_input_set_caps;
@@ -397,6 +417,33 @@ ksymtab! {
     sym!("kapi_v4l2_unregister", kapi_v4l2_unregister),
     sym!("kapi_blk_register", kapi_blk_register),
     sym!("kapi_blk_remove", kapi_blk_remove),
+    sym!("kapi_fs_register", kapi_fs_register),
+    sym!("kapi_fs_unregister", kapi_fs_unregister),
+    sym!("kapi_blk_raw_read", kapi_blk_raw_read),
+    sym!("kapi_blk_info", kapi_blk_info),
+    sym!("kapi_free_bytes", kapi_free_bytes),
+    sym!("kapi_kstore_ops", kapi_kstore_ops),
+    sym!("kapi_copy_raw", kapi_copy_raw),
+    sym!("kapi_poll_wake", kapi_poll_wake),
+    sym!("kapi_poll_prepare_until", kapi_poll_prepare_until),
+    sym!("kapi_poll_commit", kapi_poll_commit),
+    sym!("kapi_poll_cancel", kapi_poll_cancel),
+    sym!("kapi_has_signal", kapi_has_signal),
+    sym!("kapi_cred_of", kapi_cred_of),
+    sym!("kapi_chrdev_register", kapi_chrdev_register),
+    sym!("kapi_chrdev_unregister", kapi_chrdev_unregister),
+    sym!("kapi_fd_chrdev", kapi_fd_chrdev),
+    sym!("kapi_serve_bump_ns_gen", kapi_serve_bump_ns_gen),
+    sym!("kapi_serve_inval_entry", kapi_serve_inval_entry),
+    sym!("kapi_serve_inval_inode", kapi_serve_inval_inode),
+    sym!("kapi_serve_drop_inode", kapi_serve_drop_inode),
+    sym!("kapi_serve_seed", kapi_serve_seed),
+    sym!("kapi_serve_iview", kapi_serve_iview),
+    sym!("kapi_serve_iview_peek", kapi_serve_iview_peek),
+    sym!("kapi_serve_sbid", kapi_serve_sbid),
+    sym!("kapi_serve_set_owner", kapi_serve_set_owner),
+    sym!("kapi_serve_append_write", kapi_serve_append_write),
+    sym!("kapi_serve_kill_priv_at", kapi_serve_kill_priv_at),
     sym!("kapi_input_register", kapi_input_register),
     sym!("kapi_input_event", kapi_input_event),
     sym!("kapi_input_set_caps", kapi_input_set_caps),

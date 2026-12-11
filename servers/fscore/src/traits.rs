@@ -32,7 +32,16 @@ pub trait SuperOps {
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
     /// Inode release; FUSE FORGET batching.
     fn evict(&self, _ino: Ino, _nlookup: u64) {}
+    /// The kernel created the `Serve` of this mount (a `fscore::serve::Serve` behind `Any`). Filesystems that call
+    /// back into it (invalidation, seeding) keep it; the default ignores it.
+    /// Module superblocks: the kernel created this mount's `Serve`; `sb` is the superblock handle the module passes to
+    /// the `kapi_serve_*` callbacks (invalidate, seed, ...). Only called for filesystems loaded as modules.
+    fn bind_kernel_serve(&self, _sb: usize) {}
+    fn bind_serve(&self, _serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {}
     fn drop_caches(&self, _level: u32) {}
+    /// `echo 2 > /proc/sys/vm/drop_caches`: forget the filesystem's own private metadata / block caches
+    /// (the page cache and the generic dentry/inode caches are the kernel's). Default: nothing.
+    fn drop_block_caches(&self) {}
     fn shutdown(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
@@ -42,11 +51,11 @@ pub trait SuperOps {
     fn atomic_trunc(&self) -> bool { false }
     fn remap(&self) -> Option<&dyn RemapOps> { None }
     fn quota(&self) -> Option<&dyn QuotaOps> { None }
+    /// The filesystem answers `VFS_IOCTL` itself through `FileOps::ioctl` (else the message goes to `legacy`).
+    fn has_ioctl(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
-    /// The filesystem answers `VFS_IOCTL` itself through `FileOps::ioctl` (else the message goes to `legacy`).
-    fn has_ioctl(&self) -> bool { false }
     fn legacy(&self, _m: &ipc::Message, _cx: &Cx) -> Option<ipc::Message> { None }
 }
 
@@ -56,6 +65,10 @@ pub trait InodeOps {
     fn getattr(&self, ino: Ino) -> R<Attr>;
     /// `getattr` plus the validity of the answer in ns (`TTL_FOREVER` for local filesystems).
     fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> { self.getattr(ino).map(|a| (a, TTL_FOREVER)) }
+    /// `getattr_ttl` plus the access ACL (`system.posix_acl_access` value, None = no ACL) in one call: a
+    /// filesystem whose attribute and xattr reads share one lock answers both at once. `None` (default):
+    /// the generic layer asks `getattr_ttl` and `xattr_get` separately.
+    fn getattr_acl(&self, _ino: Ino) -> Option<R<(Attr, u64, Option<Vec<u8>>)>> { None }
     /// `lookup` that also reports a negative answer with its own TTL (remote filesystems).
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
@@ -125,6 +138,10 @@ pub trait FileOps {
 }
 
 pub trait AddressSpaceOps {
+    /// Miss readahead of plain reads uses the mmap-fault sizing (a miss starts a 16-page fill; a fill
+    /// starting where the last ended doubles it) instead of Linux's request-sized `ra_window_read`.
+    /// f2fs keeps its pre-fscore sizing this way.
+    fn ra_fault_sizing(&self) -> bool { false }
     fn iomap_begin(&self, _ino: Ino, _off: u64, _len: u64, _op: IoOp) -> R<IoMap> { Err(EOPNOTSUPP) }
     fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
     /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.

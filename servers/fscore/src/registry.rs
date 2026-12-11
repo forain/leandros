@@ -56,6 +56,9 @@ pub struct Mount {
     pub icache: Option<Arc<ICache>>,
     /// `dev` came from the anonymous allocator and returns to it on removal.
     anon: bool,
+    /// Partial mount (procfs.synth): when set, only paths under the prefix whose remainder (`/name...`) the
+    /// predicate accepts route here; every other path under the prefix falls through to the next mount.
+    pub claim: Option<fn(&[u8]) -> bool>,
 }
 
 /// What a lookup hands back: plain data, no reference into the snapshot.
@@ -79,6 +82,7 @@ impl Mount {
     fn covers(&self, path: &[u8]) -> bool {
         let pb = &self.prefix[..];
         path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
+            && self.claim.map_or(true, |c| c(&path[pb.len()..]))
     }
 }
 
@@ -105,7 +109,7 @@ const RD_CPUS: usize = 64;
 struct Cnt(AtomicUsize);
 
 #[inline]
-fn rd_cpu() -> usize {
+pub(crate) fn rd_cpu() -> usize {
     #[cfg(feature = "kstore")]
     { (unsafe { sched::cpu_id() }) % RD_CPUS }
     #[cfg(not(feature = "kstore"))]
@@ -239,7 +243,7 @@ impl Registry {
         let (maj, min) = dev_major_minor(dev);
         let m = Arc::new(Mount {
             id: SbId(id), mnt_id, port, dev, fsid: [maj, min], mnt_flags, prefix: prefix.to_vec(), fstype,
-            fs: None, info: None, dcache: None, icache: None, anon,
+            fs: None, info: None, dcache: None, icache: None, anon, claim: None,
         });
         let r = m.route();
         list.insert(0, m);
@@ -270,7 +274,12 @@ impl Registry {
 
     fn clone_with(o: &Mount, prefix: Vec<u8>, mnt_flags: u32) -> Mount {
         Mount { id: o.id, mnt_id: o.mnt_id, port: o.port, dev: o.dev, fsid: o.fsid, mnt_flags, prefix,
-                fstype: o.fstype, fs: o.fs.clone(), info: o.info, dcache: o.dcache.clone(), icache: o.icache.clone(), anon: o.anon }
+                fstype: o.fstype, fs: o.fs.clone(), info: o.info, dcache: o.dcache.clone(), icache: o.icache.clone(), anon: o.anon, claim: o.claim }
+    }
+
+    /// Make the mount at `prefix`/`port` a partial mount that only claims the paths `claim` accepts.
+    pub fn set_claim(&self, prefix: &[u8], port: u32, claim: fn(&[u8]) -> bool) -> bool {
+        self.edit(prefix, port, |o| { let mut m = Self::clone_with(o, o.prefix.clone(), o.mnt_flags); m.claim = Some(claim); m })
     }
 
     /// Update the mount flags of the mount at `prefix`/`port` (remount).

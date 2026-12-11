@@ -33,6 +33,9 @@ Options:
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
                              kmodsuite host:kmodsuitetest.py (private =m build; real kmodctl load/unload of virtio_net, nvme, iwlwifi, brcmf, ena, r8169, sdhci)
+                             fsabi    host:fsabitest.py (private =m build; hellofs file-system module: load, mount, serve files, EBUSY while mounted, device sector read, unload/reload x3)
+                             fusemod  host:fusemodtest.py (private FUSE_FS=m build: fuse.ko autoload via char 10:229 and mount, EBUSY mounted/open, fusemini daemon, whole fusetest, reload x3, 100x mount/umount/rmmod race, blacklist)
+                             fsmod    host:fsmodtest.py (private XFS_FS=m build: xfs.ko autoload, EBUSY mounted/fd/mmap/detached, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov under =m)
                              mt7921sim host:mt7921simtest.py (private CONFIG_MT7921=m build, mt7921.sim=1: /proc/net/wifi chip/rev/fw/MAC line, clean shutdown, re-probe; x86_64, aarch64 build only)
                              nvmod    host:nvmodtest.py alone (CONFIG_NVIDIA=m variant: kmodctl load nvidia = ENODEV without a GPU; with -device edu + nvrm.testdev Live, unload/reload x3, no leak; skipped without libnvrm.a)
                              kmodbuild host:kmodbuildtest.py (every loadable module builds and links against the kernel export table)
@@ -415,6 +418,8 @@ SUITES = {
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
     "devmem": ["/bin/devmemtest"],
+    # device open by (type, major, minor) through the cdev table (lane cdevtab); implies cdev.selftest=1.
+    "cdev": ["/bin/cdevtest"],
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # lane futexpoll: futex + poll lost-wake guard alone.
@@ -547,6 +552,12 @@ SUITES = {
                 "host:blkfaulttest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
                 "host:kmodsuitetest.py",
+                # File-system module ABI: private =m kernel, hellofs load/mount/serve/EBUSY/device read/unload x3 (lane kfsabi).
+                "host:fsabitest.py",
+                # xfs as a module (XFS_FS=m): autoload, EBUSY (mounted/fd/mmap/detached), reload x3, blacklist, 200x race, xfsro+xfsrecov (lane xfsmod).
+                "host:fsmodtest.py",
+                # FUSE as a module (FUSE_FS=m): autoload, EBUSY, daemon, fusetest, reload x3, 100x race, blacklist (lane fusemod6b).
+                "host:fusemodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
                 "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
@@ -645,6 +656,8 @@ SUITES = {
     # Rootless podman on the default pasta network, as user leandro (needs LEANDROS_IMAGE_ARCHIVE image).
     "podpasta": ["host:podpastatest.py"],
     # /proc/<pid>/comm, prctl names and /bin/ps.
+    # /proc on fscore::synth (lane procfs): task/, zombies, "(deleted)", stable inodes, seq reads, plus the pid-dir readers.
+    "proc": ["/bin/proctest", "/bin/pstest", "/bin/procdirfdtest"],
     "procps": ["/bin/pstest"],
     "utmp": ["/bin/utmptest"],
     # /dev/netctl: permission model, event stream, profiles (runs as root).
@@ -654,10 +667,10 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest"],
+    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
-    # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones when the kernel has tmpfs.memfs=1 (--cmdline tmpfs.memfs=1).
+    # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest"],
@@ -733,6 +746,12 @@ SUITES = {
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
     "kmodsuite": ["host:kmodsuitetest.py"],
+    # lane kfsabi: file-system module ABI end to end (private =m variant, hellofs: load, mount, serve, EBUSY, device read, unload x3).
+    "fsabi": ["host:fsabitest.py"],
+    # lane xfsmod: xfs as a loadable module (private XFS_FS=m variant): autoload, EBUSY x3 kinds, reload x3, blacklist, 200x mount/rmmod race, xfsro + xfsrecov.
+    "fsmod": ["host:fsmodtest.py"],
+    # lane fusemod6b: FUSE as a loadable module (private FUSE_FS=m variant): autoload via char alias + mount, EBUSY, fusemini daemon, whole fusetest, reload x3, race, blacklist.
+    "fusemod": ["host:fusemodtest.py"],
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
@@ -946,7 +965,7 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 
 
 def find_fails(out):
@@ -1365,6 +1384,18 @@ def kernel_has(arch, sym):
         return False
 
 
+def kernel_cfg(arch, sym):
+    """The resolved CONFIG_<sym> value ('y', 'm', ...) of the build, or None when unset."""
+    try:
+        with open(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")) as f:
+            for l in f:
+                if l.startswith(f"CONFIG_{sym}="):
+                    return l.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
 def run_meta(arch, tag, subs, k):
     """Meta-suite: each sub-suite in its own runtests process (own shard tree, run id, TMPDIR), up to k at
     once. '=== ' lines pass through as '=== [sub] ...'. A sub-suite that prints no '=== ' line (an early
@@ -1619,6 +1650,9 @@ def main(argv):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
+    if kernel_cfg(arch, "XFS_FS") == "m":
+        # xfs is an autoloadable module: not listed in /proc/filesystems until first use. Strict (=y) otherwise.
+        cmds = [(c if "modules.alias" in c else c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)")) for c in cmds]
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
         print("\n".join(cmds))
@@ -1685,6 +1719,8 @@ def main(argv):
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
         cmdline = "drm.testfmts=1"
+    if "cdev" in suites and cmdline is None:
+        cmdline = "cdev.selftest=1"
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "amdfake" in suites and cmdline is None:

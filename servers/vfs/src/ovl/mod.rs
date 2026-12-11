@@ -9,6 +9,7 @@
 //! Nothing here knows about the mount table: a mount is just a `u32` id.
 
 pub mod real;
+pub mod vfsfs;
 
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};

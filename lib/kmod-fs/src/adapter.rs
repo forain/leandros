@@ -1,0 +1,313 @@
+//! Kernel side: `ModFs`, an `fscore::Fs` rebuilt from a module's `KFsOps` table.
+//!
+//! The table is copied into kernel memory (only the `size` bytes the module's layout has, the rest
+//! is empty). Calls do not take the module gate: the superblock is counted against its module
+//! (`pin`, dropped after `kill_sb`), so the module cannot unload while this object lives.
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+use fscore::*;
+
+use crate::abi::*;
+
+/// Superblock handle -> the kernel's `Serve` of the mount (a `fscore::serve::Serve` behind `Any`):
+/// what the `kapi_serve_*` callbacks of a module resolve.
+static BOUND: spin::Mutex<Vec<(usize, alloc::sync::Weak<dyn Any + Send + Sync>)>> = spin::Mutex::new(Vec::new());
+
+/// The live mount's `Serve` for module superblock `sb` (downcast it to `fscore::serve::Serve`).
+pub fn bound_serve(sb: usize) -> Option<Arc<dyn Any + Send + Sync>> {
+    BOUND.lock().iter().find(|b| b.0 == sb).and_then(|b| b.1.upgrade())
+}
+
+pub struct ModFs {
+    ops: KFsOps,
+    sb: usize,
+    info: FsInfo,
+    flags: u32,
+    /// Dropped after `kill_sb` returned: the kernel's count of live superblocks of the module.
+    _pin: Option<Box<dyn Any + Send + Sync>>,
+}
+unsafe impl Send for ModFs {}
+unsafe impl Sync for ModFs {}
+
+/// Copy a module's table into `KFsOps` (slots past its `size` stay empty).
+pub fn copy_ops(p: *const KFsOps) -> KFsOps {
+    let mut o = KFsOps::EMPTY;
+    let n = (unsafe { (*p).size } as usize).min(core::mem::size_of::<KFsOps>());
+    unsafe { core::ptr::copy_nonoverlapping(p as *const u8, &mut o as *mut KFsOps as *mut u8, n); }
+    o.size = n as u32;
+    o
+}
+
+impl ModFs {
+    /// Wrap the superblock `ksb` a type's `get_tree` produced. `name` is the type's kernel-owned name.
+    /// On failure the superblock is released (`kill_sb`) and the pin is dropped.
+    pub fn new(name: &'static str, ksb: KSb, pin: Option<Box<dyn Any + Send + Sync>>) -> Result<ModFs, Errno> {
+        if ksb.ops.is_null() { return Err(EIO); }
+        let ops = copy_ops(ksb.ops);
+        let mut fs = ModFs {
+            ops, sb: ksb.sb, flags: 0, _pin: pin,
+            info: FsInfo { magic: 0, name, features: FsFeatures(0), wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 },
+        };
+        // Dropping `fs` on the early return calls kill_sb.
+        let Some(f) = fs.ops.info else { return Err(EIO) };
+        let mut k = KFsInfo::default();
+        f(fs.sb, &mut k);
+        fs.flags = k.flags;
+        fs.info = FsInfo {
+            magic: k.magic, name, features: FsFeatures(k.features),
+            wpolicy: match k.wpolicy { 1 => WritePolicy::Back, 2 => WritePolicy::Memory, _ => WritePolicy::Through },
+            blksize: k.blksize, max_file: k.max_file, time_gran_ns: k.time_gran_ns, name_max: k.name_max,
+        };
+        Ok(fs)
+    }
+}
+
+impl Drop for ModFs {
+    fn drop(&mut self) {
+        BOUND.lock().retain(|b| b.0 != self.sb);
+        if let Some(f) = self.ops.kill_sb { f(self.sb); }
+    }
+}
+
+#[inline]
+fn e(r: i32) -> Errno { Errno(if r < 0 { -r } else { EIO.0 }) }
+
+extern "C" fn vec_push(ctx: usize, data: *const u8, len: usize) -> i32 {
+    let v = unsafe { &mut *(ctx as *mut Vec<u8>) };
+    v.extend_from_slice(unsafe { core::slice::from_raw_parts(data, len) });
+    0
+}
+fn with_sink<T>(out: &mut Vec<u8>, f: impl FnOnce(&KSink) -> T) -> T {
+    let s = KSink { ctx: out as *mut Vec<u8> as usize, push: vec_push };
+    f(&s)
+}
+
+extern "C" fn dir_push(ctx: usize, name: *const u8, nlen: usize, ino: u64, kind: u32, next: u64, plus: *const Entry) -> i32 {
+    let sink = unsafe { &mut *(ctx as *mut &mut dyn DirSink) };
+    let k = match kind { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
+    let n = if nlen == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
+    let p = if plus.is_null() { None } else { Some(unsafe { *plus }) };
+    sink.push(n, Ino(ino), k, next, p) as i32
+}
+
+fn ns_num(ns: XattrNs) -> u32 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
+
+impl SuperOps for ModFs {
+    fn info(&self) -> FsInfo { self.info }
+    fn root(&self) -> Ino { Ino(self.ops.root.map_or(1, |f| f(self.sb))) }
+    fn statfs(&self) -> R<StatFs> {
+        let f = self.ops.statfs.ok_or(EOPNOTSUPP)?;
+        let mut o = StatFs::default();
+        match f(self.sb, &mut o) { 0 => Ok(o), r => Err(e(r)) }
+    }
+    fn sync_fs(&self, wait: bool) -> R<()> {
+        match self.ops.sync_fs { None => Ok(()), Some(f) => match f(self.sb, wait as u32) { 0 => Ok(()), r => Err(e(r)) } }
+    }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
+        let f = self.ops.iget.ok_or(EOPNOTSUPP)?;
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, gen.0, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
+    fn evict(&self, ino: Ino, n: u64) { if let Some(f) = self.ops.evict { f(self.sb, ino.0, n) } }
+    fn drop_caches(&self, level: u32) { if let Some(f) = self.ops.drop_caches { f(self.sb, level) } }
+    fn drop_block_caches(&self) { if let Some(f) = self.ops.drop_block_caches { f(self.sb) } }
+    fn trait_mutations(&self) -> bool { self.flags & KFSI_TRAIT_MUT != 0 }
+    fn atomic_trunc(&self) -> bool { self.flags & KFSI_ATOMIC_TRUNC != 0 }
+    fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
+    fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
+        let mut g = BOUND.lock();
+        g.retain(|b| b.0 != self.sb);
+        g.push((self.sb, serve));
+        drop(g);
+        if let Some(f) = self.ops.serve_bound { f(self.sb) }
+    }
+}
+
+impl InodeOps for ModFs {
+    fn getattr_ttl(&self, ino: Ino) -> R<(Attr, u64)> {
+        let Some(f) = self.ops.getattr_ttl else { return self.getattr(ino).map(|a| (a, TTL_FOREVER)) };
+        let (mut a, mut ttl) = (Attr::default(), TTL_FOREVER);
+        match f(self.sb, ino.0, &mut a, &mut ttl) { 0 => Ok((a, ttl)), r => Err(e(r)) }
+    }
+    fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        let Some(f) = self.ops.lookup2 else {
+            return match self.lookup(dir, name, cx) { Ok(x) => Ok(Lookup::Pos(x)), Err(x) if x == ENOENT => Ok(Lookup::Neg(None)), Err(x) => Err(x) };
+        };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut n = KNegTtl::default();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr(), &mut n) {
+            0 => Ok(Lookup::Pos(unsafe { o.assume_init() })),
+            1 => Ok(Lookup::Neg(if n.has_ttl != 0 { Some(n.ttl_ns) } else { None })),
+            r => Err(e(r)),
+        }
+    }
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        let Some(f) = self.ops.create_open else { return self.create(dir, name, NewNode::Reg, mode, cx).map(|x| (x, None)) };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        let mut c = KCreateOpen::default();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), mode, flags, cx, o.as_mut_ptr(), &mut c) {
+            0 => Ok((unsafe { o.assume_init() }, if c.has_open != 0 { Some((Fh(c.fh), OpenFlags(c.open_flags))) } else { None })),
+            r => Err(e(r)),
+        }
+    }
+    fn lookup(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let f = self.ops.lookup.ok_or(ENOENT)?;
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+    }
+    fn getattr(&self, ino: Ino) -> R<Attr> {
+        let f = self.ops.getattr.ok_or(EOPNOTSUPP)?;
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let f = self.ops.setattr.ok_or(EROFS)?;
+        let mut a = Attr::default();
+        match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(a), r => Err(e(r)) }
+    }
+    fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let f = self.ops.readdir.ok_or(ENOTDIR)?;
+        let mut s: &mut dyn DirSink = sink;
+        let k = KDirSink { ctx: &mut s as *mut &mut dyn DirSink as usize, push: dir_push };
+        match f(self.sb, dir.0, cookie, plus as u32, &k) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let f = self.ops.readlink.ok_or(EINVAL)?;
+        match with_sink(out, |s| f(self.sb, ino.0, s)) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        let f = self.ops.create.ok_or(EROFS)?;
+        let (kind, rdev, t): (u32, u64, &[u8]) = match n {
+            NewNode::Reg => (KNN_REG, 0, &[]), NewNode::Dir => (KNN_DIR, 0, &[]), NewNode::Symlink(t) => (KNN_SYMLINK, 0, t),
+            NewNode::Chr(d) => (KNN_CHR, d, &[]), NewNode::Blk(d) => (KNN_BLK, d, &[]), NewNode::Fifo => (KNN_FIFO, 0, &[]),
+            NewNode::Sock => (KNN_SOCK, 0, &[]), NewNode::Whiteout => (KNN_WHITEOUT, 0, &[]), NewNode::Tmpfile => (KNN_TMPFILE, 0, &[]),
+        };
+        let kn = KNewNode { kind, _pad: 0, rdev, target: t.as_ptr(), tlen: t.len() };
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), &kn, mode, cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let f = self.ops.link.ok_or(EROFS)?;
+        let mut o = core::mem::MaybeUninit::<Entry>::zeroed();
+        match f(self.sb, ino.0, dir.0, name.as_ptr(), name.len(), cx, o.as_mut_ptr()) { 0 => Ok(unsafe { o.assume_init() }), r => Err(e(r)) }
+    }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> {
+        let f = self.ops.unlink.ok_or(EROFS)?;
+        match f(self.sb, dir.0, name.as_ptr(), name.len(), rmdir as u32, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], fl: RenameFlags, cx: &Cx) -> R<()> {
+        let f = self.ops.rename.ok_or(EROFS)?;
+        match f(self.sb, od.0, on.as_ptr(), on.len(), nd.0, nn.as_ptr(), nn.len(), fl.0, cx) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        let f = self.ops.xattr_set.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len(), v.as_ptr(), v.len(), flags) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
+        let f = self.ops.xattr_remove.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
+        match self.ops.remote_access { None => Ok(()), Some(f) => match f(self.sb, ino.0, mask, cx) { 0 => Ok(()), r => Err(e(r)) } }
+    }
+    fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
+        let f = self.ops.xattr_get.ok_or(EOPNOTSUPP)?;
+        let n = ns_num(ns);
+        match with_sink(out, |s| f(self.sb, ino.0, n, name.as_ptr(), name.len(), s)) {
+            r if r >= 0 => Ok(r as usize),
+            r => Err(Errno((-r) as i32)),
+        }
+    }
+    fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let Some(f) = self.ops.xattr_list else { return Ok(()) };
+        match with_sink(out, |s| f(self.sb, ino.0, s)) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn acl_codec(&self) -> AclCodec {
+        match self.ops.acl_codec.map_or(0, |f| f(self.sb)) { 1 => AclCodec::F2fsCompact, 2 => AclCodec::SgiAcl, _ => AclCodec::LinuxXattr }
+    }
+}
+
+impl FileOps for ModFs {
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> {
+        let Some(f) = self.ops.open else { return Ok(Default::default()) };
+        let (mut fh, mut of) = (0u64, 0u32);
+        match f(self.sb, ino.0, flags, cx, &mut fh, &mut of) { 0 => Ok((Fh(fh), OpenFlags(of))), r => Err(e(r)) }
+    }
+    fn flush(&self, ino: Ino, fh: Fh) -> R<()> {
+        match self.ops.flush { None => Ok(()), Some(f) => match f(self.sb, ino.0, fh.0) { 0 => Ok(()), r => Err(e(r)) } }
+    }
+    fn release(&self, ino: Ino, fh: Fh) { if let Some(f) = self.ops.release { f(self.sb, ino.0, fh.0) } }
+    fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
+        match self.ops.fsync { None => Ok(()), Some(f) => match f(self.sb, ino.0, fh.0, datasync as u32) { 0 => Ok(()), r => Err(e(r)) } }
+    }
+    fn fallocate(&self, ino: Ino, mode: u32, off: u64, len: u64) -> R<()> {
+        let f = self.ops.fallocate.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, mode, off, len) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let f = self.ops.write_file.ok_or(EROFS)?;
+        match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn ioctl(&self, ino: Ino, fh: Fh, cmd: u32, arg: &mut IoctlArg) -> R<i64> {
+        let f = self.ops.ioctl.ok_or(ENOTTY)?;
+        let len = arg.data.len();
+        let cap = len.max(4096).min(1 << 20);
+        arg.data.resize(cap, 0);
+        let mut k = KIoctlArg { data: arg.data.as_mut_ptr(), len, cap, user: arg.user, pid: arg.pid, _pad: 0 };
+        let r = f(self.sb, ino.0, fh.0, cmd, &mut k);
+        arg.data.truncate(k.len.min(cap));
+        if r >= 0 { Ok(r) } else { Err(Errno((-r) as i32)) }
+    }
+    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
+        match self.ops.poll {
+            None => Ok(ev & (POLLIN | POLLOUT)),
+            Some(f) => match f(self.sb, ino.0, fh.0, ev) { r if r >= 0 => Ok(r as u32), r => Err(Errno((-r) as i32)) },
+        }
+    }
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
+        let Some(f) = self.ops.seek_data_hole else {
+            if off >= size { return Err(ENXIO); }
+            return Ok(if whence == 3 { off } else { size });
+        };
+        let mut o = 0u64;
+        match f(self.sb, ino.0, fh.0, off, whence, size, cx, &mut o) { 0 => Ok(o), r => Err(e(r)) }
+    }
+    fn read_direct(&self, ino: Ino, fh: Fh, off: u64, dst: &mut [u8]) -> R<usize> {
+        let f = self.ops.read_direct.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, dst.as_mut_ptr(), dst.len()) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_direct(&self, ino: Ino, fh: Fh, off: u64, src: &[u8]) -> R<usize> {
+        let f = self.ops.write_direct.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, fh.0, off, src.as_ptr(), src.len()) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn write_append(&self, ino: Ino, fh: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> {
+        let f = self.ops.write_append.ok_or(EOPNOTSUPP)?;
+        let mut off = 0u64;
+        match f(self.sb, ino.0, fh.0, src, len, cx, &mut off) { r if r >= 0 => Ok((r as usize, off)), r => Err(Errno((-r) as i32)) }
+    }
+}
+
+impl AddressSpaceOps for ModFs {
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        let f = self.ops.writepages.ok_or(EOPNOTSUPP)?;
+        let v: Vec<KDirtyPage> = pages.iter().map(|p| KDirtyPage { pgoff: p.pgoff, frame_va: p.frame_va, len: p.len, _pad: 0 }).collect();
+        match f(self.sb, ino.0, v.as_ptr(), v.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
+        let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
+        match f(self.sb, ino.0, off, buf.as_mut_ptr(), buf.len()) {
+            r if r >= 0 => Ok(r as usize),
+            r => Err(Errno((-r) as i32)),
+        }
+    }
+}
+
+/// Convenience for the kernel: the adapter as the object `Serve` holds.
+pub fn into_fs(m: ModFs) -> Arc<dyn Fs> { Arc::new(m) }

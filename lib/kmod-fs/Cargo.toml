@@ -1,0 +1,18 @@
+# File-system module ABI (orch/designs/fskmod-plan.md lane kfsabi): the repr(C) ops tables a loadable
+# file system hands the kernel, the module-side export shim (`shim`) and the kernel-side `ModFs`
+# adapter that rebuilds an `Arc<dyn fscore::Fs>` from a table (`adapter`). Both halves are plain
+# Rust over fscore's trait set built WITHOUT the `kernel` feature, so they are host-testable.
+#
+# Host tests: cargo test -p kmod-fs --target x86_64-unknown-linux-gnu
+[package]
+name = "kmod-fs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+fscore   = { path = "../../servers/fscore", default-features = false }
+kmod-abi = { path = "../kmod-abi" }
+xattr    = { path = "../../servers/xattr" }
+spin     = { workspace = true }

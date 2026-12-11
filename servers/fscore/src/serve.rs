@@ -34,6 +34,8 @@ use spin::Mutex;
 use crate::errno::*;
 use crate::proto::*;
 use crate::traits::Fs;
+#[cfg(feature = "kstore")]
+use crate::traits::AddressSpaceOps;
 use crate::types::*;
 
 mod mutate;
@@ -68,6 +70,8 @@ pub trait Host: Sync {
     fn redirect(&self, walked: &[u8], to: &[u8]);
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
+    /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
+    fn jailed(&self) -> bool { self.jail_root().len() > 1 }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
 }
@@ -85,6 +89,15 @@ fn jail_in_volume<'a>(prefix: &str, root: &'a [u8]) -> Option<&'a [u8]> {
 // ── caches ──────────────────────────────────────────────────────────────────────────────────
 
 const DBUCKETS: usize = 1024;
+
+const LC_CPUS: usize = 16;
+const LC_N: usize = 32;
+const LC_NAME: usize = 31;
+#[derive(Clone, Copy)]
+struct LcEnt { cg: u64, epoch: u64, dir: u64, nlen: u8, name: [u8; LC_NAME], ino: u64, attr: Attr }
+#[repr(align(128))]
+struct LcCpu { busy: core::sync::atomic::AtomicBool, e: core::cell::UnsafeCell<[Option<LcEnt>; LC_N]> }
+unsafe impl Sync for LcCpu {}
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
 
@@ -119,11 +132,26 @@ pub struct Node { pub ino: u64, pub v: IView }
 pub enum Wr { E(Errno), Redirect }
 impl From<Errno> for Wr { fn from(e: Errno) -> Wr { Wr::E(e) } }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64 }
+/// `oflags`: the `OpenFlags` the file system answered at open.
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32 }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
-pub struct Stats { pub dhit: AtomicU64, pub dmiss: AtomicU64, pub dneg: AtomicU64, pub ihit: AtomicU64, pub imiss: AtomicU64 }
+pub struct Stats { pub dhit: Ctr, pub dmiss: Ctr, pub dneg: Ctr, pub ihit: Ctr, pub imiss: Ctr }
+
+/// A statistics counter sharded over cache-line padded per-CPU cells: one shared `AtomicU64` bumped on every
+/// lookup was a line bouncing between all CPUs (cross-L3 it cost more than the lookup itself).
+pub struct Ctr([CtrCell; CTR_SHARDS]);
+const CTR_SHARDS: usize = 16;
+#[repr(align(64))]
+#[derive(Default)]
+struct CtrCell(AtomicU64);
+impl Default for Ctr { fn default() -> Self { Ctr(Default::default()) } }
+impl Ctr {
+    #[inline]
+    pub fn fetch_add(&self, n: u64, _o: core::sync::atomic::Ordering) { self.0[crate::registry::rd_cpu() % CTR_SHARDS].0.fetch_add(n, Relaxed); }
+    pub fn load(&self, _o: core::sync::atomic::Ordering) -> u64 { self.0.iter().map(|c| c.0.load(Relaxed)).sum() }
+}
 
 pub struct Serve {
     pub fs: Arc<dyn Fs>,
@@ -139,10 +167,26 @@ pub struct Serve {
     pub canon: core::sync::atomic::AtomicBool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
+    /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
+    cgen: AtomicU64,
+    /// Per-CPU lookup caches: the whole result of a hot `lookup_child` without touching the shared bucket locks.
+    lc: Box<[LcCpu]>,
     dc: Box<[Mutex<Bucket<DEnt>>]>,
     ic: Box<[Mutex<Bucket<IEnt>>]>,
     files: Mutex<Vec<Option<OFile>>>,
     pub stats: Stats,
+    /// `FsFeatures::PCREAD`: reads of regular files take the generic page-cache path.
+    pcread: bool,
+    /// The mount's port (set by `register`) and its superblock id once bound (`u32::MAX`: not yet);
+    /// the page-cache key needs both.
+    port: core::sync::atomic::AtomicU32,
+    sb: core::sync::atomic::AtomicU32,
+    /// `set_owner_only`: when set, only callers with exactly these effective ids reach the filesystem
+    /// (FUSE without `allow_other`). Packed `1 << 63 | uid << 32 | gid`; 0 = open to everyone.
+    owner_gate: core::sync::atomic::AtomicU64,
+    /// Per-inode error state of the generic page-cache path.
+    #[cfg(feature = "kstore")]
+    maps: crate::filemap::Mappings,
 }
 
 fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
@@ -152,7 +196,9 @@ fn mk_buckets<T>(n: usize) -> Box<[Mutex<Bucket<T>>]> {
 }
 
 fn mkcx(pid: u32, c: &xattr::Cred) -> Cx {
-    Cx { pid, fsuid: c.euid, fsgid: c.egid, groups: c.groups().to_vec(), caps: c.caps, userns: c.view.ns as u32 }
+    let mut cx = Cx { pid, fsuid: c.euid, fsgid: c.egid, caps: c.caps, userns: c.view.ns as u32, ..Cx::default() };
+    cx.set_groups(c.groups());
+    cx
 }
 
 fn rel<'a>(prefix: &str, path: &'a [u8]) -> &'a [u8] {
@@ -179,11 +225,13 @@ fn dirname(p: &str) -> &[u8] {
 }
 
 fn arg(m: &Message, n: usize) -> u64 { u64::from_le_bytes(m.data[n * 8..n * 8 + 8].try_into().unwrap()) }
+#[inline(always)]
 fn reply(v: i64) -> Message {
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
     m
 }
+#[inline(always)]
 fn er(e: Errno) -> Message { reply(e.neg()) }
 
 /// Requests that change the namespace or data of a filesystem.
@@ -202,15 +250,21 @@ impl Serve {
         let root = fs.root().0;
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
-            ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0),
+            ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
             files: Mutex::new(Vec::new()), stats: Stats::default(),
+            pcread: info.features.has(FsFeatures::PCREAD),
+            port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
+            owner_gate: core::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "kstore")]
+            maps: crate::filemap::Mappings::new(),
         })
     }
 
     #[inline] pub fn is_ro(&self) -> bool { self.ro.load(Relaxed) }
     /// remount ro<->rw: cached attributes and entries are dropped with the flip.
-    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); }
+    pub fn set_ro(&self, ro: bool) { self.ro.store(ro, SeqCst); self.bump_ns_gen(); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
     /// The mount prefix paths are sent with (rewritten to "/" by pivot_root of the root volume).
     #[inline] pub fn pfx(&self) -> &'static str { *self.prefix.lock() }
     /// The volume's prefix changed (pivot_root): cached entries are volume facts, but walks differ.
@@ -218,28 +272,61 @@ impl Serve {
     #[inline] fn epoch(&self) -> u64 { self.ns_gen.load(Relaxed) }
 
     /// A legacy (not yet migrated) message may have changed the namespace: all entries miss.
-    pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); }
+    pub fn bump_ns_gen(&self) { self.ns_gen.fetch_add(1, SeqCst); self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst); }
 
     /// Remote invalidation: drop the dentry `(parent, name)`.
     pub fn inval_entry(&self, parent: u64, name: &[u8]) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
     }
     /// Remote invalidation: drop the cached attributes/ACL of `ino` and tell the filesystem.
     pub fn inval_inode(&self, ino: u64, off: u64, len: u64) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
         self.fs.invalidate(Ino(ino), off, len);
     }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
+    /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
+    pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); }
+    /// The superblock id of the mount (None until the fast table attached a backend).
+    pub fn sb_id(&self) -> Option<u32> {
+        let sb = self.sb.load(Relaxed);
+        if sb != u32::MAX { return Some(sb); }
+        let s = crate::fast::sb_bound(self.port.load(Relaxed))?;
+        self.sb.store(s.0, Relaxed);
+        Some(s.0)
+    }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.lock().clear(); self.fs.shutdown(); }
 
     fn neg_ttl(&self) -> u64 { if self.info.features.has(FsFeatures::REMOTE) { 1_000_000_000 } else { TTL_FOREVER } }
     fn exp(host: &dyn Host, ttl: u64) -> u64 { if ttl == TTL_FOREVER { TTL_FOREVER } else { host.now_ns().saturating_add(ttl) } }
 
     // ── dcache ──────────────────────────────────────────────────────────────────────────────
+    /// This CPU's cached `lookup_child` result for `(dir, name)`, if still valid.
+    fn lc_get(&self, dir: u64, name: &[u8]) -> Option<Node> {
+        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return None; }
+        // Compared in place: copying the whole slot (name + Attr, ~200 bytes) out first was a memcpy per component.
+        let hit = match unsafe { &(*c.e.get())[fnv(dir, name) % LC_N] } {
+            Some(e) if e.dir == dir && &e.name[..e.nlen as usize] == name && e.cg == self.cgen.load(core::sync::atomic::Ordering::Acquire) && e.epoch == self.epoch()
+                => Some(Node { ino: e.ino, v: IView { attr: e.attr, gen: e.attr.gen, acl: None } }),
+            _ => None,
+        };
+        c.busy.store(false, core::sync::atomic::Ordering::Release);
+        hit
+    }
+    fn lc_put(&self, dir: u64, name: &[u8], n: &Node, cg: u64, epoch: u64) {
+        if name.len() > LC_NAME || n.v.acl.is_some() { return; }
+        let c = &self.lc[crate::registry::rd_cpu() % LC_CPUS];
+        if c.busy.compare_exchange(false, true, core::sync::atomic::Ordering::Acquire, Relaxed).is_err() { return; }
+        let mut nm = [0u8; LC_NAME];
+        nm[..name.len()].copy_from_slice(name);
+        unsafe { (*c.e.get())[fnv(dir, name) % LC_N] = Some(LcEnt { cg, epoch, dir, nlen: name.len() as u8, name: nm, ino: n.ino, attr: n.v.attr }); }
+        c.busy.store(false, core::sync::atomic::Ordering::Release);
+    }
+
     fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, bool)> {
         let ep = self.epoch();
         let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
@@ -248,13 +335,20 @@ impl Serve {
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
         Some((e.ino, e.neg))
     }
+    /// The dentry `(parent, name)` is cached with no expiry.
+    fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
+    }
     fn dput(&self, parent: u64, name: &[u8], ino: u64, neg: bool, expires: u64, epoch: u64) {
+        self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, neg, expires, epoch };
         self.dc[fnv(parent, name) % DBUCKETS].lock().put(e, |x| x.parent == parent && &*x.name == name);
     }
 
     // ── icache ──────────────────────────────────────────────────────────────────────────────
     fn iput(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>) {
+        self.cgen.fetch_add(1, SeqCst);
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
         let (parent, name): (u64, Box<[u8]>) = match hint {
             Some((p, n)) => (p, n.into()),
@@ -267,7 +361,7 @@ impl Serve {
     /// decide; an ACL that exists but cannot be read or decoded fails the call with EIO rather
     /// than silently falling back to (more permissive) mode bits.
     fn load_acl(&self, ino: u64, attr: &Attr) -> R<Option<Arc<Vec<u8>>>> {
-        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK { return Ok(None); }
+        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK || attr.attributes & ATTR_NO_ACL != 0 { return Ok(None); }
         let mut out = Vec::new();
         match self.fs.xattr_get(Ino(ino), XattrNs::System, b"posix_acl_access", &mut out) {
             Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
@@ -279,24 +373,44 @@ impl Serve {
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).
     pub fn iview(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>) -> R<IView> {
+        self.iview_x(host, ino, seed, hint, &mut 0)
+    }
+    /// `iview`, also reporting the expiry of the cache entry it answered from (0: it did not come from the cache).
+    fn iview_x(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>, exp_out: &mut u64) -> R<IView> {
         let ep = self.epoch();
         if seed.is_none() {
             let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
                     self.stats.ihit.fetch_add(1, Relaxed);
+                    *exp_out = e.expires;
                     return Ok(IView { attr: e.attr, gen: e.attr.gen, acl: e.acl.clone() });
                 }
             }
         }
         self.stats.imiss.fetch_add(1, Relaxed);
         let seq = self.inval_seq.load(SeqCst);
-        let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
-        let acl = self.load_acl(ino, &attr)?;
+        let both = if seed.is_none() && self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
+        let (attr, ttl, acl) = match both {
+            Some(r) => { let (a, t, acl) = r?; let acl = if a.kind() == S_IFLNK { None } else { acl.filter(|v| !v.is_empty()).map(Arc::new) }; (a, t, acl) }
+            None => {
+                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
+                let acl = self.load_acl(ino, &attr)?;
+                (attr, ttl, acl)
+            }
+        };
         if self.inval_seq.load(SeqCst) == seq {
             self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
         }
         Ok(IView { attr, gen: attr.gen, acl })
+    }
+
+    /// The cached attributes of `ino` when their TTL is forever (and the namespace epoch is current).
+    #[cfg(feature = "kstore")]
+    fn iview_forever(&self, ino: u64) -> Option<Attr> {
+        let ep = self.epoch();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        b.v.iter().find(|e| e.ino == ino && e.epoch == ep && e.expires == TTL_FOREVER).map(|e| e.attr)
     }
 
     /// The cached attributes of `ino` if still valid; never asks the filesystem.
@@ -307,11 +421,17 @@ impl Serve {
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
+        if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
         if let Some((ino, neg)) = self.dget(host, dir, name) {
             if neg { self.stats.dneg.fetch_add(1, Relaxed); return Err(ENOENT); }
-            if let Ok(v) = self.iview(host, ino, None, Some((dir, name))) {
+            let mut iexp = 0u64;
+            if let Ok(v) = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp) {
                 self.stats.dhit.fetch_add(1, Relaxed);
-                return Ok(Node { ino, v });
+                let n = Node { ino, v };
+                // Only entries that can never expire (local filesystems) are kept per CPU.
+                if iexp == TTL_FOREVER && self.dexp_forever(dir, name) { self.lc_put(dir, name, &n, cg0, ep0); }
+                return Ok(n);
             }
         }
         self.stats.dmiss.fetch_add(1, Relaxed);
@@ -355,9 +475,36 @@ impl Serve {
         self.walk_inner(host, rel, full, follow, c, cx, chain, None)
     }
 
+    /// The common walk without allocation: plain components, no ".." / trailing slash / jail / symlink.
+    /// `None`: the case needs the general walk (nothing observable happened except cache fills).
+    fn walk_fast(&self, host: &dyn Host, rel: &[u8], c: &xattr::Cred, cx: &Cx) -> Option<Result<Node, Wr>> {
+        if rel.len() > 1 && rel.last() == Some(&b'/') { return None; }
+        if host.jailed() { return None; }
+        let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
+        let mut cur = match self.iview(host, self.root, None, None) { Ok(v) => Node { ino: self.root, v }, Err(e) => return Some(Err(Wr::E(e))) };
+        let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
+        let mut next = it.next();
+        while let Some(cp) = next {
+            if cp == b".." { return None; }
+            next = it.next();
+            if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
+            if !self.mayf(c, &cur.v, xattr::MAY_EXEC) { return Some(Err(Wr::E(EACCES))); }
+            if cp.len() > name_max { return Some(Err(Wr::E(ENAMETOOLONG))); }
+            let node = match self.lookup_child(host, cur.ino, cp, cx) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
+            if node.v.attr.kind() == S_IFLNK { return None; }
+            if next.is_none() { return Some(Ok(node)); }
+            if !node.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
+            cur = node;
+        }
+        Some(Ok(cur))
+    }
+
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
     pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        if chain.is_none() && canon.is_none() {
+            if let Some(r) = self.walk_fast(host, rel, c, cx) { return r; }
+        }
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
@@ -463,11 +610,15 @@ impl Serve {
     pub fn dup_file(&self, fid: u64, flags: u32, cx: &Cx) -> Option<u64> {
         let (ino, path) = { let g = self.files.lock(); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
-        let (fh, _) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of }) {
+        let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0 }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
+    }
+    /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
+    pub fn file_oflags(&self, fid: u64) -> u32 {
+        self.files.lock().get(fid as usize).and_then(|f| f.as_ref()).map_or(0, |f| f.oflags)
     }
     /// Everything about open file `fid`: (ino, dir, fh, pos, open flags).
     pub fn file_info(&self, fid: u64) -> Option<(u64, bool, Fh, u64, u64)> {
@@ -493,7 +644,7 @@ impl Serve {
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
     pub fn drop_inode(&self, ino: u64) {
-        self.inval_seq.fetch_add(1, SeqCst);
+        self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
     }
     /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
@@ -503,7 +654,7 @@ impl Serve {
         if self.inval_seq.load(SeqCst) != seq { return; }
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
-        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK {
+        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0 {
             self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
         }
         self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);
@@ -529,7 +680,33 @@ impl Serve {
     }
     /// Positional read of `len` bytes of inode `ino` into `dst` (no descriptor involved).
     pub fn read_at(&self, ino: u64, off: u64, dst: *mut u8, len: usize) -> isize {
+        #[cfg(feature = "kstore")]
+        if self.pcread { return self.pc_read(ino, off, dst, len); }
         match self.fs.read_user(Ino(ino), off, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    }
+
+    /// The generic page-cache read (`PCREAD` filesystems): `fscore::filemap` over the kernel page cache,
+    /// fills straight from the filesystem's `AddressSpaceOps::read_run` (hit path, readahead window, uncached
+    /// fallback for non-regular inodes, short-read semantics). A hit never reaches the filesystem's code.
+    #[cfg(feature = "kstore")]
+    fn pc_read(&self, ino: u64, pos: u64, dst: *mut u8, len: usize) -> isize {
+        if len == 0 { return 0; }
+        // Size and type: the cached attributes when they never expire (a local file system), else the filesystem.
+        let a = match self.iview_forever(ino) {
+            Some(a) => a,
+            None => match self.fs.getattr(Ino(ino)) { Ok(a) => a, Err(e) => return e.neg() as isize },
+        };
+        if pos >= a.size { return 0; }
+        let size = (a.size, a.mode & S_IFMT == S_IFREG);
+        // An unbound mount id makes the key unrepresentable: the read goes uncached.
+        let mut sb = self.sb.load(Relaxed);
+        if sb == u32::MAX {
+            if let Some(s) = crate::fast::sb_bound(self.port.load(Relaxed)) { sb = s.0; self.sb.store(sb, Relaxed); }
+        }
+        let aops: &dyn AddressSpaceOps = &*self.fs;
+        let fm = crate::filemap::Fm { store: &crate::kstore::KSTORE, aops, maps: &self.maps, sb: SbId(sb), policy: WritePolicy::Through };
+        if !size.1 { return crate::filemap::read_uncached_pub(&fm, Ino(ino), size.0, pos, dst, len); }
+        crate::filemap::read(&fm, Ino(ino), size.0, pos, dst, len)
     }
 
     // ── handlers ────────────────────────────────────────────────────────────────────────────
@@ -538,6 +715,8 @@ impl Serve {
         let ro = self.is_ro();
         if ro && is_mutating(msg.tag) { return er(EROFS); }
         let c = host.cred(caller);
+        let gate = self.owner_gate.load(SeqCst);
+        if gate != 0 && msg.tag != VFS_CLOSE && (c.euid != ((gate >> 32) & 0x7fff_ffff) as u32 || c.egid != gate as u32) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         let prefix = self.pfx();
@@ -586,7 +765,7 @@ impl Serve {
                 if dir { return er(EISDIR); }
                 let direct = self.files.lock().get(slot).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
                 if direct && (buf as usize) < 0xffff_8000_0000_0000 { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-                let r = match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+                let r = if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
                 if r < 0 { return reply(r as i64); }
                 if let Some(Some(f)) = self.files.lock().get_mut(slot) { f.pos = pos + r as u64; }
                 reply(r as i64)
@@ -777,7 +956,7 @@ impl Serve {
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         // Truncating drops set-id bits (like any write) before the data goes.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, c, cx) { return er(e); } }
-        let (fh, _of) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
+        let (fh, ofl) = match self.fs.open(Ino(node.ino), flags as u32, cx) { Ok(x) => x, Err(e) => return er(e) };
         if trunc {
             if self.fs.atomic_trunc() { self.drop_inode(node.ino); }
             else {
@@ -792,7 +971,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(&canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0 };
         match self.add_file(f) {
             Some(slot) => reply(slot as i64),
             None => { self.fs.release(Ino(node.ino), fh); er(Errno(24)) }
@@ -815,6 +994,8 @@ impl Serve {
         if !dir { return er(ENOTDIR); }
         struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool }
         impl DirSink for Sink {
+            // the smallest record (1-byte name) is 24 bytes
+            fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }
@@ -829,7 +1010,7 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::with_capacity(count.min(1 << 16)), cap: count, next: pos, refused: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return er(e); }
         if sink.out.is_empty() && sink.refused { return er(EINVAL); }
         if !host.put(buf, &sink.out) { return er(Errno(14)); }
@@ -969,9 +1150,17 @@ static SERVES: Mutex<Vec<(u32, Arc<Serve>)>> = Mutex::new(Vec::new());
 pub fn register(port: u32, s: Arc<Serve>) {
     let mut g = SERVES.lock();
     g.retain(|e| e.0 != port);
+    s.port.store(port, Relaxed);
     g.push((port, s));
 }
+/// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
+pub fn drop_block_caches() {
+    let v: Vec<Arc<Serve>> = SERVES.lock().iter().map(|e| e.1.clone()).collect();
+    for s in v { s.fs.drop_block_caches(); }
+}
 pub fn unregister(port: u32) { SERVES.lock().retain(|e| e.0 != port); }
+/// Every registered mount's `Serve` (periodic write-back walks them).
+pub fn all() -> Vec<Arc<Serve>> { SERVES.lock().iter().map(|e| e.1.clone()).collect() }
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.lock().iter().any(|e| e.0 == port) }
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.lock().iter().find(|e| e.0 == port).map(|e| e.1.clone()) }

@@ -167,6 +167,14 @@ macro_rules! module {
     (name: $name:literal, init: $init:path, sdio: [$(($v:expr, $d:expr)),+ $(,)?] $(,)?) => {
         $crate::module! { name: $name, init: $init, ids: [$($crate::sdio($v, $d)),+] }
     };
+    // Unloadable module with extra alias lines (lane fsautoload): `alias: ["fs hellofs", "char 10 229"]`.
+    // kmodpost appends the module name to each line of `.kmod.alias` and writes it to modules.alias.
+    (name: $name:literal, init: $init:path, exit: $exit:path, alias: [$($al:literal),+ $(,)?] $(,)?) => {
+        $crate::module! { name: $name, init: $init, exit: $exit }
+        #[used]
+        #[link_section = ".kmod.alias"]
+        static __KMOD_ALIAS: [u8; $crate::__of_total(&[$($al),+])] = $crate::__of_blob::<{ $crate::__of_total(&[$($al),+]) }>(&[$($al),+]);
+    };
     // Unloadable module: `exit` is run by delete_module with the device quiet and the gates closed.
     (name: $name:literal, init: $init:path, exit: $exit:path, of: [$($s:literal),+ $(,)?] $(,)?) => {
         $crate::module! { name: $name, init: $init, of: [$($s),+] }

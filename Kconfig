@@ -38,15 +38,25 @@ config MODULES
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
 config XFS_FS
-	bool "XFS read-only filesystem server (xfs-server)"
+	tristate "XFS read-only filesystem server (xfs-server)"
 	default y
 	help
 	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by construction: the
 	  server has no write path and fences the block device against every writer while mounted
 	  (write fence, design orch/designs/xfs.md section 2.6). Knobs on the kernel command line:
 	  xfs.mountro=1 (downgrade a rw mount instead of EROFS), xfs.dirty=norecovery (read a volume
-	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). Y or N only: the
-	  module form needs an fs-server kapi group (see TODO.md).
+	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). =m builds xfs.ko (needs
+	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the
+	  module (norecovery is a mount option), and rmmod is EBUSY while a volume is mounted.
+
+config FUSE_FS
+	tristate "FUSE (filesystem in userspace): /dev/fuse and mount -t fuse"
+	default y
+	help
+	  The /dev/fuse protocol server (INIT 7.40, page cache with writeback, notify, hostile-server
+	  checks). =m builds fuse.ko (needs MODULES=y): opening /dev/fuse or mount -t fuse autoloads it
+	  (aliases `char 10 229`, `fs fuse`); rmmod is EBUSY while a mount exists or /dev/fuse is open.
+	  The `fscore.fs=` knob and the legacy path walker (`fscore=0`) only exist in the =y build.
 
 config PCI
 	def_bool y
