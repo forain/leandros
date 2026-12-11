@@ -32,6 +32,28 @@
 #include <sys/wait.h>
 #include <sys/wait.h>
 
+/* Recursive removal with plain path syscalls (the `rm -rf` of this image fails on files below a subdirectory of a
+ * tmpfs instance, which left stale trees behind and made later groups see old upper data). */
+static void rmtree(const char *path)
+{
+    struct stat sb;
+    if (lstat(path, &sb)) return;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *d = opendir(path); struct dirent *e; char (*names)[256] = NULL; int n = 0, cap = 0;
+        if (d) {
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                if (n == cap) { cap = cap ? cap * 2 : 64; names = realloc(names, (size_t)cap * 256); }
+                snprintf(names[n++], 256, "%s", e->d_name);
+            }
+            closedir(d);
+        }
+        for (int i = 0; i < n; i++) { char c[512]; snprintf(c, sizeof c, "%s/%s", path, names[i]); rmtree(c); }
+        free(names);
+        if (rmdir(path)) printf("# rmtree: rmdir %s failed errno=%d\n", path, errno);
+    } else if (unlink(path)) printf("# rmtree: unlink %s failed errno=%d\n", path, errno);
+}
+
 static int npass, nfail;
 
 static void check(const char *name, int ok)
@@ -144,7 +166,7 @@ static int mnt(const char *opts)
     int r = mount("overlay", m, "overlay", 0, opts);
     return r;
 }
-static void um(void) { umount(MPT); }
+static void um(void) { if (umount(MPT)) { printf("# umount %s failed errno=%d, detaching\n", MPT, errno); umount2(MPT, MNT_DETACH); } }
 
 static int st_ok(const char *rel, mode_t *mode, off_t *size)
 {
@@ -184,7 +206,7 @@ static int has_name(const char *rel, const char *name, int *count_out)
 static void build_tree(void)
 {
     char c[256];
-    snprintf(c, sizeof c, "rm -rf %s", B); system(c);
+    rmtree(B);
     mkdir(B, 0755);
     mkdir(MPT, 0755);
     mkd("L1"); mkd("L2"); mkd("U"); mkd("W");
@@ -406,7 +428,8 @@ static int rw_mount(int flags)
 static void build_rw_tree(void)
 {
     char c[256], p[256];
-    snprintf(c, sizeof c, "rm -rf %s", B); system(c);
+    for (int i = 0; i < 4; i++) if (umount2(MPT, MNT_DETACH)) break;   /* a mount leaked by a failed test */
+    rmtree(B);
     mkdir(B, 0755); mkdir(MPT, 0755);
     mkd("L1"); mkd("U"); mkd("W");
     mkf("L1/f", "lower-file"); mkf("L1/t", "ttt"); mkf("L1/gone", "g"); mkf("L1/mv", "mv-data"); mkf("L1/ln", "link-data");
@@ -582,7 +605,7 @@ static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
     for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); }
-    char c[256]; snprintf(c, sizeof c, "rm -rf %s", B); system(c);
+    char c[256]; rmtree(B);
 }
 
 static void ovl_groups(const char *base, const char *tag)
@@ -593,7 +616,7 @@ static void ovl_groups(const char *base, const char *tag)
     group_L(tag);
     group_R(tag);
     rw_groups(base, tag);
-    char c[256]; snprintf(c, sizeof c, "rm -rf %s", B); system(c);
+    char c[256]; rmtree(B);
 }
 
 int main(void)
@@ -601,6 +624,17 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();
+
+    if (mount("tmpfs", "/mnt/ovlt", "tmpfs", 0, "") == 0) {
+        mkdir("/mnt/ovlt/e", 0755); int f0 = open("/mnt/ovlt/e/y", O_CREAT | O_WRONLY, 0644); close(f0);
+        int dfd = open("/mnt/ovlt/e", O_RDONLY | O_DIRECTORY | O_NOFOLLOW); struct stat q; char pb[64];
+        check("tmpfs_dirfd_open", dfd >= 0);
+        check("tmpfs_dirfd_fstatat", fstatat(dfd, "y", &q, AT_SYMLINK_NOFOLLOW) == 0);
+        check("tmpfs_dirfd_faccessat", faccessat(dfd, "y", W_OK, 0) == 0);
+        int fy = openat(dfd, "y", O_RDONLY | O_NOFOLLOW); check("tmpfs_dirfd_openat", fy >= 0); if (fy >= 0) { check("tmpfs_dirfd_fstat", fstat(fy, &q) == 0); close(fy); }
+        check("tmpfs_dirfd_unlinkat", unlinkat(dfd, "y", 0) == 0); (void)pb;
+        close(dfd); rmtree("/mnt/ovlt/e"); umount("/mnt/ovlt");
+    }
     audit("/tmp", "tmpfs");
     audit("/home", "f2fs");
     mkdir("/mnt/ovlt", 0755);
