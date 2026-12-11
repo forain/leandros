@@ -92,3 +92,31 @@ fn rename_file_leaves_whiteout_and_setattr_copies_up() {
     let a = o.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
     assert_eq!(a.mode & 0o7777, 0o600);
 }
+
+#[test]
+fn xattr_whiteouts_in_an_x_dir_hide_lower_names() {
+    // upper dir `d` (opaque=x) holds a zero-size file with overlay.whiteout for "x"; the lower `d/x` and `d/y` exist.
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let ld = mk(&lo, lo.root(), "d", NewNode::Dir);
+    mk(&lo, ld, "x", NewNode::Reg);
+    mk(&lo, ld, "y", NewNode::Reg);
+    let ud = mk(&up, up.root(), "d", NewNode::Dir);
+    let wh = mk(&up, ud, "x", NewNode::Reg);
+    up.xattr_set(wh, XattrNs::Trusted, b"overlay.whiteout", b"", 0).unwrap();
+    let plain = mk(&up, ud, "z", NewNode::Reg); // no xattr: stays visible
+    let _ = plain;
+    let wl = Layer::new(up.clone(), w);
+    let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), wl).unwrap();
+    let d = lk(&o, o.root(), "d").unwrap();
+    // without the `x` marker the file is an ordinary file
+    assert_eq!(lk(&o, d.ino, "x").unwrap().attr.kind(), S_IFREG);
+    up.xattr_set(ud, XattrNs::Trusted, b"overlay.opaque", b"x", 0).unwrap();
+    let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap();
+    let d = lk(&o, o.root(), "d").unwrap();
+    assert_eq!(lk(&o, d.ino, "x").err(), Some(ENOENT));
+    assert!(lk(&o, d.ino, "z").is_ok());
+    assert_eq!(lk(&o, d.ino, "y").err(), Some(ENOENT), "opaque dir hides lower names");
+    let names = ls(&o, d.ino);
+    assert!(!names.contains(&"x".to_string()) && names.contains(&"z".to_string()), "{:?}", names);
+}

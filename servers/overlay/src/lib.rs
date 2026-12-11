@@ -140,10 +140,25 @@ impl OvlFs {
 
     pub(crate) fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
 
-    fn is_opaque(&self, li: u16, ino: Ino) -> bool {
+    /// The `overlay.opaque` value of directory `ino` of layer `li` (`y` = opaque, `x` = opaque and the directory may
+    /// hold xattr whiteouts), if any.
+    fn opaque_val(&self, li: u16, ino: Ino) -> Option<u8> {
         let mut v = Vec::new();
-        self.layers[li as usize].fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v).is_ok() && v.first() == Some(&b'y')
+        if self.layers[li as usize].fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v).is_ok() { v.first().copied() } else { None }
     }
+
+    fn is_opaque(&self, li: u16, ino: Ino) -> bool { matches!(self.opaque_val(li, ino), Some(b'y') | Some(b'x')) }
+
+    /// A whiteout in directory `parent` of layer `li`: a chr 0:0 node, or (as Linux) a zero-size regular file carrying
+    /// `overlay.whiteout` in a directory whose `overlay.opaque` is `x`. `xwh` is the parent's `x` state (`opaque_val == x`).
+    pub(crate) fn is_wh(&self, li: u16, xwh: bool, e: &Entry) -> bool {
+        if is_whiteout(&e.attr) { return true; }
+        if !xwh || e.attr.kind() != S_IFREG || e.attr.size != 0 { return false; }
+        let mut v = Vec::new();
+        self.layers[li as usize].fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v).is_ok()
+    }
+
+    pub(crate) fn dir_xwh(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'x') }
 
     pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s[0].0 as usize, s[0].1) }
 
@@ -194,12 +209,13 @@ impl InodeOps for OvlFs {
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
         for &(li, rino) in &dstack {
+            let xwh = self.dir_xwh(li, rino);
             match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
                 Err(e) if e == ENOENT => continue,
                 Err(e) => return Err(e),
                 Ok(e) => {
                     let a = e.attr;
-                    if is_whiteout(&a) { break; }
+                    if self.is_wh(li, xwh, &e) { break; }
                     if top.is_none() {
                         top = Some((li, e));
                         hit.push((li, e.ino));
@@ -310,13 +326,15 @@ impl OvlFs {
                 if c.0.len() == before || c.1 == cookie { break; }
                 cookie = c.1;
             }
+            let xwh = self.dir_xwh(li, rino);
             for (name, ino, mut kind) in c.0 {
                 if name == b"." || name == b".." { continue; }
                 if seen.contains(&name) { continue; }
-                // A char device (or an fs that does not know d_type) may be a whiteout: ask the layer.
-                if matches!(kind, DirKind::Chr | DirKind::Unknown) {
+                // A char device (or an fs that does not know d_type) may be a whiteout: ask the layer. In a directory
+                // marked `x` a regular file may be an xattr whiteout too.
+                if matches!(kind, DirKind::Chr | DirKind::Unknown) || (xwh && kind == DirKind::Reg) {
                     match l.fs.lookup(rino, &name, &self.cx) {
-                        Ok(e) => { if is_whiteout(&e.attr) { seen.insert(name); continue; } kind = DirKind::from_mode(e.attr.mode); }
+                        Ok(e) => { if self.is_wh(li, xwh, &e) { seen.insert(name); continue; } kind = DirKind::from_mode(e.attr.mode); }
                         Err(e) if e == ENOENT => continue,
                         Err(e) => return Err(e),
                     }

@@ -9,7 +9,7 @@ use spin::Mutex;
 
 use fscore::*;
 
-use crate::{is_whiteout, Node, OvlFs};
+use crate::{Node, OvlFs};
 
 const CHUNK: usize = 128 * 1024;
 
@@ -80,7 +80,7 @@ impl OvlFs {
         for &(li, r) in stack {
             if li == 0 { continue; }
             match self.layers[li as usize].fs.lookup(r, name, &self.cx) {
-                Ok(e) => return Ok(!is_whiteout(&e.attr)),
+                Ok(e) => return Ok(!self.is_wh(li, self.dir_xwh(li, r), &e)),
                 Err(e) if e == ENOENT => continue,
                 Err(e) => return Err(e),
             }
@@ -251,7 +251,7 @@ impl OvlFs {
         let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
-        let had_wh = matches!(&upstate, Ok(e) if is_whiteout(&e.attr));
+        let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
         let is_dir = matches!(nn, NewNode::Dir);
         let t = self.tmpname();
         let e = fs.create(self.workd, &t, nn, mode & 0o7777, &self.cx)?;
@@ -292,7 +292,7 @@ impl OvlFs {
         let lower = self.lower_has(&dstack, name)?;
         let fs = self.ufs();
         let up = fs.lookup(pup, name, &self.cx);
-        let upper_obj = matches!(&up, Ok(u) if !is_whiteout(&u.attr));
+        let upper_obj = matches!(&up, Ok(u) if !self.is_wh(0, self.dir_xwh(0, pup), u));
         if upper_obj {
             if isdir {
                 let t = self.tmpname();
@@ -375,7 +375,7 @@ impl OvlFs {
         let dst_lower = self.lower_has(&ddstack, nn)?;
         let fs = self.ufs();
         if let Ok(d) = fs.lookup(dpup, nn, &self.cx) {
-            if is_whiteout(&d.attr) {
+            if self.is_wh(0, self.dir_xwh(0, dpup), &d) {
                 if isdir { fs.unlink(dpup, nn, false, &self.cx)?; }
             } else if d.attr.is_dir() {
                 let t = self.tmpname();
