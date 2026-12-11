@@ -111,3 +111,7 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
   `gen_proc_self_content`, owner from `proc_dump_owner`, `comm` store keeps the owner/CAP_DAC_OVERRIDE rule (checked at write, the old path checked at open).
   `/proc/self/*`, `task/<tid>/*`, `<pid>/fd|maps|...` still use the VFS intercepts; the old arms stay for `procfs.synth=0`.
 * **Open**: step 3 (task/<tid> dirs) not started; `d_ino` of the static `sys` dir differs from `stat` (see TODO); `self`/`thread-self` d_ino is a synth number.
+* **Perf (x86 KVM, 1000 iterations, ms, synth=1 / synth=0, two runs each)**: `ls -f /proc` (fork+exec bound) 3346,3403 / 3180,3233 (+5 %);
+  `read x < /proc/self/stat` 154,158 / 155,167; `read x < /proc/1/status` 69,72 / 70,73; `read x < /proc/meminfo` 85,81 / 78,84 (noise-level on an
+  idle-ish host). The root listing builds one `PidProv` per pid per `getdents` (spec refresh in `intern`) and scans pids one at a time: batching is the next win.
+* **Tests**: local x86_64 + aarch64 (proc systree ns, x86 also vfs mnt svc) and farm both arches (proc systree ns vfs mnt svc, 12 suites, 0 bad). podman/ptrace suites not run.
