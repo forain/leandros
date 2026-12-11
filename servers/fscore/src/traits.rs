@@ -128,6 +128,10 @@ pub trait FileOps {
 }
 
 pub trait AddressSpaceOps {
+    /// Miss readahead of plain reads uses the mmap-fault sizing (a miss starts a 16-page fill; a fill
+    /// starting where the last ended doubles it) instead of Linux's request-sized `ra_window_read`.
+    /// f2fs keeps its pre-fscore sizing this way.
+    fn ra_fault_sizing(&self) -> bool { false }
     fn iomap_begin(&self, _ino: Ino, _off: u64, _len: u64, _op: IoOp) -> R<IoMap> { Err(EOPNOTSUPP) }
     fn iomap_end(&self, _ino: Ino, _off: u64, _len: u64, _done: u64, _op: IoOp) -> R<()> { Ok(()) }
     /// Default (in fscore, later lane): iomap + blkdev. Here: unsupported.

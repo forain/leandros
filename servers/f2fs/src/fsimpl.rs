@@ -419,8 +419,9 @@ impl fscore::InodeOps for F2fsFs {
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let d = i32_of(dir)?;
+        let room = sink.room().clamp(1, 1024);
         let ents: Vec<(Vec<u8>, u32, u8, u64)> = self.rd(|ms| {
-            let mut out: Vec<(Vec<u8>, u32, u8, u64)> = Vec::new();
+            let mut out: Vec<(Vec<u8>, u32, u8, u64)> = Vec::with_capacity(room.min(128));
             let iblkaddr = nat_lookup(ms, d);
             if iblkaddr == 0 { return Err(X_ESTALE); }
             let iblk_copy = {
@@ -464,7 +465,7 @@ impl fscore::InodeOps for F2fsFs {
                         out.push((dblk[n_off..n_off + name_len].to_vec(), child, ftype, next));
                     }
                     slot_idx += used;
-                    if out.len() >= 1024 { return Ok(out); }
+                    if out.len() >= room { return Ok(out); }
                 }
             }
             Ok(out)
@@ -817,6 +818,7 @@ fn fm_of<'a>(port: u32, aops: &'a F2fsAs, policy: WritePolicy) -> fscore::filema
 pub(crate) struct F2fsAs { port: u32 }
 
 impl fscore::AddressSpaceOps for F2fsAs {
+    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let i = i32_of(ino)?;
         let r = read_unlocked(self.port, buf.as_mut_ptr(), buf.len(), &|_| Ok((i, off)), None);
@@ -852,6 +854,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {
+    fn ra_fault_sizing(&self) -> bool { true }
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }

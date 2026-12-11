@@ -224,7 +224,7 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
 {
     let st = fm.store;
     let want = if write { 1 }
-        else if fault { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
+        else if fault || fm.aops.ra_fault_sizing() { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
         else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
     let (token, n) = match st.begin_fill(key, pg, want) {

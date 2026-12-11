@@ -299,6 +299,9 @@ impl DirKind {
 /// (the entry was NOT consumed and the cookie must resume at it).
 pub trait DirSink {
     fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, plus: Option<Entry>) -> bool;
+    /// Upper bound on the entries the sink can still take (a hint: an fs that batches a snapshot before
+    /// pushing stops there instead of reading entries the sink would refuse; musl's getdents buffer is 2 KiB).
+    fn room(&self) -> usize { usize::MAX }
 }
 
 /// One dirty page handed to `writepages`.
