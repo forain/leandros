@@ -26,9 +26,14 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
 - `devnode_open` (mknod nodes on f2fs, tmpfs, overlay) calls `dev_open` directly and installs the fd
   itself (`install_dev_fd`): no re-entry into `handle_open`. devpts slaves (majors 136..143) are served
   by the pty pool. A node on any filesystem now reaches /dev/loop-control, /dev/fb0, ttyN as well.
-- Not in this tree yet (design items for later steps): the module `devnode` alias autoload that would
-  feed `Pending` (the hook exists, nothing installs it), node permissions from the node's own mode for
-  /dev paths (the /dev paths still use `dyn_dev_meta`/`fb_meta`/`blockdev_meta`), devtmpfs memfs (S2).
+- Merged with lane/fusemmap (cdevtab2): module `devnode` aliases call `create_boot_chardev(name, mode, maj, min)` at
+  boot, which is `cdev::add_pending` (one implementation; the old DEVNODE_PENDING/DEVNODES placeholders in
+  lib.rs are deleted). `Pending` entries stat/list/open like ports (`port_by_path`, `port_paths`); the open
+  goes `handle_open` -> `cdev::dev_open_nocg`, which runs the kernel `char_hook` once (`set_char_autoload`)
+  and retries. A module registering the number replaces `Pending`; `unregister_device` (`remove_port`)
+  restores it for boot-declared numbers, so the next open reloads the module. No re-entry into handle_open.
+- Not yet (later steps): node permissions from the node's own mode for /dev paths (the /dev paths still use
+  `dyn_dev_meta`/`fb_meta`/`blockdev_meta`), devtmpfs memfs (S2).
 - The `/dev/input/testdrm` debug registration (port 999, 0:0) was dropped: it never opened.
 - Tests: `cdevtest` (suite `cdev`, implies `cdev.selftest=1`): mknod of 1:3 1:5 1:7 1:8 1:9 5:0 5:1 4:2
   29:0 13:64 226:0 10:229 10:232 10:237 and b 7:0 on /tmp (tmpfs) and /home (f2fs) opens with the same
