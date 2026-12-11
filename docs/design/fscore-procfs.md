@@ -69,3 +69,18 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
   clearly below it: the rest is the Serve walk/open/close round trip shared by every synth mount).
 * **Next**: `self`/`thread-self` (Cx in getattr/readlink), hostname/domainname + `kernel/*` + `fs/*` sysctls, per-interface conf
   `DirProvider` keyed by caller netns, then `/proc/net`, `/proc/<pid>`.
+
+## Synth port (lane procsyn3, step 3: self-link groundwork, blocked)
+* **Done**: `fscore::synth` symlinks can see the reader: `LinkTarget::DynCx` / `Spec::link_cx` (`LinkFnCx = Fn(&mut Vec<u8>, &Cx)`);
+  `getattr` size and `readlink` evaluate it with the caller (`Synth::set_caller`, same hook as positional reads). `vfs_server::proc_self_link_text`
+  produces the pid-namespace-relative target of `/proc/self` ("<tgid>") and `/proc/thread-self` ("<tgid>/task/<tid>").
+* **Tried and reverted**: claiming `/self` and `/thread-self` in the partial mount. `readlink` worked (after bypassing the `proc_stat_kind` EINVAL arm
+  in `handle_readlink`, which answers before the mount lookup), but `lstat` is then served by the synth port (fast path) with the synth mount's own
+  `st_dev`, and `openat2(/proc fd, "self/cgroup", RESOLVE_NO_XDEV)` (kernel `resolve_scoped`, `ns_lstat` dev compare) fails EXDEV: procdirfdtest
+  `hostproc_*_openat2_self_cgroup*` (22 cases) went red. proctest `proc_self_link` and pstest/ns/systree passed.
+* **Prerequisite for every further move** (`self`, `/proc/<pid>`, `task/<tid>`, per-pid files): the partial /proc mount must report the same
+  `st_dev` as the VFS /proc (Linux: one proc superblock), without becoming the target of `Registry::by_dev`. Then NO_XDEV walks across moved
+  and unmoved names agree. Leaf files moved so far (meminfo...) are never walked through, so they did not hit it.
+* **Not started**: `/proc/<pid>` and `task/<tid>` `DirProvider`s and the per-pid families (status/stat/statm/cmdline/environ/comm/maps/fd/...). The
+  claim predicate must accept `/<pid>/<moved leaf>` only while the pid is live; listing and `proc_ino` stability need the same dev fix first.
+  The intercepts for these are path-literal (`/proc/self/...` and `/proc/<pid>/...` suffix matches, ~100 sites), moved one family at a time.
