@@ -39,14 +39,19 @@ fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"
 /// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
 /// names it; every callback resolves it again for the caller, so one node serves every namespace.
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
-fn pid_dir_spec(vname: &[u8]) -> Spec { Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555) }
+fn pid_dir_spec(vname: &[u8]) -> Spec {
+    let (u, g) = vfs_server::proc_pid_owner(vname, None);
+    Spec::dir_with(Arc::new(PidProv { vname: vname.to_vec(), tname: None })).with_mode(0o555).owned(u, g)
+}
 /// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
 struct TaskProv { vname: alloc::vec::Vec<u8> }
 impl fscore::synth::DirProvider for TaskProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         vfs_server::proc_task_tid(&self.vname, name)?;
-        Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.to_vec()) })).with_mode(0o555))
+        let (u, g) = vfs_server::proc_pid_owner(&self.vname, Some(name));
+        Some(Spec::dir_with(Arc::new(PidProv { vname: self.vname.clone(), tname: Some(name.to_vec()) })).with_mode(0o555).owned(u, g))
     }
+    fn token(&self, name: &[u8]) -> u64 { vfs_server::proc_family_token(&self.vname, Some(name)) }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
     fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
         let (t, name) = vfs_server::proc_task_tid_from(&self.vname, cursor as u32)?;
@@ -60,9 +65,11 @@ impl fscore::synth::DirProvider for TaskProv {
 }
 impl fscore::synth::DirProvider for PidProv {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if self.tname.is_some() && name == b"task" { return None; }
         if self.tname.is_none() && name == b"task" {
             if !vfs_server::proc_family_live(&self.vname, None) { return None; }
-            return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555));
+            let (u, g) = vfs_server::proc_pid_owner(&self.vname, None);
+            return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555).owned(u, g));
         }
         let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
         let tn = self.tname.as_deref();
@@ -90,8 +97,11 @@ impl fscore::synth::DirProvider for PidProv {
         Some(sp.owned(u, g))
     }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> {
-        let n: &[u8] = match vfs_server::PROC_PID_SYNTH_FILES.get(idx) { Some(n) => n, None if idx == vfs_server::PROC_PID_SYNTH_FILES.len() && self.tname.is_none() => b"task", None => return None };
-        self.lookup(n).map(|s| (n.to_vec(), s))
+        let (n, dt, mode) = vfs_server::proc_pid_entry(idx, self.tname.is_none())?;
+        if let Some(sp) = self.lookup(n) { return Some((n.to_vec(), sp)); }
+        // Names still answered by the VFS intercepts: placeholders with the right type and mode, so getdents and stat agree.
+        let sp = match dt { 4 => Spec::dir(mode), 10 => Spec::link(b""), _ => Spec::text("").with_mode(mode) };
+        Some((n.to_vec(), sp))
     }
     fn ino_of(&self, name: &[u8]) -> u64 {
         let mut p = path_of(&self.vname);
@@ -122,6 +132,7 @@ impl fscore::synth::DirProvider for RootProv {
         for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
     fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
+    fn token(&self, name: &[u8]) -> u64 { vfs_server::proc_family_token(name, None) }
 }
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
@@ -153,7 +164,12 @@ static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     match fscore::serve::get(port) {
-        Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
+        Some(sv) => {
+            let mut r = sv.handle(&vfs_server::FSCORE_HOST, msg, caller);
+            // A dead process directory is ENOENT (Linux holds the struct pid), not ESTALE.
+            if i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0; 8])) == -116 { r.data[0..8].copy_from_slice(&(-2i64 as u64).to_le_bytes()); }
+            r
+        }
         None => { let mut m = Message::empty(); m.data[0..8].copy_from_slice(&(-5i64 as u64).to_le_bytes()); m }
     }
 }
@@ -223,6 +239,7 @@ pub fn mount() -> isize {
     // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
+    sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv);
     port::register_kernel_handler(p, dispatch);
     if !vfs_server::register_partial_mount("/proc", p, "proc", claim) { return -22; }

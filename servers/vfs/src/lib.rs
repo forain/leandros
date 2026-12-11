@@ -2766,9 +2766,10 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
     if rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
     let Some(r) = rem.strip_prefix(b"/") else { return false };
+    let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
-    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f), None => false }
+    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || proc_moved_dir(f, None), None => false }
 }
 
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
@@ -2847,6 +2848,15 @@ pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"com
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
+/// `task` or `task/<digits>` below a process: the directories the synth tree owns (`live` = the process, when to be tested).
+fn proc_moved_dir(f: &[u8], live: Option<&[u8]>) -> bool {
+    if let Some(v) = live { if proc_vname_pid(v).is_none() { return false; } }
+    match f.strip_prefix(b"task") {
+        Some(b"") => true,
+        Some(t) => t.strip_prefix(b"/").map_or(false, |t| !t.is_empty() && t.iter().all(|b| b.is_ascii_digit()) && live.map_or(true, |v| proc_task_tid(v, t).is_some())),
+        None => false,
+    }
+}
 
 /// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
 fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
@@ -2860,12 +2870,14 @@ fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
 /// Claim predicate for `/<digits>/<file>` below /proc: a synth-owned per-process file of a live process.
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
-    let Some(sl) = r.iter().position(|&b| b == b'/') else { return false };
+    let r = r.strip_suffix(b"/").unwrap_or(r);
+    let Some(sl) = r.iter().position(|&b| b == b'/') else { return proc_vname_pid(r).is_some() }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return false };
+        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return proc_task_tid(v, t).is_some() };
         return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
     }
+    if f == b"task" { return proc_vname_pid(v).is_some(); }
     proc_moved_file(f) && proc_vname_pid(v).is_some()
 }
 
@@ -2903,6 +2915,12 @@ pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::V
 /// Kernel task a synth pid-family node serves: the process `vname`, or its thread `tname`.
 pub fn proc_family_tid(vname: &[u8], tname: Option<&[u8]>) -> Option<u32> {
     match tname { Some(t) => proc_task_tid(vname, t), None => proc_vname_pid(vname) }
+}
+
+/// Identity of the process (thread) `/proc/<vname>[/task/<tname>]` names: its start time, so a reused pid number gets a new
+/// generation (a directory fd taken on the old process then reports ENOENT, never the new one). Never 0.
+pub fn proc_family_token(vname: &[u8], tname: Option<&[u8]>) -> u64 {
+    proc_family_tid(vname, tname).and_then(sched::process_start_ns).map_or(1, |n| n | 1)
 }
 
 /// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
@@ -9614,12 +9632,24 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     None
 }
 
-/// What `/proc/<pid>` (and `/proc/<pid>/task/<tid>`) directories list.
+/// One row of what `/proc/<pid>` (and, for `both`, `/proc/<pid>/task/<tid>`) lists: name, `d_type`, permission bits. The one
+/// table both listings read (the synth `PidProv` and the `procfs.synth=0` getdents), so they cannot disagree; rows whose name is
+/// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
+pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
+    (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
+    (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"comm", 8, 0o644, true),
+    (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
+    (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
+    (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
+    (b"setgroups", 8, 0o644, true), (b"oom_score_adj", 8, 0o644, true),
+    (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
+];
+/// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
+pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
+    PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
+}
 fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
-    if i < PROC_PID_FILES.len() { return Some((PROC_PID_FILES[i], 8)); }
-    if i == PROC_PID_FILES.len() { return Some((b"ns", 4)); }
-    if with_task && i == PROC_PID_FILES.len() + 1 { return Some((b"task", 4)); }
-    None
+    proc_pid_entry(i, with_task).map(|e| (e.0, e.1))
 }
 
 /// `/proc/<pid>/cmdline` / `environ`: the strings the process was exec'd

@@ -535,6 +535,8 @@ impl InodeOps for Synth {
         self.attr_of(&st, ino.0)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        // A provider-made directory that vanished (or was replaced by another object under the same name) lists nothing.
+        self.revalidate(dir.0)?;
         // Static children, by creation order. The lock is dropped between entries only for providers.
         if cookie < DYN_COOKIE {
             let st = self.st.lock();

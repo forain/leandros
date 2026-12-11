@@ -165,6 +165,9 @@ pub struct Serve {
     pub nodev: core::sync::atomic::AtomicBool,
     /// Record the symlink-resolved path in open files (`/proc/self/fd` shows where a link led, as Linux d_path).
     pub canon: core::sync::atomic::AtomicBool,
+    /// Under strict links, still follow a symlink whose target is one plain name of its own directory (`/proc/self` -> `<tgid>`):
+    /// it cannot leave the directory, so there is no resolution race for the namespace walker to redo.
+    pub strict_samedir: core::sync::atomic::AtomicBool,
     ns_gen: AtomicU64,
     inval_seq: AtomicU64,
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
@@ -249,7 +252,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: Mutex::new(prefix), info, root,
             ns_gen: AtomicU64::new(1), inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
             dc: mk_buckets(DBUCKETS), ic: mk_buckets(IBUCKETS),
@@ -569,7 +572,12 @@ impl Serve {
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
-                if host.strict_links() { return Err(Wr::E(Errno(4100))); }
+                if host.strict_links() {
+                    let mut t = Vec::new();
+                    let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
+                        && !t.is_empty() && t != b"." && t != b".." && !t.contains(&b'/');
+                    if !same { return Err(Wr::E(Errno(4100))); }
+                }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
                 links += 1;
                 if links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
