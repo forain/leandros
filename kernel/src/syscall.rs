@@ -3608,6 +3608,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         }
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
+        if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
         // F_SEAL_WRITE: no new writable shared mapping.
         if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && fscore::fast::deny_map(port, file_id as u64, true) { return -1; }
     }
