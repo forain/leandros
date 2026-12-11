@@ -62,6 +62,9 @@ pub struct Attr {
     pub btime_ns: i64,
     pub attributes: u64,
 }
+/// `Attr::attributes` bit (internal, never reported): the filesystem vouches the inode has no access ACL, so the generic
+/// layer can cache its view without a separate ACL load (f2fs: no xattr area at all).
+pub const ATTR_NO_ACL: u64 = 1 << 62;
 const _: () = assert!(core::mem::size_of::<Attr>() == 88 && core::mem::align_of::<Attr>() == 8);
 impl Attr {
     pub const fn kind(&self) -> u32 { self.mode & S_IFMT }

@@ -340,7 +340,7 @@ impl Serve {
     /// decide; an ACL that exists but cannot be read or decoded fails the call with EIO rather
     /// than silently falling back to (more permissive) mode bits.
     fn load_acl(&self, ino: u64, attr: &Attr) -> R<Option<Arc<Vec<u8>>>> {
-        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK { return Ok(None); }
+        if !self.info.features.has(FsFeatures::ACL) || attr.kind() == S_IFLNK || attr.attributes & ATTR_NO_ACL != 0 { return Ok(None); }
         let mut out = Vec::new();
         match self.fs.xattr_get(Ino(ino), XattrNs::System, b"posix_acl_access", &mut out) {
             Ok(_) if !out.is_empty() => Ok(Some(Arc::new(out))),
@@ -602,7 +602,7 @@ impl Serve {
         if self.inval_seq.load(SeqCst) != seq { return; }
         // On an ACL-capable filesystem the entry carries no ACL: do not cache the inode view as
         // "no ACL" (the next iview loads it).
-        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK {
+        if !self.info.features.has(FsFeatures::ACL) || ent.attr.kind() == S_IFLNK || ent.attr.attributes & ATTR_NO_ACL != 0 {
             self.iput(ent.ino.0, ent.attr, None, Self::exp(host, ent.attr_ttl_ns), ep, Some((dir, name)));
         }
         self.dput(dir, name, ent.ino.0, false, Self::exp(host, ent.entry_ttl_ns), ep);

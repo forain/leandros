@@ -98,7 +98,7 @@ fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
         mode: mode as u32, nlink: inode_links(b), uid: inode_uid(b), gid: inode_gid(b), rdev,
         size: inode_size(b), blocks: inode_stat_blocks(b), blksize: BLOCK_SIZE as u32,
         atime_ns: ns_of(at), mtime_ns: ns_of(mt), ctime_ns: ns_of(ct), btime_ns: ns_of(ct),
-        attributes: 0, gen: r32(b, 68),
+        attributes: if r32(b, I_XATTR_NID) == 0 && inline_xattr_bytes(b) == 0 { fscore::ATTR_NO_ACL } else { 0 }, gen: r32(b, 68),
     })
 }
 

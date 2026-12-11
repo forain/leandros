@@ -222,10 +222,16 @@ impl Serve {
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
                 if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
+                let (seq0, ep) = (self.inval_seq.load(SeqCst), self.epoch());
                 let r = self.fs.unlink(Ino(p.ino), &name, rmdir, cx);
                 self.inval_entry(p.ino, &name);
                 self.drop_inode(p.ino);
                 self.drop_inode(child.ino);
+                // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
+                // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
+                if r.is_ok() && self.inval_seq.load(SeqCst) == seq0 + 3 {
+                    self.dput(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep);
+                }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
