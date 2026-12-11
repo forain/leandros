@@ -369,8 +369,15 @@ impl Serve {
         }
         self.stats.imiss.fetch_add(1, Relaxed);
         let seq = self.inval_seq.load(SeqCst);
-        let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
-        let acl = self.load_acl(ino, &attr)?;
+        let both = if seed.is_none() && self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
+        let (attr, ttl, acl) = match both {
+            Some(r) => { let (a, t, acl) = r?; let acl = if a.kind() == S_IFLNK { None } else { acl.filter(|v| !v.is_empty()).map(Arc::new) }; (a, t, acl) }
+            None => {
+                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => self.fs.getattr_ttl(Ino(ino))? };
+                let acl = self.load_acl(ino, &attr)?;
+                (attr, ttl, acl)
+            }
+        };
         if self.inval_seq.load(SeqCst) == seq {
             self.iput(ino, attr, acl.clone(), Self::exp(host, ttl), ep, hint);
         }

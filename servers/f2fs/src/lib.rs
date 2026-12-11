@@ -1960,6 +1960,22 @@ static PENDING_CLOSE_FD: Mutex<alloc::vec::Vec<(u32, u64)>> = Mutex::new(alloc::
 static PENDING_CLOSE_FD_N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 const PENDING_CLOSE_FD_MAX: u32 = 64;
 
+/// Queue the close of `slot` without the mount lock (see `ORPHAN_HINT`); false = take the locked path.
+pub(crate) fn fast_close(port: u32, slot: usize) -> bool {
+    if ORPHAN_HINT.load(atomic::Ordering::Acquire) || PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) >= PENDING_CLOSE_FD_MAX {
+        return false;
+    }
+    let Some(s) = slot_fast(port, slot) else { return false };
+    if s.ino.swap(0, atomic::Ordering::AcqRel) == 0 { return false; }
+    let mut q = PENDING_CLOSE_FD.lock();
+    // Unmount purges the port's entries under this lock after clearing its CP_SEQ port: a mount that
+    // vanished meanwhile has nothing to close, and the entry must not outlive it.
+    if slot_fast(port, slot).is_none() { return true; }
+    q.push((port, slot as u64));
+    PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
+    true
+}
+
 fn apply_pending_fd_closes(g: &mut MountsGuard) {
     if PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) != 0 {
         // take + counter reset under ONE guard: a push between them would be stranded
@@ -10063,22 +10079,7 @@ fn f2fs_dispatch(msg: &Message, caller_pid: u32, target_port: u32) -> Message {
             // Clean close without the mount lock (see ORPHAN_HINT). The swap makes exactly one
             // closer of a slot win; the slot id stays allocated until the queued close is applied,
             // and every locked request drains the queue first.
-            if !ORPHAN_HINT.load(atomic::Ordering::Acquire)
-                && PENDING_CLOSE_FD_N.load(atomic::Ordering::Acquire) < PENDING_CLOSE_FD_MAX {
-                let slot = arg(msg, 0) as usize;
-                if let Some(s) = slot_fast(port, slot) {
-                    if s.ino.swap(0, atomic::Ordering::AcqRel) != 0 {
-                        let mut q = PENDING_CLOSE_FD.lock();
-                        // Unmount purges the port's entries under this lock after clearing its
-                        // CP_SEQ port: a mount that vanished meanwhile has nothing to close, and
-                        // the entry must not outlive it (the port/slot could be reused).
-                        if slot_fast(port, slot).is_none() { return ok_reply(); }
-                        q.push((port, slot as u64));
-                        PENDING_CLOSE_FD_N.store(q.len() as u32, atomic::Ordering::Release);
-                        return ok_reply();
-                    }
-                }
-            }
+            if fast_close(port, arg(msg, 0) as usize) { return ok_reply(); }
         }
         VFS_SETDIRECT => {
             // fcntl(F_SETFL) set or cleared O_DIRECT on an open file.
