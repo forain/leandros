@@ -1618,8 +1618,8 @@ fn put_user<T: Copy>(arg: usize, v: T) -> isize {
 
 pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
     let r = ioctl_inner(pid, ofd_id, dev, cmd, arg);
-    // A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
-    if cmd == BLKRRPART || cmd == BLKPG { crate::devtmpfs::changed(); }
+    // (loop ioctls: LOOP_SET_STATUS64 PARTSCAN rescans too) A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
+    if cmd == BLKRRPART || cmd == BLKPG || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed(); }
     r
 }
 
