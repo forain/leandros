@@ -298,6 +298,24 @@ pub unsafe fn phase4() {
     let q = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
     verdict(b"fuse4_mmap_shared_write_on_rdonly_fd_eacces", q as isize == -1 && get_errno() == 13);
     close(f);
+    // MAP_SHARED PROT_READ shows the file bytes; MAP_PRIVATE PROT_WRITE is copy-on-write (the store stays
+    // local, a re-read of the file still gives the daemon's bytes). Same on =y and =m (eager private copy).
+    {
+        let f = open_in(MA, b"nokeep", O_RDWR);
+        let p = mmap(core::ptr::null_mut(), 8192, 1, 1, f, 0);
+        let ok = p as isize != -1 && pat_ok(core::slice::from_raw_parts(p, 8192), 0, 0);
+        verdict(b"fuse4_mmap_shared_read", ok);
+        let q = mmap(core::ptr::null_mut(), 8192, 3, 2, f, 0);
+        let mut ok = q as isize != -1;
+        if ok {
+            *q.add(100) ^= 0xff;
+            let mut b = [0u8; 4];
+            let n = rd_at(f, 100, &mut b);
+            ok = n == 4 && pat_ok(&b, 100, 0) && *q.add(100) == pat(100) ^ 0xff && pat_ok(core::slice::from_raw_parts(q.add(4096), 64), 4096, 0);
+        }
+        verdict(b"fuse4_mmap_private_write_cow", ok);
+        close(f);
+    }
 
     // exec of a FUSE file: x bit honoured, binary runs from the mount.
     if BINLEN > 0 {

@@ -119,8 +119,11 @@ def main():
         check("booted kernel is the variant's kernel", bool(vb) and m is not None and m.group(1) == vb, f"variant={vb} booted={m.group(1) if m else None}")
         o = run("mkdir -p /mnt/f; grep -c fuse /proc/modules; grep -c fuse /proc/filesystems; echo PRE_END")
         check("no fuse in /proc/modules or /proc/filesystems at boot", re.search(r"(?:^|\n)0\s*\n0\s*\nPRE_END", o) is not None, o.strip()[-80:])
+        # static node from the `devnode` alias (Linux modules.devname): present before the first load, no mknod
+        o = run("stat -c 'NODE %F %t:%T %a' /dev/fuse; echo NODE_END")
+        check("/dev/fuse exists at boot as char 10:229 mode 666 (modules.devname), module not loaded", "NODE character special file a:e5 666" in o, o.strip()[-120:])
         # autoload through the character node alias
-        o = run("[ -e /dev/fuse ] || mknod /dev/fuse c 10 229; exec 3</dev/fuse; echo OPEN_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; grep -c fuse /proc/filesystems; "
+        o = run("exec 3</dev/fuse; echo OPEN_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; grep -c fuse /proc/filesystems; "
                 "kmodctl rmmod fuse; echo EB_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; exec 3<&-; kmodctl rmmod fuse; echo RM_RC=$?; grep -c '^fuse ' /proc/modules; echo A_END")
         check("open of char 10:229 autoloads fuse.ko; /proc/filesystems lists fuse", "OPEN_RC=0" in o and re.search(r"^fuse Live", o, re.M) is not None and re.search(r"^1\s*$", o, re.M) is not None, o.strip()[-260:])
         check("rmmod is EBUSY while /dev/fuse is open, works after close", re.search(r"EB_RC=[1-9]", o) is not None and "RM_RC=0" in o and re.search(r"RM_RC=0\s*\n0", o) is not None, o.strip()[-260:])
@@ -191,7 +194,7 @@ def main():
             check("boot with blacklist", False, out[-300:])
         else:
             d("login", "root", "root", "180", timeout=400)
-            o = run("mkdir -p /mnt/f; [ -e /dev/fuse ] || mknod /dev/fuse c 10 229; (exec 3</dev/fuse) 2>/dev/null; echo OPEN_RC=$?; "
+            o = run("mkdir -p /mnt/f; (exec 3</dev/fuse) 2>/dev/null; echo OPEN_RC=$?; "
                     "mount -t fuse -o fd=0,rootmode=40000,user_id=0,group_id=0 x /mnt/f; echo BL_RC=$?; grep -c '^fuse ' /proc/modules; grep -c fuse /proc/filesystems; echo BL_END")
             check("blacklisted module: open and mount fail, nothing loaded", re.search(r"BL_RC=[1-9]", o) is not None and re.search(r"BL_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
         log = d("log", timeout=60)[1]

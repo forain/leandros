@@ -8,11 +8,12 @@
 //! sdio <vid> <did|*> <name>                        function-1 CIS manfid
 //! fs   <type> <name>                               file-system type (mount/fsopen of an unregistered type)
 //! char <major> <minor> <name>                      character device (decimal; open of an unclaimed node)
+//! devnode <devname> <major> <minor> <mode> <name>  static char node /dev/<devname> made at boot (octal mode; Linux modules.devname)
 //! ```
 extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::{KmodDevId, BUS_CHAR, BUS_FS, BUS_OF, BUS_PCI, BUS_SDIO, BUS_USB};
+use crate::{KmodDevId, BUS_CHAR, BUS_DEVNODE, BUS_FS, BUS_OF, BUS_PCI, BUS_SDIO, BUS_USB};
 
 /// FNV-1a 32-bit, used for the `class` field of OF rows (`.kmod.ofstr` strings).
 pub const fn fnv1a32(s: &[u8]) -> u32 {
@@ -79,6 +80,10 @@ pub fn parse_aliases(text: &str) -> Vec<Alias> {
                 (Ok(ma), Ok(mi)) => Some(mk(KmodDevId { bus: BUS_CHAR, a: ma, b: mi, c: 0, class: 0, class_mask: 0 }, n, "")),
                 _ => None,
             },
+            ["devnode", dn, ma, mi, mode, n] if valid_name(dn) => match (ma.parse::<u16>(), mi.parse::<u16>(), u16::from_str_radix(mode, 8)) {
+                (Ok(ma), Ok(mi), Ok(m)) if m <= 0o7777 => Some(mk(KmodDevId { bus: BUS_DEVNODE, a: ma, b: mi, c: m, class: 0, class_mask: 0 }, n, dn)),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(a) = a { if valid_name(&a.name) { out.push(a); } }
@@ -108,6 +113,11 @@ pub fn match_fs<'a>(aliases: &'a [Alias], fstype: &str) -> Option<&'a str> {
 
 pub fn match_char<'a>(aliases: &'a [Alias], major: u16, minor: u16) -> Option<&'a str> {
     aliases.iter().find(|al| al.id.bus == BUS_CHAR && al.id.a == major && al.id.b == minor).map(|al| al.name.as_str())
+}
+
+/// Static device nodes the aliases declare: (devname, major, minor, mode).
+pub fn devnodes(aliases: &[Alias]) -> Vec<(&str, u16, u16, u16)> {
+    aliases.iter().filter(|al| al.id.bus == BUS_DEVNODE).map(|al| (al.compat.as_str(), al.id.a, al.id.b, al.id.c)).collect()
 }
 
 #[cfg(test)]
@@ -141,6 +151,12 @@ usb * * 08 06 50 usb_storage\nof brcm,2712-v3d v3d\nof leandros,test hello\nsdio
         assert_eq!(match_char(&a, 10, 229), Some("fuse"));
         assert_eq!(match_char(&a, 10, 230), None);
         assert_eq!(match_pci(&a, 10, 229, 0), None);
+    }
+    #[test] fn devnode_rows() {
+        let a = parse_aliases("char 10 229 fuse\ndevnode fuse 10 229 0666 fuse\ndevnode bad/x 1 2 0600 m\ndevnode f 1 2 9 m\n");
+        assert_eq!(a.len(), 2);
+        assert_eq!(devnodes(&a), alloc::vec![("fuse", 10, 229, 0o666)]);
+        assert_eq!(match_char(&a, 10, 229), Some("fuse"));
     }
     #[test] fn malformed_skipped() {
         let bad = "pci zz 1 x\npci 1 2\npci 1 2 0108 ff nvme\npci * * 01080 ffffff n\nof\nof a\nof a b c\n\

@@ -272,7 +272,7 @@ def alias_lines(b, e, name, entry_size=16):
 
 
 def extra_alias_lines(b, e, name):
-    """`.kmod.alias` (NUL-separated `fs <type>` / `char <major> <minor>` lines) -> modules.alias lines."""
+    """`.kmod.alias` (NUL-separated `fs <type>` / `char <major> <minor>` / `devnode <name> <major> <minor> <mode>` lines) -> modules.alias lines."""
     s = e["secs"].get(".kmod.alias")
     out = []
     if not s or not s["size"]:
@@ -282,7 +282,8 @@ def extra_alias_lines(b, e, name):
         if not ent:
             continue
         t = ent.decode("ascii", "replace")
-        if re.fullmatch(r"fs [a-z0-9_-]{1,31}", t) or re.fullmatch(r"char [0-9]{1,5} [0-9]{1,5}", t):
+        if re.fullmatch(r"fs [a-z0-9_-]{1,31}", t) or re.fullmatch(r"char [0-9]{1,5} [0-9]{1,5}", t) \
+                or re.fullmatch(r"devnode [a-z0-9_]{1,31} [0-9]{1,5} [0-9]{1,5} [0-7]{3,4}", t):
             out.append(f"{t} {name}")
         else:
             die("alias", f"bad .kmod.alias entry {t!r}")

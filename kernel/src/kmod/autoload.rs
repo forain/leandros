@@ -90,6 +90,7 @@ pub fn boot() {
         }
     }
     autoload_aliases();
+    make_devnodes();
     usb_selftest();
     plat_selftest();
     // Boot-path modules (root disks) register disks late: re-check for the boot-log partition.
@@ -198,6 +199,19 @@ pub fn fs_hook(fstype: &str) -> bool {
         Ok(_) => { log(&alloc::format!("[kmod] fs {} -> {}\n", fstype, name)); true }
         Err(KmodErr::Exists) => true,
         Err(e) => { log(&alloc::format!("[kmod] alias fs {} {}: {:?}\n", fstype, name, e)); false }
+    }
+}
+
+/// Static device nodes for aliases that declare a `devnode` (Linux `modules.devname`): the node exists
+/// before the module does, and the first open of it loads the module through `char_hook`.
+fn make_devnodes() {
+    if super::disabled() { return; }
+    let nodes: alloc::vec::Vec<(String, u16, u16, u16)> = with_aliases(|al| kmod_abi::alias::devnodes(al).into_iter()
+        .map(|(n, ma, mi, m)| (String::from(n), ma, mi, m)).collect()).unwrap_or_default();
+    for (n, ma, mi, m) in nodes {
+        let r = vfs_server::create_boot_chardev(&n, m, ma as u32, mi as u32);
+        if r != 0 && r != -17 { log(&alloc::format!("[kmod] devnode /dev/{} {}:{}: error {}\n", n, ma, mi, r)); }
+        else if r == 0 { log(&alloc::format!("[kmod] devnode /dev/{} c {}:{} {:o}\n", n, ma, mi, m)); }
     }
 }
 

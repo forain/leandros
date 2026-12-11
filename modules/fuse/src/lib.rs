@@ -16,8 +16,8 @@ use kmod_fs::abi::{sys_fsk, KChrFd, KChrOps};
 use kmod_fs::shim;
 use kmod_rt::{kerr, kinfo};
 
-// `fs fuse`: mount(2) of "fuse"/"fuse.<sub>" autoloads this module; `char 10 229`: so does opening /dev/fuse.
-kmod_rt::module! { name: "fuse", init: init, exit: exit, alias: ["fs fuse", "char 10 229"] }
+// `fs fuse`: mount(2) of "fuse"/"fuse.<sub>" autoloads this module; `char 10 229`: so does opening /dev/fuse; `devnode`: boot creates the static /dev/fuse node (0666) so the open can happen before the first load.
+kmod_rt::module! { name: "fuse", init: init, exit: exit, alias: ["fs fuse", "char 10 229", "devnode fuse 10 229 0666"] }
 
 const CHR_CTX: usize = 0x4655_5345; // "FUSE"
 static CHR: AtomicI64 = AtomicI64::new(0);

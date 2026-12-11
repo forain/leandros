@@ -16409,6 +16409,28 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
 }
 
 
+/// Create the static char node `/dev/<name>` (root:root, `mode`, no umask) at boot for a module
+/// `devnode` alias, so the first open of an unloaded module's device can autoload it (Linux
+/// `modules.devname`). 0 or -EEXIST when the node is already there; other errors are negative errnos.
+pub fn create_boot_chardev(name: &str, mode: u16, major: u32, minor: u32) -> i32 {
+    let path = alloc::format!("/dev/{}", name);
+    let path = path.as_bytes();
+    let Some(path) = tmpfs_path(path) else { return -30 };
+    if path.len() > MAX_TMP_PATH - 1 { return -36; }
+    let cred = xattr::Cred::new(0, 0);
+    let mut tmp = TMP_FILES.lock();
+    if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return e; }
+    let Some(idx) = tmp_free_slot(&mut *tmp) else { return -28 };
+    tmp.claim(idx, path, false);
+    tmp[idx].is_dir = false;
+    tmp[idx].devtype = 1;
+    tmp[idx].rdev = makedev(major, minor) as u32;
+    tmp[idx].uid = 0;
+    tmp[idx].gid = 0;
+    tmp_init_created(&mut tmp, idx, path, mode & 0o7777, 0, false);
+    0
+}
+
 /// f2fs (and any mount server) answers an open of a character/block device
 /// node with `-(DEVNODE_BASE + (is_blk << 32 | rdev))`: the node's driver
 /// lives in the VFS, not in the filesystem.

@@ -386,6 +386,8 @@ pub const BUS_SDIO: u16 = 5;
 pub const BUS_FS: u16 = 6;
 /// Character device (major in `a`, minor in `b`; alias rows only).
 pub const BUS_CHAR: u16 = 7;
+/// `devnode <name> <major> <minor> <mode> <module>` rows: static /dev nodes made at boot (Linux modules.devname).
+pub const BUS_DEVNODE: u16 = 8;
 
 pub mod alias;
 pub mod blk;
