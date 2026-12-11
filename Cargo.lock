@@ -365,6 +365,8 @@ version = "0.1.0"
 dependencies = [
  "fscore",
  "kmod-abi",
+ "spin",
+ "xattr",
 ]
 
 [[package]]
@@ -413,6 +415,7 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "spin",
+ "xattr",
 ]
 
 [[package]]

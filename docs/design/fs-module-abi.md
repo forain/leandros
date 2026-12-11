@@ -151,8 +151,45 @@ sees every v2 slot empty: mutations stay `EROFS` exactly as before. A module fil
 `write_file`, `write_append` (returns the offset written at). `KFSI_TRAIT_MUT` in `KFsInfo::flags` tells `fscore::serve`
 to route mutating requests to the traits. Pointers handed to `read_file`/`write_file`/`write_append` may be user memory, as in the
 in-kernel traits: a module needs a uaccess kapi (not yet exported; the first user is FUSE) before it can dereference them.
-Not yet in v2 (needed by FUSE as a module, see TODO.md): `create_open`, `poll`, `ioctl`, `seek_data_hole`, `write_direct`/`read_direct`,
-`writepages`, `iomap_*`, `getattr_ttl`/`lookup2` (TTL/negative answers).
+Everything else FUSE needs is ABI v3 and the kernel services below.
 
 The host round trip (`lib/kmod-fs/tests/roundtrip.rs`) exercises every v2 slot through shim and adapter over `RamFs` and checks that a
 v1-sized table leaves them empty; `slots_cover_the_shim_table` fails when a slot is added to the macro and not wired in the shim.
+
+## ABI v3 and kernel services (lane fusekapi, step 1 + 2 of "FUSE as a module")
+
+Generic, not FUSE-specific: overlay, f2fs and any later module use the same set. Versioning is by table `size`: a v1/v2 module
+(hellofs, xfs) has a smaller `KFsOps`, so every v3 slot is empty and the trait default runs.
+
+**v3 slots** (appended after `write_append`): `create_open` (`KCreateOpen`), `poll`, `ioctl` (`KIoctlArg`: the kernel gives
+`cap = max(len, 4096)` bytes, the module may rewrite `data` and set `len <= cap`), `seek_data_hole`, `read_direct`, `write_direct`,
+`writepages` (`KDirtyPage`), `getattr_ttl`, `lookup2` (0 positive, 1 negative with an optional TTL in `KNegTtl`), `serve_bound`
+(see Serve callbacks). Not done: `iomap_begin/end`, `read_pages` (nothing in the FUSE plan needs them). `lib/kmod-fs/tests/v3slots.rs`
+marshals every slot through a hand-built table and checks that a v2-sized table keeps the defaults.
+
+**kapi set** (all exported in `kernel/src/kmod/exports/fsk.rs`, types in `kmod_fs::abi`, `sys_fsk`):
+
+| kapi | what |
+|---|---|
+| `kapi_kstore_ops()` | `KStoreOps`, a size-prefixed table over `fscore::kstore::KSTORE` (the page cache: pin/fill/dirty/writeback/invalidate/truncate). `kmod_fs::kstore::ModKStore` is a `fscore::filemap::PageStore` over it, so `filemap::Fm` runs unchanged in a module. `fscore::filemap` now builds without the `kernel` feature (it never needed `ipc`) |
+| `kapi_copy_raw` | `sched::uaccess::copy_raw` (bytes NOT copied; user or kernel pointers) |
+| `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns` |
+| `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
+| `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
+| `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EBUSY ("device in use") while any open file description is live; unregister -16 |
+| `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs |
+
+**Serve binding.** `fstype::serve_mount_pinned` calls `Fs::bind_serve(Weak<dyn Any>)` after `Serve::new`; `ModFs` records
+`sb -> Weak<Serve>` (`kmod_fs::adapter::bound_serve`) and calls the module's `serve_bound(sb)` slot, which the shim turns into
+`SuperOps::bind_kernel_serve(sb)` on the module's own `Fs` object. The module keeps `sb` and passes it to `kapi_serve_*`.
+
+**chrdev gate rule.** Only `open` runs under the Upper gate; the `open_id` is listed before the module sees it and unlisted after
+`close` returned, so the busy check cannot miss an open in flight and the module cannot unload under a running op.
+
+**Test.** `hellofs` registers `/dev/hellochr` (10:232) and exercises the whole set: writing `selftest` runs kstore fill/pin/update/
+dirty/writeback/invalidate/drop, `copy_raw`, `cred_of`, a poll-wait with deadline, and (when mounted) every Serve callback; the result is read back
+from the device. `mount -o ro,fd=3` goes through `kapi_fd_chrdev`; `rmmod` while `/dev/hellochr` is open and nothing is mounted is EBUSY. Suite `fsabi`.
+`mount(8)` now passes other `-o` words to mount(2) as the data string.
+
+Remaining for the module conversion itself (lane 6b): `FUSE_FS` tristate, `modules/fuse`, aliases `fs fuse` / `char 10 229`, moving FuseFs's
+kernel calls to `ModKStore` / `kapi_serve_*` / `kapi_cred_of` / `kapi_poll_*`, mount via `mount_module` + `fd=`, config + suite.
