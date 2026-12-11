@@ -539,14 +539,21 @@ impl FileOps for Synth {
         }
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
-        let need = { let st = self.st.lock(); match st.handles.get(&fh.0) { Some(h) => off == 0 || !h.have, None => return self.read_user(ino, off, dst, len) } };
-        if need {
-            let (snap, ver) = self.snapshot(ino.0, cx)?;
-            let mut st = self.st.lock();
-            if let Some(h) = st.handles.get_mut(&fh.0) { h.snap = Arc::new(snap); h.have = true; h.seen = ver; }
-        }
-        // Copy the window out of the lock (the user copy may fault): the snapshot is shared, not cloned.
-        let snap = { let st = self.st.lock(); st.handles.get(&fh.0).ok_or(EBADF)?.snap.clone() };
+        // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
+        let cached = { let st = self.st.lock(); match st.handles.get(&fh.0) {
+            Some(h) => if off == 0 || !h.have { None } else { Some(h.snap.clone()) },
+            None => { drop(st); return self.read_user(ino, off, dst, len) } } };
+        let snap = match cached {
+            Some(s) => s,
+            None => {
+                let (snap, ver) = self.snapshot(ino.0, cx)?;
+                let snap = Arc::new(snap);
+                let mut st = self.st.lock();
+                let h = st.handles.get_mut(&fh.0).ok_or(EBADF)?;
+                h.snap = snap.clone(); h.have = true; h.seen = ver;
+                snap
+            }
+        };
         self.read_window(&snap, off, dst, len)
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {

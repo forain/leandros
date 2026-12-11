@@ -82,7 +82,7 @@ fn build(fs: &Synth) {
             sp
         } else if *n == b"version" { Spec::text(core::str::from_utf8(VERSION).unwrap_or("")) } else {
             let name: &'static [u8] = n;
-            let show: Show = Arc::new(move |o: &mut Vec<u8>| { vfs_server::proc_global_show(name, o); });
+            let show: Show = Arc::new(move |o: &mut Vec<u8>| { o.reserve(4096); vfs_server::proc_global_show(name, o); });
             let mut sp = Spec::attr(show);
             if let fscore::synth::Kind::Attr { size, .. } = &mut sp.kind { *size = 0; } // procfs reports st_size 0
             sp
