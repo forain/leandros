@@ -736,6 +736,8 @@ static void hardening_suite(void) {
              * visible under /oldroot: the mount must land on the path the fd was opened by. */
             static char mib[32768];
             char fp[64], l[64], b[256];
+            /* devtmpfs.memfs=1: the old root's /dev/stdin is a real symlink to begin with. */
+            struct stat sb0; int stdin_was_lnk = lstat("/oldroot/dev/stdin", &sb0) == 0 && S_ISLNK(sb0.st_mode);
             int fd = open("/newroot/dev", O_PATH | O_CLOEXEC);
             if (fd < 0) _exit(100);
             snprintf(fp, sizeof fp, "/proc/self/fd/%d", fd);
@@ -744,7 +746,7 @@ static void hardening_suite(void) {
             if (symlink("/proc/self/fd/0", "/newroot/dev/stdin") != 0) { printf("  symlink errno=%d\n", errno); _exit(102); }
             if (mkdir("/newroot/dev/pts2", 0755) != 0) { printf("  mkdir errno=%d\n", errno); _exit(103); }
             { struct stat sb;
-              if (lstat("/oldroot/dev/stdin", &sb) == 0 && S_ISLNK(sb.st_mode)) _exit(104); }
+              if (!stdin_was_lnk && lstat("/oldroot/dev/stdin", &sb) == 0 && S_ISLNK(sb.st_mode)) _exit(104); }
             { int ml = slurp("/oldroot/proc/self/mountinfo", mib, sizeof mib - 1);
               if (ml <= 0) _exit(105);
               mib[ml] = 0;
