@@ -84,3 +84,17 @@ that a synth port must keep green. The synth port is in progress: step 1 landed 
 * **Not started**: `/proc/<pid>` and `task/<tid>` `DirProvider`s and the per-pid families (status/stat/statm/cmdline/environ/comm/maps/fd/...). The
   claim predicate must accept `/<pid>/<moved leaf>` only while the pid is live; listing and `proc_ino` stability need the same dev fix first.
   The intercepts for these are path-literal (`/proc/self/...` and `/proc/<pid>/...` suffix matches, ~100 sites), moved one family at a time.
+
+## Synth port (lane procsyn4, step 4: shared st_dev, /proc/self on synth)
+* **Done**: `Registry::add_claim` registers a partial (claim) mount that reports the `st_dev` of the non-claim mount at the same prefix (Linux has one
+  proc superblock). `Registry::by_dev` skips claim mounts, so `mnt_id_of_dev` and dev lookups still land on the VFS /proc. `Route::partial` marks a
+  claim route; `stat_dev_of_path` returns the shared dev for it (before, `lstat /proc/self` fell back to the default dev 1). `register_partial_mount`
+  uses `add_claim`. Generic in fscore.
+* **Done**: `/proc/self` and `/proc/thread-self` are synth `link_cx` symlinks (`vfs_server::proc_self_link_text`); the claim accepts exactly `/self` and
+  `/thread-self`, so `/proc/self/<file>` still goes to the VFS intercepts through the symlink. `handle_readlink` already answers these two names before
+  the `proc_stat_kind` EINVAL arm, so the VFS readlink path is unchanged. procdirfdtest (openat2 RESOLVE_NO_XDEV over self) passes on both arches.
+* **Perf (x86 KVM, 1000 iterations, procfs.synth=1 vs 0)**: `read x < /proc/self/stat` 131-142 ms vs 132-144 ms; `readlink /proc/self` x300 (fork bound) 920-927 ms vs 955-976 ms.
+* **Not done: `/proc/<pid>` as a synth DirProvider.** A `readdir("/proc")` is still the VFS listing (pid dirs, zombies, RamFS entries, moved names are merged
+  there), so a pid provider also needs the /proc root directory itself on synth (or a merged-listing hook) and `proc_ino()`-stable inode numbers from the
+  provider (synth allocates its own). Moving status/stat/statm/comm then needs the ptrace/dumpable permission checks (`proc_dump_owner`, hidepid) in the
+  provider's `Cx`. Next lane: put the /proc root listing on synth first.
