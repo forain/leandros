@@ -2758,6 +2758,24 @@ pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
 /// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
 pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
 
+/// Batched [`proc_root_pid_from`]: up to `max` (<= 256) visible processes with pid >= `from`, ascending, as (real pid, name in
+/// the caller's pid namespace), from one scan of the process table.
+pub fn proc_root_pids_from(from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>) {
+    let rn = sched::pidns::pidns_of(sched::current_pid());
+    let mut buf = [0u32; 256];
+    let n = sched::process_pids_from(from, &mut buf);
+    for &p in &buf[..n] {
+        if out.len() >= max { break; }
+        let v = if rn == 0 { p } else { sched::pidns::to_v(rn, p) };
+        if v == 0 { continue; }
+        let mut name = alloc::vec::Vec::with_capacity(10);
+        let mut d = [0u8; 10]; let mut k = 0; let mut x = v;
+        loop { d[k] = b'0' + (x % 10) as u8; k += 1; x /= 10; if x == 0 { break; } }
+        for j in (0..k).rev() { name.push(d[j]); }
+        out.push((p, name));
+    }
+}
+
 /// The next process at or after real pid `from` that the caller's pid namespace can see: (its real pid, its pid in that
 /// namespace as text). The synth /proc root listing cursor is the real pid, so an exiting process neither repeats nor
 /// skips an entry between two `getdents`.

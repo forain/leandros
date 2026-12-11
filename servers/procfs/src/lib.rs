@@ -97,6 +97,17 @@ impl fscore::synth::DirProvider for RootProv {
         vfs_server::proc_root_legacy(idx as usize, &root_owned)
             .map(|(n, dir)| (LEGACY + idx + 1, n.to_vec(), if dir { Spec::dir(0o555) } else { Spec::text("") }))
     }
+    fn entries_from(&self, cursor: u64, max: usize, out: &mut alloc::vec::Vec<(u64, alloc::vec::Vec<u8>, Spec)>) {
+        let mut cur = cursor;
+        if cur < LEGACY {
+            let mut pids = alloc::vec::Vec::new();
+            vfs_server::proc_root_pids_from(cur as u32, max, &mut pids);
+            for (pid, name) in pids { let sp = pid_dir_spec(&name); cur = pid as u64 + 1; out.push((cur, name, sp)); }
+            if out.len() >= max { return; }
+            cur = LEGACY;
+        }
+        while out.len() < max { match self.entry_from(cur) { Some(e) => { cur = e.0; out.push(e); } None => break } }
+    }
     fn ino_of(&self, name: &[u8]) -> u64 {
         if name.first().map_or(false, |c| c.is_ascii_digit()) { vfs_server::proc_path_ino(&path_of(name)) } else { vfs_server::proc_ramfs_ino(&path_of(name)) }
     }
