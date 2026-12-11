@@ -134,7 +134,11 @@ pub(crate) fn check(idx: usize, t: &Task) {
         s
     };
     if !same {
-        MISS.fetch_add(1, Ordering::Relaxed);
+        if MISS.fetch_add(1, Ordering::Relaxed) < 8 {
+            extern "C" { fn arch_serial_putc(c: u8); fn print_number(n: u32); }
+            for &b in b"[fsctx] stale cell, a write site missed publish(): pid=" { unsafe { arch_serial_putc(b) } }
+            unsafe { print_number(t.pid); arch_serial_putc(b'\n'); }
+        }
         publish(t);
     }
 }
