@@ -2835,6 +2835,11 @@ pub fn unregister_mount(prefix: &str) -> bool {
 /// True when a mount whose prefix lies inside a tmpfs namespace (something
 /// mounted on /tmp/x) covers `path`.
 fn mounted_inside_tmpfs(path: &[u8]) -> bool {
+    // The deepest mount covering `path` decides: a shallower mount inside a tmpfs root implies the deeper one
+    // is inside it too. Answers the common memfs-instance case without the MOUNTS lock and scan.
+    if let Some(rt) = reg().route_port(path) {
+        if rt.plen > 1 && tmpfs_root_of(&path[..rt.plen]).is_some() { return true; }
+    }
     MOUNTS.lock().iter().any(|e| {
         let pb = e.prefix.as_bytes();
         e.in_use && tmpfs_root_of(pb).is_some() && path.starts_with(pb)
@@ -5941,6 +5946,15 @@ fn mount_only_path(path: &[u8]) -> bool {
     if path.first() != Some(&b'/') { return false; }
     // Before a pivot_root the initrd names are probed too; after it only the special prefixes (and the
     // put_old tree, whose first component is added below) reach the RAMFS section.
+    let fc = first_comp(path);
+    if fc == b".leandros-sb" {
+        // A path strictly below a mount that sits inside a tmpfs root (a memfs instance): the mount owns it.
+        if TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) == 0 { return false; }
+        return match reg().route_port(path) {
+            Some(rt) => rt.plen > 1 && rt.plen < path.len() && path[rt.plen] == b'/' && tmpfs_root_of(&path[..rt.plen]).is_some(),
+            None => false,
+        };
+    }
     let old = OLD_ROOT_SET.load(atomic::Ordering::Acquire);
     if old == 0 && INITRD_BASE.load(atomic::Ordering::Relaxed) == 0 { return false; }
     if old != 0 {
@@ -5956,7 +5970,7 @@ fn mount_only_path(path: &[u8]) -> bool {
         initrd_walk(&mut |name, _| { let n: &'static [u8] = name; m.insert(match n.iter().position(|&c| c == b'/') { Some(i) => &n[..i], None => n }); });
         m
     });
-    !set.contains(first_comp(path))
+    !set.contains(fc)
 }
 
 /// Is `path` /etc (or below it) on a mounted root filesystem? The disk's /etc
