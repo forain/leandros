@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -102,10 +103,77 @@ static void cdev_many(void) {
     printf("cdevtest: cdev_many done (%d listed)\n", listed);
 }
 
-int main(void) {
+static int knob_on(void) {
+    char b[4096] = {0}; int f = open("/proc/cmdline", O_RDONLY);
+    if (f < 0) return 0;
+    int n = read(f, b, sizeof b - 1); close(f);
+    return n > 0 && strstr(b, "devtmpfs.memfs=1") != NULL;
+}
+
+/* S2 (devtmpfs.memfs=1): /dev is a memfs instance, nodes are ordinary inodes. */
+static void devtmpfs_memfs(void) {
+    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (no devtmpfs.memfs=1)\n"); return; }
+    struct stat st, a, b; char buf[64];
+    /* dev_mounts_line */
+    FILE *m = fopen("/proc/mounts", "r"); int seen = 0;
+    while (m && fgets(buf, sizeof buf, m)) if (!strncmp(buf, "devtmpfs /dev devtmpfs ", 23)) seen = 1;
+    if (m) fclose(m);
+    CHECK(seen);
+    /* dev_chmod_persists: the mode lives on the inode (root: 0666 -> 0600 -> 0666) */
+    CHECK(chmod("/dev/null", 0600) == 0);
+    CHECK(stat("/dev/null", &st) == 0 && (st.st_mode & 07777) == 0600);
+    CHECK(access("/dev/null", W_OK) == 0);
+    CHECK(chmod("/dev/null", 0666) == 0);
+    /* dev_user_node: a user mknod / mkdir under /dev is an ordinary entry, it opens and unlinks */
+    CHECK(mknod("/dev/cdevtest-null", S_IFCHR | 0666, makedev(1, 3)) == 0);
+    CHECK(try_open("/dev/cdevtest-null", O_RDWR) == 0);
+    CHECK(unlink("/dev/cdevtest-null") == 0);
+    CHECK(stat("/dev/cdevtest-null", &st) != 0 && errno == ENOENT);
+    CHECK(mkdir("/dev/cdevtest-dir", 0755) == 0 && rmdir("/dev/cdevtest-dir") == 0);
+    /* ttyname_console / ttyname_vt: fstat(fd) agrees with stat(path) (what ttyname() compares) */
+    const char *ids[] = { "/dev/console", "/dev/tty1" };
+    for (int i = 0; i < 2; i++) {
+        int f = open(ids[i], O_RDWR | O_NOCTTY);
+        if (f < 0) { printf("cdevtest: %s open errno %d (skipped identity)\n", ids[i], errno); continue; }
+        CHECK(fstat(f, &a) == 0 && stat(ids[i], &b) == 0);
+        if (a.st_ino != b.st_ino || a.st_dev != b.st_dev) { printf("cdevtest: FAIL %s fstat/stat identity %lu/%lu vs %lu/%lu\n", ids[i], (unsigned long)a.st_dev, (unsigned long)a.st_ino, (unsigned long)b.st_dev, (unsigned long)b.st_ino); fails++; }
+        close(f);
+    }
+    /* stdin_pipe_symlink: /dev/stdin is a symlink and reopens the pipe on fd 0 */
+    ssize_t n = readlink("/dev/stdin", buf, sizeof buf - 1);
+    CHECK(n > 0 && !strncmp(buf, "/proc/self/fd/0", 15));
+    int p[2]; CHECK(pipe(p) == 0);
+    CHECK(write(p[1], "hello", 5) == 5);
+    int sv = dup(0); dup2(p[0], 0);
+    int f = open("/dev/stdin", O_RDONLY); char r[8] = {0};
+    CHECK(f >= 0 && read(f, r, 5) == 5 && !memcmp(r, "hello", 5));
+    if (f >= 0) close(f);
+    dup2(sv, 0); close(sv); close(p[0]); close(p[1]);
+    /* the pts / shm / mqueue mount points still answer through the VFS intercepts */
+    CHECK(stat("/dev/pts", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode));
+    printf("cdevtest: devtmpfs_memfs done\n");
+}
+
+/* `cdevtest bench`: ns per open+close and per stat of /dev/null (the S3 perf gate, knob on vs off). */
+static void bench(void) {
+    struct timespec a, b; struct stat st; const int N = 20000;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) { int f = open("/dev/null", O_RDWR); if (f >= 0) close(f); }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: open+close /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < N; i++) stat("/dev/null", &st);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    printf("cdevtest bench: stat /dev/null %ld ns\n", ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / N);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
     mknod_any_fs("/tmp", "tmpfs");
     mknod_any_fs("/home", "f2fs");
     cdev_many();
+    devtmpfs_memfs();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

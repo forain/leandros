@@ -172,6 +172,8 @@ struct Node {
     seals: u32,
     /// memfd label (`/memfd:<name> (deleted)` for `/proc/self/exe`).
     mname: Vec<u8>,
+    /// Made by the kernel (devtmpfs): `k_remove` deletes only such an inode (Linux `dev_mynode`).
+    kmade: bool,
 }
 
 struct St {
@@ -196,14 +198,19 @@ fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
 
 impl St {
     fn mk(&mut self, mode: u32, parent: u64, uid: u32, gid: u32, rdev: u64) -> u64 {
+        // The serial counter skips the reserved identity ranges of the VFS (pipes, tmpfs pool, console, vts, pty, block).
+        if self.next_ino >= 0x3000_0000 && self.next_ino < 0x6000_0000 { self.next_ino = 0x6000_0000; }
         let ino = self.next_ino;
         self.next_ino += 1;
+        self.mk_raw(ino, mode, parent, uid, gid, rdev)
+    }
+    fn mk_raw(&mut self, ino: u64, mode: u32, parent: u64, uid: u32, gid: u32, rdev: u64) -> u64 {
         let t = now();
         let attr = Attr { mode, nlink: if mode & S_IFMT == S_IFDIR { 2 } else { 1 }, uid, gid, rdev, blksize: 4096,
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
         let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: 1, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
-                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: Vec::new() });
+                                      ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: Vec::new(), kmade: false });
         ino
     }
     fn attr_of(&self, ino: u64) -> Option<Attr> {
@@ -980,7 +987,7 @@ fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
 
 /// Mount a fresh memfs at `prefix` (`uid`/`gid` already translated, `o.mode` default 1777).
 pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
-    mount_inner(prefix, o, uid, gid, rdonly, nodev, None)
+    mount_inner(prefix, o, uid, gid, rdonly, nodev, None, "tmpfs")
 }
 
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
@@ -994,7 +1001,7 @@ pub fn anon_prefix() -> Option<&'static str> {
     let mut up = ANON_UP.lock();
     if !*up {
         let o = MountOpts::default();
-        if mount_inner(ANON_PREFIX, &o, 0, 0, false, true, None) != 0 { return None; }
+        if mount_inner(ANON_PREFIX, &o, 0, 0, false, true, None, "tmpfs") != 0 { return None; }
         if let Some(m) = find_mnt(ANON_PREFIX) { m.fs.anon.store(true, Ordering::Relaxed); }
         *up = true;
     }
@@ -1007,7 +1014,7 @@ pub fn anon_prefix() -> Option<&'static str> {
 pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, nosuid: bool, noexec: bool) -> isize {
     let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
     let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
-    let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb));
+    let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb), "tmpfs");
     if r == 0 { vfs_server::set_mount_nosuid(prefix, nosuid); vfs_server::set_mount_noexec(prefix, noexec); }
     r
 }
@@ -1020,7 +1027,7 @@ pub fn sb_destroy(sb_root: &[u8]) {
     unmount(s, false, true);
 }
 
-fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>) -> isize {
+fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), prefix);
@@ -1034,13 +1041,13 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
         // Hidden instance: the caller's superblock entry owns the anonymous device.
         Some(o) => (0, vfs_server::mnt::sb_dev(o)),
         None => {
-            let (sb, _) = vfs_server::mnt::sb_create("tmpfs", None);
+            let (sb, _) = vfs_server::mnt::sb_create(fstype, None);
             vfs_server::mnt::sb_get(sb);
             (sb, vfs_server::mnt::sb_dev(sb))
         }
     };
     MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb, outer: outer.unwrap_or(0) }));
-    vfs_server::register_mount_dev(prefix, p, "tmpfs", "tmpfs", dev);
+    vfs_server::register_mount_dev(prefix, p, fstype, fstype, dev);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &MEMFS_FAST); }
     0
@@ -1228,4 +1235,121 @@ impl fscore::fast::FastFs for MemFast {
         if let Some(k) = key { m.fs.drop_keys(&[k]); }
         reap_detached();
     }
+}
+
+// ── devtmpfs: /dev as a memfs instance, nodes made by the kernel (docs/design/devtmpfs.md S2) ──
+
+static DEV_FS: Once<Arc<Mnt>> = Once::new();
+
+fn dev_walk(s: &St, comps: &[&[u8]]) -> Option<(u64, u64)> {
+    // (parent ino, ino) of the node at `comps`; None if a component is missing.
+    let mut parent = 1u64;
+    let mut cur = 1u64;
+    for c in comps {
+        let d = s.nodes.get(&cur)?.dir.as_ref()?;
+        let (_, i) = *d.names.get(*c)?;
+        parent = cur;
+        cur = i;
+    }
+    Some((parent, cur))
+}
+
+fn dev_comps(path: &[u8]) -> Vec<&[u8]> { path.split(|&c| c == b'/').filter(|c| !c.is_empty()).collect() }
+
+fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, uid: u32, gid: u32, ino: Option<u64>) -> i32 {
+    use vfs_server::devtmpfs::K;
+    let Some(m) = DEV_FS.get() else { return -19 };
+    let comps = dev_comps(path);
+    let Some((last, parents)) = comps.split_last() else { return 0 };
+    let fs = &m.fs;
+    let mut s = fs.st.lock();
+    let mut cur = 1u64;
+    for c in parents {
+        let found = s.nodes.get(&cur).and_then(|n| n.dir.as_ref()).and_then(|d| d.names.get(*c).map(|x| x.1));
+        cur = match found {
+            Some(i) => { if s.nodes.get(&i).map_or(true, |n| n.dir.is_none()) { return -20; } i }
+            None => {
+                let i = s.mk(S_IFDIR | 0o755, cur, 0, 0, 0);
+                s.nodes.get_mut(&i).unwrap().kmade = true;
+                s.add(cur, c, i);
+                s.nodes.get_mut(&cur).unwrap().attr.nlink += 1;
+                s.touch_dir(cur);
+                i
+            }
+        };
+    }
+    if s.nodes.get(&cur).and_then(|n| n.dir.as_ref()).map_or(true, |d| d.names.contains_key(*last)) { return 0; }
+    let (fmt, kmade) = match &k { K::Chr => (S_IFCHR, true), K::Blk => (S_IFBLK, true), K::Dir => (S_IFDIR, true), K::DirKeep => (S_IFDIR, false), K::Link(_) => (S_IFLNK, true) };
+    let ino_n = match ino {
+        Some(f) if !s.nodes.contains_key(&f) => s.mk_raw(f, fmt | (mode & 0o7777), cur, uid, gid, rdev),
+        _ => s.mk(fmt | (mode & 0o7777), cur, uid, gid, rdev),
+    };
+    {
+        let n = s.nodes.get_mut(&ino_n).unwrap();
+        n.kmade = kmade;
+    }
+    if let K::Link(t) = &k {
+        let nd = s.nodes.get_mut(&ino_n).unwrap();
+        nd.link = t.to_vec();
+        nd.attr.size = t.len() as u64;
+        s.icharge(ino_n, t.len() as i64);
+    }
+    s.add(cur, last, ino_n);
+    if fmt == S_IFDIR { s.nodes.get_mut(&cur).unwrap().attr.nlink += 1; }
+    s.touch_dir(cur);
+    drop(s);
+    m.serve.bump_ns_gen();
+    1
+}
+
+/// Linux `handle_remove`: delete the node only if the kernel made it and it still is the same kind and
+/// rdev (a chmod/chown does not protect it, a user replacement does), then its empty kernel-made parents.
+fn dev_remove(path: &[u8], is_blk: bool, rdev: u64) -> bool {
+    let Some(m) = DEV_FS.get() else { return false };
+    let comps = dev_comps(path);
+    if comps.is_empty() { return false; }
+    let mut keys: Vec<u64> = Vec::new();
+    let mut done = false;
+    {
+        let mut s = m.fs.st.lock();
+        let Some((parent, ino)) = dev_walk(&s, &comps) else { return false };
+        let n = &s.nodes[&ino];
+        let want = if is_blk { S_IFBLK } else { S_IFCHR };
+        if !n.kmade || n.attr.kind() != want || n.attr.rdev != rdev { return false; }
+        s.del(parent, comps[comps.len() - 1]);
+        s.touch_dir(parent);
+        if let Some(k) = s.drop_link(ino, false) { keys.push(k); }
+        done = true;
+        // Kernel-made parents that are now empty go too.
+        let mut depth = comps.len() - 1;
+        let mut dir = parent;
+        while depth > 0 {
+            let empty = s.nodes.get(&dir).map_or(false, |n| n.kmade && n.dir.as_ref().map_or(false, |d| d.names.is_empty()));
+            if !empty { break; }
+            let Some((pp, _)) = dev_walk(&s, &comps[..depth]) else { break };
+            s.del(pp, comps[depth - 1]);
+            { let d = &mut s.nodes.get_mut(&pp).unwrap().attr; d.nlink = d.nlink.saturating_sub(1); }
+            s.touch_dir(pp);
+            if let Some(k) = s.drop_link(dir, true) { keys.push(k); }
+            dir = pp;
+            depth -= 1;
+        }
+    }
+    if !keys.is_empty() { m.fs.drop_keys(&keys); }
+    m.serve.bump_ns_gen();
+    done
+}
+
+/// Mount /dev as the one devtmpfs instance (fstype devtmpfs, nosuid, mode 0755), hand the kernel node API to
+/// the VFS and populate it from the device tables. 0 or -errno; a second call is a no-op.
+pub fn devtmpfs_init() -> isize {
+    if DEV_FS.get().is_some() { return 0; }
+    let mut o = MountOpts::default();
+    o.mode = Some(0o755);
+    let r = mount_inner("/dev", &o, 0, 0, false, false, None, "devtmpfs");
+    if r != 0 { return r; }
+    let Some(m) = find_mnt("/dev") else { return -2 };
+    DEV_FS.call_once(|| m);
+    vfs_server::devtmpfs::start(dev_mknod, dev_remove);
+    0
 }
