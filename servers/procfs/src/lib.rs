@@ -167,6 +167,9 @@ fn caller_cx() -> fscore::types::Cx {
     cx
 }
 
+/// Only the pid of the reading task (link targets look at nothing else).
+fn caller_pid_cx() -> fscore::types::Cx { fscore::types::Cx { pid: sched::current_pid() as u32, ..fscore::types::Cx::default() } }
+
 fn build(fs: &Synth) {
     let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
     build_sys(fs);
@@ -206,6 +209,7 @@ pub fn mount() -> isize {
     if g.is_some() { return 0; }
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
+    fs.set_caller_pid(caller_pid_cx);
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };

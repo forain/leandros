@@ -168,6 +168,7 @@ pub struct Synth {
     copy_in: fn(*mut u8, *const u8, usize) -> usize,
     /// The calling task's context for reads that arrive without one (`read_user`); 0 = `Cx::root()`.
     caller: core::sync::atomic::AtomicUsize,
+    caller_pid: core::sync::atomic::AtomicUsize,
     /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
     magic: core::sync::atomic::AtomicU32,
 }
@@ -188,12 +189,21 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: BTreeMap::new(), next_fh: 1, tombs: BTreeMap::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC) })
     }
 
     /// Supply the current task's context for readers that carry none (positional reads through `read_user`).
     pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
+    /// Like [`Synth::set_caller`] but only `Cx::pid` has to be right: used for link targets, which never look at credentials.
+    pub fn set_caller_pid(&self, f: fn() -> Cx) { self.caller_pid.store(f as usize, core::sync::atomic::Ordering::Release); }
+    fn caller_pid_cx(&self) -> Cx {
+        match self.caller_pid.load(core::sync::atomic::Ordering::Acquire) {
+            0 => self.caller_cx(),
+            // SAFETY: only `set_caller_pid` stores a nonzero value, and it is a `fn() -> Cx`.
+            f => unsafe { core::mem::transmute::<usize, fn() -> Cx>(f)() },
+        }
+    }
     fn caller_cx(&self) -> Cx {
         match self.caller.load(core::sync::atomic::Ordering::Acquire) {
             0 => Cx::root(),
@@ -340,11 +350,21 @@ impl Synth {
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             Kind::Link(LinkTarget::Dyn(f)) => { let mut v = Vec::new(); f(&mut v); (S_IFLNK, v.len() as u64, 1) }
-            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_cx()); (S_IFLNK, v.len() as u64, 1) }
+            Kind::Link(LinkTarget::DynCx(f)) => { let mut v = Vec::new(); f(&mut v, &self.caller_pid_cx()); (S_IFLNK, v.len() as u64, 1) }
         };
         let perm = if fmt == S_IFLNK { 0o777 } else { perm };
         Ok(Attr { mode: fmt | perm, nlink, uid: n.uid.unwrap_or(n.spec.uid), gid: n.gid.unwrap_or(n.spec.gid), size, blksize: 4096,
             gen: n.gen, attributes: if n.spec.gate.is_some() { ATTR_GATED } else { 0 }, ..Default::default() })
+    }
+
+    /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
+    fn dirkind_of(st: &St, ino: u64) -> R<DirKind> {
+        let n = st.nodes.get(&ino).ok_or(ESTALE)?;
+        Ok(match &n.spec.kind {
+            Kind::Dir(_) => DirKind::from_mode(S_IFDIR),
+            Kind::Link(_) => DirKind::from_mode(S_IFLNK),
+            _ => DirKind::from_mode(S_IFREG),
+        })
     }
 
     fn entry_of(&self, st: &St, ino: u64) -> R<Entry> {
@@ -520,8 +540,10 @@ impl InodeOps for Synth {
             let k = d.kids.as_ref().ok_or(ENOTDIR)?;
             for (&seq, &ino) in k.by_seq.range(cookie + 1..) {
                 let n = &st.nodes[&ino];
-                let e = self.entry_of(&st, ino)?;
-                if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, if plus { Some(e) } else { None }) { return Ok(()); }
+                if plus {
+                    let e = self.entry_of(&st, ino)?;
+                    if !sink.push(&n.name, Ino(ino), DirKind::from_mode(e.attr.mode), seq, Some(e)) { return Ok(()); }
+                } else if !sink.push(&n.name, Ino(ino), Self::dirkind_of(&st, ino)?, seq, None) { return Ok(()); }
             }
         }
         let p = match Self::provider(&self.st.lock(), dir.0) { Some(p) => p, None => return Ok(()) };
@@ -531,14 +553,18 @@ impl InodeOps for Synth {
             batch.clear();
             p.entries_from(cur, 64, &mut batch);
             if batch.is_empty() { break; }
-            let metas: Vec<(u64, u64)> = batch.iter().map(|(_, name, _)| (p.token(name), p.ino_of(name))).collect();
+            // The wanted inode number only matters for a name not interned yet: skip its path hash for the known ones.
+            let known: Vec<bool> = { let st = self.st.lock(); batch.iter().map(|(_, name, _)| st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).map_or(false, |k| k.dyn_ids.contains_key(name.as_slice()))).collect() };
+            let metas: Vec<(u64, u64)> = batch.iter().zip(known).map(|((_, name, _), k)| (p.token(name), if k { 0 } else { p.ino_of(name) })).collect();
             let mut st = self.st.lock();
             if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
             for ((next, name, spec), (tok, want)) in batch.drain(..).zip(metas) {
                 let ino = Self::intern(&mut st, dir.0, &name, spec, tok, want);
-                let e = self.entry_of(&st, ino)?;
                 cur = next;
-                if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, if plus { Some(e) } else { None }) { return Ok(()); }
+                if plus {
+                    let e = self.entry_of(&st, ino)?;
+                    if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, Some(e)) { return Ok(()); }
+                } else if !sink.push(&name, Ino(ino), Self::dirkind_of(&st, ino)?, DYN_COOKIE + cur, None) { return Ok(()); }
             }
         }
         Ok(())
@@ -550,7 +576,7 @@ impl InodeOps for Synth {
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         self.revalidate(ino.0)?;
         let t = { let st = self.st.lock(); match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind { Kind::Link(t) => t.clone(), _ => return Err(EINVAL) } };
-        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_cx()) }
+        match t { LinkTarget::Fixed(v) => out.extend_from_slice(&v), LinkTarget::Dyn(f) => f(out), LinkTarget::DynCx(f) => f(out, &self.caller_pid_cx()) }
         Ok(())
     }
     fn create(&self, _d: Ino, _n: &[u8], _nn: NewNode<'_>, _m: u32, _cx: &Cx) -> R<Entry> { Err(EPERM) }
