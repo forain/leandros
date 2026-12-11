@@ -88,6 +88,7 @@ fuse-server = { path = "../servers/fuse", optional = true }
 memfs-server = { path = "../servers/memfs" }
 overlay-server = { path = "../servers/overlay" }
 sysfs-server = { path = "../servers/sysfs" }
+procfs-server = { path = "../servers/procfs" }
 drm-server = { path = "../servers/drm" }
 pipewire-server = { path = "../servers/pipewire" }
 f2fs-server = { path = "../servers/f2fs" }

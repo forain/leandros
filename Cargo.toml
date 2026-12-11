@@ -19,6 +19,7 @@ members = [
     "servers/memfs",
     "servers/overlay",
     "servers/sysfs",
+    "servers/procfs",
     "servers/xattr",
     "servers/fscore",
     "drivers",

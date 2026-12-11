@@ -2784,6 +2784,39 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
     }
 }
 
+/// Register a partial mount (procfs.synth): `claim` sees the remainder under `prefix` (`/name`) and decides whether the
+/// mount serves it; everything else under `prefix` keeps routing to the next mount and the VFS path intercepts. Not listed
+/// in /proc/mounts (the VFS already prints its own /proc line).
+pub fn register_partial_mount(prefix: &'static str, port: u32, fstype: &'static str, claim: fn(&[u8]) -> bool) -> bool {
+    if prefix == "/proc" { PROC_SYNTH_ON.store(true, atomic::Ordering::Release); }
+    let r = reg().add(prefix.as_bytes(), port, fstype, None, 0);
+    fscore::fast::bind(port, r.id);
+    reg().set_claim(prefix.as_bytes(), port, claim)
+}
+
+/// True once the partial /proc synth mount is registered (procfs.synth=1).
+static PROC_SYNTH_ON: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Top-level /proc names the synth mount serves (moved off the path intercepts; `version` is static text there).
+pub const PROC_SYNTH_NAMES: &[&[u8]] = &[b"version", b"uptime", b"loadavg", b"meminfo", b"stat", b"cpuinfo", b"interrupts", b"partitions", b"diskstats"];
+/// True when `path` (absolute) is a /proc file the synth mount answers, so the old intercepts and RAMFS entries stand aside.
+fn proc_synth_owned(path: &[u8]) -> bool {
+    PROC_SYNTH_ON.load(atomic::Ordering::Acquire)
+        && path.strip_prefix(b"/proc/").map_or(false, |n| PROC_SYNTH_NAMES.contains(&n))
+}
+
+/// Text of a global read-only /proc file (`/proc/<name>` without the directory) appended to `out`; false when `name` is
+/// not one of the generated files. Caller-independent (the `root`-dependent files stay on the intercept path).
+pub fn proc_global_show(name: &[u8], out: &mut alloc::vec::Vec<u8>) -> bool {
+    let mut path = alloc::vec::Vec::with_capacity(6 + name.len());
+    path.extend_from_slice(b"/proc/"); path.extend_from_slice(name);
+    let mut buf = alloc::vec![0u8; TMP_BUF_SIZE];
+    let Ok(arr) = <&mut [u8; TMP_BUF_SIZE]>::try_from(&mut buf[..]) else { return false };
+    match gen_proc_system_content(&path, false, arr) {
+        Some(n) => { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); true }
+        None => false,
+    }
+}
+
 /// Devices a filesystem is mounting right now (its first I/O precedes `register_mount`):
 /// a module that owns the disk must not unload meanwhile.
 static MOUNT_PINS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
@@ -10710,7 +10743,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
-        } else if lookup_path == b"/proc/meminfo" || lookup_path == b"/proc/uptime"
+        } else if !proc_synth_owned(lookup_path) && (lookup_path == b"/proc/meminfo" || lookup_path == b"/proc/uptime"
                || lookup_path == b"/proc/cmdline" || lookup_path == b"/proc/nvrm_state"
                || lookup_path == b"/proc/loadavg" || lookup_path == b"/proc/stat" || lookup_path == b"/proc/partitions" || lookup_path == b"/proc/diskstats"
                || lookup_path == b"/proc/self" || lookup_path == b"/proc/mounts"
@@ -10718,7 +10751,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                || lookup_path == b"/proc/sys/fs/nr_open" || lookup_path == b"/proc/sys/fs/file-max"
                || lookup_path == b"/proc/sys/fs/file-nr"
                || lookup_path == b"/proc/sys/kernel/random/boot_id" || lookup_path == b"/proc/sys/kernel/random/uuid"
-               || lookup_path == b"/proc/sys/fs/ovl_selftest" {
+               || lookup_path == b"/proc/sys/fs/ovl_selftest") {
             match gen_proc_system(lookup_path, host_root_of(pid)) {
                 Some(v) => {
                     if let VnodeKind::TmpFile { idx, .. } = v {
@@ -10796,7 +10829,7 @@ fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
                 }
             }
             if found.is_none() {
-                for entry in RAMFS {
+                for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
                     if lookup_path == entry.path {
                         found = Some(VnodeKind::RamFile { data: entry.data, pos: 0, is_dir: false });
                         break;
@@ -14128,7 +14161,7 @@ fn is_duplicated(path: &[u8]) -> bool {
     
     let p = &abs_path[..len];
 
-    for entry in RAMFS {
+    for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
         if entry.path == p { return true; }
     }
     for &dir in RAMFS_DIRS {
@@ -19148,7 +19181,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
     // The generated system files (`gen_proc_system`) exist for stat too:
     // mount(2) of a bind onto one (OCI masked paths, lxcfs) stats its target.
-    if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) {
+    if PROC_SYSTEM_FILES.contains(&strip_trailing_slash(path)) && !proc_synth_owned(strip_trailing_slash(path)) {
         write_stat_full(stat_ptr, 0o100444, 1, 0, proc_ino(path), 0, 0);
         return ok_reply();
     }
@@ -19280,7 +19313,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             return ok_reply();
         }
         // Static RamFS files.
-        for entry in RAMFS {
+        for entry in RAMFS.iter().filter(|e| !proc_synth_owned(e.path)) {
             if lookup_path == entry.path {
                 write_stat(stat_ptr, 0o100444, entry.data.len() as u64, path_ino(entry.path, 3));
                 return ok_reply();

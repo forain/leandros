@@ -1,0 +1,15 @@
+# /proc on fscore::synth (lane procsyn1): a partial mount at /proc that claims the families moved off the VFS path intercepts.
+[package]
+name = "procfs-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ipc        = { path = "../../ipc" }
+sched      = { path = "../../sched" }
+spin       = "0.9"
+vfs-server = { path = "../vfs" }
+fscore     = { path = "../fscore", features = ["kernel"] }
