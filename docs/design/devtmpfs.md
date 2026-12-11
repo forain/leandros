@@ -74,6 +74,19 @@ tty, console, ptmx, tty0..6, fb0, loop-control, inserted lazily on first use wit
   `[INIT] devtmpfs on memfs`. Perf (`cdevtest bench`, knob on vs off, ns): x86_64 KVM open+close 1722 vs 1471 (1.17x),
   stat 1287 vs 1006 (1.28x) (earlier run 1.11x); aarch64 TCG open+close 33-35k vs 25-27k (1.27-1.30x), stat 24.6-25.2k vs
   19.4k (1.26-1.30x). Inside the 1.3x gate, no dcache needed.
+- **Perf lane devperf/devperf2 (2026-12-11)**: lock-free direct-handler lookup and fscore mount prefix, RwLock fscore registry,
+  single-copy fscore stat, /dev stat sent straight to the mount (`stat_mount_call`). Now (memfs=1 vs 0): x86_64 KVM stat
+  /dev/null 0.98x, stat card0 0.89x (faster than the old VFS-served /dev); open+close /dev/null 1.15x, /dev/tty 1.12x;
+  aarch64 TCG open+close /dev/null 1.38x, /dev/tty 1.55x (TCG is noisy). The residual is the open itself: memfs=0 skips the
+  mount round trip, memfs=1 pays one more memfs walk + permission + cred + dispatch prologue. Open gap NOT closed to 1.0x.
+  Candidate: a VFS-side cache of resolved /dev nodes (kind, rdev, mode, uid, gid) keyed by path and invalidated by a new
+  per-mount attribute generation bumped on every memfs mknod/unlink/rename/chmod/chown/setattr (fscore `ns_gen` alone is not
+  enough: mutate.rs invalidates per entry and chmod does not bump it), plus `devtmpfs::changed`. chmod on a node must stay
+  immediate, so the generation must be bumped inside the fscore setattr path.
+- **Regressions fixed in devperf**: `/dev/tty` stat answers the caller's ctty (pstest st_rdev); BLKPG/BLKRRPART and every
+  loop ioctl (PARTSCAN rescan in LOOP_SET_STATUS64) settle /dev before returning; loop partitions got minor = parent minor +
+  pno, which equals another loop's number, so the rdev-keyed /dev resolved `/dev/loop0p1` to `/dev/loop1`: loop partition
+  minors are now 0x400 + loop*16 + pno (mbrtool selftest).
 - **Deviation closed/re-judged**: nosuid /dev is NOT added. mnttest `bwrap_dev_null_*` binds /dev/null inside a fresh user
   namespace, where the copied /dev mount carries MNT_LOCK_NOSUID; the bind copies the lock bits (Linux clone_mnt does too)
   and the test's remount that drops nosuid is EPERM on Linux as well, so the existing mnt semantics already match Linux and
