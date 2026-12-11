@@ -180,6 +180,8 @@ extern "C" fn t_lookup2(sb: usize, dir: u64, name: *const u8, nlen: usize, cx: *
     }
 }
 
+extern "C" fn t_serve_bound(sb: usize) { fs(sb).bind_kernel_serve(sb) }
+
 /// The ops table of every module superblock.
 pub static OPS: KFsOps = KFsOps {
     kill_sb: Some(t_kill_sb), info: Some(t_info), root: Some(t_root), statfs: Some(t_statfs), sync_fs: Some(t_sync_fs),
@@ -193,7 +195,7 @@ pub static OPS: KFsOps = KFsOps {
     remote_access: Some(t_remote_access), read_file: Some(t_read_file), write_file: Some(t_write_file), write_append: Some(t_write_append),
     create_open: Some(t_create_open), poll: Some(t_poll), ioctl: Some(t_ioctl), seek_data_hole: Some(t_seek_data_hole),
     read_direct: Some(t_read_direct), write_direct: Some(t_write_direct), writepages: Some(t_writepages),
-    getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2),
+    getattr_ttl: Some(t_getattr_ttl), lookup2: Some(t_lookup2), serve_bound: Some(t_serve_bound),
     ..KFsOps::EMPTY
 };
 

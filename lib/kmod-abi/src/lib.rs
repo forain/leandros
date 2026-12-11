@@ -109,6 +109,8 @@ impl RegKind {
     pub const FSTYPE: RegKind = RegKind(24);
     /// A claimed block device (reserved for the claim/fence group of a writable file-system module).
     pub const BDEV: RegKind = RegKind(25);
+    /// A character device (`kapi_chrdev_register`); the handle is the device's id. Busy while a file description of it is open.
+    pub const CHRDEV: RegKind = RegKind(26);
 }
 
 /// Device-id table entry (`.kmod.ids`), 16 bytes. PCI: a=vendor, b=device (0xffff = any).

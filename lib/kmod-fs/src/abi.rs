@@ -219,6 +219,8 @@ kfs_ops! {
     getattr_ttl: fn(usize, u64, *mut Attr, *mut u64) -> i32;
     /// (sb, dir, name, nlen, cx, entry out, neg out) -> 0 positive (entry set), 1 negative (`neg` set), -errno.
     lookup2: fn(usize, u64, *const u8, usize, *const Cx, *mut Entry, *mut KNegTtl) -> i32;
+    /// The kernel's `Serve` of this superblock exists: the `kapi_serve_*` callbacks now take `sb`.
+    serve_bound: fn(usize);
 }
 
 /// `create_open` answer: `has_open` says whether the filesystem opened the file as part of the create.

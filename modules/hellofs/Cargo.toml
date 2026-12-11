@@ -13,3 +13,4 @@ kmod-rt = { path = "../../lib/kmod-rt" }
 kmod-fs = { path = "../../lib/kmod-fs" }
 fscore  = { path = "../../servers/fscore", default-features = false }
 spin    = { workspace = true }
+xattr   = { path = "../../servers/xattr" }

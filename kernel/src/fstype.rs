@@ -253,7 +253,9 @@ fn serve_mount_pinned(
         Ok(f) => f,
         Err(e) => { ipc::port::close(port); return Err(e); }
     };
+    let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
+    fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
     fscore::serve::register(port, sv.clone());
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();

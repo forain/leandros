@@ -121,6 +121,8 @@ impl SuperOps for ModFs {
         let mut g = BOUND.lock();
         g.retain(|b| b.0 != self.sb);
         g.push((self.sb, serve));
+        drop(g);
+        if let Some(f) = self.ops.serve_bound { f(self.sb) }
     }
 }
 

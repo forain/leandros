@@ -34,6 +34,9 @@ pub trait SuperOps {
     fn evict(&self, _ino: Ino, _nlookup: u64) {}
     /// The kernel created the `Serve` of this mount (a `fscore::serve::Serve` behind `Any`). Filesystems that call
     /// back into it (invalidation, seeding) keep it; the default ignores it.
+    /// Module superblocks: the kernel created this mount's `Serve`; `sb` is the superblock handle the module passes to
+    /// the `kapi_serve_*` callbacks (invalidate, seed, ...). Only called for filesystems loaded as modules.
+    fn bind_kernel_serve(&self, _sb: usize) {}
     fn bind_serve(&self, _serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {}
     fn drop_caches(&self, _level: u32) {}
     /// `echo 2 > /proc/sys/vm/drop_caches`: forget the filesystem's own private metadata / block caches

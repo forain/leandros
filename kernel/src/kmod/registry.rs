@@ -153,6 +153,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::GPUHOOK => { super::exports::gpuhook_release(owner); true }
         RegKind::BRINGUP => true,
         RegKind::FSTYPE => super::exports::fs_release(handle),
+        RegKind::CHRDEV => super::exports::chrdev_release(handle),
         // Reserved (no claim group yet): nothing to take back.
         RegKind::BDEV => true,
         _ => false,
@@ -179,6 +180,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
             RegKind::V3D => return Some("gpu in use"),
             RegKind::BRINGUP => return Some("gpu bring-up in progress"),
             RegKind::FSTYPE => { if super::exports::fs_busy(id, h) { return Some("filesystem in use"); } }
+            RegKind::CHRDEV => { if super::exports::chrdev_busy(h) { return Some("device in use"); } }
             _ => {}
         }
     }

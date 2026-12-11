@@ -142,10 +142,22 @@ def main():
         check("module still Live after the refusal", re.search(r"^hellofs .*Live", o, re.M) is not None, o.strip()[-200:])
         o = run("mkdir /mnt/h/new 2>&1; echo MKDIR_RC=$?; cat /mnt/h/hello.txt; echo S_END")
         check("write is EROFS and the file system still serves", re.search(r"MKDIR_RC=[1-9]", o) is not None and "hello from" in o, o.strip()[-200:])
+        # lane fusekapi: the generic module kapi set (kstore page cache, user copy, cred, poll wait, Serve callbacks) through /dev/hellochr
+        o = run("echo selftest > /dev/hellochr; echo W_RC=$?; dd if=/dev/hellochr bs=64 count=1 2>/dev/null; echo; echo K_END")
+        check("kapi selftest: kstore + copy + cred + poll wait + Serve callbacks", "W_RC=0" in o and re.search(r"\nok serve\s", o.replace("\r", "")) is not None, o.strip()[-300:])
         o = run("umount /mnt/h; echo UM_RC=$?; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo DEVMNT_RC=$?; ls /mnt/h | tr '\\n' ' '; echo; head -c %d /mnt/h/block0; echo; echo D_END" % len(MAGIC))
         check("umount", "UM_RC=0" in o, o.strip()[-200:])
         check("mount on the NVMe disk", "DEVMNT_RC=0" in o, o.strip()[-300:])
         check("block0 is the disk's first sector (kapi_blk_raw_read)", MAGIC.decode() in o, o.strip()[-300:])
+        # fd -> connection kapi and the chrdev busy kind
+        o = run("mkdir -p /mnt/h2 /mnt/h3; exec 3<>/dev/hellochr; mount -t hellofs -o ro,fd=3 none /mnt/h2; echo FD_RC=$?; cat /mnt/h2/hello.txt; "
+                "mount -t hellofs -o ro,fd=77 none /mnt/h3; echo FDBAD_RC=$?; mount -t hellofs -o ro,fd=0 none /mnt/h3; echo FD0_RC=$?; "
+                "umount /mnt/h2; umount /mnt/h; echo UMX_RC=$?; kmodctl rmmod hellofs; echo CBUSY_RC=$?; grep '^hellofs ' /proc/modules; "
+                "exec 3>&-; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo REMNT_RC=$?; echo FD_END")
+        check("mount(fd=N): a /dev/hellochr descriptor resolves to its open file description", "FD_RC=0" in o and "hello from" in o, o.strip()[-300:])
+        check("mount(fd=N): a bad fd and a non-hellochr fd are refused", re.search(r"FDBAD_RC=[1-9]", o) is not None and re.search(r"FD0_RC=[1-9]", o) is not None, o.strip()[-300:])
+        check("rmmod refused (chrdev busy) while /dev/hellochr is open and nothing is mounted", "UMX_RC=0" in o and re.search(r"CBUSY_RC=[1-9]", o) is not None and re.search(r"^hellofs .*Live", o, re.M) is not None, o.strip()[-300:])
+        check("device mount again after the descriptor closed", "REMNT_RC=0" in o, o.strip()[-200:])
         o = run("kmodctl rmmod hellofs; echo BUSY2_RC=$?; umount /mnt/h; echo UM2_RC=$?; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; grep -c '^hellofs ' /proc/modules; echo U_END")
         check("device mount: rmmod refused", re.search(r"BUSY2_RC=[1-9]", o) is not None, o.strip()[-300:])
         check("umount then rmmod", "UM2_RC=0" in o and "RM_RC=0" in o, o.strip()[-300:])

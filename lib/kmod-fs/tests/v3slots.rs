@@ -41,12 +41,15 @@ extern "C" fn look2(_sb: usize, dir: u64, _n: *const u8, nlen: usize, _cx: *cons
     }
 }
 
+static BOUND_SB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+extern "C" fn bound(sb: usize) { BOUND_SB.store(sb, std::sync::atomic::Ordering::SeqCst); }
+
 fn table() -> KFsOps {
     let mut o = KFsOps::EMPTY;
     o.info = Some(info); o.kill_sb = Some(kill);
     o.create_open = Some(create_open); o.poll = Some(poll); o.ioctl = Some(ioctl); o.seek_data_hole = Some(seek);
     o.read_direct = Some(rdirect); o.write_direct = Some(wdirect); o.writepages = Some(wpages);
-    o.getattr_ttl = Some(gattr); o.lookup2 = Some(look2);
+    o.serve_bound = Some(bound); o.getattr_ttl = Some(gattr); o.lookup2 = Some(look2);
     o
 }
 
@@ -103,6 +106,7 @@ fn serve_binding_follows_the_superblock() {
     assert!(bound_serve(0x3000).is_none());
     let live: Arc<dyn std::any::Any + Send + Sync> = Arc::new(7u32);
     fs.bind_serve(Arc::downgrade(&live));
+    assert_eq!(BOUND_SB.load(std::sync::atomic::Ordering::SeqCst), 0x3000);
     assert_eq!(*bound_serve(0x3000).unwrap().downcast::<u32>().unwrap(), 7);
     drop(live);
     assert!(bound_serve(0x3000).is_none());

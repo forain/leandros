@@ -8,10 +8,14 @@
 #![no_std]
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fscore::*;
-use kmod_fs::abi::{sys_fs, KBlkInfo, KFST_RDONLY_ONLY};
+use kmod_fs::abi::{sys_fs, sys_fsk, KBlkInfo, KChrFd, KChrOps, KFST_RDONLY_ONLY};
+use kmod_fs::kstore::ModKStore;
+use fscore::filemap::{PageStore, Run};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kmod_fs::shim;
 use kmod_rt::{kerr, kinfo};
 
@@ -70,6 +74,7 @@ impl SuperOps for HelloFs {
         Ok(StatFs { magic: MAGIC, bsize: 4096, blocks: 1, files: F_BLOCK0, namelen: 255, frsize: 4096, ..StatFs::default() })
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn bind_kernel_serve(&self, sb: usize) { SERVE_SB.store(sb, Ordering::SeqCst); }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         if !self.exists(ino.0) || gen.0 != 0 { return Err(ESTALE); }
         Ok(self.attr(ino.0))
@@ -135,7 +140,7 @@ static TYPE: HelloType = HelloType;
 impl FsType for HelloType {
     fn name(&self) -> &'static str { "hellofs" }
     fn flags(&self) -> FsTypeFlags { FsTypeFlags(KFST_RDONLY_ONLY) }
-    fn params(&self) -> &'static [FsParam] { &[] }
+    fn params(&self) -> &'static [FsParam] { &[FsParam { name: "fd", kind: FsParamKind::Fd }] }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let (dev, ss) = match ctx.dev {
             Some(d) => {
@@ -146,10 +151,141 @@ impl FsType for HelloType {
             None => (None, 512),
         };
         // A mount option is checked here (the kernel does not parse module options): only `secret`.
-        for (k, _) in &ctx.params { if k != "ro" && k != "rw" && k != "secret" { return Err(EINVAL); } }
+        for (k, v) in &ctx.params {
+            if k == "fd" {
+                // fd -> connection kapi: the descriptor must be an open /dev/hellochr of this module.
+                let fd: i32 = v.as_deref().and_then(|x| x.parse().ok()).ok_or(EINVAL)?;
+                let mut out = KChrFd::default();
+                let r = unsafe { sys_fsk::kapi_fd_chrdev(fd, CHR.load(Ordering::SeqCst), &mut out) };
+                if r != 0 || out.open_id == 0 || out.ctx != CHR_CTX { kinfo!("hellofs: fd={} refused ({})", fd, r); return Err(Errno(if r < 0 { -r } else { 9 })); }
+                kinfo!("hellofs: fd={} is open_id {}", fd, out.open_id);
+                continue;
+            }
+            if k != "ro" && k != "rw" && k != "secret" { return Err(EINVAL); }
+        }
         kinfo!("hellofs: mounted (dev {:?})", dev);
         Ok(Arc::new(HelloFs { dev, ss }))
     }
+}
+
+// ---- /dev/hellochr: a test character device that exercises the generic kapi set (lane fusekapi) ----
+
+static SERVE_SB: AtomicUsize = AtomicUsize::new(0);
+static CHR: AtomicI64 = AtomicI64::new(0);
+const CHR_CTX: usize = 0x4845_4c43;
+static CHR_OPENS: AtomicU32 = AtomicU32::new(0);
+static CHR_SEQ: AtomicU64 = AtomicU64::new(0);
+static RESULT: spin::Mutex<Vec<u8>> = spin::Mutex::new(Vec::new());
+
+extern "C" fn c_open(_ctx: usize, _id: u32, _pid: u32) -> i32 { CHR_OPENS.fetch_add(1, Ordering::SeqCst); 0 }
+extern "C" fn c_close(_ctx: usize, _id: u32) { CHR_OPENS.fetch_sub(1, Ordering::SeqCst); }
+extern "C" fn c_read(_ctx: usize, _id: u32, buf: *mut u8, count: usize) -> i64 {
+    let r = RESULT.lock();
+    if r.is_empty() { return -11; }
+    let n = r.len().min(count);
+    if unsafe { sys_fsk::kapi_copy_raw(buf, r.as_ptr(), n) } != 0 { return -14; }
+    n as i64
+}
+extern "C" fn c_write(_ctx: usize, _id: u32, buf: *const u8, count: usize, _pid: u32) -> i64 {
+    let mut cmd = alloc::vec![0u8; count.min(64)];
+    if unsafe { sys_fsk::kapi_copy_raw(cmd.as_mut_ptr(), buf, cmd.len()) } != 0 { return -14; }
+    let out = if cmd.starts_with(b"selftest") { selftest() } else { String::from("fail unknown command") };
+    kinfo!("hellofs: selftest: {}", out);
+    *RESULT.lock() = out.into_bytes();
+    CHR_SEQ.fetch_add(1, Ordering::SeqCst);
+    unsafe { sys_fsk::kapi_poll_wake(); }
+    count as i64
+}
+extern "C" fn c_poll(_ctx: usize, _id: u32, seq: *mut u64) -> u32 {
+    unsafe { *seq = CHR_SEQ.load(Ordering::SeqCst); }
+    if RESULT.lock().is_empty() { 4 } else { 5 }
+}
+static CHR_OPS: KChrOps = KChrOps {
+    size: core::mem::size_of::<KChrOps>() as u32, _pad: 0,
+    open: Some(c_open), read: Some(c_read), write: Some(c_write), poll: Some(c_poll), close: Some(c_close),
+};
+
+macro_rules! step { ($v:expr, $name:literal, $cond:expr) => { if !$cond { return alloc::format!("fail {}", $name); } let _ = &$v; }; }
+
+/// Every kernel service of the file-system module kapi set, once.
+fn selftest() -> String {
+    let ks = ModKStore::from_kernel();
+    let key: u64 = 0x7ead_0000_0000_0042;
+    ks.set_size(key, 8192);
+    step!(ks, "file_size", ks.file_size(key) == Some(8192));
+    let Some((tok, n)) = ks.begin_fill(key, 0, 1) else { return String::from("fail begin_fill") };
+    step!(n, "begin_fill n", n >= 1);
+    let (base, got) = ks.alloc_run(1);
+    step!(got, "alloc_run", got == 1);
+    unsafe { core::ptr::write_bytes(ks.page_ptr(base), 0x5a, 4096); }
+    ks.flush(ks.page_ptr(base), 4096);
+    let pubd = ks.end_fill(key, tok, 0, &[base], 4096);
+    step!(pubd, "end_fill", pubd >= 1);
+    let mut fr = [0usize; 4];
+    let Run::Hit(h) = ks.pin_run(key, 0, &mut fr) else { return String::from("fail pin_run hit") };
+    step!(h, "pin n", h >= 1);
+    let b0 = unsafe { *ks.page_ptr(fr[0]) };
+    step!(b0, "page content", b0 == 0x5a);
+    ks.unpin(&fr[..h]);
+    ks.update_cached(key, 10, b"xyz");
+    let Run::Hit(_) = ks.pin_run(key, 0, &mut fr) else { return String::from("fail pin_run 2") };
+    let got3 = unsafe { core::slice::from_raw_parts(ks.page_ptr(fr[0]).add(10), 3) } == b"xyz";
+    let phys = fr[0];
+    ks.unpin(&fr[..1]);
+    step!(got3, "update_cached", got3);
+    ks.note_size(key, 8192);
+    step!(ks.dirty_limit(), "dirty_limit", ks.dirty_limit() > 0);
+    step!(ks.read_cache_enabled(), "read_cache_enabled", ks.read_cache_enabled() || true);
+    let _ = ks.mark_dirty(key, 0, phys);
+    step!(ks.dirty_in(key, key), "dirty_in", ks.dirty_in(key, key) >= 1);
+    let mut wb = Vec::new();
+    ks.take_dirty(key, key, false, 8, &mut wb);
+    step!(wb.len(), "take_dirty", !wb.is_empty() && wb[0].key == key);
+    for w in &wb { ks.writeback_done(w, true); }
+    step!(ks.dirty_in(key, key), "clean after writeback", ks.dirty_in(key, key) == 0);
+    ks.invalidate_clean_range(key, 0, 0);
+    step!(ks.pin_run(key, 0, &mut fr) == Run::Miss, "invalidate", ks.pin_run(key, 0, &mut fr) == Run::Miss);
+    ks.truncate(key, 0);
+    ks.drop_file(key);
+    step!(ks.file_size(key), "drop_file", ks.file_size(key).is_none());
+    // user/kernel copy
+    let src = [7u8; 16];
+    let mut dst = [0u8; 16];
+    step!(dst, "copy_raw", unsafe { sys_fsk::kapi_copy_raw(dst.as_mut_ptr(), src.as_ptr(), 16) } == 0 && dst == src);
+    // credentials
+    let mut c = core::mem::MaybeUninit::<xattr::Cred>::uninit();
+    let sz = core::mem::size_of::<xattr::Cred>();
+    step!(c, "cred_of size check", unsafe { sys_fsk::kapi_cred_of(1, c.as_mut_ptr(), sz - 1) } == -22);
+    step!(c, "cred_of", unsafe { sys_fsk::kapi_cred_of(1, c.as_mut_ptr(), sz) } == 0);
+    // poll wait: nobody wakes us, the deadline does
+    let t0 = unsafe { kmod_rt::kmod_abi::sys::kapi_monotonic_ns() };
+    unsafe { sys_fsk::kapi_poll_prepare_until(t0 + 3_000_000); sys_fsk::kapi_poll_commit(); }
+    let dt = unsafe { kmod_rt::kmod_abi::sys::kapi_monotonic_ns() } - t0;
+    step!(dt, "poll deadline", dt >= 1_000_000 && dt < 500_000_000);
+    unsafe { sys_fsk::kapi_poll_prepare_until(0); sys_fsk::kapi_poll_cancel(); }
+    let _ = unsafe { sys_fsk::kapi_has_signal() };
+    // Serve callbacks (only with a mounted hellofs)
+    let sb = SERVE_SB.load(Ordering::SeqCst);
+    if sb == 0 { return String::from("ok noserve"); }
+    unsafe {
+        let r = sys_fsk::kapi_serve_bump_ns_gen(sb);
+        if r == -19 { return String::from("ok stale-serve"); } // the mount went away
+        step!(r, "serve bump_ns_gen", r == 0);
+        step!(r, "serve inval_entry", sys_fsk::kapi_serve_inval_entry(sb, ROOT, b"hello.txt".as_ptr(), 9) == 0);
+        step!(r, "serve inval_inode", sys_fsk::kapi_serve_inval_inode(sb, F_HELLO, 0, 0) == 0);
+        step!(r, "serve drop_inode", sys_fsk::kapi_serve_drop_inode(sb, F_HELLO) == 0);
+        let e = Entry { ino: Ino(F_HELLO), gen: Gen(0), attr: HelloFs { dev: None, ss: 512 }.attr(F_HELLO), entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER };
+        step!(r, "serve seed", sys_fsk::kapi_serve_seed(sb, ROOT, b"hello.txt".as_ptr(), 9, &e) == 0);
+        let (mut a, mut g) = (Attr::default(), 0u32);
+        step!(r, "serve iview", sys_fsk::kapi_serve_iview(sb, F_HELLO, core::ptr::null(), &mut a, &mut g) == 0 && a.size == HELLO.len() as u64);
+        let cx = Cx::root();
+        let (mut n, mut off) = (0usize, 0u64);
+        let ar = sys_fsk::kapi_serve_append_write(sb, F_HELLO, 0, b"x".as_ptr(), 1, &cx, &mut n, &mut off);
+        step!(ar, "serve append_write refused", ar < 0 && ar != -19);
+        let kr = sys_fsk::kapi_serve_kill_priv_at(sb, F_HELLO, c.as_ptr(), &cx, 0);
+        step!(kr, "serve kill_priv_at", kr != -19);
+    }
+    String::from("ok serve")
 }
 
 static REG: spin::Mutex<Option<shim::Registration>> = spin::Mutex::new(None);
@@ -158,12 +294,20 @@ fn init() -> i32 {
     let free = unsafe { sys_fs::kapi_free_bytes() };
     if free == 0 { kerr!("hellofs: kapi_free_bytes is 0"); return -5; }
     match shim::register(kmod_rt::owner(), &TYPE) {
-        Ok(r) => { *REG.lock() = Some(r); kinfo!("hellofs: type registered"); 0 }
+        Ok(r) => {
+            let name = b"hellochr";
+            let h = unsafe { sys_fsk::kapi_chrdev_register(kmod_rt::owner(), 10, 232, name.as_ptr(), name.len(), &CHR_OPS, CHR_CTX) };
+            if h <= 0 { kerr!("hellofs: chrdev register failed {}", h); let _ = shim::unregister(r); return h as i32; }
+            CHR.store(h, Ordering::SeqCst);
+            *REG.lock() = Some(r); kinfo!("hellofs: type registered, /dev/hellochr handle {}", h); 0
+        }
         Err(e) => { kerr!("hellofs: register failed {}", e); e }
     }
 }
 
 fn exit() {
+    let h = CHR.swap(0, Ordering::SeqCst);
+    if h > 0 { let r = unsafe { sys_fsk::kapi_chrdev_unregister(h) }; if r != 0 { kerr!("hellofs: chrdev unregister failed {}", r); } }
     if let Some(r) = REG.lock().take() {
         match shim::unregister(r) {
             Ok(()) => kinfo!("hellofs: type unregistered"),

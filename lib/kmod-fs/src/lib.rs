@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod abi;
 pub mod adapter;
+pub mod kstore;
 pub mod shim;
 
 pub use abi::*;
