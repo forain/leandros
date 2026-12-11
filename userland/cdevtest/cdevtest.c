@@ -107,12 +107,12 @@ static int knob_on(void) {
     char b[4096] = {0}; int f = open("/proc/cmdline", O_RDONLY);
     if (f < 0) return 0;
     int n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 && strstr(b, "devtmpfs.memfs=1") != NULL;
+    return n > 0 && !strstr(b, "devtmpfs.memfs=0") && !strstr(b, "devtmpfs.memfs=off");
 }
 
 /* S2 (devtmpfs.memfs=1): /dev is a memfs instance, nodes are ordinary inodes. */
 static void devtmpfs_memfs(void) {
-    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (no devtmpfs.memfs=1)\n"); return; }
+    if (!knob_on()) { printf("cdevtest: devtmpfs_memfs skipped (devtmpfs.memfs=0)\n"); return; }
     struct stat st, a, b; char buf[64];
     /* dev_mounts_line */
     FILE *m = fopen("/proc/mounts", "r"); int seen = 0;
@@ -155,6 +155,47 @@ static void devtmpfs_memfs(void) {
     printf("cdevtest: devtmpfs_memfs done\n");
 }
 
+/* Selftest-driven registration (cdev.selftest=1): /proc/sys/kernel/cdev_selftest takes "+<path> <minor>" / "-<minor>". */
+static int selfctl(const char *cmd) {
+    int f = open("/proc/sys/kernel/cdev_selftest", O_WRONLY); if (f < 0) return -errno;
+    ssize_t n = write(f, cmd, strlen(cmd)); int e = errno; close(f);
+    return n == (ssize_t)strlen(cmd) ? 0 : -e;
+}
+
+static void devtmpfs_dynamic(void) {
+    if (!knob_on() || !has_selftest()) { printf("cdevtest: devtmpfs_dynamic skipped (needs devtmpfs.memfs=1 + cdev.selftest=1)\n"); return; }
+    struct stat st;
+    /* dev_hotplug_settle: the node is there the moment the registration returns (not ENOENT on open) */
+    CHECK(selfctl("+/dev/cdevdyn0 200") == 0);
+    CHECK(stat("/dev/cdevdyn0", &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 241 && minor(st.st_rdev) == 200);
+    int f = open("/dev/cdevdyn0", O_RDONLY); int e = errno; if (f >= 0) close(f);
+    if (f < 0 && e == ENOENT) { printf("cdevtest: FAIL hotplug open ENOENT\n"); fails++; }
+    CHECK(selfctl("-200") == 0);
+    CHECK(stat("/dev/cdevdyn0", &st) != 0 && errno == ENOENT);
+    /* dev_kmade_removed_after_chmod: a kernel-made node is removed on unregister even after chmod/chown (Linux rule) */
+    CHECK(selfctl("+/dev/cdevdyn1 201") == 0);
+    CHECK(chmod("/dev/cdevdyn1", 0600) == 0);
+    CHECK(selfctl("-201") == 0);
+    CHECK(stat("/dev/cdevdyn1", &st) != 0 && errno == ENOENT);
+    /* dev_user_mknod_kept: a user node under a name the driver later registers survives the unregister */
+    CHECK(mknod("/dev/cdevdyn2", S_IFCHR | 0666, makedev(1, 3)) == 0);
+    CHECK(selfctl("+/dev/cdevdyn2 202") == 0);
+    CHECK(selfctl("-202") == 0);
+    CHECK(stat("/dev/cdevdyn2", &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 1 && minor(st.st_rdev) == 3);
+    CHECK(unlink("/dev/cdevdyn2") == 0);
+    /* dev_subdir_gc: a kernel-made subdirectory goes with its last node; a user-made one stays */
+    CHECK(selfctl("+/dev/cdevsub/a 203") == 0);
+    CHECK(stat("/dev/cdevsub", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(selfctl("-203") == 0);
+    CHECK(stat("/dev/cdevsub", &st) != 0 && errno == ENOENT);
+    CHECK(mkdir("/dev/cdevusub", 0755) == 0);
+    CHECK(selfctl("+/dev/cdevusub/a 204") == 0);
+    CHECK(selfctl("-204") == 0);
+    CHECK(stat("/dev/cdevusub", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(rmdir("/dev/cdevusub") == 0);
+    printf("cdevtest: devtmpfs_dynamic done\n");
+}
+
 /* `cdevtest bench`: ns per open+close and per stat of /dev/null (the S3 perf gate, knob on vs off). */
 static void bench(void) {
     struct timespec a, b; struct stat st; const int N = 20000;
@@ -174,6 +215,7 @@ int main(int argc, char **argv) {
     mknod_any_fs("/home", "f2fs");
     cdev_many();
     devtmpfs_memfs();
+    devtmpfs_dynamic();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

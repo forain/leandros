@@ -2991,11 +2991,12 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid }
+enum SysK { Net(usize), NsLim(usize), Inot(usize), DropCaches, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
+        b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
     }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
@@ -3007,6 +3008,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
+    if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
     for n in ["max_queued_events", "max_user_instances", "max_user_watches", "events_queued", "events_coalesced", "events_overflow", "instances", "watches"] {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
@@ -3034,6 +3036,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::CdevSelf => out.extend_from_slice(b"+<path> <minor> | -<minor>\n"),
         SysK::Duid => {
             let (du, n) = sched::ns::dhcp6_duid();
             for i in 0..n { out.push(b"0123456789abcdef"[(du[i] >> 4) as usize]); out.push(b"0123456789abcdef"[(du[i] & 15) as usize]); }
@@ -3093,6 +3096,10 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
             if t.len() != 1 || !(b'1'..=b'3').contains(&t[0]) { return Err(-22); }
             do_drop_caches((t[0] - b'0') as u32);
             Ok(count)
+        }
+        SysK::CdevSelf => {
+            if !sched::caps::pid_capable_in(pid, 0, 21) { return Err(-13); }
+            cdev::selftest_ctl(&data[..count.min(120)]).map(|_| count)
         }
         SysK::Duid => {
             let s = trim_nl(&data[..count.min(2 * sched::ns::DUID_MAX + 2)]);
